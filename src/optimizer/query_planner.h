@@ -260,8 +260,8 @@ struct qo_plan
   /* Rows this NL join is expected to emit under LIMIT: the LIMIT itself, or fewer when the outer runs out
    * first. Used as the next join level's driving row count and for the plan dump. */
   double limit_nljoin_guessed_card;
-  double limit_scan_fraction;	/* the share of its rows an index scan that skips the ORDER BY or GROUP BY of a LIMIT
-				 * query was charged for (qo_scan_limit_fraction ()); 1 when charged whole */
+  double limit_scan_fraction;	/* the share of its rows an index scan that stops at the LIMIT of the query was charged
+				 * for (qo_scan_limit_fraction ()); 1 when charged whole */
   double limit_whole_cpu_cost;	/* the variable cost of such a scan read whole; set when limit_scan_fraction < 1 */
   double limit_whole_io_cost;
   double iscan_index_rows;	/* index-condition-only rows per probe (before non-index filters); set by
@@ -507,6 +507,10 @@ struct qo_planner
 
   /* the share of its rows a scan in the ORDER BY order reads before the LIMIT (qo_orderby_limit_fraction ()), or 1 */
   double orderby_limit_fraction;
+
+  /* the share of its rows an index scan of a single table reads before a LIMIT without ORDER BY
+   * (qo_single_scan_limit_fraction ()), or 1 */
+  double single_scan_limit_fraction;
 
   /* a SORT-LIMIT plan is pricing its scan as one of LIMIT rows (qo_sort_cost ()): no share on top */
   bool sort_limit_costing;

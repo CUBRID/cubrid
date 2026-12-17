@@ -481,10 +481,13 @@ static double qo_analytic_sort_cost (QO_PLAN * plan);
 static QO_PLAN *qo_plan_top_scan (QO_PLAN * plan);
 static double qo_limit_rows (QO_ENV * env);
 static void qo_price_limit_guess (QO_ENV * env);
+static double qo_limit_fraction (QO_ENV * env);
 static double qo_orderby_limit_fraction (QO_ENV * env);
+static double qo_single_scan_limit_fraction (QO_ENV * env, bool can_apply_limit_card);
 static QO_NODE *qo_term_join_node (QO_ENV * env, QO_TERM * term);
 static bool qo_orderby_limit_join_factor (QO_ENV * env, QO_NODE * node, double *factor);
 static bool qo_scan_has_join_term (QO_PLAN * plan);
+static bool qo_scan_has_data_filter (QO_PLAN * plan);
 static double qo_scan_limit_fraction (QO_PLAN * plan);
 static bool qo_index_keeps_asc_key_order (QO_ENV * env, QO_NODE * node, QO_INDEX_ENTRY * index_entryp);
 static bool qo_key_seg_is_asc_column (QO_ENV * env, TP_DOMAIN * col_type, int seg_idx);
@@ -7031,10 +7034,6 @@ qo_orderby_limit_fraction (QO_ENV * env)
 {
   PT_NODE *tree = QO_ENV_PT_TREE (env);
   PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
-  QO_NODE *node;
-  QO_TERM *term;
-  double limit, rows, factor;
-  int i;
 
   if (tree == NULL || parser == NULL || tree->node_type != PT_SELECT || tree->info.query.order_by == NULL
       || (tree->info.query.limit == NULL && tree->info.query.orderby_for == NULL)
@@ -7044,8 +7043,49 @@ qo_orderby_limit_fraction (QO_ENV * env)
       return 1.0;
     }
 
+  return qo_limit_fraction (env);
+}
+
+/*
+ * qo_single_scan_limit_fraction () - the share of its rows an index scan of a single table reads before it stops at a
+ *				      LIMIT without ORDER BY
+ *   return: LIMIT rows (GUESSED_BIND_LIMIT_CARD for a host variable) over the estimated rows of the query, at most 1;
+ *	     1 when the query does not stop at the LIMIT, or reads more than one table
+ *   env(in):
+ *   can_apply_limit_card(in): qo_can_apply_limit_card ()
+ *
+ * Note: CBRD-29096. Without an ORDER BY any scan of the table stops at the LIMIT, but only an index scan is charged
+ *	 for the share: its key range leads it to the rows it returns, while a sequential scan may read the whole heap
+ *	 before it meets them, and is charged whole as before. A join reads an input whole or by its own LIMIT costing
+ *	 (qo_nljoin_cost ()), so it is left out.
+ */
+static double
+qo_single_scan_limit_fraction (QO_ENV * env, bool can_apply_limit_card)
+{
+  PT_NODE *tree = QO_ENV_PT_TREE (env);
+
+  if (!can_apply_limit_card || env->Nnodes != 1 || tree->info.query.limit == NULL)
+    {
+      return 1.0;
+    }
+
+  return qo_limit_fraction (env);
+}
+
+/*
+ * qo_limit_fraction () - the rows of the LIMIT over the estimated rows of the query
+ *   return: the share, at most 1
+ *   env(in/out): limit_guessed is set when the LIMIT is a host variable without a value
+ */
+static double
+qo_limit_fraction (QO_ENV * env)
+{
+  QO_NODE *node;
+  QO_TERM *term;
+  double limit, rows, factor;
+  int i;
+
   limit = qo_limit_rows (env);
-  env->limit_guessed = DB_IS_NULL (&QO_ENV_LIMIT_VALUE (env)) || db_get_bigint (&QO_ENV_LIMIT_VALUE (env)) <= 0;
 
   rows = 1.0;
   for (i = 0; i < env->Nnodes; i++)
@@ -7068,6 +7108,10 @@ qo_orderby_limit_fraction (QO_ENV * env)
 	  rows *= QO_TERM_SELECTIVITY (term);
 	}
     }
+
+  /* a query of one row at most, such as a unique key lookup, reads it whole under any LIMIT: no guess to check */
+  env->limit_guessed = rows > 1.0
+    && (DB_IS_NULL (&QO_ENV_LIMIT_VALUE (env)) || db_get_bigint (&QO_ENV_LIMIT_VALUE (env)) <= 0);
 
   return MIN (1.0, limit / MAX (1.0, rows));
 }
@@ -7179,8 +7223,32 @@ qo_scan_has_join_term (QO_PLAN * plan)
 }
 
 /*
+ * qo_scan_has_data_filter () - does an index scan leave a term to check on the heap row
+ *   return: true/false
+ *   plan(in):
+ *
+ * Note: a term evaluated after the scan (inst_num ()), which a LIMIT is rewritten into, is not one.
+ */
+static bool
+qo_scan_has_data_filter (QO_PLAN * plan)
+{
+  BITSET_ITERATOR iter;
+  int t;
+
+  for (t = bitset_iterate (&(plan->sarged_terms), &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      if (QO_TERM_CLASS (QO_ENV_TERM (plan->info->env, t)) != QO_TC_TOTALLY_AFTER_JOIN)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * qo_scan_limit_fraction () - the share of its rows an index scan reads when it skips the ORDER BY or the GROUP BY
- *			       of a LIMIT query
+ *			       of a LIMIT query, or reads the only table of a LIMIT query without them
  *   return: the share, or 1 for a scan that reads its rows whole
  *   plan(in): an index scan whose cost is being computed
  *
@@ -7245,6 +7313,19 @@ qo_scan_limit_fraction (QO_PLAN * plan)
 	{
 	  return planner->orderby_limit_fraction;
 	}
+    }
+
+  if (planner->can_apply_limit_card && plan->info->env->Nnodes == 1)
+    {
+      /* without an ORDER BY every index scan of the table stops at the LIMIT (CBRD-29096). A filter left to the heap
+       * row may reject rows the estimate does not foresee, down to the whole range read by random pages, so a scan
+       * with one is charged whole, as the sequential scan is */
+      if (qo_scan_has_data_filter (plan))
+	{
+	  return 1.0;
+	}
+      qo_price_limit_guess (plan->info->env);
+      return planner->single_scan_limit_fraction;
     }
 
   if (planner->groupby_limit_groups > 0.0 && qo_plan_is_groupby_skip_candidate (plan))
@@ -13803,6 +13884,7 @@ qo_alloc_planner (QO_ENV * env)
   planner->can_apply_limit_card = qo_can_apply_limit_card (env);
   planner->groupby_limit_groups = qo_groupby_limit_groups (env);
   planner->orderby_limit_fraction = qo_orderby_limit_fraction (env);
+  planner->single_scan_limit_fraction = qo_single_scan_limit_fraction (env, planner->can_apply_limit_card);
   planner->sort_limit_costing = false;
 
   return planner;
