@@ -4054,6 +4054,9 @@ boot_register_client (BOOT_CLIENT_CREDENTIAL * client_credential, int client_loc
   int clisol_toint = (int) client_isolation;
   packer.set_buffer_and_pack_all (ext_blk, *client_credential, client_lock_wait, clisol_toint);
 
+  /* queries of an earlier connection; their ids may be given to queries of this one */
+  net_Deferred_end_queries_count = 0;
+
   req_error =
     net_client_request2 (NET_SERVER_BO_REGISTER_CLIENT, ext_blk.get_ptr (),
 			 (int) packer.get_current_size (), reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL,
@@ -8004,17 +8007,18 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   OR_PACK_CACHE_TIME (ptr, clt_cache_time);
   ptr = or_pack_int (ptr, query_timeout);
 
-  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 4 + OR_CACHE_TIME_SIZE;
-  if (IS_QUERY_EXECUTE_WITH_COMMIT (flag))
+  /* the execute carries the closed queries, so that they need no request of their own */
+  assert (net_Deferred_end_queries_count <= NET_DEFER_END_QUERIES_MAX);
+  ptr = or_pack_int (ptr, net_Deferred_end_queries_count);
+  for (i = 0; i < net_Deferred_end_queries_count; i++)
     {
-      assert (net_Deferred_end_queries_count <= NET_DEFER_END_QUERIES_MAX);
-      ptr = or_pack_int (ptr, net_Deferred_end_queries_count);
-      for (i = 0; i < net_Deferred_end_queries_count; i++)
-	{
-	  ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
-	}
-
-      request_len += OR_INT_SIZE + OR_PTR_SIZE * net_Deferred_end_queries_count;
+      ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
+    }
+  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_PTR_SIZE * net_Deferred_end_queries_count;
+  if (!IS_QUERY_EXECUTE_WITH_COMMIT (flag))
+    {
+      /* emptied before the request, because a stored procedure it calls closes queries of its own meanwhile */
+      net_Deferred_end_queries_count = 0;
     }
 
   /* Add message in log in case of autocommit transactions. It helps to trace query execution. */
@@ -8313,8 +8317,8 @@ qmgr_end_query (QUERY_ID query_id)
   net_Deferred_end_queries[net_Deferred_end_queries_count++] = query_id;
   if (net_Deferred_end_queries_count < NET_DEFER_END_QUERIES_MAX)
     {
-      /* Do not create a request for now. Defer it until NET_DEFER_END_QUERIES_MAX requests are collected or until
-       * commit/abort. */
+      /* Do not create a request for now. The next qmgr_execute_query () or commit takes the queries along. They need a
+       * request only when NET_DEFER_END_QUERIES_MAX of them are collected before that. */
       return NO_ERROR;
     }
   assert (net_Deferred_end_queries_count == NET_DEFER_END_QUERIES_MAX);
