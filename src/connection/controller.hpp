@@ -26,6 +26,7 @@
 #include "buffer.hpp"
 #include "system_parameter.h"
 #include "error_manager.h"
+#include "tcp.h"
 
 #include <string>
 #include <cstdio>
@@ -131,6 +132,11 @@ namespace cubconn::connection
       {
 	::unlink (m_path.c_str());
 	m_path.clear ();
+      }
+
+    if (css_check_unix_socket_path (path.c_str ()) != NO_ERROR)
+      {
+	return false;
       }
 
     /* remove the first one if a previous exists */

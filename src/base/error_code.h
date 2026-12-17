@@ -1831,6 +1831,7 @@
 #define ER_SENSITIVITY_LABEL_NOT_FOUND              -1415
 #define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
 
+#define ER_CSS_UNIX_SOCKET_PATH_TOO_LONG            -1417
 #define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
 #define ER_QUERY_REPLACE_NOTICE                     -1419
 
