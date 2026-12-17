@@ -56,6 +56,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.List;
 
 public class SUConnection {
 
@@ -135,6 +136,13 @@ public class SUConnection {
         packer.packInt(SUFunctionCode.PREPARE.getCode());
         packer.packString(sql);
         packer.packInt(flag);
+
+        List<Integer> closedHandlers = Context.getCurrentExecuteThread().getClosedHandlers();
+        packer.packBigInt(closedHandlers.size());
+        for (int handlerId : closedHandlers) {
+            packer.packInt(handlerId);
+        }
+        closedHandlers.clear();
 
         CUBRIDUnpacker unpacker = request(packer.getBuffer());
         PrepareInfo info = new PrepareInfo(unpacker);

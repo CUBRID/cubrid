@@ -660,8 +660,15 @@ exit:
     int code = METHOD_CALLBACK_QUERY_PREPARE;
     std::string sql;
     int flag;
+    std::vector<int> closed_handlers; // of the statements closed since the last prepare
 
-    unpacker.unpack_all (sql, flag);
+    unpacker.unpack_all (sql, flag, closed_handlers);
+
+    error = m_stack->release_query_handlers (closed_handlers);
+    if (error != NO_ERROR)
+      {
+	return error;
+      }
 
     auto get_prepare_info = [&] (const cubmem::block & b)
     {

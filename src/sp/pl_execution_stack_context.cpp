@@ -131,6 +131,50 @@ namespace cubpl
     return error;
   }
 
+  // does for the given handlers what the end of the stack does for all of them
+  int
+  execution_stack::release_query_handlers (const std::vector<int> &handler_ids)
+  {
+    session *sess = get_session ();
+    std::vector<int> released;
+
+    for (int handler_id : handler_ids)
+      {
+	if (m_stack_handler_id.erase (handler_id) == 0)
+	  {
+	    // a handler of another stack, or one whose cursor is returned to the caller
+	    continue;
+	  }
+	released.push_back (handler_id);
+
+	for (std::uint64_t query_id : m_handler_cursors[handler_id])
+	  {
+	    auto it = m_stack_cursor_map.find (query_id);
+	    if (it == m_stack_cursor_map.end () || it->second != handler_id)
+	      {
+		// the query ID was given to another statement since
+		continue;
+	      }
+	    m_stack_cursor_map.erase (it);
+	    if (m_stack_cursor_id.erase (query_id) > 0 && sess != nullptr)
+	      {
+		sess->destroy_cursor (m_thread_p, query_id);
+	      }
+	  }
+	m_handler_cursors.erase (handler_id);
+      }
+
+    if (released.empty ())
+      {
+	return NO_ERROR;
+      }
+
+    set_cs_command (METHOD_REQUEST_END);
+    int error = send_request_end (released);
+    set_cs_command (METHOD_REQUEST_CALLBACK);
+    return error;
+  }
+
   int
   execution_stack::add_cursor (int handler_id, QUERY_ID query_id, bool oid_included)
   {
@@ -142,6 +186,7 @@ namespace cubpl
 
     m_stack_cursor_id.insert (query_id);
     m_stack_cursor_map[query_id] = handler_id;
+    m_handler_cursors[handler_id].push_back (query_id);
 
     query_cursor *cursor = nullptr;
     session *sess = get_session ();

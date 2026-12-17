@@ -28,8 +28,10 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include <cassert>
+#include <unordered_map>
 #include <unordered_set>
 #include <map>
+#include <vector>
 
 #include "dbtype_def.h"
 #include "error_manager.h"
@@ -74,6 +76,7 @@ namespace cubpl
       std::unordered_set <int> m_stack_handler_id;
       std::unordered_set <std::uint64_t> m_stack_cursor_id;
       std::map <std::uint64_t, int> m_stack_cursor_map;
+      std::unordered_map <int, std::vector<std::uint64_t>> m_handler_cursors; // <handler ID -> query IDs>
 
       /* error */
       std::string m_error_message;
@@ -130,6 +133,7 @@ namespace cubpl
       void add_query_handler (int handler_id);
       void remove_query_handler (int handler_id);
       int reset_query_handlers ();
+      int release_query_handlers (const std::vector<int> &handler_ids);
 
       const std::unordered_set <int> *get_stack_query_handler () const;
       const std::unordered_set <std::uint64_t> *get_stack_cursor () const;

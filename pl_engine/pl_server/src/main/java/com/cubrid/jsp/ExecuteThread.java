@@ -65,6 +65,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
@@ -109,6 +110,25 @@ public class ExecuteThread extends Thread {
      * undeclared routine on the leader and a routine on a px worker can carry different values.
      */
     private boolean serverSideSqlForbidden = false;
+
+    /*
+     * Query handlers of the statements closed since the last prepare of this thread. The next
+     * prepare carries them, so that releasing them takes no round trip of its own. Keep them per
+     * thread: a nested call through the server has another thread and another handler list in
+     * cub_server.
+     */
+    private final List<Integer> closedHandlers = new ArrayList<>();
+
+    public List<Integer> getClosedHandlers() {
+        return closedHandlers;
+    }
+
+    public static void addClosedHandlerOnCurrentThread(int handlerId) {
+        Thread current = Thread.currentThread();
+        if (current instanceof ExecuteThread) {
+            ((ExecuteThread) current).closedHandlers.add(handlerId);
+        }
+    }
 
     public boolean isServerSideSqlForbidden() {
         return serverSideSqlForbidden;
@@ -287,6 +307,7 @@ public class ExecuteThread extends Thread {
     private Header listenCommand() throws Exception {
         /* per-invocation state; makeStoredProcedure () sets the forbidden flag from the payload */
         serverSideSqlForbidden = false;
+        closedHandlers.clear();
 
         ByteBuffer inputBuffer = receiveBuffer();
 
