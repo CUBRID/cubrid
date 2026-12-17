@@ -453,6 +453,10 @@ static QO_PLAN_COMPARE_RESULT qo_plan_cmp_list_input (QO_PLAN *, QO_PLAN *, QO_P
 static QO_PLAN *qo_find_best_list_input_on_info (QO_INFO * info, QO_EQCLASS * order);
 static bool qo_plan_drives_groupby_skip_only (QO_PLAN * plan);
 static QO_PLAN *qo_find_groupby_skip_outer_on_info (QO_INFO * info);
+static bool qo_plan_drives_limit_only (QO_PLAN * plan);
+static int qo_check_limit_drive_plan_on_info (QO_INFO * info, QO_PLAN * plan);
+static void qo_generate_limit_drive_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * ni_entryp,
+					  BITSET * range_terms);
 static QO_PLAN_COMPARE_RESULT qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b);
 static QO_PLAN_COMPARE_RESULT qo_index_covering_plans_cmp (QO_PLAN *, QO_PLAN *);
 static QO_PLAN_COMPARE_RESULT qo_order_by_skip_plans_cmp (QO_PLAN *, QO_PLAN *);
@@ -483,7 +487,7 @@ static double qo_limit_rows (QO_ENV * env);
 static void qo_price_limit_guess (QO_ENV * env);
 static double qo_limit_fraction (QO_ENV * env);
 static double qo_orderby_limit_fraction (QO_ENV * env);
-static double qo_single_scan_limit_fraction (QO_ENV * env, bool can_apply_limit_card);
+static double qo_unordered_limit_fraction (QO_ENV * env, bool can_apply_limit_card);
 static QO_NODE *qo_term_join_node (QO_ENV * env, QO_TERM * term);
 static bool qo_orderby_limit_join_factor (QO_ENV * env, QO_NODE * node, double *factor);
 static bool qo_scan_has_join_term (QO_PLAN * plan);
@@ -7047,24 +7051,24 @@ qo_orderby_limit_fraction (QO_ENV * env)
 }
 
 /*
- * qo_single_scan_limit_fraction () - the share of its rows an index scan of a single table reads before it stops at a
- *				      LIMIT without ORDER BY
+ * qo_unordered_limit_fraction () - the share of its rows an index scan that drives the query reads before it stops at
+ *				    a LIMIT without ORDER BY
  *   return: LIMIT rows (GUESSED_BIND_LIMIT_CARD for a host variable) over the estimated rows of the query, at most 1;
- *	     1 when the query does not stop at the LIMIT, or reads more than one table
+ *	     1 when the query does not stop at the LIMIT
  *   env(in):
  *   can_apply_limit_card(in): qo_can_apply_limit_card ()
  *
  * Note: CBRD-29096. Without an ORDER BY any scan of the table stops at the LIMIT, but only an index scan is charged
  *	 for the share: its key range leads it to the rows it returns, while a sequential scan may read the whole heap
- *	 before it meets them, and is charged whole as before. A join reads an input whole or by its own LIMIT costing
- *	 (qo_nljoin_cost ()), so it is left out.
+ *	 before it meets them, and is charged whole as before. In a join only the scan that drives the nested loops
+ *	 stops at the LIMIT, so there the share is charged to a plan kept for that alone (qo_plan_drives_limit_only ()).
  */
 static double
-qo_single_scan_limit_fraction (QO_ENV * env, bool can_apply_limit_card)
+qo_unordered_limit_fraction (QO_ENV * env, bool can_apply_limit_card)
 {
   PT_NODE *tree = QO_ENV_PT_TREE (env);
 
-  if (!can_apply_limit_card || env->Nnodes != 1 || tree->info.query.limit == NULL)
+  if (!can_apply_limit_card || tree->info.query.limit == NULL)
     {
       return 1.0;
     }
@@ -7248,7 +7252,7 @@ qo_scan_has_data_filter (QO_PLAN * plan)
 
 /*
  * qo_scan_limit_fraction () - the share of its rows an index scan reads when it skips the ORDER BY or the GROUP BY
- *			       of a LIMIT query, or reads the only table of a LIMIT query without them
+ *			       of a LIMIT query, or drives a LIMIT query without them
  *   return: the share, or 1 for a scan that reads its rows whole
  *   plan(in): an index scan whose cost is being computed
  *
@@ -7315,17 +7319,17 @@ qo_scan_limit_fraction (QO_PLAN * plan)
 	}
     }
 
-  if (planner->can_apply_limit_card && plan->info->env->Nnodes == 1)
+  if (planner->can_apply_limit_card && (plan->info->env->Nnodes == 1 || planner->limit_drive_costing))
     {
-      /* without an ORDER BY every index scan of the table stops at the LIMIT (CBRD-29096). A filter left to the heap
-       * row may reject rows the estimate does not foresee, down to the whole range read by random pages, so a scan
-       * with one is charged whole, as the sequential scan is */
+      /* without an ORDER BY every index scan that drives the query stops at the LIMIT (CBRD-29096). A filter left to
+       * the heap row may reject rows the estimate does not foresee, down to the whole range read by random pages, so a
+       * scan with one is charged whole, as the sequential scan is */
       if (qo_scan_has_data_filter (plan))
 	{
 	  return 1.0;
 	}
       qo_price_limit_guess (plan->info->env);
-      return planner->single_scan_limit_fraction;
+      return planner->unordered_limit_fraction;
     }
 
   if (planner->groupby_limit_groups > 0.0 && qo_plan_is_groupby_skip_candidate (plan))
@@ -8773,9 +8777,10 @@ qo_nljoin_cost (QO_PLAN * planp)
 
   /* outer side CPU and IO cost of nested-loop block join: an outer scan charged for the share of its rows it reads
    * before the LIMIT (qo_scan_limit_fraction ()) keeps that cost when this join skips the ORDER BY or the GROUP BY
-   * in its order, and is read whole by any other join (CBRD-28111) */
+   * in its order, or stops at a LIMIT without them, and is read whole by any other join (CBRD-28111, CBRD-29096) */
   if (outer->plan_type == QO_PLANTYPE_SCAN && outer->limit_scan_fraction < 1.0
-      && !(is_groupby_limit || (QO_PLAN_HAS_LIMIT (planp) && qo_plan_is_orderby_skip_candidate (planp))
+      && !(is_groupby_limit || qo_plan_drives_limit_only (outer)
+	   || (QO_PLAN_HAS_LIMIT (planp) && qo_plan_is_orderby_skip_candidate (planp))
 	   || (qo_is_index_mro_scan (outer) && qo_plan_multi_range_opt (planp))))
     {
       outer_cpu_cost = QO_PLAN_VARIABLE_CPU_COST_WHOLE (outer);
@@ -11687,6 +11692,58 @@ qo_find_groupby_skip_outer_on_info (QO_INFO * info)
 }
 
 /*
+ * qo_plan_drives_limit_only () - is a plan of a join charged for the rows it reads before a LIMIT without ORDER BY
+ *   return: true when the outermost scan of its nested loops is one of qo_generate_limit_drive_scan ()
+ *   plan(in):
+ *
+ * Note: CBRD-29096. The cost of such a plan holds only as the outer of the nested loops above it, which stop at the
+ *	 LIMIT; a hash or merge join, a sort and a nested loop inner read it whole. A plan of a part of the join is
+ *	 therefore kept apart from the others (limit_drive_plan), which compete as if there were no such plan, and only
+ *	 the index joins try it as their outer: a probe by key bounds what an outer row that finds no match costs. A
+ *	 plan of the whole join is compared as any other.
+ */
+static bool
+qo_plan_drives_limit_only (QO_PLAN * plan)
+{
+  while (plan->plan_type == QO_PLANTYPE_JOIN && QO_IS_NL_JOIN (plan))
+    {
+      plan = plan->plan_un.join.outer;
+    }
+
+  return plan->plan_type == QO_PLANTYPE_SCAN && plan->limit_scan_fraction < 1.0 && plan->info != NULL
+    && plan->info->env->Nnodes > 1 && plan->info->planner->can_apply_limit_card;
+}
+
+/*
+ * qo_check_limit_drive_plan_on_info () - keep the cheapest plan that only a LIMIT without ORDER BY can drive
+ *   return: 1 when the plan is kept, 0 when it is released
+ *   info(in): info of a part of the join
+ *   plan(in): a plan of qo_plan_drives_limit_only ()
+ */
+static int
+qo_check_limit_drive_plan_on_info (QO_INFO * info, QO_PLAN * plan)
+{
+  QO_PLAN *kept = info->limit_drive_plan;
+  QO_INFO *best_info = info->planner->best_info;
+
+  if ((best_info != NULL && qo_cmp_planvec (&best_info->best_no_order, plan) == PLAN_COMP_LT)
+      || (kept != NULL
+	  && (kept->fixed_cpu_cost + kept->fixed_io_cost + kept->variable_cpu_cost + kept->variable_io_cost
+	      <= plan->fixed_cpu_cost + plan->fixed_io_cost + plan->variable_cpu_cost + plan->variable_io_cost)))
+    {
+      qo_plan_release (plan);
+      return 0;
+    }
+
+  (void) qo_plan_add_ref (plan);
+  qo_plan_del_ref (kept);
+  info->limit_drive_plan = plan;
+  info->join_unit = info->planner->join_unit;
+
+  return 1;
+}
+
+/*
  * qo_find_best_plan_on_planvec () -
  *   return:
  *   planvec(in):
@@ -11815,6 +11872,7 @@ qo_alloc_info (QO_PLANNER * planner, BITSET * nodes, BITSET * terms, BITSET * eq
 
   qo_init_planvec (&info->best_no_order);
   qo_init_planvec (&info->best_bitmap);
+  info->limit_drive_plan = NULL;
 
   /*
    * Set aside an array for ordered plans.  Each element of the array
@@ -11905,6 +11963,8 @@ qo_detach_info (QO_INFO * info)
 
       qo_uninit_planvec (&info->best_no_order);
       qo_uninit_planvec (&info->best_bitmap);
+      qo_plan_del_ref (info->limit_drive_plan);
+      info->limit_drive_plan = NULL;
     }
 }
 
@@ -12041,6 +12101,11 @@ qo_check_plan_on_info (QO_INFO * info, QO_PLAN * plan)
 	}
       info->join_unit = info->planner->join_unit;
       return 1;
+    }
+
+  if (bitset_cardinality (&(info->nodes)) < info->env->Nnodes && qo_plan_drives_limit_only (plan))
+    {
+      return qo_check_limit_drive_plan_on_info (info, plan);
     }
 
   /*
@@ -13472,7 +13537,7 @@ qo_examine_correlated_index (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * oute
   QO_NODE_INDEX *node_indexp;
   QO_NODE_INDEX_ENTRY *ni_entryp;
   QO_INDEX_ENTRY *index_entryp;
-  QO_PLAN *outer_plan, *par_outer_plan, *gby_outer_plan;
+  QO_PLAN *outer_plan, *par_outer_plan, *gby_outer_plan, *limit_outer_plan;
   int i, n = 0;
   BITSET_ITERATOR iter;
   int t;
@@ -13501,6 +13566,9 @@ qo_examine_correlated_index (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * oute
     {
       gby_outer_plan = NULL;
     }
+
+  /* and from the outer kept to stop at a LIMIT without ORDER BY (qo_plan_drives_limit_only ()) */
+  limit_outer_plan = outer->limit_drive_plan;
 
 #if 0				/* JOIN_FOLLOW_RESTRICTION */
   /* Under this restriction, we are not permitted to produce plans that have follow nodes sandwiched between joins.
@@ -13593,6 +13661,13 @@ qo_examine_correlated_index (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * oute
 					     &indexable_terms, afj_terms, sarged_terms, pinned_subqueries,
 					     idx_join_cand);
 	    }
+	  if (limit_outer_plan != NULL)
+	    {
+	      n +=
+		qo_generate_join_index_scan (info, join_type, limit_outer_plan, inner, nodep, ni_entryp,
+					     &indexable_terms, afj_terms, sarged_terms, pinned_subqueries,
+					     idx_join_cand);
+	    }
 	}
     }
 
@@ -13637,6 +13712,13 @@ qo_examine_correlated_index (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * oute
 		    {
 		      n +=
 			qo_generate_join_index_scan (info, join_type, gby_outer_plan, inner, nodep, ni_entryp,
+						     &indexable_terms, afj_terms, sarged_terms, pinned_subqueries,
+						     idx_join_cand);
+		    }
+		  if (limit_outer_plan != NULL)
+		    {
+		      n +=
+			qo_generate_join_index_scan (info, join_type, limit_outer_plan, inner, nodep, ni_entryp,
 						     &indexable_terms, afj_terms, sarged_terms, pinned_subqueries,
 						     idx_join_cand);
 		    }
@@ -13884,7 +13966,8 @@ qo_alloc_planner (QO_ENV * env)
   planner->can_apply_limit_card = qo_can_apply_limit_card (env);
   planner->groupby_limit_groups = qo_groupby_limit_groups (env);
   planner->orderby_limit_fraction = qo_orderby_limit_fraction (env);
-  planner->single_scan_limit_fraction = qo_single_scan_limit_fraction (env, planner->can_apply_limit_card);
+  planner->unordered_limit_fraction = qo_unordered_limit_fraction (env, planner->can_apply_limit_card);
+  planner->limit_drive_costing = false;
   planner->sort_limit_costing = false;
 
   return planner;
@@ -16015,6 +16098,41 @@ qo_is_iscan (QO_PLAN * plan)
 }
 
 /*
+ * qo_generate_limit_drive_scan () - an index scan of a joined table charged for the rows it reads before a LIMIT
+ *				     without ORDER BY
+ *   return: void
+ *   infop(in): info of the node
+ *   nodep(in): node in the join graph
+ *   ni_entryp(in): node index entry
+ *   range_terms(in): the key range
+ *
+ * Note: CBRD-29096. The plan of the same scan charged whole is generated as ever; see qo_plan_drives_limit_only ().
+ */
+static void
+qo_generate_limit_drive_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * ni_entryp, BITSET * range_terms)
+{
+  QO_PLANNER *planner = infop->planner;
+  QO_PLAN *planp;
+
+  if (infop->env->Nnodes == 1 || planner->unordered_limit_fraction >= 1.0)
+    {
+      return;
+    }
+
+  planner->limit_drive_costing = true;
+  planp = qo_index_scan_new (infop, nodep, ni_entryp, QO_SCANMETHOD_INDEX_SCAN, range_terms, NULL);
+  planner->limit_drive_costing = false;
+
+  if (planp != NULL && !qo_plan_drives_limit_only (planp))
+    {
+      /* charged whole: the same plan as the one already generated */
+      qo_plan_release (planp);
+      return;
+    }
+  (void) qo_check_plan_on_info (infop, planp);
+}
+
+/*
  * qo_generate_index_scan () - With index information, generates index scan plan
  *   return: num of index scan plans
  *   infop(in): pointer to QO_INFO (environment info node which holds plans)
@@ -16090,6 +16208,7 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
 	  normal_index_plan_n++;	/* include index skip scan */
 	}
       qo_generate_bitmap_heap_scan (infop, nodep, ni_entryp, &range_terms);
+      qo_generate_limit_drive_scan (infop, nodep, ni_entryp, &range_terms);
 
       /* is it safe to ignore the result of qo_check_plan_on_info()? */
       bitset_remove (&range_terms, t);
@@ -16113,6 +16232,7 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
 	  normal_index_plan_n++;	/* include index skip scan */
 	}
       qo_generate_bitmap_heap_scan (infop, nodep, ni_entryp, &range_terms);
+      qo_generate_limit_drive_scan (infop, nodep, ni_entryp, &range_terms);
 
       /* is it safe to ignore the result of qo_check_plan_on_info()? */
       bitset_remove (&range_terms, t);

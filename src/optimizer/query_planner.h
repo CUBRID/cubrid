@@ -344,6 +344,12 @@ struct qo_info
   QO_PLANVEC best_bitmap;
 
   /*
+   * The cheapest plan of a part of a join that drives it up to a LIMIT without ORDER BY, or NULL. It is kept apart
+   * as well: its cost holds only as the outer of a nested loop (qo_plan_drives_limit_only ()).
+   */
+  QO_PLAN *limit_drive_plan;
+
+  /*
    * The set of nodes joined by the plans at this node.
    */
   BITSET nodes;
@@ -508,9 +514,12 @@ struct qo_planner
   /* the share of its rows a scan in the ORDER BY order reads before the LIMIT (qo_orderby_limit_fraction ()), or 1 */
   double orderby_limit_fraction;
 
-  /* the share of its rows an index scan of a single table reads before a LIMIT without ORDER BY
-   * (qo_single_scan_limit_fraction ()), or 1 */
-  double single_scan_limit_fraction;
+  /* the share of its rows an index scan that drives the query reads before a LIMIT without ORDER BY
+   * (qo_unordered_limit_fraction ()), or 1 */
+  double unordered_limit_fraction;
+
+  /* the index scan being generated is charged for that share in a join (qo_generate_limit_drive_scan ()) */
+  bool limit_drive_costing;
 
   /* a SORT-LIMIT plan is pricing its scan as one of LIMIT rows (qo_sort_cost ()): no share on top */
   bool sort_limit_costing;
