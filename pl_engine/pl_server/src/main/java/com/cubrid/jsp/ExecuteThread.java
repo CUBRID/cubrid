@@ -112,6 +112,16 @@ public class ExecuteThread extends Thread {
     private boolean serverSideSqlForbidden = false;
 
     /*
+     * True from right before a request to the server is sent until its whole response is read.
+     * An error such as StackOverflowError can end the exchange half-way, leaving the rest of the
+     * request unsent or the response in the socket; then the connection is out of step and must
+     * not be used any more. Nothing runs on the error path to keep it true, so it works for any
+     * error. requestToServer () and writeReply () refuse to use such a connection, and run ()
+     * closes it.
+     */
+    private boolean exchangePending = false;
+
+    /*
      * Query handlers of the statements closed since the last prepare of this thread. The next
      * prepare carries them, so that releasing them takes no round trip of its own. Keep them per
      * thread: a nested call through the server has another thread and another handler list in
@@ -221,7 +231,7 @@ public class ExecuteThread extends Thread {
                                 packer.packString(ping);
 
                                 resultBuffer = packer.getBuffer();
-                                writeBuffer(resultBuffer);
+                                writeReply(resultBuffer);
                                 break;
                             }
                         case RequestCode.UTIL_STATUS:
@@ -239,7 +249,7 @@ public class ExecuteThread extends Thread {
                                 }
 
                                 resultBuffer = packer.getBuffer();
-                                writeBuffer(resultBuffer);
+                                writeReply(resultBuffer);
                                 break;
                             }
 
@@ -298,6 +308,11 @@ public class ExecuteThread extends Thread {
                 } finally {
                     ctx = null;
                 }
+
+                if (exchangePending) {
+                    // the server reads the end of the connection as the end of the request
+                    break;
+                }
             }
         } finally {
             closeSocket();
@@ -332,7 +347,7 @@ public class ExecuteThread extends Thread {
         return header;
     }
 
-    public ByteBuffer receiveBuffer() throws IOException {
+    private ByteBuffer receiveBuffer() throws IOException {
         if (input == null) {
             input = new DataInputStream(new BufferedInputStream(this.client.getInputStream()));
         }
@@ -348,6 +363,35 @@ public class ExecuteThread extends Thread {
         output.writeInt(buffer.position());
         output.write(buffer.array(), 0, buffer.position());
         output.flush();
+    }
+
+    private void checkInStep() throws IOException {
+        if (exchangePending) {
+            throw new IOException(
+                    "the connection to the server is out of step: an earlier request to the server"
+                            + " did not get its whole response");
+        }
+    }
+
+    // a request to the server during a request of the server: sends it and returns its response
+    public ByteBuffer requestToServer(int code, ByteBuffer buffer) throws IOException {
+        checkInStep();
+        exchangePending = true;
+        writeBuffer(packCommand(code, buffer));
+        ByteBuffer response = receiveBuffer();
+        exchangePending = false;
+        return response;
+    }
+
+    // a request to the server whose request code is in the payload
+    public ByteBuffer requestToServer(ByteBuffer buffer) throws IOException {
+        return requestToServer(RequestCode.INTERNAL_JDBC, buffer);
+    }
+
+    // the reply that ends a request of the server
+    private void writeReply(ByteBuffer buffer) throws IOException {
+        checkInStep();
+        writeBuffer(buffer);
     }
 
     public CUBRIDUnpacker getUnpacker() {
@@ -432,7 +476,7 @@ public class ExecuteThread extends Thread {
         packer.setBuffer(resultBuffer);
         packer.packInt(result);
         resultBuffer = packer.getBuffer();
-        writeBuffer(resultBuffer);
+        writeReply(resultBuffer);
     }
 
     private void processCompile() throws Exception {
@@ -503,7 +547,8 @@ public class ExecuteThread extends Thread {
             CUBRIDPacker packer = new CUBRIDPacker(ByteBuffer.allocate(1024));
 
             response.pack(packer);
-            Context.getCurrentExecuteThread().sendCommand(RequestCode.COMPILE, packer.getBuffer());
+            Context.getCurrentExecuteThread()
+                    .writeReply(packCommand(RequestCode.COMPILE, packer.getBuffer()));
         }
     }
 
@@ -558,10 +603,10 @@ public class ExecuteThread extends Thread {
         returnOutArgs(procedure, packer);
 
         resultBuffer = packer.getBuffer();
-        writeBuffer(resultBuffer);
+        writeReply(resultBuffer);
     }
 
-    public void sendCommand(int code, ByteBuffer buffer) throws IOException {
+    private ByteBuffer packCommand(int code, ByteBuffer buffer) {
         resultBuffer.clear(); /* prepare to put */
         packer.setBuffer(resultBuffer);
 
@@ -570,19 +615,7 @@ public class ExecuteThread extends Thread {
         packer.packPrimitiveBytes(buffer);
 
         resultBuffer = packer.getBuffer();
-        writeBuffer(resultBuffer);
-    }
-
-    public void sendCommand(ByteBuffer buffer) throws IOException {
-        resultBuffer.clear(); /* prepare to put */
-        packer.setBuffer(resultBuffer);
-
-        packer.packInt(RequestCode.INTERNAL_JDBC);
-        packer.align(DataUtilities.MAX_ALIGNMENT);
-        packer.packPrimitiveBytes(buffer);
-
-        resultBuffer = packer.getBuffer();
-        writeBuffer(resultBuffer);
+        return resultBuffer;
     }
 
     public static final String SERVER_SIDE_SQL_REFUSED_MSG =
@@ -598,6 +631,6 @@ public class ExecuteThread extends Thread {
         packer.packString(exception);
 
         resultBuffer = packer.getBuffer();
-        writeBuffer(resultBuffer);
+        writeReply(resultBuffer);
     }
 }

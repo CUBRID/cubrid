@@ -97,9 +97,8 @@ public class ClassAccess {
             // the executor's callback loop reads the request code from the payload
             packer.packInt(RequestCode.REQUEST_CHECK_EXECUTE_AUTH);
             packer.packString(uniqueName);
-            Context.getCurrentExecuteThread().sendCommand(packer.getBuffer());
-
-            ByteBuffer responseBuffer = Context.getCurrentExecuteThread().receiveBuffer();
+            ByteBuffer responseBuffer =
+                    Context.getCurrentExecuteThread().requestToServer(packer.getBuffer());
             CUBRIDUnpacker unpacker = new CUBRIDUnpacker(responseBuffer);
 
             Header header = new Header(unpacker);
@@ -158,9 +157,8 @@ public class ClassAccess {
         if (command == EXEC_RIGHTS_PUSH) {
             packer.packString(ownerName);
         }
-        Context.getCurrentExecuteThread().sendCommand(packer.getBuffer());
-
-        ByteBuffer responseBuffer = Context.getCurrentExecuteThread().receiveBuffer();
+        ByteBuffer responseBuffer =
+                Context.getCurrentExecuteThread().requestToServer(packer.getBuffer());
         CUBRIDUnpacker unpacker = new CUBRIDUnpacker(responseBuffer);
 
         Header header = new Header(unpacker);
@@ -184,20 +182,21 @@ public class ClassAccess {
         // compileIdRef[0] to the stored compile_id and returns the ocode bytes (the ocode column is
         // a base64-encoded jar).
         CUBRIDPacker packer = new CUBRIDPacker(ByteBuffer.allocate(1024));
+        ByteBuffer responseBuffer;
         if (duringCompile) {
             // the compile handler dispatches on the explicit outer request code, so the payload
             // carries only the arguments
             packer.packString(mainClassName);
-            Context.getCurrentExecuteThread()
-                    .sendCommand(RequestCode.REQUEST_CODE_BY_NAME, packer.getBuffer());
+            responseBuffer =
+                    Context.getCurrentExecuteThread()
+                            .requestToServer(RequestCode.REQUEST_CODE_BY_NAME, packer.getBuffer());
         } else {
             // the executor's callback loop reads the request code from the payload
             packer.packInt(RequestCode.REQUEST_CODE_BY_NAME);
             packer.packString(mainClassName);
-            Context.getCurrentExecuteThread().sendCommand(packer.getBuffer());
+            responseBuffer = Context.getCurrentExecuteThread().requestToServer(packer.getBuffer());
         }
 
-        ByteBuffer responseBuffer = Context.getCurrentExecuteThread().receiveBuffer();
         CUBRIDUnpacker unpacker = new CUBRIDUnpacker(responseBuffer);
 
         Header header = new Header(unpacker);
@@ -223,9 +222,7 @@ public class ClassAccess {
     private static byte[] getObjectCodeBytes() throws IOException, TypeMismatchException {
         byte[] jar = null;
 
-        sendGetCodeAttr("ocode");
-
-        Value val = receiveCodeAttrValue();
+        Value val = getCodeAttrValue("ocode");
         if (val != null) {
             String base64Str = val.toString();
             jar = Base64.getDecoder().decode(base64Str);
@@ -234,15 +231,13 @@ public class ClassAccess {
         return jar;
     }
 
-    private static void sendGetCodeAttr(String attr_name) throws IOException {
+    private static Value getCodeAttrValue(String attr_name)
+            throws IOException, TypeMismatchException {
         CUBRIDPacker packer = new CUBRIDPacker(ByteBuffer.allocate(1024));
         packer.packInt(RequestCode.REQUEST_CODE_ATTR);
         packer.packString(attr_name);
-        Context.getCurrentExecuteThread().sendCommand(packer.getBuffer());
-    }
-
-    private static Value receiveCodeAttrValue() throws IOException, TypeMismatchException {
-        ByteBuffer responseBuffer = Context.getCurrentExecuteThread().receiveBuffer();
+        ByteBuffer responseBuffer =
+                Context.getCurrentExecuteThread().requestToServer(packer.getBuffer());
         CUBRIDUnpacker unpacker = new CUBRIDUnpacker(responseBuffer);
 
         Header header = new Header(unpacker);

@@ -57,10 +57,9 @@ public class ServerAPI {
             CUBRIDPacker packer = new CUBRIDPacker(ByteBuffer.allocate(1024));
             SqlSemanticsRequest request = new SqlSemanticsRequest(sqlTexts);
             packer.packPackableObject(request);
-            Context.getCurrentExecuteThread()
-                    .sendCommand(RequestCode.REQUEST_SQL_SEMANTICS, packer.getBuffer());
-
-            ByteBuffer responseBuffer = Context.getCurrentExecuteThread().receiveBuffer();
+            ByteBuffer responseBuffer =
+                    Context.getCurrentExecuteThread()
+                            .requestToServer(RequestCode.REQUEST_SQL_SEMANTICS, packer.getBuffer());
             CUBRIDUnpacker unpacker = new CUBRIDUnpacker(responseBuffer);
 
             Header header = new Header(unpacker);
@@ -85,10 +84,10 @@ public class ServerAPI {
             CUBRIDPacker packer = new CUBRIDPacker(ByteBuffer.allocate(1024));
             GlobalSemanticsRequest request = new GlobalSemanticsRequest(questions);
             packer.packPackableObject(request);
-            Context.getCurrentExecuteThread()
-                    .sendCommand(RequestCode.REQUEST_GLOBAL_SEMANTICS, packer.getBuffer());
-
-            ByteBuffer responseBuffer = Context.getCurrentExecuteThread().receiveBuffer();
+            ByteBuffer responseBuffer =
+                    Context.getCurrentExecuteThread()
+                            .requestToServer(
+                                    RequestCode.REQUEST_GLOBAL_SEMANTICS, packer.getBuffer());
             CUBRIDUnpacker unpacker = new CUBRIDUnpacker(responseBuffer);
 
             Header header = new Header(unpacker);

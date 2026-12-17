@@ -68,10 +68,8 @@ public class SUConnection {
     }
 
     public CUBRIDUnpacker request(ByteBuffer buffer) throws IOException, SQLException {
-        Context.getCurrentExecuteThread().sendCommand(buffer);
+        ByteBuffer responseBuffer = Context.getCurrentExecuteThread().requestToServer(buffer);
         buffer.clear();
-
-        ByteBuffer responseBuffer = Context.getCurrentExecuteThread().receiveBuffer();
 
         CUBRIDUnpacker unpacker = new CUBRIDUnpacker(responseBuffer);
 
