@@ -252,7 +252,8 @@ extern void vacuum_rv_redo_append_data_dump (FILE * fp, int length, void *data);
 extern int vacuum_rv_redo_start_job (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 
 extern int vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, int n_heap_objects,
-			     MVCCID threshold_mvccid, HFID * hfid, bool * reusable, bool was_interrupted);
+			     MVCCID threshold_mvccid, HFID * hfid, bool * reusable, bool was_interrupted,
+			     bool * had_ignored_error);
 extern int vacuum_rv_redo_vacuum_heap_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int vacuum_rv_redo_remove_ovf_insid (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int vacuum_rv_undo_vacuum_heap_record (THREAD_ENTRY * thread_p, LOG_RCV * rcv);

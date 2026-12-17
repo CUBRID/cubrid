@@ -1633,8 +1633,14 @@ vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID threshold_m
 	  object_count++;
 	}
       /* Vacuum page. */
+      bool had_ignored_error = false;
       error_code =
-	vacuum_heap_page (thread_p, page_ptr, object_count, threshold_mvccid, &hfid, &reusable, was_interrupted);
+	vacuum_heap_page (thread_p, page_ptr, object_count, threshold_mvccid, &hfid, &reusable, was_interrupted,
+			  &had_ignored_error);
+      if (had_ignored_error && can_narrow != NULL)
+	{
+	  *can_narrow = false;
+	}
       if (error_code == ER_VACUUM_OOS_LOOKUP_DEFERRED)
 	{
 	  /* The first deferral decides the block. Every page of this heap would wait for its header again, so a later
@@ -1716,10 +1722,11 @@ vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID threshold_m
  * hfid (in/out)         : Heap file identifier
  * reusable (in/out)	 : True if object slots are reusable.
  * was_interrutped (in)  : True if same job was executed and interrupted.
+ * had_ignored_error (out): Set to true if a record-level vacuum failure was swallowed in Release mode.
  */
 int
 vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, int n_heap_objects,
-		  MVCCID threshold_mvccid, HFID * hfid, bool * reusable, bool was_interrupted)
+		  MVCCID threshold_mvccid, HFID * hfid, bool * reusable, bool was_interrupted, bool * had_ignored_error)
 {
   VACUUM_HEAP_HELPER helper;	/* Vacuum heap helper. */
   HEAP_PAGE_VACUUM_STATUS page_vacuum_status;	/* Current page vacuum status. */
@@ -1727,6 +1734,11 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
   int obj_index = 0;		/* Index used to iterate the object array. */
 
   VACUUM_OOS_EMPTIED_PAGES oos_emptied_pages;
+
+  if (had_ignored_error != NULL)
+    {
+      *had_ignored_error = false;
+    }
 
   /* Assert expected arguments. */
   assert (heap_objects != NULL);
@@ -1913,6 +1925,10 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 	    }
 	  if (error_code != NO_ERROR)
 	    {
+	      if (had_ignored_error != NULL)
+		{
+		  *had_ignored_error = true;
+		}
 	      vacuum_er_log_error (VACUUM_ER_LOG_HEAP,
 				   "Failed to vacuum object at %d|%d|%d.", helper.home_vpid.volid,
 				   helper.home_vpid.pageid, helper.crt_slotid);
@@ -9711,6 +9727,10 @@ vacuum_shutdown_sequence::check_shutdown_request ()
 // *INDENT-ON*
 
 // *INDENT-OFF*
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+static std::atomic<void (*) (VACUUM_LOG_BLOCKID)> vacuum_Oos_retry_filter_before_rerun_hook { NULL };
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+
 static const VACUUM_OOS_DEFERRED_HEAPS *
 vacuum_oos_retry_filter_prepare_block (VACUUM_LOG_BLOCKID blockid, bool was_interrupted, bool sa_mode_partial_block,
 				       VACUUM_OOS_DEFERRED_HEAPS * retry_heaps)
@@ -9723,6 +9743,13 @@ vacuum_oos_retry_filter_prepare_block (VACUUM_LOG_BLOCKID blockid, bool was_inte
     {
       return NULL;
     }
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  if (void (*hook) (VACUUM_LOG_BLOCKID) =
+      vacuum_Oos_retry_filter_before_rerun_hook.load (std::memory_order_acquire))
+    {
+      hook (blockid);
+    }
+#endif /* CUBRID_UNIT_TEST_ENABLED */
   vacuum_er_log (VACUUM_ER_LOG_WORKER | VACUUM_ER_LOG_JOBS,
 		 "vacuum_process_log_block (): rerun block %lld for %zu deferred heap(s).",
 		 (long long int) blockid, retry_heaps->size ());
@@ -9795,6 +9822,12 @@ std::size_t
 bridge_vacuum_oos_retry_filter_tracked_count (void)
 {
   return vacuum_Oos_retry_filter.tracked_block_count ();
+}
+
+void
+bridge_vacuum_oos_retry_filter_set_before_rerun_hook (void (*hook) (VACUUM_LOG_BLOCKID))
+{
+  vacuum_Oos_retry_filter_before_rerun_hook.store (hook, std::memory_order_release);
 }
 /* *INDENT-ON* */
 #endif /* CUBRID_UNIT_TEST_ENABLED */

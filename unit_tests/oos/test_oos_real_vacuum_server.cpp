@@ -83,6 +83,7 @@
 /* bridge functions defined in oos_file.cpp and vacuum.c */
 int bridge_oos_get_max_chunk_size_within_page ();
 std::size_t bridge_vacuum_oos_retry_filter_tracked_count (void);
+void bridge_vacuum_oos_retry_filter_set_before_rerun_hook (void (*hook) (VACUUM_LOG_BLOCKID));
 
 // ============================================================================
 // Heap RECDES builders
@@ -2569,6 +2570,24 @@ TEST_F (OosRealVacuumHeaderHeld, DroppedDeferredHeapCompletesBlockAndClearsFilte
 		    << "); set CUBRID_ER_LOG_VACUUM=" << VACUUM_NARROW_RETRY_LOG_MASK;
     }
 
+  static std::mutex drop_sync_mutex;
+  static std::condition_variable drop_sync_cv;
+  static VACUUM_LOG_BLOCKID drop_sync_block = VACUUM_NULL_LOG_BLOCKID;
+  static bool drop_sync_paused = false;
+  static bool drop_sync_released = false;
+
+  auto pause_before_rerun = [] (VACUUM_LOG_BLOCKID rerun_block)
+  {
+    std::unique_lock<std::mutex> lock (drop_sync_mutex);
+    if (rerun_block != drop_sync_block)
+      {
+	return;
+      }
+    drop_sync_paused = true;
+    drop_sync_cv.notify_all ();
+    drop_sync_cv.wait_for (lock, std::chrono::seconds (20), [] { return drop_sync_released; });
+  };
+
   HFID tmp_hfid = HFID_INITIALIZER;
   HEAP_SCANCACHE tmp_scan_cache;
   bool tmp_scan_started = false;
@@ -2576,6 +2595,12 @@ TEST_F (OosRealVacuumHeaderHeld, DroppedDeferredHeapCompletesBlockAndClearsFilte
   PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &tmp_hfid);
   scope_exit cleanup ([&] () noexcept
   {
+    bridge_vacuum_oos_retry_filter_set_before_rerun_hook (NULL);
+    {
+      std::lock_guard<std::mutex> lock (drop_sync_mutex);
+      drop_sync_released = true;
+    }
+    drop_sync_cv.notify_all ();
     er_clear ();
     if (header_watcher.pgptr != NULL)
       {
@@ -2618,17 +2643,28 @@ TEST_F (OosRealVacuumHeaderHeld, DroppedDeferredHeapCompletesBlockAndClearsFilte
   VPID tmp_header_vpid = { tmp_hfid.hpgid, tmp_hfid.vfid.volid };
   PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &tmp_hfid);
   ASSERT_EQ (pgbuf_ordered_fix (thread_p, &tmp_header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher), NO_ERROR);
+  {
+    std::lock_guard<std::mutex> lock (drop_sync_mutex);
+    drop_sync_block = block;
+    drop_sync_paused = false;
+    drop_sync_released = false;
+  }
+  bridge_vacuum_oos_retry_filter_set_before_rerun_hook (pause_before_rerun);
   ASSERT_TRUE (fill_log_past (block + 1));
   flush_log ();
 
-  const bool rerun = wait_for_vacuum ([this, block] { return interrupted_runs (block) >= 2; }, 20);
+  const bool paused_before_rerun = wait_for_vacuum ([&]
+  {
+    std::lock_guard<std::mutex> lock (drop_sync_mutex);
+    return drop_sync_paused;
+  }, 20);
   const std::size_t tracked_while_held = bridge_vacuum_oos_retry_filter_tracked_count ();
 
   const std::string dropped_file_tag = "in file " + std::to_string (tmp_hfid.vfid.volid) + "|"
 				       + std::to_string (tmp_hfid.vfid.fileid) + ". Log record info:";
   const std::string rerun_tag = "rerun block " + std::to_string (block) + " for 1 deferred heap(s).";
 
-  /* End scan cache before releasing the header so xheap_destroy + commit run with minimal delay. */
+  /* End scan cache and drop the heap while the narrowed rerun is paused before its log-record scan. */
   (void) heap_scancache_end (thread_p, &tmp_scan_cache);
   tmp_scan_started = false;
   const size_t log_before_drop = server_log ().size ();
@@ -2639,10 +2675,17 @@ TEST_F (OosRealVacuumHeaderHeld, DroppedDeferredHeapCompletesBlockAndClearsFilte
   HFID_SET_NULL (&tmp_hfid);
   commit_current_tran ();
 
+  bridge_vacuum_oos_retry_filter_set_before_rerun_hook (NULL);
+  {
+    std::lock_guard<std::mutex> lock (drop_sync_mutex);
+    drop_sync_released = true;
+  }
+  drop_sync_cv.notify_all ();
+
   const bool filter_cleared = wait_for_vacuum ([] { return bridge_vacuum_oos_retry_filter_tracked_count () == 0U; }, 15);
   const std::string drop_log = server_log ().substr (log_before_drop);
 
-  ASSERT_TRUE (rerun);
+  ASSERT_TRUE (paused_before_rerun);
   EXPECT_GE (tracked_while_held, 1U);
   EXPECT_TRUE (filter_cleared);
   EXPECT_GE (count_occurrences (drop_log, rerun_tag), 1);
