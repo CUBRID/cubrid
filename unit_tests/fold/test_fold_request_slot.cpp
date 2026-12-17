@@ -35,7 +35,7 @@ namespace
     return server_environment::instance ();
   }
 
-  // A csql statement in the background; its wall time and its output when it ends.
+  // A csql statement of the user u_sleep in the background.
   struct statement
   {
     pid_t pid = -1;
@@ -43,23 +43,9 @@ namespace
 
     explicit statement (const std::string &sql)
     {
-      pid = R ().spawn ({"bash", "-c", "s=$(date +%s%N); csql -u dba -c \"$1\" \"$2\"; echo \"ELAPSED $(( ($(date +%s%N) - s) / 1000000 ))\"",
-			 "bash", sql, R ().db}, file);
+      pid = R ().spawn ({"csql", "-u", "u_sleep", "-c", sql, R ().db}, file);
     }
 
-    // Milliseconds the statement took; -1 when it reported an error.
-    long finish ()
-    {
-      root::wait (pid);
-      const std::string text = read_file (file);
-      const size_t elapsed = text.rfind ("ELAPSED ");
-      if (text.find ("ERROR") != std::string::npos || elapsed == std::string::npos)
-	{
-	  ADD_FAILURE () << text;
-	  return -1;
-	}
-      return atol (text.c_str () + elapsed + 8);
-    }
   };
 
   long statistic (const std::string &name)
@@ -76,10 +62,6 @@ namespace
     return -1;
   }
 
-  long quick_statement ()
-  {
-    return statement ("select 1").finish ();
-  }
 }
 
 class FoldRequestSlot : public ::testing::Test
@@ -87,30 +69,47 @@ class FoldRequestSlot : public ::testing::Test
   protected:
     static void SetUpTestSuite ()
     {
-      ASSERT_EQ (R ().csql ({"-c", "create table t (id int primary key, v int); insert into t values (1,0),(2,0),(3,0)"}, "").status, 0);
+      ASSERT_EQ (R ().csql ({"-c", "create table t (id int primary key, v int); insert into t values (1,0),(2,0),(3,0); "
+			     "create user u_sleep; grant select on t to u_sleep"}, "").status, 0);
     }
 };
 
-// Six statements that sleep on two slots: none waits for another to end, a new statement starts at
-// once, and the pool is back at two slots afterwards.
+// Six statements that sleep on two slots: all six sleep in the server at once, a new statement runs while they
+// sleep, and the pool is back at two slots once they end. No wall time is measured: the sleepers sleep until the
+// test kills their transactions, so a statement held up by them would end only after one of them did.
 TEST_F (FoldRequestSlot, SleepingStatementsHoldUpNobody)
 {
   std::vector<statement> sleepers;
   for (int i = 0; i < 6; i++)
     {
-      sleepers.emplace_back ("select sleep(v+4) from t where id=2");
+      sleepers.emplace_back ("select sleep(v+60) from dba.t where id=2");
     }
-  sleep (2);
-  EXPECT_LT (quick_statement (), 1500);
-  const long total = statistic ("concurrency_total"), busy = statistic ("concurrency_busy");
-  EXPECT_GE (total, 6);
-  EXPECT_GE (busy, 6);
+  // a sleeper waiting for another's slot holds none, so the six are busy at once only when none waits
+  EXPECT_TRUE (wait_for ([] { return statistic ("concurrency_busy") >= 6; }, 30));
+  EXPECT_GE (statistic ("concurrency_total"), 6);
+  EXPECT_EQ (R ().csql ({"-c", "select 1"}, "").status, 0);
   for (auto &s : sleepers)
     {
-      EXPECT_LT (s.finish (), 7000);	// 4 seconds of sleep each; one that waited for another's slot takes 8
+      EXPECT_TRUE (root::running (s.pid)) << read_file (s.file);
     }
-  sleep (3);
-  EXPECT_EQ (statistic ("concurrency_total"), 2);
+  // the kill interrupts the sleeps (csql -c has no SIGINT handler: a signal ends csql, not its statement); tranlist
+  // names the database user, killtran's --kill-user-name the OS login
+  std::string indexes;
+  for (const auto &line : lines (R ().run ({"cubrid", "tranlist", R ().db}).output))
+    {
+      if (line.find (" U_SLEEP ") != std::string::npos)
+	{
+	  indexes += (indexes.empty () ? "" : ",") + std::to_string (atoi (line.c_str ()));
+	}
+    }
+  EXPECT_EQ (std::count (indexes.begin (), indexes.end (), ','), 5) << indexes;
+  const auto killed = R ().run ({"cubrid", "killtran", "--kill-transaction-index=" + indexes, "--force", R ().db});
+  EXPECT_EQ (killed.status, 0) << killed.output;
+  for (auto &s : sleepers)
+    {
+      root::wait (s.pid);
+    }
+  EXPECT_TRUE (wait_for ([] { return statistic ("concurrency_total") == 2; }, 30));
 }
 
 // max_request_concurrency may not be below the number of CPUs the server sees: the server (and what it starts)
@@ -142,5 +141,6 @@ class two_cpu_server : public server_environment
 int
 main (int argc, char **argv)
 {
-  return fold_test::run_all (argc, argv, new two_cpu_server ("fslot", "max_request_concurrency=2\nstored_procedure=yes\n"));
+  return fold_test::run_all (argc, argv, new two_cpu_server ("fslot",
+			     "max_request_concurrency=2\nstored_procedure=yes\n"));
 }

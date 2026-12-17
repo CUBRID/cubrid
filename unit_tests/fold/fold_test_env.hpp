@@ -98,6 +98,21 @@ namespace fold_test
   }
 
   // The lines of `text` that match `pattern` as a whole (std::regex has no multi-line anchors before C++17).
+  // Polls `predicate` until it holds or `seconds` pass: a test waits for what it checks, not for a time.
+  template <typename P> bool wait_for (P predicate, double seconds)
+  {
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::duration<double> (seconds);
+    while (std::chrono::steady_clock::now () < deadline)
+      {
+	if (predicate ())
+	  {
+	    return true;
+	  }
+	usleep (200 * 1000);
+      }
+    return predicate ();
+  }
+
   inline std::vector<std::string> matching_lines (const std::string &text, const std::string &pattern)
   {
     const std::regex re (pattern);
@@ -522,6 +537,13 @@ namespace fold_test
 	return pid;
       }
 
+      // Has a spawned program not ended yet? (Leaves an ended one to wait.)
+      static bool running (pid_t pid)
+      {
+	siginfo_t info = {};
+	return waitid (P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == 0;
+      }
+
       // The exit status of a spawned program; 128 + signal when a signal ended it.
       static int wait (pid_t pid)
       {
@@ -810,6 +832,21 @@ namespace fold_test
       void interrupt ()
       {
 	kill (pid, SIGINT);
+      }
+
+      // Does the program read its terminal a key at a time (ICANON off), as a pager waits for a key?
+      bool reads_keys () const
+      {
+	struct termios mode;
+	return tcgetattr (m_fd, &mode) == 0 && (mode.c_lflag & ICANON) == 0;
+      }
+
+      // Ends the terminal's input as script(1) does when its own input ends: VEOF, which a line read takes for the
+      // end of input. A program that has ended already has no input to end.
+      void end_input ()
+      {
+	const char eof = 4;
+	(void) !write (m_fd, &eof, 1);
       }
 
       // Reads until the program ends (or `seconds` pass) and returns its exit status; `all` gets what it printed.

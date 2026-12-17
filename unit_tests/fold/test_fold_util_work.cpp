@@ -106,15 +106,23 @@ namespace
     compare_run (name, file, root::wait (pid));
   }
 
-  // The tool on a terminal, `keys` typed when its pager asks.
-  void on_terminal (const std::string &name, const std::vector<std::string> &args, const std::string &keys)
+  // The tool on a terminal, `keys` typed once its pager waits for a key (it prints its question first). With
+  // `input_ends` the terminal's input then ends once the prompt reads a line, where a pager would take it for a key.
+  void on_terminal (const char *suite, const std::string &name, const std::vector<std::string> &args,
+		    const std::string &keys, bool input_ends = false)
   {
     terminal t (R (), args);
-    std::string shown, all;
+    std::string shown, prompted, all;
     EXPECT_TRUE (t.read_until ("to continue", 20, shown));	// the pager's question: the keys answer it
+    EXPECT_TRUE (wait_for ([&t] { return t.reads_keys (); }, 20));
     t.type (keys);
+    if (input_ends)
+      {
+	EXPECT_TRUE (t.read_until ("Enter transaction id", 20, prompted));
+	t.end_input ();
+      }
     const int status = t.finish (15, all);
-    all = shown + all;
+    all = shown + prompted + all;
     std::string text;
     for (char ch : all)
       {
@@ -124,8 +132,8 @@ namespace
 	  }
       }
     golden::replace_all (text, "\x1b[2K", "<ERASE>");
-    golden::compare (SUITE, name + ".tty", golden::normalize (R (), text));
-    golden::compare (SUITE, name + ".rc", std::to_string (status) + "\n");
+    golden::compare (suite, name + ".tty", golden::normalize (R (), text));
+    golden::compare (suite, name + ".rc", std::to_string (status) + "\n");
   }
 
   void make_tables ()
@@ -376,40 +384,23 @@ TEST_F (FoldUtilWorkFlashback, SummaryIsPagedOnTerminal)
       sql ("INSERT INTO t1 VALUES (" + std::to_string (a) + ", 'k')");
     }
   sleep (2);	// the summary's range ends at the second the tool starts in
-  on_terminal ("fb20", {"cubrid", "flashback", DB (), "dba.t1"}, "x-1\n");
-  on_terminal ("fb21", {"cubrid", "flashback", DB (), "dba.t1"}, "q-1\n");
-  on_terminal ("fb22", {"cubrid", "flashback", DB (), "dba.t1"}, "x" + trids[0] + "\n");
+  on_terminal (SUITE, "fb20", {"cubrid", "flashback", DB (), "dba.t1"}, "x-1\n");
+  on_terminal (SUITE, "fb21", {"cubrid", "flashback", DB (), "dba.t1"}, "q-1\n");
+  on_terminal (SUITE, "fb22", {"cubrid", "flashback", DB (), "dba.t1"}, "x" + trids[0] + "\n");
 }
 
-// The same keys through script(1) fed by a pipe, which ends the terminal's input two seconds after
-// the keys: the prompt then reads the end of input where the test above lets it time out.
+// The same keys on a terminal whose input then ends, as script(1) fed by a pipe ends it: the prompt reads the end
+// of input where the test above lets it time out.
 TEST_F (FoldUtilWorkFlashback, SummaryOnTerminalWhoseInputEnds)
 {
   for (int a = 11; a <= 16; a++)
     {
       sql ("INSERT INTO t1 VALUES (" + std::to_string (a) + ", 'k')");
     }
-  sleep (2);
-  const auto through_script = [] (const std::string &name, const std::string &keys)
-  {
-    fs::create_directories (R ().dir / "tmp" / "cwd");
-    const auto ran = R ().run ({"bash", "-c", "{ sleep 2; printf \"$1\"; sleep 2; } | script -qec \"$2\" /dev/null",
-				"bash", keys, "cubrid flashback " + DB () + " dba.t1"}, "", 55, R ().dir / "tmp" / "cwd");
-    std::string text;
-    for (char ch : ran.output)
-      {
-	if (ch != '\r')
-	  {
-	    text += ch;
-	  }
-      }
-    golden::replace_all (text, "\x1b[2K", "<ERASE>");
-    golden::compare (STATE_SUITE, name + ".tty", golden::normalize (R (), text));
-    golden::compare (STATE_SUITE, name + ".rc", std::to_string (ran.status) + "\n");
-  };
-  through_script ("fb20", "x-1\\n");
-  through_script ("fb21", "q-1\\n");
-  through_script ("fb22", "x" + trids[0] + "\\n");
+  sleep (2);	// the summary's range ends at the second the tool starts in
+  on_terminal (STATE_SUITE, "fb20", {"cubrid", "flashback", DB (), "dba.t1"}, "x-1\n", true);
+  on_terminal (STATE_SUITE, "fb21", {"cubrid", "flashback", DB (), "dba.t1"}, "q-1\n", true);
+  on_terminal (STATE_SUITE, "fb22", {"cubrid", "flashback", DB (), "dba.t1"}, "x" + trids[0] + "\n", true);
 }
 
 TEST_F (FoldUtilWork, Checksumdb)

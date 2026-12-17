@@ -45,20 +45,6 @@ namespace
     return (R ().dir / "tmp" / name).string ();
   }
 
-  template <typename P> bool wait_for (P predicate, double seconds)
-  {
-    const auto deadline = std::chrono::steady_clock::now () + std::chrono::duration<double> (seconds);
-    while (std::chrono::steady_clock::now () < deadline)
-      {
-	if (predicate ())
-	  {
-	    return true;
-	  }
-	usleep (200 * 1000);
-      }
-    return predicate ();
-  }
-
   std::string transactions ()
   {
     return R ().run ({"cubrid", "tranlist", "-s", R ().db}).output;
