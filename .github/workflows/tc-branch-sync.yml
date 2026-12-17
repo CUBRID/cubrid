@@ -203,6 +203,10 @@ jobs:
           
           KEY=$(grep -oE '[A-Z]+-[0-9]+' <<< "${PR_HEADER}" || true)
           JIRA_LINK="https://jira.cubrid.org/browse/${KEY:-CBRD-XXXXX}"
+          # Without an issue key, the body starts with the engine PR; only the form keeps the placeholder link.
+          TOP="Engine PR: ${ENGINE_REPO}#${PR_NUMBER}"
+          [ -z "${KEY}" ] || TOP="${JIRA_LINK}
+          ${TOP}"
           KIND=shell
           [ "${TC_REPO}" != cubrid-testcases ] || KIND=sql
 
@@ -213,8 +217,7 @@ jobs:
             --base "${TC_BASE_REF}" \
             --title "${TC_PR_TITLE}" \
             --draft \
-            --body "${JIRA_LINK}
-          Engine PR: ${ENGINE_REPO}#${PR_NUMBER}
+            --body "${TOP}
 
           <!--
           The bot makes the text between the two squash-message lines below the body of the squash commit on TC develop.
