@@ -2460,8 +2460,10 @@ xcache_entry_print_query_sha1 (XASL_CACHE_ENTRY * xcache_entry, char *sha1_query
       return;
     }
   key_tail += strlen (BIND_VARIANT_KEY_TAIL);
-  if (key_tail[0] != '\0' && strncmp (key_tail, SHARE_KEY_HEAD, strlen (SHARE_KEY_HEAD)) != 0)
+  if (key_tail[0] != '\0'
+      && (strncmp (key_tail, SHARE_KEY_HEAD, strlen (SHARE_KEY_HEAD)) != 0 || strchr (key_tail, '\'') != NULL))
     {
+      /* a closing quote after it: it is in a string of the query */
       return;
     }
 
