@@ -34,10 +34,13 @@
 #include "query_evaluator.h"
 #include "query_executor.h"
 #include "query_opfunc.h"
+#include "set_object.h"
 #include "stream_to_xasl.h"
 #include "xasl.h"
 #include "xasl_predicate.hpp"
 #include "xasl_unpack_info.hpp"
+
+#include <algorithm>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -108,6 +111,33 @@ struct pruning_bitset_iterator
 /* partition cache hash table */
 static MHT_TABLE *db_Partition_Ht = NULL;
 
+/* CBRD-28861: a range partitioned class's partitions ordered by their bounds, so that the partition of a value of the
+ * partition key's domain is found by a binary search instead of comparing the value with the partitions one by one
+ * (partition_prune_range). The bounds are peeked from the partitions' values, so a lookup belongs to the partitions
+ * array it was built for: the partition cache entry's, or the one a pruning context owns. */
+#define PARTITION_RANGE_LOOKUP_MIN_PARTITIONS 8	/* fewer partitions are compared one by one */
+#define PARTITION_RANGE_LOOKUP_BUILD_AFTER 16	/* searches before a context that owns its partitions builds a lookup,
+						 * which a statement that places a few rows does not pay for */
+
+typedef struct partition_range_bound PARTITION_RANGE_BOUND;
+struct partition_range_bound
+{
+  DB_VALUE min;			/* lower bound, inclusive; NULL: MINVALUE */
+  DB_VALUE max;			/* upper bound, exclusive; NULL: MAXVALUE */
+  int pos;			/* position of the partition: partitions[pos + 1] */
+};
+
+struct partition_range_lookup
+{
+  const OR_PARTITION *partitions;	/* the partitions array it was built for */
+  int count;			/* its count */
+  DB_TYPE key_type;		/* the partition key's domain the bounds were ordered by */
+  int collation_id;
+  PARTITION_RANGE_BOUND *bounds;	/* ascending by upper bound, which no two share; a partition's lower bound is not
+					 * below the previous one's upper bound. A MAXVALUE partition is the last. */
+  int bound_count;		/* number of partitions */
+};
+
 #define PARTITION_IS_CACHE_INITIALIZED() (db_Partition_Ht != NULL)
 
 typedef struct partition_cache_entry PARTITION_CACHE_ENTRY;
@@ -119,6 +149,8 @@ struct partition_cache_entry
   int count;			/* number of partitions */
 
   ATTR_ID attr_id;		/* attribute id of the partitioning key */
+
+  PARTITION_RANGE_LOOKUP *range_lookup;	/* range partitions ordered by their bounds, or NULL */
 };
 
 /* PRUNING_BITSET operations */
@@ -138,7 +170,13 @@ static int pruningset_to_spec_list (PRUNING_CONTEXT * pinfo, const PRUNING_BITSE
 /* pruning operations */
 static int partition_free_cache_entry_kv (const void *key, void *data, void *args);
 static int partition_free_cache_entry (PARTITION_CACHE_ENTRY * entry);
-static int partition_cache_pruning_context (PRUNING_CONTEXT * pinfo, bool * already_exists);
+static PARTITION_RANGE_LOOKUP *partition_range_lookup_build (PRUNING_CONTEXT * pinfo, const OR_PARTITION * partitions,
+							     int count);
+static void partition_range_lookup_free (PARTITION_RANGE_LOOKUP * lookup);
+static const PARTITION_RANGE_LOOKUP *partition_range_lookup_get (PRUNING_CONTEXT * pinfo);
+static bool partition_range_lookup_find (PRUNING_CONTEXT * pinfo, const DB_VALUE * val, const PRUNING_OP op,
+					 const PRUNING_TERM * term, int *pos, MATCH_STATUS * status);
+static int partition_cache_pruning_context (PRUNING_CONTEXT * pinfo, bool * in_cache);
 static bool partition_load_context_from_cache (PRUNING_CONTEXT * pinfo, bool * is_modified);
 static int partition_cache_entry_to_pruning_context (PRUNING_CONTEXT * pinfo, PARTITION_CACHE_ENTRY * entry_p);
 static PARTITION_CACHE_ENTRY *partition_pruning_context_to_cache_entry (PRUNING_CONTEXT * pinfo);
@@ -459,6 +497,9 @@ partition_free_cache_entry (PARTITION_CACHE_ENTRY * entry)
 
   if (entry != NULL)
     {
+      partition_range_lookup_free (entry->range_lookup);
+      entry->range_lookup = NULL;
+
       if (entry->partitions != NULL)
 	{
 	  int i;
@@ -507,6 +548,8 @@ partition_cache_entry_to_pruning_context (PRUNING_CONTEXT * pinfo, PARTITION_CAC
     }
 
   pinfo->partitions = entry_p->partitions;
+  pinfo->range_lookup = entry_p->range_lookup;
+  pinfo->owns_range_lookup = false;
 
   pinfo->attr_id = entry_p->attr_id;
 
@@ -539,6 +582,7 @@ partition_pruning_context_to_cache_entry (PRUNING_CONTEXT * pinfo)
     }
   entry_p->partitions = NULL;
   entry_p->count = 0;
+  entry_p->range_lookup = NULL;
 
   COPY_OID (&entry_p->class_oid, &pinfo->root_oid);
   entry_p->attr_id = pinfo->attr_id;
@@ -578,6 +622,9 @@ partition_pruning_context_to_cache_entry (PRUNING_CONTEXT * pinfo)
 	}
     }
 
+  /* every context read from the cache shares it; NULL: they compare a value with the partitions one by one */
+  entry_p->range_lookup = partition_range_lookup_build (pinfo, entry_p->partitions, entry_p->count);
+
   /* restore heap id */
   db_change_private_heap (pinfo->thread_p, old_heap_id);
 
@@ -616,15 +663,17 @@ error_return:
  * partition_cache_pruning_context () - cache a pruning context
  * return : error code or NO_ERROR
  * pinfo (in) : pruning context
- * exists (out) : return true if put into cache success,
- *                return false if the key already exists in hash map.
+ * in_cache (out) : true if the cache holds an entry of the class: the one put here, or one another thread put first;
+ *		    false if nothing was put (no cache, or the class is being modified by this transaction)
  */
 static int
-partition_cache_pruning_context (PRUNING_CONTEXT * pinfo, bool * already_exists)
+partition_cache_pruning_context (PRUNING_CONTEXT * pinfo, bool * in_cache)
 {
   PARTITION_CACHE_ENTRY *entry_p = NULL;
   OID *oid_key = NULL;
   const void *val;
+
+  *in_cache = false;
 
   if (!PARTITION_IS_CACHE_INITIALIZED ())
     {
@@ -661,13 +710,10 @@ partition_cache_pruning_context (PRUNING_CONTEXT * pinfo, bool * already_exists)
 
   if (val != entry_p)
     {
+      /* another thread put it first */
       partition_free_cache_entry (entry_p);
-      *already_exists = true;
     }
-  else
-    {
-      *already_exists = false;
-    }
+  *in_cache = true;
 
   csect_exit (pinfo->thread_p, CSECT_PARTITION_CACHE);
 
@@ -1697,6 +1743,368 @@ cleanup:
 }
 
 /*
+ * partition_range_lookup_order () - CBRD-28861: read range partitions' bounds and order them by their upper bounds
+ * return : true if the partitions order so that partition_range_lookup_find () finds the partition
+ *	    partition_prune_range () does
+ * pinfo (in)	   : pruning context
+ * domain (in)	   : the partition key's domain
+ * partitions (in) : the partitions array, partitions[0] the partitioned class
+ * bounds (out)	   : the partitions' bounds, one for each partition
+ * n (in)	   : number of partitions
+ *
+ * Note: The partitions must not overlap: a partition's lower bound is not below the upper bound of the partition before
+ *	 it, and only the first one starts at MINVALUE. The partition holding a value is then the first one whose upper
+ *	 bound is above it, if that one's lower bound is not above it.
+ */
+static bool
+partition_range_lookup_order (PRUNING_CONTEXT * pinfo, const TP_DOMAIN * domain, const OR_PARTITION * partitions,
+			      PARTITION_RANGE_BOUND * bounds, int n)
+{
+  bool ordered = true;
+  int k;
+
+  for (k = 0; k < n; k++)
+    {
+      DB_SEQ *values = partitions[k + 1].values;
+      PARTITION_RANGE_BOUND *bound = &bounds[k];
+
+      if (values == NULL || db_set_size (values) != 2 || set_get_element_nocopy (values, 0, &bound->min) != NO_ERROR
+	  || set_get_element_nocopy (values, 1, &bound->max) != NO_ERROR)
+	{
+	  return false;
+	}
+      /* peeked at the partition's values: never cleared */
+      bound->min.need_clear = false;
+      bound->max.need_clear = false;
+      bound->pos = k;
+
+      if ((!DB_IS_NULL (&bound->min)
+	   && !partition_types_agree (DB_VALUE_DOMAIN_TYPE (&bound->min), TP_DOMAIN_TYPE (domain)))
+	  || (!DB_IS_NULL (&bound->max)
+	      && !partition_types_agree (DB_VALUE_DOMAIN_TYPE (&bound->max), TP_DOMAIN_TYPE (domain))))
+	{
+	  return false;
+	}
+    }
+
+  /* MAXVALUE last; a comparison that fails leaves an order the checks below do not use */
+  /* *INDENT-OFF* */
+  std::stable_sort (bounds, bounds + n, [pinfo, &ordered] (const PARTITION_RANGE_BOUND &a,
+                                                           const PARTITION_RANGE_BOUND &b)
+    {
+      if (DB_IS_NULL (&a.max) || DB_IS_NULL (&b.max))
+        {
+          return !DB_IS_NULL (&a.max) && DB_IS_NULL (&b.max);
+        }
+      const DB_VALUE_COMPARE_RESULT result = partition_compare_key (pinfo, NULL, &a.max, &b.max);
+      if (result == DB_UNK)
+        {
+          ordered = false;
+        }
+      return result == DB_LT;
+    });
+  /* *INDENT-ON* */
+  if (!ordered)
+    {
+      return false;
+    }
+
+  for (k = 0; k < n; k++)
+    {
+      const PARTITION_RANGE_BOUND *bound = &bounds[k];
+      const PARTITION_RANGE_BOUND *prev = k > 0 ? &bounds[k - 1] : NULL;
+
+      if (DB_IS_NULL (&bound->max) && k != n - 1)
+	{
+	  /* two MAXVALUE partitions */
+	  return false;
+	}
+      /* prev->max is not MAXVALUE, which is only the last */
+      if (prev != NULL && !DB_IS_NULL (&bound->max)
+	  && partition_compare_key (pinfo, NULL, &prev->max, &bound->max) != DB_LT)
+	{
+	  return false;
+	}
+
+      if (DB_IS_NULL (&bound->min))
+	{
+	  if (prev != NULL)
+	    {
+	      /* only the first partition starts at MINVALUE */
+	      return false;
+	    }
+	}
+      else if (prev != NULL)
+	{
+	  const DB_VALUE_COMPARE_RESULT result = partition_compare_key (pinfo, NULL, &prev->max, &bound->min);
+	  if (result != DB_LT && result != DB_EQ)
+	    {
+	      return false;
+	    }
+	}
+    }
+
+  return true;
+}
+
+/*
+ * partition_range_lookup_build () - CBRD-28861: order range partitions by their bounds for
+ *				     partition_range_lookup_find ()
+ * return : the lookup, or NULL: the partitions are compared one by one (too few of them, bounds that do not order by
+ *	    the partition key's domain, no memory)
+ * pinfo (in)	   : pruning context, its partition predicate loaded
+ * partitions (in) : the partitions array, partitions[0] the partitioned class; the lookup peeks at its values, so it
+ *		     must be freed (partition_range_lookup_free) before them
+ * count (in)	   : its count
+ *
+ * Note: It is allocated with malloc, since a partition cache entry keeps it.
+ */
+static PARTITION_RANGE_LOOKUP *
+partition_range_lookup_build (PRUNING_CONTEXT * pinfo, const OR_PARTITION * partitions, int count)
+{
+  PARTITION_RANGE_LOOKUP *lookup = NULL;
+  PARTITION_RANGE_BOUND *bounds = NULL;
+  const TP_DOMAIN *domain = NULL;
+  const int n = count - 1;
+
+  if (pinfo->partition_type != DB_PARTITION_RANGE || n < PARTITION_RANGE_LOOKUP_MIN_PARTITIONS
+      || pinfo->partition_pred == NULL || pinfo->partition_pred->func_regu == NULL
+      || pinfo->partition_pred->func_regu->domain == NULL)
+    {
+      return NULL;
+    }
+  domain = pinfo->partition_pred->func_regu->domain;
+
+  lookup = (PARTITION_RANGE_LOOKUP *) malloc (sizeof (PARTITION_RANGE_LOOKUP));
+  bounds = (PARTITION_RANGE_BOUND *) malloc (n * sizeof (PARTITION_RANGE_BOUND));
+  if (lookup == NULL || bounds == NULL || !partition_range_lookup_order (pinfo, domain, partitions, bounds, n))
+    {
+      if (bounds != NULL)
+	{
+	  free_and_init (bounds);
+	}
+      if (lookup != NULL)
+	{
+	  free_and_init (lookup);
+	}
+      /* no error: pruning compares the value with the partitions one by one */
+      return NULL;
+    }
+
+  lookup->partitions = partitions;
+  lookup->count = count;
+  lookup->key_type = TP_DOMAIN_TYPE (domain);
+  lookup->collation_id = TP_DOMAIN_COLLATION (domain);
+  lookup->bounds = bounds;
+  lookup->bound_count = n;
+
+  return lookup;
+}
+
+/*
+ * partition_range_lookup_free () - free a lookup partition_range_lookup_build () built
+ * return : void
+ * lookup (in) : the lookup, or NULL
+ */
+static void
+partition_range_lookup_free (PARTITION_RANGE_LOOKUP * lookup)
+{
+  if (lookup == NULL)
+    {
+      return;
+    }
+
+  free_and_init (lookup->bounds);
+  free_and_init (lookup);
+}
+
+/*
+ * partition_range_lookup_get () - CBRD-28861: the lookup of the partitions a pruning context holds
+ * return : the lookup, or NULL: compare a value with the partitions one by one
+ * pinfo (in/out) : pruning context of range partitions
+ *
+ * Note: A context read from the partition cache uses the cache entry's. A context that owns its partitions builds one
+ *	 after PARTITION_RANGE_LOOKUP_BUILD_AFTER searches.
+ */
+static const PARTITION_RANGE_LOOKUP *
+partition_range_lookup_get (PRUNING_CONTEXT * pinfo)
+{
+  const PARTITION_RANGE_LOOKUP *lookup = pinfo->range_lookup;
+  const TP_DOMAIN *domain = NULL;
+
+  if (lookup == NULL)
+    {
+      /* a few partitions, or a part of them a caller prunes with for a while (partition_check_record_for_partition),
+       * builds none */
+      if (pinfo->is_from_cache || pinfo->range_lookup_searches < 0
+	  || PARTITIONS_COUNT (pinfo) < PARTITION_RANGE_LOOKUP_MIN_PARTITIONS)
+	{
+	  return NULL;
+	}
+      if (++pinfo->range_lookup_searches < PARTITION_RANGE_LOOKUP_BUILD_AFTER)
+	{
+	  return NULL;
+	}
+
+      lookup = partition_range_lookup_build (pinfo, pinfo->partitions, pinfo->count);
+      if (lookup == NULL)
+	{
+	  /* not again */
+	  pinfo->range_lookup_searches = -1;
+	  return NULL;
+	}
+      pinfo->range_lookup = lookup;
+      pinfo->owns_range_lookup = true;
+    }
+
+  /* a caller may prune with a part of the partitions for a while (partition_find_partition_for_load) */
+  if (lookup->partitions != pinfo->partitions || lookup->count != pinfo->count)
+    {
+      return NULL;
+    }
+
+  domain = pinfo->partition_pred->func_regu->domain;
+  if (TP_DOMAIN_TYPE (domain) != lookup->key_type || TP_DOMAIN_COLLATION (domain) != lookup->collation_id)
+    {
+      return NULL;
+    }
+
+  return lookup;
+}
+
+/*
+ * partition_range_lookup_find () - CBRD-28861: find the range partition of a value of the partition key's domain by a
+ *				    binary search over the partitions' upper bounds
+ * return : true if found as partition_prune_range () finds it; false: call partition_prune_range ()
+ * pinfo (in)	: pruning context of range partitions
+ * val (in)	: the value
+ * op (in)	: PO_EQ, or PO_IS_NULL for a NULL
+ * term (in)	: the term val comes from; only NULL (val has the partition key's domain) is searched
+ * pos (out)	: the partition's position (pinfo->partitions[*pos + 1]), or -1: no partition
+ * status (out) : match status, as partition_prune_range () returns it
+ */
+static bool
+partition_range_lookup_find (PRUNING_CONTEXT * pinfo, const DB_VALUE * val, const PRUNING_OP op,
+			     const PRUNING_TERM * term, int *pos, MATCH_STATUS * status)
+{
+  const PARTITION_RANGE_LOOKUP *lookup = NULL;
+  DB_VALUE_COMPARE_RESULT result;
+  int lo, hi;
+
+  *pos = -1;
+  *status = MATCH_NOT_FOUND;
+
+  /* a term compares by its own comparison (partition_compare_key), a list by its elements; a NULL is compared by an
+   * equality as the lowest value */
+  if (term != NULL || db_value_type_is_collection (val))
+    {
+      return false;
+    }
+  if (!(op == PO_EQ && !DB_IS_NULL (val)) && !(op == PO_IS_NULL && DB_IS_NULL (val)))
+    {
+      return false;
+    }
+
+  lookup = partition_range_lookup_get (pinfo);
+  if (lookup == NULL)
+    {
+      return false;
+    }
+
+  if (op == PO_IS_NULL)
+    {
+      /* the partition that starts at MINVALUE, which is the first */
+      if (DB_IS_NULL (&lookup->bounds[0].min))
+	{
+	  *pos = lookup->bounds[0].pos;
+	  *status = MATCH_OK;
+	}
+      return true;
+    }
+
+  if (!partition_types_agree (DB_VALUE_DOMAIN_TYPE (val), lookup->key_type))
+    {
+      return false;
+    }
+
+  /* the first partition whose upper bound is above the value */
+  lo = 0;
+  hi = lookup->bound_count;
+  while (lo < hi)
+    {
+      const int mid = lo + (hi - lo) / 2;
+      const DB_VALUE *max = &lookup->bounds[mid].max;
+
+      /* MAXVALUE is above every value */
+      result = DB_IS_NULL (max) ? DB_GT : partition_compare_key (pinfo, NULL, max, val);
+      if (result == DB_UNK)
+	{
+	  return false;
+	}
+      if (result == DB_GT)
+	{
+	  hi = mid;
+	}
+      else
+	{
+	  lo = mid + 1;
+	}
+    }
+
+  /* an equality no partition holds prunes them all, as partition_prune_range () */
+  *status = MATCH_OK;
+  if (lo < lookup->bound_count)
+    {
+      const DB_VALUE *min = &lookup->bounds[lo].min;
+
+      /* MINVALUE is below every value */
+      result = DB_IS_NULL (min) ? DB_LT : partition_compare_key (pinfo, NULL, min, val);
+      if (result == DB_UNK)
+	{
+	  *status = MATCH_NOT_FOUND;
+	  return false;
+	}
+      if (result != DB_GT)
+	{
+	  *pos = lookup->bounds[lo].pos;
+	}
+    }
+
+  return true;
+}
+
+#if !defined (NDEBUG)
+/*
+ * partition_range_lookup_check () - assert that partition_prune_range () finds what partition_range_lookup_find () found
+ * return : void
+ * pinfo (in)  : pruning context
+ * val (in)    : the value
+ * op (in)     : operator
+ * pos (in)    : the partition found, or -1
+ * status (in) : match status found
+ */
+static void
+partition_range_lookup_check (PRUNING_CONTEXT * pinfo, const DB_VALUE * val, const PRUNING_OP op, int pos,
+			      MATCH_STATUS status)
+{
+  PRUNING_BITSET pruned;
+  const int error_code = pinfo->error_code;
+  MATCH_STATUS scanned;
+
+  pruningset_init (&pruned, PARTITIONS_COUNT (pinfo));
+  scanned = partition_prune_range (pinfo, val, op, NULL, &pruned);
+  pinfo->error_code = error_code;
+
+  assert (scanned == status);
+  if (status == MATCH_OK)
+    {
+      assert (pruningset_popcount (&pruned) == (pos >= 0 ? 1 : 0));
+      assert (pos < 0 || pruningset_is_set (&pruned, pos));
+    }
+}
+#endif /* !NDEBUG */
+
+/*
  * partition_prune_db_val () - prune partitions using the given DB_VALUE
  * return : match status
  * pinfo (in)	   : pruning context
@@ -1715,7 +2123,24 @@ partition_prune_db_val (PRUNING_CONTEXT * pinfo, const DB_VALUE * val, const PRU
       return partition_prune_hash (pinfo, val, op, term, pruned);
 
     case DB_PARTITION_RANGE:
-      return partition_prune_range (pinfo, val, op, term, pruned);
+      {
+	MATCH_STATUS status = MATCH_NOT_FOUND;
+	int pos = -1;
+
+	/* CBRD-28861: the partition of a row's key by a binary search */
+	if (partition_range_lookup_find (pinfo, val, op, term, &pos, &status))
+	  {
+#if !defined (NDEBUG)
+	    partition_range_lookup_check (pinfo, val, op, pos, status);
+#endif /* !NDEBUG */
+	    if (pos >= 0)
+	      {
+		pruningset_add (pruned, pos);
+	      }
+	    return status;
+	  }
+	return partition_prune_range (pinfo, val, op, term, pruned);
+      }
 
     case DB_PARTITION_LIST:
       return partition_prune_list (pinfo, val, op, term, pruned);
@@ -3234,6 +3659,9 @@ partition_init_pruning_context (PRUNING_CONTEXT * pinfo)
   pinfo->use_join_values = false;
   pinfo->key_value_cached = false;
   pinfo->row_xasl = NULL;
+  pinfo->range_lookup = NULL;
+  pinfo->owns_range_lookup = false;
+  pinfo->range_lookup_searches = 0;
 }
 
 /*
@@ -3302,7 +3730,8 @@ partition_load_pruning_context (THREAD_ENTRY * thread_p, const OID * class_oid, 
   int error = NO_ERROR;
   OR_PARTITION *master = NULL;
   bool is_modified = false;
-  bool already_exists = false;
+  bool in_cache = false;
+  bool reloaded = false;
 
   if (pinfo == NULL)
     {
@@ -3386,11 +3815,13 @@ reload_from_cache:
 
   if (!is_modified)
     {
-      /* Cache the loaded info. If the call below is successful, pinfo will be returned holding the cached information */
-      partition_cache_pruning_context (pinfo, &already_exists);
+      /* Cache the loaded info, then read it back from the cache as later contexts do, so that pinfo holds the cache
+       * entry - its range lookup (CBRD-28861) included - rather than a copy of its own. Several threads may cache it
+       * at once: the cache keeps the first entry. Read it back once: if it has already left the cache, keep the
+       * loaded info. */
+      partition_cache_pruning_context (pinfo, &in_cache);
 
-      /* Multiple thread can reach here synchronously. In this case redo the action of load from cache. */
-      if (already_exists)
+      if (in_cache && !reloaded)
 	{
 	  heap_clear_partition_info (pinfo->thread_p, pinfo->partitions, pinfo->count);
 	  pinfo->partitions = NULL;
@@ -3398,6 +3829,7 @@ reload_from_cache:
 
 	  partition_free_partition_predicate (pinfo);
 
+	  reloaded = true;
 	  goto reload_from_cache;
 	}
     }
@@ -3436,6 +3868,14 @@ partition_clear_pruning_context (PRUNING_CONTEXT * pinfo)
       assert (false);
       return;
     }
+
+  if (pinfo->owns_range_lookup)
+    {
+      partition_range_lookup_free ((PARTITION_RANGE_LOOKUP *) pinfo->range_lookup);
+    }
+  pinfo->range_lookup = NULL;
+  pinfo->owns_range_lookup = false;
+  pinfo->range_lookup_searches = 0;
 
   if (!pinfo->is_from_cache)
     {
