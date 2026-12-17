@@ -49,17 +49,17 @@ using INTERNAL_LOB_LOCATOR = struct internal_lob_locator;
 struct internal_lob_reverse_writer
 {
   VFID lob_vfid;
-  char *chunk_buffer = NULL;		/* the unit being received */
-  int chunk_capacity = 0;		/* plain bytes of a full unit */
+  char *unit_buffer = NULL;		/* the unit being received */
+  int unit_capacity = 0;		/* plain bytes of a full unit */
   int chunk_payload = 0;		/* payload bytes of one OOS chunk */
   bool compress = false;		/* enable_string_compression when the value began */
   std::vector<char> encoded;		/* the unit as stored: header, stored bytes */
   DB_BIGINT total_bytes = 0;
   DB_BIGINT logical_length = 0;
   DB_BIGINT expected_offset = 0;
-  DB_BIGINT chunk_start = 0;
-  DB_BIGINT chunk_end = 0;
-  DB_BIGINT chunk_received = 0;
+  DB_BIGINT unit_start = 0;		/* where that unit is in the value */
+  DB_BIGINT unit_end = 0;
+  DB_BIGINT unit_received = 0;		/* its bytes received so far */
   DB_TYPE lob_type = DB_TYPE_NULL;
   OOS_CHAIN_WRITER chain;
   INTERNAL_LOB_LOCATOR locator;

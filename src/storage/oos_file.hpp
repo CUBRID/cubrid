@@ -31,7 +31,8 @@
 
 struct oos_record_header
 {
-  INT64 total_data_length;	/* total length of user data across all chunks (excluding OOS headers) */
+  INT64 total_data_length;	/* total length of user data across all chunks (excluding OOS headers); for an internal
+				 * LOB chain, the value's length before compression, not the bytes its chunks hold */
   int chunk_index;		/* 0-based index of this chunk in the chain */
   OID next_chunk_oid;		/* OID of next chunk, or NULL OID if this is the last */
   LOG_LSA next_chunk_stamp;	/* identity stamp the next chunk carries, or NULL_LSA if this is the last.

@@ -114,22 +114,22 @@ internal_lob_length_matches_stored (DB_BIGINT logical_length, DB_BIGINT stored_b
 static void
 internal_lob_reverse_writer_clear (INTERNAL_LOB_REVERSE_WRITER &writer)
 {
-  if (writer.chunk_buffer != NULL)
+  if (writer.unit_buffer != NULL)
     {
-      free_and_init (writer.chunk_buffer);
+      free_and_init (writer.unit_buffer);
     }
 
   VFID_SET_NULL (&writer.lob_vfid);
-  writer.chunk_capacity = 0;
+  writer.unit_capacity = 0;
   writer.chunk_payload = 0;
   writer.compress = false;
   std::vector<char> ().swap (writer.encoded);
   writer.total_bytes = 0;
   writer.logical_length = 0;
   writer.expected_offset = 0;
-  writer.chunk_start = 0;
-  writer.chunk_end = 0;
-  writer.chunk_received = 0;
+  writer.unit_start = 0;
+  writer.unit_end = 0;
+  writer.unit_received = 0;
   writer.lob_type = DB_TYPE_NULL;
   writer.chain = OOS_CHAIN_WRITER ();
   OID_SET_NULL (&writer.locator.oid);
@@ -329,17 +329,17 @@ internal_lob_remove_file (THREAD_ENTRY *thread_p, const VFID &lob_vfid)
 }
 
 static int
-internal_lob_reverse_allocate_chunk (INTERNAL_LOB_REVERSE_WRITER &writer)
+internal_lob_reverse_allocate_unit (INTERNAL_LOB_REVERSE_WRITER &writer)
 {
   DB_BIGINT payload_size;
 
-  payload_size = writer.chunk_end - writer.chunk_start;
-  if (payload_size <= 0 || payload_size > (DB_BIGINT) writer.chunk_capacity)
+  payload_size = writer.unit_end - writer.unit_start;
+  if (payload_size <= 0 || payload_size > (DB_BIGINT) writer.unit_capacity)
     {
       return internal_lob_set_generic_error ();
     }
 
-  if (writer.chunk_buffer != NULL)
+  if (writer.unit_buffer != NULL)
     {
       return NO_ERROR;
     }
@@ -348,8 +348,8 @@ internal_lob_reverse_allocate_chunk (INTERNAL_LOB_REVERSE_WRITER &writer)
    * unit until the head is written.
    * Not db_private_alloc (request-thread scoped): the writer survives across STREAM_SEND_DATA requests and a
    * later request may free this buffer on another thread. */
-  writer.chunk_buffer = (char *) malloc ((std::size_t) payload_size);
-  if (writer.chunk_buffer == NULL)
+  writer.unit_buffer = (char *) malloc ((std::size_t) payload_size);
+  if (writer.unit_buffer == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (std::size_t) payload_size);
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -361,7 +361,7 @@ internal_lob_reverse_allocate_chunk (INTERNAL_LOB_REVERSE_WRITER &writer)
     }
   catch (std::bad_alloc &)
     {
-      free_and_init (writer.chunk_buffer);
+      free_and_init (writer.unit_buffer);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      (std::size_t) INTERNAL_LOB_UNIT_HEADER_SIZE + (std::size_t) cubcompress::bound<cubcompress::LZ4> ((int) payload_size));
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -419,15 +419,15 @@ internal_lob_reverse_insert_chunk (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_
 static int
 internal_lob_reverse_flush_unit (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WRITER &writer)
 {
-  const DB_BIGINT plain_length = writer.chunk_end - writer.chunk_start;
-  const bool is_head = writer.chunk_start == 0;
+  const DB_BIGINT plain_length = writer.unit_end - writer.unit_start;
+  const bool is_head = writer.unit_start == 0;
   char *encoded = writer.encoded.data ();
   internal_lob_unit_header header;
   int encoded_length;
   int chunks;
   int error = NO_ERROR;
 
-  if (writer.chunk_buffer == NULL || plain_length <= 0 || writer.chunk_received != plain_length)
+  if (writer.unit_buffer == NULL || plain_length <= 0 || writer.unit_received != plain_length)
     {
       return internal_lob_set_generic_error ();
     }
@@ -438,7 +438,7 @@ internal_lob_reverse_flush_unit (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WR
     {
       /* the output room is the bound of the unit, so this fails only on a broken input */
       header.stored_length =
-	      cubcompress::compress<cubcompress::LZ4> (writer.chunk_buffer, header.plain_length,
+	      cubcompress::compress<cubcompress::LZ4> (writer.unit_buffer, header.plain_length,
 		  encoded + INTERNAL_LOB_UNIT_HEADER_SIZE,
 		  (int) writer.encoded.size () - INTERNAL_LOB_UNIT_HEADER_SIZE);
       if (header.stored_length <= 0)
@@ -450,7 +450,7 @@ internal_lob_reverse_flush_unit (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WR
   header.compressed = header.stored_length > 0 && header.stored_length < header.plain_length;
   if (!header.compressed)
     {
-      memcpy (encoded + INTERNAL_LOB_UNIT_HEADER_SIZE, writer.chunk_buffer, (std::size_t) header.plain_length);
+      memcpy (encoded + INTERNAL_LOB_UNIT_HEADER_SIZE, writer.unit_buffer, (std::size_t) header.plain_length);
       header.stored_length = header.plain_length;
     }
   encoded_length = INTERNAL_LOB_UNIT_HEADER_SIZE + header.stored_length;
@@ -475,7 +475,7 @@ internal_lob_reverse_flush_unit (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WR
     {
       return error;
     }
-  writer.chunk_received = 0;
+  writer.unit_received = 0;
 
   /* the chain head is the last chunk of the head unit, and only of it */
   if (writer.finished != is_head)
@@ -484,14 +484,14 @@ internal_lob_reverse_flush_unit (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WR
     }
   if (is_head)
     {
-      free_and_init (writer.chunk_buffer);
+      free_and_init (writer.unit_buffer);
       std::vector<char> ().swap (writer.encoded);
       return NO_ERROR;
     }
 
-  writer.chunk_end = writer.chunk_start;
-  writer.chunk_start = writer.chunk_end > (DB_BIGINT) writer.chunk_capacity
-		       ? writer.chunk_end - (DB_BIGINT) writer.chunk_capacity : 0;
+  writer.unit_end = writer.unit_start;
+  writer.unit_start = writer.unit_end > (DB_BIGINT) writer.unit_capacity
+		      ? writer.unit_end - (DB_BIGINT) writer.unit_capacity : 0;
   return NO_ERROR;
 }
 
@@ -534,15 +534,15 @@ internal_lob_reverse_insert_begin (THREAD_ENTRY *thread_p, const VFID &lob_vfid,
     }
 
   writer.lob_vfid = lob_vfid;
-  writer.chunk_capacity = internal_lob_unit_span (chunk_payload);
+  writer.unit_capacity = internal_lob_unit_span (chunk_payload);
   writer.chunk_payload = chunk_payload;
   writer.compress = prm_get_bool_value (PRM_ID_ENABLE_STRING_COMPRESSION);
   writer.total_bytes = total_bytes;
   writer.logical_length = logical_length;
   writer.expected_offset = total_bytes;
-  writer.chunk_end = total_bytes;
-  writer.chunk_start = total_bytes > (DB_BIGINT) writer.chunk_capacity
-		       ? total_bytes - (DB_BIGINT) writer.chunk_capacity : 0;
+  writer.unit_end = total_bytes;
+  writer.unit_start = total_bytes > (DB_BIGINT) writer.unit_capacity
+		      ? total_bytes - (DB_BIGINT) writer.unit_capacity : 0;
   writer.lob_type = lob_type;
   oos_chain_insert_begin (lob_vfid, total_bytes, (int) chunk_count, writer.chain);
   OID_SET_NULL (&writer.locator.oid);
@@ -579,29 +579,29 @@ internal_lob_reverse_insert_append (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE
       DB_BIGINT payload_offset;
       DB_BIGINT source_offset;
 
-      if (writer.chunk_end <= writer.chunk_start || range_end > writer.chunk_end
-	  || range_end <= writer.chunk_start)
+      if (writer.unit_end <= writer.unit_start || range_end > writer.unit_end
+	  || range_end <= writer.unit_start)
 	{
 	  return internal_lob_set_generic_error ();
 	}
 
-      error = internal_lob_reverse_allocate_chunk (writer);
+      error = internal_lob_reverse_allocate_unit (writer);
       if (error != NO_ERROR)
 	{
 	  return error;
 	}
 
-      piece_start = offset > writer.chunk_start ? offset : writer.chunk_start;
+      piece_start = offset > writer.unit_start ? offset : writer.unit_start;
       piece_size = range_end - piece_start;
-      payload_offset = piece_start - writer.chunk_start;
+      payload_offset = piece_start - writer.unit_start;
       source_offset = piece_start - offset;
 
-      memcpy (writer.chunk_buffer + (std::size_t) payload_offset,
+      memcpy (writer.unit_buffer + (std::size_t) payload_offset,
 	      chunk.data () + (std::size_t) source_offset, (std::size_t) piece_size);
-      writer.chunk_received += piece_size;
+      writer.unit_received += piece_size;
       range_end = piece_start;
 
-      if (range_end == writer.chunk_start)
+      if (range_end == writer.unit_start)
 	{
 	  error = internal_lob_reverse_flush_unit (thread_p, writer);
 	  if (error != NO_ERROR)
@@ -643,7 +643,7 @@ internal_lob_reverse_insert_end (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WR
       writer.finished = true;
     }
 
-  if (!writer.finished || OID_ISNULL (&writer.locator.oid) || writer.chunk_buffer != NULL
+  if (!writer.finished || OID_ISNULL (&writer.locator.oid) || writer.unit_buffer != NULL
       || !oos_chain_insert_done (writer.chain))
     {
       return internal_lob_set_generic_error ();
