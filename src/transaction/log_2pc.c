@@ -3361,8 +3361,7 @@ log_2pc_dblink_collect_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2
 
   prepared->gtrid = tdes->gtrid;
   if (dblink_global_tran_scan_own_rows (thread_p, tdes->gtrid, tdes->mvccinfo.id, log_2pc_dblink_collect_row,
-					prepared) != NO_ERROR
-      || prepared->error != NO_ERROR)
+					prepared) != NO_ERROR || prepared->error != NO_ERROR)
     {
       er_log_debug (ARG_FILE_LINE, "log_2pc_dblink_collect_prepared: gtrid = %d, the participants are left to the"
 		    " next restart: error %d\n", tdes->gtrid, er_errid ());
