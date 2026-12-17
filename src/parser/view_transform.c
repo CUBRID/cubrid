@@ -312,6 +312,7 @@ static int mq_copypush_sargable_terms_dblink (PARSER_CONTEXT * parser, PT_NODE *
 					      PT_NODE * new_query, FIND_ID_INFO * infop);
 static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
+static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
 static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
 static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
@@ -2499,8 +2500,19 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   /*****************************/
   /**** 1. MAIN QUERY CHECK ****/
   /*****************************/
+  /* do not rewrite vclass_query as a derived table if spec belongs to an insert statement: a derived table cannot be
+   * an insert target. INSERT does not read rows from its target, so the NO_MERGE and QUERY_CACHE hints of the view
+   * query below have nothing to apply to. The same holds for the target of a MERGE with an INSERT clause. */
+  if (mainquery->node_type == PT_INSERT)
+    {
+      /* pushable */
+      return PUSHABLE;
+    }
+
   /* NO_MERGE and QUERY_CACHE hint check */
-  if (subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+  if ((subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+      && !(mainquery->node_type == PT_MERGE && class_spec == mainquery->info.merge.into
+	   && mainquery->info.merge.insert.value_clauses != NULL))
     {
       return NON_PUSHABLE;
     }
@@ -2527,12 +2539,6 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
 				   || (orderby_for->node_type == PT_EXPR
 				       && !PT_EXPR_INFO_IS_FLAGED (orderby_for, PT_EXPR_INFO_ROWNUM_ONLY)));
 
-  /* do not rewrite vclass_query as a derived table if spec belongs to an insert statement. */
-  if (mainquery->node_type == PT_INSERT)
-    {
-      /* pushable */
-      return PUSHABLE;
-    }
   /* check for (non-pushable) spec set (spec set??) */
   if (class_spec->info.spec.entity_name != NULL && class_spec->info.spec.entity_name->node_type == PT_SPEC)
     {
@@ -6909,6 +6915,32 @@ mq_clear_or_derived_marks (PT_NODE * term)
 }
 
 /*
+ * mq_has_define_vars_in_select_list () - check if any item of the select list of a query, or of an argument of a set
+ *					   operation, assigns a session variable (':=')
+ *   return: true if found
+ *   parser(in):
+ *   query(in):
+ */
+static bool
+mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  switch (query->node_type)
+    {
+    case PT_SELECT:
+      return pt_has_define_vars (parser, query->info.query.q.select.list);
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      return (mq_has_define_vars_in_select_list (parser, query->info.query.q.union_.arg1)
+	      || mq_has_define_vars_in_select_list (parser, query->info.query.q.union_.arg2));
+
+    default:
+      return false;
+    }
+}
+
+/*
  * mq_copypush_sargable_terms_helper() -
  *   return:
  *   parser(in):
@@ -6928,6 +6960,7 @@ mq_clear_or_derived_marks (PT_NODE * term)
  * 2. subquery check
  *  - has inst num or orderby_num
  *  - has analytic functions
+ *  - assigns a session variable (':=') in any item of its select list
  *
  * 3. term check
  *  - on_cond term
@@ -6988,6 +7021,14 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 
   /* check inst num or orderby_num */
   if (pt_has_inst_in_where_and_select_list (parser, subquery))
+    {
+      return 0;
+    }
+
+  /* A session variable assigned in the select list is assigned once for each row the subquery generates. A pushed
+   * term, on any column, takes rows out before the assignment, so the variable would be assigned fewer times than
+   * with NO_PUSH_PRED. The view merge gives up on such a subquery too (mq_is_pushable_subquery ()). */
+  if (PT_IS_QUERY (subquery) && mq_has_define_vars_in_select_list (parser, subquery))
     {
       return 0;
     }
