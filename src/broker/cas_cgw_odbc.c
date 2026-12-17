@@ -1299,7 +1299,6 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	sql_bind_type = SQL_WVARCHAR;
 
 	value_list->cbValue = SQL_NULL_DATA;
-	value_list->string_val = value;
 
 	SQL_CHK_ERR (srv_handle->cgw_hstmt,
 		     SQL_HANDLE_STMT,
@@ -1307,8 +1306,7 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 						  bind_num,
 						  SQL_PARAM_INPUT,
 						  c_data_type,
-						  sql_bind_type, val_size + 1, 0, value_list->string_val, 0,
-						  &value_list->cbValue));
+						  sql_bind_type, val_size + 1, 0, NULL, 0, &value_list->cbValue));
       }
       break;
 
@@ -1352,7 +1350,13 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    c_data_type = SQL_C_CHAR;
 	    sql_bind_type = SQL_CHAR;
 
-	    value_list->string_val = value;
+	    /* value points into the request message, which is freed when the execute request ends */
+	    ALLOC_COPY_STRLEN (value_list->string_val, value);
+	    if (value_list->string_val == NULL)
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NO_MORE_MEMORY, 0);
+		return ER_INTERFACE_NO_MORE_MEMORY;
+	      }
 	    value_list->cbValue = SQL_NTS;
 
 	    SQL_CHK_ERR (srv_handle->cgw_hstmt,
@@ -2635,6 +2639,7 @@ cgw_free_bind_value (T_SRV_HANDLE * srv_handle)
 
   for (int i = 0; i < srv_handle->num_markers; i++)
     {
+      FREE_MEM (bind_value_list[i].string_val);
       FREE_MEM (bind_value_list[i].wchar_val);
     }
   FREE_MEM (srv_handle->cgw_bind_list);
