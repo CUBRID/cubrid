@@ -141,7 +141,7 @@ int css_Num_access_user = 0;
 static char css_Server_exec_path[PATH_MAX];
 static char **css_Server_argv;
 
-#define CSS_CONN_IDX(conn_arg) ((conn_arg) - css_Conn_array)
+#define CSS_CONN_IDX(conn_arg) ((int) ((conn_arg) - css_Conn_array))
 
 #define CSS_FREE_CONN_MSG "Free count = %d, head = %d"
 #define CSS_FREE_CONN_ARGS css_Num_free_conn, CSS_CONN_IDX (css_Free_conn_anchor)
@@ -1176,7 +1176,7 @@ css_connect_to_master_server (int master_port_id, const char *server_name, int n
       if (!css_tcp_setup_server_datagram (pname.c_str (), &socket_fd))
 	{
 	  (void) unlink (pname.c_str ());
-	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
+	  css_set_server_connect_error (server_name);
 	  goto fail_end;
 	}
       if (css_send_data (conn, rid, pname.c_str (), pname.length () + 1) != NO_ERRORS)

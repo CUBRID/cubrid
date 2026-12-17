@@ -1273,7 +1273,7 @@
 #define ER_ES_GENERAL                               -1016
 #define ER_ES_INVALID_PATH                          -1017
 #define ER_ES_COPY_TO_DIFFERENT_TYPE                -1018
-#define ER_ES_NO_LOB_PATH			    -1019
+#define ER_ES_NO_LOBFILE_PATH			    -1019
 #define ER_ES_FILE_NOT_FOUND                        -1020
 #define ER_LK_DEADLOCK_CYCLE_DETECTED		    -1021
 
@@ -1831,6 +1831,7 @@
 #define ER_SENSITIVITY_LABEL_NOT_FOUND              -1415
 #define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
 
+#define ER_CSS_UNIX_SOCKET_PATH_TOO_LONG            -1417
 #define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
 #define ER_QUERY_REPLACE_NOTICE                     -1419
 
@@ -1857,9 +1858,15 @@
 #define ER_HEAP_OOS_CHECK_BAD_REFERENCE             -1436
 #define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1437
 #define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1438
-#define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1439
+#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1439
+#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1440
+#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1441
+#define ER_INTERNAL_LOB_VALUE_GONE                   -1442
 
-#define ER_LAST_ERROR                               -1440
+#define ER_LOG_2PC_PREPARED_ONLY_END                -1443
+#define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1444
+
+#define ER_LAST_ERROR                               -1445
 
 /*
  * CAUTION!

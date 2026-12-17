@@ -107,6 +107,13 @@ net_init_env (char *port_name)
     }
 #endif /* WINDOWS */
 
+#if !defined(WINDOWS)
+  if (!ut_is_valid_unix_socket_path (port_name))
+    {
+      return INVALID_SOCKET;
+    }
+#endif /* !WINDOWS */
+
   /* get a Unix stream socket */
 #if defined(WINDOWS)
   sock_fd = socket (AF_INET, SOCK_STREAM, 0);
@@ -225,6 +232,11 @@ net_connect_proxy (void)
 
   /* FOR DEBUG */
   SHARD_ERR ("<CAS> connect to unixdoamin:[%s].\n", port_name);
+
+  if (!ut_is_valid_unix_socket_path (port_name))
+    {
+      return (INVALID_SOCKET);
+    }
 
   if ((fd = socket (AF_UNIX, SOCK_STREAM, 0)) < 0)
     return (INVALID_SOCKET);
