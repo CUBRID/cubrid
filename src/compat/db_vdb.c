@@ -4193,6 +4193,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		    {
 		      assert (er_errid () != NO_ERROR);
 		      err = er_errid ();
+		      /* no result will end the query */
+		      pt_end_query (parser, NULL_QUERY_ID);
 		    }
 		  break;
 		}
