@@ -88,6 +88,8 @@ struct heap_attrvalue
   bool rd_owns_memory;		/* the decoded value can hold a pointer that must be released */
   bool lazy_always_eager;	/* lazy mode: read this attribute now instead of deferring (column of the
 				 * first-evaluated predicate term, touched on nearly every row) */
+  bool oos_value_read;		/* an out-of-row value of this attribute was resolved since the flag was last
+				 * cleared; a heap scan's OOS read-ahead starts on it (scan_manager.c) */
 };
 
 typedef struct heap_cache_attrinfo HEAP_CACHE_ATTRINFO;

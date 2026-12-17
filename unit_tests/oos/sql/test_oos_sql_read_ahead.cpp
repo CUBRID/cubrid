@@ -22,6 +22,7 @@
 
 #include "test_oos_sql_heap_fixture.hpp"
 
+#include "heap_file.h"
 #include "page_buffer.h"
 #include "perf_monitor.h"
 
@@ -80,18 +81,28 @@ namespace
     return rc;
   }
 
+  /* Pages the read-ahead handed to the OS for one query; ahead_fixes gets the heap pages it looked at for that, the
+   * cost a scan without OOS values to hint must not pay. */
   static UINT64
-  measure_read_ahead_for_query (const char *sql, DB_BIGINT *out_val)
+  measure_read_ahead_for_query (const char *sql, DB_BIGINT *out_val, int *ahead_fixes = nullptr, bool cold = true)
   {
     THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
     EXPECT_NE (thread_p, nullptr);
 
-    EXPECT_EQ (pgbuf_flush_all (thread_p, NULL_VOLID), NO_ERROR);
-    EXPECT_EQ (pgbuf_invalidate_all (thread_p, NULL_VOLID), NO_ERROR);
+    if (cold)
+      {
+	EXPECT_EQ (pgbuf_flush_all (thread_p, NULL_VOLID), NO_ERROR);
+	EXPECT_EQ (pgbuf_invalidate_all (thread_p, NULL_VOLID), NO_ERROR);
+      }
 
+    (void) heap_test_exchange_ahead_fixes (0);
     UINT64 before = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_READ_AHEAD);
     EXPECT_EQ (exec_scalar_bigint (sql, out_val), NO_ERROR);
     UINT64 after = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_READ_AHEAD);
+    if (ahead_fixes != nullptr)
+      {
+	*ahead_fixes = heap_test_exchange_ahead_fixes (0);
+      }
     return (after >= before) ? (after - before) : 0;
   }
 
@@ -143,6 +154,7 @@ class OosSqlReadAhead : public OosSqlHeapFixture
       exec_sql ("DROP TABLE IF EXISTS t_oos_ra_inline");
       exec_sql ("DROP TABLE IF EXISTS t_oos_ra_alter");
       exec_sql ("DROP TABLE IF EXISTS t_oos_ra_outer");
+      exec_sql ("DROP TABLE IF EXISTS t_oos_ra_lob");
       db_commit_transaction ();
     }
 
@@ -156,12 +168,14 @@ TEST_F (OosSqlReadAhead, FiresWhenEnabled)
   prm_set_integer_value (PRM_ID_OOS_READ_AHEAD_PAGES, 16);
 
   DB_BIGINT count_val = -1;
+  int ahead_fixes = 0;
   UINT64 hinted = measure_read_ahead_for_query (
 			  "SELECT /*+ NO_MERGE RECOMPILE PARALLEL(0) NO_PARALLEL_HEAP_SCAN */ COUNT(*) "
 			  "FROM t_oos_ra WHERE cold_1 = CAST(REPEAT(X'AA', 5000) AS BIT VARYING)",
-			  &count_val);
+			  &count_val, &ahead_fixes);
   EXPECT_EQ (count_val, 180);
   EXPECT_GT (hinted, 0U);
+  EXPECT_GT (ahead_fixes, 0);
 }
 
 TEST_F (OosSqlReadAhead, StaysOffWhenDisabled)
@@ -184,12 +198,14 @@ TEST_F (OosSqlReadAhead, SkippedOnLimit1)
   prm_set_integer_value (PRM_ID_OOS_READ_AHEAD_PAGES, 16);
 
   DB_BIGINT id_val = -1;
+  int ahead_fixes = -1;
   UINT64 hinted = measure_read_ahead_for_query (
 			  "SELECT /*+ NO_MERGE RECOMPILE PARALLEL(0) NO_PARALLEL_HEAP_SCAN */ id "
 			  "FROM t_oos_ra WHERE cold_1 = CAST(REPEAT(X'AA', 5000) AS BIT VARYING) LIMIT 1",
-			  &id_val);
+			  &id_val, &ahead_fixes);
   EXPECT_EQ (id_val, 1);
   EXPECT_EQ (hinted, 0U);
+  EXPECT_EQ (ahead_fixes, 0);
 }
 
 TEST_F (OosSqlReadAhead, SkippedOnFixedColsAndShortCircuit)
@@ -223,12 +239,88 @@ TEST_F (OosSqlReadAhead, SkippedOnNonOosTable)
   prm_set_integer_value (PRM_ID_OOS_READ_AHEAD_PAGES, 16);
 
   DB_BIGINT count_val = -1;
+  int ahead_fixes = -1;
   UINT64 hinted = measure_read_ahead_for_query (
 			  "SELECT /*+ NO_MERGE RECOMPILE PARALLEL(0) NO_PARALLEL_HEAP_SCAN */ COUNT(*) "
 			  "FROM t_oos_ra_inline WHERE s = REPEAT('X', 200)",
-			  &count_val);
+			  &count_val, &ahead_fixes);
   EXPECT_EQ (count_val, 200);
   EXPECT_EQ (hinted, 0U);
+  EXPECT_EQ (ahead_fixes, 0);
+}
+
+/* The table has OOS records, but the column the scan reads for every row never holds an OOS value. */
+TEST_F (OosSqlReadAhead, SkippedOnInlineColumnOfOosTable)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_ra (id INT, name VARCHAR(64), pad1 BIT VARYING, cold_1 BIT VARYING)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_ra SELECT LEVEL, 'name', CAST(REPEAT(X'11', 1200) AS BIT VARYING), "
+		       "CAST(REPEAT(X'AA', 5000) AS BIT VARYING) FROM db_root CONNECT BY LEVEL <= 180"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  prm_set_integer_value (PRM_ID_OOS_READ_AHEAD_PAGES, 16);
+
+  DB_BIGINT count_val = -1;
+  int ahead_fixes = -1;
+  UINT64 hinted = measure_read_ahead_for_query (
+			  "SELECT /*+ NO_MERGE RECOMPILE PARALLEL(0) NO_PARALLEL_HEAP_SCAN */ COUNT(*) "
+			  "FROM t_oos_ra WHERE name LIKE '%am%'",
+			  &count_val, &ahead_fixes);
+  EXPECT_EQ (count_val, 180);
+  EXPECT_EQ (hinted, 0U);
+  EXPECT_EQ (ahead_fixes, 0);
+}
+
+/* With every page in the buffer there is nothing to hint: the read-ahead rests longer and longer instead of visiting
+ * each heap page a second time. */
+TEST_F (OosSqlReadAhead, RestsWhenBufferHoldsThePages)
+{
+  create_oos_scan_table ("t_oos_ra", 1500);
+  prm_set_integer_value (PRM_ID_OOS_READ_AHEAD_PAGES, 16);
+
+  const char *sql = "SELECT /*+ NO_MERGE RECOMPILE PARALLEL(0) NO_PARALLEL_HEAP_SCAN */ COUNT(*) "
+		    "FROM t_oos_ra WHERE cold_1 = CAST(REPEAT(X'AA', 5000) AS BIT VARYING)";
+  DB_BIGINT count_val = -1;
+  int cold_fixes = 0;
+  int warm_fixes = 0;
+  EXPECT_GT (measure_read_ahead_for_query (sql, &count_val, &cold_fixes), 0U);
+  EXPECT_EQ (count_val, 1500);
+  EXPECT_EQ (measure_read_ahead_for_query (sql, &count_val, &warm_fixes, false), 0U);
+  EXPECT_EQ (count_val, 1500);
+  EXPECT_GT (cold_fixes, 100);
+  EXPECT_GT (warm_fixes, 0);
+  EXPECT_LT (warm_fixes, cold_fixes / 2);
+}
+
+/* A scan hands out an Internal LOB as a locator and reads none of its chain: no hint for it, and the OOS column beside
+ * it is still hinted. */
+TEST_F (OosSqlReadAhead, LeavesInternalLobOut)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_ra_lob (id INT, c CLOB STORAGE FORCE_OUTLINE, pad1 BIT VARYING, "
+		       "cold_1 BIT VARYING)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_ra_lob SELECT LEVEL, CHAR_TO_CLOB(REPEAT('c', 3000)), "
+		       "CAST(REPEAT(X'11', 1200) AS BIT VARYING), CAST(REPEAT(X'AA', 5000) AS BIT VARYING) "
+		       "FROM db_root CONNECT BY LEVEL <= 180"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  prm_set_integer_value (PRM_ID_OOS_READ_AHEAD_PAGES, 16);
+
+  DB_BIGINT count_val = -1;
+  int ahead_fixes = -1;
+  UINT64 hinted_lob = measure_read_ahead_for_query (
+			      "SELECT /*+ NO_MERGE RECOMPILE PARALLEL(0) NO_PARALLEL_HEAP_SCAN */ COUNT(c) FROM t_oos_ra_lob",
+			      &count_val, &ahead_fixes);
+  EXPECT_EQ (count_val, 180);
+  EXPECT_EQ (hinted_lob, 0U);
+  EXPECT_EQ (ahead_fixes, 0);
+
+  UINT64 hinted_both = measure_read_ahead_for_query (
+			       "SELECT /*+ NO_MERGE RECOMPILE PARALLEL(0) NO_PARALLEL_HEAP_SCAN */ "
+			       "COUNT(CASE WHEN c IS NOT NULL AND cold_1 = CAST(REPEAT(X'AA', 5000) AS BIT VARYING) THEN 1 END) "
+			       "FROM t_oos_ra_lob",
+			       &count_val, &ahead_fixes);
+  EXPECT_EQ (count_val, 180);
+  EXPECT_GT (hinted_both, 0U);
+  EXPECT_GT (ahead_fixes, 0);
 }
 
 TEST_F (OosSqlReadAhead, HandlesAlterTableAndCorrelatedRescan)

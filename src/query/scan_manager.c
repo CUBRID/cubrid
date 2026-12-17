@@ -4350,13 +4350,7 @@ scan_attr_cache_has_oos_candidate (const HEAP_CACHE_ATTRINFO * ac, bool eager_on
 
   for (int i = 0; i < ac->num_values; i++)
     {
-      const HEAP_ATTRVALUE & val = ac->values[i];
-      if (eager_only && !val.lazy_always_eager)
-	{
-	  continue;
-	}
-      if (val.last_attrepr != NULL && val.last_attrepr->is_fixed == 0 && val.attr_type != HEAP_SHARED_ATTR
-	  && val.attr_type != HEAP_CLASS_ATTR)
+      if (heap_oos_is_read_ahead_attr (ac->values[i], eager_only))
 	{
 	  return true;
 	}
@@ -4410,8 +4404,9 @@ scan_heap_init_oos_read_ahead (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       return NO_ERROR;
     }
 
-  /* Arm only: the first listed page holding an OOS record enables the read-ahead (scan_heap_oos_count_page ()).
-   * Asking the heap header for the OOS file here would fix that page on every scan, OOS or not. */
+  /* Arm only: the first OOS value the scan resolves for a target column enables the read-ahead
+   * (scan_heap_oos_try_enable ()).  Asking the heap header for the OOS file here would fix that page on every scan, and
+   * looking for OOS records on the pages would walk their slots once more, OOS or not. */
   hsidp->oos_ra.armed = true;
   hsidp->oos_ra.target_pred = target_pred;
   hsidp->oos_ra.eager_only = eager_only;
@@ -6269,8 +6264,7 @@ scan_heap_oos_collect_fast_locs (const HEAP_CACHE_ATTRINFO * target_cache, bool 
   for (int i = 0; i < target_cache->num_values; i++)
     {
       const HEAP_ATTRVALUE & val = target_cache->values[i];
-      if ((eager_only && !val.lazy_always_eager) || val.attr_type == HEAP_SHARED_ATTR
-	  || val.attr_type == HEAP_CLASS_ATTR || val.last_attrepr == NULL || val.last_attrepr->is_fixed != 0)
+      if (!heap_oos_is_read_ahead_attr (val, eager_only))
 	{
 	  continue;
 	}
@@ -6299,8 +6293,8 @@ scan_heap_oos_peek_pages (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, const H
   while (peeked < pages_to_peek && ra->ahead_sect < page_list->nsects && *n_vpids_out < max_vpids)
     {
       VPID ahead_vpid = VPID_INITIALIZER;
-      SCAN_CODE code = heap_page_list_fix_next (thread_p, &hsidp->hfid, &page_list->partsect_ftab[ra->ahead_sect],
-						&ra->ahead_pgoffset, &ahead_watcher, &ahead_vpid);
+      SCAN_CODE code = heap_page_list_try_fix_next (thread_p, &hsidp->hfid, &page_list->partsect_ftab[ra->ahead_sect],
+						    &ra->ahead_pgoffset, &ahead_watcher, &ahead_vpid);
       if (code == S_END)
 	{
 	  ra->ahead_sect++;
@@ -6324,6 +6318,11 @@ scan_heap_oos_peek_pages (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, const H
 
       peeked++;
       ra->pages_hinted++;
+      if (code == S_DOESNT_EXIST)
+	{
+	  /* latched by others: left without a hint, the scan may end before it gets there */
+	  continue;
+	}
       heap_oos_collect_page_vpids (ahead_watcher.pgptr, target_cache, ra->eager_only, last_reprid, fast_locs,
 				   n_fast_locs, overflow_fast_locs, vpids, max_vpids, n_vpids_out);
     }
@@ -6356,6 +6355,84 @@ scan_heap_oos_should_read_ahead (const HEAP_SCAN_ID * hsidp)
 }
 
 /*
+ * scan_heap_oos_target_cache () - the attribute cache whose OOS values the read-ahead is for
+ */
+static HEAP_CACHE_ATTRINFO *
+scan_heap_oos_target_cache (HEAP_SCAN_ID * hsidp)
+{
+  return hsidp->oos_ra.target_pred ? hsidp->pred_attrs.attr_cache : hsidp->rest_attrs.attr_cache;
+}
+
+/*
+ * scan_heap_oos_try_enable () - enable an armed read-ahead once the scan resolved an OOS value of a target column
+ *
+ * Note: called between two pages.  A heap without OOS values, or a scan whose target columns hold none, never gets past
+ *	 this check: it looks ahead at no page.
+ */
+static void
+scan_heap_oos_try_enable (HEAP_SCAN_ID * hsidp)
+{
+  SCAN_OOS_READ_AHEAD *ra = &hsidp->oos_ra;
+  const HEAP_CACHE_ATTRINFO *target_cache = scan_heap_oos_target_cache (hsidp);
+
+  if (!ra->armed || ra->rest_pages > 0 || target_cache == NULL)
+    {
+      return;
+    }
+  for (int i = 0; i < target_cache->num_values; i++)
+    {
+      if (target_cache->values[i].oos_value_read
+	  && heap_oos_is_read_ahead_attr (target_cache->values[i], ra->eager_only))
+	{
+	  ra->armed = false;
+	  ra->enabled = true;
+	  ra->window_pages = 0;
+	  ra->idle_windows = 0;
+	  return;
+	}
+    }
+}
+
+/*
+ * scan_heap_oos_end_window () - keep the read-ahead going, or let it rest after windows that gave the OS nothing to read
+ *   hsidp(in/out): the heap scan
+ *   n_hinted(in): pages the window handed to the OS
+ *
+ * Note: such a window found no OOS value or only pages the buffer holds, and cost a second visit of its heap pages.  The
+ *	 rest doubles each time up to SCAN_OOS_RA_MAX_REST_PAGES; after it the read-ahead waits for an OOS value again.
+ */
+static void
+scan_heap_oos_end_window (HEAP_SCAN_ID * hsidp, int n_hinted)
+{
+  const int SCAN_OOS_RA_IDLE_WINDOWS = 2;
+  const int SCAN_OOS_RA_MIN_REST_PAGES = 16;
+  const int SCAN_OOS_RA_MAX_REST_PAGES = 1024;
+  SCAN_OOS_READ_AHEAD *ra = &hsidp->oos_ra;
+  HEAP_CACHE_ATTRINFO *target_cache = scan_heap_oos_target_cache (hsidp);
+
+  if (n_hinted > 0)
+    {
+      ra->idle_windows = 0;
+      ra->rest_length = 0;
+      return;
+    }
+  if (++ra->idle_windows < SCAN_OOS_RA_IDLE_WINDOWS)
+    {
+      return;
+    }
+
+  ra->enabled = false;
+  ra->armed = true;
+  ra->rest_length = (ra->rest_length == 0)
+    ? SCAN_OOS_RA_MIN_REST_PAGES : MIN (ra->rest_length * 2, SCAN_OOS_RA_MAX_REST_PAGES);
+  ra->rest_pages = ra->rest_length;
+  for (int i = 0; i < target_cache->num_values; i++)
+    {
+      target_cache->values[i].oos_value_read = false;
+    }
+}
+
+/*
  * scan_heap_oos_read_ahead () - peek ahead in the sector-order page bitmap and hint OOS head VPIDs
  */
 static SCAN_CODE
@@ -6365,6 +6442,7 @@ scan_heap_oos_read_ahead (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp)
   const int SCAN_OOS_RA_MAX_VPIDS = 256;
   SCAN_OOS_READ_AHEAD *ra = &hsidp->oos_ra;
 
+  scan_heap_oos_try_enable (hsidp);
   if (!scan_heap_oos_should_read_ahead (hsidp))
     {
       return S_SUCCESS;
@@ -6387,7 +6465,7 @@ scan_heap_oos_read_ahead (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp)
       return S_SUCCESS;
     }
 
-  HEAP_CACHE_ATTRINFO *target_cache = ra->target_pred ? hsidp->pred_attrs.attr_cache : hsidp->rest_attrs.attr_cache;
+  HEAP_CACHE_ATTRINFO *target_cache = scan_heap_oos_target_cache (hsidp);
   if (target_cache == NULL || target_cache->num_values <= 0)
     {
       ra->enabled = false;
@@ -6414,37 +6492,23 @@ scan_heap_oos_read_ahead (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp)
     }
   ra->window_pages = next_window;
 
-  if (n_vpids > 0)
-    {
-      heap_oos_read_ahead_vpids (thread_p, vpids, n_vpids);
-    }
+  scan_heap_oos_end_window (hsidp, heap_oos_read_ahead_vpids (thread_p, vpids, n_vpids));
 
   return S_SUCCESS;
 }
 
 /*
- * scan_heap_oos_count_page () - count a listed page the scan fixed for the OOS read-ahead window, or enable an armed
- *				  read-ahead at the first page that holds an OOS record
- *   hsidp(in/out): the heap scan
- *   page_ptr(in): the page just fixed in the scan cache's watcher
- *
- * Note: the page is already latched, so arming costs no page fix; a heap without OOS records never enables it.
+ * scan_heap_oos_count_page () - count a listed page the scan fixed, for the read-ahead's window and rest
  */
 static void
-scan_heap_oos_count_page (HEAP_SCAN_ID * hsidp, PAGE_PTR page_ptr)
+scan_heap_oos_count_page (HEAP_SCAN_ID * hsidp)
 {
   SCAN_OOS_READ_AHEAD *ra = &hsidp->oos_ra;
 
-  if (ra->enabled)
+  ra->pages_consumed++;
+  if (ra->rest_pages > 0)
     {
-      ra->pages_consumed++;
-    }
-  else if (ra->armed && heap_oos_page_has_oos_record (page_ptr))
-    {
-      ra->armed = false;
-      ra->enabled = true;
-      /* this page is consumed: the window starts at the next listed page */
-      ra->pages_consumed = 1;
+      ra->rest_pages--;
     }
 }
 
@@ -6478,7 +6542,7 @@ scan_heap_next_listed_page (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, VPID 
 	{
 	  if (code == S_SUCCESS)
 	    {
-	      scan_heap_oos_count_page (hsidp, watcher->pgptr);
+	      scan_heap_oos_count_page (hsidp);
 	    }
 	  return code;
 	}

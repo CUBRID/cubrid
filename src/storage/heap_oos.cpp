@@ -2119,6 +2119,17 @@ cleanup:
   return (error == NO_ERROR) ? S_SUCCESS : S_ERROR;
 }
 
+bool
+heap_oos_is_read_ahead_attr (const HEAP_ATTRVALUE &val, bool eager_only)
+{
+  if (eager_only && !val.lazy_always_eager)
+    {
+      return false;
+    }
+  return (val.attr_type != HEAP_SHARED_ATTR && val.attr_type != HEAP_CLASS_ATTR && val.last_attrepr != NULL
+	  && val.last_attrepr->is_fixed == 0 && !TP_IS_LOB_TYPE (val.last_attrepr->type));
+}
+
 static void
 heap_oos_try_append_attr_vpid (const RECDES *recdes, int location, VPID *vpids_out, int max_vpids, int *count_in_out)
 {
@@ -2140,10 +2151,9 @@ heap_oos_try_append_attr_vpid (const RECDES *recdes, int location, VPID *vpids_o
 
   oos_chain_ref oos_ref;
   DB_BIGINT oos_len = 0;
-  if (heap_oos_parse_inline_ref (recdes, location, &oos_ref, &oos_len) != NO_ERROR)
+  if (heap_oos_decode_inline_ref (recdes, location, &oos_ref, &oos_len) != NO_ERROR)
     {
       /* Read-ahead is advisory; let the regular scan path report stub corruption. */
-      er_clear ();
       return;
     }
 
@@ -2159,8 +2169,7 @@ heap_oos_collect_record_vpids_slow (const RECDES *recdes, const HEAP_CACHE_ATTRI
   for (int i = 0; i < attr_info->num_values && *count_in_out < max_vpids; i++)
     {
       const HEAP_ATTRVALUE &val = attr_info->values[i];
-      if ((eager_only && !val.lazy_always_eager) || val.attr_type == HEAP_SHARED_ATTR
-	  || val.attr_type == HEAP_CLASS_ATTR)
+      if (!heap_oos_is_read_ahead_attr (val, eager_only))
 	{
 	  continue;
 	}
@@ -2233,37 +2242,12 @@ heap_oos_collect_page_vpids (PAGE_PTR page_ptr, const HEAP_CACHE_ATTRINFO *attr_
     }
 }
 
-bool
-heap_oos_page_has_oos_record (PAGE_PTR page_ptr)
-{
-  if (page_ptr == NULL)
-    {
-      return false;
-    }
-
-  PGSLOTID slotid = HEAP_HEADER_AND_CHAIN_SLOTID;
-  RECDES rec = RECDES_INITIALIZER;
-
-  while (spage_next_record (page_ptr, &slotid, &rec, PEEK) == S_SUCCESS)
-    {
-      if (slotid == HEAP_HEADER_AND_CHAIN_SLOTID || spage_get_record_type (page_ptr, slotid) != REC_HOME)
-	{
-	  continue;
-	}
-      if (rec.data != NULL && rec.length > 0 && heap_recdes_contains_oos (&rec))
-	{
-	  return true;
-	}
-    }
-  return false;
-}
-
-void
+int
 heap_oos_read_ahead_vpids (THREAD_ENTRY *thread_p, VPID *vpids, int count)
 {
   if (vpids == nullptr || count <= 0)
     {
-      return;
+      return 0;
     }
 
   VPID *end = vpids + count;
@@ -2279,5 +2263,5 @@ heap_oos_read_ahead_vpids (THREAD_ENTRY *thread_p, VPID *vpids, int count)
   {
     return a.volid == b.volid && a.pageid == b.pageid;
   });
-  pgbuf_read_ahead (thread_p, vpids, (int) (end - vpids));
+  return pgbuf_read_ahead (thread_p, vpids, (int) (end - vpids));
 }

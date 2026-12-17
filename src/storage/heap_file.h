@@ -527,6 +527,13 @@ extern bool heap_page_is_bestspace (THREAD_ENTRY * thread_p, PAGE_PTR page_heap)
 extern SCAN_CODE heap_page_list_fix_next (THREAD_ENTRY * thread_p, const HFID * hfid,
 					  const FILE_PARTIAL_SECTOR * sector, size_t * pgoffset,
 					  PGBUF_WATCHER * watcher, VPID * vpid_out);
+extern SCAN_CODE heap_page_list_try_fix_next (THREAD_ENTRY * thread_p, const HFID * hfid,
+					      const FILE_PARTIAL_SECTOR * sector, size_t * pgoffset,
+					      PGBUF_WATCHER * watcher, VPID * vpid_out);
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+/* sets the count of pages heap_page_list_try_fix_next () visited and returns the count before */
+extern int heap_test_exchange_ahead_fixes (int count);
+#endif
 extern bool heap_page_is_not_in_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_heap);
 extern bool heap_page_belongs_to_class (THREAD_ENTRY * thread_p, PAGE_PTR page_heap, const OID * class_oid);
 

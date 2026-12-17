@@ -155,16 +155,19 @@ struct scan_batch_keep
 typedef struct scan_oos_read_ahead SCAN_OOS_READ_AHEAD;
 struct scan_oos_read_ahead
 {
-  bool enabled;			/* hinting OOS head pages: an OOS record was seen on a listed page */
-  bool armed;			/* eligible, waiting for the first listed page that holds an OOS record */
+  bool enabled;			/* hinting OOS head pages: the scan resolved an OOS value of a target column */
+  bool armed;			/* eligible, waiting for the scan to resolve one (HEAP_ATTRVALUE.oos_value_read) */
   bool target_pred;
   bool eager_only;
   bool skip_first_page;
   bool ahead_eof;
   int max_pages;
   int window_pages;
-  int pages_consumed;
+  int pages_consumed;		/* listed pages the scan fixed in this pass */
   int pages_hinted;
+  int idle_windows;		/* windows in a row that handed no page to the OS */
+  int rest_pages;		/* listed pages to pass before the read-ahead may start again */
+  int rest_length;		/* the last rest's length; doubled by the next one, 0 after a useful window */
   int ahead_sect;
   size_t ahead_pgoffset;
 };
