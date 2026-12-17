@@ -1140,6 +1140,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <c2> class_name_with_server_name
 %type <number> opt_index_with_clause
 %type <number> opt_index_parallel
+%type <number> index_parallel_and_with
 %type <number> index_with_item_list
 
 /*}}}*/
@@ -2757,10 +2758,9 @@ create_stmt
 	  only_class_name				/* 10 */
 	  index_column_name_list			/* 11 */
 	  opt_where_clause				/* 12 */
-	  opt_index_parallel				/* 13 */
-          opt_index_with_clause                         /* 14 */
-	  opt_invisible					/* 15 */
-	  opt_comment_spec				/* 16 */
+	  index_parallel_and_with			/* 13 */
+	  opt_invisible					/* 14 */
+	  opt_comment_spec				/* 15 */
 		{{
 			PT_NODE *node = parser_pop_hint_node ();
 			PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
@@ -2887,12 +2887,13 @@ create_stmt
 			    node->info.index.where = $12;
 			    node->info.index.column_names = col;
 
-			    node->info.index.comment = $16;
+			    node->info.index.comment = $15;
 
-                            int with_online_ret = $14;  // 0 for normal, 1 for online no parallel,
-                                                        // thread_count + 1 for parallel
+                            int with_online_ret = $13;  // 0 for normal, 1 for online no parallel,
+                                                        // thread_count + 1 for parallel,
+                                                        // -n for PARALLEL n of an offline build
                             bool is_online = with_online_ret > 0;
-                            bool is_invisible = $15;
+                            bool is_invisible = $14;
 
                             if (is_online && is_invisible)
                               {
@@ -2900,13 +2901,8 @@ create_stmt
                                 PT_ERRORm (this_parser, node, MSGCAT_SET_PARSER_SYNTAX,
                                            MSGCAT_SYNTAX_INVALID_CREATE_INDEX);
                               }
-                            if (is_online && $13 > 0)
-                              {
-                                PT_ERRORm (this_parser, node, MSGCAT_SET_PARSER_SYNTAX,
-                                           MSGCAT_SYNTAX_PARALLEL_WITH_ONLINE);
-                              }
                             node->info.index.index_status = SM_NORMAL_INDEX;
-                            node->info.index.ib_threads = $13;  /* PARALLEL n; 0 when not given */
+                            node->info.index.ib_threads = is_online ? 0 : -with_online_ret;  /* PARALLEL n; 0 when not given */
                             if (is_invisible)
                               {
                                 /* Invisible index. */
@@ -20452,6 +20448,20 @@ opt_index_parallel
 		    degree = 0;
 		  }
 		$$ = degree;
+	   }}
+	;
+
+/* One symbol for the two clauses of CREATE INDEX: the longest rule of the grammar sets YYMAXRHS, the size of an array
+ * that each call of the recursive functions of the GLR parser takes on the stack. A longer rule makes a deeply nested
+ * expression overflow it. */
+index_parallel_and_with
+	: opt_index_parallel opt_index_with_clause
+	   {{
+		if ($1 > 0 && $2 > 0)
+		  {
+		    pt_cat_error (this_parser, NULL, MSGCAT_SET_PARSER_SYNTAX, MSGCAT_SYNTAX_PARALLEL_WITH_ONLINE);
+		  }
+		$$ = ($2 > 0) ? $2 : -$1;
 	   }}
 	;
 
