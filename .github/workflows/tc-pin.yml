@@ -179,11 +179,13 @@ jobs:
                   echo "::warning::Could not delete tc/pr-$n of CUBRID/$r"
                 continue
               fi
-              # The squash body: the text between the squash-message marks in the TC PR's body. Without it, the shape
-              # GitHub writes by default in the TC repositories (the commits' messages), without merge commits.
-              # The engine PR's author is added as co-author. A body edited on the web has CRLF line ends.
+              # The squash body: the text between the squash-message marks in the TC PR's body, without HTML comments, as
+              # TC Branch Sync puts a form there in a comment. Without text, the shape GitHub writes by default in the TC
+              # repositories (the commits' messages), without merge commits. The engine PR's author is added as co-author.
+              # A body edited on the web has CRLF line ends.
               msgs=$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json body --jq '.body | gsub("\r"; "")
-                | [capture("(^|\n)<!-- squash-message -->\n(?<m>[\\s\\S]*?)\n<!-- /squash-message -->(\n|$)")][0].m // ""')
+                | [capture("(^|\n)<!-- squash-message -->\n(?<m>[\\s\\S]*?)\n<!-- /squash-message -->(\n|$)")][0].m // ""
+                | gsub("<!--[\\s\\S]*?-->"; "") | sub("\\s+$"; "")')
               if [[ ! $msgs =~ [^[:space:]] ]]; then
                 msgs=$(GH_TOKEN=$TC_TOKEN gh api --paginate "repos/CUBRID/$r/pulls/$pr/commits?per_page=100" \
                   --jq '[.[] | select(.parents | length == 1) | .commit.message]

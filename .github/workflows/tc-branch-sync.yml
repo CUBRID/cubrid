@@ -201,24 +201,45 @@ jobs:
 
           [ -n "${PR_HEADER}" ] && TC_PR_TITLE="${PR_HEADER} TC changes for PR ${ENGINE_REPO}#${PR_NUMBER}" || TC_PR_TITLE="TC changes for PR ${ENGINE_REPO}#${PR_NUMBER}"
           
+          KEY=$(grep -oE '[A-Z]+-[0-9]+' <<< "${PR_HEADER}" || true)
+          JIRA_LINK="https://jira.cubrid.org/browse/${KEY:-CBRD-XXXXX}"
+
           PR_URL=$(gh pr create \
             --repo "${OWNER}/${TC_REPO}" \
             --head "${BRANCH_NAME}" \
             --base "${TC_BASE_REF}" \
             --title "${TC_PR_TITLE}" \
-            --body "TC changes for ${ENGINE_REPO}#${PR_NUMBER}.
-
+            --body "${JIRA_LINK}
+          Engine PR: ${ENGINE_REPO}#${PR_NUMBER}
           TC Branch: ${BRANCH_NAME}
 
           Do not merge or close this PR. Only the bot does.
           When ${ENGINE_REPO}#${PR_NUMBER} merges, the bot merges this PR. It closes this PR if it has no change.
           To drop a TC change, delete it from ${BRANCH_NAME}.
 
-          To set the body of the squash commit, edit this PR and write the text between the two squash-message marks at the end.
-          When there is no text, the bot uses the messages of the commits.
+          ## Squash message
+
+          <!--
+          The bot makes the text between the two squash-message lines below the body of the squash commit on TC develop.
+          It leaves out comments such as this one. Without other text there, it uses the messages of the commits.
+          To write the message, fill in the form below and take it out of its comment, before the engine PR merges.
+          Put the rest, such as the builds you ran the TC on, above this section.
+          -->
 
           <!-- squash-message -->
+          <!--
+          ${JIRA_LINK}
 
+          TC changes for ${ENGINE_REPO}#${PR_NUMBER}. (What the engine change does, in one or two sentences.)
+
+          New cases:
+
+          - \`path\`: what it checks.
+
+          Changed cases:
+
+          - \`path\`: why it changes, and what changes.
+          -->
           <!-- /squash-message -->")
           
           echo "::notice::Created TC PR: ${PR_URL}"
