@@ -59,6 +59,7 @@
 #include "dbtype.h"
 #include "db_session.h"
 #include "object_primitive.h"
+#include "internal_lob_marker.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -2860,6 +2861,29 @@ fn_stream_release (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T
   net_arg_get_char (auto_commit_mode, argv[1]);
 
   ux_stream_release ((INT64) handle, auto_commit_mode == TRUE, net_buf, req_info);
+
+  return FN_KEEP_CONN;
+}
+
+/* INTERNAL_LOB_READ: flags, then one to INTERNAL_LOB_READ_MAX_COUNT locators */
+FN_RETURN
+fn_internal_lob_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  char flags = 0;
+  static const int widths[] = { NET_SIZE_BYTE };
+
+  if (argc < 2 || argc - 1 > INTERNAL_LOB_READ_MAX_COUNT || !stream_args_fit (1, argv, widths))
+    {
+      return stream_refuse_args (net_buf);
+    }
+
+  net_arg_get_char (flags, argv[0]);
+  if (stream_flags_refused (flags, CAS_STREAM_FLAG_AUTO_COMMIT, net_buf))
+    {
+      return FN_KEEP_CONN;
+    }
+
+  ux_internal_lob_read (argc - 1, argv + 1, (flags & CAS_STREAM_FLAG_AUTO_COMMIT) != 0, net_buf, req_info);
 
   return FN_KEEP_CONN;
 }

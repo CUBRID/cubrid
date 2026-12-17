@@ -5338,6 +5338,31 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	  }
       }
       break;
+    case CCI_U_TYPE_BLOB:
+    case CCI_U_TYPE_CLOB:
+      {
+	/* the content itself, as a driver sends a small value; stored as it is, like an upload's bytes.  A NUL that
+	 * val_size counts follows it, as after a string: an argument of no bytes is a NULL */
+	char *value;
+	int val_size;
+
+	net_arg_get_str (&value, &val_size, net_value);
+	if (val_size <= 0 || val_size > INT_MAX / 8)
+	  {
+	    return ERROR_INFO_SET (CAS_ER_TYPE_CONVERSION, CAS_ERROR_INDICATOR);
+	  }
+	val_size--;
+	if (type == CCI_U_TYPE_BLOB)
+	  {
+	    err_code = db_make_blob (&db_val, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) value, val_size * 8);
+	  }
+	else
+	  {
+	    err_code = db_make_clob (&db_val, DB_MAX_LOB_PRECISION, value, val_size);
+	  }
+	coercion_flag = FALSE;
+      }
+      break;
     case CCI_U_TYPE_INTERNAL_BLOB_UPLOAD:
     case CCI_U_TYPE_INTERNAL_CLOB_UPLOAD:
       {
@@ -12777,6 +12802,7 @@ ux_stream_admits_request (int func_code)
     case CAS_FC_STREAM_READ_OPEN:
     case CAS_FC_STREAM_READ:
     case CAS_FC_STREAM_RELEASE:
+    case CAS_FC_INTERNAL_LOB_READ:
       /* uploads only dropped or marked; nothing runs */
     case CAS_FC_STREAM_UPLOAD_RELEASE:
     case CAS_FC_STREAM_UPLOAD_HOLD:
@@ -13262,6 +13288,72 @@ ux_stream_read_open (int stream_kind, char *config, int config_len, int first_ma
     }
 
   return 0;
+}
+
+/*
+ * ux_internal_lob_read () - Read small internal LOB values the driver names by their locators
+ *   locator_args(in): count request arguments, each a locator
+ *   reply: 0, then for each value its size (int) and bytes; -1 and no bytes for a value the driver must read with
+ *          STREAM_READ_OPEN (internal_lob_read_values ())
+ */
+int
+ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  const char **locators = (const char **) MALLOC (count * sizeof (char *));
+  int *locator_lens = (int *) MALLOC (count * sizeof (int));
+  int *sizes = (int *) MALLOC (count * sizeof (int));
+  char *contents = NULL;
+  const char *content;
+  int err_code;
+
+  if (locators == NULL || locator_lens == NULL || sizes == NULL)
+    {
+      ux_stream_refused_before_server ();
+      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      goto end;
+    }
+  for (int i = 0; i < count; i++)
+    {
+      char *locator;
+
+      net_arg_get_str (&locator, &locator_lens[i], locator_args[i]);
+      locators[i] = locator;
+    }
+
+  /* as in ux_stream_read_open (): this reads in the transaction too */
+  if (stream_Status_before_upload != -1)
+    {
+      stream_Status_before_upload = CON_STATUS_IN_TRAN;
+    }
+
+  err_code = internal_lob_read_values (count, locators, locator_lens, &contents, sizes);
+  if (err_code < 0)
+    {
+      ux_stream_settle_release (auto_commit, err_code, req_info);
+      err_code = ux_stream_error (err_code, net_buf);
+      goto end;
+    }
+
+  net_buf_cp_int (net_buf, 0, NULL);
+  content = contents;
+  for (int i = 0; i < count; i++)
+    {
+      net_buf_cp_int (net_buf, sizes[i], NULL);
+      if (sizes[i] > 0)
+	{
+	  net_buf_cp_str (net_buf, content, sizes[i]);
+	  content += sizes[i];
+	}
+    }
+  ux_stream_settle_release (auto_commit, 0, req_info);
+
+end:
+  FREE_MEM (locators);
+  FREE_MEM (locator_lens);
+  FREE_MEM (sizes);
+  FREE_MEM (contents);
+  return err_code;
 }
 
 /*
