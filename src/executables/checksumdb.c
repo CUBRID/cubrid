@@ -117,6 +117,8 @@ static bool chksum_need_skip_table (const char *table_name, CHKSUM_ARG * chksum_
 static int chksum_set_initial_chunk_id_and_lower_bound (PARSER_CONTEXT * parser, const char *table_name,
 							DB_CONSTRAINT * pk_cons, int *chunk_id,
 							PARSER_VARCHAR ** lower_bound);
+static PARSER_VARCHAR *chksum_append_delimited_name (PARSER_CONTEXT * parser, PARSER_VARCHAR * buffer,
+						     const char *name);
 static PARSER_VARCHAR *chksum_print_pk_list (PARSER_CONTEXT * parser, DB_CONSTRAINT * pk, int *pk_col_cnt,
 					     bool include_decs);
 static PARSER_VARCHAR *chksum_print_select_last_chunk (PARSER_CONTEXT * parser, const char *table_name,
@@ -141,6 +143,7 @@ static PARSER_VARCHAR *chksum_print_select_master_checksum (PARSER_CONTEXT * par
 static PARSER_VARCHAR *chksum_print_update_master_checksum (PARSER_CONTEXT * parser, const char *table_name,
 							    int chunk_id, int master_checksum);
 static int chksum_update_master_checksum (PARSER_CONTEXT * parser, const char *table_name, int chunk_id);
+static char *chksum_get_no_backslash_escapes_context (void);
 static int chksum_set_repl_info_and_demote_table_lock (const char *table_name, const char *checksum_query,
 						       const OID * class_oidp);
 static int chksum_update_current_schema_definition (const char *table_name, int repid);
@@ -965,6 +968,25 @@ chksum_set_initial_chunk_id_and_lower_bound (PARSER_CONTEXT * parser, const char
 }
 
 /*
+ * chksum_append_delimited_name () - append an identifier wrapped in brackets
+ *   return: buffer with "[name]" appended
+ *   parser(in):
+ *   buffer(in):
+ *   name(in): table, PK column, or attribute name
+ *
+ * Reason:
+ *   - identifiers never hold '[' or ']' (pt_check_identifier), so wrapping
+ *     in brackets needs no escaping of the name itself.
+ */
+static PARSER_VARCHAR *
+chksum_append_delimited_name (PARSER_CONTEXT * parser, PARSER_VARCHAR * buffer, const char *name)
+{
+  buffer = pt_append_nulstring (parser, buffer, "[");
+  buffer = pt_append_nulstring (parser, buffer, name);
+  return pt_append_nulstring (parser, buffer, "]");
+}
+
+/*
  * chksum_print_pk_list ()
  * 	- print primary key column list
  *   return: primary key column list
@@ -1005,7 +1027,7 @@ chksum_print_pk_list (PARSER_CONTEXT * parser, DB_CONSTRAINT * pk, int *pk_col_c
 	  buffer = pt_append_nulstring (parser, buffer, ", ");
 	}
 
-      buffer = pt_append_nulstring (parser, buffer, db_attribute_name (pk_attrs[i]));
+      buffer = chksum_append_delimited_name (parser, buffer, db_attribute_name (pk_attrs[i]));
 
       if (include_decs == true && asc_desc[i] == 1)
 	{
@@ -1049,9 +1071,8 @@ chksum_print_select_last_chunk (PARSER_CONTEXT * parser, const char *table_name,
   buffer = pt_append_nulstring (parser, buffer, "SELECT ");
   buffer = pt_append_varchar (parser, buffer, pk_list);
 
-  buffer = pt_append_nulstring (parser, buffer, " FROM [");
-  buffer = pt_append_nulstring (parser, buffer, table_name);
-  buffer = pt_append_nulstring (parser, buffer, "]");
+  buffer = pt_append_nulstring (parser, buffer, " FROM ");
+  buffer = chksum_append_delimited_name (parser, buffer, table_name);
 
   if (prev_lower_bound != NULL)
     {
@@ -1118,9 +1139,8 @@ chksum_print_checksum_query (PARSER_CONTEXT * parser, const char *table_name, DB
 			 "', " " count (*), " " BIT_XOR (crc32_result), " " SYS_DATETIME " "FROM"
 			 " (SELECT CRC32(CONCAT_WS('', ");
   buffer = pt_append_varchar (parser, buffer, att_list);
-  buffer = pt_append_nulstring (parser, buffer, ")) AS crc32_result" "  FROM [");
-  buffer = pt_append_nulstring (parser, buffer, table_name);
-  buffer = pt_append_nulstring (parser, buffer, "]");
+  buffer = pt_append_nulstring (parser, buffer, ")) AS crc32_result" "  FROM ");
+  buffer = chksum_append_delimited_name (parser, buffer, table_name);
   buffer = pt_append_nulstring (parser, buffer, " WHERE ");
   buffer = pt_append_varchar (parser, buffer, lower_bound);
   buffer = pt_append_nulstring (parser, buffer, " LIMIT ");
@@ -1200,7 +1220,7 @@ chksum_print_lower_bound_string (PARSER_CONTEXT * parser, DB_VALUE values[], DB_
 	      buffer = pt_append_nulstring (parser, buffer, " AND ");
 	    }
 
-	  buffer = pt_append_nulstring (parser, buffer, db_attribute_name (pk_attrs[i]));
+	  buffer = chksum_append_delimited_name (parser, buffer, db_attribute_name (pk_attrs[i]));
 
 	  if (asc_desc[i] == 1)
 	    {
@@ -1249,9 +1269,7 @@ chksum_print_attribute_list (PARSER_CONTEXT * parser, DB_ATTRIBUTE * attributes)
   att = attributes;
   while (att != NULL)
     {
-      buffer = pt_append_nulstring (parser, buffer, "`");
-      buffer = pt_append_nulstring (parser, buffer, db_attribute_name (att));
-      buffer = pt_append_nulstring (parser, buffer, "`");
+      buffer = chksum_append_delimited_name (parser, buffer, db_attribute_name (att));
 
       att = db_attribute_next (att);
       if (att != NULL)
@@ -1613,6 +1631,26 @@ chksum_update_master_checksum (PARSER_CONTEXT * parser, const char *table_name, 
 }
 
 /*
+ * chksum_get_no_backslash_escapes_context () - build a sys_prm_context string
+ *   that reproduces this node's no_backslash_escapes setting on the node
+ *   applying the replication log
+ *   return: malloc'd "no_backslash_escapes=yes|no" string, to be free()'d by
+ *     the caller once chksum_insert_repl_log_and_demote_table_lock () returns
+ *
+ * Reason:
+ *   - this is the same literal checksumdb itself embeds via
+ *     chksum_escape_quotes (), reproduced here because chksum_escape_quotes ()
+ *     doubles a backslash the same way only when the executing node reads the
+ *     value back with the same no_backslash_escapes setting that produced it.
+ */
+static char *
+chksum_get_no_backslash_escapes_context (void)
+{
+  return strdup (prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES)
+		 ? "no_backslash_escapes=yes" : "no_backslash_escapes=no");
+}
+
+/*
  * chksum_set_repl_info_and_demote_table_lock -
  * return: error code
  *
@@ -1626,17 +1664,25 @@ chksum_set_repl_info_and_demote_table_lock (const char *table_name, const char *
 {
   REPL_INFO repl_info;
   REPL_INFO_SBR repl_stmt;
+  int error;
 
   repl_stmt.statement_type = CUBRID_STMT_INSERT;
   repl_stmt.name = (char *) table_name;
   repl_stmt.stmt_text = (char *) checksum_query;
   repl_stmt.db_user = db_get_user_name ();
-  repl_stmt.sys_prm_context = NULL;
+  repl_stmt.sys_prm_context = chksum_get_no_backslash_escapes_context ();
 
   repl_info.repl_info_type = REPL_INFO_TYPE_SBR;
   repl_info.info = (char *) &repl_stmt;
 
-  return chksum_insert_repl_log_and_demote_table_lock (&repl_info, class_oidp);
+  error = chksum_insert_repl_log_and_demote_table_lock (&repl_info, class_oidp);
+
+  if (repl_stmt.sys_prm_context != NULL)
+    {
+      free (repl_stmt.sys_prm_context);
+    }
+
+  return error;
 }
 
 /*
