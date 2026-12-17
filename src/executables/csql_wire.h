@@ -70,6 +70,9 @@ extern "C"
  * Returns the server's status (>= 0) or a negative code on a wire or server error. */
   extern void csql_wire_set_utility (const char *name, bool trust_os_user);
   extern int csql_wire_utility (const int *int_args, const char *const *str_args);
+/* A path of the tool's command line as another process opens the same file: a file of the tool's own
+ * (/dev/fd/N, /dev/stdin, /proc/self/...) is named by the tool's process id. Returns path or buf (PATH_MAX). */
+  extern const char *csql_wire_tool_path (const char *path, char *buf);
 
 /* The server asks the tool in the middle of a request (CAS_CSQL_CHUNK_PROMPT): the handler shows the prompt,
  * reads the answer (at most CAS_CSQL_PROMPT_ANSWER_MAX bytes, terminated) and returns NO_ERROR, or an error

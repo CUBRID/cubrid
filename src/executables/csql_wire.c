@@ -1199,6 +1199,33 @@ csql_wire_set_utility (const char *name, bool trust_os_user)
   wire_Utility_trust_os_user = trust_os_user;
 }
 
+/*
+ * csql_wire_tool_path () - a path of the tool's command line as the server, another process of this host, opens it
+ *   return: path, or buf with /proc/<this process's id>/ for a file of this process's own (a pipe of the shell's
+ *           process substitution, its standard input)
+ *   buf(out): PATH_MAX bytes
+ */
+const char *
+csql_wire_tool_path (const char *path, char *buf)
+{
+  /* this process's own names, and the same files under /proc/<pid>/; a name that ends in '/' is a prefix */
+  static const char *const own[] = { "/dev/fd/", "/proc/self/", "/dev/stdin", "/dev/stdout", "/dev/stderr" };
+  static const char *const proc[] = { "fd/", "", "fd/0", "fd/1", "fd/2" };
+
+  for (size_t i = 0; path != NULL && i < sizeof (own) / sizeof (own[0]); i++)
+    {
+      const size_t length = strlen (own[i]);
+      const bool prefix = own[i][length - 1] == '/';
+
+      if (prefix ? strncmp (path, own[i], length) == 0 : strcmp (path, own[i]) == 0)
+	{
+	  snprintf (buf, PATH_MAX, "/proc/%d/%s%s", (int) getpid (), proc[i], prefix ? path + length : "");
+	  return buf;
+	}
+    }
+  return path;
+}
+
 void
 csql_wire_set_file_checker (CSQL_WIRE_FILE_CHECKER checker)
 {

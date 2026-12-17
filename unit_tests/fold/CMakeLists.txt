@@ -323,7 +323,7 @@ foreach(test Compactdb CompactdbWhileClassIsLocked CompactdbDbaPassword Compactd
   fold_item(test_fold_util_load_${lower} test_fold_util_load 60 "FoldUtilLoad.${test}")
 endforeach()
 foreach(test Unloaddb UnloaddbByThreadsAndProcesses UnloaddbPathsAndModes UnloadedDataLoadsAgain
-    UnloaddbDbaPasswordAndDatabaseNames ServerDownAndStandalone UnloaddbHashFileErrorReachesTool)
+    UnloaddbDbaPasswordAndDatabaseNames ServerDownAndStandalone UnloaddbHashFileErrorReachesTool PipesOfTheShell)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_util_load_${lower} test_fold_util_load 60 "FoldUtilUnload.${test}")
 endforeach()

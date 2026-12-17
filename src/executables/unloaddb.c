@@ -314,6 +314,12 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
   if (arg->thin)
     {
       /* not standalone: the server unloads, unloaddb_server_request () */
+      static char input_path[PATH_MAX], output_path[PATH_MAX], hash_path[PATH_MAX];
+
+      /* the server, another process, opens the files by these paths */
+      input_filename = (char *) csql_wire_tool_path (input_filename, input_path);
+      output_dirname = csql_wire_tool_path (output_dirname, output_path);
+      hash_filename = (char *) csql_wire_tool_path (hash_filename, hash_path);
       int flags = (include_references ? UNLD_REQ_INCLUDE_REFERENCE : 0)
 	| (required_class_only ? UNLD_REQ_INPUT_CLASS_ONLY : 0) | (datafile_per_class ? UNLD_REQ_DATAFILE_PER_CLASS : 0)
 	| (do_schema ? UNLD_REQ_SCHEMA_ONLY : 0) | (do_objects ? UNLD_REQ_DATA_ONLY : 0)

@@ -1014,6 +1014,40 @@ TEST_F (FoldUtilUnload, UnloadedDataLoadsAgain)
     }
 }
 
+// A pipe of the shell (process substitution) as unloaddb's class list and as loaddb's schema file: /dev/fd/N names
+// the tool's descriptor, which the server, another process, opens as the tool's (/proc/<pid>/fd/N), not as its own.
+TEST_F (FoldUtilUnload, PipesOfTheShell)
+{
+  const std::string db = T ();
+  const auto through_bash = [&db] (const std::string &pipe, std::vector<std::string> args)
+  {
+    args.insert (args.begin (), {"bash", "-c", "db=$1; shift; exec \"$@\" " + pipe + " \"$db\"", "bash", db});
+    return R ().run (args, "", 58, cwd ());
+  };
+
+  // the same unload as of a list in a file
+  put ("ul/classes-ut1", "dba.ut1\n");
+  fs::create_directories (U ("pipe"));
+  fs::create_directories (U ("file"));
+  const auto from_file = R ().run ({"cubrid", "unloaddb", "-C", "-O", U ("file"), "-d", "--input-class-only", "-i",
+				    U ("classes-ut1"), db}, "", 58, cwd ());
+  ASSERT_EQ (from_file.status, 0) << from_file.output;
+  const std::vector<std::string> unload = {"cubrid", "unloaddb", "-C", "-O", U ("pipe"), "-d", "--input-class-only"};
+  const auto unloaded = through_bash ("-i <(echo dba.ut1)", unload);
+  EXPECT_EQ (unloaded.status, 0) << unloaded.output;
+  const std::string objects = read_file (fs::path (U ("pipe")) / (db + "_objects"));
+  EXPECT_NE (objects.find ("%class [dba].[ut1]"), std::string::npos) << objects;
+  EXPECT_EQ (objects, read_file (fs::path (U ("file")) / (db + "_objects")));
+
+  // loaddb reads its schema file once, as develop's does: its statement runs
+  const auto loaded = through_bash ("-s <(echo 'CREATE TABLE upipe (a INT);')", {"cubrid", "loaddb", "-C", "-u", "dba"});
+  remove_load_log (cwd ());
+  EXPECT_EQ (loaded.status, 0) << loaded.output;
+  const std::string count = "SELECT COUNT(*) FROM db_class WHERE class_name = 'upipe'";
+  const auto made = R ().run ({"csql", "-u", "dba", "-l", "-c", count, DB ()});
+  EXPECT_NE (made.output.find ("count(*): 1"), std::string::npos) << loaded.output << made.output;
+}
+
 TEST_F (FoldUtilUnload, UnloaddbDbaPasswordAndDatabaseNames)
 {
   const std::string db = T ();

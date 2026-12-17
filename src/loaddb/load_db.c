@@ -1136,7 +1136,7 @@ static int
 loaddb_thin (UTIL_FUNCTION_ARG * arg, load_args & args)
 {
   /* *INDENT-OFF* */
-  const std::string *names[LOAD_REQ_NAMES] = {
+  std::string *names[LOAD_REQ_NAMES] = {
     &args.schema_file, &args.index_file, &args.trigger_file, &args.object_file, &args.error_file,
     &args.ignore_class_file, &args.schema_file_list, &args.user_name
   };
@@ -1144,7 +1144,7 @@ loaddb_thin (UTIL_FUNCTION_ARG * arg, load_args & args)
   int int_args[CAS_CSQL_UTILITY_INT_ARGS] = { 0, args.estimated_size, args.periodic_commit };
   const char *str_args[CAS_CSQL_UTILITY_STR_ARGS];
   std::string all_names;
-  char cwd[PATH_MAX];
+  char cwd[PATH_MAX], path[PATH_MAX];
   const char *passwd = args.password.empty ()? NULL : args.password.c_str ();
   char *msg = NULL;
   int client_type, error, status, i;
@@ -1156,6 +1156,17 @@ loaddb_thin (UTIL_FUNCTION_ARG * arg, load_args & args)
   else
     {
       client_type = DB_CLIENT_TYPE_LOADDB_UTILITY;
+    }
+
+  /* the server, another process, opens the files by these paths (the last name is the user's) */
+  for (i = 0; i < LOAD_REQ_NAMES - 1; i++)
+    {
+      const char *tool_path = csql_wire_tool_path (names[i]->c_str (), path);
+
+      if (tool_path != names[i]->c_str ())
+	{
+	  *names[i] = tool_path;
+	}
     }
 
   /* what the server logs goes into the log file, what it prints onto the terminal */
