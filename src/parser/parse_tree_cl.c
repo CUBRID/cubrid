@@ -14263,12 +14263,14 @@ pt_print_host_var (PARSER_CONTEXT * parser, PT_NODE * p)
 static PT_NODE *
 pt_apply_insert (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
 {
+  /* Walk the INSERT column list for a local target, and for a dblink target in the derived dblink table shape,
+   * which carries its columns. Decided before the walk of the spec, which leaves none when it frees the tree. */
+  bool walk_attr_list = p->info.insert.spec && (p->info.insert.spec->info.spec.remote_server_name == NULL
+						|| PT_SPEC_IS_DERIVED (p->info.insert.spec));
+
   PT_APPLY_WALK (parser, p->info.insert.spec, arg);
 
-  /* Walk the INSERT column list for a local target, and for a dblink target in the derived dblink table shape,
-   * which carries its columns. */
-  if (p->info.insert.spec && (p->info.insert.spec->info.spec.remote_server_name == NULL
-			      || PT_SPEC_IS_DERIVED (p->info.insert.spec)))
+  if (walk_attr_list)
     {
       PT_APPLY_WALK (parser, p->info.insert.attr_list, arg);
     }
