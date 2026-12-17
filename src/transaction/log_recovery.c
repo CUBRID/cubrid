@@ -857,11 +857,11 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
    * There are two possible cases here:
    * 1. recovery finds MVCC op log records after last checkpoint, so vacuum can start its recovery from last MVCC op
    *    log record.
-   * 2. no MVCC op log record is found, so vacuum has to start recovery from checkpoint LSA. It will go
-   *    backwards record by record until it either finds a MVCC op log record or until it reaches last block in
-   *    vacuum data.
+   * 2. no MVCC op log record is found, so vacuum has to start recovery from checkpoint LSA, or from the last vacuum
+   *    complete record that redo meets. It will go backwards record by record until it either finds a MVCC op log
+   *    record or until it reaches last block in vacuum data or a vacuum complete record.
    */
-  vacuum_notify_server_crashed (&rcv_lsa);
+  vacuum_set_recovery_lsa (&rcv_lsa);
 
   /*
    * First,  ANALYSIS the log to find the state of the transactions
@@ -913,7 +913,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 	  || vacuum_find_last_mvcc_op_log_lsa (thread_p, &start_redolsa, oldest_pageid - 1, LOG_CS_FORCE_USE,
 					       &log_Gl.hdr.mvcc_op_log_lsa) != NO_ERROR)
 	{
-	  /* left to the search vacuum does from the checkpoint when it boots, as the second case above says */
+	  /* left to the search vacuum does when it boots, as the second case above says */
 	  LSA_SET_NULL (&log_Gl.hdr.mvcc_op_log_lsa);
 	  er_clear ();
 	}
@@ -4326,6 +4326,8 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 		  {
 		    /* Reset log header MVCC info */
 		    logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
+		    /* MVCC op records before this one are vacuumed: the search for lost blocks must not go past it */
+		    vacuum_set_recovery_lsa (&rcv_lsa);
 		  }
 
 		rcv_redo_perf_stat.time_and_increment (cublog::PERF_STAT_ID_READ_LOG);
@@ -7099,7 +7101,7 @@ log_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is_u
 	{
 	  /* Unexpected. */
 	  assert_release (false);
-	  return error_code;
+	  return ER_FAILED;
 	}
       /* Success. */
     }

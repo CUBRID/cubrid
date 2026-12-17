@@ -65,6 +65,7 @@
 #include "memory_hash.h"
 #include "schema_manager.h"
 #include "log_applier_sql_log.h"
+#include "replication.h"
 #include "util_func.h"
 #include "dbtype.h"
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
@@ -259,6 +260,7 @@ struct la_item
   char *packed_key_value;	/* disk image of pkey value */
   char *rk_metadata;		/* points inside packed_key_value */
   int rk_metadata_length;
+  int oos_attrid;		/* target attribute for OOS/Internal LOB replication items */
   DB_VALUE key;			/* it will be unpacked from packed_key_value on demand */
   int packed_prior_value_length;
   char *packed_prior_value;	/* _db_serial write-back: disk image of the value it replaced, or NULL */
@@ -274,6 +276,7 @@ struct la_oos_cache_entry
   LA_OOS_CACHE_ENTRY *next;
   TRANID tranid;		/* tx scope guard against cross-tx OID reuse across SYSOP_END */
   OID head_oid;			/* hash key: master's chunk_index=0 OID */
+  OID next_chunk_oid;		/* next chunk of a chain applied chunk by chunk (internal LOB), or NULL OID */
   int length;			/* payload bytes (no OOS header prefix) */
   char data[1];			/* flexible array — entry + payload share one alloc */
 };
@@ -285,6 +288,7 @@ struct la_apply
   int num_items;
   bool is_long_trans;
   bool need_oos_rebuild;	/* rebuild next OOS insert from chunk logs after dummy OOS repl log */
+  int oos_rebuild_attrid;	/* attribute id carried by the pending dummy boundary */
   bool skip_oos_row;		/* an OOS item of the row was skipped: skip the rest of the row up to its heap record */
   LOG_LSA start_lsa;
   LOG_LSA last_lsa;
@@ -479,13 +483,20 @@ static LA_OOS_CACHE_ENTRY *la_oos_cache_tail = NULL;
 static MHT_TABLE *la_oos_cache_hash = NULL;
 static TRANID la_oos_current_tranid = NULL_TRANID;
 
-/* The OOS items of the heap row being assembled, in attribute order: true for a column the master's UPDATE reused
- * (CBRD-27230). The UPDATE did not assign such a column, so the row's sql.log line omits it. When an item could not
- * be recorded no column counts as reused, and a reused column fails its cache lookup instead of hiding another. */
+/* The OOS columns of the heap row being assembled that the master's UPDATE reused (CBRD-27230), so its sql.log line
+ * omits them: by attribute id, or for items without attribute metadata (an older master) one entry per OOS item in
+ * attribute order. When an item could not be recorded no column counts as reused, and its cache lookup fails. */
 /* *INDENT-OFF* */
+static std::vector<int> la_oos_row_reused_attrids;
 static std::vector<bool> la_oos_row_reused;
 /* *INDENT-ON* */
 static bool la_oos_row_reused_lost = false;
+
+/* The internal LOB columns of the row la_disk_to_obj () decodes for its sql.log line. They are not in the row's
+ * template: sl_write_insert_sql () / sl_write_update_sql () write them from the cached chunks. */
+/* *INDENT-OFF* */
+static std::vector<SL_LOB> la_sql_log_lobs;
+/* *INDENT-ON* */
 
 static bool la_applier_need_shutdown = false;
 static bool la_applier_shutdown_by_signal = false;
@@ -573,14 +584,17 @@ static int la_set_repl_log (LOG_PAGE * log_pgptr, int log_type, int tranid, LOG_
 static int la_add_node_into_la_commit_list (int tranid, LOG_LSA * lsa, int type, time_t eot_time);
 static time_t la_retrieve_eot_time (LOG_PAGE * pgptr, LOG_LSA * lsa);
 static int la_get_raw_offset_internal (OR_BUF * buf, int *error, int offset_size);
-static int la_cache_oos_value (const OID * head_oid, const char *payload, int payload_length);
+static int la_cache_oos_value (const OID * head_oid, const OID * next_chunk_oid, const char *payload,
+			       int payload_length);
 static LA_OOS_CACHE_ENTRY *la_lookup_oos_value (const OID * head_oid);
 static void la_clear_oos_cache (void);
-static void la_note_oos_item (bool reused);
-static bool la_oos_item_is_reused (int ordinal);
+static void la_note_oos_item (bool reused, int attrid);
+static bool la_oos_item_is_reused (int ordinal, int attrid);
 static void la_forget_oos_row (void);
 static int la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att,
 					     DB_VALUE * value);
+static const char *la_read_sql_log_lob_chunk (const void **chunk, int *length);
+static int la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att);
 static int la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag, DB_OTMPL * def, DB_VALUE * key,
 			   int offset_size);
 static void la_make_room_for_mvcc_insid (RECDES * recdes);
@@ -2656,6 +2670,8 @@ la_init_recdes_pool (int page_size, int num_recdes)
 
       la_recdes_pool.db_page_size = page_size;
       la_recdes_pool.num_recdes = num_recdes;
+      la_recdes_pool.num_assigned = 0;
+      la_recdes_pool.extras = NULL;
       la_recdes_pool.is_initialized = true;
     }
   else if (la_recdes_pool.db_page_size != page_size || la_recdes_pool.num_recdes != num_recdes)
@@ -3067,6 +3083,7 @@ la_init_repl_lists (bool need_realloc)
       la_Info.repl_lists[i]->num_items = 0;
       la_Info.repl_lists[i]->is_long_trans = false;
       la_Info.repl_lists[i]->need_oos_rebuild = false;
+      la_Info.repl_lists[i]->oos_rebuild_attrid = NULL_ATTRID;
       la_Info.repl_lists[i]->skip_oos_row = false;
       LSA_SET_NULL (&la_Info.repl_lists[i]->start_lsa);
       LSA_SET_NULL (&la_Info.repl_lists[i]->last_lsa);
@@ -3295,6 +3312,7 @@ la_new_repl_item (LOG_LSA * lsa, LOG_LSA * target_lsa)
   item->packed_prior_value_length = 0;
   item->packed_prior_value = NULL;
   item->serial_issue = false;
+  item->oos_attrid = NULL_ATTRID;
 
   item->next = NULL;
   item->prev = NULL;
@@ -3416,6 +3434,9 @@ la_make_repl_item (LOG_PAGE * log_pgptr, int log_type, int tranid, LOG_LSA * lsa
 
   char *str_value;
   char *area;
+  char *area_end;
+  int metadata_magic;
+  bool has_oos_metadata = false;
 
   repl_log_pgptr = log_pgptr;
   pageid = lsa->pageid;
@@ -3451,6 +3472,7 @@ la_make_repl_item (LOG_PAGE * log_pgptr, int log_type, int tranid, LOG_LSA * lsa
     }
 
   (void) la_log_copy_fromlog (NULL, area, &length, pageid, offset, repl_log_pgptr);
+  area_end = area + length;
 
   item = la_new_repl_item (lsa, &repl_log->lsa);
   if (item == NULL)
@@ -3497,6 +3519,29 @@ la_make_repl_item (LOG_PAGE * log_pgptr, int log_type, int tranid, LOG_LSA * lsa
 	    if (la_copy_serial_prior_value (item, (char *) metadata + item->rk_metadata_length, area + length)
 		!= NO_ERROR)
 	      {
+		goto error_return;
+	      }
+	  }
+
+	if (REPL_IS_OOS_RCVINDEX (repl_log->rcvindex))
+	  {
+	    /* typed OOS records carry magic + attrid right after the RK digest; older ones end at the digest */
+	    const char *trailer = metadata + item->rk_metadata_length;
+
+	    if (area_end - trailer >= 2 * OR_INT_SIZE)
+	      {
+		(void) or_unpack_int ((char *) trailer, &metadata_magic);
+		if (metadata_magic == REPL_OOS_METADATA_MAGIC)
+		  {
+		    (void) or_unpack_int ((char *) trailer + OR_INT_SIZE, &item->oos_attrid);
+		    has_oos_metadata = true;
+		  }
+	      }
+
+	    if ((has_oos_metadata && item->oos_attrid == NULL_ATTRID)
+		|| (!has_oos_metadata && repl_log->rcvindex == RVREPL_INTERNAL_LOB_INSERT))
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, pageid);
 		goto error_return;
 	      }
 	  }
@@ -3721,6 +3766,7 @@ la_free_all_repl_items (LA_APPLY * apply)
   apply->num_items = 0;
   apply->is_long_trans = false;
   apply->need_oos_rebuild = false;
+  apply->oos_rebuild_attrid = NULL_ATTRID;
   apply->skip_oos_row = false;
   apply->head = NULL;
   apply->tail = NULL;
@@ -4005,12 +4051,20 @@ la_clear_oos_cache (void)
 }
 
 static void
-la_note_oos_item (bool reused)
+la_note_oos_item (bool reused, int attrid)
 {
   /* *INDENT-OFF* */
   try
     {
-      la_oos_row_reused.push_back (reused);
+      /* an internal LOB is one item per chunk and precedes the other items, so match by attribute id */
+      if (attrid == NULL_ATTRID)
+	{
+	  la_oos_row_reused.push_back (reused);
+	}
+      else if (reused)
+	{
+	  la_oos_row_reused_attrids.push_back (attrid);
+	}
     }
   catch (const std::bad_alloc &)
     {
@@ -4020,14 +4074,26 @@ la_note_oos_item (bool reused)
 }
 
 static bool
-la_oos_item_is_reused (int ordinal)
+la_oos_item_is_reused (int ordinal, int attrid)
 {
-  return !la_oos_row_reused_lost && ordinal < (int) la_oos_row_reused.size () && la_oos_row_reused[ordinal];
+  if (la_oos_row_reused_lost)
+    {
+      return false;
+    }
+  for (size_t i = 0; i < la_oos_row_reused_attrids.size (); i++)
+    {
+      if (la_oos_row_reused_attrids[i] == attrid)
+	{
+	  return true;
+	}
+    }
+  return ordinal < (int) la_oos_row_reused.size () && la_oos_row_reused[ordinal];
 }
 
 static void
 la_forget_oos_row (void)
 {
+  la_oos_row_reused_attrids.clear ();
   la_oos_row_reused.clear ();
   la_oos_row_reused_lost = false;
 }
@@ -4142,7 +4208,7 @@ la_get_oos_chunk_oid (LA_ITEM * item, LOG_PAGE * pgptr, OID * chunk_oid)
  *   for entry + payload via flexible array member.
  */
 static int
-la_cache_oos_value (const OID * head_oid, const char *payload, int payload_length)
+la_cache_oos_value (const OID * head_oid, const OID * next_chunk_oid, const char *payload, int payload_length)
 {
   LA_OOS_CACHE_ENTRY *entry;
   size_t alloc_size;
@@ -4175,6 +4241,7 @@ la_cache_oos_value (const OID * head_oid, const char *payload, int payload_lengt
   entry->next = NULL;
   entry->tranid = la_oos_current_tranid;
   entry->head_oid = *head_oid;
+  entry->next_chunk_oid = *next_chunk_oid;
   entry->length = payload_length;
   entry->consumed = false;
   memcpy (entry->data, payload, payload_length);
@@ -4232,7 +4299,6 @@ la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM
 	      "OOS cached value length mismatches inline length");
       return ER_FAILED;
     }
-
   or_init (&buf, entry->data, entry->length);
   error = att->type->data_readval (&buf, value, att->domain, entry->length, true, NULL, 0);
   if (error == NO_ERROR)
@@ -4244,12 +4310,115 @@ la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM
   return error;
 }
 
+/*
+ * la_read_sql_log_lob_chunk () - SL_LOB_READ_FUNC over a chain la_add_sql_log_lob () checked: the payload of
+ *   *chunk, moving *chunk to the next chunk of the chain (NULL after the last one)
+ */
+static const char *
+la_read_sql_log_lob_chunk (const void **chunk, int *length)
+{
+  const LA_OOS_CACHE_ENTRY *entry = (const LA_OOS_CACHE_ENTRY *) *chunk;
+
+  if (entry == NULL)
+    {
+      return NULL;
+    }
+
+  *length = entry->length;
+  *chunk = OID_ISNULL (&entry->next_chunk_oid) ? NULL : la_lookup_oos_value (&entry->next_chunk_oid);
+  return entry->data;
+}
+
+/*
+ * la_add_sql_log_lob () - Check the cached chain of an internal LOB column and add the column to la_sql_log_lobs.
+ *   Used by la_get_current() instead of la_resolve_oos_value_for_sql_log(): the SQL log writes the value from the
+ *   cached chunks one at a time, so neither the value nor its SQL text is held whole (a decoded copy, its clone in
+ *   the template and the text each took the size of the value). A miss is an error as there.
+ */
+static int
+la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att)
+{
+  LA_OOS_CACHE_ENTRY *entry, *chunk;
+  /* an internal LOB stub keeps its kind in the top bits of the length, and a BLOB's length in bits */
+  int kind = OR_OOS_KIND_OF (oos_length);
+  DB_BIGINT length = oos_length & OR_OOS_LENGTH_MASK;
+  DB_BIGINT size, offset;
+  SL_LOB lob;
+
+  assert (OR_OOS_IS_LOB_KIND (kind));
+
+  /* an empty internal LOB has no bytes, so nothing was cached for it: its stub has length 0 and a NULL OID, or the
+   * OID of a header-only chunk (internal_lob_reverse_insert_end), which la_apply_oos_insert_log () does not cache */
+  entry = NULL;
+  if (length != 0)
+    {
+      entry = la_lookup_oos_value (head_oid);
+      if (entry == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "OOS value missing from SQL log cache");
+	  return ER_FAILED;
+	}
+    }
+
+  if (length >= INT_MAX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "LOB value too large for the SQL log");
+      return ER_FAILED;
+    }
+
+  /* an internal LOB chain holds the plain value, not a disk image, and a streamed chain is applied (and cached)
+   * chunk by chunk: check that the chain from the head holds the whole value */
+  size = (kind == OR_OOS_KIND_BLOB) ? (length + 7) / 8 : length;
+  offset = 0;
+  chunk = entry;
+  while (chunk != NULL && (DB_BIGINT) chunk->length <= size - offset)
+    {
+      offset += chunk->length;
+      chunk = OID_ISNULL (&chunk->next_chunk_oid) ? NULL : la_lookup_oos_value (&chunk->next_chunk_oid);
+    }
+  if (chunk != NULL || offset != size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      "OOS cached value length mismatches inline length");
+      return ER_FAILED;
+    }
+
+  lob.att_name = att->header.name;
+  lob.att_order = att->order;
+  lob.type = (kind == OR_OOS_KIND_BLOB) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
+  lob.codeset = TP_DOMAIN_CODESET (att->domain);
+  lob.length = length;
+  lob.head = entry;
+  lob.read = la_read_sql_log_lob_chunk;
+
+  /* *INDENT-OFF* */
+  try
+    {
+      la_sql_log_lobs.push_back (lob);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SL_LOB));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
+
+  /* the SQL log reads the chain until the heap item retires, and every chunk of it is consumed like a single entry */
+  for (chunk = entry; chunk != NULL;
+       chunk = OID_ISNULL (&chunk->next_chunk_oid) ? NULL : la_lookup_oos_value (&chunk->next_chunk_oid))
+    {
+      chunk->consumed = true;
+    }
+
+  return NO_ERROR;
+}
+
 #if defined(CUBRID_UNIT_TEST_ENABLED)
 int
 bridge_la_oos_cache_store (TRANID tranid, const OID * oid, const char *data, int length)
 {
   la_oos_current_tranid = tranid;
-  return la_cache_oos_value (oid, data, length);
+  return la_cache_oos_value (oid, &oid_Null_oid, data, length);
 }
 
 int
@@ -4425,7 +4594,7 @@ la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag, DB_OTMPL 
   for (i = sm_class->fixed_count, j = 0; i < sm_class->att_count && j < sm_class->variable_count;
        i++, j++, att = (SM_ATTRIBUTE *) att->header.next)
     {
-      if (vars_oos[j] && la_oos_item_is_reused (oos_ordinal++))
+      if (vars_oos[j] && la_oos_item_is_reused (oos_ordinal++, att->id))
 	{
 	  v_start += vars[j];
 	  buf->ptr = v_start;
@@ -4451,6 +4620,21 @@ la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag, DB_OTMPL 
 		  free_and_init (vars_oos);
 		  return error;
 		}
+	    }
+
+	  if (OR_OOS_IS_LOB_KIND (OR_OOS_KIND_OF (oos_length)))
+	    {
+	      /* the template does not hold an internal LOB: the SQL log writes it from the cached chunks */
+	      error = la_add_sql_log_lob (&oos_oid, oos_length, att);
+	      if (error != NO_ERROR)
+		{
+		  free_and_init (vars);
+		  free_and_init (vars_oos);
+		  return error;
+		}
+	      v_start += vars[j];
+	      buf->ptr = v_start;
+	      continue;
 	    }
 
 	  error = la_resolve_oos_value_for_sql_log (&oos_oid, oos_length, att, &value);
@@ -4623,6 +4807,7 @@ la_disk_to_obj (MOBJ classobj, RECDES * record, DB_OTMPL * def, DB_VALUE * key)
 
   bound_bit_flag = repid_bits & OR_BOUND_BIT_FLAG;
 
+  la_sql_log_lobs.clear ();
   error = la_get_current (buf, sm_class, bound_bit_flag, def, key, offset_size);
 
   if (error == NO_ERROR && buf->ptr > buf->endptr)
@@ -5356,7 +5541,7 @@ la_rebuild_oos_recdes (LOG_LSA * lsa, RECDES * recdes, OID * head_oid_out)
 {
   LOG_LSA current_lsa;
   TRANID trid = NULL_TRANID;
-  int total_data_length = -1;
+  INT64 total_data_length = -1;
   int total_body_length = 0;
   int error = NO_ERROR;
   bool found_head_chunk = false;
@@ -5512,10 +5697,20 @@ la_rebuild_oos_recdes (LOG_LSA * lsa, RECDES * recdes, OID * head_oid_out)
       if (found_head_chunk)
 	{
 	  int offset = OOS_RECORD_HEADER_SIZE;
+	  /* Zero the trailing struct padding before setting the fields: this header is memcpy'd whole
+	   * into recdes->data, and an aggregate initializer leaves the pad bytes indeterminate (see the
+	   * matching note in oos_prepend_header). */
+	  OOS_RECORD_HEADER merged_header;
+	  int chunk_index;
+
+	  memset (&merged_header, 0, sizeof (merged_header));
+	  merged_header.total_data_length = total_data_length;
+	  merged_header.chunk_index = 0;
+	  OID_SET_NULL (&merged_header.next_chunk_oid);
 	  /* The merged image is transient applier memory: locator_oos_insert_force strips this header
 	   * and the slave's own oos_insert issues the identity stamp, so NULL is right here. */
-	  OOS_RECORD_HEADER merged_header = { total_data_length, 0, OID_INITIALIZER, NULL_LSA, NULL_LSA };
-	  int chunk_index;
+	  LSA_SET_NULL (&merged_header.next_chunk_stamp);
+	  LSA_SET_NULL (&merged_header.identity_stamp);
 
 	  if (total_body_length != total_data_length)
 	    {
@@ -5523,14 +5718,23 @@ la_rebuild_oos_recdes (LOG_LSA * lsa, RECDES * recdes, OID * head_oid_out)
 	      break;
 	    }
 
-	  error = la_realloc_recdes_data (recdes, total_data_length + OOS_RECORD_HEADER_SIZE);
+	  /* The reassembled value lands in one RECDES, whose length is an int.  A chain longer than that
+	   * is only produced by the streamed internal LOB writer, whose chunks are applied one by one and
+	   * therefore never reach this reassembly path; reject it instead of truncating. */
+	  if (total_data_length > (INT64) INT_MAX - OOS_RECORD_HEADER_SIZE)
+	    {
+	      error = la_set_oos_rebuild_error ("multi-chunk OOS record too long to reassemble");
+	      break;
+	    }
+
+	  error = la_realloc_recdes_data (recdes, (int) total_data_length + OOS_RECORD_HEADER_SIZE);
 	  if (error != NO_ERROR)
 	    {
 	      break;
 	    }
 
 	  recdes->type = REC_HOME;
-	  recdes->length = total_data_length + OOS_RECORD_HEADER_SIZE;
+	  recdes->length = (int) total_data_length + OOS_RECORD_HEADER_SIZE;
 	  memcpy (recdes->data, &merged_header, OOS_RECORD_HEADER_SIZE);
 
 	  for (chunk_index = chunk_count - 1; chunk_index >= 0; chunk_index--)
@@ -5952,6 +6156,8 @@ la_flush_repl_items (bool immediate)
       return NO_ERROR;
     }
 
+  /* An OOS group has to reach the server in one call with its heap record, so hold it even past the limit; the
+   * pool lends the items beyond it areas of their own. A group is one row's OOS values: LOB chunks never hold one. */
   if (immediate == false && la_Info.pending_oos_flush)
     {
       return NO_ERROR;
@@ -6125,6 +6331,9 @@ la_repl_add_object (MOP classop, LA_ITEM * item, RECDES * recdes)
     case RVREPL_OOS_INSERT:
       operation = LC_FLUSH_INSERT_OOS;
       break;
+    case RVREPL_INTERNAL_LOB_INSERT:
+      operation = LC_FLUSH_INSERT_INTERNAL_LOB;
+      break;
     case RVREPL_OOS_REUSE:
       operation = LC_FLUSH_REUSE_OOS;
       break;
@@ -6138,7 +6347,7 @@ la_repl_add_object (MOP classop, LA_ITEM * item, RECDES * recdes)
     __gv_loc_repl.ws_add_to_repl_obj_list (class_oid, item->packed_key_value, item->packed_key_value_length,
 					   item->rk_metadata, item->rk_metadata_length, recdes, operation, has_index,
 					   item->packed_prior_value, item->packed_prior_value_length,
-					   item->serial_issue);
+					   item->serial_issue, item->oos_attrid);
   return error;
 }
 
@@ -6277,7 +6486,7 @@ la_write_update_sql_log (LA_ITEM * item, DB_OBJECT * class_obj, RECDES * recdes)
       goto end;
     }
 
-  if (sl_write_update_sql (inst_tp, key) != NO_ERROR)
+  if (sl_write_update_sql (inst_tp, key, la_sql_log_lobs.data (), (int) la_sql_log_lobs.size ()) != NO_ERROR)
     {
       ret = ER_FAILED;
     }
@@ -6516,7 +6725,7 @@ la_write_insert_sql_log (LA_ITEM * item, DB_OBJECT * class_obj, RECDES * recdes)
       goto end;
     }
 
-  if (sl_write_insert_sql (inst_tp, key) != NO_ERROR)
+  if (sl_write_insert_sql (inst_tp, key, la_sql_log_lobs.data (), (int) la_sql_log_lobs.size ()) != NO_ERROR)
     {
       ret = ER_FAILED;
     }
@@ -6560,6 +6769,7 @@ la_apply_dummy_oos_log (LA_APPLY * apply, LA_ITEM * item)
     }
 
   apply->need_oos_rebuild = true;
+  apply->oos_rebuild_attrid = item->oos_attrid;
   return NO_ERROR;
 }
 
@@ -6586,6 +6796,12 @@ la_apply_oos_insert_log (LA_APPLY * apply, LA_ITEM * item)
   LOG_PAGEID old_pageid = NULL_PAGEID;
   bool rebuild_oos = apply->need_oos_rebuild;
   OID oos_head_oid = OID_INITIALIZER;	/* master's chunk_index=0 OID — sql.log cache key */
+
+  if (rebuild_oos && item->oos_attrid != apply->oos_rebuild_attrid)
+    {
+      error = la_set_oos_rebuild_error ("mismatched OOS replication object boundary");
+      goto end;
+    }
 
   error = la_flush_repl_items (false);
   if (error != NO_ERROR)
@@ -6681,7 +6897,10 @@ la_apply_oos_insert_log (LA_APPLY * apply, LA_ITEM * item)
        * No sql.log line is emitted for the chunk record itself. */
       if (!OID_ISNULL (&oos_head_oid) && recdes->length > OOS_RECORD_HEADER_SIZE)
 	{
-	  ret = la_cache_oos_value (&oos_head_oid, recdes->data + OOS_RECORD_HEADER_SIZE,
+	  OOS_RECORD_HEADER oos_header;
+
+	  memcpy (&oos_header, recdes->data, OOS_RECORD_HEADER_SIZE);
+	  ret = la_cache_oos_value (&oos_head_oid, &oos_header.next_chunk_oid, recdes->data + OOS_RECORD_HEADER_SIZE,
 				    recdes->length - OOS_RECORD_HEADER_SIZE);
 	}
 
@@ -6708,12 +6927,17 @@ end:
     {
       if (la_enable_sql_logging)
 	{
-	  la_note_oos_item (false);
+	  la_note_oos_item (false, item->oos_attrid);
 	}
       apply->need_oos_rebuild = false;
+      apply->oos_rebuild_attrid = NULL_ATTRID;
       la_Info.insert_counter++;
       la_Info.num_unflushed++;
-      la_Info.pending_oos_flush = true;
+
+      /* An ordinary OOS record must be forced with the heap record that refers to it (the server fills the
+       * placeholder with the OID the same call produced). An internal LOB chunk must not hold the flush back:
+       * the chain has any length, the slave rebuilds it across calls, and holding it would keep it in memory. */
+      la_Info.pending_oos_flush = (item->item_type != RVREPL_INTERNAL_LOB_INSERT);
     }
 
   if (old_pageid != NULL_PAGEID)
@@ -6731,7 +6955,7 @@ end:
  *   item(in): OOS reuse replication item
  *
  * Note:
- *      The marker carries no record. It holds the column's place among the OOS items of the heap row that follows:
+ *      The marker carries no record. It names a column (by attribute id) of the heap row that follows:
  *      the slave's fixup gives that row the stub of the slave's own previous version, and the row's sql.log line
  *      omits the column, which the UPDATE did not assign.
  */
@@ -6777,7 +7001,7 @@ end:
     {
       if (la_enable_sql_logging)
 	{
-	  la_note_oos_item (true);
+	  la_note_oos_item (true, item->oos_attrid);
 	}
       la_Info.num_unflushed++;
       la_Info.pending_oos_flush = true;
@@ -7268,6 +7492,7 @@ la_skip_oos_row_item (LA_APPLY * apply, LA_ITEM * item)
     {
     case RVREPL_DUMMY_OOS_RECORD:
     case RVREPL_OOS_INSERT:
+    case RVREPL_INTERNAL_LOB_INSERT:
     case RVREPL_OOS_REUSE:
       apply->skip_oos_row = true;
       break;
@@ -7285,6 +7510,7 @@ la_skip_oos_row_item (LA_APPLY * apply, LA_ITEM * item)
     }
 
   apply->need_oos_rebuild = false;
+  apply->oos_rebuild_attrid = NULL_ATTRID;
   for (obj = __gv_loc_repl.ws_detach_trailing_oos_repl_objs (); obj != NULL; obj = next_obj)
     {
       next_obj = obj->next;
@@ -7292,7 +7518,7 @@ la_skip_oos_row_item (LA_APPLY * apply, LA_ITEM * item)
 	{
 	  la_return_recdes_to_pool (obj->recdes);
 	}
-      if (obj->operation == LC_FLUSH_INSERT_OOS)
+      if (LC_IS_FLUSH_INSERT_OOS (obj->operation))
 	{
 	  la_Info.insert_counter--;
 	}
@@ -7325,6 +7551,7 @@ la_skip_rest_of_oos_row (LA_APPLY * apply, LA_ITEM * item)
 	{
 	case RVREPL_DUMMY_OOS_RECORD:
 	case RVREPL_OOS_INSERT:
+	case RVREPL_INTERNAL_LOB_INSERT:
 	case RVREPL_OOS_REUSE:
 	  return true;
 
@@ -7592,6 +7819,7 @@ la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_row
 		  break;
 
 		case RVREPL_OOS_INSERT:
+		case RVREPL_INTERNAL_LOB_INSERT:
 		  error = la_apply_oos_insert_log (apply, item);
 		  break;
 
