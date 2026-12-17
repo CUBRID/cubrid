@@ -201,11 +201,13 @@ jobs:
 
           [ -n "${PR_HEADER}" ] && TC_PR_TITLE="${PR_HEADER} TC changes for PR ${ENGINE_REPO}#${PR_NUMBER}" || TC_PR_TITLE="TC changes for PR ${ENGINE_REPO}#${PR_NUMBER}"
           
+          # A draft until its author marks it ready for review; tc-pin.yml marks it ready before it merges it.
           PR_URL=$(gh pr create \
             --repo "${OWNER}/${TC_REPO}" \
             --head "${BRANCH_NAME}" \
             --base "${TC_BASE_REF}" \
             --title "${TC_PR_TITLE}" \
+            --draft \
             --body "TC changes for ${ENGINE_REPO}#${PR_NUMBER}.
 
           TC Branch: ${BRANCH_NAME}
