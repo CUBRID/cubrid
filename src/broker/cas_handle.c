@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <new>
 
 #if defined(WINDOWS)
 #include <winsock2.h>
@@ -38,10 +39,13 @@
 #include "cas_log.h"
 #include "dbtype.h"
 #include "cas_common_execute.h"
+#include "network_interface_cl.h"
+#include "db_stmt_cache.hpp"
 
 #define SRV_HANDLE_ALLOC_SIZE		256
 
 static void srv_handle_content_free (T_SRV_HANDLE * srv_handle);
+static void srv_handle_release_internal_lob_uploads (int h_id, T_SRV_HANDLE * srv_handle);
 static void srv_handle_rm_tmp_file (int h_id, T_SRV_HANDLE * srv_handle);
 extern bool tran_is_in_libcas (void);
 
@@ -50,13 +54,14 @@ static int max_srv_handle = 0;
 static int max_handle_id = 0;
 static int current_handle_count = 0;
 static int current_handle_id = -1;	/* it is used for javasp */
+static int last_srv_handle_id = 0;	/* the id given last; the search for a free slot starts after it */
 static bool is_cgw_mode = false;
 static cgw_free_stmt_func_t cgw_free_stmt_func = NULL;
 
 int
 hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
 {
-  int i;
+  int i, n;
   int new_max_srv_handle;
   int new_handle_id = 0;
   T_SRV_HANDLE **new_srv_handle_table = NULL;
@@ -68,8 +73,11 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
     }
 
 
-  for (i = 0; i < max_srv_handle; i++)
+  /* next-fit: an id just freed is not given again at once. A client may still hold it (with STATEMENT_POOLING=OFF,
+   * a rollback frees every handle), and would then run the statement another prepare got under the same id */
+  for (n = 0; n < max_srv_handle; n++)
     {
+      i = (last_srv_handle_id + n) % max_srv_handle;
       if (srv_handle_table[i] == NULL)
 	{
 	  *new_handle = srv_handle_table[i];
@@ -127,6 +135,7 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
     {
       max_handle_id = new_handle_id;
     }
+  last_srv_handle_id = new_handle_id;
 
   current_handle_count++;
 
@@ -160,6 +169,7 @@ hm_srv_handle_free (int h_id)
       return;
     }
 
+  srv_handle_release_internal_lob_uploads (h_id, srv_handle);
   srv_handle_content_free (srv_handle);
   srv_handle_rm_tmp_file (h_id, srv_handle);
 
@@ -193,10 +203,13 @@ hm_srv_handle_free_all (bool free_holdable)
 
       if (srv_handle->is_holdable && !free_holdable)
 	{
-	  new_max_handle_id = i;
+	  /* max_handle_id is an id, one more than the index */
+	  new_max_handle_id = i + 1;
 	  continue;
 	}
 
+      /* no release here: the driver may re-prepare and run the statement again with the same uploads */
+      FREE_MEM (srv_handle->internal_lob_upload_tokens);
       srv_handle_content_free (srv_handle);
       srv_handle_rm_tmp_file (i + 1, srv_handle);
 
@@ -213,6 +226,7 @@ hm_srv_handle_free_all (bool free_holdable)
   max_handle_id = new_max_handle_id;
   if (free_holdable)
     {
+      hm_stmt_cache_clear ();
       current_handle_count = 0;
       as_info->num_holdable_results = 0;
     }
@@ -248,9 +262,8 @@ hm_srv_handle_unset_prepare_flag_all (void)
  *       statement must not be applied to whatever transaction is open now.  Call this after the
  *       per-handle cleanup, which still needs the flag to tell the two apart.
  *
- *       Walk the whole table rather than max_handle_id: hm_srv_handle_free_all () lowers that bound to
- *       the index of the last surviving handle, which would leave the handle itself unvisited.
- *       hm_find_srv_handle () bounds ids by max_srv_handle, so the table is what keeps them reachable.
+ *       Walk the whole table rather than max_handle_id: hm_find_srv_handle () bounds ids by
+ *       max_srv_handle, so the table is what keeps them reachable.
  */
 void
 hm_srv_handle_end_transaction_all (void)
@@ -307,6 +320,145 @@ hm_srv_handle_qresult_end_all (bool end_holdable)
 	  hm_qresult_end (srv_handle, FALSE);
 	}
     }
+}
+
+/* Is the token bound by an open statement other than h_id? */
+static bool
+srv_handle_internal_lob_upload_shared (int h_id, INT64 token)
+{
+  int j, k;
+
+  for (j = 0; j < max_handle_id; j++)
+    {
+      T_SRV_HANDLE *other = srv_handle_table[j];
+
+      if (other == NULL || j + 1 == h_id)
+	{
+	  continue;
+	}
+      for (k = 0; k < other->internal_lob_upload_token_count; k++)
+	{
+	  if (other->internal_lob_upload_tokens[k] == token)
+	    {
+	      return true;
+	    }
+	}
+    }
+  return false;
+}
+
+/* The statement now binds these uploads: one it bound before and no longer does is released (unless another open
+ * statement binds it); one it still binds stays for a re-execution. */
+int
+hm_srv_handle_set_internal_lob_uploads (T_SRV_HANDLE * srv_handle, const INT64 * tokens, int count)
+{
+  INT64 *kept = NULL;
+  int i, j;
+
+  if (count > 0)
+    {
+      kept = (INT64 *) MALLOC (sizeof (INT64) * count);
+      if (kept == NULL)
+	{
+	  return ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+	}
+      memcpy (kept, tokens, sizeof (INT64) * count);
+    }
+
+  for (i = 0; i < srv_handle->internal_lob_upload_token_count; i++)
+    {
+      INT64 token = srv_handle->internal_lob_upload_tokens[i];
+
+      for (j = 0; j < count && kept[j] != token; j++)
+	{
+	  ;
+	}
+      if (j == count && !srv_handle_internal_lob_upload_shared (srv_handle->id, token))
+	{
+	  (void) internal_lob_upload_release_from_server (token);
+	}
+    }
+  FREE_MEM (srv_handle->internal_lob_upload_tokens);
+  srv_handle->internal_lob_upload_tokens = kept;
+  srv_handle->internal_lob_upload_token_count = count;
+  return 0;
+}
+
+/* A transaction end frees these handles for good (statement pooling off): release their uploads as closing each
+ * would. Freed one by one, the last holder releases a shared token; one a surviving handle binds stays. */
+void
+hm_srv_handle_release_uploads_for_free_all (bool free_holdable)
+{
+  int i;
+
+  for (i = 0; i < max_handle_id; i++)
+    {
+      T_SRV_HANDLE *srv_handle = srv_handle_table[i];
+
+      if (srv_handle != NULL && (!srv_handle->is_holdable || free_holdable))
+	{
+	  srv_handle_release_internal_lob_uploads (i + 1, srv_handle);
+	}
+    }
+}
+
+/* The statement binds these uploads ahead of its execute: they count as its own, so closing another statement that
+ * binds them keeps them; its next execute or its close settles them like any other. */
+int
+hm_srv_handle_hold_internal_lob_uploads (T_SRV_HANDLE * srv_handle, const INT64 * tokens, int count)
+{
+  INT64 *held;
+  int i, j, n = srv_handle->internal_lob_upload_token_count;
+
+  held = (INT64 *) REALLOC (srv_handle->internal_lob_upload_tokens, sizeof (INT64) * (n + count));
+  if (held == NULL)
+    {
+      return ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+    }
+  for (i = 0; i < count; i++)
+    {
+      for (j = 0; j < n && held[j] != tokens[i]; j++)
+	{
+	  ;
+	}
+      if (j == n && tokens[i] > 0)
+	{
+	  held[n++] = tokens[i];
+	}
+    }
+  srv_handle->internal_lob_upload_tokens = held;
+  srv_handle->internal_lob_upload_token_count = n;
+  return 0;
+}
+
+/* The driver discarded this upload: release it unless an open statement still binds it. */
+void
+hm_internal_lob_upload_release (INT64 token)
+{
+  if (token > 0 && !srv_handle_internal_lob_upload_shared (0, token))
+    {
+      (void) internal_lob_upload_release_from_server (token);
+    }
+}
+
+/* A token can be bound by more than one open statement (one Clob object bound twice): the last one releases it. */
+static void
+srv_handle_release_internal_lob_uploads (int h_id, T_SRV_HANDLE * srv_handle)
+{
+  int i;
+
+  for (i = 0; i < srv_handle->internal_lob_upload_token_count; i++)
+    {
+      INT64 token = srv_handle->internal_lob_upload_tokens[i];
+      bool shared = srv_handle_internal_lob_upload_shared (h_id, token);
+
+      if (!shared)
+	{
+	  (void) internal_lob_upload_release_from_server (token);
+	}
+    }
+  FREE_MEM (srv_handle->internal_lob_upload_tokens);
+  srv_handle->internal_lob_upload_token_count = 0;
 }
 
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -387,6 +539,77 @@ hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag)
 
   srv_handle->cur_result = NULL;
   srv_handle->has_result_set = false;
+}
+
+/*
+ * The statement cache: compilations of statements the client closed or its stored routines freed, for a later PREPARE
+ * of the same text on this connection (stmt_cache::store). cas_execute.c decides what is kept, under which variant.
+ */
+static STMT_CACHE_STORE *stmt_cache_store = NULL;
+
+/* NULL when the store cannot be allocated: the call goes on as with the cache off, and the next one tries again */
+static STMT_CACHE_STORE *
+stmt_cache_get (void)
+{
+  if (stmt_cache_store == NULL && shm_appl->max_cached_stmt_count > 0)
+    {
+      /* *INDENT-OFF* */
+      try
+	{
+	  stmt_cache_store = new stmt_cache::store (shm_appl->max_cached_stmt_count);
+	}
+      catch (const std::bad_alloc &)
+	{
+	}
+      /* *INDENT-ON* */
+    }
+  return stmt_cache_store;
+}
+
+/* the caller owns the session from here on; *error, one to report (stmt_cache::store::take ()). Called only while the
+ * cache is on, as hm_stmt_cache_keep (). */
+void *
+hm_stmt_cache_take (const char *sql, int variant, int *error)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  if (store == NULL)
+    {
+      *error = NO_ERROR;
+      return NULL;
+    }
+  return store->take (sql, variant, error);
+}
+
+/* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep (),
+ * ux_routine_stmt_cache_keep ()) */
+void
+hm_stmt_cache_keep (const char *sql, int variant, void *session)
+{
+  /* a session with a record was recorded by the store, which is never freed */
+  assert (stmt_cache_store != NULL);
+  stmt_cache_store->keep (sql, variant, (DB_SESSION *) session);
+}
+
+void
+hm_stmt_cache_clear (void)
+{
+  if (stmt_cache_store != NULL)
+    {
+      stmt_cache_store->clear ();
+    }
+}
+
+/* called only while the cache is on, as hm_stmt_cache_keep () */
+void
+hm_stmt_cache_record (const char *sql, int variant, void *session)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  if (store != NULL)
+    {
+      store->make_record (sql, variant, (DB_SESSION *) session);
+    }
 }
 
 void

@@ -72,6 +72,7 @@
 #include <functional>
 #include <stdlib.h>
 #include <string.h>
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -323,9 +324,6 @@ typedef enum
 #define LOFFS4  6		/* RECDES Data Offset */
 
 /* B+tree statistical information environment */
-/* uniform key reservoir feeding the Duj1 prefix distinct estimator (CBRD-26903) */
-#define BTREE_STATS_DUJ1_SAMPLE 4096
-
 typedef struct btree_stats_env BTREE_STATS_ENV;
 struct btree_stats_env
 {
@@ -334,14 +332,11 @@ struct btree_stats_env
   int pkeys_val_num;
   DB_VALUE pkeys_val[BTREE_STATS_PKEYS_NUM];	/* partial key-value */
 
-  bool collect_prefix_sample;	/* the current sampled leaf feeds the prefix hash reservoir */
-  INT64 sample_seen;		/* keys offered to the reservoir so far */
-  int sample_size;		/* filled reservoir slots, <= BTREE_STATS_DUJ1_SAMPLE */
-  UINT64 *prefix_sample;	/* [pkeys_val_num][BTREE_STATS_DUJ1_SAMPLE] prefix hashes */
-  VPID *sampled_leaves;		/* leaves already offered, so a revisited leaf (the AR descent
-				 * draws with replacement) cannot duplicate its keys in the
-				 * reservoir and deflate the Duj1 singleton count */
-  int sampled_leaf_cnt;
+  /* (CBRD-28783) adjacent key pairs inside the sampled leaves, and per level how many of them
+   * change the prefix */
+  bool leaf_first_key;		/* the next key starts a sampled leaf: no pair with the key before */
+  INT64 leaf_pairs;
+  INT64 leaf_transitions[BTREE_STATS_PKEYS_NUM];
 };
 
 typedef struct show_index_scan_ctx SHOW_INDEX_SCAN_CTX;
@@ -1247,13 +1242,8 @@ static int btree_get_stats_key (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, 
 static int btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
 static int btree_get_stats_prefix_skip_scan_level (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, int level,
 						   bool * exhausted, int *count);
-static UINT64 btree_get_stats_hash_bytes (UINT64 hash, const void *bytes, size_t size);
-static UINT64 btree_get_stats_hash_finalize (UINT64 hash);
-static UINT64 btree_get_stats_value_hash (const DB_VALUE * value);
-static UINT64 btree_get_stats_hash_string (UINT64 hash, const DB_VALUE * value);
-static UINT64 btree_get_stats_prefix_value_hash (const DB_VALUE * value);
-static int btree_get_stats_compare_prefix_hash (const void *hash1, const void *hash2);
-static INT64 btree_get_stats_duj1_estimate (BTREE_STATS_ENV * env, int level);
+static int btree_get_stats_leaf_boundary_pair (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, const VPID * leaf_vpid);
+static INT64 btree_get_stats_transition_estimate (BTREE_STATS_ENV * env, int level);
 static int btree_get_stats_prefix_skip_scan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
 static int btree_get_stats_with_fullscan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
 static DISK_ISVALID btree_check_page_key (THREAD_ENTRY * thread_p, const OID * class_oid_p, BTID_INT * btid,
@@ -1280,7 +1270,7 @@ static void btree_print_space (FILE * fp, int n);
 static int btree_delete_meta_record (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int slot_id);
 static int btree_merge_root (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR Q, PAGE_PTR R);
 static int btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR Q, PAGE_PTR R,
-			     INT16 p_slot_id, VPID * child_vpid, BTREE_MERGE_STATUS status);
+			     PAGE_PTR next_page, INT16 p_slot_id, VPID * child_vpid, BTREE_MERGE_STATUS status);
 static int btree_node_size_uncompressed (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr);
 static BTREE_MERGE_STATUS btree_node_mergeable (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR L, PAGE_PTR R);
 static DB_VALUE *btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int *mid_slot,
@@ -1299,7 +1289,7 @@ static PAGE_PTR btree_find_leftmost_leaf (THREAD_ENTRY * thread_p, BTID * btid, 
 static PAGE_PTR btree_find_rightmost_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid,
 					   BTREE_STATS * stat_info_p);
 static PAGE_PTR btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid,
-					     BTREE_STATS * stat_info_p);
+					     BTREE_STATS * stat_info_p, double *leaf_weight);
 static PAGE_PTR btree_find_boundary_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid, BTREE_STATS * stat_info,
 					  BTREE_BOUNDARY where);
 static int btree_find_next_index_record (THREAD_ENTRY * thread_p, BTREE_SCAN * bts);
@@ -1420,7 +1410,7 @@ static void btree_integral_search_key_check (THREAD_ENTRY * thread_p, BTID_INT *
 #endif
 static int btree_compare_individual_key_value (DB_VALUE * key1, DB_VALUE * key2, TP_DOMAIN * key_domain);
 static int btree_get_next_page_vpid (THREAD_ENTRY * thread_p, PAGE_PTR leaf_page, VPID * next_vpid);
-static PAGE_PTR btree_get_next_page (THREAD_ENTRY * thread_p, PAGE_PTR page_p);
+static int btree_get_next_page (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PAGE_PTR * next_page);
 static int btree_range_opt_check_add_index_key (THREAD_ENTRY * thread_p, BTREE_SCAN * bts,
 						MULTI_RANGE_OPT * multi_range_opt, OID * p_new_oid, bool * key_added);
 static int btree_top_n_items_binary_search (RANGE_OPT_ITEM ** top_n_items, int *att_idxs, TP_DOMAIN ** domains,
@@ -1479,8 +1469,6 @@ static int btree_ovf_dir_append_object (THREAD_ENTRY * thread_p, BTID_INT * btid
 static DISK_ISVALID btree_ovf_dir_check (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid);
 static int btree_ovf_dir_set_separator (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * dir_head_vpid,
 					const VPID * data_vpid, const OID * new_sep);
-static int btree_ovf_scan_locate_resume (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, VPID * resume_vpid,
-					 int *resume_offset);
 static int btree_ovf_compact_pull (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR left_page,
 				   PAGE_PTR * right_page, int num_move, const VPID * dir_head_vpid);
 static int btree_ovf_compact_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid,
@@ -1846,7 +1834,8 @@ static int btree_rv_save_keyval_for_undo_two_objects (BTID_INT * btid, DB_VALUE 
 						      int *length);
 
 static int btree_is_key_visible (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pg_ptr,
-				 MVCC_SNAPSHOT * mvcc_snapshot, int slot_id, bool * is_visible, DB_VALUE * key_value);
+				 MVCC_SNAPSHOT * mvcc_snapshot, int slot_id, bool * is_visible, DB_VALUE * key_value,
+				 bool * clear_key);
 
 static void btree_range_scan_alloc_matched_idx (BTREE_SCAN * bts);
 
@@ -1871,12 +1860,14 @@ btree_reset_common_prefix_page_info (BTREE_SCAN * bts)
  *  mvcc_snapshot(in): The MVCC snapshot.
  *  slot_id(in) : Slot id to be looked for.
  *  is_visible(out): True or False
+ *  key_value(out): The key of the slot.
+ *  clear_key(out): True if key_value holds memory of its own that the caller must clear.
  *
  *  return: error code if any error occurs.
  */
 static int
 btree_is_key_visible (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pg_ptr, MVCC_SNAPSHOT * mvcc_snapshot,
-		      int slot_id, bool * is_visible, DB_VALUE * key_value)
+		      int slot_id, bool * is_visible, DB_VALUE * key_value, bool * clear_key)
 {
   RECDES record;
   LEAF_REC leaf;
@@ -1884,7 +1875,6 @@ btree_is_key_visible (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pg_ptr,
   int key_offset = 0;
   int ret = NO_ERROR;
   int max_visible_oids = 1;
-  bool dummy_clear_key;
 
   assert (mvcc_snapshot != NULL);
 
@@ -1898,8 +1888,9 @@ btree_is_key_visible (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pg_ptr,
       return ret;
     }
 
-  /* Read the record. - no need of actual key value */
-  ret = btree_read_record (thread_p, btid, pg_ptr, &record, key_value, &leaf, BTREE_LEAF_NODE, &dummy_clear_key,
+  /* Read the record. A key that shares a prefix with the other keys of the page comes back in a buffer allocated
+   * for it (pr_midxkey_add_prefix), so the caller must clear it when clear_key is set. */
+  ret = btree_read_record (thread_p, btid, pg_ptr, &record, key_value, &leaf, BTREE_LEAF_NODE, clear_key,
 			   &key_offset, PEEK_KEY_VALUE, NULL);
   if (ret != NO_ERROR)
     {
@@ -1982,9 +1973,9 @@ btree_fix_root_with_info (THREAD_ENTRY * thread_p, BTID * btid, PGBUF_LATCH_MODE
     {
       /* Get b-tree info. */
       btid_int_p->sys_btid = btid;
-      if (btree_glean_root_header_info (thread_p, root_header, btid_int_p, true) != NO_ERROR)
+      if (btree_glean_root_header_info (thread_p, root_page, root_header, btid_int_p, true) != NO_ERROR)
 	{
-	  assert (false);
+	  ASSERT_ERROR ();
 	  pgbuf_unfix (thread_p, root_page);
 	  return NULL;
 	}
@@ -6438,19 +6429,44 @@ btree_generate_prefix_domain (BTID_INT * btid)
 }
 
 /*
+ * btree_get_root_key_type () - the key type in a root header
+ *   return: cached domain, or NULL with an error
+ *   root_page(in): fixed root page
+ *   root_header(in): root header in root_page
+ */
+static TP_DOMAIN *
+btree_get_root_key_type (THREAD_ENTRY * thread_p, PAGE_PTR root_page, const BTREE_ROOT_HEADER * root_header)
+{
+  /* the packed domain is the rest of the header record */
+  int size = spage_get_record_length (thread_p, root_page, HEADER);
+  TP_DOMAIN *key_type;
+
+  size -= (int) offsetof (BTREE_ROOT_HEADER, packed_key_domain);
+  key_type = tp_domain_from_packed (root_header->packed_key_domain, size);
+  if (key_type == NULL && er_errid () == NO_ERROR)
+    {
+      /* or_get_domain () does not report every failure */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+    }
+
+  return key_type;
+}
+
+/*
  * btree_glean_root_header_info () -
- *   return:
- *   root_header(in):
+ *   return: error code
+ *   root_page(in): fixed root page
+ *   root_header(in): root header in root_page
  *   btid(in):
+ *   is_key_type(in): false if btid has the key type already (an index scan that is opened again)
  *
  * Note: This captures the interesting header info into the BTID_INT structure.
  */
 int
-btree_glean_root_header_info (THREAD_ENTRY * thread_p, BTREE_ROOT_HEADER * root_header, BTID_INT * btid,
-			      bool is_key_type)
+btree_glean_root_header_info (THREAD_ENTRY * thread_p, PAGE_PTR root_page, BTREE_ROOT_HEADER * root_header,
+			      BTID_INT * btid, bool is_key_type)
 {
   int rc;
-  OR_BUF buf;
 
   rc = NO_ERROR;
 
@@ -6458,8 +6474,12 @@ btree_glean_root_header_info (THREAD_ENTRY * thread_p, BTREE_ROOT_HEADER * root_
 
   if (is_key_type)
     {
-      or_init (&buf, root_header->packed_key_domain, -1);
-      btid->key_type = or_get_domain (&buf, NULL, NULL);
+      btid->key_type = btree_get_root_key_type (thread_p, root_page, root_header);
+      if (btid->key_type == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (rc);
+	  return rc;
+	}
     }
 
   COPY_OID (&btid->topclass_oid, &root_header->topclass_oid);
@@ -6478,6 +6498,11 @@ btree_glean_root_header_info (THREAD_ENTRY * thread_p, BTREE_ROOT_HEADER * root_
     {
       /* this must be discovered after the Btree key_type */
       btid->nonleaf_key_type = btree_generate_prefix_domain (btid);
+      if (btid->nonleaf_key_type == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (rc);
+	  return rc;
+	}
     }
 
   btid->rev_level = root_header->rev_level;
@@ -7141,6 +7166,7 @@ btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, DB_MIDX
   int prev_i_index, prev_k_index;
   char *prev_i_ptr, *prev_k_ptr;
   DB_VALUE elem;
+  bool count_pair;
   int ret = NO_ERROR;
 
   if (midxkey == NULL)
@@ -7149,46 +7175,12 @@ btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, DB_MIDX
       goto exit_on_error;
     }
 
-  if (env->collect_prefix_sample && env->prefix_sample != NULL)
+  /* the key before is its neighbour in the index unless this key starts a sampled leaf */
+  count_pair = !env->leaf_first_key;
+  env->leaf_first_key = false;
+  if (count_pair)
     {
-      /* uniform reservoir over the sampled keys: every key offers one slot decision shared by
-       * all levels, so the reservoir is one row sample carrying each level's prefix hash */
-      int slot;
-
-      env->sample_seen++;
-      if (env->sample_size < BTREE_STATS_DUJ1_SAMPLE)
-	{
-	  slot = env->sample_size++;
-	}
-      else
-	{
-	  INT64 pos = (INT64) (drand48 () * env->sample_seen);
-	  slot = (pos < BTREE_STATS_DUJ1_SAMPLE) ? (int) pos : -1;
-	}
-      if (slot >= 0)
-	{
-	  UINT64 hash = 0;
-	  UINT64 val_hash;
-
-	  prev_k_index = 0;
-	  prev_k_ptr = NULL;
-	  for (k = 0; k < env->pkeys_val_num; k++)
-	    {
-	      ret = pr_midxkey_get_element_nocopy (midxkey, k, &elem, &prev_k_index, &prev_k_ptr);
-	      if (ret != NO_ERROR)
-		{
-		  assert_release (false);
-		  goto exit_on_error;
-		}
-	      val_hash = DB_IS_NULL (&elem) ? ~0ULL : btree_get_stats_prefix_value_hash (&elem);
-	      hash = btree_get_stats_hash_finalize (hash + val_hash);
-	      env->prefix_sample[(size_t) k * BTREE_STATS_DUJ1_SAMPLE + slot] = hash;
-	      if (elem.need_clear == true)
-		{
-		  pr_clear_value (&elem);
-		}
-	    }
-	}
+      env->leaf_pairs++;
     }
 
   prev_i_index = 0;
@@ -7207,6 +7199,10 @@ btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, DB_MIDX
 	{
 	  /* found different value */
 	  env->stat_info->pkeys[i]++;
+	  if (count_pair)
+	    {
+	      env->leaf_transitions[i]++;
+	    }
 	  pr_clear_value (&(env->pkeys_val[i]));	/* clear saved */
 	  pr_clone_value (&elem, &(env->pkeys_val[i]));	/* save */
 
@@ -7228,6 +7224,10 @@ btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, DB_MIDX
 		}
 
 	      env->stat_info->pkeys[k]++;
+	      if (count_pair)
+		{
+		  env->leaf_transitions[k]++;
+		}
 	      pr_clear_value (&(env->pkeys_val[k]));	/* clear saved */
 	      pr_clone_value (&elem, &(env->pkeys_val[k]));	/* save */
 
@@ -7690,388 +7690,133 @@ exit_on_error:
 }
 
 /*
- * btree_get_stats_hash_bytes () - mix bytes into a prefix hash (FNV-1a)
- */
-static UINT64
-btree_get_stats_hash_bytes (UINT64 hash, const void *bytes, size_t size)
-{
-  const unsigned char *p = (const unsigned char *) bytes;
-  size_t i;
-
-  for (i = 0; i < size; i++)
-    {
-      hash = (hash ^ p[i]) * 1099511628211ULL;
-    }
-
-  return hash;
-}
-
-/*
- * btree_get_stats_hash_finalize () - spread every input bit over the whole 64-bit hash (fmix64 of MurmurHash3)
- *   return: 64-bit hash
- *   hash(in): hash to finalize
+ * btree_get_stats_leaf_boundary_pair () - count the pair of the last key of a sampled leaf and the
+ *     first key of the leaf after it
+ *   return: NO_ERROR
+ *   env(in/out): stats environment; pkeys_val holds the last key read by the scan of the sampled leaf
+ *   leaf_vpid(in): the sampled leaf
  *
- * Note: (CBRD-28213) FNV-1a ends with a multiplication by its prime, so two values that differ only in the low
- * bytes keep hashes whose difference is linear in those bytes. The prefix hash used to add the element hash to
- * the previous level multiplied by the same prime, and the two linear terms cancelled: the pairs of small
- * integers (a, b) collided by the tens of thousands, and the Duj1 estimate of pkeys[1] fell more than ten times.
- * The element hash and every level of the prefix hash are finalized so that no linear relation survives.
- */
-static UINT64
-btree_get_stats_hash_finalize (UINT64 hash)
-{
-  hash ^= hash >> 33;
-  hash *= 0xff51afd7ed558ccdULL;
-  hash ^= hash >> 33;
-  hash *= 0xc4ceb9fe1a85ec53ULL;
-  hash ^= hash >> 33;
-
-  return hash;
-}
-
-/*
- * btree_get_stats_hash_string () - mix a CHAR or VARCHAR key element into a prefix hash so that
- *     the strings its collation compares equal hash alike
- *   return: 64-bit hash
- *   hash(in): hash to mix into
- *   value(in): CHAR or VARCHAR key element
- *
- * Note: (CBRD-27701) the trailing spaces count for a VARCHAR unless ignore_trailing_space, and
- * never for a CHAR (mr_cmpval_string (), mr_cmpval_char ()). The collations compared by
- * lang_fastcmp_byte () (binary, en_cs, en_ci) and euckr_bin (lang_fastcmp_ko ()) compare unit
- * by unit, a space (or the EUC-KR space 0xA1A1) as zero and any other byte by its weight, so
- * the units are mixed into the 64-bit hash. The 32-bit collation hash (mht_get_hash_number ())
- * is left for the other collations: its PJW-style mixing makes strings of one fixed shape such
- * as dates collide, and each collision lowers the Duj1 estimate of a nearly unique column.
- */
-static UINT64
-btree_get_stats_hash_string (UINT64 hash, const DB_VALUE * value)
-{
-  const unsigned char *str = (const unsigned char *) db_get_string (value);
-  int size = (str != NULL) ? db_get_string_size (value) : 0;
-  int coll_id = db_get_string_collation (value);
-  LANG_COLLATION *lang_coll = lang_get_collation (coll_id);
-  bool trailing_counts = (DB_VALUE_TYPE (value) == DB_TYPE_VARCHAR
-			  && !prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE));
-  const unsigned int *weights = NULL;
-  UINT64 kept_hash;
-  int i, units, kept_units;
-
-  if (coll_id == LANG_COLL_BINARY)
-    {
-      /* lang_fastcmp_binary () compares the bytes as they are and ignores trailing zero bytes */
-      while (size > 0 && str[size - 1] == 0)
-	{
-	  size--;
-	}
-      hash = btree_get_stats_hash_bytes (hash, &size, sizeof (size));
-      return btree_get_stats_hash_bytes (hash, str, size);
-    }
-
-  if (lang_coll != NULL && lang_coll->fastcmp == lang_get_collation (LANG_COLL_ISO_BINARY)->fastcmp)
-    {
-      weights = lang_coll->coll.weights;
-    }
-  else if (coll_id != LANG_COLL_EUCKR_BINARY)
-    {
-      /* mht_get_hash_number () drops the trailing ASCII spaces and stays below 2^32, so the
-       * number dropped goes into the upper half where they count */
-      UINT64 str_hash = mht_get_hash_number (UINT_MAX, value);
-      int len = size;
-
-      if (trailing_counts)
-	{
-	  while (len > 0 && str[len - 1] == ' ')
-	    {
-	      len--;
-	    }
-	  str_hash |= (UINT64) (size - len) << 32;
-	}
-      return str_hash;
-    }
-
-  kept_hash = hash;
-  units = kept_units = 0;
-  for (i = 0; i < size; i++)
-    {
-      unsigned int unit = str[i];
-
-      if (unit == ' ')
-	{
-	  unit = 0;
-	}
-      else if (weights != NULL)
-	{
-	  unit = weights[unit];
-	}
-      else if (unit == 0xA1 && i + 1 < size && str[i + 1] == 0xA1)
-	{
-	  unit = 0;
-	  i++;
-	}
-      hash = btree_get_stats_hash_bytes (hash, &unit, sizeof (unit));
-      units++;
-      if (unit != 0 || trailing_counts)
-	{
-	  /* trailing zero units are dropped where the trailing spaces do not count */
-	  kept_hash = hash;
-	  kept_units = units;
-	}
-    }
-
-  return btree_get_stats_hash_bytes (kept_hash, &kept_units, sizeof (kept_units));
-}
-
-/*
- * btree_get_stats_prefix_value_hash () - hash of one non-NULL key element for the prefix hash
- *     reservoir
- *   return: 64-bit hash
- *   value(in): key element
- *
- * Note: (CBRD-27701) the Duj1 estimate counts distinct hashes, so the hash must be equal for equal
- * values and distinct for distinct ones. mht_valhash () is made for hash table buckets and folds
- * distinct values together: every fixed NUMERIC and most BIT strings hash to 0 because it stops at
- * the first zero byte, FLOAT, DOUBLE and MONETARY are truncated to integers, and ENUM hashes the
- * address of the DB_VALUE. The whole value is mixed here instead; strings follow the comparison of
- * their collation (btree_get_stats_hash_string ()). The result is finalized (CBRD-28213).
- */
-static UINT64
-btree_get_stats_prefix_value_hash (const DB_VALUE * value)
-{
-  return btree_get_stats_hash_finalize (btree_get_stats_value_hash (value));
-}
-
-/*
- * btree_get_stats_value_hash () - FNV-1a hash of one non-NULL key element, before the finalization
- *   return: 64-bit hash
- *   value(in): key element
- */
-static UINT64
-btree_get_stats_value_hash (const DB_VALUE * value)
-{
-  UINT64 hash = 14695981039346656037ULL;
-
-  switch (DB_VALUE_TYPE (value))
-    {
-    case DB_TYPE_CHAR:
-    case DB_TYPE_VARCHAR:
-      return btree_get_stats_hash_string (hash, value);
-
-    case DB_TYPE_NUMERIC:
-      {
-	int precision = 0, scale = 0;
-	bool is_float_numeric = false;
-	bool is_negative = DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (value);
-	uint8_t calc_buf[DB_NUMERIC_BUF_SIZE];
-	DB_C_NUMERIC num = db_locate_numeric (value);
-
-	db_get_numeric_precision_and_scale (value, &precision, &scale, NULL, &is_float_numeric);
-	if (is_float_numeric)
-	  {
-	    /* a float NUMERIC keeps its own scale per value: the normalization of mht_valhash ()
-	     * strips the trailing zeros so that 1.0 and 1.00 share one coefficient, but drops the
-	     * scale left over, so 1.5 and 15 would share it too. The scale left over is mixed in;
-	     * it is the original scale less the number of zeros stripped, which is the decimal
-	     * exponent of the coefficient ratio (an exact power of ten, so the rounding of the
-	     * two doubles cannot change it), or for a negative scale the scale plus the zeros
-	     * appended. */
-	    int left_scale = scale;
-	    int i;
-
-	    if (scale != 0 && !(precision == DB_MAX_NUMERIC_PRECISION && scale < 0))
-	      {
-		float_numeric_normalize_for_hash (num, calc_buf, precision, scale);
-		num = calc_buf;
-	      }
-	    for (i = 0; i < DB_NUMERIC_BUF_SIZE && num[i] == 0; i++)
-	      {
-		;
-	      }
-	    if (i == DB_NUMERIC_BUF_SIZE)
-	      {
-		/* zero, whatever its scale */
-		left_scale = 0;
-	      }
-	    else if (scale < 0)
-	      {
-		/* the normalization multiplied a negative scale away as far as the precision allows */
-		left_scale = scale + MIN (-scale, DB_MAX_NUMERIC_PRECISION - precision);
-	      }
-	    else if (scale > 0)
-	      {
-		DB_VALUE coefficient;
-		double d_value, d_coefficient;
-
-		const int digits = numeric_get_precision_digits ((uint8_t *) calc_buf);
-		db_make_numeric (&coefficient, calc_buf, digits, 0, DB_NUMERIC_BUF_SIZE, false, digits, true);
-		numeric_coerce_num_to_double (value, 0, &d_value);
-		numeric_coerce_num_to_double (&coefficient, 0, &d_coefficient);
-		left_scale = scale - (int) lround (log10 (fabs (d_value) / d_coefficient));
-	      }
-	    hash = btree_get_stats_hash_bytes (hash, &left_scale, sizeof (left_scale));
-	  }
-	hash = btree_get_stats_hash_bytes (hash, &is_negative, sizeof (is_negative));
-	return btree_get_stats_hash_bytes (hash, num, DB_NUMERIC_BUF_SIZE);
-      }
-
-    case DB_TYPE_BIT:
-    case DB_TYPE_VARBIT:
-      {
-	int size = db_get_string_size (value);
-
-	hash = btree_get_stats_hash_bytes (hash, &size, sizeof (size));
-	return btree_get_stats_hash_bytes (hash, db_get_string (value), size);
-      }
-
-    case DB_TYPE_FLOAT:
-      {
-	/* -0.0 equals 0.0 */
-	float f = db_get_float (value) + 0.0f;
-
-	return btree_get_stats_hash_bytes (hash, &f, sizeof (f));
-      }
-
-    case DB_TYPE_DOUBLE:
-      {
-	double d = db_get_double (value) + 0.0;
-
-	return btree_get_stats_hash_bytes (hash, &d, sizeof (d));
-      }
-
-    case DB_TYPE_MONETARY:
-      {
-	double d = db_get_monetary (value)->amount + 0.0;
-
-	return btree_get_stats_hash_bytes (hash, &d, sizeof (d));
-      }
-
-    case DB_TYPE_BIGINT:
-      {
-	DB_BIGINT bigint = db_get_bigint (value);
-
-	return btree_get_stats_hash_bytes (hash, &bigint, sizeof (bigint));
-      }
-
-    case DB_TYPE_DATETIME:
-    case DB_TYPE_DATETIMELTZ:
-    case DB_TYPE_DATETIMETZ:
-      {
-	/* the time zone of DATETIMETZ is not compared */
-	const DB_DATETIME *datetime = (DB_VALUE_TYPE (value) == DB_TYPE_DATETIMETZ)
-	  ? &db_get_datetimetz (value)->datetime : db_get_datetime (value);
-
-	hash = btree_get_stats_hash_bytes (hash, &datetime->date, sizeof (datetime->date));
-	return btree_get_stats_hash_bytes (hash, &datetime->time, sizeof (datetime->time));
-      }
-
-    case DB_TYPE_TIMESTAMPTZ:
-      {
-	/* the time zone of TIMESTAMPTZ is not compared */
-	DB_TIMESTAMP timestamp = db_get_timestamptz (value)->timestamp;
-
-	return btree_get_stats_hash_bytes (hash, &timestamp, sizeof (timestamp));
-      }
-
-    case DB_TYPE_ENUMERATION:
-      {
-	/* mht_valhash () hashes the address of the DB_VALUE for this type */
-	unsigned short index = db_get_enum_short (value);
-
-	return btree_get_stats_hash_bytes (hash, &index, sizeof (index));
-      }
-
-    case DB_TYPE_OID:
-      {
-	const OID *oid = db_get_oid (value);
-
-	hash = btree_get_stats_hash_bytes (hash, &oid->pageid, sizeof (oid->pageid));
-	hash = btree_get_stats_hash_bytes (hash, &oid->slotid, sizeof (oid->slotid));
-	return btree_get_stats_hash_bytes (hash, &oid->volid, sizeof (oid->volid));
-      }
-
-    case DB_TYPE_INTEGER:
-      {
-	int i = db_get_int (value);
-
-	return btree_get_stats_hash_bytes (hash, &i, sizeof (i));
-      }
-
-    case DB_TYPE_SHORT:
-      {
-	short sh = db_get_short (value);
-
-	return btree_get_stats_hash_bytes (hash, &sh, sizeof (sh));
-      }
-
-    case DB_TYPE_DATE:
-      return btree_get_stats_hash_bytes (hash, db_get_date (value), sizeof (DB_DATE));
-
-    case DB_TYPE_TIME:
-      return btree_get_stats_hash_bytes (hash, db_get_time (value), sizeof (DB_TIME));
-
-    case DB_TYPE_TIMESTAMP:
-    case DB_TYPE_TIMESTAMPLTZ:
-      return btree_get_stats_hash_bytes (hash, db_get_timestamp (value), sizeof (DB_TIMESTAMP));
-
-    default:
-      return mht_get_hash_number (UINT_MAX, value);
-    }
-}
-
-/*
- * btree_get_stats_compare_prefix_hash () - qsort comparator for the prefix hash reservoir
+ * Note: (CBRD-28783) every adjacent key pair of the index lies inside one leaf or across the
+ * boundary to the next leaf, so a sampled leaf owns its inner pairs and the pair to its right.
+ * Leaving the boundary pair out would miss the prefix changes that line up with leaf boundaries:
+ * a bulk-built index whose prefix groups are as large as a leaf holds almost no change inside its
+ * leaves. The scan of the sampled leaf already stands on the next leaf, so this reads no page.
  */
 static int
-btree_get_stats_compare_prefix_hash (const void *hash1, const void *hash2)
+btree_get_stats_leaf_boundary_pair (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, const VPID * leaf_vpid)
 {
-  UINT64 h1 = *(const UINT64 *) hash1;
-  UINT64 h2 = *(const UINT64 *) hash2;
+  BTREE_SCAN *BTS;
+  DB_MIDXKEY *midxkey;
+  DB_VALUE elem;
+  int key_cnt, slot_id, i, k;
+  int prev_i_index;
+  char *prev_i_ptr;
+  int ret = NO_ERROR;
 
-  return (h1 < h2) ? -1 : (h1 > h2) ? 1 : 0;
+  BTS = &(env->btree_scan);
+
+  if (env->leaf_first_key || TP_DOMAIN_TYPE (BTS->btid_int.key_type) != DB_TYPE_MIDXKEY || BTS->C_page == NULL
+      || VPID_EQ (&BTS->C_vpid, leaf_vpid))
+    {
+      /* no key of the sampled leaf was paired yet (a single-column index never is), or there is
+       * no next leaf (the rightmost one) */
+      return NO_ERROR;
+    }
+
+  key_cnt = btree_node_number_of_keys (thread_p, BTS->C_page);
+  for (slot_id = MAX (BTS->slot_id, 1); slot_id <= key_cnt; slot_id++)
+    {
+      if (spage_get_record (thread_p, BTS->C_page, slot_id, &BTS->key_record, PEEK) != S_SUCCESS)
+	{
+	  goto exit_on_error;
+	}
+      if (btree_leaf_is_flaged (&BTS->key_record, BTREE_LEAF_RECORD_FENCE))
+	{
+	  continue;
+	}
+
+      btree_clear_key_value (&BTS->clear_cur_key, &BTS->cur_key);
+      if (btree_read_record (thread_p, &BTS->btid_int, BTS->C_page, &BTS->key_record, &BTS->cur_key,
+			     (void *) &BTS->leaf_rec_info, BTREE_LEAF_NODE, &BTS->clear_cur_key, &BTS->offset,
+			     PEEK_KEY_VALUE, NULL) != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
+      midxkey = db_get_midxkey (&BTS->cur_key);
+      if (midxkey == NULL)
+	{
+	  assert_release (false);
+	  goto exit_on_error;
+	}
+
+      env->leaf_pairs++;
+      prev_i_index = 0;
+      prev_i_ptr = NULL;
+      for (i = 0; i < env->pkeys_val_num; i++)
+	{
+	  ret = pr_midxkey_get_element_nocopy (midxkey, i, &elem, &prev_i_index, &prev_i_ptr);
+	  if (ret != NO_ERROR)
+	    {
+	      assert_release (false);
+	      goto exit_on_error;
+	    }
+	  if (tp_value_compare (&(env->pkeys_val[i]), &elem, 0, 1) != DB_EQ)
+	    {
+	      /* the prefix changes at this level and so at every deeper one */
+	      for (k = i; k < env->pkeys_val_num; k++)
+		{
+		  env->leaf_transitions[k]++;
+		}
+	      if (elem.need_clear == true)
+		{
+		  pr_clear_value (&elem);
+		}
+	      break;
+	    }
+	  if (elem.need_clear == true)
+	    {
+	      pr_clear_value (&elem);
+	    }
+	}
+      break;
+    }
+
+  btree_clear_key_value (&BTS->clear_cur_key, &BTS->cur_key);
+  return ret;
+
+exit_on_error:
+
+  btree_clear_key_value (&BTS->clear_cur_key, &BTS->cur_key);
+  return (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
 }
 
 /*
- * btree_get_stats_duj1_estimate () - distinct prefix estimate of one pkeys level from the
- *     uniform key reservoir
+ * btree_get_stats_transition_estimate () - distinct prefix estimate of one pkeys level from the
+ *     prefix transitions between adjacent keys of the sampled leaves
  *   return: estimated distinct count
- *   env(in): stats environment with a filled prefix hash reservoir
+ *   env(in): stats environment filled by the AR sampling
  *   level(in): pkeys level to estimate
  *
- * Note: (CBRD-26903) unsmoothed first-order jackknife ("Duj1", Haas/Naughton/Seshadri/Stokes,
- * VLDB 1995): D = n*d / (n - f1 + f1*n/N), with d the distinct and f1 the once-occurring
- * values in a uniform n-key sample of an N-key population. Unlike scaling the transition
- * count of the sampled leaves, it is insensitive to the visit order of the samples.
+ * Note: (CBRD-28783) in key order every distinct prefix but the first starts with a transition, so
+ * the distinct count is 1 + (keys - 1) * (the probability that two adjacent keys differ in the
+ * prefix). The AR sampling draws whole leaves, and each sampled leaf brings the pairs it owns
+ * (inside it and to the next leaf, btree_get_stats_leaf_boundary_pair ()), so the share of
+ * changing pairs among them estimates that probability however large a prefix group is against
+ * a leaf. A pair of two sampled leaves is not adjacent in the index and is not counted: carrying
+ * the state over the jump is what corrupted the transition count CBRD-26903 replaced. The Duj1 reservoir it was replaced with drew its keys from the same sampled leaves,
+ * which hold whole prefix groups, so the sampled keys shared prefixes far more often than keys
+ * drawn from the whole index and the estimate fell by about the inverse of the sampled share of
+ * the leaves (a 60M-key index: 1/24).
  */
 static INT64
-btree_get_stats_duj1_estimate (BTREE_STATS_ENV * env, int level)
+btree_get_stats_transition_estimate (BTREE_STATS_ENV * env, int level)
 {
-  UINT64 *sample = env->prefix_sample + ((size_t) level * BTREE_STATS_DUJ1_SAMPLE);
-  int n = env->sample_size;
-  int i, run, d = 0, f1 = 0;
   double total_keys, estimate;
 
-  assert (n > 0 && n <= BTREE_STATS_DUJ1_SAMPLE);
+  assert (env->leaf_pairs > 0);
 
-  qsort (sample, n, sizeof (UINT64), btree_get_stats_compare_prefix_hash);
-  run = 1;
-  for (i = 1; i <= n; i++)
-    {
-      if (i < n && sample[i] == sample[i - 1])
-	{
-	  run++;
-	  continue;
-	}
-      d++;
-      if (run == 1)
-	{
-	  f1++;
-	}
-      run = 1;
-    }
-
-  total_keys = MAX ((double) env->stat_info->keys, (double) n);
-  estimate = ((double) n * d) / ((double) n - f1 + f1 * ((double) n / total_keys));
-  estimate = MAX (estimate, (double) d);
+  total_keys = MAX ((double) env->stat_info->keys, 1.0);
+  estimate = 1.0 + (total_keys - 1.0) * ((double) env->leaf_transitions[level] / (double) env->leaf_pairs);
   estimate = MIN (estimate, total_keys);
 
   return (INT64) estimate;
@@ -8085,16 +7830,16 @@ btree_get_stats_duj1_estimate (BTREE_STATS_ENV * env, int level)
  * Note: (CBRD-26903) runs the prefix skip scan level by level, shallow to deep, with a seek
  * budget relative to the previous level's (exact or estimated) distinct count: a level is worth
  * enumerating whenever its increment over the level above fits the base budget, no matter how
- * many distinct prefixes the shallower levels hold. An exhausted level takes the reservoir
- * (Duj1) estimate with the enumerated part as a lower bound, and enumeration keeps going while
- * the relative budget stays under the cap. The last level (the whole key) is never enumerated
- * nor estimated: enumeration degenerates to visiting every key, and the reservoir holds b-tree
- * keys, which are unique, so its Duj1 estimate reproduces the sampled key count.
+ * many distinct prefixes the shallower levels hold. An exhausted level takes the transition
+ * estimate with the enumerated part as a lower bound, and enumeration keeps going while the
+ * relative budget stays under the cap. The last level (the whole key) is never enumerated nor
+ * estimated: enumeration degenerates to visiting every key, and b-tree keys are unique, so
+ * every adjacent pair is a transition and the estimate reproduces the key count.
  *
- * The levels the skip scan could not enumerate are estimated from the key reservoir with the
- * Duj1 estimator: the transition count of the sampled leaves is corrupted by their random
- * visit order (the state carried across non-adjacent leaves fabricates a prefix transition at
- * almost every jump, inflating few-zone prefixes; one dominant value deflates them instead).
+ * The levels the skip scan could not enumerate are estimated from the transitions between
+ * adjacent keys inside the sampled leaves (CBRD-28783), never across two of them: the state
+ * carried across non-adjacent leaves fabricates a prefix transition at almost every jump,
+ * inflating few-zone prefixes; one dominant value deflates them instead.
  */
 static int
 btree_get_stats_prefix_skip_scan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env)
@@ -8118,11 +7863,11 @@ btree_get_stats_prefix_skip_scan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
       return NO_ERROR;
     }
 
-  have_sample = (env->prefix_sample != NULL && env->sample_size > 0);
+  have_sample = (env->leaf_pairs > 0);
 
   /* The last level (the whole key) is never touched: enumerating it means visiting every key,
-   * and estimating it is pointless -- the reservoir holds b-tree keys, which are unique, so its
-   * Duj1 estimate degenerates to the key count the AR sampling already produced. */
+   * and estimating it is pointless -- b-tree keys are unique, so its transition estimate
+   * degenerates to the key count the AR sampling already produced. */
   for (level = 0; level < env->pkeys_val_num - 1; level++)
     {
       budget = (int) MIN ((INT64) BTREE_STATS_PREFIX_SEEK_BUDGET + prev_final, (INT64) INT_MAX);
@@ -8143,7 +7888,7 @@ btree_get_stats_prefix_skip_scan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
       else if (have_sample)
 	{
 	  /* what the exhausted skip scan enumerated is still a valid lower bound */
-	  env->stat_info->pkeys[level] = MAX (btree_get_stats_duj1_estimate (env, level), count);
+	  env->stat_info->pkeys[level] = MAX (btree_get_stats_transition_estimate (env, level), count);
 	}
       else if (env->stat_info->pkeys[level] < count)
 	{
@@ -8152,10 +7897,10 @@ btree_get_stats_prefix_skip_scan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
       prev_final = env->stat_info->pkeys[level];
     }
 
-  /* levels the budget cap priced out of enumeration keep a reservoir estimate instead */
+  /* levels the budget cap priced out of enumeration keep a transition estimate instead */
   for (; have_sample && level < env->pkeys_val_num - 1; level++)
     {
-      env->stat_info->pkeys[level] = btree_get_stats_duj1_estimate (env, level);
+      env->stat_info->pkeys[level] = btree_get_stats_transition_estimate (env, level);
     }
 
   /* prefix distinct counts are non-decreasing by definition; the key count bounds them all */
@@ -8183,9 +7928,12 @@ static int
 btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env)
 {
   BTREE_SCAN *BTS;
+  VPID leaf_vpid;
   int n, i;
-  int key_cnt;
+  int key_cnt, num_keys;
   double exp_ratio;
+  double leaf_weight, sum_leaf_weight = 0.0, est_leafs;
+  int descent_cnt = 0;
   int ret = NO_ERROR;
 #if !defined(NDEBUG)
   BTREE_NODE_HEADER *header = NULL;
@@ -8204,11 +7952,15 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 	  break;		/* found all samples */
 	}
 
-      BTS->C_page = btree_find_AR_sampling_leaf (thread_p, BTS->btid_int.sys_btid, &BTS->C_vpid, env->stat_info);
+      BTS->C_page =
+	btree_find_AR_sampling_leaf (thread_p, BTS->btid_int.sys_btid, &BTS->C_vpid, env->stat_info, &leaf_weight);
       if (BTS->C_page == NULL)
 	{
 	  goto exit_on_error;
 	}
+
+      sum_leaf_weight += leaf_weight;
+      descent_cnt++;
 
       /* found sampling leaf page */
       key_cnt = btree_node_number_of_keys (thread_p, BTS->C_page);
@@ -8220,35 +7972,34 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
       assert (header->node_level == 1);	/* BTREE_LEAF_NODE */
 #endif
 
-      if (env->prefix_sample != NULL && env->sampled_leaves != NULL)
-	{
-	  /* only a first visit feeds the reservoir: the AR descent draws leaves with
-	   * replacement, and re-offering a leaf's keys would plant duplicate occurrences */
-	  env->collect_prefix_sample = true;
-	  for (i = 0; i < env->sampled_leaf_cnt; i++)
-	    {
-	      if (VPID_EQ (&(env->sampled_leaves[i]), &BTS->C_vpid))
-		{
-		  env->collect_prefix_sample = false;
-		  break;
-		}
-	    }
-	  if (env->collect_prefix_sample)
-	    {
-	      env->sampled_leaves[env->sampled_leaf_cnt++] = BTS->C_vpid;
-	    }
-	}
-
       if (key_cnt > 0)
 	{
 	  env->stat_info->leafs++;
+	  /* the AR descent draws leaves with replacement: a revisited leaf is one more draw, its
+	   * pairs count again like any other leaf's */
+	  env->leaf_first_key = true;
+	  leaf_vpid = BTS->C_vpid;
 
 	  BTS->slot_id = 1;
 	  BTS->oid_pos = 0;
 
 	  assert_release (BTS->slot_id <= key_cnt);
 
-	  for (i = 0; i < key_cnt; i++)
+	  /* a fence record, the first or the last record of a leaf that was split, is not a key: counting it would
+	   * add up to two keys per leaf, which shows when a leaf holds few keys because their OIDs overflow. A leaf
+	   * left with fences only still counts as a leaf, without keys. */
+	  num_keys = key_cnt;
+	  if (btree_is_fence_key (BTS->C_page, 1))
+	    {
+	      BTS->slot_id = 2;
+	      num_keys--;
+	    }
+	  if (key_cnt > 1 && btree_is_fence_key (BTS->C_page, key_cnt))
+	    {
+	      num_keys--;
+	    }
+
+	  for (i = 0; i < num_keys; i++)
 	    {
 	      ret = btree_get_stats_key (thread_p, env, NULL);
 	      if (ret != NO_ERROR)
@@ -8262,6 +8013,14 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 		{
 		  goto exit_on_error;
 		}
+	    }
+
+	  /* the scan now stands on the first key of the next leaf, which is adjacent in the index to the last key read:
+	   * pair them */
+	  ret = btree_get_stats_leaf_boundary_pair (thread_p, env, &leaf_vpid);
+	  if (ret != NO_ERROR)
+	    {
+	      goto exit_on_error;
 	    }
 	}
 
@@ -8280,7 +8039,16 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
   /* apply distributed expension */
   if (env->stat_info->leafs > 0)
     {
-      exp_ratio = (double) env->stat_info->pages / (double) env->stat_info->leafs;
+      /* (CBRD-28796) expand by the number of leaf pages, not by the pages of the index file: the file also
+       * holds the non-leaf pages and the overflow OID pages, which the descent never samples. An index
+       * with heavily duplicated keys has more overflow OID pages than leaves, and expanding by all of
+       * them multiplied its keys and leafs by that excess. */
+      assert (descent_cnt > 0);
+      est_leafs = sum_leaf_weight / (double) descent_cnt;
+      est_leafs = MIN (est_leafs, (double) (env->stat_info->pages - (env->stat_info->height - 1)));
+      est_leafs = MAX (est_leafs, 1.0);
+
+      exp_ratio = est_leafs / (double) env->stat_info->leafs;
 
       env->stat_info->leafs *= exp_ratio;
       if (env->stat_info->leafs < 0)
@@ -8504,12 +8272,12 @@ btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_f
       db_make_null (&(env->pkeys_val[i]));
     }
 
-  env->collect_prefix_sample = false;
-  env->sample_seen = 0;
-  env->sample_size = 0;
-  env->prefix_sample = NULL;
-  env->sampled_leaves = NULL;
-  env->sampled_leaf_cnt = 0;
+  env->leaf_first_key = true;
+  env->leaf_pairs = 0;
+  for (i = 0; i < BTREE_STATS_PKEYS_NUM; i++)
+    {
+      env->leaf_transitions[i] = 0;
+    }
 
   root_vpid.pageid = env->stat_info->btid.root_pageid;	/* read root page */
   root_vpid.volid = env->stat_info->btid.vfid.volid;
@@ -8530,7 +8298,7 @@ btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_f
       goto exit_on_error;
     }
 
-  ret = btree_glean_root_header_info (thread_p, root_header, &(env->btree_scan.btid_int), true);
+  ret = btree_glean_root_header_info (thread_p, root_page_ptr, root_header, &(env->btree_scan.btid_int), true);
   if (ret != NO_ERROR)
     {
       pgbuf_unfix_and_init (thread_p, root_page_ptr);
@@ -8584,25 +8352,6 @@ btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_f
     }
   else
     {
-      if (env->pkeys_val_num > 1 && dom_type == DB_TYPE_MIDXKEY)
-	{
-	  /* (CBRD-26903) reservoir feeding the Duj1 estimate of the non-enumerable levels */
-	  env->prefix_sample =
-	    (UINT64 *) db_private_alloc (thread_p,
-					 (size_t) env->pkeys_val_num * BTREE_STATS_DUJ1_SAMPLE * sizeof (UINT64));
-	  if (env->prefix_sample == NULL)
-	    {
-	      ASSERT_ERROR_AND_SET (ret);
-	      goto exit_on_error;
-	    }
-	  env->sampled_leaves = (VPID *) db_private_alloc (thread_p, STATS_SAMPLING_THRESHOLD * sizeof (VPID));
-	  if (env->sampled_leaves == NULL)
-	    {
-	      ASSERT_ERROR_AND_SET (ret);
-	      goto exit_on_error;
-	    }
-	}
-
       ret = btree_get_stats_with_AR_sampling (thread_p, env);
       if (ret == NO_ERROR)
 	{
@@ -8611,7 +8360,7 @@ btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_f
 	   * directions (a dominant leading value collapses the count, a few-zone prefix
 	   * inflates it). The sorted order makes an exact, bounded correction possible:
 	   * skip-scan the distinct prefixes level by level, and re-estimate the levels too
-	   * wide to enumerate from the key reservoir (Duj1). */
+	   * wide to enumerate from the transitions inside the sampled leaves (CBRD-28783). */
 	  ret = btree_get_stats_prefix_skip_scan (thread_p, env);
 	}
     }
@@ -8672,14 +8421,6 @@ end:
       pgbuf_unfix_and_init (thread_p, root_page_ptr);
     }
 
-  if (env->prefix_sample != NULL)
-    {
-      db_private_free_and_init (thread_p, env->prefix_sample);
-    }
-  if (env->sampled_leaves != NULL)
-    {
-      db_private_free_and_init (thread_p, env->sampled_leaves);
-    }
 
   /* clear partial key-values */
   for (i = 0; i < env->pkeys_val_num; i++)
@@ -8698,6 +8439,51 @@ exit_on_error:
   ret = (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
 
   goto end;
+}
+
+/*
+ * xbtree_get_min_or_max_key () - the smallest or largest visible key of an index, its first column for a
+ *				   multi-column index (btree_find_min_or_max_key ())
+ *
+ * return	      : Error code.
+ * thread_p (in)      : Thread entry
+ * btid (in)	      : B-tree identifier
+ * key (out)	      : the key, NULL when the index holds no visible non-NULL key; the caller clears it
+ * find_min_key (in)  : nonzero for the smallest key, zero for the largest
+ */
+static int btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key,
+					       int max_keys, MVCC_SNAPSHOT * snapshot);
+
+int
+xbtree_get_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
+{
+  /* the optimizer asks while it compiles, for an estimate it can do without: read past at most this many keys
+   * this transaction cannot see -- a few leaf pages -- instead of the whole run a long insert of another
+   * transaction leaves at the end of the index (MIN () and MAX () read on, for an answer) */
+  const int max_keys = 1000;
+  MVCC_SNAPSHOT local_snapshot, *snapshot;
+  bool holds_vacuum = false;
+  int error;
+
+  db_make_null (key);
+
+  /* A read while a statement compiles must not build the snapshot of the transaction: under REPEATABLE READ that
+   * fixed the transaction's point in time at PREPARE (logtb_get_catalog_read_snapshot (), CBRD-28168). Read under a
+   * snapshot of this request only. */
+  snapshot = logtb_get_catalog_read_snapshot (thread_p, &local_snapshot, &holds_vacuum);
+  if (snapshot == NULL)
+    {
+      /* the key is optional: the caller keeps the histogram's estimate */
+      er_clear ();
+      return NO_ERROR;
+    }
+
+  error = btree_find_min_or_max_key_internal (thread_p, btid, key, find_min_key, max_keys, snapshot);
+  if (holds_vacuum)
+    {
+      logtb_release_catalog_read_snapshot (thread_p, &local_snapshot);
+    }
+  return error;
 }
 
 /*
@@ -9312,7 +9098,7 @@ btree_check_tree (THREAD_ENTRY * thread_p, const OID * class_oid_p, BTID * btid,
     }
 
   btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info (thread_p, root_header, &btid_int, true) != NO_ERROR)
+  if (btree_glean_root_header_info (thread_p, r_pgptr, root_header, &btid_int, true) != NO_ERROR)
     {
       valid = DISK_ERROR;
       goto error;
@@ -9403,52 +9189,6 @@ exit_on_end:
   assert (valid != DISK_INVALID);
 
   return valid;
-}
-
-int
-btree_get_pkey_btid (THREAD_ENTRY * thread_p, OID * cls_oid, BTID * pkey_btid)
-{
-  OR_CLASSREP *cls_repr = NULL;
-  OR_INDEX *curr_idx;
-  int cache_idx = -1;
-  int i;
-  int error = NO_ERROR;
-
-  assert (pkey_btid != NULL);
-
-  BTID_SET_NULL (pkey_btid);
-
-  cls_repr = heap_classrepr_get (thread_p, cls_oid, NULL, NULL_REPRID, &cache_idx);
-  if (cls_repr == NULL)
-    {
-      ASSERT_ERROR_AND_SET (error);
-
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-      return error;
-    }
-
-  for (i = 0, curr_idx = cls_repr->indexes; i < cls_repr->n_indexes; i++, curr_idx++)
-    {
-      if (curr_idx == NULL)
-	{
-	  error = ER_UNEXPECTED;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, "Bad index information in class representation.");
-	  break;
-	}
-
-      if (curr_idx->type == BTREE_PRIMARY_KEY)
-	{
-	  BTID_COPY (pkey_btid, &curr_idx->btid);
-	  break;
-	}
-    }
-
-  if (cls_repr != NULL)
-    {
-      heap_classrepr_free_and_init (cls_repr, &cache_idx);
-    }
-
-  return error;
 }
 
 /*
@@ -9580,6 +9320,10 @@ retry_repair:
     {
       pgbuf_unfix_and_init (thread_p, next_pgptr);
     }
+
+  /* a retry walks again from the root: the leaf it stood on may have been merged away and freed meanwhile */
+  VPID_SET (&current_vpid, btid->vfid.volid, btid->root_pageid);
+  VPID_SET_NULL (&next_vpid);
 
   while (!VPID_ISNULL (&current_vpid))
     {
@@ -10385,7 +10129,7 @@ btree_index_capacity_serial (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CAPACIT
   BTREE_INIT_SCAN (&(stats_env.btree_scan));
 
   stats_env.btree_scan.btid_int.sys_btid = btid;
-  ret = btree_glean_root_header_info (thread_p, root_header, &(stats_env.btree_scan.btid_int), true);
+  ret = btree_glean_root_header_info (thread_p, root, root_header, &(stats_env.btree_scan.btid_int), true);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
@@ -10583,6 +10327,7 @@ struct btree_capacity_worker_arg
   std::atomic<bool> *failed;
   std::atomic<int> *fail_errid;	/* a failing worker's errid (NO_ERROR = none) */
 /* *INDENT-ON* */
+  UINT64 *px_stats;		/* the worker's statistics, handed over when it ends; the reducer merges them */
 };
 
 /*
@@ -10607,13 +10352,13 @@ btree_capacity_parallel_worker (cubthread::entry & thread_ref, BTREE_CAPACITY_WO
   thread_ref.m_px_orig_thread_entry = arg->main_thread_p;
   thread_ref.conn_entry = arg->main_thread_p->conn_entry;
   thread_ref.on_trace = arg->main_thread_p->on_trace;
-  if (thread_ref.on_trace)
+  if (perfmon_parallel_stats_needed (&thread_ref))
     {
-      /* without a private stats buffer perfmon_add_at_offset falls back to a non-atomic += on the
-       * caller's shared pstat_Global.tran_stats[], which every worker would race on. Note this only
-       * covers the traced case: perfmon gates that += on pstat_Global.is_watching[], which the
-       * statistics RPC can set without on_trace, and the workers still race there (as they do in
-       * heap_capacity_parallel_worker and px_scan_task). */
+      /* every worker inherits the caller's tran_index, so without its own statistics array
+       * perfmon_add_at_offset would add to the caller's pstat_Global.tran_stats[] with a non-atomic +=,
+       * which every worker would race on, whenever the query is traced or the transaction's statistics
+       * are watched (SET @collect_exec_stats = 1). Count into an array of its own and hand it to the reducer,
+       * as px_scan_task and the external sort do. */
       perfmon_initialize_parallel_stats (&thread_ref);
       if (thread_ref.m_uses_px_stats == false)
 	{
@@ -10681,10 +10426,11 @@ btree_capacity_parallel_worker (cubthread::entry & thread_ref, BTREE_CAPACITY_WO
 
   btree_scan_clear_key (&env.btree_scan);
   thread_ref.pop_resource_tracks ();
-  perfmon_destroy_parallel_stats (&thread_ref);
+  /* last, after the worker's last statistic: the pool would destroy the array with this entry */
+  arg->px_stats = perfmon_take_parallel_stats (&thread_ref);
   /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated
    * task would otherwise see thread_is_on_trace () as true and a conn_entry that may already be
-   * freed (both are cleared the same way in px_hash_join_task_manager.hpp). */
+   * freed (both are cleared the same way in px_task_manager.hpp). */
   thread_ref.on_trace = false;
   thread_ref.conn_entry = NULL;
 }
@@ -10765,9 +10511,20 @@ btree_capacity_run_workers (THREAD_ENTRY * thread_p, const BTREE_CAPACITY_SCAN_C
 
   /* the join, and the only synchronization here: wait_workers loads m_active_tasks with acquire and
    * each task releases it in retire () -> pop_task (), so every worker's writes to its accums[]
-   * slot happen-before the reduce below. That edge is also why the worker's own accesses to the
+   * and px_stats slots happen-before the reduce below. That edge is also why the worker's own accesses to the
    * three atomics can be relaxed. */
   wm->wait_workers ();
+
+  /* on every outcome, as serial counts the pages it read before an error; a task that was never pushed
+   * or never ran left its slot NULL */
+  for (i = 0; i < n_workers; i++)
+    {
+      if (worker_args[i].px_stats != NULL)
+	{
+	  perfmon_add_values_to_local (thread_p, worker_args[i].px_stats);
+	  free_and_init (worker_args[i].px_stats);
+	}
+    }
 
   if (failed.load ())
     {
@@ -10938,21 +10695,12 @@ btree_index_capacity_parallel (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CAPAC
       goto exit;
     }
 
-  /* glean the read-only index config once; scanners share it. It always returns NO_ERROR, so check
-   * the error stack and key_type instead -- or_get_domain can fail with or without reporting */
+  /* glean the read-only index config once; scanners share it */
   memset (&btid_int, 0, sizeof (btid_int));
   btid_int.sys_btid = btid;
-  er_clear ();
-  (void) btree_glean_root_header_info (thread_p, root_header, &btid_int, true);
-  error_code = er_errid ();
-  if (error_code != NO_ERROR || btid_int.key_type == NULL)
+  error_code = btree_glean_root_header_info (thread_p, root_ptr, root_header, &btid_int, true);
+  if (error_code != NO_ERROR)
     {
-      if (error_code == NO_ERROR)
-	{
-	  /* unpack_domain's error label returns NULL without reporting on a couple of paths */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  error_code = ER_GENERIC_ERROR;
-	}
       goto exit;
     }
 
@@ -11411,7 +11159,7 @@ btree_dump (THREAD_ENTRY * thread_p, FILE * fp, BTID * btid, int level)
     }
 
   btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info (thread_p, root_header, &btid_int, true) != NO_ERROR)
+  if (btree_glean_root_header_info (thread_p, root, root_header, &btid_int, true) != NO_ERROR)
     {
       goto end;			/* do nothing */
     }
@@ -11465,7 +11213,7 @@ btree_read_key_type (THREAD_ENTRY * thread_p, BTID * btid)
       return NULL;
     }
 
-  (void) or_unpack_domain (root_header->packed_key_domain, &key_type, 0);
+  key_type = btree_get_root_key_type (thread_p, root, root_header);
 
   pgbuf_unfix_and_init (thread_p, root);
 
@@ -12387,7 +12135,7 @@ exit_on_error:
  *   P(in): Page pointer for the parent page of page Q
  *   Q(in): Page pointer for the child page of P that will be merged
  *   R(in): Page pointer for the left or right sibling of page Q
- *   next_page(in):
+ *   next_page(in): the leaf after the right page, WRITE latched by the caller; NULL when there is none
  *   P_vpid(in): Page identifier for page P
  *   Q_vpid(in): Page identifier for page Q
  *   R_vpid(in): Page identifier for page R
@@ -12404,7 +12152,7 @@ exit_on_error:
  */
 static int
 btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR left_pg, PAGE_PTR right_pg,
-		  INT16 p_slot_id, VPID * child_vpid, BTREE_MERGE_STATUS status)
+		  PAGE_PTR next_page, INT16 p_slot_id, VPID * child_vpid, BTREE_MERGE_STATUS status)
 {
   int left_cnt, right_cnt;
   int i, ret = NO_ERROR;
@@ -12433,8 +12181,6 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
   int merge_idx = 0;
 
   PGSLOTID sp_id;
-
-  PAGE_PTR next_page_after_merged = NULL;
 
   BTREE_NODE_HEADER *left_header = NULL;
   BTREE_NODE_HEADER *right_header = NULL;
@@ -12894,15 +12640,10 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
    ***  STEP 12: update link for next leaf node after the
    ***		 merged nodes to point to the left page.
    ***********************************************************/
-  next_page_after_merged = btree_get_next_page (thread_p, left_pg);
-  if (next_page_after_merged != NULL)
+  if (next_page != NULL)
     {
       /* Update previous link. */
-#if !defined (NDEBUG)
-      (void) pgbuf_check_page_ptype (thread_p, next_page_after_merged, PAGE_BTREE);
-#endif /* !NDEBUG */
-      ret = btree_set_vpid_previous_vpid (thread_p, btid, next_page_after_merged, left_vpid);
-      pgbuf_unfix_and_init (thread_p, next_page_after_merged);
+      ret = btree_set_vpid_previous_vpid (thread_p, btid, next_page, left_vpid);
       if (ret != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -15909,7 +15650,7 @@ btree_ovf_compact_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPI
   if (!OID_ISNULL (resume_oid))
     {
       /* Re-entry after a latch yield: route to the page owning the OID we stopped at, the same way the range scan
-       * resumes (btree_ovf_scan_locate_resume ()). Everything left of it was brought to the target in earlier rounds
+       * resumes (btree_ovf_locate_after_oid ()). Everything left of it was brought to the target in earlier rounds
        * under this statement; DML that happened during the yield is left to the next COMPACT. */
       pgbuf_unfix_and_init (thread_p, cur_page);
       error_code =
@@ -16109,46 +15850,49 @@ exit:
 }
 
 /*
- * btree_ovf_scan_locate_resume () - Find where a range scan interrupted in the middle of a key must resume in the
- *				     key's overflow chain. The chain of a non-unique index is globally OID-ordered
- *				     (CBRD-24094), so the resume point is the last OID processed and not the page that
- *				     held it: pages can be split, merged or freed while the scan holds no latch (an
- *				     insert splitting a page, or ALTER INDEX ... COMPACT merging one away), which would
- *				     silently repeat or skip objects if the position were a page. Routes by the OID
- *				     directory and then walks forward over the pages that are entirely processed.
+ * btree_ovf_locate_after_oid () - Find where a range scan interrupted in the middle of a key must resume in the
+ *				    key's overflow chain. The chain of a non-unique index is globally OID-ordered
+ *				    (CBRD-24094), so the resume point is the last OID processed and not the page that
+ *				    held it: pages can be split, merged or freed while the scan holds no latch (an
+ *				    insert splitting a page, or ALTER INDEX ... COMPACT merging one away), which would
+ *				    silently repeat or skip objects if the position were a page. Routes by the OID
+ *				    directory and then walks forward over the pages that are entirely processed.
+ *				    The caller holds the key's leaf (READ at least) until it has fixed resume_vpid.
  *
  * return		 : Error code.
  * thread_p (in)	 : Thread entry.
- * bts (in)		 : B-tree scan info; O_last_oid is the last OID processed (NULL OID for "nothing yet").
+ * btid_int (in)	 : B-tree info.
+ * first_ovf_vpid (in)	 : First overflow page of the key, as its leaf record has it now.
+ * anchor (in)		 : The last OID processed (NULL OID for "nothing yet").
  * resume_vpid (out)	 : Data page to resume from, NULL VPID if the whole chain is already processed.
  * resume_offset (out)	 : Offset in that page's record where the first unprocessed object starts.
  */
-static int
-btree_ovf_scan_locate_resume (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, VPID * resume_vpid, int *resume_offset)
+int
+btree_ovf_locate_after_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid,
+			    const OID * anchor, VPID * resume_vpid, int *resume_offset)
 {
   BTREE_OVF_DIR_HEADER *dir_hdr;
   PAGE_PTR page = NULL;
   PAGE_PTR dir_page = NULL;
   RECDES record, dir_record;
   VPID cur_vpid, next_vpid, dir_head_vpid, target_vpid;
-  const OID *anchor = &bts->O_last_oid;
-  int obj_size = BTREE_OBJECT_FIXED_SIZE (&bts->btid_int);
+  int obj_size = BTREE_OBJECT_FIXED_SIZE (btid_int);
   int num_objects, min, max, mid, idx;
   OID cur_oid;
   int error_code = NO_ERROR;
 
-  assert (!BTREE_IS_UNIQUE (bts->btid_int.unique_pk));
+  assert (!BTREE_IS_UNIQUE (btid_int->unique_pk));
   assert (resume_vpid != NULL && resume_offset != NULL);
 
   VPID_SET_NULL (resume_vpid);
   *resume_offset = 0;
 
-  if (VPID_ISNULL (&bts->leaf_rec_info.ovfl))
+  if (VPID_ISNULL (first_ovf_vpid))
     {
       /* The chain is gone (all its objects were vacuumed); nothing left to process. */
       return NO_ERROR;
     }
-  VPID_COPY (&cur_vpid, &bts->leaf_rec_info.ovfl);
+  VPID_COPY (&cur_vpid, first_ovf_vpid);
 
   if (OID_ISNULL (anchor))
     {
@@ -16176,8 +15920,7 @@ btree_ovf_scan_locate_resume (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, VPID * 
   if (!VPID_ISNULL (&dir_head_vpid))
     {
       /* Jump straight to the page owning the anchor's range. */
-      error_code =
-	btree_ovf_dir_locate (thread_p, &bts->btid_int, &dir_head_vpid, anchor, PGBUF_LATCH_READ, &dir_page, &idx);
+      error_code = btree_ovf_dir_locate (thread_p, btid_int, &dir_head_vpid, anchor, PGBUF_LATCH_READ, &dir_page, &idx);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -18357,6 +18100,14 @@ btree_recompress_record (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * 
       return NO_ERROR;
     }
 
+  if (btree_leaf_is_flaged (record, BTREE_LEAF_RECORD_OVERFLOW_KEY))
+    {
+      /* An overflow key is stored whole in its own pages and is never compressed (btree_compress_node ()): the record
+       * holds only the address of those pages. Reading it gives the whole key, and writing a key of that length back
+       * into the record wrote outside of it (CBRD-28649). */
+      return NO_ERROR;
+    }
+
   /* Fence key must have a value if uncompress is needed. */
   assert (old_prefix == 0 || (fence_key != NULL && !DB_IS_NULL (fence_key)));
 
@@ -18980,13 +18731,21 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
     {
       /* Since leaf level can be processed in reversed order, we need to update the prev link of next page after the
        * one that was split. */
-      page_after_right = btree_get_next_page (thread_p, R);
+      ret = btree_get_next_page (thread_p, R, &page_after_right);
+      if (ret != NO_ERROR)
+	{
+	  /* the split is not committed with the next leaf still linked to Q */
+	  goto exit_on_error;
+	}
       if (page_after_right != NULL)
 	{
 	  ret = btree_set_vpid_previous_vpid (thread_p, btid, page_after_right, R_vpid);
-	  /* We don't expect any errors here. */
-	  assert (ret == NO_ERROR);
 	  pgbuf_unfix_and_init (thread_p, page_after_right);
+	  if (ret != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      goto exit_on_error;
+	    }
 	}
     }
 
@@ -20603,12 +20362,16 @@ error:
  *   btid(in):
  *   pg_vpid(in):
  *   stat_info_p(in):
+ *   leaf_weight(out): product of the child counts of the non-leaf nodes on the descent path
  *
  * Note: Find the page identifier via the Acceptance/Rejection Sampling leaf page of the B+tree index.
  * Note: Random Sampling from Databases (Chapter 3. Random Sampling from B+ Trees)
+ * Note: (CBRD-28796) Each level picks a child uniformly, so a leaf is reached with probability 1 / leaf_weight
+ *       and the mean of leaf_weight over the descents estimates the number of leaf pages without bias.
  */
 static PAGE_PTR
-btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid, BTREE_STATS * stat_info_p)
+btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid, BTREE_STATS * stat_info_p,
+			     double *leaf_weight)
 {
   PAGE_PTR P_page = NULL, C_page = NULL;
   VPID P_vpid, C_vpid;
@@ -20621,8 +20384,10 @@ btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpi
   int est_page_size, free_space;
   int key_cnt = 0;
   int root_level = 0, depth = 0;
+  double weight = 1.0;
 
   assert (stat_info_p != NULL);
+  assert (leaf_weight != NULL);
 
   VPID_SET_NULL (pg_vpid);
 
@@ -20671,6 +20436,7 @@ btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpi
       slot_id = (int) (drand48 () * key_cnt) + 1;
 
       assert (slot_id > 0 && slot_id <= key_cnt);
+      weight *= key_cnt;
       if (spage_get_record (thread_p, P_page, slot_id, &rec, PEEK) != S_SUCCESS)
 	{
 	  goto error;
@@ -20759,6 +20525,7 @@ end:
   assert_release (root_level == depth + 1);
 
   stat_info_p->height = root_level;
+  *leaf_weight = weight;
 
   return P_page;
 
@@ -21786,7 +21553,10 @@ btree_range_scan_compare_upper_key (BTREE_SCAN * bts, DB_VALUE * key, bool is_co
 					&bts->common_prefix_key, &start_col);
 	}
 
-      if (start_col >= bts->common_prefix_size)
+      /* common_prefix_key is the whole lower fence key, not only its prefix columns, and an equal comparison
+       * leaves start_col as it was: when the upper key equals the lower fence key, the prefix columns are equal
+       * as well and the rest of the columns still decide. */
+      if (c == DB_EQ || start_col >= bts->common_prefix_size)
 	{
 	  start_col = bts->common_prefix_size;
 	  c = btree_compare_search_key (&bts->btid_int, bts->key_range.upper_key, bts->key_range.upper_bound,
@@ -22214,11 +21984,7 @@ btree_attrinfo_read_dbvalues (THREAD_ENTRY * thread_p, DB_VALUE * curr_key, BTRE
 		      if (attr_value->attrid == btree_att_ids[j])
 			{
 			  found = true;
-			  if (func_index_col_id != -1 && j >= func_index_col_id)
-			    {
-			      /* step over the function result slot which resides in the midxkey */
-			      j++;
-			    }
+			  j = btree_key_pos_of_attr (j, func_index_col_id);
 			  break;
 			}
 		    }
@@ -22665,24 +22431,28 @@ error:
 }
 
 /*
- * btree_find_min_or_max_key () -
+ * btree_find_min_or_max_key_internal () - the smallest or largest visible non-NULL key (its first column)
  *   return: NO_ERROR
  *   btid(in):
- *   key(in):
+ *   key(out): the key, NULL when there is none -- or none among the first max_keys keys
  *   find_min_key(in):
+ *   max_keys(in): the most keys to read from the end before giving up; 0 = no limit
+ *   snapshot(in): the snapshot to read under; NULL = the snapshot of the transaction
  */
-int
-btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
+static int
+btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key,
+				    int max_keys, MVCC_SNAPSHOT * snapshot)
 {
   VPID root_vpid;
   PAGE_PTR root_page_ptr = NULL;
   bool clear_key = false;
   bool is_visible = false;
-  DB_VALUE key_value, *value_p = &key_value;
+  DB_VALUE key_value, first_value, *value_p = &key_value;
   BTREE_ROOT_HEADER *root_header = NULL;
   BTREE_SCAN btree_scan, *BTS;
   int ret = NO_ERROR;
   MVCC_SNAPSHOT *mvcc_snapshot;
+  int keys_read = 0;
 
   if (key == NULL)
     {
@@ -22691,6 +22461,7 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
 
   db_make_null (key);
   btree_init_temp_key_value (&clear_key, &key_value);
+  db_make_null (&first_value);
 
   BTS = &btree_scan;
   BTREE_INIT_SCAN (BTS);
@@ -22714,7 +22485,7 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
       goto exit_on_error;
     }
 
-  ret = btree_glean_root_header_info (thread_p, root_header, &BTS->btid_int, true);
+  ret = btree_glean_root_header_info (thread_p, root_page_ptr, root_header, &BTS->btid_int, true);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
@@ -22754,19 +22525,29 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
       goto exit_on_error;
     }
 
-  if ((mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p)) == NULL)
+  if (snapshot != NULL)
     {
-      goto exit_on_error;
+      mvcc_snapshot = snapshot;
     }
+  else
+    {
+      if ((mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p)) == NULL)
+	{
+	  goto exit_on_error;
+	}
 
-  mvcc_snapshot->snapshot_fnc = mvcc_satisfies_snapshot;
+      mvcc_snapshot->snapshot_fnc = mvcc_satisfies_snapshot;
+    }
 
   while (!BTREE_END_OF_SCAN (BTS))
     {
+      /* the key of the previous slot (a NULL or invisible one) may hold a buffer of its own */
+      btree_clear_key_value (&clear_key, &key_value);
+
       /* get a visible key on mvcc */
       ret =
 	btree_is_key_visible (thread_p, &BTS->btid_int, BTS->C_page, mvcc_snapshot, BTS->slot_id, &is_visible,
-			      &key_value);
+			      &key_value, &clear_key);
 
       if (ret != NO_ERROR)
 	{
@@ -22780,8 +22561,12 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
 	    {
 	      DB_MIDXKEY *midxkey_val;
 
+	      /* read the first column into a value of its own: it points into the buffer of key_value, and
+	       * key_value must keep that buffer until it is cleared. A compressed string is decompressed into
+	       * a buffer of first_value itself, which is cleared at the end. */
 	      midxkey_val = db_get_midxkey (&key_value);
-	      pr_midxkey_get_element_nocopy (midxkey_val, 0, value_p, NULL, NULL);
+	      pr_midxkey_get_element_nocopy (midxkey_val, 0, &first_value, NULL, NULL);
+	      value_p = &first_value;
 	    }
 
 	  /* find only not null */
@@ -22789,6 +22574,13 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
 	    {
 	      break;
 	    }
+	}
+
+      if (max_keys > 0 && ++keys_read >= max_keys)
+	{
+	  /* the end of the index is a run of keys this transaction cannot see: give up, the key stays NULL */
+	  is_visible = false;
+	  break;
 	}
 
       ret = btree_find_next_index_record (thread_p, BTS);
@@ -22823,6 +22615,8 @@ end:
       pgbuf_unfix_and_init (thread_p, root_page_ptr);
     }
 
+  /* a compressed string in the first column is decompressed into a buffer of its own (need_clear) */
+  pr_clear_value (&first_value);
   btree_clear_key_value (&clear_key, &key_value);
 
   return ret;
@@ -22832,6 +22626,16 @@ exit_on_error:
   ret = (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
 
   goto end;
+}
+
+/*
+ * btree_find_min_or_max_key () - the smallest or largest visible non-NULL key, read until one is found (MIN () and
+ *				   MAX () through an index)
+ */
+int
+btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
+{
+  return btree_find_min_or_max_key_internal (thread_p, btid, key, find_min_key, 0, NULL);
 }
 
 /*
@@ -23944,7 +23748,7 @@ btree_rv_read_keyval_info_nocopy (THREAD_ENTRY * thread_p, char *datap, int data
       goto error;
     }
 
-  error_code = btree_glean_root_header_info (thread_p, root_header, btid, true);
+  error_code = btree_glean_root_header_info (thread_p, root, root_header, btid, true);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -24735,7 +24539,11 @@ btree_find_key (THREAD_ENTRY * thread_p, BTID * btid, OID * oid, DB_VALUE * key,
     }
 
   btid_int.sys_btid = btid;
-  btree_glean_root_header_info (thread_p, root_header, &btid_int, true);
+  if (btree_glean_root_header_info (thread_p, root, root_header, &btid_int, true) != NO_ERROR)
+    {
+      status = DISK_ERROR;
+      goto end;
+    }
   status = btree_find_key_from_page (thread_p, &btid_int, root, oid, key, clear_key);
 
 end:
@@ -24880,7 +24688,7 @@ btree_get_asc_desc (THREAD_ENTRY * thread_p, BTID * btid, int col_idx, int *asc_
 
   btid_int.sys_btid = btid;
 
-  ret = btree_glean_root_header_info (thread_p, root_header, &btid_int, true);
+  ret = btree_glean_root_header_info (thread_p, r_pgptr, root_header, &btid_int, true);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
@@ -24954,7 +24762,7 @@ btree_set_unknown_key_error (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * ke
 	  btid->vfid.fileid, btid->vfid.volid, btid->root_pageid,
 	  (pr_type != NULL) ? pr_type->name : "INVALID KEY TYPE");
 
-  er_log_debug (ARG_FILE_LINE, debug_msg);
+  er_log_debug (ARG_FILE_LINE, "%s", debug_msg);
 
   if (err_key != NULL)
     {
@@ -24990,53 +24798,53 @@ btree_get_next_page_vpid (THREAD_ENTRY * thread_p, PAGE_PTR leaf_page, VPID * ne
 }
 
 /*
- * btree_get_next_page () -
- *   return:
+ * btree_get_next_page () - fix the next leaf of a leaf with a WRITE latch
+ *   return: NO_ERROR, or the error of a fix that failed (a latch timeout, an interrupt)
  *
- *   page_p(in):
+ *   page_p(in): the leaf
+ *   next_page(out): the next leaf, NULL when the leaf is the last one
+ *
+ * NOTE: a caller must not go on after a failed fix: the next leaf's previous link would stay on the old neighbor, and
+ *       a descending scan stops there with ER_BTREE_CORRUPT_PREV_LINK (CBRD-28426).
+ *       The fix waits also in a transaction that does not wait (lock timeout 0): a split has changed its pages
+ *       already and could only undo them on a refusal, and a merge would be skipped for every scan on the next leaf.
  */
-static PAGE_PTR
-btree_get_next_page (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
+static int
+btree_get_next_page (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PAGE_PTR * next_page)
 {
   BTREE_NODE_HEADER *header = NULL;
-  PAGE_PTR next_page = NULL;
   VPID next_vpid;
+  int error_code = NO_ERROR;
+  int old_wait_msecs;
 
-  if (page_p == NULL)
-    {
-      assert (page_p != NULL);
-      return NULL;
-    }
+  *next_page = NULL;
 
+  assert (page_p != NULL);
   header = btree_get_node_header (thread_p, page_p);
   if (header == NULL)
     {
-      return NULL;
+      assert_release (false);
+      return ER_FAILED;
     }
 
   next_vpid = header->next_vpid;
   if (VPID_ISNULL (&next_vpid))
     {
-      goto exit_on_error;
+      return NO_ERROR;
     }
 
-  next_page = pgbuf_fix (thread_p, &next_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
-  if (next_page == NULL)
+  old_wait_msecs = pgbuf_force_latch_wait (thread_p);
+  *next_page = pgbuf_fix (thread_p, &next_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  (void) logtb_set_thread_wait_msecs (thread_p, old_wait_msecs);
+  if (*next_page == NULL)
     {
-      goto exit_on_error;
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
     }
 
-  (void) pgbuf_check_page_ptype (thread_p, next_page, PAGE_BTREE);
+  (void) pgbuf_check_page_ptype (thread_p, *next_page, PAGE_BTREE);
 
-  return next_page;
-
-exit_on_error:
-
-  if (next_page)
-    {
-      pgbuf_unfix_and_init (thread_p, next_page);
-    }
-  return NULL;
+  return NO_ERROR;
 }
 
 /*
@@ -27586,7 +27394,7 @@ btree_insert_mvcc_delid_into_page (THREAD_ENTRY * thread_p, BTID_INT * btid, PAG
     }
 
   btree_insert_log (insert_helper, BTREE_INSERT_MODIFY_MSG ("add delete MVCCID %llu"),
-		    insert_helper->obj_info.mvcc_info.delete_mvccid,
+		    (unsigned long long) insert_helper->obj_info.mvcc_info.delete_mvccid,
 		    BTREE_INSERT_MODIFY_ARGS (thread_p, insert_helper, page_ptr, &prev_lsa,
 					      node_type == BTREE_LEAF_NODE, slot_id, rec->length, btid->sys_btid));
 
@@ -30530,6 +30338,14 @@ btree_find_unique_internal (THREAD_ENTRY * thread_p, BTID * btid, SCAN_OPERATION
 	      find_unique_helper.snapshot =
 		logtb_get_catalog_read_snapshot (thread_p, &catalog_read_snapshot, &catalog_read_holds_vacuum);
 	      assert (find_unique_helper.snapshot != NULL);
+	      if (find_unique_helper.snapshot == NULL)
+		{
+		  /* a system transaction gets no catalog read snapshot. Without any snapshot the key's objects
+		   * would be read whatever their visibility, deleted ones too; read as the other catalog classes
+		   * do instead */
+		  assert (!catalog_read_holds_vacuum);
+		  find_unique_helper.snapshot = &dirty_snapshot;
+		}
 	      key_function = btree_key_find_unique_version_oid;
 	      find_unique_helper.lock_mode = NULL_LOCK;
 	    }
@@ -31208,6 +31024,8 @@ btree_range_scan_descending_fix_prev_leaf (THREAD_ENTRY * thread_p, BTREE_SCAN *
   int error_code = NO_ERROR;	/* Error code. */
   /* Search key result. */
   BTREE_SEARCH_KEY_HELPER search_key = BTREE_SEARCH_KEY_HELPER_INITIALIZER;
+  bool had_bad_pageid;
+  bool is_link_refused = false;
 
   /* Assert expected arguments. */
   assert (bts != NULL && bts->use_desc_index == true);
@@ -31216,8 +31034,56 @@ btree_range_scan_descending_fix_prev_leaf (THREAD_ENTRY * thread_p, BTREE_SCAN *
 
   VPID_COPY (&prev_leaf_vpid, next_vpid);
 
-  /* Conditional latch for previous page. */
-  prev_leaf = pgbuf_fix (thread_p, &prev_leaf_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_CONDITIONAL_LATCH);
+  /* Conditional latch for previous page. The link is followed only when the previous leaf confirms it: a split or
+   * merge that gave up on this leaf's latch left the link naming a leaf that is no longer its neighbor, which may be
+   * a freed page (CBRD-28426). */
+  had_bad_pageid = (er_errid () == ER_PB_BAD_PAGEID);
+  prev_leaf =
+    pgbuf_fix (thread_p, &prev_leaf_vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, PGBUF_CONDITIONAL_LATCH);
+  if (prev_leaf == NULL && !had_bad_pageid && er_errid () == ER_PB_BAD_PAGEID)
+    {
+      /* freed */
+      er_clear ();
+      is_link_refused = true;
+    }
+  else if (prev_leaf != NULL
+	   && (!BTREE_IS_PAGE_VALID_LEAF (thread_p, prev_leaf)
+	       || !VPID_EQ (&btree_get_node_header (thread_p, prev_leaf)->next_vpid, &bts->C_vpid)))
+    {
+      pgbuf_unfix_and_init (thread_p, prev_leaf);
+      is_link_refused = true;
+    }
+  if (is_link_refused)
+    {
+      /* Both links change only under the WRITE latch of this leaf, which the scan has held since it read the link:
+       * a link the previous leaf refuses was written wrong. Starting again at the last key would come back to it. */
+      VPID c_vpid = bts->C_vpid;
+      bool is_link_current = VPID_EQ (&btree_get_node_header (thread_p, bts->C_page)->prev_vpid, &prev_leaf_vpid);
+      char *index_name = NULL;
+
+      btree_check_decompress_key (bts);
+      COMMON_PREFIX_PAGE_SIZE_RESET (bts);
+      pgbuf_unfix_and_init (thread_p, bts->C_page);
+      if (!is_link_current)
+	{
+	  /* the caller's link is older than the leaf */
+	  assert (false);
+	  bts->force_restart_from_root = true;
+	  return NO_ERROR;
+	}
+      if (heap_get_indexinfo_of_btid (thread_p, &bts->btid_int.topclass_oid, bts->btid_int.sys_btid, NULL, NULL, NULL,
+				      NULL, &index_name, NULL) != NO_ERROR)
+	{
+	  er_clear ();
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_CORRUPT_PREV_LINK, 3, index_name != NULL ? index_name : "*",
+	      c_vpid.volid, c_vpid.pageid);
+      if (index_name != NULL)
+	{
+	  free_and_init (index_name);
+	}
+      return ER_BTREE_CORRUPT_PREV_LINK;
+    }
   if (prev_leaf != NULL)
     {
       /* Previous leaf was successfully latched. Advance. */
@@ -31915,7 +31781,9 @@ btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
 	       * Correctness of the OID anchor relies on bts->C_page (the leaf) staying READ-latched from here through
 	       * the re-fix of overflow_vpid below: compaction needs the leaf WRITE latch, so no page of this chain can
 	       * move in between. Do not release the leaf before the resumed page is fixed. */
-	      error_code = btree_ovf_scan_locate_resume (thread_p, bts, &overflow_vpid, &resume_offset);
+	      error_code =
+		btree_ovf_locate_after_oid (thread_p, &bts->btid_int, &bts->leaf_rec_info.ovfl, &bts->O_last_oid,
+					    &overflow_vpid, &resume_offset);
 	      if (error_code != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
@@ -32052,7 +31920,7 @@ btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
 	      assert (!VPID_ISNULL (&last_visible_overflow) || !BTREE_IS_UNIQUE (bts->btid_int.unique_pk));
 
 	      /* Save page to resume. Directory (non-unique) chains resume by OID instead -- see
-	       * btree_ovf_scan_locate_resume () -- but the VPID is kept set while the key is partially processed
+	       * btree_ovf_locate_after_oid () -- but the VPID is kept set while the key is partially processed
 	       * because BTREE_END_OF_SCAN () reads it. */
 	      VPID_COPY (&bts->O_vpid,
 			 VPID_ISNULL (&last_visible_overflow) ? &bts->leaf_rec_info.ovfl : &last_visible_overflow);
@@ -32211,7 +32079,7 @@ btree_select_visible_object_for_range_scan (THREAD_ENTRY * thread_p, BTID_INT * 
   /* No snapshot or snapshot was satisfied. */
 
   /* CBRD-27401: remember the last object accepted by the snapshot. If this key's overflow chain is interrupted, it
-   * becomes the resume anchor (see btree_range_scan_select_visible_oids () and btree_ovf_scan_locate_resume ()).
+   * becomes the resume anchor (see btree_range_scan_select_visible_oids () and btree_ovf_locate_after_oid ()).
    * Objects filtered out below (class match, key limits) are consumed as well, but anchoring on the last visible
    * object is what makes the anchor exact for reusable OIDs, so it must not be moved past them. */
   COPY_OID (&bts->O_last_visible_oid, oid);
@@ -32720,8 +32588,8 @@ btree_undo_delete_physical (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key
 		     "BTREE_INSERT: Start undo physical delete %d|%d|%d, "
 		     "class_oid %d|%d|%d, insert MVCCID=%llu delete MVCCID=%llu into index (%d, %d|%d).\n",
 		     oid->volid, oid->pageid, oid->slotid, class_oid->volid, class_oid->pageid, class_oid->slotid,
-		     mvcc_info->insert_mvccid, mvcc_info->delete_mvccid, btid->root_pageid, btid->vfid.volid,
-		     btid->vfid.fileid);
+		     (unsigned long long) mvcc_info->insert_mvccid, (unsigned long long) mvcc_info->delete_mvccid,
+		     btid->root_pageid, btid->vfid.volid, btid->vfid.fileid);
     }
   return btree_insert_internal (thread_p, btid, key, class_oid, oid, SINGLE_ROW_INSERT, NULL, NULL, mvcc_info,
 				undo_nxlsa, BTREE_OP_INSERT_UNDO_PHYSICAL_DELETE);
@@ -32768,7 +32636,8 @@ btree_insert (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, OID * cls_oi
 		     "BTREE_INSERT: Start insert object %d|%d|%d, class_oid %d|%d|%d, insert MVCCID=%llu into "
 		     "index (%d, %d|%d), op_type=%d.\n", oid->volid, oid->pageid, oid->slotid, cls_oid->volid,
 		     cls_oid->pageid, cls_oid->slotid,
-		     p_mvcc_rec_header != NULL ? MVCC_GET_INSID (p_mvcc_rec_header) : MVCCID_ALL_VISIBLE,
+		     (unsigned long long) (p_mvcc_rec_header != NULL ? MVCC_GET_INSID (p_mvcc_rec_header) :
+					   MVCCID_ALL_VISIBLE),
 		     btid->root_pageid, btid->vfid.volid, btid->vfid.fileid, op_type);
     }
 
@@ -32812,8 +32681,8 @@ btree_mvcc_delete (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, OID * c
       _er_log_debug (ARG_FILE_LINE,
 		     "BTREE_INSERT: Start MVCC delete object %d|%d|%d, class_oid %d|%d|%d, delete MVCCID=%llu into "
 		     "index (%d, %d|%d), op_type=%d.\n", oid->volid, oid->pageid, oid->slotid, class_oid->volid,
-		     class_oid->pageid, class_oid->slotid, MVCC_GET_DELID (p_mvcc_rec_header), btid->root_pageid,
-		     btid->vfid.volid, btid->vfid.fileid, op_type);
+		     class_oid->pageid, class_oid->slotid, (unsigned long long) MVCC_GET_DELID (p_mvcc_rec_header),
+		     btid->root_pageid, btid->vfid.volid, btid->vfid.fileid, op_type);
     }
 
   btree_mvcc_info_from_heap_mvcc_header (p_mvcc_rec_header, &mvcc_info);
@@ -32995,8 +32864,8 @@ btree_insert_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, OID
 			(btree_is_insert_object_purpose (insert_helper.purpose)) ?
 			(insert_helper.is_unique_key_added_or_deleted ? "Added new key" : "Did not add new key") :
 			(insert_helper.is_unique_key_added_or_deleted) ? "Removed key" : "Did not remove key",
-			unique_stat_info->get_key_count (), unique_stat_info->get_row_count (),
-			unique_stat_info->get_null_count ());
+			(long long) unique_stat_info->get_key_count (), (long long) unique_stat_info->get_row_count (),
+			(long long) unique_stat_info->get_null_count ());
     }
 
   return NO_ERROR;
@@ -36832,6 +36701,7 @@ btree_merge_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
   VPID child_vpid;		/* VPID of next child by following key argument. */
   VPID child_vpid_after_merge;	/* VPID of next by following key argument after merge is done. */
   PAGE_PTR child_page = NULL;	/* Next page by following key argument. */
+  PAGE_PTR next_page = NULL;	/* Leaf after the right page to merge. */
   BTREE_MERGE_STATUS merge_status;	/* Status that tells when nodes can be merged. */
   bool need_root_merge = false;	/* Set to true when root can be merged. */
   bool force_root_merge = false;	/* Set to true when root must be merged. */
@@ -37264,7 +37134,25 @@ btree_merge_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
 		    }
 		}
 	      /* Are all pages successfully write latched? */
-	      if (error_code == ER_PAGE_LATCH_PROMOTE_FAIL)
+	      if (error_code == NO_ERROR && *crt_page != NULL && child_page != NULL && right_page != NULL)
+		{
+		  /* The merge sets the previous link of the leaf after the right page. That leaf is fixed here, before
+		   * anything is changed: a latch that is not given in time then costs the merge only, as a latch that
+		   * is not promoted does. Fixed after the changes, it undid them and failed the removal of the key,
+		   * which vacuum does not try again (CBRD-28426). */
+		  error_code = btree_get_next_page (thread_p, right_page, &next_page);
+		  if (error_code == ER_LK_PAGE_TIMEOUT || error_code == ER_LK_UNILATERALLY_ABORTED)
+		    {
+		      er_clear ();
+		      error_code = NO_ERROR;
+		      merge_status = BTREE_MERGE_NO;
+		    }
+		}
+	      if (merge_status == BTREE_MERGE_NO)
+		{
+		  /* The next leaf is busy. Merge is skipped. Fall through. */
+		}
+	      else if (error_code == ER_PAGE_LATCH_PROMOTE_FAIL)
 		{
 		  /* Failed to promote all latches to exclusive. */
 		  if (merge_status != BTREE_MERGE_TRY)
@@ -37310,12 +37198,16 @@ btree_merge_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
 
 		  /* Merge children and update parent. */
 		  error_code =
-		    btree_merge_node (thread_p, btid_int, *crt_page, child_page, right_page, search_key->slotid + 1,
-				      &child_vpid_after_merge, merge_status);
+		    btree_merge_node (thread_p, btid_int, *crt_page, child_page, right_page, next_page,
+				      search_key->slotid + 1, &child_vpid_after_merge, merge_status);
 		  if (error_code != NO_ERROR)
 		    {
 		      ASSERT_ERROR ();
 		      goto error;
+		    }
+		  if (next_page != NULL)
+		    {
+		      pgbuf_unfix_and_init (thread_p, next_page);
 		    }
 
 		  btree_delete_log (delete_helper, "Merged nodes into left. \n"
@@ -37334,14 +37226,16 @@ btree_merge_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
 		  (void) spage_check_num_slots (thread_p, child_page);
 #endif
 
-		  /* Deallocate right page. */
-		  pgbuf_unfix_and_init (thread_p, right_page);
+		  /* Deallocate right page. The page stays latched until file_dealloc () has returned: an abort of this
+		   * system operation restores the next leaf's previous link before the right page's level, and a
+		   * descending scan that reads the link between the two must wait for the page, not see it marked. */
 		  error_code = file_dealloc (thread_p, &btid_int->sys_btid->vfid, &right_vpid, FILE_BTREE);
 		  if (error_code != NO_ERROR)
 		    {
 		      ASSERT_ERROR ();
 		      goto error;
 		    }
+		  pgbuf_unfix_and_init (thread_p, right_page);
 
 		  log_sysop_commit (thread_p);
 		  is_system_op_started = false;
@@ -37386,6 +37280,10 @@ error:
   if (right_page != NULL)
     {
       pgbuf_unfix_and_init (thread_p, right_page);
+    }
+  if (next_page != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, next_page);
     }
   if (child_page != NULL)
     {

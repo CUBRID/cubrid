@@ -69,6 +69,12 @@ static int global_tran_queue_head = 0;
 static int global_tran_queue_tail = 0;
 static int global_tran_queue_count = 0;
 static pthread_mutex_t global_tran_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* The entry the daemon took off the queue and is delivering; kept so that tranlist --global still shows it */
+static GLOBAL_TRAN_QUEUE_ENTRY global_tran_in_flight;
+static bool global_tran_in_flight_valid = false;
+
+static int global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, bool end_in_flight);
+static void global_tran_end_in_flight (void);
 
 /* *INDENT-OFF* */
 class dblink_2pc_daemon_context_manager:public cubthread::daemon_entry_manager
@@ -414,10 +420,21 @@ dblink_2pc_daemon_execute (cubthread::entry & thread_ref)
 	}
 
       /* Send decision to this single participant */
-      ret = dblink_2pc_send_decision_one_participant (e.gtrid, &e.participant, (send_state == DBLINK_2PC_STATE_COMMIT));
+      ret = dblink_2pc_send_decision_one_participant (e.gtrid, &e.participant, (send_state == DBLINK_2PC_STATE_COMMIT),
+						      e.last_error_msg, (int) sizeof (e.last_error_msg));
 
       if (ret != NO_ERROR)
 	{
+	  /* keep the history of the failure with the entry for tranlist --global */
+	  e.state = send_state;
+	  e.last_try_time = (INT64) time (NULL) * 1000;
+	  e.fail_count++;
+	  e.last_error = ret;
+	  if (e.last_error_msg[0] == '\0' && er_errid () != NO_ERROR && er_msg () != NULL)
+	    {
+	      snprintf (e.last_error_msg, sizeof (e.last_error_msg), "%s", er_msg ());
+	    }
+
 	  /* Error: re-enqueue this single participant for retry.  The completion travels with the entry and
 	   * keeps its slot, so the commit path stays blocked until the retry succeeds or its bound
 	   * expires - it must not be woken by a decision that was not delivered.
@@ -426,12 +443,15 @@ dblink_2pc_daemon_execute (cubthread::entry & thread_ref)
 	   * slot when it was queued, and it no longer exists to release them.  Leaving them behind would
 	   * make the commit path wait out its whole bound and leak the completion.  The decision itself is
 	   * not lost - its _db_global_tran row is still there for recovery to replay. */
-	  if (dblink_2pc_daemon_enqueue (e.gtrid, send_state, &e.participant, e.completion) != NO_ERROR)
+	  if (global_tran_queue_push (&e, true) != NO_ERROR)
 	    {
+	      global_tran_end_in_flight ();
 	      dblink_2pc_completion_settle (e.completion);
 	    }
 	  return;
 	}
+
+      global_tran_end_in_flight ();
 
       /* Delivered: the remote changes are visible now, so release the commit path before doing the
        * catalog cleanup below.  That cleanup is recovery bookkeeping and nobody waits on it. */
@@ -480,6 +500,11 @@ dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e)
       *e = global_tran_queue[global_tran_queue_head];
       global_tran_queue_head = (global_tran_queue_head + 1) % global_tran_queue_size;
       global_tran_queue_count--;
+
+      /* only the daemon dequeues, one entry at a time */
+      assert (!global_tran_in_flight_valid);
+      global_tran_in_flight = *e;
+      global_tran_in_flight_valid = true;
     }
 
   pthread_mutex_unlock (&global_tran_queue_mutex);
@@ -491,7 +516,33 @@ int
 dblink_2pc_daemon_enqueue (int gtrid, char state, const DBLINK_CONN_INFO * participant,
 			   DBLINK_2PC_COMPLETION * completion)
 {
+  GLOBAL_TRAN_QUEUE_ENTRY entry;
+
   assert (participant != NULL);
+
+  memset (&entry, 0, sizeof (entry));
+  entry.gtrid = gtrid;
+  entry.state = state;
+  entry.participant = *participant;
+  entry.completion = completion;
+  entry.queued_time = (INT64) time (NULL) * 1000;
+
+  return global_tran_queue_push (&entry, false);
+}
+
+/*
+ * global_tran_queue_push - Append an entry to the queue and wake up the daemon.
+ *
+ * return: NO_ERROR, or an error if the queue does not exist or cannot grow
+ *
+ *   entry(in): the entry to append
+ *   end_in_flight(in): true when the daemon puts back the entry it failed to deliver; it stops being
+ *                      in flight in the same critical section, so tranlist --global always sees it
+ */
+static int
+global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, bool end_in_flight)
+{
+  assert (entry != NULL);
 
   pthread_mutex_lock (&global_tran_queue_mutex);
 
@@ -515,12 +566,14 @@ dblink_2pc_daemon_enqueue (int gtrid, char state, const DBLINK_CONN_INFO * parti
 	}
     }
 
-  global_tran_queue[global_tran_queue_tail].gtrid = gtrid;
-  global_tran_queue[global_tran_queue_tail].state = state;
-  global_tran_queue[global_tran_queue_tail].participant = *participant;
-  global_tran_queue[global_tran_queue_tail].completion = completion;
+  global_tran_queue[global_tran_queue_tail] = *entry;
   global_tran_queue_tail = (global_tran_queue_tail + 1) % global_tran_queue_size;
   global_tran_queue_count++;
+
+  if (end_in_flight)
+    {
+      global_tran_in_flight_valid = false;
+    }
 
   pthread_mutex_unlock (&global_tran_queue_mutex);
 
@@ -528,6 +581,101 @@ dblink_2pc_daemon_enqueue (int gtrid, char state, const DBLINK_CONN_INFO * parti
     {
       dblink_2pc_Daemon->wakeup ();
     }
+
+  return NO_ERROR;
+}
+
+/*
+ * global_tran_end_in_flight - The entry the daemon was delivering is done with (delivered or dropped).
+ */
+static void
+global_tran_end_in_flight (void)
+{
+  pthread_mutex_lock (&global_tran_queue_mutex);
+  global_tran_in_flight_valid = false;
+  pthread_mutex_unlock (&global_tran_queue_mutex);
+}
+
+/*
+ * dblink_2pc_daemon_get_pending - Copy the decisions not delivered yet, for tranlist --global.
+ *
+ * return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ *
+ *   pending_p(out): malloc'ed array (NULL if there is none); the caller frees it
+ *   count_p(out): number of entries
+ *
+ * Note: the one being delivered comes first, then the queue in delivery order. The password is not copied.
+ */
+int
+dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p)
+{
+  DBLINK_2PC_PENDING *pending = NULL;
+  const GLOBAL_TRAN_QUEUE_ENTRY *src;
+  int count, i, n = 0;
+
+  assert (pending_p != NULL && count_p != NULL);
+
+  *pending_p = NULL;
+  *count_p = 0;
+
+  pthread_mutex_lock (&global_tran_queue_mutex);
+
+  if (global_tran_queue == NULL)
+    {
+      pthread_mutex_unlock (&global_tran_queue_mutex);
+      return NO_ERROR;
+    }
+
+  count = global_tran_queue_count + (global_tran_in_flight_valid ? 1 : 0);
+  if (count == 0)
+    {
+      pthread_mutex_unlock (&global_tran_queue_mutex);
+      return NO_ERROR;
+    }
+
+  pending = (DBLINK_2PC_PENDING *) malloc (count * sizeof (DBLINK_2PC_PENDING));
+  if (pending == NULL)
+    {
+      pthread_mutex_unlock (&global_tran_queue_mutex);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, count * sizeof (DBLINK_2PC_PENDING));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  for (i = -1; i < global_tran_queue_count; i++)
+    {
+      if (i < 0)
+	{
+	  if (!global_tran_in_flight_valid)
+	    {
+	      continue;
+	    }
+	  src = &global_tran_in_flight;
+	}
+      else
+	{
+	  src = &global_tran_queue[(global_tran_queue_head + i) % global_tran_queue_size];
+	}
+
+      pending[n].gtrid = src->gtrid;
+      pending[n].bqual = src->participant.conn_handle;
+      /* a 'P' entry is delivered as an abort */
+      pending[n].state = (src->state == DBLINK_2PC_STATE_PREPARE) ? DBLINK_2PC_STATE_ABORT : src->state;
+      pending[n].in_flight = (i < 0);
+      snprintf (pending[n].conn_url, sizeof (pending[n].conn_url), "%s", src->participant.conn_url);
+      snprintf (pending[n].user_name, sizeof (pending[n].user_name), "%s", src->participant.user_name);
+      pending[n].queued_time = src->queued_time;
+      pending[n].last_try_time = src->last_try_time;
+      pending[n].fail_count = src->fail_count;
+      pending[n].last_error = src->last_error;
+      snprintf (pending[n].last_error_msg, sizeof (pending[n].last_error_msg), "%s", src->last_error_msg);
+      n++;
+    }
+
+  pthread_mutex_unlock (&global_tran_queue_mutex);
+
+  assert (n == count);
+  *pending_p = pending;
+  *count_p = n;
 
   return NO_ERROR;
 }
@@ -600,9 +748,9 @@ dblink_2pc_daemon_stop (void)
     }
 
   /* Settle whatever is still queued before the queue goes away.  These decisions were not delivered
-   * and recovery will replay them from _db_global_tran, but their completions must not be left counting
-   * entries that no longer exist: any commit path still blocked here would otherwise sit out its
-   * full bound, and the completions themselves would never be freed.
+   * and the next server start replays them from _db_global_tran (boot_restart_server), but their
+   * completions must not be left counting entries that no longer exist: any commit path still blocked
+   * here would otherwise sit out its full bound, and the completions themselves would never be freed.
    *
    * This depends on the ordering above: destroy_daemon() joins the daemon thread, so by now no entry
    * is in flight - the one being processed at stop time either completed (and settled itself) or
@@ -611,8 +759,8 @@ dblink_2pc_daemon_stop (void)
    *
    * A completion settled here can wake its commit path with everything "settled" even though nothing was
    * delivered.  That is accepted: the caller ignores the result and treats it exactly like the
-   * timeout, and recovery redelivers.  Waking it is better than making it wait out the bound while
-   * the server goes down. */
+   * timeout, and the next server start redelivers.  Waking it is better than making it wait out the
+   * bound while the server goes down. */
   if (global_tran_queue != NULL)
     {
       pthread_mutex_lock (&global_tran_queue_mutex);
@@ -623,6 +771,7 @@ dblink_2pc_daemon_stop (void)
 	  dblink_2pc_completion_settle (global_tran_queue[nth].completion);
 	  global_tran_queue[nth].completion = NULL;
 	}
+      global_tran_in_flight_valid = false;
       pthread_mutex_unlock (&global_tran_queue_mutex);
 
       free_and_init (global_tran_queue);

@@ -87,7 +87,7 @@ regu_xasl_proc_init (xasl_node &node, PROC_TYPE type)
     case MERGELIST_PROC:
       break;
 
-    case HASHJOIN_PROC:
+    case HASHBUILD_PROC:
       break;
 
     case SCAN_PROC:
@@ -205,6 +205,15 @@ regu_spec_target_init (access_spec_node &spec, TARGET_TYPE type)
       break;
     case TARGET_DBLINK:
       break;
+    case TARGET_HASH_PROBE:
+      spec.s.hash_probe_node.build_xasl = NULL;
+      spec.s.hash_probe_node.join_type = NO_JOIN;
+      spec.s.hash_probe_node.swapped = false;
+      spec.s.hash_probe_node.key_cnt = 0;
+      spec.s.hash_probe_node.probe_key_list = NULL;
+      spec.s.hash_probe_node.build_val_cnt = 0;
+      spec.s.hash_probe_node.build_val_pos = NULL;
+      break;
     default:
       // do nothing
       break;
@@ -222,7 +231,6 @@ regu_init (indx_info &ii)
   ii.key_info.key_ranges = NULL;
   ii.key_info.is_constant = false;
   ii.key_info.key_limit_reset = false;
-  ii.key_info.is_user_given_keylimit = false;
   ii.key_info.key_limit_l = NULL;
   ii.key_info.key_limit_u = NULL;
   ii.orderby_desc = 0;
@@ -361,6 +369,12 @@ regu_init (cubxasl::aggregate_list_node &agg)
   agg.list_id = NULL;
   agg.sort_list = NULL;
   agg.is_ended = false;
+  /* the generator sets only some of these; the XASL stream packs all of them (xts_process_aggregate_type ()) */
+  agg.flag.agg_optimized = false;
+  agg.flag.min_max_optimized = false;
+  agg.flag.part_key_descending = false;
+  agg.flag.dummy = false;
+  BTID_SET_NULL (&agg.btid);
   agg.accumulator.shared_from = 0;
   agg.accumulator.sum_acc.is_active = false;
   std::memset (&agg.info, 0, sizeof (AGGREGATE_SPECIFIC_FUNCTION_INFO));
@@ -452,8 +466,8 @@ regu_init (upddel_class_info &upddel)
   upddel.num_subclasses = 0;
   upddel.num_attrs = 0;
   upddel.needs_pruning = DB_NOT_PARTITIONED_CLASS;
-  upddel.num_lob_attrs = NULL;
-  upddel.lob_attr_ids = NULL;
+  upddel.num_lobfile_attrs = NULL;
+  upddel.lobfile_attr_ids = NULL;
   upddel.num_extra_assign_reev = 0;
   upddel.mvcc_extra_assign_reev = NULL;
 }

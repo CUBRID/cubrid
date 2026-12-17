@@ -147,6 +147,7 @@ namespace memoize
 	case TARGET_REGUVAL_LIST:
 	case TARGET_SHOWSTMT:
 	case TARGET_DBLINK:
+	case TARGET_HASH_PROBE:
 	  return false;
 	  break;
 
@@ -460,11 +461,10 @@ namespace memoize
 
   size_t key::hash::operator() (const key *k) const
   {
-    size_t hash = 0;
-    for (DB_VALUE dbval : k->m_values)
+    UINT64 hash = 0;
+    for (const DB_VALUE &dbval : k->m_values)
       {
-	hash = ROTL32 (hash, 13);
-	hash ^= mht_get_hash_number (UINT_MAX, &dbval);
+	hash = mht_combinehash64 (hash, mht_valhash64 (&dbval));
       }
     return hash;
   }
@@ -472,15 +472,59 @@ namespace memoize
   bool key::equal::operator() (const key *k1, const key *k2) const
   {
     size_t sz = k1->m_values.size();
-    assert (sz == k2->m_values.size() && sz == m_domains->size ());
+    assert (sz == k2->m_values.size());
+
+    /* CBRD-28060: values a comparison finds equal can give different results ('A' and 'a', 1.0 and 1.00), so a
+     * cached result serves only identical values (domain_key_values_identical ()) */
     for (size_t i = 0; i < sz; i++)
       {
-	if (!domain_key_values_equal ((*m_domains)[i], &k1->m_values[i], &k2->m_values[i]))
+	if (!domain_key_values_identical (&k1->m_values[i], &k2->m_values[i]))
 	  {
 	    return false;
 	  }
       }
     return true;
+  }
+
+  /* The outer value an inner's index scan looks up first, when a null one makes the scan return no row before it
+   * reads the index or evaluates anything else: the one value of an equality on a one-column key, or the first
+   * column's value of a multi-column key (scan_regu_key_to_index_key (), scan_dbvals_to_midxkey ()). nullptr for
+   * any other inner: the inner of an outer join returns its null row, an index skip scan may look up a null first
+   * column, a list of keys evaluates them all, and a value that is computed (a subquery's, an expression's) is not
+   * known before the scan starts. */
+  static DB_VALUE *
+  null_ends_scan (xasl_node *xasl)
+  {
+    ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+    regu_variable_node *regu;
+
+    if (spec == nullptr || spec->next != nullptr || spec->type != TARGET_CLASS || spec->access != ACCESS_METHOD_INDEX
+	|| (spec->single_fetch != QPROC_NO_SINGLE_INNER && spec->single_fetch != QPROC_SINGLE_INNER)
+	|| spec->indexptr == nullptr || spec->indexptr->use_iss != 0 || spec->indexptr->key_info.key_cnt != 1)
+      {
+	return nullptr;
+      }
+
+    regu = spec->indexptr->key_info.key_ranges[0].key1;
+    if (regu == nullptr)
+      {
+	return nullptr;
+      }
+    if (regu->type == TYPE_FUNC && regu->value.funcp->ftype == F_MIDXKEY)
+      {
+	if (regu->value.funcp->operand == nullptr)
+	  {
+	    return nullptr;
+	  }
+	regu = &regu->value.funcp->operand->value;
+      }
+    else if (spec->indexptr->range_type != R_KEY)
+      {
+	/* a range evaluates its other bound before it finds the null one */
+	return nullptr;
+      }
+
+    return (regu->type == TYPE_CONSTANT && regu->xasl == nullptr) ? regu->value.dbvalptr : nullptr;
   }
 
   storage *storage::new_storage (THREAD_ENTRY *thread_p, size_t max_storage_size, xasl_node *xasl, bool match_only)
@@ -489,7 +533,6 @@ namespace memoize
     const SQ_KEY *memoize_key = xasl->memoize_key;
     int key_cnt, value_cnt;
     std::vector<DB_VALUE *> key_ptr_src;
-    std::vector<const TP_DOMAIN *> key_domains;
 
     /* the key and the reuse check were decided at XASL generation (CBRD-27993); an inner without a key, or whose
      * terms a reuse must not replay, is not memoized. An empty key (the inner reads no outer value) is one key. */
@@ -503,7 +546,6 @@ namespace memoize
     for (int i = 0; i < key_cnt; i++)
       {
 	key_ptr_src.push_back (memoize_key->dbv_array[i]);
-	key_domains.push_back (memoize_key->domains[i]);
       }
 
     if (value_cnt == 0 && !match_only)
@@ -518,7 +560,8 @@ namespace memoize
 	return NULL;
       }
     storage_p = placement_new (storage_p, thread_p, max_storage_size, key_cnt, value_cnt, val_list, match_only);
-    storage_p->init (key_ptr_src, key_domains);
+    storage_p->init (key_ptr_src);
+    storage_p->m_null_ends = null_ends_scan (xasl);
 
     return storage_p;
   }
@@ -540,14 +583,15 @@ namespace memoize
     , m_hash_sz (0)
     , m_last_key (nullptr)
     , m_keyptr_src ()
-    , m_key_domains ()
-    , m_key_value_map (0, key::hash (), key::equal {&m_key_domains})
+    , m_key_value_map (0, key::hash (), key::equal ())
     , m_current_value_list ()
     , disabled (false)
     , insert_stopped (false)
     , has_range (false)
     , key_changed (false)
     , current_key_joined (false)
+    , m_null_ends (nullptr)
+    , m_null_ended (false)
   {
     m_current_value_list.reserve (value_cnt);
     m_elapsed_time = {0, 0};
@@ -578,7 +622,6 @@ namespace memoize
 
     m_keyptr_src.clear();
     m_key_value_map.clear();
-    m_key_domains.clear();
     db_change_private_heap (thread_get_thread_entry_info(), heap_id);
   }
 
@@ -596,17 +639,32 @@ namespace memoize
     TSC_ADD_TIMEVAL (m_elapsed_time, tv_diff);
   }
 
-  void storage::init (std::vector<DB_VALUE *> &arg_key_ptr_src, std::vector<const TP_DOMAIN *> &key_domains)
+  void storage::init (std::vector<DB_VALUE *> &arg_key_ptr_src)
   {
     for (auto &dbval : arg_key_ptr_src)
       {
 	m_keyptr_src.push_back (dbval);
       }
-    m_key_domains = key_domains;
   }
 
   result_code storage::get ()
   {
+    if (key_changed && m_null_ends != nullptr && !disabled && DB_IS_NULL (m_null_ends))
+      {
+	if (m_null_ended)
+	  {
+	    /* the scan would find no row and read nothing: what the key the first such row stored answers, with no
+	     * key built or looked up. m_last_key stays the key before this one; nothing reads it until the next key,
+	     * since no row is put for this one. */
+	    key_changed = false;
+	    has_range = false;
+	    hit++;
+	    return result_code::ENDED;
+	  }
+	/* the first such row is looked up, scanned and stored as any key is */
+	m_null_ended = true;
+      }
+
     HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
     scope_exit restore_heap_id ([heap_id, this]()
     {
@@ -694,6 +752,11 @@ namespace memoize
     if (disabled)
       {
 	return false;
+      }
+    if (m_null_ended && DB_IS_NULL (m_null_ends))
+      {
+	/* get () answers this key with no row */
+	return true;
       }
 
     HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);

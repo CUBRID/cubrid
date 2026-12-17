@@ -233,6 +233,7 @@ IDL       [a-zA-Z0-9_]
 									  return BIT_OR; }
 [bB][iI][tT]_[xX][oO][rR]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return BIT_XOR; }
+[bB][fF][iI][lL][eE]							{ return BFILE_; }
 [bB][lL][oO][bB]							{ return BLOB_; }
 [bB][oO][oO][lL][eE][aA][nN]						{ return BOOLEAN_; }
 [bB][oO][tT][hH]							{ return BOTH_; }
@@ -266,6 +267,9 @@ IDL       [a-zA-Z0-9_]
 									  return CHR; }
 [cC][lL][aA][sS][sS]							{ return CLASS; }
 [cC][lL][aA][sS][sS][eE][sS]						{ return CLASSES; }
+[cC][fF][iI][lL][eE]							{ return CFILE_; }
+[cC][fF][iI][lL][eE]_[tT][oO]_[cC][hH][aA][rR]				{ csql_yylval.cptr = pt_makename(yytext);
+									  return CFILE_TO_CHAR; }
 [cC][lL][oO][bB]							{ return CLOB_; }
 [cC][lL][oO][bB]_[tT][oO]_[cC][hH][aA][rR]				{ csql_yylval.cptr = pt_makename(yytext);
 									  return CLOB_TO_CHAR; }
@@ -452,6 +456,8 @@ IDL       [a-zA-Z0-9_]
 [gG][lL][oO][bB][aA][lL]						{ return GLOBAL; }
 [gG][oO]								{ return GO; }
 [gG][oO][tT][oO]							{ return GOTO; }
+[gG][rR][aA][dD][eE]							{ csql_yylval.cptr = pt_makename(yytext);
+									  return GRADE; }
 [gG][rR][aA][nN][tT]							{ return GRANT; }
 [gG][rR][aA][nN][tT][sS]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return GRANTS; }
@@ -505,6 +511,8 @@ IDL       [a-zA-Z0-9_]
 									  return INF_LE_; }
 [iI][nN][fF]_[lL][tT]							{ csql_yylval.cptr = pt_makename(yytext);
 									  return INF_LT_; }
+[iI][nN][fF][oO]_[tT][yY][pP][eE]					{ csql_yylval.cptr = pt_makename(yytext);
+									  return INFO_TYPE; }
 [iI][nN][hH][eE][rR][iI][tT]						{ return INHERIT; }
 [iI][nN][iI][tT][iI][aA][lL][lL][yY]					{ return INITIALLY; }
 [iI][nN][nN][eE][rR]							{ return INNER; }
@@ -600,9 +608,9 @@ IDL       [a-zA-Z0-9_]
 									  return KEYS; }
 [kK][iI][lL][lL]							{ csql_yylval.cptr = pt_makename(yytext);
                                                                           return KILL; }
+[lL][aA][bB][eE][lL]							{ csql_yylval.cptr = pt_makename(yytext);
+									  return LABEL; }
 [lL][aA][nN][gG][uU][aA][gG][eE]					{ return LANGUAGE; }
-[kK][eE][yY][lL][iI][mM][iI][tT]					{ csql_yylval.cptr = pt_makename(yytext);
-                                                                          return KEYLIMIT; }
 [lL][aA][gG]								{ csql_yylval.cptr = pt_makename(yytext);
 									  return LAG; }
 [lL][aA][sS][tT]							{ return LAST; }
@@ -835,6 +843,8 @@ IDL       [a-zA-Z0-9_]
 									  return REUSE_OID; }
 [rR][eE][vV][eE][rR][sS][eE]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return REVERSE; }
+[rR][eE][pP][lL][iI][cC][aA][tT][iI][oO][nN]				{ csql_yylval.cptr = pt_makename(yytext);
+									  return REPLICATION; }
 [dD][iI][sS][kK][_][sS][iI][zZ][Ee]				        { csql_yylval.cptr = pt_makename(yytext);
 									  return DISK_SIZE; }
 [rR][eE][vV][oO][kK][eE]						{ return REVOKE; }
@@ -865,6 +875,8 @@ IDL       [a-zA-Z0-9_]
 [sS][eE][lL][eE][cC][tT]						{ return SELECT; }
 [sS][eE][mM][iI]							{ return SEMI; }
 [sS][eE][nN][sS][iI][tT][iI][vV][eE]					{ return SENSITIVE; }
+[sS][eE][nN][sS][iI][tT][iI][vV][iI][tT][yY]				{ csql_yylval.cptr = pt_makename(yytext);
+									  return SENSITIVITY; }
 [sS][eE][pP][aA][rR][aA][tT][oO][rR]					{ csql_yylval.cptr = pt_makename(yytext);
 									  return SEPARATOR; }
 [sS][eE][qQ][uU][eE][nN][cC][eE]					{ return SEQUENCE; }
@@ -894,6 +906,8 @@ IDL       [a-zA-Z0-9_]
 [sS][lL][oO][tT][tT][eE][dD]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return SLOTTED; }
 [sS][oO][mM][eE]							{ return SOME; }
+[sS][oO][uU][rR][cC][eE]						{ csql_yylval.cptr = pt_makename(yytext);
+									  return SOURCE; }
 [sS][qQ][lL]								{ return SQL; }
 [sS][qQ][lL][cC][oO][dD][eE]						{ return SQLCODE; }
 [sS][qQ][lL][eE][rR][rR][oO][rR]					{ return SQLERROR; }

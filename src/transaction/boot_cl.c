@@ -121,7 +121,7 @@
 #define BOOT_CHECK_HA_DELAY_CAP         NET_CAP_HA_REPL_DELAY
 
 static CUB_THREAD_LOCAL BOOT_SERVER_CREDENTIAL boot_Server_credential = {
-  /* db_full_name */ NULL, /* host_name */ NULL, /* lob_path */ NULL,
+  /* db_full_name */ NULL, /* host_name */ NULL, /* lobfile_path */ NULL,
   /* process_id */ -1,
   /* root_class_oid */ {NULL_PAGEID, NULL_SLOTID, NULL_VOLID},
   /* root_class_hfid */ {{NULL_FILEID, NULL_VOLID}, NULL_PAGEID},
@@ -181,6 +181,9 @@ static int boot_check_timezone_checksum (BOOT_CLIENT_CREDENTIAL * client_credent
 #endif
 static int boot_client_find_and_cache_class_oids (void);
 static int boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_sub_client);
+#if defined (CS_MODE)
+static int boot_prove_client_password (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_sub_client);
+#endif /* CS_MODE */
 
 static int reset_isolation_and_wait_times (void);
 static int boot_client_common (BOOT_CLIENT_CREDENTIAL * client_credential, const char *lang_charset, bool is_createdb);
@@ -412,28 +415,28 @@ boot_check_and_fill_db_path_info (BOOT_CLIENT_CREDENTIAL * client_credential, BO
       strcpy (boot_Log_path_buf, db_path_info->db_path);
       db_path_info->log_path = boot_Log_path_buf;
     }
-  if (db_path_info->lob_path == NULL)
+  if (db_path_info->lobfile_path == NULL)
     {
       /* assign the data volume directory */
-      snprintf (boot_Lob_path_buf, sizeof (boot_Lob_path_buf), "%s%s%clob", LOB_PATH_DEFAULT_PREFIX,
+      snprintf (boot_Lob_path_buf, sizeof (boot_Lob_path_buf), "%s%s%clobfile", LOBFILE_PATH_DEFAULT_PREFIX,
 		db_path_info->db_path, PATH_SEPARATOR);
-      db_path_info->lob_path = boot_Lob_path_buf;
+      db_path_info->lobfile_path = boot_Lob_path_buf;
     }
   else
     {
-      ES_TYPE es_type = es_get_type (db_path_info->lob_path);
+      ES_TYPE es_type = es_get_type (db_path_info->lobfile_path);
 
       switch (es_type)
 	{
 	case ES_NONE:
 	  /* prepend default prefix */
-	  snprintf (boot_Lob_path_buf, sizeof (boot_Lob_path_buf), "%s%s", LOB_PATH_DEFAULT_PREFIX,
-		    db_path_info->lob_path);
-	  db_path_info->lob_path = boot_Lob_path_buf;
+	  snprintf (boot_Lob_path_buf, sizeof (boot_Lob_path_buf), "%s%s", LOBFILE_PATH_DEFAULT_PREFIX,
+		    db_path_info->lobfile_path);
+	  db_path_info->lobfile_path = boot_Lob_path_buf;
 	  break;
 #if !defined (CUBRID_OWFS)
 	case ES_OWFS:
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, db_path_info->lob_path);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, db_path_info->lobfile_path);
 	  return ER_ES_INVALID_PATH;
 #endif /* !CUBRID_OWFS */
 	default:
@@ -559,7 +562,7 @@ boot_build_db_info (BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH_INF
       hosts[1] = NULL;
       db =
 	cfg_new_db (client_credential->get_db_name (), db_path_info->db_path, db_path_info->log_path,
-		    db_path_info->lob_path, hosts);
+		    db_path_info->lobfile_path, hosts);
     }
   else
     {
@@ -1118,6 +1121,34 @@ error_exit:
 }
 #endif /* SA_MODE */
 
+#if defined (CS_MODE)
+/*
+ * boot_prove_client_password () - prove the declared user's password to the server
+ *   return: NO_ERROR, or the error the proof ended with
+ *   client_credential(in): the client's credential
+ *   is_sub_client(in): true if called by boot_restart_client_sub ()
+ *
+ * Note: when the proof fails, the client is not registered yet, so nothing else
+ *   closes the main connection: this does. A sub-client's connection is closed
+ *   by boot_restart_client_sub (), and net_client_final () would also reset the
+ *   process-wide state.
+ */
+static int
+boot_prove_client_password (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_sub_client)
+{
+  int error_code;
+
+  error_code = au_prove_password (client_credential->get_db_user (), Au_user_password_des_oldstyle,
+				  Au_user_password_sha1, Au_user_password_sha2_512);
+  if (error_code != NO_ERROR && !is_sub_client)
+    {
+      (void) net_client_final (false);
+    }
+
+  return error_code;
+}
+#endif /* CS_MODE */
+
 /*
  * boot_register_and_init_client () - register the client to the server and initialize the client modules
  *
@@ -1140,6 +1171,9 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
   int tran_lock_wait_msecs;
   TRAN_STATE transtate;
   int error_code = NO_ERROR;
+#if defined (CS_MODE)
+  bool admin_password_given = false, server_wants_proof;
+#endif /* CS_MODE */
 
   if (!is_sub_client)
     {
@@ -1178,19 +1212,17 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
 		client_credential->process_id);
 
 #if defined (CS_MODE)
-  /* the server registers the user only after its password is proven */
-  if (BOOT_PASSWORD_PROOF_CLIENT_TYPE (client_credential->client_type))
+  /* the server registers the user only after its password is proven. An admin client may go without it from
+   * the server's own host or an HA node, which only the server can tell. A password it was given is proven up
+   * front all the same, so that a wrong one is never taken; without one, it proves the (empty) password only
+   * when the server asks for it below */
+  admin_password_given = (BOOT_ADMIN_CLIENT_TYPE (client_credential->client_type)
+			  && Au_user_password_sha2_512[0] != '\0');
+  if (BOOT_PASSWORD_PROOF_CLIENT_TYPE (client_credential->client_type) || admin_password_given)
     {
-      error_code = au_prove_password (client_credential->get_db_user (), Au_user_password_des_oldstyle,
-				      Au_user_password_sha1, Au_user_password_sha2_512);
+      error_code = boot_prove_client_password (client_credential, is_sub_client);
       if (error_code != NO_ERROR)
 	{
-	  /* not registered yet: nothing else closes the main connection. A sub-client's connection is closed by
-	   * boot_restart_client_sub (), and net_client_final () would also reset the process-wide state */
-	  if (!is_sub_client)
-	    {
-	      (void) net_client_final (false);
-	    }
 	  goto error;
 	}
     }
@@ -1198,6 +1230,24 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
 
   tran_index =
     boot_register_client (client_credential, tran_lock_wait_msecs, tran_isolation, &transtate, &boot_Server_credential);
+
+#if defined (CS_MODE)
+  server_wants_proof = (tran_index == NULL_TRAN_INDEX && BOOT_ADMIN_CLIENT_TYPE (client_credential->client_type)
+			&& !admin_password_given && er_errid () == ER_AU_INVALID_PASSWORD);
+  if (server_wants_proof)
+    {
+      /* the server wants the password from this host: prove it and register again */
+      er_clear ();
+      error_code = boot_prove_client_password (client_credential, is_sub_client);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+      tran_index =
+	boot_register_client (client_credential, tran_lock_wait_msecs, tran_isolation, &transtate,
+			      &boot_Server_credential);
+    }
+#endif /* CS_MODE */
 
   if (tran_index == NULL_TRAN_INDEX)
     {
@@ -1300,9 +1350,9 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
   if (!is_sub_client)
     {
       /* TODO: how about to call es_init() only for normal client? */
-      if (boot_Server_credential.lob_path[0] != '\0')
+      if (boot_Server_credential.lobfile_path[0] != '\0')
 	{
-	  error_code = es_init (boot_Server_credential.lob_path);
+	  error_code = es_init (boot_Server_credential.lobfile_path);
 	  if (error_code != NO_ERROR)
 	    {
 	      return error_code;
@@ -1310,7 +1360,7 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
 	}
       else
 	{
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
+	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
 	}
     }
 
@@ -1603,9 +1653,9 @@ boot_finalize_client_sub (void)
     {
       db_private_free_and_init (NULL, boot_Server_credential.host_name);
     }
-  if (boot_Server_credential.lob_path)
+  if (boot_Server_credential.lobfile_path)
     {
-      db_private_free_and_init (NULL, boot_Server_credential.lob_path);
+      db_private_free_and_init (NULL, boot_Server_credential.lobfile_path);
     }
   if (boot_Server_credential.db_lang)
     {
@@ -1661,7 +1711,8 @@ boot_finish_client_transaction (void)
    * Either Abort or commit the current transaction depending upon the value
    * of the commit_on_shutdown system parameter.
    */
-  if (tran_is_active_and_has_updated ())
+  /* a prepared transaction is left to its coordinator: the server keeps it after the client is gone */
+  if (!tran_is_2pc_prepared () && tran_is_active_and_has_updated ())
     {
       if (prm_get_bool_value (PRM_ID_COMMIT_ON_SHUTDOWN) != false)
 	{
@@ -1697,6 +1748,8 @@ boot_finish_client_transaction (void)
 static int
 boot_shutdown_client_internal (bool is_er_final, bool finalize_modules)
 {
+  internal_lob_locator_forget_issued ();
+
   if (BOOT_IS_CLIENT_RESTARTED ())
     {
       if (boot_finish_client_transaction ())
@@ -1869,9 +1922,9 @@ boot_client_all_finalize (int final_level)
 	{
 	  db_private_free_and_init (NULL, boot_Server_credential.host_name);
 	}
-      if (boot_Server_credential.lob_path)
+      if (boot_Server_credential.lobfile_path)
 	{
-	  db_private_free_and_init (NULL, boot_Server_credential.lob_path);
+	  db_private_free_and_init (NULL, boot_Server_credential.lobfile_path);
 	}
       if (boot_Server_credential.db_lang)
 	{
@@ -2133,12 +2186,12 @@ boot_get_ha_server_state (void)
 #endif /* ENABLE_UNUSED_FUNCTION */
 
 /*
- * boot_get_lob_path - return the lob path which is received from the server
+ * boot_get_lobfile_path - return the lobfile path which is received from the server
  */
 const char *
-boot_get_lob_path (void)
+boot_get_lobfile_path (void)
 {
-  return boot_Server_credential.lob_path;
+  return boot_Server_credential.lobfile_path;
 }
 #endif /* CS_MODE */
 

@@ -55,8 +55,9 @@ using MVCC_REEV_DATA = cubquery::mvcc_reev_data;
 
 enum
 {
-  LOB_FLAG_EXCLUDE_LOB,
-  LOB_FLAG_INCLUDE_LOB
+  LOB_FLAG_EXCLUDE_LOBFILE,
+  LOB_FLAG_INCLUDE_LOBFILE,
+  LOB_FLAG_KEY_PROBE		/* record built only to read its keys: a LOB column is NULL, no chain is written */
 };
 
 extern bool locator_Dont_check_foreign_key;
@@ -96,8 +97,8 @@ struct locator_referenced_key
   int pk_i;			/* the primary key among the indexes, -1 when none is referenced */
 };
 
-extern bool locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid);
-extern bool locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid);
+extern bool locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid,
+					   const OR_CLASSREP * classrep);
 extern bool locator_statement_ends_row_locks (THREAD_ENTRY * thread_p, STMT_ROW_CHANGE change);
 extern bool locator_can_release_row_lock_at_statement_end (THREAD_ENTRY * thread_p, const OID * class_oid,
 							   STMT_ROW_CHANGE change);
@@ -220,18 +221,20 @@ extern int locator_test_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *
 #endif
 /* *INDENT-ON* */
 
-extern int locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * recdes);
-/* Publish one already-expanded fetch row. Rejection leaves both descriptors and count untouched. */
+extern int locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * recdes,
+				     int operation, int attrid);
+/* Publish one already-expanded fetch row. Rejection leaves both descriptors and count untouched.
+ * keeps_oos_stubs: the caller asked for the stored inline OOS stubs (compactdb, ALTER CHANGE), so they are allowed. */
 extern int locator_copyarea_add_fetch (const OID * class_oid, const OID * oid, const RECDES * recdes, int offset,
-				       LC_COPYAREA_MANYOBJS * mobjs, LC_COPYAREA_ONEOBJ * obj);
+				       LC_COPYAREA_MANYOBJS * mobjs, LC_COPYAREA_ONEOBJ * obj,
+				       bool keeps_oos_stubs = false);
 
- // *INDENT-OFF*
+// *INDENT-OFF*
 extern int locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid,
 				       std::vector<heap_pending_record> &recdes, int has_index, int op_type,
 				       HEAP_SCANCACHE * scan_cache, int *force_count, int pruning_type,
 				       PRUNING_CONTEXT * pcontext, FUNC_PRED_UNPACK_INFO * func_preds,
 				       UPDATE_INPLACE_STYLE force_in_place, bool dont_check_fk);
-extern bool has_errors_filtered_for_insert (std::vector<int> error_filter_array);
 // *INDENT-ON*
 
 

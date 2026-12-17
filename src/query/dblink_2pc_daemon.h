@@ -63,6 +63,9 @@
  * the visibility gap back. */
 #define DBLINK_2PC_DECISION_WAIT_MSEC 1000
 
+/* Size of the message kept of the last failed delivery of a decision */
+#define DBLINK_2PC_ERROR_MSG_SIZE 256
+
 /*
  * Decision completion: one per coordinator transaction, shared by that transaction's queue entries.
  *
@@ -97,6 +100,29 @@ struct global_tran_queue_entry
   char state;			/* DBLINK_2PC_STATE_PREPARE / ABORT / COMMIT */
   DBLINK_CONN_INFO participant;	/* single participant (embedded) */
   DBLINK_2PC_COMPLETION *completion;	/* commit path waiting on this decision, NULL if nobody waits */
+  /* delivery history, shown by tranlist --global */
+  INT64 queued_time;		/* wall clock msec the decision was first queued (in this server run) */
+  INT64 last_try_time;		/* wall clock msec of the last failed delivery, 0 if none failed yet */
+  int fail_count;		/* failed deliveries so far */
+  int last_error;		/* error code of the last failed delivery */
+  char last_error_msg[DBLINK_2PC_ERROR_MSG_SIZE];	/* its message */
+};
+
+/* An undelivered decision, as tranlist --global shows it (no password). */
+typedef struct dblink_2pc_pending DBLINK_2PC_PENDING;
+struct dblink_2pc_pending
+{
+  int gtrid;
+  int bqual;
+  char state;			/* DBLINK_2PC_STATE_PREPARE / ABORT / COMMIT */
+  bool in_flight;		/* the daemon is delivering it right now */
+  char conn_url[MAX_LEN_CONNECTION_URL + 1];
+  char user_name[DB_MAX_USER_LENGTH + 1];
+  INT64 queued_time;
+  INT64 last_try_time;
+  int fail_count;
+  int last_error;
+  char last_error_msg[DBLINK_2PC_ERROR_MSG_SIZE];
 };
 
 /*
@@ -158,6 +184,12 @@ extern int dblink_2pc_daemon_enqueue (int gtrid, char state, const DBLINK_CONN_I
 				      DBLINK_2PC_COMPLETION * completion);
 extern int dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e);
 
+/*
+ * Copy the decisions not delivered yet - queued, or being delivered - for tranlist --global.
+ * *pending_p is malloc'ed (NULL when there is none) and the caller frees it.
+ */
+extern int dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p);
+
 /* Start the send_2pc_decision daemon thread. Called during server boot.
  * Returns NO_ERROR on success, ER_OUT_OF_VIRTUAL_MEMORY if queue alloc failed,
  * ER_FAILED if thread creation failed. On failure, caller should not proceed (e.g. fatal error).
@@ -168,8 +200,10 @@ extern void dblink_2pc_daemon_init (void);
 extern void dblink_2pc_daemon_stop (void);
 
 /*
- * Run recovery using thread_p (catalog access). Call from log_recovery before daemon_start.
- * Scans _db_global_tran for state 'A'/'C', sends decision to each participant, deletes row on success.
+ * Replay undelivered decisions using thread_p (catalog access). Called once by boot_restart_server () on every
+ * server start (normal or after crash recovery), after dblink_2pc_daemon_init ().
+ * Scans _db_global_tran for state 'P'/'A'/'C' and enqueues each row to the daemon ('P' is sent as abort);
+ * the daemon sends the decision to the participant and deletes the row on success.
  */
 extern void dblink_2pc_daemon_recovery_with_thread (THREAD_ENTRY * thread_p);
 

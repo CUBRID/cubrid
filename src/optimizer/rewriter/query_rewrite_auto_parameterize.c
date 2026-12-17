@@ -27,6 +27,35 @@
 #include "query_rewrite.h"
 
 /*
+ * qo_auto_parameterize_const () - Convert a literal, or the literal of a CAST marked auto_param_cast_arg, to a host
+ *				   variable
+ *   return: the node that replaces const_node
+ *   parser(in):
+ *   const_node(in): operand of a term
+ */
+static PT_NODE *
+qo_auto_parameterize_const (PARSER_CONTEXT * parser, PT_NODE * const_node)
+{
+  PT_NODE *arg;
+
+  if (pt_is_const_not_hostvar (const_node) && !PT_IS_NULL_NODE (const_node))
+    {
+      return pt_rewrite_to_auto_param (parser, const_node);
+    }
+
+  if (const_node != NULL && const_node->flag.auto_param_cast_arg && PT_IS_EXPR_NODE_WITH_OPERATOR (const_node, PT_CAST))
+    {
+      arg = const_node->info.expr.arg1;
+      if (pt_is_const_not_hostvar (arg) && !PT_IS_NULL_NODE (arg))
+	{
+	  const_node->info.expr.arg1 = pt_rewrite_to_auto_param (parser, arg);
+	}
+    }
+
+  return const_node;
+}
+
+/*
  * qo_auto_parameterize () - Convert value to host variable (input marker)
  *   return:
  *   parser(in):
@@ -91,37 +120,24 @@ qo_auto_parameterize (PARSER_CONTEXT * parser, PT_NODE * where)
 	    case PT_LE:
 	    case PT_LIKE:
 	    case PT_ASSIGN:
-	      if (pt_is_const_not_hostvar (dnf_node->info.expr.arg2) && !PT_IS_NULL_NODE (dnf_node->info.expr.arg2))
-		{
-		  dnf_node->info.expr.arg2 = pt_rewrite_to_auto_param (parser, dnf_node->info.expr.arg2);
-		}
+	      dnf_node->info.expr.arg2 = qo_auto_parameterize_const (parser, dnf_node->info.expr.arg2);
 	      break;
 	    case PT_BETWEEN:
 	      between_and = dnf_node->info.expr.arg2;
 	      assert (between_and->node_type == PT_EXPR);
-	      if (pt_is_const_not_hostvar (between_and->info.expr.arg1)
-		  && !PT_IS_NULL_NODE (between_and->info.expr.arg1))
-		{
-		  between_and->info.expr.arg1 = pt_rewrite_to_auto_param (parser, between_and->info.expr.arg1);
-		}
-	      if (pt_is_const_not_hostvar (between_and->info.expr.arg2)
-		  && !PT_IS_NULL_NODE (between_and->info.expr.arg2))
-		{
-		  between_and->info.expr.arg2 = pt_rewrite_to_auto_param (parser, between_and->info.expr.arg2);
-		}
+	      between_and->info.expr.arg1 = qo_auto_parameterize_const (parser, between_and->info.expr.arg1);
+	      between_and->info.expr.arg2 = qo_auto_parameterize_const (parser, between_and->info.expr.arg2);
 	      break;
 	    case PT_RANGE:
 	      for (range = dnf_node->info.expr.arg2; range; range = range->or_next)
 		{
-		  if (pt_is_const_not_hostvar (range->info.expr.arg1) && !PT_IS_NULL_NODE (range->info.expr.arg1)
-		      && !PT_IS_COLLECTION_TYPE (range->info.expr.arg1->type_enum))
+		  if (range->info.expr.arg1 != NULL && !PT_IS_COLLECTION_TYPE (range->info.expr.arg1->type_enum))
 		    {
-		      range->info.expr.arg1 = pt_rewrite_to_auto_param (parser, range->info.expr.arg1);
+		      range->info.expr.arg1 = qo_auto_parameterize_const (parser, range->info.expr.arg1);
 		    }
-		  if (pt_is_const_not_hostvar (range->info.expr.arg2) && !PT_IS_NULL_NODE (range->info.expr.arg2)
-		      && !PT_IS_COLLECTION_TYPE (range->info.expr.arg2->type_enum))
+		  if (range->info.expr.arg2 != NULL && !PT_IS_COLLECTION_TYPE (range->info.expr.arg2->type_enum))
 		    {
-		      range->info.expr.arg2 = pt_rewrite_to_auto_param (parser, range->info.expr.arg2);
+		      range->info.expr.arg2 = qo_auto_parameterize_const (parser, range->info.expr.arg2);
 		    }
 		}
 	      break;
@@ -391,76 +407,5 @@ qo_auto_parameterize_limit_clause (PARSER_CONTEXT * parser, PT_NODE * node)
 	  node->info.query.limit->next = NULL;
 	}
       break;
-    }
-}
-
-void
-qo_auto_parameterize_keylimit_clause (PARSER_CONTEXT * parser, PT_NODE * node)
-{
-  PT_NODE *using_index = NULL;
-  PT_NODE *key_limit_lower_boundp, *key_limit_upper_boundp;
-
-  if (node == NULL || parser->flag.is_skip_auto_parameterize == 1)
-    {
-      return;
-    }
-
-  switch (node->node_type)
-    {
-    case PT_SELECT:
-      using_index = node->info.query.q.select.using_index;
-      break;
-
-    case PT_UPDATE:
-      using_index = node->info.update.using_index;
-      break;
-
-    case PT_DELETE:
-      using_index = node->info.delete_.using_index;
-      break;
-
-    default:
-      return;
-    }
-
-  while (using_index != NULL)
-    {
-      /* it may include keylimit clause */
-
-      key_limit_lower_boundp = key_limit_upper_boundp = NULL;
-
-      if (using_index->info.name.indx_key_limit != NULL)
-	{
-	  key_limit_upper_boundp = using_index->info.name.indx_key_limit;
-	  key_limit_lower_boundp = using_index->info.name.indx_key_limit->next;
-
-	  using_index->info.name.indx_key_limit->next = NULL;
-	}
-
-      if (key_limit_upper_boundp != NULL)
-	{
-	  if (pt_is_const_not_hostvar (key_limit_upper_boundp) && !PT_IS_NULL_NODE (key_limit_upper_boundp))
-	    {
-	      using_index->info.name.indx_key_limit = pt_rewrite_to_auto_param (parser, key_limit_upper_boundp);
-	    }
-	  else
-	    {
-	      using_index->info.name.indx_key_limit = key_limit_upper_boundp;
-	    }
-	}
-
-      if (key_limit_lower_boundp != NULL)
-	{
-	  if (pt_is_const_not_hostvar (key_limit_lower_boundp) && !PT_IS_NULL_NODE (key_limit_lower_boundp))
-	    {
-	      using_index->info.name.indx_key_limit->next = pt_rewrite_to_auto_param (parser, key_limit_lower_boundp);
-	    }
-	  else
-	    {
-	      using_index->info.name.indx_key_limit->next = key_limit_lower_boundp;
-	    }
-	}
-
-      using_index = using_index->next;
     }
 }

@@ -282,6 +282,8 @@ struct btsort_param
 				 * so the root cause is not overwritten (lives on the main BTSORT_PARAM only) */
   BTSORT_PX_MERGE_INPUT *px_merge_inputs;	/* index-leaf shard put: key-range slice of each worker run */
   int px_merge_n_inputs;
+  UINT64 *px_stats;		/* statistics of the workers that ran on this slot (sort, then index-leaf), handed over
+				 * as each ends; btsort's cleanup merges them into the main thread once all are done */
 #if defined(SERVER_MODE)
   pthread_mutex_t *px_mtx;	/* px_status mutex */
   pthread_cond_t *complete_cond;	/* complete condition */
@@ -411,6 +413,8 @@ static int btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_
 static int btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param,
 				   int parallel_num);
 static void btsort_listfile_execute (cubthread::entry & thread_ref, BTSORT_PARAM * sort_param);
+static void btsort_px_initialize_stats (THREAD_ENTRY * thread_p);
+static void btsort_px_hand_over_stats (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param);
 static int btsort_end_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param);
 static void btsort_retire_px_temp_files (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, int parallel_num);
 #endif /* SERVER_MODE */
@@ -1087,6 +1091,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
   sort_param->file_contents = NULL;
   sort_param->temp_slots = 0;
   sort_param->internal_memory = NULL;
+  sort_param->px_stats = NULL;
 
   /* initialize temp. overflow file. Real value will be assigned in btsort_inphase_sort function, if long size sorting
    * records are encountered. */
@@ -1137,9 +1142,11 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
     }
 
   /* Size estimate of an input temp file: its share of one sort buffer, so that the input files together reserve
-   * no more than one buffer of pages however small their runs are. A file that receives full runs grows a sector
-   * at a time as they are flushed. */
-  sort_param->tmp_file_pgs = CEIL_PTVDIV (sort_param->tot_buffers, sort_param->half_files);
+   * no more than one buffer of pages however small their runs are, and no more than a sector: file_create adds the
+   * file table to the size, so a file of 64 pages would take two sectors. A file that receives full runs grows a
+   * sector at a time as they are flushed. */
+  sort_param->tmp_file_pgs =
+    MIN (CEIL_PTVDIV (sort_param->tot_buffers, sort_param->half_files), DISK_SECTOR_NPAGES - 1);
 
   sort_param->tde_encrypted = includes_tde_class;
   sort_param->px_error_published = false;
@@ -1252,6 +1259,13 @@ cleanup:
 	{
 	  for (int i = 0; i < sort_param->px_parallel_num; i++)
 	    {
+	      /* everything the workers of both phases counted (page fixes, I/O, ...), merged once now that
+	       * they are all done, whether or not the build succeeded */
+	      if (px_sort_param[i].px_stats != NULL)
+		{
+		  perfmon_add_values_to_local (thread_p, px_sort_param[i].px_stats);
+		  free_and_init (px_sort_param[i].px_stats);
+		}
 	      btsort_return_used_resources (thread_p, &px_sort_param[i], BTSORT_PX_THREAD_IN_PARALLEL);
 	    }
 	}
@@ -2145,6 +2159,7 @@ btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, B
       px_sort_param[i].temp_cursor = NULL;
       px_sort_param[i].file_contents = NULL;
       px_sort_param[i].temp_slots = 0;
+      px_sort_param[i].px_stats = NULL;
     }
 
   /* the workers sort in slices of the leader's buffer, which the leader leaves alone until they are done */
@@ -2156,7 +2171,7 @@ btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, B
       /* a worker reads its share of the data sectors, and makes no more files than that */
       px_sort_param[i].half_files = btsort_get_num_half_tmpfiles (slice, sort_param->data_sects / parallel_num);
       px_sort_param[i].tot_tempfiles = px_sort_param[i].half_files * 2;
-      px_sort_param[i].tmp_file_pgs = CEIL_PTVDIV (slice, px_sort_param[i].half_files);
+      px_sort_param[i].tmp_file_pgs = MIN (CEIL_PTVDIV (slice, px_sort_param[i].half_files), DISK_SECTOR_NPAGES - 1);
       error = btsort_alloc_temp_slots (&px_sort_param[i]);
       if (error != NO_ERROR)
 	{
@@ -2187,6 +2202,63 @@ clear:
 }
 
 /*
+ * btsort_px_initialize_stats () - Give a worker its own statistics array when its transaction's statistics are read
+ *   thread_p(in): the worker, with the main thread's tran_index and on_trace already copied
+ *
+ * Note: every worker shares the main thread's tran_index, so without an array of its own perfmon_add_at_offset would
+ *	 add to the same pstat_Global.tran_stats[] element with a non-atomic +=, which the workers would race on,
+ *	 whenever the transaction's statistics are watched (SET @collect_exec_stats = 1) or traced.
+ */
+static void
+btsort_px_initialize_stats (THREAD_ENTRY * thread_p)
+{
+  if (!perfmon_parallel_stats_needed (thread_p))
+    {
+      return;
+    }
+
+  perfmon_initialize_parallel_stats (thread_p);
+  if (thread_p->m_uses_px_stats == false)
+    {
+      /* the OOM is already in the error log; clear it so that a later failure of this worker does not publish it
+       * as the build's error. The worker then races on the shared counters, as it would with no array. */
+      er_log_debug (ARG_FILE_LINE, "btsort_px_initialize_stats: perfmon isolation lost to OOM; "
+		    "workers share pstat_Global.tran_stats\n");
+      er_clear ();
+    }
+}
+
+/*
+ * btsort_px_hand_over_stats () - Hand the statistics a worker counted to its sort parameters
+ *   thread_p(in): the worker
+ *   sort_param(in/out): the worker's sort parameters; btsort's cleanup merges their px_stats into the main thread
+ *
+ * Note: call it after the worker's last statistic, before its task returns: the pool destroys the array of a thread
+ *	 entry it recycles. The index-leaf phase reuses the sort phase's parameters, so a second hand-over adds to
+ *	 the first.
+ */
+static void
+btsort_px_hand_over_stats (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
+{
+  UINT64 *stats = perfmon_take_parallel_stats (thread_p);
+
+  if (stats == NULL)
+    {
+      return;
+    }
+
+  if (sort_param->px_stats == NULL)
+    {
+      sort_param->px_stats = stats;
+    }
+  else
+    {
+      perfmon_merge_values (sort_param->px_stats, stats);
+      free_and_init (stats);
+    }
+}
+
+/*
  * btsort_listfile_execute () - Parallel worker body: sort this worker's heap sectors into one run, or into the few
  *                             runs the main thread merges itself
  *   return: void (status is published through sort_param->px_status)
@@ -2210,11 +2282,8 @@ btsort_listfile_execute (cubthread::entry & thread_ref, BTSORT_PARAM * sort_para
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
   thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;
-  if (sort_param->px_orig_thread_p->on_trace)
-    {
-      thread_ref.on_trace = true;
-      perfmon_initialize_parallel_stats (&thread_ref);
-    }
+  thread_ref.on_trace = sort_param->px_orig_thread_p->on_trace;
+  btsort_px_initialize_stats (thread_p);
 
   func_index_info.expr_stream = NULL;
   func_index_info.expr_stream_size = 0;
@@ -2274,12 +2343,14 @@ cleanup:
 	}
     }
 
-  if (sort_param->px_orig_thread_p->on_trace)
-    {
-      perfmon_destroy_parallel_stats (&thread_ref);
-    }
+  btsort_px_hand_over_stats (thread_p, sort_param);
 
   thread_p->pop_resource_tracks ();
+  /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated task would
+   * otherwise see thread_is_on_trace () as true and a conn_entry that may already be freed (both are cleared the
+   * same way in px_task_manager.hpp) */
+  thread_ref.on_trace = false;
+  thread_ref.conn_entry = NULL;
 
   /* done */
   pthread_mutex_lock (sort_param->px_mtx);
@@ -4363,7 +4434,9 @@ btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
   thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;
+  thread_ref.on_trace = sort_param->px_orig_thread_p->on_trace;
   thread_p->push_resource_tracks ();
+  btsort_px_initialize_stats (thread_p);
 
   assert (inputs != NULL && n_inputs > 0);
 
@@ -4523,7 +4596,13 @@ btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort
    * leader's context from here would race with the leader, which serves page refills and may push and pop its error
    * stack meanwhile. */
   error = bt_load_worker_epilogue (thread_p, load_args, error);
+  btsort_px_hand_over_stats (thread_p, sort_param);
   thread_p->pop_resource_tracks ();
+  /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated task would
+   * otherwise see thread_is_on_trace () as true and a conn_entry that may already be freed (both are cleared the
+   * same way in px_task_manager.hpp) */
+  thread_ref.on_trace = false;
+  thread_ref.conn_entry = NULL;
 
   pthread_mutex_lock (sort_param->px_mtx);
   sort_param->px_status = error == NO_ERROR ? BTSORT_PX_DONE : BTSORT_PX_ERR_FAILED;
@@ -4958,12 +5037,21 @@ btsort_read_area (THREAD_ENTRY * thread_p, VFID * vfid, FILE_FIND_NTH_CURSOR * c
  *   return: NO_ERROR, or error code
  *   thread_p(in):
  *   sort_param(in): sort parameters; get_arg names the classes
- *   n_sects(out): the data sectors of the heaps of the classes together; a class without a heap adds none
+ *   n_sects(out): the data sectors of the heaps of the classes together, with their OOS and overflow files; a class
+ *                 without a heap adds none
+ *
+ * Note: A value that makes its record longer than about a quarter of a page lives in the OOS file of its heap, and a
+ *       record longer than a page (a catalog row) in the overflow file, not in the heap file. A key longer than a page
+ *       makes runs of its own and mostly comes from such a value, so both files are counted as well: without them a
+ *       table of long keys would hold many runs in few heap sectors and merge them with a fan-in below 4. A function
+ *       index can also lengthen a short value past a page (REPEAT, LPAD), and such keys are not counted.
  */
 static int
 btsort_get_num_data_sectors (THREAD_ENTRY * thread_p, const BTSORT_PARAM * sort_param, int *n_sects)
 {
   const SORT_ARGS *sort_args_p = (const SORT_ARGS *) sort_param->get_arg;
+  VFID oos_vfid;
+  VFID ovf_vfid;
   int class_sects;
   int error;
   int i;
@@ -4984,6 +5072,53 @@ btsort_get_num_data_sectors (THREAD_ENTRY * thread_p, const BTSORT_PARAM * sort_
 	}
 
       *n_sects += class_sects;
+
+      /* heap_oos_find_vfid returns false only on an error, and a null VFID when the heap has no OOS file */
+      if (!heap_oos_find_vfid (thread_p, &sort_args_p->hfids[i], &oos_vfid, false))
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      if (!VFID_ISNULL (&oos_vfid))
+	{
+	  error = file_get_num_data_sectors (thread_p, &oos_vfid, &class_sects);
+	  if (error != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error;
+	    }
+
+	  *n_sects += class_sects;
+	}
+
+      /* heap_ovf_find_vfid returns NULL when the heap has no overflow file, and when it fails to read the heap header,
+       * an interrupt among the failures. Only a failure sets an error, so the error of this call alone tells them
+       * apart: an error left from before would fail a heap without an overflow file. */
+      er_stack_push ();
+      if (heap_ovf_find_vfid (thread_p, &sort_args_p->hfids[i], &ovf_vfid, false, PGBUF_UNCONDITIONAL_LATCH) == NULL)
+	{
+	  error = er_errid ();
+	  if (error != NO_ERROR)
+	    {
+	      er_stack_pop_and_keep_error ();
+	      return error;
+	    }
+
+	  /* the heap has no overflow file */
+	  er_stack_pop ();
+	  continue;
+	}
+      er_stack_pop ();
+
+      error = file_get_num_data_sectors (thread_p, &ovf_vfid, &class_sects);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  return error;
+	}
+
+      *n_sects += class_sects;
     }
 
   return NO_ERROR;
@@ -4994,7 +5129,7 @@ btsort_get_num_data_sectors (THREAD_ENTRY * thread_p, const BTSORT_PARAM * sort_
  *                        during the sorting process
  *   return: half of the number of temporary files (the number of input files of a merge pass, its fan-in)
  *   tot_buffers(in): total number of buffers in the sort buffer
- *   data_sects(in): data sectors of the heap pages the sort reads, or 0 if unknown
+ *   data_sects(in): data sectors of the heaps the sort reads, with their OOS and overflow files, or 0 if unknown
  *
  * Note: A merge pass reads from as many files as half the sort buffer holds pages, one page per input at full
  *       fan-in, but from at least BTSORT_MIN_HALF_FILES (fewer files cannot merge). In a sweep of one to eight pages
@@ -5007,10 +5142,10 @@ btsort_get_num_data_sectors (THREAD_ENTRY * thread_p, const BTSORT_PARAM * sort_
  *       space of short runs: every file takes at least a sector, and keys longer than a page make runs of a page.
  *
  *       The data sectors bound the count as well: a file takes a sector however short its runs, so a sort that
- *       makes no more files than its input holds sectors reserves no more space for them than the heap takes. The
- *       bound leaves a large input alone, whose runs fill their files, and stops the short runs of a small one from
- *       taking a sector each. The workers of a parallel sort read a share of the sectors each, so their files
- *       together stay within the same bound.
+ *       makes no more files than its input holds sectors reserves no more space for them than the heap and its OOS
+ *       and overflow files take. The bound leaves a large input alone, whose runs fill their files, and stops the
+ *       short runs of a small one from taking a sector each. The workers of a parallel sort read a share of the
+ *       sectors each, so their files together stay within the same bound.
  */
 static int
 btsort_get_num_half_tmpfiles (int tot_buffers, int data_sects)

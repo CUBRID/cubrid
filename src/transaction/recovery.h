@@ -184,7 +184,7 @@ typedef enum
   RVPGBUF_SET_TDE_ALGORITHM = 127,
   RVFL_FHEAD_SET_TDE_ALGORITHM = 128,
   RVHF_LOB_REMOVE_DIR = 129,
-  RVHF_UPDATE_BESTSPACE_ENTRIES = 130,
+  RVHF_BESTSPACE_MAP_ENTRIES = 130,
   RVHF_MARK_PAGES_IN_HEAP = 131,
   RVHF_UPDATE_PAGE_IN_HEAP_FLAG = 132,
 
@@ -211,7 +211,17 @@ typedef enum
   RVREPL_OOS_REUSE = 144,	/* OOS replication marker: the UPDATE reused this column's chain */
   RVHF_SERIAL_DDL_UPDATE_UNDO = 145,
 
-  RV_LAST_LOGID = RVHF_SERIAL_DDL_UPDATE_UNDO,
+  RVHF_BESTSPACE_MAP_INIT = 146,
+  RVHF_BESTSPACE_MAP_LINK = 147,
+  RVBT_2PC_UNIQUE_STATS = 148,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
+  RVSP_2PC_SAVED_SPACES = 149,	/* redo-only, pageless: space saved for undo by a transaction about to prepare (2PC) */
+  RVHF_SERIAL_UPDATE_PARTIAL = 150,	/* redo-only: the bytes a serial row write changes when it does not replicate */
+
+  /* Replication-only record. The target WAL record is still RVOOS_INSERT; this tag preserves
+   * FILE_INTERNAL_LOB as the replica-side destination. Append-only on-disk value. */
+  RVREPL_INTERNAL_LOB_INSERT = 151,
+
+  RV_LAST_LOGID = RVREPL_INTERNAL_LOB_INSERT,
 
   RV_NOT_DEFINED = 999
 } LOG_RCVINDEX;

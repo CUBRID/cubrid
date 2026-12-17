@@ -33,6 +33,12 @@
 #include "test_oos_error_log.hpp"
 #include "test_oos_server_common.hpp"
 #include "vacuum_oos.hpp"
+#include "thread_entry_task.hpp"
+#include "thread_manager.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -152,13 +158,16 @@ make_stub_reference_stale (RECDES &rec, int n_oos, int index)
   OR_PUT_BIGINT (stamp_ptr, &packed);
 }
 
-/* The REMOVE path as vacuum_heap_record runs it: the reclaim intent of rec's chains is recorded in a sysop
- * whose commit reclaims them, and the pages the reclaim empties are collected (ADR-0008). */
-static int
-reclaim_record_in_sysop (THREAD_ENTRY *thread_p, const VFID *oos_vfid, const RECDES *rec,
-			 VACUUM_OOS_EMPTIED_PAGES *emptied_pages)
+static void
+release_no_heap_pages (THREAD_ENTRY *, void *)
 {
-  VACUUM_OOS_EMPTIED_PAGES ignored;
+}
+
+/* The REMOVE path as vacuum_heap_record runs it: the reclaim intent of rec's chains is recorded in a sysop
+ * whose commit reclaims them (ADR-0008). */
+static int
+reclaim_record_in_sysop (THREAD_ENTRY *thread_p, const VFID *oos_vfid, const RECDES *rec)
+{
   OID owner = OID_INITIALIZER;
   log_sysop_start (thread_p);
   int err = vacuum_heap_oos_log_reclaim_intent (thread_p, oos_vfid, rec, &owner);
@@ -167,7 +176,8 @@ reclaim_record_in_sysop (THREAD_ENTRY *thread_p, const VFID *oos_vfid, const REC
       log_sysop_abort (thread_p);
       return err;
     }
-  vacuum_oos_sysop_commit_collecting_emptied_pages (thread_p, emptied_pages != nullptr ? emptied_pages : &ignored);
+  /* this thread fixed no heap page for the sysop, so there is nothing to release before the reclaim */
+  log_sysop_commit_and_release (thread_p, release_no_heap_pages, nullptr);
   return NO_ERROR;
 }
 
@@ -406,7 +416,7 @@ TEST_F (OosVacuumCodePathServer, VacuumHeapOosDeleteSingle)
   ASSERT_EQ (err, NO_ERROR);
   test_oos_utils::auto_freed_recdes_ptr defer_heap (&heap_rec, recdes_free_data_area);
 
-  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec, nullptr);
+  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec);
   ASSERT_EQ (err, NO_ERROR);
 
   /* OOS record must be gone */
@@ -453,7 +463,7 @@ TEST_F (OosVacuumCodePathServer, VacuumHeapOosDeleteMultipleColumns)
   ASSERT_EQ (err, NO_ERROR);
   test_oos_utils::auto_freed_recdes_ptr defer_heap (&heap_rec, recdes_free_data_area);
 
-  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec, nullptr);
+  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec);
   ASSERT_EQ (err, NO_ERROR);
 
   /* All 3 OOS records must be gone */
@@ -508,7 +518,7 @@ TEST_F (OosVacuumCodePathServer, VacuumHeapOosDeleteMultiChunk)
   ASSERT_EQ (err, NO_ERROR);
   test_oos_utils::auto_freed_recdes_ptr defer_heap (&heap_rec, recdes_free_data_area);
 
-  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec, nullptr);
+  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec);
   ASSERT_EQ (err, NO_ERROR);
 
   /* Multi-chunk OOS must be fully gone */
@@ -546,7 +556,7 @@ TEST_F (OosVacuumCodePathServer, VacuumHeapOosDeleteLarge160KB)
   ASSERT_EQ (err, NO_ERROR);
   test_oos_utils::auto_freed_recdes_ptr defer_heap (&heap_rec, recdes_free_data_area);
 
-  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec, nullptr);
+  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec);
   ASSERT_EQ (err, NO_ERROR);
 
   RECDES after {};
@@ -596,10 +606,6 @@ TEST_F (OosVacuumCodePathServer, MultiUpdateVacuumReclaimFreeSpace)
   ASSERT_EQ (err, NO_ERROR);
   ASSERT_GT (pages_after_insert, 0);
 
-  /* Accumulate reclaim candidates across the whole churn, like vacuum_heap_page does per
-   * heap-page batch. */
-  VACUUM_OOS_EMPTIED_PAGES emptied_pages;
-
   /* Simulate UPDATE_ROUNDS of UPDATEs with vacuum cleanup */
   for (int round = 0; round < UPDATE_ROUNDS; round++)
     {
@@ -617,7 +623,7 @@ TEST_F (OosVacuumCodePathServer, MultiUpdateVacuumReclaimFreeSpace)
 	  err = build_heap_recdes_with_oos ({old_oid}, {oos_len}, heap_rec);
 	  ASSERT_EQ (err, NO_ERROR);
 
-	  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec, &emptied_pages);
+	  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec);
 	  ASSERT_EQ (err, NO_ERROR);
 
 	  recdes_free_data_area (&heap_rec);
@@ -660,19 +666,15 @@ TEST_F (OosVacuumCodePathServer, MultiUpdateVacuumReclaimFreeSpace)
 	}
     }
 
-  /* The commit ends the test's transaction; reclaim does not wait for it (ADR-0008). */
   ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
-  ASSERT_FALSE (emptied_pages.empty ());
-  err = vacuum_oos_reclaim_empty_pages (thread_p, &oos_vfid, &emptied_pages);
-  ASSERT_EQ (err, NO_ERROR);
 
-  /* After the churn plus the batch reclaim, the file must be back at its initial footprint. */
+  /* Every new version reuses the space vacuum freed, so the churn never grows the file. */
   int pages_after_churn = -1;
   err = file_get_num_user_pages (thread_p, &oos_vfid, &pages_after_churn);
   ASSERT_EQ (err, NO_ERROR);
   EXPECT_LE (pages_after_churn, pages_after_insert)
-      << "After " << (N_ROWS * UPDATE_ROUNDS) << " update+vacuum cycles and the batch reclaim, "
-      << "page count should return to the initial footprint (was " << pages_after_insert
+      << "After " << (N_ROWS * UPDATE_ROUNDS) << " update+vacuum cycles, "
+      << "page count should stay at the initial footprint (was " << pages_after_insert
       << ", now " << pages_after_churn << ")";
 
   /* All current OOS versions must still be readable */
@@ -689,7 +691,7 @@ TEST_F (OosVacuumCodePathServer, MultiUpdateVacuumReclaimFreeSpace)
 // TC-V9: Bulk vacuum reclaim — delete all, verify space reused by reinsert
 //
 // Inserts N OOS records, vacuums all via a single heap RECDES containing
-// N OOS OIDs, then reinserts N records and verifies page count stays bounded.
+// N OOS OIDs, then reinserts N records and verifies the reinsert grows nothing.
 // ============================================================================
 TEST_F (OosVacuumCodePathServer, BulkVacuumReclaimAndReuse)
 {
@@ -727,8 +729,7 @@ TEST_F (OosVacuumCodePathServer, BulkVacuumReclaimAndReuse)
   ASSERT_EQ (err, NO_ERROR);
   test_oos_utils::auto_freed_recdes_ptr defer_heap (&heap_rec, recdes_free_data_area);
 
-  VACUUM_OOS_EMPTIED_PAGES emptied_pages;
-  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec, &emptied_pages);
+  err = reclaim_record_in_sysop (thread_p, &oos_vfid, &heap_rec);
   ASSERT_EQ (err, NO_ERROR);
 
   /* All N OOS records must be gone */
@@ -743,20 +744,7 @@ TEST_F (OosVacuumCodePathServer, BulkVacuumReclaimAndReuse)
 	}
     }
 
-  /* The commit ends the test's transaction; reclaim does not wait for it (ADR-0008). */
   ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
-  ASSERT_FALSE (emptied_pages.empty ());
-  err = vacuum_oos_reclaim_empty_pages (thread_p, &oos_vfid, &emptied_pages);
-  ASSERT_EQ (err, NO_ERROR);
-
-  int pages_after_reclaim = -1;
-  err = file_get_num_user_pages (thread_p, &oos_vfid, &pages_after_reclaim);
-  ASSERT_EQ (err, NO_ERROR);
-  EXPECT_LT (pages_after_reclaim, pages_after_insert)
-      << "batch reclaim did not shrink the file (insert=" << pages_after_insert
-      << ", after reclaim=" << pages_after_reclaim << ")";
-  EXPECT_EQ (pages_after_reclaim, 1)
-      << "all data pages were emptied and committed — only the sticky first page should remain";
 
   /* Reinsert N records — should reuse freed space */
   OID new_oids[N];
@@ -815,14 +803,14 @@ TEST_F (OosVacuumCodePathServer, VacuumHeapOosDeleteReclaimsLiveReferenceAndSkip
   test_oos_utils::auto_freed_recdes_ptr d3 (&stale_rec, recdes_free_data_area);
   make_stub_reference_stale (stale_rec, 1, 0);
 
-  VACUUM_OOS_EMPTIED_PAGES emptied_pages;
+  const std::size_t emptied = oos_test_reclaim_emptied_count (oos_vfid);
   notification_log_scope admit_notifications;
   const long log_offset = error_log_size ();
   ASSERT_GE (log_offset, 0) << "the fixture requires the error log to be a readable file";
   er_clear ();
-  ASSERT_EQ (reclaim_record_in_sysop (thread_p, &oos_vfid, &stale_rec, &emptied_pages), NO_ERROR);
+  ASSERT_EQ (reclaim_record_in_sysop (thread_p, &oos_vfid, &stale_rec), NO_ERROR);
   EXPECT_EQ (er_errid (), NO_ERROR) << "a skipped reclamation must leave no stray error";
-  EXPECT_TRUE (emptied_pages.empty ());
+  EXPECT_EQ (oos_test_reclaim_emptied_count (oos_vfid), emptied);
   EXPECT_TRUE (chunk_is_present (reused_oid)) << "the live occupant must survive the stale reference";
   EXPECT_FALSE (error_log_mentions_since (log_offset, ER_HEAP_OOS_EAGER_CLEANUP_SKIPPED))
       << "a vacuum skip is expected and must stay quiet";
@@ -837,7 +825,7 @@ TEST_F (OosVacuumCodePathServer, VacuumHeapOosDeleteReclaimsLiveReferenceAndSkip
   RECDES live_rec {};
   ASSERT_EQ (build_heap_recdes_with_oos ({live_oid}, { (INT64) live_chunk.length}, live_rec), NO_ERROR);
   test_oos_utils::auto_freed_recdes_ptr d4 (&live_rec, recdes_free_data_area);
-  ASSERT_EQ (reclaim_record_in_sysop (thread_p, &oos_vfid, &live_rec, &emptied_pages), NO_ERROR);
+  ASSERT_EQ (reclaim_record_in_sysop (thread_p, &oos_vfid, &live_rec), NO_ERROR);
   EXPECT_FALSE (chunk_is_present (live_oid)) << "the live reference must reclaim its chain";
   EXPECT_TRUE (chunk_is_present (reused_oid));
 }
@@ -1037,6 +1025,45 @@ TEST_F (OosVacuumHeapSeamServer, NotifyConsumerLeavesAMalformedChainAndReclaimsT
 }
 
 // ============================================================================
+// TC-V11e: UPDATE notification consumer — only a vacuum worker runs its log block again, so on any other thread a
+// wait that timed out in the reclaim still stops the server; the rerun then finishes the chain (CBRD-28377)
+// ============================================================================
+TEST_F (OosVacuumHeapSeamServer, NotifyConsumerOutsideAVacuumWorkerStillStopsOnATimedOutWait)
+{
+  OID chain_oid;
+  RECDES chain_rec {};
+  insert_chunk_and_record ("chain whose reclaim waits too long", chain_oid, chain_rec);
+  test_oos_utils::auto_freed_recdes_ptr d1 (&chain_rec, recdes_free_data_area);
+  oos_chain_ref chain = {chain_oid, NULL_LSA};
+  ASSERT_EQ (oos_get_identity_stamp (thread_p, chain_oid, &chain.identity_stamp), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  ASSERT_FALSE (vacuum_is_thread_vacuum_worker (thread_p));
+
+  std::vector<char> notify = oos_test_make_update_drop_notify_payload (hfid, {chain});
+  ASSERT_FALSE (notify.empty ());
+  g_notify_fail_stops = 0;
+  g_notify_fail_stop_error = NO_ERROR;
+  oos_test_set_reclaim_fail_stop_hook (record_notify_fail_stop);
+  oos_test_fail_reclaim_after_chunk_deletes (0, ER_CSS_PTHREAD_COND_TIMEDOUT);
+  er_clear ();
+  const int error_code = vacuum_oos_reclaim_notified_chains (thread_p, notify.data (), (int) notify.size ());
+  oos_test_fail_reclaim_after_chunk_deletes (-1);
+  er_clear ();
+
+  EXPECT_EQ (g_notify_fail_stops, 1) << "without a later run of the block a timed-out wait must stop the server";
+  EXPECT_EQ (g_notify_fail_stop_error, ER_CSS_PTHREAD_COND_TIMEDOUT);
+  EXPECT_NE (error_code, ER_VACUUM_OOS_RECLAIM_DEFERRED) << "only a vacuum worker may leave the block for later";
+  EXPECT_TRUE (chunk_is_present (chain_oid)) << "the failed reclaim deleted the chain";
+
+  /* The run after the restart. */
+  EXPECT_EQ (vacuum_oos_reclaim_notified_chains (thread_p, notify.data (), (int) notify.size ()), NO_ERROR);
+  oos_test_set_reclaim_fail_stop_hook (NULL);
+  EXPECT_EQ (g_notify_fail_stops, 1);
+  EXPECT_FALSE (chunk_is_present (chain_oid)) << "the rerun did not reclaim the chain";
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+}
+
+// ============================================================================
 // TC-V11d: an UPDATE's drop runs at a system operation commit only under that operation's own subtransaction
 // MVCCID, as SELECT INCR does in instant lock mode; the commit publishes it (CBRD-27781)
 // ============================================================================
@@ -1123,6 +1150,128 @@ TEST_F (OosVacuumHeapSeamServer, EagerDeleteReclaimsLiveReferenceAndSkipsStaleOn
   EXPECT_TRUE (chunk_is_present (kept_oid));
   EXPECT_TRUE (chunk_is_present (reused_oid));
   EXPECT_EQ (heap_oos_test_skipped_cleanup_notifications (), 1);
+}
+
+// ============================================================================
+// CBRD-28012: the eager path records its intent while another thread holds the heap header and waits for the
+// heap page this thread holds, as heap_alloc_new_pages does. A wait for the header would close a latch cycle.
+// ============================================================================
+namespace
+{
+  struct header_holder_state
+  {
+    std::atomic<int> stage {0};	/* 1: holds the heap header and waits for the data page, 2: done */
+    std::atomic<bool> got_data_page {false};
+  };
+
+  /* The order of heap_alloc_new_pages: the heap header, then a heap data page. */
+  void
+  hold_header_then_fix_page (cubthread::entry &entry, HFID hfid, VPID data_vpid, header_holder_state *state)
+  {
+    THREAD_ENTRY *tp = &entry;
+    const int old_wait_msecs = logtb_set_thread_wait_msecs (tp, LK_INFINITE_WAIT);
+    PGBUF_WATCHER header_watcher;
+    PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &hfid);
+    VPID header_vpid;
+    header_vpid.volid = hfid.vfid.volid;
+    header_vpid.pageid = hfid.hpgid;
+    if (pgbuf_ordered_fix (tp, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher) == NO_ERROR)
+      {
+	state->stage = 1;
+	PAGE_PTR page = pgbuf_fix (tp, &data_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+	state->got_data_page = (page != NULL);
+	if (page != NULL)
+	  {
+	    pgbuf_unfix_and_init (tp, page);
+	  }
+	pgbuf_ordered_unfix (tp, &header_watcher);
+      }
+    (void) logtb_set_thread_wait_msecs (tp, old_wait_msecs);
+    state->stage = 2;
+  }
+
+  template<typename Predicate>
+  bool
+  wait_until (Predicate done)
+  {
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (30);
+    while (!done () && std::chrono::steady_clock::now () < deadline)
+      {
+	std::this_thread::sleep_for (std::chrono::milliseconds (5));
+      }
+    return done ();
+  }
+}
+
+TEST_F (OosVacuumHeapSeamServer, EagerIntentDoesNotWaitForAHeaderHeldByAPageAllocator)
+{
+  OID live_oid;
+  RECDES live_rec {};
+  insert_chunk_and_record ("chain of the eager intent under a held heap header", live_oid, live_rec);
+  test_oos_utils::auto_freed_recdes_ptr d1 (&live_rec, recdes_free_data_area);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  /* heap_oos_delete_unreferenced reads only the heap file and the row OID from the context. */
+  HEAP_OPERATION_CONTEXT context;
+  std::memset (&context, 0, sizeof (context));
+  context.hfid = hfid;
+  context.oid.volid = hfid.vfid.volid;
+  context.oid.pageid = hfid.hpgid;
+  context.oid.slotid = 1;
+
+  /* This thread holds a heap data page, as the callers of heap_oos_delete_unreferenced do. */
+  VPID data_vpid = VPID_INITIALIZER;
+  PGBUF_WATCHER last_watcher;
+  ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &data_vpid, &last_watcher, NULL), NO_ERROR);
+  pgbuf_ordered_unfix (thread_p, &last_watcher);
+  PAGE_PTR data_page = pgbuf_fix (thread_p, &data_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  ASSERT_NE (data_page, nullptr);
+
+  header_holder_state state;
+  auto *pool = thread_create_worker_pool<cubthread::stats_t::on> (1, 1, "oos-header-holder",
+	       thread_get_entry_manager (), true);
+  ASSERT_NE (pool, nullptr);
+  const HFID holder_hfid = hfid;
+  header_holder_state *holder_state = &state;
+  auto *task = new cubthread::entry_callable_task ([holder_hfid, data_vpid, holder_state] (cubthread::entry &e)
+  {
+    hold_header_then_fix_page (e, holder_hfid, data_vpid, holder_state);
+  });
+  thread_get_manager ()->push_task (pool, task);
+  /* Stage 2 here means the other thread failed to take the header: stop waiting, the cycle cannot be built. */
+  auto cycle_is_built = [&] { return state.stage.load () == 1 && pgbuf_has_any_waiters (data_page); };
+  (void) wait_until ([&] { return cycle_is_built () || state.stage.load () == 2; });
+  const bool cycle_built = cycle_is_built ();
+
+  int error = NO_ERROR;
+  int errid = NO_ERROR;
+  if (cycle_built)
+    {
+      /* Zero wait: if the eager path tried to latch the busy header, it would fail at once instead of hanging
+       * this binary in the latch cycle. */
+      const int old_wait_msecs = logtb_set_thread_wait_msecs (thread_p, LK_ZERO_WAIT);
+      er_clear ();
+      error = heap_oos_delete_unreferenced (thread_p, &context, &live_rec, NULL, "unit test header held");
+      errid = er_errid ();
+      (void) logtb_set_thread_wait_msecs (thread_p, old_wait_msecs);
+      er_clear ();
+    }
+  const int stage_after_call = state.stage.load ();
+
+  pgbuf_unfix_and_init (thread_p, data_page);
+  EXPECT_TRUE (wait_until ([&] { return state.stage.load () == 2; }));
+  thread_get_manager ()->destroy_worker_pool (pool);
+
+  ASSERT_TRUE (cycle_built) << "the other thread never held the heap header while it waited for the data page";
+  EXPECT_EQ (error, NO_ERROR) << "the eager path latched the heap header while it held a heap page";
+  EXPECT_EQ (errid, NO_ERROR);
+  EXPECT_EQ (stage_after_call, 1) << "the header was released before the call: no overlap was tested";
+  EXPECT_TRUE (state.got_data_page.load ());
+  EXPECT_TRUE (chunk_is_present (live_oid)) << "the reclaim waits for the commit";
+
+  /* The commit holds no heap page and finds the OOS file in the heap header, now free. */
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  EXPECT_FALSE (chunk_is_present (live_oid)) << "the commit must reclaim the chain";
 }
 
 int

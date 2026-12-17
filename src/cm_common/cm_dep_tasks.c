@@ -1235,15 +1235,12 @@ cm_ts_create_user (nvplist * req, nvplist * res, char *_dbmt_error)
   new_db_user_name = nv_get_val (req, "username");
   new_db_user_pass = nv_get_val (req, "userpass");
 
-  dbuser = db_add_user (new_db_user_name, &exists);
-  if ((dbuser == NULL) || exists)
-    {
-      goto error_return;
-    }
-
   if (uStringEqual (new_db_user_pass, "__NULL__"))
     new_db_user_pass = "";
-  if (db_set_password (dbuser, NULL, new_db_user_pass) < 0)
+
+  /* create the user with its password at once: enable_account_policy refuses db_add_user () */
+  dbuser = db_add_user_with_password (new_db_user_name, new_db_user_pass, &exists);
+  if ((dbuser == NULL) || exists)
     {
       goto error_return;
     }
@@ -2354,6 +2351,7 @@ _op_get_value_string (DB_VALUE * value)
     {
     case DB_TYPE_CHAR:
     case DB_TYPE_VARCHAR:
+    case DB_TYPE_CLOB:
       db_string_p_tmp = db_get_string (value);
       if (db_string_p_tmp != NULL)
 	{
@@ -2362,6 +2360,7 @@ _op_get_value_string (DB_VALUE * value)
       break;
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
+    case DB_TYPE_BLOB:
       size = ((db_get_string_length (value) + 3) / 4) + 4;
       db_string_p = (char *) malloc (size);
       if (db_string_p == NULL)
@@ -2550,6 +2549,14 @@ _op_get_set_value (DB_VALUE * val)
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
       snprintf (result, result_size, "%s%s%s", "X'", return_result, "'");
+      break;
+
+    case DB_TYPE_BFILE:
+      snprintf (result, result_size, "%s%s%s", "BFILE'", return_result, "'");
+      break;
+
+    case DB_TYPE_CFILE:
+      snprintf (result, result_size, "%s%s%s", "CFILE'", return_result, "'");
       break;
 
     case DB_TYPE_BLOB:
@@ -2826,7 +2833,8 @@ revoke_all_from_user (DB_OBJECT * user)
     {
       db_seq_get (col, GRANT_ENTRY_CLASS (i), &v);
       obj = db_get_object (&v);
-      if (obj->class_mop == NULL || (is_class_entry (col, i) && db_is_system_class (obj)))
+      /* a system object entry has no object, and CM does not manage its privileges */
+      if (obj == NULL || obj->class_mop == NULL || (is_class_entry (col, i) && db_is_system_class (obj)))
 	{
 	  continue;
 	}

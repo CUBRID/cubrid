@@ -8,11 +8,12 @@ page fix/unfix behavior, dirty-page flushing, page LSA handling, volume read/wri
 | File | Role |
 |------|------|
 | `page_buffer.c/h` | Buffer pool, page latches, LRU/victim selection, dirty tracking, flush daemon |
-| `file_io.c/h` | Raw volume/log/backup file I/O, page reserved area, page watermark/LSA helpers |
+| `file_io.c/h` | Raw volume/log file I/O, page reserved area, page watermark/LSA helpers |
+| `file_io_backup.c/h` | Backup and restore sessions (`SERVER_MODE` / `SA_MODE` only); backup level, zip and prompt types shared with clients stay in `file_io.h` |
 | `double_write_buffer.cpp/hpp` | Torn-write protection for data page flushes |
 | `tde.c/h` | Transparent data encryption helpers for pages/logs and TDE algorithm metadata |
 
-`page_buffer.c` and `double_write_buffer.cpp` are server/SA code. `file_io.c` and `tde.c` also appear in the client
+`page_buffer.c`, `double_write_buffer.cpp` and `file_io_backup.c` are server/SA code. `file_io.c` and `tde.c` also appear in the client
 source list in [cs/CMakeLists.txt](../../../cs/CMakeLists.txt).
 
 ## Page Fix Protocol
@@ -72,8 +73,11 @@ Rules:
   fixing.
 - `pgbuf_ordered_fix*()` can unfix and refix pages already held. Check `page_was_unfixed`, re-read contents, and
   revalidate decisions and peeked records. On failure, check each watcher's page pointer before using it.
-- `pgbuf_simple_fix()` is a special latchless read path for temporary-volume pages. It cannot run with writers or
-  mix with ordinary latch-based fixing. See its restrictions in [page_buffer.c](../page_buffer.c).
+- `pgbuf_simple_fix()` is a special latchless fix for temporary-volume pages, used when the pages of a temporary file
+  are released (file destroy, temp cache put, temp truncate; only file destroy also returns the sectors) to find and
+  drop its pages that are still in the buffer.
+  It only fixes a page that is already in the buffer and returns NULL otherwise; it never reads a page in. It cannot
+  run with writers or mix with ordinary latch-based fixing. See its restrictions in [page_buffer.c](../page_buffer.c).
 
 ## Dirty Pages, WAL, And Page LSA
 
@@ -87,8 +91,10 @@ Rules:
 
 ## Raw I/O Layer
 
-`file_io.c` owns physical files, volume labels, page reads/writes, backups, and low-level path handling. It is below the
+`file_io.c` owns physical files, volume labels, page reads/writes, and low-level path handling. It is below the
 buffer pool. Heap/B-tree/catalog code should not bypass `pgbuf_*` to edit permanent pages through `fileio_*` calls.
+`file_io_backup.c` runs backup and restore sessions on top of `file_io.c`; it also calls the buffer pool, the disk
+manager and the log page buffer.
 
 ## Double-Write Buffer
 

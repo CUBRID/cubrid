@@ -59,7 +59,7 @@
  */
 
 /* ============================================================================= */
-/* Authorization check macros: both checks let DBA through */
+/* Authorization check macros */
 /* ============================================================================= */
 
 #define CURRENT_USER_GROUPS_SUBQUERY \
@@ -69,6 +69,7 @@
 
 #define AUTH_CHECK_USER(user_names_expr) \
   "({'DBA'} SUBSETEQ (" CURRENT_USER_GROUPS_SUBQUERY ") " \
+  "OR {'CUB_SELECT_CATALOG'} SUBSETEQ (" CURRENT_USER_GROUPS_SUBQUERY ") " \
   "OR {" user_names_expr "} * (" CURRENT_USER_GROUPS_SUBQUERY ") SETNEQ {})"
 
 #define AUTH_CHECK_PRIVILEGE(owner_name_expr, object_of_expr, auth_type) \
@@ -79,6 +80,14 @@
       "WHERE {[au].[grantee].[name]} SUBSETEQ (" CURRENT_USER_GROUPS_SUBQUERY ") " \
       "AND [au].[auth_type] = '" auth_type "'" \
     ")" \
+  ")"
+
+#define AUTH_CHECK_SYSTEM_OBJECT_PRIVILEGE(object_type, auth_type) \
+  "EXISTS (" \
+    "SELECT 1 FROM [" CT_CLASSAUTH_NAME "] AS [au] " \
+    "WHERE [au].[object_type] = " object_type " " \
+    "AND [au].[auth_type] = '" auth_type "' " \
+    "AND {[au].[grantee].[name]} SUBSETEQ (" CURRENT_USER_GROUPS_SUBQUERY ")" \
   ")"
 
 #endif // _SCHEMA_SYSTEM_METADATA_QUERY_SPEC_HPP_

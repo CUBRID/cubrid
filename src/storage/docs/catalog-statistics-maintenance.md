@@ -32,7 +32,7 @@ the heap class-representation cache; see [system_catalog.c](../system_catalog.c)
 Important entry points:
 
 - `catalog_initialize()`, `catalog_finalize()`
-- `catalog_create()`, `catalog_destroy()`
+- `catalog_create()`
 - `catalog_add_representation()`, `catalog_get_representation()`, `catalog_drop_old_representations()`
 - `catalog_add_class_info()`, `catalog_get_class_info()`, `catalog_update_class_info()`
 - `catalog_insert()`, `catalog_update()`, `catalog_delete()`
@@ -59,7 +59,6 @@ Start at:
 - `catcls_find_and_set_cached_class_oid()`
 - `catcls_get_server_compat_info()`
 - `catcls_get_db_collation()`
-- `catcls_update_class_stats()`
 
 Catalog-class changes often cross into `src/object/` schema code. Verify both storage persistence and object-layer
 install/query specs when behavior changes.

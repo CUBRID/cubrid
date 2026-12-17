@@ -677,7 +677,7 @@ copy_session::eval_statement_defaults (THREAD_ENTRY *thread_p, HEAP_CACHE_ATTRIN
 
       if (!DB_IS_DEFAULT_DETERMINE_BY_ROW (type))
 	{
-	  int error = qexec_eval_statement_default (thread_p, attr, &m_sys_datetime, &defaults[d]);
+	  int error = qexec_eval_statement_default (thread_p, attr, &m_sys_datetime, m_sys_epochtime, &defaults[d]);
 
 	  /* a default value is kept in the attribute's domain; only an expression's is cast, as in INSERT */
 	  if (error == NO_ERROR && type != DB_DEFAULT_NONE)
