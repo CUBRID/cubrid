@@ -14467,8 +14467,20 @@ heap_attrinfo_dump (THREAD_ENTRY * thread_p, FILE * fp, HEAP_CACHE_ATTRINFO * at
   for (i = 0; i < attr_info->num_values; i++)
     {
       value = &attr_info->values[i];
-      fprintf (fp, "  Attrid = %d, state = %d, type = %s\n", value->attrid, value->state,
-	       pr_type_name (value->read_attrepr->type));
+      if (value->read_attrepr != NULL)
+	{
+	  fprintf (fp, "  Attrid = %d, state = %d, type = %s\n", value->attrid, value->state,
+		   pr_type_name (value->read_attrepr->type));
+	}
+      else
+	{
+	  /* the attribute was added after the record was stored, so the representation of the record does not have it;
+	   * its value is the default value of the last representation */
+	  assert (value->last_attrepr != NULL);
+	  fprintf (fp,
+		   "  Attrid = %d, state = %d, type = %s, not in the representation of the record (default value)\n",
+		   value->attrid, value->state, pr_type_name (value->last_attrepr->type));
+	}
       /*
        * Dump the value in memory format
        */
@@ -18617,6 +18629,16 @@ heap_midxkey_key_get (RECDES * recdes, DB_MIDXKEY * midxkey, int buf_size, OR_IN
 
   assert (index != NULL);
 
+  if (key_domain != NULL)
+    {
+      *key_domain = index->midxkey_domain.load ();
+      if (*key_domain != NULL)
+	{
+	  /* made before for this representation; build the key only */
+	  key_domain = NULL;
+	}
+    }
+
   num_atts = index->n_atts;
   atts = index->atts;
   if (func_res)
@@ -18759,6 +18781,9 @@ heap_midxkey_key_get (RECDES * recdes, DB_MIDXKEY * midxkey, int buf_size, OR_IN
       if (*key_domain)
 	{
 	  *key_domain = tp_domain_cache (*key_domain);
+
+	  /* threads that race here store the same cached domain */
+	  index->midxkey_domain.store (*key_domain);
 	}
       else
 	{
