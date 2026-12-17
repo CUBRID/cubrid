@@ -20222,6 +20222,8 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
   BITSET *terms;
   BITSET_ITERATOR bi;
   bool is_const_eq_term;
+  bool has_key_list, has_key_list_order;
+  PT_MISC_TYPE key_list_order;
 
   sort_list = NULL;		/* init */
   col = NULL;
@@ -20368,6 +20370,19 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
       assert (col_type != NULL || equi_nterms > 0);
     }
 
+  has_key_list = false;
+  for (j = bitset_iterate (&(plan->plan_un.scan.terms), &bi); j != -1; j = bitset_next_member (&bi))
+    {
+      if (QO_TERM_IS_FLAGED (QO_ENV_TERM (env, j), QO_TERM_MULTI_COLL_PRED)
+	  && QO_TERM_IS_FLAGED (QO_ENV_TERM (env, j), QO_TERM_RANGELIST))
+	{
+	  has_key_list = true;
+	  break;
+	}
+    }
+  has_key_list_order = false;
+  key_list_order = PT_ASC;
+
   for (i = equi_nterms; i < index_entryp->nsegs; i++)
     {
       if (index_entryp->ils_prefix_len > 0 && i >= index_entryp->ils_prefix_len)
@@ -20486,6 +20501,20 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
       if (pos_descr.pos_no <= 0 || col == NULL)
 	{			/* not found i-th key element */
 	  break;		/* give up */
+	}
+
+      /* the scan reads the key list in the value order of all its columns or its reverse */
+      if (has_key_list && BITSET_MEMBER (plan->plan_un.scan.multi_col_range_segs, seg_idx))
+	{
+	  if (!has_key_list_order)
+	    {
+	      key_list_order = asc_or_desc;
+	      has_key_list_order = true;
+	    }
+	  else if (asc_or_desc != key_list_order)
+	    {
+	      break;
+	    }
 	}
 
       /* set sort info */
