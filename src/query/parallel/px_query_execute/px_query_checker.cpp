@@ -397,6 +397,11 @@ namespace parallel_query_execute
       {
 	check_regu_var_list (xasl->outptr_list->valptrp);
       }
+    if (xasl->ordby_post_outptr_list)
+      {
+	/* CBRD-28839: the output items evaluated after the sort */
+	check_regu_var_list (xasl->ordby_post_outptr_list->valptrp);
+      }
     for (spec_list = xasl->spec_list; spec_list != nullptr; spec_list = spec_list->next)
       {
 	check_access_spec_type (spec_list);

@@ -106,6 +106,7 @@ namespace hist
       }
     total_rows_hdr_ = get_value<std::int64_t> (base + HV2_TOTAL_ROWS);
     null_freq_      = get_value<double> (base + HV2_NULL_FREQ);
+    nonmcv_ndv_raw_ = get_value<std::int64_t> (base + HV2_NONMCV_NDV_RAW);
     /* invalidation fallback: a blob whose declared total size disagrees with the actual buffer is an
      * old-format (HST1) or corrupt record. Reject it gracefully so callers fall back to default
      * estimates instead of aborting on an assert in a debug build. */

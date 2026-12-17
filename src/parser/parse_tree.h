@@ -4174,6 +4174,10 @@ struct parser_node
 					 * is not reached by CCI/JDBC prepared statements. */
     unsigned limit_guess_unpeeked:1;	/* CBRD-28454: the plan carries LIMIT_GUESS_UNPEEKED: one of the reasons
 					 * for hv_pred_plan_unpeeked is a LIMIT priced by its guess */
+    unsigned plan_deferred:1;	/* CBRD-28656: the prepare found no plan in the XASL cache and made none: a
+				 * histogram prices one of the statement's host variable predicates, so the
+				 * plan the prepare would make is the one the first execution replaces. The
+				 * first execution makes the plan under its values (db_make_deferred_plan) */
     unsigned has_sp_call:1;	/* the semantic check found a stored procedure call in this query, and the root of a
 				 * view cache or a statement also gets it from a view under it or from the
 				 * statement it is made from, which mq_mark_sp_call () and the stored procedure
@@ -4469,6 +4473,9 @@ struct parser_context
     unsigned is_skip_auto_parameterize:1;	/* set to 1 when skip auto parameterize, now only used for merge xasl generation */
     unsigned is_verifying_static_sql_text:1;	/* compile the edited text of a PL/CSQL static SQL without preparing it, so that
 						 * the verification leaves no XASL cache entry (see make_static_sql_text ()) */
+    unsigned may_defer_plan:1;	/* CBRD-28656: set while db_compile_statement () prepares a statement whose
+				 * execution goes through db_execute_and_keep_statement_local (): the
+				 * prepare may leave the plan to the first execution (plan_deferred) */
     unsigned is_generating_merge_xasl:1;	/* set while pt_to_merge_xasl () runs: the queries it plans, the USING source
 						 * included, execute under a system operation, so serially */
     unsigned translated_dml_target_view:1;	/* set by mq_translate () while it runs: it expanded a view as the

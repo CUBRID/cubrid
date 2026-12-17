@@ -344,6 +344,11 @@ namespace memoize
 	{
 	  collect (node->outptr_list->valptrp);
 	}
+      if (node->ordby_post_outptr_list != nullptr)
+	{
+	  /* CBRD-28839: the output items evaluated after the sort */
+	  collect (node->ordby_post_outptr_list->valptrp);
+	}
       if (node->type == BUILDVALUE_PROC)
 	{
 	  for (AGGREGATE_TYPE *agg = node->proc.buildvalue.agg_list; agg != nullptr; agg = agg->next)
