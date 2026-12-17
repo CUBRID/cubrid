@@ -30,7 +30,6 @@
 
 #include "system_parameter.h"
 #include "master_util.h"
-#include "util_func.h"
 
 /*
  * master_util_config_startup() - get port id and service name from parameters
