@@ -40,12 +40,14 @@ namespace
     std::size_t worker;
   };
 
-  tuned
-  tune (std::size_t core_count, std::size_t concurrency, std::size_t worker)
-  {
-    const std::size_t max_client_count = 4000;	/* CSS_MAX_CLIENT_COUNT */
+  /* the server passes CSS_MAX_CLIENT_COUNT; the rule takes the client count as an argument */
+  const std::size_t max_client_count = 4000;
 
-    cubthread::tune_request_parameters (core_count, max_client_count, concurrency, worker);
+  tuned
+  tune (std::size_t core_count, std::size_t concurrency, std::size_t worker,
+	std::size_t client_count = max_client_count)
+  {
+    cubthread::tune_request_parameters (core_count, client_count, concurrency, worker);
     return { concurrency, worker };
   }
 }
@@ -67,6 +69,8 @@ TEST_CASE ("a request concurrency below the core count is raised to the core cou
 
 TEST_CASE ("a request worker limit below the core count is raised to the core count", "[request_parameters]")
 {
+  /* the concurrency is at least the core count, so the rule that the worker limit is at least the concurrency */
+  /* also gives this result */
   tuned t = tune (8, 8, 4);
 
   REQUIRE (t.concurrency == 8);
@@ -92,8 +96,12 @@ TEST_CASE ("every core gets at least one slot after the values are tuned", "[req
 	{
 	  tuned t = tune (cores, value, value);
 
-	  /* the pool gives each core concurrency / cores, and the remainder to the first cores */
-	  REQUIRE (t.concurrency / cores >= 1);
+	  /* the pool gives each core concurrency / cores slots, and one more to the first concurrency % cores cores */
+	  for (std::size_t core = 0; core < cores; core++)
+	    {
+	      std::size_t share = t.concurrency / cores + (core < t.concurrency % cores ? 1 : 0);
+	      REQUIRE (share >= 1);
+	    }
 	  REQUIRE (t.worker >= t.concurrency);
 	}
     }
@@ -123,6 +131,10 @@ TEST_CASE ("values above the client count are capped at the client count", "[req
 {
   tuned t = tune (8, 10000, 10000);
 
-  REQUIRE (t.concurrency == 4000);
-  REQUIRE (t.worker == 4000);
+  REQUIRE (t.concurrency == max_client_count);
+  REQUIRE (t.worker == max_client_count);
+
+  t = tune (8, 200, 300, 100);
+  REQUIRE (t.concurrency == 100);
+  REQUIRE (t.worker == 100);
 }

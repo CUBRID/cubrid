@@ -1054,15 +1054,19 @@ namespace cubthread
 	tune_request_parameters (system_core_count (), CSS_MAX_CLIENT_COUNT, max_request_concurrency,
 				 max_request_worker);
 
-	// propagate
-	css_set_max_concurrency_and_workers (max_request_concurrency, max_request_worker);
-
-	// set
+	// set: also when the tuned values are the applied ones, so that the parameters show them again
 	prm_set_integer_value (PRM_ID_MAX_REQUEST_CONCURRENCY, max_request_concurrency);
 	prm_set_integer_value (PRM_ID_MAX_REQUEST_WORKER, max_request_worker);
 
-	m_max_request_concurrency = max_request_concurrency;
-	m_max_request_worker = max_request_worker;
+	// propagate only a change: adjusting the pool resets its stall and queue expansion state
+	if (max_request_concurrency != m_max_request_concurrency ||
+	    max_request_worker != m_max_request_worker)
+	  {
+	    css_set_max_concurrency_and_workers (max_request_concurrency, max_request_worker);
+
+	    m_max_request_concurrency = max_request_concurrency;
+	    m_max_request_worker = max_request_worker;
+	  }
       }
   }
 
