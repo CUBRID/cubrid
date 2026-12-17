@@ -24,60 +24,59 @@
 
 #include "config.h"
 
-#include <stdio.h>
-#include <assert.h>
-#include <search.h>
-
 #include "xasl_generation.h"
 
+#include <assert.h>
+#include <search.h>
+#include <stdio.h>
+
 #include "authenticate.h"
-#include "misc_string.h"
+#include "compile_context.h"
+#include "db.h"
+#include "db_json.hpp"
+#include "dbtype.h"
+#include "dbtype_def.h"
+#include "domain_rules.h"
+#include "environment_variable.h"
 #include "error_manager.h"
+#include "execute_schema.h"
+#include "execute_statement.h"
+#include "histogram_cl.hpp"
+#include "intl_support.h"
+#include "jsp_cl.h"
+#include "locator_cl.h"
+#include "misc_string.h"
+#include "object_primitive.h"
+#include "object_print.h"
+#include "object_representation.h"
+#include "optimizer.h"
 #include "parser.h"
+#include "parser_message.h"
+#include "parser_support.h"
+#include "pl_signature.hpp"
+#include "porting.h"
+#include "px_query_checker.hpp"
+#include "px_scan_checker.hpp"
+#include "query_dump.h"
+#include "query_graph.h"
+#include "query_planner.h"
+#include "schema_manager.h"
+#include "schema_system_catalog_constants.h"
+#include "semantic_check.h"
+#include "set_object.h"
+#include "sp_catalog.hpp"
+#include "subquery_cache.h"
+#include "system_parameter.h"
+#include "view_transform.h"
+#include "virtual_object.h"
 #include "xasl_aggregate.hpp"
 #include "xasl_analytic.hpp"
 #include "xasl_predicate.hpp"
 #include "xasl_regu_alloc.hpp"
-#include "domain_rules.h"
-#include "db.h"
-#include "environment_variable.h"
-#include "parser.h"
-#include "schema_manager.h"
-#include "view_transform.h"
-#include "locator_cl.h"
-#include "optimizer.h"
-#include "histogram_cl.hpp"
-#include "parser_message.h"
-#include "virtual_object.h"
-#include "set_object.h"
-#include "object_primitive.h"
-#include "object_print.h"
-#include "object_representation.h"
-#include "intl_support.h"
-#include "system_parameter.h"
-#include "execute_schema.h"
-#include "porting.h"
-#include "execute_statement.h"
-#include "query_graph.h"
-#include "schema_system_catalog_constants.h"
-#include "query_planner.h"
-#include "semantic_check.h"
-#include "query_dump.h"
-#include "parser_support.h"
-#include "compile_context.h"
-#include "db_json.hpp"
-#include "jsp_cl.h"
-#include "subquery_cache.h"
-#include "dbtype_def.h"
-#include "pl_signature.hpp"
-#include "sp_catalog.hpp"
-#include "px_scan_checker.hpp"
-#include "px_query_checker.hpp"
+
 #if defined(WINDOWS)
 #include "wintcp.h"
 #endif /* WINDOWS */
-
-#include "dbtype.h"
 
 extern void qo_plan_lite_print (QO_PLAN * plan, FILE * f, int howfar);
 
@@ -3638,7 +3637,7 @@ pt_split_hash_attrs (PARSER_CONTEXT * parser, TABLE_INFO * table_info, PT_NODE *
 	      node->next = NULL;
 
 	      arg1 = node->info.expr.arg1;
-	      arg2 = node->info.expr.arg2;
+	      arg2 = pt_eq_right_part (node);
 	      assert (arg1 != NULL && arg2 != NULL);
 
 	      UINTPTR spec_id[2], spec_id2[2];
@@ -5343,7 +5342,7 @@ pt_find_attribute_with_func_index_expr (PARSER_CONTEXT * parser, const PT_NODE *
 		    }
 
 		  attr_str = parser_print_function_index_expr (parser, attr);
-		  if (name_str != NULL && attr_str != NULL && intl_identifier_casecmp (name_str, attr_str) == 0)
+		  if (name_str != NULL && attr_str != NULL && pt_str_compare_print (name_str, attr_str) == 0)
 		    {
 		      return i;
 		    }
@@ -6402,7 +6401,7 @@ pt_to_pos_descr (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * pos_p, PT
 		}
 	      else if (node->node_type == PT_EXPR || node->node_type == PT_DOT_)
 		{
-		  if (pt_str_compare (node_str, parser_print_tree (parser, temp), CASE_INSENSITIVE) == 0)
+		  if (pt_str_compare_print (node_str, parser_print_tree (parser, temp)) == 0)
 		    {
 		      pos_p->pos_no = i;
 		    }
@@ -6661,7 +6660,7 @@ pt_to_sort_list (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * col_lis
       /* GROUP BY ? or ORDER BY ? are not allowed */
       dom_type = TP_DOMAIN_TYPE (node->info.sort_spec.pos_descr.dom);
 
-      if (is_analytic_window && (dom_type == DB_TYPE_BLOB || dom_type == DB_TYPE_CLOB || dom_type == DB_TYPE_VARIABLE))
+      if (is_analytic_window && (TP_IS_LOB_FAMILY_TYPE (dom_type) || dom_type == DB_TYPE_VARIABLE))
 	{
 	  /* analytic sort spec expressions have been moved to select list; check for host variable there */
 	  for (col = col_list, k = 1; col; col = col->next, k++)
@@ -6687,7 +6686,7 @@ pt_to_sort_list (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * col_lis
 
 	  /* we allow variable domain but no host var */
 	}
-      else if (dom_type == DB_TYPE_BLOB || dom_type == DB_TYPE_CLOB
+      else if (TP_IS_LOB_FAMILY_TYPE (dom_type)
 	       || (node->info.sort_spec.expr->node_type == PT_HOST_VAR && dom_type == DB_TYPE_VARIABLE))
 	{
 	  if (sort_mode == SORT_LIST_ORDERBY)
@@ -7942,72 +7941,19 @@ pt_set_operand_conversion (REGU_VARIABLE * operand, const TP_DOMAIN * target, un
 }
 
 /*
- * pt_hash_key_domain () - CBRD-27583: the domain a hash list scan hashes a build and a probe key's values in,
- *   so that the values the scan's predicate finds equal hash alike and none that it compares fails to hash
- *   return: false where no domain is (another type pair, a domain the execution fixes): the scan reads the list
- *   common(out): NULL to hash the values as they are - one type, strings of one collation (their hash is the
- *		  collation's, trailing spaces ignored), fixed NUMERICs of one scale; else the domain both convert to
- *
- * Two numbers, or NUMERICs of two scales, hash in the pair's common domain (domain_resolve_hash_key, the
- * comparison's type). A NUMERIC pair with a floating side hashes in DOUBLE, an exact NUMERIC hash costing too much
- * per key: a floating NUMERIC hashes a value normalized and a fixed one its scaled digits, and a floating key can
- * hold fixed values (a CONNECT BY PRIOR column). Equal values hash alike only up to 15 digits: past 2^53 a value
- * written in two scales can round to two DOUBLEs and the scan misses the pair (CBRD-27798). Two fixed NUMERICs
- * whose common domain is floating have none.
- */
-static bool
-pt_hash_key_domain (const REGU_VARIABLE * build, const REGU_VARIABLE * probe, const TP_DOMAIN ** common)
-{
-  *common = NULL;
-  if (!pt_regu_domain_is_fixed (build) || !pt_regu_domain_is_fixed (probe))
-    {
-      return false;
-    }
-  const TP_DOMAIN *domain[2] = { build->domain, probe->domain };
-  const DB_TYPE type[2] = { TP_DOMAIN_TYPE (domain[0]), TP_DOMAIN_TYPE (domain[1]) };
-  if (TP_IS_CHAR_TYPE (type[0]) && TP_IS_CHAR_TYPE (type[1]))
-    {
-      return domain[0]->collation_id == domain[1]->collation_id;
-    }
-  if (type[0] == type[1] && type[0] != DB_TYPE_NUMERIC)
-    {
-      /* an ENUM hashes its index: two ENUM types' equal strings would not */
-      return type[0] != DB_TYPE_NULL && type[0] != DB_TYPE_VOBJ
-	&& (type[0] != DB_TYPE_ENUMERATION || tp_domain_match (domain[0], domain[1], TP_EXACT_MATCH));
-    }
-  if (!TP_IS_NUMERIC_TYPE (type[0]) || !TP_IS_NUMERIC_TYPE (type[1]))
-    {
-      return false;
-    }
-  const bool floating = domain[0]->precision == DB_DEFAULT_NUMERIC_PRECISION
-    || domain[1]->precision == DB_DEFAULT_NUMERIC_PRECISION;
-  if (type[0] == type[1] && domain[0]->scale == domain[1]->scale && !floating)
-    {
-      return true;
-    }
-  if (domain_resolve_hash_key (domain[0], domain[1], common) != NO_ERROR)
-    {
-      er_clear ();
-      return false;
-    }
-  if (TP_DOMAIN_TYPE (*common) == DB_TYPE_NUMERIC && (floating || (*common)->precision == DB_DEFAULT_NUMERIC_PRECISION))
-    {
-      if (!floating)
-	{
-	  /* two fixed NUMERICs beyond 38 digits together: a DOUBLE rounds a value twice (the coefficient, then
-	   * 10^scale), so equal values of the two scales could hash apart */
-	  *common = NULL;
-	  return false;
-	}
-      *common = tp_domain_resolve_default (DB_TYPE_DOUBLE);
-    }
-  return true;
-}
-
-/*
- * pt_decide_hash_list_keys () - CBRD-27583: each key pair of a hash list scan converted into the domain it
- *   hashes in (pt_hash_key_domain), on the key regus' fetch; a pair without one turns the scan's hash off
+ * pt_decide_hash_list_keys () - CBRD-27583: each key pair of a hash list scan converted into the domain it hashes in
+ *   (domain_hashable_resolve ()), on the key regus' fetch
+ *   return: none
  *   spec(in/out): a list scan spec
+ *
+ * Behavior:
+ *   - The domain makes the values the scan's predicate finds equal hash alike, and none that it compares fails to hash.
+ *   - The scan's hash goes off for:
+ *       + a key whose domain the execution fixes
+ *       + a pair of no domain in which its values hash alike
+ *       + a key that converts already, into a domain other than the pair's common domain
+ *   - A pair of two hash types (domain_hash_type ()) hashes in the pair's common domain, the comparison's type: an
+ *     exact and a floating number, or a SET and a MULTISET. Type checking casts any other pair to one domain.
  */
 static void
 pt_decide_hash_list_keys (ACCESS_SPEC_TYPE * spec)
@@ -8016,28 +7962,70 @@ pt_decide_hash_list_keys (ACCESS_SPEC_TYPE * spec)
     {
       return;
     }
+
   REGU_VARIABLE_LIST build, probe;
   const TP_DOMAIN *common;
+
   /* every pair decides before any converts: a scan whose hash goes off keeps its keys as generated */
   for (build = spec->s.list_node.list_regu_list_build, probe = spec->s.list_node.list_regu_list_probe;
        build != NULL && probe != NULL; build = build->next, probe = probe->next)
     {
-      if (!pt_hash_key_domain (&build->value, &probe->value, &common)
-	  || (common != NULL && (build->value.original_domain != NULL || build->value.vfetch_to != NULL
-				 || probe->value.original_domain != NULL || probe->value.vfetch_to != NULL)))
+      const REGU_VARIABLE *const key[2] = { &build->value, &probe->value };
+
+      /* a domain the execution fixes */
+      if (!pt_regu_domain_is_fixed (key[0]) || !pt_regu_domain_is_fixed (key[1]))
 	{
 	  spec->s.list_node.hash_list_scan_yn = 0;
 	  return;
 	}
+
+      /* a pair of no domain in which its values hash alike (an OBJECT's values are OIDs on the server) */
+      if (!domain_hashable_resolve (domain_key_value_domain (key[0]->domain),
+				    domain_key_value_domain (key[1]->domain), &common))
+	{
+	  spec->s.list_node.hash_list_scan_yn = 0;
+	  return;
+	}
+
+      if (common == NULL)
+	{
+	  /* hashed as they are */
+	  continue;
+	}
+
+      /* a conversion onto a key that converts already; a key of the common domain does not convert */
+      for (int side = 0; side < 2; side++)
+	{
+	  if (key[side]->domain != common && (key[side]->original_domain != NULL || key[side]->vfetch_to != NULL))
+	    {
+	      spec->s.list_node.hash_list_scan_yn = 0;
+	      return;
+	    }
+	}
     }
+
   for (build = spec->s.list_node.list_regu_list_build, probe = spec->s.list_node.list_regu_list_probe;
        build != NULL && probe != NULL; build = build->next, probe = probe->next)
     {
-      (void) pt_hash_key_domain (&build->value, &probe->value, &common);
       REGU_VARIABLE *const key[2] = { &build->value, &probe->value };
+
+      if (!domain_hashable_resolve (domain_key_value_domain (key[0]->domain),
+				    domain_key_value_domain (key[1]->domain), &common))
+	{
+	  /* the first loop resolved this pair, so only the common domain's allocation fails here; the keys converted
+	   * before serve only the hash, which goes off */
+	  spec->s.list_node.hash_list_scan_yn = 0;
+	  return;
+	}
+
+      if (common == NULL)
+	{
+	  continue;
+	}
+
       for (int side = 0; side < 2; side++)
 	{
-	  if (common != NULL && key[side]->domain != common)
+	  if (key[side]->domain != common)
 	    {
 	      pt_set_operand_conversion (key[side], common, DOMAIN_CONVERT_IMPLICIT);
 	    }
@@ -8084,6 +8072,54 @@ pt_decide_operand_coercion (ARITH_TYPE * arith)
 				     selection | REGU_CONV_NULL_ON_FUNCTION_ERRORS);
 	}
     }
+}
+
+/*
+ * pt_widen_limit_sum () - make the offset + count of a LIMIT rewrite add in BIGINT when both operands are SMALLINT or
+ *			   INTEGER, so that the sum does not overflow in the type of its operands
+ *   return:
+ *   regu(in/out): the sum, flagged REGU_VARIABLE_LIMIT_SUM
+ *
+ * Note: A sum beyond BIGINT gives the BIGINT maximum or minimum in fetch_limit_sum_ovf (). Other operand types keep
+ *	 their sum.
+ */
+static void
+pt_widen_limit_sum (REGU_VARIABLE * regu)
+{
+  ARITH_TYPE *arith = regu->value.arithptr;
+  REGU_VARIABLE *operand[2] = { arith->leftptr, arith->rightptr };
+  TP_DOMAIN *bigint_domain = tp_domain_resolve_default (DB_TYPE_BIGINT);
+  int i;
+
+  if (arith->domain == NULL
+      || (TP_DOMAIN_TYPE (arith->domain) != DB_TYPE_INTEGER && TP_DOMAIN_TYPE (arith->domain) != DB_TYPE_SHORT))
+    {
+      return;
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      if (!pt_regu_domain_is_fixed (operand[i]) || operand[i]->vfetch_to != NULL
+	  || (TP_DOMAIN_TYPE (operand[i]->domain) != DB_TYPE_INTEGER
+	      && TP_DOMAIN_TYPE (operand[i]->domain) != DB_TYPE_SHORT))
+	{
+	  return;
+	}
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      pt_set_operand_conversion (operand[i], bigint_domain, DOMAIN_CONVERT_IMPLICIT);
+      if (operand[i]->vfetch_to == NULL)
+	{
+	  /* out of memory, the error is set */
+	  return;
+	}
+    }
+
+  arith->domain = bigint_domain;
+  regu->domain = bigint_domain;
+  regu_dbval_type_init (arith->value, DB_TYPE_BIGINT);
 }
 
 /*
@@ -10718,11 +10754,11 @@ pt_set_numbering_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	  node->etc = *info->ordbynum_valp;
 	}
     }
-  else if (node->node_type != PT_FUNCTION && node->node_type != PT_SORT_SPEC)
+  else if (node->node_type != PT_FUNCTION && node->node_type != PT_SORT_SPEC && !PT_IS_SP (node))
     {
-      /* don't walk under a node that is not an expression, function or sort spec (analytic window's ORDER BY ROWNUM
-       * and PARTITION BY ROWNUM), but do walk the nodes after it: a stop here skipped the next arguments of a function
-       * and the next items of a list too */
+      /* don't walk under a node that is not an expression, function, sort spec (analytic window's ORDER BY ROWNUM
+       * and PARTITION BY ROWNUM) or stored routine call (CBRD-25824: its arguments, as in sp (ROWNUM)), but do walk
+       * the nodes after it: a stop here skipped the next arguments of a function and the next items of a list too */
       *continue_walk = PT_LIST_WALK;
     }
 
@@ -10942,8 +10978,8 @@ pt_make_prim_data_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM e)
     case PT_TYPE_DATETIMETZ:
     case PT_TYPE_DATETIMELTZ:
     case PT_TYPE_MONETARY:
-    case PT_TYPE_BLOB:
-    case PT_TYPE_CLOB:
+    case PT_TYPE_BFILE:
+    case PT_TYPE_CFILE:
     case PT_TYPE_JSON:
       dt->data_type = NULL;
       break;
@@ -10969,6 +11005,17 @@ pt_make_prim_data_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM e)
     case PT_TYPE_NUMERIC:
       dt->info.data_type.precision = DB_MAX_NUMERIC_PRECISION;
       dt->info.data_type.dec_precision = DB_DEFAULT_NUMERIC_SCALE;
+      break;
+
+    case PT_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      dt->info.data_type.precision = DB_MAX_VARCHAR_PRECISION;
+      break;
+
+    case PT_TYPE_BLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      dt->info.data_type.precision = DB_MAX_VARBIT_PRECISION;
+      dt->info.data_type.units = INTL_CODESET_RAW_BITS;
       break;
 
     default:
@@ -11151,7 +11198,7 @@ pt_add_func_index_result_attr (PARSER_CONTEXT * parser, PT_NODE * spec, SM_CLASS
   for (attr = table_info->attribute_list; attr != NULL; attr = attr->next)
     {
       if (attr->node_type == PT_NAME && PT_NAME_INFO_IS_FLAGED (attr, PT_NAME_INFO_FUNC_INDEX_RESULT)
-	  && !intl_identifier_casecmp (attr->info.name.original, expr_str))
+	  && pt_str_compare_print (attr->info.name.original, expr_str) == 0)
 	{
 	  return attr;
 	}
@@ -11420,7 +11467,7 @@ pt_get_func_index_result_attr (PARSER_CONTEXT * parser, PT_NODE * node)
 
   for (e = parser->symbols->func_idx_cover_list; e != NULL; e = e->next)
     {
-      if (e->spec_id == spec_id && !intl_identifier_casecmp (expr_str, e->expr_str))
+      if (e->spec_id == spec_id && pt_str_compare_print (expr_str, e->expr_str) == 0)
 	{
 	  return e->result_attr;
 	}
@@ -11594,8 +11641,8 @@ pt_remove_func_index_attrs (PARSER_CONTEXT * parser, QO_PLAN * plan, PT_FI_REMOV
 /*
  * pt_check_current_value_by_oid () - Checks that the argument of serial_current_value_by_oid is
  *	  a _db_serial alias, so that the server reads only the rows of _db_serial
- *	  The function is internal: only the db_serial and information_schema.tables view specs call it, with
- *	  a _db_serial alias. Taking any other OID would need a check of the OID before the server fixes its page.
+ *	  The function is internal: only the db_serial and information_schema.tables view specs and unloaddb call it,
+ *	  with a _db_serial alias. Taking any other OID would need a check of the OID before the server fixes its page.
  *	  It is checked here, after the rewrites, since a rewrite can replace the alias: s = (SELECT o FROM t)
  *	  makes the argument the subquery's column.
  *   return: true if the argument is a _db_serial alias; otherwise, false with an error set
@@ -11862,6 +11909,26 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  return regu;
 		}
 
+	      if (pt_is_internal_lob_file_source_expr (node) || pt_is_internal_lob_direct_source_expr (node))
+		{
+		  /* FROM_FILE and direct LOBFILE sources read client-side storage and may yield a transient internal
+		   * LOB envelope; evaluate them here so the server gets a marker value, not a materializing operator.
+		   * Generic constant folding is avoided so PT_VALUE collation/domain checks never see the marker. */
+		  regu_alloc (val);
+		  if (val == NULL)
+		    {
+		      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		      break;
+		    }
+
+		  pt_evaluate_tree (parser, node, val, 1);
+		  if (!pt_has_error (parser))
+		    {
+		      regu = pt_make_regu_constant (parser, val, pt_node_to_db_type (node), node);
+		    }
+		  break;
+		}
+
 	      if (PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op))
 		{
 		  if (parser->symbols && parser->symbols->query_node)
@@ -11924,7 +11991,8 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  || node->info.expr.op == PT_STRCMP || node->info.expr.op == PT_REPEAT
 		  || node->info.expr.op == PT_WEEKF || node->info.expr.op == PT_MAKEDATE
 		  || node->info.expr.op == PT_ADDTIME || node->info.expr.op == PT_DEFINE_VARIABLE
-		  || node->info.expr.op == PT_CHR || node->info.expr.op == PT_CLOB_TO_CHAR
+		  || node->info.expr.op == PT_CHR || node->info.expr.op == PT_CFILE_TO_CHAR
+		  || node->info.expr.op == PT_CLOB_TO_CHAR
 		  || node->info.expr.op == PT_INDEX_PREFIX || node->info.expr.op == PT_FROM_TZ)
 		{
 		  r1 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
@@ -12259,15 +12327,19 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		      goto end_expr_op_switch;
 		    }
 		}
-	      else if (node->info.expr.op == PT_BIT_TO_BLOB || node->info.expr.op == PT_CHAR_TO_BLOB
-		       || node->info.expr.op == PT_BLOB_LENGTH || node->info.expr.op == PT_CHAR_TO_CLOB
-		       || node->info.expr.op == PT_CLOB_LENGTH)
+	      else if (node->info.expr.op == PT_BIT_TO_BFILE || node->info.expr.op == PT_CHAR_TO_BFILE
+		       || node->info.expr.op == PT_BFILE_LENGTH || node->info.expr.op == PT_CHAR_TO_CFILE
+		       || node->info.expr.op == PT_CFILE_LENGTH || node->info.expr.op == PT_BIT_TO_BLOB
+		       || node->info.expr.op == PT_CHAR_TO_BLOB || node->info.expr.op == PT_BLOB_LENGTH
+		       || node->info.expr.op == PT_CHAR_TO_CLOB || node->info.expr.op == PT_CLOB_LENGTH
+		       || node->info.expr.op == PT_BFILE_TO_BLOB || node->info.expr.op == PT_BLOB_TO_BFILE
+		       || node->info.expr.op == PT_CFILE_TO_CLOB || node->info.expr.op == PT_CLOB_TO_CFILE)
 		{
 		  r1 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
 		  r2 = NULL;
 		  r3 = NULL;
 		}
-	      else if (node->info.expr.op == PT_BLOB_TO_BIT)
+	      else if (node->info.expr.op == PT_BFILE_TO_BIT || node->info.expr.op == PT_BLOB_TO_BIT)
 		{
 		  r1 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
 		  if (node->info.expr.arg2 == NULL)
@@ -13515,6 +13587,55 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  regu = pt_make_regu_arith (NULL, NULL, NULL, T_SYS_GUID, domain);
 		  break;
 
+		case PT_BIT_TO_BFILE:
+		case PT_CHAR_TO_BFILE:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_BFILE);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_BIT_TO_BFILE, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_BFILE_TO_BIT:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_VARBIT);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+
+		  regu = pt_make_regu_arith (r1, r2, NULL, T_BFILE_TO_BIT, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_CHAR_TO_CFILE:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_CFILE);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_CHAR_TO_CFILE, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_CFILE_TO_CHAR:
+		  if (node->data_type == NULL)
+		    {
+		      data_type = pt_make_prim_data_type (parser, PT_TYPE_VARCHAR);
+		    }
+		  else
+		    {
+		      data_type = node->data_type;
+		    }
+
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+
+		  regu = pt_make_regu_arith (r1, r2, NULL, T_CFILE_TO_CHAR, domain);
+		  break;
+
+		case PT_BFILE_LENGTH:
+		case PT_CFILE_LENGTH:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_BIGINT);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_LOBFILE_LENGTH, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
 		case PT_UUID:
 		  if (node->info.expr.arg1 == NULL)
 		    {
@@ -13565,6 +13686,34 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  domain = pt_xasl_data_type_to_domain (parser, data_type);
 
 		  regu = pt_make_regu_arith (r1, r2, NULL, T_CLOB_TO_CHAR, domain);
+		  break;
+
+		case PT_BFILE_TO_BLOB:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_BLOB);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_BFILE_TO_BLOB, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_BLOB_TO_BFILE:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_BFILE);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_BLOB_TO_BFILE, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_CFILE_TO_CLOB:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_CLOB);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_CFILE_TO_CLOB, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_CLOB_TO_CFILE:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_CFILE);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_CLOB_TO_CFILE, domain);
+		  parser_free_tree (parser, data_type);
 		  break;
 
 		case PT_BLOB_LENGTH:
@@ -13749,6 +13898,10 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		{
 		  /* CBRD-27583: the operands were made for this node alone */
 		  pt_decide_operand_coercion (regu->value.arithptr);
+		  if (REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_LIMIT_SUM))
+		    {
+		      pt_widen_limit_sum (regu);
+		    }
 		}
 	      if (regu != NULL && regu->type == TYPE_INARITH && regu->value.arithptr->fails == NO_ERROR)
 		{
@@ -14710,7 +14863,6 @@ pt_to_single_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bo
 		  int *multi_col_pos)
 {
   PT_NODE *lhs, *rhs, *tmp, *midx_key;
-  PT_OP_TYPE op_type;
   REGU_VARIABLE *regu_var;
   int i, pos;
 
@@ -14725,21 +14877,10 @@ pt_to_single_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bo
       /* If nterms > 1, then it should be multi-column index and all term_exprs[0 .. nterms - 1] are equality
        * expression. (Even though nterms == 1, it can be multi-column index.) */
 
-      /* op type, LHS side and RHS side of this term expression */
-      op_type = term_exprs[i]->info.expr.op;
+      /* LHS side and RHS side of this term expression; incidentally we may have a term with only one range left out
+       * by pt_to_index_info(), which semantically is the same as PT_EQ */
       lhs = term_exprs[i]->info.expr.arg1;
-      rhs = term_exprs[i]->info.expr.arg2;
-
-      /* incidentally we may have a term with only one range left out by pt_to_index_info(), which semantically is the
-       * same as PT_EQ */
-      if (op_type == PT_RANGE)
-	{
-	  assert (PT_IS_EXPR_NODE_WITH_OPERATOR (rhs, PT_BETWEEN_EQ_NA));
-	  assert (rhs->or_next == NULL);
-
-	  /* has only one range */
-	  rhs = rhs->info.expr.arg1;
-	}
+      rhs = pt_eq_right_part (term_exprs[i]);
 
       regu_var = pt_to_regu_variable (parser, rhs, UNBOX_AS_VALUE);
       if (regu_var == NULL)
@@ -15090,27 +15231,6 @@ pt_to_list_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bool
     case PT_VALUE:
       p = (rhs->node_type == PT_NAME) ? pt_find_value_of_label (rhs->info.name.original) : &rhs->info.value.db_value;
 
-      if (p == NULL)
-	{
-	  goto error;
-	}
-
-      switch (DB_VALUE_TYPE (p))
-	{
-	case DB_TYPE_SET:
-	case DB_TYPE_MULTISET:
-	case DB_TYPE_SEQUENCE:
-	  break;
-	default:
-	  goto error;
-	}
-
-      db_collectionp = db_get_collection (p);
-      n_elem = db_col_size (db_collectionp);
-      break;
-
-    case PT_HOST_VAR:
-      p = pt_value_to_db (parser, rhs);
       if (p == NULL)
 	{
 	  goto error;
@@ -17269,32 +17389,63 @@ pt_list_element_domain (const TP_DOMAIN * set)
 }
 
 /*
- * pt_comparison_keeps_key () - CBRD-27583: whether a list's elements compare with a partition key as values of
- *   the key's type - the comparison the type rule module decides for the two domains converts the element alone, into
- *   the key's type. Pruning converts the elements into the key's domain; where the comparison converts the key (a
- *   BIGINT key against a DOUBLE element compares in DOUBLE, and two keys can equal one element), the converted element
- *   would leave out a partition whose key the comparison finds equal
+ * pt_comparison_keeps_key () - CBRD-27583: whether a term's value, or a list's element, compares with a partition key
+ *   as a value of the key's type
+ *   return: true when the comparison the type rule module decides for the two domains converts:
+ *	     - the key not at all, or into a type that keeps any two keys apart
+ *	     - the element not at all, or into the key's type
+ *	     false also for a domain that leaves its values' type or collation to the data (domain_decide_comparison ())
+ *   key(in): the partition key's domain
+ *   element(in): the domain of the term's value or of the list's elements
+ *
+ * Reason:
+ *   - Pruning converts the element into the key's domain. Where the comparison converts the key and loses digits, the
+ *     converted element would leave out a partition whose key the comparison finds equal.
+ *   - For example, a BIGINT key against a DOUBLE element compares in DOUBLE, and two keys can equal one element.
  */
 static bool
 pt_comparison_keeps_key (const TP_DOMAIN * key, const TP_DOMAIN * element)
 {
   const TP_DOMAIN *const domain[2] = { key, element };
+  const DB_TYPE key_type = TP_DOMAIN_TYPE (key);
   DOMAIN_COMPARE decided;
   bool by_type;
+  bool is_lossless_conversion = false;
 
   if (domain_decide_comparison (domain, &decided, &by_type) != NO_ERROR || !by_type)
     {
       return false;
     }
-  return decided.conv[0] == NULL && (decided.conv[1] == NULL
-				     || TP_DOMAIN_TYPE (decided.target[1]) == TP_DOMAIN_TYPE (key));
+
+  if (decided.conv[0] == NULL)
+    {
+      /* the key compares as it is */
+      is_lossless_conversion = true;
+    }
+  else
+    {
+      /* a type keeps two keys apart if it holds every key */
+      is_lossless_conversion = domain_key_converts_losslessly (key_type, decided.target[0]);
+    }
+
+  return is_lossless_conversion && (decided.conv[1] == NULL || TP_DOMAIN_TYPE (decided.target[1]) == key_type);
 }
 
 /*
- * pt_set_prune_domains () - CBRD-27583: the domain into which a partitioned class's pruning converts a term's
- *   value to hash it or to evaluate a partition expression on it - the other side's - decided here, not at the scan
- *   (partition_prune_hash, partition_prune_for_function); an IN list prunes only when its
- *   elements have one domain, its NULLs aside, that compares with the key in the key's type (pt_comparison_keeps_key)
+ * pt_set_prune_domains () - CBRD-27583: on each term of the predicate that prunes, set the domain into which a
+ *   partitioned class's pruning converts the term's value to hash it or to evaluate a partition expression on it
+ *   return: none
+ *   pred(in/out): a predicate of a partitioned class's scan
+ *
+ * Behavior:
+ *   - The domain is the one of the term's other side, decided here, not at the scan (partition_prune_hash (),
+ *     partition_prune_for_function ()).
+ *   - A term prunes only when:
+ *       + the value's domain and the other side's have a type, neither VARIABLE nor NULL
+ *         (pt_domain_takes_pruning_conversion ())
+ *       + its value, or each element of an IN list, compares with the key in the key's type
+ *         (pt_comparison_keeps_key ())
+ *       + for an IN list, the list's elements have one domain, their NULLs aside (pt_list_element_domain ())
  */
 static void
 pt_set_prune_domains (PRED_EXPR * pred)
@@ -17317,7 +17468,8 @@ pt_set_prune_domains (PRED_EXPR * pred)
 	      TP_DOMAIN *other = values[0] ? term->rhs->domain : term->lhs->domain;
 	      /* the domain the value is read in: the unpack finds the converter from it */
 	      const TP_DOMAIN *from = value->original_domain != NULL ? value->original_domain : value->domain;
-	      if (pt_domain_takes_pruning_conversion (from) && pt_domain_takes_pruning_conversion (other))
+	      if (pt_domain_takes_pruning_conversion (from) && pt_domain_takes_pruning_conversion (other)
+		  && pt_comparison_keeps_key (other, from))
 		{
 		  term->prune_side = values[0] ? 0 : 1;
 		  term->prune_domain = other;
@@ -17935,6 +18087,66 @@ pt_remove_corr_dblink_term (PT_NODE * where_list)
 }
 
 /*
+ * pt_is_dblink_spec_column () - whether expr is a column of the DBLink spec
+ *   return: true if the leaf name of expr is bound to dblink_spec_id
+ *   expr(in): one side of a pushed correlated equality
+ *   dblink_spec_id(in): id of the DBLink spec
+ */
+static bool
+pt_is_dblink_spec_column (PT_NODE * expr, UINTPTR dblink_spec_id)
+{
+  while (expr != NULL && expr->node_type == PT_DOT_)
+    {
+      expr = expr->info.dot.arg2;
+    }
+
+  return expr != NULL && expr->node_type == PT_NAME && expr->info.name.spec_id == dblink_spec_id;
+}
+
+/*
+ * pt_find_dblink_corr_outer () - find the outer side of the correlated equality pushed into conn_sql
+ *   return: the outer expression, or NULL if no pushed term of this spec is in where_list
+ *   where_list(in): the access predicate list of the DBLink spec
+ *   dblink_spec_id(in): id of the DBLink spec
+ *
+ * Note: The pushed term stays in the tree with PT_EXPR_INFO_DBLINK_PUSHED.
+ *   So its outer side follows a copy and an id reset of the statement.
+ *   Call this before pt_remove_corr_dblink_term (), which unlinks the flagged terms.
+ *   Only one key is pushed (corr_key_count == 1), so the first matching term is returned.
+ */
+static PT_NODE *
+pt_find_dblink_corr_outer (PT_NODE * where_list, UINTPTR dblink_spec_id)
+{
+  PT_NODE *curr, *actual, *arg1, *arg2;
+
+  for (curr = where_list; curr != NULL; curr = curr->next)
+    {
+      actual = curr;
+      CAST_POINTER_TO_NODE (actual);
+
+      if (actual == NULL || actual->node_type != PT_EXPR || !PT_EXPR_INFO_IS_FLAGED (actual, PT_EXPR_INFO_DBLINK_PUSHED)
+	  || actual->info.expr.op != PT_EQ)
+	{
+	  continue;
+	}
+
+      arg1 = actual->info.expr.arg1;
+      arg2 = actual->info.expr.arg2;
+
+      if (pt_is_dblink_spec_column (arg1, dblink_spec_id) && !pt_is_dblink_spec_column (arg2, dblink_spec_id))
+	{
+	  return arg2;
+	}
+      if (pt_is_dblink_spec_column (arg2, dblink_spec_id) && !pt_is_dblink_spec_column (arg1, dblink_spec_id))
+	{
+	  return arg1;
+	}
+    }
+
+  return NULL;
+}
+
+/*
  * pt_to_subquery_table_spec_list () - Convert a QUERY PT_NODE
  * 	an ACCESS_SPEC_LIST list for its list file
  *   return:
@@ -18199,7 +18411,8 @@ pt_host_vars_index (PARSER_CONTEXT * parser, PT_NODE * term_list, void *arg, int
 
 /*
  * pt_fill_dblink_corr_for_spec () - copy correlated outer bind regs into TARGET_DBLINK spec.
- *   corr_regu must come from pt_to_regu_variable (parser, pdblink->corr_key_outer_copy[0], ...).
+ *   corr_regu must come from pt_to_regu_variable () on the outer side of the pushed term
+ *   (pt_find_dblink_corr_outer ()).
  */
 static bool
 pt_fill_dblink_corr_for_spec (PT_DBLINK_INFO * pdblink, ACCESS_SPEC_TYPE * access, REGU_VARIABLE * corr_regu)
@@ -18234,10 +18447,26 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
   int count = 0;
   REGU_VARIABLE *corr_regu = NULL;
 
+  /* The keys are set before the push, and the push can stop early (e.g. a NO_PUSH_PRED hint, CONNECT BY).
+   * Then conn_sql has no "col = ?" and no term is flagged, so the key is not used. */
+  bool corr_pushed = (pdblink->corr_key_count > 0 && pdblink->corr_sql_built);
+
   /* Outer-column regu for per-row bind (same val_list slots as access_pred) */
-  if (pdblink->corr_key_count > 0 && pdblink->corr_key_outer_copy[0] != NULL)
+  if (corr_pushed)
     {
-      corr_regu = pt_to_regu_variable (parser, pdblink->corr_key_outer_copy[0], UNBOX_AS_VALUE);
+      /* Read the outer side from the pushed term in the tree, not from a copy kept aside.
+       * A copy kept aside keeps the spec ids of the first compile.
+       * The non-cached execute path resets them in a copy of the statement. */
+      assert (pdblink->corr_key_count == 1);
+      PT_NODE *corr_outer = pt_find_dblink_corr_outer (where_p, spec->info.spec.id);
+      if (corr_outer == NULL)
+	{
+	  assert (false);
+	  PT_INTERNAL_ERROR (parser, "dblink correlated key");
+	  return NULL;
+	}
+
+      corr_regu = pt_to_regu_variable (parser, corr_outer, UNBOX_AS_VALUE);
       if (corr_regu == NULL || pt_has_error (parser))
 	{
 	  /* pdblink->rewritten already carries "WHERE col = ?" and cannot be rolled back.
@@ -18247,11 +18476,11 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
 	}
     }
 
-  /* When corr push-down is active (corr_key_count > 0), strip the pushed-down cross-spec
+  /* When corr push-down is active (corr_pushed), strip the pushed-down cross-spec
    * equality from the local access_pred — the remote side already filters via "WHERE col = ?".
    * pt_remove_corr_dblink_term mutates the list in place — use effective_where_p exclusively from here on;
    * do NOT re-walk where_p after this point. */
-  PT_NODE *effective_where_p = (pdblink->corr_key_count > 0) ? pt_remove_corr_dblink_term (where_p) : where_p;
+  PT_NODE *effective_where_p = corr_pushed ? pt_remove_corr_dblink_term (where_p) : where_p;
 
   PRED_EXPR *where = pt_to_pred_expr (parser, effective_where_p);
 
@@ -23616,6 +23845,7 @@ typedef struct pt_min_max_opt_info PT_MIN_MAX_OPT_INFO;
 struct pt_min_max_opt_info
 {
   PT_NODE *column;		/* the single column referenced by every MIN/MAX aggregate */
+  UINTPTR spec_id;		/* id of the query's single FROM spec: a column of any other spec is an outer reference */
   bool valid;			/* set to false once the query is disqualified */
 };
 
@@ -23642,7 +23872,14 @@ pt_check_min_max_column_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
       return node;
     }
 
-  /* do not dive into subqueries: their aggregates are not the outer query's */
+  /* a subquery that refers to nothing outside itself is one value whatever rows this query reads, and its
+   * aggregates are its own: step over it. A correlated one may hold an aggregate of this query (e.g.
+   * COUNT (t.v) of the outer table), which the filter would change, so it refuses the rewrite. */
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type) && node->info.query.correlation_level == 0)
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
   if (PT_IS_QUERY_NODE_TYPE (node->node_type) || pt_is_analytic_function (parser, node))
     {
       info->valid = false;
@@ -23688,15 +23925,81 @@ pt_check_min_max_column_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
       return node;
     }
 
-  /* a bare column reference outside of a MIN/MAX makes the rewrite unsafe */
+  /* a bare column of the query's own table outside of a MIN/MAX makes the rewrite unsafe: the
+   * filter changes which row it is read from. A column of an outer query (a correlated subquery
+   * compared with it, e.g. HAVING MAX (m.val) > g.x) is one value for every row of this one, so
+   * the filter does not change it. */
   if (node->node_type == PT_NAME)
     {
+      if (node->info.name.spec_id != 0 && node->info.name.spec_id != info->spec_id)
+	{
+	  return node;
+	}
       info->valid = false;
       *continue_walk = PT_STOP_WALK;
       return node;
     }
 
   return node;
+}
+
+/*
+ * pt_class_has_index_on_column () - true if the class of a FROM spec has a usable B-tree index
+ *     whose key holds the column, i.e. an index the index-based MIN/MAX scan could read in order.
+ *   return: bool
+ *   parser(in): context
+ *   from(in): the single FROM spec
+ *   column(in): PT_NAME node of the min/max column (a column of the spec)
+ *
+ *   A reverse index keeps its keys out of value order, and the arguments a function index lists
+ *   after its key columns are not keys, so neither counts.
+ */
+static bool
+pt_class_has_index_on_column (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * column)
+{
+  SM_CLASS_CONSTRAINT *cons;
+  PT_NODE *entity_name;
+  MOP cls;
+  int i;
+
+  entity_name = from->info.spec.entity_name;
+  if (entity_name == NULL || entity_name->node_type != PT_NAME || column->info.name.original == NULL)
+    {
+      /* a derived table, a CTE or a remote table has no index for the scan */
+      return false;
+    }
+
+  cls = entity_name->info.name.db_object;
+  if (cls == NULL)
+    {
+      return false;
+    }
+
+  for (cons = sm_class_constraints (cls); cons != NULL; cons = cons->next)
+    {
+      if (!SM_IS_CONSTRAINT_INDEX_FAMILY (cons->type) || SM_IS_CONSTRAINT_REVERSE_INDEX_FAMILY (cons->type)
+	  || cons->index_status != SM_NORMAL_INDEX || cons->attributes == NULL)
+	{
+	  continue;
+	}
+
+      for (i = 0; cons->attributes[i] != NULL; i++)
+	{
+	  /* attributes[] of a function index list its key columns without the function key, attr_index_start of them,
+	   * and then the arguments of the function; col_id is where the function key is among the keys, so a column
+	   * after it is still a key (index (ABS (a), v): col_id 0, attributes v, a) */
+	  if (cons->func_index_info != NULL && i >= cons->func_index_info->attr_index_start)
+	    {
+	      break;
+	    }
+	  if (intl_identifier_casecmp (cons->attributes[i]->header.name, column->info.name.original) == 0)
+	    {
+	      return true;
+	    }
+	}
+    }
+
+  return false;
 }
 
 /*
@@ -23712,6 +24015,15 @@ pt_check_min_max_column_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
  *
  *     A column under a NOT NULL constraint gets no filter (the rewriter folds such
  *     always-true terms away, qo_fold_is_and_not_null); only the NULL-free flag is set.
+ *     A column that no index of the class holds gets neither: the min/max scan cannot
+ *     engage, and the term would only be evaluated on every row.
+ *
+ *     Correlated subqueries and HAVING are candidates too (CBRD-28116). A correlated
+ *     subquery runs once per outer row, so the boundary scan saves its range scan on
+ *     every outer row. HAVING is walked like the select list: its aggregates must be
+ *     MIN/MAX over the same column, since removing NULL rows changes COUNT or SUM.
+ *     Tests in cbrd_28116 print the trace of these shapes; do not drop a shape here
+ *     without changing them.
  *   return: void
  *   parser(in): context
  *   select_node(in): of PT_SELECT type
@@ -23721,23 +24033,16 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
 {
   PT_MIN_MAX_OPT_INFO info;
   PT_NODE *from, *col_copy, *not_null;
+  bool has_instnum;
 
   if (select_node == NULL || select_node->node_type != PT_SELECT)
     {
       return;
     }
 
-  /* candidate shape: no grouping/ordering, no having/connect-by */
+  /* candidate shape: no grouping/ordering, no connect-by */
   if (select_node->info.query.q.select.group_by != NULL || select_node->info.query.order_by != NULL
-      || select_node->info.query.orderby_for != NULL || select_node->info.query.q.select.having != NULL
-      || select_node->info.query.q.select.connect_by != NULL)
-    {
-      return;
-    }
-
-  /* skip correlated subqueries: they are planned per outer row and the min/max-only
-   * scan gives no benefit there; keep their original plans (and plan dumps) intact */
-  if (select_node->info.query.correlation_level != 0)
+      || select_node->info.query.orderby_for != NULL || select_node->info.query.q.select.connect_by != NULL)
     {
       return;
     }
@@ -23765,18 +24070,42 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
       return;
     }
 
+  /* ROWNUM (inst_num ()) numbers the rows the WHERE keeps, in scan order: the filter would keep other
+   * rows under the same numbers (MIN (v) ... AND ROWNUM <= 3 over three leading NULL keys is NULL, not
+   * the MIN of the next rows), and the boundary scan reads in another order */
+  has_instnum = false;
+  (void) parser_walk_tree (parser, select_node->info.query.q.select.where, pt_check_instnum_pre, NULL,
+			   pt_check_instnum_post, &has_instnum);
+  if (has_instnum)
+    {
+      return;
+    }
+
   if (!pt_is_single_tuple (parser, select_node))
     {
       return;
     }
 
   info.column = NULL;
+  info.spec_id = from->info.spec.id;
   info.valid = true;
   (void) parser_walk_tree (parser, select_node->info.query.q.select.list, pt_check_min_max_column_walk, &info, NULL,
 			   NULL);
+  if (info.valid)
+    {
+      /* the aggregates of HAVING are computed from the same rows */
+      (void) parser_walk_tree (parser, select_node->info.query.q.select.having, pt_check_min_max_column_walk, &info,
+			       NULL, NULL);
+    }
 
   if (!info.valid || info.column == NULL)
     {
+      return;
+    }
+
+  if (info.column->info.name.spec_id != from->info.spec.id)
+    {
+      /* MIN/MAX of an outer column: no index of this table is read for it */
       return;
     }
 
@@ -23797,6 +24126,13 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
        * so a term added here would survive). No NULL row passes the scan predicates and the
        * min/max early-stop only inspects fully qualified rows, so just record the guarantee. */
       PT_SELECT_INFO_SET_FLAG (select_node, PT_SELECT_INFO_MINMAX_NULL_FILTERED);
+      return;
+    }
+
+  if (!pt_class_has_index_on_column (parser, from, info.column))
+    {
+      /* no index can give the boundary key, so the scan reads every row anyway: the term would only
+       * be one more predicate per row (the flag is not set either, nothing could use it) */
       return;
     }
 
@@ -27137,6 +27473,11 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
       PT_INTERNAL_ERROR (parser, "odku on update insert error");
       goto exit_on_error;
     }
+  error = pt_fold_internal_lob_direct_source_assignments (parser, assignments);
+  if (error != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
 
   /* init update attribute ids */
   odku->num_assigns = 0;
@@ -28716,7 +29057,7 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	}
 
-      /* append LOB type attributes to select_list */
+      /* append LOBFILE type attributes to select_list */
       node = statement->info.delete_.spec;
       while (node)
 	{
@@ -28734,9 +29075,9 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      attr = db_get_attributes (class_obj);
 	      while (attr)
 		{
-		  if (attr->type->id == DB_TYPE_BLOB || attr->type->id == DB_TYPE_CLOB)
+		  if (attr->type->id == DB_TYPE_BFILE || attr->type->id == DB_TYPE_CFILE)
 		    {
-		      /* add lob to select list */
+		      /* add lobfile to select list */
 		      select_node = pt_name (parser, attr->header.name);
 		      if (select_node)
 			{
@@ -28879,7 +29220,7 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
        * must match the order of OID's in the generated SELECT statement */
       for (i = num_classes - 1, node = statement->info.delete_.spec; i >= 0 && node != NULL; node = node->next)
 	{
-	  bool found_lob = false;
+	  bool found_lobfile = false;
 
 	  if (!(node->info.spec.flag & PT_SPEC_FLAG_DELETE))
 	    {
@@ -28923,21 +29264,21 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  if (!class_info->needs_pruning)
 	    {
-	      class_info->num_lob_attrs = regu_int_array_alloc (num_subclasses);
-	      if (class_info->num_lob_attrs == NULL)
+	      class_info->num_lobfile_attrs = regu_int_array_alloc (num_subclasses);
+	      if (class_info->num_lobfile_attrs == NULL)
 		{
 		  goto error_return;
 		}
-	      regu_array_alloc (&class_info->lob_attr_ids, num_subclasses);
-	      if (class_info->lob_attr_ids == NULL)
+	      regu_array_alloc (&class_info->lobfile_attr_ids, num_subclasses);
+	      if (class_info->lobfile_attr_ids == NULL)
 		{
 		  goto error_return;
 		}
 	    }
 	  else
 	    {
-	      class_info->num_lob_attrs = NULL;
-	      class_info->lob_attr_ids = NULL;
+	      class_info->num_lobfile_attrs = NULL;
+	      class_info->lobfile_attr_ids = NULL;
 	    }
 
 	  j = 0;
@@ -28961,41 +29302,41 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	      if (!class_info->needs_pruning)
 		{
-		  class_info->num_lob_attrs[j] = 0;
-		  class_info->lob_attr_ids[j] = NULL;
+		  class_info->num_lobfile_attrs[j] = 0;
+		  class_info->lobfile_attr_ids[j] = NULL;
 
 		  if (cl_name_node != node->info.spec.flat_entity_list)
 		    {
-		      /* lob attributes from root table are already handled */
+		      /* lobfile attributes from root table are already handled */
 		      DB_ATTRIBUTE *attrs, *attr;
 
 		      attrs = db_get_attributes (class_obj);
 		      for (attr = attrs; attr; attr = (DB_ATTRIBUTE *) attr->header.next)
 			{
-			  if ((attr->type->id == DB_TYPE_BLOB || attr->type->id == DB_TYPE_CLOB)
+			  if ((attr->type->id == DB_TYPE_BFILE || attr->type->id == DB_TYPE_CFILE)
 			      && (attr->class_mop != node->info.spec.flat_entity_list->info.name.db_object))
 			    {
-			      /* count lob attributes that don't belong to the root table */
-			      class_info->num_lob_attrs[j]++;
-			      found_lob = true;
+			      /* count lobfile attributes that don't belong to the root table */
+			      class_info->num_lobfile_attrs[j]++;
+			      found_lobfile = true;
 			    }
 			}
-		      if (class_info->num_lob_attrs[j] > 0)
+		      if (class_info->num_lobfile_attrs[j] > 0)
 			{
-			  /* some lob attributes were found, save their ids */
+			  /* some lobfile attributes were found, save their ids */
 			  int count = 0;
 
-			  class_info->lob_attr_ids[j] = regu_int_array_alloc (class_info->num_lob_attrs[j]);
-			  if (!class_info->lob_attr_ids[j])
+			  class_info->lobfile_attr_ids[j] = regu_int_array_alloc (class_info->num_lobfile_attrs[j]);
+			  if (!class_info->lobfile_attr_ids[j])
 			    {
 			      goto error_return;
 			    }
 			  for (attr = attrs; attr; attr = (DB_ATTRIBUTE *) attr->header.next)
 			    {
-			      if ((attr->type->id == DB_TYPE_BLOB || attr->type->id == DB_TYPE_CLOB)
+			      if ((attr->type->id == DB_TYPE_BFILE || attr->type->id == DB_TYPE_CFILE)
 				  && (attr->class_mop != node->info.spec.flat_entity_list->info.name.db_object))
 				{
-				  class_info->lob_attr_ids[j][count++] = attr->id;
+				  class_info->lobfile_attr_ids[j][count++] = attr->id;
 				}
 			    }
 			}
@@ -29006,12 +29347,12 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      j++;
 	    }
 
-	  if (!found_lob)
+	  if (!found_lobfile)
 	    {
-	      /* no lob attributes were found, num_lob_attrs and lob_attr_ids can be set to NULL. this avoids keeping
+	      /* no lobfile attributes were found, num_lobfile_attrs and lobfile_attr_ids can be set to NULL. this avoids keeping
 	       * useless information in xasl */
-	      class_info->num_lob_attrs = NULL;
-	      class_info->lob_attr_ids = NULL;
+	      class_info->num_lobfile_attrs = NULL;
+	      class_info->lobfile_attr_ids = NULL;
 	    }
 	}
 
@@ -29385,6 +29726,11 @@ pt_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_
   if (error != NO_ERROR)
     {
       PT_INTERNAL_ERROR (parser, "update");
+      goto cleanup;
+    }
+  error = pt_fold_internal_lob_direct_source_assignments (parser, statement->info.update.assignment);
+  if (error != NO_ERROR)
+    {
       goto cleanup;
     }
 
@@ -32884,7 +33230,7 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
 	    }
 	  else if (node->node_type == PT_EXPR)
 	    {
-	      if (pt_str_compare (node_str, parser_print_tree (parser, expr), CASE_INSENSITIVE) == 0)
+	      if (pt_str_compare_print (node_str, parser_print_tree (parser, expr)) == 0)
 		{
 		  pos_p->pos_no = i;
 		}
@@ -32970,6 +33316,19 @@ pt_numbering_set_continue_post (PARSER_CONTEXT * parser, PT_NODE * node, void *a
 	      *flagp |= PT_PRED_ARG_INSTNUM_CONTINUE;
 	      *flagp |= PT_PRED_ARG_GRBYNUM_CONTINUE;
 	      *flagp |= PT_PRED_ARG_ORDBYNUM_CONTINUE;
+	    }
+	}
+    }
+  else if (PT_IS_SP (node))
+    {
+      /* CBRD-25824: a stored routine of a numbering function is not monotonic in the number either, as in
+       * sp (ROWNUM) = 1 for every odd row */
+      for (child = node->info.method_call.arg_list; child != NULL; child = child->next)
+	{
+	  if ((child->node_type == PT_FUNCTION && child->info.function.function_type == PT_GROUPBY_NUM)
+	      || (child->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (child->info.expr.op)))
+	    {
+	      *flagp |= (PT_PRED_ARG_INSTNUM_CONTINUE | PT_PRED_ARG_GRBYNUM_CONTINUE | PT_PRED_ARG_ORDBYNUM_CONTINUE);
 	    }
 	}
     }
@@ -35365,6 +35724,11 @@ pt_to_merge_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
       PT_INTERNAL_ERROR (parser, "merge update");
       goto cleanup;
     }
+  error = pt_fold_internal_lob_direct_source_assignments (parser, info->update.assignment);
+  if (error != NO_ERROR)
+    {
+      goto cleanup;
+    }
 
   /* make a copy of assignment list to be able to iterate later */
   copy_assigns = parser_copy_tree_list (parser, info->update.assignment);
@@ -37101,11 +37465,9 @@ pt_prepare_corr_subquery_hash_result_cache (PARSER_CONTEXT * parser, PT_NODE * n
 
   sq_key_struct = (SQ_KEY *) pt_alloc_packing_buf (sizeof (SQ_KEY));
   sq_key_struct->dbv_array = (DB_VALUE **) pt_alloc_packing_buf (n_elements * sizeof (DB_VALUE *));
-  sq_key_struct->domains = (TP_DOMAIN **) pt_alloc_packing_buf (n_elements * sizeof (TP_DOMAIN *));
   for (i = 0; i < n_elements; i++)
     {
       sq_key_struct->dbv_array[i] = dbv_list->val;
-      sq_key_struct->domains[i] = dbv_list->dom;
       dbv_list = dbv_list->next;
     }
   sq_key_struct->n_elements = n_elements;
@@ -37495,8 +37857,8 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	}
       break;
     case SQ_TYPE_DBVAL:
-      /* a correlated constant regu: its value and its domain key the cache; the value is held as read, in the
-       * domain it is read in (the unpack finds its conversion, regu_produced_domain) */
+      /* a correlated constant regu: its value keys the cache (domain_key_values_identical () compares the values by
+       * their own types); the domain is kept with the value, as the other value lists keep it */
       if (key_struct)
 	{
 	  QPROC_DB_VALUE_LIST new_dbv, list_p;
@@ -37611,8 +37973,7 @@ pt_is_result_reuse_safe (PARSER_CONTEXT * parser, PT_NODE * tree)
 
 /*
  * pt_make_memoize_key () - CBRD-27993: the memoize key of an NL inner from the outer scans' column names its terms
- *   read: each name's slot is the one pt_attribute_to_regu () points the inner's terms at (its table's value list),
- *   with the domain the slot's producer writes (pt_list_reader_domain (), what regu_produced_domain () reads)
+ *   read: each name's slot is the one pt_attribute_to_regu () points the inner's terms at (its table's value list)
  *   return: the key (n_elements 0 for no name); NULL when a name has no such slot, so the inner is not memoized
  *   names (in): PT_NAME nodes of outer specs; a name repeated is one slot
  *   n_names (in): their count
@@ -37637,7 +37998,6 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
       return NULL;
     }
   key->dbv_array = NULL;
-  key->domains = NULL;
   key->n_elements = 0;
   if (n_names == 0)
     {
@@ -37645,8 +38005,7 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
     }
 
   key->dbv_array = (DB_VALUE **) pt_alloc_packing_buf (n_names * sizeof (DB_VALUE *));
-  key->domains = (TP_DOMAIN **) pt_alloc_packing_buf (n_names * sizeof (TP_DOMAIN *));
-  if (key->dbv_array == NULL || key->domains == NULL)
+  if (key->dbv_array == NULL)
     {
       return NULL;
     }
@@ -37670,8 +38029,8 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
 	  return NULL;
 	}
       domain = pt_list_reader_domain (parser, table_info->class_spec, index, name);
-      /* shortcut: a CTE column NULL-typed until its producer is made gets its domain after this
-       * (pt_note_cte_null_reader ()), such an inner is not memoized; key it once the readers patch key domains */
+      /* a CTE column NULL-typed until its producer is made (pt_note_cte_null_reader ()): its type is decided after
+       * this, so such an inner is not memoized, keeping memoize to keys whose type is known here */
       if (domain == NULL || TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
 	{
 	  return NULL;
@@ -37684,7 +38043,6 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
 	  continue;
 	}
       key->dbv_array[n] = dbval;
-      key->domains[n] = domain;
       n++;
     }
   key->n_elements = n;
@@ -37724,7 +38082,7 @@ pt_find_group_key_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * group
 	}
 
       /* brute method, compare printed trees */
-      if (pt_str_compare (str_select, str_group, CASE_INSENSITIVE) == 0)
+      if (pt_str_compare_print (str_select, str_group) == 0)
 	{
 	  return i;
 	}
@@ -38027,7 +38385,7 @@ pt_is_shareable_groupby_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *
       {
 	PT_OP_TYPE op = node->info.expr.op;
 
-	if (PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node)	/* RAND / DRAND / RANDOM / DRANDOM / SYS_GUID */
+	if (PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node)	/* RAND / RANDOM families, UUID, SYS_GUID, serial */
 	    || PT_IS_SERIAL (op)	/* NEXT VALUE / CURRENT VALUE */
 	    || PT_IS_NUMBERING_AFTER_EXECUTION (op)	/* INST_NUM / ROWNUM / ORDERBY_NUM */
 	    || op == PT_INCR || op == PT_DECR

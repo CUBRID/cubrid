@@ -38,6 +38,7 @@
 #include "xasl.h"
 #include "xasl_predicate.hpp"
 #include "xasl_unpack_info.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -190,7 +191,8 @@ static MATCH_STATUS partition_prune_hash (PRUNING_CONTEXT * pinfo, const DB_VALU
 					  const PRUNING_TERM * term, PRUNING_BITSET * pruned);
 static int partition_find_partition_for_record (PRUNING_CONTEXT * pinfo, const OID * class_oid, RECDES * recdes,
 						OID * partition_oid, HFID * partition_hfid,
-						const heap_pending_record * pending);
+						const heap_pending_record * pending, int *partition_pos,
+						bool set_not_found_error = true);
 #if defined (ENABLE_UNUSED_FUNCTION)
 static int partition_prune_heap_scan (PRUNING_CONTEXT * pinfo);
 static int partition_prune_index_scan (PRUNING_CONTEXT * pinfo);
@@ -990,6 +992,9 @@ pruningset_to_spec_list (PRUNING_CONTEXT * pinfo, const PRUNING_BITSET * pruned)
       spec[i].page_list_keep.partsect_ftab = NULL;
       spec[i].page_list_keep.npages = 0;
       spec[i].page_list_keep.nsects = 0;
+      /* scan_heap_scan_set_page_list () copies the build even when the partition has no bitmap (an empty partition) */
+      spec[i].page_list_keep_snapshot = 0;
+      spec[i].page_list_keep_npages = 0;
       spec[i].pos = pos;
       spec[i].row_pruned = false;
       spec[i].btid_int_cached = false;
@@ -1368,7 +1373,7 @@ partition_prune_hash (PRUNING_CONTEXT * pinfo, const DB_VALUE * val_p, const PRU
 	  break;
 	}
 
-      idx = mht_get_hash_number (hash_size, key);
+      idx = mht_valhash (key, hash_size);
 
       /* Start from 1 because we're using position 0 for the master class */
       pruningset_add (pruned, idx);
@@ -1421,7 +1426,7 @@ partition_prune_hash (PRUNING_CONTEXT * pinfo, const DB_VALUE * val_p, const PRU
 		goto cleanup;
 	      }
 
-	    idx = mht_get_hash_number (hash_size, &col);
+	    idx = mht_valhash (&col, hash_size);
 	    pruningset_add (pruned, idx);
 
 	    pr_clear_value (&col);
@@ -2790,9 +2795,16 @@ partition_prune_for_function (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * lef
 		partition_convert_value (term, left->domain, &old_collection_val, &casted_val, &attribute_value);
 	      if (dom_status != DOMAIN_COMPATIBLE)
 		{
-		  (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &old_collection_val, left->domain);
-
-		  pinfo->error_code = ER_FAILED;
+		  if (dom_status == DOMAIN_ERROR)
+		    {
+		      pinfo->error_code = ER_FAILED;
+		    }
+		  else
+		    {
+		      /* the expression has no value for one the attribute's type does not hold (70000 of a SMALLINT):
+		       * the term does not prune */
+		      er_clear ();
+		    }
 		  goto cleanup;
 		}
 	      if (attribute_value == NULL)
@@ -2829,9 +2841,16 @@ partition_prune_for_function (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * lef
 	  dom_status = partition_convert_value (term, left->domain, &val, &casted_val, &attribute_value);
 	  if (dom_status != DOMAIN_COMPATIBLE)
 	    {
-	      (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &val, left->domain);
-
-	      pinfo->error_code = ER_FAILED;
+	      if (dom_status == DOMAIN_ERROR)
+		{
+		  pinfo->error_code = ER_FAILED;
+		}
+	      else
+		{
+		  /* the expression has no value for one the attribute's type does not hold (70000 of a SMALLINT): the
+		   * term does not prune */
+		  er_clear ();
+		}
 	      goto cleanup;
 	    }
 	  if (attribute_value == NULL)
@@ -4169,6 +4188,118 @@ partition_clear_spec_row_pruning (access_spec_node * spec)
 }
 
 /*
+ * partition_attr_info_init_once () - start the pruning context's attribute cache for the partition key
+ * return : error code or NO_ERROR
+ * pinfo (in) : pruning context
+ */
+static int
+partition_attr_info_init_once (PRUNING_CONTEXT * pinfo)
+{
+  int error;
+
+  if (pinfo->is_attr_info_inited)
+    {
+      return NO_ERROR;
+    }
+
+  error = heap_attrinfo_start (pinfo->thread_p, &pinfo->root_oid, 1, &pinfo->attr_id, &pinfo->attr_info);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  partition_set_cache_info_for_expr (pinfo->partition_pred->func_regu, pinfo->attr_id, &pinfo->attr_info);
+  pinfo->is_attr_info_inited = true;
+
+  return NO_ERROR;
+}
+
+/*
+ * partition_select_partition_for_attr_info () - evaluate the partition expression over the key value held in
+ *						 pinfo->attr_info and pick the one partition it falls into
+ * return : error code or NO_ERROR
+ * pinfo (in)	  : pruning context, attr_info loaded with the key value
+ * class_oid (in) : OID of the root class
+ * selected (out) : the partition
+ * partition_pos (out) : if not NULL, the position of that partition among the
+ *			 partitions (pinfo->partitions[*partition_pos + 1])
+ * set_not_found_error (in) : whether a key that fits no partition sets
+ *			      ER_PARTITION_NOT_EXIST, which it returns either way
+ */
+static int
+partition_select_partition_for_attr_info (PRUNING_CONTEXT * pinfo, const OID * class_oid, OR_PARTITION ** selected,
+					  int *partition_pos, bool set_not_found_error)
+{
+  PRUNING_BITSET pruned;
+  PRUNING_BITSET_ITERATOR it;
+  DB_VALUE *result = NULL;
+  MATCH_STATUS status = MATCH_NOT_FOUND;
+  PRUNING_OP op = PO_EQ;
+  int error = NO_ERROR, count = 0, pos;
+
+  *selected = NULL;
+  pruningset_init (&pruned, PARTITIONS_COUNT (pinfo));
+
+  error =
+    fetch_peek_dbval (pinfo->thread_p, pinfo->partition_pred->func_regu, NULL, (OID *) class_oid,
+		      &pinfo->attr_info.inst_oid, NULL, &result);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  assert (result != NULL);
+
+  if (db_value_is_null (result))
+    {
+      /* use IS_NULL comparison when pruning NULL DB_VALUEs */
+      op = PO_IS_NULL;
+    }
+
+  status = partition_prune_db_val (pinfo, result, op, NULL, &pruned);
+  count = pruningset_popcount (&pruned);
+  if (status != MATCH_OK)
+    {
+      if (set_not_found_error)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_NOT_EXIST, 0);
+	}
+      return ER_PARTITION_NOT_EXIST;
+    }
+
+  if (count != 1)
+    {
+      /* At this stage we should absolutely have a result. If we don't then something went wrong (either some internal
+       * error (e.g. allocation failed) or the inserted value cannot be placed in any partition */
+      if (pinfo->error_code == NO_ERROR)
+	{
+	  /* no appropriate partition found */
+	  if (set_not_found_error)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_NOT_EXIST, 0);
+	    }
+	  return ER_PARTITION_NOT_EXIST;
+	}
+
+      /* This is an internal *error (allocation, etc). Error was set by the calls above, just set *error code */
+      return pinfo->error_code;
+    }
+
+  pruningset_iterator_init (&pruned, &it);
+
+  pos = pruningset_iterator_next (&it);
+  assert_release (pos >= 0);
+
+  if (partition_pos != NULL)
+    {
+      *partition_pos = pos;
+    }
+  *selected = &pinfo->partitions[pos + 1];
+
+  return NO_ERROR;
+}
+
+/*
  * partition_find_partition_for_record () - find the partition in which a
  *					    record should be placed
  * return : error code or NO_ERROR
@@ -4177,35 +4308,30 @@ partition_clear_spec_row_pruning (access_spec_node * spec)
  * recdes (in)	  : record descriptor
  * partition_oid (in/out) : OID of the partition in which the record fits
  * partition_hfid (in/out): HFID of the partition in which the record fits
+ * pending (in)   : owner of the out-of-row values a pending record refers to, or NULL
+ * partition_pos (out) : if not NULL, the position of that partition among the
+ *			 partitions (pinfo->partitions[*partition_pos + 1])
+ * set_not_found_error (in) : whether a record that fits no partition sets
+ *			      ER_PARTITION_NOT_EXIST, which it returns either way;
+ *			      false when that is no error to the caller
  */
 static int
 partition_find_partition_for_record (PRUNING_CONTEXT * pinfo, const OID * class_oid, RECDES * recdes,
-				     OID * partition_oid, HFID * partition_hfid, const heap_pending_record * pending)
+				     OID * partition_oid, HFID * partition_hfid, const heap_pending_record * pending,
+				     int *partition_pos, bool set_not_found_error)
 {
-  PRUNING_BITSET pruned;
-  PRUNING_BITSET_ITERATOR it;
+  OR_PARTITION *selected = NULL;
   bool clear_dbvalues = false;
-  DB_VALUE *result = NULL;
-  MATCH_STATUS status = MATCH_NOT_FOUND;
-  int error = NO_ERROR, count = 0, pos;
-  PRUNING_OP op = PO_EQ;
+  int error = NO_ERROR;
   REPR_ID repr_id = NULL_REPRID;
 
   assert (partition_oid != NULL);
   assert (partition_hfid != NULL);
 
-  pruningset_init (&pruned, PARTITIONS_COUNT (pinfo));
-
-  if (pinfo->is_attr_info_inited == false)
+  error = partition_attr_info_init_once (pinfo);
+  if (error != NO_ERROR)
     {
-      error = heap_attrinfo_start (pinfo->thread_p, &pinfo->root_oid, 1, &pinfo->attr_id, &pinfo->attr_info);
-      if (error != NO_ERROR)
-	{
-	  goto cleanup;
-	}
-
-      partition_set_cache_info_for_expr (pinfo->partition_pred->func_regu, pinfo->attr_id, &pinfo->attr_info);
-      pinfo->is_attr_info_inited = true;
+      goto cleanup;
     }
 
   /* set root representation id to the recdes so that we can read the value as belonging to the partitioned table */
@@ -4221,56 +4347,14 @@ partition_find_partition_for_record (PRUNING_CONTEXT * pinfo, const OID * class_
     }
   clear_dbvalues = true;
 
-  error =
-    fetch_peek_dbval (pinfo->thread_p, pinfo->partition_pred->func_regu, NULL, (OID *) class_oid,
-		      &pinfo->attr_info.inst_oid, NULL, &result);
+  error = partition_select_partition_for_attr_info (pinfo, class_oid, &selected, partition_pos, set_not_found_error);
   if (error != NO_ERROR)
     {
       goto cleanup;
     }
 
-  assert (result != NULL);
-
-  if (db_value_is_null (result))
-    {
-      /* use IS_NULL comparison when pruning NULL DB_VALUEs */
-      op = PO_IS_NULL;
-    }
-
-  status = partition_prune_db_val (pinfo, result, op, NULL, &pruned);
-  count = pruningset_popcount (&pruned);
-  if (status != MATCH_OK)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_NOT_EXIST, 0);
-      error = ER_PARTITION_NOT_EXIST;
-      goto cleanup;
-    }
-
-  if (count != 1)
-    {
-      /* At this stage we should absolutely have a result. If we don't then something went wrong (either some internal
-       * error (e.g. allocation failed) or the inserted value cannot be placed in any partition */
-      if (pinfo->error_code == NO_ERROR)
-	{
-	  /* no appropriate partition found */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_NOT_EXIST, 0);
-	  error = ER_PARTITION_NOT_EXIST;
-	}
-      else
-	{
-	  /* This is an internal *error (allocation, etc). Error was set by the calls above, just set *error code */
-	  error = pinfo->error_code;
-	}
-      goto cleanup;
-    }
-
-  pruningset_iterator_init (&pruned, &it);
-
-  pos = pruningset_iterator_next (&it);
-  assert_release (pos >= 0);
-
-  COPY_OID (partition_oid, &pinfo->partitions[pos + 1].class_oid);
-  HFID_COPY (partition_hfid, &pinfo->partitions[pos + 1].class_hfid);
+  COPY_OID (partition_oid, &selected->class_oid);
+  HFID_COPY (partition_hfid, &selected->class_hfid);
 
   if (!OID_EQ (class_oid, partition_oid))
     {
@@ -4281,9 +4365,70 @@ partition_find_partition_for_record (PRUNING_CONTEXT * pinfo, const OID * class_
        * will be exactly the same. Because of this, we can take a shortcut here and only update the bits from the
        * representation id */
 
-      repr_id = pinfo->partitions[pos + 1].rep_id;
+      repr_id = selected->rep_id;
       error = or_set_rep_id (recdes, repr_id);
     }
+
+cleanup:
+  if (clear_dbvalues)
+    {
+      heap_attrinfo_clear_dbvalues (&pinfo->attr_info);
+    }
+
+  return error;
+}
+
+/*
+ * partition_find_partition_for_attr_info () - find the partition a row falls into from its attribute values,
+ *					       before the record is built
+ * return : error code or NO_ERROR
+ * pinfo (in)	       : pruning context
+ * class_oid (in)      : OID of the root class
+ * attr_info (in)      : attribute values of the row
+ * partition_oid (out) : OID of the partition in which the row fits
+ * partition_hfid (out): HFID of the partition in which the row fits
+ * partition_pos (out) : if not NULL, the position of that partition (pinfo->partitions[*partition_pos + 1])
+ */
+static int
+partition_find_partition_for_attr_info (PRUNING_CONTEXT * pinfo, const OID * class_oid, HEAP_CACHE_ATTRINFO * attr_info,
+					OID * partition_oid, HFID * partition_hfid, int *partition_pos)
+{
+  OR_PARTITION *selected = NULL;
+  DB_VALUE *key_value = NULL;
+  bool clear_dbvalues = false;
+  int error = NO_ERROR;
+
+  assert (partition_oid != NULL);
+  assert (partition_hfid != NULL);
+
+  error = partition_attr_info_init_once (pinfo);
+  if (error != NO_ERROR)
+    {
+      goto cleanup;
+    }
+
+  key_value = heap_attrinfo_access (pinfo->attr_id, attr_info);
+  if (key_value == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      goto cleanup;
+    }
+
+  error = heap_attrinfo_set (&pinfo->attr_info.inst_oid, pinfo->attr_id, key_value, &pinfo->attr_info);
+  if (error != NO_ERROR)
+    {
+      goto cleanup;
+    }
+  clear_dbvalues = true;
+
+  error = partition_select_partition_for_attr_info (pinfo, class_oid, &selected, partition_pos, true);
+  if (error != NO_ERROR)
+    {
+      goto cleanup;
+    }
+
+  COPY_OID (partition_oid, &selected->class_oid);
+  HFID_COPY (partition_hfid, &selected->class_hfid);
 
 cleanup:
   if (clear_dbvalues)
@@ -4372,7 +4517,8 @@ partition_prune_insert (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES *
       goto cleanup;
     }
 
-  error = partition_find_partition_for_record (pcontext, class_oid, recdes, pruned_class_oid, pruned_hfid, pending);
+  error =
+    partition_find_partition_for_record (pcontext, class_oid, recdes, pruned_class_oid, pruned_hfid, pending, NULL);
   if (error != NO_ERROR)
     {
       goto cleanup;
@@ -4404,11 +4550,94 @@ cleanup:
 }
 
 /*
+ * partition_prune_insert_attr_info () - perform pruning for insert from the attribute values, before the record exists
+ * return : error code or NO_ERROR
+ * thread_p (in)  : thread entry
+ * class_oid (in) : OID of the class the insert was issued on
+ * attr_info (in) : attribute values of the row
+ * pcontext (in)  : pruning context, or NULL to load one here
+ * pruning_type (in) : pruning type
+ * pruned_class_oid (in/out) : preset to class_oid; replaced with the partition to insert into
+ * pruned_hfid (in/out)	     : preset to the HFID of class_oid; replaced with the HFID of the partition
+ *
+ * Note: record preparation stores Internal LOB values in the files of the class attr_info names, so a caller
+ *	 picks the partition with this before building the record; partition_prune_insert () later confirms it.
+ */
+int
+partition_prune_insert_attr_info (THREAD_ENTRY * thread_p, const OID * class_oid, HEAP_CACHE_ATTRINFO * attr_info,
+				  PRUNING_CONTEXT * pcontext, int pruning_type, OID * pruned_class_oid,
+				  HFID * pruned_hfid)
+{
+  PRUNING_CONTEXT pinfo;
+  bool keep_pruning_context = false;
+  int error = NO_ERROR;
+
+  assert (pruned_class_oid != NULL);
+  assert (pruned_hfid != NULL);
+  assert (pruning_type != DB_NOT_PARTITIONED_CLASS);
+
+  if (pcontext == NULL)
+    {
+      /* set it to point to pinfo so that we use the same variable */
+      pcontext = &pinfo;
+
+      (void) partition_init_pruning_context (pcontext);
+      error = partition_load_pruning_context (thread_p, class_oid, pruning_type, pcontext);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+  else
+    {
+      keep_pruning_context = true;
+
+      if (pcontext->partitions == NULL)
+	{
+	  error = partition_load_pruning_context (thread_p, class_oid, pruning_type, pcontext);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+    }
+
+  if (pcontext->partitions == NULL)
+    {
+      /* no partitions, cleanup and exit */
+      goto cleanup;
+    }
+
+  error = partition_find_partition_for_attr_info (pcontext, class_oid, attr_info, pruned_class_oid, pruned_hfid, NULL);
+  if (error != NO_ERROR)
+    {
+      goto cleanup;
+    }
+
+  if (pruning_type == DB_PARTITION_CLASS && !OID_EQ (pruned_class_oid, &pcontext->selected_partition->class_oid))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INVALID_DATA_FOR_PARTITION, 0);
+      error = ER_INVALID_DATA_FOR_PARTITION;
+      goto cleanup;
+    }
+
+cleanup:
+  if (keep_pruning_context && error == NO_ERROR)
+    {
+      return NO_ERROR;
+    }
+
+  (void) partition_clear_pruning_context (pcontext);
+
+  return error;
+}
+
+/*
  * partition_load_uncached_pruning_context () - load the pruning context that
  *						 server-side loaddb uses to
- *						 check the rows loaded into a
- *						 class, without the partition
- *						 cache
+ *						 check or route the rows loaded
+ *						 into a class, without the
+ *						 partition cache
  * return : error code or NO_ERROR
  * thread_p (in)      : thread entry
  * class_oid (in)     : OID of the class the rows are loaded into
@@ -4416,15 +4645,19 @@ cleanup:
  *			then holds the context of its partitioned class, with
  *			class_oid as the selected partition.
  *			DB_PARTITIONED_CLASS if class_oid is a partitioned
- *			class, DB_NOT_PARTITIONED_CLASS otherwise; pinfo holds
+ *			class; pinfo then holds its context, with no selected
+ *			partition (partition_find_partition_for_load).
+ *			DB_NOT_PARTITIONED_CLASS otherwise; pinfo holds
  *			nothing then.
  * pinfo (in/out)     : pruning context
  *
- * Note: The caller holds no lock on the partitioned class, so the definition
- * read here may include the uncommitted changes of a concurrent DDL. It is
- * therefore never read from or written to the partition cache, which is
- * shared by all transactions; pinfo owns a private copy, which the caller
- * frees with partition_clear_pruning_context.
+ * Note: When class_oid is a partition, the caller holds no lock on the
+ * partitioned class, so the definition read here may include the uncommitted
+ * changes of a concurrent DDL. It is therefore never read from or written to
+ * the partition cache, which is shared by all transactions; pinfo owns a
+ * private copy, which the caller frees with partition_clear_pruning_context.
+ * A partitioned class is read the same way, although the caller's lock on it
+ * keeps its definition from changing.
  * A definition that does not include class_oid, or a hash definition whose
  * partition count does not match its size (an ADD or COALESCE PARTITION in
  * progress), fails with ER_PARTITION_WORK_FAILED.
@@ -4456,10 +4689,10 @@ partition_load_uncached_pruning_context (THREAD_ENTRY * thread_p, const OID * cl
 
   if (pinfo->partitions != NULL)
     {
-      *pruning_type = DB_PARTITIONED_CLASS;
-      partition_clear_pruning_context (pinfo);
-      partition_init_pruning_context (pinfo);
-      return NO_ERROR;
+      /* class_oid is the partitioned class: its rows are routed to all of its partitions */
+      COPY_OID (&pinfo->root_oid, class_oid);
+      pinfo->pruning_type = DB_PARTITIONED_CLASS;
+      goto load_definition;
     }
 
   error = partition_find_root_class_oid (thread_p, class_oid, &pinfo->root_oid);
@@ -4505,6 +4738,7 @@ partition_load_uncached_pruning_context (THREAD_ENTRY * thread_p, const OID * cl
       goto error_return;
     }
 
+load_definition:
   master = &pinfo->partitions[0];
   error = partition_load_partition_predicate (pinfo, master);
   if (error != NO_ERROR)
@@ -4520,7 +4754,8 @@ partition_load_uncached_pruning_context (THREAD_ENTRY * thread_p, const OID * cl
        * such a DDL is in progress. This does happen: the DDL locks the partitions it has already fetched only with
        * SCH_S before it changes the list, which does not conflict with the caller's lock. Hashing with this
        * definition could accept a row of another partition, and the caller cannot wait for the DDL, which waits for
-       * the caller's lock; so the load fails. */
+       * the caller's lock; so the load fails. When class_oid is the partitioned class itself, the caller's lock on it
+       * keeps such a DDL from starting, and the check always passes. */
       db_make_null (&hash_size);
       error = db_set_get (master->values, 1, &hash_size);
       if (error != NO_ERROR)
@@ -4543,7 +4778,7 @@ partition_load_uncached_pruning_context (THREAD_ENTRY * thread_p, const OID * cl
   pinfo->attr_id = partition_get_attribute_id (pinfo->partition_pred->func_regu);
   pinfo->is_from_cache = false;
 
-  *pruning_type = DB_PARTITION_CLASS;
+  *pruning_type = pinfo->pruning_type;
 
   return NO_ERROR;
 
@@ -4614,7 +4849,7 @@ partition_check_record_for_partition (PRUNING_CONTEXT * pcontext, const OID * cl
       OID_SET_NULL (&pruned_class_oid);
       HFID_SET_NULL (&pruned_hfid);
       error = partition_find_partition_for_record (pcontext, class_oid, recdes, &pruned_class_oid, &pruned_hfid,
-						   pending);
+						   pending, NULL);
 
       pcontext->partitions = partitions;
       pcontext->count = count;
@@ -4643,7 +4878,8 @@ partition_check_record_for_partition (PRUNING_CONTEXT * pcontext, const OID * cl
   OID_SET_NULL (&pruned_class_oid);
   HFID_SET_NULL (&pruned_hfid);
 
-  error = partition_find_partition_for_record (pcontext, class_oid, recdes, &pruned_class_oid, &pruned_hfid, pending);
+  error =
+    partition_find_partition_for_record (pcontext, class_oid, recdes, &pruned_class_oid, &pruned_hfid, pending, NULL);
   if (pcontext->error_code != NO_ERROR)
     {
       goto internal_error;
@@ -4683,6 +4919,148 @@ error_return:
     }
 
   return error;
+}
+
+/*
+ * partition_find_partition_for_load_attr_info () - choose the partition of a row loaded into a partitioned class from
+ *						     its attribute values, before its record is built
+ * return : error code or NO_ERROR
+ * pcontext (in)  : pruning context loaded with DB_PARTITIONED_CLASS
+ * attr_info (in) : attribute values of the row, the partition key included
+ * partition_pos (out) : position of the chosen partition, so that it is pcontext->partitions[*partition_pos + 1]
+ *
+ * Note: building the record stores its Internal LOB values in the LOB file of a class, so server-side loaddb picks
+ *	 the partition first; partition_find_partition_for_load () then routes the record to the same partition.
+ */
+int
+partition_find_partition_for_load_attr_info (PRUNING_CONTEXT * pcontext, HEAP_CACHE_ATTRINFO * attr_info,
+					     int *partition_pos)
+{
+  OID partition_oid;
+  HFID partition_hfid;
+  int error;
+
+  assert (pcontext != NULL && attr_info != NULL && partition_pos != NULL);
+  assert (pcontext->pruning_type == DB_PARTITIONED_CLASS && pcontext->partitions != NULL);
+
+  /* a previous record may have left an internal pruning error in the reused context */
+  pcontext->error_code = NO_ERROR;
+
+  OID_SET_NULL (&partition_oid);
+  HFID_SET_NULL (&partition_hfid);
+  error = partition_find_partition_for_attr_info (pcontext, &pcontext->root_oid, attr_info, &partition_oid,
+						  &partition_hfid, partition_pos);
+  if (error != NO_ERROR && !er_has_error ())
+    {
+      /* some pruning failures return an error code without setting an error */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
+      error = ER_PARTITION_WORK_FAILED;
+    }
+
+  return error;
+}
+
+/*
+ * partition_find_partition_for_load () - choose the partition of a record
+ *					   loaded into a partitioned class
+ * return : error code or NO_ERROR
+ * pcontext (in)  : pruning context loaded with DB_PARTITIONED_CLASS
+ * recdes (in/out): record built with the representation of the partitioned
+ *		    class; its representation id is changed to that of the
+ *		    chosen partition
+ * pending (in)   : owner of the out-of-row values a pending record refers to, or NULL
+ * first_pos (in) : position of a partition to check first, so that it is
+ *		    pcontext->partitions[first_pos + 1], or -1
+ * partition_pos (out)  : position of the chosen partition, so that it is
+ *			  pcontext->partitions[*partition_pos + 1]
+ *
+ * Note: A record that belongs to no partition fails with ER_PARTITION_NOT_EXIST,
+ * as an INSERT does. Like partition_check_record_for_partition, this function
+ * never clears the pruning context, so the caller can route many records with
+ * one context and must clear it itself.
+ * A range or list record is checked against the definition of the partition
+ * of first_pos alone before all partitions are searched, as
+ * partition_check_record_for_partition does, so that a record that is likely
+ * to belong to that partition is not compared with the partitions before it.
+ * A hash record is not, since its partition is computed at once.
+ */
+int
+partition_find_partition_for_load (PRUNING_CONTEXT * pcontext, RECDES * recdes, const heap_pending_record * pending,
+				   int first_pos, int *partition_pos)
+{
+  OR_PARTITION *partitions = NULL;
+  OID partition_oid;
+  HFID partition_hfid;
+  int count = 0;
+  int pos = -1;
+  int error = NO_ERROR;
+
+  assert (pcontext != NULL && recdes != NULL && partition_pos != NULL);
+  assert (pcontext->pruning_type == DB_PARTITIONED_CLASS && pcontext->partitions != NULL);
+  assert (first_pos >= -1 && first_pos < PARTITIONS_COUNT (pcontext));
+
+  /* a previous record may have left an internal pruning error in the reused context */
+  pcontext->error_code = NO_ERROR;
+
+  if (first_pos >= 0 && pcontext->partition_type != DB_PARTITION_HASH)
+    {
+      /* Prune with that partition as the only partition: partitions[0] is not read by pruning, so it may be any
+       * element. The context must be restored before returning, since it is freed through partitions. */
+      partitions = pcontext->partitions;
+      count = pcontext->count;
+      pcontext->partitions = partitions + first_pos;
+      pcontext->count = 2;
+
+      OID_SET_NULL (&partition_oid);
+      HFID_SET_NULL (&partition_hfid);
+      error = partition_find_partition_for_record (pcontext, &pcontext->root_oid, recdes, &partition_oid,
+						   &partition_hfid, pending, &pos, false);
+
+      pcontext->partitions = partitions;
+      pcontext->count = count;
+
+      if (error == NO_ERROR)
+	{
+	  assert (pos == 0 && OID_EQ (&partition_oid, &partitions[first_pos + 1].class_oid));
+	  *partition_pos = first_pos;
+	  return NO_ERROR;
+	}
+
+      if (pcontext->error_code != NO_ERROR || error != ER_PARTITION_NOT_EXIST)
+	{
+	  /* not a record of another partition, but an error of pruning itself */
+	  if (!er_has_error () || pcontext->error_code != NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
+	      error = ER_PARTITION_WORK_FAILED;
+	    }
+	  return error;
+	}
+
+      /* the record does not belong to that partition, which set no error: search all partitions */
+      pcontext->error_code = NO_ERROR;
+      pos = -1;
+    }
+
+  OID_SET_NULL (&partition_oid);
+  HFID_SET_NULL (&partition_hfid);
+  error = partition_find_partition_for_record (pcontext, &pcontext->root_oid, recdes, &partition_oid,
+					       &partition_hfid, pending, &pos);
+  if (error != NO_ERROR)
+    {
+      if (!er_has_error ())
+	{
+	  /* some pruning failures return an error code without setting an error */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
+	  error = ER_PARTITION_WORK_FAILED;
+	}
+      return error;
+    }
+
+  assert (pos >= 0 && pos < PARTITIONS_COUNT (pcontext));
+  *partition_pos = pos;
+
+  return NO_ERROR;
 }
 
 /*
@@ -4788,7 +5166,8 @@ partition_prune_update (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES *
       goto cleanup;
     }
 
-  error = partition_find_partition_for_record (pcontext, class_oid, recdes, pruned_class_oid, pruned_hfid, pending);
+  error =
+    partition_find_partition_for_record (pcontext, class_oid, recdes, pruned_class_oid, pruned_hfid, pending, NULL);
   if (error != NO_ERROR)
     {
       goto cleanup;
