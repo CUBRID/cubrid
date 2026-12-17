@@ -17562,8 +17562,8 @@ qexec_batch_filter_eligible (const XASL_NODE * xasl)
  * A hash GROUP BY keeps one aggregate row per group: the table's AGGREGATE_HASH_VALUE with its accumulators
  * (SUM_ACC the word sum), and a parallel worker's table is merged by the coordinator through the partial lists as
  * before.  Each worker's node indexes its own table, at most four slots of 32 bytes a group.  The index is kept out
- * of hash_size; its slots and its key blocks each stop at half the budget, and an index that would pass either goes
- * off. */
+ * of hash_size; its slots and its key blocks each stop at half the budget, and an index that would pass either starts
+ * over with the groups to come (a stream of new groups keeps its recent ones). */
 
 #define QEXEC_GBY_INDEX_MIN (1024)	/* the index's slots at first (a power of two); it doubles past half full */
 #define QEXEC_GBY_KEY_MAX (256)
@@ -17857,6 +17857,8 @@ qexec_gby_index_clear (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
   assert (st->n_pend == 0);
   if (st->n_entries == 0)
     {
+      /* removals leave their key blocks behind */
+      qexec_gby_keys_release (thread_p, &st->keys);
       return;
     }
   st->n_clears++;
@@ -17916,7 +17918,7 @@ qexec_gby_index_remove (QEXEC_BATCH_GBY * st, unsigned int i)
 
 /*
  * qexec_gby_index_grow () - twice the slots, each entry rehashed from its stored hash
- *   return: false when the slots would pass half the budget or could not be allocated
+ *   return: false when the slots could not be allocated
  *   st(in): the node, no row pending
  */
 static bool
@@ -17926,11 +17928,7 @@ qexec_gby_index_grow (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
   QEXEC_GBY_ENTRY *index;
   unsigned int k, i;
 
-  assert (st->n_pend == 0);
-  if (n > qexec_gby_index_max_slots ())
-    {
-      return false;
-    }
+  assert (st->n_pend == 0 && n <= qexec_gby_index_max_slots ());
   index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * n);
   if (index == NULL)
     {
@@ -17963,7 +17961,7 @@ qexec_gby_index_grow (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
 
 /*
  * qexec_gby_index_add () - index the group the row path just put the row in, under the row's bytes
- *   return: false when the index or its key blocks could not grow (the node goes off)
+ *   return: false when the index could not be allocated (the node goes off); an index at its cap starts over
  *   st(in): the node, no row pending
  *   ctx(in): its table
  *   key(in): the row's key bytes
@@ -18012,13 +18010,20 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
        * case-insensitive collation): a group has at most one entry, so this row's bytes replace it */
       qexec_gby_index_remove (st, (unsigned int) value->batch_slot);
     }
-  if ((unsigned int) (st->n_entries + 1) * 2 > st->mask + 1 && !qexec_gby_index_grow (thread_p, st))
+  if ((unsigned int) (st->n_entries + 1) * 2 > st->mask + 1)
     {
-      return false;
+      if ((st->mask + 1) * 2 > qexec_gby_index_max_slots ())
+	{
+	  qexec_gby_index_clear (thread_p, st);
+	}
+      else if (!qexec_gby_index_grow (thread_p, st))
+	{
+	  return false;
+	}
     }
   if (len > QEXEC_GBY_KEY_INLINE && qexec_gby_keys_full (&st->keys, len))
     {
-      return false;
+      qexec_gby_index_clear (thread_p, st);
     }
   for (i = h & st->mask; st->index[i].len >= 0; i = (i + 1) & st->mask)
     ;
@@ -18579,7 +18584,7 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
 	}
       if (len >= 0 && ctx->tuple_count == tuples_before + 1 && !qexec_gby_index_add (thread_p, st, ctx, key, len, h))
 	{
-	  /* the row went into the table (not to a top-N heap or a retried big tuple), but the index cannot grow */
+	  /* the row went into the table (not to a top-N heap or a retried big tuple), but no memory for the index */
 	  er_clear ();
 	  st->off = true;
 	  qexec_gby_index_clear (thread_p, st);
