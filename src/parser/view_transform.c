@@ -8943,6 +8943,8 @@ mq_translate_select (PARSER_CONTEXT * parser, PT_NODE * select_statement)
       /* we can't process analytics and aggregates in the same statement; we must build a subquery for the aggregation
        * and keep the parent statement for the analytics */
       mq_rewrite_aggregate_as_derived (parser, select_statement);
+      /* LIMIT was left for the analytic functions of the parent statement */
+      pt_rewrite_select_limit (parser, select_statement);
       mq_reset_ids_in_statement (parser, select_statement);
 
       /* the USING INDEX clause moved to the derived table, where mq_translate_local () does not look for it */
