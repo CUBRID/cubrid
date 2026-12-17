@@ -904,7 +904,7 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	    {
 	      pt_desired_type = p->type_enum;
 
-	      if (pt_desired_type == PT_TYPE_BLOB || pt_desired_type == PT_TYPE_CLOB)
+	      if (PT_IS_LOB_FAMILY_TYPE (pt_desired_type))
 		{
 		  error = ER_INTERFACE_NOT_SUPPORTED_OPERATION;
 		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
@@ -1552,7 +1552,7 @@ lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count)
     {
       attr = &class_->attributes[i];
 
-      if (TP_IS_LOB_TYPE (attr->type->id))
+      if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	{
 	  lob_attrid_arr_length++;
 	}
@@ -1583,7 +1583,7 @@ lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count)
     {
       attr = &class_->attributes[i];
 
-      if (TP_IS_LOB_TYPE (attr->type->id))
+      if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	{
 	  lob_attrid_arr[index++] = attr->id;
 	}
@@ -1625,7 +1625,7 @@ lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name)
 
       if (strcmp (attr.header.name, attr_name) == 0)
 	{
-	  if (TP_IS_LOB_TYPE (attr.type->id))
+	  if (TP_IS_LOBFILE_TYPE (attr.type->id))
 	    {
 	      HFID lob_hfid = class_->header.ch_heap;
 	      int lob_attrid_arr[1] = { attr.id };
@@ -4817,6 +4817,23 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
   for (att = (DB_ATTRIBUTE *) db_get_attributes_force (obj); att != NULL; att = db_attribute_next (att))
     {
       n_atts++;
+    }
+
+  if (do_histogram == DO_HISTOGRAM_DROP && n_atts > 0)
+    {
+      /* one request tells whether any column has a row; without one the loop would ask the server once to three
+       * times per column for nothing (CBRD-28750) */
+      bool has_histogram = false;
+
+      error = sm_class_has_histograms (obj, &has_histogram);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      if (!has_histogram)
+	{
+	  n_atts = 0;
+	}
     }
 
   /* Walk the attributes by position, re-reading the list each time, and keep the name in a
@@ -8489,7 +8506,7 @@ validate_attribute_domain (PARSER_CONTEXT * parser, PT_NODE * attribute, const b
 		    PT_NODE *elem;
 		    for (elem = dtyp; elem != NULL; elem = elem->next)
 		      {
-			if (PT_IS_LOB_TYPE (elem->type_enum))
+			if (PT_IS_LOB_FAMILY_TYPE (elem->type_enum))
 			  {
 			    PT_ERRORmf2 (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC,
 					 MSGCAT_SEMANTIC_INVALID_SET_ELEMENT, pt_show_type_enum (attribute->type_enum),
@@ -8858,7 +8875,7 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
       TP_DOMAIN *elem;
       for (elem = column->domain->setdomain; elem != NULL; elem = elem->next)
 	{
-	  if (TP_DOMAIN_TYPE (elem) == DB_TYPE_BLOB || TP_DOMAIN_TYPE (elem) == DB_TYPE_CLOB)
+	  if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (elem)) || TP_IS_LOBFILE_TYPE (TP_DOMAIN_TYPE (elem)))
 	    {
 	      PT_TYPE_ENUM elem_type, set_type;
 	      elem_type = pt_db_to_type_enum (TP_DOMAIN_TYPE (elem));
@@ -14959,7 +14976,7 @@ check_att_chg_allowed (const char *att_name, const PT_TYPE_ENUM t, const SM_ATTR
   /* NOT NULL : gaining is not always allowed */
   if (is_att_prop_set (attr_chg_prop->p[P_NOT_NULL], ATT_CHG_PROPERTY_GAINED))
     {
-      if (t == PT_TYPE_BLOB || t == PT_TYPE_CLOB)
+      if (PT_IS_LOB_FAMILY_TYPE (t))
 	{
 	  error = ER_SM_NOT_NULL_NOT_ALLOWED;
 	  *new_attempt = false;
@@ -15784,6 +15801,7 @@ get_hard_default_for_type (PT_TYPE_ENUM type)
 
     case PT_TYPE_CHAR:
     case PT_TYPE_VARCHAR:
+    case PT_TYPE_CLOB:
       return empty_str;
 
     case PT_TYPE_SET:
@@ -15793,6 +15811,7 @@ get_hard_default_for_type (PT_TYPE_ENUM type)
 
     case PT_TYPE_BIT:
     case PT_TYPE_VARBIT:
+    case PT_TYPE_BLOB:
       return empty_bit;
     case PT_TYPE_LOGICAL:
     case PT_TYPE_NONE:
@@ -15804,8 +15823,8 @@ get_hard_default_for_type (PT_TYPE_ENUM type)
     case PT_TYPE_MIDXKEY:
     case PT_TYPE_COMPOUND:
     case PT_TYPE_RESULTSET:
-    case PT_TYPE_BLOB:
-    case PT_TYPE_CLOB:
+    case PT_TYPE_BFILE:
+    case PT_TYPE_CFILE:
     case PT_TYPE_ELO:
       return NULL;
     case PT_TYPE_JSON:
