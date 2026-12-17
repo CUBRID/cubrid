@@ -782,6 +782,9 @@ mq_compute_authorization (DB_OBJECT * class_object)
       return auth;
     }
 
+  /* a missing authorization is not an error of the statement */
+  er_stack_push ();
+
   if (db_check_authorization (class_object, DB_AUTH_SELECT) == NO_ERROR)
     {
       auth = (DB_AUTH) (auth + DB_AUTH_SELECT);
@@ -798,6 +801,8 @@ mq_compute_authorization (DB_OBJECT * class_object)
     {
       auth = (DB_AUTH) (auth + DB_AUTH_DELETE);
     }
+
+  er_stack_pop ();
 
   return auth;
 }
@@ -2617,6 +2622,7 @@ mq_is_numbering_column_read_in_subquery (PARSER_CONTEXT * parser, PT_NODE * subq
  *  - NOT SELECT node (UNION, DIFFERENCE, INTERSECTION)
  *  - is value query
  *  - has 'for update'
+ *  - has click counters
  *  - is correlated subquery
  *  - is CTE query
  *  - has NOT 'FROM'
@@ -2846,6 +2852,12 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
       /* not pushable */
       return NON_PUSHABLE;
     }
+  /* check for click counters, whose columns must stay even when the main query does not refer to them */
+  if (subquery->flag.is_click_counter)
+    {
+      /* not pushable */
+      return NON_PUSHABLE;
+    }
   /* check for correlated subquery */
   if (pt_is_correlated_subquery (subquery))
     {
@@ -3007,6 +3019,7 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
  *  - has distinct
  *  - has method
  *  - sub query's select list has define_vars ':='
+ *  - sub query has click counters
  */
 static PUSHABLE_TYPE
 mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery)
@@ -3055,6 +3068,13 @@ mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NOD
 
   /* check for CONNECT BY */
   if (mainquery->info.query.q.select.connect_by || subquery->info.query.q.select.connect_by)
+    {
+      /* not pushable */
+      return NON_PUSHABLE;
+    }
+
+  /* check for click counters, whose columns must stay even when the main query does not refer to them */
+  if (subquery->flag.is_click_counter)
     {
       /* not pushable */
       return NON_PUSHABLE;
@@ -4410,8 +4430,24 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 
 		  if (check_click_counter_update_auth)
 		    {
+		      PT_NODE *click_counters = NULL;
+		      PT_NODE *col;
+
+		      for (col = pt_get_select_list (parser, tree); col != NULL; col = col->next)
+			{
+			  if (col->node_type == PT_EXPR
+			      && (col->info.expr.op == PT_INCR || col->info.expr.op == PT_DECR)
+			      && col->info.expr.arg1->node_type == PT_NAME
+			      && col->info.expr.arg1->info.name.spec_id == class_spec->info.spec.id)
+			    {
+			      click_counters = parser_append_node (parser_copy_tree (parser, col), click_counters);
+			    }
+			}
+
 		      /* the view must allow the UPDATE that the click counter does, and its query is fetched as for SELECT */
-		      (void) mq_fetch_subqueries_for_update (parser, entity, PT_PARTIAL_SELECT, DB_AUTH_UPDATE);
+		      (void) mq_fetch_subqueries_for_update (parser, entity, PT_PARTIAL_SELECT, DB_AUTH_UPDATE,
+							     click_counters);
+		      parser_free_tree (parser, click_counters);
 		      if (pt_has_error (parser))
 			{
 			  return NULL;
@@ -7805,6 +7841,7 @@ mq_rewrite_query_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
   /* move query id # */
   new_query->info.query.id = query->info.query.id;
   new_query->flag.recompile = query->flag.recompile;
+  new_query->flag.is_click_counter = query->flag.is_click_counter;
   query->info.query.id = 0;
 
   return new_query;
@@ -11201,6 +11238,15 @@ mq_check_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * query)
 	{
 	  PT_ERRORf (parser, col, "Attribute of derived class is not permitted in %s()",
 		     (col->info.expr.op == PT_INCR ? "INCR" : "DECR"));
+	}
+    }
+
+  /* a rewrite may have wrapped the query that holds the click counters in a derived table */
+  for (spec = query->info.query.q.select.from; spec != NULL && !pt_has_error (parser); spec = spec->next)
+    {
+      if (spec->info.spec.derived_table_type == PT_IS_SUBQUERY)
+	{
+	  mq_check_click_counter_targets (parser, spec->info.spec.derived_table);
 	}
     }
 }
@@ -17548,6 +17594,7 @@ mq_rewrite_order_dependent_query (PARSER_CONTEXT * parser, PT_NODE * select, int
   parent->info.query.scan_op_type = select->info.query.scan_op_type;
   parent->info.query.oids_included = select->info.query.oids_included;
   parent->type_enum = select->type_enum;
+  parent->flag.is_click_counter = select->flag.is_click_counter;
 
   /*
    * we now have the original SELECT (with both order dependent and order

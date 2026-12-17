@@ -10547,7 +10547,7 @@ pt_move_subinsert_class_oids (XASL_NODE * xasl)
  *					writes, except a partitioned class, which pt_Click_counter_class_oids holds
  *   return: NO_ERROR or ER_FAILED
  *   top_xasl(in/out): the top XASL of the query
- *   xasl(in): the XASL whose click counters are added, the operands of a set operation included
+ *   xasl(in): the XASL whose click counters are added, the operands of a set operation and the derived tables included
  */
 static int
 pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl)
@@ -10580,6 +10580,16 @@ pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl)
 	  return error;
 	}
       return pt_add_click_counter_class_oids (top_xasl, xasl->proc.union_.right);
+    }
+
+  /* a rewrite may have wrapped the query that holds the click counters in a derived table */
+  for (XASL_NODE * aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
+    {
+      error = pt_add_click_counter_class_oids (top_xasl, aptr);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   return NO_ERROR;
