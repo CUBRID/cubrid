@@ -1244,7 +1244,7 @@ logwr_bgarv_catch_up (void)
 
   bg_arv_info->current_page_id = to_pageid - 1;
   logwr_er_log ("background archiving current_page_id[%lld], from_pageid[%lld], to_pageid[%lld]",
-		bg_arv_info->current_page_id, from_pageid, to_pageid);
+		(long long) bg_arv_info->current_page_id, (long long) from_pageid, (long long) to_pageid);
 
   return logwr_flush_bgarv_header_page (false);
 }
