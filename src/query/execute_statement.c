@@ -13804,6 +13804,7 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
   INT64 count = 0;
   QUERY_ID query_id_self = parser->query_id;
   QFILE_LIST_ID *list_id = NULL;
+  bool keep_query = false;	/* the query ends with the result, which still reads the keys from the list */
 
   XASL_STREAM stream;
 
@@ -13891,6 +13892,7 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
       if (parser->flag.return_generated_keys)
 	{
 	  statement->etc = (void *) list_id;
+	  keep_query = (error >= NO_ERROR);
 	}
       else
 	{
@@ -13898,7 +13900,10 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
-  pt_end_query (parser, query_id_self);
+  if (!keep_query)
+    {
+      pt_end_query (parser, query_id_self);
+    }
 
   /* mark the end of another level of xasl packing */
   pt_exit_packing_buf ();
@@ -16553,12 +16558,11 @@ do_execute_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
       err = list_id->tuple_cnt;
       if (parser->flag.return_generated_keys)
 	{
+	  /* the query ends with the result, which still reads the keys from the list */
 	  statement->etc = (void *) list_id;
+	  return err;
 	}
-      else
-	{
-	  cursor_free_self_list_id (list_id);
-	}
+      cursor_free_self_list_id (list_id);
     }
 
   /* end the query; reset query_id and call qmgr_end_query() */
