@@ -1547,14 +1547,13 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
  *   targets(out): the copy; hb_ping_targets_free () frees it
  *
  * NOTE: the caller holds hb_Cluster->lock. A host of the cluster tells nothing about the network: it is marked
- *       HB_PING_USELESS_HOST here and is not pinged.
+ *       HB_PING_USELESS_HOST here, and hb_ping_targets_check () does not ping it.
  */
 static int
 hb_ping_targets_copy (HB_PING_TARGETS * targets)
 {
   HB_PING_HOST_ENTRY *ping_host, *target;
   HB_NODE_ENTRY *node;
-  char buf[CUB_MAXHOSTNAMELEN + 64];
   size_t size;
 
   memset (targets, 0, sizeof (*targets));
@@ -1588,10 +1587,6 @@ hb_ping_targets_copy (HB_PING_TARGETS * targets)
 	{
 	  if (are_hostnames_equal (target->host_name, node->host_name))
 	    {
-	      /* PING Host is same as cluster's host name */
-	      snprintf (buf, sizeof (buf), "Useless %sPING host name %s", targets->is_tcp_ping ? "TCP " : "",
-			target->host_name);
-	      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, buf);
 	      target->ping_result = HB_PING_USELESS_HOST;
 	      break;
 	    }
@@ -1608,19 +1603,27 @@ hb_ping_targets_copy (HB_PING_TARGETS * targets)
  *   targets(in/out): sets the result of each host it checks, and num_checked
  *   stop_at_success(in): stop at the first host that answers
  *
- * NOTE: it does not need hb_Cluster->lock; call it without the lock, since a ping can take seconds.
+ * NOTE: it does not need hb_Cluster->lock, and its callers release the lock, since a ping can take seconds.
  */
 static bool
 hb_ping_targets_check (HB_PING_TARGETS * targets, bool stop_at_success)
 {
   HB_PING_HOST_ENTRY *target;
+  char buf[CUB_MAXHOSTNAMELEN + 64];
   bool success = false;
   int i;
 
   for (i = 0; i < targets->num_hosts; i++)
     {
       target = &targets->hosts[i];
-      if (target->ping_result != HB_PING_USELESS_HOST)
+      if (target->ping_result == HB_PING_USELESS_HOST)
+	{
+	  /* PING Host is same as cluster's host name */
+	  snprintf (buf, sizeof (buf), "Useless %sPING host name %s", targets->is_tcp_ping ? "TCP " : "",
+		    target->host_name);
+	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, buf);
+	}
+      else
 	{
 	  if (!targets->is_tcp_ping)
 	    {
@@ -5974,7 +5977,8 @@ hb_reload_config (void)
       goto new_config_error;
     }
 
-  /* a failover or another reload may have changed the current lists while the lock was released */
+  /* the score and failover jobs and the heartbeat reader may have changed the master and the node states while the
+   * lock was released */
   hb_cluster_take_config (&current_config);
   hb_cluster_put_config (&new_config);
 
@@ -7226,7 +7230,8 @@ hb_disable_er_log (int reason, const char *msg_fmt, ...)
  * hb_check_ping -
  *   return : int
  *
- * NOTE: it runs without hb_Cluster->lock. hb_ping_targets_copy () has skipped the hosts of the cluster.
+ * NOTE: it does not need hb_Cluster->lock. hb_ping_targets_copy () has marked the hosts of the cluster, which are not
+ *       pinged.
  */
 static int
 hb_check_ping (const char *host)
@@ -7279,7 +7284,8 @@ hb_check_ping (const char *host)
  * hb_check_tcp_ping -
  *   return : int
  *
- * NOTE: it runs without hb_Cluster->lock. hb_ping_targets_copy () has skipped the hosts of the cluster.
+ * NOTE: it does not need hb_Cluster->lock. hb_ping_targets_copy () has marked the hosts of the cluster, which are not
+ *       pinged.
  */
 static int
 hb_check_tcp_ping (const char *host, int port, int timeout)
