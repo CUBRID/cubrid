@@ -327,8 +327,10 @@ dblink_2pc_recovery_callback (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg
 
   /* The participants of a transaction that recovery left prepared (in doubt) wait for the decision of its outside
    * coordinator, which the commit or rollback of that transaction delivers (log_2pc_dblink_end_prepared ()). Its
-   * rows read 'P', or 'C' if the snapshot sees its update: neither is a decision yet. */
-  if (log_2pc_is_prepared_global_tran (thread_p, row_data->gtrid))
+   * rows read 'P', or 'C' if the snapshot sees its update: neither is a decision yet. Its rows are the ones it wrote,
+   * not every row of its gtrid: an earlier transaction with the same gtrid may have left rows whose decision is
+   * here to deliver. */
+  if (log_2pc_is_prepared_mvccid (thread_p, row_data->insert_mvccid))
     {
       return true;
     }

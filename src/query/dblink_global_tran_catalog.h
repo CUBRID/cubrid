@@ -30,6 +30,7 @@
 #endif
 
 #include "thread_compat.hpp"
+#include "storage_common.h"
 
 #ifdef CCI_XA
 
@@ -43,6 +44,7 @@ struct dblink_global_tran_row
   char user_name[DB_MAX_USER_LENGTH + 1];
   char password[DB_MAX_PASSWORD_LENGTH + 1];
   char state;			/* 'P', 'A', 'C' */
+  MVCCID insert_mvccid;		/* the transaction that wrote this version of the row */
 };
 
 /*
@@ -80,8 +82,8 @@ extern int dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink
 /*
  * The same, for the rows of one global transaction only.
  */
-extern int dblink_global_tran_scan_gtrid (THREAD_ENTRY * thread_p, int gtrid, dblink_global_tran_scan_callback callback,
-					  void *arg);
+extern int dblink_global_tran_scan_own_rows (THREAD_ENTRY * thread_p, int gtrid, MVCCID mvccid,
+					     dblink_global_tran_scan_callback callback, void *arg);
 
 #endif /* CCI_XA */
 

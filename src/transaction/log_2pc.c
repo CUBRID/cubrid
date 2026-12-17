@@ -3325,8 +3325,11 @@ log_2pc_dblink_collect_row (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg)
  *	 Rows that cannot be read are not lost: the next restart delivers what they read then (a 'C' of a committed
  *	 transaction, or the abort of a 'P').
  *	 A transaction whose own prepare failed after its participants prepared (log_2pc_prepare_global_tran ()) is
- *	 still active, and its participants have left its DBLink list already: it is read the same way, by its gtrid.
- *	 Any other transaction with a gtrid has no row (log_2pc_commit_first_phase () ends its own rows).
+ *	 still active, and its participants have left its DBLink list already: it is read the same way.
+ *	 Only the rows the transaction wrote itself are read, not every row of its gtrid: the rows of an earlier
+ *	 transaction with the same gtrid may still wait for their decision (dblink_global_tran_scan_own_rows ()).
+ *	 A transaction that wrote no row (no DBLink participant, or log_2pc_commit_first_phase () ended its rows)
+ *	 reads none.
  */
 void
 log_2pc_dblink_collect_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_DBLINK_PREPARED * prepared)
@@ -3334,13 +3337,16 @@ log_2pc_dblink_collect_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2
   memset (prepared, 0, sizeof (LOG_2PC_DBLINK_PREPARED));
   prepared->gtrid = LOG_2PC_NULL_GTRID;
 
-  if (tdes->gtrid == LOG_2PC_NULL_GTRID || !(LOG_ISTRAN_2PC_PREPARE (tdes) || LOG_ISTRAN_ACTIVE (tdes)))
+  if (tdes->gtrid == LOG_2PC_NULL_GTRID || !(LOG_ISTRAN_2PC_PREPARE (tdes) || LOG_ISTRAN_ACTIVE (tdes))
+      || !MVCCID_IS_VALID (tdes->mvccinfo.id))
     {
+      /* without an MVCCID the transaction wrote no row */
       return;
     }
 
   prepared->gtrid = tdes->gtrid;
-  if (dblink_global_tran_scan_gtrid (thread_p, tdes->gtrid, log_2pc_dblink_collect_row, prepared) != NO_ERROR
+  if (dblink_global_tran_scan_own_rows (thread_p, tdes->gtrid, tdes->mvccinfo.id, log_2pc_dblink_collect_row,
+					prepared) != NO_ERROR
       || prepared->error != NO_ERROR)
     {
       er_log_debug (ARG_FILE_LINE, "log_2pc_dblink_collect_prepared: gtrid = %d, the participants are left to the"
@@ -3402,20 +3408,24 @@ log_2pc_dblink_end_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_D
 }
 
 /*
- * log_2pc_is_prepared_global_tran - is a transaction of this server prepared with this global transaction id ?
+ * log_2pc_is_prepared_mvccid - is the transaction of this MVCCID prepared on this server ?
  *
  * return: true if so
  *
- *   gtrid(in): global transaction id
+ *   mvccid(in): the MVCCID of the transaction that wrote a _db_global_tran row
+ *
+ * Note: Asks by MVCCID, not by gtrid: a row of an earlier transaction with the same gtrid as a prepared one is not
+ *	 that transaction's, and waits for nothing (see dblink_global_tran_scan_own_rows ()). Recovery gives a
+ *	 prepared transaction its MVCCID back (log_2pc_restore_mvccid_from_locks ()).
  */
 bool
-log_2pc_is_prepared_global_tran (THREAD_ENTRY * thread_p, int gtrid)
+log_2pc_is_prepared_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid)
 {
   LOG_TDES *tdes;
   int i;
   bool found = false;
 
-  if (gtrid == LOG_2PC_NULL_GTRID)
+  if (!MVCCID_IS_VALID (mvccid))
     {
       return false;
     }
@@ -3424,7 +3434,7 @@ log_2pc_is_prepared_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
     {
       tdes = LOG_FIND_TDES (i);
-      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->gtrid == gtrid && LOG_ISTRAN_2PC_PREPARE (tdes))
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->mvccinfo.id == mvccid && LOG_ISTRAN_2PC_PREPARE (tdes))
 	{
 	  found = true;
 	  break;

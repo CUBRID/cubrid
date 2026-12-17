@@ -115,7 +115,7 @@ struct log_2pc_dblink_prepared
 void log_2pc_dblink_collect_prepared (THREAD_ENTRY * thread_p, log_tdes * tdes, LOG_2PC_DBLINK_PREPARED * prepared);
 void log_2pc_dblink_end_prepared (THREAD_ENTRY * thread_p, log_tdes * tdes, LOG_2PC_DBLINK_PREPARED * prepared,
 				  TRAN_STATE state);
-bool log_2pc_is_prepared_global_tran (THREAD_ENTRY * thread_p, int gtrid);
+bool log_2pc_is_prepared_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid);
 #endif /* CCI_XA */
 
 #endif // !_LOG_2PC_H_
