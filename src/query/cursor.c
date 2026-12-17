@@ -757,8 +757,13 @@ cursor_fetch_oids (CURSOR_ID * cursor_id_p, int oid_index, DB_FETCH_MODE instant
     {
       OR_GET_OID (&cursor_id_p->oid_set[i], &tmp_oid);
       cursor_id_p->mop_set[i] = ws_mop (&tmp_oid, (MOP) NULL);
-    }
 
+      /* before the fetch: it locks the class that the mop remembers, and a locked class counts as checked */
+      if (locator_refresh_class_of_instance (cursor_id_p->mop_set[i]) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
 
   if (oid_index == 1)
     {
