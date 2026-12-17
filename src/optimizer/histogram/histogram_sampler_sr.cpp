@@ -143,6 +143,11 @@ namespace
 	const char *peeked = recdes->data;
 
 	scan_cache->assign_recdes_to_area (*recdes, (size_t) recdes->length);
+	if (recdes->data == NULL)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) recdes->length);
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
 	std::memcpy (recdes->data, peeked, recdes->length);
       }
     return heap_attrinfo_read_dbvalues (thread_p, oid, recdes, attr_info);
