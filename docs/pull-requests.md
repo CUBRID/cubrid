@@ -7,6 +7,7 @@ Read this before you add a file, push, open or update a PR, comment `/run`, chan
 
 - Format PR titles to match `^\[[A-Z]+-[0-9]+\] .+` (`.github/actions/check-pr-title/action.yml`).
 - Keep an accepted Apache 2.0 header (`.github/workflows/license_headers/`) on checked extensions (`.c`, `.h`, `.cpp`, `.hpp`, `.C`, `.H`, `.CPP`, `.HPP`, `.ipp`, `.sh`, `.bat`, `.y`, `.l`, `.msg`). List a third-party file that keeps its own license in `.github/workflows/license_headers/license_check_ignore_files.txt`.
+- In a new file, put `Copyright 2016 CUBRID Corporation` on the line right after the comment opener. Do not add a `Copyright 2008 Search Solution Corporation` line or an empty comment line above the CUBRID line. Many older files have one or both, so do not copy the header of an existing file. The templates for this form are `apache_src4.txt` (`/* */` comment) and `apache_sh8.txt` (`#!/bin/bash` script) in `.github/workflows/license_headers/`. A checked file type with no such template (`.bat`, `.msg`, a `#!/bin/sh` script) uses its template without the Search Solution line. Files that the check does not cover, such as `CMakeLists.txt` and `.java`, also follow this rule. A file that you only modify keeps its header. A file that you make by moving code out of an existing file keeps the copyright lines of that file, the Search Solution line included, because section 4(c) of the Apache License 2.0 asks a derivative work to retain the copyright notices of its source.
 - Satisfy the CLA before merge.
 
 ## PR Static Checks
