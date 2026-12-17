@@ -89,6 +89,9 @@ typedef enum
 								 * hold the write of it that a checkpoint starts before
 								 * the gate of the build */
   FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL = 300004,	/* fail the first key insert of each online index load task */
+  FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD = 300005,	/* (FI_INSERTED only) hold an online index build before it
+							 * promotes its class lock, until another transaction writes
+							 * to the class */
 
   /* QUERY MANAGER (start number is 400000) */
   FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD = 400000,	/* hold a DELETE between the read of a subclass row's LOB
