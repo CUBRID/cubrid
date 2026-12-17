@@ -200,6 +200,7 @@ enum
 };
 #define APPLYINFO_FLAG_VERBOSE    1
 #define APPLYINFO_FLAG_REPLICA    2
+#define APPLYINFO_FLAG_PARALLEL   4
 #define APPLYINFO_LSA_LINE        "\001LSA"
 
 /* tde's requests: one for each of its operations */
@@ -2914,6 +2915,7 @@ applyinfo_thin (UTIL_FUNCTION_ARG * arg)
   bool check_applied_info, check_applied_info_temp, check_copied_info, check_copied_info_temp;
   bool check_master_info, check_master_info_temp, check_replica_info;
   bool verbose;
+  bool print_parallel_info;
   int error, flags, interval;
   INT64 pageid;
   float process_rate = 0.0f;
@@ -2969,12 +2971,19 @@ applyinfo_thin (UTIL_FUNCTION_ARG * arg)
   pageid = utility_get_option_bigint_value (arg_map, APPLYINFO_PAGE_S);
   verbose = utility_get_option_bool_value (arg_map, APPLYINFO_VERBOSE_S);
   dba_password = utility_get_option_string_value (arg_map, APPLYINFO_DBA_PASSWORD_S, 0);
+  /* --parallel adds the Parallel Apply Info section to the applied information, so it needs -a */
+  print_parallel_info = utility_get_option_bool_value (arg_map, APPLYINFO_PARALLEL_S);
+  if (print_parallel_info && !check_applied_info)
+    {
+      goto print_applyinfo_usage;
+    }
   interval = utility_get_option_int_value (arg_map, APPLYINFO_INTERVAL_S);
   if (interval < 0)
     {
       goto print_applyinfo_usage;
     }
-  flags = (verbose ? APPLYINFO_FLAG_VERBOSE : 0) | (check_replica_info ? APPLYINFO_FLAG_REPLICA : 0);
+  flags = ((verbose ? APPLYINFO_FLAG_VERBOSE : 0) | (check_replica_info ? APPLYINFO_FLAG_REPLICA : 0)
+	   | (print_parallel_info ? APPLYINFO_FLAG_PARALLEL : 0));
 
   replica_time_bound_str = prm_get_string_value (PRM_ID_HA_REPLICA_TIME_BOUND);
   if (check_replica_info && replica_time_bound_str != NULL
@@ -5730,6 +5739,7 @@ static const PARAM_ID util_Ha_applier_prm_ids[] = {
   PRM_ID_HA_REPL_FILTER_TYPE, PRM_ID_HA_REPL_FILTER_FILE, PRM_ID_HA_SQL_LOGGING, PRM_ID_HA_SQL_LOG_MAX_SIZE_IN_MB,
   PRM_ID_HA_SQL_LOG_MAX_COUNT, PRM_ID_HA_SQL_LOG_PATH, PRM_ID_HA_APPLYLOGDB_LOG_WAIT_TIME_IN_SECS,
   PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL, PRM_ID_DBFILES_PROTECT, PRM_ID_ER_LOG_DEBUG, PRM_ID_MAX_RECURSION_SQL_DEPTH,
+  PRM_ID_HA_APPLY_WORKER_COUNT, PRM_ID_HA_WRITESET_TRACE_LEVEL,
   PRM_ID_HA_MODE		/* last: not given to the thread */
 };
 
@@ -5828,7 +5838,8 @@ util_sv_applyinfo (const char *name, const int *iv, const char *const *sv)
 	}
       else if (sv[1] != NULL)
 	{
-	  error = la_get_applied_log_info (sv[0], sv[1], (iv[1] & APPLYINFO_FLAG_REPLICA) != 0, verbose, &lsa1);
+	  error = la_get_applied_log_info (sv[0], sv[1], (iv[1] & APPLYINFO_FLAG_REPLICA) != 0, verbose,
+					   (iv[1] & APPLYINFO_FLAG_PARALLEL) != 0, &lsa1);
 	}
       break;
     case APPLYINFO_REQ_COPIED:
@@ -7194,9 +7205,9 @@ util_ha_applylogdb_client (void *arg)
   db_set_lock_timeout (-1);
 
   /* a stop request interrupts the session's transaction, which may wait for a lock without a limit */
-  css_ha_group_set_tran_index (tm_Tran_index);
+  css_ha_group_add_tran_index (tm_Tran_index);
   error = la_apply_log_file (a->database_name, a->log_path, a->max_mem_size, a->ha_mode);
-  css_ha_group_set_tran_index (NULL_TRAN_INDEX);
+  css_ha_group_remove_tran_index (tm_Tran_index);
 
   return error;
 }

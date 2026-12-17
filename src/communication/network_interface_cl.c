@@ -516,7 +516,8 @@ bridge_exit_server (THREAD_ENTRY * thread_p)
 /*
  * modification_is_refused () - the check net_server_request makes before a request marked CHECK_DB_MODIFICATION
  *
- * return : true when the transaction may not write; ER_DB_NO_MODIFICATIONS is set, and exit_server rolls back
+ * return : true when the transaction may not write; ER_LOG_2PC_PREPARED_ONLY_END or ER_DB_NO_MODIFICATIONS is set,
+ *          and exit_server rolls back
  *
  * thread_p (in) : the thread that entered the server half
  */
@@ -525,6 +526,11 @@ modification_is_refused (THREAD_ENTRY * thread_p)
 {
   int error;
 
+  /* net_server_request refuses such a request in a prepared transaction first (CBRD-28900) */
+  if (xtran_refuse_in_prepared_tran (thread_p) != NO_ERROR)
+    {
+      return true;
+    }
   CHECK_MODIFICATION_NO_RETURN (thread_p, error);
   return error != NO_ERROR;
 }
@@ -900,7 +906,7 @@ locator_repl_force (LC_COPYAREA * copy_area, LC_COPYAREA ** reply_copy_area)
 
   if (modification_is_refused (thread_p))
     {
-      error_code = ER_DB_NO_MODIFICATIONS;
+      error_code = er_errid ();
     }
   else
     {
@@ -964,12 +970,16 @@ locator_force (LC_COPYAREA * copy_area, int num_ignore_error_list, int *ignore_e
 #if defined (SERVER_MODE)
   if (modification_is_refused (thread_p))
     {
-      error_code = ER_DB_NO_MODIFICATIONS;
+      error_code = er_errid ();
     }
   else
 #endif
     {
-      error_code = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);
+      error_code = xtran_refuse_in_prepared_tran (thread_p);
+      if (error_code == NO_ERROR)
+	{
+	  error_code = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);
+	}
     }
 
   exit_server (*thread_p);
@@ -2443,7 +2453,11 @@ tran_server_savepoint (const char *savept_name, LOG_LSA * savept_lsa)
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_TM_SERVER_SAVEPOINT);
   RETURN_IF_MODIFICATION_REFUSED (thread_p, ER_FAILED);
 
-  success = xtran_server_savepoint (thread_p, savept_name, savept_lsa);
+  success = xtran_refuse_in_prepared_tran (thread_p);
+  if (success == NO_ERROR)
+    {
+      success = xtran_server_savepoint (thread_p, savept_name, savept_lsa);
+    }
 
   exit_server (*thread_p);
 
@@ -2478,6 +2492,7 @@ tran_server_partial_abort (const char *savept_name, LOG_LSA * savept_lsa)
     }
   else
 #endif /* SERVER_MODE */
+  if (xtran_refuse_in_prepared_tran (thread_p) == NO_ERROR)
     {
       tran_state = xtran_server_partial_abort (thread_p, savept_name, savept_lsa);
     }
@@ -3800,7 +3815,7 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
 #if defined (SERVER_MODE)
   if (modification_is_refused (thread_p))
     {
-      error = ER_DB_NO_MODIFICATIONS;
+      error = er_errid ();
     }
   else
 #endif
@@ -4742,7 +4757,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 
   /* reallocate dbvals to use server allocation */
   DB_VALUE *server_db_values = qmgr_server_db_values (thread_p, dbval_cnt, dbvals, &error);
-  if (!error)
+  if (!error && xtran_refuse_in_prepared_tran (thread_p) == NO_ERROR)
     {
       /* call the server routine of query execute */
       save_query_request = sp_Sa_query_request;
@@ -4820,7 +4835,7 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
 
   /* CBRD-27583: an object as its OID, as qmgr_execute_query sends it */
   DB_VALUE *server_db_values = qmgr_server_db_values (thread_p, dbval_cnt, dbval_ptr, &error);
-  if (!error)
+  if (!error && xtran_refuse_in_prepared_tran (thread_p) == NO_ERROR)
     {
       sp_Sa_query_request = true;
       regu_result =
@@ -7120,7 +7135,11 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 	  }
       }
 #endif
-    req_error = executor.fetch_args_peek (args);
+    req_error = xtran_refuse_in_prepared_tran (thread_p);
+    if (req_error == NO_ERROR)
+      {
+	req_error = executor.fetch_args_peek (args);
+      }
     if (req_error == NO_ERROR)
       {
 	req_error = executor.execute (ret_value);

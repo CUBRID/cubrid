@@ -112,7 +112,12 @@ extern bool css_ha_group_stop_requested (void);
 extern bool css_ha_group_sleep (int msecs);
 extern void css_ha_group_no_restart (void);
 extern void css_ha_group_set_peer_fd (int fd);
-extern void css_ha_group_set_tran_index (int tran_index);
+/* the transactions of the applier's sessions (its coordinator's, its workers', its apply info thread's) */
+extern void css_ha_group_add_tran_index (int tran_index);
+extern void css_ha_group_remove_tran_index (int tran_index);
+/* a thread the group's thread makes works in the group (NULL: in none) */
+extern void *css_ha_group_current (void);
+extern void css_ha_group_adopt (void *group);
 
 extern void css_push_external_task (CSS_CONN_ENTRY * conn, cubthread::entry_task * task);
 extern void css_push_server_task (CSS_CONN_ENTRY & conn_ref, cubthread::task_submission_options options);

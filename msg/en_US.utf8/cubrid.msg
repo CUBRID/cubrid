@@ -1544,7 +1544,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1414 Column "%1$s" of "%2$s" already has a sensitivity label.
 1415 Column "%1$s" of "%2$s" has no sensitivity label.
 1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
-1417 Unused error code.
+1417 The Unix domain socket path "%1$s" is too long: it is %2$d bytes, but at most %3$d bytes are allowed. Use a shorter directory path.
 1418 The transaction was rolled back instead of committed, because a statement of it failed with error %1$d after its changes had been made, and they could not be undone.
 1419 %1$s
 
@@ -1587,13 +1587,17 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 1441 The LOB sidecar file is missing, or a reference in the load file is not in it.
 1442 The LOB value this locator refers to no longer exists; fetch the row again.
 
-1443 Session memory %1$dM exceeded APPL_SERVER_MAX_SIZE_HARD_LIMIT %2$dM; the statement was stopped and the transaction was rolled back.
+1443 The transaction is prepared to commit and waits for its decision: only COMMIT or ROLLBACK is accepted.
 
-1444 Server memory usage %1$dM has reached max_server_memory_size %2$dM; only DBA connections and statements are accepted.
+1444 Writeset key construction failed: %1$s.
 
-1445 The statement (hash %1$s) is refused: it ended the server %2$d times. Remove its lines from '%3$s' and restart the server to allow it again.
+1445 Session memory %1$dM exceeded APPL_SERVER_MAX_SIZE_HARD_LIMIT %2$dM; the statement was stopped and the transaction was rolled back.
 
-1446 Last Error
+1446 Server memory usage %1$dM has reached max_server_memory_size %2$dM; only DBA connections and statements are accepted.
+
+1447 The statement (hash %1$s) is refused: it ended the server %2$d times. Remove its lines from '%3$s' and restart the server to allow it again.
+
+1448 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

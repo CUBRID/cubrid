@@ -272,6 +272,25 @@ TEST (FoldHa, ApplyinfoReadsConf)
   EXPECT_TRUE (std::regex_search (r.output, std::regex ("Deliberate lag +: 7 second\\(s\\)"))) << r.output;
 }
 
+// The applier ends on its memory limit (ha_apply_max_mem_size, which counts the sessions of its workers too) with
+// ER_HA_LA_EXCEED_MAX_MEM_SIZE, as the applylogdb process did, and cub_master starts it again: ER_HA_LA_STARTED after
+// the limit's error in the applier's error log is the next applier. The item boots the cluster with a limit of 3 MB
+// (FOLD_TEST_HA_HA_CONF), below what an applier holds once its first 10 seconds are over.
+TEST (FoldHa, ApplierRestartsAfterMemoryLimit)
+{
+  const fs::path error_log = C ().node[1].dir / "log" / (std::string (ha::DB) + "@localhost_applylogdb_hadb_hanode1.err");
+  std::string::size_type limit_at = std::string::npos;
+  ASSERT_TRUE (ha::until (40, [&]
+  {
+    limit_at = read_file (error_log).find ("ERROR CODE = -1035");
+    return limit_at != std::string::npos;
+  })) << read_file (error_log);
+  EXPECT_TRUE (ha::until (40, [&]
+  {
+    return read_file (error_log).find ("ERROR CODE = -1038", limit_at) != std::string::npos;
+  })) << read_file (error_log).substr (limit_at);
+}
+
 // The receiver takes the parameters of the server alone at their defaults, as the copylogdb process did: under a
 // server booted with log_file_sweep_clean=no (FOLD_TEST_HA_CONF of the item) the copy of the active log is still
 // written through when it is made, not left sparse
@@ -406,6 +425,11 @@ TEST (FoldHa, NodeAddressIsTrustedLikeOwnHost)
 int
 main (int argc, char **argv)
 {
+  // FOLD_TEST_HA_HA_CONF: lines of cubrid_ha.conf of an item, separated by commas (the workers of the applier, its
+  // memory limit); FOLD_TEST_HA_CONF: a line of cubrid.conf
+  std::string ha_conf = env_or ("FOLD_TEST_HA_HA_CONF", "");
+  std::replace (ha_conf.begin (), ha_conf.end (), ',', '\n');
   const std::string conf = env_or ("FOLD_TEST_HA_CONF", "");
-  return fold_test::run_all (argc, argv, new ha::environment ("", conf.empty () ? conf : conf + "\n"));
+  return fold_test::run_all (argc, argv, new ha::environment (ha_conf.empty () ? ha_conf : ha_conf + "\n",
+	 conf.empty () ? conf : conf + "\n"));
 }

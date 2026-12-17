@@ -366,7 +366,6 @@ static void qo_sscan_cost (QO_PLAN *);
 static void qo_iscan_cost (QO_PLAN *);
 static void qo_plan_uncover_cost (QO_PLAN * plan, bool nl_outer, double *io, double *cpu);
 static double qo_plan_list_input_cost (QO_PLAN * plan);
-static bool qo_index_forbids_key_filter (QO_ENV *, QO_NODE *, QO_INDEX_ENTRY *);
 static void qo_sort_cost (QO_PLAN *);
 static void qo_mjoin_cost (QO_PLAN *);
 static double qo_sort_io_cost (double objects, double pages);
@@ -3276,8 +3275,7 @@ qo_index_has_bit_attr (QO_INDEX_ENTRY * index_entryp)
 
 /*
  * qo_index_forbids_key_filter () - true when the index cannot host key-filter
- *   terms, so a residual LIKE stays a data filter and its derived range must
- *   remain the row-count upper bound.
+ *   terms, so the terms that are not key ranges stay data filters.
  *   return: true if key-filters are disabled for this index
  *   env(in):
  *   node(in):
@@ -3285,7 +3283,7 @@ qo_index_has_bit_attr (QO_INDEX_ENTRY * index_entryp)
  *
  * note: The key has no function arguments, so a function index needs its result routed from the key.
  */
-static bool
+bool
 qo_index_forbids_key_filter (QO_ENV * env, QO_NODE * node, QO_INDEX_ENTRY * index_entryp)
 {
   return (index_entryp->constraints->func_index_info != NULL && index_entryp->cover_segments == false
@@ -13348,15 +13346,15 @@ exit:
  *   terms(in): the mergeable terms of a join
  *
  * Behavior:
- *   - The operands hash alike as they are or in the common domain both convert to (domain_hashable_resolve ()).
- *   - A term with an operand of a type the bound values fix (DB_TYPE_VARIABLE) is taken unless an operand has a
- *     collection type.
- *   - A join with a term not known to hash alike gets no hash join plan.
+ *   A join with a term not known to hash alike gets no hash join plan.
+ *
+ * Method:
+ *   A term hashes alike when it has QO_TERM_HASHABLE, which qo_classify_hashable_terms () sets before the join
+ *   enumeration.
  */
 static bool
 qo_can_hash_terms (QO_ENV * env, BITSET * terms)
 {
-  PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
   BITSET_ITERATOR iter;
 
   if (bitset_is_empty (terms))
@@ -13366,55 +13364,74 @@ qo_can_hash_terms (QO_ENV * env, BITSET * terms)
 
   for (int t = bitset_iterate (terms, &iter); t != -1; t = bitset_next_member (&iter))
     {
-      PT_NODE *expr = QO_TERM_PT_EXPR (QO_ENV_TERM (env, t));
-
-      /* a hash join term is an equi-join term or a path term: a comparison of two operands */
-      if (unlikely (expr == NULL || expr->node_type != PT_EXPR || expr->info.expr.arg1 == NULL
-		    || expr->info.expr.arg2 == NULL))
-	{
-	  assert (false);
-	  return false;
-	}
-
-      PT_NODE *left_part = expr->info.expr.arg1;
-      PT_NODE *right_part = pt_eq_right_part (expr);
-
-      /* an OBJECT's values are OIDs on the server */
-      const TP_DOMAIN *domain[2] = {
-	domain_key_value_domain (pt_xasl_node_to_domain (parser, left_part)),
-	domain_key_value_domain (pt_xasl_node_to_domain (parser, right_part))
-      };
-      if (domain[0] == NULL || domain[1] == NULL)
-	{
-	  /* no domain made (pt_xasl_node_to_domain () has set the error): nothing says that they hash alike */
-	  return false;
-	}
-
-      if (TP_DOMAIN_TYPE (domain[0]) == DB_TYPE_VARIABLE || TP_DOMAIN_TYPE (domain[1]) == DB_TYPE_VARIABLE)
-	{
-	  /* a type the bound values fix (an expression of a host variable):
-	   *   - XASL generation fixes a scalar type before it decides the key pair (domain_decide_hash_join_key ())
-	   *   - it does not fix the element domain of a collection (h1.mv - ? = h2.mv), so a term with an operand of a
-	   *     collection type is not known to hash alike */
-	  bool has_collection = false;
-
-	  (void) parser_walk_tree (parser, left_part, qo_skip_subquery, NULL, qo_check_collection_type,
-				   &has_collection);
-	  (void) parser_walk_tree (parser, right_part, qo_skip_subquery, NULL, qo_check_collection_type,
-				   &has_collection);
-	  if (has_collection)
-	    {
-	      return false;
-	    }
-	  continue;
-	}
-
-      const TP_DOMAIN *common;
-      if (!domain_hashable_resolve (domain[0], domain[1], &common))
+      if (!QO_TERM_IS_FLAGED (QO_ENV_TERM (env, t), QO_TERM_HASHABLE))
 	{
 	  return false;
 	}
     }
+  return true;
+}
+
+/*
+ * qo_is_hashable_expr () - CBRD-28060: whether the operands of a hash join term hash alike whenever the term's
+ *   comparison finds them equal
+ *   return: false for a term not known to hash alike
+ *   parser(in): the parser context
+ *   expr(in): the expression of a mergeable term (QO_TERM_MERGEABLE_EDGE)
+ *
+ * Behavior:
+ *   - The operands hash alike as they are or in the common domain both convert to (domain_hashable_resolve ()).
+ *   - A term with an operand of a type the bound values fix (DB_TYPE_VARIABLE) is taken unless an operand has a
+ *     collection type.
+ */
+bool
+qo_is_hashable_expr (PARSER_CONTEXT * parser, PT_NODE * expr)
+{
+  /* a hash join term is an equi-join term or a path term: a comparison of two operands */
+  if (unlikely (expr == NULL || expr->node_type != PT_EXPR || expr->info.expr.arg1 == NULL
+		|| expr->info.expr.arg2 == NULL))
+    {
+      assert (false);
+      return false;
+    }
+
+  PT_NODE *left_part = expr->info.expr.arg1;
+  PT_NODE *right_part = pt_eq_right_part (expr);
+
+  /* an OBJECT's values are OIDs on the server */
+  const TP_DOMAIN *domain[2] = {
+    domain_key_value_domain (pt_xasl_node_to_domain (parser, left_part)),
+    domain_key_value_domain (pt_xasl_node_to_domain (parser, right_part))
+  };
+  if (domain[0] == NULL || domain[1] == NULL)
+    {
+      /* no domain made (pt_xasl_node_to_domain () has set the error): nothing says that they hash alike */
+      return false;
+    }
+
+  if (TP_DOMAIN_TYPE (domain[0]) == DB_TYPE_VARIABLE || TP_DOMAIN_TYPE (domain[1]) == DB_TYPE_VARIABLE)
+    {
+      /* a type the bound values fix (an expression of a host variable):
+       *   - XASL generation fixes a scalar type before it decides the key pair (domain_decide_hash_join_key ())
+       *   - it does not fix the element domain of a collection (h1.mv - ? = h2.mv), so a term with an operand of a
+       *     collection type is not known to hash alike */
+      bool has_collection = false;
+
+      (void) parser_walk_tree (parser, left_part, qo_skip_subquery, NULL, qo_check_collection_type, &has_collection);
+      (void) parser_walk_tree (parser, right_part, qo_skip_subquery, NULL, qo_check_collection_type, &has_collection);
+      if (has_collection)
+	{
+	  return false;
+	}
+      return true;
+    }
+
+  const TP_DOMAIN *common;
+  if (!domain_hashable_resolve (domain[0], domain[1], &common))
+    {
+      return false;
+    }
+
   return true;
 }
 
@@ -20861,6 +20878,8 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
   BITSET *terms;
   BITSET_ITERATOR bi;
   bool is_const_eq_term;
+  bool has_key_list, has_key_list_order;
+  PT_MISC_TYPE key_list_order;
 
   sort_list = NULL;		/* init */
   col = NULL;
@@ -21007,6 +21026,19 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
       assert (col_type != NULL || equi_nterms > 0);
     }
 
+  has_key_list = false;
+  for (j = bitset_iterate (&(plan->plan_un.scan.terms), &bi); j != -1; j = bitset_next_member (&bi))
+    {
+      if (QO_TERM_IS_FLAGED (QO_ENV_TERM (env, j), QO_TERM_MULTI_COLL_PRED)
+	  && QO_TERM_IS_FLAGED (QO_ENV_TERM (env, j), QO_TERM_RANGELIST))
+	{
+	  has_key_list = true;
+	  break;
+	}
+    }
+  has_key_list_order = false;
+  key_list_order = PT_ASC;
+
   for (i = equi_nterms; i < index_entryp->nsegs; i++)
     {
       if (index_entryp->ils_prefix_len > 0 && i >= index_entryp->ils_prefix_len)
@@ -21125,6 +21157,20 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
       if (pos_descr.pos_no <= 0 || col == NULL)
 	{			/* not found i-th key element */
 	  break;		/* give up */
+	}
+
+      /* the scan reads the key list in the value order of all its columns or its reverse */
+      if (has_key_list && BITSET_MEMBER (plan->plan_un.scan.multi_col_range_segs, seg_idx))
+	{
+	  if (!has_key_list_order)
+	    {
+	      key_list_order = asc_or_desc;
+	      has_key_list_order = true;
+	    }
+	  else if (asc_or_desc != key_list_order)
+	    {
+	      break;
+	    }
 	}
 
       /* set sort info */

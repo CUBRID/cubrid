@@ -28,6 +28,7 @@
 #include <libgen.h>
 #include <errno.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "log_applier_sql_log.h"
 #include "system_parameter.h"
 #include "object_primitive.h"
@@ -47,6 +48,9 @@
 #include "db_value_printer.hpp"
 #include "mem_block.hpp"
 #include "string_buffer.hpp"
+#if defined (SERVER_MODE)
+#include "log_applier_run.hpp"
+#endif /* SERVER_MODE */
 
 #include <vector>
 
@@ -69,12 +73,6 @@ struct sl_info
   unsigned int last_inserted_sql_id;
 };
 
-#if defined (SERVER_MODE)
-/* a server runs a log applier for every HA peer, each on a thread of its own with its own SQL log */
-#define SL_RUN thread_local
-#else /* SERVER_MODE */
-#define SL_RUN
-#endif /* !SERVER_MODE */
 /* where an internal LOB value goes in the text of the statement being written */
 typedef struct sl_lob_mark SL_LOB_MARK;
 struct sl_lob_mark
@@ -83,21 +81,53 @@ struct sl_lob_mark
   const SL_LOB *lob;
 };
 
-SL_RUN SL_INFO sl_Info;
+#if defined (SERVER_MODE)
+/* a server runs a log applier for every HA peer: the SQL log of the applier the calling thread works for is the run's
+ * (log_applier_run.hpp), shared by its coordinator and its workers */
+// *INDENT-OFF*
+struct sl_run_part
+{
+  SL_INFO sl_Info {};
+  FILE *log_fp = NULL;
+  FILE *catalog_fp = NULL;
+  pthread_mutex_t sl_write_mutex = PTHREAD_MUTEX_INITIALIZER;
+  unsigned int sql_log_max_cnt = 0;
+  char sql_log_base_path[PATH_MAX] {};
+  char sql_catalog_path[PATH_MAX] {};
+};
+static la_run_module_part<sl_run_part> sl_run_part_registrar (LA_RUN_SQL_LOG);
+// *INDENT-ON*
+#define SL_PART LA_RUN_PART (sl_run_part, LA_RUN_SQL_LOG)
+#define sl_Info (SL_PART.sl_Info)
+#define log_fp (SL_PART.log_fp)
+#define catalog_fp (SL_PART.catalog_fp)
+#define sl_write_mutex (SL_PART.sl_write_mutex)
+#define sql_log_max_cnt (SL_PART.sql_log_max_cnt)
+#define sql_log_base_path (SL_PART.sql_log_base_path)
+#define sql_catalog_path (SL_PART.sql_catalog_path)
+#else /* SERVER_MODE */
+SL_INFO sl_Info;
 
-static SL_RUN FILE *log_fp;
-static SL_RUN FILE *catalog_fp;
-static SL_RUN unsigned int sql_log_max_cnt = 0;
-static SL_RUN char sql_log_base_path[PATH_MAX];
-static SL_RUN char sql_catalog_path[PATH_MAX];
+static FILE *log_fp;
+static FILE *catalog_fp;
+/* the workers write SQL log entries concurrently; one entry, the catalog update and the file switch are done
+ * under this lock so that entries do not interleave and no worker writes to a file another one has closed */
+static pthread_mutex_t sl_write_mutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int sql_log_max_cnt = 0;
+static char sql_log_base_path[PATH_MAX];
+static char sql_catalog_path[PATH_MAX];
+#endif /* !SERVER_MODE */
 
-/* the marks of the INSERT or UPDATE being printed, in text order; reserved for every LOB of the row beforehand */
+/* the marks of the INSERT or UPDATE being printed, in text order; reserved for every LOB of the row beforehand. One
+ * per thread: the apply workers print their rows in parallel and take sl_write_mutex only to write them */
 /* *INDENT-OFF* */
-static SL_RUN std::vector<SL_LOB_MARK> sl_lob_marks;
+static thread_local std::vector<SL_LOB_MARK> sl_lob_marks;
 /* *INDENT-ON* */
 
 static int sl_write_sql (string_buffer & query, string_buffer * select, const SL_LOB_MARK * lob_marks = NULL,
 			 int num_lob_marks = 0);
+static int sl_write_sql_locked (string_buffer & query, string_buffer * select, const SL_LOB_MARK * lob_marks,
+				int num_lob_marks);
 static int sl_reserve_lob_marks (int num_lobs);
 static const SL_LOB *sl_find_lob (const SL_LOB * lobs, int num_lobs, int att_order);
 static void sl_mark_lob (string_buffer & strbuf, const SL_LOB * lob);
@@ -208,7 +238,7 @@ sl_read_catalog (void)
 
 #if defined (SERVER_MODE)
 /*
- * sl_final () - the applier of this thread ends: close its SQL log files, which the end of the process closed
+ * sl_final () - the applier of the run ends: close its SQL log files, which the end of the process closed
  */
 void
 sl_final (void)
@@ -834,7 +864,7 @@ sl_write_statement_sql (char *class_name, char *db_user, int item_type, const ch
 }
 
 /*
- * sl_write_sql - write a statement to the SQL log
+ * sl_write_sql - write one applied change as SQL text to the SQL log file (only with ha_enable_sql_logging)
  *   query(in): the text of the statement
  *   select(in): the SELECT that verifies its row, or NULL
  *   lob_marks(in): the internal LOB values written into the text, in text order
@@ -843,7 +873,26 @@ sl_write_statement_sql (char *class_name, char *db_user, int item_type, const ch
 static int
 sl_write_sql (string_buffer & query, string_buffer * select, const SL_LOB_MARK * lob_marks, int num_lob_marks)
 {
+  int error;
+
+  pthread_mutex_lock (&sl_write_mutex);
+  error = sl_write_sql_locked (query, select, lob_marks, num_lob_marks);
+  pthread_mutex_unlock (&sl_write_mutex);
+
+  return error;
+}
+
+/*
+ * sl_write_sql_locked() - sl_write_sql with sl_write_mutex held
+ *
+ * Note:
+ *   The lock is needed because the apply workers run in parallel and may write entries at the same time.
+ */
+static int
+sl_write_sql_locked (string_buffer & query, string_buffer * select, const SL_LOB_MARK * lob_marks, int num_lob_marks)
+{
   time_t curr_time;
+  struct tm curr_tm;
   char time_buf[20];
   size_t query_length, offset;
 
@@ -857,8 +906,11 @@ sl_write_sql (string_buffer & query, string_buffer * select, const SL_LOB_MARK *
 	}
     }
 
+  /* localtime_r: the apply workers and the coordinator run in parallel, and localtime's static result is shared by
+   * every caller in the process, not only by the writers that hold sl_write_mutex */
   curr_time = time (NULL);
-  strftime (time_buf, sizeof (time_buf), "%Y-%m-%d %H:%M:%S", localtime (&curr_time));
+  localtime_r (&curr_time, &curr_tm);
+  strftime (time_buf, sizeof (time_buf), "%Y-%m-%d %H:%M:%S", &curr_tm);
 
   query_length = query.len ();
   for (int i = 0; i < num_lob_marks; i++)
@@ -960,7 +1012,11 @@ sl_open_next_file (FILE * old_fp)
 
   if (sl_write_catalog () != NO_ERROR)
     {
-      fclose (new_fp);
+      /* fopen above may have failed as well */
+      if (new_fp != NULL)
+	{
+	  fclose (new_fp);
+	}
       return NULL;
     }
 

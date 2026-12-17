@@ -19453,7 +19453,9 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  }
 	else
 	  {
-	    if (db_get_enum_short (result) == DB_ENUM_OVERFLOW_VAL)
+	    /* a NULL operand (a NULL bound to a host variable, or a NULL in an IN list or a set) converts to NULL, which
+	     * is no enumeration value: fold it to NULL, as the server gives NULL for it as well */
+	    if (DB_VALUE_TYPE (result) == DB_TYPE_ENUMERATION && db_get_enum_short (result) == DB_ENUM_OVERFLOW_VAL)
 	      {
 		/* To avoid coercing result to enumeration type later on, we consider that this expression cannot be
 		 * folded */
@@ -25259,7 +25261,7 @@ pt_check_recursive_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node)
   op = expr->info.expr.op;
   assert (op == PT_DECODE || op == PT_CASE);
 
-  while (PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
+  while (expr != NULL && PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
     {
       PT_NODE *arg1 = expr->info.expr.arg1;
       PT_NODE *arg2 = expr->info.expr.arg2;
@@ -25319,7 +25321,7 @@ pt_check_recursive_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node)
     }
 
   expr = *node;
-  while (need_arg_coerc && PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
+  while (need_arg_coerc && expr != NULL && PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
     {
       PT_NODE *arg1 = expr->info.expr.arg1;
       PT_NODE *arg2 = expr->info.expr.arg2;

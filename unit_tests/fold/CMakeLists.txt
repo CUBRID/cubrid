@@ -562,6 +562,17 @@ endforeach()
 # the servers boot with a parameter of the server alone that the receiver takes at its default (#713)
 fold_item(test_fold_ha_receiverformatscopylog test_fold_ha 60 "FoldHa.ReceiverFormatsCopyLogAsCopylogdb"
   "FOLD_TEST_HA_CONF=log_file_sweep_clean=no")
+# the applier applies in parallel (CBRD-27508): one worker is develop's default, four are the sessions a stop and
+# the memory limit have to reach
+foreach(workers 1 4)
+  fold_item(test_fold_ha_applierrestartsaftermemorylimit_w${workers} test_fold_ha 60
+    "FoldHa.ApplierRestartsAfterMemoryLimit"
+    "FOLD_TEST_HA_HA_CONF=ha_apply_worker_count=${workers},ha_apply_max_mem_size=3")
+endforeach()
+foreach(test StartsReplicatesAndReports ApplierStopsAndStarts ApplierStartedByHand SlaveServerDiesAndComesBack)
+  string(TOLOWER ${test} lower)
+  fold_item(test_fold_ha_${lower}_w4 test_fold_ha 60 "FoldHa.${test}" "FOLD_TEST_HA_HA_CONF=ha_apply_worker_count=4")
+endforeach()
 
 # HA idle session close on state change (#680, ADR 0096): three nodes in unprivileged namespaces joined by a bridge.
 fold_binary(test_fold_ha_idle_close CCI)

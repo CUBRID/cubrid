@@ -131,6 +131,7 @@ System parameters to be used by the client program.
 [C ] row_snapshot_max_rows=N (N)
 [C ] mvcc_reevaluate_at_force=y (y)
 [C ] enable_account_policy=n (n)
+[C ] ha_apply_worker_count=N (N)
 System parameters loaded by the server 'fradm@N.N'
 #
 # cubrid.conf
@@ -311,3 +312,4 @@ System parameters loaded by the server 'fradm@N.N'
 [S ] max_prepared_transactions=N (N)
 [S ] log_commit_batching=y (y)
 [S ] log_commit_batching_max_wait_in_usecs=N (N)
+[S ] ha_writeset_max_keys=N (N)

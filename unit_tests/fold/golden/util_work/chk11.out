@@ -23,12 +23,16 @@ repair index - i__db_stored_procedure_args_sp_of... pass
 repair index - pk__db_stored_procedure_code_name... pass
 repair index - pk_db_serial_unique_name... pass
 repair index - u__db_serial_name_owner... pass
+repair index - u__db_ha_apply_info_stream_id... pass
 repair index - u__db_ha_apply_info_db_name_copied_log_path... pass
 repair index - pk__db_collation_coll_id... pass
 repair index - pk__db_synonym_unique_name... pass
 repair index - i__db_synonym_name_owner_is_public... pass
 repair index - pk__db_server_link_name_owner... pass
 repair index - u__db_histogram_class_of_key_attr... pass
+repair index - u__db_ha_apply_stat_db_name_copied_log_path... pass
+repair index - u__db_ha_apply_worker_stat_db_name_copied_log_path_worker_idx... pass
+repair index - pk__db_ha_applied_tx_marker_stream_id_commit_pageid_commit_offset... pass
 repair index - pk__db_sensitivity_label_attr_of... pass
 repair index - pk__db_sensitivity_label_grade_name... pass
 repair index - u__db_sensitivity_label_grade_grade_level... pass

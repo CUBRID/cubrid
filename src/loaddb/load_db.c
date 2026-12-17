@@ -561,7 +561,10 @@ ldr_compare_storage_order (FILE * schema_file)
 	      error = ER_FAILED;
 	      goto compare_end;
 	    }
-	  p = comma + 1;
+	  if (comma)
+	    {
+	      p = comma + 1;
+	    }
 	}
 
       if (attribute || comma)

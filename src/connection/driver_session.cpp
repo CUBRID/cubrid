@@ -1564,37 +1564,46 @@ retire:
      * The session is what driver_session_run () gives a driver, without the connection: the DBA of this host,
      * registered with no password as the applylogdb process was. The client is unregistered before the return.
      */
-    int
-    internal_session_run (int client_type, const char *program_name, const char *db_name, int (*body) (void *),
-			  void *arg)
+    struct internal_session
     {
-      cubthread::entry *entry_p = thread_get_thread_entry_info ();
-      client_session_context *ctx = new client_session_context ();
-      CSS_CONN_ENTRY *conn = NULL;
-      const int saved_on_server = db_on_server;
-      bool registered = false;
-      bool adopted = false;
+      cubthread::entry *entry_p;
+      client_session_context *ctx;
+      CSS_CONN_ENTRY *conn;
+      int saved_on_server;
+      bool registered;
+      bool adopted;
+    };
+
+    int
+    internal_session_begin (int client_type, const char *program_name, const char *db_name,
+			    internal_session **session)
+    {
+      internal_session *s = new internal_session ();
       int err = ER_FAILED;
 
-      csc_activate (ctx);
+      *session = NULL;
+      s->entry_p = thread_get_thread_entry_info ();
+      s->ctx = new client_session_context ();
+      s->saved_on_server = db_on_server;
+      csc_activate (s->ctx);
 
       if (css_increment_num_conn ((BOOT_CLIENT_TYPE) client_type) != NO_ERROR)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
 	  err = ER_CSS_CLIENTS_EXCEEDED;
-	  goto retire;
+	  goto fail;
 	}
-      conn = css_make_conn (INVALID_SOCKET);
-      if (conn == NULL)
+      s->conn = css_make_conn (INVALID_SOCKET);
+      if (s->conn == NULL)
 	{
 	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
-	  goto retire;
+	  goto fail;
 	}
       /* css_free_conn decrements the counter by the conn's client type */
-      conn->client_type = (BOOT_CLIENT_TYPE) client_type;
-      conn->fold_peer_near = true;
-      css_insert_into_active_conn_list (conn);
-      entry_p->conn_entry = conn;
+      s->conn->client_type = (BOOT_CLIENT_TYPE) client_type;
+      s->conn->fold_peer_near = true;
+      css_insert_into_active_conn_list (s->conn);
+      s->entry_p->conn_entry = s->conn;
 
       /* this thread now acts as the in-process client */
       db_on_server = 0;
@@ -1603,49 +1612,75 @@ retire:
       err = db_restart_ex (program_name, db_name, "DBA", NULL, NULL, client_type);
       if (err != NO_ERROR)
 	{
-	  goto retire;
+	  goto fail;
 	}
-      registered = true;
-      if (session_adopt_client_context (entry_p, ctx) != NO_ERROR)
+      s->registered = true;
+      if (session_adopt_client_context (s->entry_p, s->ctx) != NO_ERROR)
 	{
 	  err = ER_FAILED;
-	  goto retire;
+	  goto fail;
 	}
-      adopted = true;
+      s->adopted = true;
 
-      err = (*body) (arg);
+      *session = s;
+      return NO_ERROR;
 
-retire:
-      if (registered)
+fail:
+      internal_session_end (s);
+      return err;
+    }
+
+    void
+    internal_session_end (internal_session *s)
+    {
+      cubthread::entry *entry_p = s->entry_p;
+
+      if (s->registered)
 	{
 	  (void) db_abort_transaction ();
 	  db_set_keep_session (false);
 	  (void) db_end_session ();
 	}
-      if (conn != NULL && conn->session_p != NULL)
+      if (s->conn != NULL && s->conn->session_p != NULL)
 	{
 	  db_on_server++;
-	  session_destroy_attached_sessions (entry_p, conn->session_p, conn->client_id);
+	  session_destroy_attached_sessions (entry_p, s->conn->session_p, s->conn->client_id);
 	  db_on_server--;
 	}
-      if (registered)
+      if (s->registered)
 	{
 	  (void) boot_unregister_client (tm_Tran_index);
 	  tm_Tran_index = NULL_TRAN_INDEX;
 	}
-      if (conn != NULL)
+      if (s->conn != NULL)
 	{
 	  entry_p->conn_entry = NULL;
-	  css_prepare_shutdown_conn (conn);
-	  css_free_conn (conn);
+	  css_prepare_shutdown_conn (s->conn);
+	  css_free_conn (s->conn);
 	}
       csc_deactivate ();
-      if (!adopted)
+      if (!s->adopted)
 	{
-	  csc_retire_and_delete (ctx);
+	  csc_retire_and_delete (s->ctx);
 	}
-      db_on_server = saved_on_server;
+      db_on_server = s->saved_on_server;
+      delete s;
+    }
 
+    int
+    internal_session_run (int client_type, const char *program_name, const char *db_name, int (*body) (void *),
+			  void *arg)
+    {
+      internal_session *s;
+      int err;
+
+      err = internal_session_begin (client_type, program_name, db_name, &s);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      err = (*body) (arg);
+      internal_session_end (s);
       return err;
     }
 

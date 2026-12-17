@@ -148,6 +148,21 @@ Total objects: N
 Failed objects: N
 Modified objects: N
 Big objects: N
+Class _db_ha_apply_stat
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_ha_apply_worker_stat
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_ha_applied_tx_marker
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
 Class _db_sensitivity_label
 Total objects: N
 Failed objects: N
@@ -237,6 +252,12 @@ Heap compact succeeded...
 Class _db_histogram
 Heap compact succeeded...
 Class _db_global_tran
+Heap compact succeeded...
+Class _db_ha_apply_stat
+Heap compact succeeded...
+Class _db_ha_apply_worker_stat
+Heap compact succeeded...
+Class _db_ha_applied_tx_marker
 Heap compact succeeded...
 Class _db_sensitivity_label
 Heap compact succeeded...

@@ -121,6 +121,13 @@ namespace cubconn
      * thread has its thread entry */
     int internal_session_run (int client_type, const char *program_name, const char *db_name, int (*body) (void *),
 			      void *arg);
+
+    /* the same session begun and ended apart, on one thread (a log applier's worker); begin leaves nothing to end
+     * when it fails */
+    struct internal_session;
+    int internal_session_begin (int client_type, const char *program_name, const char *db_name,
+				internal_session **session);
+    void internal_session_end (internal_session *session);
   }				/* namespace adoption */
 }				/* namespace cubconn */
 

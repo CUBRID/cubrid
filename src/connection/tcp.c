@@ -155,6 +155,58 @@ css_get_master_domain_path (void)
 }
 
 /*
+ * css_check_unix_socket_path () - check that a path fits in the address of a unix domain socket
+ *   return: NO_ERROR, or ER_CSS_UNIX_SOCKET_PATH_TOO_LONG
+ *   path(in): full path of the socket file
+ *
+ * Note: sun_path has a fixed size (108 bytes on Linux) that the kernel defines. Call this before the path is copied to
+ *       sun_path: a truncated path names another file, so the peer cannot find the socket. errno is ENAMETOOLONG on
+ *       failure, as callers tell the failures of a connection apart with errno.
+ */
+int
+css_check_unix_socket_path (const char *path)
+{
+  const size_t max_len = sizeof (((struct sockaddr_un *) 0)->sun_path) - 1;
+  size_t len;
+
+  assert (path != NULL);
+
+  len = strlen (path);
+  if (len > max_len)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_UNIX_SOCKET_PATH_TOO_LONG, 3, path, (int) len, (int) max_len);
+      errno = ENAMETOOLONG;
+      return ER_CSS_UNIX_SOCKET_PATH_TOO_LONG;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * css_set_server_connect_error () - report that css_tcp_setup_server_datagram () failed for a server
+ *   return: none
+ *   server_name(in): name of the server that connects to master
+ *
+ * Note: A path that is too long is the cause the user can fix, so it stays the current error, which the process prints
+ *       when it ends. ERR_CSS_ERROR_DURING_SERVER_CONNECT is only logged then, without the os error because no system
+ *       call failed.
+ */
+void
+css_set_server_connect_error (const char *server_name)
+{
+  if (er_errid () == ER_CSS_UNIX_SOCKET_PATH_TOO_LONG)
+    {
+      er_stack_push ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
+      er_stack_pop ();
+    }
+  else
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
+    }
+}
+
+/*
  * css_tcp_client_open () -
  *   return:
  *   host(in):
@@ -412,6 +464,12 @@ css_sockaddr (const char *host, int port, struct sockaddr *saddr, socklen_t * sl
   memcpy ((void *) &in_addr, (void *) &tcp_saddr.sin_addr, sizeof (in_addr));
   if (in_addr == inet_addr ("127.0.0.1") && port == prm_get_master_port_id ())
     {
+      int error = css_check_unix_socket_path (css_get_master_domain_path ());
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
       memset ((void *) &unix_saddr, 0, sizeof (unix_saddr));
       unix_saddr.sun_family = AF_UNIX;
       strncpy (unix_saddr.sun_path, css_get_master_domain_path (), sizeof (unix_saddr.sun_path) - 1);
@@ -691,6 +749,7 @@ css_tcp_master_open (int port, SOCKET * sockfd)
   int retry_count = 0;
   int reuseaddr_flag = 1;
   struct stat unix_socket_stat;
+  int error;
 
   /*
    * We have to create a socket ourselves and bind our well-known address to it.
@@ -710,6 +769,13 @@ css_tcp_master_open (int port, SOCKET * sockfd)
       return ERR_CSS_TCP_PORT_ERROR;
     }
 
+  error = css_check_unix_socket_path (css_get_master_domain_path ());
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  memset ((void *) &unix_srv_addr, 0, sizeof (unix_srv_addr));
   unix_srv_addr.sun_family = AF_UNIX;
   strncpy (unix_srv_addr.sun_path, css_get_master_domain_path (), sizeof (unix_srv_addr.sun_path) - 1);
 
@@ -919,6 +985,12 @@ css_tcp_setup_server_datagram (const char *pathname, SOCKET * sockfd)
   int servlen;
   struct sockaddr_un serv_addr;
 
+  *sockfd = INVALID_SOCKET;
+  if (css_check_unix_socket_path (pathname) != NO_ERROR)
+    {
+      return false;
+    }
+
   *sockfd = socket (AF_UNIX, SOCK_STREAM, 0);
   if (IS_INVALID_SOCKET (*sockfd))
     {
@@ -1011,6 +1083,12 @@ css_tcp_master_datagram (char *path_name, SOCKET * sockfd)
   bool will_retry = true;
   int success = -1;
   int num_retries = 0;
+
+  *sockfd = INVALID_SOCKET;
+  if (css_check_unix_socket_path (path_name) != NO_ERROR)
+    {
+      return false;
+    }
 
   memset ((void *) &serv_addr, 0, sizeof (serv_addr));
   serv_addr.sun_family = AF_UNIX;

@@ -606,8 +606,14 @@ enum param_id
   PRM_ID_LOG_COMMIT_BATCHING,
   PRM_ID_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
 
+  PRM_ID_HA_WRITESET_MAX_KEYS,
+
+  PRM_ID_HA_WRITESET_TRACE_LEVEL,
+
+  PRM_ID_HA_APPLY_WORKER_COUNT,
+
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_LOG_COMMIT_BATCHING_MAX_WAIT_USECS
+  PRM_LAST_ID = PRM_ID_HA_APPLY_WORKER_COUNT
 };
 typedef enum param_id PARAM_ID;
 
@@ -855,6 +861,7 @@ extern "C"
   extern int sysprm_read_client_values (const char *db_name, SYSPRM_CLIENT_VALUES * client_values);
   extern void sysprm_clear_client_values (SYSPRM_CLIENT_VALUES * client_values);
   extern void sysprm_set_thread_client_values (const SYSPRM_CLIENT_VALUES * client_values);
+  extern const SYSPRM_CLIENT_VALUES *sysprm_get_thread_client_values (void);
 #endif				/* SERVER_MODE */
   extern void sysprm_final (void);
   extern void sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_DUMP_CONDITION if_cond,

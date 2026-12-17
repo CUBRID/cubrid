@@ -28,8 +28,8 @@
  *   l, the receiver's session thread (a LOG_COPIER's DIRECT_CONNECT and its CAS_CSQL_SUB_LOGWR request), parked at
  *      the logwr.* sites of xlogwr_get_log_pages () and of its wait, adopt.cleanup.cleared and adopt.finish.erased;
  *   n, the other session's thread, parked at cancel.req.begun, suspend.wait / suspend.woken (a wait for the page
- *      latch the holder x keeps on the class record its PREPARE reads), cancel.req.done, drv.sess.loop_done and the
- *      sites of its end;
+ *      latch the holder x keeps on the table's first heap page, which its SELECT reads), cancel.req.done,
+ *      drv.sess.loop_done and the sites of its end;
  *   m, the stop: stop_sessions (), the tail (an empty log record and logpb_force_flush_pages ()), stop_log_writers ();
  *   f, a flush of the running server; h, the hangup watch of l's request (logwr.hangup, kill.woke);
  *   the test itself is the peer: it reads the pages l sends, answers with the next page request, or hangs up.
@@ -53,6 +53,7 @@
 #include "db_client_type.hpp"
 #include "environment_variable.h"
 #include "error_manager.h"
+#include "heap_file.h"
 #include "locator_sr.h"
 #include "log_impl.h"
 #include "log_manager.h"
@@ -527,8 +528,10 @@ namespace
 	return ok;
       }
 
-      // N: a driver's request (PREPARE reads the table's class record; GET_DB_VERSION reads nothing), parked at
-      // its start; with NSusp in the path, x first holds the page of that class record
+      // N: a driver's request (EXECUTE_BATCH of a SELECT, which reads the table's first heap page; GET_DB_VERSION
+      // reads nothing), parked at its start; with NSusp in the path, x first holds that page. Not the class record: a
+      // debug build reads it first in a check with interrupts off, a wait the stop's wake passes by. Not a csql
+      // request: its hangup watch would wake n when the stop closes the connection.
       bool start_n ()
       {
 	if (!m_with_n)
@@ -543,13 +546,18 @@ namespace
 	      OID class_oid;
 	      if (xlocator_find_class_oid (m_x_entry, name.c_str (), &class_oid, NULL_LOCK) == LC_CLASSNAME_EXIST)
 		{
-		  VPID vpid = { class_oid.pageid, class_oid.volid };
-		  m_held = pgbuf_fix (m_x_entry, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+		  HFID hfid;
+		  bool found = false;
+		  if (heap_get_class_info (m_x_entry, &class_oid, &hfid, NULL, &found) == NO_ERROR && found)
+		    {
+		      VPID vpid = { hfid.hpgid, hfid.vfid.volid };
+		      m_held = pgbuf_fix (m_x_entry, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+		    }
 		}
 	    });
 	    if (m_held == NULL)
 	      {
-		m_setup = " x could not latch the table's class record";
+		m_setup = " x could not latch the table's first heap page";
 		return false;
 	      }
 	  }
@@ -558,7 +566,8 @@ namespace
 	  g_session_names.push_back ("n");
 	}
 	m_n_fd = connect_tool (DB_CLIENT_TYPE_CSQL);
-	const request rq = m_n_waits ? request (CAS_FC_PREPARE).z (std::string ("select a from ") + TABLE).c (0).c (0)
+	const std::string select = std::string ("select a from ") + TABLE;
+	const request rq = m_n_waits ? request (CAS_FC_EXECUTE_BATCH).c (0).i (0).z (select)
 			   : request (CAS_FC_GET_DB_VERSION).c (1);
 	if (m_n_fd < 0 || !send_request (m_n_fd, rq))
 	  {

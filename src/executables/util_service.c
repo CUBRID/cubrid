@@ -47,6 +47,8 @@
 
 #if defined(WINDOWS)
 #include "wintcp.h"
+#else
+#include "tcp.h"
 #endif
 #include "environment_variable.h"
 #include "release_string.h"
@@ -1015,6 +1017,12 @@ process_master (int command_type)
 	if (!__gv_cvar.css_does_master_exist (master_port))
 	  {
 	    const char *args[] = { UTIL_MASTER_NAME, NULL };
+	    bool can_retry = true;
+
+#if !defined(WINDOWS)
+	    /* cub_master fails in the same way each time if its socket path is too long */
+	    can_retry = (css_check_unix_socket_path (css_get_master_domain_path ()) == NO_ERROR);
+#endif
 
 	    status = ER_GENERIC_ERROR;
 	    while (status != NO_ERROR && waited_seconds < 180)
@@ -1023,6 +1031,10 @@ process_master (int command_type)
 		  {
 		    if (pid != 0)
 		      {
+			if (!can_retry)
+			  {
+			    break;
+			  }
 			util_log_write_errstr ("Master does not exist. Try to start it again.\n");
 		      }
 

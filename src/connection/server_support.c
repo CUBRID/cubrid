@@ -634,6 +634,18 @@ css_start_shutdown_server ()
  */
 // *INDENT-OFF*
 REGISTER_WORKERPOOL (transaction, CSS_MAX_CLIENT_COUNT);
+/* the threads an applier of an HA thread group makes, its workers and its apply info thread, each on an entry of its
+ * own: an applier for every other node of the HA list and for every replica */
+REGISTER_WORKERPOOL (ha_apply_thread, []()
+{
+  if (HA_GET_MODE () == HA_MODE_OFF)
+    {
+      return 0;
+    }
+  return (util_get_num_of_ha_nodes (prm_get_string_value (PRM_ID_HA_NODE_LIST))
+	  + util_get_num_of_ha_nodes (prm_get_string_value (PRM_ID_HA_REPLICA_LIST)))
+    * (MAX (1, MIN (prm_get_integer_value (PRM_ID_HA_APPLY_WORKER_COUNT), HB_MAX_APPLY_WORKER_COUNT)) + 1);
+});
 // *INDENT-ON*
 
 int
@@ -1717,7 +1729,9 @@ struct css_ha_group
   bool stop;
   bool no_restart;		/* it ends on an error a new start would meet again */
   int peer_fd;			/* the receiver's socket to its peer's server */
-  int tran_index;		/* the applier session's transaction */
+  /* the transactions of the applier's sessions: its coordinator's, its workers', its apply info thread's */
+  int tran_indexes[HB_MAX_APPLY_WORKER_COUNT + 2];
+  int num_tran_indexes;
 };
 
 static pthread_mutex_t css_Ha_group_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1765,11 +1779,12 @@ css_ha_group_parse (const char *args, int *type, char *log_path)
   return *type != HB_PTYPE_MAX && log_path[0] != '\0';
 }
 
-/* tell a group to stop: the flag its loops read, its sleep, its receive from the peer, its lock wait */
+/* tell a group to stop: the flag its loops read, its sleep, its receive from the peer, its lock waits */
 static void
 css_ha_group_request_stop (CSS_HA_GROUP * group)
 {
-  int tran_index;
+  int tran_indexes[DIM (group->tran_indexes)];
+  int i, n;
 
   pthread_mutex_lock (&group->mutex);
   group->stop = true;
@@ -1778,12 +1793,13 @@ css_ha_group_request_stop (CSS_HA_GROUP * group)
     {
       (void) shutdown (group->peer_fd, SHUT_RDWR);
     }
-  tran_index = group->tran_index;
+  n = group->num_tran_indexes;
+  memcpy (tran_indexes, group->tran_indexes, n * sizeof (int));
   pthread_mutex_unlock (&group->mutex);
 
-  if (tran_index != NULL_TRAN_INDEX)
+  for (i = 0; i < n; i++)
     {
-      (void) logtb_set_tran_index_interrupt (thread_get_thread_entry_info (), tran_index, true);
+      (void) logtb_set_tran_index_interrupt (thread_get_thread_entry_info (), tran_indexes[i], true);
     }
 }
 
@@ -1880,7 +1896,7 @@ css_ha_group_start (const char *args)
       group->stop = false;
       group->no_restart = false;
       group->peer_fd = -1;
-      group->tran_index = NULL_TRAN_INDEX;
+      group->num_tran_indexes = 0;
       group->next = css_Ha_groups;
       css_Ha_groups = group;
 
@@ -2133,18 +2149,66 @@ css_ha_group_set_peer_fd (int fd)
     }
 }
 
-/* the transaction of the applier's session, NULL_TRAN_INDEX before it ends: a stop request interrupts it */
+/*
+ * css_ha_group_add_tran_index () - the transaction of a session of the group's applier, from its begin to its end
+ *				    (css_ha_group_remove_tran_index): a stop request interrupts it
+ *
+ * A session that begins after the stop was requested is interrupted at once: the stop passed it by.
+ */
 void
-css_ha_group_set_tran_index (int tran_index)
+css_ha_group_add_tran_index (int tran_index)
 {
   CSS_HA_GROUP *group = css_Ha_group;
+  bool stop;
 
-  if (group != NULL)
+  if (group == NULL || tran_index == NULL_TRAN_INDEX)
     {
-      pthread_mutex_lock (&group->mutex);
-      group->tran_index = tran_index;
-      pthread_mutex_unlock (&group->mutex);
+      return;
     }
+  pthread_mutex_lock (&group->mutex);
+  assert (group->num_tran_indexes < (int) DIM (group->tran_indexes));
+  group->tran_indexes[group->num_tran_indexes++] = tran_index;
+  stop = group->stop;
+  pthread_mutex_unlock (&group->mutex);
+  UNIT_TEST_STEP ("hagroup.tran.added");
+  if (stop)
+    {
+      (void) logtb_set_tran_index_interrupt (thread_get_thread_entry_info (), tran_index, true);
+    }
+}
+
+void
+css_ha_group_remove_tran_index (int tran_index)
+{
+  CSS_HA_GROUP *group = css_Ha_group;
+  int i;
+
+  if (group == NULL || tran_index == NULL_TRAN_INDEX)
+    {
+      return;
+    }
+  pthread_mutex_lock (&group->mutex);
+  for (i = 0; i < group->num_tran_indexes; i++)
+    {
+      if (group->tran_indexes[i] == tran_index)
+	{
+	  group->tran_indexes[i] = group->tran_indexes[--group->num_tran_indexes];
+	  break;
+	}
+    }
+  pthread_mutex_unlock (&group->mutex);
+}
+
+void *
+css_ha_group_current (void)
+{
+  return css_Ha_group;
+}
+
+void
+css_ha_group_adopt (void *group)
+{
+  css_Ha_group = (CSS_HA_GROUP *) group;
 }
 
 // *INDENT-OFF*

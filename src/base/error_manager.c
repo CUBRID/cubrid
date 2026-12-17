@@ -1074,6 +1074,15 @@ er_set_thread_msglog (const char *msglog_filename)
       er_Thread_msglog_fh = er_file_open (er_Thread_msglog_filename);
     }
 }
+
+/*
+ * er_get_thread_msglog () - the log file of this thread's own errors, NULL when they go to the server's log
+ */
+const char *
+er_get_thread_msglog (void)
+{
+  return er_Thread_msglog_fh != NULL ? er_Thread_msglog_filename : NULL;
+}
 #endif /* SERVER_MODE */
 
 /*

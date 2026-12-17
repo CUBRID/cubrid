@@ -149,6 +149,21 @@ Total objects: N
 Failed objects: N
 Modified objects: N
 Big objects: N
+Class _db_ha_apply_stat
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_ha_apply_worker_stat
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_ha_applied_tx_marker
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
 Class _db_sensitivity_label
 Total objects: N
 Failed objects: N
@@ -245,6 +260,12 @@ Class _db_histogram
 Reclaiming of OIDs and pages skipped.
 Class _db_global_tran
 Reclaiming of OIDs and pages skipped.
+Class _db_ha_apply_stat
+Reclaiming of OIDs and pages skipped.
+Class _db_ha_apply_worker_stat
+Reclaiming of OIDs and pages skipped.
+Class _db_ha_applied_tx_marker
+Reclaiming of OIDs and pages skipped.
 Class _db_sensitivity_label
 Reclaiming of OIDs and pages skipped.
 Class _db_sensitivity_label_grade
@@ -319,6 +340,12 @@ Heap compact succeeded...
 Class _db_histogram
 Heap compact succeeded...
 Class _db_global_tran
+Heap compact succeeded...
+Class _db_ha_apply_stat
+Heap compact succeeded...
+Class _db_ha_apply_worker_stat
+Heap compact succeeded...
+Class _db_ha_applied_tx_marker
 Heap compact succeeded...
 Class _db_sensitivity_label
 Heap compact succeeded...

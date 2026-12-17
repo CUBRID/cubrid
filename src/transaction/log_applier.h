@@ -45,6 +45,14 @@
    (error == ER_TDE_CIPHER_IS_NOT_LOADED)             || \
    (error == ER_LK_DEADLOCK_CYCLE_DETECTED))
 
+#define LA_IS_FLUSH_ERROR(err) \
+  ((err) == ER_LC_PARTIALLY_FAILED_TO_FLUSH || (err) == ER_LC_FAILED_TO_FLUSH_REPL_ITEMS)
+
+/* applylogdb restarts and applies the item again from the last commit instead of skipping it:
+ * a flush failed, or memory ran out, which is no fault of the item */
+#define LA_IS_RESTART_ERROR(err) \
+  (LA_IS_FLUSH_ERROR (err) || (err) == ER_OUT_OF_VIRTUAL_MEMORY)
+
 typedef enum
 {
   REPL_FILTER_NONE,
@@ -54,7 +62,7 @@ typedef enum
 
 #if defined (SERVER_MODE)
 int la_get_applied_log_info (const char *database_name, const char *log_path, bool check_replica_info,
-			     bool verbose, LOG_LSA * applied_final_lsa);
+			     bool verbose, bool print_parallel_info, LOG_LSA * applied_final_lsa);
 int la_get_copied_log_info (const char *database_name, const char *log_path, INT64 page_num, bool verbose,
 			    LOG_LSA * copied_eof_lsa, LOG_LSA * copied_append_lsa);
 #if defined (SERVER_MODE)
@@ -69,6 +77,7 @@ void la_print_delay_info (LOG_LSA working_lsa, LOG_LSA target_lsa, float process
 #endif /* SERVER_MODE */
 #if defined (SERVER_MODE)
 extern void la_set_applyinfo_out (FILE * out);
+extern FILE *la_applyinfo_out (void);
 #endif /* SERVER_MODE */
 #if defined (SERVER_MODE)
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG

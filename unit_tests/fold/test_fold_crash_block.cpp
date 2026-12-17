@@ -37,7 +37,7 @@ using namespace fold_test;
 namespace
 {
   const char *BROKER = "FUNIT";
-  const int ER_CRASH_BLOCKED_STATEMENT = -1445;
+  const int ER_CRASH_BLOCKED_STATEMENT = -1447;
 
   root &R ()
   {

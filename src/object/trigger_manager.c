@@ -157,12 +157,20 @@ const char *TR_ATT_ACTION_BLOCK = "action_block";
 #define tr_Schema_caches (csc_tr ()->schema_caches)
 #define tr_Execution_enabled (csc_tr ()->execution_enabled)
 #define tr_object_map (csc_tr ()->object_map)
+#define tr_Commit_triggers_prepared (csc_tr ()->commit_triggers_prepared)
+#define tr_Commit_triggers_ran (csc_tr ()->commit_triggers_ran)
 #else /* SERVER_MODE */
 CUB_THREAD_LOCAL int tr_Current_depth = 0;
 CUB_THREAD_LOCAL int tr_Maximum_depth = TR_MAX_RECURSION_LEVEL;
 CUB_THREAD_LOCAL OID tr_Stack[TR_MAX_RECURSION_LEVEL + 1];
 
 CUB_THREAD_LOCAL bool tr_Invalid_transaction = false;
+/* the commit triggers of the transaction ran before its 2PC prepare (tr_check_prepare_triggers ()), or the client
+ * attached to a prepared transaction: its commit runs them no more, see tr_set_commit_triggers_prepared () */
+CUB_THREAD_LOCAL bool tr_Commit_triggers_prepared = false;
+/* the BEFORE COMMIT triggers of the transaction ran before a 2PC prepare (tr_check_prepare_triggers ()) that may
+ * have failed: they do not run again at the next prepare or at the commit */
+CUB_THREAD_LOCAL bool tr_Commit_triggers_ran = false;
 CUB_THREAD_LOCAL char tr_Invalid_transaction_trigger[SM_MAX_IDENTIFIER_LENGTH + 2];
 
 CUB_THREAD_LOCAL bool tr_Trace = true;
@@ -5942,6 +5950,16 @@ int
 tr_check_commit_triggers (DB_TRIGGER_TIME time)
 {
   int error = NO_ERROR;
+  bool prepared = false;
+  bool ran = false;
+
+  if (time == TR_TIME_BEFORE)
+    {
+      prepared = tr_Commit_triggers_prepared;
+      ran = tr_Commit_triggers_ran;
+      tr_Commit_triggers_prepared = false;
+      tr_Commit_triggers_ran = false;
+    }
 
   /*
    * If trigger firing has been disabled, do nothing.
@@ -5952,15 +5970,26 @@ tr_check_commit_triggers (DB_TRIGGER_TIME time)
       return NO_ERROR;
     }
 
-  /*
-   * Do we run the deferred activities before the commit triggers ?
-   * If not, the commit trigger can schedule deferred activities as well.
-   */
-
-  if (run_user_triggers (TR_EVENT_COMMIT, time))
+  if (prepared)
     {
-      ASSERT_ERROR_AND_SET (error);
-      return error;
+      /* A prepared transaction runs no statement (ER_LOG_2PC_PREPARED_ONLY_END); its commit triggers and deferred
+       * activities ran before the prepare and are part of what it prepared. Anything deferred here is left from
+       * the transaction a 2PC attach replaced. */
+      flush_deferred_activities ();
+    }
+  else
+    {
+      /*
+       * Do we run the deferred activities before the commit triggers ?
+       * If not, the commit trigger can schedule deferred activities as well.
+       */
+
+      /* after a failed prepare the BEFORE COMMIT triggers ran already; what was deferred since runs below */
+      if (!ran && run_user_triggers (TR_EVENT_COMMIT, time))
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
     }
 
   /*
@@ -5968,13 +5997,13 @@ tr_check_commit_triggers (DB_TRIGGER_TIME time)
    */
   if (time == TR_TIME_BEFORE)
     {
-      if (tr_execute_deferred_activities (NULL, NULL))
+      if (!prepared && tr_execute_deferred_activities (NULL, NULL))
 	{
 	  ASSERT_ERROR_AND_SET (error);
 	  return error;
 	}
 
-      if (tr_Invalid_transaction)
+      if (!prepared && tr_Invalid_transaction)
 	{
 	  error = ER_TR_TRANSACTION_INVALIDATED;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, tr_Invalid_transaction_trigger);
@@ -5996,6 +6025,92 @@ tr_check_commit_triggers (DB_TRIGGER_TIME time)
 }
 
 /*
+ * tr_check_prepare_triggers() - This is called before a 2PC prepare of the transaction.
+ *    return: error code
+ *
+ * Note:
+ *    A prepared transaction runs no statement until its commit or rollback, so what its commit would run first,
+ *    the BEFORE COMMIT triggers and the deferred trigger activities, runs here and becomes part of what is
+ *    prepared. An error means that the transaction cannot be prepared; it stays active, as after a commit that
+ *    the same error refuses. The commit after a successful prepare runs them no more, see
+ *    tr_set_commit_triggers_prepared ().
+ */
+int
+tr_check_prepare_triggers (void)
+{
+  int error = NO_ERROR;
+
+  if (!TR_EXECUTION_ENABLED)
+    {
+      return NO_ERROR;
+    }
+
+  /* once per transaction: a prepare that failed after them leaves their changes in the transaction, and the next
+   * prepare or the commit must not repeat them */
+  if (!tr_Commit_triggers_ran)
+    {
+      if (run_user_triggers (TR_EVENT_COMMIT, TR_TIME_BEFORE))
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+      tr_Commit_triggers_ran = true;
+    }
+
+  if (tr_execute_deferred_activities (NULL, NULL))
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  if (tr_Invalid_transaction)
+    {
+      error = ER_TR_TRANSACTION_INVALIDATED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, tr_Invalid_transaction_trigger);
+    }
+
+  return error;
+}
+
+/*
+ * tr_set_commit_triggers_prepared() - The transaction of the client is prepared for 2PC: after
+ *    tr_check_prepare_triggers () and a successful prepare, or after a 2PC attach to a prepared transaction.
+ *    return: none
+ *
+ * Note:
+ *    Its commit (tr_check_commit_triggers (TR_TIME_BEFORE)) then runs no BEFORE COMMIT trigger and no deferred
+ *    activity: the statements would be refused, and the commit with them. The triggers after the commit run as
+ *    always. A rollback clears it.
+ */
+void
+tr_set_commit_triggers_prepared (void)
+{
+  tr_Commit_triggers_prepared = true;
+}
+
+/*
+ * tr_commit_triggers_have_run() - whether a 2PC prepare of the transaction ran the BEFORE COMMIT triggers, and what
+ *    they did is still in the transaction (tr_check_prepare_triggers ())
+ *    return: true or false
+ */
+bool
+tr_commit_triggers_have_run (void)
+{
+  return tr_Commit_triggers_ran;
+}
+
+/*
+ * tr_forget_commit_triggers_ran() - what the BEFORE COMMIT triggers did at a 2PC prepare is rolled back (to a user
+ *    savepoint taken before they ran), so the next prepare or the commit runs them again
+ *    return: none
+ */
+void
+tr_forget_commit_triggers_ran (void)
+{
+  tr_Commit_triggers_ran = false;
+}
+
+/*
  * tr_check_rollback_triggers() - This is called by tran_abort early in the abort sequence.
  *    return: none
  *    time(in):
@@ -6009,6 +6124,9 @@ void
 tr_check_rollback_triggers (DB_TRIGGER_TIME time)
 {
   TR_TRIGLIST *t, *next;
+
+  tr_Commit_triggers_prepared = false;
+  tr_Commit_triggers_ran = false;
 
   /*
    * If trigger firing has been disabled, do nothing.
@@ -6104,6 +6222,9 @@ tr_check_timeout_triggers (void)
 void
 tr_check_abort_triggers (void)
 {
+  tr_Commit_triggers_prepared = false;
+  tr_Commit_triggers_ran = false;
+
   /*
    * If trigger firing has been disabled, do nothing.
    * This is currently used by the loader to disable triggers firing.
@@ -7612,6 +7733,8 @@ tr_init (void)
   tr_Current_depth = 0;
   tr_Maximum_depth = TR_MAX_RECURSION_LEVEL;
   tr_Invalid_transaction = false;
+  tr_Commit_triggers_prepared = false;
+  tr_Commit_triggers_ran = false;
   tr_Deferred_activities = NULL;
   tr_Deferred_activities_tail = NULL;
   tr_User_triggers_valid = 0;

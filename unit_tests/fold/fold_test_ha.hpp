@@ -98,7 +98,9 @@ namespace fold_test
 						       "fhan" + std::to_string (k + 1)));
 	      std::ofstream conf (node[k].dir / "conf" / "cubrid_ha.conf");
 	      conf << "[common]\nha_port_id=" << node[k].port + 50 << "\nha_node_list=hagrp@" << name_of (0) << ":" << name_of (1)
-		   << "\nha_db_list=" << DB << "\nha_copy_sync_mode=sync:sync\nha_apply_max_mem_size=500\n"
+		   << "\nha_db_list=" << DB << "\nha_copy_sync_mode=sync:sync\n"
+		   // a key given twice keeps its first value: an item's own limit replaces this one
+		   << (extra_ha.find ("ha_apply_max_mem_size=") == std::string::npos ? "ha_apply_max_mem_size=500\n" : "")
 		   << "ha_init_timer_in_msec=1000\nha_heartbeat_interval_in_msecs=200\n"
 		   << "ha_calc_score_interval_in_msecs=500\nha_failover_wait_time_in_msecs=500\n"
 		   << "ha_process_start_confirm_interval_in_msecs=500\nha_changemode_interval_in_msecs=1000\n" << extra_ha;

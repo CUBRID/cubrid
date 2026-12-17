@@ -290,12 +290,24 @@ struct db_value_slist
   DB_VALUE *max;		/* max range for partition */
 };
 
+/* the LOB directory of a LOB attribute: <hfid of the class>_<attribute id> */
+typedef struct lob_attr_dir LOB_ATTR_DIR;
+struct lob_attr_dir
+{
+  MOP class_mop;
+  HFID hfid;
+  int attrid;
+};
+
 static int drop_class_name (const char *name, bool is_cascade_constraints);
 static int check_procedure_grantable (MOP proc_mop);
 
 static int do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter);
 static int lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count);
-static int lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name);
+static int lob_collect_attr_dirs (MOP class_mop, LOB_ATTR_DIR ** dirs, int *dir_count);
+static int lob_collect_attr_dirs_of_class (MOP class_mop, DB_OBJLIST ** visited, LOB_ATTR_DIR ** dirs, int *dir_count,
+					   int *dir_capacity);
+static int lob_remove_dropped_attr_dirs (const LOB_ATTR_DIR * dirs, int dir_count);
 static int do_alter_clause_rename_entity (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_clause_add_index (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter,
@@ -529,6 +541,9 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
   bool partition_savepoint = false;
   bool change_might_affect_visibility = false;
   const PT_ALTER_CODE alter_code = alter->info.alter.code;
+  LOB_ATTR_DIR *lob_dirs = NULL;
+  int lob_dir_count = 0;
+  bool drop_lob_attr = false;
 #if defined (ENABLE_RENAME_CONSTRAINT)
   SM_CONSTRAINT_FAMILY constraint_family;
 #endif
@@ -836,6 +851,10 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      found_attr = db_get_attribute (vclass, attr_mthd_name);
 	      if (found_attr)
 		{
+		  if (TP_IS_LOBFILE_TYPE (db_attribute_type (found_attr)))
+		    {
+		      drop_lob_attr = true;
+		    }
 		  error = dbt_drop_attribute (ctemplate, attr_mthd_name);
 		}
 	      else
@@ -867,13 +886,6 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      dbt_abort_class (ctemplate);
 	      return error;
 	    }
-	}
-
-      error = lob_process_dir_drop_attr (ctemplate->current, (char *) attr_mthd_name);
-      if (error != NO_ERROR)
-	{
-	  dbt_abort_class (ctemplate);
-	  return error;
 	}
 
       change_might_affect_visibility = true;
@@ -1446,6 +1458,22 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	}
     }
 
+  if (drop_lob_attr)
+    {
+      /* The dropped columns also leave the subclasses and the partitions, each of which has its own LOB directories.
+       * Remember the LOB directories of all of them now, and after the change remove those whose attribute is gone. */
+      error = lob_collect_attr_dirs (ctemplate->op, &lob_dirs, &lob_dir_count);
+      if (error != NO_ERROR)
+	{
+	  dbt_abort_class (ctemplate);
+	  if (partition_savepoint)
+	    {
+	      goto alter_partition_fail;
+	    }
+	  return error;
+	}
+    }
+
   vclass = dbt_finish_class (ctemplate);
 
   /* the dbt_finish_class() failed, the template was not freed */
@@ -1453,12 +1481,27 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
     {
       assert (er_errid () != NO_ERROR);
       error = er_errid ();
+      free_and_init (lob_dirs);
       dbt_abort_class (ctemplate);
       if (partition_savepoint)
 	{
 	  goto alter_partition_fail;
 	}
       return error;
+    }
+
+  if (lob_dir_count > 0)
+    {
+      error = lob_remove_dropped_attr_dirs (lob_dirs, lob_dir_count);
+      free_and_init (lob_dirs);
+      if (error != NO_ERROR)
+	{
+	  if (partition_savepoint)
+	    {
+	      goto alter_partition_fail;
+	    }
+	  return error;
+	}
     }
 
   /* If we have an ADD COLUMN x NOT NULL without a default value, the existing rows will be filled with NULL for the
@@ -1616,45 +1659,173 @@ end:
 }
 
 /*
- * lob_process_dir_drop_attr() - This function is called during the execution of
- *                               ALTER TABLE ... DROP COLUMN. If the column being dropped is a LOB type,
- *                               it removes the corresponding LOB directory.
+ * lob_collect_attr_dirs() - Collect the LOB directories of a class and of all its subclasses and partitions.
+ *                           Called by ALTER TABLE ... DROP COLUMN before the change is applied, so that
+ *                           lob_remove_dropped_attr_dirs() can remove the directories of the dropped columns.
  *   return: Error code
- *   class_(in): Class information
- *   attr_name(in): Name of the attribute to be dropped
+ *   class_mop(in): Class whose columns are dropped
+ *   dirs(out): Array of LOB directories, allocated with malloc; NULL if there is none
+ *   dir_count(out): Number of elements in dirs
+ *
+ * NOTE: A subclass or a partition has its own heap and its own LOB directories, and the attribute id of an
+ *       inherited attribute can differ from the id in the superclass, so they are collected class by class.
  */
 static int
-lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name)
+lob_collect_attr_dirs (MOP class_mop, LOB_ATTR_DIR ** dirs, int *dir_count)
 {
-  SM_ATTRIBUTE attr;
+  DB_OBJLIST *visited = NULL;
+  int dir_capacity = 0;
   int error = NO_ERROR;
 
-  assert (class_ != NULL);
-  assert (attr_name != NULL);
+  assert (class_mop != NULL);
+  assert (dirs != NULL && dir_count != NULL);
 
-  for (int i = 0; i < class_->att_count; i++)
+  *dirs = NULL;
+  *dir_count = 0;
+
+  error = lob_collect_attr_dirs_of_class (class_mop, &visited, dirs, dir_count, &dir_capacity);
+  ml_ext_free (visited);
+
+  if (error != NO_ERROR)
     {
-      attr = class_->attributes[i];
-
-      if (strcmp (attr.header.name, attr_name) == 0)
-	{
-	  if (TP_IS_LOBFILE_TYPE (attr.type->id))
-	    {
-	      HFID lob_hfid = class_->header.ch_heap;
-	      int lob_attrid_arr[1] = { attr.id };
-
-	      error = locator_lob_create_or_remove_dir (&lob_hfid, NULL, lob_attrid_arr, 1);
-	      if (error != NO_ERROR)
-		{
-		  return error;
-		}
-	    }
-
-	  break;
-	}
+      free_and_init (*dirs);
+      *dir_count = 0;
     }
 
   return error;
+}
+
+/*
+ * lob_collect_attr_dirs_of_class() - Add the LOB directories of a class and of its subclasses to an array.
+ *   return: Error code
+ *   class_mop(in): Class
+ *   visited(in/out): Classes already added; with multiple inheritance a subclass can be reached more than once
+ *   dirs(in/out): Array of LOB directories, grown with realloc
+ *   dir_count(in/out): Number of elements in dirs
+ *   dir_capacity(in/out): Number of elements allocated for dirs
+ */
+static int
+lob_collect_attr_dirs_of_class (MOP class_mop, DB_OBJLIST ** visited, LOB_ATTR_DIR ** dirs, int *dir_count,
+				int *dir_capacity)
+{
+  SM_CLASS *class_ = NULL;
+  DB_OBJLIST *sub = NULL;
+  int added = 0;
+  int error = NO_ERROR;
+
+  error = ml_ext_add (visited, class_mop, &added);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (!added)
+    {
+      return NO_ERROR;
+    }
+
+  error = au_fetch_class_force (class_mop, &class_, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* a class without a heap (e.g. a view) has no LOB directory */
+  if (!HFID_IS_NULL (&class_->header.ch_heap))
+    {
+      for (int i = 0; i < class_->att_count; i++)
+	{
+	  SM_ATTRIBUTE *attr = &class_->attributes[i];
+
+	  if (!TP_IS_LOBFILE_TYPE (attr->type->id))
+	    {
+	      continue;
+	    }
+
+	  if (*dir_count == *dir_capacity)
+	    {
+	      int new_capacity = (*dir_capacity == 0) ? 8 : *dir_capacity * 2;
+	      LOB_ATTR_DIR *new_dirs = (LOB_ATTR_DIR *) realloc (*dirs, sizeof (LOB_ATTR_DIR) * new_capacity);
+
+	      if (new_dirs == NULL)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			  sizeof (LOB_ATTR_DIR) * new_capacity);
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+
+	      *dirs = new_dirs;
+	      *dir_capacity = new_capacity;
+	    }
+
+	  (*dirs)[*dir_count].class_mop = class_mop;
+	  (*dirs)[*dir_count].hfid = class_->header.ch_heap;
+	  (*dirs)[*dir_count].attrid = attr->id;
+	  (*dir_count)++;
+	}
+    }
+
+  for (sub = class_->users; sub != NULL; sub = sub->next)
+    {
+      error = lob_collect_attr_dirs_of_class (sub->op, visited, dirs, dir_count, dir_capacity);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * lob_remove_dropped_attr_dirs() - Remove the LOB directories whose attribute no longer exists in its class.
+ *                                  Called by ALTER TABLE ... DROP COLUMN after the change is applied.
+ *   return: Error code
+ *   dirs(in): LOB directories collected by lob_collect_attr_dirs() before the change
+ *   dir_count(in): Number of elements in dirs
+ *
+ * NOTE: An instance attribute id is never given again within a class, and an instance attribute that stays keeps
+ *       its id, so an id that is gone means that the attribute was dropped. The directory is removed at commit.
+ */
+static int
+lob_remove_dropped_attr_dirs (const LOB_ATTR_DIR * dirs, int dir_count)
+{
+  SM_CLASS *class_ = NULL;
+  int error = NO_ERROR;
+
+  for (int i = 0; i < dir_count; i++)
+    {
+      bool attr_exists = false;
+
+      error = au_fetch_class_force (dirs[i].class_mop, &class_, AU_FETCH_READ);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      for (int j = 0; j < class_->att_count; j++)
+	{
+	  if (class_->attributes[j].id == dirs[i].attrid)
+	    {
+	      attr_exists = true;
+	      break;
+	    }
+	}
+
+      if (!attr_exists)
+	{
+	  HFID lob_hfid = dirs[i].hfid;
+	  int lob_attrid_arr[1] = { dirs[i].attrid };
+
+	  error = locator_lob_create_or_remove_dir (&lob_hfid, NULL, lob_attrid_arr, 1);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+    }
+
+  return NO_ERROR;
 }
 
 /*
