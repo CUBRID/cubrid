@@ -284,6 +284,7 @@ struct hjoin_part
 typedef struct hjoin_spill_store HJOIN_SPILL_STORE;
 struct hjoin_spill_store
 {
+  rtmem_query_ctx_t *qctx;
   QUERY_ID query_id;
   int num_parts;
   int bps;
@@ -318,6 +319,7 @@ struct hjoin_part_data
 typedef struct hjoin_part_scanner HJOIN_PART_SCANNER;
 struct hjoin_part_scanner
 {
+  rtmem_query_ctx_t *qctx;
   const hjoin_part_data *data;
   size_t seg_idx;
   VPID next_vpid;
@@ -351,6 +353,7 @@ struct hjoin_ht_iter
 typedef struct hjoin_ht HJOIN_HT;
 struct hjoin_ht
 {
+  rtmem_query_ctx_t *qctx;
   uintptr_t *buckets;
   size_t n_buckets;
   size_t max_buckets;
@@ -422,6 +425,7 @@ hjoin_ht_iter_has_more (const HJOIN_HT_ITER * it)
 typedef struct hjoin_s2_bloom HJOIN_S2_BLOOM;
 struct hjoin_s2_bloom
 {
+  rtmem_query_ctx_t *qctx;
   UINT64 *words;
   UINT64 word_mask;
   UINT32 words_per_part;
@@ -622,6 +626,7 @@ hjoin_part_set_resident (HJOIN_BUILD_STATE * bs, int p)
 typedef struct hjoin_upstream_tuple HJOIN_UPSTREAM_TUPLE;
 struct hjoin_upstream_tuple
 {
+  rtmem_query_ctx_t *qctx;
   DB_VALUE **vals;
   TP_DOMAIN **doms;
   int val_cnt;
@@ -661,6 +666,7 @@ struct hjoin_trace_mark
 
 struct hjoin_probe_state
 {
+  rtmem_query_ctx_t *qctx;
   QUERY_ID query_id;
   XASL_NODE *root_xasl;
   XASL_NODE *probe_xasl;
@@ -848,24 +854,73 @@ hjoin_hash_key_values (const DB_VALUE * const *vals, int key_cnt)
  * ============================================================================
  */
 
+static inline void *
+hjoin_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
+{
+  assert (qctx != NULL);
+  return rtmem_qctx_alloc (qctx, size);
+}
+
+static inline void *
+hjoin_qctx_calloc (rtmem_query_ctx_t * qctx, size_t nmemb, size_t size)
+{
+  size_t total = nmemb * size;
+  void *p = hjoin_qctx_alloc (qctx, MAX (total, (size_t) 1));
+  if (p != NULL && total > 0)
+    {
+      memset (p, 0, total);
+    }
+  return p;
+}
+
+static inline void
+hjoin_qctx_free (rtmem_query_ctx_t * qctx, void *ptr)
+{
+  if (ptr != NULL)
+    {
+      assert (qctx != NULL);
+      (void) rtmem_free (rtmem_qctx_to_heap_id (qctx), ptr);
+    }
+}
+
+static inline int
+hjoin_qctx_grow_scratch (rtmem_query_ctx_t * qctx, char **buf_p, size_t * cap_p, size_t needed)
+{
+  if (needed <= *cap_p)
+    {
+      return NO_ERROR;
+    }
+  size_t new_cap = DB_ALIGN (needed, 4096);
+  char *nb = (char *) hjoin_qctx_alloc (qctx, new_cap);
+  if (nb == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_cap);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  hjoin_qctx_free (qctx, *buf_p);
+  *buf_p = nb;
+  *cap_p = new_cap;
+  return NO_ERROR;
+}
+
 static void
-hjoin_free_chunks (HJOIN_ARENA_CHUNK * head)
+hjoin_free_chunks (rtmem_query_ctx_t * qctx, HJOIN_ARENA_CHUNK * head)
 {
   while (head != NULL)
     {
       HJOIN_ARENA_CHUNK *next = head->next;
-      free (head);
+      hjoin_qctx_free (qctx, head);
       head = next;
     }
 }
 
 static void
-hjoin_free_slots (HJOIN_SLOT * head)
+hjoin_free_slots (rtmem_query_ctx_t * qctx, HJOIN_SLOT * head)
 {
   while (head != NULL)
     {
       HJOIN_SLOT *next = head->next;
-      free (head);
+      hjoin_qctx_free (qctx, head);
       head = next;
     }
 }
@@ -877,16 +932,10 @@ hjoin_exch_batch_free (HJOIN_EXCH_BATCH * b)
     {
       return;
     }
-  if (b->qctx != NULL)
-    {
-      rtmem_query_ctx_t *qctx = b->qctx;
-      b->qctx = NULL;
-      rtmem_free (rtmem_qctx_to_heap_id (qctx), b);
-    }
-  else
-    {
-      free (b);
-    }
+  assert (b->qctx != NULL);
+  rtmem_query_ctx_t *qctx = b->qctx;
+  b->qctx = NULL;
+  rtmem_free (rtmem_qctx_to_heap_id (qctx), b);
 }
 
 static void
@@ -901,8 +950,8 @@ hjoin_free_batches (HJOIN_EXCH_BATCH * head)
 }
 
 static char *
-hjoin_arena_alloc_align (HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * resident_bytes, size_t bytes,
-			 size_t align)
+hjoin_arena_alloc_align (rtmem_query_ctx_t * qctx, HJOIN_ARENA_CHUNK ** head, size_t * next_cap,
+			 size_t * resident_bytes, size_t bytes, size_t align)
 {
   size_t aligned = DB_ALIGN (bytes, align);
   HJOIN_ARENA_CHUNK *c = *head;
@@ -914,7 +963,7 @@ hjoin_arena_alloc_align (HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * 
 	{
 	  cap = DB_ALIGN (aligned, 4096);
 	}
-      c = (HJOIN_ARENA_CHUNK *) malloc (sizeof (HJOIN_ARENA_CHUNK) + cap);
+      c = (HJOIN_ARENA_CHUNK *) hjoin_qctx_alloc (qctx, sizeof (HJOIN_ARENA_CHUNK) + cap);
       if (c == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_ARENA_CHUNK) + cap);
@@ -944,16 +993,18 @@ hjoin_arena_alloc_align (HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * 
 }
 
 static inline char *
-hjoin_arena_alloc (HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * resident_bytes, size_t bytes)
+hjoin_arena_alloc (rtmem_query_ctx_t * qctx, HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * resident_bytes,
+		   size_t bytes)
 {
-  return hjoin_arena_alloc_align (head, next_cap, resident_bytes, bytes, 8);
+  return hjoin_arena_alloc_align (qctx, head, next_cap, resident_bytes, bytes, 8);
 }
 
 static inline char *
-hjoin_arena_alloc_rec (HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * resident_bytes, size_t rec_len)
+hjoin_arena_alloc_rec (rtmem_query_ctx_t * qctx, HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * resident_bytes,
+		       size_t rec_len)
 {
   assert ((rec_len & 3) == 0);
-  return hjoin_arena_alloc_align (head, next_cap, resident_bytes, rec_len, 4);
+  return hjoin_arena_alloc_align (qctx, head, next_cap, resident_bytes, rec_len, 4);
 }
 
 static inline size_t
@@ -973,21 +1024,22 @@ hjoin_max_buckets_for_limit (UINT64 mem_limit)
 }
 
 static HJOIN_HT *
-hjoin_ht_create_sliced (size_t initial_buckets, unsigned int lane_bits)
+hjoin_ht_create_sliced (rtmem_query_ctx_t * qctx, size_t initial_buckets, unsigned int lane_bits)
 {
   size_t min_b = MAX ((size_t) HJOIN_MIN_BUCKETS, ((size_t) 1 << lane_bits) * 8ULL);
   size_t nb = hjoin_next_pow2 (MAX (initial_buckets, min_b));
-  HJOIN_HT *ht = (HJOIN_HT *) calloc (1, sizeof (HJOIN_HT));
+  HJOIN_HT *ht = (HJOIN_HT *) hjoin_qctx_calloc (qctx, 1, sizeof (HJOIN_HT));
   if (ht == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_HT));
       return NULL;
     }
 
-  ht->buckets = (uintptr_t *) calloc (nb, sizeof (uintptr_t));
+  ht->qctx = qctx;
+  ht->buckets = (uintptr_t *) hjoin_qctx_calloc (qctx, nb, sizeof (uintptr_t));
   if (ht->buckets == NULL)
     {
-      free (ht);
+      hjoin_qctx_free (qctx, ht);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nb * sizeof (uintptr_t));
       return NULL;
     }
@@ -1005,9 +1057,9 @@ hjoin_ht_create_sliced (size_t initial_buckets, unsigned int lane_bits)
 }
 
 static inline HJOIN_HT *
-hjoin_ht_create (size_t initial_buckets)
+hjoin_ht_create (rtmem_query_ctx_t * qctx, size_t initial_buckets)
 {
-  return hjoin_ht_create_sliced (initial_buckets, 0);
+  return hjoin_ht_create_sliced (qctx, initial_buckets, 0);
 }
 
 static void
@@ -1017,12 +1069,13 @@ hjoin_ht_destroy (HJOIN_HT * ht)
     {
       return;
     }
-  hjoin_free_chunks (ht->tuple_chunks);
-  hjoin_free_chunks (ht->coll_chunks);
-  hjoin_free_chunks (ht->adopted_chunks);
-  hjoin_free_slots (ht->adopted_slots);
-  free (ht->buckets);
-  free (ht);
+  rtmem_query_ctx_t *qctx = ht->qctx;
+  hjoin_free_chunks (qctx, ht->tuple_chunks);
+  hjoin_free_chunks (qctx, ht->coll_chunks);
+  hjoin_free_chunks (qctx, ht->adopted_chunks);
+  hjoin_free_slots (qctx, ht->adopted_slots);
+  hjoin_qctx_free (qctx, ht->buckets);
+  hjoin_qctx_free (qctx, ht);
 }
 
 static inline int
@@ -1041,8 +1094,8 @@ hjoin_ht_insert_rec_arena (HJOIN_HT * ht, HJOIN_REC_HDR * rec, UINT64 h64, HJOIN
     }
   if ((cur & (uintptr_t) 1) == 0)
     {
-      HJOIN_COLL_NODE *pair =
-	(HJOIN_COLL_NODE *) hjoin_arena_alloc (coll_head, coll_next_cap, bytes_acc, 2 * sizeof (HJOIN_COLL_NODE));
+      HJOIN_COLL_NODE *pair = (HJOIN_COLL_NODE *) hjoin_arena_alloc (ht->qctx, coll_head, coll_next_cap, bytes_acc,
+								     2 * sizeof (HJOIN_COLL_NODE));
       if (pair == NULL)
 	{
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1056,7 +1109,7 @@ hjoin_ht_insert_rec_arena (HJOIN_HT * ht, HJOIN_REC_HDR * rec, UINT64 h64, HJOIN
     }
 
   HJOIN_COLL_NODE *node =
-    (HJOIN_COLL_NODE *) hjoin_arena_alloc (coll_head, coll_next_cap, bytes_acc, sizeof (HJOIN_COLL_NODE));
+    (HJOIN_COLL_NODE *) hjoin_arena_alloc (ht->qctx, coll_head, coll_next_cap, bytes_acc, sizeof (HJOIN_COLL_NODE));
   if (node == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1073,7 +1126,7 @@ hjoin_ht_rehash (HJOIN_HT * ht)
   assert (ht->lane_bits == 0);
   size_t new_nb = ht->n_buckets * 2;
   unsigned int new_bits = ht->bucket_bits + 1;
-  uintptr_t *new_buckets = (uintptr_t *) calloc (new_nb, sizeof (uintptr_t));
+  uintptr_t *new_buckets = (uintptr_t *) hjoin_qctx_calloc (ht->qctx, new_nb, sizeof (uintptr_t));
   if (new_buckets == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_nb * sizeof (uintptr_t));
@@ -1102,12 +1155,13 @@ hjoin_ht_rehash (HJOIN_HT * ht)
 	    }
 	  else if ((cur & (uintptr_t) 1) == 0)
 	    {
-	      HJOIN_COLL_NODE *pair = (HJOIN_COLL_NODE *) hjoin_arena_alloc (&new_coll, &new_coll_cap, &new_coll_bytes,
-									     2 * sizeof (HJOIN_COLL_NODE));
+	      HJOIN_COLL_NODE *pair =
+		(HJOIN_COLL_NODE *) hjoin_arena_alloc (ht->qctx, &new_coll, &new_coll_cap, &new_coll_bytes,
+						       2 * sizeof (HJOIN_COLL_NODE));
 	      if (pair == NULL)
 		{
-		  hjoin_free_chunks (new_coll);
-		  free (new_buckets);
+		  hjoin_free_chunks (ht->qctx, new_coll);
+		  hjoin_qctx_free (ht->qctx, new_buckets);
 		  return ER_OUT_OF_VIRTUAL_MEMORY;
 		}
 	      pair[0].rec = (HJOIN_REC_HDR *) cur;
@@ -1118,12 +1172,13 @@ hjoin_ht_rehash (HJOIN_HT * ht)
 	    }
 	  else
 	    {
-	      HJOIN_COLL_NODE *node = (HJOIN_COLL_NODE *) hjoin_arena_alloc (&new_coll, &new_coll_cap, &new_coll_bytes,
-									     sizeof (HJOIN_COLL_NODE));
+	      HJOIN_COLL_NODE *node =
+		(HJOIN_COLL_NODE *) hjoin_arena_alloc (ht->qctx, &new_coll, &new_coll_cap, &new_coll_bytes,
+						       sizeof (HJOIN_COLL_NODE));
 	      if (node == NULL)
 		{
-		  hjoin_free_chunks (new_coll);
-		  free (new_buckets);
+		  hjoin_free_chunks (ht->qctx, new_coll);
+		  hjoin_qctx_free (ht->qctx, new_buckets);
 		  return ER_OUT_OF_VIRTUAL_MEMORY;
 		}
 	      node->rec = rec;
@@ -1147,8 +1202,8 @@ hjoin_ht_rehash (HJOIN_HT * ht)
     }
   ht->resident_bytes += new_b_bytes + new_coll_bytes;
 
-  hjoin_free_chunks (ht->coll_chunks);
-  free (ht->buckets);
+  hjoin_free_chunks (ht->qctx, ht->coll_chunks);
+  hjoin_qctx_free (ht->qctx, ht->buckets);
   ht->buckets = new_buckets;
   ht->coll_chunks = new_coll;
   ht->next_coll_chunk_cap = new_coll_cap;
@@ -1188,9 +1243,8 @@ hjoin_ht_insert_tuple_copy (HJOIN_HT * ht, UINT32 hash32, UINT64 h64, const char
 {
   size_t base_len = hjoin_rec_total_bytes (tpl_size);
   size_t alloc_len = track_matched ? (base_len + sizeof (uint32_t)) : base_len;
-  HJOIN_REC_HDR *rec =
-    (HJOIN_REC_HDR *) hjoin_arena_alloc_rec (&ht->tuple_chunks, &ht->next_tuple_chunk_cap, &ht->resident_bytes,
-					     alloc_len);
+  HJOIN_REC_HDR *rec = (HJOIN_REC_HDR *) hjoin_arena_alloc_rec (ht->qctx, &ht->tuple_chunks, &ht->next_tuple_chunk_cap,
+								&ht->resident_bytes, alloc_len);
   if (rec == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1214,7 +1268,7 @@ hjoin_ht_insert_tuple_copy (HJOIN_HT * ht, UINT32 hash32, UINT64 h64, const char
  */
 
 static HJOIN_S2_BLOOM *
-hjoin_s2_bloom_create (int num_parts, UINT64 mem_limit)
+hjoin_s2_bloom_create (rtmem_query_ctx_t * qctx, int num_parts, UINT64 mem_limit)
 {
   if (num_parts <= 0 || mem_limit == 0)
     {
@@ -1235,15 +1289,16 @@ hjoin_s2_bloom_create (int num_parts, UINT64 mem_limit)
   size_t total_words = (size_t) num_parts * wpp;
   size_t total_bytes = total_words * sizeof (UINT64);
 
-  HJOIN_S2_BLOOM *s2 = (HJOIN_S2_BLOOM *) calloc (1, sizeof (HJOIN_S2_BLOOM));
+  HJOIN_S2_BLOOM *s2 = (HJOIN_S2_BLOOM *) hjoin_qctx_calloc (qctx, 1, sizeof (HJOIN_S2_BLOOM));
   if (s2 == NULL)
     {
       return NULL;
     }
-  s2->words = (UINT64 *) calloc (total_words, sizeof (UINT64));
+  s2->qctx = qctx;
+  s2->words = (UINT64 *) hjoin_qctx_calloc (qctx, total_words, sizeof (UINT64));
   if (s2->words == NULL)
     {
-      free (s2);
+      hjoin_qctx_free (qctx, s2);
       return NULL;
     }
   s2->words_per_part = (UINT32) wpp;
@@ -1260,8 +1315,9 @@ hjoin_s2_bloom_destroy (HJOIN_S2_BLOOM * s2)
     {
       return;
     }
-  free (s2->words);
-  free (s2);
+  rtmem_query_ctx_t *qctx = s2->qctx;
+  hjoin_qctx_free (qctx, s2->words);
+  hjoin_qctx_free (qctx, s2);
 }
 
 /*
@@ -1367,14 +1423,16 @@ hjoin_compute_fanout_and_bps (UINT64 mem_limit, UINT64 est_build_bytes, int min_
  */
 
 static int
-hjoin_spill_store_init (HJOIN_SPILL_STORE * st, QUERY_ID query_id, int num_parts, int bps, size_t max_slots)
+hjoin_spill_store_init (HJOIN_SPILL_STORE * st, rtmem_query_ctx_t * qctx, QUERY_ID query_id, int num_parts, int bps,
+			size_t max_slots)
 {
   memset (st, 0, sizeof (*st));
+  st->qctx = qctx;
   st->query_id = query_id;
   st->num_parts = num_parts;
   st->bps = bps;
   st->max_slots = max_slots;
-  st->parts = (HJOIN_PART *) calloc ((size_t) num_parts, sizeof (HJOIN_PART));
+  st->parts = (HJOIN_PART *) hjoin_qctx_calloc (qctx, (size_t) num_parts, sizeof (HJOIN_PART));
   if (st->parts == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) num_parts * sizeof (HJOIN_PART));
@@ -1429,7 +1487,7 @@ hjoin_spill_store_alloc_slot (HJOIN_SPILL_STORE * st)
       return s;
     }
   size_t sz = hjoin_slot_alloc_bytes (st->bps);
-  HJOIN_SLOT *s = (HJOIN_SLOT *) malloc (sz);
+  HJOIN_SLOT *s = (HJOIN_SLOT *) hjoin_qctx_alloc (st->qctx, sz);
   if (s == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sz);
@@ -1852,7 +1910,7 @@ hjoin_spill_store_free_pool_unused (HJOIN_SPILL_STORE * st)
   while (st->free_slots != NULL)
     {
       HJOIN_SLOT *nxt = st->free_slots->next;
-      free (st->free_slots);
+      hjoin_qctx_free (st->qctx, st->free_slots);
       st->free_slots = nxt;
       if (st->alloc_slots > 0)
 	{
@@ -1872,12 +1930,13 @@ hjoin_spill_store_destroy (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st)
     {
       for (int i = 0; i < st->num_parts; i++)
 	{
-	  hjoin_free_slots (st->parts[i].mem_slots);
+	  hjoin_free_slots (st->qctx, st->parts[i].mem_slots);
 	  st->parts[i].mem_slots = NULL;
 	}
-      free_and_init (st->parts);
+      hjoin_qctx_free (st->qctx, st->parts);
+      st->parts = NULL;
     }
-  hjoin_free_slots (st->free_slots);
+  hjoin_free_slots (st->qctx, st->free_slots);
   st->free_slots = NULL;
   st->alloc_slots = 0;
   if (st->tfile != NULL)
@@ -1920,23 +1979,15 @@ hjoin_part_data_add_part (hjoin_part_data * dst, QMGR_TEMP_FILE * tfile, const H
 
 /* Assemble an oversized record starting at overflow head page pg (already fixed read-only by caller). */
 static int
-hjoin_part_read_page_overflow (THREAD_ENTRY * thread_p, PAGE_PTR head_pg, QMGR_TEMP_FILE * tfile, char **ovf_buf_p,
-			       size_t * ovf_cap_p, HJOIN_REC_HDR ** rec_out)
+hjoin_part_read_page_overflow (THREAD_ENTRY * thread_p, rtmem_query_ctx_t * qctx, PAGE_PTR head_pg,
+			       QMGR_TEMP_FILE * tfile, char **ovf_buf_p, size_t * ovf_cap_p, HJOIN_REC_HDR ** rec_out)
 {
   const HJOIN_SPILL_PAGE_HDR *hdr = hjoin_spill_page_hdr (head_pg);
   size_t total_len = (size_t) hdr->total_rec_len;
-
-  if (total_len > *ovf_cap_p)
+  int err = hjoin_qctx_grow_scratch (qctx, ovf_buf_p, ovf_cap_p, total_len);
+  if (err != NO_ERROR)
     {
-      size_t new_cap = DB_ALIGN (total_len, 4096);
-      char *nb = (char *) realloc (*ovf_buf_p, new_cap);
-      if (nb == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_cap);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-      *ovf_buf_p = nb;
-      *ovf_cap_p = new_cap;
+      return err;
     }
 
   size_t copied = (size_t) hdr->used_bytes;
@@ -1967,9 +2018,10 @@ hjoin_part_read_page_overflow (THREAD_ENTRY * thread_p, PAGE_PTR head_pg, QMGR_T
 }
 
 static void
-hjoin_part_scan_open (HJOIN_PART_SCANNER * sc, const hjoin_part_data * data)
+hjoin_part_scan_open (HJOIN_PART_SCANNER * sc, rtmem_query_ctx_t * qctx, const hjoin_part_data * data)
 {
   memset (sc, 0, sizeof (*sc));
+  sc->qctx = qctx;
   sc->data = data;
   VPID_SET_NULL (&sc->next_vpid);
 }
@@ -1982,7 +2034,8 @@ hjoin_part_scan_close (THREAD_ENTRY * thread_p, HJOIN_PART_SCANNER * sc)
       qmgr_free_old_page (thread_p, sc->cur_pg, sc->cur_tfile);
       sc->cur_pg = NULL;
     }
-  free_and_init (sc->ovf_buf);
+  hjoin_qctx_free (sc->qctx, sc->ovf_buf);
+  sc->ovf_buf = NULL;
   sc->ovf_cap = 0;
 }
 
@@ -2028,7 +2081,8 @@ hjoin_part_scan_next (THREAD_ENTRY * thread_p, HJOIN_PART_SCANNER * sc, HJOIN_RE
 
       if (unlikely ((hdr->flags & HJOIN_SPAGE_OVERFLOW_HEAD) != 0))
 	{
-	  int err = hjoin_part_read_page_overflow (thread_p, pg, sc->cur_tfile, &sc->ovf_buf, &sc->ovf_cap, rec_out);
+	  int err =
+	    hjoin_part_read_page_overflow (thread_p, sc->qctx, pg, sc->cur_tfile, &sc->ovf_buf, &sc->ovf_cap, rec_out);
 	  qmgr_free_old_page (thread_p, pg, sc->cur_tfile);
 	  if (err != NO_ERROR)
 	    {
@@ -2056,8 +2110,8 @@ hjoin_part_scan_next (THREAD_ENTRY * thread_p, HJOIN_PART_SCANNER * sc, HJOIN_RE
  */
 
 static int
-hjoin_pack_values_to_buf (QFILE_TUPLE_VALUE_TYPE_LIST * type_list, DB_VALUE ** vals, int n, char **buf_p,
-			  size_t * cap_p, UINT32 * out_size)
+hjoin_pack_values_to_buf (rtmem_query_ctx_t * qctx, QFILE_TUPLE_VALUE_TYPE_LIST * type_list, DB_VALUE ** vals, int n,
+			  char **buf_p, size_t * cap_p, UINT32 * out_size)
 {
   int lens_stack[HJOIN_STACK_COLS];
   int *lens = lens_stack;
@@ -2067,7 +2121,7 @@ hjoin_pack_values_to_buf (QFILE_TUPLE_VALUE_TYPE_LIST * type_list, DB_VALUE ** v
 
   if (n > HJOIN_STACK_COLS)
     {
-      lens = (int *) malloc (sizeof (int) * n);
+      lens = (int *) db_private_alloc (NULL, sizeof (int) * n);
       if (lens == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (int) * n);
@@ -2082,18 +2136,10 @@ hjoin_pack_values_to_buf (QFILE_TUPLE_VALUE_TYPE_LIST * type_list, DB_VALUE ** v
       goto done;
     }
 
-  if ((size_t) size > *cap_p)
+  err = hjoin_qctx_grow_scratch (qctx, buf_p, cap_p, (size_t) size);
+  if (err != NO_ERROR)
     {
-      size_t new_cap = DB_ALIGN ((size_t) size, 4096);
-      char *nb = (char *) realloc (*buf_p, new_cap);
-      if (nb == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_cap);
-	  err = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto done;
-	}
-      *buf_p = nb;
-      *cap_p = new_cap;
+      goto done;
     }
 
   err = qfile_tuple_fill_from_values (type_list, vals, lens, n, *buf_p, size, has_null);
@@ -2105,7 +2151,7 @@ hjoin_pack_values_to_buf (QFILE_TUPLE_VALUE_TYPE_LIST * type_list, DB_VALUE ** v
 done:
   if (lens != lens_stack)
     {
-      free (lens);
+      db_private_free (NULL, lens);
     }
   return err;
 }
@@ -2428,19 +2474,20 @@ hjoin_chain_effective_probe_pages (const XASL_NODE * root_xasl, UINT64 driving_p
 }
 
 static HJOIN_RUNTIME_FILTER *
-hjoin_rtf_alloc (size_t num_words)
+hjoin_rtf_alloc (rtmem_query_ctx_t * qctx, size_t num_words)
 {
   size_t pw = hjoin_next_pow2 (MAX (num_words, (size_t) HJOIN_RTF_MIN_WORDS));
-  HJOIN_RUNTIME_FILTER *rtf = (HJOIN_RUNTIME_FILTER *) malloc (sizeof (HJOIN_RUNTIME_FILTER));
+  HJOIN_RUNTIME_FILTER *rtf = (HJOIN_RUNTIME_FILTER *) hjoin_qctx_alloc (qctx, sizeof (HJOIN_RUNTIME_FILTER));
   if (rtf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_RUNTIME_FILTER));
       return NULL;
     }
-  rtf->words = (UINT64 *) calloc (pw, sizeof (UINT64));
+  rtf->qctx = qctx;
+  rtf->words = (UINT64 *) hjoin_qctx_calloc (qctx, pw, sizeof (UINT64));
   if (rtf->words == NULL)
     {
-      free (rtf);
+      hjoin_qctx_free (qctx, rtf);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, pw * sizeof (UINT64));
       return NULL;
     }
@@ -2456,8 +2503,9 @@ hjoin_rtf_destroy (HJOIN_RUNTIME_FILTER * rtf)
     {
       return;
     }
-  free (rtf->words);
-  free (rtf);
+  rtmem_query_ctx_t *qctx = rtf->qctx;
+  hjoin_qctx_free (qctx, rtf->words);
+  hjoin_qctx_free (qctx, rtf);
 }
 
 static size_t
@@ -2676,12 +2724,14 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 	    {
 	      if (target->rtf_list == NULL)
 		{
-		  target->rtf_list = (HJOIN_RTF_LIST *) calloc (1, sizeof (HJOIN_RTF_LIST));
+		  target->rtf_list = (HJOIN_RTF_LIST *) hjoin_qctx_calloc (bs->qctx, 1, sizeof (HJOIN_RTF_LIST));
 		  if (target->rtf_list == NULL)
 		    {
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_RTF_LIST));
 		      return ER_OUT_OF_VIRTUAL_MEMORY;
 		    }
+		  target->rtf_list->qctx = bs->qctx;
+		  rtmem_qctx_attach (bs->qctx);
 		}
 	      if (target->rtf_list->count < HJOIN_RTF_MAX_PER_SCAN)
 		{
@@ -2947,12 +2997,15 @@ hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NOD
 	{
 	  continue;
 	}
-      HJOIN_RTF_LIST *dst = (HJOIN_RTF_LIST *) calloc (1, sizeof (HJOIN_RTF_LIST));
+      rtmem_query_ctx_t *rtf_qctx = os->rtf_list->qctx;
+      HJOIN_RTF_LIST *dst = (HJOIN_RTF_LIST *) hjoin_qctx_calloc (rtf_qctx, 1, sizeof (HJOIN_RTF_LIST));
       if (dst == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_RTF_LIST));
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
+      dst->qctx = rtf_qctx;
+      rtmem_qctx_attach (rtf_qctx);
 
       for (int i = 0; i < os->rtf_list->count; i++)
 	{
@@ -2990,7 +3043,8 @@ hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NOD
 
       if (dst->count == 0)
 	{
-	  free (dst);
+	  hjoin_qctx_free (rtf_qctx, dst);
+	  rtmem_qctx_detach (rtf_qctx);
 	}
       else
 	{
@@ -3051,8 +3105,10 @@ hjoin_rtf_free_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   (void) thread_p;
   if (xasl != NULL && xasl->rtf_list != NULL)
     {
-      free (xasl->rtf_list);
+      rtmem_query_ctx_t *qctx = xasl->rtf_list->qctx;
+      hjoin_qctx_free (qctx, xasl->rtf_list);
       xasl->rtf_list = NULL;
+      rtmem_qctx_detach (qctx);
     }
 }
 
@@ -3063,7 +3119,7 @@ hjoin_rtf_free_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
  */
 
 static void
-hjoin_build_lane_clear (THREAD_ENTRY * thread_p, hjoin_build_lane * lane, int key_cnt)
+hjoin_build_lane_clear (THREAD_ENTRY * thread_p, rtmem_query_ctx_t * qctx, hjoin_build_lane * lane, int key_cnt)
 {
   if (lane == NULL)
     {
@@ -3071,7 +3127,7 @@ hjoin_build_lane_clear (THREAD_ENTRY * thread_p, hjoin_build_lane * lane, int ke
     }
   hjoin_ht_destroy (lane->dedup_ht);
   lane->dedup_ht = NULL;
-  hjoin_free_chunks (lane->retain_chunks);
+  hjoin_free_chunks (qctx, lane->retain_chunks);
   lane->retain_chunks = NULL;
   lane->retain_bytes = 0;
   lane->retain_rows = 0;
@@ -3126,7 +3182,7 @@ hjoin_build_ensure_s2_bloom (HJOIN_BUILD_STATE * bs, bool force_no_rtf)
     {
       return;
     }
-  bs->s2_bloom = hjoin_s2_bloom_create (bs->num_parts, bs->mem_limit);
+  bs->s2_bloom = hjoin_s2_bloom_create (bs->qctx, bs->num_parts, bs->mem_limit);
 }
 
 static int
@@ -3134,7 +3190,7 @@ hjoin_build_lane_dedup_check (HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane, U
 {
   if (lane->dedup_ht == NULL)
     {
-      lane->dedup_ht = hjoin_ht_create (HJOIN_MIN_BUCKETS);
+      lane->dedup_ht = hjoin_ht_create (bs->qctx, HJOIN_MIN_BUCKETS);
       if (lane->dedup_ht == NULL)
 	{
 	  return -1;
@@ -3163,14 +3219,14 @@ hjoin_build_lane_dedup_check (HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane, U
   int key_cnt = bs->key_cnt;
   if (key_cnt > 8)
     {
-      cmp_buf = (DB_VALUE *) malloc ((size_t) key_cnt * sizeof (DB_VALUE));
-      raw_buf = (DB_VALUE *) malloc ((size_t) key_cnt * sizeof (DB_VALUE));
-      conv_buf = (DB_VALUE *) malloc ((size_t) key_cnt * sizeof (DB_VALUE));
+      cmp_buf = (DB_VALUE *) db_private_alloc (NULL, (size_t) key_cnt * sizeof (DB_VALUE));
+      raw_buf = (DB_VALUE *) db_private_alloc (NULL, (size_t) key_cnt * sizeof (DB_VALUE));
+      conv_buf = (DB_VALUE *) db_private_alloc (NULL, (size_t) key_cnt * sizeof (DB_VALUE));
       if (cmp_buf == NULL || raw_buf == NULL || conv_buf == NULL)
 	{
-	  free (cmp_buf);
-	  free (raw_buf);
-	  free (conv_buf);
+	  db_private_free (NULL, cmp_buf);
+	  db_private_free (NULL, raw_buf);
+	  db_private_free (NULL, conv_buf);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) key_cnt * sizeof (DB_VALUE));
 	  return -1;
 	}
@@ -3251,9 +3307,9 @@ done:
     }
   if (cmp_buf != cmp_stack)
     {
-      free (cmp_buf);
-      free (raw_buf);
-      free (conv_buf);
+      db_private_free (NULL, cmp_buf);
+      db_private_free (NULL, raw_buf);
+      db_private_free (NULL, conv_buf);
     }
   return ret;
 }
@@ -3279,7 +3335,7 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
     {
       UINT64 est_k = MAX (lane->retain_rows * 4ULL, MAX (bs->est_build_keys, 4096ULL));
       size_t rtf_words = hjoin_rtf_words_for_keys (est_k, HJOIN_RTF_MAX_WORDS);
-      bs->rtf = hjoin_rtf_alloc (rtf_words);
+      bs->rtf = hjoin_rtf_alloc (bs->qctx, rtf_words);
       if (bs->rtf != NULL)
 	{
 	  bs->rtf_live_during_spill = true;
@@ -3296,7 +3352,7 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
 
   int local_parts = bs->num_parts >> bs->lane_bits;
   size_t lane_max_slots = (bs->max_slots > 0) ? MAX ((size_t) local_parts, bs->max_slots >> bs->lane_bits) : 0;
-  int err = hjoin_spill_store_init (&lane->store, bs->query_id, local_parts, bs->bps, lane_max_slots);
+  int err = hjoin_spill_store_init (&lane->store, bs->qctx, bs->query_id, local_parts, bs->bps, lane_max_slots);
   if (err != NO_ERROR)
     {
       return err;
@@ -3335,7 +3391,7 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
 	}
     }
 
-  hjoin_free_chunks (lane->retain_chunks);
+  hjoin_free_chunks (bs->qctx, lane->retain_chunks);
   lane->retain_chunks = NULL;
   lane->retain_bytes = 0;
   lane->retain_rows = 0;
@@ -3389,8 +3445,8 @@ hjoin_build_lane_ingest_rec (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, hj
   if (lane->in_retain)
     {
       HJOIN_REC_HDR *rec =
-	(HJOIN_REC_HDR *) hjoin_arena_alloc_rec (&lane->retain_chunks, &lane->next_retain_cap, &lane->retain_bytes,
-						 rec_len);
+	(HJOIN_REC_HDR *) hjoin_arena_alloc_rec (bs->qctx, &lane->retain_chunks, &lane->next_retain_cap,
+						 &lane->retain_bytes, rec_len);
       if (rec == NULL)
 	{
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -3513,6 +3569,8 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
 
   bs->query_id = query_id;
   bs->qctx = qmgr_get_query_ctx (thread_p, query_id);
+  assert (bs->qctx != NULL);
+  rtmem_qctx_attach (bs->qctx);
   memset (&bs->wm_area, 0, sizeof (bs->wm_area));
   bs->mem_limit =
     (node->mem_limit > 0) ? node->mem_limit : (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
@@ -3520,8 +3578,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
     {
       size_t floor_b = MIN ((size_t) bs->mem_limit, (size_t) (256 * 1024));
       workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-      bs->mem_limit =
-	(UINT64) workmem_area_acquire (&bs->wm_area, WORKMEM_OP_HASH_JOIN, floor_b, (size_t) bs->mem_limit, acc);
+      bs->mem_limit = (UINT64) workmem_area_acquire (&bs->wm_area, true, floor_b, (size_t) bs->mem_limit, acc);
     }
   int est_pages = 0;
   UINT64 est_build_keys = 0;
@@ -3591,6 +3648,8 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   err = hjoin_build_init_type_list (thread_p, build_xasl, &bs->type_list);
   if (err != NO_ERROR)
     {
+      workmem_area_release (&bs->wm_area);
+      rtmem_qctx_detach (bs->qctx);
       delete bs;
       return err;
     }
@@ -3609,6 +3668,8 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   if (bs->lanes == NULL)
     {
       free_and_init (bs->type_list.domp);
+      workmem_area_release (&bs->wm_area);
+      rtmem_qctx_detach (bs->qctx);
       delete bs;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_build_lane));
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -3619,12 +3680,14 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   bs->lanes[0].in_retain = true;
   bs->lanes[0].lane_mem_limit = bs->mem_limit;
 
-  bs->key_conv_buf = (DB_VALUE *) calloc (bs->key_cnt, sizeof (DB_VALUE));
+  bs->key_conv_buf = (DB_VALUE *) hjoin_qctx_calloc (bs->qctx, bs->key_cnt, sizeof (DB_VALUE));
   if (bs->key_conv_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * bs->key_cnt);
       delete[]bs->lanes;
       free_and_init (bs->type_list.domp);
+      workmem_area_release (&bs->wm_area);
+      rtmem_qctx_detach (bs->qctx);
       delete bs;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
@@ -3664,7 +3727,7 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
 
   if (col_cnt > HJOIN_STACK_COLS)
     {
-      vals = (DB_VALUE **) malloc (sizeof (DB_VALUE *) * col_cnt);
+      vals = (DB_VALUE **) db_private_alloc (NULL, sizeof (DB_VALUE *) * col_cnt);
       if (vals == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE *) * col_cnt);
@@ -3673,12 +3736,12 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
     }
   if (bs->key_cnt > HJOIN_RTF_MAX_KEYS)
     {
-      key_ptrs = (const DB_VALUE **) malloc (sizeof (const DB_VALUE *) * bs->key_cnt);
+      key_ptrs = (const DB_VALUE **) db_private_alloc (NULL, sizeof (const DB_VALUE *) * bs->key_cnt);
       if (key_ptrs == NULL)
 	{
 	  if (vals != vals_stack)
 	    {
-	      free (vals);
+	      db_private_free (NULL, vals);
 	    }
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 		  sizeof (const DB_VALUE *) * bs->key_cnt);
@@ -3754,7 +3817,7 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
   }
 
   tpl_size = 0;
-  err = hjoin_pack_values_to_buf (&bs->type_list, vals, col_cnt, &bs->tpl_buf, &bs->tpl_cap, &tpl_size);
+  err = hjoin_pack_values_to_buf (bs->qctx, &bs->type_list, vals, col_cnt, &bs->tpl_buf, &bs->tpl_cap, &tpl_size);
   if (err != NO_ERROR)
     {
       goto cleanup;
@@ -3798,11 +3861,11 @@ cleanup:
     }
   if (key_ptrs != key_ptrs_stack)
     {
-      free (key_ptrs);
+      db_private_free (NULL, key_ptrs);
     }
   if (vals != vals_stack)
     {
-      free (vals);
+      db_private_free (NULL, vals);
     }
   return err;
 }
@@ -3927,6 +3990,7 @@ public:
   }
   void execute (cubthread::entry & thread_ref) override
   {
+    rtmem_worker_guard mem_guard (0, nullptr, m_ctx->bs->qctx, false);
     (void) thread_ref;
     int n_lanes = m_ctx->bs->num_lanes;
     for (;;)
@@ -3942,8 +4006,9 @@ public:
   void retire () override
   {
     parallel_query::worker_manager *wm = m_wm;
+    rtmem_query_ctx_t *qctx = m_ctx->bs->qctx;
     this->~hjoin_ht0_build_task ();
-    free (this);
+    hjoin_qctx_free (qctx, this);
     wm->pop_task ();
   }
 private:
@@ -3958,7 +4023,12 @@ hjoin_build_link_ht0 (HJOIN_BUILD_STATE * bs, HJOIN_HT * ht, bool from_retain, s
 		      void *px_worker_manager_p)
 {
   int n_lanes = bs->num_lanes;
-  hjoin_ht0_build_lane_out *outs = (hjoin_ht0_build_lane_out *) calloc ((size_t) n_lanes, sizeof (*outs));
+  hjoin_ht0_build_lane_out *outs =
+    (hjoin_ht0_build_lane_out *) db_private_alloc (NULL, (size_t) MAX (n_lanes, 1) * sizeof (*outs));
+  if (outs != NULL)
+    {
+      memset (outs, 0, (size_t) MAX (n_lanes, 1) * sizeof (*outs));
+    }
   if (outs == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) n_lanes * sizeof (*outs));
@@ -3979,7 +4049,7 @@ hjoin_build_link_ht0 (HJOIN_BUILD_STATE * bs, HJOIN_HT * ht, bool from_retain, s
       int b_workers = MIN (wm->get_reserved_workers (), n_lanes);
       for (int t = 0; t < b_workers; t++)
 	{
-	  void *mem = malloc (sizeof (hjoin_ht0_build_task));
+	  void *mem = hjoin_qctx_alloc (bs->qctx, sizeof (hjoin_ht0_build_task));
 	  if (mem == NULL)
 	    {
 	      break;
@@ -4031,7 +4101,7 @@ hjoin_build_link_ht0 (HJOIN_BUILD_STATE * bs, HJOIN_HT * ht, bool from_retain, s
 	  err = outs[l].err;
 	}
     }
-  free (outs);
+  db_private_free (NULL, outs);
   if (err != NO_ERROR)
     {
       hjoin_ensure_leader_err (err);
@@ -4117,7 +4187,7 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
 	      hjoin_ht_destroy (bs->lanes[l].dedup_ht);
 	      bs->lanes[l].dedup_ht = NULL;
 	    }
-	  HJOIN_HT *ht = hjoin_ht_create_sliced (nb, bs->lane_bits);
+	  HJOIN_HT *ht = hjoin_ht_create_sliced (bs->qctx, nb, bs->lane_bits);
 	  if (ht == NULL)
 	    {
 	      return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -4154,7 +4224,7 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
 	  && bs->ht0->n_entries <= HJOIN_RTF_MAX_BUILD_KEYS)
 	{
 	  size_t rtf_words = hjoin_rtf_words_for_keys (bs->ht0->n_entries, HJOIN_RTF_MAX_WORDS);
-	  bs->rtf = hjoin_rtf_alloc (rtf_words);
+	  bs->rtf = hjoin_rtf_alloc (bs->qctx, rtf_words);
 	  if (bs->rtf != NULL)
 	    {
 	      for (HJOIN_ARENA_CHUNK * c = bs->ht0->adopted_chunks; c != NULL; c = c->next)
@@ -4205,8 +4275,8 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
     }
 
   size_t bm_bytes = (size_t) ((bs->num_parts + 7) / 8);
-  free_and_init (bs->is_resident);
-  bs->is_resident = (UINT8 *) calloc (MAX (bm_bytes, (size_t) 1), 1);
+  hjoin_qctx_free (bs->qctx, bs->is_resident);
+  bs->is_resident = (UINT8 *) hjoin_qctx_calloc (bs->qctx, MAX (bm_bytes, (size_t) 1), 1);
   if (bs->is_resident == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bm_bytes);
@@ -4350,7 +4420,7 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
 	{
 	  kept_nb = min_lane_b;
 	}
-      HJOIN_HT *ht = hjoin_ht_create_sliced (kept_nb, bs->lane_bits);
+      HJOIN_HT *ht = hjoin_ht_create_sliced (bs->qctx, kept_nb, bs->lane_bits);
       if (ht == NULL)
 	{
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -4394,7 +4464,8 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
       bs->spilled = false;
       hjoin_s2_bloom_destroy (bs->s2_bloom);
       bs->s2_bloom = NULL;
-      free_and_init (bs->is_resident);
+      hjoin_qctx_free (bs->qctx, bs->is_resident);
+      bs->is_resident = NULL;
     }
 
   hjoin_build_update_est_fanout (bs);
@@ -4420,7 +4491,8 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
       err = hjoin_build_finalize_ht0 (thread_p, bs, NULL);
     }
 
-  free_and_init (bs->tpl_buf);
+  hjoin_qctx_free (bs->qctx, bs->tpl_buf);
+  bs->tpl_buf = NULL;
   bs->tpl_cap = 0;
   if (bs->key_conv_buf != NULL)
     {
@@ -4428,7 +4500,8 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 	{
 	  pr_clear_value (&bs->key_conv_buf[i]);
 	}
-      free_and_init (bs->key_conv_buf);
+      hjoin_qctx_free (bs->qctx, bs->key_conv_buf);
+      bs->key_conv_buf = NULL;
     }
 
   if (err != NO_ERROR)
@@ -4486,31 +4559,36 @@ hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
   bs->s2_bloom = NULL;
   hjoin_rtf_destroy (bs->rtf);
   bs->rtf = NULL;
-  free_and_init (bs->is_resident);
+  hjoin_qctx_free (bs->qctx, bs->is_resident);
+  bs->is_resident = NULL;
 
   if (bs->lanes != NULL)
     {
       for (int l = 0; l < bs->num_lanes; l++)
 	{
-	  hjoin_build_lane_clear (thread_p, &bs->lanes[l], bs->key_cnt);
+	  hjoin_build_lane_clear (thread_p, bs->qctx, &bs->lanes[l], bs->key_cnt);
 	}
       delete[]bs->lanes;
       bs->lanes = NULL;
       bs->num_lanes = 0;
     }
 
-  free_and_init (bs->tpl_buf);
+  hjoin_qctx_free (bs->qctx, bs->tpl_buf);
+  bs->tpl_buf = NULL;
   if (bs->key_conv_buf != NULL)
     {
       for (int i = 0; i < bs->key_cnt; i++)
 	{
 	  pr_clear_value (&bs->key_conv_buf[i]);
 	}
-      free_and_init (bs->key_conv_buf);
+      hjoin_qctx_free (bs->qctx, bs->key_conv_buf);
+      bs->key_conv_buf = NULL;
     }
 
   free_and_init (bs->type_list.domp);
   workmem_area_release (&bs->wm_area);
+  rtmem_qctx_detach (bs->qctx);
+  bs->qctx = NULL;
   delete bs;
   build_xasl->proc.hashbuild.build_state = NULL;
 }
@@ -4545,15 +4623,8 @@ static HJOIN_EXCH_BATCH *
 hjoin_exch_batch_alloc (rtmem_query_ctx_t * qctx, size_t min_cap)
 {
   size_t cap = MAX ((size_t) HJOIN_EXCH_SCATTER_BYTES, DB_ALIGN (min_cap, 4096));
-  HJOIN_EXCH_BATCH *b;
-  if (qctx != NULL)
-    {
-      b = (HJOIN_EXCH_BATCH *) rtmem_qctx_alloc (qctx, sizeof (HJOIN_EXCH_BATCH) + cap);
-    }
-  else
-    {
-      b = (HJOIN_EXCH_BATCH *) malloc (sizeof (HJOIN_EXCH_BATCH) + cap);
-    }
+  assert (qctx != NULL);
+  HJOIN_EXCH_BATCH *b = (HJOIN_EXCH_BATCH *) rtmem_qctx_alloc (qctx, sizeof (HJOIN_EXCH_BATCH) + cap);
   if (b == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_EXCH_BATCH) + cap);
@@ -4735,7 +4806,7 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
       return NULL;
     }
 
-  HJOIN_PX_BUILD_WORKER *w = (HJOIN_PX_BUILD_WORKER *) calloc (1, sizeof (HJOIN_PX_BUILD_WORKER));
+  HJOIN_PX_BUILD_WORKER *w = (HJOIN_PX_BUILD_WORKER *) hjoin_qctx_calloc (bs->qctx, 1, sizeof (HJOIN_PX_BUILD_WORKER));
   if (w == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_PX_BUILD_WORKER));
@@ -4750,14 +4821,14 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
   w->my_lane = bs->px_next_worker_id.fetch_add (1, std::memory_order_relaxed) & (bs->num_lanes - 1);
   w->append = append;
 
-  w->scatter = (HJOIN_EXCH_BATCH **) calloc ((size_t) w->num_lanes, sizeof (HJOIN_EXCH_BATCH *));
-  w->key_conv_buf = (DB_VALUE *) calloc (w->key_cnt, sizeof (DB_VALUE));
+  w->scatter = (HJOIN_EXCH_BATCH **) hjoin_qctx_calloc (bs->qctx, (size_t) w->num_lanes, sizeof (HJOIN_EXCH_BATCH *));
+  w->key_conv_buf = (DB_VALUE *) hjoin_qctx_calloc (bs->qctx, w->key_cnt, sizeof (DB_VALUE));
   if (w->scatter == NULL || w->key_conv_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * w->key_cnt);
-      free (w->scatter);
-      free (w->key_conv_buf);
-      free (w);
+      hjoin_qctx_free (bs->qctx, w->scatter);
+      hjoin_qctx_free (bs->qctx, w->key_conv_buf);
+      hjoin_qctx_free (bs->qctx, w);
       return NULL;
     }
   for (int i = 0; i < w->key_cnt; i++)
@@ -4772,7 +4843,7 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
 	{
 	  n_words = (size_t) (bs->rtf->word_mask + 1);
 	}
-      w->w_rtf = hjoin_rtf_alloc (n_words);
+      w->w_rtf = hjoin_rtf_alloc (bs->qctx, n_words);
       if (w->w_rtf == NULL)
 	{
 	  er_clear ();
@@ -4806,12 +4877,12 @@ hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
 
   if (col_cnt > HJOIN_STACK_COLS)
     {
-      vals = (DB_VALUE **) malloc (sizeof (DB_VALUE *) * col_cnt);
-      key_ptrs = (const DB_VALUE **) malloc (sizeof (const DB_VALUE *) * key_cnt);
+      vals = (DB_VALUE **) db_private_alloc (NULL, sizeof (DB_VALUE *) * col_cnt);
+      key_ptrs = (const DB_VALUE **) db_private_alloc (NULL, sizeof (const DB_VALUE *) * key_cnt);
       if (vals == NULL || key_ptrs == NULL)
 	{
-	  free (vals);
-	  free (key_ptrs);
+	  db_private_free (NULL, vals);
+	  db_private_free (NULL, key_ptrs);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE *) * col_cnt);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
@@ -4889,7 +4960,8 @@ hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
       }
   }
 
-  err = hjoin_pack_values_to_buf (&bs->type_list, vals, col_cnt, &w->spill_tpl_buf, &w->spill_tpl_cap, &tpl_size);
+  err =
+    hjoin_pack_values_to_buf (bs->qctx, &bs->type_list, vals, col_cnt, &w->spill_tpl_buf, &w->spill_tpl_cap, &tpl_size);
   if (err != NO_ERROR)
     {
       goto cleanup;
@@ -4953,8 +5025,8 @@ cleanup:
     }
   if (vals != vals_stack)
     {
-      free (vals);
-      free (key_ptrs);
+      db_private_free (NULL, vals);
+      db_private_free (NULL, key_ptrs);
     }
   return err;
 }
@@ -5231,22 +5303,9 @@ hjoin_vec_row_fill (const QFILE_TUPLE_VALUE_TYPE_LIST * tl, const EXPR_BATCH_HBU
 }
 
 static inline int
-hjoin_ensure_tpl_buf (char **buf_p, size_t * cap_p, int needed)
+hjoin_ensure_tpl_buf (rtmem_query_ctx_t * qctx, char **buf_p, size_t * cap_p, int needed)
 {
-  if ((size_t) needed <= *cap_p)
-    {
-      return NO_ERROR;
-    }
-  size_t new_cap = DB_ALIGN ((size_t) needed, 4096);
-  char *nb = (char *) realloc (*buf_p, new_cap);
-  if (nb == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_cap);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-  *buf_p = nb;
-  *cap_p = new_cap;
-  return NO_ERROR;
+  return hjoin_qctx_grow_scratch (qctx, buf_p, cap_p, (size_t) needed);
 }
 
 static inline int
@@ -5333,8 +5392,8 @@ hjoin_batch_build_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR
 
   if (n_sel > 512)
     {
-      kept_rows = (int *) malloc (sizeof (int) * n_sel);
-      kept_h32 = (UINT32 *) malloc (sizeof (UINT32) * n_sel);
+      kept_rows = (int *) db_private_alloc (NULL, sizeof (int) * n_sel);
+      kept_h32 = (UINT32 *) db_private_alloc (NULL, sizeof (UINT32) * n_sel);
       if (kept_rows == NULL || kept_h32 == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -5366,10 +5425,10 @@ hjoin_batch_build_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR
 
   if (col_cnt > HJOIN_STACK_COLS)
     {
-      views = (EXPR_BATCH_HBUILD_COL_VIEW *) malloc (sizeof (EXPR_BATCH_HBUILD_COL_VIEW) * col_cnt);
-      no_null_off = all_fixed ? (int *) malloc (sizeof (int) * col_cnt) : NULL;
-      var_vals = (!all_fixed) ? (DB_VALUE *) malloc (sizeof (DB_VALUE) * col_cnt) : NULL;
-      var_lens = (!all_fixed) ? (int *) malloc (sizeof (int) * col_cnt) : NULL;
+      views = (EXPR_BATCH_HBUILD_COL_VIEW *) db_private_alloc (NULL, sizeof (EXPR_BATCH_HBUILD_COL_VIEW) * col_cnt);
+      no_null_off = all_fixed ? (int *) db_private_alloc (NULL, sizeof (int) * col_cnt) : NULL;
+      var_vals = (!all_fixed) ? (DB_VALUE *) db_private_alloc (NULL, sizeof (DB_VALUE) * col_cnt) : NULL;
+      var_lens = (!all_fixed) ? (int *) db_private_alloc (NULL, sizeof (int) * col_cnt) : NULL;
       if (views == NULL || (all_fixed && no_null_off == NULL) || (!all_fixed && (var_vals == NULL || var_lens == NULL)))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -5522,7 +5581,7 @@ hjoin_batch_build_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR
 		  <= lane0->lane_mem_limit))
 	    {
 	      HJOIN_REC_HDR *rec =
-		(HJOIN_REC_HDR *) hjoin_arena_alloc_rec (&lane0->retain_chunks, &lane0->next_retain_cap,
+		(HJOIN_REC_HDR *) hjoin_arena_alloc_rec (bs->qctx, &lane0->retain_chunks, &lane0->next_retain_cap,
 							 &lane0->retain_bytes, rec_len);
 	      if (rec == NULL)
 		{
@@ -5564,7 +5623,7 @@ hjoin_batch_build_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR
 	      continue;
 	    }
 
-	  err = hjoin_ensure_tpl_buf (&bs->tpl_buf, &bs->tpl_cap, tpl_size);
+	  err = hjoin_ensure_tpl_buf (bs->qctx, &bs->tpl_buf, &bs->tpl_cap, tpl_size);
 	  if (err != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -5617,19 +5676,19 @@ hjoin_batch_build_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR
 cleanup:
   if (kept_rows != kept_rows_stack)
     {
-      free (kept_rows);
+      db_private_free (NULL, kept_rows);
     }
   if (kept_h32 != kept_h32_stack)
     {
-      free (kept_h32);
+      db_private_free (NULL, kept_h32);
     }
   if (views != views_stack)
     {
-      free (views);
+      db_private_free (NULL, views);
     }
   if (no_null_off != no_null_off_stack)
     {
-      free (no_null_off);
+      db_private_free (NULL, no_null_off);
     }
   for (int i = 0; i < n_var_vals; i++)
     {
@@ -5637,11 +5696,11 @@ cleanup:
     }
   if (var_vals != var_vals_stack)
     {
-      free (var_vals);
+      db_private_free (NULL, var_vals);
     }
   if (var_lens != var_lens_stack)
     {
-      free (var_lens);
+      db_private_free (NULL, var_lens);
     }
   return err;
 }
@@ -5683,7 +5742,8 @@ hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
       err = hjoin_build_lane_drain_inbox (thread_p, bs, &bs->lanes[w->my_lane], true);
     }
 
-  free_and_init (w->spill_tpl_buf);
+  hjoin_qctx_free (w->shared->qctx, w->spill_tpl_buf);
+  w->spill_tpl_buf = NULL;
   w->spill_tpl_cap = 0;
   if (w->key_conv_buf != NULL)
     {
@@ -5691,7 +5751,8 @@ hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
 	{
 	  pr_clear_value (&w->key_conv_buf[i]);
 	}
-      free_and_init (w->key_conv_buf);
+      hjoin_qctx_free (w->shared->qctx, w->key_conv_buf);
+      w->key_conv_buf = NULL;
     }
   return err;
 }
@@ -5718,20 +5779,23 @@ hjoin_px_build_workers_destroy (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER *
 	      hjoin_exch_batch_free (w->scatter[l]);
 	      w->scatter[l] = NULL;
 	    }
-	  free_and_init (w->scatter);
+	  hjoin_qctx_free (w->shared->qctx, w->scatter);
+	  w->scatter = NULL;
 	}
       hjoin_rtf_destroy (w->w_rtf);
       w->w_rtf = NULL;
-      free_and_init (w->spill_tpl_buf);
+      hjoin_qctx_free (w->shared->qctx, w->spill_tpl_buf);
+      w->spill_tpl_buf = NULL;
       if (w->key_conv_buf != NULL)
 	{
 	  for (int k = 0; k < w->key_cnt; k++)
 	    {
 	      pr_clear_value (&w->key_conv_buf[k]);
 	    }
-	  free_and_init (w->key_conv_buf);
+	  hjoin_qctx_free (w->shared->qctx, w->key_conv_buf);
+	  w->key_conv_buf = NULL;
 	}
-      free (w);
+      hjoin_qctx_free (w->shared->qctx, w);
       workers[i] = NULL;
     }
 }
@@ -5933,9 +5997,12 @@ hjoin_upstream_clear (HJOIN_UPSTREAM_TUPLE * up)
     {
       return;
     }
-  free_and_init (up->vals);
-  free_and_init (up->doms);
-  free_and_init (up->pack_buf);
+  hjoin_qctx_free (up->qctx, up->vals);
+  up->vals = NULL;
+  hjoin_qctx_free (up->qctx, up->doms);
+  up->doms = NULL;
+  hjoin_qctx_free (up->qctx, up->pack_buf);
+  up->pack_buf = NULL;
   up->pack_cap = 0;
   up->val_cnt = 0;
   free_and_init (up->type_list.domp);
@@ -5944,9 +6011,10 @@ hjoin_upstream_clear (HJOIN_UPSTREAM_TUPLE * up)
 }
 
 static int
-hjoin_upstream_init (XASL_NODE * root_xasl, XASL_NODE * stop_xasl, HJOIN_UPSTREAM_TUPLE * up)
+hjoin_upstream_init (rtmem_query_ctx_t * qctx, XASL_NODE * root_xasl, XASL_NODE * stop_xasl, HJOIN_UPSTREAM_TUPLE * up)
 {
   memset (up, 0, sizeof (*up));
+  up->qctx = qctx;
 
   int cnt = 0;
   for (XASL_NODE * x = root_xasl; x != NULL && x != stop_xasl; x = x->scan_ptr)
@@ -5970,8 +6038,8 @@ hjoin_upstream_init (XASL_NODE * root_xasl, XASL_NODE * stop_xasl, HJOIN_UPSTREA
       return NO_ERROR;
     }
 
-  up->vals = (DB_VALUE **) malloc (sizeof (DB_VALUE *) * cnt);
-  up->doms = (TP_DOMAIN **) malloc (sizeof (TP_DOMAIN *) * cnt);
+  up->vals = (DB_VALUE **) hjoin_qctx_alloc (up->qctx, sizeof (DB_VALUE *) * cnt);
+  up->doms = (TP_DOMAIN **) hjoin_qctx_alloc (up->qctx, sizeof (TP_DOMAIN *) * cnt);
   if (up->vals == NULL || up->doms == NULL)
     {
       hjoin_upstream_clear (up);
@@ -6041,7 +6109,8 @@ hjoin_upstream_pack (HJOIN_UPSTREAM_TUPLE * up, UINT32 * out_size)
     {
       return err;
     }
-  return hjoin_pack_values_to_buf (&up->type_list, up->vals, up->val_cnt, &up->pack_buf, &up->pack_cap, out_size);
+  return hjoin_pack_values_to_buf (up->qctx, &up->type_list, up->vals, up->val_cnt, &up->pack_buf, &up->pack_cap,
+				   out_size);
 }
 
 static int
@@ -6160,7 +6229,7 @@ hjoin_probe_exch_drain_lane (THREAD_ENTRY * thread_p, hjoin_probe_exch * exch, h
       if (err == NO_ERROR && exch->error_code.load (std::memory_order_acquire) == NO_ERROR && !lane->store_inited)
 	{
 	  int local_parts = exch->num_parts >> exch->lane_bits;
-	  err = hjoin_spill_store_init (&lane->store, exch->query_id, local_parts, exch->bps, lane->max_slots);
+	  err = hjoin_spill_store_init (&lane->store, exch->qctx, exch->query_id, local_parts, exch->bps, lane->max_slots);
 	  if (err == NO_ERROR)
 	    {
 	      lane->store.stream_flush = true;
@@ -6399,7 +6468,9 @@ hjoin_probe_spill_current_row (THREAD_ENTRY * thread_p, HJOIN_PROBE_STATE * ps, 
       int pbps = 1;
       size_t mslots = 0;
       hjoin_probe_compute_store_budget (ps->build_state, &pbps, &mslots);
-      err = hjoin_spill_store_init (&ps->probe_store, ps->query_id, ps->build_state->num_parts, pbps, mslots);
+      err =
+	hjoin_spill_store_init (&ps->probe_store, ps->build_state->qctx, ps->query_id, ps->build_state->num_parts, pbps,
+				mslots);
       if (err != NO_ERROR)
 	{
 	  return err;
@@ -6444,6 +6515,9 @@ hjoin_probe_open_common (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_N
     }
 
   ps->query_id = query_id;
+  ps->qctx = (leader_bs != NULL) ? leader_bs->qctx : qmgr_get_query_ctx (thread_p, query_id);
+  assert (ps->qctx != NULL);
+  rtmem_qctx_attach (ps->qctx);
   ps->root_xasl = root_xasl;
   ps->probe_xasl = probe_xasl;
   ps->build_state = leader_bs;
@@ -6488,12 +6562,13 @@ hjoin_probe_open_common (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_N
   memset (&ps->exch_matched_rows, 0, sizeof (ps->exch_matched_rows));
   memset (&ps->p2_worker_usec, 0, sizeof (ps->p2_worker_usec));
 
-  ps->probe_key_vals = (DB_VALUE *) calloc (ps->key_cnt, sizeof (DB_VALUE));
-  ps->build_key_vals = (DB_VALUE *) calloc (ps->key_cnt, sizeof (DB_VALUE));
+  ps->probe_key_vals = (DB_VALUE *) hjoin_qctx_calloc (ps->qctx, ps->key_cnt, sizeof (DB_VALUE));
+  ps->build_key_vals = (DB_VALUE *) hjoin_qctx_calloc (ps->qctx, ps->key_cnt, sizeof (DB_VALUE));
   if (ps->probe_key_vals == NULL || ps->build_key_vals == NULL)
     {
-      free_and_init (ps->probe_key_vals);
-      free_and_init (ps->build_key_vals);
+      hjoin_qctx_free (ps->qctx, ps->probe_key_vals);
+      hjoin_qctx_free (ps->qctx, ps->build_key_vals);
+      rtmem_qctx_detach (ps->qctx);
       delete ps;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * spec->key_cnt);
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -6506,7 +6581,7 @@ hjoin_probe_open_common (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_N
 
   if (ps->build_state != NULL && ps->build_state->spilled)
     {
-      int err = hjoin_upstream_init (root_xasl, probe_xasl, &ps->upstream);
+      int err = hjoin_upstream_init (ps->qctx, root_xasl, probe_xasl, &ps->upstream);
       if (err == NO_ERROR)
 	{
 	  err = hjoin_upstream_ensure_layout (&ps->upstream);
@@ -6514,8 +6589,9 @@ hjoin_probe_open_common (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_N
       if (err != NO_ERROR)
 	{
 	  hjoin_upstream_clear (&ps->upstream);
-	  free_and_init (ps->probe_key_vals);
-	  free_and_init (ps->build_key_vals);
+	  hjoin_qctx_free (ps->qctx, ps->probe_key_vals);
+	  hjoin_qctx_free (ps->qctx, ps->build_key_vals);
+	  rtmem_qctx_detach (ps->qctx);
 	  delete ps;
 	  return err;
 	}
@@ -6605,7 +6681,8 @@ hjoin_probe_bind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root, 
 	  wps->worker_lane =
 	    lps->probe_exch->next_worker_id.fetch_add (1, std::memory_order_relaxed) & (lps->probe_exch->num_lanes - 1);
 	  wps->worker_scatter =
-	    (HJOIN_EXCH_BATCH **) calloc ((size_t) lps->probe_exch->num_lanes, sizeof (HJOIN_EXCH_BATCH *));
+	    (HJOIN_EXCH_BATCH **) hjoin_qctx_calloc (wps->qctx, (size_t) lps->probe_exch->num_lanes,
+						     sizeof (HJOIN_EXCH_BATCH *));
 	  if (wps->worker_scatter == NULL)
 	    {
 	      wps->worker_exch = NULL;
@@ -6666,7 +6743,8 @@ hjoin_probe_unbind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root
 	    {
 	      (void) hjoin_probe_exch_drain_lane (thread_p, exch, &exch->lanes[wps->worker_lane], true, true);
 	    }
-	  free_and_init (wps->worker_scatter);
+	  hjoin_qctx_free (wps->qctx, wps->worker_scatter);
+	  wps->worker_scatter = NULL;
 	  wps->worker_exch = NULL;
 	}
 
@@ -6781,7 +6859,8 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
 	  hjoin_exch_batch_free (ps->worker_scatter[l]);
 	  ps->worker_scatter[l] = NULL;
 	}
-      free_and_init (ps->worker_scatter);
+      hjoin_qctx_free (ps->qctx, ps->worker_scatter);
+      ps->worker_scatter = NULL;
       ps->worker_exch = NULL;
     }
 
@@ -6805,7 +6884,8 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
 	{
 	  pr_clear_value (&ps->probe_key_vals[i]);
 	}
-      free_and_init (ps->probe_key_vals);
+      hjoin_qctx_free (ps->qctx, ps->probe_key_vals);
+      ps->probe_key_vals = NULL;
     }
   if (ps->build_key_vals != NULL)
     {
@@ -6813,9 +6893,11 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
 	{
 	  pr_clear_value (&ps->build_key_vals[i]);
 	}
-      free_and_init (ps->build_key_vals);
+      hjoin_qctx_free (ps->qctx, ps->build_key_vals);
+      ps->build_key_vals = NULL;
     }
 
+  rtmem_qctx_detach (ps->qctx);
   delete ps;
   spec->probe_state = NULL;
 }
@@ -6944,7 +7026,7 @@ hjoin_probe_eval_keys (THREAD_ENTRY * thread_p, const HASH_PROBE_SPEC_TYPE * spe
 
   if (ps->key_cnt > HJOIN_RTF_MAX_KEYS)
     {
-      key_ptrs = (const DB_VALUE **) malloc (sizeof (DB_VALUE *) * ps->key_cnt);
+      key_ptrs = (const DB_VALUE **) db_private_alloc (NULL, sizeof (DB_VALUE *) * ps->key_cnt);
       if (key_ptrs == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE *) * ps->key_cnt);
@@ -6983,7 +7065,7 @@ hjoin_probe_eval_keys (THREAD_ENTRY * thread_p, const HASH_PROBE_SPEC_TYPE * spe
 done:
   if (key_ptrs != key_ptrs_stack)
     {
-      free (key_ptrs);
+      db_private_free (NULL, key_ptrs);
     }
   return ret;
 }
@@ -7571,8 +7653,9 @@ hjoin_p2_est_ht_bytes (const hjoin_part_data * d, UINT64 mem_limit, bool track_m
 }
 
 static int
-hjoin_p2_load_ht_chunk (THREAD_ENTRY * thread_p, HJOIN_PART_SCANNER * scan, HJOIN_REC_HDR ** lookahead_p, bool * eof_p,
-			UINT64 est_rem_tuples, UINT64 budget, bool track_matched, HJOIN_HT ** ht_out)
+hjoin_p2_load_ht_chunk (THREAD_ENTRY * thread_p, rtmem_query_ctx_t * qctx, HJOIN_PART_SCANNER * scan,
+			HJOIN_REC_HDR ** lookahead_p, bool * eof_p, UINT64 est_rem_tuples, UINT64 budget,
+			bool track_matched, HJOIN_HT ** ht_out)
 {
   *ht_out = NULL;
   size_t init_nb =
@@ -7583,7 +7666,7 @@ hjoin_p2_load_ht_chunk (THREAD_ENTRY * thread_p, HJOIN_PART_SCANNER * scan, HJOI
       init_nb = max_b;
     }
 
-  HJOIN_HT *ht_p = hjoin_ht_create (init_nb);
+  HJOIN_HT *ht_p = hjoin_ht_create (qctx, init_nb);
   if (ht_p == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -7819,8 +7902,9 @@ public:
   void retire () override
   {
     parallel_query::worker_manager *wm = m_ctx->worker_manager;
+    rtmem_query_ctx_t *qctx = m_ctx->query_entry->qctx;
     this->~hjoin_p2_worker_task ();
-    free (this);
+    hjoin_qctx_free (qctx, this);
     if (wm != nullptr)
       {
 	wm->pop_task ();
@@ -7829,30 +7913,19 @@ public:
 
   void execute (cubthread::entry & thread_ref) override
   {
-    bool bound_acc = (&thread_ref != m_parent_thread_p);
-    bool clear_on_exit = bound_acc && (thread_ref.m_px_orig_thread_entry == nullptr);
-    workmem_query_account_t *prev_acc = nullptr;
-    if (bound_acc)
-      {
-	prev_acc = rtmem_heap_get_account (thread_ref.private_heap_id);
-	rtmem_heap_bind_account (thread_ref.private_heap_id,
-				 rtmem_heap_get_account (m_parent_thread_p->private_heap_id));
-      }
-    auto done_guard = make_scope_exit ([this, &thread_ref, bound_acc, clear_on_exit, prev_acc] ()
+    auto done_guard = make_scope_exit ([this] ()
 				       {
-					 if (bound_acc)
-					   {
-					     if (clear_on_exit)
-					       {
-						 rtmem_heap_clear (thread_ref.private_heap_id);
-					       }
-					     rtmem_heap_bind_account (thread_ref.private_heap_id, prev_acc);
-					   }
 					 if (m_ctx->is_buildvalue && m_ctx->bv_rh != nullptr)
 					   {
 					     m_ctx->bv_rh->signal_worker_done ();
 					   }
 				       });
+    bool is_worker = (&thread_ref != m_parent_thread_p);
+    rtmem_query_ctx_t *qctx = (m_ctx->query_entry != nullptr) ? m_ctx->query_entry->qctx : nullptr;
+    rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				  is_worker ? rtmem_heap_get_account (m_parent_thread_p->private_heap_id) : nullptr,
+				  is_worker ? qctx : nullptr,
+				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
 
     int err_code = initialize (thread_ref);
     {
@@ -7986,7 +8059,7 @@ private:
       }
     m_stage_xasl = cx;
 
-    err_code = hjoin_upstream_init (m_xasl, m_stage_xasl, &m_w_upstream);
+    err_code = hjoin_upstream_init (m_ctx->query_entry->qctx, m_xasl, m_stage_xasl, &m_w_upstream);
     if (err_code == NO_ERROR)
       {
 	err_code = hjoin_upstream_ensure_layout (&m_w_upstream);
@@ -8524,7 +8597,7 @@ private:
 			       bool reversed, uint8_t * bm, size_t bm_size, bool is_final_chunk)
   {
     HJOIN_PART_SCANNER sc;
-    hjoin_part_scan_open (&sc, outer_data);
+    hjoin_part_scan_open (&sc, bs->qctx, outer_data);
     HJOIN_REC_HDR *rec = nullptr;
     SCAN_CODE rsc = S_END;
     UINT64 cnt = 0;
@@ -8622,7 +8695,7 @@ private:
 	  }
 
 	HJOIN_PART_SCANNER inner_scan;
-	hjoin_part_scan_open (&inner_scan, inner_data);
+	hjoin_part_scan_open (&inner_scan, bs->qctx, inner_data);
 	HJOIN_REC_HDR *lookahead = nullptr;
 	SCAN_CODE isc = hjoin_part_scan_next (&thread_ref, &inner_scan, &lookahead);
 	if (isc == S_ERROR)
@@ -8656,8 +8729,8 @@ private:
 
 	    HJOIN_HT *local_ht = nullptr;
 	    bool track_matched = (part.reversed && wps->join_type != JOIN_INNER);
-	    if (hjoin_p2_load_ht_chunk (&thread_ref, &inner_scan, &lookahead, &inner_eof, rem_tuples, part_budget,
-					track_matched, &local_ht) != NO_ERROR)
+	    if (hjoin_p2_load_ht_chunk (&thread_ref, wps->build_state->qctx, &inner_scan, &lookahead, &inner_eof,
+					rem_tuples, part_budget, track_matched, &local_ht) != NO_ERROR)
 	      {
 		set_worker_error ();
 		stop = true;
@@ -8780,7 +8853,8 @@ private:
 	if (unlikely ((hdr->flags & HJOIN_SPAGE_OVERFLOW_HEAD) != 0))
 	  {
 	    HJOIN_REC_HDR *ovf_rec = nullptr;
-	    if (hjoin_part_read_page_overflow (&thread_ref, pg, ref.tfile, &m_ovf_buf, &m_ovf_cap, &ovf_rec) != NO_ERROR)
+	    if (hjoin_part_read_page_overflow (&thread_ref, m_ctx->query_entry->qctx, pg, ref.tfile, &m_ovf_buf,
+					       &m_ovf_cap, &ovf_rec) != NO_ERROR)
 	      {
 		set_worker_error ();
 		qmgr_free_old_page (&thread_ref, pg, ref.tfile);
@@ -8952,7 +9026,8 @@ private:
   {
     THREAD_ENTRY *main_thread_p = thread_get_main_thread (m_parent_thread_p);
 
-    free_and_init (m_ovf_buf);
+    hjoin_qctx_free (m_ctx->query_entry->qctx, m_ovf_buf);
+    m_ovf_buf = nullptr;
     m_ovf_cap = 0;
 
     if (m_scan_func_ptr != nullptr)
@@ -9061,7 +9136,9 @@ private:
 	pthread_mutex_lock (&main_thread_p->m_px_stats_mutex);
 	if (m_ctx->px_stats == nullptr)
 	  {
-	    m_ctx->px_stats = (UINT64 *) calloc (perfmon_get_number_of_statistic_values (), sizeof (UINT64));
+	    m_ctx->px_stats =
+	      (UINT64 *) hjoin_qctx_calloc (m_ctx->query_entry->qctx, perfmon_get_number_of_statistic_values (),
+					    sizeof (UINT64));
 	  }
 	if (m_ctx->px_stats != nullptr)
 	  {
@@ -9176,7 +9253,7 @@ hjoin_p2_px_destroy (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx)
     }
   if (ctx->px_stats != nullptr)
     {
-      free (ctx->px_stats);
+      hjoin_qctx_free (ctx->query_entry->qctx, ctx->px_stats);
       ctx->px_stats = nullptr;
     }
   delete ctx;
@@ -9364,7 +9441,8 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
   int pushed = 0;
   for (int i = 0; i < w_cnt; i++)
     {
-      hjoin_p2_worker_task *t = (hjoin_p2_worker_task *) malloc (sizeof (hjoin_p2_worker_task));
+      hjoin_p2_worker_task *t =
+	(hjoin_p2_worker_task *) hjoin_qctx_alloc (ctx->query_entry->qctx, sizeof (hjoin_p2_worker_task));
       if (t == nullptr)
 	{
 	  {
@@ -9607,7 +9685,7 @@ hjoin_p2_serial_probe_normal (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XA
   HJOIN_PROBE_STATE *ps = spec->probe_state;
   HJOIN_BUILD_STATE *bs = ps->build_state;
   HJOIN_PART_SCANNER p_scan;
-  hjoin_part_scan_open (&p_scan, probe_data);
+  hjoin_part_scan_open (&p_scan, bs->qctx, probe_data);
 
   int err = NO_ERROR;
   INT64 row_idx = 0;
@@ -9850,7 +9928,7 @@ hjoin_p2_serial_probe_reversed (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, 
   const bool is_semi_or_anti = (jtype == JOIN_SEMI || jtype == JOIN_ANTI);
 
   HJOIN_PART_SCANNER b_scan;
-  hjoin_part_scan_open (&b_scan, build_data);
+  hjoin_part_scan_open (&b_scan, bs->qctx, build_data);
 
   int err = NO_ERROR;
   INT64 row_idx = 0;
@@ -10107,7 +10185,7 @@ hjoin_p2_exec_chunked (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 #endif /* SERVER_MODE */
 
   HJOIN_PART_SCANNER inner_scan;
-  hjoin_part_scan_open (&inner_scan, inner_data);
+  hjoin_part_scan_open (&inner_scan, bs->qctx, inner_data);
   HJOIN_REC_HDR *lookahead = NULL;
   SCAN_CODE isc = hjoin_part_scan_next (thread_p, &inner_scan, &lookahead);
   if (isc == S_ERROR)
@@ -10131,7 +10209,7 @@ hjoin_p2_exec_chunked (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 
       HJOIN_HT *ht_p = NULL;
       bool track_matched = (part.reversed && ps->join_type != JOIN_INNER);
-      err = hjoin_p2_load_ht_chunk (thread_p, &inner_scan, &lookahead, &inner_eof, rem_tuples, bs->mem_limit,
+      err = hjoin_p2_load_ht_chunk (thread_p, bs->qctx, &inner_scan, &lookahead, &inner_eof, rem_tuples, bs->mem_limit,
 				    track_matched, &ht_p);
       if (err != NO_ERROR)
 	{
@@ -10174,7 +10252,11 @@ hjoin_p2_exec_chunked (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 #endif /* SERVER_MODE */
 		{
 		  size_t bm_bytes = (size_t) ((outer_data->total_tuples + 7ULL) / 8ULL);
-		  p2_matched = (unsigned char *) calloc (MAX (bm_bytes, (size_t) 1), 1);
+		  p2_matched = (unsigned char *) db_private_alloc (NULL, MAX (bm_bytes, (size_t) 1));
+		  if (p2_matched != NULL)
+		    {
+		      memset (p2_matched, 0, MAX (bm_bytes, (size_t) 1));
+		    }
 		  if (p2_matched == NULL)
 		    {
 		      hjoin_ht_destroy (ht_p);
@@ -10218,7 +10300,7 @@ hjoin_p2_exec_chunked (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
     }
 
   hjoin_part_scan_close (thread_p, &inner_scan);
-  free_and_init (p2_matched);
+  db_private_free_and_init (NULL, p2_matched);
   return err;
 }
 
@@ -10227,7 +10309,7 @@ hjoin_p2_repartition_store_from_data (THREAD_ENTRY * thread_p, const hjoin_part_
 				      int f2)
 {
   HJOIN_PART_SCANNER sc;
-  hjoin_part_scan_open (&sc, src);
+  hjoin_part_scan_open (&sc, dst->qctx, src);
   HJOIN_REC_HDR *rec = NULL;
   SCAN_CODE s = S_END;
   int err = NO_ERROR;
@@ -10280,7 +10362,7 @@ hjoin_p2_repartition_and_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, 
   memset (&d2_build, 0, sizeof (d2_build));
   memset (&d2_probe, 0, sizeof (d2_probe));
 
-  int err = hjoin_spill_store_init (&d2_build, ps->query_id, f2, bps2, max_slots2);
+  int err = hjoin_spill_store_init (&d2_build, bs->qctx, ps->query_id, f2, bps2, max_slots2);
   if (err == NO_ERROR)
     {
       d2_build.stream_flush = true;
@@ -10288,7 +10370,7 @@ hjoin_p2_repartition_and_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, 
     }
   if (err == NO_ERROR)
     {
-      err = hjoin_spill_store_init (&d2_probe, ps->query_id, f2, bps2, max_slots2);
+      err = hjoin_spill_store_init (&d2_probe, bs->qctx, ps->query_id, f2, bps2, max_slots2);
     }
   if (err == NO_ERROR)
     {
@@ -10742,7 +10824,8 @@ qexec_hash_join_phase2_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XA
       return ER_FAILED;
     }
 
-  HJOIN_SCAN_FNC_PTR fvec = (HJOIN_SCAN_FNC_PTR) malloc (sizeof (HJOIN_SCAN_FUNC) * (depth + 1));
+  HJOIN_SCAN_FNC_PTR fvec =
+    (HJOIN_SCAN_FNC_PTR) db_private_alloc (NULL, sizeof (HJOIN_SCAN_FUNC) * (size_t) (depth + 1));
   if (fvec == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_SCAN_FUNC) * (depth + 1));
@@ -10828,7 +10911,7 @@ cleanup:
 	    }
 	}
     }
-  free (fvec);
+  db_private_free (NULL, fvec);
   return err;
 }
 
@@ -10877,6 +10960,7 @@ struct hjoin_px_exchange
 
   HJOIN_UPSTREAM_TUPLE upstream;
   QMGR_QUERY_ENTRY *query_entry;
+  rtmem_query_ctx_t *qctx = nullptr;
   XASL_STATE *snapshot_xasl_state;
 
   parallel_query::interrupt interrupt;
@@ -10916,7 +11000,7 @@ struct hjoin_px_exchange
     std::lock_guard<std::mutex> lk (px_stats_mutex);
     if (px_stats == nullptr)
       {
-	px_stats = (UINT64 *) calloc (perfmon_get_number_of_statistic_values (), sizeof (UINT64));
+	px_stats = (UINT64 *) hjoin_qctx_calloc (qctx, perfmon_get_number_of_statistic_values (), sizeof (UINT64));
       }
     if (px_stats != nullptr)
       {
@@ -10956,30 +11040,19 @@ public:
 
   void execute (cubthread::entry & thread_ref) override
   {
-    bool bound_acc = (&thread_ref != m_parent_thread_p);
-    bool clear_on_exit = bound_acc && (thread_ref.m_px_orig_thread_entry == nullptr);
-    workmem_query_account_t *prev_acc = nullptr;
-    if (bound_acc)
-      {
-	prev_acc = rtmem_heap_get_account (thread_ref.private_heap_id);
-	rtmem_heap_bind_account (thread_ref.private_heap_id,
-				 rtmem_heap_get_account (m_parent_thread_p->private_heap_id));
-      }
-    auto done_guard = make_scope_exit ([this, &thread_ref, bound_acc, clear_on_exit, prev_acc] ()
+    auto done_guard = make_scope_exit ([this] ()
 				       {
-					 if (bound_acc)
-					   {
-					     if (clear_on_exit)
-					       {
-						 rtmem_heap_clear (thread_ref.private_heap_id);
-					       }
-					     rtmem_heap_bind_account (thread_ref.private_heap_id, prev_acc);
-					   }
 					 if (m_exch->is_buildvalue && m_exch->bv_rh != nullptr)
 					   {
 					     m_exch->bv_rh->signal_worker_done ();
 					   }
 				       });
+    bool is_worker = (&thread_ref != m_parent_thread_p);
+    rtmem_query_ctx_t *qctx = (m_exch->query_entry != nullptr) ? m_exch->query_entry->qctx : nullptr;
+    rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				  is_worker ? rtmem_heap_get_account (m_parent_thread_p->private_heap_id) : nullptr,
+				  is_worker ? qctx : nullptr,
+				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
 
     int err = initialize (thread_ref);
     if (err != NO_ERROR)
@@ -11001,9 +11074,10 @@ public:
   void retire () override
   {
     parallel_query::worker_manager *wm = m_exch->worker_manager;
-    wm->pop_task ();
+    rtmem_query_ctx_t *qctx = m_exch->qctx;
     this->~hjoin_exch_worker_task ();
-    free (this);
+    hjoin_qctx_free (qctx, this);
+    wm->pop_task ();
   }
 
 private:
@@ -11104,7 +11178,7 @@ private:
       }
     m_dist_xasl = cx;
 
-    err_code = hjoin_upstream_init (m_xasl, m_dist_xasl, &m_w_upstream);
+    err_code = hjoin_upstream_init (m_exch->qctx, m_xasl, m_dist_xasl, &m_w_upstream);
     if (err_code != NO_ERROR)
       {
 	return err_code;
@@ -11270,7 +11344,8 @@ private:
 	/* Return buffer credit to free_q immediately after freeing any oversize payload. */
 	if (buf->oversize_data != nullptr)
 	  {
-	    free_and_init (buf->oversize_data);
+	    hjoin_qctx_free (m_exch->qctx, buf->oversize_data);
+	    buf->oversize_data = nullptr;
 	    buf->oversize_size = 0;
 	    buf->is_oversize = false;
 	  }
@@ -11517,6 +11592,12 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
 
   exch->worker_manager = wm;
   exch->query_entry = qentry;
+  if (exch->qctx == nullptr)
+    {
+      exch->qctx = qentry->qctx;
+      assert (exch->qctx != nullptr);
+      rtmem_qctx_attach (exch->qctx);
+    }
   exch->uses_xasl_clone = (sha_nz != 0);
   exch->num_workers = w_cnt;
   exch->pool_cnt = pool_cnt;
@@ -11531,7 +11612,7 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (void *) * q_cap);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  exch->pool = (HJOIN_EXCH_BUF *) calloc ((size_t) pool_cnt, sizeof (HJOIN_EXCH_BUF));
+  exch->pool = (HJOIN_EXCH_BUF *) hjoin_qctx_calloc (exch->qctx, (size_t) pool_cnt, sizeof (HJOIN_EXCH_BUF));
   if (exch->work_q == nullptr || exch->free_q == nullptr || exch->pool == nullptr)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_EXCH_BUF) * pool_cnt);
@@ -11540,7 +11621,7 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
 
   for (int i = 0; i < pool_cnt; i++)
     {
-      exch->pool[i].data = (unsigned char *) malloc (HJOIN_EXCH_BUF_BYTES);
+      exch->pool[i].data = (unsigned char *) hjoin_qctx_alloc (exch->qctx, HJOIN_EXCH_BUF_BYTES);
       if (exch->pool[i].data == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, HJOIN_EXCH_BUF_BYTES);
@@ -11626,7 +11707,8 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
   int pushed = 0;
   for (int i = 0; i < w_cnt; i++)
     {
-      hjoin_exch_worker_task *t = (hjoin_exch_worker_task *) malloc (sizeof (hjoin_exch_worker_task));
+      hjoin_exch_worker_task *t =
+	(hjoin_exch_worker_task *) hjoin_qctx_alloc (exch->qctx, sizeof (hjoin_exch_worker_task));
       if (t == nullptr)
 	{
 	  exch->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD);
@@ -11691,7 +11773,7 @@ hjoin_px_exchange_enqueue_row (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch
 	  exch->cur_buf = static_cast<HJOIN_EXCH_BUF *> (tok);
 	}
 
-      unsigned char *big = (unsigned char *) malloc (tpl_size);
+      unsigned char *big = (unsigned char *) hjoin_qctx_alloc (exch->qctx, tpl_size);
       if (big == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, tpl_size);
@@ -11867,9 +11949,14 @@ hjoin_px_exchange_maybe_setup (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, X
   UINT64 thresh_pages = (UINT64) MAX (prm_get_integer_value (PRM_ID_PARALLEL_HASH_JOIN_PAGE_THRESHOLD), 2);
   exch->threshold_bytes = thresh_pages * (UINT64) IO_PAGESIZE;
 
-  int err = hjoin_upstream_init (root_xasl, dist_xasl, &exch->upstream);
+  exch->qctx = qmgr_get_query_ctx (thread_p, xasl_state->query_id);
+  assert (exch->qctx != nullptr);
+  rtmem_qctx_attach (exch->qctx);
+
+  int err = hjoin_upstream_init (exch->qctx, root_xasl, dist_xasl, &exch->upstream);
   if (err != NO_ERROR)
     {
+      rtmem_qctx_detach (exch->qctx);
       delete exch;
       return err;
     }
@@ -12137,10 +12224,13 @@ hjoin_px_exchange_destroy (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
     {
       for (int i = 0; i < exch->pool_cnt; i++)
 	{
-	  free_and_init (exch->pool[i].oversize_data);
-	  free_and_init (exch->pool[i].data);
+	  hjoin_qctx_free (exch->qctx, exch->pool[i].oversize_data);
+	  exch->pool[i].oversize_data = nullptr;
+	  hjoin_qctx_free (exch->qctx, exch->pool[i].data);
+	  exch->pool[i].data = nullptr;
 	}
-      free_and_init (exch->pool);
+      hjoin_qctx_free (exch->qctx, exch->pool);
+      exch->pool = nullptr;
     }
 
   if (exch->snapshot_xasl_state != nullptr)
@@ -12149,8 +12239,14 @@ hjoin_px_exchange_destroy (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
       exch->snapshot_xasl_state = nullptr;
     }
 
-  free_and_init (exch->px_stats);
+  hjoin_qctx_free (exch->qctx, exch->px_stats);
+  exch->px_stats = nullptr;
   hjoin_upstream_clear (&exch->upstream);
+  if (exch->qctx != nullptr)
+    {
+      rtmem_qctx_detach (exch->qctx);
+      exch->qctx = nullptr;
+    }
   delete exch;
 }
 

@@ -6007,13 +6007,7 @@ qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
   UINT64 mem_limit;
   if (context->wm_area.registered)
     {
-      size_t cur_used = (size_t) MAX (context->hash_size, 0);
-      size_t prev_used = context->wm_area.used_bytes;
-      size_t delta = (cur_used >= prev_used) ? (cur_used - prev_used) : (prev_used - cur_used);
-      if (__builtin_expect (delta >= 4096 || cur_used == 0 || cur_used > context->wm_area.grant_bytes, 0))
-	{
-	  (void) workmem_area_set_used (&context->wm_area, cur_used);
-	}
+      (void) workmem_area_set_used (&context->wm_area, (size_t) MAX (context->hash_size, 0));
       mem_limit = (UINT64) context->wm_area.grant_bytes;
     }
   else
@@ -11024,7 +11018,7 @@ qexec_merge_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * outer_list_idp, QFILE
 
   /* form the typelist for the resultant list file */
   type_list.type_cnt = merge_infop->ls_pos_cnt;
-  type_list.domp = (TP_DOMAIN **) malloc (type_list.type_cnt * sizeof (TP_DOMAIN *));
+  type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, MAX (type_list.type_cnt, 1) * sizeof (TP_DOMAIN *));
   if (type_list.domp == NULL)
     {
       goto exit_on_error;
@@ -11081,7 +11075,7 @@ qexec_merge_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * outer_list_idp, QFILE
     }
 
 exit_on_end:
-  free_and_init (type_list.domp);
+  db_private_free_and_init (thread_p, type_list.domp);
   qexec_merge_side_clear (thread_p, &outer);
   qexec_merge_side_clear (thread_p, &inner);
 
@@ -11242,7 +11236,7 @@ qexec_merge_list_outer (THREAD_ENTRY * thread_p, SCAN_ID * outer_sid, SCAN_ID * 
 
   /* form the typelist for the resultant list file */
   type_list.type_cnt = merge_infop->ls_pos_cnt;
-  type_list.domp = (TP_DOMAIN **) malloc (type_list.type_cnt * sizeof (TP_DOMAIN *));
+  type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, MAX (type_list.type_cnt, 1) * sizeof (TP_DOMAIN *));
   if (type_list.domp == NULL)
     {
       GOTO_EXIT_ON_ERROR;
@@ -11839,7 +11833,7 @@ exit_on_end:
 	}
     }				/* if (all_rghts) */
 
-  free_and_init (type_list.domp);
+  db_private_free_and_init (thread_p, type_list.domp);
   scan_end_scan (thread_p, outer_sid);
   scan_end_scan (thread_p, inner_sid);
   outer_sid->s.llsid.tplrecp = NULL;
@@ -36771,8 +36765,7 @@ qexec_analytic_can_stream (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_st
     size_t op_max = (size_t) MIN (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) INT_MAX);
     size_t floor_b = MIN (op_max, (size_t) DB_PAGESIZE);
     workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-    size_t grant_b =
-      workmem_area_acquire (&analytic_state->stream.wm_area, WORKMEM_OP_ANALYTIC_STREAM, floor_b, op_max, acc);
+    size_t grant_b = workmem_area_acquire (&analytic_state->stream.wm_area, true, floor_b, op_max, acc);
     analytic_state->stream.area_max = (int) MIN (grant_b, (size_t) INT_MAX);
   }
 
@@ -36899,6 +36892,10 @@ qexec_analytic_stream_add_row (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analyti
 	    }
 	  stream->area = area;
 	  stream->area_size = new_size;
+	  if (stream->wm_area.registered)
+	    {
+	      (void) workmem_area_set_used (&stream->wm_area, (size_t) new_size);
+	    }
 	}
       else
 	{
@@ -39090,7 +39087,7 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 
   size_values = xasl->outptr_list->valptr_cnt;
   assert (size_values == 14);	/* The 14 is number of aliases[] in pt_make_query_show_index() */
-  out_values = (DB_VALUE **) malloc (size_values * sizeof (DB_VALUE *));
+  out_values = (DB_VALUE **) db_private_alloc (thread_p, MAX (size_values, 1) * sizeof (DB_VALUE *));
   if (out_values == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size_values * sizeof (DB_VALUE *));
@@ -39104,13 +39101,13 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
       pr_clear_value (out_values[i]);
     }
 
-  attr_names = (char **) malloc (rep->n_attributes * sizeof (char *));
+  attr_names = (char **) db_private_alloc (thread_p, MAX (rep->n_attributes, 1) * sizeof (char *));
   if (attr_names == NULL)
     {
       GOTO_EXIT_ON_ERROR;
     }
 
-  attr_ids = (int *) malloc (rep->n_attributes * sizeof (int));
+  attr_ids = (int *) db_private_alloc (thread_p, MAX (rep->n_attributes, 1) * sizeof (int));
   if (attr_ids == NULL)
     {
       GOTO_EXIT_ON_ERROR;
@@ -39140,7 +39137,7 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 	  continue;
 	}
 
-      attr_names[i] = strdup (attr_name);
+      attr_names[i] = db_private_strdup (thread_p, attr_name);
       attr_ids[i] = attrepr->id;
 
       if (string != NULL && alloced_string == 1)
@@ -39340,13 +39337,13 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
     {
       if (attr_names[i] != NULL)
 	{
-	  free_and_init (attr_names[i]);
+	  db_private_free_and_init (thread_p, attr_names[i]);
 	}
     }
 
-  free_and_init (out_values);
-  free_and_init (attr_ids);
-  free_and_init (attr_names);
+  db_private_free_and_init (thread_p, out_values);
+  db_private_free_and_init (thread_p, attr_ids);
+  db_private_free_and_init (thread_p, attr_names);
 
   catalog_free_representation_and_init (disk_repr_p);
   heap_classrepr_free_and_init (rep, &idx_incache);
@@ -39396,11 +39393,11 @@ exit_on_error:
 	  pr_clear_value (out_values[i]);
 	}
 
-      free_and_init (out_values);
+      db_private_free_and_init (thread_p, out_values);
     }
   if (attr_ids)
     {
-      free_and_init (attr_ids);
+      db_private_free_and_init (thread_p, attr_ids);
     }
   if (attr_names)
     {
@@ -39408,10 +39405,10 @@ exit_on_error:
 	{
 	  if (attr_names[i] != NULL)
 	    {
-	      free_and_init (attr_names[i]);
+	      db_private_free_and_init (thread_p, attr_names[i]);
 	    }
 	}
-      free_and_init (attr_names);
+      db_private_free_and_init (thread_p, attr_names);
     }
 
   if (disk_repr_p)
@@ -39736,7 +39733,7 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
 	  count_names++;
 	}
 
-      ordered_names = (char **) malloc (count_names * sizeof (char *));
+      ordered_names = (char **) db_private_alloc (NULL, MAX (count_names, 1) * sizeof (char *));
       if (ordered_names == NULL)
 	{
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -39784,7 +39781,7 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
 	  if ((db_string_concatenate (pset_arg1, pset_arg2, pset_result, &data_stat) != NO_ERROR)
 	      || (data_stat != DATA_STATUS_OK))
 	    {
-	      free_and_init (ordered_names);
+	      db_private_free_and_init (NULL, ordered_names);
 	      pr_clear_value (pset_arg1);
 	      pr_clear_value (pset_arg2);
 	      goto exit_on_error;
@@ -39800,7 +39797,7 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
 	      if ((db_string_concatenate (pset_arg1, &comma, pset_result, &data_stat) != NO_ERROR)
 		  || (data_stat != DATA_STATUS_OK))
 		{
-		  free_and_init (ordered_names);
+		  db_private_free_and_init (NULL, ordered_names);
 		  pr_clear_value (pset_arg1);
 		  goto exit_on_error;
 		}
@@ -39810,7 +39807,7 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
 
       pr_clone_value (pset_result, result);
       pr_clear_value (pset_result);
-      free_and_init (ordered_names);
+      db_private_free_and_init (NULL, ordered_names);
       return NO_ERROR;
     }
   else if (precision >= 0)
@@ -40029,7 +40026,7 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
     }
 
   size_values = xasl->outptr_list->valptr_cnt;
-  out_values = (DB_VALUE **) malloc (size_values * sizeof (DB_VALUE *));
+  out_values = (DB_VALUE **) db_private_alloc (thread_p, MAX (size_values, 1) * sizeof (DB_VALUE *));
   if (out_values == NULL)
     {
       GOTO_EXIT_ON_ERROR;
@@ -40332,7 +40329,7 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
       pr_clear_value (out_values[0]);
     }
 
-  free_and_init (out_values);
+  db_private_free_and_init (thread_p, out_values);
 
   heap_classrepr_free_and_init (rep, &idx_incache);
   if (heap_scancache_end (thread_p, &scan) != NO_ERROR)
@@ -40368,7 +40365,7 @@ exit_on_error:
 	  pr_clear_value (out_values[i]);
 	}
 
-      free_and_init (out_values);
+      db_private_free_and_init (thread_p, out_values);
     }
 
   if (rep)
@@ -42851,7 +42848,7 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
       {
 	size_t floor_b = MIN (op_max, (size_t) (256 * 1024));
 	workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-	(void) workmem_area_acquire (&proc->agg_hash_context->wm_area, WORKMEM_OP_HASH_GBY, floor_b, op_max, acc);
+	(void) workmem_area_acquire (&proc->agg_hash_context->wm_area, true, floor_b, op_max, acc);
       }
   }
 
@@ -43149,7 +43146,7 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
 
       if (host_var_count > 0)
 	{
-	  dbval_p = (DB_VALUE *) malloc (sizeof (DB_VALUE) * host_var_count);
+	  dbval_p = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE) * host_var_count);
 	  if (dbval_p == NULL)
 	    {
 	      xcache_unfix (thread_p, ent);
@@ -43183,7 +43180,7 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
 
       if (host_var_count > 0)
 	{
-	  free (dbval_p);
+	  db_private_free (thread_p, dbval_p);
 	}
 
       xcache_unfix (thread_p, ent);

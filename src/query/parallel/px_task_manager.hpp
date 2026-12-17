@@ -88,9 +88,13 @@ namespace parallel_query
       inline task_execution_guard (cubthread::entry &thread_ref, task_manager &task_manager)
 	: m_thread_ref (thread_ref)
 	, m_prev_orig_thread_entry (thread_ref.m_px_orig_thread_entry)
-	, m_prev_account (nullptr)
-	, m_bound_account (false)
-	, m_clear_heap_on_exit (false)
+	, m_mem_guard ((&thread_ref != &task_manager.get_main_thread_ref ()) ? thread_ref.private_heap_id : 0,
+		       (&thread_ref != &task_manager.get_main_thread_ref ())
+		       ? rtmem_heap_get_account (task_manager.get_main_thread_ref ().private_heap_id)
+		       : nullptr,
+		       nullptr,
+		       (&thread_ref != &task_manager.get_main_thread_ref ())
+		       && (thread_ref.m_px_orig_thread_entry == nullptr))
       {
 	cubthread::entry &main_thread_ref = task_manager.get_main_thread_ref ();
 
@@ -102,15 +106,6 @@ namespace parallel_query
 	assert (m_thread_ref.conn_entry != nullptr);
 	assert (m_thread_ref.tran_index != NULL_TRAN_INDEX);
 
-	if (&m_thread_ref != &main_thread_ref)
-	  {
-	    m_prev_account = rtmem_heap_get_account (m_thread_ref.private_heap_id);
-	    rtmem_heap_bind_account (m_thread_ref.private_heap_id,
-				     rtmem_heap_get_account (main_thread_ref.private_heap_id));
-	    m_bound_account = true;
-	    m_clear_heap_on_exit = (m_prev_orig_thread_entry == nullptr);
-	  }
-
 	m_thread_ref.push_resource_tracks ();
       }
 
@@ -121,23 +116,12 @@ namespace parallel_query
 	m_thread_ref.m_px_orig_thread_entry = m_prev_orig_thread_entry;
 
 	m_thread_ref.pop_resource_tracks ();
-
-	if (m_bound_account)
-	  {
-	    if (m_clear_heap_on_exit)
-	      {
-		rtmem_heap_clear (m_thread_ref.private_heap_id);
-	      }
-	    rtmem_heap_bind_account (m_thread_ref.private_heap_id, m_prev_account);
-	  }
       }
 
     protected:
       cubthread::entry &m_thread_ref;
       cubthread::entry *m_prev_orig_thread_entry;
-      workmem_query_account_t *m_prev_account;
-      bool m_bound_account;
-      bool m_clear_heap_on_exit;
+      rtmem_worker_guard m_mem_guard;
   };
 } /* namespace parallel_query */
 

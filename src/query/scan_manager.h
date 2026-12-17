@@ -970,17 +970,19 @@ struct scan_bitmap_entry
   std::uint32_t unused;
   std::uint64_t w[SCAN_BITMAP_WORDS];
 };
+struct rtmem_query_ctx;
 struct scan_bitmap_table
 {
+  struct rtmem_query_ctx *qctx;
   scan_bitmap_entry *e;
   std::uint16_t *b;       /* 0: empty, else the entry's place + 1 */
   int n;
   int cap;
   int nb;                 /* buckets, a power of two */
   int shift;
-  scan_bitmap_table () : e (nullptr), b (nullptr), n (0), cap (0), nb (0), shift (0) {}
+  scan_bitmap_table () : qctx (nullptr), e (nullptr), b (nullptr), n (0), cap (0), nb (0), shift (0) {}
   ~scan_bitmap_table ();
-  int init (int entries, int buckets);
+  int init (int entries, int buckets, struct rtmem_query_ctx *qctx_p = nullptr);
   void clear ();
   /* the page's entry, created when absent; nullptr when the table is full */
   inline scan_bitmap_entry *get (std::uint32_t page)
@@ -1175,6 +1177,7 @@ class scan_bitmap_marks
 
     bool m_bm_on = false;
     QUERY_ID m_bm_query_id = NULL_QUERY_ID;
+    struct rtmem_query_ctx *m_bm_qctx = nullptr;
     std::vector<FILE_PARTIAL_SECTOR> m_bm_sectors;	/* the heap's sectors when the scan started, by volume and sector */
     std::uint32_t m_bm_nparts = 1;	/* partitions */
     std::uint32_t m_bm_nsub = 1;	/* parts of a partition; 1: a partition fits a table */

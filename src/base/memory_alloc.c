@@ -54,6 +54,9 @@
 #endif // SERVER_MODE
 
 #define DEFAULT_OBSTACK_CHUNK_SIZE      32768	/* 1024 x 32 */
+#if !defined (CS_MODE)
+#define RTMEM_SUBHEAP_TAG_BIT           ((UINTPTR) 2)
+#endif /* !CS_MODE */
 
 #if !defined (SERVER_MODE)
 extern unsigned int db_on_server;
@@ -243,6 +246,15 @@ db_align_to (int n, int alignment)
 HL_HEAPID
 db_create_ostk_heap (int chunk_size)
 {
+#if !defined (CS_MODE)
+  size_t csz = (chunk_size > 0) ? (size_t) chunk_size : (size_t) DEFAULT_OBSTACK_CHUNK_SIZE;
+  rtmem_subheap_t *sh = rtmem_subheap_create (csz);
+  if (sh != NULL)
+    {
+      assert ((((UINTPTR) sh) & RTMEM_SUBHEAP_TAG_BIT) == 0);
+      return (HL_HEAPID) (((UINTPTR) sh) | RTMEM_SUBHEAP_TAG_BIT);
+    }
+#endif /* !CS_MODE */
   return hl_register_ostk_heap (chunk_size);
 }
 
@@ -254,6 +266,13 @@ db_create_ostk_heap (int chunk_size)
 void
 db_destroy_ostk_heap (HL_HEAPID heap_id)
 {
+#if !defined (CS_MODE)
+  if ((((UINTPTR) heap_id) & RTMEM_SUBHEAP_TAG_BIT) != 0)
+    {
+      rtmem_subheap_destroy ((rtmem_subheap_t *) (((UINTPTR) heap_id) & ~RTMEM_SUBHEAP_TAG_BIT));
+      return;
+    }
+#endif /* !CS_MODE */
   hl_unregister_ostk_heap (heap_id);
 }
 
@@ -269,6 +288,12 @@ db_ostk_alloc (HL_HEAPID heap_id, size_t size)
   void *ptr = NULL;
   if (heap_id && size > 0)
     {
+#if !defined (CS_MODE)
+      if ((((UINTPTR) heap_id) & RTMEM_SUBHEAP_TAG_BIT) != 0)
+	{
+	  return rtmem_subheap_alloc ((rtmem_subheap_t *) (((UINTPTR) heap_id) & ~RTMEM_SUBHEAP_TAG_BIT), size);
+	}
+#endif /* !CS_MODE */
       ptr = hl_ostk_alloc (heap_id, size);
     }
   return ptr;

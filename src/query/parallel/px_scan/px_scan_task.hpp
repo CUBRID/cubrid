@@ -85,8 +85,6 @@ namespace parallel_scan
       m_uses_xasl_clone (uses_xasl_clone),
       m_run_nonlinked_dptr (false),
       m_handlers_initialized (false),
-      m_clear_heap_on_exit (false),
-      m_prev_account (nullptr),
       m_worker_manager (worker_manager)
       {
       }
@@ -132,8 +130,6 @@ namespace parallel_scan
       bool m_uses_xasl_clone;
       bool m_run_nonlinked_dptr;
       bool m_handlers_initialized;	/* write_initialize () reached; finalize () may finalize the handlers */
-      bool m_clear_heap_on_exit;
-      workmem_query_account_t *m_prev_account;
       TSC_TICKS m_start_tick;
 
       struct scan_fixes

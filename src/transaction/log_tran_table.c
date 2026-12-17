@@ -64,7 +64,6 @@
 #include "query_monitoring.hpp"
 #include "partition_sr.h"
 #include "runtime_memory.h"
-#include "work_memory.h"
 #include "btree_load.h"
 #include "serial.h"
 #include "show_scan.h"
@@ -3364,7 +3363,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	}
     }
   else if (interrupt == false && thread_p != NULL
-	   && workmem_account_is_aborted (rtmem_heap_get_account (thread_p->private_heap_id)))
+	   && rtmem_account_is_aborted (rtmem_heap_get_account (thread_p->private_heap_id)))
     {
       interrupt = true;
     }

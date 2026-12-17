@@ -1878,13 +1878,12 @@ namespace parallel_scan
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
   int manager<result_type, ST>::start_tasks()
   {
-    rtmem_query_ctx_t *qctx = (m_query_entry != nullptr) ? m_query_entry->qctx : nullptr;
+    assert (m_query_entry != nullptr && m_query_entry->qctx != nullptr);
+    rtmem_query_ctx_t *qctx = m_query_entry->qctx;
     for (int i = 0; i < m_parallelism; i++)
       {
 	task<result_type, ST> *task_p =
-		(qctx != nullptr)
-		? (task<result_type, ST> *) rtmem_qctx_alloc (qctx, sizeof (task<result_type, ST>))
-		: (task<result_type, ST> *) malloc (sizeof (task<result_type, ST>));
+		(task<result_type, ST> *) rtmem_qctx_alloc (qctx, sizeof (task<result_type, ST>));
 	if (task_p == nullptr)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (task<result_type, ST>));

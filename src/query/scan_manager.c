@@ -7716,24 +7716,58 @@ scan_bitmap_marks::~scan_bitmap_marks ()
 	}
     }
   delete[] m_bm_workers;
+  if (m_bm_qctx != nullptr)
+    {
+      rtmem_qctx_detach (m_bm_qctx);
+      m_bm_qctx = nullptr;
+    }
 }
 
 scan_bitmap_table::~scan_bitmap_table ()
 {
-  free (e);
-  free (b);
+  if (qctx != nullptr)
+    {
+      HL_HEAPID hid = rtmem_qctx_to_heap_id (qctx);
+      if (e != nullptr)
+	{
+	  (void) rtmem_free (hid, e);
+	  e = nullptr;
+	}
+      if (b != nullptr)
+	{
+	  (void) rtmem_free (hid, b);
+	  b = nullptr;
+	}
+    }
+  else
+    {
+      db_private_free_and_init (NULL, e);
+      db_private_free_and_init (NULL, b);
+    }
 }
 
 int
-scan_bitmap_table::init (int entries, int buckets)
+scan_bitmap_table::init (int entries, int buckets, struct rtmem_query_ctx *qctx_p)
 {
-  e = (scan_bitmap_entry *) malloc (sizeof (scan_bitmap_entry) * entries);
-  b = (std::uint16_t *) calloc (buckets, sizeof (std::uint16_t));
+  size_t e_bytes = sizeof (scan_bitmap_entry) * entries;
+  size_t b_bytes = sizeof (std::uint16_t) * buckets;
+  qctx = qctx_p;
+  if (qctx != nullptr)
+    {
+      e = (scan_bitmap_entry *) rtmem_qctx_alloc (qctx, e_bytes);
+      b = (std::uint16_t *) rtmem_qctx_alloc (qctx, b_bytes);
+    }
+  else
+    {
+      e = (scan_bitmap_entry *) db_private_alloc (NULL, e_bytes);
+      b = (std::uint16_t *) db_private_alloc (NULL, b_bytes);
+    }
   if (e == nullptr || b == nullptr)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (scan_bitmap_entry) * entries);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, e_bytes);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  memset (b, 0, b_bytes);
   n = 0;
   cap = entries;
   nb = buckets;
@@ -8098,7 +8132,7 @@ scan_bitmap_marks::load (THREAD_ENTRY *thread_p, scan_bitmap_worker *w, std::uin
   }
   if (table.e == nullptr)
     {
-      error_code = table.init (m_bm_cap, m_bm_buckets);
+      error_code = table.init (m_bm_cap, m_bm_buckets, m_bm_qctx);
       if (error_code != NO_ERROR)
 	{
 	  return error_code;
@@ -8361,6 +8395,14 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
   int error_code;
 
   m_bm_query_id = query_id;
+  if (query_id != NULL_QUERY_ID)
+    {
+      m_bm_qctx = qmgr_get_query_ctx (thread_p, query_id);
+      if (m_bm_qctx != nullptr)
+	{
+	  rtmem_qctx_attach (m_bm_qctx);
+	}
+    }
   /* The sector list below misses every page allocated after it. With the statement's snapshot taken first, the
    * rows on those pages all belong to transactions the snapshot does not see, so a mark outside the list is
    * dropped. */
@@ -8413,7 +8455,7 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
 	}
       for (int i = 0; i < m_bm_nworkers && error_code == NO_ERROR; i++)
 	{
-	  error_code = m_bm_workers[i].tbl.init (m_bm_cap, m_bm_buckets);
+	  error_code = m_bm_workers[i].tbl.init (m_bm_cap, m_bm_buckets, m_bm_qctx);
 	  m_bm_workers[i].rec.chain.assign (m_bm_nparts, scan_bitmap_chain { VPID_INITIALIZER, VPID_INITIALIZER, 0, 0 });
 	  m_bm_workers[i].rec.batch.reserve (SCAN_BITMAP_BATCH);
 	  m_bm_workers[i].rec.where.reserve (SCAN_BITMAP_BATCH);
@@ -12562,8 +12604,7 @@ check_hash_list_scan (THREAD_ENTRY * thread_p, LLIST_SCAN_ID * llsidp, int *val_
 
   {
     workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-    size_t grant_bytes =
-      workmem_area_acquire (&llsidp->hlsid.wm_area, WORKMEM_OP_HASH_LIST_SCAN, 0, (size_t) mem_limit, acc);
+    size_t grant_bytes = workmem_area_acquire (&llsidp->hlsid.wm_area, true, 0, (size_t) mem_limit, acc);
     if (grant_bytes == 0)
       {
 	workmem_area_release (&llsidp->hlsid.wm_area);

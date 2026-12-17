@@ -608,7 +608,7 @@ namespace memoize
     if (m_max_storage_size > 0)
       {
 	workmem_query_account_t *acc = (thread_p != nullptr) ? rtmem_heap_get_account (thread_p->private_heap_id) : nullptr;
-	m_max_storage_size = workmem_area_acquire (&m_wm_area, WORKMEM_OP_MEMOIZE, 0, m_max_storage_size, acc);
+	m_max_storage_size = workmem_area_acquire (&m_wm_area, false, 0, m_max_storage_size, acc);
 	if (m_max_storage_size == 0)
 	  {
 	    disabled = true;
