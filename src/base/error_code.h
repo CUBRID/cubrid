@@ -1831,6 +1831,7 @@
 #define ER_SENSITIVITY_LABEL_NOT_FOUND              -1415
 #define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
 
+#define ER_CSS_UNIX_SOCKET_PATH_TOO_LONG            -1417
 #define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
 #define ER_QUERY_REPLACE_NOTICE                     -1419
 
@@ -1862,7 +1863,9 @@
 #define ER_LDR_INTERNAL_LOB_SIDECAR                  -1441
 #define ER_INTERNAL_LOB_VALUE_GONE                   -1442
 
-#define ER_LAST_ERROR                               -1443
+#define ER_LOG_2PC_PREPARED_ONLY_END                -1443
+
+#define ER_LAST_ERROR                               -1444
 
 /*
  * CAUTION!

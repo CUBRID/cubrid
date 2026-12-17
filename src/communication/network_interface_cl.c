@@ -810,7 +810,11 @@ locator_force (LC_COPYAREA * copy_area, int num_ignore_error_list, int *ignore_e
 
   THREAD_ENTRY *thread_p = enter_server ();
 
-  error_code = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);
+  error_code = xtran_refuse_in_prepared_tran (thread_p);
+  if (error_code == NO_ERROR)
+    {
+      error_code = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);
+    }
 
   exit_server (*thread_p);
 
@@ -3808,7 +3812,11 @@ tran_server_savepoint (const char *savept_name, LOG_LSA * savept_lsa)
 
   THREAD_ENTRY *thread_p = enter_server ();
 
-  success = xtran_server_savepoint (thread_p, savept_name, savept_lsa);
+  success = xtran_refuse_in_prepared_tran (thread_p);
+  if (success == NO_ERROR)
+    {
+      success = xtran_server_savepoint (thread_p, savept_name, savept_lsa);
+    }
 
   exit_server (*thread_p);
 
@@ -3863,7 +3871,10 @@ tran_server_partial_abort (const char *savept_name, LOG_LSA * savept_lsa)
 
   THREAD_ENTRY *thread_p = enter_server ();
 
-  tran_state = xtran_server_partial_abort (thread_p, savept_name, savept_lsa);
+  if (xtran_refuse_in_prepared_tran (thread_p) == NO_ERROR)
+    {
+      tran_state = xtran_server_partial_abort (thread_p, savept_name, savept_lsa);
+    }
 
   exit_server (*thread_p);
 
@@ -8124,7 +8135,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 
   /* reallocate dbvals to use server allocation */
   DB_VALUE *server_db_values = qmgr_server_db_values (thread_p, dbval_cnt, dbvals, &error);
-  if (!error)
+  if (!error && xtran_refuse_in_prepared_tran (thread_p) == NO_ERROR)
     {
       /* call the server routine of query execute */
       save_query_request = sp_Sa_query_request;
@@ -8259,7 +8270,7 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
 
   /* CBRD-27583: an object as its OID, as qmgr_execute_query sends it */
   DB_VALUE *server_db_values = qmgr_server_db_values (thread_p, dbval_cnt, dbval_ptr, &error);
-  if (!error)
+  if (!error && xtran_refuse_in_prepared_tran (thread_p) == NO_ERROR)
     {
       sp_Sa_query_request = true;
       regu_result =
@@ -12440,7 +12451,11 @@ error:
     DB_VALUE ret_value;
     db_make_null (&ret_value);
     cubpl::executor executor ((cubpl::pl_signature &) sig);
-    req_error = executor.fetch_args_peek (args);
+    req_error = xtran_refuse_in_prepared_tran (thread_p);
+    if (req_error == NO_ERROR)
+      {
+	req_error = executor.fetch_args_peek (args);
+      }
     if (req_error == NO_ERROR)
       {
 	req_error = executor.execute (ret_value);
