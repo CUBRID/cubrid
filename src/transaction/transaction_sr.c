@@ -944,3 +944,26 @@ xtran_should_connection_reset (THREAD_ENTRY * thread_p, bool has_updated)
   return should_conn_reset;
 }
 #endif
+
+/*
+ * xtran_refuse_in_prepared_tran () - refuse a request that runs statements or changes the database when the transaction
+ *				       is prepared to commit (PREPARE TO COMMIT, xa_prepare)
+ *   return: NO_ERROR, or ER_LOG_2PC_PREPARED_ONLY_END when the transaction is prepared
+ *   thread_p(in): this thread handle
+ *
+ * Note: net_server_request () refuses such requests of a client of the server
+ *	 (net_server_request_is_refused_when_prepared ()); standalone mode calls the server functions directly, so its
+ *	 client calls this before running a statement, a savepoint or a change.
+ */
+int
+xtran_refuse_in_prepared_tran (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes != NULL && LOG_ISTRAN_2PC_PREPARE (tdes))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_PREPARED_ONLY_END, 0);
+      return ER_LOG_2PC_PREPARED_ONLY_END;
+    }
+  return NO_ERROR;
+}

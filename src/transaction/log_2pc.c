@@ -1078,13 +1078,13 @@ log_2pc_get_global_tran_info (THREAD_ENTRY * thread_p, int gtrid, void *buffer, 
 	  tdes = LOG_FIND_TDES (i);
 	  if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->gtrid == gtrid)
 	    {
-	      /* If the global transation information is not set, error. */
+	      /* If the global transation information is not set (e.g. PREPARE TO COMMIT of csql), error. */
 	      if (tdes->gtrinfo.info_data == NULL)
 		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_CANNOT_SET_GTRINFO, 1, gtrid);
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_CANNOT_GET_GTRINFO, 1, gtrid);
 
 		  TR_TABLE_CS_EXIT (thread_p);
-		  return ER_LOG_CANNOT_SET_GTRINFO;
+		  return ER_LOG_CANNOT_GET_GTRINFO;
 		}
 
 	      /* Copy the global transaction information to the buffer. */
