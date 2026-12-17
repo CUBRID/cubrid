@@ -21793,7 +21793,7 @@ struct pt_ordby_post_item
 {
   PT_NODE *from;		/* the block's specs */
   int query_depth;		/* subqueries of the item entered by the walk */
-  bool has_corr_subquery;	/* the item holds a correlated subquery */
+  bool has_corr_subquery;	/* the item holds a subquery correlated to the block */
   bool refused;			/* the item holds what must be evaluated at the row */
   PT_NODE **names;		/* the block's columns the item reads */
   int n_names;
@@ -21821,7 +21821,9 @@ pt_ordby_post_item_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
-      if (node->info.query.correlation_level != 0)
+      /* a subquery that reads the block runs for each of its rows; one that reads only blocks farther out runs once
+       * for all of them, wherever the item is evaluated */
+      if (item->query_depth == 0 && node->info.query.correlation_level == 1)
 	{
 	  item->has_corr_subquery = true;
 	}
@@ -37591,6 +37593,12 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
       xasl_src = (XASL_NODE *) p;
       if (xasl_src->bptr_list || xasl_src->dptr_list || xasl_src->fptr_list || xasl_src->connect_by_ptr)
 	{
+	  return ER_FAILED;
+	}
+      if (xasl_src->ordby_post_outptr_list)
+	{
+	  /* the items evaluated after the sort are not in outptr_list, and they hold a subquery correlated to the block,
+	   * which is in a dptr_list and is refused anyway */
 	  return ER_FAILED;
 	}
       spec = xasl_src->spec_list;
