@@ -2500,8 +2500,19 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   /*****************************/
   /**** 1. MAIN QUERY CHECK ****/
   /*****************************/
+  /* do not rewrite vclass_query as a derived table if spec belongs to an insert statement: a derived table cannot be
+   * an insert target. INSERT does not read rows from its target, so the NO_MERGE and QUERY_CACHE hints of the view
+   * query below have nothing to apply to. The same holds for the target of a MERGE with an INSERT clause. */
+  if (mainquery->node_type == PT_INSERT)
+    {
+      /* pushable */
+      return PUSHABLE;
+    }
+
   /* NO_MERGE and QUERY_CACHE hint check */
-  if (subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+  if ((subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+      && !(mainquery->node_type == PT_MERGE && class_spec == mainquery->info.merge.into
+	   && mainquery->info.merge.insert.value_clauses != NULL))
     {
       return NON_PUSHABLE;
     }
@@ -2528,12 +2539,6 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
 				   || (orderby_for->node_type == PT_EXPR
 				       && !PT_EXPR_INFO_IS_FLAGED (orderby_for, PT_EXPR_INFO_ROWNUM_ONLY)));
 
-  /* do not rewrite vclass_query as a derived table if spec belongs to an insert statement. */
-  if (mainquery->node_type == PT_INSERT)
-    {
-      /* pushable */
-      return PUSHABLE;
-    }
   /* check for (non-pushable) spec set (spec set??) */
   if (class_spec->info.spec.entity_name != NULL && class_spec->info.spec.entity_name->node_type == PT_SPEC)
     {
@@ -8730,6 +8735,10 @@ mq_translate_insert (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 	}
       /* need to recheck this in case something went wrong */
       insert_statement = pt_check_odku_assignments (parser, insert_statement);
+      if (insert_statement == NULL || pt_has_error (parser))
+	{
+	  return NULL;
+	}
     }
 
   /* no need rewrite names in case of dblink query */
@@ -10203,20 +10212,16 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
   PT_NODE *attr = NULL;
   PT_NODE *column_next = NULL;
   PT_NODE *attr_next = NULL;
-  PT_NODE **column_prev = NULL;
   PT_NODE *inverted = NULL;
-  PT_NODE **head = NULL;
   PT_NODE *temp = NULL;
 
   while (select_statements)
     {
+      /* column points to the link that holds the current node: the list head or the next of the previous node */
       column = &select_statements->info.query.q.select.list;
       attr = parser_copy_tree_list (parser, attributes);
 
-      // save the head before deleting a node if necesserary
-      head = column;
-
-      while (attr)
+      while (attr != NULL && *column != NULL)
 	{
 	  column_next = (*column)->next;
 	  attr_next = attr->next;
@@ -10232,19 +10237,8 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
 	      temp = *column;
 	      temp->next = NULL;
 
-	      if (column_prev != NULL)
-		{
-		  // link the previous node to the next node
-		  (*column_prev)->next = column_next;
-		}
-	      else
-		{
-		  // move head to the right
-		  head = &column_next;
-		}
-
-	      // move forward in list
-	      column = &((*column_prev)->next);
+	      // unlink the node; column now holds the next node, which is the head when the first column is removed
+	      *column = column_next;
 
 	      // avoid a mem leak
 	      parser_free_tree (parser, temp);
@@ -10261,7 +10255,6 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
 
 	      // set the link of the new node to next
 	      (*column)->next = column_next;
-	      column_prev = column;
 	      // move forward in list
 	      column = &((*column)->next);
 	    }
@@ -10269,7 +10262,6 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
 	  attr = attr_next;
 	}
 
-      select_statements->info.query.q.select.list = *head;
       select_statements = select_statements->next;
     }
 }
