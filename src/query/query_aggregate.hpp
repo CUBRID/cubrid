@@ -56,7 +56,7 @@ namespace cubquery
   struct aggregate_hash_value
   {
     int curr_size;		/* last computed size of structure */
-    int tuple_count;		/* # of tuples aggregated in structure */
+    INT64 tuple_count;		/* # of tuples aggregated in structure (a partial result spilled to a list carries it as a BIGINT) */
     int func_count;		/* # of functions (i.e. accumulators) */
     int batch_mark;		/* the page batch GROUP BY node's flush numbers its groups through this; valid only when
 				 * the flush's own array points back at the group (qexec_batch_gby_flush ()) */

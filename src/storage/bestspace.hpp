@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -393,6 +392,8 @@ namespace cubstorage
       static std::uint8_t code_of_room (std::uint16_t room);
       // the free space a map code promises: the upper bound of its tier, at most a non-header page's capacity
       static std::uint16_t optimistic_freespace (std::uint8_t code);
+      // the least free space a page of a map code has: the lower bound of its tier
+      static std::uint16_t pessimistic_freespace (std::uint8_t code);
 
       bestspace_map *get_map ();
 
@@ -442,6 +443,12 @@ namespace cubstorage
 
       void set_estimates (int num_pages, std::uint64_t recs_num, std::uint64_t recs_sumlen);
       void get_estimates (int &num_pages, std::uint64_t &recs_num, std::uint64_t &recs_sumlen);
+      // the record estimates, and whether they differ from those last given to the heap header (the values it had at
+      // the load, then those of set_written_estimates ())
+      bool get_unwritten_estimates (std::uint64_t &recs_num, std::uint64_t &recs_sumlen);
+      void set_written_estimates (std::uint64_t recs_num, std::uint64_t recs_sumlen);
+      // no values count as written: the next get_unwritten_estimates () reports a change
+      void forget_written_estimates ();
       void get_stats (std::uint32_t &request, std::uint32_t &advanced_shard, std::uint32_t &fetch_L3, std::uint32_t &fetch_L2,
 		      std::uint32_t &fetch_L1, std::uint32_t &found, std::uint32_t &allocated);
 
@@ -487,6 +494,9 @@ namespace cubstorage
       std::atomic<int> m_num_pages;
       std::atomic<std::uint64_t> m_recs_num;
       std::atomic<std::uint64_t> m_recs_sumlen;
+      // the record estimates the heap header was last given (heap_bestspace_checkpoint ())
+      std::atomic<std::uint64_t> m_written_recs_num;
+      std::atomic<std::uint64_t> m_written_recs_sumlen;
 
       bool map_grow_page_slots ();	// under m_layout_mutex
 
@@ -600,6 +610,9 @@ namespace cubstorage
       // how many bestspaces create () has published: a writer that missed a heap in the registry and then reads the
       // same count knows that none was published since (the pending table's check, heap_file.c)
       std::uint64_t create_count () const;
+      // bumped by every destroy () before it frees a bestspace or marks it dropped: a bestspace found while the count
+      // was g is not freed while the count still reads g
+      std::uint64_t destroy_count () const;
 
     private:
       registry_entry *m_head;

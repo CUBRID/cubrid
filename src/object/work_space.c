@@ -5476,6 +5476,18 @@ ws_repl::ws_init_repl_objs (void)
 }
 
 /*
+ * ws_get_repl_obj_count() -
+ *    return: number of pending replication objects
+ */
+/* *INDENT-OFF* */
+int
+ws_repl::ws_get_repl_obj_count (void) const
+{
+  return m_Repl_objs.num_items;
+}
+/* *INDENT-ON* */
+
+/*
  * ws_get_repl_obj_from_list() -
  *    return: repl object
  */
@@ -5547,6 +5559,61 @@ ws_repl::ws_clear_all_repl_objs (void)
 }
 
 /*
+ * ws_detach_last_repl_objs() - take the objects added last out of the list
+ *   return: the objects taken out, linked by next from the last one to the first one; the caller frees each with
+ *           ws_free_repl_obj ()
+ *   count(in): how many of the last added objects to take out
+ *
+ * Note: the log applier takes back the OOS records it buffered for a row that then failed to apply; flushed without
+ *       their row they would be paired with the next row. It gives their recdes back to its pool, the last one first.
+ */
+WS_REPL_OBJ *
+ws_repl::ws_detach_last_repl_objs (int count)
+{
+  WS_REPL_OBJ *obj, *next_obj, *last_kept = NULL, *detached = NULL;
+  int keep, i;
+
+  assert (count >= 0 && count <= m_Repl_objs.num_items);
+  if (count <= 0)
+    {
+      return NULL;
+    }
+  if (count > m_Repl_objs.num_items)
+    {
+      count = m_Repl_objs.num_items;
+    }
+
+  keep = m_Repl_objs.num_items - count;
+  obj = m_Repl_objs.head;
+  for (i = 0; i < keep; i++)
+    {
+      last_kept = obj;
+      obj = obj->next;
+    }
+
+  while (obj != NULL)
+    {
+      next_obj = obj->next;
+      obj->next = detached;
+      detached = obj;
+      obj = next_obj;
+    }
+
+  if (last_kept == NULL)
+    {
+      m_Repl_objs.head = NULL;
+    }
+  else
+    {
+      last_kept->next = NULL;
+    }
+  m_Repl_objs.tail = last_kept;
+  m_Repl_objs.num_items = keep;
+
+  return detached;
+}
+
+/*
  * ws_detach_trailing_oos_repl_objs() - take the OOS objects at the end of the list out of it
  *    return: the objects taken out, linked by next from the last one to the first one; the caller frees each with
  *            ws_free_repl_obj ()
@@ -5610,7 +5677,7 @@ int
 ws_repl::ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int packed_pkey_value_length,
 				  const char *rk_metadata, int rk_metadata_length, RECDES * recdes, int operation,
 				  bool has_index, char *packed_prior_value, int packed_prior_value_length,
-				  bool serial_issue)
+				  bool serial_issue, int oos_attrid)
 {
   WS_REPL_OBJ *repl_obj = NULL;
 
@@ -5668,6 +5735,7 @@ ws_repl::ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int 
   repl_obj->recdes = recdes;
   repl_obj->has_index = has_index;
   repl_obj->operation = operation;
+  repl_obj->oos_attrid = oos_attrid;
   repl_obj->next = NULL;
 
   if (m_Repl_objs.tail == NULL)

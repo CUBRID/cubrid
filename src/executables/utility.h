@@ -264,7 +264,7 @@ typedef enum
 {
   SPACEDB_OUTPUT_TITLE = 10,
   SPACEDB_MSG_BAD_OUTPUT = 11,
-  SPACEDB_OUTPUT_TITLE_LOB = 12,
+  SPACEDB_OUTPUT_TITLE_LOBFILE = 12,
 
   SPACEDB_MSG_ALL_HEADER_PAGES = 20,
   SPACEDB_MSG_ALL_HEADER_SIZE = 21,
@@ -427,7 +427,6 @@ typedef enum
   COMPACTDB_MSG_INSTANCES = 16,
   COMPACTDB_MSG_UPDATING = 17,
   COMPACTDB_MSG_REFOID = 18,
-  COMPACTDB_MSG_CANT_TRANSFORM = 19,
   COMPACTDB_MSG_NO_HEAP = 20,
   COMPACTDB_MSG_CANT_UPDATE = 21,
   COMPACTDB_MSG_FAILED = 22,
@@ -709,6 +708,7 @@ typedef enum
   RESTORESLAVE_MSG_HA_CATALOG_FAIL = 21,
   RESTORESLAVE_MSG_INVAILD_OPTIONS = 22,
   RESTORESLAVE_MSG_INVAILD_STATE = 23,
+  RESTORESLAVE_MSG_NO_MASTER_APPLY_INFO = 24,
   RESTORESLAVE_MSG_USAGE = 60
 } MSGCAT_RESTORESLAVE_MSG;
 
@@ -1109,8 +1109,9 @@ typedef struct _ha_config
 #define CREATE_FILE_PATH_L                      "file-path"
 #define CREATE_LOG_PATH_S                       'L'
 #define CREATE_LOG_PATH_L                       "log-path"
-#define CREATE_LOB_PATH_S                       'B'
-#define CREATE_LOB_PATH_L                       "lob-base-path"
+#define CREATE_LOBFILE_PATH_S                       'B'
+#define CREATE_LOBFILE_PATH_L                       "lobfile-base-path"
+#define CREATE_LOB_PATH_L                           "lob-base-path"	/* the old name of CREATE_LOBFILE_PATH_L */
 #define CREATE_SERVER_NAME_S                    10105
 #define CREATE_SERVER_NAME_L                    "server-name"
 #define CREATE_REPLACE_S                        'r'
@@ -1163,10 +1164,12 @@ typedef struct _ha_config
 #define COPY_REPLACE_L                          "replace"
 #define COPY_DELETE_SOURCE_S                    'd'
 #define COPY_DELETE_SOURCE_L                    "delete-source"
-#define COPY_LOB_PATH_S				'B'
-#define COPY_LOB_PATH_L				"lob-base-path"
-#define COPY_COPY_LOB_PATH_S			10308
-#define COPY_COPY_LOB_PATH_L			"copy-lob-path"
+#define COPY_LOBFILE_PATH_S				'B'
+#define COPY_LOBFILE_PATH_L				"lobfile-base-path"
+#define COPY_COPY_LOBFILE_PATH_S			10308
+#define COPY_COPY_LOBFILE_PATH_L			"copy-lobfile-path"
+#define COPY_LOB_PATH_L					"lob-base-path"	/* the old names of the two above */
+#define COPY_COPY_LOB_PATH_L				"copy-lob-path"
 
 /* deletedb option list */
 #define DELETE_OUTPUT_FILE_S                    'o'
@@ -1471,6 +1474,8 @@ typedef struct _ha_config
 #define LOAD_SCHEMA_FILE_LIST_L                 "schema-file-list"
 #define LOAD_NO_LOGGING_INDEX_S                 11827
 #define LOAD_NO_LOGGING_INDEX_L                 "no-logging-index"
+#define LOAD_REPARTITIONING_S                   11828
+#define LOAD_REPARTITIONING_L                   "repartitioning"
 
 /* unloaddb option list */
 #define UNLOAD_INPUT_CLASS_FILE_S               'i'
@@ -1741,6 +1746,8 @@ typedef struct _ha_config
 #define APPLYINFO_INTERVAL_L                    "interval"
 #define APPLYINFO_DBA_PASSWORD_S                12500
 #define APPLYINFO_DBA_PASSWORD_L                "dba-password"
+#define APPLYINFO_PARALLEL_S                    12501
+#define APPLYINFO_PARALLEL_L                    "parallel"
 
 /* genlocale option list */
 #define GENLOCALE_INPUT_PATH_S			'i'

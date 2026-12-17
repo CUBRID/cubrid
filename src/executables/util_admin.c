@@ -37,7 +37,7 @@ static UTIL_ARG_MAP ua_Create_Option_Map[] = {
   {CREATE_COMMENT_S, {ARG_STRING}, {0}},
   {CREATE_FILE_PATH_S, {ARG_STRING}, {0}},
   {CREATE_LOG_PATH_S, {ARG_STRING}, {0}},
-  {CREATE_LOB_PATH_S, {ARG_STRING}, {0}},
+  {CREATE_LOBFILE_PATH_S, {ARG_STRING}, {0}},
   {CREATE_SERVER_NAME_S, {ARG_STRING}, {0}},
   {CREATE_REPLACE_S, {ARG_BOOLEAN}, {0}},
   {CREATE_MORE_VOLUME_FILE_S, {ARG_STRING}, {0}},
@@ -59,7 +59,8 @@ static GETOPT_LONG ua_Create_Option[] = {
   {CREATE_COMMENT_L, 1, 0, CREATE_COMMENT_S},
   {CREATE_FILE_PATH_L, 1, 0, CREATE_FILE_PATH_S},
   {CREATE_LOG_PATH_L, 1, 0, CREATE_LOG_PATH_S},
-  {CREATE_LOB_PATH_L, 1, 0, CREATE_LOB_PATH_S},
+  {CREATE_LOBFILE_PATH_L, 1, 0, CREATE_LOBFILE_PATH_S},
+  {CREATE_LOB_PATH_L, 1, 0, CREATE_LOBFILE_PATH_S},
   {CREATE_SERVER_NAME_L, 1, 0, CREATE_SERVER_NAME_S},
   {CREATE_REPLACE_L, 0, 0, CREATE_REPLACE_S},
   {CREATE_MORE_VOLUME_FILE_L, 1, 0, CREATE_MORE_VOLUME_FILE_S},
@@ -102,8 +103,8 @@ static UTIL_ARG_MAP ua_Copy_Option_Map[] = {
   {COPY_CONTROL_FILE_S, {ARG_STRING}, {0}},
   {COPY_REPLACE_S, {ARG_BOOLEAN}, {0}},
   {COPY_DELETE_SOURCE_S, {ARG_BOOLEAN}, {0}},
-  {COPY_LOB_PATH_S, {ARG_STRING}, {0}},
-  {COPY_COPY_LOB_PATH_S, {ARG_BOOLEAN}, {0}},
+  {COPY_LOBFILE_PATH_S, {ARG_STRING}, {0}},
+  {COPY_COPY_LOBFILE_PATH_S, {ARG_BOOLEAN}, {0}},
   {0, {0}, {0}}
 };
 
@@ -115,8 +116,10 @@ static GETOPT_LONG ua_Copy_Option[] = {
   {COPY_CONTROL_FILE_L, 1, 0, COPY_CONTROL_FILE_S},
   {COPY_REPLACE_L, 0, 0, COPY_REPLACE_S},
   {COPY_DELETE_SOURCE_L, 0, 0, COPY_DELETE_SOURCE_S},
-  {COPY_LOB_PATH_L, 1, 0, COPY_LOB_PATH_S},
-  {COPY_COPY_LOB_PATH_L, 0, 0, COPY_COPY_LOB_PATH_S},
+  {COPY_LOBFILE_PATH_L, 1, 0, COPY_LOBFILE_PATH_S},
+  {COPY_COPY_LOBFILE_PATH_L, 0, 0, COPY_COPY_LOBFILE_PATH_S},
+  {COPY_LOB_PATH_L, 1, 0, COPY_LOBFILE_PATH_S},
+  {COPY_COPY_LOB_PATH_L, 0, 0, COPY_COPY_LOBFILE_PATH_S},
   {0, 0, 0, 0}
 };
 
@@ -541,6 +544,7 @@ static UTIL_ARG_MAP ua_Load_Option_Map[] = {
   {LOAD_NO_USER_SPECIFIED_NAME_S, {ARG_BOOLEAN}, {0}},
   {LOAD_SCHEMA_FILE_LIST_S, {ARG_STRING}, {0}},
   {LOAD_NO_LOGGING_INDEX_S, {ARG_BOOLEAN}, {0}},
+  {LOAD_REPARTITIONING_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -568,6 +572,8 @@ static GETOPT_LONG ua_Load_Option[] = {
   {LOAD_NO_USER_SPECIFIED_NAME_L, 0, 0, LOAD_NO_USER_SPECIFIED_NAME_S},
   {LOAD_SCHEMA_FILE_LIST_L, 1, 0, LOAD_SCHEMA_FILE_LIST_S},
   {LOAD_NO_LOGGING_INDEX_L, 0, 0, LOAD_NO_LOGGING_INDEX_S},
+  /* the table list is optional, and given only as --repartitioning=LIST */
+  {LOAD_REPARTITIONING_L, 2, 0, LOAD_REPARTITIONING_S},
   {0, 0, 0, 0}
 };
 
@@ -769,6 +775,7 @@ static UTIL_ARG_MAP ua_ApplyInfo_Option_Map[] = {
   {APPLYINFO_VERBOSE_S, {ARG_BOOLEAN}, {0}},
   {APPLYINFO_INTERVAL_S, {ARG_INTEGER}, {0}},
   {APPLYINFO_DBA_PASSWORD_S, {ARG_STRING}, {0}},
+  {APPLYINFO_PARALLEL_S, {ARG_BOOLEAN}, {0}},
   {0, {0}, {0}}
 };
 
@@ -780,6 +787,7 @@ static GETOPT_LONG ua_ApplyInfo_Option[] = {
   {APPLYINFO_VERBOSE_L, 0, 0, APPLYINFO_VERBOSE_S},
   {APPLYINFO_INTERVAL_L, 1, 0, APPLYINFO_INTERVAL_S},
   {APPLYINFO_DBA_PASSWORD_L, 1, 0, APPLYINFO_DBA_PASSWORD_S},
+  {APPLYINFO_PARALLEL_L, 0, 0, APPLYINFO_PARALLEL_S},
   {0, 0, 0, 0}
 };
 
@@ -1253,7 +1261,7 @@ error_exit:
  * which does not pay for the thread local variables of that build. Add a utility here when it starts to use
  * sub-clients, e.g. APPLYLOGDB.
  */
-static const int ua_Sub_client_utilities[] = { UNLOADDB };
+static const int ua_Sub_client_utilities[] = { UNLOADDB, APPLYLOGDB };
 
 /*
  * util_get_cs_library_name - the client library of a utility run in CS mode

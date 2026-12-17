@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -219,6 +218,7 @@ extern int hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE *
 extern void hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl);
 extern bool hjoin_chain_has_hash_probe (const XASL_NODE * root_xasl);
 extern bool hjoin_chain_defers_rows (const XASL_NODE * xasl);
+extern void hjoin_build_stats_reset (HASHBUILD_STATS * stats);
 
 /* Multi-stage Blocked Bloom RTF runtime helpers */
 extern bool hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry);

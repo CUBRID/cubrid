@@ -26,6 +26,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <assert.h>
 #if !defined(WINDOWS)
 #include <langinfo.h>
@@ -3460,7 +3461,13 @@ lang_get_w_first_el (const COLL_DATA * coll, const unsigned char *str, const int
 	}
       else
 	{
-	  if (cp == ASCII_SPACE && ignore_trailing_space)
+	  /* a space weighs zero whatever ignore_trailing_space is, as in the comparison of a collation without
+	   * contractions (lang_strmatch_utf8 ()): the prefix key of an index page split has to follow the order of the
+	   * keys it gives.  With the weight of the table, a key that begins with a space, which sorts before one that
+	   * begins with a control character, looked like the larger of the two to lang_split_key_utf8 () (CBRD-28775).
+	   * The comparison of a collation with contractions (lang_strmatch_utf8_w_contr ()) takes the weight of the
+	   * table for a space, and so does this. */
+	  if (cp == ASCII_SPACE && coll->count_contr == 0)
 	    {
 	      return 0;
 	    }
@@ -4689,6 +4696,291 @@ lang_mht2str_utf8_exp (const LANG_COLLATION * lang_coll, const unsigned char *st
 }
 
 /*
+ * lang_uca_weight_key() - the collation weights the UCA compare (lang_strmatch_utf8_uca_w_level) looks at
+ *			   for one string, in the order it looks at them
+ *   return: NO_ERROR, or an error code
+ *   lang_coll(in): collation
+ *   str(in): string
+ *   size(in): string size in bytes
+ *   ignore_trailing_space(in): the ignore_trailing_space the compare is called with
+ *   key_out(out): a malloc'ed byte sequence the caller frees, or NULL when the collation does not compare by
+ *		   full UCA weights (expansions)
+ *   key_size_out(out): size of that sequence
+ *
+ * Note: Two strings this collation compares as equal get the same sequence, and only those. The compare walks
+ *	 the collation elements of both strings level by level, up to the collation strength, and skips a zero
+ *	 weight (unless its character is a space) that a non-zero weight follows; zero weights left at the end
+ *	 of a string (a space's among them) are skipped only with ignore_trailing_space, otherwise the string
+ *	 that still has them is the greater one. So the sequence holds, per level, every weight the compare does
+ *	 not skip, each as 0x01 and two bytes, then one 0x02 for each other zero weight left at the end unless
+ *	 ignore_trailing_space, then 0x00. The collation pseudo key (lang_mht2str_utf8_exp) is not fit for this: it folds every zero weight
+ *	 in, so 'ae' and 'æ' (one expansion) get different pseudo keys.
+ */
+int
+lang_uca_weight_key (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size,
+		     const bool ignore_trailing_space, unsigned char **key_out, int *key_size_out)
+{
+  const COLL_DATA *coll_data = &(lang_coll->coll);
+  const unsigned char *str_end = str + size;
+  unsigned char *key;
+  size_t key_capacity;
+  int out = 0;
+  int level;
+
+  assert (key_out != NULL && key_size_out != NULL);
+  *key_out = NULL;
+  *key_size_out = 0;
+
+  if (lang_coll->fastcmp != lang_strcmp_utf8_uca)
+    {
+      return NO_ERROR;
+    }
+
+  /* every byte can start a character of at most uca_exp_num elements, three bytes each, per level; the sizes
+   * are multiplied as size_t, and a sequence an int cannot measure is refused rather than allocated short */
+  key_capacity = (size_t) coll_data->uca_opt.sett_strength * ((size_t) size * (size_t) coll_data->uca_exp_num * 3 + 1);
+  if (size < 0 || key_capacity > (size_t) INT_MAX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, key_capacity);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  key = (unsigned char *) malloc (key_capacity);
+  if (key == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, key_capacity);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  for (level = 0; level < (int) coll_data->uca_opt.sett_strength; level++)
+    {
+      const unsigned char *cur = str;
+      unsigned char *next = (unsigned char *) str;
+      UCA_L13_W *uca_w_l13 = NULL;
+      UCA_L4_W *uca_w_l4 = NULL;
+      unsigned int cp_contr = 0;
+      int num_ce = 0;
+      int ce_index = 0;
+      int trailing_zero = 0;
+      int last_weight_end = out;
+
+      for (;;)
+	{
+	  unsigned int w;
+
+	  if (num_ce == 0)
+	    {
+	      cur = next;
+	      if (cur >= str_end)
+		{
+		  break;
+		}
+
+	      if (level == 3)
+		{
+		  lang_get_uca_w_l4 (coll_data, true, cur, CAST_BUFLEN (str_end - cur), &uca_w_l4, &num_ce, &next,
+				     &cp_contr);
+		}
+	      else
+		{
+		  lang_get_uca_w_l13 (coll_data, true, cur, CAST_BUFLEN (str_end - cur), &uca_w_l13, &num_ce, &next,
+				      &cp_contr);
+		}
+	      assert (num_ce > 0);
+	      ce_index = 0;
+	    }
+
+	  w = GET_UCA_WEIGHT (level, ce_index, uca_w_l13, uca_w_l4);
+	  ce_index++;
+	  num_ce--;
+
+	  /* the compare ignores zero weights (unless character is space) that a weight follows */
+	  if (w == 0 && *cur != ASCII_SPACE)
+	    {
+	      trailing_zero++;
+	      continue;
+	    }
+	  trailing_zero = 0;
+
+	  if ((size_t) out + 3 > key_capacity)
+	    {
+	      assert (false);
+	      free_and_init (key);
+	      return ER_FAILED;
+	    }
+	  key[out++] = 0x01;
+	  key[out++] = (unsigned char) ((w >> 8) & 0xff);
+	  key[out++] = (unsigned char) (w & 0xff);
+	  if (w != 0)
+	    {
+	      last_weight_end = out;
+	    }
+	}
+
+      /* zero weights at the end of the string, a space's among them: skipped when trailing spaces are ignored,
+       * otherwise the string that has them is the greater one */
+      if (ignore_trailing_space)
+	{
+	  out = last_weight_end;
+	}
+      else
+	{
+	  if ((size_t) out + (size_t) trailing_zero > key_capacity)
+	    {
+	      assert (false);
+	      free_and_init (key);
+	      return ER_FAILED;
+	    }
+	  while (trailing_zero-- > 0)
+	    {
+	      key[out++] = 0x02;
+	    }
+	}
+
+      if ((size_t) out + 1 > key_capacity)
+	{
+	  assert (false);
+	  free_and_init (key);
+	  return ER_FAILED;
+	}
+      key[out++] = 0x00;
+    }
+
+  *key_out = key;
+  *key_size_out = out;
+
+  return NO_ERROR;
+}
+
+/*
+ * lang_uca_weight_key_fnv1a() - the 32-bit FNV-1a hash of the sequence lang_uca_weight_key gives for a string,
+ *				 computed as the weights are read, without building the sequence
+ *   return: true, or false when the collation does not compare by full UCA weights (lang_uca_weight_key gives no
+ *	     sequence then) and *hash_out is not set
+ *   lang_coll(in): collation
+ *   str(in): string
+ *   size(in): string size in bytes
+ *   ignore_trailing_space(in): the ignore_trailing_space the compare is called with
+ *   hash_out(out): FNV-1a (offset basis 2166136261, prime 16777619) over the bytes of that sequence, in order
+ *
+ * Note: lang_uca_weight_key writes a space's zero weight and takes it back at the end of a level when only zero
+ *	 weights follow it and trailing spaces are ignored; a hash cannot take bytes back. So a space's zero weight
+ *	 is only counted here, and its bytes are hashed when a non-zero weight follows it, or at the end of the
+ *	 level unless trailing spaces are ignored. Every byte lang_uca_weight_key writes after the last non-zero
+ *	 weight of a level is such a zero weight or a 0x02 after them, so the bytes hashed are the bytes of its
+ *	 sequence in the same order, and the hash is the one of that sequence (checked by the writeset unit tests).
+ */
+bool
+lang_uca_weight_key_fnv1a (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size,
+			   const bool ignore_trailing_space, unsigned int *hash_out)
+{
+#define LANG_FNV1A_BYTE(h, b) ((h) = ((h) ^ (unsigned char) (b)) * 16777619u)
+  const COLL_DATA *coll_data = &(lang_coll->coll);
+  const unsigned char *str_end = str + size;
+  unsigned int hash = 2166136261u;
+  int level;
+
+  assert (hash_out != NULL);
+  assert (size >= 0);
+
+  if (lang_coll->fastcmp != lang_strcmp_utf8_uca)
+    {
+      return false;
+    }
+
+  for (level = 0; level < (int) coll_data->uca_opt.sett_strength; level++)
+    {
+      const unsigned char *cur = str;
+      unsigned char *next = (unsigned char *) str;
+      UCA_L13_W *uca_w_l13 = NULL;
+      UCA_L4_W *uca_w_l4 = NULL;
+      unsigned int cp_contr = 0;
+      int num_ce = 0;
+      int ce_index = 0;
+      int trailing_zero = 0;
+      int pending_space = 0;
+
+      for (;;)
+	{
+	  unsigned int w;
+
+	  if (num_ce == 0)
+	    {
+	      cur = next;
+	      if (cur >= str_end)
+		{
+		  break;
+		}
+
+	      if (level == 3)
+		{
+		  lang_get_uca_w_l4 (coll_data, true, cur, CAST_BUFLEN (str_end - cur), &uca_w_l4, &num_ce, &next,
+				     &cp_contr);
+		}
+	      else
+		{
+		  lang_get_uca_w_l13 (coll_data, true, cur, CAST_BUFLEN (str_end - cur), &uca_w_l13, &num_ce, &next,
+				      &cp_contr);
+		}
+	      assert (num_ce > 0);
+	      ce_index = 0;
+	    }
+
+	  w = GET_UCA_WEIGHT (level, ce_index, uca_w_l13, uca_w_l4);
+	  ce_index++;
+	  num_ce--;
+
+	  /* the compare ignores zero weights (unless character is space) that a weight follows */
+	  if (w == 0 && *cur != ASCII_SPACE)
+	    {
+	      trailing_zero++;
+	      continue;
+	    }
+	  trailing_zero = 0;
+
+	  if (w == 0)
+	    {
+	      /* a space's zero weight: kept only if a non-zero weight follows or trailing spaces count */
+	      pending_space++;
+	      continue;
+	    }
+
+	  for (; pending_space > 0; pending_space--)
+	    {
+	      LANG_FNV1A_BYTE (hash, 0x01);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	    }
+	  LANG_FNV1A_BYTE (hash, 0x01);
+	  LANG_FNV1A_BYTE (hash, (w >> 8) & 0xff);
+	  LANG_FNV1A_BYTE (hash, w & 0xff);
+	}
+
+      /* zero weights at the end of the string, a space's among them: skipped when trailing spaces are ignored,
+       * otherwise the string that has them is the greater one */
+      if (!ignore_trailing_space)
+	{
+	  for (; pending_space > 0; pending_space--)
+	    {
+	      LANG_FNV1A_BYTE (hash, 0x01);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	    }
+	  for (; trailing_zero > 0; trailing_zero--)
+	    {
+	      LANG_FNV1A_BYTE (hash, 0x02);
+	    }
+	}
+
+      LANG_FNV1A_BYTE (hash, 0x00);
+    }
+
+  *hash_out = hash;
+
+  return true;
+#undef LANG_FNV1A_BYTE
+}
+
+/*
  * lang_str_utf8_trail_zero_weights() - cheks if remaining characters of an
  *					UTF-8 string have all zero weights
  *
@@ -4913,73 +5205,10 @@ lang_split_key_iso (const LANG_COLLATION * lang_coll, const bool is_desc, const 
 		    const unsigned char *str2, const int size2, const unsigned char **key, int *byte_size,
 		    bool ignore_trailing_space)
 {
-  const unsigned char *str1_end, *str2_end;
-  const unsigned char *str1_begin, *str2_begin;
-  int key_size;
-  const unsigned int *weight = (ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
-
-  assert (key != NULL);
-  assert (byte_size != NULL);
-
-  str1_end = str1 + size1;
-  str2_end = str2 + size2;
-  str1_begin = str1;
-  str2_begin = str2;
-
-  for (; str1 < str1_end && str2 < str2_end; str1++, str2++)
-    {
-      if (*str1 != *str2)
-	{
-	  assert ((!is_desc && *str1 < *str2) || (is_desc && *str1 > *str2));
-	  break;
-	}
-    }
-
-  if (!is_desc)
-    {				/* normal index */
-      *key = (unsigned char *) str2_begin;
-
-      /* common part plus a character with non-zero weight */
-      while (str2 < str2_end)
-	{
-	  if (weight[*str2++] != ZERO)
-	    {
-	      break;
-	    }
-	}
-      assert (str2 <= str2_end);
-      key_size = CAST_BUFLEN (str2 - str2_begin);
-    }
-  else
-    {				/* reverse index */
-      assert (is_desc);
-
-      /* common part plus a character with non-zero weight from str1 */
-      while (str1 < str1_end)
-	{
-	  if (weight[*str1++] != ZERO)
-	    {
-	      break;
-	    }
-	}
-
-      if (str1 >= str1_end)
-	{
-	  /* str1 exhaused or at last char, we use str2 as key */
-	  *key = (unsigned char *) str2_begin;
-	  key_size = CAST_BUFLEN (str2_end - str2_begin);
-	}
-      else
-	{
-	  assert (str1 < str1_end);
-	  *key = (unsigned char *) str1_begin;
-	  key_size = CAST_BUFLEN (str1 - str1_begin);
-	}
-    }
-
-  *byte_size = key_size;
-
-  return NO_ERROR;
+  /* the keys of an ISO-8859-1 collation are compared as those of a byte collation (lang_fastcmp_byte ()): a space and
+   * a NUL both weigh zero, and the order of two keys that differ in such bytes is decided further on.  Stopping at the
+   * first different byte gave a NUL against a space a prefix that sorts below the lower key (CBRD-28775) */
+  return lang_split_key_byte (lang_coll, is_desc, str1, size1, str2, size2, key, byte_size, ignore_trailing_space);
 }
 
 /*
@@ -5020,8 +5249,9 @@ lang_split_key_byte (const LANG_COLLATION * lang_coll, const bool is_desc, const
 
   for (; str1 < str1_end && str2 < str2_end; str1++, str2++)
     {
-      w1 = weight[*str1];
-      w2 = weight[*str2];
+      /* a space weighs zero, as in the comparison of these collations (lang_fastcmp_byte ()) */
+      w1 = (*str1 == ASCII_SPACE) ? ZERO : weight[*str1];
+      w2 = (*str2 == ASCII_SPACE) ? ZERO : weight[*str2];
 
       if (w1 != w2)
 	{
