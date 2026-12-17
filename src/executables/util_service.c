@@ -375,6 +375,11 @@ static int us_hb_util_get_options (char *db_name, int db_name_size, char *node_n
 #define US_HB_DEREG_WAIT_TIME_IN_SEC	100
 #endif /* !WINDOWS */
 
+/* how often to check whether a master or server being waited for is ready */
+#define UTIL_POLL_INTERVAL_MSECS	100
+#define WAIT_TIMEOUT_MASTER_MSECS	(180 * 1000)
+#define MASTER_RELAUNCH_INTERVAL_MSECS	1000
+
 static char *
 make_exec_abspath (char *buf, int buf_len, char *cmd)
 {
@@ -1005,7 +1010,8 @@ process_master (int command_type)
 {
   int status = NO_ERROR;
   int pid = 0;
-  int waited_seconds = 0;
+  int waited_msecs = 0;
+  int launched_msecs = 0;
 
   int master_port = prm_get_master_port_id ();
 
@@ -1025,9 +1031,12 @@ process_master (int command_type)
 #endif
 
 	    status = ER_GENERIC_ERROR;
-	    while (status != NO_ERROR && waited_seconds < 180)
+	    while (status != NO_ERROR && waited_msecs < WAIT_TIMEOUT_MASTER_MSECS)
 	      {
-		if (pid == 0 || (pid != 0 && is_terminated_process (pid)))
+		/* relaunch a dead master at most once a second, so that a master that keeps failing is not
+		 * restarted (and logged) more often than before */
+		if (pid == 0 || (waited_msecs - launched_msecs >= MASTER_RELAUNCH_INTERVAL_MSECS
+				 && is_terminated_process (pid)))
 		  {
 		    if (pid != 0)
 		      {
@@ -1047,11 +1056,12 @@ process_master (int command_type)
 			util_log_write_errstr ("Could not start master process.\n");
 			break;
 		      }
+		    launched_msecs = waited_msecs;
 		  }
 
 		/* The master process needs a few seconds to bind port */
-		sleep (1);
-		waited_seconds++;
+		SLEEP_MILISEC (0, UTIL_POLL_INTERVAL_MSECS);
+		waited_msecs += UTIL_POLL_INTERVAL_MSECS;
 
 		status = __gv_cvar.css_does_master_exist (master_port) ? NO_ERROR : ER_GENERIC_ERROR;
 	      }
@@ -1612,7 +1622,8 @@ is_server_running (const char *type, const char *server_name, int pid)
 	    {
 	      return true;
 	    }
-	  sleep (1);
+	  /* each check runs a cub_commdb process, so do not poll more often than this */
+	  SLEEP_MILISEC (0, UTIL_POLL_INTERVAL_MSECS);
 
 	  /* A child process is defunct because the SIGCHLD signal ignores. */
 	  /*

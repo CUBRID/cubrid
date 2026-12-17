@@ -30,6 +30,7 @@
 
 #include "system_parameter.h"
 #include "master_util.h"
+#include "util_func.h"
 
 /*
  * master_util_config_startup() - get port id and service name from parameters
@@ -84,7 +85,7 @@ master_util_wait_proc_terminate (int pid)
     {
       if (kill (pid, 0) < 0)
 	break;
-      sleep (1);
+      SLEEP_MILISEC (0, 100);
     }
 #endif /* ! WINDOWS */
 }
