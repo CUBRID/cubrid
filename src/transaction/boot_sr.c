@@ -2017,7 +2017,8 @@ static cubthread::daemon *boot_Memory_trim_daemon = NULL;
  * after this many skipped due rounds a round trims whatever the resident size says (10 minutes at the default
  * interval). A trim while a load still holds its memory takes the peak as the base: the pages the load frees after it
  * stay in the arenas, so the resident size does not grow, nor drop, and without this bound they would never be given
- * back until the size grows again. A trim that finds little to give back is short (0.58 ms measured).
+ * back until the size grows again. A trim that finds nothing to give back still costs what the comment above
+ * says, but only once in BOOT_MEMORY_TRIM_MAX_SKIPS + 1 due rounds instead of every round.
  */
 #define BOOT_MEMORY_TRIM_MAX_SKIPS 10
 
