@@ -1925,7 +1925,7 @@ btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, int out_fi
  * Note: The no-logging build owns the table, so it takes every core, capped by PRM_MAX_PARALLELISM
  *       and n_sects. Any other build is serial below parallel_index_build_page_threshold pages, and from
  *       there on takes PARALLEL n of the statement, or index_build_parallelism when the statement gave none,
- *       capped by the core count.
+ *       capped by the core count and by the size of the heap.
  */
 static int
 btsort_compute_parallel_degree (bool no_logging_build, int parallelism, int n_data_pages, int n_sects)
@@ -1963,9 +1963,9 @@ btsort_compute_parallel_degree (bool no_logging_build, int parallelism, int n_da
   /* the parser bounds PARALLEL n, but the request of a client is not to be trusted */
   degree = MIN (parallelism, BTSORT_MAX_PARALLEL);
   degree = MIN (degree, core_count);
-  /* At least 4 sectors a worker, by measurement: each worker has a fixed cost, so too many of them slow down the build
-   * of a small heap. A heap over the threshold takes 2 workers even below 8 sectors. */
-  degree = MIN (degree, MAX (start_degree, n_sects / 4));
+  /* At least 256 pages a worker, by measurement: each worker has a fixed cost, so too many of them slow down the build
+   * of a small heap. A heap over the threshold takes 2 workers even below 512 pages. */
+  degree = MIN (degree, MAX (start_degree, n_data_pages / 256));
   return (degree < start_degree) ? 0 : degree;
 }
 
