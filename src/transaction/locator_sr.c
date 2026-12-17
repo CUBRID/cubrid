@@ -268,6 +268,7 @@ static int locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES
 						 FUNC_PRED_UNPACK_INFO * func_preds,
 						 LOCATOR_INDEX_ACTION_FLAG idx_action_flag, bool has_BU_lock);
 static bool locator_index_has_attr (OR_INDEX * index, ATTR_ID * att_id, int n_att_id);
+static bool locator_update_may_change_index (OR_CLASSREP * classrep, ATTR_ID * att_id, int n_att_id);
 static int locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID * inst_oid,
 				      RECDES * recdes, RECDES * new_recdes, bool * is_cached, LC_COPYAREA ** copyarea,
 				      ATTR_ID * att_id, int n_att_id);
@@ -4592,6 +4593,27 @@ locator_index_has_attr (OR_INDEX * index, ATTR_ID * att_id, int n_att_id)
 	    {
 	      return true;
 	    }
+	}
+    }
+  return false;
+}
+
+/*
+ * locator_update_may_change_index () - may an UPDATE of the attributes change an index of the class?
+ *
+ * return: true when an index has one of them, or has a filter predicate, which may read any attribute
+ */
+static bool
+locator_update_may_change_index (OR_CLASSREP * classrep, ATTR_ID * att_id, int n_att_id)
+{
+  int i;
+
+  for (i = 0; i < classrep->n_indexes; i++)
+    {
+      if (classrep->indexes[i].filter_predicate != NULL
+	  || locator_index_has_attr (&classrep->indexes[i], att_id, n_att_id))
+	{
+	  return true;
 	}
     }
   return false;
@@ -12222,6 +12244,18 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
       return ER_FAILED;
     }
   new_attrinfo = &space_attrinfo[0];
+
+  /* a replication record needs the key of the row even when no index changes */
+  if (new_num_found > 0 && !log_does_allow_replication ()
+      && !locator_update_may_change_index (new_attrinfo->last_classrepr, att_id, n_att_id))
+    {
+      if (repl_info != NULL)
+	{
+	  repl_info->need_replication = false;
+	}
+      heap_attrinfo_end (thread_p, new_attrinfo);
+      return NO_ERROR;
+    }
 
   old_num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &space_attrinfo[1], &old_idx_info);
   old_num_btids = old_idx_info.num_btids;
