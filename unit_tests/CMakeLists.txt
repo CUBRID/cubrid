@@ -33,6 +33,7 @@ option (UNIT_TEST_MEMORY_ALLOC  "Unit testing: memory allocation")
 option (UNIT_TEST_STRING_BUFFER "Unit testing: string buffer with format")
 option (UNIT_TEST_LOCKFREE "Unit testing: lockfree module")
 option (UNIT_TEST_LOG_PRIOR_INFLIGHT "Unit testing: in-flight window over the prior list")
+option (UNIT_TEST_LOG_COMMIT_BATCH "Unit testing: commit batching window rules of the log flush daemon")
 option (UNIT_TEST_THREAD "Unit testing: thread module")
 option (UNIT_TEST_PACKING "Unit testing: packing")
 option (UNIT_TEST_OBJECT_FACTORY "Unit testing: object factory")
@@ -53,6 +54,7 @@ option (UNIT_TEST_CONNECTION "Unit testing: connection placement")
 option (UNIT_TEST_WORKER_POOL_ELASTIC "Unit testing: elastic worker pool capacity policy")
 option (UNIT_TEST_SYSTEM_PARAMETER "Unit testing: server check of a system parameter change request")
 option (UNIT_TEST_SYSTEM_CATALOG "Unit testing: catalog file records")
+option (UNIT_TEST_HISTOGRAM "Unit testing: histogram blob and join selectivity")
 
 message("  unit_tests/...")
 
@@ -94,6 +96,11 @@ if (UNIT_TESTS OR UNIT_TEST_LOG_PRIOR_INFLIGHT)
   message("    log_prior_inflight")
   add_subdirectory(log_prior_inflight)
 endif (UNIT_TESTS OR UNIT_TEST_LOG_PRIOR_INFLIGHT)
+
+if (UNIT_TESTS OR UNIT_TEST_LOG_COMMIT_BATCH)
+  message("    log_commit_batch")
+  add_subdirectory(log_commit_batch)
+endif (UNIT_TESTS OR UNIT_TEST_LOG_COMMIT_BATCH)
 
 if (UNIT_TESTS OR UNIT_TEST_THREAD)
   message("    thread")
@@ -181,6 +188,11 @@ if (UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
   message("    system_catalog")
   add_subdirectory(system_catalog)
 endif(UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
+
+if (UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
+  message("    histogram")
+  add_subdirectory(histogram)
+endif(UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
 
 #[[
 TODO compilation fails

@@ -81,6 +81,8 @@ enum
 static struct timeb base_server_timeb = { 0, 0, 0, 0 };
 static struct timeb base_client_timeb = { 0, 0, 0, 0 };
 
+/* base_server_timeb is the server's local time read in the client's time zone; this is the server's own epoch */
+static time_t base_server_epoch = 0;
 static CUB_THREAD_LOCAL int db_Statement_depth = 0;
 static CUB_THREAD_LOCAL DB_DATETIME db_Statement_datetime = DATETIME_NULL_VALUE;
 static CUB_THREAD_LOCAL unsigned int compile_env_version = 0;	/* db_compile_environment_version () */
@@ -111,6 +113,8 @@ static int values_list_to_values_array (PARSER_CONTEXT * parser, PT_NODE * value
 static int set_prepare_info_into_list (DB_PREPARE_INFO * prepare_info, PT_NODE * statement);
 static PT_NODE *char_array_to_name_list (PARSER_CONTEXT * parser, char **names, int length);
 static int do_process_prepare_statement (DB_SESSION * session, PT_NODE * statement);
+static int db_make_deferred_plan (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int db_plan_first_values (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_get_prepared_statement_info (DB_SESSION * session, int stmt_idx, int *subquery_num,
 					   DB_PREPARE_SUBQUERY_INFO ** subquery_info);
 static int do_set_user_host_variables (DB_SESSION * session, PT_NODE * using_list);
@@ -376,11 +380,16 @@ db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement)
  * db_bind_variant_mode () - does this statement choose among plan variants (bind_variant.h)?
  * return         : true for a SELECT picked by target selection while the feature is on, unless
  *                  the hint asks for the every-execution path instead
+ *
+ * A statement that compiles on every prepare (the RECOMPILE hint, a DBLink DML) has no use for
+ * the variants: it runs the plan it has just compiled. Choosing a variant would run a plan
+ * compiled for another execution, and its compiles would not be the variants' to make.
  */
 static bool
 db_bind_variant_mode (PT_NODE * statement)
 {
-  if (statement == NULL || !statement->flag.bind_watch_candidate || statement->flag.cannot_prepare)
+  if (statement == NULL || !statement->flag.bind_watch_candidate || statement->flag.cannot_prepare
+      || statement->flag.recompile)
     {
       return false;
     }
@@ -1579,7 +1588,8 @@ db_calculate_current_server_time (PARSER_CONTEXT * parser)
 			      c_time_struct->tm_sec, curr_server_timeb.millitm);
 
 	  db_make_datetime (&parser->sys_datetime, &datetime);
-	  db_make_timestamp (&parser->sys_epochtime, (DB_TIMESTAMP) curr_server_timeb.time);
+	  db_make_timestamp (&parser->sys_epochtime,
+			     (DB_TIMESTAMP) (base_server_epoch + (curr_server_timeb.time - base_server_timeb.time)));
 	}
     }
 }
@@ -1587,14 +1597,16 @@ db_calculate_current_server_time (PARSER_CONTEXT * parser)
 /*
  * db_set_base_server_time() -
  * return:
- * server_info(in) :
+ * datetime_val(in) : the server's local time
+ * epoch_val(in) : the server's epoch at the same moment
  */
 static void
-db_set_base_server_time (DB_VALUE * db_val)
+db_set_base_server_time (DB_VALUE * datetime_val, DB_VALUE * epoch_val)
 {
   struct tm c_time_struct;
   DB_TIME time_val;
-  DB_DATETIME *dt = db_get_datetime (db_val);
+  DB_DATETIME *dt = db_get_datetime (datetime_val);
+  DB_TIMESTAMP *epoch = db_get_timestamp (epoch_val);
 
   time_val = dt->time / 1000;	/* milliseconds to seconds */
   db_tm_encode (&c_time_struct, &dt->date, &time_val);
@@ -1602,6 +1614,7 @@ db_set_base_server_time (DB_VALUE * db_val)
   base_server_timeb.millitm = dt->time % 1000;	/* set milliseconds */
 
   base_server_timeb.time = mktime (&c_time_struct);
+  base_server_epoch = (time_t) (*epoch);
   db_calculate_current_time (&base_client_timeb);
 }
 
@@ -1639,7 +1652,7 @@ db_ensure_server_info (PARSER_CONTEXT * parser, int server_info_bits)
       err = qp_get_server_info (parser, server_info_bits);
       if (err == NO_ERROR && (server_info_bits & SI_SYS_DATETIME))
 	{
-	  db_set_base_server_time (&parser->sys_datetime);
+	  db_set_base_server_time (&parser->sys_datetime, &parser->sys_epochtime);
 	}
     }
 
@@ -2230,8 +2243,12 @@ db_compile_statement_local_internal (DB_SESSION * session)
 	    }
 	}
 
-      /* now, prepare the statement by calling do_prepare_statement() */
+      /* now, prepare the statement by calling do_prepare_statement(). CBRD-28656: every execution of a statement
+       * compiled here goes through db_execute_and_keep_statement_local (), which makes the plan the prepare left
+       * to it */
+      parser->flag.may_defer_plan = 1;
       err = do_prepare_statement (parser, statement);
+      parser->flag.may_defer_plan = 0;
 #if 0
       if (err == ER_QPROC_INVALID_XASLNODE)
 	{
@@ -3492,7 +3509,9 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
   sp_statement_savepoint_guard savepoint_guard;
 
   err = do_func (parser, statement);
-  if (err < NO_ERROR && err != ER_LK_UNILATERALLY_ABORTED)
+  /* The savepoint went with the transaction when the TM aborted it, or when the server ended it with the query: an
+   * auto-commit statement runs with EXECUTE_QUERY_WITH_COMMIT, and the server aborts the transaction on an error. */
+  if (err < NO_ERROR && err != ER_LK_UNILATERALLY_ABORTED && !tran_was_latest_query_ended ())
     {
       (void) tran_abort_upto_system_savepoint (SP_STATEMENT_SAVEPOINT_NAME);
     }
@@ -3913,7 +3932,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	  statement->flag.hv_pred_plan_unpeeked = 0;
 	}
       else if (db_bind_watch_is_open (statement) && parser->flag.set_host_var && parser->host_var_count > 0
-	       && statement->xasl_id != NULL)
+	       && (statement->xasl_id != NULL || statement->flag.plan_deferred))
 	{
 	  BIND_WATCH_VERDICT watch = db_bind_watch_verdict (parser, statement);
 
@@ -3930,8 +3949,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	       * is the first execution and the plan was compiled with unbound markers. Regenerate
 	       * the plan FROM THE KEPT POST-TRANSFORM TREE: do_prepare_statement () redoes only
 	       * plan selection and XASL generation; parsing, semantic checks and rewrites are NOT
-	       * repeated. */
-	      err = do_replan_statement_with_bind_peek (parser, statement);
+	       * repeated. CBRD-28656: a statement whose prepare made no plan gets its only plan here. */
+	      err = db_plan_first_values (parser, statement);
 	      if (err != NO_ERROR)
 		{
 		  update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
@@ -3943,6 +3962,21 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	   * cannot change while it lives), so the unpeeked contract is satisfied either way */
 	  statement->flag.hv_pred_plan_unpeeked = 0;
 	}
+
+      if (statement->flag.plan_deferred && statement->xasl_id == NULL)
+	{
+	  /* CBRD-28656: the prepare left the plan to this execution and the watch above did not make it: no value
+	   * of this execution is priced by a histogram (a NULL, a type its keys do not hold), or the values were
+	   * not pushed. The plan is made all the same, with what is bound. */
+	  err = db_make_deferred_plan (parser, statement);
+	  if (err != NO_ERROR)
+	    {
+	      update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
+	      assert (result == NULL || *result == NULL);
+	      return err;
+	    }
+	}
+      statement->flag.plan_deferred = 0;
 
       /* pricing the values reads histograms and takes a failure to read one as no histogram: it may have hidden
        * that the transaction was aborted, and the statement must not go on in the next one (CBRD-28653) */
@@ -3963,6 +3997,9 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	   && (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
 	  || (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED && session->stage[stmt_ndx] == StatementExecutedStage))
 	{
+	  /* the result-cache retry forces this one compile only (see below) */
+	  unsigned int save_recompile = statement->flag.recompile;
+
 	  /* The cache entry was deleted before 'execute' */
 	  if (statement->xasl_id)
 	    {
@@ -3990,6 +4027,10 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 
 	      /* retry the statement by calling do_prepare/execute_statement() */
 	      int prepare_err = do_prepare_statement (parser, statement);
+	      /* the plan that read the lost result is replaced now; left set, the flag would make every
+	       * later prepare of this statement compile and pass it for the RECOMPILE hint
+	       * (db_bind_variant_mode (), the statement cache) */
+	      statement->flag.recompile = save_recompile;
 	      if (prepare_err == NO_ERROR)
 		{
 		  if (db_bind_variant_mode (statement))
@@ -5452,6 +5493,102 @@ do_replan_statement_with_bind_peek (PARSER_CONTEXT * parser, PT_NODE * statement
 }
 
 /*
+ * db_make_deferred_plan () - CBRD-28656: make the plan the prepare left to the first execution
+ * return	  : error code
+ * parser (in)	  : parser holding the statement and the bound values
+ * statement (in) : a statement prepared without a plan (plan_deferred)
+ *
+ * Note: the one compilation of the statement's plan, so unlike a replan it prints the plan and queues its
+ *	 trace as the prepare would have. It is not forced: the entry another session made since the prepare is
+ *	 taken as a prepare takes it, and the entry made here is a new one, not the replacement of an entry others
+ *	 are using. An entry found there may still be a plan made without values (a session that saw no
+ *	 histogram yet made it): that one is replaced under the values as before.
+ */
+static int
+db_make_deferred_plan (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  int err;
+  DB_CLASS_MODIFICATION_STATUS cls_status;
+
+  assert (statement->flag.plan_deferred && statement->xasl_id == NULL);
+
+  /* the tree was made at the prepare: it holds only while its classes keep their schema, as a kept tree does */
+  cls_status = pt_has_modified_kept_class (parser, statement);
+  if (cls_status == DB_CLASS_MODIFIED)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+      return ER_QPROC_INVALID_XASLNODE;
+    }
+  else if (cls_status == DB_CLASS_ERROR)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  statement->flag.plan_deferred = 0;
+  statement->flag.hv_pred_plan_unpeeked = 0;
+  /* an execution that failed to make the plan left the marks of its generation on the tree, and its errors:
+   * they are cleared as before any generation from a tree planned before (do_replan_statement_internal ()) */
+  (void) parser_walk_tree (parser, statement, db_reset_cte_xasl_pre, NULL, NULL, NULL);
+  er_clear ();
+  pt_reset_error (parser);
+  parser->query_id = NULL_QUERY_ID;
+
+  err = do_prepare_statement (parser, statement);
+  if (err != NO_ERROR)
+    {
+      if (statement->xasl_id == NULL)
+	{
+	  /* still without a plan: an execution of this statement tried again makes it, it does not run without one */
+	  statement->flag.plan_deferred = 1;
+	  statement->flag.hv_pred_plan_unpeeked = 1;
+	}
+      return err;
+    }
+  if (statement->flag.hv_pred_plan_unpeeked && statement->xasl_id != NULL && parser->flag.set_host_var)
+    {
+      err = do_replan_statement_with_bind_peek (parser, statement);
+      statement->flag.hv_pred_plan_unpeeked = 0;
+    }
+  return err;
+}
+
+/*
+ * db_plan_first_values () - the plan of a first execution whose values the bind watch said to plan under
+ *   (BIND_WATCH_REPLAN)
+ * return	  : error code
+ * parser (in)	  : parser holding the statement and the bound values
+ * statement (in) : statement being executed
+ *
+ * Note: a statement whose prepare made no plan gets its plan here, the one of these values (CBRD-28656). With
+ *	 the hint, or with a plan in hand, the plan is replaced as before: the hint asks for the plan of this
+ *	 session's values whatever the cache holds.
+ */
+static int
+db_plan_first_values (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  if (statement->flag.plan_deferred && !db_is_bind_sensitive (statement))
+    {
+      return db_make_deferred_plan (parser, statement);
+    }
+  if (statement->flag.plan_deferred)
+    {
+      int err;
+
+      /* with the hint: the plan of these values, replacing what the cache holds */
+      statement->flag.plan_deferred = 0;
+      err = do_replan_statement_with_bind_peek (parser, statement);
+      if (err != NO_ERROR && statement->xasl_id == NULL)
+	{
+	  statement->flag.plan_deferred = 1;
+	  statement->flag.hv_pred_plan_unpeeked = 1;
+	}
+      return err;
+    }
+  return do_replan_statement_with_bind_peek (parser, statement);
+}
+
+/*
  * do_replan_statement_internal () - regenerate plan selection and XASL from the kept tree
  * return : error code
  * force_compile (in) : true = compile and replace the cache entry (a replan); false = take the
@@ -5851,7 +5988,7 @@ compile_text:
 	    }
 	  if (watch == BIND_WATCH_REPLAN)
 	    {
-	      err = do_replan_statement_with_bind_peek (new_session->parser, new_session->statements[0]);
+	      err = db_plan_first_values (new_session->parser, new_session->statements[0]);
 	      if (err != NO_ERROR)
 		{
 		  return err;

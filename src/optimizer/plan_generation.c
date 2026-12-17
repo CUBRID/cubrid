@@ -2609,20 +2609,12 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 		    if (bitset_intersects (&temp_segs, &((outer->info)->projected_segs)))
 		      {
 			left = pt_left_part (pt_expr);
-			rght = pt_right_part (pt_expr);
-			if (pt_expr->info.expr.op == PT_RANGE && rght != NULL)
-			  {
-			    rght = rght->info.expr.arg1;
-			  }
+			rght = pt_eq_right_part (pt_expr);
 		      }
 		    else
 		      {
 			rght = pt_left_part (pt_expr);
-			left = pt_right_part (pt_expr);
-			if (pt_expr->info.expr.op == PT_RANGE && left != NULL)
-			  {
-			    left = left->info.expr.arg1;
-			  }
+			left = pt_eq_right_part (pt_expr);
 		      }
 
 		    if (!pt_is_name_node (left))
@@ -3217,14 +3209,14 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
 	{
 	  PT_NODE *lhs, *rhs, *probe_part, *build_part;
 
-	  if (term_expr == NULL || term_expr->info.expr.op == PT_RANGE)
+	  if (term_expr == NULL)
 	    {
 	      assert_release_error (false);
 	      goto error_exit;
 	    }
 
 	  lhs = pt_left_part (term_expr);
-	  rhs = pt_right_part (term_expr);
+	  rhs = pt_eq_right_part (term_expr);
 	  BITSET_CLEAR (temp_segs);
 	  qo_expr_segs (env, lhs, &temp_segs);
 
@@ -3683,10 +3675,6 @@ qo_find_driving_scan_plan (QO_PLAN * plan)
     }
   return NULL;
 }
-
-/* a covered group by skip with fewer rows per group runs serially: measured on 1M rows (CBRD-27664), 4 workers
- * lose at 1 row per group, tie at 2-3 and win from 5 */
-#define QO_PARALLEL_GROUPBY_SKIP_MIN_ROWS_PER_GROUP 3.0
 
 /*
  * qo_groupby_skip_rows_per_group () - rows per group of a group by skip scan, from the index statistics
