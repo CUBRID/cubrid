@@ -4433,6 +4433,68 @@ histogram_stmt_has_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement)
   return ctx.found;
 }
 
+/* a (column op ?) predicate the fingerprint prices (bind_term_walk ()) whose column has a histogram */
+static PT_NODE *
+hv_histogram_pred_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+{
+  hv_pred_ctx *ctx = (hv_pred_ctx *) arg;
+  PT_NODE *name = NULL;
+  hist::HistogramReader reader;
+
+  if ((histogram_split_hv_range (parser, node, &name) || histogram_split_hv_predicate (parser, node, &name, NULL, NULL))
+      && histogram_init_reader_from_lhs (name, reader))
+    {
+      ctx->found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * histogram_stmt_has_histogram_hv_predicate () - CBRD-28656: does a histogram price one of the statement's host
+ *   variable predicates?
+ *
+ * The question the first fingerprint of a plan made without values answers with the values (bind_term_vector ()),
+ * asked before there are values: the predicates are the same ones, and a column has a histogram or not whatever
+ * the value is. A value the histogram cannot price (a NULL, a type its keys do not hold) is the one case the two
+ * differ in, and the caller must not depend on them agreeing.
+ * The statistics are checked as a fingerprint checks them (bind_refresh_histograms ()): the statement was not
+ * compiled, so nothing else has brought the class cache up to date.
+ */
+bool
+histogram_stmt_has_histogram_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement)
+{
+  hv_pred_ctx ctx;
+  bind_refresh_ctx refresh;
+
+  ctx.found = false;
+  bind_refresh_last_aborted = false;
+  if (parser == NULL || statement == NULL || parser->host_var_count <= 0)
+    {
+      return false;
+    }
+
+  bind_refresh_histograms (parser, statement, refresh, NULL);
+  bind_refresh_last_aborted = refresh.aborted;
+  if (refresh.aborted)
+    {
+      /* the error of the abort is left set for the caller's statement to fail with */
+      return false;
+    }
+
+  bind_fp_active_parser = parser;
+  bind_fp_active_statement = statement;
+  bind_fp_active_refresh = &refresh;
+
+  (void) parser_walk_tree (parser, statement, hv_histogram_pred_walk, &ctx, NULL, NULL);
+
+  bind_fp_active_parser = NULL;
+  bind_fp_active_statement = NULL;
+  bind_fp_active_refresh = NULL;
+
+  return ctx.found;
+}
+
 /*===========================================================================*/
 /* bind-value plans: per-predicate fingerprint, the hint check, target selection */
 
