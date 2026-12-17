@@ -4526,6 +4526,53 @@ qo_get_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * col, PT_NODE * b
 }
 
 /*
+ * qo_string_bound_kind () - the trailing-space rule a string bound is compared by (CBRD-28836)
+ *   return: 1 for a fixed-length string (CHAR), compared padded; 2 for a varying one (VARCHAR), compared as it is;
+ *	     0 for anything else
+ *
+ * Note: a CHAR column compared with a CHAR constant ignores trailing spaces, and with a VARCHAR operand counts them.
+ *	 Two bounds of different rules have no single order between them, so the range specs that carry them can
+ *	 neither be merged nor be joined in one RANGE whose specs the index scan takes as disjoint.
+ */
+static int
+qo_string_bound_kind (PT_TYPE_ENUM type)
+{
+  switch (type)
+    {
+    case PT_TYPE_CHAR:
+      return 1;
+    case PT_TYPE_VARCHAR:
+      return 2;
+    default:
+      return 0;
+    }
+}
+
+/* are two string bounds of the same column compared by different trailing-space rules (qo_string_bound_kind ())? */
+static bool
+qo_string_bounds_mixed (int kind1, int kind2)
+{
+  return kind1 != 0 && kind2 != 0 && kind1 != kind2;
+}
+
+/* the type of the bound a comparison term brings into a RANGE (the lower one of a BETWEEN) */
+static PT_TYPE_ENUM
+qo_range_term_bound_type (PT_NODE * term)
+{
+  PT_NODE *rhs = term->info.expr.arg2;
+
+  if (rhs == NULL)
+    {
+      return PT_TYPE_NONE;
+    }
+  if (term->info.expr.op == PT_BETWEEN && rhs->node_type == PT_EXPR)
+    {
+      rhs = rhs->info.expr.arg1;
+    }
+  return rhs != NULL ? rhs->type_enum : PT_TYPE_NONE;
+}
+
+/*
  * qo_search_comp_pair_term () -
  *   return:
  *   parser(in):
@@ -4605,9 +4652,12 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
 		{
 		  arg2 = arg2->info.expr.arg1;
 		}
-	      if (pt_is_const_expr_node (arg2))
+	      if (pt_is_const_expr_node (arg2)
+		  && !qo_string_bounds_mixed (qo_string_bound_kind (qo_range_term_bound_type (start)),
+					      qo_string_bound_kind (arg2->type_enum)))
 		{
-		  /* found 'attr op const' term */
+		  /* found 'attr op const' term -- unless one bound is a CHAR and the other a VARCHAR, which have no
+		   * order between them (qo_string_bound_kind ()): such a pair is no range */
 		  break;
 		}
 	    }
@@ -5780,6 +5830,7 @@ qo_convert_to_range_helper (PARSER_CONTEXT * parser, PT_NODE * node)
   PT_OP_TYPE op_type;
   PT_NODE *node_prior = NULL;
   PT_NODE *sibling_prior = NULL;
+  int node_kind, sibling_kind;
 
   assert (PT_IS_EXPR_NODE (node));
   node_prior = pt_get_first_arg_ignore_prior (node);
@@ -5789,6 +5840,9 @@ qo_convert_to_range_helper (PARSER_CONTEXT * parser, PT_NODE * node)
     {
       return;
     }
+
+  /* before the conversion replaces its RHS */
+  node_kind = qo_string_bound_kind (qo_range_term_bound_type (node));
 
   /* convert the given node to RANGE node */
 
@@ -5957,6 +6011,14 @@ qo_convert_to_range_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 
       /* found a node of the same attribute */
 
+      sibling_kind = qo_string_bound_kind (qo_range_term_bound_type (sibling));
+      if (qo_string_bounds_mixed (node_kind, sibling_kind))
+	{
+	  /* a CHAR bound and a VARCHAR bound of the same column: no order between them (qo_string_bound_kind ()) */
+	  prev = prev->or_next;
+	  continue;
+	}
+
       /* construct BETWEEN_AND node as the tail of RANGE node's range list */
       op_type = sibling->info.expr.op;
       switch (op_type)
@@ -6119,6 +6181,18 @@ qo_compare_dbvalue_with_optype (DB_VALUE * val1, PT_OP_TYPE op1, DB_VALUE * val2
     {
       return (op2 == op1) ? CompResultEqual : CompResultLess;
     }
+
+  {
+    const int kind1 = qo_string_bound_kind (pt_db_to_type_enum (DB_VALUE_TYPE (val1)));
+    const int kind2 = qo_string_bound_kind (pt_db_to_type_enum (DB_VALUE_TYPE (val2)));
+
+    if (qo_string_bounds_mixed (kind1, kind2))
+      {
+	/* a CHAR bound and a VARCHAR bound: one ignores trailing spaces, the other counts them, so neither order is
+	 * right for both (qo_string_bound_kind ()) -- the caller leaves the two range specs as they are */
+	return CompResultError;
+      }
+  }
 
   rc = tp_value_compare (val1, val2, 1, 1);
   if (rc == DB_EQ)
