@@ -2014,6 +2014,14 @@ static cubthread::daemon *boot_Memory_trim_daemon = NULL;
 #define BOOT_MEMORY_TRIM_MIN_RSS_GROWTH (64 * 1024 * 1024)
 
 /*
+ * after this many skipped due rounds a round trims whatever the resident size says (10 minutes at the default
+ * interval). A trim while a load still holds its memory takes the peak as the base: the pages the load frees after it
+ * stay in the arenas, so the resident size does not grow, nor drop, and without this bound they would never be given
+ * back until the size grows again. A trim that finds little to give back is short (0.58 ms measured).
+ */
+#define BOOT_MEMORY_TRIM_MAX_SKIPS 10
+
+/*
  * only the daemon thread uses these:
  *   when the interval last ran out (or the daemon started), when the current round started, the resident size right
  *   after the last trim (the lowest one seen since, -1 when unknown), and how many due rounds skipped the trim since.
@@ -2108,7 +2116,8 @@ boot_memory_trim_execute (void)
 
   rss_before = boot_memory_trim_get_rss ();
   if (rss_before >= 0 && boot_Memory_trim_base_rss >= 0
-      && rss_before - boot_Memory_trim_base_rss < BOOT_MEMORY_TRIM_MIN_RSS_GROWTH)
+      && rss_before - boot_Memory_trim_base_rss < BOOT_MEMORY_TRIM_MIN_RSS_GROWTH
+      && boot_Memory_trim_skip_count < BOOT_MEMORY_TRIM_MAX_SKIPS)
     {
       /* too little to give back to pay for a trim; measure the growth from the lowest size seen */
       if (rss_before < boot_Memory_trim_base_rss)
@@ -2164,7 +2173,7 @@ boot_tune_memory_allocator (void)
  * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, which every
  *                                   malloc_trim_interval_in_secs (the first time one interval after the start) trims
  *                                   when the resident size has grown by BOOT_MEMORY_TRIM_MIN_RSS_GROWTH since the
- *                                   last trim
+ *                                   last trim, or after BOOT_MEMORY_TRIM_MAX_SKIPS skipped due rounds
  *
  * Note: started even when the interval is 0, so that it can be turned on without a restart.
  */
