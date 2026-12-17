@@ -1865,8 +1865,9 @@
 #define ER_LOG_2PC_PREPARED_ONLY_END                -1443
 
 #define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1444
+#define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1445
 
-#define ER_LAST_ERROR                               -1445
+#define ER_LAST_ERROR                               -1446
 
 /*
  * CAUTION!
