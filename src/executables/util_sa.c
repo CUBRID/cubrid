@@ -138,6 +138,7 @@ static int delete_all_ha_apply_info (void);
 static int insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creation, INT64 pageid,
 				 int offset, INT64 committed_pageid, int committed_offset);
 static int keep_master_ha_apply_info (char *database_name, char *master_host_name, char *log_path, bool * master_found);
+static int delete_ha_applied_tx_markers (const char *keep_copied_log_path);
 
 static bool check_ha_db_and_node_list (char *database_name, char *source_host_name);
 
@@ -453,7 +454,7 @@ createdb (UTIL_FUNCTION_ARG * arg)
   const char *database_name;
   const char *volume_path;
   const char *log_path;
-  const char *lob_path;
+  const char *lobfile_path;
   const char *host_name;
   bool overwrite;
   bool verbose;
@@ -477,7 +478,7 @@ createdb (UTIL_FUNCTION_ARG * arg)
   const TZ_DATA *tzd;
 
   char required_size[16];
-  char abs_lob_path[PATH_MAX];
+  char abs_lobfile_path[PATH_MAX];
 
   database_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   cubrid_charset = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 1);
@@ -504,7 +505,7 @@ createdb (UTIL_FUNCTION_ARG * arg)
   program_name = arg->command_name;
   volume_path = utility_get_option_string_value (arg_map, CREATE_FILE_PATH_S, 0);
   log_path = utility_get_option_string_value (arg_map, CREATE_LOG_PATH_S, 0);
-  lob_path = utility_get_option_string_value (arg_map, CREATE_LOB_PATH_S, 0);
+  lobfile_path = utility_get_option_string_value (arg_map, CREATE_LOBFILE_PATH_S, 0);
   host_name = utility_get_option_string_value (arg_map, CREATE_SERVER_NAME_S, 0);
   overwrite = utility_get_option_bool_value (arg_map, CREATE_REPLACE_S);
   verbose = utility_get_option_bool_value (arg_map, CREATE_VERBOSE_S);
@@ -745,13 +746,13 @@ createdb (UTIL_FUNCTION_ARG * arg)
   AU_DISABLE_PASSWORDS ();
   db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
 
-  if (lob_path && (IS_ABS_PATH (lob_path)) == false)
+  if (lobfile_path && (IS_ABS_PATH (lobfile_path)) == false)
     {
       char cwd[PATH_MAX];
 
       if (getcwd (cwd, PATH_MAX) != NULL)
 	{
-	  if (snprintf (abs_lob_path, PATH_MAX, "%s/%s", cwd, lob_path) >= PATH_MAX)
+	  if (snprintf (abs_lobfile_path, PATH_MAX, "%s/%s", cwd, lobfile_path) >= PATH_MAX)
 	    {
 	      /* TODO:  Temporarily processed to clean up "-Wformat-truncation=" warning.
 	       * Additional review will be required.
@@ -759,7 +760,7 @@ createdb (UTIL_FUNCTION_ARG * arg)
 	      goto error_exit;
 	    }
 
-	  lob_path = abs_lob_path;
+	  lobfile_path = abs_lobfile_path;
 	}
       else
 	{
@@ -768,7 +769,7 @@ createdb (UTIL_FUNCTION_ARG * arg)
     }
 
   db_login ("DBA", NULL);
-  status = db_init (program_name, true, database_name, volume_path, NULL, log_path, lob_path, host_name, overwrite,
+  status = db_init (program_name, true, database_name, volume_path, NULL, log_path, lobfile_path, host_name, overwrite,
 		    comment, volume_spec_file_name, db_volume_pages, db_page_size, log_volume_pages, log_page_size,
 		    cubrid_charset);
 
@@ -1283,7 +1284,7 @@ installdb (UTIL_FUNCTION_ARG * arg)
 {
   UTIL_ARG_MAP *arg_map = arg->arg_map;
   char er_msg_file[PATH_MAX];
-  char lob_path_buf[PATH_MAX];
+  char lobfile_path_buf[PATH_MAX];
   const char *server_name;
   const char *db_path;
   const char *log_path;
@@ -1337,13 +1338,13 @@ installdb (UTIL_FUNCTION_ARG * arg)
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
       goto error_exit;
     }
-  if (db->lobpath == NULL)
+  if (db->lobfilepath == NULL)
     {
       /* assign the data volume directory */
-      snprintf (lob_path_buf, sizeof (lob_path_buf), "%s%s%clob", LOB_PATH_DEFAULT_PREFIX, db->pathname,
+      snprintf (lobfile_path_buf, sizeof (lobfile_path_buf), "%s%s%clobfile", LOBFILE_PATH_DEFAULT_PREFIX, db->pathname,
 		PATH_SEPARATOR);
-      lob_path_buf[PATH_MAX - 1] = '\0';
-      db->lobpath = strdup (lob_path_buf);
+      lobfile_path_buf[PATH_MAX - 1] = '\0';
+      db->lobfilepath = strdup (lobfile_path_buf);
     }
 
   cfg_write_directory (dir);
@@ -1405,11 +1406,11 @@ copydb (UTIL_FUNCTION_ARG * arg)
   const char *server_name;
   const char *db_path;
   const char *log_path;
-  const char *lob_path;
-  char lob_pathbuf[PATH_MAX];
+  const char *lobfile_path;
+  char lobfile_pathbuf[PATH_MAX];
   const char *ext_path;
   const char *control_file_name;
-  bool overwrite, delete_src, copy_lob_path;
+  bool overwrite, delete_src, copy_lobfile_path;
 
   src_db_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   dest_db_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 1);
@@ -1421,25 +1422,25 @@ copydb (UTIL_FUNCTION_ARG * arg)
   server_name = utility_get_option_string_value (arg_map, COPY_SERVER_NAME_S, 0);
   db_path = utility_get_option_string_value (arg_map, COPY_FILE_PATH_S, 0);
   log_path = utility_get_option_string_value (arg_map, COPY_LOG_PATH_S, 0);
-  lob_path = utility_get_option_string_value (arg_map, COPY_LOB_PATH_S, 0);
+  lobfile_path = utility_get_option_string_value (arg_map, COPY_LOBFILE_PATH_S, 0);
   ext_path = utility_get_option_string_value (arg_map, COPY_EXTENTED_VOLUME_PATH_S, 0);
   control_file_name = utility_get_option_string_value (arg_map, COPY_CONTROL_FILE_S, 0);
   overwrite = utility_get_option_bool_value (arg_map, COPY_REPLACE_S);
   delete_src = utility_get_option_bool_value (arg_map, COPY_DELETE_SOURCE_S);
-  copy_lob_path = utility_get_option_bool_value (arg_map, COPY_COPY_LOB_PATH_S);
+  copy_lobfile_path = utility_get_option_bool_value (arg_map, COPY_COPY_LOBFILE_PATH_S);
 
   if (utility_get_option_string_table_size (arg_map) != 2)
     {
       goto print_copy_usage;
     }
 
-  if (lob_path != NULL && copy_lob_path == true)
+  if (lobfile_path != NULL && copy_lobfile_path == true)
     {
       goto print_copy_usage;
     }
-  if (delete_src == true && lob_path == NULL)
+  if (delete_src == true && lobfile_path == NULL)
     {
-      copy_lob_path = true;
+      copy_lobfile_path = true;
     }
 
   /* error message log file */
@@ -1470,15 +1471,15 @@ copydb (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 
-  if (copy_lob_path)
+  if (copy_lobfile_path)
     {
-      const char *s = boot_get_lob_path ();
+      const char *s = boot_get_lobfile_path ();
       if (*s != '\0')
 	{
-	  lob_path = strcpy (lob_pathbuf, s);
+	  lobfile_path = strcpy (lobfile_pathbuf, s);
 	}
     }
-  if (boot_copy (src_db_name, dest_db_name, db_path, log_path, lob_path, server_name, ext_path, control_file_name,
+  if (boot_copy (src_db_name, dest_db_name, db_path, log_path, lobfile_path, server_name, ext_path, control_file_name,
 		 overwrite) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
@@ -4828,6 +4829,60 @@ get_copied_log_path (char *database_name, char *master_host_name, char *log_path
 }
 
 /*
+ * delete_ha_applied_tx_markers () - delete the applied-transaction markers of the copied logs whose apply info
+ *     restoreslave deletes, in the caller's transaction
+ *   return: number of deleted markers, or error code
+ *   keep_copied_log_path(in): copied log whose markers stay with its apply info, or NULL to delete all
+ *
+ * Note: restoreslave -s master deletes all the apply info and inserts the master's row anew, so it passes NULL.
+ *       -s slave and -s replica keep the apply info of the master's copied log from the backup, so they pass that
+ *       path and its markers stay as well. The markers only mean something next to the apply info of their copied
+ *       log: left without it, they would skip the commits of a new log stream at the same positions.
+ *       The caller disables authorization: a user cannot change the system catalog.
+ */
+static int
+delete_ha_applied_tx_markers (const char *keep_copied_log_path)
+{
+#define QUERY_BUF_SIZE		2048
+
+  int res;
+  DB_VALUE in_value;
+  DB_QUERY_RESULT *result;
+  DB_QUERY_ERROR query_error;
+  char query_buf[QUERY_BUF_SIZE];
+
+  if (keep_copied_log_path == NULL)
+    {
+      snprintf (query_buf, sizeof (query_buf), "DELETE FROM %s ;", CT_HA_APPLIED_TX_MARKER_NAME);
+      res = db_execute (query_buf, &result, &query_error);
+    }
+  else
+    {
+      snprintf (query_buf, sizeof (query_buf),
+		"DELETE FROM %s WHERE stream_id NOT IN "
+		"(SELECT stream_id FROM %s WHERE copied_log_path = ?)",
+		CT_HA_APPLIED_TX_MARKER_NAME, CT_HA_APPLY_INFO_NAME);
+      db_make_varchar (&in_value, 4096, keep_copied_log_path, strlen (keep_copied_log_path), LANG_SYS_CODESET,
+		       LANG_SYS_COLLATION);
+      res = db_execute_with_values (query_buf, &result, &query_error, 1, &in_value);
+    }
+
+  if (res >= 0)
+    {
+      int error;
+
+      error = db_query_end (result);
+      if (error != NO_ERROR)
+	{
+	  res = error;
+	}
+    }
+
+  return res;
+#undef QUERY_BUF_SIZE
+}
+
+/*
  * delete_all_ha_apply_info () - delete ha apply info
  *   return:
  */
@@ -4854,6 +4909,16 @@ delete_all_ha_apply_info (void)
       if (error != NO_ERROR)
 	{
 	  res = error;
+	}
+    }
+
+  if (res >= 0)
+    {
+      int deleted = delete_ha_applied_tx_markers (NULL);
+
+      if (deleted < 0)
+	{
+	  res = deleted;
 	}
     }
 
@@ -4910,8 +4975,8 @@ insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creati
 	    "  schema_counter, "	/* 23 */
 	    "  commit_counter, "	/* 24 */
 	    "  fail_counter, "	/* 25 */
-	    "  start_time ) "	/* 26 */
-	    " VALUES ( ?, "	/* 1. db_name */
+	    "  start_time, "	/* 26 */
+	    "  stream_id ) " " VALUES ( ?, "	/* 1. db_name */
 	    "   ?, "		/* 2. db_creation_time */
 	    "   ?, "		/* 3. copied_log_path */
 	    "   ?, "		/* 4. committed_lsa_pageid */
@@ -4936,8 +5001,8 @@ insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creati
 	    "   0, "		/* 23. schema_counter */
 	    "   0, "		/* 24. commit_counter */
 	    "   0, "		/* 25. fail_counter */
-	    "   NULL "		/* 26. start_time */
-	    "   ) ;", CT_HA_APPLY_INFO_NAME);
+	    "   NULL, "		/* 26. start_time */
+	    "   (SELECT last_stream_id FROM CLASS [%s]) " "   ) ;", CT_HA_APPLY_INFO_NAME, CT_HA_APPLY_INFO_NAME);
 
   in_value_idx = 0;
 
@@ -4966,7 +5031,16 @@ insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creati
 
   AU_SAVE_AND_DISABLE (au_save);
 
-  res = db_execute_with_values (query_buf, &result, &query_error, in_value_idx, &in_value[0]);
+  res = db_execute ("UPDATE CLASS [" CT_HA_APPLY_INFO_NAME "] "
+		    "SET last_stream_id = last_stream_id + 1;", &result, &query_error);
+  if (res >= 0)
+    {
+      res = db_query_end (result);
+    }
+  if (res >= 0)
+    {
+      res = db_execute_with_values (query_buf, &result, &query_error, in_value_idx, &in_value[0]);
+    }
   if (res >= 0)
     {
       int error;
@@ -5108,6 +5182,13 @@ keep_master_ha_apply_info (char *database_name, char *master_host_name, char *lo
 	  res = error;
 	  goto end;
 	}
+    }
+
+  /* the markers of the deleted ha apply info go with it; when no ha apply info is left, all of them go */
+  res = delete_ha_applied_tx_markers (log_path);
+  if (res < 0)
+    {
+      goto end;
     }
 
   *master_found = found;
@@ -5365,7 +5446,18 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
 						 RESTORESLAVE_MSG_NO_MASTER_APPLY_INFO), master_host_name);
 	}
     }
-  db_commit_transaction ();
+  error_code = db_commit_transaction ();
+  if (error_code != NO_ERROR)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      fprintf (stderr,
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_RESTORESLAVE,
+			       RESTORESLAVE_MSG_HA_CATALOG_FAIL), db_creation_time,
+	       restart_arg.restart_repl_lsa.pageid, restart_arg.restart_repl_lsa.offset);
+      (void) db_abort_transaction ();
+      db_shutdown ();
+      return EXIT_FAILURE;
+    }
   db_shutdown ();
 
   return EXIT_SUCCESS;

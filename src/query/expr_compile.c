@@ -1726,6 +1726,11 @@ expr_k_generic (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
     }
   /* as fetch_peek_arith (), which this step replaces */
   assert (!regu_opcode_may_wait (a.arithptr->opcode) || !pgbuf_holds_heap_or_btree_page (ctx->thread_p));
+  /* a scalar stream marker is no operand (fetch_peek_arith () refuses it the same way) */
+  if (fetch_arith_reject_stream_operands (&a) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
   expr_frames_add (ctx, step->level);
   rc = ((FETCH_ARITH_OP) step->fn) (ctx->thread_p, &a);
   expr_frames_add (ctx, -step->level);
@@ -2472,9 +2477,17 @@ expr_literal_same (const DB_VALUE * a, const DB_VALUE * b)
        * numeric_coerce_num_to_num (), which carries the sign as its own argument).
        * Comparing only the buffer made 1.5 and -1.5 the same literal, so "n * 1.5,
        * n * -1.5" shared one step and returned the first column's value twice. */
-      return DB_VALUE_PRECISION (a) == DB_VALUE_PRECISION (b) && DB_VALUE_SCALE (a) == DB_VALUE_SCALE (b)
-	&& (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (a) ? 1 : 0) == (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (b) ? 1 : 0)
-	&& memcmp (db_locate_numeric (a), db_locate_numeric (b), DB_NUMERIC_BUF_SIZE) == 0;
+      {
+	int precision_a, scale_a, precision_b, scale_b;
+	bool is_float_a, is_float_b;
+
+	/* a float NUMERIC keeps its digits and scale in the value header, not in the domain */
+	db_get_numeric_precision_and_scale (a, &precision_a, &scale_a, NULL, &is_float_a);
+	db_get_numeric_precision_and_scale (b, &precision_b, &scale_b, NULL, &is_float_b);
+	return is_float_a == is_float_b && precision_a == precision_b && scale_a == scale_b
+	  && (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (a) ? 1 : 0) == (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (b) ? 1 : 0)
+	  && memcmp (db_locate_numeric (a), db_locate_numeric (b), DB_NUMERIC_BUF_SIZE) == 0;
+      }
     case DB_TYPE_DATE:
       return *db_get_date (a) == *db_get_date (b);
     case DB_TYPE_TIME:
@@ -6006,6 +6019,8 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
       /* left, then right (when the node has one) for a non-NULL left (the LOB conversions) */
     case T_BLOB_TO_BIT:
     case T_CLOB_TO_CHAR:
+    case T_BFILE_TO_BIT:
+    case T_CFILE_TO_CHAR:
       return "L?r";
 
       /* the left operand */
@@ -6013,6 +6028,13 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
     case T_CHAR_TO_CLOB:
     case T_LOB_LENGTH:
     case T_CURRENT_VALUE_BY_OID:
+    case T_BIT_TO_BFILE:
+    case T_CHAR_TO_CFILE:
+    case T_LOBFILE_LENGTH:
+    case T_BFILE_TO_BLOB:
+    case T_BLOB_TO_BFILE:
+    case T_CFILE_TO_CLOB:
+    case T_CLOB_TO_CFILE:
       return "L";
 
       /* the right operand */

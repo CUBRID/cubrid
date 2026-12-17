@@ -332,12 +332,12 @@ copydb: 데이터베이스 복사.\n\
       --server-name=HOST          서버 호스트 이름; 기본값: 현재 호스트 이름\n\
   -F, --file-path=PATH            데이터베이스가 저장되는 디렉터리 경로; 기본값: 현재 디렉터리\n\
   -L, --log-path=PATH             로그 볼륨이 저장되는 디렉터리 경로; 기본값: <file-path>\n\
-  -B, --lob-base-path=PATH        LOB 파일이 저장되는 디렉토리 경로; 기본값: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    LOB 파일이 저장되는 디렉토리 경로; 기본값: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH 확장 볼륨이 저장되는 디렉터리 경로; 기본값: 데이터베이스 저장 디렉터리 경로 또는 control-file에 주어진 경로\n\
   -i, --control-file=FILE         여러 개의 볼륨들이 각각 저장되는 디렉터리 경로를 지정하는 제어 파일; 기본값: 없음\n\
   -r, --replace                   같은 이름의 데이터베이스가 존재하면 덮어쓰기; 기본값: 덮어쓰기 안함\n\
   -d, --delete-source             복사 후 원본 데이터베이스 삭제; 기본값: 삭제 안함\n\
-      --copy-lob-path             원본 데이터베이스의 LOB 파일 디렉터리 경로를 복사. -B 옵션과 같이 사용할 수 없음; 기본값: 복사 안함\n
+      --copy-lobfile-path         원본 데이터베이스의 LOB 파일 디렉터리 경로를 복사. -B 옵션과 같이 사용할 수 없음; 기본값: 복사 안함\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -366,7 +366,7 @@ createdb: 데이터베이스 생성.\n\
       --comment=COMMENT               데이터베이스에 관한 설명; 기본값: 없음\n\
   -F, --file-path=PATH                데이터베이스가 생성되는 디렉터리 경로; 기본값: 현재 디렉터리\n\
   -L, --log-path=PATH                 로그 볼륨이 저장되는 디렉터리 경로; 기본값: <file-path>\n\
-  -B, --lob-base-path=PATH            LOB 파일이 저장되는 디렉터리 경로; 기본값: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        LOB 파일이 저장되는 디렉터리 경로; 기본값: <file-path>/lobfile\n\
       --server-name=HOST              서버 호스트 이름; 기본값: 현재 호스트\n\
   -r, --replace                       같은 이름의 데이터베이스가 존재하면 덮어쓰기; 기본값: 덮어쓰기 안함\n\
       --more-volume-file=FILE         추가로 확장될 볼륨에 대한 제어 파일\n\
@@ -1055,7 +1055,8 @@ valid options:\n\
   -p, --page=ID               페이지 id; L옵션이 필요; 기본값: 0\n\
   -v, --verbose               상세 상태 정보 출력; 기본값: 사용하지 않음\n\
   -i, --interval=S            매 S 초마다 로그 정보 출력\n\
-      --dba-password=PASS     DBA 비밀번호. 서버 호스트나 HA 노드가 아닌 곳에서 실행하면 필요하며, 지정하지 않으면 터미널에서 입력받습니다.\n
+      --dba-password=PASS     DBA 비밀번호. 서버 호스트나 HA 노드가 아닌 곳에서 실행하면 필요하며, 지정하지 않으면 터미널에서 입력받습니다.\n\
+      --parallel              Parallel Apply Info 정보 출력; a옵션이 필요\n
 
 $set 45 MSGCAT_UTIL_SET_ACLDB
 59  acldb는 독립 모드에서 실행할 수 없습니다.\n

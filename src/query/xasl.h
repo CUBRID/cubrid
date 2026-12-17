@@ -257,8 +257,8 @@ struct upddel_class_info
   int needs_pruning;		/* perform partition pruning */
   int has_uniques;		/* whether there are unique constraints */
 
-  int *num_lob_attrs;		/* number of lob attributes for each subclass */
-  int **lob_attr_ids;		/* list of log attribute ids for each subclass */
+  int *num_lobfile_attrs;	/* number of lobfile attributes for each subclass */
+  int **lobfile_attr_ids;	/* list of log attribute ids for each subclass */
 
   int num_extra_assign_reev;	/* no of integers in mvcc_extra_assign_reev */
   int *mvcc_extra_assign_reev;	/* indexes of classes in the select list that are referenced in assignments to the
@@ -1456,6 +1456,15 @@ struct xasl_node
 						 * unpack from its domain; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
   int ordbynum_flag;		/* stop or continue ordering? */
+  /* CBRD-28839: an ORDER BY block with a row limit that keeps the output items holding a correlated subquery away
+   * from its sort. outptr_list, what the scan writes and the sort reads, then holds a NULL in the place of each
+   * such item and, after the block's own columns, the columns those items read. Once the sort and the limit are
+   * done, each row left is read back by ordby_post_regu_list (into the slots the items and their subqueries read
+   * and into those of the columns kept as they are) and ordby_post_outptr_list writes the block's list, whose
+   * columns are the ones the block would have written without this (qexec_orderby_post_output ()). Both are NULL
+   * for a block that evaluates all its output at the row. */
+  OUTPTR_LIST *ordby_post_outptr_list;
+  REGU_VARIABLE_LIST ordby_post_regu_list;
 
   VAL_LIST *single_tuple;	/* single tuple result */
 

@@ -158,6 +158,7 @@ namespace cubthread
     , m_px_stats (NULL)
     , m_px_orig_thread_entry (NULL)
     , m_uses_px_stats (false)
+    , internal_lob_adopts_locators (false)
     , m_pending_record_scratch ()
     , m_is_private_lru_enabled (false)
     , m_holder_anchor (NULL)
@@ -768,6 +769,12 @@ thread_prepare_resumption (cubthread::entry *thread_p, cubthread::entry::status 
       assert (suspended_reason == THREAD_CSS_QUEUE_SUSPENDED ||
 	      suspended_reason == THREAD_LOCK_SUSPENDED);
 
+      // a queue wait gave its slot back by itself
+      if (suspended_reason == THREAD_LOCK_SUSPENDED && !thread_p->m_slot)
+	{
+	  static_cast<cubthread::concurrency_slot_pool *> (holder)->end_slotless_wait ();
+	}
+
       if (timedout ||
 	  thread_p->resume_status == THREAD_RESUME_DUE_TO_INTERRUPT ||
 	  thread_p->resume_status == THREAD_RESUME_DUE_TO_SHUTDOWN)
@@ -1077,7 +1084,10 @@ thread_slot_wait_end (cubthread::entry *thread_p, cubthread::entry::status statu
 	}
       else
 	{
-	  static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
+	  auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
+
+	  pool->end_slotless_wait ();
+	  pool->acquire_slot (thread_p);
 	}
     }
 #endif
@@ -1124,9 +1134,11 @@ thread_slot_remote_wait_end (cubthread::entry *thread_p, void *holder)
   else
     {
       cubthread::entry::status status = thread_p->m_status;
+      auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
 
+      pool->end_slotless_wait ();
       thread_p->m_status = cubthread::entry::status::TS_WAIT;
-      static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
+      pool->acquire_slot (thread_p);
       thread_p->m_status = status;
       thread_p->stop_wait_clock ();
     }

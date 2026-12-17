@@ -332,12 +332,12 @@ valid options:\n\
       --server-name=HOST          server's HOST name; default: current host name\n\
   -F, --file-path=PATH            directory PATH for database volumes; default: current directory\n\
   -L, --log-path=PATH             directory PATH for log volumes; default: same as file-path\n\
-  -B, --lob-base-path=PATH        base directory PATH for external LOB data; default: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    base directory PATH for external LOB data; default: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH directory PATH for extended information volumes; default: same path as the database volumes or the given path in control-file\n\
   -i, --control-file=FILE         copying volumes over several locations written in the control file; default: none\n\
   -r, --replace                   replace an existing database; default: don't replace\n\
   -d, --delete-source             delete a source database; default: don't delete\n\
-      --copy-lob-path             copy external storage PATH for LOB data from source database. cannot be used with -B option; default: don't copy\n
+      --copy-lobfile-path         copy external storage PATH for LOB data from source database. cannot be used with -B option; default: don't copy\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -366,7 +366,7 @@ valid options:\n\
       --comment=COMMENT               COMMENT for a database; default: none\n\
   -F, --file-path=PATH                directory PATH for database volumes; default: current directory\n\
   -L, --log-path=PATH                 directory PATH for log volumes; default: same as file-path\n\
-  -B, --lob-base-path=PATH            base directory PATH for external LOB data; default: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        base directory PATH for external LOB data; default: <file-path>/lobfile\n\
       --server-name=HOST              server's HOST name; default: current host name\n\
   -r, --replace                       replace an existing database; default: don't replace\n\
       --more-volume-file=FILE         FILE contain specifications for creation of additional volumes; default: none\n\
@@ -1058,7 +1058,8 @@ valid options:\n\
   -p, --page=ID               page id; the -L option is required; default : 0\n\
   -v, --verbose               enable verbose status messages; default : disable\n\
   -i, --interval=S            print information every S secs\n\
-      --dba-password=PASS     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
+      --dba-password=PASS     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n\
+      --parallel              display the Parallel Apply Info section; the -a option is required\n
 
 $set 45 MSGCAT_UTIL_SET_ACLDB
 59 acldb cannot run as standalone mode.\n
