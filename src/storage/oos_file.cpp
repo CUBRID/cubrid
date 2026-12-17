@@ -2292,7 +2292,9 @@ oos_reclaim_lap (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_v
   (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
   state_it = oos_Reclaim_states.find (oos_vfid);
   /* An entry without the growth lock is not the one the step started from: it was erased and created again, and its
-   * set does not hold the pages the step handed over. */
+   * set does not hold the pages the step handed over. The check relies on no erase while a grower holds the lock:
+   * another grower could claim an entry created again, and it would pass. A DROP erases under the class X lock, and
+   * the reset of every entry runs at shutdown. */
   if (state_it != oos_Reclaim_states.end () && state_it->second.sweep_in_progress)
     {
       lap.in_progress = !completed;

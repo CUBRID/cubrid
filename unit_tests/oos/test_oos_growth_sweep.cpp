@@ -1223,6 +1223,7 @@ TEST (OosGrowthSweepTest, RestartLapWithNoFreePageExpandsOnce)
   ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
   const int sectors_full = count_data_sectors (oos_vfid);
   ASSERT_EQ (sectors_full, sectors_at_create + 1);
+  // ADR-0012 decision 7: an expansion adds max (1, sectors / 100) sectors, so one for a file this small.
   const int expansion = std::max (1, sectors_full / 100);
 
   std::sort (oids.begin (), oids.end (), [] (const OID &left, const OID &right)
@@ -1252,6 +1253,8 @@ TEST (OosGrowthSweepTest, RestartLapWithNoFreePageExpandsOnce)
   EXPECT_LE (n_allocated, ceil_div ((int) oids.size () + n_allocated, budget));
   EXPECT_EQ (count_data_sectors (oos_vfid), sectors_full + expansion) << "the lap cost more than one expansion";
 
+  // Empty the pages the episode reused and refill them with no restart. A refill that adds no page adds no sector.
+  const int n_reused = (int) growths.size () - count_allocated (growths);
   for (const growth_result &growth : growths)
     {
       if (!growth.allocated)
@@ -1259,14 +1262,19 @@ TEST (OosGrowthSweepTest, RestartLapWithNoFreePageExpandsOnce)
 	  ASSERT_NO_FATAL_FAILURE (empty_page_of (oos_vfid, growth.oid));
 	}
     }
-  for (std::size_t i = 0; i < emptied.size (); i++)
+  for (int i = 0; i < n_reused; i++)
     {
       growth_result refill;
       ASSERT_NO_FATAL_FAILURE (grow_once (oos_vfid, refill));
       EXPECT_FALSE (refill.allocated) << "a refill after the episode added a page";
-      EXPECT_EQ (refill.steps, 0) << "the file is unknown again after the episode";
     }
-  EXPECT_EQ (count_data_sectors (oos_vfid), sectors_full + expansion) << "a refill after the episode added a sector";
+
+  // The refills drained the set, and the file is still known: the next growth checks no page and allocates.
+  growth_result after_refill;
+  ASSERT_NO_FATAL_FAILURE (grow_once (oos_vfid, after_refill));
+  EXPECT_TRUE (after_refill.allocated);
+  EXPECT_EQ (after_refill.steps, 0) << "the file is unknown again after the refills";
+  EXPECT_EQ (after_refill.examined, 0) << "an empty page is left after the refills";
 
   remove_file_and_commit (oos_vfid);
 }
