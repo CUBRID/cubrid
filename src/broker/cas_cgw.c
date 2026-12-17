@@ -145,6 +145,8 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_not_supported,		/* CAS_FC_STREAM_READ_OPEN */
   fn_not_supported,		/* CAS_FC_STREAM_READ */
   fn_not_supported,		/* CAS_FC_STREAM_RELEASE */
+  fn_not_supported,		/* CAS_FC_STREAM_UPLOAD_RELEASE */
+  fn_not_supported,		/* CAS_FC_STREAM_UPLOAD_HOLD */
   fn_not_supported		/* CAS_FC_CSQL_REQUEST */
 };
 
@@ -200,6 +202,8 @@ static const char *server_func_name[] = {
   "stream_read_open",
   "stream_read",
   "stream_release",
+  "stream_upload_release",
+  "stream_upload_hold",
   "csql_request"
 };
 

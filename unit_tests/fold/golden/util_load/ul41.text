@@ -1,5 +1,7 @@
 DB_indexes: CREATE INDEX [ui2] ON [dba].[ut2] ([b] DESC);
 DB_indexes: COMMIT WORK;
+DB_lob: CUBRID_LOB_UNLOAD 2
+DB_lob: utf-8	utf8_bin
 DB_schema: CREATE CLASS [dba].[ut2] REUSE_OID, COLLATE utf8_bin;
 DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
 DB_schema:        [a] integer,

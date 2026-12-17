@@ -1185,7 +1185,7 @@ TEST_F (FoldUtilUnload, RemoteToolFilesThatCannotBeUsed)
   for (const auto &entry : fs::directory_iterator (R ().dir / "databases" / DB ()))
     {
       const std::string f = entry.path ().filename ().string ();
-      strangers += f.rfind (DB (), 0) != 0 && f != "lob" && f != "java";
+      strangers += f.rfind (DB (), 0) != 0 && f != "lobfile" && f != "java";
     }
   fact ("x.database-directory", std::to_string (strangers));
 }

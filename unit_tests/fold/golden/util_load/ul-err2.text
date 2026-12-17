@@ -55,7 +55,7 @@ DB@localhost_schema:        CONSTRAINT [pk_ut1_a] PRIMARY KEY([a]);
 DB@localhost_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE
 DB@localhost_schema:        [a] integer,
 DB@localhost_schema:        [b] character varying(10) COLLATE utf8_bin;
-DB@localhost_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 20;
+DB@localhost_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 3;
 DB@localhost_schema: SELECT [dba.ut1_ai_a].NEXT_VALUE;
 DB@localhost_schema: CREATE VCLASS [dba].[v1];
 DB@localhost_schema: CREATE VCLASS [dba].[uv1];

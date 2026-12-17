@@ -247,7 +247,7 @@ default:(null)
 close:attribute
 open:attribute
 name:cl
-type:clob
+type:clob(1073741823)
 inherit:dba.tdef
 indexed:n
 notnull:n
@@ -257,7 +257,7 @@ default:(null)
 close:attribute
 open:attribute
 name:bl
-type:blob
+type:blob(1073741823)
 inherit:dba.tdef
 indexed:n
 notnull:n

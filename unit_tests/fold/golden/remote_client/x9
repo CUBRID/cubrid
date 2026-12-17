@@ -1,6 +1,7 @@
 ASKED open OUT/x/srv/secret
 ASKED close handle N, N bytes
 ASKED open OUT/x/srv/secret
+ASKED open OUT/x/srv/secret_lob
 ASKED read handle N, N bytes
 ASKED read handle N, N bytes
 ASKED close handle N, N bytes

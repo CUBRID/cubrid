@@ -1,3 +1,5 @@
+DB_lob: CUBRID_LOB_UNLOAD 2
+DB_lob: utf-8	utf8_bin
 DB_schema: CREATE CLASS [t3] REUSE_OID, COLLATE utf8_bin;
 DB_schema: CREATE CLASS [ut4] REUSE_OID, COLLATE utf8_bin;
 DB_schema: ALTER CLASS [t3] ADD ATTRIBUTE

@@ -216,7 +216,7 @@ namespace
     body.client_type = (unsigned char) DB_CLIENT_TYPE_CSQL;
     memcpy (body.driver_header, "CUBRK", 5);
     body.driver_header[5] = 1;	// CAS_CLIENT_CCI
-    body.driver_header[6] = 0x40 | 12;	// CAS_PROTO_INDICATOR | a protocol version
+    body.driver_header[6] = 0x40 | 13;	// CAS_PROTO_INDICATOR | a protocol version
     strncpy (body.db_info, right_database ? database () : "nosuchdb", 31);
     strncpy (body.db_info + 32, "public", 31);
     return send_frame (fd, cubconn::adoption::msg_op::DIRECT_CONNECT, &body, sizeof (body));

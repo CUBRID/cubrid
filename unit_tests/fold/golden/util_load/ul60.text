@@ -1,3 +1,5 @@
+DB_lob: CUBRID_LOB_UNLOAD 2
+DB_lob: utf-8	utf8_bin
 DB_unloaddb.log: -------------------------------+--------------------------------
 DB_unloaddb.log:     Class Name                 |          Total Instances 
 DB_unloaddb.log: -------------------------------+--------------------------------

@@ -55,7 +55,7 @@ DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
 DB_schema:        CONSTRAINT [pk_ut1_a] PRIMARY KEY([a]);
 DB_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE        [a] integer FIRST;
 DB_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE        [b] character varying(10) COLLATE utf8_bin AFTER  [a];
-DB_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 20;
+DB_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 3;
 DB_schema: SELECT [dba.ut1_ai_a].NEXT_VALUE;
 DB_schema: CREATE VCLASS [dba].[v1];
 DB_schema: CREATE VCLASS [dba].[uv1];

@@ -642,12 +642,12 @@ namespace cubconn
         "stripped_column_name", "this_parser", "tran_start_time", "ut_time_string(char*, timeval*)::cached_buf",
         "ut_time_string(char*, timeval*)::cached_msec", "ut_time_string(char*, timeval*)::cached_sec",
         "ux_Executed_may_write", "xts_Has_sp_call", "xts_Ptr_blocks", "xts_Ptr_max", "xts_id_serial", "yy_buffer_stack",
-        "yy_buffer_stack_max",
+        "yy_buffer_stack_max", "query_set_one_shot_plan_key(compile_context*)::one_shot_count",
         "yy_c_buf_p", "yy_init", "yy_last_accepting_cpos", "yy_last_accepting_state", "yy_n_chars", "yy_start",
         "yybuffer_pos", "yyline_start_pos_bk", "yylineno_prev", "yytoken_start_column", "yytoken_start_line",
         "msg_ptr", "load_interrupted", "yyline_start_pos", "csql_yynerrs", "parser_alter_node_saved",
         "parser_hvar_stack_default", "csql_Is_interactive", "csql_Query_trace", "ddl_logging_enabled",
-        "ddl_logging_size",
+        "ddl_logging_size", "query_set_one_shot_plan_key(compile_context*)::hash_text",
         "filter_ignore_init", "filter_ignore_errors", "tranlist_Sort_column", "tranlist_Sort_desc",
         "util_Sv_flashback_summary", "chksum_result_Table_name", "chksum_schema_Table_name", "sql_log2_file",
         "cas_log_query_plan_file(int)::plan_file_name", "qr_conn_db", "qr_conn_user", "qr_hash_db_user",
@@ -999,11 +999,24 @@ namespace cubconn
 	  goto retire;
 	}
 
-      if (parse_driver_protocol (params.driver_header) < PROTOCOL_V12)
+      if (parse_driver_protocol (params.driver_header) < PROTOCOL_V13)
 	{
-	  /* V12-single wire (#116 D3): older dialects are not spoken here */
-	  send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, CAS_ERROR_INDICATOR, CAS_ER_NOT_IMPLEMENTED,
-			    "this server accepts protocol V12 or later drivers");
+	  /* a driver below PROTOCOL_V13 cannot read this server's BLOB/CLOB columns, as a CAS refuses it */
+	  char err_msg[1024];
+	  char version[SRV_CON_VER_STR_MAX_SIZE];
+
+	  if (info.driver_version[0] != '\0')
+	    {
+	      snprintf (version, sizeof (version), "%s", info.driver_version);
+	    }
+	  else
+	    {
+	      snprintf (version, sizeof (version), "PROTOCOL V%d", parse_driver_protocol (params.driver_header));
+	    }
+	  snprintf (err_msg, sizeof (err_msg), CAS_OLD_DRIVER_ERR_MSG_FMT, version);
+	  send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, DBMS_ERROR_INDICATOR, CAS_ER_VERSION, err_msg);
+	  cas_log_write_and_end (0, false, "connect db %s user %s url %s - rejected: %s", info.db_name, info.db_user,
+				 info.url, err_msg);
 	  goto retire;
 	}
 

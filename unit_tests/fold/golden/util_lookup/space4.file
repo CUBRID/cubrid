@@ -7,4 +7,4 @@ TEMPORARY TEMPORARY DATA N N M N M N M
 Space description for all volumes:
 volid type purpose used_size free_size total_size volume_name
  N PERMANENT PERMANENT DATA N M N M N M ROOT/databases/futil/futil
-LOB space description file:ROOT/databases/futil/lob
+LOB space description file:ROOT/databases/futil/lobfile

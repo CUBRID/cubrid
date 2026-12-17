@@ -165,6 +165,9 @@ struct t_srv_handle
   bool is_holdable;
   bool is_from_current_transaction;
 
+  INT64 *internal_lob_upload_tokens;	/* uploads bound to this statement; released with it */
+  int internal_lob_upload_token_count;
+
   /* CGW fields */
   void *cgw_hstmt;
   void *cgw_col_binding;
@@ -183,6 +186,10 @@ extern void hm_srv_handle_free_all (bool free_holdable);
 #if defined (SERVER_MODE)
 extern void hm_srv_handle_table_final (void);
 #endif
+extern int hm_srv_handle_set_internal_lob_uploads (T_SRV_HANDLE * srv_handle, const INT64 * tokens, int count);
+extern void hm_internal_lob_upload_release (INT64 token);
+extern void hm_srv_handle_release_uploads_for_free_all (bool free_holdable);
+extern int hm_srv_handle_hold_internal_lob_uploads (T_SRV_HANDLE * srv_handle, const INT64 * tokens, int count);
 extern void hm_srv_handle_qresult_end_all (bool end_holdable);
 extern bool hm_has_result_tied_to_tran (void);
 extern void hm_srv_handle_end_transaction_all (void);

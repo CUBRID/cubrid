@@ -227,6 +227,13 @@ namespace
     stream_kind_desc upload_uow = { STREAM_UPLOAD, make_sink, NULL, true, KIND_VERSION };
     stream_kind_desc download = { STREAM_DOWNLOAD, NULL, make_source, false, KIND_VERSION };
     stream_kind_client_desc client = { true, authorize };
+    // the library registers its own consumers (the internal LOB's, CBRD-26929) under these numbers at load
+    const int kinds[] = { KIND_UPLOAD, KIND_UPLOAD_UOW, KIND_DOWNLOAD };
+    for (int kind : kinds)
+      {
+	stream_kind_unit_test_forget (kind);
+	stream_kind_client_unit_test_forget (kind);
+      }
     ASSERT_EQ (stream_kind_register (KIND_UPLOAD, upload), NO_ERROR);
     ASSERT_EQ (stream_kind_register (KIND_UPLOAD_UOW, upload_uow), NO_ERROR);
     ASSERT_EQ (stream_kind_register (KIND_DOWNLOAD, download), NO_ERROR);

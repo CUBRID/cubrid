@@ -51,7 +51,7 @@ namespace fold_test
     const uint32_t REJECT_NOT_AUTHORIZED = 7;
     const int CLIENT_TYPE_OTHER = 1;
     const int CLIENT_TYPE_CSQL = 2;
-    const unsigned char CAS_FC_CSQL_REQUEST = 52;
+    const unsigned char CAS_FC_CSQL_REQUEST = 54;
     const int CAS_CSQL_SUB_SESSION_CMD = 2;
     const int CAS_CSQL_FLAG_SYSADM = 1 << 9;
     const unsigned char BROKER_SUPPORT_SESSION_CANCEL = 0x10;

@@ -154,6 +154,9 @@ namespace
   {
     stream_kind_desc upload = { STREAM_UPLOAD, make_sink, NULL, false, KIND_VERSION };
     stream_kind_client_desc client = { true, authorize };
+    // the library registers its own consumer (the internal LOB upload, CBRD-26929) under this number at load
+    stream_kind_unit_test_forget (KIND_UPLOAD);
+    stream_kind_client_unit_test_forget (KIND_UPLOAD);
     ASSERT_EQ (stream_kind_register (KIND_UPLOAD, upload), NO_ERROR);
     ASSERT_EQ (stream_kind_client_register (KIND_UPLOAD, client), NO_ERROR);
   }

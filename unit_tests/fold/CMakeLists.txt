@@ -580,3 +580,14 @@ fold_item(test_fold_request_path_txddl test_fold_request_path 60 "FoldRequestPat
 fold_binary(test_fold_no_legacy_cs)
 fold_item(test_fold_no_legacy_cs_binaries test_fold_no_legacy_cs 60 "FoldNoLegacyCs.NoBinaryLinksOrNamesLibcubridcs")
 fold_item(test_fold_no_legacy_cs_handshake test_fold_no_legacy_cs 60 "FoldNoLegacyCs.LegacyRequestProtocolIsRefused")
+
+# Internal BLOB/CLOB values (CBRD-26929) on fold sessions: test_fold_internal_lob.cpp, java/InternalLob.java. The
+# remote items run loaddb and unloaddb as tools of another host.
+fold_binary(test_fold_internal_lob)
+fold_item(test_fold_internal_lob_jdbc test_fold_internal_lob 60 "FoldInternalLob.JdbcValuesGoUpAndComeBack")
+fold_item(test_fold_internal_lob_view test_fold_internal_lob 60 "FoldInternalLob.ViewReaderReadsTheContent")
+fold_item(test_fold_internal_lob_csql_file test_fold_internal_lob 60 "FoldInternalLob.CsqlInsertsValuesFromAFile")
+fold_item(test_fold_internal_lob_unload_load test_fold_internal_lob 60 "FoldInternalLob.UnloadAndLoadThroughTheSidecar")
+fold_item(test_fold_internal_lob_unload_load_remote test_fold_internal_lob 60
+  "FoldInternalLob.UnloadAndLoadThroughTheSidecar" "FOLD_TEST_REMOTE=1")
+fold_item(test_fold_internal_lob_old_driver test_fold_internal_lob 60 "FoldInternalLob.DriverBelowV13IsRefused")

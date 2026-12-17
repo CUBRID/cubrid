@@ -442,8 +442,8 @@ spacedb_print (FILE * outfp, const char *database_name, T_SPACEDB_SIZE_UNIT size
 
   if (!summarize)
     {
-      fprintf (outfp, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SPACEDB, SPACEDB_OUTPUT_TITLE_LOB),
-	       boot_get_lob_path ());
+      fprintf (outfp, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SPACEDB, SPACEDB_OUTPUT_TITLE_LOBFILE),
+	       boot_get_lobfile_path ());
     }
 
   if (vols != NULL)
@@ -6737,6 +6737,7 @@ struct util_tool_file
   int handle;
   off64_t pos;
   off64_t size;			/* of a file opened for reading, else -1 */
+  bool append;			/* written at its end only */
 };
 
 static int
@@ -6778,15 +6779,17 @@ util_tool_path_op (int op, int arg1, int arg2, const char *path, off64_t * size)
   return n;
 }
 
+/* offset < 0: at the end of the file */
 static ssize_t
-util_tool_write (int handle, const char *buf, size_t size)
+util_tool_write (int handle, const char *buf, size_t size, off64_t offset)
 {
   size_t done, piece;
 
   for (done = 0; done < size; done += piece)
     {
       piece = MIN (size - done, (size_t) CAS_CSQL_FILE_IO_MAX);
-      int n = util_tool_op (CAS_CSQL_FILE_WRITE, handle, 0, 0, 0, buf + done, piece, NULL, 0);
+      int n = util_tool_op (CAS_CSQL_FILE_WRITE, handle, offset >= 0, 0, offset >= 0 ? offset + (off64_t) done : 0,
+			    buf + done, piece, NULL, 0);
 
       if (n != (int) piece)
 	{
@@ -6821,7 +6824,7 @@ util_tool_file_write (void *cookie, const char *buf, size_t size)
   util_tool_file *f = (util_tool_file *) cookie;
 
   /* a stream's write function returns 0 for an error */
-  if (util_tool_write (f->handle, buf, size) < 0)
+  if (util_tool_write (f->handle, buf, size, f->append ? -1 : f->pos) < 0)
     {
       return 0;
     }
@@ -6842,8 +6845,16 @@ util_tool_file_seek (void *cookie, off64_t * offset, int whence)
 	  *offset = f->pos;
 	  return 0;
 	}
-      errno = ESPIPE;		/* shortcut: a file being written is only appended to, upgrade when a utility seeks in one */
-      return -1;
+      /* shortcut: no SEEK_END in a file being written (its size is the tool's), upgrade when a utility needs it */
+      if (f->append || whence == SEEK_END || *offset + (whence == SEEK_CUR ? f->pos : 0) < 0)
+	{
+	  errno = f->append || whence == SEEK_END ? ESPIPE : EINVAL;
+	  return -1;
+	}
+      /* the next writes go there: unloaddb rewrites the size of a LOB sidecar entry it has written */
+      f->pos = *offset + (whence == SEEK_CUR ? f->pos : 0);
+      *offset = f->pos;
+      return 0;
     }
   f->pos = *offset + (whence == SEEK_SET ? 0 : whence == SEEK_CUR ? f->pos : f->size);
   *offset = f->pos;
@@ -6876,6 +6887,7 @@ util_tool_fopen (const char *path, const char *mode)
     }
   f->pos = 0;
   f->size = -1;
+  f->append = mode[0] == 'a';
   f->handle = util_tool_path_op (CAS_CSQL_FILE_OPEN, flags, 0666, path, &f->size);
   if (f->handle < 0)
     {
@@ -6978,7 +6990,7 @@ util_server_write (int fd, const void *buf, size_t size)
 {
   if (fd >= UTIL_TOOL_FD)
     {
-      return util_tool_write (fd & ~UTIL_TOOL_FD, (const char *) buf, size);
+      return util_tool_write (fd & ~UTIL_TOOL_FD, (const char *) buf, size, -1);
     }
   return write (fd, buf, size);
 }

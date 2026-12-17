@@ -1273,7 +1273,7 @@
 #define ER_ES_GENERAL                               -1016
 #define ER_ES_INVALID_PATH                          -1017
 #define ER_ES_COPY_TO_DIFFERENT_TYPE                -1018
-#define ER_ES_NO_LOB_PATH			    -1019
+#define ER_ES_NO_LOBFILE_PATH			    -1019
 #define ER_ES_FILE_NOT_FOUND                        -1020
 #define ER_LK_DEADLOCK_CYCLE_DETECTED		    -1021
 
@@ -1852,18 +1852,21 @@
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
 
 #define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
-
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
 #define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
 #define ER_HEAP_OOS_CHECK_BAD_REFERENCE             -1436
 #define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1437
 #define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1438
+#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1439
+#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1440
+#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1441
+#define ER_INTERNAL_LOB_VALUE_GONE                   -1442
 
-#define ER_SESSION_MEMORY_HARD_LIMIT                -1439
-#define ER_SERVER_MEMORY_LIMIT                      -1440
-#define ER_CRASH_BLOCKED_STATEMENT                  -1441
+#define ER_SESSION_MEMORY_HARD_LIMIT                -1443
+#define ER_SERVER_MEMORY_LIMIT                      -1444
+#define ER_CRASH_BLOCKED_STATEMENT                  -1445
 
-#define ER_LAST_ERROR                               -1442
+#define ER_LAST_ERROR                               -1446
 
 /*
  * CAUTION!

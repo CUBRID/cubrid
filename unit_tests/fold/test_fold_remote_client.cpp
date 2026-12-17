@@ -169,15 +169,20 @@ namespace
 		const uint64_t offset = ((uint64_t) (uint32_t) int_at (chunk, 16) << 32) | (uint32_t) int_at (chunk, 20);
 		const std::string payload = chunk.substr (24);
 		const bool has_path = op == 1 || op == 5 || op == 6 || op == 7;
+		const std::string path = has_path ? payload.c_str () : "";
 		const auto named = operations.find (op);
 		said += "ASKED " + (named != operations.end () ? named->second : std::to_string (op)) + " "
-			+ (has_path ? std::string (payload.c_str ())
+			+ (has_path ? path
 			   : "handle " + std::to_string (handle) + ", " + std::to_string (op == 2 ? (size_t) count : payload.size ()) + " bytes") + "\n";
 		std::string data;
 		int answer = 0;
 		if (refuse)
 		  {
 		    answer = -EACCES;
+		  }
+		else if (op == 1 && path.size () > 4 && path.compare (path.size () - 4, 4, "_lob") == 0)
+		  {
+		    answer = -ENOENT;	// no LOB sidecar (CBRD-26929) beside the load file: the load goes on without one
 		  }
 		else if (op == 1)
 		  {

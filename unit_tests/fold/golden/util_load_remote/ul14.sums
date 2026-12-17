@@ -1,6 +1,7 @@
 DB_indexes: 4be7b00f06ee sorted 8636ddf915c9 bytes 99 mode 644
+DB_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
 DB_objects: sorted d0a22893be29 bytes 77565 mode 644
-DB_schema_class: 0df077434c42 sorted d029a2ae8ff1 bytes 1486 mode 644
+DB_schema_class: 8c52b5cb2291 sorted f7fddcbc86eb bytes 1485 mode 644
 DB_schema_fk: 7a5bb942de43 sorted e3d435253e15 bytes 145 mode 644
 DB_schema_grant: f07c7ed6f0df sorted 4bc8c1ca47aa bytes 52 mode 644
 DB_schema_info: b37cbd3e35d7 sorted 905a7c9c5ea8 bytes 325 mode 644

@@ -27,7 +27,6 @@ using namespace fold_test;
 namespace
 {
   const int ER_DB_NO_MODIFICATIONS = -581;
-  const int ER_NET_SERVER_DATA_RECEIVE = -185;	// what a client gets for a refused storage request
 
   root &R ()
   {
@@ -53,7 +52,7 @@ namespace
   int lob_files ()
   {
     int count = 0;
-    const auto lob = R ().dir / "databases" / R ().db / "lob";
+    const auto lob = R ().dir / "databases" / R ().db / "lobfile";
     if (fs::exists (lob))
       {
 	for (const auto &entry : fs::recursive_directory_iterator (lob))
@@ -239,39 +238,40 @@ class FoldLobGateReadOnlyServer : public ::testing::Test
       ASSERT_NO_FATAL_FAILURE (R ().start_broker (brokers (R ())));
     }
 
-    // On a read_only=yes server the storage requests themselves are refused, and the connection goes on.
-    void refused_and_goes_on (int broker)
+    // On a read_only=yes server a LOB is read (an internal BLOB/CLOB, CBRD-26929, is read as any value), a new one
+    // is refused where the statement takes it (cci_bind_param uploads it), and the connection goes on.
+    void reads_and_refuses_writes (int broker)
     {
       const int files = lob_files ();
       driver d;
       ASSERT_NO_FATAL_FAILURE (open (d, broker));
       EXPECT_EQ (d.sql ("SELECT COUNT(*) FROM lobt_s").value (), "3");
       auto step = lob_read (d, "lobt_s", 1);
-      EXPECT_EQ (step.at, "read");
-      EXPECT_EQ (step.code, ER_NET_SERVER_DATA_RECEIVE);
+      EXPECT_EQ (step.at, "") << step.code;
+      EXPECT_EQ (step.sum, SUM_3000);
       EXPECT_EQ (d.sql ("SELECT COUNT(*) FROM lobt_s").value (), "3");
       d.rollback ();
       step = lob_write (d, "lobt_s", 7, 500);
-      EXPECT_EQ (step.at, "new");
-      EXPECT_EQ (step.code, ER_NET_SERVER_DATA_RECEIVE);
+      EXPECT_EQ (step.at, "insert");
+      EXPECT_EQ (step.code, CCI_ER_DBMS);
       EXPECT_EQ (d.sql ("SELECT COUNT(*) FROM lobt_s").value (), "3");
       d.rollback ();
       EXPECT_EQ (lob_files (), files);
     }
 };
 
-TEST_F (FoldLobGateReadOnlyServer, ReadWriteBrokerStorageRequestsAreRefused)
+TEST_F (FoldLobGateReadOnlyServer, ReadWriteBrokerReadsAndRefusesWrites)
 {
-  refused_and_goes_on (RW);
+  reads_and_refuses_writes (RW);
   driver d;
   ASSERT_NO_FATAL_FAILURE (open (d, RW));
   EXPECT_EQ (d.sql ("SELECT BLOB_TO_BIT(b) FROM lobt_s WHERE id = 2").value (), "03");
   EXPECT_EQ (d.sql ("INSERT INTO lobt_s VALUES (8, BIT_TO_BLOB(X'08'))").code, ER_DB_NO_MODIFICATIONS);
 }
 
-TEST_F (FoldLobGateReadOnlyServer, ReadOnlyBrokerStorageRequestsAreRefused)
+TEST_F (FoldLobGateReadOnlyServer, ReadOnlyBrokerReadsAndRefusesWrites)
 {
-  refused_and_goes_on (RO);
+  reads_and_refuses_writes (RO);
 }
 
 int

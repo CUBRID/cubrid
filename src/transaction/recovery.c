@@ -969,7 +969,13 @@ struct rvfun RV_fun[] = {
    NULL,
    log_rv_redo_record_modify,
    NULL,
-   log_rv_dump_hexa}
+   log_rv_dump_hexa},
+  {RVREPL_INTERNAL_LOB_INSERT,
+   "RVREPL_INTERNAL_LOB_INSERT",
+   NULL,
+   NULL,
+   NULL,
+   repl_data_insert_log_dump}
 };
 
 /*

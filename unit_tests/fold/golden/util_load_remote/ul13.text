@@ -1,6 +1,8 @@
 pfx_indexes: CREATE INDEX [i1] ON [dba].[t1] ([b]);
 pfx_indexes: CREATE INDEX [ui2] ON [dba].[ut2] ([b] DESC);
 pfx_indexes: COMMIT WORK;
+pfx_lob: CUBRID_LOB_UNLOAD 2
+pfx_lob: utf-8	utf8_bin
 pfx_schema: call [add_user]('U1', '') on class [db_root];
 pfx_schema: CREATE SERIAL [dba].[us1]
 pfx_schema: 	 START WITH 100
@@ -55,7 +57,7 @@ pfx_schema:        CONSTRAINT [pk_ut1_a] PRIMARY KEY([a]);
 pfx_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE
 pfx_schema:        [a] integer,
 pfx_schema:        [b] character varying(10) COLLATE utf8_bin;
-pfx_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 20;
+pfx_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 3;
 pfx_schema: SELECT [dba.ut1_ai_a].NEXT_VALUE;
 pfx_schema: CREATE VCLASS [dba].[v1];
 pfx_schema: CREATE VCLASS [dba].[uv1];

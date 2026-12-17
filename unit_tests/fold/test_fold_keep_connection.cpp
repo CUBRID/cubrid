@@ -46,7 +46,7 @@ namespace
 
   std::string jdbc_header ()
   {
-    return std::string ("CUBRK") + std::string ("\x03\x4c\x00\x00\x00", 5);
+    return std::string ("CUBRK") + std::string ("\x03\x4d\x00\x00\x00", 5);
   }
 
   struct attempt

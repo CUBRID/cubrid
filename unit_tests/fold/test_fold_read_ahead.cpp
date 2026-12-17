@@ -52,11 +52,11 @@ namespace
 	   + r.broker_section ("RAHEADSHORT", SHORT, "KEEP_CONNECTION=AUTO\nSESSION_TIMEOUT=2\n");
   }
 
-  // a driver's connection of protocol version 12 on a broker, logged in
+  // a driver's connection of protocol version 13 on a broker, logged in
   wire::connection connect (int broker = AUTO)
   {
     wire::connection c = wire::connection::to_port (R ().broker_port + broker, 15);
-    c.send (std::string ("CUBRK") + std::string ("\x03\x4c\x00\x00\x00", 5));
+    c.send (std::string ("CUBRK") + std::string ("\x03\x4d\x00\x00\x00", 5));
     if (wire::get_be32 (c.read (4), 0) != 0)
       {
 	throw std::runtime_error ("broker ack is not 0");

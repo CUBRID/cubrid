@@ -38,10 +38,10 @@ namespace
 	   + r.broker_section ("HANDOFF2", 1, "MIN_NUM_APPL_SERVER=1\nMAX_NUM_APPL_SERVER=1\n");
   }
 
-  // The header of a JDBC driver of protocol version 12, without the session cancel flag.
+  // The header of a JDBC driver of protocol version 13, without the session cancel flag.
   std::string jdbc_header ()
   {
-    return std::string ("CUBRK") + std::string ("\x03\x4c\x00\x00\x00", 5);
+    return std::string ("CUBRK") + std::string ("\x03\x4d\x00\x00\x00", 5);
   }
 
   struct raw_session
@@ -128,14 +128,20 @@ TEST (FoldHandoff, BrokerAnswersHealthCheck)
     }
 }
 
+// The cancel of a protocol 13 driver carries its session id (the key's bytes 8..11): another token is refused, and so
+// is the token alone, which broker.c refuses for a session whose driver always sends the id.
 TEST (FoldHandoff, CancelNeedsTheSessionsToken)
 {
   try
     {
       auto s = raw_connect ();
-      EXPECT_EQ (cancel_by_token (wire::get_be32 (s.reply, 0), s.socket.local_port ()), 0);
       const std::uint32_t token = wire::get_be32 (s.reply, 0);
-      EXPECT_NE (cancel_by_token (token == 0x7FFFFFF0 ? 0x7FFFFFF1 : 0x7FFFFFF0, s.socket.local_port ()), 0);
+      const std::uint32_t session_id = wire::get_be32 (s.reply, 16 + 8);
+      const int port = s.socket.local_port ();
+      EXPECT_EQ (wire::broker_cancel (R ().broker_port, token, port, session_id), 0);
+      EXPECT_NE (wire::broker_cancel (R ().broker_port, token == 0x7FFFFFF0 ? 0x7FFFFFF1 : 0x7FFFFFF0, port,
+				      session_id), 0);
+      EXPECT_NE (cancel_by_token (token, port), 0);
     }
   catch (const std::exception &e)
     {

@@ -802,6 +802,12 @@ namespace
 	  {
 	    std::cerr << "    S asks " << m_asked << std::endl;
 	  }
+	if (name.size () > 4 && name.compare (name.size () - 4, 4, "_lob") == 0)
+	  {
+	    // the LOB sidecar (CBRD-26929): an unload opens it before its writer starts and closes it after the join, a
+	    // load opens the one beside its object file; the recorded runs are older than it
+	    return true;
+	  }
 	if (m_all)
 	  {
 	    return false;

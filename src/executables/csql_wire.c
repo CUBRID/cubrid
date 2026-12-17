@@ -403,7 +403,9 @@ wire_file_op (int op, int handle, int arg1, int arg2, off_t offset, const char *
 	}
       for (done = 0; done < body_size; done += (int) n)
 	{
-	  n = write (fd, body + done, (size_t) (body_size - done));
+	  /* arg1 1: at the offset (a utility that seeks in the file it writes) */
+	  n = arg1 != 0 ? pwrite (fd, body + done, (size_t) (body_size - done), offset + done)
+	    : write (fd, body + done, (size_t) (body_size - done));
 	  if (n < 0 && errno == EINTR)
 	    {
 	      n = 0;

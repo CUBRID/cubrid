@@ -1041,7 +1041,7 @@ foreach(cdc_test IN LISTS cdc_tests)
 endforeach()
 
 # CBRD-27430-I8 (docs/tla/CBRD-27430-I8 in the tooling repository), MemoryImpl: a session's memory limits (soft:
-# the reclaim, hard: -1439), the retirement that drops its client context, a claim of the kept session, the session
+# the reclaim, hard: -1443), the retirement that drops its client context, a claim of the kept session, the session
 # control daemon and the server memory limit. The server is booted in-process (SERVER_MODE) on a database of the
 # test's own; each session is served by session threads that serve the requests the test writes with
 # cas_process_request ().

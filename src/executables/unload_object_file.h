@@ -133,6 +133,8 @@ extern int binary_reserve_row_size (TEXT_OUTPUT * tout, TEXT_BUFFER_BLK ** rec_b
 extern int64_t binary_max_record_size (void);
 extern int binary_fill_row_size (TEXT_OUTPUT * tout, TEXT_BUFFER_BLK * rec_blk, char *rec_size_ptr, int64_t * row_size);
 extern int text_print_request_flush (TEXT_OUTPUT * tout, bool force);
+extern int internal_lob_unload_sidecar_open (const char *output_dirname, const char *output_prefix);
+extern void internal_lob_unload_sidecar_close (void);
 
 /* as unloaddb.h: in the server what an unload keeps of this file is its run's structure */
 #if defined (SERVER_MODE)
@@ -153,6 +155,8 @@ struct unld_file_vars
   UNLD_THR_PARAM *g_thr_param = NULL;
   int g_sampling_records = -1;
   S_WAITING_INFO wi_write_file;
+  FILE *internal_lob_unload_fp = NULL;	/* the run's LOB sidecar, written by its threads under the lock */
+  pthread_mutex_t internal_lob_unload_lock = PTHREAD_MUTEX_INITIALIZER;
 };
 // *INDENT-ON*
 extern UNLD_RUN_TLS unld_file_vars *unld_File;
@@ -164,6 +168,8 @@ extern UNLD_RUN_TLS unld_file_vars *unld_File;
 #define g_thr_param (unld_File->g_thr_param)
 #define g_sampling_records (unld_File->g_sampling_records)
 #define wi_write_file (unld_File->wi_write_file)
+#define internal_lob_unload_fp (unld_File->internal_lob_unload_fp)
+#define internal_lob_unload_lock (unld_File->internal_lob_unload_lock)
 #elif !defined (UNLD_VAR)
 #define UNLD_VAR(decl) decl
 #endif

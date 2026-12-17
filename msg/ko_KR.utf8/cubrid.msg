@@ -1574,24 +1574,25 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 1432 HA 복제 제약 위반: 상위 클래스 '%1$s'의 스키마 변경(삭제 포함)으로 복제 대상 하위 클래스 '%2$s'에 유효한 복제 제약조건이 남지 않습니다.
 
 1433 트랜잭션을 prepare 할 수 없습니다. 이미 %1$d개의 트랜잭션이 prepare 되어 결정을 기다리고 있습니다. max_prepared_transactions 파라미터 값을 늘리십시오.
-
 1434 CDC 또는 flashback 이 %4$lld|%5$d 에 기록된 변경의 out-of-row 값(head OOS OID %1$d|%2$d|%3$d)을 로그에서도 OOS 파일에서도 읽을 수 없습니다.
-
 1435 데이터베이스 %1$s를 복사하지 않았습니다. stand-alone vacuum이 로그 전체를 처리하기 전에 멈췄고, 새 로그로 시작하는 복사본은 남은 작업을 잃게 됩니다. 에러 로그에서 vacuum 에러를 확인한 뒤 copydb를 다시 실행하십시오.
-
 1436 클래스 %4$s 의 오브젝트 %1$d|%2$d|%3$d 가 손상된 out-of-row storage(OOS) 값을 참조합니다: %5$s.
 
 1437 클래스 %7$s 의 OOS 파일 %5$d|%6$d 에 있는 head OOS OID %1$d|%2$d|%3$d 의 out-of-row storage(OOS) value chain(값 길이 %4$d)을 참조하는 레코드가 없습니다.
 
 1438 어떤 레코드도 참조하지 않는 out-of-row storage(OOS) value chain 의 검사를 건너뛰었습니다: %1$s.
+1439 언로드 파일의 LOB charset(%1$s) 이 이 데이터베이스(%2$s) 와 다릅니다; 적재를 중단합니다.
+1440 LOB 로케이터에 대한 현재 사용자 또는 세션의 접근 권한이 없습니다.
+1441 LOB 사이드카 파일이 없거나, 적재 파일의 참조가 사이드카에 없습니다.
+1442 이 로케이터가 가리키는 LOB 값이 더 이상 없습니다. 행을 다시 조회하십시오.
 
-1439 세션 메모리 %1$dM 이 APPL_SERVER_MAX_SIZE_HARD_LIMIT %2$dM 을 넘어 문장을 멈추고 트랜잭션을 롤백했습니다.
+1443 세션 메모리 %1$dM 이 APPL_SERVER_MAX_SIZE_HARD_LIMIT %2$dM 을 넘어 문장을 멈추고 트랜잭션을 롤백했습니다.
 
-1440 서버 메모리 사용량 %1$dM 이 max_server_memory_size %2$dM 에 닿아 DBA 의 접속과 문장만 받습니다.
+1444 서버 메모리 사용량 %1$dM 이 max_server_memory_size %2$dM 에 닿아 DBA 의 접속과 문장만 받습니다.
 
-1441 이 문장(해시 %1$s)은 서버를 %2$d번 종료시켜 거부됩니다. 다시 허용하려면 '%3$s'에서 그 줄을 지우고 서버를 재시작하십시오.
+1445 이 문장(해시 %1$s)은 서버를 %2$d번 종료시켜 거부됩니다. 다시 허용하려면 '%3$s'에서 그 줄을 지우고 서버를 재시작하십시오.
 
-1442 마지막 에러
+1446 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -1738,7 +1739,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 116 잘못된 형식의 chr 함수입니다.\n  CHR ( number [using charset] )\n
 117 잘못된 형식의 charset 함수입니다.\n  CHARSET ( expression )\n
 118 잘못된 형식의 collation 함수입니다.\n  COLLATION ( expression )\n
-119 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
+119 잘못된 형식의 cfile_to_char 함수입니다.\n  CFILE_TO_CHAR ( expression [using charset] )\n
 120 잘못된 형식의 index_prefix 함수입니다.\n  INDEX_PREFIX ( expression, expression, expression )\n
 121 잘못 사용된 UNION과 ORDER BY 형식입니다.
 122 ON 절이 요구됩니다. 외부 조인은 조인 조건식을 필요로 합니다.
@@ -1760,6 +1761,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 139 저장 프로시저/함수의 인수 타입과 결과 타입에는 정밀도를 지정할 수 없습니다.
 140 FILL_FACTOR 인자 값은 %1$d에서 %2$d까지 허용됩니다.
 141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
+142 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다
@@ -2118,6 +2120,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 350 sensitivity label에 %1$s이(가) 두 번 이상 지정되었습니다.
 351 sensitivity label에는 GRADE를 지정해야 합니다.
 352 sensitivity label에 "%2$s"의 컬럼 "%1$s"이(가) 두 번 이상 지정되었습니다.
+353 CLOB 리터럴은 1GiB를 넘을 수 없습니다. 1GiB를 넘는 값은 CLOB_FROM_FILE 또는 CFILE_TO_CLOB으로 넣을 수 있습니다(최대 4GiB).
+354 BLOB 리터럴은 128MiB를 넘을 수 없습니다. 128MiB를 넘는 값은 BLOB_FROM_FILE 또는 BFILE_TO_BLOB으로 넣을 수 있습니다(최대 4GiB).
 
 
 

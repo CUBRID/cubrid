@@ -1063,7 +1063,8 @@ static const load_args *loaddb_thin_args = NULL;
 
 /*
  * loaddb_thin_file - what a path the server of another host names is to this command line: the tool reads for
- *                    the server only the files its own arguments name, and writes none
+ *                    the server only the files its own arguments name (and the LOB sidecar of the object
+ *                    file), and writes none
  */
 static CSQL_WIRE_FILE_CLASS
 loaddb_thin_file (const char *path)
@@ -1085,6 +1086,17 @@ loaddb_thin_file (const char *path)
       /* the server opens the name without its start line */
       (void) ldr_get_start_line_no (file_name);
       if (!file_name.empty () && (file_name == path || *names[i] == path))
+	{
+	  return CSQL_WIRE_FILE_INPUT;
+	}
+    }
+  /* the Internal LOB sidecar beside the object file, which the server reads with it */
+  if (!args.object_file.empty ())
+    {
+      std::string object_file = args.object_file;
+
+      (void) ldr_get_start_line_no (object_file);
+      if (cubload::internal_lob_sidecar_path (object_file) == path)
 	{
 	  return CSQL_WIRE_FILE_INPUT;
 	}
@@ -2170,7 +2182,7 @@ load_object_file (load_args * args, int *exit_status)
   /* *INDENT-ON* */
 
   // here we are sure that object_file exists since it was validated by loaddb_internal function
-  return split (args->periodic_commit, args->object_file, c_handler, b_handler);
+  return split (args->periodic_commit, args->object_file, c_handler, b_handler, args->syntax_check);
 }
 
 static T_SCHEMA_FILE_LIST_INFO **

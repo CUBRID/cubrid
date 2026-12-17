@@ -67,7 +67,7 @@ namespace
     std::string header (10, '\0');
     memcpy (&header[0], "CUBRK", 5);
     header[5] = 3;
-    header[6] = (char) (0x40 | 12);
+    header[6] = (char) (0x40 | 13);
     header[7] = (char) (0x80 | 0x40);
     header[8] = 2;	// trust the OS user
     const std::string body = wire::le32 (7) + header + field (db, 32) + field ("DBA", 32) + field ("", 32)

@@ -68,6 +68,8 @@
 #include "histogram_sampler_sr.hpp"
 #include "chartype.h"
 #include "heap_file.h"
+#include "internal_lob_file.hpp"
+#include "internal_lob_stream_kind.h"	/* STREAM_KIND_INTERNAL_LOB_DML */
 #include "pl_sr.h"
 #include "replication.h"
 #include "server_support.h"
@@ -453,6 +455,163 @@ xqst_log_stats_progress (THREAD_ENTRY *thread_p, const OID *classoid, int phase,
     }
 
   er_stack_pop ();
+}
+
+/*
+ * net_exec_log_start () - Start what an execution logs about itself: the slow query trace and many ioreads take
+ *			   their base stats and start time here
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
+ */
+int
+net_exec_log_start (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log)
+{
+  exec_log->trace_level = prm_get_integer_value (PRM_ID_SQL_TRACE_EXECUTION_PLAN);
+  exec_log->trace_slow_msec = prm_get_integer_value (PRM_ID_SQL_TRACE_SLOW_MSECS);
+  exec_log->trace_ioreads = prm_get_integer_value (PRM_ID_SQL_TRACE_IOREADS);
+  exec_log->base_stats = NULL;
+
+  if (exec_log->trace_slow_msec >= 0 || exec_log->trace_ioreads > 0)
+    {
+      perfmon_start_watch (thread_p);
+
+      exec_log->base_stats = perfmon_allocate_values ();
+      if (exec_log->base_stats == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      if (exec_log->trace_level != TRACE_LOG_LEVEL_OFF)
+	{
+	  xperfmon_server_copy_stats (thread_p, exec_log->base_stats, false);
+	}
+      else
+	{
+	  xperfmon_server_copy_stats_for_trace (thread_p, exec_log->base_stats);
+	}
+
+      tsc_getticks (&exec_log->start_tick);
+
+      if (exec_log->trace_slow_msec >= 0)
+	{
+	  thread_p->event_stats.trace_slow_query = true;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * net_exec_log_error () - Report a failed execution with its SQL id and user text (ER_QUERY_EXECUTION_ERROR)
+ */
+void
+net_exec_log_error (THREAD_ENTRY *thread_p, const EXECUTION_INFO *info, int error_code)
+{
+  char *sql_id = NULL;
+
+  if (info->sql_hash_text != NULL)
+    {
+      if (qmgr_get_sql_id (thread_p, &sql_id, info->sql_hash_text, strlen (info->sql_hash_text)) != NO_ERROR)
+	{
+	  sql_id = NULL;
+	}
+    }
+
+  if (error_code != ER_QPROC_XASLNODE_RECOMPILE_REQUESTED)
+    {
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_EXECUTION_ERROR, 3, error_code,
+	      sql_id ? sql_id : "(UNKNOWN SQL_ID)", info->sql_user_text ? info->sql_user_text : "(UNKNOWN USER_TEXT)");
+    }
+
+  if (sql_id != NULL)
+    {
+      free_and_init (sql_id);
+    }
+}
+
+/*
+ * net_exec_log_end () - Write the slow query trace, many ioreads and volume extension logs of the execution
+ *			 net_exec_log_start () started
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
+ *   queryinfo_string(out): the slow query text for the client, if one was logged; the caller frees it
+ */
+int
+net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO *info, char **queryinfo_string,
+		  int *queryinfo_string_length)
+{
+  TSC_TICKS end_tick;
+  TSCTIMEVAL tv_diff;
+  int response_time;
+  UINT64 *current_stats;
+  UINT64 *diff_stats;
+
+  if (exec_log->trace_slow_msec >= 0 || exec_log->trace_ioreads > 0)
+    {
+      tsc_getticks (&end_tick);
+      tsc_elapsed_time_usec (&tv_diff, end_tick, exec_log->start_tick);
+      response_time = (tv_diff.tv_sec * 1000) + (tv_diff.tv_usec / 1000);
+
+      current_stats = perfmon_allocate_values ();
+      if (current_stats == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      diff_stats = perfmon_allocate_values ();
+      if (diff_stats == NULL)
+	{
+	  free_and_init (current_stats);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+
+      if (exec_log->trace_level != TRACE_LOG_LEVEL_OFF)
+	{
+	  bool need_pgbuf_stat = (exec_log->trace_level == TRACE_LOG_LEVEL_DETAIL
+				  && response_time >= exec_log->trace_slow_msec);
+
+	  xperfmon_server_copy_stats (thread_p, current_stats, need_pgbuf_stat);
+	  perfmon_calc_diff_stats (diff_stats, current_stats, exec_log->base_stats, need_pgbuf_stat);
+	}
+      else
+	{
+	  xperfmon_server_copy_stats_for_trace (thread_p, current_stats);
+	  perfmon_calc_diff_stats_for_trace (diff_stats, current_stats, exec_log->base_stats);
+	}
+
+      if (response_time >= exec_log->trace_slow_msec)
+	{
+	  *queryinfo_string = (char *) malloc (QUERY_INFO_BUF_SIZE);
+	  *queryinfo_string_length =
+		  trace_log_slow_query (thread_p, info, response_time, diff_stats, *queryinfo_string,
+					exec_log->trace_level);
+	}
+
+      if (exec_log->trace_ioreads > 0
+	  && diff_stats[pstat_Metadata[PSTAT_PB_NUM_IOREADS].start_offset] >= (UINT64) exec_log->trace_ioreads)
+	{
+	  event_log_many_ioreads (thread_p, info, response_time, diff_stats);
+	}
+
+      perfmon_stop_watch (thread_p);
+      free_and_init (current_stats);
+      free_and_init (diff_stats);
+    }
+
+  if (thread_p->event_stats.extend_pages > 0)
+    {
+      event_log_extend_pages (thread_p, info);
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * net_exec_log_free () - Free what net_exec_log_start () allocated
+ */
+void
+net_exec_log_free (NET_EXEC_LOG *exec_log)
+{
+  if (exec_log->base_stats != NULL)
+    {
+      free_and_init (exec_log->base_stats);
+    }
 }
 
 /*
@@ -2576,5 +2735,42 @@ xstream_release (THREAD_ENTRY *thread_p, INT64 handle)
       handles->release (thread_p, handle, LOG_FIND_THREAD_TRAN_INDEX (thread_p));
     }
 
+  return error_code;
+}
+
+/*
+ * xinternal_lob_dml_end () - xstream_end () for STREAM_KIND_INTERNAL_LOB_DML, whose END runs the statement
+ *   count(out): the statement's row count
+ */
+int
+xinternal_lob_dml_end (THREAD_ENTRY *thread_p, const char *data, int data_len, INT64 *count)
+{
+  int error_code = NO_ERROR;
+  int kind = -1;
+  session_state *held = NULL;
+  stream_session *session = stream_use_session (thread_p, &kind, &held, &error_code);
+
+  *count = 0;
+
+  if (session != NULL && kind != STREAM_KIND_INTERNAL_LOB_DML)
+    {
+      /* any other kind ends with xstream_end (); its session stays open */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1, "not a LOB DML stream session");
+      error_code = ER_STREAM_INVALID_USE;
+    }
+  else if (session != NULL)
+    {
+      if (data_len > 0)
+	{
+	  error_code = stream_receive (thread_p, held, session, data, data_len);
+	}
+      if (error_code == NO_ERROR)
+	{
+	  error_code = stream_finish (thread_p, held, session, count);
+	}
+    }
+
+  /* before returning: the next request or error rollback must find the slot free */
+  session_unuse_stream_session (thread_p, held);
   return error_code;
 }

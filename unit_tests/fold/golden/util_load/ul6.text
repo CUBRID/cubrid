@@ -1,3 +1,5 @@
+DB_lob: CUBRID_LOB_UNLOAD 2
+DB_lob: utf-8	utf8_bin
 DB_schema: CREATE CLASS [dba].[ut3] REUSE_OID, COLLATE utf8_bin;
 DB_schema: CREATE CLASS [dba].[ut1] REUSE_OID, COLLATE utf8_bin;
 DB_schema: ALTER CLASS [dba].[ut3] ADD ATTRIBUTE
@@ -20,7 +22,7 @@ DB_schema:        [k] character(5) COLLATE utf8_bin,
 DB_schema:        [l] bigint;
 DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
 DB_schema:        CONSTRAINT [pk_ut1_a] PRIMARY KEY([a]);
-DB_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 20;
+DB_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 3;
 DB_schema: SELECT [dba.ut1_ai_a].NEXT_VALUE;
 DB_schema: COMMIT WORK;
 DB_unloaddb.log: -------------------------------+--------------------------------

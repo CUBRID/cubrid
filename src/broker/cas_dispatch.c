@@ -110,9 +110,9 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_check_cas,			/* CAS_FC_CHECK_CAS */
   fn_make_out_rs,		/* CAS_FC_MAKE_OUT_RS */
   fn_get_generated_keys,	/* CAS_FC_GET_GENERATED_KEYS */
-  fn_lob_new,			/* CAS_FC_LOB_NEW */
-  fn_lob_write,			/* CAS_FC_LOB_WRITE */
-  fn_lob_read,			/* CAS_FC_LOB_READ */
+  fn_lobfile_new,		/* CAS_FC_LOBFILE_NEW */
+  fn_lobfile_write,		/* CAS_FC_LOBFILE_WRITE */
+  fn_lobfile_read,		/* CAS_FC_LOBFILE_READ */
   fn_end_session,		/* CAS_FC_END_SESSION */
   fn_get_row_count,		/* CAS_FC_GET_ROW_COUNT */
   fn_get_last_insert_id,	/* CAS_FC_GET_LAST_INSERT_ID */
@@ -127,6 +127,8 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_stream_read_open,		/* CAS_FC_STREAM_READ_OPEN */
   fn_stream_read,		/* CAS_FC_STREAM_READ */
   fn_stream_release,		/* CAS_FC_STREAM_RELEASE */
+  fn_stream_upload_release,	/* CAS_FC_STREAM_UPLOAD_RELEASE */
+  fn_stream_upload_hold,	/* CAS_FC_STREAM_UPLOAD_HOLD */
   fn_csql_request		/* CAS_FC_CSQL_REQUEST */
 };
 
@@ -165,9 +167,9 @@ static const char *server_func_name[] = {
   "check_cas",
   "fn_make_out_rs",
   "fn_get_generated_keys",
-  "fn_lob_new",
-  "fn_lob_write",
-  "fn_lob_read",
+  "fn_lobfile_new",
+  "fn_lobfile_write",
+  "fn_lobfile_read",
   "fn_end_session",
   "fn_get_row_count",
   "fn_get_last_insert_id",
@@ -182,6 +184,8 @@ static const char *server_func_name[] = {
   "fn_stream_read_open",
   "fn_stream_read",
   "fn_stream_release",
+  "fn_stream_upload_release",
+  "fn_stream_upload_hold",
   "fn_csql_request"
 };
 
