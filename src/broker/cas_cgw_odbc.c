@@ -2562,15 +2562,23 @@ ODBC_ERROR:
   return ER_FAILED;
 }
 
+/*
+ * cgw_make_bind_value () - bind the values of an execute request to the statement of a handle
+ *   return: NO_ERROR or an error code
+ *   hdbc(in): connected ODBC handle
+ *   srv_handle(in/out): the handle keeps the values until the next execute or until it is freed
+ *   num_bind(in): number of parameter markers
+ *   argc(in), argv(in): type and value of each parameter
+ *
+ * Note: SQLBindParameter () takes the address of a value and SQLExecute () reads it. A fetch that goes back to the
+ *   first row executes the statement again (cgw_fetch_result), so the values must outlive the execute request.
+ */
 int
-cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int argc, void **argv,
-		     ODBC_BIND_INFO ** ret_val)
+cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int argc, void **argv)
 {
   int i, type_idx, val_idx;
   int err_code;
   ODBC_BIND_INFO *bind_value_list = NULL;
-
-  *ret_val = NULL;
 
   if (srv_handle == NULL)
     {
@@ -2584,6 +2592,8 @@ cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int 
       return ER_CGW_NUM_BIND;
     }
 
+  cgw_free_bind_value (srv_handle);
+
   bind_value_list = (ODBC_BIND_INFO *) MALLOC (sizeof (ODBC_BIND_INFO) * num_bind);
   if (bind_value_list == NULL)
     {
@@ -2592,6 +2602,7 @@ cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int 
     }
 
   memset (bind_value_list, 0, sizeof (ODBC_BIND_INFO) * num_bind);
+  srv_handle->cgw_bind_list = bind_value_list;
 
   for (i = 0; i < num_bind; i++)
     {
@@ -2600,21 +2611,33 @@ cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int 
       err_code = cgw_set_bindparam (hdbc, srv_handle, i + 1, argv[type_idx], argv[val_idx], &(bind_value_list[i]));
       if (err_code < 0)
 	{
-	  for (int j = 0; j < i; j++)
-	    {
-	      if (bind_value_list[j].wchar_val)
-		{
-		  FREE_MEM (bind_value_list[j].wchar_val);
-		}
-	    }
-	  FREE_MEM (bind_value_list);
+	  cgw_free_bind_value (srv_handle);
 	  return err_code;
 	}
     }
 
-  *ret_val = bind_value_list;
-
   return NO_ERROR;
+}
+
+/*
+ * cgw_free_bind_value () - free the values cgw_make_bind_value () left in a handle
+ *   srv_handle(in/out): handle whose statement is executed with new values, or freed, next
+ */
+void
+cgw_free_bind_value (T_SRV_HANDLE * srv_handle)
+{
+  ODBC_BIND_INFO *bind_value_list = (ODBC_BIND_INFO *) srv_handle->cgw_bind_list;
+
+  if (bind_value_list == NULL)
+    {
+      return;
+    }
+
+  for (int i = 0; i < srv_handle->num_markers; i++)
+    {
+      FREE_MEM (bind_value_list[i].wchar_val);
+    }
+  FREE_MEM (srv_handle->cgw_bind_list);
 }
 
 int

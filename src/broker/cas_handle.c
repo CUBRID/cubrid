@@ -122,6 +122,7 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
   if (is_cgw_mode)
     {
       srv_handle->cgw_hstmt = NULL;
+      srv_handle->cgw_bind_list = NULL;
       srv_handle->cgw_col_binding = NULL;
       srv_handle->cgw_col_binding_buff = NULL;
       srv_handle->total_tuple_count = 0;
