@@ -263,7 +263,7 @@ extern "C"
 		 const char *stderr_file, int *exit_status);
   int cm_util_log_write_result (int error);
   int cm_util_log_write_errid (int message_id, ...);
-  int cm_util_log_write_errstr (const char *format, ...);
+  int cm_util_log_write_errstr (const char *format, ...) __attribute__ ((format (printf, 1, 2)));
   int cm_util_log_write_command (int argc, char *argv[]);
 
   int make_temp_filename (char *tempfile, const char *prefix, int size);

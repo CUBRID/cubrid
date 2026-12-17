@@ -39,8 +39,9 @@
  * whose storage format differs, and offers no upgrade path. Volumes formatted before the stamp hold 0.
  * Bump it when an unreleased change makes existing databases unreadable.
  * 1: out-of-row overflow storage (CBRD-26357).
- * 2: the bestspace map in the heap header and map pages (CBRD-27761). */
-#define DISK_STORAGE_FORMAT_REVISION 2
+ * 2: the bestspace map in the heap header and map pages (CBRD-27761).
+ * 3: the LOB chunk format of out-of-row overflow storage: 64-bit total length, stub kind bits (CBRD-26780). */
+#define DISK_STORAGE_FORMAT_REVISION 3
 
 /*
  * Disk sectors
