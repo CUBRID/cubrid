@@ -654,6 +654,8 @@ namespace cubconn
         "qr_conn_has_rules", "fn_execute_internal(int, int, void**, t_net_buf*, t_req_info*, int*)::remap_argv",
         "cubmem::mmon_stat_id_cache", "(anonymous namespace)::tde_Cipher_ctx_pool",
         "cas_default_lock_timeout", "cas_default_ansi_quotes", "cas_default_no_backslash_escapes",
+        /* the failures of a csql request's statements: csql_server_request_begin () sets it again for the next one */
+        "csql_Num_failures",
     };
 
     static tls_layout tls_Layout;

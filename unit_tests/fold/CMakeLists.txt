@@ -409,7 +409,7 @@ endforeach()
 # test_fold_stmt_fail.cpp.
 fold_binary(test_fold_stmt_fail CCI)
 foreach(test CsqlStatementSendsNothingAfterClearedError DriverStatementSendsNothingAfterClearedError
-    ThinToolHasNoStatementToFail LockTimeoutTheServerIgnoresFailsNothing)
+    ThinToolHasNoStatementToFail LockTimeoutTheServerIgnoresFailsNothing ContinueOnErrorCsqlEndsOnAFailedStatement)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_stmt_fail_${lower} test_fold_stmt_fail 60 "FoldStmtFail.${test}")
 endforeach()

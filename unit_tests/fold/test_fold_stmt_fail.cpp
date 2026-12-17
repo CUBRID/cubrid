@@ -135,6 +135,16 @@ TEST_F (FoldStmtFail, LockTimeoutTheServerIgnoresFailsNothing)
   EXPECT_NE (r.output.find ("0 row selected"), std::string::npos) << r.output;
 }
 
+// A thin csql that goes on after errors (-e) and ends on a failed statement leaves its failure count, which the next
+// request of a csql sets again: the session thread ends without complaint and the server takes the next session.
+TEST_F (FoldStmtFail, ContinueOnErrorCsqlEndsOnAFailedStatement)
+{
+  const auto r = R ().csql ({"-e"}, "select * from no_such_table;\n");
+  EXPECT_NE (r.output.find ("no_such_table"), std::string::npos) << r.output;
+  const auto after = R ().csql ({"-c", "select 1 from db_root"}, "");
+  EXPECT_EQ (after.status, 0) << after.output;
+}
+
 int
 main (int argc, char **argv)
 {
