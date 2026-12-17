@@ -213,7 +213,7 @@ TEST_F (OosReclaimTest, EnclosingAbortRestoresNoReclaimedChunkEvenAfterSlotReuse
 
   log_sysop_start (thread_p);
   oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], NULL, &outcome), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], &outcome), NO_ERROR);
   EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
 
   /* Another unit takes the freed slot and commits: a nested system operation stands for it here, because
@@ -243,7 +243,7 @@ TEST_F (OosReclaimTest, RerunAfterAReclaimInterruptedPartWayFinishesTheChain)
 
   oos_test_fail_reclaim_after_chunk_deletes (2);
   oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
-  EXPECT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], NULL, &outcome), ER_GENERIC_ERROR);
+  EXPECT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], &outcome), ER_GENERIC_ERROR);
   er_clear ();
   EXPECT_EQ (outcome, OOS_DELETE_OUTCOME_UNKNOWN);
 
@@ -253,7 +253,7 @@ TEST_F (OosReclaimTest, RerunAfterAReclaimInterruptedPartWayFinishesTheChain)
   EXPECT_FALSE (chunk_is_present (chunks[2]));
   EXPECT_FALSE (chunk_is_present (chunks[3]));
 
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], NULL, &outcome), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], &outcome), NO_ERROR);
   EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
   for (std::size_t i = 0; i < chunks.size (); i++)
     {
@@ -261,7 +261,7 @@ TEST_F (OosReclaimTest, RerunAfterAReclaimInterruptedPartWayFinishesTheChain)
     }
 
   /* A third run finds nothing left and skips. */
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], NULL, &outcome), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], &outcome), NO_ERROR);
   EXPECT_NE (outcome, OOS_DELETE_RECLAIMED);
 }
 
@@ -272,7 +272,7 @@ TEST_F (OosReclaimTest, RerunDoesNotFollowALinkIntoASlotALaterInsertReused)
 
   /* The first run deletes the tail and fails before the head. */
   oos_test_fail_reclaim_after_chunk_deletes (1);
-  EXPECT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], NULL, NULL), ER_GENERIC_ERROR);
+  EXPECT_EQ (oos_delete (thread_p, oos_vfid, chunks[0]), ER_GENERIC_ERROR);
   er_clear ();
   ASSERT_TRUE (chunk_is_present (chunks[0]));
   ASSERT_FALSE (chunk_is_present (chunks[1]));
@@ -289,7 +289,7 @@ TEST_F (OosReclaimTest, RerunDoesNotFollowALinkIntoASlotALaterInsertReused)
   ASSERT_FALSE (LSA_EQ (&occupant[0].identity_stamp, &chunks[1].identity_stamp));
 
   oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], NULL, &outcome), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], &outcome), NO_ERROR);
   EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
   EXPECT_FALSE (chunk_is_present (chunks[0]));
   EXPECT_TRUE (chunk_is_present (occupant[0])) << "the rerun followed a stale link and deleted another value";
@@ -310,19 +310,16 @@ TEST_F (OosReclaimTest, IntentOfAnAbortedUnitIsDiscardedAndOfACommittedUnitRecla
       EXPECT_TRUE (chunk_is_present (chunks[i])) << "an aborted unit reclaimed chunk " << i;
     }
 
-  std::vector<VPID> emptied;
+  const std::size_t emptied_before = oos_test_reclaim_emptied_count (oos_vfid);
   log_sysop_start (thread_p);
   ASSERT_EQ (oos_log_reclaim_intent (thread_p, oos_vfid, owner, 0, "unit test", {chunks[0]}), NO_ERROR);
-  {
-    oos_emptied_page_sink sink (emptied);
-    log_sysop_commit (thread_p);
-  }
+  log_sysop_commit (thread_p);
   for (std::size_t i = 0; i < chunks.size (); i++)
     {
       EXPECT_FALSE (chunk_is_present (chunks[i])) << "a committed intent left chunk " << i;
     }
-  /* Each chunk of a multi-page value fills its own page; the sink saw them emptied. */
-  EXPECT_FALSE (emptied.empty ());
+  /* Each chunk of a multi-page value fills its own page, so the reclaim emptied pages the next growth reuses. */
+  EXPECT_GT (oos_test_reclaim_emptied_count (oos_vfid), emptied_before);
 }
 
 TEST_F (OosReclaimTest, FailedReclaimOfACommittedIntentFailStopsInsteadOfReportingDone)
@@ -349,7 +346,7 @@ TEST_F (OosReclaimTest, FailedReclaimOfACommittedIntentFailStopsInsteadOfReporti
 
   /* The rerun recovery performs. */
   oos_test_set_reclaim_fail_stop_hook (NULL);
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], NULL, NULL), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0]), NO_ERROR);
   for (std::size_t i = 0; i < chunks.size (); i++)
     {
       EXPECT_FALSE (chunk_is_present (chunks[i])) << "chunk " << i;
@@ -382,7 +379,7 @@ TEST_F (OosReclaimTest, TimedOutWaitInTheReclaimOfACommittedIntentStillFailStops
 
   /* The rerun restart recovery performs finishes the linked prefix. */
   oos_test_set_reclaim_fail_stop_hook (NULL);
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], NULL, NULL), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0]), NO_ERROR);
   for (std::size_t i = 0; i < chunks.size (); i++)
     {
       EXPECT_FALSE (chunk_is_present (chunks[i])) << "chunk " << i;
@@ -457,7 +454,7 @@ TEST_F (OosReclaimTest, MalformedChainIsLeftAndReportedWhileTheOtherChainsAreRec
 
   /* Let TearDown remove the file without the corrupted chunk in it. */
   corrupt_chunk_index (bad[1].head_oid, 1);
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, bad[0], NULL, NULL), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, bad[0]), NO_ERROR);
 }
 
 TEST_F (OosReclaimTest, BatchIntentReclaimsSamePageSingleChunkAndMixedChains)
@@ -553,26 +550,25 @@ TEST_F (OosReclaimTest, ForgedSamePageChainsAreReclaimedTailFirstAndTheRerunFini
   forge_link (s[2][0].head_oid, 0, s[3][0].head_oid, s[3][0].identity_stamp);
   ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
 
-  std::vector<VPID> emptied;
+  const std::size_t emptied_before = oos_test_reclaim_emptied_count (oos_vfid);
   oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[0][0], &emptied, &outcome), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[0][0], &outcome), NO_ERROR);
   EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
   EXPECT_FALSE (chunk_is_present (s[0][0]));
   EXPECT_FALSE (chunk_is_present (s[1][0]));
   EXPECT_TRUE (chunk_is_present (s[2][0])) << "chain X's reclaim touched chain Y";
   EXPECT_TRUE (chunk_is_present (s[3][0]));
-  EXPECT_TRUE (emptied.empty ());
+  EXPECT_EQ (oos_test_reclaim_emptied_count (oos_vfid), emptied_before);
 
   oos_test_fail_reclaim_after_chunk_deletes (1);
-  EXPECT_EQ (oos_delete (thread_p, oos_vfid, s[2][0], NULL, NULL), ER_GENERIC_ERROR);
+  EXPECT_EQ (oos_delete (thread_p, oos_vfid, s[2][0]), ER_GENERIC_ERROR);
   er_clear ();
   EXPECT_TRUE (chunk_is_present (s[2][0]));
   EXPECT_FALSE (chunk_is_present (s[3][0]));
 
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[2][0], &emptied, &outcome), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[2][0], &outcome), NO_ERROR);
   EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
-  ASSERT_EQ (emptied.size (), 1u);
-  EXPECT_EQ (emptied[0].pageid, s[2][0].head_oid.pageid);
+  EXPECT_EQ (oos_test_reclaim_emptied_count (oos_vfid), emptied_before + 1);
 }
 
 TEST_F (OosReclaimTest, BatchStaleStampOnTheHeldPageDeletesNothingTheStampDoesNotName)
@@ -594,22 +590,26 @@ TEST_F (OosReclaimTest, BatchStaleStampOnTheHeldPageDeletesNothingTheStampDoesNo
   EXPECT_FALSE (chunk_is_present (s[0][0]));
   EXPECT_TRUE (chunk_is_present (s[1][0])) << "a stale stamp on the held page deleted another chunk";
   EXPECT_FALSE (chunk_is_present (s[2][0]));
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[1][0], NULL, NULL), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[1][0]), NO_ERROR);
 }
 
 /* An out-of-memory error-level push before a free-space hint update skips the hint: the failed reclaim keeps
  * its error, instead of std::bad_alloc escaping the scope_exit that flushes the owned header updates. */
 TEST_F (OosReclaimTest, HintErrorLevelPushOutOfMemoryKeepsTheReclaimErrorAndSkipsTheHint)
 {
+  /* Keep a live chunk on the tail page so #8493 empty-page skipping still calls oos_stats_record_delete. */
+  std::vector<oos_chain_ref> keeper;
+  insert_chain (oos_vfid, 1, keeper);
   std::vector<oos_chain_ref> chunks;
   insert_chain (oos_vfid, 2, chunks);
+  ASSERT_EQ (chunks[1].head_oid.pageid, keeper[0].head_oid.pageid);
 
   er_clear ();
   oos_test_fail_reclaim_after_chunk_deletes (1);
   /* The tail page's bestspace update, then the owned header best[] flush. */
   oos_test_fail_hint_error_level_pushes (2);
   oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
-  const int rc = oos_delete (thread_p, oos_vfid, chunks[0], NULL, &outcome);
+  const int rc = oos_delete (thread_p, oos_vfid, chunks[0], &outcome);
   const int stacked = er_errid ();
   EXPECT_EQ (oos_test_fail_hint_error_level_pushes (0), 0) << "a hint update did not try its error-level push";
 
@@ -619,15 +619,18 @@ TEST_F (OosReclaimTest, HintErrorLevelPushOutOfMemoryKeepsTheReclaimErrorAndSkip
   EXPECT_FALSE (chunk_is_present (chunks[1]));
 
   er_clear ();
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], NULL, &outcome), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], &outcome), NO_ERROR);
   EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
+  EXPECT_TRUE (chunk_is_present (keeper[0]));
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, keeper[0]), NO_ERROR);
 }
 
 /* The batch reclaimer finishes its held page and flushes its header updates with both pushes failing. */
 TEST_F (OosReclaimTest, BatchHintErrorLevelPushOutOfMemoryStillFinishesTheBatch)
 {
-  std::vector<std::vector<oos_chain_ref>> s (3);
-  for (int i = 0; i < 3; ++i)
+  /* Keep s[3] live on the shared page so deleting s[0..2] still leaves records on the page and flushes hints. */
+  std::vector<std::vector<oos_chain_ref>> s (4);
+  for (int i = 0; i < 4; ++i)
     {
       insert_chain (oos_vfid, 1, s[i]);
       ASSERT_EQ (s[i][0].head_oid.pageid, s[0][0].head_oid.pageid);
@@ -647,6 +650,8 @@ TEST_F (OosReclaimTest, BatchHintErrorLevelPushOutOfMemoryStillFinishesTheBatch)
     {
       EXPECT_FALSE (chunk_is_present (s[i][0])) << "chain " << i;
     }
+  EXPECT_TRUE (chunk_is_present (s[3][0]));
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[3][0]), NO_ERROR);
 }
 
 int
