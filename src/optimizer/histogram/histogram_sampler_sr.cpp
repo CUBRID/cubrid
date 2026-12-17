@@ -581,6 +581,13 @@ namespace
 	builder.add (b.endpoint, pop_cum, ndv);
       }
 
+    if (n_buckets == 0 && mcv_sample_rows > total_sample)
+      {
+	/* every sampled value is an MCV and the rest of the column is the values left out of the sample: no bucket
+	 * holds their distinct count, so the header carries it, or an equality to one of them would divide the rest
+	 * by no value at all (HistogramReader::nonmcv_distinct ()) */
+	bucket_ndv_raw_sum = std::max<std::int64_t> ((std::int64_t) d_pop - num_mcv, 1);
+      }
     builder.set_nonmcv_ndv_raw (bucket_ndv_raw_sum);
 
     const double null_frequency = (n_total > 0) ? (double) (n_total - n_nn) / (double) n_total : 0.0;
