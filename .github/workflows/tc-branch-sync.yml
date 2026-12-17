@@ -203,6 +203,8 @@ jobs:
           
           KEY=$(grep -oE '[A-Z]+-[0-9]+' <<< "${PR_HEADER}" || true)
           JIRA_LINK="https://jira.cubrid.org/browse/${KEY:-CBRD-XXXXX}"
+          KIND=shell
+          [ "${TC_REPO}" != cubrid-testcases ] || KIND=sql
 
           PR_URL=$(gh pr create \
             --repo "${OWNER}/${TC_REPO}" \
@@ -211,21 +213,15 @@ jobs:
             --title "${TC_PR_TITLE}" \
             --body "${JIRA_LINK}
           Engine PR: ${ENGINE_REPO}#${PR_NUMBER}
-          TC Branch: ${BRANCH_NAME}
-
-          Do not merge or close this PR. Only the bot does.
-          When ${ENGINE_REPO}#${PR_NUMBER} merges, the bot merges this PR. It closes this PR if it has no change.
-          To drop a TC change, delete it from ${BRANCH_NAME}.
-
-          ## Squash message
 
           <!--
           The bot makes the text between the two squash-message lines below the body of the squash commit on TC develop.
-          It leaves out comments such as this one. Without other text there, it uses the messages of the commits.
-          To write the message, fill in the form below and take it out of its comment, before the engine PR merges.
-          Put the rest, such as the builds you ran the TC on, above this section.
+          It leaves out comments such as this one. Without other text there, it uses the JIRA link and the messages of the commits.
+          To write the body, take the form out of its comment and fill it in, before the engine PR merges.
+          The title of this PR is the title of the squash commit. Change it to say what the TC adds or changes, such as
+          [${KEY:-CBRD-XXXXX}] Add ${KIND} testcase for ... or [${KEY:-CBRD-XXXXX}] Revise testcase for ...
+          Put the rest, such as the builds you ran the TC on, below the squash-message lines.
           -->
-
           <!-- squash-message -->
           <!--
           ${JIRA_LINK}
@@ -240,7 +236,13 @@ jobs:
 
           - \`path\`: why it changes, and what changes.
           -->
-          <!-- /squash-message -->")
+          <!-- /squash-message -->
+
+          TC Branch: ${BRANCH_NAME}
+
+          Do not merge or close this PR. Only the bot does.
+          When ${ENGINE_REPO}#${PR_NUMBER} merges, the bot merges this PR. It closes this PR if it has no change.
+          To drop a TC change, delete it from ${BRANCH_NAME}.")
           
           echo "::notice::Created TC PR: ${PR_URL}"
 
