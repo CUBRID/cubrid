@@ -108,6 +108,11 @@ CHKSUM_RESULT *chksum_Prev_results = NULL;
 char chksum_result_Table_name[SM_MAX_IDENTIFIER_LENGTH];
 char chksum_schema_Table_name[SM_MAX_IDENTIFIER_LENGTH];
 
+/* "<owner>.[<table>]" form of the two names above, for use in generated SQL text; set once in
+ * checksumdb() right after chksum_result_Table_name/chksum_schema_Table_name are finalized. */
+static char chksum_result_Table_name_delimited[SM_MAX_IDENTIFIER_LENGTH + 3];
+static char chksum_schema_Table_name_delimited[SM_MAX_IDENTIFIER_LENGTH + 3];
+
 static int chksum_drop_and_create_checksum_table (void);
 static int chksum_init_checksum_tables (bool resume);
 static int chksum_get_prev_checksum_results (void);
@@ -215,7 +220,7 @@ chksum_report_schema_diff (FILE * fp)
   snprintf (query_buf, sizeof (query_buf),
 	    "SELECT " CHKSUM_TABLE_CLASS_NAME_COL ", " CHKSUM_TABLE_SCHEMA_TIME_COL ", " CHKSUM_TABLE_SCHEMA_COL ", "
 	    CHKSUM_TABLE_MASTER_SCHEMA_COL " FROM %s WHERE " CHKSUM_TABLE_SCHEMA_COL " IS NULL OR "
-	    CHKSUM_TABLE_SCHEMA_COL " <> " CHKSUM_TABLE_MASTER_SCHEMA_COL, chksum_schema_Table_name);
+	    CHKSUM_TABLE_SCHEMA_COL " <> " CHKSUM_TABLE_MASTER_SCHEMA_COL, chksum_schema_Table_name_delimited);
 
   res = db_execute (query_buf, &query_result, &query_error);
   if (res > 0)
@@ -336,7 +341,7 @@ chksum_report_diff (FILE * fp)
   snprintf (query_buf, sizeof (query_buf),
 	    "SELECT " CHKSUM_TABLE_CLASS_NAME_COL ", " CHKSUM_TABLE_CHUNK_ID_COL ", " CHKSUM_TABLE_LOWER_BOUND_COL
 	    " FROM %s WHERE " CHKSUM_TABLE_MASTER_CHEKSUM_COL " <> " CHKSUM_TABLE_CHUNK_CHECKSUM_COL " OR "
-	    CHKSUM_TABLE_CHUNK_CHECKSUM_COL " IS NULL", chksum_result_Table_name);
+	    CHKSUM_TABLE_CHUNK_CHECKSUM_COL " IS NULL", chksum_result_Table_name_delimited);
 
   res = db_execute (query_buf, &query_result, &query_error);
   if (res > 0)
@@ -433,7 +438,7 @@ chksum_report_summary (FILE * fp)
           "%s "
         "GROUP BY "
           CHKSUM_TABLE_CLASS_NAME_COL,
-        chksum_result_Table_name);
+        chksum_result_Table_name_delimited);
   // *INDENT-ON*
 
   res = db_execute (query_buf, &query_result, &query_error);
@@ -710,8 +715,8 @@ chksum_drop_and_create_checksum_table (void)
 	    " %s VARCHAR,"	/* 17 */
 	    " %s DATETIME,"	/* 18 */
 	    " PRIMARY KEY (%s, %s));",	/* 19, 20 */
-	    chksum_result_Table_name,	/* 0 */
-	    chksum_result_Table_name,	/* 1 */
+	    chksum_result_Table_name_delimited,	/* 0 */
+	    chksum_result_Table_name_delimited,	/* 1 */
 	    CHKSUM_TABLE_CLASS_NAME_COL,	/* 2 */
 	    CHKSUM_TABLE_CHUNK_ID_COL,	/* 3 */
 	    CHKSUM_TABLE_LOWER_BOUND_COL,	/* 4 */
@@ -722,8 +727,8 @@ chksum_drop_and_create_checksum_table (void)
 	    CHKSUM_TABLE_ELAPSED_TIME_COL,	/* 9 */
 	    CHKSUM_TABLE_CLASS_NAME_COL,	/* 10 */
 	    CHKSUM_TABLE_CHUNK_ID_COL,	/* 11 */
-	    chksum_schema_Table_name,	/* 12 */
-	    chksum_schema_Table_name,	/* 13 */
+	    chksum_schema_Table_name_delimited,	/* 12 */
+	    chksum_schema_Table_name_delimited,	/* 13 */
 	    CHKSUM_TABLE_CLASS_NAME_COL,	/* 14 */
 	    CHKSUM_TABLE_SCHEMA_REPID_COL,	/* 15 */
 	    CHKSUM_TABLE_SCHEMA_COL,	/* 16 */
@@ -834,8 +839,8 @@ chksum_get_prev_checksum_results (void)
 	    CHKSUM_TABLE_LOWER_BOUND_COL ", " "C1." CHKSUM_TABLE_COUNT_COL " FROM " " %s AS C1 INNER JOIN (SELECT "
 	    CHKSUM_TABLE_CLASS_NAME_COL ", " "MAX (" CHKSUM_TABLE_CHUNK_ID_COL ") " "AS MAX_ID FROM %s GROUP BY "
 	    CHKSUM_TABLE_CLASS_NAME_COL ") C2 " "ON C1." CHKSUM_TABLE_CLASS_NAME_COL " = C2."
-	    CHKSUM_TABLE_CLASS_NAME_COL " AND C1." CHKSUM_TABLE_CHUNK_ID_COL " = C2.MAX_ID", chksum_result_Table_name,
-	    chksum_result_Table_name);
+	    CHKSUM_TABLE_CLASS_NAME_COL " AND C1." CHKSUM_TABLE_CHUNK_ID_COL " = C2.MAX_ID",
+	    chksum_result_Table_name_delimited, chksum_result_Table_name_delimited);
 
   res = db_execute (query_buf, &query_result, &query_error);
   if (res >= 0)
@@ -1123,7 +1128,7 @@ chksum_print_checksum_query (PARSER_CONTEXT * parser, const char *table_name, DB
 
   /* query for calculating checksum */
   buffer = pt_append_nulstring (parser, buffer, "REPLACE INTO ");
-  buffer = pt_append_nulstring (parser, buffer, chksum_result_Table_name);
+  buffer = pt_append_nulstring (parser, buffer, chksum_result_Table_name_delimited);
   buffer =
     pt_append_nulstring (parser, buffer,
 			 "(" CHKSUM_TABLE_CLASS_NAME_COL ", " CHKSUM_TABLE_CHUNK_ID_COL ", "
@@ -1149,7 +1154,7 @@ chksum_print_checksum_query (PARSER_CONTEXT * parser, const char *table_name, DB
 
   /* query for updating elapsed time */
   buffer = pt_append_nulstring (parser, buffer, " UPDATE ");
-  buffer = pt_append_nulstring (parser, buffer, chksum_result_Table_name);
+  buffer = pt_append_nulstring (parser, buffer, chksum_result_Table_name_delimited);
   buffer = pt_append_nulstring (parser, buffer, " SET ");
   buffer =
     pt_append_nulstring (parser, buffer,
@@ -1334,11 +1339,10 @@ chksum_get_quote_escaped_lower_bound (PARSER_CONTEXT * parser, PARSER_VARCHAR * 
  *   dst_size(in): size of dst
  *
  * Note:
- *   dst is truncated, still nul-terminated, if it is too small; table_name is bounded by
- *   DB_MAX_IDENTIFIER_LENGTH, so callers size dst at 2 * DB_MAX_IDENTIFIER_LENGTH + 1.
- *
- *   with no_backslash_escapes off, a backslash is also an escape character inside '...', so a lone
- *   backslash right before the doubled quote would consume one of the two quotes; double it too.
+ *   - dst is truncated, still nul-terminated, if too small; table_name is bounded by
+ *     DB_MAX_IDENTIFIER_LENGTH, so callers size dst at 2 * DB_MAX_IDENTIFIER_LENGTH + 1.
+ *   - with no_backslash_escapes off, a backslash is also an escape character inside '...', so a lone
+ *     backslash right before the doubled quote would consume one of the two quotes; double it too.
  */
 static void
 chksum_escape_quotes (const char *src, char *dst, size_t dst_size)
@@ -1507,7 +1511,7 @@ chksum_print_select_master_checksum (PARSER_CONTEXT * parser, const char *table_
   chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
 
   buffer = pt_append_nulstring (parser, buffer, "SELECT chunk_checksum FROM ");
-  buffer = pt_append_nulstring (parser, buffer, chksum_result_Table_name);
+  buffer = pt_append_nulstring (parser, buffer, chksum_result_Table_name_delimited);
   buffer = pt_append_nulstring (parser, buffer, " WHERE class_name = '");
   buffer = pt_append_nulstring (parser, buffer, escaped_table_name);
   buffer = pt_append_nulstring (parser, buffer, "' AND chunk_id = ");
@@ -1536,7 +1540,7 @@ chksum_print_update_master_checksum (PARSER_CONTEXT * parser, const char *table_
   chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
 
   buffer = pt_append_nulstring (parser, buffer, "UPDATE /*+ USE_SBR */ ");
-  buffer = pt_append_nulstring (parser, buffer, chksum_result_Table_name);
+  buffer = pt_append_nulstring (parser, buffer, chksum_result_Table_name_delimited);
   buffer = pt_append_nulstring (parser, buffer, " SET " CHKSUM_TABLE_MASTER_CHEKSUM_COL " = ");
   buffer = pt_append_nulstring (parser, buffer, master_checksum_str);
   buffer = pt_append_nulstring (parser, buffer, " WHERE " CHKSUM_TABLE_CLASS_NAME_COL " = '");
@@ -1631,17 +1635,14 @@ chksum_update_master_checksum (PARSER_CONTEXT * parser, const char *table_name, 
 }
 
 /*
- * chksum_get_no_backslash_escapes_context () - build a sys_prm_context string
- *   that reproduces this node's no_backslash_escapes setting on the node
- *   applying the replication log
- *   return: malloc'd "no_backslash_escapes=yes|no" string, to be free()'d by
- *     the caller once chksum_insert_repl_log_and_demote_table_lock () returns
+ * chksum_get_no_backslash_escapes_context () - build a sys_prm_context string encoding this node's
+ *   no_backslash_escapes setting
+ *   return: malloc'd "no_backslash_escapes=yes|no" string, freed by the caller after
+ *     chksum_insert_repl_log_and_demote_table_lock () returns
  *
  * Reason:
- *   - this is the same literal checksumdb embeds via chksum_escape_quotes ();
- *     reproduced here because that doubling round-trips only when the
- *     executing node reads it back with the same no_backslash_escapes
- *     setting that produced it.
+ *   - no_backslash_escapes here controls how chksum_escape_quotes () doubles backslashes; sys_prm_context
+ *     lets the node applying the replication log use the same setting when it reads that literal back.
  */
 static char *
 chksum_get_no_backslash_escapes_context (void)
@@ -1709,7 +1710,7 @@ chksum_update_current_schema_definition (const char *table_name, int repid)
 	    CHKSUM_TABLE_SCHEMA_TIME_COL " = SYS_DATETIME "	/* collected time */
 	    "WHERE " CHKSUM_TABLE_CLASS_NAME_COL " = '%s' "	/* 3 */
 	    "AND " CHKSUM_TABLE_SCHEMA_REPID_COL " = %d;",	/* 4 */
-	    chksum_schema_Table_name,	/* 1 */
+	    chksum_schema_Table_name_delimited,	/* 1 */
 	    escaped_table_name, escaped_table_name, repid);	/* 2, 3, 4 */
 
   res = db_execute (query_buf, &query_result, &query_error);
@@ -1749,7 +1750,7 @@ chksum_insert_schema_definition (const char *table_name, int repid)
   chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
 
   snprintf (query_buf, sizeof (query_buf), "REPLACE INTO %s " "SELECT '%s', %d, NULL, SCHEMA_DEF ('%s'), NULL;",
-	    chksum_schema_Table_name, escaped_table_name, repid, escaped_table_name);
+	    chksum_schema_Table_name_delimited, escaped_table_name, repid, escaped_table_name);
 
   res = db_execute (query_buf, &query_result, &query_error);
   if (res >= 0)
@@ -2315,6 +2316,15 @@ checksumdb (UTIL_FUNCTION_ARG * arg)
 	  goto error_exit;
 	}
     }
+
+  /* both names are always "<owner>.<table>" (validated or set to CHKSUM_DEFAULT_TABLE_OWNER_NAME above); only the
+   * part after the owner can hold a character the identifier grammar allows but SQL needs delimited. */
+  assert (strncasecmp (chksum_result_Table_name, "dba.", 4) == 0);
+  assert (strncasecmp (chksum_schema_Table_name, "dba.", 4) == 0);
+  snprintf (chksum_result_Table_name_delimited, sizeof (chksum_result_Table_name_delimited), "%.4s[%s]",
+	    chksum_result_Table_name, chksum_result_Table_name + 4);
+  snprintf (chksum_schema_Table_name_delimited, sizeof (chksum_schema_Table_name_delimited), "%.4s[%s]",
+	    chksum_schema_Table_name, chksum_schema_Table_name + 4);
 
   report_only = utility_get_option_bool_value (arg_map, CHECKSUM_REPORT_ONLY_S);
   if (report_only == true)
