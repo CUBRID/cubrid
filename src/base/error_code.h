@@ -1861,9 +1861,11 @@
 #define ER_LDR_INTERNAL_LOB_SIDECAR                  -1441
 #define ER_INTERNAL_LOB_VALUE_GONE                   -1442
 
-#define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1443
+#define ER_LOG_2PC_PREPARED_ONLY_END                -1443
 
-#define ER_LAST_ERROR                               -1444
+#define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1444
+
+#define ER_LAST_ERROR                               -1445
 
 /*
  * CAUTION!

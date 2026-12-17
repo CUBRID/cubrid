@@ -1587,9 +1587,11 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 1441 The LOB sidecar file is missing, or a reference in the load file is not in it.
 1442 The LOB value this locator refers to no longer exists; fetch the row again.
 
-1443 Writeset key construction failed: %1$s.
+1443 The transaction is prepared to commit and waits for its decision: only COMMIT or ROLLBACK is accepted.
 
-1444 Last Error
+1444 Writeset key construction failed: %1$s.
+
+1445 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
