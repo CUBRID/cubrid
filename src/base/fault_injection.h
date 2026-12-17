@@ -85,6 +85,9 @@ typedef enum
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
   FI_TEST_BTREE_MANAGER_PAGE_DEALLOC_FAIL = 300001,
   FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL = 300004,	/* fail the first key insert of each online index load task */
+  FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD = 300005,	/* (FI_INSERTED only) hold an online index build before it
+							 * promotes its class lock, until another transaction writes
+							 * to the class */
 
   /* QUERY MANAGER (start number is 400000) */
   FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD = 400000,	/* hold a DELETE between the read of a subclass row's LOB
@@ -101,6 +104,8 @@ typedef enum
   FI_TEST_DBLINK_2PC_CRASH_BETWEEN_2_4 = 600002,	/* after (2) before (4) UPDATE state to C/A */
   FI_TEST_DBLINK_2PC_CRASH_BETWEEN_4_6 = 600003,	/* after (4),(3) before (5) enqueue to daemon */
   FI_TEST_DBLINK_2PC_CRASH_BETWEEN_6_7 = 600004,	/* after (6) send decision, before (7) DELETE row */
+  FI_TEST_DBLINK_2PC_PREPARE_LOCAL_FAIL = 600005,	/* PREPARE TO COMMIT fails locally after the participants prepared */
+  FI_TEST_DBLINK_2PC_CRASH_BEFORE_ABORT_DELIVERY = 600006,	/* rollback of a prepared tran: abort logged, not delivered */
 
   /* CONNECTION WORKER: each fires once per worker, the first time the worker reaches it after the code is set */
   FI_TEST_CONNECTION_WORKER_NEW_CLIENT_REGISTER_FAIL = 700000,	/* epoll registration of a new connection */

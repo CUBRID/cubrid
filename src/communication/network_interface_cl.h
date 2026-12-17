@@ -399,6 +399,9 @@ extern int boot_compact_classes (OID ** class_oids, int num_classes, int space_t
 				 int class_lock_timeout, bool delete_old_repr, OID * last_processed_class_oid,
 				 OID * last_processed_oid, int *total_objects, int *failed_objects,
 				 int *modified_objects, int *big_objects, int *ids_repr);
+#if defined (SA_MODE)
+extern int boot_compact_rewrite_instance (const HFID * hfid, OID * class_oid, OID * oid);
+#endif /* SA_MODE */
 
 extern int boot_heap_compact (OID * class_oid);
 
