@@ -8199,6 +8199,13 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
 	  break;
 	}
 
+      /* check for aggregate without GROUP BY. Without its aggregates, it is printed as a query that is not aggregate. */
+      if (cte_part->info.query.q.select.group_by == NULL && pt_has_aggregate (parser, cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
       /* a sort key of an analytic function may be added as a hidden column, but only to one part */
       if (recursive_part != NULL && pt_has_analytic (parser, cte_part))
 	{
