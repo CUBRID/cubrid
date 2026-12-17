@@ -406,10 +406,14 @@ foreach(test WaiterWakesAtEndOfNextRequest NextStatementWaitsWholeLockTimeout Wa
 endforeach()
 
 # A statement whose interrupt, lock timeout or deadlock was cleared sends nothing more (CBRD-27549):
-# test_fold_stmt_fail.cpp.
+# test_fold_stmt_fail.cpp. The cleared interrupt is a fault injection, which a debug build only has (OptDebug, Debug).
 fold_binary(test_fold_stmt_fail CCI)
-foreach(test CsqlStatementSendsNothingAfterClearedError DriverStatementSendsNothingAfterClearedError
-    ThinToolHasNoStatementToFail LockTimeoutTheServerIgnoresFailsNothing ContinueOnErrorCsqlEndsOnAFailedStatement)
+set(stmt_fail_tests ThinToolHasNoStatementToFail LockTimeoutTheServerIgnoresFailsNothing
+    ContinueOnErrorCsqlEndsOnAFailedStatement)
+if(CMAKE_BUILD_TYPE MATCHES "Debug")
+  list(APPEND stmt_fail_tests CsqlStatementSendsNothingAfterClearedError DriverStatementSendsNothingAfterClearedError)
+endif()
+foreach(test ${stmt_fail_tests})
   string(TOLOWER ${test} lower)
   fold_item(test_fold_stmt_fail_${lower} test_fold_stmt_fail 60 "FoldStmtFail.${test}")
 endforeach()
