@@ -25259,7 +25259,7 @@ pt_check_recursive_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node)
   op = expr->info.expr.op;
   assert (op == PT_DECODE || op == PT_CASE);
 
-  while (PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
+  while (expr != NULL && PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
     {
       PT_NODE *arg1 = expr->info.expr.arg1;
       PT_NODE *arg2 = expr->info.expr.arg2;
@@ -25319,7 +25319,7 @@ pt_check_recursive_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node)
     }
 
   expr = *node;
-  while (need_arg_coerc && PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
+  while (need_arg_coerc && expr != NULL && PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
     {
       PT_NODE *arg1 = expr->info.expr.arg1;
       PT_NODE *arg2 = expr->info.expr.arg2;

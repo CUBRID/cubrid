@@ -540,6 +540,7 @@ extern PT_NODE *qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group
 						 bool for_min_max_optimize);
 
 extern PRED_CLASS qo_classify (PT_NODE * node);
+extern bool qo_is_hashable_expr (PARSER_CONTEXT * parser, PT_NODE * expr);
 
 extern QO_PLAN_PARALLEL_OPT_USE qo_check_hjoin_for_parallel_opt (QO_PLAN * plan);
 extern PT_NODE *qo_check_method_call_parallel_eligibility (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
