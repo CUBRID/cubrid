@@ -5955,6 +5955,15 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 	{
 	  goto error_exit;
 	}
+
+      /* the blocks in vacuum data name pages of the old log, and the entries of dropped files hold its MVCC IDs; empty
+       * both even when vacuum is disabled now, as a later restart may enable it. the new log is already there, so the
+       * patch could not run again: a failure leaves them as they were, and the error stays in the error log */
+      if (vacuum_reset_data_after_log_recreate (thread_p, &boot_Db_parm->vacuum_data_vfid,
+						&boot_Db_parm->dropped_files_vfid) != NO_ERROR)
+	{
+	  er_clear ();
+	}
     }
 
   boot_server_status (BOOT_SERVER_UP);

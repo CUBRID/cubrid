@@ -312,6 +312,7 @@ static int mq_copypush_sargable_terms_dblink (PARSER_CONTEXT * parser, PT_NODE *
 					      PT_NODE * new_query, FIND_ID_INFO * infop);
 static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
+static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
 static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
 static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
@@ -384,6 +385,7 @@ static PT_NODE *mq_translate_paths (PARSER_CONTEXT * parser, PT_NODE * statement
 static void mq_invert_insert_values (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE ** value);
 static void mq_invert_insert_subquery (PARSER_CONTEXT * parser, PT_NODE ** attr, PT_NODE * subquery);
 static void mq_invert_insert_defaults (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int mq_invert_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
 static PT_NODE *mq_push_arg2 (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * dot_arg2);
 static PT_NODE *mq_lambda_node_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *continue_walk);
 static PT_NODE *mq_lambda_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
@@ -2498,8 +2500,19 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   /*****************************/
   /**** 1. MAIN QUERY CHECK ****/
   /*****************************/
+  /* do not rewrite vclass_query as a derived table if spec belongs to an insert statement: a derived table cannot be
+   * an insert target. INSERT does not read rows from its target, so the NO_MERGE and QUERY_CACHE hints of the view
+   * query below have nothing to apply to. The same holds for the target of a MERGE with an INSERT clause. */
+  if (mainquery->node_type == PT_INSERT)
+    {
+      /* pushable */
+      return PUSHABLE;
+    }
+
   /* NO_MERGE and QUERY_CACHE hint check */
-  if (subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+  if ((subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+      && !(mainquery->node_type == PT_MERGE && class_spec == mainquery->info.merge.into
+	   && mainquery->info.merge.insert.value_clauses != NULL))
     {
       return NON_PUSHABLE;
     }
@@ -2526,12 +2539,6 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
 				   || (orderby_for->node_type == PT_EXPR
 				       && !PT_EXPR_INFO_IS_FLAGED (orderby_for, PT_EXPR_INFO_ROWNUM_ONLY)));
 
-  /* do not rewrite vclass_query as a derived table if spec belongs to an insert statement. */
-  if (mainquery->node_type == PT_INSERT)
-    {
-      /* pushable */
-      return PUSHABLE;
-    }
   /* check for (non-pushable) spec set (spec set??) */
   if (class_spec->info.spec.entity_name != NULL && class_spec->info.spec.entity_name->node_type == PT_SPEC)
     {
@@ -3372,6 +3379,9 @@ mq_keep_check_option_of_derived_vclass (PARSER_CONTEXT * parser, PT_NODE * state
     }
 
   cw->info.check_option.expr = parser_append_node (check_part, cw->info.check_option.expr);
+
+  /* the client evaluates the condition, maybe with the statement clock (see mq_class_lambda ()) */
+  parser->flag.translated_dml_target_view = 1;
 
   return NO_ERROR;
 }
@@ -6905,6 +6915,32 @@ mq_clear_or_derived_marks (PT_NODE * term)
 }
 
 /*
+ * mq_has_define_vars_in_select_list () - check if any item of the select list of a query, or of an argument of a set
+ *					   operation, assigns a session variable (':=')
+ *   return: true if found
+ *   parser(in):
+ *   query(in):
+ */
+static bool
+mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  switch (query->node_type)
+    {
+    case PT_SELECT:
+      return pt_has_define_vars (parser, query->info.query.q.select.list);
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      return (mq_has_define_vars_in_select_list (parser, query->info.query.q.union_.arg1)
+	      || mq_has_define_vars_in_select_list (parser, query->info.query.q.union_.arg2));
+
+    default:
+      return false;
+    }
+}
+
+/*
  * mq_copypush_sargable_terms_helper() -
  *   return:
  *   parser(in):
@@ -6924,6 +6960,7 @@ mq_clear_or_derived_marks (PT_NODE * term)
  * 2. subquery check
  *  - has inst num or orderby_num
  *  - has analytic functions
+ *  - assigns a session variable (':=') in any item of its select list
  *
  * 3. term check
  *  - on_cond term
@@ -6984,6 +7021,14 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 
   /* check inst num or orderby_num */
   if (pt_has_inst_in_where_and_select_list (parser, subquery))
+    {
+      return 0;
+    }
+
+  /* A session variable assigned in the select list is assigned once for each row the subquery generates. A pushed
+   * term, on any column, takes rows out before the assignment, so the variable would be assigned fewer times than
+   * with NO_PUSH_PRED. The view merge gives up on such a subquery too (mq_is_pushable_subquery ()). */
+  if (PT_IS_QUERY (subquery) && mq_has_define_vars_in_select_list (parser, subquery))
     {
       return 0;
     }
@@ -8768,8 +8813,19 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
   PT_NODE *from, *flat, *using_spec, *entity;
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   DB_AUTH auth = DB_AUTH_NONE;
+  DB_OBJECT *into_class = NULL;
 
   from = merge_statement->info.merge.into;
+  if (from != NULL && !PT_SPEC_IS_DERIVED (from) && from->info.spec.flat_entity_list != NULL)
+    {
+      into_class = from->info.spec.flat_entity_list->info.name.db_object;
+    }
+  else if (from != NULL && PT_SPEC_IS_DERIVED (from))
+    {
+      /* a UNION ALL view (or a view of more than one query) target is a derived table already
+       * (mq_rewrite_upd_del_top_level_specs ()); the view it was expanded from names it in the error below */
+      into_class = from->info.spec.orig_view;
+    }
   if (merge_statement->info.merge.update.assignment)
     {
       /* flag spec for update/delete */
@@ -8797,6 +8853,18 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
     }
 
   merge_statement = mq_translate_tree (parser, merge_statement, from, NULL, auth);
+
+  if (merge_statement != NULL && into_class != NULL && merge_statement->info.merge.insert.value_clauses != NULL
+      && PT_SPEC_IS_DERIVED (merge_statement->info.merge.into) && !pt_has_error (parser))
+    {
+      /* The target is a view that cannot be merged into the statement (LIMIT, ORDERBY_NUM () range, ...), or a view
+       * over such a view, and it was rewritten as a derived table. The INSERT clause needs a class to insert into,
+       * and a derived table has none. 'from' may be freed by the translation, so the error is set on the new target
+       * spec. */
+      PT_ERRORmf (parser, merge_statement->info.merge.into, MSGCAT_SET_PARSER_RUNTIME,
+		  MSGCAT_RUNTIME_VCLASS_NOT_UPDATABLE, db_get_class_name (into_class));
+      return NULL;
+    }
 
   /* check statement */
   if (merge_statement)
@@ -11224,9 +11292,29 @@ mq_translate (PARSER_CONTEXT * parser, PT_NODE * volatile node)
       parser->flag.is_skip_auto_parameterize = 1;
     }
 
+  const bool save_translated_dml_target_view = parser->flag.translated_dml_target_view;
+  parser->flag.translated_dml_target_view = 0;
+
   return_node = mq_translate_helper (parser, node);
 
   parser->flag.is_skip_auto_parameterize = save_skip_auto_parameterize;
+
+  /* the statement text does not show a clock function the view brings in: have the statement clock fetched before
+   * the statement executes */
+  if (return_node != NULL && parser->flag.translated_dml_target_view)
+    {
+      switch (return_node->node_type)
+	{
+	case PT_INSERT:
+	case PT_UPDATE:
+	case PT_MERGE:
+	  ((PT_NODE *) return_node)->flag.si_datetime = 1;
+	  break;
+	default:
+	  break;
+	}
+    }
+  parser->flag.translated_dml_target_view = save_translated_dml_target_view;
 
   if (return_node != NULL && parser->flag.view_has_sp_call)
     {
@@ -13033,6 +13121,67 @@ mq_share_pass_view (PT_NODE * specs, DB_OBJECT * view)
 }
 
 /*
+ * mq_invert_assignments () - turn the assignments to view columns into assignments to the attributes they read
+ *   return: NO_ERROR, or ER_FAILED with the error in the parser
+ *   parser(in): parser context
+ *   assignments(in/out): the assignments of an UPDATE, of the update part of a MERGE, or of ON DUPLICATE KEY UPDATE
+ */
+static int
+mq_invert_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments)
+{
+  PT_NODE *assign, *result;
+  PT_NODE **lhs, **rhs, *lhs_next, *rhs_next;
+
+  for (assign = assignments; assign != NULL; assign = assign->next)
+    {
+      /* get lhs, rhs */
+      lhs = &(assign->info.expr.arg1);
+      rhs = &(assign->info.expr.arg2);
+      if (PT_IS_N_COLUMN_UPDATE_EXPR (*lhs))
+	{
+	  /* get lhs element */
+	  lhs = &((*lhs)->info.expr.arg1);
+
+	  /* get rhs element */
+	  rhs = &((*rhs)->info.query.q.select.list);
+	}
+
+      for (; *lhs && *rhs; *lhs = lhs_next, *rhs = rhs_next)
+	{
+	  /* cut-off and save next link */
+	  lhs_next = (*lhs)->next;
+	  (*lhs)->next = NULL;
+	  rhs_next = (*rhs)->next;
+	  (*rhs)->next = NULL;
+
+	  *rhs = mq_translate_value (parser, *rhs);
+
+	  result = pt_invert (parser, *lhs, *rhs);
+	  if (!result)
+	    {
+	      /* error not invertible/updatable */
+	      PT_ERRORmf (parser, assign, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VASG_TGT_UNINVERTBL,
+			  pt_short_print (parser, *lhs));
+	      return ER_FAILED;
+	    }
+
+	  if (*lhs)
+	    {
+	      parser_free_tree (parser, *lhs);
+	    }
+	  *lhs = result->next;	/* the name */
+	  result->next = NULL;
+	  *rhs = result;	/* the right hand side */
+
+	  lhs = &((*lhs)->next);
+	  rhs = &((*rhs)->next);
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * mq_class_lambda() - replace class specifiers with their corresponding
  *                     virtual from list
  *   return:
@@ -13068,12 +13217,11 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
   PT_NODE **check_where_part = NULL;
   PT_NODE *newspec = NULL;
   PT_NODE *oldnext = NULL;
-  PT_NODE *assign, *result;
+  PT_NODE *result;
   PT_NODE *attr = NULL, *attr_next = NULL;
   PT_NODE **value, *value_next;
   PT_NODE *crt_list = NULL, *attr_names = NULL, *attr_names_crt = NULL;
   bool build_att_names_list = false, for_update = false, click_counter_target = false;
-  PT_NODE **lhs, **rhs, *lhs_next, *rhs_next;
   const char *newresolved = class_->info.name.resolved;
 
   if (statement == NULL)
@@ -13160,50 +13308,9 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	  check_where_part = &cw->info.check_option.expr;
 	}
 
-      for (assign = statement->info.update.assignment; assign != NULL; assign = assign->next)
+      if (mq_invert_assignments (parser, statement->info.update.assignment) != NO_ERROR)
 	{
-	  /* get lhs, rhs */
-	  lhs = &(assign->info.expr.arg1);
-	  rhs = &(assign->info.expr.arg2);
-	  if (PT_IS_N_COLUMN_UPDATE_EXPR (*lhs))
-	    {
-	      /* get lhs element */
-	      lhs = &((*lhs)->info.expr.arg1);
-
-	      /* get rhs element */
-	      rhs = &((*rhs)->info.query.q.select.list);
-	    }
-
-	  for (; *lhs && *rhs; *lhs = lhs_next, *rhs = rhs_next)
-	    {
-	      /* cut-off and save next link */
-	      lhs_next = (*lhs)->next;
-	      (*lhs)->next = NULL;
-	      rhs_next = (*rhs)->next;
-	      (*rhs)->next = NULL;
-
-	      *rhs = mq_translate_value (parser, *rhs);
-
-	      result = pt_invert (parser, *lhs, *rhs);
-	      if (!result)
-		{
-		  /* error not invertible/updatable */
-		  PT_ERRORmf (parser, assign, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VASG_TGT_UNINVERTBL,
-			      pt_short_print (parser, *lhs));
-		  goto exit_on_error;
-		}
-
-	      if (*lhs)
-		{
-		  parser_free_tree (parser, *lhs);
-		}
-	      *lhs = result->next;	/* the name */
-	      result->next = NULL;
-	      *rhs = result;	/* the right hand side */
-
-	      lhs = &((*lhs)->next);
-	      rhs = &((*rhs)->next);
-	    }
+	  goto exit_on_error;
 	}
       break;
 
@@ -13320,6 +13427,12 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	{
 	  assert (false);
 	}
+
+      /* the assignments of ON DUPLICATE KEY UPDATE set view columns as an UPDATE does */
+      if (!pt_has_error (parser) && mq_invert_assignments (parser, statement->info.insert.odku_assignments) != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
       break;
 
     case PT_MERGE:
@@ -13351,53 +13464,9 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	}
 
       /* check invertible on update assignments */
-      if (statement->info.merge.update.assignment != NULL)
+      if (mq_invert_assignments (parser, statement->info.merge.update.assignment) != NO_ERROR)
 	{
-	  for (assign = statement->info.merge.update.assignment; assign != NULL; assign = assign->next)
-	    {
-	      /* get lhs, rhs */
-	      lhs = &(assign->info.expr.arg1);
-	      rhs = &(assign->info.expr.arg2);
-	      if (PT_IS_N_COLUMN_UPDATE_EXPR (*lhs))
-		{
-		  /* get lhs element */
-		  lhs = &((*lhs)->info.expr.arg1);
-
-		  /* get rhs element */
-		  rhs = &((*rhs)->info.query.q.select.list);
-		}
-
-	      for (; *lhs && *rhs; *lhs = lhs_next, *rhs = rhs_next)
-		{
-		  /* cut-off and save next link */
-		  lhs_next = (*lhs)->next;
-		  (*lhs)->next = NULL;
-		  rhs_next = (*rhs)->next;
-		  (*rhs)->next = NULL;
-
-		  *rhs = mq_translate_value (parser, *rhs);
-
-		  result = pt_invert (parser, *lhs, *rhs);
-		  if (!result)
-		    {
-		      /* error not invertible/updatable */
-		      PT_ERRORmf (parser, assign, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VASG_TGT_UNINVERTBL,
-				  pt_short_print (parser, *lhs));
-		      goto exit_on_error;
-		    }
-
-		  if (*lhs)
-		    {
-		      parser_free_tree (parser, *lhs);
-		    }
-		  *lhs = result->next;	/* the name */
-		  result->next = NULL;
-		  *rhs = result;	/* the right hand side */
-
-		  lhs = &((*lhs)->next);
-		  rhs = &((*rhs)->next);
-		}
-	    }
+	  goto exit_on_error;
 	}
 
       /* check insert part attributes */
@@ -13516,6 +13585,14 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
     default:
       /* system error */
       goto exit_on_error;
+    }
+
+  /* the view is the target of an INSERT, UPDATE or MERGE: the expansion adds the view's WITH CHECK OPTION predicate,
+   * inverts the view's column expressions into the new values and replaces the target with the base class, whose
+   * attributes the view hides get their DEFAULTs. The client may compute any of these with the statement clock. */
+  if (check_where_part != NULL && statement->node_type != PT_SELECT)
+    {
+      parser->flag.translated_dml_target_view = 1;
     }
 
   /* check found spec */

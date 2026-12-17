@@ -521,7 +521,7 @@ static PT_NODE *pt_mark_gby_order_free_pre (PARSER_CONTEXT * parser, PT_NODE * n
 static PT_NODE *parser_generate_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, OID ** oid_listp,
 					   int **lock_listp, int **tcard_listp, int *nump, int *sizep,
-					   int includes_tde_class);
+					   int *includes_tde_class, bool is_scanned);
 static int pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes,
 							 XASL_SUPP_INFO * info);
 static int pt_serial_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * serial, OID ** oid_listp,
@@ -11643,8 +11643,8 @@ pt_remove_func_index_attrs (PARSER_CONTEXT * parser, QO_PLAN * plan, PT_FI_REMOV
 /*
  * pt_check_current_value_by_oid () - Checks that the argument of serial_current_value_by_oid is
  *	  a _db_serial alias, so that the server reads only the rows of _db_serial
- *	  The function is internal: only the db_serial and information_schema.tables view specs call it, with
- *	  a _db_serial alias. Taking any other OID would need a check of the OID before the server fixes its page.
+ *	  The function is internal: only the db_serial and information_schema.tables view specs and unloaddb call it,
+ *	  with a _db_serial alias. Taking any other OID would need a check of the OID before the server fixes its page.
  *	  It is checked here, after the rewrites, since a rewrite can replace the alias: s = (SELECT o FROM t)
  *	  makes the argument the subquery's column.
  *   return: true if the argument is a _db_serial alias; otherwise, false with an error set
@@ -24800,10 +24800,11 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
  *   nump(out):
  *   sizep(out):
  *   includes_tde_class(out):
+ *   is_scanned(in): false for classes removed by the FK join elimination, which are not scanned
  */
 static int
 pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, OID ** oid_listp, int **lock_listp,
-				int **tcard_listp, int *nump, int *sizep, int *includes_tde_class)
+				int **tcard_listp, int *nump, int *sizep, int *includes_tde_class, bool is_scanned)
 {
   PT_NODE *flat = NULL;
   OID *oid = NULL, *v_oid = NULL, *o_list = NULL;
@@ -24894,7 +24895,7 @@ pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, O
 				{
 				  *includes_tde_class = 1;
 				}
-			      if (smclass->stats)
+			      if (smclass->stats && is_scanned)
 				{
 				  assert (smclass->stats->heap_num_pages >= 0);
 				  *(t_list + o_num - 1) = smclass->stats->heap_num_pages;
@@ -24919,6 +24920,20 @@ pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, O
 
 		  /* Merge existing lock with IS_LOCK/IX_LOCK. */
 		  lck_list[index] = lock_conv ((LOCK) lck_list[index], (LOCK) lock);
+
+		  /* a class first added as removed by the FK join elimination takes #pages from a spec that scans it */
+		  if (is_scanned && t_list[index] == XASL_CLASS_NO_TCARD)
+		    {
+		      if (au_fetch_class (flat->info.name.db_object, &smclass, AU_FETCH_READ, AU_SELECT) != NO_ERROR)
+			{
+			  goto error;
+			}
+		      if (smclass != NULL && smclass->stats != NULL)
+			{
+			  assert (smclass->stats->heap_num_pages >= 0);
+			  t_list[index] = smclass->stats->heap_num_pages;
+			}
+		    }
 		}
 
 	      if (o_num >= o_size)
@@ -25019,7 +25034,7 @@ pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE *
   spec.info.spec.flat_entity_list = classes;
 
   return pt_spec_to_xasl_class_oid_list (parser, &spec, &info->class_oid_list, &info->class_locks, &info->tcard_list,
-					 &info->n_oid_list, &info->oid_list_size, &info->includes_tde_class);
+					 &info->n_oid_list, &info->oid_list_size, &info->includes_tde_class, false);
 }
 
 
@@ -25680,7 +25695,8 @@ pt_finish_remote_dml_xasl (XASL_NODE * xasl)
 
       /* union, not concatenation: two subqueries reading the same local table would otherwise register it
        * twice. A repeated class merges its lock the way pt_spec_to_xasl_class_oid_list does when two
-       * specs reach the same class; tcard is a property of the class, so the first entry stands. */
+       * specs reach the same class; the first tcard stands unless it is XASL_CLASS_NO_TCARD (e.g. one subquery
+       * removed the class by the FK join elimination) and another subquery scanned the class. */
       for (aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
 	{
 	  for (i = 0; i < aptr->n_oid_list; i++)
@@ -25695,6 +25711,10 @@ pt_finish_remote_dml_xasl (XASL_NODE * xasl)
 	      if (j < xasl->n_oid_list)
 		{
 		  xasl->class_locks[j] = (int) lock_conv ((LOCK) xasl->class_locks[j], (LOCK) aptr->class_locks[i]);
+		  if (xasl->tcard_list[j] == XASL_CLASS_NO_TCARD && aptr->tcard_list[i] >= 0)
+		    {
+		      xasl->tcard_list[j] = aptr->tcard_list[i];
+		    }
 		  continue;
 		}
 
@@ -28254,6 +28274,8 @@ pt_upd_del_reevaluates_at_force (PARSER_CONTEXT * parser, PT_NODE * statement, P
     {
       return false;
     }
+  /* a class hierarchy stays locked at select: qexec_execute_delete () schedules the removal of the LOB files of a
+   * subclass, which has_lob does not cover, before the force phase */
   if (spec->info.spec.derived_table != NULL || spec->info.spec.path_entities != NULL
       || spec->info.spec.flat_entity_list == NULL || spec->info.spec.flat_entity_list->next != NULL
       || select_spec->info.spec.derived_table != NULL || select_spec->info.spec.path_entities != NULL)
@@ -31158,7 +31180,7 @@ parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	  if (xasl
 	      && (pt_spec_to_xasl_class_oid_list (parser, node->info.query.q.select.from, &info->class_oid_list,
 						  &info->class_locks, &info->tcard_list, &info->n_oid_list,
-						  &info->oid_list_size, &info->includes_tde_class) < 0
+						  &info->oid_list_size, &info->includes_tde_class, true) < 0
 		  || (node->info.query.q.select.fk_reduced_classes != NULL
 		      && pt_fk_reduced_classes_to_xasl_class_oid_list (parser,
 								       node->info.query.q.select.fk_reduced_classes,
