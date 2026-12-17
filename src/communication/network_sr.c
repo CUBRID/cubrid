@@ -379,6 +379,11 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_TRANTB];
   req_p->processing_function = slogtb_get_pack_tran_table;
 
+  /* DBA only: it shows the remote connection (URL, user) of every distributed transaction */
+  req_p = &net_Requests[NET_SERVER_LOG_GETPACK_GLOBAL_TRAN];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
+  req_p->processing_function = slog_2pc_get_pack_global_tran_info;
+
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_TRANTB];
   req_p->processing_function = slogtb_dump_trantable;
 
@@ -433,6 +438,10 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BTREE_GET_KEY_TYPE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sbtree_get_key_type;
+
+  req_p = &net_Requests[NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sbtree_get_min_or_max_key;
 
   req_p = &net_Requests[NET_SERVER_BTREE_COMPACT_OVERFLOW];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
@@ -691,6 +700,13 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_VACUUM];
   req_p->processing_function = svacuum;
 
+  req_p = &net_Requests[NET_SERVER_INTERNAL_LOB_UPLOAD_RELEASE];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sinternal_lob_upload_release;
+
+  req_p = &net_Requests[NET_SERVER_INTERNAL_LOB_ISSUED];
+  req_p->processing_function = sinternal_lob_issued;
+
   req_p = &net_Requests[NET_SERVER_GET_MVCC_SNAPSHOT];
   req_p->processing_function = slogtb_get_mvcc_snapshot;
 
@@ -762,6 +778,10 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_STREAM_RELEASE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sstream_release;
+
+  req_p = &net_Requests[NET_SERVER_INTERNAL_LOB_DML_END];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = sinternal_lob_dml_end;
 
   /* checksumdb replication */
   req_p = &net_Requests[NET_SERVER_CHKSUM_REPL];

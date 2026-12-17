@@ -1199,9 +1199,10 @@ db_find_multi_unique (MOP classmop, int size, char *attr_names[], DB_VALUE * val
 /*
  * db_find_multi_unique_catalog() - like db_find_multi_unique (DB_FETCH_READ), but reads the
  *    found row WITHOUT taking a lock, under a catalog read snapshot (mirrors
- *    db_get_histogram_for_optimizer (); _db_histogram only, see obj_find_multi_attr_catalog ()).
- *    Used where the caller only needs to know whether a row exists and must not leave an S lock
- *    that a concurrent writer's X would have to wait on.
+ *    db_get_histogram_for_optimizer (); _db_histogram, _db_class and _db_attribute only, see
+ *    obj_find_multi_attr_catalog ()).
+ *    Used where the caller must not leave an S lock that a concurrent writer's X would have to
+ *    wait on, or fail on a row committed after its snapshot.
  * returns: the object, or NULL when the key does not exist
  * classmop(in): class pointer
  * size(in): number of attributes

@@ -1572,7 +1572,7 @@ logwr_archive_active_log (void)
     log_dump_log_info (logwr_Gl.loginf_path, false, catmsg, arvhdr->arv_num, archive_name, arvhdr->fpageid,
 		       arvhdr->fpageid + arvhdr->npages - 1);
   logwr_er_log ("logwr_archive_active_log, arv_num(%d), fpageid(%lld) lpageid(%lld)\n", arvhdr->arv_num,
-		arvhdr->fpageid, arvhdr->fpageid + arvhdr->npages - 1);
+		(long long) arvhdr->fpageid, (long long) (arvhdr->fpageid + arvhdr->npages - 1));
 
   free_and_init (malloc_arv_hdr_pgptr);
 
@@ -2643,8 +2643,9 @@ logwr_pack_log_pages (THREAD_ENTRY * thread_p, char *logpg_area, int *logpg_used
       entry->tmp_last_sent_eof_lsa.offset = NULL_OFFSET;
     }
 
-  logwr_er_log ("logwr_pack_log_pages, fpageid(%lld), lpageid(%lld), num_pages(%lld),"
-		"\n status(%d)\n", fpageid, lpageid, num_logpgs, entry->status);
+  logwr_er_log ("logwr_pack_log_pages, fpageid(%lld), lpageid(%lld), num_pages(%llu),"
+		"\n status(%d)\n", (long long) fpageid, (long long) lpageid, (unsigned long long) num_logpgs,
+		entry->status);
 
   return NO_ERROR;
 
@@ -2793,7 +2794,7 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
       orig_mode = MAX (mode, orig_mode);
 
       logwr_er_log ("[tid:%ld] xlogwr_get_log_pages, fpageid(%lld), mode(%s)\n",
-		    thread_p->get_posix_id (), first_pageid,
+		    thread_p->get_posix_id (), (long long) first_pageid,
 		    (mode == LOGWR_MODE_SYNC ? "sync" : (mode == LOGWR_MODE_ASYNC ? "async" : "semisync")));
 
       /* Register the writer at the list and wait until LFT start to work */
