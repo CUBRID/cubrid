@@ -5150,6 +5150,30 @@ get_column_default_as_string (DB_ATTRIBUTE * attr, bool * alloc)
   return default_value_string;
 }
 
+/*
+ * set_column_info () - CBRD-28912: write the info of one result column into the reply
+ *   return: none
+ *   net_buf(out): reply buffer
+ *   ut(in): CCI type of the column
+ *   scale(in): scale of the column
+ *   prec(in): precision of the column
+ *   charset(in): charset of the column
+ *   col_name(in): name of the column, the alias when the column has one
+ *   attr_name(in): name of the attribute the column is selected from
+ *   class_name(in): name of the class that owns the attribute
+ *   attr(in): attribute the column is selected from, NULL for an expression
+ *   client_version(in): version of the client
+ *
+ * Behavior:
+ *   - the non-null flag is that of attr
+ *   - for a client of version 8.3.0 or later, attr also gives the auto_increment, unique key, primary key,
+ *     reverse index, reverse unique, foreign key and shared flags and the default value
+ *   - a NULL attr gives nullable, those flags off and no default value
+ *
+ * Reason:
+ *   - col_name is the alias when the column has one, so attr is not looked up here by it
+ *   - the caller finds attr once, from the class and attribute name
+ */
 static void
 set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
 		 const char *attr_name, const char *class_name, DB_ATTRIBUTE * attr, T_BROKER_VERSION client_version)

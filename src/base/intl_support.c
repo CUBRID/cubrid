@@ -2281,17 +2281,20 @@ slow_path:
 }
 
 /*
- * intl_ascii_case_cp() - converts an ASCII byte through a case table without decoding it
- *   return: true if *cp holds the converted code point,
- *	     false if the caller has to decode the character
+ * intl_ascii_case_cp() - convert an ASCII byte through a case table without decoding it
+ *   return: true if *cp is set, false if the caller has to decode the character
  *   alphabet(in): alphabet that owns the table
  *   case_cp(in): lower_cp or upper_cp of the alphabet
- *   case_multiplier(in): lower_multiplier or upper_multiplier that goes with case_cp
+ *   case_multiplier(in): multiplier of case_cp
  *   byte(in): first byte of the character
  *   cp(out): converted code point
  *
- *  Note : an ASCII byte is its own code point and a whole character;
- *	   a table that expands a code point into several needs the general path
+ * Behavior:
+ *   - false, with *cp unset, for a byte of 0x80 or more and for a case_multiplier other than 1
+ *
+ * Reason:
+ *   - an ASCII byte is a whole character and its own code point
+ *   - a multiplier other than 1 expands a code point into several, which needs the general path
  */
 STATIC_INLINE bool
 intl_ascii_case_cp (const ALPHABET_DATA * alphabet, const unsigned int *case_cp, int case_multiplier,
@@ -2321,8 +2324,11 @@ intl_ascii_case_cp (const ALPHABET_DATA * alphabet, const unsigned int *case_cp,
  *   d (out): output buffer
  *   next (out): pointer to next character
  *
- *  Note : allocated size of 'd' is assumed to be large enough to fit any
- *	   UTF-8 character
+ * Behavior:
+ *   - 'd' must fit any UTF-8 character
+ *
+ * Method:
+ *   - a byte that intl_ascii_case_cp accepts is not decoded; any other character is decoded first
  */
 STATIC_INLINE int
 intl_char_tolower_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, const int size, unsigned char *d,
@@ -2391,8 +2397,11 @@ intl_char_tolower_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, 
  *   d (out): output buffer
  *   next (out): pointer to next character
  *
- *  Note : allocated size of 'd' is assumed to be large enough to fit any
- *	   UTF-8 character
+ * Behavior:
+ *   - 'd' must fit any UTF-8 character
+ *
+ * Method:
+ *   - a byte that intl_ascii_case_cp accepts is not decoded; any other character is decoded first
  */
 STATIC_INLINE int
 intl_char_toupper_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, const int size, unsigned char *d,
@@ -2488,7 +2497,10 @@ intl_identifier_casecmp_w_size (const INTL_LANG lang_id, unsigned char *str1, un
 	str1_end = str1 + size_str1;
 	str2_end = str2 + size_str2;
 
-	/* compare the ASCII prefix without decoding; the loop below takes over at the first non-ASCII character */
+	/*
+	 * With both multipliers 1, intl_strcasecmp_utf8_one_cp compares lower_cp; do the same for the ASCII prefix
+	 * without decoding. The loop below starts at the first non-ASCII character.
+	 */
 	if (alphabet->upper_multiplier == 1)
 	  {
 	    while (str1 < str1_end && str2 < str2_end
@@ -3034,7 +3046,7 @@ intl_identifier_lower_string_size (const char *src)
 	for (s = usrc; s < usrc + src_size;)
 	  {
 	    assert (s_size > 0);
-	    assert (*s != '\0');	/* strlen-bounded; the ASCII shortcut would count NUL as one byte */
+	    assert (*s != '\0');	/* strlen-bounded; the ASCII shortcut counts NUL as one byte, the code below as none */
 
 	    if (intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *s, &cp))
 	      {
@@ -3177,7 +3189,7 @@ intl_identifier_upper_string_size (const char *src)
 	for (s = usrc; s < usrc + src_size;)
 	  {
 	    assert (s_size > 0);
-	    assert (*s != '\0');	/* strlen-bounded; the ASCII shortcut would count NUL as one byte */
+	    assert (*s != '\0');	/* strlen-bounded; the ASCII shortcut counts NUL as one byte, the code below as none */
 
 	    if (intl_ascii_case_cp (alphabet, alphabet->upper_cp, alphabet->upper_multiplier, *s, &cp))
 	      {
@@ -3397,12 +3409,13 @@ check_truncation:
 }
 
 /*
- * intl_identifier_mht_1strhash - hash a identifier key (in lowercase)
+ * intl_identifier_mht_1strlowerhash - hash a identifier key (in lowercase)
  *   return: hash value
  *   key(in): key to hash
  *   ht_size(in): size of hash table
  *
- * Note: Charset dependent version of 'mht_1strlowerhashTaken' function
+ * Note:
+ *   - charset dependent version of mht_1strlowerhash
  */
 unsigned int
 intl_identifier_mht_1strlowerhash (const void *key, const unsigned int ht_size)
