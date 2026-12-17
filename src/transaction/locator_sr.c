@@ -18341,6 +18341,10 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
 			    FUNC_PRED_UNPACK_INFO * func_preds, UPDATE_INPLACE_STYLE force_in_place, bool dont_check_fk)
 {
   const bool use_page_logging = locator_bulk_use_page_logging (thread_p, class_oid);
+  /* Replication logs a row's OOS values with the row, from what finalizing the row published (thread_p->oos_oids and
+   * the transaction's OOS insert LSAs), and finalizing the next row replaces that. Under replication a row with OOS
+   * values is therefore finalized right before its own insert, alone, as a big record is inserted. */
+  const bool inserts_oos_rows_alone = log_does_allow_replication ();
   int error_code = NO_ERROR;
   size_t accumulated_records_size = 0;
   size_t heap_max_page_size;
@@ -18372,6 +18376,10 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
   for (auto &row : recdes)
     {
       RECDES pending = row.get_recdes ();
+      if (inserts_oos_rows_alone && heap_recdes_contains_oos (&pending))
+	{
+	  continue;
+	}
       error_code = heap_oos_finalize_record (thread_p, class_oid, &pending, &row);
       if (error_code != NO_ERROR)
         {
@@ -18394,7 +18402,19 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
       local_record = recdes[i].get_recdes ();
       // Loop until we insert all records.
 
-      if (heap_is_big_length (local_record.length))
+      if (inserts_oos_rows_alone && heap_recdes_contains_oos (&local_record))
+	{
+	  scan_cache->cache_last_fix_page = false;
+	  error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &local_record, has_index,
+					     op_type, scan_cache, force_count, pruning_type, pcontext, func_preds,
+					     force_in_place, NULL, force_flags, false, &recdes[i]);
+	  if (error_code != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error_code;
+	    }
+	}
+      else if (heap_is_big_length (local_record.length))
 	{
 	  scan_cache->cache_last_fix_page = false;
 	  // We insert other records normally.
