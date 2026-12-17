@@ -24,6 +24,7 @@
 
 #include "arithmetic.h"
 
+
 #include "config.h"
 #include "crypt_opfunc.h"
 #include "db_date.h"
@@ -59,6 +60,9 @@
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+/* the largest k for which 10^k is a double exactly (5^k fits the 53-bit significand) */
+#define EXACT_POW10_MAX 22
 
 
 #if defined (SUPPRESS_STRLEN_WARNING)
@@ -2061,16 +2065,16 @@ round_double (double num, double integer)
       return num;
     }
 
-  if (integer < 0)
+  if (integer < -DBL_MAX_10_EXP)
+    {
+      /* as truncate_double (): past the largest double the inverse is 0, and 0 / 0 gave NaN */
+      return 0.0;
+    }
+  if (integer < 0 && integer >= -EXACT_POW10_MAX)
     {
       /* as truncate_double (): divide by the exact power of ten (10^-k gave 99999.99999999999 for 100001 to -5
-       * places, and NaN past the largest double) */
+       * places) */
       const double scale_down = pow (10, -integer);
-
-      if (!FINITE (scale_down))
-	{
-	  return 0.0;
-	}
       const double quotient = num / scale_down;
 
       if (round (quotient) == quotient)
@@ -3301,25 +3305,23 @@ truncate_double (double num, double integer)
       return num;
     }
 
-  if (integer < 0)
+  if (integer < -DBL_MAX_10_EXP)
     {
-      /* places left of the point: divide by the power of ten, which is exact up to 10^22, rather than multiply by
-       * its inexact inverse (100001 cut to -5 places came out 99999.99999999999); past the largest double every
-       * digit is cut */
+      /* a place past the largest double cuts every digit (its power of ten has no double, and its inverse is 0) */
+      return 0.0;
+    }
+  if (integer < 0 && integer >= -EXACT_POW10_MAX)
+    {
+      /* places left of the point, where the power of ten is exact: divide by it rather than multiply by its inexact
+       * inverse (100001 cut to -5 places came out 99999.99999999999).  Past 10^22 neither is exact, and the inverse
+       * is kept below, which leaves a multiple of the place as it is (5e24 cut to -24 places). */
       const double scale_down = pow (10, -integer);
-      double quotient;
+      const double quotient = num / scale_down;
 
-      if (!FINITE (scale_down))
-	{
-	  return 0.0;
-	}
-      quotient = num / scale_down;
       result = (num > 0) ? floor (quotient) : ceil (quotient);
       if (result == quotient)
 	{
-	  /* nothing to cut: past 10^22 the power of ten is not exact either, and multiplying back would move the
-	   * last digit of a value that is already a multiple of it (5e24 cut to -24 places) */
-	  return num;
+	  return num;		/* nothing to cut */
 	}
       return (result == 0) ? 0.0 : result * scale_down;
     }
