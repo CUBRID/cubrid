@@ -5401,13 +5401,13 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    {false, {.i = 1}},
    {false, {.i = 1}},
    NULL_SYSPRM_PARAM_VALUE,
-   {false, {.i = 1}},
 #endif
+   /* lower limit 1, not the core count: prm_tune_parameters () raises a value below the core count to it */
+   {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -5420,13 +5420,13 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = (int) cubthread::system_core_count () * PRM_REQUEST_CONCURRENCY_PER_CORE}},
    {false, {.i = (int) cubthread::system_core_count () * PRM_REQUEST_CONCURRENCY_PER_CORE}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    {false, {.i = 1}},
    {false, {.i = 1}},
    NULL_SYSPRM_PARAM_VALUE,
-   {false, {.i = 1}},
 #endif
+   /* lower limit 1, not the core count: prm_tune_parameters () raises a value below the core count to it */
+   {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -11113,6 +11113,13 @@ prm_tune_parameters (void)
 	  max_value = std::min (system_cpu_count * PRM_REQUEST_CONCURRENCY_PER_CORE,
 				std::min (client_limit, CSS_MAX_CLIENT_COUNT / 2));
 	  sprintf (newval, "%d", std::max (system_cpu_count, max_value));
+	  (void) prm_set (max_request_concurrency_prm, newval, false);
+	}
+      /* the request worker pool gives each core a share of max_request_concurrency, and a core needs at least one */
+      /* slot. raise a value below the core count to the core count, as the concurrency slot daemon does at run time */
+      if (PRM_GET_INT (max_request_concurrency_prm->value) < system_cpu_count)
+	{
+	  sprintf (newval, "%d", system_cpu_count);
 	  (void) prm_set (max_request_concurrency_prm, newval, false);
 	}
       /* max_request_worker is an absolute lazy hard cap. keep its default at CSS_MAX_CLIENT_COUNT. the worker pool */

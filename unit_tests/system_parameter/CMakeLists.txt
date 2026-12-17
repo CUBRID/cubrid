@@ -22,6 +22,7 @@ set (TEST_SYSTEM_PARAMETER_SRC
   test_main.cpp
   test_system_parameter.cpp
   test_size_time_string.cpp
+  test_request_parameters.cpp
   )
 SET_SOURCE_FILES_PROPERTIES(
   ${TEST_SYSTEM_PARAMETER_SRC}
