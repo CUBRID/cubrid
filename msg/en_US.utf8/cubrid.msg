@@ -1575,35 +1575,38 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
 
 1433 Cannot prepare the transaction: %1$d transactions are already prepared and wait for their decision. Raise up max_prepared_transactions parameter.
-
 1434 The out-of-row value with head OOS OID %1$d|%2$d|%3$d of the change logged at %4$lld|%5$d cannot be read from the log or the OOS file for CDC or flashback.
-
 1435 Database %1$s was not copied: its stand-alone vacuum stopped before it processed the whole log, and the copy, which starts with a new log, would lose the work left in it. Check the vacuum error in the error log and run copydb again.
-
 1436 Object %1$d|%2$d|%3$d of class %4$s references a broken out-of-row storage (OOS) value: %5$s.
 
 1437 The out-of-row storage (OOS) value chain at head OOS OID %1$d|%2$d|%3$d (value length %4$d) in OOS file %5$d|%6$d of class %7$s is not referenced by any record.
 
 1438 The check for out-of-row storage (OOS) value chains that no record references was skipped: %1$s.
+1439 The unload file's LOB charset (%1$s) differs from this database (%2$s); load aborted.
+1440 LOB locator is not authorized for the current user or session.
+1441 The LOB sidecar file is missing, or a reference in the load file is not in it.
+1442 The LOB value this locator refers to no longer exists; fetch the row again.
 
-1439 Package "%1$s" already exists.
-1440 Package Body "%1$s" already exists.
-1441 Package "%1$s" does not exist.
-1442 Package Body "%1$s" does not exist.
-1443 Package compile error: %1$s
-1444 The owner or a member of DBA group can %1$s a package.
-1445 Dropping a system generated package is not allowed.
-1446 Package procedure's unique name must be shorter than 255 bytes.
-1447 Duplicate package name '%1$s' in the name list.
+1443 The transaction is prepared to commit and waits for its decision: only COMMIT or ROLLBACK is accepted.
 
-1448 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+1444 Package "%1$s" already exists.
+1445 Package Body "%1$s" already exists.
+1446 Package "%1$s" does not exist.
+1447 Package Body "%1$s" does not exist.
+1448 Package compile error: %1$s
+1449 The owner or a member of DBA group can %1$s a package.
+1450 Dropping a system generated package is not allowed.
+1451 Package procedure's unique name must be shorter than 255 bytes.
+1452 Duplicate package name '%1$s' in the name list.
 
-1449 %1$s cannot be applied to package routine '%2$s'.
-1450 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
-1451 Creating a system generated package or its body is not allowed.
-1452 Altering a system generated package is not allowed.
+1453 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
 
-1453 Last Error
+1454 %1$s cannot be applied to package routine '%2$s'.
+1455 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1456 Creating a system generated package or its body is not allowed.
+1457 Altering a system generated package is not allowed.
+
+1458 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -1750,7 +1753,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 116 invalid use of chr\n  CHR ( number [using charset] )\n
 117 invalid use of charset\n  CHARSET ( expression )\n
 118 invalid use of collation\n  COLLATION ( expression )\n
-119 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
+119 invalid use of cfile_to_char\n  CFILE_TO_CHAR ( expression [using charset] )\n
 120 invalid use of index_prefix\n  INDEX_PREFIX ( expression, expression, expression )\n
 121 Incorrect usage of UNION and ORDER BY
 122 Expecting ON. Outer Joins require join condition.
@@ -1772,7 +1775,8 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 139 Precision cannot be specified for argument types and return types ​​of stored procedures and functions.
 140 FILL_FACTOR argument must be between %1$d and %2$d.
 141 Length of a sensitivity label name must be between 1 and %1$d bytes.
-142 invalid create package.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
+142 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
+143 invalid create package.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.
@@ -2131,6 +2135,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 350 %1$s is specified more than once for a sensitivity label.
 351 GRADE is required for a sensitivity label.
 352 Column "%1$s" of "%2$s" is specified more than once for a sensitivity label.
+353 CLOB literal exceeds 1 GiB. Values over 1 GiB can be loaded with CLOB_FROM_FILE or CFILE_TO_CLOB (up to 4 GiB).
+354 BLOB literal exceeds 128 MiB. Values over 128 MiB can be loaded with BLOB_FROM_FILE or BFILE_TO_BLOB (up to 4 GiB).
 
 353 Package "%1$s" does not exist.
 354 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.

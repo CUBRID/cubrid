@@ -262,6 +262,7 @@ pl_connect_server_uds (const char *db_name, SOCKET & out)
   if (IS_INVALID_SOCKET (sockfd))
     {
       out = INVALID_SOCKET;
+      return ER_SP_CANNOT_CONNECT_PL_SERVER;
     }
 
   int slen = sizeof (sock_addr);
@@ -272,6 +273,7 @@ pl_connect_server_uds (const char *db_name, SOCKET & out)
   int success = connect (sockfd, (struct sockaddr *) &sock_addr, slen);
   if (success < 0)
     {
+      pl_disconnect_server (sockfd);
       out = INVALID_SOCKET;
       return ER_SP_CANNOT_CONNECT_PL_SERVER;
     }
@@ -327,6 +329,7 @@ pl_connect_server_tcp (int server_port, SOCKET & out)
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_TCP_HOST_NAME_ERROR, 2, server_host,
 			       HOSTS_FILE);
 	  out = INVALID_SOCKET;
+	  return ER_SP_CANNOT_CONNECT_PL_SERVER;
 	}
       memcpy ((void *) &tcp_srv_addr.sin_addr, (void *) hp->h_addr, hp->h_length);
     }
@@ -348,6 +351,7 @@ pl_connect_server_tcp (int server_port, SOCKET & out)
   success = connect (sockfd, saddr, slen);
   if (success < 0)
     {
+      pl_disconnect_server (sockfd);
       out = INVALID_SOCKET;
       return ER_SP_CANNOT_CONNECT_PL_SERVER;
     }

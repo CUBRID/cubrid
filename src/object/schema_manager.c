@@ -4159,11 +4159,15 @@ sm_get_class_with_statistics (MOP classop)
 	}
     }
 
-  /* a cached histogram is valid only with the class statistics it was read with. Statistics sent again also count:
-   * the server sends them on every request while their time stamp is 0, and that 0 equals the 0 of the empty
-   * cache CREATE TABLE leaves, so comparing time stamps alone would keep the empty cache */
+  /* a cached histogram is valid only with the class statistics it was read with: every path that writes a
+   * histogram changes the time stamp of the class statistics. The server sends the statistics again on every
+   * request while their time stamp is 0; a cache read from the catalog under that 0 that found no histogram stays,
+   * or each compilation would look every column up in the catalog again (CBRD-28113). A cache that found
+   * histograms under that 0 (a class analyzed while empty keeps the ones written before) and the empty cache
+   * CREATE TABLE leaves are replaced whenever statistics are sent again (from_catalog false) */
   if (class_->histogram != NULL
-      && (updated || class_->histogram->class_stats_time_stamp != STATS_CLASS_TIME_STAMP (class_->stats)))
+      && (class_->histogram->class_stats_time_stamp != STATS_CLASS_TIME_STAMP (class_->stats)
+	  || (updated && !class_->histogram->from_catalog)))
     {
       stats_free_histogram_and_init_and_set_null (class_->histogram);
     }
@@ -13698,6 +13702,7 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
   bool drop_labels = false;
   MOP save_user, owner;
   DB_OBJECT *histogram_obj = NULL;
+  bool has_histogram = false;
   int au_save;
   int save;
   bool is_au_disabled = false;
@@ -13813,8 +13818,16 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
 	}
     }
 
+  /* one request tells whether any column has a row: a partition or a table never analyzed has none, and the loop
+   * would ask the server once per column for nothing (CBRD-28750) */
+  error = sm_class_has_histograms (op, &has_histogram);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
   AU_SAVE_AND_DISABLE (au_save);
-  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+  for (att = has_histogram ? class_->attributes : NULL; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
     {
 
       /* class_of, key_attr */
@@ -15755,6 +15768,100 @@ error_exit:
   return error;
 }
 
+
+/*
+ * sm_class_has_histograms () - tell whether any attribute of a class has a _db_histogram row
+ *   return: error code
+ *   classop(in): class
+ *   has_histogram(out): true when at least one attribute has a row
+ *
+ * Note: one server request for all the attributes (obj_count_catalog_keys ()), read without a lock like
+ *       smt_check_histogram_exist (). A caller that drops the rows still looks each one up with its own lock when
+ *       this says there is one; when it says there is none, looking each attribute up asked the server once per
+ *       attribute for nothing, which made DROP TABLE of a wide partitioned table take most of its time
+ *       (CBRD-28750: about 3,300 requests for 100 columns and 32 partitions).
+ */
+int
+sm_class_has_histograms (MOP classop, bool * has_histogram)
+{
+  int error = NO_ERROR;
+  int au_save;
+  SM_CLASS *class_ = NULL;
+  SM_ATTRIBUTE *att;
+  DB_OBJECT *histogram_class;
+  const char *search_attrs[2] = { "class_of", "key_attr" };
+  DB_VALUE *values = NULL;
+  const DB_VALUE **value_ptrs = NULL;
+  int n_found = 0;
+  int n_keys = 0;
+  int k;
+
+  *has_histogram = false;
+
+  /* _db_histogram is an internal catalog: read it bypassing user authorization (CBRD-26667) */
+  AU_SAVE_AND_DISABLE (au_save);
+
+  error = au_fetch_class (classop, &class_, AU_FETCH_READ, AU_SELECT);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      n_keys++;
+    }
+  if (n_keys == 0)
+    {
+      goto end;
+    }
+
+  histogram_class = sm_find_class (CT_HISTOGRAM_NAME);
+  if (histogram_class == NULL)
+    {
+      error = ER_BO_MISSING_OR_INVALID_CATALOG;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      goto end;
+    }
+
+  values = (DB_VALUE *) malloc ((size_t) n_keys * 2 * sizeof (DB_VALUE));
+  value_ptrs = (const DB_VALUE **) malloc ((size_t) n_keys * 2 * sizeof (DB_VALUE *));
+  if (values == NULL || value_ptrs == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1,
+	      (size_t) n_keys * 2 * (sizeof (DB_VALUE) + sizeof (DB_VALUE *)));
+      goto end;
+    }
+
+  /* the names point into class_: the keys are built from them before anything can decache the class */
+  for (k = 0, att = class_->attributes; att != NULL && k < n_keys; att = (SM_ATTRIBUTE *) att->header.next, k++)
+    {
+      db_make_object (&values[2 * k], classop);
+      db_make_string (&values[2 * k + 1], att->header.name);
+      value_ptrs[2 * k] = &values[2 * k];
+      value_ptrs[2 * k + 1] = &values[2 * k + 1];
+    }
+
+  error = obj_count_catalog_keys (histogram_class, 2, search_attrs, value_ptrs, n_keys, &n_found);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+  *has_histogram = (n_found > 0);
+
+end:
+  AU_RESTORE (au_save);
+  if (values != NULL)
+    {
+      free_and_init (values);
+    }
+  if (value_ptrs != NULL)
+    {
+      free_and_init (value_ptrs);
+    }
+
+  return error;
+}
 
 int
 sm_drop_histogram (MOP classop, const char *attr_name)

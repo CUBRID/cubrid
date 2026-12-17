@@ -94,6 +94,33 @@ struct stats_ndv_sketch_set
 
 namespace
 {
+  /*
+   * attrinfo_value_at () - the value of the c-th requested attribute of the row heap_attrinfo_read_dbvalues () read
+   *   return: the value, or what heap_attrinfo_access () returns for attrid
+   *   attr_info(in): started with the requested attribute ids
+   *   c(in): position of the attribute in the requested ids
+   *   attrid(in): the c-th requested attribute id
+   *
+   * Note: heap_attrinfo_start () fills values[] in the order of the requested ids, and the recache that follows a
+   *       class representation change keeps that order, so values[c] is the c-th attribute. heap_attrinfo_access ()
+   *       looks the id up from the start of values[] for each column of each row, which is half the column count
+   *       squared per row (CBRD-28750). Anything else (a position past the values, another id there, a value not
+   *       read) takes heap_attrinfo_access () and its error.
+   */
+  DB_VALUE *
+  attrinfo_value_at (HEAP_CACHE_ATTRINFO *attr_info, int c, ATTR_ID attrid)
+  {
+    if (c >= 0 && c < attr_info->num_values)
+      {
+	HEAP_ATTRVALUE *value = &attr_info->values[c];
+	if (value->attrid == attrid && value->state != HEAP_UNINIT_ATTRVALUE)
+	  {
+	    return &value->dbvalue;
+	  }
+      }
+    return heap_attrinfo_access (attrid, attr_info);
+  }
+
   /* value category derived from the attribute domain type */
   enum class value_category
   {
@@ -1354,7 +1381,7 @@ namespace
 		  {
 		    if (cols[c] != NULL)
 		      {
-			cols[c]->feed (heap_attrinfo_access (attr_ids[c], &attr_info));
+			cols[c]->feed (attrinfo_value_at (&attr_info, c, attr_ids[c]));
 		      }
 		  }
 	      }
@@ -2666,7 +2693,7 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 	    {
 	      continue;
 	    }
-	  DB_VALUE *v = heap_attrinfo_access (attr_ids[i], &attr_info);
+	  DB_VALUE *v = attrinfo_value_at (&attr_info, i, attr_ids[i]);
 	  if (v == NULL || DB_IS_NULL (v))
 	    {
 	      continue;		/* NULLs do not feed the NDV reservoir */

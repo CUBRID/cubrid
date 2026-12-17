@@ -66,7 +66,7 @@ namespace parallel_index_scan
 	return ER_FAILED;
       }
 
-    if (btree_glean_root_header_info (thread_p, root_header, &m_btid_int, true) != NO_ERROR)
+    if (btree_glean_root_header_info (thread_p, root_page, root_header, &m_btid_int, true) != NO_ERROR)
       {
 	pgbuf_unfix_and_init (thread_p, root_page);
 	return ER_FAILED;

@@ -160,7 +160,7 @@ public class ExecuteThread extends Thread {
         /* main routine handling stored procedure */
         Header header = null;
         try {
-            while (!Thread.interrupted()) {
+            while (true) {
                 try {
                     header = listenCommand();
                     switch (header.code) {
@@ -289,6 +289,9 @@ public class ExecuteThread extends Thread {
         serverSideSqlForbidden = false;
 
         ByteBuffer inputBuffer = receiveBuffer();
+
+        /* an earlier routine, or a thread it started, may have set the interrupt status */
+        Thread.interrupted();
 
         unpacker.setBuffer(inputBuffer);
 
