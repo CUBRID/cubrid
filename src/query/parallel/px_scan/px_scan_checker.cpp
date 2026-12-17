@@ -25,6 +25,7 @@
 #include "px_sp_eligibility.hpp"
 
 #include "dbtype_def.h"
+#include "dbtype.h"
 #include "error_manager.h"
 #include "regu_var.hpp"
 #include "storage_common.h"
@@ -379,6 +380,39 @@ namespace parallel_scan
     return result;
   }
 
+  /* a seeded RAND, DRAND, RANDOM or DRANDOM call whose seed is fixed in the statement: the call keeps one generator
+   * in its node and the rows take its sequence (fetch_op_rand ()), and each worker's copy of the node would start
+   * the sequence again (CBRD-28149) */
+  static bool
+  is_fixed_seed_rand (const ARITH_TYPE *arg)
+  {
+    if (arg->opcode != T_RAND && arg->opcode != T_RANDOM && arg->opcode != T_DRAND && arg->opcode != T_DRANDOM)
+      {
+	return false;
+      }
+
+    /* the third operand is 1 when the call reseeds on every evaluation and 0 when it keeps one generator; an
+     * unseeded call has none (pt_make_regu_rand ()) */
+    const REGU_VARIABLE *reseeds = arg->thirdptr;
+    if (reseeds == nullptr)
+      {
+	return false;
+      }
+
+    const DB_VALUE *value = nullptr;
+    if (reseeds->type == TYPE_CONSTANT)
+      {
+	value = reseeds->value.dbvalptr;
+      }
+    else if (reseeds->type == TYPE_DBVAL)
+      {
+	value = &reseeds->value.dbval;
+      }
+
+    /* anything but a known nonzero value keeps the generator, as fetch_rand_reseeds () reads it */
+    return value == nullptr || DB_IS_NULL (value) || db_get_int (value) == 0;
+  }
+
   template <bool is_outptr_list>
   possible_flags check (ARITH_TYPE *arg)
   {
@@ -393,7 +427,7 @@ namespace parallel_scan
     result |= check<is_outptr_list> (arg->pred);
     /* also listed in qo_check_serial_block_expr () (query_planner.c) */
     if (arg->opcode == T_TRACE_STATS || arg->opcode == T_EVALUATE_VARIABLE || arg->opcode == T_DEFINE_VARIABLE
-	|| regu_opcode_may_wait (arg->opcode))
+	|| regu_opcode_may_wait (arg->opcode) || is_fixed_seed_rand (arg))
       {
 	set_flag (result, CANNOT_PARALLEL_SCAN);
       }
