@@ -1095,7 +1095,7 @@ send:
     else
       {
 	assert (er_errid () != NO_ERROR);
-	if (err_when_not_found)
+	if (err_when_not_found || jsp_is_lookup_failure (er_errid ()))
 	  {
 	    err = er_errid();
 	  }
