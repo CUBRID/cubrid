@@ -23463,14 +23463,6 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	    }
 	}
 
-      if ((xasl->instnum_pred != NULL || xasl->instnum_flag & XASL_INSTNUM_FLAG_EVAL_DEFER)
-	  && pt_has_analytic (parser, select_node) && !XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT))
-	{
-	  /* we have an inst_num() which should not get evaluated in the initial fetch(processing stage)
-	   * qexec_execute_analytic(post-processing stage) will use it in the final sort */
-	  xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC;
-	}
-
       /* union fields for BUILDLIST_PROC_NODE - BUILDLIST_PROC */
       if (select_node->info.query.q.select.group_by)
 	{
@@ -23557,6 +23549,15 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
   if (!xasl)
     {
       goto exit_on_error;
+    }
+
+  /* decided after CONNECT BY is set: its inst_num() predicate is generated there */
+  if ((xasl->instnum_pred != NULL || xasl->instnum_flag & XASL_INSTNUM_FLAG_EVAL_DEFER)
+      && pt_has_analytic (parser, select_node) && !XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT))
+    {
+      /* we have an inst_num() which should not get evaluated in the initial fetch(processing stage)
+       * qexec_execute_analytic(post-processing stage) will use it in the final sort */
+      xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC;
     }
 
   /* convert instnum to key limit (optimization) */
