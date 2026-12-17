@@ -10716,6 +10716,10 @@ mq_check_vclass_for_insert (PARSER_CONTEXT * parser, PT_NODE * query_spec)
  *   statement(in): statement
  *   arg(in):
  *   continue_walk(in):
+ *
+ * Note: An INSERT, or a MERGE with only an INSERT clause, cannot insert into a rewritten target, so one whose target
+ *       would need the rewrite is refused here. A MERGE with an UPDATE clause has its target rewritten as for UPDATE,
+ *       and mq_translate_merge () refuses it later if it has an INSERT clause too.
  */
 static PT_NODE *
 mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement, void *void_arg, int *continue_walk)
@@ -10790,6 +10794,7 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	  PT_NODE *subquery = NULL;
 	  PT_NODE *entity = (*spec)->info.spec.flat_entity_list;
 	  PT_NODE *vclass_entity = NULL;
+	  PT_NODE *rewrite_entity = NULL;
 	  /* rewrite if multiple entities */
 	  bool multiple_entity = (entity != NULL && entity->next != NULL);
 	  bool rewrite = false, has_vclass = false;
@@ -10820,6 +10825,10 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 		    {
 		      /* rewrite if multiple queries in view spec */
 		      rewrite = true;
+		      if (rewrite_entity == NULL)
+			{
+			  rewrite_entity = entity;
+			}
 		    }
 		}
 
@@ -10854,10 +10863,14 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	       * ... ADD QUERY, or a view over such a view), so there is no single class to insert into. Kept as it is,
 	       * the view would be translated to its first query only: the ON condition would match against the rows of
 	       * that query alone and every row not matched would be inserted into its class. With an UPDATE clause the
-	       * target is rewritten as a derived table below and the statement is refused later on. */
+	       * target is rewritten as a derived table below: it is updated through it if there is no INSERT clause, and
+	       * mq_translate_merge () refuses the statement if there is one. The message is the one mq_translate_merge ()
+	       * gives, not the MULTIPLE_INSERT_TARGETS of INSERT, so that every MERGE into such a view is refused with the
+	       * same message. It names the view of more than one query, or the first view if the rewrite comes from a
+	       * spec of more than one class. */
 	      assert (vclass_entity != NULL);
 	      PT_ERRORmf (parser, *spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VCLASS_NOT_UPDATABLE,
-			  db_get_class_name (vclass_entity->info.name.db_object));
+			  db_get_class_name ((rewrite_entity != NULL ? rewrite_entity : vclass_entity)->info.name.db_object));
 	      return statement;
 	    }
 
