@@ -9008,6 +9008,11 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
 	  dt = parser_new_node (parser, PT_DATA_TYPE);
 	  if (dt)
 	    {
+	      if (node->data_type)
+		{
+		  parser_free_tree (parser, node->data_type);
+		}
+
 	      dt->type_enum = PT_TYPE_OBJECT;
 	      node->data_type = dt;
 	      dt->info.data_type.entity = parser_copy_tree (parser, node->info.insert.spec->info.spec.flat_entity_list);
