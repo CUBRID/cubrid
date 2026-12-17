@@ -8015,9 +8015,10 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
       ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
     }
   request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_PTR_SIZE * net_Deferred_end_queries_count;
-  if (!IS_QUERY_EXECUTE_WITH_COMMIT (flag))
+  /* emptied before the request, because a stored procedure it calls closes queries of its own meanwhile.
+   * A request of a statement that has to fail is not sent (net_client_check_stmt_fail ()), so the queries stay. */
+  if (!IS_QUERY_EXECUTE_WITH_COMMIT (flag) && !er_stmt_fail_blocks_request ())
     {
-      /* emptied before the request, because a stored procedure it calls closes queries of its own meanwhile */
       net_Deferred_end_queries_count = 0;
     }
 
