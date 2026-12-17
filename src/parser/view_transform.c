@@ -7839,10 +7839,14 @@ mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  //   cte2 as (select c1, c2 from cte1)                       : directly = 1, indirectly = 0
 	  // select /*+ recompile */ c1, c2 from cte2;
 	  //
-	  (void) parser_walk_tree (parser, node_pointer->info.cte.non_recursive_part, mq_count_cte_references,
-				   node_pointer, pt_continue_walk, NULL);
-	  (void) parser_walk_tree (parser, node_pointer->info.cte.recursive_part, mq_count_cte_references,
-				   node_pointer, pt_continue_walk, NULL);
+	  /* a recursive CTE is run once, so the CTEs it refers to are counted only when it is referenced first. */
+	  if (node_pointer->info.cte.recursive_part == NULL || node_pointer->info.cte.referenced_count == 0)
+	    {
+	      (void) parser_walk_tree (parser, node_pointer->info.cte.non_recursive_part, mq_count_cte_references,
+				       node_pointer, pt_continue_walk, NULL);
+	      (void) parser_walk_tree (parser, node_pointer->info.cte.recursive_part, mq_count_cte_references,
+				       node_pointer, pt_continue_walk, NULL);
+	    }
 
 	  node_pointer->info.cte.referenced_count++;
 	}
