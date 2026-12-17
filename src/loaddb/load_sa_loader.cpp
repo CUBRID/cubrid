@@ -28,11 +28,15 @@
 #include <fcntl.h>
 #include <fstream>
 #include <new>
+#include <string>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 #if defined (WINDOWS)
 #include <io.h>
 #else
@@ -48,6 +52,7 @@
 #include "elo.h"
 #include "environment_variable.h"
 #include "execute_schema.h"
+#include "heap_file.h"
 #include "intl_support.h"
 #include "language_support.h"
 #include "load_class_registry.hpp"
@@ -76,6 +81,9 @@
 #include "work_space.h"
 #include "schema_system_catalog_constants.h"
 
+#include <algorithm>
+#include <string>
+
 #if !defined(SA_MODE)
 #error Does not belong to SA_MODE
 #endif
@@ -83,6 +91,10 @@
 using namespace cubload;
 
 const std::size_t LDR_MAX_ARGS = 32;
+
+static bool ldr_internal_lob_sidecar_loaded = false;
+static bool ldr_internal_lob_sidecar_available = false;
+static internal_lob_sidecar_map ldr_internal_lob_sidecar;
 
 /* filter out ignorable errid */
 #define FILTER_OUT_ERR_INTERNAL(err, expr)                              \
@@ -474,6 +486,9 @@ struct ldr_context
 static bool skip_current_class = false;
 static bool skip_current_instance = false;
 
+/* Internal LOB chains of rows not flushed yet: a dropped row or an ignored flush failure must delete them. */
+static std::vector<INTERNAL_LOB_LOCATOR> ldr_Lob_pending;
+static size_t ldr_Lob_row_start = 0;
 /*
  * What the syntax-checking walk counts. A row of a valid class answers for its own errors
  * and counts once. A class that cannot take rows - unknown, or none given - refuses every
@@ -621,8 +636,8 @@ static DB_VALUE ldr_timestamptz_tmpl;
 static DB_VALUE ldr_datetime_tmpl;
 static DB_VALUE ldr_datetimeltz_tmpl;
 static DB_VALUE ldr_datetimetz_tmpl;
-static DB_VALUE ldr_blob_tmpl;
-static DB_VALUE ldr_clob_tmpl;
+static DB_VALUE ldr_bfile_tmpl;
+static DB_VALUE ldr_cfile_tmpl;
 static DB_VALUE ldr_bit_tmpl;
 static DB_VALUE ldr_json_tmpl;
 
@@ -658,6 +673,8 @@ static int ldr_destroy (LDR_CONTEXT *context, int err);
 static int ldr_init (load_args *args);
 static void ldr_init_driver ();
 static int ldr_final (void);
+static int ldr_internal_lob_sidecar_load (const std::string &object_file);
+static void ldr_internal_lob_sidecar_clear ();
 
 /* Statistics updating/retrieving functions */
 static void ldr_stats (int *errors, int64_t *objects, int *defaults, int64_t *lastcommit, int *fails);
@@ -709,6 +726,10 @@ static void idmap_final (void);
 static int idmap_grow (int size);
 static int ldr_assign_class_id (DB_OBJECT *class_, int id);
 static DB_OBJECT *ldr_find_class (const char *class_name);
+static DB_OBJECT *ldr_find_class_by_name (const char *class_name);
+static DB_OBJECT *ldr_find_partitioned_table (DB_OBJECT *class_);
+static bool ldr_is_repartition_target (DB_OBJECT *table, const std::string &partition_name);
+static DB_OBJECT *ldr_lock_class (DB_OBJECT *class_);
 static int ldr_find_class_by_query (const char *name, char *buf, int buf_size);
 static DB_OBJECT *ldr_get_class_from_id (int id);
 static void ldr_clear_context (LDR_CONTEXT *context);
@@ -746,8 +767,12 @@ static int ldr_sys_user_db_generic (LDR_CONTEXT *context, const char *str, size_
 static int ldr_sys_class_db_generic (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_int_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
 static int ldr_str_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
+static int ldr_str_db_clob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
+static int ldr_internal_lob_ref_db_lob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_bstr_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
+static int ldr_bstr_db_blob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_xstr_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
+static int ldr_xstr_db_blob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 
 static int ldr_numeric_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
 static int ldr_double_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
@@ -784,6 +809,7 @@ static void ldr_flush_ignored_handler (MOP mop);
 static int check_commit (LDR_CONTEXT *context);
 static void ldr_restore_pin_and_drop_obj (LDR_CONTEXT *context, bool drop_obj);
 static void ldr_clear_ctor_values (LDR_CONTEXT *context);
+static int ldr_delete_pending_internal_lobs (LDR_CONTEXT *context, size_t from);
 static int ldr_finish_context (LDR_CONTEXT *context);
 static int ldr_refresh_attrs (LDR_CONTEXT *context);
 static int update_default_count (CLASS_TABLE *table, OID *oid);
@@ -1001,6 +1027,7 @@ error_exit:
   {
     // moved from grammar file;
     skip_current_instance = false;
+    ldr_Lob_row_start = ldr_Lob_pending.size ();
 
     ldr_clear_ctor_values (ldr_Current_context);
 
@@ -1149,6 +1176,7 @@ error_exit:
 	  case LDR_XSTR:
 	  case LDR_ELO_INT:
 	  case LDR_ELO_EXT:
+	  case LDR_INTERNAL_LOB_REF:
 	  case LDR_SYS_USER:
 	  case LDR_SYS_CLASS:
 	  {
@@ -1227,8 +1255,16 @@ error_exit:
 	  }
       }
 
-    ldr_restore_pin_and_drop_obj (ldr_Current_context, ((ldr_Current_context->err_count != 0) || (err != NO_ERROR))
-				  || skip_current_instance);
+    {
+      bool drop_obj = (ldr_Current_context->err_count != 0) || (err != NO_ERROR) || skip_current_instance;
+
+      ldr_restore_pin_and_drop_obj (ldr_Current_context, drop_obj);
+      if (drop_obj && ldr_delete_pending_internal_lobs (ldr_Current_context, ldr_Lob_row_start) != NO_ERROR
+	  && err == NO_ERROR)
+	{
+	  err = er_errid ();
+	}
+    }
     CHECK_ERR (err, err);
 
     if (ldr_Current_context->valid && !ldr_Current_context->err_count && !skip_current_instance)
@@ -1264,6 +1300,8 @@ error_exit:
 				ws_decache_all_instances (ldr_Current_context->cls);
 			      }
 			  }
+			/* flushed rows own their chains; the server deleted those of rows it refused */
+			ldr_Lob_pending.clear ();
 			CHECK_ERR (err, er_errid ());
 		      }
 		  }
@@ -1722,8 +1760,185 @@ ldr_assign_class_id (DB_OBJECT *class_, int id)
  *   This uses the ldr_Hint* arrays global arrays. The lock that we require
  *   is setup once in ldr_init_loader().
  */
+/*
+ * ldr_find_class - find the class that the rows of a class name of the object file are loaded into
+ *    return: the class, NULL when there is none
+ *    class_name(in): a class name of the object file
+ *
+ * Note: Without --repartitioning, it is the class of the name. With it, when the class is a partition, or when the
+ *       name is missing and is the name of a partition (<table>__p__<partition>) of a table that exists, the rows are
+ *       loaded into that table instead, as in server_class_installer::locate_class (). A partitioned table routes
+ *       them to its partitions; a row of no partition fails. --repartitioning=LIST limits this to the tables of LIST
+ *       and to the partition names of LIST.
+ *       Unlike the server, the loader does not check a row against the partition of its name first: the server
+ *       searches all partitions for the row of a partition as well (partition_prune_insert ()).
+ */
 static DB_OBJECT *
 ldr_find_class (const char *class_name)
+{
+  static const char partition_infix[] = "__p__";
+  DB_OBJECT *class_ = NULL;
+  DB_OBJECT *target = NULL;
+  const char *found_name = NULL;
+
+  if (ldr_Current_context == NULL || ldr_Current_context->args == NULL || !ldr_Current_context->args->repartitioning)
+    {
+      return ldr_find_class_by_name (class_name);
+    }
+
+  class_ = ldr_find_class_by_name (class_name);
+  if (class_ != NULL)
+    {
+      target = ldr_find_partitioned_table (class_);
+      found_name = sm_get_ch_name (class_);
+      if (target != NULL && found_name != NULL && ldr_is_repartition_target (target, found_name))
+	{
+	  return ldr_lock_class (target);
+	}
+      return class_;
+    }
+
+  if (class_name == NULL || class_name[0] == '\0')
+    {
+      return NULL;
+    }
+
+  /* a missing name: the longest part before a "__p__" that names a class, since a table name may hold "__p__";
+   * searched in lower case, as the server searches the names it lowers */
+  std::vector<char> lower_buf (intl_identifier_lower_string_size (class_name) + 1);
+  intl_identifier_lower (class_name, lower_buf.data ());
+  const std::string name (lower_buf.data ());
+  const std::size_t dot = name.find ('.');
+  const std::size_t name_offset = (dot != std::string::npos) ? dot + 1 : 0;
+
+  for (std::size_t pos = name.rfind (partition_infix); pos != std::string::npos && pos > name_offset;
+       pos = name.rfind (partition_infix, pos - 1))
+    {
+      const std::string table_name = name.substr (0, pos);
+
+      er_clear ();
+      DB_OBJECT *table = ldr_find_class_by_name (table_name.c_str ());
+      if (table == NULL)
+	{
+	  continue;
+	}
+
+      found_name = sm_get_ch_name (table);
+      if (found_name == NULL)
+	{
+	  break;
+	}
+
+      /* the name --repartitioning=LIST gives the partition (see ldr_resolve_repartition_tables) */
+      const std::string partition_name = std::string (found_name) + name.substr (pos);
+
+      target = ldr_find_partitioned_table (table);
+      if (target == NULL)
+	{
+	  int partition_type = DB_NOT_PARTITIONED_CLASS;
+	  if (sm_partitioned_class_type (table, &partition_type, NULL, NULL) == NO_ERROR)
+	    {
+	      target = table;
+	    }
+	}
+
+      if (target != NULL && ldr_is_repartition_target (target, partition_name))
+	{
+	  /* the table itself was locked when it was found */
+	  return (target == table) ? table : ldr_lock_class (target);
+	}
+      break;
+    }
+
+  /* nothing to load the rows into: find the name again for the error of the name itself */
+  er_clear ();
+  return ldr_find_class_by_name (class_name);
+}
+
+/*
+ * ldr_find_partitioned_table - give the partitioned table of a partition
+ *    return: the partitioned table of class_, NULL when class_ is not a partition
+ *    class_(in): a class
+ */
+static DB_OBJECT *
+ldr_find_partitioned_table (DB_OBJECT *class_)
+{
+  int partition_type = DB_NOT_PARTITIONED_CLASS;
+  DB_OBJLIST *supers = NULL;
+
+  if (sm_partitioned_class_type (class_, &partition_type, NULL, NULL) != NO_ERROR
+      || partition_type != DB_PARTITION_CLASS)
+    {
+      return NULL;
+    }
+
+  supers = db_get_superclasses (class_);
+  if (supers == NULL || supers->op == NULL)
+    {
+      return NULL;
+    }
+
+  return supers->op;
+}
+
+/*
+ * ldr_is_repartition_target - tell whether --repartitioning applies to the rows of a class name of the object file
+ *    return: true when --repartitioning has no list, or lists the table or the partition name
+ *    table(in): the table that the rows would be loaded into
+ *    partition_name(in): the partition name of the class name, as --repartitioning=LIST names a partition
+ */
+static bool
+ldr_is_repartition_target (DB_OBJECT *table, const std::string &partition_name)
+{
+  const std::vector<std::string> &tables = ldr_Current_context->args->repartition_tables;
+  const std::vector<std::string> &partitions = ldr_Current_context->args->repartition_partitions;
+
+  if (tables.empty () && partitions.empty ())
+    {
+      return true;
+    }
+
+  /* load_db.c replaced the names of the list with the names of their classes */
+  if (std::find (partitions.begin (), partitions.end (), partition_name) != partitions.end ())
+    {
+      return true;
+    }
+
+  const char *table_name = sm_get_ch_name (table);
+  return table_name != NULL && std::find (tables.begin (), tables.end (), table_name) != tables.end ();
+}
+
+/*
+ * ldr_lock_class - take the lock of the loader on a class, as ldr_find_class_by_name () does on the class it finds
+ *    return: class_, NULL when it cannot be locked
+ *    class_(in): a class
+ */
+static DB_OBJECT *
+ldr_lock_class (DB_OBJECT *class_)
+{
+  const char *class_name = sm_get_ch_name (class_);
+  LC_FIND_CLASSNAME found = LC_CLASSNAME_ERROR;
+
+  if (class_name == NULL)
+    {
+      return NULL;
+    }
+
+  ldr_Hint_class_names[0] = class_name;
+  found = locator_lockhint_classes (1, ldr_Hint_class_names, ldr_Hint_locks, ldr_Hint_subclasses, ldr_Hint_flags, 1,
+				    NULL_LOCK);
+  ldr_Hint_class_names[0] = NULL;
+
+  return (found == LC_CLASSNAME_EXIST) ? class_ : NULL;
+}
+
+/*
+ * ldr_find_class_by_name - find and lock the class of a class name of the object file
+ *    return: the class, NULL when there is none
+ *    class_name(in): a class name
+ */
+static DB_OBJECT *
+ldr_find_class_by_name (const char *class_name)
 {
   DB_OBJECT *class_ = NULL;
   LC_FIND_CLASSNAME found = LC_CLASSNAME_EXIST;
@@ -2251,6 +2466,61 @@ is_internal_class (DB_OBJECT *class_)
   return (ml_find (internal_classes, class_));
 }
 
+static void
+ldr_internal_lob_sidecar_clear ()
+{
+  ldr_internal_lob_sidecar.clear ();
+  ldr_internal_lob_sidecar_loaded = false;
+  ldr_internal_lob_sidecar_available = false;
+}
+
+static int
+ldr_internal_lob_sidecar_load (const std::string &object_file)
+{
+  int error;
+
+  ldr_internal_lob_sidecar_clear ();
+  ldr_internal_lob_sidecar_loaded = true;
+
+  error = load_internal_lob_sidecar (object_file, ldr_internal_lob_sidecar, ldr_internal_lob_sidecar_available);
+  if (error != NO_ERROR)
+    {
+      /* The value-level handler only reports the offending token, which says nothing about why the
+       * sidecar was rejected (a charset mismatch, for instance). Surface the real message. */
+      display_error (0);
+    }
+  return error;
+}
+
+struct ldr_internal_lob_sidecar_stream_context
+{
+  const internal_lob_sidecar_entry *entry = NULL;
+  DB_BIGINT offset = 0;              /* bytes consumed from the sidecar payload */
+};
+
+/* Pass the sidecar payload to the LOB writer as is: a charset mismatch was rejected earlier, so no transcoding. */
+static int
+ldr_internal_lob_sidecar_stream_reader (void *ctx, DB_BIGINT offset, char *buf, int size)
+{
+  ldr_internal_lob_sidecar_stream_context *stream_ctx = (ldr_internal_lob_sidecar_stream_context *) ctx;
+  int nread = 0;
+  int error;
+
+  if (stream_ctx == NULL || stream_ctx->entry == NULL || buf == NULL || size <= 0 || offset < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  error = internal_lob_sidecar_read_raw_chunk (*stream_ctx->entry, offset, buf, size, &nread);
+  if (error == NO_ERROR && nread != size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      return ER_LDR_INTERNAL_LOB_SIDECAR;
+    }
+  return error;
+}
+
 /*
  *                         LEXER ACTION ROUTINES
  *
@@ -2654,8 +2924,8 @@ ldr_binary_store_slot (LDR_ATTDESC *attdesc, const DB_VALUE *val)
     case DB_TYPE_MONETARY:
       token = LDR_MONETARY;
       break;
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
       token = LDR_ELO_EXT;
       break;
     default:
@@ -3583,6 +3853,155 @@ error_exit:
 }
 
 /*
+ * ldr_str_db_clob -
+ *    return:
+ *    context():
+ *    str():
+ *    len():
+ *    att():
+ */
+static int
+ldr_str_db_clob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
+{
+  int err = NO_ERROR;
+  int char_count = 0;
+  DB_VALUE val;
+
+  db_make_null (&val);
+
+  /*
+   * Internal CLOB is stored inline like a character string, but it is not a
+   * fixed-precision type: the trailing-pad truncation that ldr_str_db_varchar
+   * performs for CHAR/VARCHAR is meaningless here. A CLOB only has the single
+   * absolute LOB size limit (attdesc->att->domain->precision == DB_MAX_LOB_PRECISION),
+   * so apply a plain bound check.
+   */
+  intl_char_count ((unsigned char *) str, (int) len, (INTL_CODESET) attdesc->att->domain->codeset, &char_count);
+  if (char_count > attdesc->att->domain->precision)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_CLOB));
+      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_CLOB, str);
+    }
+
+  CHECK_ERR (err, db_make_clob (&val, attdesc->att->domain->precision, str, (int) len));
+  CHECK_ERR (err, ldr_generic (context, &val));
+
+error_exit:
+  db_value_clear (&val);
+  return err;
+}
+
+static int
+ldr_internal_lob_ref_make_value (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att,
+				 DB_TYPE expected_type, DB_VALUE *val)
+{
+  int err = NO_ERROR;
+  char token_type;
+  char expected_token_type;
+  std::string key;
+  auto found = ldr_internal_lob_sidecar.end ();
+  INTERNAL_LOB_LOCATOR locator;
+  OID *class_oid = NULL;
+  ldr_internal_lob_sidecar_stream_context stream_ctx;
+  DB_BIGINT bit_length = -1;
+
+  db_make_null (val);
+  OID_SET_NULL (&locator.oid);
+  locator.length = 0;
+
+  if (str == NULL || len < 3 || str[1] != '|')
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      CHECK_PARSE_ERR (err, ER_LDR_INTERNAL_LOB_SIDECAR, context, expected_type, str);
+    }
+
+  token_type = str[0];
+  expected_token_type = (expected_type == DB_TYPE_BLOB) ? 'B' : 'C';
+  if (token_type != expected_token_type)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+      CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, expected_type, str);
+    }
+
+  if (!ldr_internal_lob_sidecar_loaded)
+    {
+      CHECK_PARSE_ERR (err, ldr_internal_lob_sidecar_load (context->args->object_file), context,
+		       expected_type, str);
+    }
+
+  if (!ldr_internal_lob_sidecar_available)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      CHECK_PARSE_ERR (err, ER_LDR_INTERNAL_LOB_SIDECAR, context, expected_type, str);
+    }
+
+  key.assign (str + 2, len - 2);
+  found = ldr_internal_lob_sidecar.find (key);
+  if (found == ldr_internal_lob_sidecar.end () || found->second.type != token_type)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      CHECK_PARSE_ERR (err, ER_LDR_INTERNAL_LOB_SIDECAR, context, expected_type, str);
+    }
+
+  /* The payload is streamed into the Internal LOB file, never materialized in a DB_VALUE, so the bound is the
+   * storage limit on its byte length -- the check the client/server loader applies too -- not the DB_VALUE LOB
+   * precision, which would refuse a BLOB above 128 MiB that loaddb -C accepts. */
+  if (found->second.data_length > DB_MAX_INTERNAL_LOB_LENGTH)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (expected_type));
+      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, expected_type, str);
+    }
+
+  if (expected_type == DB_TYPE_BLOB)
+    {
+      bit_length = found->second.bit_length;
+    }
+
+  class_oid = WS_OID (context->cls);
+  if (class_oid == NULL || OID_ISNULL (class_oid) || OID_ISTEMP (class_oid))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      CHECK_PARSE_ERR (err, ER_GENERIC_ERROR, context, expected_type, str);
+    }
+
+  /* The resolved locator is assigned through the workspace, whose memory representation drops the
+   * value marker; tell locator force to re-read such records so the heap sink writes a stub. */
+  /* never reset: stays on for the rest of this SA loaddb process */
+  thread_get_thread_entry_info ()->internal_lob_adopts_locators = true;
+
+  stream_ctx.entry = &found->second;
+  stream_ctx.offset = 0;
+  /* Only text payloads are transcoded; BLOB bytes are the value itself. */
+  CHECK_ERR (err,
+	     heap_internal_lob_insert_stream (thread_get_thread_entry_info (), class_oid,
+		 ldr_internal_lob_sidecar_stream_reader, &stream_ctx, found->second.data_length, bit_length,
+		 &locator));
+  ldr_Lob_pending.push_back (locator);
+  /* name the class whose LOB file holds the chain: a row the server routes to a partition moves it there */
+  COPY_OID (&locator.class_oid, class_oid);
+  CHECK_ERR (err, internal_lob_make_adopt_locator_db_value (val, expected_type, locator));
+
+error_exit:
+  return err;
+}
+
+/* the LDR_INTERNAL_LOB_REF setter of BLOB and CLOB attributes */
+static int
+ldr_internal_lob_ref_db_lob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
+{
+  int err = NO_ERROR;
+  DB_VALUE val;
+
+  CHECK_ERR (err, ldr_internal_lob_ref_make_value (context, str, len, attdesc->att,
+	     TP_DOMAIN_TYPE (attdesc->att->domain), &val));
+  CHECK_ERR (err, ldr_generic (context, &val));
+
+error_exit:
+  db_value_clear (&val);
+  return err;
+}
+
+/*
  * ldr_bstr_elem -
  *    return:
  *    context():
@@ -3635,6 +4054,64 @@ ldr_bstr_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 error_exit:
   /* cleanup */
   db_value_clear (&temp);
+  return err;
+}
+
+/*
+ * ldr_bstr_db_blob -
+ *    return:
+ *    context():
+ *    str():
+ *    len():
+ *    att():
+ * Note:
+ *    Internal BLOB is stored inline like a bit string, but it must be built with
+ *    the BLOB primitive (db_make_blob), not by borrowing the VARBIT loader path.
+ *    The identical on-disk layout today is incidental; routing BLOB through the
+ *    VARBIT functions couples the two types and would break if the BLOB storage
+ *    diverges later. The bit literal is parsed into a raw buffer and handed to
+ *    db_make_blob directly.
+ */
+static int
+ldr_bstr_db_blob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
+{
+  int err = NO_ERROR;
+  size_t dest_size;
+  char *bstring = NULL;
+  DB_VALUE val;
+
+  db_make_null (&val);
+
+  /* A literal is materialized in a DB_VALUE, whose bit length is an int bounded by the LOB precision. */
+  if (len > (size_t) DB_MAX_LOB_PRECISION)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_BLOB));
+      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_BLOB, str);
+    }
+
+  dest_size = (len + 7) / 8;
+  CHECK_PTR (err, bstring = (char *) db_private_alloc (NULL, dest_size + 1));
+
+  if (qstr_bit_to_bin (bstring, (int) dest_size, (char *) str, (int) len) != (int) len)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+      CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BLOB, str);
+    }
+
+  CHECK_ERR (err, db_make_blob (&val, DB_MAX_LOB_PRECISION, bstring, (int) len));
+
+  /* val takes ownership of this piece of memory */
+  val.need_clear = true;
+  bstring = NULL;
+
+  CHECK_ERR (err, ldr_generic (context, &val));
+
+error_exit:
+  if (bstring != NULL)
+    {
+      db_private_free_and_init (NULL, bstring);
+    }
+  db_value_clear (&val);
   return err;
 }
 
@@ -3700,6 +4177,64 @@ error_exit:
     }
 
   db_value_clear (&temp);
+  return err;
+}
+
+/*
+ * ldr_xstr_db_blob -
+ *    return:
+ *    context():
+ *    str():
+ *    len():
+ *    att():
+ * Note:
+ *    Internal BLOB is stored inline like a bit string, but it must be built with
+ *    the BLOB primitive (db_make_blob), not by borrowing the VARBIT loader path.
+ *    The identical on-disk layout today is incidental; routing BLOB through the
+ *    VARBIT functions couples the two types and would break if the BLOB storage
+ *    diverges later. The hex literal is parsed into a raw buffer and handed to
+ *    db_make_blob directly.
+ */
+static int
+ldr_xstr_db_blob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
+{
+  int err = NO_ERROR;
+  size_t dest_size;
+  char *bstring = NULL;
+  DB_VALUE val;
+
+  db_make_null (&val);
+
+  /* Four bits per hex digit: the bit length len * 4 must stay within the int LOB precision. */
+  if (len > (size_t) DB_MAX_LOB_PRECISION / 4)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_BLOB));
+      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_BLOB, str);
+    }
+
+  dest_size = (len + 1) / 2;
+  CHECK_PTR (err, bstring = (char *) db_private_alloc (NULL, dest_size + 1));
+
+  if (qstr_hex_to_bin (bstring, (int) dest_size, (char *) str, (int) len) != (int) len)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+      CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BLOB, str);
+    }
+
+  CHECK_ERR (err, db_make_blob (&val, DB_MAX_LOB_PRECISION, bstring, (int) len * 4));
+
+  /* val takes ownership of this piece of memory */
+  val.need_clear = true;
+  bstring = NULL;
+
+  CHECK_ERR (err, ldr_generic (context, &val));
+
+error_exit:
+  if (bstring != NULL)
+    {
+      db_private_free_and_init (NULL, bstring);
+    }
+  db_value_clear (&val);
   return err;
 }
 
@@ -4171,13 +4706,13 @@ ldr_elo_ext_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *v
       assert (str[0] == 'B' || str[0] == 'C');
       if (str[0] == 'B')
 	{
-	  type = DB_TYPE_BLOB;
-	  val->domain = ldr_blob_tmpl.domain;
+	  type = DB_TYPE_BFILE;
+	  val->domain = ldr_bfile_tmpl.domain;
 	}
       else
 	{
-	  type = DB_TYPE_CLOB;
-	  val->domain = ldr_clob_tmpl.domain;
+	  type = DB_TYPE_CFILE;
+	  val->domain = ldr_cfile_tmpl.domain;
 	}
 
       /* size */
@@ -5032,6 +5567,7 @@ check_commit (LDR_CONTEXT *context)
 	    {
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
 	      CHECK_ERR (err, db_commit_transaction ());
+	      ldr_Lob_pending.clear ();
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
 	      /* The current object is committed but not yet counted */
 	      committed_instances = ldr_stored_objects () + 1;
@@ -5064,10 +5600,11 @@ check_commit (LDR_CONTEXT *context)
 	{
 	  if (context->cls != NULL)
 	    {
-	      print_log_msg (context->args->verbose,
+	      print_log_msg (context->args->verbose, "%s",
 			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
 	      CHECK_ERR (err, db_commit_transaction ());
+	      ldr_Lob_pending.clear ();
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
 	      context->commit_counter = context->args->periodic_commit;
 	      /* The current object is committed but not yet counted. Count after the commit flushed the objects. */
@@ -5105,6 +5642,34 @@ error_exit:
  *    context(in/out):
  *    drop_obj(in): if set, delete object also
  */
+/*
+ * ldr_delete_pending_internal_lobs - delete the chains written for rows the load will not store
+ *    context(in): current class context
+ *    from(in): first pending entry to delete; the entries before it stay pending
+ */
+static int
+ldr_delete_pending_internal_lobs (LDR_CONTEXT *context, size_t from)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  OID *class_oid = (context->cls != NULL) ? WS_OID (context->cls) : NULL;
+  VFID lob_vfid = VFID_INITIALIZER;
+  int err = NO_ERROR;
+
+  if (from < ldr_Lob_pending.size () && class_oid != NULL && !OID_ISNULL (class_oid))
+    {
+      err = heap_internal_lob_get_class_vfid (thread_p, class_oid, &lob_vfid);
+      for (size_t i = from; err == NO_ERROR && i < ldr_Lob_pending.size (); i++)
+	{
+	  err = internal_lob_delete (thread_p, lob_vfid, ldr_Lob_pending[i], true);
+	}
+    }
+  if (from < ldr_Lob_pending.size ())
+    {
+      ldr_Lob_pending.resize (from);
+    }
+  return err;
+}
+
 static void
 ldr_restore_pin_and_drop_obj (LDR_CONTEXT *context, bool drop_obj)
 {
@@ -5159,11 +5724,20 @@ ldr_finish_context (LDR_CONTEXT *context)
 	{
 	  if (!context->validation_only)
 	    {
+	      int flush_err;
+
 	      ldr_flush (context);
-	      CHECK_ERR (err, er_errid ());
+	      flush_err = er_errid ();
+	      CHECK_ERR (err, flush_err);
+	      if (flush_err != NO_ERROR)
+		{
+		  /* an ignored flush error drops the rows, as the periodic flush does; a retry would find no chain */
+		  ws_decache_all_instances (context->cls);
+		}
 	      /* All objects of the class are flushed now: leave out those the server did not store */
 	      context->inst_total -= context->flush_ignored;
 	    }
+	  ldr_Lob_pending.clear ();
 	  if (context->args->verbose)
 	    {
 	      /*
@@ -5784,7 +6358,18 @@ ldr_act_add_attr (LDR_CONTEXT *context, const char *attr_name, size_t len)
       break;
 
     case DB_TYPE_BLOB:
+      ldr_store_handler (attdesc, LDR_BSTR, &ldr_bstr_db_blob);
+      ldr_store_handler (attdesc, LDR_XSTR, &ldr_xstr_db_blob);
+      ldr_store_handler (attdesc, LDR_INTERNAL_LOB_REF, &ldr_internal_lob_ref_db_lob);
+      break;
+
     case DB_TYPE_CLOB:
+      ldr_store_handler (attdesc, LDR_STR, &ldr_str_db_clob);
+      ldr_store_handler (attdesc, LDR_INTERNAL_LOB_REF, &ldr_internal_lob_ref_db_lob);
+      break;
+
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
       ldr_store_cast (attdesc, LDR_ELO_EXT, true, false);
       ldr_store_handler (attdesc, LDR_ELO_INT, &ldr_elo_int_db_elo);
       break;
@@ -6605,8 +7190,8 @@ ldr_init_loader (LDR_CONTEXT *context)
   datetimetz.tz_id = 0;
   db_make_datetimeltz (&ldr_datetimeltz_tmpl, & (datetimetz.datetime));
   db_make_datetimetz (&ldr_datetimetz_tmpl, &datetimetz);
-  db_make_elo (&ldr_blob_tmpl, DB_TYPE_BLOB, null_elo);
-  db_make_elo (&ldr_clob_tmpl, DB_TYPE_CLOB, null_elo);
+  db_make_elo (&ldr_bfile_tmpl, DB_TYPE_BFILE, null_elo);
+  db_make_elo (&ldr_cfile_tmpl, DB_TYPE_CFILE, null_elo);
   db_make_bit (&ldr_bit_tmpl, 1, "0", 1);
   db_make_json (&ldr_json_tmpl, NULL, false);
 
@@ -6688,6 +7273,12 @@ ldr_init (load_args *args)
   context->args = args;
 
   if (ldr_init_loader (ldr_Current_context))
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  if (ldr_internal_lob_sidecar_load (args->object_file) != NO_ERROR)
     {
       assert (er_errid () != NO_ERROR);
       return er_errid ();
@@ -6800,6 +7391,7 @@ ldr_final (void)
   idmap_final ();
   otable_final ();
   ldr_mop_tempoid_maps_final ();
+  ldr_internal_lob_sidecar_clear ();
 
   return shutdown_error;
 }
@@ -6848,6 +7440,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
   locator_set_flush_ignored_handler (ldr_flush_ignored_handler);
   if (ldr_init (args) != NO_ERROR)
     {
+      /* nothing was loaded (a rejected LOB sidecar, for one): fail as a refused row does */
+      *status = 3;
       goto exit;
     }
 
@@ -6883,7 +7477,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
   if (!args->load_only)
     {
       print_log_msg ((int) args->verbose,
-		     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CHECKING));
+		     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CHECKING));
       if (!args->table_name.empty ())
 	{
 	  ldr_init_ret = ldr_Driver->get_class_installer ().install_class (args->table_name.c_str ());
@@ -6921,8 +7515,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 		    {
 		      print_log_msg (1, "\n");
 		      print_log_msg (1,
-				     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-						     LOADDB_MSG_COMPAT_UNDER_11_4));
+				     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+							   LOADDB_MSG_COMPAT_UNDER_11_4));
 		    }
 		}
 	      else
@@ -6932,7 +7526,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 	    }
 
 	  print_log_msg ((int) args->verbose,
-			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INSERTING));
+			 "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INSERTING));
 
 	  /* make sure signals are caught */
 	  util_arm_signal_handlers (ldr_signal_handler, ldr_signal_handler);
@@ -7004,7 +7598,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 				     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
 						     LOADDB_MSG_DEFAULT_COUNT), defaults);
 		    }
-		  print_log_msg ((int) args->verbose,
+		  print_log_msg ((int) args->verbose, "%s",
 				 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 
 		  /* commit the transaction and then update statistics */
@@ -7015,8 +7609,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 			  if (args->verbose)
 			    {
 			      print_log_msg (1,
-					     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-							     LOADDB_MSG_UPDATING_STATISTICS));
+					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+								   LOADDB_MSG_UPDATING_STATISTICS));
 			    }
 			  if (!ldr_update_statistics ())
 			    {
@@ -7026,8 +7620,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 			       * single commit ?
 			       */
 			      print_log_msg ((int) args->verbose,
-					     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-							     LOADDB_MSG_COMMITTING));
+					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+								   LOADDB_MSG_COMMITTING));
 			      (void) db_commit_transaction ();
 			    }
 			}
@@ -7338,7 +7932,7 @@ static void
 ldr_signal_handler (void)
 {
   ldr_Load_interrupted = ldr_Interrupt_type;
-  print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
+  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
 }
 
 /*

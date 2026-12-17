@@ -39,6 +39,8 @@ extern unsigned int css_gethostid (void);
 extern int css_fd_down (SOCKET fd);
 #endif
 extern char *css_get_master_domain_path (void);
+extern int css_check_unix_socket_path (const char *path);
+extern void css_set_server_connect_error (const char *server_name);
 
 extern SOCKET css_tcp_client_open (const char *host, int port);
 extern SOCKET css_tcp_client_open_with_retry (const char *host, int port, bool will_retry);
