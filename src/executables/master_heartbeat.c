@@ -7240,8 +7240,8 @@ hb_check_ping (const char *host)
 "ping -w 1 -c 1 %s >/dev/null 2>&1; " \
 "echo $?"
 
-  char ping_command[256], result_str[16];
-  char buf[128];
+  char ping_command[CUB_MAXHOSTNAMELEN + sizeof (PING_COMMAND_FORMAT)], result_str[16];
+  char buf[CUB_MAXHOSTNAMELEN + 64];
   char *end_p;
   int result = 0;
   int ping_result;
@@ -7290,7 +7290,7 @@ hb_check_ping (const char *host)
 static int
 hb_check_tcp_ping (const char *host, int port, int timeout)
 {
-  char buf[128];
+  char buf[CUB_MAXHOSTNAMELEN + 128];
   SOCKET sfd = INVALID_SOCKET;
 
   sfd = css_tcp_client_open_with_timeout (host, port, timeout);
