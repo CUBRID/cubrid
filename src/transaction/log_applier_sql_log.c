@@ -840,8 +840,7 @@ sl_write_sql (string_buffer & query, string_buffer * select, const SL_LOB_MARK *
  *   The lock is needed because the apply workers run in parallel and may write entries at the same time.
  */
 static int
-sl_write_sql_locked (string_buffer & query, string_buffer * select, const SL_LOB_MARK * lob_marks,
-		     int num_lob_marks)
+sl_write_sql_locked (string_buffer & query, string_buffer * select, const SL_LOB_MARK * lob_marks, int num_lob_marks)
 {
   time_t curr_time;
   struct tm curr_tm;
