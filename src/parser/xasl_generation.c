@@ -27215,6 +27215,9 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       ASSERT_ERROR_AND_SET (error);
     }
 
+  /* the XASL has the ids and the domains of these attributes */
+  parser_free_tree (parser, default_expr_attrs);
+
   if (xasl && statement->info.insert.odku_assignments)
     {
       /* before the DEFAULTs of a view take their value slots: the assignments read the source by its select list */
