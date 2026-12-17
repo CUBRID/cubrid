@@ -212,7 +212,14 @@ jobs:
 
           Do not merge or close this PR. Only the bot does.
           When ${ENGINE_REPO}#${PR_NUMBER} merges, the bot merges this PR. It closes this PR if it has no change.
-          To drop a TC change, delete it from ${BRANCH_NAME}.")
+          To drop a TC change, delete it from ${BRANCH_NAME}.
+
+          To set the body of the squash commit, edit this PR and write the text between the two squash-message marks at the end.
+          When there is no text, the bot uses the messages of the commits.
+
+          <!-- squash-message -->
+
+          <!-- /squash-message -->")
           
           echo "::notice::Created TC PR: ${PR_URL}"
 
