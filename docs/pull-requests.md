@@ -30,9 +30,10 @@ Legacy or supplementary configurations also exist in `Jenkinsfile` and `.circlec
 
 ## Testcase Branches
 
-- Testcase changes for PR `<N>` go to the `tc/pr-<N>` branch that `.github/workflows/tc-branch-sync.yml` creates in both testcase repositories when the PR opens; CI checks it out.
-- `.github/workflows/tc-merge-gate.yml` runs `Check TC PRs`, the required check on `develop`. It blocks the merge while a testcase PR for `tc/pr-<N>` is open in either testcase repository, even a draft with no changes (so it fails on every new engine PR); after those PRs are closed or merged, it blocks while `tc/pr-<N>` still holds files that testcase `develop` lacks. Close an empty testcase PR, or merge one with changes, only together with the engine PR as the last step, following the gate's PR comment. A block is a testcase-PR state, not a regression failure, so do not answer it with `/run`.
-- `.github/workflows/tc-branch-finalize.yml` deletes `tc/pr-<N>` when the engine PR merges or closes, and any change on it that was not merged is lost.
+- Testcase changes for PR `<N>` go to the `tc/pr-<N>` branch that `.github/workflows/tc-branch-sync.yml` creates in both testcase repositories, with a testcase PR from it, when the PR opens; CI checks it out.
+- `.github/workflows/tc-merge-gate.yml` runs `Check TC PRs`, the required check on `develop`; it also runs on PRs onto `feature/**`. It blocks the merge only when the bot could not merge the testcase changes after the engine PR: a testcase PR with changes conflicts with its testcase base or is onto a testcase base not named like the engine PR's base, or `tc/pr-<N>` holds files the testcase base lacks and no testcase PR is open from it. An empty testcase PR, or one behind its base, passes. To lift a block, fix the testcase branch as the gate's PR comment says, test it with `/run`, and re-run the gate; `/run` alone does not lift it.
+- Do not merge or close a testcase PR from `tc/pr-<N>` yourself. When the engine PR merges, `.github/workflows/tc-pin.yml` squash-merges its testcase PRs that have changes and deletes `tc/pr-<N>`; the testcase `develop` rulesets refuse any other merge of them through the commit status `tc-sync-bot: merge-guard`. When one cannot merge, TC Pin comments on the engine PR.
+- `.github/workflows/tc-branch-finalize.yml` closes the empty testcase PRs when the engine PR merges. When the engine PR closes without merging, it closes the testcase PRs and deletes `tc/pr-<N>`, and the changes on it are lost.
 
 ## Running CTP Locally
 

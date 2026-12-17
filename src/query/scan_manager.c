@@ -3057,6 +3057,7 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   VPID Root_vpid;
   PAGE_PTR Root;
   BTREE_ROOT_HEADER *root_header = NULL;
+  int max_key_len;
   BTREE_SCAN *BTS;
   int coverage_enabled;
   int func_index_col_id;
@@ -3092,6 +3093,8 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       pgbuf_unfix_and_init (thread_p, Root);
       return ER_FAILED;
     }
+  /* read before Root is unfixed below */
+  max_key_len = root_header->node.max_key_len;
 
   /* initialize INDEX_SCAN_ID structure */
   isidp = &scan_id->s.isid;
@@ -3122,7 +3125,7 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   /* construct BTID_INT structure */
   BTS->btid_int.sys_btid = btid;
   if (btree_glean_root_header_info
-      (thread_p, root_header, &BTS->btid_int, (BTS->btid_int.key_type == NULL)) != NO_ERROR)
+      (thread_p, Root, root_header, &BTS->btid_int, (BTS->btid_int.key_type == NULL)) != NO_ERROR)
     {
       pgbuf_unfix_and_init (thread_p, Root);
       goto exit_on_error;
@@ -3318,7 +3321,7 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->nl_miss_arg = NULL;
 
   if (scan_init_indx_coverage (thread_p, coverage_enabled, output_val_list, regu_val_list, vd, query_id,
-			       root_header->node.max_key_len, func_index_col_id, &(isidp->indx_cov)) != NO_ERROR)
+			       max_key_len, func_index_col_id, &(isidp->indx_cov)) != NO_ERROR)
     {
       goto exit_on_error;
     }
@@ -3498,7 +3501,7 @@ scan_switch_index_partition (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID * c
 
       btid_int->sys_btid = btid;
       btid_int->key_type = NULL;
-      if (btree_glean_root_header_info (thread_p, root_header, btid_int, true) != NO_ERROR)
+      if (btree_glean_root_header_info (thread_p, root, root_header, btid_int, true) != NO_ERROR)
 	{
 	  pgbuf_unfix_and_init (thread_p, root);
 	  return ER_FAILED;
@@ -3624,6 +3627,7 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   VPID root_vpid;
   PAGE_PTR root_page = NULL;
   BTREE_ROOT_HEADER *root_header = NULL;
+  int max_key_len;
   BTREE_SCAN *bts = NULL;
   int func_index_col_id;
   DB_TYPE single_node_type = DB_TYPE_NULL;
@@ -3646,10 +3650,31 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       return ER_FAILED;
     }
   root_header = btree_get_root_header (thread_p, root_page);
-  pgbuf_unfix_and_init (thread_p, root_page);
+  if (root_header == NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, root_page);
+      return ER_FAILED;
+    }
 
   /* initialize INDEX_SCAN_ID structure */
   isidp = &scan_id->s.isid;
+
+  /* index scan info */
+  bts = &isidp->bt_scan;
+  BTREE_INIT_SCAN (bts);
+
+  /* construct BTID_INT structure */
+  bts->btid_int.sys_btid = btid;
+  if (btree_glean_root_header_info
+      (thread_p, root_page, root_header, &bts->btid_int, bts->btid_int.key_type == NULL ? true : false) != NO_ERROR)
+    {
+      pgbuf_unfix_and_init (thread_p, root_page);
+      return ER_FAILED;
+    }
+  bts->is_btid_int_valid = true;
+  max_key_len = root_header->node.max_key_len;
+
+  pgbuf_unfix_and_init (thread_p, root_page);
 
   /* index information */
   isidp->indx_info = indx_info;
@@ -3674,19 +3699,6 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
     {
       goto exit_on_error;
     }
-
-  /* index scan info */
-  bts = &isidp->bt_scan;
-  BTREE_INIT_SCAN (bts);
-
-  /* construct BTID_INT structure */
-  bts->btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info
-      (thread_p, root_header, &bts->btid_int, bts->btid_int.key_type == NULL ? true : false) != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
-  bts->is_btid_int_valid = true;
 
   /* attribute information of the index key */
   if (heap_get_indexinfo_of_btid (thread_p, cls_oid, &indx_info->btid, &isidp->bt_type, &isidp->bt_num_attrs,
@@ -3748,7 +3760,7 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->nl_miss_notify = NULL;
   isidp->nl_miss_arg = NULL;
 
-  if (scan_init_indx_coverage (thread_p, false, NULL, NULL, vd, query_id, root_header->node.max_key_len,
+  if (scan_init_indx_coverage (thread_p, false, NULL, NULL, vd, query_id, max_key_len,
 			       func_index_col_id, &(isidp->indx_cov)) != NO_ERROR)
     {
       goto exit_on_error;
@@ -3870,14 +3882,21 @@ scan_open_index_node_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       return ER_FAILED;
     }
   root_header = btree_get_root_header (thread_p, root_page);
-  pgbuf_unfix_and_init (thread_p, root_page);
+  if (root_header == NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, root_page);
+      return ER_FAILED;
+    }
 
   /* construct BTID_INT structure */
   idx_nsid_p->btns.btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info (thread_p, root_header, &idx_nsid_p->btns.btid_int, true) != NO_ERROR)
+  if (btree_glean_root_header_info (thread_p, root_page, root_header, &idx_nsid_p->btns.btid_int, true) != NO_ERROR)
     {
+      pgbuf_unfix_and_init (thread_p, root_page);
       return ER_FAILED;
     }
+
+  pgbuf_unfix_and_init (thread_p, root_page);
 
   idx_nsid_p->node_info_values = node_info_values;
   idx_nsid_p->node_info_regu_list = node_info_regu_list;
