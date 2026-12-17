@@ -347,6 +347,7 @@ dblink_2pc_recovery_callback (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg
   /* Build participant info from row data */
   memset (&participant, 0, sizeof (participant));
   participant.conn_handle = row_data->bqual;
+  participant.global_tran_oid = row_data->oid;
   snprintf (participant.conn_url, sizeof (participant.conn_url), "%s", row_data->conn_url);
   snprintf (participant.user_name, sizeof (participant.user_name), "%s", row_data->user_name);
   snprintf (participant.password, sizeof (participant.password), "%s", row_data->password);
@@ -475,7 +476,8 @@ dblink_2pc_daemon_execute (cubthread::entry & thread_ref)
 						TRAN_LOCK_INFINITE_WAIT, TRAN_READ_COMMITTED);
       if (tran_index != NULL_TRAN_INDEX)
 	{
-	  int del_error = dblink_global_tran_delete_row (thread_p, e.gtrid, e.participant.conn_handle);
+	  int del_error = dblink_global_tran_delete_row (thread_p, &e.participant.global_tran_oid, e.gtrid,
+							 e.participant.conn_handle);
 	  if (del_error == NO_ERROR)
 	    {
 	      xtran_server_commit (thread_p, false);
