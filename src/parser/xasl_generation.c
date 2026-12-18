@@ -26721,9 +26721,23 @@ pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *s
       return false;
     }
 
-  /* A scalar comparison takes one value. IN and the ANY forms take many. */
-  *single_row = (cond->info.expr.op == PT_EQ || cond->info.expr.op == PT_NE || cond->info.expr.op == PT_LT
-		 || cond->info.expr.op == PT_GT || cond->info.expr.op == PT_LE || cond->info.expr.op == PT_GE);
+  /* IN and the ANY forms take many values. Every other operator is a scalar comparison and takes one.
+   * An operator added to the switch above gets the single-row check unless it is listed here. */
+  switch (cond->info.expr.op)
+    {
+    case PT_IS_IN:
+    case PT_EQ_SOME:
+    case PT_NE_SOME:
+    case PT_LT_SOME:
+    case PT_GT_SOME:
+    case PT_LE_SOME:
+    case PT_GE_SOME:
+      *single_row = false;
+      break;
+    default:
+      *single_row = true;
+      break;
+    }
 
   /* single-column WHERE left-hand side. The semantic check (pt_dblink_dml_check_sink) refuses row
    * values and expressions first; this stays as a backstop for a rewrite between there and here. */
