@@ -5332,6 +5332,58 @@ jsp_is_function (MOP sp_mop)
 }
 
 /*
+ * jsp_find_package_routine_of_current_user - find the routine b of the package a of the current user for a name
+ *                                            <a>.<b>
+ *   return: error code. Finding no routine is not an error
+ *   name(in): the routine name as given
+ *   sp_mop_p(out): the routine found, or NULL. It is NULL unless name is <a>.<b>
+ */
+static int
+jsp_find_package_routine_of_current_user (const char *name, MOP *sp_mop_p)
+{
+  const char *dot = strchr (name, '.');
+  int err = NO_ERROR;
+
+  *sp_mop_p = NULL;
+
+  if (dot == NULL || strchr (dot + 1, '.') != NULL)
+    {
+      return NO_ERROR;
+    }
+
+  // A system class name cannot be a package name, and jsp_user_specified_name () would not prepend the current
+  // user name to it.
+  std::string pkg_name (name, dot - name);
+  if (sm_check_system_class_by_name (pkg_name))
+    {
+      return NO_ERROR;
+    }
+
+  char *user_pkg_name = jsp_user_specified_name (pkg_name.c_str ());
+
+  if (user_pkg_name != NULL && user_pkg_name[0] != '\0')
+    {
+      std::string pkg_routine_name = std::string (user_pkg_name) + dot;
+
+      *sp_mop_p = jsp_find_stored_procedure (pkg_routine_name.c_str ());
+      if (*sp_mop_p == NULL)
+	{
+	  if (er_errid () != ER_SP_NOT_EXIST)
+	    {
+	      ASSERT_ERROR_AND_SET (err);
+	    }
+	  else
+	    {
+	      er_clear ();
+	    }
+	}
+    }
+
+  free_and_init (user_pkg_name);
+  return err;
+}
+
+/*
  * jsp_resolve_routine - find the routine that a name written by the user refers to
  *   return: error code
  *   name(in): the routine name as given: <routine>, <a>.<b>, or <user>.<package>.<routine>
@@ -5352,38 +5404,16 @@ jsp_is_function (MOP sp_mop)
 int
 jsp_resolve_routine (const char *name, bool functions_only, MOP *sp_mop_p)
 {
-  const char *dot = strchr (name, '.');
-  MOP sp_mop, pkg_routine_mop = NULL;
+  MOP sp_mop, pkg_routine_mop;
   int err;
 
   *sp_mop_p = NULL;
 
-  std::string pkg_name = (dot == NULL) ? "" : std::string (name, dot - name);
-
-  // <package>.<routine> of the current user. A system class name cannot be a package name, and
-  // jsp_user_specified_name () would not prepend the current user name to it.
-  if (dot != NULL && strchr (dot + 1, '.') == NULL && !sm_check_system_class_by_name (pkg_name))
+  // <package>.<routine> of the current user
+  err = jsp_find_package_routine_of_current_user (name, &pkg_routine_mop);
+  if (err != NO_ERROR)
     {
-      char *user_pkg_name = jsp_user_specified_name (pkg_name.c_str ());
-
-      if (user_pkg_name != NULL && user_pkg_name[0] != '\0')
-	{
-	  std::string pkg_routine_name = std::string (user_pkg_name) + dot;
-
-	  pkg_routine_mop = jsp_find_stored_procedure (pkg_routine_name.c_str ());
-	  if (pkg_routine_mop == NULL)
-	    {
-	      if (er_errid () != ER_SP_NOT_EXIST)
-		{
-		  ASSERT_ERROR_AND_SET (err);
-		  free_and_init (user_pkg_name);
-		  return err;
-		}
-	      er_clear ();
-	    }
-	}
-
-      free_and_init (user_pkg_name);
+      return err;
     }
 
   // <routine>, <user>.<routine>, or <user>.<package>.<routine>
@@ -5453,21 +5483,35 @@ jsp_resolve_routine (const char *name, bool functions_only, MOP *sp_mop_p)
  *   op_name(in): the operation, for the error message
  *   sp_mop_p(out): the routine found
  *
- * Note: the name is read as jsp_resolve_routine () reads it. A package routine cannot be
- *       altered or granted on its own.
+ * Note: the name is read as jsp_resolve_routine () reads it, but a package routine cannot be altered or
+ *       granted on its own, so <a>.<b> is the routine b of the user a when there is one. Only otherwise it is
+ *       read as <package>.<routine> of the current user, so that a package routine it names is reported as such.
  */
 int
 jsp_find_standalone_routine (const char *name, const char *op_name, MOP *sp_mop_p)
 {
-  MOP sp_mop, pkg_mop = NULL;
+  MOP sp_mop, pkg_routine_mop, pkg_mop = NULL;
   int err;
 
   *sp_mop_p = NULL;
 
-  err = jsp_resolve_routine (name, false, &sp_mop);
+  err = jsp_find_package_routine_of_current_user (name, &pkg_routine_mop);
   if (err != NO_ERROR)
     {
       return err;
+    }
+
+  // <routine>, <user>.<routine>, or <user>.<package>.<routine>
+  sp_mop = jsp_find_stored_procedure (name);
+  if (sp_mop == NULL)
+    {
+      if (er_errid () != ER_SP_NOT_EXIST || pkg_routine_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (err);
+	  return err;
+	}
+      er_clear ();
+      sp_mop = pkg_routine_mop;
     }
 
   // a package routine is found through <package>.<routine>, or through dbms_output.<routine>
