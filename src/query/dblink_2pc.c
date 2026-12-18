@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -111,8 +110,20 @@ dblink_2pc_tran_err_msg (const T_CCI_ERROR * err_buf, char *buf, size_t size)
   return buf;
 }
 
+/*
+ * dblink_2pc_send_prepare - XA prepare every participant
+ *
+ * return: true if every participant has prepared (or, with one_phase_allowed, has been committed with a plain
+ *	   end-tran), false if the transaction must abort
+ *
+ *   one_phase_allowed(in): this server decides the outcome now (a commit), so a participant without XA prepare can
+ *			    be committed with a plain end-tran as the last one. False when this server only
+ *			    prepares for an outside coordinator (PREPARE TO COMMIT, xa_prepare): the outcome comes
+ *			    later and may be a rollback, which such a participant could no longer follow.
+ */
 bool
-dblink_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, void *block_particps_ids)
+dblink_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, void *block_particps_ids,
+			 bool one_phase_allowed)
 {
   int i;
   XID xid;
@@ -134,6 +145,16 @@ dblink_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, v
 
       if (cci_xa_prepare (dblink[i].conn_handle, &xid, &err_buf) != NO_ERROR)
 	{
+	  if (err_buf.err_code == CAS_ER_NOT_IMPLEMENTED && !one_phase_allowed)
+	    {
+	      /* Mark it, so that the caller removes its _db_global_tran row: it has no XA branch to decide. Its
+	       * connection is still in the dblink list and rolls back with the rest below. */
+	      dblink[i].xa_unsupported = true;
+	      qmgr_dblink_clear_conn_entry (thread_p, false);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1,
+		      "a remote participant without XA prepare cannot be prepared for a later decision");
+	      return false;
+	    }
 	  if (err_buf.err_code == CAS_ER_NOT_IMPLEMENTED)
 	    {
 	      /* The participant cannot execute XA prepare (e.g. a gateway to a third-party

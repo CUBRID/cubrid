@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -92,6 +91,10 @@ extern int heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_
  * (CBRD-26950). */
 extern int heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,
 				      DB_BIGINT *oos_len);
+/* The same parse for a stub of kind expect_kind (or OR_OOS_KIND_ANY), returning the kind and its length:
+ * bytes for OOS and CLOB, BITS for BLOB. */
+extern int heap_oos_parse_inline_stub (const RECDES *recdes, int location, int expect_kind, oos_chain_ref *oos_ref,
+				       int *kind, DB_BIGINT *length);
 /* heap_oos_parse_inline_ref without the error: ER_FAILED, no error set, for a caller that reports a corrupted stub
  * itself (checkdb). */
 extern int heap_oos_decode_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,

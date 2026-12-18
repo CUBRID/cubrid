@@ -247,6 +247,14 @@ typedef void (*PTR_FNERLOG) (int err_id);
   ((err) == ER_LK_UNILATERALLY_ABORTED \
    || (err) == ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED)
 
+/* an external storage (BFILE/CFILE file) error, e.g. the LOB directory could not be made */
+#define ER_IS_ES_ERROR(err) \
+  ((err) == ER_ES_GENERAL \
+   || (err) == ER_ES_INVALID_PATH \
+   || (err) == ER_ES_COPY_TO_DIFFERENT_TYPE \
+   || (err) == ER_ES_NO_LOBFILE_PATH \
+   || (err) == ER_ES_FILE_NOT_FOUND)
+
 #define ER_IS_SERVER_DOWN_ERROR(err) \
   ((err) == ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED \
    || (err) == ER_NET_SERVER_CRASHED \
@@ -311,7 +319,8 @@ extern "C"
   extern const char *er_msg (void);
   extern void er_all (int *err_id, int *severity, int *nlevels, int *line_no, const char **file_name, const char **msg);
 
-  extern void _er_log_debug (const char *file_name, const int line_no, const char *fmt, ...);
+  extern void _er_log_debug (const char *file_name, const int line_no, const char *fmt, ...)
+    __attribute__ ((format (printf, 3, 4)));
 #define er_log_debug(...) if (prm_get_bool_value (PRM_ID_ER_LOG_DEBUG)) _er_log_debug(__VA_ARGS__)
 
   extern char *er_get_ermsg_from_area_error (char *buffer);
@@ -359,7 +368,8 @@ extern "C"
   extern void er_setid (int err_id);
 
   extern bool er_has_error (void);
-  extern void er_print_callstack (const char *file_name, const int line_no, const char *fmt, ...);
+  extern void er_print_callstack (const char *file_name, const int line_no, const char *fmt, ...)
+    __attribute__ ((format (printf, 3, 4)));
 #if defined (CS_MODE)
   extern void er_set_ignore_uninit (bool ignore);
 #endif

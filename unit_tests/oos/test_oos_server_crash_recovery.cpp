@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,6 +31,11 @@
  *   2. A second child boots: restart recovery reruns the remaining drop postpones, vacuum rebuilds the lost
  *      blocks, and vacuum must reclaim every chain the UPDATE dropped and none it wrote or reused.
  *
+ * CBRD-27925: the growth reuses an emptied OOS page in place; when the page's dead ANCHORED slots leave no room
+ * for the record it reinitializes the page first, logged redo-only (RVPGBUF_NEW_PAGE). A crash after that log
+ * record is flushed, with the inserting transaction still open, must replay the reinitialization, undo the
+ * insert, and leave the page an empty OOS page that the next growth reuses.
+ *
  * OosServerVacuumCrashRecovery: vacuum removes a deleted row with OOS values in a sysop whose commit runs the OOS
  * reclaim as a postpone, and releases the row's heap pages once LOG_SYSOP_START_POSTPONE is appended, before the
  * reclaim runs (CBRD-28022). Another transaction may then reuse the row's slot.
@@ -39,13 +43,23 @@
  *      slot, commits, and stops while the vacuum sysop is still unfinished.
  *   2. A second child boots: restart recovery must finish the reclaim, and must not write the removed row back over
  *      the committed row.
+ *
+ * OosServerVacuumRestart: vacuum keeps the wait before it runs an interrupted log block again only in memory
+ * (CBRD-28276).
+ *   1. A child deletes a row with OOS values and holds its heap header, so the OOS file lookup of each vacuum run of
+ *      the delete's log block fails. It stops after two such runs.
+ *   2. A second child boots: vacuum must run the block again and reclaim the row's OOS values.
  */
 
 #include "test_oos_server_common.hpp"
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -56,12 +70,22 @@
 
 #include "disk_manager.h"
 #include "mvcc.h"
+#include "file_manager.h"
+#include "page_buffer.h"
+#include "slotted_page.h"
 #include "object_representation.h"
 #include "object_representation_sr.h"
 #include "vacuum.h"
 #include "xserver_interface.h"
 
 #include "memory_wrapper.hpp"
+
+/* bridge functions to access static functions in oos_file.cpp */
+int bridge_oos_get_max_chunk_size_within_page ();
+void bridge_oos_debug_counters_reset ();
+oos_debug_counters bridge_oos_debug_counters_get ();
+int bridge_oos_stats_del_bestspace_by_vfid (THREAD_ENTRY *thread_p, const VFID *vfid);
+OOS_HDR_STATS *bridge_oos_get_header_stats_ptr (THREAD_ENTRY *thread_p, PAGE_PTR page_header);
 
 namespace
 {
@@ -78,6 +102,17 @@ namespace
   const int EXIT_OLD_CHAIN_LEFT = 21;
   const int EXIT_NEW_CHAIN_LOST = 22;
   const int EXIT_REUSED_CHAIN_LOST = 23;
+  const int EXIT_CRASHED_AFTER_REINIT = 44;
+  const int EXIT_PAGE_NOT_OOS = 31;
+  const int EXIT_PAGE_NOT_EMPTY = 32;
+  const int EXIT_FILE_PAGES_CHANGED = 33;
+  const int EXIT_REUSE_FAILED = 34;
+  const int EXIT_VALUE_LOST = 35;
+  const int EXIT_FILE_GREW = 36;
+  const int EXIT_PAGE_NOT_REINITIALIZED = 37;
+  const int EXIT_OTHER_UNDO_FAILED = 38;
+  const int EXIT_CRASHED_BETWEEN_REINIT_AND_INSERT = 45;
+  const int EXIT_INSERT_RETURNED = 46;
 
   struct crash_layout
   {
@@ -433,6 +468,315 @@ namespace
     std::_Exit (0);
   }
 
+  /* Layout the reinit crash child hands to the restarting child. */
+  struct reinit_layout
+  {
+    VFID oos_vfid;
+    VPID dead_slot_vpid;
+    int user_pages;
+    bool has_other_insert;
+    VFID other_oos_vfid;
+    OID other_oid;
+  };
+
+  const int NUM_DEAD_SLOTS = 3;	/* three dead ANCHORED slots leave no room for a maximum-size chunk */
+
+  int
+  count_user_pages (const VFID &oos_vfid)
+  {
+    OOS_STATS_INFO info;
+    if (oos_get_stats_by_vfid (thread_p, oos_vfid, &info) != NO_ERROR)
+      {
+	return -1;
+      }
+    return info.num_user_pages;
+  }
+
+  /* The set of emptied pages and the bestspace hints die with the process, so only the in-process state of the
+   * crashing child needs clearing: without it the insert takes the page through the hint and not the growth. */
+  bool
+  clear_bestspace_hints (const VFID &oos_vfid)
+  {
+    (void) bridge_oos_stats_del_bestspace_by_vfid (thread_p, &oos_vfid);
+
+    VPID hdr_vpid = VPID_INITIALIZER;
+    if (file_get_sticky_first_page (thread_p, &oos_vfid, &hdr_vpid) != NO_ERROR)
+      {
+	return false;
+      }
+    PAGE_PTR hdr_page = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+    if (hdr_page == nullptr)
+      {
+	return false;
+      }
+    OOS_HDR_STATS *oos_hdr = bridge_oos_get_header_stats_ptr (thread_p, hdr_page);
+    if (oos_hdr == nullptr)
+      {
+	pgbuf_unfix_and_init (thread_p, hdr_page);
+	return false;
+      }
+    for (int i = 0; i < OOS_NUM_BEST_SPACESTATS; i++)
+      {
+	VPID_SET_NULL (&oos_hdr->estimates.best[i].vpid);
+	oos_hdr->estimates.best[i].freespace = 0;
+	VPID_SET_NULL (&oos_hdr->estimates.second_best[i]);
+      }
+    oos_hdr->estimates.num_second_best = 0;
+    oos_hdr->estimates.head_second_best = 0;
+    oos_hdr->estimates.tail_second_best = 0;
+    oos_hdr->estimates.num_other_high_best = 0;
+    LOG_DATA_ADDR addr;
+    addr.vfid = NULL;
+    addr.pgptr = hdr_page;
+    addr.offset = 0;
+    log_skip_logging (thread_p, &addr);
+    pgbuf_set_dirty (thread_p, hdr_page, FREE);
+    return true;
+  }
+
+  /* A string that stores exactly one chunk of the maximum size. */
+  std::string
+  largest_chunk_string ()
+  {
+    return test_oos_utils::make_repeated_pattern_string (bridge_oos_get_max_chunk_size_within_page () - 1);
+  }
+
+  /* Step 1: empty a page that keeps dead slots, then let an open transaction's growth reinitialize it and insert
+   * into it, and stop the process with the log flushed through the insert and the transaction uncommitted. */
+  void
+  crash_after_reinit_before_commit (int layout_fd)
+  {
+    reinit_layout layout {};
+    if (boot_server () != NO_ERROR || oos_create_file (thread_p, layout.oos_vfid) != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+
+    OID small_oids[NUM_DEAD_SLOTS + 1];
+    for (OID &oid : small_oids)
+      {
+	RECDES rec {};
+	if (test_oos_utils::from_string_into_recdes (test_oos_utils::make_repeated_pattern_string (100), rec)
+	    != NO_ERROR)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+	int err = test_oos_utils::oos_insert_from_recdes (thread_p, layout.oos_vfid, rec, oid);
+	recdes_free_data_area (&rec);
+	if (err != NO_ERROR || oid.pageid != small_oids[0].pageid)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+      }
+    for (const OID &oid : small_oids)
+      {
+	if (test_oos_utils::oos_delete_with_current_identity_stamp (thread_p, layout.oos_vfid, oid) != NO_ERROR)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+      }
+    layout.dead_slot_vpid.volid = small_oids[0].volid;
+    layout.dead_slot_vpid.pageid = small_oids[0].pageid;
+    layout.user_pages = count_user_pages (layout.oos_vfid);
+    if (!commit_current_tran () || layout.user_pages != 2 || !clear_bestspace_hints (layout.oos_vfid))
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    const std::string largest = largest_chunk_string ();
+    RECDES rec {};
+    if (test_oos_utils::from_string_into_recdes (largest, rec) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    bridge_oos_debug_counters_reset ();
+    OID large_oid = OID_INITIALIZER;
+    if (test_oos_utils::oos_insert_from_recdes (thread_p, layout.oos_vfid, rec, large_oid) != NO_ERROR
+	|| bridge_oos_debug_counters_get ().reclaim_growth_reinit_pages != 1ULL
+	|| large_oid.pageid != layout.dead_slot_vpid.pageid || count_user_pages (layout.oos_vfid) != 2)
+      {
+	/* The scenario did not reach the reinitialization of the dead-slot page. */
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    recdes_free_data_area (&rec);
+
+    if (write (layout_fd, &layout, sizeof (layout)) != (ssize_t) sizeof (layout))
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    /* The reinitialization and the insert are in the log on disk; the transaction never commits and no data page
+     * is written by this process. */
+    logpb_force_flush_pages (thread_p);
+    std::_Exit (EXIT_CRASHED_AFTER_REINIT);
+  }
+
+  /* Step 1 (gap case): crash immediately after oos_reinit_empty_page flushes RVPGBUF_NEW_PAGE (redo-only),
+   * before oos_insert_record_in_fixed_page logs RVOOS_INSERT. When with_active_undo is true, the crashing
+   * transaction also holds an uncommitted RVOOS_INSERT in another OOS file so restart recovery runs its UNDO
+   * phase against this transaction. */
+  void
+  crash_between_reinit_and_insert (int layout_fd, bool with_active_undo)
+  {
+    reinit_layout layout {};
+    if (boot_server () != NO_ERROR || oos_create_file (thread_p, layout.oos_vfid) != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+    if (with_active_undo)
+      {
+	if (oos_create_file (thread_p, layout.other_oos_vfid) != NO_ERROR)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+	layout.has_other_insert = true;
+      }
+
+    OID small_oids[NUM_DEAD_SLOTS + 1];
+    for (OID &oid : small_oids)
+      {
+	RECDES rec {};
+	if (test_oos_utils::from_string_into_recdes (test_oos_utils::make_repeated_pattern_string (100), rec)
+	    != NO_ERROR)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+	int err = test_oos_utils::oos_insert_from_recdes (thread_p, layout.oos_vfid, rec, oid);
+	recdes_free_data_area (&rec);
+	if (err != NO_ERROR || oid.pageid != small_oids[0].pageid)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+      }
+    for (const OID &oid : small_oids)
+      {
+	if (test_oos_utils::oos_delete_with_current_identity_stamp (thread_p, layout.oos_vfid, oid) != NO_ERROR)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+      }
+    layout.dead_slot_vpid.volid = small_oids[0].volid;
+    layout.dead_slot_vpid.pageid = small_oids[0].pageid;
+    layout.user_pages = count_user_pages (layout.oos_vfid);
+    if (!commit_current_tran () || layout.user_pages != 2 || !clear_bestspace_hints (layout.oos_vfid))
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    if (with_active_undo)
+      {
+	RECDES other_rec {};
+	if (test_oos_utils::from_string_into_recdes (test_oos_utils::make_repeated_pattern_string (100), other_rec)
+	    != NO_ERROR)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+	int err = test_oos_utils::oos_insert_from_recdes (thread_p, layout.other_oos_vfid, other_rec, layout.other_oid);
+	recdes_free_data_area (&other_rec);
+	if (err != NO_ERROR)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+      }
+
+    const std::string largest = largest_chunk_string ();
+    RECDES rec {};
+    if (test_oos_utils::from_string_into_recdes (largest, rec) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    if (write (layout_fd, &layout, sizeof (layout)) != (ssize_t) sizeof (layout))
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    oos_test_exit_after_empty_page_reinit (EXIT_CRASHED_BETWEEN_REINIT_AND_INSERT);
+    OID large_oid = OID_INITIALIZER;
+    (void) test_oos_utils::oos_insert_from_recdes (thread_p, layout.oos_vfid, rec, large_oid);
+    oos_test_exit_after_empty_page_reinit (0);
+    recdes_free_data_area (&rec);
+    std::_Exit (EXIT_INSERT_RETURNED);
+  }
+
+  /* Step 2: recovery has replayed the reinitialization and undone the insert. The page must be an empty OOS page,
+   * and the next maximum-size insert must take it instead of growing the file. */
+  void
+  recover_and_reuse_reinitialized_page (const reinit_layout &layout, bool verify_reinitialized)
+  {
+    if (boot_server () != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+
+    if (layout.has_other_insert && !oos_unreadable (layout.other_oid))
+      {
+	std::_Exit (EXIT_OTHER_UNDO_FAILED);
+      }
+
+    PAGE_PTR page = pgbuf_fix (thread_p, &layout.dead_slot_vpid, OLD_PAGE, PGBUF_LATCH_READ,
+			       PGBUF_UNCONDITIONAL_LATCH);
+    if (page == nullptr || pgbuf_get_page_ptype (thread_p, page) != PAGE_OOS)
+      {
+	std::_Exit (EXIT_PAGE_NOT_OOS);
+      }
+    const int records = spage_number_of_records (page);
+    const int max_space = spage_max_space_for_new_record (thread_p, page);
+    pgbuf_unfix_and_init (thread_p, page);
+    if (records != 0)
+      {
+	std::_Exit (EXIT_PAGE_NOT_EMPTY);
+      }
+    if (verify_reinitialized
+	&& max_space < bridge_oos_get_max_chunk_size_within_page () - 1 + OOS_RECORD_HEADER_SIZE)
+      {
+	std::_Exit (EXIT_PAGE_NOT_REINITIALIZED);
+      }
+    if (count_user_pages (layout.oos_vfid) != layout.user_pages)
+      {
+	std::_Exit (EXIT_FILE_PAGES_CHANGED);
+      }
+
+    const std::string largest = largest_chunk_string ();
+    RECDES rec {};
+    if (test_oos_utils::from_string_into_recdes (largest, rec) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    bridge_oos_debug_counters_reset ();
+    OID reuse_oid = OID_INITIALIZER;
+    if (test_oos_utils::oos_insert_from_recdes (thread_p, layout.oos_vfid, rec, reuse_oid) != NO_ERROR)
+      {
+	std::_Exit (EXIT_REUSE_FAILED);
+      }
+    recdes_free_data_area (&rec);
+    if (count_user_pages (layout.oos_vfid) != layout.user_pages || reuse_oid.pageid != layout.dead_slot_vpid.pageid)
+      {
+	std::_Exit (EXIT_FILE_GREW);
+      }
+    if (verify_reinitialized && bridge_oos_debug_counters_get ().reclaim_growth_reinit_pages != 0ULL)
+      {
+	std::_Exit (EXIT_PAGE_NOT_REINITIALIZED);
+      }
+    RECDES out {};
+    if (test_oos_utils::oos_read_with_alloc (thread_p, reuse_oid, out) != NO_ERROR
+	|| std::string (out.data) != largest)
+      {
+	std::_Exit (EXIT_VALUE_LOST);
+      }
+    recdes_free_data_area (&out);
+
+    VFID oos_vfid = layout.oos_vfid;
+    (void) oos_remove_file (thread_p, oos_vfid);
+    if (layout.has_other_insert)
+      {
+	VFID other_vfid = layout.other_oos_vfid;
+	(void) oos_remove_file (thread_p, other_vfid);
+      }
+    (void) commit_current_tran ();
+    shutdown_server ();
+    std::_Exit (0);
+  }
+
   /* OosServerVacuumCrashRecovery */
 
   const int EXIT_CRASHED_IN_RECLAIM = 44;
@@ -655,6 +999,187 @@ namespace
     std::_Exit (0);
   }
 
+  /* OosServerVacuumRestart */
+
+  const int EXIT_STOPPED_WHILE_BLOCK_WAITS = 45;
+  const int EXIT_BLOCK_NOT_INTERRUPTED = 15;
+  const int EXIT_VACUUMED_WHILE_HELD = 27;
+  const int EXIT_RESTART_LEFT_CHAIN = 28;
+  const int EXIT_RESTART_KEPT_WAIT = 29;
+
+  struct restart_layout
+  {
+    HFID hfid;
+    OID class_oid;
+    OID heap_oid;
+    OID oos_oids[2];
+    VACUUM_LOG_BLOCKID delete_block;
+  };
+
+  std::string
+  read_server_log (size_t from)
+  {
+    std::ifstream in (er_get_msglog_filename ());
+    std::string text ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char> ());
+    return text.size () >= from ? text.substr (from) : text;
+  }
+
+  /* Interrupted runs of a log block that the vacuum master logged since the server log had from_size bytes. */
+  int
+  interrupted_runs (VACUUM_LOG_BLOCKID block, size_t from_size)
+  {
+    const std::string log = read_server_log (from_size);
+    const std::string line = "Processing log block " + std::to_string (block) + " is interrupted (";
+    int n = 0;
+    for (size_t pos = log.find (line); pos != std::string::npos; pos = log.find (line, pos + line.size ()))
+      {
+	n++;
+      }
+    return n;
+  }
+
+  /* Step 1: delete a row, hold its heap header through two interrupted vacuum runs of the delete's block, and stop. */
+  void
+  stop_while_interrupted_block_waits (int layout_fd)
+  {
+    /* The heap header wait of vacuum fails at once in a debug build, and after 2 seconds in a release build. */
+    if (setenv ("CUBRID_FAULT_INJECTION_IDS", "800000", 1) != 0
+	|| setenv ("CUBRID_PAGE_LATCH_TIMEOUT_IN_MSECS", "2000", 1) != 0 || boot_server () != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+    restart_layout layout {};
+    VFID oos_vfid = VFID_INITIALIZER;
+    if (xlocator_find_class_oid (thread_p, "db_user", &layout.class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST
+	|| xheap_create (thread_p, &layout.hfid, &layout.class_oid, true) != NO_ERROR
+	|| !heap_oos_find_vfid (thread_p, &layout.hfid, &oos_vfid, true) || !commit_current_tran ())
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    /* The row goes to a new page, so that vacuum needs the heap header only for the OOS file lookup. */
+    HEAP_SCANCACHE scan_cache;
+    start_scan_cache (scan_cache, layout.hfid, layout.class_oid);
+    RECDES heap_rec {};
+    if (insert_oos_value (oos_vfid, 'a', layout.oos_oids[0]) != NO_ERROR
+	|| insert_oos_value (oos_vfid, 'b', layout.oos_oids[1]) != NO_ERROR
+	|| build_heap_recdes_with_oos (layout.class_oid, layout.oos_oids[0], layout.oos_oids[1], VALUE_SIZE,
+				       heap_rec) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    VPID home_vpid = VPID_INITIALIZER;
+    PGBUF_WATCHER home_watcher;
+    int err = heap_alloc_new_pages (thread_p, &layout.hfid, 1, &home_vpid, &home_watcher, NULL);
+    HEAP_OPERATION_CONTEXT insert_ctx;
+    if (err == NO_ERROR)
+      {
+	heap_create_insert_context (&insert_ctx, &layout.hfid, &layout.class_oid, &heap_rec, &scan_cache);
+	err = heap_insert_logical (thread_p, &insert_ctx, &home_watcher);
+	layout.heap_oid = insert_ctx.res_oid;
+      }
+    recdes_free_data_area (&heap_rec);
+    if (err != NO_ERROR || !commit_current_tran () || layout.heap_oid.pageid != home_vpid.pageid)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    HEAP_OPERATION_CONTEXT delete_ctx;
+    heap_create_delete_context (&delete_ctx, &layout.hfid, &layout.heap_oid, &layout.class_oid, &scan_cache);
+    if (heap_delete_logical (thread_p, &delete_ctx) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    (void) heap_scancache_end (thread_p, &scan_cache);
+    layout.delete_block = vacuum_get_log_blockid (log_Gl.prior_info.prior_lsa.load ().pageid);
+    if (!commit_current_tran ())
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    const size_t log_start = read_server_log (0).size ();
+    const VPID header_vpid = { layout.hfid.hpgid, layout.hfid.vfid.volid };
+    PGBUF_WATCHER header_watcher;
+    PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &layout.hfid);
+    if (pgbuf_ordered_fix (thread_p, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    /* A transaction must hold no pages when it ends, so OOS inserts, which are no vacuum work, and a log flush move
+     * the log two blocks past the delete. */
+    for (int guard = 0;
+	 vacuum_get_log_blockid (log_Gl.prior_info.prior_lsa.load ().pageid) <= layout.delete_block + 1; guard++)
+      {
+	OID filler_oid = OID_INITIALIZER;
+	if (guard >= 20000 || insert_oos_value (oos_vfid, 'f', filler_oid) != NO_ERROR)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+      }
+    LOG_LSA flush_lsa = log_Gl.prior_info.prev_lsa;
+    logpb_flush_pages (thread_p, &flush_lsa);
+
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (30);
+    while (interrupted_runs (layout.delete_block, log_start) < 2 && std::chrono::steady_clock::now () < deadline)
+      {
+	(void) vacuum_wakeup_master_daemon ();
+	std::this_thread::sleep_for (std::chrono::milliseconds (100));
+      }
+    if (interrupted_runs (layout.delete_block, log_start) < 2)
+      {
+	std::_Exit (EXIT_BLOCK_NOT_INTERRUPTED);
+      }
+    if (oos_unreadable (layout.oos_oids[0]) || oos_unreadable (layout.oos_oids[1]))
+      {
+	std::_Exit (EXIT_VACUUMED_WHILE_HELD);
+      }
+
+    if (write (layout_fd, &layout, sizeof (layout)) != (ssize_t) sizeof (layout))
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    /* The block now waits 2 seconds; stop while it waits and the header is held. */
+    std::_Exit (EXIT_STOPPED_WHILE_BLOCK_WAITS);
+  }
+
+  /* Step 2: restart, then vacuum must run the interrupted block again, without the wait it had before the stop, and
+   * reclaim the deleted row's OOS values. */
+  void
+  restart_and_vacuum_waiting_block (const restart_layout &layout_in)
+  {
+    restart_layout layout = layout_in;
+    if (boot_server () != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+    const auto booted = std::chrono::steady_clock::now ();
+    const auto deadline = booted + std::chrono::seconds (30);
+    while ((!oos_unreadable (layout.oos_oids[0]) || !oos_unreadable (layout.oos_oids[1]))
+	   && std::chrono::steady_clock::now () < deadline)
+      {
+	(void) vacuum_wakeup_master_daemon ();
+	std::this_thread::sleep_for (std::chrono::milliseconds (20));
+      }
+    const long long reclaimed_ms = (long long) std::chrono::duration_cast<std::chrono::milliseconds>
+				   (std::chrono::steady_clock::now () - booted).count ();
+    printf ("[CBRD-28276] restart: OOS values of block %lld reclaimed %lld ms after the boot\n",
+	    (long long) layout.delete_block, reclaimed_ms);
+    fflush (stdout);
+    if (!oos_unreadable (layout.oos_oids[0]) || !oos_unreadable (layout.oos_oids[1]))
+      {
+	std::_Exit (EXIT_RESTART_LEFT_CHAIN);
+      }
+    if (reclaimed_ms >= 2000)
+      {
+	/* The block waited 2 seconds when the server stopped. */
+	std::_Exit (EXIT_RESTART_KEPT_WAIT);
+      }
+
+    (void) xheap_destroy (thread_p, &layout.hfid, &layout.class_oid);
+    shutdown_server ();
+    std::_Exit (0);
+  }
+
   /* Waits for the child at most 50 seconds, so that a hung child fails the case within the ctest timeout. */
   int
   wait_child (pid_t pid)
@@ -685,6 +1210,45 @@ namespace
 	return 128 + WTERMSIG (status);
       }
     return WIFEXITED (status) ? WEXITSTATUS (status) : -1;
+  }
+  void
+  run_reinit_gap_recovery_test (bool with_active_undo)
+  {
+    int fds[2];
+    ASSERT_EQ (pipe (fds), 0);
+
+    fflush (NULL);
+    pid_t pid = fork ();
+    if (pid == 0)
+      {
+	close (fds[0]);
+	crash_between_reinit_and_insert (fds[1], with_active_undo);
+      }
+    close (fds[1]);
+    const int crashed = wait_child (pid);
+    reinit_layout layout {};
+    const ssize_t got = read (fds[0], &layout, sizeof (layout));
+    close (fds[0]);
+    ASSERT_EQ (crashed, EXIT_CRASHED_BETWEEN_REINIT_AND_INSERT)
+	<< "the child did not stop between empty-page reinitialization and OOS insert (" << EXIT_BOOT_FAILED
+	<< ": boot; " << EXIT_SETUP_FAILED << ": setup; " << EXIT_INSERT_RETURNED
+	<< ": insert returned without triggering reinit exit)";
+    ASSERT_EQ (got, (ssize_t) sizeof (layout));
+
+    fflush (NULL);
+    pid = fork ();
+    if (pid == 0)
+      {
+	recover_and_reuse_reinitialized_page (layout, true);
+      }
+    const int recovered = wait_child (pid);
+    EXPECT_EQ (recovered, 0) << "restart: " << EXIT_BOOT_FAILED << ": boot (recovery) failed; " << EXIT_PAGE_NOT_OOS
+			     << ": the page is not an OOS page; " << EXIT_PAGE_NOT_EMPTY << ": the page is not empty; "
+			     << EXIT_PAGE_NOT_REINITIALIZED << ": the page was not reinitialized by redo; "
+			     << EXIT_OTHER_UNDO_FAILED << ": active undo of prior insert did not run; "
+			     << EXIT_FILE_PAGES_CHANGED << ": the file's page count changed; " << EXIT_REUSE_FAILED
+			     << ": the insert failed; " << EXIT_FILE_GREW << ": the insert did not reuse the page; "
+			     << EXIT_VALUE_LOST << ": the value read back differs; 134: abort (assert)";
   }
 }
 
@@ -723,6 +1287,52 @@ TEST (OosServerCrashRecovery, CrashInUpdateCommitPostponesThenRestartReclaimsOnl
 			   << ": a chain the UPDATE reused was lost; 134: abort (assert)";
 }
 
+TEST (OosServerCrashRecovery, CrashAfterEmptyPageReinitBeforeCommitThenRestartKeepsTheEmptyPageForReuse)
+{
+  int fds[2];
+  ASSERT_EQ (pipe (fds), 0);
+
+  fflush (NULL);
+  pid_t pid = fork ();
+  if (pid == 0)
+    {
+      close (fds[0]);
+      crash_after_reinit_before_commit (fds[1]);
+    }
+  close (fds[1]);
+  const int crashed = wait_child (pid);
+  reinit_layout layout {};
+  const ssize_t got = read (fds[0], &layout, sizeof (layout));
+  close (fds[0]);
+  ASSERT_EQ (crashed, EXIT_CRASHED_AFTER_REINIT)
+      << "the child did not reach the reinitialization of the dead-slot page (" << EXIT_BOOT_FAILED << ": boot; "
+      << EXIT_SETUP_FAILED << ": setup or the insert did not reinitialize the page)";
+  ASSERT_EQ (got, (ssize_t) sizeof (layout));
+
+  fflush (NULL);
+  pid = fork ();
+  if (pid == 0)
+    {
+      recover_and_reuse_reinitialized_page (layout, false);
+    }
+  const int recovered = wait_child (pid);
+  EXPECT_EQ (recovered, 0) << "restart: " << EXIT_BOOT_FAILED << ": boot (recovery) failed; " << EXIT_PAGE_NOT_OOS
+			   << ": the page is not an OOS page; " << EXIT_PAGE_NOT_EMPTY << ": the page is not empty; "
+			   << EXIT_FILE_PAGES_CHANGED << ": the file's page count changed; " << EXIT_REUSE_FAILED
+			   << ": the insert failed; " << EXIT_FILE_GREW << ": the insert did not reuse the page; "
+			   << EXIT_VALUE_LOST << ": the value read back differs; 134: abort (assert)";
+}
+
+TEST (OosServerCrashRecovery, CrashBetweenEmptyPageReinitAndInsertThenRestartKeepsTheEmptyPageForReuse)
+{
+  run_reinit_gap_recovery_test (false);
+}
+
+TEST (OosServerCrashRecovery, CrashBetweenEmptyPageReinitAndInsertWithActiveUndoThenRestartKeepsTheEmptyPageForReuse)
+{
+  run_reinit_gap_recovery_test (true);
+}
+
 TEST (OosServerVacuumCrashRecovery, CrashAfterAnInsertReusedTheSlotDuringTheReclaimKeepsTheRowAndEndsTheReclaim)
 {
   int fds[2];
@@ -756,6 +1366,42 @@ TEST (OosServerVacuumCrashRecovery, CrashAfterAnInsertReusedTheSlotDuringTheRecl
   EXPECT_EQ (recovered, 0) << "restart: " << EXIT_BOOT_FAILED << ": boot (recovery) failed; " << EXIT_REUSED_ROW_LOST
 			   << ": the committed row in the reused slot was lost; " << EXIT_RECLAIM_LEFT_CHAIN
 			   << ": the reclaim of the removed row's chains did not finish; 134: abort (assert); -2: hung, killed";
+}
+
+TEST (OosServerVacuumRestart, RestartRunsTheInterruptedBlockAgainAndReclaimsItsChains)
+{
+  int fds[2];
+  ASSERT_EQ (pipe (fds), 0);
+
+  fflush (NULL);
+  pid_t pid = fork ();
+  if (pid == 0)
+    {
+      close (fds[0]);
+      stop_while_interrupted_block_waits (fds[1]);
+    }
+  close (fds[1]);
+  const int stopped = wait_child (pid);
+  restart_layout layout {};
+  const ssize_t got = read (fds[0], &layout, sizeof (layout));
+  close (fds[0]);
+  ASSERT_EQ (stopped, EXIT_STOPPED_WHILE_BLOCK_WAITS)
+      << "the child did not stop while the interrupted block waited (" << EXIT_BOOT_FAILED << ": boot; "
+      << EXIT_SETUP_FAILED << ": setup; " << EXIT_BLOCK_NOT_INTERRUPTED << ": vacuum did not run the delete's block "
+      << "twice; " << EXIT_VACUUMED_WHILE_HELD << ": vacuum reclaimed the OOS values while the header was held)";
+  ASSERT_EQ (got, (ssize_t) sizeof (layout));
+
+  fflush (NULL);
+  pid = fork ();
+  if (pid == 0)
+    {
+      restart_and_vacuum_waiting_block (layout);
+    }
+  const int restarted = wait_child (pid);
+  EXPECT_EQ (restarted, 0) << "restart: " << EXIT_BOOT_FAILED << ": boot (recovery) failed; "
+			   << EXIT_RESTART_LEFT_CHAIN << ": vacuum did not reclaim the deleted row's OOS values; "
+			   << EXIT_RESTART_KEPT_WAIT << ": vacuum reclaimed them 2 seconds or more after the boot; "
+			   << "134: abort (assert); -2: hung, killed";
 }
 
 int
