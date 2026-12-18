@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -3914,6 +3913,11 @@ domain_list_column_source (const XASL_NODE * xasl, int *pos, XASL_NODE * branch[
       if (xasl->proc.buildlist.groupby_list != NULL && xasl->proc.buildlist.g_outptr_list != NULL)
 	{
 	  return domain_output_regu (xasl->proc.buildlist.g_outptr_list, *pos);
+	}
+      /* CBRD-28839: or the output evaluated after the sort */
+      if (xasl->ordby_post_outptr_list != NULL)
+	{
+	  return domain_output_regu (xasl->ordby_post_outptr_list, *pos);
 	}
       return domain_output_regu (xasl->outptr_list, *pos);
     default:
