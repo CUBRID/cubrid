@@ -2626,6 +2626,9 @@ cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int 
 /*
  * cgw_free_bind_value () - free the values cgw_make_bind_value () left in a handle
  *   srv_handle(in/out): handle whose statement is executed with new values, or freed, next
+ *
+ * Note: the statement forgets the addresses first, so that it never holds one of a freed value. Otherwise an execute
+ *   that fails before all its values are bound would leave the statement pointing at freed memory.
  */
 void
 cgw_free_bind_value (T_SRV_HANDLE * srv_handle)
@@ -2635,6 +2638,11 @@ cgw_free_bind_value (T_SRV_HANDLE * srv_handle)
   if (bind_value_list == NULL)
     {
       return;
+    }
+
+  if (srv_handle->cgw_hstmt != NULL)
+    {
+      (void) SQLFreeStmt (srv_handle->cgw_hstmt, SQL_RESET_PARAMS);
     }
 
   for (int i = 0; i < srv_handle->num_markers; i++)
