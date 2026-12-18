@@ -4344,13 +4344,13 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
   UINT8 flags = 0;
   int mvcc_size = 0;
 
-  if (BTREE_IS_UNIQUE (sort_args->unique_pk))
+  /* a record of the top class leaves its class OID out (BTSORT_REC_HAS_CLASS_OID) */
+  oid_size = OR_OID_SIZE;
+  if (BTREE_IS_UNIQUE (sort_args->unique_pk)
+      && !OID_EQ (&sort_args->class_ids[cur_class], &sort_args->btid->topclass_oid))
     {
-      oid_size = 2 * OR_OID_SIZE;
-    }
-  else
-    {
-      oid_size = OR_OID_SIZE;
+      flags |= BTSORT_REC_HAS_CLASS_OID;
+      oid_size += OR_OID_SIZE;
     }
 
   /* only the MVCCIDs that carry information are stored (BTSORT_REC_HAS_INSID / _DELID) */
@@ -4366,7 +4366,7 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
     }
 
   record_size = (BTSORT_REC_HEADER_SIZE	/* header */
-		 + oid_size	/* OID, Class OID */
+		 + oid_size	/* OID and, when present, class OID */
 		 + mvcc_size	/* Insert and/or delete MVCCID, when present */
 		 + key_len	/* Key length */
 		 + (int) INT_ALIGNMENT /* Alignment */ );
@@ -4405,7 +4405,7 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
       return ER_FAILED;
     }
 
-  if (BTREE_IS_UNIQUE (sort_args->unique_pk))
+  if (flags & BTSORT_REC_HAS_CLASS_OID)
     {
       if (or_put_oid (&buf, &sort_args->class_ids[cur_class]) != NO_ERROR)
 	{
@@ -4496,14 +4496,21 @@ bt_load_get_buf_from_record (RECDES * recdes, LOAD_ARGS * load_args, S_PARAM_ST 
     }
 
   /* Instance level uniqueness checking */
-  if (BTREE_IS_UNIQUE (load_args->btid->unique_pk))
-    {				/* unique index */
+  if (flags & BTSORT_REC_HAS_CLASS_OID)
+    {
+      assert (BTREE_IS_UNIQUE (load_args->btid->unique_pk));
+
       /* extract class OID */
       ret = or_get_oid (&buf, &pparam->class_oid);
       if (ret != NO_ERROR)
 	{
 	  return ret;
 	}
+    }
+  else if (BTREE_IS_UNIQUE (load_args->btid->unique_pk))
+    {
+      /* a record of the top class does not store its class OID */
+      COPY_OID (&pparam->class_oid, &load_args->btid->topclass_oid);
     }
 
   /* Create MVCC header; an absent MVCCID means all-visible (insert) or null (delete) */
