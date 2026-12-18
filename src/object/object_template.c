@@ -913,6 +913,7 @@ make_template (MOP object, MOP classobj, bool is_read_only)
       template_ptr->force_check_not_null = 0;
       template_ptr->force_flush = 0;
       template_ptr->is_autoincrement_set = 0;
+      template_ptr->no_default_values = 0;
       template_ptr->pruning_type = DB_NOT_PARTITIONED_CLASS;
       /*
        * Don't do this until we've initialized the other stuff;
@@ -1303,6 +1304,11 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
   const char *base_name;
   bool is_view_attr;
   int error, n_casts, i;
+
+  if (template_ptr->no_default_values)
+    {
+      return NO_ERROR;
+    }
 
   db_make_null (&base_value);
   db_make_null (&null_value);
