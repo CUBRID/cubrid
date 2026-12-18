@@ -57,6 +57,7 @@
 #include "parser_message.h"
 #include "system_parameter.h"
 #include "execute_statement.h"
+#include "bind_variant.h"
 #if defined(WINDOWS)
 #include "misc_string.h"
 #endif
@@ -17172,7 +17173,7 @@ do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NOD
 
   /* append to a copy: the hash text is the statement's alias_print */
   text = collection.failed ? NULL : pt_append_string (parser, NULL, contextp->sql_hash_text);
-  text = (text != NULL) ? pt_append_string (parser, text, " [share") : NULL;
+  text = (text != NULL) ? pt_append_string (parser, text, SHARE_KEY_HEAD) : NULL;
   for (PT_SHARE_GROUP * group = collection.groups; group != NULL && text != NULL; group = group->next_collected)
     {
       const char *name = sm_get_ch_name (group->view);
