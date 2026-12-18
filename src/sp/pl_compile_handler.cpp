@@ -149,16 +149,30 @@ namespace cubpl
 		packing_unpacker respone_unpacker (payload_blk);
 		sql_semantics_request request;
 		respone_unpacker.unpack_all (request);
-
-		error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		if (respone_unpacker.has_error ())
+		  {
+		    /* a malformed request from the Java side: end the compile as a failed send to the client does */
+		    error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+		  }
+		else
+		  {
+		    error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		  }
 	      }
 	    else if (code == METHOD_REQUEST_GLOBAL_SEMANTICS)
 	      {
 		packing_unpacker respone_unpacker (payload_blk);
 		global_semantics_request request;
 		respone_unpacker.unpack_all (request);
-
-		error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		if (respone_unpacker.has_error ())
+		  {
+		    /* a malformed request from the Java side: end the compile as a failed send to the client does */
+		    error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+		  }
+		else
+		  {
+		    error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		  }
 	      }
 	    else
 	      {

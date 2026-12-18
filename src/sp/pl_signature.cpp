@@ -23,6 +23,7 @@
 #include "memory_private_allocator.hpp"
 #include "sp_constants.hpp"
 #include "error_manager.h"
+#include "object_representation.h"
 #if defined (SERVER_MODE)
 #include "thread_manager.hpp"
 #endif
@@ -98,18 +99,27 @@ namespace cubpl
   void
   pl_arg::unpack (cubpacking::unpacker &deserializator)
   {
-    deserializator.unpack_int (arg_size);
+    int num_args;
 
-    if (arg_size > 0)
+    /* read into a local: set_arg_size () -> clear () frees with the current arg_size */
+    deserializator.unpack_int (num_args);
+    /* each argument is packed in two ints, its mode and its type; check before allocating for num_args */
+    if (!deserializator.check_count (num_args, 2 * OR_INT_SIZE))
       {
-	set_arg_size (arg_size);
+	set_arg_size (0);
+	return;
+      }
 
-	int cnt;
-	deserializator.unpack_int_array (arg_mode, cnt);
-	assert (arg_size == cnt);
-
-	deserializator.unpack_int_array (arg_type, cnt);
-	assert (arg_size == cnt);
+    set_arg_size (num_args);
+    if (num_args > 0)
+      {
+	if (arg_mode == nullptr || arg_type == nullptr)
+	  {
+	    deserializator.set_error ();
+	    return;
+	  }
+	deserializator.unpack_int_array (arg_mode, num_args);
+	deserializator.unpack_int_array (arg_type, num_args);
       }
   }
 
@@ -295,10 +305,16 @@ namespace cubpl
 
 	if (arg.arg_size > 0)
 	  {
-	    int cnt;
+	    /* arg.arg_size is bounded by the stream length in pl_arg::unpack () */
 	    ext.method.arg_pos = (int *) db_private_alloc (NULL, sizeof (int) * arg.arg_size);
-	    deserializator.unpack_int_array (ext.method.arg_pos, cnt);
-	    assert (cnt == arg.arg_size);
+	    if (ext.method.arg_pos == nullptr)
+	      {
+		deserializator.set_error ();
+	      }
+	    else
+	      {
+		deserializator.unpack_int_array (ext.method.arg_pos, arg.arg_size);
+	      }
 	  }
 	else
 	  {
@@ -425,6 +441,12 @@ namespace cubpl
   pl_signature_array::unpack (cubpacking::unpacker &deserializator)
   {
     deserializator.unpack_int (num_sigs);
+    /* a signature is packed in at least its type int; check before allocating for num_sigs */
+    if (!deserializator.check_count (num_sigs, OR_INT_SIZE))
+      {
+	num_sigs = 0;
+	return;
+      }
     if (num_sigs > 0)
       {
 #if defined(MMON_DEBUG_LEVEL)
@@ -439,6 +461,11 @@ namespace cubpl
 	      {
 		sigs[i].unpack (deserializator);
 	      }
+	  }
+	else
+	  {
+	    num_sigs = 0;
+	    deserializator.set_error ();
 	  }
       }
   }
