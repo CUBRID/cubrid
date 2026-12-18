@@ -67,7 +67,6 @@ struct dblink_scan_info
   int stmt_handle;		/* statement handle for dblink */
   int col_cnt;			/* column count of dblink query result */
   char cursor;			/* cursor position T_CCI_CURSOR_POS */
-  void *col_info;		/* column information T_CCI_COL_INFO */
   bool cursor_rewind;		/* set from XASL_DBLINK_CURSOR_REWIND flag:
 				 * on each outer-row open, rewind CCI cursor to FIRST
 				 * instead of re-issuing cci_execute;
@@ -77,7 +76,9 @@ struct dblink_scan_info
   struct regu_variable_list_node *corr_key_regu_list;	/* non-owning; same chain as in access spec */
   bool corr_skip_result_fetch;	/* corr key NULL — no cci_execute; scan_next returns S_END */
   struct dblink_column_plan *col_plan;	/* CBRD-27583: each column's conversion, planned at the open
-					 * (dblink_plan_columns); NULL until then, freed with the statement */
+					 * (dblink_plan_columns); NULL until then, freed with the statement.
+					 * It keeps each column's driver type, precision and charset too.
+					 * CCI's info can be freed at an execute that prepares again. */
 };
 
 #define MAX_LEN_CONNECTION_URL 512
