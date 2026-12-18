@@ -11,3 +11,11 @@ valid options:
  -d, --display-information display information about active transactions
  -q, --query-exec-info display information about query execution information of active transactions
  -f, --force kill the transaction without a prompt for verification
+ --commit-prepared end a prepared distributed (NPC) transaction branch with a commit
+ --rollback-prepared end a prepared distributed (NPC) transaction branch with a rollback
+ (give the branch with --xid, or with -i and its transaction index;
+ the decision of its coordinator may differ: a heuristic decision)
+ --forget forget the heuristic decision of a branch (--xid=FORMAT_ID:GTRID:BQUAL),
+ or an undelivered decision of this database as a DBLink coordinator
+ (--xid=GTRID:BQUAL)
+ --xid=XID XID of the branch, as tranlist --global shows it
