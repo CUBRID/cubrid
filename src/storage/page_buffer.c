@@ -528,6 +528,9 @@ struct pgbuf_bcb
   int hit_age;			/* age of last hit (used to compute activities and quotas) */
 
   LOG_LSA oldest_unflush_lsa;	/* The oldest LSA record of the page that has not been written to disk */
+  LOG_LSA flushing_lsa;		/* the oldest_unflush_lsa that the flush in progress took out of the bcb. a failed
+				 * write gives it back, so a checkpoint must not start redo after it. meaningful
+				 * only while the bcb is flushing; read and written under the bcb mutex. */
   PGBUF_IOPAGE_BUFFER *iopage_buffer;	/* pointer to iopage buffer structure */
 };
 
@@ -1322,6 +1325,7 @@ STATIC_INLINE void pgbuf_add_watch_instance_internal (PGBUF_HOLDER * holder, PAG
 #endif
 static PGBUF_HOLDER *pgbuf_get_holder (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 static void pgbuf_remove_watcher (PGBUF_HOLDER * holder, PGBUF_WATCHER * watcher_object);
+static void pgbuf_chkpt_fold_flushing_lsa (PGBUF_BCB * bufptr, const LOG_LSA * flush_upto_lsa, LOG_LSA * smallest_lsa);
 static int pgbuf_flush_chkpt_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher,
 				       const LOG_LSA * prev_chkpt_redo_lsa, LOG_LSA * chkpt_smallest_lsa);
 static int pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, struct timeval *limit_time,
@@ -1461,6 +1465,7 @@ copy_bcb (PGBUF_BCB * dest_bcb, PGBUF_BCB * src_bcb)
   dest_bcb->count_fix_and_avoid_dealloc = src_bcb->count_fix_and_avoid_dealloc;
   dest_bcb->hit_age = src_bcb->hit_age;
   dest_bcb->oldest_unflush_lsa = src_bcb->oldest_unflush_lsa;
+  dest_bcb->flushing_lsa = src_bcb->flushing_lsa;
   dest_bcb->iopage_buffer = src_bcb->iopage_buffer;
 }
 
@@ -4747,15 +4752,51 @@ end:
 }
 
 /*
+ * pgbuf_chkpt_fold_flushing_lsa () - make the checkpoint start redo no later than the oldest change of a page that
+ *                                    another thread is flushing
+ *
+ * return                : void
+ * bufptr (in)           : bcb the checkpoint visits; the caller holds its mutex
+ * flush_upto_lsa (in)   : the LSA the checkpoint flushes up to
+ * smallest_lsa (in/out) : the smallest LSA to start redo from so far; lowered to flushing_lsa if that is smaller.
+ *                         NULL when the caller does not collect it
+ *
+ * note: the flush cleared the dirty flag and took oldest_unflush_lsa out of the bcb, so the checkpoint does not see
+ *       flushing_lsa as the page's oldest unflushed LSA (the page may be dirty again, but only for later changes).
+ *       the write may be in progress, or already done and waiting for the post-flush thread. if it fails, the page
+ *       gets back flushing_lsa as its oldest unflushed LSA, maybe after the checkpoint record is written. an LSA
+ *       after flush_upto_lsa needs nothing: redo of the checkpoint never starts after flush_upto_lsa.
+ */
+static void
+pgbuf_chkpt_fold_flushing_lsa (PGBUF_BCB * bufptr, const LOG_LSA * flush_upto_lsa, LOG_LSA * smallest_lsa)
+{
+  PGBUF_BCB_CHECK_OWN (bufptr);
+
+  if (smallest_lsa == NULL || !pgbuf_bcb_is_flushing (bufptr) || LSA_ISNULL (&bufptr->flushing_lsa)
+      || LSA_GT (&bufptr->flushing_lsa, flush_upto_lsa) || pgbuf_is_temporary_volume (bufptr->vpid.volid))
+    {
+      return;
+    }
+
+  if (LSA_ISNULL (smallest_lsa) || LSA_LT (&bufptr->flushing_lsa, smallest_lsa))
+    {
+      LSA_COPY (smallest_lsa, &bufptr->flushing_lsa);
+    }
+}
+
+/*
  * pgbuf_flush_checkpoint () - Flush any unfixed dirty page whose lsa is smaller than the last checkpoint lsa
  *   return:error code or NO_ERROR
  *   flush_upto_lsa(in):
  *   prev_chkpt_redo_lsa(in): Redo_LSA of previous checkpoint
- *   smallest_lsa(out): Smallest LSA of a dirty buffer in buffer pool
+ *   smallest_lsa(out): Smallest oldest unflushed LSA of the dirty pages this call tried to flush and failed (see
+ *                      pgbuf_flush_seq_list), and the smallest flushing_lsa (not after flush_upto_lsa) of the pages
+ *                      another thread was flushing when they were visited; NULL if there is none
  *   flushed_page_cnt(out): The number of flushed pages
  *
  * Note: The function flushes and dirty unfixed page whose LSA is smaller that the last_chkpt_lsa,
- *       it returns the smallest_lsa from the remaining dirty buffers which were not flushed.
+ *       it returns the smallest_lsa from the remaining dirty buffers which were not flushed and from the buffers
+ *       other threads were flushing (see pgbuf_chkpt_fold_flushing_lsa).
  *       This function is used by the log and recovery manager when a checkpoint is issued.
  */
 int
@@ -4824,6 +4865,8 @@ pgbuf_flush_checkpoint (THREAD_ENTRY * thread_p, const LOG_LSA * flush_upto_lsa,
 
       bufptr = PGBUF_FIND_BCB_PTR (bufid);
       PGBUF_BCB_LOCK (bufptr);
+
+      pgbuf_chkpt_fold_flushing_lsa (bufptr, flush_upto_lsa, smallest_lsa);
 
       /* flush condition check */
       if (!pgbuf_bcb_is_dirty (bufptr)
@@ -5112,6 +5155,12 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
       PGBUF_BCB_LOCK (bufptr);
       locked_bcb = true;
 
+      if (VPID_EQ (&bufptr->vpid, &f_list[seq_flusher->flush_idx].vpid))
+	{
+	  /* another thread may have started to flush the page after the checkpoint collected it */
+	  pgbuf_chkpt_fold_flushing_lsa (bufptr, &seq_flusher->flush_upto_lsa, chkpt_smallest_lsa);
+	}
+
       if (!VPID_EQ (&bufptr->vpid, &f_list[seq_flusher->flush_idx].vpid) || !pgbuf_bcb_is_dirty (bufptr)
 	  || (flush_if_already_flushed == false && !LSA_ISNULL (&bufptr->oldest_unflush_lsa)
 	      && LSA_GT (&bufptr->oldest_unflush_lsa, &seq_flusher->flush_upto_lsa)))
@@ -5155,6 +5204,19 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
 	{
 	  assert (false);
 	  locked_bcb = false;
+	}
+
+      /* the flush above may have released the bcb mutex (while waiting for another thread's flush, or on error), even
+       * if it was retaken before returning. another thread may have started a new flush of the page meanwhile: hold
+       * the mutex and fold its flushing_lsa again. */
+      if (!locked_bcb)
+	{
+	  PGBUF_BCB_LOCK (bufptr);
+	  locked_bcb = true;
+	}
+      if (VPID_EQ (&bufptr->vpid, &f_list[seq_flusher->flush_idx].vpid))
+	{
+	  pgbuf_chkpt_fold_flushing_lsa (bufptr, &seq_flusher->flush_upto_lsa, chkpt_smallest_lsa);
 	}
 
       if (done_flush)
@@ -6350,6 +6412,7 @@ pgbuf_initialize_bcb_table (void)
       bufptr->count_fix_and_avoid_dealloc = 0;
       bufptr->hit_age = 0;
       LSA_SET_NULL (&bufptr->oldest_unflush_lsa);
+      LSA_SET_NULL (&bufptr->flushing_lsa);
 
       bufptr->tick_lru3 = 0;
       bufptr->tick_lru_list = 0;
@@ -11903,6 +11966,9 @@ copy_unflushed_lsa:
       LSA_COPY (&oldest_unflush_lsa, &bufptr->oldest_unflush_lsa);
     }
   LSA_SET_NULL (&bufptr->oldest_unflush_lsa);
+  /* oldest_unflush_lsa is taken out of the bcb. keep it in flushing_lsa until this flush ends: if the write fails it
+   * is given back, so a checkpoint must start redo no later than it. */
+  LSA_COPY (&bufptr->flushing_lsa, &oldest_unflush_lsa);
 
   PGBUF_BCB_UNLOCK (bufptr);
   *is_bcb_locked = false;
