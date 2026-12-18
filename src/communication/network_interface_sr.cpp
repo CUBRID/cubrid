@@ -11800,6 +11800,102 @@ sinternal_lob_issued (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
 }
 
 /*
+ * sinternal_lob_read - Give the content of small internal LOB values, whole and with no stream.
+ *   Request : count (int), count locator text sizes (int), the texts one after the other
+ *   Reply   : data size (int), err (int); data: count value sizes (int, -1 for a value not given), the contents
+ */
+void
+sinternal_lob_read (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr = request;
+  std::vector<const char *> texts;
+  std::vector<int> text_sizes;
+  std::vector<int> sizes;
+  char *data = NULL;
+  int data_size = 0;
+  int count = 0;
+  INT64 text_total = 0;
+  int err = NO_ERROR;
+
+  if (reqlen >= OR_INT_SIZE)
+    {
+      ptr = or_unpack_int (ptr, &count);
+    }
+  if (count <= 0 || count > INTERNAL_LOB_READ_MAX_COUNT || reqlen < (count + 1) * OR_INT_SIZE)
+    {
+      err = ER_OBJ_INVALID_ARGUMENTS;
+    }
+  else
+    {
+      const char *text = request + (count + 1) * OR_INT_SIZE;
+
+      texts.resize (count);
+      text_sizes.resize (count);
+      sizes.assign (count, -1);
+      for (int i = 0; i < count && err == NO_ERROR; i++)
+	{
+	  ptr = or_unpack_int (ptr, &text_sizes[i]);
+	  texts[i] = text + text_total;
+	  text_total += text_sizes[i];
+	  if (text_sizes[i] <= 0 || text_total > (INT64) reqlen - (count + 1) * OR_INT_SIZE)
+	    {
+	      err = ER_OBJ_INVALID_ARGUMENTS;
+	    }
+	}
+    }
+  if (err != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+    }
+  else
+    {
+      const int sizes_size = count * OR_INT_SIZE;
+      const int contents_size = internal_lob_read_small_values_bytes (count, texts.data (), text_sizes.data ());
+
+      data = (char *) malloc ((size_t) sizes_size + contents_size);
+      if (data == NULL)
+	{
+	  err = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, (size_t) sizes_size + contents_size);
+	}
+      else
+	{
+	  err = internal_lob_read_small_values (thread_p, count, texts.data (), text_sizes.data (), data + sizes_size,
+						contents_size, sizes.data ());
+	}
+      if (err == NO_ERROR)
+	{
+	  ptr = data;
+	  data_size = sizes_size;
+	  for (int size : sizes)
+	    {
+	      ptr = or_pack_int (ptr, size);
+	      data_size += MAX (size, 0);
+	    }
+	}
+    }
+
+  if (err != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+  ptr = or_pack_int (reply, data_size);
+  (void) or_pack_int (ptr, err);
+
+  auto deleter = [data]() noexcept
+  {
+    if (data != NULL)
+      {
+	free (data);
+      }
+  };
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     data_size > 0 ? data : NULL, data_size, std::move (deleter));
+}
+
+/*
  * svacuum_dump -
  *
  * return:

@@ -676,6 +676,7 @@ extern "C"
   extern void db_set_read_fetch_instance_version (LC_FETCH_VERSION_TYPE read_Fetch_Instance_Version);
 
   extern int db_set_statement_auto_commit (DB_SESSION * session, bool auto_commit);
+  extern int db_check_internal_lob_content_bind (DB_SESSION * session, int stmt, int index);
 
   extern int db_query_set_copy_tplvalue (DB_QUERY_RESULT * result, int copy);
 

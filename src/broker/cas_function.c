@@ -2009,7 +2009,7 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
       if (as_info->cur_slow_log_mode == SLOW_LOG_MODE_ON)
 	{
 	  cas_slow_log_write (&query_start_time, SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false,
-			      "execute_array srv_h_id %d %d ", srv_h_id, (argc - 2) / 2);
+			      "execute_array srv_h_id %d %d ", srv_h_id, (argc - arg_index) / 2);
 	  if (srv_handle->sql_stmt != NULL)
 	    {
 	      /* see fn_execute_internal: the session may already be freed on this path */
@@ -2019,7 +2019,7 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
 
 	      cas_slow_log_write_query_string (srv_handle->sql_stmt, (int) strlen (srv_handle->sql_stmt),
 					       (psr != NULL) ? &psr->hide_pwd_info : NULL);
-	      cas_common_bind_value_log (&query_start_time, 2, argc - 1, argv, 0, NULL,
+	      cas_common_bind_value_log (&query_start_time, arg_index, argc - 1, argv, 0, NULL,
 					 SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), true, CAS_SCHEMA_DEFAULT_CHARSET);
 	    }
 	  cas_slow_log_write (NULL, SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false,
@@ -2860,6 +2860,29 @@ fn_stream_release (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T
   net_arg_get_char (auto_commit_mode, argv[1]);
 
   ux_stream_release ((INT64) handle, auto_commit_mode == TRUE, net_buf, req_info);
+
+  return FN_KEEP_CONN;
+}
+
+/* INTERNAL_LOB_READ: flags, then one or more locators; those past INTERNAL_LOB_READ_MAX_COUNT are not given */
+FN_RETURN
+fn_internal_lob_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  char flags = 0;
+  static const int widths[] = { NET_SIZE_BYTE };
+
+  if (argc < 2 || !stream_args_fit (1, argv, widths))
+    {
+      return stream_refuse_args (net_buf);
+    }
+
+  net_arg_get_char (flags, argv[0]);
+  if (stream_flags_refused (flags, CAS_STREAM_FLAG_AUTO_COMMIT, net_buf))
+    {
+      return FN_KEEP_CONN;
+    }
+
+  ux_internal_lob_read (argc - 1, argv + 1, (flags & CAS_STREAM_FLAG_AUTO_COMMIT) != 0, net_buf, req_info);
 
   return FN_KEEP_CONN;
 }

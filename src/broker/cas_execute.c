@@ -192,6 +192,8 @@ static DB_DOMAIN *column_domain (DB_QUERY_TYPE * col, const T_QUERY_RESULT * q_r
 static bool column_types_vary (const T_QUERY_RESULT * q_result, T_BROKER_VERSION client_version);
 static void note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, int count);
 static void keep_internal_lob_uploads_for_retry (T_SRV_HANDLE * srv_handle);
+static int check_internal_lob_content_binds (DB_SESSION * session, int stmt_id, int num_bind, void **argv,
+					     DB_VALUE * values);
 static INT64 internal_lob_upload_token (DB_VALUE * value);
 static int cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitive_flag, DB_OBJECT * obj,
 		      T_NET_BUF * net_buf);
@@ -2179,6 +2181,15 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       stmt_id = srv_handle->q_result->stmt_id;
     }
 
+  if (num_bind > 0)
+    {
+      err_code = check_internal_lob_content_binds (session, stmt_id, num_bind, argv, value_list);
+      if (err_code < 0)
+	{
+	  goto execute_error;
+	}
+    }
+
   db_session_set_holdable ((DB_SESSION *) srv_handle->session, srv_handle->is_holdable);
   srv_handle->is_from_current_transaction = true;
 
@@ -2532,6 +2543,15 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	  if (stmt_type < 0)
 	    {
 	      err_code = ERROR_INFO_SET (stmt_type, DBMS_ERROR_INDICATOR);
+	      goto execute_all_error;
+	    }
+	}
+
+      if (num_bind > 0)
+	{
+	  err_code = check_internal_lob_content_binds (session, stmt_id, num_bind, argv, value_list);
+	  if (err_code < 0)
+	    {
 	      goto execute_all_error;
 	    }
 	}
@@ -3468,6 +3488,13 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	    {
 	      goto exec_db_error;
 	    }
+	}
+
+      if (num_markers > 0
+	  && check_internal_lob_content_binds (session, stmt_id, num_markers, argv + 2 * first_value,
+					       &value_list[first_value]) < 0)
+	{
+	  goto exec_db_error;
 	}
 
       err_code = db_set_statement_auto_commit (session, srv_handle->auto_commit_mode);
@@ -4502,6 +4529,29 @@ note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, i
   FREE_MEM (tokens);
 }
 
+/* A BLOB/CLOB bound with its content (CCI_U_TYPE_BLOB/CLOB) goes only to a LOB column, as an upload does */
+static int
+check_internal_lob_content_binds (DB_SESSION * session, int stmt_id, int num_bind, void **argv, DB_VALUE * values)
+{
+  char type;
+  int i, err;
+
+  for (i = 0; i < num_bind; i++)
+    {
+      net_arg_get_char (type, argv[2 * i]);
+      if ((type != CCI_U_TYPE_BLOB && type != CCI_U_TYPE_CLOB) || DB_IS_NULL (&values[i]))
+	{
+	  continue;
+	}
+      err = db_check_internal_lob_content_bind (session, stmt_id, i);
+      if (err != NO_ERROR)
+	{
+	  return ERROR_INFO_SET (err, DBMS_ERROR_INDICATOR);
+	}
+    }
+  return NO_ERROR;
+}
+
 /* On CAS_ER_STMT_POOLING the driver closes this statement and runs the same bindings on a re-prepared one: the
  * uploads go with the bindings, so closing this statement must not release them. */
 static void
@@ -5336,6 +5386,31 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	    db_string_put_cs_and_collation (&db_val, lang_get_client_charset (), lang_get_client_collation ());
 	    db_val.need_clear = is_composed;
 	  }
+      }
+      break;
+    case CCI_U_TYPE_BLOB:
+    case CCI_U_TYPE_CLOB:
+      {
+	/* the content itself, as a driver sends a small value; stored as it is, like an upload's bytes.  A NUL that
+	 * val_size counts follows it, as after a string: an argument of no bytes is a NULL */
+	char *value;
+	int val_size;
+
+	net_arg_get_str (&value, &val_size, net_value);
+	if (val_size <= 0 || val_size > INT_MAX / 8)
+	  {
+	    return ERROR_INFO_SET (CAS_ER_TYPE_CONVERSION, CAS_ERROR_INDICATOR);
+	  }
+	val_size--;
+	if (type == CCI_U_TYPE_BLOB)
+	  {
+	    err_code = db_make_blob (&db_val, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) value, val_size * 8);
+	  }
+	else
+	  {
+	    err_code = db_make_clob (&db_val, DB_MAX_LOB_PRECISION, value, val_size);
+	  }
+	coercion_flag = FALSE;
       }
       break;
     case CCI_U_TYPE_INTERNAL_BLOB_UPLOAD:
@@ -12782,6 +12857,7 @@ ux_stream_admits_request (int func_code)
     case CAS_FC_STREAM_READ_OPEN:
     case CAS_FC_STREAM_READ:
     case CAS_FC_STREAM_RELEASE:
+    case CAS_FC_INTERNAL_LOB_READ:
       /* uploads only dropped or marked; nothing runs */
     case CAS_FC_STREAM_UPLOAD_RELEASE:
     case CAS_FC_STREAM_UPLOAD_HOLD:
@@ -13267,6 +13343,77 @@ ux_stream_read_open (int stream_kind, char *config, int config_len, int first_ma
     }
 
   return 0;
+}
+
+/*
+ * ux_internal_lob_read () - Read small internal LOB values the driver names by their locators
+ *   locator_args(in): count request arguments, each a locator
+ *   reply: 0, then for each value its size (int) and bytes; -1 and no bytes for a value the driver must read with
+ *          STREAM_READ_OPEN (internal_lob_read_values ()), as for each past INTERNAL_LOB_READ_MAX_COUNT
+ */
+int
+ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  const char **locators = (const char **) MALLOC (count * sizeof (char *));
+  int *locator_lens = (int *) MALLOC (count * sizeof (int));
+  int *sizes = (int *) MALLOC (count * sizeof (int));
+  char *contents = NULL;
+  const char *content;
+  int err_code;
+
+  if (locators == NULL || locator_lens == NULL || sizes == NULL)
+    {
+      ux_stream_refused_before_server ();
+      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      goto end;
+    }
+  for (int i = 0; i < count; i++)
+    {
+      char *locator;
+
+      net_arg_get_str (&locator, &locator_lens[i], locator_args[i]);
+      locators[i] = locator;
+    }
+
+  /* as in ux_stream_read_open (): this reads in the transaction too */
+  if (stream_Status_before_upload != -1)
+    {
+      stream_Status_before_upload = CON_STATUS_IN_TRAN;
+    }
+
+  for (int i = INTERNAL_LOB_READ_MAX_COUNT; i < count; i++)
+    {
+      sizes[i] = -1;
+    }
+  err_code = internal_lob_read_values (MIN (count, INTERNAL_LOB_READ_MAX_COUNT), locators, locator_lens, &contents,
+				       sizes);
+  if (err_code < 0)
+    {
+      ux_stream_settle_release (auto_commit, err_code, req_info);
+      err_code = ux_stream_error (err_code, net_buf);
+      goto end;
+    }
+
+  net_buf_cp_int (net_buf, 0, NULL);
+  content = contents;
+  for (int i = 0; i < count; i++)
+    {
+      net_buf_cp_int (net_buf, sizes[i], NULL);
+      if (sizes[i] > 0)
+	{
+	  net_buf_cp_str (net_buf, content, sizes[i]);
+	  content += sizes[i];
+	}
+    }
+  ux_stream_settle_release (auto_commit, 0, req_info);
+
+end:
+  FREE_MEM (locators);
+  FREE_MEM (locator_lens);
+  FREE_MEM (sizes);
+  FREE_MEM (contents);
+  return err_code;
 }
 
 /*
