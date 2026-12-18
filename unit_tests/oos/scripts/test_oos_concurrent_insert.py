@@ -75,12 +75,26 @@ def field(output, name):
     return int(values[0])
 
 
+MASTER_NOT_RUNNING_RE = re.compile(
+    r'^\s*\+\+\s+cubrid\s+master\s+(?:is not running\.|\(이\)가 수행되고 있지 않습니다\.)',
+    re.M,
+)
+SERVER_ENTRY_RE = re.compile(r'^\s*Server\s+(\S+)\s+\(rel\s+[^\n]*?,\s*pid\s+(\d+)\)', re.M)
+
+
+def master_not_running(output):
+    return MASTER_NOT_RUNNING_RE.search(output) is not None
+
+
+def running_servers(output):
+    return [(name, int(pid)) for name, pid in SERVER_ENTRY_RE.findall(output)]
+
+
 def server_pid(output, database):
-    pids = re.findall(r'^\s*Server\s+' + re.escape(database) +
-                      r'\s+\(rel\s+[^\n]*?,\s*pid\s+(\d+)\)', output, re.M)
+    pids = [pid for name, pid in running_servers(output) if name == database]
     if len(pids) > 1:
         raise ValueError(f'multiple server entries for {database}: {pids}')
-    return int(pids[0]) if pids else None
+    return pids[0] if pids else None
 
 
 def generation(pid):
@@ -160,6 +174,7 @@ def main():
     deadline = time.monotonic() + 550
     run_start = time.time()
     attempted_start = False
+    master_was_running = True
     initial_pid = None
     initial_generation = None
     patterns = []
@@ -171,11 +186,15 @@ def main():
         summary['failures'].append({'assertion': assertion, 'round': round_no,
                                     'actual': actual, 'expected': expected, 'session': session})
 
-    def status(name, limit):
+    def status_with_output(name, limit):
         result, output = command(['cubrid', 'server', 'status'], name, output_dir, limit)
         if failed(result):
             raise RuntimeError(f'server status failed: {result}')
-        return server_pid(output, args.database)
+        return server_pid(output, args.database), output
+
+    def status(name, limit):
+        pid, _ = status_with_output(name, limit)
+        return pid
 
     def client(name, sql, limit, barrier=None):
         sql_path = output_dir / (name + '.sql')
@@ -192,7 +211,10 @@ def main():
     try:
         patterns, collector = crash_patterns(output_dir, args.database)
         before = snapshot(patterns)
-        if status('status-before', deadline) is not None:
+        pid_before, before_output = status_with_output('status-before', deadline)
+        master_was_running = not master_not_running(before_output)
+        summary['master_was_running'] = master_was_running
+        if pid_before is not None:
             raise RuntimeError(f'{args.database} is already running; refusing to stop it')
         attempted_start = True
         result, _ = command(['cubrid', 'server', 'start', args.database], 'start', output_dir, deadline)
@@ -274,15 +296,31 @@ def main():
                     failure(5, [current_pid, current_generation], [initial_pid, initial_generation])
             except Exception as exc:
                 failure(5, str(exc), 'original server process')
+            stopped_output = ''
             try:
                 result, _ = command(['cubrid', 'server', 'stop', args.database], 'stop', output_dir, cleanup_deadline)
                 if failed(result):
                     failure('cleanup', result, 'successful server stop')
-                remaining = status('status-stopped', cleanup_deadline)
+                remaining, stopped_output = status_with_output('status-stopped', cleanup_deadline)
                 if remaining is not None:
                     failure('cleanup', remaining, 'server absent')
             except Exception as exc:
                 failure('cleanup', str(exc), 'server absent')
+            if not master_was_running:
+                try:
+                    if not stopped_output:
+                        _, stopped_output = status_with_output('status-stopped-master', cleanup_deadline)
+                    if not master_not_running(stopped_output) and not running_servers(stopped_output):
+                        result, _ = command(['cub_commdb', '-A'], 'stop-master', output_dir, cleanup_deadline)
+                        if failed(result):
+                            failure('cleanup', result, 'successful master stop')
+                        _, after_master_output = status_with_output('status-master-stopped', cleanup_deadline)
+                        if not master_not_running(after_master_output):
+                            failure('cleanup', after_master_output.strip(), 'master absent')
+                        else:
+                            summary['master_stopped'] = True
+                except Exception as exc:
+                    failure('cleanup', str(exc), 'master absent')
         try:
             if patterns:
                 after = snapshot(patterns)
