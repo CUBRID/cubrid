@@ -659,6 +659,22 @@ namespace cubconn
       "cas_default_lock_timeout", "cas_default_ansi_quotes", "cas_default_no_backslash_escapes",
       /* the failures of a csql request's statements: csql_server_request_begin () sets it again for the next one */
       "csql_Num_failures",
+      /* the thread's pool of trace JSON nodes, emptied whenever the last node its owners hold is freed */
+      "(anonymous namespace)::arena_get()::arena", "guard variable for (anonymous namespace)::arena_get()::arena",
+      /* cleared by qdump_begin_stats () at the start of each trace dump */
+      "qdump_Stats_hash_builds",
+      /* a parse stopped by an error inside a USING list leaves it one up: each later push is popped by its own
+       * restore, and each statement sets parser_hostvar_check again */
+      "parser_hvar_sp",
+      /* counters that only make the names of a method translation unique */
+      "meth_attr_number", "meth_table_number",
+      /* a parallel scan's scratch: read_initialize () and write_initialize () set it before the scan reads it */
+      "parallel_scan::result_handler<(parallel_scan::RESULT_TYPE)1>::tl",
+      "parallel_scan::result_handler<(parallel_scan::RESULT_TYPE)2>::tl",
+      "guard variable for parallel_scan::result_handler<(parallel_scan::RESULT_TYPE)1>::tl",
+      "guard variable for parallel_scan::result_handler<(parallel_scan::RESULT_TYPE)2>::tl",
+      /* re2 points it at the RE2 of each match before the match's hooks can read it */
+      "re2::hooks::context",
     };
 
     static tls_layout tls_Layout;
