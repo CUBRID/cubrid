@@ -57,7 +57,7 @@ static int parser_yyinput (char *buff, int max_size);
 static bool parser_check_hint (char* hint_string);
 static void parser_yy_user_action(void);
 static void csql_yyerror_internal (const char *s, const int line, const int column);
-static bool check_begin_end_balance();
+static bool check_begin_end_balance (void);
 
 static int plcsql_begin_end_balance;
 static int plcsql_nest_level;
@@ -2371,8 +2371,10 @@ parser_yy_user_action (void)
   csql_yylloc.last_column = this_parser->column;
 }
 
+/* CSQL_YY_LESS expands to the yyless of flex for section 3 code, which compares integers of different signedness */
+BEGIN_SUPPRESS_WARNING_BISON_FLEX
 static bool
-check_begin_end_balance()
+check_begin_end_balance (void)
 {
   if (plcsql_begin_end_balance < 0)
     {
@@ -2393,3 +2395,4 @@ check_begin_end_balance()
 
   return true;  // OK
 }
+END_SUPPRESS_WARNING_BISON_FLEX
