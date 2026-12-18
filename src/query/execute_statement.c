@@ -9310,7 +9310,6 @@ update_object_by_oid (PARSER_CONTEXT * parser, PT_NODE * statement, UPDATE_TYPE 
       error = obj_inst_lock (oid, 1);
       if (error != NO_ERROR)
 	{
-	  PT_INTERNAL_ERROR (parser, "update_object_by_oid failed to lock object.");
 	  return error;
 	}
       /* the lock marks the row dirty before it changes: a flush during the assignments need not write it */
@@ -14805,8 +14804,8 @@ do_replace_into (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * spec, PT_NO
       error = db_is_deleted (obj);
       if (error < 0)
 	{
-	  goto cleanup;
 	  retval = error;
+	  goto cleanup;
 	}
       if (error > 0)
 	{
@@ -15728,10 +15727,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 			{
 			  /* there was an error, cleanup and return */
 			  cursor_close (&cursor_id);
-			  if (obj == NULL)
-			    {
-			      dbt_abort_object (otemplate);
-			    }
+			  dbt_abort_object (otemplate);
 			  cnt = error;
 			  goto cleanup;
 			}
@@ -15753,10 +15749,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		      if (error < 0)
 			{
 			  cursor_close (&cursor_id);
-			  if (obj == NULL)
-			    {
-			      dbt_abort_object (otemplate);
-			    }
+			  dbt_abort_object (otemplate);
 			  cnt = error;
 			  goto cleanup;
 			}
