@@ -24,6 +24,7 @@
 
 #include "arithmetic.h"
 
+
 #include "config.h"
 #include "crypt_opfunc.h"
 #include "db_date.h"
@@ -59,6 +60,9 @@
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+/* the largest k for which 10^k is a double exactly (5^k fits the 53-bit significand) */
+#define EXACT_POW10_MAX 22
 
 
 #if defined (SUPPRESS_STRLEN_WARNING)
@@ -2061,6 +2065,31 @@ round_double (double num, double integer)
       return num;
     }
 
+  if (integer < -DBL_MAX_10_EXP)
+    {
+      /* as truncate_double (): past the largest double the inverse is 0, and 0 / 0 gave NaN */
+      return 0.0;
+    }
+  if (integer < 0 && integer >= -EXACT_POW10_MAX)
+    {
+      /* as truncate_double (): divide by the exact power of ten (10^-k gave 99999.99999999999 for 100001 to -5
+       * places) */
+      const double scale_down = pow (10, -integer);
+      const double quotient = num / scale_down;
+
+      if (round (quotient) == quotient)
+	{
+	  /* already a multiple: as truncate_double (), keep the value rather than multiply back by an inexact power */
+	  return num;
+	}
+      result = round (quotient) * scale_down;
+      if (!FINITE (result))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, tp_Double_domain.type->name);
+	}
+      return (result == 0) ? 0.0 : result;
+    }
+
   scale_up = pow (10, integer);
 
   if (!FINITE (num * scale_up))
@@ -3276,6 +3305,27 @@ truncate_double (double num, double integer)
       return num;
     }
 
+  if (integer < -DBL_MAX_10_EXP)
+    {
+      /* a place past the largest double cuts every digit (its power of ten has no double, and its inverse is 0) */
+      return 0.0;
+    }
+  if (integer < 0 && integer >= -EXACT_POW10_MAX)
+    {
+      /* places left of the point, where the power of ten is exact: divide by it rather than multiply by its inexact
+       * inverse (100001 cut to -5 places came out 99999.99999999999).  Past 10^22 neither is exact, and the inverse
+       * is kept below, which leaves a multiple of the place as it is (5e24 cut to -24 places). */
+      const double scale_down = pow (10, -integer);
+      const double quotient = num / scale_down;
+
+      result = (num > 0) ? floor (quotient) : ceil (quotient);
+      if (result == quotient)
+	{
+	  return num;		/* nothing to cut */
+	}
+      return (result == 0) ? 0.0 : result * scale_down;
+    }
+
   scale_up = pow (10, integer);
   num_scale_up = num * scale_up;
   if (num > 0)
@@ -3638,23 +3688,14 @@ db_trunc_dbval (DB_VALUE * result, DB_VALUE * value1, DB_VALUE * value2)
 
   switch (type1)
     {
+      /* an integer truncates to integer places in integer arithmetic, whatever its width: a double power of ten
+       * rounds (100001 cut to -5 places came out 99999) and never reaches 0 for a place left of every digit.
+       * Truncating only lowers the magnitude, so the result fits the type it came from. */
     case DB_TYPE_SHORT:
-      {
-	short s1;
-
-	s1 = db_get_short (value1);
-	dtmp = truncate_double (s1, (double) bi2);
-	db_make_short (result, (short) dtmp);
-      }
+      db_make_short (result, (short) truncate_bigint (db_get_short (value1), bi2));
       break;
     case DB_TYPE_INTEGER:
-      {
-	int i1;
-
-	i1 = db_get_int (value1);
-	dtmp = truncate_double (i1, (double) bi2);
-	db_make_int (result, (int) dtmp);
-      }
+      db_make_int (result, (int) truncate_bigint (db_get_int (value1), bi2));
       break;
     case DB_TYPE_BIGINT:
       {

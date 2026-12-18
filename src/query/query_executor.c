@@ -5305,7 +5305,7 @@ qexec_hash_gby_agg_tuple_public (THREAD_ENTRY * thread_p, xasl_node * xasl, XASL
 				   output_tuple);
 }
 
-static bool qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, int group_count, int tuple_count);
+static bool qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, INT64 group_count, INT64 tuple_count);
 
 /* ---------------------------------------------------------------------------------------- */
 /* the leftovers of a hash GROUP BY by partition
@@ -5672,7 +5672,7 @@ static int qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_C
  *       across the whole range.
  */
 static float
-qexec_hash_gby_abandon_cutoff (int tuple_count)
+qexec_hash_gby_abandon_cutoff (INT64 tuple_count)
 {
   if (tuple_count <= HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD)
     {
@@ -6124,7 +6124,7 @@ qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
  * asks the same question at the same tuples.
  */
 static bool
-qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, int group_count, int tuple_count)
+qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, INT64 group_count, INT64 tuple_count)
 {
   return (state == HS_ACCEPT_ALL && tuple_count >= HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD
 	  && tuple_count % HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD == 0
@@ -12062,16 +12062,16 @@ qexec_is_cached_scan_eligible (ACCESS_SPEC_TYPE * specp, SCAN_OPERATION_TYPE sca
  *   xasl(in): the node being scanned (may be NULL)
  *   spec(in): the access spec being opened
  *
- * Only when spec is the node's single heap scan and the node has no scan_ptr chain: every
- * row the projection or the aggregates see has then just passed this spec's data filter,
- * and an expression the filter computed for the row is current.  A BUILDVALUE output list
- * is evaluated after the scan, not per row, so only its aggregate operands take part.
+ * Only for the spec xasl_expr_share_spec () names, as the XASL generation did when it wrote the
+ * programs' images (xts_save_xasl_node ()): every row the projection or the aggregates see has
+ * then just passed this spec's data filter on this thread, and an expression the filter computed
+ * for the row is current.  A BUILDVALUE output list is evaluated after the scan, not per row, so
+ * only its aggregate operands take part.
  */
 void
 qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
 {
-  if (xasl == NULL || spec == NULL || xasl->spec_list != spec || spec->next != NULL || xasl->scan_ptr != NULL
-      || spec->type != TARGET_CLASS || spec->where_pred == NULL)
+  if (xasl == NULL || spec == NULL || xasl_expr_share_spec (xasl) != spec)
     {
       return;
     }
@@ -18527,11 +18527,12 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
       QEXEC_GBY_ENTRY *e = (len >= 0) ? qexec_gby_cache_find (st, key, len, h) : NULL;
       AGGREGATE_HASH_VALUE *note_val[QEXEC_GBY_EVICT_NOTE];
       int note_slot[QEXEC_GBY_EVICT_NOTE];
-      int n_note = 0, groups_before, evicted;
+      int n_note = 0, evicted;
+      INT64 groups_before;
       bool new_group;
       HENTRY_PTR he;
       unsigned int before;
-      int tuples_before;
+      INT64 tuples_before;
 
       if (len >= 0)
 	{
@@ -26471,7 +26472,7 @@ qexec_keep_last_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
  *
  * The value lists take the copies over (qexec_clear_xasl () frees them, as the next row a slot takes would).  When no
  * row passed the filters, or the block ended without the row loop (an aggregate answered from the index or the
- * statistics, the buildvalue gather of a parallel scan), the columns are NULL.
+ * statistics), the columns are NULL.
  */
 static void
 qexec_restore_last_row (XASL_NODE * xasl)

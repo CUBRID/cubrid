@@ -1018,7 +1018,10 @@ namespace parallel_scan
       case BUILDVALUE_PROC:
 	/* agg-less buildvalue too: MERGEABLE_LIST would misread proc.buildlist in result_handler init. */
 	set_flag (result, CANNOT_LIST_MERGE);
-	if (arg->proc.buildvalue.agg_list)
+	/* an output list that reads a column of the scan needs the row loop, which keeps the last row it aggregates
+	 * (XASL_OUTPUT_READS_SCAN, qexec_keep_last_row ()): workers that aggregate on their own leave the leader no
+	 * row, so the column came out NULL.  Row by row the leader runs that loop. */
+	if (arg->proc.buildvalue.agg_list && !XASL_IS_FLAGED (arg, XASL_OUTPUT_READS_SCAN))
 	  {
 	    buildvalue_opt = true;
 	    AGGREGATE_TYPE *agg_it = arg->proc.buildvalue.agg_list;
