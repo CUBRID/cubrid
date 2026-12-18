@@ -4481,19 +4481,19 @@ note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, i
   INT64 token;
   int i, n_tokens = 0;
 
-  if (count > 0)
-    {
-      tokens = (INT64 *) MALLOC (sizeof (INT64) * count);
-      if (tokens == NULL)
-	{
-	  return;
-	}
-    }
   for (i = 0; i < count; i++)
     {
       token = internal_lob_upload_token (&values[i]);
       if (token > 0)
 	{
+	  if (tokens == NULL)
+	    {
+	      tokens = (INT64 *) MALLOC (sizeof (INT64) * count);
+	      if (tokens == NULL)
+		{
+		  return;
+		}
+	    }
 	  tokens[n_tokens++] = token;
 	}
     }
