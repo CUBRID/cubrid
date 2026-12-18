@@ -281,9 +281,9 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
     // the maximum length of a string constant in the generated Java code
     private static final int MAX_STRING_CONSTANT_LEN = 65534; // javac takes less than 65535
 
-    // Java expression of an ASCII string which can be longer than a string constant. It must be in a
-    // single line not to change the line numbers, and must not be a constant expression, which javac
-    // would fold into one constant.
+    // Java expression of an ASCII string which can be longer than a string constant. It must be in
+    // a single line not to change the line numbers, and must not be a constant expression, which
+    // javac would fold into one constant.
     private static String getStringExpr(CharSequence s) {
         int len = s.length();
         if (len <= MAX_STRING_CONSTANT_LEN) {

@@ -514,9 +514,7 @@ public class ExecuteThread extends Thread {
                             }
 
                             Path path = dirPath.resolve(response.className + ".java");
-                            Files.write(
-                                    path,
-                                    translated.getBytes(Context.getSessionCharset()));
+                            Files.write(path, translated.getBytes(Context.getSessionCharset()));
                         }
 
                         CompiledCodeSet codeSet = compiler.compile(sCode, referencedClasses);
