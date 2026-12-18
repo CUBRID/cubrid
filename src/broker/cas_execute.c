@@ -5185,7 +5185,7 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
   char reverse_unique = 0;
   char foreign_key = 0;
   char shared = 0;
-  char is_non_null = (char) db_attribute_is_non_null (attr);
+  char is_non_null = db_attribute_is_non_null (attr);
   const char *default_value_string = NULL;
   bool alloced_default_value_string = false;
 

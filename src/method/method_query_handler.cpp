@@ -606,8 +606,7 @@ namespace cubmethod
 
 		/* first tuple, store attribute info */
 		column_info c_info = set_column_info (db_type, set_type, scale, precision, charset, attr_name, attr_name,
-						      attr_name, class_name,
-						      false);
+						      attr_name, class_name, attr);
 
 		info.column_infos.push_back (c_info);
 	      }
@@ -1151,8 +1150,7 @@ namespace cubmethod
 	      }
 
 	    column_info info = set_column_info ((int) db_type, set_type, scale, precision, charset, col_name, written_col_name,
-						attr_name, class_name,
-						(char) db_query_format_is_non_null (col));
+						attr_name, class_name, db_query_format_attribute (col));
 	    infos.push_back (info);
 	    num_cols++;
 	  }
@@ -1182,11 +1180,8 @@ namespace cubmethod
   column_info
   query_handler::set_column_info (int dbType, int setType, short scale, int prec, char charset, const char *col_name,
 				  const char *written_col_name, const char *attr_name,
-				  const char *class_name, char is_non_null)
+				  const char *class_name, DB_ATTRIBUTE *attr)
   {
-    DB_OBJECT *class_obj = db_find_class (class_name);
-    DB_ATTRIBUTE *attr = db_get_attribute (class_obj, col_name);
-
     char auto_increment = db_attribute_is_auto_increment (attr);
     char unique_key = db_attribute_is_unique (attr);
     char primary_key = db_attribute_is_primary_key (attr);
@@ -1194,6 +1189,7 @@ namespace cubmethod
     char reverse_unique = db_attribute_is_reverse_unique (attr);
     char foreign_key = db_attribute_is_foreign_key (attr);
     char shared = db_attribute_is_shared (attr);
+    char is_non_null = db_attribute_is_non_null (attr);
 
     std::string col_name_string (col_name ? col_name : "");
     std::string written_col_name_string (written_col_name ? written_col_name : "");
