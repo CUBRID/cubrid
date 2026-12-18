@@ -713,6 +713,13 @@ pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   parser_walk_tree (parser, statement, pt_has_modified_class_helper, &status, NULL, NULL);
 
+  if (status == DB_CLASS_NOT_MODIFIED && statement->node_type == PT_DELETE
+      && statement->info.delete_.del_stmt_list != NULL)
+    {
+      /* the split moved these classes out of the main spec, which the walk above just checked */
+      status = pt_has_modified_split_delete_class (statement->info.delete_.del_stmt_list);
+    }
+
   return status;
 }
 
@@ -734,6 +741,30 @@ pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
 
   parser_walk_tree (parser, statement, pt_has_modified_kept_class_helper, &status, NULL, NULL);
+
+  return status;
+}
+
+/*
+ * pt_has_modified_split_delete_class () - check whether a class of the DELETEs split off a DELETE has changed
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
+ *
+ *   del_stmt_list(in/out): the split-off DELETEs (del_stmt_list of the DELETE they were split from)
+ *
+ * Note: The split moves these classes out of the main spec. pt_has_modified_class () calls this for a DELETE that
+ *       has a del_stmt_list, so its callers do not need to call this separately.
+ */
+DB_CLASS_MODIFICATION_STATUS
+pt_has_modified_split_delete_class (PT_NODE * del_stmt_list)
+{
+  PT_NODE *del_stmt;
+  DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
+
+  for (del_stmt = del_stmt_list; del_stmt != NULL && status == DB_CLASS_NOT_MODIFIED; del_stmt = del_stmt->next)
+    {
+      /* a rollback decaches every class even when no schema has changed, so compare the CHN instead */
+      status = pt_check_modified_classes (del_stmt->info.delete_.spec->info.spec.flat_entity_list, true);
+    }
 
   return status;
 }
