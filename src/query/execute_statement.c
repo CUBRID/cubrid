@@ -17898,7 +17898,7 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
 
       err =
 	execute_query (&info[q].xasl_id, &query_id, info[q].host_var_count, host_variables,
-		       &list_id, RESULT_CACHE_REQUIRED, NULL, NULL);
+		       &list_id, RESULT_CACHE_REQUIRED | RESULT_CACHE_SUBQUERY, NULL, NULL);
 
       if (host_variables)
 	{
@@ -17949,7 +17949,7 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   QFILE_LIST_ID *list_id;
   DB_VALUE *host_variables = NULL;
   CACHE_TIME clt_cache_time;
-  int err, i, flag = RESULT_CACHE_REQUIRED;
+  int err, i, flag = RESULT_CACHE_REQUIRED | RESULT_CACHE_SUBQUERY;
 
   CACHE_TIME_RESET (&clt_cache_time);
 

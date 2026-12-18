@@ -7944,7 +7944,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   OR_ALIGNED_BUF (OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE
 		  + OR_PTR_SIZE * NET_DEFER_END_QUERIES_MAX + EXECUTE_QUERY_MAX_ARGUMENT_DATA_SIZE) a_request;
   OR_ALIGNED_BUF (OR_INT_SIZE * 7 + OR_PTR_ALIGNED_SIZE + OR_CACHE_TIME_SIZE) a_reply;
-  int i, request_len;
+  int i, request_len, n_end_queries;
   const DB_VALUE *dbval;
   CACHE_TIME local_srv_cache_time;
   int should_conn_reset, end_query_result, tran_state;
@@ -7997,6 +7997,11 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
       flag &= ~(TRAN_AUTO_COMMIT | EXECUTE_QUERY_WITH_COMMIT);
     }
 
+  /* a cached subquery ends none: those closed before it keep their cache entries for its statement, unless the list
+   * fills first (qmgr_end_query ()) */
+  n_end_queries = (flag & RESULT_CACHE_SUBQUERY) ? 0 : net_Deferred_end_queries_count;
+  flag &= ~RESULT_CACHE_SUBQUERY;
+
   /* pack XASL file id (XASL_ID), number of parameter values, size of the send data, and query execution mode flag as a
    * request data */
   ptr = request;
@@ -8009,17 +8014,18 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 
   /* the execute carries the closed queries, so that they need no request of their own */
   assert (net_Deferred_end_queries_count <= NET_DEFER_END_QUERIES_MAX);
-  ptr = or_pack_int (ptr, net_Deferred_end_queries_count);
-  for (i = 0; i < net_Deferred_end_queries_count; i++)
+  ptr = or_pack_int (ptr, n_end_queries);
+  for (i = 0; i < n_end_queries; i++)
     {
       ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
     }
-  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_PTR_SIZE * net_Deferred_end_queries_count;
+  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_PTR_SIZE * n_end_queries;
   /* emptied before the request, because a stored procedure it calls closes queries of its own meanwhile.
    * The queries stay for a request that will not run: one of a statement that has to fail is not sent
    * (net_client_check_stmt_fail ()), and the server refuses one of a prepared transaction
    * (net_server_request_is_refused_when_prepared ()). */
-  if (!IS_QUERY_EXECUTE_WITH_COMMIT (flag) && !er_stmt_fail_blocks_request () && !tran_is_2pc_prepared ())
+  if (n_end_queries > 0 && !IS_QUERY_EXECUTE_WITH_COMMIT (flag) && !er_stmt_fail_blocks_request ()
+      && !tran_is_2pc_prepared ())
     {
       net_Deferred_end_queries_count = 0;
     }
