@@ -540,6 +540,7 @@ extern PT_NODE *qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group
 						 bool for_min_max_optimize);
 
 extern PRED_CLASS qo_classify (PT_NODE * node);
+extern bool qo_is_hashable_expr (PARSER_CONTEXT * parser, PT_NODE * expr);
 
 extern QO_PLAN_PARALLEL_OPT_USE qo_check_hjoin_for_parallel_opt (QO_PLAN * plan);
 extern PT_NODE *qo_check_method_call_parallel_eligibility (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
@@ -551,6 +552,7 @@ extern void qo_collect_inner_scan_terms (QO_PLAN * plan, BITSET * terms);
 extern bool qo_nl_inner_partitions_walk_per_row (QO_NODE * node);
 extern bool qo_nl_inner_prunes_per_row (QO_NODE * node, BITSET * outer_nodes, BITSET * terms);
 extern bool qo_index_holds_all_rows (QO_ENV * env, QO_INDEX_ENTRY * index_entryp);
+extern bool qo_index_forbids_key_filter (QO_ENV * env, QO_NODE * node, QO_INDEX_ENTRY * index_entryp);
 
 /* selectivity of one between-range operator straight from the column histogram, with no
  * QO_ENV around it. Shared with the bind-value plan watch (histogram_cl.cpp), which prices the
