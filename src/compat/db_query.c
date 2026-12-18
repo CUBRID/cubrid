@@ -3059,6 +3059,7 @@ db_query_get_tplpos (DB_QUERY_RESULT * result)
       tplpos->vpid.volid = result->res.s.cursor_id.current_vpid.volid;
       tplpos->tpl_no = result->res.s.cursor_id.current_tuple_no;
       tplpos->tpl_off = result->res.s.cursor_id.current_tuple_offset;
+      tplpos->tuple_no = result->res.s.cursor_id.tuple_no;
       break;
 
     case T_CALL:
@@ -3106,9 +3107,9 @@ db_query_set_tplpos (DB_QUERY_RESULT * result, DB_QUERY_TPLPOS * tplpos)
   switch (result->type)
     {
     case T_SELECT:
-      /* reset cursor identifier */
+      /* reset cursor identifier; a failed page request leaves the buffer NULL even when the page is the same */
       if (result->res.s.cursor_id.current_vpid.pageid != tplpos->vpid.pageid
-	  || result->res.s.cursor_id.current_vpid.volid != tplpos->vpid.volid)
+	  || result->res.s.cursor_id.current_vpid.volid != tplpos->vpid.volid || result->res.s.cursor_id.buffer == NULL)
 	{
 	  /* needs to get another page */
 	  if (cursor_fetch_page_having_tuple (&result->res.s.cursor_id, &tplpos->vpid, tplpos->tpl_no, tplpos->tpl_off)
@@ -3119,6 +3120,8 @@ db_query_set_tplpos (DB_QUERY_RESULT * result, DB_QUERY_TPLPOS * tplpos)
 	  result->res.s.cursor_id.current_vpid = tplpos->vpid;
 	}
       result->res.s.cursor_id.position = tplpos->crs_pos;
+      /* the steps taken before a failed move have changed tuple_no; a later relative move counts from it */
+      result->res.s.cursor_id.tuple_no = tplpos->tuple_no;
       break;
 
     case T_CALL:

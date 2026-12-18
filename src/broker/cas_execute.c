@@ -7024,6 +7024,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
   T_QUERY_RESULT *q_result;
   char sensitive_flag = fetch_flag & CCI_FETCH_SENSITIVE;
   DB_OBJECT *db_obj;
+  bool need_seek;
   T_BROKER_VERSION client_version = req_info->client_version;
 
   if (result_set_idx <= 0)
@@ -7059,7 +7060,11 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
       return ERROR_INFO_SET (CAS_ER_NO_MORE_DATA, CAS_ERROR_INDICATOR);
     }
 
-  if (srv_handle->cursor_pos != cursor_pos)
+  need_seek = srv_handle->cursor_pos != cursor_pos;
+  /* a fetch that fails leaves the cursor on another row: unless this one succeeds, the next one must seek */
+  srv_handle->cursor_pos = 0;
+
+  if (need_seek)
     {
       if (cursor_pos == 1)
 	{
