@@ -40,8 +40,9 @@
  * Bump it when an unreleased change makes existing databases unreadable.
  * 1: out-of-row overflow storage (CBRD-26357).
  * 2: the bestspace map in the heap header and map pages (CBRD-27761).
- * 3: the LOB chunk format of out-of-row overflow storage: 64-bit total length, stub kind bits (CBRD-26780). */
-#define DISK_STORAGE_FORMAT_REVISION 3
+ * 3: the LOB chunk format of out-of-row overflow storage: 64-bit total length, stub kind bits (CBRD-26780).
+ * 4: an internal LOB chain holds its value as units, each a header and LZ4 or plain bytes. */
+#define DISK_STORAGE_FORMAT_REVISION 4
 
 /*
  * Disk sectors
