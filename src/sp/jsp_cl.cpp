@@ -5490,28 +5490,37 @@ jsp_resolve_routine (const char *name, bool functions_only, MOP *sp_mop_p)
 int
 jsp_find_standalone_routine (const char *name, const char *op_name, MOP *sp_mop_p)
 {
-  MOP sp_mop, pkg_routine_mop, pkg_mop = NULL;
+  MOP sp_mop, pkg_mop = NULL;
   int err;
 
   *sp_mop_p = NULL;
-
-  err = jsp_find_package_routine_of_current_user (name, &pkg_routine_mop);
-  if (err != NO_ERROR)
-    {
-      return err;
-    }
 
   // <routine>, <user>.<routine>, or <user>.<package>.<routine>
   sp_mop = jsp_find_stored_procedure (name);
   if (sp_mop == NULL)
     {
-      if (er_errid () != ER_SP_NOT_EXIST || pkg_routine_mop == NULL)
+      if (er_errid () != ER_SP_NOT_EXIST)
+	{
+	  ASSERT_ERROR_AND_SET (err);
+	  return err;
+	}
+
+      // only then <package>.<routine> of the current user, to report that it cannot be the target
+      er_stack_push ();
+      err = jsp_find_package_routine_of_current_user (name, &sp_mop);
+      if (err != NO_ERROR)
+	{
+	  er_stack_pop_and_keep_error ();
+	  return err;
+	}
+      er_stack_pop ();		// back to the error of looking the name up as <user>.<routine>
+
+      if (sp_mop == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (err);
 	  return err;
 	}
       er_clear ();
-      sp_mop = pkg_routine_mop;
     }
 
   // a package routine is found through <package>.<routine>, or through dbms_output.<routine>
