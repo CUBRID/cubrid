@@ -1102,7 +1102,8 @@ TEST_F (OosVacuumHeapSeamServer, HeapIntentWhoseHeapHeaderCannotBeReadLeavesAndR
   EXPECT_EQ (g_notify_fail_stops, 0) << "an unreadable heap header must not stop the server";
   EXPECT_EQ (er_errid (), NO_ERROR);
   EXPECT_TRUE (error_log_mentions_since (log_offset, ER_IO_READ));
-  EXPECT_TRUE (error_log_contains_since (log_offset, "skipped a chain with an unreadable page"));
+  EXPECT_TRUE (error_log_contains_since (log_offset,
+					 "skipped the chains of an intent whose heap header cannot be read"));
   EXPECT_TRUE (chunk_is_present (chain_oid)) << "the chains of the intent must be left";
   ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
 }

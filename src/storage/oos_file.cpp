@@ -4933,15 +4933,18 @@ oos_reclaim_fail_stop (THREAD_ENTRY *thread_p, int error, const VFID &oos_vfid, 
   logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "oos_reclaim: committed reclaim failed with error %d", error);
 }
 
-/* Returns true, after reporting the chain, for an error that a rerun of the same reclaim hits again:
+/* Returns true, after reporting the chain, for an error that a rerun of the same reclaim usually hits again:
  *   - a malformed chain or intent, rejected before anything is modified, or a corrupted chunk, which can also stop a
  *     delete after the chunks behind it were deleted;
- *   - a page of the chain, or the header of the heap that names its file, that cannot be read from its volume
- *     (ER_IO_READ). The operating system returns a read error only after the device and the kernel retried the read,
- *     so a rerun meets the same error (CBRD-29065). The ER_IO_READ report before this one names the page.
+ *   - a page of the chain that cannot be read from its volume (ER_IO_READ). The device and the kernel retry a read
+ *     before they fail it, so a rerun usually fails the same way. A read error that would clear on a rerun, such as
+ *     one from a network file system, also leaves its chain (OOS-ADR-0013, CBRD-29065). The ER_IO_READ report before
+ *     this one names the page.
  * Stopping the server cannot finish such a reclaim: restart recovery reruns the same postpone, or vacuum the same
  * log block, and stops again at the same page, so the database never opens or never stays up. The chain is left in
- * place as a space leak. Any other error may clear on a rerun and stays a fail-stop. */
+ * place as a space leak. Any other error may clear on a rerun and stays a fail-stop. A heap header that cannot be
+ * read is not handled here: the postpone leaves every chain of its intent (oos_rv_reclaim_on_postpone), and vacuum's
+ * notification consumer runs the log block again later (oos_reclaim_notified_chains, CBRD-27933). */
 static bool
 oos_reclaim_skip_if_permanent (int error, const VFID &oos_vfid, const oos_chain_ref &ref)
 {
@@ -5000,8 +5003,9 @@ oos_reclaim_defer_notification (int error, const oos_reclaim_intent_header &head
 /* Fills in the OOS file of a reclaim intent that names only its heap file (oos_log_heap_reclaim_intent), from the
  * heap header; with OOS_RECLAIM_INTERNAL_LOB, the heap's internal LOB file. Returns the error of a failed header
  * read, which may clear on a rerun unless it is ER_IO_READ, or ER_HEAP_OOS_CORRUPTED_RECORD when the intent names
- * no file or the heap has no OOS file, which a rerun hits again. Each failure names the heap, because the skip or fail-stop report that follows names only the OOS file,
- * which is still unknown. The arguments are spelled out for cppcheck, as in oos_rv_dump_reclaim_intent. */
+ * no file or the heap has no OOS file, which a rerun hits again. Each failure names the heap, because the skip or
+ * fail-stop report that follows names only the OOS file, which is still unknown. The arguments are spelled out for
+ * cppcheck, as in oos_rv_dump_reclaim_intent. */
 static int
 oos_resolve_intent_vfid (THREAD_ENTRY *thread_p, oos_reclaim_intent_header &header)
 {
@@ -5101,7 +5105,21 @@ oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
 	    {
 	      first_ref = refs.front ();
 	    }
-	  if (oos_reclaim_skip_if_permanent (error, header.oos_vfid, first_ref))
+	  if (error == ER_IO_READ)
+	    {
+	      /* The header names the OOS file of every chain of the intent, so all of them are left. A rerun usually
+	       * fails the same way (oos_reclaim_skip_if_permanent). */
+	      oos_error ("OOS reclaim of committed intent skipped the chains of an intent whose heap header cannot be"
+			 " read (error %d): heap %d|%d|%d, %d chains, first chain oid={vol=%d,page=%d,slot=%d} stamp"
+			 " %lld|%d; the chains are left in place as a space leak", error,
+			 (int) header.heap_hfid.vfid.volid, (int) header.heap_hfid.vfid.fileid,
+			 (int) header.heap_hfid.hpgid, header.n_refs, OID_AS_ARGS (&first_ref.head_oid),
+			 LSA_AS_ARGS (&first_ref.identity_stamp));
+	      er_clear ();
+	      /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
+	      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+	    }
+	  else if (oos_reclaim_skip_if_permanent (error, header.oos_vfid, first_ref))
 	    {
 	      /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
 	      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
