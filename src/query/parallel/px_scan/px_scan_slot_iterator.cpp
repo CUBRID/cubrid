@@ -29,6 +29,7 @@ namespace parallel_scan
 {
   slot_iterator::slot_iterator()
     : m_is_peeking (false),
+      m_ref_pgptr (nullptr),
       m_rest_regu_list (nullptr),
       m_rest_attr_cache (nullptr),
       m_val_list (nullptr),
@@ -120,9 +121,10 @@ restart_scan_oid:
 	  {
 	    return slot_code == S_END ? S_END : S_ERROR;
 	  }
-	if (m_scan_cache->page_watcher.pgptr != NULL)
+	m_ref_pgptr = m_scan_cache->page_watcher.pgptr;
+	if (m_ref_pgptr != NULL)
 	  {
-	    LSA_COPY (&m_ref_lsa, pgbuf_get_lsa (m_scan_cache->page_watcher.pgptr));
+	    LSA_COPY (&m_ref_lsa, pgbuf_get_lsa (m_ref_pgptr));
 	  }
 	if (m_on_trace)
 	  {
@@ -135,7 +137,7 @@ restart_scan_oid:
 	    return S_ERROR;
 	  }
 	if (is_peeking == PEEK && m_scan_cache->page_watcher.pgptr != NULL
-	    && PGBUF_IS_PAGE_CHANGED (m_scan_cache->page_watcher.pgptr, &m_ref_lsa))
+	    && PGBUF_IS_PAGE_MOVED (m_scan_cache->page_watcher.pgptr, m_ref_pgptr, &m_ref_lsa))
 	  {
 	    is_peeking = COPY;
 	    COPY_OID (&m_cur_oid, &retry_oid);
@@ -157,7 +159,7 @@ restart_scan_oid:
 		return S_ERROR;
 	      }
 	    if (is_peeking == PEEK && m_scan_cache->page_watcher.pgptr != NULL
-		&& PGBUF_IS_PAGE_CHANGED (m_scan_cache->page_watcher.pgptr, &m_ref_lsa))
+		&& PGBUF_IS_PAGE_MOVED (m_scan_cache->page_watcher.pgptr, m_ref_pgptr, &m_ref_lsa))
 	      {
 		is_peeking = COPY;
 		COPY_OID (&m_cur_oid, &retry_oid);
@@ -171,7 +173,7 @@ restart_scan_oid:
 		    return S_ERROR;
 		  }
 		if (is_peeking != 0 && m_scan_cache->page_watcher.pgptr != NULL
-		    && PGBUF_IS_PAGE_CHANGED (m_scan_cache->page_watcher.pgptr, &m_ref_lsa))
+		    && PGBUF_IS_PAGE_MOVED (m_scan_cache->page_watcher.pgptr, m_ref_pgptr, &m_ref_lsa))
 		  {
 		    is_peeking = COPY;
 		    COPY_OID (&m_cur_oid, &retry_oid);

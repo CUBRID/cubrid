@@ -229,6 +229,9 @@ struct eb_repr
   int fixed_length;
   EB_LOC *cols;			/* the plan's columns, in their order */
   EB_LOC *keys;			/* the plan's keys, in their order */
+  OR_CLASSREP *rep;		/* a learned representation, held in the representation cache until the plan is freed,
+				 * so reading a record of it never fetches it (NULL for entry 0, the attribute caches' last) */
+  int idx_incache;
 };
 
 #define EB_MAX_REPRS (8)
@@ -4365,6 +4368,24 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
       plan->repids[0] = plan->repid;
       plan->n_reprs = 1;
     }
+  else if (rc == NO_ERROR)
+    {
+      /* no column or key to decode, yet the scan's attribute caches may read the rows (a projection): collected only
+       * from the representation they hold and those learned, so that reading a row fetches none (the fetch may let
+       * the page the rows point into go, CBRD-29127) */
+      const HEAP_CACHE_ATTRINFO *ac = (in->pred_attr_cache != NULL && in->pred_attr_cache->num_values != -1)
+	? in->pred_attr_cache : in->rest_attr_cache;
+
+      if (ac != NULL && ac->num_values != -1 && ac->last_classrepr != NULL)
+	{
+	  plan->reprs[0].repid = ac->last_classrepr->id;
+	  plan->reprs[0].n_variable = ac->last_classrepr->n_variable;
+	  plan->reprs[0].fixed_length = ac->last_classrepr->fixed_length;
+	  plan->repids[0] = ac->last_classrepr->id;
+	  plan->n_reprs = 1;
+	  COPY_OID (&plan->class_oid, &ac->class_oid);
+	}
+    }
   db_private_free_and_init (thread_p, b.slots);
   db_private_free_and_init (thread_p, b.cell_vec);
   db_private_free_and_init (thread_p, b.col_loc);
@@ -4397,6 +4418,10 @@ expr_batch_plan_free (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan)
     {
       db_private_free_and_init (thread_p, plan->reprs[i].cols);
       db_private_free_and_init (thread_p, plan->reprs[i].keys);
+      if (plan->reprs[i].rep != NULL)
+	{
+	  heap_classrepr_free_and_init (plan->reprs[i].rep, &plan->reprs[i].idx_incache);
+	}
     }
   db_private_free_and_init (thread_p, plan->vecs);
   db_private_free_and_init (thread_p, plan->vsrc);
@@ -4909,13 +4934,13 @@ eb_num_leaf_constant (EB_LEAF * leaf, const DB_VALUE * k, int col_scale)
  * id, looked up among the ones the plan decodes (reprs[]); a record of one the plan has not learned
  * sends the chunk to the row path, which decodes it (the page collector ends a chunk before such a
  * record instead, so this is a guard).  A plan that reads no column and no key has no
- * representation to check: the layouts stay unread. */
+ * layout to compute: the layouts stay unread. */
 static int
 eb_layout_rows (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
 {
   int r;
 
-  if (plan->n_reprs == 0)
+  if (!plan->repid_set)
     {
       memset (batch->repr_ix, 0, (size_t) batch->n_rows);
       return NO_ERROR;
@@ -7594,8 +7619,9 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
       goto done;
     }
   rep = heap_classrepr_get (thread_p, &plan->class_oid, NULL, repid, &idx_incache);
-  if (rep == NULL)
+  if (rep == NULL || idx_incache < 0)
     {
+      /* one the cache does not hold (it is full) would be fetched again by every read of its rows */
       ok = false;
       goto done;
     }
@@ -7667,8 +7693,11 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
       e->fixed_length = rep->fixed_length;
       e->cols = cols;
       e->keys = keys;
+      e->rep = rep;
+      e->idx_incache = idx_incache;
       cols = NULL;
       keys = NULL;
+      rep = NULL;
       plan->repids[plan->n_reprs] = repid;
       plan->n_reprs++;
     }
@@ -7676,7 +7705,7 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
 done:
   if (rep != NULL)
     {
-      /* cached or not (idx_incache -1: the representation was read for this call alone and is freed here) */
+      /* not learned (idx_incache -1: the representation was read for this call alone and is freed here) */
       heap_classrepr_free (rep, &idx_incache);
     }
   db_private_free_and_init (thread_p, cols);

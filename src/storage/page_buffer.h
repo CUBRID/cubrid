@@ -169,6 +169,11 @@ extern const VPID vpid_Null_vpid;
 // check if page has change based on current LSA and a previous reference LSA 
 #define PGBUF_IS_PAGE_CHANGED(pgptr, ref_lsa)    (!LSA_EQ ((ref_lsa), pgbuf_get_lsa ((pgptr))))
 
+/* check if a pointer taken into the page at ref_pgptr when its LSA was ref_lsa still reads the page: an ordered fix
+ * that let the page go may have fixed it again in another frame, its LSA unchanged */
+#define PGBUF_IS_PAGE_MOVED(pgptr, ref_pgptr, ref_lsa) \
+  ((pgptr) != (ref_pgptr) || PGBUF_IS_PAGE_CHANGED ((pgptr), (ref_lsa)))
+
 typedef enum
 {
   OLD_PAGE = 0,			/* Fetch page that should be allocated and already existing either in page buffer or on
@@ -303,6 +308,10 @@ extern PAGE_PTR pgbuf_fix_debug (THREAD_ENTRY * thread_p, const VPID * vpid, PAG
 extern int pgbuf_ordered_fix_debug (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_FETCH_MODE fetch_mode,
 				    const PGBUF_LATCH_MODE requestmode, PGBUF_WATCHER * req_watcher,
 				    const char *caller_file, int caller_line, const char *caller_func);
+
+#if !defined (NDEBUG)
+extern void pgbuf_fi_ordered_letgo (bool arm);
+#endif /* !NDEBUG */
 
 #define pgbuf_ordered_callback(thread_p, callback_func, callback_args) \
         pgbuf_ordered_callback_debug(thread_p, callback_func, callback_args, ARG_FILE_LINE_FUNC)
