@@ -856,6 +856,7 @@ class OosVacuumHeapSeamServer : public ::testing::Test
 
     void TearDown () override
     {
+      pgbuf_test_clear_read_failures ();
       if (!HFID_IS_NULL (&hfid))
 	{
 	  (void) xheap_destroy (thread_p, &hfid, &class_oid);
@@ -1020,6 +1021,89 @@ TEST_F (OosVacuumHeapSeamServer, NotifyConsumerLeavesAMalformedChainAndReclaimsT
       EXPECT_FALSE (chunk_is_present (good_oid)) << "run " << run << ": the other chain was not reclaimed";
     }
   oos_test_set_reclaim_fail_stop_hook (NULL);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+}
+
+// ============================================================================
+// TC-V11f: UPDATE notification consumer — a chain with a page that cannot be read is left and reported, and the
+// other chains are reclaimed. Stopping the server instead would stop it again at the same page each time vacuum
+// processes the block after a restart (CBRD-29065)
+// ============================================================================
+TEST_F (OosVacuumHeapSeamServer, NotifyConsumerLeavesAndReportsAChainWithAnUnreadablePage)
+{
+  /* A chunk that fills its page, so that the other chain is on another page. */
+  const std::string page_filling = test_oos_utils::make_repeated_pattern_string (
+      bridge_oos_get_max_chunk_size_within_page ());
+  OID bad_oid, good_oid;
+  RECDES bad_rec {}, good_rec {};
+  insert_chunk_and_record (page_filling.c_str (), bad_oid, bad_rec);
+  insert_chunk_and_record ("chain of the same notification", good_oid, good_rec);
+  test_oos_utils::auto_freed_recdes_ptr d1 (&bad_rec, recdes_free_data_area);
+  test_oos_utils::auto_freed_recdes_ptr d2 (&good_rec, recdes_free_data_area);
+  ASSERT_NE (bad_oid.pageid, good_oid.pageid);
+  oos_chain_ref bad = {bad_oid, NULL_LSA}, good = {good_oid, NULL_LSA};
+  ASSERT_EQ (oos_get_identity_stamp (thread_p, bad_oid, &bad.identity_stamp), NO_ERROR);
+  ASSERT_EQ (oos_get_identity_stamp (thread_p, good_oid, &good.identity_stamp), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  std::vector<char> notify = oos_test_make_update_drop_notify_payload (hfid, {bad, good});
+  ASSERT_FALSE (notify.empty ());
+  g_notify_fail_stops = 0;
+  oos_test_set_reclaim_fail_stop_hook (record_notify_fail_stop);
+  for (int run = 0; run < 2; run++)
+    {
+      /* The second run is a retry of the block, or its run after a restart. */
+      ASSERT_TRUE (test_oos_utils::make_oid_page_unreadable (thread_p, bad_oid)) << "run " << run;
+      const long log_offset = error_log_size ();
+      ASSERT_GE (log_offset, 0) << "the test requires the error log to be a readable file";
+      er_clear ();
+      EXPECT_EQ (vacuum_oos_reclaim_notified_chains (thread_p, notify.data (), (int) notify.size ()), NO_ERROR)
+	  << "run " << run;
+      EXPECT_EQ (er_errid (), NO_ERROR) << "run " << run;
+      pgbuf_test_clear_read_failures ();
+      EXPECT_EQ (g_notify_fail_stops, 0) << "run " << run << ": an unreadable page must not stop the server";
+      EXPECT_TRUE (error_log_mentions_since (log_offset, ER_IO_READ)) << "run " << run;
+      EXPECT_TRUE (error_log_contains_since (log_offset, "skipped a chain with an unreadable page")) << "run " << run;
+      EXPECT_TRUE (chunk_is_present (bad_oid)) << "run " << run << ": the chain with the unreadable page was touched";
+      EXPECT_FALSE (chunk_is_present (good_oid)) << "run " << run << ": the other chain was not reclaimed";
+    }
+  oos_test_set_reclaim_fail_stop_hook (NULL);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+}
+
+// ============================================================================
+// TC-V11g: a committed intent that names only its heap file, whose heap header cannot be read, leaves its chains
+// and reports them instead of stopping the server: restart recovery would rerun it and stop again (CBRD-29065)
+// ============================================================================
+TEST_F (OosVacuumHeapSeamServer, HeapIntentWhoseHeapHeaderCannotBeReadLeavesAndReportsItsChains)
+{
+  OID chain_oid;
+  RECDES chain_rec {};
+  insert_chunk_and_record ("chain of a heap intent whose heap header is unreadable", chain_oid, chain_rec);
+  test_oos_utils::auto_freed_recdes_ptr d1 (&chain_rec, recdes_free_data_area);
+  oos_chain_ref chain = {chain_oid, NULL_LSA};
+  ASSERT_EQ (oos_get_identity_stamp (thread_p, chain_oid, &chain.identity_stamp), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  g_notify_fail_stops = 0;
+  oos_test_set_reclaim_fail_stop_hook (record_notify_fail_stop);
+  const OID header_oid = {hfid.hpgid, 0, hfid.vfid.volid};
+  ASSERT_TRUE (test_oos_utils::make_oid_page_unreadable (thread_p, header_oid));
+  const long log_offset = error_log_size ();
+  ASSERT_GE (log_offset, 0) << "the test requires the error log to be a readable file";
+  const OID owner = OID_INITIALIZER;
+  log_sysop_start (thread_p);
+  ASSERT_EQ (oos_log_heap_reclaim_intent (thread_p, hfid, owner, 0, "unit test", {chain}), NO_ERROR);
+  log_sysop_commit (thread_p);
+  pgbuf_test_clear_read_failures ();
+  oos_test_set_reclaim_fail_stop_hook (NULL);
+
+  EXPECT_EQ (g_notify_fail_stops, 0) << "an unreadable heap header must not stop the server";
+  EXPECT_EQ (er_errid (), NO_ERROR);
+  EXPECT_TRUE (error_log_mentions_since (log_offset, ER_IO_READ));
+  EXPECT_TRUE (error_log_contains_since (log_offset,
+					 "skipped the chains of an intent whose heap header cannot be read"));
+  EXPECT_TRUE (chunk_is_present (chain_oid)) << "the chains of the intent must be left";
   ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
 }
 
