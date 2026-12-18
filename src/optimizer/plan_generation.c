@@ -4331,10 +4331,16 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
   index_infop->nterms = nterms;
   index_infop->term_exprs = (PT_NODE **) malloc (nterms * sizeof (PT_NODE *));
   index_infop->multi_col_pos = (int *) malloc (nterms * sizeof (int));
-  if (index_infop->term_exprs == NULL)
+  if (index_infop->term_exprs == NULL || index_infop->multi_col_pos == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nterms * sizeof (PT_NODE *));
       goto error;
+    }
+
+  for (i = 0; i < nterms; i++)
+    {
+      index_infop->term_exprs[i] = NULL;
+      index_infop->multi_col_pos[i] = -1;
     }
 
   if (qo_is_index_iss_scan (plan))
@@ -4426,6 +4432,13 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
 	    }
 	}
     }
+
+#if !defined (NDEBUG)
+  for (i = qo_is_index_iss_scan (plan) ? 1 : 0; i < nterms; i++)
+    {
+      assert (index_infop->term_exprs[i] != NULL);
+    }
+#endif
 
   bitset_delset (&multi_col_segs);
   bitset_delset (&multi_col_range_segs);
