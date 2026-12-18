@@ -1385,7 +1385,6 @@ static DB_VALUE *
 db_value_alloc_and_copy (const DB_VALUE * src)
 {
   DB_TYPE src_dbtype;
-  TP_DOMAIN *domain = NULL;
   DB_VALUE *dest = NULL;
   DB_VALUE conv;
   int length = 0, precision = 0, scale = 0;
@@ -1414,12 +1413,14 @@ db_value_alloc_and_copy (const DB_VALUE * src)
 
   if (!QSTR_IS_ANY_CHAR_OR_BIT (src_dbtype))
     {
-      /* attempt to convert to varchar */
-      db_make_null (&conv);
-      domain = db_type_to_db_domain (DB_TYPE_VARCHAR);
-      domain->precision = TP_FLOATING_PRECISION_VALUE;
+      /* attempt to convert to varchar; the built-in domain is shared by every thread and must not be changed */
+      TP_DOMAIN domain;
 
-      if (tp_value_cast (src, &conv, domain, false) != DOMAIN_COMPATIBLE)
+      tp_domain_init (&domain, DB_TYPE_VARCHAR);
+      domain.precision = TP_FLOATING_PRECISION_VALUE;
+
+      db_make_null (&conv);
+      if (tp_value_cast (src, &conv, &domain, false) != DOMAIN_COMPATIBLE)
 	{
 	  db_make_null (dest);
 	  return dest;

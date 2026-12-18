@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -1139,7 +1138,7 @@ internal_lob_delete (THREAD_ENTRY *thread_p, const VFID &lob_vfid, const INTERNA
 	}
       return oos_log_reclaim_intent (thread_p, lob_vfid, oid_Null_oid, 0, "internal lob", refs);
     }
-  return oos_delete (thread_p, lob_vfid, internal_lob_chain_ref (locator), NULL, outcome_out);
+  return oos_delete (thread_p, lob_vfid, internal_lob_chain_ref (locator), outcome_out);
 }
 
 bool
