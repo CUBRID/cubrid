@@ -359,10 +359,7 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 	      return error;
 	    }
 
-	  if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
-	    {
-	      parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
-	    }
+	  parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
 
 	  condition_node = parser_parse_string (parser, text);
 	  if (condition_node != NULL)
@@ -421,10 +418,7 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 		  return error;
 		}
 
-	      if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
-		{
-		  parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
-		}
+	      parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
 
 	      action_node = parser_parse_string (parser, trigger->action->source);
 	      if (action_node != NULL)

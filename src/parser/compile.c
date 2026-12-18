@@ -1280,8 +1280,6 @@ pt_in_lck_array (PT_CLASS_LOCKS * lcks, const char *str, LC_PREFETCH_FLAGS flags
 
 /* what the text of a trigger condition or action is wrapped in to be compiled */
 #define TRIGGER_SCOPE_PREFIX "SCOPE___ "
-#define TRIGGER_EVAL_PREFIX "EVALUATE ( "
-#define TRIGGER_EVAL_SUFFIX " ) "
 
 /*
  * remove_appended_trigger_info () - remove appended trigger info
@@ -1294,8 +1292,8 @@ remove_appended_trigger_info (char *msg, int with_evaluate)
   size_t i;
   const char *scope_str = TRIGGER_SCOPE_PREFIX;
   const char *from_on_str = " FROM ON ";
-  const char *eval_prefix = TRIGGER_EVAL_PREFIX;
-  const char *eval_suffix = TRIGGER_EVAL_SUFFIX;
+  const char *eval_prefix = EVAL_PREFIX;
+  const char *eval_suffix = EVAL_SUFFIX;
   const char single_quote_char = '\'';
   const char semicolon = ';';
   char *p = NULL;
@@ -1551,30 +1549,27 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
   if (statement)
     {
       char *new_trigger_stmt_str = NULL;
+      PT_NODE *expression = statement->info.scope.stmt->info.trigger_action.expression;
       const char *written;
       int text_start, text_end;
 
       /* The text stays as it is when it can, with the owner of each table it names without one.
        * The text printed from the compiled statement is kept otherwise. */
-      text_start = (int) strlen (TRIGGER_SCOPE_PREFIX) + (with_evaluate ? (int) strlen (TRIGGER_EVAL_PREFIX) : 0);
-      text_end = (int) strlen (TRIGGER_SCOPE_PREFIX) + (int) strlen (trigger_stmt)
-	- (with_evaluate ? (int) strlen (TRIGGER_EVAL_SUFFIX) : 0);
-      written = NULL;
-      if (!with_evaluate || (text_end > text_start
-			     && strncmp (trigger_stmt, TRIGGER_EVAL_PREFIX, strlen (TRIGGER_EVAL_PREFIX)) == 0))
+      text_start = (int) strlen (TRIGGER_SCOPE_PREFIX);
+      text_end = text_start + (int) strlen (trigger_stmt);
+      if (with_evaluate)
 	{
-	  written = pt_trigger_text_as_written (parser, statement->info.scope.stmt->info.trigger_action.expression,
-						stmt_str, 0, text_start, text_end, true);
+	  text_start += (int) strlen (EVAL_PREFIX);
+	  text_end -= (int) strlen (EVAL_SUFFIX);
 	}
+      written = pt_trigger_text_as_written (parser, expression, stmt_str, 0, text_start, text_end, true);
       if (written != NULL)
 	{
 	  new_trigger_stmt_str = strdup (written);
 	}
       else
 	{
-	  new_trigger_stmt_str =
-	    change_trigger_action_query (parser, statement->info.scope.stmt->info.trigger_action.expression,
-					 with_evaluate);
+	  new_trigger_stmt_str = change_trigger_action_query (parser, expression, with_evaluate);
 	}
       if (new_trigger_stmt_str == NULL)
 	{
@@ -1587,8 +1582,6 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
 	  free_and_init (*new_trigger_stmt);
 	}
       *new_trigger_stmt = new_trigger_stmt_str;
-
-      PT_NODE *expression = statement->info.scope.stmt->info.trigger_action.expression;
 
       /*
        * A remote DML action is shipped as text and executed on the remote server.

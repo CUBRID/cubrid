@@ -75,7 +75,8 @@ static void ldr_compat_call_target (DB_SESSION * session);
 static FILE *ldr_check_file (std::string & file_name, int &error_code);
 static int loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode);
 static void ldr_exec_query_interrupt_handler (void);
-static bool ldr_can_skip_trigger (int error, bool had_changes);
+static bool ldr_skip_failed_trigger (int *skipped_trigger_cnt, int stmt_type, int error, bool had_changes);
+static bool ldr_report_skipped_triggers (int skipped_trigger_cnt);
 static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
 				     int *skipped_trigger_cnt);
 static int ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * attribute);
@@ -914,12 +915,9 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       AU_RESTORE (au_save);
 
       print_log_msg (1, "Trigger loading from %s finished.\n", args.trigger_file.c_str ());
-      if (skipped_trigger_cnt > 0)
+      if (ldr_report_skipped_triggers (skipped_trigger_cnt))
 	{
-	  /* the other triggers are kept; the exit status tells that some are missing */
-	  print_log_msg (1, "%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
-	  util_log_write_errstr ("%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
-	  status = 3;
+	  trigger_skipped = true;
 	}
       db_commit_transaction ();
 
@@ -931,7 +929,8 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   if (trigger_skipped)
     {
-      /* the stages after the schema overwrite the status */
+      /* the other triggers are kept; the exit status tells that some are missing. Set here, as the stages after
+       * the schema overwrite the status */
       status = 3;
     }
 
@@ -1074,8 +1073,10 @@ ldr_exec_query_interrupt_handler (void)
 }
 
 /*
- * ldr_can_skip_trigger - can loading go on after a CREATE TRIGGER that failed?
+ * ldr_skip_failed_trigger - count a CREATE TRIGGER that failed when loading can go on after it
  *    return: true if only that trigger is lost
+ *    skipped_trigger_cnt(in/out): the count of the triggers skipped, or NULL when none is to be skipped
+ *    stmt_type(in): the type of the statement
  *    error(in): the error of the statement, as it was before the error messages were printed
  *    had_changes(in): the transaction had changes to commit before the statement
  *
@@ -1084,8 +1085,13 @@ ldr_exec_query_interrupt_handler (void)
  *       A transaction that had changes to commit and has none after the failure tells it too.
  */
 static bool
-ldr_can_skip_trigger (int error, bool had_changes)
+ldr_skip_failed_trigger (int *skipped_trigger_cnt, int stmt_type, int error, bool had_changes)
 {
+  if (skipped_trigger_cnt == NULL || stmt_type != CUBRID_STMT_CREATE_TRIGGER)
+    {
+      return false;
+    }
+
   if (error == NO_ERROR || ER_IS_ABORTED_DUE_TO_DEADLOCK (error) || error == ER_INTERRUPTED)
     {
       return false;
@@ -1101,6 +1107,25 @@ ldr_can_skip_trigger (int error, bool had_changes)
       return false;
     }
 
+  (*skipped_trigger_cnt)++;
+  return true;
+}
+
+/*
+ * ldr_report_skipped_triggers - report the triggers that were skipped
+ *    return: true if any was skipped
+ *    skipped_trigger_cnt(in):
+ */
+static bool
+ldr_report_skipped_triggers (int skipped_trigger_cnt)
+{
+  if (skipped_trigger_cnt <= 0)
+    {
+      return false;
+    }
+
+  print_log_msg (1, "%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
+  util_log_write_errstr ("%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
   return true;
 }
 
@@ -1254,13 +1279,11 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	      while (session_error);
 	    }
 	  /* stmt_id keeps the compile error: each printed message sets ER_PT_ERROR */
-	  if (skipped_trigger_cnt != NULL && stmt_cnt > 0 && statement_type == CUBRID_STMT_CREATE_TRIGGER
-	      && ldr_can_skip_trigger (stmt_id, had_changes))
+	  if (ldr_skip_failed_trigger (skipped_trigger_cnt, statement_type, stmt_id, had_changes))
 	    {
 	      /* a trigger that does not compile, such as one whose remote server is dropped, is skipped as well.
 	       * The errors are forgotten, or the next statement is not parsed. */
 	      pt_reset_error (session->parser);
-	      (*skipped_trigger_cnt)++;
 	      error = NO_ERROR;
 	      continue;
 	    }
@@ -1288,11 +1311,9 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	    }
 
 	  ldr_print_error_msg (line, base_line, file_name);
-	  if (skipped_trigger_cnt != NULL && stmt_type == CUBRID_STMT_CREATE_TRIGGER
-	      && ldr_can_skip_trigger (error, had_changes))
+	  if (ldr_skip_failed_trigger (skipped_trigger_cnt, stmt_type, error, had_changes))
 	    {
 	      /* a trigger that is not created leaves nothing behind: go on with the next one */
-	      (*skipped_trigger_cnt)++;
 	      error = NO_ERROR;
 	      continue;
 	    }
@@ -2055,10 +2076,8 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
     }
 
   print_log_msg (1, "Schema loading from %s finished.\n", args.schema_file.c_str ());
-  if (skipped_trigger_cnt > 0)
+  if (ldr_report_skipped_triggers (skipped_trigger_cnt))
     {
-      print_log_msg (1, "%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
-      util_log_write_errstr ("%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
       *trigger_skipped = true;
     }
 

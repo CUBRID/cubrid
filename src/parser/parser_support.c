@@ -14737,7 +14737,6 @@ static PT_NODE *
 pt_dblink_find_remote_table (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   bool *found = (bool *) arg;
-  char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   PT_NODE *name;
   MOP synonym_mop;
 
@@ -14753,9 +14752,13 @@ pt_dblink_find_remote_table (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
     {
       *found = true;
     }
+  /* a class locked by the transaction is not a synonym, as pt_convert_dblink_synonym () takes it */
   else if (name != NULL && name->node_type == PT_NAME && name->info.name.original != NULL
-	   && name->info.name.original[0] != '\0')
+	   && name->info.name.original[0] != '\0' && !(node->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM)
+	   && (name->info.name.resolved != NULL || !pt_is_locked_class_name (name->info.name.original)))
     {
+      char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+
       synonym_mop = db_find_synonym (name->info.name.original);
       if (synonym_mop == NULL)
 	{
@@ -17088,7 +17091,6 @@ struct pt_trigger_text_info
   PT_STATIC_SQL_EDIT_LIST list;
   int base;			/* position of the text in the parse buffer */
   bool resolved;		/* the names are resolved, and the owner of a table is that of the class found */
-  PT_NODE *remote_name;		/* the name of a table of a remote server, which has no owner here */
   struct pt_trigger_text_remote *remote_names;	/* where the text names a table of a remote server */
 };
 
@@ -17183,7 +17185,7 @@ pt_trigger_text_qualify (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO * info, i
       /* a partition is the class found for <table> PARTITION (<partition>) */
       if (!info->resolved || (int) strlen (name) <= written_len
 	  || !pt_static_sql_token_equals_n (list->text, token->start, token->end, name, written_len)
-	  || strncmp (name + written_len, "__p__", 5) != 0)
+	  || strncmp (name + written_len, PARTITIONED_SUB_CLASS_TAG, PARTITIONED_SUB_CLASS_TAG_LEN) != 0)
 	{
 	  list->failed = true;
 	  return;
@@ -17260,13 +17262,14 @@ pt_trigger_text_qualify_function (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO 
 	  break;
 	}
     }
-  if (i < 1 || pt_static_sql_token_is (list, i - 2, '.'))
+  if (i < 1)
     {
-      /* written with the owner when i >= 1 */
-      if (i < 1)
-	{
-	  list->failed = true;
-	}
+      list->failed = true;
+      return;
+    }
+  if (pt_static_sql_token_is (list, i - 2, '.'))
+    {
+      /* written with the owner */
       return;
     }
 
@@ -17452,7 +17455,6 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	}
       if (node->info.spec.remote_server_name != NULL)
 	{
-	  info->remote_name = name;
 	  if (!info->resolved)
 	    {
 	      pt_trigger_text_qualify_remote_synonym (parser, info, name->buffer_pos);
@@ -17469,7 +17471,7 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 
     case PT_NAME:
       /* the names pt_set_user_specified_name () gives an owner */
-      if (!info->resolved && node != info->remote_name && !pt_trigger_text_is_remote_name (info, node->buffer_pos)
+      if (!info->resolved && !pt_trigger_text_is_remote_name (info, node->buffer_pos)
 	  && node->info.name.original != NULL
 	  && (PT_NAME_INFO_IS_FLAGED (node, PT_NAME_INFO_USER_SPECIFIED)
 	      || node->info.name.meta_class == PT_META_CLASS))
@@ -17588,7 +17590,7 @@ pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char 
   int i, length, copied;
 
   if (tree == NULL || buffer == NULL || buffer_base < 0 || start <= 0 || start < buffer_base || end <= start
-      || end - buffer_base > (int) strlen (buffer) || pt_has_error (parser))
+      || (int) strnlen (buffer, end - buffer_base) < end - buffer_base || pt_has_error (parser))
     {
       return NULL;
     }
