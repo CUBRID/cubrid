@@ -12449,6 +12449,12 @@ plcsql_text_part
                     val = pt_append_string(this_parser, val, "`");
                     $$ = val;
 		}}
+        | UNMATCHED_ENDS
+		{{
+                    push_msg (MSGCAT_SYNTAX_PLCSQL_UNMATCHED_END);
+                    csql_yyerror_explicit (@1.first_line, @1.first_column);
+                    YYABORT;
+		}}
         ;
 
 opt_sp_param_list

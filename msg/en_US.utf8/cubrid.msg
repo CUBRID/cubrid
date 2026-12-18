@@ -1777,6 +1777,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 141 Length of a sensitivity label name must be between 1 and %1$d bytes.
 142 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
 143 invalid create package.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
+144 END has no matching BEGIN, IF, LOOP or CASE.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.

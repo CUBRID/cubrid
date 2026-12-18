@@ -1677,13 +1677,17 @@ _[uU][tT][fF]8[']		{
 <PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]*                     {
                                                                 plcsql_begin_end_balance--;
                                                                 if (plcsql_begin_end_balance < 0) {
-                                                                    if (plcsql_begin_end_balance == -1 && is_parsing_package) {
+                                                                    assert (plcsql_begin_end_balance == -1);
+                                                                    if (is_parsing_package) {
                                                                         // OK: package spec/body can have 'end' without matching 'begin'
                                                                         plcsql_begin_end_balance = 0;
                                                                     } else {
-                                                                        // syntax error.
-                                                                        // ignore this for now and let the PL/CSQL parser raise the error
-                                                                        csql_yyerror("unmatched ends");
+                                                                        // syntax error, which the parser reports at this 'end'.
+                                                                        // a token of PL/CSQL text does not set its start location
+                                                                        CSQL_YY_LESS(3);
+                                                                        csql_yylloc.first_line = this_parser->line;
+                                                                        csql_yylloc.first_column = this_parser->column - 3;
+                                                                        BEGIN(INITIAL);
                                                                         return UNMATCHED_ENDS;
                                                                     }
                                                                 }
