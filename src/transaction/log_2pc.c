@@ -3679,7 +3679,7 @@ static void
 log_2pc_add_heuristic (const XID * xid, char decision, int tran_index)
 {
   LOG_2PC_HEURISTIC *heuristic;
-  char xid_text[LOG_2PC_XID_FULL_TEXT_SIZE], what[LOG_2PC_XID_FULL_TEXT_SIZE + 64];
+  char xid_text[LOG_2PC_XID_FULL_TEXT_SIZE], what[LOG_2PC_XID_FULL_TEXT_SIZE + 128];
 
   pthread_mutex_lock (&log_2pc_Heuristic_mutex);
 
@@ -3998,7 +3998,7 @@ xlog_2pc_check_heuristic (THREAD_ENTRY * thread_p, const XID * xid, bool commit)
 int
 xlog_2pc_forget (THREAD_ENTRY * thread_p, const XID * xid, int gtrid, int bqual)
 {
-  char xid_text[LOG_2PC_XID_FULL_TEXT_SIZE], what[LOG_2PC_XID_FULL_TEXT_SIZE + 64];
+  char xid_text[LOG_2PC_XID_FULL_TEXT_SIZE], what[LOG_2PC_XID_FULL_TEXT_SIZE + 128];
   int num_commits = 0, num_rollbacks = 0, i;
 
   if (xid == NULL)
