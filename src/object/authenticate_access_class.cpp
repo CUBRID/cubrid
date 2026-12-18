@@ -135,6 +135,7 @@ au_change_class_owner_including_partitions (MOP class_mop, MOP owner_mop)
 
   /* Change the owner of the class. */
   class_->owner = owner_mop;
+  Au_cache.reset_cache_for_user_and_class (class_);
 
   /* unique_name contains owner_name. if owner of class is changed, unique_name must be changed as well. */
   class_old_name = CONST_CAST (char *, sm_ch_name ((MOBJ) class_));

@@ -60,6 +60,7 @@ void
 authenticate_cache::init (void)
 {
   user_cache = NULL;
+  unindexed_user_count = 0;
   class_caches = NULL;
   cache_depth = 0;
   cache_max = 0;
@@ -91,6 +92,7 @@ authenticate_cache::flush (void)
       free_user_cache (u);
     }
   user_name_cache.clear ();
+  user_mop_cache.clear ();
 
   for (auto &it : procedure_cache)
     {
@@ -307,7 +309,15 @@ authenticate_cache::update (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr)
       return er_errid ();
     }
 
-  return au_compute_privilege (obj_type, mop, owner, bits);
+  /* a failed computation is not cached, so that the next check computes the privileges again */
+  unsigned int computed_bits;
+  int error = au_compute_privilege (obj_type, mop, owner, &computed_bits);
+  if (error == NO_ERROR)
+    {
+      *bits = computed_bits;
+    }
+
+  return error;
 }
 
 // setter/getter of cache_index
@@ -542,7 +552,8 @@ authenticate_cache::extend_class_caches (int *index)
 }
 
 /*
- * make_user_cache - This creates a new user cache and appends it to the user cache list
+ * make_user_cache - This returns the cache of the user, and creates one at the head of the user cache list when
+ *                   there is none
  *   return: user cache
  *   name(in): user name
  *   user(in): user MOP
@@ -583,18 +594,34 @@ authenticate_cache::make_user_cache (const char *name, DB_OBJECT *user, bool san
       return new_user_cache;
     }
 
-  new_user_cache = new AU_USER_CACHE;
+  /* the entry of the user stays across a reset of the names, so that the user keeps its index */
+  new_user_cache = find_user_cache_by_mop (user);
   if (new_user_cache != nullptr)
     {
-      new_user_cache->next = user_cache;
-      user_cache = new_user_cache;
-
-      new_user_cache->name = upper_case_name;
-      new_user_cache->user = user;
-      new_user_cache->index = -1;
-
+      /* the name differs when a new user has got the object of a dropped user */
+      if (new_user_cache->name != upper_case_name)
+	{
+	  auto it = user_name_cache.find (new_user_cache->name);
+	  if (it != user_name_cache.end () && it->second == new_user_cache)
+	    {
+	      user_name_cache.erase (it);
+	    }
+	  new_user_cache->name = upper_case_name;
+	}
       user_name_cache.insert (std::pair<std::string, AU_USER_CACHE *> (upper_case_name, new_user_cache));
+      return new_user_cache;
     }
+
+  new_user_cache = new AU_USER_CACHE;
+  new_user_cache->name = upper_case_name;
+  new_user_cache->user = user;
+  new_user_cache->index = -1;
+  new_user_cache->next = user_cache;
+  user_cache = new_user_cache;
+  unindexed_user_count++;
+
+  user_name_cache.insert (std::pair<std::string, AU_USER_CACHE *> (upper_case_name, new_user_cache));
+  user_mop_cache.insert (std::pair<MOP, AU_USER_CACHE *> (user, new_user_cache));
 
   return new_user_cache;
 }
@@ -637,12 +664,13 @@ authenticate_cache::find_user_cache_by_mop (DB_OBJECT *user)
 {
   check_kept ();
 
-  AU_USER_CACHE *u;
+  const auto &it = user_mop_cache.find (user);
+  if (it == user_mop_cache.end ())
+    {
+      return nullptr;
+    }
 
-  for (u = user_cache; u != NULL && !ws_is_same_object (u->user, user); u = u->next)
-    ;
-
-  return u;
+  return it->second;
 }
 
 int
@@ -656,6 +684,7 @@ authenticate_cache::get_user_cache_index (AU_USER_CACHE *cache, int *index)
       if (error == NO_ERROR)
 	{
 	  cache->index = *index;
+	  unindexed_user_count--;
 	}
     }
   else
@@ -677,11 +706,25 @@ authenticate_cache::free_user_cache (AU_USER_CACHE *u)
   if (u != NULL)
     {
       u->next = NULL;
+      if (u->index == -1)
+	{
+	  unindexed_user_count--;
+	}
+
+      auto mop_it = user_mop_cache.find (u->user);
+      if (mop_it != user_mop_cache.end () && mop_it->second == u)
+	{
+	  user_mop_cache.erase (mop_it);
+	}
       u->user = NULL;		/* clear GC roots */
 
       if (!u->name.empty ())
 	{
-	  user_name_cache.erase (u->name);
+	  auto it = user_name_cache.find (u->name);
+	  if (it != user_name_cache.end () && it->second == u)
+	    {
+	      user_name_cache.erase (it);
+	    }
 	}
 
       delete u;
@@ -763,8 +806,9 @@ authenticate_cache::reset_cache_for_user_and_procedure (MOP obj)
 }
 
 /*
- * au_reset_authorization_caches - At an abort, or an end the server did not commit: every entry is invalid, so the
- *                                 next use computes the privileges again
+ * au_reset_authorization_caches - At an abort, a partial rollback, an end the server did not commit, a change of
+ *                                 the groups of users or a drop of a user. Every entry is invalid, so the next use
+ *                                 computes the privileges again
  *   return: none
  */
 
@@ -807,7 +851,7 @@ authenticate_cache::check_kept (void)
       return;
     }
   invalidate_entries ();
-  /* a user dropped and created again under the same name is another object */
+  /* a user dropped and created again under the same name is another object, so a name may now find another user */
   reset_user_cache ();
   kept_epoch = tm_Tran_auth_own_change ? 0 : tm_Tran_auth_epoch;
 }
@@ -871,20 +915,41 @@ authenticate_cache::remove_user_cache (MOP user)
 }
 
 /*
- * reset_user_cache - This is called when a user object is invalidated.
+ * reset_user_cache - This is called when the entries are invalidated. It removes the names from the map of names.
+ *                    The entries that have an index keep their users and indexes, and the others are freed.
  *   return: none
  */
 void
 authenticate_cache::reset_user_cache (void)
 {
-  AU_USER_CACHE *u = user_cache;
-  while (u != NULL)
+  AU_USER_CACHE *u, *prevu = NULL, *nextu;
+
+  user_name_cache.clear ();
+  if (unindexed_user_count == 0)
     {
-      AU_USER_CACHE *nextu = u->next;
-      free_user_cache (u);
-      u = nextu;
+      return;
     }
-  user_cache = NULL;
+
+  for (u = user_cache; u != NULL; u = nextu)
+    {
+      nextu = u->next;
+      if (u->index == -1)
+	{
+	  if (prevu == NULL)
+	    {
+	      user_cache = nextu;
+	    }
+	  else
+	    {
+	      prevu->next = nextu;
+	    }
+	  free_user_cache (u);
+	}
+      else
+	{
+	  prevu = u;
+	}
+    }
 }
 
 /*

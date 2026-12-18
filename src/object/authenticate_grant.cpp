@@ -822,8 +822,7 @@ au_revoke_procedure (MOP user, MOP obj_mop, DB_AUTH type, MOP drop_user)
 		       * to make sure we recalculate it the next time
 		       * it is referenced
 		       */
-		      // TODO: CBRD-24912
-		      // reset_cache_for_user_and_procedure (obj_mop);
+		      Au_cache.reset_cache_for_user_and_procedure (obj_mop);
 
 #if defined(SA_MODE)
 		      if (catcls_Enable == true)

@@ -688,6 +688,7 @@ au_change_sp_owner (PARSER_CONTEXT *parser, MOP sp, MOP owner)
     {
       goto end;
     }
+  Au_cache.reset_cache_for_user_and_procedure (sp);
 
   /* check lang */
   error = db_get (sp, SP_ATTR_LANG, &sp_lang_val);
