@@ -407,7 +407,7 @@ static int btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param,
 /* Parallel sort section                                                */
 /************************************************************************/
 
-static int btsort_compute_parallel_degree (bool no_logging_build, int n_data_pages, int n_sects);
+static int btsort_compute_parallel_degree (bool no_logging_build, int parallelism, int n_data_pages, int n_sects);
 static int btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param);
 static int btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param);
 static int btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param,
@@ -1918,21 +1918,21 @@ btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, int out_fi
  * btsort_compute_parallel_degree () - Compute the parallel degree of the index build sort
  *   return: degree (< 2 means serial)
  *   no_logging_build(in): true for the no-logging index build (loaddb --no-logging-index)
+ *   parallelism(in): PARALLEL n of the statement, 0 when it gave none
  *   n_data_pages(in): data pages of the heap(s) to scan
  *   n_sects(in): data sectors of the heap(s) to scan; a worker needs one of its own to make a run
  *
  * Note: The no-logging build owns the table, so it takes every core, capped by PRM_MAX_PARALLELISM
- *       and n_sects. CREATE INDEX goes parallel from parallel_index_build_page_threshold pages on:
- *       the degree is floor (log2 (pages / threshold)) + 2, capped by index_build_parallelism and
- *       by the core count.
+ *       and n_sects. Any other build is serial below parallel_index_build_page_threshold pages, and from
+ *       there on takes PARALLEL n of the statement, or index_build_parallelism when the statement gave none,
+ *       capped by the core count and by the size of the heap.
  */
 static int
-btsort_compute_parallel_degree (bool no_logging_build, int n_data_pages, int n_sects)
+btsort_compute_parallel_degree (bool no_logging_build, int parallelism, int n_data_pages, int n_sects)
 {
   const int start_degree = 2;
   int core_count = (int) cubthread::system_core_count ();
-  int page_threshold, cap, degree;
-  UINT64 x;
+  int degree;
 
   if (no_logging_build)
     {
@@ -1946,28 +1946,26 @@ btsort_compute_parallel_degree (bool no_logging_build, int n_data_pages, int n_s
       return 0;
     }
 
-  page_threshold = prm_get_integer_value (PRM_ID_PARALLEL_INDEX_BUILD_PAGE_THRESHOLD);
-  page_threshold = MAX (page_threshold, start_degree);
-  if (n_data_pages < page_threshold)
+  if (n_data_pages < prm_get_integer_value (PRM_ID_PARALLEL_INDEX_BUILD_PAGE_THRESHOLD))
     {
       return 0;
     }
 
-  cap = prm_get_integer_value (PRM_ID_INDEX_BUILD_PARALLELISM);
-  if (cap < 0)
+  if (parallelism <= 0)
     {
-      cap = prm_get_integer_value (PRM_ID_PARALLELISM);
-    }
-  cap = MIN (cap, core_count);
-
-  /* floor (log2 (pages / threshold)) + start_degree */
-  degree = start_degree;
-  for (x = (UINT64) n_data_pages / (UINT64) page_threshold; x > 1; x >>= 1)
-    {
-      degree++;
+      parallelism = prm_get_integer_value (PRM_ID_INDEX_BUILD_PARALLELISM);
+      if (parallelism < 0)
+	{
+	  parallelism = prm_get_integer_value (PRM_ID_PARALLELISM);
+	}
     }
 
-  degree = MIN (degree, cap);
+  /* the parser bounds PARALLEL n, but the request of a client is not to be trusted */
+  degree = MIN (parallelism, BTSORT_MAX_PARALLEL);
+  degree = MIN (degree, core_count);
+  /* At least 256 pages a worker, by measurement: each worker has a fixed cost, so too many of them slow down the build
+   * of a small heap. A heap over the threshold takes 2 workers even below 512 pages. */
+  degree = MIN (degree, MAX (start_degree, n_data_pages / 256));
   return (degree < start_degree) ? 0 : degree;
 }
 
@@ -2006,7 +2004,7 @@ btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
       return 1;
     }
 
-  parallel_num = btsort_compute_parallel_degree (no_logging_build, n_data_pages, n_sects);
+  parallel_num = btsort_compute_parallel_degree (no_logging_build, sort_args_p->parallelism, n_data_pages, n_sects);
   /* the sort buffer bounds the workers, each sorting in a slice of it, before they are reserved */
   parallel_num =
     MIN (parallel_num, prm_get_integer_value (PRM_ID_INDEX_BUILD_BUFFER_SIZE) / BTSORT_PX_MIN_WORKER_BUFFERS);
