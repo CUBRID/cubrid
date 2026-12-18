@@ -4335,21 +4335,6 @@ xts_save_odku_info (const ODKU_INFO * odku_info)
     }
   ptr = or_pack_int (ptr, offset);
 
-  /* constraint predicate */
-  if (odku_info->cons_pred)
-    {
-      offset = xts_save_pred_expr (odku_info->cons_pred);
-      if (offset == ER_FAILED)
-	{
-	  goto end;
-	}
-    }
-  else
-    {
-      offset = 0;
-    }
-  ptr = or_pack_int (ptr, offset);
-
   /* heap cache attr info */
   if (odku_info->attr_info)
     {
@@ -7206,7 +7191,6 @@ xts_sizeof_odku_info (const ODKU_INFO * odku_info)
   size += (OR_INT_SIZE		/* num_assigns */
 	   + PTR_SIZE		/* attr_ids */
 	   + PTR_SIZE		/* assignments */
-	   + PTR_SIZE		/* cons_pred */
 	   + PTR_SIZE);		/* attr_info */
 
   return size;
