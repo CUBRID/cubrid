@@ -46,15 +46,13 @@ typedef enum
 {
   ENV_INVALID_DIR,
   ENV_DONT_EXISTS_ROOT,
-  ENV_MUST_ABS_PATH,
-  ENV_TOO_LONG
+  ENV_MUST_ABS_PATH
 } ENV_ERR_MSG;
 
 static const char *env_msg[] = {
   "The directory in $%s is invalid. (%s)\n",
   "The root directory environment variable $%s is not set.\n",
-  "The $%s should be an absolute path. (%s)\n",
-  "The $%s is too long. (%s)\n"
+  "The $%s should be an absolute path. (%s)\n"
 };
 
 static void
@@ -68,20 +66,13 @@ envvar_check_environment (void)
   if (cubrid_tmp)
     {
       char name[_ENVVAR_MAX_LENGTH];
-      size_t len = strlen (cubrid_tmp);
-      size_t limit = 108 - 12;
-      /* 108 = sizeof (((struct sockaddr_un *) 0)->sun_path) */
-      /* 12 = ("CUBRID65384" + 1) */
+
+      /* The length is not checked here. $CUBRID_TMP also holds temporary files, and each unix domain socket adds a name
+       * of a different length to it, so css_check_unix_socket_path () checks the full path of each socket. */
       envvar_name (name, _ENVVAR_MAX_LENGTH, "TMP");
       if (!IS_ABS_PATH (cubrid_tmp))
 	{
 	  fprintf (stderr, env_msg[ENV_MUST_ABS_PATH], name, cubrid_tmp);
-	  fflush (stderr);
-	  exit (1);
-	}
-      if (len > limit)
-	{
-	  fprintf (stderr, env_msg[ENV_TOO_LONG], name, cubrid_tmp);
 	  fflush (stderr);
 	  exit (1);
 	}

@@ -83,6 +83,7 @@ extern void tran_set_schema_changed (void);
 extern int tran_get_schema_undo_epoch (void);
 extern bool tran_has_updated (void);
 extern bool tran_is_active_and_has_updated (void);
+extern bool tran_is_2pc_prepared (void);
 extern int tran_set_global_tran_info (int gtrid, void *info, int size);
 extern int tran_get_global_tran_info (int gtrid, void *buffer, int size);
 extern int tran_2pc_start (void);

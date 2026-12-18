@@ -92,7 +92,8 @@ struct log_2pc_global_data
   int (*get_participants) (THREAD_ENTRY * thread_p, int *particp_id_length, void **block_particps_ids);
   int (*lookup_participant) (void *particp_id, int num_particps, void *block_particps_ids);
   void (*dump_participants) (FILE * fp, int block_length, void *block_particps_id);
-    bool (*send_prepare) (THREAD_ENTRY * thread_p, int gtrid, int num_particps, void *block_particps_ids);
+    bool (*send_prepare) (THREAD_ENTRY * thread_p, int gtrid, int num_particps, void *block_particps_ids,
+			  bool one_phase_allowed);
   void (*send_commit) (THREAD_ENTRY * thread_p, int gtrid, int num_particps, bool is_commit, void *block_particps_ids);
   void (*send_abort) (THREAD_ENTRY * thread_p, int gtrid, int num_particps, bool is_abort, void *block_particps_ids);
 };
@@ -118,6 +119,10 @@ static int log_2pc_reacquire_lock_chunk (THREAD_ENTRY * thread_p, log_tdes * tde
 static int log_2pc_get_num_participants (int *partid_len, void **block_particps_ids);
 static int log_2pc_make_global_tran_id (TRANID tranid);
 static bool log_2pc_check_duplicate_global_tran_id (int gtrid);
+#ifdef CCI_XA
+static void log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int gtrid, bool decision,
+					     int num_particps, DBLINK_CONN_INFO * participants);
+#endif
 static int log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EXECUTE execute_2pc_type,
 				       bool * decision, TRAN_STATE * state);
 static TRAN_STATE log_2pc_commit_second_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool * decision);
@@ -219,9 +224,10 @@ log_2pc_dump_participants (FILE * fp, int block_length, void *block_particps_ids
  *              so on.
  */
 bool
-log_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, void *block_particps_ids)
+log_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, void *block_particps_ids,
+		      bool one_phase_allowed)
 {
-  return (*log_2pc_Userfun.send_prepare) (thread_p, gtrid, num_particps, block_particps_ids);
+  return (*log_2pc_Userfun.send_prepare) (thread_p, gtrid, num_particps, block_particps_ids, one_phase_allowed);
 }
 
 /*
@@ -456,6 +462,119 @@ log_2pc_check_duplicate_global_tran_id (int gtrid)
   return false;
 }
 
+#ifdef CCI_XA
+/*
+ * log_2pc_dblink_deliver_decision - hand the decision of a global transaction to the 2PC daemon, one entry per
+ *				     participant, and wait until it is delivered
+ *
+ * return: nothing; a decision not delivered stays in _db_global_tran for the daemon (or the next restart) to retry
+ *
+ *   tdes(in): transaction that decided; already committed or aborted locally
+ *   gtrid(in): global transaction id the participants were prepared with
+ *   decision(in): true to commit
+ *   num_particps(in): number of participants
+ *   participants(in): the participants
+ *
+ * Note: the caller has already made the decision durable: a committed local transaction whose 'C' rows are on disk,
+ *	 or 'P' rows that recovery turns into an abort.
+ */
+static void
+log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int gtrid, bool decision,
+				 int num_particps, DBLINK_CONN_INFO * participants)
+{
+  int i;
+  char new_state = decision ? DBLINK_2PC_STATE_COMMIT : DBLINK_2PC_STATE_ABORT;
+#ifdef SERVER_MODE
+  DBLINK_2PC_COMPLETION *completion = NULL;
+  int wait_msec;
+#else
+  int error;
+#endif
+
+#ifdef SERVER_MODE
+  /* Wait, further down, until the daemon has delivered these decisions, so that the remote
+   * changes are already visible when this statement's response reaches the client.  A NULL
+   * completion simply means we do not wait - the daemon still delivers, as it does today. */
+  completion = dblink_2pc_completion_create (num_particps);
+#endif
+  /* Enqueue one entry per participant for daemon (only failed participants are retried).
+   * Participants settled with a plain end-tran have no XA branch to deliver a decision
+   * to (log_2pc_commit_first_phase () already removed their _db_global_tran rows) - skip them. */
+  for (i = 0; i < num_particps; i++)
+    {
+      if (participants[i].xa_unsupported)
+	{
+#ifdef SERVER_MODE
+	  /* No XA decision is coming for it, so nothing else would settle its share
+	   * of the wait below. */
+	  dblink_2pc_completion_ref (completion);
+	  dblink_2pc_completion_settle (completion);
+#endif
+	  continue;
+	}
+#ifdef SERVER_MODE
+      dblink_2pc_completion_ref (completion);
+      if (dblink_2pc_daemon_enqueue (gtrid, new_state, &participants[i], completion) != NO_ERROR)
+	{
+	  /* Not queued, so nothing will ever settle this entry: release it here instead of
+	   * letting the wait below sit out its whole bound on a decision that is not coming. */
+	  dblink_2pc_completion_settle (completion);
+	}
+#else
+      /* SA mode: no daemon/queue; run send decision and _db_global_tran delete in a system transaction */
+      log_sysop_start (thread_p);
+      error = dblink_2pc_send_decision_one_participant (gtrid, &participants[i], decision, NULL, 0);
+      if (error == NO_ERROR)
+	{
+	  int del_err = dblink_global_tran_delete_row (thread_p, gtrid, participants[i].conn_handle);
+	  if (del_err == NO_ERROR)
+	    {
+	      log_sysop_commit (thread_p);
+	    }
+	  else
+	    {
+	      log_sysop_abort (thread_p);
+	    }
+	}
+      else
+	{
+	  log_sysop_abort (thread_p);
+	}
+#endif
+    }
+
+#ifdef SERVER_MODE
+  /* Wait once here rather than inside the loop above: the daemon delivers serially either way, so
+   * the total wait is the same, and letting every entry reach the queue first lets it work through
+   * them back to back.
+   *
+   * The spot is deliberate.  log_commit_local() has already released the local locks, and waiting
+   * touches no data, so no MVCCID is acquired - which is what keeps the invariant checked in
+   * logtb_clear_tdes() intact (see the log_complete() of the caller).
+   *
+   * Extend the wait when the client said it is willing to wait longer than the built-in bound, but
+   * never shorten it below that bound.  The deadline carried here is not this commit's own budget:
+   * an explicit COMMIT arrives as its own request with no timeout, so what is left belongs to an
+   * earlier statement and may be short or already gone.  Shortening on that basis would hand the
+   * visibility gap back to exactly the sessions that set a tight timeout, while extending on it
+   * only costs a longer hold in a situation where delivery is already stuck. */
+  wait_msec = DBLINK_2PC_DECISION_WAIT_MSEC;
+  if (tdes->last_query_deadline > 0)
+    {
+      INT64 remaining = tdes->last_query_deadline - log_get_clock_msec ();
+
+      if (remaining > wait_msec)
+	{
+	  wait_msec = (remaining > INT_MAX) ? INT_MAX : (int) remaining;
+	}
+    }
+
+  (void) dblink_2pc_completion_wait_and_release (completion, wait_msec);
+  completion = NULL;
+#endif
+}
+#endif /* CCI_XA */
+
 /*
  * log_2pc_commit_first_phase
  *
@@ -482,10 +601,6 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
   LOG_RECTYPE complete_type;
   char new_state;
   bool has_xa_unsupported = false;
-#ifdef SERVER_MODE
-  DBLINK_2PC_COMPLETION *completion = NULL;
-  int wait_msec;
-#endif
 #endif
 
   /* Start the first phase of 2PC. Prepare to commit or voting phase */
@@ -556,8 +671,11 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
       FI_TEST (thread_p, FI_TEST_DBLINK_2PC_CRASH_BETWEEN_1_2, 0);
 #endif
 
+      /* A participant without XA prepare may be committed as the last one only when this server decides the outcome
+       * now; a PREPARE leaves it to an outside coordinator, and its rollback could not reach such a participant. */
       *decision =
-	log_2pc_send_prepare (thread_p, tdes->gtrid, tdes->coord->num_particps, tdes->coord->block_particps_ids);
+	log_2pc_send_prepare (thread_p, tdes->gtrid, tdes->coord->num_particps, tdes->coord->block_particps_ids,
+			      execute_2pc_type == LOG_2PC_EXECUTE_FULL);
 
 #ifdef CCI_XA
       new_state = (*decision) ? DBLINK_2PC_STATE_COMMIT : DBLINK_2PC_STATE_ABORT;
@@ -613,6 +731,19 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	    }
 	}
 
+      if (execute_2pc_type == LOG_2PC_EXECUTE_PREPARE && *decision)
+	{
+	  /* Every participant is prepared, and the transaction goes on to prepare itself for the outside coordinator
+	   * (log_2pc_prepare_global_tran ()). The decision is that coordinator's to take: neither commit locally nor
+	   * tell the participants anything yet. The rows now read 'C' only inside this transaction, so they turn
+	   * into a commit for recovery exactly when the transaction commits; until then a crash leaves the
+	   * transaction in doubt and its rows alone (dblink_2pc_recovery_callback ()), and a rollback undoes the
+	   * update back to the 'P' that recovery turns into an abort. The commit or rollback hands the decision to
+	   * the participants (log_2pc_dblink_end_prepared ()). */
+	  *state = tdes->state;
+	  return NO_ERROR;
+	}
+
       /* Perform local commit/abort after updating _db_global_tran; on failure return error, catalog update is aborted (will be rolled back) */
       if (*decision)
 	{
@@ -642,87 +773,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 
       /* P4: Crash after (4),(3) before (5) enqueue and wait - recovery: daemon sends decision then DELETE */
       FI_TEST (thread_p, FI_TEST_DBLINK_2PC_CRASH_BETWEEN_4_6, 0);
-#ifdef SERVER_MODE
-      /* Wait, further down, until the daemon has delivered these decisions, so that the remote
-       * changes are already visible when this statement's response reaches the client.  A NULL
-       * completion simply means we do not wait - the daemon still delivers, as it does today. */
-      completion = dblink_2pc_completion_create (tdes->coord->num_particps);
-#endif
-      /* Enqueue one entry per participant for daemon (only failed participants are retried).
-       * Participants settled with a plain end-tran have no XA branch to deliver a decision
-       * to (their _db_global_tran rows were already removed above) - skip them. */
-      for (i = 0; i < tdes->coord->num_particps; i++)
-	{
-	  if (participants[i].xa_unsupported)
-	    {
-#ifdef SERVER_MODE
-	      /* No XA decision is coming for it, so nothing else would settle its share
-	       * of the wait below. */
-	      dblink_2pc_completion_ref (completion);
-	      dblink_2pc_completion_settle (completion);
-#endif
-	      continue;
-	    }
-#ifdef SERVER_MODE
-	  dblink_2pc_completion_ref (completion);
-	  if (dblink_2pc_daemon_enqueue (tdes->gtrid, new_state, &participants[i], completion) != NO_ERROR)
-	    {
-	      /* Not queued, so nothing will ever settle this entry: release it here instead of
-	       * letting the wait below sit out its whole bound on a decision that is not coming. */
-	      dblink_2pc_completion_settle (completion);
-	    }
-#else
-	  /* SA mode: no daemon/queue; run send decision and _db_global_tran delete in a system transaction */
-	  log_sysop_start (thread_p);
-	  error = dblink_2pc_send_decision_one_participant (tdes->gtrid, &participants[i], *decision, NULL, 0);
-	  if (error == NO_ERROR)
-	    {
-	      int del_err = dblink_global_tran_delete_row (thread_p, tdes->gtrid, participants[i].conn_handle);
-	      if (del_err == NO_ERROR)
-		{
-		  log_sysop_commit (thread_p);
-		}
-	      else
-		{
-		  log_sysop_abort (thread_p);
-		}
-	    }
-	  else
-	    {
-	      log_sysop_abort (thread_p);
-	    }
-#endif
-	}
-
-#ifdef SERVER_MODE
-      /* Wait once here rather than inside the loop above: the daemon delivers serially either way, so
-       * the total wait is the same, and letting every entry reach the queue first lets it work through
-       * them back to back.
-       *
-       * The spot is deliberate.  log_commit_local() has already released the local locks, and waiting
-       * touches no data, so no MVCCID is acquired - which is what keeps the invariant checked in
-       * logtb_clear_tdes() intact (see log_complete() just below).
-       *
-       * Extend the wait when the client said it is willing to wait longer than the built-in bound, but
-       * never shorten it below that bound.  The deadline carried here is not this commit's own budget:
-       * an explicit COMMIT arrives as its own request with no timeout, so what is left belongs to an
-       * earlier statement and may be short or already gone.  Shortening on that basis would hand the
-       * visibility gap back to exactly the sessions that set a tight timeout, while extending on it
-       * only costs a longer hold in a situation where delivery is already stuck. */
-      wait_msec = DBLINK_2PC_DECISION_WAIT_MSEC;
-      if (tdes->last_query_deadline > 0)
-	{
-	  INT64 remaining = tdes->last_query_deadline - log_get_clock_msec ();
-
-	  if (remaining > wait_msec)
-	    {
-	      wait_msec = (remaining > INT_MAX) ? INT_MAX : (int) remaining;
-	    }
-	}
-
-      (void) dblink_2pc_completion_wait_and_release (completion, wait_msec);
-      completion = NULL;
-#endif
+      log_2pc_dblink_deliver_decision (thread_p, tdes, tdes->gtrid, *decision, tdes->coord->num_particps, participants);
 
       *state =
 	log_complete (thread_p, tdes, complete_type, LOG_NEED_NEWTRID,
@@ -1078,13 +1129,13 @@ log_2pc_get_global_tran_info (THREAD_ENTRY * thread_p, int gtrid, void *buffer, 
 	  tdes = LOG_FIND_TDES (i);
 	  if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->gtrid == gtrid)
 	    {
-	      /* If the global transation information is not set, error. */
+	      /* If the global transation information is not set (e.g. PREPARE TO COMMIT of csql), error. */
 	      if (tdes->gtrinfo.info_data == NULL)
 		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_CANNOT_SET_GTRINFO, 1, gtrid);
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_CANNOT_GET_GTRINFO, 1, gtrid);
 
 		  TR_TABLE_CS_EXIT (thread_p);
-		  return ER_LOG_CANNOT_SET_GTRINFO;
+		  return ER_LOG_CANNOT_GET_GTRINFO;
 		}
 
 	      /* Copy the global transaction information to the buffer. */
@@ -1815,6 +1866,20 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	}
     }
 
+#if defined (SA_MODE)
+  /* A prepared transaction finds its DBLink participants again by the rows it inserted in _db_global_tran, and it
+   * tells them from the rows of another transaction with the same gtrid by their insert MVCCID
+   * (log_2pc_dblink_collect_prepared ()). SA_MODE has no MVCCID: the transaction has none and the rows are stored
+   * without an MVCC header. Refuse before anything changes, so the transaction stays active and its commit or
+   * rollback ends the participants as usual. */
+  if (log_2pc_is_tran_distributed (tdes))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_IN_STANDALONE, 1,
+	      "PREPARE TO COMMIT of a transaction with DBLink participants");
+      return tdes->state;
+    }
+#endif /* SA_MODE */
+
   /* Check that the global transaction id is unique, and take a prepared slot, in one scan of the table */
   error_code = log_2pc_reserve_prepared_slot (thread_p, tdes, gtrid);
   if (error_code != NO_ERROR)
@@ -1851,7 +1916,13 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	  return state;
 	}
 
-      /* Now proceed as participant of the distributed transaction */
+      /* Now proceed as participant of the distributed transaction. From here a failure leaves the transaction active
+       * with its DBLink participants prepared: its commit or rollback hands them the outcome
+       * (log_2pc_dblink_collect_prepared ()). */
+      if (FI_TEST (thread_p, FI_TEST_DBLINK_2PC_PREPARE_LOCAL_FAIL, 0) != NO_ERROR)
+	{
+	  return TRAN_UNACTIVE_UNKNOWN;
+	}
     }
 
   /* Restart finds the record of the saved space before the unique statistics record, or before the prepare record
@@ -3212,6 +3283,182 @@ log_2pc_clear_and_is_tran_distributed (log_tdes * tdes)
   log_2pc_free_coord_info (tdes);
   return log_2pc_is_tran_distributed (tdes);
 }
+
+#ifdef CCI_XA
+/*
+ *       	 DBLink participants of a prepared transaction (CBRD-28901)
+ *
+ * A transaction with DBLink participants that prepares for an outside coordinator (PREPARE TO COMMIT, xa_prepare)
+ * prepares its participants first and keeps their _db_global_tran rows (log_2pc_commit_first_phase ()). Its commit or
+ * rollback, which may come after a restart and from another session, finds them in those rows and hands them the
+ * decision.
+ */
+
+/* dblink_global_tran_scan_gtrid () callback: add the participant of a row to a LOG_2PC_DBLINK_PREPARED */
+static bool
+log_2pc_dblink_collect_row (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg)
+{
+  LOG_2PC_DBLINK_PREPARED *prepared = (LOG_2PC_DBLINK_PREPARED *) arg;
+  DBLINK_CONN_INFO *participants = (DBLINK_CONN_INFO *) prepared->participants;
+  DBLINK_CONN_INFO *participant;
+
+  if (prepared->count == prepared->capacity)
+    {
+      int capacity = (prepared->capacity == 0) ? 4 : prepared->capacity * 2;
+
+      participants = (DBLINK_CONN_INFO *) realloc (participants, capacity * sizeof (DBLINK_CONN_INFO));
+      if (participants == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, capacity * sizeof (DBLINK_CONN_INFO));
+	  prepared->error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  return false;
+	}
+      prepared->participants = participants;
+      prepared->capacity = capacity;
+    }
+
+  participant = &participants[prepared->count++];
+  memset (participant, 0, sizeof (DBLINK_CONN_INFO));
+  participant->conn_handle = row_data->bqual;
+  snprintf (participant->conn_url, sizeof (participant->conn_url), "%s", row_data->conn_url);
+  snprintf (participant->user_name, sizeof (participant->user_name), "%s", row_data->user_name);
+  snprintf (participant->password, sizeof (participant->password), "%s", row_data->password);
+
+  return true;
+}
+
+/*
+ * log_2pc_dblink_collect_prepared - read the DBLink participants of a prepared transaction that is about to end
+ *
+ * return: nothing; prepared->count is 0 when there is none, or when they cannot be read
+ *
+ *   tdes(in): the transaction, before its local commit or abort
+ *   prepared(out): its participants; give it to log_2pc_dblink_end_prepared () afterwards
+ *
+ * Note: Read before the transaction ends: its rows read 'C' only inside it, and the abort turns them back into 'P'.
+ *	 Rows that cannot be read are not lost: the next restart delivers what they read then (a 'C' of a committed
+ *	 transaction, or the abort of a 'P').
+ *	 A transaction whose own prepare failed after its participants prepared (log_2pc_prepare_global_tran ()) is
+ *	 still active, and its participants have left its DBLink list already: it is read the same way.
+ *	 Only the rows the transaction wrote itself are read, not every row of its gtrid: the rows of an earlier
+ *	 transaction with the same gtrid may still wait for their decision (dblink_global_tran_scan_own_rows ()).
+ *	 A transaction that wrote no row (no DBLink participant, or log_2pc_commit_first_phase () ended its rows)
+ *	 reads none.
+ */
+void
+log_2pc_dblink_collect_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_DBLINK_PREPARED * prepared)
+{
+  memset (prepared, 0, sizeof (LOG_2PC_DBLINK_PREPARED));
+  prepared->gtrid = LOG_2PC_NULL_GTRID;
+
+  if (tdes->gtrid == LOG_2PC_NULL_GTRID || !(LOG_ISTRAN_2PC_PREPARE (tdes) || LOG_ISTRAN_ACTIVE (tdes))
+      || !MVCCID_IS_VALID (tdes->mvccinfo.id))
+    {
+      /* without an MVCCID the transaction wrote no row. An SA_MODE transaction has no MVCCID, and SA_MODE refuses
+       * to prepare a transaction with DBLink participants (log_2pc_prepare_global_tran ()). */
+      return;
+    }
+
+  prepared->gtrid = tdes->gtrid;
+  if (dblink_global_tran_scan_own_rows (thread_p, tdes->gtrid, tdes->mvccinfo.id, log_2pc_dblink_collect_row,
+					prepared) != NO_ERROR || prepared->error != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE, "log_2pc_dblink_collect_prepared: gtrid = %d, the participants are left to the"
+		    " next restart: error %d\n", tdes->gtrid, er_errid ());
+      prepared->count = 0;
+      /* the commit or abort itself goes on */
+      er_clear ();
+    }
+}
+
+/*
+ * log_2pc_dblink_end_prepared - hand the outcome of a prepared transaction to its DBLink participants
+ *
+ * return: nothing
+ *
+ *   tdes(in): the transaction, after its local commit and before log_complete (), or after log_complete () of its
+ *	       abort
+ *   prepared(in/out): from log_2pc_dblink_collect_prepared (); freed here
+ *   state(in): what the local commit or abort ended with
+ *
+ * Note: The decision must be durable before a participant gets it. A commit is, once its commit record is flushed.
+ *	 An abort is only once its abort record is: before, a crash brings the transaction back prepared, and the
+ *	 outside coordinator could still commit it while the participants have rolled back. log_complete () writes the
+ *	 abort record, so the abort comes here after it.
+ */
+void
+log_2pc_dblink_end_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_DBLINK_PREPARED * prepared,
+			     TRAN_STATE state)
+{
+  if (prepared->count > 0)
+    {
+      if (state == TRAN_UNACTIVE_COMMITTED)
+	{
+	  /* The daemon delivers COMMIT as soon as it is queued. With async_commit a crash could still roll the
+	   * transaction back, and the 'C' rows with it, while the participants have committed: flush the commit
+	   * first, as log_2pc_commit_first_phase () does. */
+	  logpb_flush_log_for_wal (thread_p, &tdes->tail_lsa);
+	  log_2pc_dblink_deliver_decision (thread_p, tdes, prepared->gtrid, true, prepared->count,
+					   (DBLINK_CONN_INFO *) prepared->participants);
+	}
+      else if (state == TRAN_UNACTIVE_ABORTED)
+	{
+	  /* the abort record of log_complete (): a crash after this point finds the transaction aborted, and its rows
+	   * back at 'P', which the restart turns into an abort */
+	  logpb_force_flush_pages (thread_p);
+	  FI_TEST (thread_p, FI_TEST_DBLINK_2PC_CRASH_BEFORE_ABORT_DELIVERY, 0);
+	  log_2pc_dblink_deliver_decision (thread_p, tdes, prepared->gtrid, false, prepared->count,
+					   (DBLINK_CONN_INFO *) prepared->participants);
+	}
+      /* else: the transaction did not end; its rows stay for the outcome it gets later */
+    }
+
+  if (prepared->participants != NULL)
+    {
+      free_and_init (prepared->participants);
+    }
+  prepared->count = 0;
+  prepared->capacity = 0;
+}
+
+/*
+ * log_2pc_is_prepared_mvccid - is the transaction of this MVCCID prepared on this server ?
+ *
+ * return: true if so
+ *
+ *   mvccid(in): the MVCCID of the transaction that wrote a _db_global_tran row
+ *
+ * Note: Asks by MVCCID, not by gtrid: a row of an earlier transaction with the same gtrid as a prepared one is not
+ *	 that transaction's, and waits for nothing (see dblink_global_tran_scan_own_rows ()). Recovery gives a
+ *	 prepared transaction its MVCCID back (log_2pc_restore_mvccid_from_locks ()).
+ */
+bool
+log_2pc_is_prepared_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid)
+{
+  LOG_TDES *tdes;
+  int i;
+  bool found = false;
+
+  if (!MVCCID_IS_VALID (mvccid))
+    {
+      return false;
+    }
+
+  TR_TABLE_CS_ENTER (thread_p);
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+    {
+      tdes = LOG_FIND_TDES (i);
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->mvccinfo.id == mvccid && LOG_ISTRAN_2PC_PREPARE (tdes))
+	{
+	  found = true;
+	  break;
+	}
+    }
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return found;
+}
+#endif /* CCI_XA */
 
 /*
  *       		 tranlist --global

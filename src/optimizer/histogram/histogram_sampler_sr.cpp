@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -402,6 +401,9 @@ namespace
     std::vector<std::int64_t> bucket_ndv (n_buckets);
     std::vector<double> bucket_lo (n_buckets), bucket_hi (n_buckets);
     double bucket_ndv_sum = 0.0;
+    /* the bucket NDVs as estimated, each no more than its rows: an equality join divides by this sum when it is
+     * smaller than the scaled one (HistogramReader::nonmcv_distinct_for_join ()) */
+    std::int64_t bucket_ndv_raw_sum = 0;
     for (std::size_t i = 0; i < n_buckets; i++)
       {
 	const hist::sample_bucket<T> &b = buckets[i];
@@ -413,6 +415,7 @@ namespace
 	    bucket_ndv[i] = 1;
 	  }
 	bucket_ndv_sum += (double) bucket_ndv[i];
+	bucket_ndv_raw_sum += (bucket_pop_rows >= 1 && bucket_ndv[i] > bucket_pop_rows) ? bucket_pop_rows : bucket_ndv[i];
 	/* a bucket has at least the distinct values its sample saw, and no more than its rows */
 	bucket_lo[i] = (double) std::max<std::int64_t> (b.approx_ndv, 1);
 	bucket_hi[i] = (bucket_pop_rows >= 1) ? (double) std::max<std::int64_t> (bucket_pop_rows, b.approx_ndv) : -1.0;
@@ -523,6 +526,8 @@ namespace
 	  }
 	builder.add (b.endpoint, pop_cum, ndv);
       }
+
+    builder.set_nonmcv_ndv_raw (bucket_ndv_raw_sum);
 
     const double null_frequency = (n_total > 0) ? (double) (n_total - n_nn) / (double) n_total : 0.0;
     return builder.build (thread_p, attr_type, n_total, null_frequency, attr_precision, blob_length);

@@ -442,7 +442,6 @@ typedef enum
   COMPACTDB_MSG_INSTANCES = 16,
   COMPACTDB_MSG_UPDATING = 17,
   COMPACTDB_MSG_REFOID = 18,
-  COMPACTDB_MSG_CANT_TRANSFORM = 19,
   COMPACTDB_MSG_NO_HEAP = 20,
   COMPACTDB_MSG_CANT_UPDATE = 21,
   COMPACTDB_MSG_FAILED = 22,
@@ -1770,6 +1769,8 @@ typedef struct _ha_config
 #define APPLYINFO_INTERVAL_L                    "interval"
 #define APPLYINFO_DBA_PASSWORD_S                12500
 #define APPLYINFO_DBA_PASSWORD_L                "dba-password"
+#define APPLYINFO_PARALLEL_S                    12501
+#define APPLYINFO_PARALLEL_L                    "parallel"
 
 /* genlocale option list */
 #define GENLOCALE_INPUT_PATH_S			'i'
