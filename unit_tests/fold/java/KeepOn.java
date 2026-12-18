@@ -28,25 +28,42 @@ import java.util.*;
  * connects through a relay of its own and the relay shuts both sockets at READY, as a network failure.
  * Each observation is "OBS <name> <value>". */
 public class KeepOn {
-    static String rest;	/* the URL after the port */
+    static String rest; /* the URL after the port */
     static int port, probePort;
     static final List<Socket> relayed = Collections.synchronizedList(new ArrayList<>());
 
-    static void obs(String n, String v) { System.out.println("OBS " + n + " " + v); System.out.flush(); }
+    static void obs(String n, String v) {
+        System.out.println("OBS " + n + " " + v);
+        System.out.flush();
+    }
+
     static String one(Connection c, String q) {
         try (Statement st = c.createStatement()) {
             if (!st.execute(q)) return "norows";
-            try (ResultSet rs = st.getResultSet()) { rs.next(); return String.valueOf(rs.getObject(1)); }
-        } catch (SQLException e) { return "ERR " + e.getErrorCode(); }
+            try (ResultSet rs = st.getResultSet()) {
+                rs.next();
+                return String.valueOf(rs.getObject(1));
+            }
+        } catch (SQLException e) {
+            return "ERR " + e.getErrorCode();
+        }
     }
+
     static String upd(Connection c, String q) {
-        try (Statement st = c.createStatement()) { st.execute(q); return "OK"; } catch (SQLException e) { return "ERR " + e.getErrorCode(); }
+        try (Statement st = c.createStatement()) {
+            st.execute(q);
+            return "OK";
+        } catch (SQLException e) {
+            return "ERR " + e.getErrorCode();
+        }
     }
     /* "rr" when a row another connection commits after A's first read stays unseen; the seconds A's UPDATE waits
      * for a row lock another connection holds 6 s (6: not timed out) */
     static String probe(Connection A) throws Exception {
-        final Connection C = DriverManager.getConnection("jdbc:cubrid:127.0.0.1:" + probePort + rest, "dba", "");
-        upd(C, "DELETE FROM kon_i"); upd(C, "INSERT INTO kon_i VALUES (0)");
+        final Connection C =
+                DriverManager.getConnection("jdbc:cubrid:127.0.0.1:" + probePort + rest, "dba", "");
+        upd(C, "DELETE FROM kon_i");
+        upd(C, "INSERT INTO kon_i VALUES (0)");
         A.setAutoCommit(false);
         String c1 = one(A, "SELECT COUNT(*) FROM kon_i");
         upd(C, "INSERT INTO kon_i VALUES (1)");
@@ -54,13 +71,23 @@ public class KeepOn {
         A.commit();
         C.setAutoCommit(false);
         upd(C, "UPDATE kon_i SET i = i + 1");
-        Thread w = new Thread(() -> { try { Thread.sleep(6000); C.rollback(); } catch (Exception e) { } });
+        Thread w =
+                new Thread(
+                        () -> {
+                            try {
+                                Thread.sleep(6000);
+                                C.rollback();
+                            } catch (Exception e) {
+                            }
+                        });
         w.start();
         long t0 = System.currentTimeMillis();
         String r = upd(A, "UPDATE kon_i SET i = i + 1");
         long sec = Math.round((System.currentTimeMillis() - t0) / 1000.0);
-        A.rollback(); A.setAutoCommit(true);
-        w.join(); C.close();
+        A.rollback();
+        A.setAutoCommit(true);
+        w.join();
+        C.close();
         return (c1.equals(c2) ? "rr" : "rc") + " wait " + sec + "s " + r;
     }
 
@@ -70,24 +97,38 @@ public class KeepOn {
             OutputStream out = to.getOutputStream();
             byte[] b = new byte[65536];
             for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
-        } catch (IOException e) { }
-        try { from.shutdownInput(); to.shutdownOutput(); } catch (IOException e) { }
+        } catch (IOException e) {
+        }
+        try {
+            from.shutdownInput();
+            to.shutdownOutput();
+        } catch (IOException e) {
+        }
     }
 
     /* a relay to the broker on a port of its own; returns that port */
     static int relay(int target) throws IOException {
         final ServerSocket ls = new ServerSocket(0, 16, InetAddress.getLoopbackAddress());
-        Thread t = new Thread(() -> {
-            while (true) {
-                try {
-                    Socket c = ls.accept();
-                    Socket s = new Socket(InetAddress.getLoopbackAddress(), target);
-                    relayed.add(c); relayed.add(s);
-                    Thread a = new Thread(() -> pump(c, s)); a.setDaemon(true); a.start();
-                    Thread b = new Thread(() -> pump(s, c)); b.setDaemon(true); b.start();
-                } catch (IOException e) { return; }
-            }
-        });
+        Thread t =
+                new Thread(
+                        () -> {
+                            while (true) {
+                                try {
+                                    Socket c = ls.accept();
+                                    Socket s = new Socket(InetAddress.getLoopbackAddress(), target);
+                                    relayed.add(c);
+                                    relayed.add(s);
+                                    Thread a = new Thread(() -> pump(c, s));
+                                    a.setDaemon(true);
+                                    a.start();
+                                    Thread b = new Thread(() -> pump(s, c));
+                                    b.setDaemon(true);
+                                    b.start();
+                                } catch (IOException e) {
+                                    return;
+                                }
+                            }
+                        });
         t.setDaemon(true);
         t.start();
         return ls.getLocalPort();
@@ -101,24 +142,42 @@ public class KeepOn {
         boolean drop = a.length > 4 && a[4].equals("drop");
         int connectPort = drop ? relay(port) : port;
         rest = ":" + a[2] + ":::?connectTimeout=30";
-        Connection A = DriverManager.getConnection("jdbc:cubrid:127.0.0.1:" + connectPort + rest, "dba", "");
+        Connection A =
+                DriverManager.getConnection(
+                        "jdbc:cubrid:127.0.0.1:" + connectPort + rest, "dba", "");
         upd(A, "CREATE TABLE IF NOT EXISTS kon_i (i INT)");
-        obs("set", upd(A, "SET @v = 7") + " " + upd(A, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ") + " "
-            + upd(A, "SET TRANSACTION LOCK TIMEOUT 3"));
+        obs(
+                "set",
+                upd(A, "SET @v = 7")
+                        + " "
+                        + upd(A, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                        + " "
+                        + upd(A, "SET TRANSACTION LOCK TIMEOUT 3"));
         obs("before", one(A, "SELECT @v") + " " + probe(A));
         /* an auto-committed statement last: the connection waits outside a transaction */
         obs("idle", one(A, "SELECT 1"));
         if (drop) {
             synchronized (relayed) {
-                for (Socket s : relayed) { try { s.shutdownInput(); s.shutdownOutput(); } catch (IOException e) { } }
+                for (Socket s : relayed) {
+                    try {
+                        s.shutdownInput();
+                        s.shutdownOutput();
+                    } catch (IOException e) {
+                    }
+                }
             }
         }
-        System.out.println("READY"); System.out.flush();
+        System.out.println("READY");
+        System.out.flush();
         for (int t = 0; t < 1200 && !go.exists(); t++) Thread.sleep(100);
         /* the first statement after the end: the driver reconnects (check_cas) or reports the error */
         obs("first", one(A, "SELECT 1"));
         obs("after", one(A, "SELECT @v") + " " + probe(A));
-        try { A.close(); } catch (SQLException e) { }
-        System.out.println("DONE"); System.out.flush();
+        try {
+            A.close();
+        } catch (SQLException e) {
+        }
+        System.out.println("DONE");
+        System.out.flush();
     }
 }

@@ -84,9 +84,11 @@ namespace
   // The cases with the DBA password as it is now; `password` is what a caller who knows it passes.
   void phase (const std::string &t, const std::string &password)
   {
-    const std::vector<std::string> pw = password.empty () ? std::vector<std::string> {} : std::vector<std::string> {"-p", password};
+    const std::vector<std::string> pw = password.empty () ? std::vector<std::string> {} :
+					std::vector<std::string> {"-p", password};
     const std::vector<std::string> kpw = password.empty () ? std::vector<std::string> {}
-					 : std::vector<std::string> {"--dba-password=" + password};
+					 :
+					 std::vector<std::string> {"--dba-password=" + password};
     const std::string db = far_db (), lan = lan_db ();
     const std::string object_file = (R ().dir / "tmp" / "l.obj").string ();
     std::ofstream (object_file) << "%class r682l (a)\n1\n2\n";
@@ -228,7 +230,8 @@ TEST_F (FoldRemoteAdmission, FirstFrameFromAnotherHost)
   // cache, the ACL and the transaction table of the server's host, is the DBA group's
   expect_raw ("raw-far-util-public-tde-show", true, request ("utility", 7, "public", "", 0, "tde", {1, 0, 1}, R ().db));
   expect_raw ("raw-far-util-public-tde-delete", true, request ("utility", 7, "public", "", 0, "tde", {3, 1, 0}, R ().db));
-  expect_raw ("raw-far-util-public-cleanfiledb", true, request ("utility", 7, "public", "", 0, "cleanfiledb", {1}, R ().db));
+  expect_raw ("raw-far-util-public-cleanfiledb", true, request ("utility", 7, "public", "", 0, "cleanfiledb", {1},
+	      R ().db));
   expect_raw ("raw-far-util-public-plandump", true, request ("utility", 7, "public", "", 0, "plandump", {0, 1}));
   expect_raw ("raw-far-util-public-acldb", true, request ("utility", 7, "public", "", 0, "acldb", {1}));
   expect_raw ("raw-far-util-public-tranlist", true, request ("utility", 7, "public", "", 0, "tranlist"));

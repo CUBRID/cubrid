@@ -4212,7 +4212,8 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
   const int ib_thread_count = ib_get_thread_count ();
   /* the request is an intent; as sbtree_load_index decides, only a loaddb client's build goes without redo */
   const bool no_logging_index = btree_Load_no_logging_index
-    && BOOT_IS_LOADDB_CLIENT_TYPE (logtb_find_client_type (LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ())));
+    &&
+    BOOT_IS_LOADDB_CLIENT_TYPE (logtb_find_client_type (LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ())));
 #else
   const int ib_thread_count = 1;
   const bool no_logging_index = false;
@@ -7124,7 +7125,7 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
     cubpl::executor executor ((cubpl::pl_signature &) sig);
 #if defined (SERVER_MODE)
     /* as spl_call (): the client query timeout bounds the whole CALL, a nested CALL keeps the outermost deadline */
-    cubpl::session *session = (executor.get_stack () != nullptr) ? cubpl::get_session () : nullptr;
+    cubpl::session * session = (executor.get_stack () != nullptr) ? cubpl::get_session () : nullptr;
     INT64 outer_deadline = 0;
     if (session != nullptr)
       {

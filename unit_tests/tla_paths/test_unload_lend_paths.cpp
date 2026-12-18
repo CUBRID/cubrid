@@ -274,7 +274,9 @@ namespace
 	    m_s_entry->m_status = cubthread::entry::status::TS_DEAD;
 	  }
 	g_driver = nullptr;
-	for (const char *f : { "/classes", "/u2_objects", "/u2_unloaddb.log" })
+	for (const char *f :
+	     { "/classes", "/u2_objects", "/u2_unloaddb.log"
+	     })
 	  {
 	    (void) unlink ((m_dir + f).c_str ());
 	  }
@@ -400,7 +402,7 @@ namespace
 		return true;
 	      }
 	    plan pl = with ({ { "unload.list_full", { at (last, "list") >= atoi (m_path.constant ("Max").c_str ()) } },
-			      { "unload.q_room", { num (last, "qb") < m_qmax } }, { "unload.flush", { false } } });
+	      { "unload.q_room", { num (last, "qb") < m_qmax } }, { "unload.flush", { false } } });
 	    {
 	      std::lock_guard<std::mutex> lock (m_plan_mutex);
 	      m_plans[who] = pl;
@@ -641,9 +643,9 @@ namespace
 	      m_pending = ext;
 	    }
 	    if (!go ("s", { "unload.s.created" }, with ({ { "unload.create", { true } } }), why))
-	      {
-		return false;
-	      }
+	    {
+	      return false;
+	    }
 	    m_site[ext] = model_path::scheduler::instance ().site_of (ext);
 	    if (m_site[ext] != "unload.e.loop")
 	      {
@@ -657,15 +659,15 @@ namespace
 	    // SCreated, or SCreateFail: the next creation fails
 	    const bool fail = err_to && !err_from;
 	    return go ("s", { stt == "leave" ? "unload.s.leave" : "unload.s.wcreate", IDLE },
-		       with ({ { "unload.create", { !fail } } }), why);
+	    with ({ { "unload.create", { !fail } } }), why);
 	  }
 	if (sf == "wcreate")
 	  {
 	    const bool made = value (to, "wpc") == "loop";
 	    if (!go ("s", { "unload.s.fetch" }, with ({ { "unload.wcreate", { made } } }), why))
-	      {
-		return false;
-	      }
+	    {
+	      return false;
+	    }
 	    if (made)
 	      {
 		m_site["w"] = model_path::scheduler::instance ().site_of ("w");
@@ -737,7 +739,7 @@ namespace
 	      {
 		// the rest of the joined extractor's text: queued, or given up on a full queue after an error
 		return go ("s", { "unload.s.rested" }, with ({ { "unload.q_room", { qb_to > qb_from } } }), why,
-			   { "unload.q.full" });
+		{ "unload.q.full" });
 	      }
 	    if (m_site["s"] == "unload.s.rest")
 	      {
@@ -757,7 +759,7 @@ namespace
 		return false;
 	      }
 	    return go ("s", { "unload.s.wterm" }, with ({ { "unload.q_room", { qb_to > qb_from } } }), why,
-		       { "unload.q.full" });
+	    { "unload.q.full" });
 	  }
 	if (sf == "join" && stt == "wjoin")
 	  {
@@ -792,13 +794,13 @@ namespace
 	  {
 	    // EFlushMid: the block is queued after the area's next row
 	    return go (who, { "unload.p.row" }, with ({ { "unload.flush", { true } }, { "unload.q_room", { true } } }), why,
-		       { "unload.p.flush_mid" });
+	    { "unload.p.flush_mid" });
 	  }
 	if (kind == "enq")
 	  {
 	    // EPrint: every row of the area joins the text; the flush after its last row is the next step
 	    return go (who, { "unload.p.flush_last" }, with ({ { "unload.flush", { false } } }), why,
-		       { "unload.p.flush_mid", "unload.p.row" });
+	    { "unload.p.flush_mid", "unload.p.row" });
 	  }
 	// to the drain or the session's failure: a block given up in the middle of the area (a full queue after an
 	// error: every area the thread holds is lost), or a row that fails (at most the area it prints is lost)
@@ -811,7 +813,7 @@ namespace
 	if (others_lost)
 	  {
 	    return go (who, { fail_site }, with ({ { "unload.flush", { true } }, { "unload.q_room", { false } } }), why,
-		       { "unload.p.flush_mid", "unload.q.full" });
+	    { "unload.p.flush_mid", "unload.q.full" });
 	  }
 	// a row fails: the area's rows the thread printed before it stay in its text, or it fails at its first row
 	const int held = num (from, who == "s" ? "shold" : "hold." + who);
@@ -844,7 +846,7 @@ namespace
 	if (gives_up)
 	  {
 	    return go (who, { next }, with ({ { "unload.flush", { true } }, { "unload.q_room", { false } } }), why,
-		       { "unload.q.full" });
+	    { "unload.q.full" });
 	  }
 	const bool queue = qb_to > qb_from;
 	return go (who, { next }, with ({ { "unload.flush", { queue } }, { "unload.q_room", { true } } }), why);
@@ -895,9 +897,9 @@ namespace
 	    const bool failed = value (to, "werr") == "TRUE" && value (from, "werr") != "TRUE";
 	    const std::string next = pt == pf ? "unload.w.flush" : pt == "wait" ? "unload.w.wait" : "unload.w.exit";
 	    if (!go ("w", { next }, with ({ { "unload.write_error", { failed } } }), why))
-	      {
-		return false;
-	      }
+	    {
+	      return false;
+	    }
 	    if (pt == "wait" && value (to, "wrTerm") != "TRUE")
 	      {
 		// the model's wait is the writer asleep in wait_write_blk_queue: let it in (it parks nowhere) before a

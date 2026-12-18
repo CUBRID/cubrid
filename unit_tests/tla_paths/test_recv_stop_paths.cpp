@@ -76,7 +76,7 @@
 #include <vector>
 
 // log_writer.c and server_support.c, under CUBRID_UNIT_TEST_ENABLED
-extern int bridge_logwr_pack_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, int mode, char *logpg_area,
+extern int bridge_logwr_pack_log_pages (THREAD_ENTRY *thread_p, LOG_PAGEID first_pageid, int mode, char *logpg_area,
 					int *logpg_used_size);
 extern int bridge_logwr_copy_log_buffer_npages (void);
 extern int bridge_css_ha_group_stop_flag (const char *args);
@@ -554,7 +554,8 @@ namespace
 	  }
 	if (action == "PeerDies")
 	  {
-	    m_peer_broke = m_peer_broke || ((m_site == LOOP || m_site == WAIT || m_site == GOT) && bridge_css_ha_group_stop_flag (m_args.c_str ()) == 0);
+	    m_peer_broke = m_peer_broke || ((m_site == LOOP || m_site == WAIT || m_site == GOT)
+					    && bridge_css_ha_group_stop_flag (m_args.c_str ()) == 0);
 	    m_peer.die ();
 	    return true;
 	  }
@@ -669,7 +670,8 @@ namespace
 	    code["stop"] = flag == 1 ? "TRUE" : "FALSE";	// an ended group has no flag left to read
 	  }
 	code["hdr"] = header ();
-	code["rpc"] = m_site == LOOP ? "loop" : m_site == WAIT ? "wait" : m_site == GOT ? "write" : m_site == FAILED ? "failed" : "ended";
+	code["rpc"] = m_site == LOOP ? "loop" : m_site == WAIT ? "wait" : m_site == GOT ? "write" : m_site == FAILED ?
+		      "failed" : "ended";
 	for (const auto &kv : code)
 	  {
 	    auto it = model.find (kv.first);

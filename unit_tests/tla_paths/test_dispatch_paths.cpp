@@ -358,7 +358,9 @@ namespace
       {
 	const std::string refusing = p.constant ("Refusing");
 	m_ok = true;
-	for (const std::string x : { "A", "B" })
+	for (const std::string x :
+	     { "A", "B"
+	     })
 	  {
 	    m_stub[x].reset (new stub (db_of (x), refusing.find ("\"" + x + "\"") != std::string::npos));
 	    m_ok = m_ok && m_stub[x]->listen_on ();
@@ -575,7 +577,9 @@ namespace
 	if (a == "TakeC" || a == "Take")
 	  {
 	    std::string w;
-	    for (const std::string x : { "A", "B" })
+	    for (const std::string x :
+		 { "A", "B"
+		 })
 	      {
 		if (get (from, "wk." + x) == "idle" && get (to, "wk." + x) != "idle")
 		  {
@@ -597,8 +601,8 @@ namespace
 	      {
 		const std::string name = db_of (w);
 		m_lane_site[w] = m_lane[w]->post ([name] { (void) bridge_brd_lane_run_one (name.c_str ()); },
-				 (kind == "dial" && get (from, "ch." + w) == "dialing") || kind == "lock" ? std::chrono::milliseconds (300)
-				 : std::chrono::milliseconds (5000));
+						  (kind == "dial" && get (from, "ch." + w) == "dialing") || kind == "lock" ? std::chrono::milliseconds (300)
+						  : std::chrono::milliseconds (5000));
 		if (kind == "dial" && get (from, "ch." + w) == "dialing")
 		  {
 		    // a dial is out (the receiver's): the lane waits for the database's dial mutex, at no site
@@ -619,7 +623,9 @@ namespace
 	  }
 	if (a == "Reply" || a == "ServerReply")
 	  {
-	    for (const std::string x : { "A", "B" })
+	    for (const std::string x :
+		 { "A", "B"
+		 })
 	      {
 		const bool dial = get (from, "ch." + x) == "dialing" && get (to, "ch." + x) == "live";
 		const bool handoff = get (from, "hreq." + x) != "none" && get (to, "hreq." + x) == "none";
@@ -651,7 +657,9 @@ namespace
 		  }
 		return true;
 	      }
-	    for (const std::string x : { "A", "B" })
+	    for (const std::string x :
+		 { "A", "B"
+		 })
 	      {
 		if (get (from, "ch." + x) != get (to, "ch." + x) || get (from, "hreq." + x) != get (to, "hreq." + x))
 		  {
@@ -669,7 +677,9 @@ namespace
 	if (a == "Resume")
 	  {
 	    std::string w;
-	    for (const std::string x : { "A", "B" })
+	    for (const std::string x :
+		 { "A", "B"
+		 })
 	      {
 		if (get (from, "wk." + x) != "idle" && get (to, "wk." + x) == "idle")
 		  {
@@ -753,7 +763,9 @@ namespace
 
       bool compare (const std::map<std::string, std::string> &model, std::string &why)
       {
-	for (const std::string x : { "A", "B" })
+	for (const std::string x :
+	     { "A", "B"
+	     })
 	  {
 	    std::uint64_t gen = 0;
 	    const bool live = bridge_brd_live (db_of (x).c_str (), &gen);

@@ -36,7 +36,7 @@ namespace fs = std::filesystem;
 // log_applier.c, under CUBRID_UNIT_TEST_ENABLED: an applier's run, and its functions called inside that run
 extern void *bridge_la_run_new (const char *log_path, const char *prefix_name, int log_pagesize);
 extern void bridge_la_run_delete (void *run);
-extern int bridge_la_get_range_of_archive (void *run, int arv_log_num, LOG_PAGEID * fpageid, int *npages);
+extern int bridge_la_get_range_of_archive (void *run, int arv_log_num, LOG_PAGEID *fpageid, int *npages);
 extern int bridge_la_num_delay_history (void);
 extern void bridge_la_adaptive_time_commit_interval (void *run, time_t log_record_time, int *interval, int *delay_hist);
 

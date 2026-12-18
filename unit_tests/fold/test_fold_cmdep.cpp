@@ -120,7 +120,9 @@ TEST_F (FoldCmdep, NeedsNoClientLibrary)
   const auto dynamic = R ().run ({"readelf", "-d", (R ().dir / "lib" / "libcmdep.so").string ()});
   ASSERT_EQ (dynamic.status, 0) << dynamic.output;
   EXPECT_NE (dynamic.output.find ("(NEEDED)"), std::string::npos) << dynamic.output;
-  for (const char *client : {"libcubridsa", "libcubridcs", "libcascci"})
+  for (const char *client :
+       {"libcubridsa", "libcubridcs", "libcascci"
+       })
     {
       EXPECT_EQ (dynamic.output.find (client), std::string::npos) << dynamic.output;
     }

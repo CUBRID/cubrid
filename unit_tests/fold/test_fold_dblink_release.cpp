@@ -90,7 +90,8 @@ TEST (FoldDblinkRelease, EarlierReleaseIsRefused)
   ASSERT_NO_FATAL_FAILURE (far.start_server ());
   make_far_table (far, "remote-old");
   std::ostringstream section;
-  section << "[%FDBOLD]\nSERVICE=ON\nBROKER_PORT=" << far.broker_port << "\nMIN_NUM_APPL_SERVER=2\nMAX_NUM_APPL_SERVER=5\n"
+  section << "[%FDBOLD]\nSERVICE=ON\nBROKER_PORT=" << far.broker_port <<
+	  "\nMIN_NUM_APPL_SERVER=2\nMAX_NUM_APPL_SERVER=5\n"
 	  "APPL_SERVER_SHM_ID=" << far.broker_port + 2 << "\nLOG_DIR=log/broker/sql_log\nERROR_LOG_DIR=log/broker/error_log\n"
 	  "SQL_LOG=ON\nKEEP_CONNECTION=AUTO\nCCI_DEFAULT_AUTOCOMMIT=ON\n";
   ASSERT_NO_FATAL_FAILURE (far.start_broker (section.str ()));

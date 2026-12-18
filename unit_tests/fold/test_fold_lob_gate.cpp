@@ -80,7 +80,7 @@ namespace
     std::string data ((size_t) bytes, '\0');
     for (int k = 0; k < bytes; k++)
       {
-	data[(size_t) k] = (char) (k * 7 + 1);
+	data[ (size_t) k] = (char) (k * 7 + 1);
       }
     int rc = cci_blob_new (d.handle (), &blob, &error);
     step.at = "new";
@@ -147,7 +147,7 @@ namespace
 	    step.sum = 0;
 	    for (int k = 0; k < rc; k++)
 	      {
-		step.sum += (unsigned char) data[(size_t) k];
+		step.sum += (unsigned char) data[ (size_t) k];
 	      }
 	  }
       }

@@ -129,7 +129,8 @@ TEST (FoldConnectLimit, PortThatRefuses)
     {
       const outcome o = timed (t, true);
       EXPECT_NE (o.status, 0) << t[0] << " " << t[1];
-      EXPECT_NE (o.output.find ("Failed to connect to database server"), std::string::npos) << t[0] << " " << t[1] << ": " << o.output;
+      EXPECT_NE (o.output.find ("Failed to connect to database server"),
+		 std::string::npos) << t[0] << " " << t[1] << ": " << o.output;
       EXPECT_LT (o.seconds, LIMIT - 0.5) << t[0] << " " << t[1] << ": " << o.output;
     }
 }
@@ -140,7 +141,10 @@ TEST (FoldConnectLimit, LoginThatTakesLongerThanTheLimit)
 {
   const double held = std::stod (env_or ("FOLD_TEST_LOGIN_HOLD_MSECS", "0")) / 1000;
   ASSERT_GT (held, LIMIT) << "an item with a held login";
-  for (const bool far : {false, true})
+  for (const bool far :
+       {
+	       false, true
+       })
     {
       const outcome o = far ? timed ({"cubrid", "lockdb", R ().db + "@" + remote::HOST_FROM_NAMESPACE}, true)
 			: timed ({"csql", "-u", "dba", "-c", "select 1", R ().db});

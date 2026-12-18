@@ -503,7 +503,7 @@ namespace
 {
   struct test_thread_start
   {
-    void *(*body) (void *);
+    void * (*body) (void *);
     void *arg;
   };
 
@@ -527,7 +527,7 @@ namespace
 }
 
 int
-la_run_thread_create (pthread_t *tid, void *(*body) (void *), void *arg)
+la_run_thread_create (pthread_t *tid, void * (*body) (void *), void *arg)
 {
   test_thread_start *start = new test_thread_start { body, arg };
   int error = pthread_create (tid, NULL, test_run_thread, start);

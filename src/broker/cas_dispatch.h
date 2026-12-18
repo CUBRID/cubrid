@@ -65,8 +65,7 @@ extern void cas_server_session_user (const char *db_user);
 /* what the crash handler writes of the session: its id and transaction, and the statement it compiles or
  * executes from cas_server_crash_sql_begin to cas_server_crash_sql_end */
 extern void cas_server_crash_slot_session (unsigned int session_id, int tran_index);
-extern void cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int bind_size,
-					bool framed);
+extern void cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int bind_size, bool framed);
 extern void cas_server_crash_sql_end (void);
 /* true, with the error set, when the crash block record refuses the statement, which is then neither compiled nor
  * shown to the crash handler: framed, execute_batch's request of sql_size bytes; else the bytes before the

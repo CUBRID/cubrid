@@ -981,8 +981,8 @@ static void *
 la_run_thread (void *arg)
 {
   la_run_thread_start start = *(la_run_thread_start *) arg;
-  cubthread::entry *entry_p;
-  cuberr::context *er_context_p = NULL;
+  cubthread::entry * entry_p;
+  cuberr::context * er_context_p = NULL;
   void *ret;
 
   free (arg);
@@ -1115,7 +1115,7 @@ la_run_publish_session_bytes (size_t other_bytes)
   if (la_Run_session_slot >= 0)
     {
       la_Run->session_bytes[la_Run_session_slot].store (csc_memory_bytes (csc_current ()) + other_bytes,
-							 std::memory_order_relaxed);
+							std::memory_order_relaxed);
     }
 }
 
@@ -1622,7 +1622,7 @@ static int
 la_coordinator_store_apply_info_at_interval (void)
 {
 #if defined (SERVER_MODE)
-  UINT64 &last_store_ns = la_Run->store_last_ns;
+  UINT64 & last_store_ns = la_Run->store_last_ns;
 #else
   static UINT64 last_store_ns = 0;
 #endif
@@ -2350,8 +2350,8 @@ la_apply_info_store (bool final_store, bool * stored)
   int save_wait_msecs;
   int res;
 #if defined (SERVER_MODE)
-  UINT64 &last_stat_store_ns = la_Run->last_stat_store_ns;
-  UINT64 &last_marker_delete_ns = la_Run->last_marker_delete_ns;
+  UINT64 & last_stat_store_ns = la_Run->last_stat_store_ns;
+  UINT64 & last_marker_delete_ns = la_Run->last_marker_delete_ns;
 #else
   static UINT64 last_stat_store_ns = 0, last_marker_delete_ns = 0;
 #endif
@@ -15287,7 +15287,7 @@ la_delay_replica (time_t eot_time)
 #if defined (SERVER_MODE)
   int &ha_mode = la_Run->replica_ha_mode;
   int &replica_delay = la_Run->replica_delay;
-  time_t &replica_time_bound = la_Run->replica_time_bound;
+  time_t & replica_time_bound = la_Run->replica_time_bound;
   char *&replica_time_bound_str = la_Run->replica_time_bound_str;
 #else
   static int ha_mode = -1;
@@ -15562,8 +15562,7 @@ bridge_la_run_new (const char *log_path, const char *prefix_name, int log_pagesi
   strncpy_bufsize (run->info.log_path, log_path);
   run->info.act_log.db_logpagesize = log_pagesize;
   run->info.act_log.log_hdr = new LOG_HEADER ();
-  snprintf (run->info.act_log.log_hdr->prefix_name, sizeof (run->info.act_log.log_hdr->prefix_name), "%s",
-	    prefix_name);
+  snprintf (run->info.act_log.log_hdr->prefix_name, sizeof (run->info.act_log.log_hdr->prefix_name), "%s", prefix_name);
   return run;
 }
 

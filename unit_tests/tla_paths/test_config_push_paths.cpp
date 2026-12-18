@@ -282,7 +282,9 @@ namespace
 	, m_ns (std::atoi (p.constant ("NS").c_str ()))
 	, m_mutant (p.constant ("Mutant"))
       {
-	for (const char *name : { "dp", "c" })
+	for (const char *name :
+	     { "dp", "c"
+	     })
 	  {
 	    m_actor[name].reset (new model_path::actor (name));
 	    THREAD_ENTRY **slot = &m_entries[name];
@@ -455,7 +457,9 @@ namespace
       int session_of (std::size_t i) const
       {
 	const std::map<std::string, std::string> &from = m_path.steps[i - 1].state, &to = m_path.steps[i].state;
-	for (const char *var : { "st", "tpc", "wph", "changed", "bq", "hq" })
+	for (const char *var :
+	     { "st", "tpc", "wph", "changed", "bq", "hq"
+	     })
 	  {
 	    for (int s = 1; s <= m_ns; s++)
 	      {

@@ -103,7 +103,7 @@ namespace fold_test
 
     // The lines of `text` that `other` lacks, each as "<prefix> <line>" (lines compared as a multiset).
     inline std::vector<std::string> lines_missing_in (const std::string &text, const std::string &other,
-						      const std::string &prefix)
+	const std::string &prefix)
     {
       std::map<std::string, int> counts;
       for (const auto &line : lines (other))

@@ -421,7 +421,8 @@ namespace
 	    al += (p > 1 ? ":" : "") + alive[p];
 	  }
 	// no_lease: the model keeps no lock (the mutant excludes the sessions of one server only)
-	return (m_mutant.find ("no_lease") != std::string::npos || expect (want, "lock", l, why)) && expect (want, "logopen", o, why)
+	return (m_mutant.find ("no_lease") != std::string::npos || expect (want, "lock", l, why))
+	       && expect (want, "logopen", o, why)
 	       && expect (want, "alive", al, why);
       }
 

@@ -448,7 +448,7 @@ namespace
 		    reply (fd, cubconn::adoption::msg_op::HANDOFF_REJECT, &taken, sizeof (taken));
 		    break;
 		  }
-		m_sessions[(int) hb->token] = { hb->client_port, m_sid };
+		m_sessions[ (int) hb->token] = { hb->client_port, m_sid };
 		cubconn::adoption::resync_token_body ack;
 		memset (&ack, 0, sizeof (ack));
 		ack.token = hb->token;
@@ -819,7 +819,7 @@ namespace
 		why = " no session of another broker in the step";
 		return false;
 	      }
-	    stub &server = *m_stub[(k - 1) / m_nt + 1];
+	    stub &server = *m_stub[ (k - 1) / m_nt + 1];
 	    const int t = (k - 1) % m_nt + 1;
 	    if (a == "OStart" && server.taken (t))
 	      {
@@ -1128,7 +1128,7 @@ TEST (TokenTablePath, Follow)
   ASSERT_EQ (msgcat_init (), NO_ERROR);
   ASSERT_TRUE (start_broker ());
   model_path::scheduler::instance ().install ({ "brd.disp.start", "brd.disp.channel", "brd.disp.admitted",
-						"brd.disp.taken", "tok.", "brd.cancel.looked" });
+      "brd.disp.taken", "tok.", "brd.cancel.looked" });
 
   std::string why;
   std::size_t followed;

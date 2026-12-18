@@ -61,7 +61,7 @@ TEST (FoldQueryReplace, BindMapOfSessionsAtOnce)
 
   for (int s = 0; s < SESSIONS; s++)
     {
-      threads.emplace_back ([&, s] ()
+      threads.emplace_back ([ &, s] ()
       {
 	driver d;
 	if (d.connect (R ().db, R ().broker_port).code != 0)
@@ -85,7 +85,7 @@ TEST (FoldQueryReplace, BindMapOfSessionsAtOnce)
 	      {
 		swapped++;	// the rule ran with this session's binds
 	      }
-	    else if (!(row[0] == a + "x" && row[1] == b + "y"))
+	    else if (! (row[0] == a + "x" && row[1] == b + "y"))
 	      {
 		wrong++;
 		std::lock_guard<std::mutex> lock (sample_mutex);

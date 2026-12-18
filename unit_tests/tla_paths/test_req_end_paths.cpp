@@ -61,7 +61,7 @@
 
 // network_interface_cl.c, under CUBRID_UNIT_TEST_ENABLED
 extern THREAD_ENTRY *bridge_enter_server (void);
-extern void bridge_exit_server (THREAD_ENTRY * thread_p);
+extern void bridge_exit_server (THREAD_ENTRY *thread_p);
 
 namespace
 {
@@ -136,7 +136,10 @@ namespace
 	    logtb_release_tran_index (g_boot_thread, m_tran);
 	    g_boot_thread->tran_index = boot_tran;
 	  }
-	for (THREAD_ENTRY *e : { m_s_entry, m_p_entry })
+	for (THREAD_ENTRY *e :
+	     {
+		     m_s_entry, m_p_entry
+	     })
 	  {
 	    if (e != nullptr)
 	      {

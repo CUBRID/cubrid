@@ -125,7 +125,8 @@ namespace
   std::unique_ptr<model_path::actor> server_actor (const std::string &name)
   {
     std::unique_ptr<model_path::actor> a (new model_path::actor (name));
-    a->post ([] {
+    a->post ([]
+    {
       THREAD_ENTRY *e = cubthread::get_manager ()->claim_entry ();
       e->register_id ();
       e->type = TT_SERVER;
@@ -206,7 +207,8 @@ namespace
 			  << std::endl;
 	      }
 	    // a reject whose event's outcome was changed ends at that event: its state is the outcome the code must not reach
-	    const bool flipped = !states && i + 1 == m_path.steps.size () && m_path.expect.find (" changed to ") != std::string::npos;
+	    const bool flipped = !states && i + 1 == m_path.steps.size ()
+				 && m_path.expect.find (" changed to ") != std::string::npos;
 	    if (!take (i, why) || ((states || flipped) && !compare (m_path.steps[i].state, why)))
 	      {
 		return i;
@@ -349,11 +351,12 @@ namespace
 	    const std::string name = label (peer);
 	    int *vdes = &m_vdes[peer];
 	    // logwr_initialize: a copy log that is there is mounted, one that is not is formatted
-	    m_actors[peer]->post ([name, vdes] {
+	    m_actors[peer]->post ([name, vdes]
+	    {
 	      *vdes = fileio_is_volume_exist (name.c_str ())
-		      ? fileio_mount (NULL, database (), name.c_str (), LOG_DBLOG_ACTIVE_VOLID, true, false)
-		      : fileio_format (NULL, database (), name.c_str (), LOG_DBLOG_ACTIVE_VOLID, 2, false, true, false,
-				       LOG_PAGESIZE, 0, false);
+	      ? fileio_mount (NULL, database (), name.c_str (), LOG_DBLOG_ACTIVE_VOLID, true, false)
+	      : fileio_format (NULL, database (), name.c_str (), LOG_DBLOG_ACTIVE_VOLID, 2, false, true, false,
+			       LOG_PAGESIZE, 0, false);
 	    });
 	    if (m_vdes[peer] == NULL_VOLDES)
 	      {
@@ -444,7 +447,8 @@ namespace
 	  {
 	    int *vdes = &m_vdes[kv.first];
 	    char *db = m_db;
-	    kv.second->post ([vdes, db] {
+	    kv.second->post ([vdes, db]
+	    {
 	      if (*vdes != NULL_VOLDES)
 		{
 		  (void) fileio_unlock_la_dbname (vdes, db, false);
@@ -536,7 +540,8 @@ namespace
 	    int *vdes = &m_vdes[peer];
 	    char *db = m_db;
 	    const std::string path = log_path (peer);
-	    m_site[peer] = applier (peer).post ([vdes, db, path] {
+	    m_site[peer] = applier (peer).post ([vdes, db, path]
+	    {
 	      (void) fileio_lock_la_dbname (vdes, db, (char *) path.c_str ());
 	    });
 	    return at (peer, ENTERED, "have entered the record's section", why);
@@ -645,7 +650,7 @@ namespace
 	std::ifstream in (m_record);
 	int pid;
 	std::string db, path;
-	if (!(in >> pid >> db >> path))
+	if (! (in >> pid >> db >> path))
 	  {
 	    return "none";
 	  }
@@ -661,7 +666,8 @@ namespace
 	for (const auto &kv : m_site)
 	  {
 	    const std::string &site = kv.second, &peer = kv.first;
-	    std::string pc = m_ending.count (peer) ? "hold" : site == ENTERED ? "check" : site == CHECKED ? "write" : site == UNLOCK_ENTERED ? "clear"
+	    std::string pc = m_ending.count (peer) ? "hold" : site == ENTERED ? "check" : site == CHECKED ? "write" : site ==
+			     UNLOCK_ENTERED ? "clear"
 			     : site == CLEARED ? "release" : m_vdes[peer] != NULL_VOLDES || m_ending.count (peer) ? "hold"
 			     : m_on.count (peer) ? "idle" : "off";
 	    code["pc." + peer] = pc;
@@ -765,7 +771,8 @@ namespace
 			+ database () + "@" + host_address ();
 	    m_group_of[m_args[g]] = g;
 	  }
-	model_path::scheduler::instance ().set_choice ([this] (const std::string &choice, const void *, bool computed) {
+	model_path::scheduler::instance ().set_choice ([this] (const std::string &choice, const void *, bool computed)
+	{
 	  return retry_choice (choice, computed);
 	});
       }
@@ -1150,7 +1157,8 @@ namespace
 	    why = " the applier of " + p + " is not where its session runs";
 	    return false;
 	  }
-	m_site[p] = model_path::scheduler::instance ().inject (a, [state] {
+	m_site[p] = model_path::scheduler::instance ().inject (a, [state]
+	{
 	  (void) css_notify_ha_log_applier_state (thread_get_thread_entry_info (), (HA_LOG_APPLIER_STATE) state);
 	});
 	return m_site[p] == at;
@@ -1182,7 +1190,8 @@ namespace
 		return false;
 	      }
 	    // the session's connection: its client id
-	    m_site[p] = model_path::scheduler::instance ().inject (actor (p), [id] {
+	    m_site[p] = model_path::scheduler::instance ().inject (actor (p), [id]
+	    {
 	      CSS_CONN_ENTRY *conn = new CSS_CONN_ENTRY ();
 	      conn->client_id = id;
 	      thread_get_thread_entry_info ()->conn_entry = conn;
@@ -1206,7 +1215,8 @@ namespace
 	      {
 		return false;
 	      }
-	    (void) model_path::scheduler::instance ().inject (actor (p), [] {
+	    (void) model_path::scheduler::instance ().inject (actor (p), []
+	    {
 	      THREAD_ENTRY *e = thread_get_thread_entry_info ();
 	      delete e->conn_entry;
 	      e->conn_entry = NULL;
@@ -1263,7 +1273,8 @@ namespace
 	  }
 	const HA_SERVER_STATE srv = css_ha_server_state ();
 	std::map<std::string, std::string> code = { { "num", std::to_string (num) }, { "slots", slots },
-	  { "srv", srv == HA_SERVER_STATE_ACTIVE ? "active" : srv == HA_SERVER_STATE_TO_BE_ACTIVE ? "to_be_active" : "standby" } };
+	  { "srv", srv == HA_SERVER_STATE_ACTIVE ? "active" : srv == HA_SERVER_STATE_TO_BE_ACTIVE ? "to_be_active" : "standby" }
+	};
 	for (const auto &kv : m_args)
 	  {
 	    code["app." + kv.first] = bridge_css_ha_group_stop_flag (kv.second.c_str ()) == -1 ? "off"
@@ -1314,7 +1325,8 @@ namespace
 	    s.bind (name);
 	  }
       }
-    if (!model_path::scheduler::current ().empty () && (strncmp (site, "hagroup.", 8) == 0 || strncmp (site, "laowner.", 8) == 0))
+    if (!model_path::scheduler::current ().empty () && (strncmp (site, "hagroup.", 8) == 0
+	|| strncmp (site, "laowner.", 8) == 0))
       {
 	s.park (site);
       }

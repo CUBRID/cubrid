@@ -120,12 +120,12 @@ struct bridge_brd_entry
   unsigned int token;
   char db_name[33];
   unsigned short client_port;
-  std::uint64_t channel_gen;
+    std::uint64_t channel_gen;
 };
 
-extern bool bridge_brd_table (std::vector<bridge_brd_entry> *entries, int *slots);
-extern bool bridge_brd_live (const char *db_name, std::uint64_t *generation);
+extern bool bridge_brd_table (std::vector < bridge_brd_entry > *entries, int *slots);
+extern bool bridge_brd_live (const char *db_name, std::uint64_t * generation);
 extern void bridge_brd_token_source (unsigned int (*source) (void));
 #endif
 
-#endif				/* _BROKER_DIRECT_H_ */
+#endif /* _BROKER_DIRECT_H_ */

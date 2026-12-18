@@ -70,8 +70,9 @@ TEST_F (FoldRequestPath, ResultPagesScrollAndHoldable)
 TEST_F (FoldRequestPath, BuffersBindsAndRoutineArgs)
 {
   const std::string out = run_group ("buffers");
-  EXPECT_NE (out.find ("OBS c6: 10:true 1000:true 65000:true 65536:true 70000:true 12:true 300000:true 2000:true 65530:true 1:true"),
-	     std::string::npos) << out;
+  EXPECT_NE (
+	  out.find ("OBS c6: 10:true 1000:true 65000:true 65536:true 70000:true 12:true 300000:true 2000:true 65530:true 1:true"),
+	  std::string::npos) << out;
   EXPECT_NE (out.find ("OBS c7: matched=60/60"), std::string::npos) << out;
   EXPECT_NE (out.find ("OBS c8: 1688415355 1136521852 3071641 -1916245636 | batch=40 var=-186448369 n=40 batch139"),
 	     std::string::npos) << out;
@@ -94,6 +95,6 @@ main (int argc, char **argv)
 {
   return fold_test::run_all (argc, argv,
 			     new server_environment ("fo683",
-						     std::string (root::SESSION_PARAMETERS) + "stored_procedure=yes\n",
-						     brokers));
+				 std::string (root::SESSION_PARAMETERS) + "stored_procedure=yes\n",
+				 brokers));
 }

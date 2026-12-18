@@ -91,7 +91,8 @@ extern void bridge_ux_stream_state (bool *deferred_auto_commit, bool *release_co
 extern bool bridge_session_stream_peek (struct session_state *state_p, bool *has_upload, int *client_id, bool *in_use,
 					bool *abort_pending, int *handles);
 extern int bridge_stream_download_lists (void);
-extern int bridge_ux_resume_client (int client_type, const char *db_name, const char *db_user, const char *program_name);
+extern int bridge_ux_resume_client (int client_type, const char *db_name, const char *db_user,
+				    const char *program_name);
 // network_interface_sr.cpp: how deep the thread is in the server half
 extern thread_local unsigned int db_on_server;
 
@@ -561,8 +562,10 @@ namespace
 	const std::map<std::string, std::string> &to = m_path.steps[i].state;
 	// the session a step is of: the one whose state it changed (the step's keys name its other arguments too)
 	int s = 0;
-	for (const char *name : { "st", "cid", "trid", "inTran", "srvUp", "clUp", "clDl", "casDefAC", "casRelAC", "casBeforeUp",
-				  "clDlBuf", "hTblClosed", "tiedRes" })
+	for (const char *name :
+	     { "st", "cid", "trid", "inTran", "srvUp", "clUp", "clDl", "casDefAC", "casRelAC", "casBeforeUp",
+	       "clDlBuf", "hTblClosed", "tiedRes"
+	     })
 	  {
 	    for (int k = 1; s == 0 && k <= m_ns; k++)
 	      {
@@ -619,7 +622,8 @@ namespace
 	    const bool ok_fits = ended == ok_auto_end && in_tran == !ok_auto_end;
 	    const bool ab_fits = ended == ab_auto_end && in_tran == (!ab_auto_end && !ab_restore);
 	    // what only an ABORT sets in the model tells it from an END with the same outcome
-	    const bool abort_only = to.at ("wRelDeferred") != from.at ("wRelDeferred") || to.at ("wGaveUpOut") != from.at ("wGaveUpOut")
+	    const bool abort_only = to.at ("wRelDeferred") != from.at ("wRelDeferred")
+				    || to.at ("wGaveUpOut") != from.at ("wGaveUpOut")
 				    || to.at ("badStranded") != from.at ("badStranded");
 	    const bool ok = ok_fits && !abort_only;
 	    (void) ab_fits;

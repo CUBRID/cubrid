@@ -187,14 +187,14 @@ namespace
 	run (m_r, [this]
 	{
 	  for (const char *sql : { "CREATE USER u1", "DROP TABLE IF EXISTS d", "CREATE TABLE IF NOT EXISTS t (a INT)",
-				   "CREATE TABLE IF NOT EXISTS o (a INT)", "CREATE TABLE d (a INT, b INT)",
-				   "CREATE INDEX i_d ON d (a)", "GRANT SELECT ON t TO u1", "GRANT SELECT ON o TO u1",
-				   "GRANT SELECT ON d TO u1"
-				 })
-	    {
-	      (void) run_sql (sql);
-	      er_clear ();
-	    }
+	    "CREATE TABLE IF NOT EXISTS o (a INT)", "CREATE TABLE d (a INT, b INT)",
+	    "CREATE INDEX i_d ON d (a)", "GRANT SELECT ON t TO u1", "GRANT SELECT ON o TO u1",
+	    "GRANT SELECT ON d TO u1"
+	  })
+	  {
+	    (void) run_sql (sql);
+	    er_clear ();
+	  }
 	  m_r.error = db_commit_transaction ();
 	  MOP t = db_find_class ("t");
 	  if (t != NULL)
@@ -784,10 +784,10 @@ namespace
 		unsigned int *bits = t != NULL && t->object != NULL ? Au_cache.get_cache_bits ((SM_CLASS *) t->object) : NULL;
 		th.auc = bits == NULL || *bits == AU_CACHE_INVALID ? "none" : (*bits & AU_SELECT) != 0 ? "grant" : "revoked";
 	      }))
-	      {
-		why = " " + th.name + " did not read its authorization cache";
-		return false;
-	      }
+	    {
+	      why = " " + th.name + " did not read its authorization cache";
+	      return false;
+	    }
 	    code["auc"] = th.auc;
 	    for (const auto &c : code)
 	      {

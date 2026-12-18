@@ -498,7 +498,7 @@ struct heap_classrepr_entry
   THREAD_ENTRY *next_wait_thrd;
 
   /* real data */
-  alignas (64) OID class_oid;	/* Identifier of the class representation */
+    alignas (64) OID class_oid;	/* Identifier of the class representation */
   HEAP_CLASSREPR_ENTRY *hash_next;
   OR_CLASSREP **repr;		/* A particular representation of the class */
   int idx;			/* Cache index. Used to pass the index when a class representation is in the cache */

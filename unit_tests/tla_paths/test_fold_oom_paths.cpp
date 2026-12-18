@@ -78,7 +78,7 @@
 
 // network_interface_cl.c, under CUBRID_UNIT_TEST_ENABLED
 extern THREAD_ENTRY *bridge_enter_server (void);
-extern void bridge_exit_server (THREAD_ENTRY * thread_p);
+extern void bridge_exit_server (THREAD_ENTRY *thread_p);
 // network_interface_sr.cpp: how deep the thread is in the server half
 extern thread_local unsigned int db_on_server;
 
@@ -357,7 +357,8 @@ namespace
 	    return at (m_path.steps[i].state, "ap", t) == "malloc" ? "Lock"
 		   : at (m_path.steps[i - 1].state, "ap", t) == "none" ? "FastAlloc" : "MallocOk";
 	  }
-	return from == "start" ? "AbortAlloc" : from == "cb" ? "AbortCallback" : to == "cb" ? "AbortMallocFail" : "AbortMallocOk";
+	return from == "start" ? "AbortAlloc" : from == "cb" ? "AbortCallback" : to == "cb" ? "AbortMallocFail" :
+	       "AbortMallocOk";
       }
 
       bool take (std::size_t i, std::string &why)
@@ -525,7 +526,8 @@ namespace
 	std::vector<std::string> model_aborted = model_path::split (model.at ("aborted"), ',');
 	if (aborted != std::set<std::string> (model_aborted.begin (), model_aborted.end ()))
 	  {
-	    why = " " + std::to_string (aborted.size ()) + " transactions were rolled back in the code, aborted=" + model.at ("aborted")
+	    why = " " + std::to_string (aborted.size ()) + " transactions were rolled back in the code, aborted=" +
+		  model.at ("aborted")
 		  + " in the model";
 	    return false;
 	  }
@@ -538,7 +540,8 @@ namespace
 	  }
 	if (rec_abort != (model.at ("recAbort") == "TRUE"))
 	  {
-	    why = std::string (" a second abort ") + (rec_abort ? "started" : "did not start") + " inside the first in the code, recAbort="
+	    why = std::string (" a second abort ") + (rec_abort ? "started" : "did not start") +
+		  " inside the first in the code, recAbort="
 		  + model.at ("recAbort") + " in the model";
 	    return false;
 	  }

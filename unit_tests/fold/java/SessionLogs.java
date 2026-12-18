@@ -12,11 +12,22 @@ import java.util.*;
  *   prep:N   prepares N statements and keeps them open, prints how many the broker's cap allowed
  * A failed command prints "ERR <code> <message>" and the run goes on. */
 public class SessionLogs {
-    static void say(String s) { System.out.println("B2: " + s); System.out.flush(); }
+    static void say(String s) {
+        System.out.println("B2: " + s);
+        System.out.flush();
+    }
 
     public static void main(String[] a) throws Exception {
         Class.forName("cubrid.jdbc.driver.CUBRIDDriver");
-        String url = "jdbc:cubrid:" + a[0] + ":" + a[1] + ":" + a[2] + ":::?connectTimeout=90" + (a[4].equals("ssl") ? "&useSSL=true" : "");
+        String url =
+                "jdbc:cubrid:"
+                        + a[0]
+                        + ":"
+                        + a[1]
+                        + ":"
+                        + a[2]
+                        + ":::?connectTimeout=90"
+                        + (a[4].equals("ssl") ? "&useSSL=true" : "");
         Connection c;
         try {
             c = DriverManager.getConnection(url, a[3], "");
@@ -35,32 +46,51 @@ public class SessionLogs {
                 if (op.equals("s")) {
                     Thread.sleep((long) (Double.parseDouble(arg) * 1000));
                 } else if (op.equals("u")) {
-                    try (Statement st = c.createStatement()) { say("u " + st.executeUpdate(arg)); }
+                    try (Statement st = c.createStatement()) {
+                        say("u " + st.executeUpdate(arg));
+                    }
                 } else if (op.equals("q") || op.equals("rows")) {
-                    try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(arg)) {
+                    try (Statement st = c.createStatement();
+                            ResultSet rs = st.executeQuery(arg)) {
                         int n = rs.getMetaData().getColumnCount();
                         while (rs.next()) {
                             StringBuilder sb = new StringBuilder();
-                            for (int k = 1; k <= (op.equals("q") ? 1 : n); k++) { if (k > 1) sb.append('|'); sb.append(rs.getString(k)); }
+                            for (int k = 1; k <= (op.equals("q") ? 1 : n); k++) {
+                                if (k > 1) sb.append('|');
+                                sb.append(rs.getString(k));
+                            }
                             say(op + " " + sb);
                         }
                     }
                 } else if (op.equals("gk")) {
                     try (Statement st = c.createStatement()) {
                         st.executeUpdate(arg, Statement.RETURN_GENERATED_KEYS);
-                        try (ResultSet rs = st.getGeneratedKeys()) { while (rs.next()) say("gk " + rs.getString(1)); }
+                        try (ResultSet rs = st.getGeneratedKeys()) {
+                            while (rs.next()) say("gk " + rs.getString(1));
+                        }
                     }
                 } else if (op.equals("batch")) {
                     String[] p = arg.split("\\|");
                     try (PreparedStatement ps = c.prepareStatement(p[0])) {
-                        for (int k = 1; k < p.length; k++) { ps.setInt(1, Integer.parseInt(p[k])); ps.addBatch(); }
+                        for (int k = 1; k < p.length; k++) {
+                            ps.setInt(1, Integer.parseInt(p[k]));
+                            ps.addBatch();
+                        }
                         say("batch " + ps.executeBatch().length);
                     }
                 } else if (op.equals("prep")) {
                     int ok = 0;
                     for (int k = 0; k < Integer.parseInt(arg); k++) {
-                        try { PreparedStatement ps = c.prepareStatement("SELECT " + k + " + ?"); ps.setInt(1, 1); ps.executeQuery(); kept.add(ps); ok++; }
-                        catch (SQLException e) { say("prep stop " + e.getErrorCode()); break; }
+                        try {
+                            PreparedStatement ps = c.prepareStatement("SELECT " + k + " + ?");
+                            ps.setInt(1, 1);
+                            ps.executeQuery();
+                            kept.add(ps);
+                            ok++;
+                        } catch (SQLException e) {
+                            say("prep stop " + e.getErrorCode());
+                            break;
+                        }
                     }
                     say("prep " + ok);
                 }
@@ -68,7 +98,12 @@ public class SessionLogs {
                 say("ERR " + e.getErrorCode() + " " + e.getMessage().trim().replace('\n', ' '));
             }
         }
-        for (Statement s : kept) { try { s.close(); } catch (SQLException e) { } }
+        for (Statement s : kept) {
+            try {
+                s.close();
+            } catch (SQLException e) {
+            }
+        }
         c.close();
         say("done");
     }

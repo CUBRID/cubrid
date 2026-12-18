@@ -225,7 +225,9 @@ namespace
 	: m_path (p)
 	, m_ssl (p.constant ("Ssl") == "TRUE")
       {
-	for (const char *name : { "rcv", "dp" })
+	for (const char *name :
+	     { "rcv", "dp"
+	     })
 	  {
 	    m_actor[name].reset (new model_path::actor (name));
 	    THREAD_ENTRY **slot = &m_entries[name];

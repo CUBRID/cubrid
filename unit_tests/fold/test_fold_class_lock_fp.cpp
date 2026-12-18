@@ -112,7 +112,10 @@ TEST_F (FoldClassLockFp, LockdbAndDdlWait)
   ASSERT_TRUE (b.rollback ());
 
   // DDL waits for reader A; lockdb shows the waiter; new reader C queues behind DDL.
-  auto f_ddl = std::async (std::launch::async, [&b] () { return b.sql ("alter table fp_t1 add column c2 int"); });
+  auto f_ddl = std::async (std::launch::async, [&b] ()
+  {
+    return b.sql ("alter table fp_t1 add column c2 int");
+  });
   bool waiter_seen = false;
   for (int i = 0; i < 40; i++)
     {
@@ -126,7 +129,10 @@ TEST_F (FoldClassLockFp, LockdbAndDdlWait)
   EXPECT_TRUE (waiter_seen) << lockdb_class_block ("fp_t1");
   EXPECT_EQ (f_ddl.wait_for (std::chrono::milliseconds (100)), std::future_status::timeout);
 
-  auto f_reader = std::async (std::launch::async, [&c] () { return c.sql ("select count(c2) from fp_t1"); });
+  auto f_reader = std::async (std::launch::async, [&c] ()
+  {
+    return c.sql ("select count(c2) from fp_t1");
+  });
   EXPECT_EQ (f_reader.wait_for (std::chrono::milliseconds (500)), std::future_status::timeout);
 
   ASSERT_TRUE (a.commit ());
@@ -168,9 +174,15 @@ TEST_F (FoldClassLockFp, TimeoutAndDeadlock)
   // Deadlock through two classes: A holds IX on fp_t1, B holds IX on fp_t2, each asks for SCH_M on the other.
   ASSERT_TRUE (a.sql ("insert into fp_t1 (id, v) values (1001, 1)"));
   ASSERT_TRUE (b.sql ("insert into fp_t2 (id, v) values (1001, 1)"));
-  auto fa = std::async (std::launch::async, [&a] () { return a.sql ("alter table fp_t2 add column c3 int"); });
+  auto fa = std::async (std::launch::async, [&a] ()
+  {
+    return a.sql ("alter table fp_t2 add column c3 int");
+  });
   usleep (300 * 1000);
-  auto fb = std::async (std::launch::async, [&b] () { return b.sql ("alter table fp_t1 add column c3 int"); });
+  auto fb = std::async (std::launch::async, [&b] ()
+  {
+    return b.sql ("alter table fp_t1 add column c3 int");
+  });
   const auto ra = fa.get ();
   const auto rb = fb.get ();
   const int errs = (!ra ? 1 : 0) + (!rb ? 1 : 0);
@@ -195,7 +207,10 @@ TEST_F (FoldClassLockFp, EscalationAndForeignKey)
   EXPECT_NE (dump.find ("IX_LOCK"), std::string::npos) << dump;
   EXPECT_EQ (c.sql ("select count(*) from fp_t3").value (), "200");
 
-  auto fw = std::async (std::launch::async, [&b] () { return b.sql ("update fp_t3 set v = v + 1 where id = 199"); });
+  auto fw = std::async (std::launch::async, [&b] ()
+  {
+    return b.sql ("update fp_t3 set v = v + 1 where id = 199");
+  });
   const auto wres = fw.get ();
   EXPECT_TRUE (wres) << wres.text ();
   ASSERT_TRUE (a.rollback ());
@@ -203,12 +218,18 @@ TEST_F (FoldClassLockFp, EscalationAndForeignKey)
 
   // FK parent delete checks child class for writers.
   ASSERT_TRUE (a.sql ("insert into fp_c values (2, 2)"));
-  auto fd = std::async (std::launch::async, [&b] () { return b.sql ("delete from fp_p where id = 3"); });
+  auto fd = std::async (std::launch::async, [&b] ()
+  {
+    return b.sql ("delete from fp_p where id = 3");
+  });
   if (fd.wait_for (std::chrono::seconds (2)) == std::future_status::ready)
     {
       EXPECT_TRUE (fd.get ());
       ASSERT_TRUE (b.rollback ());
-      auto fd2 = std::async (std::launch::async, [&b] () { return b.sql ("delete from fp_p where id = 2"); });
+      auto fd2 = std::async (std::launch::async, [&b] ()
+      {
+	return b.sql ("delete from fp_p where id = 2");
+      });
       EXPECT_EQ (fd2.wait_for (std::chrono::seconds (2)), std::future_status::timeout);
       ASSERT_TRUE (a.commit ());
       const auto r2 = fd2.get ();
@@ -281,7 +302,9 @@ TEST_F (FoldClassLockFp, ConcurrentDmlAgainstRepeatedDdl)
   EXPECT_EQ (ddl.sql ("select count(*) from db_attribute where class_name = 'fp_t4'").value (), "2");
   ddl.disconnect ();
 
-  for (const char *t : {"fp_t1", "fp_t2", "fp_t3", "fp_t4", "fp_p", "fp_c"})
+  for (const char *t :
+       {"fp_t1", "fp_t2", "fp_t3", "fp_t4", "fp_p", "fp_c"
+       })
     {
       EXPECT_TRUE (lockdb_class_block (t).empty ()) << "leaked lock on " << t;
     }

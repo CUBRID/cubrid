@@ -597,8 +597,7 @@ wire_wait_first_frame (int fd)
     {
       return false;
     }
-  if (head[0] == cubconn::adoption::PROTO_MAGIC
-      && head[1] == (unsigned int) cubconn::adoption::msg_op::DIRECT_ACCEPT)
+  if (head[0] == cubconn::adoption::PROTO_MAGIC && head[1] == (unsigned int) cubconn::adoption::msg_op::DIRECT_ACCEPT)
     {
       (void) wire_read_exact (fd, head, sizeof (head));
     }
@@ -2420,7 +2419,7 @@ bridge_wire_roundtrip (const char *body, int size)
 
 /* the cancel plumbing: the request awaiting its reply (0: none), the semaphore's count, a cancel in flight */
 void
-bridge_wire_cancel_state (int *active_gen, int *sem_count, bool *inflight)
+bridge_wire_cancel_state (int *active_gen, int *sem_count, bool * inflight)
 {
   pthread_mutex_lock (&wire_Cancel_mutex);
   *active_gen = (int) wire_Active_gen;

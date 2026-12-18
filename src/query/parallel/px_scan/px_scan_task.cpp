@@ -48,7 +48,7 @@
 /* the unpack info a worker clones its XASL from: the outer query's, kept in its query entry (the main thread's
  * own pointer is a nested query's while a routine of the outer one runs a query) */
 static inline XASL_UNPACK_INFO *
-px_scan_unpack_source (const QMGR_QUERY_ENTRY * query_entry, THREAD_ENTRY * main_thread_p)
+px_scan_unpack_source (const QMGR_QUERY_ENTRY *query_entry, THREAD_ENTRY *main_thread_p)
 {
   (void) main_thread_p;
   return query_entry->xasl_unpack_info;
@@ -56,7 +56,7 @@ px_scan_unpack_source (const QMGR_QUERY_ENTRY * query_entry, THREAD_ENTRY * main
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
 XASL_UNPACK_INFO *
-bridge_px_scan_unpack_source (QMGR_QUERY_ENTRY * query_entry, THREAD_ENTRY * main_thread_p)
+bridge_px_scan_unpack_source (QMGR_QUERY_ENTRY *query_entry, THREAD_ENTRY *main_thread_p)
 {
   return px_scan_unpack_source (query_entry, main_thread_p);
 }

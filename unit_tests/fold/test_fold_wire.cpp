@@ -52,7 +52,7 @@ namespace
     std::string sql;
     std::string expect;		// the first value, as printed; "" when the outcome alone is judged
     options tracer;		// SESSIONS, END, BIND, and per session (or <name>_S<n>): USER, ISOLATION, PRE, SQL,
-				// START_DELAY, REEXEC_DELAY
+    // START_DELAY, REEXEC_DELAY
     std::string outcome;	// a pattern the tracer's lines must match; "" = "M0_TRACER: SUCCESS"
     std::string also;		// a pattern the lines, joined by a blank, must match too
     int count = 0;		// how many sessions must print the expected value
@@ -152,7 +152,7 @@ namespace
     c.push_back (make ("a5_conf_client_parameter", "SELECT y FROM a5u WHERE id = 1", "5",
     {{"PRE", "UPDATE a5u SET x = 5, y = x WHERE id = 1"}}));
     c.push_back (make ("a5_session_client_parameter", "SELECT is_reuse_oid_class FROM db_class WHERE class_name = 'a5s'",
-		       "'NO'", {{"PRE", "SET SYSTEM PARAMETERS 'create_table_reuseoid=no'; CREATE TABLE a5s (x INT)"}}));
+    "'NO'", {{"PRE", "SET SYSTEM PARAMETERS 'create_table_reuseoid=no'; CREATE TABLE a5s (x INT)"}}));
     w = make ("a5_compile_parameter_per_session", "SELECT \"id\" FROM a3d WHERE id = 1", "",
     {{"SESSIONS", "2"}, {"PRE_S1", "SET SYSTEM PARAMETERS 'ansi_quotes=no'"}, {"PRE_S2", "SELECT SLEEP (1)"}});
     w.values = "'id' 1";
@@ -162,8 +162,10 @@ namespace
     w.values = "3 4";
     c.push_back (w);
     w = make ("a5_plan_cache_key_per_session", "SELECT TO_CHAR(DATETIMETZ '2026-11-07 10:00:00', 'TZH:TZM')", "",
-    {{"SESSIONS", "2"}, {"PRE_S1", "SET SYSTEM PARAMETERS 'timezone=+09:00'"},
-      {"PRE_S2", "SET SYSTEM PARAMETERS 'timezone=-05:00'; SELECT SLEEP (2)"}});
+    {
+      {"SESSIONS", "2"}, {"PRE_S1", "SET SYSTEM PARAMETERS 'timezone=+09:00'"},
+      {"PRE_S2", "SET SYSTEM PARAMETERS 'timezone=-05:00'; SELECT SLEEP (2)"}
+    });
     w.values = "'+09:00' '-05:00'";
     c.push_back (w);
     w = make ("a5_server_parameter_needs_dba", "SELECT COUNT(*) FROM a3d", "",
@@ -180,20 +182,26 @@ namespace
     c.push_back (w);
     // A6: a REVOKE another session commits and the kept statement of the grantee
     w = make ("a6_revoke_invalidates_kept_plan", "SELECT COUNT(*) FROM dba.a6t", "2",
-    {{"SESSIONS", "2"}, {"USER_S1", "A6U"}, {"REEXEC_DELAY_S1", "4"}, {"START_DELAY_S2", "2"},
-      {"PRE_S2", "REVOKE SELECT ON a6t FROM a6u"}, {"SQL_S2", "SELECT 2"}});
+    {
+      {"SESSIONS", "2"}, {"USER_S1", "A6U"}, {"REEXEC_DELAY_S1", "4"}, {"START_DELAY_S2", "2"},
+      {"PRE_S2", "REVOKE SELECT ON a6t FROM a6u"}, {"SQL_S2", "SELECT 2"}
+    });
     w.also = "S1 kept re-execute err=-(452|494).*S1 recompile failed err=-494";
     c.push_back (w);
     w = make ("a6_compile_waiting_for_revoke", "SELECT COUNT(*) FROM dba.a6o, dba.a6r", "",
-    {{"SESSIONS", "2"}, {"USER_S1", "A6U"}, {"START_DELAY_S1", "2"}, {"REEXEC_DELAY_S1", "4"},
-      {"PRE_S2", "REVOKE SELECT ON a6r FROM a6u; SELECT SLEEP (4)"}, {"SQL_S2", "SELECT 3"}});
+    {
+      {"SESSIONS", "2"}, {"USER_S1", "A6U"}, {"START_DELAY_S1", "2"}, {"REEXEC_DELAY_S1", "4"},
+      {"PRE_S2", "REVOKE SELECT ON a6r FROM a6u; SELECT SLEEP (4)"}, {"SQL_S2", "SELECT 3"}
+    });
     w.outcome = "M0_TRACER: (SUCCESS|S1 FAIL db_compile_statement err=-494 )";
     w.also = "S1 (FAIL db_compile_statement err=-494 |kept re-execute err=-452.*S1 recompile failed err=-494)";
     c.push_back (w);
     w = make ("a6_repeatable_read_snapshot_before_revoke", "SELECT COUNT(*) FROM dba.a6q", "",
-    {{"SESSIONS", "2"}, {"USER_S1", "A6U"}, {"ISOLATION_S1", "RR"},
+    {
+      {"SESSIONS", "2"}, {"USER_S1", "A6U"}, {"ISOLATION_S1", "RR"},
       {"PRE_S1", "SELECT COUNT(*) FROM dba.a6o; SELECT SLEEP (4)"}, {"REEXEC_DELAY_S1", "2"}, {"START_DELAY_S2", "1"},
-      {"PRE_S2", "REVOKE SELECT ON a6q FROM a6u"}, {"SQL_S2", "SELECT 1"}});
+      {"PRE_S2", "REVOKE SELECT ON a6q FROM a6u"}, {"SQL_S2", "SELECT 1"}
+    });
     w.outcome = "M0_TRACER: (SUCCESS|S1 FAIL db_compile_statement err=-494 )";
     w.also = "S1 (FAIL db_compile_statement err=-494 |kept re-execute err=-452.*S1 recompile failed err=-494)";
     c.push_back (w);
@@ -227,7 +235,8 @@ namespace
     w.outcome = "S1 FAIL db_compile_statement err=-[0-9]+ msg=\\[.*nested too deeply";
     c.push_back (w);
     c.push_back (make ("a8_expression_inside_nesting_limit", "SELECT " + nested ("1+", 16383, "1"), "16384"));
-    c.push_back (make ("a8_long_and_chain", "SELECT COUNT(*) FROM a7t WHERE " + nested ("id > 0 AND ", 4999, "id > 0"), "3"));
+    c.push_back (make ("a8_long_and_chain", "SELECT COUNT(*) FROM a7t WHERE " + nested ("id > 0 AND ", 4999, "id > 0"),
+		       "3"));
     return c;
   }
 
@@ -248,13 +257,13 @@ namespace
 	std::vector<std::thread> threads;
 	for (int sid = 1; sid <= sessions; sid++)
 	  {
-	    threads.emplace_back ([this, sid, &ok] { ok[(size_t) sid - 1] = session (sid); });
+	    threads.emplace_back ([this, sid, &ok] { ok[ (size_t) sid - 1] = session (sid); });
 	  }
 	bool all = true;
 	for (int i = 0; i < sessions; i++)
 	  {
-	    threads[(size_t) i].join ();
-	    all = all && ok[(size_t) i];
+	    threads[ (size_t) i].join ();
+	    all = all && ok[ (size_t) i];
 	  }
 	log (all ? "M0_TRACER: SUCCESS" : "M0_TRACER: FAIL");
 	return all ? 0 : 1;
@@ -660,5 +669,5 @@ main (int argc, char **argv)
     {"CUBRID_UNIT_TEST_SESSION_CONTROL_PERIOD", "1"}
   };
   return fold_test::run_all (argc, argv, new server_environment ("fwire", std::string (root::SESSION_PARAMETERS)
-							       + "stored_procedure=yes\n", brokers));
+			     + "stored_procedure=yes\n", brokers));
 }

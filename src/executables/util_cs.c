@@ -5315,7 +5315,8 @@ dump_global_tran (const GLOBAL_TRAN_INFO * info)
 
   if (info->num_branches == 0 && info->num_coords == 0 && info->num_pending == 0)
     {
-      fprintf (util_Sv_out, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_NONE));
+      fprintf (util_Sv_out, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_NONE));
       return;
     }
 
@@ -5762,11 +5763,15 @@ util_ha_conf_begin (struct util_ha_conf *conf, const char *database_name, bool r
 {
   if (receiver)
     {
-      conf->all = { util_Ha_receiver_prm_ids, DIM (util_Ha_receiver_prm_ids), conf->values, false };
+      conf->all =
+      {
+      util_Ha_receiver_prm_ids, DIM (util_Ha_receiver_prm_ids), conf->values, false};
     }
   else
     {
-      conf->all = { util_Ha_applier_prm_ids, DIM (util_Ha_applier_prm_ids), conf->values, true };
+      conf->all =
+      {
+      util_Ha_applier_prm_ids, DIM (util_Ha_applier_prm_ids), conf->values, true};
     }
   if (sysprm_read_client_values (database_name, &conf->all) != NO_ERROR)
     {

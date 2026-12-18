@@ -354,5 +354,6 @@ TEST_F (FoldThinCsql, ServerStopsWithRunningLocalSession)
 int
 main (int argc, char **argv)
 {
-  return fold_test::run_all (argc, argv, new fold_test::server_environment ("fthin", fold_test::root::SESSION_PARAMETERS, brokers));
+  return fold_test::run_all (argc, argv, new fold_test::server_environment ("fthin", fold_test::root::SESSION_PARAMETERS,
+			     brokers));
 }

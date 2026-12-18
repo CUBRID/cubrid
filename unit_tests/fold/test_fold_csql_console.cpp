@@ -78,7 +78,7 @@ class FoldCsqlConsole : public ::testing::Test
 TEST_F (FoldCsqlConsole, UpdateStatisticsTrace)
 {
   const std::string statements = "SET TRACE ON;\nUPDATE STATISTICS ON cc1 WITH FULLSCAN;\n"
-				  "UPDATE STATISTICS ON cc1;\nSET TRACE OFF;\n";
+				 "UPDATE STATISTICS ON cc1;\nSET TRACE OFF;\n";
   csql ("trace1", statements, false);
   csql ("trace2", statements, true);
 }

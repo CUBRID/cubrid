@@ -43,7 +43,7 @@ namespace
     // ACCESS_CONTROL of the [broker] section: the lines before the first broker's
     return "ACCESS_CONTROL=ON\nACCESS_CONTROL_FILE=" + (r.dir / "conf" / "b2_acl.txt").string () + "\n"
 	   + r.broker_section ("FSLOG", LOGS, "MIN_NUM_APPL_SERVER=4\nMAX_NUM_APPL_SERVER=4\nSQL_LOG=ON\nSLOW_LOG=ON\n"
-			     "LONG_QUERY_TIME=1\nACCESS_LOG=ON\nMAX_PREPARED_STMT_COUNT=10\nKEEP_CONNECTION=AUTO\n")
+			       "LONG_QUERY_TIME=1\nACCESS_LOG=ON\nMAX_PREPARED_STMT_COUNT=10\nKEEP_CONNECTION=AUTO\n")
 	   + r.broker_section ("FSTLS", TLS, "MIN_NUM_APPL_SERVER=2\nMAX_NUM_APPL_SERVER=2\nSQL_LOG=ON\nSSL=ON\n"
 			       "DIRECT_HANDOFF_SSL_DB=" + r.db + "\n");
   }
@@ -146,7 +146,8 @@ class FoldSessionLogs : public ::testing::Test
   protected:
     static void SetUpTestSuite ()
     {
-      ASSERT_EQ (R ().csql ({"-c", "CREATE TABLE b2t (id INT AUTO_INCREMENT PRIMARY KEY, v INT); INSERT INTO b2t (v) VALUES (1), (2)"}, "").status, 0);
+      ASSERT_EQ (R ().csql ({"-c", "CREATE TABLE b2t (id INT AUTO_INCREMENT PRIMARY KEY, v INT); INSERT INTO b2t (v) VALUES (1), (2)"},
+			    "").status, 0);
     }
 };
 
@@ -172,7 +173,8 @@ TEST_F (FoldSessionLogs, SqlLogSlowLogAndAccessLogOfConnection)
   const std::string slow = sql_log (1, "fslog", "slow");
   EXPECT_NE (slow.find ("4102"), std::string::npos) << slow;
   EXPECT_EQ (slow.find ("4101"), std::string::npos) << slow;
-  EXPECT_TRUE (has (read_file (log_dir () / "fslog.access"), "(^|\n)[0-9]+ 127\\.0\\.0\\.1 .* " + R ().db + " dba NEW [0-9]+"))
+  EXPECT_TRUE (has (read_file (log_dir () / "fslog.access"),
+		    "(^|\n)[0-9]+ 127\\.0\\.0\\.1 .* " + R ().db + " dba NEW [0-9]+"))
       << read_file (log_dir () / "fslog.access");
 }
 
@@ -215,7 +217,8 @@ TEST_F (FoldSessionLogs, ClientAddressOutsideAccessFileIsRejected)
   ASSERT_FALSE (address.empty ());
   const auto connect_from_lan = [&address] (const std::string &statement)
   {
-    std::string url = "cci:cubrid:" + address + ":" + std::to_string (port (LOGS)) + ":" + R ().db + ":::?login_timeout=20000";
+    std::string url = "cci:cubrid:" + address + ":" + std::to_string (port (LOGS)) + ":" + R ().db +
+		      ":::?login_timeout=20000";
     std::string user = "dba", password;
     T_CCI_ERROR error = {};
     const int handle = cci_connect_with_url_ex (url.data (), user.data (), password.data (), &error);
@@ -398,11 +401,12 @@ int
 main (int argc, char **argv)
 {
   auto *environment = new server_environment ("fslog", std::string (root::SESSION_PARAMETERS) + "ddl_audit_log=yes\n",
-					      brokers);
+      brokers);
   environment->before_start = [] (root &r)
   {
-    std::ofstream (r.dir / "conf" / "b2_acl.txt") << "[%FSLOG]\n" << r.db << ":dba:" << (r.dir / "conf" / "b2_ip.txt").string ()
-						  << "\n";
+    std::ofstream (r.dir / "conf" / "b2_acl.txt") << "[%FSLOG]\n" << r.db << ":dba:" <<
+	(r.dir / "conf" / "b2_ip.txt").string ()
+	<< "\n";
     std::ofstream (r.dir / "conf" / "b2_ip.txt") << "10.9.9.9\n";
     // the SSL broker wants a private key only its owner reads
     const auto made = r.run ({"openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=fslog",

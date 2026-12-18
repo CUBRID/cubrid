@@ -247,7 +247,9 @@ namespace
       explicit fold_owner_driver (const model_path::path &p)
       {
 	int k = 0;
-	for (const char *set : { "SockA", "SockB", "Sess" })
+	for (const char *set :
+	     { "SockA", "SockB", "Sess"
+	     })
 	  {
 	    for (const std::string &n : names (p.constant (set)))
 	      {
@@ -279,7 +281,10 @@ namespace
 		c.entry->m_status = cubthread::entry::status::TS_DEAD;
 	      }
 	  }
-	for (int fd : { FD_A, FD_B })
+	for (int fd :
+	     {
+		     FD_A, FD_B
+	     })
 	  {
 	    (void) close (fd);
 	  }
@@ -472,16 +477,16 @@ namespace
 	if (!run (*c.actor, c.site, [&c]
 	{
 	  c.entry_conn = css_make_conn (INVALID_SOCKET);
-	  if (c.entry_conn != NULL)
+	    if (c.entry_conn != NULL)
 	      {
 		css_insert_into_active_conn_list (c.entry_conn);
 		c.entry->conn_entry = c.entry_conn;
 		bridge_util_sv_flashback_keep ("t1");
 	      }
 	  }, model_path::scheduler::IDLE, why))
-	  {
-	    return false;
-	  }
+	{
+	  return false;
+	}
 	if (c.entry_conn == NULL)
 	  {
 	    why = " no connection entry for " + c.name;
@@ -650,14 +655,14 @@ namespace
 	    {
 	      // a request's arguments (CAS_CSQL_UTILITY_INT_ARGS, _STR_ARGS): TDE_REQ_GENERATE, no index, no printed key
 	      int iv[16] = { 0 };
-	      const char *sv[16] = { "", "", "" };
-	      FILE *null = fopen ("/dev/null", "w");
-	      t.status = util_server_request (UTIL_OPTION_TDE, iv, sv, null, null, null, null);
-	      fclose (null);
-	    }, refused ? model_path::scheduler::IDLE : "tde.locked", why))
-	      {
-		return false;
-	      }
+		const char *sv[16] = { "", "", "" };
+		FILE *null = fopen ("/dev/null", "w");
+		t.status = util_server_request (UTIL_OPTION_TDE, iv, sv, null, null, null, null);
+		fclose (null);
+	      }, refused ? model_path::scheduler::IDLE : "tde.locked", why))
+	    {
+	      return false;
+	    }
 	    if (refused && t.status != EXIT_FAILURE)
 	      {
 		why = " the tde utility of " + t.name + " was not refused";
@@ -696,7 +701,8 @@ namespace
 	if (fd >= 0)
 	  {
 	    TDE_MK_FILE_ITEM item;
-	    for (int k = 0; pread (fd, &item, TDE_MK_FILE_ITEM_SIZE, TDE_MK_FILE_ITEM_OFFSET (k)) == (ssize_t) TDE_MK_FILE_ITEM_SIZE; k++)
+	    for (int k = 0;
+		 pread (fd, &item, TDE_MK_FILE_ITEM_SIZE, TDE_MK_FILE_ITEM_OFFSET (k)) == (ssize_t) TDE_MK_FILE_ITEM_SIZE; k++)
 	      {
 		if (item.created_time != -1 && k + m_offset > 0)
 		  {

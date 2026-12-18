@@ -49,7 +49,8 @@ namespace
   {
     const auto slots = [] (int n)
     {
-      return "MIN_NUM_APPL_SERVER=" + std::to_string (n) + "\nMAX_NUM_APPL_SERVER=" + std::to_string (n) + "\nSESSION_TIMEOUT=300\n";
+      return "MIN_NUM_APPL_SERVER=" + std::to_string (n) + "\nMAX_NUM_APPL_SERVER=" + std::to_string (
+		     n) + "\nSESSION_TIMEOUT=300\n";
     };
     return r.broker_section ("TWOMAIN", MAIN, slots (5) + "KEEP_CONNECTION=ON\n")
 	   + r.broker_section ("TWOAUTO", AUTO, slots (1) + "KEEP_CONNECTION=AUTO\n")
@@ -72,7 +73,8 @@ namespace
   std::string select_one (int broker, const std::string &db, int limit_seconds = 30)
   {
     driver d;
-    const auto connected = d.connect (db, port (broker), "dba", "", "login_timeout=" + std::to_string (limit_seconds * 1000));
+    const auto connected = d.connect (db, port (broker), "dba", "",
+				      "login_timeout=" + std::to_string (limit_seconds * 1000));
     if (!connected)
       {
 	return "CONNECT ERR " + std::to_string (connected.code) + " " + connected.message;
@@ -88,7 +90,10 @@ class FoldTwoDatabases : public ::testing::Test
     static void SetUpTestSuite ()
     {
       ASSERT_NO_FATAL_FAILURE (R ().add_database (B));
-      for (const std::string &db : {A (), std::string (B)})
+      for (const std::string &db :
+	   {
+		   A (), std::string (B)
+	   })
 	{
 	  const auto made = R ().run ({"csql", "-u", "dba", "-c", "CREATE TABLE b4c (a INT) DONT_REUSE_OID; "
 				       "CREATE TABLE b4o (o b4c, s SET OF b4c, q SEQUENCE OF b4c); INSERT INTO b4c VALUES (1); "
@@ -112,10 +117,13 @@ TEST_F (FoldTwoDatabases, SessionsResolveObjectDomains)
 	return std::string ("no connection");
       }
     d.autocommit (false);
-    for (const std::string &statement : {std::string ("SELECT o.a FROM b4o"), std::string ("SELECT o, s, q FROM b4o"),
-					  "CREATE TABLE " + x + " (o b4c, s SET OF b4c)",
-					  "INSERT INTO " + x + " (o) SELECT b4c FROM b4c",
-					  "SELECT COUNT(*) FROM " + x + " WHERE o IS NOT NULL", "SELECT o.a FROM " + x, "DROP TABLE " + x})
+    for (const std::string &statement :
+	 {
+		 std::string ("SELECT o.a FROM b4o"), std::string ("SELECT o, s, q FROM b4o"),
+		 "CREATE TABLE " + x + " (o b4c, s SET OF b4c)",
+		 "INSERT INTO " + x + " (o) SELECT b4c FROM b4c",
+		 "SELECT COUNT(*) FROM " + x + " WHERE o IS NOT NULL", "SELECT o.a FROM " + x, "DROP TABLE " + x
+	 })
       {
 	const auto r = d.sql (statement);
 	said += r ? "OK " + r.value () + "\n" : "ERR " + std::to_string (r.code) + " " + r.message + "\n";
@@ -167,8 +175,11 @@ TEST_F (FoldTwoDatabases, DatabaseDownOrUnknownIsItsOwnConnectError)
 {
   R ().stop_server_of (B);
   const std::string down = select_one (MAIN, B), unknown = select_one (MAIN, "nosuchdb");
-  EXPECT_EQ (down.rfind ("CONNECT ERR -677 Failed to connect to database server, '" + std::string (B) + "', on the following host(s): localhost", 0), 0u) << down;
-  EXPECT_EQ (unknown.rfind ("CONNECT ERR -677 Failed to connect to database server, 'nosuchdb', on the following host(s): localhost", 0), 0u) << unknown;
+  EXPECT_EQ (down.rfind ("CONNECT ERR -677 Failed to connect to database server, '" + std::string (
+				 B) + "', on the following host(s): localhost", 0), 0u) << down;
+  EXPECT_EQ (
+	  unknown.rfind ("CONNECT ERR -677 Failed to connect to database server, 'nosuchdb', on the following host(s): localhost",
+			 0), 0u) << unknown;
   EXPECT_EQ (select_one (MAIN, A ()), "1");
   ASSERT_NO_FATAL_FAILURE (R ().start_server_of (B));
   EXPECT_EQ (select_one (MAIN, B), "1");
@@ -255,7 +266,7 @@ TEST_F (FoldTwoDatabases, StoppedServerHoldsUpOnlyItsDatabase)
   std::thread t_b[3];
   for (int i = 0; i < 3; i++)
     {
-      t_b[i] = std::thread ([&, i] { jq_b[i] = select_one (JQ2, B, 8); });
+      t_b[i] = std::thread ([ &, i] { jq_b[i] = select_one (JQ2, B, 8); });
       usleep (200 * 1000);
     }
   const std::string a_during_jq = select_one (JQ2, A (), 15);

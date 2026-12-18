@@ -339,6 +339,6 @@ main (int argc, char **argv)
 {
   // no DBA reserve (test_fold_dba_reserve.cpp has it): a full server refuses the DBA's csql, as develop does
   return fold_test::run_all (argc, argv, new server_environment ("futil", "max_clients=10\nreserved_dba_clients=0\n"
-							       "enable_memory_monitoring=yes\nparallelism=24\n"
-							       "max_parallel_workers=100\nthread_worker_timeout_seconds=4\n"));
+			     "enable_memory_monitoring=yes\nparallelism=24\n"
+			     "max_parallel_workers=100\nthread_worker_timeout_seconds=4\n"));
 }

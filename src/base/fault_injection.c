@@ -610,8 +610,10 @@ fi_handler_buffer_wait_timeout (THREAD_ENTRY * thread_p, void *arg, const char *
 #endif
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
+// *INDENT-OFF*
 static std::atomic<UNIT_TEST_STEP_HOOK> unit_Test_step_hook { NULL };
 static std::atomic<UNIT_TEST_CHOICE_HOOK> unit_Test_choice_hook { NULL };
+// *INDENT-ON*
 
 void
 unit_test_set_step_hook (UNIT_TEST_STEP_HOOK hook)

@@ -218,510 +218,1008 @@ namespace
   // object -> why sharing it between the server's threads is safe
   const std::map<std::string, std::string> SHARED =
   {
-    { "adoption.cpp cubconn::adoption::adoption_Manager",
-      "made at server start, gone at server stop" },
-    { "authenticate_access_auth.cpp AU_TYPE_SET",
-      "no write after its static initialization" },
-    { "authenticate_password.cpp au_password_sequences",
-      "no write after its static initialization" },
-    { "boot_cl.c boot_Client_id_buffer",
-      "set once at server boot (boot_initialize_client_modules)" },
-    { "boot_cl.c boot_Ip_address",
-      "set once at server boot (boot_initialize_client_modules)" },
-    { "boot_cl.c boot_Is_client_all_final",
-      "set at shutdown or exit" },
-    { "boot_cl.c boot_Process_id",
-      "set at shutdown or exit" },
-    { "boot_cl.c boot_Shared_client_context",
-      "set once at server boot (boot_initialize_client_modules)" },
-    { "boot_cl.c boot_User_volid",
-      "set once at server boot (boot_initialize_client_modules)" },
-    { "broker_filename.c cubrid_Dir",
-      "filled once at server boot (cas_server_speaker_boot_init), read after" },
-    { "broker_filename.c cubrid_file",
-      "filled once at server boot (cas_server_speaker_boot_init), read after" },
-    { "broker_util.c db_err_log_file",
-      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server" },
-    { "cas_common_function.c crash_bind_fd",
-      "written by the one crash handler that holds cas_server_crash_sql_dump's flag" },
-    { "cas_common_function.c crash_bind_line",
-      "written by the one crash handler that holds cas_server_crash_sql_dump's flag" },
-    { "cas_common_vars.c cas_shard_flag",
-      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after" },
-    { "cas_common_vars.c program_name",
-      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after" },
-    { "cas_common_vars.c psize_at_start",
-      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after" },
-    { "cas_common_vars.c shm_appl",
-      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after" },
-    { "cas_common_vars.c shm_proxy_id",
-      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after" },
-    { "cas_common_vars.c shm_shard_cas_id",
-      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after" },
-    { "cas_common_vars.c shm_shard_id",
-      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after" },
-    { "broker_acl.c access_info",
-      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server" },
-    { "broker_acl.c access_info_changed",
-      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server" },
-    { "broker_acl.c num_access_info",
-      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server" },
-    { "cas_error.c server_aborted",
-      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server" },
-    { "cas_server_support.cpp cas_Access_log_mutex",
-      "under cas_Access_log_mutex" },
-    { "cas_server_support.cpp cas_Block_armed",
-      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after" },
-    { "cas_server_support.cpp cas_Block_build",
-      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after" },
-    { "cas_server_support.cpp cas_Block_build_size",
-      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after" },
-    { "cas_server_support.cpp cas_Block_fd",
-      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after" },
-    { "cas_server_support.cpp cas_Block_path",
-      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after" },
-    { "cas_server_support.cpp cas_Block_table",
-      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after" },
-    { "cas_server_support.cpp cas_Crash_slots",
-      "atomic list, nodes never freed" },
-    { "cas_server_support.cpp cas_Shm_stub",
-      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after" },
-    { "cas_server_support.cpp cas_server_crash_sql_dump(int)::copy",
-      "written by the one crash handler that holds cas_server_crash_sql_dump's flag" },
-    { "cas_server_support.cpp cas_server_crash_sql_dump(int)::dumping",
-      "one crash handler writes at a time (atomic_flag)" },
-    { "cas_server_support.cpp cas_shutdown_signo",
-      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after" },
-    { "cas_sql_log2.c log_count",
-      "atomic counter, read and incremented in one step" },
-    { "cas_util.c ut_uchar2ipstr(unsigned char*)::ip_str",
-      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server" },
-    { "class_object.c Template_area",
-      "an AREA made once at server boot; area_alloc is lock-free in the server" },
-    { "client_session_context.cpp csc_Live_count",
-      "csc_Live_count is an atomic count; server_connect_status is the server's own, outside any session" },
-    { "client_session_context.cpp csc_db_connect_status()::server_connect_status",
-      "csc_Live_count is an atomic count; server_connect_status is the server's own, outside any session" },
-    { "csql.c csql_Database_connected",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Editor_cmd",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Exit_env",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Formatter_cmd",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Is_histo_on",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Jmp_buf",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Pager_cmd",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Print_cmd",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Prompt",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Prompt_format",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Prompt_offline",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Prompt_user_defined",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Prompt_username",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_Shell_cmd",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_read_file(char const*)::current_file",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_text_console_to_utf8",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_text_utf8_to_console",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql.c csql_write_file(char const*, int)::current_file",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "csql_support.c csql_get_real_path::real_path",
-      "the csql client's: the server's csql requests do not reach the commands that write it" },
-    { "db_admin.c db_Connect_order",
-      "connect host lists: set only by ux_database_connect, which a session of the server does not reach" },
-    { "db_admin.c db_Delayed_hosts_count",
-      "connect host lists: set only by ux_database_connect, which a session of the server does not reach" },
-    { "db_admin.c db_Host_status_list",
-      "connect host lists: set only by ux_database_connect, which a session of the server does not reach" },
-    { "db_admin.c db_Max_num_delayed_hosts_lookup",
-      "connect host lists: set only by ux_database_connect, which a session of the server does not reach" },
-    { "db_admin.c db_Preferred_hosts",
-      "connect host lists: set only by ux_database_connect, which a session of the server does not reach" },
-    { "db_admin.c prev_sigfpe_handler",
-      "connect host lists: set only by ux_database_connect, which a session of the server does not reach" },
-    { "db_method_static.cpp db_static_links",
-      "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)" },
-    { "driver_session.cpp cubconn::adoption::driver_session_run(cubconn::adoption::session_params, cubthread::entry*)::stmt_cache_lent",
-      "a std::once_flag: the first session lends the statement cache's operations to the routines (std::call_once)" },
-    { "driver_session.cpp cubconn::adoption::session_Entry_manager",
-      "an object with no data members: its steps act on the thread entry each session thread passes in" },
+    {
+      "adoption.cpp cubconn::adoption::adoption_Manager",
+      "made at server start, gone at server stop"
+    },
+    {
+      "authenticate_access_auth.cpp AU_TYPE_SET",
+      "no write after its static initialization"
+    },
+    {
+      "authenticate_password.cpp au_password_sequences",
+      "no write after its static initialization"
+    },
+    {
+      "boot_cl.c boot_Client_id_buffer",
+      "set once at server boot (boot_initialize_client_modules)"
+    },
+    {
+      "boot_cl.c boot_Ip_address",
+      "set once at server boot (boot_initialize_client_modules)"
+    },
+    {
+      "boot_cl.c boot_Is_client_all_final",
+      "set at shutdown or exit"
+    },
+    {
+      "boot_cl.c boot_Process_id",
+      "set at shutdown or exit"
+    },
+    {
+      "boot_cl.c boot_Shared_client_context",
+      "set once at server boot (boot_initialize_client_modules)"
+    },
+    {
+      "boot_cl.c boot_User_volid",
+      "set once at server boot (boot_initialize_client_modules)"
+    },
+    {
+      "broker_filename.c cubrid_Dir",
+      "filled once at server boot (cas_server_speaker_boot_init), read after"
+    },
+    {
+      "broker_filename.c cubrid_file",
+      "filled once at server boot (cas_server_speaker_boot_init), read after"
+    },
+    {
+      "broker_util.c db_err_log_file",
+      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server"
+    },
+    {
+      "cas_common_function.c crash_bind_fd",
+      "written by the one crash handler that holds cas_server_crash_sql_dump's flag"
+    },
+    {
+      "cas_common_function.c crash_bind_line",
+      "written by the one crash handler that holds cas_server_crash_sql_dump's flag"
+    },
+    {
+      "cas_common_vars.c cas_shard_flag",
+      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after"
+    },
+    {
+      "cas_common_vars.c program_name",
+      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after"
+    },
+    {
+      "cas_common_vars.c psize_at_start",
+      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after"
+    },
+    {
+      "cas_common_vars.c shm_appl",
+      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after"
+    },
+    {
+      "cas_common_vars.c shm_proxy_id",
+      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after"
+    },
+    {
+      "cas_common_vars.c shm_shard_cas_id",
+      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after"
+    },
+    {
+      "cas_common_vars.c shm_shard_id",
+      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after"
+    },
+    {
+      "broker_acl.c access_info",
+      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server"
+    },
+    {
+      "broker_acl.c access_info_changed",
+      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server"
+    },
+    {
+      "broker_acl.c num_access_info",
+      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server"
+    },
+    {
+      "cas_error.c server_aborted",
+      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server"
+    },
+    {
+      "cas_server_support.cpp cas_Access_log_mutex",
+      "under cas_Access_log_mutex"
+    },
+    {
+      "cas_server_support.cpp cas_Block_armed",
+      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after"
+    },
+    {
+      "cas_server_support.cpp cas_Block_build",
+      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after"
+    },
+    {
+      "cas_server_support.cpp cas_Block_build_size",
+      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after"
+    },
+    {
+      "cas_server_support.cpp cas_Block_fd",
+      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after"
+    },
+    {
+      "cas_server_support.cpp cas_Block_path",
+      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after"
+    },
+    {
+      "cas_server_support.cpp cas_Block_table",
+      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after"
+    },
+    {
+      "cas_server_support.cpp cas_Crash_slots",
+      "atomic list, nodes never freed"
+    },
+    {
+      "cas_server_support.cpp cas_Shm_stub",
+      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after"
+    },
+    {
+      "cas_server_support.cpp cas_server_crash_sql_dump(int)::copy",
+      "written by the one crash handler that holds cas_server_crash_sql_dump's flag"
+    },
+    {
+      "cas_server_support.cpp cas_server_crash_sql_dump(int)::dumping",
+      "one crash handler writes at a time (atomic_flag)"
+    },
+    {
+      "cas_server_support.cpp cas_shutdown_signo",
+      "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after"
+    },
+    {
+      "cas_sql_log2.c log_count",
+      "atomic counter, read and incremented in one step"
+    },
+    {
+      "cas_util.c ut_uchar2ipstr(unsigned char*)::ip_str",
+      "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server"
+    },
+    {
+      "class_object.c Template_area",
+      "an AREA made once at server boot; area_alloc is lock-free in the server"
+    },
+    {
+      "client_session_context.cpp csc_Live_count",
+      "csc_Live_count is an atomic count; server_connect_status is the server's own, outside any session"
+    },
+    {
+      "client_session_context.cpp csc_db_connect_status()::server_connect_status",
+      "csc_Live_count is an atomic count; server_connect_status is the server's own, outside any session"
+    },
+    {
+      "csql.c csql_Database_connected",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Editor_cmd",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Exit_env",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Formatter_cmd",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Is_histo_on",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Jmp_buf",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Pager_cmd",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Print_cmd",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Prompt",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Prompt_format",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Prompt_offline",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Prompt_user_defined",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Prompt_username",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_Shell_cmd",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_read_file(char const*)::current_file",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_text_console_to_utf8",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_text_utf8_to_console",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql.c csql_write_file(char const*, int)::current_file",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "csql_support.c csql_get_real_path::real_path",
+      "the csql client's: the server's csql requests do not reach the commands that write it"
+    },
+    {
+      "db_admin.c db_Connect_order",
+      "connect host lists: set only by ux_database_connect, which a session of the server does not reach"
+    },
+    {
+      "db_admin.c db_Delayed_hosts_count",
+      "connect host lists: set only by ux_database_connect, which a session of the server does not reach"
+    },
+    {
+      "db_admin.c db_Host_status_list",
+      "connect host lists: set only by ux_database_connect, which a session of the server does not reach"
+    },
+    {
+      "db_admin.c db_Max_num_delayed_hosts_lookup",
+      "connect host lists: set only by ux_database_connect, which a session of the server does not reach"
+    },
+    {
+      "db_admin.c db_Preferred_hosts",
+      "connect host lists: set only by ux_database_connect, which a session of the server does not reach"
+    },
+    {
+      "db_admin.c prev_sigfpe_handler",
+      "connect host lists: set only by ux_database_connect, which a session of the server does not reach"
+    },
+    {
+      "db_method_static.cpp db_static_links",
+      "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)"
+    },
+    {
+      "driver_session.cpp cubconn::adoption::driver_session_run(cubconn::adoption::session_params, cubthread::entry*)::stmt_cache_lent",
+      "a std::once_flag: the first session lends the statement cache's operations to the routines (std::call_once)"
+    },
+    {
+      "driver_session.cpp cubconn::adoption::session_Entry_manager",
+      "an object with no data members: its steps act on the thread entry each session thread passes in"
+    },
 #if !defined (NDEBUG)
     // under #if !defined (NDEBUG) in driver_session.cpp: a release build has neither
-    { "driver_session.cpp cubconn::adoption::tls_Layout",
-      "optdebug only: filled once under tls_Layout_once at the first session thread's start, read after" },
-    { "driver_session.cpp cubconn::adoption::tls_Layout_once",
-      "the std::once_flag of tls_Layout" },
+    {
+      "driver_session.cpp cubconn::adoption::tls_Layout",
+      "optdebug only: filled once under tls_Layout_once at the first session thread's start, read after"
+    },
+    {
+      "driver_session.cpp cubconn::adoption::tls_Layout_once",
+      "the std::once_flag of tls_Layout"
+    },
 #endif
-    { "dynamic_load.c dl_Debug",
-      "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)" },
-    { "dynamic_load.c dl_Errno",
-      "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)" },
-    { "dynamic_load.c dl_Loader",
-      "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)" },
-    { "execute_statement.c cst_item_tbl",
-      "no write after its static initialization" },
-    { "func_type.cpp sig_json_arg_r_jval_or_empty",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_avg",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_benchmark",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_count",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_count_star",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_elt",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_generic",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_group_concat",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_insert_substring",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_json_arrayagg",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_json_contains",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_json_contains_path",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_json_keys",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_json_length",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_json_objectagg",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_json_search",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_lead_lag",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_median",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_ntile",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_percentile_cont",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_percentile_disc",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_regexp_count",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_regexp_instr",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_regexp_like",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_regexp_replace",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_regexp_substr",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_of_sum",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_bigint",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_bigint_arg_discrete",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_double_arg_number",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_double_arg_r_any",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_int_arg_any",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_int_arg_doc",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_int_arg_str",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_int_no_arg",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_json_arg_jdoc",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_json_arg_jdoc_jpath",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_json_arg_jdoc_r_jdoc",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_json_arg_jdoc_r_jpath",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_json_arg_jdoc_r_jpath_jval",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_json_arg_jdoc_str_r_jpath",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_json_arg_r_jkey_jval_or_empty",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_multiset_arg_r_any",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_sequence_arg_r_any",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_set_arg_r_any",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_string_arg_jdoc",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_type0_arg_nr_or_str_discrete",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_type0_arg_scalar",
-      "a table built at static initialization, then read" },
-    { "func_type.cpp sig_ret_type0_arg_str",
-      "a table built at static initialization, then read" },
-    { "hide_password.cpp hide_password::check_lead_string_in_query(char**, char**, bool*, bool*)::method_name_str",
-      "no write after its static initialization" },
-    { "hide_password.cpp hide_password::check_lead_string_in_query(char**, char**, bool*, bool*)::second_cmd_str",
-      "no write after its static initialization" },
-    { "histogram_cl.cpp bind_refresh_generation",
-      "a std::atomic in the server: each session increments and reads it in one step" },
-    { "keyword.c functions",
-      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
-    { "keyword.c keywords",
-      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
-    { "keyword.c pt_find_function_name::finfo",
-      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
+    {
+      "dynamic_load.c dl_Debug",
+      "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)"
+    },
+    {
+      "dynamic_load.c dl_Errno",
+      "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)"
+    },
+    {
+      "dynamic_load.c dl_Loader",
+      "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)"
+    },
+    {
+      "execute_statement.c cst_item_tbl",
+      "no write after its static initialization"
+    },
+    {
+      "func_type.cpp sig_json_arg_r_jval_or_empty",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_avg",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_benchmark",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_count",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_count_star",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_elt",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_generic",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_group_concat",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_insert_substring",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_json_arrayagg",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_json_contains",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_json_contains_path",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_json_keys",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_json_length",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_json_objectagg",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_json_search",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_lead_lag",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_median",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_ntile",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_percentile_cont",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_percentile_disc",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_regexp_count",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_regexp_instr",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_regexp_like",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_regexp_replace",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_regexp_substr",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_of_sum",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_bigint",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_bigint_arg_discrete",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_double_arg_number",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_double_arg_r_any",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_int_arg_any",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_int_arg_doc",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_int_arg_str",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_int_no_arg",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_json_arg_jdoc",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_json_arg_jdoc_jpath",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_json_arg_jdoc_r_jdoc",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_json_arg_jdoc_r_jpath",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_json_arg_jdoc_r_jpath_jval",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_json_arg_jdoc_str_r_jpath",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_json_arg_r_jkey_jval_or_empty",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_multiset_arg_r_any",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_sequence_arg_r_any",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_set_arg_r_any",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_string_arg_jdoc",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_type0_arg_nr_or_str_discrete",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_type0_arg_scalar",
+      "a table built at static initialization, then read"
+    },
+    {
+      "func_type.cpp sig_ret_type0_arg_str",
+      "a table built at static initialization, then read"
+    },
+    {
+      "hide_password.cpp hide_password::check_lead_string_in_query(char**, char**, bool*, bool*)::method_name_str",
+      "no write after its static initialization"
+    },
+    {
+      "hide_password.cpp hide_password::check_lead_string_in_query(char**, char**, bool*, bool*)::second_cmd_str",
+      "no write after its static initialization"
+    },
+    {
+      "histogram_cl.cpp bind_refresh_generation",
+      "a std::atomic in the server: each session increments and reads it in one step"
+    },
+    {
+      "keyword.c functions",
+      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads"
+    },
+    {
+      "keyword.c keywords",
+      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads"
+    },
+    {
+      "keyword.c pt_find_function_name::finfo",
+      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads"
+    },
 #if !defined (NDEBUG)
     // under #ifndef NDEBUG in keyword.c: a release build has neither (the test and the objects share one NDEBUG)
-    { "keyword.c pt_find_function_name::function_keyword_sorted_verified",
-      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
-    { "keyword.c pt_find_keyword(char const*)::keyword_sorted_verified",
-      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
+    {
+      "keyword.c pt_find_function_name::function_keyword_sorted_verified",
+      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads"
+    },
+    {
+      "keyword.c pt_find_keyword(char const*)::keyword_sorted_verified",
+      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads"
+    },
 #endif
-    { "keyword.c pt_find_keyword(char const*)::kinfo",
-      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
-    { "load_db.c LOADDB_LOG_FILENAME_SUFFIX",
-      "no write after its static initialization" },
-    { "load_db.c LOAD_INDEX_MIN_SORT_BUFFER_PAGES_STRING",
-      "no write after its static initialization" },
-    { "locator_cl.c lc_Is_siginterrupt",
-      "not written in the server (locator_set_sig_interrupt's SERVER_MODE branch)" },
-    { "method_callback.cpp cubmethod::lent_stmt_cache",
-      "set under std::call_once at the first session's start (driver_session.cpp stmt_cache_lent), read after" },
-    { "object_template.c Assignment_area",
-      "an AREA made once at server boot; area_alloc is lock-free in the server" },
-    { "object_template.c Template_area",
-      "an AREA made once at server boot; area_alloc is lock-free in the server" },
-    { "parse_tree.c parser_id",
-      "under parser_id_lock" },
-    { "parse_tree.c parser_id_lock",
-      "under parser_id_lock" },
-    { "parse_tree.c pt_Reserved_name_table",
-      "no write after its static initialization" },
-    { "parse_tree_cl.c parent_parser",
-      "no write after its static initialization" },
-    { "parse_tree_cl.c pt_apply_f",
-      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after" },
-    { "parse_tree_cl.c pt_apply_func_array",
-      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after" },
-    { "parse_tree_cl.c pt_init_f",
-      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after" },
-    { "parse_tree_cl.c pt_init_func_array",
-      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after" },
-    { "parse_tree_cl.c pt_print_f",
-      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after" },
-    { "parse_tree_cl.c pt_print_func_array",
-      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after" },
-    { "parser_support.c pt_check_enum_data_type::ignore_trailing_space",
-      "no write after its static initialization" },
-    { "query_bitset.c EMPTY_SET",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_bitset.c empty_set_words",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_graph.c QO_INFINITY",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c all_vtbls",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c qo_follow_plan_vtbl",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c qo_hash_join_plan_vtbl",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c qo_idx_join_plan_vtbl",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c qo_index_scan_plan_vtbl",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c qo_merge_join_plan_vtbl",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c qo_nl_join_plan_vtbl",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c qo_seq_scan_plan_vtbl",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c qo_set_follow_plan_vtbl",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c qo_sort_plan_vtbl",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_planner.c qo_worst_plan_vtbl",
-      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
-    { "query_replace.c qr_admin_warning",
-      "written by the broker's qr command (qr_admin_begin, broker_admin_pub.c), which the server does not run" },
-    { "query_replace.c qr_admin_note",
-      "written by the broker's qr command (qr_admin_enable, called from broker_admin_pub.c), which the server does not run" },
-    { "query_replace.c qr_norm_char_class",
-      "built at static initialization, or by the broker's rule loading, which the server does not run" },
-    { "query_replace.c qr_norm_fold",
-      "built at static initialization, or by the broker's rule loading, which the server does not run" },
-    { "query_replace.c qr_norm_glue",
-      "built at static initialization, or by the broker's rule loading, which the server does not run" },
-    { "query_replace.c qr_norm_id_close",
-      "built at static initialization, or by the broker's rule loading, which the server does not run" },
-    { "query_replace.c qr_norm_opid",
-      "built at static initialization, or by the broker's rule loading, which the server does not run" },
-    { "query_replace.c qr_parser_lang_ready",
-      "built at static initialization, or by the broker's rule loading, which the server does not run" },
-    { "schema_manager.c Static_method_table",
-      "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)" },
-    { "schema_manager.c sm_Root_class",
-      "set at server boot (sm_init_root_class)" },
-    { "schema_manager.c sm_Root_class_hfid",
-      "set at server boot (sm_init_root_class)" },
-    { "schema_manager.c sm_Root_class_name",
-      "set at server boot (sm_init_root_class)" },
-    { "log_applier.c la_Run_module_create",
-      "written by the modules' registrations at static initialization only" },
-    { "log_applier.c la_Run_module_destroy",
-      "written by the modules' registrations at static initialization only" },
-    { "log_applier.c la_run_process()::once",
-      "a unit build's only: the run of a test that calls the applier out of any run, made once (std::call_once)" },
-    { "log_applier.c la_run_process()::run",
-      "a unit build's only: the run of a test that calls the applier out of any run, made once (std::call_once)" },
-    { "show_meta.c metadata_of_access_status()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_active_log_header()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_archive_log_header()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_full_timezones()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_global_critical_sections()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_heap_capacity(SHOW_ONLY_ALL)::md_all",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_heap_capacity(SHOW_ONLY_ALL)::md_only",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_heap_header(SHOW_ONLY_ALL)::md_all",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_heap_header(SHOW_ONLY_ALL)::md_only",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_heap_oos(SHOW_ONLY_ALL)::md_all",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_heap_oos(SHOW_ONLY_ALL)::md_only",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_index_capacity(SHOW_ONLY_ALL)::md_all",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_index_capacity(SHOW_ONLY_ALL)::md_only",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_index_header(SHOW_ONLY_ALL)::md_all",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_index_header(SHOW_ONLY_ALL)::md_only",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_job_queues()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_page_buffer_status()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_slotted_page_header()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_slotted_page_slots()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_threads()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_timezones()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_tran_tables()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_volume_header()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c metadata_of_writeset_status()::md",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c show_Inited",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "show_meta.c show_Metas",
-      "built once at server boot (showstmt_metadata_init)" },
-    { "sp_catalog.cpp sp_args_entry_names",
-      "no write after its static initialization" },
-    { "sp_catalog.cpp sp_builtin_definition",
-      "no write after its static initialization" },
-    { "sp_catalog.cpp sp_code_entry_names",
-      "no write after its static initialization" },
-    { "sp_catalog.cpp sp_entry_names",
-      "no write after its static initialization" },
-    { "sp_catalog.cpp std::__detail::_AnyMatcher<std::regex_traits<char>, false, false, false>::operator()(char) const::__nul",
-      "no write after its static initialization" },
-    { "sp_catalog.cpp std::__detail::_AnyMatcher<std::regex_traits<char>, false, false, true>::operator()(char) const::__nul",
-      "no write after its static initialization" },
-    { "sp_catalog.cpp std::__detail::_AnyMatcher<std::regex_traits<char>, false, true, false>::operator()(char) const::__nul",
-      "no write after its static initialization" },
-    { "sp_catalog.cpp std::__detail::_AnyMatcher<std::regex_traits<char>, false, true, true>::operator()(char) const::__nul",
-      "no write after its static initialization" },
-    { "sp_catalog.cpp std::regex_traits<char>::lookup_collatename<char const*>(char const*, char const*) const::__collatenames",
-      "no write after its static initialization" },
-    { "stream_client.c stream_client_kind_registered()::registered",
-      "a thread-safe local static initializer" },
-    { "stream_client.c stream_client_kind_table()::table",
-      "a thread-safe local static initializer" },
-    { "trigger_manager.c EVAL_PREFIX",
-      "no write after its static initialization" },
-    { "trigger_manager.c EVAL_SUFFIX",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_ACTION",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_ACTION_BLOCK",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_ACTION_BLOCK_SP",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_ACTION_OLD",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_ACTION_TIME",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_ACTION_TYPE",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_ATTRIBUTE",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_CLASS",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_CLASS_ATTRIBUTE",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_COMMENT",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_CONDITION",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_CONDITION_TIME",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_CONDITION_TYPE",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_CREATED_TIME",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_EVENT",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_NAME",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_OWNER",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_PRIORITY",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_PROPERTIES",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_STATUS",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_UNIQUE_NAME",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_ATT_UPDATED_TIME",
-      "no write after its static initialization" },
-    { "trigger_manager.c TR_CLASS_NAME",
-      "no write after its static initialization" },
-    { "unload_object.c g_update_hash_cs_lock",
-      "a lock, or under util_Sv_tde_mutex" },
-    { "unload_object.c prohibited_classes",
-      "no write after its static initialization" },
-    { "util_cs.c util_Sv_tde_mutex",
-      "a lock, or under util_Sv_tde_mutex" },
-    { "util_cs.c util_Sv_tde_since",
-      "a lock, or under util_Sv_tde_mutex" },
-    { "work_space.c Objlist_area",
-      "an AREA made once at server boot; area_alloc is lock-free in the server" },
-    { "work_space.c ws_Area_creations",
-      "an AREA made once at server boot; area_alloc is lock-free in the server" }
+    {
+      "keyword.c pt_find_keyword(char const*)::kinfo",
+      "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads"
+    },
+    {
+      "load_db.c LOADDB_LOG_FILENAME_SUFFIX",
+      "no write after its static initialization"
+    },
+    {
+      "load_db.c LOAD_INDEX_MIN_SORT_BUFFER_PAGES_STRING",
+      "no write after its static initialization"
+    },
+    {
+      "locator_cl.c lc_Is_siginterrupt",
+      "not written in the server (locator_set_sig_interrupt's SERVER_MODE branch)"
+    },
+    {
+      "method_callback.cpp cubmethod::lent_stmt_cache",
+      "set under std::call_once at the first session's start (driver_session.cpp stmt_cache_lent), read after"
+    },
+    {
+      "object_template.c Assignment_area",
+      "an AREA made once at server boot; area_alloc is lock-free in the server"
+    },
+    {
+      "object_template.c Template_area",
+      "an AREA made once at server boot; area_alloc is lock-free in the server"
+    },
+    {
+      "parse_tree.c parser_id",
+      "under parser_id_lock"
+    },
+    {
+      "parse_tree.c parser_id_lock",
+      "under parser_id_lock"
+    },
+    {
+      "parse_tree.c pt_Reserved_name_table",
+      "no write after its static initialization"
+    },
+    {
+      "parse_tree_cl.c parent_parser",
+      "no write after its static initialization"
+    },
+    {
+      "parse_tree_cl.c pt_apply_f",
+      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after"
+    },
+    {
+      "parse_tree_cl.c pt_apply_func_array",
+      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after"
+    },
+    {
+      "parse_tree_cl.c pt_init_f",
+      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after"
+    },
+    {
+      "parse_tree_cl.c pt_init_func_array",
+      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after"
+    },
+    {
+      "parse_tree_cl.c pt_print_f",
+      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after"
+    },
+    {
+      "parse_tree_cl.c pt_print_func_array",
+      "filled at server boot by the first parser (showstmt_metadata_init in boot_initialize_client_modules), read after"
+    },
+    {
+      "parser_support.c pt_check_enum_data_type::ignore_trailing_space",
+      "no write after its static initialization"
+    },
+    {
+      "query_bitset.c EMPTY_SET",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_bitset.c empty_set_words",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_graph.c QO_INFINITY",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c all_vtbls",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c qo_follow_plan_vtbl",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c qo_hash_join_plan_vtbl",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c qo_idx_join_plan_vtbl",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c qo_index_scan_plan_vtbl",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c qo_merge_join_plan_vtbl",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c qo_nl_join_plan_vtbl",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c qo_seq_scan_plan_vtbl",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c qo_set_follow_plan_vtbl",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c qo_sort_plan_vtbl",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_planner.c qo_worst_plan_vtbl",
+      "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)"
+    },
+    {
+      "query_replace.c qr_admin_warning",
+      "written by the broker's qr command (qr_admin_begin, broker_admin_pub.c), which the server does not run"
+    },
+    {
+      "query_replace.c qr_admin_note",
+      "written by the broker's qr command (qr_admin_enable, called from broker_admin_pub.c), which the server does not run"
+    },
+    {
+      "query_replace.c qr_norm_char_class",
+      "built at static initialization, or by the broker's rule loading, which the server does not run"
+    },
+    {
+      "query_replace.c qr_norm_fold",
+      "built at static initialization, or by the broker's rule loading, which the server does not run"
+    },
+    {
+      "query_replace.c qr_norm_glue",
+      "built at static initialization, or by the broker's rule loading, which the server does not run"
+    },
+    {
+      "query_replace.c qr_norm_id_close",
+      "built at static initialization, or by the broker's rule loading, which the server does not run"
+    },
+    {
+      "query_replace.c qr_norm_opid",
+      "built at static initialization, or by the broker's rule loading, which the server does not run"
+    },
+    {
+      "query_replace.c qr_parser_lang_ready",
+      "built at static initialization, or by the broker's rule loading, which the server does not run"
+    },
+    {
+      "schema_manager.c Static_method_table",
+      "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)"
+    },
+    {
+      "schema_manager.c sm_Root_class",
+      "set at server boot (sm_init_root_class)"
+    },
+    {
+      "schema_manager.c sm_Root_class_hfid",
+      "set at server boot (sm_init_root_class)"
+    },
+    {
+      "schema_manager.c sm_Root_class_name",
+      "set at server boot (sm_init_root_class)"
+    },
+    {
+      "log_applier.c la_Run_module_create",
+      "written by the modules' registrations at static initialization only"
+    },
+    {
+      "log_applier.c la_Run_module_destroy",
+      "written by the modules' registrations at static initialization only"
+    },
+    {
+      "log_applier.c la_run_process()::once",
+      "a unit build's only: the run of a test that calls the applier out of any run, made once (std::call_once)"
+    },
+    {
+      "log_applier.c la_run_process()::run",
+      "a unit build's only: the run of a test that calls the applier out of any run, made once (std::call_once)"
+    },
+    {
+      "show_meta.c metadata_of_access_status()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_active_log_header()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_archive_log_header()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_full_timezones()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_global_critical_sections()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_heap_capacity(SHOW_ONLY_ALL)::md_all",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_heap_capacity(SHOW_ONLY_ALL)::md_only",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_heap_header(SHOW_ONLY_ALL)::md_all",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_heap_header(SHOW_ONLY_ALL)::md_only",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_heap_oos(SHOW_ONLY_ALL)::md_all",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_heap_oos(SHOW_ONLY_ALL)::md_only",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_index_capacity(SHOW_ONLY_ALL)::md_all",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_index_capacity(SHOW_ONLY_ALL)::md_only",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_index_header(SHOW_ONLY_ALL)::md_all",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_index_header(SHOW_ONLY_ALL)::md_only",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_job_queues()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_page_buffer_status()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_slotted_page_header()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_slotted_page_slots()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_threads()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_timezones()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_tran_tables()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_volume_header()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c metadata_of_writeset_status()::md",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c show_Inited",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "show_meta.c show_Metas",
+      "built once at server boot (showstmt_metadata_init)"
+    },
+    {
+      "sp_catalog.cpp sp_args_entry_names",
+      "no write after its static initialization"
+    },
+    {
+      "sp_catalog.cpp sp_builtin_definition",
+      "no write after its static initialization"
+    },
+    {
+      "sp_catalog.cpp sp_code_entry_names",
+      "no write after its static initialization"
+    },
+    {
+      "sp_catalog.cpp sp_entry_names",
+      "no write after its static initialization"
+    },
+    {
+      "sp_catalog.cpp std::__detail::_AnyMatcher<std::regex_traits<char>, false, false, false>::operator()(char) const::__nul",
+      "no write after its static initialization"
+    },
+    {
+      "sp_catalog.cpp std::__detail::_AnyMatcher<std::regex_traits<char>, false, false, true>::operator()(char) const::__nul",
+      "no write after its static initialization"
+    },
+    {
+      "sp_catalog.cpp std::__detail::_AnyMatcher<std::regex_traits<char>, false, true, false>::operator()(char) const::__nul",
+      "no write after its static initialization"
+    },
+    {
+      "sp_catalog.cpp std::__detail::_AnyMatcher<std::regex_traits<char>, false, true, true>::operator()(char) const::__nul",
+      "no write after its static initialization"
+    },
+    {
+      "sp_catalog.cpp std::regex_traits<char>::lookup_collatename<char const*>(char const*, char const*) const::__collatenames",
+      "no write after its static initialization"
+    },
+    {
+      "stream_client.c stream_client_kind_registered()::registered",
+      "a thread-safe local static initializer"
+    },
+    {
+      "stream_client.c stream_client_kind_table()::table",
+      "a thread-safe local static initializer"
+    },
+    {
+      "trigger_manager.c EVAL_PREFIX",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c EVAL_SUFFIX",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_ACTION",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_ACTION_BLOCK",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_ACTION_BLOCK_SP",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_ACTION_OLD",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_ACTION_TIME",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_ACTION_TYPE",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_ATTRIBUTE",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_CLASS",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_CLASS_ATTRIBUTE",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_COMMENT",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_CONDITION",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_CONDITION_TIME",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_CONDITION_TYPE",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_CREATED_TIME",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_EVENT",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_NAME",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_OWNER",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_PRIORITY",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_PROPERTIES",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_STATUS",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_UNIQUE_NAME",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_ATT_UPDATED_TIME",
+      "no write after its static initialization"
+    },
+    {
+      "trigger_manager.c TR_CLASS_NAME",
+      "no write after its static initialization"
+    },
+    {
+      "unload_object.c g_update_hash_cs_lock",
+      "a lock, or under util_Sv_tde_mutex"
+    },
+    {
+      "unload_object.c prohibited_classes",
+      "no write after its static initialization"
+    },
+    {
+      "util_cs.c util_Sv_tde_mutex",
+      "a lock, or under util_Sv_tde_mutex"
+    },
+    {
+      "util_cs.c util_Sv_tde_since",
+      "a lock, or under util_Sv_tde_mutex"
+    },
+    {
+      "work_space.c Objlist_area",
+      "an AREA made once at server boot; area_alloc is lock-free in the server"
+    },
+    {
+      "work_space.c ws_Area_creations",
+      "an AREA made once at server boot; area_alloc is lock-free in the server"
+    }
   };
 
   std::string run (const std::string &command)
@@ -860,18 +1358,30 @@ namespace
   // "<source> <function>", or "<source>" for every function of the file
   const std::map<std::string, std::string> CONSOLE_ALLOWED =
   {
-    { "broker_filename.c manage_cubrid_conf",
-      "called by cubrid broker's start, stop, on and off (broker_admin_pub.c), never in the server" },
-    { "client_session_context.cpp csc_render_stdout",
-      "the server's own stdout, for a thread that runs no csql's request and no tool's utility" },
-    { "log_applier.c",
-      "the HA applier, a daemon of the server that runs for no tool's request" },
-    { "util_common.c util_make_ha_conf",
-      "called by cubrid heartbeat and the SA tools, never in the server" },
-    { "util_common.c util_print_deprecated",
-      "called by a tool's own option parsing (addvoldb), never in the server" },
-    { "util_cs.c util_server_stderr",
-      "the server's own stderr, for a thread that runs no tool's utility" }
+    {
+      "broker_filename.c manage_cubrid_conf",
+      "called by cubrid broker's start, stop, on and off (broker_admin_pub.c), never in the server"
+    },
+    {
+      "client_session_context.cpp csc_render_stdout",
+      "the server's own stdout, for a thread that runs no csql's request and no tool's utility"
+    },
+    {
+      "log_applier.c",
+      "the HA applier, a daemon of the server that runs for no tool's request"
+    },
+    {
+      "util_common.c util_make_ha_conf",
+      "called by cubrid heartbeat and the SA tools, never in the server"
+    },
+    {
+      "util_common.c util_print_deprecated",
+      "called by a tool's own option parsing (addvoldb), never in the server"
+    },
+    {
+      "util_cs.c util_server_stderr",
+      "the server's own stderr, for a thread that runs no tool's utility"
+    }
   };
 
   // "<function> <symbol>" of each write of one object file to the process's stdout or stderr

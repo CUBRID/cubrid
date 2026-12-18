@@ -216,7 +216,10 @@ namespace
 	text.append (buffer, (size_t) n);
       }
     waitpid (child, nullptr, 0);
-    for (int fd : {said[0], unshared[0], unshared[1], mapped[0], mapped[1]})
+    for (int fd :
+	 {
+		 said[0], unshared[0], unshared[1], mapped[0], mapped[1]
+	 })
       {
 	close (fd);
       }

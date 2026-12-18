@@ -272,7 +272,9 @@ namespace
 	: m_path (p)
 	, m_ns (std::atoi (p.constant ("NS").c_str ()))
       {
-	for (const char *name : { "dp", "l" })
+	for (const char *name :
+	     { "dp", "l"
+	     })
 	  {
 	    m_actor[name].reset (new model_path::actor (name));
 	    THREAD_ENTRY **slot = &m_entries[name];

@@ -98,7 +98,8 @@ namespace
 	  {
 	    words.push_back (word);
 	  }
-	if (words.size () >= 8 && words[3].find_first_not_of ("0123456789") == std::string::npos && atoi (words[3].c_str ()) > 0)
+	if (words.size () >= 8 && words[3].find_first_not_of ("0123456789") == std::string::npos
+	    && atoi (words[3].c_str ()) > 0)
 	  {
 	    rows.push_back ({words[3], words[5], words[7]});
 	  }
@@ -106,7 +107,8 @@ namespace
     return rows;
   }
 
-  int threads_with (const std::vector<std::vector<std::string>> &rows, const std::string &status, const std::string &request)
+  int threads_with (const std::vector<std::vector<std::string>> &rows, const std::string &status,
+		    const std::string &request)
   {
     int count = 0;
     for (const auto &row : rows)

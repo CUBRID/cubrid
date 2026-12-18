@@ -73,7 +73,8 @@ namespace
   void error_log (const std::string &name, const std::string &tool_name)
   {
     const fs::path file = R ().dir / "log" / (DB () + "_" + tool_name + ".err");
-    golden::compare (SUITE, name + ".errlog", !fs::exists (file) ? "none\n" : fs::file_size (file) > 0 ? "nonempty\n" : "empty\n");
+    golden::compare (SUITE, name + ".errlog",
+		     !fs::exists (file) ? "none\n" : fs::file_size (file) > 0 ? "nonempty\n" : "empty\n");
   }
 
   void sql (const std::string &statements, const std::string &password = "")
@@ -172,7 +173,8 @@ TEST_F (FoldUtilWork, Checkdb)
   tool ("chk10", {"cubrid", "checkdb", "-C", "--check-prev-link", DB ()});
   tool ("chk11", {"cubrid", "checkdb", "-C", "--repair-prev-link", DB ()});
   tool ("chk12", {"cubrid", "checkdb", "-C", "--check-file-tracker", "--check-heap", "--check-catalog", "--check-btree",
-		  "--check-class-name", DB ()});
+		  "--check-class-name", DB ()
+		 });
   tool ("chk13", {"cubrid", "checkdb", "-C", "--check-btree", DB (), "dba.t1"});
   tool ("chk14", {"cubrid", "checkdb", "-C", DB (), "db_class"});
   tool ("chk15", {"cubrid", "checkdb", "-C", "-r", DB (), "dba.t1"});
@@ -205,7 +207,8 @@ TEST_F (FoldUtilWork, Addvoldb)
   tool ("add1", {"cubrid", "addvoldb", "-C", "--db-volume-size=20M", DB ()});
   volumes ("add1");
   tool ("add2", {"cubrid", "addvoldb", "-C", "-p", "temp", "--db-volume-size=20M", "-n", "tv1", "-F", ".", "--comment",
-		 "a comment", DB ()});
+		 "a comment", DB ()
+		});
   volumes ("add2");
   files ("add2-cwd", R ().dir / "tmp" / "cwd");
   tool ("add3", {"cubrid", "addvoldb", "-C", "--purpose=bad", DB ()});
@@ -268,13 +271,13 @@ TEST_F (FoldUtilWork, TdeKeyGenerationsAtOnce)
   std::vector<std::string> outs (6);
   for (int i = 0; i < 6; i++)
     {
-      pids.push_back (R ().spawn ({"cubrid", "tde", "--CS-mode", "-n", DB ()}, outs[(size_t) i]));
+      pids.push_back (R ().spawn ({"cubrid", "tde", "--CS-mode", "-n", DB ()}, outs[ (size_t) i]));
     }
   std::vector<std::string> generated;
   for (int i = 0; i < 6; i++)
     {
-      const int status = root::wait (pids[(size_t) i]);
-      const std::string text = read_file (outs[(size_t) i]);
+      const int status = root::wait (pids[ (size_t) i]);
+      const std::string text = read_file (outs[ (size_t) i]);
       std::smatch m;
       if (text.rfind ("SUCCESS", 0) == 0 || text.find ("\nSUCCESS") != std::string::npos)
 	{
@@ -439,7 +442,8 @@ TEST_F (FoldUtilWork, Checksumdb)
   tool ("sum14", {"cubrid", "checksumdb", "--cont-on-error", DB ()});
   tool ("sum15", {"cubrid", "checksumdb", "-c", "1", DB ()});
   tool ("sum16", {"csql", "-u", "dba", "-c",
-		  "SELECT class_name, COUNT(*) FROM db_ha_checksum GROUP BY class_name ORDER BY 1", DB ()});
+		  "SELECT class_name, COUNT(*) FROM db_ha_checksum GROUP BY class_name ORDER BY 1", DB ()
+		 });
 }
 
 namespace
@@ -460,41 +464,44 @@ TEST_F (FoldUtilWork, Backupdb)
 namespace
 {
 // Full and incremental backups into several directories, with the options of a backup.
-void backups_of_every_kind ()
-{
-  for (const char *d : {"bk1", "bk3", "bk4", "bk5", "bk6"})
-    {
-      fs::create_directories (out (d));
-    }
-  tool ("bk1", {"cubrid", "backupdb", "-D", out ("bk1"), DB ()});
-  files ("bk1", out ("bk1"));
-  error_log ("bk1", "backupdb");
-  tool ("bk2", {"cubrid", "backupdb", "-D", out ("bk1"), "-l", "1", "-o", "vb.txt", DB ()});
-  files ("bk2", out ("bk1"));
-  written ("bk2", out ("cwd/vb.txt"));
-  tool ("bk3", {"cubrid", "backupdb", "-C", "-D", out ("bk3"), "--no-check", "--no-compress", "-t", "2", "-r", "-o",
-		out ("bk3.file"), DB ()});
-  files ("bk3", out ("bk3"));
-  written ("bk3", out ("bk3.file"));
-  tool ("bk4", {"cubrid", "backupdb", "-C", "-D", out ("bk4"), "-k", "-z", "--sleep-msecs=1", DB ()});
-  files ("bk4", out ("bk4"));
-  tool ("bk5", {"cubrid", "backupdb", "-C", "-D", out ("bk5"), "-l", "2", DB ()});
-  files ("bk5", out ("bk5"));
-  tool ("bk6", {"cubrid", "backupdb", "-C", "-D", out ("nodir"), DB ()});
-  std::ofstream (out ("tables.txt")) << "dba.t1\ndba.t2\n";
-  tool ("bk7", {"cubrid", "backupdb", "-C", "-D", out ("tables.txt"), DB ()});
-  tool ("bk8", {"cubrid", "backupdb", "-C", "-l", "5", DB ()});
-  tool ("bk9", {"cubrid", "backupdb", "-C", "-t", "-5", DB ()});
-  tool ("bk10", {"cubrid", "backupdb", "-C", "-e", "-D", out ("bk5"), DB ()});
-  files ("bk10", out ("bk5"));
-  fs::create_directories (out ("cwd/rel"));
-  tool ("bk11", {"cubrid", "backupdb", "-C", "-D", "rel", DB ()});
-  files ("bk11", out ("cwd/rel"));
-  tool ("bk12", {"cubrid", "backupdb", "-C", DB ()});
-  volumes ("bk12");
-  tool ("bk15", {"cubrid", "backupdb", "-C", "-o", out ("nodir/x"), "-D", out ("bk6"), DB ()});
-  files ("bk15", out ("bk6"));
-}
+  void backups_of_every_kind ()
+  {
+    for (const char *d :
+	 {"bk1", "bk3", "bk4", "bk5", "bk6"
+	 })
+      {
+	fs::create_directories (out (d));
+      }
+    tool ("bk1", {"cubrid", "backupdb", "-D", out ("bk1"), DB ()});
+    files ("bk1", out ("bk1"));
+    error_log ("bk1", "backupdb");
+    tool ("bk2", {"cubrid", "backupdb", "-D", out ("bk1"), "-l", "1", "-o", "vb.txt", DB ()});
+    files ("bk2", out ("bk1"));
+    written ("bk2", out ("cwd/vb.txt"));
+    tool ("bk3", {"cubrid", "backupdb", "-C", "-D", out ("bk3"), "--no-check", "--no-compress", "-t", "2", "-r", "-o",
+		  out ("bk3.file"), DB ()
+		 });
+    files ("bk3", out ("bk3"));
+    written ("bk3", out ("bk3.file"));
+    tool ("bk4", {"cubrid", "backupdb", "-C", "-D", out ("bk4"), "-k", "-z", "--sleep-msecs=1", DB ()});
+    files ("bk4", out ("bk4"));
+    tool ("bk5", {"cubrid", "backupdb", "-C", "-D", out ("bk5"), "-l", "2", DB ()});
+    files ("bk5", out ("bk5"));
+    tool ("bk6", {"cubrid", "backupdb", "-C", "-D", out ("nodir"), DB ()});
+    std::ofstream (out ("tables.txt")) << "dba.t1\ndba.t2\n";
+    tool ("bk7", {"cubrid", "backupdb", "-C", "-D", out ("tables.txt"), DB ()});
+    tool ("bk8", {"cubrid", "backupdb", "-C", "-l", "5", DB ()});
+    tool ("bk9", {"cubrid", "backupdb", "-C", "-t", "-5", DB ()});
+    tool ("bk10", {"cubrid", "backupdb", "-C", "-e", "-D", out ("bk5"), DB ()});
+    files ("bk10", out ("bk5"));
+    fs::create_directories (out ("cwd/rel"));
+    tool ("bk11", {"cubrid", "backupdb", "-C", "-D", "rel", DB ()});
+    files ("bk11", out ("cwd/rel"));
+    tool ("bk12", {"cubrid", "backupdb", "-C", DB ()});
+    volumes ("bk12");
+    tool ("bk15", {"cubrid", "backupdb", "-C", "-o", out ("nodir/x"), "-D", out ("bk6"), DB ()});
+    files ("bk15", out ("bk6"));
+  }
 }
 
 // After backups of every kind (the last full one went elsewhere), a backup into the directory of the
@@ -634,7 +641,9 @@ TEST_F (FoldUtilWork, DbaPassword)
   };
   for (const auto &t : tools)
     {
-      for (const char *kind : {"none", "good", "bad"})
+      for (const char *kind :
+	   {"none", "good", "bad"
+	   })
 	{
 	  std::vector<std::string> args = {"cubrid"};
 	  args.insert (args.end (), t.begin (), t.end ());
@@ -666,7 +675,9 @@ TEST_F (FoldUtilWork, DbaPasswordOnWorkedDatabase)
   };
   for (const auto &t : tools)
     {
-      for (const char *kind : {"none", "good", "bad"})
+      for (const char *kind :
+	   {"none", "good", "bad"
+	   })
 	{
 	  std::vector<std::string> args = {"cubrid"};
 	  args.insert (args.end (), t.begin (), t.end ());
@@ -714,6 +725,6 @@ int
 main (int argc, char **argv)
 {
   return fold_test::run_all (argc, argv, new server_environment ("futlw", "supplemental_log=1\nflashback_timeout=4\n"
-							       "flashback_win_size=6\nparallelism=24\n"
-							       "max_parallel_workers=100\nthread_worker_timeout_seconds=4\n"));
+			     "flashback_win_size=6\nparallelism=24\n"
+			     "max_parallel_workers=100\nthread_worker_timeout_seconds=4\n"));
 }

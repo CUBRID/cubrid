@@ -189,7 +189,8 @@ namespace
       }
     const std::string &name = model_path::scheduler::current ();
     if ((name == "s" && strncmp (site, "cancel.", 7) == 0
-	 && (strcmp (site, "cancel.stmts.begun") != 0 || g_stmts_park.load ())) || (name[0] == 'c' && strcmp (site, "adopt.chan.recv") == 0))
+	 && (strcmp (site, "cancel.stmts.begun") != 0 || g_stmts_park.load ())) || (name[0] == 'c'
+	     && strcmp (site, "adopt.chan.recv") == 0))
       {
 	s.park (site);
       }
@@ -387,7 +388,8 @@ namespace
 	cubconn::adoption::msg_header accept;
 	char head[8];
 	char reply[CAS_CONNECTION_REPLY_SIZE];
-	if (!read_exact (m_tool, &accept, sizeof (accept), 30000) || accept.op != (unsigned int) cubconn::adoption::msg_op::DIRECT_ACCEPT
+	if (!read_exact (m_tool, &accept, sizeof (accept), 30000)
+	    || accept.op != (unsigned int) cubconn::adoption::msg_op::DIRECT_ACCEPT
 	    || !read_exact (m_tool, head, 8, 30000) || !read_exact (m_tool, reply, sizeof (reply), 30000))
 	  {
 	    m_setup = " no DIRECT_ACCEPT and connect reply";

@@ -251,7 +251,8 @@ namespace
   void load_log (const std::string &name, const fs::path &dir)
   {
     const fs::path file = dir / (T () + "_loaddb.log");
-    golden::compare (SUITE, name + "-log.file", fs::exists (file) ? golden::normalize (R (), read_file (file)) : "(none)\n");
+    golden::compare (SUITE, name + "-log.file", fs::exists (file) ? golden::normalize (R (),
+		     read_file (file)) : "(none)\n");
     fs::remove (file);
   }
 
@@ -273,7 +274,8 @@ namespace
 
   void make_load_files ()
   {
-    put ("ld/sch", "CREATE TABLE lt1 (a INT PRIMARY KEY, b VARCHAR(20));\nCREATE TABLE lt2 (a INT, c DATE, d VARCHAR(4000));\n"
+    put ("ld/sch",
+	 "CREATE TABLE lt1 (a INT PRIMARY KEY, b VARCHAR(20));\nCREATE TABLE lt2 (a INT, c DATE, d VARCHAR(4000));\n"
 	 "CREATE SERIAL ls1 START WITH 5;\nCREATE TABLE lt3 (a INT, b VARCHAR(20));\n");
     put ("ld/idx", "CREATE INDEX li1 ON lt1 (b);\nCREATE INDEX li2 ON lt2 (a);\n");
     put ("ld/trg", "CREATE TRIGGER ltr1 BEFORE INSERT ON lt2 EXECUTE REJECT;\n");
@@ -370,7 +372,8 @@ namespace
 	const std::string raw = read_file (dir / f);
 	if (is_objects (f) && binary != 0)
 	  {
-	    sums += shown + ": " + (binary == 1 ? "bytes " + std::to_string (raw.size ()) + " " : "") + "mode " + mode_of (dir / f) + "\n";
+	    sums += shown + ": " + (binary == 1 ? "bytes " + std::to_string (raw.size ()) + " " : "") + "mode " + mode_of (
+			    dir / f) + "\n";
 	    continue;
 	  }
 	const std::string bytes = masked (raw);
@@ -460,7 +463,10 @@ namespace
   int scratch_files ()
   {
     int count = 0;
-    for (const fs::path &dir : {fs::path ("/tmp"), tmp ()})
+    for (const fs::path &dir :
+	 {
+		 fs::path ("/tmp"), tmp ()
+	 })
       {
 	if (fs::exists (dir))
 	  {
@@ -705,7 +711,8 @@ TEST_F (FoldUtilLoad, Loaddb)
   ld ("ld46", {"-u", "dba", "-d", L ("obj-arg"), db, L ("obj-table")});
   ld ("ld47", {"-u", "nosuch", "-d", L ("obj-arg"), db});
   // a long line, and a file without a last new line
-  put ("ld/obj-long", "%class [lt2] ([a] [c] [d])\n9001 date '2020-01-02' '" + std::string (3500, 'z') + "'\n9002 date '2020-01-02' 'e'");
+  put ("ld/obj-long", "%class [lt2] ([a] [c] [d])\n9001 date '2020-01-02' '" + std::string (3500,
+       'z') + "'\n9002 date '2020-01-02' 'e'");
   ld ("ld48", {"-u", "dba", "-d", L ("obj-long"), db});
   rows ("ld48", "SELECT a, LENGTH(d) FROM lt2 WHERE a > 9000 ORDER BY a");
   // an empty object file: no class, no row, no statistics to update
@@ -714,7 +721,8 @@ TEST_F (FoldUtilLoad, Loaddb)
   // relative paths are the directory's the tool runs in, and the messages name the files as they were typed
   sql ("DELETE FROM lt3");
   tool_in ("ld53", tmp ("ld"), {"cubrid", "loaddb", "-C", "-u", "dba", "-v", "-s", "sch-err:3", "-i", "idx-err", "-d", "obj-arg",
-			       "--ignore-class-file", "ignore", "-e", "errctl", db});
+				"--ignore-class-file", "ignore", "-e", "errctl", db
+			       });
   load_log ("ld53", tmp ("ld"));
   tool_in ("ld54", tmp ("ld"), {"cubrid", "loaddb", "-C", "-u", "dba", "--schema-file-list", "schlist-bad", db});
   remove_load_log (tmp ("ld"));
@@ -741,7 +749,8 @@ TEST_F (FoldUtilLoad, LoaddbTwoAtOnce)
   put ("ld/obj-big4", numbered ("%class [lt4] ([a])", 20000, numbers));
   put ("ld/obj-big5", numbered ("%class [lt5] ([a])", 20000, numbers));
   std::string file;
-  const pid_t other = start ({"cub_admin", "loaddb", "-C", "-u", "dba", "-c", "1000", "-d", L ("obj-big4"), T ()}, file, cwd () / "two");
+  const pid_t other = start ({"cub_admin", "loaddb", "-C", "-u", "dba", "-c", "1000", "-d", L ("obj-big4"), T ()}, file,
+			     cwd () / "two");
   ASSERT_GT (other, 0);
   tool ("ld49", {"cubrid", "loaddb", "-C", "-u", "dba", "-c", "1000", "-d", L ("obj-big5"), T ()});
   compare_run ("ld49a", file, root::wait (other));
@@ -928,7 +937,10 @@ TEST_F (FoldUtilUnload, UnloaddbByThreadsAndProcesses)
   tool ("ul32", {"cubrid", "unloaddb", "-C", "-O", U ("ul32"), "--thread-count", "4", "-d", db});
   files ("ul32", U ("ul32"));
   std::string sorted;
-  for (const auto &f : {db + "_objects", db + "_unloaddb.log"})
+  for (const auto &f :
+       {
+	       db + "_objects", db + "_unloaddb.log"
+       })
     {
       if (fs::exists (fs::path (U ("ul32")) / f))
 	{
@@ -1003,16 +1015,20 @@ TEST_F (FoldUtilUnload, UnloaddbPathsAndModes)
 TEST_F (FoldUtilUnload, UnloadedDataLoadsAgain)
 {
   const std::string db = T ();
-  for (const std::string format : {"0", "1", "2"})
+  for (const std::string format :
+       {"0", "1", "2"
+       })
     {
       const std::string name = "ul-rt" + format;
       fs::create_directories (U ("rt" + format));
       tool (name + "-unload", {"cubrid", "unloaddb", "-C", "-O", U ("rt" + format), "--data-format", format, "-i", U ("classes"),
-			       "--input-class-only", db});
+			       "--input-class-only", db
+			      });
       sql ("DELETE FROM ut3; DELETE FROM ut2; DELETE FROM ut1");
       tool (name + "-load", {"cubrid", "loaddb", "-C", "-u", "dba", "-d", U ("rt" + format) + "/" + db + "_objects", db});
       remove_load_log (cwd ());
-      rows (name, "SELECT COUNT(*), SUM(a), SUM(LENGTH(b)) FROM ut3 UNION ALL SELECT COUNT(*), SUM(a), SUM(LENGTH(b)) FROM ut1");
+      rows (name,
+	    "SELECT COUNT(*), SUM(a), SUM(LENGTH(b)) FROM ut3 UNION ALL SELECT COUNT(*), SUM(a), SUM(LENGTH(b)) FROM ut1");
       rows (name + "-values", "SELECT a, b, c, d, e, f, g, h, j, k, l FROM ut1 ORDER BY a");
     }
 }
@@ -1133,7 +1149,8 @@ TEST_F (FoldUtilUnloadBig, UnloaddbExtractorThreadsVerboseAndSampling)
   const std::string db = T ();
   fs::create_directories (U ("ul66"));
   std::string file;
-  const pid_t verbose = start ({"cub_admin", "unloaddb", "-C", "-O", U ("ul66"), "--thread-count", "4", "-v", "-d", db}, file);
+  const pid_t verbose = start ({"cub_admin", "unloaddb", "-C", "-O", U ("ul66"), "--thread-count", "4", "-v", "-d", db},
+			       file);
   ASSERT_GT (verbose, 0);
   fact ("ul66.rc", std::to_string (root::wait (verbose)));
   golden::compare (SUITE, "ul66.err", golden::normalize (R (), read_file (file + ".err")));
@@ -1151,12 +1168,14 @@ TEST_F (FoldUtilUnloadBig, UnloaddbExtractorThreadsCompressedAndProcesses)
   const std::string db = T ();
   fs::create_directories (U ("ul63"));
   tool ("ul63", {"cubrid", "unloaddb", "-C", "-O", U ("ul63"), "--thread-count", "3", "--data-format", "2", "-i", U ("classes"),
-		 "--input-class-only", "-d", db});
+		 "--input-class-only", "-d", db
+		});
   files ("ul63", U ("ul63"));
   sql ("DELETE FROM ut3; DELETE FROM ut2; DELETE FROM ut1");
   tool ("ul63-load", {"cubrid", "loaddb", "-C", "-u", "dba", "-d", U ("ul63") + "/" + db + "_objects", db});
   remove_load_log (cwd ());
-  rows ("ul63", "SELECT COUNT(*), SUM(a), SUM(LENGTH(b)) FROM ut3 UNION ALL SELECT COUNT(*), SUM(a), SUM(LENGTH(b)) FROM ut1");
+  rows ("ul63",
+	"SELECT COUNT(*), SUM(a), SUM(LENGTH(b)) FROM ut3 UNION ALL SELECT COUNT(*), SUM(a), SUM(LENGTH(b)) FROM ut1");
   rows ("ul63-values", "SELECT a, b, c, d, e, f, g, h, j, k, l FROM ut1 ORDER BY a");
 
   fs::create_directories (U ("ul68"));
@@ -1245,7 +1264,8 @@ namespace
 
   // The tool of another host is stopped (SIGSTOP) in the middle of its work, and its transaction is killed here:
   // the server's side ends without the tool, and the tool, continued, is told.
-  void stopped_tool_is_killed (const std::string &name, pid_t tool_pid, const std::string &file, const std::string &utility)
+  void stopped_tool_is_killed (const std::string &name, pid_t tool_pid, const std::string &file,
+			       const std::string &utility)
   {
     kill (tool_pid, SIGSTOP);
     sleep (2);
@@ -1292,7 +1312,8 @@ TEST_F (FoldUtilLoad, RemoteLoaddbStoppedAndKilledHere)
     }
   put ("ld/obj-huge", huge);
   std::string file;
-  const pid_t loading = start ({"cub_admin", "loaddb", "-C", "-u", "dba", "-c", "1000", "-d", L ("obj-huge"), T ()}, file);
+  const pid_t loading = start ({"cub_admin", "loaddb", "-C", "-u", "dba", "-c", "1000", "-d", L ("obj-huge"), T ()},
+			       file);
   ASSERT_GT (loading, 0);
   sleep (3);
   stopped_tool_is_killed ("x2", loading, file, "loaddb");
@@ -1321,5 +1342,5 @@ int
 main (int argc, char **argv)
 {
   return fold_test::run_all (argc, argv, new server_environment ("futll", "parallelism=24\nmax_parallel_workers=100\n"
-							       "stored_procedure=yes\nthread_worker_timeout_seconds=4\n"));
+			     "stored_procedure=yes\nthread_worker_timeout_seconds=4\n"));
 }

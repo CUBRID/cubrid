@@ -95,7 +95,8 @@ namespace
     const auto added = C ().sql (from, "insert into t values (" + std::to_string (2000 + rows) + ", '" + what + "')");
     ASSERT_EQ (added.status, 0) << added.output;
     rows++;
-    EXPECT_TRUE (ha::until (40, [to] { return C ().count (to, "t") == rows; })) << what << ": " << C ().count (to, "t") << " of " << rows;
+    EXPECT_TRUE (ha::until (40, [to] { return C ().count (to, "t") == rows; })) << what << ": " << C ().count (to,
+	"t") << " of " << rows;
   }
 
   std::string applyinfo (int k, const std::vector<std::string> &options)
@@ -137,7 +138,8 @@ TEST (FoldHa, StartsReplicatesAndReports)
   EXPECT_TRUE (ha::until (30, [] { return C ().registered (0) == 3 && C ().registered (1) == 3; }));
   // (cub_master shows the master's server as to-be-active for a moment after the server itself says active)
   EXPECT_TRUE (ha::until (30, [] { return joined (C ().processes (0)).find ("registered_and_active") != std::string::npos
-					 && joined (C ().processes (1)).find ("registered_and_standby") != std::string::npos; }));
+					  && joined (C ().processes (1)).find ("registered_and_standby") != std::string::npos;
+				 }));
   observe_processes ("start-procs-n1", 0);
   observe_processes ("start-procs-n2", 1);
   if (rows == 0)
@@ -176,8 +178,10 @@ TEST (FoldHa, StartsReplicatesAndReports)
   observe ("erfiles-n2", 1, joined (files));
   // -191 (the peer's server cannot be reached) is logged when a retry falls into a moment the peer is not up yet,
   // -82 (the copy log is not there yet) by which group started first
-  observe ("ercodes-copylogdb-n2", 1, error_codes (1, std::string (ha::DB) + "@hanode1_copylogdb.err", "ERROR CODE = -191"));
-  observe ("ercodes-applylogdb-n2", 1, error_codes (1, std::string (ha::DB) + "@localhost_applylogdb_hadb_hanode1.err", "ERROR CODE = -82"));
+  observe ("ercodes-copylogdb-n2", 1, error_codes (1, std::string (ha::DB) + "@hanode1_copylogdb.err",
+	   "ERROR CODE = -191"));
+  observe ("ercodes-applylogdb-n2", 1, error_codes (1, std::string (ha::DB) + "@localhost_applylogdb_hadb_hanode1.err",
+	   "ERROR CODE = -82"));
 }
 
 namespace
@@ -204,7 +208,8 @@ namespace
     ASSERT_TRUE (ha::until (20, [] { return C ().registered (1) == 2; }));
     const std::vector<std::string> command = group == "copylogdb"
 	? std::vector<std::string> {"cub_admin", "copylogdb", "-L", C ().copy_log (1), "-m", "sync", std::string (ha::DB) + "@hanode1"}
-	: std::vector<std::string> {"cub_admin", "applylogdb", "-L", C ().copy_log (1), "--max-mem-size=500", std::string (ha::DB) + "@localhost"};
+	:
+	std::vector<std::string> {"cub_admin", "applylogdb", "-L", C ().copy_log (1), "--max-mem-size=500", std::string (ha::DB) + "@localhost"};
     std::string file;
     const pid_t tool = C ().node[1].spawn (command, file, "", 55);
     ASSERT_GT (tool, 0);
@@ -268,7 +273,7 @@ TEST (FoldHa, ApplyinfoReadsConf)
   ASSERT_NO_FATAL_FAILURE (seeded ());
   std::ofstream (C ().node[1].dir / "conf" / "cubrid_ha.conf", std::ios::app) << "ha_replica_delay=7s\n";
   const auto r = C ().node[1].run ({"cubrid", "applyinfo", "-L", C ().copy_log (1), "-a", ha::DB}, "", 120, fs::path (),
-				   {{"CUBRID_HA_MODE", "replica"}});
+  {{"CUBRID_HA_MODE", "replica"}});
   EXPECT_TRUE (std::regex_search (r.output, std::regex ("Deliberate lag +: 7 second\\(s\\)"))) << r.output;
 }
 
@@ -377,7 +382,8 @@ TEST (FoldHa, MasterNodeDiesAndComesBackAsSlave)
   observe ("failover-mode-n2", 1, C ().mode (1));
   const auto added = C ().sql (1, "insert into t values (2999, 'after-failover')");
   rows++;
-  observe ("failover-insert-n2", 1, joined (matching_lines (added.output, ".*(affected|ERROR).*")) + "rc=" + std::to_string (added.status) + "\n");
+  observe ("failover-insert-n2", 1, joined (matching_lines (added.output,
+	   ".*(affected|ERROR).*")) + "rc=" + std::to_string (added.status) + "\n");
   ASSERT_EQ (C ().node[0].run ({"cubrid", "heartbeat", "start"}, "", 120).status, 0);
   EXPECT_TRUE (ha::until (50, [] { return C ().mode (0).find ("is standby") != std::string::npos; }));
   observe ("failback-mode-n1", 0, C ().mode (0));
@@ -418,7 +424,8 @@ TEST (FoldHa, NodeAddressIsTrustedLikeOwnHost)
   EXPECT_EQ (raw (stranger, raw_client::request ("connect", 9)), "FRAME op 11 value 8 fast");
   EXPECT_EQ (raw (stranger, raw_client::request ("connect", 7, "dba", "r682pw", 0)), "REPLY session fast");
 
-  EXPECT_EQ (C ().node[0].run ({"csql", "-u", "dba", "-p", "r682pw", std::string (ha::DB) + "@localhost", "-c", "ALTER USER dba PASSWORD ''"}).status, 0);
+  EXPECT_EQ (C ().node[0].run ({"csql", "-u", "dba", "-p", "r682pw", std::string (ha::DB) + "@localhost", "-c", "ALTER USER dba PASSWORD ''"}).status,
+	     0);
   EXPECT_TRUE (ha::until (20, [] { return C ().count (1, "t") == rows; }));	// the slave takes the password change
 }
 
@@ -431,5 +438,5 @@ main (int argc, char **argv)
   std::replace (ha_conf.begin (), ha_conf.end (), ',', '\n');
   const std::string conf = env_or ("FOLD_TEST_HA_CONF", "");
   return fold_test::run_all (argc, argv, new ha::environment (ha_conf.empty () ? ha_conf : ha_conf + "\n",
-	 conf.empty () ? conf : conf + "\n"));
+			     conf.empty () ? conf : conf + "\n"));
 }

@@ -63,9 +63,9 @@
 #include "xasl_unpack_info.hpp"
 
 // under CUBRID_UNIT_TEST_ENABLED: method_callback.cpp, px_scan_task.cpp
-extern void bridge_method_callback_handles (client_session_context * ctx, int *live, int *deferred);
-extern bool bridge_method_callback_count_agrees (client_session_context * ctx);
-extern XASL_UNPACK_INFO *bridge_px_scan_unpack_source (QMGR_QUERY_ENTRY * query_entry, THREAD_ENTRY * main_thread_p);
+extern void bridge_method_callback_handles (client_session_context *ctx, int *live, int *deferred);
+extern bool bridge_method_callback_count_agrees (client_session_context *ctx);
+extern XASL_UNPACK_INFO *bridge_px_scan_unpack_source (QMGR_QUERY_ENTRY *query_entry, THREAD_ENTRY *main_thread_p);
 
 namespace
 {
@@ -199,7 +199,9 @@ namespace
 	  {
 	    return t;
 	  }
-	for (const char *name : { "sp", "dep", "ops", "pw", "cur" })
+	for (const char *name :
+	     { "sp", "dep", "ops", "pw", "cur"
+	     })
 	  {
 	    const std::vector<std::string> from = by_index (m_path.steps[i - 1].state.at (name));
 	    const std::vector<std::string> to = by_index (m_path.steps[i].state.at (name));
@@ -390,7 +392,8 @@ namespace
 	  st.send_error = send (entry, METHOD_REQUEST_CALLBACK, [sql] (packing_packer & packer, cubmem::extensible_block & eb,
 				cubmethod::header & header)
 	  {
-	    packer.set_buffer_and_pack_all (eb, header, std::string (), (int) METHOD_CALLBACK_QUERY_PREPARE, std::string (sql), (int) 0,
+	    packer.set_buffer_and_pack_all (eb, header, std::string (), (int) METHOD_CALLBACK_QUERY_PREPARE, std::string (sql),
+					    (int) 0,
 					    (int) NULL_TRANID);
 	  });
 	  if (st.send_error == NO_ERROR)
@@ -638,7 +641,7 @@ namespace
 		st.query_ahead = true;
 	      }
 	    const std::string until = sp == "dexit" ? "dispatch.done" : "dispatch.in";
-	    if (th.site != until && !(th.site == "dispatch.in" && go_to (th, until, home, "be refused or notified", why)))
+	    if (th.site != until && ! (th.site == "dispatch.in" && go_to (th, until, home, "be refused or notified", why)))
 	      {
 		why += " the call of " + th.name + " is at " + (th.site.empty () ? "no site" : th.site) + ", not at " + until;
 		return false;
@@ -770,10 +773,10 @@ namespace
 		st.error = er_errid ();
 		st.fixed = pgbuf_get_hold_count (th.entry) > 0;
 	      }))
-	      {
-		why = " " + th.name + " did not read its own state";
-		return false;
-	      }
+	    {
+	      why = " " + th.name + " did not read its own state";
+	      return false;
+	    }
 	    const XASL_UNPACK_INFO *unpack_info = get_xasl_unpack_info_ptr (th.entry);
 	    std::map<std::string, std::string> code;
 	    code["dep"] = std::to_string (st.dep);
@@ -806,7 +809,9 @@ namespace
 	      }
 	  }
 	// a use after free, a double delete of a call_info: the code did none
-	for (const char *ghost : { "hUaf", "ciBad", "plUaf" })
+	for (const char *ghost :
+	     { "hUaf", "ciBad", "plUaf"
+	     })
 	  {
 	    if (model.at (ghost) == "TRUE")
 	      {
@@ -840,7 +845,9 @@ namespace
 		const std::string loc = m_process_handler ? "0" : std::to_string (s);
 		// the handler session s uses holds another session's handles (the model's crossH, read from its state)
 		int own = 0, theirs = 0;
-		for (const char *set : { "hq.", "hd." })
+		for (const char *set :
+		     { "hq.", "hd."
+		     })
 		  {
 		    for (const std::string &h : by_comma (model.at (set + loc)))
 		      {

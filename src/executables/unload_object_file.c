@@ -81,7 +81,10 @@
 UNLD_VAR (volatile bool error_occurred = false);
 UNLD_VAR (int g_io_buffer_size = 4096);
 UNLD_VAR (int g_fd_handle = INVALID_FILE_NO);
-UNLD_VAR (char g_fd_name[PATH_MAX] = { 0 });
+UNLD_VAR (char g_fd_name[PATH_MAX] =
+	  {
+	  0});
+
 UNLD_VAR (bool g_multi_thread_mode = false);
 UNLD_VAR (UNLD_THR_PARAM * g_thr_param = NULL);
 UNLD_VAR (int g_sampling_records = -1);
@@ -2296,7 +2299,8 @@ text_print_request_flush (TEXT_OUTPUT * tout, bool force)
   tout->record_cnt++;
   if (force
       || UNIT_TEST_CHOICE ("unload.flush", tout,
-			   head->next || ((head->iosize - head->count) < (((double) head->count / tout->record_cnt) * 1.5))))
+			   head->next
+			   || ((head->iosize - head->count) < (((double) head->count / tout->record_cnt) * 1.5))))
     {
       if (compress)
 	{

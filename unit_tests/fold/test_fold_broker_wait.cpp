@@ -39,7 +39,8 @@ namespace
 
   std::string brokers (const root &r)
   {
-    return r.broker_section (BROKER, 0, "MIN_NUM_APPL_SERVER     =2\nMAX_NUM_APPL_SERVER     =2\nKEEP_CONNECTION         =ON\n");
+    return r.broker_section (BROKER, 0,
+			     "MIN_NUM_APPL_SERVER     =2\nMAX_NUM_APPL_SERVER     =2\nKEEP_CONNECTION         =ON\n");
   }
 
   struct attempt
@@ -55,8 +56,9 @@ namespace
   {
     const auto from = std::chrono::steady_clock::now ();
     driver d;
-    const auto connected = d.connect (R ().db, R ().broker_port, "dba", "", "login_timeout=" + std::to_string (driver_limit_seconds * 1000));
-    attempt a = {(bool) connected, false, 0, connected.message};
+    const auto connected = d.connect (R ().db, R ().broker_port, "dba", "",
+				      "login_timeout=" + std::to_string (driver_limit_seconds * 1000));
+    attempt a = { (bool) connected, false, 0, connected.message};
     if (connected)
       {
 	const auto selected = d.sql ("SELECT 1");
@@ -119,5 +121,5 @@ int
 main (int argc, char **argv)
 {
   return fold_test::run_all (argc, argv, new server_environment ("fbwait", std::string (root::SESSION_PARAMETERS)
-							       + "connection_timeout=2\n", brokers));
+			     + "connection_timeout=2\n", brokers));
 }

@@ -53,7 +53,7 @@
 
 // network_interface_cl.c, work_space.c, under CUBRID_UNIT_TEST_ENABLED
 extern THREAD_ENTRY *bridge_enter_server (void);
-extern void bridge_exit_server (THREAD_ENTRY * thread_p);
+extern void bridge_exit_server (THREAD_ENTRY *thread_p);
 extern bool bridge_ws_area_is_live (void);
 extern int bridge_ws_area_creations (void);
 // network_interface_sr.cpp: how deep the thread is in the server half
@@ -256,7 +256,9 @@ namespace csc_paths
       // the thread of CscSessions a step moves (0: none)
       int thread_of_life (std::size_t i) const
       {
-	for (const char *name : { "pc", "work" })
+	for (const char *name :
+	     { "pc", "work"
+	     })
 	  {
 	    const std::vector<std::string> from = by_index (m_path.steps[i - 1].state.at (name));
 	    const std::vector<std::string> to = by_index (m_path.steps[i].state.at (name));
@@ -565,7 +567,7 @@ namespace csc_paths
 	      connect (th);
 	      db_on_server = 1;	// a request's thread, until it is inside the context
 	      th.error = session_check_session (th.entry, ses.id, ses.secret);
-	    }, IDLE, "take a reference", why) && th.error == NO_ERROR;
+	    }, IDLE, "take a reference", why) &&th.error == NO_ERROR;
 	  }
 	if (action == "AAct")
 	  {
@@ -710,7 +712,8 @@ namespace csc_paths
 		bool kept;
 		const bool unlocked = bridge_session_peek (ses.state, &ref, &adopted, &kept);
 		// the session's pointer to a context the daemon retired goes with the retire; the model clears it with the erase
-		const bool retired = m_thread[m_n + 2].site == "session.uninit.csc_done" && at (model, "tgt", m_n + 2) == std::to_string (c);
+		const bool retired = m_thread[m_n + 2].site == "session.uninit.csc_done"
+				     && at (model, "tgt", m_n + 2) == std::to_string (c);
 		if (std::to_string (ref) != at (model, "ref", c)
 		    || (!retired && (adopted != nullptr) != (at (model, "cscp", c) != "0"))
 		    || unlocked != (at (model, "smx", c) == "0"))
@@ -732,7 +735,8 @@ namespace csc_paths
 	// since the server's boot creates them, the shared areas exist before the model's first session makes them
 	if (model.at ("areaCnt") != "0" && bridge_ws_area_is_live () != (model.at ("areaLive") == "TRUE"))
 	  {
-	    why = std::string (" the shared areas ") + (bridge_ws_area_is_live () ? "exist" : "are gone") + " in the code, areaLive="
+	    why = std::string (" the shared areas ") + (bridge_ws_area_is_live () ? "exist" : "are gone") +
+		  " in the code, areaLive="
 		  + model.at ("areaLive") + " in the model";
 	    return false;
 	  }

@@ -61,10 +61,12 @@ TEST (FoldPlannerConf, PlansOfSessionUnderServerConf)
   ASSERT_FALSE (conf.empty ()) << "an item of one conf (FOLD_TEST_PLANNER_CONF)";
   driver d;
   ASSERT_TRUE (d.connect (R ().db, R ().broker_port, "dba", "", "login_timeout=60000"));
-  for (const char *statement : {"create table p663s (a int primary key, b int)", "create table p663l (a int primary key, b int)",
-				"insert into p663s select rownum, rownum from db_class x, db_class y, db_class z limit 50000",
-				"insert into p663l select rownum, rownum from db_class x, db_class y, db_class z limit 300000",
-				"update statistics on p663s, p663l with fullscan"})
+  for (const char *statement :
+       {"create table p663s (a int primary key, b int)", "create table p663l (a int primary key, b int)",
+	"insert into p663s select rownum, rownum from db_class x, db_class y, db_class z limit 50000",
+	"insert into p663l select rownum, rownum from db_class x, db_class y, db_class z limit 300000",
+	"update statistics on p663s, p663l with fullscan"
+       })
     {
       const auto made = d.sql (statement);
       ASSERT_TRUE (made) << statement << ": " << made.message;
@@ -96,7 +98,7 @@ TEST (FoldPlannerConf, PlansOfSessionUnderServerConf)
   const auto trace = d.sql ("show trace");
   ASSERT_TRUE (trace) << trace.message;
   golden::compare (SUITE, conf + ".executor", std::string (trace.value ().find ("parallel workers") != std::string::npos
-							   ? "parallel workers\n" : "no parallel workers\n"));
+		   ? "parallel workers\n" : "no parallel workers\n"));
   const auto parameters = R ().run ({"cubrid", "paramdump", "-C", R ().db});
   std::string server;
   for (const auto &line : lines (parameters.output))

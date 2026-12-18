@@ -44,7 +44,8 @@ namespace
 
   std::string broker_with (const std::string &more)
   {
-    return R ().broker_section (BROKER, 0, "MIN_NUM_APPL_SERVER=8\nMAX_NUM_APPL_SERVER=8\nSLOW_LOG=OFF\nKEEP_CONNECTION=ON\n" + more);
+    return R ().broker_section (BROKER, 0,
+				"MIN_NUM_APPL_SERVER=8\nMAX_NUM_APPL_SERVER=8\nSLOW_LOG=OFF\nKEEP_CONNECTION=ON\n" + more);
   }
 
   std::string brokers (const root &)
@@ -111,7 +112,8 @@ namespace
     const pid_t child = fork ();
     if (child == 0)
       {
-	std::string url = "cci:cubrid:127.0.0.1:" + std::to_string (R ().broker_port) + ":" + R ().db + ":::?login_timeout=20000";
+	std::string url = "cci:cubrid:127.0.0.1:" + std::to_string (R ().broker_port) + ":" + R ().db +
+			  ":::?login_timeout=20000";
 	std::string user = "u1", password, text = "bindtext-r677";
 	T_CCI_ERROR error = {};
 	const int handle = cci_connect_with_url_ex (url.data (), user.data (), password.data (), &error);
@@ -167,7 +169,8 @@ namespace
       }
     registers.rip = 0;
     registers.orig_rax = (unsigned long long) -1;	// no restart of the system call it was in
-    return ptrace (PTRACE_SETREGS, thread, nullptr, &registers) == 0 && ptrace (PTRACE_DETACH, thread, nullptr, nullptr) == 0;
+    return ptrace (PTRACE_SETREGS, thread, nullptr, &registers) == 0
+	   && ptrace (PTRACE_DETACH, thread, nullptr, nullptr) == 0;
   }
 
   // thread: the server's thread that faults (0: SIGABRT to the process).
@@ -213,7 +216,8 @@ namespace
 	const long number = strtol (call.c_str (), nullptr, 10);
 	seen += entry.path ().filename ().string () + ":" + std::to_string (number) + " ";
 	// read, poll, recvfrom, recvmsg, epoll_wait, ppoll, epoll_pwait: an idle session waits for its next request
-	if (number != SYS_read && number != SYS_poll && number != SYS_recvfrom && number != SYS_recvmsg && number != SYS_epoll_wait
+	if (number != SYS_read && number != SYS_poll && number != SYS_recvfrom && number != SYS_recvmsg
+	    && number != SYS_epoll_wait
 	    && number != SYS_ppoll && number != SYS_epoll_pwait)
 	  {
 	    found.push_back ((pid_t) std::stoi (entry.path ().filename ().string ()));
@@ -302,8 +306,10 @@ TEST_F (FoldSqlLogUnits, OneSessionIsTurnedOnByItsLogFileNumber)
     ASSERT_TRUE (b.sql ("SELECT 'c3-b-" + stage + "' FROM db_root"));
   };
   ASSERT_NO_FATAL_FAILURE (both ("0"));
-  EXPECT_TRUE (std::regex_search (changer ({"999", "SQL_LOG", "ON"}), std::regex ("(^|\n)Invalid cas number : 999(\n|$)")));
-  EXPECT_TRUE (std::regex_search (changer ({R ().db + ":1", "SQL_LOG", "ON"}), std::regex ("(^|\n)Invalid cas number(\n|$)")));
+  EXPECT_TRUE (std::regex_search (changer ({"999", "SQL_LOG", "ON"}),
+				  std::regex ("(^|\n)Invalid cas number : 999(\n|$)")));
+  EXPECT_TRUE (std::regex_search (changer ({R ().db + ":1", "SQL_LOG", "ON"}),
+				  std::regex ("(^|\n)Invalid cas number(\n|$)")));
   EXPECT_NE (changer ({"1", "SLOW_LOG", "ON"}).find ("Only SQL_LOG"), std::string::npos);
   EXPECT_TRUE (said_ok (changer ({"1", "SQL_LOG", "ON"})));
   ASSERT_NO_FATAL_FAILURE (both ("1"));
@@ -318,7 +324,9 @@ TEST_F (FoldSqlLogUnits, OneSessionIsTurnedOnByItsLogFileNumber)
   const auto stages = [] (const std::string &session)
   {
     std::string seen;
-    for (const char *stage : {"0", "1", "2", "3"})
+    for (const char *stage :
+	 {"0", "1", "2", "3"
+	 })
       {
 	seen += std::to_string (logged ("c3-" + session + "-" + stage));
       }
@@ -346,8 +354,9 @@ TEST_F (FoldSqlLogUnits, DyingServerLeavesStatementsInExecution)
   server_again ();
   EXPECT_NE (dump.find ("SQL in execution"), std::string::npos) << dump;
   EXPECT_NE (dump.find ("SELECT SLEEP(?), ?, ?, ? FROM db_root"), std::string::npos) << dump;
-  EXPECT_TRUE (std::regex_search (dump, std::regex ("(^|\n)session [0-9]+ tran [0-9]+ user u1 client 127\\.0\\.0\\.1 broker FUNIT id [0-9]+ sql ",
-						   std::regex::icase))) << dump;
+  EXPECT_TRUE (std::regex_search (dump,
+				  std::regex ("(^|\n)session [0-9]+ tran [0-9]+ user u1 client 127\\.0\\.0\\.1 broker FUNIT id [0-9]+ sql ",
+				      std::regex::icase))) << dump;
   EXPECT_NE (dump.find ("bind 2 : INT 4711"), std::string::npos) << dump;
   EXPECT_NE (dump.find ("bindtext-r677"), std::string::npos) << dump;
   EXPECT_TRUE (std::regex_search (dump, std::regex ("bind 4 : (DATETIME|TIMESTAMP) 2026-12-9 1:2:3"))) << dump;
@@ -370,8 +379,9 @@ TEST_F (FoldSqlLogUnits, CrashOfStatementThreadLeavesStatementsInExecution)
   server_again ();
   EXPECT_NE (dump.find ("SQL in execution"), std::string::npos) << dump;
   EXPECT_NE (dump.find ("SELECT SLEEP(?), ?, ?, ? FROM db_root"), std::string::npos) << dump;
-  EXPECT_TRUE (std::regex_search (dump, std::regex ("(^|\n)session [0-9]+ tran [0-9]+ user u1 client 127\\.0\\.0\\.1 broker FUNIT id [0-9]+ sql ",
-						   std::regex::icase))) << dump;
+  EXPECT_TRUE (std::regex_search (dump,
+				  std::regex ("(^|\n)session [0-9]+ tran [0-9]+ user u1 client 127\\.0\\.0\\.1 broker FUNIT id [0-9]+ sql ",
+				      std::regex::icase))) << dump;
   EXPECT_NE (dump.find ("bind 2 : INT 4711"), std::string::npos) << dump;
   EXPECT_NE (dump.find ("bindtext-r677"), std::string::npos) << dump;
   EXPECT_EQ (dump.find ("idle-marker"), std::string::npos) << dump;
@@ -421,7 +431,8 @@ TEST_F (FoldSqlLogUnits, DyingServerLeavesExecuteArrayBinds)
   const pid_t child = fork ();
   if (child == 0)
     {
-      std::string url = "cci:cubrid:127.0.0.1:" + std::to_string (R ().broker_port) + ":" + R ().db + ":::?login_timeout=20000";
+      std::string url = "cci:cubrid:127.0.0.1:" + std::to_string (R ().broker_port) + ":" + R ().db +
+			":::?login_timeout=20000";
       std::string user = "dba", password;
       T_CCI_ERROR error = {};
       const int handle = cci_connect_with_url_ex (url.data (), user.data (), password.data (), &error);
@@ -454,7 +465,8 @@ TEST_F (FoldSqlLogUnits, DyingServerLeavesBatchStatements)
   const pid_t child = fork ();
   if (child == 0)
     {
-      std::string url = "cci:cubrid:127.0.0.1:" + std::to_string (R ().broker_port) + ":" + R ().db + ":::?login_timeout=20000";
+      std::string url = "cci:cubrid:127.0.0.1:" + std::to_string (R ().broker_port) + ":" + R ().db +
+			":::?login_timeout=20000";
       std::string user = "dba", password;
       T_CCI_ERROR error = {};
       const int handle = cci_connect_with_url_ex (url.data (), user.data (), password.data (), &error);
@@ -472,7 +484,8 @@ TEST_F (FoldSqlLogUnits, DyingServerLeavesBatchStatements)
   const std::string dump = dump_of_killed_server ();
   end_child (child);
   server_again ();
-  EXPECT_NE (dump.find ("\nSELECT SLEEP(60) FROM db_root\nSELECT 'r712-second' FROM db_root\n"), std::string::npos) << dump;
+  EXPECT_NE (dump.find ("\nSELECT SLEEP(60) FROM db_root\nSELECT 'r712-second' FROM db_root\n"),
+	     std::string::npos) << dump;
   EXPECT_EQ (dump.find (std::string (1, '\0')), std::string::npos) << "a NUL in the dump";
 }
 

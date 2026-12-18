@@ -38,7 +38,9 @@ run (void *h, const char *task, void *in)
   fprintf (res, "@%s rc=%d err=%s\n", task, rc, err);
   char *n, *v;
   /* nvplist_t starts with { nvpair **nvpairs; int nvplist_size; int nvplist_leng; } (cm_dep.h); nv_lookup has no bound */
+  /* *INDENT-OFF* */
   int leng = ((struct { void **p; int size; int leng; } *) out)->leng;
+  /* *INDENT-ON* */
   for (int i = 0; i < leng && nv_lookup (out, i, &n, &v) == 1; i++)
     {
       fprintf (res, "%s:%s\n", n ? n : "(null)", v ? v : "(null)");

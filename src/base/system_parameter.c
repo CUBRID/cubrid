@@ -7049,7 +7049,9 @@ sysprm_reload_and_init (const char *db_name, const char *conf_file)
 
 #if defined (SERVER_MODE)
 /* the ini parser works in static buffers: one reader of the parameter files at a time */
+// *INDENT-OFF*
 static std::mutex prm_Ini_mutex;
+// *INDENT-ON*
 
 /* the client values this thread reads instead of the server's (sysprm_set_thread_client_values) */
 // *INDENT-OFF*

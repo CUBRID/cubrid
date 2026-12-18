@@ -130,9 +130,9 @@ namespace
 
 	  node[k].wrap = prefix (holder[k]);
 	  ASSERT_NO_FATAL_FAILURE (node[k].create (ha::DB,
-						   "ha_mode=on\nstored_procedure=no\ncall_stack_dump_activation_list=0\n"
-						   "force_remove_log_archives=no\nlog_max_archives=10\n",
-						   "fh3n" + std::to_string (k + 1)));
+				   "ha_mode=on\nstored_procedure=no\ncall_stack_dump_activation_list=0\n"
+				   "force_remove_log_archives=no\nlog_max_archives=10\n",
+				   "fh3n" + std::to_string (k + 1)));
 	  std::ofstream conf (node[k].dir / "conf" / "cubrid_ha.conf");
 	  conf << "[common]\nha_port_id=" << node[k].port + 50
 	       << "\nha_node_list=hagrp@" << name_of (0) << ":" << name_of (1) << ":" << name_of (2)
@@ -163,7 +163,7 @@ namespace
       ASSERT_TRUE (ha::until (60, [this]
       {
 	return mode (1).find ("is standby") != std::string::npos
-	       && mode (2).find ("is standby") != std::string::npos;
+	&& mode (2).find ("is standby") != std::string::npos;
       })) << mode (1) << mode (2);
     }
 
@@ -358,7 +358,7 @@ TEST (FoldHaIdleClose, SlaveOnlyBrokerIdleSessionsCloseOnFailover)
 	return r.status == 0 && !matching_lines (r.output, " +1 *").empty ();
       }));
       const auto ins = C ().sql (k, "insert into whoami values ('n" + std::to_string (k + 1) + "')",
-				 {"--sysadm", "--write-on-standby"});
+      {"--sysadm", "--write-on-standby"});
       ASSERT_EQ (ins.status, 0) << ins.output;
     }
 
@@ -407,7 +407,7 @@ TEST (FoldHaIdleClose, SlaveOnlyBrokerIdleSessionsCloseOnFailover)
   ASSERT_TRUE (ha::until (30, [&]
   {
     return read_file (jdbc_out_file).find ("\nidle\n") != std::string::npos
-	   && read_file (cci_out_file).find ("\nidle\n") != std::string::npos;
+    && read_file (cci_out_file).find ("\nidle\n") != std::string::npos;
   })) << "jdbc:\n" << read_file (jdbc_out_file) << "\ncci:\n" << read_file (cci_out_file);
 
   // Kill hanode1's master and server (simulating active node crash), wait for one standby to promote.
@@ -447,7 +447,8 @@ TEST (FoldHaIdleClose, SlaveOnlyBrokerIdleSessionsCloseOnFailover)
       }
     return count;
   };
-  EXPECT_TRUE (ha::until (15, [&] { return count_warns () >= 4; })) << "warn lines on n" << (act + 1) << ": " << count_warns ();
+  EXPECT_TRUE (ha::until (15, [&] { return count_warns () >= 4; })) << "warn lines on n" <<
+      (act + 1) << ": " << count_warns ();
 
   // Signal both clients to execute their second SELECT.
   {
@@ -461,13 +462,13 @@ TEST (FoldHaIdleClose, SlaveOnlyBrokerIdleSessionsCloseOnFailover)
   const std::string jdbc_out = read_file (jdbc_out_file);
   const std::string cci_out = read_file (cci_out_file);
   for (const auto &label_out : std::vector<std::pair<std::string, std::string>> {{"jdbc", jdbc_out}, {"cci", cci_out}})
-    {
-      const auto &label = label_out.first;
-      const auto &out = label_out.second;
-      EXPECT_EQ (matching_lines (out, "before [12] n2|before [34] n3").size (), 4u) << label << ":\n" << out;
-      EXPECT_EQ (matching_lines (out, "after [1234] " + want_stb).size (), 4u) << label << " (new active n"
-	  << (act + 1) << ", standby " << want_stb << "):\n" << out;
-    }
+  {
+    const auto &label = label_out.first;
+    const auto &out = label_out.second;
+    EXPECT_EQ (matching_lines (out, "before [12] n2|before [34] n3").size (), 4u) << label << ":\n" << out;
+    EXPECT_EQ (matching_lines (out, "after [1234] " + want_stb).size (), 4u) << label << " (new active n"
+	<< (act + 1) << ", standby " << want_stb << "):\n" << out;
+  }
   EXPECT_GE (count_warns (), 4);
 }
 

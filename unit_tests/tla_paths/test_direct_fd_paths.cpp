@@ -346,7 +346,8 @@ namespace
 	m_ch_site[c] = sched ().advance (ch (c));
 	if (m_ch_site[c] != until)
 	  {
-	    why = " the channel of connection " + std::to_string (c) + " went to " + (m_ch_site[c].empty () ? "no site" : m_ch_site[c])
+	    why = " the channel of connection " + std::to_string (c) + " went to " + (m_ch_site[c].empty () ? "no site" :
+		  m_ch_site[c])
 		  + " to " + what + ", not to " + until;
 	    return false;
 	  }
@@ -521,7 +522,8 @@ namespace
 	    m_refuse = false;
 	    if (!got.empty () || !tool_refused (c, why))
 	      {
-		why = why.empty () ? " the channel of connection " + std::to_string (c) + " went to " + got + " to undo the session start" : why;
+		why = why.empty () ? " the channel of connection " + std::to_string (c) + " went to " + got +
+		      " to undo the session start" : why;
 		return false;
 	      }
 	    const bool ok = (m_ch_site[c] = sched ().site_of (ch (c))) == "adopt.chan.closed"

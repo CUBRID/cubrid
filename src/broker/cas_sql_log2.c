@@ -55,7 +55,11 @@ static CAS_TLS FILE *sql_log2_fp = NULL;
  * shortcut: a session of another server that takes the same SQL log number in the same second as a session that just
  * ended can take the same n and append to that file (each SQL log still names it); a count kept with the number's
  * lock file would make the names unique if two sessions' lines in one file become a problem. */
-static std::atomic<int> log_count { 0 };
+static
+std::atomic < int >
+  log_count
+{
+0};
 #else
 static int log_count = 0;
 static int saved_fd1;

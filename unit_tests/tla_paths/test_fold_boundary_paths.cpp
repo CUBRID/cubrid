@@ -73,7 +73,7 @@
 
 // network_interface_cl.c, under CUBRID_UNIT_TEST_ENABLED
 extern THREAD_ENTRY *bridge_enter_server (void);
-extern void bridge_exit_server (THREAD_ENTRY * thread_p);
+extern void bridge_exit_server (THREAD_ENTRY *thread_p);
 // memory_alloc.c: how deep the thread is in the server half
 extern thread_local unsigned int db_on_server;
 
@@ -175,7 +175,10 @@ namespace
 	end_tran (m_h_entry, m_h_tran);
 	m_s.reset ();
 	end_tran (m_s_entry, m_tran);
-	for (THREAD_ENTRY *e : { m_s_entry, m_h_entry })
+	for (THREAD_ENTRY *e :
+	     {
+		     m_s_entry, m_h_entry
+	     })
 	  {
 	    if (e != nullptr)
 	      {
@@ -427,10 +430,11 @@ namespace
 	      m_lock_result = lock_object (m_s_entry, &m_object, oid_Root_class_oid, S_LOCK, LK_UNCOND_LOCK);
 		m_lock_error = er_errid ();
 	      }, "ask for a lock", why, "suspend.wait"))
-	      {
-		why += " (the lock request returned " + std::to_string (m_lock_result) + " with error " + std::to_string (m_lock_error) + ")";
-		return false;
-	      }
+	    {
+	      why += " (the lock request returned " + std::to_string (m_lock_result) + " with error " + std::to_string (
+		      m_lock_error) + ")";
+	      return false;
+	    }
 	    return true;
 	  }
 	if (action == "OtherErr")
@@ -453,7 +457,8 @@ namespace
 	    // wait was made at, or (the RR lock's wait) to the end of the call's server step
 	    // (a lockhint call whose RR lock failed then sets an error of its own: the model's OtherErr, which the
 	    // code always takes before its exit)
-	    const std::string back = from.at ("rrWait") != "TRUE" ? (m_kind[depth] == "hint" ? "call.entered" : model_path::scheduler::IDLE)
+	    const std::string back = from.at ("rrWait") != "TRUE" ? (m_kind[depth] == "hint" ? "call.entered" :
+				     model_path::scheduler::IDLE)
 				     : m_kind[depth] == "hint" ? "call.lock_failed" : "call.stepped";
 	    if (!advance_s ("suspend.woken", "wake", why))
 	      {
@@ -608,7 +613,8 @@ namespace
 	m_was_aborted = aborted;
 	if ((tdes->trid != m_trid) != aborted)
 	  {
-	    why = std::string (" the transaction was ") + (aborted ? "not " : "") + "rolled back in the code, tran=" + model.at ("tran")
+	    why = std::string (" the transaction was ") + (aborted ? "not " : "") + "rolled back in the code, tran=" +
+		  model.at ("tran")
 		  + " in the model";
 	    return false;
 	  }

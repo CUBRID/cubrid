@@ -58,7 +58,7 @@ extern int bridge_wire_file_op (int op, int handle, int arg1, int arg2, off_t of
 				char *answer, int *answer_size);
 extern CSQL_WIRE_FILE_CHECKER bridge_loaddb_thin_file_checker (const cubload::load_args *args);
 extern CSQL_WIRE_FILE_CHECKER bridge_unloaddb_thin_file_checker (char *input, const char *dirname, char *prefix,
-								  char *hash);
+    char *hash);
 
 namespace
 {
@@ -166,7 +166,7 @@ namespace
 	else
 	  {
 	    csql_wire_set_file_checker (bridge_unloaddb_thin_file_checker (&m_input[0], m_out_dir.c_str (), &m_prefix[0],
-									     &m_hash[0]));
+					&m_hash[0]));
 	  }
 
 	if (op == "read" && !exists (file->second))

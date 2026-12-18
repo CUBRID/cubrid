@@ -53,7 +53,7 @@
 #include <set>
 
 // query_planner.c, under CUBRID_UNIT_TEST_ENABLED
-extern void bridge_qo_plan_dump_cost_params (FILE * output);
+extern void bridge_qo_plan_dump_cost_params (FILE *output);
 
 namespace
 {
@@ -252,41 +252,41 @@ namespace
 	    if (!post (th, [&th, c, parity]
 	    {
 	      er_clear ();
-	      if (c == "cost")
-		{
-		  th.error = qo_plan_set_cost_fn (COST_PLAN, 'i') != NULL ? NO_ERROR : ER_FAILED;
-		}
-	      else
-		{
-		  char assignment[64];
-		  if (parity)
-		    {
-		      // the model's SET that the server's rules refuse and the client's apply: of a client parameter
-		      // that is no session parameter
-		      snprintf (assignment, sizeof (assignment), "auto_restart_server=no");
-		    }
-		  else if (c == "ss")
-		    {
-		      snprintf (assignment, sizeof (assignment), "no_backslash_escapes=%s", values::boot_ss ? "no" : "yes");
-		    }
-		  else if (c == "co")
-		    {
-		      snprintf (assignment, sizeof (assignment), "multi_range_optimization_limit=%d", values::SET_CO);
-		    }
-		  else if (c == "cc")
-		    {
-		      snprintf (assignment, sizeof (assignment), "cost_seq_page=%g", (double) values::SET_CC);
-		    }
-		  else
-		    {
-		      snprintf (assignment, sizeof (assignment), "group_concat_max_len=%d", (int) values::SET_SV);
-		    }
-		  th.error = db_set_system_parameters (assignment);
-		}
-	    }, IDLE, "set a parameter", why))
-	      {
-		return false;
-	      }
+		if (c == "cost")
+		  {
+		    th.error = qo_plan_set_cost_fn (COST_PLAN, 'i') != NULL ? NO_ERROR : ER_FAILED;
+		  }
+		else
+		  {
+		    char assignment[64];
+		    if (parity)
+		      {
+			// the model's SET that the server's rules refuse and the client's apply: of a client parameter
+			// that is no session parameter
+			snprintf (assignment, sizeof (assignment), "auto_restart_server=no");
+		      }
+		    else if (c == "ss")
+		      {
+			snprintf (assignment, sizeof (assignment), "no_backslash_escapes=%s", values::boot_ss ? "no" : "yes");
+		      }
+		    else if (c == "co")
+		      {
+			snprintf (assignment, sizeof (assignment), "multi_range_optimization_limit=%d", values::SET_CO);
+		      }
+		    else if (c == "cc")
+		      {
+			snprintf (assignment, sizeof (assignment), "cost_seq_page=%g", (double) values::SET_CC);
+		      }
+		    else
+		      {
+			snprintf (assignment, sizeof (assignment), "group_concat_max_len=%d", (int) values::SET_SV);
+		      }
+		    th.error = db_set_system_parameters (assignment);
+		  }
+	      }, IDLE, "set a parameter", why))
+	    {
+	      return false;
+	    }
 	    // refused: a server parameter set by a user who is no DBA
 	    const bool refused = th.error != NO_ERROR;
 	    const bool model_refused = (c == "sv" && t != 1 && to.at ("refusedNonDba") == "TRUE"
@@ -308,31 +308,31 @@ namespace
 	    if (!post (th, [&]
 	    {
 	      got.read ();
-	      // setting require_like_escape_character is refused when no_backslash_escapes reads yes
-	      SYSPRM_ASSIGN_VALUE *assignments = NULL;
-	      const bool reads_yes = sysprm_validate_change_parameters ("require_like_escape_character=yes", false,
-									 &assignments) == PRM_ERR_CANNOT_CHANGE;
-	      validator_ss = reads_yes != values::boot_ss;
-	      if (assignments != NULL)
-		{
-		  sysprm_free_assign_values (&assignments);
-		}
-	      // the plan dump reads the cost parameters
-	      char *text = NULL;
-	      size_t size = 0;
-	      FILE *out = open_memstream (&text, &size);
-	      bridge_qo_plan_dump_cost_params (out);
-	      fclose (out);
-	      // it prints the parameters when its check reads one that is not the built-in default
-	      double seq_page = 0;
-	      const bool printed = text != NULL && sscanf (text, "\nCost parameters: cost_seq_page %lg", &seq_page) == 1;
-	      dump_cc = values::conf_has_cc ? !printed || (float) seq_page != values::conf_cc : printed;
-	      free (text);
-	      er_clear ();
-	    }, IDLE, "read its parameters", why))
-	      {
-		return false;
-	      }
+		// setting require_like_escape_character is refused when no_backslash_escapes reads yes
+		SYSPRM_ASSIGN_VALUE *assignments = NULL;
+		const bool reads_yes = sysprm_validate_change_parameters ("require_like_escape_character=yes", false,
+		    &assignments) == PRM_ERR_CANNOT_CHANGE;
+		validator_ss = reads_yes != values::boot_ss;
+		if (assignments != NULL)
+		  {
+		    sysprm_free_assign_values (&assignments);
+		  }
+		// the plan dump reads the cost parameters
+		char *text = NULL;
+		size_t size = 0;
+		FILE *out = open_memstream (&text, &size);
+		bridge_qo_plan_dump_cost_params (out);
+		fclose (out);
+		// it prints the parameters when its check reads one that is not the built-in default
+		double seq_page = 0;
+		const bool printed = text != NULL && sscanf (text, "\nCost parameters: cost_seq_page %lg", &seq_page) == 1;
+		dump_cc = values::conf_has_cc ? !printed || (float) seq_page != values::conf_cc : printed;
+		free (text);
+		er_clear ();
+	      }, IDLE, "read its parameters", why))
+	    {
+	      return false;
+	    }
 	    // prmBad of the model: a read that is not what the session set (or, for sv, what a DBA set)
 	    bool bad = false;
 	    std::string which;
@@ -371,35 +371,35 @@ namespace
 	    if (!post (th, [&th, &xid, &co]
 	    {
 	      er_clear ();
-	      co = prm_get_integer_value (PRM_ID_MULTI_RANGE_OPT_LIMIT);
-	      DB_SESSION *session = db_open_buffer ("SELECT charset FROM db_root WHERE charset >= 0");
-	      th.error = session == NULL ? er_errid () : NO_ERROR;
-	      if (session != NULL)
-		{
-		  const int stmt = db_compile_statement (session);
-		  DB_QUERY_RESULT *result = NULL;
-		  const int rc = stmt < 0 ? stmt : db_execute_and_keep_statement (session, stmt, &result);
-		  if (rc < 0)
-		    {
-		      th.error = rc;
-		    }
-		  else
-		    {
-		      if (session->statements[0]->xasl_id != NULL)
-			{
-			  xid = *session->statements[0]->xasl_id;
-			}
-		      if (result != NULL)
-			{
-			  (void) db_query_end (result);
-			}
-		    }
-		  db_close_session (session);
-		}
-	    }, IDLE, "compile", why))
-	      {
-		return false;
-	      }
+		co = prm_get_integer_value (PRM_ID_MULTI_RANGE_OPT_LIMIT);
+		DB_SESSION *session = db_open_buffer ("SELECT charset FROM db_root WHERE charset >= 0");
+		th.error = session == NULL ? er_errid () : NO_ERROR;
+		if (session != NULL)
+		  {
+		    const int stmt = db_compile_statement (session);
+		    DB_QUERY_RESULT *result = NULL;
+		    const int rc = stmt < 0 ? stmt : db_execute_and_keep_statement (session, stmt, &result);
+		    if (rc < 0)
+		      {
+			th.error = rc;
+		      }
+		    else
+		      {
+			if (session->statements[0]->xasl_id != NULL)
+			  {
+			    xid = *session->statements[0]->xasl_id;
+			  }
+			if (result != NULL)
+			  {
+			    (void) db_query_end (result);
+			  }
+		      }
+		    db_close_session (session);
+		  }
+	      }, IDLE, "compile", why))
+	    {
+	      return false;
+	    }
 	    if (th.error != NO_ERROR || XASL_ID_IS_NULL (&xid))
 	      {
 		why = " the compile of session " + th.name + " got no plan: " + std::to_string (th.error);

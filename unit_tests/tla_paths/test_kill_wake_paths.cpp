@@ -67,7 +67,7 @@
 
 // network_interface_cl.c, under CUBRID_UNIT_TEST_ENABLED
 extern THREAD_ENTRY *bridge_enter_server (void);
-extern void bridge_exit_server (THREAD_ENTRY * thread_p);
+extern void bridge_exit_server (THREAD_ENTRY *thread_p);
 
 namespace
 {
@@ -147,7 +147,10 @@ namespace
 	    logtb_release_tran_index (g_boot_thread, m_tran);
 	    g_boot_thread->tran_index = boot_tran;
 	  }
-	for (THREAD_ENTRY *e : { m_s_entry, m_k_entry, m_a_entry })
+	for (THREAD_ENTRY *e :
+	     {
+		     m_s_entry, m_k_entry, m_a_entry
+	     })
 	  {
 	    if (e != nullptr)
 	      {
@@ -266,7 +269,8 @@ namespace
 	const std::string &action = m_path.steps[i].action;
 	const std::map<std::string, std::string> &to = m_path.steps[i].state;
 
-	if (action == "Send" || action == "Hidden" || action == "Eof" || action == "AAct" || action == "Term" || action == "Idle")
+	if (action == "Send" || action == "Hidden" || action == "Eof" || action == "AAct" || action == "Term"
+	    || action == "Idle")
 	  {
 	    return true;	// the driver's socket, the aborter's decision: marks
 	  }

@@ -267,7 +267,9 @@ namespace
 	: m_path (p)
 	, m_ns (std::atoi (p.constant ("NS").c_str ()))
       {
-	for (const char *name : { "dp", "c" })
+	for (const char *name :
+	     { "dp", "c"
+	     })
 	  {
 	    m_actor[name].reset (new model_path::actor (name));
 	    THREAD_ENTRY **slot = &m_entries[name];
@@ -408,7 +410,9 @@ namespace
       int session_of (std::size_t i) const
       {
 	const std::map<std::string, std::string> &from = m_path.steps[i - 1].state, &to = m_path.steps[i].state;
-	for (const char *var : { "st", "tpc", "wph", "changed", "eff" })
+	for (const char *var :
+	     { "st", "tpc", "wph", "changed", "eff"
+	     })
 	  {
 	    for (int s = 1; s <= m_ns; s++)
 	      {
@@ -729,7 +733,10 @@ namespace
 	    adopt::session_config config;
 	    adopt::session_log_own own;
 	    bool flag;
-	    (void) sched ().inject (sn, [&] () { (void) adopt::bridge_adoption_current_config (&config, &own, &flag); });
+	    (void) sched ().inject (sn, [&] ()
+	    {
+	      (void) adopt::bridge_adoption_current_config (&config, &own, &flag);
+	    });
 	    m_newer = code_q != 0 && (config.seq == code_q || own.seq == code_q);
 	    return true;
 	  }

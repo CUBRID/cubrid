@@ -68,7 +68,9 @@ namespace
 TEST (FoldNoLegacyCs, NoBinaryLinksOrNamesLibcubridcs)
 {
   const fs::path install = R ().install;
-  for (const char *sub : {"bin", "lib"})
+  for (const char *sub :
+       {"bin", "lib"
+       })
     {
       const fs::path dir = install / sub;
       ASSERT_TRUE (fs::is_directory (dir)) << dir;
@@ -118,7 +120,7 @@ TEST (FoldNoLegacyCs, LegacyRequestProtocolIsRefused)
   // Master handshake: magic + DATA_REQUEST (2) + db\0 + client_type (BOOT_CLIENT_CSQL = 3).
   const std::string asked = R ().db + std::string (1, '\0') + raw_client::be32 (3);
   ASSERT_TRUE (send_all (raw_client::packet (std::string ("\x00\x00\x00\x01\x20\x08\x11\x22", 8)
-					     + std::string (24, '\0'))
+			 + std::string (24, '\0'))
 			 + raw_client::packet (raw_client::net_header (1, 2, 1, (int) asked.size ()))
 			 + raw_client::packet (raw_client::net_header (2, 0, 1, (int) asked.size ()))
 			 + raw_client::packet (asked)));

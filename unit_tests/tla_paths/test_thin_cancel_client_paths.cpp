@@ -245,7 +245,7 @@ namespace
       }
 
       bool cancel_to (const char *until, const char *what, std::string &why, std::chrono::milliseconds wait =
-			std::chrono::seconds (5))
+			      std::chrono::seconds (5))
       {
 	m_cx_site = sched ().advance ("cx", wait);
 	if (m_cx_site != until)
@@ -268,7 +268,7 @@ namespace
 	    m_m_site = m_m->post ([this, body] { m_status = bridge_wire_roundtrip (body.data (), (int) body.size ()); });
 	    m_partials = 0;
 	    return m_m_site == "wire.req.sent" || (why = " the request went to " + (m_m_site.empty () ? std::string ("no site")
-		   : m_m_site) + ", not to wire.req.sent", false);
+						   : m_m_site) + ", not to wire.req.sent", false);
 	  }
 	if (action.compare (0, 8, "SrvStart") == 0)
 	  {

@@ -46,53 +46,57 @@ namespace fold_test
 
     inline void end_namespace ()
     {
-      for (pid_t pid : {namespace_network, namespace_holder})
-        {
-	if (pid > 0)
-	  {
-	    kill (pid, SIGKILL);
-	    waitpid (pid, nullptr, 0);
-	  }
-        }
+      for (pid_t pid :
+	   {
+		   namespace_network, namespace_holder
+	   })
+	{
+	  if (pid > 0)
+	    {
+	      kill (pid, SIGKILL);
+	      waitpid (pid, nullptr, 0);
+	    }
+	}
     }
 
     // The process that holds the namespace, made at the first use.
     inline pid_t the_namespace ()
     {
       if (namespace_holder > 0)
-        {
-	return namespace_holder;
-        }
+	{
+	  return namespace_holder;
+	}
       fflush (nullptr);
       namespace_holder = fork ();
       if (namespace_holder == 0)
-        {
-	execlp ("unshare", "unshare", "-r", "-n", "sleep", "600", (char *) nullptr);
-	_exit (127);
-        }
+	{
+	  execlp ("unshare", "unshare", "-r", "-n", "sleep", "600", (char *) nullptr);
+	  _exit (127);
+	}
       atexit (end_namespace);
       for (int i = 0; i < 200 && read_file ("/proc/" + std::to_string (namespace_holder) + "/comm") != "sleep\n"; i++)
-        {
-	usleep (20 * 1000);
-        }
+	{
+	  usleep (20 * 1000);
+	}
       int ready[2];
       if (pipe (ready) != 0)
-        {
-	ADD_FAILURE () << "pipe failed";
-	return namespace_holder;
-        }
+	{
+	  ADD_FAILURE () << "pipe failed";
+	  return namespace_holder;
+	}
       namespace_network = fork ();
       if (namespace_network == 0)
-        {
-	close (ready[0]);
-	const std::string fd = "--ready-fd=" + std::to_string (ready[1]), holder = std::to_string (namespace_holder);
-	if (freopen ("/dev/null", "w", stdout) == nullptr || freopen ("/dev/null", "w", stderr) == nullptr)
-	  {
-	    _exit (126);
-	  }
-	execlp ("slirp4netns", "slirp4netns", "--configure", "--mtu=65520", fd.c_str (), holder.c_str (), "tap0", (char *) nullptr);
-	_exit (127);
-        }
+	{
+	  close (ready[0]);
+	  const std::string fd = "--ready-fd=" + std::to_string (ready[1]), holder = std::to_string (namespace_holder);
+	  if (freopen ("/dev/null", "w", stdout) == nullptr || freopen ("/dev/null", "w", stderr) == nullptr)
+	    {
+	      _exit (126);
+	    }
+	  execlp ("slirp4netns", "slirp4netns", "--configure", "--mtu=65520", fd.c_str (), holder.c_str (), "tap0",
+		  (char *) nullptr);
+	  _exit (127);
+	}
       close (ready[1]);
       char byte = 0;
       struct pollfd p = {ready[0], POLLIN, 0};
@@ -122,7 +126,10 @@ namespace fold_test
 
     inline void end_two_hosts ()
     {
-      for (pid_t pid : {far_holder, near_holder})
+      for (pid_t pid :
+	   {
+		   far_holder, near_holder
+	   })
 	{
 	  if (pid > 0)
 	    {
@@ -173,13 +180,15 @@ namespace fold_test
       far_holder = holder_of ({"nsenter", "-U", "--preserve-credentials", "-t", std::to_string (near_holder), "unshare", "-n", "sleep", "600"});
       const auto in_near = [] (const std::string &ip_command)
       {
-	const std::string line = "nsenter -U -n --preserve-credentials -t " + std::to_string (near_holder) + " /usr/sbin/ip " + ip_command
+	const std::string line = "nsenter -U -n --preserve-credentials -t " + std::to_string (
+					 near_holder) + " /usr/sbin/ip " + ip_command
 				 + " > /dev/null 2>&1";
 	return system (line.c_str ()) == 0;
       };
       const auto in_far = [] (const std::string &ip_command)
       {
-	const std::string line = "nsenter -U -n --preserve-credentials -t " + std::to_string (far_holder) + " /usr/sbin/ip " + ip_command
+	const std::string line = "nsenter -U -n --preserve-credentials -t " + std::to_string (
+					 far_holder) + " /usr/sbin/ip " + ip_command
 				 + " > /dev/null 2>&1";
 	return system (line.c_str ()) == 0;
       };
@@ -204,7 +213,8 @@ namespace fold_test
     {
       const std::string of = "/proc/" + std::to_string (holder) + "/ns/";
       const int user = open ((of + "user").c_str (), O_RDONLY), net = open ((of + "net").c_str (), O_RDONLY);
-      return user >= 0 && net >= 0 && syscall (SYS_setns, user, CLONE_NEWUSER) == 0 && syscall (SYS_setns, net, CLONE_NEWNET) == 0;
+      return user >= 0 && net >= 0 && syscall (SYS_setns, user, CLONE_NEWUSER) == 0
+	     && syscall (SYS_setns, net, CLONE_NEWNET) == 0;
     }
 
     // The calling process (a child with one thread) moves into the namespace.
@@ -212,7 +222,8 @@ namespace fold_test
     {
       const std::string of = "/proc/" + std::to_string (the_namespace ()) + "/ns/";
       const int user = open ((of + "user").c_str (), O_RDONLY), net = open ((of + "net").c_str (), O_RDONLY);
-      return user >= 0 && net >= 0 && syscall (SYS_setns, user, CLONE_NEWUSER) == 0 && syscall (SYS_setns, net, CLONE_NEWNET) == 0;
+      return user >= 0 && net >= 0 && syscall (SYS_setns, user, CLONE_NEWUSER) == 0
+	     && syscall (SYS_setns, net, CLONE_NEWNET) == 0;
     }
   }
 }

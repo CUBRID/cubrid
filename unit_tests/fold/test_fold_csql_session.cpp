@@ -30,7 +30,7 @@ using fold_test::server_environment;
 TEST (FoldCsqlSession, AdminWritesOnStandby)
 {
   const auto r = server_environment::instance ().csql ({"--sysadm", "--write-on-standby", "-c",
-							 "SELECT 'dba-wos' FROM db_root"}, "");
+		 "SELECT 'dba-wos' FROM db_root"}, "");
   EXPECT_EQ (r.status, 0) << r.output;
   EXPECT_NE (r.output.find ("dba-wos"), std::string::npos) << r.output;
 }
@@ -39,11 +39,11 @@ TEST (FoldCsqlSession, AdminWritesOnStandby)
 TEST (FoldCsqlSession, SensitivityLabelGradeCreateAndDrop)
 {
   const auto r = server_environment::instance ().csql ({"-c",
-							 "SELECT COUNT(*) FROM _db_sensitivity_label_grade; "
-							 "CREATE SENSITIVITY LABEL GRADE 'm659g' LEVEL 3; "
-							 "SELECT COUNT(*) FROM _db_sensitivity_label_grade; "
-							 "DROP SENSITIVITY LABEL GRADE 'm659g'; "
-							 "SELECT COUNT(*) FROM _db_sensitivity_label_grade"}, "");
+		 "SELECT COUNT(*) FROM _db_sensitivity_label_grade; "
+		 "CREATE SENSITIVITY LABEL GRADE 'm659g' LEVEL 3; "
+		 "SELECT COUNT(*) FROM _db_sensitivity_label_grade; "
+		 "DROP SENSITIVITY LABEL GRADE 'm659g'; "
+		 "SELECT COUNT(*) FROM _db_sensitivity_label_grade"}, "");
   EXPECT_EQ (r.status, 0) << r.output;
   std::string counts;
   for (const auto &line : matching_lines (r.output, " +[0-9]+ *"))
@@ -58,21 +58,21 @@ TEST (FoldCsqlSession, SensitivityLabelGradeCreateAndDrop)
 TEST (FoldCsqlSession, PreparedStatementAcrossSchemaUndo)
 {
   const auto r = server_environment::instance ().csql ({}, ";autocommit off\n"
-							 "DROP TABLE IF EXISTS m659t;\n"
-							 "CREATE TABLE m659t (a INT);\n"
-							 "COMMIT;\n"
-							 "PREPARE s FROM 'SELECT COUNT(*) FROM m659t WHERE a = ?';\n"
-							 "EXECUTE s USING 1;\n"
-							 "ALTER TABLE m659t ADD COLUMN b INT;\n"
-							 "EXECUTE s USING 1;\n"
-							 "ROLLBACK;\n"
-							 "EXECUTE s USING 1;\n"
-							 "ALTER TABLE m659t ADD COLUMN c VARCHAR;\n"
-							 "EXECUTE s USING 1;\n"
-							 "COMMIT;\n"
-							 "EXECUTE s USING 1;\n"
-							 "DROP TABLE m659t;\n"
-							 "COMMIT;\n");
+		 "DROP TABLE IF EXISTS m659t;\n"
+		 "CREATE TABLE m659t (a INT);\n"
+		 "COMMIT;\n"
+		 "PREPARE s FROM 'SELECT COUNT(*) FROM m659t WHERE a = ?';\n"
+		 "EXECUTE s USING 1;\n"
+		 "ALTER TABLE m659t ADD COLUMN b INT;\n"
+		 "EXECUTE s USING 1;\n"
+		 "ROLLBACK;\n"
+		 "EXECUTE s USING 1;\n"
+		 "ALTER TABLE m659t ADD COLUMN c VARCHAR;\n"
+		 "EXECUTE s USING 1;\n"
+		 "COMMIT;\n"
+		 "EXECUTE s USING 1;\n"
+		 "DROP TABLE m659t;\n"
+		 "COMMIT;\n");
   EXPECT_EQ (r.status, 0) << r.output;
   EXPECT_EQ (matching_lines (r.output, " *0 *").size (), 5u) << r.output;
   EXPECT_EQ (r.output.find ("ERROR"), std::string::npos) << r.output;

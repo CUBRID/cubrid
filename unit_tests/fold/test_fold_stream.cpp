@@ -89,7 +89,7 @@ namespace
     std::string bytes ((size_t) length, '\0');
     for (int i = 0; i < length; i++)
       {
-	bytes[(size_t) i] = (char) ((seed + i) & 0xFF);
+	bytes[ (size_t) i] = (char) ((seed + i) & 0xFF);
       }
     return bytes;
   }
@@ -812,6 +812,6 @@ main (int argc, char **argv)
   };
   const std::string seats = env_or ("FOLD_TEST_MAX_CLIENTS", "");
   return fold_test::run_all (argc, argv, new server_environment ("fstream", std::string (root::SESSION_PARAMETERS)
-							       + (seats.empty () ? "" : "max_clients=" + seats
-								   + "\nreserved_dba_clients=0\n"), brokers));
+			     + (seats.empty () ? "" : "max_clients=" + seats
+				+ "\nreserved_dba_clients=0\n"), brokers));
 }

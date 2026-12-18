@@ -223,8 +223,9 @@ main (int argc, char **argv)
 {
   // no XASL cache: a statement is compiled when it executes, so its plan goes into the file (with a cache, a CAS
   // compiled at prepare and wrote only the compile and execute lines)
-  auto *environment = new server_environment ("fpl2", std::string (root::SESSION_PARAMETERS) + "max_plan_cache_entries=-1\n",
-					      brokers);
+  auto *environment = new server_environment ("fpl2",
+      std::string (root::SESSION_PARAMETERS) + "max_plan_cache_entries=-1\n",
+      brokers);
   // the directory an install has for the plan logs (log/broker/sql_log/query), which a root makes its own
   environment->before_start = [] (root &r)
   {

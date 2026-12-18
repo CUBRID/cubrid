@@ -2000,6 +2000,7 @@ bridge_css_ha_group_stop_flag (const char *args)
   pthread_mutex_unlock (&css_Ha_group_mutex);
   return flag;
 }
+
 /* the arguments of the group the calling thread runs, NULL for another thread */
 const char *
 bridge_css_ha_group_current_args (void)
@@ -2034,6 +2035,7 @@ bridge_css_ha_groups_new_process (void)
   pthread_mutex_unlock (&css_Ha_group_mutex);
   return empty;
 }
+
 /* the applier state table as a server with num_hosts peers has it when it boots: no entry, the server standby */
 int
 bridge_css_ha_applier_reset (int num_hosts)

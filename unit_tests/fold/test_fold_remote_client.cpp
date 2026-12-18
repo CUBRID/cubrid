@@ -101,14 +101,16 @@ namespace
 	auto s = wire::connection::to_port (R ().port, 20, remote::HOST_FROM_NAMESPACE);
 	const std::string asked = db + std::string (1, '\0') + wire::be32 ((uint32_t) client_type);
 	const std::string magic = std::string ("\x00\x00\x00\x01\x20\x08\x11\x22", 8) + std::string (24, '\0');
-	s.send (packet (magic) + packet (net_header (1, 6, 1, (int) asked.size ())) + packet (net_header (2, 0, 1, (int) asked.size ()))
+	s.send (packet (magic) + packet (net_header (1, 6, 1, (int) asked.size ())) + packet (net_header (2, 0, 1,
+		(int) asked.size ()))
 		+ packet (asked));
 	std::string header (10, '\0');
 	memcpy (&header[0], "CUBRK", 5);
 	header[5] = 1;
 	header[6] = (char) (0x40 | 13);
 	header[7] = (char) (0x80 | 0x40);
-	const std::string body = std::string (1, (char) client_type) + std::string (3, '\0') + header + field (db, 32) + field ("dba", 32)
+	const std::string body = std::string (1, (char) client_type) + std::string (3, '\0') + header + field (db,
+				 32) + field ("dba", 32)
 				 + field ("", 32) + field ("thin_util:" + utility, 512) + std::string (20, '\0');
 	s.send (wire::local_frame (wire::OP_DIRECT_CONNECT, body));
 	std::string first = s.read (4);
@@ -173,7 +175,8 @@ namespace
 		const auto named = operations.find (op);
 		said += "ASKED " + (named != operations.end () ? named->second : std::to_string (op)) + " "
 			+ (has_path ? path
-			   : "handle " + std::to_string (handle) + ", " + std::to_string (op == 2 ? (size_t) count : payload.size ()) + " bytes") + "\n";
+			   : "handle " + std::to_string (handle) + ", " + std::to_string (op == 2 ? (size_t) count : payload.size ()) + " bytes") +
+			"\n";
 		std::string data;
 		int answer = 0;
 		if (refuse)
@@ -257,13 +260,15 @@ namespace
   std::string unload_asked (const std::string &directory, const std::string &prefix, bool refuse)
   {
     // an output path; text format, no threads
-    return from_another_host ("unloaddb", {0x1000, 0, 100, 0, 0, -1, 0, 0}, "\n" + directory + "\n" + prefix + "\ndba\nunloaddb\n\n",
+    return from_another_host ("unloaddb", {0x1000, 0, 100, 0, 0, -1, 0, 0}, "\n" + directory + "\n" + prefix +
+			      "\ndba\nunloaddb\n\n",
 			      "18\n/", refuse);
   }
 
   std::string load_asked (const std::string &object_file, bool refuse)
   {
-    return from_another_host ("loaddb", {0, 5000, 10240, 0, 0, 0, 0, 0}, "\n\n\n" + object_file + "\n\n\n\ndba\n/\n", "", refuse);
+    return from_another_host ("loaddb", {0, 5000, 10240, 0, 0, 0, 0, 0}, "\n\n\n" + object_file + "\n\n\n\ndba\n/\n", "",
+			      refuse);
   }
 
   std::string first_lines (const std::string &text, size_t count)

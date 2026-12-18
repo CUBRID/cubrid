@@ -78,7 +78,10 @@ namespace
 	m_dbas = names (p.constant ("Dbas"));
 	m_admins = names (p.constant ("Admins"));
 	m_ssl = names (p.constant ("SSL"));
-	for (const std::set<std::string> *s : { &m_users, &m_dbas, &m_admins })
+	for (const std::set<std::string> *s :
+	     {
+		     &m_users, &m_dbas, &m_admins
+	     })
 	  {
 	    for (const std::string &x : *s)
 	      {

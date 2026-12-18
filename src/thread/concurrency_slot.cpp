@@ -710,8 +710,8 @@ namespace cubthread
 	     * the slot, so no request waits behind an endless run of others. */
 	    waiter = m_request_wait_queue.front ().thread_p;
 	    wake_only = !handoff && UNIT_TEST_CHOICE ("slot.young", waiter,
-				     std::chrono::steady_clock::now () - m_request_wait_queue.front ().arrived_at
-				     < REQUEST_HANDOFF_AGE);
+			std::chrono::steady_clock::now () - m_request_wait_queue.front ().arrived_at
+			< REQUEST_HANDOFF_AGE);
 	    m_request_wait_queue.pop_front ();
 	    if (wake_only)
 	      {

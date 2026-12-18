@@ -1035,8 +1035,7 @@ direct_status_rows (int shm_key, cubconn::adoption::broker_status_row ** rows_p)
 	{
 	  rows = (cubconn::adoption::broker_status_row *) malloc (count * sizeof (*rows));
 	}
-      if (rows == NULL
-	  || recv (fd, rows, count * sizeof (*rows), MSG_WAITALL) != (ssize_t) (count * sizeof (*rows)))
+      if (rows == NULL || recv (fd, rows, count * sizeof (*rows), MSG_WAITALL) != (ssize_t) (count * sizeof (*rows)))
 	{
 	  free (rows);
 	  rows = NULL;
@@ -1376,8 +1375,8 @@ appl_monitor (char *br_vector, double elapsed_time)
 			  continue;
 			}
 		      direct_row_as_info (&rows[j], &session_as_info);
-		      appl_info_display (shm_appl, &session_as_info, i, as_index, &(appl_mnt_olds[appl_offset + as_index]),
-					 current_time, elapsed_time);
+		      appl_info_display (shm_appl, &session_as_info, i, as_index,
+					 &(appl_mnt_olds[appl_offset + as_index]), current_time, elapsed_time);
 		    }
 		  free (rows);
 		  print_newline ();

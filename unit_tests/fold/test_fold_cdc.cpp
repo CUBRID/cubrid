@@ -127,22 +127,22 @@ namespace
 		rc = connect_as ("dba", "");
 		break;
 	      case 'f':
-		{
-		  time_t now = time (nullptr);
-		  rc = cubrid_log_find_lsa (&now, &lsa);
-		}
-		break;
+	      {
+		time_t now = time (nullptr);
+		rc = cubrid_log_find_lsa (&now, &lsa);
+	      }
+	      break;
 	      case 'x':
-		{
-		  CUBRID_LOG_ITEM *items = nullptr;
-		  int count = 0;
-		  rc = cubrid_log_extract (&lsa, &items, &count);
-		  if (rc >= 0 && items != nullptr)
-		    {
-		      cubrid_log_clear_log_item (items);
-		    }
-		}
-		break;
+	      {
+		CUBRID_LOG_ITEM *items = nullptr;
+		int count = 0;
+		rc = cubrid_log_extract (&lsa, &items, &count);
+		if (rc >= 0 && items != nullptr)
+		  {
+		    cubrid_log_clear_log_item (items);
+		  }
+	      }
+	      break;
 	      case 'z':
 		rc = cubrid_log_finalize ();
 		break;
@@ -247,7 +247,8 @@ TEST (FoldCdc, ExtractsChanges)
     {
       all += line + "\n";
     }
-  const std::vector<std::string> expected = {
+  const std::vector<std::string> expected =
+  {
     "DDL create table cdct (a int primary key, b varchar(10))", "DML 0 DBA", "DML 1 DBA", "DML 2 DBA",
     "DDL create table cdcut (q int)"
   };
@@ -317,7 +318,7 @@ main (int argc, char **argv)
 {
   return fold_test::run_all (argc, argv,
 			     new server_environment ("ftcdc", std::string (root::SESSION_PARAMETERS) +
-						     "supplemental_log=1\n"));
+				 "supplemental_log=1\n"));
 }
 
 #else /* FOLD_CDC_SEATS */
@@ -364,7 +365,7 @@ main (int argc, char **argv)
 {
   return fold_test::run_all (argc, argv,
 			     new server_environment ("ftcdcs", std::string (root::SESSION_PARAMETERS) +
-						     "supplemental_log=1\nmax_clients=10\nreserved_dba_clients=0\n"));
+				 "supplemental_log=1\nmax_clients=10\nreserved_dba_clients=0\n"));
 }
 
 #endif /* FOLD_CDC_SEATS */

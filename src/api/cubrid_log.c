@@ -1898,4 +1898,3 @@ cubrid_log_error:
 
   return err_code;
 }
-

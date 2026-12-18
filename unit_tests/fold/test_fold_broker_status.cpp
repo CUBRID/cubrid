@@ -40,7 +40,8 @@ namespace
 
   std::string brokers (const root &r)
   {
-    return r.broker_section (BROKER, 0, "MIN_NUM_APPL_SERVER     =20\nMAX_NUM_APPL_SERVER     =20\nKEEP_CONNECTION         =ON\n");
+    return r.broker_section (BROKER, 0,
+			     "MIN_NUM_APPL_SERVER     =20\nMAX_NUM_APPL_SERVER     =20\nKEEP_CONNECTION         =ON\n");
   }
 
   int lines_like (const std::string &text, const std::string &pattern)
@@ -92,10 +93,12 @@ TEST (FoldBrokerStatus, SessionsAreShownAsRows)
   idle.disconnect ();
 
   EXPECT_EQ (brief.status, 0);
-  EXPECT_EQ (lines_like (brief.output, "        ID   PID                  QPS        LQS   PSIZE STATUS       "), 1) << brief.output;
+  EXPECT_EQ (lines_like (brief.output, "        ID   PID                  QPS        LQS   PSIZE STATUS       "),
+	     1) << brief.output;
   EXPECT_EQ (lines_like (brief.output, "SQL: execute select /\\* jbusy679 \\*/ sleep\\(5\\)"), 1) << brief.output;
   EXPECT_EQ (full.status, 0);
-  EXPECT_EQ (lines_like (full.output, "        ID   PID                  QPS        LQS   PSIZE STATUS          LAST ACCESS TIME .*"), 1)
+  EXPECT_EQ (lines_like (full.output,
+			 "        ID   PID                  QPS        LQS   PSIZE STATUS          LAST ACCESS TIME .*"), 1)
       << full.output;
   EXPECT_EQ (lines_like (full.output, row_of ("BUSY")), 1) << full.output;
   EXPECT_EQ (lines_like (full.output, row_of ("CLIENT_WAIT")), 1) << full.output;
@@ -105,7 +108,9 @@ TEST (FoldBrokerStatus, SessionsAreShownAsRows)
   EXPECT_EQ (lines_like (full.output, ".*(ACCEPTED|HANDOFFS|SLOTS).*"), 0) << full.output;
   // -b: one line for the broker, with the main line's columns and no row of a session
   EXPECT_EQ (brokers_only.status, 0);
-  EXPECT_EQ (lines_like (brokers_only.output, " *NAME +PID +PORT +AS +JQ +TPS +QPS +SELECT +INSERT +UPDATE +DELETE +OTHERS +LONG-T +LONG-Q +ERR-Q +UNIQUE-ERR-Q +#CONNECT +#REJECT *"), 1)
+  EXPECT_EQ (lines_like (brokers_only.output,
+			 " *NAME +PID +PORT +AS +JQ +TPS +QPS +SELECT +INSERT +UPDATE +DELETE +OTHERS +LONG-T +LONG-Q +ERR-Q +UNIQUE-ERR-Q +#CONNECT +#REJECT *"),
+	     1)
       << brokers_only.output;
   EXPECT_EQ (lines_like (brokers_only.output, "\\* +fbstat +[0-9]+ +[0-9]+ +[0-9]+ .*"), 1) << brokers_only.output;
   EXPECT_EQ (lines_like (brokers_only.output, ".*(BUSY|_WAIT).*"), 0) << brokers_only.output;
@@ -145,6 +150,6 @@ main (int argc, char **argv)
 {
   const std::string seats = env_or ("FOLD_TEST_MAX_CLIENTS", "");
   return fold_test::run_all (argc, argv, new server_environment ("fbstat", std::string (root::SESSION_PARAMETERS)
-							       + (seats.empty () ? "" : "max_clients=" + seats
-								   + "\nreserved_dba_clients=0\n"), brokers));
+			     + (seats.empty () ? "" : "max_clients=" + seats
+				+ "\nreserved_dba_clients=0\n"), brokers));
 }

@@ -314,7 +314,10 @@ namespace
 	cubconn::adoption::stop ();
 	m_w.reset ();
 	m_x.reset ();
-	for (THREAD_ENTRY *e : { m_w_entry, m_x_entry })
+	for (THREAD_ENTRY *e :
+	     {
+		     m_w_entry, m_x_entry
+	     })
 	  {
 	    if (e != nullptr)
 	      {
@@ -392,7 +395,8 @@ namespace
 	char head[8];
 	char reply[CAS_CONNECTION_REPLY_SIZE];
 	if (!send_frame (ses.tool, cubconn::adoption::msg_op::DIRECT_CONNECT, &body, sizeof (body))
-	    || !read_exact (ses.tool, &accept, sizeof (accept)) || accept.op != (unsigned int) cubconn::adoption::msg_op::DIRECT_ACCEPT
+	    || !read_exact (ses.tool, &accept, sizeof (accept))
+	    || accept.op != (unsigned int) cubconn::adoption::msg_op::DIRECT_ACCEPT
 	    || !read_exact (ses.tool, head, 8) || !read_exact (ses.tool, reply, sizeof (reply)))
 	  {
 	    why = " the session " + ses.name + " was not made";
@@ -669,15 +673,15 @@ namespace
 	    if (!serve (ses, request (CAS_FC_GET_DB_VERSION).c (1), [oid, name] ()
 	    {
 	      MOP mop = db_find_class (name.c_str ());
-	      if (mop != NULL)
-		{
-		  *oid = *WS_OID (mop);
-		}
+		if (mop != NULL)
+		  {
+		    *oid = *WS_OID (mop);
+		  }
 	      }, reply, why) || OID_ISNULL (oid))
-	      {
-		m_setup = " no class " + name + why;
-		return false;
-	      }
+	    {
+	      m_setup = " no class " + name + why;
+	      return false;
+	    }
 	  }
 	for (int c = 1; c <= m_nc; c++)
 	  {
@@ -794,7 +798,7 @@ namespace
 	    ses.mop.clear ();
 	    ses.aut = yields (i, s);
 	    ses.ender = ses.name;
-	    if (!(ses.aut ? handoff (s, ses, false, why) : connect (ses, why)))
+	    if (! (ses.aut ? handoff (s, ses, false, why) : connect (ses, why)))
 	      {
 		return false;
 	      }
@@ -803,11 +807,11 @@ namespace
 	    if (!serve (ses, request (CAS_FC_GET_DB_VERSION).c (1), [sp] ()
 	    {
 	      sp->ctx = csc_current ();
-	      sp->tran = tm_Tran_index;
+		sp->tran = tm_Tran_index;
 	      }, reply, why))
-	      {
-		return false;
-	      }
+	    {
+	      return false;
+	    }
 	    ses.st = "run";
 	    return true;
 	  }
@@ -884,14 +888,14 @@ namespace
 	    if (!serve (ses, request (CAS_FC_GET_DB_VERSION).c (1), [mop] ()
 	    {
 	      TP_DOMAIN *d = tp_domain_construct (DB_TYPE_OBJECT, mop, 0, 0, NULL);
-	      if (d != NULL)
-		{
-		  (void) tp_domain_cache (d);
-		}
+		if (d != NULL)
+		  {
+		    (void) tp_domain_cache (d);
+		  }
 	      }, reply, why))
-	      {
-		return false;
-	      }
+	    {
+	      return false;
+	    }
 	    // a trace reject's event: whether this resolution made a node
 	    const auto ev = to.find ("ev_ins");
 	    const bool inserted = ses.ctx != nullptr && bridge_tp_session_nodes (ses.ctx, mop) > before;
@@ -992,7 +996,7 @@ namespace
 	    (void) getsockname (ses.tool, (struct sockaddr *) &local, &len);
 	    bool yielded = false;
 	    for (int tries = 0; tries < 50
-		 && !(yielded = cubconn::adoption::bridge_adoption_yield_idle (ntohs (local.sin_port))); tries++)
+		 && ! (yielded = cubconn::adoption::bridge_adoption_yield_idle (ntohs (local.sin_port))); tries++)
 	      {
 		usleep (20 * 1000);
 	      }
@@ -1033,11 +1037,11 @@ namespace
 	    if (!serve (ses, request (CAS_FC_GET_DB_VERSION).c (1), [sp] ()
 	    {
 	      sp->ctx = csc_current ();
-	      sp->tran = tm_Tran_index;
+		sp->tran = tm_Tran_index;
 	      }, reply, why))
-	      {
-		return false;
-	      }
+	    {
+	      return false;
+	    }
 	    if (ses.ctx != kept)
 	      {
 		why = " the resumed session runs in another context than the one it kept";

@@ -286,5 +286,5 @@ int
 main (int argc, char **argv)
 {
   return fold_test::run_all (argc, argv, new server_environment ("fhand", std::string (root::SESSION_PARAMETERS)
-							       + "max_clients=10\nreserved_dba_clients=0\n", brokers));
+			     + "max_clients=10\nreserved_dba_clients=0\n", brokers));
 }

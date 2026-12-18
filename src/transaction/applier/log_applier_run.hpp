@@ -55,7 +55,7 @@ enum la_run_module
 extern thread_local __attribute__ ((tls_model ("initial-exec"))) void **la_Run_modules;
 // *INDENT-ON*
 
-extern void la_run_register_module (la_run_module module, void *(*create) (void), void (*destroy) (void *));
+extern void la_run_register_module (la_run_module module, void * (*create) (void), void (*destroy) (void *));
 
 /* a module's registration of its part T, as a file variable of the module */
 template < typename T > struct la_run_module_part
@@ -85,7 +85,7 @@ extern void **la_run_process_modules (void);
 
 /* a thread of the run (a worker, the apply info thread): a thread of the server that works for the run of the calling
  * thread, in its HA thread group, with its parameters and its error log file */
-extern int la_run_thread_create (pthread_t * tid, void *(*body) (void *), void *arg);
+extern int la_run_thread_create (pthread_t *tid, void * (*body) (void *), void *arg);
 #define LA_THREAD_CREATE(tid, body, arg) la_run_thread_create ((tid), (body), (arg))
 
 /* the session of a worker or of the apply info thread, what db_restart_sub () and db_shutdown_sub () are to a

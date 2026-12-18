@@ -414,14 +414,17 @@ namespace
 	{
 	  std::unique_lock<std::mutex> lock (m_end_mutex);
 	  if (!m_end_cv.wait_for (lock, std::chrono::seconds (20), [this] { return m_ended; }))
-	    {
-	      std::cout << "teardown did not end in 20 s; exiting with the verdict" << std::endl;
-	      std::cout.flush ();
-	      _exit (::testing::Test::HasFailure () ? 1 : 0);
-	    }
+	  {
+	    std::cout << "teardown did not end in 20 s; exiting with the verdict" << std::endl;
+	    std::cout.flush ();
+	    _exit (::testing::Test::HasFailure () ? 1 : 0);
+	  }
 	});
 	model_path::scheduler::instance ().uninstall ();
-	for (int fd : { m_l_fd, m_n_fd })
+	for (int fd :
+	     {
+		     m_l_fd, m_n_fd
+	     })
 	  {
 	    if (fd >= 0)
 	      {
@@ -439,7 +442,10 @@ namespace
 	  {
 	    cubconn::adoption::stop ();
 	  }
-	for (THREAD_ENTRY *e : { m_m_entry, m_f_entry, m_x_entry })
+	for (THREAD_ENTRY *e :
+	     {
+		     m_m_entry, m_f_entry, m_x_entry
+	     })
 	  {
 	    if (e != nullptr)
 	      {
@@ -1072,7 +1078,7 @@ namespace
 		return fail (why, kv.first + " is " + kv.second + " in the code, " + it->second + " in the model");
 	      }
 	  }
-	if (l_pc () != lpc && !(lpc == "gone" && !m_l_in && m_l_site == "adopt.finish.erased"))
+	if (l_pc () != lpc && ! (lpc == "gone" && !m_l_in && m_l_site == "adopt.finish.erased"))
 	  {
 	    return fail (why, "l is at " + (m_l_site.empty () ? std::string ("no site") : m_l_site) + " (lpc " + l_pc ()
 			 + "), the model at lpc=" + lpc);

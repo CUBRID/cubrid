@@ -465,7 +465,9 @@ namespace
 	  }
 	g_driver = nullptr;
 	m_tool.reset ();
-	for (const char *f : { "/classes", "/tf_objects", "/tf_unloaddb.log", "/obj" })
+	for (const char *f :
+	     { "/classes", "/tf_objects", "/tf_unloaddb.log", "/obj"
+	     })
 	  {
 	    (void) unlink ((m_dir + f).c_str ());
 	  }
@@ -618,7 +620,9 @@ namespace
 	  {
 	    return "NextRead";
 	  }
-	for (const char *th : { "S", "W" })
+	for (const char *th :
+	     { "S", "W"
+	     })
 	  {
 	    const std::string k = std::string ("w.") + th;
 	    if (!changed (k))
@@ -1004,7 +1008,8 @@ namespace
 	if (name == "SRunEnq")
 	  {
 	    return go ("S", { "unload.p.flush_last" }, plan (), why, { "unload.s.fetch", "unload.s.fetching",
-		       "unload.s.add", "unload.p.row" });
+		       "unload.s.add", "unload.p.row"
+								     });
 	  }
 	if (name == "SEnq")
 	  {
@@ -1029,12 +1034,14 @@ namespace
 	      {
 		// the mutant no_join: the session thread goes on to the object file's close without the join
 		return go ("S", { WANT }, pl, why, { "unload.s.fetch", "unload.s.fetching", "unload.s.term",
-			   "unload.s.bcast", "unload.s.join", "unload.s.rest", "unload.s.rested", "unload.s.srest",
-			   "unload.s.wterm", "unload.q.full", "unload.s.sfail", "unload.s.wjoin", "unload.s.leave" });
+						     "unload.s.bcast", "unload.s.join", "unload.s.rest", "unload.s.rested", "unload.s.srest",
+						     "unload.s.wterm", "unload.q.full", "unload.s.sfail", "unload.s.wjoin", "unload.s.leave"
+						   });
 	      }
 	    return go ("S", { "unload.s.wjoin" }, pl, why, { "unload.s.fetch", "unload.s.fetching", "unload.s.term",
 		       "unload.s.bcast", "unload.s.join", "unload.s.rest", "unload.s.rested", "unload.s.srest",
-		       "unload.s.wterm", "unload.q.full", "unload.s.sfail" });
+		       "unload.s.wterm", "unload.q.full", "unload.s.sfail"
+							   });
 	  }
 	if (name == "SJoin")
 	  {
@@ -1104,7 +1111,7 @@ namespace
 	  {
 	    return go ("W", { "unload.t.end" }, plan (), why, { "unload.w.loop", "unload.w.flush", "unload.w.wait",
 		       "unload.w.exit"
-		     });
+							      });
 	  }
 
 	// a frame on the wire
@@ -1322,7 +1329,9 @@ namespace
       bool moves_a_stuck_process (std::string &why)
       {
 	const auto &steps = m_path.steps;
-	for (const char *who : { "S", "W" })
+	for (const char *who :
+	     { "S", "W"
+	     })
 	  {
 	    const std::string pc = std::string ("pc") + who, wk = std::string ("w.") + who;
 	    bool acts = false;

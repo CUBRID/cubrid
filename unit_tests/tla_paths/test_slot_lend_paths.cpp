@@ -391,7 +391,9 @@ namespace
       // book the slots an actor's step put in flight (popped waiters) or took out of flight
       void book (const model_path::step &from, const model_path::step &to, const std::string &actor)
       {
-	for (const char *var : { "fly", "poke" })
+	for (const char *var :
+	     { "fly", "poke"
+	     })
 	  {
 	    std::set<std::string> a = tokens (from.state, var), b = tokens (to.state, var);
 	    for (const std::string &t : b)

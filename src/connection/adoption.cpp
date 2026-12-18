@@ -2001,7 +2001,7 @@ namespace cubconn
       const bool log_copier = ch.remote && client_type == DB_CLIENT_TYPE_LOG_COPIER;
       const char *const url = body.db_info + SRV_CON_DBNAME_SIZE + SRV_CON_DBUSER_SIZE + SRV_CON_DBPASSWD_SIZE;
       const bool cdc = client_type == DB_CLIENT_TYPE_DEFAULT
-	&& strncmp (url, CDC_CONNECT_URL_PREFIX, sizeof (CDC_CONNECT_URL_PREFIX) - 1) == 0;
+		       && strncmp (url, CDC_CONNECT_URL_PREFIX, sizeof (CDC_CONNECT_URL_PREFIX) - 1) == 0;
       if (!BOOT_CSQL_CLIENT_TYPE (client_type) && !BOOT_THIN_UTILITY_CLIENT_TYPE (client_type) && !log_copier && !cdc)
 	{
 	  reject.reason = (std::int32_t) reject_reason::NOT_AUTHORIZED;
@@ -2012,7 +2012,7 @@ namespace cubconn
       /* the admission of boot_check_client_admission () goes by the peer's address, which the session's
        * socketless conn entry does not have */
       const bool peer_near = UNIT_TEST_CHOICE ("adopt.peer_near", &ch,
-					       !ch.remote || css_peer_is_this_host (ch.fd) || css_is_ha_node_address (ch.fd));
+			     !ch.remote || css_peer_is_this_host (ch.fd) || css_is_ha_node_address (ch.fd));
       struct sockaddr_in peer;
       socklen_t peer_len = sizeof (peer);
       std::memset (&peer, 0, sizeof (peer));
@@ -2343,7 +2343,8 @@ namespace cubconn
       reply.count = (std::uint32_t) std::min<std::size_t> (picked, page);
       reply.more = picked > page ? 1 : 0;
       std::memcpy (buffer, &reply, sizeof (reply));
-      (void) send_message (ch, msg_op::SESSION_STATUS_REPLY, buffer, sizeof (reply) + reply.count * sizeof (session_stat_row));
+      (void) send_message (ch, msg_op::SESSION_STATUS_REPLY, buffer,
+			   sizeof (reply) + reply.count * sizeof (session_stat_row));
       free (buffer);
       UNIT_TEST_STEP ("status.reply.sent");
     }

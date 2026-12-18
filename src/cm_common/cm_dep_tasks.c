@@ -257,7 +257,20 @@ static const struct
   const char *name;
 } cm_auth_names[] =
 {
-  {1, "SELECT"}, {2, "INSERT"}, {4, "UPDATE"}, {8, "DELETE"}, {16, "ALTER"}, {32, "INDEX"}, {64, "EXECUTE"}
+  {
+  1, "SELECT"},
+  {
+  2, "INSERT"},
+  {
+  4, "UPDATE"},
+  {
+  8, "DELETE"},
+  {
+  16, "ALTER"},
+  {
+  32, "INDEX"},
+  {
+  64, "EXECUTE"}
 };
 
 #define CM_AUTH_ALL 127
@@ -269,12 +282,62 @@ static const struct
   const char *name;
 } cm_type_names[] =
 {
-  {"INTEGER", "integer"}, {"FLOAT", "float"}, {"DOUBLE", "double"}, {"STRING", "character varying"},
-  {"OBJECT", "object"}, {"SET", "set"}, {"MULTISET", "multiset"}, {"SEQUENCE", "sequence"}, {"ELO", "*elo*"},
-  {"TIME", "time"}, {"TIMESTAMP", "timestamp"}, {"DATE", "date"}, {"MONETARY", "monetary"}, {"SHORT", "smallint"},
-  {"NUMERIC", "numeric"}, {"BIT", "bit"}, {"VARBIT", "bit varying"}, {"CHAR", "character"}, {"BIGINT", "bigint"},
-  {"DATETIME", "datetime"}, {"BLOB", "blob"}, {"CLOB", "clob"}, {"ENUM", "enum"}, {"TIMESTAMPTZ", "timestamptz"},
-  {"TIMESTAMPLTZ", "timestampltz"}, {"DATETIMETZ", "datetimetz"}, {"DATETIMELTZ", "datetimeltz"}, {"JSON", "json"}
+  {
+  "INTEGER", "integer"},
+  {
+  "FLOAT", "float"},
+  {
+  "DOUBLE", "double"},
+  {
+  "STRING", "character varying"},
+  {
+  "OBJECT", "object"},
+  {
+  "SET", "set"},
+  {
+  "MULTISET", "multiset"},
+  {
+  "SEQUENCE", "sequence"},
+  {
+  "ELO", "*elo*"},
+  {
+  "TIME", "time"},
+  {
+  "TIMESTAMP", "timestamp"},
+  {
+  "DATE", "date"},
+  {
+  "MONETARY", "monetary"},
+  {
+  "SHORT", "smallint"},
+  {
+  "NUMERIC", "numeric"},
+  {
+  "BIT", "bit"},
+  {
+  "VARBIT", "bit varying"},
+  {
+  "CHAR", "character"},
+  {
+  "BIGINT", "bigint"},
+  {
+  "DATETIME", "datetime"},
+  {
+  "BLOB", "blob"},
+  {
+  "CLOB", "clob"},
+  {
+  "ENUM", "enum"},
+  {
+  "TIMESTAMPTZ", "timestamptz"},
+  {
+  "TIMESTAMPLTZ", "timestampltz"},
+  {
+  "DATETIMETZ", "datetimetz"},
+  {
+  "DATETIMELTZ", "datetimeltz"},
+  {
+  "JSON", "json"}
 };
 
 /* the default expressions a column can have (db_default_expression_string): the API gave them no default value */
@@ -447,7 +510,8 @@ cm_direct_connect (const char *db_name, const char *user, const char *passwd, ch
   memcpy (body.driver_header, SRV_CON_CLIENT_MAGIC_STR, SRV_CON_CLIENT_MAGIC_LEN);
   body.driver_header[SRV_CON_MSG_IDX_CLIENT_TYPE] = (char) CAS_CLIENT_CCI;
   body.driver_header[SRV_CON_MSG_IDX_PROTO_VERSION] = (char) CAS_PROTO_PACK_CURRENT_NET_VER;
-  body.driver_header[SRV_CON_MSG_IDX_FUNCTION_FLAG] = (char) (BROKER_RENEWED_ERROR_CODE | BROKER_SUPPORT_HOLDABLE_RESULT);
+  body.driver_header[SRV_CON_MSG_IDX_FUNCTION_FLAG] =
+    (char) (BROKER_RENEWED_ERROR_CODE | BROKER_SUPPORT_HOLDABLE_RESULT);
   cm_copy_field (body.db_info, SRV_CON_DBNAME_SIZE, db_name);
   cm_copy_field (body.db_info + SRV_CON_DBNAME_SIZE, SRV_CON_DBUSER_SIZE, user);
   cm_copy_field (body.db_info + SRV_CON_DBNAME_SIZE + SRV_CON_DBUSER_SIZE, SRV_CON_DBPASSWD_SIZE, passwd);
@@ -810,9 +874,11 @@ cm_db_find_class (int con, const char *unique_name, CM_CLASS * cls, char *_dbmt_
   memset (cls, 0, sizeof (*cls));
   snprintf (sql, sizeof (sql),
 	    "SELECT " CM_UNIQUE_NAME_EXPR ("[is_system_class]", "[owner_name]", "[class_name]") ", [owner_name], "
-	    "[class_name], [is_system_class], [class_type] FROM [db_class] WHERE " CM_UNIQUE_NAME_EXPR ("[is_system_class]",
-		"[owner_name]", "[class_name]") " = LOWER ('%s') OR " CM_UNIQUE_NAME_EXPR ("[is_system_class]",
-		"[owner_name]", "[class_name]") " = '%s'",
+	    "[class_name], [is_system_class], [class_type] FROM [db_class] WHERE "
+	    CM_UNIQUE_NAME_EXPR ("[is_system_class]", "[owner_name]",
+				 "[class_name]") " = LOWER ('%s') OR " CM_UNIQUE_NAME_EXPR ("[is_system_class]",
+											    "[owner_name]",
+											    "[class_name]") " = '%s'",
 	    cm_sql_quote (unique_name, q, sizeof (q)), q);
   if (cm_db_query (con, sql, cm_class_row, cls, _dbmt_error) < 0)
     {
@@ -1013,10 +1079,34 @@ cm_set_value_string (const char *type, const char *s, char *out, size_t size)
     const char *prefix;
   } quoted[] =
   {
-    {"CHAR", "'"}, {"STRING", "'"}, {"DATE", "date '"}, {"TIME", "time '"}, {"TIMESTAMP", "timestamp '"},
-    {"TIMESTAMPTZ", "timestamptz '"}, {"TIMESTAMPLTZ", "timestampltz '"}, {"DATETIME", "datetime '"},
-    {"DATETIMETZ", "datetimetz '"}, {"DATETIMELTZ", "datetimeltz '"}, {"BIT", "X'"}, {"VARBIT", "X'"},
-    {"BLOB", "BLOB'"}, {"CLOB", "CLOB'"}
+    {
+    "CHAR", "'"},
+    {
+    "STRING", "'"},
+    {
+    "DATE", "date '"},
+    {
+    "TIME", "time '"},
+    {
+    "TIMESTAMP", "timestamp '"},
+    {
+    "TIMESTAMPTZ", "timestamptz '"},
+    {
+    "TIMESTAMPLTZ", "timestampltz '"},
+    {
+    "DATETIME", "datetime '"},
+    {
+    "DATETIMETZ", "datetimetz '"},
+    {
+    "DATETIMELTZ", "datetimeltz '"},
+    {
+    "BIT", "X'"},
+    {
+    "VARBIT", "X'"},
+    {
+    "BLOB", "BLOB'"},
+    {
+    "CLOB", "CLOB'"}
   };
   char value[CM_VALUE_MAX + 1];
 
@@ -1403,7 +1493,8 @@ cm_ts_class_info (nvplist * in, nvplist * out, char *_dbmt_error)
 		   "CASE WHEN [c].[is_system_class] = 1 THEN 'YES' ELSE 'NO' END, "
 		   "CASE [c].[class_type] WHEN 1 THEN 'VCLASS' ELSE 'CLASS' END FROM [_db_class] [c] "
 		   "ORDER BY [c].[class_of]" :
-		   "SELECT " CM_UNIQUE_NAME_EXPR ("[is_system_class]", "[owner_name]", "[class_name]") ", [owner_name], "
+		   "SELECT " CM_UNIQUE_NAME_EXPR ("[is_system_class]", "[owner_name]",
+						  "[class_name]") ", [owner_name], "
 		   "[class_name], [is_system_class], [class_type] FROM [db_class]", cm_class_list_row, &list,
 		   _dbmt_error) < 0)
     {
@@ -1832,8 +1923,7 @@ cm_name_row (int req, void *arg)
   if (list->count == list->size)
     {
       int size = list->size > 0 ? list->size * 2 : 32;
-      char (*p)[CM_NAME_MAX] =
-	(char (*)[CM_NAME_MAX]) realloc (list->name, sizeof (list->name[0]) * size);
+      char (*p)[CM_NAME_MAX] = (char (*)[CM_NAME_MAX]) realloc (list->name, sizeof (list->name[0]) * size);
       if (p == NULL)
 	{
 	  return -1;
@@ -1994,13 +2084,13 @@ cm_db_class_detail (int con, const CM_CLASS * cls, const char *dbname, nvplist *
       if (cm_is_set_type (a->domain.type))
 	{
 	  snprintf (sql, sizeof (sql), "SELECT [e].[data_type], [e].[prec], [e].[scale], "
-		    "NVL ((SELECT " CM_UNIQUE_NAME_EXPR ("[d].[is_system_class]", "[d].[owner_name]", "[d].[class_name]")
+		    "NVL ((SELECT " CM_UNIQUE_NAME_EXPR ("[d].[is_system_class]", "[d].[owner_name]",
+							 "[d].[class_name]")
 		    " FROM [db_class] [d] WHERE [d].[class_name] = [e].[domain_class_name] "
 		    "AND [d].[owner_name] = [e].[domain_owner_name]), "
 		    "LOWER ([e].[domain_owner_name]) || '.' || [e].[domain_class_name]) FROM [db_attr_setdomain_elm] [e] "
 		    "WHERE [e].[attr_name] = '%s' AND [e].[class_name] = '%s' AND [e].[owner_name] = '%s' "
-		    "AND [e].[attr_type] = '%s'",
-		    cm_sql_quote (a->name, name, sizeof (name)), qn, qo,
+		    "AND [e].[attr_type] = '%s'", cm_sql_quote (a->name, name, sizeof (name)), qn, qo,
 		    a->is_class ? "CLASS" : (a->is_shared ? "SHARED" : "INSTANCE"));
 	  if (cm_db_query (con, sql, cm_domain_list_row, &a->elems, _dbmt_error) < 0)
 	    {
@@ -2033,8 +2123,8 @@ cm_db_class_detail (int con, const CM_CLASS * cls, const char *dbname, nvplist *
 
   nvp.out = out;
   nvp.name = "methodfile";
-  snprintf (sql, sizeof (sql), "SELECT [path_name] FROM [db_meth_file] WHERE [class_name] = '%s' AND [owner_name] = '%s'",
-	    qn, qo);
+  snprintf (sql, sizeof (sql),
+	    "SELECT [path_name] FROM [db_meth_file] WHERE [class_name] = '%s' AND [owner_name] = '%s'", qn, qo);
   if (cm_db_query (con, sql, cm_nvp_row, &nvp, _dbmt_error) < 0)
     {
       goto end;
@@ -2105,8 +2195,7 @@ cm_db_class_detail (int con, const CM_CLASS * cls, const char *dbname, nvplist *
 	      if (l->count == l->size)
 		{
 		  int size = l->size > 0 ? l->size * 2 : 32;
-		  char (*p)[CM_NAME_MAX] =
-		    (char (*)[CM_NAME_MAX]) realloc (l->name, sizeof (l->name[0]) * size);
+		  char (*p)[CM_NAME_MAX] = (char (*)[CM_NAME_MAX]) realloc (l->name, sizeof (l->name[0]) * size);
 		  if (p == NULL)
 		    {
 		      goto end;
@@ -2521,7 +2610,8 @@ cm_ts_update_user (nvplist * req, nvplist * res, char *_dbmt_error)
 	    {
 	      continue;
 	    }
-	  snprintf (sql, sizeof (sql), "ALTER USER [%s] %s MEMBERS [%s]", g, pass == 0 ? "DROP" : "ADD", new_db_user_name);
+	  snprintf (sql, sizeof (sql), "ALTER USER [%s] %s MEMBERS [%s]", g, pass == 0 ? "DROP" : "ADD",
+		    new_db_user_name);
 	  if (cm_db_exec (con, sql, &err) < 0)
 	    {
 	      cm_db_error (&err, _dbmt_error);
@@ -2716,7 +2806,8 @@ cm_user_out (CM_USER_OUT * u, const char *name, const char *id)
   cm_sql_quote (name, q, sizeof (q));
   nv_add_nvp (u->out, "open", "groups");
   /* the groups in the order of the user's set of them for DBA; the view has their names only */
-  snprintf (sql, sizeof (sql), u->dba ? "SELECT [g].[name] FROM [_db_user] [u], TABLE ([u].[direct_groups]) AS [t] ([g]) "
+  snprintf (sql, sizeof (sql),
+	    u->dba ? "SELECT [g].[name] FROM [_db_user] [u], TABLE ([u].[direct_groups]) AS [t] ([g]) "
 	    "WHERE [u].[name] = '%s'" : "SELECT [g] FROM [db_user] [u], TABLE ([u].[direct_groups]) AS [t] ([g]) "
 	    "WHERE [u].[name] = '%s'", q);
   if (cm_db_query (u->con, sql, cm_nvp_row, &nvp, u->err) < 0)
@@ -2802,7 +2893,10 @@ cm_ts_userinfo (nvplist * in, nvplist * out, char *_dbmt_error)
   u.dba = cm_db_is_dba (con);
   /* the users in the order db_get_all_objects () gave them, the heap's reversed; the view shows what the login may
    * see */
-  CM_NAME_LIST names = { NULL, 0, 0 }, ids = { NULL, 0, 0 };
+  CM_NAME_LIST names = { NULL, 0, 0 }
+  , ids =
+  {
+  NULL, 0, 0};
   int ret = ERR_NO_ERROR;
   if (cm_db_query (con, u.dba ? "SELECT [name] FROM [_db_user]" : "SELECT [name] FROM [db_user]", cm_name_row, &names,
 		   _dbmt_error) < 0

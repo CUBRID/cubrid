@@ -51,7 +51,8 @@ namespace
   std::string brokers (const root &r)
   {
     const std::string tls = "MIN_NUM_APPL_SERVER=2\nMAX_NUM_APPL_SERVER=2\nSSL=ON\n";
-    return r.broker_section ("SSLNONE", NONE, tls) + r.broker_section ("SSLDEF", DEF, tls + "DIRECT_HANDOFF_SSL_DB=" + r.db + "\n");
+    return r.broker_section ("SSLNONE", NONE, tls) + r.broker_section ("SSLDEF", DEF,
+	   tls + "DIRECT_HANDOFF_SSL_DB=" + r.db + "\n");
   }
 
   int port (int broker)
@@ -92,7 +93,8 @@ namespace
     std::string header (SRV_CON_CLIENT_MAGIC_STR_SSL, SRV_CON_CLIENT_MAGIC_LEN);
     header += (char) CAS_CLIENT_JDBC;
     header += (char) (CAS_PROTO_INDICATOR | PROTOCOL_V13);
-    header += (char) (BROKER_RENEWED_ERROR_CODE | BROKER_SUPPORT_HOLDABLE_RESULT | (names ? BROKER_SSL_DBNAME_BEFORE_TLS : 0));
+    header += (char) (BROKER_RENEWED_ERROR_CODE | BROKER_SUPPORT_HOLDABLE_RESULT | (names ? BROKER_SSL_DBNAME_BEFORE_TLS :
+		      0));
     header += std::string (2, '\0');
     const auto reply = [fd] ()
     {
@@ -145,7 +147,9 @@ TEST_F (FoldSslDatabases, NamedDatabaseIsReachedOverTls)
 TEST_F (FoldSslDatabases, UnknownDatabaseIsDevelopsConnectError)
 {
   const std::string unknown = select_one (NONE, "nosuchdb");
-  EXPECT_EQ (unknown.rfind ("CONNECT ERR -677 Failed to connect to database server, 'nosuchdb', on the following host(s): localhost", 0), 0u)
+  EXPECT_EQ (
+	  unknown.rfind ("CONNECT ERR -677 Failed to connect to database server, 'nosuchdb', on the following host(s): localhost",
+			 0), 0u)
       << unknown;
   EXPECT_EQ (ssl_replies (NONE, true, "nosuchdb"), (std::vector<std::string> {REQUEST, std::to_string (SRV_CON_SSL_ERROR_FOLLOWS)}));
 }

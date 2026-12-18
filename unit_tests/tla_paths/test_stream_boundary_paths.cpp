@@ -94,7 +94,8 @@ extern void bridge_ux_stream_state (bool *deferred_auto_commit, bool *release_co
 extern bool bridge_session_stream_peek (struct session_state *state_p, bool *has_upload, int *client_id, bool *in_use,
 					bool *abort_pending, int *handles);
 extern int bridge_stream_download_lists (void);
-extern int bridge_ux_resume_client (int client_type, const char *db_name, const char *db_user, const char *program_name);
+extern int bridge_ux_resume_client (int client_type, const char *db_name, const char *db_user,
+				    const char *program_name);
 // network_interface_sr.cpp: how deep the thread is in the server half
 extern thread_local unsigned int db_on_server;
 
@@ -589,7 +590,8 @@ namespace
 	  }
 	if (m_site != until)
 	  {
-	    why = std::string (" the thread went to ") + (m_site.empty () ? "no site" : m_site) + " to " + what + ", not to " + until;
+	    why = std::string (" the thread went to ") + (m_site.empty () ? "no site" : m_site) + " to " + what + ", not to " +
+		  until;
 	    return false;
 	  }
 	return true;
@@ -696,7 +698,7 @@ namespace
 		return false;
 	      }
 	    m_site = model_path::scheduler::instance ().inject (ses.name, [&ses] { session_end_stream_session (ses.entry); },
-								std::chrono::seconds (3));
+		     std::chrono::seconds (3));
 	    if (m_site.empty () && to.at ("badSelfWait") == "TRUE")
 	      {
 		return true;	// the model's thread waits for the slot it holds: so does the code's
@@ -752,7 +754,7 @@ namespace
 		if (refused != (model.at ("er") != "ok"))
 		  {
 		    why = " the download's request " + std::string (refused ? "failed" : "succeeded") + " in the code (" + std::to_string (
-			    result_of (ses.reply)) + "), er=" + model.at ("er") + " in the model";
+				  result_of (ses.reply)) + "), er=" + model.at ("er") + " in the model";
 		    return false;
 		  }
 	      }
@@ -771,7 +773,8 @@ namespace
 	const bool intr = logtb_get_check_interrupt (ses.entry) && LOG_FIND_TDES (ses.tran)->interrupt != 0;
 	// an open reserves the slot and makes its session after: the model's EnterSrv is both
 	const bool opening = pc == "in_srv" && op == "init";
-	code = std::string ("srvUp=") + (srv_up || (opening && in_use) ? "TRUE" : "FALSE") + " srvUser=" + (in_use ? "TRUE" : "FALSE")
+	code = std::string ("srvUp=") + (srv_up || (opening
+					 && in_use) ? "TRUE" : "FALSE") + " srvUser=" + (in_use ? "TRUE" : "FALSE")
 	       + " srvPend=" + (pending ? "TRUE" : "FALSE") + " tdesIntr=" + (intr ? "TRUE" : "FALSE");
 	want = "srvUp=" + model.at ("srvUp") + " srvUser=" + model.at ("srvUser") + " srvPend=" + model.at ("srvPend")
 	       + " tdesIntr=" + model.at ("tdesIntr");

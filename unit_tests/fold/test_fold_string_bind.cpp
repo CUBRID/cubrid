@@ -92,7 +92,9 @@ namespace
 TEST_F (FoldStringBind, BindTakesSessionCollation)
 {
   std::string text = probe (d, "abc");
-  for (const char *names : {"set names utf8 collate utf8_en_ci", "set names utf8 collate utf8_bin", "set names iso88591"})
+  for (const char *names :
+       {"set names utf8 collate utf8_en_ci", "set names utf8 collate utf8_bin", "set names iso88591"
+       })
     {
       text += line (d, names);
       text += probe (d, "abc");
@@ -115,7 +117,8 @@ TEST_F (FoldStringBind, InvalidUtf8IsRefused)
 TEST_F (FoldStringBind, StringsOfInsertAndArrayExecute)
 {
   std::string text = line (d, "drop table if exists sbind");
-  text += line (d, "create table sbind (k int, a varchar(20), b varchar(20) collate utf8_en_ci, c char(5) collate utf8_bin)");
+  text += line (d,
+		"create table sbind (k int, a varchar(20), b varchar(20) collate utf8_en_ci, c char(5) collate utf8_bin)");
   text += line (d, "insert into sbind values (1, ?, ?, ?)", {"Abc", "aBC", "x"});
 
   T_CCI_ERROR error = {};

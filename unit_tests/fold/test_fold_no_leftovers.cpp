@@ -51,7 +51,8 @@ TEST (FoldNoLeftovers, NothingOfTheRunIsLeft)
 	}
     }
   // the shared memory of the slots' brokers (a broker that was killed leaves it)
-  const int base = std::stoi (env_or ("FOLD_TEST_BROKER_BASE", "0")), slots = std::stoi (env_or ("FOLD_TEST_PORT_SLOTS", "0"));
+  const int base = std::stoi (env_or ("FOLD_TEST_BROKER_BASE", "0")), slots = std::stoi (env_or ("FOLD_TEST_PORT_SLOTS",
+		   "0"));
   for (int slot = 0; base > 0 && slot < slots; slot++)
     {
       root of_slot;

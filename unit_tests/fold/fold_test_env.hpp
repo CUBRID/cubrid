@@ -160,13 +160,16 @@ namespace fold_test
 	db = name;
 
 	// one root per port: the ctest item holds the port, so no other process uses this directory
-	dir = fs::path (env_or ("FOLD_TEST_RUN_DIR", "")) / ((directory_stem.empty () ? name : directory_stem) + "-" + std::to_string (port));
+	dir = fs::path (env_or ("FOLD_TEST_RUN_DIR",
+				"")) / ((directory_stem.empty () ? name : directory_stem) + "-" + std::to_string (port));
 	// a unix socket path holds 108 bytes, and the socket files live under tmp/ and var/CUBRID_SOCK/
 	ASSERT_LT (dir.string ().size (), 60u) << "FOLD_TEST_RUN_DIR is too long: " << dir;
 	sweep_port_slot ();
 	destroy_processes ();
 	fs::remove_all (dir);
-	for (const char *own : {"conf", "var", "log", "tmp", "databases"})
+	for (const char *own :
+	     {"conf", "var", "log", "tmp", "databases"
+	     })
 	  {
 	    fs::create_directories (dir / own);
 	  }
@@ -322,7 +325,8 @@ namespace fold_test
 	  }
 	// a namespace holder of a killed test binary (fold_test_remote.hpp, fold_test_ha.hpp) carries the item's
 	// environment
-	const std::string port_mark = "FOLD_TEST_PORT=" + env_or ("FOLD_TEST_PORT", "0"), dir_mark = "FOLD_TEST_RUN_DIR=" + run_dir.string ();
+	const std::string port_mark = "FOLD_TEST_PORT=" + env_or ("FOLD_TEST_PORT", "0"),
+			  dir_mark = "FOLD_TEST_RUN_DIR=" + run_dir.string ();
 	for (const auto &entry : fs::directory_iterator ("/proc"))
 	  {
 	    const std::string name = entry.path ().filename ().string ();
@@ -335,7 +339,8 @@ namespace fold_test
 	    const std::string stat = read_file (entry.path () / "stat");
 	    const size_t after_name = stat.rfind (')');
 	    int parent = 0;
-	    if (after_name == std::string::npos || sscanf (stat.c_str () + after_name + 1, " %*c %d", &parent) != 1 || parent == getpid ())
+	    if (after_name == std::string::npos || sscanf (stat.c_str () + after_name + 1, " %*c %d", &parent) != 1
+		|| parent == getpid ())
 	      {
 		continue;
 	      }
@@ -567,7 +572,9 @@ namespace fold_test
 	    || setenv ("CUBRID_TMP", (dir / "tmp").c_str (), 1) != 0
 	    || setenv ("PATH", path.c_str (), 1) != 0
 	    || setenv ("LC_ALL", "C", 1) != 0
-	    || (foreign && setenv ("LD_LIBRARY_PATH", ((install / "lib").string () + ":" + (install / "cci" / "lib").string ()).c_str (), 1) != 0)
+	    || (foreign
+		&& setenv ("LD_LIBRARY_PATH", ((install / "lib").string () + ":" + (install / "cci" / "lib").string ()).c_str (),
+			   1) != 0)
 	    || (memcheck && (setenv ("MALLOC_CHECK_", "3", 1) != 0 || setenv ("MALLOC_PERTURB_", "165", 1) != 0)))
 	  {
 	    return false;
@@ -713,7 +720,9 @@ namespace fold_test
 	    return;
 	  }
 	// cub_master first: an HA node's heartbeat starts a server that was killed again
-	for (const char *program : {"cub_master", "cub_broker", "cub_cas", "cub_admin", "cub_server", "cub_pl"})
+	for (const char *program :
+	     {"cub_master", "cub_broker", "cub_cas", "cub_admin", "cub_server", "cub_pl"
+	     })
 	  {
 	    pid_t pid;
 	    for (int tries = 0; tries < 100 && (pid = find_process (program)) > 0; tries++)
@@ -910,7 +919,7 @@ namespace fold_test
       std::this_thread::sleep_for (std::chrono::seconds (std::stoi (env_or ("FOLD_TEST_STACKS_AFTER", "50"))));
       const auto daemons_at = std::chrono::steady_clock::now () + std::chrono::seconds (4);
       const std::string self = std::to_string (getpid ()), root_mark = "CUBRID=" + env_or ("FOLD_TEST_RUN_DIR", "") + "/",
-			slot = "-" + env_or ("FOLD_TEST_PORT", "0");
+      slot = "-" + env_or ("FOLD_TEST_PORT", "0");
       std::vector<std::string> pids = {self}, daemons;
       fprintf (stderr, "fold_test: process %s still runs; its children and the programs of its roots:\n", self.c_str ());
       for (const auto &entry : fs::directory_iterator ("/proc"))

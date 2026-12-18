@@ -93,9 +93,10 @@ namespace fold_test
 	      ASSERT_TRUE (in (k, "hostname " + name_of (k)));
 	      ASSERT_TRUE (in (k, "mount --bind " + hosts.string () + " /etc/hosts"));
 	      node[k].wrap = prefix (k);
-	      ASSERT_NO_FATAL_FAILURE (node[k].create (DB, "ha_mode=on\nstored_procedure=no\ncall_stack_dump_activation_list=0\nforce_remove_log_archives=no\nlog_max_archives=10\n"
-						       + extra_conf,
-						       "fhan" + std::to_string (k + 1)));
+	      ASSERT_NO_FATAL_FAILURE (node[k].create (DB,
+				       "ha_mode=on\nstored_procedure=no\ncall_stack_dump_activation_list=0\nforce_remove_log_archives=no\nlog_max_archives=10\n"
+				       + extra_conf,
+				       "fhan" + std::to_string (k + 1)));
 	      std::ofstream conf (node[k].dir / "conf" / "cubrid_ha.conf");
 	      conf << "[common]\nha_port_id=" << node[k].port + 50 << "\nha_node_list=hagrp@" << name_of (0) << ":" << name_of (1)
 		   << "\nha_db_list=" << DB << "\nha_copy_sync_mode=sync:sync\n"
@@ -148,7 +149,8 @@ namespace fold_test
 	// The lines of `heartbeat status` for the server and its two groups, sorted.
 	std::vector<std::string> processes (int k) const
 	{
-	  auto found = matching_lines (node[k].run ({"cubrid", "heartbeat", "status"}).output, " +(Applylogdb|Copylogdb|Server) .*");
+	  auto found = matching_lines (node[k].run ({"cubrid", "heartbeat", "status"}).output,
+				       " +(Applylogdb|Copylogdb|Server) .*");
 	  std::sort (found.begin (), found.end ());
 	  return found;
 	}
@@ -177,7 +179,8 @@ namespace fold_test
 	      text.replace (at, node[k].dir.string ().size (), "ROOT");
 	    }
 	  text = std::regex_replace (text, std::regex ("pid [0-9]+"), "pid N");
-	  text = std::regex_replace (text, std::regex ("[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]+ (AM|PM) [0-9/]+ \\([0-9]+\\)"), "TIME");
+	  text = std::regex_replace (text, std::regex ("[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]+ (AM|PM) [0-9/]+ \\([0-9]+\\)"),
+				     "TIME");
 	  text = std::regex_replace (text, std::regex ("[0-9]+ \\| +[0-9]+"), "LSA");
 	  text = std::regex_replace (text, std::regex ("\\([0-9.]+ sec\\)"), "(T sec)");
 	  text = std::regex_replace (text, std::regex ("(Commit count +: )[0-9]+"), "$1N");

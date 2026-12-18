@@ -126,7 +126,9 @@ namespace
       explicit cdc_session_driver (const model_path::path &p)
 	: m_path (p)
       {
-	for (const char *set : { "CdcS", "NonDba", "Other" })
+	for (const char *set :
+	     { "CdcS", "NonDba", "Other"
+	     })
 	  {
 	    for (const std::string &name : names (p.constant (set)))
 	      {

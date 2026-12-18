@@ -1051,8 +1051,7 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential)
     }
   OID_INIT_TEMPID ();
 
-  sm_init (&boot_Server_credential.root_class_oid, &boot_Server_credential.root_class_hfid,
-	   !BOOT_INIT_SHARED_MODULES);
+  sm_init (&boot_Server_credential.root_class_oid, &boot_Server_credential.root_class_hfid, !BOOT_INIT_SHARED_MODULES);
   au_init ();			/* initialize authorization globals */
 
   /* start authorization and make sure the logged in user has access */

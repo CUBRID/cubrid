@@ -372,7 +372,9 @@ static UNLD_RUN_TLS unld_obj_vars *unld_Obj = NULL;
 #define unload_Class_nfetchers (unld_Obj->unload_Class_nfetchers)
 #define unload_Fetchers (unld_Obj->unload_Fetchers)
 /* the thread entry of a fetcher thread of -t, NULL on any other thread */
+// *INDENT-OFF*
 static UNLD_RUN_TLS cubthread::entry * unload_Fetcher_entry = NULL;
+// *INDENT-ON*
 
 void
 extract_objects_run_vars (bool begin)
@@ -2130,7 +2132,8 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
 		}
 #if defined (SERVER_MODE)
 	      else if (UNIT_TEST_STEP ("unload.s.add"), nparts == 1
-		       && UNIT_TEST_CHOICE ("unload.list_full", g_uci->cparea_lst_ref, g_uci->cparea_lst_ref->is_full ()))
+		       && UNIT_TEST_CHOICE ("unload.list_full", g_uci->cparea_lst_ref,
+					    g_uci->cparea_lst_ref->is_full ()))
 		{
 		  /* the extractors are behind: rather than wait for room, the session's thread, the class's lone fetcher,
 		   * prints the area itself (the fetchers of -t wait in add (): the session's output is not theirs) */
@@ -2632,7 +2635,8 @@ unload_fetchers_start (int nfetchers)
     {
       UNIT_TEST_STEP ("fetch.p.create");
       if (!UNIT_TEST_CHOICE ("fetch.f.create", &unload_Fetchers.slots[i], true)
-	  || pthread_create (&unload_Fetchers.slots[i].tid, NULL, unload_fetcher_thread, &unload_Fetchers.slots[i]) != 0)
+	  || pthread_create (&unload_Fetchers.slots[i].tid, NULL, unload_fetcher_thread,
+			     &unload_Fetchers.slots[i]) != 0)
 	{
 	  unload_Fetchers.slots[i].tid = INVALID_THREAD_ID;
 	  error = ER_FAILED;
@@ -4354,9 +4358,9 @@ init_thread_param (const char *output_dirname, int nthreads)
   if (!util_server_tool_files ())
 #endif
     if (stat (output_dirname, &stbuf) != -1)
-    {
-      _blksize = stbuf.st_blksize;
-    }
+      {
+	_blksize = stbuf.st_blksize;
+      }
 #endif /* WINDOWS */
 
   int writer_q_size = 0;
@@ -4498,8 +4502,8 @@ bridge_unload_run (void **obj_vars, void **file_vars)
 /* the state the run's threads share, read under the locks that guard it; the class's part only while its threads
  * run (the session thread is in process_class) */
 void
-bridge_unload_state (void *obj_vars, void *file_vars, bool *ext_term, bool *wr_term, bool *err, bool *signaled,
-		     bool *broadcasted, int *used)
+bridge_unload_state (void *obj_vars, void *file_vars, bool * ext_term, bool * wr_term, bool * err, bool * signaled,
+		     bool * broadcasted, int *used)
 {
   unld_obj_vars *saved_obj = unld_Obj;
   unld_file_vars *saved_file = unld_File;
@@ -4523,7 +4527,7 @@ bridge_unload_state (void *obj_vars, void *file_vars, bool *ext_term, bool *wr_t
  * thread is in process_class; the room is set first when set_room is positive), read under the locks that guard them */
 void
 bridge_unload_fetchers (void *obj_vars, void *file_vars, int set_room, bool read_list, int *job, int *nbusy,
-			int *nactive, bool *quit, int *nstarted, int *fetch_error, bool *err, int *used)
+			int *nactive, bool * quit, int *nstarted, int *fetch_error, bool * err, int *used)
 {
   unld_obj_vars *saved_obj = unld_Obj;
   unld_file_vars *saved_file = unld_File;

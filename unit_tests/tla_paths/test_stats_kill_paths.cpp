@@ -275,7 +275,9 @@ namespace
 	: m_path (p)
 	, m_ns (std::atoi (p.constant ("NS").c_str ()))
       {
-	for (const char *name : { "dp", "rd", "k" })
+	for (const char *name :
+	     { "dp", "rd", "k"
+	     })
 	  {
 	    m_actor[name].reset (new model_path::actor (name));
 	    THREAD_ENTRY **slot = &m_entries[name];
@@ -503,8 +505,11 @@ namespace
       bool binding_of (int k, int &fd, int &users, bool &closing, int &tran)
       {
 	bool got = false;
-	(void) sched ().inject ("s" + std::to_string (k), [&] () { got = adopt::bridge_adoption_current_binding (&fd, &users, &closing, &tran); },
-				std::chrono::milliseconds (500));
+	(void) sched ().inject ("s" + std::to_string (k), [&] ()
+	{
+	  got = adopt::bridge_adoption_current_binding (&fd, &users, &closing, &tran);
+	},
+	std::chrono::milliseconds (500));
 	return got;
       }
 
@@ -604,7 +609,8 @@ namespace
 	  }
 	if (a == "SReqA")
 	  {
-	    return at_site (sn, "stat.count.a", sched ().inject (sn, [] { update_query_execution_count (as_info, CUBRID_STMT_SELECT); }), why);
+	    return at_site (sn, "stat.count.a", sched ().inject (sn, [] { update_query_execution_count (as_info, CUBRID_STMT_SELECT); }),
+			    why);
 	  }
 	if (a == "SReqB")
 	  {
@@ -643,7 +649,8 @@ namespace
 	    m_reading = true;
 	    adopt::session_stat_row *rows = m_rows.data ();
 	    const std::size_t max = m_rows.size ();
-	    return at_site ("rd", "status.scan.begun", m_actor["rd"]->post ([rows, max] { (void) adopt::registry_stats_snapshot (rows, max); }), why);
+	    return at_site ("rd", "status.scan.begun", m_actor["rd"]->post ([rows, max] { (void) adopt::registry_stats_snapshot (rows, max); }),
+			    why);
 	  }
 	if (a == "RRow")
 	  {
@@ -700,7 +707,8 @@ namespace
 		  }
 	      }
 	    m_killing = true;
-	    return at_site ("k", "skill.locked", m_actor["k"]->post ([tran] { (void) adopt::registry_shutdown_session (tran); }), why);
+	    return at_site ("k", "skill.locked", m_actor["k"]->post ([tran] { (void) adopt::registry_shutdown_session (tran); }),
+			    why);
 	  }
 	if (a == "KPin")
 	  {

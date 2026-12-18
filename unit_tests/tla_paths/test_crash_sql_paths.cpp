@@ -339,7 +339,7 @@ namespace
 	    const unsigned int id = (unsigned int) s;
 	    return at_site (sn, "crash.ident", m_actor[sn]->post ([id] { cas_server_crash_slot_session (id, 10 + (int) id); }),
 			    why)
-		   && at_site (sn, model_path::scheduler::IDLE, sched ().advance (sn), why);
+		   &&at_site (sn, model_path::scheduler::IDLE, sched ().advance (sn), why);
 	  }
 	if (a == "Begin")
 	  {
@@ -377,7 +377,7 @@ namespace
 	if (a == "Clear")
 	  {
 	    return at_site (sn, "crash.clear", m_actor[sn]->post ([] { cas_server_crash_sql_end (); }), why)
-		   && at_site (sn, model_path::scheduler::IDLE, sched ().advance (sn), why);
+		   &&at_site (sn, model_path::scheduler::IDLE, sched ().advance (sn), why);
 	  }
 	if (a == "Free" || a == "Forget")
 	  {
@@ -396,8 +396,8 @@ namespace
 	  {
 	    // cas_server_crash_slot_end takes the statement away first (cas_server_crash_sql_end), then frees the node
 	    return at_site (sn, "crash.clear", m_actor[sn]->post ([] { bridge_crash_slot_end (); }), why)
-		   && at_site (sn, "crash.release", sched ().advance (sn), why)
-		   && at_site (sn, model_path::scheduler::IDLE, sched ().advance (sn), why);
+		   &&at_site (sn, "crash.release", sched ().advance (sn), why)
+		   &&at_site (sn, model_path::scheduler::IDLE, sched ().advance (sn), why);
 	  }
 	if (a == "Crash")
 	  {
@@ -544,28 +544,28 @@ namespace
 	{
 	  return std::string (in_use[n] != 0 ? "TRUE" : "FALSE");
 	}), why)
-	&& expect (want, "ident", per_node ([&ident] (int n)
+	&&expect (want, "ident", per_node ([&ident] (int n)
 	{
 	  return std::to_string (ident[n]);
 	}), why)
-	&& expect (want, "nlen", per_node ([&len] (int n)
+	&&expect (want, "nlen", per_node ([&len] (int n)
 	{
 	  return std::to_string (len[n]);
 	}), why)
-	&& expect (want, "nptr", per_node ([&ptr] (int n)
+	&&expect (want, "nptr", per_node ([&ptr] (int n)
 	{
 	  return std::to_string (ptr[n]);
 	}), why)
-	&& expect (want, "valid", set_text (valid), why)
-	&& expect (want, "otext", per_node ([this] (int n)
+	&&expect (want, "valid", set_text (valid), why)
+	&&expect (want, "otext", per_node ([this] (int n)
 	{
 	  return std::to_string (m_otext[n]);
 	}), why)
-	&& expect (want, "owho", per_node ([this] (int n)
+	&&expect (want, "owho", per_node ([this] (int n)
 	{
 	  return std::to_string (m_owho[n]);
 	}), why)
-	&& expect (want, "fault", fault ? "TRUE" : "FALSE", why);
+	&&expect (want, "fault", fault ? "TRUE" : "FALSE", why);
 	// a handler that read a freed node ends the process (the model's done): its place is not compared then
 	return ok && (fault || (expect (want, "hpc", handler_place (), why)
 				&& (want.at ("hpc") == "off" || want.at ("hpc") == "pick" || want.at ("hpc") == "done"
