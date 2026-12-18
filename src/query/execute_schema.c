@@ -282,12 +282,24 @@ struct db_value_slist
   DB_VALUE *max;		/* max range for partition */
 };
 
+/* the LOB directory of a LOB attribute: <hfid of the class>_<attribute id> */
+typedef struct lob_attr_dir LOB_ATTR_DIR;
+struct lob_attr_dir
+{
+  MOP class_mop;
+  HFID hfid;
+  int attrid;
+};
+
 static int drop_class_name (const char *name, bool is_cascade_constraints);
 static int check_procedure_grantable (MOP proc_mop);
 
 static int do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter);
 static int lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count);
-static int lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name);
+static int lob_collect_attr_dirs (MOP class_mop, LOB_ATTR_DIR ** dirs, int *dir_count);
+static int lob_collect_attr_dirs_of_class (MOP class_mop, DB_OBJLIST ** visited, LOB_ATTR_DIR ** dirs, int *dir_count,
+					   int *dir_capacity);
+static int lob_remove_dropped_attr_dirs (const LOB_ATTR_DIR * dirs, int dir_count);
 static int do_alter_clause_rename_entity (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_clause_add_index (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter,
@@ -424,6 +436,11 @@ static const char *get_attr_name (PT_NODE * attribute);
 static int do_add_attribute (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * atts, PT_NODE * constraints,
 			     bool error_on_not_normal);
 static int do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, DB_QUERY_TYPE * column);
+static int do_take_view_attribute_default (PARSER_CONTEXT * parser, MOP view, const char *attr_name, TP_DOMAIN * domain,
+					   DB_VALUE * default_value, DB_DEFAULT_EXPR ** default_expr,
+					   DB_DEFAULT_EXPR_TYPE ** on_update_expr);
+static int do_check_taken_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, TP_DOMAIN * domain,
+				   bool on_update);
 static DB_QUERY_TYPE *query_get_column_with_name (DB_QUERY_TYPE * query_columns, const char *name);
 static PT_NODE *get_attribute_with_name (PT_NODE * atts, const char *name);
 static PT_NODE *create_select_to_insert_into (PARSER_CONTEXT * parser, const char *class_name, PT_NODE * create_select,
@@ -516,6 +533,9 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
   bool partition_savepoint = false;
   bool change_might_affect_visibility = false;
   const PT_ALTER_CODE alter_code = alter->info.alter.code;
+  LOB_ATTR_DIR *lob_dirs = NULL;
+  int lob_dir_count = 0;
+  bool drop_lob_attr = false;
 #if defined (ENABLE_RENAME_CONSTRAINT)
   SM_CONSTRAINT_FAMILY constraint_family;
 #endif
@@ -823,6 +843,10 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      found_attr = db_get_attribute (vclass, attr_mthd_name);
 	      if (found_attr)
 		{
+		  if (TP_IS_LOBFILE_TYPE (db_attribute_type (found_attr)))
+		    {
+		      drop_lob_attr = true;
+		    }
 		  error = dbt_drop_attribute (ctemplate, attr_mthd_name);
 		}
 	      else
@@ -854,13 +878,6 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      dbt_abort_class (ctemplate);
 	      return error;
 	    }
-	}
-
-      error = lob_process_dir_drop_attr (ctemplate->current, (char *) attr_mthd_name);
-      if (error != NO_ERROR)
-	{
-	  dbt_abort_class (ctemplate);
-	  return error;
 	}
 
       change_might_affect_visibility = true;
@@ -1433,6 +1450,22 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	}
     }
 
+  if (drop_lob_attr)
+    {
+      /* The dropped columns also leave the subclasses and the partitions, each of which has its own LOB directories.
+       * Remember the LOB directories of all of them now, and after the change remove those whose attribute is gone. */
+      error = lob_collect_attr_dirs (ctemplate->op, &lob_dirs, &lob_dir_count);
+      if (error != NO_ERROR)
+	{
+	  dbt_abort_class (ctemplate);
+	  if (partition_savepoint)
+	    {
+	      goto alter_partition_fail;
+	    }
+	  return error;
+	}
+    }
+
   vclass = dbt_finish_class (ctemplate);
 
   /* the dbt_finish_class() failed, the template was not freed */
@@ -1440,12 +1473,27 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
     {
       assert (er_errid () != NO_ERROR);
       error = er_errid ();
+      free_and_init (lob_dirs);
       dbt_abort_class (ctemplate);
       if (partition_savepoint)
 	{
 	  goto alter_partition_fail;
 	}
       return error;
+    }
+
+  if (lob_dir_count > 0)
+    {
+      error = lob_remove_dropped_attr_dirs (lob_dirs, lob_dir_count);
+      free_and_init (lob_dirs);
+      if (error != NO_ERROR)
+	{
+	  if (partition_savepoint)
+	    {
+	      goto alter_partition_fail;
+	    }
+	  return error;
+	}
     }
 
   /* If we have an ADD COLUMN x NOT NULL without a default value, the existing rows will be filled with NULL for the
@@ -1603,45 +1651,173 @@ end:
 }
 
 /*
- * lob_process_dir_drop_attr() - This function is called during the execution of
- *                               ALTER TABLE ... DROP COLUMN. If the column being dropped is a LOB type,
- *                               it removes the corresponding LOB directory.
+ * lob_collect_attr_dirs() - Collect the LOB directories of a class and of all its subclasses and partitions.
+ *                           Called by ALTER TABLE ... DROP COLUMN before the change is applied, so that
+ *                           lob_remove_dropped_attr_dirs() can remove the directories of the dropped columns.
  *   return: Error code
- *   class_(in): Class information
- *   attr_name(in): Name of the attribute to be dropped
+ *   class_mop(in): Class whose columns are dropped
+ *   dirs(out): Array of LOB directories, allocated with malloc; NULL if there is none
+ *   dir_count(out): Number of elements in dirs
+ *
+ * NOTE: A subclass or a partition has its own heap and its own LOB directories, and the attribute id of an
+ *       inherited attribute can differ from the id in the superclass, so they are collected class by class.
  */
 static int
-lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name)
+lob_collect_attr_dirs (MOP class_mop, LOB_ATTR_DIR ** dirs, int *dir_count)
 {
-  SM_ATTRIBUTE attr;
+  DB_OBJLIST *visited = NULL;
+  int dir_capacity = 0;
   int error = NO_ERROR;
 
-  assert (class_ != NULL);
-  assert (attr_name != NULL);
+  assert (class_mop != NULL);
+  assert (dirs != NULL && dir_count != NULL);
 
-  for (int i = 0; i < class_->att_count; i++)
+  *dirs = NULL;
+  *dir_count = 0;
+
+  error = lob_collect_attr_dirs_of_class (class_mop, &visited, dirs, dir_count, &dir_capacity);
+  ml_ext_free (visited);
+
+  if (error != NO_ERROR)
     {
-      attr = class_->attributes[i];
-
-      if (strcmp (attr.header.name, attr_name) == 0)
-	{
-	  if (TP_IS_LOBFILE_TYPE (attr.type->id))
-	    {
-	      HFID lob_hfid = class_->header.ch_heap;
-	      int lob_attrid_arr[1] = { attr.id };
-
-	      error = locator_lob_create_or_remove_dir (&lob_hfid, NULL, lob_attrid_arr, 1);
-	      if (error != NO_ERROR)
-		{
-		  return error;
-		}
-	    }
-
-	  break;
-	}
+      free_and_init (*dirs);
+      *dir_count = 0;
     }
 
   return error;
+}
+
+/*
+ * lob_collect_attr_dirs_of_class() - Add the LOB directories of a class and of its subclasses to an array.
+ *   return: Error code
+ *   class_mop(in): Class
+ *   visited(in/out): Classes already added; with multiple inheritance a subclass can be reached more than once
+ *   dirs(in/out): Array of LOB directories, grown with realloc
+ *   dir_count(in/out): Number of elements in dirs
+ *   dir_capacity(in/out): Number of elements allocated for dirs
+ */
+static int
+lob_collect_attr_dirs_of_class (MOP class_mop, DB_OBJLIST ** visited, LOB_ATTR_DIR ** dirs, int *dir_count,
+				int *dir_capacity)
+{
+  SM_CLASS *class_ = NULL;
+  DB_OBJLIST *sub = NULL;
+  int added = 0;
+  int error = NO_ERROR;
+
+  error = ml_ext_add (visited, class_mop, &added);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (!added)
+    {
+      return NO_ERROR;
+    }
+
+  error = au_fetch_class_force (class_mop, &class_, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* a class without a heap (e.g. a view) has no LOB directory */
+  if (!HFID_IS_NULL (&class_->header.ch_heap))
+    {
+      for (int i = 0; i < class_->att_count; i++)
+	{
+	  SM_ATTRIBUTE *attr = &class_->attributes[i];
+
+	  if (!TP_IS_LOBFILE_TYPE (attr->type->id))
+	    {
+	      continue;
+	    }
+
+	  if (*dir_count == *dir_capacity)
+	    {
+	      int new_capacity = (*dir_capacity == 0) ? 8 : *dir_capacity * 2;
+	      LOB_ATTR_DIR *new_dirs = (LOB_ATTR_DIR *) realloc (*dirs, sizeof (LOB_ATTR_DIR) * new_capacity);
+
+	      if (new_dirs == NULL)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			  sizeof (LOB_ATTR_DIR) * new_capacity);
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+
+	      *dirs = new_dirs;
+	      *dir_capacity = new_capacity;
+	    }
+
+	  (*dirs)[*dir_count].class_mop = class_mop;
+	  (*dirs)[*dir_count].hfid = class_->header.ch_heap;
+	  (*dirs)[*dir_count].attrid = attr->id;
+	  (*dir_count)++;
+	}
+    }
+
+  for (sub = class_->users; sub != NULL; sub = sub->next)
+    {
+      error = lob_collect_attr_dirs_of_class (sub->op, visited, dirs, dir_count, dir_capacity);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * lob_remove_dropped_attr_dirs() - Remove the LOB directories whose attribute no longer exists in its class.
+ *                                  Called by ALTER TABLE ... DROP COLUMN after the change is applied.
+ *   return: Error code
+ *   dirs(in): LOB directories collected by lob_collect_attr_dirs() before the change
+ *   dir_count(in): Number of elements in dirs
+ *
+ * NOTE: An instance attribute id is never given again within a class, and an instance attribute that stays keeps
+ *       its id, so an id that is gone means that the attribute was dropped. The directory is removed at commit.
+ */
+static int
+lob_remove_dropped_attr_dirs (const LOB_ATTR_DIR * dirs, int dir_count)
+{
+  SM_CLASS *class_ = NULL;
+  int error = NO_ERROR;
+
+  for (int i = 0; i < dir_count; i++)
+    {
+      bool attr_exists = false;
+
+      error = au_fetch_class_force (dirs[i].class_mop, &class_, AU_FETCH_READ);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      for (int j = 0; j < class_->att_count; j++)
+	{
+	  if (class_->attributes[j].id == dirs[i].attrid)
+	    {
+	      attr_exists = true;
+	      break;
+	    }
+	}
+
+      if (!attr_exists)
+	{
+	  HFID lob_hfid = dirs[i].hfid;
+	  int lob_attrid_arr[1] = { dirs[i].attrid };
+
+	  error = locator_lob_create_or_remove_dir (&lob_hfid, NULL, lob_attrid_arr, 1);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -8904,6 +9080,16 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
 	{
 	  goto error_exit;
 	}
+
+      if (db_is_vclass (class_obj) > 0)
+	{
+	  error = do_take_view_attribute_default (parser, class_obj, column->attr_name, column->domain, &default_value,
+						  &default_expr, &on_update_default_expr);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+	}
     }
 
   error = smt_add_attribute_w_dflt (ctemplate, attr_name, NULL, column->domain, &default_value, ID_ATTRIBUTE,
@@ -8924,6 +9110,149 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
   /* smt_add_attribute_w_dflt () keeps a clone of default_value */
 error_exit:
   db_value_clear (&default_value);
+  return error;
+}
+
+/*
+ * do_take_view_attribute_default() - give a column made from a view attribute without a DEFAULT or an ON UPDATE of
+ *				      its own the one that the view attribute takes from the attribute it selects
+ *   return: Error code
+ *   parser(in): Parser context
+ *   view(in): the view
+ *   attr_name(in): the attribute of the view
+ *   domain(in): the domain of the column
+ *   default_value(in/out): the DEFAULT value of the view attribute
+ *   default_expr(in/out): the DEFAULT expression of the view attribute
+ *   on_update_expr(in/out): the ON UPDATE of the view attribute
+ *
+ * Note : a DEFAULT goes in as a value of each view attribute on its way up, as in an INSERT through the view. An
+ *	  expression and an ON UPDATE have to suit the domain of the column, as those CREATE is given do.
+ */
+static int
+do_take_view_attribute_default (PARSER_CONTEXT * parser, MOP view, const char *attr_name, TP_DOMAIN * domain,
+				DB_VALUE * default_value, DB_DEFAULT_EXPR ** default_expr,
+				DB_DEFAULT_EXPR_TYPE ** on_update_expr)
+{
+  DB_ATTRIBUTE *view_att, *att, *casts[MQ_MAX_DEFAULT_CASTS];
+  DB_VALUE converted;
+  TP_DOMAIN_STATUS status;
+  int n_casts, i, error = NO_ERROR;
+  bool is_view_attr;
+
+  /* the caller read the DEFAULT of the attribute */
+  view_att = db_get_attribute_force (view, attr_name);
+  if (view_att == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  if ((*default_expr)->default_expr_type == DB_DEFAULT_NONE && DB_IS_NULL (default_value))
+    {
+      att = mq_fetch_default_attribute (parser, view, view_att, &is_view_attr, casts, &n_casts);
+      if (att != NULL)
+	{
+	  *default_expr = &att->default_value.default_expr;
+	  error = pr_clone_value (&att->default_value.value, default_value);
+	  if ((*default_expr)->default_expr_type != DB_DEFAULT_NONE || DB_IS_NULL (default_value))
+	    {
+	      n_casts = 0;
+	    }
+	  for (i = 0; i < n_casts && error == NO_ERROR; i++)
+	    {
+	      db_make_null (&converted);
+	      status = tp_value_cast (default_value, &converted, casts[i]->domain, false);
+	      if (status != DOMAIN_COMPATIBLE)
+		{
+		  error = tp_domain_status_er_set (status, ARG_FILE_LINE, default_value, casts[i]->domain);
+		  pr_clear_value (&converted);
+		  break;
+		}
+	      pr_clear_value (default_value);
+	      error = pr_clone_value (&converted, default_value);
+	      pr_clear_value (&converted);
+	    }
+	  if (error == NO_ERROR && (*default_expr)->default_expr_type != DB_DEFAULT_NONE)
+	    {
+	      error = do_check_taken_default (parser, att, domain, false);
+	    }
+	  if (error != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error;
+	    }
+	}
+    }
+
+  if (**on_update_expr == DB_DEFAULT_NONE)
+    {
+      att = mq_fetch_on_update_attribute (parser, view, view_att);
+      if (att != NULL && att->on_update_default_expr != DB_DEFAULT_NONE)
+	{
+	  error = do_check_taken_default (parser, att, domain, true);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	  *on_update_expr = &att->on_update_default_expr;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_check_taken_default() - check the DEFAULT expression or the ON UPDATE that a column takes from an attribute
+ *			      against the domain of the column, as CREATE checks one it is given
+ *   return: Error code
+ *   parser(in): Parser context
+ *   att(in): the attribute
+ *   domain(in): the domain of the column
+ *   on_update(in): whether the ON UPDATE is checked, not the DEFAULT expression
+ */
+static int
+do_check_taken_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, TP_DOMAIN * domain, bool on_update)
+{
+  PT_NODE *attribute, *data_type;
+  PT_TYPE_ENUM type;
+  int error;
+
+  if (tp_domain_match (att->domain, domain, TP_EXACT_MATCH))
+    {
+      /* it was checked against this domain when the attribute was given it */
+      return NO_ERROR;
+    }
+
+  /* of a collection, the types of its elements, none if it has none */
+  type = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+  data_type = pt_domain_to_data_type (parser, domain);
+  attribute = parser_new_node (parser, PT_ATTR_DEF);
+  if ((data_type == NULL && !PT_IS_COLLECTION_TYPE (type)) || attribute == NULL)
+    {
+      parser_free_tree (parser, data_type);
+      parser_free_tree (parser, attribute);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PT_NODE));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  attribute->type_enum = type;
+  attribute->data_type = data_type;
+
+  if (on_update)
+    {
+      attribute->info.attr_def.on_update = att->on_update_default_expr;
+      error = check_default_on_update_clause (parser, attribute);
+    }
+  else
+    {
+      error = do_check_kept_default_expr (parser, att, attribute);
+    }
+  if (error != NO_ERROR && pt_has_error (parser))
+    {
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      error = er_errid ();
+    }
+
+  parser_free_tree (parser, attribute);
   return error;
 }
 

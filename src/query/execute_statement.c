@@ -57,6 +57,7 @@
 #include "parser_message.h"
 #include "system_parameter.h"
 #include "execute_statement.h"
+#include "bind_variant.h"
 #if defined(WINDOWS)
 #include "misc_string.h"
 #endif
@@ -100,6 +101,7 @@
 #include "method_callback.hpp"
 #include "sp_context_rules.hpp"
 #include "network.h"
+#include "histogram_cl.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -229,6 +231,8 @@ static PT_NODE *do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser,
 static int do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
 static void do_auto_parameterize_internal_lob_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
 static int do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
+static bool do_leaves_plan_to_first_execution (PARSER_CONTEXT * parser, PT_NODE * statement, bool may_defer_plan,
+					       int *err);
 static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * statement,
 			       const char **savepoint_name, int *row_count_ptr);
 static void init_compile_context (PARSER_CONTEXT * parser);
@@ -4535,14 +4539,33 @@ static int
 do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int err = NO_ERROR;
+  bool may_defer_plan = parser->flag.may_defer_plan;
 
   init_compile_context (parser);
+
+  /* CBRD-28656: only the statement itself may leave its plan to the first execution, which makes that plan
+   * alone: not a subquery prepared ahead of it, nor the SELECT a client-side UPDATE, DELETE or MERGE prepares */
+  parser->flag.may_defer_plan = 0;
 
   /* All CTE and sub-queries included in the query must be prepared first. */
   err = do_check_subquery_cache (parser, statement);
   if (err != NO_ERROR)
     {
       return err;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_DELETE:
+    case PT_UPDATE:
+    case PT_SELECT:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+    case PT_UNION:
+      parser->flag.may_defer_plan = may_defer_plan;
+      break;
+    default:
+      break;
     }
 
   switch (statement->node_type)
@@ -4572,6 +4595,7 @@ do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
       /* there are no actions for other types of statements */
       break;
     }
+  parser->flag.may_defer_plan = 0;
 
 err_exit:
   return ((err == ER_FAILED && (err = er_errid ()) == NO_ERROR) ? ER_GENERIC_ERROR : err);
@@ -9286,7 +9310,6 @@ update_object_by_oid (PARSER_CONTEXT * parser, PT_NODE * statement, UPDATE_TYPE 
       error = obj_inst_lock (oid, 1);
       if (error != NO_ERROR)
 	{
-	  PT_INTERNAL_ERROR (parser, "update_object_by_oid failed to lock object.");
 	  return error;
 	}
       /* the lock marks the row dirty before it changes: a flush during the assignments need not write it */
@@ -10855,12 +10878,19 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_OBJECT *class_obj;
   int has_trigger, has_unique, has_any_update_trigger, au_save, has_virt = 0;
   bool server_update;
+  bool may_defer_plan;
 
   if (parser == NULL || statement == NULL)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       return ER_OBJ_INVALID_ARGUMENTS;
     }
+
+  /* CBRD-28656: a single server-side UPDATE may leave its plan to the first execution; the SELECT a client-side
+   * one prepares below may not */
+  may_defer_plan = parser->flag.may_defer_plan && statement->next == NULL;
+  parser->flag.may_defer_plan = 0;
+  statement->flag.plan_deferred = 0;
 
   for (err = NO_ERROR; statement && (err >= NO_ERROR); statement = statement->next)
     {
@@ -11081,7 +11111,17 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 		}
 	    }
 
-	  if (stream.xasl_id == NULL && err == NO_ERROR)
+	  if (stream.xasl_id == NULL && err == NO_ERROR && contextp->recompile_xasl == false
+	      && do_leaves_plan_to_first_execution (parser, statement, may_defer_plan, &err))
+	    {
+	      /* CBRD-28656: no plan in the cache, and the one made now would be planned again by the first
+	       * execution: that execution makes the only one (see do_prepare_select ()) */
+	      statement->flag.plan_deferred = 1;
+	      statement->flag.hv_pred_plan_unpeeked = 1;
+	      statement->flag.limit_guess_unpeeked = 0;
+	      statement->flag.use_plan_cache = 0;
+	    }
+	  else if (stream.xasl_id == NULL && err == NO_ERROR)
 	    {
 	      /* cache not found; make XASL from the parse tree including query optimization and plan generation */
 
@@ -12683,11 +12723,22 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
   bool server_delete, has_virt_obj;
   PT_NODE *node = NULL;
   PT_NODE *save_stmt = statement;
+  bool may_defer_plan;
 
   if (parser == NULL)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  /* CBRD-28656: a single server-side DELETE may leave its plan to the first execution; the SELECT a client-side
+   * one prepares below and the statements of a multi-table DELETE may not */
+  may_defer_plan = (parser->flag.may_defer_plan && statement != NULL && statement->next == NULL && parent == NULL
+		    && statement->info.delete_.del_stmt_list == NULL);
+  parser->flag.may_defer_plan = 0;
+  if (statement != NULL)
+    {
+      statement->flag.plan_deferred = 0;
     }
 
   for (err = NO_ERROR; statement && (err >= NO_ERROR); statement = statement->next)
@@ -12866,7 +12917,17 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 		  statement->flag.bind_watch_candidate = 1;
 		}
 	    }
-	  if (stream.xasl_id == NULL && err == NO_ERROR)
+	  if (stream.xasl_id == NULL && err == NO_ERROR && contextp->recompile_xasl == false
+	      && do_leaves_plan_to_first_execution (parser, statement, may_defer_plan, &err))
+	    {
+	      /* CBRD-28656: no plan in the cache, and the one made now would be planned again by the first
+	       * execution: that execution makes the only one (see do_prepare_select ()) */
+	      statement->flag.plan_deferred = 1;
+	      statement->flag.hv_pred_plan_unpeeked = 1;
+	      statement->flag.limit_guess_unpeeked = 0;
+	      statement->flag.use_plan_cache = 0;
+	    }
+	  else if (stream.xasl_id == NULL && err == NO_ERROR)
 	    {
 	      /* cache not found; make XASL from the parse tree including query optimization and plan generation */
 
@@ -14743,8 +14804,8 @@ do_replace_into (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * spec, PT_NO
       error = db_is_deleted (obj);
       if (error < 0)
 	{
-	  goto cleanup;
 	  retval = error;
+	  goto cleanup;
 	}
       if (error > 0)
 	{
@@ -15666,10 +15727,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 			{
 			  /* there was an error, cleanup and return */
 			  cursor_close (&cursor_id);
-			  if (obj == NULL)
-			    {
-			      dbt_abort_object (otemplate);
-			    }
+			  dbt_abort_object (otemplate);
 			  cnt = error;
 			  goto cleanup;
 			}
@@ -15691,10 +15749,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		      if (error < 0)
 			{
 			  cursor_close (&cursor_id);
-			  if (obj == NULL)
-			    {
-			      dbt_abort_object (otemplate);
-			    }
+			  dbt_abort_object (otemplate);
 			  cnt = error;
 			  goto cleanup;
 			}
@@ -17111,7 +17166,7 @@ do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NOD
 
   /* append to a copy: the hash text is the statement's alias_print */
   text = collection.failed ? NULL : pt_append_string (parser, NULL, contextp->sql_hash_text);
-  text = (text != NULL) ? pt_append_string (parser, text, " [share") : NULL;
+  text = (text != NULL) ? pt_append_string (parser, text, SHARE_KEY_HEAD) : NULL;
   for (PT_SHARE_GROUP * group = collection.groups; group != NULL && text != NULL; group = group->next_collected)
     {
       const char *name = sm_get_ch_name (group->view);
@@ -17136,6 +17191,55 @@ do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NOD
     }
   contextp->sql_hash_text = text;
   return NO_ERROR;
+}
+
+/*
+ * do_leaves_plan_to_first_execution () - CBRD-28656: whether the prepare of a statement that found no plan in the
+ *   XASL cache makes none and leaves it to the first execution
+ * return	  : true to make no plan now
+ * parser (in)	  : parser context
+ * statement (in) : the statement being prepared, whose plan the cache does not have
+ * may_defer_plan (in) : the first execution of this statement is known to make a plan left to it
+ * err (out)	  : the error of a statistics check that ended the transaction; the answer is false then
+ *
+ * Note: a plan made without values for a statement one of whose host variable predicates a histogram prices
+ *	 carries HV_PRED_PLAN_UNPEEKED, and the first execution replaces it with the plan of its values: the
+ *	 statement is planned twice, and sessions that prepared before the first of them executed each replace
+ *	 the cache entry again. Making no plan here leaves one plan to make, and it enters the cache as a new
+ *	 entry: a session that finds the entry another one made meanwhile takes it.
+ *	 Only where the execution is known to make the plan (may_defer_plan: the statement the session prepares,
+ *	 not a subquery prepared ahead of it nor the SELECT of a client-side UPDATE or DELETE) and nothing asked
+ *	 for a plan now: a RECOMPILE, a compilation that only prints the plan. A target of the plan variants keeps its plan
+ *	 without values: it is the base entry the variants are registered under.
+ */
+static bool
+do_leaves_plan_to_first_execution (PARSER_CONTEXT * parser, PT_NODE * statement, bool may_defer_plan, int *err)
+{
+  *err = NO_ERROR;
+
+  if (!may_defer_plan || parser->flag.set_host_var || parser->host_var_count <= 0
+      || statement->flag.recompile || qo_need_skip_execution ())
+    {
+      return false;
+    }
+  if (!histogram_stmt_has_histogram_hv_predicate (parser, statement))
+    {
+      if (histogram_bind_check_aborted ())
+	{
+	  *err = er_errid ();
+	  if (*err == NO_ERROR)
+	    {
+	      assert (false);
+	      *err = ER_FAILED;
+	    }
+	}
+      return false;
+    }
+  if (prm_get_integer_value (PRM_ID_PLAN_CACHE_BIND_VARIANTS) > 0 && histogram_bind_watch_candidate (parser, statement))
+    {
+      return false;
+    }
+  return true;
 }
 
 /*
@@ -17235,6 +17339,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* the plan about to be looked up or compiled says again whether the statement is a target */
   statement->flag.bind_watch_candidate = 0;
   statement->info.query.limit_opt_flags = 0;
+  statement->flag.plan_deferred = 0;
   /* look up server's XASL cache for this query string and get XASL file id (XASL_ID) returned if found */
   contextp->recompile_xasl = statement->flag.recompile;
   if (statement->flag.recompile == 0)
@@ -17291,6 +17396,20 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  statement->info.query.limit_opt_flags = stream.xasl_header->xasl_flag & XASL_LIMIT_OPT_FLAGS;
 	}
+    }
+
+  if (stream.xasl_id == NULL && err == NO_ERROR && contextp->recompile_xasl == false
+      && do_leaves_plan_to_first_execution (parser, statement, parser->flag.may_defer_plan, &err))
+    {
+      /* CBRD-28656: the cache has no plan, and the one made now would be planned again by the first execution:
+       * that execution makes the only one. It is marked as a plan made without values is, so the first
+       * execution prices its values the same way */
+      statement->flag.plan_deferred = 1;
+      statement->flag.hv_pred_plan_unpeeked = 1;
+      statement->flag.limit_guess_unpeeked = 0;
+      statement->flag.use_plan_cache = 0;
+      statement->xasl_id = NULL;
+      return NO_ERROR;
     }
 
   if (stream.xasl_id == NULL && err == NO_ERROR)
@@ -20254,6 +20373,15 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 		}
 	      goto exit;
 	    }
+
+	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is updated,
+	   * as when the merge condition is false (CBRD-29057) */
+	  if (pt_false_where (parser, upd_select_stmt))
+	    {
+	      parser_free_tree (parser, upd_select_stmt);
+	      upd_select_stmt = NULL;
+	      insert_only = true;
+	    }
 	}
     }
 
@@ -20306,6 +20434,17 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      goto exit;
 	    }
 
+	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is inserted
+	   * (CBRD-29057) */
+	  if (pt_false_where (parser, ins_select_stmt))
+	    {
+	      parser_free_tree (parser, ins_select_stmt);
+	      ins_select_stmt = NULL;
+	    }
+	}
+
+      if (ins_select_stmt != NULL)
+	{
 	  ins_select_stmt->etc = NULL;
 
 	  /* enable authorization checking during methods in queries */
@@ -20414,7 +20553,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   /* do insert part */
-  if (err >= NO_ERROR && (values_list = statement->info.merge.insert.value_clauses) != NULL)
+  if (err >= NO_ERROR && ins_select_stmt != NULL && (values_list = statement->info.merge.insert.value_clauses) != NULL)
     {
       PT_NODE *save_list;
       PT_MISC_TYPE save_type;
@@ -20948,7 +21087,14 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  AU_SAVE_AND_ENABLE (au_save);
 	  select_statement = mq_translate (parser, select_statement);
 	  AU_RESTORE (au_save);
-	  if (select_statement)
+	  if (select_statement && pt_false_where (parser, select_statement))
+	    {
+	      /* A SELECT false at compile time gets no XASL (do_prepare_select ()): no row is updated, as when the merge
+	       * condition is false, and do_execute_merge () runs no update part (CBRD-29057) */
+	      statement->info.merge.flags |= PT_MERGE_INFO_INSERT_ONLY;
+	      parser_free_tree (parser, select_statement);
+	    }
+	  else if (select_statement)
 	    {
 	      /* get XASL_ID by calling do_prepare_select() */
 	      err = do_prepare_select (parser, select_statement);
@@ -21250,6 +21396,17 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      goto exit;
 	    }
 
+	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is inserted
+	   * (CBRD-29057) */
+	  if (pt_false_where (parser, ins_select_stmt))
+	    {
+	      parser_free_tree (parser, ins_select_stmt);
+	      ins_select_stmt = NULL;
+	    }
+	}
+
+      if (ins_select_stmt != NULL)
+	{
 	  ins_select_stmt->etc = NULL;
 
 	  query_id_self = parser->query_id;
@@ -21316,7 +21473,8 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
 
       /* insert part */
-      if (err >= NO_ERROR && (values_list = statement->info.merge.insert.value_clauses) != NULL)
+      if (err >= NO_ERROR && ins_select_stmt != NULL
+	  && (values_list = statement->info.merge.insert.value_clauses) != NULL)
 	{
 	  PT_NODE *save_list;
 	  PT_MISC_TYPE save_type;
