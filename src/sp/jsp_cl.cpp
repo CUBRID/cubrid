@@ -2787,7 +2787,10 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 	  }
 	else
 	  {
-	    sig.auth = db_private_strdup (NULL, au_get_current_user_name ());
+	    /* CBRD-27976: the name is a copy for the caller to free; the signature keeps its own */
+	    const char *current_user_name = au_get_current_user_name ();
+	    sig.auth = db_private_strdup (NULL, current_user_name);
+	    db_string_free ((char *) current_user_name);
 	  }
       }
 

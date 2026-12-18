@@ -90,7 +90,9 @@ extern "C"
   extern PT_NODE *parser_reinit_node (PT_NODE * node);
   extern void parser_free_node_resources (PT_NODE * node);
   extern void parser_free_node (const PARSER_CONTEXT * parser, PT_NODE * node);
+  extern void parser_free_node_or_spec (const PARSER_CONTEXT * parser, PT_NODE * node);
   extern void parser_free_tree (PARSER_CONTEXT * parser, PT_NODE * tree);
+  extern void parser_free_tree_with_specs (PARSER_CONTEXT * parser, PT_NODE * tree);
   extern void parser_free_subtrees (PARSER_CONTEXT * parser, PT_NODE * tree);
   extern void parser_clear_node (PARSER_CONTEXT * parser, PT_NODE * node);
 

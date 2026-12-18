@@ -99,7 +99,6 @@ typedef struct qo_info QO_INFO;
 typedef struct qo_partition QO_PARTITION;
 typedef struct qo_class_info QO_CLASS_INFO;
 typedef struct qo_attr_info QO_ATTR_INFO;
-typedef struct qo_summary QO_SUMMARY;
 typedef struct qo_index QO_INDEX;
 typedef struct qo_index_entry QO_INDEX_ENTRY;
 typedef struct qo_node_index QO_NODE_INDEX;
@@ -107,15 +106,6 @@ typedef struct qo_node_index_entry QO_NODE_INDEX_ENTRY;
 typedef struct qo_index_xasl_info QO_INDEX_XASL_INFO;
 typedef struct qo_using_index QO_USING_INDEX;
 typedef struct qo_using_index_entry QO_USING_INDEX_ENTRY;
-
-struct qo_summary
-{
-  double fixed_cpu_cost, fixed_io_cost;
-  double variable_cpu_cost, variable_io_cost;
-  double cardinality;
-  xasl_node *xasl;
-  PT_NODE *owner;		/* the select node it was made for: a copy of that node shares the pointer and gets its own */
-};
 
 typedef struct
 {
