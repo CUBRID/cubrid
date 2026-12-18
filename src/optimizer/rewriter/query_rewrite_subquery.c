@@ -571,6 +571,36 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
       goto exit;
     }
 
+  if (info->is_derived)
+    {
+      /* the derived table runs once, so a conjunct that stays inside it, one that does not name the outer spec, must
+       * read the tables of the subquery alone */
+      for (cnf = subq->info.query.q.select.where; cnf != NULL; cnf = cnf->next)
+	{
+	  PT_SEMI_ANTI_CONJUNCT_INFO conjunct_info;
+
+	  /* the outer spec takes the place of the inner and the FROM of the subquery that of the local from-list:
+	   * found_inner says the conjunct names the outer spec, found_other that it names a table further out */
+	  conjunct_info.inner_id = info->outer_spec->info.spec.id;
+	  conjunct_info.from_list = inner_spec;
+	  conjunct_info.found_inner = false;
+	  conjunct_info.has_nested = false;
+	  conjunct_info.outer_id = 0;
+	  conjunct_info.multi_outer = false;
+	  conjunct_info.found_other = false;
+
+	  /* detach ->next so the walk stays on this conjunct */
+	  save_next = cnf->next;
+	  cnf->next = NULL;
+	  (void) parser_walk_tree (parser, cnf, pt_semi_anti_conjunct_pre, &conjunct_info, NULL, NULL);
+	  cnf->next = save_next;
+	  if (!conjunct_info.found_inner && conjunct_info.found_other)
+	    {
+	      goto exit;
+	    }
+	}
+    }
+
   info->subq = subq;
   info->on_cond = on_cond;
   return true;
