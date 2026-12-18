@@ -895,6 +895,41 @@ dblink_stmt_sp_name (const LOG_LSA * lsa, char *buf, size_t size)
 }
 
 /*
+ * dblink_set_unmirrored () - record that the remote DML run after a local savepoint has no remote savepoint
+ *   return: void
+ *   dblink(in/out): connection entry
+ *   savept_lsa(in): LSA of the local savepoint
+ *   err_buf(in): the remote's error from the failed savepoint request, or NULL when the savepoint list
+ *                could not grow
+ *
+ * Note: A gateway answers a savepoint request with CAS_ER_NOT_IMPLEMENTED. Its message names no
+ *       savepoint, so a fixed sentence says why instead.
+ */
+static void
+dblink_set_unmirrored (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa, const T_CCI_ERROR * err_buf)
+{
+  LSA_COPY (&dblink->unmirrored_lsa, savept_lsa);
+  if (err_buf == NULL)
+    {
+      strncpy_bufsize (dblink->unmirrored_cause, "out of memory for the remote savepoint list");
+    }
+  else if (err_buf->err_code == CAS_ER_NOT_IMPLEMENTED)
+    {
+      strncpy_bufsize (dblink->unmirrored_cause, "the remote does not support savepoints");
+    }
+  else
+    {
+      const char *prefix = "remote error: ";
+      /* cut a long remote message to what is left of the buffer */
+      snprintf (dblink->unmirrored_cause, sizeof (dblink->unmirrored_cause), "%s%.*s", prefix,
+		(int) (sizeof (dblink->unmirrored_cause) - strlen (prefix) - 1),
+		err_buf->err_msg[0] != '\0' ? err_buf->err_msg : "no message from the remote");
+    }
+  er_log_debug (ARG_FILE_LINE, "dblink: remote DML after a savepoint cannot be undone (remote: %s, %s)\n",
+		dblink->conn_info.conn_url, err_buf != NULL ? err_buf->err_msg : dblink->unmirrored_cause);
+}
+
+/*
  * dblink_take_stmt_savepoint () - mirror the latest local savepoint on the remote before a remote DML
  *   return: void
  *   thread_p(in):
@@ -940,7 +975,7 @@ dblink_take_stmt_savepoint (THREAD_ENTRY * thread_p, int conn_handle)
 
       if (stmt_sp == NULL)
 	{
-	  LSA_COPY (&dblink->unmirrored_lsa, &tdes->savept_lsa);
+	  dblink_set_unmirrored (dblink, &tdes->savept_lsa, NULL);
 	  return;
 	}
       dblink->stmt_sp = stmt_sp;
@@ -950,7 +985,7 @@ dblink_take_stmt_savepoint (THREAD_ENTRY * thread_p, int conn_handle)
   dblink_stmt_sp_name (&tdes->savept_lsa, name, sizeof (name));
   if (cci_savepoint (conn_handle, CCI_SP_SET, name, &err_buf) < 0)
     {
-      LSA_COPY (&dblink->unmirrored_lsa, &tdes->savept_lsa);
+      dblink_set_unmirrored (dblink, &tdes->savept_lsa, &err_buf);
       return;
     }
   LSA_COPY (&dblink->stmt_sp[dblink->stmt_sp_count].lsa, &tdes->savept_lsa);
@@ -992,11 +1027,12 @@ dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * s
 	  /* Only the DML before the savepoint is left on the connection. */
 	  dblink->has_uncommitted_dml = dblink->stmt_sp[i].had_dml;
 	  LSA_SET_NULL (&dblink->unmirrored_lsa);
+	  dblink->unmirrored_cause[0] = '\0';
 	  dblink->is_partial_abort_kept = false;
 	  return;
 	}
       /* The DML is left on the connection, and from now on has no remote savepoint. */
-      LSA_COPY (&dblink->unmirrored_lsa, savept_lsa);
+      dblink_set_unmirrored (dblink, savept_lsa, &err_buf);
     }
 
   if (!LSA_ISNULL (&dblink->unmirrored_lsa) && LSA_GE (&dblink->unmirrored_lsa, savept_lsa))

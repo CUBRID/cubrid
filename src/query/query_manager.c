@@ -2559,6 +2559,24 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
        * roll the remaining connections back as well, leaving local and remote both aborted.
        * A partial abort that could not undo its remote DML is refused the same way. Committing would
        * keep remote rows whose local work was undone. */
+      const char *partial_abort_msg =
+	"a statement or savepoint rollback could not undo its remote DML, so the transaction was rolled back";
+      char reason[1024];
+      DBLINK_CONN_ENTRY *dblink;
+
+      /* The sink reason comes first. Its remote work is already gone. */
+      strncpy_bufsize (reason, sink_aborted ? "a remote DML statement failed and its remote transaction was rolled back"
+		       : partial_abort_msg);
+      /* why the remote could not be rolled back, taken before the entries are freed */
+      for (dblink = tran_entry_p->dblink_entry; !sink_aborted && dblink != NULL; dblink = dblink->next)
+	{
+	  if (dblink->is_partial_abort_kept && dblink->unmirrored_cause[0] != '\0')
+	    {
+	      snprintf (reason, sizeof (reason), "%s (%s)", partial_abort_msg, dblink->unmirrored_cause);
+	      break;
+	    }
+	}
+
       if (tran_entry_p->dblink_entry != NULL)
 	{
 	  (void) dblink_end_tran (tran_entry_p->dblink_entry, true);
@@ -2566,10 +2584,7 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 	}
 
       tran_entry_p->is_dblink_autocommit = true;
-      /* The sink reason comes first. Its remote work is already gone. */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1,
-	      sink_aborted ? "a remote DML statement failed and its remote transaction was rolled back"
-	      : "a statement or savepoint rollback could not undo its remote DML, so the transaction was rolled back");
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1, reason);
 
       return QMGR_TRAN_DBLINK_ABORTED;
     }
@@ -4226,6 +4241,7 @@ qmgr_dblink_add_conn_handle (THREAD_ENTRY * thread_p, int conn_handle, char *con
   dblink_conn_entry->stmt_sp_count = 0;
   dblink_conn_entry->stmt_sp_capacity = 0;
   LSA_SET_NULL (&dblink_conn_entry->unmirrored_lsa);
+  dblink_conn_entry->unmirrored_cause[0] = '\0';
   dblink_conn_entry->is_partial_abort_kept = false;
 
   snprintf (dblink_conn_entry->conn_info.conn_url, sizeof (dblink_conn_entry->conn_info.conn_url), "%s", conn_url);

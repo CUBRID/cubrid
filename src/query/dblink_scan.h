@@ -134,6 +134,9 @@ struct dblink_conn_entry
 				 * remote savepoint (e.g. gateway). NULL when there is none. A partial
 				 * abort to a savepoint at or before it cannot undo that DML, unless
 				 * stmt_sp has one to roll back to. */
+  char unmirrored_cause[512];	/* why the remote savepoint at unmirrored_lsa is missing. The refused
+				 * commit reports it. A longer remote message is truncated here; the
+				 * er_log_debug () line where it failed keeps it whole. */
   bool is_partial_abort_kept;	/* a partial abort undid local work but could not undo the remote DML
 				 * run after the savepoint. Committing would keep only the remote
 				 * half, so the commit is refused. A later partial abort that rolls
