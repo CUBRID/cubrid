@@ -39,7 +39,7 @@ extern int heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destinat
 extern int heap_oos_validate_disk_record (THREAD_ENTRY *thread_p, const OID *class_oid, const RECDES *record);
 /* Keep received inline bytes when the current representation and size rule out OOS demotion. */
 extern int heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *record,
-    bool *needs_preparation);
+    bool *needs_preparation, HEAP_SCANCACHE *scan_cache = nullptr);
 extern int heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES *source,
 				    heap_pending_record *pending);
 
