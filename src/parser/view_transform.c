@@ -11229,6 +11229,12 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 
       if (node)
 	{
+	  /* UPDATE, DELETE and MERGE translate the SELECT built for them again, and that pass rewrites
+	   * the DBLink specs. INSERT has no such pass. */
+	  if (node->node_type == PT_INSERT)
+	    {
+	      node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_dblink_as_subquery, NULL);
+	    }
 	  node = mq_rewrite (parser, node);
 	  if (node->node_type == PT_MERGE && parser->flag.is_skip_auto_parameterize == 0)
 	    {
