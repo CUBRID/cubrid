@@ -13509,9 +13509,11 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 #if !defined(NDEBUG)
   if (pgbuf_Fi_ordered_letgo)
     {
-      /* only a page this thread does not hold yet: its conditional latch is the one that can fail */
+      /* only a page this thread does not hold yet and may wait for: its conditional latch is the one that can fail
+       * and be waited for */
       pgbuf_Fi_ordered_letgo = false;
-      fi_letgo = (latch_condition == PGBUF_CONDITIONAL_LATCH);
+      fi_letgo = (latch_condition == PGBUF_CONDITIONAL_LATCH && pgbuf_find_current_wait_msecs (thread_p) != LK_ZERO_WAIT
+		  && pgbuf_find_current_wait_msecs (thread_p) != LK_FORCE_ZERO_WAIT);
       for (holder = pgbuf_Pool.thrd_holder_info[thrd_idx].thrd_hold_list; holder != NULL && fi_letgo;
 	   holder = holder->thrd_link)
 	{
