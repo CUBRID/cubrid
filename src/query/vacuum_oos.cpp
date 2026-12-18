@@ -36,11 +36,24 @@
 #include "vacuum.h"
 
 #include <algorithm>
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+#include <atomic>
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 #include <cstring>
 #include <new>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+static std::atomic<void (*) (THREAD_ENTRY *thread_p, const OID *owner_oid)> vacuum_Oos_test_reclaim_intent_hook { NULL };
+
+void
+vacuum_oos_test_set_reclaim_intent_hook (void (*hook) (THREAD_ENTRY *thread_p, const OID *owner_oid))
+{
+  vacuum_Oos_test_reclaim_intent_hook = hook;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 /*
  * vacuum_oos_find_vfid_for_heap_record () - Look up the heap's OOS file the first time it is needed, waiting for
@@ -148,6 +161,21 @@ vacuum_heap_oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID *oos_vfid
       return error_code;
     }
   assert (LOG_FIND_CURRENT_TDES (thread_p)->is_under_sysop ());
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  void (*intent_hook) (THREAD_ENTRY *, const OID *) = vacuum_Oos_test_reclaim_intent_hook.load ();
+  if (intent_hook != NULL)
+    {
+      intent_hook (thread_p, owner_oid);
+    }
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+  error_code = FI_TEST (thread_p, FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL, FI_INIT_STATE);
+  if (error_code != NO_ERROR)
+    {
+      /* once per thread entry, so that the rerun of the log block succeeds */
+      FI_SET (thread_p, FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL, FI_INIT_STATE + 1);
+      return error_code;
+    }
 
   /* one intent per file: internal LOB chains live in the heap's internal LOB file */
   OOS_REF_VECTOR oos_refs;
