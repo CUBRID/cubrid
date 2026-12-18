@@ -192,8 +192,12 @@ jobs:
               { read -r key; read -r who || :; } <<< "$t"
               msgs=$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json body --jq '.body | gsub("\r"; "")
                 | [capture("(^|\n)[ \t]*<!-- squash-message -->[ \t]*\n(?<m>[\\s\\S]*?)\n[ \t]*<!-- /squash-message -->[ \t]*(\n|$)")][0].m
-                  // "" | gsub("<!--[\\s\\S]*?-->"; "") | gsub("^\\s+|\\s+$"; "")
-                | if test("\\(What the engine change does|`path`:") then "" else . end')
+                  // "" | gsub("<!--[\\s\\S]*?-->"; "") | gsub("^\\s+|\\s+$"; "")')
+              # The placeholders are text of the form in tc-branch-sync.yml: change them together.
+              if [[ $msgs == *'(What the engine change does'* || $msgs == *'`path`:'* || $msgs == *CBRD-XXXXX* ]]; then
+                echo "::notice::$url still has a placeholder of the squash-message form, so the bot ignores the text there"
+                msgs=
+              fi
               if [[ ! $msgs =~ [^[:space:]] ]]; then
                 msgs=$(GH_TOKEN=$TC_TOKEN gh api --paginate "repos/CUBRID/$r/pulls/$pr/commits?per_page=100" \
                   --jq '[.[] | select(.parents | length == 1) | .commit.message]
