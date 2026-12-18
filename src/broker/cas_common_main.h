@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -78,7 +77,9 @@ LONG WINAPI CreateMiniDump (struct _EXCEPTION_POINTERS *pException);
    ||((func_code) == CAS_FC_CURSOR_CLOSE) \
    ||((func_code) == CAS_FC_END_SESSION)  \
    ||((func_code) == CAS_FC_CAS_CHANGE_MODE) \
-   ||((func_code) == CAS_FC_STREAM_RELEASE))
+   ||((func_code) == CAS_FC_STREAM_RELEASE) \
+   ||((func_code) == CAS_FC_STREAM_UPLOAD_RELEASE) \
+   ||((func_code) == CAS_FC_STREAM_UPLOAD_HOLD))
 
 /* DB connection information structure */
 typedef struct

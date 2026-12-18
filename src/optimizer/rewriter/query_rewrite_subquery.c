@@ -571,6 +571,36 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
       goto exit;
     }
 
+  if (info->is_derived)
+    {
+      /* the derived table runs once, so a conjunct that stays inside it, one that does not name the outer spec, must
+       * read the tables of the subquery alone */
+      for (cnf = subq->info.query.q.select.where; cnf != NULL; cnf = cnf->next)
+	{
+	  PT_SEMI_ANTI_CONJUNCT_INFO conjunct_info;
+
+	  /* the outer spec takes the place of the inner and the FROM of the subquery that of the local from-list:
+	   * found_inner says the conjunct names the outer spec, found_other that it names a table further out */
+	  conjunct_info.inner_id = info->outer_spec->info.spec.id;
+	  conjunct_info.from_list = inner_spec;
+	  conjunct_info.found_inner = false;
+	  conjunct_info.has_nested = false;
+	  conjunct_info.outer_id = 0;
+	  conjunct_info.multi_outer = false;
+	  conjunct_info.found_other = false;
+
+	  /* detach ->next so the walk stays on this conjunct */
+	  save_next = cnf->next;
+	  cnf->next = NULL;
+	  (void) parser_walk_tree (parser, cnf, pt_semi_anti_conjunct_pre, &conjunct_info, NULL, NULL);
+	  cnf->next = save_next;
+	  if (!conjunct_info.found_inner && conjunct_info.found_other)
+	    {
+	      goto exit;
+	    }
+	}
+    }
+
   info->subq = subq;
   info->on_cond = on_cond;
   return true;
@@ -1599,6 +1629,36 @@ qo_rewrite_hidden_col_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_NO
 }
 
 /*
+ * qo_limit_cuts_aggregate () - would LIMIT 1 cut the rows an aggregate of the query, or of one of its
+ *				set operation operands, is computed from?
+ *   return: true for an aggregate query without GROUP BY whose HAVING may reject its one row
+ *   parser(in):
+ *   node(in): QUERY node
+ *
+ * Note: without GROUP BY the limit becomes inst_num () <= 1 on the rows before they are aggregated,
+ *	 so HAVING would test the aggregate of one row. With no HAVING the query gives its one row
+ *	 whatever it aggregates, and with GROUP BY the limit counts groups.
+ */
+static bool
+qo_limit_cuts_aggregate (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+      return (node->info.query.q.select.group_by == NULL && pt_has_having_with_predicate (parser, node));
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      return (qo_limit_cuts_aggregate (parser, node->info.query.q.union_.arg1)
+	      || qo_limit_cuts_aggregate (parser, node->info.query.q.union_.arg2));
+
+    default:
+      return false;
+    }
+}
+
+/*
  * qo_add_keylimit_clause () - Add limit clause to subquery exists
  *   return: void
  *   parser(in):
@@ -1608,6 +1668,13 @@ void
 qo_add_limit_clause (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   bool has_instnum = false, has_orderbynum = false, has_groupbynum = false;
+
+  if (qo_limit_cuts_aggregate (parser, node))
+    {
+      /* EXISTS (SELECT MAX (v) FROM t HAVING MAX (v) > 10) needs every row aggregated */
+      return;
+    }
+
   if (PT_IS_SELECT (node))
     {
       (void) parser_walk_tree (parser, node->info.query.q.select.where, pt_check_instnum_pre, NULL,

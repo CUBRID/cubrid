@@ -408,6 +408,33 @@ typedef enum
   /* previous-version reads that did not copy the page their record starts on */
   PSTAT_LOG_NUM_FETCHES_SKIPPED,
 
+  /* commit batching window of the log flush daemon (log_commit_batch.hpp) */
+  PSTAT_LOG_COMMIT_BATCH_WAIT,
+  PSTAT_LOG_COMMIT_BATCH_CLOSE_RETURNED,
+  PSTAT_LOG_COMMIT_BATCH_CLOSE_GAP,
+  PSTAT_LOG_COMMIT_BATCH_CLOSE_CAP,
+  PSTAT_LOG_COMMIT_BATCH_CLOSE_FLUSHED,
+  PSTAT_LOG_COMMIT_BATCH_CLOSE_URGENT,
+  PSTAT_LOG_COMMIT_BATCH_SKIP_URGENT,
+  PSTAT_LOG_COMMIT_BATCH_SKIP_SMALL,
+  PSTAT_LOG_COMMIT_BATCH_SKIP_READY,
+  PSTAT_LOG_COMMIT_BATCH_SKIP_SLOW_RETURN,
+  PSTAT_LOG_COMMIT_BATCH_SKIP_QUEUED,
+  PSTAT_LOG_COMMIT_BATCH_SKIP_LOW_RETURN,
+  PSTAT_LOG_COMMIT_BATCH_SKIP_CAPPED,
+  PSTAT_LOG_COMMIT_BATCH_SKIP_LATE,
+  PSTAT_LOG_COMMIT_BATCH_URGENT_PRIOR_LIST,
+  PSTAT_LOG_COMMIT_BATCH_URGENT_PAGES_FIXED,
+  PSTAT_LOG_COMMIT_BATCH_URGENT_2PC,
+  PSTAT_LOG_COMMIT_BATCH_URGENT_HA_SERVER_STATE,
+  PSTAT_LOG_COMMIT_BATCH_URGENT_RETAINED_LOCKS,
+  PSTAT_LOG_COMMIT_BATCH_CYCLES,
+  PSTAT_LOG_COMMIT_BATCH_RELEASED,
+  PSTAT_LOG_COMMIT_BATCH_RETURN_PCT,
+  PSTAT_LOG_COMMIT_BATCH_CAPPED_PCT,
+  PSTAT_LOG_COMMIT_BATCH_RETURN_T90_USEC,
+  PSTAT_LOG_COMMIT_BATCH_FLUSH_USEC,
+
   /* HA replication delay */
   PSTAT_HA_REPL_DELAY,
 
@@ -858,6 +885,7 @@ extern void perfmon_stop_watch (THREAD_ENTRY * thread_p);
 extern void perfmon_er_log_current_stats (THREAD_ENTRY * thread_p);
 extern void perfmon_initialize_parallel_stats (THREAD_ENTRY * thread_p);
 extern void perfmon_destroy_parallel_stats (THREAD_ENTRY * thread_p);
+extern UINT64 *perfmon_take_parallel_stats (THREAD_ENTRY * thread_p);
 extern bool perfmon_parallel_stats_needed (THREAD_ENTRY * thread_p);
 extern void perfmon_merge_values (UINT64 * dst, const UINT64 * src);
 extern void perfmon_add_values_to_local (THREAD_ENTRY * thread_p, const UINT64 * values);
