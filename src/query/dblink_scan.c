@@ -796,7 +796,7 @@ typedef enum
  *                     site is identifiable.
  *   conn_handle_out : set to the acquired CCI connection handle on success, -1 on failure.
  *
- * Note: the caller still performs cci_prepare, col_info population, and any cursor-specific
+ * Note: the caller still performs cci_prepare, col_cnt population, and any cursor-specific
  *   autocommit adjustment.
  */
 static int
@@ -943,10 +943,10 @@ error_exit:
 
 /*
  * dblink_connect_and_prepare () - shared helper: acquire conn_handle, save/force-false autocommit,
- *   cci_prepare, and populate col_info/col_cnt.  On error every resource acquired here is released.
+ *   cci_prepare, and populate col_cnt.  On error every resource acquired here is released.
  *
- * col_info is valid after a successful cci_prepare (column metadata is fixed at prepare time) so
- * callers that subsequently call cci_execute do not need to re-query cci_get_result_info.
+ * The columns' info stays with CCI. A later cci_execute can free it by preparing again, on a reconnect
+ * or when the remote dropped the plan. So only the count is kept here. dblink_plan_columns copies what the rows read.
  */
 static int
 dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DBLINK_SCAN_INFO * scan_info)
@@ -997,9 +997,8 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
       return ER_DBLINK;
     }
 
-  /* col_info is determined at prepare time; no need to re-query after cci_execute. */
-  scan_info->col_info = (void *) cci_get_result_info (scan_info->stmt_handle, &stmt_type, &scan_info->col_cnt);
-  if (scan_info->col_info == NULL)
+  /* not kept. A later cci_execute can free it. */
+  if (cci_get_result_info (scan_info->stmt_handle, &stmt_type, &scan_info->col_cnt) == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "unknown error");
       (void) cci_close_req_handle (scan_info->stmt_handle);
@@ -1080,7 +1079,6 @@ dblink_corr_execute (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, VAL_
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       return ER_DBLINK;
     }
-  /* col_info/col_cnt set once at prepare time (dblink_corr_prepare → dblink_connect_and_prepare). */
   scan_info->cursor = CCI_CURSOR_FIRST;
 
   return NO_ERROR;
@@ -1161,6 +1159,9 @@ dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct 
 typedef struct dblink_column_plan DBLINK_COLUMN_PLAN;
 struct dblink_column_plan
 {
+  T_CCI_U_TYPE utype;		/* the column's basic driver type (dblink_get_basic_utype) */
+  int precision;		/* the column's precision, as the driver gave it */
+  int charset;			/* the column's codeset at the remote, as the driver gave it */
   DB_TYPE src_type;		/* the type of the value the row builds from the driver's (DB_TYPE_NULL: none) */
   TP_DOMAIN *domain;		/* the declared column's domain */
   TP_VALUE_CONVERTER conv;	/* src_type into domain (ASSIGN); NULL: nothing to convert */
@@ -1223,8 +1224,10 @@ dblink_value_type (T_CCI_U_TYPE utype)
 
 /*
  * dblink_plan_columns () - CBRD-27583: each column's conversion of the remote value into the declared column,
- *   from the column's driver type (col_info, fixed at the prepare) and the output value's domain, which the rows
+ *   from the column's driver type (read from CCI here) and the output value's domain, which the rows
  *   read every time before: the rows convert with it and look nothing up
+ *   The rows read the column's driver type, precision and charset from the plan too, not from CCI's info.
+ *   CCI can free that info at a cci_execute that prepares again, so it is read here and copied.
  *   return: NO_ERROR or an error code
  *   scan_info(in/out): an opened scan's; planned already (a cursor rewind or a correlated reopen) is kept
  *   val_list(in): the scan's output values; a count other than the columns' is the row's error, so no plan
@@ -1232,11 +1235,24 @@ dblink_value_type (T_CCI_U_TYPE utype)
 int
 dblink_plan_columns (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 {
-  T_CCI_COL_INFO *col_info = (T_CCI_COL_INFO *) scan_info->col_info;
+  T_CCI_CUBRID_STMT stmt_type;
+  T_CCI_COL_INFO *col_info;
   QPROC_DB_VALUE_LIST valptrp;
   int col_no, error;
 
-  if (scan_info->col_plan != NULL || col_info == NULL || val_list == NULL || val_list->val_cnt != scan_info->col_cnt)
+  if (scan_info->col_plan != NULL || val_list == NULL || val_list->val_cnt != scan_info->col_cnt)
+    {
+      return NO_ERROR;
+    }
+
+  /* read here, not at the prepare. The first cci_execute may have freed that one. */
+  col_info = cci_get_result_info (scan_info->stmt_handle, &stmt_type, &scan_info->col_cnt);
+  if (col_info == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "unknown error");
+      return ER_DBLINK;
+    }
+  if (val_list->val_cnt != scan_info->col_cnt)
     {
       return NO_ERROR;
     }
@@ -1255,7 +1271,10 @@ dblink_plan_columns (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
       DBLINK_COLUMN_PLAN *plan = &scan_info->col_plan[col_no];
       const DB_TYPE declared = (DB_TYPE) db_value_domain_type (valptrp->val);
 
-      plan->src_type = dblink_value_type (dblink_get_basic_utype (CCI_GET_RESULT_INFO_TYPE (col_info, col_no + 1)));
+      plan->utype = dblink_get_basic_utype (CCI_GET_RESULT_INFO_TYPE (col_info, col_no + 1));
+      plan->precision = col_info[col_no].precision;
+      plan->charset = col_info[col_no].charset;
+      plan->src_type = dblink_value_type (plan->utype);
       /* the declared column: the output value's type, precision, scale and collation, as the rows read them */
       plan->domain =
 	tp_domain_resolve (declared, NULL, db_value_precision (valptrp->val), db_value_scale (valptrp->val), NULL,
@@ -1366,7 +1385,7 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
   void *value;			/* for any other type */
   DB_VALUE cci_value = { };	/* from cci interface */
   QPROC_DB_VALUE_LIST valptrp;
-  T_CCI_COL_INFO *col_info = (T_CCI_COL_INFO *) scan_info->col_info;
+  const DBLINK_COLUMN_PLAN *plan;
 
   int codeset;
 
@@ -1401,7 +1420,6 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
       goto close_exit;
     }
 
-  assert (col_info);
   assert (val_list->valp);
 
   if (val_list->val_cnt != col_cnt)
@@ -1410,18 +1428,24 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
       goto close_exit;
     }
 
+  /* CBRD-27583: the columns' plan made at the open (dblink_plan_columns) */
+  assert (scan_info->col_plan != NULL);
+
   for (valptrp = val_list->valp, col_no = 1; col_no <= col_cnt; col_no++, valptrp = valptrp->next)
     {
       DB_DATA cci_data;
-      int prec = col_info[col_no - 1].precision;
+      int prec;
+
+      plan = &scan_info->col_plan[col_no - 1];
+      prec = plan->precision;
 
       pr_clear_value (valptrp->val);
 
       valptrp->val->domain.general_info.is_null = 0;
-      utype = dblink_get_basic_utype (CCI_GET_RESULT_INFO_TYPE (col_info, col_no));
+      utype = plan->utype;
       value = &cci_data;
 
-      codeset = col_info[col_no - 1].charset;
+      codeset = plan->charset;
 
       switch (utype)
 	{
@@ -1541,18 +1565,15 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 	{
 	  /* DBLINK CODESET CONVERSION (remote -> local):
 	   * cci_value holds the value in the REMOTE codeset (it was built with
-	   * col_info[].charset above). The cast below coerces it into the output
+	   * the plan's charset above). The cast below coerces it into the output
 	   * slot's domain, which carries the LOCAL DB codeset -- so the run-time
 	   * value's codeset is CHANGED here from remote to local.
 	   * INVARIANT: the parse-tree column type (pt_dblink_table_fill_attr_def in
 	   * name_resolution.c) must be declared with this SAME local codeset/collation,
 	   * or compile-time type/collation checks diverge from this run-time value. */
-	  const DBLINK_COLUMN_PLAN *plan;
 	  TP_DOMAIN_STATUS status;
 
 	  /* CBRD-27583: the column's conversion planned at the open (dblink_plan_columns) */
-	  assert (scan_info->col_plan != NULL);
-	  plan = &scan_info->col_plan[col_no - 1];
 	  status = tp_value_cast_with_converter (&cci_value, valptrp->val, plan->domain, false, plan->src_type,
 						 plan->conv);
 	  if (status != DOMAIN_COMPATIBLE)
