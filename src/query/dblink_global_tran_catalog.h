@@ -44,26 +44,28 @@ struct dblink_global_tran_row
   char password[DB_MAX_PASSWORD_LENGTH + 1];
   char state;			/* 'P', 'A', 'C' */
   MVCCID insert_mvccid;		/* the transaction that wrote this version of the row */
+  OID oid;			/* the row, for dblink_global_tran_update_state () and dblink_global_tran_delete_row () */
 };
 
 /*
- * Insert one row into _db_global_tran (state 'P' before prepare).
+ * Insert one row into _db_global_tran (state 'P' before prepare); out_oid gets the OID of the row.
  * Returns NO_ERROR on success.
  */
 extern int dblink_global_tran_insert_row (THREAD_ENTRY * thread_p, int gtrid, int bqual,
 					  const char *conn_url, const char *user_name, const char *password,
-					  char state);
+					  char state, OID * out_oid);
 
 /*
- * Update state (and updated_date) for the row with (gtrid, bqual).
+ * Update state (and updated_date) of the row row_oid, which must still be the row of (gtrid, bqual).
  * Returns NO_ERROR on success, ER_* if row not found or error.
  */
-extern int dblink_global_tran_update_state (THREAD_ENTRY * thread_p, int gtrid, int bqual, char new_state);
+extern int dblink_global_tran_update_state (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual,
+					    char new_state);
 
 /*
- * Delete the row with (gtrid, bqual). Returns NO_ERROR on success.
+ * Delete the row row_oid, which must still be the row of (gtrid, bqual). Returns NO_ERROR on success.
  */
-extern int dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, int gtrid, int bqual);
+extern int dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual);
 
 /*
  * Callback for scan: return true to continue, false to stop.

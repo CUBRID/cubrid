@@ -526,7 +526,8 @@ log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int g
       error = dblink_2pc_send_decision_one_participant (gtrid, &participants[i], decision, NULL, 0);
       if (error == NO_ERROR)
 	{
-	  int del_err = dblink_global_tran_delete_row (thread_p, gtrid, participants[i].conn_handle);
+	  int del_err = dblink_global_tran_delete_row (thread_p, &participants[i].global_tran_oid, gtrid,
+						       participants[i].conn_handle);
 	  if (del_err == NO_ERROR)
 	    {
 	      log_sysop_commit (thread_p);
@@ -653,7 +654,8 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	{
 	  error = dblink_global_tran_insert_row (thread_p, tdes->gtrid, participants[i].conn_handle,
 						 participants[i].conn_url, participants[i].user_name,
-						 participants[i].password, DBLINK_2PC_STATE_PREPARE);
+						 participants[i].password, DBLINK_2PC_STATE_PREPARE,
+						 &participants[i].global_tran_oid);
 	  if (error != NO_ERROR)
 	    {
 	      log_sysop_abort (thread_p);
@@ -703,7 +705,8 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	      log_sysop_start (thread_p);
 	      has_xa_unsupported = true;
 	    }
-	  error = dblink_global_tran_delete_row (thread_p, tdes->gtrid, participants[i].conn_handle);
+	  error = dblink_global_tran_delete_row (thread_p, &participants[i].global_tran_oid, tdes->gtrid,
+						 participants[i].conn_handle);
 	  if (error != NO_ERROR)
 	    {
 	      log_sysop_abort (thread_p);
@@ -723,7 +726,8 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	    {
 	      continue;
 	    }
-	  error = dblink_global_tran_update_state (thread_p, tdes->gtrid, participants[i].conn_handle, new_state);
+	  error = dblink_global_tran_update_state (thread_p, &participants[i].global_tran_oid, tdes->gtrid,
+						   participants[i].conn_handle, new_state);
 	  if (error != NO_ERROR)
 	    {
 	      *state = log_abort_local (thread_p, tdes, false);
@@ -3320,6 +3324,7 @@ log_2pc_dblink_collect_row (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg)
   participant = &participants[prepared->count++];
   memset (participant, 0, sizeof (DBLINK_CONN_INFO));
   participant->conn_handle = row_data->bqual;
+  participant->global_tran_oid = row_data->oid;
   snprintf (participant->conn_url, sizeof (participant->conn_url), "%s", row_data->conn_url);
   snprintf (participant->user_name, sizeof (participant->user_name), "%s", row_data->user_name);
   snprintf (participant->password, sizeof (participant->password), "%s", row_data->password);
