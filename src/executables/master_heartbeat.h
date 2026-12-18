@@ -258,6 +258,7 @@ struct hb_cluster
   bool shutdown;
   bool hide_to_demote;
   bool is_isolated;
+  bool is_score_calculated;	/* the calc score job has run at least once */
   bool is_ping_check_enabled;
 
   HB_PING_HOST_ENTRY *ping_hosts;
