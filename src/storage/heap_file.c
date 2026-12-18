@@ -943,6 +943,8 @@ static bool heap_capacity_vpid_is_counted (const FILE_FTAB_COLLECTOR * collector
 
 static int heap_attrinfo_recache_attrepr (HEAP_CACHE_ATTRINFO * attr_info, bool islast_reset);
 static int heap_attrinfo_recache (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACHE_ATTRINFO * attr_info);
+static int heap_attrinfo_recache_record (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACHE_ATTRINFO * attr_info,
+					 RECDES ** recdes);
 static int heap_attrinfo_check (const OID * inst_oid, HEAP_CACHE_ATTRINFO * attr_info);
 static int heap_attrinfo_start_refoids (THREAD_ENTRY * thread_p, OID * class_oid, HEAP_CACHE_ATTRINFO * attr_info);
 
@@ -2664,7 +2666,15 @@ search_begin:
 	      pgbuf_unfix_and_init (thread_p, page_of_class);
 	      pthread_mutex_unlock (&hash_anchor->hash_mutex);
 	    }
+#if !defined (NDEBUG)
+	  /* fault injection: the class record's ordered fix finds its page busy */
+	  pgbuf_fi_ordered_letgo (page_of_class == NULL && (FI_INSERTED (FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD)
+							    || FI_INSERTED (FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE)));
+#endif /* !NDEBUG */
 	  repr_from_record = heap_classrepr_get_from_record (thread_p, &last_reprid, class_oid, class_recdes, reprid);
+#if !defined (NDEBUG)
+	  pgbuf_fi_ordered_letgo (false);
+#endif /* !NDEBUG */
 	  if (repr_from_record == NULL)
 	    {
 	      ASSERT_ERROR ();
@@ -2852,8 +2862,16 @@ search_begin:
 	    {
 	      /* we need to read record from its page. we cannot hold cache mutex and latch a page. */
 	      pthread_mutex_unlock (&cache_entry->mutex);
+#if !defined (NDEBUG)
+	      /* fault injection: the class record's ordered fix finds its page busy */
+	      pgbuf_fi_ordered_letgo (FI_INSERTED (FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD)
+				      || FI_INSERTED (FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE));
+#endif /* !NDEBUG */
 	      repr_from_record =
 		heap_classrepr_get_from_record (thread_p, &last_reprid, class_oid, class_recdes, reprid);
+#if !defined (NDEBUG)
+	      pgbuf_fi_ordered_letgo (false);
+#endif /* !NDEBUG */
 	      if (repr_from_record == NULL)
 		{
 		  goto exit;
@@ -12234,6 +12252,9 @@ heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int request
   attr_info->lazy_deferred = 0;
   attr_info->lazy_decoded = 0;
   attr_info->lazy_disabled = false;
+  attr_info->fetch_copy.data = NULL;
+  attr_info->fetch_copy.area_size = 0;
+  attr_info->fetch_copy.length = 0;
   attr_info->num_values = -1;	/* initialize attr_info */
 
   /*
@@ -12579,48 +12600,6 @@ exit_on_error:
 }
 
 /*
- * heap_attrinfo_cache_record_repr () - Cache the representation of a record before its values are read
- *   return: NO_ERROR or error code
- *   recdes(in): The instance record descriptor
- *   attr_info(in/out): The attribute information structure
- *
- * Note: heap_attrinfo_read_dbvalues () caches it too when needed. Fetching a representation that attr_info does not
- *       hold may read the class record, and the ordered fix of its page (pgbuf_ordered_fix ()) may let go of the heap
- *       pages this thread holds and fix them again, maybe in other frames: it sets page_was_unfixed of their watchers.
- *       A caller that peeked the record calls this first and reads the record again if its page was let go.
- */
-int
-heap_attrinfo_cache_record_repr (THREAD_ENTRY * thread_p, RECDES * recdes, HEAP_CACHE_ATTRINFO * attr_info)
-{
-  REPR_ID reprid;
-
-  if (attr_info->num_values == -1 || recdes->data == NULL || recdes->length < OR_REP_OFFSET + OR_INT_SIZE)
-    {
-      /* heap_attrinfo_read_dbvalues () reads nothing or reports the short record */
-      return NO_ERROR;
-    }
-
-  reprid = OR_GET_MVCC_REPID (recdes->data);
-  if (attr_info->read_classrepr != NULL && attr_info->read_classrepr->id == reprid)
-    {
-      return NO_ERROR;
-    }
-  return heap_attrinfo_recache (thread_p, reprid, attr_info);
-}
-
-#if !defined (NDEBUG)
-/*
- * heap_attrinfo_recache_hold () - pgbuf_ordered_callback () function: hold while the heap pages are let go
- *   return: NO_ERROR
- */
-static int
-heap_attrinfo_recache_hold (THREAD_ENTRY * thread_p, void *args)
-{
-  return FI_TEST_ARG (thread_p, FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD, args, FI_INIT_STATE);
-}
-#endif /* !NDEBUG */
-
-/*
  * heap_attrinfo_recache () - Recache attribute information for given attrinfo
  *   return: NO_ERROR
  *   reprid(in): Cache this class representation
@@ -12699,19 +12678,6 @@ heap_attrinfo_recache (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACHE_ATTRI
 	  value->rd_attrepr = NULL;	/* see the short-cut path above */
 	}
     }
-#if !defined (NDEBUG)
-  if (FI_INSERTED (FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD))
-    {
-      /* what the ordered fix of a busy class record page does to the heap pages this thread holds */
-      int hold_seconds = 5;
-
-      ret = pgbuf_ordered_callback (thread_p, heap_attrinfo_recache_hold, &hold_seconds);
-      if (ret != NO_ERROR)
-	{
-	  goto exit_on_error;
-	}
-    }
-#endif /* !NDEBUG */
   attr_info->read_classrepr =
     heap_classrepr_get (thread_p, &attr_info->class_oid, NULL, reprid, &attr_info->read_cacheindex);
   if (attr_info->read_classrepr == NULL)
@@ -12731,6 +12697,50 @@ heap_attrinfo_recache (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACHE_ATTRI
 exit_on_error:
 
   return (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
+}
+
+/*
+ * heap_attrinfo_recache_record () - heap_attrinfo_recache () for the record read next
+ *   return: NO_ERROR, or the error of the copy's allocation or of the fetch
+ *   reprid(in): the record's representation
+ *   attr_info(in/out): The attribute information structure
+ *   recdes(in/out): the record; a peeked one comes back as attr_info's copy when the representation is fetched
+ *
+ * Note: The fetch may read the class record, and the ordered fix of its page (pgbuf_ordered_fix ()) may let go of the
+ *       page a peeked record points into and fix it again, after another transaction changed it or in another frame.
+ *       The record is copied before the fetch and read from the copy, whose values stay valid until attr_info's next
+ *       such copy. The caller's record still points into the page; a caller that uses it again checks the page.
+ */
+static int
+heap_attrinfo_recache_record (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACHE_ATTRINFO * attr_info,
+			      RECDES ** recdes)
+{
+  const RECDES *peeked = *recdes;
+
+  /* a fetch is a switch of representation, not a row: the copy is paid as rarely */
+  if (peeked != NULL && peeked->data != NULL && peeked->area_size < 0 && reprid != NULL_REPRID
+      && reprid != attr_info->last_classrepr->id)
+    {
+      if (attr_info->fetch_copy.area_size < peeked->length)
+	{
+	  /* the global heap: the attribute cache may be ended on another thread than the one that read it */
+	  char *area = (char *) realloc (attr_info->fetch_copy.data, peeked->length);
+
+	  if (area == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) peeked->length);
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  attr_info->fetch_copy.data = area;
+	  attr_info->fetch_copy.area_size = peeked->length;
+	}
+      memcpy (attr_info->fetch_copy.data, peeked->data, peeked->length);
+      attr_info->fetch_copy.length = peeked->length;
+      attr_info->fetch_copy.type = peeked->type;
+      *recdes = &attr_info->fetch_copy;
+    }
+
+  return heap_attrinfo_recache (thread_p, reprid, attr_info);
 }
 
 /*
@@ -12766,6 +12776,11 @@ heap_attrinfo_end (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info)
   if (attr_info->values)
     {
       db_private_free_and_init (thread_p, attr_info->values);
+    }
+  if (attr_info->fetch_copy.data != NULL)
+    {
+      free_and_init (attr_info->fetch_copy.data);
+      attr_info->fetch_copy.area_size = 0;
     }
   OID_SET_NULL (&attr_info->class_oid);
   attr_info->lazy_recdes = NULL;	/* borrowed from a caller's frame - leave no dangling record armed */
@@ -14172,7 +14187,7 @@ heap_attrinfo_read_dbvalues (THREAD_ENTRY * thread_p, const OID * inst_oid, RECD
       if (unlikely (attr_info->read_classrepr == NULL || attr_info->read_classrepr->id != reprid))
 	{
 	  /* Get the needed representation */
-	  ret = heap_attrinfo_recache (thread_p, reprid, attr_info);
+	  ret = heap_attrinfo_recache_record (thread_p, reprid, attr_info, &recdes);
 	  if (ret != NO_ERROR)
 	    {
 	      goto exit_on_error;
@@ -14270,7 +14285,7 @@ heap_attrinfo_read_dbvalues_lazy (THREAD_ENTRY * thread_p, const OID * inst_oid,
   reprid = or_rep_id (recdes);
   if (unlikely (attr_info->read_classrepr == NULL || attr_info->read_classrepr->id != reprid))
     {
-      ret = heap_attrinfo_recache (thread_p, reprid, attr_info);
+      ret = heap_attrinfo_recache_record (thread_p, reprid, attr_info, &recdes);
       if (ret != NO_ERROR)
 	{
 	  goto exit_on_error;
@@ -14369,7 +14384,7 @@ heap_attrinfo_read_dbvalues_without_oid (THREAD_ENTRY * thread_p, RECDES * recde
       if (unlikely (attr_info->read_classrepr == NULL || attr_info->read_classrepr->id != reprid))
 	{
 	  /* Get the needed representation */
-	  ret = heap_attrinfo_recache (thread_p, reprid, attr_info);
+	  ret = heap_attrinfo_recache_record (thread_p, reprid, attr_info, &recdes);
 	  if (ret != NO_ERROR)
 	    {
 	      goto exit_on_error;
@@ -14428,7 +14443,7 @@ heap_attrinfo_delete_lobfile (THREAD_ENTRY * thread_p, RECDES * recdes, HEAP_CAC
       if (attr_info->read_classrepr == NULL || attr_info->read_classrepr->id != reprid)
 	{
 	  /* Get the needed representation */
-	  ret = heap_attrinfo_recache (thread_p, reprid, attr_info);
+	  ret = heap_attrinfo_recache_record (thread_p, reprid, attr_info, &recdes);
 	  if (ret != NO_ERROR)
 	    {
 	      goto exit_on_error;
@@ -15588,7 +15603,7 @@ heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES
   if (attr_info->read_classrepr == NULL || attr_info->read_classrepr->id != reprid)
     {
       /* Get the needed representation */
-      ret = heap_attrinfo_recache (thread_p, reprid, attr_info);
+      ret = heap_attrinfo_recache_record (thread_p, reprid, attr_info, &recdes);
       if (ret != NO_ERROR)
 	{
 	  goto exit_on_error;
@@ -18385,6 +18400,9 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
       attr_info->lazy_deferred = 0;
       attr_info->lazy_decoded = 0;
       attr_info->lazy_disabled = false;
+      attr_info->fetch_copy.data = NULL;
+      attr_info->fetch_copy.area_size = 0;
+      attr_info->fetch_copy.length = 0;
       attr_info->num_values = num_found_attrs;
 
       if (num_found_attrs <= 0)
@@ -18894,7 +18912,7 @@ heap_midxkey_key_generate (THREAD_ENTRY * thread_p, RECDES * recdes, DB_MIDXKEY 
       if (attrinfo->read_classrepr == NULL || attrinfo->read_classrepr->id != reprid)
 	{
 	  /* Get the needed representation */
-	  if (heap_attrinfo_recache (thread_p, reprid, attrinfo) != NO_ERROR)
+	  if (heap_attrinfo_recache_record (thread_p, reprid, attrinfo, &recdes) != NO_ERROR)
 	    {
 	      return NULL;
 	    }
@@ -19081,7 +19099,7 @@ heap_attrinfo_generate_key (THREAD_ENTRY * thread_p, int n_atts, int *att_ids, i
       /* Ensure attr_info is recached to the record's representation before the size estimate */
       if (unlikely ((attr_info->read_classrepr == NULL || attr_info->read_classrepr->id != or_rep_id (recdes))))
 	{
-	  if (heap_attrinfo_recache (thread_p, or_rep_id (recdes), attr_info) != NO_ERROR)
+	  if (heap_attrinfo_recache_record (thread_p, or_rep_id (recdes), attr_info, &recdes) != NO_ERROR)
 	    {
 	      return NULL;
 	    }
@@ -19232,7 +19250,7 @@ heap_attrvalue_get_key (THREAD_ENTRY * thread_p, int btid_index, HEAP_CACHE_ATTR
       if (idx_attrinfo->read_classrepr == NULL || idx_attrinfo->read_classrepr->id != reprid)
 	{
 	  /* Get the needed representation */
-	  if (heap_attrinfo_recache (thread_p, reprid, idx_attrinfo) != NO_ERROR)
+	  if (heap_attrinfo_recache_record (thread_p, reprid, idx_attrinfo, &recdes) != NO_ERROR)
 	    {
 	      return NULL;
 	    }
