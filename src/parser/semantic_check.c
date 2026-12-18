@@ -20449,9 +20449,10 @@ pt_try_set_subquery_distinct (PARSER_CONTEXT * parser, PT_NODE * query)
  *   return: void
  *   node(in): the query, or one of its operands
  *
- * Note: called for the statement when it is compiled (db_compile_statement_local (), CBRD-28385) and again on the copy
- *	 that is typed with its bound values (db_execute_and_keep_statement_local ()): a statement left as a value is
- *	 not a query, and nothing executes it. It does not go into a SELECT, so the set operations of its subqueries
+ * Note: called for the statement when it is compiled (db_compile_statement_local (), CBRD-28385), for the statement
+ *	 of a trigger action (pt_compile_trigger_stmt (), CBRD-29057) and again on the copy that is typed with its
+ *	 bound values (db_execute_and_keep_statement_local ()): a statement left as a value is not a query, and
+ *	 nothing executes it. It does not go into a SELECT, so the set operations of its subqueries
  *	 and derived tables are not marked; neither are those of a view (pt_mark_view_query_stay_queries ()).
  *
  * Note: the operands of the statement's set operations are PT_IS_UNION_QUERY (mq_set_union_query ()), so typing does
@@ -20499,6 +20500,73 @@ pt_mark_view_query_stay_queries (PARSER_CONTEXT * parser, PT_NODE * query)
     }
 
   pt_mark_set_operations_stay_queries (query);
+}
+
+/*
+ * pt_mark_statement_stay_queries () - mark the queries of a statement that stay queries: the statement itself, or the
+ *				       query it takes its rows or columns from
+ *   return: void
+ *   parser(in): parser context
+ *   statement(in): the statement, or the statement a trigger action executes
+ *
+ * Note: INSERT ... SELECT (and REPLACE) takes its rows from its query, and CREATE TABLE ... AS SELECT, CREATE VIEW and
+ *	 ALTER VIEW (AS, ADD QUERY, CHANGE QUERY) take their columns from theirs. A set operation there whose operands
+ *	 are all empty from constant conditions folded into a value, which has no column: the INSERT failed on the
+ *	 number of its columns, CREATE TABLE with no error message and the view with an internal error (CBRD-28385).
+ *	 Marked, it folds into one of its empty operands, as a SELECT with a false WHERE stays a query there. A view
+ *	 marks its query when it is read as well (pt_mark_view_query_stay_queries ()), and a trigger marks the INSERT
+ *	 of its action when the action is compiled (pt_compile_trigger_stmt (), CBRD-29057).
+ */
+void
+pt_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *query;
+
+  if (statement == NULL)
+    {
+      return;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_INSERT:
+      if (statement->info.insert.value_clauses != NULL
+	  && statement->info.insert.value_clauses->info.node_list.list_type == PT_IS_SUBQUERY)
+	{
+	  pt_mark_set_operations_stay_queries (statement->info.insert.value_clauses->info.node_list.list);
+	}
+      break;
+
+    case PT_CREATE_ENTITY:
+      pt_mark_set_operations_stay_queries (statement->info.create_entity.create_select);
+      for (query = statement->info.create_entity.as_query_list; query != NULL; query = query->next)
+	{
+	  if (statement->info.create_entity.entity_type == PT_VCLASS)
+	    {
+	      pt_mark_view_query_stay_queries (parser, query);
+	    }
+	  else
+	    {
+	      pt_mark_set_operations_stay_queries (query);
+	    }
+	}
+      break;
+
+    case PT_ALTER:
+      if (statement->info.alter.code == PT_RESET_QUERY || statement->info.alter.code == PT_ADD_QUERY
+	  || statement->info.alter.code == PT_MODIFY_QUERY)
+	{
+	  for (query = statement->info.alter.alter_clause.query.query; query != NULL; query = query->next)
+	    {
+	      pt_mark_view_query_stay_queries (parser, query);
+	    }
+	}
+      break;
+
+    default:
+      pt_mark_set_operations_stay_queries (statement);
+      break;
+    }
 }
 
 /*
