@@ -1289,9 +1289,9 @@ namespace cubload
 	      {
 		m_bucket_slots += queue.capacity () - capacity_before;
 	      }
-	    /* Under HA a row's Internal LOB chains are published when the row is prepared, and the next row to be
-	     * finalized takes them for its own, a row collected before it if one is still waiting. So each row of a
-	     * class with Internal LOB attributes is inserted alone, right after it is prepared. */
+	    /* Under HA a row's Internal LOB chains are published when the row is prepared, and the next row's
+	     * preparation clears them. A row with OOS values finalized before it would log them as its own, so each
+	     * row of a class with a BLOB or CLOB attribute is inserted alone, right after it is prepared. */
 	    if (!HA_DISABLED () && m_has_internal_lobs)
 	      {
 		flush_records ();
