@@ -12579,28 +12579,33 @@ exit_on_error:
 }
 
 /*
- * heap_attrinfo_needs_old_repr () - Does reading this record fetch a representation that attr_info does not hold?
- *   return: true if heap_attrinfo_read_dbvalues () would fetch the representation of the record
+ * heap_attrinfo_cache_record_repr () - Cache the representation of a record before its values are read
+ *   return: NO_ERROR or error code
  *   recdes(in): The instance record descriptor
- *   attr_info(in): The attribute information structure
+ *   attr_info(in/out): The attribute information structure
  *
- * Note: The fetch may read the class record, and the ordered fix of its page (pgbuf_ordered_fix ()) may let go of the
- *       heap pages this thread holds and fix them again, maybe in other frames. A record peeked in such a page is not
- *       valid after it: a caller that peeks copies the record first.
+ * Note: heap_attrinfo_read_dbvalues () caches it too when needed. Fetching a representation that attr_info does not
+ *       hold may read the class record, and the ordered fix of its page (pgbuf_ordered_fix ()) may let go of the heap
+ *       pages this thread holds and fix them again, maybe in other frames: it sets page_was_unfixed of their watchers.
+ *       A caller that peeked the record calls this first and reads the record again if its page was let go.
  */
-bool
-heap_attrinfo_needs_old_repr (RECDES * recdes, const HEAP_CACHE_ATTRINFO * attr_info)
+int
+heap_attrinfo_cache_record_repr (THREAD_ENTRY * thread_p, RECDES * recdes, HEAP_CACHE_ATTRINFO * attr_info)
 {
   REPR_ID reprid;
 
-  if (attr_info->num_values == -1 || recdes->data == NULL)
+  if (attr_info->num_values == -1 || recdes->data == NULL || recdes->length < OR_REP_OFFSET + OR_INT_SIZE)
     {
-      return false;
+      /* heap_attrinfo_read_dbvalues () reads nothing or reports the short record */
+      return NO_ERROR;
     }
 
-  reprid = or_rep_id (recdes);
-  return (reprid != attr_info->last_classrepr->id
-	  && (attr_info->read_classrepr == NULL || attr_info->read_classrepr->id != reprid));
+  reprid = OR_GET_MVCC_REPID (recdes->data);
+  if (attr_info->read_classrepr != NULL && attr_info->read_classrepr->id == reprid)
+    {
+      return NO_ERROR;
+    }
+  return heap_attrinfo_recache (thread_p, reprid, attr_info);
 }
 
 #if !defined (NDEBUG)
