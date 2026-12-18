@@ -108,6 +108,7 @@ typedef struct
   int plcsql_nest_level;
   LOCAL_BLOCK_STATE plcsql_local_block_state;
   int plcsql_routine_param_paren_balance;
+  bool plcsql_is_package;	// whether the PL/CSQL text is of a package spec/body
   // following fields map the lines in contents to the input lines (non-interactive mode only)
   int line_count;		/* number of new line chars in contents */
   int start_line_no;		/* input line number of the first line, 0 if the lines do not come from the input */
@@ -120,7 +121,7 @@ typedef struct
 } CSQL_EDIT_CONTENTS;
 
 static CSQL_EDIT_CONTENTS csql_Edit_contents =
-  { NULL, 0, 0, CSQL_STATE_GENERAL, CSQL_SUBSTATE_INITIAL, 0, 0, LBS_NORMAL, 0, 0, 0, NULL, 0, 0, 0, false };
+  { NULL, 0, 0, CSQL_STATE_GENERAL, CSQL_SUBSTATE_INITIAL, 0, 0, LBS_NORMAL, 0, false, 0, 0, NULL, 0, 0, 0, false };
 
 
 static bool is_identifier_letter (const char c);
@@ -1225,6 +1226,7 @@ csql_walk_statement (const char *str)
   int plcsql_nest_level = csql_Edit_contents.plcsql_nest_level;
   LOCAL_BLOCK_STATE plcsql_local_block_state = csql_Edit_contents.plcsql_local_block_state;
   int plcsql_routine_param_paren_balance = csql_Edit_contents.plcsql_routine_param_paren_balance;
+  bool plcsql_is_package = csql_Edit_contents.plcsql_is_package;
 
   assert ((plcsql_begin_end_balance == 0 && plcsql_nest_level == 0) ||
 	  (substate == CSQL_SUBSTATE_PLCSQL_TEXT || substate == CSQL_SUBSTATE_SEEN_END));
@@ -1340,6 +1342,7 @@ csql_walk_statement (const char *str)
 		  plcsql_begin_end_balance = 0;
 		  plcsql_nest_level = 0;
 		  plcsql_local_block_state = LBS_NORMAL;
+		  plcsql_is_package = false;
 		  continue;
 		}
 	      else
@@ -1353,6 +1356,7 @@ csql_walk_statement (const char *str)
 		      plcsql_begin_end_balance = 0;
 		      plcsql_nest_level = 0;
 		      plcsql_local_block_state = LBS_NORMAL;
+		      plcsql_is_package = false;
 		      goto substate_transition;	// use goto to count the begin in CSQL_SUBSTATE_PLCSQL_TEXT
 		    }
 
@@ -1421,6 +1425,7 @@ csql_walk_statement (const char *str)
 		  plcsql_begin_end_balance = 0;
 		  plcsql_nest_level = 0;
 		  plcsql_local_block_state = LBS_NORMAL;
+		  plcsql_is_package = true;
 		  continue;
 		}
 	      else
@@ -1443,6 +1448,7 @@ csql_walk_statement (const char *str)
 		  plcsql_begin_end_balance = 0;
 		  plcsql_nest_level = 0;
 		  plcsql_local_block_state = LBS_NORMAL;
+		  plcsql_is_package = false;
 		  goto substate_transition;	// use goto to repeat a substate transition without increasing p
 		}
 	      break;
@@ -1460,6 +1466,7 @@ csql_walk_statement (const char *str)
 		  plcsql_begin_end_balance = 0;
 		  plcsql_nest_level = 0;
 		  plcsql_local_block_state = LBS_NORMAL;
+		  plcsql_is_package = false;
 		  continue;
 		}
 	      else
@@ -1553,38 +1560,51 @@ csql_walk_statement (const char *str)
 	      break;
 
 	    case CSQL_SUBSTATE_SEEN_END:
-	      plcsql_begin_end_balance--;
-	      if (plcsql_begin_end_balance < 0)
-		{
-		  // package spec/body create statements can have the last 'end' without matching 'begin'
-		  plcsql_begin_end_balance = 0;
-		}
-	      if (plcsql_begin_end_balance == 0)
-		{
-		  plcsql_nest_level--;
-		  if (plcsql_nest_level < 0)
-		    {
-		      // the last END closing PL/CSQL text was found
-		      substate = CSQL_SUBSTATE_INITIAL;
-		      plcsql_begin_end_balance = 0;
-		      plcsql_nest_level = 0;
-		      goto substate_transition;	// use goto to repeat a substate transition without increasing p
-		    }
-		}
+	      {
+		// END IF, END CASE and END LOOP cannot end PL/CSQL text: they leave the nest level
+		bool is_end_of_if_case_loop = match_word_ci ("if", &p) || match_word_ci ("case", &p)
+		  || match_word_ci ("loop", &p);
 
-	      substate = CSQL_SUBSTATE_PLCSQL_TEXT;
+		substate = CSQL_SUBSTATE_PLCSQL_TEXT;
 
-	      // match if/case/loop if exists, but just advance p and ignore them
-	      if (match_word_ci ("if", &p) || match_word_ci ("case", &p) || match_word_ci ("loop", &p))
-		{
-		  continue;
-		}
-	      else
-		{
-		  goto substate_transition;	// use goto to repeat a substate transition without increasing p
-		}
+		plcsql_begin_end_balance--;
+		if (plcsql_begin_end_balance < 0 && !plcsql_is_package)
+		  {
+		    // an END without matching BEGIN, IF, LOOP or CASE in a routine: the parser reports it at this END
+		    // and reads no further, so the PL/CSQL text ends here
+		    substate = CSQL_SUBSTATE_INITIAL;
+		  }
+		else
+		  {
+		    if (plcsql_begin_end_balance < 0)
+		      {
+			// package spec/body create statements can have the last 'end' without matching 'begin'
+			plcsql_begin_end_balance = 0;
+		      }
+		    if (plcsql_begin_end_balance == 0 && !is_end_of_if_case_loop)
+		      {
+			plcsql_nest_level--;
+			if (plcsql_nest_level < 0)
+			  {
+			    // the last END closing PL/CSQL text was found
+			    substate = CSQL_SUBSTATE_INITIAL;
+			  }
+		      }
+		  }
 
-	      break;
+		if (substate == CSQL_SUBSTATE_INITIAL)
+		  {
+		    plcsql_begin_end_balance = 0;
+		    plcsql_nest_level = 0;
+		  }
+
+		if (is_end_of_if_case_loop)
+		  {
+		    continue;	// p is at the last letter of IF, CASE or LOOP
+		  }
+	      }
+
+	      goto substate_transition;	// use goto to repeat a substate transition without increasing p
 
 	    default:
 	      assert (false);	// unreachable
@@ -1786,6 +1806,7 @@ csql_walk_statement (const char *str)
   csql_Edit_contents.plcsql_nest_level = plcsql_nest_level;
   csql_Edit_contents.plcsql_local_block_state = plcsql_local_block_state;
   csql_Edit_contents.plcsql_routine_param_paren_balance = plcsql_routine_param_paren_balance;
+  csql_Edit_contents.plcsql_is_package = plcsql_is_package;
 
   return found_noncomment;
 }
@@ -1841,6 +1862,7 @@ csql_edit_contents_clear ()
   csql_Edit_contents.plcsql_nest_level = 0;
   csql_Edit_contents.plcsql_local_block_state = LBS_NORMAL;
   csql_Edit_contents.plcsql_routine_param_paren_balance = 0;
+  csql_Edit_contents.plcsql_is_package = false;
   csql_Edit_contents.line_count = 0;
   csql_Edit_contents.start_line_no = 0;
   csql_Edit_contents.skipped_count = 0;

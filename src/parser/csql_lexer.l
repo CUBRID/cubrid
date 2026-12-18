@@ -57,6 +57,7 @@ static int parser_yyinput (char *buff, int max_size);
 static bool parser_check_hint (char* hint_string);
 static void parser_yy_user_action(void);
 static void csql_yyerror_internal (const char *s, const int line, const int column);
+static bool check_begin_end_balance();
 
 static int plcsql_begin_end_balance;
 static int plcsql_nest_level;
@@ -1671,25 +1672,21 @@ _[uU][tT][fF]8[']		{
                                                                 plcsql_begin_end_balance++;
 							        csql_yylval.cptr = pt_makename(yytext);
                                                                 return PLCSQL_TEXT_SOME; }
+
 <PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]+[iI][fF][ \t\r\n]*             |
 <PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]+[cC][aA][sS][eE][ \t\r\n]*     |
-<PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]+[lL][oO][oO][pP][ \t\r\n]*     |
+<PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]+[lL][oO][oO][pP][ \t\r\n]*     {
+                                                                plcsql_begin_end_balance--;
+                                                                if (!check_begin_end_balance()) {
+                                                                    return UNMATCHED_ENDS;
+                                                                }
+							        csql_yylval.cptr = pt_makename(yytext);
+                                                                return PLCSQL_TEXT_SOME; }
+
 <PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]*                     {
                                                                 plcsql_begin_end_balance--;
-                                                                if (plcsql_begin_end_balance < 0) {
-                                                                    assert (plcsql_begin_end_balance == -1);
-                                                                    if (is_parsing_package) {
-                                                                        // OK: package spec/body can have 'end' without matching 'begin'
-                                                                        plcsql_begin_end_balance = 0;
-                                                                    } else {
-                                                                        // syntax error, which the parser reports at this 'end'.
-                                                                        // a token of PL/CSQL text does not set its start location
-                                                                        CSQL_YY_LESS(3);
-                                                                        csql_yylloc.first_line = this_parser->line;
-                                                                        csql_yylloc.first_column = this_parser->column - 3;
-                                                                        BEGIN(INITIAL);
-                                                                        return UNMATCHED_ENDS;
-                                                                    }
+                                                                if (!check_begin_end_balance()) {
+                                                                    return UNMATCHED_ENDS;
                                                                 }
                                                                 if (plcsql_begin_end_balance == 0) {
                                                                     plcsql_nest_level--;
@@ -2372,4 +2369,27 @@ parser_yy_user_action (void)
 
   csql_yylloc.last_line = yylineno;
   csql_yylloc.last_column = this_parser->column;
+}
+
+static bool
+check_begin_end_balance()
+{
+  if (plcsql_begin_end_balance < 0)
+    {
+      assert (plcsql_begin_end_balance == -1);
+      if (is_parsing_package) {
+          // OK: package spec/body can have 'end' without matching 'begin'
+          plcsql_begin_end_balance = 0;
+      } else {
+          // syntax error, which the parser reports at this 'end'.
+          // a token of PL/CSQL text does not set its start location
+          CSQL_YY_LESS(3);
+          csql_yylloc.first_line = this_parser->line;
+          csql_yylloc.first_column = this_parser->column - 3;
+          BEGIN(INITIAL);
+          return false; // not OK
+      }
+    }
+
+  return true;  // OK
 }
