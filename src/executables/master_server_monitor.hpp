@@ -32,6 +32,7 @@
 #include <mutex>
 #include <chrono>
 #include <condition_variable>
+#include <signal.h>
 #include "connection_globals.h"
 #include "master_request.h"
 
@@ -46,7 +47,6 @@ class server_monitor
       UNREGISTER_SERVER = 1,
       REVIVE_SERVER = 2,
       CONFIRM_REVIVE_SERVER = 3,
-      SHUTDOWN_SERVER = 4,
       JOB_MAX
     };
 
@@ -100,7 +100,6 @@ class server_monitor
     void revive_server (const std::string &server_name, int pid);
     int try_revive_server (const std::string &exec_path, char *const *argv);
     void check_server_revived (const std::string &server_name, int pid);
-    void shutdown_server (const std::string &server_name);
 
     void produce_job_internal (job_type job_type, int pid, const std::string &exec_path, const std::string &args,
 			       const std::string &server_name);
@@ -167,6 +166,7 @@ class server_monitor
     bool m_thread_shutdown;                                             // flag to shutdown monitoring thread
     std::mutex m_server_monitor_mutex;                                  // lock that syncs m_job_queue and m_thread_shutdown
     std::condition_variable m_monitor_cv_consumer;                      // condition variable for m_job_queue empty check
+    sigset_t m_child_sigmask;                                           // signal mask a revived server starts with
 
     void start_monitoring_thread ();
     void stop_monitoring_thread ();
