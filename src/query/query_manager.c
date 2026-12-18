@@ -1876,19 +1876,8 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
 	  /* update the cache entry for the result associated with the used parameter values (DB_VALUE array) if there
 	   * is, or make new one
-	   * in case list_ht_no is less than 0,
-	   *     the cache is not found and should be newly added (surely list_cache_entry_p is null)
-	   * in case list_ht_no is not less than 0 and list_cache_entry_p is null
-	   *     the cache entry is found but the entry is used by other transaction
 	   */
-	  if (list_cache_entry_p && xasl_cache_entry_p->list_ht_no < 0)
-	    {
-	      assert (false);
-	    }
-
-	  list_cache_entry_p =
-	    qfile_update_list_cache_entry (thread_p, xasl_cache_entry_p->list_ht_no, &params, list_id_p,
-					   xasl_cache_entry_p);
+	  list_cache_entry_p = qfile_update_list_cache_entry (thread_p, &params, list_id_p, xasl_cache_entry_p);
 
 	  if (list_cache_entry_p == NULL)
 	    {

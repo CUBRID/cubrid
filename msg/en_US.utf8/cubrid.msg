@@ -1544,7 +1544,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1414 Column "%1$s" of "%2$s" already has a sensitivity label.
 1415 Column "%1$s" of "%2$s" has no sensitivity label.
 1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
-1417 Unused error code.
+1417 The Unix domain socket path "%1$s" is too long: it is %2$d bytes, but at most %3$d bytes are allowed. Use a shorter directory path.
 1418 The transaction was rolled back instead of committed, because a statement of it failed with error %1$d after its changes had been made, and they could not be undone.
 1419 %1$s
 
@@ -1589,7 +1589,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1443 The transaction is prepared to commit and waits for its decision: only COMMIT or ROLLBACK is accepted.
 
-1444 Last Error
+1444 Writeset key construction failed: %1$s.
+
+1445 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
