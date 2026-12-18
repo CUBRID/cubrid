@@ -60,6 +60,7 @@ struct internal_lob_reverse_writer
   DB_BIGINT unit_start = 0;		/* where that unit is in the value */
   DB_BIGINT unit_end = 0;
   DB_BIGINT unit_received = 0;		/* its bytes received so far */
+  int unit_index = 0;			/* its place from the head unit (0), which gives its chunk indexes */
   DB_TYPE lob_type = DB_TYPE_NULL;
   OOS_CHAIN_WRITER chain;
   INTERNAL_LOB_LOCATOR locator;

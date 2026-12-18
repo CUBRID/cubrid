@@ -7214,7 +7214,8 @@ la_lob_pull (LA_LOB_CURSOR * cursor, char *dest, int n)
  *   max_plain(in): the most plain bytes the unit may hold
  *   plain_length(out): the plain bytes it holds
  *
- * A unit fills whole chunks, so the next one always starts at a chunk and the position in the chain is a chunk alone.
+ * A unit takes whole chunks, its last one holding only what is left of it, so the next one always starts at a chunk
+ * and the position in the chain is a chunk alone.
  */
 static int
 la_decode_sql_log_lob_unit (const LA_OOS_CACHE_ENTRY ** chunk, DB_BIGINT max_plain, int *plain_length)
@@ -7263,7 +7264,7 @@ la_decode_sql_log_lob_unit (const LA_OOS_CACHE_ENTRY ** chunk, DB_BIGINT max_pla
     {
       return ER_FAILED;
     }
-  if (!la_lob_pull (&cursor, NULL, header.fillers) || cursor.used != cursor.chunk->length)
+  if (cursor.used != cursor.chunk->length)
     {
       return ER_FAILED;
     }

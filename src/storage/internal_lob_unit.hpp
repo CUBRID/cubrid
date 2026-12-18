@@ -23,11 +23,14 @@
  * The value is cut from its end into units of INTERNAL_LOB_UNIT_CHUNKS chunks' worth of plain bytes; the head unit
  * holds what is left.  Each unit is stored as
  *
- *   [stored length | compressed flag (4)][plain length (4)][filler count (4)][stored bytes][filler bytes]
+ *   [stored length | compressed flag (4)][plain length (4)][stored bytes]
  *
  * The stored bytes are the LZ4 block of the plain bytes when that is shorter, else the plain bytes.  They fill the
- * unit's chunks from the front, and each chunk the unit then no longer needs holds one filler byte: a unit always
- * takes the chunks its plain length gives, so the chain's chunk count is known before its tail is written.
+ * unit's chunks from the front, so its last chunk holds only what is left of them, and the next unit starts in a
+ * chunk of its own.  Counting the units from the head unit (0), the chunks of unit k take chunk_index k *
+ * INTERNAL_LOB_UNIT_CHUNKS onward, and the indexes a compressed unit does not need stay unused: a chunk's index
+ * does not depend on how much the units before it shrink, so the chain can be written tail first, and its indexes
+ * grow from the head but not always by one.
  * The header fields are big-endian.  The server writes and reads units through internal_lob_file.cpp; the HA applier
  * decodes a replicated chain for the SQL log (log_applier.c).
  */
@@ -42,14 +45,13 @@
 #include "error_manager.h"
 
 const int INTERNAL_LOB_UNIT_CHUNKS = 8;
-const int INTERNAL_LOB_UNIT_HEADER_SIZE = 12;
+const int INTERNAL_LOB_UNIT_HEADER_SIZE = 8;
 const std::uint32_t INTERNAL_LOB_UNIT_COMPRESSED = 0x80000000u;
 
 struct internal_lob_unit_header
 {
-  int stored_length;		/* bytes after the header, before the fillers */
+  int stored_length;		/* bytes after the header */
   int plain_length;
-  int fillers;
   bool compressed;
 };
 
@@ -60,22 +62,13 @@ internal_lob_unit_span (int chunk_payload)
   return INTERNAL_LOB_UNIT_CHUNKS * chunk_payload - INTERNAL_LOB_UNIT_HEADER_SIZE;
 }
 
-/* chunks a unit of plain_length bytes takes */
-inline int
-internal_lob_unit_chunks (std::int64_t plain_length, int chunk_payload)
-{
-  return (int) ((plain_length + INTERNAL_LOB_UNIT_HEADER_SIZE + chunk_payload - 1) / chunk_payload);
-}
-
-/* chunks of a value of plain_total (> 0) bytes: full units, then the head unit */
+/* units of a value of plain_total (> 0) bytes: full units, then the head unit */
 inline std::int64_t
-internal_lob_unit_chain_chunks (std::int64_t plain_total, int chunk_payload)
+internal_lob_unit_count (std::int64_t plain_total, int chunk_payload)
 {
   const int span = internal_lob_unit_span (chunk_payload);
-  const std::int64_t units = (plain_total + span - 1) / span;
 
-  return (units - 1) * INTERNAL_LOB_UNIT_CHUNKS
-	 + internal_lob_unit_chunks (plain_total - (units - 1) * span, chunk_payload);
+  return (plain_total + span - 1) / span;
 }
 
 inline void
@@ -100,7 +93,6 @@ internal_lob_unit_put_header (char *p, const internal_lob_unit_header &header)
   internal_lob_unit_put_int (p, (std::uint32_t) header.stored_length
 			     | (header.compressed ? INTERNAL_LOB_UNIT_COMPRESSED : 0u));
   internal_lob_unit_put_int (p + 4, (std::uint32_t) header.plain_length);
-  internal_lob_unit_put_int (p + 8, (std::uint32_t) header.fillers);
 }
 
 /*
@@ -116,10 +108,8 @@ internal_lob_unit_get_header (const char *p, std::int64_t max_plain, internal_lo
   header.compressed = (word & INTERNAL_LOB_UNIT_COMPRESSED) != 0;
   header.stored_length = (int) (word & ~INTERNAL_LOB_UNIT_COMPRESSED);
   header.plain_length = (int) internal_lob_unit_get_int (p + 4);
-  header.fillers = (int) internal_lob_unit_get_int (p + 8);
 
   return header.plain_length > 0 && header.plain_length <= max_plain && header.stored_length > 0
-	 && header.fillers >= 0 && header.fillers < INTERNAL_LOB_UNIT_CHUNKS
 	 && (header.compressed ? header.stored_length < header.plain_length
 	     : header.stored_length == header.plain_length);
 }

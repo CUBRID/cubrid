@@ -180,11 +180,11 @@ namespace
   {
     int compressed = 0;
     int stored_plain = 0;
-    int with_fillers = 0;
+    int shortened = 0;      // units that take fewer chunks than their plain bytes would
   };
 
   // Lays out plain as the server's writer does (internal_lob_unit.hpp): units cut from the end, each compressed when
-  // that is shorter, its fillers after it; returns the chain's chunks, head first.
+  // that is shorter; returns the chain's chunks, head first.
   std::vector<std::string> internal_lob_chain (const std::string &plain, int chunk_payload, unit_shapes *shapes = NULL)
   {
     const int span = internal_lob_unit_span (chunk_payload);
@@ -208,14 +208,15 @@ namespace
 	    unit.replace (INTERNAL_LOB_UNIT_HEADER_SIZE, plain_length, plain, start, plain_length);
 	  }
 	unit.resize (INTERNAL_LOB_UNIT_HEADER_SIZE + header.stored_length);
-	const int pieces = (int) ((unit.size () + chunk_payload - 1) / chunk_payload);
-	header.fillers = internal_lob_unit_chunks (plain_length, chunk_payload) - pieces;
 	internal_lob_unit_put_header (&unit[0], header);
-	units.push_back (unit + std::string (header.fillers, '\0'));
+	units.push_back (unit);
 	if (shapes != NULL)
 	  {
+	    const int pieces = (int) ((unit.size () + chunk_payload - 1) / chunk_payload);
+	    const int plain_pieces = (INTERNAL_LOB_UNIT_HEADER_SIZE + plain_length + chunk_payload - 1) / chunk_payload;
+
 	    (header.compressed ? shapes->compressed : shapes->stored_plain)++;
-	    shapes->with_fillers += header.fillers > 0;
+	    shapes->shortened += pieces < plain_pieces;
 	  }
 	end = start;
       }
@@ -225,14 +226,9 @@ namespace
       {
 	internal_lob_unit_header header;
 	EXPECT_TRUE (internal_lob_unit_get_header (unit->data (), span, header));
-	const std::string body = unit->substr (0, INTERNAL_LOB_UNIT_HEADER_SIZE + header.stored_length);
-	for (std::size_t at = 0; at < body.size (); at += chunk_payload)
+	for (std::size_t at = 0; at < unit->size (); at += chunk_payload)
 	  {
-	    chunks.push_back (body.substr (at, chunk_payload));
-	  }
-	for (int i = 0; i < header.fillers; ++i)
-	  {
-	    chunks.push_back (std::string (1, '\0'));
+	    chunks.push_back (unit->substr (at, chunk_payload));
 	  }
       }
     return chunks;
@@ -261,7 +257,7 @@ namespace
   }
 
   // Four full units and a short head: text compresses, a unit of random bytes is stored as it is, and the 'x' run
-  // at the tail leaves fillers.
+  // at the tail takes fewer chunks than its plain bytes.
   std::string mixed_value (int chunk_payload)
   {
     std::string plain;
@@ -289,7 +285,7 @@ TEST_F (oos_sql_log_cache, InternalClobChainIsReadAsItsPlainBytes)
   const OID head = store_chain (30, internal_lob_chain (plain, chunk_payload, &shapes));
   ASSERT_GT (shapes.compressed, 0);
   ASSERT_GT (shapes.stored_plain, 0);
-  ASSERT_GT (shapes.with_fillers, 0);
+  ASSERT_GT (shapes.shortened, 0);
 
   std::vector<char> bytes;
   ASSERT_EQ (bridge_la_sql_log_lob_bytes (&head, packed_length (OR_OOS_KIND_CLOB, plain.size ()),
