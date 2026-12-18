@@ -8006,6 +8006,11 @@ qo_check_order_bound_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, in
     case PT_VARIANCE:
     case PT_VAR_POP:
     case PT_VAR_SAMP:
+    case PT_MEDIAN:
+    case PT_PERCENTILE_CONT:
+    case PT_PERCENTILE_DISC:
+    case PT_CUME_DIST:
+    case PT_PERCENT_RANK:
       break;
 
     default:
@@ -8024,9 +8029,9 @@ qo_check_order_bound_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, in
  *
  * Note: computed once per environment. Mirrors, at the parse tree, the block side of what keeps the scan of an ordered
  *	 list serial in px_scan_checker.cpp: the block ignores the order of its input when it only aggregates with
- *	 is_input_order_free () aggregates, or when its own ORDER BY sorts its output (sorts_own_output), and has no
- *	 ROWNUM. A block that only forwards the rows to a reader that ignores their order is taken as reading in order:
- *	 who reads the block is not known here. Keep the two in sync.
+ *	 is_input_order_free () aggregates, when its own ORDER BY sorts its output (sorts_own_output), or when it is
+ *	 DISTINCT, and has no ROWNUM. A block that only forwards the rows to a reader that ignores their order is
+ *	 taken as reading in order: who reads the block is not known here. Keep the two in sync.
  */
 static bool
 qo_query_reads_list_in_order (QO_ENV * env)
@@ -8060,6 +8065,10 @@ qo_query_reads_list_in_order (QO_ENV * env)
 				       qo_check_order_bound_agg, &found);
 	    }
 	  in_order = found;
+	}
+      else if (tree->info.query.all_distinct == PT_DISTINCT && !pt_has_analytic (parser, tree))
+	{
+	  in_order = false;
 	}
     }
 
