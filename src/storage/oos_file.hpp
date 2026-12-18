@@ -448,7 +448,7 @@ struct oos_debug_counters
   unsigned long long read_many_grouped_head_pages;
   unsigned long long read_values_per_fixed_page;
   unsigned long long reclaim_growth_examined_pages;
-  unsigned long long reclaim_growth_laps;
+  unsigned long long reclaim_growth_laps;	/* growths that ran a step of a lap */
   unsigned long long reclaim_growth_reused_pages;	/* empty pages a growth took instead of allocating */
   unsigned long long reclaim_growth_reinit_pages;	/* of those, pages reinitialized for want of room */
   unsigned long long bestspace_busy_candidates;
@@ -468,7 +468,8 @@ extern void oos_test_reclaim_release_sweep (const VFID &oos_vfid);
 extern int oos_test_reclaim_claim_growth (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
 extern int oos_test_reclaim_waiter_count ();
 extern void oos_test_fail_next_reclaim_write_fix ();
-extern void oos_test_fail_next_reclaim_read_fix ();
+/* NO_ERROR stands for a latched page; ER_INTERRUPTED makes the fix fail with that error. */
+extern void oos_test_fail_next_reclaim_read_fix (int error = NO_ERROR);
 /* Makes a header fix of oos_find_best_page fail with error (ER_INTERRUPTED, ER_PAGE_LATCH_TIMEDOUT
  * or ER_GENERIC_ERROR) instead of fixing the page. The first fixes_to_skip fixes still succeed; 1
  * fails the re-fix after the bestspace sync scan. NO_ERROR disarms the hook. */
@@ -480,6 +481,9 @@ extern int oos_test_bestspace_hint_freespace (const VPID &vpid);
 /* Sets how many pages a file's emptied-page set holds before it marks the file unknown; 0 restores
  * the default. */
 extern void oos_test_reclaim_set_emptied_limit (std::size_t limit);
+/* Sets how many pages one growth checks in the lap of an unknown file, 2 or more; 0 restores the default. Call it
+ * while no growth runs. */
+extern void oos_test_reclaim_set_lap_budget (int n_pages);
 extern std::size_t oos_test_reclaim_emptied_count (const VFID &oos_vfid);
 /* Reclaim intents (ADR-0008): the payload RVOOS_RECLAIM_POSTPONE and RVOOS_NOTIFY_VACUUM carry; a one-shot
  * failure of the reclaimer after it performed n_deletes more chunk deletes (0 fails before the next one, -1
