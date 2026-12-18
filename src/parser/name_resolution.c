@@ -2014,20 +2014,19 @@ pt_find_insert_default_clock (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
 }
 
 /*
- * pt_mark_translated_default_clock () - mark a translated INSERT or MERGE for the statement clock when an INSERT or
+ * pt_mark_translated_default_clock () - mark a translated statement for the statement clock when an INSERT or
  *	MERGE in it fills a class whose DEFAULT reads the clock.  Name resolution marks only that INSERT or MERGE, and
  *	it may be nested, or reached only through a view; the clock is fetched by the mark of the top node.
  *   return: none
  *   parser(in):
- *   statement(in/out): the translated statement
+ *   statement(in/out): the translated statement, or the translated condition or action of a trigger
  */
 void
 pt_mark_translated_default_clock (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   bool reads_clock = false;
 
-  if (statement == NULL || statement->flag.si_datetime
-      || (statement->node_type != PT_INSERT && statement->node_type != PT_MERGE))
+  if (statement == NULL || statement->flag.si_datetime)
     {
       return;
     }

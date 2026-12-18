@@ -1558,7 +1558,7 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
 	{
 	  statement->info.scope.stmt->info.trigger_action.expression = mq_translate (parser, expression);
 
-	  /* a nested or view INSERT is marked for the clock only by itself */
+	  /* name resolution marked only the INSERT that fills the class, which may be nested or behind a view */
 	  pt_mark_translated_default_clock (parser, statement->info.scope.stmt->info.trigger_action.expression);
 	}
       /*

@@ -2137,8 +2137,12 @@ db_compile_statement_local_internal (DB_SESSION * session)
 	}
       statement = statement_result;
 
-      /* a nested or view INSERT is marked for the clock only by itself */
-      pt_mark_translated_default_clock (parser, statement);
+      /* name resolution marked only the INSERT that fills the class, which may be nested or behind a view; outside a
+       * trigger, only an INSERT or MERGE holds another INSERT */
+      if (statement->node_type == PT_INSERT || statement->node_type == PT_MERGE)
+	{
+	  pt_mark_translated_default_clock (parser, statement);
+	}
 
       /* prefetch and lock translated real classes to avoid deadlock */
       (void) pt_class_pre_fetch (parser, statement);
