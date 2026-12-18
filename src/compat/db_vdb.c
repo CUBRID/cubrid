@@ -2189,6 +2189,13 @@ db_compile_statement_local_internal (DB_SESSION * session)
 	}
       statement = statement_result;
 
+      /* name resolution marked only the INSERT that fills the class, which may be nested or behind a view; outside a
+       * trigger, only an INSERT or MERGE holds another INSERT */
+      if (statement->node_type == PT_INSERT || statement->node_type == PT_MERGE)
+	{
+	  pt_mark_translated_default_clock (parser, statement);
+	}
+
       /* prefetch and lock translated real classes to avoid deadlock */
       (void) pt_class_pre_fetch (parser, statement);
       if (parser->host_var_assigned_later != NULL && !pt_has_error (parser))
@@ -5042,6 +5049,7 @@ do_cast_host_variables_to_expected_domain (DB_SESSION * session)
   TP_DOMAIN **expected_domains = session->parser->host_var_expected_domains;
   DB_VALUE *hv = NULL;
   TP_DOMAIN *hv_dom = NULL;
+  TP_DOMAIN_STATUS status;
   int i = 0;
 
   /* CBRD-27583: the derived positions a compilation made after the values were bound take their user value before
@@ -5077,13 +5085,12 @@ do_cast_host_variables_to_expected_domain (DB_SESSION * session)
       keep_varchar = TP_IS_CHAR_TYPE (hv_dom->type->id) && hv_dom->type->id != typ && typ == DB_TYPE_VARCHAR
 	&& !pt_host_var_is_assignment (session->parser, i);
       db_make_null (&char_cast);
-      if (tp_value_cast_preserve_domain (hv, keep_varchar ? &char_cast : hv, hv_dom, false, true) != DOMAIN_COMPATIBLE)
+      status = tp_value_cast_preserve_domain (hv, keep_varchar ? &char_cast : hv, hv_dom, false, true);
+      if (status != DOMAIN_COMPATIBLE)
 	{
 	  const char *target = pt_type_enum_to_db_domain_name (pt_db_to_type_enum (TP_DOMAIN_TYPE (hv_dom)));
-	  char name[256];
 	  pr_clear_value (&char_cast);
-	  PT_ERRORmf2 (session->parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
-		       pt_host_var_coerce_target (session->parser, i, typ, target, name, sizeof (name)));
+	  pt_host_var_coerce_error (session->parser, NULL, status, TP_DOMAIN_TYPE (hv_dom), i, typ, target);
 	  pt_report_to_ersys (session->parser, PT_EXECUTION);
 	  pt_reset_error (session->parser);
 	  return ER_PT_EXECUTE;
