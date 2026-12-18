@@ -7765,10 +7765,11 @@ locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * rec
 
 	if (!OID_ISNULL (&master_header.next_chunk_oid))
 	  {
-	    /* Verify the position rather than trust the order: the followed chunk must be in the same chain, one
-	     * index further from the head; a wrong link corrupts the value silently until it is read. */
+	    /* Verify the position rather than trust the order: the followed chunk must be in the same chain, at a
+	     * higher index (not always the next one: a compressed unit leaves indexes unused); a wrong link corrupts
+	     * the value silently until it is read. */
 	    if (chain == NULL || chain->total_data_length != master_header.total_data_length
-		|| chain->last_chunk_index != master_header.chunk_index + 1)
+		|| master_header.chunk_index >= chain->last_chunk_index)
 	      {
 		return locator_oos_repl_reject ("replicated LOB chunk does not continue the chain applied so far");
 	      }

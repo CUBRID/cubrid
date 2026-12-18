@@ -499,7 +499,7 @@ struct oos_repl_lob_chain
    * because one value's chunks span several xlocator_repl_force () calls. */
   int attrid;			/* target attribute of the chain */
   INT64 total_data_length;	/* the chain's own length - tells one chain from the next */
-  int last_chunk_index;		/* chunk_index applied most recently; must count down by one */
+  int last_chunk_index;		/* chunk_index applied most recently; the next one must be lower */
   OID last_chunk_oid;		/* the OID this slave gave that chunk = the link the next one needs */
   LOG_LSA last_chunk_identity_stamp;	/* that chunk's identity stamp; the head's goes into the stub */
 };
