@@ -13539,7 +13539,8 @@ pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, cons
   if (index >= parser->static_sql_host_var_count)
     {
       PT_STATIC_SQL_HOST_VAR *larger =
-	(PT_STATIC_SQL_HOST_VAR *) realloc (parser->static_sql_host_vars, (index + 1) * sizeof (PT_STATIC_SQL_HOST_VAR));
+	(PT_STATIC_SQL_HOST_VAR *) realloc (parser->static_sql_host_vars,
+					    (index + 1) * sizeof (PT_STATIC_SQL_HOST_VAR));
       if (larger == NULL)
 	{
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
