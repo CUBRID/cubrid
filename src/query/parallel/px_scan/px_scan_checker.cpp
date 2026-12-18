@@ -52,7 +52,10 @@ namespace parallel_scan
   /* survives a subquery boundary: a subquery that reads or writes the session state keeps the
    * scan serial as the same access in the block itself does */
   const possible_flags SESSION_STATE_ACCESS = 0x1 << 4;
-  const possible_flags SUBQUERY_BLOCKERS = CANNOT_RUN_IN_WORKER | SESSION_STATE_ACCESS;
+  /* a serial NEXT_VALUE: its value follows the order the rows are evaluated in. Survives a subquery boundary too, and
+   * tells only whether the lists a block reads may lose their order (mark_list_sources_unobserved ()) */
+  const possible_flags ROW_ORDER_BOUND = 0x1 << 5;
+  const possible_flags SUBQUERY_BLOCKERS = CANNOT_RUN_IN_WORKER | SESSION_STATE_ACCESS | ROW_ORDER_BOUND;
 
   static bool
   is_buildvalue_opt_supported_function (FUNC_CODE function)
@@ -336,13 +339,28 @@ namespace parallel_scan
     return false;
   }
 
-  /* the lists the block reads are read in no observed order, unless the block assigns a session variable per row.
-   * SESSION_STATE_ACCESS does not depend on the scan flags set later, the rest of the cached results may. */
+  /* a list that this reader alone reads: the result of a shared view has other readers, which may read it in order */
+  static bool
+  is_own_list_spec (const ACCESS_SPEC_TYPE *specp)
+  {
+    return specp->type == TARGET_LIST && specp->s.list_node.xasl_node != nullptr
+	   && !ACCESS_SPEC_IS_FLAGED (specp, ACCESS_SPEC_FLAG_SHARED_VIEW_READER);
+  }
+
+  /* the lists the block reads are read in no observed order, unless the block evaluates per row what follows the order
+   * of the rows: a session variable, a serial NEXT_VALUE, an SP not declared PARALLEL_ENABLE or a method. These flags
+   * do not depend on the scan flags set later, the rest of the cached results may. */
   static void
   mark_list_sources_unobserved (XASL_NODE *arg)
   {
+    /* a hierarchical query takes the order of its input as the order of the siblings, and its predicates may count
+     * the rows in that order */
+    if (arg->connect_by_ptr != nullptr)
+      {
+	return;
+      }
     ACCESS_SPEC_TYPE *specp = arg->spec_list;
-    while (specp != nullptr && specp->type != TARGET_LIST)
+    while (specp != nullptr && !is_own_list_spec (specp))
       {
 	specp = specp->next;
       }
@@ -350,24 +368,32 @@ namespace parallel_scan
       {
 	return;
       }
-    possible_flags flags = check<false> (arg);
-    /* check (XASL_NODE *) does not carry the flags of the aggregate operands */
+    /* check (XASL_NODE *) carries only CANNOT_PARALLEL_SCAN of if_pred and after_join_pred, and looks at neither
+     * during_join_pred nor the aggregate operands */
+    possible_flags flags = check<false> (arg) | check<false> (arg->if_pred) | check<false> (arg->after_join_pred)
+			   | check<false> (arg->during_join_pred);
+    AGGREGATE_TYPE *agg = nullptr;
     if (arg->type == BUILDVALUE_PROC)
       {
-	for (AGGREGATE_TYPE *agg = arg->proc.buildvalue.agg_list; agg != nullptr; agg = agg->next)
-	  {
-	    flags |= check<false> (agg);
-	  }
+	agg = arg->proc.buildvalue.agg_list;
       }
-    const bool assigns_variables = is_flag_set (flags, SESSION_STATE_ACCESS);
+    else if (arg->type == BUILDLIST_PROC)
+      {
+	agg = arg->proc.buildlist.g_agg_list;
+      }
+    for (; agg != nullptr; agg = agg->next)
+      {
+	flags |= check<false> (agg);
+      }
+    const bool follows_row_order = (flags & SUBQUERY_BLOCKERS) != 0;
     clear_check_caches ();
-    if (assigns_variables)
+    if (follows_row_order)
       {
 	return;
       }
     for (; specp != nullptr; specp = specp->next)
       {
-	if (specp->type == TARGET_LIST && specp->s.list_node.xasl_node != nullptr)
+	if (is_own_list_spec (specp))
 	  {
 	    order_unobserved_set.insert (specp->s.list_node.xasl_node);
 	  }
@@ -411,7 +437,7 @@ namespace parallel_scan
     if (arg->xasl)
       {
 	temp = sibling_check<is_outptr_list> (arg->xasl);
-	result |= temp & SESSION_STATE_ACCESS;
+	result |= temp & (SESSION_STATE_ACCESS | ROW_ORDER_BOUND);
 	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -565,6 +591,10 @@ namespace parallel_scan
     if (arg->opcode == T_TRACE_STATS || arg->opcode == T_EVALUATE_VARIABLE || arg->opcode == T_DEFINE_VARIABLE)
       {
 	set_flag (result, SESSION_STATE_ACCESS);
+      }
+    if (arg->opcode == T_NEXT_VALUE)
+      {
+	set_flag (result, ROW_ORDER_BOUND);
       }
     return result;
   }
@@ -834,7 +864,7 @@ namespace parallel_scan
 	set_flag (result, CANNOT_RUN_IN_WORKER);
 	set_flag (result, CANNOT_PARALLEL_SCAN);
       }
-    result |= temp & SESSION_STATE_ACCESS;
+    result |= temp & (SESSION_STATE_ACCESS | ROW_ORDER_BOUND);
     return result;
   }
 
