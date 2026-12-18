@@ -74,6 +74,7 @@
 #include "heartbeat.h"
 #endif
 #include "network_histogram.hpp"
+#include "xa_xid.h"
 #include "cas_protocol.h"
 #include "file_io_backup.h"
 #if defined (SERVER_MODE)
@@ -163,11 +164,14 @@ typedef enum
 } TRANDUMP_LEVEL;
 
 /* killtran's requests: KILLTRAN_REQ_RUN lists or kills, and with a verification answers KILLTRAN_STATUS_VERIFY after
- * it showed the transactions it would kill; KILLTRAN_REQ_KILL_VERIFIED then kills those */
+ * it showed the transactions it would kill; KILLTRAN_REQ_KILL_VERIFIED then kills those. KILLTRAN_REQ_2PC ends a
+ * prepared branch or forgets a decision (--commit-prepared, --rollback-prepared, --forget) the same way: with a
+ * verification it shows the target, and KILLTRAN_REQ_KILL_VERIFIED then ends or forgets it */
 enum
 {
   KILLTRAN_REQ_RUN,
-  KILLTRAN_REQ_KILL_VERIFIED
+  KILLTRAN_REQ_KILL_VERIFIED,
+  KILLTRAN_REQ_2PC
 };
 enum
 {
@@ -494,6 +498,7 @@ paramdump_print_server (FILE * outfp, const char *database_name, bool for_cm, un
 }
 
 static OID *util_get_class_oids_and_index_btid (dynamic_array * darray, const char *index_name, BTID * index_btid);
+static bool killtran_parse_xid (const char *arg, XID * xid, bool * is_coord, int *gtrid, int *bqual);
 
 #if !defined (SERVER_MODE)
 static bool is_Sigint_caught = false;
@@ -1831,6 +1836,11 @@ killtran (UTIL_FUNCTION_ARG * arg)
   int status;
   int kill_by = KILLTRAN_BY_NONE;
   const char *kill_value = NULL;
+  bool commit_prepared, rollback_prepared, forget;
+  const char *xid_arg;
+  int op_2pc = 0, num_ops_2pc, tran_index_2pc = NULL_TRAN_INDEX, gtrid_2pc = 0, bqual_2pc = 0;
+  XID xid_2pc;
+  bool is_coord_2pc = false;
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -1855,9 +1865,62 @@ killtran (UTIL_FUNCTION_ARG * arg)
 
   include_query_exec_info = utility_get_option_bool_value (arg_map, KILLTRAN_DISPLAY_QUERY_INFO_S);
 
+  commit_prepared = utility_get_option_bool_value (arg_map, KILLTRAN_COMMIT_PREPARED_S);
+  rollback_prepared = utility_get_option_bool_value (arg_map, KILLTRAN_ROLLBACK_PREPARED_S);
+  forget = utility_get_option_bool_value (arg_map, KILLTRAN_FORGET_S);
+  xid_arg = utility_get_option_string_value (arg_map, KILLTRAN_XID_S, 0);
+
   if (check_database_name (database_name))
     {
       goto error_exit;
+    }
+
+  /* a distributed (2PC) transaction: end a prepared branch, or forget a decision */
+  num_ops_2pc = (commit_prepared ? 1 : 0) + (rollback_prepared ? 1 : 0) + (forget ? 1 : 0);
+  if (num_ops_2pc > 1)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN,
+					     KILLTRAN_MSG_2PC_MANY_ACTIONS));
+      goto error_exit;
+    }
+  if (num_ops_2pc == 0 && xid_arg != NULL)
+    {
+      goto print_killtran_usage;
+    }
+  if (num_ops_2pc == 1)
+    {
+      bool has_index = (kill_tran_index != NULL && kill_tran_index[0] != '\0');
+      bool has_xid = (xid_arg != NULL && xid_arg[0] != '\0');
+
+      /* the options that select or list ordinary transactions do not go with it */
+      if ((kill_user != NULL && kill_user[0] != '\0') || (kill_host != NULL && kill_host[0] != '\0')
+	  || (kill_progname != NULL && kill_progname[0] != '\0') || (kill_sql_id != NULL && kill_sql_id[0] != '\0')
+	  || dump_trantab_flag || include_query_exec_info)
+	{
+	  goto print_killtran_usage;
+	}
+
+      /* a prepared branch by its XID or its one transaction index; a forgotten decision by its XID only */
+      if ((forget && (has_index || !has_xid)) || (!forget && has_index == has_xid)
+	  || (has_index && parse_int (&tran_index_2pc, kill_tran_index, 10) != 0) || (has_index && tran_index_2pc <= 0))
+	{
+	  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN,
+						 KILLTRAN_MSG_2PC_BAD_TARGET));
+	  goto error_exit;
+	}
+
+      /* <gtrid>:<bqual> is an undelivered decision of this database as a coordinator, for --forget only; the
+       * server reads the XID again from the same text */
+      if (has_xid && (!killtran_parse_xid (xid_arg, &xid_2pc, &is_coord_2pc, &gtrid_2pc, &bqual_2pc)
+		      || (is_coord_2pc && !forget)))
+	{
+	  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN,
+						 KILLTRAN_MSG_2PC_INVALID_XID), xid_arg);
+	  goto error_exit;
+	}
+
+      op_2pc = commit_prepared ? LOG_2PC_RESOLVE_COMMIT_PREPARED
+	: (rollback_prepared ? LOG_2PC_RESOLVE_ROLLBACK_PREPARED : LOG_2PC_RESOLVE_FORGET);
     }
 
   isbatch = 0;
@@ -1886,6 +1949,11 @@ killtran (UTIL_FUNCTION_ARG * arg)
     {
       PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN, KILLTRAN_MSG_MANY_ARGS));
       goto error_exit;
+    }
+  if (op_2pc != 0)
+    {
+      /* it changes the database: connect as -i does, with -p */
+      isbatch = 1;
     }
 
   /* error message log file */
@@ -1947,8 +2015,15 @@ killtran (UTIL_FUNCTION_ARG * arg)
       kill_value = kill_sql_id;
     }
 
-  status = util_thin_request (KILLTRAN_REQ_RUN, kill_by, !force, (dump_trantab_flag ? KILLTRAN_SHOW_SUMMARY : 0)
-			      | (include_query_exec_info ? KILLTRAN_SHOW_QUERY_INFO : 0), kill_value, NULL, NULL);
+  if (op_2pc != 0)
+    {
+      status = util_thin_request (KILLTRAN_REQ_2PC, op_2pc, !force, tran_index_2pc, xid_arg, NULL, NULL);
+    }
+  else
+    {
+      status = util_thin_request (KILLTRAN_REQ_RUN, kill_by, !force, (dump_trantab_flag ? KILLTRAN_SHOW_SUMMARY : 0)
+				  | (include_query_exec_info ? KILLTRAN_SHOW_QUERY_INFO : 0), kill_value, NULL, NULL);
+    }
   if (status == KILLTRAN_STATUS_VERIFY)
     {
       /* the server showed what it is about to kill and waits for the answer */
@@ -1960,6 +2035,11 @@ killtran (UTIL_FUNCTION_ARG * arg)
       if (ch == 'Y' || ch == 'y')
 	{
 	  status = util_thin_request (KILLTRAN_REQ_KILL_VERIFIED, 0, 0, 0, NULL, NULL, NULL);
+	}
+      else if (op_2pc != 0)
+	{
+	  fprintf (stdout, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN,
+						 KILLTRAN_MSG_2PC_CANCELED));
 	}
     }
   csql_wire_disconnect ();
@@ -4549,6 +4629,112 @@ util_get_class_oids_and_index_btid (dynamic_array * darray, const char *index_na
   return oids;
 }
 
+/*
+ * killtran_parse_xid_part() - read a gtrid or bqual in the notation of tranlist --global
+ *   return: true if it is valid
+ *   text(in): decimal (4 bytes, as an int of this machine) or "0x" followed by an even number of hex digits
+ *   bytes(out), length(out): the bytes of the part
+ */
+static bool
+killtran_parse_xid_part (const char *text, char *bytes, int max_length, long *length)
+{
+  int value, i, n;
+
+  if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+    {
+      text += 2;
+      n = (int) strlen (text);
+      if (n % 2 != 0 || n / 2 > max_length)
+	{
+	  return false;
+	}
+      for (i = 0; i < n / 2; i++)
+	{
+	  char hex[3] = { text[2 * i], text[2 * i + 1], '\0' };
+
+	  if (!isxdigit ((unsigned char) hex[0]) || !isxdigit ((unsigned char) hex[1]))
+	    {
+	      return false;
+	    }
+	  bytes[i] = (char) strtol (hex, NULL, 16);
+	}
+      *length = n / 2;
+      return true;
+    }
+
+  if (text[0] == '\0' || parse_int (&value, text, 10) != 0)
+    {
+      return false;
+    }
+  memcpy (bytes, &value, sizeof (int));
+  *length = sizeof (int);
+  return true;
+}
+
+/*
+ * killtran_parse_xid() - read the --xid argument of killtran
+ *   return: true if it is valid
+ *   arg(in): "<format id>:<gtrid>:<bqual>" of a branch, as tranlist --global shows it, or "<gtrid>:<bqual>" of an
+ *            undelivered decision of a coordinator
+ *   xid(out): the XID, for three parts
+ *   is_coord(out): true for two parts
+ *   gtrid(out), bqual(out): for two parts
+ */
+static bool
+killtran_parse_xid (const char *arg, XID * xid, bool * is_coord, int *gtrid, int *bqual)
+{
+  char buf[2 * (2 + 2 * MAXGTRIDSIZE) + 32];
+  char *parts[3];
+  char *p;
+  int num_parts = 0, format_id;
+  long gtrid_length, bqual_length;
+
+  memset (xid, 0, sizeof (XID));
+  *is_coord = false;
+
+  if (strlen (arg) >= sizeof (buf))
+    {
+      return false;
+    }
+  strcpy (buf, arg);
+
+  parts[num_parts++] = buf;
+  for (p = buf; *p != '\0'; p++)
+    {
+      if (*p == ':')
+	{
+	  if (num_parts == 3)
+	    {
+	      return false;
+	    }
+	  *p = '\0';
+	  parts[num_parts++] = p + 1;
+	}
+    }
+
+  if (num_parts == 2)
+    {
+      *is_coord = true;
+      return parts[0][0] != '\0' && parts[1][0] != '\0' && parse_int (gtrid, parts[0], 10) == 0
+	&& parse_int (bqual, parts[1], 10) == 0;
+    }
+
+  if (num_parts != 3 || parts[0][0] == '\0' || parse_int (&format_id, parts[0], 10) != 0)
+    {
+      return false;
+    }
+  if (!killtran_parse_xid_part (parts[1], xid->data, MAXGTRIDSIZE, &gtrid_length)
+      || !killtran_parse_xid_part (parts[2], xid->data + gtrid_length, MAXBQUALSIZE, &bqual_length))
+    {
+      return false;
+    }
+  xid->formatID = format_id;
+  xid->gtrid_length = gtrid_length;
+  xid->bqual_length = bqual_length;
+
+  return true;
+}
+
 #if defined (SERVER_MODE)
 /* the steps of kill_transactions () */
 typedef enum
@@ -4566,11 +4752,15 @@ static thread_local struct
   int list_size;
   int kill_by;
   char *value;
-} util_Sv_killtran =
-{
-  NULL,
-  {
-0}, 0, KILLTRAN_BY_NONE, NULL};
+  int op_2pc;			/* LOG_2PC_RESOLVE_OP of KILLTRAN_REQ_2PC, 0 for the other requests */
+  int tran_index_2pc;
+  bool has_xid_2pc;
+  XID xid_2pc;
+  bool is_coord_2pc;
+  int gtrid_2pc;
+  int bqual_2pc;
+  int shown_gtrid_2pc;		/* the global transaction id of the branch -i showed, or -1 (LOG_2PC_NULL_GTRID) */
+} util_Sv_killtran;
 
 static thread_local int tranlist_Sort_column = 0;
 static thread_local bool tranlist_Sort_desc = false;
@@ -5185,9 +5375,7 @@ util_sv_killtran_forget (void)
       free_and_init (util_Sv_killtran.value);
     }
   /* the thread's next session starts from nothing of this one */
-  memset (util_Sv_killtran.tran_index_list, 0, sizeof (util_Sv_killtran.tran_index_list));
-  util_Sv_killtran.list_size = 0;
-  util_Sv_killtran.kill_by = KILLTRAN_BY_NONE;
+  memset (&util_Sv_killtran, 0, sizeof (util_Sv_killtran));
 }
 
 static int
@@ -5274,8 +5462,18 @@ global_tran_text (const char *text)
  * global_tran_branch_state() - what a branch in 2PC waits for
  */
 static const char *
-global_tran_branch_state (TRAN_STATE state)
+global_tran_branch_state (TRAN_STATE state, char heuristic_decision)
 {
+  /* cubrid killtran is ending it */
+  if (heuristic_decision == 'C')
+    {
+      return "heuristic_committing";
+    }
+  if (heuristic_decision == 'A')
+    {
+      return "heuristic_aborting";
+    }
+
   switch (state)
     {
     case TRAN_UNACTIVE_2PC_PREPARE:
@@ -5296,14 +5494,120 @@ global_tran_branch_state (TRAN_STATE state)
 }
 
 /*
+ * print_global_tran_branch() - one row of the branch table of tranlist --global
+ */
+static void
+print_global_tran_branch (const GLOBAL_TRAN_INFO * info, const GLOBAL_TRAN_BRANCH * branch)
+{
+  char time_buf[32], elapsed_buf[32], format_buf[16];
+  const char *conn;
+  const char *state = global_tran_branch_state (branch->state, branch->heuristic_decision);
+
+  if (!branch->loose_end)
+    {
+      conn = "attached";
+    }
+  else if (branch->restored)
+    {
+      conn = "restored";
+    }
+  else
+    {
+      conn = "loose_end";
+    }
+
+  if (branch->prepare_time > 0 && info->server_time >= branch->prepare_time)
+    {
+      snprintf (elapsed_buf, sizeof (elapsed_buf), "%lld",
+		(long long) ((info->server_time - branch->prepare_time) / 1000));
+    }
+  else
+    {
+      snprintf (elapsed_buf, sizeof (elapsed_buf), "-");
+    }
+
+  /* any format id of an XID is shown, negative ones too; the gtrid text is empty only without an XID */
+  if (branch->gtrid != NULL && branch->gtrid[0] != '\0')
+    {
+      snprintf (format_buf, sizeof (format_buf), "%d", branch->format_id);
+    }
+  else
+    {
+      snprintf (format_buf, sizeof (format_buf), "-");
+    }
+
+  fprintf (util_Sv_out,
+	   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_ENTRY),
+	   branch->tran_index, tran_get_tranlist_state_name (branch->state), state, conn, format_buf,
+	   global_tran_text (branch->gtrid), global_tran_text (branch->bqual),
+	   global_tran_format_time (branch->prepare_time, time_buf, sizeof (time_buf)), elapsed_buf,
+	   global_tran_text (branch->db_user), global_tran_text (branch->host_name),
+	   global_tran_text (branch->program_name));
+}
+
+/*
+ * print_global_tran_pending() - one row of the undelivered decision table of tranlist --global
+ */
+static void
+print_global_tran_pending (const GLOBAL_TRAN_PENDING * pending)
+{
+  char time_buf[32], time_buf2[32];
+
+  fprintf (util_Sv_out,
+	   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_ENTRY),
+	   pending->gtrid, pending->bqual, (pending->decision == 'C') ? "commit" : "abort",
+	   pending->in_flight ? "sending" : "queued",
+	   global_tran_format_time (pending->queued_time, time_buf, sizeof (time_buf)), pending->fail_count,
+	   global_tran_format_time (pending->last_try_time, time_buf2, sizeof (time_buf2)),
+	   global_tran_text (pending->user_name), global_tran_text (pending->conn_url),
+	   global_tran_text (pending->last_error_msg));
+}
+
+/*
+ * print_global_tran_heuristic() - one row of the heuristic decision table of tranlist --global
+ */
+static void
+print_global_tran_heuristic (const GLOBAL_TRAN_HEURISTIC * heuristic)
+{
+  char time_buf[32], time_buf2[32];
+
+  fprintf (util_Sv_out,
+	   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_HEURISTIC_ENTRY),
+	   heuristic->format_id, global_tran_text (heuristic->gtrid), global_tran_text (heuristic->bqual),
+	   (heuristic->decision == 'C') ? "heuristic_committed" : "heuristic_aborted",
+	   global_tran_format_time (heuristic->decided_time, time_buf, sizeof (time_buf)), heuristic->tran_index,
+	   heuristic->conflict_count, global_tran_format_time (heuristic->last_conflict_time, time_buf2,
+							       sizeof (time_buf2)));
+}
+
+/*
+ * print_global_tran_table() - the title and header of a table of tranlist --global, or its underscore line
+ */
+static void
+print_global_tran_table (int title, int header, int underscore)
+{
+  if (title > 0)
+    {
+      fprintf (util_Sv_out, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, title));
+    }
+  if (header > 0)
+    {
+      fprintf (util_Sv_out, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, header));
+    }
+  fprintf (util_Sv_out, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, underscore));
+}
+
+/*
  * dump_global_tran() - Display the distributed (2PC) transactions of the server (tranlist --global)
  *   return: none
  *   info(in) :
  *
- * Note: three tables, each shown only when it has a row:
+ * Note: four tables, each shown only when it has a row:
  *         - branches in 2PC on this database as a participant (XA branches, DBLink participants)
  *         - participants of the transactions this database coordinates, while they run their 2PC
  *         - the decisions this database, as a DBLink coordinator, has not delivered yet
+ *         - the branches that cubrid killtran ended (heuristic decisions), until the decision of their coordinator
+ *           arrives or they are forgotten
  *       GTRID and BQUAL of a branch are those of its XID; for DBLink they are the GTRID and BQUAL of the
  *       coordinator's tables, so a branch can be matched with the coordinator transaction it belongs to.
  */
@@ -5311,9 +5615,8 @@ static void
 dump_global_tran (const GLOBAL_TRAN_INFO * info)
 {
   int i;
-  char time_buf[32], time_buf2[32], elapsed_buf[32], format_buf[16];
 
-  if (info->num_branches == 0 && info->num_coords == 0 && info->num_pending == 0)
+  if (info->num_branches == 0 && info->num_coords == 0 && info->num_pending == 0 && info->num_heuristics == 0)
     {
       fprintf (util_Sv_out, "%s",
 	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_NONE));
@@ -5322,71 +5625,19 @@ dump_global_tran (const GLOBAL_TRAN_INFO * info)
 
   if (info->num_branches > 0)
     {
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_TITLE));
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_HEADER));
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE));
+      print_global_tran_table (TRANLIST_MSG_GLOBAL_BRANCH_TITLE, TRANLIST_MSG_GLOBAL_BRANCH_HEADER,
+			       TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE);
       for (i = 0; i < info->num_branches; i++)
 	{
-	  const GLOBAL_TRAN_BRANCH *branch = &info->branches[i];
-	  const char *conn;
-
-	  if (!branch->loose_end)
-	    {
-	      conn = "attached";
-	    }
-	  else if (branch->restored)
-	    {
-	      conn = "restored";
-	    }
-	  else
-	    {
-	      conn = "loose_end";
-	    }
-
-	  if (branch->prepare_time > 0 && info->server_time >= branch->prepare_time)
-	    {
-	      snprintf (elapsed_buf, sizeof (elapsed_buf), "%lld",
-			(long long) ((info->server_time - branch->prepare_time) / 1000));
-	    }
-	  else
-	    {
-	      snprintf (elapsed_buf, sizeof (elapsed_buf), "-");
-	    }
-
-	  /* any format id of an XID is shown, negative ones too; the gtrid text is empty only without an XID */
-	  if (branch->gtrid != NULL && branch->gtrid[0] != '\0')
-	    {
-	      snprintf (format_buf, sizeof (format_buf), "%d", branch->format_id);
-	    }
-	  else
-	    {
-	      snprintf (format_buf, sizeof (format_buf), "-");
-	    }
-
-	  fprintf (util_Sv_out,
-		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_ENTRY),
-		   branch->tran_index, tran_get_tranlist_state_name (branch->state),
-		   global_tran_branch_state (branch->state), conn, format_buf, global_tran_text (branch->gtrid),
-		   global_tran_text (branch->bqual),
-		   global_tran_format_time (branch->prepare_time, time_buf, sizeof (time_buf)), elapsed_buf,
-		   global_tran_text (branch->db_user), global_tran_text (branch->host_name),
-		   global_tran_text (branch->program_name));
+	  print_global_tran_branch (info, &info->branches[i]);
 	}
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE));
+      print_global_tran_table (0, 0, TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE);
     }
 
   if (info->num_coords > 0)
     {
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_COORD_TITLE));
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_COORD_HEADER));
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_COORD_UNDERSCORE));
+      print_global_tran_table (TRANLIST_MSG_GLOBAL_COORD_TITLE, TRANLIST_MSG_GLOBAL_COORD_HEADER,
+			       TRANLIST_MSG_GLOBAL_COORD_UNDERSCORE);
       for (i = 0; i < info->num_coords; i++)
 	{
 	  const GLOBAL_TRAN_COORD *coord = &info->coords[i];
@@ -5396,33 +5647,29 @@ dump_global_tran (const GLOBAL_TRAN_INFO * info)
 		   coord->tran_index, tran_get_tranlist_state_name (coord->state), coord->gtrid, coord->bqual,
 		   global_tran_text (coord->user_name), global_tran_text (coord->conn_url));
 	}
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_COORD_UNDERSCORE));
+      print_global_tran_table (0, 0, TRANLIST_MSG_GLOBAL_COORD_UNDERSCORE);
     }
 
   if (info->num_pending > 0)
     {
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_TITLE));
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_HEADER));
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE));
+      print_global_tran_table (TRANLIST_MSG_GLOBAL_PENDING_TITLE, TRANLIST_MSG_GLOBAL_PENDING_HEADER,
+			       TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE);
       for (i = 0; i < info->num_pending; i++)
 	{
-	  const GLOBAL_TRAN_PENDING *pending = &info->pending[i];
-
-	  fprintf (util_Sv_out,
-		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_ENTRY),
-		   pending->gtrid, pending->bqual, (pending->decision == 'C') ? "commit" : "abort",
-		   pending->in_flight ? "sending" : "queued",
-		   global_tran_format_time (pending->queued_time, time_buf, sizeof (time_buf)), pending->fail_count,
-		   global_tran_format_time (pending->last_try_time, time_buf2, sizeof (time_buf2)),
-		   global_tran_text (pending->user_name), global_tran_text (pending->conn_url),
-		   global_tran_text (pending->last_error_msg));
+	  print_global_tran_pending (&info->pending[i]);
 	}
-      fprintf (util_Sv_out, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE));
+      print_global_tran_table (0, 0, TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE);
+    }
+
+  if (info->num_heuristics > 0)
+    {
+      print_global_tran_table (TRANLIST_MSG_GLOBAL_HEURISTIC_TITLE, TRANLIST_MSG_GLOBAL_HEURISTIC_HEADER,
+			       TRANLIST_MSG_GLOBAL_HEURISTIC_UNDERSCORE);
+      for (i = 0; i < info->num_heuristics; i++)
+	{
+	  print_global_tran_heuristic (&info->heuristics[i]);
+	}
+      print_global_tran_table (0, 0, TRANLIST_MSG_GLOBAL_HEURISTIC_UNDERSCORE);
     }
 }
 
@@ -5487,16 +5734,153 @@ util_sv_tranlist (const char *name, const int *iv, const char *const *sv)
   return EXIT_SUCCESS;
 }
 
+/*
+ * util_sv_killtran_2pc () - cubrid killtran --commit-prepared, --rollback-prepared or --forget on the target
+ *			     util_Sv_killtran keeps
+ *   return: EXIT_SUCCESS/EXIT_FAILURE, or KILLTRAN_STATUS_VERIFY after it showed the target
+ *   verify(in): show the rows of tranlist --global that the target matches, for the tool's prompt
+ */
+static int
+util_sv_killtran_2pc (bool verify)
+{
+  const int op = util_Sv_killtran.op_2pc;
+  const int tran_index = util_Sv_killtran.tran_index_2pc;
+  const XID *xid = util_Sv_killtran.has_xid_2pc ? &util_Sv_killtran.xid_2pc : NULL;
+  GLOBAL_TRAN_INFO *info;
+  char target[2 * (2 + 2 * MAXGTRIDSIZE) + 64];
+  char gtrid_text[2 + 2 * MAXGTRIDSIZE + 1], bqual_text[2 + 2 * MAXBQUALSIZE + 1];
+  int ready_msg, done_msg, error, gtrid, i;
+
+  if (xid != NULL)
+    {
+      log_2pc_xid_part_text (xid->data, (int) xid->gtrid_length, gtrid_text, (int) sizeof (gtrid_text));
+      log_2pc_xid_part_text (xid->data + xid->gtrid_length, (int) xid->bqual_length, bqual_text,
+			     (int) sizeof (bqual_text));
+      snprintf (target, sizeof (target), "XID %ld:%s:%s", xid->formatID, gtrid_text, bqual_text);
+    }
+  else if (util_Sv_killtran.is_coord_2pc)
+    {
+      snprintf (target, sizeof (target), "GTRID %d, BQUAL %d", util_Sv_killtran.gtrid_2pc, util_Sv_killtran.bqual_2pc);
+    }
+  else
+    {
+      snprintf (target, sizeof (target), "transaction index %d", tran_index);
+    }
+
+  switch (op)
+    {
+    case LOG_2PC_RESOLVE_COMMIT_PREPARED:
+      ready_msg = KILLTRAN_MSG_2PC_READY_COMMIT;
+      done_msg = KILLTRAN_MSG_2PC_COMMITTED;
+      break;
+    case LOG_2PC_RESOLVE_ROLLBACK_PREPARED:
+      ready_msg = KILLTRAN_MSG_2PC_READY_ROLLBACK;
+      done_msg = KILLTRAN_MSG_2PC_ROLLED_BACK;
+      break;
+    default:
+      ready_msg = KILLTRAN_MSG_2PC_READY_FORGET;
+      done_msg = KILLTRAN_MSG_2PC_FORGOT;
+      break;
+    }
+
+  if (verify)
+    {
+      fprintf (util_Sv_out, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN, ready_msg), target);
+
+      /* what it is about to change, as tranlist --global shows it; the request that follows finds the target again */
+      info = logtb_get_global_tran_info ();
+      if (info != NULL)
+	{
+	  if (op != LOG_2PC_RESOLVE_FORGET)
+	    {
+	      print_global_tran_table (0, TRANLIST_MSG_GLOBAL_BRANCH_HEADER, TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE);
+	      for (i = 0; i < info->num_branches; i++)
+		{
+		  const GLOBAL_TRAN_BRANCH *branch = &info->branches[i];
+
+		  if ((xid == NULL && branch->tran_index == tran_index)
+		      || (xid != NULL && branch->gtrid != NULL && branch->bqual != NULL
+			  && branch->format_id == (int) xid->formatID && strcmp (branch->gtrid, gtrid_text) == 0
+			  && strcmp (branch->bqual, bqual_text) == 0))
+		    {
+		      print_global_tran_branch (info, branch);
+		      if (xid == NULL)
+			{
+			  /* the server ends this branch only: the index may be taken by another branch meanwhile */
+			  util_Sv_killtran.shown_gtrid_2pc = branch->local_gtrid;
+			}
+		    }
+		}
+	      print_global_tran_table (0, 0, TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE);
+	    }
+	  else if (util_Sv_killtran.is_coord_2pc)
+	    {
+	      print_global_tran_table (0, TRANLIST_MSG_GLOBAL_PENDING_HEADER, TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE);
+	      for (i = 0; i < info->num_pending; i++)
+		{
+		  if (info->pending[i].gtrid == util_Sv_killtran.gtrid_2pc
+		      && info->pending[i].bqual == util_Sv_killtran.bqual_2pc)
+		    {
+		      print_global_tran_pending (&info->pending[i]);
+		    }
+		}
+	      print_global_tran_table (0, 0, TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE);
+	    }
+	  else
+	    {
+	      print_global_tran_table (0, TRANLIST_MSG_GLOBAL_HEURISTIC_HEADER,
+				       TRANLIST_MSG_GLOBAL_HEURISTIC_UNDERSCORE);
+	      for (i = 0; i < info->num_heuristics; i++)
+		{
+		  const GLOBAL_TRAN_HEURISTIC *heuristic = &info->heuristics[i];
+
+		  if (heuristic->gtrid != NULL && heuristic->bqual != NULL
+		      && heuristic->format_id == (int) xid->formatID && strcmp (heuristic->gtrid, gtrid_text) == 0
+		      && strcmp (heuristic->bqual, bqual_text) == 0)
+		    {
+		      print_global_tran_heuristic (heuristic);
+		    }
+		}
+	      print_global_tran_table (0, 0, TRANLIST_MSG_GLOBAL_HEURISTIC_UNDERSCORE);
+	    }
+	  logtb_free_global_tran_info (info);
+	}
+
+      fprintf (util_Sv_out, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN, KILLTRAN_MSG_VERIFY));
+      return KILLTRAN_STATUS_VERIFY;
+    }
+
+  /* the server commits the delete of the _db_global_tran row of a forgotten decision by itself */
+  /* by -i after the prompt, the request carries the global transaction id of the branch the prompt showed */
+  gtrid = (op == LOG_2PC_RESOLVE_FORGET) ? util_Sv_killtran.gtrid_2pc : util_Sv_killtran.shown_gtrid_2pc;
+  error = tran_2pc_resolve (op, tran_index, xid, gtrid, util_Sv_killtran.bqual_2pc);
+  if (error != NO_ERROR)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN,
+					     KILLTRAN_MSG_2PC_FAILED), target, db_error_string (3));
+      return EXIT_FAILURE;
+    }
+
+  fprintf (util_Sv_out, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN, done_msg), target);
+  return EXIT_SUCCESS;
+}
+
 static int
 util_sv_killtran (const char *name, const int *iv, const char *const *sv)
 {
   int kill_by = iv[1];
   bool verify = iv[2] != 0;
   bool include_query_exec_info = (iv[3] & KILLTRAN_SHOW_QUERY_INFO) != 0;
-  int nkills;
+  int nkills, status;
 
   if (iv[0] == KILLTRAN_REQ_KILL_VERIFIED)
     {
+      if (util_Sv_killtran.op_2pc != 0)
+	{
+	  status = util_sv_killtran_2pc (false);
+	  util_sv_killtran_forget ();
+	  return status;
+	}
       if (util_Sv_killtran.info == NULL)
 	{
 	  return EXIT_FAILURE;
@@ -5507,6 +5891,34 @@ util_sv_killtran (const char *name, const int *iv, const char *const *sv)
     }
 
   util_sv_killtran_forget ();
+  if (iv[0] == KILLTRAN_REQ_2PC)
+    {
+      const int op = iv[1];
+      const bool has_xid_text = (sv[0] != NULL && sv[0][0] != '\0');
+
+      /* the tool's own checks, for a request that did not come from it */
+      if (op < LOG_2PC_RESOLVE_COMMIT_PREPARED || op > LOG_2PC_RESOLVE_FORGET
+	  || (has_xid_text
+	      && (!killtran_parse_xid (sv[0], &util_Sv_killtran.xid_2pc, &util_Sv_killtran.is_coord_2pc,
+				       &util_Sv_killtran.gtrid_2pc, &util_Sv_killtran.bqual_2pc)
+		  || (util_Sv_killtran.is_coord_2pc && op != LOG_2PC_RESOLVE_FORGET)))
+	  || (!has_xid_text && (op == LOG_2PC_RESOLVE_FORGET || iv[3] <= 0)))
+	{
+	  util_sv_killtran_forget ();
+	  return EXIT_FAILURE;
+	}
+      util_Sv_killtran.op_2pc = op;
+      util_Sv_killtran.tran_index_2pc = has_xid_text ? NULL_TRAN_INDEX : iv[3];
+      util_Sv_killtran.has_xid_2pc = has_xid_text && !util_Sv_killtran.is_coord_2pc;
+      util_Sv_killtran.shown_gtrid_2pc = -1;
+
+      status = util_sv_killtran_2pc (verify);
+      if (status != KILLTRAN_STATUS_VERIFY)
+	{
+	  util_sv_killtran_forget ();
+	}
+      return status;
+    }
   if (kill_by < KILLTRAN_BY_NONE || kill_by > KILLTRAN_BY_SQL_ID)
     {
       return EXIT_FAILURE;

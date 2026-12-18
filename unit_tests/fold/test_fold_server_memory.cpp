@@ -17,7 +17,7 @@
  */
 
 // The server memory limit (max_server_memory_size): the server runs over a limit below its RSS from its start,
-// so a session outside the DBA group neither connects nor starts a statement (-1446), while a DBA session runs, and
+// so a session outside the DBA group neither connects nor starts a statement (-1454), while a DBA session runs, and
 // commit is never refused. The client is java/MemoryLimit.java.
 
 #include "fold_test_env.hpp"
@@ -65,7 +65,7 @@ class FoldServerMemory : public ::testing::Test
 
 TEST_F (FoldServerMemory, NonDbaConnectionIsRefused)
 {
-  EXPECT_EQ (scenario ("u676", "refuse"), "connect ERR -1446| 1");
+  EXPECT_EQ (scenario ("u676", "refuse"), "connect ERR -1454| 1");
 }
 
 TEST_F (FoldServerMemory, DbaSessionRunsAtTheLimit)
@@ -77,7 +77,7 @@ TEST_F (FoldServerMemory, DbaSessionRunsAtTheLimit)
 // statement, and its commit is not refused.
 TEST_F (FoldServerMemory, NonDbaSessionCommitsButStartsNoStatement)
 {
-  EXPECT_EQ (scenario ("dba", "switch"), "connect OK|execute ERR -1446|commit OK| 1");
+  EXPECT_EQ (scenario ("dba", "switch"), "connect OK|execute ERR -1454|commit OK| 1");
 }
 
 int

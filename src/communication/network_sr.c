@@ -122,6 +122,10 @@ net_server_init (void)
   /* it shows the remote connection (URL, user) of every distributed transaction */
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_GLOBAL_TRAN];
   req_p->action_attribute = CHECK_AUTHORIZATION;
+
+  /* it ends a prepared branch, or drops a decision, outside the 2PC protocol */
+  req_p = &net_Requests[NET_SERVER_LOG_2PC_RESOLVE];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 }
 
 /*

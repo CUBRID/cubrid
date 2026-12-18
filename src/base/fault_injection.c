@@ -107,6 +107,7 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT, fi_handler_page_latch_timeout, FI_INIT_STATE},
 #endif /* SERVER_MODE || SA_MODE */
   {FI_TEST_HEAP_PREV_VERSION_WALK_HOLD, fi_handler_hold, FI_INIT_STATE},
+  {FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT, fi_handler_buffer_wait_timeout, FI_INIT_STATE},
 };
 

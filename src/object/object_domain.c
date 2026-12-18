@@ -8450,6 +8450,13 @@ tp_domain_status_er_set (TP_DOMAIN_STATUS status, const char *file_name, const i
 	  return error;
 	}
 
+      if (TP_IS_LOBFILE_TYPE (TP_DOMAIN_TYPE (domain)) && ER_IS_ES_ERROR (error))
+	{
+	  /* converting to BFILE/CFILE makes a LOB file (db_create_fbo ()); keep the external storage error that tells
+	   * why it could not be made (e.g. the LOB directory is missing) instead of a type conflict */
+	  return error;
+	}
+
       if (error == ER_IT_DATA_OVERFLOW)
 	{
 	  status = DOMAIN_OVERFLOW;
