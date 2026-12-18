@@ -300,17 +300,24 @@ namespace parallel_scan
     return true;
   }
 
-  /* the block only forwards the rows of the list it reads */
+  /* the block writes its rows as its scans and joins give them: no sort, GROUP BY or analytic function */
+  static bool
+  is_plain_list_block (XASL_NODE *arg)
+  {
+    return arg->type == BUILDLIST_PROC && arg->orderby_list == nullptr && arg->option != Q_DISTINCT
+	   && arg->proc.buildlist.groupby_list == nullptr && arg->proc.buildlist.a_eval_list == nullptr;
+  }
+
+  /* the block forwards the rows of the list that drives it, in the order of that list */
   static bool
   is_pass_through_list (XASL_NODE *arg)
   {
-    return arg->type == BUILDLIST_PROC && arg->orderby_list == nullptr && arg->option != Q_DISTINCT
-	   && arg->proc.buildlist.groupby_list == nullptr && arg->proc.buildlist.a_eval_list == nullptr
-	   && arg->spec_list != nullptr && arg->spec_list->type == TARGET_LIST;
+    return is_plain_list_block (arg) && arg->spec_list != nullptr && arg->spec_list->type == TARGET_LIST;
   }
 
   /* the list keeps the order its ORDER BY (or the GROUP BY that covers it) or index scan gave it, and so does the
-   * list of a block that only forwards it, whose own scan of it stays serial */
+   * list of a block that only forwards it, whose own scan of it stays serial. A hierarchical query gives its rows in
+   * the order of the hierarchy, and UNION ALL appends its operands as they are. */
   static bool
   is_ordered_list_source (XASL_NODE *src)
   {
@@ -327,6 +334,18 @@ namespace parallel_scan
 	  }
 	if (src->orderby_list != nullptr || is_scan_order_result (src)
 	    || (src->type == BUILDLIST_PROC && (src->proc.buildlist.g_order_free & XASL_G_ORDER_ASKED) != 0))
+	  {
+	    return true;
+	  }
+	if (src->type == UNION_PROC && src->option != Q_DISTINCT)
+	  {
+	    return is_ordered_list_source (src->proc.union_.left) || is_ordered_list_source (src->proc.union_.right);
+	  }
+	if (!is_plain_list_block (src))
+	  {
+	    return false;
+	  }
+	if (src->connect_by_ptr != nullptr)
 	  {
 	    return true;
 	  }
@@ -401,7 +420,8 @@ namespace parallel_scan
   }
 
   /* all but UNION ALL sort both operands on all their columns; UNION ALL appends the right one to the left one, which
-   * matters only where its own rows are read in order or a limit picks the first of them */
+   * matters only where its own rows are read in order or a limit picks the first of them, and not where its own
+   * ORDER BY sorts them again */
   static void
   mark_set_operands_unobserved (XASL_NODE *arg)
   {
@@ -410,6 +430,7 @@ namespace parallel_scan
 	return;
       }
     if (arg->type == UNION_PROC && arg->option != Q_DISTINCT
+	&& (arg->orderby_list == nullptr || XASL_IS_FLAGED (arg, XASL_SKIP_ORDERBY_LIST))
 	&& (order_unobserved_set.count (arg) == 0 || arg->ordbynum_pred != nullptr || arg->ordbynum_val != nullptr
 	    || arg->limit_row_count != nullptr))
       {
