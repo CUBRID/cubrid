@@ -704,6 +704,10 @@ static int pt_get_mvcc_reev_range_data (PARSER_CONTEXT * parser, TABLE_INFO * ta
 
 int pt_prepare_corr_subquery_hash_result_cache (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl);
 static int pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type);
+static bool pt_sq_cache_key_visits (XASL_NODE * xasl, const XASL_NODE * target);
+static PT_NODE *pt_find_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
+							int *continue_walk);
+static bool pt_is_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl);
 static PT_NODE *pt_check_reuse_unsafe_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_find_group_key_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * groupby_list);
 static PT_NODE *pt_make_result_ref (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * groupby_list,
@@ -37922,6 +37926,103 @@ pt_to_instnum_pred (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * pred)
   return xasl;
 }
 
+/* what pt_find_dblink_missing_in_sq_cache_key () looks for */
+typedef struct sq_cache_dblink_info SQ_CACHE_DBLINK_INFO;
+struct sq_cache_dblink_info
+{
+  XASL_NODE *xasl;		/* the subquery to cache */
+  bool found;
+};
+
+/*
+ * pt_sq_cache_key_visits () - whether pt_make_sq_cache_key_struct () reaches target from xasl
+ *   return: true when it does
+ *   xasl (in): the subquery to cache, or a block under it
+ *   target (in): a query under the subquery
+ *
+ * Note: it must not follow a list that pt_make_sq_cache_key_struct () does not. A query counted as
+ *       visited by mistake would be cached with a key that misses its outer values.
+ */
+static bool
+pt_sq_cache_key_visits (XASL_NODE * xasl, const XASL_NODE * target)
+{
+  XASL_NODE *block;
+
+  if (xasl == target)
+    {
+      return true;
+    }
+  for (block = xasl->scan_ptr; block != NULL; block = block->next)
+    {
+      if (pt_sq_cache_key_visits (block, target))
+	{
+	  return true;
+	}
+    }
+  for (block = xasl->aptr_list; block != NULL; block = block->next)
+    {
+      if (pt_sq_cache_key_visits (block, target))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * pt_find_dblink_missing_in_sq_cache_key () - parser_walk_tree () callback of
+ *   pt_is_dblink_missing_in_sq_cache_key ()
+ *   arg (in/out): SQ_CACHE_DBLINK_INFO *
+ */
+static PT_NODE *
+pt_find_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  SQ_CACHE_DBLINK_INFO *info = (SQ_CACHE_DBLINK_INFO *) arg;
+  XASL_NODE *xasl;
+
+  if (!PT_IS_QUERY (node) || node->info.query.xasl == NULL)
+    {
+      return node;
+    }
+
+  xasl = (XASL_NODE *) node->info.query.xasl;
+  if (IS_CORR_DBLINK_XASL (xasl) || (IS_DBLINK_CURSOR_REWIND_XASL (xasl) && !pt_sq_cache_key_visits (info->xasl, xasl)))
+    {
+      info->found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_is_dblink_missing_in_sq_cache_key () - whether a DBLink query under a correlated subquery
+ *   uses an outer value that the cache key would not have. With such a key one outer row gets the
+ *   result of another.
+ *   return: true when the subquery must not be cached
+ *   node (in): the subquery
+ *   xasl (in): its XASL
+ *
+ * Note: an equality sent to the remote ("col = ?", XASL_CORR_DBLINK) is in no local predicate, so
+ *       the cache key never has its outer value. A condition that is not sent stays in the
+ *       predicates of the DBLink query (XASL_DBLINK_CURSOR_REWIND). The cache key has its outer
+ *       value only when it visits that query. In a nested subquery the DBLink query can be on the
+ *       aptr_list of an enclosing block, which the cache key does not visit. An uncorrelated DBLink
+ *       query has neither XASL flag and uses no outer value.
+ */
+static bool
+pt_is_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl)
+{
+  SQ_CACHE_DBLINK_INFO info = { xasl, false };
+  PT_NODE *next = node->next;
+
+  node->next = NULL;
+  (void) parser_walk_tree (parser, node, pt_find_dblink_missing_in_sq_cache_key, &info, NULL, NULL);
+  node->next = next;
+
+  return info.found;
+}
+
 /*
  * pt_prepare_corr_subquery_hash_result_cache ()
  * - Checks if the provided XASL node and its subqueries can be cached based on certain conditions related to predicates
@@ -37952,6 +38053,10 @@ pt_prepare_corr_subquery_hash_result_cache (PARSER_CONTEXT * parser, PT_NODE * n
       return false;
     }
   if (!pt_is_result_reuse_safe (parser, node))
+    {
+      return false;
+    }
+  if (pt_is_dblink_missing_in_sq_cache_key (parser, node, xasl))
     {
       return false;
     }
