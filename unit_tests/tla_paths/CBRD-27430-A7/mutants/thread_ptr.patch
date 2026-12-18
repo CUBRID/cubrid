@@ -1,9 +1,9 @@
 diff --git a/src/query/parallel/px_scan/px_scan_task.cpp b/src/query/parallel/px_scan/px_scan_task.cpp
 --- a/src/query/parallel/px_scan/px_scan_task.cpp
 +++ b/src/query/parallel/px_scan/px_scan_task.cpp
-@@ -50,8 +50,9 @@
+@@ -49,8 +49,9 @@
  static inline XASL_UNPACK_INFO *
- px_scan_unpack_source (const QMGR_QUERY_ENTRY * query_entry, THREAD_ENTRY * main_thread_p)
+ px_scan_unpack_source (const QMGR_QUERY_ENTRY *query_entry, THREAD_ENTRY *main_thread_p)
  {
 -  (void) main_thread_p;
 -  return query_entry->xasl_unpack_info;
