@@ -207,6 +207,7 @@ static PT_NODE *pt_coerce_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * exp
 static PT_NODE *pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * arg1, PT_NODE * arg2,
 						PT_NODE * arg3, EXPRESSION_SIGNATURE sig);
 static bool pt_is_range_comp_op (const PT_OP_TYPE op);
+static bool pt_keeps_varchar_operand (PT_TYPE_ENUM eq_type, PT_TYPE_ENUM type);
 static bool pt_is_range_expression (const PT_OP_TYPE op);
 static bool pt_are_unmatchable_types (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM op_type);
 static PT_TYPE_ENUM pt_get_equivalent_type_with_op (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM arg_type,
@@ -6181,15 +6182,17 @@ pt_coerce_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * arg
 
       if (pt_is_range_comp_op (op))
 	{
-	  if (PT_ARE_COMPARABLE_NO_CHAR (arg1_eq_type, arg1_type))
+	  /* do not cast between numeric types, nor a VARCHAR operand compared with a CHAR column
+	   * (pt_keeps_varchar_operand ()) */
+	  if (PT_ARE_COMPARABLE_NO_CHAR (arg1_eq_type, arg1_type) || pt_keeps_varchar_operand (arg1_eq_type, arg1_type))
 	    {
 	      arg1_eq_type = arg1_type;
 	    }
-	  if (PT_ARE_COMPARABLE_NO_CHAR (arg2_eq_type, arg2_type))
+	  if (PT_ARE_COMPARABLE_NO_CHAR (arg2_eq_type, arg2_type) || pt_keeps_varchar_operand (arg2_eq_type, arg2_type))
 	    {
 	      arg2_eq_type = arg2_type;
 	    }
-	  if (PT_ARE_COMPARABLE_NO_CHAR (arg3_eq_type, arg3_type))
+	  if (PT_ARE_COMPARABLE_NO_CHAR (arg3_eq_type, arg3_type) || pt_keeps_varchar_operand (arg3_eq_type, arg3_type))
 	    {
 	      arg3_eq_type = arg3_type;
 	    }
@@ -6360,6 +6363,25 @@ pt_coerce_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * arg
     }
 
   return expr;
+}
+
+/*
+ * pt_keeps_varchar_operand () - CBRD-28836: does a range comparison keep this VARCHAR operand of a CHAR column's
+ *				 comparison as it is?
+ *   return: true for a VARCHAR operand whose comparison type is CHAR
+ *   eq_type(in): the type the comparison would cast it to (the CHAR column's, set above)
+ *   type(in): its own type
+ *
+ * Note: '=', '<>', '<=>' and BETWEEN compare a CHAR column with a VARCHAR operand as they are, where trailing spaces
+ *	 count (CBRD-23731), but '<', '<=', '>' and '>=' cast the operand to CHAR and ignored them: for c1 CHAR(4) =
+ *	 'ab' and TRIM (c1), '<', '=' and '>' were all false. The range comparisons follow the equality. An index scan
+ *	 keeps such a bound under its own domain and compares it with the keys by this comparison
+ *	 (domain_key_rule (), DOMAIN_KEY_KEEP), as it does for '='
+ */
+static bool
+pt_keeps_varchar_operand (PT_TYPE_ENUM eq_type, PT_TYPE_ENUM type)
+{
+  return eq_type == PT_TYPE_CHAR && type == PT_TYPE_VARCHAR;
 }
 
 /*
