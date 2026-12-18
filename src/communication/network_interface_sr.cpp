@@ -11709,17 +11709,18 @@ sinternal_lob_read (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   else
     {
       const int sizes_size = count * OR_INT_SIZE;
+      const int contents_size = internal_lob_read_small_values_bytes (count, texts.data (), text_sizes.data ());
 
-      data = (char *) malloc ((size_t) sizes_size + INTERNAL_LOB_READ_MAX_BYTES);
+      data = (char *) malloc ((size_t) sizes_size + contents_size);
       if (data == NULL)
 	{
 	  err = ER_OUT_OF_VIRTUAL_MEMORY;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, (size_t) sizes_size + INTERNAL_LOB_READ_MAX_BYTES);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, (size_t) sizes_size + contents_size);
 	}
       else
 	{
 	  err = internal_lob_read_small_values (thread_p, count, texts.data (), text_sizes.data (), data + sizes_size,
-						INTERNAL_LOB_READ_MAX_BYTES, sizes.data ());
+						contents_size, sizes.data ());
 	}
       if (err == NO_ERROR)
 	{

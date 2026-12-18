@@ -861,23 +861,53 @@ internal_lob_read_small_value (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATO
   return NO_ERROR;
 }
 
+/* an error that ends the whole request; any other is the value's own, and its stream read reports it */
+static bool
+internal_lob_read_error_ends_request (int err)
+{
+  return err == ER_INTERRUPTED || err == ER_LK_UNILATERALLY_ABORTED || err == ER_OUT_OF_VIRTUAL_MEMORY;
+}
+
+/*
+ * internal_lob_read_small_values_bytes () - What the values of internal_lob_read_small_values () take at most:
+ *   the locators' lengths, each up to INTERNAL_LOB_NO_STREAM_MAX, and INTERNAL_LOB_READ_MAX_BYTES in all.
+ *   A BLOB's length is in bits, so it is more than its bytes.
+ */
+int
+internal_lob_read_small_values_bytes (int count, const char *const *texts, const int *text_sizes)
+{
+  DB_BIGINT total = 0;
+
+  for (int i = 0; i < count && total < INTERNAL_LOB_READ_MAX_BYTES; i++)
+    {
+      INTERNAL_LOB_LOCATOR locator;
+
+      if (internal_lob_parse_locator_string (texts[i], text_sizes[i], &locator) && locator.length > 0)
+	{
+	  total += MIN (locator.length, (DB_BIGINT) INTERNAL_LOB_NO_STREAM_MAX);
+	}
+    }
+  return (int) MIN (total, (DB_BIGINT) INTERNAL_LOB_READ_MAX_BYTES);
+}
+
 /*
  * internal_lob_read_small_values () - Read the values client locators name, whole and without a stream.
  *   return: NO_ERROR, or the error that stopped the request
  *   count(in), texts(in), text_sizes(in): the locator texts
  *   contents(out), contents_size(in): the bytes of the values given, one after the other
- *   sizes(out): the bytes of each value, or -1 for one not given: gone, too big, past contents_size, or of a class
- *               locked by another transaction.  The client reads that one with a stream, which waits for the lock or
- *               reports why the value cannot be read.
+ *   sizes(out): the bytes of each value, or -1 for one not given: gone, too big, past contents_size, of a class
+ *               locked by another transaction, or that failed.  The client reads that one with a stream, which waits
+ *               for the lock or reports why the value cannot be read.
  *
- * Each class is IS-locked only while its values are read: the client keeps nothing open here.  The lock is not waited
- * for: the application reads one value, and the others of the request may be of other tables.
+ * The class of a value given stays IS-locked until the transaction ends, as after a stream open.  The lock is not
+ * waited for: the application reads one value, and the others of the request may be of other tables.
  */
 int
 internal_lob_read_small_values (THREAD_ENTRY *thread_p, int count, const char *const *texts, const int *text_sizes,
 				char *contents, int contents_size, int *sizes)
 {
-  INTERNAL_LOB_LOCATOR locked;	/* names the class locked now; no class when locked.oid is null */
+  INTERNAL_LOB_LOCATOR locked;	/* names the class locked last; no class when locked.oid is null */
+  bool locked_given = false;	/* a value of that class was given: its lock stays */
   VFID lob_vfid = VFID_INITIALIZER;
   VPID checked_vpid = VPID_INITIALIZER;
   int used = 0;
@@ -893,7 +923,7 @@ internal_lob_read_small_values (THREAD_ENTRY *thread_p, int count, const char *c
       return err;
     }
 
-  for (int i = 0; i < count && err == NO_ERROR; i++)
+  for (int i = 0; i < count; i++)
     {
       INTERNAL_LOB_LOCATOR locator;
       VPID head_vpid;
@@ -912,8 +942,12 @@ internal_lob_read_small_values (THREAD_ENTRY *thread_p, int count, const char *c
 	    }
 	  if (OID_ISNULL (&locked.oid) || !OID_EQ (&locked.class_oid, &locator.class_oid))
 	    {
-	      internal_lob_unlock_locator_class (thread_p, locked);
+	      if (!locked_given)
+		{
+		  internal_lob_unlock_locator_class (thread_p, locked);
+		}
 	      OID_SET_NULL (&locked.oid);
+	      locked_given = false;
 	      VPID_SET_NULL (&checked_vpid);
 	      granted = lock_object (thread_p, &locator.class_oid, oid_Root_class_oid, IS_LOCK, LK_COND_LOCK);
 	      if (granted == LK_NOTGRANTED_DUE_TIMEOUT || granted == LK_NOTGRANTED)
@@ -927,17 +961,18 @@ internal_lob_read_small_values (THREAD_ENTRY *thread_p, int count, const char *c
 		}
 	      locked = locator;
 	      err = internal_lob_find_locator_class_file (thread_p, locator.class_oid, lob_vfid);
-	      if (err == ER_INTERNAL_LOB_VALUE_GONE)
+	      if (err != NO_ERROR)
 		{
+		  /* none of the class's values is given */
 		  VFID_SET_NULL (&lob_vfid);
 		}
 	    }
-	  VPID_GET_FROM_OID (&head_vpid, &locator.oid);
 	  if (err == NO_ERROR && VFID_ISNULL (&lob_vfid))
 	    {
 	      /* the class was found gone for an earlier value */
 	      continue;
 	    }
+	  VPID_GET_FROM_OID (&head_vpid, &locator.oid);
 	  if (err == NO_ERROR && !VPID_EQ (&checked_vpid, &head_vpid))
 	    {
 	      err = internal_lob_check_head_in_file (thread_p, lob_vfid, head_vpid);
@@ -953,18 +988,30 @@ internal_lob_read_small_values (THREAD_ENTRY *thread_p, int count, const char *c
 	  err = internal_lob_read_small_value (thread_p, locator,
 					       oos_buffer (contents + used, (std::size_t) (contents_size - used)), sizes[i]);
 	}
-      if (err == ER_INTERNAL_LOB_VALUE_GONE)
+      if (err != NO_ERROR)
 	{
+	  if (internal_lob_read_error_ends_request (err))
+	    {
+	      break;
+	    }
 	  er_clear ();
 	  err = NO_ERROR;
+	  sizes[i] = -1;
 	}
-      if (err == NO_ERROR && sizes[i] > 0)
+      if (sizes[i] >= 0 && !OID_ISNULL (&locator.oid))
+	{
+	  locked_given = true;
+	}
+      if (sizes[i] > 0)
 	{
 	  used += sizes[i];
 	}
     }
 
-  internal_lob_unlock_locator_class (thread_p, locked);
+  if (!locked_given)
+    {
+      internal_lob_unlock_locator_class (thread_p, locked);
+    }
   return err;
 }
 

@@ -14212,17 +14212,18 @@ internal_lob_read_values (int count, const char *const *locators, const int *loc
   memmove (data, data + asked_count * OR_INT_SIZE, (size_t) contents_size);
   *contents = data;
 #else /* CS_MODE */
-  char *data = (char *) malloc (INTERNAL_LOB_READ_MAX_BYTES);
+  int contents_size = internal_lob_read_small_values_bytes (asked_count, texts.data (), text_sizes.data ());
+  char *data = (char *) malloc (MAX (contents_size, 1));
   THREAD_ENTRY *thread_p;
 
   if (data == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) INTERNAL_LOB_READ_MAX_BYTES);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) MAX (contents_size, 1));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   thread_p = enter_server ();
-  err = internal_lob_read_small_values (thread_p, asked_count, texts.data (), text_sizes.data (), data,
-					INTERNAL_LOB_READ_MAX_BYTES, given.data ());
+  err = internal_lob_read_small_values (thread_p, asked_count, texts.data (), text_sizes.data (), data, contents_size,
+					given.data ());
   exit_server (*thread_p);
   if (err != NO_ERROR)
     {
