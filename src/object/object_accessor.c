@@ -115,6 +115,7 @@ static MOP obj_find_object_by_cons_and_key (MOP classop, SM_CLASS_CONSTRAINT * c
 
 static int find_attribute (SM_CLASS ** classp, SM_ATTRIBUTE ** attp, MOP op, const char *name, int for_write);
 static int find_shared_attribute (SM_CLASS ** classp, SM_ATTRIBUTE ** attp, MOP op, const char *name, int for_write);
+static MOP obj_create_internal (MOP classop, bool use_defaults);
 static int assign_null_value (MOP op, SM_ATTRIBUTE * att, char *mem);
 static int assign_set_value (MOP op, SM_ATTRIBUTE * att, char *mem, SETREF * setref);
 
@@ -1976,6 +1977,34 @@ obj_alloc (SM_CLASS * class_, int bound_bit_status)
 MOP
 obj_create (MOP classop)
 {
+  return obj_create_internal (classop, true);
+}
+
+
+/*
+ * obj_create_without_defaults - Creates a new instance of a class whose
+ *				  unassigned attributes stay NULL.
+ *    return: new object
+ *    classop(in): class pointer
+ */
+
+MOP
+obj_create_without_defaults (MOP classop)
+{
+  return obj_create_internal (classop, false);
+}
+
+
+/*
+ * obj_create_internal -
+ *    return: new object
+ *    classop(in): class or instance pointer
+ *    use_defaults(in): populate unassigned attributes with their DEFAULT
+ */
+
+static MOP
+obj_create_internal (MOP classop, bool use_defaults)
+{
   OBJ_TEMPLATE *obj_template;
   MOP new_mop;
 
@@ -1984,6 +2013,8 @@ obj_create (MOP classop)
   obj_template = obt_def_object (classop, false);
   if (obj_template != NULL)
     {
+      obj_template->no_default_values = !use_defaults;
+
       /* remember to disable the NON NULL integrity constraint checking */
       if (obt_update_internal (obj_template, &new_mop, 0))
 	{

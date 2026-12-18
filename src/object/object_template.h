@@ -188,6 +188,11 @@ typedef struct obj_template
    * Set if at least one autoincrement column has been populated
    */
   unsigned is_autoincrement_set:1;
+
+  /*
+   * Set if unassigned attributes stay NULL instead of taking their DEFAULT
+   */
+  unsigned no_default_values:1;
 } OBJ_TEMPLATE, *OBT;
 
 /*
