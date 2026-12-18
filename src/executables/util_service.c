@@ -316,6 +316,7 @@ static void print_result (const char *util_name, int status, int command_type);
 static char *make_exec_abspath (char *buf, int buf_len, char *cmd);
 static const char *command_string (int command_type);
 static bool is_server_running (const char *type, const char *server_name, int pid);
+static void wait_server_unlisted (const char *server_name);
 static int shutdown_reviving_server (const char *server_name);
 static int is_broker_running (void);
 static int is_gateway_running (void);
@@ -379,6 +380,8 @@ static int us_hb_util_get_options (char *db_name, int db_name_size, char *node_n
 #define UTIL_POLL_INTERVAL_MSECS	100
 #define WAIT_TIMEOUT_MASTER_MSECS	(180 * 1000)
 #define MASTER_RELAUNCH_INTERVAL_MSECS	1000
+/* how long a stopped server may stay in the master's list after its process ends */
+#define WAIT_TIMEOUT_SERVER_UNLISTED_MSECS	(10 * 1000)
 
 static char *
 make_exec_abspath (char *buf, int buf_len, char *cmd)
@@ -1637,6 +1640,29 @@ is_server_running (const char *type, const char *server_name, int pid)
 }
 
 /*
+ * wait_server_unlisted - wait until the master no longer lists a server whose process has ended
+ *
+ * return:
+ *
+ *      server_name(in):
+ *
+ * note: cub_commdb returns from a server stop when the server process ends, and the master takes the
+ *       server out of its list only when it sees the connection close. A server start right after the
+ *       stop (cubrid server restart) would find the server still listed and skip the start.
+ */
+static void
+wait_server_unlisted (const char *server_name)
+{
+  int waited_msecs = 0;
+
+  while (waited_msecs < WAIT_TIMEOUT_SERVER_UNLISTED_MSECS && is_server_running (CHECK_SERVER, server_name, 0))
+    {
+      SLEEP_MILISEC (0, UTIL_POLL_INTERVAL_MSECS);
+      waited_msecs += UTIL_POLL_INTERVAL_MSECS;
+    }
+}
+
+/*
  * shutdown_reviving_server -
  *
  * return:
@@ -1870,6 +1896,10 @@ process_server (int command_type, int argc, char **argv, bool show_usage, bool c
 		    }
 #endif /* !WINDOWS */
 		  status = proc_execute (UTIL_COMMDB_NAME, args, true, false, false, NULL);
+		  if (status == NO_ERROR)
+		    {
+		      wait_server_unlisted (token);
+		    }
 		}
 	      print_result (PRINT_SERVER_NAME, status, command_type);
 	    }
