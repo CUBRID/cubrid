@@ -11502,6 +11502,52 @@ do_get_internal_lob_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement
 }
 
 /*
+ * do_check_internal_lob_content_host_var () - Refuse a BLOB/CLOB a driver binds with its content where one it binds as
+ *   an upload, a bigger value, is refused: anywhere but a LOB column value as it is
+ *   return: NO_ERROR, ER_PT_SEMANTIC as pt_set_host_variables () or ER_STREAM_SESSION_ERROR as an expression gives
+ *   index(in): the host variable
+ */
+int
+do_check_internal_lob_content_host_var (PARSER_CONTEXT * parser, PT_NODE * statement, int index)
+{
+  bool *used_vars = NULL, *direct_vars = NULL;
+  TP_DOMAIN *domain;
+  int err;
+
+  if (index < 0 || index >= parser->host_var_count || parser->host_var_expected_domains == NULL)
+    {
+      return NO_ERROR;
+    }
+  err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+  if (err != NO_ERROR || !used_vars[index])
+    {
+      free_and_init (used_vars);
+      return err;
+    }
+  free_and_init (used_vars);
+
+  domain = parser->host_var_expected_domains[index];
+  if (!TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (domain)))
+    {
+      PT_ERRORmf2 (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
+		   pt_type_enum_to_db_domain_name (pt_db_to_type_enum (TP_DOMAIN_TYPE (domain))));
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      pt_reset_error (parser);
+      return ER_PT_SEMANTIC;
+    }
+
+  err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
+  if (err == NO_ERROR && !direct_vars[index])
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_SESSION_ERROR, 1,
+	      "a LOB value streamed for a column cannot be used in an expression");
+      err = ER_STREAM_SESSION_ERROR;
+    }
+  free_and_init (direct_vars);
+  return err;
+}
+
+/*
  * do_get_statement_host_vars () - The parser's host variables, except that a LOB file source or pending value this
  *   statement does not use is NULL
  *   return: error code

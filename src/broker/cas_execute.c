@@ -192,6 +192,8 @@ static DB_DOMAIN *column_domain (DB_QUERY_TYPE * col, const T_QUERY_RESULT * q_r
 static bool column_types_vary (const T_QUERY_RESULT * q_result, T_BROKER_VERSION client_version);
 static void note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, int count);
 static void keep_internal_lob_uploads_for_retry (T_SRV_HANDLE * srv_handle);
+static int check_internal_lob_content_binds (DB_SESSION * session, int stmt_id, int num_bind, void **argv,
+					     DB_VALUE * values);
 static INT64 internal_lob_upload_token (DB_VALUE * value);
 static int cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitive_flag, DB_OBJECT * obj,
 		      T_NET_BUF * net_buf);
@@ -2179,6 +2181,15 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       stmt_id = srv_handle->q_result->stmt_id;
     }
 
+  if (num_bind > 0)
+    {
+      err_code = check_internal_lob_content_binds (session, stmt_id, num_bind, argv, value_list);
+      if (err_code < 0)
+	{
+	  goto execute_error;
+	}
+    }
+
   db_session_set_holdable ((DB_SESSION *) srv_handle->session, srv_handle->is_holdable);
   srv_handle->is_from_current_transaction = true;
 
@@ -2532,6 +2543,15 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	  if (stmt_type < 0)
 	    {
 	      err_code = ERROR_INFO_SET (stmt_type, DBMS_ERROR_INDICATOR);
+	      goto execute_all_error;
+	    }
+	}
+
+      if (num_bind > 0)
+	{
+	  err_code = check_internal_lob_content_binds (session, stmt_id, num_bind, argv, value_list);
+	  if (err_code < 0)
+	    {
 	      goto execute_all_error;
 	    }
 	}
@@ -3468,6 +3488,13 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	    {
 	      goto exec_db_error;
 	    }
+	}
+
+      if (num_markers > 0
+	  && check_internal_lob_content_binds (session, stmt_id, num_markers, argv + 2 * first_value,
+					       &value_list[first_value]) < 0)
+	{
+	  goto exec_db_error;
 	}
 
       err_code = db_set_statement_auto_commit (session, srv_handle->auto_commit_mode);
@@ -4500,6 +4527,29 @@ note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, i
   /* a re-bind releases what this statement bound before; the uploads it still binds stay for re-execution */
   (void) hm_srv_handle_set_internal_lob_uploads (srv_handle, tokens, n_tokens);
   FREE_MEM (tokens);
+}
+
+/* A BLOB/CLOB bound with its content (CCI_U_TYPE_BLOB/CLOB) goes only to a LOB column, as an upload does */
+static int
+check_internal_lob_content_binds (DB_SESSION * session, int stmt_id, int num_bind, void **argv, DB_VALUE * values)
+{
+  char type;
+  int i, err;
+
+  for (i = 0; i < num_bind; i++)
+    {
+      net_arg_get_char (type, argv[2 * i]);
+      if ((type != CCI_U_TYPE_BLOB && type != CCI_U_TYPE_CLOB) || DB_IS_NULL (&values[i]))
+	{
+	  continue;
+	}
+      err = db_check_internal_lob_content_bind (session, stmt_id, i);
+      if (err != NO_ERROR)
+	{
+	  return ERROR_INFO_SET (err, DBMS_ERROR_INDICATOR);
+	}
+    }
+  return NO_ERROR;
 }
 
 /* On CAS_ER_STMT_POOLING the driver closes this statement and runs the same bindings on a re-prepared one: the
