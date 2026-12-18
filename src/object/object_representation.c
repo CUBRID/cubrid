@@ -4411,6 +4411,37 @@ or_put_set (OR_BUF * buf, setobj * set, int include_domain)
 }
 
 /*
+ * or_get_set_domain - reads the domain that is stored in a set
+ *    return: cached domain or NULL for error
+ *    buf(in/out): or buffer, at the length of the stored domain
+ *    domain(in): domain of the column of the set, or NULL
+ * Note:
+ *    A set usually stores the domain of its column. Its bytes are compared first, because unpacking it allocates a
+ *    domain for the set and for each element type from an area that all threads share.
+ */
+static TP_DOMAIN *
+or_get_set_domain (OR_BUF * buf, TP_DOMAIN * domain)
+{
+  int packed_domain[32];	/* a longer one, such as an ENUM with many elements, is unpacked */
+  int stored_size, rc;
+  OR_BUF packed;
+
+  stored_size = or_get_int (buf, &rc);
+  if (domain != NULL && stored_size <= (int) sizeof (packed_domain) && stored_size == or_packed_domain_size (domain, 0))
+    {
+      or_init (&packed, (char *) packed_domain, sizeof (packed_domain));
+      if (or_put_domain (&packed, domain, 0, 0) == NO_ERROR && packed.ptr - packed.buffer == stored_size
+	  && memcmp (buf->ptr, packed_domain, stored_size) == 0)
+	{
+	  or_advance (buf, stored_size);
+	  return domain;
+	}
+    }
+
+  return or_get_domain (buf, domain, NULL);
+}
+
+/*
  * or_get_set - eads the stored representation of a set and builds the
  *    corresponding memory represenation.
  *    return: internal set object
@@ -4438,7 +4469,6 @@ or_get_set (OR_BUF * buf, TP_DOMAIN * domain)
   char *set_start;
   int has_domain, bound_bits, offset_table, element_tags;
   TP_DOMAIN *set_domain;
-  int rc = NO_ERROR;
 
   set_start = buf->ptr;
 
@@ -4478,9 +4508,8 @@ or_get_set (OR_BUF * buf, TP_DOMAIN * domain)
 
   if (has_domain)
     {
-      (void) or_get_int (buf, &rc);	/* skip the domain size */
       /* the domain returned here will be cached */
-      setobj_put_domain (set, or_get_domain (buf, domain, NULL));
+      setobj_put_domain (set, or_get_set_domain (buf, domain));
       /* If this is stored and the caller has supplied one as an argument to this function, they should be the same.
        * Might want to check this here. */
     }
@@ -4628,7 +4657,6 @@ or_disk_set_size (OR_BUF * buf, TP_DOMAIN * set_domain, DB_TYPE * set_type)
   char *offset_ptr, *bound_ptr;
   char *set_start;
   int has_domain, bound_bits, offset_table, element_tags;
-  int rc = NO_ERROR;
 
   total_length = 0;
   set_start = buf->ptr;
@@ -4660,9 +4688,7 @@ or_disk_set_size (OR_BUF * buf, TP_DOMAIN * set_domain, DB_TYPE * set_type)
 
   if (has_domain)
     {
-      (void) or_get_int (buf, &rc);	/* skip the domain size */
-      /* we have to unpack the domain */
-      set_domain = or_get_domain (buf, set_domain, NULL);
+      set_domain = or_get_set_domain (buf, set_domain);
     }
 
   /*
