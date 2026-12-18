@@ -68,6 +68,8 @@
 
 #define MAX_SERVER_TIME_CACHE	60	/* secs */
 
+#define MAX_XASL_RETRIES 3	/* times an execution prepares again a statement whose XASL left the cache */
+
 #define DB_MAX_SIGNATURE_PLANS 16	/* compilations a statement handle keeps for its other bind signatures */
 
 enum
@@ -142,6 +144,8 @@ static BIND_WATCH_VERDICT db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NOD
 static int db_compile_statement_local_internal (DB_SESSION * session);
 static int db_bind_check_aborted_error (BIND_WATCH_STATE * ws);
 static bool db_bind_variant_mode (PT_NODE * statement);
+static int db_bind_variant_choose (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int db_bind_variant_restart (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH_STATE * ws);
 static int db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_reexecute_prepared_statement_from_kept_tree (DB_SESSION * session, DB_SESSION * kept,
 							   PT_NODE * statement, DB_QUERY_RESULT ** result,
@@ -474,7 +478,8 @@ db_bind_variant_remember (PT_NODE * statement)
  * A variant this statement ran before is reached by its remembered XASL_ID, without a round
  * trip. Otherwise this is a cache lookup; when the variant's entry was evicted it is compiled
  * again under the current values, which are the nearest to it anyway -- that decides nothing
- * about which plans the query has.
+ * about which plans the query has. It may also be missing because the whole generation is gone:
+ * ws->variant_missed has db_bind_variant_step look at the base entry.
  */
 static int
 db_bind_variant_switch (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH_STATE * ws, int variant, bool compile)
@@ -515,6 +520,10 @@ db_bind_variant_switch (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
     }
   ws->cur_variant = variant;
   db_bind_variant_remember (statement);
+  if (!compile && variant >= 0 && !statement->flag.use_plan_cache)
+    {
+      ws->variant_missed = true;
+    }
   return NO_ERROR;
 }
 
@@ -560,7 +569,7 @@ db_bind_variant_nearest (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATC
 
 /*
  * db_bind_variant_rebase () - attach the statement to the query's current base entry: its
- *   generation is gone (DDL, eviction, cache drop), so the variants start over
+ *   generation is gone (DDL, eviction, cache drop, recompile threshold), so the variants start over
  */
 static int
 db_bind_variant_rebase (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH_STATE * ws)
@@ -571,6 +580,7 @@ db_bind_variant_rebase (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
   ws->state = BIND_VARIANT_STATE_WATCH;
   ws->n_records = 0;
   ws->cur_variant = -1;
+  ws->variant_missed = false;
   ws->polls = 0;
   ws->checks = 0;
   ws->plans = 0;
@@ -598,7 +608,7 @@ db_bind_variant_rebase (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
 }
 
 /*
- * db_bind_variant_step () - choose the plan variant this execution runs (bind_variant.h)
+ * db_bind_variant_choose () - choose the plan variant this execution runs (bind_variant.h)
  * return         : error code; on success statement->xasl_id is the plan to run
  * parser (in)    : parser holding the statement and the bound values
  * statement (in) : SELECT in plan-variant mode, prepared
@@ -612,7 +622,7 @@ db_bind_variant_rebase (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
  * the nearest plan, without asking the server and without compiling.
  */
 static int
-db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
+db_bind_variant_choose (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   BIND_WATCH_STATE *ws;
   BIND_FINGERPRINT fp;
@@ -832,6 +842,49 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
     default:
       return NO_ERROR;
     }
+}
+
+/*
+ * db_bind_variant_restart () - choose the plan variant this execution runs from the query's current
+ *   base entry, after an entry of the generation the statement knows was not found
+ * return         : error code
+ */
+static int
+db_bind_variant_restart (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH_STATE * ws)
+{
+  int err = db_bind_variant_rebase (parser, statement, ws);
+
+  if (err == NO_ERROR)
+    {
+      err = db_bind_variant_choose (parser, statement);
+      /* the base entry is the current one: a variant missing now was only evicted */
+      ws->variant_missed = false;
+    }
+  return err;
+}
+
+/*
+ * db_bind_variant_step () - choose the plan variant this execution runs (bind_variant.h)
+ * return         : error code; on success statement->xasl_id is the plan to run
+ * parser (in)    : parser holding the statement and the bound values
+ * statement (in) : SELECT in plan-variant mode, prepared
+ *
+ * A client that is done learning never asks the server, so it would go on with the plans of a
+ * generation the server has dropped, compiling each of them again under the old names. A variant
+ * that is not in the cache tells it to look.
+ */
+static int
+db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  BIND_WATCH_STATE **ws_p;
+  int err = db_bind_variant_choose (parser, statement);
+
+  ws_p = db_stmt_bind_watch_ptr (statement);
+  if (err == NO_ERROR && ws_p != NULL && *ws_p != NULL && (*ws_p)->variant_missed)
+    {
+      err = db_bind_variant_restart (parser, statement, *ws_p);
+    }
+  return err;
 }
 
 int g_open_buffer_control_flags = 0;
@@ -3899,11 +3952,16 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
       /* now, execute the statement by calling do_execute_statement() */
       err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
       /* a session the statement cache handed out runs as a new compilation would: its XASL may have left the cache
-       * since its last execution */
-      if (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
-	    || err == ER_QPROC_RESULT_CACHE_INVALID)
-	   && (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
-	  || (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED && session->stage[stmt_ndx] == StatementExecutedStage))
+       * since its last execution. So may that of a statement executed before: the recompile threshold removes all
+       * entries of a query that has plan variants (bind_variant.h), and a driver that does not pool statements would
+       * report the error. The entry the retry prepares may be removed as well before it runs, hence the loop */
+      for (int retries = 0;
+	   retries < MAX_XASL_RETRIES
+	   && (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
+		 || err == ER_QPROC_RESULT_CACHE_INVALID)
+		&& (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
+	       || ((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE)
+		   && session->stage[stmt_ndx] == StatementExecutedStage)); retries++)
 	{
 	  /* the result-cache retry forces this one compile only (see below) */
 	  unsigned int save_recompile = statement->flag.recompile;
@@ -3925,7 +3983,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		}
 	    }
 
-	  cls_status = pt_has_modified_class (parser, statement);
+	  /* a rollback to a savepoint decaches every class, which is no reason to give up: compare the CHNs */
+	  cls_status = pt_has_modified_kept_class (parser, statement);
 	  if (err == ER_QPROC_RESULT_CACHE_INVALID || cls_status == DB_CLASS_NOT_MODIFIED)
 	    {
 	      /* forget all errors */
@@ -3934,7 +3993,19 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	      parser->query_id = NULL_QUERY_ID;	/* reset to re-try */
 
 	      /* retry the statement by calling do_prepare/execute_statement() */
-	      int prepare_err = do_prepare_statement (parser, statement);
+	      BIND_WATCH_STATE **ws_p = db_stmt_bind_watch_ptr (statement);
+	      int prepare_err;
+
+	      if (err != ER_QPROC_RESULT_CACHE_INVALID && db_bind_variant_mode (statement) && ws_p != NULL
+		  && *ws_p != NULL && (*ws_p)->base_known)
+		{
+		  /* the variant is gone, with its generation maybe: choose again from the query's base entry */
+		  prepare_err = db_bind_variant_restart (parser, statement, *ws_p);
+		}
+	      else
+		{
+		  prepare_err = do_prepare_statement (parser, statement);
+		}
 	      /* the plan that read the lost result is replaced now; left set, the flag would make every
 	       * later prepare of this statement compile and pass it for the RECOMPILE hint
 	       * (db_bind_variant_mode (), the statement cache) */
@@ -3948,24 +4019,30 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		    }
 		  err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
 		}
-	      else if (ER_IS_ABORTED_DUE_TO_DEADLOCK (prepare_err) || ER_IS_SERVER_DOWN_ERROR (prepare_err))
+	      else
 		{
-		  /* the transaction was aborted during the retry: report the abort, not the error that asked for the
-		   * retry, which CAS answers by having the driver prepare and execute again in the next transaction
-		   * (CBRD-28653). Any other failure keeps that error, as before */
-		  err = prepare_err;
+		  if (ER_IS_ABORTED_DUE_TO_DEADLOCK (prepare_err) || ER_IS_SERVER_DOWN_ERROR (prepare_err))
+		    {
+		      /* the transaction was aborted during the retry: report the abort, not the error that asked for the
+		       * retry, which CAS answers by having the driver prepare and execute again in the next transaction
+		       * (CBRD-28653). Any other failure keeps that error, as before */
+		      err = prepare_err;
+		    }
+		  break;
 		}
 	    }
 	  else if (cls_status == DB_CLASS_MODIFIED)
 	    {
 	      err = ER_QPROC_INVALID_XASLNODE;
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	      break;
 	    }
 	  else
 	    {
 	      assert (cls_status == DB_CLASS_ERROR);
 	      assert (er_errid () != NO_ERROR);
 	      err = er_errid ();
+	      break;
 	    }
 	}
     }
@@ -4965,6 +5042,7 @@ do_cast_host_variables_to_expected_domain (DB_SESSION * session)
   TP_DOMAIN **expected_domains = session->parser->host_var_expected_domains;
   DB_VALUE *hv = NULL;
   TP_DOMAIN *hv_dom = NULL;
+  TP_DOMAIN_STATUS status;
   int i = 0;
 
   /* CBRD-27583: the derived positions a compilation made after the values were bound take their user value before
@@ -5000,13 +5078,12 @@ do_cast_host_variables_to_expected_domain (DB_SESSION * session)
       keep_varchar = TP_IS_CHAR_TYPE (hv_dom->type->id) && hv_dom->type->id != typ && typ == DB_TYPE_VARCHAR
 	&& !pt_host_var_is_assignment (session->parser, i);
       db_make_null (&char_cast);
-      if (tp_value_cast_preserve_domain (hv, keep_varchar ? &char_cast : hv, hv_dom, false, true) != DOMAIN_COMPATIBLE)
+      status = tp_value_cast_preserve_domain (hv, keep_varchar ? &char_cast : hv, hv_dom, false, true);
+      if (status != DOMAIN_COMPATIBLE)
 	{
 	  const char *target = pt_type_enum_to_db_domain_name (pt_db_to_type_enum (TP_DOMAIN_TYPE (hv_dom)));
-	  char name[256];
 	  pr_clear_value (&char_cast);
-	  PT_ERRORmf2 (session->parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
-		       pt_host_var_coerce_target (session->parser, i, typ, target, name, sizeof (name)));
+	  pt_host_var_coerce_error (session->parser, NULL, status, TP_DOMAIN_TYPE (hv_dom), i, typ, target);
 	  pt_report_to_ersys (session->parser, PT_EXECUTION);
 	  pt_reset_error (session->parser);
 	  return ER_PT_EXECUTE;
