@@ -19454,7 +19454,9 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  }
 	else
 	  {
-	    if (db_get_enum_short (result) == DB_ENUM_OVERFLOW_VAL)
+	    /* a NULL operand (a NULL bound to a host variable, or a NULL in an IN list or a set) converts to NULL, which
+	     * is no enumeration value: fold it to NULL, as the server gives NULL for it as well */
+	    if (DB_VALUE_TYPE (result) == DB_TYPE_ENUMERATION && db_get_enum_short (result) == DB_ENUM_OVERFLOW_VAL)
 	      {
 		/* To avoid coercing result to enumeration type later on, we consider that this expression cannot be
 		 * folded */
@@ -20035,7 +20037,10 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	    case PT_TYPE_NUMERIC:
 	    case PT_TYPE_ENUMERATION:
 	      if (default_value_date_type == NULL
-		  || (default_value_date_type->info.data_type.precision != opd1->data_type->info.data_type.precision))
+		  || (default_value_date_type->info.data_type.precision != opd1->data_type->info.data_type.precision)
+		  || (opd1->type_enum == PT_TYPE_NUMERIC
+		      && (default_value_date_type->info.data_type.dec_precision
+			  != opd1->data_type->info.data_type.dec_precision)))
 		{
 		  needs_update_precision = true;
 		}
@@ -20050,6 +20055,10 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  || (opd1->info.name.default_value->type_enum == opd1->type_enum && needs_update_precision == false))
 	{
 	  result = default_value;
+	  if (PT_IS_VALUE_NODE (result))
+	    {
+	      result->info.value.is_folded_default = true;
+	    }
 	}
       else
 	{
@@ -20072,7 +20081,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  cast_expr->type_enum = opd1->type_enum;
 	  cast_expr->info.expr.location = is_hidden_column;
 
-	  if (opd1->data_type)
+	  if (opd1->data_type && !PT_IS_COLLECTION_TYPE (opd1->type_enum))
 	    {
 	      dt = parser_copy_tree (parser, opd1->data_type);
 	      if (dt == NULL)
@@ -20096,6 +20105,21 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		  goto end;
 		}
 	      dt->type_enum = opd1->type_enum;
+
+	      /* the data type of a collection is the list of the types of its elements */
+	      if (opd1->data_type != NULL)
+		{
+		  dt->data_type = parser_copy_tree_list (parser, opd1->data_type);
+		  if (dt->data_type == NULL)
+		    {
+		      parser_free_tree (parser, default_value);
+		      parser_free_tree (parser, cast_expr);
+		      parser_free_tree (parser, dt);
+
+		      has_error = true;
+		      goto end;
+		    }
+		}
 	    }
 
 	  cast_expr->info.expr.cast_type = dt;
@@ -22031,6 +22055,12 @@ pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest
     {
       PT_ERRORmf2 (parser, src, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO,
 		   pt_short_print (parser, src), pt_show_type_enum (desired_type));
+    }
+  else if (err < 0 && PT_IS_LOBFILE_TYPE (desired_type) && ER_IS_ES_ERROR (err) && er_errid () == err)
+    {
+      /* the LOB file of the value could not be made (e.g. the LOB directory is missing): say why, not that the
+       * value cannot be coerced (CBRD-28899) */
+      PT_ERRORc (parser, src, er_msg ());
     }
   else if (err < 0)
     {

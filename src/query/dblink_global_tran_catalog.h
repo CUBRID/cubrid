@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -65,6 +64,7 @@ extern int dblink_global_tran_update_state (THREAD_ENTRY * thread_p, int gtrid, 
  * Delete the row with (gtrid, bqual). Returns NO_ERROR on success.
  */
 extern int dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, int gtrid, int bqual);
+extern int dblink_global_tran_delete_row_ex (THREAD_ENTRY * thread_p, int gtrid, int bqual, bool * not_found);
 
 /*
  * Callback for scan: return true to continue, false to stop.

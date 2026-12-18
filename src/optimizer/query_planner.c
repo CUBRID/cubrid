@@ -335,7 +335,6 @@ static void qo_sscan_cost (QO_PLAN *);
 static void qo_iscan_cost (QO_PLAN *);
 static void qo_plan_uncover_cost (QO_PLAN * plan, bool nl_outer, double *io, double *cpu);
 static double qo_plan_list_input_cost (QO_PLAN * plan);
-static bool qo_index_forbids_key_filter (QO_ENV *, QO_NODE *, QO_INDEX_ENTRY *);
 static void qo_sort_cost (QO_PLAN *);
 static void qo_mjoin_cost (QO_PLAN *);
 static double qo_sort_io_cost (double objects, double pages);
@@ -2113,6 +2112,9 @@ qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * from, PT_N
       return -1.0;
     }
 
+  /* remove outer join info, which is included in the spec too */
+  query->info.query.q.select.from->info.spec.join_type = PT_JOIN_NONE;
+
   if (qo_get_query_cost (parser, query, NULL, &filtered_rows, NULL) && filtered_rows < rows)
     {
       rows = filtered_rows;
@@ -3214,8 +3216,7 @@ qo_index_has_bit_attr (QO_INDEX_ENTRY * index_entryp)
 
 /*
  * qo_index_forbids_key_filter () - true when the index cannot host key-filter
- *   terms, so a residual LIKE stays a data filter and its derived range must
- *   remain the row-count upper bound.
+ *   terms, so the terms that are not key ranges stay data filters.
  *   return: true if key-filters are disabled for this index
  *   env(in):
  *   node(in):
@@ -3223,7 +3224,7 @@ qo_index_has_bit_attr (QO_INDEX_ENTRY * index_entryp)
  *
  * note: The key has no function arguments, so a function index needs its result routed from the key.
  */
-static bool
+bool
 qo_index_forbids_key_filter (QO_ENV * env, QO_NODE * node, QO_INDEX_ENTRY * index_entryp)
 {
   return (index_entryp->constraints->func_index_info != NULL && index_entryp->cover_segments == false
@@ -20813,6 +20814,8 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
   BITSET *terms;
   BITSET_ITERATOR bi;
   bool is_const_eq_term;
+  bool has_key_list, has_key_list_order;
+  PT_MISC_TYPE key_list_order;
 
   sort_list = NULL;		/* init */
   col = NULL;
@@ -20959,6 +20962,19 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
       assert (col_type != NULL || equi_nterms > 0);
     }
 
+  has_key_list = false;
+  for (j = bitset_iterate (&(plan->plan_un.scan.terms), &bi); j != -1; j = bitset_next_member (&bi))
+    {
+      if (QO_TERM_IS_FLAGED (QO_ENV_TERM (env, j), QO_TERM_MULTI_COLL_PRED)
+	  && QO_TERM_IS_FLAGED (QO_ENV_TERM (env, j), QO_TERM_RANGELIST))
+	{
+	  has_key_list = true;
+	  break;
+	}
+    }
+  has_key_list_order = false;
+  key_list_order = PT_ASC;
+
   for (i = equi_nterms; i < index_entryp->nsegs; i++)
     {
       if (index_entryp->ils_prefix_len > 0 && i >= index_entryp->ils_prefix_len)
@@ -21077,6 +21093,20 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
       if (pos_descr.pos_no <= 0 || col == NULL)
 	{			/* not found i-th key element */
 	  break;		/* give up */
+	}
+
+      /* the scan reads the key list in the value order of all its columns or its reverse */
+      if (has_key_list && BITSET_MEMBER (plan->plan_un.scan.multi_col_range_segs, seg_idx))
+	{
+	  if (!has_key_list_order)
+	    {
+	      key_list_order = asc_or_desc;
+	      has_key_list_order = true;
+	    }
+	  else if (asc_or_desc != key_list_order)
+	    {
+	      break;
+	    }
 	}
 
       /* set sort info */
