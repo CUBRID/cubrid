@@ -3911,7 +3911,7 @@ qmgr_is_query_interrupted (THREAD_ENTRY * thread_p, QUERY_ID query_id)
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
-  if (rtmem_account_is_aborted (rtmem_heap_get_account (thread_p->private_heap_id)))
+  if (rtmem_heap_is_aborted_fast (thread_p->private_heap_id))
     {
       return true;
     }

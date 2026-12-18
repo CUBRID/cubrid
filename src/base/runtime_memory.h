@@ -103,6 +103,21 @@ extern void rtmem_account_ref (rtmem_query_account_t * acc);
 extern void rtmem_account_unref (rtmem_query_account_t * acc);
 extern void rtmem_account_add_tunable (rtmem_query_account_t * acc, int64_t delta_bytes);
 extern bool rtmem_account_is_aborted (const rtmem_query_account_t * acc);
+/* Exact count of registered accounts with abort_req != 0; 0 avoids out-of-line checks on every interrupt poll. */
+extern uint64_t g_rtmem_pending_aborts;
+extern bool rtmem_heap_is_aborted_slow (UINTPTR heap_id);
+
+static inline bool
+rtmem_heap_is_aborted_fast (UINTPTR heap_id)
+{
+#if defined (__GNUC__) || defined (__clang__)
+  if (__builtin_expect (__atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) == 0, 1))
+    {
+      return false;
+    }
+#endif
+  return rtmem_heap_is_aborted_slow (heap_id);
+}
 
 /* Tunable buffer allocation backed by the caller thread's runtime segment pool (not counted as untunable). */
 extern void *rtmem_workbuf_alloc (size_t size);

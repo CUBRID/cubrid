@@ -55,6 +55,12 @@ extern UINTPTR private_heap_id;
  * Constants
  * ========================================================================== */
 
+#if defined (__GNUC__) || defined (__clang__)
+#define RTMEM_NOINLINE_COLD __attribute__ ((noinline, cold))
+#else
+#define RTMEM_NOINLINE_COLD
+#endif
+
 #define RTMEM_GRANULE_SHIFT       16U
 #define RTMEM_GRANULE_SIZE        ((size_t) 1U << RTMEM_GRANULE_SHIFT)	/* 64 KiB */
 #define RTMEM_GRANULE_MASK        (RTMEM_GRANULE_SIZE - 1U)
@@ -179,12 +185,20 @@ struct rtmem_subheap
 
 struct alignas (64) rtmem_heap
 {
+  /* Hot cache line (offsets 0..63): touched on every rtmem_alloc/rtmem_free fast path (MEM-02/05). */
+  void *first_ext_lo;		/* extents_head->base + sizeof(rtmem_chunk_hdr_t), or NULL */
+  size_t first_ext_span;	/* extents_head->size - 2 * sizeof(rtmem_chunk_hdr_t), or 0 */
+  size_t live_chunks;
+  size_t live_bytes;
+  rtmem_query_account_t *account;
+  uint64_t seen_reclaim_epoch;
+  uint32_t stripe;		/* fixed counter stripe assigned at heap creation for this thread */
+  uint8_t warm_extent;		/* 1 when the sole 64 KiB extent is kept idle and counted in g_rtmem_freeable */
+  /* Segregated freelist immediately follows cache line 0 (dv is at offset 8 inside fl). */
+  rtmem_freelist_t fl;
 #if !defined (NDEBUG)
   uint64_t owner_tid;		/* 0 when unclaimed/idle, self_tid when active (debug assertion only) */
 #endif
-  uint64_t seen_reclaim_epoch;
-  rtmem_query_account_t *account;
-  rtmem_freelist_t fl;
   rtmem_segment_t *segments_head;
   rtmem_extent_meta_t *extents_head;
   rtmem_extent_meta_t *direct_head;
@@ -193,8 +207,6 @@ struct alignas (64) rtmem_heap
   size_t next_extent_bytes;
   size_t untunable_bytes;
   size_t freeable_bytes;
-  size_t live_chunks;
-  size_t live_bytes;
   /* 1-slot warm empty segment cache for query_ctx reuse (owned by THREAD_ENTRY, no TLS) */
   rtmem_segment_t *spare_seg;
   uint64_t spare_seg_epoch;
@@ -206,11 +218,10 @@ struct alignas (64) rtmem_heap
   rtmem_query_ctx_t *spare_qctx;
   rtmem_query_account_t *spare_acc;
   rtmem_extent_meta_t *spare_meta;
+  uint64_t heap_tid;		/* unique non-zero ID for this heap (avoids __tls_get_addr in qctx paths) */
   uint64_t gen_prefix;		/* unique high 24 bits assigned at heap creation for lock-free qctx generations */
   uint64_t local_qctx_seq;	/* per-heap low 40-bit sequence for qctx->gen */
   uint32_t spare_meta_cnt;
-  uint32_t stripe;		/* fixed counter stripe assigned at heap creation for this thread */
-  bool warm_extent;		/* true when the sole 64 KiB extent is kept idle and counted in g_rtmem_freeable */
 };
 
 struct alignas (64) rtmem_qctx_shard
@@ -307,6 +318,8 @@ struct alignas (64) rtmem_query_ctx
   uint32_t destroyed;		/* atomic 0/1 (single-winner guard) */
   uint32_t abnormal_exit;	/* atomic 0/1 (error/abort/kill) */
   uint32_t inline_shard_used;	/* atomic 0/1: first shard embeds inline_shard without extra alloc */
+  uint8_t inline_shard_inited;	/* 1 once inline_shard freelist sentinels are initialized (skip memset on reuse) */
+  uint8_t inline_shard_warm;	/* 1 when a sole 512 KiB segment + extent stays attached (counted in g_rtmem_freeable) */
   uint64_t gen;			/* globally unique generation (0 reserved) to prevent last_qctx cache ABA */
   rtmem_qctx_shard_t *shards_head;	/* atomic lock-free push-only list */
   rtmem_query_account_t *account;
@@ -341,6 +354,11 @@ static rtmem_padded_u64_t g_rtmem_pressure = { 0 };
 static rtmem_padded_u64_t g_rtmem_retain_cap = { RTMEM_DEFAULT_RETAIN_CAP };
 static rtmem_padded_u64_t g_rtmem_limit_bytes = { 0 };
 
+/* Exported on its own 64B cache line for rtmem_heap_is_aborted_fast (GLOB-02). */
+/* *INDENT-OFF* */
+alignas (64) uint64_t g_rtmem_pending_aborts = 0;
+/* *INDENT-ON* */
+
 struct alignas (64) rtmem_accounts_line
 {
   pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -359,7 +377,9 @@ static rtmem_padded_u64_t g_stat_req_safety_chunks = { 0 };
 
 /* 2-level address side table (64 KiB granularity) */
 static rtmem_extent_meta_t **g_side_l1[RTMEM_L1_SIZE];
-static pthread_mutex_t g_side_l1_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* *INDENT-OFF* */
+alignas (64) static pthread_mutex_t g_side_l1_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* *INDENT-ON* */
 
 /* Monotonic thread ID, heap ID, and fallback generation counters (0 is reserved) */
 static uint64_t g_next_tid = 1;
@@ -422,10 +442,17 @@ rtmem_self_tid (void)
   uint64_t tid = tls_rtmem_tid;
   if (__builtin_expect (tid == 0, 0))
     {
-      tid = __atomic_fetch_add (&g_next_tid, 1ULL, __ATOMIC_RELAXED);
+      /* High bit separates fallback OS-thread TIDs from heap->heap_tid (1..2^63-1). */
+      tid = __atomic_fetch_add (&g_next_tid, 1ULL, __ATOMIC_RELAXED) | (1ULL << 63);
       tls_rtmem_tid = tid;
     }
   return tid;
+}
+
+static inline uint64_t
+rtmem_tid_from_heap (const rtmem_heap_t * heap)
+{
+  return (heap != NULL) ? heap->heap_tid : rtmem_self_tid ();
 }
 
 static inline size_t
@@ -631,20 +658,50 @@ rtmem_account_unref (rtmem_query_account_t * acc)
 	{
 	  assert (__atomic_load_n (&acc->active, __ATOMIC_ACQUIRE) == 0U);
 	  assert (acc->prev == NULL && acc->next == NULL);
-#if !defined (NDEBUG)
-	  if (!prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
-#endif
-	    {
-	      rtmem_heap_t *cur_heap = rtmem_current_thread_heap ();
-	      if (cur_heap != NULL && cur_heap->spare_acc == NULL)
-		{
-		  cur_heap->spare_acc = acc;
-		  return;
-		}
-	    }
+	  /* Parked spare_acc stays registered in g_rtmem_accounts; already-unlinked accounts are freed here. */
 	  free (acc);
 	}
     }
+}
+
+static void
+rtmem_account_unlink_locked (rtmem_query_account_t * acc, rtmem_accounts_line * bucket)
+{
+  if (__atomic_exchange_n (&acc->abort_req, 0U, __ATOMIC_ACQ_REL) != 0U)
+    {
+      __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+    }
+  if (acc->prev != NULL)
+    {
+      acc->prev->next = acc->next;
+    }
+  else
+    {
+      bucket->head = acc->next;
+    }
+  if (acc->next != NULL)
+    {
+      acc->next->prev = acc->prev;
+    }
+  acc->prev = NULL;
+  acc->next = NULL;
+}
+
+static void
+rtmem_account_unlink_and_free_parked (rtmem_query_account_t * acc)
+{
+  if (acc == NULL)
+    {
+      return;
+    }
+  assert (__atomic_load_n (&acc->refcount, __ATOMIC_ACQUIRE) == 0U);
+  uint32_t prev_active = __atomic_exchange_n (&acc->active, 0U, __ATOMIC_ACQ_REL);
+  assert (prev_active >= 1U && prev_active <= RTMEM_STAT_STRIPES);
+  rtmem_accounts_line *bucket = &g_rtmem_accounts[prev_active - 1U];
+  pthread_mutex_lock (&bucket->lock);
+  rtmem_account_unlink_locked (acc, bucket);
+  pthread_mutex_unlock (&bucket->lock);
+  free (acc);
 }
 
 static void
@@ -662,22 +719,55 @@ rtmem_account_destroy (rtmem_query_account_t * acc)
   assert (prev_active <= RTMEM_STAT_STRIPES);
   rtmem_accounts_line *bucket = &g_rtmem_accounts[prev_active - 1U];
   pthread_mutex_lock (&bucket->lock);
-  if (acc->prev != NULL)
-    {
-      acc->prev->next = acc->next;
-    }
-  else
-    {
-      bucket->head = acc->next;
-    }
-  if (acc->next != NULL)
-    {
-      acc->next->prev = acc->prev;
-    }
-  acc->prev = NULL;
-  acc->next = NULL;
+  rtmem_account_unlink_locked (acc, bucket);
   pthread_mutex_unlock (&bucket->lock);
   rtmem_account_unref (acc);
+}
+
+/*
+ * Fast-path return of an account to cur_heap->spare_acc without unlinking from g_rtmem_accounts.
+ * The parked account has refcount == 0 and 0 bytes so Stage 2 never picks it as a victim.
+ * Dekker/SEQ_CST ordering against Stage 2's g_rtmem_pressure=1 ensures Stage 2 cannot set
+ * abort_req=1 after we park it (if pressure is seen after CAS 1->0, fall back to locked unlink).
+ */
+static void
+rtmem_account_release_or_park (rtmem_query_account_t * acc, rtmem_heap_t * cur_heap)
+{
+  if (acc == NULL)
+    {
+      return;
+    }
+  if (__builtin_expect (cur_heap != NULL && cur_heap->spare_acc == NULL
+#if !defined (NDEBUG)
+			&& !prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC)
+#endif
+			&& !rtmem_under_pressure_fast ()
+			&& __atomic_load_n (&acc->untunable_bytes, __ATOMIC_ACQUIRE) == 0
+			&& __atomic_load_n (&acc->tunable_bytes, __ATOMIC_ACQUIRE) == 0, 1))
+    {
+      uint32_t expected_ref = 1U;
+      if (__builtin_expect (__atomic_compare_exchange_n (&acc->refcount, &expected_ref, 0U, 0,
+							 __ATOMIC_SEQ_CST, __ATOMIC_RELAXED), 1))
+	{
+	  if (__builtin_expect (__atomic_load_n (&g_rtmem_pressure.v, __ATOMIC_SEQ_CST) != 0, 0))
+	    {
+	      /* Stage 2 may be racing to inspect this account; restore refcount=1 and unlink under lock. */
+	      __atomic_store_n (&acc->refcount, 1U, __ATOMIC_RELEASE);
+	      rtmem_account_destroy (acc);
+	      return;
+	    }
+	  if (__builtin_expect (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) != 0U, 0))
+	    {
+	      if (__atomic_exchange_n (&acc->abort_req, 0U, __ATOMIC_ACQ_REL) != 0U)
+		{
+		  __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+		}
+	    }
+	  cur_heap->spare_acc = acc;
+	  return;
+	}
+    }
+  rtmem_account_destroy (acc);
 }
 
 static inline void
@@ -702,6 +792,20 @@ bool
 rtmem_account_is_aborted (const rtmem_query_account_t * acc)
 {
   return (acc != NULL) && (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) != 0);
+}
+
+bool
+rtmem_heap_is_aborted_slow (UINTPTR heap_id)
+{
+  if (heap_id <= RTMEM_SYS_MALLOC_ID || rtmem_is_qctx_heap_id (heap_id))
+    {
+      return false;
+    }
+  if (__atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_ACQUIRE) == 0)
+    {
+      return false;
+    }
+  return rtmem_account_is_aborted (((rtmem_heap_t *) heap_id)->account);
 }
 
 static inline size_t
@@ -836,8 +940,11 @@ rtmem_check_pressure_hook (void)
 	      for (rtmem_query_account_t * acc = g_rtmem_accounts[s].head; acc != NULL; acc = acc->next)
 		{
 		  uint32_t expected = 1U;
-		  (void) __atomic_compare_exchange_n (&acc->abort_req, &expected, 0U, 0, __ATOMIC_ACQ_REL,
-						      __ATOMIC_RELAXED);
+		  if (__atomic_compare_exchange_n (&acc->abort_req, &expected, 0U, 0, __ATOMIC_ACQ_REL,
+						   __ATOMIC_RELAXED))
+		    {
+		      __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+		    }
 		}
 	      pthread_mutex_unlock (&g_rtmem_accounts[s].lock);
 	    }
@@ -866,7 +973,8 @@ rtmem_check_pressure_hook (void)
     }
 
   /* Stage 2: active usage exceeds limit -> abort largest combined untunable query. */
-  rtmem_set_pressure_mode (true);
+  /* SEQ_CST publish pairs with rtmem_account_release_or_park's SEQ_CST CAS(refcount 1->0) (COH-10). */
+  __atomic_store_n (&g_rtmem_pressure.v, 1ULL, __ATOMIC_SEQ_CST);
   /* Lock all buckets in ascending stripe order for an atomic victim scan without deadlock. */
   for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
     {
@@ -881,6 +989,11 @@ rtmem_check_pressure_hook (void)
     {
       for (rtmem_query_account_t * acc = g_rtmem_accounts[s].head; acc != NULL; acc = acc->next)
 	{
+	  if (__atomic_load_n (&acc->refcount, __ATOMIC_SEQ_CST) == 0U)
+	    {
+	      /* Parked in a thread's spare_acc (0 bytes, inactive). */
+	      continue;
+	    }
 	  if (__atomic_load_n (&acc->abort_req, __ATOMIC_RELAXED) != 0)
 	    {
 	      victim = NULL;
@@ -908,7 +1021,10 @@ rtmem_check_pressure_hook (void)
     }
   if (victim != NULL)
     {
-      __atomic_store_n (&victim->abort_req, 1U, __ATOMIC_RELEASE);
+      if (__atomic_exchange_n (&victim->abort_req, 1U, __ATOMIC_ACQ_REL) == 0U)
+	{
+	  __atomic_fetch_add (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+	}
       er_log_debug (ARG_FILE_LINE,
 		    "workmem hard limit exceeded (total=%lld, limit=%zu): aborting largest query "
 		    "(tran_index=%d, untunable=%lld, combined=%lld)",
@@ -1210,6 +1326,8 @@ rtmem_chunk_release (rtmem_freelist_t * fl, rtmem_chunk_hdr_t * hdr)
  * Segment & Extent Lifecycle Helpers
  * ========================================================================== */
 
+static void rtmem_qctx_drop_warm_inline_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap);
+
 static void
 rtmem_heap_drop_spare_caches (rtmem_heap_t * heap)
 {
@@ -1219,12 +1337,13 @@ rtmem_heap_drop_spare_caches (rtmem_heap_t * heap)
     }
   if (heap->spare_qctx != NULL)
     {
+      rtmem_qctx_drop_warm_inline_shard (heap->spare_qctx, heap);
       free (heap->spare_qctx);
       heap->spare_qctx = NULL;
     }
   if (heap->spare_acc != NULL)
     {
-      free (heap->spare_acc);
+      rtmem_account_unlink_and_free_parked (heap->spare_acc);
       heap->spare_acc = NULL;
     }
   while (heap->spare_meta != NULL)
@@ -1808,6 +1927,7 @@ rtmem_heap_check_reclaim (rtmem_heap_t * heap)
     {
       heap->seen_reclaim_epoch = cur_epoch;
       rtmem_heap_drop_spare_seg (heap);
+      rtmem_qctx_drop_warm_inline_shard (heap->spare_qctx, heap);
       if (heap->freeable_bytes > 0)
 	{
 	  rtmem_trim_segments (&heap->segments_head, &heap->freeable_bytes, 0, true, (size_t) heap->stripe);
@@ -1852,6 +1972,7 @@ rtmem_heap_create (void)
     }
   memset (heap, 0, sizeof (rtmem_heap_t));
   uint64_t heap_seq = __atomic_fetch_add (&g_next_heap_id, 1ULL, __ATOMIC_RELAXED);
+  heap->heap_tid = heap_seq & ~(1ULL << 63);
   heap->stripe = (uint32_t) ((heap_seq - 1ULL) & (RTMEM_STAT_STRIPES - 1U));
   heap->gen_prefix = (heap_seq & 0xFFFFFFULL) << 40;
   if (heap->gen_prefix == 0ULL)
@@ -1866,11 +1987,53 @@ rtmem_heap_create (void)
 }
 
 static inline void
+rtmem_heap_sync_first_ext (rtmem_heap_t * heap)
+{
+  rtmem_extent_meta_t *first = heap->extents_head;
+  if (first != NULL)
+    {
+      heap->first_ext_lo = (char *) first->base + sizeof (rtmem_chunk_hdr_t);
+      heap->first_ext_span = first->size - 2 * sizeof (rtmem_chunk_hdr_t);
+    }
+  else
+    {
+      heap->first_ext_lo = NULL;
+      heap->first_ext_span = 0;
+    }
+}
+
+static inline rtmem_query_account_t *
+rtmem_account_alloc_and_init (rtmem_heap_t * cur_heap, int tran_index)
+{
+  if (__builtin_expect (cur_heap != NULL && cur_heap->spare_acc != NULL, 1))
+    {
+      /* Reuse parked account in place: stays registered in g_rtmem_accounts, 0 bytes, no mutex/memset. */
+      rtmem_query_account_t *acc = cur_heap->spare_acc;
+      cur_heap->spare_acc = NULL;
+      assert (acc->active >= 1U && acc->active <= RTMEM_STAT_STRIPES);
+      assert (__atomic_load_n (&acc->refcount, __ATOMIC_RELAXED) == 0U);
+      assert (__atomic_load_n (&acc->untunable_bytes, __ATOMIC_RELAXED) == 0
+	      && __atomic_load_n (&acc->tunable_bytes, __ATOMIC_RELAXED) == 0);
+      assert (__atomic_load_n (&acc->abort_req, __ATOMIC_RELAXED) == 0U);
+      acc->tran_index = tran_index;
+      __atomic_store_n (&acc->refcount, 1U, __ATOMIC_RELEASE);
+      return acc;
+    }
+  rtmem_query_account_t *acc = (rtmem_query_account_t *) malloc (sizeof (rtmem_query_account_t));
+  if (acc == NULL)
+    {
+      return NULL;
+    }
+  rtmem_account_init (acc, tran_index, rtmem_heap_stripe (cur_heap));
+  return acc;
+}
+
+static inline void
 rtmem_heap_activate_warm_extent (rtmem_heap_t * heap)
 {
-  if (__builtin_expect (heap->warm_extent, 0))
+  if (__builtin_expect (heap->warm_extent != 0, 0))
     {
-      heap->warm_extent = false;
+      heap->warm_extent = 0;
       size_t stripe = (size_t) heap->stripe;
       rtmem_add_freeable (-((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe);
       heap->untunable_bytes += RTMEM_MIN_EXTENT_BYTES;
@@ -1878,7 +2041,7 @@ rtmem_heap_activate_warm_extent (rtmem_heap_t * heap)
     }
 }
 
-static void
+static RTMEM_NOINLINE_COLD void
 rtmem_heap_clear_internal (rtmem_heap_t * heap, size_t retain_cap, bool force_os_release, bool keep_warm_extent)
 {
   if (heap->live_chunks > 0)
@@ -1914,6 +2077,7 @@ rtmem_heap_clear_internal (rtmem_heap_t * heap, size_t retain_cap, bool force_os
       else
 	{
 	  rtmem_heap_activate_warm_extent (heap);
+	  bool returned_any = false;
 	  while (heap->extents_head != NULL)
 	    {
 	      rtmem_extent_meta_t *m = heap->extents_head;
@@ -1929,27 +2093,48 @@ rtmem_heap_clear_internal (rtmem_heap_t * heap, size_t retain_cap, bool force_os
 		  kept = m;
 		  continue;
 		}
+	      returned_any = true;
 	      rtmem_return_extent (m, &heap->extents_head, &heap->segments_head, &heap->freeable_bytes,
 				   &heap->untunable_bytes, heap->account, retain_cap, force_os_release,
 				   force_os_release ? NULL : heap);
 	    }
-	  rtmem_fl_reset (&heap->fl);
-	  if (kept != NULL)
+	  if (kept != NULL && !returned_any && heap->live_chunks == 0 && heap->fl.nonempty_mask == 0
+	      && heap->fl.dv == (rtmem_chunk_hdr_t *) kept->base)
 	    {
+	      /* Sole 64 KiB extent is already coalesced into dv; skip freelist reset and chunk re-init. */
 	      heap->extents_head = kept;
 #if !defined (NDEBUG)
 	      kept->owner_tid = 0;
 #endif
-	      rtmem_extent_init_chunks (&heap->fl, kept->base, kept->size);
 	      assert (heap->untunable_bytes >= RTMEM_MIN_EXTENT_BYTES);
 	      heap->untunable_bytes -= RTMEM_MIN_EXTENT_BYTES;
 	      size_t stripe = (size_t) heap->stripe;
 	      rtmem_add_untunable (heap->account, -((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe);
 	      rtmem_add_freeable ((int64_t) RTMEM_MIN_EXTENT_BYTES, stripe);
-	      heap->warm_extent = true;
+	      heap->warm_extent = 1;
 	      kept_warm = true;
 	    }
+	  else
+	    {
+	      rtmem_fl_reset (&heap->fl);
+	      if (kept != NULL)
+		{
+		  heap->extents_head = kept;
+#if !defined (NDEBUG)
+		  kept->owner_tid = 0;
+#endif
+		  rtmem_extent_init_chunks (&heap->fl, kept->base, kept->size);
+		  assert (heap->untunable_bytes >= RTMEM_MIN_EXTENT_BYTES);
+		  heap->untunable_bytes -= RTMEM_MIN_EXTENT_BYTES;
+		  size_t stripe = (size_t) heap->stripe;
+		  rtmem_add_untunable (heap->account, -((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe);
+		  rtmem_add_freeable ((int64_t) RTMEM_MIN_EXTENT_BYTES, stripe);
+		  heap->warm_extent = 1;
+		  kept_warm = true;
+		}
+	    }
 	}
+      rtmem_heap_sync_first_ext (heap);
     }
   else if (heap->fl.dv != NULL || heap->fl.nonempty_mask != 0)
     {
@@ -1978,19 +2163,65 @@ rtmem_heap_clear_internal (rtmem_heap_t * heap, size_t retain_cap, bool force_os
 void
 rtmem_heap_clear (UINTPTR heap_id)
 {
-  if (heap_id <= RTMEM_SYS_MALLOC_ID || rtmem_is_qctx_heap_id (heap_id))
+  if (__builtin_expect (heap_id <= RTMEM_SYS_MALLOC_ID || (heap_id & RTMEM_QCTX_TAG_BIT) != 0, 0))
     {
       return;
     }
   rtmem_heap_t *heap = (rtmem_heap_t *) heap_id;
   bool pressure = rtmem_under_pressure_fast () || (heap->seen_reclaim_epoch != rtmem_get_reclaim_epoch ());
-  if (pressure)
+  if (__builtin_expect (!pressure, 1))
     {
-      rtmem_heap_drop_spare_seg (heap);
-      rtmem_heap_drop_spare_caches (heap);
+      size_t cap = rtmem_get_retain_cap ();
+      if (__builtin_expect (heap->warm_extent != 0 && cap >= RTMEM_MIN_EXTENT_BYTES && heap->freeable_bytes <= cap, 1))
+	{
+	  assert (heap->live_chunks == 0 && heap->direct_head == NULL && heap->extents_head != NULL
+		  && heap->extents_head->next == NULL && heap->extents_head->size == RTMEM_MIN_EXTENT_BYTES);
+	  if (__builtin_expect (heap->last_qctx != NULL, 0))
+	    {
+	      heap->last_qctx = NULL;
+	      heap->last_qctx_gen = 0;
+	      heap->last_shard = NULL;
+	    }
+#if !defined (NDEBUG)
+	  heap->owner_tid = 0;
+#endif
+	  return;
+	}
+      if (__builtin_expect (heap->live_chunks == 0 && heap->direct_head == NULL && cap >= RTMEM_MIN_EXTENT_BYTES
+			    && heap->first_ext_span == RTMEM_MIN_EXTENT_BYTES - 2 * sizeof (rtmem_chunk_hdr_t)
+			    && heap->extents_head != NULL && heap->extents_head->next == NULL
+			    && heap->fl.nonempty_mask == 0
+			    && heap->fl.dv == (rtmem_chunk_hdr_t *) ((char *) heap->first_ext_lo
+								     - sizeof (rtmem_chunk_hdr_t))
+			    && heap->freeable_bytes <= cap, 1))
+	{
+	  /* Sole 64 KiB extent is already coalesced into dv; transition to warm without calling cold clear path. */
+#if !defined (NDEBUG)
+	  heap->extents_head->owner_tid = 0;
+	  heap->owner_tid = 0;
+#endif
+	  assert (heap->untunable_bytes >= RTMEM_MIN_EXTENT_BYTES);
+	  heap->untunable_bytes -= RTMEM_MIN_EXTENT_BYTES;
+	  size_t stripe = (size_t) heap->stripe;
+	  rtmem_add_untunable (heap->account, -((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe);
+	  rtmem_add_freeable ((int64_t) RTMEM_MIN_EXTENT_BYTES, stripe);
+	  heap->warm_extent = 1;
+	  heap->next_extent_bytes = rtmem_next_extent_step (RTMEM_MIN_EXTENT_BYTES);
+	  heap->next_seg_bytes = RTMEM_MIN_SEG_BYTES;
+	  if (__builtin_expect (heap->last_qctx != NULL, 0))
+	    {
+	      heap->last_qctx = NULL;
+	      heap->last_qctx_gen = 0;
+	      heap->last_shard = NULL;
+	    }
+	  return;
+	}
+      rtmem_heap_clear_internal (heap, cap, false, cap >= RTMEM_MIN_EXTENT_BYTES);
+      return;
     }
-  size_t cap = pressure ? 0 : rtmem_get_retain_cap ();
-  rtmem_heap_clear_internal (heap, cap, pressure, !pressure && cap >= RTMEM_MIN_EXTENT_BYTES);
+  rtmem_heap_drop_spare_seg (heap);
+  rtmem_heap_drop_spare_caches (heap);
+  rtmem_heap_clear_internal (heap, 0, true, false);
 }
 
 void
@@ -2070,21 +2301,17 @@ rtmem_heap_get_account (UINTPTR heap_id)
  * Thread-Local Allocation Fast Path
  * ========================================================================== */
 
-static void *
-rtmem_heap_alloc_internal (rtmem_heap_t * heap, size_t size)
+static RTMEM_NOINLINE_COLD void
+rtmem_heap_alloc_prepare_slow (rtmem_heap_t * heap)
 {
-  rtmem_heap_bind_owner_if_needed (heap);
   rtmem_heap_activate_warm_extent (heap);
   rtmem_heap_check_reclaim (heap);
+}
 
-  size_t req_chunk = rtmem_align_up (size + sizeof (rtmem_chunk_hdr_t), RTMEM_ALIGN);
-  if (req_chunk < RTMEM_MIN_CHUNK_BYTES)
-    {
-      req_chunk = RTMEM_MIN_CHUNK_BYTES;
-    }
-
-  if (__builtin_expect (size > RTMEM_DIRECT_THRESHOLD
-			|| req_chunk > RTMEM_MAX_EXTENT_BYTES - sizeof (rtmem_chunk_hdr_t), 0))
+static RTMEM_NOINLINE_COLD void *
+rtmem_heap_alloc_slow (rtmem_heap_t * heap, size_t size, size_t req_chunk)
+{
+  if (size > RTMEM_DIRECT_THRESHOLD || req_chunk > RTMEM_MAX_EXTENT_BYTES - sizeof (rtmem_chunk_hdr_t))
     {
       uint64_t owner_tid = 0;
 #if !defined (NDEBUG)
@@ -2103,43 +2330,72 @@ rtmem_heap_alloc_internal (rtmem_heap_t * heap, size_t size)
       return meta->base;
     }
 
+  size_t ext_sz = heap->next_extent_bytes;
+  size_t min_need = rtmem_align_up (req_chunk + sizeof (rtmem_chunk_hdr_t), RTMEM_GRANULE_SIZE);
+  if (ext_sz < min_need)
+    {
+      ext_sz = min_need;
+    }
+  rtmem_extent_meta_t *meta =
+    rtmem_carve_extent (ext_sz, &heap->segments_head, &heap->next_seg_bytes, &heap->freeable_bytes,
+			&heap->untunable_bytes, heap->account, heap);
+  if (meta == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+      return NULL;
+    }
+  heap->next_extent_bytes = rtmem_next_extent_step (ext_sz);
+  meta->heap_kind = RTMEM_KIND_THREAD_LOCAL;
+#if !defined (NDEBUG)
+  meta->owner_tid = heap->owner_tid;
+#endif
+  meta->owner_heap = heap;
+
+  meta->prev = NULL;
+  meta->next = heap->extents_head;
+  if (heap->extents_head != NULL)
+    {
+      heap->extents_head->prev = meta;
+    }
+  heap->extents_head = meta;
+  rtmem_heap_sync_first_ext (heap);
+
+  rtmem_extent_init_chunks (&heap->fl, meta->base, meta->size);
+  size_t taken = 0;
+  rtmem_chunk_hdr_t *hdr = rtmem_fl_alloc (&heap->fl, req_chunk, &taken);
+  assert (hdr != NULL);
+  heap->live_chunks++;
+  heap->live_bytes += taken;
+  return (void *) (hdr + 1);
+}
+
+static inline void *
+rtmem_heap_alloc_internal (rtmem_heap_t * heap, size_t size)
+{
+  rtmem_heap_bind_owner_if_needed (heap);
+  if (__builtin_expect (heap->warm_extent != 0 || heap->seen_reclaim_epoch != rtmem_get_reclaim_epoch (), 0))
+    {
+      rtmem_heap_alloc_prepare_slow (heap);
+    }
+
+  size_t req_chunk = rtmem_align_up (size + sizeof (rtmem_chunk_hdr_t), RTMEM_ALIGN);
+  if (req_chunk < RTMEM_MIN_CHUNK_BYTES)
+    {
+      req_chunk = RTMEM_MIN_CHUNK_BYTES;
+    }
+
+  if (__builtin_expect (size > RTMEM_DIRECT_THRESHOLD
+			|| req_chunk > RTMEM_MAX_EXTENT_BYTES - sizeof (rtmem_chunk_hdr_t), 0))
+    {
+      return rtmem_heap_alloc_slow (heap, size, req_chunk);
+    }
+
   size_t taken = 0;
   rtmem_chunk_hdr_t *hdr = rtmem_fl_alloc (&heap->fl, req_chunk, &taken);
 
   if (__builtin_expect (hdr == NULL, 0))
     {
-      size_t ext_sz = heap->next_extent_bytes;
-      size_t min_need = rtmem_align_up (req_chunk + sizeof (rtmem_chunk_hdr_t), RTMEM_GRANULE_SIZE);
-      if (ext_sz < min_need)
-	{
-	  ext_sz = min_need;
-	}
-      rtmem_extent_meta_t *meta =
-	rtmem_carve_extent (ext_sz, &heap->segments_head, &heap->next_seg_bytes, &heap->freeable_bytes,
-			    &heap->untunable_bytes, heap->account, heap);
-      if (meta == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-	  return NULL;
-	}
-      heap->next_extent_bytes = rtmem_next_extent_step (ext_sz);
-      meta->heap_kind = RTMEM_KIND_THREAD_LOCAL;
-#if !defined (NDEBUG)
-      meta->owner_tid = heap->owner_tid;
-#endif
-      meta->owner_heap = heap;
-
-      meta->prev = NULL;
-      meta->next = heap->extents_head;
-      if (heap->extents_head != NULL)
-	{
-	  heap->extents_head->prev = meta;
-	}
-      heap->extents_head = meta;
-
-      rtmem_extent_init_chunks (&heap->fl, meta->base, meta->size);
-      hdr = rtmem_fl_alloc (&heap->fl, req_chunk, &taken);
-      assert (hdr != NULL);
+      return rtmem_heap_alloc_slow (heap, size, req_chunk);
     }
 
   heap->live_chunks++;
@@ -2284,10 +2540,20 @@ rtmem_shard_drain_remote (rtmem_qctx_shard_t * shard)
     }
 }
 
+static inline void
+rtmem_shard_drain_remote_if_needed (rtmem_qctx_shard_t * shard)
+{
+  if (__builtin_expect (__atomic_load_n (&shard->remote_free, __ATOMIC_RELAXED) != NULL
+			|| __atomic_load_n (&shard->remote_direct_free, __ATOMIC_RELAXED) != NULL, 0))
+    {
+      rtmem_shard_drain_remote (shard);
+    }
+}
+
 static rtmem_qctx_shard_t *
 rtmem_qctx_get_or_create_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 {
-  uint64_t self = rtmem_self_tid ();
+  uint64_t self = rtmem_tid_from_heap (cur_heap);
 
   if (__builtin_expect (cur_heap != NULL && cur_heap->last_qctx == qctx && cur_heap->last_qctx_gen == qctx->gen
 			&& cur_heap->last_shard != NULL
@@ -2319,7 +2585,7 @@ rtmem_qctx_get_or_create_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_hea
       if (__atomic_load_n (&cur->owner_tid, __ATOMIC_RELAXED) == 0
 	  && __atomic_compare_exchange_n (&cur->owner_tid, &expected, self, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 	{
-	  rtmem_shard_drain_remote (cur);
+	  rtmem_shard_drain_remote_if_needed (cur);
 	  if (cur_heap != NULL)
 	    {
 	      cur_heap->last_qctx = qctx;
@@ -2349,13 +2615,45 @@ rtmem_qctx_get_or_create_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_hea
 	  return NULL;
 	}
     }
-  memset (shard, 0, sizeof (rtmem_qctx_shard_t));
-  shard->is_inline = is_inline;
-  shard->owner_tid = self;
-  shard->qctx = qctx;
-  shard->next_seg_bytes = RTMEM_MIN_SEG_BYTES;
-  shard->next_extent_bytes = RTMEM_MIN_EXTENT_BYTES;
-  rtmem_fl_init (&shard->fl);
+  if (is_inline && qctx->inline_shard_inited != 0)
+    {
+      /* Reused inline_shard from spare_qctx: already drained and empty, skip 560B memset and 28-bin init. */
+      if (qctx->inline_shard_warm != 0)
+	{
+	  qctx->inline_shard_warm = 0;
+	  assert (shard->extents_head != NULL && shard->extents_head->next == NULL && shard->segments_head != NULL
+		  && shard->mapped_bytes == 0 && shard->freeable_bytes >= shard->extents_head->size);
+	  size_t ext_sz = shard->extents_head->size;
+	  size_t stripe = rtmem_heap_stripe (cur_heap);
+	  rtmem_add_freeable (-((int64_t) ext_sz), stripe);
+	  rtmem_add_untunable (qctx->account, (int64_t) ext_sz, stripe);
+	  shard->freeable_bytes -= ext_sz;
+	  shard->mapped_bytes = ext_sz;
+	}
+      else
+	{
+	  assert (shard->extents_head == NULL && shard->segments_head == NULL && shard->mapped_bytes == 0
+		  && shard->freeable_bytes == 0 && shard->fl.nonempty_mask == 0 && shard->fl.dv == NULL);
+	}
+      assert (shard->is_inline && shard->direct_head == NULL && shard->remote_free == NULL
+	      && shard->remote_direct_free == NULL && shard->local_live_chunks == 0 && shard->local_live_bytes == 0);
+      shard->owner_tid = self;
+      shard->qctx = qctx;
+    }
+  else
+    {
+      memset (shard, 0, sizeof (rtmem_qctx_shard_t));
+      shard->is_inline = is_inline;
+      shard->owner_tid = self;
+      shard->qctx = qctx;
+      shard->next_seg_bytes = RTMEM_MIN_SEG_BYTES;
+      shard->next_extent_bytes = RTMEM_MIN_EXTENT_BYTES;
+      rtmem_fl_init (&shard->fl);
+      if (is_inline)
+	{
+	  qctx->inline_shard_inited = 1;
+	}
+    }
 
   rtmem_qctx_shard_t *old_head = __atomic_load_n (&qctx->shards_head, __ATOMIC_RELAXED);
   do
@@ -2374,13 +2672,44 @@ rtmem_qctx_get_or_create_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_hea
 }
 
 static void
-rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx)
+rtmem_qctx_drop_warm_inline_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
+{
+  if (qctx == NULL || qctx->inline_shard_warm == 0)
+    {
+      return;
+    }
+  qctx->inline_shard_warm = 0;
+  rtmem_qctx_shard_t *shard = &qctx->inline_shard;
+  size_t stripe = rtmem_heap_stripe (cur_heap);
+  if (shard->extents_head != NULL)
+    {
+      size_t ext_sz = shard->extents_head->size;
+      rtmem_add_freeable (-((int64_t) ext_sz), stripe);
+      rtmem_add_untunable (NULL, (int64_t) ext_sz, stripe);
+      shard->freeable_bytes -= ext_sz;
+      shard->mapped_bytes = ext_sz;
+      while (shard->extents_head != NULL)
+	{
+	  rtmem_return_extent (shard->extents_head, &shard->extents_head, &shard->segments_head,
+			       &shard->freeable_bytes, &shard->mapped_bytes, NULL, 0, true, NULL);
+	}
+    }
+  rtmem_trim_segments (&shard->segments_head, &shard->freeable_bytes, 0, true, stripe);
+  rtmem_fl_reset (&shard->fl);
+  assert (shard->segments_head == NULL && shard->mapped_bytes == 0 && shard->freeable_bytes == 0);
+}
+
+static void
+rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 {
   if (__atomic_exchange_n (&qctx->destroyed, 1U, __ATOMIC_ACQ_REL) != 0)
     {
       return;
     }
-  rtmem_heap_t *cur_heap = rtmem_current_thread_heap ();
+  if (cur_heap == NULL)
+    {
+      cur_heap = rtmem_current_thread_heap ();
+    }
   if (cur_heap != NULL && cur_heap->last_qctx == qctx)
     {
       cur_heap->last_qctx = NULL;
@@ -2440,7 +2769,11 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx)
   while (shard != NULL)
     {
       rtmem_qctx_shard_t *next = shard->next_shard;
-      rtmem_shard_drain_remote (shard);
+      if (__builtin_expect (__atomic_load_n (&shard->remote_free, __ATOMIC_RELAXED) != NULL
+			    || __atomic_load_n (&shard->remote_direct_free, __ATOMIC_RELAXED) != NULL, 0))
+	{
+	  rtmem_shard_drain_remote (shard);
+	}
       leaked_chunks += (uint64_t) shard->local_live_chunks;
       leaked_bytes += (uint64_t) shard->local_live_bytes;
 
@@ -2451,6 +2784,37 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx)
 	}
       bool can_park = (cur_heap != NULL && cur_heap->spare_seg == NULL && !rtmem_under_pressure_fast ()
 		       && rtmem_get_retain_cap () >= RTMEM_MIN_SEG_BYTES);
+      if (can_park && shard->is_inline && cur_heap->spare_qctx == NULL && shard->direct_head == NULL
+	  && shard->segments_head != NULL && shard->segments_head->next == NULL
+	  && shard->segments_head->size == RTMEM_MIN_SEG_BYTES && shard->extents_head != NULL
+	  && shard->extents_head->next == NULL && shard->mapped_bytes == shard->extents_head->size)
+	{
+	  /* Keep the sole 512 KiB segment + extent attached to spare_qctx (counted in g_rtmem_freeable)
+	   * to avoid per-query rtmem_return_extent / side-table clear / rtmem_carve_extent churn. */
+	  rtmem_extent_meta_t *ext = shard->extents_head;
+	  size_t ext_sz = ext->size;
+	  size_t stripe = (size_t) cur_heap->stripe;
+	  rtmem_add_untunable (qctx->account, -((int64_t) ext_sz), stripe);
+	  rtmem_add_freeable ((int64_t) ext_sz, stripe);
+	  shard->mapped_bytes = 0;
+	  shard->freeable_bytes += ext_sz;
+	  if (shard->local_live_chunks != 0 || shard->local_live_bytes != 0 || shard->fl.nonempty_mask != 0
+	      || shard->fl.dv != (rtmem_chunk_hdr_t *) ext->base)
+	    {
+	      shard->local_live_chunks = 0;
+	      shard->local_live_bytes = 0;
+	      rtmem_fl_reset (&shard->fl);
+	      rtmem_extent_init_chunks (&shard->fl, ext->base, ext->size);
+	    }
+	  shard->owner_tid = 0;
+	  shard->qctx = NULL;
+	  shard->next_shard = NULL;
+	  shard->next_seg_bytes = RTMEM_MIN_SEG_BYTES;
+	  shard->next_extent_bytes = rtmem_next_extent_step (ext_sz);
+	  qctx->inline_shard_warm = 1;
+	  shard = next;
+	  continue;
+	}
       while (shard->extents_head != NULL)
 	{
 	  rtmem_return_extent (shard->extents_head, &shard->extents_head, &shard->segments_head,
@@ -2475,6 +2839,24 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx)
 	{
 	  free (shard);
 	}
+      else
+	{
+	  /* Reset only non-zero mutable fields so inline_shard can be reused without memset/rtmem_fl_init. */
+	  shard->owner_tid = 0;
+	  shard->qctx = NULL;
+	  shard->next_shard = NULL;
+	  if (shard->local_live_chunks != 0 || shard->local_live_bytes != 0)
+	    {
+	      shard->local_live_chunks = 0;
+	      shard->local_live_bytes = 0;
+	    }
+	  shard->next_seg_bytes = RTMEM_MIN_SEG_BYTES;
+	  shard->next_extent_bytes = RTMEM_MIN_EXTENT_BYTES;
+	  if (shard->fl.nonempty_mask != 0 || shard->fl.dv != NULL)
+	    {
+	      rtmem_fl_reset (&shard->fl);
+	    }
+	}
       shard = next;
     }
 
@@ -2496,16 +2878,18 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx)
 
   if (qctx->account != NULL)
     {
-      rtmem_account_destroy (qctx->account);
+      rtmem_account_release_or_park (qctx->account, cur_heap);
       qctx->account = NULL;
     }
   if (cur_heap != NULL && cur_heap->spare_qctx == NULL)
     {
+      qctx->shards_head = NULL;
       qctx->inline_shard.owner_tid = 0;
       qctx->inline_shard.qctx = NULL;
       cur_heap->spare_qctx = qctx;
       return;
     }
+  rtmem_qctx_drop_warm_inline_shard (qctx, cur_heap);
   free (qctx);
 }
 
@@ -2513,45 +2897,44 @@ rtmem_query_ctx_t *
 rtmem_qctx_create_with_account (int tran_index)
 {
   rtmem_heap_t *cur_heap = rtmem_current_thread_heap ();
-  rtmem_query_account_t *acc = NULL;
-  if (cur_heap != NULL && cur_heap->spare_acc != NULL)
-    {
-      acc = cur_heap->spare_acc;
-      cur_heap->spare_acc = NULL;
-    }
-  else
-    {
-      acc = (rtmem_query_account_t *) malloc (sizeof (rtmem_query_account_t));
-    }
+  rtmem_query_account_t *acc = rtmem_account_alloc_and_init (cur_heap, tran_index);
   if (acc == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (rtmem_query_account_t));
       return NULL;
     }
-  rtmem_account_init (acc, tran_index, rtmem_heap_stripe (cur_heap));
 
   rtmem_query_ctx_t *qctx = NULL;
-  if (cur_heap != NULL && cur_heap->spare_qctx != NULL)
+  if (__builtin_expect (cur_heap != NULL && cur_heap->spare_qctx != NULL, 1))
     {
+      /* Reused from spare_qctx: shards_head (NULL) and inline_shard_inited are already valid. */
       qctx = cur_heap->spare_qctx;
       cur_heap->spare_qctx = NULL;
+      assert (qctx->shards_head == NULL);
     }
   else
     {
       qctx = (rtmem_query_ctx_t *) cub_aligned_alloc (64, sizeof (rtmem_query_ctx_t), __FILE__, __LINE__);
-    }
-  if (qctx == NULL)
-    {
-      rtmem_account_destroy (acc);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (rtmem_query_ctx_t));
-      return NULL;
+      if (qctx == NULL)
+	{
+	  rtmem_account_release_or_park (acc, cur_heap);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (rtmem_query_ctx_t));
+	  return NULL;
+	}
+      qctx->shards_head = NULL;
+      qctx->inline_shard_inited = 0;
+      qctx->inline_shard_warm = 0;
+#if !defined (NDEBUG)
+      qctx->sys_live_bytes = 0;
+      qctx->sys_live_chunks = 0;
+#endif
     }
   qctx->active_users = 1U;
   qctx->destroy_pending = 0U;
   qctx->destroyed = 0U;
   qctx->abnormal_exit = 0U;
   qctx->inline_shard_used = 0U;
-  if (cur_heap != NULL)
+  if (__builtin_expect (cur_heap != NULL, 1))
     {
       cur_heap->local_qctx_seq = (cur_heap->local_qctx_seq + 1ULL) & ((1ULL << 40) - 1ULL);
       qctx->gen = cur_heap->gen_prefix | cur_heap->local_qctx_seq;
@@ -2561,12 +2944,10 @@ rtmem_qctx_create_with_account (int tran_index)
       uint64_t seq = __atomic_fetch_add (&g_next_qctx_gen, 1ULL, __ATOMIC_RELAXED) & ((1ULL << 40) - 1ULL);
       qctx->gen = (seq != 0ULL) ? seq : 1ULL;
     }
-  qctx->shards_head = NULL;
   qctx->account = acc;
 #if !defined (NDEBUG)
-  qctx->sys_live_bytes = 0;
-  qctx->sys_live_chunks = 0;
   qctx->use_sys_malloc = prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC);
+  assert (qctx->sys_live_bytes == 0 && qctx->sys_live_chunks == 0);
 #endif
   return qctx;
 }
@@ -2604,16 +2985,20 @@ rtmem_qctx_adopt_detached_shards (rtmem_query_ctx_t * qctx)
     }
 #endif
   assert (__atomic_load_n (&qctx->active_users, __ATOMIC_ACQUIRE) > 0);
-  uint64_t self = rtmem_self_tid ();
   rtmem_heap_t *cur_heap = rtmem_current_thread_heap ();
   rtmem_qctx_shard_t *cur = __atomic_load_n (&qctx->shards_head, __ATOMIC_ACQUIRE);
+  if (cur == NULL)
+    {
+      return;
+    }
+  uint64_t self = rtmem_tid_from_heap (cur_heap);
   while (cur != NULL)
     {
       uint64_t expected = 0;
       if (__atomic_load_n (&cur->owner_tid, __ATOMIC_RELAXED) == 0
 	  && __atomic_compare_exchange_n (&cur->owner_tid, &expected, self, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 	{
-	  rtmem_shard_drain_remote (cur);
+	  rtmem_shard_drain_remote_if_needed (cur);
 	  if (cur_heap != NULL && cur_heap->last_qctx != qctx)
 	    {
 	      cur_heap->last_qctx = qctx;
@@ -2632,7 +3017,6 @@ rtmem_qctx_detach (rtmem_query_ctx_t * qctx)
     {
       return;
     }
-  uint64_t self = rtmem_self_tid ();
   rtmem_heap_t *cur_heap = rtmem_current_thread_heap ();
   if (cur_heap != NULL && cur_heap->last_qctx == qctx)
     {
@@ -2646,14 +3030,18 @@ rtmem_qctx_detach (rtmem_query_ctx_t * qctx)
 #endif
     {
       rtmem_qctx_shard_t *cur = __atomic_load_n (&qctx->shards_head, __ATOMIC_ACQUIRE);
-      while (cur != NULL)
+      if (cur != NULL)
 	{
-	  if (__atomic_load_n (&cur->owner_tid, __ATOMIC_RELAXED) == self)
+	  uint64_t self = rtmem_tid_from_heap (cur_heap);
+	  while (cur != NULL)
 	    {
-	      rtmem_shard_drain_remote (cur);
-	      __atomic_store_n (&cur->owner_tid, 0ULL, __ATOMIC_RELEASE);
+	      if (__atomic_load_n (&cur->owner_tid, __ATOMIC_RELAXED) == self)
+		{
+		  rtmem_shard_drain_remote_if_needed (cur);
+		  __atomic_store_n (&cur->owner_tid, 0ULL, __ATOMIC_RELEASE);
+		}
+	      cur = cur->next_shard;
 	    }
-	  cur = cur->next_shard;
 	}
     }
 
@@ -2661,7 +3049,7 @@ rtmem_qctx_detach (rtmem_query_ctx_t * qctx)
   assert (prev >= 1U);
   if (prev == 1U)
     {
-      rtmem_qctx_destroy_internal (qctx);
+      rtmem_qctx_destroy_internal (qctx, cur_heap);
     }
 }
 
@@ -2691,7 +3079,7 @@ rtmem_qctx_destroy (rtmem_query_ctx_t * qctx, bool abnormal)
       assert (prev >= 1U);
       if (prev == 1U)
 	{
-	  rtmem_qctx_destroy_internal (qctx);
+	  rtmem_qctx_destroy_internal (qctx, NULL);
 	}
     }
 }
@@ -2811,8 +3199,8 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
  * Unified Entry Points: rtmem_alloc / rtmem_realloc / rtmem_free
  * ========================================================================== */
 
-void *
-rtmem_alloc (UINTPTR heap_id, size_t size)
+static RTMEM_NOINLINE_COLD void *
+rtmem_alloc_slow (UINTPTR heap_id, size_t size)
 {
   if (size == 0)
     {
@@ -2838,20 +3226,30 @@ rtmem_alloc (UINTPTR heap_id, size_t size)
       return p;
     }
 #endif
-  if (__builtin_expect (rtmem_is_qctx_heap_id (heap_id), 0))
+  return rtmem_qctx_alloc (rtmem_heap_id_to_qctx (heap_id), size);
+}
+
+void *
+rtmem_alloc (UINTPTR heap_id, size_t size)
+{
+  if (__builtin_expect (size == 0 || heap_id == 0 || (heap_id & RTMEM_QCTX_TAG_BIT) != 0, 0))
     {
-      return rtmem_qctx_alloc (rtmem_heap_id_to_qctx (heap_id), size);
+      return rtmem_alloc_slow (heap_id, size);
     }
   return rtmem_heap_alloc_internal ((rtmem_heap_t *) heap_id, size);
 }
 
-bool
-rtmem_free (UINTPTR heap_id, void *ptr)
+static RTMEM_NOINLINE_COLD void
+rtmem_free_tl_empty_pressure_slow (rtmem_heap_t * heap, rtmem_extent_meta_t * meta)
 {
-  if (ptr == NULL)
-    {
-      return false;
-    }
+  rtmem_return_extent (meta, &heap->extents_head, &heap->segments_head, &heap->freeable_bytes,
+		       &heap->untunable_bytes, heap->account, rtmem_get_retain_cap (), true, NULL);
+  rtmem_heap_sync_first_ext (heap);
+}
+
+static RTMEM_NOINLINE_COLD bool
+rtmem_free_slow (UINTPTR heap_id, void *ptr)
+{
   if (heap_id == 0)
     {
       free (ptr);
@@ -2875,22 +3273,7 @@ rtmem_free (UINTPTR heap_id, void *ptr)
     }
 #endif
 
-  /* Fast-check the caller heap's first live extent before consulting the 2-level side table. */
-  rtmem_extent_meta_t *meta = NULL;
-  if (__builtin_expect (!rtmem_is_qctx_heap_id (heap_id), 1))
-    {
-      rtmem_extent_meta_t *first_ext = ((rtmem_heap_t *) heap_id)->extents_head;
-      if (__builtin_expect (first_ext != NULL
-			    && (uintptr_t) ((char *) ptr - (char *) first_ext->base) - sizeof (rtmem_chunk_hdr_t)
-			    < first_ext->size - 2 * sizeof (rtmem_chunk_hdr_t), 1))
-	{
-	  meta = first_ext;
-	}
-    }
-  if (__builtin_expect (meta == NULL, 0))
-    {
-      meta = rtmem_side_table_lookup (ptr);
-    }
+  rtmem_extent_meta_t *meta = rtmem_side_table_lookup (ptr);
 
   if (__builtin_expect (meta == NULL, 0))
     {
@@ -2906,7 +3289,7 @@ rtmem_free (UINTPTR heap_id, void *ptr)
       return false;
     }
 
-  if (__builtin_expect (meta->heap_kind == RTMEM_KIND_THREAD_LOCAL, 1))
+  if (meta->heap_kind == RTMEM_KIND_THREAD_LOCAL)
     {
       rtmem_heap_t *heap = meta->owner_heap;
       assert (heap != NULL && meta->owner_tid == rtmem_self_tid () && heap->owner_tid == rtmem_self_tid ());
@@ -2923,12 +3306,10 @@ rtmem_free (UINTPTR heap_id, void *ptr)
 	  bool pressure = rtmem_under_pressure_fast () || (heap->seen_reclaim_epoch != rtmem_get_reclaim_epoch ());
 	  if (pressure)
 	    {
-	      rtmem_return_extent (meta, &heap->extents_head, &heap->segments_head, &heap->freeable_bytes,
-				   &heap->untunable_bytes, heap->account, rtmem_get_retain_cap (), true, NULL);
+	      rtmem_free_tl_empty_pressure_slow (heap, meta);
 	    }
 	  else
 	    {
-	      /* Keep emptied extents in the freelist until request end or pressure to avoid thrashing. */
 	      rtmem_fl_reinsert_extent (&heap->fl, meta->base);
 	    }
 	}
@@ -2945,7 +3326,10 @@ rtmem_free (UINTPTR heap_id, void *ptr)
       rtmem_chunk_hdr_t *hdr = ((rtmem_chunk_hdr_t *) ptr) - 1;
       assert ((hdr->size_and_flags & RTMEM_FLAG_IN_USE) != 0);
 
-      uint64_t self = rtmem_self_tid ();
+      rtmem_heap_t *cur_heap =
+	(heap_id > RTMEM_SYS_MALLOC_ID && !rtmem_is_qctx_heap_id (heap_id)) ? (rtmem_heap_t *) heap_id
+	: rtmem_current_thread_heap ();
+      uint64_t self = rtmem_tid_from_heap (cur_heap);
       if (__builtin_expect (__atomic_load_n (&shard->owner_tid, __ATOMIC_ACQUIRE) == self, 1))
 	{
 	  size_t csz = (size_t) (hdr->size_and_flags & RTMEM_SIZE_MASK);
@@ -2988,7 +3372,10 @@ rtmem_free (UINTPTR heap_id, void *ptr)
     {
       rtmem_qctx_shard_t *shard = meta->qctx_shard;
       rtmem_query_ctx_t *qctx = shard->qctx;
-      uint64_t self = rtmem_self_tid ();
+      rtmem_heap_t *cur_heap =
+	(heap_id > RTMEM_SYS_MALLOC_ID && !rtmem_is_qctx_heap_id (heap_id)) ? (rtmem_heap_t *) heap_id
+	: rtmem_current_thread_heap ();
+      uint64_t self = rtmem_tid_from_heap (cur_heap);
       if (__builtin_expect (__atomic_load_n (&shard->owner_tid, __ATOMIC_ACQUIRE) == self, 1))
 	{
 	  size_t map_bytes = meta->size;
@@ -3019,6 +3406,46 @@ rtmem_free (UINTPTR heap_id, void *ptr)
   heap->live_bytes -= map_bytes;
   rtmem_free_direct_extent (meta, &heap->direct_head, &heap->untunable_bytes, heap->account, (size_t) heap->stripe);
   return true;
+}
+
+bool
+rtmem_free (UINTPTR heap_id, void *ptr)
+{
+  if (__builtin_expect (ptr == NULL, 0))
+    {
+      return false;
+    }
+  if (__builtin_expect (heap_id != 0 && (heap_id & RTMEM_QCTX_TAG_BIT) == 0, 1))
+    {
+      rtmem_heap_t *heap = (rtmem_heap_t *) heap_id;
+      if (__builtin_expect ((uintptr_t) ((char *) ptr - (char *) heap->first_ext_lo) < heap->first_ext_span, 1))
+	{
+	  assert (heap->extents_head != NULL && heap->extents_head->heap_kind == RTMEM_KIND_THREAD_LOCAL
+		  && heap->extents_head->owner_heap == heap
+		  && (char *) heap->extents_head->base + sizeof (rtmem_chunk_hdr_t) == (char *) heap->first_ext_lo
+		  && heap->extents_head->owner_tid == rtmem_self_tid () && heap->owner_tid == rtmem_self_tid ());
+	  rtmem_chunk_hdr_t *hdr = ((rtmem_chunk_hdr_t *) ptr) - 1;
+	  size_t csz = (size_t) (hdr->size_and_flags & RTMEM_SIZE_MASK);
+	  bool ext_empty = rtmem_chunk_release (&heap->fl, hdr);
+	  assert (heap->live_chunks > 0 && heap->live_bytes >= csz);
+	  heap->live_chunks--;
+	  heap->live_bytes -= csz;
+	  if (__builtin_expect (ext_empty, 0))
+	    {
+	      if (__builtin_expect (!rtmem_under_pressure_fast ()
+				    && heap->seen_reclaim_epoch == rtmem_get_reclaim_epoch (), 1))
+		{
+		  rtmem_fl_reinsert_extent (&heap->fl, (char *) heap->first_ext_lo - sizeof (rtmem_chunk_hdr_t));
+		}
+	      else
+		{
+		  rtmem_free_tl_empty_pressure_slow (heap, heap->extents_head);
+		}
+	    }
+	  return true;
+	}
+    }
+  return rtmem_free_slow (heap_id, ptr);
 }
 
 void *
