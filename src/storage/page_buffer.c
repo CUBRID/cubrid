@@ -528,6 +528,9 @@ struct pgbuf_bcb
   int hit_age;			/* age of last hit (used to compute activities and quotas) */
 
   LOG_LSA oldest_unflush_lsa;	/* The oldest LSA record of the page that has not been written to disk */
+  LOG_LSA flushing_lsa;		/* the oldest_unflush_lsa that the flush in progress took out of the bcb. a failed
+				 * write gives it back, so a checkpoint must not start redo after it. meaningful
+				 * only while the bcb is flushing; read and written under the bcb mutex. */
   PGBUF_IOPAGE_BUFFER *iopage_buffer;	/* pointer to iopage buffer structure */
 };
 
@@ -1259,7 +1262,7 @@ STATIC_INLINE int pgbuf_bcb_flush_with_wal (THREAD_ENTRY * thread_p, PGBUF_BCB *
 #if !defined (NDEBUG)
 static void pgbuf_fi_hold_write (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr);
 #endif /* !NDEBUG */
-static void pgbuf_wake_flush_waiters (THREAD_ENTRY * thread_p, PGBUF_BCB * bcb);
+static void pgbuf_wake_flush_waiters (THREAD_ENTRY * thread_p, PGBUF_BCB * bcb, int flush_error);
 STATIC_INLINE bool pgbuf_is_exist_blocked_reader_writer (PGBUF_BCB * bufptr) __attribute__ ((ALWAYS_INLINE));
 static int pgbuf_flush_all_helper (THREAD_ENTRY * thread_p, VOLID volid, bool is_only_fixed, bool is_set_lsa_as_null);
 
@@ -1322,6 +1325,7 @@ STATIC_INLINE void pgbuf_add_watch_instance_internal (PGBUF_HOLDER * holder, PAG
 #endif
 static PGBUF_HOLDER *pgbuf_get_holder (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 static void pgbuf_remove_watcher (PGBUF_HOLDER * holder, PGBUF_WATCHER * watcher_object);
+static void pgbuf_chkpt_fold_flushing_lsa (PGBUF_BCB * bufptr, const LOG_LSA * flush_upto_lsa, LOG_LSA * smallest_lsa);
 static int pgbuf_flush_chkpt_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher,
 				       const LOG_LSA * prev_chkpt_redo_lsa, LOG_LSA * chkpt_smallest_lsa);
 static int pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, struct timeval *limit_time,
@@ -1461,6 +1465,7 @@ copy_bcb (PGBUF_BCB * dest_bcb, PGBUF_BCB * src_bcb)
   dest_bcb->count_fix_and_avoid_dealloc = src_bcb->count_fix_and_avoid_dealloc;
   dest_bcb->hit_age = src_bcb->hit_age;
   dest_bcb->oldest_unflush_lsa = src_bcb->oldest_unflush_lsa;
+  dest_bcb->flushing_lsa = src_bcb->flushing_lsa;
   dest_bcb->iopage_buffer = src_bcb->iopage_buffer;
 }
 
@@ -3498,6 +3503,8 @@ pgbuf_invalidate_all (THREAD_ENTRY * thread_p, VOLID volid)
   PGBUF_BCB *bufptr;
   VPID temp_vpid;
   int bufid;
+  int error_code = NO_ERROR;
+  bool retried;
 
   /*
    * While searching all the buffer pages or corresponding buffer pages,
@@ -3524,9 +3531,40 @@ pgbuf_invalidate_all (THREAD_ENTRY * thread_p, VOLID volid)
       if (pgbuf_bcb_is_dirty (bufptr))
 	{
 	  temp_vpid = bufptr->vpid;
+	  retried = false;
+	retry_flush:
 	  if (pgbuf_bcb_safe_flush_force_lock (thread_p, bufptr, true) != NO_ERROR)
 	    {
-	      return ER_FAILED;
+	      /* the bcb mutex was released. */
+	      ASSERT_ERROR ();
+	      if (er_errid () == ER_INTERRUPTED)
+		{
+		  return ER_FAILED;
+		}
+	      if (!retried && er_errid () == ER_IO_WRITE)
+		{
+		  /* the write did not reach the disk: the one of another thread we waited for, or ours. the page is dirty
+		   * again; write it once more ourselves. keep the error of an earlier page that was not written. */
+		  if (error_code == NO_ERROR)
+		    {
+		      er_clear ();
+		    }
+		  retried = true;
+		  PGBUF_BCB_LOCK (bufptr);
+		  if (VPID_EQ (&temp_vpid, &bufptr->vpid) && get_fcnt (&bufptr->atomic_latch) == 0
+		      && pgbuf_bcb_is_dirty (bufptr))
+		    {
+		      goto retry_flush;
+		    }
+		  /* written or taken meanwhile: the checks below decide, with the bcb mutex held */
+		}
+	      else
+		{
+		  /* the page was not written. its change is not on disk, so do not drop it (the volume may be live, e.g.
+		   * when its recovery information is reset). go on with the other pages and report the failure. */
+		  error_code = ER_FAILED;
+		  continue;
+		}
 	    }
 
 	  /* check if page invalidation should be performed on the page */
@@ -3553,7 +3591,7 @@ pgbuf_invalidate_all (THREAD_ENTRY * thread_p, VOLID volid)
       /* bufptr->mutex has been released in above function. */
     }
 
-  return NO_ERROR;
+  return error_code;
 }
 
 /*
@@ -3626,8 +3664,9 @@ retry:
        * set waiter_exists; the flag is only for latch waiters (see pgbuf_block_bcb). */
       if (pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false) != NO_ERROR)
 	{
-	  /* interrupted. not propagated: the destroy cannot be cancelled, so wait again. clear the error so that it does
-	   * not mislead the caller. */
+	  /* interrupted, or the write we waited for failed (the page is dirty again; it is dropped on the retry). not
+	   * propagated: the destroy cannot be cancelled, so try again. clear the error so that it does not mislead the
+	   * caller. */
 	  er_clear ();
 	}
       /* pgbuf_block_bcb () released bufptr->mutex. */
@@ -4123,7 +4162,20 @@ pgbuf_flush_with_wal (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
   if (pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, true) != NO_ERROR)
     {
       ASSERT_ERROR ();
-      return NULL;
+      if (er_errid () != ER_IO_WRITE)
+	{
+	  return NULL;
+	}
+
+      /* the write did not reach the disk: the one of another thread we waited for, or ours. the page is dirty again
+       * (and still fixed by us); write it once more before reporting the failure. */
+      er_clear ();
+      PGBUF_BCB_LOCK (bufptr);
+      if (pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, true) != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  return NULL;
+	}
     }
 
   return pgptr;
@@ -4204,8 +4256,9 @@ pgbuf_flush_all_helper (THREAD_ENTRY * thread_p, VOLID volid, bool is_unfixed_on
       /* flush */
       if (pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, true) != NO_ERROR)
 	{
-	  /* best efforts */
-	  assert (false);
+	  /* best efforts: the write failed, ours or the one of another thread we waited for. the page stays dirty; go on
+	   * with the other pages and report the failure. */
+	  ASSERT_ERROR ();
 	  ret = ER_FAILED;
 	}
       /* Above function released mutex regardless of its return value. */
@@ -4269,7 +4322,12 @@ pgbuf_flush_all_and_wait_ongoing_writes (THREAD_ENTRY * thread_p, VOLID volid)
 	{
 	  /* pgbuf_block_bcb () releases the mutex */
 	  error_code = pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false);
-	  if (error_code != NO_ERROR)
+	  if (error_code == ER_IO_WRITE)
+	    {
+	      /* the write we waited for failed: the page is dirty again, and we write it ourselves below */
+	      er_clear ();
+	    }
+	  else if (error_code != NO_ERROR)
 	    {
 	      return error_code;
 	    }
@@ -4747,15 +4805,51 @@ end:
 }
 
 /*
+ * pgbuf_chkpt_fold_flushing_lsa () - make the checkpoint start redo no later than the oldest change of a page that
+ *                                    another thread is flushing
+ *
+ * return                : void
+ * bufptr (in)           : bcb the checkpoint visits; the caller holds its mutex
+ * flush_upto_lsa (in)   : the LSA the checkpoint flushes up to
+ * smallest_lsa (in/out) : the smallest LSA to start redo from so far; lowered to flushing_lsa if that is smaller.
+ *                         NULL when the caller does not collect it
+ *
+ * note: the flush cleared the dirty flag and took oldest_unflush_lsa out of the bcb, so the checkpoint does not see
+ *       flushing_lsa as the page's oldest unflushed LSA (the page may be dirty again, but only for later changes).
+ *       the write may be in progress, or already done and waiting for the post-flush thread. if it fails, the page
+ *       gets back flushing_lsa as its oldest unflushed LSA, maybe after the checkpoint record is written. an LSA
+ *       after flush_upto_lsa needs nothing: redo of the checkpoint never starts after flush_upto_lsa.
+ */
+static void
+pgbuf_chkpt_fold_flushing_lsa (PGBUF_BCB * bufptr, const LOG_LSA * flush_upto_lsa, LOG_LSA * smallest_lsa)
+{
+  PGBUF_BCB_CHECK_OWN (bufptr);
+
+  if (smallest_lsa == NULL || !pgbuf_bcb_is_flushing (bufptr) || LSA_ISNULL (&bufptr->flushing_lsa)
+      || LSA_GT (&bufptr->flushing_lsa, flush_upto_lsa) || pgbuf_is_temporary_volume (bufptr->vpid.volid))
+    {
+      return;
+    }
+
+  if (LSA_ISNULL (smallest_lsa) || LSA_LT (&bufptr->flushing_lsa, smallest_lsa))
+    {
+      LSA_COPY (smallest_lsa, &bufptr->flushing_lsa);
+    }
+}
+
+/*
  * pgbuf_flush_checkpoint () - Flush any unfixed dirty page whose lsa is smaller than the last checkpoint lsa
  *   return:error code or NO_ERROR
  *   flush_upto_lsa(in):
  *   prev_chkpt_redo_lsa(in): Redo_LSA of previous checkpoint
- *   smallest_lsa(out): Smallest LSA of a dirty buffer in buffer pool
+ *   smallest_lsa(out): Smallest oldest unflushed LSA of the dirty pages this call tried to flush and failed (see
+ *                      pgbuf_flush_seq_list), and the smallest flushing_lsa (not after flush_upto_lsa) of the pages
+ *                      another thread was flushing when they were visited; NULL if there is none
  *   flushed_page_cnt(out): The number of flushed pages
  *
  * Note: The function flushes and dirty unfixed page whose LSA is smaller that the last_chkpt_lsa,
- *       it returns the smallest_lsa from the remaining dirty buffers which were not flushed.
+ *       it returns the smallest_lsa from the remaining dirty buffers which were not flushed and from the buffers
+ *       other threads were flushing (see pgbuf_chkpt_fold_flushing_lsa).
  *       This function is used by the log and recovery manager when a checkpoint is issued.
  */
 int
@@ -4824,6 +4918,8 @@ pgbuf_flush_checkpoint (THREAD_ENTRY * thread_p, const LOG_LSA * flush_upto_lsa,
 
       bufptr = PGBUF_FIND_BCB_PTR (bufid);
       PGBUF_BCB_LOCK (bufptr);
+
+      pgbuf_chkpt_fold_flushing_lsa (bufptr, flush_upto_lsa, smallest_lsa);
 
       /* flush condition check */
       if (!pgbuf_bcb_is_dirty (bufptr)
@@ -5112,6 +5208,12 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
       PGBUF_BCB_LOCK (bufptr);
       locked_bcb = true;
 
+      if (VPID_EQ (&bufptr->vpid, &f_list[seq_flusher->flush_idx].vpid))
+	{
+	  /* another thread may have started to flush the page after the checkpoint collected it */
+	  pgbuf_chkpt_fold_flushing_lsa (bufptr, &seq_flusher->flush_upto_lsa, chkpt_smallest_lsa);
+	}
+
       if (!VPID_EQ (&bufptr->vpid, &f_list[seq_flusher->flush_idx].vpid) || !pgbuf_bcb_is_dirty (bufptr)
 	  || (flush_if_already_flushed == false && !LSA_ISNULL (&bufptr->oldest_unflush_lsa)
 	      && LSA_GT (&bufptr->oldest_unflush_lsa, &seq_flusher->flush_upto_lsa)))
@@ -5141,10 +5243,8 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
 			  || LSA_GT (&bufptr->oldest_unflush_lsa, &seq_flusher->flush_upto_lsa));
 		  done_flush = true;
 		}
-	      else
-		{
-		  assert (false);
-		}
+	      /* else: the write failed, ours or the one of another thread we waited for (pgbuf_block_bcb returns its
+	       * error). the page keeps its oldest_unflush_lsa, and !done_flush below folds it into chkpt_smallest_lsa. */
 	    }
 	  else
 	    {
@@ -5153,8 +5253,21 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
 	}
       else
 	{
-	  assert (false);
+	  /* the write failed, as above. pgbuf_bcb_safe_flush_force_lock released the bcb mutex. */
 	  locked_bcb = false;
+	}
+
+      /* the flush above may have released the bcb mutex (while waiting for another thread's flush, or on error), even
+       * if it was retaken before returning. another thread may have started a new flush of the page meanwhile: hold
+       * the mutex and fold its flushing_lsa again. */
+      if (!locked_bcb)
+	{
+	  PGBUF_BCB_LOCK (bufptr);
+	  locked_bcb = true;
+	}
+      if (VPID_EQ (&bufptr->vpid, &f_list[seq_flusher->flush_idx].vpid))
+	{
+	  pgbuf_chkpt_fold_flushing_lsa (bufptr, &seq_flusher->flush_upto_lsa, chkpt_smallest_lsa);
 	}
 
       if (done_flush)
@@ -5163,16 +5276,19 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
 	}
       else
 	{
-	  assert (false);
-
+	  /* the page was not written: redo of this checkpoint must start no later than its oldest change. the checkpoint
+	   * goes on with the next pages; the page is flushed later (it is still dirty). */
 	  if (!locked_bcb)
 	    {
 	      PGBUF_BCB_LOCK (bufptr);
 	      locked_bcb = true;
 	    }
 
-	  /* get the smallest oldest_unflush_lsa */
-	  if (!LSA_ISNULL (&bufptr->oldest_unflush_lsa)
+	  /* get the smallest oldest_unflush_lsa. fold only a change this checkpoint must cover (up to flush_upto_lsa) of
+	   * the same page: after a failed wait the page may have been written by another thread and changed again, and a
+	   * later change must not move redo past the checkpoint start. */
+	  if (VPID_EQ (&bufptr->vpid, &f_list[seq_flusher->flush_idx].vpid) && !LSA_ISNULL (&bufptr->oldest_unflush_lsa)
+	      && LSA_LE (&bufptr->oldest_unflush_lsa, &seq_flusher->flush_upto_lsa)
 	      && (LSA_ISNULL (chkpt_smallest_lsa) || LSA_LT (&bufptr->oldest_unflush_lsa, chkpt_smallest_lsa)))
 	    {
 	      LSA_COPY (chkpt_smallest_lsa, &bufptr->oldest_unflush_lsa);
@@ -6350,6 +6466,7 @@ pgbuf_initialize_bcb_table (void)
       bufptr->count_fix_and_avoid_dealloc = 0;
       bufptr->hit_age = 0;
       LSA_SET_NULL (&bufptr->oldest_unflush_lsa);
+      LSA_SET_NULL (&bufptr->flushing_lsa);
 
       bufptr->tick_lru3 = 0;
       bufptr->tick_lru_list = 0;
@@ -7835,7 +7952,8 @@ pgbuf_should_move_private_to_shared (THREAD_ENTRY * thread_p, PGBUF_BCB * bcb, i
 
 /*
  * pgbuf_block_bcb () - Adds it on the BCB waiting queue and block thread
- *   return: NO_ERROR, or ER_code
+ *   return: NO_ERROR, or ER_code. a PGBUF_LATCH_FLUSH wait returns ER_IO_WRITE if the flush it waited for failed (the
+ *           page is dirty again, see pgbuf_wake_flush_waiters), and ER_FAILED if it was interrupted
  *   bufptr(in):
  *   request_mode(in):
  *   request_fcnt(in):
@@ -7897,6 +8015,12 @@ pgbuf_block_bcb (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LATCH_MODE r
 
   if (request_mode == PGBUF_LATCH_FLUSH)
     {
+      /* the page we wait for; the bcb may hold another page after the wakeup */
+      VPID flush_vpid = bufptr->vpid;
+
+      /* the thread that ends the flush sets flush_wait_error under the bcb mutex, which we hold until we sleep */
+      cur_thrd_entry->flush_wait_error = NO_ERROR;
+
       /* is it safe to use infinite wait instead of timed sleep? */
       thread_lock_entry (cur_thrd_entry);
       PGBUF_BCB_UNLOCK (bufptr);
@@ -7934,6 +8058,16 @@ pgbuf_block_bcb (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LATCH_MODE r
 	      thrd_entry = thrd_entry->next_wait_thrd;
 	    }
 	  PGBUF_BCB_UNLOCK (bufptr);
+	}
+
+      if (cur_thrd_entry->flush_wait_error != NO_ERROR)
+	{
+	  /* the flush we waited for failed. pgbuf_bcb_flush_with_wal gave the page back its dirty flag and
+	   * oldest_unflush_lsa, so the page is not on disk: the caller must not count it as written (a checkpoint
+	   * would start redo after a change that is not on disk). */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 2, flush_vpid.pageid,
+		  fileio_get_volume_label (flush_vpid.volid, PEEK));
+	  return ER_IO_WRITE;
 	}
     }
   else
@@ -11903,6 +12037,9 @@ copy_unflushed_lsa:
       LSA_COPY (&oldest_unflush_lsa, &bufptr->oldest_unflush_lsa);
     }
   LSA_SET_NULL (&bufptr->oldest_unflush_lsa);
+  /* oldest_unflush_lsa is taken out of the bcb. keep it in flushing_lsa until this flush ends: if the write fails it
+   * is given back, so a checkpoint must start redo no later than it. */
+  LSA_COPY (&bufptr->flushing_lsa, &oldest_unflush_lsa);
 
   PGBUF_BCB_UNLOCK (bufptr);
   *is_bcb_locked = false;
@@ -12004,7 +12141,7 @@ copy_unflushed_lsa:
 #if defined (SERVER_MODE)
       if (bufptr->next_wait_thrd != NULL)
 	{
-	  pgbuf_wake_flush_waiters (thread_p, bufptr);
+	  pgbuf_wake_flush_waiters (thread_p, bufptr, NO_ERROR);
 	}
 #endif
     }
@@ -12032,7 +12169,8 @@ error_locked:
 #if defined (SERVER_MODE)
   if (bufptr->next_wait_thrd != NULL)
     {
-      pgbuf_wake_flush_waiters (thread_p, bufptr);
+      /* the waiters must not count the page as written */
+      pgbuf_wake_flush_waiters (thread_p, bufptr, error);
     }
 #endif
 
@@ -12116,12 +12254,14 @@ pgbuf_fi_hold_write (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr)
 /*
  * pgbuf_wake_flush_waiters () - wake up all threads waiting for flush
  *
- * return        : void
- * thread_p (in) : thread entry
- * bcb (in)      : flushed bcb
+ * return           : void
+ * thread_p (in)    : thread entry
+ * bcb (in)         : bcb whose flush ended
+ * flush_error (in) : NO_ERROR if the page was written, or the error of the write. each waiter gets it in
+ *                    flush_wait_error, so that pgbuf_block_bcb returns the failure of the flush it waited for.
  */
 static void
-pgbuf_wake_flush_waiters (THREAD_ENTRY * thread_p, PGBUF_BCB * bcb)
+pgbuf_wake_flush_waiters (THREAD_ENTRY * thread_p, PGBUF_BCB * bcb, int flush_error)
 {
 #if defined (SERVER_MODE)
   THREAD_ENTRY *prev_waiter = NULL;
@@ -12150,6 +12290,8 @@ pgbuf_wake_flush_waiters (THREAD_ENTRY * thread_p, PGBUF_BCB * bcb)
 	    }
 
 	  crt_waiter->next_wait_thrd = NULL;
+	  /* set before the wakeup: the waiter reads it after it resumes */
+	  crt_waiter->flush_wait_error = flush_error;
 	  pgbuf_wakeup_uncond (crt_waiter);
 	}
       else
@@ -16978,7 +17120,7 @@ pgbuf_assign_flushed_pages (THREAD_ENTRY * thread_p)
       /* wakeup thread waiting for flush */
       if (bcb_flushed->next_wait_thrd != NULL)
 	{
-	  pgbuf_wake_flush_waiters (thread_p, bcb_flushed);
+	  pgbuf_wake_flush_waiters (thread_p, bcb_flushed, NO_ERROR);
 	}
 
       PGBUF_BCB_UNLOCK (bcb_flushed);
