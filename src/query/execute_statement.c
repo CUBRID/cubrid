@@ -17898,7 +17898,7 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
 
       err =
 	execute_query (&info[q].xasl_id, &query_id, info[q].host_var_count, host_variables,
-		       &list_id, RESULT_CACHE_REQUIRED | RESULT_CACHE_SUBQUERY, NULL, NULL);
+		       &list_id, RESULT_CACHE_REQUIRED, NULL, NULL);
 
       if (host_variables)
 	{
@@ -17917,6 +17917,8 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
       if (query_id != NULL_QUERY_ID && !tran_was_latest_query_ended ())
 	{
 	  qmgr_end_query (query_id);
+	  /* its statement reads the cache entry later */
+	  qmgr_hold_closed_queries (true);
 	}
 
       if (err != NO_ERROR)
@@ -17949,7 +17951,7 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   QFILE_LIST_ID *list_id;
   DB_VALUE *host_variables = NULL;
   CACHE_TIME clt_cache_time;
-  int err, i, flag = RESULT_CACHE_REQUIRED | RESULT_CACHE_SUBQUERY;
+  int err, i, flag = RESULT_CACHE_REQUIRED;
 
   CACHE_TIME_RESET (&clt_cache_time);
 
@@ -17993,6 +17995,8 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   if (query_id != NULL_QUERY_ID && !tran_was_latest_query_ended ())
     {
       qmgr_end_query (query_id);
+      /* its statement reads the cache entry later */
+      qmgr_hold_closed_queries (true);
     }
 
   if (err == ER_QPROC_RESULT_CACHE_INVALID)

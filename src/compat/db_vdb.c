@@ -102,6 +102,7 @@ static int db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE 
 				      const PARSER_CONTEXT * bind_domains_from, DB_SESSION ** typed_p);
 static int db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * values);
 static int db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
+static int db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
 static void db_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement);
 static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
 static int is_vclass_object (MOBJ class_);
@@ -1997,8 +1998,11 @@ db_compile_statement_local_internal (DB_SESSION * session)
       if (subquery_info)
 	{
 	  int q;
+	  bool held = qmgr_closed_queries_held ();
 
 	  err = do_execute_prepared_subquery (parser, statement, num_query, subquery_info);
+	  /* the EXECUTE that reads them takes them along */
+	  qmgr_hold_closed_queries (held);
 
 	  /* clear subquery's prepare info. */
 	  for (q = 0; q < num_query; q++)
@@ -3585,7 +3589,7 @@ db_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
- * db_execute_and_keep_statement_local() - This function executes the SQL
+ * db_execute_and_keep_statement_local_internal() - This function executes the SQL
  *    statement identified by the stmt argument and returns the result.
  *    The statement ID must have already been returned by a successful call
  *    to the db_open_file() function or the db_open_buffer() function that
@@ -3600,7 +3604,7 @@ db_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement)
  * result(out): query results descriptor
  */
 static int
-db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result)
+db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result)
 {
   PARSER_CONTEXT *parser;
   PT_NODE *statement;
@@ -4290,6 +4294,21 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
       parser_free_tree (parser, statement);
     }
 
+  return err;
+}
+
+/*
+ * db_execute_and_keep_statement_local () - db_execute_and_keep_statement_local_internal (), after which the closed
+ *					    queries that the cached subqueries of the statement held go with the next
+ *					    request (qmgr_hold_closed_queries ())
+ */
+static int
+db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result)
+{
+  bool held = qmgr_closed_queries_held ();
+  int err = db_execute_and_keep_statement_local_internal (session, stmt_ndx, result);
+
+  qmgr_hold_closed_queries (held);
   return err;
 }
 
