@@ -3638,8 +3638,11 @@ ws_abort_mops (bool only_unpinned)
  *    return: void
  *
  * Note:
- *    All mops that are not class mops of views and proxies are decached when
- *    ther are not pinned.
+ *    The mops that are locked exclusively, dirty or in the commit list are
+ *    decached when they are not pinned, except the tables that are neither
+ *    locked exclusively nor dirty. A statement may still use such a table.
+ *    If the transaction has changed a class, such a table only loses its
+ *    lock, so that the next access checks it on the server.
  *
  *    Technically this should also free the mop strucure but it may be
  *    referenced in the application program space so we must rely on
@@ -3650,19 +3653,40 @@ ws_decache_allxlockmops_but_norealclasses (void)
 {
   MOP mop = NULL, save_hash_link = NULL;
   unsigned int slot;
+  const bool has_schema_changed = tran_has_schema_changed ();
+
+  au_reset_authorization_caches ();
 
   for (slot = 0; slot < ws_Mop_table_size; slot++)
     {
       for (mop = ws_Mop_table[slot].head; mop != NULL; mop = save_hash_link)
 	{
 	  save_hash_link = mop->hash_link;
-	  if (mop->pinned == 0 && (IS_WRITE_EXCLUSIVE_LOCK (ws_get_lock (mop)) || WS_ISDIRTY (mop))
-	      && (mop->class_mop != sm_Root_class_mop || mop->object == NULL
-		  || ((SM_CLASS *) mop->object)->class_type == SM_CLASS_CT))
+	  if (mop->pinned != 0)
 	    {
-	      ws_decache (mop);
-	      ws_clear_hints (mop, false);
+	      continue;
 	    }
+
+	  if (!IS_WRITE_EXCLUSIVE_LOCK (ws_get_lock (mop)) && !WS_ISDIRTY (mop))
+	    {
+	      /* An earlier partial rollback of the transaction may have cleared the lock of an object changed before it. */
+	      if (mop->commit_link == NULL || mop->object == NULL || mop == sm_Root_class_mop)
+		{
+		  continue;
+		}
+
+	      if (mop->class_mop == sm_Root_class_mop && ((SM_CLASS *) mop->object)->class_type == SM_CLASS_CT)
+		{
+		  if (has_schema_changed)
+		    {
+		      ws_set_lock (mop, NULL_LOCK);
+		    }
+		  continue;
+		}
+	    }
+
+	  ws_decache (mop);
+	  ws_clear_hints (mop, false);
 	}
     }
 }
