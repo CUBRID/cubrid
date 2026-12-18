@@ -21487,7 +21487,7 @@ pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANT
       return ER_FAILED;
     }
 
-  if (!parser->flag.is_parsing_static_sql)
+  if (!parser->flag.is_parsing_static_sql && !parser->flag.is_verifying_static_sql_text)
     {
       result = parser_walk_tree (parser, *tree, pt_fold_constants_outside_query_pre, &spec_list,
 				 pt_fold_constants_outside_query_post, sc_info_ptr);
@@ -21570,8 +21570,9 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
       return ER_FAILED;
     }
 
-  /* Parsing static sql is only for semantic check. Any kind of execution should be avoided */
-  if (!parser->flag.is_parsing_static_sql)
+  /* Parsing static sql is only for semantic check. Any kind of execution should be avoided. Its edited text is
+   * compiled again only to make sure that it can be parsed and resolved again (see make_static_sql_text ()) */
+  if (!parser->flag.is_parsing_static_sql && !parser->flag.is_verifying_static_sql_text)
     {
       PT_NODE *spec_list = NULL;
       /* do constant folding */

@@ -13914,29 +13914,11 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
    * (see pt_find_static_sql_host_var ()).
    * without them the text could still be printed from the tree, but the copies would get their own index and lose
    * their bind positions, so it is an error as for the host variables */
-  {
-    PT_STATIC_SQL_HOST_VAR *larger_static_sql_host_vars =
-      (PT_STATIC_SQL_HOST_VAR *) realloc (parser->static_sql_host_vars,
-					  count_to_realloc * sizeof (PT_STATIC_SQL_HOST_VAR));
-
-    if (larger_static_sql_host_vars == NULL)
-      {
-	PT_ERRORm (parser, name_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-	return -1;
-      }
-    if (parser->static_sql_host_vars == NULL)
-      {
-	/* host variables written in the text ("?") come before */
-	for (int i = 0; i < parser->host_var_count; i++)
-	  {
-	    larger_static_sql_host_vars[i].end = -1;
-	    larger_static_sql_host_vars[i].label = NULL;
-	  }
-      }
-    parser->static_sql_host_vars = larger_static_sql_host_vars;
-    parser->static_sql_host_vars[parser->host_var_count].end = name_node->buffer_pos;
-    parser->static_sql_host_vars[parser->host_var_count].label = label;
-  }
+  if (pt_record_static_sql_host_var (parser, parser->host_var_count, name_node->buffer_pos, label) != NO_ERROR)
+    {
+      PT_ERRORm (parser, name_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return -1;
+    }
 
   db_make_null (&parser->host_variables[parser->host_var_count]);
   parser->host_var_expected_domains[parser->host_var_count] = pt_type_enum_to_db_domain (PT_TYPE_NONE);
@@ -13944,6 +13926,48 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
   index = parser->host_var_count++;
 
   return index;
+}
+
+/*
+ * pt_record_static_sql_host_var () - keep the end and the label in the text of the PL/CSQL variable that a host
+ *				       variable of a static SQL replaces
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
+ *   parser(in):
+ *   index(in): index of the host variable
+ *   end(in): end of the name or the path expression in the original text, -1 if unknown
+ *   label(in): the name or the path expression, NULL if unknown
+ *
+ * Note: called by pt_add_static_sql_host_var () for a name replaced during name resolution, by the grammar for an
+ *	 identifier of the LIMIT clause, which is replaced there, and with -1 and NULL at the end of parsing for the
+ *	 host variables written in the text ("?"), so that the entries cover host_var_count
+ */
+int
+pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, const char *label)
+{
+  if (index >= parser->static_sql_host_var_count)
+    {
+      size_t size = (index + 1) * sizeof (PT_STATIC_SQL_HOST_VAR);
+      PT_STATIC_SQL_HOST_VAR *larger = (PT_STATIC_SQL_HOST_VAR *) realloc (parser->static_sql_host_vars, size);
+      if (larger == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      for (int i = parser->static_sql_host_var_count; i <= index; i++)
+	{
+	  larger[i].end = -1;
+	  larger[i].label = NULL;
+	}
+      parser->static_sql_host_vars = larger;
+      parser->static_sql_host_var_count = index + 1;
+    }
+
+  if (end >= 0 || label != NULL)
+    {
+      parser->static_sql_host_vars[index].end = end;
+      parser->static_sql_host_vars[index].label = label;
+    }
+
+  return NO_ERROR;
 }
 
 static PT_NODE *

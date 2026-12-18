@@ -14908,6 +14908,13 @@ opt_orderby_clause
 						|| (pt_str_compare_print (n_expr_str, c_str) == 0
 						    && (is_col = true)))
 					      {
+						if (is_col && !is_alias && this_parser->flag.is_parsing_static_sql)
+						  {
+						    /* a PL/CSQL variable in the expression is not known yet, and it must be replaced in the text of
+						     * the static SQL (see pt_collect_static_sql_edits ()): the expression is matched with the select
+						     * list after name resolution (see pt_check_order_by ()) */
+						    continue;
+						  }
 						if (found_star)
 						  {
 						    temp = parser_copy_tree (this_parser, col);
@@ -15027,6 +15034,15 @@ limit_factor
                                 node->type_enum = PT_TYPE_NONE;
 
                                 PARSER_SAVE_ERR_CONTEXT (node, @$.buffer_pos)
+
+                                /* the text edits replace it with "?:N" (see pt_collect_static_sql_edits ()) */
+                                if (pt_record_static_sql_host_var (this_parser, node->info.host_var.index,
+                                                                   $1->buffer_pos, node->info.host_var.label)
+                                    != NO_ERROR)
+                                  {
+                                    PT_ERRORm (this_parser, node, MSGCAT_SET_PARSER_SEMANTIC,
+                                               MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+                                  }
                               }
 
                             parser_free_node(this_parser, $1);
@@ -24574,6 +24590,11 @@ parser_main (PARSER_CONTEXT * parser)
       /* record parser_input_host_index into parser->host_var_count for later use;
 	 e.g. parser_set_host_variables(), auto-parameterized query */
       parser->host_var_count = parser_input_host_index;
+      if (parser->static_sql_host_vars != NULL && parser->host_var_count > 0
+          && pt_record_static_sql_host_var (parser, parser->host_var_count - 1, -1, NULL) != NO_ERROR)
+        {
+          PT_ERRORm (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+        }
       if (parser->host_var_count > 0)
 	{
 	  /* allocate place holder for host variables */
