@@ -2055,7 +2055,9 @@ partition_lookup_build (PRUNING_CONTEXT * pinfo, const OR_PARTITION * partitions
 
   if (!built)
     {
-      /* no error: pruning compares the value with the partitions one by one */
+      /* no error: pruning compares the value with the partitions one by one; clear what a comparison that failed
+       * (DB_UNK) may have left, as partition_prune_range () and partition_prune_list () do */
+      er_clear ();
       partition_lookup_free (lookup);
       return NULL;
     }
@@ -4106,9 +4108,10 @@ reload_from_cache:
   if (!is_modified)
     {
       /* Cache the loaded info, then read it back from the cache as later contexts do, so that pinfo holds the cache
-       * entry - its range lookup (CBRD-28861) included - rather than a copy of its own. Several threads may cache it
-       * at once: the cache keeps the first entry. Read it back once: if it has already left the cache, keep the
-       * loaded info. */
+       * entry - its lookup (CBRD-28861) included - rather than a copy of its own. The first statement that loads the
+       * class thus shares the entry's partitions and lookup too (is_from_cache), under the same lifetime as the
+       * contexts that read the cache later. Several threads may cache it at once: the cache keeps the first entry.
+       * Read it back once: if it has already left the cache, keep the loaded info. */
       partition_cache_pruning_context (pinfo, &in_cache);
 
       if (in_cache && !reloaded)
