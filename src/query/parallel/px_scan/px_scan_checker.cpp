@@ -24,6 +24,7 @@
 #include "px_sp_eligibility.hpp"
 
 #include "dbtype_def.h"
+#include "dbtype.h"
 #include "error_manager.h"
 #include "regu_var.hpp"
 #include "storage_common.h"
@@ -52,6 +53,10 @@ namespace parallel_scan
    * scan serial as the same access in the block itself does */
   const possible_flags SESSION_STATE_ACCESS = 0x1 << 4;
   const possible_flags SUBQUERY_BLOCKERS = CANNOT_RUN_IN_WORKER | SESSION_STATE_ACCESS;
+  /* the checked part holds a RAND, DRAND, RANDOM or DRANDOM whose seed is fixed in the statement
+   * (is_fixed_seed_rand ()): it comes with CANNOT_PARALLEL_SCAN, and it keeps that flag where the thread
+   * that runs the scan evaluates it, e.g. in the key filter of an NL inner, at every outer row (CBRD-28149) */
+  const possible_flags FIXED_SEED_RAND = 0x1 << 5;
 
   static bool
   is_buildvalue_opt_supported_function (FUNC_CODE function)
@@ -378,6 +383,30 @@ namespace parallel_scan
     return result;
   }
 
+  /* a seeded RAND, DRAND, RANDOM or DRANDOM call whose seed is fixed in the statement: the call keeps one generator
+   * in its node and the rows take its sequence (fetch_op_rand ()), and each worker's copy of the node would start
+   * the sequence again (CBRD-28149) */
+  static bool
+  is_fixed_seed_rand (const ARITH_TYPE *arg)
+  {
+    if (arg->opcode != T_RAND && arg->opcode != T_RANDOM && arg->opcode != T_DRAND && arg->opcode != T_DRANDOM)
+      {
+	return false;
+      }
+
+    /* the third operand, a TYPE_DBVAL (pt_make_regu_constant ()), is 1 when the call reseeds on every evaluation
+     * and 0 when it keeps one generator; an unseeded call has none (pt_make_regu_rand ()) */
+    const REGU_VARIABLE *reseeds = arg->thirdptr;
+    if (reseeds == nullptr)
+      {
+	return false;
+      }
+
+    /* anything but a known nonzero value keeps the generator, as fetch_rand_reseeds () reads it */
+    const DB_VALUE *value = &reseeds->value.dbval;
+    return reseeds->type != TYPE_DBVAL || DB_IS_NULL (value) || db_get_int (value) == 0;
+  }
+
   template <bool is_outptr_list>
   possible_flags check (ARITH_TYPE *arg)
   {
@@ -395,6 +424,11 @@ namespace parallel_scan
 	|| regu_opcode_may_wait (arg->opcode))
       {
 	set_flag (result, CANNOT_PARALLEL_SCAN);
+      }
+    if (is_fixed_seed_rand (arg))
+      {
+	set_flag (result, CANNOT_PARALLEL_SCAN);
+	set_flag (result, FIXED_SEED_RAND);
       }
     if (arg->opcode == T_TRACE_STATS || arg->opcode == T_EVALUATE_VARIABLE || arg->opcode == T_DEFINE_VARIABLE)
       {
@@ -632,7 +666,8 @@ namespace parallel_scan
       }
 
     /* the key filter and key ranges are evaluated by the thread that runs this scan too, for an NL
-     * inner at every outer row. Only an SP, a method or a session state access there counts. */
+     * inner at every outer row. Only an SP, a method, a session state access or a fixed-seed RAND
+     * there counts. */
     possible_flags temp = check<false> (arg->where_key) | check<false> (arg->where_range);
     if (arg->type == TARGET_CLASS && arg->indexptr != NULL)
       {
@@ -662,6 +697,11 @@ namespace parallel_scan
     if (is_flag_set (temp, CANNOT_RUN_IN_WORKER))
       {
 	set_flag (result, CANNOT_RUN_IN_WORKER);
+	set_flag (result, CANNOT_PARALLEL_SCAN);
+      }
+    if (is_flag_set (temp, FIXED_SEED_RAND))
+      {
+	set_flag (result, FIXED_SEED_RAND);
 	set_flag (result, CANNOT_PARALLEL_SCAN);
       }
     result |= temp & SESSION_STATE_ACCESS;
@@ -724,7 +764,8 @@ namespace parallel_scan
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
 	  }
-	result |= temp & SUBQUERY_BLOCKERS;
+	/* a correlated subquery runs again at every row of this block */
+	result |= temp & (SUBQUERY_BLOCKERS | FIXED_SEED_RAND);
       }
 
     if (sibling->connect_by_ptr)
@@ -765,7 +806,7 @@ namespace parallel_scan
 
     /* the thread that runs this block evaluates the rest of it as well: its select list, aggregates,
      * GROUP BY / analytic lists, later join tables, merged method scans, hierarchical query and nested
-     * blocks. Of these only an SP, a method or a session state access counts. */
+     * blocks. Of these only an SP, a method, a session state access or a fixed-seed RAND counts. */
     temp = sibling_check<false> (sibling->scan_ptr, leader_builds);
     for (ACCESS_SPEC_TYPE *specp = sibling->merge_spec; specp; specp = specp->next)
       {
@@ -847,7 +888,13 @@ namespace parallel_scan
       default:
 	break;
       }
-    result |= temp & SUBQUERY_BLOCKERS;
+    /* FIXED_SEED_RAND is kept as a bit only: a join stage of the scan or a correlated subquery turns it into
+     * CANNOT_PARALLEL_SCAN (check ()), while a call in the select list of a subquery that runs once for the block
+     * leaves the scan parallel. A call in the WHERE clause of such a subquery still keeps the scan serial, though
+     * the subquery runs once: sibling_check (ACCESS_SPEC_TYPE *) passes on the CANNOT_PARALLEL_SCAN of the
+     * subquery's own scan, as it does for an NL inner, which it cannot tell apart (a lost parallel scan, not a
+     * wrong result) */
+    result |= temp & (SUBQUERY_BLOCKERS | FIXED_SEED_RAND);
     if (is_flag_set (result, SESSION_STATE_ACCESS))
       {
 	set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -1108,9 +1155,14 @@ namespace parallel_scan
 
     for (XASL_NODE *xaslp : dptrs)
       {
+	/* a correlated subquery runs again at every outer row, in each worker's copy of the plan */
+	temp = sibling_check<false> (xaslp);
+	if (is_flag_set (temp, FIXED_SEED_RAND))
+	  {
+	    set_flag (result, CANNOT_PARALLEL_SCAN);
+	  }
 	if (XASL_IS_FLAGED (xaslp, XASL_LINK_TO_REGU_VARIABLE))
 	  {
-	    temp = sibling_check<false> (xaslp);
 	    if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	      {
 		set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -1127,6 +1179,12 @@ namespace parallel_scan
 	for (XASL_NODE *xaslp = arg->scan_ptr; xaslp; xaslp = xaslp->scan_ptr)
 	  {
 	    result |= sibling_check<is_outptr_list> (xaslp, true);
+	  }
+	/* a join stage evaluates its predicates, key filters and lists at every outer row, in each worker's
+	 * copy of the plan */
+	if (is_flag_set (result, FIXED_SEED_RAND))
+	  {
+	    set_flag (result, CANNOT_PARALLEL_SCAN);
 	  }
       }
 
