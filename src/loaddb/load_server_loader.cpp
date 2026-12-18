@@ -895,6 +895,7 @@ namespace cubload
     , m_pcontext_loaded (false)
     , m_is_partitioned_class (false)
     , m_routes_internal_lobs (false)
+    , m_has_internal_lobs (false)
     , m_first_partition_pos (-1)
     , m_buckets ()
     , m_bucket_slots (0)
@@ -959,18 +960,19 @@ namespace cubload
 
     start_scancache (class_oid);
     start_attrinfo (class_oid);
+    for (int i = 0; m_attrinfo_started && i < m_attrinfo.num_values; i++)
+      {
+	DB_TYPE type = m_attrinfo.values[i].last_attrepr->type;
+	if (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
+	  {
+	    m_has_internal_lobs = true;
+	    break;
+	  }
+      }
     if (m_is_partitioned_class)
       {
 	start_buckets ();
-	for (int i = 0; m_attrinfo_started && i < m_attrinfo.num_values; i++)
-	  {
-	    DB_TYPE type = m_attrinfo.values[i].last_attrepr->type;
-	    if (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
-	      {
-		m_routes_internal_lobs = true;
-		break;
-	      }
-	  }
+	m_routes_internal_lobs = m_has_internal_lobs;
       }
 
     // lock class when batch starts, check that the transaction has BU lock
@@ -996,6 +998,7 @@ namespace cubload
       }
     m_is_partitioned_class = false;
     m_routes_internal_lobs = false;
+    m_has_internal_lobs = false;
     m_first_partition_pos = -1;
 
     m_clsid = NULL_CLASS_ID;
@@ -1286,9 +1289,10 @@ namespace cubload
 	      {
 		m_bucket_slots += queue.capacity () - capacity_before;
 	      }
-	    /* Under HA the row's Internal LOB chains were published when it was prepared, and the next row's
-	     * preparation resets that state: insert the row now so its chunks replicate with it. */
-	    if (!HA_DISABLED () && !m_thread_ref->oos_oids.empty ())
+	    /* Under HA a row's Internal LOB chains are published when the row is prepared, and the next row to be
+	     * finalized takes them for its own, a row collected before it if one is still waiting. So each row of a
+	     * class with Internal LOB attributes is inserted alone, right after it is prepared. */
+	    if (!HA_DISABLED () && m_has_internal_lobs)
 	      {
 		flush_records ();
 	      }
@@ -1451,8 +1455,11 @@ namespace cubload
     // row at a time whenever an error is filtered.
     insert_errors_filtered = !m_session.get_args ().m_ignored_errors.empty ();
 
-    /* The locator_multi_insert_force() sometimes creates the data page-based log record instead of the record-based log record. In HA, it means that the replication log cannot have an accurate LSA for each insert by loaddb. */
-    if (insert_errors_filtered || !HA_DISABLED ())
+    /* locator_multi_insert_force () settles its own logging shape - a page image
+     * where replication is not watching, a record per row where it is - so HA no
+     * longer forces the row-at-a-time path. Filtering per-row errors still does:
+     * a batch cannot report which row failed. */
+    if (insert_errors_filtered)
       {
 	// Insert one row per system operation, so that a row failed with a filtered error is rolled back alone.
 	// With MULTI_ROW_INSERT, the unique stats of a rolled back row would stay in the scan cache and be applied when
