@@ -203,7 +203,8 @@ locator_set_sig_interrupt (int set)
 {
 #if defined (SERVER_MODE)
   /* In a folded session, cancel sets tdes->interrupt directly through the control channel
-   * without touching lc_Is_siginterrupt, so a clear (set == 0) must still reach the server. */
+   * without touching lc_Is_siginterrupt, so a clear (set == 0) must still reach the server, which clears only the
+   * interrupt that cancel set (log_set_interrupt). */
   log_set_interrupt (set);
 #else /* SERVER_MODE */
   if (set != 0 || lc_Is_siginterrupt != 0)

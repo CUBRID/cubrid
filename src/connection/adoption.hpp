@@ -492,7 +492,7 @@ namespace cubconn
 
     /* Request execution bracket for safe CANCEL gating: handle_cancel interrupts only while
      * executing is true or the last request left an upload open, and registry_request_end clears
-     * executing and, unless an upload stays open, any pending transaction interrupt atomically under
+     * executing and, unless an upload stays open, the interrupt the session's cancel set atomically under
      * the binding mutex before sending the reply. */
     void registry_request_begin (void);
     void registry_request_end (int tran_index, bool upload_open);

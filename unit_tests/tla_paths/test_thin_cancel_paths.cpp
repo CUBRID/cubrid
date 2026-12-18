@@ -34,7 +34,9 @@
  *   the tool: SendReq writes the request whose kind the path's SrvStart gives (plain: a csql request; init, data,
  *      end, abort: the upload's STREAM_INIT, STREAM_SEND_DATA, STREAM_END, STREAM_ABORT; other: GET_DB_VERSION),
  *      CancelSend, SpoofCancel and DriverCancel connect a cancel and write it (a wrong session id for the spoof),
- *      RecvPartial and RecvFinal read the frames, CancelEof closes the cancel's connection.
+ *      RecvPartial and RecvFinal read the frames, CancelEof closes the cancel's connection;
+ *   Kill is another transaction's KILL QUERY: the interrupt xlogtb_kill_or_interrupt_tran sets on the session's
+ *      transaction, set by the test at any moment.
  * After every step the code's state is compared with the model's: whether a request runs (srvState), whether the
  * upload stays open (upOpen), the transaction's interrupt (tranInt), and at SrvHandleCancel whether the cancel was
  * accepted.
@@ -728,6 +730,21 @@ namespace
 		close (m_cancel[cid]);
 		m_cancel.erase (cid);
 	      }
+	    return true;
+	  }
+	if (action == "Kill")
+	  {
+	    std::uint32_t token;
+	    unsigned int session_id;
+	    int tran;
+	    bool executing, upload;
+	    if (!cubconn::adoption::bridge_adoption_sole_session (&token, &session_id, &tran, &executing, &upload)
+		|| tran == NULL_TRAN_INDEX)
+	      {
+		why = " the session has no transaction to kill";
+		return false;
+	      }
+	    (void) logtb_set_tran_index_interrupt (NULL, tran, true);
 	    return true;
 	  }
 	if (action == "CancelEof")

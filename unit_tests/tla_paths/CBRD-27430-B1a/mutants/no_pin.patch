@@ -1,8 +1,8 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index 699be84db2..a060bf74e2 100644
+index a83b977d..17b2f05e 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -568,14 +568,10 @@ namespace cubconn
+@@ -597,14 +597,10 @@ namespace cubconn
  	    binding->closing = true;
  	  }
  	  UNIT_TEST_STEP ("adopt.cleanup.closing");
@@ -19,7 +19,7 @@ index 699be84db2..a060bf74e2 100644
      }
  
      bool
-@@ -2055,15 +2051,20 @@ namespace cubconn
+@@ -2184,15 +2180,20 @@ namespace cubconn
        cancel_reply_body reply = { 0 };
        if (binding != nullptr)
  	{
@@ -41,10 +41,10 @@ index 699be84db2..a060bf74e2 100644
 -	      /* an idle session accepts the cancel and has nothing to interrupt */
 -	      if (binding->tran_index != NULL_TRAN_INDEX && (binding->executing || binding->upload_open))
 -		{
--		  (void) logtb_set_tran_index_interrupt (NULL, binding->tran_index, true);
+-		  (void) logtb_set_tran_index_cancel (NULL, binding->tran_index);
 -		}
 -	      reply.cancelled = 1;
-+	      (void) logtb_set_tran_index_interrupt (NULL, copied, true);
++	      (void) logtb_set_tran_index_cancel (NULL, copied);
  	    }
  	}
        (void) send_message (ch, msg_op::CANCEL_REPLY, &reply, sizeof (reply));

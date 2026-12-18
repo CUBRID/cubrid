@@ -654,11 +654,12 @@ namespace cubconn
 	    {
 	      current_session->executing = false;
 	      current_session->upload_open = upload_open;
-	      /* an open upload is a statement still running: its next request takes the interrupt */
+	      /* an open upload is a statement still running: its next request takes the interrupt. Only the session's
+	       * own cancel is cleared: another transaction's KILL QUERY stays for the session's next request */
 	      if (!upload_open && tran_index != NULL_TRAN_INDEX)
 		{
 		  /* this thread ran the request: a NULL entry would scan every thread entry of the server */
-		  (void) logtb_set_tran_index_interrupt (thread_get_thread_entry_info (), tran_index, false);
+		  logtb_clear_tran_index_cancel (thread_get_thread_entry_info (), tran_index);
 		}
 	    }
 	}
@@ -2189,7 +2190,7 @@ namespace cubconn
 	      /* an idle session accepts the cancel and has nothing to interrupt */
 	      if (binding->tran_index != NULL_TRAN_INDEX && (binding->executing || binding->upload_open))
 		{
-		  (void) logtb_set_tran_index_interrupt (NULL, binding->tran_index, true);
+		  (void) logtb_set_tran_index_cancel (NULL, binding->tran_index);
 		}
 	      reply.cancelled = 1;
 	    }

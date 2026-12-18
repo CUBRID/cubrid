@@ -75,6 +75,7 @@
 #include "log_applier_sql_log.h"
 #include "replication.h"
 #if defined (SERVER_MODE)
+#include "xserver_interface.h"
 #include "client_session_context.hpp"
 #include "connection_support.hpp"
 #include "driver_session.hpp"
@@ -1108,8 +1109,9 @@ la_run_session_end (void)
     }
   css_ha_group_remove_tran_index (tm_Tran_index);
   la_Run->session_bytes[la_Run_session_slot].store (0, std::memory_order_relaxed);
-  /* what the session still writes must go through after a stop interrupted its transaction */
-  (void) db_set_interrupt (0);
+  /* what the session still writes must go through after a stop interrupted its transaction (the stop's interrupt is no
+   * cancel of the session: log_set_interrupt () would leave it) */
+  xlogtb_set_interrupt (thread_get_thread_entry_info (), 0);
   cubconn::adoption::internal_session_end (la_Run_session);
   la_Run_session = NULL;
   la_Run_session_slot = -1;
@@ -15413,7 +15415,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 
 #if defined (SERVER_MODE)
   /* the stop request interrupted the session's transaction: what the shutdown still writes must go through */
-  (void) db_set_interrupt (0);
+  xlogtb_set_interrupt (thread_get_thread_entry_info (), 0);
 #endif /* SERVER_MODE */
   la_shutdown ();
 

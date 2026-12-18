@@ -31,7 +31,7 @@
  *   The upload is of a kind the test registers: its chunk parks (stream.body), where NestedAbort has the same
  *   thread do what a nested statement's rollback does to the stream (session_end_stream_session ()), and fails as
  *   a deadlock victim when the model's body does.
- *   EnvCancel is the interrupt of the session's transaction (logtb_set_tran_index_interrupt ()), EnvReadOnly the
+ *   EnvCancel is the interrupt of the session's transaction (logtb_set_tran_index_cancel ()), EnvReadOnly the
  *   transaction's modifications disabled, both by the test's thread.
  *   A download's request has no site: it is served to its end at Dispatch and its other steps are marks.
  * After every step the code's state is compared with the model's: where the thread is (pc), the session's upload
@@ -621,8 +621,8 @@ namespace
 
 	if (action == "EnvCancel")
 	  {
-	    // the control channel's cancel: an interrupt of the session's transaction
-	    return logtb_set_tran_index_interrupt (NULL, ses.tran, true);
+	    // the control channel's cancel: an interrupt of the session's transaction, as handle_cancel () sets it
+	    return logtb_set_tran_index_cancel (NULL, ses.tran);
 	  }
 	if (action == "EnvReadOnly")
 	  {

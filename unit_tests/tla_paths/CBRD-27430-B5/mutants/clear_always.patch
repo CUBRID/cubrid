@@ -1,0 +1,13 @@
+diff --git a/src/transaction/log_tran_table.c b/src/transaction/log_tran_table.c
+index 671b932d..126fc967 100644
+--- a/src/transaction/log_tran_table.c
++++ b/src/transaction/log_tran_table.c
+@@ -3367,7 +3367,7 @@ logtb_clear_tran_index_cancel (THREAD_ENTRY * thread_p, int tran_index)
+       return;
+     }
+   tdes = LOG_FIND_TDES (tran_index);
+-  if (tdes != NULL && ATOMIC_TAS_32 (&tdes->cancel_interrupt, 0) != 0)
++  if (tdes != NULL && ATOMIC_TAS_32 (&tdes->cancel_interrupt, 0) >= 0)	/* mutant clear_always: any interrupt */
+     {
+       (void) logtb_set_tran_index_interrupt (thread_p, tran_index, false);
+     }

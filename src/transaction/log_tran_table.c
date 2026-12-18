@@ -1042,6 +1042,7 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
   tdes->isolation = isolation;
   tdes->isloose_end = false;
   tdes->interrupt = false;
+  tdes->cancel_interrupt = 0;
   tdes->topops.stack = NULL;
   tdes->topops.max = 0;
   tdes->topops.last = -1;
@@ -1786,6 +1787,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
     }
   tdes->m_multiupd_stats.clear ();
   heap_file_order_cache_free (&tdes->file_order_cache);
+  tdes->cancel_interrupt = 0;
   if (tdes->interrupt == (int) true)
     {
       tdes->interrupt = false;
@@ -1926,6 +1928,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->prepare_restored = false;
   tdes->heuristic_decision = 0;
   tdes->interrupt = false;
+  tdes->cancel_interrupt = 0;
   tdes->wait_msecs = TRAN_LOCK_INFINITE_WAIT;
   tdes->isolation = TRAN_SERIALIZABLE;
   LSA_SET_NULL (&tdes->head_lsa);
@@ -3322,6 +3325,52 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
     }
 
   return false;
+}
+
+/*
+ * logtb_set_tran_index_cancel - interrupt the transaction for the cancel of the session that runs it
+ *
+ * return: false if the transaction is not active (nothing interrupted)
+ * tran_index (in): the session's transaction
+ *
+ * Note: the interrupt carries the cancel's mark, which logtb_clear_tran_index_cancel () looks for. The mark comes
+ *       after the interrupt: a clear between the two leaves the interrupt for the next one, and never takes a mark
+ *       whose interrupt is not set yet.
+ */
+bool
+logtb_set_tran_index_cancel (THREAD_ENTRY * thread_p, int tran_index)
+{
+  if (!logtb_set_tran_index_interrupt (thread_p, tran_index, true))
+    {
+      return false;
+    }
+  (void) ATOMIC_TAS_32 (&LOG_FIND_TDES (tran_index)->cancel_interrupt, 1);
+  return true;
+}
+
+/*
+ * logtb_clear_tran_index_cancel - clear the transaction's interrupt when the cancel of its session set it
+ *
+ * tran_index (in): the session's transaction
+ *
+ * Note: an interrupt another transaction's KILL QUERY set has no mark and stays for the session's next request, as a
+ *       client process cleared only the interrupt its own cancel signal set. A KILL QUERY pending with the cancel is
+ *       cleared with it: the two share the transaction's one flag.
+ */
+void
+logtb_clear_tran_index_cancel (THREAD_ENTRY * thread_p, int tran_index)
+{
+  LOG_TDES *tdes;
+
+  if (tran_index == NULL_TRAN_INDEX || tran_index == LOG_SYSTEM_TRAN_INDEX || log_Gl.trantable.area == NULL)
+    {
+      return;
+    }
+  tdes = LOG_FIND_TDES (tran_index);
+  if (tdes != NULL && ATOMIC_TAS_32 (&tdes->cancel_interrupt, 0) != 0)
+    {
+      (void) logtb_set_tran_index_interrupt (thread_p, tran_index, false);
+    }
 }
 
 /*

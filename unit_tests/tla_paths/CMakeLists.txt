@@ -868,7 +868,7 @@ set_tests_properties(tla_thincancel_cleanup_db PROPERTIES FIXTURES_CLEANUP THIN_
   TIMEOUT 60 LABELS "tla;CBRD-27430-B5")
 
 # ThinCancel from the tool's side: csql_wire.c built as in the csql executable, the test as the server. Only the thin
-# csql's paths; the server's mutants and the recorded rejects are test_thin_cancel_paths' items.
+# csql's paths; the server's mutants, the recorded rejects and a KILL QUERY's paths are test_thin_cancel_paths' items.
 set(TLA_PATHS_THIN_CSQL_SOURCES
   ${CMAKE_SOURCE_DIR}/src/executables/csql.c
   ${CMAKE_SOURCE_DIR}/src/executables/csql_session.c
@@ -881,7 +881,7 @@ target_compile_definitions(test_thin_cancel_client_paths PRIVATE ${COMMON_DEFS} 
 target_include_directories(test_thin_cancel_client_paths PRIVATE ${TEST_INCLUDES} ${EP_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
 
 tla_path_items(test_thin_cancel_client_paths CBRD-27430-B5 ThinCancel tla_client_
-  "[.](mutant-(ack-no-upload|driver-no-sid-check|exec-only|no-keep|no-sid-check)|witness-(abort-clear|idle-ack|late-kept|upload-hit|trace-upload-[a-z]+)|reject-[a-z-]+)$")
+  "[.](mutant-(ack-no-upload|clear-always|driver-no-sid-check|exec-only|no-keep|no-sid-check)|witness-(abort-clear|idle-ack|kill-hit|late-kept|upload-hit|trace-upload-[a-z]+)|reject-[a-z-]+)$")
 
 get_property(thincancel_tests DIRECTORY PROPERTY TESTS)
 foreach(thincancel_test IN LISTS thincancel_tests)

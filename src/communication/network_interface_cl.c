@@ -1849,8 +1849,11 @@ log_set_interrupt (int set)
   if (set == 0)
     {
       /* a clear changes the transaction's flag alone: the client half makes it in place, as registry_request_end
-       * does, and no request runs for it */
-      xlogtb_set_interrupt (thread_get_thread_entry_info (), 0);
+       * does, and no request runs for it. It clears only the interrupt the session's cancel set: another
+       * transaction's KILL QUERY stays for the session's next request, as with a client process */
+      THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+
+      logtb_clear_tran_index_cancel (thread_p, LOG_FIND_THREAD_TRAN_INDEX (thread_p));
       return;
     }
 #endif
