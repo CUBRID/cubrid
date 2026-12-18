@@ -31,6 +31,10 @@
 #include "cas_error.h"
 #include "broker_util.h"
 #include "broker_filename.h"
+#if defined (SERVER_MODE)
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
 #define ADMIN_ERR_MSG_SIZE	BROKER_PATH_MAX * 2
 #define ACCESS_FILE_DELIMITER ":"

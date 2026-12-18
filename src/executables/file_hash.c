@@ -52,6 +52,8 @@
 /* what a thin command tool's utility prints here goes to the tool */
 #define UTIL_SERVER_TOOL_STREAMS
 #include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 #endif
 
 #define ISPOWER2(x) (((x) & (x-1)) == 0)

@@ -56,6 +56,8 @@
 /* the utility's console is its thin command tool's; what it keeps between its steps is the thread's */
 #define UTIL_SERVER_TOOL_CONSOLE
 #include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 #define LOAD_TLS thread_local
 #else
 #define LOAD_TLS

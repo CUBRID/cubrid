@@ -113,6 +113,9 @@
 #include "authenticate.h"
 #include "stream_client.h"
 #include "stream_session.hpp"
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+#include "customheaps.h"
+#endif
 
 #if defined (SERVER_MODE)
 /* what the client printed on its own stdout and stderr goes to the client half's streams */
@@ -188,7 +191,6 @@ static thread_local int fold_exec_token_depth = 0;
 static thread_local int fold_request_depth = 0;
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
-#include "customheaps.h"
 
 /*
  * bridge_request_end_heap_footprint () - a unit test reads how large a session thread's private heap is at the end

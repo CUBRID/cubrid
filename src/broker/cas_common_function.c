@@ -30,6 +30,10 @@
 #include "broker_cas_cci.h"
 #include "dbtype.h"
 #include "broker_util.h"
+#if defined (SERVER_MODE)
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
 /* the SQL log line after the time, before the value, e.g. " (3) bind 1 (IN) : INT " */
 #define BIND_HEADER_FMT " (%u) bind %d %s: %s "

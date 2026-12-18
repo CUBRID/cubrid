@@ -27,6 +27,8 @@
 
 #include "perf_monitor.h"
 #include "system_parameter.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 
 bool

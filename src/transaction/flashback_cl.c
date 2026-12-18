@@ -51,6 +51,8 @@
 #include "system_parameter.h"
 #include "cas_protocol.h"
 #include "file_io.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 typedef enum
 {

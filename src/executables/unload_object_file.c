@@ -76,6 +76,8 @@
 #include "utility.h"
 #define UTIL_SERVER_TOOL_CONSOLE
 #include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 #endif
 
 UNLD_VAR (volatile bool error_occurred = false);

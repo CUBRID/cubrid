@@ -63,6 +63,8 @@
 #if defined (SERVER_MODE)
 #define UTIL_SERVER_TOOL_CONSOLE
 #include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 /* a parameter's name in this file; the run's class_table is not used here */
 #undef class_table
 #endif

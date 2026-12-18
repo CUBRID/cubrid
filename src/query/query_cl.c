@@ -45,6 +45,8 @@
 #include "execute_statement.h"
 #include "sp_context_rules.hpp"
 #include "xasl_stream.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 /*
  * check_sp_xasl_writes () - rules 2 and 3 for what the XASL a stored procedure inside a SQL statement is about to run

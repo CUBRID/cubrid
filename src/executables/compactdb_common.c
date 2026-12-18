@@ -51,6 +51,8 @@ static int get_class_mops_from_fp (FILE * input_file, MOP ** class_list, int *nu
 /* the utility's console is its thin command tool's */
 #define UTIL_SERVER_TOOL_CONSOLE
 #include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 #endif
 
 /*

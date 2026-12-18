@@ -41,6 +41,8 @@
 /* a session's plan output goes to its file through the client half's stdout, never through the process's fd 1 */
 #define CSC_CLIENT_CONSOLE
 #include "client_session_context.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 #endif
 
 #if !defined (SERVER_MODE)

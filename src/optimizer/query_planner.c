@@ -72,13 +72,13 @@
 #include <climits>
 #include "client_session_context.hpp"
 #include "csql_parser_tls.h"
-// XXX: SHOULD BE THE LAST INCLUDE HEADER
-#include "memory_wrapper.hpp"
 #endif
 #if defined (SERVER_MODE)
 /* what the client printed on its own stdout and stderr goes to the client half's streams */
 #define CSC_CLIENT_CONSOLE
 #include "client_session_context.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 #endif
 
 #define TEST_DUMP_PLAN_SCAN_COST 0

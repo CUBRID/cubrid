@@ -55,6 +55,8 @@
 #include "cas_protocol.h"
 #define UTIL_SERVER_TOOL_CONSOLE
 #include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 #endif
 
 /* what a thin command tool's request says with its first integer */

@@ -36,6 +36,8 @@
 #include "schema_system_catalog.hpp" /* sm_is_system_class () */
 #include "sp_context_rules.hpp"
 #include "fault_injection.h"	// UNIT_TEST_STEP
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define UNIQUE_SAVEPOINT_CHANGE_OWNER_WITH_RENAME "cHANGEoWNERwITHrENAME"
 #define IS_CATALOG_CLASS(name) sm_is_system_class (std::string_view (name))

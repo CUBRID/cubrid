@@ -70,9 +70,8 @@
 #include "adoption.hpp"
 #include "network.h"
 #include "network_interface_sr.h"
-// XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "fault_injection.h"
-
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 typedef std::vector<std::pair<char, std::string>> csql_chunk_vec;

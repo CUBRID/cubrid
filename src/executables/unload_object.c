@@ -91,6 +91,8 @@
 #endif
 /* last: in the server its names are macros of the run's structure */
 #include "unloaddb.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 
 #define CREAT_OBJECT_FILE_PERM   0644

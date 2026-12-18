@@ -30,6 +30,8 @@
 #include "optimizer.h" /* qo_get_optimization_param, qo_set_optimization_param */
 #include "sp_context_rules.hpp"
 #include "fault_injection.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 /* from jsp_cl.c */
 extern void jsp_set_prepare_call ();
