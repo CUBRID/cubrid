@@ -52,7 +52,7 @@
 #include "object_template.h"
 #include "view_transform.h"
 #include "dbtype.h"
-#include "execute_statement.h"
+#include "sp_context_rules.hpp"
 
 #if defined (SERVER_MODE)
 #error Does not belong to server module
@@ -187,6 +187,7 @@ int ws_Error_ignore_count = 0;
 
 #define OBJLIST_AREA_COUNT 4096
 
+static void ws_dirty_internal (MOP op, bool keep_trigger_involved);
 
 static MOP ws_make_mop (const OID * oid);
 static void ws_free_mop (MOP op);
@@ -1654,6 +1655,33 @@ ws_release_user_instance (MOP mop)
 void
 ws_dirty (MOP op)
 {
+  ws_dirty_internal (op, false);
+}
+
+/*
+ * ws_dirty_keep_trigger_involved - Make an object dirty again after its flush failed.
+ *    return: void
+ *    op(in/out): mop to make dirty
+ *
+ * Note: the object keeps the trigger bit that the failed flush sent, whoever makes it dirty again.
+ */
+void
+ws_dirty_keep_trigger_involved (MOP op)
+{
+  ws_dirty_internal (op, true);
+}
+
+/*
+ * ws_dirty_internal - Add an object to the dirty list of its class.
+ *    return: void
+ *    op(in/out): mop to make dirty
+ *    keep_trigger_involved(in): whether to leave the trigger bit of the object as it is
+ */
+static void
+ws_dirty_internal (MOP op, bool keep_trigger_involved)
+{
+  bool was_dirty;
+
   /*
    * don't add the root class to any dirty list. otherwise, later traversals
    * of that dirty list will loop forever.
@@ -1664,11 +1692,25 @@ ws_dirty (MOP op)
       return;
     }
 
+  was_dirty = WS_ISDIRTY (op);
   WS_SET_DIRTY (op);
 
-  if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG))
+  if (!keep_trigger_involved && prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG))
     {
-      WS_SET_TRIGGER_INVOLVED (op);
+      /*
+       * One flush of the object carries all its changes since its dirty flag was last cleared, with one trigger bit
+       * that CDC reports as a trigger change (dml_type 3 to 5). The bit stays set only while every change comes from
+       * a trigger, because a CDC client that replicates may skip trigger changes and leave them to the triggers of
+       * its target, and a user change counted as a trigger change would be lost there.
+       */
+      if (!was_dirty)
+	{
+	  WS_SET_TRIGGER_INVOLVED (op);
+	}
+      else if (!ws_is_trigger_involved ())
+	{
+	  op->trigger_involved = 0;
+	}
     }
 
   /*
@@ -5258,10 +5300,17 @@ ws_is_same_object (MOP mop1, MOP mop2)
   return (mop1 == mop2);
 }
 
+/*
+ * ws_is_trigger_involved - whether a trigger condition or action is running now
+ *    return: true if a change made now is a change of a trigger
+ *
+ * Note: a trigger action can change an object in the workspace without running a query on the server, so this does
+ *       not depend on the query that ran last.
+ */
 bool
 ws_is_trigger_involved ()
 {
-  return cdc_Trigger_involved;
+  return sp_In_trigger_depth > 0;
 }
 
 /*

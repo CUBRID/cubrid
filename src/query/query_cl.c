@@ -171,11 +171,6 @@ execute_query_begin (void)
       return false;
     }
 
-  if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG))
-    {
-      cdc_Trigger_involved = false;
-    }
-
   return true;
 }
 
@@ -1278,12 +1273,7 @@ prepare_and_execute_query (char *stream, int stream_size, QUERY_ID * query_id, i
 
   if (do_Trigger_involved && prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG))
     {
-      cdc_Trigger_involved = true;
       flag |= TRIGGER_IS_INVOLVED;
-    }
-  else
-    {
-      cdc_Trigger_involved = false;
     }
 
   XASL_STMT_INFO stmt_info;

@@ -54,7 +54,10 @@ typedef enum
 {
   FLASHBACK_INSERT = 0,
   FLASHBACK_UPDATE,
-  FLASHBACK_DELETE
+  FLASHBACK_DELETE,
+  FLASHBACK_TRIGGER_INSERT,	/* a change by a trigger action, which flashback reverts as a user change */
+  FLASHBACK_TRIGGER_UPDATE,
+  FLASHBACK_TRIGGER_DELETE
 } FLASHBACK_DML_TYPE;
 
 #if defined(WINDOWS)
@@ -1126,7 +1129,7 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
 
   int error = NO_ERROR;
 
-  FLASHBACK_DML_TYPE dml_type;
+  int dml_type;
 
   INT64 b_classoid;
   OID classoid;
@@ -1143,7 +1146,7 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
       ptr = or_unpack_string_nocopy (ptr, &user);
       ptr = or_unpack_int (ptr, &dataitem_type);
 
-      ptr = or_unpack_int (ptr, (int *) &dml_type);
+      ptr = or_unpack_int (ptr, &dml_type);
       ptr = or_unpack_int64 (ptr, &b_classoid);
       memcpy (&classoid, &b_classoid, sizeof (OID));
 
@@ -1151,21 +1154,29 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
 
       da_get (classlist, class_index, classname);
 
+      if (dml_type < FLASHBACK_INSERT || dml_type > FLASHBACK_TRIGGER_DELETE)
+	{
+	  /* the server sends no other DML type, and the length of an unknown item is unknown */
+	  assert (false);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  return ER_GENERIC_ERROR;
+	}
+
       switch (dml_type)
 	{
 	case FLASHBACK_INSERT:
+	case FLASHBACK_TRIGGER_INSERT:
 	  error = flashback_print_insert (&ptr, trid, user, classname, is_detail, outfp);
 	  break;
 	case FLASHBACK_UPDATE:
+	case FLASHBACK_TRIGGER_UPDATE:
 	  /* UPDATE */
 	  error = flashback_print_update (&ptr, trid, user, classname, is_detail, outfp);
 	  break;
 	case FLASHBACK_DELETE:
+	case FLASHBACK_TRIGGER_DELETE:
 	  /* DELETE */
 	  error = flashback_print_delete (&ptr, trid, user, classname, is_detail, outfp);
-	  break;
-	default:
-	  assert (false);
 	  break;
 	}
 
