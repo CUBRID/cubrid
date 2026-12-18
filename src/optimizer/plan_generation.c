@@ -2617,7 +2617,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 			left = pt_eq_right_part (pt_expr);
 		      }
 
-		    if (!pt_is_name_node (left))
+		    if (!pt_is_name_node (pt_get_end_path_node (left)))
 		      {
 			/* append to the expr list */
 			left_elist = parser_append_node (pt_point (parser, left), left_elist);
@@ -2629,7 +2629,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 			bitset_union (&plan_segs, &(QO_TERM_SEGS (term)));
 		      }
 
-		    if (!pt_is_name_node (rght))
+		    if (!pt_is_name_node (pt_get_end_path_node (rght)))
 		      {
 			/* append to the expr list */
 			rght_elist = parser_append_node (pt_point (parser, rght), rght_elist);

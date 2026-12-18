@@ -49,14 +49,27 @@
  * again and it goes with ordinary eviction.
  *
  * Everything is dropped with the base entry (DDL, eviction, cache drop, restart), and the next
- * execution starts over. A recompiled base entry (the recompile threshold, a replan) is not
- * dropped: the new entry keeps the old one's creation time and takes the directory over, so the
- * variant numbers clients hold keep naming the same plans. Variant entries carry the base
- * entry's creation time in their key, so a new generation never reuses an old generation's
- * plans. Updating statistics does not start a new generation: a client keeps pricing with the
- * histogram it fetched when it prepared the statement, so for a while clients prepared before and after the update can fingerprint the
- * same values differently -- the cost is extra compiles while learning (bounded as above) and,
- * once learning is done, possibly another of the query's plans for the same values.
+ * execution starts over. Dropping the base entry or any variant by its sha1 (cubrid plandump -s)
+ * drops the whole query: the base entry and the variant entries of every generation. So does the
+ * recompile threshold (xcache_check_recompilation_threshold), whichever entry it is reached on:
+ * new statistics show a class of the query grown or shrunk so much that the plans, and which
+ * values need which, are to be learned again.
+ *
+ * A base entry recompiled for another reason (a replan) is not dropped: the new entry keeps the
+ * old one's creation time and takes the directory over, so the variant numbers clients hold keep
+ * naming the same plans. Variant entries carry the base entry's creation time in their key, so a
+ * new generation never reuses an old generation's plans.
+ *
+ * A client learns that its generation is gone when it looks for an entry of it: the execution
+ * fails to find the XASL_ID, or the variant it moves to is not in the cache. It then attaches to
+ * the query's current base entry and chooses again (db_bind_variant_restart); if only that
+ * variant was evicted, it comes back to the same generation.
+ *
+ * Statistics updated below the threshold do not start a new generation: a client keeps pricing
+ * with the histogram it fetched when it prepared the statement, so for a while clients prepared
+ * before and after the update can fingerprint the same values differently -- the cost is extra
+ * compiles while learning (bounded as above) and, once learning is done, possibly another of the
+ * query's plans for the same values.
  */
 
 #ifndef _BIND_VARIANT_H_
@@ -111,6 +124,15 @@ typedef enum
   BIND_VARIANT_OP_REGISTER = 2,	/* the reserved variant was compiled to this plan */
   BIND_VARIANT_OP_ABANDON = 3	/* the reserved variant failed to compile: give it back */
 } BIND_VARIANT_OP;
+
+/* the key of a variant, written after the hash text of the query: the creation time of the base entry (its
+ * generation) and the variant number. The client builds it; the server looks for it to tell a variant entry and
+ * to get the hash text of its query (xcache_entry_print_query_sha1). */
+#define BIND_VARIANT_KEY_HEAD " /* bind variant "
+#define BIND_VARIANT_KEY_TAIL " */"
+#define BIND_VARIANT_KEY_FORMAT BIND_VARIANT_KEY_HEAD "%d.%06d #%d" BIND_VARIANT_KEY_TAIL
+/* the start of the share key of the query, the only text that may follow the key of a variant */
+#define SHARE_KEY_HEAD " [share"
 
 /* seconds after which a reserved variant whose client never registered nor abandoned it is
  * given up (the client died or lost its connection mid-compile) */
