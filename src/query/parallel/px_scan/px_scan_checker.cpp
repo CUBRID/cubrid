@@ -395,26 +395,17 @@ namespace parallel_scan
 	return false;
       }
 
-    /* the third operand is 1 when the call reseeds on every evaluation and 0 when it keeps one generator; an
-     * unseeded call has none (pt_make_regu_rand ()) */
+    /* the third operand, a TYPE_DBVAL (pt_make_regu_constant ()), is 1 when the call reseeds on every evaluation
+     * and 0 when it keeps one generator; an unseeded call has none (pt_make_regu_rand ()) */
     const REGU_VARIABLE *reseeds = arg->thirdptr;
     if (reseeds == nullptr)
       {
 	return false;
       }
 
-    const DB_VALUE *value = nullptr;
-    if (reseeds->type == TYPE_CONSTANT)
-      {
-	value = reseeds->value.dbvalptr;
-      }
-    else if (reseeds->type == TYPE_DBVAL)
-      {
-	value = &reseeds->value.dbval;
-      }
-
     /* anything but a known nonzero value keeps the generator, as fetch_rand_reseeds () reads it */
-    return value == nullptr || DB_IS_NULL (value) || db_get_int (value) == 0;
+    const DB_VALUE *value = &reseeds->value.dbval;
+    return reseeds->type != TYPE_DBVAL || DB_IS_NULL (value) || db_get_int (value) == 0;
   }
 
   template <bool is_outptr_list>
@@ -898,10 +889,13 @@ namespace parallel_scan
       default:
 	break;
       }
-    result |= temp & SUBQUERY_BLOCKERS;
-    /* kept as a bit only: a join stage of the scan turns it into CANNOT_PARALLEL_SCAN (check ()), while a
-     * subquery that runs once for the block leaves the scan parallel */
-    result |= temp & FIXED_SEED_RAND;
+    /* FIXED_SEED_RAND is kept as a bit only: a join stage of the scan or a correlated subquery turns it into
+     * CANNOT_PARALLEL_SCAN (check ()), while a call in the select list of a subquery that runs once for the block
+     * leaves the scan parallel. A call in the WHERE clause of such a subquery still keeps the scan serial, though
+     * the subquery runs once: sibling_check (ACCESS_SPEC_TYPE *) passes on the CANNOT_PARALLEL_SCAN of the
+     * subquery's own scan, as it does for an NL inner, which it cannot tell apart (a lost parallel scan, not a
+     * wrong result) */
+    result |= temp & (SUBQUERY_BLOCKERS | FIXED_SEED_RAND);
     if (is_flag_set (result, SESSION_STATE_ACCESS))
       {
 	set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -1163,13 +1157,13 @@ namespace parallel_scan
     for (XASL_NODE *xaslp : dptrs)
       {
 	/* a correlated subquery runs again at every outer row, in each worker's copy of the plan */
-	if (is_flag_set (sibling_check<false> (xaslp), FIXED_SEED_RAND))
+	temp = sibling_check<false> (xaslp);
+	if (is_flag_set (temp, FIXED_SEED_RAND))
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
 	  }
 	if (XASL_IS_FLAGED (xaslp, XASL_LINK_TO_REGU_VARIABLE))
 	  {
-	    temp = sibling_check<false> (xaslp);
 	    if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	      {
 		set_flag (result, CANNOT_PARALLEL_SCAN);

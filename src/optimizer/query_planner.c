@@ -7688,7 +7688,9 @@ qo_check_session_state_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
  *   continue_walk(in/out):
  *
  * Note: the executor keeps the scan serial for these in a subquery (SESSION_STATE_ACCESS,
- *	 px_scan_checker.cpp), not for the other expressions of qo_check_serial_block_expr ().
+ *	 px_scan_checker.cpp), and for a fixed-seed RAND, DRAND, RANDOM or DRANDOM in a correlated one
+ *	 (FIXED_SEED_RAND) or in the WHERE clause of an uncorrelated one, not for the other expressions of
+ *	 qo_check_serial_block_expr ().
  */
 static PT_NODE *
 qo_check_serial_subquery (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
@@ -7879,7 +7881,9 @@ qo_check_hjoin_term_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, in
  *	 Rarer cases stay costed as parallel: an uncorrelated scalar subquery used as is in a
  *	 select list, a session variable in a subquery of another clause (HAVING, GROUP BY,
  *	 ORDER BY, a join condition), a derived table inside the recursive part of a CTE (planned
- *	 with its own environment before the part), an ALL superclass scan, a system catalog scan.
+ *	 with its own environment before the part), an ALL superclass scan, a system catalog scan,
+ *	 a fixed-seed RAND, DRAND, RANDOM or DRANDOM in a correlated subquery (FIXED_SEED_RAND) or in
+ *	 the WHERE clause of an uncorrelated one.
  */
 static int
 qo_query_serial_level (QO_ENV * env)
