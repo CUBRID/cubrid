@@ -17231,8 +17231,17 @@ pt_trigger_text_qualify_function (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO 
   char owner[DB_MAX_USER_LENGTH + 1], downcase_owner[DB_MAX_USER_LENGTH + 1];
   int i, depth;
 
-  if (name == NULL || name[0] == '\0' || strchr (name, '.') != NULL || !jsp_is_exist_stored_procedure (name))
+  if (name == NULL || name[0] == '\0' || strchr (name, '.') != NULL)
     {
+      return;
+    }
+  if (!jsp_is_exist_stored_procedure (name))
+    {
+      /* a lookup that failed leaves its error and does not tell the function is not a stored one */
+      if (er_errid () != NO_ERROR)
+	{
+	  list->failed = true;
+	}
       return;
     }
 
@@ -17496,7 +17505,8 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       /* a stored procedure the text calls without its owner is not found in the text once the names are resolved */
       name = node->info.method_call.method_name;
       if (info->resolved && name != NULL && name->node_type == PT_NAME && name->info.name.original != NULL
-	  && strchr (name->info.name.original, '.') == NULL && jsp_is_exist_stored_procedure (name->info.name.original))
+	  && strchr (name->info.name.original, '.') == NULL
+	  && (jsp_is_exist_stored_procedure (name->info.name.original) || er_errid () != NO_ERROR))
 	{
 	  info->list.failed = true;
 	}
