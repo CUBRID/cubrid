@@ -491,7 +491,6 @@ static double qo_unordered_limit_fraction (QO_ENV * env, bool can_apply_limit_ca
 static QO_NODE *qo_term_join_node (QO_ENV * env, QO_TERM * term);
 static bool qo_orderby_limit_join_factor (QO_ENV * env, QO_NODE * node, double *factor);
 static bool qo_scan_has_join_term (QO_PLAN * plan);
-static bool qo_scan_has_data_filter (QO_PLAN * plan);
 static double qo_scan_limit_fraction (QO_PLAN * plan);
 static bool qo_index_keeps_asc_key_order (QO_ENV * env, QO_NODE * node, QO_INDEX_ENTRY * index_entryp);
 static bool qo_key_seg_is_asc_column (QO_ENV * env, TP_DOMAIN * col_type, int seg_idx);
@@ -7227,30 +7226,6 @@ qo_scan_has_join_term (QO_PLAN * plan)
 }
 
 /*
- * qo_scan_has_data_filter () - does an index scan leave a term to check on the heap row
- *   return: true/false
- *   plan(in):
- *
- * Note: a term evaluated after the scan (inst_num ()), which a LIMIT is rewritten into, is not one.
- */
-static bool
-qo_scan_has_data_filter (QO_PLAN * plan)
-{
-  BITSET_ITERATOR iter;
-  int t;
-
-  for (t = bitset_iterate (&(plan->sarged_terms), &iter); t != -1; t = bitset_next_member (&iter))
-    {
-      if (QO_TERM_CLASS (QO_ENV_TERM (plan->info->env, t)) != QO_TC_TOTALLY_AFTER_JOIN)
-	{
-	  return true;
-	}
-    }
-
-  return false;
-}
-
-/*
  * qo_scan_limit_fraction () - the share of its rows an index scan reads when it skips the ORDER BY or the GROUP BY
  *			       of a LIMIT query, or drives a LIMIT query without them
  *   return: the share, or 1 for a scan that reads its rows whole
@@ -7321,13 +7296,9 @@ qo_scan_limit_fraction (QO_PLAN * plan)
 
   if (planner->can_apply_limit_card && (plan->info->env->Nnodes == 1 || planner->limit_drive_costing))
     {
-      /* without an ORDER BY every index scan that drives the query stops at the LIMIT (CBRD-29096). A filter left to
-       * the heap row may reject rows the estimate does not foresee, down to the whole range read by random pages, so a
-       * scan with one is charged whole, as the sequential scan is */
-      if (qo_scan_has_data_filter (plan))
-	{
-	  return 1.0;
-	}
+      /* without an ORDER BY every index scan that drives the query stops at the LIMIT (CBRD-29096). The estimated
+       * rows count the terms left to the heap row, so the share reads LIMIT / selectivity rows of the key range, up to
+       * the whole range when fewer than the LIMIT rows are expected to pass */
       qo_price_limit_guess (plan->info->env);
       return planner->unordered_limit_fraction;
     }
