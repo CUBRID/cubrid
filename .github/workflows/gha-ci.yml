@@ -83,12 +83,14 @@ permissions: {}
 
 # push and dispatch key on the SHA: per ref, a third merge drops the second, and two force_build
 # dispatches would race the republish. Every /run of a PR shares one group: they post the same
-# statuses. A comment that asks for nothing lands alone, or it would cancel a running suite.
+# statuses. A comment that asks for nothing lands alone, or it would cancel a running suite. So does
+# a person's dispatch in CUBRID/cubrid: gate fails it, and it must not cancel the bot's run of that SHA.
 concurrency:
   group: >-
     gha-ci-${{ github.event_name == 'push'
     && format('push-{0}', github.sha)
     || github.event_name == 'workflow_dispatch'
+    && (github.repository != 'CUBRID/cubrid' || github.actor == 'github-actions[bot]')
     && format('dispatch-{0}', inputs.sha)
     || github.event.issue.pull_request != null
     && startsWith(github.event.comment.body, '/run')
@@ -298,6 +300,7 @@ jobs:
           IN_HEAD: ${{ inputs.head }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
         run: |
           emit() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
           par=''; limit=0; force=false; rerun=''; sab=none; tt=''
@@ -319,6 +322,11 @@ jobs:
               ;;
 
             workflow_dispatch)
+              # A re-run keeps the first run's actor, so a person can still re-run the bot's run.
+              if [ "$REPO" = CUBRID/cubrid ] && [ "$ACTOR" != 'github-actions[bot]' ]; then
+                echo "::error::gha-ci in CUBRID/cubrid runs dispatches from github-actions[bot] only (the nightly batch and the submodule bump), not from $ACTOR: a run started by hand holds the runners that /run waits for. To test a PR, comment /run on it. To run a bot's run again, use Re-run in the Actions UI"
+                exit 1
+              fi
               if [ "$IN_NIGHTLY" = true ] && [ -z "$IN_SHA" ]; then
                 emit run false
                 exit 0
@@ -491,11 +499,13 @@ jobs:
           echo "resolved: event=$EV sha=$sha pr=${pr:-none} base=$base suites=$suites test=$test_run namespace=$ns ccache_write=$cache_write status=$post_status${rerun:+ rerun_from=$rerun}${tt:+ testtools=$tt}${merge_base:+ merge_base=$merge_base} head_only=$head"
 
   # No cursor: the commit status is the record, so a missed night heals on the next.
+  # Not after gate, so it repeats gate's check on who dispatched.
   nightly:
     name: nightly batch
     if: >-
       ${{ (github.event_name == 'schedule' && github.repository == 'CUBRID/cubrid')
-      || (github.event_name == 'workflow_dispatch' && inputs.nightly && inputs.sha == '') }}
+      || (github.event_name == 'workflow_dispatch' && inputs.nightly && inputs.sha == ''
+      && (github.repository != 'CUBRID/cubrid' || github.actor == 'github-actions[bot]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

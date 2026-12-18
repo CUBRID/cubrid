@@ -19,7 +19,8 @@ Read this before you add a file, push, open or update a PR, comment `/run`, chan
 `.github/workflows/gha-ci.yml` (with `.github/workflows/gha-ci-suite.yml` via `workflow_call`) builds `release` and `optdebug` (packaged as `debug`) artifacts:
 
 - `develop` pushes build and update caches only (`test_run=false`).
-- Regression suites (`shell`, `sql`, and `medium` on `optdebug`; `sql_by_cci` on `release`) run on PR `/run` comments, nightly `schedule` (which dispatches one `workflow_dispatch` run per `develop` commit), and manual `workflow_dispatch`.
+- Regression suites (`shell`, `sql`, and `medium` on `optdebug`; `sql_by_cci` on `release`) run on PR `/run` comments and on `workflow_dispatch` runs that `github-actions[bot]` starts: the nightly `schedule` dispatches one per `develop` commit, and `.github/workflows/submodule-bump-receiver.yml` one per submodule bump PR.
+- In `CUBRID/cubrid`, `gate` fails a `workflow_dispatch` that a person starts. Re-run in the Actions UI keeps the first run's actor, so a bot's run can be re-run.
 
 Legacy or supplementary configurations also exist in `Jenkinsfile` and `.circleci/config.yml` (its workflow is disabled with `when: false` on `develop`'s lineage); inspect live workflow triggers before assuming which pipeline covers a branch.
 
