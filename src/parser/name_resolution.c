@@ -4405,6 +4405,19 @@ pt_spec_is_dblink_table_name (const PT_NODE * spec)
 }
 
 /*
+ * pt_spec_lists_dblink_cols () - whether a spec lists the columns of table@server by the names the remote holds:
+ *   table@server itself, or the derived table pt_check_sub_query_spec () wraps around it as the source of a DML
+ *   statement, whose "SELECT *" lists the same names
+ */
+static bool
+pt_spec_lists_dblink_cols (const PT_NODE * spec)
+{
+  return (pt_spec_is_dblink_table_name (spec)
+	  || ((spec->info.spec.flag & PT_SPEC_FLAG_DBLINK_DML_SRC) != 0
+	      && spec->info.spec.derived_table_type == PT_IS_SUBQUERY));
+}
+
+/*
  * pt_dblink_unquoted_name () - of a reference written ["x"] or [`x`], x: the name the remote holds
  *   return: inner, or NULL for a reference written any other way or already respelled
  *   name(in): the reference
@@ -4436,7 +4449,7 @@ pt_dblink_name_as_remote_holds (PARSER_CONTEXT * parser, const PT_NODE * spec, P
   const char *unquoted;
 
   if (spec == NULL || spec->node_type != PT_SPEC || name == NULL || name->node_type != PT_NAME
-      || !pt_spec_is_dblink_table_name (spec))
+      || !pt_spec_lists_dblink_cols (spec))
     {
       return;
     }
@@ -4560,7 +4573,7 @@ pt_find_name_in_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name)
 	  return 0;
 	}
 
-      if (pt_spec_is_dblink_table_name (spec) && pt_dblink_unquoted_name (name, inner, (int) sizeof (inner)) != NULL)
+      if (pt_spec_lists_dblink_cols (spec) && pt_dblink_unquoted_name (name, inner, (int) sizeof (inner)) != NULL)
 	{
 	  /* ["x"] and [`x`] name x of the remote, and the spec lists its columns by the names the remote holds.
 	   * The reference keeps its spelling here, for the specs yet to be asked: the caller that settles on
