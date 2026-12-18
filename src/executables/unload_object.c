@@ -254,6 +254,7 @@ struct _unloaddb_class_info
   pthread_cond_t cond;
   volatile bool signaled;
   volatile bool broadcasted;
+  volatile bool lob_read_ahead;	/* small LOBs are read ahead, until a pass finds none */
 
   class copyarea_list *cparea_lst_ref;
 };
@@ -1584,6 +1585,11 @@ unload_read_ahead_lobs (LC_COPYAREA * fetch_area, LC_COPYAREA_ONEOBJ * obj, int 
       total += row_total;
     }
 
+  if (keys.empty ())
+    {
+      /* none to the end of the area: the class's LOBs are NULL or big, so reading ahead only decodes rows twice */
+      g_uci->lob_read_ahead = false;
+    }
   if (keys.size () > INTERNAL_LOB_READ_MAX_COUNT)
     {
       /* one row with more LOBs than a request takes: the rest are read one by one */
@@ -1619,7 +1625,7 @@ unload_printer (LC_COPYAREA * fetch_area, DESC_OBJ * desc_obj, TEXT_OUTPUT * obj
        */
       ++class_objects_atomic;
       ++total_objects_atomic;
-      if (has_lob && i >= ahead_end)
+      if (has_lob && i >= ahead_end && g_uci->lob_read_ahead)
 	{
 	  ahead_end = unload_read_ahead_lobs (fetch_area, obj, i, mobjs->num_objs, desc_obj);
 	}
@@ -2769,6 +2775,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
   unld_cls_info.referenced_class = referenced_class;
   unld_cls_info.signaled = false;
   unld_cls_info.broadcasted = false;
+  unld_cls_info.lob_read_ahead = true;
 #if !defined(WINDOWS)
   memset (&(unld_cls_info.wi_fetch), 0x00, sizeof (S_WAITING_INFO));
 #endif
