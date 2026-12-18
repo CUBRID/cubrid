@@ -26833,6 +26833,9 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  return NULL;
 	}
+
+      /* the subqueries of the assignments that read the source run again for each duplicate row */
+      pt_set_dptr (parser, statement->info.insert.odku_assignments, xasl, MATCH_ALL);
     }
 
   if (xasl != NULL && error >= NO_ERROR && num_given_defaults > 0)

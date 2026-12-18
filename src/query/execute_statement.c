@@ -13140,7 +13140,7 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       if (contextp->xasl)
 	{
-	  assert (contextp->xasl->dptr_list == NULL);
+	  assert (contextp->xasl->dptr_list == NULL || statement->info.insert.odku_assignments != NULL);
 
 	  if (error == NO_ERROR)
 	    {
