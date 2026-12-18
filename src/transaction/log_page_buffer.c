@@ -1452,7 +1452,8 @@ logpb_initialize_header (THREAD_ENTRY * thread_p, LOG_HEADER * loghdr, const cha
     {
       loghdr->prefix_name[0] = '\0';
     }
-  loghdr->vacuum_last_blockid = 0;
+  /* vacuum has processed no block of a new log, not even block 0 */
+  loghdr->vacuum_last_blockid = VACUUM_NULL_LOG_BLOCKID;
   loghdr->is_restore_incomplete = 0;
 
   for (i = 0; i < FILEIO_BACKUP_UNDEFINED_LEVEL; i++)
