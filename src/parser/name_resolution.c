@@ -7698,13 +7698,15 @@ pt_find_entity (PARSER_CONTEXT * parser, const PT_NODE * scope, UINTPTR id)
 
 /*
  * pt_find_click_counter_spec () - find the spec of a click counter target
- *   return: the spec, or NULL if it is not in the FROM of the query or of a branch of the set operation
+ *   return: the spec, or NULL if it is not in the FROM of the query, of a branch of the set operation, or of a
+ *	     derived table in the FROM
  *   parser(in): the parser context
  *   query(in): the query that holds the click counter in its SELECT list
  *   arg(in): the argument of the click counter, a name or a path expression
  *
  * Note: the spec of a selector variable, as y in x.r{y}, is replaced in the FROM by a placeholder, and the path spec
  *       of x is returned for it.
+ *       A derived table is searched because mq_rewrite () can move the query of a click counter into a derived table.
  */
 PT_NODE *
 pt_find_click_counter_spec (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * arg)
@@ -7733,6 +7735,13 @@ pt_find_click_counter_spec (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * 
       if (spec != NULL && spec->info.spec.derived_table_type == PT_IS_WHACKED_SPEC)
 	{
 	  spec = pt_find_path_entity (parser, from, spec);
+	}
+      for (; spec == NULL && from != NULL; from = from->next)
+	{
+	  if (from->info.spec.derived_table != NULL && from->info.spec.derived_table_type == PT_IS_SUBQUERY)
+	    {
+	      spec = pt_find_click_counter_spec (parser, from->info.spec.derived_table, arg);
+	    }
 	}
       return spec;
 
