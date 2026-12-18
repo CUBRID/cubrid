@@ -1588,7 +1588,9 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1443 The transaction is prepared to commit and waits for its decision: only COMMIT or ROLLBACK is accepted.
 
-1444 Last Error
+1444 Writeset key construction failed: %1$s.
+
+1445 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

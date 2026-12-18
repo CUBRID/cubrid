@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -343,6 +342,11 @@ namespace memoize
       if (node->outptr_list != nullptr)
 	{
 	  collect (node->outptr_list->valptrp);
+	}
+      if (node->ordby_post_outptr_list != nullptr)
+	{
+	  /* CBRD-28839: the output items evaluated after the sort */
+	  collect (node->ordby_post_outptr_list->valptrp);
 	}
       if (node->type == BUILDVALUE_PROC)
 	{
