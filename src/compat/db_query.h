@@ -74,6 +74,7 @@ extern "C"
     CURSOR_ID cursor_id;	/* Cursor on the query result */
     CACHE_TIME cache_time;	/* query cache time */
     bool holdable;		/* true if this result is holdable */
+    bool query_ends_with_tran;	/* the server ends the query with the transaction even if the result is holdable */
   } DB_SELECT_RESULT;		/* Select query result structure */
 
   typedef struct db_call_result

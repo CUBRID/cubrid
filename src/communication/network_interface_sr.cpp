@@ -6483,8 +6483,8 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   TRAN_STATE tran_state;
   bool is_tran_auto_commit;
 
-  /* XASL_ID, dbval_cnt, data_size, query_flag, cache time and query_timeout */
-  if (!net_check_request_remaining (request, reqlen, request, OR_XASL_ID_SIZE + OR_INT_SIZE * 4 + OR_CACHE_TIME_SIZE))
+  /* XASL_ID, dbval_cnt, data_size, query_flag, cache time, query_timeout and the number of queries to end */
+  if (!net_check_request_remaining (request, reqlen, request, OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE))
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
@@ -6508,35 +6508,25 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   OR_UNPACK_CACHE_TIME (ptr, &clt_cache_time);
   ptr = or_unpack_int (ptr, &query_timeout);
 
-  if (IS_QUERY_EXECUTE_WITH_COMMIT (query_flag))
+  ptr = or_unpack_int (ptr, &n_query_ids);
+  if (!net_check_request_count (request, reqlen, ptr, n_query_ids, INT_MAX, OR_PTR_SIZE, PTR_ALIGNMENT))
     {
-      bool is_valid_request = net_check_request_remaining (request, reqlen, ptr, OR_INT_SIZE);
-
-      if (is_valid_request)
+      goto abort_request;
+    }
+  if (n_query_ids + 1 > NET_DEFER_END_QUERIES_MAX)
+    {
+      p_net_Deferred_end_queries = (QUERY_ID *) malloc ((n_query_ids + 1) * sizeof (QUERY_ID));
+      if (p_net_Deferred_end_queries == NULL)
 	{
-	  ptr = or_unpack_int (ptr, &n_query_ids);
-	  is_valid_request =
-		  net_check_request_count (request, reqlen, ptr, n_query_ids, INT_MAX, OR_PTR_SIZE, PTR_ALIGNMENT);
-	}
-      if (!is_valid_request)
-	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) (n_query_ids + 1) * sizeof (QUERY_ID));
 	  goto abort_request;
 	}
-      if (n_query_ids + 1 > NET_DEFER_END_QUERIES_MAX)
-	{
-	  p_net_Deferred_end_queries = (QUERY_ID *) malloc ((n_query_ids + 1) * sizeof (QUERY_ID));
-	  if (p_net_Deferred_end_queries == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		      (size_t) (n_query_ids + 1) * sizeof (QUERY_ID));
-	      goto abort_request;
-	    }
-	}
+    }
 
-      for (i = 0; i < n_query_ids; i++)
-	{
-	  ptr = or_unpack_ptr (ptr, p_net_Deferred_end_queries + i);
-	}
+  for (i = 0; i < n_query_ids; i++)
+    {
+      ptr = or_unpack_ptr (ptr, p_net_Deferred_end_queries + i);
     }
 
   if (IS_QUERY_EXECUTED_WITHOUT_DATA_BUFFERS (query_flag))
@@ -6762,6 +6752,17 @@ null_list:
       /* pack commit/abart/active result */
       ptr = or_pack_int (ptr, (int) tran_state);
       ptr = or_pack_int (ptr, (int) should_conn_reset);
+    }
+  else
+    {
+      /* only now: until they end, they keep the cached results that this execution may have read */
+      for (i = 0; i < n_query_ids; i++)
+	{
+	  if (p_net_Deferred_end_queries[i] > 0)
+	    {
+	      (void) xqmgr_end_query (thread_p, p_net_Deferred_end_queries[i]);
+	    }
+	}
     }
 
 #if !defined(NDEBUG)
