@@ -1278,6 +1278,9 @@ pt_in_lck_array (PT_CLASS_LOCKS * lcks, const char *str, LC_PREFETCH_FLAGS flags
   return false;			/* not found */
 }
 
+/* what the text of a trigger condition or action is wrapped in to be compiled */
+#define TRIGGER_SCOPE_PREFIX "SCOPE___ "
+
 /*
  * remove_appended_trigger_info () - remove appended trigger info
  *   msg(in/out):
@@ -1287,10 +1290,10 @@ static void
 remove_appended_trigger_info (char *msg, int with_evaluate)
 {
   size_t i;
-  const char *scope_str = "SCOPE___ ";
+  const char *scope_str = TRIGGER_SCOPE_PREFIX;
   const char *from_on_str = " FROM ON ";
-  const char *eval_prefix = "EVALUATE ( ";
-  const char *eval_suffix = " ) ";
+  const char *eval_prefix = EVAL_PREFIX;
+  const char *eval_suffix = EVAL_SUFFIX;
   const char single_quote_char = '\'';
   const char semicolon = ';';
   char *p = NULL;
@@ -1352,9 +1355,12 @@ change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int w
 
   save_custom = parser->custom_print;
   parser->flag.is_parsing_trigger = 1;
+  /* this text is compiled again: a remote table the statement reads stays as written */
+  parser->flag.print_dblink_src_as_written = 1;
 
   result = parser_print_tree_with_quotes (parser, statement);
 
+  parser->flag.print_dblink_src_as_written = 0;
   parser->flag.is_parsing_trigger = 0;
   parser->custom_print = save_custom;
 
@@ -1414,7 +1420,7 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
     return NULL;
 
   /* is this an update object statement? if so it gets more complex */
-  is_update_object = (intl_mbs_ncasecmp (trigger_stmt, "update object", strlen ("update object")) == 0);
+  is_update_object = pt_trigger_text_is_update_object (trigger_stmt);
 
   if (is_update_object)
     {
@@ -1433,7 +1439,7 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
     }
 
   /* wrap a scope around the statement */
-  stmt_str = pt_append_string (parser, stmt_str, "SCOPE___ ");
+  stmt_str = pt_append_string (parser, stmt_str, TRIGGER_SCOPE_PREFIX);
   stmt_str = pt_append_string (parser, stmt_str, trigger_stmt);
 
   class_name = NULL;
@@ -1502,15 +1508,24 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
       upd->info.update.spec = entity;
     }
 
-  /* An INSERT or REPLACE action takes its rows from its query as the statement does (CBRD-29057) */
-  pt_mark_statement_stay_queries (parser, statement->info.scope.stmt->info.trigger_action.expression);
+  /* a remote table the action reads is rewritten before the semantic check, as db_compile_statement_local () does */
+  pt_rewrite_for_dblink (parser, statement);
+  if (pt_has_error (parser))
+    {
+      statement = NULL;
+    }
+  else
+    {
+      /* An INSERT or REPLACE action takes its rows from its query as the statement does (CBRD-29057) */
+      pt_mark_statement_stay_queries (parser, statement->info.scope.stmt->info.trigger_action.expression);
 
-  /* prevents forced cast() within the code. (parser->flag.is_parsing_trigger == 1 && p->info.expr.flag != 0) */
-  parser->flag.is_parsing_trigger = 1;
+      /* prevents forced cast() within the code. (parser->flag.is_parsing_trigger == 1 && p->info.expr.flag != 0) */
+      parser->flag.is_parsing_trigger = 1;
 
-  statement = pt_compile (parser, statement);
+      statement = pt_compile (parser, statement);
 
-  parser->flag.is_parsing_trigger = 0;
+      parser->flag.is_parsing_trigger = 0;
+    }
 
   /* A remote DML sink in the action is checked when the action runs. CREATE TRIGGER checks it too,
    * so a shape the sink does not take is refused before the trigger exists. */
@@ -1534,9 +1549,28 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
   if (statement)
     {
       char *new_trigger_stmt_str = NULL;
+      PT_NODE *expression = statement->info.scope.stmt->info.trigger_action.expression;
+      const char *written;
+      int text_start, text_end;
 
-      new_trigger_stmt_str =
-	change_trigger_action_query (parser, statement->info.scope.stmt->info.trigger_action.expression, with_evaluate);
+      /* The text stays as it is when it can, with the owner of each table it names without one.
+       * The text printed from the compiled statement is kept otherwise. */
+      text_start = (int) strlen (TRIGGER_SCOPE_PREFIX);
+      text_end = text_start + (int) strlen (trigger_stmt);
+      if (with_evaluate)
+	{
+	  text_start += (int) strlen (EVAL_PREFIX);
+	  text_end -= (int) strlen (EVAL_SUFFIX);
+	}
+      written = pt_trigger_text_as_written (parser, expression, stmt_str, 0, text_start, text_end, true);
+      if (written != NULL)
+	{
+	  new_trigger_stmt_str = strdup (written);
+	}
+      else
+	{
+	  new_trigger_stmt_str = change_trigger_action_query (parser, expression, with_evaluate);
+	}
       if (new_trigger_stmt_str == NULL)
 	{
 	  assert (false);
@@ -1548,8 +1582,6 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
 	  free_and_init (*new_trigger_stmt);
 	}
       *new_trigger_stmt = new_trigger_stmt_str;
-
-      PT_NODE *expression = statement->info.scope.stmt->info.trigger_action.expression;
 
       /*
        * A remote DML action is shipped as text and executed on the remote server.

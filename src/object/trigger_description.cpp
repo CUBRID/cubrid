@@ -325,7 +325,13 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 	}
       output_ctx ("\n");
 
-      if (trigger->condition != NULL)
+      /* The stored text is written as it is. Printing it from a parse tree is only for taking the name of the
+       * current user out of it. */
+      if (trigger->condition != NULL && (ctxt.is_dba_user || ctxt.is_dba_group_member))
+	{
+	  output_ctx ("IF %s\n", trigger->condition->source);
+	}
+      else if (trigger->condition != NULL)
 	{
 	  char *text;
 	  int length;
@@ -353,10 +359,7 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 	      return error;
 	    }
 
-	  if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
-	    {
-	      parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
-	    }
+	  parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
 
 	  condition_node = parser_parse_string (parser, text);
 	  if (condition_node != NULL)
@@ -400,6 +403,12 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 		  break;
 		}
 
+	      if (ctxt.is_dba_user || ctxt.is_dba_group_member)
+		{
+		  output_ctx ("%s", trigger->action->source);
+		  break;
+		}
+
 	      parser = parser_create_parser ();
 	      if (parser == NULL)
 		{
@@ -409,10 +418,7 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 		  return error;
 		}
 
-	      if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
-		{
-		  parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
-		}
+	      parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
 
 	      action_node = parser_parse_string (parser, trigger->action->source);
 	      if (action_node != NULL)
