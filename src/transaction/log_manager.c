@@ -17445,7 +17445,8 @@ end:
 /*
  * cdc_check_lsa_range () - check that lsa lies in [first lsa of the log volumes, nxio_lsa]
  *
- * return       : NO_ERROR if lsa is in the range, ER_CDC_INVALID_LOG_LSA otherwise
+ * return       : NO_ERROR if lsa is in the range, ER_CDC_INVALID_LOG_LSA if not, or an error code if the first
+ *                archive cannot be read
  * lsa (in)     : start lsa requested by a CDC client
  * at_end (out) : true if lsa equals nxio_lsa. nxio_lsa is always append_lsa or the start of the record being
  *                appended, so it is a record boundary and a valid position to resume from. No complete record
@@ -17513,7 +17514,23 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
       else if (fileio_is_volume_exist (arv_name) == true)
 	{
 	  vdes = fileio_mount (thread_p, log_Db_fullname, arv_name, LOG_DBLOG_ARCHIVE_VOLID, false, false);
-	  if (vdes != NULL_VOLDES)
+	  if (vdes == NULL_VOLDES)
+	    {
+	      /* e.g. the archive is read-only or no descriptor is left. Without the first archive the lower bound is
+	       * unknown, so fail the request instead of accepting any lsa. */
+	      error_code = er_errid ();
+	      if (error_code == NO_ERROR)
+		{
+		  error_code = ER_IO_MOUNT_FAIL;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, arv_name);
+		}
+
+	      LOG_ARCHIVE_CS_EXIT (thread_p);
+	      LOG_CS_EXIT (thread_p);
+
+	      return error_code;
+	    }
+	  else
 	    {
 	      if (fileio_read (thread_p, vdes, hdr_pgptr, 0, IO_MAX_PAGE_SIZE) == NULL)
 		{
