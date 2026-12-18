@@ -298,6 +298,8 @@ extern "C"
 #if defined (SERVER_MODE)
   extern void er_set_thread_msglog (const char *msglog_filename);
   extern const char *er_get_thread_msglog (void);
+  extern void er_set_cas_msglog (const char *msglog_filename);
+  extern void er_log_returned (void);
 #endif				/* SERVER_MODE */
   extern int er_init (const char *msglog_filename, int exit_ask);
   extern bool er_is_initialized (void);

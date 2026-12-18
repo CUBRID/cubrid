@@ -296,6 +296,12 @@ static FILE *er_Accesslog_fh = NULL;
  * or applylogdb process had as its own. NULL on any other thread, whose errors go to the server's log. */
 static thread_local FILE *er_Thread_msglog_fh = NULL;
 static thread_local char er_Thread_msglog_filename[PATH_MAX];
+/* The error log of a broker's session, the file its CAS process had as its own (<ERROR_LOG_DIR>/<broker>_<n>.err):
+ * the errors of the session's client half, and the error each of its requests returns. Opened at its first error;
+ * an empty name on any other thread. */
+static thread_local FILE *er_Cas_msglog_fh = NULL;
+static thread_local char er_Cas_msglog_filename[PATH_MAX];
+static thread_local bool er_Cas_msglog_returned = false;	/* er_log writes the error a request returns */
 #define ER_MSGLOG_FH (er_Thread_msglog_fh != NULL ? er_Thread_msglog_fh : er_Msglog_fh)
 #else /* SERVER_MODE */
 #define ER_MSGLOG_FH er_Msglog_fh
@@ -1076,6 +1082,62 @@ er_set_thread_msglog (const char *msglog_filename)
 }
 
 /*
+ * er_set_cas_msglog () - the error log of the broker's session this thread runs, opened at its first error
+ *   msglog_filename(in): the file's path; NULL closes it, and the thread's errors go to the server's log again
+ */
+void
+er_set_cas_msglog (const char *msglog_filename)
+{
+  /* the file and its name are this thread's alone: no lock */
+  if (er_Cas_msglog_fh != NULL)
+    {
+      (void) fclose (er_Cas_msglog_fh);
+      er_Cas_msglog_fh = NULL;
+    }
+  if (msglog_filename != NULL)
+    {
+      /* strncpy pads the rest with zeros: the name leaves no bytes of an earlier one */
+      strncpy (er_Cas_msglog_filename, msglog_filename, PATH_MAX - 1);
+      er_Cas_msglog_filename[PATH_MAX - 1] = '\0';
+    }
+  else if (er_Cas_msglog_filename[0] != '\0')
+    {
+      memset (er_Cas_msglog_filename, 0, sizeof (er_Cas_msglog_filename));
+    }
+}
+
+/*
+ * er_log_returned () - the error a request returns to a broker's session, in the session's error log: a CAS process
+ *   logged the error area of a reply (er_set_area_error) as its own error
+ */
+void
+er_log_returned (void)
+{
+  if (er_Cas_msglog_filename[0] == '\0')
+    {
+      return;
+    }
+
+  // *INDENT-OFF*
+  er_message &crt_error = context::get_thread_local_error ();
+  // *INDENT-ON*
+  const int severity = crt_error.severity;
+
+  if (crt_error.err_id != NO_ERROR && severity <= prm_get_integer_value (PRM_ID_ER_LOG_LEVEL)
+      && !(prm_get_bool_value (PRM_ID_ER_LOG_WARNING) == false && severity == ER_WARNING_SEVERITY)
+      && er_Fnlog[severity] != NULL)
+    {
+      // *INDENT-OFF*
+      std::unique_lock<std::mutex> log_file_lock (er_Log_file_mutex);
+      // *INDENT-ON*
+
+      er_Cas_msglog_returned = true;
+      (*er_Fnlog[severity]) (crt_error.err_id);
+      er_Cas_msglog_returned = false;
+    }
+}
+
+/*
  * er_get_thread_msglog () - the log file of this thread's own errors, NULL when they go to the server's log
  */
 const char *
@@ -1771,6 +1833,16 @@ er_log (int err_id)
       log_file_suffix = ER_MSG_LOG_FILE_SUFFIX;
       log_fh = &er_Thread_msglog_fh;
     }
+  /* a broker's session: an error of its client half, or the one its request returns (er_log_returned); an error inside
+   * the request goes to the server's log, as on a server's worker */
+  else if (er_Cas_msglog_filename[0] != '\0'
+	   && (er_Cas_msglog_returned || !thread_get_thread_entry_info ()->in_process_request)
+	   && (er_Cas_msglog_fh != NULL || (er_Cas_msglog_fh = er_file_open (er_Cas_msglog_filename)) != NULL))
+    {
+      log_file_name = er_Cas_msglog_filename;
+      log_file_suffix = ER_MSG_LOG_FILE_SUFFIX;
+      log_fh = &er_Cas_msglog_fh;
+    }
 #endif /* SERVER_MODE */
   else
     {
@@ -1809,7 +1881,7 @@ er_log (int err_id)
 	      er_log_debug (ARG_FILE_LINE, er_Cached_msg[ER_LOG_MSGLOG_WARNING], log_file_name);
 	    }
 #if !defined (WINDOWS) && defined (SERVER_MODE)
-	  else if (log_fh != &er_Thread_msglog_fh)
+	  else if (log_fh != &er_Thread_msglog_fh && log_fh != &er_Cas_msglog_fh)
 	    {
 	      er_file_create_link_to_current_log_file (log_file_name, log_file_suffix);
 	    }
@@ -1863,26 +1935,37 @@ er_log (int err_id)
     }
 
 #if defined (SERVER_MODE)
-  {
-    const char *prog_name = NULL;
-    const char *user_name = NULL;
-    const char *host_name = NULL;
-    int pid = 0;
+  if (log_fh == &er_Cas_msglog_fh)
+    {
+      /* the line a CAS process wrote: its transaction index, the session's */
+      tran_index = thread_get_thread_entry_info ()->tran_index;
+      ret = snprintf (more_info, sizeof (more_info), ", EID = %u", er_Eid);
+      if (ret > 0)
+	{
+	  more_info_p = &more_info[0];
+	}
+    }
+  else
+    {
+      const char *prog_name = NULL;
+      const char *user_name = NULL;
+      const char *host_name = NULL;
+      int pid = 0;
 
-    if (logtb_find_client_tran_name_host_pid (tran_index, &prog_name, &user_name, &host_name, &pid) == NO_ERROR)
-      {
-	ret = snprintf (more_info, sizeof (more_info), ", CLIENT = %s:%s(%d), EID = %u",
-			host_name ? host_name : "unknown", prog_name ? prog_name : "unknown", pid, er_Eid);
-      }
-    else
-      {
-	ret = snprintf (more_info, sizeof (more_info), ", EID = %u", er_Eid);
-      }
-    if (ret > 0)
-      {
-	more_info_p = &more_info[0];
-      }
-  }
+      if (logtb_find_client_tran_name_host_pid (tran_index, &prog_name, &user_name, &host_name, &pid) == NO_ERROR)
+	{
+	  ret = snprintf (more_info, sizeof (more_info), ", CLIENT = %s:%s(%d), EID = %u",
+			  host_name ? host_name : "unknown", prog_name ? prog_name : "unknown", pid, er_Eid);
+	}
+      else
+	{
+	  ret = snprintf (more_info, sizeof (more_info), ", EID = %u", er_Eid);
+	}
+      if (ret > 0)
+	{
+	  more_info_p = &more_info[0];
+	}
+    }
 #else /* SERVER_MODE */
 #if defined (SA_MODE)
   tran_index = TM_TRAN_INDEX ();

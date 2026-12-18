@@ -449,6 +449,8 @@ exit_server (const THREAD_ENTRY & thread_ref, bool aborted)
 	  /* as return_error_to_client: the reset table closes a normal client on a standby at its next boundary */
 	  thread_ref.conn_entry->reset_on_commit = true;
 	}
+      /* the client got the error in the reply and logged it in its own log */
+      er_log_returned ();
     }
   er_stmt_fail_server_exit ();
 #else

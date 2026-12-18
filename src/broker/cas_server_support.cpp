@@ -404,6 +404,12 @@ cas_server_session_log_begin (void)
 	{
 	  cas_Log_lease_fd = fd;
 	  shm_as_index = index;
+	  /* the error log the CAS process of this index had: no other session of the broker writes it */
+	  if ((std::size_t) snprintf (path, sizeof (path), "%s/%s_%d.err", CAS_SHM_CFG (err_log_dir), broker_name,
+				      index + 1) < sizeof (path))
+	    {
+	      er_set_cas_msglog (path);
+	    }
 #if defined (CUBRID_UNIT_TEST_ENABLED)
 	  bridge_lease_next = index + 1;
 #endif
@@ -445,6 +451,8 @@ cas_server_session_slot_end (void)
       cas_log_timer_final ();
       CON_STATUS_LOCK_DESTROY (&cas_As_slot);
       as_info = NULL;
+      /* before the lease: the next session of this index opens the file again */
+      er_set_cas_msglog (NULL);
       if (cas_Log_lease_fd >= 0)
 	{
 	  close (cas_Log_lease_fd);

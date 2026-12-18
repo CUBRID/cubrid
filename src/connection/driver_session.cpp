@@ -831,6 +831,7 @@ namespace cubconn
       csql_body_reset_thread ();
       ux_adopted_password_forget ();
       unset_xa_prepare_flag ();
+      er_set_cas_msglog (NULL);
       memset (&err_info, 0, sizeof (err_info));	/* a failed login's error is not the next session's */
       session_Entry_manager.recycle_context (*entry_p);
       entry_p->type = TT_SERVER;
