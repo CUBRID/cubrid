@@ -6223,7 +6223,7 @@ TEST (MasterAdoptPath, Follow)
   unit_test_set_step_hook (&on_step);
 
   std::string why;
-  std::size_t followed;
+  std::size_t followed = 0;
   bool exit_after_verdict = false;	// the run ends after the verdict (a planted deadlock at the path's end)
   bool holds;
   {
