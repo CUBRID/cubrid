@@ -434,7 +434,7 @@ proxy_handler_process_cas_response (T_PROXY_EVENT * event_p)
       error = proxy_handler_process_cas_error (event_p);
       if (error)
 	{
-	  proxy_event_free (event_p);
+	  /* proxy_handler_process_cas_error () has freed the event */
 	  event_p = NULL;
 	  goto end;
 	}
