@@ -11365,14 +11365,16 @@ not_permitted:
 
 /*
  * pt_semi_anti_do_not_fold_pre () - walk helper: set the do_not_fold flag of each expression of an ON condition
- *      that is not a constant.
+ *      that is not a constant, and mark the ones it sets with semi_anti_do_not_fold.
  */
 static PT_NODE *
 pt_semi_anti_do_not_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  if ((node->node_type == PT_EXPR || node->node_type == PT_FUNCTION) && !pt_is_const_expr_node (node))
+  if ((node->node_type == PT_EXPR || node->node_type == PT_FUNCTION) && !node->flag.do_not_fold
+      && !pt_is_const_expr_node (node))
     {
       node->flag.do_not_fold = 1;
+      node->flag.semi_anti_do_not_fold = 1;
     }
 
   return node;
@@ -11480,7 +11482,8 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
       }
 
       /* a create/alter view and a trigger store the query printed after the semantic check, and each use checks (1) on
-       * that text again: keep the ON condition as written (CBRD-28792) */
+       * that text again: keep the ON condition as written (CBRD-28792). a trigger also runs that query, so
+       * pt_compile_trigger_stmt () clears the flags after printing it */
       if (stmt->flag.do_not_replace_orderby || parser->flag.is_parsing_trigger)
 	{
 	  (void) parser_walk_tree (parser, spec->info.spec.on_cond, pt_semi_anti_do_not_fold_pre, NULL, NULL, NULL);
