@@ -64,7 +64,7 @@ extern void prepare_column_info_set (T_NET_BUF * net_buf, char ut, short scale, 
 				     const char *col_name, const char *default_value, char auto_increment,
 				     char unique_key, char primary_key, char reverse_index, char reverse_unique,
 				     char foreign_key, char shared, const char *attr_name, const char *class_name,
-				     char is_non_null, T_BROKER_VERSION client_version);
+				     char is_non_null, T_BROKER_VERSION client_version, int is_invisible);
 
 typedef struct cas_error_log_handle_context_s CAS_ERROR_LOG_HANDLE_CONTEXT;
 struct cas_error_log_handle_context_s
