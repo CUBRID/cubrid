@@ -56,6 +56,8 @@
 #include "xasl.h"
 #include "query_hash_join.h"
 #include "query_hash_scan.h"
+#include "runtime_memory.h"
+#include "work_memory.h"
 #include "statistics.h"
 #include "px_scan.hpp"
 #include "bit.h"		/* bit64_count_ones */
@@ -247,7 +249,8 @@ static int scan_key_compare (DB_VALUE * val1, const DOMAIN_KEY_BOUND * bound1, D
 static SCAN_CODE scan_build_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_next_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_hash_probe_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, QFILE_TUPLE * tuple);
-static HASH_METHOD check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_type);
+static HASH_METHOD check_hash_list_scan (THREAD_ENTRY * thread_p, LLIST_SCAN_ID * llsidp, int *val_cnt,
+					 int hash_list_scan_type);
 
 /*
  * scan_init_iss () - initialize index skip scan structure
@@ -3957,9 +3960,10 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   /* regulator variable list for build, probe */
   llsidp->hlsid.build_regu_list = regu_list_build;
   llsidp->hlsid.probe_regu_list = regu_list_probe;
+  memset (&llsidp->hlsid.wm_area, 0, sizeof (llsidp->hlsid.wm_area));
 
   /* check if hash list scan is possible? */
-  llsidp->hlsid.hash_list_scan_type = check_hash_list_scan (llsidp, &val_cnt, hash_list_scan_yn);
+  llsidp->hlsid.hash_list_scan_type = check_hash_list_scan (thread_p, llsidp, &val_cnt, hash_list_scan_yn);
   if (llsidp->hlsid.hash_list_scan_type != HASH_METH_NOT_USE)
     {
       bool on_trace;
@@ -3992,7 +3996,17 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 	  llsidp->hlsid.memory.hash_table = mht_create_hls ("Hash List Scan", llsidp->list_id->tuple_cnt, NULL, NULL);
 	  if (llsidp->hlsid.memory.hash_table == NULL)
 	    {
+	      workmem_area_release (&llsidp->hlsid.wm_area);
 	      return S_ERROR;
+	    }
+	  if (llsidp->hlsid.wm_area.registered)
+	    {
+	      size_t est_bytes = (size_t) llsidp->list_id->page_cnt * (size_t) DB_PAGESIZE;
+	      if (est_bytes == 0)
+		{
+		  est_bytes = (size_t) llsidp->list_id->tuple_cnt * 64;
+		}
+	      (void) workmem_area_set_used (&llsidp->hlsid.wm_area, est_bytes);
 	    }
 	}
       /* alloc temp key */
@@ -5264,6 +5278,7 @@ scan_free_hash_list_scan (THREAD_ENTRY * thread_p, HASH_LIST_SCAN * hlsid_p)
       assert_release_error (false);
       break;
     }
+  workmem_area_release (&hlsid_p->wm_area);
 }
 
 /*
@@ -7701,24 +7716,58 @@ scan_bitmap_marks::~scan_bitmap_marks ()
 	}
     }
   delete[] m_bm_workers;
+  if (m_bm_qctx != nullptr)
+    {
+      rtmem_qctx_detach (m_bm_qctx);
+      m_bm_qctx = nullptr;
+    }
 }
 
 scan_bitmap_table::~scan_bitmap_table ()
 {
-  free (e);
-  free (b);
+  if (qctx != nullptr)
+    {
+      HL_HEAPID hid = rtmem_qctx_to_heap_id (qctx);
+      if (e != nullptr)
+	{
+	  (void) rtmem_free (hid, e);
+	  e = nullptr;
+	}
+      if (b != nullptr)
+	{
+	  (void) rtmem_free (hid, b);
+	  b = nullptr;
+	}
+    }
+  else
+    {
+      db_private_free_and_init (NULL, e);
+      db_private_free_and_init (NULL, b);
+    }
 }
 
 int
-scan_bitmap_table::init (int entries, int buckets)
+scan_bitmap_table::init (int entries, int buckets, struct rtmem_query_ctx *qctx_p)
 {
-  e = (scan_bitmap_entry *) malloc (sizeof (scan_bitmap_entry) * entries);
-  b = (std::uint16_t *) calloc (buckets, sizeof (std::uint16_t));
+  size_t e_bytes = sizeof (scan_bitmap_entry) * entries;
+  size_t b_bytes = sizeof (std::uint16_t) * buckets;
+  qctx = qctx_p;
+  if (qctx != nullptr)
+    {
+      e = (scan_bitmap_entry *) rtmem_qctx_alloc (qctx, e_bytes);
+      b = (std::uint16_t *) rtmem_qctx_alloc (qctx, b_bytes);
+    }
+  else
+    {
+      e = (scan_bitmap_entry *) db_private_alloc (NULL, e_bytes);
+      b = (std::uint16_t *) db_private_alloc (NULL, b_bytes);
+    }
   if (e == nullptr || b == nullptr)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (scan_bitmap_entry) * entries);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, e_bytes);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  memset (b, 0, b_bytes);
   n = 0;
   cap = entries;
   nb = buckets;
@@ -8083,7 +8132,7 @@ scan_bitmap_marks::load (THREAD_ENTRY *thread_p, scan_bitmap_worker *w, std::uin
   }
   if (table.e == nullptr)
     {
-      error_code = table.init (m_bm_cap, m_bm_buckets);
+      error_code = table.init (m_bm_cap, m_bm_buckets, m_bm_qctx);
       if (error_code != NO_ERROR)
 	{
 	  return error_code;
@@ -8346,6 +8395,14 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
   int error_code;
 
   m_bm_query_id = query_id;
+  if (query_id != NULL_QUERY_ID)
+    {
+      m_bm_qctx = qmgr_get_query_ctx (thread_p, query_id);
+      if (m_bm_qctx != nullptr)
+	{
+	  rtmem_qctx_attach (m_bm_qctx);
+	}
+    }
   /* The sector list below misses every page allocated after it. With the statement's snapshot taken first, the
    * rows on those pages all belong to transactions the snapshot does not see, so a mark outside the list is
    * dropped. */
@@ -8398,7 +8455,7 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
 	}
       for (int i = 0; i < m_bm_nworkers && error_code == NO_ERROR; i++)
 	{
-	  error_code = m_bm_workers[i].tbl.init (m_bm_cap, m_bm_buckets);
+	  error_code = m_bm_workers[i].tbl.init (m_bm_cap, m_bm_buckets, m_bm_qctx);
 	  m_bm_workers[i].rec.chain.assign (m_bm_nparts, scan_bitmap_chain { VPID_INITIALIZER, VPID_INITIALIZER, 0, 0 });
 	  m_bm_workers[i].rec.batch.reserve (SCAN_BITMAP_BATCH);
 	  m_bm_workers[i].rec.where.reserve (SCAN_BITMAP_BATCH);
@@ -11765,7 +11822,7 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
 		  len += strlen (agl->agg_index_name) + 2;	/* for ", " */
 		}
 
-	      agl_index = (char *) malloc (len);
+	      agl_index = (char *) db_private_alloc (NULL, len);
 	      if (agl_index == NULL)
 		{
 		  trace_json_decref (scan);
@@ -11785,7 +11842,7 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
 		    }
 		}
 	      trace_json_object_set_new (scan, "agl", trace_json_string (agl_index));
-	      free (agl_index);
+	      db_private_free (NULL, agl_index);
 	    }
 
 	  if (scan_id->scan_stats.noscan)
@@ -12501,11 +12558,12 @@ scan_hash_probe_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, QFILE_TUPLE * 
  *      6. list file from dptr is not allowed
 */
 static HASH_METHOD
-check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_yn)
+check_hash_list_scan (THREAD_ENTRY * thread_p, LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_yn)
 {
   int build_cnt;
   regu_variable_list_node *build, *probe;
   UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+  HASH_METHOD method;
 
   assert (hash_list_scan_yn == 0 || hash_list_scan_yn == 1);
   /* no_hash_list_scan sql hint check, or key pairs XASL generation found no domain for */
@@ -12544,5 +12602,19 @@ check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_y
       return HASH_METH_NOT_USE;
     }
 
-  return qdata_hash_scan_method (llsidp->list_id, mem_limit);
+  {
+    workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+    size_t grant_bytes = workmem_area_acquire (&llsidp->hlsid.wm_area, true, 0, (size_t) mem_limit, acc);
+    if (grant_bytes == 0)
+      {
+	workmem_area_release (&llsidp->hlsid.wm_area);
+	return HASH_METH_NOT_USE;
+      }
+    method = qdata_hash_scan_method (llsidp->list_id, (UINT64) grant_bytes);
+    if (method == HASH_METH_NOT_USE || method == HASH_METH_HASH_FILE)
+      {
+	workmem_area_release (&llsidp->hlsid.wm_area);
+      }
+    return method;
+  }
 }

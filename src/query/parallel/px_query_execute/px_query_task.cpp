@@ -24,6 +24,7 @@
 #include "log_impl.h"
 #include "perf_monitor.h"
 #include "query_executor.h"
+#include "runtime_memory.h"
 
 #if !defined(NDEBUG)
 #include <unistd.h>
@@ -104,6 +105,7 @@ namespace parallel_query_execute
     int err_code = NO_ERROR;
     bool is_list_id_exists = false;
     bool is_on_root_thread = false;
+    bool is_outer_worker = false;
     bool uses_px_stats = false;
     QFILE_LIST_ID list_id;
     UINT64 old_fetches = 0, old_ioreads = 0, old_fetch_time = 0;
@@ -132,6 +134,11 @@ namespace parallel_query_execute
     cur_thread_p->trace_plan_detail = parent_thread_p->trace_plan_detail;
     cur_thread_p->m_px_orig_thread_entry = parent_thread_p;
     is_on_root_thread = cur_thread_p == parent_thread_p;
+    is_outer_worker = !is_on_root_thread && px_orig_thread_entry == nullptr;
+    rtmem_worker_guard mem_guard ((!is_on_root_thread) ? cur_thread_p->private_heap_id : 0,
+				  (!is_on_root_thread) ? rtmem_heap_get_account (parent_thread_p->private_heap_id)
+				  : nullptr,
+				  nullptr, is_outer_worker);
     new_xasl_state = qexec_deep_copy_xasl_state (cur_thread_p, xasl_state);
     if (new_xasl_state == nullptr && er_errid () == NO_ERROR)
       {
@@ -255,6 +262,7 @@ namespace parallel_query_execute
     cur_thread_p->m_px_orig_thread_entry = px_orig_thread_entry;
     cur_thread_p->m_uses_px_stats = uses_px_stats;
     qexec_free_xasl_state (cur_thread_p, new_xasl_state);
+    mem_guard.release ();
 #if !defined(NDEBUG)
     er_log_debug (ARG_FILE_LINE, "thread %8ld ends xasl : %3d",
 		  syscall (SYS_gettid), xasl->header.id);

@@ -25,6 +25,9 @@
 
 #include "regu_var.hpp"
 #include "system.h"		/* HL_HEAPID */
+#if defined (SERVER_MODE) || defined (SA_MODE)
+#include "work_memory.h"
+#endif
 
 #define HASH_LIST_SCAN_DUMP_HASH_TABLE 0
 #define HASH_LIST_SCAN_DUMP_FILE_HASH 0
@@ -127,6 +130,7 @@ struct hash_list_scan
   };
   HASH_METHOD hash_list_scan_type;	/* IN_MEM, HYBRID or HASH_FILE */
   unsigned int curr_hash_key;	/* current hash key */
+  workmem_area_t wm_area;	/* tunable work memory reservation for hash list scan */
 };
 
 HASH_METHOD qdata_hash_scan_method (const QFILE_LIST_ID * list_id, const UINT64 mem_limit);

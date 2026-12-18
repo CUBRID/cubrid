@@ -1,0 +1,76 @@
+/*
+ * Copyright 2008 Search Solution Corporation
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * work_memory.h - Decoupled global work memory manager (AUTO/MANUAL policy,
+ *                 lock-free pre-reservation, pull-based global_bound shrink)
+ */
+
+#ifndef _WORK_MEMORY_H_
+#define _WORK_MEMORY_H_
+
+#include "config.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#include "runtime_memory.h"
+
+typedef enum workmem_policy
+{
+  WORKMEM_POLICY_AUTO = 0,
+  WORKMEM_POLICY_MANUAL = 1
+} workmem_policy_t;
+
+typedef struct workmem_area
+{
+  bool registered;
+  bool counted_in_auto;		/* true if acquire incremented active_workareas / granted_bytes */
+  bool backed_by_heap;		/* true if operator allocates from db_private_alloc / query_ctx (already in untunable) */
+  size_t floor_bytes;
+  size_t op_max_bytes;
+  size_t grant_bytes;
+  size_t used_bytes;		/* exact operator-reported used bytes */
+  size_t reported_used_bytes;	/* last byte count flushed to global/account atomics (4 KiB batched) */
+  rtmem_query_account_t *account;
+} workmem_area_t;
+
+/* Global lifecycle & parameter refresh */
+extern void workmem_initialize (void);
+extern void workmem_finalize (void);
+extern void workmem_refresh_config (void);
+extern workmem_policy_t workmem_get_policy (void);
+
+/* Workarea budget API for tunable operators.
+ * Set backed_by_heap=true for operators allocating through db_private_alloc/query_ctx so
+ * their bytes are not double-counted into both untunable and tunable global totals. */
+extern size_t workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
+				    size_t floor_bytes, size_t op_max_bytes, rtmem_query_account_t * account);
+/* Pull-check global_bound; shrinks area->grant_bytes if global_bound dropped and returns new grant. */
+extern size_t workmem_area_check_grant (workmem_area_t * area);
+/* Report actual tunable usage change (batched at 4 KiB to global/account atomics); returns true if within grant. */
+extern bool workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes);
+extern bool workmem_area_add_used (workmem_area_t * area, int64_t delta_bytes);
+extern void workmem_area_release (workmem_area_t * area);
+
+/* Tunable buffer alloc/free backed by thread runtime segment pool (no double-count into untunable). */
+extern void *workmem_buf_alloc (workmem_area_t * area, size_t size);
+extern void workmem_buf_free (workmem_area_t * area, void *ptr, size_t size);
+
+#endif /* _WORK_MEMORY_H_ */

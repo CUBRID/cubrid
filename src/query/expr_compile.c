@@ -387,7 +387,7 @@ expr_build_ctx_end (EXPR_BUILD_CTX * bctx)
     }
   if (bctx->own_memo.ents != NULL)
     {
-      free_and_init (bctx->own_memo.ents);
+      db_private_free_and_init (NULL, bctx->own_memo.ents);
     }
   bctx->own_memo.n = bctx->own_memo.cap = 0;
 }
@@ -417,7 +417,8 @@ expr_nest_memo_add (EXPR_NEST_MEMO * memo, const REGU_VARIABLE * regu, EXPR_PROG
   if (memo->n >= memo->cap)
     {
       const int cap = (memo->cap > 0) ? memo->cap * 2 : 16;
-      EXPR_NEST_MEMO_ENT *ents = (EXPR_NEST_MEMO_ENT *) realloc (memo->ents, sizeof (EXPR_NEST_MEMO_ENT) * cap);
+      EXPR_NEST_MEMO_ENT *ents =
+	(EXPR_NEST_MEMO_ENT *) db_private_realloc (NULL, memo->ents, sizeof (EXPR_NEST_MEMO_ENT) * cap);
 
       if (ents == NULL)
 	{
@@ -2815,7 +2816,7 @@ expr_stream_domain (const EXPR_COMPILE_ENV * env, const TP_DOMAIN * domain)
   size = or_packed_domain_size (packed, 0);
   if (size > (int) sizeof (stack_buf))
     {
-      buf = (char *) malloc (size);
+      buf = (char *) db_private_alloc (NULL, size);
       if (buf == NULL)
 	{
 	  /* no key: two equal domains then miss each other, never meet wrongly */
@@ -2826,7 +2827,7 @@ expr_stream_domain (const EXPR_COMPILE_ENV * env, const TP_DOMAIN * domain)
   (void) or_unpack_domain (buf, &out, &is_null);
   if (buf != (char *) stack_buf)
     {
-      free_and_init (buf);
+      db_private_free_and_init (NULL, buf);
     }
   return (out != NULL) ? out : domain;
 }
@@ -3365,7 +3366,7 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
   bool has_compiled_side;
 
   /* the operand steps of the comparison leaves build into one program the tree owns */
-  bctx = (EXPR_BUILD_CTX *) malloc (sizeof (EXPR_BUILD_CTX));
+  bctx = (EXPR_BUILD_CTX *) db_private_alloc (NULL, sizeof (EXPR_BUILD_CTX));
   if (bctx == NULL)
     {
       return NULL;
@@ -3378,7 +3379,7 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
     {
       expr_build_free_preds (bctx);
       expr_build_ctx_end (bctx);
-      free_and_init (bctx);
+      db_private_free_and_init (NULL, bctx);
       return NULL;
     }
   has_compiled_side = expr_scan_pred_has_compiled_side (pred);
@@ -3390,7 +3391,7 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
        * make the same calls eval_pred_comp0 () makes: pure indirection, dropped */
       expr_pred_free (pred);
       expr_build_ctx_end (bctx);
-      free_and_init (bctx);
+      db_private_free_and_init (NULL, bctx);
       return NULL;
     }
   if (has_compiled_side)
@@ -3402,14 +3403,14 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
 	   * encoded indexes are meaningless without a program, so the filter stays interpreted */
 	  expr_pred_free (pred);
 	  expr_build_ctx_end (bctx);
-	  free_and_init (bctx);
+	  db_private_free_and_init (NULL, bctx);
 	  return NULL;
 	}
       expr_scan_pred_share_build (bctx, pred);
     }
   expr_pred_bind (pred);
   expr_build_ctx_end (bctx);
-  free_and_init (bctx);
+  db_private_free_and_init (NULL, bctx);
   return pred;
 }
 
@@ -7883,7 +7884,7 @@ expr_prog_compile_roots_ex (const EXPR_COMPILE_ENV * env, REGU_VARIABLE ** roots
 {
   /* the build context is a page-plus of scratch arrays: too big for a server worker's
    * stack, and compilation happens once per execution, so it lives on the heap */
-  EXPR_BUILD_CTX *bctx = (EXPR_BUILD_CTX *) malloc (sizeof (EXPR_BUILD_CTX));
+  EXPR_BUILD_CTX *bctx = (EXPR_BUILD_CTX *) db_private_alloc (NULL, sizeof (EXPR_BUILD_CTX));
   EXPR_PROG *prog;
 
   if (bctx == NULL)
@@ -7893,7 +7894,7 @@ expr_prog_compile_roots_ex (const EXPR_COMPILE_ENV * env, REGU_VARIABLE ** roots
   prog = expr_prog_compile_roots_impl (bctx, env, roots, in_roots, allow_fallback_roots, allow_wired_only,
 				       only_compute_roots, root_idx_out, share_spec, force_nest_depth);
   expr_build_ctx_end (bctx);
-  free_and_init (bctx);
+  db_private_free_and_init (NULL, bctx);
   return prog;
 }
 
@@ -8392,7 +8393,7 @@ expr_agg_prog_image_at_generation (const cubxasl::aggregate_list_node * agg_list
     {
       return 0;
     }
-  bases = (int *) malloc (sizeof (int) * expr_agg_count (agg_list));
+  bases = (int *) db_private_alloc (NULL, sizeof (int) * expr_agg_count (agg_list));
   if (bases == NULL)
     {
       return -1;
@@ -8404,7 +8405,7 @@ expr_agg_prog_image_at_generation (const cubxasl::aggregate_list_node * agg_list
   env.share_pred = NULL;
   env.nest_memo = NULL;
   n = expr_agg_roots (&env, agg_list, buildvalue, roots, bases);
-  free_and_init (bases);
+  db_private_free_and_init (NULL, bases);
   if (n <= 0)
     {
       return 0;
@@ -9098,14 +9099,14 @@ expr_node_table_add (EXPR_NODE_TABLE * t, const void *node, bool is_pred)
 	  t->failed = true;
 	  return;
 	}
-      nodes = (const void **) realloc (t->node, sizeof (void *) * cap);
+      nodes = (const void **) db_private_realloc (NULL, t->node, sizeof (void *) * cap);
       if (nodes == NULL)
 	{
 	  t->failed = true;
 	  return;
 	}
       t->node = nodes;
-      is_pred_arr = (unsigned char *) realloc (t->is_pred, cap);
+      is_pred_arr = (unsigned char *) db_private_realloc (NULL, t->is_pred, cap);
       if (is_pred_arr == NULL)
 	{
 	  t->failed = true;
@@ -9219,9 +9220,9 @@ expr_node_table_build (EXPR_NODE_TABLE * t, REGU_VARIABLE * const *roots, int n_
 static void
 expr_node_table_free (EXPR_NODE_TABLE * t)
 {
-  free_and_init (t->node);
-  free_and_init (t->is_pred);
-  free_and_init (t->by_addr);
+  db_private_free_and_init (NULL, t->node);
+  db_private_free_and_init (NULL, t->is_pred);
+  db_private_free_and_init (NULL, t->by_addr);
 }
 
 static int
@@ -9247,7 +9248,7 @@ expr_node_table_find (EXPR_NODE_TABLE * t, const void *node)
     {
       int i;
 
-      t->by_addr = (EXPR_NODE_ORD *) malloc (sizeof (EXPR_NODE_ORD) * MAX (1, t->n));
+      t->by_addr = (EXPR_NODE_ORD *) db_private_alloc (NULL, sizeof (EXPR_NODE_ORD) * MAX (1, t->n));
       if (t->by_addr == NULL)
 	{
 	  return -1;

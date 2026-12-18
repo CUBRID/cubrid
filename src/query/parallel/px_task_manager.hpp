@@ -28,6 +28,7 @@
 
 #include "error_context.hpp"		/* cuberr::context */
 #include "px_worker_manager.hpp"	/* parallel_query::worker_manager */
+#include "runtime_memory.h"
 #include "storage_common.h"		/* NULL_TRAN_INDEX */
 #include "thread_entry.hpp"		/* cubthread::entry */
 #include "thread_entry_task.hpp"	/* cubthread::entry_task */
@@ -85,6 +86,14 @@ namespace parallel_query
     public:
       inline task_execution_guard (cubthread::entry &thread_ref, task_manager &task_manager)
 	: m_thread_ref (thread_ref)
+	, m_prev_orig_thread_entry (thread_ref.m_px_orig_thread_entry)
+	, m_mem_guard ((&thread_ref != &task_manager.get_main_thread_ref ()) ? thread_ref.private_heap_id : 0,
+		       (&thread_ref != &task_manager.get_main_thread_ref ())
+		       ? rtmem_heap_get_account (task_manager.get_main_thread_ref ().private_heap_id)
+		       : nullptr,
+		       nullptr,
+		       (&thread_ref != &task_manager.get_main_thread_ref ())
+		       && (thread_ref.m_px_orig_thread_entry == nullptr))
       {
 	cubthread::entry &main_thread_ref = task_manager.get_main_thread_ref ();
 
@@ -103,12 +112,15 @@ namespace parallel_query
       {
 	m_thread_ref.conn_entry = nullptr;
 	m_thread_ref.on_trace = false;
+	m_thread_ref.m_px_orig_thread_entry = m_prev_orig_thread_entry;
 
 	m_thread_ref.pop_resource_tracks ();
       }
 
     protected:
       cubthread::entry &m_thread_ref;
+      cubthread::entry *m_prev_orig_thread_entry;
+      rtmem_worker_guard m_mem_guard;
   };
 } /* namespace parallel_query */
 

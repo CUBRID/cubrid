@@ -26,6 +26,7 @@
 #include "log_impl.h"
 #include "perf_monitor.h"	/* pstat_Metadata, PSTAT_...*/
 #include "porting.h"
+#include "runtime_memory.h"
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
 
@@ -78,6 +79,8 @@ namespace cubthread
     context.private_lru_index = -1;
     context.m_is_private_lru_enabled = false;
 #if defined (SERVER_MODE)
+    rtmem_heap_bind_account (context.private_heap_id, NULL);
+    rtmem_heap_trim_idle (context.private_heap_id);
     context.m_status = entry::status::TS_FREE;
     context.resume_status = THREAD_RESUME_NONE;
     context.m_px_orig_thread_entry = NULL;
@@ -101,6 +104,8 @@ namespace cubthread
     context.wait_msecs_override = LK_WAIT_NOT_OVERRIDDEN;
     context.private_lru_index = -1;
 #if defined (SERVER_MODE)
+    rtmem_heap_clear (context.private_heap_id);
+    rtmem_heap_bind_account (context.private_heap_id, NULL);
     context.resume_status = THREAD_RESUME_NONE;
     context.shutdown = false;
     context.m_px_orig_thread_entry = NULL;

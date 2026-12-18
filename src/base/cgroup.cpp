@@ -19,6 +19,7 @@
  * cgroup.cpp - get information about cgroup
  */
 
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 
@@ -530,6 +531,73 @@ namespace os::cgroup
 	  ctx.effective = std::move (v1.effective);
 	}
       return ctx;
+    }
+  }
+
+  namespace memory
+  {
+    static std::optional<std::uint64_t> read_limit_file (const std::filesystem::path &file_path)
+    {
+      std::ifstream file (file_path);
+      std::string token;
+      if (!file || ! (file >> token) || token == "max")
+	{
+	  return std::nullopt;
+	}
+      char *endp = nullptr;
+      unsigned long long val = std::strtoull (token.c_str (), &endp, 10);
+      if (endp == token.c_str () || val == 0)
+	{
+	  return std::nullopt;
+	}
+      return static_cast<std::uint64_t> (val);
+    }
+
+    static std::optional<std::uint64_t> walk_min (const std::filesystem::path &mountpoint,
+	const std::optional<std::filesystem::path> &relative, const std::filesystem::path &root, const char *filename)
+    {
+      std::filesystem::path path = make_path (mountpoint, relative, root);
+      std::optional<std::uint64_t> best;
+      bool flag = true;
+      while (path != mountpoint || flag)
+	{
+	  auto v = read_limit_file (path / filename);
+	  if (v && (!best || *v < *best))
+	    {
+	      best = *v;
+	    }
+	  if (path == mountpoint)
+	    {
+	      flag = false;
+	    }
+	  else
+	    {
+	      std::filesystem::path parent = path.parent_path ();
+	      if (parent == path)
+		{
+		  break;
+		}
+	      path = parent;
+	    }
+	}
+      return best;
+    }
+
+    std::optional<std::uint64_t> limit ()
+    {
+      std::filesystem::path root;
+      if (auto mp = cgroup::mountpoint_v2 (&root))
+	{
+	  if (auto v2 = walk_min (*mp, cgroup::relative_v2 (), root, "memory.max"))
+	    {
+	      return v2;
+	    }
+	}
+      if (auto mp = cgroup::mountpoint_v1 ("memory", &root))
+	{
+	  return walk_min (*mp, cgroup::relative_v1 ("memory"), root, "memory.limit_in_bytes");
+	}
+      return std::nullopt;
     }
   }
 }

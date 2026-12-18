@@ -39,6 +39,7 @@
 #include "heap_file.h"				/* heap_attrinfo_end */
 #include "file_manager.h"			/* file_get_num_user_pages */
 #include "system_parameter.h"			/* prm_get_integer_value */
+#include "runtime_memory.h"
 #include "thread_manager.hpp"			/* cubthread::system_core_count */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -1876,9 +1877,12 @@ namespace parallel_scan
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
   int manager<result_type, ST>::start_tasks()
   {
+    assert (m_query_entry != nullptr && m_query_entry->qctx != nullptr);
+    rtmem_query_ctx_t *qctx = m_query_entry->qctx;
     for (int i = 0; i < m_parallelism; i++)
       {
-	task<result_type, ST> *task_p = (task<result_type, ST> *) malloc (sizeof (task<result_type, ST>));
+	task<result_type, ST> *task_p =
+		(task<result_type, ST> *) rtmem_qctx_alloc (qctx, sizeof (task<result_type, ST>));
 	if (task_p == nullptr)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (task<result_type, ST>));

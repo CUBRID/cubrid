@@ -610,8 +610,12 @@ enum param_id
 
   PRM_ID_HA_APPLY_WORKER_COUNT,
 
+  PRM_ID_RUNTIME_MEMORY_TARGET,
+  PRM_ID_RUNTIME_MEMORY_LIMIT,
+  PRM_ID_WORK_MEMORY_POLICY,
+
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_HA_APPLY_WORKER_COUNT
+  PRM_LAST_ID = PRM_ID_WORK_MEMORY_POLICY
 };
 typedef enum param_id PARAM_ID;
 

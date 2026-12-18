@@ -35,6 +35,8 @@
 #include "list_file.h"
 #include "storage_common.h"
 #include "thread_compat.hpp"
+#include "runtime_memory.h"
+#include "work_memory.h"
 
 // forward definitions
 struct xasl_cache_ent;
@@ -86,6 +88,8 @@ struct qmgr_temp_file
   QMGR_TEMP_FILE_MEMBUF_TYPE membuf_type;
   bool preserved;		/* if temp file is preserved */
   bool tde_encrypted;		/* whether the file of temp_vfid has to be encrypted when flushing (TDE) */
+  rtmem_query_ctx_t *qctx;	/* non-NULL when allocated from query_ctx */
+  size_t alloc_bytes;		/* total bytes allocated for this temp file + membuf */
 };
 
 /*
@@ -142,9 +146,11 @@ struct qmgr_query_entry
 						 * the stream its parallel workers unpack again (NULL for a cached
 						 * clone) */
   unsigned int alloc_no;	/* incremented on every retrieval from the free list (qmgr_allocate_query_entry()) */
+  rtmem_query_ctx_t *qctx;	/* query-lifetime runtime memory context */
 };
 
 extern QMGR_QUERY_ENTRY *qmgr_get_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int trans_ind);
+extern rtmem_query_ctx_t *qmgr_get_query_ctx (THREAD_ENTRY * thread_p, QUERY_ID query_id);
 extern int qmgr_allocate_tran_entries (THREAD_ENTRY * thread_p, int trans_cnt);
 extern void qmgr_dump (void);
 extern int qmgr_initialize (THREAD_ENTRY * thread_p);

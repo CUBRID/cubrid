@@ -1,0 +1,212 @@
+/*
+ * Copyright 2008 Search Solution Corporation
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * runtime_memory.h - Server runtime memory allocator (thread-local heaps,
+ *                    bump subheaps, query-lifetime contexts, query accounts,
+ *                    and two-stage hard-limit enforcement)
+ */
+
+#ifndef _RUNTIME_MEMORY_H_
+#define _RUNTIME_MEMORY_H_
+
+#include "config.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#include "porting.h"
+
+/*
+ * Heap ID tagging convention (stored in THREAD_ENTRY::private_heap_id / HL_HEAPID):
+ *   0                       -> global system malloc/free (shared caches, long-lived state)
+ *   1 (RTMEM_SYS_MALLOC_ID) -> optdebug use_system_malloc=yes pass-through
+ *   even non-zero pointer   -> rtmem_heap_t * (thread-local request-lifetime runtime heap)
+ *   odd pointer (> 1)       -> (rtmem_query_ctx_t *)(heap_id & ~1) (query-lifetime context)
+ */
+#define RTMEM_SYS_MALLOC_ID   ((UINTPTR) 1)
+#define RTMEM_QCTX_TAG_BIT    ((UINTPTR) 1)
+
+/* Forward declarations */
+typedef struct rtmem_heap rtmem_heap_t;
+typedef struct rtmem_subheap rtmem_subheap_t;
+typedef struct rtmem_query_ctx rtmem_query_ctx_t;
+typedef struct rtmem_qctx_shard rtmem_qctx_shard_t;
+
+/* Combined per-query memory account (coordinator + parallel workers + query_ctx). */
+typedef struct rtmem_query_account
+{
+  int64_t untunable_bytes;	/* atomic */
+  int64_t tunable_bytes;	/* atomic: sum of active workareas in this query */
+  uint32_t abort_req;		/* atomic: set by Stage 2 hard-limit enforcement */
+  uint32_t active;		/* atomic: 1 while registered */
+  int tran_index;
+  uint32_t refcount;		/* atomic: 1 owner + bound heaps + active workareas */
+  struct rtmem_query_account *prev;
+  struct rtmem_query_account *next;
+} rtmem_query_account_t;
+
+/* Compatibility alias so operator headers need not rename the account pointer type. */
+typedef rtmem_query_account_t workmem_query_account_t;
+
+typedef void (*rtmem_pressure_cb_t) (void);
+
+/* Inline helpers for heap ID classification */
+static inline bool
+rtmem_is_qctx_heap_id (UINTPTR heap_id)
+{
+  return (heap_id > RTMEM_SYS_MALLOC_ID) && ((heap_id & RTMEM_QCTX_TAG_BIT) != 0);
+}
+
+static inline UINTPTR
+rtmem_qctx_to_heap_id (rtmem_query_ctx_t * qctx)
+{
+  return (qctx != NULL) ? (((UINTPTR) qctx) | RTMEM_QCTX_TAG_BIT) : (UINTPTR) 0;
+}
+
+static inline rtmem_query_ctx_t *
+rtmem_heap_id_to_qctx (UINTPTR heap_id)
+{
+  return rtmem_is_qctx_heap_id (heap_id) ? (rtmem_query_ctx_t *) (heap_id & ~RTMEM_QCTX_TAG_BIT) : NULL;
+}
+
+/* Global configuration & hard-limit pressure control (configured by work_memory) */
+extern void rtmem_set_retain_cap (size_t cap_bytes);
+extern void rtmem_set_limit_bytes (size_t limit_bytes, rtmem_pressure_cb_t on_pressure_cb);
+extern void rtmem_set_pressure_mode (bool under_pressure);
+extern bool rtmem_is_under_pressure (void);
+extern void rtmem_check_pressure_hook (void);
+
+/* Global accounting queries and updates (used by work_memory and session states) */
+extern int64_t rtmem_get_untunable_bytes (void);
+extern void rtmem_account_tunable_delta (int64_t delta_bytes);
+extern void rtmem_account_external_untunable_delta (int64_t delta_bytes);
+
+/* Query account lifecycle (owned here to keep dependency work_memory -> runtime_memory one-way) */
+extern void rtmem_account_ref (rtmem_query_account_t * acc);
+extern void rtmem_account_unref (rtmem_query_account_t * acc);
+extern void rtmem_account_add_tunable (rtmem_query_account_t * acc, int64_t delta_bytes);
+extern bool rtmem_account_is_aborted (const rtmem_query_account_t * acc);
+/* Exact count of registered accounts with abort_req != 0; 0 avoids out-of-line checks on every interrupt poll. */
+extern uint64_t g_rtmem_pending_aborts;
+extern bool rtmem_heap_is_aborted_slow (UINTPTR heap_id);
+
+static inline bool
+rtmem_heap_is_aborted_fast (UINTPTR heap_id)
+{
+#if defined (__GNUC__) || defined (__clang__)
+  if (__builtin_expect (__atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) == 0, 1))
+    {
+      return false;
+    }
+#endif
+  return rtmem_heap_is_aborted_slow (heap_id);
+}
+
+/* Tunable buffer allocation backed by the caller thread's runtime segment pool (not counted as untunable). */
+extern void *rtmem_workbuf_alloc (size_t size);
+extern void rtmem_workbuf_free (void *ptr, size_t size);
+
+/* Thread-local runtime heap API (replaces hl_lea in memory_alloc.c) */
+extern UINTPTR rtmem_heap_create (void);
+extern void rtmem_heap_clear (UINTPTR heap_id);
+extern void rtmem_heap_trim_idle (UINTPTR heap_id);
+extern void rtmem_heap_destroy (UINTPTR heap_id);
+extern void rtmem_heap_bind_account (UINTPTR heap_id, rtmem_query_account_t * account);
+extern rtmem_query_account_t *rtmem_heap_get_account (UINTPTR heap_id);
+
+/* Core allocation / reallocation / free entry points (work for both thread-local and query_ctx heap IDs) */
+extern void *rtmem_alloc (UINTPTR heap_id, size_t size);
+extern void *rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size);
+/* Returns true if ptr was freed from a thread-local heap (for optdebug rc_track), false otherwise. */
+extern bool rtmem_free (UINTPTR heap_id, void *ptr);
+
+/* Bump-allocated subheap backed by the caller thread's runtime heap (for arena-style obstack callers). */
+extern rtmem_subheap_t *rtmem_subheap_create (size_t chunk_size);
+extern void *rtmem_subheap_alloc (rtmem_subheap_t * sh, size_t size);
+extern void rtmem_subheap_destroy (rtmem_subheap_t * sh);
+
+/* Query-lifetime context (query_ctx) API: per-thread shards, O(1) shard adopt, MPSC remote_free */
+extern rtmem_query_ctx_t *rtmem_qctx_create_with_account (int tran_index);
+extern rtmem_query_account_t *rtmem_qctx_get_account (rtmem_query_ctx_t * qctx);
+extern void rtmem_qctx_attach (rtmem_query_ctx_t * qctx);
+extern void rtmem_qctx_detach (rtmem_query_ctx_t * qctx);
+extern void rtmem_qctx_adopt_detached_shards (rtmem_query_ctx_t * qctx);
+extern void rtmem_qctx_mark_abnormal (rtmem_query_ctx_t * qctx);
+extern void rtmem_qctx_destroy (rtmem_query_ctx_t * qctx, bool abnormal);
+extern void *rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size);
+
+#if defined (__cplusplus)
+/* RAII guard binding a worker thread's runtime heap to a parent/query account and optional query_ctx. */
+class rtmem_worker_guard
+{
+public:
+rtmem_worker_guard (UINTPTR worker_heap_id, rtmem_query_account_t * parent_account, rtmem_query_ctx_t * qctx = nullptr, bool clear_on_exit = false):m_heap_id (worker_heap_id), m_prev_account (nullptr), m_qctx (qctx), m_bound (false),
+    m_clear_on_exit
+    (clear_on_exit)
+  {
+    if (m_heap_id != 0 && parent_account != nullptr)
+      {
+	m_prev_account = rtmem_heap_get_account (m_heap_id);
+	rtmem_heap_bind_account (m_heap_id, parent_account);
+	m_bound = true;
+      }
+    if (m_qctx != nullptr)
+      {
+	rtmem_qctx_attach (m_qctx);
+      }
+  }
+
+  ~rtmem_worker_guard ()
+  {
+    release ();
+  }
+
+  void release ()
+  {
+    if (m_qctx != nullptr)
+      {
+	rtmem_qctx_detach (m_qctx);
+	m_qctx = nullptr;
+      }
+    if (m_heap_id != 0 && m_clear_on_exit)
+      {
+	rtmem_heap_clear (m_heap_id);
+	m_clear_on_exit = false;
+      }
+    if (m_bound)
+      {
+	rtmem_heap_bind_account (m_heap_id, m_prev_account);
+	m_bound = false;
+      }
+  }
+
+  rtmem_worker_guard (const rtmem_worker_guard &) = delete;
+  rtmem_worker_guard & operator= (const rtmem_worker_guard &) = delete;
+
+private:
+  UINTPTR m_heap_id;
+  rtmem_query_account_t *m_prev_account;
+  rtmem_query_ctx_t *m_qctx;
+  bool m_bound;
+  bool m_clear_on_exit;
+};
+#endif /* __cplusplus */
+
+#endif /* _RUNTIME_MEMORY_H_ */

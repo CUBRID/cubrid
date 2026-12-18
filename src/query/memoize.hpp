@@ -23,6 +23,7 @@
 #include "xasl.h"
 #include "xasl_predicate.hpp"
 #include "tsc_timer.h"
+#include "work_memory.h"
 #include <unordered_map>
 #include "fixed_size_allocator.hpp"
 
@@ -137,7 +138,8 @@ namespace memoize
       bool can_insert ();
       void stop_insert ();
 
-      const size_t m_max_storage_size;
+      size_t m_max_storage_size;
+      workmem_area_t m_wm_area;
       const int m_key_cnt;
       const int m_value_cnt;
       /* match-only: remember per key only whether an inner row matched (NL semi/anti inner). put() stores

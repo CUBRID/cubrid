@@ -40,6 +40,7 @@
 #include "query_opfunc.h"
 #include "scope_exit.hpp"
 #include "page_buffer.h"
+#include "runtime_memory.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -57,6 +58,12 @@ namespace parallel_scan
 	  m_result_handler->signal_worker_done ();
 	}
     });
+    bool is_worker = (&thread_ref != m_parent_thread_p);
+    rtmem_query_ctx_t *qctx = (m_query_entry != nullptr) ? m_query_entry->qctx : nullptr;
+    rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				  is_worker ? rtmem_heap_get_account (m_parent_thread_p->private_heap_id) : nullptr,
+				  is_worker ? qctx : nullptr,
+				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
     err_code = initialize (thread_ref);
     if (err_code != NO_ERROR)
       {
@@ -73,10 +80,13 @@ namespace parallel_scan
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
   void task<result_type, ST>::retire()
   {
-    m_worker_manager->pop_task();
-    /* paired with malloc + placement_new in manager::start_tasks() */
+    parallel_query::worker_manager *wm = m_worker_manager;
+    rtmem_query_ctx_t *qctx = m_query_entry->qctx;
+    assert (qctx != nullptr);
+    /* Destroy & free BEFORE pop_task () so wait_workers () cannot destroy qctx while rtmem_free runs. */
     this->~task ();
-    free (this);
+    rtmem_free (rtmem_qctx_to_heap_id (qctx), this);
+    wm->pop_task ();
   }
 
   template <RESULT_TYPE result_type, SCAN_TYPE ST>

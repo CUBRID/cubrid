@@ -33,6 +33,8 @@
 #include "error_manager.h"
 #include "system_parameter.h"
 #include "memory_alloc.h"
+#include "runtime_memory.h"
+#include "work_memory.h"
 #include "external_sort.h"
 #include "file_manager.h"
 #include "heap_file.h"
@@ -166,6 +168,8 @@ struct sort_param
   VOL_LIST vol_list;		/* Temporary volume information list */
   char *internal_memory;	/* Internal_memory used for internal sorting phase and as input/output buffers for temp
 				 * files during merging phase */
+  size_t internal_memory_bytes;	/* Allocated byte size of internal_memory (for workmem_buf_free) */
+  workmem_area_t wm_area;	/* Tunable work memory reservation for this sort */
   int tot_runs;			/* Total number of runs */
   int tot_buffers;		/* Size of internal memory used in terms of number of buffers it occupies */
   int tot_tempfiles;		/* Total number of temporary files */
@@ -721,7 +725,11 @@ sort_spage_compact (PAGE_PTR pgptr)
 
   sphdr = (SLOTTED_PAGE_HEADER *) pgptr;
 
-  sortptr = (SLOT **) calloc ((unsigned) sphdr->nrecs, sizeof (SLOT *));
+  sortptr = (SLOT **) db_private_alloc (NULL, (size_t) MAX ((unsigned) sphdr->nrecs, 1U) * sizeof (SLOT *));
+  if (sortptr != NULL)
+    {
+      memset (sortptr, 0, (size_t) MAX ((unsigned) sphdr->nrecs, 1U) * sizeof (SLOT *));
+    }
   if (sortptr == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sphdr->nrecs * sizeof (SLOT *));
@@ -764,7 +772,7 @@ sort_spage_compact (PAGE_PTR pgptr)
 
   sphdr->cfree = sphdr->tfree = (DB_PAGESIZE - to_offset - sphdr->nslots * sizeof (SLOT));
   sphdr->foffset = to_offset;
-  free_and_init (sortptr);
+  db_private_free_and_init (NULL, sortptr);
 
   /* The page is set dirty somewhere else */
 
@@ -3723,7 +3731,7 @@ in_order:
 	  /* the code of each slot against the one before it, for sort_run_flush () */
 	  if (sort_param->ovc_cap < n)
 	    {
-	      UINT64 *codes = (UINT64 *) realloc (sort_param->ovc_codes, n * sizeof (UINT64));
+	      UINT64 *codes = (UINT64 *) db_private_realloc (thread_p, sort_param->ovc_codes, n * sizeof (UINT64));
 
 	      if (codes != NULL)
 		{
@@ -4111,6 +4119,8 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
       sort_param->file_contents[i].num_pages = NULL;
     }
   sort_param->internal_memory = NULL;
+  sort_param->internal_memory_bytes = 0;
+  memset (&sort_param->wm_area, 0, sizeof (sort_param->wm_area));
 
   /* initialize temp. overflow file. Real value will be assigned in sort_inphase_sort function, if long size sorting
    * records are encountered. */
@@ -4134,18 +4144,37 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
       input_pages = prm_get_integer_value (PRM_ID_SR_NBUFFERS);
     }
 
-  /* The size of a sort buffer is limited to PRM_SR_NBUFFERS. */
+  /* The size of a sort buffer is limited to PRM_SR_NBUFFERS and the tunable work memory grant. */
   sort_param->tot_buffers = MIN (prm_get_integer_value (PRM_ID_SR_NBUFFERS), input_pages);
   sort_param->tot_buffers = MAX (4, sort_param->tot_buffers);
 
-  sort_param->internal_memory = (char *) malloc ((size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE);
+  {
+    size_t floor_bytes = (size_t) 4 * (size_t) DB_PAGESIZE;
+    size_t ceiling_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
+    workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+    size_t grant_bytes = workmem_area_acquire (&sort_param->wm_area, false, floor_bytes, ceiling_bytes, acc);
+    int granted_buffers = (int) (grant_bytes / (size_t) DB_PAGESIZE);
+    if (granted_buffers < 4)
+      {
+	granted_buffers = 4;
+      }
+    if (granted_buffers < sort_param->tot_buffers)
+      {
+	sort_param->tot_buffers = granted_buffers;
+      }
+  }
+
+  sort_param->internal_memory_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
+  sort_param->internal_memory = (char *) workmem_buf_alloc (&sort_param->wm_area, sort_param->internal_memory_bytes);
   if (sort_param->internal_memory == NULL)
     {
       sort_param->tot_buffers = 4;
-
-      sort_param->internal_memory = (char *) malloc (sort_param->tot_buffers * DB_PAGESIZE);
+      sort_param->internal_memory_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
+      sort_param->internal_memory =
+	(char *) workmem_buf_alloc (&sort_param->wm_area, sort_param->internal_memory_bytes);
       if (sort_param->internal_memory == NULL)
 	{
+	  sort_param->internal_memory_bytes = 0;
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) (sort_param->tot_buffers * DB_PAGESIZE));
 	  goto cleanup;
@@ -4316,6 +4345,10 @@ sort_listfile_execute (cubthread::entry & thread_ref, SORT_PARAM * sort_param)
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL tv_diff;
   THREAD_ENTRY *thread_p = &thread_ref;
+  bool is_worker = (&thread_ref != sort_param->px_orig_thread_p);
+  rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				is_worker ? rtmem_heap_get_account (sort_param->px_orig_thread_p->private_heap_id)
+				: nullptr, nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   PX_STATUS px_status;
 
   thread_p->push_resource_tracks ();
@@ -4427,8 +4460,15 @@ cleanup:
 
   thread_set_sort_stats_active (thread_p, false);
   sort_px_hand_over_stats (thread_p, sort_param);
+  if (sort_param->ovc_codes != NULL)
+    {
+      db_private_free_and_init (thread_p, sort_param->ovc_codes);
+      sort_param->ovc_cap = 0;
+      sort_param->ovc_n = -1;
+    }
 
   thread_p->pop_resource_tracks ();
+  mem_guard.release ();
 
   /* done */
   pthread_mutex_lock (sort_param->px_mtx);
@@ -4761,11 +4801,11 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
 		  /* read in the long record to a dynamic memory area */
 		  if (long_recdes.data)
 		    {
-		      free_and_init (long_recdes.data);
+		      db_private_free_and_init (thread_p, long_recdes.data);
 		    }
 
 		  long_recdes.area_size = temp_recdes.length;
-		  long_recdes.data = (char *) malloc (long_recdes.area_size);
+		  long_recdes.data = (char *) db_private_alloc (thread_p, long_recdes.area_size);
 
 		  if (long_recdes.data == NULL)
 		    {
@@ -4974,7 +5014,7 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
 	  long_recdes.area_size = 0;
 	  if (long_recdes.data)
 	    {
-	      free_and_init (long_recdes.data);
+	      db_private_free_and_init (thread_p, long_recdes.data);
 	    }
 
 	  if (sort_read_area (thread_p, &sort_param->temp[0], &sort_param->temp_cursor[0], 0, 1, output_buffer) !=
@@ -5003,7 +5043,7 @@ exit_on_error:
 
   if (long_recdes.data)
     {
-      free_and_init (long_recdes.data);
+      db_private_free_and_init (thread_p, long_recdes.data);
     }
 
   return error;
@@ -5187,12 +5227,12 @@ sort_retrieve_longrec (THREAD_ENTRY * thread_p, RECDES * address, RECDES * memor
       /* There is already a small area; free it. */
       if (memory->data != NULL)
 	{
-	  free_and_init (memory->data);
+	  db_private_free_and_init (thread_p, memory->data);
 	}
 
       /* Allocate dynamic area for this long record */
       memory->area_size = needed_area_size;
-      memory->data = (char *) malloc (memory->area_size);
+      memory->data = (char *) db_private_alloc (thread_p, memory->area_size);
       if (memory->data == NULL)
 	{
 	  return NULL;
@@ -6419,13 +6459,13 @@ bailout:
     {
       if (long_recdes[i].data != NULL)
 	{
-	  free_and_init (long_recdes[i].data);
+	  db_private_free_and_init (thread_p, long_recdes[i].data);
 	}
     }
 
   if (last_long_recdes.data)
     {
-      free_and_init (last_long_recdes.data);
+      db_private_free_and_init (thread_p, last_long_recdes.data);
     }
 
   return (error == SORT_PUT_STOP) ? NO_ERROR : error;
@@ -6524,7 +6564,7 @@ sort_put_result_from_tmpfile (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, 
 bailout:
   if (long_record.data != NULL)
     {
-      free_and_init (long_record.data);
+      db_private_free_and_init (thread_p, long_record.data);
     }
   return (error == SORT_PUT_STOP) ? NO_ERROR : error;
 }
@@ -7376,13 +7416,13 @@ bailout:
     {
       if (long_recdes[i].data != NULL)
 	{
-	  free_and_init (long_recdes[i].data);
+	  db_private_free_and_init (thread_p, long_recdes[i].data);
 	}
     }
 
   if (last_long_recdes.data)
     {
-      free_and_init (last_long_recdes.data);
+      db_private_free_and_init (thread_p, last_long_recdes.data);
     }
 
   return (error == SORT_PUT_STOP) ? NO_ERROR : error;
@@ -7445,11 +7485,14 @@ sort_return_used_resources (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, PA
 
   if (sort_param->internal_memory)
     {
-      free_and_init (sort_param->internal_memory);
+      workmem_buf_free (&sort_param->wm_area, sort_param->internal_memory, sort_param->internal_memory_bytes);
+      sort_param->internal_memory = NULL;
+      sort_param->internal_memory_bytes = 0;
     }
+  workmem_area_release (&sort_param->wm_area);
   if (sort_param->ovc_codes != NULL)
     {
-      free_and_init (sort_param->ovc_codes);
+      db_private_free_and_init (thread_p, sort_param->ovc_codes);
     }
   sort_param->ovc_cap = 0;
   sort_param->ovc_n = -1;
@@ -7653,6 +7696,8 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
   for (i = 0; i < parallel_num; i++)
     {
       px_sort_param[i].internal_memory = NULL;
+      px_sort_param[i].internal_memory_bytes = 0;
+      memset (&px_sort_param[i].wm_area, 0, sizeof (px_sort_param[i].wm_area));
       px_sort_param[i].ovc_codes = NULL;
       px_sort_param[i].ovc_cap = 0;
       px_sort_param[i].ovc_n = -1;
@@ -7679,32 +7724,52 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
   if (sort_param->tot_buffers < 8)
     {
       char *new_internal_memory;
-      int saved_tot_buffers = sort_param->tot_buffers;
+      size_t new_bytes = (size_t) 8 * (size_t) DB_PAGESIZE;
 
-      sort_param->tot_buffers = 8;
-      new_internal_memory =
-	(char *) realloc (sort_param->internal_memory, (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE);
+      new_internal_memory = (char *) workmem_buf_alloc (&sort_param->wm_area, new_bytes);
       if (new_internal_memory == NULL)
 	{
-	  sort_param->tot_buffers = saved_tot_buffers;
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) (8 * DB_PAGESIZE));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, new_bytes);
 	  goto clear;
 	}
+      if (sort_param->internal_memory != NULL)
+	{
+	  workmem_buf_free (&sort_param->wm_area, sort_param->internal_memory, sort_param->internal_memory_bytes);
+	}
+      sort_param->tot_buffers = 8;
       sort_param->internal_memory = new_internal_memory;
+      sort_param->internal_memory_bytes = new_bytes;
     }
 
   /* alloc new memory */
   for (i = 0; i < parallel_num; i++)
     {
-      px_sort_param[i].internal_memory = (char *) malloc ((size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE);
+      size_t floor_bytes = (size_t) 8 * (size_t) DB_PAGESIZE;
+      size_t ceiling_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
+      workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+      size_t grant_bytes = workmem_area_acquire (&px_sort_param[i].wm_area, false, floor_bytes, ceiling_bytes, acc);
+      int w_buffers = (int) (grant_bytes / (size_t) DB_PAGESIZE);
+      if (w_buffers < 8)
+	{
+	  w_buffers = 8;
+	}
+      if (w_buffers > sort_param->tot_buffers)
+	{
+	  w_buffers = sort_param->tot_buffers;
+	}
+      size_t w_bytes = (size_t) w_buffers * (size_t) DB_PAGESIZE;
+
+      px_sort_param[i].internal_memory = (char *) workmem_buf_alloc (&px_sort_param[i].wm_area, w_bytes);
       if (px_sort_param[i].internal_memory == NULL)
 	{
+	  workmem_area_release (&px_sort_param[i].wm_area);
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) (sort_param->tot_buffers * DB_PAGESIZE));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, w_bytes);
 	  goto clear;
 	}
-      px_sort_param[i].tot_buffers = sort_param->tot_buffers;	/* match allocated size (may be 8 for parallel) */
+      px_sort_param[i].internal_memory_bytes = w_bytes;
+      px_sort_param[i].tot_buffers = w_buffers;
       for (j = 0; j < SORT_MAX_TOT_FILES; j++)
 	{
 	  /* Initilize file contents list */
@@ -7741,8 +7806,12 @@ clear:
 	{
 	  if (px_sort_param[i].internal_memory != NULL)
 	    {
-	      free_and_init (px_sort_param[i].internal_memory);
+	      workmem_buf_free (&px_sort_param[i].wm_area, px_sort_param[i].internal_memory,
+				px_sort_param[i].internal_memory_bytes);
+	      px_sort_param[i].internal_memory = NULL;
+	      px_sort_param[i].internal_memory_bytes = 0;
 	    }
+	  workmem_area_release (&px_sort_param[i].wm_area);
 	  for (j = 0; j < SORT_MAX_TOT_FILES; j++)
 	    {
 	      if (px_sort_param[i].file_contents[j].num_pages != NULL)
@@ -8037,6 +8106,10 @@ sort_merge_nruns_queue_cb (cubthread::entry & thread_ref, SORT_PARAM * ctx, SORT
   int error;
   int pool_idx;
 
+  bool is_worker = (&thread_ref != ctx->px_orig_thread_p);
+  rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				is_worker ? rtmem_heap_get_account (ctx->px_orig_thread_p->private_heap_id) : nullptr,
+				nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   thread_ref.tran_index = ctx->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = ctx->px_orig_thread_p;
   thread_ref.conn_entry = ctx->px_orig_thread_p->conn_entry;
@@ -8067,6 +8140,7 @@ sort_merge_nruns_queue_cb (cubthread::entry & thread_ref, SORT_PARAM * ctx, SORT
   thread_set_sort_stats_active (thread_p, false);
   sort_px_hand_over_stats (thread_p, ctx);
   thread_p->pop_resource_tracks ();
+  mem_guard.release ();
 
   pthread_mutex_lock (&qctx->mtx);
   if (error != NO_ERROR)
@@ -8381,6 +8455,10 @@ sort_put_result_for_parallel (cubthread::entry & thread_ref, SORT_PARAM * sort_p
   TSCTIMEVAL tv_diff;
   PX_STATUS px_status;
 
+  bool is_worker = (&thread_ref != sort_param->px_orig_thread_p);
+  rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				is_worker ? rtmem_heap_get_account (sort_param->px_orig_thread_p->private_heap_id)
+				: nullptr, nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
   thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;
@@ -8446,7 +8524,14 @@ sort_put_result_for_parallel (cubthread::entry & thread_ref, SORT_PARAM * sort_p
     }
   thread_set_sort_stats_active (thread_p, false);
   sort_px_hand_over_stats (thread_p, sort_param);
+  if (sort_param->ovc_codes != NULL)
+    {
+      db_private_free_and_init (thread_p, sort_param->ovc_codes);
+      sort_param->ovc_cap = 0;
+      sort_param->ovc_n = -1;
+    }
   thread_p->pop_resource_tracks ();
+  mem_guard.release ();
 
   /* done */
   pthread_mutex_lock (sort_param->px_mtx);

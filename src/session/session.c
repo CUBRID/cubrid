@@ -55,6 +55,7 @@
 #include "object_representation.h"
 #include "dbtype.h"
 #include "string_opfunc.h"
+#include "runtime_memory.h"
 
 #if defined (SERVER_MODE)
 #include "thread_daemon.hpp"
@@ -1250,9 +1251,10 @@ free_session_variable (SESSION_VARIABLE * var)
 
   if (var->value != NULL)
     {
-      if (QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (var->value)))
+      if (QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (var->value)) && var->value->data.ch.medium.buf != NULL)
 	{
 	  /* free allocated string */
+	  rtmem_account_external_untunable_delta (-((int64_t) db_get_string_size (var->value) + 1));
 	  free_and_init (var->value->data.ch.medium.buf);
 	}
       free_and_init (var->value);
@@ -1335,7 +1337,7 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
     }
 
   /* create a new session variable and add it to the list */
-  var = (SESSION_VARIABLE *) malloc (sizeof (SESSION_VARIABLE));
+  var = (SESSION_VARIABLE *) calloc (1, sizeof (SESSION_VARIABLE));
   if (var == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SESSION_VARIABLE));
@@ -1354,6 +1356,10 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
   var->name[len] = 0;
 
   var->value = db_value_alloc_and_copy (value);
+  if (var->value == NULL)
+    {
+      goto error;
+    }
 
   /* add new variable to the beginning of the list */
   var->next = state_p->session_variables;
@@ -1362,16 +1368,7 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
   return NO_ERROR;
 
 error:
-  if (var != NULL)
-    {
-      if (var->name)
-	{
-	  free_and_init (var->name);
-	}
-
-      pr_clear_value (var->value);
-      free_and_init (var);
-    }
+  free_session_variable (var);
 
   return ER_FAILED;
 }
@@ -1439,9 +1436,11 @@ db_value_alloc_and_copy (const DB_VALUE * src)
   str = (char *) malloc (length + 1);
   if (str == NULL)
     {
+      free_and_init (dest);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (length + 1));
       return NULL;
     }
+  rtmem_account_external_untunable_delta ((int64_t) length + 1);
 
   src_str = db_get_string (src);
   if (src_str != NULL)
@@ -1502,9 +1501,10 @@ update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value)
 
   if (var->value != NULL)
     {
-      if (QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (var->value)))
+      if (QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (var->value)) && var->value->data.ch.medium.buf != NULL)
 	{
 	  /* free allocated string */
+	  rtmem_account_external_untunable_delta (-((int64_t) db_get_string_size (var->value) + 1));
 	  free_and_init (var->value->data.ch.medium.buf);
 	}
       free_and_init (var->value);

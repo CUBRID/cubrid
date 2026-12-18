@@ -34,6 +34,9 @@
 #include "object_representation.h"
 #include "system_parameter.h"
 #include "memory_alloc.h"
+#include "runtime_memory.h"
+#include "work_memory.h"
+#include "thread_manager.hpp"
 #include "list_file.h"
 
 #include "subquery_cache.h"
@@ -315,16 +318,34 @@ int
 sq_cache_initialize (XASL_NODE * xasl)
 {
   UINT64 max_subquery_cache_size = (UINT64) prm_get_bigint_value (PRM_ID_MAX_SUBQUERY_CACHE_SIZE);
-  int sq_hm_entries = (int) max_subquery_cache_size / SQ_CACHE_EXPECTED_ENTRY_SIZE;	// default 4096 (4K)
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+  size_t grant_bytes;
+  int sq_hm_entries;
   int actual_entries;
+
+  memset (&xasl->sq_cache->wm_area, 0, sizeof (xasl->sq_cache->wm_area));
+  if (max_subquery_cache_size < SQ_CACHE_EXPECTED_ENTRY_SIZE)
+    {
+      return ER_FAILED;
+    }
+
+  grant_bytes = workmem_area_acquire (&xasl->sq_cache->wm_area, true, 0, (size_t) max_subquery_cache_size, acc);
+  sq_hm_entries = (int) (grant_bytes / SQ_CACHE_EXPECTED_ENTRY_SIZE);
+  if (sq_hm_entries < 1)
+    {
+      workmem_area_release (&xasl->sq_cache->wm_area);
+      return ER_FAILED;
+    }
 
   SQ_CACHE_HT (xasl) = mht_create ("sq_cache", sq_hm_entries, sq_hash_func, sq_cmp_func);
   if (!SQ_CACHE_HT (xasl))
     {
+      workmem_area_release (&xasl->sq_cache->wm_area);
       return ER_FAILED;
     }
   SQ_CACHE_ENABLED (xasl) = true;
-  SQ_CACHE_SIZE_MAX (xasl) = max_subquery_cache_size;
+  SQ_CACHE_SIZE_MAX (xasl) = (UINT64) grant_bytes;
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (SQ_CACHE);
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (MHT_TABLE);
   actual_entries = mht_calculate_htsize ((unsigned int) sq_hm_entries);
@@ -332,6 +353,7 @@ sq_cache_initialize (XASL_NODE * xasl)
   SQ_CACHE_SIZE (xasl) += (DB_SIZEOF (HENTRY_PTR) * actual_entries);
   SQ_CACHE_SIZE (xasl) += sizeof (SQ_KEY);
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (DB_VALUE *) * SQ_CACHE_KEY_STRUCT (xasl)->n_elements;
+  (void) workmem_area_set_used (&xasl->sq_cache->wm_area, (size_t) SQ_CACHE_SIZE (xasl));
 
   return NO_ERROR;
 }
@@ -362,6 +384,7 @@ sq_put (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
       if (sq_cache_initialize (xasl) == ER_FAILED)
 	{
 	  XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
+	  sq_free_val (thread_p, val);
 	  return ER_FAILED;
 	}
     }
@@ -389,6 +412,11 @@ sq_put (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
       break;
     }
 
+  if (xasl->sq_cache->wm_area.registered)
+    {
+      SQ_CACHE_SIZE_MAX (xasl) = (UINT64) workmem_area_check_grant (&xasl->sq_cache->wm_area);
+    }
+
   if (SQ_CACHE_SIZE_MAX (xasl) < SQ_CACHE_SIZE (xasl) + new_entry_size)
     {
       SQ_CACHE_ENABLED (xasl) = false;
@@ -404,6 +432,10 @@ sq_put (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
       return ER_FAILED;
     }
   SQ_CACHE_SIZE (xasl) += new_entry_size;
+  if (xasl->sq_cache->wm_area.registered)
+    {
+      (void) workmem_area_set_used (&xasl->sq_cache->wm_area, (size_t) SQ_CACHE_SIZE (xasl));
+    }
   return NO_ERROR;
 }
 
@@ -485,6 +517,7 @@ sq_cache_destroy (THREAD_ENTRY * thread_p, SQ_CACHE * sq_cache)
 	  mht_destroy (sq_cache->ht);
 	  sq_cache->ht = NULL;
 	}
+      workmem_area_release (&sq_cache->wm_area);
       sq_cache->size_max = 0;
       sq_cache->size = 0;
       sq_cache->enabled = false;

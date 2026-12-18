@@ -21,6 +21,8 @@
 #include "error_code.h"
 #include "memory_alloc.h"
 #include "memory_hash.h"
+#include "runtime_memory.h"
+#include "work_memory.h"
 #include "object_primitive.h"
 #include "query_evaluator.h"
 #include "regu_var.hpp"
@@ -601,6 +603,16 @@ namespace memoize
     m_elapsed_time = {0, 0};
     m_start_tick.tv = {0, 0};
     m_start_tick.tc = 0;
+    memset (&m_wm_area, 0, sizeof (m_wm_area));
+    if (m_max_storage_size > 0)
+      {
+	workmem_query_account_t *acc = (thread_p != nullptr) ? rtmem_heap_get_account (thread_p->private_heap_id) : nullptr;
+	m_max_storage_size = workmem_area_acquire (&m_wm_area, false, 0, m_max_storage_size, acc);
+	if (m_max_storage_size == 0)
+	  {
+	    disabled = true;
+	  }
+      }
   }
 
   storage::~storage()
@@ -626,6 +638,7 @@ namespace memoize
 
     m_keyptr_src.clear();
     m_key_value_map.clear();
+    workmem_area_release (&m_wm_area);
     db_change_private_heap (thread_get_thread_entry_info(), heap_id);
   }
 
@@ -925,6 +938,12 @@ namespace memoize
     if (insert_stopped)
       {
 	return false;
+      }
+
+    if (m_wm_area.registered)
+      {
+	m_max_storage_size = workmem_area_check_grant (&m_wm_area);
+	(void) workmem_area_set_used (&m_wm_area, size);
       }
 
     if (size >= m_max_storage_size)

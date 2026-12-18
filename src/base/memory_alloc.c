@@ -38,6 +38,9 @@
 #include "intl_support.h"
 #include "resource_tracker.hpp"
 #include "customheaps.h"
+#if !defined (CS_MODE)
+#include "runtime_memory.h"
+#endif /* !CS_MODE */
 #if !defined (SERVER_MODE)
 #include "quick_fit.h"
 #endif /* SERVER_MODE */
@@ -51,6 +54,9 @@
 #endif // SERVER_MODE
 
 #define DEFAULT_OBSTACK_CHUNK_SIZE      32768	/* 1024 x 32 */
+#if !defined (CS_MODE)
+#define RTMEM_SUBHEAP_TAG_BIT           ((UINTPTR) 2)
+#endif /* !CS_MODE */
 
 #if !defined (SERVER_MODE)
 extern unsigned int db_on_server;
@@ -240,6 +246,15 @@ db_align_to (int n, int alignment)
 HL_HEAPID
 db_create_ostk_heap (int chunk_size)
 {
+#if !defined (CS_MODE)
+  size_t csz = (chunk_size > 0) ? (size_t) chunk_size : (size_t) DEFAULT_OBSTACK_CHUNK_SIZE;
+  rtmem_subheap_t *sh = rtmem_subheap_create (csz);
+  if (sh != NULL)
+    {
+      assert ((((UINTPTR) sh) & RTMEM_SUBHEAP_TAG_BIT) == 0);
+      return (HL_HEAPID) (((UINTPTR) sh) | RTMEM_SUBHEAP_TAG_BIT);
+    }
+#endif /* !CS_MODE */
   return hl_register_ostk_heap (chunk_size);
 }
 
@@ -251,6 +266,13 @@ db_create_ostk_heap (int chunk_size)
 void
 db_destroy_ostk_heap (HL_HEAPID heap_id)
 {
+#if !defined (CS_MODE)
+  if ((((UINTPTR) heap_id) & RTMEM_SUBHEAP_TAG_BIT) != 0)
+    {
+      rtmem_subheap_destroy ((rtmem_subheap_t *) (((UINTPTR) heap_id) & ~RTMEM_SUBHEAP_TAG_BIT));
+      return;
+    }
+#endif /* !CS_MODE */
   hl_unregister_ostk_heap (heap_id);
 }
 
@@ -266,6 +288,12 @@ db_ostk_alloc (HL_HEAPID heap_id, size_t size)
   void *ptr = NULL;
   if (heap_id && size > 0)
     {
+#if !defined (CS_MODE)
+      if ((((UINTPTR) heap_id) & RTMEM_SUBHEAP_TAG_BIT) != 0)
+	{
+	  return rtmem_subheap_alloc ((rtmem_subheap_t *) (((UINTPTR) heap_id) & ~RTMEM_SUBHEAP_TAG_BIT), size);
+	}
+#endif /* !CS_MODE */
       ptr = hl_ostk_alloc (heap_id, size);
     }
   return ptr;
@@ -297,8 +325,13 @@ db_create_private_heap (void)
 {
   HL_HEAPID heap_id = 0;
 #if defined (SERVER_MODE)
-  heap_id = hl_register_lea_heap ();
-#else /* SERVER_MODE */
+  heap_id = rtmem_heap_create ();
+#elif !defined (CS_MODE)
+  if (db_on_server)
+    {
+      heap_id = rtmem_heap_create ();
+    }
+#else /* CS_MODE */
   if (db_on_server)
     {
       heap_id = hl_register_lea_heap ();
@@ -326,7 +359,11 @@ db_clear_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id)
 
   if (heap_id)
     {
+#if !defined (CS_MODE)
+      rtmem_heap_clear (heap_id);
+#else /* CS_MODE */
       hl_clear_lea_heap (heap_id);
+#endif /* !CS_MODE */
     }
 }
 
@@ -400,7 +437,11 @@ db_destroy_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id)
 
   if (heap_id)
     {
+#if !defined (CS_MODE)
+      rtmem_heap_destroy (heap_id);
+#else /* CS_MODE */
       hl_unregister_lea_heap (heap_id);
+#endif /* !CS_MODE */
     }
 }
 
@@ -460,7 +501,7 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 
   if (heap_id)
     {
-      ptr = hl_lea_alloc (heap_id, size);
+      ptr = rtmem_alloc (heap_id, size);
     }
   else
     {
@@ -472,7 +513,7 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
     }
 
 #if !defined (NDEBUG)
-  if (rc_track && heap_id != 0)
+  if (rc_track && heap_id != 0 && !rtmem_is_qctx_heap_id (heap_id))
     {
       if (ptr != NULL)
 	{
@@ -511,7 +552,7 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 	  size_t req_sz;
 
 	  req_sz = private_request_size (size);
-	  h = (PRIVATE_MALLOC_HEADER *) hl_lea_alloc (private_heap_id, req_sz);
+	  h = (PRIVATE_MALLOC_HEADER *) rtmem_alloc (private_heap_id, req_sz);
 
 	  if (h != NULL)
 	    {
@@ -592,7 +633,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 
   if (heap_id)
     {
-      new_ptr = hl_lea_realloc (heap_id, ptr, size);
+      new_ptr = rtmem_realloc (heap_id, ptr, size);
     }
   else
     {
@@ -604,7 +645,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
     }
 
 #if !defined (NDEBUG)
-  if (rc_track && heap_id != 0 && new_ptr != ptr)
+  if (rc_track && heap_id != 0 && !rtmem_is_qctx_heap_id (heap_id) && new_ptr != ptr)
     {
       /* remove old pointer from track meter */
       if (ptr != NULL)
@@ -658,7 +699,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 	      size_t req_sz;
 
 	      req_sz = private_request_size (size);
-	      new_h = (PRIVATE_MALLOC_HEADER *) hl_lea_realloc (private_heap_id, h, req_sz);
+	      new_h = (PRIVATE_MALLOC_HEADER *) rtmem_realloc (private_heap_id, h, req_sz);
 	      if (new_h == NULL)
 		{
 		  return NULL;
@@ -795,9 +836,11 @@ db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
 #elif defined (SERVER_MODE)
   heap_id = db_private_get_heapid_from_thread (thrd);
 
+  bool freed_thread_local = false;
+
   if (heap_id)
     {
-      hl_lea_free (heap_id, ptr);
+      freed_thread_local = rtmem_free (heap_id, ptr);
     }
   else
     {
@@ -805,7 +848,7 @@ db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
     }
 
 #if !defined (NDEBUG)
-  if (rc_track && heap_id != 0)
+  if (rc_track && freed_thread_local)
     {
       if (ptr != NULL)
 	{
@@ -846,7 +889,7 @@ db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
 
       if (h->alloc_type == PRIVATE_ALLOC_TYPE_LEA)
 	{
-	  hl_lea_free (private_heap_id, h);
+	  (void) rtmem_free (private_heap_id, h);
 	}
       else if (h->alloc_type == PRIVATE_ALLOC_TYPE_WS)
 	{
