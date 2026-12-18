@@ -3965,12 +3965,14 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 
       /* now, execute the statement by calling do_execute_statement() */
       err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
+    retry:
       /* a session the statement cache handed out runs as a new compilation would: its XASL may have left the cache
        * since its last execution */
       if (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
 	    || err == ER_QPROC_RESULT_CACHE_INVALID)
 	   && (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
-	  || (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED && session->stage[stmt_ndx] == StatementExecutedStage))
+	  || ((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_RESULT_CACHE_INVALID)
+	      && session->stage[stmt_ndx] == StatementExecutedStage))
 	{
 	  /* the result-cache retry forces this one compile only (see below) */
 	  unsigned int save_recompile = statement->flag.recompile;
@@ -4013,7 +4015,22 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		      /* the variant's remembered XASL_ID was stale; keep the fresh one */
 		      db_bind_variant_remember (statement);
 		    }
-		  err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
+		  /* the re-execution reads the subquery result caches as the first execution does: fill them again */
+		  err = NO_ERROR;
+		  if (pt_is_allowed_result_cache () && !statement->flag.do_not_use_subquery_cache)
+		    {
+		      parser_walk_tree (parser, statement, do_execute_subquery_pre, (void *) &err, NULL, NULL);
+		    }
+		  if (err == NO_ERROR)
+		    {
+		      err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
+		    }
+		  /* the results were removed again before the re-execution read them: retry as a lost result cache, once,
+		   * since that retry turns the subquery result cache off */
+		  if (err == ER_QPROC_RESULT_CACHE_INVALID && !statement->flag.do_not_use_subquery_cache)
+		    {
+		      goto retry;
+		    }
 		}
 	      else if (ER_IS_ABORTED_DUE_TO_DEADLOCK (prepare_err) || ER_IS_SERVER_DOWN_ERROR (prepare_err))
 		{
