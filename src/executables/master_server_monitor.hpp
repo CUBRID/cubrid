@@ -32,6 +32,7 @@
 #include <mutex>
 #include <chrono>
 #include <condition_variable>
+#include <signal.h>
 #include "connection_globals.h"
 #include "master_request.h"
 
@@ -46,7 +47,6 @@ class server_monitor
       UNREGISTER_SERVER = 1,
       REVIVE_SERVER = 2,
       CONFIRM_REVIVE_SERVER = 3,
-      SHUTDOWN_SERVER = 4,
       JOB_MAX
     };
 
@@ -100,7 +100,6 @@ class server_monitor
     void revive_server (const std::string &server_name, int pid);
     int try_revive_server (const std::string &exec_path, char *const *argv);
     void check_server_revived (const std::string &server_name, int pid);
-    void shutdown_server (const std::string &server_name);
 
     void produce_job_internal (job_type job_type, int pid, const std::string &exec_path, const std::string &args,
 			       const std::string &server_name);
@@ -129,6 +128,7 @@ class server_monitor
 	    {
 	      m_pid = other.m_pid;
 	      m_need_revive = other.m_need_revive;
+	      m_stop_requested = other.m_stop_requested;
 	      m_last_revived_time = other.m_last_revived_time;
 	      m_quick_revive_count = other.m_quick_revive_count;
 	      m_exec_path = other.m_exec_path;
@@ -141,12 +141,14 @@ class server_monitor
 	std::string get_exec_path () const;
 	char *const *get_argv () const;
 	bool get_need_revive () const;
+	bool get_stop_requested () const;
 	std::chrono::steady_clock::time_point get_last_revived_time () const;
 	int get_quick_revive_count () const;
 
 	void set_pid (int pid);
 	void set_exec_path (const std::string &exec_path);
 	void set_need_revive (bool need_revive);
+	void set_stop_requested (bool stop_requested);
 	void set_last_revived_time (std::chrono::steady_clock::time_point revive_time);
 	void set_quick_revive_count (int count);
 
@@ -157,6 +159,7 @@ class server_monitor
 	std::string m_exec_path;                                      // executable path of server process
 	std::unique_ptr<char *[]> m_argv;                             // arguments of server process
 	volatile bool m_need_revive;                                  // need to be revived by monitoring thread
+	bool m_stop_requested;                                        // stop requested while being revived
 	std::chrono::steady_clock::time_point m_last_revived_time;    // last revived time
 	int m_quick_revive_count;                                     // revives in a row after quick exits
     };
@@ -167,6 +170,7 @@ class server_monitor
     bool m_thread_shutdown;                                             // flag to shutdown monitoring thread
     std::mutex m_server_monitor_mutex;                                  // lock that syncs m_job_queue and m_thread_shutdown
     std::condition_variable m_monitor_cv_consumer;                      // condition variable for m_job_queue empty check
+    sigset_t m_child_sigmask;                                           // signal mask a revived server starts with
 
     void start_monitoring_thread ();
     void stop_monitoring_thread ();
