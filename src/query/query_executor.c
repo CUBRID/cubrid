@@ -3159,8 +3159,6 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 	  int i;
 	  UPDATE_ASSIGNMENT *assignment = NULL;
 
-	  pg_cnt += qexec_clear_pred (thread_p, xasl, xasl->proc.insert.odku->cons_pred, is_final, false);
-
 	  for (i = 0; i < xasl->proc.insert.odku->num_assigns; i++)
 	    {
 	      assignment = &(xasl->proc.insert.odku->assignments[i]);
@@ -3773,8 +3771,6 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
 	{
 	  int i;
 	  UPDATE_ASSIGNMENT *assignment = NULL;
-
-	  pg_cnt += qexec_clear_pred (thread_p, xasl, xasl->proc.insert.odku->cons_pred, is_final, true);
 
 	  for (i = 0; i < xasl->proc.insert.odku->num_assigns; i++)
 	    {
@@ -22273,9 +22269,9 @@ qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, X
 				    HEAP_IDX_ELEMENTS_INFO * idx_info, int pruning_type, PRUNING_CONTEXT * pcontext,
 				    int *force_count)
 {
-  int satisfies_constraints;
   int assign_idx;
   UPDATE_ASSIGNMENT *assign;
+  HEAP_ATTRVALUE *value = NULL;
   RECDES rec_descriptor = { 0, -1, REC_HOME, NULL };
   DB_VALUE *val = NULL;
   REPL_INFO_TYPE repl_info = REPL_INFO_TYPE_RBR_NORMAL;
@@ -22327,26 +22323,6 @@ qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, X
 
   need_clear = true;
 
-  /* evaluate constraint predicate */
-  satisfies_constraints = V_UNKNOWN;
-  if (odku->cons_pred != NULL)
-    {
-      satisfies_constraints = eval_pred (thread_p, odku->cons_pred, &xasl_state->vd, NULL);
-      if (satisfies_constraints == V_ERROR)
-	{
-	  ASSERT_ERROR_AND_SET (error);
-	  goto exit_on_error;
-	}
-
-      if (satisfies_constraints != V_TRUE)
-	{
-	  /* currently there are only NOT NULL constraints */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NULL_CONSTRAINT_VIOLATION, 0);
-	  error = ER_NULL_CONSTRAINT_VIOLATION;
-	  goto exit_on_error;
-	}
-    }
-
   /* evaluate dptr list */
   if (qexec_execute_dptr_list (thread_p, dptr_list, xasl_state, false) != NO_ERROR)
     {
@@ -22386,6 +22362,16 @@ qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, X
 	      ASSERT_ERROR ();
 	      goto exit_on_error;
 	    }
+	}
+
+      /* check NOT NULL on the value just set, not on the old value of the row */
+      value = heap_attrvalue_locate (odku->attr_ids[assign_idx], attr_info);
+      if (value != NULL && value->last_attrepr != NULL && value->last_attrepr->is_notnull
+	  && DB_IS_NULL (&value->dbvalue))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NULL_CONSTRAINT_VIOLATION, 0);
+	  error = ER_NULL_CONSTRAINT_VIOLATION;
+	  goto exit_on_error;
 	}
     }
 

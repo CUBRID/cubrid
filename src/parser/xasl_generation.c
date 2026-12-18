@@ -26990,8 +26990,8 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
   PT_NODE *source_refs = NULL, *ref = NULL;
   VAL_LIST *source_vals = NULL;
   PT_NODE *assignments = NULL;
-  PT_NODE *prev = NULL, *node = NULL, *next = NULL, *tmp = NULL;
-  PT_NODE *spec = NULL, *constraint = NULL, *save = NULL, *pt_pred = NULL;
+  PT_NODE *prev = NULL, *node = NULL, *next = NULL;
+  PT_NODE *spec = NULL;
   PT_ASSIGNMENTS_HELPER assignments_helper;
   DB_OBJECT *cls_obj = NULL;
   int i = 0, error = NO_ERROR;
@@ -27220,68 +27220,6 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
       i++;
     }
 
-  if (insert->info.insert.odku_non_null_attrs)
-    {
-      /* build constraint pred */
-      pt_init_assignments_helper (parser, &assignments_helper, assignments);
-
-      node = insert->info.insert.odku_non_null_attrs;
-      while (node)
-	{
-	  save = node->next;
-	  CAST_POINTER_TO_NODE (node);
-	  do
-	    {
-	      pt_get_next_assignment (&assignments_helper);
-	    }
-	  while (assignments_helper.lhs != NULL && !pt_name_equal (parser, assignments_helper.lhs, node));
-
-	  if (assignments_helper.lhs == NULL)
-	    {
-	      /* I don't think this should happen */
-	      assert (false);
-	      break;
-	    }
-
-	  constraint = parser_new_node (parser, PT_EXPR);
-	  if (constraint == NULL)
-	    {
-	      PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
-	      error = MSGCAT_RUNTIME_RESOURCES_EXHAUSTED;
-	      goto exit_on_error;
-	    }
-
-	  tmp = parser_copy_tree (parser, node);
-	  if (tmp == NULL)
-	    {
-	      parser_free_tree (parser, constraint);
-	      PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
-	      error = MSGCAT_RUNTIME_RESOURCES_EXHAUSTED;
-	      goto exit_on_error;
-	    }
-
-	  constraint->next = pt_pred;
-	  constraint->line_number = node->line_number;
-	  constraint->column_number = node->column_number;
-	  constraint->info.expr.op = PT_IS_NOT_NULL;
-	  constraint->info.expr.arg1 = tmp;
-	  pt_pred = constraint;
-
-	  node = save;
-	}
-
-      odku->cons_pred = pt_to_pred_expr (parser, pt_pred);
-      if (odku->cons_pred == NULL)
-	{
-	  goto exit_on_error;
-	}
-    }
-
-  if (pt_pred != NULL)
-    {
-      parser_free_tree (parser, pt_pred);
-    }
-
   /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
   parser->symbols = NULL;
   return odku;
@@ -27301,10 +27239,6 @@ exit_on_error:
 	      pr_clear_value (odku->assignments[i].constant);
 	    }
 	}
-    }
-  if (pt_pred != NULL)
-    {
-      parser_free_tree (parser, pt_pred);
     }
   parser->symbols = NULL;
   return NULL;
