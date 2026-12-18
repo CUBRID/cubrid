@@ -210,7 +210,7 @@ extern int heap_create (HFID * hfid, const OID * class_oid, bool reuse_oid);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern int heap_destroy (const HFID * hfid);
 #endif
-extern int heap_destroy_newly_created (const HFID * hfid, const OID * class_oid, const bool force = false);
+extern int heap_destroy_newly_created (const HFID * hfid, const OID * class_oid);
 extern int heap_get_class_num_objects_pages (HFID * hfid, int approximation, int *nobjs, int *npages);
 extern int heap_has_instance (HFID * hfid, OID * class_oid, int has_visible_instance);
 extern int heap_reclaim_addresses (const HFID * hfid);

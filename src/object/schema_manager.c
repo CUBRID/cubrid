@@ -16255,8 +16255,9 @@ sm_truncate_using_destroy_heap (MOP class_mop)
       goto end;
     }
 
-  /* Destroy the old heap */
-  error = heap_destroy_newly_created (&prev_hfid, oid, true);
+  /* Destroy the old heap. The heap of a DONT_REUSE_OID class is only marked deleted, as DROP does: an application may
+   * keep OIDs of its rows, and another heap on the same pages would give them new rows. */
+  error = heap_destroy_newly_created (&prev_hfid, oid);
 
 end:
   return error;
