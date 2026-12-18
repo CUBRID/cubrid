@@ -1995,10 +1995,18 @@ tran_server_commit (bool retain_lock)
   UNIT_TEST_STEP ("call.entered");
   const bool has_updated = logtb_has_updated (thread_p);
 
-  /* net_server_request refuses the commit of a transaction that wrote and may not write any more */
+  /* net_server_request refuses the commit of a transaction that wrote and may not write any more; the commit is the
+   * decision of a prepared transaction, which the refusal of requests in a prepared transaction lets through */
   if (has_updated)
     {
-      RETURN_IF_MODIFICATION_REFUSED (thread_p, TRAN_UNACTIVE_UNKNOWN);
+      int error;
+
+      CHECK_MODIFICATION_NO_RETURN (thread_p, error);
+      if (error != NO_ERROR)
+	{
+	  exit_server (*thread_p);
+	  return TRAN_UNACTIVE_UNKNOWN;
+	}
     }
 
   /* the deferred query ends ride the commit, whose outcome they do not change (stran_server_commit) */
