@@ -3475,6 +3475,50 @@ heap_page_list_fix_next (THREAD_ENTRY * thread_p, const HFID * hfid, const FILE_
   return S_END;
 }
 
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+/* *INDENT-OFF* */
+static std::atomic<int> heap_Test_ahead_fixes (0);	/* pages heap_page_list_try_fix_next () fixed or found busy */
+/* *INDENT-ON* */
+
+int
+heap_test_exchange_ahead_fixes (int count)
+{
+  return heap_Test_ahead_fixes.exchange (count);
+}
+#endif
+
+/*
+ * heap_page_list_try_fix_next () - heap_page_list_fix_next () for a look-ahead: never waits for a page latch
+ *   return: S_SUCCESS (the page is held in watcher), S_END past the sector's last page, S_DOESNT_EXIST when the next
+ *	     page is latched by others (no page is held and pgoffset is past it: the caller goes on), S_ERROR
+ *   hfid(in), sector(in), pgoffset(in/out), watcher(in/out), vpid_out(out): as heap_page_list_fix_next ()
+ *
+ * Note: the caller holds no page but watcher's, so the ordered fix would wait for the latch
+ *	 (PGBUF_UNCONDITIONAL_LATCH); the thread's zero wait makes it a conditional request.
+ */
+SCAN_CODE
+heap_page_list_try_fix_next (THREAD_ENTRY * thread_p, const HFID * hfid, const FILE_PARTIAL_SECTOR * sector,
+			     size_t * pgoffset, PGBUF_WATCHER * watcher, VPID * vpid_out)
+{
+  int wait_msecs = logtb_set_thread_wait_msecs (thread_p, LK_FORCE_ZERO_WAIT);
+  SCAN_CODE code = heap_page_list_fix_next (thread_p, hfid, sector, pgoffset, watcher, vpid_out);
+  (void) logtb_set_thread_wait_msecs (thread_p, wait_msecs);
+
+  if (code == S_ERROR && watcher->pgptr == NULL && er_errid () == NO_ERROR)
+    {
+      /* refused without an error: the page is busy (pgbuf_ordered_fix () under LK_FORCE_ZERO_WAIT) */
+      (*pgoffset)++;
+      code = S_DOESNT_EXIST;
+    }
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  if (code == S_SUCCESS || code == S_DOESNT_EXIST)
+    {
+      heap_Test_ahead_fixes++;
+    }
+#endif
+  return code;
+}
+
 /*
  * heap_file_order_read_ahead_init () - the read-ahead of a new file-order cache: off until a walk gives its upper
  *					 bound (heap_file_order_scan_start ())
@@ -12323,6 +12367,7 @@ heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int request
       value->last_attrepr = NULL;
       value->read_attrepr = NULL;
       value->lazy_always_eager = false;
+      value->oos_value_read = false;
       value->rd_attrepr = NULL;	/* decoding plan resolved on the first record */
     }
 
@@ -13695,6 +13740,7 @@ heap_attrvalue_read_oos (RECDES * recdes, HEAP_ATTRVALUE * value, OR_ATTRIBUTE *
     {
       return error;
     }
+  value->oos_value_read = true;
 
   error = heap_attrvalue_transform_to_dbvalue (value, attrepr, &raw, oos_owned_buffer, false, NULL);
   /* TODO: revisit when dbvalue supports zero-copy to OOS and a PEEK mode lands. */
@@ -13784,6 +13830,7 @@ heap_attrvalue_read (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINF
 	  assert (prefetched_oos->data != NULL && !TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (attrepr->domain)));
 	  raw = *prefetched_oos;
 	  copy_raw = true;
+	  value->oos_value_read = true;
 	}
       else
 	{
@@ -18417,6 +18464,7 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
 	  value->last_attrepr = NULL;
 	  value->read_attrepr = NULL;
 	  value->lazy_always_eager = false;
+	  value->oos_value_read = false;
 	  value->rd_attrepr = NULL;	/* decoding plan resolved on the first record, as in heap_attrinfo_start () */
 	}
 

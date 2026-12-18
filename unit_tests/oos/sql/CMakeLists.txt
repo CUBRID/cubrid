@@ -47,6 +47,7 @@ add_test(NAME test_oos_sql_bigone COMMAND test_oos_sql_bigone)
 add_test(NAME test_oos_sql_eager_cleanup COMMAND test_oos_sql_eager_cleanup)
 add_test(NAME test_oos_sql_storage COMMAND test_oos_sql_storage)
 add_test(NAME test_oos_sql_show COMMAND test_oos_sql_show)
+add_test(NAME test_oos_sql_read_ahead COMMAND test_oos_sql_read_ahead)
 string(CONCAT oos_sql_deferred_write_preparation_filter
   "OosSqlDeferredWrite.Ownerless*:"
   "OosSqlDeferredWrite.CopyArea*:"
@@ -111,6 +112,7 @@ set_tests_properties(
   test_oos_sql_eager_cleanup
   test_oos_sql_storage
   test_oos_sql_show
+  test_oos_sql_read_ahead
   test_oos_sql_deferred_write_preparation test_oos_sql_deferred_write_routing
   test_oos_sql_deferred_write_duplicates test_oos_sql_deferred_write_updates
   test_oos_sql_deferred_write_scratch
