@@ -4527,9 +4527,9 @@ struct parser_context
 					 * the classes the statement reads to its XASL header. A parser compiled
 					 * elsewhere, such as that of a trigger action, keeps it, which only adds
 					 * classes to an XASL that pushes no frame */
-    unsigned print_dblink_dml_src_as_written:1;	/* print a remote table a DML statement reads as
+    unsigned print_dblink_src_as_written:1;	/* print a remote table a statement reads as
 						 * <table>@<server>, not as the derived table it is rewritten
-						 * into: the text of a trigger action, which is compiled again */
+						 * into: the text of a trigger, which is compiled again */
   } flag;
 };
 

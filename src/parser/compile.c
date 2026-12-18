@@ -1356,11 +1356,11 @@ change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int w
   save_custom = parser->custom_print;
   parser->flag.is_parsing_trigger = 1;
   /* this text is compiled again: a remote table the statement reads stays as written */
-  parser->flag.print_dblink_dml_src_as_written = 1;
+  parser->flag.print_dblink_src_as_written = 1;
 
   result = parser_print_tree_with_quotes (parser, statement);
 
-  parser->flag.print_dblink_dml_src_as_written = 0;
+  parser->flag.print_dblink_src_as_written = 0;
   parser->flag.is_parsing_trigger = 0;
   parser->custom_print = save_custom;
 

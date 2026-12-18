@@ -7717,15 +7717,15 @@ get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char
 	  *type = TR_ACT_EXPRESSION;
 	  expr = statement;
 	  save_custom = parser->custom_print;
-	  /* This text is compiled again: a remote table the statement reads stays as written. A statement
-	   * that changes a remote table is not rewritten at that compile, so its text is left as it was. */
+	  /* This text is compiled again: a remote table the condition or the statement reads stays as written.
+	   * A statement that changes a remote table is not rewritten at that compile, so its text is left as it was. */
 	  if (statement->node_type == PT_TRIGGER_ACTION)
 	    {
 	      expr = statement->info.trigger_action.expression;
-	      parser->flag.print_dblink_dml_src_as_written = (expr != NULL && !PT_IS_DBLINK_DML_QUERY (expr));
 	    }
+	  parser->flag.print_dblink_src_as_written = (expr != NULL && !PT_IS_DBLINK_DML_QUERY (expr));
 	  *source = parser_print_tree_with_quotes (parser, statement);
-	  parser->flag.print_dblink_dml_src_as_written = 0;
+	  parser->flag.print_dblink_src_as_written = 0;
 	  parser->custom_print = save_custom;
 
 	  /* kept as it is written when it can be, which compiles to what this statement means */
