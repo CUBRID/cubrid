@@ -11453,15 +11453,6 @@ mq_check_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * query)
 		     (col->info.expr.op == PT_INCR ? "INCR" : "DECR"));
 	}
     }
-
-  /* a rewrite may have wrapped the query that holds the click counters in a derived table */
-  for (spec = query->info.query.q.select.from; spec != NULL && !pt_has_error (parser); spec = spec->next)
-    {
-      if (spec->info.spec.derived_table_type == PT_IS_SUBQUERY)
-	{
-	  mq_check_click_counter_targets (parser, spec->info.spec.derived_table);
-	}
-    }
 }
 
 /*
