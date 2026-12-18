@@ -13344,7 +13344,7 @@ ux_stream_read_open (int stream_kind, char *config, int config_len, int first_ma
  * ux_internal_lob_read () - Read small internal LOB values the driver names by their locators
  *   locator_args(in): count request arguments, each a locator
  *   reply: 0, then for each value its size (int) and bytes; -1 and no bytes for a value the driver must read with
- *          STREAM_READ_OPEN (internal_lob_read_values ())
+ *          STREAM_READ_OPEN (internal_lob_read_values ()), as for each past INTERNAL_LOB_READ_MAX_COUNT
  */
 int
 ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
@@ -13377,7 +13377,12 @@ ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BU
       stream_Status_before_upload = CON_STATUS_IN_TRAN;
     }
 
-  err_code = internal_lob_read_values (count, locators, locator_lens, &contents, sizes);
+  for (int i = INTERNAL_LOB_READ_MAX_COUNT; i < count; i++)
+    {
+      sizes[i] = -1;
+    }
+  err_code = internal_lob_read_values (MIN (count, INTERNAL_LOB_READ_MAX_COUNT), locators, locator_lens, &contents,
+				       sizes);
   if (err_code < 0)
     {
       ux_stream_settle_release (auto_commit, err_code, req_info);

@@ -59,7 +59,6 @@
 #include "dbtype.h"
 #include "db_session.h"
 #include "object_primitive.h"
-#include "internal_lob_marker.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -2865,14 +2864,14 @@ fn_stream_release (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T
   return FN_KEEP_CONN;
 }
 
-/* INTERNAL_LOB_READ: flags, then one to INTERNAL_LOB_READ_MAX_COUNT locators */
+/* INTERNAL_LOB_READ: flags, then one or more locators; those past INTERNAL_LOB_READ_MAX_COUNT are not given */
 FN_RETURN
 fn_internal_lob_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
   char flags = 0;
   static const int widths[] = { NET_SIZE_BYTE };
 
-  if (argc < 2 || argc - 1 > INTERNAL_LOB_READ_MAX_COUNT || !stream_args_fit (1, argv, widths))
+  if (argc < 2 || !stream_args_fit (1, argv, widths))
     {
       return stream_refuse_args (net_buf);
     }
