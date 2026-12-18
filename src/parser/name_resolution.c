@@ -319,6 +319,7 @@ private:
   int m_attr_alloc;
   int m_attr_used;
   bool m_attr_star;
+  bool m_fold_upper;		/* the remote reads a name without a delimiter in upper case (Oracle) */
   S_REMOTE_COL_ATTR *m_attr;
 
 private:
@@ -369,6 +370,7 @@ public:
     m_attr_alloc = m_attr_used = 0;
     m_attr = NULL;
     m_attr_star = false;
+    m_fold_upper = false;
   }
 
   ~remote_tbl_cols ()
@@ -423,18 +425,25 @@ public:
     return m_nm_buf + m_attr[idx].name_pos;
   }
 
-  /* index of the column named exactly name, or -1 */
+  /* index of the one column named exactly name; -1 when there is none, PT_DBLINK_COL_AMBIGUOUS when the list
+   * holds the name twice (a catalog that answered for two tables named alike but for case) */
   int find_col_exact (const char *name)
   {
+    int found = -1;
+
     for (int i = 0; i < m_attr_used; i++)
       {
 	if (strcmp (name, get_name (i)) == 0)
 	  {
-	    return i;
+	    if (found >= 0)
+	      {
+		return PT_DBLINK_COL_AMBIGUOUS;
+	      }
+	    found = i;
 	  }
       }
 
-    return -1;
+    return found;
   }
 
   /* index of the one column named name but for case; -1 when there is none, PT_DBLINK_COL_AMBIGUOUS when the
@@ -466,6 +475,41 @@ public:
     return (found >= 0) ? found : find_col_ci (name);
   }
 
+  /* index of the column a name names, however it was written: the one the remote reads a name without a
+   * delimiter as (in upper case on a remote that folds so), else find_col_ci () */
+  int find_col_folded (const char *name)
+  {
+    char upper[DB_MAX_IDENTIFIER_LENGTH * INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER + 1];
+
+    if (m_fold_upper && intl_identifier_upper_string_size (name) < (int) sizeof (upper))
+      {
+	intl_identifier_upper (name, upper);
+	return find_col (upper);
+      }
+    return find_col (name);
+  }
+
+  /* whether name, sent without a delimiter, reaches the column at idx, which find_col () also finds by it */
+  bool reads_bare_as (const char *name, int idx)
+  {
+    char upper[DB_MAX_IDENTIFIER_LENGTH * INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER + 1];
+
+    if (find_col (name) != idx)
+      {
+	return false;		/* another column is spelled exactly so, or several are but for case */
+      }
+    if (!m_fold_upper)
+      {
+	return true;
+      }
+    if (intl_identifier_upper_string_size (name) >= (int) sizeof (upper))
+      {
+	return false;
+      }
+    intl_identifier_upper (name, upper);
+    return strcmp (upper, get_name (idx)) == 0;
+  }
+
   /* the first visible column another visible column is named like but for case, or NULL */
   const char *visible_case_twin ()
   {
@@ -488,7 +532,7 @@ public:
     return m_attr_used;
   }
 
-  /* drop the rows collected so far (buffers are reused); the select-star flag is kept */
+  /* drop the rows collected so far (buffers are reused); the select-star and fold-upper flags are kept */
   void reset_attrs ()
   {
     m_attr_used = 0;
@@ -503,6 +547,16 @@ public:
   void set_select_star ()
   {
     m_attr_star = true;
+  }
+
+  bool is_fold_upper ()
+  {
+    return m_fold_upper;
+  }
+
+  void set_fold_upper ()
+  {
+    m_fold_upper = true;
   }
 };				/* struct remote_tbl_cols */
 
@@ -4433,19 +4487,11 @@ pt_dblink_refuse_ambiguous_col (PARSER_CONTEXT * parser, const PT_NODE * spec, P
 	  continue;
 	}
 
-      if (ref == inner || PT_NAME_INFO_IS_FLAGED (name, PT_NAME_INFO_REMOTE_STORED))
-	{
-	  /* written as the remote holds it, the reference names one column: the statement names its twin too */
-	  PT_ERRORf2 (parser, name, "dblink: [%s] is one of two columns of the remote table [%s] that differ only by "
-		      "case; one statement cannot refer to both, because CUBRID tells column names apart without "
-		      "case. Read them with DBLINK (server, '...') AS t (...)", ref, info->remote_table_name);
-	}
-      else
-	{
-	  PT_ERRORf2 (parser, name, "dblink: [%s] names more than one column of the remote table [%s] apart only by "
-		      "case; refer to one of them, as the remote holds it ([\"name\"] or [`name`]), or use "
-		      "DBLINK (server, '...') AS t (...)", ref, info->remote_table_name);
-	}
+      /* the reference names several columns, or one of two that the statement both names */
+      PT_ERRORf2 (parser, name, "dblink: the remote table [%s] has more than one column named [%s] apart only by "
+		  "case, which CUBRID does not tell apart. A statement can refer to one of them only: a plain name "
+		  "refers to the one the remote reads it as, and [\"name\"] or [`name`] to the one spelled exactly so. "
+		  "To read more than one, use DBLINK (server, '...') AS t (...)", info->remote_table_name, ref);
       return true;
     }
   return false;
@@ -5650,19 +5696,23 @@ pt_dblink_table_fill_attr_def (PARSER_CONTEXT * parser, PT_NODE * attr_def_node,
  *   rmt_cols(in): the remote column list
  *   name(in): the reference
  *
- * Note: a name as the remote holds it (["x"], [`x`]) names the column named exactly so, else the one named so
- *   but for case (a remote may keep a delimited name in its own case: CUBRID).  Any other names, as a local
- *   name does, the one column named so but for case: how the remote folds it is the remote's to say, so an
- *   exact match tells nothing.  Which column of two named alike but for case is not decided here.
+ * Note: a name tells no columns apart by case, however it was written: it names the column the remote reads
+ *   a name without a delimiter as (Oracle: the name in upper case), else the one column named so but for
+ *   case.  A remote may hold two columns alike but for case; only then does the spelling matter, and a name
+ *   as the remote holds it (["x"], [`x`], or one respelled from the list) names the column spelled exactly
+ *   so first.
  */
 static int
 pt_dblink_find_remote_col (S_REMOTE_TBL_COLS * rmt_cols, const PT_NODE * name)
 {
-  if (PT_NAME_INFO_IS_FLAGED (name, PT_NAME_INFO_REMOTE_STORED))
+  int found;
+
+  if (PT_NAME_INFO_IS_FLAGED (name, PT_NAME_INFO_REMOTE_STORED)
+      && (found = rmt_cols->find_col_exact (name->info.name.original)) >= 0)
     {
-      return rmt_cols->find_col (name->info.name.original);
+      return found;
     }
-  return rmt_cols->find_col_ci (name->info.name.original);
+  return rmt_cols->find_col_folded (name->info.name.original);
 }
 
 static PT_NODE *
@@ -5810,13 +5860,22 @@ pt_check_column_list (PARSER_CONTEXT * parser, const char *tbl_alias_nm, PT_DBLI
 	  continue;
 	}
 
-      /* A name goes as written: a bare one for the remote to fold, ["x"] and [`x`] as the remote holds it.  One
-       * written delimited ([x], "x", `x`) is delimited anyway, so it goes in the case the remote holds it.  So
-       * does a column referred to in two spellings, which then go the same in either order. */
-      if (PT_NAME_INFO_IS_FLAGED (col, PT_NAME_INFO_DELIMITED)
-	  && !PT_NAME_INFO_IS_FLAGED (col, PT_NAME_INFO_REMOTE_STORED))
+      /* A name goes the way that reaches the column it names.  Written without a delimiter it goes as written,
+       * for the remote to fold, when that alone names the column: no other is named so but for case, and on a
+       * remote that folds to upper case (Oracle) the column is held in upper case.  Any other goes as the remote
+       * holds the column, delimited: one written delimited ([x], "x", `x`, ["x"], [`x`]), and a column held in
+       * another case than the remote folds to.  So does a column referred to in two spellings, which then go
+       * the same in either order. */
+      if (i >= 0)
 	{
-	  pt_dblink_name_as_remote_col (parser, col, rmt_cols->get_name (i));
+	  int written = pt_dblink_name_written (col);
+
+	  if (written == INTL_DBLINK_NAME_DELIMITED
+	      || (written == INTL_DBLINK_NAME_STORED && strcmp (col->info.name.original, rmt_cols->get_name (i)) != 0)
+	      || (written == INTL_DBLINK_NAME_BARE && !rmt_cols->reads_bare_as (col->info.name.original, i)))
+	    {
+	      pt_dblink_name_as_remote_col (parser, col, rmt_cols->get_name (i));
+	    }
 	}
       if (kept != NULL && (strcmp (kept->info.name.original, col->info.name.original) != 0
 			   || pt_dblink_name_written (kept) != pt_dblink_name_written (col)))
@@ -6180,11 +6239,13 @@ end:
  *
  * Note: "SELECT *" is prepared only when the statement needs what it describes: the visible set, for a star
  *   (written or collapsed) or an uncertain name, or the names the remote holds, for a reference matched with
- *   them (pt_dblink_find_remote_col ()) to go in the remote's case: one written delimited ([x], "x", `x`), or
- *   one as the remote holds it (["x"], [`x`]) that another reference names but for case.  A referenced name
- *   it did not describe exists yet is outside the star's expansion, which is what makes it invisible; such a
- *   name goes as written.  Otherwise only "SELECT <names>" is prepared and every name goes as written, so a
- *   remote user granted only the referenced columns can read them.  No catalog is asked at all.
+ *   them (pt_dblink_find_remote_col ()): any on a remote that folds a name to upper case (Oracle), where a
+ *   column may be held in another case, and elsewhere one as the remote holds it (["x"], [`x`]) that another
+ *   reference names but for case.  On a remote that reads a column name but for case, a name needs no list:
+ *   it goes as intl_identifier_write_for_dblink () spells it for this remote, and its own prepare reports it.
+ *   A referenced name it did not describe exists yet is outside the star's expansion, which is what makes it
+ *   invisible; such a name goes as written.  Otherwise only "SELECT <names>" is prepared and every name goes
+ *   as written, so a remote user granted only the referenced columns can read them.  No catalog is asked at all.
  *   With uncertain a prepare accepting a name proves nothing (Oracle's UID), so a name
  *   outside the star fails here as if refused.  When a prepare is refused the caller
  *   describes the table only if a gathered name may not be this table's
@@ -6204,15 +6265,17 @@ pt_dblink_table_get_column_defs_by_prepare (PARSER_CONTEXT * parser, int conn, c
   /* the visible set tells which referenced columns are invisible, and it is needed
    * whenever a star decides what this spec exposes: one the statement wrote, or the one
    * the grammar took away when it collapsed "FROM (SELECT * FROM tbl@srv)" into this spec,
-   * and with an uncertain name, since only the star pins an unqualified name to this table */
-  bool need_visible = (has_star || star_removed || uncertain);
+   * and with an uncertain name, since only the star pins an unqualified name to this table.  A remote that
+   * folds a name to upper case (Oracle) may hold a column in another case, which a name reaches only through
+   * the list (pt_dblink_find_remote_col ()); it grants no SELECT on single columns, so "SELECT *" is not refused
+   * to a user who can read the named ones. */
+  bool need_visible = (has_star || star_removed || uncertain || rmt_tbl_cols->is_fold_upper ());
 
-  /* the names the remote holds are needed for a name written delimited, which goes in the remote's case, and
-   * for two names alike but for case, one of them as the remote holds it: they may be one column
-   * (pt_check_column_list ()).  check_for_already_exists () merges any other two names alike. */
+  /* the names the remote holds are needed for two names alike but for case, one of them as the remote holds
+   * it: they may be one column (pt_check_column_list ()).  check_for_already_exists () merges any other two
+   * names alike. */
   for (name = sel_list; name != NULL && !need_visible; name = name->next)
     {
-      need_visible = (pt_dblink_name_written (name) == INTL_DBLINK_NAME_DELIMITED);
       for (other = name->next; other != NULL && !need_visible; other = other->next)
 	{
 	  need_visible = (intl_identifier_casecmp (name->info.name.original, other->info.name.original) == 0);
@@ -6469,14 +6532,23 @@ pt_dblink_table_get_column_defs_by_schema_info (int conn, T_CCI_SCH_TYPE sch_typ
 /*
  * pt_dblink_catalog_can_name () - whether the catalog request can be asked for a table of table@server
  *   return: true when it can
- *   table_name(in): the name as the statement wrote it, owner.table
+ *   parser(in): parser context
+ *   dbms_type(in): the remote DBMS
+ *   dblink_table(in): its remote_table_name (owner.table as written) and the two parts
  *
  * Note: only the characters of an identifier written without a delimiter, and the dot between the parts.
+ *   A gateway builds SQL from the name, so for one the name must also need no delimiter on either part for
+ *   its DBMS: a part holding a character the remote does not take bare ('#' in MySQL) or a dot would be
+ *   delimited (intl_identifier_write_for_dblink ()).  A CUBRID remote compares the name as a value, so the
+ *   characters alone decide there.
  */
 static bool
-pt_dblink_catalog_can_name (const char *table_name)
+pt_dblink_catalog_can_name (PARSER_CONTEXT * parser, int dbms_type, const PT_DBLINK_INFO * dblink_table)
 {
+  const char *table_name = dblink_table->remote_table_name;
   const unsigned char *s;
+  const char *spelled;
+  char errbuf[INTL_DBLINK_QUOTE_ERRMSG_SIZE];
 
   for (s = (const unsigned char *) table_name; *s != '\0'; s++)
     {
@@ -6487,7 +6559,15 @@ pt_dblink_catalog_can_name (const char *table_name)
 	}
     }
 
-  return true;
+  if (dbms_type == CAS_DBMS_CUBRID || dbms_type == CAS_PROXY_DBMS_CUBRID)
+    {
+      return true;
+    }
+
+  spelled = pt_dblink_spell_name (parser, dbms_type, dblink_table->remote_owner_part, INTL_DBLINK_NAME_BARE,
+				  dblink_table->remote_table_part, INTL_DBLINK_NAME_BARE, errbuf,
+				  (int) sizeof (errbuf));
+  return (spelled != NULL && strcmp (spelled, table_name) == 0);
 }
 
 static int
@@ -6556,6 +6636,11 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
     }
   /* how this remote spells a name, for every remote text printed for this table */
   dblink_table->remote_dbms_type = cci_get_dbms_type (conn);
+  if (dblink_table->remote_dbms_type == CAS_DBMS_ORACLE || dblink_table->remote_dbms_type == CAS_PROXY_DBMS_ORACLE
+      || dblink_table->remote_dbms_type == CAS_CGW_DBMS_ORACLE)
+    {
+      rmt_tbl_cols->set_fold_upper ();
+    }
 
   if (table_name != NULL)
     {
@@ -6648,16 +6733,15 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
 			"describing the table instead\n", table_name, cci_error.err_code, cci_error.err_msg);
 	}
 
-      /* The catalog request compares its argument as a value, never as the remote statement spells a
-       * name, so it is asked only for a name that reads the same both ways: one of the characters an
-       * identifier written without a delimiter has.  For any other name do not ask: read the "SELECT *"
-       * describe, which is the remote's own reading of the name (visible columns only). */
-      if (!pt_dblink_catalog_can_name (table_name))
+      /* A gateway builds SQL from the name, so its catalog is asked only when no part needs a delimiter; a CUBRID
+       * remote compares the name as a value, so only the characters decide (pt_dblink_catalog_can_name ()).  Any
+       * other name, and a part written delimited that the catalog refuses (a reserved word), use the "SELECT *"
+       * prepare. */
+      if (!pt_dblink_catalog_can_name (parser, dblink_table->remote_dbms_type, dblink_table))
 	{
 	  er_log_debug (ARG_FILE_LINE,
-			"dblink: schema_info skipped for [%s] - the catalog compares a value and cannot answer for "
-			"a name that needs a delimiter; using the \"SELECT *\" prepare, which the remote parses\n",
-			table_name);
+			"dblink: schema_info skipped for [%s] - the catalog request cannot name this table; using "
+			"the \"SELECT *\" describe\n", table_name);
 	}
       else
 	{
@@ -14197,7 +14281,7 @@ check_for_already_exists (PARSER_CONTEXT * parser, S_LINK_COLUMNS * plkcol, cons
 	      if (delimited && !PT_NAME_INFO_IS_FLAGED (col, PT_NAME_INFO_DELIMITED))
 		{
 		  /* written delimited somewhere, it goes delimited, whichever came first: in the case the remote
-		   * holds it when the remote describes it (pt_check_column_list ()), else as written */
+		   * reported for it (pt_check_column_list ()), else as written */
 		  col->info.name.original = pt_append_string (parser, NULL, original);
 		  PT_NAME_INFO_SET_FLAG (col, PT_NAME_INFO_DELIMITED);
 		}

@@ -3008,8 +3008,10 @@ intl_dblink_write_as_written (const char *owner, int owner_written, const char *
  *       statement.  As for a local table, [x], "x" and `x` all name x: a part written delimited goes
  *       delimited the remote's way, written as the remote reads x without a delimiter, and one written
  *       without a delimiter goes without one, for the remote to fold as it folds any name.  Oracle reads
- *       a name without a delimiter in upper case, so there the part goes in upper case; the others keep
- *       the case it was written in.  ["x"] and [`x`] name x as the remote holds it
+ *       a name without a delimiter in upper case, so there a part that goes delimited goes in upper case
+ *       (one written delimited, or written without a delimiter or not known how and needing one) unless it
+ *       is the name as the remote holds it; the others keep the case it was written in.  ["x"] and [`x`]
+ *       name x as the remote holds it
  *       (intl_dblink_remote_quoted_name ()), and go as written.  A part written without a delimiter that
  *       holds a character the remote does not take in a name without one ('#', a comment in MySQL) is
  *       delimited all the same, so nothing in a name is read as SQL.
@@ -3083,7 +3085,7 @@ intl_identifier_write_for_dblink (int dbms_type, const char *owner, int owner_wr
    * for a character outside ASCII it may differ from what Oracle's NLS rules make of it. */
   for (i = 0; is_oracle && i < 2; i++)
     {
-      if (parts[i] != NULL && written[i] == INTL_DBLINK_NAME_DELIMITED && inner_quote[i] == '\0')
+      if (parts[i] != NULL && delimited[i] && written[i] != INTL_DBLINK_NAME_STORED && inner_quote[i] == '\0')
 	{
 	  if (intl_identifier_upper_string_size (parts[i]) >= (int) sizeof (folded[i]))
 	    {
@@ -3198,7 +3200,8 @@ intl_identifier_quote_for_dblink_errmsg (int rc, int dbms_type, const char *owne
       break;
     case INTL_DBLINK_QUOTE_NOT_REMOTE:
       snprintf (errbuf, errbuf_size, "the name [%.*s%s%.*s] cannot be sent to the remote as written. Quote it the "
-		"way the remote DBMS quotes a name, inside brackets: [\"name\"] or [`name`]",
+		"way the remote DBMS quotes a name, inside brackets: [\"name\"] for Oracle, [`name`] for MySQL, "
+		"MariaDB or CUBRID",
 		DB_MAX_IDENTIFIER_LENGTH, owner != NULL ? owner : "", owner != NULL ? "." : "",
 		DB_MAX_IDENTIFIER_LENGTH, name != NULL ? name : "");
       break;

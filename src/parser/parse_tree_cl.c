@@ -6312,12 +6312,29 @@ pt_append_quoted_string (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, co
  *   parser(in):
  *   buf(out):
  *   name(in):
+ *
+ * Note: in a remote text (PT_PRINT_SUPPRESS_FOR_DBLINK) a name with an ASCII byte other than a letter, a
+ *   digit or '_' is refused with a parser error and nothing is appended.
  */
 static PARSER_VARCHAR *
-pt_append_session_variable_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, const char *name)
+pt_append_session_variable_name (PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, const char *name)
 {
   const unsigned char *c;
   bool need_delimiter = (char_isdigit (name[0]) || pt_is_keyword (name));
+
+  /* a remote text takes no delimited session variable: only a name every remote reads as one goes out
+   * ('#' opens a comment in MySQL) */
+  for (c = (const unsigned char *) name; (parser->custom_print & PT_PRINT_SUPPRESS_FOR_DBLINK) && *c != '\0'; c++)
+    {
+      if (*c < 0x80 && !char_isalnum (*c) && *c != '_')
+	{
+	  if (!pt_has_error (parser))
+	    {
+	      PT_ERRORf (parser, NULL, "dblink: the session variable [@%s] cannot be sent to the remote server", name);
+	    }
+	  return buf;
+	}
+    }
 
   /* non-ASCII bytes are left plain: they lex as a name and existing output prints them that way */
   for (c = (const unsigned char *) name; *c != '\0' && !need_delimiter; c++)
