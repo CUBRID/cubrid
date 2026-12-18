@@ -57,6 +57,7 @@
 #include "parser_message.h"
 #include "system_parameter.h"
 #include "execute_statement.h"
+#include "bind_variant.h"
 #if defined(WINDOWS)
 #include "misc_string.h"
 #endif
@@ -9309,7 +9310,6 @@ update_object_by_oid (PARSER_CONTEXT * parser, PT_NODE * statement, UPDATE_TYPE 
       error = obj_inst_lock (oid, 1);
       if (error != NO_ERROR)
 	{
-	  PT_INTERNAL_ERROR (parser, "update_object_by_oid failed to lock object.");
 	  return error;
 	}
       /* the lock marks the row dirty before it changes: a flush during the assignments need not write it */
@@ -14829,8 +14829,8 @@ do_replace_into (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * spec, PT_NO
       error = db_is_deleted (obj);
       if (error < 0)
 	{
-	  goto cleanup;
 	  retval = error;
+	  goto cleanup;
 	}
       if (error > 0)
 	{
@@ -15752,10 +15752,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 			{
 			  /* there was an error, cleanup and return */
 			  cursor_close (&cursor_id);
-			  if (obj == NULL)
-			    {
-			      dbt_abort_object (otemplate);
-			    }
+			  dbt_abort_object (otemplate);
 			  cnt = error;
 			  goto cleanup;
 			}
@@ -15777,10 +15774,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		      if (error < 0)
 			{
 			  cursor_close (&cursor_id);
-			  if (obj == NULL)
-			    {
-			      dbt_abort_object (otemplate);
-			    }
+			  dbt_abort_object (otemplate);
 			  cnt = error;
 			  goto cleanup;
 			}
@@ -17196,7 +17190,7 @@ do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NOD
 
   /* append to a copy: the hash text is the statement's alias_print */
   text = collection.failed ? NULL : pt_append_string (parser, NULL, contextp->sql_hash_text);
-  text = (text != NULL) ? pt_append_string (parser, text, " [share") : NULL;
+  text = (text != NULL) ? pt_append_string (parser, text, SHARE_KEY_HEAD) : NULL;
   for (PT_SHARE_GROUP * group = collection.groups; group != NULL && text != NULL; group = group->next_collected)
     {
       const char *name = sm_get_ch_name (group->view);
@@ -20404,6 +20398,15 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 		}
 	      goto exit;
 	    }
+
+	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is updated,
+	   * as when the merge condition is false (CBRD-29057) */
+	  if (pt_false_where (parser, upd_select_stmt))
+	    {
+	      parser_free_tree (parser, upd_select_stmt);
+	      upd_select_stmt = NULL;
+	      insert_only = true;
+	    }
 	}
     }
 
@@ -20456,6 +20459,17 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      goto exit;
 	    }
 
+	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is inserted
+	   * (CBRD-29057) */
+	  if (pt_false_where (parser, ins_select_stmt))
+	    {
+	      parser_free_tree (parser, ins_select_stmt);
+	      ins_select_stmt = NULL;
+	    }
+	}
+
+      if (ins_select_stmt != NULL)
+	{
 	  ins_select_stmt->etc = NULL;
 
 	  /* enable authorization checking during methods in queries */
@@ -20564,7 +20578,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   /* do insert part */
-  if (err >= NO_ERROR && (values_list = statement->info.merge.insert.value_clauses) != NULL)
+  if (err >= NO_ERROR && ins_select_stmt != NULL && (values_list = statement->info.merge.insert.value_clauses) != NULL)
     {
       PT_NODE *save_list;
       PT_MISC_TYPE save_type;
@@ -21098,7 +21112,14 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  AU_SAVE_AND_ENABLE (au_save);
 	  select_statement = mq_translate (parser, select_statement);
 	  AU_RESTORE (au_save);
-	  if (select_statement)
+	  if (select_statement && pt_false_where (parser, select_statement))
+	    {
+	      /* A SELECT false at compile time gets no XASL (do_prepare_select ()): no row is updated, as when the merge
+	       * condition is false, and do_execute_merge () runs no update part (CBRD-29057) */
+	      statement->info.merge.flags |= PT_MERGE_INFO_INSERT_ONLY;
+	      parser_free_tree (parser, select_statement);
+	    }
+	  else if (select_statement)
 	    {
 	      /* get XASL_ID by calling do_prepare_select() */
 	      err = do_prepare_select (parser, select_statement);
@@ -21401,6 +21422,17 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      goto exit;
 	    }
 
+	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is inserted
+	   * (CBRD-29057) */
+	  if (pt_false_where (parser, ins_select_stmt))
+	    {
+	      parser_free_tree (parser, ins_select_stmt);
+	      ins_select_stmt = NULL;
+	    }
+	}
+
+      if (ins_select_stmt != NULL)
+	{
 	  ins_select_stmt->etc = NULL;
 
 	  query_id_self = parser->query_id;
@@ -21467,7 +21499,8 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
 
       /* insert part */
-      if (err >= NO_ERROR && (values_list = statement->info.merge.insert.value_clauses) != NULL)
+      if (err >= NO_ERROR && ins_select_stmt != NULL
+	  && (values_list = statement->info.merge.insert.value_clauses) != NULL)
 	{
 	  PT_NODE *save_list;
 	  PT_MISC_TYPE save_type;
