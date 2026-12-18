@@ -22,6 +22,7 @@
 
 #include "sp_code.hpp"
 
+#include <mutex>
 #include <unordered_map>
 #include <string>
 
@@ -35,30 +36,26 @@
 
 ATTR_ID spcode_Attrs_id[NUM_SP_CODE_ATTR];
 int spcode_Num_attrs = -1;
+/* spcode_Attrs_id and spcode_Num_attrs are filled by the first thread that needs them (sp_get_attrid ()); the threads
+ * that call stored procedures are many */
+static std::mutex spcode_Attrs_mutex;
 
 static int sp_load_sp_code_attribute_info (THREAD_ENTRY *thread_p);
-static void sp_code_attr_init ();
 static int sp_get_attrid (THREAD_ENTRY *thread_p, int attr_index, ATTR_ID &attrid);
 static int sp_get_attr_idx (const std::string &attr_name);
 
 using sp_code_attr_map_type = std::unordered_map <std::string, int>;
-static sp_code_attr_map_type attr_idx_map;
-
-static void
-sp_code_attr_init ()
-{
-#define MAP_LIST_ITEM(item)     attr_idx_map [SP_CODE_ATTR_##item] = INDEX_SP_CODE_ATTR_##item;
-  SP_CODE_ATTR_LIST
-#undef MAP_LIST_ITEM
-}
 
 static int
 sp_get_attr_idx (const std::string &attr_name)
 {
-  if (attr_idx_map.size () == 0)
-    {
-      sp_code_attr_init ();
-    }
+  /* a function-local static: initialized once, whatever the number of threads that come here first */
+  static const sp_code_attr_map_type attr_idx_map =
+  {
+#define MAP_LIST_ITEM(item)     { SP_CODE_ATTR_##item, INDEX_SP_CODE_ATTR_##item },
+    SP_CODE_ATTR_LIST
+#undef MAP_LIST_ITEM
+  };
 
   auto idx_it = attr_idx_map.find (attr_name);
   if (idx_it == attr_idx_map.end ())
@@ -158,6 +155,8 @@ static int
 sp_get_attrid (THREAD_ENTRY *thread_p, int attr_index, ATTR_ID &attrid)
 {
   attrid = -1; // NOT FOUND
+
+  std::lock_guard<std::mutex> lock (spcode_Attrs_mutex);
 
   if (spcode_Num_attrs < 0)
     {
