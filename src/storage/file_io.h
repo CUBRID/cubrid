@@ -333,6 +333,7 @@ extern FILEIO_LOCKF_TYPE fileio_lock_la_log_path (const char *db_fullname, const
 						  int *last_deleted_arv_num);
 extern FILEIO_LOCKF_TYPE fileio_lock_la_dbname (int *lockf_vdes, char *db_name, char *log_path);
 extern FILEIO_LOCKF_TYPE fileio_unlock_la_dbname (int *lockf_vdes, char *db_name, bool clear_owner);
+extern int fileio_clear_la_dbname_owner (char *db_name, char *log_path, int *owner_pid, bool * cleared);
 extern int fileio_symlink (const char *src, const char *dest, int overwrite);
 extern int fileio_set_permission (const char *vlabel);
 #endif /* !WINDOWS */
