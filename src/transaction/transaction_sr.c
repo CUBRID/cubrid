@@ -89,7 +89,7 @@ xtran_end_is_refused_or_aborted (THREAD_ENTRY * thread_p, int tran_index, const 
 
 /*
  * xtran_2pc_prepare_is_refused_by_dblink () - refuse a 2PC prepare of a transaction whose DBLink remote work is
- *					       already lost, and abort the transaction
+ *					       already lost or could not be undone, and abort the transaction
  *   return: true with *state the request's result (the transaction aborted)
  *   tran_index(in): the transaction
  *
@@ -98,11 +98,12 @@ xtran_end_is_refused_or_aborted (THREAD_ENTRY * thread_p, int tran_index, const 
  *	 the commit and abort. A prepared participant must be able to carry out a commit decision, so it may not vote
  *	 to commit: refuse the prepare the way the commit is refused, and the coordinator rolls the global transaction
  *	 back instead of hearing about the abort only after it decided to commit.
+ *	 A partial abort that could not undo its remote DML (qmgr_dblink_partial_abort ()) is refused the same way.
  */
 static bool
 xtran_2pc_prepare_is_refused_by_dblink (THREAD_ENTRY * thread_p, int tran_index, TRAN_STATE * state)
 {
-  if (!qmgr_dblink_is_sink_aborted (thread_p))
+  if (!qmgr_dblink_is_sink_aborted (thread_p) && !qmgr_dblink_is_partial_abort_kept (thread_p))
     {
       return false;
     }
@@ -522,6 +523,9 @@ xtran_server_savepoint (THREAD_ENTRY * thread_p, const char *savept_name, LOG_LS
  *              loose_end undo actions to be performed at the client machine.
  *              In this case the transaction manager must obtain and execute
  *              these actions at the client.
+ *              Remote DML run after the given savepoint is undone with
+ *              remote savepoints. When that is not possible, the commit is
+ *              refused (qmgr_dblink_partial_abort ()).
  */
 TRAN_STATE
 xtran_server_partial_abort (THREAD_ENTRY * thread_p, const char *savept_name, LOG_LSA * savept_lsa)
@@ -529,6 +533,12 @@ xtran_server_partial_abort (THREAD_ENTRY * thread_p, const char *savept_name, LO
   TRAN_STATE state;
 
   state = log_abort_partial (thread_p, savept_name, savept_lsa);
+  if (state == TRAN_UNACTIVE_ABORTED)
+    {
+      /* Remote DML run after the savepoint is still on its connection.
+       * Undo it there, or mark the connection so the commit is refused. */
+      qmgr_dblink_partial_abort (thread_p, savept_lsa);
+    }
 
   return state;
 }
