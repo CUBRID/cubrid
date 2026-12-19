@@ -612,8 +612,6 @@ cubrid_log_map_connect_error (int error)
 {
   switch (error)
     {
-    case ERR_CSS_TCP_HOST_NAME_ERROR:
-      return CUBRID_LOG_INVALID_HOST;
     case ER_BO_UNKNOWN_DATABASE:
       return CUBRID_LOG_INVALID_DBNAME;
     case ER_FAILED:		/* the server refused the connection before its login */
@@ -629,6 +627,8 @@ cubrid_log_map_connect_error (int error)
     case ERR_CSS_TCP_CONNECT_TIMEDOUT:
     case ERR_CSS_ERROR_FROM_SERVER:
     case ER_CSS_CLIENTS_EXCEEDED:
+      /* a host whose name does not resolve: develop's login reported it as a host it could not connect to */
+    case ERR_CSS_TCP_HOST_NAME_ERROR:
       return CUBRID_LOG_FAILED_CONNECT;
     default:
       return CUBRID_LOG_FAILED_LOGIN;
