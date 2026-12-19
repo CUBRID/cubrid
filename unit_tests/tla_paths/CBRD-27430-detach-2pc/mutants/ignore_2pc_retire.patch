@@ -1,0 +1,11 @@
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -523,7 +523,7 @@
+     static bool
+     retire_should_rollback (bool yielded)
+     {
+-      return !yielded && !is_tran_2pc_prepared ();
++      return !yielded && !is_xa_prepared ();	/* mutant ignore_2pc_retire */
+     }
+ 
+     static bool

@@ -1,0 +1,42 @@
+--- a/src/broker/query_replace.c
++++ b/src/broker/query_replace.c
+@@ -4074,9 +4074,6 @@
+   assert (qr_shm != NULL && rule_idx >= 0 && rule_idx < qr_local_cap);
+   assert (qr_local_fail_streak != NULL);
+ 
+-#if defined (SERVER_MODE) && !defined (WINDOWS)
+-  pthread_mutex_lock (&qr_shared_lock);
+-#endif
+   if (succeeded)
+     {
+       qr_local_fail_streak[rule_idx] = 0;
+@@ -4090,10 +4087,15 @@
+ 	  break;
+ 
+ 	case QR_ERR_AMBIGUOUS:
+-	  if (all_rows_failed || ++qr_local_fail_streak[rule_idx] >= QR_FAIL_STRIKE_MAX)
+-	    {
+-	      demote = 1;	/* whole batch failed, or K consecutive failures */
+-	    }
++	  {
++	    int next_streak = qr_local_fail_streak[rule_idx] + 1;	/* mutant no_lock */
++	    UNIT_TEST_STEP ("qr.shared.rec_mid");
++	    qr_local_fail_streak[rule_idx] = next_streak;
++	    if (all_rows_failed || next_streak >= QR_FAIL_STRIKE_MAX)
++	      {
++		demote = 1;
++	      }
++	  }
+ 	  break;
+ 
+ 	case QR_ERR_DATA:
+@@ -4106,9 +4109,6 @@
+ 	  break;		/* leave the streak unchanged */
+ 	}
+     }
+-#if defined (SERVER_MODE) && !defined (WINDOWS)
+-  pthread_mutex_unlock (&qr_shared_lock);
+-#endif
+ 
+   return demote;
+ }

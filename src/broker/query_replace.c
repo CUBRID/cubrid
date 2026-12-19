@@ -57,6 +57,9 @@
 #include "parse_tree.h"
 #include "parser.h"
 #include "language_support.h"
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+#include "fault_injection.h"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -3405,6 +3408,35 @@ static pthread_mutex_t qr_shared_lock = PTHREAD_MUTEX_INITIALIZER;
 static QR_SHARED_STATE *qr_shared_head = NULL;
 static QR_TLS QR_SHARED_STATE *qr_shared = NULL;
 
+#if defined (SERVER_MODE) && !defined (WINDOWS) && defined (CUBRID_UNIT_TEST_ENABLED)
+#define QR_UT_FREED_RING 32
+static QR_SHARED_STATE *qr_ut_freed[QR_UT_FREED_RING];
+static int qr_ut_freed_idx = 0;
+
+static void
+qr_ut_record_freed (QR_SHARED_STATE * target)
+{
+  qr_ut_freed[qr_ut_freed_idx % QR_UT_FREED_RING] = target;
+  qr_ut_freed_idx++;
+}
+
+static int
+qr_ut_is_freed (const QR_SHARED_STATE * target)
+{
+  int i;
+  int count = (qr_ut_freed_idx < QR_UT_FREED_RING) ? qr_ut_freed_idx : QR_UT_FREED_RING;
+
+  for (i = 0; i < count; i++)
+    {
+      if (qr_ut_freed[i] == target)
+	{
+	  return 1;
+	}
+    }
+  return 0;
+}
+#endif
+
 static void
 qr_shared_unlink_free_locked (QR_SHARED_STATE * target)
 {
@@ -3415,6 +3447,9 @@ qr_shared_unlink_free_locked (QR_SHARED_STATE * target)
       if (*pp == target)
 	{
 	  *pp = target->next;
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+	  qr_ut_record_freed (target);
+#endif
 	  free (target->disabled);
 	  free (target->seq);
 	  free (target->fail_streak);
@@ -3452,6 +3487,7 @@ qr_shared_acquire (int shm_key, int shm_id, time_t shm_ctime, int cap, const T_Q
 {
   QR_SHARED_STATE *s, *next, *found = NULL;
   size_t n = (size_t) (cap > 0 ? cap : 1);
+  int has_newer = 0;
 
   pthread_mutex_lock (&qr_shared_lock);
   for (s = qr_shared_head; s != NULL; s = next)
@@ -3466,6 +3502,12 @@ qr_shared_acquire (int shm_key, int shm_id, time_t shm_ctime, int cap, const T_Q
 	  s->refcnt++;
 	  found = s;
 	  break;
+	}
+      if (s->shm_ctime > shm_ctime)
+	{
+	  /* Keep the newer broker generation live; mark the delayed older caller stale instead. */
+	  has_newer = 1;
+	  continue;
 	}
       s->stale = 1;
       if (s->refcnt == 0)
@@ -3502,7 +3544,7 @@ qr_shared_acquire (int shm_key, int shm_id, time_t shm_ctime, int cap, const T_Q
 	      found->shm_ctime = shm_ctime;
 	      found->cap = cap;
 	      found->refcnt = 1;
-	      found->stale = 0;
+	      found->stale = has_newer;
 	      found->next = qr_shared_head;
 	      qr_shared_head = found;
 	    }
@@ -3512,6 +3554,177 @@ qr_shared_acquire (int shm_key, int shm_id, time_t shm_ctime, int cap, const T_Q
 
   return found;
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+static T_QR_SHM_HEADER qr_ut_fake_shm;
+static T_QR_RULE qr_ut_fake_rules[4];
+
+int
+bridge_qr_shared_acquire (int shm_key, int shm_id, long shm_ctime, int cap, int admin_seq, int rule_disabled)
+{
+  T_QR_RULE local_rules[4];
+
+  memset (local_rules, 0, sizeof (local_rules));
+  local_rules[0].admin_seq = admin_seq;
+  local_rules[0].disabled = (unsigned char) rule_disabled;
+  qr_ut_fake_rules[0] = local_rules[0];
+  qr_shm = &qr_ut_fake_shm;
+  qr_rule = qr_ut_fake_rules;
+  qr_local_cap = cap;
+  qr_shared = qr_shared_acquire (shm_key, shm_id, (time_t) shm_ctime, cap, local_rules);
+  if (qr_shared == NULL)
+    {
+      return -1;
+    }
+  qr_local_disabled = qr_shared->disabled;
+  qr_local_seq = qr_shared->seq;
+  qr_local_fail_streak = qr_shared->fail_streak;
+  return 0;
+}
+
+void
+bridge_qr_shared_release (void)
+{
+  qr_shared_release ();
+  qr_shm = NULL;
+  qr_rule = NULL;
+  qr_local_cap = 0;
+}
+
+void
+bridge_qr_shared_set_admin (int admin_seq, int rule_disabled)
+{
+  qr_ut_fake_rules[0].admin_seq = admin_seq;
+  qr_ut_fake_rules[0].disabled = (unsigned char) rule_disabled;
+}
+
+int
+bridge_qr_shared_record_strike (int rule_idx)
+{
+  return qr_record_exec_result (rule_idx, false, QR_ERR_AMBIGUOUS, false);
+}
+
+void
+bridge_qr_shared_set_disabled (int rule_idx)
+{
+  qr_set_disabled (rule_idx);
+}
+
+int
+bridge_qr_shared_is_disabled (int rule_idx)
+{
+  return qr_is_disabled (rule_idx);
+}
+
+int
+bridge_qr_shared_held_state (int *out_gen, int *out_refcnt, int *out_stale, int *out_dis, int *out_streak,
+			     int *out_seq, int *out_freed)
+{
+  if (qr_shared == NULL)
+    {
+      return 0;
+    }
+  pthread_mutex_lock (&qr_shared_lock);
+  if (qr_ut_is_freed (qr_shared))
+    {
+      *out_freed = 1;
+      *out_gen = 0;
+      *out_refcnt = 0;
+      *out_stale = 0;
+      *out_dis = 0;
+      *out_streak = 0;
+      *out_seq = 0;
+    }
+  else
+    {
+      *out_freed = 0;
+      *out_gen = (int) qr_shared->shm_ctime;
+      *out_refcnt = qr_shared->refcnt;
+      *out_stale = qr_shared->stale;
+      *out_dis = qr_shared->disabled[0];
+      *out_streak = qr_shared->fail_streak[0];
+      *out_seq = qr_shared->seq[0];
+    }
+  pthread_mutex_unlock (&qr_shared_lock);
+  return 1;
+}
+
+void
+bridge_qr_shared_list_counts (int shm_key, int *out_live, int *out_non_stale, int *out_leaked_stale,
+			      int *out_newest_stale, int *out_max_gen)
+{
+  QR_SHARED_STATE *s;
+  int max_gen = -1;
+  int min_non_stale_gen = -1;
+
+  *out_live = 0;
+  *out_non_stale = 0;
+  *out_leaked_stale = 0;
+  *out_newest_stale = 0;
+  pthread_mutex_lock (&qr_shared_lock);
+  for (s = qr_shared_head; s != NULL; s = s->next)
+    {
+      if (s->shm_key != shm_key)
+	{
+	  continue;
+	}
+      (*out_live)++;
+      if (!s->stale)
+	{
+	  (*out_non_stale)++;
+	  if (min_non_stale_gen == -1 || (int) s->shm_ctime < min_non_stale_gen)
+	    {
+	      min_non_stale_gen = (int) s->shm_ctime;
+	    }
+	}
+      if (s->stale && s->refcnt == 0)
+	{
+	  (*out_leaked_stale)++;
+	}
+      if ((int) s->shm_ctime > max_gen)
+	{
+	  max_gen = (int) s->shm_ctime;
+	}
+    }
+  for (s = qr_shared_head; s != NULL; s = s->next)
+    {
+      if (s->shm_key == shm_key && s->stale && min_non_stale_gen != -1 && (int) s->shm_ctime > min_non_stale_gen)
+	{
+	  *out_newest_stale = 1;
+	}
+    }
+  pthread_mutex_unlock (&qr_shared_lock);
+  *out_max_gen = max_gen;
+}
+
+void
+bridge_qr_shared_reset (void)
+{
+  QR_SHARED_STATE *s, *next;
+
+  pthread_mutex_lock (&qr_shared_lock);
+  for (s = qr_shared_head; s != NULL; s = next)
+    {
+      next = s->next;
+      free (s->disabled);
+      free (s->seq);
+      free (s->fail_streak);
+      free (s);
+    }
+  qr_shared_head = NULL;
+  memset (qr_ut_freed, 0, sizeof (qr_ut_freed));
+  qr_ut_freed_idx = 0;
+  pthread_mutex_unlock (&qr_shared_lock);
+  qr_shared = NULL;
+  qr_local_disabled = NULL;
+  qr_local_seq = NULL;
+  qr_local_fail_streak = NULL;
+  qr_shm = NULL;
+  qr_rule = NULL;
+  qr_local_cap = 0;
+  memset (qr_ut_fake_rules, 0, sizeof (qr_ut_fake_rules));
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 #endif
 
 /* connection-level early-exit gate: cache whether the current connection's

@@ -3588,6 +3588,20 @@ channel_done:
       *changed = current_session->config_changed.load ();
       return true;
     }
+
+    /* bind a fresh unpublished session_binding on the calling thread for unit tests */
+    void
+    bridge_adoption_ut_bind_empty (bool enable)
+    {
+      if (enable)
+	{
+	  current_session = std::make_shared<session_binding> ();
+	}
+      else
+	{
+	  current_session.reset ();
+	}
+    }
 #endif /* CUBRID_UNIT_TEST_ENABLED */
   }				/* namespace adoption */
 }				/* namespace cubconn */

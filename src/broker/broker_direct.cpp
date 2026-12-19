@@ -843,6 +843,27 @@ namespace brd
   static int channel_send (channel &ch, adopt::msg_op op, const void *body, std::size_t body_len);
 
   static void
+  brd_accumulate_session_totals (T_SHM_APPL_SERVER *shm, const adopt::session_end_totals &totals)
+  {
+    if (shm == NULL)
+      {
+	return;
+      }
+    __atomic_add_fetch (&shm->brd_num_tx, totals.num_transactions, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_qx, totals.num_queries, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_lt, totals.num_long_transactions, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_lq, totals.num_long_queries, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_eq, totals.num_errors, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_select, totals.num_selects, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_insert, totals.num_inserts, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_update, totals.num_updates, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_delete, totals.num_deletes, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_qr_prepare, totals.num_query_replace_prepare, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_qr_execute, totals.num_query_replace_execute, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&shm->brd_num_qr_fallback, totals.num_query_replace_fallback, __ATOMIC_RELAXED);
+  }
+
+  static void
   channel_reader_run (manager *m, std::shared_ptr<channel> ch)
   {
     std::vector<char> body (ch->reply_body.size ());
@@ -925,24 +946,7 @@ namespace brd
 	      {
 		adopt::session_end_body eb;
 		std::memcpy (&eb, body.data (), sizeof (eb));
-		if (m->shm != NULL)
-		  {
-		    __atomic_add_fetch (&m->shm->brd_num_tx, eb.totals.num_transactions, __ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_qx, eb.totals.num_queries, __ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_lt, eb.totals.num_long_transactions, __ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_lq, eb.totals.num_long_queries, __ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_eq, eb.totals.num_errors, __ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_select, eb.totals.num_selects, __ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_insert, eb.totals.num_inserts, __ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_update, eb.totals.num_updates, __ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_delete, eb.totals.num_deletes, __ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_qr_prepare, eb.totals.num_query_replace_prepare,
-					__ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_qr_execute, eb.totals.num_query_replace_execute,
-					__ATOMIC_RELAXED);
-		    __atomic_add_fetch (&m->shm->brd_num_qr_fallback, eb.totals.num_query_replace_fallback,
-					__ATOMIC_RELAXED);
-		  }
+		brd_accumulate_session_totals (m->shm, eb.totals);
 		tokens_end (*m, *ch, eb.token);
 	      }
 	    else if (header.length == sizeof (adopt::token_body))
@@ -2949,5 +2953,11 @@ bridge_brd_kill (const char *db_name)
     {
       brd::channel_kill (*ch);
     }
+}
+
+void
+bridge_brd_accumulate_session_totals (T_SHM_APPL_SERVER *shm, const adopt::session_end_totals &totals)
+{
+  brd::brd_accumulate_session_totals (shm, totals);
 }
 #endif

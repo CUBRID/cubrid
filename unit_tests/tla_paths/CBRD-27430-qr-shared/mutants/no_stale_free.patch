@@ -1,0 +1,13 @@
+--- a/src/broker/query_replace.c
++++ b/src/broker/query_replace.c
+@@ -3470,10 +3470,6 @@
+ 
+   pthread_mutex_lock (&qr_shared_lock);
+   qr_shared->refcnt--;
+-  if (qr_shared->stale && qr_shared->refcnt == 0)
+-    {
+-      qr_shared_unlink_free_locked (qr_shared);
+-    }
+   pthread_mutex_unlock (&qr_shared_lock);
+ 
+   qr_shared = NULL;

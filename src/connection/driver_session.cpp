@@ -510,6 +510,22 @@ namespace cubconn
 	     || (tm_Tran_index != NULL_TRAN_INDEX && logtb_find_state (tm_Tran_index) == TRAN_UNACTIVE_2PC_PREPARE);
     }
 
+    static void
+    publish_retire_stats (session_stat_row &stats)
+    {
+      /* publish final counters before SESSION_END carries them to the broker's cumulative totals */
+      if (as_info != NULL && stats.token != 0)
+	{
+	  publish_stats (stats);
+	}
+    }
+
+    static bool
+    retire_should_rollback (bool yielded)
+    {
+      return !yielded && !is_tran_2pc_prepared ();
+    }
+
     static bool
     connection_is_detachable (void)
     {
@@ -1524,11 +1540,7 @@ namespace cubconn
       UNIT_TEST_STEP ("drv.sess.loop_done");
 
 retire:
-      /* publish final counters before SESSION_END carries them to the broker's cumulative totals */
-      if (as_info != NULL && stats.token != 0)
-	{
-	  publish_stats (stats);
-	}
+      publish_retire_stats (stats);
       /* cas.c's end of a connection: a yield (CHANGE CLIENT, a broker reset) keeps the session for the client's
        * next connection and session_state_timeout runs from here; any other end rolls back and ends it */
       yielded = registry_auto_finish ();
@@ -1537,7 +1549,7 @@ retire:
       tran_lost = conn != NULL && conn->get_lost_tran_index () != NULL_TRAN_INDEX;
       if (registered)
 	{
-	  if (!yielded && !is_tran_2pc_prepared ())
+	  if (retire_should_rollback (yielded))
 	    {
 	      (void) ux_end_tran (CCI_TRAN_ROLLBACK, false, true);
 	    }
@@ -1808,6 +1820,67 @@ fail:
     bridge_connection_is_detachable (void)
     {
       return connection_is_detachable ();
+    }
+
+    bool
+    bridge_driver_session_retire_should_rollback (bool yielded)
+    {
+      return retire_should_rollback (yielded);
+    }
+
+    /* retire: publish final session counters into the registry binding */
+    void
+    bridge_driver_session_publish_retire_stats (std::uint32_t token, std::int64_t num_queries)
+    {
+      T_APPL_SERVER_INFO fake_info = {};
+      T_APPL_SERVER_INFO *saved_info = as_info;
+      cubconn::adoption::session_stat_row stats = {};
+      if (as_info == NULL)
+	{
+	  fake_info.num_queries_processed = (INT64) num_queries;
+	  as_info = &fake_info;
+	}
+      stats.token = token;
+      stats.num_queries = num_queries;
+      publish_retire_stats (stats);
+      as_info = saved_info;
+    }
+
+    /* evaluate production detach and retire rollback predicates for XA / SQL 2PC states */
+    void
+    bridge_driver_session_check_detach_2pc (int tran_index, bool xa, bool *out_detachable, bool *out_retire_rollback)
+    {
+      T_APPL_SERVER_INFO fake_info = {};
+      T_APPL_SERVER_INFO *saved_info = as_info;
+      const int saved_tran = tm_Tran_index;
+      const bool saved_xa = is_xa_prepared ();
+
+      fake_info.con_status = CON_STATUS_OUT_TRAN;
+      fake_info.num_holdable_results = 0;
+      fake_info.cas_change_mode = CAS_CHANGE_MODE_AUTO;
+      as_info = &fake_info;
+      tm_Tran_index = tran_index;
+      if (xa)
+	{
+	  set_xa_prepare_flag ();
+	}
+      else
+	{
+	  unset_xa_prepare_flag ();
+	}
+      *out_detachable = connection_is_detachable ();
+      *out_retire_rollback = retire_should_rollback (false);
+
+      if (saved_xa)
+	{
+	  set_xa_prepare_flag ();
+	}
+      else
+	{
+	  unset_xa_prepare_flag ();
+	}
+      tm_Tran_index = saved_tran;
+      as_info = saved_info;
     }
 #endif
   }				/* namespace adoption */

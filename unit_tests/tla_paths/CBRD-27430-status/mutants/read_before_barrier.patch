@@ -1,0 +1,15 @@
+--- a/src/broker/broker_monitor.c
++++ b/src/broker/broker_monitor.c
+@@ -1585,10 +1585,10 @@
+ #if !defined (WINDOWS)
+       {
+ 	cubconn::adoption::broker_status_row * rows = NULL;
+-	int row_count = direct_status_rows (br_info_p->appl_server_shm_id, &rows);
++	int row_count;
+ 	UINT64 dml_sum;
+ 
+-	/* query live rows first so any prior SESSION_END on the channel has updated brd_num_* */
+ 	mnt_item_p->num_tx = (UINT64) __atomic_load_n (&shm_appl->brd_num_tx, __ATOMIC_RELAXED);
+ 	mnt_item_p->num_qx = (UINT64) __atomic_load_n (&shm_appl->brd_num_qx, __ATOMIC_RELAXED);
++	row_count = direct_status_rows (br_info_p->appl_server_shm_id, &rows);	/* mutant read_before_barrier */
+ 	mnt_item_p->num_lt = (UINT64) __atomic_load_n (&shm_appl->brd_num_lt, __ATOMIC_RELAXED);

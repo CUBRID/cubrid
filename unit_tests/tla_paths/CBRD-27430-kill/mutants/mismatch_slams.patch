@@ -1,0 +1,11 @@
+--- a/src/transaction/log_tran_table.c
++++ b/src/transaction/log_tran_table.c
+@@ -7284,7 +7284,7 @@
+ 	  UNIT_TEST_STEP ("killtran.slam");
+ 	  logtb_slam_transaction (thread_p, kill_tran_index, LOGTB_SLAM_WAIT_SECONDS);
+ 	}
+-      else if (user_host_match)
++      else if (user_host_match || true)	/* mutant mismatch_slams */
+ 	{
+ 	  target_client_id = slam_client_id;
+ 	  target_trid = slam_trid;

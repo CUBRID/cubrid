@@ -95,7 +95,25 @@ target_link_libraries(test_kill_wake_paths PRIVATE ${EP_LIBS} cubrid GTest::gtes
 target_compile_definitions(test_kill_wake_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
 target_include_directories(test_kill_wake_paths PRIVATE ${TEST_INCLUDES})
 
-tla_path_items(test_kill_wake_paths CBRD-27430-kill)
+tla_path_items(test_kill_wake_paths CBRD-27430-kill KillWake)
+
+# CBRD-27430-kill, KillRetry (docs/tla/CBRD-27430-kill in the tooling repository): xlogtb_kill_tran_index retry
+# loop under shared cub_server PID. Reuses KILL_PATHS_DB.
+add_executable(test_kill_retry_paths test_kill_retry_paths.cpp)
+target_link_libraries(test_kill_retry_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_kill_retry_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_kill_retry_paths PRIVATE ${TEST_INCLUDES})
+
+tla_path_items(test_kill_retry_paths CBRD-27430-kill KillRetry)
+
+# CBRD-27430-detach-2pc, Detach2PC (docs/tla/CBRD-27430-detach-2pc in the tooling repository): SQL 2PC prepared
+# transactions alongside XA prepare at detach and retire boundaries. Reuses KILL_PATHS_DB.
+add_executable(test_detach_2pc_paths test_detach_2pc_paths.cpp)
+target_link_libraries(test_detach_2pc_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_detach_2pc_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_detach_2pc_paths PRIVATE ${TEST_INCLUDES})
+
+tla_path_items(test_detach_2pc_paths CBRD-27430-detach-2pc Detach2PC)
 
 # CBRD-27430-files, ToolPaths (docs/tla/CBRD-27430-files in the tooling repository): which file operation a thin loaddb
 # or unloaddb does for the server of another host. Code of the tool's process: linked to the tool's library, no server.
@@ -122,7 +140,7 @@ set_tests_properties(tla_kill_cleanup_db PROPERTIES FIXTURES_CLEANUP KILL_PATHS_
   TIMEOUT 60 LABELS "tla;CBRD-27430-kill")
 get_property(kill_tests DIRECTORY PROPERTY TESTS)
 foreach(kill_test IN LISTS kill_tests)
-  if(kill_test MATCHES "^tla_KillWake")
+  if(kill_test MATCHES "^tla_(KillWake|KillRetry|Detach2PC)")
     set_property(TEST ${kill_test} APPEND PROPERTY ENVIRONMENT
       "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/killpathsdb" "KILL_PATHS_DB=killpathsdb")
     set_tests_properties(${kill_test} PROPERTIES FIXTURES_REQUIRED KILL_PATHS_DB RESOURCE_LOCK KILL_PATHS_DB_BOOT)
@@ -646,7 +664,36 @@ target_link_libraries(test_status_rows_paths PRIVATE ${EP_LIBS} cubrid GTest::gt
 target_compile_definitions(test_status_rows_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
 target_include_directories(test_status_rows_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
 
-tla_path_items(test_status_rows_paths CBRD-27430-status)
+tla_path_items(test_status_rows_paths CBRD-27430-status StatusRows)
+
+# CBRD-27430-status, MonitorTotals (docs/tla/CBRD-27430-status in the tooling repository): cumulative broker monitor
+# totals under direct_handoff (publish_stats at retire, __atomic_add_fetch into brd_num_*, FIFO barrier before load).
+set(TLA_PATHS_MONITOR_SOURCES
+  ${CMAKE_SOURCE_DIR}/src/broker/broker_monitor.c
+  ${CMAKE_SOURCE_DIR}/src/broker/broker_config.c
+  ${CMAKE_SOURCE_DIR}/src/broker/broker_shm.c
+  ${CMAKE_SOURCE_DIR}/src/broker/broker_error.c
+  ${CMAKE_SOURCE_DIR}/src/broker/broker_process_size.c
+  ${CMAKE_SOURCE_DIR}/src/broker/broker_process_info.c
+  ${CMAKE_SOURCE_DIR}/src/broker/shard_metadata.c
+  ${CMAKE_SOURCE_DIR}/src/broker/shard_shm.c)
+set_source_files_properties(${TLA_PATHS_MONITOR_SOURCES} PROPERTIES LANGUAGE CXX COMPILE_DEFINITIONS "CAS_BROKER;ASYNC_MODE")
+set_source_files_properties(${CMAKE_SOURCE_DIR}/src/broker/broker_monitor.c PROPERTIES COMPILE_DEFINITIONS "CAS_BROKER;ASYNC_MODE;main=cub_broker_monitor_main")
+add_executable(test_monitor_totals_paths test_monitor_totals_paths.cpp ${TLA_PATHS_BROKER_SOURCES} ${TLA_PATHS_MONITOR_SOURCES})
+target_link_libraries(test_monitor_totals_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_monitor_totals_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_monitor_totals_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_monitor_totals_paths CBRD-27430-status MonitorTotals)
+
+# CBRD-27430-qr-shared, QrShared (docs/tla/CBRD-27430-qr-shared in the tooling repository): process-global
+# qr_shared_head list (refcnt, stale generation ordering, shared fail_streak and disable state).
+add_executable(test_qr_shared_paths test_qr_shared_paths.cpp)
+target_link_libraries(test_qr_shared_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_qr_shared_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_qr_shared_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_qr_shared_paths CBRD-27430-qr-shared QrShared)
 
 add_test(NAME tla_status_setup_db
   COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/stpdb" "PATH=$ENV{PATH}"

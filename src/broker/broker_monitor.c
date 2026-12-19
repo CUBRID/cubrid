@@ -3451,3 +3451,22 @@ get_cpu_usage_string (char *buf_p, float usage)
       sprintf (buf_p, " - ");
     }
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED) && !defined (WINDOWS)
+void
+bridge_monitor_set_direct_items (T_SHM_APPL_SERVER * shm_appl, int shm_id, UINT64 * out_qx)
+{
+  BR_MONITORING_ITEM item;
+  T_BROKER_INFO br_info;
+
+  memset (&item, 0, sizeof (item));
+  memset (&br_info, 0, sizeof (br_info));
+  br_info.direct_handoff = ON;
+  br_info.appl_server_shm_id = shm_id;
+  set_monitor_items (&item, &br_info, shm_appl, NULL, MONITOR_T_BROKER);
+  if (out_qx != NULL)
+    {
+      *out_qx = item.num_qx;
+    }
+}
+#endif
