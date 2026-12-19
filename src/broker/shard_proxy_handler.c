@@ -434,7 +434,7 @@ proxy_handler_process_cas_response (T_PROXY_EVENT * event_p)
       error = proxy_handler_process_cas_error (event_p);
       if (error)
 	{
-	  proxy_event_free (event_p);
+	  /* proxy_handler_process_cas_error () has freed the event */
 	  event_p = NULL;
 	  goto end;
 	}
@@ -520,7 +520,7 @@ proxy_handler_process_cas_error (T_PROXY_EVENT * event_p)
   ctx_p->wait_timeout = proxy_info_p->wait_timeout;
   if (ctx_p->is_in_tran)
     {
-      if (ctx_p->func_code)
+      if (ctx_p->func_code != PROXY_INVALID_FUNC_CODE)
 	{
 	  /*
 	   * we should relay error event to the client
