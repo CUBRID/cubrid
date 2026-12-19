@@ -196,6 +196,9 @@ namespace cubmethod
       /* query id */
       uint64_t m_query_id;
 
+      /* of the result columns of the PREPARE, a column untyped there counted only (db_get_column_signature ()) */
+      UINT64 m_column_signature;
+
       /* results */
       prepare_info m_prepare_info;
       execute_info m_execute_info;
