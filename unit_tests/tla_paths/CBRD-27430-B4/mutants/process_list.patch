@@ -5,7 +5,7 @@ index 3c19e03f26..fe843f988b 100644
 @@ -2971,13 +2971,6 @@ tp_domain_find_object (DB_TYPE type, OID * class_oid, struct db_object * class_m
    /* tp_domain_find_with_classinfo */
  
-   dom = tp_domain_get_list (type, NULL);
+   dom = tp_domain_get_list (type, NULL, 0, 0);
 -#if defined (TP_HAS_SUB_CLIENT_DOMAINS)
 -  if (class_mop != NULL && tp_is_sub_client ())
 -    {
