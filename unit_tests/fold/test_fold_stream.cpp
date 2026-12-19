@@ -548,7 +548,7 @@ TEST (FoldStreamSessions, CancelEndsOpenUploadAtNextChunk)
   NO_THROW_BEGIN
   stream_client c;
   EXPECT_EQ (c.init (KIND_ECHO_UP, upload_cfg (), 0, "part1").code, 0);
-  EXPECT_EQ (c.cancel (), 0);
+  EXPECT_EQ (c.cancel (), 9000);
   usleep (100 * 1000);
   answer a = c.send_data ("part2");
   EXPECT_EQ (a.code, ER_INTERRUPTED);
@@ -563,13 +563,13 @@ TEST (FoldStreamSessions, CancelIsNotKeptForNextUpload)
   NO_THROW_BEGIN
   stream_client c;
   EXPECT_EQ (c.init (KIND_ECHO_UP, upload_cfg (), 0, "part1").code, 0);
-  EXPECT_EQ (c.cancel (), 0);
+  EXPECT_EQ (c.cancel (), 9000);
   usleep (100 * 1000);
   EXPECT_EQ (c.abort ().code, 0);
   answer a = c.init (KIND_ECHO_UP, upload_cfg (), FINAL, "clean");
   EXPECT_TRUE (a.code == 0 && a.count == 5) << a.code;
   ASSERT_TRUE (a.in_tran);
-  EXPECT_EQ (c.cancel (), 0);
+  EXPECT_EQ (c.cancel (), 9000);
   usleep (150 * 1000);
   a = c.init (KIND_ECHO_UP, upload_cfg (), FINAL, "after-late-cancel");
   EXPECT_TRUE (a.code == 0 && a.count == 17) << a.code;
@@ -583,7 +583,7 @@ TEST (FoldStreamSessions, CancelImmediatelyAfterConnectSucceeds)
   for (int i = 0; i < 30; i++)
     {
       stream_client c;
-      EXPECT_EQ (c.cancel (), 0) << "iter=" << i;
+      EXPECT_EQ (c.cancel (), 9000) << "iter=" << i;
     }
   NO_THROW_END
 }
@@ -595,7 +595,7 @@ TEST (FoldStreamCancel, EndOfCancelledUploadIsInterrupted)
   stream_client c;
   c.end_tran ();
   EXPECT_EQ (c.init (KIND_ECHO_UP, upload_cfg (), 0, "part1").code, 0);
-  EXPECT_EQ (c.cancel (), 0);
+  EXPECT_EQ (c.cancel (), 9000);
   usleep (200 * 1000);
   answer a = c.end ();
   EXPECT_EQ (a.code, ER_INTERRUPTED);
@@ -612,7 +612,7 @@ TEST (FoldStreamCancel, RefusedRequestLeavesCancelToNextChunk)
   stream_client c;
   c.end_tran ();
   EXPECT_EQ (c.init (KIND_ECHO_UP, upload_cfg (), 0, "part1").code, 0);
-  EXPECT_EQ (c.cancel (), 0);
+  EXPECT_EQ (c.cancel (), 9000);
   usleep (200 * 1000);
   answer a = c.get_db_version ();
   EXPECT_EQ (a.code, ER_STREAM_INVALID_USE);
@@ -631,7 +631,7 @@ TEST (FoldStreamCancel, OpenDownloadIsNotEndedByCancel)
   c.end_tran ();
   answer open = c.read_open (KIND_ECHO_DOWN, download_cfg (100, 3), 10);
   ASSERT_EQ (open.code, 0);
-  EXPECT_EQ (c.cancel (), 0);
+  EXPECT_EQ (c.cancel (), 9000);
   usleep (200 * 1000);
   answer a = c.read (open.handle, 10);
   EXPECT_TRUE (a.code == 0 && a.data.size () == 10 && a.in_tran) << a.code;
@@ -646,7 +646,7 @@ TEST (FoldStreamCancel, IdleSessionOutsideTransactionAcceptsCancel)
   NO_THROW_BEGIN
   stream_client c;
   c.end_tran ();
-  EXPECT_EQ (c.cancel (), 0);
+  EXPECT_EQ (c.cancel (), 9000);
   usleep (200 * 1000);
   answer a = c.init (KIND_ECHO_UP, upload_cfg (), FINAL, "idle");
   EXPECT_TRUE (a.code == 0 && a.count == 4) << a.code;

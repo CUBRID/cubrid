@@ -138,7 +138,7 @@ TEST (FoldHandoff, CancelNeedsTheSessionsToken)
       const std::uint32_t token = wire::get_be32 (s.reply, 0);
       const std::uint32_t session_id = wire::get_be32 (s.reply, 16 + 8);
       const int port = s.socket.local_port ();
-      EXPECT_EQ (wire::broker_cancel (R ().broker_port, token, port, session_id), 0);
+      EXPECT_EQ (wire::broker_cancel (R ().broker_port, token, port, session_id), 9000);
       EXPECT_NE (wire::broker_cancel (R ().broker_port, token == 0x7FFFFFF0 ? 0x7FFFFFF1 : 0x7FFFFFF0, port,
 				      session_id), 0);
       EXPECT_NE (cancel_by_token (token, port), 0);

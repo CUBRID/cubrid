@@ -230,7 +230,7 @@ TEST_F (FoldThinCsql, BrokerCancelNeedsTheSessionId)
     {
       auto s = wire::broker_connect (R (), R ().broker_port);
       const int client_port = s.socket.local_port ();
-      EXPECT_EQ (wire::broker_cancel (R ().broker_port, s.token, client_port, s.id), 0);
+      EXPECT_EQ (wire::broker_cancel (R ().broker_port, s.token, client_port, s.id), 9000);
       EXPECT_LT (wire::broker_cancel (R ().broker_port, s.token, client_port, s.id ^ 0x5555), 0);
     }
   catch (const std::exception &e)

@@ -2646,7 +2646,7 @@ brd_cancel_reply_async (SOCKET clt_sock_fd, unsigned int token, const unsigned c
       }
     else
       {
-	brd_send_code (clt_sock_fd, ret_code == 0 ? 0 : CAS_CONV_ERROR_TO_OLD (ret_code));
+	brd_send_code (clt_sock_fd, CAS_CONV_ERROR_TO_OLD (ret_code));
       }
     close (clt_sock_fd);
   };
