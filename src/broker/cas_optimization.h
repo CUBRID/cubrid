@@ -42,5 +42,6 @@
 
 extern void set_optimization_level (int level);
 extern void reset_optimization_level_as_saved (void);
+extern void forget_saved_optimization_level (void);
 
 #endif /* _CAS_OPTIMIZATION_H_ */

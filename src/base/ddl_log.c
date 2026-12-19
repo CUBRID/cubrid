@@ -151,8 +151,12 @@ logddl_init (T_APP_NAME app_name)
 {
   if (!is_first_initialized)
     {
-      ddl_audit_handle.sql_text[0] = '\0';
-      ddl_audit_handle.sql_text_len = 0;
+      /* a session thread initializes again for the tool it runs (loaddb_load): the handle starts over on its own
+       * buffer */
+      if (ddl_audit_handle.sql_text != ddl_audit_handle.zsql_text)
+	{
+	  FREE_MEM (ddl_audit_handle.sql_text);
+	}
 #ifdef _USE_ERR_MSG_IN_LOGDDL_
       FREE_MEM (ddl_audit_handle.err_msg);
 #endif
@@ -167,12 +171,11 @@ logddl_init (T_APP_NAME app_name)
   ddl_audit_handle.csql_input_type = CSQL_INPUT_TYPE_NONE;
 
   ddl_audit_handle.app_name = app_name;
-  if (is_first_initialized)
-    {
-      is_first_initialized = false;
-      ddl_audit_handle.sql_text = ddl_audit_handle.zsql_text;
-      ddl_audit_handle.alloc_size = SQL_TEXT_SIZE;
-    }
+  is_first_initialized = false;
+  ddl_audit_handle.sql_text = ddl_audit_handle.zsql_text;
+  ddl_audit_handle.alloc_size = SQL_TEXT_SIZE;
+  /* a transaction the thread's last session left without its end (a yield) is not this one's */
+  is_executed_ddl_for_trans = false;
 }
 
 void

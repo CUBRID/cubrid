@@ -53,3 +53,11 @@ reset_optimization_level_as_saved (void)
     }
   saved_Optimization_level = -1;
 }
+
+/* a session thread's next session does not restore the level the last one saved: a prepare or an execute with query
+ * info that fails before its reset leaves it, and an execute with query info restores it without a save of its own */
+void
+forget_saved_optimization_level (void)
+{
+  saved_Optimization_level = -1;
+}

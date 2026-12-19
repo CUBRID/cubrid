@@ -666,6 +666,79 @@ namespace cubconn
       /* a parse stopped by an error inside a USING list leaves it one up: each later push is popped by its own
        * restore, and each statement sets parser_hostvar_check again */
       "parser_hvar_sp",
+      /* a parse stopped by an error leaves them where it stopped: the start of every statement (the stmt rule and
+       * parser_initialize_parser_context ()) sets each before the statement reads it */
+      "parser_select_node_sp", "parser_oracle_sp", "parser_orderbynum_sp", "parser_groupbynum_sp",
+      "parser_instnum_sp", "parser_wjc_sp", "parser_cannot_cache_sp", "parser_hint_node_sp",
+      "parser_is_reverse_saved", "parser_instnum_check", "parser_groupbynum_check", "parser_orderbynum_check",
+      "parser_within_join_condition", "parser_sysconnectbypath_check", "parser_prior_check",
+      "parser_connectbyroot_check", "parser_serial_check", "parser_pseudocolumn_check", "parser_subquery_check",
+      "parser_hostvar_check", "parser_select_level", "parser_hidden_incr_list", "allow_attribute_ordering",
+      "is_in_sp_func_type", "parser_si_datetime", "parser_si_datetime_saved", "parser_si_tran_id",
+      "parser_si_tran_id_saved", "parser_cannot_prepare", "parser_cannot_prepare_saved",
+      "parser_has_internal_lob_file_prepare_blocker", "parser_has_internal_lob_file_prepare_blocker_saved",
+      "parser_has_other_prepare_blocker", "parser_has_other_prepare_blocker_saved",
+      /* save/restore stacks a parse stopped by an error leaves up, as parser_hvar_sp: each later push is popped by
+       * its own restore, and each statement sets the flags they save */
+      "parser_sysc_sp", "parser_prc_sp", "parser_cbrc_sp", "parser_serc_sp", "parser_pseudoc_sp", "parser_sqc_sp",
+      "parser_join_type_sp",
+      /* the parser's stack storage, kept with the thread like the stacks above: every push writes a default array,
+       * and a stack that outgrew it keeps its size until parser_free_grown_stacks () at thread exit */
+      "parser_wjc_stack_default", "parser_oracle_stack_default", "parser_join_type_stack_default",
+      "parser_cannot_cache_limit", "parser_wjc_limit", "parser_instnum_limit", "parser_groupbynum_limit",
+      "parser_orderbynum_limit", "parser_sysc_limit", "parser_prc_limit", "parser_cbrc_limit", "parser_serc_limit",
+      "parser_pseudoc_limit", "parser_sqc_limit", "parser_hvar_limit", "parser_oracle_limit",
+      "parser_orderby_node_limit", "parser_select_node_limit", "parser_hint_node_limit", "parser_join_type_limit",
+      /* set by the OVER clause of each function before the function's own rule reads it */
+      "is_analytic_function",
+      /* the double-byte reader: dbcs_start_input () resets its pointer, flag and status for every parse, and the
+       * buffer below the pointer and the latter byte are read only after they are written */
+      "DBCS_UNGET_BUF", "dbcs_Latter_byte", "dbcs_Latter_flag", "dbcs_Input_status",
+      /* init_plcsql_lexing () sets them at the start of every PL/CSQL body, as plcsql_nest_level */
+      "plcsql_begin_end_balance", "from_plcsql_text",
+      /* only makes the savepoint names of a multi-statement execution unique, as a CAS process's count did */
+      "ux_execute_all(t_srv_handle*, char, int, int, int, void**, t_net_buf*, t_req_info*, cache_time*, int*)"
+      "::savepoint_count",
+      /* csql_server_request_begin () sets the echo of every request, and only csql () reads the exit status after
+       * csql_exit_init () */
+      "csql_Is_echo_on", "csql_Exit_status",
+      /* set by each bind check before its caller reads it */
+      "bind_refresh_last_aborted",
+      /* set by the DDL classification of each statement before the DDL audit log reads it */
+      "has_password_type",
+      /* parser, lexer and XASL stream state the start of every parse, statement or stream sets before it is read */
+      "expecting_pl_lang_spec", "expecting_trigger_plcsql_block", "is_dblink_query_string", "parser_output_host_index",
+      "parser_found_Oracle_outer", "json_table_column_count", "g_yyinput_type", "parser_yyinput_single_mode",
+      "yy_buffer_stack_top", "yy_did_buffer_switch_on_eof", "yy_hold_char", "saved_yy_start", "cycle_buffer",
+      "top_cycle", "xasl_Supp_info", "xts_Free_offset_in_stream", "xts_Index_stream", "xts_Stream_buffer",
+      "xts_Stream_size", "xts_Xasl_errcode", "db_Statement_datetime",
+      /* written only: nothing reads it */
+      "qp_Packing_er_code",
+      /* what the thread keeps for itself: a random engine, cleanup objects for its exit, a reused buffer, the client
+       * parameters ux_init_client_prms () frees and builds again at every connect, a retry clock */
+      "(anonymous namespace)::get_global()::global", "encrypt_salt_generate(char*, int)::engine",
+      "guard variable for encrypt_salt_generate(char*, int)::engine", "parser_yy_thread_start()::cleanup",
+      "pt_alloc_packing_buf(int)::cleanup", "get_error_log_eids(int)::buffer", "get_error_log_eids(int)::pending_alloc",
+      "cas_client_prms", "cas_num_client_prms", "arm_flush_timer()::last_try",
+      /* the start of each session, request or tool run sets them before they are read */
+      "csql_Db_name", "csql_Input_fp", "cas_db_name", "cas_db_user", "cas_db_passwd", "cas_info_size",
+      "cas_send_result_flag", "query_cancel_flag", "query_cancel_time", "er_Stmt_fail_saved_count",
+      "er_Thread_msglog_filename", "fold_stmt_fail_asked", "interrupt_query", "sp_Allowed_writes_depth",
+      "sp_Allowed_writes_version", "prev_ha_server_state", "util_Sv_flashback",
+      /* logddl_init () clears it at the session's start: an XA-prepared transaction ends its session with it set */
+      "is_executed_ddl_for_trans",
+      /* each scanning thread's init sets them before its scan reads them */
+      "parallel_scan::input_handler_heap::m_tl_ftab", "parallel_scan::input_handler_heap::m_tl_ftab_set",
+      "parallel_scan::input_handler_heap::m_tl_pgoffset", "parallel_scan::input_handler_heap::m_tl_scan_cache",
+      "parallel_scan::input_handler_heap::m_tl_vpid", "parallel_scan::input_handler_list::m_tl_bitmap",
+      "parallel_scan::input_handler_list::m_tl_current_tfile", "parallel_scan::input_handler_list::m_tl_is_membuf_worker",
+      "parallel_scan::input_handler_list::m_tl_membuf_pageid", "parallel_scan::input_handler_list::m_tl_vsid",
+      "parallel_scan::result_handler<(parallel_scan::RESULT_TYPE)3>::tl_agg_p",
+      "parallel_scan::result_handler<(parallel_scan::RESULT_TYPE)3>::tl_or_buf",
+      "parallel_scan::result_handler<(parallel_scan::RESULT_TYPE)3>::tl_outptr_list_p",
+      "parallel_scan::result_handler<(parallel_scan::RESULT_TYPE)3>::tl_tpl_buf",
+      "parallel_scan::result_handler<(parallel_scan::RESULT_TYPE)3>::tl_vd",
+      "parallel_scan::result_handler<(parallel_scan::RESULT_TYPE)3>::tl_xasl_p",
       /* counters that only make the names of a method translation unique */
       "meth_attr_number", "meth_table_number",
       /* a parallel scan's scratch: read_initialize () and write_initialize () set it before the scan reads it */
@@ -831,6 +904,7 @@ namespace cubconn
       csql_body_reset_thread ();
       ux_adopted_password_forget ();
       unset_xa_prepare_flag ();
+      forget_saved_optimization_level ();
       er_set_cas_msglog (NULL);
       memset (&err_info, 0, sizeof (err_info));	/* a failed login's error is not the next session's */
       session_Entry_manager.recycle_context (*entry_p);
@@ -862,6 +936,7 @@ namespace cubconn
       SESSION_ID kept_session = DB_EMPTY_SESSION;
       bool login_refused = false;
       bool returned = false;	/* the connection goes back to the broker to wait for a normal seat */
+      bool tran_lost = false;	/* the connection's index went with a 2PC branch it ended */
       char seat_refusal[LINE_MAX] = "";	/* the -669 message, should the broker be gone */
       std::uint32_t seat_generation = 0;
       bool is_utility = false;	/* a thin command tool's session */
