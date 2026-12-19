@@ -1353,7 +1353,7 @@ chksum_build_name_expr (const char *src, char *dst, size_t dst_size)
 {
   size_t i, j = 0;
   bool in_literal = false;
-  bool wrote_term = false;
+  bool is_backslash;
 
   /* e.g.
    *   src = "a'b" -> dst = "'a''b'"
@@ -1361,34 +1361,29 @@ chksum_build_name_expr (const char *src, char *dst, size_t dst_size)
    *   src = ""    -> dst = "''" */
   for (i = 0; src[i] != '\0'; i++)
     {
-      if (src[i] == '\\')
+      is_backslash = (src[i] == '\\');
+
+      if (in_literal && is_backslash)
 	{
-	  if (in_literal)
-	    {
-	      dst[j++] = '\'';
-	      in_literal = false;
-	    }
-	  if (wrote_term)
-	    {
-	      memcpy (dst + j, " || ", 4);
-	      j += 4;
-	    }
-	  memcpy (dst + j, "CHR(92)", 7);
-	  j += 7;
-	  wrote_term = true;
-	  continue;
+	  dst[j++] = '\'';
+	  in_literal = false;
 	}
 
       if (!in_literal)
 	{
-	  if (wrote_term)
+	  if (j > 0)
 	    {
 	      memcpy (dst + j, " || ", 4);
 	      j += 4;
 	    }
+	  if (is_backslash)
+	    {
+	      memcpy (dst + j, "CHR(92)", 7);
+	      j += 7;
+	      continue;
+	    }
 	  dst[j++] = '\'';
 	  in_literal = true;
-	  wrote_term = true;
 	}
 
       if (src[i] == '\'')
@@ -1402,7 +1397,7 @@ chksum_build_name_expr (const char *src, char *dst, size_t dst_size)
     {
       dst[j++] = '\'';
     }
-  else if (!wrote_term)
+  else if (j == 0)
     {
       dst[j++] = '\'';
       dst[j++] = '\'';
