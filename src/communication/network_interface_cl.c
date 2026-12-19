@@ -52,6 +52,7 @@
 #include "internal_lob_file.hpp"
 #include "serial.h"
 #if defined (SERVER_MODE)
+#include "adoption.hpp"		// registry_histogram_stub_begin
 #include "network_interface_sr.h"
 #include "log_manager.h"
 #include "load_class_registry.hpp"
@@ -386,6 +387,8 @@ enter_server (int request)
     }
   net_server_request_begin (thread_p, request);
   fold_unasked_request = net_server_request_needs_dba (request) ? request : -1;
+  /* csql's histogram counts the client's requests */
+  cubconn::adoption::registry_histogram_stub_begin (request);
 
   if (fold_exec_token_depth > 0)
     {
@@ -463,6 +466,8 @@ exit_server (const THREAD_ENTRY & thread_ref, bool aborted)
 #if defined (SERVER_MODE)
   THREAD_ENTRY *thread_p = const_cast < THREAD_ENTRY * >(&thread_ref);
   const bool outermost = fold_request_depth == 1;
+
+  cubconn::adoption::registry_histogram_stub_end ();
 
   /* the stub of a request for a DBA client runs RETURN_IF_AUTHORIZATION_REFUSED before its work */
   assert (fold_unasked_request < 0);

@@ -601,8 +601,9 @@ namespace cubconn
     static const char *const tls_Kept[] =
     {
       "cubconn::adoption::tls_Made",
-      "cubconn::adoption::histogram_function", "cubconn::adoption::histogram_generation",
-      "cubconn::adoption::histogram_request", "cubconn::adoption::histogram_started",
+      /* set at a request's begin before its end reads them */
+      "cubconn::adoption::histogram_stub_request", "cubconn::adoption::histogram_stub_generation",
+      "cubconn::adoption::histogram_stub_started",
       "is_first_request",
       "bridge_lease_next", "csql_Asked_op", "csql_Asked_handle", "csql_Asked_path", "csql_Wire_end_gave_up",
       "csql_Wire_end_torn", "cas_Log_own", "stream_Log",

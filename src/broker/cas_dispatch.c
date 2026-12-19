@@ -856,8 +856,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
     {
       strcpy (as_info->log_msg, server_func_name[func_code - 1]);
       server_fn = server_fn_table[func_code - 1];
-      cubconn::adoption::registry_histogram_begin (func_code, server_func_name[func_code - 1],
-						   *client_msg_header.msg_body_size_ptr + MSG_HEADER_SIZE);
+      cubconn::adoption::registry_histogram_request_begin ();
     }
   if (!func_code_unknown && !ux_stream_admits_request (func_code))
     {
@@ -1068,7 +1067,6 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 
   UNIT_TEST_STEP ("cancel.req.done");
   cubconn::adoption::registry_request_end (tm_Tran_index, ux_stream_is_open ());
-  cubconn::adoption::registry_histogram_processed ();
 
   if (net_buf->err_code)
     {
@@ -1138,7 +1136,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 
 exit_on_end:
   cubconn::adoption::registry_request_end (tm_Tran_index, ux_stream_is_open ());
-  cubconn::adoption::registry_histogram_end ();
+  cubconn::adoption::registry_histogram_request_end ();
 
   if (cas_shard_flag == ON && as_info->con_status != CON_STATUS_IN_TRAN && as_info->uts_status == UTS_STATUS_BUSY)
     {

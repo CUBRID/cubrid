@@ -55,6 +55,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <sys/resource.h>
 #include <openssl/rand.h>
 
 #include "cas_dispatch.h"	// cas_server_speaker_boot_init
@@ -70,6 +71,7 @@
 #include "error_manager.h"
 #include "fault_injection.h"	// UNIT_TEST_STEP
 #include "log_impl.h"		// logtb_set_tran_index_interrupt
+#include "network.h"		// get_net_request_name, the request ids csql's histogram counts
 #include "perf_monitor.h"
 #include "porting.h"
 #include "server_support.h"	// css_ha_server_state
@@ -115,10 +117,10 @@ namespace cubconn
      * connection; closing: the connection ended */
     enum class execution_state { busy, idle, yielded, closing };
 
+    /* a server request of the client half: the client counted each one it sent (its request id names the stub) */
     struct histogram_row
     {
-      const char *name = NULL;
-      std::uint64_t count = 0, received = 0, sent = 0, nanoseconds = 0;
+      std::uint64_t count = 0, nanoseconds = 0;
     };
 
     struct session_histogram
@@ -129,9 +131,12 @@ namespace cubconn
       bool needs_baseline = true;
       /* Allocated only on explicit DBA opt-in. All shared data except enabled
        * is protected by mutex; only the owning driver touches perfmon. */
-      std::vector<histogram_row> rows;
+      std::vector<histogram_row> rows;	/* by request id */
       UINT64 *base = NULL;
       UINT64 *snapshot = NULL;
+      /* the client's own execution statistics, of the session's thread: its CPU at the start and when last seen */
+      struct timeval usr_base {}, sys_base {}, usr_now {}, sys_now {};
+      time_t elapsed_base = 0;
       ~session_histogram ()
       {
 	free_and_init (base);
@@ -303,11 +308,12 @@ namespace cubconn
     static thread_local std::uint32_t current_session_token = 0;
     static thread_local std::shared_ptr<session_histogram> current_histogram;
     static thread_local bool histogram_owns_watch = false;
-    static thread_local bool histogram_active = false;
-    static thread_local int histogram_function = 0;
-    static thread_local std::uint64_t histogram_generation = 0;
-    static thread_local histogram_row histogram_request;
-    static thread_local std::chrono::steady_clock::time_point histogram_started;
+    /* the requests of the client half this thread is in, outermost first: a callback's request nests in another */
+    constexpr int HISTOGRAM_STUB_NEST = 8;
+    static thread_local int histogram_stub_depth = 0;
+    static thread_local int histogram_stub_request[HISTOGRAM_STUB_NEST];	/* -1: not counted */
+    static thread_local std::uint64_t histogram_stub_generation[HISTOGRAM_STUB_NEST];
+    static thread_local std::chrono::steady_clock::time_point histogram_stub_started[HISTOGRAM_STUB_NEST];
 
     /* ------------------------------------------------------------------ */
     /* wire helpers                                                       */
@@ -630,7 +636,6 @@ namespace cubconn
       it->second.binding->histogram = std::make_shared<session_histogram> ();
       current_histogram = it->second.binding->histogram;
       histogram_owns_watch = false;
-      histogram_active = false;
       return true;
     }
 
@@ -669,6 +674,8 @@ namespace cubconn
     static void
     histogram_snapshot (session_histogram &hist)
     {
+      struct rusage usage;
+
       if (!perfmon_server_is_stats_on (NULL))
 	{
 	  perfmon_start_watch (NULL);
@@ -676,17 +683,25 @@ namespace cubconn
 	  hist.needs_baseline = true;
 	}
       xperfmon_server_copy_stats (NULL, hist.snapshot, true);
+      /* the CPU of the session's thread: the client process's own (RUSAGE_SELF) went to the client half */
+      if (getrusage (RUSAGE_THREAD, &usage) == 0)
+	{
+	  hist.usr_now = usage.ru_utime;
+	  hist.sys_now = usage.ru_stime;
+	}
       if (hist.needs_baseline)
 	{
 	  perfmon_copy_values (hist.base, hist.snapshot);
+	  hist.usr_base = hist.usr_now;
+	  hist.sys_base = hist.sys_now;
+	  hist.elapsed_base = time (NULL);
 	  hist.needs_baseline = false;
 	}
     }
 
     void
-    registry_histogram_begin (int function, const char *name, int received)
+    registry_histogram_request_begin (void)
     {
-      histogram_active = false;
       if (current_histogram == nullptr)
 	{
 	  return;
@@ -702,52 +717,14 @@ namespace cubconn
 	  return;
 	}
       std::lock_guard<std::mutex> guard (hist.mutex);
-      if (!hist.enabled.load (std::memory_order_relaxed))
+      if (hist.enabled.load (std::memory_order_relaxed))
 	{
-	  return;
-	}
-      histogram_snapshot (hist);
-      histogram_generation = hist.generation;
-      histogram_function = function;
-      histogram_request = {};
-      histogram_request.name = name;
-      histogram_request.received = received;
-      histogram_started = std::chrono::steady_clock::now ();
-      histogram_active = true;
-    }
-
-    void
-    registry_histogram_csql_request (int subcommand)
-    {
-      if (histogram_active && (subcommand == CAS_CSQL_SUB_EXECUTE || subcommand == CAS_CSQL_SUB_SESSION_CMD))
-	{
-	  histogram_function = CAS_FC_MAX + (subcommand == CAS_CSQL_SUB_SESSION_CMD ? 1 : 0);
-	  histogram_request.name = subcommand == CAS_CSQL_SUB_EXECUTE ? "csql_execute" : "csql_session_command";
+	  histogram_snapshot (hist);
 	}
     }
 
     void
-    registry_histogram_io (int received, int sent)
-    {
-      if (histogram_active)
-	{
-	  histogram_request.received += received;
-	  histogram_request.sent += sent;
-	}
-    }
-
-    void
-    registry_histogram_processed (void)
-    {
-      if (histogram_active)
-	{
-	  histogram_request.nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>
-					  (std::chrono::steady_clock::now () - histogram_started).count ();
-	}
-    }
-
-    void
-    registry_histogram_end (void)
+    registry_histogram_request_end (void)
     {
       if (current_histogram != nullptr && current_histogram->enabled.load (std::memory_order_acquire))
 	{
@@ -756,22 +733,106 @@ namespace cubconn
 	  if (hist.enabled.load (std::memory_order_relaxed))
 	    {
 	      histogram_snapshot (hist);
-	      if (histogram_active && histogram_generation == hist.generation)
-		{
-		  histogram_row &row = hist.rows[histogram_function];
-		  row.name = histogram_request.name;
-		  row.count++;
-		  row.received += histogram_request.received;
-		  row.sent += histogram_request.sent;
-		  row.nanoseconds += histogram_request.nanoseconds;
-		}
-	      else if (histogram_active)
-		{
-		  perfmon_copy_values (hist.base, hist.snapshot);
-		}
 	    }
 	}
-      histogram_active = false;
+    }
+
+    void
+    registry_histogram_stub_begin (int request)
+    {
+      const int depth = histogram_stub_depth++;
+
+      if (depth >= HISTOGRAM_STUB_NEST)
+	{
+	  return;
+	}
+      histogram_stub_request[depth] = -1;
+      if (request <= NET_SERVER_REQUEST_START || request >= NET_SERVER_REQUEST_END || current_histogram == nullptr
+	  || !current_histogram->enabled.load (std::memory_order_relaxed))
+	{
+	  return;
+	}
+      histogram_stub_request[depth] = request;
+      histogram_stub_generation[depth] = current_histogram->generation;
+      histogram_stub_started[depth] = std::chrono::steady_clock::now ();
+    }
+
+    void
+    registry_histogram_stub_end (void)
+    {
+      const int depth = --histogram_stub_depth;
+
+      assert (depth >= 0);
+      if (depth >= HISTOGRAM_STUB_NEST || histogram_stub_request[depth] < 0 || current_histogram == nullptr)
+	{
+	  return;
+	}
+      const std::uint64_t nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>
+					(std::chrono::steady_clock::now () - histogram_stub_started[depth]).count ();
+      session_histogram &hist = *current_histogram;
+      std::lock_guard<std::mutex> guard (hist.mutex);
+      if (hist.enabled.load (std::memory_order_relaxed) && hist.generation == histogram_stub_generation[depth])
+	{
+	  histogram_row &row = hist.rows[histogram_stub_request[depth]];
+	  row.count++;
+	  row.nanoseconds += nanoseconds;
+	}
+    }
+
+    /* a request the CS client sent for its histogram itself (to start the server's statistics, to copy them): the
+     * owning session's snapshot does it here, and it is counted as the client counted the request */
+    static void
+    histogram_snapshot_counted (session_histogram &hist, int request)
+    {
+      const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now ();
+
+      histogram_snapshot (hist);
+      histogram_row &row = hist.rows[request];
+      row.count++;
+      row.nanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>
+			 (std::chrono::steady_clock::now () - started).count ();
+    }
+
+    /* the dump of csql's histogram: network_histogram's print_histogram () and perfmon_print_stats () of the client */
+    static void
+    histogram_print (const session_histogram &hist, const UINT64 *diff, FILE *out)
+    {
+      int total_requests = 0;
+      float total_server_time = 0;
+
+      fprintf (out, "\nHistogram of client requests:\n");
+      fprintf (out, "%-31s %6s  %10s %10s , %10s \n", "Name", "Rcount", "Sent size", "Recv size", "Server time");
+      for (std::size_t i = 0; i < hist.rows.size (); i++)
+	{
+	  const histogram_row &row = hist.rows[i];
+	  if (row.count > 0)
+	    {
+	      /* no packet carries a request of the client half: its sizes are 0 */
+	      const float server_time = (float) row.nanoseconds / 1000000000 / (float) row.count;
+	      fprintf (out, "%-29s %6d X %10d+%10d b, %10.6f s\n", get_net_request_name ((int) i), (int) row.count, 0,
+		       0, server_time);
+	      total_requests += (int) row.count;
+	      total_server_time += server_time * row.count;
+	    }
+	}
+      if (total_requests > 0)
+	{
+	  fprintf (out, "-------------------------------------------------------------" "--------------\n");
+	  fprintf (out, "Totals:                       %6d X %10d+%10d b  " "%10.6f s\n", total_requests, 0, 0,
+		   total_server_time);
+	  fprintf (out, "\n Average server response time = %6.6f secs \n"
+		   " Average time between client requests = %6.6f secs \n", total_server_time / total_requests, 0.0);
+	}
+      else
+	{
+	  fprintf (out, " No server requests made\n");
+	}
+
+      fprintf (out, "\n *** CLIENT EXECUTION STATISTICS ***\n");
+      fprintf (out, "System CPU (sec)              = %10d\n", (int) (hist.sys_now.tv_sec - hist.sys_base.tv_sec));
+      fprintf (out, "User CPU (sec)                = %10d\n", (int) (hist.usr_now.tv_sec - hist.usr_base.tv_sec));
+      fprintf (out, "Elapsed (sec)                 = %10d\n", (int) (time (NULL) - hist.elapsed_base));
+      perfmon_server_dump_stats (diff, out, NULL);
     }
 
     int
@@ -794,7 +855,6 @@ namespace cubconn
 	    }
 	  return NO_ERROR;
 	}
-      histogram_active = false;
       int toggle = -1;
       const char *rest = argument;
       if (command == histogram_command::control)
@@ -886,7 +946,7 @@ namespace cubconn
 		{
 		  return ER_OUT_OF_VIRTUAL_MEMORY;
 		}
-	      hist.rows.assign (CAS_FC_MAX + 2, {});
+	      hist.rows.assign (NET_SERVER_REQUEST_END, {});
 	      memset (hist.base, 0, perfmon_get_number_of_statistic_values () * sizeof (UINT64));
 	      memset (hist.snapshot, 0, perfmon_get_number_of_statistic_values () * sizeof (UINT64));
 	      hist.needs_baseline = true;
@@ -894,7 +954,9 @@ namespace cubconn
 	      hist.enabled.store (true, std::memory_order_release);
 	      if (selected == current_histogram)
 		{
-		  histogram_snapshot (hist);
+		  /* perfmon_start_stats (): the server starts the statistics, and the client copies them for its base */
+		  histogram_snapshot_counted (hist, NET_SERVER_MNT_SERVER_START_STATS);
+		  histogram_snapshot_counted (hist, NET_SERVER_MNT_SERVER_COPY_STATS);
 		}
 	    }
 	  else if (toggle == 0)
@@ -935,26 +997,22 @@ namespace cubconn
 	      free_and_init (diff);
 	      return error;
 	    }
-	  fprintf (out, "\nHistogram of client requests:\n");
-	  fprintf (out, "Completed requests; bytes include protocol framing (client perspective).\n");
-	  fprintf (out, "Server processing time excludes initial read/final reply write; includes callback waits.\n");
-	  fprintf (out, "%-31s %12s %14s %14s %18s\n", "Name", "Rcount", "Sent size", "Recv size", "Server time (s)");
-	  for (const auto &row : hist.rows)
-	    {
-	      if (row.count != 0)
-		{
-		  fprintf (out, "%-31s %12llu %14llu %14llu %18.9f\n", row.name,
-			   (unsigned long long) row.count, (unsigned long long) row.received,
-			   (unsigned long long) row.sent, (double) row.nanoseconds / 1e9);
-		}
-	    }
-	  perfmon_server_dump_stats (diff, out, NULL);
+	  histogram_print (hist, diff, out);
 	  free_and_init (diff);
+	  if (selected == current_histogram)
+	    {
+	      /* the client copied the server's statistics after it printed its requests */
+	      histogram_snapshot_counted (hist, NET_SERVER_MNT_SERVER_COPY_STATS);
+	    }
 	}
       if (command == histogram_command::clear || command == histogram_command::dump_clear)
 	{
-	  hist.rows.assign (CAS_FC_MAX + 2, {});
+	  /* as perfmon_reset_stats (): the times start again too */
+	  hist.rows.assign (NET_SERVER_REQUEST_END, {});
 	  perfmon_copy_values (hist.base, hist.snapshot);
+	  hist.usr_base = hist.usr_now;
+	  hist.sys_base = hist.sys_now;
+	  hist.elapsed_base = time (NULL);
 	  hist.generation++;
 	}
       return NO_ERROR;
@@ -1383,7 +1441,6 @@ namespace cubconn
       if (token == current_session_token)
 	{
 	  current_histogram.reset ();
-	  histogram_active = false;
 	  histogram_owns_watch = false;
 	  current_session_token = 0;
 	}

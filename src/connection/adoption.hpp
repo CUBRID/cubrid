@@ -497,12 +497,12 @@ namespace cubconn
     void registry_request_begin (void);
     void registry_request_end (int tran_index, bool upload_open);
 
-    /* Optional accounting of completed driver requests (csql ;.hist / ;.dump_hist). */
-    void registry_histogram_begin (int function, const char *name, int received);
-    void registry_histogram_csql_request (int subcommand);
-    void registry_histogram_processed (void);
-    void registry_histogram_end (void);
-    void registry_histogram_io (int received, int sent);
+    /* csql's histogram (;.hist / ;.dump_hist): the session's server statistics at each driver request, and the
+     * requests of the client half (a stub of network_interface_cl, by its request id) */
+    void registry_histogram_request_begin (void);
+    void registry_histogram_request_end (void);
+    void registry_histogram_stub_begin (int request);
+    void registry_histogram_stub_end (void);
     enum class histogram_command { control, clear, dump, dump_clear };
     int registry_histogram_command (histogram_command command, const char *argument, FILE *out);
 #endif

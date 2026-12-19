@@ -686,7 +686,6 @@ read_buffer (SOCKET sock_fd, char *buf, int size)
       read_len = MIN (size, net_read_ahead_len - net_read_ahead_pos);
       memcpy (buf, net_read_ahead + net_read_ahead_pos, read_len);
       net_read_ahead_pos += read_len;
-      cubconn::adoption::registry_histogram_io (read_len, 0);	/* the bytes handed out, as a read's */
       UNIT_TEST_STEP ("cas.read.ahead");
       return read_len;
     }
@@ -788,12 +787,6 @@ retry_poll:
     {
       net_error_flag = 1;
     }
-#if defined (SERVER_MODE)
-  if (read_len > 0)
-    {
-      cubconn::adoption::registry_histogram_io (read_len, 0);
-    }
-#endif
   return read_len;
 }
 
@@ -867,12 +860,6 @@ retry_poll:
     {
       net_error_flag = 1;
     }
-#if defined (SERVER_MODE)
-  if (write_len > 0)
-    {
-      cubconn::adoption::registry_histogram_io (0, write_len);
-    }
-#endif
   return write_len;
 }
 
