@@ -1227,7 +1227,8 @@ namespace cubmethod
 
     if (er_errid () == ER_OBJ_INVALID_ATTRIBUTE || er_errid () == ER_OBJ_INVALID_ARGUMENTS)
       {
-	// a column that is no attribute of its class (class t1) leaves this error from db_query_format_attribute
+	// a column that is no attribute of its class (select class t1 from t1) leaves this error from
+	// db_query_format_attribute
 	er_clear ();
       }
 
