@@ -3410,25 +3410,25 @@ static QR_TLS QR_SHARED_STATE *qr_shared = NULL;
 
 #if defined (SERVER_MODE) && !defined (WINDOWS) && defined (CUBRID_UNIT_TEST_ENABLED)
 #define QR_UT_FREED_RING 32
-static QR_SHARED_STATE *qr_ut_freed[QR_UT_FREED_RING];
-static int qr_ut_freed_idx = 0;
+static QR_SHARED_STATE *bridge_qr_ut_freed[QR_UT_FREED_RING];
+static int bridge_qr_ut_freed_idx = 0;
 
 static void
 qr_ut_record_freed (QR_SHARED_STATE * target)
 {
-  qr_ut_freed[qr_ut_freed_idx % QR_UT_FREED_RING] = target;
-  qr_ut_freed_idx++;
+  bridge_qr_ut_freed[bridge_qr_ut_freed_idx % QR_UT_FREED_RING] = target;
+  bridge_qr_ut_freed_idx++;
 }
 
 static int
 qr_ut_is_freed (const QR_SHARED_STATE * target)
 {
   int i;
-  int count = (qr_ut_freed_idx < QR_UT_FREED_RING) ? qr_ut_freed_idx : QR_UT_FREED_RING;
+  int count = (bridge_qr_ut_freed_idx < QR_UT_FREED_RING) ? bridge_qr_ut_freed_idx : QR_UT_FREED_RING;
 
   for (i = 0; i < count; i++)
     {
-      if (qr_ut_freed[i] == target)
+      if (bridge_qr_ut_freed[i] == target)
 	{
 	  return 1;
 	}
@@ -3556,8 +3556,8 @@ qr_shared_acquire (int shm_key, int shm_id, time_t shm_ctime, int cap, const T_Q
 }
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
-static T_QR_SHM_HEADER qr_ut_fake_shm;
-static T_QR_RULE qr_ut_fake_rules[4];
+static T_QR_SHM_HEADER bridge_qr_ut_fake_shm;
+static T_QR_RULE bridge_qr_ut_fake_rules[4];
 
 int
 bridge_qr_shared_acquire (int shm_key, int shm_id, long shm_ctime, int cap, int admin_seq, int rule_disabled)
@@ -3567,9 +3567,9 @@ bridge_qr_shared_acquire (int shm_key, int shm_id, long shm_ctime, int cap, int 
   memset (local_rules, 0, sizeof (local_rules));
   local_rules[0].admin_seq = admin_seq;
   local_rules[0].disabled = (unsigned char) rule_disabled;
-  qr_ut_fake_rules[0] = local_rules[0];
-  qr_shm = &qr_ut_fake_shm;
-  qr_rule = qr_ut_fake_rules;
+  bridge_qr_ut_fake_rules[0] = local_rules[0];
+  qr_shm = &bridge_qr_ut_fake_shm;
+  qr_rule = bridge_qr_ut_fake_rules;
   qr_local_cap = cap;
   qr_shared = qr_shared_acquire (shm_key, shm_id, (time_t) shm_ctime, cap, local_rules);
   if (qr_shared == NULL)
@@ -3594,8 +3594,8 @@ bridge_qr_shared_release (void)
 void
 bridge_qr_shared_set_admin (int admin_seq, int rule_disabled)
 {
-  qr_ut_fake_rules[0].admin_seq = admin_seq;
-  qr_ut_fake_rules[0].disabled = (unsigned char) rule_disabled;
+  bridge_qr_ut_fake_rules[0].admin_seq = admin_seq;
+  bridge_qr_ut_fake_rules[0].disabled = (unsigned char) rule_disabled;
 }
 
 int
@@ -3712,8 +3712,8 @@ bridge_qr_shared_reset (void)
       free (s);
     }
   qr_shared_head = NULL;
-  memset (qr_ut_freed, 0, sizeof (qr_ut_freed));
-  qr_ut_freed_idx = 0;
+  memset (bridge_qr_ut_freed, 0, sizeof (bridge_qr_ut_freed));
+  bridge_qr_ut_freed_idx = 0;
   pthread_mutex_unlock (&qr_shared_lock);
   qr_shared = NULL;
   qr_local_disabled = NULL;
@@ -3722,7 +3722,7 @@ bridge_qr_shared_reset (void)
   qr_shm = NULL;
   qr_rule = NULL;
   qr_local_cap = 0;
-  memset (qr_ut_fake_rules, 0, sizeof (qr_ut_fake_rules));
+  memset (bridge_qr_ut_fake_rules, 0, sizeof (bridge_qr_ut_fake_rules));
 }
 #endif /* CUBRID_UNIT_TEST_ENABLED */
 #endif

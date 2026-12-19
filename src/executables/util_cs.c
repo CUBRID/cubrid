@@ -7086,6 +7086,12 @@ util_server_stderr (void)
   return util_Sv_err != NULL ? util_Sv_err : stderr;
 }
 
+bool
+util_server_has_tool_stderr (void)
+{
+  return util_Sv_err != NULL;
+}
+
 /*
  * util_server_thread_console () - what a thread that a utility started prints goes into a text of its own; the
  *                                 tool's streams are the session thread's, which shows the text after the join

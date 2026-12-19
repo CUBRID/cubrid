@@ -35,7 +35,7 @@ System parameters to be used by the client program.
 [C ] plus_as_concat=y (y)
 [C ] oracle_style_empty_string=n (n)
 [C ] call_stack_dump_on_error=n (n)
-[C*] call_stack_dump_activation_list=-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N ()
+[C ] call_stack_dump_activation_list= ()
 [C ] call_stack_dump_deactivation_list= ()
 [C*] auto_restart_server=n (y)
 [C ] max_plan_cache_entries=N (N)

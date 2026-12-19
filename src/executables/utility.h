@@ -2100,6 +2100,7 @@ extern "C"
  * tool's utility), a question to its operator, the paging of flashback's summary */
   extern FILE *util_server_stdout (void);
   extern FILE *util_server_stderr (void);
+  extern bool util_server_has_tool_stderr (void);
   extern int util_server_fflush (FILE * fp);
   extern bool util_server_thread_console (char **text, size_t * size);
   extern FILE *util_server_log (void);
@@ -2130,7 +2131,7 @@ extern "C"
       { \
 	fprintf (util_server_log (), __VA_ARGS__);\
       } \
-    else if (util_server_stderr () == stderr) \
+    else if (!util_server_has_tool_stderr ()) \
       { \
 	util_log_write_errstr (__VA_ARGS__);\
       } \

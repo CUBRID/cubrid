@@ -917,6 +917,14 @@ namespace
       "built at static initialization, or by the broker's rule loading, which the server does not run"
     },
     {
+      "query_replace.c qr_shared_lock",
+      "mutex guarding the per-broker shared query-replace rule state list"
+    },
+    {
+      "query_replace.c qr_shared_head",
+      "process-wide per-broker query-replace rule state list, guarded by qr_shared_lock"
+    },
+    {
       "schema_manager.c Static_method_table",
       "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)"
     },

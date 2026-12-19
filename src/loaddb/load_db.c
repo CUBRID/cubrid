@@ -175,10 +175,6 @@ print_log_msg (int verbose, const char *fmt, ...)
       vfprintf (loaddb_log_file, fmt, ap);
       fflush (loaddb_log_file);
       va_end (ap);
-#if defined (SERVER_MODE)
-      /* push log lines to the thin tool immediately, even without --verbose */
-      csql_capture_send_now ();
-#endif
     }
   else
     {
@@ -1647,6 +1643,12 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	}
       print_log_msg ((int) args->verbose, "Total %8d statements executed.\r", executed_cnt);
       fflush (stdout);
+#if defined (SERVER_MODE)
+      if (!args->verbose)
+	{
+	  csql_capture_send_now ();
+	}
+#endif
     }
 
 end:

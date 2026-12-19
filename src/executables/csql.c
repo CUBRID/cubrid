@@ -3079,7 +3079,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	  fprintf (csql_Output_fp, "%s\n", stmt_msg);
 	}
 #if defined (SERVER_MODE)
-      if (csql_Output_fp != NULL)
+      if (csql_Output_fp != NULL && (csql_arg->plain_output || csql_arg->query_output || csql_arg->loaddb_output))
 	{
 	  fflush (csql_Output_fp);
 	  csql_capture_send_now ();
