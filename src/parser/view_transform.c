@@ -314,6 +314,8 @@ static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE *
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
 static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
+static void mq_dblink_finish_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
+static void mq_dblink_drop_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo);
 static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
 static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					   PT_DBLINK_INFO * dinfo);
@@ -5378,17 +5380,7 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
        * Pure-corr path (no non-corr terms): handled in mq_copypush_sargable_terms_helper. */
       if (query->info.dblink_table.corr_key_count > 0 && query->info.dblink_table.corr_key_col_names[0] != NULL)
 	{
-	  /* Save the non-corr push-down SQL: a corr-append failure (e.g. OOM) must not discard it,
-	   * since mq_dblink_clear_corr_keys resets rewritten to NULL (which would fall back to a full
-	   * table scan and lose the already-built non-corr predicate). */
-	  PARSER_VARCHAR *saved_rewritten = query->info.dblink_table.rewritten;
-	  bool saved_has_where = query->info.dblink_table.rewritten_has_where;
-	  if (!mq_dblink_append_corr_pred_sql (parser, &query->info.dblink_table))
-	    {
-	      mq_dblink_clear_corr_keys (parser, &query->info.dblink_table);
-	      query->info.dblink_table.rewritten = saved_rewritten;
-	      query->info.dblink_table.rewritten_has_where = saved_has_where;
-	    }
+	  mq_dblink_finish_corr_pred_sql (parser, &query->info.dblink_table);
 	}
 
       parser->custom_print = save_custom;
@@ -6828,6 +6820,62 @@ mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
   return true;
 }
 
+/* mq_dblink_find_host_var_pre () - parser_walk_tree callback that stops at the first host variable */
+static PT_NODE *
+mq_dblink_find_host_var_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (node->node_type == PT_HOST_VAR)
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * mq_dblink_finish_corr_pred_sql () - append "col = ?" of the correlated key to rewritten, or drop the key
+ *   The executor binds only the key, from the first parameter.
+ *   It does not bind the host variables of the pushed predicates with it.
+ *   So the key is not sent when the pushed predicates have a host variable.
+ *   The correlated equality then runs locally, as with a host variable in the subquery WHERE.
+ *   XASL generation also takes the host variables to bind from pushed_pred.
+ */
+static void
+mq_dblink_finish_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
+{
+  bool has_host_var = false;
+
+  if (di->pushed_pred != NULL)
+    {
+      parser_walk_tree (parser, di->pushed_pred, mq_dblink_find_host_var_pre, &has_host_var, NULL, NULL);
+    }
+
+  if (has_host_var || !mq_dblink_append_corr_pred_sql (parser, di))
+    {
+      mq_dblink_drop_corr_keys (parser, di);
+    }
+}
+
+/*
+ * mq_dblink_drop_corr_keys () - drop the correlated keys and keep the non-correlated SQL in rewritten
+ *   mq_dblink_clear_corr_keys () also clears rewritten.
+ *   Without rewritten the remote gets the whole query.
+ *   The pushed predicates would then run nowhere, since the local query drops them except for an outer join.
+ */
+static void
+mq_dblink_drop_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
+{
+  PARSER_VARCHAR *saved_rewritten = dinfo->rewritten;
+  bool saved_has_where = dinfo->rewritten_has_where;
+
+  mq_dblink_clear_corr_keys (parser, dinfo);
+  dinfo->rewritten = saved_rewritten;
+  dinfo->rewritten_has_where = saved_has_where;
+}
+
 /*
  * mq_dblink_mark_pushed_corr_eq () - flag the correlated equality term(s) already shipped
  *   into conn_sql ("WHERE col = ?") in the enclosing SELECT's WHERE list.  The remote server
@@ -6874,8 +6922,6 @@ mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
   const char *col;
   PT_NODE *from = statement->info.query.q.select.from;
   UINTPTR dblink_sid = spec->info.spec.id;
-  PARSER_VARCHAR *saved_rewritten;
-  bool saved_has_where;
 
   /* "col = ?" already in rewritten cannot be taken back. */
   if (dinfo->corr_key_count <= 0 || dinfo->corr_sql_built)
@@ -6896,12 +6942,7 @@ mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
 	}
     }
 
-  /* mq_dblink_clear_corr_keys () also clears rewritten. Keep its non-correlated SQL. */
-  saved_rewritten = dinfo->rewritten;
-  saved_has_where = dinfo->rewritten_has_where;
-  mq_dblink_clear_corr_keys (parser, dinfo);
-  dinfo->rewritten = saved_rewritten;
-  dinfo->rewritten_has_where = saved_has_where;
+  mq_dblink_drop_corr_keys (parser, dinfo);
 }
 
 /*
@@ -7169,10 +7210,7 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	   && subquery != NULL
 	   && subquery->info.dblink_table.corr_key_count > 0 && !subquery->info.dblink_table.corr_sql_built)
     {
-      if (!mq_dblink_append_corr_pred_sql (parser, &subquery->info.dblink_table))
-	{
-	  mq_dblink_clear_corr_keys (parser, &subquery->info.dblink_table);
-	}
+      mq_dblink_finish_corr_pred_sql (parser, &subquery->info.dblink_table);
     }
 
   /* Corr push-down finalized on either path (mixed via pt_copypush_terms, pure-corr above):
