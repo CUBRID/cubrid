@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -496,10 +495,9 @@ int domain_unresolved_error (int index, DB_TYPE type);
 /* The key of a value: its type and, for a string or an ENUM, its codeset and collation. */
 void domain_compare_key_of_value (const DB_VALUE * value, DOMAIN_COMPARE_KEY * key);
 
-/* The cached domain tp_domain_resolve_value (value, NULL) gives a value, found without the transient domain that
- * function makes and frees: a type without parameters has its built-in domain, a string, a bit string or a
- * NUMERIC the cached domain of its parameters; a domain not cached yet, and any other type, are
- * tp_domain_resolve_value's (which caches it). */
+/* The cached domain tp_domain_resolve_value (value, NULL) gives a value: a type without parameters has its built-in
+ * domain, a string, a bit string or a NUMERIC the cached domain of its parameters; a domain not cached yet, and any
+ * other type, are tp_domain_resolve_value's (which caches it). */
 const TP_DOMAIN *domain_value_domain (const DB_VALUE * value);
 
 /*

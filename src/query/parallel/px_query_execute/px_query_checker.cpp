@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -68,6 +67,7 @@ namespace parallel_query_execute
        * XASL_NO_PARALLEL_SUBQUERY on that node, so sibling blocks keep parallelism. */
       std::set<XASL_NODE *> m_sp_dirty_set;
       XASL_NODE *m_owner=nullptr;
+      XASL_NODE *m_root=nullptr;
       bool m_is_parallel_executable=true;
       /* an SP/method call and a serial NEXT_VALUE in one statement disable it as a whole;
        * see is_parallel_executable () */
@@ -397,6 +397,11 @@ namespace parallel_query_execute
       {
 	check_regu_var_list (xasl->outptr_list->valptrp);
       }
+    if (xasl->ordby_post_outptr_list)
+      {
+	/* CBRD-28839: the output items evaluated after the sort */
+	check_regu_var_list (xasl->ordby_post_outptr_list->valptrp);
+      }
     for (spec_list = xasl->spec_list; spec_list != nullptr; spec_list = spec_list->next)
       {
 	check_access_spec_type (spec_list);
@@ -536,6 +541,14 @@ namespace parallel_query_execute
       }
 
     if (xasl->upd_del_class_cnt > 0)
+      {
+	m_is_parallel_executable = false;
+	return;
+      }
+
+    /* a click counter below the root must run where the serial order puts it: a block run inline goes ahead of
+     * the jobs queued before it, and a worker cannot open the statement's lock scope */
+    if (xasl != m_root && xasl->selected_upd_list != nullptr)
       {
 	m_is_parallel_executable = false;
 	return;
@@ -760,6 +773,7 @@ namespace parallel_query_execute
   {
     try
       {
+	m_root = xasl;
 	add_xasl_recursive (xasl);
 	/* CBRD-27561: NEXT_VALUE updates the serial in a system operation, which holds the
 	 * transaction's rmutex_topop until it ends. While a thread runs an SP or method call it is

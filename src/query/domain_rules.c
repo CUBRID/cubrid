@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -1057,8 +1056,7 @@ domain_coercion_of_plan (const DOMAIN_COERCION_PLAN * plan, DOMAIN_OPERAND_COERC
 }
 
 /* The cached domain tp_domain_resolve (type, NULL, precision, 0, NULL, collation_id) gives a string (the collation's
- * codeset) or a bit string, found without the transient domain tp_domain_resolve makes and frees; a domain not
- * cached yet, and one of another type, are tp_domain_resolve's. */
+ * codeset) or a bit string; a domain not cached yet, and one of another type, are tp_domain_resolve's. */
 static const TP_DOMAIN *
 domain_character_domain (DB_TYPE type, int precision, int collation_id)
 {
@@ -1864,16 +1862,7 @@ domain_resolve_list_column (const DOMAIN_OPERAND * operands, int n_operands, RES
 static bool
 domain_implicit_coercion_refused (DB_TYPE source, DB_TYPE target)
 {
-  if (source == DB_TYPE_BLOB || source == DB_TYPE_CLOB || target == DB_TYPE_BLOB || target == DB_TYPE_CLOB)
-    {
-      return true;
-    }
-  if (TP_IS_CHAR_TYPE (source))
-    {
-      return !(TP_IS_CHAR_TYPE (target) || TP_IS_DATE_OR_TIME_TYPE (target) || TP_IS_NUMERIC_TYPE (target)
-	       || target == DB_TYPE_ENUMERATION);
-    }
-  return source != DB_TYPE_ENUMERATION && TP_IS_CHAR_TYPE (target);
+  return tp_implicit_coercion_not_allowed (source, target);
 }
 
 /* The converter a comparison runs on a side: the ASSIGN converter (tp_value_coerce's on the pairs a
@@ -2244,6 +2233,8 @@ domain_value_domain (const DB_VALUE * value)
     case DB_TYPE_BIGINT:
     case DB_TYPE_FLOAT:
     case DB_TYPE_DOUBLE:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
     case DB_TYPE_BLOB:
     case DB_TYPE_CLOB:
     case DB_TYPE_TIME:
@@ -2738,6 +2729,8 @@ domain_element_type (int type)
     case DB_TYPE_CHAR:
     case DB_TYPE_BIGINT:
     case DB_TYPE_DATETIME:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
     case DB_TYPE_BLOB:
     case DB_TYPE_CLOB:
     case DB_TYPE_ENUMERATION:
@@ -3431,9 +3424,10 @@ domain_hash_type (DB_TYPE type)
  * domain_hashable () - CBRD-28060: whether two domains' values hash alike as they are (mht_valhash ()) whenever their
  *   comparison finds them equal
  *   return: true for two types of one hash type (domain_hash_type ()) among:
- *	       - numbers, bit strings, dates and times, JSON, OBJECTs and OIDs, view objects, LOBs, of any domains
+ *	       - numbers, bit strings, dates and times, JSON, OBJECTs and OIDs, view objects, BFILEs and CFILEs, of any
+ *		 domains
  *	       - strings of one collation, an ENUM of one value list, collections domain_hashable_collections () takes
- *	     false for any other pair
+ *	     false for any other pair, internal LOBs (BLOB, CLOB) among them
  *   first(in), second(in): the two domains
  */
 static bool
@@ -3472,10 +3466,18 @@ domain_hashable (const TP_DOMAIN * first, const TP_DOMAIN * second)
     case DB_TYPE_VOBJ:
       /* a view object by its key, the real OID pt_make_vid () puts in it (qexec_add_composite_lock () reads it so):
        * setvobj_compare () then compares only the key */
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
+      /* an external LOB by the address of its DB_ELO, as mr_cmpval_elo () compares: two rows' LOBs never match */
+      return true;
+
     case DB_TYPE_BLOB:
     case DB_TYPE_CLOB:
-      /* a LOB by the address of its DB_ELO, as mr_cmpval_elo () compares: two rows' LOBs never match */
-      return true;
+      /* an internal LOB hashes by the bytes of its value as it compares (mht_valhash64 ()), but no hash key is one:
+       *   - SQL refuses to compare an internal LOB (CBRD-26782), so no join term or hash list scan key holds one
+       *   - its bytes may be a locator envelope instead of the content, so two equal contents can compare apart;
+       *     the result caches still hash it, where a key that misses is safe (domain_key_values_identical ()) */
+      return false;
 
       /* a type whose hash follows its comparison only between some domains */
     case DB_TYPE_VARCHAR:	/* the hash type of CHAR and VARCHAR */
@@ -3910,6 +3912,11 @@ domain_list_column_source (const XASL_NODE * xasl, int *pos, XASL_NODE * branch[
       if (xasl->proc.buildlist.groupby_list != NULL && xasl->proc.buildlist.g_outptr_list != NULL)
 	{
 	  return domain_output_regu (xasl->proc.buildlist.g_outptr_list, *pos);
+	}
+      /* CBRD-28839: or the output evaluated after the sort */
+      if (xasl->ordby_post_outptr_list != NULL)
+	{
+	  return domain_output_regu (xasl->ordby_post_outptr_list, *pos);
 	}
       return domain_output_regu (xasl->outptr_list, *pos);
     default:

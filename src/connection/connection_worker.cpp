@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -1210,10 +1209,10 @@ namespace cubconn::connection
 
     /* this context has no remaining tasks */
 
-    _er_log_debug (ARG_FILE_LINE,
-		   "handle_connection_close: conn %p { fd %d status %d transaction_id %d db_error %d stop_talk %d stop_phase %d }\n",
-		   ctx->m_conn, ctx->m_conn->fd, status, tran_index, ctx->m_conn->db_error, ctx->m_conn->stop_talk,
-		   ctx->m_conn->stop_phase);
+    er_log_conn (ARG_FILE_LINE,
+		 "handle_connection_close: conn %p { fd %d status %d transaction_id %d db_error %d stop_talk %d stop_phase %d }\n",
+		 ctx->m_conn, ctx->m_conn->fd, status, tran_index, ctx->m_conn->db_error, ctx->m_conn->stop_talk,
+		 ctx->m_conn->stop_phase);
 
     /* remove and close */
 

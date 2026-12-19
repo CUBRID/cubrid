@@ -89,9 +89,10 @@ namespace cubload
 
   // class_entry
   class_entry::class_entry (std::string &class_name, OID &class_oid, class_id clsid,
-			    std::vector<const attribute *> &attributes)
+			    std::vector<const attribute *> &attributes, const OID &first_partition_oid)
     : m_clsid (clsid)
     , m_class_oid (class_oid)
+    , m_first_partition_oid (first_partition_oid)
     , m_class_name (std::move (class_name))
     , m_attributes (attributes.size ())
     , m_is_ignored (false)
@@ -101,6 +102,8 @@ namespace cubload
 
   class_entry::class_entry (std::string &class_name, class_id clsid, bool is_ignored)
     : m_clsid (clsid)
+    , m_class_oid (OID_INITIALIZER)
+    , m_first_partition_oid (OID_INITIALIZER)
     , m_class_name (class_name)
     , m_is_ignored (is_ignored)
   {
@@ -120,6 +123,12 @@ namespace cubload
   class_entry::get_class_oid () const
   {
     return m_class_oid;
+  }
+
+  const OID &
+  class_entry::get_first_partition_oid () const
+  {
+    return m_first_partition_oid;
   }
 
   const char *
@@ -168,7 +177,7 @@ namespace cubload
 
   void
   class_registry::register_class (const char *class_name, class_id clsid, OID class_oid,
-				  std::vector<const attribute *> &attributes)
+				  std::vector<const attribute *> &attributes, const OID &first_partition_oid)
   {
     std::unique_lock<std::mutex> ulock (m_mutex);
 
@@ -180,7 +189,7 @@ namespace cubload
       }
 
     std::string c_name (class_name);
-    c_entry = new class_entry (c_name, class_oid, clsid, attributes);
+    c_entry = new class_entry (c_name, class_oid, clsid, attributes, first_partition_oid);
 
     m_class_by_id.insert (std::make_pair (clsid, c_entry));
   }
