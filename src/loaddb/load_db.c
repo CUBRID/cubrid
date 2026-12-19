@@ -863,7 +863,7 @@ loaddb_load (load_args & args, bool & failed)
       goto error_return;
     }
 
-#if !defined (SA_MODE)
+#if !defined (SA_MODE) && !defined (SERVER_MODE)
   if (args.load_only)
     {
       /* This is the default behavior. It is changed from the old one so we notify the user. */
@@ -1206,6 +1206,12 @@ loaddb_thin (UTIL_FUNCTION_ARG * arg, load_args & args)
       return 3;
     }
 
+  if (args.load_only)
+    {
+      /* print before the compat notice below, matching CS-mode message order */
+      print_log_msg (1, "\n--load-only parameter is not supported on Client-Server mode. ");
+      print_log_msg (1, "The default behavior of loaddb is loading without checking the file.\n");
+    }
   if (client_type == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2 && args.verbose)
     {
       /* print in the thin tool's CUBRID_MSG_LANG rather than the server's locale */

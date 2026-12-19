@@ -1777,13 +1777,9 @@ next_frame:
     }
   if (saw_more && !framing_error)
     {
-      if (output.stream != NULL)
+      if (wire_Utility[0] != '\0' && csql_Output_fp != NULL)
 	{
-	  /* flush incremental output sent via CAS_CSQL_CHUNK_MORE (statdump -i, loaddb log, csql batches) */
-	  fflush (output.stream);
-	}
-      else if (csql_Output_fp != NULL)
-	{
+	  /* a utility flushed what it printed at each step (statdump -i, loaddb log) */
 	  fflush (csql_Output_fp);
 	}
       /* keep the pager open and the request active: the next frame continues this reply */

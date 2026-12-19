@@ -1650,12 +1650,6 @@ namespace brd
       bool admitted = false;
     };
     const std::vector<std::string> names = listening_databases ();
-    if (names.empty ())
-      {
-	/* no server listens yet: let brd_park_client read db_info so reject_client_no_server
-	 * returns ER_BO_CONNECT_FAILED (-677) in the broker's message language */
-	return false;
-      }
     std::shared_ptr<dial_race> race = std::make_shared<dial_race> ();
     race->left = names.size ();
     manager *mp = &m;
