@@ -61,10 +61,12 @@
 #include "network_interface_cl.h"
 #include "object_representation.h"
 #include "system_parameter.h"
+#include "tz_support.h"
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
 
 #include "boot.h"
+#include "boot_sr.h"
 #include "csql.h"
 #include "utility.h"
 #include "adoption.hpp"
@@ -894,7 +896,7 @@ fn_csql_request (SOCKET sock_fd, int argc, void **argv, T_NET_BUF *net_buf, T_RE
 	{
 	  char *parameters = NULL;
 	  int size = 0, test_mode = 0;
-	  if (!is_first_request || argc != 3 || !csql_arg_str_ok (argv[1], &parameters, &size)
+	  if (!is_first_request || (argc != 3 && argc != 5) || !csql_arg_str_ok (argv[1], &parameters, &size)
 	      || !csql_arg_int_ok (argv[2]))
 	    {
 	      goto arg_error;
@@ -906,6 +908,33 @@ fn_csql_request (SOCKET sock_fd, int argc, void **argv, T_NET_BUF *net_buf, T_RE
 	    }
 	  SYSPRM_ERR error = sysprm_init_client_compile_parameters (parameters, test_mode != 0);
 	  status = error == PRM_ERR_NO_ERROR ? NO_ERROR : sysprm_set_error (error, parameters);
+	  if (status == NO_ERROR && argc == 5)
+	    {
+	      char *client_tz = NULL, *client_util = NULL;
+	      int tz_size = 0, util_size = 0;
+
+	      if (!csql_arg_str_ok (argv[3], &client_tz, &tz_size) || !csql_arg_str_ok (argv[4], &client_util, &util_size))
+		{
+		  goto arg_error;
+		}
+	      if (client_tz[0] != '\0')
+		{
+		  const TZ_DATA *tzd = tz_get_data ();
+		  const char *db_name = boot_db_name ();
+		  char server_label[DB_MAX_IDENTIFIER_LENGTH + 16];
+
+		  snprintf (server_label, sizeof (server_label), "server '%s'", db_name != NULL ? db_name : "");
+		  if (tzd != NULL)
+		    {
+		      status = check_timezone_compat (client_tz, tzd->checksum,
+						      client_util[0] != '\0' ? client_util : "client", server_label);
+		      if (status != NO_ERROR)
+			{
+			  chunks.emplace_back (CAS_CSQL_CHUNK_ERR, er_msg ());
+			}
+		    }
+		}
+	    }
 	}
       else if (sub_code == CAS_CSQL_SUB_EXECUTE)
 	{

@@ -3078,6 +3078,13 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	{
 	  fprintf (csql_Output_fp, "%s\n", stmt_msg);
 	}
+#if defined (SERVER_MODE)
+      if (csql_Output_fp != NULL)
+	{
+	  fflush (csql_Output_fp);
+	  csql_capture_send_now ();
+	}
+#endif
 
       db_drop_statement (session, stmt_id);
 

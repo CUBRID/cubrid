@@ -175,6 +175,10 @@ print_log_msg (int verbose, const char *fmt, ...)
       vfprintf (loaddb_log_file, fmt, ap);
       fflush (loaddb_log_file);
       va_end (ap);
+#if defined (SERVER_MODE)
+      /* push log lines to the thin tool immediately, even without --verbose */
+      csql_capture_send_now ();
+#endif
     }
   else
     {
@@ -868,6 +872,7 @@ loaddb_load (load_args & args, bool & failed)
     }
 #endif
 
+#if !defined (SERVER_MODE)
   if (db_get_client_type () == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2)
     {
       if (args.verbose)
@@ -877,6 +882,7 @@ loaddb_load (load_args & args, bool & failed)
 			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_UNDER_11_2));
 	}
     }
+#endif
 
   /* if multiload schema file is specified, do schema loading */
   if (schema_file_list != NULL && num_schema_file_list > 0)
@@ -1200,6 +1206,13 @@ loaddb_thin (UTIL_FUNCTION_ARG * arg, load_args & args)
       return 3;
     }
 
+  if (client_type == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2 && args.verbose)
+    {
+      /* print in the thin tool's CUBRID_MSG_LANG rather than the server's locale */
+      print_log_msg (1, "\n");
+      print_log_msg (1, "%s",
+		     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_UNDER_11_2));
+    }
   int_args[0] = (args.syntax_check ? LOAD_REQ_SYNTAX_CHECK : 0) | (args.load_only ? LOAD_REQ_LOAD_ONLY : 0)
     | (args.verbose ? LOAD_REQ_VERBOSE : 0) | (args.disable_statistics ? LOAD_REQ_NO_STATISTICS : 0)
     | (args.no_oid_hint ? LOAD_REQ_NO_OID : 0) | (args.ignore_logging ? LOAD_REQ_IGNORE_LOGGING : 0)

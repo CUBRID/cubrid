@@ -50,6 +50,9 @@
 #include "message_catalog.h"
 #include "system_parameter.h"
 #include "tcp.h"
+#if !defined (CSQL_THIN)
+#include "tz_support.h"
+#endif
 #include "util_func.h"
 #include "utility.h"
 
@@ -702,11 +705,9 @@ wire_connect_local (const char *db, const char *user, const char *passwd, int cl
   wire_set_limit (fd, true);
   if (connect (fd, (struct sockaddr *) &addr, sizeof (addr)) != 0)
     {
-      char msg[WIRE_ERR_MSG_MAX];
       close (fd);
-      snprintf (msg, sizeof (msg),
-		msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_BO_CONNECT_FAILED), db, "localhost");
-      wire_set_error (ER_BO_CONNECT_FAILED, msg);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CONNECT_FAILED, 2, db, "localhost");
+      wire_set_error (ER_BO_CONNECT_FAILED, er_msg ());
       return ER_BO_CONNECT_FAILED;
     }
 
@@ -729,11 +730,9 @@ wire_connect_local (const char *db, const char *user, const char *passwd, int cl
     }
   if (!wire_wait_first_frame (fd))
     {
-      char msg[WIRE_ERR_MSG_MAX];
       close (fd);
-      snprintf (msg, sizeof (msg),
-		msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_BO_CONNECT_FAILED), db, "localhost");
-      wire_set_error (ER_BO_CONNECT_FAILED, msg);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CONNECT_FAILED, 2, db, "localhost");
+      wire_set_error (ER_BO_CONNECT_FAILED, er_msg ());
       return ER_BO_CONNECT_FAILED;
     }
 
@@ -1019,6 +1018,7 @@ csql_wire_connect (const char *db_name, const char *user_name, const char *passw
       return ER_USER_NAME_TOO_LONG;
     }
   at = strchr (db_name, '@');
+  bool explicit_host = false;
   if (at != NULL)
     {
       size_t n = (size_t) (at - db_name);
@@ -1029,6 +1029,7 @@ csql_wire_connect (const char *db_name, const char *user_name, const char *passw
       memcpy (db, db_name, n);
       db[n] = '\0';
       wire_copy (host, sizeof (host), at + 1);
+      explicit_host = (host[0] != '\0');
     }
   else
     {
@@ -1068,8 +1069,10 @@ csql_wire_connect (const char *db_name, const char *user_name, const char *passw
 
   int err;
   const char *env = getenv ("CUBRID_CSQL_BROKER_PORT");
-  /* an explicit broker port asks for the broker even when db@host names this machine */
-  if (host[0] == '\0' || strcmp (host, "localhost") == 0 || (env == NULL && wire_host_is_local (host)))
+  /* an explicit non-loopback host goes through cub_master so access_ip_control sees its IP;
+   * an explicit broker port asks for the broker even when db@host names this machine */
+  if (host[0] == '\0' || strcmp (host, "localhost") == 0
+      || (env == NULL && (strcmp (host, "127.0.0.1") == 0 || (!explicit_host && wire_host_is_local (host)))))
     {
       if (host[0] != '\0' && strcmp (host, "localhost") != 0 && !wire_master_reachable (host))
 	{
@@ -1764,9 +1767,13 @@ next_frame:
     }
   if (saw_more && !framing_error)
     {
-      if (wire_Utility[0] != '\0' && csql_Output_fp != NULL)
+      if (output.stream != NULL)
 	{
-	  /* a utility flushed what it printed at each step (statdump -i) */
+	  /* flush incremental output sent via CAS_CSQL_CHUNK_MORE (statdump -i, loaddb log, csql batches) */
+	  fflush (output.stream);
+	}
+      else if (csql_Output_fp != NULL)
+	{
 	  fflush (csql_Output_fp);
 	}
       /* keep the pager open and the request active: the next frame continues this reply */
@@ -2063,6 +2070,27 @@ wire_apply_compile_parameters (void)
       wire_set_error (ER_FAILED, "out of memory");
       return ER_FAILED;
     }
+#if !defined (CSQL_THIN)
+  if (strcmp (wire_Utility, "backupdb") == 0 || strcmp (wire_Utility, "unloaddb") == 0
+      || strcmp (wire_Utility, "loaddb") == 0)
+    {
+      const TZ_DATA *tzd;
+
+      if (tz_load () != NO_ERROR || (tzd = tz_get_data ()) == NULL)
+	{
+	  int tz_err = er_errid () != NO_ERROR ? er_errid () : ER_TZ_LOAD_ERROR;
+	  wire_set_error (tz_err, er_msg ());
+	  free_and_init (body.buf);
+	  return tz_err;
+	}
+      if (wire_arg_str (&body, tzd->checksum) != NO_ERROR || wire_arg_str (&body, wire_Utility) != NO_ERROR)
+	{
+	  free_and_init (body.buf);
+	  wire_set_error (ER_FAILED, "out of memory");
+	  return ER_FAILED;
+	}
+    }
+#endif
   int status = wire_roundtrip (&body, false);
   free_and_init (body.buf);
   if (status != NO_ERROR && wire_Err_code == NO_ERROR)

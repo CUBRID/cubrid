@@ -5333,7 +5333,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_INDEX_SORT_METHOD,
    PRM_NAME_INDEX_SORT_METHOD,
-   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_FOR_SESSION),
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_KEYWORD,
    PRM_CLEAR_DYNAMIC_FLAG,
 #if !defined(NDEBUG)
@@ -8646,6 +8646,8 @@ sysprm_make_default_values (const char *data, char *default_val_buf, const int b
   return err;
 }
 
+static const KEYVAL *prm_get_keyval (const SYSPRM_PARAM * prm, int value, const char *name);
+
 /* Serialize only the scalar client compiler settings. Send defaults too: a
  * thin client with no override must not inherit the server's client settings. */
 int
@@ -8680,6 +8682,15 @@ sysprm_print_client_compile_parameters (char *buffer, size_t length)
 	{
 	  n = snprintf (buffer + used, length - used, "%s%s=%.9g", separator, prm->name,
 			(double) PRM_GET_FLOAT (prm->value));
+	}
+      else if (PRM_IS_KEYWORD (prm))
+	{
+	  const KEYVAL *kv = prm_get_keyval (prm, PRM_GET_INT (prm->value), NULL);
+	  if (kv == NULL || kv->key == NULL)
+	    {
+	      return ER_FAILED;
+	    }
+	  n = snprintf (buffer + used, length - used, "%s%s=%s", separator, prm->name, kv->key);
 	}
       else
 	{
