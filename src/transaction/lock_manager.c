@@ -4537,7 +4537,8 @@ lock_fp_transfer_all (LK_RES * res_ptr, const OID * class_oid)
   LK_ENTRY *entry_ptr;
   int i;
 
-  for (i = 0; i < lk_Gl.config.num_trans; i++)
+  /* every index: prepared 2PC branches can take the low ones, so a working transaction may sit above num_trans */
+  for (i = 0; i < lk_Gl.num_tran_indices; i++)
     {
       tran_lock = &lk_Gl.tran_lock_table[i];
 
@@ -4711,7 +4712,7 @@ lock_fp_transfer_every_class (THREAD_ENTRY * thread_p)
   LK_RES *res_ptr;
   int i;
 
-  for (i = 0; i < lk_Gl.config.num_trans; i++)
+  for (i = 0; i < lk_Gl.num_tran_indices; i++)
     {
       tran_lock = &lk_Gl.tran_lock_table[i];
       classes.clear ();
