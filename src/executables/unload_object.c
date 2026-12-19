@@ -1976,6 +1976,7 @@ struct unld_server_thread
   size_t said_size;
   bool fatal;			/* ended where the client process would have exited */
   void *wire;			/* of the session's thread: the writer writes into the files of a tool of another host */
+  thread_id_t session_tid;	/* of the session's thread: a value is printed in the session's time zone (emulate_tid) */
 };
 
 static THREAD_RET_T THREAD_CALLING_CONVENTION unload_writer_thread (void *param);
@@ -2001,6 +2002,7 @@ unload_server_thread (void *param)
       entry_p->register_id ();
       entry_p->type = TT_SERVER;
       entry_p->tran_index = -1;
+      entry_p->emulate_tid = th->session_tid;
       entry_p->m_status = cubthread::entry::status::TS_RUN;
       entry_p->shutdown = false;
       entry_p->get_error_context ().register_thread_local ();
@@ -2036,6 +2038,7 @@ unload_server_thread (void *param)
   if (entry_p != NULL)
     {
       entry_p->tran_index = NULL_TRAN_INDEX;
+      entry_p->emulate_tid = thread_id_t ();
       entry_p->m_status = cubthread::entry::status::TS_DEAD;
       entry_p->get_error_context ().deregister_thread_local ();
       entry_p->unregister_id ();
@@ -3295,7 +3298,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 	  /* the last one is the writer's */
 	  /* *INDENT-OFF* */
 	  server_threads[i] = { unld_Main, unld_File, unld_Obj, g_thr_param + i, INVALID_THREAD_ID, NULL, 0, false,
-				csql_tool_wire_of_thread () };
+				csql_tool_wire_of_thread (), thread_get_thread_entry_info ()->get_id () };
 	  /* *INDENT-ON* */
 	  if (!UNIT_TEST_CHOICE ("unload.create", &server_threads[i], true)
 	      || pthread_create (&server_threads[i].tid, NULL, unload_server_thread, &server_threads[i]) != 0)
@@ -3319,7 +3322,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 #if defined (SERVER_MODE)
       /* *INDENT-OFF* */
       server_threads[nthreads] = { unld_Main, unld_File, unld_Obj, NULL, INVALID_THREAD_ID, NULL, 0, false,
-				   csql_tool_wire_of_thread () };
+				   csql_tool_wire_of_thread (), thread_get_thread_entry_info ()->get_id () };
       /* *INDENT-ON* */
       UNIT_TEST_STEP ("unload.s.wcreate");
       if (!UNIT_TEST_CHOICE ("unload.wcreate", &server_threads[nthreads], true)
