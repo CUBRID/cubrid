@@ -4468,12 +4468,20 @@ lock_fp_try_grant (THREAD_ENTRY * thread_p, int tran_index, LF_TRAN_ENTRY * t_en
       /* every other holder is weak while the count is 0, so a raise to another weak mode is granted here too */
       if (new_mode == entry_ptr->granted_mode || lock_fp_reads_zero (oid))
 	{
+	  const bool converted = (new_mode != entry_ptr->granted_mode);
 	  entry_ptr->granted_mode = new_mode;
 	  entry_ptr->count += 1;
 
 	  pthread_mutex_unlock (&tran_lock->hold_mutex);
 
-	  perfmon_inc_stat (thread_p, PSTAT_LK_NUM_RE_REQUESTED_ON_OBJECTS);
+	  if (!converted)
+	    {
+	      perfmon_inc_stat (thread_p, PSTAT_LK_NUM_RE_REQUESTED_ON_OBJECTS);
+	    }
+	  else if (!is_root)
+	    {
+	      perfmon_inc_stat (thread_p, PSTAT_LK_NUM_CONVERTED_ON_OBJECTS);
+	    }
 	  return true;
 	}
     }
