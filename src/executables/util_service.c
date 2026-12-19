@@ -1988,8 +1988,8 @@ process_server (int command_type, int argc, char **argv, bool show_usage, bool c
 static int
 is_broker_running (void)
 {
-  /* the brief form: only the exit status is read, and the full form asks every server for its sessions */
-  const char *args[] = { UTIL_MONITOR_NAME, "-b", 0 };
+  /* only the exit status is read; avoid asking every server for live session rows */
+  const char *args[] = { UTIL_MONITOR_NAME, "--check-running", 0 };
   int status = proc_execute (UTIL_MONITOR_NAME, args, true, true, false, NULL);
   return status;
 }

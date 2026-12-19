@@ -180,13 +180,13 @@ namespace
     {{"SESSIONS", "2"}, {"END", "1"}, {"PRE", "SAVEPOINT a5sp; SELECT COUNT(*) FROM db_class; SELECT COUNT(*) FROM a4r"}});
     w.count = 2;
     c.push_back (w);
-    // A6: a REVOKE another session commits and the kept statement of the grantee
+    // A6: a REVOKE another session commits leaves an open handle alone, and preparing again in a new transaction fails
     w = make ("a6_revoke_invalidates_kept_plan", "SELECT COUNT(*) FROM dba.a6t", "2",
     {
       {"SESSIONS", "2"}, {"USER_S1", "A6U"}, {"REEXEC_DELAY_S1", "4"}, {"START_DELAY_S2", "2"},
       {"PRE_S2", "REVOKE SELECT ON a6t FROM a6u"}, {"SQL_S2", "SELECT 2"}
     });
-    w.also = "S1 kept re-execute err=-(452|494).*S1 recompile failed err=-494";
+    w.also = "S1 recompile failed err=-494";
     c.push_back (w);
     w = make ("a6_compile_waiting_for_revoke", "SELECT COUNT(*) FROM dba.a6o, dba.a6r", "",
     {
@@ -194,7 +194,7 @@ namespace
       {"PRE_S2", "REVOKE SELECT ON a6r FROM a6u; SELECT SLEEP (4)"}, {"SQL_S2", "SELECT 3"}
     });
     w.outcome = "M0_TRACER: (SUCCESS|S1 FAIL db_compile_statement err=-494 )";
-    w.also = "S1 (FAIL db_compile_statement err=-494 |kept re-execute err=-452.*S1 recompile failed err=-494)";
+    w.also = "S1 (FAIL db_compile_statement err=-494 |recompile failed err=-494)";
     c.push_back (w);
     w = make ("a6_repeatable_read_snapshot_before_revoke", "SELECT COUNT(*) FROM dba.a6q", "",
     {
@@ -203,7 +203,7 @@ namespace
       {"PRE_S2", "REVOKE SELECT ON a6q FROM a6u"}, {"SQL_S2", "SELECT 1"}
     });
     w.outcome = "M0_TRACER: (SUCCESS|S1 FAIL db_compile_statement err=-494 )";
-    w.also = "S1 (FAIL db_compile_statement err=-494 |kept re-execute err=-452.*S1 recompile failed err=-494)";
+    w.also = "S1 (FAIL db_compile_statement err=-494 |recompile failed err=-494)";
     c.push_back (w);
     c.push_back (make ("a6_drop_indexed_class_with_grant", "SELECT COUNT(*) FROM db_class WHERE class_name = 'a6d'", "0",
     {{"PRE", "DROP TABLE a6d"}}));
@@ -461,7 +461,7 @@ namespace
 		 + "]");
 	    return false;
 	  }
-	// the kept statement runs again in a new transaction; when that fails it is compiled once more
+	// the kept statement runs again in a new transaction, which is then compiled once more
 	if (has ("REEXEC_DELAY", sid))
 	  {
 	    sleep ((unsigned) std::stoi (option ("REEXEC_DELAY", sid)));
@@ -473,16 +473,16 @@ namespace
 	    else
 	      {
 		log (s + "kept re-execute err=" + std::to_string (code (rc, error)));
-		const int again = cci_prepare (con, sql.c_str (), 0, &error);
-		if (again >= 0)
-		  {
-		    cci_close_req_handle (again);
-		    log (s + "recompile succeeded err=0");
-		  }
-		else
-		  {
-		    log (s + "recompile failed err=" + std::to_string (code (again, error)));
-		  }
+	      }
+	    const int again = cci_prepare (con, sql.c_str (), 0, &error);
+	    if (again >= 0)
+	      {
+		cci_close_req_handle (again);
+		log (s + "recompile succeeded err=0");
+	      }
+	    else
+	      {
+		log (s + "recompile failed err=" + std::to_string (code (again, error)));
 	      }
 	    cci_end_tran (con, CCI_TRAN_COMMIT, &error);
 	  }

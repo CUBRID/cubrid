@@ -549,6 +549,12 @@ main (int argc, char **argv)
       return 3;
     }
 
+  if (argc == 2 && strcmp (argv[1], "--check-running") == 0)
+    {
+      uw_shm_detach (shm_br);
+      return 0;
+    }
+
   br_vector = (char *) malloc (shm_br->num_broker);
   if (br_vector == NULL)
     {
