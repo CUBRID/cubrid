@@ -58,6 +58,7 @@
 #include "db_client_type.hpp"
 #include "error_manager.h"
 #include "fault_injection.h"	// UNIT_TEST_STEP
+#include "log_impl.h"		// logtb_find_state, TRAN_UNACTIVE_2PC_PREPARE
 #include "network_interface_cl.h"	// boot_unregister_client
 #include "server_support.h"	// css_ha_server_state
 #include "session.h"		// session_adopt_client_context
@@ -500,13 +501,20 @@ namespace cubconn
       registry_publish_stats (row, as_info->con_status == CON_STATUS_IN_TRAN);
     }
 
-    /* nothing of the connection outlives a detach here: no transaction, holdable result, KEEP mode, XA prepare,
+    /* nothing of the connection outlives a detach here: no transaction, holdable result, KEEP mode, XA/2PC prepare,
      * method callback or stream (the safe point of a CAS process's restart_is_needed) */
+    static bool
+    is_tran_2pc_prepared (void)
+    {
+      return is_xa_prepared ()
+	     || (tm_Tran_index != NULL_TRAN_INDEX && logtb_find_state (tm_Tran_index) == TRAN_UNACTIVE_2PC_PREPARE);
+    }
+
     static bool
     connection_is_detachable (void)
     {
       return (as_info->con_status == CON_STATUS_OUT_TRAN && as_info->num_holdable_results == 0
-	      && as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !is_xa_prepared ()
+	      && as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !is_tran_2pc_prepared ()
 	      && !csc_has_method_callback_state () && !stream_from_is_open () && !stream_from_holds_download ()
 	      && !hm_has_result_tied_to_tran ());
     }
@@ -1524,7 +1532,7 @@ retire:
       tran_lost = conn != NULL && conn->get_lost_tran_index () != NULL_TRAN_INDEX;
       if (registered)
 	{
-	  if (!yielded && !is_xa_prepared ())
+	  if (!yielded && !is_tran_2pc_prepared ())
 	    {
 	      (void) ux_end_tran (CCI_TRAN_ROLLBACK, false, true);
 	    }
