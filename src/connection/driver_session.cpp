@@ -538,7 +538,7 @@ namespace cubconn
     /* reclaim: set when the loop ended for the session memory where a CAS process restarted itself */
     static void
     request_loop (int fd, int client_version, const char (&driver_header)[DRIVER_HEADER_SIZE], int wake_fd,
-		  session_stat_row &stats, bool &reclaim)
+		  std::uint32_t token, session_stat_row &stats, bool &reclaim)
     {
       T_NET_BUF net_buf;
 
@@ -571,6 +571,7 @@ namespace cubconn
 	      registry_auto_ready ();
 	    }
 	  fn_ret = cas_process_request (fd, &net_buf, &req_info, wake_fd);
+	  registry_set_fn_status (token, FN_STATUS_PROBE_DONE);
 	  /* as the CAS main loop: only the connection's first request is answered as out of a transaction
 	   * whatever it found; later a request that starts none (a cursor close) leaves the status as it was */
 	  is_first_request = false;
@@ -593,6 +594,7 @@ namespace cubconn
 	  registry_auto_reclaim ();
 	}
 
+      registry_set_fn_status (token, FN_STATUS_PROBE_IDLE);
       cas_server_memory_loop_end ();
       cas_log_error_handler_end ();
       net_buf_destroy (&net_buf);
@@ -1467,6 +1469,7 @@ namespace cubconn
       registry_set_tran_index (params.token, tm_Tran_index, db_get_session_id (),
 			       DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (CAS_MAKE_PROTO_VER (params.driver_header),
 				   PROTOCOL_V13));
+      registry_set_fn_status (params.token, FN_STATUS_PROBE_CONN);
       cas_server_crash_slot_session (db_get_session_id (), tm_Tran_index);
       UNIT_TEST_STEP ("drv.sess.login");
 
@@ -1536,7 +1539,7 @@ namespace cubconn
       publish_stats (stats);
 
       request_loop (params.client_fd, CAS_MAKE_PROTO_VER (params.driver_header), params.driver_header, wake_fd,
-		    stats, reclaim);
+		    params.token, stats, reclaim);
       UNIT_TEST_STEP ("drv.sess.loop_done");
 
 retire:

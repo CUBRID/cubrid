@@ -87,11 +87,6 @@ namespace cubconn
 {
   namespace adoption
   {
-    /* fn_status vocabulary of the "ST" probe (cas_common.h); the broker
-     * forwards the raw int to the driver */
-    static const std::int32_t FN_STATUS_PROBE_NONE = -2;
-    static const std::int32_t FN_STATUS_PROBE_BUSY = 1;
-
     struct channel
     {
       std::uint64_t id;
@@ -164,6 +159,7 @@ namespace cubconn
       cubthread::entry *thread = NULL;	/* the session's thread, from its begin to its cleanup; guarded by mutex */
       std::atomic<execution_state> state { execution_state::busy };
       std::atomic<bool> reset_requested { false };	/* a broker reset, until the session yields */
+      std::atomic<std::int32_t> fn_status { FN_STATUS_PROBE_BUSY };	/* ST probe status (lock-free store by owner) */
       /* set at the registration (registry_mutex): KEEP_CONNECTION AUTO; an ON session idles only for the HA idle
        * close and a broker reset, never for a seat */
       bool keep_auto = true;
@@ -236,7 +232,6 @@ namespace cubconn
       std::shared_ptr<session_binding> binding;
       std::uint32_t client_ip;
       std::uint16_t client_port;
-      std::int32_t fn_status;
       bool direct = false;	/* DIRECT_CONNECT session: no broker slot, no SESSION_END */
     };
 
@@ -566,6 +561,11 @@ namespace cubconn
     void
     registry_set_fn_status (std::uint32_t token, int fn_status)
     {
+      if (current_session != nullptr && current_session_token == token)
+	{
+	  current_session->fn_status.store (fn_status, std::memory_order_release);
+	  return;
+	}
       manager *m = adoption_Manager;
       if (m == NULL)
 	{
@@ -575,7 +575,7 @@ namespace cubconn
       auto it = m->registry.find (token);
       if (it != m->registry.end ())
 	{
-	  it->second.fn_status = fn_status;
+	  it->second.binding->fn_status.store (fn_status, std::memory_order_release);
 	}
     }
 
@@ -645,10 +645,16 @@ namespace cubconn
     void
     registry_request_begin (void)
     {
+      std::uint32_t token = 0;
       if (current_session != nullptr)
 	{
 	  std::lock_guard<std::mutex> guard (current_session->mutex);
 	  current_session->executing = true;
+	  token = current_session_token;
+	}
+      if (token != 0)
+	{
+	  registry_set_fn_status (token, FN_STATUS_PROBE_BUSY);
 	}
     }
 
@@ -2013,7 +2019,6 @@ namespace cubconn
 	    entry.binding = binding;
 	    entry.client_ip = body.client_ip;
 	    entry.client_port = body.client_port;
-	    entry.fn_status = FN_STATUS_PROBE_BUSY;
 	    m.registry.emplace (token, entry);
 	  }
       }
@@ -2244,7 +2249,6 @@ namespace cubconn
 	    entry.binding = binding;
 	    entry.client_ip = params.client_ip;
 	    entry.client_port = params.client_port;
-	    entry.fn_status = FN_STATUS_PROBE_BUSY;
 	    entry.direct = true;
 	    m.registry.emplace (token, entry);
 	  }
@@ -2302,7 +2306,7 @@ namespace cubconn
 	auto it = m.registry.find (body.token);
 	if (it != m.registry.end () && binding_is_named_by (it->second.binding, body))
 	  {
-	    reply.fn_status = it->second.fn_status;
+	    reply.fn_status = it->second.binding->fn_status.load (std::memory_order_acquire);
 	  }
       }
       (void) send_message (ch, msg_op::STATUS_REPLY, &reply, sizeof (reply));
@@ -3600,6 +3604,61 @@ channel_done:
       else
 	{
 	  current_session.reset ();
+	}
+    }
+
+    /* minimal registry setup/probe helpers for FnStatusProbe path tests (no sockets/DB boot required) */
+    bool
+    bridge_fn_status_init (std::uint32_t token)
+    {
+      if (adoption_Manager == NULL)
+	{
+	  adoption_Manager = new manager ();
+	}
+      auto binding = std::make_shared<session_binding> ();
+      {
+	std::lock_guard<std::mutex> guard (adoption_Manager->registry_mutex);
+	session_entry entry {};
+	entry.token = token;
+	entry.binding = binding;
+	adoption_Manager->registry[token] = std::move (entry);
+      }
+      current_session = binding;
+      current_session_token = token;
+      return true;
+    }
+
+    bool
+    bridge_fn_status_get (std::uint32_t token, int *out_status)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return false;
+	}
+      std::lock_guard<std::mutex> guard (m->registry_mutex);
+      auto it = m->registry.find (token);
+      if (it == m->registry.end ())
+	{
+	  return false;
+	}
+      *out_status = it->second.binding->fn_status.load (std::memory_order_acquire);
+      return true;
+    }
+
+    void
+    bridge_fn_status_erase (std::uint32_t token)
+    {
+      manager *m = adoption_Manager;
+      if (m != NULL)
+	{
+	  std::lock_guard<std::mutex> guard (m->registry_mutex);
+	  m->registry.erase (token);
+	}
+      if (current_session_token == token)
+	{
+	  current_session.reset ();
+	  current_session_token = 0;
 	}
     }
 #endif /* CUBRID_UNIT_TEST_ENABLED */

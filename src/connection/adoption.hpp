@@ -455,6 +455,13 @@ namespace cubconn
     /* session_id_required: the session's driver sends its session id with a cancel (PROTOCOL_V13) */
     void registry_set_tran_index (std::uint32_t token, int tran_index, unsigned int session_id,
 				  bool session_id_required);
+    /* fn_status values matching cas_common.h FN_STATUS_* for ST probes */
+    static constexpr int FN_STATUS_PROBE_NONE = -2;
+    static constexpr int FN_STATUS_PROBE_IDLE = -1;
+    static constexpr int FN_STATUS_PROBE_CONN = 0;
+    static constexpr int FN_STATUS_PROBE_BUSY = 1;
+    static constexpr int FN_STATUS_PROBE_DONE = 2;
+
     void registry_set_fn_status (std::uint32_t token, int fn_status);
     /* session thread signs off: notify SESSION_END and drop the entry */
     /* before the session releases its transaction: waits out cancels that

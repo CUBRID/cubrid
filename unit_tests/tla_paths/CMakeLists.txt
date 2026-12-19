@@ -686,6 +686,14 @@ target_include_directories(test_monitor_totals_paths PRIVATE ${TEST_INCLUDES} ${
 
 tla_path_items(test_monitor_totals_paths CBRD-27430-status MonitorTotals)
 
+# CBRD-27430-status, FnStatusProbe (cbrd_23633): fn_status lifecycle published for ST status probes.
+add_executable(test_fn_status_probe_paths test_fn_status_probe_paths.cpp)
+target_link_libraries(test_fn_status_probe_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_fn_status_probe_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_fn_status_probe_paths PRIVATE ${TEST_INCLUDES})
+
+tla_path_items(test_fn_status_probe_paths CBRD-27430-status FnStatusProbe)
+
 # CBRD-27430-qr-shared, QrShared (docs/tla/CBRD-27430-qr-shared in the tooling repository): process-global
 # qr_shared_head list (refcnt, stale generation ordering, shared fail_streak and disable state).
 add_executable(test_qr_shared_paths test_qr_shared_paths.cpp)
