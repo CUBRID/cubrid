@@ -5756,6 +5756,7 @@ sort_exphase_merge_elim_dup (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
       /* Distribute the internal memory to the input and output sections */
       in_sectsize = sort_find_inbuf_size (sort_param->tot_buffers, act_infiles);
       out_sectsize = sort_param->tot_buffers - in_sectsize * act_infiles;
+      assert (out_sectsize >= 1);
 
       /* Set the address of each input section */
       for (i = 0; i < act_infiles; i++)
@@ -5878,6 +5879,7 @@ sort_exphase_merge_elim_dup (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
 		      /* There are more than one active input files; redistribute buffers */
 		      in_sectsize = sort_find_inbuf_size (sort_param->tot_buffers, act_infiles);
 		      out_sectsize = sort_param->tot_buffers - in_sectsize * act_infiles;
+		      assert (out_sectsize >= 1);
 
 		      /* Set the address of each input section */
 		      for (i = 0; i < act_infiles; i++)
@@ -6755,6 +6757,7 @@ sort_exphase_merge (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
       /* Distribute the internal memory to the input and output sections */
       in_sectsize = sort_find_inbuf_size (sort_param->tot_buffers, act_infiles);
       out_sectsize = sort_param->tot_buffers - in_sectsize * act_infiles;
+      assert (out_sectsize >= 1);
 
       /* Set the address of each input section */
       for (i = 0; i < act_infiles; i++)
@@ -6879,6 +6882,7 @@ sort_exphase_merge (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
 		      /* There are more than one active input files; redistribute buffers */
 		      in_sectsize = sort_find_inbuf_size (sort_param->tot_buffers, act_infiles);
 		      out_sectsize = sort_param->tot_buffers - in_sectsize * act_infiles;
+		      assert (out_sectsize >= 1);
 
 		      /* Set the address of each input section */
 		      for (i = 0; i < act_infiles; i++)
@@ -7745,14 +7749,16 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
   /* alloc new memory */
   for (i = 0; i < parallel_num; i++)
     {
-      size_t floor_bytes = (size_t) 8 * (size_t) DB_PAGESIZE;
+      int min_worker_buffers = MAX (8, sort_param->half_files + 1);
+      assert (min_worker_buffers <= sort_param->tot_buffers);
+      size_t floor_bytes = (size_t) min_worker_buffers * (size_t) DB_PAGESIZE;
       size_t ceiling_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
       workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
       size_t grant_bytes = workmem_area_acquire (&px_sort_param[i].wm_area, false, floor_bytes, ceiling_bytes, acc);
       int w_buffers = (int) (grant_bytes / (size_t) DB_PAGESIZE);
-      if (w_buffers < 8)
+      if (w_buffers < min_worker_buffers)
 	{
-	  w_buffers = 8;
+	  w_buffers = min_worker_buffers;
 	}
       if (w_buffers > sort_param->tot_buffers)
 	{
@@ -8777,7 +8783,8 @@ sort_merge_worker_runs_for_put (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_pa
     }
 
   sort_merge_queue_ctx_init (&qctx, sort_param, px_sort_param, parallel_num);
-  qctx.target_runs = SORT_MAX_HALF_FILES;
+  assert (sort_param->tot_buffers >= 8);
+  qctx.target_runs = MIN (SORT_MAX_HALF_FILES, sort_param->tot_buffers - 1);
   enqueued = sort_merge_queue_enqueue_initial_runs (&qctx, px_sort_param, parallel_num);
 
   if (enqueued == 0)

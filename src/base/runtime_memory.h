@@ -54,12 +54,12 @@ typedef struct rtmem_query_account
 {
   int64_t untunable_bytes;	/* atomic */
   int64_t tunable_bytes;	/* atomic: sum of active workareas in this query */
+  uint64_t ref_and_bound;	/* atomic: low 32b = refcount, high 32b = bound_threads */
   uint32_t abort_req;		/* atomic: set by Stage 2 hard-limit enforcement */
-  uint32_t active;		/* atomic: 1 while registered */
-  int tran_index;
-  uint32_t refcount;		/* atomic: 1 owner + bound heaps + active workareas */
+  uint32_t active;		/* atomic: (stripe + 1) while registered */
   struct rtmem_query_account *prev;
   struct rtmem_query_account *next;
+  int tran_index;
 } rtmem_query_account_t;
 
 /* Compatibility alias so operator headers need not rename the account pointer type. */

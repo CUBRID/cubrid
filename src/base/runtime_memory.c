@@ -615,6 +615,12 @@ rtmem_side_table_set_range (void *base, size_t size, rtmem_extent_meta_t * meta)
  * Query Account Lifecycle & Two-Stage Hard-Limit Enforcement
  * ========================================================================== */
 
+#define RTMEM_ACC_REF_ONE         ((uint64_t) 1ULL)
+#define RTMEM_ACC_BOUND_ONE       ((uint64_t) 1ULL << 32)
+#define RTMEM_ACC_REF_MASK        ((uint64_t) 0xFFFFFFFFULL)
+
+static_assert (sizeof (rtmem_query_account_t) <= 64, "rtmem_query_account_t must fit in one cache line");
+
 static void
 rtmem_account_init (rtmem_query_account_t * acc, int tran_index, size_t stripe)
 {
@@ -622,7 +628,7 @@ rtmem_account_init (rtmem_query_account_t * acc, int tran_index, size_t stripe)
   acc->tran_index = tran_index;
   /* Encode active registration as (stripe + 1) so 0 means unregistered and destroy unlocks the exact bucket. */
   acc->active = (uint32_t) (stripe + 1U);
-  acc->refcount = 1U;
+  acc->ref_and_bound = RTMEM_ACC_REF_ONE;
 
   rtmem_accounts_line *bucket = &g_rtmem_accounts[stripe];
   pthread_mutex_lock (&bucket->lock);
@@ -636,13 +642,46 @@ rtmem_account_init (rtmem_query_account_t * acc, int tran_index, size_t stripe)
   pthread_mutex_unlock (&bucket->lock);
 }
 
+static inline void
+rtmem_account_bind_ref (rtmem_query_account_t * acc)
+{
+  if (acc != NULL)
+    {
+      uint64_t prev =
+	__atomic_fetch_add (&acc->ref_and_bound, RTMEM_ACC_BOUND_ONE | RTMEM_ACC_REF_ONE, __ATOMIC_RELEASE);
+      assert ((prev & RTMEM_ACC_REF_MASK) > 0ULL);
+      assert ((prev >> 32) < 0xFFFFFFFFULL);
+      (void) prev;
+    }
+}
+
+static inline void
+rtmem_account_unbind_unref (rtmem_query_account_t * acc)
+{
+  if (acc != NULL)
+    {
+      uint64_t prev =
+	__atomic_fetch_sub (&acc->ref_and_bound, RTMEM_ACC_BOUND_ONE | RTMEM_ACC_REF_ONE, __ATOMIC_ACQ_REL);
+      assert ((prev & RTMEM_ACC_REF_MASK) > 0ULL);
+      assert ((prev >> 32) > 0ULL);
+      if ((prev & RTMEM_ACC_REF_MASK) == 1ULL)
+	{
+	  assert ((prev >> 32) == 1ULL);
+	  assert (__atomic_load_n (&acc->active, __ATOMIC_ACQUIRE) == 0U);
+	  assert (acc->prev == NULL && acc->next == NULL);
+	  /* Parked spare_acc stays registered in g_rtmem_accounts; already-unlinked accounts are freed here. */
+	  free (acc);
+	}
+    }
+}
+
 void
 rtmem_account_ref (rtmem_query_account_t * acc)
 {
   if (acc != NULL)
     {
-      uint32_t prev = __atomic_fetch_add (&acc->refcount, 1U, __ATOMIC_RELAXED);
-      assert (prev > 0U);
+      uint64_t prev = __atomic_fetch_add (&acc->ref_and_bound, RTMEM_ACC_REF_ONE, __ATOMIC_RELAXED);
+      assert ((prev & RTMEM_ACC_REF_MASK) > 0ULL);
       (void) prev;
     }
 }
@@ -652,10 +691,11 @@ rtmem_account_unref (rtmem_query_account_t * acc)
 {
   if (acc != NULL)
     {
-      uint32_t prev = __atomic_fetch_sub (&acc->refcount, 1U, __ATOMIC_ACQ_REL);
-      assert (prev > 0U);
-      if (prev == 1U)
+      uint64_t prev = __atomic_fetch_sub (&acc->ref_and_bound, RTMEM_ACC_REF_ONE, __ATOMIC_ACQ_REL);
+      assert ((prev & RTMEM_ACC_REF_MASK) > 0ULL);
+      if ((prev & RTMEM_ACC_REF_MASK) == 1ULL)
 	{
+	  assert ((prev >> 32) == 0ULL);
 	  assert (__atomic_load_n (&acc->active, __ATOMIC_ACQUIRE) == 0U);
 	  assert (acc->prev == NULL && acc->next == NULL);
 	  /* Parked spare_acc stays registered in g_rtmem_accounts; already-unlinked accounts are freed here. */
@@ -694,7 +734,7 @@ rtmem_account_unlink_and_free_parked (rtmem_query_account_t * acc)
     {
       return;
     }
-  assert (__atomic_load_n (&acc->refcount, __ATOMIC_ACQUIRE) == 0U);
+  assert (__atomic_load_n (&acc->ref_and_bound, __ATOMIC_ACQUIRE) == 0ULL);
   uint32_t prev_active = __atomic_exchange_n (&acc->active, 0U, __ATOMIC_ACQ_REL);
   assert (prev_active >= 1U && prev_active <= RTMEM_STAT_STRIPES);
   rtmem_accounts_line *bucket = &g_rtmem_accounts[prev_active - 1U];
@@ -745,14 +785,14 @@ rtmem_account_release_or_park (rtmem_query_account_t * acc, rtmem_heap_t * cur_h
 			&& __atomic_load_n (&acc->untunable_bytes, __ATOMIC_ACQUIRE) == 0
 			&& __atomic_load_n (&acc->tunable_bytes, __ATOMIC_ACQUIRE) == 0, 1))
     {
-      uint32_t expected_ref = 1U;
-      if (__builtin_expect (__atomic_compare_exchange_n (&acc->refcount, &expected_ref, 0U, 0,
+      uint64_t expected_rb = RTMEM_ACC_REF_ONE;
+      if (__builtin_expect (__atomic_compare_exchange_n (&acc->ref_and_bound, &expected_rb, 0ULL, 0,
 							 __ATOMIC_SEQ_CST, __ATOMIC_RELAXED), 1))
 	{
 	  if (__builtin_expect (__atomic_load_n (&g_rtmem_pressure.v, __ATOMIC_SEQ_CST) != 0, 0))
 	    {
 	      /* Stage 2 may be racing to inspect this account; restore refcount=1 and unlink under lock. */
-	      __atomic_store_n (&acc->refcount, 1U, __ATOMIC_RELEASE);
+	      __atomic_store_n (&acc->ref_and_bound, RTMEM_ACC_REF_ONE, __ATOMIC_RELEASE);
 	      rtmem_account_destroy (acc);
 	      return;
 	    }
@@ -989,9 +1029,11 @@ rtmem_check_pressure_hook (void)
     {
       for (rtmem_query_account_t * acc = g_rtmem_accounts[s].head; acc != NULL; acc = acc->next)
 	{
-	  if (__atomic_load_n (&acc->refcount, __ATOMIC_SEQ_CST) == 0U)
+	  uint64_t rb = __atomic_load_n (&acc->ref_and_bound, __ATOMIC_SEQ_CST);
+	  if ((rb & RTMEM_ACC_REF_MASK) == 0ULL || (rb >> 32) == 0ULL)
 	    {
-	      /* Parked in a thread's spare_acc (0 bytes, inactive). */
+	      /* Parked in a thread's spare_acc, or not bound to any running thread (e.g. idle open cursor):
+	       * no thread is executing this query to observe abort_req. */
 	      continue;
 	    }
 	  if (__atomic_load_n (&acc->abort_req, __ATOMIC_RELAXED) != 0)
@@ -2011,12 +2053,12 @@ rtmem_account_alloc_and_init (rtmem_heap_t * cur_heap, int tran_index)
       rtmem_query_account_t *acc = cur_heap->spare_acc;
       cur_heap->spare_acc = NULL;
       assert (acc->active >= 1U && acc->active <= RTMEM_STAT_STRIPES);
-      assert (__atomic_load_n (&acc->refcount, __ATOMIC_RELAXED) == 0U);
+      assert (__atomic_load_n (&acc->ref_and_bound, __ATOMIC_RELAXED) == 0ULL);
       assert (__atomic_load_n (&acc->untunable_bytes, __ATOMIC_RELAXED) == 0
 	      && __atomic_load_n (&acc->tunable_bytes, __ATOMIC_RELAXED) == 0);
       assert (__atomic_load_n (&acc->abort_req, __ATOMIC_RELAXED) == 0U);
       acc->tran_index = tran_index;
-      __atomic_store_n (&acc->refcount, 1U, __ATOMIC_RELEASE);
+      __atomic_store_n (&acc->ref_and_bound, RTMEM_ACC_REF_ONE, __ATOMIC_RELEASE);
       return acc;
     }
   rtmem_query_account_t *acc = (rtmem_query_account_t *) malloc (sizeof (rtmem_query_account_t));
@@ -2282,9 +2324,9 @@ rtmem_heap_bind_account (UINTPTR heap_id, rtmem_query_account_t * account)
       rtmem_account_add_untunable (old, -((int64_t) heap->untunable_bytes));
       rtmem_account_add_untunable (account, (int64_t) heap->untunable_bytes);
     }
-  rtmem_account_ref (account);
+  rtmem_account_bind_ref (account);
   heap->account = account;
-  rtmem_account_unref (old);
+  rtmem_account_unbind_unref (old);
 }
 
 rtmem_query_account_t *
