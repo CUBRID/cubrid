@@ -5127,6 +5127,17 @@ pt_type_null_signature_binds (PARSER_CONTEXT * parser, PT_NODE * node)
 static void
 pt_type_signature_binds_by_value (PARSER_CONTEXT * parser, PT_NODE * node)
 {
+  PT_NODE *number = node->info.expr.arg1;
+
+  if (node->info.expr.op == PT_FORMAT && number != NULL && number->node_type == PT_HOST_VAR
+      && number->info.host_var.var_type == PT_HOST_IN && parser->host_variables != NULL
+      && number->info.host_var.index < parser->host_var_count
+      && DB_VALUE_DOMAIN_TYPE (&parser->host_variables[number->info.host_var.index]) == DB_TYPE_NULL)
+    {
+      /* a NULL formats to NULL in any type, so it keeps the type of the PREPARE. Typed NULL, the result would be a
+       * string of another domain than the PREPARE gave */
+      return;
+    }
   (void) pt_type_host_var_by_value (parser, node->info.expr.arg1);
   if (node->info.expr.op == PT_FIELD)
     {
