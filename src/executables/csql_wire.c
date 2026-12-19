@@ -689,7 +689,18 @@ static int
 wire_connect_local (const char *db, const char *user, const char *passwd, int client_type)
 {
   char path[512];
+  struct sockaddr_un addr;
+  size_t path_len;
+
   wire_adoption_socket_path (db, path, sizeof (path));
+  path_len = strlen (path);
+  if (path_len >= sizeof (addr.sun_path))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_UNIX_SOCKET_PATH_TOO_LONG, 3, path, (int) path_len,
+	      (int) (sizeof (addr.sun_path) - 1));
+      wire_set_error (ER_CSS_UNIX_SOCKET_PATH_TOO_LONG, er_msg ());
+      return ER_CSS_UNIX_SOCKET_PATH_TOO_LONG;
+    }
 
   int fd = socket (AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0)
@@ -697,7 +708,6 @@ wire_connect_local (const char *db, const char *user, const char *passwd, int cl
       wire_set_error (ER_FAILED, "cannot create socket");
       return ER_FAILED;
     }
-  struct sockaddr_un addr;
   memset (&addr, 0, sizeof (addr));
   addr.sun_family = AF_UNIX;
   wire_copy (addr.sun_path, sizeof (addr.sun_path), path);
