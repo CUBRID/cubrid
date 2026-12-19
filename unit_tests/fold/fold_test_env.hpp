@@ -481,6 +481,7 @@ namespace fold_test
 	const pid_t pid = fork ();
 	if (pid == 0)
 	  {
+	    (void) setsid ();
 	    if (!enter (cwd, extra)
 		|| freopen (in.c_str (), "r", stdin) == nullptr
 		|| freopen (out.c_str (), "w", stdout) == nullptr
@@ -524,6 +525,7 @@ namespace fold_test
 	const pid_t pid = fork ();
 	if (pid == 0)
 	  {
+	    (void) setsid ();
 	    close (fds[1]);
 	    if (!enter (dir / "tmp" / "cwd") || dup2 (fds[0], STDIN_FILENO) < 0
 		|| freopen (out.c_str (), "w", stdout) == nullptr
