@@ -779,7 +779,19 @@ namespace cubconn
     {
       if (!au_is_dba_group_member (Au_user))
 	{
-	  fprintf (out, "Histogram is allowed only for DBA\n");
+	  /* as the csql process answered: only turning it on is refused, and it is off for every other command */
+	  if (command != histogram_command::control)
+	    {
+	      fprintf (out, ".hist IS currently OFF\n");
+	    }
+	  else if (!strcasecmp (argument, "on"))
+	    {
+	      fprintf (out, "Histogram is allowed only for DBA\n");
+	    }
+	  else if (strcasecmp (argument, "off") != 0)
+	    {
+	      fprintf (out, ".hist IS OFF\n");
+	    }
 	  return NO_ERROR;
 	}
       histogram_active = false;
