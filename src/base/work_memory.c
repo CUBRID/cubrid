@@ -62,9 +62,10 @@ struct alignas (64) wm_grant_line
 {
   int64_t active_workareas;
   int64_t granted_bytes;
+  int64_t heap_backed_used_bytes;
 };
 
-static wm_grant_line g_wm_grant = { 0, 0 };
+static wm_grant_line g_wm_grant = { 0, 0, 0 };
 
 /* Pull-checked global per-operator bound and its last-computed snapshot (own 64B line) */
 struct alignas (64) wm_bound_line
@@ -110,9 +111,19 @@ workmem_detect_available_ram (void)
   return (size_t) avail;
 }
 
+static inline int64_t
+workmem_get_non_workarea_untunable_bytes (void)
+{
+  int64_t u = rtmem_get_untunable_bytes ();
+  int64_t hb = __atomic_load_n (&g_wm_grant.heap_backed_used_bytes, __ATOMIC_RELAXED);
+  int64_t pure_u = u - ((hb > 0) ? hb : 0);
+  return (pure_u > 0) ? pure_u : 0;
+}
+
 static void
 workmem_maybe_recompute_bound (int64_t active, int64_t untunable, bool force)
 {
+  size_t target = __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
   if (!force)
     {
       int64_t prev_a = __atomic_load_n (&g_wm_bound.last_active, __ATOMIC_RELAXED);
@@ -120,13 +131,21 @@ workmem_maybe_recompute_bound (int64_t active, int64_t untunable, bool force)
       int64_t da = (active >= prev_a) ? (active - prev_a) : (prev_a - active);
       int64_t du = (untunable >= prev_u) ? (untunable - prev_u) : (prev_u - untunable);
       bool boundary = (active <= 1 && active != prev_a) || (prev_a <= 1 && active != prev_a);
-      if (!boundary && da * 4 < prev_a && du < WORKMEM_BOUND_UNTUN_DRIFT && !rtmem_is_under_pressure ())
+      int64_t drift = (int64_t) (target / 16U);
+      if (drift > WORKMEM_BOUND_UNTUN_DRIFT)
+	{
+	  drift = WORKMEM_BOUND_UNTUN_DRIFT;
+	}
+      else if (drift < 65536)
+	{
+	  drift = 65536;
+	}
+      if (!boundary && da * 4 < prev_a && du < drift && !rtmem_is_under_pressure ())
 	{
 	  return;
 	}
     }
 
-  size_t target = __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
   size_t auto_target = (untunable >= 0 && target > (size_t) untunable) ? (target - (size_t) untunable) : 0;
   int64_t nactive = (active > 0) ? active : 1;
   size_t bound = (auto_target > 0) ? (auto_target / (size_t) nactive) : 0;
@@ -136,10 +155,26 @@ workmem_maybe_recompute_bound (int64_t active, int64_t untunable, bool force)
 }
 
 static void
+workmem_on_untunable_drift (void)
+{
+  if (__builtin_expect (!__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE)
+			|| workmem_get_policy () == WORKMEM_POLICY_MANUAL, 0))
+    {
+      return;
+    }
+  int64_t active = __atomic_load_n (&g_wm_grant.active_workareas, __ATOMIC_RELAXED);
+  if (__builtin_expect (active <= 0, 1))
+    {
+      return;
+    }
+  workmem_maybe_recompute_bound (active, workmem_get_non_workarea_untunable_bytes (), false);
+}
+
+static void
 workmem_on_pressure (void)
 {
   int64_t active = __atomic_load_n (&g_wm_grant.active_workareas, __ATOMIC_RELAXED);
-  int64_t untunable = rtmem_get_untunable_bytes ();
+  int64_t untunable = workmem_get_non_workarea_untunable_bytes ();
   workmem_maybe_recompute_bound (active, untunable, true);
 }
 
@@ -181,6 +216,7 @@ workmem_refresh_config (void)
     }
   rtmem_set_retain_cap (target / (4U * (size_t) max_threads));
   rtmem_set_limit_bytes (limit, workmem_on_pressure);
+  rtmem_set_untunable_cb (workmem_on_untunable_drift);
 
   __atomic_store_n (&g_wm_cfg.target_bytes, target, __ATOMIC_RELEASE);
   __atomic_store_n (&g_wm_cfg.policy,
@@ -201,6 +237,7 @@ workmem_finalize (void)
 {
   __atomic_store_n (&g_wm_cfg.initialized, false, __ATOMIC_RELEASE);
   rtmem_set_pressure_mode (false);
+  rtmem_set_untunable_cb (NULL);
   rtmem_set_limit_bytes (0, NULL);
 }
 
@@ -233,13 +270,13 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
 
   if (!__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE) || workmem_get_policy () == WORKMEM_POLICY_MANUAL)
     {
-      area->grant_bytes = op_max_bytes;
+      __atomic_store_n (&area->grant_bytes, op_max_bytes, __ATOMIC_RELEASE);
       return op_max_bytes;
     }
 
   int64_t n_new = __atomic_fetch_add (&g_wm_grant.active_workareas, 1, __ATOMIC_RELAXED) + 1;
   size_t target = __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
-  int64_t untunable = rtmem_get_untunable_bytes ();
+  int64_t untunable = workmem_get_non_workarea_untunable_bytes ();
   size_t auto_target = (untunable >= 0 && target > (size_t) untunable) ? (target - (size_t) untunable) : 0;
   size_t b = (auto_target > 0) ? (auto_target / (size_t) n_new) : floor_bytes;
   if (b < floor_bytes)
@@ -265,7 +302,7 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
 
   workmem_maybe_recompute_bound (n_new, untunable, false);
 
-  area->grant_bytes = grant;
+  __atomic_store_n (&area->grant_bytes, grant, __ATOMIC_RELEASE);
   area->counted_in_auto = true;
   return grant;
 }
@@ -277,30 +314,38 @@ workmem_area_check_grant (workmem_area_t * area)
     {
       return 0;
     }
+  size_t cur = __atomic_load_n (&area->grant_bytes, __ATOMIC_RELAXED);
   if (!area->counted_in_auto || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE)
       || workmem_get_policy () == WORKMEM_POLICY_MANUAL)
     {
-      return area->grant_bytes;
+      return cur;
     }
 
   size_t b = __atomic_load_n (&g_wm_bound.global_bound, __ATOMIC_RELAXED);
-  if (__builtin_expect (area->grant_bytes <= b, 1))
+  if (__builtin_expect (cur <= b, 1))
     {
-      return area->grant_bytes;
+      return cur;
     }
 
-  size_t new_grant = (b < area->floor_bytes) ? area->floor_bytes : b;
-  if (new_grant > area->op_max_bytes)
+  /* CAS grant_bytes so concurrent lanes sharing a workarea subtract release_delta from granted_bytes once. */
+  for (;;)
     {
-      new_grant = area->op_max_bytes;
+      size_t new_grant = (b < area->floor_bytes) ? area->floor_bytes : b;
+      if (new_grant > area->op_max_bytes)
+	{
+	  new_grant = area->op_max_bytes;
+	}
+      if (new_grant >= cur)
+	{
+	  return cur;
+	}
+      if (__atomic_compare_exchange_n (&area->grant_bytes, &cur, new_grant, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+	{
+	  size_t release_delta = cur - new_grant;
+	  __atomic_fetch_sub (&g_wm_grant.granted_bytes, (int64_t) release_delta, __ATOMIC_ACQ_REL);
+	  return new_grant;
+	}
     }
-  if (new_grant < area->grant_bytes)
-    {
-      size_t release_delta = area->grant_bytes - new_grant;
-      area->grant_bytes = new_grant;
-      __atomic_fetch_sub (&g_wm_grant.granted_bytes, (int64_t) release_delta, __ATOMIC_ACQ_REL);
-    }
-  return area->grant_bytes;
 }
 
 bool
@@ -311,24 +356,84 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
       return true;
     }
   area->used_bytes = new_used_bytes;
-  int64_t delta = (int64_t) new_used_bytes - (int64_t) area->reported_used_bytes;
+  size_t cur_grant = __atomic_load_n (&area->grant_bytes, __ATOMIC_RELAXED);
+  size_t old_reported = __atomic_load_n (&area->reported_used_bytes, __ATOMIC_RELAXED);
+  int64_t delta = (int64_t) new_used_bytes - (int64_t) old_reported;
   if (__builtin_expect (delta >= WORKMEM_SET_USED_BATCH || delta <= -WORKMEM_SET_USED_BATCH
-			|| (new_used_bytes == 0 && area->reported_used_bytes != 0)
-			|| new_used_bytes > area->grant_bytes, 0))
+			|| (new_used_bytes == 0 && old_reported != 0) || new_used_bytes > cur_grant, 0))
     {
-      area->reported_used_bytes = new_used_bytes;
+      __atomic_store_n (&area->reported_used_bytes, new_used_bytes, __ATOMIC_RELAXED);
       rtmem_account_add_tunable (area->account, delta);
-      if (!area->backed_by_heap)
+      if (area->backed_by_heap)
+	{
+	  int64_t prev_hb = __atomic_fetch_add (&g_wm_grant.heap_backed_used_bytes, delta, __ATOMIC_RELAXED);
+	  if (((uint64_t) prev_hb >> 17) != ((uint64_t) (prev_hb + delta) >> 17))
+	    {
+	      workmem_on_untunable_drift ();
+	    }
+	}
+      else
 	{
 	  rtmem_account_tunable_delta (delta);
-	  if (delta > 0)
+	  if (delta > 0
+	      || (delta < 0
+		  && (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)))
 	    {
 	      rtmem_check_pressure_hook ();
 	    }
 	}
-      (void) workmem_area_check_grant (area);
+      cur_grant = workmem_area_check_grant (area);
     }
-  return (new_used_bytes <= area->grant_bytes);
+  return (new_used_bytes <= cur_grant);
+}
+
+void
+workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
+{
+  if (area == NULL || !area->registered || delta_bytes == 0)
+    {
+      return;
+    }
+  size_t old_rep = __atomic_load_n (&area->reported_used_bytes, __ATOMIC_RELAXED);
+  int64_t actual_delta = 0;
+  for (;;)
+    {
+      int64_t next = (int64_t) old_rep + delta_bytes;
+      if (next < 0)
+	{
+	  next = 0;
+	}
+      size_t new_rep = (size_t) next;
+      actual_delta = (int64_t) new_rep - (int64_t) old_rep;
+      if (actual_delta == 0)
+	{
+	  return;
+	}
+      if (__atomic_compare_exchange_n (&area->reported_used_bytes, &old_rep, new_rep, 1,
+				       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+	{
+	  break;
+	}
+    }
+  rtmem_account_add_tunable (area->account, actual_delta);
+  if (area->backed_by_heap)
+    {
+      int64_t prev_hb = __atomic_fetch_add (&g_wm_grant.heap_backed_used_bytes, actual_delta, __ATOMIC_RELAXED);
+      if (((uint64_t) prev_hb >> 17) != ((uint64_t) (prev_hb + actual_delta) >> 17))
+	{
+	  workmem_on_untunable_drift ();
+	}
+    }
+  else
+    {
+      rtmem_account_tunable_delta (actual_delta);
+      if (actual_delta > 0
+	  || (actual_delta < 0
+	      && (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)))
+	{
+	  rtmem_check_pressure_hook ();
+	}
+    }
 }
 
 bool
@@ -353,32 +458,42 @@ workmem_area_release (workmem_area_t * area)
     {
       return;
     }
-  if (area->reported_used_bytes > 0)
+  size_t rep = __atomic_load_n (&area->reported_used_bytes, __ATOMIC_ACQUIRE);
+  if (rep > 0)
     {
-      int64_t sub = -((int64_t) area->reported_used_bytes);
+      int64_t sub = -((int64_t) rep);
       rtmem_account_add_tunable (area->account, sub);
-      if (!area->backed_by_heap)
+      if (area->backed_by_heap)
+	{
+	  __atomic_fetch_add (&g_wm_grant.heap_backed_used_bytes, sub, __ATOMIC_RELAXED);
+	}
+      else
 	{
 	  rtmem_account_tunable_delta (sub);
 	}
-      area->reported_used_bytes = 0;
+      __atomic_store_n (&area->reported_used_bytes, 0, __ATOMIC_RELEASE);
     }
   area->used_bytes = 0;
 
   if (area->counted_in_auto)
     {
+      size_t final_grant = __atomic_load_n (&area->grant_bytes, __ATOMIC_ACQUIRE);
       int64_t n_after = __atomic_fetch_sub (&g_wm_grant.active_workareas, 1, __ATOMIC_RELAXED) - 1;
-      __atomic_fetch_sub (&g_wm_grant.granted_bytes, (int64_t) area->grant_bytes, __ATOMIC_ACQ_REL);
-      workmem_maybe_recompute_bound ((n_after > 0) ? n_after : 0, rtmem_get_untunable_bytes (), false);
+      __atomic_fetch_sub (&g_wm_grant.granted_bytes, (int64_t) final_grant, __ATOMIC_ACQ_REL);
+      workmem_maybe_recompute_bound ((n_after > 0) ? n_after : 0, workmem_get_non_workarea_untunable_bytes (), false);
     }
 
   rtmem_query_account_t *old_account = area->account;
-  area->grant_bytes = 0;
+  __atomic_store_n (&area->grant_bytes, 0, __ATOMIC_RELEASE);
   area->account = NULL;
   area->counted_in_auto = false;
   area->backed_by_heap = false;
   area->registered = false;
   rtmem_account_unref (old_account);
+  if (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)
+    {
+      rtmem_check_pressure_hook ();
+    }
 }
 
 void *

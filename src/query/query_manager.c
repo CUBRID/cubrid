@@ -389,7 +389,15 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   query_p->is_holdable = false;
   query_p->includes_tde_class = false;
   query_p->xasl_unpack_info = NULL;
+#if defined (SERVER_MODE)
+  {
+    SESSION_ID sid = DB_EMPTY_SESSION;
+    (void) session_get_session_id (thread_p, &sid);
+    query_p->qctx = rtmem_qctx_create_with_session_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p), sid);
+  }
+#else
   query_p->qctx = rtmem_qctx_create_with_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+#endif
   if (query_p->qctx == NULL)
     {
       qmgr_free_query_entry (thread_p, tran_entry_p, query_p);
@@ -2033,6 +2041,12 @@ exit_on_error:
 
   if (exec_qctx != NULL)
     {
+      if (er_errid () == ER_INTERRUPTED && rtmem_account_was_aborted (rtmem_qctx_get_account (exec_qctx)))
+	{
+	  size_t used = rtmem_account_get_abort_bytes (rtmem_qctx_get_account (exec_qctx));
+	  er_clear ();
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, used);
+	}
       rtmem_qctx_mark_abnormal (exec_qctx);
     }
 
@@ -2361,6 +2375,12 @@ exit_on_error:
    */
   if (exec_qctx != NULL)
     {
+      if (er_errid () == ER_INTERRUPTED && rtmem_account_was_aborted (rtmem_qctx_get_account (exec_qctx)))
+	{
+	  size_t used = rtmem_account_get_abort_bytes (rtmem_qctx_get_account (exec_qctx));
+	  er_clear ();
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, used);
+	}
       rtmem_qctx_mark_abnormal (exec_qctx);
     }
 
@@ -3264,14 +3284,17 @@ qmgr_get_external_file_page (THREAD_ENTRY * thread_p, VPID * vpid_p, QMGR_TEMP_F
 }
 
 static QMGR_TEMP_FILE *
-qmgr_allocate_tempfile_with_buffer_qctx (rtmem_query_ctx_t * qctx, int num_buffer_pages, bool track_external)
+qmgr_allocate_tempfile_with_buffer_qctx (THREAD_ENTRY * thread_p, rtmem_query_ctx_t * qctx, int num_buffer_pages,
+					 bool track_external)
 {
+  size_t hdr_size;
   size_t size;
   QMGR_TEMP_FILE *tempfile_p;
+  rtmem_query_account_t *ext_account = NULL;
 
-  size = DB_ALIGN (sizeof (QMGR_TEMP_FILE), MAX_ALIGNMENT);
-  size += DB_ALIGN (sizeof (PAGE_PTR) * num_buffer_pages, MAX_ALIGNMENT);
-  size += DB_PAGESIZE * num_buffer_pages;
+  hdr_size = DB_ALIGN (sizeof (QMGR_TEMP_FILE), MAX_ALIGNMENT);
+  hdr_size += DB_ALIGN (sizeof (PAGE_PTR) * num_buffer_pages, MAX_ALIGNMENT);
+  size = hdr_size + DB_PAGESIZE * num_buffer_pages;
 
   if (qctx != NULL)
     {
@@ -3282,7 +3305,8 @@ qmgr_allocate_tempfile_with_buffer_qctx (rtmem_query_ctx_t * qctx, int num_buffe
       tempfile_p = (QMGR_TEMP_FILE *) malloc (size);
       if (tempfile_p != NULL && track_external)
 	{
-	  rtmem_account_external_untunable_delta ((int64_t) size);
+	  ext_account = session_get_or_create_rtmem_account (thread_p);
+	  rtmem_account_add_external_untunable (ext_account, (int64_t) size);
 	}
     }
   if (tempfile_p == NULL)
@@ -3290,8 +3314,10 @@ qmgr_allocate_tempfile_with_buffer_qctx (rtmem_query_ctx_t * qctx, int num_buffe
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
       return NULL;
     }
-  memset (tempfile_p, 0x00, size);
+  /* Zero only the header and PAGE_PTR array; callers initialize each membuf page header. */
+  memset (tempfile_p, 0x00, hdr_size);
   tempfile_p->qctx = qctx;
+  tempfile_p->ext_account = ext_account;
   tempfile_p->alloc_bytes = (qctx != NULL || track_external) ? size : 0;
 
   return tempfile_p;
@@ -3300,7 +3326,7 @@ qmgr_allocate_tempfile_with_buffer_qctx (rtmem_query_ctx_t * qctx, int num_buffe
 static QMGR_TEMP_FILE *
 qmgr_allocate_tempfile_with_buffer (int num_buffer_pages)
 {
-  return qmgr_allocate_tempfile_with_buffer_qctx (NULL, num_buffer_pages, false);
+  return qmgr_allocate_tempfile_with_buffer_qctx (NULL, NULL, num_buffer_pages, false);
 }
 
 static void
@@ -3320,7 +3346,12 @@ qmgr_release_tempfile_mem (QMGR_TEMP_FILE * tempfile_p)
     {
       if (tempfile_p->alloc_bytes > 0)
 	{
-	  rtmem_account_external_untunable_delta (-((int64_t) tempfile_p->alloc_bytes));
+	  rtmem_account_add_external_untunable (tempfile_p->ext_account, -((int64_t) tempfile_p->alloc_bytes));
+	}
+      if (tempfile_p->ext_account != NULL)
+	{
+	  rtmem_account_unref (tempfile_p->ext_account);
+	  tempfile_p->ext_account = NULL;
 	}
       free (tempfile_p);
     }
@@ -3404,7 +3435,7 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
     {
       /* not cached: created when needed and freed when released */
       num_buffer_pages = 0;
-      tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (qctx, num_buffer_pages, (qctx == NULL));
+      tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (thread_p, qctx, num_buffer_pages, (qctx == NULL));
       if (tfile_vfid_p == NULL)
 	{
 	  if (qctx != NULL)
@@ -3424,14 +3455,14 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
 
       if (qctx != NULL)
 	{
-	  tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (qctx, num_buffer_pages, false);
+	  tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (thread_p, qctx, num_buffer_pages, false);
 	}
       else
 	{
 	  tfile_vfid_p = qmgr_get_temp_file_from_list (&qmgr_Query_table.temp_file_list[membuf_type]);
 	  if (tfile_vfid_p == NULL)
 	    {
-	      tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (NULL, num_buffer_pages, true);
+	      tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (thread_p, NULL, num_buffer_pages, true);
 	    }
 	}
       if (tfile_vfid_p == NULL)
@@ -3574,7 +3605,7 @@ qmgr_create_result_file (THREAD_ENTRY * thread_p, QUERY_ID query_id)
       return NULL;
     }
 
-  tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (qctx, 0, (qctx == NULL));
+  tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (thread_p, qctx, 0, (qctx == NULL));
   if (tfile_vfid_p == NULL)
     {
       if (qctx != NULL)

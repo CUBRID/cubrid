@@ -310,6 +310,7 @@ namespace parallel_scan
       bool initialize_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node);
       template <FUNC_CODE F>
       bool accumulate_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node, DB_VALUE *db_value_p);
+      void clear_partial_entry (THREAD_ENTRY *thread_p, buildvalue_partial_entry &entry);
       void clear_partial_vec (THREAD_ENTRY *thread_p, std::vector<buildvalue_partial_entry> &partials);
       void clear_worker_partials (THREAD_ENTRY *thread_p);
       bool merge_partial_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p, buildvalue_partial_entry &partial);

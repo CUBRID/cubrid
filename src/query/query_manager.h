@@ -89,6 +89,7 @@ struct qmgr_temp_file
   bool preserved;		/* if temp file is preserved */
   bool tde_encrypted;		/* whether the file of temp_vfid has to be encrypted when flushing (TDE) */
   rtmem_query_ctx_t *qctx;	/* non-NULL when allocated from query_ctx */
+  rtmem_query_account_t *ext_account;	/* refcounted session account for holdable temp files */
   size_t alloc_bytes;		/* total bytes allocated for this temp file + membuf */
 };
 

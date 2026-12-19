@@ -45,6 +45,7 @@
 #include "px_scan_trace_handler.hpp"
 #include "px_worker_manager.hpp"
 #include "query_hash_join.h"
+#include "scope_exit.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1424,30 +1425,36 @@ namespace parallel_scan
       }
   }
 
-  void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::clear_partial_vec (THREAD_ENTRY *thread_p,
-      std::vector<buildvalue_partial_entry> &partials)
+  void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::clear_partial_entry (THREAD_ENTRY *thread_p,
+      buildvalue_partial_entry &entry)
   {
     HL_HEAPID saved_heap = (m_qctx == nullptr) ? db_change_private_heap (thread_p, 0) : 0;
-    for (buildvalue_partial_entry &entry : partials)
+    if (entry.has_list_id)
       {
-	if (entry.has_list_id)
-	  {
-	    qfile_destroy_list (thread_p, &entry.list_id);
-	    entry.has_list_id = false;
-	  }
-	if (!DB_IS_NULL (&entry.value))
-	  {
-	    pr_clear_value (&entry.value);
-	  }
-	if (!DB_IS_NULL (&entry.value2))
-	  {
-	    pr_clear_value (&entry.value2);
-	  }
-	entry.has_data = false;
+	qfile_destroy_list (thread_p, &entry.list_id);
+	entry.has_list_id = false;
       }
+    if (!DB_IS_NULL (&entry.value))
+      {
+	pr_clear_value (&entry.value);
+      }
+    if (!DB_IS_NULL (&entry.value2))
+      {
+	pr_clear_value (&entry.value2);
+      }
+    entry.has_data = false;
     if (m_qctx == nullptr)
       {
 	db_change_private_heap (thread_p, saved_heap);
+      }
+  }
+
+  void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::clear_partial_vec (THREAD_ENTRY *thread_p,
+      std::vector<buildvalue_partial_entry> &partials)
+  {
+    for (buildvalue_partial_entry &entry : partials)
+      {
+	clear_partial_entry (thread_p, entry);
       }
     partials.clear ();
   }
@@ -2507,6 +2514,15 @@ namespace parallel_scan
 	  {
 	    rtmem_qctx_attach (m_qctx);
 	  }
+	/* Detach on every exit (including caught bad_alloc) before write_finalize () returns
+	 * so signal_worker_done () happens-after owner_tid == 0 for every worker shard. */
+	auto qctx_detach_guard = make_scope_exit ([this] ()
+	{
+	  if (m_qctx != nullptr)
+	    {
+	      rtmem_qctx_detach (m_qctx);
+	    }
+	});
 
 	for (AGGREGATE_TYPE *orig_agg_p = m_orig_agg_list;
 	     orig_agg_p != NULL && cur_agg_p != NULL;
@@ -2663,7 +2679,19 @@ namespace parallel_scan
 
 	    if (stash_ok)
 	      {
-		my_partials.push_back (entry);
+		try
+		  {
+		    my_partials.push_back (entry);
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    clear_partial_entry (thread_p, entry);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			    (size_t) sizeof (buildvalue_partial_entry));
+		    m_err_messages_p->move_top_error_message_to_this ();
+		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		    stash_ok = false;
+		  }
 	      }
 	  }
 
@@ -2671,16 +2699,26 @@ namespace parallel_scan
 	  {
 	    clear_partial_vec (thread_p, my_partials);
 	  }
-	/* Detach before publishing and before signal_worker_done () so coordinator's
-	 * rtmem_qctx_adopt_detached_shards () sees owner_tid == 0 for every worker shard. */
-	if (m_qctx != nullptr)
-	  {
-	    rtmem_qctx_detach (m_qctx);
-	  }
 	if (stash_ok && !my_partials.empty ())
 	  {
-	    std::lock_guard<std::mutex> lock (m_partials_mutex);
-	    m_worker_partials.push_back (std::move (my_partials));
+	    bool pub_ok = true;
+	    try
+	      {
+		std::lock_guard<std::mutex> lock (m_partials_mutex);
+		m_worker_partials.push_back (std::move (my_partials));
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		pub_ok = false;
+	      }
+	    if (!pub_ok)
+	      {
+		clear_partial_vec (thread_p, my_partials);
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			(size_t) sizeof (std::vector<buildvalue_partial_entry>));
+		m_err_messages_p->move_top_error_message_to_this ();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	      }
 	  }
       }
 

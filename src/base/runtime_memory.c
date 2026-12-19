@@ -32,6 +32,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #if !defined (WINDOWS)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -185,7 +186,7 @@ struct rtmem_subheap
 
 struct alignas (64) rtmem_heap
 {
-  /* Hot cache line (offsets 0..63): touched on every rtmem_alloc/rtmem_free fast path (MEM-02/05). */
+  /* Hot cache line (offsets 0..63): touched on every rtmem_alloc/rtmem_free fast path. */
   void *first_ext_lo;		/* extents_head->base + sizeof(rtmem_chunk_hdr_t), or NULL */
   size_t first_ext_span;	/* extents_head->size - 2 * sizeof(rtmem_chunk_hdr_t), or 0 */
   size_t live_chunks;
@@ -193,7 +194,7 @@ struct alignas (64) rtmem_heap
   rtmem_query_account_t *account;
   uint64_t seen_reclaim_epoch;
   uint32_t stripe;		/* fixed counter stripe assigned at heap creation for this thread */
-  uint8_t warm_extent;		/* 1 when the sole 64 KiB extent is kept idle and counted in g_rtmem_freeable */
+  uint8_t warm_extent;		/* 1 when the sole 64 KiB extent is kept idle and counted in freeable */
   /* Segregated freelist immediately follows cache line 0 (dv is at offset 8 inside fl). */
   rtmem_freelist_t fl;
 #if !defined (NDEBUG)
@@ -319,7 +320,7 @@ struct alignas (64) rtmem_query_ctx
   uint32_t abnormal_exit;	/* atomic 0/1 (error/abort/kill) */
   uint32_t inline_shard_used;	/* atomic 0/1: first shard embeds inline_shard without extra alloc */
   uint8_t inline_shard_inited;	/* 1 once inline_shard freelist sentinels are initialized (skip memset on reuse) */
-  uint8_t inline_shard_warm;	/* 1 when a sole 512 KiB segment + extent stays attached (counted in g_rtmem_freeable) */
+  uint8_t inline_shard_warm;	/* 1 when a sole 512 KiB segment + extent stays attached (counted in freeable) */
   uint64_t gen;			/* globally unique generation (0 reserved) to prevent last_qctx cache ABA */
   rtmem_qctx_shard_t *shards_head;	/* atomic lock-free push-only list */
   rtmem_query_account_t *account;
@@ -346,15 +347,19 @@ typedef struct alignas (64) rtmem_padded_u64
 } rtmem_padded_u64_t;
 
 #define RTMEM_STAT_STRIPES 32U
-static rtmem_padded_i64_t g_rtmem_untunable[RTMEM_STAT_STRIPES] = { {0} };
+typedef struct alignas (64) rtmem_stat_stripe
+{
+  int64_t untunable;
+  int64_t freeable;
+} rtmem_stat_stripe_t;
+static rtmem_stat_stripe_t g_rtmem_stats[RTMEM_STAT_STRIPES] = { {0, 0} };
 static rtmem_padded_i64_t g_rtmem_tunable = { 0 };
-static rtmem_padded_i64_t g_rtmem_freeable[RTMEM_STAT_STRIPES] = { {0} };
 static rtmem_padded_u64_t g_rtmem_reclaim_epoch = { 0 };
 static rtmem_padded_u64_t g_rtmem_pressure = { 0 };
 static rtmem_padded_u64_t g_rtmem_retain_cap = { RTMEM_DEFAULT_RETAIN_CAP };
 static rtmem_padded_u64_t g_rtmem_limit_bytes = { 0 };
 
-/* Exported on its own 64B cache line for rtmem_heap_is_aborted_fast (GLOB-02). */
+/* Exported on its own 64B cache line for rtmem_heap_is_aborted_fast. */
 /* *INDENT-OFF* */
 alignas (64) uint64_t g_rtmem_pending_aborts = 0;
 /* *INDENT-ON* */
@@ -368,6 +373,11 @@ struct alignas (64) rtmem_accounts_line
 static rtmem_accounts_line g_rtmem_accounts[RTMEM_STAT_STRIPES];
 
 static rtmem_pressure_cb_t g_rtmem_pressure_cb = NULL;
+static rtmem_untunable_cb_t g_rtmem_untunable_cb = NULL;
+static rtmem_tran_eligible_cb_t g_rtmem_eligible_cb = NULL;
+static rtmem_kill_session_cb_t g_rtmem_kill_cb = NULL;
+/* Serializes Stage 2 scans so foreground allocators do not queue behind all 32 bucket mutexes. */
+static rtmem_padded_u64_t g_rtmem_scan_busy = { 0 };
 
 /* Safety-net reclaim counters (updated only on leak reclaim / abnormal exit) */
 static rtmem_padded_u64_t g_stat_qctx_safety_bytes = { 0 };
@@ -622,10 +632,12 @@ rtmem_side_table_set_range (void *base, size_t size, rtmem_extent_meta_t * meta)
 static_assert (sizeof (rtmem_query_account_t) <= 64, "rtmem_query_account_t must fit in one cache line");
 
 static void
-rtmem_account_init (rtmem_query_account_t * acc, int tran_index, size_t stripe)
+rtmem_account_init_ex (rtmem_query_account_t * acc, int tran_index, uint32_t session_id, uint32_t flags, size_t stripe)
 {
   memset (acc, 0, sizeof (rtmem_query_account_t));
   acc->tran_index = tran_index;
+  acc->session_id = session_id;
+  __atomic_store_n (&acc->flags, flags, __ATOMIC_RELAXED);
   /* Encode active registration as (stripe + 1) so 0 means unregistered and destroy unlocks the exact bucket. */
   acc->active = (uint32_t) (stripe + 1U);
   acc->ref_and_bound = RTMEM_ACC_REF_ONE;
@@ -640,6 +652,28 @@ rtmem_account_init (rtmem_query_account_t * acc, int tran_index, size_t stripe)
     }
   bucket->head = acc;
   pthread_mutex_unlock (&bucket->lock);
+}
+
+rtmem_query_account_t *
+rtmem_session_account_create (int tran_index, uint32_t session_id)
+{
+  rtmem_query_account_t *acc = (rtmem_query_account_t *) malloc (sizeof (rtmem_query_account_t));
+  if (acc == NULL)
+    {
+      return NULL;
+    }
+  rtmem_account_init_ex (acc, tran_index, session_id, RTMEM_ACC_FLAG_SESSION,
+			 (size_t) (session_id % RTMEM_STAT_STRIPES));
+  return acc;
+}
+
+void
+rtmem_session_account_set_tran (rtmem_query_account_t * acc, int tran_index)
+{
+  if (acc != NULL)
+    {
+      __atomic_store_n (&acc->tran_index, tran_index, __ATOMIC_RELEASE);
+    }
 }
 
 static inline void
@@ -764,6 +798,20 @@ rtmem_account_destroy (rtmem_query_account_t * acc)
   rtmem_account_unref (acc);
 }
 
+void
+rtmem_session_account_destroy (rtmem_query_account_t * acc)
+{
+  if (acc == NULL)
+    {
+      return;
+    }
+  if (__atomic_exchange_n (&acc->abort_req, 0U, __ATOMIC_ACQ_REL) != 0U)
+    {
+      __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+    }
+  rtmem_account_destroy (acc);
+}
+
 /*
  * Fast-path return of an account to cur_heap->spare_acc without unlinking from g_rtmem_accounts.
  * The parked account has refcount == 0 and 0 bytes so Stage 2 never picks it as a victim.
@@ -803,6 +851,9 @@ rtmem_account_release_or_park (rtmem_query_account_t * acc, rtmem_heap_t * cur_h
 		  __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
 		}
 	    }
+	  acc->session_id = 0U;
+	  acc->abort_since_sec = 0U;
+	  __atomic_store_n (&acc->flags, 0U, __ATOMIC_RELAXED);
 	  cur_heap->spare_acc = acc;
 	  return;
 	}
@@ -828,10 +879,117 @@ rtmem_account_add_tunable (rtmem_query_account_t * acc, int64_t delta)
     }
 }
 
+size_t
+rtmem_account_get_used_bytes (const rtmem_query_account_t * acc)
+{
+  if (acc == NULL)
+    {
+      return 0U;
+    }
+  int64_t u = __atomic_load_n (&acc->untunable_bytes, __ATOMIC_RELAXED);
+  int64_t t = __atomic_load_n (&acc->tunable_bytes, __ATOMIC_RELAXED);
+  size_t total = (u > 0) ? (size_t) u : 0U;
+  if (t > 0)
+    {
+      total += (size_t) t;
+    }
+  return total;
+}
+
+static void
+rtmem_account_set_abort_bytes (rtmem_query_account_t * acc, int64_t combined_bytes)
+{
+  uint64_t kib = (combined_bytes > 0) ? (uint64_t) ((combined_bytes + 1023) / 1024) : 1ULL;
+  if (kib > (uint64_t) RTMEM_ACC_ABORT_KIB_MAX)
+    {
+      kib = (uint64_t) RTMEM_ACC_ABORT_KIB_MAX;
+    }
+  uint32_t encoded = ((uint32_t) kib) << RTMEM_ACC_ABORT_KIB_SHIFT;
+  uint32_t cur = __atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE);
+  for (;;)
+    {
+      uint32_t next = (cur & RTMEM_ACC_FLAG_MASK) | encoded;
+      if (__atomic_compare_exchange_n (&acc->flags, &cur, next, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+	{
+	  break;
+	}
+    }
+}
+
 bool
 rtmem_account_is_aborted (const rtmem_query_account_t * acc)
 {
   return (acc != NULL) && (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) != 0);
+}
+
+bool
+rtmem_account_was_aborted (const rtmem_query_account_t * acc)
+{
+  if (acc == NULL)
+    {
+      return false;
+    }
+  return (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) != 0U)
+    || ((__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_ABORTED_SEEN) != 0U);
+}
+
+size_t
+rtmem_account_get_abort_bytes (const rtmem_query_account_t * acc)
+{
+  if (acc != NULL)
+    {
+      uint32_t kib = __atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) >> RTMEM_ACC_ABORT_KIB_SHIFT;
+      if (kib > 0U)
+	{
+	  return ((size_t) kib) * 1024U;
+	}
+      size_t used = rtmem_account_get_used_bytes (acc);
+      if (used > 0U)
+	{
+	  return used;
+	}
+    }
+  size_t limit = (size_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
+  return (limit > 0U) ? limit : (size_t) 1U;
+}
+
+static inline int64_t rtmem_sum_untunable (void);
+static inline void rtmem_sum_stats (int64_t * out_untunable, int64_t * out_freeable);
+static RTMEM_NOINLINE_COLD void rtmem_recheck_cancel_aborts_if_below_limit (void);
+
+static RTMEM_NOINLINE_COLD void
+rtmem_notify_untunable_drift (void)
+{
+  rtmem_untunable_cb_t cb = __atomic_load_n (&g_rtmem_untunable_cb, __ATOMIC_ACQUIRE);
+  if (cb != NULL)
+    {
+      cb ();
+    }
+}
+
+void
+rtmem_set_untunable_cb (rtmem_untunable_cb_t on_untunable_cb)
+{
+  __atomic_store_n (&g_rtmem_untunable_cb, on_untunable_cb, __ATOMIC_RELEASE);
+}
+
+void
+rtmem_set_session_callbacks (rtmem_tran_eligible_cb_t eligible_cb, rtmem_kill_session_cb_t kill_cb)
+{
+  __atomic_store_n (&g_rtmem_eligible_cb, eligible_cb, __ATOMIC_RELEASE);
+  __atomic_store_n (&g_rtmem_kill_cb, kill_cb, __ATOMIC_RELEASE);
+}
+
+static uint32_t
+rtmem_monotonic_sec (void)
+{
+  struct timespec ts;
+  if (clock_gettime (CLOCK_MONOTONIC, &ts) != 0)
+    {
+      return 1U;
+    }
+  uint32_t sec = (uint32_t) ts.tv_sec;
+  return (sec != 0U) ? sec : 1U;
 }
 
 bool
@@ -845,7 +1003,37 @@ rtmem_heap_is_aborted_slow (UINTPTR heap_id)
     {
       return false;
     }
-  return rtmem_account_is_aborted (((rtmem_heap_t *) heap_id)->account);
+  rtmem_query_account_t *acc = ((rtmem_heap_t *) heap_id)->account;
+  if (!rtmem_account_is_aborted (acc))
+    {
+      return false;
+    }
+  size_t limit = (size_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
+  if (limit == 0)
+    {
+      rtmem_recheck_cancel_aborts_if_below_limit ();
+      if (rtmem_account_is_aborted (acc))
+	{
+	  __atomic_fetch_or (&acc->flags, RTMEM_ACC_FLAG_ABORTED_SEEN, __ATOMIC_RELEASE);
+	  return true;
+	}
+      return false;
+    }
+  int64_t u = rtmem_sum_untunable ();
+  int64_t t = __atomic_load_n (&g_rtmem_tunable.v, __ATOMIC_RELAXED);
+  int64_t active = ((u > 0) ? u : 0) + ((t > 0) ? t : 0);
+  if (active <= (int64_t) limit)
+    {
+      rtmem_recheck_cancel_aborts_if_below_limit ();
+      if (rtmem_account_is_aborted (acc))
+	{
+	  __atomic_fetch_or (&acc->flags, RTMEM_ACC_FLAG_ABORTED_SEEN, __ATOMIC_RELEASE);
+	  return true;
+	}
+      return false;
+    }
+  __atomic_fetch_or (&acc->flags, RTMEM_ACC_FLAG_ABORTED_SEEN, __ATOMIC_RELEASE);
+  return true;
 }
 
 static inline size_t
@@ -859,28 +1047,52 @@ rtmem_heap_stripe (const rtmem_heap_t * heap)
   return 0U;
 }
 
-static int64_t
-rtmem_sum_stripes (const rtmem_padded_i64_t * stripes)
+static inline int64_t
+rtmem_sum_untunable (void)
 {
   int64_t sum = 0;
   for (size_t i = 0; i < RTMEM_STAT_STRIPES; i++)
     {
-      sum += __atomic_load_n (&stripes[i].v, __ATOMIC_RELAXED);
+      sum += __atomic_load_n (&g_rtmem_stats[i].untunable, __ATOMIC_RELAXED);
     }
   return sum;
 }
 
 static inline void
-rtmem_add_untunable (rtmem_query_account_t * account, int64_t delta, size_t stripe)
+rtmem_sum_stats (int64_t * out_untunable, int64_t * out_freeable)
+{
+  int64_t u = 0;
+  int64_t f = 0;
+  for (size_t i = 0; i < RTMEM_STAT_STRIPES; i++)
+    {
+      u += __atomic_load_n (&g_rtmem_stats[i].untunable, __ATOMIC_RELAXED);
+      f += __atomic_load_n (&g_rtmem_stats[i].freeable, __ATOMIC_RELAXED);
+    }
+  *out_untunable = u;
+  *out_freeable = f;
+}
+
+static inline void
+rtmem_add_untunable_ex (rtmem_query_account_t * account, int64_t delta, size_t stripe, bool notify)
 {
   if (delta != 0)
     {
-      __atomic_fetch_add (&g_rtmem_untunable[stripe].v, delta, __ATOMIC_RELAXED);
+      int64_t prev = __atomic_fetch_add (&g_rtmem_stats[stripe].untunable, delta, __ATOMIC_RELAXED);
       if (account != NULL)
 	{
 	  __atomic_fetch_add (&account->untunable_bytes, delta, __ATOMIC_RELAXED);
 	}
+      if (notify && (((uint64_t) prev >> 17) != ((uint64_t) (prev + delta) >> 17)))
+	{
+	  rtmem_notify_untunable_drift ();
+	}
     }
+}
+
+static inline void
+rtmem_add_untunable (rtmem_query_account_t * account, int64_t delta, size_t stripe)
+{
+  rtmem_add_untunable_ex (account, delta, stripe, true);
 }
 
 static inline void
@@ -888,7 +1100,7 @@ rtmem_add_freeable (int64_t delta, size_t stripe)
 {
   if (delta != 0)
     {
-      __atomic_fetch_add (&g_rtmem_freeable[stripe].v, delta, __ATOMIC_RELAXED);
+      __atomic_fetch_add (&g_rtmem_stats[stripe].freeable, delta, __ATOMIC_RELAXED);
     }
 }
 
@@ -902,19 +1114,38 @@ rtmem_account_tunable_delta (int64_t delta_bytes)
 }
 
 void
-rtmem_account_external_untunable_delta (int64_t delta_bytes)
+rtmem_account_add_external_untunable (rtmem_query_account_t * acc, int64_t delta_bytes)
 {
   if (delta_bytes != 0)
     {
       /* External allocations have no runtime heap and may run during teardown without a thread entry; use stripe 0. */
-      __atomic_fetch_add (&g_rtmem_untunable[0].v, delta_bytes, __ATOMIC_RELAXED);
+      int64_t prev = __atomic_fetch_add (&g_rtmem_stats[0].untunable, delta_bytes, __ATOMIC_RELAXED);
+      if (acc != NULL)
+	{
+	  __atomic_fetch_add (&acc->untunable_bytes, delta_bytes, __ATOMIC_RELAXED);
+	}
+      if (((uint64_t) prev >> 17) != ((uint64_t) (prev + delta_bytes) >> 17))
+	{
+	  rtmem_notify_untunable_drift ();
+	}
+      if (delta_bytes < 0
+	  && (rtmem_under_pressure_fast () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0))
+	{
+	  rtmem_check_pressure_fast ();
+	}
     }
+}
+
+void
+rtmem_account_external_untunable_delta (int64_t delta_bytes)
+{
+  rtmem_account_add_external_untunable (NULL, delta_bytes);
 }
 
 int64_t
 rtmem_get_untunable_bytes (void)
 {
-  int64_t v = rtmem_sum_stripes (g_rtmem_untunable);
+  int64_t v = rtmem_sum_untunable ();
   return (v > 0) ? v : 0;
 }
 
@@ -955,6 +1186,417 @@ rtmem_is_under_pressure (void)
   return rtmem_under_pressure_fast ();
 }
 
+#define RTMEM_KILL_GRACE_SECONDS  30U
+#define RTMEM_MIN_VICTIM_BYTES    ((int64_t) (4U * 1024U * 1024U))
+#define RTMEM_SCAN_MAX_SESSIONS   128U
+#define RTMEM_SCAN_MAX_ACTIONS    16U
+
+typedef struct rtmem_scan_session
+{
+  uint64_t key;
+  int64_t untunable;
+  int64_t tunable;
+  int tran_index;
+  uint32_t session_id;
+  uint32_t earliest_abort_since;
+  uint8_t key_kind;		/* 0 = session_id, 1 = tran_index, 2 = acc ptr */
+  uint8_t has_bound;
+  uint8_t already_killed;
+  uint8_t eligible;
+  uint8_t selected;
+} rtmem_scan_session_t;
+
+typedef struct rtmem_scan_action
+{
+  int tran_index;
+  uint32_t session_id;
+  int64_t untunable;
+  int64_t combined;
+  bool is_kill;
+} rtmem_scan_action_t;
+
+static void
+rtmem_cancel_all_aborts_locked (void)
+{
+  for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
+    {
+      for (rtmem_query_account_t * acc = g_rtmem_accounts[s].head; acc != NULL; acc = acc->next)
+	{
+	  uint32_t expected = 1U;
+	  if (__atomic_compare_exchange_n (&acc->abort_req, &expected, 0U, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+	    {
+	      __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+	    }
+	  acc->abort_since_sec = 0U;
+	}
+    }
+}
+
+static inline void
+rtmem_account_key (const rtmem_query_account_t * acc, int tran_index, uint8_t * out_kind, uint64_t * out_key)
+{
+  if (acc->session_id != 0U)
+    {
+      *out_kind = 0U;
+      *out_key = (uint64_t) acc->session_id;
+    }
+  else if (tran_index > 0)
+    {
+      *out_kind = 1U;
+      *out_key = (uint64_t) (uint32_t) tran_index;
+    }
+  else
+    {
+      *out_kind = 2U;
+      *out_key = (uint64_t) (uintptr_t) acc;
+    }
+}
+
+static bool
+rtmem_session_beats (const rtmem_scan_session_t * a, const rtmem_scan_session_t * b)
+{
+  if (a->untunable != b->untunable)
+    {
+      return a->untunable > b->untunable;
+    }
+  return (a->untunable + a->tunable) > (b->untunable + b->tunable);
+}
+
+static RTMEM_NOINLINE_COLD void
+rtmem_recheck_cancel_aborts_if_below_limit (void)
+{
+  for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
+    {
+      pthread_mutex_lock (&g_rtmem_accounts[s].lock);
+    }
+  size_t limit = (size_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
+  int64_t u;
+  int64_t f;
+  rtmem_sum_stats (&u, &f);
+  int64_t t = __atomic_load_n (&g_rtmem_tunable.v, __ATOMIC_RELAXED);
+  int64_t active = ((u > 0) ? u : 0) + ((t > 0) ? t : 0);
+  int64_t total = active + ((f > 0) ? f : 0);
+  if (limit == 0 || active <= (int64_t) limit)
+    {
+      rtmem_cancel_all_aborts_locked ();
+      if (limit == 0 || total <= (int64_t) limit)
+	{
+	  __atomic_store_n (&g_rtmem_pressure.v, 0ULL, __ATOMIC_SEQ_CST);
+	}
+    }
+  for (size_t s = RTMEM_STAT_STRIPES; s > 0; s--)
+    {
+      pthread_mutex_unlock (&g_rtmem_accounts[s - 1U].lock);
+    }
+}
+
+static RTMEM_NOINLINE_COLD void
+rtmem_stage2_enforce (void)
+{
+  if (__atomic_exchange_n (&g_rtmem_scan_busy.v, 1ULL, __ATOMIC_ACQ_REL) != 0ULL)
+    {
+      return;
+    }
+
+  rtmem_tran_eligible_cb_t eligible_cb = __atomic_load_n (&g_rtmem_eligible_cb, __ATOMIC_ACQUIRE);
+  rtmem_kill_session_cb_t kill_cb = __atomic_load_n (&g_rtmem_kill_cb, __ATOMIC_ACQUIRE);
+  rtmem_scan_session_t sess[RTMEM_SCAN_MAX_SESSIONS];
+  size_t num_sess = 0U;
+  rtmem_scan_action_t actions[RTMEM_SCAN_MAX_ACTIONS];
+  size_t num_actions = 0U;
+
+  /* Lock all buckets in ascending stripe order before publishing g_rtmem_pressure=1 so
+   * abort cancellation cannot clear pressure inside Stage 2's Dekker window. */
+  for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
+    {
+      pthread_mutex_lock (&g_rtmem_accounts[s].lock);
+    }
+  size_t limit = (size_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
+  int64_t u;
+  int64_t f;
+  rtmem_sum_stats (&u, &f);
+  int64_t t = __atomic_load_n (&g_rtmem_tunable.v, __ATOMIC_RELAXED);
+  int64_t active = ((u > 0) ? u : 0) + ((t > 0) ? t : 0);
+  int64_t total = active + ((f > 0) ? f : 0);
+  if (limit == 0 || active <= (int64_t) limit)
+    {
+      rtmem_cancel_all_aborts_locked ();
+      if (limit == 0 || total <= (int64_t) limit)
+	{
+	  __atomic_store_n (&g_rtmem_pressure.v, 0ULL, __ATOMIC_SEQ_CST);
+	}
+      for (size_t s = RTMEM_STAT_STRIPES; s > 0; s--)
+	{
+	  pthread_mutex_unlock (&g_rtmem_accounts[s - 1U].lock);
+	}
+      __atomic_store_n (&g_rtmem_scan_busy.v, 0ULL, __ATOMIC_RELEASE);
+      return;
+    }
+
+  /* SEQ_CST publish pairs with rtmem_account_release_or_park's SEQ_CST CAS(refcount 1->0). */
+  __atomic_store_n (&g_rtmem_pressure.v, 1ULL, __ATOMIC_SEQ_CST);
+
+  for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
+    {
+      for (rtmem_query_account_t * acc = g_rtmem_accounts[s].head; acc != NULL; acc = acc->next)
+	{
+	  uint64_t rb = __atomic_load_n (&acc->ref_and_bound, __ATOMIC_SEQ_CST);
+	  if ((rb & RTMEM_ACC_REF_MASK) == 0ULL)
+	    {
+	      /* Parked in a thread's spare_acc: empty and unowned. */
+	      continue;
+	    }
+	  int ti = __atomic_load_n (&acc->tran_index, __ATOMIC_ACQUIRE);
+	  int64_t au = __atomic_load_n (&acc->untunable_bytes, __ATOMIC_RELAXED);
+	  int64_t at = __atomic_load_n (&acc->tunable_bytes, __ATOMIC_RELAXED);
+	  if (au < 0)
+	    {
+	      au = 0;
+	    }
+	  if (at < 0)
+	    {
+	      at = 0;
+	    }
+	  uint8_t kkind = 0U;
+	  uint64_t key = 0ULL;
+	  rtmem_account_key (acc, ti, &kkind, &key);
+
+	  size_t idx = num_sess;
+	  for (size_t i = 0; i < num_sess; i++)
+	    {
+	      if (sess[i].key_kind == kkind && sess[i].key == key)
+		{
+		  idx = i;
+		  break;
+		}
+	    }
+	  if (idx == num_sess)
+	    {
+	      if (num_sess < RTMEM_SCAN_MAX_SESSIONS)
+		{
+		  idx = num_sess++;
+		}
+	      else
+		{
+		  size_t min_idx = 0U;
+		  for (size_t i = 1; i < num_sess; i++)
+		    {
+		      if (sess[i].untunable < sess[min_idx].untunable)
+			{
+			  min_idx = i;
+			}
+		    }
+		  if (au <= sess[min_idx].untunable)
+		    {
+		      continue;
+		    }
+		  idx = min_idx;
+		}
+	      memset (&sess[idx], 0, sizeof (sess[idx]));
+	      sess[idx].key = key;
+	      sess[idx].key_kind = kkind;
+	      sess[idx].tran_index = ti;
+	      sess[idx].session_id = acc->session_id;
+	    }
+	  else if (ti > 0 && sess[idx].tran_index <= 0)
+	    {
+	      sess[idx].tran_index = ti;
+	    }
+	  sess[idx].untunable += au;
+	  sess[idx].tunable += at;
+	  if ((rb >> 32) > 0ULL)
+	    {
+	      sess[idx].has_bound = 1U;
+	    }
+	  if ((__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_KILLED) != 0U)
+	    {
+	      sess[idx].already_killed = 1U;
+	    }
+	  if (acc->abort_since_sec != 0U
+	      && (sess[idx].earliest_abort_since == 0U || acc->abort_since_sec < sess[idx].earliest_abort_since))
+	    {
+	      sess[idx].earliest_abort_since = acc->abort_since_sec;
+	    }
+	}
+    }
+
+  int64_t excess = active - (int64_t) limit;
+  int64_t in_flight_reclaim = 0;
+  int64_t eligible_bound_sum = 0;
+  size_t order[RTMEM_SCAN_MAX_SESSIONS];
+  size_t num_candidates = 0U;
+
+  for (size_t i = 0; i < num_sess; i++)
+    {
+      if (sess[i].already_killed)
+	{
+	  in_flight_reclaim += sess[i].untunable + sess[i].tunable;
+	  continue;
+	}
+      bool elig = (eligible_cb != NULL) ? eligible_cb (sess[i].tran_index, sess[i].session_id)
+	: (sess[i].tran_index != 0);
+      sess[i].eligible = elig ? 1U : 0U;
+      if (!elig)
+	{
+	  continue;
+	}
+      if (sess[i].has_bound)
+	{
+	  eligible_bound_sum += sess[i].untunable + sess[i].tunable;
+	}
+      if (sess[i].untunable > 0 || (sess[i].has_bound && sess[i].tunable > 0))
+	{
+	  size_t pos = num_candidates++;
+	  while (pos > 0U && rtmem_session_beats (&sess[i], &sess[order[pos - 1U]]))
+	    {
+	      order[pos] = order[pos - 1U];
+	      pos--;
+	    }
+	  order[pos] = i;
+	}
+    }
+
+  int64_t remaining_excess = excess - in_flight_reclaim;
+  int64_t min_victim = (int64_t) ((limit / 4U < (size_t) RTMEM_MIN_VICTIM_BYTES)
+				  ? (limit / 4U) : (size_t) RTMEM_MIN_VICTIM_BYTES);
+
+  if (remaining_excess > 0)
+    {
+      int64_t covered = 0;
+      size_t large_picked = 0U;
+      for (size_t c = 0; c < num_candidates && covered < remaining_excess; c++)
+	{
+	  rtmem_scan_session_t *sv = &sess[order[c]];
+	  if (sv->untunable >= min_victim)
+	    {
+	      sv->selected = 1U;
+	      covered += sv->untunable + sv->tunable;
+	      large_picked++;
+	    }
+	}
+      if (large_picked == 0U && eligible_bound_sum >= remaining_excess)
+	{
+	  for (size_t c = 0; c < num_candidates && covered < remaining_excess; c++)
+	    {
+	      rtmem_scan_session_t *sv = &sess[order[c]];
+	      if (sv->has_bound && (sv->untunable + sv->tunable) > 0)
+		{
+		  sv->selected = 1U;
+		  covered += sv->untunable + sv->tunable;
+		}
+	    }
+	}
+    }
+
+  uint32_t now_sec = rtmem_monotonic_sec ();
+  uint8_t kill_now[RTMEM_SCAN_MAX_SESSIONS];
+  memset (kill_now, 0, sizeof (kill_now));
+  for (size_t i = 0; i < num_sess; i++)
+    {
+      if (!sess[i].selected)
+	{
+	  continue;
+	}
+      if (sess[i].earliest_abort_since == 0U)
+	{
+	  if (num_actions < RTMEM_SCAN_MAX_ACTIONS)
+	    {
+	      actions[num_actions++] =
+	      {
+	      sess[i].tran_index, sess[i].session_id, sess[i].untunable, sess[i].untunable + sess[i].tunable, false};
+	    }
+	}
+      else if (kill_cb != NULL && (now_sec - sess[i].earliest_abort_since) >= RTMEM_KILL_GRACE_SECONDS)
+	{
+	  kill_now[i] = 1U;
+	  if (num_actions < RTMEM_SCAN_MAX_ACTIONS)
+	    {
+	      actions[num_actions++] =
+	      {
+	      sess[i].tran_index, sess[i].session_id, sess[i].untunable, sess[i].untunable + sess[i].tunable, true};
+	    }
+	}
+    }
+
+  for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
+    {
+      for (rtmem_query_account_t * acc = g_rtmem_accounts[s].head; acc != NULL; acc = acc->next)
+	{
+	  uint64_t rb = __atomic_load_n (&acc->ref_and_bound, __ATOMIC_SEQ_CST);
+	  if ((rb & RTMEM_ACC_REF_MASK) == 0ULL)
+	    {
+	      continue;
+	    }
+	  int ti = __atomic_load_n (&acc->tran_index, __ATOMIC_ACQUIRE);
+	  uint8_t kkind = 0U;
+	  uint64_t key = 0ULL;
+	  rtmem_account_key (acc, ti, &kkind, &key);
+
+	  size_t idx = num_sess;
+	  for (size_t i = 0; i < num_sess; i++)
+	    {
+	      if (sess[i].key_kind == kkind && sess[i].key == key)
+		{
+		  idx = i;
+		  break;
+		}
+	    }
+	  if (idx == num_sess || (!sess[idx].selected && !sess[idx].already_killed))
+	    {
+	      uint32_t expected = 1U;
+	      if (__atomic_compare_exchange_n (&acc->abort_req, &expected, 0U, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+		{
+		  __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+		}
+	      acc->abort_since_sec = 0U;
+	      continue;
+	    }
+	  if (sess[idx].selected)
+	    {
+	      if (sess[idx].earliest_abort_since == 0U && acc->abort_since_sec == 0U)
+		{
+		  acc->abort_since_sec = now_sec;
+		}
+	      if (kill_now[idx])
+		{
+		  __atomic_fetch_or (&acc->flags, RTMEM_ACC_FLAG_KILLED, __ATOMIC_RELEASE);
+		}
+	      if ((rb >> 32) > 0ULL && (__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_SESSION) == 0U)
+		{
+		  rtmem_account_set_abort_bytes (acc, sess[idx].untunable + sess[idx].tunable);
+		  if (__atomic_exchange_n (&acc->abort_req, 1U, __ATOMIC_ACQ_REL) == 0U)
+		    {
+		      __atomic_fetch_add (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+		    }
+		}
+	    }
+	}
+    }
+
+  for (size_t s = RTMEM_STAT_STRIPES; s > 0; s--)
+    {
+      pthread_mutex_unlock (&g_rtmem_accounts[s - 1U].lock);
+    }
+  __atomic_store_n (&g_rtmem_scan_busy.v, 0ULL, __ATOMIC_RELEASE);
+
+  for (size_t i = 0; i < num_actions; i++)
+    {
+      if (er_is_initialized ())
+	{
+	  _er_log_debug (ARG_FILE_LINE,
+			 "runtime memory hard limit exceeded (total=%lld, limit=%zu): %s "
+			 "(tran_index=%d, session_id=%u, untunable=%lld, combined=%lld)\n",
+			 (long long) total, limit, actions[i].is_kill ? "killing session" : "aborting query",
+			 actions[i].tran_index, actions[i].session_id,
+			 (long long) actions[i].untunable, (long long) actions[i].combined);
+	}
+      if (actions[i].is_kill && kill_cb != NULL)
+	{
+	  kill_cb (actions[i].tran_index, actions[i].session_id, actions[i].untunable, total, limit);
+	}
+    }
+}
+
 void
 rtmem_check_pressure_hook (void)
 {
@@ -964,36 +1606,25 @@ rtmem_check_pressure_hook (void)
       return;
     }
 
-  int64_t u = rtmem_sum_stripes (g_rtmem_untunable);
+  int64_t u;
+  int64_t f;
+  rtmem_sum_stats (&u, &f);
   int64_t t = __atomic_load_n (&g_rtmem_tunable.v, __ATOMIC_RELAXED);
-  int64_t f = rtmem_sum_stripes (g_rtmem_freeable);
-  int64_t total = ((u > 0) ? u : 0) + ((t > 0) ? t : 0) + ((f > 0) ? f : 0);
+  int64_t active = ((u > 0) ? u : 0) + ((t > 0) ? t : 0);
+  int64_t freeable = (f > 0) ? f : 0;
+  int64_t total = active + freeable;
 
   if (__builtin_expect (total <= (int64_t) limit, 1))
     {
-      if (__builtin_expect (rtmem_under_pressure_fast (), 0))
+      if (__builtin_expect (rtmem_under_pressure_fast ()
+			    || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_ACQUIRE) > 0, 0))
 	{
-	  rtmem_set_pressure_mode (false);
-	  for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
-	    {
-	      pthread_mutex_lock (&g_rtmem_accounts[s].lock);
-	      for (rtmem_query_account_t * acc = g_rtmem_accounts[s].head; acc != NULL; acc = acc->next)
-		{
-		  uint32_t expected = 1U;
-		  if (__atomic_compare_exchange_n (&acc->abort_req, &expected, 0U, 0, __ATOMIC_ACQ_REL,
-						   __ATOMIC_RELAXED))
-		    {
-		      __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
-		    }
-		}
-	      pthread_mutex_unlock (&g_rtmem_accounts[s].lock);
-	    }
+	  rtmem_recheck_cancel_aborts_if_below_limit ();
 	}
       return;
     }
 
   /* Stage 1: trigger global freeable drain before considering any abort. */
-  int64_t freeable = (f > 0) ? f : 0;
   if (freeable > 0 && !rtmem_under_pressure_fast ())
     {
       rtmem_set_pressure_mode (true);
@@ -1007,75 +1638,22 @@ rtmem_check_pressure_hook (void)
 
   /* A reusable pool held by idle threads cannot be drained until they wake; never abort a query
    * whose active consumption (total - freeable) is still at or below the hard limit. */
-  if (total - freeable <= (int64_t) limit)
+  if (active <= (int64_t) limit)
     {
+      if (__builtin_expect (__atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_ACQUIRE) > 0, 0))
+	{
+	  rtmem_recheck_cancel_aborts_if_below_limit ();
+	}
       return;
     }
 
-  /* Stage 2: active usage exceeds limit -> abort largest combined untunable query. */
-  /* SEQ_CST publish pairs with rtmem_account_release_or_park's SEQ_CST CAS(refcount 1->0) (COH-10). */
-  __atomic_store_n (&g_rtmem_pressure.v, 1ULL, __ATOMIC_SEQ_CST);
-  /* Lock all buckets in ascending stripe order for an atomic victim scan without deadlock. */
-  for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
-    {
-      pthread_mutex_lock (&g_rtmem_accounts[s].lock);
-    }
-  rtmem_query_account_t *victim = NULL;
-  int64_t max_untunable = 0;
-  rtmem_query_account_t *fallback_victim = NULL;
-  int64_t max_combined = 0;
-  bool already_aborting = false;
-  for (size_t s = 0; s < RTMEM_STAT_STRIPES && !already_aborting; s++)
-    {
-      for (rtmem_query_account_t * acc = g_rtmem_accounts[s].head; acc != NULL; acc = acc->next)
-	{
-	  uint64_t rb = __atomic_load_n (&acc->ref_and_bound, __ATOMIC_SEQ_CST);
-	  if ((rb & RTMEM_ACC_REF_MASK) == 0ULL || (rb >> 32) == 0ULL)
-	    {
-	      /* Parked in a thread's spare_acc, or not bound to any running thread (e.g. idle open cursor):
-	       * no thread is executing this query to observe abort_req. */
-	      continue;
-	    }
-	  if (__atomic_load_n (&acc->abort_req, __ATOMIC_RELAXED) != 0)
-	    {
-	      victim = NULL;
-	      fallback_victim = NULL;
-	      already_aborting = true;
-	      break;
-	    }
-	  int64_t au = __atomic_load_n (&acc->untunable_bytes, __ATOMIC_RELAXED);
-	  int64_t at = __atomic_load_n (&acc->tunable_bytes, __ATOMIC_RELAXED);
-	  if (au > max_untunable)
-	    {
-	      max_untunable = au;
-	      victim = acc;
-	    }
-	  if (au + at > max_combined)
-	    {
-	      max_combined = au + at;
-	      fallback_victim = acc;
-	    }
-	}
-    }
-  if (victim == NULL)
-    {
-      victim = fallback_victim;
-    }
-  if (victim != NULL)
-    {
-      if (__atomic_exchange_n (&victim->abort_req, 1U, __ATOMIC_ACQ_REL) == 0U)
-	{
-	  __atomic_fetch_add (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
-	}
-      er_log_debug (ARG_FILE_LINE,
-		    "workmem hard limit exceeded (total=%lld, limit=%zu): aborting largest query "
-		    "(tran_index=%d, untunable=%lld, combined=%lld)",
-		    (long long) total, limit, victim->tran_index, (long long) max_untunable, (long long) max_combined);
-    }
-  for (size_t s = RTMEM_STAT_STRIPES; s > 0; s--)
-    {
-      pthread_mutex_unlock (&g_rtmem_accounts[s - 1U].lock);
-    }
+  rtmem_stage2_enforce ();
+}
+
+void
+rtmem_periodic_check (void)
+{
+  rtmem_check_pressure_hook ();
 }
 
 /* ==========================================================================
@@ -1787,6 +2365,10 @@ rtmem_return_extent (rtmem_extent_meta_t * meta, rtmem_extent_meta_t ** ext_head
 	{
 	  rtmem_os_decommit ((char *) seg->base + ((size_t) off << RTMEM_GRANULE_SHIFT), ext_bytes);
 	}
+      if (untunable_bytes_p != NULL || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)
+	{
+	  rtmem_check_pressure_fast ();
+	}
       return;
     }
 
@@ -1883,6 +2465,11 @@ rtmem_free_direct_extent (rtmem_extent_meta_t * meta, rtmem_extent_meta_t ** dir
   assert (*untunable_bytes_p >= map_bytes);
   *untunable_bytes_p -= map_bytes;
   rtmem_add_untunable (account, -((int64_t) map_bytes), stripe);
+  if (__builtin_expect (rtmem_under_pressure_fast ()
+			|| __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0, 0))
+    {
+      rtmem_check_pressure_fast ();
+    }
 }
 
 /* ==========================================================================
@@ -2045,7 +2632,7 @@ rtmem_heap_sync_first_ext (rtmem_heap_t * heap)
 }
 
 static inline rtmem_query_account_t *
-rtmem_account_alloc_and_init (rtmem_heap_t * cur_heap, int tran_index)
+rtmem_account_alloc_and_init (rtmem_heap_t * cur_heap, int tran_index, uint32_t session_id)
 {
   if (__builtin_expect (cur_heap != NULL && cur_heap->spare_acc != NULL, 1))
     {
@@ -2058,6 +2645,9 @@ rtmem_account_alloc_and_init (rtmem_heap_t * cur_heap, int tran_index)
 	      && __atomic_load_n (&acc->tunable_bytes, __ATOMIC_RELAXED) == 0);
       assert (__atomic_load_n (&acc->abort_req, __ATOMIC_RELAXED) == 0U);
       acc->tran_index = tran_index;
+      acc->session_id = session_id;
+      acc->abort_since_sec = 0U;
+      __atomic_store_n (&acc->flags, 0U, __ATOMIC_RELAXED);
       __atomic_store_n (&acc->ref_and_bound, RTMEM_ACC_REF_ONE, __ATOMIC_RELEASE);
       return acc;
     }
@@ -2066,7 +2656,7 @@ rtmem_account_alloc_and_init (rtmem_heap_t * cur_heap, int tran_index)
     {
       return NULL;
     }
-  rtmem_account_init (acc, tran_index, rtmem_heap_stripe (cur_heap));
+  rtmem_account_init_ex (acc, tran_index, session_id, 0U, rtmem_heap_stripe (cur_heap));
   return acc;
 }
 
@@ -2079,7 +2669,7 @@ rtmem_heap_activate_warm_extent (rtmem_heap_t * heap)
       size_t stripe = (size_t) heap->stripe;
       rtmem_add_freeable (-((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe);
       heap->untunable_bytes += RTMEM_MIN_EXTENT_BYTES;
-      rtmem_add_untunable (heap->account, (int64_t) RTMEM_MIN_EXTENT_BYTES, stripe);
+      rtmem_add_untunable_ex (heap->account, (int64_t) RTMEM_MIN_EXTENT_BYTES, stripe, false);
     }
 }
 
@@ -2151,7 +2741,7 @@ rtmem_heap_clear_internal (rtmem_heap_t * heap, size_t retain_cap, bool force_os
 	      assert (heap->untunable_bytes >= RTMEM_MIN_EXTENT_BYTES);
 	      heap->untunable_bytes -= RTMEM_MIN_EXTENT_BYTES;
 	      size_t stripe = (size_t) heap->stripe;
-	      rtmem_add_untunable (heap->account, -((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe);
+	      rtmem_add_untunable_ex (heap->account, -((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe, false);
 	      rtmem_add_freeable ((int64_t) RTMEM_MIN_EXTENT_BYTES, stripe);
 	      heap->warm_extent = 1;
 	      kept_warm = true;
@@ -2169,7 +2759,7 @@ rtmem_heap_clear_internal (rtmem_heap_t * heap, size_t retain_cap, bool force_os
 		  assert (heap->untunable_bytes >= RTMEM_MIN_EXTENT_BYTES);
 		  heap->untunable_bytes -= RTMEM_MIN_EXTENT_BYTES;
 		  size_t stripe = (size_t) heap->stripe;
-		  rtmem_add_untunable (heap->account, -((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe);
+		  rtmem_add_untunable_ex (heap->account, -((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe, false);
 		  rtmem_add_freeable ((int64_t) RTMEM_MIN_EXTENT_BYTES, stripe);
 		  heap->warm_extent = 1;
 		  kept_warm = true;
@@ -2245,7 +2835,7 @@ rtmem_heap_clear (UINTPTR heap_id)
 	  assert (heap->untunable_bytes >= RTMEM_MIN_EXTENT_BYTES);
 	  heap->untunable_bytes -= RTMEM_MIN_EXTENT_BYTES;
 	  size_t stripe = (size_t) heap->stripe;
-	  rtmem_add_untunable (heap->account, -((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe);
+	  rtmem_add_untunable_ex (heap->account, -((int64_t) RTMEM_MIN_EXTENT_BYTES), stripe, false);
 	  rtmem_add_freeable ((int64_t) RTMEM_MIN_EXTENT_BYTES, stripe);
 	  heap->warm_extent = 1;
 	  heap->next_extent_bytes = rtmem_next_extent_step (RTMEM_MIN_EXTENT_BYTES);
@@ -2264,6 +2854,7 @@ rtmem_heap_clear (UINTPTR heap_id)
   rtmem_heap_drop_spare_seg (heap);
   rtmem_heap_drop_spare_caches (heap);
   rtmem_heap_clear_internal (heap, 0, true, false);
+  rtmem_check_pressure_fast ();
 }
 
 void
@@ -2668,7 +3259,7 @@ rtmem_qctx_get_or_create_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_hea
 	  size_t ext_sz = shard->extents_head->size;
 	  size_t stripe = rtmem_heap_stripe (cur_heap);
 	  rtmem_add_freeable (-((int64_t) ext_sz), stripe);
-	  rtmem_add_untunable (qctx->account, (int64_t) ext_sz, stripe);
+	  rtmem_add_untunable_ex (qctx->account, (int64_t) ext_sz, stripe, false);
 	  shard->freeable_bytes -= ext_sz;
 	  shard->mapped_bytes = ext_sz;
 	}
@@ -2727,7 +3318,7 @@ rtmem_qctx_drop_warm_inline_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_
     {
       size_t ext_sz = shard->extents_head->size;
       rtmem_add_freeable (-((int64_t) ext_sz), stripe);
-      rtmem_add_untunable (NULL, (int64_t) ext_sz, stripe);
+      rtmem_add_untunable_ex (NULL, (int64_t) ext_sz, stripe, false);
       shard->freeable_bytes -= ext_sz;
       shard->mapped_bytes = ext_sz;
       while (shard->extents_head != NULL)
@@ -2795,6 +3386,11 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 	{
 	  assert (lc == 0);
 	}
+      if (__builtin_expect (rtmem_under_pressure_fast ()
+			    || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0, 0))
+	{
+	  rtmem_check_pressure_fast ();
+	}
       if (qctx->account != NULL)
 	{
 	  rtmem_account_destroy (qctx->account);
@@ -2831,12 +3427,12 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 	  && shard->segments_head->size == RTMEM_MIN_SEG_BYTES && shard->extents_head != NULL
 	  && shard->extents_head->next == NULL && shard->mapped_bytes == shard->extents_head->size)
 	{
-	  /* Keep the sole 512 KiB segment + extent attached to spare_qctx (counted in g_rtmem_freeable)
+	  /* Keep the sole 512 KiB segment + extent attached to spare_qctx (counted in freeable)
 	   * to avoid per-query rtmem_return_extent / side-table clear / rtmem_carve_extent churn. */
 	  rtmem_extent_meta_t *ext = shard->extents_head;
 	  size_t ext_sz = ext->size;
 	  size_t stripe = (size_t) cur_heap->stripe;
-	  rtmem_add_untunable (qctx->account, -((int64_t) ext_sz), stripe);
+	  rtmem_add_untunable_ex (qctx->account, -((int64_t) ext_sz), stripe, false);
 	  rtmem_add_freeable ((int64_t) ext_sz, stripe);
 	  shard->mapped_bytes = 0;
 	  shard->freeable_bytes += ext_sz;
@@ -2918,6 +3514,12 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 #endif
     }
 
+  if (__builtin_expect (rtmem_under_pressure_fast ()
+			|| __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0, 0))
+    {
+      rtmem_check_pressure_fast ();
+    }
+
   if (qctx->account != NULL)
     {
       rtmem_account_release_or_park (qctx->account, cur_heap);
@@ -2938,8 +3540,14 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 rtmem_query_ctx_t *
 rtmem_qctx_create_with_account (int tran_index)
 {
+  return rtmem_qctx_create_with_session_account (tran_index, 0U);
+}
+
+rtmem_query_ctx_t *
+rtmem_qctx_create_with_session_account (int tran_index, uint32_t session_id)
+{
   rtmem_heap_t *cur_heap = rtmem_current_thread_heap ();
-  rtmem_query_account_t *acc = rtmem_account_alloc_and_init (cur_heap, tran_index);
+  rtmem_query_account_t *acc = rtmem_account_alloc_and_init (cur_heap, tran_index, session_id);
   if (acc == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (rtmem_query_account_t));

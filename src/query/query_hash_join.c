@@ -478,6 +478,7 @@ struct alignas (64) hjoin_build_lane
   HJOIN_ARENA_CHUNK *retain_chunks = NULL;
   size_t next_retain_cap = HJOIN_SMALL_CHUNK_BYTES;
   size_t retain_bytes = 0;
+  size_t wm_reported_bytes = 0;
   UINT64 retain_rows = 0;
   HJOIN_HT *dedup_ht = NULL;
 
@@ -3391,6 +3392,11 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
     }
 
   hjoin_free_chunks (bs->qctx, lane->retain_chunks);
+  if (lane->wm_reported_bytes > 0 && bs->wm_area.registered)
+    {
+      workmem_area_add_used_concurrent (&bs->wm_area, -((int64_t) lane->wm_reported_bytes));
+      lane->wm_reported_bytes = 0;
+    }
   lane->retain_chunks = NULL;
   lane->retain_bytes = 0;
   lane->retain_rows = 0;
@@ -3420,6 +3426,12 @@ hjoin_build_lane_ingest_rec (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, hj
     {
       if ((lane->retain_rows & 255ULL) == 0 && bs->wm_area.registered)
 	{
+	  if (lane->retain_bytes != lane->wm_reported_bytes)
+	    {
+	      int64_t delta = (int64_t) lane->retain_bytes - (int64_t) lane->wm_reported_bytes;
+	      lane->wm_reported_bytes = lane->retain_bytes;
+	      workmem_area_add_used_concurrent (&bs->wm_area, delta);
+	    }
 	  size_t cur_grant = workmem_area_check_grant (&bs->wm_area);
 	  if (cur_grant > 0 && (UINT64) cur_grant < bs->mem_limit)
 	    {

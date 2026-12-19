@@ -49,7 +49,16 @@ typedef struct rtmem_subheap rtmem_subheap_t;
 typedef struct rtmem_query_ctx rtmem_query_ctx_t;
 typedef struct rtmem_qctx_shard rtmem_qctx_shard_t;
 
-/* Combined per-query memory account (coordinator + parallel workers + query_ctx). */
+#define RTMEM_ACC_FLAG_SESSION       0x1U
+#define RTMEM_ACC_FLAG_KILLED        0x2U
+#define RTMEM_ACC_FLAG_ABORTED_SEEN  0x4U
+#define RTMEM_ACC_FLAG_MASK          0xFU
+#define RTMEM_ACC_ABORT_KIB_SHIFT    4U
+#define RTMEM_ACC_ABORT_KIB_MAX      0x0FFFFFFFU
+
+/* Combined per-query memory account (coordinator + parallel workers + query_ctx),
+ * or persistent per-session account (RTMEM_ACC_FLAG_SESSION) for session variables
+ * and holdable temp files. Fits within a single 64B cache line. */
 typedef struct rtmem_query_account
 {
   int64_t untunable_bytes;	/* atomic */
@@ -59,13 +68,20 @@ typedef struct rtmem_query_account
   uint32_t active;		/* atomic: (stripe + 1) while registered */
   struct rtmem_query_account *prev;
   struct rtmem_query_account *next;
-  int tran_index;
+  int tran_index;		/* atomic: owning transaction index, or -1 if detached */
+  uint32_t session_id;		/* owning SESSION_ID, or 0 if none/SA */
+  uint32_t abort_since_sec;	/* monotonic sec when Stage 2 first marked this account (under bucket locks) */
+  uint32_t flags;		/* atomic: low 4b RTMEM_ACC_FLAG_*, high 28b aborted KiB */
 } rtmem_query_account_t;
 
 /* Compatibility alias so operator headers need not rename the account pointer type. */
 typedef rtmem_query_account_t workmem_query_account_t;
 
 typedef void (*rtmem_pressure_cb_t) (void);
+typedef void (*rtmem_untunable_cb_t) (void);
+typedef bool (*rtmem_tran_eligible_cb_t) (int tran_index, uint32_t session_id);
+typedef void (*rtmem_kill_session_cb_t) (int tran_index, uint32_t session_id, int64_t untunable_bytes,
+					 int64_t total_bytes, size_t limit_bytes);
 
 /* Inline helpers for heap ID classification */
 static inline bool
@@ -89,20 +105,30 @@ rtmem_heap_id_to_qctx (UINTPTR heap_id)
 /* Global configuration & hard-limit pressure control (configured by work_memory) */
 extern void rtmem_set_retain_cap (size_t cap_bytes);
 extern void rtmem_set_limit_bytes (size_t limit_bytes, rtmem_pressure_cb_t on_pressure_cb);
+extern void rtmem_set_untunable_cb (rtmem_untunable_cb_t on_untunable_cb);
+extern void rtmem_set_session_callbacks (rtmem_tran_eligible_cb_t eligible_cb, rtmem_kill_session_cb_t kill_cb);
 extern void rtmem_set_pressure_mode (bool under_pressure);
 extern bool rtmem_is_under_pressure (void);
 extern void rtmem_check_pressure_hook (void);
+extern void rtmem_periodic_check (void);
 
 /* Global accounting queries and updates (used by work_memory and session states) */
 extern int64_t rtmem_get_untunable_bytes (void);
 extern void rtmem_account_tunable_delta (int64_t delta_bytes);
 extern void rtmem_account_external_untunable_delta (int64_t delta_bytes);
+extern void rtmem_account_add_external_untunable (rtmem_query_account_t * acc, int64_t delta_bytes);
 
-/* Query account lifecycle (owned here to keep dependency work_memory -> runtime_memory one-way) */
+/* Query and session account lifecycle (owned here to keep dependency work_memory -> runtime_memory one-way) */
+extern rtmem_query_account_t *rtmem_session_account_create (int tran_index, uint32_t session_id);
+extern void rtmem_session_account_set_tran (rtmem_query_account_t * acc, int tran_index);
+extern void rtmem_session_account_destroy (rtmem_query_account_t * acc);
+extern size_t rtmem_account_get_used_bytes (const rtmem_query_account_t * acc);
 extern void rtmem_account_ref (rtmem_query_account_t * acc);
 extern void rtmem_account_unref (rtmem_query_account_t * acc);
 extern void rtmem_account_add_tunable (rtmem_query_account_t * acc, int64_t delta_bytes);
 extern bool rtmem_account_is_aborted (const rtmem_query_account_t * acc);
+extern bool rtmem_account_was_aborted (const rtmem_query_account_t * acc);
+extern size_t rtmem_account_get_abort_bytes (const rtmem_query_account_t * acc);
 /* Exact count of registered accounts with abort_req != 0; 0 avoids out-of-line checks on every interrupt poll. */
 extern uint64_t g_rtmem_pending_aborts;
 extern bool rtmem_heap_is_aborted_slow (UINTPTR heap_id);
@@ -144,6 +170,7 @@ extern void rtmem_subheap_destroy (rtmem_subheap_t * sh);
 
 /* Query-lifetime context (query_ctx) API: per-thread shards, O(1) shard adopt, MPSC remote_free */
 extern rtmem_query_ctx_t *rtmem_qctx_create_with_account (int tran_index);
+extern rtmem_query_ctx_t *rtmem_qctx_create_with_session_account (int tran_index, uint32_t session_id);
 extern rtmem_query_account_t *rtmem_qctx_get_account (rtmem_query_ctx_t * qctx);
 extern void rtmem_qctx_attach (rtmem_query_ctx_t * qctx);
 extern void rtmem_qctx_detach (rtmem_query_ctx_t * qctx);

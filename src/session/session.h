@@ -88,6 +88,7 @@ extern int session_clear_trace_stats (THREAD_ENTRY * thread_p);
 extern TZ_REGION *session_get_session_tz_region (THREAD_ENTRY * thread_p);
 extern int session_get_number_of_holdable_cursors (void);
 extern int session_get_private_lru_idx (const void *session_p);
+extern rtmem_query_account_t *session_get_or_create_rtmem_account (THREAD_ENTRY * thread_p);
 extern int session_set_tran_auto_commit (THREAD_ENTRY * thread_p, bool auto_commit);
 
 extern int session_set_load_session (THREAD_ENTRY * thread_p, load_session * load_session_p);

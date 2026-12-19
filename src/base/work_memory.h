@@ -45,9 +45,9 @@ typedef struct workmem_area
   bool backed_by_heap;		/* true if operator allocates from db_private_alloc / query_ctx (already in untunable) */
   size_t floor_bytes;
   size_t op_max_bytes;
-  size_t grant_bytes;
+  size_t grant_bytes;		/* atomic: updated via CAS so shared workareas can check concurrently */
   size_t used_bytes;		/* exact operator-reported used bytes */
-  size_t reported_used_bytes;	/* last byte count flushed to global/account atomics (4 KiB batched) */
+  size_t reported_used_bytes;	/* atomic: last byte count flushed to global/account atomics */
   rtmem_query_account_t *account;
 } workmem_area_t;
 
@@ -67,6 +67,8 @@ extern size_t workmem_area_check_grant (workmem_area_t * area);
 /* Report actual tunable usage change (batched at 4 KiB to global/account atomics); returns true if within grant. */
 extern bool workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes);
 extern bool workmem_area_add_used (workmem_area_t * area, int64_t delta_bytes);
+/* Atomically apply a signed usage delta for a shared workarea updated concurrently by multiple lanes. */
+extern void workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes);
 extern void workmem_area_release (workmem_area_t * area);
 
 /* Tunable buffer alloc/free backed by thread runtime segment pool (no double-count into untunable). */
