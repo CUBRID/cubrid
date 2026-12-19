@@ -554,6 +554,10 @@ cursor_get_list_file_page (CURSOR_ID * cursor_id_p, VPID * vpid_p)
 					  cursor_id_p->buffer_area, &cursor_id_p->buffer_filled_size);
       if (ret_val != NO_ERROR)
 	{
+	  /* the server answers an error with an empty page, now at the head of the buffer area: forget the pages
+	   * the area held, so that header_vpid does not find the empty page */
+	  cursor_id_p->buffer_filled_size = 0;
+	  VPID_SET_NULL (&cursor_id_p->header_vpid);
 	  return ret_val;
 	}
 
@@ -667,6 +671,10 @@ cursor_construct_tuple_from_overflow_pages (CURSOR_ID * cursor_id_p, VPID * vpid
 
   tuple_p = cursor_id_p->tuple_record.tpl;
   offset = 0;
+
+  /* cursor_get_list_file_page () keeps buffer when it is asked for current_vpid, so current_vpid must name the page in
+   * buffer, the head page: it may still name the overflow page read last by a construction whose page request failed */
+  QFILE_COPY_VPID (&cursor_id_p->current_vpid, vpid_p);
 
   do
     {
@@ -903,7 +911,6 @@ cursor_point_current_tuple (CURSOR_ID * cursor_id_p, int position, int offset)
     }
 
   cursor_id_p->buffer_tuple_count = QFILE_GET_TUPLE_COUNT (cursor_id_p->buffer);
-  cursor_id_p->current_tuple_length = QFILE_GET_TUPLE_LENGTH ((cursor_id_p->buffer + QFILE_PAGE_HEADER_SIZE));
 
   if (position == LAST_TPL)
     {
@@ -924,6 +931,9 @@ cursor_point_current_tuple (CURSOR_ID * cursor_id_p, int position, int offset)
     {
       return ER_FAILED;
     }
+
+  /* the length of the tuple pointed at, not of the first one in the page: cursor_next_tuple () steps by it */
+  cursor_id_p->current_tuple_length = QFILE_GET_TUPLE_LENGTH (cursor_id_p->buffer + cursor_id_p->current_tuple_offset);
 
   return NO_ERROR;
 }
@@ -985,7 +995,8 @@ cursor_fetch_page_having_tuple (CURSOR_ID * cursor_id_p, VPID * vpid_p, int posi
 
   cursor_reset_current_slot (cursor_id_p);
 
-  if (!VPID_EQ (&(cursor_id_p->current_vpid), vpid_p))
+  /* a failed page request has dropped the buffer of the current page too, so get it again */
+  if (!VPID_EQ (&(cursor_id_p->current_vpid), vpid_p) || cursor_id_p->buffer == NULL)
     {
       if (cursor_buffer_last_page (cursor_id_p, vpid_p) != NO_ERROR)
 	{
