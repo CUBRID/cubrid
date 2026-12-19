@@ -1527,6 +1527,22 @@ namespace cubconn::master
 			 "master::connector->handle_master_transmission: master->switch_to_unix_socket failed");
 	    return false;
 	  }
+	/* start the driver adoption endpoint only after master accepted our registration,
+	 * so a duplicate server failing registration never unlinks the live server's socket */
+	if (!m_registered_once)
+	  {
+	    const char *adoption_db_name = m_server_name.c_str ();
+	    if (adoption_db_name[0] == '#')
+	      {
+		adoption_db_name++;
+	      }
+	    if (cubconn::adoption::start (adoption_db_name) != NO_ERROR)
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1,
+			"the driver adoption endpoint failed to start; check the socket directory and stale sockets");
+		return false;
+	      }
+	  }
 	/* register myself to master */
 	if (!HA_DISABLED ())
 	  {

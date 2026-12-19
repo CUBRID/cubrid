@@ -711,28 +711,8 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   /* attach pool */
   connector.attach (connections);
 
-  /* broker->server connection adoption endpoint (stage B1, #117): the packed
-   * name starts with '#' when HA is enabled — the adoption socket is keyed by
-   * the bare database name the broker routes on */
-  {
-    const char *adoption_db_name = server_name;
-    if (adoption_db_name[0] == '#')
-      {
-	adoption_db_name++;
-      }
-    if (cubconn::adoption::start (adoption_db_name) != NO_ERROR)
-      {
-	/* the adoption socket is the only driver data path (B4): a server
-	 * without it is alive but unreachable — refuse to come up half-dead
-	 * (reviewed: PR 7837) */
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1,
-		"the driver adoption endpoint failed to start; check the socket directory and stale sockets");
-	status = ER_FAILED;
-	goto shutdown;
-      }
-  }
-
-  /* handshake and dispatch connection */
+  /* handshake and dispatch connection; adoption endpoint starts inside connector once registered with master
+   * so a duplicate server failing registration never unlinks the live server's adoption socket */
   if (!connector.run (port_id, name))
     {
       /* e.g. failed to register to master while starting. the server must not be left running unregistered. */
