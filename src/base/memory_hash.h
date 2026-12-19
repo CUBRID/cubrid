@@ -104,8 +104,10 @@ extern unsigned int mht_5strhash (const void *key, const unsigned int ht_size);
 extern unsigned int mht_numhash (const void *key, const unsigned int ht_size);
 
 extern unsigned int mht_ptrhash (const void *ptr, const unsigned int ht_size);
+#if defined (SERVER_MODE) || defined (SA_MODE)
 extern unsigned int mht_valhash (const void *key, const unsigned int ht_size);
 extern UINT64 mht_valhash64 (const DB_VALUE * val);
+#endif
 STATIC_INLINE UINT64 mht_mixhash64 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_hash_int64 (int64_t value) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_hash_numeric (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
@@ -119,9 +121,11 @@ extern int mht_compare_strings_are_equal (const void *key1, const void *key2);
 extern int mht_compare_ints_are_equal (const void *key1, const void *key2);
 extern int mht_compare_logpageids_are_equal (const void *key1, const void *key2);
 extern int mht_compare_ptrs_are_equal (const void *key1, const void *key2);
+#if defined (SERVER_MODE) || defined (SA_MODE)
 extern int mht_compare_dbvalues_are_equal (const void *key1, const void *key2);
 extern int mht_compare_strings_are_identical (const void *key1, const void *key2);
 extern int mht_compare_jsons_are_identical (const void *key1, const void *key2);
+#endif
 
 extern MHT_TABLE *mht_create (const char *name, int est_size,
 			      unsigned int (*hash_func) (const void *key, unsigned int ht_size),

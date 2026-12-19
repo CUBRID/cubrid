@@ -10,13 +10,13 @@ Engine sources compile into three primary modes controlled by preprocessor defin
 
 - `SERVER_MODE` — server shared library (`cubrid/CMakeLists.txt` → `libcubrid`). The server executable `cub_server` (`util/CMakeLists.txt`) compiles only `src/executables/server.c` and links `libcubrid`, so server sources are never added there.
 - `SA_MODE` — standalone library (`sa/CMakeLists.txt` → `libcubridsa`) combining client and server in-process.
-- `CS_MODE` — client-server library (`cs/CMakeLists.txt` → `libcubridcs`) and client utilities (e.g., `util/CMakeLists.txt`).
+- No mode macro — `common/CMakeLists.txt` → static `libcubridcommon` (base and connection sources) for the programs that are no database engine: `cub_master`, `cub_commdb`, the csql executable's thin body (`CSQL_THIN`), and the broker programs that do not parse SQL. Its `!defined (SERVER_MODE) && !defined (SA_MODE)` branches are such a process's. The client half (parser, optimizer, `*_cl.c`) is folded into `libcubrid` and compiles in `SERVER_MODE` too; there is no client-server library.
 
-Never infer mode membership from directory name alone; verify both the owning `CMakeLists.txt` source list and `#if defined(SERVER_MODE)` / `SA_MODE` / `CS_MODE` guards:
+Never infer mode membership from directory name alone; verify both the owning `CMakeLists.txt` source list and `#if defined(SERVER_MODE)` / `SA_MODE` guards:
 
-- `src/parser/` and most of `src/optimizer/` build only in client/standalone (`CS_MODE`/`SA_MODE`; omitted from `cubrid/CMakeLists.txt` and guarded against `SERVER_MODE` in headers), **except** `src/optimizer/histogram/` (`histogram_builder.cpp` and `histogram_reader.cpp` build in all three targets, and `histogram_sampler_sr.cpp` builds in `SERVER_MODE`/`SA_MODE`).
-- `src/query/`, `src/storage/`, and `src/transaction/` are primarily `SERVER_MODE`/`SA_MODE`, yet each contributes a client subset to `cs/CMakeLists.txt` (e.g., `query_cl.c`, `xasl_to_stream.c`, `string_opfunc.c`; `es.c`, `file_io.c`, `oid.c`, `statistics_cl.c`, `tde.c`; `boot_cl.c`, `transaction_cl.c`, `locator_cl.c`, `log_comm.c`).
-- `src/compat/` builds broadly in `SA_MODE`/`CS_MODE` and as a reduced subset in `SERVER_MODE`; `src/connection/` uses `_sr`/`_cl` files plus shared sources.
+- `src/parser/` and `src/optimizer/` are the client half: they build in `SA_MODE` and, folded, in `SERVER_MODE`.
+- `src/query/`, `src/storage/`, and `src/transaction/` build in `SERVER_MODE`/`SA_MODE`; their client-half files (`*_cl.c`, `log_comm.c`, ...) build in both too, and a few (`flashback_cl.c`, `log_applier.c`) only in `SERVER_MODE`.
+- `src/compat/` builds in `SA_MODE` and `SERVER_MODE` (`db_date.c` also in `libcubridcommon`); `src/connection/` uses `_sr`/`_cl` files plus shared sources, and its `_cl` files are in `libcubridsa` and `libcubridcommon`.
 - Keep `#error Belongs to server module` and similar mode guards intact when refactoring headers.
 
 Before finalizing engine C/C++ changes, verify both `release` (the only `-Werror` mode; asserts compiled out) and one assert-enabled mode (`debug` or `optdebug`); see [docs/build.md](../docs/build.md#build-modes).
@@ -25,7 +25,7 @@ Before finalizing engine C/C++ changes, verify both `release` (the only `-Werror
 
 There are no per-module `CMakeLists.txt` files under `src/`. Top-level target files reference `src/` via `*_DIR` variables defined in root `CMakeLists.txt`:
 
-- Core engine libraries: `cubrid/CMakeLists.txt`, `sa/CMakeLists.txt`, `cs/CMakeLists.txt`.
+- Core engine libraries: `cubrid/CMakeLists.txt`, `sa/CMakeLists.txt`; the common library of the non-engine programs: `common/CMakeLists.txt`.
 - Executables, utilities, brokers, and unit tests: `util/CMakeLists.txt`, `broker/CMakeLists.txt`, `cm_common/CMakeLists.txt`, `timezones/CMakeLists.txt`, `win/CMakeLists.txt`, and `unit_tests/<module>/CMakeLists.txt`.
 
 When adding a new source file under `src/`:
@@ -34,7 +34,7 @@ When adding a new source file under `src/`:
 2. Add the file (and tracked headers where listed) to each owning target's `CMakeLists.txt`, ensuring `PROPERTIES LANGUAGE CXX` is set in every owning directory for C++-compiled `.c` files.
 3. If the file is listed in `cubrid/CMakeLists.txt`, satisfy the `memory_wrapper.hpp` include check below.
 4. Give it the license header for a new file ([docs/pull-requests.md](../docs/pull-requests.md#pr-title-license-headers-and-cla)): `Copyright 2016 CUBRID Corporation` on the line right after the comment opener, with no `Copyright 2008 Search Solution Corporation` line. A file made by moving code out of an existing file keeps the copyright lines of that file instead. A third-party file keeps its own license: add its repository-relative path to `.github/workflows/license_headers/license_check_ignore_files.txt`, or the `license` job fails.
-5. Build every affected target (`libcubrid`/`cub_server`, `libcubridsa`, `libcubridcs`, utilities, broker, or unit tests).
+5. Build every affected target (`libcubrid`/`cub_server`, `libcubridsa`, `libcubridcommon`, utilities, broker, or unit tests).
 
 ## Resource, Memory, and Error Handling
 
@@ -44,7 +44,7 @@ When adding a new source file under `src/`:
   - `os_malloc` (all modes) and `os_calloc` (`SERVER_MODE` only; unavailable in `!SERVER_MODE` files) ↔ `os_free_and_init (ptr)` (do not pair `os_realloc` with `os_free_and_init`: in `SERVER_MODE` debug/optdebug, `os_realloc` maps to plain `realloc` without resource tracking and triggers `restrack_assert` in `os_free`)
   - `parser_alloc (parser, len)` → parser-context arena lifetime (never freed manually)
   - Verify ownership and cleanup on every error and early-return path. Existing C++ RAII helpers (`src/base/scope_exit.hpp`, `src/base/mem_block.hpp`, `std::unique_ptr`, `std::lock_guard`) are used where appropriate; follow the surrounding module's conventions.
-  - `db_private_alloc` / `db_private_free` use the private heap of the passed `thread_p` argument in `SERVER_MODE` (`db_private_get_heapid_from_thread ()`, asserting `size > 0`): always pass the current thread's own `thread_p` (or `NULL`), never another thread's entry, and free on the same thread. Allocate cross-thread buffers (parallel worker ↔ requester) with `malloc`/`free_and_init` (never cross-free with `db_private_free`). In `CS_MODE`, `db_private_alloc` delegates to `db_ws_alloc`; in `SA_MODE`, the private heap is process-wide.
+  - `db_private_alloc` / `db_private_free` use the private heap of the passed `thread_p` argument in `SERVER_MODE` (`db_private_get_heapid_from_thread ()`, asserting `size > 0`): always pass the current thread's own `thread_p` (or `NULL`), never another thread's entry, and free on the same thread. Allocate cross-thread buffers (parallel worker ↔ requester) with `malloc`/`free_and_init` (never cross-free with `db_private_free`). In `SA_MODE` the private heap is process-wide; in `libcubridcommon` (no mode) `db_private_alloc` is `malloc`.
   - `PEEK` results are borrowed, not owned: a peeked `RECDES` points into the fixed page (see `src/storage/docs/heap-record-pages.md`), a peeked `QFILE_TUPLE_RECORD` points into the current page (or scan-owned `scan_id->tplrec` for overflow tuples) with `size == 0` (`qfile_retrieve_tuple ()`), and `fetch_peek_dbval ()` returns a non-owned value. Never free or realloc a peeked pointer; use `COPY` / `fetch_copy_dbval ()` when data must outlive the page fix or the next fetch.
 - **Error-code interfaces vs. throwing STL/C++ operations**:
   - Engine interfaces use negative error codes in `src/base/error_code.h` (`NO_ERROR = 0`) and report errors with `er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CODE, ...)`. Do not let C++ exceptions escape across C-style engine interfaces.

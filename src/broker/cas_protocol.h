@@ -52,6 +52,13 @@ extern "C"
 #define SRV_CON_MSG_IDX_PROTO_VERSION   6
 #define SRV_CON_MSG_IDX_FUNCTION_FLAG   7
 #define SRV_CON_MSG_IDX_RESERVED2       8
+/* interactive thin csql asks the server to flag a password-promptable ER_AU_REJECT_LOGIN */
+#define CSQL_CONNECT_PROMPT_PASSWORD    1
+/* a thin command tool that ran as DBA without a password asks the server to take its OS user for the login */
+#define UTIL_CONNECT_TRUST_OS_USER      2
+/* the url of a thin command tool's connection is this prefix and the utility's name */
+#define UTIL_CONNECT_URL_PREFIX         "thin_util:"
+#define CDC_CONNECT_URL_PREFIX          "cdc:"	/* the session of the CDC API (CAS_CSQL_SUB_CDC) */
 /* For backward compatibility */
 #define SRV_CON_MSG_IDX_MAJOR_VER	(SRV_CON_MSG_IDX_PROTO_VERSION)
 #define SRV_CON_MSG_IDX_MINOR_VER	(SRV_CON_MSG_IDX_FUNCTION_FLAG)
@@ -168,6 +175,15 @@ extern "C"
  * session's own PROTOCOL_V13-or-later clt_version, which was recorded from that session's real,
  * authenticated connect handshake and so cannot be forged by an unrelated cancel request. */
 #define BROKER_SUPPORT_SESSION_CANCEL           0x10
+/* An SSL driver that names its database before TLS sets this bit in its connect header's function flags.  A broker
+ * that routes SSL connections by database answers the header with SRV_CON_SSL_DBNAME_REQUEST and reads
+ * SRV_CON_DBNAME_SIZE cleartext bytes, the name; one that does not ignores the bit and acks with 0, and the driver
+ * starts TLS at once. */
+#define BROKER_SSL_DBNAME_BEFORE_TLS            0x08
+/* Replies to such a header where the ack is read: neither a port (at most 65535) nor an error (negative) */
+#define SRV_CON_SSL_DBNAME_REQUEST              0x10000
+/* after the name: a connect reply carrying an error follows in cleartext, as a cleartext driver gets it */
+#define SRV_CON_SSL_ERROR_FOLLOWS               0x10001
 
 /* For backward compatibility */
 #define BROKER_INFO_MAJOR_VERSION               (BROKER_INFO_PROTO_VERSION)
@@ -186,6 +202,94 @@ extern "C"
 #define CAS_KEEP_CONNECTION_ON                  1
 
 #define CAS_GET_QUERY_INFO_PLAN			1
+
+/* CAS_FC_CSQL_REQUEST sub-commands (arg0) */
+#define CAS_CSQL_SUB_EXECUTE                    1
+#define CAS_CSQL_SUB_SESSION_CMD                2
+#define CAS_CSQL_SUB_TRAN                       3	/* silent commit/abort: exit paths print nothing */
+#define CAS_CSQL_SUB_INIT_PARAMETERS            4	/* first request only: client compiler configuration */
+#define CAS_CSQL_SUB_USER_NAME                  5	/* session user for the \u prompt */
+#define CAS_CSQL_SUB_DB_CODESET                 6	/* database codeset for the multibyte prompt check */
+#define CAS_CSQL_SUB_UTILITY                    7	/* a thin command tool's request: name, 8 ints, 3 strings */
+#define CAS_CSQL_UTILITY_INT_ARGS               8
+#define CAS_CSQL_UTILITY_STR_ARGS               3
+/* The log receiver of an HA peer (client type LOG_COPIER) asks for log pages: one argument, its first page request
+ * (CAS_CSQL_LOGWR_REQUEST_SIZE bytes: the first page id as 8 bytes, the mode, the receiver's last error). The
+ * session's socket then carries the exchange itself: the server sends { GET_NEXT_LOG_PAGES, size } and the pages or
+ * { END_CALLBACK, error }, the receiver answers every batch of pages with its next page request. The connection
+ * ends with the exchange. */
+#define CAS_CSQL_SUB_LOGWR                      8
+#define CAS_CSQL_LOGWR_REQUEST_SIZE             16
+/* A request of the CDC API (cubrid_log_*, libcubridcdc) on its own session (client type DEFAULT, url prefix
+ * CDC_CONNECT_URL_PREFIX): the operation, then its request as the API packs it (object_representation). The reply's
+ * one CAS_CSQL_CHUNK_CDC chunk is the server's packed answer. A session that no longer owns the server's CDC session
+ * gets no reply: it ends, and its client reads a lost connection. */
+#define CAS_CSQL_SUB_CDC                        9
+#define CAS_CSQL_CDC_START_SESSION              1
+#define CAS_CSQL_CDC_FIND_LSA                   2
+#define CAS_CSQL_CDC_GET_LOGINFO_METADATA       3
+#define CAS_CSQL_CDC_GET_LOGINFO                4
+#define CAS_CSQL_CDC_END_SESSION                5
+/* CAS_FC_CSQL_REQUEST reply chunk tags: ordered stdout/stderr interleaving */
+#define CAS_CSQL_CHUNK_END                      0
+#define CAS_CSQL_CHUNK_OUT                      1
+#define CAS_CSQL_CHUNK_ERR                      2
+#define CAS_CSQL_CHUNK_LOG                      3	/* packed error record, not console text */
+#define CAS_CSQL_CHUNK_STDOUT                   4	/* client stdout, independent of -o */
+#define CAS_CSQL_CHUNK_USER                     5	/* session user name for the \u prompt */
+#define CAS_CSQL_CHUNK_CODESET                  6	/* database INTL_CODESET in decimal */
+#define CAS_CSQL_CHUNK_MORE                     7	/* ends a partial reply: another frame follows */
+#define CAS_CSQL_CHUNK_FLUSH                    8	/* empty: client flushes its stdout here */
+#define CAS_CSQL_CHUNK_UTIL_LOG                 9	/* a thin command tool's utility log text */
+/* The server asks the thin command tool in the middle of a request: 4 ints (the kind, a
+ * FILEIO_REMOTE_PROMPT_TYPE or CAS_CSQL_PROMPT_KEY, the range's low and high, the value that asks again) and 3
+ * terminated strings (the prompt, the prompt after a wrong answer, the second prompt). The frame ends there
+ * (CAS_CSQL_CHUNK_MORE) and the tool sends one frame back: a status int, then the answer. */
+#define CAS_CSQL_CHUNK_PROMPT                   10
+#define CAS_CSQL_PROMPT_KEY                     (-1)	/* one key, read without waiting for the line's end */
+#define CAS_CSQL_PROMPT_ANSWER_MAX              2048
+/* A file operation of a loaddb or unloaddb whose session came through cub_master: the files are its tool's
+ * host's, so the tool does the operation and answers as it answers a prompt (a status int: the result or a negative
+ * errno; then the data). The chunk: the operation, a handle, two arguments, an offset of 8 bytes, then a path or
+ * the bytes to write. Only the tool's own command line names the files it works on. */
+#define CAS_CSQL_CHUNK_FILE                     11
+#define CAS_CSQL_FILE_OPEN                      1	/* a CAS_CSQL_FILE_O_* set, a mode; answers a handle, the size */
+#define CAS_CSQL_FILE_READ                      2	/* a handle, a length, the offset */
+#define CAS_CSQL_FILE_WRITE                     3	/* a handle, 1 to write at the offset; else at the end */
+#define CAS_CSQL_FILE_CLOSE                     4
+#define CAS_CSQL_FILE_REMOVE                    5
+#define CAS_CSQL_FILE_ACCESS                    6	/* the mode of access () */
+#define CAS_CSQL_FILE_CREATE_CHECK              7	/* create the name and remove it: unloaddb's hash file */
+/* Ends the last reply of a request whose connection the server gave up (its tool did not answer a file operation
+ * in time, or its transaction was killed): the session is closed after this frame. The tool shows what the frame
+ * carries and ends as a client that lost its server. Empty. */
+#define CAS_CSQL_CHUNK_LOST                     12
+#define CAS_CSQL_CHUNK_CDC                      13	/* the packed answer of a CAS_CSQL_SUB_CDC request */
+#define CAS_CSQL_FILE_O_WRITE                   1
+#define CAS_CSQL_FILE_O_READ                    2
+#define CAS_CSQL_FILE_O_APPEND                  4	/* else a file opened for writing is truncated */
+#define CAS_CSQL_FILE_HEAD_SIZE                 24
+#define CAS_CSQL_FILE_IO_MAX                    (1024 * 1024)
+
+/* CAS_FC_CSQL_REQUEST request flag bits (thin csql <-> server) */
+#define CAS_CSQL_FLAG_AUTO_COMMIT        0x00000001
+#define CAS_CSQL_FLAG_CONTINUE_ON_ERROR  0x00000002
+#define CAS_CSQL_FLAG_PLAIN_OUTPUT       0x00000004
+#define CAS_CSQL_FLAG_SKIP_COLUMN_NAMES  0x00000008
+#define CAS_CSQL_FLAG_LINE_OUTPUT        0x00000010
+#define CAS_CSQL_FLAG_QUERY_OUTPUT       0x00000020
+#define CAS_CSQL_FLAG_LOADDB_OUTPUT      0x00000040
+#define CAS_CSQL_FLAG_ECHO               0x00000080
+#define CAS_CSQL_FLAG_TIME_ON            0x00000100
+#define CAS_CSQL_FLAG_QUERY_TRACE        0x00000200
+#define CAS_CSQL_FLAG_SYSADM             0x00000400
+#define CAS_CSQL_FLAG_WRITE_ON_STANDBY   0x00000800
+#define CAS_CSQL_FLAG_MIDXKEY_PRINT      0x00001000
+#define CAS_CSQL_FLAG_PL_SERVER_OUTPUT   0x00002000
+#define CAS_CSQL_FLAG_TRIGGER_ACTION     0x00004000
+#define CAS_CSQL_FLAG_SINGLE_LINE        0x00008000
+#define CAS_CSQL_FLAG_READ_ONLY          0x00010000
+#define CAS_CSQL_FLAG_INTERACTIVE        0x00020000
 
 #define CAS_STATEMENT_POOLING_OFF		0
 #define CAS_STATEMENT_POOLING_ON		1
@@ -272,6 +376,7 @@ extern "C"
     CAS_FC_STREAM_UPLOAD_RELEASE = 52,
     /* The statement handle holds these uploads before it executes, so closing another statement keeps them. */
     CAS_FC_STREAM_UPLOAD_HOLD = 53,
+    CAS_FC_CSQL_REQUEST = 54,	/* thin csql: server-rendered text execute/session-command */
 
     /* Whenever you want to introduce a new function code, you must add a corresponding function entry to
      * server_fn_table of both CUBRID and (MySQL, Oracle). */

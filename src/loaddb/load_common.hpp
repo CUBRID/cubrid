@@ -520,6 +520,9 @@ namespace cubload
    *    b_handler(in)       : a function for handling/process a batch of objects
    *    check_only(in)      : --data-file-check-only: Internal LOB references are checked, their payload is not sent
    */
+  /* the Internal LOB sidecar file unloaddb writes beside an object file */
+  std::string internal_lob_sidecar_path (const std::string &object_file);
+
   int split (int batch_size, const std::string &object_file_name, class_handler &c_handler,
 	     batch_handler &b_handler, bool check_only);
 

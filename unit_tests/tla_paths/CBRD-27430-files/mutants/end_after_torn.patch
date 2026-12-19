@@ -1,0 +1,12 @@
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -1072,7 +1072,7 @@
+ 		}
+ 	      status = util_server_request (name, int_args, str_args, out_fp, stdout_fp, err_fp, util_log_fp);
+ 	      /* the utility joined its threads: the connection is this thread's alone again */
+-	      if (csql_Wire != nullptr && wire.torn)
++	      if (false && csql_Wire != nullptr && wire.torn)	/* mutant end_after_torn */
+ 		{
+ 		  /* nothing follows a frame that went out in part: the session ends here, without a reply */
+ 		  (void) shutdown (sock_fd, SHUT_RDWR);

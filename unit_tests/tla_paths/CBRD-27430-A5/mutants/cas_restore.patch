@@ -1,0 +1,46 @@
+diff --git a/src/base/system_parameter.c b/src/base/system_parameter.c
+index 3bfe242563..de29115952 100644
+--- a/src/base/system_parameter.c
++++ b/src/base/system_parameter.c
+@@ -10256,7 +10256,7 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
+     }
+ 
+ #if defined (SERVER_MODE)
+-  if (PRM_IS_FOR_SESSION (prm) && BO_IS_SERVER_RESTARTED ())
++  if (PRM_IS_FOR_SESSION (prm) && BO_IS_SERVER_RESTARTED () && !(PRM_IS_CLIENT_COMPILE (prm)))
+     {
+       SESSION_PARAM *param;
+       TZ_REGION *session_tz_region;
+@@ -11539,6 +11539,11 @@ sysprm_get_session_value (PARAM_ID prm_id, bool client_half_only)
+     {
+       return NULL;
+     }
++  if (PRM_IS_CLIENT_COMPILE (GET_PRM (prm_id)))
++    {
++      /* mutant cas_restore: a client-compile parameter is the process value */
++      return NULL;
++    }
+ 
+   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+   if (client_half_only)
+@@ -12098,6 +12103,20 @@ sysprm_alloc_session_parameters_from_defaults (void)
+       return NULL;
+     }
+ 
++  {
++    /* mutant cas_restore: the first session captures the process value, every later one writes it back */
++    static bool captured = false;
++    static float boot_cost_seq_page;
++    if (!captured)
++      {
++	boot_cost_seq_page = PRM_GET_FLOAT (GET_PRM (PRM_ID_COST_SEQ_PAGE)->value);
++	captured = true;
++      }
++    else
++      {
++	GET_PRM (PRM_ID_COST_SEQ_PAGE)->value.v.f = boot_cost_seq_page;
++      }
++  }
+   for (i = 0; i < MAX_SYSTEM_PARAMS; i++)
+     {
+       if (PRM_IS_FOR_SESSION (GET_PRM (i)))

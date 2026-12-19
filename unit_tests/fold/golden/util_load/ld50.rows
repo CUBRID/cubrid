@@ -1,0 +1,1 @@
+<00001> case when count(*) between 1 and 2999999 then 'some' else 'all or none' end: 'some'

@@ -106,6 +106,9 @@ extern "C"
 
 /* allocation functions */
   extern void *area_alloc (AREA * area);
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  extern bool bridge_area_mutex_is_held (AREA * area);
+#endif
   extern int area_validate (AREA * area, const void *address);
   extern int area_free (AREA * area, void *ptr);
   extern void area_flush (AREA * area);

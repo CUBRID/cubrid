@@ -1,0 +1,12 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 339511f26a..0c001570e6 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -2114,6 +2114,7 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
+ 
+   /* only this database's server is dialed and re-synced (its channel's RESYNC): a server of another database
+    * that has not been re-synced since this broker started may hold a session with the token drawn below */
++  dial_listening_servers (*m);
+   if (route_ssl_health_check (*m, job->driver_info, pj->db_info))
+     {
+       std::snprintf (db_name, sizeof (db_name), "%.*s", SRV_CON_DBNAME_SIZE, pj->db_info);

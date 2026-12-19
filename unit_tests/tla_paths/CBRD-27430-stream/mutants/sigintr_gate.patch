@@ -1,0 +1,17 @@
+diff --git a/src/transaction/locator_cl.c b/src/transaction/locator_cl.c
+index 4dd4c7a3..055433fc 100644
+--- a/src/transaction/locator_cl.c
++++ b/src/transaction/locator_cl.c
+@@ -205,7 +205,11 @@ locator_set_sig_interrupt (int set)
+   /* In a folded session, cancel sets tdes->interrupt directly through the control channel
+    * without touching lc_Is_siginterrupt, so a clear (set == 0) must still reach the server, which clears only the
+    * interrupt that cancel set (log_set_interrupt). */
+-  log_set_interrupt (set);
++  if (set != 0 || lc_Is_siginterrupt != 0)	/* mutant sigintr_gate */
++    {
++      lc_Is_siginterrupt = set;
++      log_set_interrupt (set);
++    }
+ #else /* SERVER_MODE */
+   if (set != 0 || lc_Is_siginterrupt != 0)
+     {

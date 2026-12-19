@@ -1,0 +1,12 @@
+DB_lob: CUBRID_LOB_UNLOAD 2
+DB_lob: utf-8	utf8_bin
+DB_unloaddb.log: -------------------------------+--------------------------------
+DB_unloaddb.log:     Class Name                 |          Total Instances 
+DB_unloaddb.log: -------------------------------+--------------------------------
+DB_unloaddb.log:     dba.ut1                    |           3 (100% /     0%)
+DB_unloaddb.log:     dba.ut3                    |           0 (100% /     0%)
+DB_unloaddb.log:     dba.ut3__p__p0             |        1708 (100% /    34%)
+DB_unloaddb.log:     dba.ut3__p__p1             |        1614 (100% /    66%)
+DB_unloaddb.log:     dba.ut3__p__p2             |        1678 (100% /   100%)
+DB_unloaddb.log: 5003 objects dumped.
+DB_unloaddb.log: LSA : N N

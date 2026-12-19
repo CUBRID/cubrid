@@ -91,6 +91,9 @@
 #if defined (SERVER_MODE)
 #include "thread_worker_pool.hpp"	// for cubthread::system_core_count
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
+#include "client_session_context.hpp"	// for csc_bracket_is_active
+
+extern thread_local unsigned int db_on_server;
 #endif // SERVER_MODE
 #include "string_regex.hpp"
 #if !defined (SERVER_MODE)
@@ -130,11 +133,11 @@ static std::mutex sysprm_Replaced_values_mutex;
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
 
 #define ER_LOG_FILE_DIR	"server"
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 static const char sysprm_error_log_file[] = "cub_server.err";
-#else /* CS_MODE */
+#else /* !(SERVER_MODE || SA_MODE) */
 static const char sysprm_error_log_file[] = "cub_client.err";
-#endif /* CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 static const char sysprm_conf_file_name[] = "cubrid.conf";
 static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 
@@ -883,6 +886,10 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 
 #define PRM_NAME_NUMERIC_EMPTY_STRING_AS_NULL "numeric_empty_string_as_null"
 
+#define PRM_NAME_RESERVED_DBA_CLIENTS "reserved_dba_clients"
+
+#define PRM_NAME_MAX_SERVER_MEMORY_SIZE "max_server_memory_size"
+
 /*
  * Note about ERROR_LIST and INTEGER_LIST type
  * ERROR_LIST type is an array of bool type with the size of -(ER_LAST_ERROR)
@@ -1014,6 +1021,15 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_TEST_CHANGE_ONLY(x)    ((x)->static_flag & PRM_TEST_CHANGE)
 #define PRM_IS_FOR_HA(x)           ((x)->static_flag & PRM_FOR_HA)
 #define PRM_IS_FOR_SESSION(x)	   ((x)->static_flag & PRM_FOR_SESSION)
+#define PRM_IS_CLIENT_COMPILE(x)   ((x)->static_flag & PRM_CLIENT_COMPILE)
+
+/* a change requested by the client half: the CS client's scope and value rules apply (in the folded server, a
+ * bracket in the client hat; its server half keeps the server's rules) */
+#if defined (SERVER_MODE)
+#define SYSPRM_IS_CLIENT_HALF()    (csc_bracket_is_active () && !db_on_server)
+#else
+#define SYSPRM_IS_CLIENT_HALF()    true
+#endif
 #define PRM_GET_FROM_SERVER(x)	   ((x)->static_flag & PRM_FORCE_SERVER)
 #define PRM_IS_FOR_QRY_STRING(x)   ((x)->static_flag & PRM_FOR_QRY_STRING)
 #define PRM_CLIENT_SESSION_ONLY(x) ((x)->static_flag & PRM_CLIENT_SESSION)
@@ -1037,11 +1053,7 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_CLEAR_BIT(this, here)  (here &= ~this)
 #define PRM_SET_BIT(this, here)    (here |= this)
 
-#if defined (CS_MODE)
-#define PRM_PRINT_QRY_STRING(id) (PRM_IS_DIFFERENT (GET_PRM (id)) && PRM_IS_FOR_QRY_STRING (GET_PRM (id)))
-#else
 #define PRM_PRINT_QRY_STRING(id) (PRM_IS_FOR_QRY_STRING (GET_PRM (id)))
-#endif
 
 /*
  * Other macros
@@ -1122,7 +1134,7 @@ static const SYSPRM_PARAM_VALUE NULL_SYSPRM_PARAM_VALUE = { true, {.str = NULL} 
 SYSPRM_PARAM prm_Def[] = {
   {PRM_ID_ER_LOG_DEBUG,
    PRM_NAME_ER_LOG_DEBUG,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
 #if !defined(NDEBUG)
@@ -1225,7 +1237,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_IO_LOCKF_ENABLE,
    PRM_NAME_IO_LOCKF_ENABLE,
-   (PRM_FOR_SERVER | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = true}},
@@ -1581,7 +1593,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_LOG_SWEEP_CLEAN,
    PRM_NAME_LOG_SWEEP_CLEAN,
-   (PRM_FOR_SERVER | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = true}},
@@ -1603,7 +1615,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_WS_MEMORY_REPORT,
    PRM_NAME_WS_MEMORY_REPORT,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -1658,7 +1670,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_QO_DUMP,
    PRM_NAME_QO_DUMP,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -1704,7 +1716,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_RESET_TR_PARSER,
    PRM_NAME_RESET_TR_PARSER,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 10}},
@@ -1834,7 +1846,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_INSERT_MODE,
    PRM_NAME_INSERT_MODE,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 1 + 2}},
@@ -1858,7 +1870,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HOSTVAR_LATE_BINDING,
    PRM_NAME_HOSTVAR_LATE_BINDING,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -1966,7 +1978,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) prm_io_pages_to_size},
   {PRM_ID_PB_SYNC_ON_NFLUSH,
    PRM_NAME_PB_SYNC_ON_NFLUSH,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_DEPRECATED | PRM_RELOADABLE),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_DEPRECATED | PRM_RELOADABLE | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 200}},
@@ -2006,7 +2018,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_ORACLE_STYLE_OUTERJOIN,
    PRM_NAME_ORACLE_STYLE_OUTERJOIN,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -2018,7 +2030,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_ANSI_QUOTES,
    PRM_NAME_ANSI_QUOTES,
-   (PRM_FOR_CLIENT | PRM_TEST_CHANGE),
+   (PRM_FOR_CLIENT | PRM_TEST_CHANGE | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = true}},
@@ -2064,7 +2076,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_PIPES_AS_CONCAT,
    PRM_NAME_PIPES_AS_CONCAT,
-   (PRM_FOR_CLIENT | PRM_TEST_CHANGE),
+   (PRM_FOR_CLIENT | PRM_TEST_CHANGE | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = true}},
@@ -2075,7 +2087,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_MYSQL_TRIGGER_CORRELATION_NAMES,
    PRM_NAME_MYSQL_TRIGGER_CORRELATION_NAMES,
-   (PRM_FOR_CLIENT | PRM_TEST_CHANGE),
+   (PRM_FOR_CLIENT | PRM_TEST_CHANGE | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -2087,7 +2099,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_REQUIRE_LIKE_ESCAPE_CHARACTER,
    PRM_NAME_REQUIRE_LIKE_ESCAPE_CHARACTER,
-   (PRM_FOR_CLIENT | PRM_TEST_CHANGE | PRM_FOR_QRY_STRING),
+   (PRM_FOR_CLIENT | PRM_TEST_CHANGE | PRM_FOR_QRY_STRING | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -2192,7 +2204,7 @@ SYSPRM_PARAM prm_Def[] = {
 
   {PRM_ID_LIKE_TERM_SELECTIVITY,
    PRM_NAME_LIKE_TERM_SELECTIVITY,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_FLOAT,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.f = 0.1f}},
@@ -2227,7 +2239,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_SUPPRESS_FSYNC,
    PRM_NAME_SUPPRESS_FSYNC,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 0}},
@@ -2285,7 +2297,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_DBFILES_PROTECT,
    PRM_NAME_DBFILES_PROTECT,
-   (PRM_FOR_SERVER | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -2687,7 +2699,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_APPLYLOGDB_RETRY_ERROR_LIST,
    PRM_NAME_HA_APPLYLOGDB_RETRY_ERROR_LIST,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER_LIST,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.integer_list = NULL}},
@@ -2698,7 +2710,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_APPLYLOGDB_IGNORE_ERROR_LIST,
    PRM_NAME_HA_APPLYLOGDB_IGNORE_ERROR_LIST,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER_LIST,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.integer_list = NULL}},
@@ -2709,7 +2721,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_APPLYLOGDB_LOG_WAIT_TIME_IN_SECS,
    PRM_NAME_HA_APPLYLOGDB_LOG_WAIT_TIME_IN_SECS,
-   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = -1}},
@@ -2720,7 +2732,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_SQL_LOGGING,
    PRM_NAME_HA_SQL_LOGGING,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -2731,7 +2743,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_SQL_LOG_MAX_SIZE_IN_MB,
    PRM_NAME_HA_SQL_LOG_MAX_SIZE_IN_MB,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 50}},
@@ -2742,7 +2754,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_COPY_LOG_MAX_ARCHIVES,
    PRM_NAME_HA_COPY_LOG_MAX_ARCHIVES,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 1}},
@@ -2764,7 +2776,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_REPLICA_DELAY_IN_SECS,
    PRM_NAME_HA_REPLICA_DELAY,
-   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_TIME_UNIT | PRM_DIFFER_UNIT),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_TIME_UNIT | PRM_DIFFER_UNIT | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 0}},
@@ -2775,7 +2787,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) prm_sec_to_msec},
   {PRM_ID_HA_REPLICA_TIME_BOUND,
    PRM_NAME_HA_REPLICA_TIME_BOUND,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_STRING,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.str = NULL}},
@@ -2809,7 +2821,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) prm_sec_to_msec},
   {PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS,
    PRM_NAME_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 500}},
@@ -3092,7 +3104,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_XASL_DEBUG_DUMP,
    PRM_NAME_XASL_DEBUG_DUMP,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -3125,7 +3137,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL,
    PRM_NAME_REMOVE_LOG_ARCHIVES_INTERVAL,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 0}},
@@ -3257,7 +3269,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_MNT_WAITING_THREAD,
    PRM_NAME_MNT_WAITING_THREAD,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 0}},
@@ -3384,7 +3396,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_UNICODE_INPUT_NORMALIZATION,
    PRM_NAME_UNICODE_INPUT_NORMALIZATION,
-   (PRM_FOR_CLIENT | PRM_TEST_CHANGE),
+   (PRM_FOR_CLIENT | PRM_TEST_CHANGE | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -3395,7 +3407,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_UNICODE_OUTPUT_NORMALIZATION,
    PRM_NAME_UNICODE_OUTPUT_NORMALIZATION,
-   (PRM_FOR_CLIENT | PRM_TEST_CHANGE),
+   (PRM_FOR_CLIENT | PRM_TEST_CHANGE | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -3542,7 +3554,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_MAX_RECURSION_SQL_DEPTH,
    PRM_NAME_MAX_RECURSION_SQL_DEPTH,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 400}},
@@ -3614,7 +3626,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_OPTIMIZER_ENABLE_MERGE_JOIN,
    PRM_NAME_OPTIMIZER_ENABLE_MERGE_JOIN,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -3953,7 +3965,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_OBJECT_PRINT_FORMAT_OID,
    PRM_NAME_OBJECT_PRINT_FORMAT_OID,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -4069,7 +4081,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_FAULT_INJECTION_IDS,
    PRM_NAME_FAULT_INJECTION_IDS,
-   (PRM_USER_CHANGE | PRM_FOR_SERVER | PRM_HIDDEN),
+   (PRM_USER_CHANGE | PRM_FOR_SERVER | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER_LIST,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.integer_list = NULL}},
@@ -4104,7 +4116,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_REPL_FILTER_TYPE,
    PRM_NAME_HA_REPL_FILTER_TYPE,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_KEYWORD,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = REPL_FILTER_NONE}},
@@ -4116,7 +4128,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_REPL_FILTER_FILE,
    PRM_NAME_HA_REPL_FILTER_FILE,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_STRING,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.str = (char *) ""}},
@@ -4780,7 +4792,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_DDL_AUDIT_LOG,
    PRM_NAME_DDL_AUDIT_LOG,
-   (PRM_FOR_CLIENT),
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER),	/* the server writes the audit log of its driver sessions */
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -4791,7 +4803,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_DDL_AUDIT_LOG_SIZE,
    PRM_NAME_DDL_AUDIT_LOG_SIZE,
-   (PRM_FOR_CLIENT | PRM_SIZE_UNIT),
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_SIZE_UNIT),
    PRM_BIGINT,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.bi = 10485760ULL /* 10M */ }},
@@ -4990,7 +5002,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_SQL_LOG_PATH,
    PRM_NAME_HA_SQL_LOG_PATH,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_STRING,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.str = NULL}},
@@ -5038,7 +5050,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_SQL_LOG_MAX_COUNT,
    PRM_NAME_HA_SQL_LOG_MAX_COUNT,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 2}},
@@ -5152,7 +5164,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_STORED_PROCEDURE_DUMP_ICODE,
    PRM_NAME_STORED_PROCEDURE_DUMP_ICODE,
-   (PRM_FOR_CLIENT | PRM_FOR_SESSION | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_FOR_PL_CONTEXT),
+   (PRM_FOR_CLIENT | PRM_FOR_SESSION | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_FOR_PL_CONTEXT | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -5537,7 +5549,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HOSTVAR_PEEKING,
    PRM_NAME_HOSTVAR_PEEKING,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -5549,7 +5561,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_DEFAULT_HISTOGRAM_BUCKET_COUNT,
    PRM_NAME_DEFAULT_HISTOGRAM_BUCKET_COUNT,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 300}},
@@ -5686,7 +5698,7 @@ SYSPRM_PARAM prm_Def[] = {
    * sessions that turn it on share their entries among themselves, as the statements with a BIND_SENSITIVE hint do. */
   {PRM_ID_PLAN_CACHE_BIND_SENSITIVITY,
    PRM_NAME_PLAN_CACHE_BIND_SENSITIVITY,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -5716,7 +5728,7 @@ SYSPRM_PARAM prm_Def[] = {
    * equals the former 32768 on every page size. */
   {PRM_ID_COST_SEQ_PAGE,
    PRM_NAME_COST_SEQ_PAGE,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_FLOAT,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.f = 1.0f}},
@@ -5728,7 +5740,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_COST_RANDOM_PAGE,
    PRM_NAME_COST_RANDOM_PAGE,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_FLOAT,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.f = 1.0f}},
@@ -5740,7 +5752,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_COST_CPU_TUPLES_PER_PAGE,
    PRM_NAME_COST_CPU_TUPLES_PER_PAGE,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 400}},
@@ -5752,7 +5764,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_COST_EFFECTIVE_CACHE_PAGES,
    PRM_NAME_COST_EFFECTIVE_CACHE_PAGES,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 32768}},
@@ -5764,7 +5776,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_COST_HEAP_FETCH_PER_OID,
    PRM_NAME_COST_HEAP_FETCH_PER_OID,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 5}},
@@ -5778,7 +5790,7 @@ SYSPRM_PARAM prm_Def[] = {
    * bind values; 0 turns the feature off. The client-side compile chooses among them. */
   {PRM_ID_PLAN_CACHE_BIND_VARIANTS,
    PRM_NAME_PLAN_CACHE_BIND_VARIANTS,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 5}},
@@ -5808,7 +5820,7 @@ SYSPRM_PARAM prm_Def[] = {
    * PRM_FOR_QRY_STRING parameter. */
   {PRM_ID_ROW_SNAPSHOT_MAX_ROWS,
    PRM_NAME_ROW_SNAPSHOT_MAX_ROWS,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 0}},
@@ -5929,9 +5941,34 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
+  {PRM_ID_RESERVED_DBA_CLIENTS,
+   PRM_NAME_RESERVED_DBA_CLIENTS,
+   (PRM_FOR_SERVER),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 3}},
+   {false, {.i = 3}},
+   {false, {.i = 100}},
+   {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* the server memory limit over the process's VmRSS+VmSwap: 0 for none */
+  {PRM_ID_MAX_SERVER_MEMORY_SIZE,
+   PRM_NAME_MAX_SERVER_MEMORY_SIZE,
+   (PRM_FOR_SERVER | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 0}},
+   {false, {.bi = 0}},
+   {false, {.bi = DB_BIGINT_MAX}},
+   {false, {.bi = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
   {PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
    PRM_NAME_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN | PRM_FOR_SESSION | PRM_CLIENT_COMPILE),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 60}},
@@ -5999,7 +6036,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_WRITESET_TRACE_LEVEL,
    PRM_NAME_HA_WRITESET_TRACE_LEVEL,
-   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_FOR_HA | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_FOR_HA | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 0}},
@@ -6010,7 +6047,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_APPLY_WORKER_COUNT,
    PRM_NAME_HA_APPLY_WORKER_COUNT,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
@@ -6082,28 +6119,7 @@ static const int *PARAM_VALUE_SHARE[] = {
 };
 
 
-#if defined (CS_MODE)
-/*
- * Session parameters should be cached with the default values or the values
- * loaded from cubrid.conf file. When a new client connects to CAS, it should
- * reload these parameters (because some may be changed by previous clients)
- */
-SESSION_PARAM *cached_session_parameters = NULL;
-#endif /* CS_MODE */
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-/*
- * session parameter values of the sub-client of the current thread (see sysprm_set_sub_client_session_parameters ())
- *
- * TODO: It is read by prm_get_* () for every session parameter, and in a shared library each access may call
- *       __tls_get_addr () (general-dynamic TLS model). If it matters on hot paths (e.g., parser, type conversion),
- *       consider __attribute__ ((tls_model ("initial-exec"))) for this variable only. It is small (a pointer), so
- *       it fits in the static TLS surplus even when libcubridcs is loaded by dlopen () (e.g., the cubrid utility).
- *       Do not apply initial-exec to the whole library for that reason.
- */
-CUB_THREAD_LOCAL SESSION_PARAM *sysprm_Sub_client_session_params = NULL;
-#define PRM_SUB_CLIENT_SESSION_PARAM(id) (&sysprm_Sub_client_session_params[prm_Def_session_idx[(id)]])
-#endif
 
 /*
  * Keyword searches do a intl_mbs_ncasecmp(), using the LENGTH OF THE TABLE KEY
@@ -6418,6 +6434,8 @@ static int prm_read_and_parse_ini_file (const char *prm_file_name, const char *d
 #if defined (SERVER_MODE)
 static void prm_ini_take_ha_node_lists (INI_TABLE * ini, const char *section, bool ignore_case, char *node_list,
 					size_t node_size, char *replica_list, size_t replica_size);
+static int prm_ini_take_client_values (INI_TABLE * ini, const char *section, bool ignore_case, bool ha_only,
+				       SYSPRM_CLIENT_VALUES * client_values, const char *file);
 #endif /* SERVER_MODE */
 static void prm_report_bad_entry (const char *key, int line, int err, const char *where);
 static SYSPRM_ERR sysprm_get_param_range (SYSPRM_PARAM * prm, void *min, void *max);
@@ -6452,9 +6470,11 @@ static void sysprm_update_flag_allocated (SYSPRM_PARAM * prm);
 static void sysprm_update_session_prm_flag_allocated (SESSION_PARAM * prm);
 
 static void sysprm_clear_sysprm_value (SYSPRM_VALUE * value, SYSPRM_DATATYPE datatype);
+#if defined (SERVER_MODE) || defined (SA_MODE)
 static char *sysprm_pack_sysprm_value (char *ptr, SYSPRM_VALUE value, SYSPRM_DATATYPE datatype);
 static int sysprm_packed_sysprm_value_length (SYSPRM_VALUE value, SYSPRM_DATATYPE datatype, int offset);
 static char *sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM_DATATYPE datatype);
+#endif /* SERVER_MODE || SA_MODE */
 
 static bool prm_set_default_internal (SYSPRM_PARAM * prm);
 static int sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag, bool duplicate);
@@ -6462,17 +6482,11 @@ static const int *sysprm_find_shared_system_parameter (SYSPRM_PARAM * prm);
 static void sysprm_release_replaced_value (void *value);
 static void sysprm_free_replaced_values (void);
 
-#if defined (SERVER_MODE) || (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
 static SYSPRM_ERR sysprm_set_session_parameter_value (SESSION_PARAM * session_parameter, SYSPRM_VALUE value);
 static SYSPRM_ERR sysprm_set_session_parameter_default (SESSION_PARAM * session_parameter, PARAM_ID prm_id);
 #endif /* SERVER_MODE */
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-static bool sysprm_set_sub_client_session_value (PARAM_ID prm_id, SYSPRM_VALUE value);
-#endif
 
-#if defined (CS_MODE)
-static void sysprm_update_cached_session_param_val (const PARAM_ID prm_id);
-#endif
 
 #if defined (SA_MODE) || defined (SERVER_MODE)
 static void init_server_timezone_parameter (void);
@@ -6595,6 +6609,33 @@ sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_D
   const SYSPRM_PARAM *prm;
   char dmarker;
   char *ptr;
+#if defined (SERVER_MODE)
+  /* the client parameters of a thin tool's paramdump are those a client process read from the files: a parameter the
+   * server shares and no session holds is the server's, whose value a user may have changed since (SET SYSTEM
+   * PARAMETERS, csql ;set), and a client process did not see that change */
+  PARAM_ID client_ids[MAX_SYSTEM_PARAMS];
+  SYSPRM_VALUE client_vals[MAX_SYSTEM_PARAMS];
+  SYSPRM_CLIENT_VALUES client_values = { client_ids, 0, client_vals, false };
+  int k = 0;
+
+  if (pmarker == 'C')
+    {
+      for (i = 0; i < MAX_SYSTEM_PARAMS; i++)
+	{
+	  prm = GET_PRM (i);
+	  if (PRM_IS_FOR_CLIENT (prm) && PRM_IS_FOR_SERVER (prm) && PRM_USER_CAN_CHANGE (prm)
+	      && !(prm->static_flag & PRM_FOR_HA) && !PRM_SESSION_VALUE (i))
+	    {
+	      client_ids[client_values.count++] = (PARAM_ID) i;
+	    }
+	}
+      if (sysprm_read_client_values (boot_db_name (), &client_values) != NO_ERROR)
+	{
+	  /* print the server's values then */
+	  client_values.count = 0;
+	}
+    }
+#endif
 
   fprintf (fp, "#\n# cubrid.conf\n#\n\n");
   fprintf (fp, "# system parameters were loaded from the files ([@section])\n");
@@ -6631,7 +6672,24 @@ sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_D
 	  continue;
 	}
 
-      prm_print (prm, buf, LINE_MAX, PRM_PRINT_NAME, PRM_PRINT_CURR_VAL);
+#if defined (SERVER_MODE)
+      /* the ids are in the order of the parameters, and the ones skipped above are passed here */
+      while (k < client_values.count && client_ids[k] < i)
+	{
+	  k++;
+	}
+      if (k < client_values.count && client_ids[k] == i)
+	{
+	  SYSPRM_PARAM client_prm = *prm;
+
+	  client_prm.value.v = client_vals[k];
+	  prm_print (&client_prm, buf, LINE_MAX, PRM_PRINT_NAME, PRM_PRINT_CURR_VAL);
+	}
+      else
+#endif
+	{
+	  prm_print (prm, buf, LINE_MAX, PRM_PRINT_NAME, PRM_PRINT_CURR_VAL);
+	}
       prm_print (prm, tmpbuf, LINE_MAX, PRM_PRINT_NONE, PRM_PRINT_DEFAULT_VAL);
 
       /* check if it is different from the default value */
@@ -6651,6 +6709,10 @@ sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_D
 	  fprintf (fp, "[%c%c] %s (%s)\n", pmarker, dmarker, buf, tmpbuf);
 	}
     }
+
+#if defined (SERVER_MODE)
+  sysprm_clear_client_values (&client_values);
+#endif
 }
 
 /*
@@ -6745,41 +6807,6 @@ sysprm_check_id_order ()
 #endif
 
 
-#if defined (CS_MODE)
-void
-sysprm_load_session_parameters ()
-{
-  int i;
-  int num_session_prms;
-  SESSION_PARAM *sprm = NULL;
-
-  /* cache session parameters */
-  if (cached_session_parameters != NULL)
-    {
-      /* free previous cache */
-      sysprm_free_session_parameters (&cached_session_parameters);
-    }
-  cached_session_parameters = sysprm_alloc_session_parameters ();
-  num_session_prms = 0;
-  for (i = 0; i < MAX_SYSTEM_PARAMS; i++)
-    {
-      if (PRM_IS_FOR_SESSION (GET_PRM (i)))
-	{
-	  assert (prm_Def_session_idx[i] == num_session_prms);
-	  sprm = &cached_session_parameters[num_session_prms++];
-	  sprm->prm_id = (PARAM_ID) i;
-	  sprm->flag = (GET_PRM (i)->dynamic_flag);
-	  sprm->datatype = GET_PRM (i)->datatype;
-	  sysprm_set_sysprm_value_from_parameter (&sprm->value, GET_PRM (i));
-	  sysprm_update_session_prm_flag_allocated (sprm);
-	}
-      else
-	{
-	  assert (prm_Def_session_idx[i] == -1);
-	}
-    }
-}
-#endif /* CS_MODE */
 
 /*
  * sysprm_load_and_init_internal - Read system parameters from the init files
@@ -6841,12 +6868,12 @@ sysprm_load_and_init_internal (const char *db_name, const char *conf_file, bool 
       base_db_name = basename ((char *) local_db_name);
     }
 
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
   if (base_db_name != NULL && reload == false)
     {
       sysprm_set_er_log_file (base_db_name);
     }
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 
   /*
    * Read installation configuration file - $CUBRID/conf/cubrid.conf
@@ -6975,23 +7002,28 @@ sysprm_load_and_init_internal (const char *db_name, const char *conf_file, bool 
 	}
     }
 
-#if defined (CS_MODE)
-  sysprm_load_session_parameters ();
-#endif /* CS_MODE */
 
 #if !defined(NDEBUG)
   /* verify flags are not incorrect or confusing */
   for (i = 0; i < MAX_SYSTEM_PARAMS; i++)
     {
       SYSPRM_PARAM *prm = GET_PRM (i);
-      if (PRM_IS_FOR_SESSION (prm) && (!PRM_IS_FOR_CLIENT (prm) || !PRM_USER_CAN_CHANGE (prm)))
+      if (PRM_IS_FOR_SESSION (prm)
+	  && (!PRM_IS_FOR_CLIENT (prm) || (!PRM_USER_CAN_CHANGE (prm) && !PRM_IS_CLIENT_COMPILE (prm))))
 	{
 	  /* session parameters can only be parameters for client that are changeable on-line */
 	  assert (0);
 	}
-      if (PRM_IS_FOR_SESSION (prm) && PRM_IS_HIDDEN (prm))
+      if (PRM_IS_FOR_SESSION (prm) && PRM_IS_HIDDEN (prm) && !PRM_IS_CLIENT_COMPILE (prm))
 	{
 	  /* hidden parameters are not allowed to use PRM_FOR_SESSION flag */
+	  assert (0);
+	}
+      if (PRM_IS_CLIENT_COMPILE (prm)
+	  && (!PRM_IS_FOR_SESSION (prm) || !PRM_IS_FOR_CLIENT (prm)
+	      || (!PRM_USER_CAN_CHANGE (prm) && !PRM_TEST_CHANGE_ONLY (prm))))
+	{
+	  /* a client-compile parameter is a client session parameter changeable on-line (or in test mode) */
 	  assert (0);
 	}
       if (PRM_CLIENT_SESSION_ONLY (prm) && (!PRM_IS_FOR_SERVER (prm) || !PRM_IS_FOR_SESSION (prm)))
@@ -7064,6 +7096,16 @@ sysprm_reload_and_init (const char *db_name, const char *conf_file)
 }
 
 #if defined (SERVER_MODE)
+/* the ini parser works in static buffers: one reader of the parameter files at a time */
+// *INDENT-OFF*
+static std::mutex prm_Ini_mutex;
+// *INDENT-ON*
+
+/* the client values this thread reads instead of the server's (sysprm_set_thread_client_values) */
+// *INDENT-OFF*
+thread_local __attribute__ ((tls_model ("initial-exec"))) const SYSPRM_CLIENT_VALUES *prm_Thread_client_values = NULL;
+// *INDENT-ON*
+
 /*
  * prm_file_stamp () - what tells whether a parameter file has changed
  *   return: false when there is no such file
@@ -7121,12 +7163,10 @@ sysprm_read_ha_node_lists (const char *db_name, char *node_list, size_t node_siz
   char conf_stamp[PATH_MAX + 128], ha_conf_stamp[PATH_MAX + 128];
   bool conf_exists, conf_read = false;
   INI_TABLE *ini;
-  /* the ini parser works in static buffers: one reader at a time. The lists the files gave are kept with the
-   * stamps of the files they were read from */
-  static std::mutex ini_mutex;
+  /* the lists the files gave are kept with the stamps of the files they were read from */
   static std::string cached_db_name, cached_conf_stamp, cached_ha_conf_stamp, cached_node_list, cached_replica_list;
   static bool cache_valid = false;
-  std::lock_guard < std::mutex > lock (ini_mutex);
+  std::lock_guard < std::mutex > lock (prm_Ini_mutex);
 
   node_list[0] = '\0';
   replica_list[0] = '\0';
@@ -7298,6 +7338,262 @@ prm_ini_take_ha_node_lists (INI_TABLE * ini, const char *section, bool ignore_ca
 	}
     }
 }
+
+/*
+ * prm_ini_take_client_values () - take a section's values of the parameters of client_values as a client process
+ *   loads them
+ *   return: NO_ERROR, or the SYSPRM_ERR of a value that is not one
+ *   ini(in): the file
+ *   section(in): the section; keys before any section are taken in every one, as prm_load_by_section () does
+ *   ignore_case(in): compare the section name without case
+ *   ha_only(in): take only the HA parameters (the HA configuration file)
+ *   client_values(in/out): the values; a later key replaces an earlier one
+ *   file(in): the file's path, for the report of a bad value
+ */
+static int
+prm_ini_take_client_values (INI_TABLE * ini, const char *section, bool ignore_case, bool ha_only,
+			    SYSPRM_CLIENT_VALUES * client_values, const char *file)
+{
+  int sec_len = (int) strlen (section);
+  const char *key;
+  SYSPRM_PARAM *prm;
+  SYSPRM_VALUE value;
+  int i, j;
+  SYSPRM_ERR error;
+
+  for (i = 0; i < ini->size; i++)
+    {
+      key = ini->key[i];
+      if (key == NULL || ini->val[i] == NULL)
+	{
+	  continue;
+	}
+
+      if (key[0] == ':')
+	{
+	  key += 1;
+	}
+      else if (prm_section_cmp (key, section, sec_len, ignore_case))
+	{
+	  key += sec_len + 1;
+	}
+      else
+	{
+	  continue;
+	}
+
+      for (j = 0; j < client_values->count; j++)
+	{
+	  prm = GET_PRM (client_values->ids[j]);
+	  if (intl_mbs_casecmp (key, prm->name) != 0)
+	    {
+	      continue;
+	    }
+	  /* a client process skips a parameter of the server only; its HA file sets the HA ones only */
+	  if ((PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_CLIENT (prm)) || (ha_only && !PRM_IS_FOR_HA (prm))
+	      || PRM_IS_OBSOLETED (prm))
+	    {
+	      break;
+	    }
+	  error = sysprm_generate_new_value (prm, ini->val[i], false, &value);
+	  if (error != PRM_ERR_NO_ERROR)
+	    {
+	      prm_report_bad_entry (key, ini->lineno[i], error, file);
+	      return error;
+	    }
+	  sysprm_clear_sysprm_value (&client_values->values[j], prm->datatype);
+	  client_values->values[j] = value;
+	  break;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * sysprm_read_client_values () - read some parameters as a client process of a database starting now would load
+ *   them: the default, then cubrid.conf, then the HA configuration file, then the environment
+ *   return: NO_ERROR, or ER_FAILED (error set) when a file cannot be read or a value is not one
+ *   db_name(in): the database, for its section of cubrid.conf
+ *   client_values(in/out): ids and count in; the values out, freed by sysprm_clear_client_values ()
+ *
+ * Note: a server thread doing an HA process's work (receiver, applier, applyinfo) reads these instead of the server's
+ *   values, loaded once at boot: the process read the files at every start. The sections and the order are those of
+ *   sysprm_load_and_init (SYSPRM_LOAD_ALL) in a client process; none of the parameters is tuned there.
+ */
+int
+sysprm_read_client_values (const char *db_name, SYSPRM_CLIENT_VALUES * client_values)
+{
+  char conf_path[PATH_MAX], ha_conf_path[PATH_MAX];
+  char host_name[CUB_MAXHOSTNAMELEN];
+  char user_name[CUB_MAXHOSTNAMELEN];
+  char section[LINE_MAX];
+  char env_name[PRM_DEFAULT_BUFFER_SIZE];
+  const char *conf_file, *ha_conf_file, *env_value, *at;
+  struct stat st;
+  INI_TABLE *ini;
+  SYSPRM_PARAM *prm;
+  SYSPRM_VALUE value;
+  int i, error = NO_ERROR;
+
+  for (i = 0; i < client_values->count; i++)
+    {
+      prm = GET_PRM (client_values->ids[i]);
+      memset (&client_values->values[i], 0, sizeof (SYSPRM_VALUE));
+      if (prm->id == PRM_ID_CALL_STACK_DUMP_ACTIVATION)
+	{
+	  /* the generator's DEFAULT of it is the list of codes a server dumps (and it parses the text in place); its
+	   * default value, a client's until the files set it, is no list */
+	  assert (PRM_GET_INTEGER_LIST (prm->default_value) == NULL);
+	  continue;
+	}
+      if (sysprm_generate_new_value (prm, PRM_VALUE_DEFAULT, false, &client_values->values[i]) != PRM_ERR_NO_ERROR)
+	{
+	  client_values->count = i;
+	  sysprm_clear_client_values (client_values);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, prm->name);
+	  return ER_FAILED;
+	}
+    }
+
+  conf_file = envvar_get ("CONF_FILE");
+  if (conf_file == NULL || conf_file[0] == '\0')
+    {
+      envvar_confdir_file (conf_path, PATH_MAX, sysprm_conf_file_name);
+      conf_file = conf_path;
+    }
+  ha_conf_file = envvar_get ("HA_CONF_FILE");
+  if (ha_conf_file == NULL || ha_conf_file[0] == '\0')
+    {
+      envvar_confdir_file (ha_conf_path, PATH_MAX, sysprm_ha_conf_file_name);
+      ha_conf_file = ha_conf_path;
+    }
+
+  {
+    std::lock_guard < std::mutex > lock (prm_Ini_mutex);
+
+    /* cubrid.conf: [common] and keys before any section, then [@db_name]; a missing file leaves the defaults */
+    if (stat (conf_file, &st) == 0)
+      {
+	ini = ini_parser_load (conf_file);
+	if (ini == NULL)
+	  {
+	    error = ER_FAILED;
+	    snprintf (section, LINE_MAX, "cannot read the parameter file %s", conf_file);
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, section);
+	  }
+	else
+	  {
+	    error = prm_ini_take_client_values (ini, "common", true, false, client_values, conf_file);
+	    if (error == NO_ERROR && db_name != NULL && db_name[0] != '\0')
+	      {
+		at = strchr (db_name, '@');
+		snprintf (section, LINE_MAX, "@%.*s", at != NULL ? (int) (at - db_name) : (int) strlen (db_name),
+			  db_name);
+		error = prm_ini_take_client_values (ini, section, false, false, client_values, conf_file);
+	      }
+	    ini_parser_free (ini);
+	  }
+      }
+
+    /* the HA configuration file: [common] and keys before any section, then [%host|*] and [%host|user] */
+    if (error == NO_ERROR && stat (ha_conf_file, &st) == 0)
+      {
+	ini = ini_parser_load (ha_conf_file);
+	if (ini == NULL)
+	  {
+	    error = ER_FAILED;
+	    snprintf (section, LINE_MAX, "cannot read the parameter file %s", ha_conf_file);
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, section);
+	  }
+	else
+	  {
+	    error = prm_ini_take_client_values (ini, "common", true, true, client_values, ha_conf_file);
+	    if (error == NO_ERROR && GETHOSTNAME (host_name, CUB_MAXHOSTNAMELEN) == 0)
+	      {
+		snprintf (section, LINE_MAX, "%%%s|*", host_name);
+		error = prm_ini_take_client_values (ini, section, true, true, client_values, ha_conf_file);
+		if (error == NO_ERROR && getlogin_r (user_name, CUB_MAXHOSTNAMELEN) == 0)
+		  {
+		    snprintf (section, LINE_MAX, "%%%s|%s", host_name, user_name);
+		    error = prm_ini_take_client_values (ini, section, true, true, client_values, ha_conf_file);
+		  }
+	      }
+	    ini_parser_free (ini);
+	  }
+      }
+  }
+  if (error != NO_ERROR)
+    {
+      sysprm_clear_client_values (client_values);
+      return ER_FAILED;
+    }
+
+  /* CUBRID_<PARAMETER>, as prm_check_environment () takes it: a bad value is reported and ignored */
+  for (i = 0; i < client_values->count; i++)
+    {
+      prm = GET_PRM (client_values->ids[i]);
+      snprintf (env_name, sizeof (env_name), "%s", prm->name);
+      ustr_upper (env_name);
+      env_value = envvar_get (env_name);
+      if (env_value == NULL || env_value[0] == '\0')
+	{
+	  continue;
+	}
+      error = sysprm_generate_new_value (prm, env_value, false, &value);
+      if (error != PRM_ERR_NO_ERROR)
+	{
+	  prm_report_bad_entry (prm->name, -1, error, env_name);
+	  continue;
+	}
+      sysprm_clear_sysprm_value (&client_values->values[i], prm->datatype);
+      client_values->values[i] = value;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * sysprm_clear_client_values () - free the values sysprm_read_client_values () read
+ */
+void
+sysprm_clear_client_values (SYSPRM_CLIENT_VALUES * client_values)
+{
+  int i;
+
+  for (i = 0; i < client_values->count; i++)
+    {
+      sysprm_clear_sysprm_value (&client_values->values[i], GET_PRM (client_values->ids[i])->datatype);
+    }
+}
+
+/*
+ * sysprm_set_thread_client_values () - this thread reads its parameters of client_values from them (only in its
+ *   client half when client_values->client_half), every other one as before; NULL ends it. The values outlive the
+ *   setting.
+ */
+void
+sysprm_set_thread_client_values (const SYSPRM_CLIENT_VALUES * client_values)
+{
+#if !defined (NDEBUG)
+  if (client_values != NULL)
+    {
+      /* prm_get_value () looks only at PRM_HA_PROCESS parameters */
+      for (int i = 0; i < client_values->count; i++)
+	{
+	  assert (GET_PRM (client_values->ids[i])->static_flag & PRM_HA_PROCESS);
+	}
+    }
+#endif
+  prm_Thread_client_values = client_values;
+}
+
+/* the client values this thread reads, NULL when none */
+const SYSPRM_CLIENT_VALUES *
+sysprm_get_thread_client_values (void)
+{
+  return prm_Thread_client_values;
+}
 #endif /* SERVER_MODE */
 
 /*
@@ -7362,21 +7658,16 @@ prm_load_by_section (INI_TABLE * ini, const char *section, bool ignore_section, 
 	  return error;
 	}
 
-#if defined (CS_MODE)
+#if !defined (SERVER_MODE) && !defined (SA_MODE)
       if (PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_CLIENT (prm))
 	{
 	  /* prm for only server */
 	  continue;
 	}
-#endif /* CS_MODE */
+#endif /* !SERVER_MODE && !SA_MODE */
 
-#if defined (SERVER_MODE)
-      if (PRM_IS_FOR_CLIENT (prm) && !PRM_IS_FOR_SERVER (prm))
-	{
-	  /* prm for only client */
-	  continue;
-	}
-#endif /* SERVER_MODE */
+      /* SERVER_MODE loads the client-only parameters too: the folded client half reads them, with the values a
+       * client reading this file had (session parameters seed every session's copy) */
 
       if (reload && !PRM_IS_RELOADABLE (prm))
 	{
@@ -7473,7 +7764,7 @@ prm_load_by_section (INI_TABLE * ini, const char *section, bool ignore_section, 
 	    }
 	}
 
-#if defined(SERVER_MODE) || defined(CS_MODE)
+#if defined(SERVER_MODE) || (!defined (SERVER_MODE) && !defined (SA_MODE))
       if (prm->id == PRM_ID_SERVER_TIMEZONE || prm->id == PRM_ID_TIMEZONE)
 	{
 	  int er_status = NO_ERROR;
@@ -8081,7 +8372,6 @@ prm_check_environment (void)
     }
 }
 
-#if !defined (SERVER_MODE)
 /*
  * sysprm_validate_escape_char_parameters () - validate escape char setting
  *
@@ -8095,7 +8385,6 @@ prm_check_environment (void)
 static SYSPRM_ERR
 sysprm_validate_escape_char_parameters (const SYSPRM_ASSIGN_VALUE * assignment_list)
 {
-  SYSPRM_PARAM *prm = NULL;
   const SYSPRM_ASSIGN_VALUE *assignment = NULL;
   bool set_require_like_escape, set_no_backslash_escape;
   bool is_require_like_escape = false, is_no_backslash_escape = false;
@@ -8120,16 +8409,15 @@ sysprm_validate_escape_char_parameters (const SYSPRM_ASSIGN_VALUE * assignment_l
       return PRM_ERR_NO_ERROR;
     }
 
+  /* the current values of this session (the folded client half's are its session's copies) */
   if (!set_no_backslash_escape)
     {
-      prm = GET_PRM (PRM_ID_NO_BACKSLASH_ESCAPES);
-      is_no_backslash_escape = PRM_GET_BOOL (prm->value);
+      is_no_backslash_escape = prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES);
     }
 
   if (!set_require_like_escape)
     {
-      prm = GET_PRM (PRM_ID_REQUIRE_LIKE_ESCAPE_CHARACTER);
-      is_require_like_escape = PRM_GET_BOOL (prm->value);
+      is_require_like_escape = prm_get_bool_value (PRM_ID_REQUIRE_LIKE_ESCAPE_CHARACTER);
     }
 
   if (is_require_like_escape == true && is_no_backslash_escape == true)
@@ -8199,7 +8487,15 @@ sysprm_validate_change_parameters (const char *data, bool check, SYSPRM_ASSIGN_V
 	  break;
 	}
 
-      if (!check || PRM_USER_CAN_CHANGE (prm) || (PRM_TEST_CHANGE_ONLY (prm) && prm_get_bool_value (PRM_ID_TEST_MODE)))
+      bool test_mode = prm_get_bool_value (PRM_ID_TEST_MODE);
+#if defined (SERVER_MODE)
+      /* Only compiler TEST_CHANGE policy follows the thin client's config. */
+      if (PRM_IS_CLIENT_COMPILE (prm) && csc_bracket_is_active () && csc_current ()->client_compile_test_mode >= 0)
+	{
+	  test_mode = csc_current ()->client_compile_test_mode != 0;
+	}
+#endif
+      if (!check || PRM_USER_CAN_CHANGE (prm) || (PRM_TEST_CHANGE_ONLY (prm) && test_mode))
 	{
 	  /* We allow changing the parameter value. */
 	}
@@ -8349,7 +8645,108 @@ sysprm_make_default_values (const char *data, char *default_val_buf, const int b
 
   return err;
 }
-#endif /* !SERVER_MODE */
+
+/* Serialize only the scalar client compiler settings. Send defaults too: a
+ * thin client with no override must not inherit the server's client settings. */
+int
+sysprm_print_client_compile_parameters (char *buffer, size_t length)
+{
+  size_t used = 0;
+
+  if (length == 0)
+    {
+      return ER_FAILED;
+    }
+  buffer[0] = '\0';
+  for (int i = 0; i < MAX_SYSTEM_PARAMS; i++)
+    {
+      SYSPRM_PARAM *prm = GET_PRM (i);
+      if (!PRM_IS_CLIENT_COMPILE (prm))
+	{
+	  continue;
+	}
+      int n;
+      const char *separator = used == 0 ? "" : ";";
+      if (PRM_IS_BOOLEAN (prm))
+	{
+	  n = snprintf (buffer + used, length - used, "%s%s=%s", separator, prm->name,
+			PRM_GET_BOOL (prm->value) ? "yes" : "no");
+	}
+      else if (PRM_IS_INTEGER (prm))
+	{
+	  n = snprintf (buffer + used, length - used, "%s%s=%d", separator, prm->name, PRM_GET_INT (prm->value));
+	}
+      else if (PRM_IS_FLOAT (prm))
+	{
+	  n = snprintf (buffer + used, length - used, "%s%s=%.9g", separator, prm->name,
+			(double) PRM_GET_FLOAT (prm->value));
+	}
+      else
+	{
+	  return ER_FAILED;
+	}
+      if (n < 0 || (size_t) n >= length - used)
+	{
+	  return ER_FAILED;
+	}
+      used += (size_t) n;
+    }
+  return NO_ERROR;
+}
+
+#if defined (SERVER_MODE)
+/* Called only for the first request of a new thin connection. Validate the
+ * complete allowlisted batch before touching any value. */
+SYSPRM_ERR
+sysprm_init_client_compile_parameters (const char *data, bool test_mode)
+{
+  char buffer[LINE_MAX], *cursor = buffer;
+  SYSPRM_ASSIGN_VALUE *assignments = NULL;
+  SYSPRM_ERR error;
+
+  if (data == NULL || data[0] == '\0' || (size_t) strlen (data) >= sizeof (buffer))
+    {
+      return PRM_ERR_BAD_VALUE;
+    }
+  strcpy (buffer, data);
+  do
+    {
+      char *name = NULL, *value = NULL;
+      error = (SYSPRM_ERR) prm_get_next_param_value (&cursor, &name, &value);
+      if (error != PRM_ERR_NO_ERROR || name == NULL || value == NULL)
+	{
+	  return error == PRM_ERR_NO_ERROR ? (SYSPRM_ERR) PRM_ERR_BAD_VALUE : error;
+	}
+      SYSPRM_PARAM *prm = prm_find (name, NULL);
+      if (prm == NULL || !PRM_IS_CLIENT_COMPILE (prm)
+	  || session_get_session_parameter (thread_get_thread_entry_info (), prm->id) == NULL)
+	{
+	  return PRM_ERR_CANNOT_CHANGE;
+	}
+    }
+  while (cursor != NULL && *cursor != '\0');
+
+  error = sysprm_validate_change_parameters (data, false, &assignments);
+  if (error != PRM_ERR_NO_ERROR)
+    {
+      return error;
+    }
+  for (SYSPRM_ASSIGN_VALUE * a = assignments; a != NULL; a = a->next)
+    {
+      error = (SYSPRM_ERR) sysprm_set_value_internal (GET_PRM (a->prm_id), a->value, true, true);
+      if (error != PRM_ERR_NO_ERROR)
+	{
+	  break;
+	}
+    }
+  if (error == PRM_ERR_NO_ERROR)
+    {
+      csc_current ()->client_compile_test_mode = test_mode ? 1 : 0;
+    }
+  sysprm_free_assign_values (&assignments);
+  return error;
+}
+#endif /* SERVER_MODE */
 
 /*
  * sysprm_change_parameter_values () - update system parameter values
@@ -8370,8 +8767,8 @@ sysprm_change_parameter_values (const SYSPRM_ASSIGN_VALUE * assignments, bool ch
   for (; assignments != NULL; assignments = assignments->next)
     {
       prm = GET_PRM (assignments->prm_id);
-#if defined (CS_MODE)
-      if (check)
+#if defined (SERVER_MODE)
+      if (check && SYSPRM_IS_CLIENT_HALF ())
 	{
 	  if (!PRM_IS_FOR_CLIENT (prm))
 	    {
@@ -8381,7 +8778,7 @@ sysprm_change_parameter_values (const SYSPRM_ASSIGN_VALUE * assignments, bool ch
 	}
 #endif
 #if defined (SERVER_MODE)
-      if (check)
+      else if (check)
 	{
 	  if (!PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_SESSION (prm))
 	    {
@@ -9013,25 +9410,27 @@ sysprm_obtain_parameters (char *data, SYSPRM_ASSIGN_VALUE ** prm_values_ptr)
 	  error = PRM_ERR_UNKNOWN_PARAM;
 	  break;
 	}
-      else if (prm->value.is_null == true)
+#if defined (SERVER_MODE)
+      /* The folded client reads the same session value that SET updates, for
+       * PRM_CLIENT_SESSION parameters too. Keep this view local to GET. */
+      SYSPRM_PARAM session_prm = *prm;
+      if (csc_bracket_is_active () && PRM_IS_FOR_SESSION (prm) && BO_IS_SERVER_RESTARTED ())
+	{
+	  SESSION_PARAM *value = session_get_session_parameter (thread_get_thread_entry_info (), prm->id);
+	  if (value != NULL)
+	    {
+	      session_prm.value.v = value->value;
+	      session_prm.value.is_null = false;
+	      prm = &session_prm;
+	    }
+	}
+#endif
+      if (prm->value.is_null == true)
 	{
 	  error = PRM_ERR_NO_VALUE;
 	  break;
 	}
 
-#if defined (CS_MODE)
-      if (!PRM_IS_FOR_CLIENT (prm) && !PRM_IS_FOR_SERVER (prm))
-	{
-	  error = PRM_ERR_CANNOT_CHANGE;
-	  break;
-	}
-
-      if ((PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_CLIENT (prm)) || PRM_IS_GET_SERVER (prm))
-	{
-	  /* have to read the value on server */
-	  scope_error = PRM_ERR_NOT_FOR_CLIENT;
-	}
-#endif /* CS_MODE */
 
       /* create a SYSPRM_ASSING_VALUE object to store parameter value */
       prm_value = (SYSPRM_ASSIGN_VALUE *) malloc (sizeof (SYSPRM_ASSIGN_VALUE));
@@ -9044,32 +9443,7 @@ sysprm_obtain_parameters (char *data, SYSPRM_ASSIGN_VALUE ** prm_values_ptr)
       memset (prm_value, 0x00, sizeof (SYSPRM_ASSIGN_VALUE));
       prm_value->prm_id = prm->id;
 
-#if defined (CS_MODE)
-      if (PRM_IS_FOR_CLIENT (prm))
-	{
-	  /* set the value here */
-#if defined (MULTI_CONN_TO_A_SERVER)
-	  if (PRM_SUB_CLIENT_SESSION (prm->id))
-	    {
-	      /* the value of the session of the sub-client of this thread */
-	      SYSPRM_PARAM sub_client_prm = *prm;
-
-	      sub_client_prm.value.v = PRM_SUB_CLIENT_SESSION_PARAM (prm->id)->value;
-	      sysprm_set_sysprm_value_from_parameter (&prm_value->value, &sub_client_prm);
-	    }
-	  else
-#endif
-	    {
-	      sysprm_set_sysprm_value_from_parameter (&prm_value->value, prm);
-	    }
-	}
-      else
-	{
-	  memset (&prm_value->value, 0, sizeof (SYSPRM_VALUE));
-	}
-#else /* CS_MODE */
       sysprm_set_sysprm_value_from_parameter (&prm_value->value, prm);
-#endif /* !CS_MODE */
 
       /* append prm_value to prm_value_list */
       if (prm_value_list != NULL)
@@ -9100,7 +9474,7 @@ sysprm_obtain_parameters (char *data, SYSPRM_ASSIGN_VALUE ** prm_values_ptr)
   return error;
 }
 
-#if !defined(CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * xsysprm_change_server_parameters () - changes parameter values on server
  *
@@ -9245,7 +9619,7 @@ cleanup:
   sysprm_free_assign_values (&pl_ctx_values);
   return NULL;
 }
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 
 /*
  * sysprm_get_param_range - returns the minimum and maximum value for a SYSPRM_PARAM
@@ -9376,6 +9750,23 @@ sysprm_get_range (PARAM_ID param_id, void *min, void *max)
       assert (GET_PRM (param_id)->get_dup != NULL);
     }
   return sysprm_get_param_range (GET_PRM (param_id), min, max);
+}
+
+/*
+ * sysprm_param_is_set - was the parameter explicitly set (conf or SET),
+ *                       as opposed to carrying its compiled-in default?
+ *   return: true if set
+ *   param_id (in): parameter id
+ */
+bool
+sysprm_param_is_set (PARAM_ID param_id)
+{
+  if (param_id < PRM_FIRST_ID || param_id > PRM_LAST_ID)
+    {
+      return false;
+    }
+
+  return PRM_IS_SET (GET_PRM (param_id)) != 0;
 }
 
 /*
@@ -9721,8 +10112,8 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
       assert (prm->set_dup != NULL);
     }
 
-#if defined (CS_MODE)
-  if (check)
+#if defined (SERVER_MODE)
+  if (check && SYSPRM_IS_CLIENT_HALF ())
     {
       /* check the scope of parameter */
       if (PRM_IS_FOR_CLIENT (prm))
@@ -9752,10 +10143,9 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	    }
 	}
     }
-#endif /* CS_MODE */
-
+#endif /* (!SERVER_MODE && !SA_MODE) || SERVER_MODE */
 #if defined (SERVER_MODE)
-  if (check)
+  else if (check)
     {
       if (!PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_SESSION (prm))
 	{
@@ -9776,8 +10166,8 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
     {
       set_min = true;
     }
-#if defined(CS_MODE)
-  if (!set_default)
+#if defined (SERVER_MODE)
+  if (!set_default && SYSPRM_IS_CLIENT_HALF ())
     {
       if (prm->id == PRM_ID_INTL_NUMBER_LANG || prm->id == PRM_ID_INTL_DATE_LANG)
 	{
@@ -10408,22 +10798,6 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
    * on server */
 #endif /* SERVER_MODE */
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  if (PRM_SUB_CLIENT_SESSION (prm->id))
-    {
-      /* update the session parameter of the sub-client of this thread, not prm_Def shared with the other clients */
-      (void) sysprm_set_session_parameter_value (PRM_SUB_CLIENT_SESSION_PARAM (prm->id), value);
-
-      /* Set the cached parsed session timezone region of the sub-client of this thread */
-      if (prm->id == PRM_ID_TIMEZONE
-	  && tz_str_to_region (value.str, strlen (value.str), tz_get_sub_client_tz_region_session ()) != NO_ERROR)
-	{
-	  return PRM_ERR_BAD_PARAM;
-	}
-
-      return PRM_ERR_NO_ERROR;
-    }
-#endif
 
   sysprm_set_system_parameter_value (prm, value, set_flag);
 
@@ -10712,13 +11086,6 @@ prm_set_default (SYSPRM_PARAM * prm)
       return ER_FAILED;
     }
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  if (PRM_SUB_CLIENT_SESSION (prm->id))
-    {
-      /* set a copy of the default value to the session parameter of the sub-client of this thread */
-      return sysprm_set_value_internal (prm, prm->default_value.v, false, true);
-    }
-#endif
 
   if (!prm_set_default_internal (prm))
     {
@@ -11417,31 +11784,8 @@ prm_tune_parameters (void)
 
   return;
 }
-#endif /* CS_MODE */
+#endif /* SA_MODE || SERVER_MODE */
 
-#if defined (CS_MODE)
-/*
- * sysprm_tune_client_parameters () - Synchronize system parameters marked
- *				      with PRM_FORCE_SERVER flag with server.
- *
- * return : void.
- */
-void
-sysprm_tune_client_parameters (void)
-{
-  SYSPRM_ASSIGN_VALUE *force_server_values = NULL;
-
-  /* get values from server */
-  if (sysprm_get_force_server_parameters (&force_server_values) == NO_ERROR && force_server_values != NULL)
-    {
-      /* update system parameters on client */
-      sysprm_change_parameter_values (force_server_values, false, true);
-    }
-
-  /* free list of assign_values */
-  sysprm_free_assign_values (&force_server_values);
-}
-#endif /* CS_MODE */
 
 int
 prm_get_master_port_id (void)
@@ -11646,28 +11990,62 @@ prm_get_name (PARAM_ID prm_id)
  *	 conn_entry->session_parameters is returned instead of the value
  *	 from prm_Def array.
  */
+#if defined (SERVER_MODE)
+/*
+ * sysprm_get_session_value () - the session's copy of a session parameter, or NULL for the process value
+ *
+ * return		 : session parameter or NULL
+ * prm_id (in)		 : parameter id
+ * client_half_only (in) : the session copy belongs to the folded client half only (a bracket in the client hat);
+ *			   the server half keeps the process value
+ */
+static SESSION_PARAM *
+sysprm_get_session_value (PARAM_ID prm_id, bool client_half_only)
+{
+  if (!PRM_SESSION_VALUE (prm_id) || !BO_IS_SERVER_RESTARTED ())
+    {
+      return NULL;
+    }
+
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  if (client_half_only)
+    {
+      if (!csc_bracket_is_active () || db_on_server)
+	{
+	  return NULL;
+	}
+      if (thread_p->conn_entry == NULL || thread_p->conn_entry->session_p == NULL)
+	{
+	  /* a client boot before its session exists reads the process value, as the CS client did before it
+	   * received its session parameters */
+	  return NULL;
+	}
+    }
+  return session_get_session_parameter (thread_p, prm_id);
+}
+#endif /* SERVER_MODE */
+
 SYSPRM_VALUE *
 prm_get_value (PARAM_ID prm_id)
 {
   assert (prm_id <= PRM_LAST_ID);
 #if defined (SERVER_MODE)
-  THREAD_ENTRY *thread_p;
-
-  if (PRM_SERVER_SESSION (prm_id) && BO_IS_SERVER_RESTARTED ())
+  /* a parameter of an HA process, read by the code that does the process's work */
+  if ((GET_PRM (prm_id)->static_flag & PRM_HA_PROCESS) && prm_Thread_client_values != NULL
+      && !(prm_Thread_client_values->client_half && db_on_server))
     {
-      SESSION_PARAM *sprm;
-      thread_p = thread_get_thread_entry_info ();
-      sprm = session_get_session_parameter (thread_p, prm_id);
-      if (sprm)
+      for (int i = 0; i < prm_Thread_client_values->count; i++)
 	{
-	  return &(sprm->value);
+	  if (prm_Thread_client_values->ids[i] == prm_id)
+	    {
+	      return &prm_Thread_client_values->values[i];
+	    }
 	}
     }
-#endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  if (PRM_SUB_CLIENT_SESSION (prm_id))
+  SESSION_PARAM *sprm = sysprm_get_session_value (prm_id, PRM_CLIENT_ONLY_SESSION (prm_id));
+  if (sprm != NULL)
     {
-      return &(PRM_SUB_CLIENT_SESSION_PARAM (prm_id)->value);
+      return &(sprm->value);
     }
 #endif
 
@@ -11690,30 +12068,6 @@ prm_get_value (PARAM_ID prm_id)
   return NULL;
 }
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-/*
- * sysprm_set_sub_client_session_value () - set a session parameter of the sub-client of this thread
- *
- * return      : true if prm_id is a session parameter of the sub-client of this thread and the value is set to it,
- *		 false otherwise (the caller sets prm_Def)
- * prm_id (in) : parameter id
- * value (in)  : new value; a string or an integer list is owned by the parameter, as prm_set_*_value () does
- *
- * Note: prm_get_* () reads the session parameters of a sub-client from sysprm_Sub_client_session_params, so
- *	 prm_set_*_value () must write them there too, not to prm_Def shared with the other connections.
- */
-static bool
-sysprm_set_sub_client_session_value (PARAM_ID prm_id, SYSPRM_VALUE value)
-{
-  if (!PRM_SUB_CLIENT_SESSION (prm_id))
-    {
-      return false;
-    }
-
-  (void) sysprm_set_session_parameter_value (PRM_SUB_CLIENT_SESSION_PARAM (prm_id), value);
-  return true;
-}
-#endif
 
 /*
  * prm_set_integer_value () - set a new value to a parameter of type integer
@@ -11730,13 +12084,13 @@ prm_set_integer_value (PARAM_ID prm_id, int value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_INTEGER (GET_PRM (prm_id)) || PRM_IS_KEYWORD (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+#if defined (SERVER_MODE)
   {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.i = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
+    /* the folded client half writes where it reads: its session's copy */
+    SESSION_PARAM *sprm = sysprm_get_session_value (prm_id, true);
+    if (sprm != NULL)
       {
+	sprm->value.i = value;
 	return;
       }
   }
@@ -11760,13 +12114,13 @@ prm_set_bool_value (PARAM_ID prm_id, bool value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_BOOLEAN (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+#if defined (SERVER_MODE)
   {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.b = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
+    /* the folded client half writes where it reads: its session's copy */
+    SESSION_PARAM *sprm = sysprm_get_session_value (prm_id, true);
+    if (sprm != NULL)
       {
+	sprm->value.b = value;
 	return;
       }
   }
@@ -11790,13 +12144,13 @@ prm_set_float_value (PARAM_ID prm_id, float value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_FLOAT (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+#if defined (SERVER_MODE)
   {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.f = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
+    /* the folded client half writes where it reads: its session's copy */
+    SESSION_PARAM *sprm = sysprm_get_session_value (prm_id, true);
+    if (sprm != NULL)
       {
+	sprm->value.f = value;
 	return;
       }
   }
@@ -11820,17 +12174,6 @@ prm_set_string_value (PARAM_ID prm_id, char *value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_STRING (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.str = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
-      {
-	return;
-      }
-  }
-#endif
 
 #if defined (SERVER_MODE)
   /* from reading the old value to keeping it: two changes at the same time must not take the same old value */
@@ -11867,17 +12210,6 @@ prm_set_integer_list_value (PARAM_ID prm_id, int *value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_INTEGER_LIST (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.integer_list = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
-      {
-	return;
-      }
-  }
-#endif
 
 #if defined (SERVER_MODE)
   /* from reading the old value to keeping it: two changes at the same time must not take the same old value */
@@ -11969,17 +12301,6 @@ prm_set_bigint_value (PARAM_ID prm_id, UINT64 value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_BIGINT (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.bi = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
-      {
-	return;
-      }
-  }
-#endif
 
   PRM_GET_BIGINT (GET_PRM (prm_id)->value) = value;
 
@@ -12058,23 +12379,6 @@ sysprm_find_fi_code_in_integer_list (PARAM_ID prm_id, int fi_code)
 static void
 sysprm_update_flag_different (SYSPRM_PARAM * prm)
 {
-#if defined (CS_MODE)
-  if (!PRM_IS_FOR_QRY_STRING (prm) && !PRM_IS_FOR_HA_CONTEXT (prm))
-    {
-      /* nothing to do */
-      return;
-    }
-
-  /* compare current value with default value and update PRM_DIFFERENT bit */
-  if (sysprm_compare_values (prm) != 0)
-    {
-      PRM_SET_BIT (PRM_DIFFERENT, prm->dynamic_flag);
-    }
-  else
-    {
-      PRM_CLEAR_BIT (PRM_DIFFERENT, prm->dynamic_flag);
-    }
-#endif /* CS_MODE */
 }
 
 #if defined(UNUSED_FUNCTIONS)
@@ -12205,6 +12509,82 @@ sysprm_alloc_session_parameters (void)
   return result;
 }
 
+#if defined (SERVER_MODE)
+/*
+ * sysprm_alloc_session_parameters_from_defaults () - allocates a session
+ *		parameter array filled from this process's current parameter
+ *		values.
+ *
+ * return : NULL or pointer to array of session parameters
+ *
+ * the in-process client has no network handshake to deliver its
+ * session parameters, so it builds them from the live (server) values.
+ */
+SESSION_PARAM *
+sysprm_alloc_session_parameters_from_defaults (void)
+{
+  SESSION_PARAM *prms;
+  SESSION_PARAM *sprm;
+  int i, n = 0;
+
+  prms = sysprm_alloc_session_parameters ();
+  if (prms == NULL)
+    {
+      return NULL;
+    }
+
+  for (i = 0; i < MAX_SYSTEM_PARAMS; i++)
+    {
+      if (PRM_IS_FOR_SESSION (GET_PRM (i)))
+	{
+	  assert (prm_Def_session_idx[i] == n);
+	  sprm = &prms[n++];
+	  sprm->prm_id = (PARAM_ID) i;
+	  sprm->flag = (GET_PRM (i)->dynamic_flag);
+	  sprm->datatype = GET_PRM (i)->datatype;
+	  sysprm_set_sysprm_value_from_parameter (&sprm->value, GET_PRM (i));
+	  if (sprm->datatype == PRM_STRING && sprm->value.str == NULL
+	      && (i == PRM_ID_TIMEZONE || i == PRM_ID_INTL_DATE_LANG || i == PRM_ID_INTL_NUMBER_LANG
+		  || i == PRM_ID_INTL_COLLATION))
+	    {
+	      if (PRM_GET_STRING (GET_PRM (i)->value) != NULL)
+		{
+		  /* Copying an explicit value failed; do not replace it with a default. */
+		  sysprm_free_session_parameters (&prms);
+		  return NULL;
+		}
+	      /* The in-process client skips boot_client_initialize's intl defaults.
+	       * Resolve them from the DB language for this session, without
+	       * modifying the process defaults or overriding configured values. */
+	      const char *default_value;
+	      if (i == PRM_ID_TIMEZONE)
+		{
+		  default_value = tz_get_system_timezone ();
+		}
+	      else if (i == PRM_ID_INTL_COLLATION)
+		{
+		  default_value = lang_get_collation_name (LANG_GET_BINARY_COLLATION (LANG_SYS_CODESET));
+		}
+	      else
+		{
+		  default_value = lang_get_Lang_name ();
+		}
+	      sprm->value.str = strdup (default_value);
+	      if (sprm->value.str == NULL)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (default_value) + 1);
+		  sysprm_free_session_parameters (&prms);
+		  return NULL;
+		}
+	    }
+	  sysprm_update_session_prm_flag_allocated (sprm);
+	}
+    }
+
+  return prms;
+}
+#endif /* SERVER_MODE */
+
 /*
  * sysprm_free_session_parameters () - free session parameter array
  *
@@ -12233,107 +12613,9 @@ sysprm_free_session_parameters (SESSION_PARAM ** session_parameters_ptr)
   free_and_init (*session_parameters_ptr);
 }
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-/*
- * sysprm_set_sub_client_session_parameters () - set the session parameter values of the sub-client of this thread
- *
- * return : NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
- * session_params (in) : session parameter values (an array of NUM_SESSION_PRM entries)
- *
- * Note: The values are copied into the thread-local sysprm_Sub_client_session_params, which is used instead of
- *	 prm_Def for the session parameters on this thread, like the session parameters of a connection on server.
- *	 prm_Def is shared with the main client and the other sub-clients, so it must not be changed by a sub-client.
- */
-int
-sysprm_set_sub_client_session_parameters (const SESSION_PARAM * session_params)
-{
-  SESSION_PARAM *params;
-  int i;
-  char *timezone;
 
-  assert (session_params != NULL);
-
-  params = sysprm_alloc_session_parameters ();
-  if (params == NULL)
-    {
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  for (i = 0; i < NUM_SESSION_PRM; i++)
-    {
-      params[i].prm_id = session_params[i].prm_id;
-      params[i].flag = session_params[i].flag;
-      params[i].datatype = session_params[i].datatype;
-      PRM_CLEAR_BIT (PRM_ALLOCATED, params[i].flag);
-
-      /* duplicate the values that need memory allocation */
-      if (params[i].datatype == PRM_STRING)
-	{
-	  if (session_params[i].value.str != NULL)
-	    {
-	      char *str = strdup (session_params[i].value.str);
-
-	      if (str == NULL)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			  strlen (session_params[i].value.str) + 1);
-		  sysprm_free_session_parameters (&params);
-		  return ER_OUT_OF_VIRTUAL_MEMORY;
-		}
-	      params[i].value.str = str;
-	    }
-	}
-      else if (params[i].datatype == PRM_INTEGER_LIST)
-	{
-	  if (session_params[i].value.integer_list != NULL)
-	    {
-	      size_t size = (session_params[i].value.integer_list[0] + 1) * sizeof (int);
-	      int *list = (int *) malloc (size);
-
-	      if (list == NULL)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-		  sysprm_free_session_parameters (&params);
-		  return ER_OUT_OF_VIRTUAL_MEMORY;
-		}
-	      memcpy (list, session_params[i].value.integer_list, size);
-	      params[i].value.integer_list = list;
-	    }
-	}
-      else
-	{
-	  /* no memory allocation */
-	  params[i].value = session_params[i].value;
-	}
-      sysprm_update_session_prm_flag_allocated (&params[i]);
-    }
-
-  sysprm_free_sub_client_session_parameters ();
-  sysprm_Sub_client_session_params = params;
-
-  /* Set the cached parsed session timezone region of the sub-client of this thread */
-  timezone = prm_get_string_value (PRM_ID_TIMEZONE);
-  if (timezone != NULL)
-    {
-      (void) tz_str_to_region (timezone, strlen (timezone), tz_get_sub_client_tz_region_session ());
-    }
-
-  return NO_ERROR;
-}
-
-/*
- * sysprm_free_sub_client_session_parameters () - free the session parameter values of the sub-client of this thread
- *
- * return : void
- */
-void
-sysprm_free_sub_client_session_parameters (void)
-{
-  sysprm_free_session_parameters (&sysprm_Sub_client_session_params);
-  tz_reset_sub_client_tz_region_session ();
-}
-#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
-
+/* the packed forms travel between the engine's halves only */
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * sysprm_pack_sysprm_value () - Packs a sysprm_value.
  *
@@ -12804,6 +13086,7 @@ error:
   sysprm_free_assign_values (&assign_values);
   return NULL;
 }
+#endif /* SERVER_MODE || SA_MODE */
 
 /*
  * sysprm_free_assign_values () - free a list of sysprm_assign_values.
@@ -12933,7 +13216,7 @@ sysprm_session_init_session_parameters (SESSION_PARAM ** session_parameters_ptr,
 
 #endif /* SERVER_MODE */
 
-#if defined (SERVER_MODE) || (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
 /*
  * sysprm_set_session_parameter_value - set a new value for the session
  *					parameter identified by id.
@@ -13044,7 +13327,7 @@ sysprm_set_session_parameter_default (SESSION_PARAM * session_parameter, PARAM_I
 
   return PRM_ERR_NO_ERROR;
 }
-#endif /* SERVER_MODE || (CS_MODE && MULTI_CONN_TO_A_SERVER) */
+#endif /* SERVER_MODE */
 
 /*
  * sysprm_compare_values () - compare two system parameter values
@@ -13229,33 +13512,6 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
     }
 }
 
-#if defined (CS_MODE)
-/*
- * sysprm_update_client_session_parameters () - update the session parameters
- *						stored on client from array of
- *						session parameters
- *
- * return		   : void
- * session_parameters (in) : array of session parameters
- */
-void
-sysprm_update_client_session_parameters (SESSION_PARAM * session_parameters)
-{
-  int i;
-
-  if (session_parameters == NULL)
-    {
-      /* nothing to do */
-      return;
-    }
-
-  for (i = 0; i < NUM_SESSION_PRM; i++)
-    {
-      /* update value */
-      sysprm_set_value (GET_PRM (session_parameters[i].prm_id), session_parameters[i].value, true, true);
-    }
-}
-#endif /* CS_MODE */
 
 /*
  * sysprm_print_assign_values () - print list of sysprm_assign_values.
@@ -13296,7 +13552,6 @@ sysprm_print_assign_values (SYSPRM_ASSIGN_VALUE * prm_values, char *buffer, int 
   return (int) (ptr - buffer);
 }
 
-#if !defined (SERVER_MODE)
 /*
  * sysprm_is_in_qry_string () - is the parameter, with the value it has now, a part of the query string?
  *
@@ -13325,7 +13580,16 @@ sysprm_is_in_qry_string (PARAM_ID prm_id, const char *qry_string)
     {
       return false;
     }
-  n = prm_print (GET_PRM (prm_id), buf, LINE_MAX - 2, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
+  SYSPRM_PARAM prm = *GET_PRM (prm_id);
+#if defined (SERVER_MODE)
+  /* the folded client half printed its session's value into the text (sysprm_print_parameters_for_qry_string) */
+  SESSION_PARAM *sprm = sysprm_get_session_value (prm_id, true);
+  if (sprm != NULL)
+    {
+      prm.value.v = sprm->value;
+    }
+#endif
+  n = prm_print (&prm, buf, LINE_MAX - 2, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
   if (n <= 0)
     {
       return false;
@@ -13362,16 +13626,22 @@ sysprm_print_parameters_for_qry_string (void)
 
   for (i = 0; i < MAX_SYSTEM_PARAMS; i++)
     {
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-      if (PRM_SUB_CLIENT_SESSION (i))
+#if defined (SERVER_MODE)
+      if (csc_bracket_is_active () && !db_on_server)
 	{
-	  /* print the value of the session of the sub-client of this thread, if it differs from the default value */
-	  SYSPRM_PARAM sub_client_prm = *GET_PRM (i);
+	  /* the folded client half prints what the CS client printed: a value that differs from the default value
+	   * (PRM_DIFFERENT, which every change of a client value updates, the configuration's too). The value of this
+	   * thread's session if it has one (the process value is another session's or nobody's), else the process's */
+	  SESSION_PARAM *sprm = sysprm_get_session_value ((PARAM_ID) i, true);
+	  SYSPRM_PARAM client_prm = *GET_PRM (i);
 
-	  sub_client_prm.value.v = PRM_SUB_CLIENT_SESSION_PARAM (i)->value;
-	  if (PRM_IS_FOR_QRY_STRING (&sub_client_prm) && sysprm_compare_values (&sub_client_prm) != 0)
+	  if (sprm != NULL)
 	    {
-	      n = prm_print (&sub_client_prm, ptr, len, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
+	      client_prm.value.v = sprm->value;
+	    }
+	  if (PRM_IS_FOR_QRY_STRING (&client_prm) && sysprm_compare_values (&client_prm) != 0)
+	    {
+	      n = prm_print (&client_prm, ptr, len, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
 	      ptr += n;
 	      len -= n;
 
@@ -13451,18 +13721,6 @@ sysprm_print_parameters_for_ha_repl (void)
 	}
 
       is_different = PRM_IS_DIFFERENT (prm);
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-      /* copy-initialized, since SYSPRM_PARAM has const members and cannot be assigned */
-      SYSPRM_PARAM sub_client_prm = *prm;
-
-      if (PRM_SUB_CLIENT_SESSION (i))
-	{
-	  /* print the value of the session of the sub-client of this thread, not prm_Def of the main client */
-	  sub_client_prm.value.v = PRM_SUB_CLIENT_SESSION_PARAM (i)->value;
-	  prm = &sub_client_prm;
-	  is_different = (sysprm_compare_values (prm) != 0);
-	}
-#endif
 
       if (i == PRM_ID_INTL_COLLATION || i == PRM_ID_INTL_DATE_LANG || i == PRM_ID_INTL_NUMBER_LANG)
 	{
@@ -13548,38 +13806,25 @@ sysprm_init_intl_param (void)
   if (!PRM_IS_SET (prm_date_lang))
     {
       prm_set (prm_date_lang, lang_get_Lang_name (), true);
-#if defined (CS_MODE)
-      sysprm_update_cached_session_param_val (PRM_ID_INTL_DATE_LANG);
-#endif
     }
 
   if (!PRM_IS_SET (prm_number_lang))
     {
       prm_set (prm_number_lang, lang_get_Lang_name (), true);
-#if defined (CS_MODE)
-      sysprm_update_cached_session_param_val (PRM_ID_INTL_NUMBER_LANG);
-#endif
     }
 
   if (!PRM_IS_SET (prm_intl_collation))
     {
       prm_set (prm_intl_collation, lang_get_collation_name (LANG_GET_BINARY_COLLATION (LANG_SYS_CODESET)), true);
-#if defined (CS_MODE)
-      sysprm_update_cached_session_param_val (PRM_ID_INTL_COLLATION);
-#endif
     }
 
   if (!PRM_IS_SET (prm_timezone))
     {
       prm_set (prm_timezone, prm_get_string_value (PRM_ID_SERVER_TIMEZONE), true);
-#if defined (CS_MODE)
-      sysprm_update_cached_session_param_val (PRM_ID_TIMEZONE);
-#endif
     }
 
   return error;
 }
-#endif /* !SERVER_MODE */
 
 /*
  * sysprm_set_error () - sets an error for system parameter errors
@@ -13664,83 +13909,6 @@ sysprm_get_session_parameters_count (void)
   return NUM_SESSION_PRM;
 }
 
-#if defined (CS_MODE)
-/*
- * sysprm_get_cached_session_param_int () - the value of the conf of an integer session parameter, kept for the
- *					     sessions to create
- *
- * return : the value, or default_value if prm_id is not a session parameter or the values are not loaded
- * prm_id (in)	      : a session parameter of PRM_INTEGER or PRM_KEYWORD
- * default_value (in) : the value to return otherwise
- *
- * Note: for a broker, whose current values may be those of the session its client reconnected to.
- */
-int
-sysprm_get_cached_session_param_int (PARAM_ID prm_id, int default_value)
-{
-  int idx;
-
-  if (cached_session_parameters == NULL || prm_id < 0 || prm_id > PRM_LAST_ID)
-    {
-      return default_value;
-    }
-
-  idx = prm_Def_session_idx[prm_id];
-  if (idx < 0)
-    {
-      return default_value;
-    }
-
-  assert (cached_session_parameters[idx].datatype == PRM_INTEGER
-	  || cached_session_parameters[idx].datatype == PRM_KEYWORD);
-  return cached_session_parameters[idx].value.i;
-}
-
-/*
- * sysprm_update_cached_session_param_val () - updates value of a cached
- *		 session parameter
- * prm_id (in) : cached session system paramater id to update
- *
- *  Note : cached session parameters (global cached_session_parameters) are
- *	   default value copies of the system parameters which can be changed
- *	   in a session context; this should be used only during init process
- *	   to alter the default initial value of system parameter for session.
- */
-static void
-sysprm_update_cached_session_param_val (const PARAM_ID prm_id)
-{
-  SESSION_PARAM *cached_session_prm;
-  SYSPRM_PARAM *sys_prm = GET_PRM (prm_id);
-
-  assert (NUM_SESSION_PRM > 0);
-
-#ifndef NDEBUG
-  int i;
-  for (i = 0; i < NUM_SESSION_PRM; i++)
-    {
-      if (cached_session_parameters[i].prm_id == prm_id)
-	{
-	  assert (prm_Def_session_idx[prm_id] == i);
-	  break;
-	}
-    }
-  if (i >= NUM_SESSION_PRM)
-    {
-      assert (prm_Def_session_idx[prm_id] == -1);
-    }
-#endif
-
-  if (prm_Def_session_idx[prm_id] >= 0)
-    {
-      cached_session_prm = &cached_session_parameters[prm_Def_session_idx[prm_id]];
-      assert (cached_session_prm->prm_id == prm_id);
-
-      cached_session_prm->flag = sys_prm->dynamic_flag;
-      sysprm_set_sysprm_value_from_parameter (&cached_session_prm->value, sys_prm);
-      sysprm_update_session_prm_flag_allocated (cached_session_prm);
-    }
-}
-#endif /* CS_MODE */
 
 #if defined (WINDOWS)
 /*

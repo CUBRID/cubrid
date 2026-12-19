@@ -63,6 +63,32 @@
 #include "tcp.h"
 #endif /* WINDOWS */
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
+#if defined (SERVER_MODE)
+/* the error-stack floor of the innermost method dispatch (client_session_context.cpp): the client half's
+ * clear-all keeps the frames of the server executor that raised the callback */
+extern int csc_er_stack_floor (void);
+#else
+#define csc_er_stack_floor() 0
+#endif
+
+#if defined (SERVER_MODE)
+/* the session's tm_context (transaction_cl.h) */
+#define tm_Tran_latest_query_status (csc_tm ()->tran_latest_query_status)
+#define tm_Query_timeout_info (csc_tm ()->query_timeout_info)
+#define tm_libcas_depth (csc_tm ()->libcas_depth)
+#define user_savepoint_list (csc_tm ()->user_savepoint_list)
+#define tm_Tran_has_schema_change (csc_tm ()->tran_has_schema_change)
+#define tm_Tran_schema_undo_epoch (csc_tm ()->tran_schema_undo_epoch)
+#define tm_Tran_client_abort_count (csc_tm ()->tran_client_abort_count)
+#define tm_Tran_client_abort_server_down (csc_tm ()->tran_client_abort_server_down)
+#define tm_Tran_rollback_required_by (csc_tm ()->tran_rollback_required_by)
+#define tm_Tran_rollback_required_savepoints (csc_tm ()->tran_rollback_required_savepoints)
+#define tm_Tran_2pc_prepared (csc_tm ()->tran_2pc_prepared)
+#define tm_Tran_commit_triggers_savepoints (csc_tm ()->tran_commit_triggers_savepoints)
+#else /* SERVER_MODE */
 CUB_THREAD_LOCAL int tm_Tran_index = NULL_TRAN_INDEX;
 CUB_THREAD_LOCAL TRAN_ISOLATION tm_Tran_isolation = TRAN_UNKNOWN_ISOLATION;
 CUB_THREAD_LOCAL bool tm_Tran_async_ws = false;
@@ -99,6 +125,7 @@ static CUB_THREAD_LOCAL int tm_Tran_rollback_required_savepoints = 0;
 /* the number of user savepoints when a 2PC prepare ran the BEFORE COMMIT triggers; it holds while
  * tr_commit_triggers_have_run (). A rollback to one of them undoes what the triggers did. */
 static CUB_THREAD_LOCAL int tm_Tran_commit_triggers_savepoints = 0;
+#endif /* !SERVER_MODE */
 
 static int tran_set_failed_stmt_error (void);
 static int tran_count_user_savepoints (void);
@@ -113,21 +140,23 @@ static int tran_count_user_savepoints (void);
  *
  * tm_libcas_depth indicates the depth of callback_xxx functions called by method_callback (SP)
  */
-typedef struct
-{
-  UINT64 begin;
-  int timeout;
-} QUERY_TIMEOUT_INFO;
-
 // TODO: FIX-ME: fix me for call method 
 // When the method is called, the task must be executed by the same existing thread.
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL QUERY_TIMEOUT_INFO tm_Query_timeout_info = { 0, 0 };
+#endif
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL int tm_libcas_depth = 0;
+#endif
 
 #if !defined (NDEBUG)
 /* the client is handling a callback the server sent with no reply */
+#if defined (SERVER_MODE)
+static thread_local bool tm_in_no_reply_callback = false;
+#else
 static CUB_THREAD_LOCAL bool tm_in_no_reply_callback = false;
+#endif
 #endif
 
 /* this is a local list of user-defined savepoints.  It may be updated upon
@@ -137,7 +166,9 @@ static CUB_THREAD_LOCAL bool tm_in_no_reply_callback = false;
  *    tran_abort()		-> tran_free_savepoint_list()
  *    tran_abort_upto_savepoint() -> tm_free_list_upto_savepoint()
  */
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL DB_NAMELIST *user_savepoint_list = NULL;
+#endif
 
 static int tran_add_savepoint (const char *savept_name);
 static bool tran_free_list_upto_savepoint (const char *savept_name);
@@ -476,7 +507,7 @@ tran_commit (bool retain_lock)
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
       ws_clear_all_hints (retain_lock, error_code == NO_ERROR);
-      er_stack_clearall ();
+      er_stack_clear_above (csc_er_stack_floor ());
     }
 
   /* allow triggers AFTER the commit */
@@ -608,7 +639,7 @@ tran_abort (void)
   /* Increment snapshot version in work space */
   ws_increment_mvcc_snapshot_version ();
 
-  er_stack_clearall ();
+  er_stack_clear_above (csc_er_stack_floor ());
 
   if (error_code == NO_ERROR)
     {
@@ -1031,7 +1062,7 @@ tran_2pc_prepare (void)
     {
       db_clear_client_query_result (true, true);
       ws_clear_all_hints (false, false);
-      er_stack_clearall ();
+      er_stack_clear_above (csc_er_stack_floor ());
     }
 
 end:
@@ -1240,7 +1271,7 @@ tran_2pc_prepare_global_tran (int gtrid)
     {
       db_clear_client_query_result (true, true);
       ws_clear_all_hints (false, false);
-      er_stack_clearall ();
+      er_stack_clear_above (csc_er_stack_floor ());
     }
 
   return error_code;

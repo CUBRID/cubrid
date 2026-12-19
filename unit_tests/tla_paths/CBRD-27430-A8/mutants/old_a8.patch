@@ -1,0 +1,13 @@
+diff --git a/src/object/work_space.c b/src/object/work_space.c
+index ab061c9b92..085e61596f 100644
+--- a/src/object/work_space.c
++++ b/src/object/work_space.c
+@@ -286,7 +286,7 @@ ws_abort_transaction (void)
+    * logout), and the server half a bracket thread runs (its executor holds page fixes and the query in progress,
+    * which the abort would release under it) fail just the allocation with ER_OUT_OF_VIRTUAL_MEMORY set, as the
+    * server always did */
+-  if (!csc_bracket_is_active () || tm_Tran_index == NULL_TRAN_INDEX || db_on_server != 0)
++  if (!csc_bracket_is_active ())	/* mutant old_a8: any bracket lets the abort go */
+     {
+       return;
+     }

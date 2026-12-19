@@ -1,0 +1,21 @@
+diff --git a/src/object/work_space.c b/src/object/work_space.c
+index 5dff0228..bd1c5c5e 100644
+--- a/src/object/work_space.c
++++ b/src/object/work_space.c
+@@ -2538,15 +2538,12 @@ ws_init (void)
+ error:
+   db_destroy_workspace_heap ();
+ 
+-#if !defined (SERVER_MODE)
+-  /* the folded server shares these areas between sessions: a failed session
+-   * boot must not destroy allocators other sessions use */
++  /* mutant err_frees_areas: a failed session boot destroys the shared areas */
+   ws_area_final ();
+   pr_area_final ();
+   set_area_final ();
+   obt_area_final ();
+   classobj_area_final ();
+-#endif
+ 
+   if (ws_Mop_table != NULL)
+     {

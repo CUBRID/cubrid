@@ -44,6 +44,8 @@
 #include "virtual_object.h"
 #include "network_interface_cl.h"
 #include "dbtype.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define CURSOR_BUFFER_SIZE              DB_PAGESIZE
 #define CURSOR_BUFFER_AREA_SIZE         IO_MAX_PAGE_SIZE
@@ -549,6 +551,17 @@ cursor_get_list_file_page (CURSOR_ID * cursor_id_p, VPID * vpid_p)
   if (cursor_id_p->buffer == NULL)
     {
       int ret_val;
+
+      if (cursor_id_p->buffer_area == NULL)
+	{
+	  /* a cursor that stays on the first page (list_id.last_pgptr) never gets here */
+	  cursor_id_p->buffer_area = (char *) malloc (CURSOR_BUFFER_AREA_SIZE);
+	  if (cursor_id_p->buffer_area == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) CURSOR_BUFFER_AREA_SIZE);
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	}
 
       ret_val = qfile_get_list_file_page (cursor_id_p->query_id, vpid_p->volid, vpid_p->pageid,
 					  cursor_id_p->buffer_area, &cursor_id_p->buffer_filled_size);
@@ -1150,6 +1163,12 @@ cursor_allocate_oid_buffer (CURSOR_ID * cursor_id_p)
    * identifier we can make a good estimate of oid entry count.
    */
   cursor_id_p->oid_ent_count = CEIL_PTVDIV (DB_PAGESIZE, sizeof (OID)) - 1;
+  if (cursor_id_p->oid_ent_count <= 0)
+    {
+      /* no page size yet; also keeps a negative count out of malloc (-Werror=alloc-size-larger-than) */
+      cursor_id_p->oid_ent_count = 0;
+      return;
+    }
 
   oids_size = cursor_id_p->oid_ent_count * sizeof (OID);
   cursor_id_p->oid_set = (OID *) malloc (oids_size);
@@ -1190,7 +1209,12 @@ cursor_allocate_oid_buffer (CURSOR_ID * cursor_id_p)
 bool
 cursor_open (CURSOR_ID * cursor_id_p, QFILE_LIST_ID * list_id_p, bool updatable, bool is_oid_included)
 {
+#if defined (SERVER_MODE)
+  /* zero template only, but concurrent workers each get their own */
+  static thread_local QFILE_LIST_ID empty_list_id;
+#else
   static QFILE_LIST_ID empty_list_id;	/* TODO: remove static empty_list_id */
+#endif
 
   if (cursor_id_p == NULL)
     {
@@ -1237,20 +1261,10 @@ cursor_open (CURSOR_ID * cursor_id_p, QFILE_LIST_ID * list_id_p, bool updatable,
 
   cursor_id_p->query_id = list_id_p->query_id;
 
-  if (cursor_id_p->list_id.type_list.type_cnt)
+  /* buffer_area is allocated by the first page fetch (cursor_get_list_file_page ()) */
+  if (cursor_id_p->list_id.type_list.type_cnt && is_oid_included)
     {
-      cursor_id_p->buffer_area = (char *) malloc (CURSOR_BUFFER_AREA_SIZE);
-      cursor_id_p->buffer = cursor_id_p->buffer_area;
-
-      if (cursor_id_p->buffer == NULL)
-	{
-	  return false;
-	}
-
-      if (is_oid_included)
-	{
-	  cursor_allocate_oid_buffer (cursor_id_p);
-	}
+      cursor_allocate_oid_buffer (cursor_id_p);
     }
 
   return true;
@@ -1354,8 +1368,8 @@ cursor_free (CURSOR_ID * cursor_id_p)
     {
       free_and_init (cursor_id_p->buffer_area);
       cursor_id_p->buffer_filled_size = 0;
-      cursor_id_p->buffer = NULL;
     }
+  cursor_id_p->buffer = NULL;	/* it may point to the first page freed above */
 
   free_and_init (cursor_id_p->tuple_record.tpl);
   qfile_slot_clear (&cursor_id_p->tuple_record);

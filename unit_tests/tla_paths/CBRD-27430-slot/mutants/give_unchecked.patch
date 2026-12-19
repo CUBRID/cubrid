@@ -1,0 +1,27 @@
+diff --git a/src/thread/concurrency_slot.cpp b/src/thread/concurrency_slot.cpp
+index 60cf29b090..c0e27f126c 100644
+--- a/src/thread/concurrency_slot.cpp
++++ b/src/thread/concurrency_slot.cpp
+@@ -690,16 +690,19 @@ namespace cubthread
+ 	waiter->lock ();
+ 
+ 	// give slot and wake up
+-	if (waiter->resume_status == THREAD_CONCURRENCY_SLOT_SUSPENDED)
++	if (waiter->resume_status == THREAD_CONCURRENCY_SLOT_SUSPENDED || (!wake_only && !waiter->m_slot))
+ 	  {
+-	    assert (!waiter->m_slot);
++	    // mutant give_unchecked: the give does not look at the waiter's status; only a suspended waiter is woken
+ 	    if (!wake_only)
+ 	      {
+ 		waiter->m_slot = std::move (slot);
+ 		waiter->m_slot->set_holder_pool (this);
+ 	      }
+ 
+-	    thread_wakeup_already_had_mutex (waiter, THREAD_CONCURRENCY_SLOT_RESUMED);
++	    if (waiter->resume_status == THREAD_CONCURRENCY_SLOT_SUSPENDED)
++	      {
++		thread_wakeup_already_had_mutex (waiter, THREAD_CONCURRENCY_SLOT_RESUMED);
++	      }
+ 
+ 	    waiter->unlock ();
+ 	    UNIT_TEST_STEP ("rel.gave");

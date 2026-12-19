@@ -1,0 +1,61 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 44680420c9..2deaf20762 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -340,7 +340,7 @@ exit_server (const THREAD_ENTRY & thread_ref, bool aborted)
+ #if defined (CUBRID_UNIT_TEST_ENABLED)
+       bridge_request_end_heap_footprint (thread_p);
+ #endif
+-      lock_deferred_wake_on_request_end (thread_p);
++      UNIT_TEST_STEP ("reqend.end.sent");	/* mutant no_boundary: the outermost end sends nothing */
+       css_set_thread_info (thread_p, thread_p->client_id, thread_p->rid, thread_p->tran_index, -1);
+       css_request_slot_leave (thread_p, fold_request_slot_pool);
+       fold_request_slot_pool = NULL;
+diff --git a/src/transaction/lock_manager.c b/src/transaction/lock_manager.c
+index 49675b5444..e1d7efca2f 100644
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -8403,9 +8403,7 @@ lock_reset_request_state (THREAD_ENTRY * thread_p)
+ {
+ #if defined (SERVER_MODE)
+   lock_group_check_sections_closed ();
+-  thread_p->deferred_wake.request.recheck = lk_thread_deferred_wake::recheck_record ();
+-  /* a pool thread may hand its epoch to this one at any time (lock_end_parallel_task ()) */
+-  __atomic_store_n (&thread_p->deferred_wake.request.epoch_seen, (UINT64) 0, __ATOMIC_RELAXED);
++  /* mutant no_boundary: a request starts and ends with the state of the one before it */
+ #endif /* SERVER_MODE */
+ }
+ 
+@@ -8520,13 +8518,7 @@ void
+ lock_nested_request_begin (THREAD_ENTRY * thread_p)
+ {
+ #if defined (SERVER_MODE)
+-  lk_thread_deferred_wake::request_state outer;
+-
+-  outer.recheck = thread_p->deferred_wake.request.recheck;
+-  /* a pool thread may hand its epoch to this one at any time (lock_end_parallel_task ()) */
+-  outer.epoch_seen = __atomic_exchange_n (&thread_p->deferred_wake.request.epoch_seen, (UINT64) 0, __ATOMIC_SEQ_CST);
+-  thread_p->deferred_wake.request.recheck = lk_thread_deferred_wake::recheck_record ();
+-  lk_outer_request_states.push_back (outer);
++  /* mutant no_boundary: a nested request shares the state of the request below */
+ #endif /* SERVER_MODE */
+ }
+ 
+@@ -8541,16 +8533,7 @@ void
+ lock_nested_request_end (THREAD_ENTRY * thread_p)
+ {
+ #if defined (SERVER_MODE)
+-  assert (!lk_outer_request_states.empty ());
+-  const lk_thread_deferred_wake::request_state outer = lk_outer_request_states.back ();
+-
+-  lk_outer_request_states.pop_back ();
+-  lock_deferred_wake_on_request_end (thread_p);
+-  thread_p->deferred_wake.request.recheck = outer.recheck;
+-  if (outer.epoch_seen != 0)
+-    {
+-      __atomic_store_n (&thread_p->deferred_wake.request.epoch_seen, outer.epoch_seen, __ATOMIC_SEQ_CST);
+-    }
++  UNIT_TEST_STEP ("reqend.end.sent");	/* mutant no_boundary: a nested request's end sends nothing */
+ #endif /* SERVER_MODE */
+ }
+ 

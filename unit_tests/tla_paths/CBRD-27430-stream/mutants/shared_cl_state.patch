@@ -1,0 +1,14 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 8ad4e19d..2c7e468e 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -6617,7 +6617,8 @@ file_dump_file_list (FILE * outfp, bool invalid_only)
+ #if defined (SERVER_MODE)
+ /* In a folded session, client-half stream state lives in client_session_context so concurrent
+  * sessions stay isolated and a yielded/expired session retires its own download list. */
+-#define stream_Is_open (csc_current ()->stream_is_open)
++static bool mutant_stream_is_open = false;	/* mutant shared_cl_state: one flag for every session */
++#define stream_Is_open mutant_stream_is_open
+ #define stream_Savepoint (csc_current ()->stream_savepoint)
+ #define stream_Downloads (csc_current ()->stream_downloads)
+ #define stream_Download_count (csc_current ()->stream_download_count)

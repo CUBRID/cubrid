@@ -1,0 +1,17 @@
+diff --git a/src/transaction/lock_manager.c b/src/transaction/lock_manager.c
+index aee77eaeda..0bc16d86b3 100644
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -8549,7 +8549,11 @@ lock_nested_request_end (THREAD_ENTRY * thread_p)
+   thread_p->deferred_wake.request.recheck = outer.recheck;
+   if (outer.epoch_seen != 0)
+     {
+-      __atomic_store_n (&thread_p->deferred_wake.request.epoch_seen, outer.epoch_seen, __ATOMIC_SEQ_CST);
++      UINT64 none = 0;
++
++      /* mutant restore_cas: put back only into an empty field */
++      (void) __atomic_compare_exchange_n (&thread_p->deferred_wake.request.epoch_seen, &none, outer.epoch_seen, false,
++					  __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+     }
+ #endif /* SERVER_MODE */
+ }

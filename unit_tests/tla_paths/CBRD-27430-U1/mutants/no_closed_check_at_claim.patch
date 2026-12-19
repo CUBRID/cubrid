@@ -1,0 +1,12 @@
+diff --git a/src/transaction/log_manager.c b/src/transaction/log_manager.c
+--- a/src/transaction/log_manager.c
++++ b/src/transaction/log_manager.c
+@@ -15768,7 +15768,7 @@
+   owner->fd = thread_p->conn_entry->fd;
+   owner->client_id = thread_p->conn_entry->client_id;
+   owner->busy = true;
+-  if (owner->fd == INVALID_SOCKET && thread_p->conn_entry->status != CONN_OPEN)
++  if (false)			/* mutant no_closed_check_at_claim */
+     {
+       /* the caller's connection closed under its request: nobody owns the session. An open entry without a
+        * socket is the session of a thin command tool, which owns it by its client id. */

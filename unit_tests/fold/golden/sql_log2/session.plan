@@ -1,0 +1,85 @@
+== fplan.N.N
+N/N N:N:N compile : SELECT N FROM db_root
+N/N N:N:N execute N
+Join graph segments (f indicates final):
+seg[N]: [N]
+Join graph nodes:
+node[N]: db_root db_root(N/N) (loc N)
+Query plan:
+sscan
+ class: db_root node[N]
+ cost: N card N
+Query stmt:
+select N from db_root db_root
+N/N N:N:N execute N : N
+N/N N:N:N compile : SELECT a, b FROM pNt WHERE b = N AND a > N ORDER BY a
+N/N N:N:N execute N
+Join graph segments (f indicates final):
+seg[N]: [N]
+seg[N]: a[N] (f)
+seg[N]: b[N] (f)
+Join graph nodes:
+node[N]: dba.pNt dba.pNt(N/N) (sargs N N) (loc N)
+Join graph terms:
+term[N]: [dba.pNt].b=N (sel N) (sarg term) (not-join eligible) (indexable b[N]) (loc N)
+term[N]: [dba.pNt].a range (N gt_inf max) (sel N) (rank N) (sarg term) (not-join eligible) (indexable a[N]) (loc N)
+Query plan:
+iscan
+ class: pNt node[N]
+ index: pk_pNt_a term[N]
+ sargs: term[N]
+ sort: N asc
+ cost: N card N
+Query stmt:
+select pNt.a, pNt.b from pNt pNt where (pNt.a>N) and pNt.b=N order by N
+/* ---> skip ORDER BY */
+N/N N:N:N execute N : N
+N/N N:N:N compile : SELECT /*+ RECOMPILE */ COUNT (*) FROM pNt x, pNt y WHERE x.a = y.b AND y.a < ?
+N/N N:N:N execute N
+Join graph segments (f indicates final):
+seg[N]: [N]
+seg[N]: a[N]
+seg[N]: [N]
+seg[N]: b[N]
+seg[N]: a[N]
+Join graph nodes:
+node[N]: dba.pNt x(N/N) (loc N)
+node[N]: dba.pNt y(N/N) (sargs N) (loc N)
+Join graph equivalence classes:
+eqclass[N]: a[N] b[N]
+Join graph edges:
+term[N]: x.a=y.b (sel N) (join term) (mergeable) (inner-join) (indexable a[N] b[N]) (loc N)
+Join graph terms:
+term[N]: y.a range (min inf_lt 'N') (sel N) (rank N) (sarg term) (not-join eligible) (indexable a[N]) (loc N)
+Query plan:
+idx-join (inner join)
+ outer: iscan
+ class: y node[N]
+ index: pk_pNt_a term[N]
+ cost: N card N
+ inner: iscan
+ class: x node[N]
+ index: pk_pNt_a term[N] (covers)
+ cost: N card N
+ cost: N card N
+Query stmt:
+select count(*) from pNt x, pNt y where x.a=y.b and (y.a< ?:N )
+N/N N:N:N execute N : N
+N/N N:N:N compile : UPDATE pNt SET b = b WHERE a = N
+N/N N:N:N execute N
+Join graph segments (f indicates final):
+seg[N]: [N] (f)
+seg[N]: b[N] (f)
+seg[N]: a[N]
+Join graph nodes:
+node[N]: dba.pNt dba.pNt(N/N) (sargs N) (loc N)
+Join graph terms:
+term[N]: [dba.pNt].a=N (sel N) (sarg term) (not-join eligible) (indexable a[N]) (loc N)
+Query plan:
+iscan
+ class: pNt node[N]
+ index: pk_pNt_a term[N]
+ cost: N card N
+Query stmt:
+select pNt,class pNt,pNt.b as [pNt.b] from pNt pNt where pNt.a=N
+N/N N:N:N execute N : N

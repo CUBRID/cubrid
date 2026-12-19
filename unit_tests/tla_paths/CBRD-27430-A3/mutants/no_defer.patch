@@ -1,0 +1,15 @@
+diff --git a/src/sp/pl_session.cpp b/src/sp/pl_session.cpp
+index 4dc8627aeb..36afca68fa 100644
+--- a/src/sp/pl_session.cpp
++++ b/src/sp/pl_session.cpp
+@@ -410,8 +410,8 @@ namespace cubpl
+ #if defined (SERVER_MODE)
+     if (outermost == thread_p)
+       {
+-	/* a session of the folded server runs a callback's requests on the thread of the call itself */
+-	return csc_bracket_is_active ();
++	/* mutant no_defer: a callback's request on the thread of the call itself is not seen as a callback */
++	return false;
+       }
+ #endif
+     /* an outermost call of another transaction came through another connection and waits for no reply of this one */

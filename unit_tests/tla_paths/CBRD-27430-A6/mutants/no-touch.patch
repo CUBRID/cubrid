@@ -1,0 +1,18 @@
+diff --git a/src/object/authenticate_grant.cpp b/src/object/authenticate_grant.cpp
+index 5c2e220243..6c402a58ff 100644
+--- a/src/object/authenticate_grant.cpp
++++ b/src/object/authenticate_grant.cpp
+@@ -670,12 +670,7 @@ au_revoke_class (MOP user, MOP class_mop, DB_AUTH type, MOP drop_user)
+ 		       * entries of other sessions' prepared statements, whose recompile checks the authorization again */
+ 		      if (error == NO_ERROR)
+ 			{
+-			  UNIT_TEST_STEP ("revoke.updated");
+-			  error = sm_touch_class (class_mop);
+-			  if (error == NO_ERROR)
+-			    {
+-			      UNIT_TEST_STEP ("revoke.touched");
+-			    }
++			  UNIT_TEST_STEP ("revoke.updated");	/* mutant no-touch: the class is not touched */
+ 			}
+ #endif /* SERVER_MODE */
+ 		    }

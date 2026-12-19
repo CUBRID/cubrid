@@ -1,0 +1,42 @@
+diff --git a/src/communication/network_sr.c b/src/communication/network_sr.c
+index 51d3b55780..b88b701d16 100644
+--- a/src/communication/network_sr.c
++++ b/src/communication/network_sr.c
+@@ -1126,6 +1126,10 @@ net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_i
+ 		    }
+ 		}
+ 
++	      if (suspended_p->resume_status == THREAD_SLEEP_FUNC_SUSPENDED)
++		{
++		  wakeup_now = false;	// mutant wake_first: nor the wake of a counted thread
++		}
+ 	      if (wakeup_now == true)
+ 		{
+ 		  thread_wakeup_already_had_mutex (suspended_p, THREAD_RESUME_DUE_TO_INTERRUPT);
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+index 2dba1f169e..faa308486b 100644
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -1415,8 +1415,21 @@ css_wake_session_of_tran (int tran_index, int client_id)
+ {
+   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+ 
++  // mutant wake_first: the suspended thread is woken, then the interrupt goes up
++  UNIT_TEST_STEP ("interrupt.raised");
++  {
++    THREAD_ENTRY *sleeper = logtb_find_thread_by_tran_index_except_me (tran_index);
++    if (sleeper != NULL)
++      {
++	thread_check_suspend_reason_and_wakeup (sleeper, THREAD_RESUME_DUE_TO_INTERRUPT, THREAD_SLEEP_FUNC_SUSPENDED);
++      }
++  }
+   UNIT_TEST_STEP ("kill.shut");
+-  (void) logtb_set_tran_index_interrupt (thread_p, tran_index, true);
++  if (LOG_FIND_TDES (tran_index)->interrupt == 0)
++    {
++      LOG_FIND_TDES (tran_index)->interrupt = 1;
++      ATOMIC_INC_32 (&log_Gl.trantable.num_interrupts, 1);
++    }
+   UNIT_TEST_STEP ("kill.woke");
+   net_server_wakeup_workers (thread_p, tran_index, client_id);
+ }

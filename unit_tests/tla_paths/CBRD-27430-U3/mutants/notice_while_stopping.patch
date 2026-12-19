@@ -1,0 +1,13 @@
+diff --git a/src/connection/server_support.c b/src/connection/server_support.c
+index 5044c59008..068afaed8c 100644
+--- a/src/connection/server_support.c
++++ b/src/connection/server_support.c
+@@ -1814,7 +1814,7 @@ css_ha_group_thread (void *arg)
+   for (p = &css_Ha_groups; *p != group; p = &(*p)->next)
+     ;
+   *p = group->next;
+-  if (!css_Ha_groups_stopping)
++  /* mutant notice_while_stopping: a group that ends while the server stops its groups is told */
+     {
+       /* a server that stops says nothing more: cub_master takes its groups as gone with its connection */
+       cubconn::master::post_ha_group_notice (group->no_restart ? HB_GROUP_ENDED_FOR_GOOD : HB_GROUP_ENDED, group->args);

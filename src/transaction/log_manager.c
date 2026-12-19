@@ -5827,6 +5827,7 @@ static void
 log_publish_commit (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
   logtb_complete_mvcc (thread_p, tdes, true);
+  UNIT_TEST_STEP ("revoke.committed");
   logtb_move_auth_epoch_on_commit (tdes);
 }
 
@@ -5916,6 +5917,7 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	      log_publish_commit (thread_p, tdes);
 	    }
 	  log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
+	  UNIT_TEST_STEP ("revoke.cleaned");
 
 	  /* Release the space saved for undo only after the commit log is appended. A log that reuses the space after
 	   * this point has a larger LSA than the commit log, so it cannot reach the disk without the commit log, and
@@ -5949,6 +5951,7 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	      log_publish_commit (thread_p, tdes);
 	    }
 	  log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
+	  UNIT_TEST_STEP ("revoke.cleaned");
 
 	  /* Postpone appending replication and commit log, the writeset dependency and publish, and releasing locks
 	   * to log_complete_for_2pc.
@@ -16246,7 +16249,7 @@ cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p)
 
 /* Number of cdc_find_lsa() resolutions currently scanning archive volumes.  cdc_find_lsa()
  * is the single point through which both flashback (flashback_verify_time) and CDC
- * (scdc_find_lsa) resolve a timestamp into a start LSA by mounting archives one by one.
+ * (xcdc_find_lsa) resolve a timestamp into a start LSA by mounting archives one by one.
  * While this is > 0, archive cleanup must defer, otherwise it could delete an archive a scan
  * is about to mount and trip assert (!LSA_ISNULL (&process_lsa)) in cdc_get_start_point_from_file().
  * A counter (not a flag) so concurrent flashback and CDC resolutions don't clear each other's
@@ -16933,47 +16936,6 @@ cdc_get_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwor
   return cdc_find_user_info (thread_p, user_name, password, password_size, is_dba_group, NULL) == NO_ERROR;
 }
 
-/*
- * log_extract_check_authorization () - may this connection read the log through
- *                                      CDC or flashback?
- *   return: true if the requester is a DBA for that kind of extraction.
- *   thread_p (in):
- *   kind (in)    : the extraction the request is for
- *
- * Decided on the server only, from what the server itself verified:
- *   LOG_EXTRACT_CDC       - the CDC channel carries no booted client, so only the
- *                           result of its own challenge counts (the DBA or a
- *                           member of the DBA group, as the client-side check used
- *                           to allow). logtb_am_i_dba_client () is deliberately not
- *                           a fallback: it could only match a client that sends CDC
- *                           requests over an SQL connection to skip the challenge.
- *   LOG_EXTRACT_FLASHBACK - flashback runs on a booted client connection, whose
- *                           user the server keeps; the DBA account, as before.
- */
-bool
-log_extract_check_authorization (THREAD_ENTRY * thread_p, LOG_EXTRACT_KIND kind)
-{
-#if defined (SERVER_MODE)
-  if (thread_p->conn_entry == NULL)
-    {
-      return false;
-    }
-
-  switch (kind)
-    {
-    case LOG_EXTRACT_CDC:
-      return thread_p->conn_entry->cdc_auth_done;
-    case LOG_EXTRACT_FLASHBACK:
-      return logtb_am_i_dba_client (thread_p);
-    default:
-      assert (false);
-      return false;
-    }
-#else
-  return false;
-#endif
-}
-
 #if defined (SERVER_MODE)
 /*
  * log_extract_owner_is_alive () - is the connection recorded as the owner still open?
@@ -16990,9 +16952,15 @@ log_extract_owner_is_alive (const LOG_EXTRACT_OWNER * owner)
   bool alive;
   int r;
 
-  if (owner->fd == INVALID_SOCKET)
+  if (owner->client_id == -1)
     {
       return false;
+    }
+  if (owner->fd == INVALID_SOCKET)
+    {
+      /* the session of a thin command tool: its connection entry has no socket to be found by, and its thread
+       * drops the session itself before the entry goes (util_server_session_end) */
+      return true;
     }
 
   conn = css_find_conn_from_fd (owner->fd);
@@ -17034,6 +17002,8 @@ log_extract_owner_claim (LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p, boo
 			 int *prev_client_id)
 {
 #if defined (SERVER_MODE)
+  int r;
+
   pthread_mutex_lock (&owner->lock);
 
   if (!takeover && log_extract_owner_is_alive (owner))
@@ -17051,9 +17021,19 @@ log_extract_owner_claim (LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p, boo
       *prev_client_id = owner->client_id;
     }
 
+  r = rmutex_lock (NULL, &thread_p->conn_entry->rmutex);
+  assert (r == NO_ERROR);
   owner->fd = thread_p->conn_entry->fd;
   owner->client_id = thread_p->conn_entry->client_id;
   owner->busy = true;
+  if (owner->fd == INVALID_SOCKET && thread_p->conn_entry->status != CONN_OPEN)
+    {
+      /* the caller's connection closed under its request: nobody owns the session. An open entry without a
+       * socket is the session of a thin command tool, which owns it by its client id. */
+      log_extract_owner_clear_locked (owner);
+    }
+  r = rmutex_unlock (NULL, &thread_p->conn_entry->rmutex);
+  assert (r == NO_ERROR);
 
   pthread_mutex_unlock (&owner->lock);
   return true;
@@ -17179,7 +17159,7 @@ bool
 log_extract_owner_is_owner_locked (const LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p)
 {
 #if defined (SERVER_MODE)
-  return (owner->fd != INVALID_SOCKET && thread_p->conn_entry != NULL && thread_p->conn_entry->fd == owner->fd
+  return (owner->client_id != -1 && thread_p->conn_entry != NULL && thread_p->conn_entry->fd == owner->fd
 	  && thread_p->conn_entry->client_id == owner->client_id);
 #else
   return false;

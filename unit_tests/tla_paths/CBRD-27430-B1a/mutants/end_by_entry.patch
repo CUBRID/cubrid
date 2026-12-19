@@ -1,0 +1,62 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 98feae79..f6c46a0e 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -224,6 +224,7 @@ namespace cubconn
+       std::uint16_t client_port;
+       std::int32_t fn_status;
+       bool direct = false;	/* DIRECT_CONNECT session: no broker slot, no SESSION_END */
++      std::uint64_t channel_id = 0;
+     };
+ 
+     struct session_start;
+@@ -1267,6 +1268,7 @@ namespace cubconn
+       char owner_broker[BROKER_NAME_MAX];
+       bool found = false;
+       bool direct = false;
++      std::uint64_t owner_channel = 0;
+       {
+ 	std::lock_guard<std::mutex> guard (m->registry_mutex);
+ 	auto it = m->registry.find (token);
+@@ -1274,6 +1276,7 @@ namespace cubconn
+ 	  {
+ 	    std::memcpy (owner_broker, it->second.broker_name, sizeof (owner_broker));
+ 	    direct = it->second.direct;
++	    owner_channel = it->second.channel_id;
+ 	    m->registry.erase (it);
+ 	    found = true;
+ 	  }
+@@ -1295,13 +1298,20 @@ namespace cubconn
+       std::shared_ptr<channel> ch;
+       {
+ 	std::lock_guard<std::mutex> guard (m->channels_mutex);
+-	auto latest = m->latest_channel.find (owner_broker);
+-	if (latest != m->latest_channel.end ())
++	auto own = m->channels.find (owner_channel);
++	if (own != m->channels.end ())
+ 	  {
+-	    auto it = m->channels.find (latest->second);
+-	    if (it != m->channels.end ())
++	    ch = own->second;
++	  }
++	else
++	  {
++	    for (auto &pair : m->channels)
+ 	      {
+-		ch = it->second;
++		if (std::strncmp (pair.second->broker_name, owner_broker, BROKER_NAME_MAX) == 0 && !pair.second->dead.load ())
++		  {
++		    ch = pair.second;
++		    break;
++		  }
+ 	      }
+ 	  }
+       }
+@@ -1801,6 +1811,7 @@ namespace cubconn
+ 	    entry.client_ip = body.client_ip;
+ 	    entry.client_port = body.client_port;
+ 	    entry.fn_status = FN_STATUS_PROBE_BUSY;
++	    entry.channel_id = ch.id;
+ 	    m.registry.emplace (token, entry);
+ 	  }
+       }

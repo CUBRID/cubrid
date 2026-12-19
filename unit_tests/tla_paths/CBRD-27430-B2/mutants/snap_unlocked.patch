@@ -1,0 +1,38 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index e49569d0a0..bbd91af090 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1486,16 +1486,8 @@ namespace brd
+   config_snapshot (manager &m, adopt::session_config &config)
+   {
+     const T_SHM_APPL_SERVER *shm = m.shm;
+-    std::lock_guard<std::mutex> guard (m.config_mutex);
+ 
+     std::memset (&config, 0, sizeof (config));
+-    config.seq = ++m.config_seq;
+-    if (shm->sql_log_change_count != m.sql_log_seen)
+-      {
+-	m.sql_log_seen = shm->sql_log_change_count;
+-	m.sql_log_seq = config.seq;
+-      }
+-    config.sql_log_seq = m.sql_log_seq;
+     config.sql_log_mode = shm->sql_log_mode;
+     snprintf (config.sql_log_user, sizeof (config.sql_log_user), "%s", shm->sql_log_user);
+     snprintf (config.sql_log_client_ip, sizeof (config.sql_log_client_ip), "%s", shm->sql_log_client_ip);
+@@ -1525,6 +1517,16 @@ namespace brd
+     config_path (config.slow_log_dir, sizeof (config.slow_log_dir), shm->slow_log_dir);
+     config_path (config.err_log_dir, sizeof (config.err_log_dir), shm->err_log_dir);
+     config_path (config.access_log_file, sizeof (config.access_log_file), shm->access_log_file);
++    /* the seq after the shared memory was read, with no mutex around the two */
++    UNIT_TEST_STEP ("conf.disp.read");
++    std::lock_guard<std::mutex> guard (m.config_mutex);
++    config.seq = ++m.config_seq;
++    if (shm->sql_log_change_count != m.sql_log_seen)
++      {
++	m.sql_log_seen = shm->sql_log_change_count;
++	m.sql_log_seq = config.seq;
++      }
++    config.sql_log_seq = m.sql_log_seq;
+   }
+ 
+   /* the databases whose server has an adoption socket on this host */

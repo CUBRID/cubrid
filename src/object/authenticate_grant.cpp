@@ -34,6 +34,7 @@
 #include "schema_manager.h" /* sm_partitioned_class_type () */
 #include "transaction_cl.h" /* tran_system_savepoint () */
 #include "execute_schema.h" /* UNIQUE_PARTITION_SAVEPOINT_GRANT */
+#include "fault_injection.h" /* UNIT_TEST_STEP */
 #include "set_object.h" /* set_free () */
 #include "object_accessor.h" /* obj_inst_lock () */
 #include "object_primitive.h"
@@ -45,6 +46,8 @@
 #if defined(SA_MODE)
 #include "catalog_class.h"
 #endif /* SA_MODE */
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 static int au_grant_class (MOP user, MOP class_mop, DB_AUTH type, bool grant_option);
 static int au_grant_procedure (MOP user, MOP obj_mop, DB_AUTH type, bool grant_option);
@@ -661,6 +664,20 @@ au_revoke_class (MOP user, MOP class_mop, DB_AUTH type, MOP drop_user)
 		       * This may not be necessary.
 		       */
 		      sm_bump_local_schema_version ();
+
+#if defined (SERVER_MODE)
+		      /* the bump above reaches only this session's parse trees: touching the class removes the XASL cache
+		       * entries of other sessions' prepared statements, whose recompile checks the authorization again */
+		      if (error == NO_ERROR)
+			{
+			  UNIT_TEST_STEP ("revoke.updated");
+			  error = sm_touch_class (class_mop);
+			  if (error == NO_ERROR)
+			    {
+			      UNIT_TEST_STEP ("revoke.touched");
+			    }
+			}
+#endif /* SERVER_MODE */
 		    }
 		  free_grant_list (grant_list);
 		}

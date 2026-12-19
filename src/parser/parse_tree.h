@@ -23,9 +23,6 @@
 #ifndef _PARSE_TREE_H_
 #define _PARSE_TREE_H_
 
-#if defined (SERVER_MODE)
-#error Does not belong to server module
-#endif /* SERVER_MODE */
 
 #ident "$Id$"
 
@@ -35,6 +32,7 @@
 #include "class_object.h"
 #include "compile_context.h"
 #include "config.h"
+#include "csql_parser_tls.h"
 #include "cursor.h"
 #include "db_function.hpp"
 #include "json_table_def.h"
@@ -562,7 +560,6 @@ struct trace_json_t;
 	&& (n->info.dot.arg2->info.function.function_type == PT_GENERIC) \
         && (strchr (n->info.dot.arg2->info.function.generic_name, '.') == NULL))
 
-#if !defined (SERVER_MODE)
 /* the following defines support host variable binding for internal statements.
    internal statements can be generated on TEXT handling, and these statements
    can include host variables derived from original statement. so, to look up
@@ -644,8 +641,6 @@ struct trace_json_t;
 	     parser_->host_var_derived_from = NULL; parser_->host_var_derived_count = 0; \
 	     parser_->host_var_derived_pads = NULL; \
              parser_->auto_param_count = 0; parser_->flag.set_host_var = 0; } } while (0)
-
-#endif /* !SERVER_MODE */
 
 /* NODE FUNCTION DECLARATIONS */
 #define IS_UPDATE_OBJ(node) (node->node_type == PT_UPDATE && node->info.update.object_parameter)
@@ -3578,6 +3573,8 @@ struct PT_ZZ_ERROR_MSG_INFO
 {
   char *error_message;		/* a helpful explanation of the error */
   int statement_number;		/* statement where error was detected */
+  int recursion_limit;		/* > 0: the statement passed max_recursion_sql_depth, reported as the executor's
+				 * ER_MAX_RECURSION_SQL_DEPTH with this limit */
 };
 
 /* Info for the FOREIGN KEY node */
@@ -4119,6 +4116,8 @@ struct parser_node
   int line_number;		/* the user line number originating this */
   int column_number;		/* the user column number originating this */
   int buffer_pos;		/* position in the parse buffer of the string originating this */
+  int nesting_depth;		/* expression nesting depth, maintained by parser_make_expression (); guards the
+				 * recursive tree walkers against stack exhaustion from user input */
   int stmt_start_line;		/* the user line number where the statement starts (top-level statements only) */
   char *sql_user_text;		/* user input sql string */
   int sql_user_text_len;	/* user input sql string length (one statement) */
@@ -4315,6 +4314,8 @@ struct parser_context
 				 * printing on their false where values (PT_VALUE_INFO.false_query) as long as the trees
 				 * that hold the values, so freed only with the parser (parser_free_parser ()) */
   PARSER_STRING_BLOCK *string_blocks;	/* this parser's string block list (private to parse_tree.c) */
+  size_t *block_bytes;		/* the session memory counter of the client context the parser was made in, NULL out of
+				 * one: its node and string blocks are counted there (private to parse_tree.c) */
   PARSER_NODE_POOL *node_pool;	/* this parser's node blocks and freed nodes (private to parse_tree.c); a struct copy
 				 * of the context (do_prepare_subquery) shares it */
   PARSER_HISTOGRAM_COPY *histogram_copies;	/* parser-memory copies of column histograms, handed out again for
@@ -4666,7 +4667,6 @@ extern "C"
 }
 #endif
 
-#if !defined (SERVER_MODE)
 #ifdef __cplusplus
 extern "C"
 {
@@ -4674,7 +4674,6 @@ extern "C"
   extern PARSER_CONTEXT *parent_parser;
 #ifdef __cplusplus
 }
-#endif
 #endif
 
 #endif				/* _PARSE_TREE_H_ */

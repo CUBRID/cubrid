@@ -1,0 +1,45 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index f18931209c..1e6df608cc 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2080,6 +2080,12 @@ namespace cubconn
+ 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
+ 	  return false;
+ 	}
++      /* the descriptor leaves the channel before registry_mutex, with no stopping recheck */
++      const int transferred_fd = ch.fd;
++      {
++	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
++	ch.fd = -1;
++      }
+       UNIT_TEST_STEP ("adopt.direct.prepped");
+ 
+       session_params params;
+@@ -2125,7 +2131,7 @@ namespace cubconn
+ 	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
+ 	std::lock_guard<std::mutex> reg_guard (m.registry_mutex);
+ 	std::uint32_t token = 0;
+-	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false) || m.stopping.load () || ch.fd < 0)
++	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false))
+ 	  {
+ 	    refused = true;
+ 	    reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
+@@ -2138,8 +2144,7 @@ namespace cubconn
+ 	else
+ 	  {
+ 	    params.token = token;
+-	    const int client_fd = ch.fd;
+-	    ch.fd = -1;
++	    const int client_fd = transferred_fd;
+ 	    params.client_fd = client_fd;
+ 	    binding->client_fd = client_fd;
+ 
+@@ -3056,7 +3061,7 @@ channel_done:
+       THREAD_ENTRY *stopper = thread_get_thread_entry_info ();
+       {
+ 	std::unique_lock<std::mutex> lock (m->registry_mutex);
+-	while (!m->registry.empty ())
++	while (false && !m->registry.empty ())
+ 	  {
+ 	    for (auto &pair : m->registry)
+ 	      {

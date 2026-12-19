@@ -1,0 +1,19 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index d403ebf6ea..980fb815f2 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -261,11 +261,9 @@ enter_server (int request)
+     }
+ 
+   /* a CS client asks this of its next request with NET_HEADER_FLAG_INVALIDATE_SNAPSHOT (see net_server_request) */
+-  if (tm_Tran_invalidate_snapshot)
+-    {
+-      (void) logtb_invalidate_snapshot_data (thread_p);
+-      tm_Tran_invalidate_snapshot = 0;
+-    }
++  /* mutant snap_every_enter: every enter drops the snapshot */
++  (void) logtb_invalidate_snapshot_data (thread_p);
++  tm_Tran_invalidate_snapshot = 0;
+   return thread_p;
+ #else
+   return thread_get_thread_entry_info ();

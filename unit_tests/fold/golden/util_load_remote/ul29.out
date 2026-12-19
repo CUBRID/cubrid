@@ -1,0 +1,111 @@
+ dba.utN | Records: N
+ | Elapsed: N sec
+ | Fetch : N sec, count= N
+ | Write : N sec
+ | Threads: extractors= N, fetchers= N
+ | Add L : N sec, count= N
+ | Get L : N sec, count= N
+ | Add Q : N sec, count= N
+ | Get Q : N sec, count= N
+ | to obj : N sec
+ | to str : N sec
+ dba.utN | Records: N
+ | Elapsed: N sec
+ | Fetch : N sec, count= N
+ | Write : N sec
+ | Threads: extractors= N, fetchers= N
+ | Add L : N sec, count= N
+ | Get L : N sec, count= N
+ | Add Q : N sec, count= N
+ | Get Q : N sec, count= N
+ | to obj : N sec
+ | to str : N sec
+ dba.utN__p__pN | Records: N
+ | Elapsed: N sec
+ | Fetch : N sec, count= N
+ | Write : N sec
+ | Threads: extractors= N, fetchers= N
+ | Add L : N sec, count= N
+ | Get L : N sec, count= N
+ | Add Q : N sec, count= N
+ | Get Q : N sec, count= N
+ | to obj : N sec
+ | to str : N sec
+ dba.utN__p__pN | Records: N
+ | Elapsed: N sec
+ | Fetch : N sec, count= N
+ | Write : N sec
+ | Threads: extractors= N, fetchers= N
+ | Add L : N sec, count= N
+ | Get L : N sec, count= N
+ | Add Q : N sec, count= N
+ | Get Q : N sec, count= N
+ | to obj : N sec
+ | to str : N sec
+ dba.tN | Records: N
+ | Elapsed: N sec
+ | Fetch : N sec, count= N
+ | Write : N sec
+ | Threads: extractors= N, fetchers= N
+ | Add L : N sec, count= N
+ | Get L : N sec, count= N
+ | Add Q : N sec, count= N
+ | Get Q : N sec, count= N
+ | to obj : N sec
+ | to str : N sec
+ dba.tN | Records: N
+ | Elapsed: N sec
+ | Fetch : N sec, count= N
+ | Write : N sec
+ | Threads: extractors= N, fetchers= N
+ | Add L : N sec, count= N
+ | Get L : N sec, count= N
+ | Add Q : N sec, count= N
+ | Get Q : N sec, count= N
+ | to obj : N sec
+ | to str : N sec
+ uN.tN | Records: N
+ | Elapsed: N sec
+ | Fetch : N sec, count= N
+ | Write : N sec
+ | Threads: extractors= N, fetchers= N
+ | Add L : N sec, count= N
+ | Get L : N sec, count= N
+ | Add Q : N sec, count= N
+ | Get Q : N sec, count= N
+ | to obj : N sec
+ | to str : N sec
+ dba.utN | Records: N
+ | Elapsed: N sec
+ | Fetch : N sec, count= N
+ | Write : N sec
+ | Threads: extractors= N, fetchers= N
+ | Add L : N sec, count= N
+ | Get L : N sec, count= N
+ | Add Q : N sec, count= N
+ | Get Q : N sec, count= N
+ | to obj : N sec
+ | to str : N sec
+ dba.utN__p__pN | Records: N
+ | Elapsed: N sec
+ | Fetch : N sec, count= N
+ | Write : N sec
+ | Threads: extractors= N, fetchers= N
+ | Add L : N sec, count= N
+ | Get L : N sec, count= N
+ | Add Q : N sec, count= N
+ | Get Q : N sec, count= N
+ | to obj : N sec
+ | to str : N sec
+ uN.utN | Records: N
+ | Elapsed: N sec
+ | Fetch : N sec, count= N
+ | Write : N sec
+ | Threads: extractors= N, fetchers= N
+ | Add L : N sec, count= N
+ | Get L : N sec, count= N
+ | Add Q : N sec, count= N
+ | Get Q : N sec, count= N
+ | to obj : N sec
+ | to str : N sec
+Elapsed= N sec

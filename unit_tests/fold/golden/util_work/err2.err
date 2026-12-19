@@ -1,0 +1,19 @@
+checkdb: Check consistency of the database.
+usage: cubrid checkdb [OPTION] database-name [class_nameN class_nameN ...]
+valid options:
+ -S, --SA-mode stand-alone mode execution
+ -C, --CS-mode client-server mode execution
+ -r, --repair repair when inconsistency is found
+ -i, --input-class-file=FILE input FILE of class names
+ default: check all classes
+ -I, --index-name index name that will be checked only
+ default: check all indices
+ --check-prev-link check only previous links of indices
+ --repair-prev-link repair previous links of indices
+ --check-file-tracker check all allocated pages of file
+ --check-heap check all pages of heap files
+ --check-catalog check catalog consistency
+ --check-btree check all btree indices
+ --check-class-name check class name consistency
+ --check-btree-entries check entries of btree consistency
+ -p, --dba-password=PASS password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given

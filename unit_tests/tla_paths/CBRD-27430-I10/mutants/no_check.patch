@@ -1,0 +1,11 @@
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -782,7 +782,7 @@
+ static const cas_block_entry *
+ cas_crash_block_find (const char *sql, int sql_size, bool framed)
+ {
+-  if (cas_Block_table.empty () || sql == NULL || sql_size <= 0)
++  if (true || cas_Block_table.empty () || sql == NULL || sql_size <= 0)
+     {
+       return nullptr;
+     }

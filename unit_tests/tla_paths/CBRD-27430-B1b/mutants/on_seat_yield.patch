@@ -1,0 +1,25 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1199,10 +1199,6 @@
+ 	std::lock_guard<std::mutex> guard (m.registry_mutex);
+ 	for (const auto &pair : m.registry)
+ 	  {
+-	    if (!pair.second.binding->keep_auto)
+-	      {
+-		continue;	/* an ON session idles only for the HA idle close */
+-	      }
+ 	    execution_state expected = execution_state::idle;
+ 	    if (pair.second.binding->state.compare_exchange_strong (expected, execution_state::yielded))
+ 	      {
+@@ -1275,10 +1271,6 @@
+ 	  wake_session (current_binding);
+ 	  UNIT_TEST_STEP ("adopt.auto.ha_yielded");
+ 	  return;
+-	}
+-      if (!current_binding->keep_auto)
+-	{
+-	  return;		/* an ON session yields no seat */
+ 	}
+       manager *m = adoption_Manager;
+       if (m != NULL && m->seats_wanted.exchange (false))

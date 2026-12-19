@@ -1,0 +1,13 @@
+diff --git a/src/thread/concurrency_slot.cpp b/src/thread/concurrency_slot.cpp
+index 60cf29b090..bb9185e974 100644
+--- a/src/thread/concurrency_slot.cpp
++++ b/src/thread/concurrency_slot.cpp
+@@ -523,7 +523,7 @@ namespace cubthread
+     {
+       std::unique_lock<std::mutex> ulock (*m_mutex);
+ 
+-      m_request_entries.push_back (thread_p);
++      // mutant no_register: m_request_entries.push_back (thread_p);
+       // an interrupted wait leaves the request without a slot, as an interrupted wait after a lock does
+       (void) acquire_slot (thread_p, ulock, true);
+     }

@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_sr.cpp b/src/communication/network_interface_sr.cpp
+index e82cc9c989..0ffdd0ec2a 100644
+--- a/src/communication/network_interface_sr.cpp
++++ b/src/communication/network_interface_sr.cpp
+@@ -15227,7 +15227,7 @@ xstream_from_init (THREAD_ENTRY *thread_p, int stream_kind, int flags, const cha
+ 
+ end:
+   /* before returning or replying: the next request or error rollback must find the slot free */
+-  session_unuse_stream_session (thread_p, held);
++  /* mutant unuse_after_exit: the slot is still the request's at exit_server */
+ 
+   if (count != NULL)
+     {

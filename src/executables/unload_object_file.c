@@ -71,15 +71,26 @@
 #include "load_common.hpp"
 #include "unloaddb.h"
 #include "util_func.h"
+#include "fault_injection.h"
+#if defined (SERVER_MODE)
+#include "utility.h"
+#define UTIL_SERVER_TOOL_CONSOLE
+#include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
-volatile bool error_occurred = false;
-int g_io_buffer_size = 4096;
-int g_fd_handle = INVALID_FILE_NO;
-/* the name of the object file, for the message of a failed write */
-char g_fd_name[PATH_MAX];
-bool g_multi_thread_mode = false;
-UNLD_THR_PARAM *g_thr_param = NULL;
-int g_sampling_records = -1;
+UNLD_VAR (volatile bool error_occurred = false);
+UNLD_VAR (int g_io_buffer_size = 4096);
+UNLD_VAR (int g_fd_handle = INVALID_FILE_NO);
+UNLD_VAR (char g_fd_name[PATH_MAX] =
+	  {
+	  0});
+
+UNLD_VAR (bool g_multi_thread_mode = false);
+UNLD_VAR (UNLD_THR_PARAM * g_thr_param = NULL);
+UNLD_VAR (int g_sampling_records = -1);
+
 
 
 static void print_set (print_output & output_ctx, DB_SET * set);
@@ -95,14 +106,14 @@ static int binary_print_tz (TEXT_OUTPUT * tout, DB_VALUE * value, DB_TYPE type);
 static int write_object_file (TEXT_BUFFER_BLK * head);
 static int binary_compress_output (TEXT_BUFFER_BLK * head, TEXT_BUFFER_BLK ** compressed);
 
-static FILE *internal_lob_unload_fp = NULL;
-static pthread_mutex_t internal_lob_unload_lock = PTHREAD_MUTEX_INITIALIZER;
+UNLD_VAR (static FILE * internal_lob_unload_fp = NULL);
+UNLD_VAR (static pthread_mutex_t internal_lob_unload_lock = PTHREAD_MUTEX_INITIALIZER);
 
 static int internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int key_len,
 						     DB_BIGINT data_len, DB_BIGINT bit_length);
 static int fprint_internal_lob_ref_if_locator (TEXT_OUTPUT * tout, DB_VALUE * value, bool * printed);
 
-#if !defined(WINDOWS)
+#if !defined(WINDOWS) && !defined (SERVER_MODE)
 extern S_WAITING_INFO wi_write_file;
 #endif
 class text_buffer_mgr
@@ -259,7 +270,9 @@ public:
     if (m_q_blk)
       {
 	TEXT_BUFFER_BLK *head, *pt;
-	assert (m_front == m_rear);
+#if !defined (SERVER_MODE)
+	assert (m_front == m_rear);	/* a run that ended with an error in the server leaves its blocks here */
+#endif
 	while (m_front != m_rear)
 	  {
 	    ++m_front %= m_q_size;
@@ -301,6 +314,16 @@ public:
 	return false;
       }
   }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  int bridge_count ()
+  {
+    pthread_mutex_lock (&m_cs_lock);
+    int count = m_q_size > 0 ? (m_rear - m_front + m_q_size) % m_q_size : 0;
+    pthread_mutex_unlock (&m_cs_lock);
+    return count;
+  }
+#endif
 
   bool enqueue (TEXT_BUFFER_BLK * tout)
   {
@@ -374,8 +397,36 @@ public:
 };
 
 // define 
+#if defined (SERVER_MODE)
+/* *INDENT-OFF* */
+/* the run's queue and buffers, kept after its other variables of this file */
+struct unld_file_run:unld_file_vars
+{
+  write_block_queue write_blk_queue;
+  text_buffer_mgr text_buf_mgr;
+};
+#define c_write_blk_queue (static_cast <unld_file_run *> (unld_File)->write_blk_queue)
+#define c_text_buf_mgr (static_cast <unld_file_run *> (unld_File)->text_buf_mgr)
+UNLD_RUN_TLS unld_file_vars *unld_File = NULL;
+
+void
+unload_object_file_run_vars (bool begin)
+{
+  if (begin)
+    {
+      unld_File = new unld_file_run ();
+    }
+  else
+    {
+      delete static_cast <unld_file_run *> (unld_File);
+      unld_File = NULL;
+    }
+}
+/* *INDENT-ON* */
+#else
 static class write_block_queue c_write_blk_queue;
 static class text_buffer_mgr c_text_buf_mgr;
+#endif
 
 bool
 init_queue_n_list_for_object_file (int q_size, int blk_size)
@@ -473,6 +524,7 @@ flushing_write_blk_queue ()
 {
   TEXT_BUFFER_BLK *head;
 
+  UNIT_TEST_STEP ("unload.w.flush");
   head = c_write_blk_queue.dequeue ();
   if (head == NULL)
     {
@@ -486,6 +538,7 @@ flushing_write_blk_queue ()
 	  return -1;
 	}
 
+      UNIT_TEST_STEP ("unload.w.flush");
       head = c_write_blk_queue.dequeue ();
     }
 
@@ -2246,7 +2299,10 @@ text_print_request_flush (TEXT_OUTPUT * tout, bool force)
   int flag = 0;
 
   tout->record_cnt++;
-  if (force || head->next || ((head->iosize - head->count) < (((double) head->count / tout->record_cnt) * 1.5)))
+  if (force
+      || UNIT_TEST_CHOICE ("unload.flush", tout,
+			   head->next
+			   || ((head->iosize - head->count) < (((double) head->count / tout->record_cnt) * 1.5))))
     {
       if (compress)
 	{
@@ -2271,10 +2327,11 @@ text_print_request_flush (TEXT_OUTPUT * tout, bool force)
 
       do
 	{
-	  if (c_write_blk_queue.enqueue (head))
+	  if (UNIT_TEST_CHOICE ("unload.q_room", tout, true) && c_write_blk_queue.enqueue (head))
 	    {
 	      break;
 	    }
+	  UNIT_TEST_STEP ("unload.q.full");
 
 	  if (flag == 0)
 	    {
@@ -2347,6 +2404,19 @@ write_object_file (TEXT_BUFFER_BLK * head)
 int
 write_object_file_bytes (const char *buf, int len)
 {
+#if defined (SERVER_MODE)
+  /* the tool's own host's file when the tool is another host's: util_server_write () writes it all or fails */
+  if (UNIT_TEST_CHOICE ("unload.write_error", buf, false) || util_server_write (g_fd_handle, buf, len) != len)
+    {
+      /* the newline ends a progress line of -v on the screen; the utility log takes the message alone */
+      fprintf (stderr, "\n");
+      PRINT_AND_LOG_ERR_MSG ("%s: %s.\n", g_fd_name, strerror (errno));
+      fflush (stderr);
+      return ER_IO_WRITE;
+    }
+
+  return NO_ERROR;
+#else
   while (len > 0)
     {
       int nbytes = (int) write (g_fd_handle, buf, len);
@@ -2372,6 +2442,7 @@ write_object_file_bytes (const char *buf, int len)
     }
 
   return NO_ERROR;
+#endif
 }
 
 #if !defined(WINDOWS)
@@ -2435,3 +2506,12 @@ print_message_with_time (FILE * fp, const char *msg)
 	   (msg ? msg : ""));
 }
 #endif
+
+#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
+/* the blocks in the write queue of a run */
+int
+bridge_unload_queued (void *file_vars)
+{
+  return static_cast < unld_file_run * >((unld_file_vars *) file_vars)->write_blk_queue.bridge_count ();
+}
+#endif /* SERVER_MODE && CUBRID_UNIT_TEST_ENABLED */

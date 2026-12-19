@@ -1,0 +1,18 @@
+diff --git a/src/executables/master_heartbeat.c b/src/executables/master_heartbeat.c
+index 0b4c256210..52292e9474 100644
+--- a/src/executables/master_heartbeat.c
++++ b/src/executables/master_heartbeat.c
+@@ -3856,12 +3856,7 @@ hb_resource_job_confirm_dereg (HB_JOB_ARG * arg)
+       if (UNIT_TEST_CHOICE ("hbgroup.dereg_given_up", proc->args, ++(proc_arg->retries) > proc_arg->max_retries))
+ 	{
+ 	  assert (proc->pid > 0);
+-	  if (proc->pid > 0)
+-	    {
+-	      /* for an HA thread group that does not end this is its server: the group's threads cannot be ended
+-	       * alone, and the server's restart gives back a state cub_master can start the group in */
+-	      kill (proc->pid, SIGKILL);
+-	    }
++	  /* mutant no_escalation: no SIGKILL */
+ 	  retry = false;
+ 	  if (HB_PROC_IS_GROUP (proc))
+ 	    {

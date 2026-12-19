@@ -39,7 +39,7 @@ ctest --test-dir build_unit_debug --no-tests=error -R 'test_(scope_exit|string_b
 
 ## Engine Side Effect
 
-Any `UNIT_TESTS` or `UNIT_TEST_*` set to `ON` makes root `CMakeLists.txt` call `add_compile_definitions(CUBRID_UNIT_TEST_ENABLED)` for every target. Engine sources (for example `src/storage/heap_file.c` and `src/storage/oos_file.cpp`) then compile test hooks into `libcubrid`, `libcubridsa`, and `libcubridcs`. The option stays in `CMakeCache.txt` for later configures. Configure unit tests in a separate build directory. Do not use that build for performance numbers or release verification.
+Any `UNIT_TESTS` or `UNIT_TEST_*` set to `ON` makes root `CMakeLists.txt` call `add_compile_definitions(CUBRID_UNIT_TEST_ENABLED)` for every target. Engine sources (for example `src/storage/heap_file.c` and `src/storage/oos_file.cpp`) then compile test hooks into `libcubrid`, `libcubridsa`, and `libcubridcommon`. The option stays in `CMakeCache.txt` for later configures. Configure unit tests in a separate build directory. Do not use that build for performance numbers or release verification.
 
 ## Adding a Catch2 Module
 

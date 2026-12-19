@@ -1,0 +1,13 @@
+diff --git a/src/sp/pl_session.cpp b/src/sp/pl_session.cpp
+--- a/src/sp/pl_session.cpp
++++ b/src/sp/pl_session.cpp
+@@ -52,7 +52,8 @@
+     cubthread::entry *thread_p = thread_get_thread_entry_info ();
+ #if defined (SERVER_MODE)
+     // only worker threads and folded sessions' client threads (their bracket is thread-local) can access session
+-    if (thread_p && thread_p->type != TT_WORKER && !csc_bracket_is_active ())
++    /* mutant gate_worker: only worker threads */
++    if (thread_p && thread_p->type != TT_WORKER)
+       {
+ 	return nullptr;
+       }

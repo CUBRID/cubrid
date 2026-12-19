@@ -1,0 +1,18 @@
+diff --git a/src/object/client_session_context.cpp b/src/object/client_session_context.cpp
+index 77940551..63df494a 100644
+--- a/src/object/client_session_context.cpp
++++ b/src/object/client_session_context.cpp
+@@ -358,11 +358,10 @@ csc_teardown (client_session_context *ctx)
+ 
+       /* the MOP table, classname cache, resident classes and the session's
+        * lea heap; the process-shared areas stay */
+-      ws_final ();
+-      UNIT_TEST_STEP ("dc.ws.final");
+-      /* after ws_final (): the workspace's classes point at these domains, and the domains at its MOPs */
+       tp_free_sub_client_domains ();
+       UNIT_TEST_STEP ("dc.lists.freed");
++      ws_final ();
++      UNIT_TEST_STEP ("dc.ws.final");
+     }
+   else if (ctx->ws.heap_id != 0)
+     {

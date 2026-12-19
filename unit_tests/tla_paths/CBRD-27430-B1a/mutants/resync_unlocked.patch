@@ -1,0 +1,22 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index e29f1615de..cb88112e22 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1909,7 +1909,6 @@ namespace cubconn
+        * registry_mutex; nobody takes them the other way round. */
+       std::vector<char> buf (sizeof (resync_reply_body));
+       std::uint32_t live_count = 0;
+-      std::lock_guard<std::mutex> send_guard (ch.send_mutex);
+       {
+ 	std::lock_guard<std::mutex> guard (m.registry_mutex);
+ 	for (const auto &pair : m.registry)
+@@ -1929,7 +1928,8 @@ namespace cubconn
+       resync_reply_body reply;
+       reply.live_count = live_count;
+       std::memcpy (buf.data (), &reply, sizeof (reply));
+-      (void) send_message_locked (ch, msg_op::RESYNC_REPLY, buf.data (), buf.size ());
++      UNIT_TEST_STEP ("adopt.resync.snapped");
++      (void) send_message (ch, msg_op::RESYNC_REPLY, buf.data (), buf.size ());
+     }
+ 
+     /* ------------------------------------------------------------------ */

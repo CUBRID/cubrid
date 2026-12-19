@@ -1,0 +1,41 @@
+diff --git a/src/method/method_callback.cpp b/src/method/method_callback.cpp
+--- a/src/method/method_callback.cpp
++++ b/src/method/method_callback.cpp
+@@ -1389,17 +1389,17 @@
+   // Global method callback handler interface
+   //////////////////////////////////////////////////////////////////////////
+ #if defined (SERVER_MODE)
+-  /* the folded server: the handler is the session's (one CAS served one session); its query handles refer to the
+-   * session's workspace */
++  /* mutant process_handler: one handler for the process */
++  callback_handler *process_handler = nullptr;
++
+   callback_handler *
+   get_callback_handler (void)
+   {
+-    client_session_context *ctx = csc_current ();
+-    if (ctx->method_callback_handler == nullptr)
++    if (process_handler == nullptr)
+       {
+-	ctx->method_callback_handler = new callback_handler (100);
++	process_handler = new callback_handler (100);
+       }
+-    return ctx->method_callback_handler;
++    return process_handler;
+   }
+ #else
+   /*
+@@ -1456,9 +1456,11 @@
+ bridge_method_callback_handles (client_session_context *ctx, int *live, int *deferred)
+ {
+   *live = *deferred = 0;
+-  if (ctx->method_callback_handler != nullptr)
++  /* mutant process_handler: the handler the sessions share */
++  (void) ctx;
++  if (cubmethod::process_handler != nullptr)
+     {
+-      ctx->method_callback_handler->bridge_count_handles (live, deferred);
++      cubmethod::process_handler->bridge_count_handles (live, deferred);
+     }
+ }
+ #endif /* CUBRID_UNIT_TEST_ENABLED */

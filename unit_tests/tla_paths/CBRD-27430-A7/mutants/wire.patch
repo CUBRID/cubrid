@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_callback_sr.cpp b/src/communication/network_callback_sr.cpp
+--- a/src/communication/network_callback_sr.cpp
++++ b/src/communication/network_callback_sr.cpp
+@@ -57,7 +57,8 @@
+ {
+   /* a folded session: the client half is this very thread's (its bracket is thread-local), so the callback
+    * ends here, the SA shape; a thread without a bracket serves a CAS over the wire */
+-  if (csc_bracket_is_active ())
++  /* mutant wire: the callback takes the wire path in a bracket */
++  if (false && csc_bracket_is_active ())
+     {
+       packing_unpacker unpacker (mem.get_read_ptr (), mem.get_size ());
+       int error = method_dispatch (unpacker);

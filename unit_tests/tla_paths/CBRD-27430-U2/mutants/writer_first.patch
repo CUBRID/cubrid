@@ -1,0 +1,11 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2499,6 +2499,7 @@
+     {
+       UNIT_TEST_STEP ("unload.s.term");
+       extractor_thread_proc_terminate = true;
++      writer_thread_proc_terminate = true;	/* mutant writer_first */
+ 
+       UNIT_TEST_STEP ("unload.s.bcast");
+       pthread_mutex_lock (&unld_cls_info.mtx);

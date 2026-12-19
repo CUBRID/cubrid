@@ -1,0 +1,32 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -512,7 +512,7 @@
+ 
+     UNIT_TEST_STEP ("fetch.l.add");
+     pthread_mutex_lock (&m_cs_lock);
+-    if (m_max <= m_used && !error_occurred)
++    if (UNIT_TEST_CHOICE ("unload.list_full", this, m_max <= m_used))	/* mutant self_waits: the old wait */
+       {
+ 	/* wait until the list is down to half, so that get () wakes the fetchers once for many copy areas, not on
+ 	 * every one; wake_up_adders () wakes them too: an extractor that stopped on an error no longer empties it.
+@@ -522,7 +522,7 @@
+ 	TIMER_BEGIN ((g_sampling_records >= 0), &m_wi_add_list);
+ 	tm_chk_flag = true;
+ 	pthread_mutex_lock (&m_cs_lock);
+-	while (m_max / 2 < m_used && !error_occurred)
++	while (UNIT_TEST_CHOICE ("unload.list_full", this, m_max / 2 < m_used))	/* mutant self_waits */
+ 	  {
+ 	    pthread_cond_wait (&m_not_full, &m_cs_lock);
+ 	  }
+@@ -2133,9 +2133,7 @@
+ 		    }
+ 		}
+ #if defined (SERVER_MODE)
+-	      else if (UNIT_TEST_STEP ("unload.s.add"), nparts == 1
+-		       && UNIT_TEST_CHOICE ("unload.list_full", g_uci->cparea_lst_ref,
+-					    g_uci->cparea_lst_ref->is_full ()))
++	      else if (UNIT_TEST_STEP ("unload.s.add"), false)	/* mutant self_waits: never prints itself */
+ 		{
+ 		  /* the extractors are behind: rather than wait for room, the session's thread, the class's lone fetcher,
+ 		   * prints the area itself (the fetchers of -t wait in add (): the session's output is not theirs) */

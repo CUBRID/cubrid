@@ -1,0 +1,39 @@
+diff --git a/src/executables/master_heartbeat.c b/src/executables/master_heartbeat.c
+index 0b4c256210..7ac901acc8 100644
+--- a/src/executables/master_heartbeat.c
++++ b/src/executables/master_heartbeat.c
+@@ -3362,9 +3362,18 @@ hb_resource_job_proc_dereg (HB_JOB_ARG * arg)
+     }
+   else if (HB_PROC_IS_GROUP (proc))
+     {
+-      /* an HA thread group was told to stop when its entry was deregistered (hb_deregister_process). Its server
+-       * tells its end (hb_resource_receive_group_notice), and a group whose server is gone goes with that
+-       * server's connection (hb_group_server_gone). */
++      /* mutant stop_from_job: the job sends the stop */
++      char db_name[HB_MAX_SZ_PROC_ARGS], name[HB_MAX_SZ_PROC_ARGS + PATH_MAX];
++      HB_PROC_ENTRY *server = NULL;
++
++      if (hb_group_parse (proc->args, db_name, sizeof (db_name), name, sizeof (name)) != HB_PTYPE_MAX)
++	{
++	  server = hb_return_server_proc (db_name, false);
++	}
++      if (server != NULL)
++	{
++	  (void) hb_group_send (server, SERVER_STOP_HA_GROUP, proc->args);
++	}
+     }
+   else
+     {
+@@ -7065,10 +7074,8 @@ hb_deregister_process (HB_PROC_ENTRY * proc)
+ 	{
+ 	  server = hb_return_server_proc (db_name, false);
+ 	}
+-      if (server != NULL)
+-	{
+-	  (void) hb_group_send (server, SERVER_STOP_HA_GROUP, proc->args);
+-	}
++      /* mutant stop_from_job: the stop goes out from the deregistration job */
++      (void) server;
+     }
+   proc->state = HB_PSTATE_DEREGISTERED;
+ 

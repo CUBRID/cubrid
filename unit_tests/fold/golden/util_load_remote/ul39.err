@@ -1,0 +1,30 @@
+'extra' argument is not needed.
+unloaddb: Export objects and schemas from the database.
+usage: cubrid unloaddb [OPTION] database-name
+valid options:
+ -u, --user=ID user ID for database access; default: "dba"
+ -p, --password=PASS user password; default: none
+ -i, --input-class-file=FILE input FILE of table names; default: dump all classes
+ --include-reference include referenced tables; with -i option; default: disabled
+ --input-class-only include specified class only; with -i option; default: disabled
+ --estimated-size=NUMBER estimated NUMBER of instances; default: auto computed
+ --cached-pages=NUMBER NUMBER of cached pages; default: N
+ -O, --output-path=PATH PATH of output directory; default: working directory
+ -s, --schema-only dump schema only; default: schema and objects
+ -d, --data-only dump objects only; default: schema and objects
+ --output-prefix=PREFIEX PREFIX for output files; default: the database name
+ --hash-file=FILE FILE for hash; default: generate by tmpnam()
+ --latest-image when dumping objects, it dumps the latest image of objects in data volumes, not referring to log volumes (ignoring MVCC)
+ It could include uncommitted data and deleted data which is not vacuummed; default: disabled
+ --data-format=NUMBER N: text, N: binary, N: binary compressed with LZN; default: N
+ --read-ahead-sectors=NUMBER upper bound of the sectors (N pages each) the server reads ahead while it reads a table; the server tunes the distance below it; N: no read-ahead; default: N maximum: N
+ --fetcher-count=COUNT upper bound of the connections of -t that fetch the rows of a table in parallel; only with -C; N: no bound; default: N maximum: N
+ -t, --thread-count=COUNT Number of threads that fetch and convert the rows, shared out for each table by its size and the data format; default: N maximum: N
+ --enhanced-estimates Obtaining the exact number of records in the table to unload; default: disabled
+ -v, --verbose enable verbose status messages; default: disabled
+ --use-delimiter use '"' where an identifier begins and ends; default: don't use
+ -S, --SA-mode stand-alone mode execution
+ -C, --CS-mode client-server mode execution
+ --datafile-per-class create a object file for each class; default: disabled
+ --split-schema-files Split schema information by object and generate each file; Default: generate one schema file with all objects
+ --as-dba If the login user is a member of the DBA group, extract the same schema file as the DBA.

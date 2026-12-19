@@ -139,7 +139,6 @@ template <typename T>
 static void
 stx_restore (THREAD_ENTRY *thread_p, char *&ptr, T *&target)
 {
-#if !defined (CS_MODE)
   int offset;
 
   ptr = or_unpack_int (ptr, &offset);
@@ -171,12 +170,6 @@ stx_restore (THREAD_ENTRY *thread_p, char *&ptr, T *&target)
 	  assert (false);
 	}
     }
-#else // CS_MODE
-  // NOTE - in CS_MODE, we only need to do some debug checks and we don't have to do actual restoring
-  int dummy;
-  ptr = or_unpack_int (ptr, &dummy);
-  target = NULL;
-#endif  // CS_MODE
 }
 
 template <typename T>

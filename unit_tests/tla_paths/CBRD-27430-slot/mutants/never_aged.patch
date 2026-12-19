@@ -1,0 +1,14 @@
+diff --git a/src/thread/concurrency_slot.cpp b/src/thread/concurrency_slot.cpp
+--- a/src/thread/concurrency_slot.cpp
++++ b/src/thread/concurrency_slot.cpp
+@@ -708,9 +708,7 @@
+ 	     * woken: the slot goes to the pool, where a thread that enters first may take it. An older one is handed
+ 	     * the slot, so no request waits behind an endless run of others. */
+ 	    waiter = m_request_wait_queue.front ().thread_p;
+-	    wake_only = !handoff && UNIT_TEST_CHOICE ("slot.young", waiter,
+-			std::chrono::steady_clock::now () - m_request_wait_queue.front ().arrived_at
+-			< REQUEST_HANDOFF_AGE);
++	    wake_only = !handoff;	// mutant never_aged
+ 	    m_request_wait_queue.pop_front ();
+ 	    if (wake_only)
+ 	      {

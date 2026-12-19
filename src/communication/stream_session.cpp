@@ -165,6 +165,18 @@ stream_kind_find (int kind)
   return &kind_table ()[kind].desc;
 }
 
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/*
+ * stream_kind_unit_test_forget () - Forget the server half of a kind a consumer of the library registered at load
+ *   kind(in): STREAM_KIND_*
+ */
+void
+stream_kind_unit_test_forget (int kind)
+{
+  kind_table ()[kind].registered = false;
+}
+#endif
+
 /*
  * stream_session_create () - Build the upload session named by a stream kind
  *   return: opened session on success, NULL on error

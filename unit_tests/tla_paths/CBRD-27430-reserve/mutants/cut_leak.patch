@@ -1,0 +1,12 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -990,7 +990,7 @@
+     }
+   else
+     {
+-      reserve->num_curr_conn--;
++      css_Dba_reserve_admitted++;	/* mutant cut_leak */
+       *seat = CSS_FOLD_SEAT_NONE;
+       error = ER_CSS_CLIENTS_EXCEEDED;
+     }

@@ -26,13 +26,8 @@
 #include "thread_compat.hpp"
 #include "mem_block.hpp" /* cubmem::block */
 #include "packer.hpp" /* packing_packer */
+#include "fault_injection.h"
 
-#if defined (CS_MODE)
-bool xs_is_in_method_rids (unsigned short rid);
-void xs_set_method_eid (int idx, unsigned int eid);
-unsigned int xs_get_method_eid (int idx);
-int xs_queue_send ();
-#endif
 
 std::queue <cubmem::extensible_block> &xs_get_data_queue ();
 
@@ -42,7 +37,8 @@ int xs_pack_and_queue (Args &&... args)
   packing_packer packer;
   cubmem::extensible_block eb;
   packer.set_buffer_and_pack_all (eb, std::forward<Args> (args)...);
-  if (packer.has_error ())
+  /* a unit test makes a response fail to pack */
+  if (UNIT_TEST_CHOICE ("callback.pack_fails", NULL, packer.has_error ()))
     {
       return er_errid ();
     }
@@ -56,9 +52,6 @@ template <typename ... Args>
 int xs_send_queue (Args &&... args)
 {
   xs_pack_and_queue (std::forward<Args> (args)...);
-#if defined (CS_MODE)
-  xs_queue_send ();
-#endif
   return NO_ERROR;
 }
 

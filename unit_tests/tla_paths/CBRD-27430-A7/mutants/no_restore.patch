@@ -1,0 +1,13 @@
+diff --git a/src/query/query_manager.c b/src/query/query_manager.c
+--- a/src/query/query_manager.c
++++ b/src/query/query_manager.c
+@@ -1310,7 +1310,8 @@
+       query_p->xasl_unpack_info = NULL;
+       free_xasl_unpack_info (thread_p, xasl_buf_info);
+     }
+-  set_xasl_unpack_info_ptr (thread_p, outer_unpack_info);
++  /* mutant no_restore: the nested query leaves its unpack info on the thread */
++  (void) outer_unpack_info;
+   if (IS_IN_METHOD_OR_JSP_CALL ())
+     {
+       UNIT_TEST_STEP ("query.out");

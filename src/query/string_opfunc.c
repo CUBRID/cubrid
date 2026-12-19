@@ -73,21 +73,15 @@
 #if defined (SA_MODE)
 #include "dbi.h"
 #endif /* defined (SA_MODE) */
-#if defined (CS_MODE)
-#include "network_interface_cl.h"
-#include "stream_session.hpp"
-#endif /* defined (CS_MODE) */
 
 #include <algorithm>
 #include <string>
 #include <locale>
 
-#if !defined (SERVER_MODE)
+/* the server library compiles the client half, which needs parse_tree.h */
 #include "parse_tree.h"
 #include "es_common.h"
-#else
 #include "misctype_def.h"
-#endif /* !defined (SERVER_MODE) */
 
 
 /* return codes of the qstr_like_match_lockstep_* () instances (like_match_lockstep.i) */
@@ -11479,7 +11473,6 @@ error_exit:
   return error_status;
 }
 
-#if !defined (SERVER_MODE)
 /*
  * db_get_date_weekday () - compute day of week from a date type value
  *
@@ -11565,7 +11558,6 @@ error_exit:
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
   return error_status;
 }
-#endif /* !defined (SERVER_MODE) */
 
 /*
  * db_get_date_quarter () - compute quarter from a date type value
@@ -12183,7 +12175,6 @@ error_exit:
   return error_status;
 }
 
-#if !defined (SERVER_MODE)
 /*
  * db_get_date_item () - compute an item from a datetime value
  *
@@ -12293,7 +12284,6 @@ db_get_time_item (const DB_VALUE * src_date, const int item_type, DB_VALUE * res
 
   return NO_ERROR;
 }
-#endif /* !defined (SERVER_MODE) */
 
 
 /*
@@ -25968,188 +25958,7 @@ internal_lob_copy_to_external (const DB_VALUE * src_value, DB_TYPE lob_type, DB_
     }
   return error;
 }
-#else /* CS_MODE */
-/*
- * internal_lob_download () - Read a stored Internal LOB from the server a piece at a time: into buf when it is not
- *   NULL, else through one piece-sized buffer into the external file elo
- */
-static int
-internal_lob_download (const char *locator, int locator_len, DB_BIGINT total_bytes, char *buf, DB_ELO * elo)
-{
-  char *piece = NULL;
-  DB_BIGINT offset = 0;
-  INT64 handle = 0;
-  int error = NO_ERROR;
-
-  if (buf == NULL && total_bytes > 0)
-    {
-      piece = (char *) db_private_alloc (NULL, STREAM_READ_MAX_CHUNK);
-      if (piece == NULL)
-	{
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) STREAM_READ_MAX_CHUNK);
-	}
-    }
-  while (error == NO_ERROR && offset < total_bytes)
-    {
-      char *dest = (buf != NULL) ? buf + offset : piece;
-      int want = (int) ((total_bytes - offset < STREAM_READ_MAX_CHUNK) ? total_bytes - offset : STREAM_READ_MAX_CHUNK);
-      int nread = 0;
-      int reply_flags = 0;
-      DB_BIGINT written = 0;
-
-      /* the open brings the first piece; the server releases the handle at eof */
-      if (offset == 0)
-	{
-	  error = internal_lob_read_from_open (locator, locator_len, 0, want, STREAM_FLAG_RELEASE_AT_EOF, &handle, dest,
-					       &nread, &reply_flags);
-	}
-      else
-	{
-	  error = stream_from_read (handle, dest, want, STREAM_FLAG_RELEASE_AT_EOF, &nread, &reply_flags);
-	}
-      if (reply_flags & STREAM_FLAG_RELEASED)
-	{
-	  handle = 0;
-	}
-      if (error == NO_ERROR
-	  && (nread <= 0 || nread > want || ((reply_flags & STREAM_FLAG_EOF) && offset + nread < total_bytes)))
-	{
-	  /* shorter than its locator says */
-	  error = ER_GENERIC_ERROR;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-	}
-      if (error == NO_ERROR && buf == NULL)
-	{
-	  error = db_elo_write (elo, (off_t) offset, piece, (size_t) nread, &written);
-	  if (error == NO_ERROR && written != nread)
-	    {
-	      error = ER_ES_GENERAL;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, "LOB", "short write to the external file");
-	    }
-	}
-      offset += nread;
-    }
-  /* still open unless the server released it at eof */
-  if (handle != 0)
-    {
-      (void) stream_from_release (handle);
-    }
-  if (piece != NULL)
-    {
-      db_private_free_and_init (NULL, piece);
-    }
-  return error;
-}
-
-/* The CS client holds a stored Internal LOB as its locator: read the content from the server. */
-static int
-internal_lob_materialize_if_locator (const DB_VALUE * src_value, DB_TYPE lob_type, DB_VALUE * materialized_value,
-				     bool * is_locator)
-{
-  const char *locator = NULL;
-  int locator_len = 0;
-  DB_BIGINT length = 0;
-  DB_BIGINT bytes = 0;
-  char *buf = NULL;
-  int error;
-
-  assert (src_value != NULL && materialized_value != NULL && is_locator != NULL);
-  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
-
-  *is_locator = false;
-  db_make_null (materialized_value);
-
-  if (DB_VALUE_DOMAIN_TYPE (src_value) != lob_type)
-    {
-      return NO_ERROR;
-    }
-  if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
-    {
-      return ER_STREAM_SESSION_ERROR;
-    }
-  if (!internal_lob_value_locator (src_value, &locator, &locator_len, &length))
-    {
-      return NO_ERROR;
-    }
-  *is_locator = true;
-
-  /* a DB_VALUE keeps the length in an int, as in internal_lob_read_db_value () */
-  if (length > INT_MAX
-      || !internal_lob_marker_split_length (lob_type == DB_TYPE_BLOB ? 'B' : 'C', length, &bytes, NULL))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-      return ER_GENERIC_ERROR;
-    }
-
-  buf = (char *) db_private_alloc (NULL, (size_t) (bytes > 0 ? bytes : 1));
-  if (buf == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (bytes > 0 ? bytes : 1));
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  error = internal_lob_download (locator, locator_len, bytes, buf, NULL);
-  if (error == NO_ERROR)
-    {
-      error = (lob_type == DB_TYPE_CLOB) ? db_make_clob (materialized_value, DB_MAX_LOB_PRECISION, buf, (int) bytes)
-	: db_make_blob (materialized_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) buf, (int) length);
-    }
-  if (error != NO_ERROR)
-    {
-      db_private_free_and_init (NULL, buf);
-      return error;
-    }
-
-  materialized_value->need_clear = true;
-  return NO_ERROR;
-}
-
-/* BLOB_TO_BFILE / CLOB_TO_CFILE of a stored Internal LOB on a CS client: copy it a piece at a time from the server. */
-static int
-internal_lob_copy_to_external (const DB_VALUE * src_value, DB_TYPE lob_type, DB_TYPE file_type,
-			       DB_VALUE * result_value, bool * is_locator)
-{
-  const char *locator = NULL;
-  int locator_len = 0;
-  DB_BIGINT length = 0;
-  DB_BIGINT bytes = 0;
-  int error;
-
-  *is_locator = false;
-  if (DB_VALUE_DOMAIN_TYPE (src_value) != lob_type)
-    {
-      return NO_ERROR;
-    }
-  if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
-    {
-      return ER_STREAM_SESSION_ERROR;
-    }
-  if (!internal_lob_value_locator (src_value, &locator, &locator_len, &length))
-    {
-      return NO_ERROR;
-    }
-  *is_locator = true;
-
-  if (!internal_lob_marker_split_length (lob_type == DB_TYPE_BLOB ? 'B' : 'C', length, &bytes, NULL))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-      return ER_GENERIC_ERROR;
-    }
-  error = db_create_fbo (result_value, file_type);
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-  error = internal_lob_download (locator, locator_len, bytes, NULL, db_get_elo (result_value));
-  if (error != NO_ERROR)
-    {
-      (void) db_elo_delete (db_get_elo (result_value));
-      pr_clear_value (result_value);
-    }
-  return error;
-}
-#endif /* CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
 /*

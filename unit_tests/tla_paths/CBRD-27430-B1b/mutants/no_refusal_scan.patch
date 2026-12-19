@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index afb8155c..a1a333b2 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1706,7 +1706,7 @@ namespace cubconn
+ 	    reject.seat_generation = m.seat_generation;
+ 	  }
+       }
+-      if (exceeded || seat == CSS_FOLD_SEAT_DBA_RESERVE)
++      if (!exceeded && seat == CSS_FOLD_SEAT_DBA_RESERVE)	/* mutant no_refusal_scan */
+ 	{
+ 	  /* the normal seats are full: an idle session gives its own, for this connection or for the login in
+ 	   * the reserve, whose user may not be of the DBA group; a refusal it served needs no other */

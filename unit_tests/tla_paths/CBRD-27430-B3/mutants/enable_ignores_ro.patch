@@ -1,0 +1,13 @@
+diff --git a/src/transaction/log_tran_table.c b/src/transaction/log_tran_table.c
+index 6a079fc4d3..bf81601a6b 100644
+--- a/src/transaction/log_tran_table.c
++++ b/src/transaction/log_tran_table.c
+@@ -3509,7 +3509,7 @@ logtb_disable_update (THREAD_ENTRY * thread_p)
+ void
+ logtb_enable_update (THREAD_ENTRY * thread_p)
+ {
+-  if (prm_get_bool_value (PRM_ID_READ_ONLY_MODE) == false)
++  if (true)
+     {
+       db_Disable_modifications = 0;
+       er_log_debug (ARG_FILE_LINE, "logtb_enable_update: db_Disable_modifications = %d\n", db_Disable_modifications);

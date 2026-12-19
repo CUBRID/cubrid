@@ -48,8 +48,13 @@
 #include "db_value_printer.hpp"
 #include "mem_block.hpp"
 #include "string_buffer.hpp"
+#if defined (SERVER_MODE)
+#include "log_applier_run.hpp"
+#endif /* SERVER_MODE */
 
 #include <vector>
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define SL_LOG_FILE_MAX_SIZE   \
   (prm_get_integer_value (PRM_ID_HA_SQL_LOG_MAX_SIZE_IN_MB) * 1024 * 1024)
@@ -78,6 +83,31 @@ struct sl_lob_mark
   const SL_LOB *lob;
 };
 
+#if defined (SERVER_MODE)
+/* a server runs a log applier for every HA peer: the SQL log of the applier the calling thread works for is the run's
+ * (log_applier_run.hpp), shared by its coordinator and its workers */
+// *INDENT-OFF*
+struct sl_run_part
+{
+  SL_INFO sl_Info {};
+  FILE *log_fp = NULL;
+  FILE *catalog_fp = NULL;
+  pthread_mutex_t sl_write_mutex = PTHREAD_MUTEX_INITIALIZER;
+  unsigned int sql_log_max_cnt = 0;
+  char sql_log_base_path[PATH_MAX] {};
+  char sql_catalog_path[PATH_MAX] {};
+};
+static la_run_module_part<sl_run_part> sl_run_part_registrar (LA_RUN_SQL_LOG);
+// *INDENT-ON*
+#define SL_PART LA_RUN_PART (sl_run_part, LA_RUN_SQL_LOG)
+#define sl_Info (SL_PART.sl_Info)
+#define log_fp (SL_PART.log_fp)
+#define catalog_fp (SL_PART.catalog_fp)
+#define sl_write_mutex (SL_PART.sl_write_mutex)
+#define sql_log_max_cnt (SL_PART.sql_log_max_cnt)
+#define sql_log_base_path (SL_PART.sql_log_base_path)
+#define sql_catalog_path (SL_PART.sql_catalog_path)
+#else /* SERVER_MODE */
 SL_INFO sl_Info;
 
 static FILE *log_fp;
@@ -88,6 +118,7 @@ static pthread_mutex_t sl_write_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int sql_log_max_cnt = 0;
 static char sql_log_base_path[PATH_MAX];
 static char sql_catalog_path[PATH_MAX];
+#endif /* !SERVER_MODE */
 
 /* the marks of the INSERT or UPDATE being printed, in text order; reserved for every LOB of the row beforehand. One
  * per thread: the apply workers print their rows in parallel and take sl_write_mutex only to write them */
@@ -206,6 +237,26 @@ sl_read_catalog (void)
   fclose (read_catalog_fp);
   return NO_ERROR;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * sl_final () - the applier of the run ends: close its SQL log files, which the end of the process closed
+ */
+void
+sl_final (void)
+{
+  if (log_fp != NULL)
+    {
+      fclose (log_fp);
+      log_fp = NULL;
+    }
+  if (catalog_fp != NULL)
+    {
+      fclose (catalog_fp);
+      catalog_fp = NULL;
+    }
+}
+#endif /* SERVER_MODE */
 
 int
 sl_init (const char *db_name, const char *repl_log_path)

@@ -1,0 +1,69 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -166,6 +166,8 @@
+       session_stat_row stats {};	/* the session's row as its thread last published it */
+       bool stats_published = false;
+       std::shared_ptr<session_histogram> histogram;
++      const std::int64_t *slot_a = nullptr;	/* mutant read_slot: the session thread's CAS slot counters */
++      const std::int64_t *slot_b = nullptr;
+     };
+ 
+     class binding_pin
+@@ -940,6 +942,16 @@
+     }
+ 
+     void
++    registry_publish_slot (const std::int64_t *a, const std::int64_t *b)
++    {
++      if (current_session != nullptr)
++	{
++	  current_session->slot_a = a;
++	  current_session->slot_b = b;
++	}
++    }
++
++    void
+     registry_publish_stats (const session_stat_row &row, bool in_tran)
+     {
+       if (current_session != nullptr)
+@@ -1064,6 +1076,16 @@
+ 	    bridge_scan_copied = binding.stats_published ? rows[count - 1] : session_stat_row ();
+ #endif
+ 	  }
++	  if (binding.stats_published && binding.slot_a != nullptr)
++	    {
++	      /* the slot's counters, read while the session's thread runs */
++	      rows[count - 1].num_queries = *binding.slot_a;
++	      UNIT_TEST_STEP ("status.scan.half");
++	      rows[count - 1].num_selects = *binding.slot_b;
++#if defined (CUBRID_UNIT_TEST_ENABLED)
++	      bridge_scan_copied = rows[count - 1];
++#endif
++	    }
+ 	  UNIT_TEST_STEP ("status.scan.row");
+ 	}
+       return count;
+diff --git a/src/connection/adoption.hpp b/src/connection/adoption.hpp
+--- a/src/connection/adoption.hpp
++++ b/src/connection/adoption.hpp
+@@ -464,6 +464,7 @@
+     void registry_publish_sql (const char *msg);
+     /* a reader: copies up to max_rows rows, each as one publication left it; returns the number copied */
+     std::size_t registry_stats_snapshot (session_stat_row *rows, std::size_t max_rows);
++    void registry_publish_slot (const std::int64_t *a, const std::int64_t *b);
+ 
+     /* an administrative kill of tran_index: its driver session, if it is one, reads the end of its connection
+      * and ends as when its client leaves.  False when no driver session has the transaction. */
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -499,6 +499,8 @@
+       row.num_query_replace_execute = as_info->num_query_replace_execute;
+       row.num_query_replace_fallback = as_info->num_query_replace_fallback;
+       row.psize = (std::int64_t) (csc_memory_bytes (csc_current ()) / ONE_K);
++      registry_publish_slot ((const std::int64_t *) &as_info->num_queries_processed,
++			     (const std::int64_t *) &as_info->num_select_queries);
+       registry_publish_stats (row, as_info->con_status == CON_STATUS_IN_TRAN);
+     }
+ 

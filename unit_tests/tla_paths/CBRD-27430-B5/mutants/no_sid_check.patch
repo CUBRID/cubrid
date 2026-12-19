@@ -1,0 +1,17 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 8231a5798a..f1697388f1 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -489,11 +489,7 @@ namespace cubconn
+ 	{
+ 	  return false;
+ 	}
+-      if (ref.has_session_id)
+-	{
+-	  return ref.session_id == binding.session_id;
+-	}
+-      return !binding.session_id_required;
++      return true;
+     }
+ 
+     static bool

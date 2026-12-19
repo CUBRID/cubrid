@@ -1,0 +1,14 @@
+diff --git a/src/thread/thread_entry.cpp b/src/thread/thread_entry.cpp
+index 3b31a5062b..03e0ada9b2 100644
+--- a/src/thread/thread_entry.cpp
++++ b/src/thread/thread_entry.cpp
+@@ -935,7 +935,8 @@ thread_wakeup_internal (cubthread::entry *thread_p, thread_resume_suspend_status
+       thread_lock_entry (thread_p);
+     }
+ 
+-  if ((resume_reason == THREAD_RESUME_DUE_TO_INTERRUPT || resume_reason == THREAD_RESUME_DUE_TO_SHUTDOWN)
++  if (false	/* mutant intr_resumed: an interrupt overwrites a RESUMED status */
++      && (resume_reason == THREAD_RESUME_DUE_TO_INTERRUPT || resume_reason == THREAD_RESUME_DUE_TO_SHUTDOWN)
+       && thread_is_resumed_status (thread_p->resume_status))
+     {
+       /* The status may hold a decision a waker made for the thread (a resource handed over, or a retry) that the

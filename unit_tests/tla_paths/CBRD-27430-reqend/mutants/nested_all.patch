@@ -1,0 +1,37 @@
+diff --git a/src/transaction/lock_manager.c b/src/transaction/lock_manager.c
+index aee77eaeda..cf6e9e7ca8 100644
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -8520,13 +8520,7 @@ void
+ lock_nested_request_begin (THREAD_ENTRY * thread_p)
+ {
+ #if defined (SERVER_MODE)
+-  lk_thread_deferred_wake::request_state outer;
+-
+-  outer.recheck = thread_p->deferred_wake.request.recheck;
+-  /* a pool thread may hand its epoch to this one at any time (lock_end_parallel_task ()) */
+-  outer.epoch_seen = __atomic_exchange_n (&thread_p->deferred_wake.request.epoch_seen, (UINT64) 0, __ATOMIC_SEQ_CST);
+-  thread_p->deferred_wake.request.recheck = lk_thread_deferred_wake::recheck_record ();
+-  lk_outer_request_states.push_back (outer);
++  /* mutant nested_all: a nested request shares the state of the request below */
+ #endif /* SERVER_MODE */
+ }
+ 
+@@ -8541,16 +8535,7 @@ void
+ lock_nested_request_end (THREAD_ENTRY * thread_p)
+ {
+ #if defined (SERVER_MODE)
+-  assert (!lk_outer_request_states.empty ());
+-  const lk_thread_deferred_wake::request_state outer = lk_outer_request_states.back ();
+-
+-  lk_outer_request_states.pop_back ();
+-  lock_deferred_wake_on_request_end (thread_p);
+-  thread_p->deferred_wake.request.recheck = outer.recheck;
+-  if (outer.epoch_seen != 0)
+-    {
+-      __atomic_store_n (&thread_p->deferred_wake.request.epoch_seen, outer.epoch_seen, __ATOMIC_SEQ_CST);
+-    }
++  lock_deferred_wake_on_request_end (thread_p);	/* mutant nested_all: whatever the thread holds */
+ #endif /* SERVER_MODE */
+ }
+ 

@@ -145,6 +145,12 @@ extern int css_get_num_free_conn (void);
 
 extern int css_increment_num_conn (BOOT_CLIENT_TYPE client_type);
 extern void css_decrement_num_conn (BOOT_CLIENT_TYPE client_type);
+extern int css_increment_num_conn_fold (BOOT_CLIENT_TYPE client_type, bool normal_only, CSS_FOLD_SEAT * seat);
+extern void css_decrement_num_conn_fold (BOOT_CLIENT_TYPE client_type, CSS_FOLD_SEAT seat);
+extern int css_settle_fold_seat (CSS_FOLD_SEAT * seat, bool is_dba);
+extern bool css_fold_seat_wait_begin (void);
+extern void css_fold_seat_wait_end (void);
+extern bool css_take_moved_fold_seat (CSS_FOLD_SEAT * seat);
 
 extern void css_free_conn (CSS_CONN_ENTRY * conn);
 extern void css_print_conn_entry_info (CSS_CONN_ENTRY * p);
@@ -156,6 +162,10 @@ extern CSS_CONN_ENTRY *css_find_conn_by_tran_index (int tran_index);
 extern CSS_CONN_ENTRY *css_find_conn_from_fd (SOCKET fd);
 extern int css_get_session_ids_for_active_connections (SESSION_ID ** ids, int *count);
 extern int css_shutdown_conn_by_tran_index (int tran_index, int wait_time);
+extern void css_wake_session_of_tran (int tran_index, int client_id);
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+extern void bridge_css_wake_session_of_tran (int tran_index, int client_id);
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 extern int css_read_header (CSS_CONN_ENTRY * conn, const NET_HEADER * local_header);
 extern int css_receive_request (CSS_CONN_ENTRY * conn, unsigned short *rid, int *request, int *buffer_size);

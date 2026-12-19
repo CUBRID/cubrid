@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index d403ebf6ea..097fe80392 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -9857,7 +9857,7 @@ thread_kill_or_interrupt_tran (int *tran_index_list, int num_tran_index, bool is
+       int error = xlogtb_kill_or_interrupt_tran (thread_p, tran_index_list[i], interrupt_only);
+       if (error == ER_KILL_TR_NOT_ALLOWED)
+ 	{
+-	  success = error;
++	  er_clear ();		/* mutant kill_refusal_cleared: the refusal's error goes as the others do */
+ 	  break;
+ 	}
+       if (error == NO_ERROR)

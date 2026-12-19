@@ -37,11 +37,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <vector>
 
 #include "boot_sr.h"
 #include "critical_section.h"
 #include "environment_variable.h"
 #include "event_log.h"
+#include "fault_injection.h"
 #include "locator.h"
 #include "lock_free.h"
 #include "lock_manager.h"
@@ -79,8 +81,15 @@
 #include "xasl.h"
 
 #include <array>
+#include <vector>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (SERVER_MODE)
+extern bool csc_in_method_dispatch (void);	/* client_session_context.cpp */
+#else
+#define csc_in_method_dispatch() false
+#endif
 
 #if defined (SERVER_MODE)
 /* object lock hash function */
@@ -495,6 +504,13 @@ class lk_tran_deferred_wake
       __atomic_store_n (&m_asked_row, packed_row, __ATOMIC_RELAXED);
     }
 
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+    UINT64 bridge_last_epoch () const
+    {
+      return m_last_epoch;
+    }
+#endif
+
   private:
     UINT64 m_epoch;
     UINT64 m_last_epoch;	/* never reset: an epoch cleared and taken again would let a late take of the old wake
@@ -522,6 +538,7 @@ struct lk_tran_lock
 				 * (atomic access) */
   int inst_hold_count;		/* # of entries in inst_hold_list */
   int class_hold_count;		/* # of entries in class_hold_list */
+  int fp_count;			/* # of fastpath entries in class_hold_list and root_class_hold */
 
   LK_TRAN_TRANSIENT transient;
   int escalated_count;		/* class entries with escalated_from set; written by the one thread inside (lock_group) */
@@ -643,6 +660,103 @@ struct lk_global_data
 };
 
 LK_GLOBAL_DATA lk_Gl;
+
+#if defined(SERVER_MODE)
+/*
+ * The fastpath of weak class locks (CBRD-27430).
+ *
+ * IS, IX and SCH_S are compatible with one another, so a transaction that takes one of them on a class no strong
+ * lock is on need not enter the class resource's holder list: the entry stays in the transaction's own hold list
+ * (is_fastpath, res_head == NULL), under hold_mutex alone.  A statement then takes no res_mutex for its class lock,
+ * neither at the grant nor at the commit.
+ *
+ * lk_Fp_close_count[hash (class)] closes the fastpath of its classes while it is not 0.  It counts the requests for
+ * another mode (S, SIX, X, SCH_M, BU) from before they take res_mutex until they fail or their entry is freed or
+ * lowered to a weak mode, the non2pl entries of a class (a shared grant marks and removes them), and the readers of
+ * a class's holder list.  A weak request reads it inside its hold_mutex; who raised it then takes res_mutex and
+ * moves every transaction's fastpath entry of the class into the holder list, each under its hold_mutex
+ * (lock_fp_transfer_all ()).  So either the entry was linked before the mover took that hold_mutex, or the weak
+ * request sees the count.  Mutex order: res_mutex, then hold_mutex.
+ */
+#define LK_FP_CLOSE_PARTITIONS 1024
+
+// *INDENT-OFF*
+static std::atomic<int> lk_Fp_close_count[LK_FP_CLOSE_PARTITIONS];
+// *INDENT-ON*
+
+static inline bool
+lock_fp_is_weak_mode (LOCK lock)
+{
+  return lock == IS_LOCK || lock == IX_LOCK || lock == SCH_S_LOCK;
+}
+
+// *INDENT-OFF*
+static inline std::atomic<int> &
+lock_fp_close_count (const OID * class_oid)
+{
+  unsigned int h = (unsigned int) class_oid->pageid * 2654435761u;
+
+  h ^= (unsigned int) class_oid->slotid * 40503u;
+  h ^= (unsigned int) class_oid->volid;
+  return lk_Fp_close_count[h & (LK_FP_CLOSE_PARTITIONS - 1)];
+}
+// *INDENT-ON*
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* the class of a class entry, NULL for a row entry, whose key_oid is not set */
+static inline const OID *
+lock_fp_class_of (const LK_ENTRY * entry_ptr)
+{
+  return (entry_ptr->res_head == NULL || entry_ptr->res_head->key.type == LOCK_RESOURCE_CLASS
+	  || entry_ptr->res_head->key.type == LOCK_RESOURCE_ROOT_CLASS) ? &entry_ptr->key_oid : NULL;
+}
+
+/* the end of a step of the fastpath model on the class a path test drives (unit_tests/tla_paths/CBRD-27430-fp684);
+ * a scan of the hold lists stops after the hold list of each transaction the test drives */
+#define LOCK_FP_STEP(site, class_oid) \
+  do { if (UNIT_TEST_CHOICE ("lockfp.class", class_oid, false)) { UNIT_TEST_STEP (site); } } while (0)
+#define LOCK_FP_ENTRY_STEP(site, entry_ptr) LOCK_FP_STEP (site, lock_fp_class_of (entry_ptr))
+#define LOCK_FP_SCAN_STEP(tran_lock) \
+  do { if (UNIT_TEST_CHOICE ("lockfp.scan", tran_lock, false)) { UNIT_TEST_STEP ("lockfp.scanned"); } } while (0)
+#else
+#define LOCK_FP_STEP(site, class_oid) ((void) 0)
+#define LOCK_FP_ENTRY_STEP(site, entry_ptr) ((void) 0)
+#define LOCK_FP_SCAN_STEP(tran_lock) ((void) 0)
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+
+/* the read of a class's close count inside the transaction's hold_mutex */
+static inline bool
+lock_fp_reads_zero (const OID * class_oid)
+{
+  const bool is_zero = lock_fp_close_count (class_oid).load (std::memory_order_acquire) == 0;
+
+  LOCK_FP_STEP ("lockfp.read", class_oid);
+  return is_zero;
+}
+
+/* the part of an entry's initialization the fastpath reads: res is NULL for a fastpath entry, whose caller sets
+ * key_oid */
+static inline void
+lock_fp_initialize_entry (LK_ENTRY * entry_ptr, const LK_RES * res)
+{
+  if (res != NULL && (res->key.type == LOCK_RESOURCE_CLASS || res->key.type == LOCK_RESOURCE_ROOT_CLASS))
+    {
+      entry_ptr->key_oid = res->key.oid;
+    }
+  entry_ptr->is_fastpath = false;
+  entry_ptr->holds_close_count = false;
+}
+
+static bool lock_fp_try_grant (THREAD_ENTRY * thread_p, int tran_index, LF_TRAN_ENTRY * t_entry, const OID * oid,
+			       LOCK lock, LK_ENTRY * class_entry, LK_ENTRY ** entry_out, bool * is_fastpath_out);
+static void lock_fp_transfer_own (LK_RES * res_ptr, LK_ENTRY * entry_ptr);
+static void lock_fp_transfer_all (LK_RES * res_ptr, const OID * class_oid);
+static void lock_fp_self_transfer (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr);
+static bool lock_fp_release_entry (THREAD_ENTRY * thread_p, LF_TRAN_ENTRY * t_entry, LK_ENTRY * entry_ptr);
+static LK_RES *lock_fp_enter_class_res (THREAD_ENTRY * thread_p, const OID * class_oid);
+static void lock_fp_leave_class_res (THREAD_ENTRY * thread_p, LK_RES * res_ptr, const OID * class_oid);
+static void lock_fp_transfer_every_class (THREAD_ENTRY * thread_p);
+#endif /* SERVER_MODE */
 
 /* size of each data structure */
 static const int SIZEOF_LK_LOCKINFO = sizeof (LK_LOCKINFO);
@@ -1009,6 +1123,7 @@ lock_init_entry (void *entry)
   LK_ENTRY *entry_ptr = (LK_ENTRY *) entry;
   if (entry_ptr != NULL)
     {
+      lock_fp_initialize_entry (entry_ptr, NULL);
       return NO_ERROR;
     }
   else
@@ -1233,6 +1348,7 @@ lock_initialize_entry (LK_ENTRY * entry_ptr)
   entry_ptr->shared_requested = false;
   entry_ptr->bind_index_in_tran = -1;
   XASL_ID_SET_NULL (&entry_ptr->xasl_id);
+  lock_fp_initialize_entry (entry_ptr, NULL);
 }
 
 /* initialize lock entry as granted state */
@@ -1254,6 +1370,7 @@ lock_initialize_entry_as_granted (LK_ENTRY * entry_ptr, int tran_index, LK_RES *
   entry_ptr->transient_scope = 0;
   entry_ptr->escalated_from = NULL_LOCK;
   entry_ptr->shared_requested = (lock == S_LOCK);
+  lock_fp_initialize_entry (entry_ptr, res);
 
   lock_event_set_xasl_id_to_entry (tran_index, entry_ptr);
 }
@@ -1278,6 +1395,7 @@ lock_initialize_entry_as_blocked (LK_ENTRY * entry_ptr, THREAD_ENTRY * thread_p,
   entry_ptr->transient_scope = 0;
   entry_ptr->escalated_from = NULL_LOCK;
   entry_ptr->shared_requested = (lock == S_LOCK);
+  lock_fp_initialize_entry (entry_ptr, res);
 
   lock_event_set_xasl_id_to_entry (tran_index, entry_ptr);
 }
@@ -1301,6 +1419,13 @@ lock_initialize_entry_as_non2pl (LK_ENTRY * entry_ptr, int tran_index, LK_RES * 
   entry_ptr->transient_scope = 0;
   entry_ptr->escalated_from = NULL_LOCK;
   entry_ptr->shared_requested = false;
+  lock_fp_initialize_entry (entry_ptr, res);
+  if (res->key.type == LOCK_RESOURCE_CLASS || res->key.type == LOCK_RESOURCE_ROOT_CLASS)
+    {
+      /* a grant on the fastpath would neither mark nor remove it: it closes the fastpath of its class */
+      lock_fp_close_count (&entry_ptr->key_oid).fetch_add (1, std::memory_order_seq_cst);
+      entry_ptr->holds_close_count = true;
+    }
 }
 
 /* initialize lock resource as allocated state */
@@ -1465,6 +1590,7 @@ lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
 
   memset ((void *) tran_lock, 0, SIZEOF_LK_TRAN_LOCK);
   lock_reset_transient_state (tran_lock);
+  tran_lock->fp_count = 0;
   pthread_mutex_init (&tran_lock->hold_mutex, NULL);
   pthread_mutex_init (&tran_lock->non2pl_mutex, NULL);
   placement_new (&tran_lock->group, tran_index);
@@ -2219,7 +2345,7 @@ lock_find_class_entry (int tran_index, const OID * class_oid, LOCK * granted_mod
 	{
 	  assert (tran_index == entry_ptr->tran_index);
 
-	  if (OID_EQ (&entry_ptr->res_head->key.oid, class_oid))
+	  if (OID_EQ (&entry_ptr->key_oid, class_oid))
 	    {
 	      break;
 	    }
@@ -2320,6 +2446,7 @@ lock_add_non2pl_lock (THREAD_ENTRY * thread_p, LK_RES * res_ptr, int tran_index,
 	  non2pl->next = res_ptr->non2pl;
 	  res_ptr->non2pl = non2pl;
 	  lock_insert_into_tran_non2pl_list (non2pl, tran_index);
+	  LOCK_FP_ENTRY_STEP ("lockfp.n2counted", non2pl);
 	}
       else
 	{
@@ -3019,8 +3146,12 @@ lock_suspend_internal (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, int wait_m
   int solo_depth;
 #endif
 
-  /* The threads must not hold a page latch to be blocked on a lock request. */
-  assert (lock_is_safe_lock_with_page (thread_p, entry_ptr) || !pgbuf_has_perm_pages_fixed (thread_p));
+  /* The threads must not hold a page latch to be blocked on a lock request.
+   * shortcut: inside a folded session's method callback the fixes belong to the suspended outer executor (in CS the
+   * callback ran on another thread, which held none), so the check is skipped there; scope it to the fixes taken
+   * after the dispatch began if a nested executor needs it. */
+  assert (lock_is_safe_lock_with_page (thread_p, entry_ptr) || !pgbuf_has_perm_pages_fixed (thread_p)
+	  || csc_in_method_dispatch ());
 
   /* The caller is holding the thread entry mutex */
 
@@ -4011,7 +4142,7 @@ lock_check_escalate (THREAD_ENTRY * thread_p, LK_ENTRY * class_entry, LK_TRAN_LO
   superclass_entry = class_entry->class_entry;
 
   /* check if the lock escalation is needed. */
-  if (superclass_entry != NULL && !OID_IS_ROOTOID (&superclass_entry->res_head->key.oid))
+  if (superclass_entry != NULL && !OID_IS_ROOTOID (&superclass_entry->key_oid))
     {
       /* Superclass_entry points to a root class in a class hierarchy. Escalate locks only if the criteria for the
        * superclass is met. Superclass keeps a counter for all locks set in the hierarchy. */
@@ -4209,7 +4340,7 @@ lock_escalate_if_needed (THREAD_ENTRY * thread_p, LK_ENTRY * class_entry, int tr
       wait_msecs = LK_FORCE_ZERO_WAIT;	/* Conditional Locking */
       granted =
 	lock_internal_perform_lock_object (thread_p, tran_index,
-					   lock_create_search_key (&class_entry->res_head->key.oid, NULL),
+					   lock_create_search_key (&class_entry->key_oid, NULL),
 					   max_class_lock, wait_msecs, &class_entry, NULL);
       if (granted != LK_GRANTED)
 	{
@@ -4242,6 +4373,386 @@ lock_escalate_if_needed (THREAD_ENTRY * thread_p, LK_ENTRY * class_entry, int tr
   pthread_mutex_unlock (&tran_lock->hold_mutex);
 
   return LK_GRANTED;
+}
+#endif /* SERVER_MODE */
+
+#if defined(SERVER_MODE)
+/*
+ * lock_fp_try_grant () - Find the transaction's entry of a class and grant a weak request on the fastpath
+ *   return: true if granted, with *entry_out the entry
+ *   oid(in): the class
+ *   lock(in): the mode asked for
+ *   class_entry(in): the root class entry, for the granules
+ *   entry_out(out): the transaction's entry of the class, or NULL
+ *   is_fastpath_out(out): the entry was a fastpath one when hold_mutex was released
+ *
+ * Note: the search, the read of the close count and the grant are one hold_mutex section (see lk_Fp_close_count).
+ */
+static bool
+lock_fp_try_grant (THREAD_ENTRY * thread_p, int tran_index, LF_TRAN_ENTRY * t_entry, const OID * oid, LOCK lock,
+		   LK_ENTRY * class_entry, LK_ENTRY ** entry_out, bool * is_fastpath_out)
+{
+  LK_TRAN_LOCK *tran_lock = &lk_Gl.tran_lock_table[tran_index];
+  const bool is_root = OID_IS_ROOTOID (oid);
+  const bool is_weak = lock_fp_is_weak_mode (lock);
+  LK_ENTRY *entry_ptr;
+  LOCK new_mode;
+
+  pthread_mutex_lock (&tran_lock->hold_mutex);
+  LOCK_FP_STEP ("lockfp.locked", oid);
+
+  if (is_root)
+    {
+      entry_ptr = tran_lock->root_class_hold;
+    }
+  else
+    {
+      for (entry_ptr = tran_lock->class_hold_list; entry_ptr != NULL; entry_ptr = entry_ptr->tran_next)
+	{
+	  assert (tran_index == entry_ptr->tran_index);
+	  if (OID_EQ (&entry_ptr->key_oid, oid))
+	    {
+	      break;
+	    }
+	}
+    }
+
+  *entry_out = entry_ptr;
+  *is_fastpath_out = (entry_ptr != NULL && entry_ptr->is_fastpath);
+
+  if (entry_ptr == NULL)
+    {
+      if (is_weak && lock_fp_reads_zero (oid)
+	  && (entry_ptr = (UNIT_TEST_CHOICE ("lockfp.fp_no_entry", oid, false) ? NULL
+			   : lock_get_new_entry (tran_index, t_entry, &lk_Gl.obj_free_entry_list))) != NULL)
+	{
+	  lock_initialize_entry_as_granted (entry_ptr, tran_index, NULL, lock);
+	  entry_ptr->key_oid = *oid;
+	  entry_ptr->is_fastpath = true;
+
+	  /* to manage granules */
+	  entry_ptr->class_entry = class_entry;
+	  lock_increment_class_granules (class_entry);
+
+	  if (is_root)
+	    {
+	      tran_lock->root_class_hold = entry_ptr;
+	    }
+	  else
+	    {
+	      if (tran_lock->class_hold_list != NULL)
+		{
+		  tran_lock->class_hold_list->tran_prev = entry_ptr;
+		}
+	      entry_ptr->tran_next = tran_lock->class_hold_list;
+	      tran_lock->class_hold_list = entry_ptr;
+	      tran_lock->class_hold_count++;
+	    }
+	  tran_lock->fp_count++;
+
+	  pthread_mutex_unlock (&tran_lock->hold_mutex);
+
+	  perfmon_inc_stat (thread_p, PSTAT_LK_NUM_ACQUIRED_ON_OBJECTS);
+#if defined(LK_TRACE_OBJECT)
+	  LK_MSG_LOCK_ACQUIRED (entry_ptr);
+#endif /* LK_TRACE_OBJECT */
+	  *entry_out = entry_ptr;
+	  return true;
+	}
+    }
+  else if (entry_ptr->is_fastpath && is_weak)
+    {
+      new_mode = lock_conv (lock, entry_ptr->granted_mode);
+      assert (lock_fp_is_weak_mode (new_mode));
+
+      /* every other holder is weak while the count is 0, so a raise to another weak mode is granted here too */
+      if (new_mode == entry_ptr->granted_mode || lock_fp_reads_zero (oid))
+	{
+	  const bool converted = (new_mode != entry_ptr->granted_mode);
+	  entry_ptr->granted_mode = new_mode;
+	  entry_ptr->count += 1;
+
+	  pthread_mutex_unlock (&tran_lock->hold_mutex);
+
+	  if (!converted)
+	    {
+	      perfmon_inc_stat (thread_p, PSTAT_LK_NUM_RE_REQUESTED_ON_OBJECTS);
+	    }
+	  else if (!is_root)
+	    {
+	      perfmon_inc_stat (thread_p, PSTAT_LK_NUM_CONVERTED_ON_OBJECTS);
+	    }
+	  return true;
+	}
+    }
+
+  pthread_mutex_unlock (&tran_lock->hold_mutex);
+  LOCK_FP_STEP ("lockfp.refused", oid);
+  return false;
+}
+
+/*
+ * lock_fp_transfer_one () - Move a fastpath entry into its resource's holder list
+ *   res_ptr(in): the class's resource; the caller holds its res_mutex and the owner's hold_mutex
+ *
+ * Note: the entry itself stays, so the pointers its owner keeps to it (class_entry of its row locks) stay valid.
+ */
+static void
+lock_fp_transfer_one (LK_RES * res_ptr, LK_ENTRY * entry_ptr, LK_TRAN_LOCK * tran_lock)
+{
+  assert (entry_ptr->is_fastpath && entry_ptr->res_head == NULL && entry_ptr->blocked_mode == NULL_LOCK);
+  assert (OID_EQ (&res_ptr->key.oid, &entry_ptr->key_oid));
+
+  entry_ptr->res_head = res_ptr;
+  entry_ptr->next = NULL;
+  lock_position_holder_entry (res_ptr, entry_ptr);
+  res_ptr->total_holders_mode = lock_conv (entry_ptr->granted_mode, res_ptr->total_holders_mode);
+  assert (res_ptr->total_holders_mode != NA_LOCK);
+
+  tran_lock->fp_count--;
+  assert (tran_lock->fp_count >= 0);
+
+  /* the owner's release reads is_fastpath with no mutex and must then see res_head */
+  __atomic_store_n (&entry_ptr->is_fastpath, false, __ATOMIC_RELEASE);
+}
+
+/* lock_fp_transfer_own () - Move an entry of the caller's transaction if it is still a fastpath one; res_mutex held */
+static void
+lock_fp_transfer_own (LK_RES * res_ptr, LK_ENTRY * entry_ptr)
+{
+  LK_TRAN_LOCK *tran_lock = &lk_Gl.tran_lock_table[entry_ptr->tran_index];
+
+  pthread_mutex_lock (&tran_lock->hold_mutex);
+  if (entry_ptr->is_fastpath)
+    {
+      lock_fp_transfer_one (res_ptr, entry_ptr, tran_lock);
+    }
+  pthread_mutex_unlock (&tran_lock->hold_mutex);
+  LOCK_FP_SCAN_STEP (tran_lock);
+}
+
+/*
+ * lock_fp_transfer_all () - Move every transaction's fastpath entry of a class into its resource's holder list
+ *   res_ptr(in): the class's resource; the caller holds its res_mutex and has raised the class's close count
+ *
+ * Note: a hold_mutex pair per transaction, paid only by who raises the count.
+ */
+static void
+lock_fp_transfer_all (LK_RES * res_ptr, const OID * class_oid)
+{
+  const bool is_root = OID_IS_ROOTOID (class_oid);
+  LK_TRAN_LOCK *tran_lock;
+  LK_ENTRY *entry_ptr;
+  int i;
+
+  /* every index: prepared 2PC branches can take the low ones, so a working transaction may sit above num_trans */
+  for (i = 0; i < lk_Gl.num_tran_indices; i++)
+    {
+      tran_lock = &lk_Gl.tran_lock_table[i];
+
+      /* fp_count is read under hold_mutex: a request that read a count of 0 may be linking its entry */
+      pthread_mutex_lock (&tran_lock->hold_mutex);
+      if (tran_lock->fp_count > 0)
+	{
+	  if (is_root)
+	    {
+	      entry_ptr = tran_lock->root_class_hold;
+	      if (entry_ptr != NULL && entry_ptr->is_fastpath)
+		{
+		  lock_fp_transfer_one (res_ptr, entry_ptr, tran_lock);
+		}
+	    }
+	  else
+	    {
+	      for (entry_ptr = tran_lock->class_hold_list; entry_ptr != NULL; entry_ptr = entry_ptr->tran_next)
+		{
+		  if (entry_ptr->is_fastpath && OID_EQ (&entry_ptr->key_oid, class_oid))
+		    {
+		      lock_fp_transfer_one (res_ptr, entry_ptr, tran_lock);
+		      break;
+		    }
+		}
+	    }
+	}
+      pthread_mutex_unlock (&tran_lock->hold_mutex);
+      LOCK_FP_SCAN_STEP (tran_lock);
+    }
+}
+
+/* lock_fp_self_transfer () - Move a fastpath entry of the caller's transaction, for a caller that needs its resource */
+static void
+lock_fp_self_transfer (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr)
+{
+  LK_RES_KEY search_key = lock_create_search_key (&entry_ptr->key_oid, NULL);
+  LK_RES *res_ptr = NULL;
+
+  (void) lk_Gl.m_obj_hash_table.find_or_insert (thread_p, search_key, res_ptr);
+  if (res_ptr == NULL)
+    {
+      assert (false);
+      return;
+    }
+  /* find_or_insert leaves res_mutex locked */
+  if (res_ptr->holder == NULL && res_ptr->waiter == NULL && res_ptr->non2pl == NULL)
+    {
+      lock_initialize_resource_as_allocated (res_ptr, NULL_LOCK);
+    }
+  lock_fp_transfer_own (res_ptr, entry_ptr);
+  assert (entry_ptr->res_head == res_ptr);
+  pthread_mutex_unlock (&res_ptr->res_mutex);
+}
+
+/*
+ * lock_fp_release_entry () - Release a fastpath entry: off its transaction's hold list, with no resource
+ *   return: false if the entry was moved into its resource meanwhile; the caller releases it there
+ */
+static bool
+lock_fp_release_entry (THREAD_ENTRY * thread_p, LF_TRAN_ENTRY * t_entry, LK_ENTRY * entry_ptr)
+{
+  const int tran_index = entry_ptr->tran_index;
+  LK_TRAN_LOCK *tran_lock = &lk_Gl.tran_lock_table[tran_index];
+
+  pthread_mutex_lock (&tran_lock->hold_mutex);
+  if (!entry_ptr->is_fastpath)
+    {
+      pthread_mutex_unlock (&tran_lock->hold_mutex);
+      LOCK_FP_ENTRY_STEP ("lockfp.ugone", entry_ptr);
+      return false;
+    }
+
+  if (OID_IS_ROOTOID (&entry_ptr->key_oid))
+    {
+      assert (tran_lock->root_class_hold == entry_ptr);
+      tran_lock->root_class_hold = NULL;
+    }
+  else
+    {
+      if (tran_lock->class_hold_list == entry_ptr)
+	{
+	  tran_lock->class_hold_list = entry_ptr->tran_next;
+	  if (entry_ptr->tran_next != NULL)
+	    {
+	      entry_ptr->tran_next->tran_prev = NULL;
+	    }
+	}
+      else
+	{
+	  if (entry_ptr->tran_prev != NULL)
+	    {
+	      entry_ptr->tran_prev->tran_next = entry_ptr->tran_next;
+	    }
+	  if (entry_ptr->tran_next != NULL)
+	    {
+	      entry_ptr->tran_next->tran_prev = entry_ptr->tran_prev;
+	    }
+	}
+      tran_lock->class_hold_count--;
+    }
+  tran_lock->fp_count--;
+  assert (tran_lock->fp_count >= 0);
+  entry_ptr->is_fastpath = false;
+  pthread_mutex_unlock (&tran_lock->hold_mutex);
+  LOCK_FP_ENTRY_STEP ("lockfp.ugone", entry_ptr);
+
+  /* to manage granules */
+  lock_decrement_class_granules (entry_ptr->class_entry);
+
+  lock_free_entry (tran_index, t_entry, &lk_Gl.obj_free_entry_list, entry_ptr);
+  return true;
+}
+
+/*
+ * lock_fp_enter_class_res () - The resource of a class with every holder in its holder list
+ *   return: the resource, its res_mutex held; lock_fp_leave_class_res () ends the read
+ *
+ * Note: for a reader of the holder list that is not a lock request.  The count is raised over the read, so the
+ *	 list is whole while res_mutex is held.
+ */
+static LK_RES *
+lock_fp_enter_class_res (THREAD_ENTRY * thread_p, const OID * class_oid)
+{
+  LK_RES_KEY search_key = lock_create_search_key (class_oid, NULL);
+  LK_RES *res_ptr = NULL;
+
+  lock_fp_close_count (class_oid).fetch_add (1, std::memory_order_seq_cst);
+  LOCK_FP_STEP ("lockfp.kraised", class_oid);
+
+  (void) lk_Gl.m_obj_hash_table.find_or_insert (thread_p, search_key, res_ptr);
+  if (res_ptr == NULL)
+    {
+      assert (false);
+      lock_fp_close_count (class_oid).fetch_sub (1, std::memory_order_seq_cst);
+      return NULL;
+    }
+  LOCK_FP_STEP ("lockfp.kres", class_oid);
+  if (res_ptr->holder == NULL && res_ptr->waiter == NULL && res_ptr->non2pl == NULL)
+    {
+      lock_initialize_resource_as_allocated (res_ptr, NULL_LOCK);
+    }
+  lock_fp_transfer_all (res_ptr, class_oid);
+  return res_ptr;
+}
+
+static void
+lock_fp_leave_class_res (THREAD_ENTRY * thread_p, LK_RES * res_ptr, const OID * class_oid)
+{
+  if (res_ptr->holder == NULL && res_ptr->waiter == NULL && res_ptr->non2pl == NULL)
+    {
+      (void) lock_remove_resource (thread_p, res_ptr);
+    }
+  else
+    {
+      pthread_mutex_unlock (&res_ptr->res_mutex);
+    }
+  LOCK_FP_STEP ("lockfp.kread", class_oid);
+  lock_fp_close_count (class_oid).fetch_sub (1, std::memory_order_seq_cst);
+}
+
+/* lock_fp_transfer_every_class () - Move every fastpath entry into its resource, for a dump of the lock table */
+static void
+lock_fp_transfer_every_class (THREAD_ENTRY * thread_p)
+{
+  // *INDENT-OFF*
+  std::vector<OID> classes;
+  // *INDENT-ON*
+  LK_TRAN_LOCK *tran_lock;
+  LK_ENTRY *entry_ptr;
+  LK_RES *res_ptr;
+  int i;
+
+  for (i = 0; i < lk_Gl.num_tran_indices; i++)
+    {
+      tran_lock = &lk_Gl.tran_lock_table[i];
+      classes.clear ();
+
+      pthread_mutex_lock (&tran_lock->hold_mutex);
+      if (tran_lock->fp_count > 0)
+	{
+	  if (tran_lock->root_class_hold != NULL && tran_lock->root_class_hold->is_fastpath)
+	    {
+	      classes.push_back (tran_lock->root_class_hold->key_oid);
+	    }
+	  for (entry_ptr = tran_lock->class_hold_list; entry_ptr != NULL; entry_ptr = entry_ptr->tran_next)
+	    {
+	      if (entry_ptr->is_fastpath)
+		{
+		  classes.push_back (entry_ptr->key_oid);
+		}
+	    }
+	}
+      pthread_mutex_unlock (&tran_lock->hold_mutex);
+
+      // *INDENT-OFF*
+      for (const OID &class_oid : classes)
+	{
+	  res_ptr = lock_fp_enter_class_res (thread_p, &class_oid);
+	  if (res_ptr != NULL)
+	    {
+	      lock_fp_leave_class_res (thread_p, res_ptr, &class_oid);
+	    }
+	}
+      // *INDENT-ON*
+    }
 }
 #endif /* SERVER_MODE */
 
@@ -4601,6 +5112,10 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
   UINT64 lock_wait_time;
   LK_PERFORM_STATE state = LK_S_FIND_RESOURCE;
   bool handoff_asked = false;
+  bool fp_counted = false;	/* this request raised the class's close count */
+  bool fp_closes;		/* a class request that moves the fastpath entries of the class */
+  bool fp_is_fastpath;
+  LK_ENTRY *fp_my_entry;	/* the transaction's entry of the class, to continue on in the shared table */
 
 #if defined(ENABLE_SYSTEMTAP)
   const OID *class_oid_for_marker_p;
@@ -4681,6 +5196,9 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 
 	case LK_S_FIND_RESOURCE:
 	  assert (!is_res_mutex_locked);
+	  fp_closes = false;
+	  fp_is_fastpath = false;
+	  fp_my_entry = NULL;
 
 	  if (is_transaction_lock)
 	    {
@@ -4716,15 +5234,35 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	    }
 	  else
 	    {
-	      /* Class lock request. */
-	      /* Try to find class lock entry if it already exists to avoid using the expensive resource mutex. */
-	      entry_ptr = lock_find_class_entry (tran_index, oid);
-	      if (entry_ptr != NULL)
+	      /* Class lock request: a weak one is granted on the fastpath while the class's close count is 0. */
+	      if (lock_fp_try_grant (thread_p, tran_index, t_entry_ent, oid, lock, class_entry, &entry_ptr,
+				     &fp_is_fastpath))
 		{
+		  *entry_addr_ptr = entry_ptr;
+		  ret_val = LK_GRANTED;
+		  state = LK_S_DONE;
+		  break;
+		}
+
+	      /* A request for another mode, unless the entry already holds a count, closes the fastpath of the class
+	       * before it takes the resource mutex, then moves the fastpath entries of every transaction into the
+	       * holder list: it is judged against all of them. */
+	      fp_closes = !lock_fp_is_weak_mode (lock) && (entry_ptr == NULL || !entry_ptr->holds_close_count);
+	      if (fp_closes && !fp_counted)
+		{
+		  lock_fp_close_count (oid).fetch_add (1, std::memory_order_seq_cst);
+		  fp_counted = true;
+		  LOCK_FP_STEP ("lockfp.raised", oid);
+		}
+
+	      if (entry_ptr != NULL && !fp_is_fastpath && !fp_closes)
+		{
+		  /* Its entry is in the holder list: avoid the expensive resource mutex. */
 		  res_ptr = entry_ptr->res_head;
 		  state = LK_S_EXISTING_HOLDER;
 		  break;
 		}
+	      fp_my_entry = entry_ptr;
 	    }
 
 	  /* find or add the lockable object in the lock table */
@@ -4732,10 +5270,38 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	  if (res_ptr == NULL)
 	    {
 	      assert (false);
+	      if (fp_counted)
+		{
+		  lock_fp_close_count (oid).fetch_sub (1, std::memory_order_seq_cst);
+		}
 	      return ER_FAILED;
 	    }
 	  /* Find or insert also locks the resource mutex. */
 	  is_res_mutex_locked = true;
+	  LOCK_FP_STEP ("lockfp.res", oid);
+
+	  if (fp_closes || fp_my_entry != NULL)
+	    {
+	      if (res_ptr->holder == NULL && res_ptr->waiter == NULL && res_ptr->non2pl == NULL)
+		{
+		  lock_initialize_resource_as_allocated (res_ptr, NULL_LOCK);
+		}
+	      if (fp_closes)
+		{
+		  lock_fp_transfer_all (res_ptr, oid);
+		}
+	      else if (fp_is_fastpath)
+		{
+		  lock_fp_transfer_own (res_ptr, fp_my_entry);
+		}
+	      if (fp_my_entry != NULL)
+		{
+		  assert (fp_my_entry->res_head == res_ptr && !fp_my_entry->is_fastpath);
+		  entry_ptr = fp_my_entry;
+		  state = LK_S_EXISTING_HOLDER;
+		  break;
+		}
+	    }
 
 	  if (res_ptr->holder == NULL && res_ptr->waiter == NULL && res_ptr->non2pl == NULL)
 	    {
@@ -4745,7 +5311,8 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	      /* initialize the lock resource entry */
 	      lock_initialize_resource_as_allocated (res_ptr, NULL_LOCK);
 
-	      entry_ptr = lock_get_new_entry (tran_index, t_entry_ent, &lk_Gl.obj_free_entry_list);
+	      entry_ptr = (UNIT_TEST_CHOICE ("lockfp.no_entry", oid, false) ? NULL
+			   : lock_get_new_entry (tran_index, t_entry_ent, &lk_Gl.obj_free_entry_list));
 	      if (entry_ptr == NULL)
 		{
 		  assert (is_res_mutex_locked);
@@ -4815,7 +5382,8 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	  if ((compat1 == LOCK_COMPAT_YES && compat2 == LOCK_COMPAT_YES)
 	      || lock_holder_is_snapshot_exporter (tran_index, res_ptr, lock))
 	    {
-	      entry_ptr = lock_get_new_entry (tran_index, t_entry_ent, &lk_Gl.obj_free_entry_list);
+	      entry_ptr = (UNIT_TEST_CHOICE ("lockfp.no_entry", oid, false) ? NULL
+			   : lock_get_new_entry (tran_index, t_entry_ent, &lk_Gl.obj_free_entry_list));
 	      if (entry_ptr == NULL)
 		{
 		  pthread_mutex_unlock (&res_ptr->res_mutex);
@@ -4909,6 +5477,16 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	      break;
 	    }
 
+	  if (UNIT_TEST_CHOICE ("lockfp.retry", oid, false))
+	    {
+	      /* a path test: another thread of the transaction waited for the resource and woke, so we start over */
+	      pthread_mutex_unlock (&res_ptr->res_mutex);
+	      is_res_mutex_locked = false;
+	      LOCK_FP_STEP ("lockfp.retry", oid);
+	      state = LK_S_FIND_RESOURCE;
+	      break;
+	    }
+
 	  /* check if another thread is waiting for the same resource */
 	  wait_entry_ptr = lock_find_my_waiter_entry (res_ptr, tran_index);
 
@@ -4926,7 +5504,8 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	    }
 
 	  /* allocate a lock entry. */
-	  entry_ptr = lock_get_new_entry (tran_index, t_entry_ent, &lk_Gl.obj_free_entry_list);
+	  entry_ptr = (UNIT_TEST_CHOICE ("lockfp.no_entry", oid, false) ? NULL
+		       : lock_get_new_entry (tran_index, t_entry_ent, &lk_Gl.obj_free_entry_list));
 	  if (entry_ptr == NULL)
 	    {
 	      assert (is_res_mutex_locked);
@@ -5005,6 +5584,7 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	      /* We need to lock resource mutex. */
 	      pthread_mutex_lock (&res_ptr->res_mutex);
 	      is_res_mutex_locked = true;
+	      LOCK_FP_STEP ("lockfp.xres", oid);
 	    }
 
 	  /* check the compatibility with other holders' granted mode */
@@ -5282,6 +5862,20 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
       lk_Gl.tran_lock_table[tran_index].deferred_wake.ask_row (0);
     }
 
+  if (fp_counted)
+    {
+      LOCK_FP_STEP ("lockfp.ret", oid);
+      if (ret_val == LK_GRANTED && *entry_addr_ptr != NULL && !(*entry_addr_ptr)->holds_close_count)
+	{
+	  /* the entry keeps the count until it is freed or lowered to a weak mode */
+	  (*entry_addr_ptr)->holds_close_count = true;
+	}
+      else
+	{
+	  lock_fp_close_count (oid).fetch_sub (1, std::memory_order_seq_cst);
+	}
+    }
+
   if (entry_ptr != NULL && ret_val == LK_GRANTED)
     {
       lock_event_set_xasl_id_to_entry (tran_index, entry_ptr);
@@ -5347,6 +5941,7 @@ lock_internal_unlock_entry (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, bool 
   LK_ENTRY *prev, *curr;
   LK_ENTRY *from_whom;
   LOCK mode;
+  bool is_fastpath;
   int rv;
 
 #if defined(LK_DUMP)
@@ -5371,6 +5966,22 @@ lock_internal_unlock_entry (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, bool 
     {
       entry_ptr->count--;
       if (entry_ptr->blocked_mode == NULL_LOCK && entry_ptr->count > 0)
+	{
+	  return true;
+	}
+    }
+
+  is_fastpath = __atomic_load_n (&entry_ptr->is_fastpath, __ATOMIC_ACQUIRE);
+  LOCK_FP_ENTRY_STEP ("lockfp.uread", entry_ptr);
+  if (is_fastpath)
+    {
+      /* read with no mutex: both ways check it again under hold_mutex */
+      if (release_flag == false && move_to_non2pl == true)
+	{
+	  /* the non2pl entry is the resource's */
+	  lock_fp_self_transfer (thread_p, entry_ptr);
+	}
+      else if (lock_fp_release_entry (thread_p, t_entry, entry_ptr))
 	{
 	  return true;
 	}
@@ -5480,6 +6091,7 @@ lock_internal_unlock_entry (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, bool 
 
       /* to manage granules */
       lock_decrement_class_granules (curr->class_entry);
+      LOCK_FP_ENTRY_STEP ("lockfp.unlinked", curr);
 
       /* If it's not the end of transaction, it's a non2pl lock */
       if (release_flag == false && move_to_non2pl == true)
@@ -5587,6 +6199,10 @@ lock_internal_demote_class_lock (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, 
   /* The caller is not holding any mutex */
   assert (entry_ptr != NULL);
 
+  if (__atomic_load_n (&entry_ptr->is_fastpath, __ATOMIC_ACQUIRE))
+    {
+      lock_fp_self_transfer (thread_p, entry_ptr);
+    }
   res_ptr = entry_ptr->res_head;
 
   // expects a class lock entry
@@ -5631,6 +6247,14 @@ lock_internal_demote_class_lock (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, 
 
   /* demote the class lock(granted mode) of the lock entry */
   holder->granted_mode = to_be_lock;
+  if (holder->holds_close_count && lock_fp_is_weak_mode (to_be_lock) && holder->blocked_mode == NULL_LOCK)
+    {
+      /* after the mode is lowered: a weak request that reads 0 must not meet the strong mode */
+      LOCK_FP_ENTRY_STEP ("lockfp.lowered", holder);
+      holder->holds_close_count = false;
+      lock_fp_close_count (&holder->key_oid).fetch_sub (1, std::memory_order_seq_cst);
+      LOCK_FP_ENTRY_STEP ("lockfp.ddone", holder);
+    }
 
   /* change total_holders_mode */
   total_mode = NULL_LOCK;
@@ -7739,7 +8363,7 @@ lock_object_with_flag (THREAD_ENTRY * thread_p, const OID * oid, const OID * cla
       if (old_class_lock < new_class_lock)
 	{
 	  if (class_entry != NULL && class_entry->class_entry != NULL
-	      && !OID_IS_ROOTOID (&class_entry->class_entry->res_head->key.oid))
+	      && !OID_IS_ROOTOID (&class_entry->class_entry->key_oid))
 	    {
 	      /* preserve class hierarchy */
 	      superclass_entry = class_entry->class_entry;
@@ -8809,6 +9433,7 @@ lock_deferred_wake_on_row_write (THREAD_ENTRY * thread_p)
       return;
     }
   due = lk_Gl.tran_lock_table[tdes->tran_index].deferred_wake.due_epoch ();
+  UNIT_TEST_STEP ("reqend.write.read");
   /* none due: the CAS would only fence every row write */
   if (due != 0)
     {
@@ -8831,14 +9456,67 @@ lock_deferred_wake_on_request_end (THREAD_ENTRY * thread_p)
   UINT64 epoch = __atomic_exchange_n (&thread_p->deferred_wake.request.epoch_seen, (UINT64) 0, __ATOMIC_SEQ_CST);
   LOG_TDES *tdes;
 
+  UNIT_TEST_STEP ("reqend.end.exchanged");
   if (epoch == 0)
     {
+      UNIT_TEST_STEP ("reqend.end.sent");
       return;
     }
   tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   if (tdes != NULL)
     {
       (void) lock_deferred_wake_send (thread_p, tdes->tran_index, tdes->mvccinfo.id, epoch);
+    }
+  UNIT_TEST_STEP ("reqend.end.sent");
+#endif /* SERVER_MODE */
+}
+
+#if defined (SERVER_MODE)
+/* by nesting depth, what the requests below the running one have seen and waited (lock_nested_request_begin ()) */
+// *INDENT-OFF*
+static thread_local std::vector<lk_thread_deferred_wake::request_state> lk_outer_request_states;
+// *INDENT-ON*
+#endif /* SERVER_MODE */
+
+/*
+ * lock_nested_request_begin - a request starts on a thread that is inside another one (the request of a callback,
+ *			       on a session thread): a request off the wire has a thread of its own, so this one
+ *			       starts with nothing seen and nothing waited, and the request below keeps its own aside
+ */
+void
+lock_nested_request_begin (THREAD_ENTRY * thread_p)
+{
+#if defined (SERVER_MODE)
+  lk_thread_deferred_wake::request_state outer;
+
+  outer.recheck = thread_p->deferred_wake.request.recheck;
+  /* a pool thread may hand its epoch to this one at any time (lock_end_parallel_task ()) */
+  outer.epoch_seen = __atomic_exchange_n (&thread_p->deferred_wake.request.epoch_seen, (UINT64) 0, __ATOMIC_SEQ_CST);
+  thread_p->deferred_wake.request.recheck = lk_thread_deferred_wake::recheck_record ();
+  lk_outer_request_states.push_back (outer);
+#endif /* SERVER_MODE */
+}
+
+/*
+ * lock_nested_request_end - the request lock_nested_request_begin () started ends: the wake due at a row write of it
+ *			     goes out, and the request below has back what it had seen and waited
+ *
+ * Note: an epoch a pool thread handed over meanwhile gives way to the one the request below had seen, as its hand-off
+ *	 to a thread that has seen one does.
+ */
+void
+lock_nested_request_end (THREAD_ENTRY * thread_p)
+{
+#if defined (SERVER_MODE)
+  assert (!lk_outer_request_states.empty ());
+  const lk_thread_deferred_wake::request_state outer = lk_outer_request_states.back ();
+
+  lk_outer_request_states.pop_back ();
+  lock_deferred_wake_on_request_end (thread_p);
+  thread_p->deferred_wake.request.recheck = outer.recheck;
+  if (outer.epoch_seen != 0)
+    {
+      __atomic_store_n (&thread_p->deferred_wake.request.epoch_seen, outer.epoch_seen, __ATOMIC_SEQ_CST);
     }
 #endif /* SERVER_MODE */
 }
@@ -8868,11 +9546,129 @@ lock_end_parallel_task (THREAD_ENTRY * thread_p, THREAD_ENTRY * reserver_p)
       return;
     }
   epoch = __atomic_exchange_n (&thread_p->deferred_wake.request.epoch_seen, (UINT64) 0, __ATOMIC_SEQ_CST);
+  UNIT_TEST_STEP ("reqend.task.exchanged");
   /* an epoch the reserver already saw stays: a request keeps the first it sees */
   (void) __atomic_compare_exchange_n (&reserver_p->deferred_wake.request.epoch_seen, &none, epoch, false,
 				      __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 #endif /* SERVER_MODE */
 }
+
+#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test's thread is the deadlock detector that picked the waiting transaction as its victim */
+bool
+bridge_lock_wakeup_deadlock_victim_aborted (int tran_index)
+{
+  return lock_wakeup_deadlock_victim_aborted (tran_index);
+}
+
+/* a unit test reads a transaction's due epoch and the last one it marked */
+void
+bridge_lock_deferred_wake_epochs (int tran_index, UINT64 * due, UINT64 * last)
+{
+  *due = lk_Gl.tran_lock_table[tran_index].deferred_wake.due_epoch ();
+  *last = lk_Gl.tran_lock_table[tran_index].deferred_wake.bridge_last_epoch ();
+}
+
+/* a unit test's thread comes back from a self-lock wait for a recheck: its request holds the time it waited */
+void
+bridge_lock_recheck_add_waited (THREAD_ENTRY * thread_p, MVCCID mvccid)
+{
+  lock_recheck_add_waited (thread_p, mvccid, LOG_FIND_CURRENT_TDES (thread_p)->trid, 1000, 0, lock_monotonic_msecs ());
+}
+
+/* a path test tells two classes apart by the partition of the close count they share */
+int
+bridge_lock_fp_partition (const OID * class_oid)
+{
+  return (int) (&lock_fp_close_count (class_oid) - lk_Fp_close_count);
+}
+
+/* the subject of the "lockfp.scan" choice for a transaction */
+const void *
+bridge_lock_fp_tran_lock (int tran_index)
+{
+  return &lk_Gl.tran_lock_table[tran_index];
+}
+
+/*
+ * a path test reads the state of a class for the transactions it drives: per transaction the mode of its fastpath
+ * entry, the granted and blocked modes of its entry in the holder list, the mode it waits for as a waiter and its
+ * place among the waiters (1 is the first), its non2pl entry, whether its entry holds a close count and the entry's
+ * request count; and the close count of the class's partition. NULL_LOCK where there is none. With no mutex: every
+ * thread that changes them is parked at a step site.
+ */
+void
+bridge_lock_fp_state (const OID * class_oid, int n, const int *tran_index, THREAD_ENTRY * const *threads, LOCK * fp,
+		      LOCK * shg, LOCK * shb, LOCK * wm, int *wpos, LOCK * n2, bool * flag, int *count, int *cnt)
+{
+  LK_RES *res_ptr = NULL;
+  LK_ENTRY *e;
+  int k, pos;
+
+  for (k = 0; k < n; k++)
+    {
+      fp[k] = shg[k] = shb[k] = wm[k] = n2[k] = NULL_LOCK;
+      wpos[k] = count[k] = 0;
+      flag[k] = false;
+      for (e = lk_Gl.tran_lock_table[tran_index[k]].class_hold_list; e != NULL; e = e->tran_next)
+	{
+	  if (OID_EQ (&e->key_oid, class_oid))
+	    {
+	      count[k] = e->count;
+	      if (e->is_fastpath)
+		{
+		  fp[k] = e->granted_mode;
+		}
+	      else if (e->res_head != NULL)
+		{
+		  res_ptr = e->res_head;
+		}
+	    }
+	}
+      for (e = lk_Gl.tran_lock_table[tran_index[k]].non2pl_list; e != NULL; e = e->tran_next)
+	{
+	  if (e->res_head != NULL && OID_EQ (&e->res_head->key.oid, class_oid))
+	    {
+	      res_ptr = e->res_head;
+	    }
+	}
+      /* a waiter's entry is in no list of its transaction */
+      e = (LK_ENTRY *) threads[k]->lockwait;
+      if (e != NULL && e->res_head != NULL && OID_EQ (&e->res_head->key.oid, class_oid))
+	{
+	  res_ptr = e->res_head;
+	}
+    }
+  for (k = 0; k < n && res_ptr != NULL; k++)
+    {
+      for (e = res_ptr->holder; e != NULL; e = e->next)
+	{
+	  if (e->tran_index == tran_index[k])
+	    {
+	      shg[k] = e->granted_mode;
+	      shb[k] = e->blocked_mode;
+	      flag[k] = e->holds_close_count;
+	    }
+	}
+      for (e = res_ptr->waiter, pos = 1; e != NULL; e = e->next, pos++)
+	{
+	  if (e->tran_index == tran_index[k])
+	    {
+	      wm[k] = e->blocked_mode;
+	      wpos[k] = pos;
+	    }
+	}
+      for (e = res_ptr->non2pl; e != NULL; e = e->next)
+	{
+	  if (e->tran_index == tran_index[k])
+	    {
+	      n2[k] = e->granted_mode;
+	    }
+	}
+    }
+  *cnt = lock_fp_close_count (class_oid).load ();
+}
+#endif /* SERVER_MODE && CUBRID_UNIT_TEST_ENABLED */
 
 #if defined (SERVER_MODE)
 /*
@@ -10573,23 +11369,22 @@ lock_class_has_other_writer (THREAD_ENTRY * thread_p, const OID * class_oid)
 #if !defined (SERVER_MODE)
   return false;
 #else /* !SERVER_MODE */
-  LK_RES_KEY search_key = lock_create_search_key (class_oid, oid_Root_class_oid);
   LK_RES *res_ptr;
   LK_ENTRY *holder;
   int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   bool found = false;
 
-  res_ptr = lk_Gl.m_obj_hash_table.find (thread_p, search_key);
+  /* IX is a weak mode: its holders may be on the fastpath */
+  res_ptr = lock_fp_enter_class_res (thread_p, class_oid);
   if (res_ptr == NULL)
     {
       return false;
     }
-  /* find() leaves the resource mutex locked. */
   for (holder = res_ptr->holder; holder != NULL && !found; holder = holder->next)
     {
       found = (holder->tran_index != tran_index && holder->granted_mode >= IX_LOCK);
     }
-  pthread_mutex_unlock (&res_ptr->res_mutex);
+  lock_fp_leave_class_res (thread_p, res_ptr, class_oid);
   return found;
 #endif /* !SERVER_MODE */
 }
@@ -10609,19 +11404,29 @@ lock_class_has_conflicting_holder (THREAD_ENTRY * thread_p, const OID * class_oi
   LK_RES *res_ptr;
   LK_ENTRY *holder;
   int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  const bool is_weak = lock_fp_is_weak_mode (lock);
   bool found = false;
 
-  res_ptr = lk_Gl.m_obj_hash_table.find (thread_p, search_key);
+  /* a weak mode conflicts with no holder on the fastpath; another mode needs them in the holder list */
+  res_ptr = (is_weak ? lk_Gl.m_obj_hash_table.find (thread_p, search_key)
+	     : lock_fp_enter_class_res (thread_p, class_oid));
   if (res_ptr == NULL)
     {
       return false;
     }
-  /* find() leaves the resource mutex locked. */
+  /* the resource mutex is locked. */
   for (holder = res_ptr->holder; holder != NULL && !found; holder = holder->next)
     {
       found = (holder->tran_index != tran_index && lock_compat (lock, holder->granted_mode) == LOCK_COMPAT_NO);
     }
-  pthread_mutex_unlock (&res_ptr->res_mutex);
+  if (is_weak)
+    {
+      pthread_mutex_unlock (&res_ptr->res_mutex);
+    }
+  else
+    {
+      lock_fp_leave_class_res (thread_p, res_ptr, class_oid);
+    }
   return found;
 #endif /* !SERVER_MODE */
 }
@@ -11810,6 +12615,7 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
   LK_TRAN_LOCK *tran_lock;
   int idx;
   LK_ENTRY *entry_ptr;
+  LK_RES_KEY fp_key;		/* the key of a fastpath entry, which has no resource */
   int rv;
 
   /* some preparation */
@@ -11866,7 +12672,9 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
 	{
 	  assert (tran_index == entry_ptr->tran_index);
 
-	  lock_copy_key_for_log (&acqlocks->locks[idx].key, &entry_ptr->res_head->key);
+	  fp_key = lock_create_search_key (&entry_ptr->key_oid, NULL);
+	  lock_copy_key_for_log (&acqlocks->locks[idx].key,
+				 entry_ptr->res_head != NULL ? &entry_ptr->res_head->key : &fp_key);
 	  acqlocks->locks[idx].lock = entry_ptr->granted_mode;
 	  idx += 1;
 	}
@@ -11876,7 +12684,9 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
 	{
 	  assert (tran_index == entry_ptr->tran_index);
 
-	  lock_copy_key_for_log (&acqlocks->locks[idx].key, &entry_ptr->res_head->key);
+	  fp_key = lock_create_search_key (&entry_ptr->key_oid, NULL);
+	  lock_copy_key_for_log (&acqlocks->locks[idx].key,
+				 entry_ptr->res_head != NULL ? &entry_ptr->res_head->key : &fp_key);
 	  acqlocks->locks[idx].lock = entry_ptr->granted_mode;
 	  idx += 1;
 	}
@@ -12028,6 +12838,9 @@ xlock_dump (THREAD_ENTRY * thread_p, FILE * outfp, int is_contention)
 	       lock_timeout_string);
       fprintf (outfp, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOCK, MSGCAT_LK_NEWLINE));
     }
+
+  /* the dump reads the resources: bring the fastpath locks into them */
+  lock_fp_transfer_every_class (thread_p);
 
   /* compute number of lock res entries */
   num_locked = (int) lk_Gl.m_obj_hash_table.get_element_count ();
@@ -12437,13 +13250,13 @@ lock_clear_deadlock_victim (int tran_index)
 static void
 lock_increment_class_granules (LK_ENTRY * class_entry)
 {
-  if (class_entry == NULL || class_entry->res_head->key.type != LOCK_RESOURCE_CLASS)
+  if (class_entry == NULL || OID_IS_ROOTOID (&class_entry->key_oid))
     {
       return;
     }
 
   class_entry->ngranules++;
-  if (class_entry->class_entry != NULL && !OID_IS_ROOTOID (&class_entry->class_entry->res_head->key.oid))
+  if (class_entry->class_entry != NULL && !OID_IS_ROOTOID (&class_entry->class_entry->key_oid))
     {
       /* This is a class in a class hierarchy so increment the number of granules for the superclass */
       class_entry->class_entry->ngranules++;
@@ -12459,13 +13272,13 @@ lock_increment_class_granules (LK_ENTRY * class_entry)
 static void
 lock_decrement_class_granules (LK_ENTRY * class_entry)
 {
-  if (class_entry == NULL || class_entry->res_head->key.type != LOCK_RESOURCE_CLASS)
+  if (class_entry == NULL || OID_IS_ROOTOID (&class_entry->key_oid))
     {
       return;
     }
 
   class_entry->ngranules--;
-  if (class_entry->class_entry != NULL && !OID_IS_ROOTOID (&class_entry->class_entry->res_head->key.oid))
+  if (class_entry->class_entry != NULL && !OID_IS_ROOTOID (&class_entry->class_entry->key_oid))
     {
       /* This is a class in a class hierarchy so decrement the number of granules for the superclass */
       class_entry->class_entry->ngranules--;
@@ -13428,6 +14241,14 @@ static void
 lock_free_entry (int tran_index, LF_TRAN_ENTRY * tran_entry, LF_FREELIST * freelist, LK_ENTRY * lock_entry)
 {
   LK_TRAN_LOCK *tran_lock = &lk_Gl.tran_lock_table[tran_index];
+
+  assert (!lock_entry->is_fastpath);
+  if (lock_entry->holds_close_count)
+    {
+      lock_entry->holds_close_count = false;
+      lock_fp_close_count (&lock_entry->key_oid).fetch_sub (1, std::memory_order_seq_cst);
+      LOCK_FP_STEP ("lockfp.freed", &lock_entry->key_oid);
+    }
 
   if (lock_try_enter_entry_pool (tran_lock))
     {

@@ -1,0 +1,40 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2720,6 +2720,12 @@
+  * unload_writer_thread - write the rows the extractor threads queue to the object file
+  *    param(in): not used
+  */
++bool
++unld_writer_terminating (void)
++{
++  return writer_thread_proc_terminate;
++}
++
+ static THREAD_RET_T THREAD_CALLING_CONVENTION
+ unload_writer_thread (void *param)
+ {
+@@ -2749,7 +2755,7 @@
+       TIMER_END ((g_sampling_records >= 0), &wi_w_blk_getQ);
+     }
+ 
+-  if (thr_ret == NO_ERROR)
++  if (false && thr_ret == NO_ERROR)	/* mutant exit_undrained: no drain at the terminate flag */
+     {
+       ret = flushing_write_blk_queue ();
+       if (ret < 0)
+diff --git a/src/executables/unload_object_file.c b/src/executables/unload_object_file.c
+--- a/src/executables/unload_object_file.c
++++ b/src/executables/unload_object_file.c
+@@ -519,6 +519,11 @@
+ 	}
+ 
+       UNIT_TEST_STEP ("unload.w.flush");
++      extern bool unld_writer_terminating (void);
++      if (unld_writer_terminating ())
++	{
++	  return 1;		/* mutant exit_undrained: the writer ends at the terminate flag */
++	}
+       head = c_write_blk_queue.dequeue ();
+     }
+ 

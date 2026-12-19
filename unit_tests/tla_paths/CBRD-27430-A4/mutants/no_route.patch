@@ -1,0 +1,16 @@
+diff --git a/src/base/memory_alloc.c b/src/base/memory_alloc.c
+index e16f75038c..500b8efc17 100644
+--- a/src/base/memory_alloc.c
++++ b/src/base/memory_alloc.c
+@@ -464,10 +464,7 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
+       return NULL;
+     }
+ 
+-  if (DB_PRIVATE_IS_CLIENT_HALF ())
+-    {
+-      return db_ws_alloc (size);
+-    }
++  /* mutant no_route: the client half allocates on its thread's private heap */
+ 
+   heap_id = db_private_get_heapid_from_thread (thrd);
+ 

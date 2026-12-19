@@ -1,0 +1,12 @@
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -1064,7 +1064,7 @@
+ 
+ 	      cas_log_write (0, true, "csql_request utility %s", name);
+ 	      csql_hangup_watch watch (sock_fd, LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ()));
+-	      if (tool_files && (conn == NULL || conn->fold_remote))
++	      if (false && tool_files && (conn == NULL || conn->fold_remote))
+ 		{
+ 		  wire.fd = sock_fd;
+ 		  wire.tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ());

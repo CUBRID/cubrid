@@ -46,7 +46,7 @@ bool sm_check_system_class_by_name (const std::string_view class_name);
 bool sm_is_system_class (const std::string_view name);
 bool sm_is_system_vclass (const std::string_view name);
 
-#if defined (CS_MODE) || defined (SA_MODE)
+#if defined (SA_MODE)
 struct db_object;
 
 int catcls_add_collations (struct db_object *class_mop);

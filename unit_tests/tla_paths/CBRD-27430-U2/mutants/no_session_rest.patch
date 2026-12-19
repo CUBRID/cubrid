@@ -1,0 +1,16 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2530,11 +2530,7 @@
+ 
+ #if defined (SERVER_MODE)
+       /* what this thread printed itself and still holds */
+-      UNIT_TEST_STEP ("unload.s.srest");
+-      if (text_print_request_flush (unld_cls_info.session_out, true) != NO_ERROR)
+-	{
+-	  error = ER_FAILED;
+-	}
++      UNIT_TEST_STEP ("unload.s.srest");	/* mutant no_session_rest: what this thread holds is not queued */
+ #endif
+ 
+       UNIT_TEST_STEP ("unload.s.wterm");

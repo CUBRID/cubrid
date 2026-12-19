@@ -1,0 +1,13 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index e49569d0a0..4125e31cfc 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1602,7 +1602,7 @@ namespace brd
+       std::size_t left = 0;
+       bool admitted = false;
+     };
+-    const std::vector<std::string> names = listening_databases ();
++    const std::vector<std::string> names;
+     std::shared_ptr<dial_race> race = std::make_shared<dial_race> ();
+     race->left = names.size ();
+     manager *mp = &m;

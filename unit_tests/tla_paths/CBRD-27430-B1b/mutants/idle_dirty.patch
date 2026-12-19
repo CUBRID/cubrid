@@ -1,0 +1,15 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -543,7 +543,10 @@
+ 	  /* the SIGUSR1 (re)arming of the CAS loop is retired: cancel arrives
+ 	   * as a tran interrupt via the control channel (#117 D4) */
+ 	  UNIT_TEST_STEP ("drv.sess.top");
+-	  if (wake_fd >= 0 && connection_is_detachable ())
++	  if (wake_fd >= 0 && as_info->num_holdable_results == 0
++	      && as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !is_xa_prepared ()
++	      && !csc_has_method_callback_state () && !stream_from_is_open () && !stream_from_holds_download ()
++	      && !hm_has_result_tied_to_tran ())
+ 	    {
+ 	      /* nothing of this connection outlives a detach here: the session may be yielded while it waits */
+ 	      registry_auto_ready ();

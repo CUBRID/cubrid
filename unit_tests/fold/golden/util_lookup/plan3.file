@@ -1,0 +1,61 @@
+XASL cache
+Stats:
+Current entry count: N
+Lookups: N
+Hits: N
+Miss: N
+Inserts: N
+Found at insert: N
+Recompiles: N
+Failed recompiles: N
+Deletes: N
+Fix: N
+Unfix: N
+Cache cleanups: N
+Deletes at cleanup: N
+XASL Cache Memory Info:
+ Memory Hard Limit: N MB
+ Current Memory (cache): N KB
+ Current Memory (clone): N KB
+ Total Memory: N KB
+ Max Plan Size: N MB
+ Usage Percent: N%
+Entries:
+---
+ XASL_ID = {
+ shaN = { NdbNfN babNdN NeabNb cNecNaN NcNdN },
+ time_stored = N sec, N usec
+ }
+ Memory Usage: N Bytes (N% of total cache)
+ Clone Memory Usage: N Bytes (N% of total cache)
+ fix_count = N
+ cache flags = N
+ reference count = N
+ time second last used = N
+ clone count = N
+ sql info:
+ SQL_ID = NabNdNdfN
+ sql user text = SELECT COUNT(*) FROM uNt WHERE a > N
+ sql hash text = select count(*) from [dba.uNt] [dba.uNt] where ([dba.uNt].[a]> ?:N:N )?N=y;N=n;N="en_US";N="en_US";N="Asia/Seoul";N=n;user=N|N|N;bind_var_cnt=N
+ sql plan text =
+ Sequential scan(dba.uNt dba.uNt)
+ OID_LIST (count = N):
+ OID = N|N|N, LOCK = IS_LOCK, TCARD = N
+---
+Filter predicate cache
+Stats:
+Max size: N
+Current entry count: N
+Current clone count: N
+Lookups: N
+Entry Hits: N
+Entry Miss: N
+Entry discards: N
+Clone Hits: N
+Clone Miss: N
+Clone discards: N
+Adds: N
+Clone adds: N
+Cleanups: N
+Cleaned entries: N
+Entries:

@@ -1,0 +1,21 @@
+diff --git a/src/executables/unload_object_file.c b/src/executables/unload_object_file.c
+--- a/src/executables/unload_object_file.c
++++ b/src/executables/unload_object_file.c
+@@ -1871,16 +1871,7 @@
+ 	      flag++;
+ 	    }
+ 
+-	  c_write_blk_queue.wait_not_full ();
+-	  if (error_occurred)
+-	    {
+-	      if (compress)
+-		{
+-		  /* no longer held by tout */
+-		  c_text_buf_mgr.release_text_buffer (head);
+-		}
+-	      return ER_FAILED;
+-	    }
++	  c_write_blk_queue.wait_not_full ();	/* mutant enq_no_err_check: retried for ever */
+ 	}
+       while (true);
+       if (flag)

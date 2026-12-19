@@ -39,12 +39,14 @@
 #include "lock_manager.h"
 
 #include "boot_sr.h"
+#include "xserver_interface.h"	// xboot_get_server_session_key
 #include "crypt_opfunc.h"
 #include "json_builder.h"
 #include "critical_section.h"
 #include "error_manager.h"
 #include "system_parameter.h"
 #include "environment_variable.h"
+#include "fault_injection.h"
 #if defined(SERVER_MODE)
 #include "connection_sr.h"
 #else /* !defined (SERVER_MODE) = defined (SA_MODE) */
@@ -70,8 +72,32 @@
 
 #include <openssl/crypto.h>
 
+#if defined (SERVER_MODE)
+#include "client_session_context.hpp"
+#include "log_impl.h"		// LOG_PAGESIZE
+#include <atomic>
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* A unit test cannot wait for the least session_state_timeout (60 seconds) and the control daemon's period: the
+ * environment of its server gives both in seconds. */
+static int
+bridge_session_seconds (const char *name, int normal)
+{
+  const char *value = getenv (name);
+
+  return (value != NULL && atoi (value) > 0) ? atoi (value) : normal;
+}
+
+#define SESSION_STATE_TIMEOUT_SECONDS() \
+  bridge_session_seconds ("CUBRID_UNIT_TEST_SESSION_STATE_TIMEOUT", prm_get_integer_value (PRM_ID_SESSION_STATE_TIMEOUT))
+#define SESSION_CONTROL_PERIOD_SECONDS() bridge_session_seconds ("CUBRID_UNIT_TEST_SESSION_CONTROL_PERIOD", 60)
+#else
+#define SESSION_STATE_TIMEOUT_SECONDS() prm_get_integer_value (PRM_ID_SESSION_STATE_TIMEOUT)
+#define SESSION_CONTROL_PERIOD_SECONDS() 60
+#endif
 
 #if !defined(SERVER_MODE)
 #define pthread_mutex_init(a, b)
@@ -161,11 +187,22 @@ struct session_state
   int stream_session_tran_index;	/* the transaction it was opened in */
   TRANID stream_session_trid;	/* and that transaction's id, which the next one of the same index does not have */
   THREAD_ENTRY *stream_user;	/* the worker running a request of the owner on the slot, or NULL */
+  bool stream_abort_pending;	/* deferred same-thread teardown until stream_user leaves the slot */
   pthread_cond_t stream_cond;	/* signalled when that request lets the slot go */
   stream_handle_table *stream_handles_p;	/* made at the first download, kept while the entry lives */
   PL_SESSION *pl_session_p;
+#if defined (SERVER_MODE)
+  /* the folded client half's context of this session: the session owns it,
+   * threads reach it only through activation brackets */
+  client_session_context *csc_p;
+  /* its client left on a yield and may take the session up again on its next connection (KEEP_CONNECTION=AUTO),
+   * with the context, or without one when csc_p is NULL (a reclaim of its memory) */
+  bool csc_kept;
+  /* the yielding thread gives the context back: the session is not taken until csc_kept is set without it */
+  bool csc_dropping;
+#endif
   internal_lob_upload_store *internal_lob_upload_store_p;
-  internal_lob_issued_locators *internal_lob_issued_p;	/* filled by a CAS that lets the client go */
+  internal_lob_issued_locators *internal_lob_issued_p;	/* the locators the server sent the client (its client half) */
 
   // *INDENT-OFF*
   session_state ();
@@ -263,6 +300,9 @@ static int session_state_verify_ref_count (THREAD_ENTRY * thread_p, SESSION_STAT
 // *INDENT-OFF*
 #if defined (SERVER_MODE)
 static cubthread::daemon *session_Control_daemon = NULL;
+/* the server memory limit (max_server_memory_size): the process's VmRSS+VmSwap in KB, read once a second */
+static cubthread::daemon *session_Memory_daemon = NULL;
+static std::atomic<INT64> session_Server_memory_kb { 0 };
 
 static void session_control_daemon_init ();
 static void session_control_daemon_destroy ();
@@ -362,12 +402,18 @@ session_state_init (void *st)
   session_p->auto_commit = false;
   session_p->load_session_p = NULL;
   session_p->pl_session_p = NULL;
+#if defined (SERVER_MODE)
+  session_p->csc_p = NULL;
+  session_p->csc_kept = false;
+  session_p->csc_dropping = false;
+#endif
   session_p->stream_session_p = NULL;
   session_p->stream_session_kind = -1;
   session_p->stream_session_client_id = 0;
   session_p->stream_session_tran_index = NULL_TRAN_INDEX;
   session_p->stream_session_trid = NULL_TRANID;
   session_p->stream_user = NULL;
+  session_p->stream_abort_pending = false;
   session_p->internal_lob_issued_p = NULL;
   /* the entry's table, if an earlier session made one, was closed when that session ended */
   if (session_p->stream_handles_p != NULL)
@@ -435,6 +481,18 @@ session_state_uninit (void *st)
 
   session_stop_attached_threads (thread_p, session);
 
+#if defined (SERVER_MODE)
+  if (session->csc_p != NULL)
+    {
+      /* the last reference is gone: no other thread can reach the context
+       * through this session; a thread still inside it (its last client, or
+       * this very thread ending its own session) is waited for or left the
+       * teardown (csc_retire_and_delete) */
+      csc_retire_and_delete (session->csc_p);
+      session->csc_p = NULL;
+    }
+  UNIT_TEST_STEP ("session.uninit.csc_done");
+#endif
   if (session->internal_lob_upload_store_p != NULL)
     {
       delete session->internal_lob_upload_store_p;
@@ -672,7 +730,7 @@ session_control_daemon_init ()
 {
   assert (session_Control_daemon == NULL);
 
-  cubthread::looper looper = cubthread::looper (std::chrono::seconds (60));
+  cubthread::looper looper = cubthread::looper (std::chrono::seconds (SESSION_CONTROL_PERIOD_SECONDS ()));
   cubthread::entry_callable_task *daemon_task =
     new cubthread::entry_callable_task (std::bind (session_control_daemon_execute, std::placeholders::_1));
 
@@ -687,6 +745,64 @@ void
 session_control_daemon_destroy ()
 {
   cubthread::get_manager ()->destroy_daemon (session_Control_daemon);
+}
+#endif /* SERVER_MODE */
+// *INDENT-ON*
+
+// *INDENT-OFF*
+#if defined (SERVER_MODE)
+/* VmRSS+VmSwap of this process in KB, what a broker measured of a CAS process (getsize); 0 when unreadable */
+static INT64
+session_read_process_memory_kb (void)
+{
+  FILE *fp = fopen ("/proc/self/status", "r");
+  char line[256];
+  INT64 kb = 0;
+  int found = 0;
+
+  if (fp == NULL)
+    {
+      return 0;
+    }
+  while (found < 2 && fgets (line, sizeof (line), fp) != NULL)
+    {
+      if (strncmp (line, "VmRSS:", 6) == 0 || strncmp (line, "VmSwap:", 7) == 0)
+	{
+	  kb += atoll (strchr (line, ':') + 1);
+	  found++;
+	}
+    }
+  fclose (fp);
+  return kb;
+}
+
+static void
+session_server_memory_execute (cubthread::entry & thread_ref)
+{
+  session_Server_memory_kb.store (session_read_process_memory_kb (), std::memory_order_relaxed);
+}
+
+REGISTER_DAEMON (server_memory);
+
+/*
+ * session_server_memory_refuses () - whether the server is at max_server_memory_size: a session outside the DBA
+ *				       group then neither connects nor starts a statement
+ *   return : true at the limit
+ *   used_mb(out), limit_mb(out) : for the message
+ */
+bool
+session_server_memory_refuses (int *used_mb, int *limit_mb)
+{
+  const INT64 limit = prm_get_bigint_value (PRM_ID_MAX_SERVER_MEMORY_SIZE);
+  const INT64 used = session_Server_memory_kb.load (std::memory_order_relaxed) * ONE_K;
+
+  if (limit == 0 || used < limit)
+    {
+      return false;
+    }
+  *used_mb = (int) (used / (ONE_K * ONE_K));
+  *limit_mb = (int) (limit / (ONE_K * ONE_K));
+  return true;
 }
 #endif /* SERVER_MODE */
 // *INDENT-ON*
@@ -723,6 +839,26 @@ session_states_init (THREAD_ENTRY * thread_p)
 
 #if defined (SERVER_MODE)
   session_control_daemon_init ();
+
+  const INT64 memory_limit = prm_get_bigint_value (PRM_ID_MAX_SERVER_MEMORY_SIZE);
+  if (memory_limit != 0)
+    {
+      /* the limit holds the fixed areas at least: a server under it would refuse every connection from its start */
+      const INT64 fixed = (INT64) prm_get_integer_value (PRM_ID_PAGE_BUFFER_SIZE) * IO_PAGESIZE
+	+ (INT64) prm_get_integer_value (PRM_ID_LOG_BUFFER_SIZE) * LOG_PAGESIZE;
+      if (memory_limit < fixed)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, "max_server_memory_size");
+	  return ER_PRM_BAD_VALUE;
+	}
+      session_Server_memory_kb.store (session_read_process_memory_kb (), std::memory_order_relaxed);
+      session_Memory_daemon =
+	cubthread::get_manager ()->create_daemon (cubthread::looper (std::chrono::seconds (1)),
+						  new cubthread::entry_callable_task (std::bind
+										      (session_server_memory_execute,
+										       std::placeholders::_1)),
+						  "server-memory");
+    }
 #endif /* SERVER_MODE */
   return NO_ERROR;
 }
@@ -740,6 +876,10 @@ session_states_finalize (THREAD_ENTRY * thread_p)
 {
 #if defined (SERVER_MODE)
   session_control_daemon_destroy ();
+  if (session_Memory_daemon != NULL)
+    {
+      cubthread::get_manager ()->destroy_daemon (session_Memory_daemon);
+    }
 #endif /* SERVER_MODE */
 
   const char *env_value = envvar_get ("DUMP_SESSION");
@@ -920,11 +1060,16 @@ session_state_destroy (THREAD_ENTRY * thread_p, const SESSION_ID id, bool is_kee
     }
 #endif
 
+  UNIT_TEST_STEP ("session.destroy.locked");
+
   if (is_keep_session == true)
     {
       /* the client leaves the session for now (CAS restart, RESET, ...). session_state_timeout runs from here, not
        * from when the client connected. */
       session_p->active_time = time (NULL);
+#if defined (SERVER_MODE)
+      session_p->csc_kept = (session_p->csc_p != NULL && !session_p->csc_dropping);
+#endif
       pthread_mutex_unlock (&session_p->mutex);
       return NO_ERROR;
     }
@@ -1119,6 +1264,13 @@ session_remove_expired_sessions (THREAD_ENTRY * thread_p)
 	    }
 	}
 
+      if (n_expired_sids > 0)
+	{
+	  /* a client may come back between the iteration and the check below (named outside "session.", which
+	   * other path tests park at as a whole) */
+	  UNIT_TEST_STEP ("expiry.scanned");
+	}
+
       /* Remove expired sessions. */
       for (sid_index = 0; sid_index < n_expired_sids; sid_index++)
 	{
@@ -1145,6 +1297,7 @@ session_remove_expired_sessions (THREAD_ENTRY * thread_p)
 	    }
 
 	  assert (state->ref_count == 0);
+	  UNIT_TEST_STEP ("session.expire.locked");
 
 	  /* Destroy the session related resources like session parameters */
 	  (void) session_state_uninit (state);
@@ -1157,6 +1310,7 @@ session_remove_expired_sessions (THREAD_ENTRY * thread_p)
 	      err = ER_FAILED;
 	      goto exit_on_end;
 	    }
+	  UNIT_TEST_STEP ("session.expire.erased");
 	}
       n_expired_sids = 0;
     }
@@ -1173,6 +1327,50 @@ exit_on_end:
 #undef EXPIRED_SESSION_BUFFER_SIZE
 }
 
+#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test's thread runs one round of the session control daemon */
+int
+bridge_session_remove_expired_sessions (THREAD_ENTRY * thread_p)
+{
+  return session_remove_expired_sessions (thread_p);
+}
+
+/*
+ * bridge_session_peek () - a unit test reads a session state it holds a pointer to (session_get_session_state of
+ *   the thread that created it), valid until the session is erased
+ *   return : false when another thread holds the state mutex; the values are then read without it, which is
+ *            stable only while the asking test has that thread parked
+ */
+bool
+bridge_session_peek (struct session_state * state_p, int *ref_count, client_session_context ** csc, bool * kept)
+{
+  const bool locked = pthread_mutex_trylock (&state_p->mutex) == 0;
+
+  *ref_count = state_p->ref_count;
+  *csc = state_p->csc_p;
+  *kept = state_p->csc_kept;
+  if (locked)
+    {
+      pthread_mutex_unlock (&state_p->mutex);
+    }
+  return locked;
+}
+
+/* the retirement of a session's last connection is dropping its client context */
+bool
+bridge_session_csc_dropping (struct session_state * state_p)
+{
+  return state_p->csc_dropping;
+}
+
+/* what the "server-memory" daemon read last, set by a test that boots with no max_server_memory_size (no daemon) */
+void
+bridge_session_server_memory_set (INT64 kb)
+{
+  session_Server_memory_kb.store (kb, std::memory_order_relaxed);
+}
+#endif /* SERVER_MODE && CUBRID_UNIT_TEST_ENABLED */
+
 /*
  * session_check_timeout  () - verify if a session timeout expired
  *   return              : NO_ERROR or error code
@@ -1188,7 +1386,7 @@ session_check_timeout (SESSION_STATE * session_p, SESSION_INFO * active_sessions
 
   (*remove) = false;
 
-  if ((curr_time - session_p->active_time) >= prm_get_integer_value (PRM_ID_SESSION_STATE_TIMEOUT))
+  if ((curr_time - session_p->active_time) >= SESSION_STATE_TIMEOUT_SECONDS ())
     {
 #if defined (SERVER_MODE)
       int i;
@@ -2297,22 +2495,27 @@ session_get_variable (THREAD_ENTRY * thread_p, const DB_VALUE * name, DB_VALUE *
  * name (in)	 : name of the variable
  * value (in/out): variable value
  * Note: This function gets a reference to a session variable from the session
- * state object. Because it gets the actual pointer, it is not thread safe
- * and it should only be called in the stand alone mode
+ * state object. Because it gets the actual pointer, it is only safe where the
+ * session belongs to the calling thread: the stand alone mode, or the folded
+ * client half under its activation bracket
  */
 int
 session_get_variable_no_copy (THREAD_ENTRY * thread_p, const DB_VALUE * name, DB_VALUE ** result)
 {
-  SESSION_ID id;
   SESSION_STATE *state_p = NULL;
   size_t name_len;
   const char *name_str;
   SESSION_VARIABLE *var;
 
 #if defined (SERVER_MODE)
-  /* do not call this function in a multi-threaded context */
-  assert (false);
-  return ER_FAILED;
+  /* the folded client half takes the reference under its activation bracket,
+   * where the session belongs to the requesting thread (the SA shape); any
+   * other multi-threaded caller is a bug */
+  if (!csc_bracket_is_active ())
+    {
+      assert (false);
+      return ER_FAILED;
+    }
 #endif
 
   assert (name != NULL);
@@ -2322,15 +2525,10 @@ session_get_variable_no_copy (THREAD_ENTRY * thread_p, const DB_VALUE * name, DB
   name_str = db_get_string (name);
   name_len = (name_str != NULL) ? strlen (name_str) : 0;
 
-  if (session_get_session_id (thread_p, &id) != NO_ERROR)
-    {
-      return ER_FAILED;
-    }
-
-  state_p = sessions.states_hashmap.find (thread_p, id);
+  /* SERVER_MODE: the conn_entry's session, without the hashmap entry mutex find () would return held */
+  state_p = session_get_session_state (thread_p);
   if (state_p == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SES_SESSION_EXPIRED, 0);
       return ER_FAILED;
     }
 
@@ -3019,7 +3217,7 @@ session_get_session_state (THREAD_ENTRY * thread_p)
   else
     {
       /* any request for this object should find it cached in the connection entry */
-      if (thread_p->type == TT_WORKER)
+      if (thread_runs_client_request (thread_p))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SES_SESSION_EXPIRED, 0);
 	}
@@ -3049,6 +3247,157 @@ session_get_session_state (THREAD_ENTRY * thread_p)
   return state_p;
 #endif
 }
+
+#if defined (SERVER_MODE)
+/*
+ * session_adopt_client_context () - make the calling thread's session the
+ *				     owner of a folded client half's context
+ *   return  : NO_ERROR or ER_FAILED (no session on the connection)
+ *   thread_p(in)  :
+ *   csc(in) : the context; retired by session_state_uninit
+ */
+int
+session_adopt_client_context (THREAD_ENTRY * thread_p, client_session_context * csc)
+{
+  SESSION_STATE *state_p = session_get_session_state (thread_p);
+
+  if (state_p == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  assert (state_p->csc_p == NULL || state_p->csc_p == csc);
+  state_p->csc_p = csc;
+
+  return NO_ERROR;
+}
+
+/*
+ * session_claim_kept_context () - a new connection takes up the session its client was yielded from
+ *   return : NO_ERROR, ER_SES_SESSION_EXPIRED when the session is gone (the connection starts a new one),
+ *            another error when the session may not be taken
+ *   thread_p(in) : the connection's thread; its conn entry gets the session
+ *   id(in), server_key(in), secret(in) : the driver session the client presents
+ *   csc(out) : the session's client context
+ *
+ * Under the state mutex: only a session that was kept by a yield and has no connection is taken, by one
+ * connection, and only with its secret. active_time is renewed as for any reattach, so the expiry check that
+ * read the connection list before this claim does not remove the session.
+ */
+int
+session_claim_kept_context (THREAD_ENTRY * thread_p, const SESSION_ID id, const char *server_key, const char *secret,
+			    client_session_context ** csc)
+{
+  SESSION_STATE *state_p;
+
+  *csc = NULL;
+  assert (thread_p != NULL && thread_p->conn_entry != NULL && thread_p->conn_entry->session_p == NULL);
+
+  if (memcmp (server_key, xboot_get_server_session_key (), SERVER_SESSION_KEY_SIZE) != 0)
+    {
+      /* a session of another run of the server */
+      return ER_SES_SESSION_EXPIRED;
+    }
+
+  SESSION_ID key_id = id;
+  state_p = sessions.states_hashmap.find (thread_p, key_id);
+  if (state_p == NULL)
+    {
+      return ER_SES_SESSION_EXPIRED;
+    }
+
+  if (CRYPTO_memcmp (state_p->secret, secret, SESSION_SECRET_SIZE) != 0)
+    {
+      pthread_mutex_unlock (&state_p->mutex);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SES_SESSION_SECRET_MISMATCH, 1, id);
+      return ER_SES_SESSION_SECRET_MISMATCH;
+    }
+  if (!state_p->csc_kept || state_p->ref_count != 0)
+    {
+      pthread_mutex_unlock (&state_p->mutex);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SES_SESSION_NOT_ATTACHED, 1, id);
+      return ER_SES_SESSION_NOT_ATTACHED;
+    }
+
+  state_p->csc_kept = false;
+  state_p->active_time = time (NULL);
+  session_state_increase_ref_count (thread_p, state_p);
+  session_set_conn_entry_data (thread_p, state_p);
+  *csc = state_p->csc_p;
+
+  pthread_mutex_unlock (&state_p->mutex);
+
+  return NO_ERROR;
+}
+
+/*
+ * session_drop_client_context_begin () - the session about to be kept gives its client context back: no claim
+ *   takes it until session_drop_client_context_end
+ *   thread_p(in) : the session's thread, before it keeps the session (xsession_end_session)
+ */
+void
+session_drop_client_context_begin (THREAD_ENTRY * thread_p)
+{
+  SESSION_STATE *state_p = session_get_session_state (thread_p);
+
+  if (state_p != NULL)
+    {
+      pthread_mutex_lock (&state_p->mutex);
+      state_p->csc_dropping = true;
+      pthread_mutex_unlock (&state_p->mutex);
+    }
+}
+
+/*
+ * session_drop_client_context_end () - the kept session lets go of its client context and may be taken up again
+ *   return : true when the caller now owns the context and deletes it; false when the session went meanwhile and its
+ *            teardown took the context
+ *   thread_p(in) : the session's last thread, out of the context
+ *   id(in) : the session
+ *   csc(in) : the context it gives back
+ */
+bool
+session_drop_client_context_end (THREAD_ENTRY * thread_p, const SESSION_ID id, client_session_context * csc)
+{
+  SESSION_ID key_id = id;
+  SESSION_STATE *state_p = sessions.states_hashmap.find (thread_p, key_id);
+  bool owned;
+
+  if (state_p == NULL)
+    {
+      return false;
+    }
+  owned = state_p->csc_dropping && state_p->csc_p == csc;
+  if (owned)
+    {
+      state_p->csc_p = NULL;
+      state_p->csc_kept = true;
+    }
+  state_p->csc_dropping = false;
+  pthread_mutex_unlock (&state_p->mutex);
+
+  return owned;
+}
+
+/*
+ * session_rekeep_client_context () - the connection that claimed the session leaves it as it found it
+ *   thread_p(in) : the connection's thread
+ *
+ * For a claim whose login failed: the session stays for its client, its timeout is not counted again.
+ */
+void
+session_rekeep_client_context (THREAD_ENTRY * thread_p)
+{
+  SESSION_STATE *state_p = session_get_session_state (thread_p);
+
+  if (state_p != NULL)
+    {
+      pthread_mutex_lock (&state_p->mutex);
+      state_p->csc_kept = true;
+      pthread_mutex_unlock (&state_p->mutex);
+    }
+}
+#endif /* SERVER_MODE */
 
 /*
  * session_get_trace_stats () - return query trace result
@@ -3438,6 +3787,26 @@ static const int SESSION_STREAM_ALL_CLIENTS = -1;
 /* session_take_stream_session () for a stream of any transaction; no transaction has this index */
 static const int SESSION_STREAM_ANY_TRAN = -2;
 
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test reads a session's upload slot; false while a thread holds stream_mutex */
+bool
+bridge_session_stream_peek (struct session_state *state_p, bool * has_upload, int *client_id, bool * in_use,
+			    bool * abort_pending, int *handles)
+{
+  if (pthread_mutex_trylock (&state_p->stream_mutex) != 0)
+    {
+      return false;
+    }
+  *has_upload = state_p->stream_session_p != NULL;
+  *client_id = state_p->stream_session_client_id;
+  *in_use = state_p->stream_user != NULL;
+  *abort_pending = state_p->stream_abort_pending;
+  *handles = state_p->stream_handles_p != NULL ? state_p->stream_handles_p->bridge_size () : 0;
+  pthread_mutex_unlock (&state_p->stream_mutex);
+  return true;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+
 /*
  * session_stream_client_id () - The connection a stream session or a handle belongs to
  *
@@ -3524,14 +3893,25 @@ session_take_stream_session (SESSION_STATE * state_p, int client_id, int tran_in
     }
   if (session_stream_slot_matches (state_p, client_id, tran_index))
     {
-      taken = state_p->stream_session_p;
-      state_p->stream_session_p = NULL;
-      state_p->stream_session_kind = -1;
-      state_p->stream_session_tran_index = NULL_TRAN_INDEX;
-      state_p->stream_session_trid = NULL_TRANID;
-      if (state_p->stream_user == NULL)
+      if (state_p->stream_user == taker)
 	{
-	  state_p->stream_session_client_id = 0;
+	  /* The outer request on this thread still holds the stream_session pointer (for example, a
+	   * unilateral abort running inside receive_chunk () or finish ()). Defer abort and delete
+	   * until that outer request leaves the slot in session_unuse_stream_session (). */
+	  state_p->stream_abort_pending = true;
+	}
+      else
+	{
+	  taken = state_p->stream_session_p;
+	  state_p->stream_session_p = NULL;
+	  state_p->stream_session_kind = -1;
+	  state_p->stream_session_tran_index = NULL_TRAN_INDEX;
+	  state_p->stream_session_trid = NULL_TRANID;
+	  state_p->stream_abort_pending = false;
+	  if (state_p->stream_user == NULL)
+	    {
+	      state_p->stream_session_client_id = 0;
+	    }
 	}
     }
   pthread_mutex_unlock (&state_p->stream_mutex);
@@ -3597,9 +3977,14 @@ session_reserve_stream_slot (THREAD_ENTRY * thread_p, struct session_state **hel
       state_p->stream_session_trid = logtb_find_current_tranid (thread_p);
       /* the open is a request on the session too: it lets the slot go before its reply */
       state_p->stream_user = thread_p;
+      state_p->stream_abort_pending = false;
       *held = state_p;
     }
   pthread_mutex_unlock (&state_p->stream_mutex);
+  if (error_code == NO_ERROR)
+    {
+      UNIT_TEST_STEP ("stream.in_srv");
+    }
 
   return error_code;
 }
@@ -3620,7 +4005,7 @@ session_set_stream_session (THREAD_ENTRY * thread_p, struct session_state *held,
   pthread_mutex_lock (&held->stream_mutex);
   /* no other worker takes a slot while it is held (session_take_stream_session) */
   assert (held->stream_user == thread_p && held->stream_session_p == NULL);
-  if (held->stream_session_tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p)
+  if (!held->stream_abort_pending && held->stream_session_tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p)
       && held->stream_session_trid == logtb_find_current_tranid (thread_p))
     {
       held->stream_session_p = stream_session_p;
@@ -3658,6 +4043,7 @@ session_clear_stream_session (THREAD_ENTRY * thread_p, struct session_state *hel
       held->stream_session_kind = -1;
       held->stream_session_tran_index = NULL_TRAN_INDEX;
       held->stream_session_trid = NULL_TRANID;
+      held->stream_abort_pending = false;
     }
   pthread_mutex_unlock (&held->stream_mutex);
 }
@@ -3714,6 +4100,10 @@ session_use_stream_session (THREAD_ENTRY * thread_p, REFPTR (stream_session, str
 	}
     }
   pthread_mutex_unlock (&state_p->stream_mutex);
+  if (*held != NULL)
+    {
+      UNIT_TEST_STEP ("stream.in_srv");
+    }
 
   return error_code;
 }
@@ -3728,14 +4118,26 @@ session_use_stream_session (THREAD_ENTRY * thread_p, REFPTR (stream_session, str
 void
 session_unuse_stream_session (THREAD_ENTRY * thread_p, struct session_state *held)
 {
+  stream_session *pending = NULL;
+
   if (held == NULL)
     {
       return;
     }
 
+  UNIT_TEST_STEP ("stream.unusing");
   pthread_mutex_lock (&held->stream_mutex);
   if (held->stream_user == thread_p)
     {
+      if (held->stream_abort_pending)
+	{
+	  pending = held->stream_session_p;
+	  held->stream_session_p = NULL;
+	  held->stream_session_kind = -1;
+	  held->stream_session_tran_index = NULL_TRAN_INDEX;
+	  held->stream_session_trid = NULL_TRANID;
+	  held->stream_abort_pending = false;
+	}
       held->stream_user = NULL;
       if (held->stream_session_p == NULL)
 	{
@@ -3746,6 +4148,17 @@ session_unuse_stream_session (THREAD_ENTRY * thread_p, struct session_state *hel
       pthread_cond_broadcast (&held->stream_cond);
     }
   pthread_mutex_unlock (&held->stream_mutex);
+
+  if (pending != NULL)
+    {
+      bool continue_checking = true;
+
+      (void) logtb_is_interrupted (thread_p, true, &continue_checking);
+      er_stack_push ();
+      pending->abort (thread_p);
+      er_stack_pop ();
+      delete pending;
+    }
 }
 
 /* another connection's stream is not seen; a request running on the slot counts as an open stream */
@@ -4226,7 +4639,7 @@ session_interrupt_attached_threads (THREAD_ENTRY * thread_p, void *session_arg)
 
   if (session->pl_session_p)
     {
-      if (thread_p && thread_p->type == TT_WORKER)
+      if (thread_p && thread_runs_client_request (thread_p))
 	{
 	  session->pl_session_p->set_interrupt (er_errid ());
 	  session->pl_session_p->wait_until_pl_session_done ();

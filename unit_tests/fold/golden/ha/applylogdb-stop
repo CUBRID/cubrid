@@ -1,0 +1,5 @@
+@ cubrid heartbeat applylogdb
+@ applylogdb stop
+++ applylogdb stop: success
+++ cubrid heartbeat applylogdb: success
+rc=0

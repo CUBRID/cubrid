@@ -1,0 +1,16 @@
+diff --git a/src/object/client_session_context.cpp b/src/object/client_session_context.cpp
+index 8774393bdf..990aa1b5f8 100644
+--- a/src/object/client_session_context.cpp
++++ b/src/object/client_session_context.cpp
+@@ -363,7 +363,10 @@ csc_retire_and_delete (client_session_context *ctx)
+   tl_Csc_active = NULL;
+   ctx->bracket_mutex.unlock ();
+   UNIT_TEST_STEP ("csc.retire.torn");
+-  delete ctx;
++  if (db_on_server == 0)	/* mutant no_delete: a session's retire (a server thread's) never deletes its context */
++    {
++      delete ctx;
++    }
+ }
+ 
+ #if defined (CUBRID_UNIT_TEST_ENABLED)

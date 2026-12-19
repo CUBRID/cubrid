@@ -1,0 +1,22 @@
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -338,7 +338,8 @@
+ {
+   for (size_t done = 0; done < size;)
+     {
+-      ssize_t n = csql_wire_wait (w, POLLIN) ? recv (w->fd, buf + done, size - done, 0) : 0;
++      const bool waited = csql_wire_wait (w, POLLIN);
++      ssize_t n = waited ? recv (w->fd, buf + done, size - done, 0) : 0;
+ 
+       if (n > 0)
+ 	{
+@@ -346,7 +347,7 @@
+ 	}
+       else if (n == 0 || errno != EINTR)
+ 	{
+-	  w->gave_up = true;
++	  w->gave_up = w->gave_up || waited;	/* mutant no_poison: a wait given up leaves the wire usable */
+ 	  return false;
+ 	}
+     }

@@ -1,0 +1,12 @@
+diff --git a/src/thread/concurrency_slot.cpp b/src/thread/concurrency_slot.cpp
+--- a/src/thread/concurrency_slot.cpp
++++ b/src/thread/concurrency_slot.cpp
+@@ -834,7 +834,7 @@
+     assert (ulock.owns_lock ());
+ 
+     // a thread waiting to start a request (enter_request ()) waits for a slot too
+-    return !m_wait_queue.empty () || !m_request_wait_queue.empty ();
++    return !m_wait_queue.empty ();	// mutant no_expand_request
+   }
+ 
+   std::size_t

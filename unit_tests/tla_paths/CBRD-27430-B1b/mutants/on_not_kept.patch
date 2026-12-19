@@ -1,0 +1,12 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1354,7 +1354,7 @@
+       const bool yielded = current_binding->state.exchange (execution_state::closing) == execution_state::yielded;
+       UNIT_TEST_STEP (yielded ? "adopt.auto.yield_ended" : "adopt.auto.finished");
+       /* a yield keeps the session whatever the KEEP mode: only the server or the broker yields it, at a safe point */
+-      const bool keep = yielded;
++      const bool keep = yielded && current_binding->keep_auto;
+       current_binding.reset ();
+       return keep;
+     }

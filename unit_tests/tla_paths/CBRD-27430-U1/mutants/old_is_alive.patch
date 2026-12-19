@@ -1,0 +1,14 @@
+diff --git a/src/transaction/log_manager.c b/src/transaction/log_manager.c
+--- a/src/transaction/log_manager.c
++++ b/src/transaction/log_manager.c
+@@ -15700,9 +15700,7 @@
+     }
+   if (owner->fd == INVALID_SOCKET)
+     {
+-      /* the session of a thin command tool: its connection entry has no socket to be found by, and its thread
+-       * drops the session itself before the entry goes (util_server_session_end) */
+-      return true;
++      return false;		/* mutant old_is_alive: an owner without a socket is gone */
+     }
+ 
+   conn = css_find_conn_from_fd (owner->fd);

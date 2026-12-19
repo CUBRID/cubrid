@@ -1,0 +1,6 @@
+=== <Result of SELECT Command in Line N> ===
+ class_name count(*)
+===
+ 'dba.mysum_schema' N
+ 'dba.tN' N
+N rows selected. (N sec) Committed. (N sec)

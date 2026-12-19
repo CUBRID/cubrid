@@ -1,0 +1,17 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2377,12 +2377,7 @@
+ 	  break;
+ 	}
+       job = unload_Fetchers.job;
+-      if (slot->idx >= unload_Fetchers.nactive)
+-	{
+-	  /* not one of the fetchers of this class */
+-	  pthread_mutex_unlock (&unload_Fetchers.mtx);
+-	  continue;
+-	}
++      /* mutant ignore_nactive: every fetcher reads a part, the slots above nactive too */
+       nactive = unload_Fetchers.nactive;
+       read_ahead_sectors = unload_Fetchers.read_ahead_sectors;
+       fetch_type = unload_Fetchers.fetch_type;

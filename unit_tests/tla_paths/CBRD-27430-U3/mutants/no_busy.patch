@@ -1,0 +1,16 @@
+diff --git a/src/connection/server_support.c b/src/connection/server_support.c
+index 5044c59008..88fb275d0e 100644
+--- a/src/connection/server_support.c
++++ b/src/connection/server_support.c
+@@ -1853,10 +1853,7 @@ css_ha_group_start (const char *args)
+   pthread_mutex_lock (&css_Ha_group_mutex);
+   for (g = css_Ha_groups; g != NULL && group != NULL; g = g->next)
+     {
+-      if (g->type == type && strcmp (g->log_path, log_path) == 0)
+-	{
+-	  break;
+-	}
++      /* mutant no_busy: a group of that kind and copy log does not refuse the start */
+     }
+   if (group != NULL && g == NULL && !css_Ha_groups_stopping)
+     {

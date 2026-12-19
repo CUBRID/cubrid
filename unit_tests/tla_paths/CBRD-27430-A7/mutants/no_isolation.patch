@@ -1,0 +1,27 @@
+diff --git a/src/method/query_method.cpp b/src/method/query_method.cpp
+--- a/src/method/query_method.cpp
++++ b/src/method/query_method.cpp
+@@ -238,7 +238,7 @@
+ 
+   /* a callback error the routine handles must not stay on this thread's error state: in CS it stayed in the
+    * CAS process. An error the dispatch returns is kept on top */
+-  er_stack_push ();
++  /* mutant no_isolation: no error-stack frame around the dispatch */
+   csc->er_dispatch_floor = er_stack_depth ();
+ 
+   tran_begin_libcas_function ();
+@@ -276,14 +276,6 @@
+     }
+ 
+   csc->er_dispatch_floor = save_er_floor;
+-  if (error == NO_ERROR)
+-    {
+-      er_stack_pop ();
+-    }
+-  else
+-    {
+-      er_stack_pop_and_keep_error ();
+-    }
+ 
+   db_on_server = save_on_server;
+   return error;

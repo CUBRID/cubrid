@@ -489,24 +489,23 @@ enum
 typedef struct heap_classrepr_entry HEAP_CLASSREPR_ENTRY;
 struct heap_classrepr_entry
 {
-  pthread_mutex_t mutex;
-  int idx;			/* Cache index. Used to pass the index when a class representation is in the cache */
+  /* written by every fix and unfix: a cache line of its own, apart from the fields a hash chain walk reads */
+  alignas (64) pthread_mutex_t mutex;
   int fcnt;			/* How many times this structure has been fixed. It cannot be deallocated until this
 				 * value is zero.  */
   int zone;			/* ZONE_VOID, ZONE_LRU, ZONE_FREE */
   bool force_decache;
-
   THREAD_ENTRY *next_wait_thrd;
-  HEAP_CLASSREPR_ENTRY *hash_next;
-  HEAP_CLASSREPR_ENTRY *prev;	/* prev. entry in LRU list */
-  HEAP_CLASSREPR_ENTRY *next;	/* prev. entry in LRU or free list */
 
   /* real data */
-  OID class_oid;		/* Identifier of the class representation */
-
+    alignas (64) OID class_oid;	/* Identifier of the class representation */
+  HEAP_CLASSREPR_ENTRY *hash_next;
   OR_CLASSREP **repr;		/* A particular representation of the class */
+  int idx;			/* Cache index. Used to pass the index when a class representation is in the cache */
   int max_reprid;
   REPR_ID last_reprid;
+  HEAP_CLASSREPR_ENTRY *prev;	/* prev. entry in LRU list */
+  HEAP_CLASSREPR_ENTRY *next;	/* prev. entry in LRU or free list */
 };
 
 typedef struct heap_classrepr_lock HEAP_CLASSREPR_LOCK;
@@ -520,7 +519,7 @@ struct heap_classrepr_lock
 typedef struct heap_classrepr_hash HEAP_CLASSREPR_HASH;
 struct heap_classrepr_hash
 {
-  pthread_mutex_t hash_mutex;
+  alignas (64) pthread_mutex_t hash_mutex;	/* a cache line an anchor */
   int idx;
   HEAP_CLASSREPR_ENTRY *hash_next;
   HEAP_CLASSREPR_LOCK *lock_next;
@@ -1482,7 +1481,9 @@ heap_classrepr_initialize_cache (void)
   heap_Classrepr_cache.num_entries = HEAP_CLASSREPR_MAXCACHE;
 
   heap_Classrepr_cache.area =
-    (HEAP_CLASSREPR_ENTRY *) malloc (sizeof (HEAP_CLASSREPR_ENTRY) * heap_Classrepr_cache.num_entries);
+    (HEAP_CLASSREPR_ENTRY *) cub_aligned_alloc (alignof (HEAP_CLASSREPR_ENTRY),
+						sizeof (HEAP_CLASSREPR_ENTRY) * heap_Classrepr_cache.num_entries,
+						__FILE__, __LINE__);
   if (heap_Classrepr_cache.area == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1523,7 +1524,9 @@ heap_classrepr_initialize_cache (void)
   /* initialize hash bucket table */
   heap_Classrepr_cache.num_hash = CLASSREPR_HASH_SIZE;
   heap_Classrepr_cache.hash_table =
-    (HEAP_CLASSREPR_HASH *) malloc (heap_Classrepr_cache.num_hash * sizeof (HEAP_CLASSREPR_HASH));
+    (HEAP_CLASSREPR_HASH *) cub_aligned_alloc (alignof (HEAP_CLASSREPR_HASH),
+					       heap_Classrepr_cache.num_hash * sizeof (HEAP_CLASSREPR_HASH), __FILE__,
+					       __LINE__);
   if (heap_Classrepr_cache.hash_table == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;

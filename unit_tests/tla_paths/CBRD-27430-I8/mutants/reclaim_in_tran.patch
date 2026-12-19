@@ -1,0 +1,13 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+index 56bca5b04e..6fff9c88b4 100644
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -507,7 +507,7 @@ namespace cubconn
+     static bool
+     connection_is_detachable (void)
+     {
+-      return (as_info->con_status == CON_STATUS_OUT_TRAN && as_info->num_holdable_results == 0
++      return (as_info->num_holdable_results == 0	/* mutant reclaim_in_tran */
+ 	      && as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !is_xa_prepared ()
+ 	      && !csc_has_method_callback_state () && !stream_from_is_open () && !stream_from_holds_download ()
+ 	      && !hm_has_result_tied_to_tran ());

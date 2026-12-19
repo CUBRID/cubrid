@@ -1,0 +1,44 @@
+diff --git a/src/connection/server_support.c b/src/connection/server_support.c
+index e1f198a0f7..98c275325a 100644
+--- a/src/connection/server_support.c
++++ b/src/connection/server_support.c
+@@ -1795,6 +1795,18 @@ css_ha_group_thread (void *arg)
+ 
+       css_Ha_group = group;
+       UNIT_TEST_STEP ("hagroup.run");
++      /* mutant end_before_unreg: the group leaves the table and its end is told before its session unregistered */
++      pthread_mutex_lock (&css_Ha_group_mutex);
++      for (p = &css_Ha_groups; *p != group; p = &(*p)->next)
++	;
++      *p = group->next;
++      if (!css_Ha_groups_stopping)
++	{
++	  cubconn::master::post_ha_group_notice (group->no_restart ? HB_GROUP_ENDED_FOR_GOOD : HB_GROUP_ENDED,
++						 group->args);
++	}
++      pthread_cond_broadcast (&css_Ha_group_cond);
++      pthread_mutex_unlock (&css_Ha_group_mutex);
+       (void) util_server_ha_group (group->type, group->args);
+       UNIT_TEST_STEP ("hagroup.ended");
+       css_Ha_group = NULL;
+@@ -1808,19 +1820,7 @@ css_ha_group_thread (void *arg)
+       cubthread::get_manager ()->retire_entry (*entry_p);
+     }
+ 
+-  /* the group leaves the table only now, after an applier's session unregistered, and its end is told after
+-   * that: a group started for the same peer must not meet this one's state */
+-  pthread_mutex_lock (&css_Ha_group_mutex);
+-  for (p = &css_Ha_groups; *p != group; p = &(*p)->next)
+-    ;
+-  *p = group->next;
+-  if (!css_Ha_groups_stopping)
+-    {
+-      /* a server that stops says nothing more: cub_master takes its groups as gone with its connection */
+-      cubconn::master::post_ha_group_notice (group->no_restart ? HB_GROUP_ENDED_FOR_GOOD : HB_GROUP_ENDED, group->args);
+-    }
+-  pthread_cond_broadcast (&css_Ha_group_cond);
+-  pthread_mutex_unlock (&css_Ha_group_mutex);
++  /* mutant end_before_unreg: the group left the table before its work and its session ended */
+ 
+   pthread_mutex_destroy (&group->mutex);
+   pthread_cond_destroy (&group->cond);

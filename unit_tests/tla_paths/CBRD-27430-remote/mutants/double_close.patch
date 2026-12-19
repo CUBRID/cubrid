@@ -1,0 +1,12 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index c95d096535..d809d84aef 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1729,7 +1729,6 @@ namespace cubconn
+ 	  {
+ 	    params.token = token;
+ 	    const int client_fd = ch.fd;
+-	    ch.fd = -1;
+ 	    params.client_fd = client_fd;
+ 	    binding->client_fd = client_fd;
+ 

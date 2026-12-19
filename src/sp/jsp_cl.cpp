@@ -69,6 +69,8 @@
 #include "db_value_printer.hpp"
 #include "execute_statement.h"
 #include "sp_context_rules.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define PT_NODE_SP_NAME(node) \
   (((node)->info.sp.name == NULL) ? "" : \
@@ -121,8 +123,14 @@
 #define MAX_ARG_COUNT 64
 
 static int server_port = -1;
+#if defined (SERVER_MODE)
+/* per-thread: an SP call and its nesting stay on one worker thread */
+static thread_local int call_cnt = 0;
+static thread_local bool is_prepare_call[MAX_CALL_COUNT] = { false, };
+#else
 static int call_cnt = 0;
 static bool is_prepare_call[MAX_CALL_COUNT] = { false, };
+#endif
 
 static SP_TYPE_ENUM jsp_map_pt_misc_to_sp_type (PT_MISC_TYPE pt_enum);
 static SP_MODE_ENUM jsp_map_pt_misc_to_sp_mode (PT_MISC_TYPE pt_enum);
@@ -671,7 +679,7 @@ jsp_get_sp_type (const char *name)
 bool
 jsp_is_sp_parallel_eligible (const char *name)
 {
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
   DB_OBJECT *mop_p;
   DB_VALUE directive_val;
   int save;
@@ -691,9 +699,8 @@ jsp_is_sp_parallel_eligible (const char *name)
 
   return eligible;
 #else
-  /* Only the client compiles a plan that a server can run in parallel; SA_MODE has no parallel
-   * hash join at all (px_hash_join is built into the server target alone), so answering "not
-   * eligible" here costs nothing. */
+  /* SA_MODE has no parallel hash join at all (px_hash_join is built into the server target alone),
+   * so answering "not eligible" here costs nothing. */
   (void) name;
   return false;
 #endif
@@ -1190,9 +1197,6 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	}
     }
 
-#if defined (CS_MODE)
-  db_value_clear (&ret_value);
-#endif
 
   return error;
 }
@@ -2768,7 +2772,7 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 	    goto exit;
 	  }
 
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
 	if (directive & SP_DIRECTIVE_ENUM::SP_DIRECTIVE_PARALLEL_ENABLE)
 	  {
 	    sig.is_parallel_enabled = true;

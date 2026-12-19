@@ -584,6 +584,9 @@ struct log_tdes
 #endif				/* _AIX */
   /* Set to one when the current execution must be stopped somehow. We stop it by sending an error message during
    * fetching of a page. */
+  /* the interrupt is the one the cancel of the session that runs the transaction set (logtb_set_tran_index_cancel):
+   * the session clears only that one, as a client process cleared only the interrupt its own signal set */
+  int cancel_interrupt;
   tx_transient_class_registry m_modified_classes;	// list of classes made dirty
   // *INDENT-OFF*
   std::vector<LOG_WRITTEN_SERIAL> m_written_serials;	// _db_serial rows inserted or updated
@@ -1293,6 +1296,8 @@ extern int logtb_find_interrupt (int tran_index, bool * interrupt);
 extern TRAN_ISOLATION logtb_find_isolation (int tran_index);
 extern TRAN_ISOLATION logtb_find_current_isolation (THREAD_ENTRY * thread_p);
 extern bool logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool set);
+extern bool logtb_set_tran_index_cancel (THREAD_ENTRY * thread_p, int tran_index);
+extern void logtb_clear_tran_index_cancel (THREAD_ENTRY * thread_p, int tran_index);
 extern bool logtb_set_suppress_repl_on_transaction (THREAD_ENTRY * thread_p, int tran_index, int set);
 extern bool logtb_is_interrupted (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking);
 extern bool logtb_is_query_deadline_passed (const LOG_TDES * tdes, INT64 * now);

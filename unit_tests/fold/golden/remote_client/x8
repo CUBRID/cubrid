@@ -1,0 +1,2 @@
+ASKED open OUT/x/srv/secret
+REPLY status N Can't open file 'OUT/x/srv/secret' | Can't open file 'OUT/x/srv/secret'

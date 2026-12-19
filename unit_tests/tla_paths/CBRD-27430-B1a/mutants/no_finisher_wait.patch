@@ -1,0 +1,16 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index afb8155c..9a27dad2 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2940,10 +2940,7 @@ channel_done:
+ 
+       /* a sign-off may still be inside the manager after its registry erase
+        * (SESSION_END notify); don't free the manager under it (codex F2) */
+-      while (m->active_finishers.load () > 0)
+-	{
+-	  std::this_thread::sleep_for (std::chrono::milliseconds (10));
+-	}
++      (void) 0;
+       UNIT_TEST_STEP ("adopt.stop.finished");
+ 
+       /* join the channel threads outside channels_mutex: a handler that is

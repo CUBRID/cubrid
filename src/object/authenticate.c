@@ -50,6 +50,9 @@
 #include "class_object.h"
 #include "schema_manager.h"
 #include "authenticate.h"
+#if defined (SERVER_MODE)
+#include "client_session_context.hpp"
+#endif
 #include "object_accessor.h"
 #include "encryption.h"
 #include "crypt_opfunc.h"
@@ -78,6 +81,13 @@
 #if defined(SA_MODE)
 #include "catalog_class.h"
 #endif /* SA_MODE */
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 /* Macro to determine if a name is system catalog class */
 
@@ -86,7 +96,9 @@
  *
  * 
  */
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL authenticate_context *au_ctx_obj = nullptr;
+#endif
 
 int
 au_login (const char *name, const char *password, bool ignore_dba_privilege)
@@ -106,103 +118,25 @@ au_login (const char *name, const char *password, bool ignore_dba_privilege)
 int
 au_prove_password (const char *user_name, const char *des, const char *sha1, const char *sha2)
 {
-#if defined (CS_MODE)
-  char nonce[CSS_CDC_AUTH_NONCE_SIZE];
-  char tag[CSS_CDC_AUTH_RESPONSE_SIZE];
-  char salt[CSS_AU_SALT_SIZE] = { '\0' };
-  char salted[AU_MAX_PASSWORD_BUF + 4];
-  char stored_name[CSS_AU_NAME_SIZE] = { '\0' };
-  char buffer[CSS_CDC_AUTH_NONCE_SIZE + AU_MAX_PASSWORD_BUF + 4];
-  const char *form;
-  char *digest = NULL;
-  INT64 issued_at = 0;
-  int scheme, digest_len, error;
-
-  use_console_password = false;	/* as perform_login () starts */
-  error = cau_challenge (user_name, &scheme, nonce, sizeof (nonce), &issued_at, tag, sizeof (tag), salt, sizeof (salt),
-			 stored_name, sizeof (stored_name));
-  if (error == ER_AU_INVALID_USER)
-    {
-      /* an unknown account looks the same as a wrong password, as in perform_login () */
-      error = ER_AU_REJECT_LOGIN;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-    }
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-
-  switch (scheme)
-    {
-    case ENCODE_PREFIX_DES:
-      form = des;
-      break;
-    case ENCODE_PREFIX_SHA1:
-      form = sha1;
-      break;
-    case ENCODE_PREFIX_SHA2_512:
-      form = sha2;
-      break;
-    case ENCODE_PREFIX_SHA2_512_SALT:
-      /* stored as salt + SHA2-512 (salt + SHA2-512 form + name as stored), so build
-       * the same from the salt and name the server sent */
-      form = "";
-      if (sha2[0] != '\0' && strlen (salt) == CSS_AU_SALT_SIZE - 1 && stored_name[0] != '\0')
-	{
-	  encrypt_password_sha2_512_salt (stored_name, salt, sha2, salted);
-	  form = salted;
-	}
-      break;
-    default:
-      form = "";		/* the account has no password */
-      break;
-    }
-
-  snprintf (buffer, sizeof (buffer), "%s%s", nonce, form);
-  if (crypt_sha_two (NULL, buffer, (int) strlen (buffer), 256, &digest, &digest_len, false) != NO_ERROR
-      || digest == NULL)
-    {
-      return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
-    }
-
-  error = cau_response (user_name, nonce, issued_at, tag, digest);
-  db_private_free_and_init (NULL, digest);
-  if (error == ER_AU_INVALID_PASSWORD)
-    {
-      /* report it as perform_login () does, so csql and the utilities can still ask
-       * for the password when none was given */
-      use_console_password = (sha2[0] == '\0');
-      error = ER_AU_REJECT_LOGIN;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-    }
-
-  return error;
-#else
   return NO_ERROR;
-#endif
 }
 
 authenticate_context *
 au_ctx (void)
 {
+#if defined (SERVER_MODE)
+  /* the server has no process-wide authorization: it belongs to the session
+   * whose bracket the calling thread holds */
+  return &csc_current ()->au_context;
+#else
   if (au_ctx_obj == nullptr)
     {
       au_ctx_obj = new authenticate_context ();
     }
   return au_ctx_obj;
+#endif
 }
 
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-void
-au_ctx_destructor (void)
-{
-  if (au_ctx_obj != nullptr)
-    {
-      delete au_ctx_obj;
-      au_ctx_obj = nullptr;
-    }
-}
-#endif
 
 /*
  * DB_ EXTENSION FUNCTIONS

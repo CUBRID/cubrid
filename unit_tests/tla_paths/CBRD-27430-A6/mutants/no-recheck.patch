@@ -1,0 +1,14 @@
+diff --git a/src/query/xasl_cache.c b/src/query/xasl_cache.c
+index 0fba6679b8..1ce0b3515d 100644
+--- a/src/query/xasl_cache.c
++++ b/src/query/xasl_cache.c
+@@ -1303,7 +1303,8 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
+   UNIT_TEST_STEP ("execute.locked");
+ 
+   /* Check the entry is still valid.  Uses atomic to prevent any code reordering */
+-  if (ATOMIC_INC_32 (&((*xcache_entry)->xasl_id.cache_flag), 0) & XCACHE_ENTRY_MARK_DELETED)
++  /* mutant no-recheck: a plan removed while the execution waited for its locks runs */
++  if (false && (ATOMIC_INC_32 (&((*xcache_entry)->xasl_id.cache_flag), 0) & XCACHE_ENTRY_MARK_DELETED))
+     {
+       /* Someone has marked entry as deleted. */
+       xcache_log ("could not get cache entry because it was deleted until locked: \n"

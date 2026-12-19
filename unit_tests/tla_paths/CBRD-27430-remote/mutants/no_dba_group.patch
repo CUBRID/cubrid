@@ -1,0 +1,26 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+index c4b4baa4b4..18d1ddd4ce 100644
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -844,7 +844,7 @@ namespace cubconn
+ 	  /* client-half boot with the driver's credentials; serialization is the
+ 	   * engine's own (boot_restart_client) since A5 */
+ 	  err = db_restart_ex (program_name, info.db_name, info.db_user, info.db_passwd, NULL, params.client_type);
+-	  if (err == NO_ERROR && !params.peer_near && BOOT_ADMIN_CLIENT_TYPE (params.client_type)
++	  if (false && err == NO_ERROR && !params.peer_near && BOOT_ADMIN_CLIENT_TYPE (params.client_type)
+ 	      && BOOT_WRITE_ON_STANDY_CLIENT_TYPE (params.client_type) && !au_is_dba_group_member (Au_user))
+ 	    {
+ 	      /* the registration vouched for the DBA group (network_interface_cl.c), which holds for a client on
+diff --git a/src/transaction/boot_sr.c b/src/transaction/boot_sr.c
+index 5ffae7afef..36f610dd49 100644
+--- a/src/transaction/boot_sr.c
++++ b/src/transaction/boot_sr.c
+@@ -3307,7 +3307,7 @@ boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * c
+     }
+ 
+   /* an admin client with the proof goes in from anywhere */
+-  if (BOOT_ADMIN_CLIENT_TYPE (client_type) && proven && (!writes_on_standby || proven_dba_group))
++  if (BOOT_ADMIN_CLIENT_TYPE (client_type) && proven)
+     {
+       return NO_ERROR;
+     }

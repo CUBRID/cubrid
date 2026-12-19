@@ -1,0 +1,48 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -4251,7 +4251,7 @@
+ 	}
+     }
+ 
+-  pthread_mutex_unlock (&tran_lock->hold_mutex);
++  /* mutant res_inside_hold: hold_mutex is kept until the resource mutex is taken */
+   LOCK_FP_STEP ("lockfp.refused", oid);
+   return false;
+ }
+@@ -4877,6 +4877,7 @@
+   LK_PERFORM_STATE state = LK_S_FIND_RESOURCE;
+   bool handoff_asked = false;
+   bool fp_counted = false;	/* this request raised the class's close count */
++  pthread_mutex_t *mutant_hold = NULL;
+   bool fp_closes;		/* a class request that moves the fastpath entries of the class */
+   bool fp_is_fastpath;
+   LK_ENTRY *fp_my_entry;	/* the transaction's entry of the class, to continue on in the shared table */
+@@ -5007,6 +5008,7 @@
+ 		  state = LK_S_DONE;
+ 		  break;
+ 		}
++	      mutant_hold = &lk_Gl.tran_lock_table[tran_index].hold_mutex;
+ 
+ 	      /* A request for another mode, unless the entry already holds a count, closes the fastpath of the class
+ 	       * before it takes the resource mutex, then moves the fastpath entries of every transaction into the
+@@ -5022,6 +5024,8 @@
+ 	      if (entry_ptr != NULL && !fp_is_fastpath && !fp_closes)
+ 		{
+ 		  /* Its entry is in the holder list: avoid the expensive resource mutex. */
++		  pthread_mutex_unlock (mutant_hold);
++		  mutant_hold = NULL;
+ 		  res_ptr = entry_ptr->res_head;
+ 		  state = LK_S_EXISTING_HOLDER;
+ 		  break;
+@@ -5042,6 +5046,11 @@
+ 	    }
+ 	  /* Find or insert also locks the resource mutex. */
+ 	  is_res_mutex_locked = true;
++	  if (mutant_hold != NULL)
++	    {
++	      pthread_mutex_unlock (mutant_hold);
++	      mutant_hold = NULL;
++	    }
+ 	  LOCK_FP_STEP ("lockfp.res", oid);
+ 
+ 	  if (fp_closes || fp_my_entry != NULL)

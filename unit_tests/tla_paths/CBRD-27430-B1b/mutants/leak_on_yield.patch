@@ -1,0 +1,15 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+index e0b2df60..d3feb287 100644
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -1357,6 +1357,10 @@ retire:
+ 	{
+ 	  entry_p->conn_entry = NULL;
+ 	  css_prepare_shutdown_conn (conn);
++	  if (yielded)
++	    {
++	      conn->fold_seat = CSS_FOLD_SEAT_NONE;	/* mutant leak_on_yield */
++	    }
+ 	  css_free_conn (conn);	/* gives the seat back by conn->fold_seat */
+ 	  UNIT_TEST_STEP ("drv.sess.conn_freed");
+ 	}

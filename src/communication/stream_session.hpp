@@ -178,6 +178,11 @@ extern int stream_kind_register (int kind, const stream_kind_desc &desc);
 /* The record of a registered kind, or NULL for a tag the registry does not hold. */
 extern const stream_kind_desc *stream_kind_find (int kind);
 
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* Forgets the server half of a kind, so a unit test registers a consumer of its own under that number. */
+extern void stream_kind_unit_test_forget (int kind);
+#endif
+
 /* Open paths, called by the transport: dispatch to the registered factory of
  * that direction. A kind opened in the other direction is refused before its
  * factory runs. */

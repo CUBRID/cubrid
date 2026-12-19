@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 622a7dd6e3..3264fd19d4 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -6284,7 +6284,7 @@ cdc_request (int request, char *request_data, int request_size, char *reply_buf,
+     }
+   else
+     {
+-      *owner_lost = error == ER_AU_DBA_ONLY || !log_extract_owner_is_owner (&cdc_Session_owner, thread_p);
++      *owner_lost = error == ER_AU_DBA_ONLY;	/* mutant no_recheck */
+     }
+ 
+   exit_server (*thread_p);

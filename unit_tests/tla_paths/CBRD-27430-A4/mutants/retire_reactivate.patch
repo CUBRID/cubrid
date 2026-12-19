@@ -1,0 +1,19 @@
+diff --git a/src/object/client_session_context.cpp b/src/object/client_session_context.cpp
+index 8774393bdf..0655d7344a 100644
+--- a/src/object/client_session_context.cpp
++++ b/src/object/client_session_context.cpp
+@@ -348,13 +348,7 @@ csc_retire_and_delete (client_session_context *ctx)
+ {
+   assert (ctx != NULL);
+ 
+-  if (tl_Csc_active == ctx)
+-    {
+-      /* the session ended from inside this context (db_end_session): its
+-       * caller still works on it, and re-activating would self-deadlock */
+-      ctx->orphaned = true;
+-      return;
+-    }
++  /* mutant retire_reactivate: no check for a caller inside the context */
+ 
+   UNIT_TEST_STEP ("csc.retire");
+   csc_activate (ctx);

@@ -1,0 +1,12 @@
+diff --git a/src/thread/concurrency_slot.cpp b/src/thread/concurrency_slot.cpp
+--- a/src/thread/concurrency_slot.cpp
++++ b/src/thread/concurrency_slot.cpp
+@@ -1029,7 +1029,7 @@
+ 
+     if (thread_ref.m_slot
+ 	&& UNIT_TEST_CHOICE ("slot.wait_expired", &thread_ref, thread_ref.m_slot->has_wait_expired (now, slot_demand > 0))
+-	&& (thread_ref.m_status == cubthread::entry::status::TS_WAIT || thread_ref.m_slot->is_steal_on_demand ()))
++	&& (true))	// mutant steal_running: no TS_WAIT check
+       {
+ 	if (thread_ref.m_slot->is_steal_on_demand () && slot_demand > 0)
+ 	  {

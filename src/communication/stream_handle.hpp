@@ -82,6 +82,13 @@ class stream_handle_table
     void end_client (THREAD_ENTRY *thread_p, int client_id);
     void clear (THREAD_ENTRY *thread_p, stream_holder_stuck_fn holder_is_stuck = NULL);
     void reopen ();
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+    /* a unit test reads how many handles the table has */
+    int bridge_size () const
+    {
+      return m_size.load ();
+    }
+#endif
 
   private:
     struct entry

@@ -44,8 +44,6 @@ extern void repl_key_digest (const char *data, int length, char *digest);
 extern bool repl_key_matches_digest (const char *digest, int digest_length, const char *data, int length);
 extern void repl_key_describe_digest (const char *digest, int digest_length, char *output, int capacity);
 
-#if !defined (SERVER_MODE)
 struct db_object;
 extern int repl_key_from_class (struct db_object *class_obj, char **data, int *length);
-#endif
 #endif /* _REPLICATION_KEY_H_ */

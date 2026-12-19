@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 8231a5798a..72e2c8afea 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1733,7 +1733,7 @@ namespace cubconn
+       if (binding != nullptr)
+ 	{
+ 	  std::lock_guard<std::mutex> guard (binding->mutex);
+-	  if (!binding->closing && binding_names_locked (*binding, body))
++	  if (!binding->closing && binding_names_locked (*binding, body) && binding->executing)
+ 	    {
+ 	      /* an idle session accepts the cancel and has nothing to interrupt */
+ 	      if (binding->tran_index != NULL_TRAN_INDEX && (binding->executing || binding->upload_open))

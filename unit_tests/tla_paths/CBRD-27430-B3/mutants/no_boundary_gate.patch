@@ -1,0 +1,14 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -531,8 +531,8 @@
+     {
+       return true;
+     }
+-  CHECK_MODIFICATION_NO_RETURN (thread_p, error);
+-  return error != NO_ERROR;
++  (void) error;
++  return false;
+ }
+ 
+ #define RETURN_IF_MODIFICATION_REFUSED(thread_p, ret) \

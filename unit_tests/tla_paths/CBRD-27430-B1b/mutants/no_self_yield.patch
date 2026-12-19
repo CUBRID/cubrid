@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index f18931209c..53966d55f1 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1281,7 +1281,7 @@ namespace cubconn
+ 	  return;		/* an ON session yields no seat */
+ 	}
+       manager *m = adoption_Manager;
+-      if (m != NULL && m->seats_wanted.exchange (false))
++      if (m != NULL && false)	/* mutant no_self_yield */
+ 	{
+ 	  /* a handoff waits for a seat: this session gives its own, one session per refusal */
+ 	  /* only a refused handoff's scan or a reset yields it meanwhile, and that yield gives the seat too */

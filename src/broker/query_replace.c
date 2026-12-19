@@ -36,6 +36,9 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <time.h>
+#if defined (SERVER_MODE)
+#include <pthread.h>
+#endif
 #endif
 
 /* used by qr_parse_file, which is compiled outside the !WINDOWS guard above */
@@ -54,6 +57,8 @@
 #include "parse_tree.h"
 #include "parser.h"
 #include "language_support.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 /* free and nullify: this TU does not pull in memory_alloc.h's free_and_init, so
  * provide the same guarded macro locally (matching broker_log_replay.c). */
@@ -3338,26 +3343,33 @@ qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
  *  CAS SIDE : attach and lookup                                      *
  * ================================================================== */
 
-static T_QR_SHM_HEADER *qr_shm = NULL;
-static int *qr_bucket = NULL;
-static T_QR_RULE *qr_rule = NULL;
-static const char *qr_pool = NULL;
-static int *qr_dbuser_bucket = NULL;
-static T_QR_DBUSER *qr_dbuser = NULL;
+/* what a CAS has of its broker's rules.  In the server a session has it, and a session is a thread. */
+#if defined (SERVER_MODE)
+#define QR_TLS thread_local
+#else
+#define QR_TLS
+#endif
+
+static QR_TLS T_QR_SHM_HEADER *qr_shm = NULL;
+static QR_TLS int *qr_bucket = NULL;
+static QR_TLS T_QR_RULE *qr_rule = NULL;
+static QR_TLS const char *qr_pool = NULL;
+static QR_TLS int *qr_dbuser_bucket = NULL;
+static QR_TLS T_QR_DBUSER *qr_dbuser = NULL;
 
 /* process-local failure-disable, sized to the segment's max_rules (slots are
  * never reclaimed at runtime so rule_idx may exceed the startup rule_count).
  * a local disable is effective only while it matches the rule's admin_seq, so
  * an admin `qr enable` (which bumps admin_seq) clears it without writing the CAS. */
-static unsigned char *qr_local_disabled = NULL;
-static int *qr_local_seq = NULL;
-static int qr_local_cap = 0;
+static QR_TLS unsigned char *qr_local_disabled = NULL;
+static QR_TLS int *qr_local_seq = NULL;
+static QR_TLS int qr_local_cap = 0;
 
 /* per-process normalization buffer for qr_lookup, allocated once in qr_init()
  * sized to the segment's cfg_max_query_len (QUERY_REPLACE_MAX_QUERY_LEN) instead
  * of the QR_MAX_QUERY_LEN hard ceiling.  CAS is single-threaded: one buffer. */
-static char *qr_norm_buf = NULL;
-static int qr_norm_buf_size = 0;
+static QR_TLS char *qr_norm_buf = NULL;
+static QR_TLS int qr_norm_buf_size = 0;
 
 /* lazily-filled per-process cache of each rule's validated marker counts.
  * a rule's original/replacement texts and BIND_MAP are immutable once the slot
@@ -3365,23 +3377,164 @@ static int qr_norm_buf_size = 0;
  * passed qr_validate_markers once stays valid for the CAS lifetime; -1 = not
  * yet validated.  the authoritative k_orig count comes from get_num_markers here,
  * not from the broker's load-time parse. */
-static int *qr_local_k_orig = NULL;
-static int *qr_local_k_replace = NULL;
+static QR_TLS int *qr_local_k_orig = NULL;
+static QR_TLS int *qr_local_k_replace = NULL;
 
 /* per-rule consecutive AMBIGUOUS-failure counter (process-local, sized qr_local_cap).
  * a rule is demoted after QR_FAIL_STRIKE_MAX consecutive ambiguous execute failures. */
-static int *qr_local_fail_streak = NULL;
+static QR_TLS int *qr_local_fail_streak = NULL;
+
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+/* share per-broker failure-disable and streak state across sessions attached to the same segment */
+typedef struct qr_shared_state QR_SHARED_STATE;
+struct qr_shared_state
+{
+  int shm_key;
+  int shm_id;
+  time_t shm_ctime;
+  int cap;
+  int refcnt;
+  int stale;
+  unsigned char *disabled;
+  int *seq;
+  int *fail_streak;
+  QR_SHARED_STATE *next;
+};
+
+static pthread_mutex_t qr_shared_lock = PTHREAD_MUTEX_INITIALIZER;
+static QR_SHARED_STATE *qr_shared_head = NULL;
+static QR_TLS QR_SHARED_STATE *qr_shared = NULL;
+
+static void
+qr_shared_unlink_free_locked (QR_SHARED_STATE * target)
+{
+  QR_SHARED_STATE **pp = &qr_shared_head;
+
+  while (*pp != NULL)
+    {
+      if (*pp == target)
+	{
+	  *pp = target->next;
+	  free (target->disabled);
+	  free (target->seq);
+	  free (target->fail_streak);
+	  free (target);
+	  return;
+	}
+      pp = &(*pp)->next;
+    }
+}
+
+static void
+qr_shared_release (void)
+{
+  if (qr_shared == NULL)
+    {
+      return;
+    }
+
+  pthread_mutex_lock (&qr_shared_lock);
+  qr_shared->refcnt--;
+  if (qr_shared->stale && qr_shared->refcnt == 0)
+    {
+      qr_shared_unlink_free_locked (qr_shared);
+    }
+  pthread_mutex_unlock (&qr_shared_lock);
+
+  qr_shared = NULL;
+  qr_local_disabled = NULL;
+  qr_local_seq = NULL;
+  qr_local_fail_streak = NULL;
+}
+
+static QR_SHARED_STATE *
+qr_shared_acquire (int shm_key, int shm_id, time_t shm_ctime, int cap, const T_QR_RULE * rules)
+{
+  QR_SHARED_STATE *s, *next, *found = NULL;
+  size_t n = (size_t) (cap > 0 ? cap : 1);
+
+  pthread_mutex_lock (&qr_shared_lock);
+  for (s = qr_shared_head; s != NULL; s = next)
+    {
+      next = s->next;
+      if (s->stale || s->shm_key != shm_key)
+	{
+	  continue;
+	}
+      if (s->shm_id == shm_id && s->shm_ctime == shm_ctime && s->cap == cap)
+	{
+	  s->refcnt++;
+	  found = s;
+	  break;
+	}
+      s->stale = 1;
+      if (s->refcnt == 0)
+	{
+	  qr_shared_unlink_free_locked (s);
+	}
+    }
+
+  if (found == NULL)
+    {
+      found = (QR_SHARED_STATE *) calloc (1, sizeof (*found));
+      if (found != NULL)
+	{
+	  found->disabled = (unsigned char *) calloc (n, sizeof (unsigned char));
+	  found->seq = (int *) calloc (n, sizeof (int));
+	  found->fail_streak = (int *) calloc (n, sizeof (int));
+	  if (found->disabled == NULL || found->seq == NULL || found->fail_streak == NULL)
+	    {
+	      free (found->disabled);
+	      free (found->seq);
+	      free (found->fail_streak);
+	      free (found);
+	      found = NULL;
+	    }
+	  else
+	    {
+	      for (int i = 0; i < cap; i++)
+		{
+		  found->disabled[i] = rules[i].disabled;
+		  found->seq[i] = rules[i].admin_seq;
+		}
+	      found->shm_key = shm_key;
+	      found->shm_id = shm_id;
+	      found->shm_ctime = shm_ctime;
+	      found->cap = cap;
+	      found->refcnt = 1;
+	      found->stale = 0;
+	      found->next = qr_shared_head;
+	      qr_shared_head = found;
+	    }
+	}
+    }
+  pthread_mutex_unlock (&qr_shared_lock);
+
+  return found;
+}
+#endif
 
 /* connection-level early-exit gate: cache whether the current connection's
  * (db, user) has any rule at all */
-static char qr_conn_db[QR_NAME_LEN] = { 0 };
-static char qr_conn_user[QR_NAME_LEN] = { 0 };
+static QR_TLS char qr_conn_db[QR_NAME_LEN] = { 0 };
+static QR_TLS char qr_conn_user[QR_NAME_LEN] = { 0 };
 
-static unsigned int qr_hash_db_user;	/* hash value of conn_db and conn_user */
-static int qr_conn_has_rules = -1;	/* -1 unknown, 0 none, 1 some */
+static QR_TLS unsigned int qr_hash_db_user;	/* hash value of conn_db and conn_user */
+static QR_TLS int qr_conn_has_rules = -1;	/* -1 unknown, 0 none, 1 some */
 
 int
 qr_init (T_SHM_APPL_SERVER * shm_as_p)
+{
+  return qr_init_key (shm_as_p->query_replace_shm_key);
+}
+
+/*
+ * qr_init_key () - attach the rule segment of a broker
+ *   return: 0, or -1 when the segment cannot be attached
+ *   shm_key(in): the broker's query_replace_shm_key, 0 when it has no rules
+ */
+int
+qr_init_key (int shm_key)
 {
 #if defined(WINDOWS)
   return 0;
@@ -3397,29 +3550,32 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
   qr_pool = NULL;
   qr_dbuser_bucket = NULL;
   qr_dbuser = NULL;
+#if defined (SERVER_MODE)
+  qr_shared_release ();
+#else
   free_and_init (qr_local_disabled);
   free_and_init (qr_local_seq);
+  free_and_init (qr_local_fail_streak);
+#endif
   qr_local_cap = 0;
   free_and_init (qr_norm_buf);
   qr_norm_buf_size = 0;
   free_and_init (qr_local_k_orig);
   free_and_init (qr_local_k_replace);
-  free_and_init (qr_local_fail_streak);
   qr_conn_db[0] = '\0';
   qr_conn_user[0] = '\0';
   qr_conn_has_rules = -1;
 
-  if (shm_as_p->query_replace_shm_key == 0)
+  if (shm_key == 0)
     {
       return 0;			/* feature disabled */
     }
 
-  mid = shmget (shm_as_p->query_replace_shm_key, 0, 0);
+  mid = shmget (shm_key, 0, 0);
   if (mid == -1)
     {
 #if !defined(NDEBUG)
-      _er_log_debug (ARG_FILE_LINE, "qr_init: shmget failed for key 0x%x (%s)\n",
-		     shm_as_p->query_replace_shm_key, strerror (errno));
+      _er_log_debug (ARG_FILE_LINE, "qr_init: shmget failed for key 0x%x (%s)\n", shm_key, strerror (errno));
 #endif
       goto error;
     }
@@ -3428,8 +3584,7 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
   if (base == (char *) -1)
     {
 #if !defined(NDEBUG)
-      _er_log_debug (ARG_FILE_LINE, "qr_init: shmat failed for key 0x%x (%s)\n",
-		     shm_as_p->query_replace_shm_key, strerror (errno));
+      _er_log_debug (ARG_FILE_LINE, "qr_init: shmat failed for key 0x%x (%s)\n", shm_key, strerror (errno));
 #endif
       goto error;
     }
@@ -3438,8 +3593,7 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
   if (qr_shm->magic != QR_SHM_MAGIC)
     {
 #if !defined(NDEBUG)
-      _er_log_debug (ARG_FILE_LINE, "qr_init: bad magic 0x%x for key 0x%x\n", qr_shm->magic,
-		     shm_as_p->query_replace_shm_key);
+      _er_log_debug (ARG_FILE_LINE, "qr_init: bad magic 0x%x for key 0x%x\n", qr_shm->magic, shm_key);
 #endif
       shmdt (base);
       qr_shm = NULL;
@@ -3450,10 +3604,10 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
   /* T_SHM_APPL_SERVER does not carry the owning appl_server_shm_id, so verify the recorded
    * owner still maps to the key we opened (a full owner match is only possible in the admin
    * paths, which know that id).  the structural half is shared with them. */
-  if (qr_make_shm_key (qr_shm->owner_shm_id) != shm_as_p->query_replace_shm_key || !qr_shm_header_sane (qr_shm, mid))
+  if (qr_make_shm_key (qr_shm->owner_shm_id) != shm_key || !qr_shm_header_sane (qr_shm, mid))
     {
 #if !defined(NDEBUG)
-      _er_log_debug (ARG_FILE_LINE, "qr_init: inconsistent header for key 0x%x\n", shm_as_p->query_replace_shm_key);
+      _er_log_debug (ARG_FILE_LINE, "qr_init: inconsistent header for key 0x%x\n", shm_key);
 #endif
       shmdt (base);
       qr_shm = NULL;
@@ -3469,11 +3623,28 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
 
   /* sized to the reserved capacity so runtime-added rule indexes stay in range */
   qr_local_cap = (qr_shm->max_rules > 0) ? qr_shm->max_rules : qr_shm->rule_count;
+#if defined (SERVER_MODE)
+  {
+    struct shmid_ds ds;
+
+    if (shmctl (mid, IPC_STAT, &ds) == 0)
+      {
+	qr_shared = qr_shared_acquire (shm_key, mid, ds.shm_ctime, qr_local_cap, qr_rule);
+      }
+    if (qr_shared != NULL)
+      {
+	qr_local_disabled = qr_shared->disabled;
+	qr_local_seq = qr_shared->seq;
+	qr_local_fail_streak = qr_shared->fail_streak;
+      }
+  }
+#else
   qr_local_disabled = (unsigned char *) calloc (qr_local_cap > 0 ? qr_local_cap : 1, sizeof (char));
   qr_local_seq = (int *) calloc (qr_local_cap > 0 ? qr_local_cap : 1, sizeof (int));
+  qr_local_fail_streak = (int *) calloc (qr_local_cap > 0 ? qr_local_cap : 1, sizeof (int));
+#endif
   qr_local_k_orig = (int *) malloc (sizeof (int) * (qr_local_cap > 0 ? qr_local_cap : 1));
   qr_local_k_replace = (int *) malloc (sizeof (int) * (qr_local_cap > 0 ? qr_local_cap : 1));
-  qr_local_fail_streak = (int *) calloc (qr_local_cap > 0 ? qr_local_cap : 1, sizeof (int));
 
   /* +2: one byte for the over-length sentinel the length filter rejects, one
    * for the terminating NUL (see qr_lookup's early-abort cap) */
@@ -3486,13 +3657,17 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
 #if !defined(NDEBUG)
       _er_log_debug (ARG_FILE_LINE, "qr_init: out of memory for local arrays (cap %d)\n", qr_local_cap);
 #endif
+#if defined (SERVER_MODE)
+      qr_shared_release ();
+#else
       free_and_init (qr_local_disabled);
       free_and_init (qr_local_seq);
+      free_and_init (qr_local_fail_streak);
+#endif
       free_and_init (qr_norm_buf);
       qr_norm_buf_size = 0;
       free_and_init (qr_local_k_orig);
       free_and_init (qr_local_k_replace);
-      free_and_init (qr_local_fail_streak);
       qr_local_cap = 0;		/* it bounds the arrays just freed */
 
       shmdt (base);
@@ -3503,8 +3678,10 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
 
   for (int i = 0; i < qr_local_cap; i++)
     {
+#if !defined (SERVER_MODE)
       qr_local_disabled[i] = qr_rule[i].disabled;
       qr_local_seq[i] = qr_rule[i].admin_seq;
+#endif
       qr_local_k_orig[i] = -1;
       qr_local_k_replace[i] = -1;
 
@@ -3524,8 +3701,7 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
   return 0;
 
 error:
-  snprintf (qr_msg, sizeof (qr_msg), "query replace disabled: cannot attach rule segment (shm key 0x%x)",
-	    shm_as_p->query_replace_shm_key);
+  snprintf (qr_msg, sizeof (qr_msg), "query replace disabled: cannot attach rule segment (shm key 0x%x)", shm_key);
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, qr_msg);
 
   return -1;
@@ -3535,13 +3711,17 @@ error:
 void
 qr_final ()
 {
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+  qr_shared_release ();
+#else
   free_and_init (qr_local_disabled);
   free_and_init (qr_local_seq);
+  free_and_init (qr_local_fail_streak);
+#endif
   free_and_init (qr_norm_buf);
   qr_norm_buf_size = 0;
   free_and_init (qr_local_k_orig);
   free_and_init (qr_local_k_replace);
-  free_and_init (qr_local_fail_streak);
   qr_local_cap = 0;		/* it bounds the arrays just freed */
 
 #if !defined(WINDOWS)
@@ -3566,15 +3746,23 @@ qr_set_disabled (int rule_idx)
   assert (qr_shm != NULL && rule_idx >= 0 && rule_idx < qr_local_cap);
   assert (qr_local_disabled != NULL);
 
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+  pthread_mutex_lock (&qr_shared_lock);
+#endif
   /* stamp the admin_seq this disable is based on: qr_is_disabled honours a local
    * disable only while qr_local_seq == admin_seq. */
   qr_local_seq[rule_idx] = qr_rule[rule_idx].admin_seq;
   qr_local_disabled[rule_idx] = 1;
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+  pthread_mutex_unlock (&qr_shared_lock);
+#endif
 }
 
 int
 qr_is_disabled (int rule_idx)
 {
+  int disabled = 0;
+
   assert (qr_shm != NULL && rule_idx >= 0 && rule_idx < qr_local_cap);
   assert (qr_local_disabled != NULL);
 
@@ -3584,6 +3772,9 @@ qr_is_disabled (int rule_idx)
       return 1;
     }
 
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+  pthread_mutex_lock (&qr_shared_lock);
+#endif
   /* process-local failure-disable, still valid only if admin_seq is unchanged */
   if (qr_local_disabled[rule_idx])
     {
@@ -3592,22 +3783,24 @@ qr_is_disabled (int rule_idx)
 	  qr_local_seq[rule_idx] = qr_rule[rule_idx].admin_seq;
 	  qr_local_disabled[rule_idx] = 0;
 	  qr_local_fail_streak[rule_idx] = 0;	/* re-enabled rule gets a fresh N-strike budget */
-
-	  return 0;
+	  disabled = 0;
 	}
       else if (qr_local_seq[rule_idx] == qr_rule[rule_idx].admin_seq)
 	{
-	  return 1;
+	  disabled = 1;
 	}
       else
 	{
 	  assert (false);
 	  qr_local_seq[rule_idx] = qr_rule[rule_idx].admin_seq;
-	  return 1;
+	  disabled = 1;
 	}
     }
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+  pthread_mutex_unlock (&qr_shared_lock);
+#endif
 
-  return 0;
+  return disabled;
 }
 
 /*
@@ -3668,35 +3861,47 @@ qr_exec_error_tier (int err)
 int
 qr_record_exec_result (int rule_idx, bool succeeded, QR_ERR_TIER tier, bool all_rows_failed)
 {
+  int demote = 0;
+
   assert (qr_shm != NULL && rule_idx >= 0 && rule_idx < qr_local_cap);
   assert (qr_local_fail_streak != NULL);
 
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+  pthread_mutex_lock (&qr_shared_lock);
+#endif
   if (succeeded)
     {
       qr_local_fail_streak[rule_idx] = 0;
-      return 0;
     }
-
-  switch (tier)
+  else
     {
-    case QR_ERR_RULE_DEFECT:
-      return 1;			/* bind-independent -> demote at once */
-
-    case QR_ERR_AMBIGUOUS:
-      if (all_rows_failed || ++qr_local_fail_streak[rule_idx] >= QR_FAIL_STRIKE_MAX)
+      switch (tier)
 	{
-	  return 1;		/* whole batch failed, or K consecutive failures */
+	case QR_ERR_RULE_DEFECT:
+	  demote = 1;		/* bind-independent -> demote at once */
+	  break;
+
+	case QR_ERR_AMBIGUOUS:
+	  if (all_rows_failed || ++qr_local_fail_streak[rule_idx] >= QR_FAIL_STRIKE_MAX)
+	    {
+	      demote = 1;	/* whole batch failed, or K consecutive failures */
+	    }
+	  break;
+
+	case QR_ERR_DATA:
+	  qr_local_fail_streak[rule_idx] = 0;	/* rule executed -> not a defect */
+	  break;
+
+	case QR_ERR_TRANSIENT:
+	default:
+	  break;		/* leave the streak unchanged */
 	}
-      return 0;
-
-    case QR_ERR_DATA:
-      qr_local_fail_streak[rule_idx] = 0;	/* rule executed -> not a defect */
-      return 0;
-
-    case QR_ERR_TRANSIENT:
-    default:
-      return 0;			/* leave the streak unchanged */
     }
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+  pthread_mutex_unlock (&qr_shared_lock);
+#endif
+
+  return demote;
 }
 
 /* slot base of a rule the caller has already range-checked.  the stored offsets are not

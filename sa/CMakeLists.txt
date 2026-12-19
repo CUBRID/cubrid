@@ -21,11 +21,14 @@ set(EXECUTABLE_SOURCES
   ${EXECUTABLES_DIR}/csql_result.c
   ${EXECUTABLES_DIR}/csql_support.c
   ${EXECUTABLES_DIR}/csql_result_format.c
+  ${EXECUTABLES_DIR}/csql_wire.c
   ${EXECUTABLES_DIR}/extract_schema.cpp
   ${EXECUTABLES_DIR}/util_sa.c
   ${EXECUTABLES_DIR}/util_cs.c
+  ${EXECUTABLES_DIR}/checksumdb.c
   ${EXECUTABLES_DIR}/util_common.c
   ${EXECUTABLES_DIR}/compactdb.c
+  ${EXECUTABLES_DIR}/compactdb_cl.c
   ${EXECUTABLES_DIR}/compactdb_common.c
   ${EXECUTABLES_DIR}/unloaddb.c
   ${EXECUTABLES_DIR}/unload_object.c
@@ -184,7 +187,6 @@ set(HEAPLAYER_SOURCES
   )
 
 set(CONNECTION_SOURCES
-  ${CONNECTION_DIR}/connection_less.cpp
   ${CONNECTION_DIR}/connection_cl.cpp
   ${CONNECTION_DIR}/connection_globals.c
   ${CONNECTION_DIR}/connection_list_cl.cpp
@@ -700,10 +702,13 @@ SET_SOURCE_FILES_PROPERTIES(
   ${EXECUTABLES_DIR}/csql_result.c
   ${EXECUTABLES_DIR}/csql_support.c
   ${EXECUTABLES_DIR}/csql_result_format.c
+  ${EXECUTABLES_DIR}/csql_wire.c
   ${EXECUTABLES_DIR}/util_sa.c
   ${EXECUTABLES_DIR}/util_cs.c
+  ${EXECUTABLES_DIR}/checksumdb.c
   ${EXECUTABLES_DIR}/util_common.c
   ${EXECUTABLES_DIR}/compactdb.c
+  ${EXECUTABLES_DIR}/compactdb_cl.c
   ${EXECUTABLES_DIR}/compactdb_common.c
   ${EXECUTABLES_DIR}/unloaddb.c
   ${EXECUTABLES_DIR}/unload_object.c
@@ -869,6 +874,18 @@ endif(ENABLE_SYSTEMTAP)
 
 install(TARGETS cubridsa
   RUNTIME DESTINATION ${CUBRID_BINDIR} COMPONENT Library
+  LIBRARY DESTINATION ${CUBRID_LIBDIR} COMPONENT Library
+  )
+
+# The CDC API (cubrid_log.h): its own library, whose session rides libcubridsa's thin-client wire (csql_wire.c)
+add_library(cubridcdc SHARED ${API_DIR}/cubrid_log.c)
+set_source_files_properties(${API_DIR}/cubrid_log.c PROPERTIES LANGUAGE CXX)
+set_target_properties(cubridcdc PROPERTIES SOVERSION "${CUBRID_MAJOR_VERSION}.${CUBRID_MINOR_VERSION}")
+target_compile_definitions(cubridcdc PRIVATE SA_MODE ${COMMON_DEFS})
+target_include_directories(cubridcdc PRIVATE ${FLEX_INCLUDE_DIRS} ${EP_INCLUDES})
+target_link_libraries(cubridcdc PRIVATE cubridsa)
+add_dependencies(cubridcdc cubridsa)
+install(TARGETS cubridcdc
   LIBRARY DESTINATION ${CUBRID_LIBDIR} COMPONENT Library
   )
 

@@ -1,0 +1,50 @@
+diff --git a/src/object/work_space.c b/src/object/work_space.c
+index 5dff0228..f1b2e6d5 100644
+--- a/src/object/work_space.c
++++ b/src/object/work_space.c
+@@ -2444,6 +2444,14 @@ ws_init (void)
+       return ER_OUT_OF_VIRTUAL_MEMORY;
+     }
+ 
++#if defined (SERVER_MODE)
++  UNIT_TEST_STEP ("csc.area");
++  error_code = ws_area_init ();
++  if (error_code != NO_ERROR)
++    {
++      goto error;
++    }
++#endif
+ #if !defined (SERVER_MODE)
+   /*
+    * area_init() must have been called earlier.
+@@ -4132,6 +4140,13 @@ static int ws_Area_creations = 0;
+ int
+ ws_area_init (void)
+ {
++#if defined (SERVER_MODE)
++  if (Objlist_area != NULL)
++    {
++      return NO_ERROR;
++    }
++  UNIT_TEST_STEP ("csc.area2");
++#endif
+   Objlist_area = area_create ("Object list links", sizeof (DB_OBJLIST), OBJLIST_AREA_COUNT);
+   if (Objlist_area == NULL)
+     {
+diff --git a/src/transaction/boot_cl.c b/src/transaction/boot_cl.c
+index b4e53800..38d5a459 100644
+--- a/src/transaction/boot_cl.c
++++ b/src/transaction/boot_cl.c
+@@ -912,11 +912,7 @@ boot_initialize_client_modules (void)
+       snprintf (boot_Client_id_buffer, sizeof (boot_Client_id_buffer), "%s", boot_Client_id_unknown_string);
+     }
+ 
+-  error_code = ws_area_init ();	/* object lists */
+-  if (error_code != NO_ERROR)
+-    {
+-      return error_code;
+-    }
++  /* mutant lazy_init: the first session's boot creates the object list area, with no lock */
+   error_code = obt_area_init ();	/* object templates, assignment templates */
+   if (error_code != NO_ERROR)
+     {

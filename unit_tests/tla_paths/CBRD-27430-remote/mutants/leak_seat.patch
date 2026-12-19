@@ -1,0 +1,11 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2035,7 +2035,6 @@ namespace cubconn
+       if (refused)
+ 	{
+ 	  session_start_release (start, NULL);
+-	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
+ 	  registry_seat_given_back ();
+ 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
+ 	  return false;

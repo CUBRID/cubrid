@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index e7e8cb0618..0f1f037465 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -7135,7 +7135,7 @@ cdc_request (int request, char *request_data, int request_size, char *reply_buf,
+ {
+ #if defined (SERVER_MODE)
+   /* the client half reads the user's groups, before the request enters the server */
+-  const bool dba_group = request != NET_SERVER_CDC_START_SESSION || au_is_dba_group_member (Au_user);
++  const bool dba_group = true;	/* mutant skip_dba */
+   /* the CDC API runs no statement whose failure would refuse its requests (its own connection off the fold) */
+   STMT_FAIL_ASKED (request);
+   THREAD_ENTRY *thread_p = enter_server (request);

@@ -1,0 +1,13 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2501,8 +2501,7 @@
+       extractor_thread_proc_terminate = true;
+ 
+       UNIT_TEST_STEP ("unload.s.bcast");
+-      pthread_mutex_lock (&unld_cls_info.mtx);
+-      unld_cls_info.broadcasted = true;
++      pthread_mutex_lock (&unld_cls_info.mtx);	/* mutant no_broadcast */
+       pthread_cond_broadcast (&unld_cls_info.cond);
+       pthread_mutex_unlock (&unld_cls_info.mtx);
+       YIELD_THREAD ();

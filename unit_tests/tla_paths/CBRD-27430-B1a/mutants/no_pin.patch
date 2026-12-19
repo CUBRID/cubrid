@@ -1,0 +1,50 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index a83b977d..17b2f05e 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -597,14 +597,10 @@ namespace cubconn
+ 	    binding->closing = true;
+ 	  }
+ 	  UNIT_TEST_STEP ("adopt.cleanup.closing");
+-	  std::unique_lock<std::mutex> guard (binding->mutex);
+-	  binding->drained.wait (guard, [&binding] { return binding->users == 0; });
+-	  binding->tran_index = NULL_TRAN_INDEX;
+-	  binding->client_fd = -1;
+-	  binding->wake_fd = -1;
++	  /* mutant no_pin: no wait for a cancel, and the registry keeps the session's tran index */
++	  std::lock_guard<std::mutex> guard (binding->mutex);
+ 	  binding->thread = NULL;
+ 	}
+-      UNIT_TEST_STEP ("adopt.cleanup.cleared");
+     }
+ 
+     bool
+@@ -2184,15 +2180,20 @@ namespace cubconn
+       cancel_reply_body reply = { 0 };
+       if (binding != nullptr)
+ 	{
+-	  std::lock_guard<std::mutex> guard (binding->mutex);
+-	  if (!binding->closing && binding_names_locked (*binding, body))
++	  /* mutant no_pin: the registry's tran index is copied, and interrupted after the binding is unlocked */
++	  int copied = NULL_TRAN_INDEX;
++	  {
++	    std::lock_guard<std::mutex> guard (binding->mutex);
++	    if (binding_names_locked (*binding, body))
++	      {
++		copied = binding->tran_index;
++		reply.cancelled = 1;
++	      }
++	  }
++	  UNIT_TEST_STEP ("adopt.cancel.looked");
++	  if (copied != NULL_TRAN_INDEX)
+ 	    {
+-	      /* an idle session accepts the cancel and has nothing to interrupt */
+-	      if (binding->tran_index != NULL_TRAN_INDEX && (binding->executing || binding->upload_open))
+-		{
+-		  (void) logtb_set_tran_index_cancel (NULL, binding->tran_index);
+-		}
+-	      reply.cancelled = 1;
++	      (void) logtb_set_tran_index_cancel (NULL, copied);
+ 	    }
+ 	}
+       (void) send_message (ch, msg_op::CANCEL_REPLY, &reply, sizeof (reply));

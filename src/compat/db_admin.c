@@ -32,12 +32,14 @@
 #include <ctype.h>
 #include <assert.h>
 #include <signal.h>
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-#include <mutex>
-#endif
 
 #include "authenticate.h"
+#if !defined (SERVER_MODE)
 #include "client_support.h"
+#else
+#include "server_support.h"	/* css_ha_server_state */
+#include "boot_sr.h"		/* boot_db_name */
+#endif
 #include "porting.h"
 #include "system_parameter.h"
 #include "storage_common.h"
@@ -65,9 +67,7 @@
 #include "execute_statement.h"
 #include "connection_support.hpp"
 #include "trigger_manager.h"
-#if !defined(CS_MODE)
 #include "session.h"
-#endif
 
 #include "dbtype.h"
 #include "method_callback.hpp"
@@ -82,6 +82,13 @@ void (*prev_sigfpe_handler) (int) = SIG_DFL;
 #else
 #include "wintcp.h"
 #endif /* !WINDOWS */
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define UNIQUE_SAVEPOINT_ADD_USER_WITH_PASSWORD "aDDuSERwITHpASSWORD"
 
@@ -109,9 +116,20 @@ struct db_host_status_list
  The macros for testing this variable were moved to db.h so the query
  interface functions can use them as well. */
 
+#if defined (SERVER_MODE)
+/* the session's db_cl_context (db.h) */
+#define db_Client_ip_addr (csc_db ()->client_ip_addr)
+#define db_Client_type (csc_db ()->client_type)
+#define db_Client_statement_type (csc_db ()->client_statement_type)
+#define db_Keep_session (csc_db ()->keep_session)
+#define db_Session_secret (csc_db ()->session_secret)
+#define db_Row_count (csc_db ()->row_count)
+#define is_doing_end_session (csc_db ()->is_doing_end_session)
+#else
 char db_Database_name[DB_MAX_IDENTIFIER_LENGTH + 1];
 char db_Program_name[PATH_MAX];
 char db_Client_ip_addr[16] = { 0 };
+#endif
 
 static char *db_Preferred_hosts = NULL;
 static int db_Connect_order = DB_CONNECT_ORDER_SEQ;
@@ -124,10 +142,16 @@ static DB_HOST_STATUS_LIST db_Host_status_list;
 static DB_HOST_STATUS *db_add_host_status (char *hostname, int status);
 static DB_HOST_STATUS *db_find_host_status (char *hostname);
 
+#if !defined (SERVER_MODE)
 static int db_Client_type = DB_CLIENT_TYPE_DEFAULT;
+#endif
+#if !defined (SERVER_MODE)
 static CUBRID_STMT_TYPE db_Client_statement_type = CUBRID_STMT_NONE;
+#endif
 
+#if !defined (SERVER_MODE)
 static void install_static_methods (void);
+#endif
 static int fetch_set_internal (DB_SET * set, DB_FETCH_MODE purpose, int quit_on_error);
 #if !defined(WINDOWS)
 void sigfpe_handler (int sig);
@@ -135,145 +159,19 @@ void sigfpe_handler (int sig);
 
 /*  db_Keep_session is set to true only when the mode is CAS; 
  * otherwise, there is no code that resets it to false except for the initialization */
+#if !defined (SERVER_MODE)
 static bool db_Keep_session = false;
-CUB_THREAD_LOCAL SESSION_ID db_Session_id = DB_EMPTY_SESSION;
-static CUB_THREAD_LOCAL char db_Session_secret[SESSION_SECRET_SIZE];
-static CUB_THREAD_LOCAL int db_Row_count = DB_ROW_COUNT_NOT_SET;
-
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-static BOOT_CLIENT_CREDENTIAL gv_client_credential;
-
-/* the password forms the main client logged in with; a sub-client proves the same password (see db_restart_sub ()) */
-typedef struct db_client_password DB_CLIENT_PASSWORD;
-struct db_client_password
-{
-  char des_oldstyle[AU_MAX_PASSWORD_BUF + 4];
-  char sha1[AU_MAX_PASSWORD_BUF + 4];
-  char sha2_512[AU_MAX_PASSWORD_BUF + 4];
-};
-static DB_CLIENT_PASSWORD gv_client_password;
-
-// *INDENT-OFF* 
-static  std::atomic <bool> g_ready_to_sub = false; // flag indicating successful connection in db_restart()
-// *INDENT-ON*
-/* thread of the main client which succeeded in db_restart (); valid while g_ready_to_sub is true */
-static pthread_t gv_main_client_thread;
-
-/*
- * db_is_main_client_thread () - whether the calling thread holds the main client
- *   return: true if the calling thread succeeded in db_restart () and has not called db_shutdown () yet
- *
- * Note: It is true even after the server failure, while BOOT_IS_CLIENT_RESTARTED () is false.
- */
-static bool
-db_is_main_client_thread (void)
-{
-  return (g_ready_to_sub.load (std::memory_order_acquire) && pthread_self () == gv_main_client_thread);
-}
-
-/*
- * g_sub_client_mutex protects the changes of g_ready_to_sub, g_num_sub_clients, gv_client_credential and
- * gv_client_password, so that
- * the main client is not restarted or shut down while a sub-client is starting or alive.
- */
-/* *INDENT-OFF* */
-static std::mutex g_sub_client_mutex;
-/* *INDENT-ON* */
-static int g_num_sub_clients = 0;	/* number of sub-clients registered by db_register_sub_client () */
-static CUB_THREAD_LOCAL bool db_Is_sub_client_registered = false;
-
-/*
- * db_register_sub_client () - register the calling thread as a sub-client
- *   return: NO_ERROR, or ER_MAIN_CLIENT_NOT_READY if the main client is not ready
- *   client_credential(out): copy of the credential of the main client
- *   password(out): copy of the password forms of the main client
- */
-static int
-db_register_sub_client (BOOT_CLIENT_CREDENTIAL * client_credential, DB_CLIENT_PASSWORD * password)
-{
-  std::lock_guard < std::mutex > lock (g_sub_client_mutex);
-
-  assert (db_Is_sub_client_registered == false);
-
-  if (g_ready_to_sub.load (std::memory_order_acquire) == false)
-    {
-      /*
-       * The error is not set: the main client may be finalizing or initializing the error manager in db_restart ()
-       * or db_shutdown () (see db_shutdown_sub ()).
-       */
-      return ER_MAIN_CLIENT_NOT_READY;
-    }
-
-  *client_credential = gv_client_credential;
-  *password = gv_client_password;
-  g_num_sub_clients++;
-  db_Is_sub_client_registered = true;
-
-  return NO_ERROR;
-}
-
-/*
- * db_unregister_sub_client () - unregister the calling thread, if it is registered as a sub-client
- *   return: none
- */
-static void
-db_unregister_sub_client (void)
-{
-  std::lock_guard < std::mutex > lock (g_sub_client_mutex);
-
-  if (db_Is_sub_client_registered)
-    {
-      assert (g_num_sub_clients > 0);
-      g_num_sub_clients--;
-      db_Is_sub_client_registered = false;
-    }
-}
-
-/*
- * db_close_sub_client_registration () - block the start of new sub-clients
- *   return: number of sub-clients registered by db_restart_sub () and not shut down yet
- *
- * Note: It is called when the main client is shut down at exit (see boot_shutdown_client_at_exit ()).
- *       As in db_shutdown (), the check and the block are done under g_sub_client_mutex, so that no sub-client
- *       can be registered between them and the finalization of the client modules.
- */
-int
-db_close_sub_client_registration (void)
-{
-  std::lock_guard < std::mutex > lock (g_sub_client_mutex);
-
-  /* no more sub-clients can be started from now on */
-  (void) g_ready_to_sub.store (false, std::memory_order_release);
-  memset (&gv_client_password, 0, sizeof (gv_client_password));
-  return g_num_sub_clients;
-}
-
-/*
- * db_check_no_sub_client_and_block () - check that no sub-client is alive, and block the start of new sub-clients
- *   return: NO_ERROR, or ER_SUB_CLIENTS_ALIVE if a sub-client is alive (nothing is blocked then)
- *   api_name(in): the API of the main client, for the error message
- *
- * Note: It is called before the main client finalizes the client modules shared with the sub-clients.
- *       The check and the block are done under g_sub_client_mutex, so that no sub-client can be registered
- *       between them and the finalization.
- */
-static int
-db_check_no_sub_client_and_block (const char *api_name)
-{
-  std::lock_guard < std::mutex > lock (g_sub_client_mutex);
-
-  if (g_num_sub_clients > 0)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SUB_CLIENTS_ALIVE, 2, api_name, g_num_sub_clients);
-      return ER_SUB_CLIENTS_ALIVE;
-    }
-
-  /* no more sub-clients can be started from now on */
-  (void) g_ready_to_sub.store (false, std::memory_order_release);
-  memset (&gv_client_password, 0, sizeof (gv_client_password));
-  return NO_ERROR;
-}
 #endif
+#if !defined (SERVER_MODE)
+CUB_THREAD_LOCAL SESSION_ID db_Session_id = DB_EMPTY_SESSION;
+#endif
+#if !defined (SERVER_MODE)
+static CUB_THREAD_LOCAL char db_Session_secret[SESSION_SECRET_SIZE];
+#endif
+#if !defined (SERVER_MODE)
+static CUB_THREAD_LOCAL int db_Row_count = DB_ROW_COUNT_NOT_SET;
+#endif
+
 
 /*
  * install_static_methods() - Installs the static method definitions for the
@@ -282,11 +180,13 @@ db_check_no_sub_client_and_block (const char *api_name)
  * return  : none
  *
  */
+#if !defined (SERVER_MODE)
 static void
 install_static_methods (void)
 {
   db_install_static_methods ();	/* Authorization classes */
 }
+#endif /* !SERVER_MODE */
 
 #if defined(SA_MODE)
 /*
@@ -600,6 +500,12 @@ db_get_database_name (void)
     {
       name = ws_copy_string ((const char *) db_Database_name);
     }
+#if defined (SERVER_MODE)
+  else if (boot_db_name () != NULL)
+    {
+      name = ws_copy_string (boot_db_name ());
+    }
+#endif
 
   return ((char *) name);
 }
@@ -1072,19 +978,6 @@ db_restart (const char *program, int print_version, const char *volume)
   int error = NO_ERROR;
   BOOT_CLIENT_CREDENTIAL client_credential;
 
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-  /*
-   * Restarting the main client finalizes and initializes the client modules shared with the sub-clients, so no
-   * sub-client can be alive or started until this restart succeeds. It is still true if the main client is restarted
-   * without db_shutdown () (e.g., after a server failure). If the restart fails, the start of sub-clients is left
-   * blocked: there is no main client to share.
-   */
-  error = db_check_no_sub_client_and_block ("db_restart");
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-#endif
 
   if (program == NULL || volume == NULL)
     {
@@ -1093,7 +986,7 @@ db_restart (const char *program, int print_version, const char *volume)
     }
   else
     {
-      strncpy_bufsize (db_Program_name, program);
+      snprintf (db_Program_name, sizeof (db_Program_name), "%s", program);
       db_Database_name[0] = '\0';
 
       /* authorization will need to access the database and call some db_ functions so assume connection will be ok
@@ -1122,6 +1015,8 @@ db_restart (const char *program, int print_version, const char *volume)
 	{
 	  db_Connect_status = DB_CONNECTION_STATUS_CONNECTED;
 	  strncpy (db_Database_name, volume, DB_MAX_IDENTIFIER_LENGTH);
+#if !defined (SERVER_MODE)
+	  /* the folded server installed its static methods once at its boot, and its signal handlers are its own */
 	  install_static_methods ();
 	  sp_reset_context ();
 #if !defined(WINDOWS)
@@ -1131,135 +1026,13 @@ db_restart (const char *program, int print_version, const char *volume)
 	  prev_sigfpe_handler = os_set_signal_handler (SIGFPE, sigfpe_handler);
 #endif /* SA_MODE && (LINUX||X86_SOLARIS) */
 #endif /* !WINDOWS */
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-	  {
-	    std::lock_guard < std::mutex > lock (g_sub_client_mutex);
-
-	    gv_client_credential = client_credential;
-	    strcpy (gv_client_password.des_oldstyle, Au_user_password_des_oldstyle);
-	    strcpy (gv_client_password.sha1, Au_user_password_sha1);
-	    strcpy (gv_client_password.sha2_512, Au_user_password_sha2_512);
-	    gv_main_client_thread = pthread_self ();
-	    (void) g_ready_to_sub.store (true, std::memory_order_release);
-	  }
-#endif
+#endif /* !SERVER_MODE */
 	}
     }
 
   return (error);
 }
 
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-/*
- * db_restart_sub() - restart a sub-client
- * return : error code
- * sub_index(in) : the index of the sub-client
- *
- * Note: The sub-client is bound to the calling thread. db_shutdown_sub () must be called
- *       by the same thread before the thread exits, whether this function succeeded or not.
- *       Otherwise, the transaction and the locks of the sub-client remain in the server until
- *       the process exits, and the error context of the thread is leaked.
- *       db_shutdown () and db_restart () of the main client fail while a sub-client is alive,
- *       because they finalize the client modules shared with the sub-clients.
- *       If it fails, the resources of the sub-client are released by itself, except the error
- *       context, which is kept so that the caller can get the error. db_shutdown_sub () then
- *       releases only the error context.
- */
-int
-db_restart_sub (int sub_index)
-{
-  int error = NO_ERROR;
-  BOOT_CLIENT_CREDENTIAL client_credential;
-  DB_CLIENT_PASSWORD password;
-  char program_name[512];
-
-  if (db_is_main_client_thread ())
-    {
-      /* the main client thread cannot be restarted as a sub-client */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SUB_CLIENT_ON_MAIN_THREAD, 1, "db_restart_sub");
-      assert (false);
-      return ER_SUB_CLIENT_ON_MAIN_THREAD;
-    }
-
-  /*
-   * A sub-client does not create its own workspace heap (ws_init (true)) and the lea heap of the main client is
-   * not thread-safe. Let the threads other than the heap owner use malloc/free instead (see db_ws_alloc ()).
-   * It must be set before any workspace allocation in this thread.
-   */
-  db_set_use_utility_thread (true);
-
-  if (boot_is_sub_client ())
-    {
-      /*
-       * This thread still holds a sub-client (e.g., left by a server failure). Shut it down before the login below,
-       * otherwise au_final () during the cleanup resets the auth context and enables the password check again.
-       */
-      (void) db_shutdown_sub ();
-    }
-
-  /*
-   * The error context of this thread. It is created after the shutdown above, which destroys the previous one.
-   * It is kept after a failure, so that the caller can get the error, and released by db_shutdown_sub ().
-   */
-  er_init_sub_client_context ();
-
-  /* register as a sub-client, so that the main client is not restarted or shut down while this one is alive */
-  error = db_register_sub_client (&client_credential, &password);
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-
-  error =
-    snprintf (program_name, sizeof (program_name), "%s(%d)", client_credential.get_program_name (), sub_index + 1);
-  if (error < 0 || error >= (int) sizeof (program_name))
-    {
-      error = ER_FAILED;
-      goto error;
-    }
-
-  client_credential.program_name = program_name;
-
-  /* 
-   * Before reaching this point, db_restart() was already executed.
-   * Here, the connection is made using an already logged-in user account.
-   * Since this is an authorized user who has already gone through the login process, password verification is not strictly necessary.
-   */
-  AU_DISABLE_PASSWORDS ();
-  error = au_login (client_credential.get_db_user (), "", false);
-  if (error != NO_ERROR)
-    {
-      goto error;
-    }
-
-  /* the server still asks this connection to prove the password: prove the one the main client logged in with */
-  strcpy (Au_user_password_des_oldstyle, password.des_oldstyle);
-  strcpy (Au_user_password_sha1, password.sha1);
-  strcpy (Au_user_password_sha2_512, password.sha2_512);
-  memset (&password, 0, sizeof (password));
-
-  db_Connect_status = DB_CONNECTION_STATUS_CONNECTED;
-
-  error = boot_restart_client_sub (&client_credential);
-  if (error != NO_ERROR)
-    {
-      /* the boot level resources of this thread are already released by boot_restart_client_sub () */
-      goto error;
-    }
-
-  return NO_ERROR;
-
-error:
-  /* release the resources of this thread */
-  memset (&password, 0, sizeof (password));
-  db_Connect_status = DB_CONNECTION_STATUS_NOT_CONNECTED;
-  db_Disable_modifications = 0;
-  au_ctx_destructor ();
-  db_unregister_sub_client ();
-
-  return error;
-}
-#endif
 
 /*
  * db_restart_ex() - extended db_restart()
@@ -1309,14 +1082,6 @@ db_shutdown (void)
 {
   int error = NO_ERROR;
 
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-  /* shutting down the main client finalizes the client modules shared with the sub-clients */
-  error = db_check_no_sub_client_and_block ("db_shutdown");
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-#endif
 
   (void) db_end_session ();
   /* CBRD-27583: release the kept compilations of SQL-level prepared statements; they are keyed by the server session
@@ -1327,10 +1092,10 @@ db_shutdown (void)
   db_Database_name[0] = '\0';
   db_Connect_status = DB_CONNECTION_STATUS_NOT_CONNECTED;
   db_Program_name[0] = '\0';
-#if !defined(WINDOWS)
+#if !defined(WINDOWS) && !defined (SERVER_MODE)
   (void) os_set_signal_handler (SIGFPE, prev_sigfpe_handler);
 #endif
-  db_Disable_modifications = 0;
+  db_Client_disable_modifications = 0;
   sp_reset_context ();
 
   db_free_execution_plan ();
@@ -1341,70 +1106,12 @@ db_shutdown (void)
 void
 db_shutdown_without_request_to_server (void)
 {
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-  /* finalizing the client modules shared with the alive sub-clients is skipped, as at exit */
-  if (db_check_no_sub_client_and_block ("db_shutdown_without_request_to_server") != NO_ERROR)
-    {
-      return;
-    }
-#endif
 
   /* no db_end_session () here, so the session id does not change and would not release them */
   db_prepared_tree_free_all ();
   boot_client_all_finalize (OPTIONAL_FINALIZATION);
 }
 
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-/*
- * db_shutdown_sub() - shutdown the sub-client of the calling thread
- * return : error code
- *
- * Note: It must be called by the thread which called db_restart_sub (), before the thread exits.
- *       It must not be called by the main client thread; db_shutdown () must be used for the main client.
- *       Calling it on a thread without any client (e.g., after db_restart_sub () failed) is harmless.
- */
-int
-db_shutdown_sub ()
-{
-  if (db_is_main_client_thread ())
-    {
-      /* the main client must not be shut down as a sub-client */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SUB_CLIENT_ON_MAIN_THREAD, 1, "db_shutdown_sub");
-      assert (false);
-      return ER_SUB_CLIENT_ON_MAIN_THREAD;
-    }
-
-  if (db_Is_sub_client_registered == false)
-    {
-      /*
-       * No sub-client on this thread (e.g., db_restart_sub () failed and released it by itself). Release only the
-       * error context, and do not touch the client modules: the main client may be finalizing or initializing them
-       * in db_restart () or db_shutdown (), which is allowed only while no sub-client is registered.
-       */
-      er_final_sub_client_context ();
-      return NO_ERROR;
-    }
-
-  (void) db_end_session ();
-  /* the kept trees of this sub-client's thread: db_end_session () changes the session id, which releases them, only
-   * when it succeeds and the session is not kept */
-  db_prepared_tree_free_all ();
-  db_Disable_modifications = 0;
-
-  (void) boot_shutdown_client_sub ();
-  db_Connect_status = DB_CONNECTION_STATUS_NOT_CONNECTED;
-
-  /* the execution plan of this connection (thread-local); the query results are ended in boot_shutdown_client_sub () */
-  db_free_execution_plan ();
-
-  au_ctx_destructor ();
-  db_unregister_sub_client ();
-
-  /* the error context of this thread (see er_init_sub_client_context () in db_restart_sub ()) */
-  er_final_sub_client_context ();
-  return NO_ERROR;
-}
-#endif
 
 
 int
@@ -1413,9 +1120,6 @@ db_ping_server (int client_val, int *server_val)
   int error = NO_ERROR;
 
   CHECK_CONNECT_ERROR ();
-#if defined (CS_MODE)
-  error = net_client_ping_server (client_val, server_val, 5000);
-#endif /* CS_MODE */
   return error;
 }
 
@@ -1429,8 +1133,8 @@ int
 db_disable_modification (void)
 {
   /* CHECK_CONNECT_ERROR (); */
-  assert (db_Disable_modifications >= 0);
-  db_Disable_modifications++;
+  assert (db_Client_disable_modifications >= 0);
+  db_Client_disable_modifications++;
   return NO_ERROR;
 }
 
@@ -1444,8 +1148,8 @@ int
 db_enable_modification (void)
 {
   /* CHECK_CONNECT_ERROR (); */
-  db_Disable_modifications--;
-  assert (db_Disable_modifications >= 0);
+  db_Client_disable_modifications--;
+  assert (db_Client_disable_modifications >= 0);
   return NO_ERROR;
 }
 
@@ -1455,7 +1159,9 @@ db_enable_modification (void)
  *
  * NOTE: This function ends the session identified by 'db_Session_id'
  */
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL int is_doing_end_session = -1;
+#endif
 int
 db_end_session (void)
 {
@@ -3357,7 +3063,12 @@ db_chn (DB_OBJECT * obj, DB_FETCH_MODE purpose)
 /* generation of the parameters: incremented each time db_set_system_parameters () succeeds, also when it sets a
  * parameter back to its default, and never decremented. Not the number of changed parameters; see
  * db_get_system_parameters_generation (). */
+#if defined (SERVER_MODE)
+/* of the session: its thread compares it with the value it took after its previous request */
+static thread_local unsigned int db_Sysprm_generation = 0;
+#else
 static unsigned int db_Sysprm_generation = 0;
+#endif
 
 /*
  * db_set_system_parameters () - set new values to system parameters
@@ -3365,12 +3076,6 @@ static unsigned int db_Sysprm_generation = 0;
  * return    : error code
  * data (in) : string with new parameter values defined as:
  *	       "param1=new_val1; param2=new_val2; ..."
- *
- * Note: With multiple connections (MULTI_CONN_TO_A_SERVER), a change of a session parameter by a sub-client is
- *	 kept in the session parameter values of that sub-client on the client (sysprm_Sub_client_session_params),
- *	 like its session on server. The other parameters changeable on-line (not for session) are process-wide on
- *	 the client (prm_Def), so a sub-client must not change them: the change is visible to all the connections,
- *	 and a string value may be freed while another thread reads it.
  */
 int
 db_set_system_parameters (const char *data)
@@ -3426,7 +3131,7 @@ db_set_system_parameters (const char *data)
 
   for (SYSPRM_ASSIGN_VALUE * ptr = assignments; ptr != NULL; ptr = ptr->next)
     {
-      if (ptr->prm_id == PRM_ID_LK_TIMEOUT)
+      if (ptr->prm_id == PRM_ID_LK_TIMEOUT || ptr->prm_id == PRM_ID_LK_TIMEOUT_SECS)
 	{
 	  int val = PRM_GET_INT_P (prm_get_value (PRM_ID_LK_TIMEOUT));
 	  (void) tran_reset_wait_times (((val > 0) ? (val * 1000) : val));
@@ -3434,16 +3139,7 @@ db_set_system_parameters (const char *data)
       else if (ptr->prm_id == PRM_ID_LOG_ISOLATION_LEVEL)
 	{
 	  int val = PRM_GET_INT_P (prm_get_value (PRM_ID_LOG_ISOLATION_LEVEL));
-#if defined(CS_MODE)
-	  error = tran_reset_isolation ((TRAN_ISOLATION) val, TM_TRAN_ASYNC_WS ());
-	  if (error != NO_ERROR)
-	    {
-	      if (er_errid () == NO_ERROR)
-		goto cleanup;
-	    }
-#else
 	  (void) tran_reset_isolation ((TRAN_ISOLATION) val, TM_TRAN_ASYNC_WS ());
-#endif
 	}
     }
 
@@ -3567,11 +3263,7 @@ db_get_host_connected (void)
 {
   /* CHECK_CONNECT_NULL (); */
 
-#if defined(CS_MODE)
-  return boot_get_host_connected ();
-#else
   return (char *) "localhost";
-#endif
 }
 
  /*
@@ -3587,7 +3279,7 @@ db_get_ha_server_state (char *buffer, int maxlen)
 
   CHECK_CONNECT_ERROR ();
 
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
   ha_state = css_ha_server_state ();
 #else
   ha_state = HA_SERVER_STATE_NA;

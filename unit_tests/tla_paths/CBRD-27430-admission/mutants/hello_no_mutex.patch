@@ -1,0 +1,12 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 1ad32b938a..c7e9427001 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1994,7 +1994,6 @@ namespace cubconn
+ 		  ch->hello_done.store (true);
+ 		  UNIT_TEST_STEP ("adopt.hello.acked");
+ 		  {
+-		    std::lock_guard<std::mutex> guard (m->admission_mutex);
+ 		    admission_body admission;
+ 		    admission.refused_types = admission_refused_types ();
+ 		    UNIT_TEST_STEP ("adopt.hello.read");

@@ -1,0 +1,14 @@
+diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
+index 6f99eb4080..0d609e2fe7 100644
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -600,7 +600,8 @@ cas_server_crash_sql_dump (int fd)
+ 			slot->log_index.load (std::memory_order_relaxed), sql_size);
+       cas_server_crash_write (fd, line, (std::size_t) std::min (n, (int) sizeof (line) - 1));
+ 
+-      int copied = cas_server_crash_copy (pipe_fd, copy, sql, std::min (sql_size, CAS_CRASH_COPY_MAX));
++      int copied = std::min (sql_size, CAS_CRASH_COPY_MAX);
++      memcpy (copy, sql, (std::size_t) copied);
+       if (copied < 0)
+ 	{
+ 	  static const char gone[] = "(the statement could not be read)";

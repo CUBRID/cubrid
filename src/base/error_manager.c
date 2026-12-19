@@ -43,6 +43,7 @@
 #endif // not WINDOWS
 #include "system_parameter.h"
 #include "stack_dump.h"
+#include "fault_injection.h"	/* UNIT_TEST_STEP */
 #if !defined (SERVER_MODE)
 #include "transaction_cl.h"
 #endif /* !SERVER_MODE */
@@ -73,15 +74,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(CS_MODE)
 #include <sys/stat.h>
-#endif /* !CS_MODE */
 #if !defined (WINDOWS)
 #include <sys/time.h>
 #endif /* !WINDOWS */
-#if !defined(CS_MODE)
 #include <sys/types.h>
-#endif /* !CS_MODE */
 #if !defined (WINDOWS)
 #include <syslog.h>
 #endif /* !WINDOWS */
@@ -294,12 +291,31 @@ static FILE *er_Msglog_fh = NULL;
 static char er_Accesslog_filename_buff[PATH_MAX];
 static const char *er_Accesslog_filename = NULL;
 static FILE *er_Accesslog_fh = NULL;
+#if defined (SERVER_MODE)
+/* The error log of the HA thread group this thread runs (a log receiver or a log applier), the file the copylogdb
+ * or applylogdb process had as its own. NULL on any other thread, whose errors go to the server's log. */
+static thread_local FILE *er_Thread_msglog_fh = NULL;
+static thread_local char er_Thread_msglog_filename[PATH_MAX];
+/* The error log of a broker's session, the file its CAS process had as its own (<ERROR_LOG_DIR>/<broker>_<n>.err):
+ * the errors of the session's client half, and the error each of its requests returns. Opened at its first error;
+ * an empty name on any other thread. */
+static thread_local FILE *er_Cas_msglog_fh = NULL;
+static thread_local char er_Cas_msglog_filename[PATH_MAX];
+static thread_local bool er_Cas_msglog_returned = false;	/* er_log writes the error a request returns */
+#define ER_MSGLOG_FH (er_Thread_msglog_fh != NULL ? er_Thread_msglog_fh : er_Msglog_fh)
+#else /* SERVER_MODE */
+#define ER_MSGLOG_FH er_Msglog_fh
+#endif /* !SERVER_MODE */
 
 
 static ER_FMT er_Fmt_list[(-ER_LAST_ERROR) + 1];
 static int er_Fmt_msg_fail_count = -ER_LAST_ERROR;
 static int er_Errid_not_initialized = 0;
-#if !defined (SERVER_MODE)
+#if defined (SERVER_MODE)
+/* a driver session's thread registers its own, to write the error ids of a request to its SQL log */
+static thread_local er_log_handler_t er_Handler = NULL;
+static thread_local er_error_observer_t er_Error_observer = NULL;
+#else
 static er_log_handler_t er_Handler = NULL;
 #endif /* !SERVER_MODE */
 static unsigned int er_Eid = 0;
@@ -321,25 +337,13 @@ static int er_Print_to_console = ER_DO_NOT_PRINT;
  * multithreaded client processes which start+end database (and error module) in a loop, may need to log errors on
  * other threads (while error module is stopped); this flag prevents assertion failure of error module initialization
 *  for such case */
-#if defined (CS_MODE)
-static bool er_Ignore_uninit = false;
-#endif
 
 #if !defined (SERVER_MODE)
 // requires own context
 static context *er_Singleton_context_p;
 #endif // not SERVER_MODE
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-/* error context of a sub-client thread;
- * er_Singleton_context_p is registered only to the thread which called er_init () it is released by er_final_sub_client_context ().
- * A raw pointer (no destructor) is used, because the thread_local destructors run before the atexit handlers in exit (),
- * and boot_shutdown_client_at_exit () needs the context.
- */
-static thread_local context *er_Sub_client_context_p = NULL;
-#endif
 
-#if !defined (SERVER_MODE)
 /*
  * Statement failure mark.
  *
@@ -364,7 +368,11 @@ enum
 #define ER_STMT_FAIL_MAX_SAVED 64
 
 static thread_local int er_Stmt_fail_scope_depth = 0;
-static thread_local ER_STMT_FAIL_MARK er_Stmt_fail_mark = { NO_ERROR, ER_WARNING_SEVERITY, NULL, -1, NULL, false };
+/* not static: er_stmt_fail_blocks_request () reads it inline (error_manager.h) */
+thread_local ER_STMT_FAIL_MARK er_Stmt_fail_mark = { NO_ERROR, ER_WARNING_SEVERITY, NULL, -1, NULL, false, 0 };
+
+/* how deep the thread is in the server half under the innermost scope; see er_stmt_fail_server_enter () */
+static thread_local int er_Stmt_fail_server_depth = 0;
 
 static thread_local int er_Stmt_fail_saved_count = 0;
 static thread_local int er_Stmt_fail_saved[ER_STMT_FAIL_MAX_SAVED];	/* marked error id when a level was pushed */
@@ -375,7 +383,6 @@ static void er_stmt_fail_clear (void);
 static void er_stmt_fail_note (int err_id, int severity, const char *file_name, int line_no, const char *msg);
 static void er_stmt_fail_save_on_push (void);
 static void er_stmt_fail_restore_on_pop (bool keep_error);
-#endif /* !SERVER_MODE */
 
 static void er_event_sigpipe_handler (int sig);
 static void er_event (void);
@@ -1017,38 +1024,6 @@ er_init (const char *msglog_filename, int exit_ask)
   return status;
 }
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-/*
- * er_init_sub_client_context - create and register the error context of the calling sub-client thread
- *   return: none
- *
- * Note: Without it, the thread has no error context; it asserts in debug builds, and shares one emergency context
- *       with the other threads in release builds.
- */
-void
-er_init_sub_client_context (void)
-{
-  if (er_Sub_client_context_p == NULL)
-    {
-      // automatic registration: registered to this thread now, and deregistered when destroyed
-      er_Sub_client_context_p = new context (true, false);
-    }
-}
-
-/*
- * er_final_sub_client_context - destroy the error context of the calling sub-client thread
- *   return: none
- */
-void
-er_final_sub_client_context (void)
-{
-  if (er_Sub_client_context_p != NULL)
-    {
-      delete er_Sub_client_context_p;
-      er_Sub_client_context_p = NULL;
-    }
-}
-#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 
 /*
  * er_is_initialized () - return if error manager was initialized.
@@ -1072,6 +1047,105 @@ er_set_print_property (int print_console)
 {
   er_Print_to_console = print_console;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * er_set_thread_msglog () - the errors of this thread go to a log file of its own from now on
+ *   msglog_filename(in): a name in the log directory or a path; NULL closes the file, and the thread's errors
+ *                        go to the server's log again
+ */
+void
+er_set_thread_msglog (const char *msglog_filename)
+{
+  // *INDENT-OFF*
+  std::unique_lock<std::mutex> log_file_lock (er_Log_file_mutex);
+  // *INDENT-ON*
+
+  if (er_Thread_msglog_fh != NULL)
+    {
+      (void) fclose (er_Thread_msglog_fh);
+      er_Thread_msglog_fh = NULL;
+    }
+  if (msglog_filename != NULL)
+    {
+      if (IS_ABS_PATH (msglog_filename) || msglog_filename[0] == PATH_CURRENT)
+	{
+	  strncpy (er_Thread_msglog_filename, msglog_filename, PATH_MAX - 1);
+	  er_Thread_msglog_filename[PATH_MAX - 1] = '\0';
+	}
+      else
+	{
+	  envvar_logdir_file (er_Thread_msglog_filename, PATH_MAX, msglog_filename);
+	}
+      er_Thread_msglog_fh = er_file_open (er_Thread_msglog_filename);
+    }
+}
+
+/*
+ * er_set_cas_msglog () - the error log of the broker's session this thread runs, opened at its first error
+ *   msglog_filename(in): the file's path; NULL closes it, and the thread's errors go to the server's log again
+ */
+void
+er_set_cas_msglog (const char *msglog_filename)
+{
+  /* the file and its name are this thread's alone: no lock */
+  if (er_Cas_msglog_fh != NULL)
+    {
+      (void) fclose (er_Cas_msglog_fh);
+      er_Cas_msglog_fh = NULL;
+    }
+  if (msglog_filename != NULL)
+    {
+      /* strncpy pads the rest with zeros: the name leaves no bytes of an earlier one */
+      strncpy (er_Cas_msglog_filename, msglog_filename, PATH_MAX - 1);
+      er_Cas_msglog_filename[PATH_MAX - 1] = '\0';
+    }
+  else if (er_Cas_msglog_filename[0] != '\0')
+    {
+      memset (er_Cas_msglog_filename, 0, sizeof (er_Cas_msglog_filename));
+    }
+}
+
+/*
+ * er_log_returned () - the error a request returns to a broker's session, in the session's error log: a CAS process
+ *   logged the error area of a reply (er_set_area_error) as its own error
+ */
+void
+er_log_returned (void)
+{
+  if (er_Cas_msglog_filename[0] == '\0')
+    {
+      return;
+    }
+
+  // *INDENT-OFF*
+  er_message &crt_error = context::get_thread_local_error ();
+  // *INDENT-ON*
+  const int severity = crt_error.severity;
+
+  if (crt_error.err_id != NO_ERROR && severity <= prm_get_integer_value (PRM_ID_ER_LOG_LEVEL)
+      && !(prm_get_bool_value (PRM_ID_ER_LOG_WARNING) == false && severity == ER_WARNING_SEVERITY)
+      && er_Fnlog[severity] != NULL)
+    {
+      // *INDENT-OFF*
+      std::unique_lock<std::mutex> log_file_lock (er_Log_file_mutex);
+      // *INDENT-ON*
+
+      er_Cas_msglog_returned = true;
+      (*er_Fnlog[severity]) (crt_error.err_id);
+      er_Cas_msglog_returned = false;
+    }
+}
+
+/*
+ * er_get_thread_msglog () - the log file of this thread's own errors, NULL when they go to the server's log
+ */
+const char *
+er_get_thread_msglog (void)
+{
+  return er_Thread_msglog_fh != NULL ? er_Thread_msglog_filename : NULL;
+}
+#endif /* SERVER_MODE */
 
 /*
  * er_file_open - small utility function to open error log file
@@ -1418,7 +1492,7 @@ er_print_callstack (const char *file_name, const int line_no, const char *fmt, .
   _er_log_debug_internal (file_name, line_no, fmt, &ap);
   va_end (ap);
 
-  log_fh = er_Msglog_fh;
+  log_fh = ER_MSGLOG_FH;
   log_pos = (log_fh != NULL) ? ftell (log_fh) : -1;
   log_file_lock.unlock ();
 
@@ -1472,7 +1546,7 @@ er_log_call_stack (const char *entry_name, FILE * log_fh, long log_pos)
 
   if (call_stack != NULL)
     {
-      FILE *out = (er_Msglog_fh != NULL) ? er_Msglog_fh : stderr;
+      FILE *out = (ER_MSGLOG_FH != NULL) ? ER_MSGLOG_FH : stderr;
 
       if (out != log_fh || log_pos < 0 || ftell (out) != log_pos)
 	{
@@ -1521,13 +1595,6 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
 
   if (er_Hasalready_initiated == false)
     {
-#if defined (CS_MODE) && !defined (NDEBUG)
-      /* temporary workaround for HA process which may encounter missing er_module */
-      if (er_Ignore_uninit)
-	{
-	  return ER_FAILED;
-	}
-#endif
       assert (false);
       er_Errid_not_initialized = err_id;
       return ER_FAILED;
@@ -1609,6 +1676,13 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
       snprintf (crt_error.msg_area + len, crt_error.msg_area_size - len, "... %s", os_error);
     }
 
+#if defined (SERVER_MODE)
+  if (er_Error_observer != NULL)
+    {
+      (*er_Error_observer) ();
+    }
+#endif
+
   /* Call the logging function if any */
   if (severity <= prm_get_integer_value (PRM_ID_ER_LOG_LEVEL)
       && !(prm_get_bool_value (PRM_ID_ER_LOG_WARNING) == false && severity == ER_WARNING_SEVERITY)
@@ -1636,14 +1710,14 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
 	      char buf[MAX_LINE];
 	      while (fgets (buf, MAX_LINE, fp) != NULL)
 		{
-		  fprintf (er_Msglog_fh, "%s", buf);
+		  fprintf (ER_MSGLOG_FH, "%s", buf);
 		}
-	      (void) fflush (er_Msglog_fh);
+	      (void) fflush (ER_MSGLOG_FH);
 	    }
 	}
 
       snprintf (entry_name, sizeof (entry_name), "EID = %u", er_Eid);
-      log_fh = er_Msglog_fh;
+      log_fh = ER_MSGLOG_FH;
       if (dump_call_stack && log_fh != NULL)
 	{
 	  log_pos = ftell (log_fh);
@@ -1677,10 +1751,8 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
 
 end:
 
-#if !defined (SERVER_MODE)
   /* mark even if the message could not be formatted; the message area may then hold a previous message */
   er_stmt_fail_note (err_id, severity, file_name, line_no, (ret_val == NO_ERROR) ? crt_error.msg_area : NULL);
-#endif /* !SERVER_MODE */
 
   if (need_stack_pop)
     {
@@ -1754,6 +1826,24 @@ er_log (int err_id)
       log_file_suffix = ER_ACCESS_LOG_FILE_SUFFIX;
       log_fh = &er_Accesslog_fh;
     }
+#if defined (SERVER_MODE)
+  else if (er_Thread_msglog_fh != NULL)
+    {
+      log_file_name = er_Thread_msglog_filename;
+      log_file_suffix = ER_MSG_LOG_FILE_SUFFIX;
+      log_fh = &er_Thread_msglog_fh;
+    }
+  /* a broker's session: an error of its client half, or the one its request returns (er_log_returned); an error inside
+   * the request goes to the server's log, as on a server's worker */
+  else if (er_Cas_msglog_filename[0] != '\0'
+	   && (er_Cas_msglog_returned || !thread_get_thread_entry_info ()->in_process_request)
+	   && (er_Cas_msglog_fh != NULL || (er_Cas_msglog_fh = er_file_open (er_Cas_msglog_filename)) != NULL))
+    {
+      log_file_name = er_Cas_msglog_filename;
+      log_file_suffix = ER_MSG_LOG_FILE_SUFFIX;
+      log_fh = &er_Cas_msglog_fh;
+    }
+#endif /* SERVER_MODE */
   else
     {
       log_file_name = er_Msglog_filename;
@@ -1791,7 +1881,7 @@ er_log (int err_id)
 	      er_log_debug (ARG_FILE_LINE, er_Cached_msg[ER_LOG_MSGLOG_WARNING], log_file_name);
 	    }
 #if !defined (WINDOWS) && defined (SERVER_MODE)
-	  else
+	  else if (log_fh != &er_Thread_msglog_fh && log_fh != &er_Cas_msglog_fh)
 	    {
 	      er_file_create_link_to_current_log_file (log_file_name, log_file_suffix);
 	    }
@@ -1845,28 +1935,44 @@ er_log (int err_id)
     }
 
 #if defined (SERVER_MODE)
-  {
-    const char *prog_name = NULL;
-    const char *user_name = NULL;
-    const char *host_name = NULL;
-    int pid = 0;
+  if (log_fh == &er_Cas_msglog_fh)
+    {
+      /* the line a CAS process wrote: its transaction index, the session's */
+      tran_index = thread_get_thread_entry_info ()->tran_index;
+      ret = snprintf (more_info, sizeof (more_info), ", EID = %u", er_Eid);
+      if (ret > 0)
+	{
+	  more_info_p = &more_info[0];
+	}
+    }
+  else
+    {
+      const char *prog_name = NULL;
+      const char *user_name = NULL;
+      const char *host_name = NULL;
+      int pid = 0;
 
-    if (logtb_find_client_tran_name_host_pid (tran_index, &prog_name, &user_name, &host_name, &pid) == NO_ERROR)
-      {
-	ret = snprintf (more_info, sizeof (more_info), ", CLIENT = %s:%s(%d), EID = %u",
-			host_name ? host_name : "unknown", prog_name ? prog_name : "unknown", pid, er_Eid);
-      }
-    else
-      {
-	ret = snprintf (more_info, sizeof (more_info), ", EID = %u", er_Eid);
-      }
-    if (ret > 0)
-      {
-	more_info_p = &more_info[0];
-      }
-  }
+      if (logtb_find_client_tran_name_host_pid (tran_index, &prog_name, &user_name, &host_name, &pid) == NO_ERROR)
+	{
+	  ret = snprintf (more_info, sizeof (more_info), ", CLIENT = %s:%s(%d), EID = %u",
+			  host_name ? host_name : "unknown", prog_name ? prog_name : "unknown", pid, er_Eid);
+	}
+      else
+	{
+	  ret = snprintf (more_info, sizeof (more_info), ", EID = %u", er_Eid);
+	}
+      if (ret > 0)
+	{
+	  more_info_p = &more_info[0];
+	}
+    }
 #else /* SERVER_MODE */
+#if defined (SA_MODE)
   tran_index = TM_TRAN_INDEX ();
+#else /* SA_MODE */
+  /* a process that is no database engine has no transaction */
+  tran_index = NULL_TRAN_INDEX;
+#endif /* !SA_MODE */
   ret = snprintf (more_info, sizeof (more_info), ", EID = %u", er_Eid);
   if (ret > 0)
     {
@@ -1940,18 +2046,22 @@ er_log (int err_id)
 er_log_handler_t
 er_register_log_handler (er_log_handler_t handler)
 {
-#if !defined (SERVER_MODE)
   er_log_handler_t prev;
 
   prev = er_Handler;
   er_Handler = handler;
   return prev;
-#else
-  assert (0);
-
-  return NULL;
-#endif
 }
+
+#if defined (SERVER_MODE)
+er_error_observer_t
+er_register_error_observer (er_error_observer_t observer)
+{
+  er_error_observer_t previous = er_Error_observer;
+  er_Error_observer = observer;
+  return previous;
+}
+#endif
 
 /*
  * er_errid - Retrieve last error identifier set before
@@ -1967,13 +2077,6 @@ er_errid (void)
 {
   if (!er_Hasalready_initiated)
     {
-#if defined (CS_MODE) && !defined (NDEBUG)
-      /* temporary workaround for HA process which may encounter missing er_module */
-      if (er_Ignore_uninit)
-	{
-	  return er_Errid_not_initialized;
-	}
-#endif
       assert (false);
       return er_Errid_not_initialized;
     }
@@ -2006,13 +2109,6 @@ void
 er_clearid (void)
 {
   // todo: is this necessary?
-#if defined (CS_MODE) && !defined (NDEBUG)
-  /* temporary workaround for HA process which may encounter missing er_module */
-  if (!er_Hasalready_initiated && er_Ignore_uninit)
-    {
-      return;
-    }
-#endif
   assert (er_Hasalready_initiated);
 
   context::get_thread_local_error ().err_id = NO_ERROR;
@@ -2027,13 +2123,6 @@ void
 er_setid (int err_id)
 {
   // todo: is this necessary?
-#if defined (CS_MODE) && !defined (NDEBUG)
-  /* temporary workaround for HA process which may encounter missing er_module */
-  if (!er_Hasalready_initiated && er_Ignore_uninit)
-    {
-      return;
-    }
-#endif
   assert (er_Hasalready_initiated);
 
   context::get_thread_local_error ().err_id = err_id;
@@ -2071,13 +2160,6 @@ er_has_error (void)
 const char *
 er_msg (void)
 {
-#if defined (CS_MODE) && !defined (NDEBUG)
-  /* temporary workaround for HA process which may encounter missing er_module */
-  if (!er_Hasalready_initiated && er_Ignore_uninit)
-    {
-      return "Not available";
-    }
-#endif
 
   if (!er_Hasalready_initiated)
     {
@@ -2139,13 +2221,6 @@ _er_log_debug (const char *file_name, const int line_no, const char *fmt, ...)
 {
   va_list ap;
 
-#if defined (CS_MODE) && !defined (NDEBUG)
-  /* temporary workaround for HA process which may encounter missing er_module */
-  if (!er_Hasalready_initiated && er_Ignore_uninit)
-    {
-      return;
-    }
-#endif
 
   assert (er_Hasalready_initiated);
 
@@ -2185,7 +2260,7 @@ _er_log_debug_internal (const char *file_name, const int line_no, const char *fm
       return;
     }
 
-  out = (er_Msglog_fh != NULL) ? er_Msglog_fh : stderr;
+  out = (ER_MSGLOG_FH != NULL) ? ER_MSGLOG_FH : stderr;
 
   er_time = time (NULL);
 
@@ -2327,6 +2402,13 @@ er_set_area_error (char *server_area)
   crt_error.reserve_message_area (length);
   memcpy (crt_error.msg_area, ptr, length);
 
+#if defined (SERVER_MODE)
+  if (er_Error_observer != NULL)
+    {
+      (*er_Error_observer) ();
+    }
+#endif
+
   /* Call the logging function if any */
   if (severity <= prm_get_integer_value (PRM_ID_ER_LOG_LEVEL)
       && !(prm_get_bool_value (PRM_ID_ER_LOG_WARNING) == false && severity == ER_WARNING_SEVERITY)
@@ -2346,9 +2428,7 @@ er_set_area_error (char *server_area)
 	}
     }
 
-#if !defined (SERVER_MODE)
   er_stmt_fail_note (crt_error.err_id, severity, crt_error.file_name, crt_error.line_no, crt_error.msg_area);
-#endif /* !SERVER_MODE */
 
   return crt_error.err_id;
 }
@@ -2407,9 +2487,7 @@ void
 er_stack_push (void)
 {
   (void) context::get_thread_local_context ().push_error_stack ();
-#if !defined (SERVER_MODE)
   er_stmt_fail_save_on_push ();
-#endif /* !SERVER_MODE */
 }
 
 /*
@@ -2438,9 +2516,7 @@ er_stack_push_if_exists (void)
 
   // push
   (void) tl_context.push_error_stack ();
-#if !defined (SERVER_MODE)
   er_stmt_fail_save_on_push ();
-#endif /* !SERVER_MODE */
 }
 
 /*
@@ -2451,12 +2527,10 @@ er_stack_push_if_exists (void)
 void
 er_stack_pop (void)
 {
-#if !defined (SERVER_MODE)
   if (context::get_thread_local_context ().has_error_stack ())
     {
       er_stmt_fail_restore_on_pop (false);
     }
-#endif /* !SERVER_MODE */
   context::get_thread_local_context ().pop_error_stack_and_destroy ();
 }
 
@@ -2480,9 +2554,7 @@ er_stack_pop_and_keep_error (void)
       return;
     }
 
-#if !defined (SERVER_MODE)
   er_stmt_fail_restore_on_pop (true);
-#endif /* !SERVER_MODE */
   tl_context.pop_error_stack (top);
   if (top.err_id != NO_ERROR)
     {
@@ -2540,7 +2612,36 @@ er_stack_clearall (void)
     }
 }
 
-#if !defined (SERVER_MODE)
+/*
+ * er_stack_depth - the number of saved error frames of this thread
+ */
+int
+er_stack_depth (void)
+{
+  // *INDENT-OFF*
+  context &tl_context = context::get_thread_local_context ();
+  // *INDENT-ON*
+
+  return (int) tl_context.get_stack_depth ();
+}
+
+/*
+ * er_stack_clear_above - er_stack_clearall down to a floor: the frames at or below floor stay
+ *   floor(in): an er_stack_depth () value; 0 is er_stack_clearall
+ */
+void
+er_stack_clear_above (int floor)
+{
+  // *INDENT-OFF*
+  context &tl_context = context::get_thread_local_context ();
+  // *INDENT-ON*
+
+  while ((int) tl_context.get_stack_depth () > floor)
+    {
+      er_stack_pop_and_keep_error ();
+    }
+}
+
 /*
  * er_stmt_fail_kind - classify an error for the statement failure mark
  *   return: ER_STMT_FAIL_NONE, ER_STMT_FAIL_STMT, ER_STMT_FAIL_TRAN or ER_STMT_FAIL_DOWN
@@ -2608,7 +2709,7 @@ er_stmt_fail_note (int err_id, int severity, const char *file_name, int line_no,
 {
   int new_kind, old_kind;
 
-  if (er_Stmt_fail_scope_depth <= 0 || severity > ER_ERROR_SEVERITY)
+  if (er_Stmt_fail_scope_depth <= 0 || er_Stmt_fail_server_depth > 0 || severity > ER_ERROR_SEVERITY)
     {
       return;
     }
@@ -2747,6 +2848,9 @@ er_stmt_fail_begin (ER_STMT_FAIL_MARK * saved)
       er_stmt_fail_clear ();
     }
 
+  /* a stored procedure's callback runs a statement of the client half inside the server half */
+  saved->server_depth = er_Stmt_fail_server_depth;
+  er_Stmt_fail_server_depth = 0;
   er_Stmt_fail_scope_depth++;
 }
 
@@ -2771,6 +2875,7 @@ er_stmt_fail_end (ER_STMT_FAIL_MARK * saved)
     }
 
   er_Stmt_fail_scope_depth--;
+  er_Stmt_fail_server_depth = saved->server_depth;
   if (er_Stmt_fail_scope_depth == 0 || er_stmt_fail_is_kept ())
     {
       /* the outermost scope is closed, or an ended transaction outranks the enclosing statement failure */
@@ -2784,8 +2889,44 @@ er_stmt_fail_end (ER_STMT_FAIL_MARK * saved)
 
   er_stmt_fail_clear ();
   er_Stmt_fail_mark = *saved;
+  er_Stmt_fail_mark.server_depth = 0;	/* only a saved mark carries a depth */
   saved->msg = NULL;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * er_stmt_fail_server_enter - a folded session's client half enters the server half for a request
+ *   return: none
+ *
+ * Note: what the server half sets and handles there itself (a lock timeout it waits out again, a deadlock it
+ *       ignores) is the server's, as in a server process of its own. Only the error the request comes back with
+ *       is marked, by er_stmt_fail_server_exit (), as a CS client marks the error of a reply.
+ */
+void
+er_stmt_fail_server_enter (void)
+{
+  er_Stmt_fail_server_depth++;
+}
+
+/*
+ * er_stmt_fail_server_exit - the request goes back to the client half with the current error
+ *   return: none
+ */
+void
+er_stmt_fail_server_exit (void)
+{
+  assert (er_Stmt_fail_server_depth > 0);
+  if (--er_Stmt_fail_server_depth > 0)
+    {
+      return;
+    }
+
+  // *INDENT-OFF*
+  er_message &crt_error = context::get_thread_local_error ();
+  // *INDENT-ON*
+  er_stmt_fail_note (crt_error.err_id, crt_error.severity, crt_error.file_name, crt_error.line_no, crt_error.msg_area);
+}
+#endif /* SERVER_MODE */
 
 /*
  * er_stmt_fail_next - start the next statement of the same scope
@@ -2856,22 +2997,6 @@ bool
 er_stmt_fail_is_before_tran_end (void)
 {
   return er_stmt_fail_get () != NO_ERROR && er_Stmt_fail_mark.tran_ended;
-}
-
-/*
- * er_stmt_fail_blocks_request - must a new server request of the statement be refused
- *   return: true or false
- *
- * Note: once the statement has to fail, nothing more of it may reach the server. While the transaction goes on, the
- *       server undid only the request that failed, and the statement savepoint is rolled back by the caller. After a
- *       deadlock victim the server has rolled the transaction back, so the rest of the statement would run in a new
- *       transaction, with the dirty objects of the aborted one still in the workspace. After a server down there is
- *       no server to reach.
- */
-bool
-er_stmt_fail_blocks_request (void)
-{
-  return er_stmt_fail_get () != NO_ERROR;
 }
 
 /*
@@ -2994,7 +3119,6 @@ er_stmt_fail_forget_committed (void)
 
   return err_id;
 }
-#endif /* !SERVER_MODE */
 
 
 /*
@@ -3901,13 +4025,6 @@ er_is_error_severity (er_severity severity)
     }
 }
 
-#if defined (CS_MODE)
-void
-er_set_ignore_uninit (bool ignore)
-{
-  er_Ignore_uninit = ignore;
-}
-#endif
 
 /* *INDENT-OFF* */
 namespace cuberr
@@ -3926,6 +4043,56 @@ namespace cuberr
   }
 } // namespace cuberr
 /* *INDENT-ON* */
+
+static void (*er_Crash_dump_hook) (int fd) = NULL;
+
+void
+er_set_crash_dump_hook (void (*hook) (int fd))
+{
+  er_Crash_dump_hook = hook;
+}
+
+#if !defined(WINDOWS)
+static void (*er_Crash_block_hook) (void) = NULL;
+
+void
+er_set_crash_block_hook (void (*hook) (void))
+{
+  er_Crash_block_hook = hook;
+}
+
+/*
+ * er_crash_block_record () - the crash handler's line of the crash block record, for the statement of the thread
+ *   whose own fault raised the signal (the kernel's, or its own abort ()); a signal a user sent writes none
+ */
+void
+er_crash_block_record (int sig, const siginfo_t * info)
+{
+  if (er_Crash_block_hook != NULL && info != NULL
+      && (info->si_code > 0 || (sig == SIGABRT && info->si_code == SI_TKILL && info->si_pid == getpid ())))
+    {
+      (*er_Crash_block_hook) ();
+    }
+  UNIT_TEST_STEP ("block.write");
+}
+
+/*
+ * er_crash_set_default () - the crash handler's first steps: the crash block record's line, then the signal's
+ *   default action, so that a fault of another thread ends the server only after the line is written
+ *   return: NO_ERROR, or ER_FAILED when the default action could not be set
+ */
+int
+er_crash_set_default (int sig, const siginfo_t * info)
+{
+  er_crash_block_record (sig, info);
+  if (os_set_signal_handler (sig, SIG_DFL) == SIG_ERR)
+    {
+      return ER_FAILED;
+    }
+  UNIT_TEST_STEP ("block.reset");
+  return NO_ERROR;
+}
+#endif
 
 #if !defined(WINDOWS)
 void
@@ -4034,6 +4201,12 @@ er_print_crash_callstack (int sig)
       args += strlen (args) + 1;
     }
   fprintf (fp, "\n\n");
+
+  if (er_Crash_dump_hook != NULL)
+    {
+      fflush (fp);
+      (*er_Crash_dump_hook) (fileno (fp));
+    }
 
   if (!fname_table)
     {

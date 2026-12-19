@@ -46,7 +46,7 @@ if(${CMAKE_SYSTEM_NAME} MATCHES "AIX")
   target_link_libraries(cmstat LINK_PRIVATE perfstat)
 elseif(WIN32)
   set_target_properties(cmstat PROPERTIES LINK_FLAGS "/DEF:\"${CMAKE_SOURCE_DIR}/win/cmstat/cmstat.def\"")
-  target_link_libraries(cmstat LINK_PRIVATE ws2_32 psapi cubridcs)
+  target_link_libraries(cmstat LINK_PRIVATE ws2_32 psapi cubridcommon)
 endif()
 
 
@@ -67,7 +67,13 @@ add_library(cmdep SHARED ${CMDEP_SOURCES})
 set_target_properties(cmdep PROPERTIES SOVERSION "${CUBRID_MAJOR_VERSION}.${CUBRID_MINOR_VERSION}")
 set_target_properties(cmdep PROPERTIES PUBLIC_HEADER "${CM_COMMON_DIR}/cm_dep.h")
 target_include_directories(cmdep PRIVATE ${EP_INCLUDES})
-target_link_libraries(cmdep LINK_PRIVATE cubridcs)
+# The database tasks run SQL over CCI on a session cmdep opens itself on the server's adoption socket, which takes
+# CCI's connection handle: cmdep links its own copy of the CCI objects and exports none of them.
+add_library(cmdep_cci STATIC $<TARGET_OBJECTS:cascci>)
+target_link_libraries(cmdep LINK_PRIVATE cubridcommon cmdep_cci ${EP_LIBS} ${CMAKE_THREAD_LIBS_INIT})
+if(UNIX)
+  target_link_options(cmdep PRIVATE "LINKER:--exclude-libs,libcmdep_cci.a:libssl.a:libcrypto.a")
+endif(UNIX)
 if(WIN32)
   set_target_properties(cmdep PROPERTIES LINK_FLAGS "/DEF:\"${CMAKE_SOURCE_DIR}/win/cmdep/cmdep.def\"")
   target_link_libraries(cmdep LINK_PRIVATE ws2_32)
@@ -98,7 +104,7 @@ SET_SOURCE_FILES_PROPERTIES(
 if(WIN32)
   list(APPEND CUB_SAINFO_SOURCES ${CMAKE_BINARY_DIR}/version.rc)
 endif(WIN32)
-add_executable(cub_sainfo ${CUB_JOBSA_SOURCES})
+add_executable(cub_sainfo ${CUB_SAINFO_SOURCES})
 target_link_libraries(cub_sainfo cubridsa)
 
 install(TARGETS cmstat cmdep cub_jobsa cub_sainfo

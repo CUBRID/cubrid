@@ -53,8 +53,21 @@
 #define DEFAULT_OBSTACK_CHUNK_SIZE      32768	/* 1024 x 32 */
 
 #if !defined (SERVER_MODE)
+#if defined (SA_MODE)
 extern unsigned int db_on_server;
+#else /* SA_MODE */
+/* a process that is no database engine never runs the server's side */
+#define db_on_server 0
+#endif /* !SA_MODE */
 HL_HEAPID private_heap_id = 0;
+#else /* !SERVER_MODE */
+/* the folded client half: a thread inside a session's activation bracket and
+ * off the server half allocates client-private memory from the session
+ * workspace, as CS and SA do (their db_private_alloc is db_ws_alloc while
+ * !db_on_server).  A server thread (db_on_server == 1) stops at the first test. */
+extern thread_local unsigned int db_on_server;	/* network_interface_sr.cpp */
+extern bool csc_bracket_is_active (void);	/* client_session_context.cpp */
+#define DB_PRIVATE_IS_CLIENT_HALF() (!db_on_server && csc_bracket_is_active ())
 #endif /* SERVER_MODE */
 
 #if defined (SERVER_MODE)
@@ -438,9 +451,9 @@ void *
 db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 #endif				/* NDEBUG */
 {
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
   void *ptr = NULL;
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 
 #if defined (SERVER_MODE)
   HL_HEAPID heap_id;
@@ -448,12 +461,18 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 
   assert (size > 0);
 
-#if defined (CS_MODE)
-  return db_ws_alloc (size);
+#if !defined (SERVER_MODE) && !defined (SA_MODE)
+  /* a process that is no database engine has no workspace */
+  return malloc (size);
 #elif defined (SERVER_MODE)
   if (size <= 0)
     {
       return NULL;
+    }
+
+  if (DB_PRIVATE_IS_CLIENT_HALF ())
+    {
+      return db_ws_alloc (size);
     }
 
   heap_id = db_private_get_heapid_from_thread (thrd);
@@ -572,20 +591,25 @@ void *
 db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc_track)
 #endif				/* NDEBUG */
 {
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
   void *new_ptr = NULL;
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 
 #if defined (SERVER_MODE)
   HL_HEAPID heap_id;
 #endif
 
-#if defined (CS_MODE)
-  return db_ws_realloc (ptr, size);
+#if !defined (SERVER_MODE) && !defined (SA_MODE)
+  return realloc (ptr, size);
 #elif defined (SERVER_MODE)
   if (size <= 0)
     {
       return NULL;
+    }
+
+  if (DB_PRIVATE_IS_CLIENT_HALF ())
+    {
+      return db_ws_realloc (ptr, size);
     }
 
   heap_id = db_private_get_heapid_from_thread (thrd);
@@ -790,9 +814,15 @@ db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
       return;
     }
 
-#if defined (CS_MODE)
-  db_ws_free (ptr);
+#if !defined (SERVER_MODE) && !defined (SA_MODE)
+  free (ptr);
 #elif defined (SERVER_MODE)
+  if (DB_PRIVATE_IS_CLIENT_HALF ())
+    {
+      db_ws_free (ptr);
+      return;
+    }
+
   heap_id = db_private_get_heapid_from_thread (thrd);
 
   if (heap_id)

@@ -40,6 +40,8 @@
 #include <stdlib.h>
 #include <stdint.h>
 
+#include "log_applier_run.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -50,55 +52,95 @@ typedef enum
   LA_SCHED_PARKED = 2
 } LA_SCHED_STATUS;
 
+#if !defined (SERVER_MODE)
 static LA_COORDINATOR_CONFIG la_Coordinator_config;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static bool la_Coordinator_initialized = false;
+#endif /* !SERVER_MODE */
 
 /* position in la_Coordinator_live_workers where the next search for a worker starts */
+#if !defined (SERVER_MODE)
 static int la_Coordinator_next_worker = 0;
+#endif /* !SERVER_MODE */
 
 /* Indexes of the workers that take tasks, in increasing order. Every task goes to one of them: a worker that
  * failed to start never pops its queue, so a task given to it would stall the gap-free frontier for good. */
+#if !defined (SERVER_MODE)
 static int la_Coordinator_live_workers[LA_MAX_WORKER_COUNT];
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Coordinator_live_worker_count = 0;
+#endif /* !SERVER_MODE */
 
 /* What the last pass over the parked tasks saw. la_coordinator_pending_may_release compares it and skips the
  * rescan when nothing they wait for has changed, so that the coordinator does not spend its time rescanning the
  * whole list. */
 /* false until the first pass, so there is nothing to compare with yet */
+#if !defined (SERVER_MODE)
 static bool la_Coordinator_pending_scan_valid = false;
+#endif /* !SERVER_MODE */
 /* gate completion version at the last pass; a change means a unit completed */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_pending_seen_completion = 0;
+#endif /* !SERVER_MODE */
 /* gate dispatch version at the last pass; a change means a unit went to a worker */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_pending_seen_dispatch = 0;
+#endif /* !SERVER_MODE */
 /* a task left in the last pass waits for an earlier unit to be dispatched */
+#if !defined (SERVER_MODE)
 static bool la_Coordinator_pending_waits_dispatch = false;
+#endif /* !SERVER_MODE */
 /* a task left in the last pass waits for units on several workers to complete, which needs those workers to commit */
+#if !defined (SERVER_MODE)
 static bool la_Coordinator_pending_waits_completion = false;
+#endif /* !SERVER_MODE */
 /* workers whose full queue left a task parked in the last pass, one bit per worker. Note that one bit per worker
  * in a UINT64 holds at most 64 workers; the static_assert below stops the build if the worker limit goes past it. */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_pending_room_workers = 0;
+#endif /* !SERVER_MODE */
 /* workers holding the unfinished predecessors of the tasks la_Coordinator_pending_waits_completion stands for, one
  * bit per worker (la_gate_get_wait_owners); the commit request for those tasks goes to them alone */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_pending_commit_workers = 0;
+#endif /* !SERVER_MODE */
 /* the latest dependency, as a position (la_gate_lsa_to_int), of those tasks: the workers are asked to commit once
  * they have applied up to it */
+#if !defined (SERVER_MODE)
 static std::int64_t la_Coordinator_pending_commit_pos = -1;
+#endif /* !SERVER_MODE */
 static_assert (LA_MAX_WORKER_COUNT <= 64, "la_Coordinator_pending_room_workers keeps one bit per worker");
 
 /* tasks pushed to the worker queues so far */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_queued_count = 0;
+#endif /* !SERVER_MODE */
 /* when the coordinator last pushed a task to a worker queue (la_monotonic_now_ns), 0 before the first */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_last_queued_ns = 0;
+#endif /* !SERVER_MODE */
 /* Gate completion version and la_Coordinator_queued_count when the coordinator last asked the workers to commit.
  * Until a unit completes or a task is queued after a request, the request still reaches every open transaction a
  * parked task may wait for, so asking again would only make the workers commit again after their next task. */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_requested_completion = UINT64_MAX;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_requested_queued = UINT64_MAX;
+#endif /* !SERVER_MODE */
 /* the same for the requests to some workers only (la_coordinator_request_commit_workers), and the workers asked
  * since the completion version or queued count changed */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_targeted_completion = UINT64_MAX;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_targeted_queued = UINT64_MAX;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static UINT64 la_Coordinator_targeted_workers = 0;
+#endif /* !SERVER_MODE */
 
 /* the bit for worker w in la_Coordinator_pending_room_workers */
 #define LA_COORDINATOR_WORKER_BIT(w) (1ULL << (w))
@@ -115,7 +157,9 @@ static UINT64 la_Coordinator_targeted_workers = 0;
 #define LA_COORDINATOR_ROOM_WAIT_MSEC 100
 
 /* the worker the last la_coordinator_route call had to send its task to but found with a full queue; -1 otherwise */
+#if !defined (SERVER_MODE)
 static int la_Coordinator_route_full_worker = -1;
+#endif /* !SERVER_MODE */
 
 /* Most tasks the pending list holds before the coordinator stops reading the log. A chain whose head is parked
  * parks every task after it, as each waits for the one before to be dispatched, and each pass over the list then
@@ -131,7 +175,64 @@ static int la_Coordinator_route_full_worker = -1;
 #define LA_COORDINATOR_BUDGET_WAIT_MSEC 10
 
 /* commit_lsa of the last submitted task; the next one carries it as prev_unit_lsa */
+#if !defined (SERVER_MODE)
 static LOG_LSA la_Coordinator_last_submitted_lsa = LSA_INITIALIZER;
+#endif /* !SERVER_MODE */
+
+#if defined (SERVER_MODE)
+/* the module's part of the run of the applier the calling thread works for (log_applier_run.hpp) */
+// *INDENT-OFF*
+struct la_coordinator_run_part
+{
+  LA_COORDINATOR_CONFIG la_Coordinator_config {};
+  bool la_Coordinator_initialized = false;
+  int la_Coordinator_next_worker = 0;
+  int la_Coordinator_live_workers[LA_MAX_WORKER_COUNT] {};
+  int la_Coordinator_live_worker_count = 0;
+  bool la_Coordinator_pending_scan_valid = false;
+  UINT64 la_Coordinator_pending_seen_completion = 0;
+  UINT64 la_Coordinator_pending_seen_dispatch = 0;
+  bool la_Coordinator_pending_waits_dispatch = false;
+  bool la_Coordinator_pending_waits_completion = false;
+  UINT64 la_Coordinator_pending_room_workers = 0;
+  UINT64 la_Coordinator_pending_commit_workers = 0;
+  std::int64_t la_Coordinator_pending_commit_pos = -1;
+  UINT64 la_Coordinator_queued_count = 0;
+  UINT64 la_Coordinator_last_queued_ns = 0;
+  UINT64 la_Coordinator_requested_completion = UINT64_MAX;
+  UINT64 la_Coordinator_requested_queued = UINT64_MAX;
+  UINT64 la_Coordinator_targeted_completion = UINT64_MAX;
+  UINT64 la_Coordinator_targeted_queued = UINT64_MAX;
+  UINT64 la_Coordinator_targeted_workers = 0;
+  int la_Coordinator_route_full_worker = -1;
+  LOG_LSA la_Coordinator_last_submitted_lsa = LSA_INITIALIZER;
+};
+// *INDENT-ON*
+static la_run_module_part<la_coordinator_run_part> la_coordinator_run_part_registrar (LA_RUN_COORDINATOR);
+#define LA_THIS_PART LA_RUN_PART (la_coordinator_run_part, LA_RUN_COORDINATOR)
+#define la_Coordinator_config (LA_THIS_PART.la_Coordinator_config)
+#define la_Coordinator_initialized (LA_THIS_PART.la_Coordinator_initialized)
+#define la_Coordinator_next_worker (LA_THIS_PART.la_Coordinator_next_worker)
+#define la_Coordinator_live_workers (LA_THIS_PART.la_Coordinator_live_workers)
+#define la_Coordinator_live_worker_count (LA_THIS_PART.la_Coordinator_live_worker_count)
+#define la_Coordinator_pending_scan_valid (LA_THIS_PART.la_Coordinator_pending_scan_valid)
+#define la_Coordinator_pending_seen_completion (LA_THIS_PART.la_Coordinator_pending_seen_completion)
+#define la_Coordinator_pending_seen_dispatch (LA_THIS_PART.la_Coordinator_pending_seen_dispatch)
+#define la_Coordinator_pending_waits_dispatch (LA_THIS_PART.la_Coordinator_pending_waits_dispatch)
+#define la_Coordinator_pending_waits_completion (LA_THIS_PART.la_Coordinator_pending_waits_completion)
+#define la_Coordinator_pending_room_workers (LA_THIS_PART.la_Coordinator_pending_room_workers)
+#define la_Coordinator_pending_commit_workers (LA_THIS_PART.la_Coordinator_pending_commit_workers)
+#define la_Coordinator_pending_commit_pos (LA_THIS_PART.la_Coordinator_pending_commit_pos)
+#define la_Coordinator_queued_count (LA_THIS_PART.la_Coordinator_queued_count)
+#define la_Coordinator_last_queued_ns (LA_THIS_PART.la_Coordinator_last_queued_ns)
+#define la_Coordinator_requested_completion (LA_THIS_PART.la_Coordinator_requested_completion)
+#define la_Coordinator_requested_queued (LA_THIS_PART.la_Coordinator_requested_queued)
+#define la_Coordinator_targeted_completion (LA_THIS_PART.la_Coordinator_targeted_completion)
+#define la_Coordinator_targeted_queued (LA_THIS_PART.la_Coordinator_targeted_queued)
+#define la_Coordinator_targeted_workers (LA_THIS_PART.la_Coordinator_targeted_workers)
+#define la_Coordinator_route_full_worker (LA_THIS_PART.la_Coordinator_route_full_worker)
+#define la_Coordinator_last_submitted_lsa (LA_THIS_PART.la_Coordinator_last_submitted_lsa)
+#endif /* SERVER_MODE */
 
 /* results la_coordinator_collect_results takes under one lock of the result queue */
 #define LA_COORDINATOR_COLLECT_BATCH 64

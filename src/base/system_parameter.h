@@ -596,6 +596,8 @@ enum param_id
   /* eager receive: the transaction thread waits on its socket for the next request */
   PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
 
+  PRM_ID_RESERVED_DBA_CLIENTS,
+  PRM_ID_MAX_SERVER_MEMORY_SIZE,
   /* how long a client trusts the statistics it checked for a bind fingerprint (histogram_cl.cpp) */
   PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
 
@@ -712,6 +714,14 @@ extern "C"
 
 #define PRM_FOR_PL_CONTEXT  0x00020000	/* is for PL parameter */
 
+#define PRM_CLIENT_COMPILE  0x00040000	/* client-only parameter the client half reads while compiling or rendering;
+					 * a session parameter so that the folded server keeps one value per session,
+					 * hidden and test-only ones included */
+
+#define PRM_HA_PROCESS      0x00080000	/* read by an HA process (copylogdb, applylogdb, applyinfo), which loaded it from
+					 * the files at its start: the server thread doing that work reads the value
+					 * sysprm_read_client_values () read for it (sysprm_set_thread_client_values) */
+
 #define PRM_DEPRECATED      0x40000000	/* is deprecated */
 #define PRM_OBSOLETED       0x80000000	/* is obsoleted */
 
@@ -764,6 +774,20 @@ extern "C"
 #define SERVER_SESSION_CHCK  ((PRM_FOR_SESSION | PRM_FOR_SERVER) & ~PRM_CLIENT_SESSION)	// 0x00000104
 #define PRM_SERVER_SESSION(id)  (((GET_PRM (id))->static_flag & SERVER_SESSION_MASK) == SERVER_SESSION_CHCK)
 
+/* client-only session parameters: the folded server's client half reads them from the session (the CS client read
+ * its own copy); its server half keeps reading the process value, as a server always did */
+#define CLIENT_ONLY_SESSION_MASK  (PRM_FOR_SESSION | PRM_FOR_CLIENT | PRM_FOR_SERVER)
+#define CLIENT_ONLY_SESSION_CHCK  (PRM_FOR_SESSION | PRM_FOR_CLIENT)
+#define PRM_CLIENT_ONLY_SESSION(id)  (((GET_PRM (id))->static_flag & CLIENT_ONLY_SESSION_MASK) == CLIENT_ONLY_SESSION_CHCK)
+#define PRM_SESSION_VALUE(id)  (PRM_SERVER_SESSION (id) || PRM_CLIENT_ONLY_SESSION (id))
+/* the value is not always the process's: prm_get_value () decides */
+#if defined (SERVER_MODE)
+#define PRM_SESSION_READTHROUGH(id) \
+  (PRM_SESSION_VALUE (id) || (((GET_PRM (id))->static_flag & PRM_HA_PROCESS) && prm_Thread_client_values != NULL))
+#else
+#define PRM_SESSION_READTHROUGH(id)  PRM_SESSION_VALUE (id)
+#endif
+
 /*
  * for PRM_ID_PARALLELISM
  */
@@ -798,24 +822,6 @@ extern "C"
   typedef int SYSPRM_INDIRECT_POS;
   extern SYSPRM_INDIRECT_POS prm_Def_session_idx[];
 
-#if defined (CS_MODE)
-/* when system parameters are loaded, session parameters need to be cached for
- * future clients that connect to broker
- */
-  extern SESSION_PARAM *cached_session_parameters;
-#if defined (MULTI_CONN_TO_A_SERVER)
-  /*
-   * Session parameter values of the sub-client of the current thread. NULL on the other threads (e.g., the main
-   * client), which use prm_Def. It is set when the session of the sub-client is created.
-   */
-  extern CUB_THREAD_LOCAL SESSION_PARAM *sysprm_Sub_client_session_params;
-#define PRM_SUB_CLIENT_SESSION(id) \
-  (((GET_PRM (id))->static_flag & PRM_FOR_SESSION) && sysprm_Sub_client_session_params != NULL)
-
-  extern int sysprm_set_sub_client_session_parameters (const SESSION_PARAM * session_params);
-  extern void sysprm_free_sub_client_session_parameters (void);
-#endif
-#endif				/* CS_MODE */
 
   extern const char *prm_get_name (PARAM_ID prm_id);
 
@@ -837,6 +843,25 @@ extern "C"
 #if defined (SERVER_MODE)
   extern int sysprm_read_ha_node_lists (const char *db_name, char *node_list, size_t node_size, char *replica_list,
 					size_t replica_size);
+
+  /* the values a client process of a database would load for some parameters, read by one thread instead of the
+   * server's own: values[i] is the value of ids[i] */
+  typedef struct sysprm_client_values SYSPRM_CLIENT_VALUES;
+  struct sysprm_client_values
+  {
+    const PARAM_ID *ids;
+    int count;
+    SYSPRM_VALUE *values;
+    bool client_half;		/* read by the thread's client half only (db_on_server == 0), its server half reads
+				 * the server's */
+  };
+  // *INDENT-OFF*
+  extern thread_local __attribute__ ((tls_model ("initial-exec"))) const SYSPRM_CLIENT_VALUES *prm_Thread_client_values;
+  // *INDENT-ON*
+  extern int sysprm_read_client_values (const char *db_name, SYSPRM_CLIENT_VALUES * client_values);
+  extern void sysprm_clear_client_values (SYSPRM_CLIENT_VALUES * client_values);
+  extern void sysprm_set_thread_client_values (const SYSPRM_CLIENT_VALUES * client_values);
+  extern const SYSPRM_CLIENT_VALUES *sysprm_get_thread_client_values (void);
 #endif				/* SERVER_MODE */
   extern void sysprm_final (void);
   extern void sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_DUMP_CONDITION if_cond,
@@ -848,10 +873,9 @@ extern "C"
   extern SYSPRM_ERR sysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments);
   extern SYSPRM_ERR sysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE ** prm_values_ptr);
   extern int sysprm_get_force_server_parameters (SYSPRM_ASSIGN_VALUE ** change_values);
-  extern void sysprm_tune_client_parameters (void);
   extern void sysprm_free_session_parameters (SESSION_PARAM ** session_parameters);
 
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 #if defined (SERVER_MODE)
   extern SYSPRM_ERR sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool * need_dba);
 #endif
@@ -861,12 +885,13 @@ extern "C"
   extern void xsysprm_dump_server_parameters (FILE * fp, unsigned int in_flags, SYSPRM_DUMP_CONDITION if_cond,
 					      unsigned int out_flags, SYSPRM_DUMP_CONDITION of_cond, bool old_style);
   extern SYSPRM_ASSIGN_VALUE *xsysprm_get_pl_context_parameters (int flag);
-#endif				/* !CS_MODE */
+#endif				/* SERVER_MODE || SA_MODE */
 
   extern int sysprm_set_force (PARAM_ID param_id, const char *pvalue);
   extern int sysprm_set_to_default (PARAM_ID param_id, bool set_to_force);
   extern int sysprm_check_range (PARAM_ID param_id, void *value);
   extern int sysprm_get_range (PARAM_ID id, void *min, void *max);
+  extern bool sysprm_param_is_set (PARAM_ID id);
   extern int prm_get_master_port_id (void);
   extern bool prm_get_commit_on_shutdown (void);
 
@@ -881,13 +906,12 @@ extern "C"
 
 #if defined (SERVER_MODE)
   extern int sysprm_session_init_session_parameters (SESSION_PARAM ** session_params, int *found_session_parameters);
+  /* builds the in-process client's session-parameter array from the
+   * live process values (no network handshake to deliver them) */
+  extern SESSION_PARAM *sysprm_alloc_session_parameters_from_defaults (void);
 #endif				/* SERVER_MODE */
 
-#if defined (CS_MODE)
-  extern void sysprm_update_client_session_parameters (SESSION_PARAM * session_parameters);
-#endif				/* CS_MODE */
 
-#if !defined (SERVER_MODE)
   extern char *sysprm_print_parameters_for_qry_string (void);
   extern bool sysprm_is_in_qry_string (PARAM_ID prm_id, const char *qry_string);
   extern char *sysprm_print_parameters_for_ha_repl (void);
@@ -895,13 +919,14 @@ extern "C"
 						       SYSPRM_ASSIGN_VALUE ** assignments_ptr);
   extern SYSPRM_ERR sysprm_make_default_values (const char *data, char *default_val_buf, const int buf_size);
   extern int sysprm_init_intl_param (void);
-#endif				/* !SERVER_MODE */
 
   extern int sysprm_print_assign_values (SYSPRM_ASSIGN_VALUE * prm_values, char *buffer, int length);
+  extern int sysprm_print_client_compile_parameters (char *buffer, size_t length);
+#if defined (SERVER_MODE)
+  extern SYSPRM_ERR sysprm_init_client_compile_parameters (const char *data, bool test_mode);
+#endif
   extern int sysprm_set_error (SYSPRM_ERR rc, const char *data);
   extern int sysprm_get_session_parameters_count (void);
-  /* in the client library only (CS_MODE); for a broker */
-  extern int sysprm_get_cached_session_param_int (PARAM_ID prm_id, int default_value);
 
 #if defined (WINDOWS)
   /* FIXME!!! Segmentation fault when using inline function on Window. Temporarily, disable inline functions on Window. */
@@ -933,13 +958,7 @@ extern "C"
     assert (PRM_IS_INTEGER (GET_PRM (prm_id)) || PRM_IS_KEYWORD (GET_PRM (prm_id)));
 
 #if defined (SERVER_MODE)
-    if (PRM_SERVER_SESSION (prm_id))
-      {
-	return PRM_GET_INT_P (prm_get_value (prm_id));
-      }
-#endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
+    if (PRM_SESSION_READTHROUGH (prm_id))
       {
 	return PRM_GET_INT_P (prm_get_value (prm_id));
       }
@@ -959,13 +978,7 @@ extern "C"
     assert (PRM_IS_BOOLEAN (GET_PRM (prm_id)));
 
 #if defined (SERVER_MODE)
-    if (PRM_SERVER_SESSION (prm_id))
-      {
-	return PRM_GET_BOOL_P (prm_get_value (prm_id));
-      }
-#endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
+    if (PRM_SESSION_READTHROUGH (prm_id))
       {
 	return PRM_GET_BOOL_P (prm_get_value (prm_id));
       }
@@ -985,13 +998,7 @@ extern "C"
     assert (PRM_IS_FLOAT (GET_PRM (prm_id)));
 
 #if defined (SERVER_MODE)
-    if (PRM_SERVER_SESSION (prm_id))
-      {
-	return PRM_GET_FLOAT_P (prm_get_value (prm_id));
-      }
-#endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
+    if (PRM_SESSION_READTHROUGH (prm_id))
       {
 	return PRM_GET_FLOAT_P (prm_get_value (prm_id));
       }
@@ -1011,13 +1018,7 @@ extern "C"
     assert (PRM_IS_STRING (GET_PRM (prm_id)));
 
 #if defined (SERVER_MODE)
-    if (PRM_SERVER_SESSION (prm_id))
-      {
-	return PRM_GET_STRING_P (prm_get_value (prm_id));
-      }
-#endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
+    if (PRM_SESSION_READTHROUGH (prm_id))
       {
 	return PRM_GET_STRING_P (prm_get_value (prm_id));
       }
@@ -1038,13 +1039,7 @@ extern "C"
     assert (PRM_IS_INTEGER_LIST (GET_PRM (prm_id)));
 
 #if defined (SERVER_MODE)
-    if (PRM_SERVER_SESSION (prm_id))
-      {
-	return PRM_GET_INTEGER_LIST_P (prm_get_value (prm_id));
-      }
-#endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
+    if (PRM_SESSION_READTHROUGH (prm_id))
       {
 	return PRM_GET_INTEGER_LIST_P (prm_get_value (prm_id));
       }
@@ -1064,13 +1059,7 @@ extern "C"
     assert (PRM_IS_BIGINT (GET_PRM (prm_id)));
 
 #if defined (SERVER_MODE)
-    if (PRM_SERVER_SESSION (prm_id))
-      {
-	return PRM_GET_BIGINT_P (prm_get_value (prm_id));
-      }
-#endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
+    if (PRM_SESSION_READTHROUGH (prm_id))
       {
 	return PRM_GET_BIGINT_P (prm_get_value (prm_id));
       }

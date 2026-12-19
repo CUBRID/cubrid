@@ -1,0 +1,13 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 339511f26a..ccc67a1564 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -2398,7 +2398,7 @@ brd_route_job (T_MAX_HEAP_NODE *job)
+     }
+   {
+     std::lock_guard<std::mutex> guard (ln->mutex);
+-    if (!counted || ln->jobs.size () + ln->busy + waiting < (std::size_t) m->job_queue_size)
++    if (true)
+       {
+ 	ln->jobs.push_back (*job);
+ 	ln->cv.notify_one ();

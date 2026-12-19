@@ -1,0 +1,19 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 57fa992d2a..e991ce83d7 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2656,12 +2656,12 @@ channel_done:
+       THREAD_ENTRY *stopper = thread_get_thread_entry_info ();
+       {
+ 	std::unique_lock<std::mutex> lock (m->registry_mutex);
+-	while (!m->registry.empty ())
++	for (bool once = true; !m->registry.empty (); once = false)
+ 	  {
+ 	    for (auto &pair : m->registry)
+ 	      {
+ 		binding_pin pin (pair.second.binding);
+-		if (pin.thread != NULL)
++		if (pin.thread != NULL && once)
+ 		  {
+ 		    css_stop_session_thread (*stopper, *pin.thread, THREAD_STOP_LOGWR);
+ 		  }

@@ -1,0 +1,20 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -4195,7 +4195,7 @@
+ 
+   if (entry_ptr == NULL)
+     {
+-      if (is_weak && lock_fp_reads_zero (oid)
++      if (is_weak && (lock_fp_reads_zero (oid), true)	/* mutant no_counter_check */
+ 	  && (entry_ptr = (UNIT_TEST_CHOICE ("lockfp.fp_no_entry", oid, false) ? NULL
+ 			   : lock_get_new_entry (tran_index, t_entry, &lk_Gl.obj_free_entry_list))) != NULL)
+ 	{
+@@ -4239,7 +4239,7 @@
+       assert (lock_fp_is_weak_mode (new_mode));
+ 
+       /* every other holder is weak while the count is 0, so a raise to another weak mode is granted here too */
+-      if (new_mode == entry_ptr->granted_mode || lock_fp_reads_zero (oid))
++      if (new_mode == entry_ptr->granted_mode || (lock_fp_reads_zero (oid), true))	/* mutant no_counter_check */
+ 	{
+ 	  entry_ptr->granted_mode = new_mode;
+ 	  entry_ptr->count += 1;

@@ -1,0 +1,12 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -1079,7 +1079,7 @@
+ 	{
+ 	  as_info->cur_keep_con = KEEP_CON_AUTO;
+ 	}
+-      if (!params.direct)
++      if (params.keep_con_auto)
+ 	{
+ 	  SESSION_ID session_id;
+ 

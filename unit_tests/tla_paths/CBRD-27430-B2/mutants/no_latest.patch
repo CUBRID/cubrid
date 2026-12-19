@@ -1,0 +1,18 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index c95d096535..9554f0dbb6 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1494,12 +1494,7 @@ namespace cubconn
+ 	    token = body.token;
+ 	    /* a handoff that carries an older conf than the broker has sent since takes the newer */
+ 	    session_config &latest = m.latest_config[ch.broker_name];
+-	    if (latest.seq > params.config.seq)
+-	      {
+-		params.config = latest;
+-		binding->config = latest;
+-	      }
+-	    else
++	    if (params.config.seq > latest.seq)
+ 	      {
+ 		latest = params.config;
+ 	      }

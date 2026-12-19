@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 3d94bde4bc..b427e70a77 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -308,7 +308,7 @@ exit_server (const THREAD_ENTRY & thread_ref, bool aborted)
+       int errid;
+ 
+       (void) abort_tran_on_error (const_cast < THREAD_ENTRY * >(&thread_ref), TRAN_UNACTIVE_UNKNOWN, &errid, aborted);
+-      if (errid == ER_DB_NO_MODIFICATIONS && thread_ref.conn_entry != NULL)
++      if (false && errid == ER_DB_NO_MODIFICATIONS && thread_ref.conn_entry != NULL)
+ 	{
+ 	  /* as return_error_to_client: the reset table closes a normal client on a standby at its next boundary */
+ 	  thread_ref.conn_entry->reset_on_commit = true;

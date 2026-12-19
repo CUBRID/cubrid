@@ -49,14 +49,17 @@
 #ifndef _SP_CONTEXT_RULES_HPP_
 #define _SP_CONTEXT_RULES_HPP_
 
-#if defined (SERVER_MODE)
-#error Does not belong to server module
-#endif /* SERVER_MODE */
-
 #include "db_multi_threads_connections.h"
 #include "parse_tree.h"
 
 #include <vector>
+
+/* a session of the folded server runs these on its own thread, as a client process does */
+#if defined (SERVER_MODE)
+#define SP_CONTEXT_TLS thread_local
+#else
+#define SP_CONTEXT_TLS CUB_THREAD_LOCAL
+#endif
 
 enum sp_stmt_category
 {
@@ -66,16 +69,14 @@ enum sp_stmt_category
   SP_STMT_DML
 };
 
-extern CUB_THREAD_LOCAL int sp_In_sql_depth;
-extern CUB_THREAD_LOCAL int sp_In_trigger_depth;
-extern CUB_THREAD_LOCAL int sp_Trigger_call_depth;
-extern CUB_THREAD_LOCAL bool sp_In_statement_savepoint;
-extern CUB_THREAD_LOCAL bool sp_Object_lock_only;
+extern SP_CONTEXT_TLS int sp_In_sql_depth;
+extern SP_CONTEXT_TLS int sp_In_trigger_depth;
+extern SP_CONTEXT_TLS int sp_Trigger_call_depth;
+extern SP_CONTEXT_TLS bool sp_In_statement_savepoint;
+extern SP_CONTEXT_TLS bool sp_Object_lock_only;
 
-#if defined (SA_MODE)
 /* true while the request being served in process is a query execution, false for a CALL */
-extern CUB_THREAD_LOCAL bool sp_Sa_query_request;
-#endif /* SA_MODE */
+extern SP_CONTEXT_TLS bool sp_Sa_query_request;
 
 /* The category of a statement a stored procedure asked this client to run. stmt_type is the value
  * db_get_statement_type () returns for it; statement node types have their CUBRID_STMT_TYPE values (parse_tree.h),

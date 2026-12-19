@@ -1,0 +1,7 @@
+ul51.scratch < 0
+ul51.scratch > 2
+ul71.err > cubrid: /__w/cubrid/cubrid/cubrid/src/executables/unload_object_file.c:N: int write_object_file(TEXT_BUFFER_BLK*): Assertion `_errno == N || _errno == N' failed.
+ul71.rc < 1
+ul71.rc > 254
+x2.err > Server no longer responding.
+x2.err > Server no longer responding.

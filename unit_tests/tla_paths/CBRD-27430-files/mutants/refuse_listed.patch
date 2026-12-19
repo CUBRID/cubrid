@@ -1,0 +1,12 @@
+diff --git a/src/loaddb/load_db.c b/src/loaddb/load_db.c
+--- a/src/loaddb/load_db.c
++++ b/src/loaddb/load_db.c
+@@ -1079,7 +1079,7 @@
+ 	}
+     }
+   /* the files the list of schema files names, in its directory (ldr_check_file_list ()) */
+-  list = args.schema_file_list.empty ()? NULL : fopen (args.schema_file_list.c_str (), "r");
++  list = NULL;			/* mutant refuse_listed: the files the list of schema files names are refused */
+   if (list != NULL)
+     {
+       std::string::size_type separator = args.schema_file_list.find_last_of (PATH_SEPARATOR);

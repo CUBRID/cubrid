@@ -1,0 +1,16 @@
+diff --git a/src/object/work_space.c b/src/object/work_space.c
+index ab061c9b92..8b24747ef4 100644
+--- a/src/object/work_space.c
++++ b/src/object/work_space.c
+@@ -292,10 +292,7 @@ ws_abort_transaction (void)
+     }
+ #endif /* SERVER_MODE */
+ 
+-  if (ws_abort_in_progress)
+-    {
+-      return;
+-    }
++  /* mutant no_guard: a failure inside the abort starts another abort */
+   ws_abort_in_progress = true;
+   UNIT_TEST_STEP ("ws.abort.begin");
+ 

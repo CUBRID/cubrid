@@ -1,0 +1,13 @@
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -1402,8 +1402,8 @@
+       else if (resumed || cold_resume)
+ 	{
+ 	  /* the login on the claimed session failed: it stays as its client left it */
+-	  session_rekeep_client_context (entry_p);
+-	  UNIT_TEST_STEP ("drv.sess.kept");
++	  (void) session_state_destroy (entry_p, entry_p->conn_entry->session_id, false);
++	  UNIT_TEST_STEP ("drv.sess.ended");
+ 	}
+       if (is_utility)
+ 	{

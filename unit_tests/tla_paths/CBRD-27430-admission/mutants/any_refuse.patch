@@ -1,0 +1,23 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index e49569d0a0..ddadab3808 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1583,15 +1583,15 @@ namespace brd
+ 	    {
+ 	      continue;
+ 	    }
+-	  if ((pair.second->refused_types.load () & mine) == 0)
++	  if ((pair.second->refused_types.load () & mine) != 0)
+ 	    {
+-	      return false;
++	      return true;
+ 	    }
+ 	  any = true;
+ 	}
+       if (any)
+ 	{
+-	  return true;
++	  return false;
+ 	}
+     }
+ 

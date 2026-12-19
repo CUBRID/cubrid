@@ -1,0 +1,12 @@
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -1091,7 +1091,7 @@
+ 		  fclose (stdout_fp);
+ 		  chunks.emplace_back (CAS_CSQL_CHUNK_LOST, std::string ());
+ 		  csql_reply_chunks (net_buf, status, chunks);
+-		  return FN_CLOSE_CONN;
++		  return FN_KEEP_CONN;	/* mutant keep_conn */
+ 		}
+ 	    }
+ 	}

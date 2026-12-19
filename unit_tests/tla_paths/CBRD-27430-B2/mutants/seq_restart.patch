@@ -1,0 +1,13 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 0bb538d4d0..9a86ded092 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1491,7 +1491,7 @@ brd_init (const char *broker_name, int max_slots, T_SHM_APPL_SERVER *shm_appl, i
+     struct timeval now;
+ 
+     gettimeofday (&now, NULL);
+-    m->config_seq = (std::uint64_t) now.tv_sec * 1000000 + (std::uint64_t) now.tv_usec;
++    m->config_seq = 0;
+     /* the conf of a started broker is its file's: above every session's own SQL_LOG mode the old process gave */
+     m->sql_log_seq = ++m->config_seq;
+     m->sql_log_seen = shm_appl->sql_log_change_count;

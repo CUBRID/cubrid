@@ -40,6 +40,9 @@
 #if !defined(SERVER_MODE)
 #include "memory_alloc.h"
 #include "server_interface.h"
+#else
+/* client stats path (perfmon_server_* stubs) now compiled in server */
+#include "network_interface_cl.h"
 #endif /* !SERVER_MODE */
 #if defined (SERVER_MODE)
 #include "thread_daemon.hpp"
@@ -193,7 +196,6 @@ static void perfmon_peek_thread_daemon_stats (UINT64 * stats);
 
 PSTAT_GLOBAL pstat_Global;
 
-// TODO: Is pstat_Metadata still used meaningfully even in CS_MODE?
 PSTAT_METADATA pstat_Metadata[] = {
   /* Execution statistics for the file io */
   PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_FILE_NUM_CREATES, "Num_file_creates"),
@@ -686,11 +688,16 @@ static const char *perfmon_stat_thread_stat_name (size_t index);
 
 STATIC_INLINE void perfmon_get_peek_stats (UINT64 * stats) __attribute__ ((ALWAYS_INLINE));
 
-#if defined(CS_MODE) || defined(SA_MODE)
-static CUB_THREAD_LOCAL bool perfmon_Iscollecting_stats = false;
+/* in the server the client half is a driver session's thread, which resets these when it connects */
+#if defined (SERVER_MODE)
+#define PERFMON_CLIENT_TLS thread_local
+#else
+#define PERFMON_CLIENT_TLS CUB_THREAD_LOCAL
+#endif
+static PERFMON_CLIENT_TLS bool perfmon_Iscollecting_stats = false;
 
 /* Client execution statistics */
-static CUB_THREAD_LOCAL PERFMON_CLIENT_STAT_INFO perfmon_Stat_info;
+static PERFMON_CLIENT_TLS PERFMON_CLIENT_STAT_INFO perfmon_Stat_info;
 
 void
 disable_perfmon_start_stats ()
@@ -1000,7 +1007,6 @@ exit:
   return err;
 }
 
-#endif /* CS_MODE || SA_MODE */
 
 #if defined(SERVER_MODE) || defined(SA_MODE)
 
@@ -2072,6 +2078,9 @@ perfmon_get_module_type (THREAD_ENTRY * thread_p)
     case TT_VACUUM_WORKER:
     case TT_VACUUM_MASTER:
       return PERF_MODULE_VACUUM;
+    case TT_SERVER:
+      /* a folded driver session serves its client's transaction on its own thread */
+      return thread_p->tran_index > LOG_SYSTEM_TRAN_INDEX ? PERF_MODULE_USER : PERF_MODULE_SYSTEM;
     default:
       return PERF_MODULE_SYSTEM;
     }

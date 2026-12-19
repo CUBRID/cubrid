@@ -1,0 +1,25 @@
+diff --git a/src/broker/cas_execute.c b/src/broker/cas_execute.c
+index b8def1b90d..884a4a90ed 100644
+--- a/src/broker/cas_execute.c
++++ b/src/broker/cas_execute.c
+@@ -12435,7 +12435,7 @@ ux_stream_status_to_restore (void)
+   int status = stream_Status_to_restore;
+ 
+   stream_Status_to_restore = -1;
+-  if (status != CON_STATUS_OUT_TRAN || stream_from_holds_download () || hm_has_result_tied_to_tran ())
++  if (status != CON_STATUS_OUT_TRAN || hm_has_result_tied_to_tran ())	/* mutant restore_with_dl */
+     {
+       return -1;
+     }
+@@ -12816,10 +12816,7 @@ ux_stream_read_open (int stream_kind, char *config, int config_len, int first_ma
+ 
+   /* the download reads in the transaction, and its commit waits while the upload is open (ux_stream_settle_release):
+    * giving the upload up must not take the connection out of it */
+-  if (stream_Status_before_upload != -1)
+-    {
+-      stream_Status_before_upload = CON_STATUS_IN_TRAN;
+-    }
++  /* mutant restore_with_dl: a download opened beside the upload does not keep the connection in its transaction */
+ 
+   err_code = stream_from_read_open (stream_kind, config, config_len, first_max, ux_stream_server_read_flags (flags),
+ 				    &handle, buffer, &nread, &reply_flags);

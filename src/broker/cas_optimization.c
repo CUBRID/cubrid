@@ -26,8 +26,12 @@
 
 #include "system_parameter.h"
 #include "cas_optimization.h"
+#include "cas_common_vars.h"	/* CAS_TLS */
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
-static int saved_Optimization_level = -1;
+/* per session in the folded server: concurrent query-plan-only executes must not swap their saved levels */
+static CAS_TLS int saved_Optimization_level = -1;
 
 void
 set_optimization_level (int level)
@@ -47,5 +51,13 @@ reset_optimization_level_as_saved (void)
     {
       prm_set_integer_value (PRM_ID_OPTIMIZATION_LEVEL, 1);
     }
+  saved_Optimization_level = -1;
+}
+
+/* a session thread's next session does not restore the level the last one saved: a prepare or an execute with query
+ * info that fails before its reset leaves it, and an execute with query info restores it without a save of its own */
+void
+forget_saved_optimization_level (void)
+{
   saved_Optimization_level = -1;
 }

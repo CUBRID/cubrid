@@ -49,6 +49,10 @@
 #include "utility.h"
 #include "csql.h"
 #include "system_parameter.h"
+#include "cas_protocol.h"
+#include "file_io.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 typedef enum
 {
@@ -56,6 +60,13 @@ typedef enum
   FLASHBACK_UPDATE,
   FLASHBACK_DELETE
 } FLASHBACK_DML_TYPE;
+
+/* The summary goes to the client's stdout. In the server it is the stdout of the thin command tool whose session
+ * runs flashback: the tool says whether and after how many rows the summary is paged, and reads the key. */
+#if defined(SERVER_MODE)
+#define FLASHBACK_OUT (util_server_stdout ())
+#else
+#define FLASHBACK_OUT stdout
 
 #if defined(WINDOWS)
 static int
@@ -133,6 +144,8 @@ flashback_util_get_winsize ()
 }
 #endif
 
+#endif /* !SERVER_MODE */
+
 /*
  * flashback_find_class_index () - find the index of oidlist which contains classoid
  *
@@ -187,10 +200,15 @@ flashback_unpack_and_print_summary (char **summary_buffer, FLASHBACK_SUMMARY_INF
   char *tmp_ptr = *summary_buffer;
 
   bool stop_print = false;
+#if defined(SERVER_MODE)
+  const int max_window_size = util_server_pager_rows ();
+  const bool do_paging = max_window_size >= 0;
+#else
   const int max_window_size = flashback_util_get_winsize ();
   /* Paging prompts require an interactive terminal to answer them; with a non-tty stdin
    * (pipe/redirection) there is no one to respond, so print the whole summary without paging. */
   const bool do_paging = (isatty (STDIN_FILENO) != 0);
+#endif
   int line_cnt = 0;
 
   char stime_buf[20];
@@ -202,7 +220,7 @@ flashback_unpack_and_print_summary (char **summary_buffer, FLASHBACK_SUMMARY_INF
   tmp_ptr = or_unpack_int (tmp_ptr, &num_summary);
   if (num_summary == 0)
     {
-      printf ("There is nothing to flashback\n");
+      fprintf (FLASHBACK_OUT, "There is nothing to flashback\n");
 
       return NO_ERROR;
     }
@@ -211,14 +229,14 @@ flashback_unpack_and_print_summary (char **summary_buffer, FLASHBACK_SUMMARY_INF
   strftime (stime_buf, 20, "%d-%m-%Y:%H:%M:%S", localtime (&summary_start_time));
   strftime (etime_buf, 20, "%d-%m-%Y:%H:%M:%S", localtime (&summary_end_time));
 
-  printf ("Flashback Summary\n");
-  printf ("Number of Transaction: %d\n", num_summary);
-  printf ("Start date - End date:%20s -%20s\n", stime_buf, etime_buf);
+  fprintf (FLASHBACK_OUT, "Flashback Summary\n");
+  fprintf (FLASHBACK_OUT, "Number of Transaction: %d\n", num_summary);
+  fprintf (FLASHBACK_OUT, "Start date - End date:%20s -%20s\n", stime_buf, etime_buf);
 
   line_cnt = line_cnt + 3;
 
-  printf
-    ("Transaction id  User name                         Start time            End time              Num_insert  Num_update  Num_delete  Table\n");
+  fprintf (FLASHBACK_OUT,
+	   "Transaction id  User name                         Start time            End time              Num_insert  Num_update  Num_delete  Table\n");
   line_cnt++;
 
   for (int i = 0; i < num_summary; i++)
@@ -255,14 +273,14 @@ flashback_unpack_and_print_summary (char **summary_buffer, FLASHBACK_SUMMARY_INF
 	      strftime (etime_buf, 20, "%d-%m-%Y:%H:%M:%S", localtime (&end_time));
 	    }
 
-	  printf ("%14d  ", trid);
-	  printf ("%-32s  ", user);
-	  printf ("%-20s  ", start_time == 0 ? "-" : stime_buf);
-	  printf ("%-20s  ", end_time == 0 ? "-" : etime_buf);
+	  fprintf (FLASHBACK_OUT, "%14d  ", trid);
+	  fprintf (FLASHBACK_OUT, "%-32s  ", user);
+	  fprintf (FLASHBACK_OUT, "%-20s  ", start_time == 0 ? "-" : stime_buf);
+	  fprintf (FLASHBACK_OUT, "%-20s  ", end_time == 0 ? "-" : etime_buf);
 
-	  printf ("%10d  ", num_insert);
-	  printf ("%10d  ", num_update);
-	  printf ("%10d  ", num_delete);
+	  fprintf (FLASHBACK_OUT, "%10d  ", num_insert);
+	  fprintf (FLASHBACK_OUT, "%10d  ", num_update);
+	  fprintf (FLASHBACK_OUT, "%10d  ", num_delete);
 	}
 
       for (int j = 0; j < num_table; j++)
@@ -283,12 +301,12 @@ flashback_unpack_and_print_summary (char **summary_buffer, FLASHBACK_SUMMARY_INF
 	      da_get (classname_list, idx, classname);
 	      if (j == 0)
 		{
-		  printf ("%-s\n", classname);
+		  fprintf (FLASHBACK_OUT, "%-s\n", classname);
 		  line_cnt++;
 		}
 	      else
 		{
-		  printf ("%130s%-s\n", "", classname);
+		  fprintf (FLASHBACK_OUT, "%130s%-s\n", "", classname);
 		  line_cnt++;
 		}
 	    }
@@ -297,9 +315,16 @@ flashback_unpack_and_print_summary (char **summary_buffer, FLASHBACK_SUMMARY_INF
       if (!stop_print && do_paging && line_cnt >= max_window_size)
 	{
 	  int c;
-	  printf ("press 'q' to quit or press anything to continue");
+#if defined(SERVER_MODE)
+	  char key[FILEIO_MAX_USER_RESPONSE_SIZE] = "";
+
+	  c = util_server_prompt (CAS_CSQL_PROMPT_KEY, "press 'q' to quit or press anything to continue", key, NULL, 0,
+				  0, NULL, 0) == NO_ERROR ? key[0] : EOF;
+#else
+	  fprintf (FLASHBACK_OUT, "press 'q' to quit or press anything to continue");
 
 	  c = flashback_util_get_char ();
+#endif
 	  if (c == 'q' || c == EOF)
 	    {
 	      /* 'q' or EOF (non-interactive/EOF stdin) stops further paging output. */
@@ -309,7 +334,7 @@ flashback_unpack_and_print_summary (char **summary_buffer, FLASHBACK_SUMMARY_INF
 	  line_cnt = 0;
 
 	  /* Remove the message above, because above message is no more required */
-	  printf ("\33[2K\r");
+	  fprintf (FLASHBACK_OUT, "\33[2K\r");
 	}
     }
 

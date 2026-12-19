@@ -1,0 +1,38 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -1100,16 +1100,13 @@
+ #if defined (SERVER_MODE)
+   /* the RR transaction lock rides this request on the wire path (see slocator_find_lockhint_class_oids), which rolls
+    * a deadlock victim back before it; here exit_server does, so a victim must not take (and wait for) the lock */
+-  if (lock_rr_tran != NULL_LOCK && er_errid () != ER_LK_UNILATERALLY_ABORTED
+-      && LOG_FIND_CURRENT_TDES (thread_p)->tran_abort_reason == TRAN_NORMAL
+-      && xtran_lock_rep_read (thread_p, lock_rr_tran) != NO_ERROR)
++  if (false)			/* mutant rr_noop */
+     {
+       UNIT_TEST_STEP ("call.lock_failed");
+       allfind = LC_CLASSNAME_ERROR;
+       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+     }
+   UNIT_TEST_STEP ("call.stepped");
+-  tm_Tran_rep_read_lock = lock_rr_tran;
+ 
+   /* the authorization epoch of the transaction's view, which a CS client gets with this reply (CBRD-28724) */
+   {
+@@ -6204,15 +6201,11 @@
+   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_LOCK_RR);
+ 
+   UNIT_TEST_STEP ("call.entered");
+-  int req_error = xtran_lock_rep_read (thread_p, lock_rr_tran);
++  int req_error = NO_ERROR;	/* mutant rr_noop: no lock is taken, as in a stand-alone process */
+ 
+   UNIT_TEST_STEP ("call.stepped");
+   exit_server (*thread_p);
+ 
+-  if (req_error == NO_ERROR)
+-    {
+-      tm_Tran_rep_read_lock = lock_rr_tran;
+-    }
+   return req_error;
+ #else /* SA_MODE */
+   return NO_ERROR;		/* No need to lock */

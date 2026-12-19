@@ -1,0 +1,12 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -975,7 +975,7 @@
+   CSS_CONN_RULE_INFO *reserve = &css_Conn_rules[CSS_CR_DBA_RESERVE_IDX];
+   int error = NO_ERROR;
+ 
+-  if (*seat != CSS_FOLD_SEAT_DBA_RESERVE || is_dba)
++  if (*seat != CSS_FOLD_SEAT_DBA_RESERVE || is_dba || true)	/* mutant no_login_check */
+     {
+       return NO_ERROR;
+     }

@@ -49,13 +49,11 @@
 #include "xasl_stream.hpp"
 #include "xasl_unpack_info.hpp"
 #include "dblink_scan.h"
+#include "fault_injection.h"	// UNIT_TEST_STEP
 #include "internal_lob_file.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-#if defined(CS_MODE)
-#error Belongs to not client module
-#endif
 
 #if !defined (SERVER_MODE)
 
@@ -65,6 +63,13 @@
 #define pthread_mutex_unlock(a)
 extern int method_Num_method_jsp_calls;
 #define IS_IN_METHOD_OR_JSP_CALL() (method_Num_method_jsp_calls > 0)
+
+#else
+
+/* a folded session's callback is dispatched on the thread whose outer query raised it, so its queries nest on
+ * that thread, as in SA_MODE */
+extern bool csc_in_method_dispatch (void);	/* client_session_context.cpp */
+#define IS_IN_METHOD_OR_JSP_CALL() (csc_in_method_dispatch ())
 
 #endif
 
@@ -210,7 +215,7 @@ static void qmgr_put_temp_file_into_list (QMGR_TEMP_FILE * temp_file_p);
 
 static int copy_bind_value_to_tdes (THREAD_ENTRY * thread_p, int num_bind_vals, DB_VALUE * bind_vals);
 static QFILE_LIST_ID *qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
-						   QUERY_ID * query_id_p, int dbval_count, void *dbval_p,
+						   QUERY_ID * query_id_p, int dbval_count, DB_VALUE * dbvals_p,
 						   QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
 						   CACHE_TIME * server_cache_time_p, int query_timeout,
 						   xasl_cache_ent ** ret_cache_entry_p,
@@ -1160,6 +1165,7 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
 		  xasl_stream_get_stmt_info (cache_entry_p->stream.buffer, *stream->stmt_info);
 		}
 	      xcache_unfix (thread_p, cache_entry_p);
+	      UNIT_TEST_STEP ("prepare.inserted");
 	      goto exit_on_end;
 	    }
 	}
@@ -1232,6 +1238,7 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
     }
   XASL_ID_COPY (stream->xasl_id, &cache_entry_p->xasl_id);
   xcache_unfix (thread_p, cache_entry_p);
+  UNIT_TEST_STEP ("prepare.inserted");
 
 exit_on_end:
 
@@ -1284,6 +1291,8 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
 {
   XASL_NODE *xasl_p;
   XASL_UNPACK_INFO *xasl_buf_info;
+  /* a query a method callback runs nests on this thread while the outer one executes */
+  XASL_UNPACK_INFO *outer_unpack_info = get_xasl_unpack_info_ptr (thread_p);
   QFILE_LIST_ID *list_id;
 
   assert (query_p != NULL);
@@ -1344,6 +1353,11 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
 
   /* execute the query with the value list, if any */
   query_p->list_id = qexec_execute_query (thread_p, xasl_p, dbval_count, dbvals_p, query_p->query_id);
+  /* a unit test's routine raises its nested callbacks here, past the execution's own error clear */
+  if (IS_IN_METHOD_OR_JSP_CALL ())
+    {
+      UNIT_TEST_STEP ("query.in");
+    }
   thread_p->no_logging = false;
   thread_p->no_supplemental_log = false;
 
@@ -1394,6 +1408,11 @@ end:
       /* free the XASL tree: the workers that unpacked it again ended with the clear above */
       query_p->xasl_unpack_info = NULL;
       free_xasl_unpack_info (thread_p, xasl_buf_info);
+    }
+  set_xasl_unpack_info_ptr (thread_p, outer_unpack_info);
+  if (IS_IN_METHOD_OR_JSP_CALL ())
+    {
+      UNIT_TEST_STEP ("query.out");
     }
 
   return list_id;
@@ -1454,7 +1473,7 @@ qmgr_check_client_internal_lob_values (THREAD_ENTRY * thread_p, int dbval_count,
  *   xasl_id(in)        : XASL file id that was a result of prepare_query()
  *   query_idp(out)     : query id to be used for getting results
  *   dbval_count(in)      : number of host variables
- *   dbval_p(in) : array of host variables (query input parameters)
+ *   dbvals_p(in) : array of host variables (borrowed: never freed or kept past this call)
  *   flagp(in)  : flag
  *   clt_cache_time(in) :
  *   srv_cache_time(in) :
@@ -1470,10 +1489,10 @@ qmgr_check_client_internal_lob_values (THREAD_ENTRY * thread_p, int dbval_count,
  */
 QFILE_LIST_ID *
 xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_ID * query_id_p, int dbval_count,
-		     void *dbval_p, QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
+		     DB_VALUE * dbvals_p, QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
 		     CACHE_TIME * server_cache_time_p, int query_timeout, xasl_cache_ent ** ret_cache_entry_p)
 {
-  return qmgr_execute_query_internal (thread_p, xasl_id_p, query_id_p, dbval_count, dbval_p, flag_p,
+  return qmgr_execute_query_internal (thread_p, xasl_id_p, query_id_p, dbval_count, dbvals_p, flag_p,
 				      client_cache_time_p, server_cache_time_p, query_timeout, ret_cache_entry_p, NULL,
 				      NULL);
 }
@@ -1527,29 +1546,56 @@ qmgr_execute_fixed_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, XA
 			  int query_timeout)
 {
   xasl_cache_ent *ret_cache_entry_p = NULL;
+  DB_VALUE *dbvals_p = NULL;
+  QFILE_LIST_ID *list_id_p;
+  char *ptr = (char *) dbval_p;
+  int i;
 
   assert (xasl_cache_entry_p != NULL && xclone_p->xasl != NULL && xclone_p->xasl_buf != NULL);
 
-  return qmgr_execute_query_internal (thread_p, xasl_id_p, query_id_p, dbval_count, dbval_p, flag_p,
-				      client_cache_time_p, server_cache_time_p, query_timeout, &ret_cache_entry_p,
-				      xasl_cache_entry_p, xclone_p);
+  /* the values come packed, as the configuration of the LOB DML stream carries them */
+  if (dbval_count > 0)
+    {
+      assert (ptr != NULL);
+      dbvals_p = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE) * dbval_count);
+      if (dbvals_p == NULL)
+	{
+	  xcache_retire_clone (thread_p, xasl_cache_entry_p, xclone_p);
+	  return NULL;
+	}
+      for (i = 0; i < dbval_count; i++)
+	{
+	  ptr = or_unpack_db_value (ptr, &dbvals_p[i]);
+	}
+    }
+
+  list_id_p = qmgr_execute_query_internal (thread_p, xasl_id_p, query_id_p, dbval_count, dbvals_p, flag_p,
+					   client_cache_time_p, server_cache_time_p, query_timeout, &ret_cache_entry_p,
+					   xasl_cache_entry_p, xclone_p);
+
+  if (dbvals_p != NULL)
+    {
+      for (i = 0; i < dbval_count; i++)
+	{
+	  pr_clear_value (&dbvals_p[i]);
+	}
+      db_private_free_and_init (thread_p, dbvals_p);
+    }
+  return list_id_p;
 }
 
 /* xqmgr_execute_query (), or with fixed_entry_p, qmgr_execute_fixed_query () */
 static QFILE_LIST_ID *
 qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_ID * query_id_p,
-			     int dbval_count, void *dbval_p, QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
-			     CACHE_TIME * server_cache_time_p, int query_timeout, xasl_cache_ent ** ret_cache_entry_p,
-			     XASL_CACHE_ENTRY * fixed_entry_p, XASL_CLONE * fixed_clone_p)
+			     int dbval_count, DB_VALUE * dbvals_p, QUERY_FLAG * flag_p,
+			     CACHE_TIME * client_cache_time_p, CACHE_TIME * server_cache_time_p, int query_timeout,
+			     xasl_cache_ent ** ret_cache_entry_p, XASL_CACHE_ENTRY * fixed_entry_p,
+			     XASL_CLONE * fixed_clone_p)
 {
   XASL_CACHE_ENTRY *xasl_cache_entry_p = NULL;
   XASL_CLONE xclone = XASL_CLONE_INITIALIZER;
   QFILE_LIST_CACHE_ENTRY *list_cache_entry_p;
-  DB_VALUE *dbvals_p;
 #if defined (SERVER_MODE)
-  DB_VALUE *dbval;
-  HL_HEAPID old_pri_heap_id;
-  char *data;
   QMGR_OUTER_QUERY_EXEC_INFO outer_info;
 #endif
   int i;
@@ -1573,17 +1619,7 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   xasl_cache_entry_p = NULL;
   list_cache_entry_p = NULL;
 
-  dbvals_p = NULL;
-#if defined (SERVER_MODE)
-  data = (char *) dbval_p;
-  old_pri_heap_id = 0;
-#endif
-
-#if defined (SERVER_MODE)
-  assert (thread_get_recursion_depth (thread_p) == 0);
-#elif defined (SA_MODE)
   assert (thread_get_recursion_depth (thread_p) == 0 || IS_IN_METHOD_OR_JSP_CALL ());
-#endif
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 #if defined (SERVER_MODE)
@@ -1654,31 +1690,11 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   params.vals = NULL;
 
 #if defined (SERVER_MODE)
-  if (dbval_count)
+  /* every caller is a client's request: the fold's client half, or the LOB DML stream it opened */
+  if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
     {
-      char *ptr;
-
-      assert (data != NULL);
-
-      dbvals_p = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE) * dbval_count);
-      if (dbvals_p == NULL)
-	{
-	  goto exit_on_error;
-	}
-
-      /* unpack DB_VALUEs from the received data */
-      ptr = data;
-      for (i = 0, dbval = dbvals_p; i < dbval_count; i++, dbval++)
-	{
-	  ptr = or_unpack_db_value (ptr, dbval);
-	}
-      if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
-	{
-	  goto exit_on_error;
-	}
+      goto exit_on_error;
     }
-#else
-  dbvals_p = (DB_VALUE *) dbval_p;
 #endif
 
   /* If it is not inhibited from getting the cached result, inspect the list cache (query result cache) and get the
@@ -1941,17 +1957,6 @@ end:
       thread_p->trigger_involved = false;
     }
 
-#if defined (SERVER_MODE)
-  if (dbvals_p)
-    {
-      for (i = 0, dbval = dbvals_p; i < dbval_count; i++, dbval++)
-	{
-	  pr_clear_value (dbval);
-	}
-      db_private_free_and_init (thread_p, dbvals_p);
-    }
-#endif
-
   if (DO_NOT_COLLECT_EXEC_STATS (*flag_p) && saved_is_stats_on == true)
     {
       perfmon_start_watch (thread_p);
@@ -2080,7 +2085,7 @@ copy_bind_value_to_tdes (THREAD_ENTRY * thread_p, int num_bind_vals, DB_VALUE * 
  *   xasl_stream_size(in)      : memory area size pointed by the xasl_stream
  *   query_id(in)       :
  *   dbval_count(in)      : Number of positional values
- *   dbval_p(in)      : List of positional values
+ *   dbvals_p(in)      : List of positional values (borrowed: never freed or kept past this call)
  *   flag(in)   :
  *   query_timeout(in): set a timeout only if it is positive
  *
@@ -2093,17 +2098,12 @@ copy_bind_value_to_tdes (THREAD_ENTRY * thread_p, int num_bind_vals, DB_VALUE * 
  */
 QFILE_LIST_ID *
 xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int xasl_stream_size,
-				 QUERY_ID * query_id_p, int dbval_count, void *dbval_p, QUERY_FLAG * flag_p,
+				 QUERY_ID * query_id_p, int dbval_count, DB_VALUE * dbvals_p, QUERY_FLAG * flag_p,
 				 int query_timeout)
 {
 #if defined (SERVER_MODE)
-  DB_VALUE *dbval;
-  HL_HEAPID old_pri_heap_id;
-  char *data;
-  int i;
   QMGR_OUTER_QUERY_EXEC_INFO outer_info;
 #endif
-  DB_VALUE *dbvals_p;
   QMGR_QUERY_ENTRY *query_p;
   QFILE_LIST_ID *list_id_p;
   int tran_index;
@@ -2117,19 +2117,7 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   *query_id_p = -1;
   list_id_p = NULL;
 
-  dbvals_p = NULL;
-
-#if defined (SERVER_MODE)
-  assert (thread_get_recursion_depth (thread_p) == 0);
-#elif defined (SA_MODE)
   assert (thread_get_recursion_depth (thread_p) == 0 || IS_IN_METHOD_OR_JSP_CALL ());
-#endif
-
-
-#if defined (SERVER_MODE)
-  data = (char *) dbval_p;
-  old_pri_heap_id = 0;
-#endif
 
   saved_is_stats_on = perfmon_server_is_stats_on (thread_p);
   xasl_trace = IS_XASL_TRACE_TEXT (*flag_p) || IS_XASL_TRACE_JSON (*flag_p);
@@ -2190,28 +2178,10 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   /* set a timeout if necessary */
   qmgr_set_query_exec_info_to_tdes (tran_index, query_timeout, NULL);
 
-  if (dbval_count)
+  /* the client half's values, in-process */
+  if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
     {
-      char *ptr;
-
-      assert (data != NULL);
-
-      dbvals_p = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE) * dbval_count);
-      if (dbvals_p == NULL)
-	{
-	  goto exit_on_error;
-	}
-
-      /* unpack DB_VALUEs from the received data */
-      ptr = data;
-      for (i = 0, dbval = dbvals_p; i < dbval_count; i++, dbval++)
-	{
-	  ptr = or_unpack_db_value (ptr, dbval);
-	}
-      if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
-	{
-	  goto exit_on_error;
-	}
+      goto exit_on_error;
     }
 
   /* allocate a new query entry after the checks: exit_on_error cannot delete one not added yet */
@@ -2222,8 +2192,6 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
       goto exit_on_error;
     }
 #else
-  dbvals_p = (DB_VALUE *) dbval_p;
-
   /* allocate a new query entry */
   query_p = qmgr_allocate_query_entry (thread_p, tran_entry_p);
   if (query_p == NULL)
@@ -2265,17 +2233,6 @@ end:
       session_set_trigger_state (thread_p, false);
       thread_p->trigger_involved = false;
     }
-
-#if defined (SERVER_MODE)
-  if (dbvals_p)
-    {
-      for (i = 0, dbval = dbvals_p; i < dbval_count; i++, dbval++)
-	{
-	  pr_clear_value (dbval);
-	}
-      db_private_free_and_init (thread_p, dbvals_p);
-    }
-#endif
 
   if (DO_NOT_COLLECT_EXEC_STATS (*flag_p) && saved_is_stats_on == true)
     {

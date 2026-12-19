@@ -1,0 +1,18 @@
+[ Database(futlw) Incremental Level N Backup start ]
+- num-threads: N (user-requested: N)
+- compression method: N (LZN), compression level: N (ZIP LEVEL N)
+- backup start time: TIMESTAMP
+- number of permanent volumes: N
+- HA apply info: futlw N N N
+- backup progress status
+---
+ volume name | # of pages | backup progress status | done
+---
+ futlw_keys | N | ### | done
+ futlw_vinf | N | ### | done
+ futlw | N | ### | done
+ futlw_lginf | N | ### | done
+ futlw_lgat | N | ### | done
+---
+# backup end time: TIMESTAMP
+[ Database(futlw) Incremental Level N Backup end ]

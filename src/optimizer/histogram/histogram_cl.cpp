@@ -20,6 +20,8 @@
  */
 
 
+#include <atomic>
+
 #include "dbtype_def.h"
 #include "histogram_cl.hpp"
 #include "db.h"
@@ -55,6 +57,11 @@
 #include "object_representation.h"
 #include "intl_support.h"
 #include <cstring>
+#if defined (SERVER_MODE)
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 static bool histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histogram_key &key);
 static int store_one_histogram (MOP classop, const char *attr_name, char *blob, int blob_length, double null_freq,
@@ -587,8 +594,14 @@ histogram_collect_clear (HISTOGRAM_COLLECT *hc)
 /* fingerprint-walk ambient context: lets the histogram probes reach the statement for
  * spec resolution without changing their public signatures (QO calls them too, where the
  * name-node annotation makes the statement unnecessary). Client-side single-threaded. */
+#if defined (SERVER_MODE)
+/* per thread: one fingerprint walk runs on one thread */
+static thread_local PARSER_CONTEXT *bind_fp_active_parser = NULL;
+static thread_local PT_NODE *bind_fp_active_statement = NULL;
+#else
 static CUB_THREAD_LOCAL_PSR PARSER_CONTEXT *bind_fp_active_parser = NULL;
 static CUB_THREAD_LOCAL_PSR PT_NODE *bind_fp_active_statement = NULL;
+#endif
 
 struct spec_class_name_ctx
 {
@@ -767,12 +780,23 @@ struct bind_refresh_ctx
 
 /* whether the last fingerprint of this thread stopped on a check that ended the transaction
  * (histogram_bind_check_aborted ()) */
+#if defined (SERVER_MODE)
+/* a session is a thread in the server, and every session's thread compiles at once */
+static thread_local bool bind_refresh_last_aborted = false;
+#else
 static CUB_THREAD_LOCAL_PSR bool bind_refresh_last_aborted = false;
+#endif
 
 /* counts the checks of this client that asked the server: a class cache may have changed at each. A statement
  * remembers the count its histogram copies were last compared at (BIND_TERM_MEMO), so the copies are compared
  * with the class cache once after a check, by whichever statement made it, and not at every fingerprint */
+#if defined (SERVER_MODE)
+/* the sessions of the server share it: a count no session can see twice, so a memo is never taken for current by
+ * another session's count */
+static std::atomic<UINT64> bind_refresh_generation { 1 };
+#else
 static UINT64 bind_refresh_generation = 1;
+#endif
 
 /* when this client last checked the statistics of a class against the server, for
  * plan_cache_bind_stats_check_interval. A client process runs one session at a time (the class cache
@@ -783,7 +807,44 @@ struct bind_refresh_stamp
   std::chrono::steady_clock::time_point at;
   bool has_stats;		/* the check left statistics on the workspace copy of the class */
 };
+#if defined (SERVER_MODE)
+/* the session's: the workspace copy a stamp is checked against is the session's own */
+struct histogram_bind_refresh_state
+{
+  std::vector<bind_refresh_stamp> stamps;
+};
+
+/* NULL when it cannot be made: the classes are then checked at every fingerprint */
+static std::vector<bind_refresh_stamp> *
+bind_refresh_stamps_get (void)
+{
+  client_session_context *csc = csc_current ();
+
+  if (csc->bind_refresh == nullptr)
+    {
+      csc->bind_refresh = new histogram_bind_refresh_state ();
+    }
+  return (csc->bind_refresh != nullptr) ? &csc->bind_refresh->stamps : NULL;
+}
+
+/* csc_teardown, in the session's bracket, before ws_final */
+void
+histogram_bind_session_final (void)
+{
+  client_session_context *csc = csc_current ();
+
+  delete csc->bind_refresh;
+  csc->bind_refresh = nullptr;
+}
+#else
 static std::vector<bind_refresh_stamp> bind_refresh_stamps;
+
+static std::vector<bind_refresh_stamp> *
+bind_refresh_stamps_get (void)
+{
+  return &bind_refresh_stamps;
+}
+#endif
 
 /* does the workspace copy of the class hold statistics? Read without fetching the class, so it costs no
  * request */
@@ -806,6 +867,7 @@ bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
   const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now ();
   const OID *class_oid = ws_oid (classop);
   bind_refresh_stamp *stamp = NULL;
+  std::vector<bind_refresh_stamp> *stamps = (interval > 0) ? bind_refresh_stamps_get () : NULL;
 
   for (const std::pair<DB_OBJECT *, bool> &c : ctx->checked)
     {
@@ -815,9 +877,9 @@ bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
 	}
     }
 
-  if (interval > 0 && class_oid != NULL && !OID_ISNULL (class_oid))
+  if (stamps != NULL && class_oid != NULL && !OID_ISNULL (class_oid))
     {
-      for (bind_refresh_stamp &s : bind_refresh_stamps)
+      for (bind_refresh_stamp &s : *stamps)
 	{
 	  if (OID_EQ (&s.class_oid, class_oid))
 	    {
@@ -859,7 +921,7 @@ bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
       /* the statistics are optional here as they are to the optimizer: price with what the copies hold */
       er_clear ();
     }
-  if (interval > 0 && class_oid != NULL && !OID_ISNULL (class_oid))
+  if (stamps != NULL && class_oid != NULL && !OID_ISNULL (class_oid))
     {
       /* a class without statistics is stamped too, so it is not asked for again at every execution */
       has_stats = bind_refresh_class_has_stats (classop);
@@ -870,7 +932,7 @@ bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
 	}
       else
 	{
-	  bind_refresh_stamps.push_back (bind_refresh_stamp { *class_oid, now, has_stats });
+	  stamps->push_back (bind_refresh_stamp { *class_oid, now, has_stats });
 	}
     }
   ctx->checked.push_back (std::make_pair (classop, ok));
@@ -1120,7 +1182,11 @@ bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refres
 
 /* the checked specs of the statement being fingerprinted, for the probes of a column the compile did
  * not annotate (histogram_init_reader_from_lhs ()); NULL outside bind_term_vector () */
+#if defined (SERVER_MODE)
+static thread_local const bind_refresh_ctx *bind_fp_active_refresh = NULL;
+#else
 static CUB_THREAD_LOCAL_PSR const bind_refresh_ctx *bind_fp_active_refresh = NULL;
+#endif
 
 /* the histogram of a column without an annotation, chosen as the optimizer chooses it among the classes
  * of its spec. false when the spec is not one the refresh checked: the caller then reads the class cache

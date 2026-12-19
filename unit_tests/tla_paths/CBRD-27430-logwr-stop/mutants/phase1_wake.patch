@@ -1,0 +1,18 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 57fa992d2a..9f84528c8e 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2585,6 +2585,13 @@ channel_done:
+ 		binding_pin pin (pair.second.binding);
+ 		if (pin.thread != NULL && css_is_log_writer (*pin.thread))
+ 		  {
++		    left = true;
++		    if (pin.client_fd >= 0)
++		      {
++			shutdown (pin.client_fd, SHUT_RDWR);
++		      }
++		    (void) logtb_set_tran_index_interrupt (NULL, pin.tran_index, true);
++		    css_stop_session_thread (*stopper, *pin.thread, THREAD_STOP_LOGWR);
+ 		    continue;
+ 		  }
+ 		left = true;

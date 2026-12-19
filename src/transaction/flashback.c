@@ -56,6 +56,7 @@
 #include "storage_common.h"
 #include "system_parameter.h"
 #include "object_representation.h"
+#include "fault_injection.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -114,6 +115,7 @@ flashback_initialize (THREAD_ENTRY * thread_p)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FLASHBACK_DUPLICATED_REQUEST, 0);
       return ER_FLASHBACK_DUPLICATED_REQUEST;
     }
+  UNIT_TEST_STEP ("flashback.claimed");
 
   log_extract_owner_lock (&flashback_Owner);
   if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p))
@@ -1310,3 +1312,17 @@ error:
 
   return error;
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* who owns the flashback session, and the start of the range it was opened for, read under the owner's lock */
+void
+bridge_flashback_owner_state (SOCKET * fd, int *client_id, bool * busy, LOG_LSA * range_start)
+{
+  log_extract_owner_lock (&flashback_Owner);
+  *fd = flashback_Owner.fd;
+  *client_id = flashback_Owner.client_id;
+  *busy = flashback_Owner.busy;
+  LSA_COPY (range_start, &flashback_Range_start_lsa);
+  log_extract_owner_unlock (&flashback_Owner);
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */

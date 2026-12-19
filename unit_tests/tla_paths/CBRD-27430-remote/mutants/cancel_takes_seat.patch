@@ -1,0 +1,18 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 8231acd3c5..748d169ba9 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1612,6 +1612,13 @@ namespace cubconn
+     static void
+     handle_cancel (manager &m, channel &ch, const session_ref_body &body)
+     {
++      if (ch.remote && css_increment_num_conn (DB_CLIENT_TYPE_CSQL) != NO_ERROR)
++	{
++	  reject_body reject;
++	  reject.reason = (std::int32_t) reject_reason::CLIENTS_EXCEEDED;
++	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
++	  return;
++	}
+       std::shared_ptr<session_binding> binding;
+       {
+ 	std::lock_guard<std::mutex> guard (m.registry_mutex);

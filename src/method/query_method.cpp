@@ -31,7 +31,6 @@
 
 #include "method_struct_invoke.hpp"
 
-#if !defined (SERVER_MODE)
 #include "authenticate.h"	/* AU_RESTORE, AU_SAVE_AND_DISABLE */
 #include "dbi.h"		/* db_enable_modification(), db_disable_modification() */
 #include "object_accessor.h"	/* obj_ */
@@ -50,6 +49,10 @@
 #include "packer.hpp"		/* packing_packer */
 #include "network_callback_cl.hpp"
 #include "sp_context_rules.hpp"
+#include "fault_injection.h"
+
+#if defined (SERVER_MODE)
+#include "client_session_context.hpp"
 #endif
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
@@ -78,12 +81,16 @@ extern unsigned int db_on_server;
   } while (0)
 #endif
 
-#if !defined (SERVER_MODE)
+#if defined (SERVER_MODE)
+/* For builtin C Method: the session's (client_session_context) */
+#define runtime_args (csc_current ()->method_runtime_args)
+#else
 /* For builtin C Method */
 static std::unordered_map <UINT64, std::vector<DB_VALUE>> runtime_args;
 
 /* data queue */
 static std::queue <cubmem::extensible_block> data_queue;
+#endif
 
 static void method_erase_runtime_arguments (UINT64 id);
 static void method_set_runtime_arguments (UINT64 id, std::vector<DB_VALUE> &args);
@@ -98,64 +105,8 @@ static int method_dispatch_internal (packing_unpacker &unpacker);
 static bool method_has_set_vobjs (DB_SET *set);
 static int method_fixup_set_vobjs (DB_VALUE *value_p);
 static int method_fixup_vobjs (DB_VALUE *value_p);
-#endif
 
-#if defined (CS_MODE)
-/*
- * method_dispatch () - Dispatch method protocol from the server
- *   return:
- *   rc(in)     : enquiry return code
- *   host(in)   : host name
- *   server_name(in)    : server name
- *   methoddata (in)    : data buffer
- *   methoddata_size (in) : data buffer size
- */
-int
-method_dispatch (unsigned int rc, char *methoddata, int methoddata_size)
-{
-  int error = NO_ERROR;
-  packing_unpacker unpacker (methoddata, (size_t) methoddata_size);
-
-  tran_begin_libcas_function ();
-  int depth = tran_get_libcas_depth ();
-  if (depth > METHOD_MAX_RECURSION_DEPTH)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_TOO_MANY_NESTED_CALL, 0);
-      error = ER_SP_TOO_MANY_NESTED_CALL;
-    }
-
-  if (error == NO_ERROR)
-    {
-      xs_set_method_eid (depth - 1, rc);
-      error = method_dispatch_internal (unpacker);
-      xs_set_method_eid (depth - 1, 0);
-    }
-
-  tran_end_libcas_function ();
-  return error;
-}
-
-/*
- * method_error () - Send error code to the server
- *   return:
- *   rc(in)     : enquiry return code
- *   host(in)   : host name
- *   server_name(in)    : server name
- *   error_id (in)    : error code
- */
-int
-method_error (unsigned int rc, int error_id)
-{
-  int error = NO_ERROR;
-  tran_begin_libcas_function();
-  int depth = tran_get_libcas_depth ();
-  xs_set_method_eid (depth - 1, rc);
-  error = xs_send_queue (METHOD_ERROR, error_id);
-  xs_set_method_eid (depth - 1, 0);
-  tran_end_libcas_function();
-  return error;
-}
-#elif defined (SA_MODE)
+#if   defined (SA_MODE)
 /*
  * method_dispatch () - Dispatch method protocol for SA Mode
  *   return:
@@ -190,9 +141,98 @@ method_dispatch (packing_unpacker &unpacker)
   ENTER_SERVER_IN_METHOD_CALL (save_pri_heap_id);
   return error;
 }
+#elif defined (SERVER_MODE)
+/* client/server boundary flag (network_interface_sr.cpp) */
+extern thread_local unsigned int db_on_server;
+
+/*
+ * method_dispatch () - Dispatch method protocol in-process for the folded server: the thread holding the
+ *   session's bracket that raised the callback runs the client half itself (the SA shape). The hat switch is
+ *   db_on_server alone (the client half's allocations route by it); the session's libcas depth counts the
+ *   nesting; an error-stack frame keeps the client half's errors off the server executor's error state, and is
+ *   the floor of the client half's clear-all
+ *   return:
+ *   unpacker(in)     : unpacker for request
+ */
+int
+method_dispatch (packing_unpacker &unpacker)
+{
+  int error = NO_ERROR;
+  client_session_context *csc = csc_current ();
+  unsigned int save_on_server = db_on_server;
+  int save_er_floor = csc->er_dispatch_floor;
+
+  db_on_server = 0;
+
+  /* a callback error the routine handles must not stay on this thread's error state: in CS it stayed in the
+   * CAS process. An error the dispatch returns is kept on top */
+  er_stack_push ();
+  csc->er_dispatch_floor = er_stack_depth ();
+
+  tran_begin_libcas_function ();
+  UNIT_TEST_STEP ("dispatch.in");
+  int depth = tran_get_libcas_depth ();
+  /* a unit test gives the depth limit of its model */
+  if (UNIT_TEST_CHOICE ("dispatch.too_deep", NULL, depth > METHOD_MAX_RECURSION_DEPTH))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_TOO_MANY_NESTED_CALL, 0);
+      error = ER_SP_TOO_MANY_NESTED_CALL;
+    }
+
+  if (error == NO_ERROR)
+    {
+      sp_depth_guard sql_guard (sp_In_sql_depth, sp_Sa_query_request);
+      ER_STMT_FAIL_MARK stmt_fail_saved;
+
+      /* a stored procedure may catch the errors of the SQL it runs: give the callback a scope of its own, as the
+       * client's receive loop did */
+      er_stmt_fail_begin (&stmt_fail_saved);
+      error = method_dispatch_internal (unpacker);
+      er_stmt_fail_end (&stmt_fail_saved);
+    }
+  UNIT_TEST_STEP ("dispatch.done");
+
+  tran_end_libcas_function ();
+
+  /* the outermost exit frees the handles a transaction boundary deferred: no handle is on this thread's stack
+   * any more (CS: deferred_flush_guard at the end of the CAS request) */
+  if (!tran_is_in_libcas ())
+    {
+      cubmethod::callback_handler *h = csc->method_callback_handler;
+      if (h != nullptr && h->has_deferred_query_handler ())
+	{
+	  er_stack_push ();
+	  h->free_deferred_query_handler ();
+	  er_stack_pop ();
+	}
+    }
+
+  csc->er_dispatch_floor = save_er_floor;
+  if (error == NO_ERROR)
+    {
+      er_stack_pop ();
+    }
+  else
+    {
+      er_stack_pop_and_keep_error ();
+    }
+
+  db_on_server = save_on_server;
+  return error;
+}
+
+/* csc_teardown, in the session's bracket, before ws_final */
+void
+method_runtime_args_session_final (void)
+{
+  for (auto &it : runtime_args)
+    {
+      pr_clear_value_vector (it.second);
+    }
+  runtime_args.clear ();
+}
 #endif
 
-#if !defined (SERVER_MODE)
 /*
  * method_dispatch_internal () - Dispatch method protocol from the server
  *   return:
@@ -605,7 +645,6 @@ method_fixup_vobjs (DB_VALUE *value_p)
 
   return rc;
 }
-#endif
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
 

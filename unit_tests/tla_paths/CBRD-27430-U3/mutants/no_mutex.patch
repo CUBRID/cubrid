@@ -1,0 +1,22 @@
+diff --git a/src/storage/file_io.c b/src/storage/file_io.c
+index 76c48ef8b4..3edbc95fed 100644
+--- a/src/storage/file_io.c
++++ b/src/storage/file_io.c
+@@ -1309,7 +1309,7 @@ fileio_lock_la_dbname (int *lockf_vdes, char *db_name, char *log_path)
+   char format_string[PATH_MAX];
+ #if defined(SERVER_MODE)
+   /* *INDENT-OFF* */
+-  std::lock_guard<std::mutex> owner_guard (fileio_La_dbname_mutex);
++  /* mutant no_mutex: the record is read, checked and written with the file lock only */
+   /* *INDENT-ON* */
+   UNIT_TEST_STEP ("laowner.lock.entered");
+ #endif /* SERVER_MODE */
+@@ -1460,7 +1460,7 @@ fileio_unlock_la_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
+   char lock_dir[PATH_MAX], lock_path[PATH_MAX];
+ #if defined(SERVER_MODE)
+   /* *INDENT-OFF* */
+-  std::lock_guard<std::mutex> owner_guard (fileio_La_dbname_mutex);
++  /* mutant no_mutex */
+   /* *INDENT-ON* */
+   UNIT_TEST_STEP ("laowner.unlock.entered");
+ #endif /* SERVER_MODE */

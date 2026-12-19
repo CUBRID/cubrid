@@ -1,0 +1,13 @@
+diff --git a/src/thread/concurrency_slot.cpp b/src/thread/concurrency_slot.cpp
+index 60cf29b090..cb7874a74a 100644
+--- a/src/thread/concurrency_slot.cpp
++++ b/src/thread/concurrency_slot.cpp
+@@ -559,7 +559,7 @@ namespace cubthread
+       if (slot && slot->m_owner_pool == this)
+ 	{
+ 	  // where return_to_pool () ends for a slot whose owner is also its holder
+-	  release_slot (std::move (slot), ulock);
++	  (void) slot.release ();	// mutant leave_no_release
+ 	  wakeup_workers (ulock);
+ 	}
+     }

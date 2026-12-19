@@ -1,0 +1,14 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index e29f1615de..ea551beb83 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2450,8 +2450,7 @@ channel_done:
+ 	  er_log_debug (ARG_FILE_LINE, "adoption: sessions still registered after %d s; could not stop all sessions\n",
+ 			wait_secs);
+ 	  unlink (m->socket_path.c_str ());
+-	  UNIT_TEST_STEP ("adopt.stop.exit");
+-	  _exit (0);
++	  /* the stop goes on */
+ 	}
+ 
+       UNIT_TEST_STEP ("adopt.stop.drained");

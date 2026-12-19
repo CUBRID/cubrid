@@ -1,0 +1,15 @@
+diff --git a/src/query/parallel/px_scan/px_scan_task.cpp b/src/query/parallel/px_scan/px_scan_task.cpp
+--- a/src/query/parallel/px_scan/px_scan_task.cpp
++++ b/src/query/parallel/px_scan/px_scan_task.cpp
+@@ -49,8 +49,9 @@
+ static inline XASL_UNPACK_INFO *
+ px_scan_unpack_source (const QMGR_QUERY_ENTRY *query_entry, THREAD_ENTRY *main_thread_p)
+ {
+-  (void) main_thread_p;
+-  return query_entry->xasl_unpack_info;
++  /* mutant thread_ptr: the main thread's current unpack info */
++  (void) query_entry;
++  return get_xasl_unpack_info_ptr (main_thread_p);
+ }
+ 
+ #if defined (CUBRID_UNIT_TEST_ENABLED)

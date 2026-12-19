@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index a83b977d..4db54b93 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2188,7 +2188,7 @@ namespace cubconn
+ 	  if (!binding->closing && binding_names_locked (*binding, body))
+ 	    {
+ 	      /* an idle session accepts the cancel and has nothing to interrupt */
+-	      if (binding->tran_index != NULL_TRAN_INDEX && (binding->executing || binding->upload_open))
++	      if (binding->tran_index != NULL_TRAN_INDEX && binding->executing)
+ 		{
+ 		  (void) logtb_set_tran_index_cancel (NULL, binding->tran_index);
+ 		}

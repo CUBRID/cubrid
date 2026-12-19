@@ -1,0 +1,18 @@
+diff --git a/src/base/area_alloc.c b/src/base/area_alloc.c
+index 0db7f5bc3d..a5c17d1201 100644
+--- a/src/base/area_alloc.c
++++ b/src/base/area_alloc.c
+@@ -320,10 +320,10 @@ area_alloc_block (AREA * area)
+   if (UNIT_TEST_CHOICE ("area.block.no_memory", area, new_block == NULL))
+     {
+       free_and_init (new_block);
+-      /* the failure_function is NOT called here: the caller may hold
+-       * area_mutex, and the callback aborts the transaction, which can
+-       * allocate from this same area - callers invoke it lock-free */
++      /* mutant cb_under_mutex: the callback runs here, under the caller's area_mutex */
+       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, total);
++      UNIT_TEST_STEP ("area.failed");
++      area_call_failure_function (area);
+       return NULL;
+     }
+ 

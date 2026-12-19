@@ -1,0 +1,13 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index fec6ee0513..65b7ef2800 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1870,7 +1870,7 @@ brd_token_channel (manager &m, unsigned int token, const unsigned char *clt_ip,
+ 	  {
+ 	    if (have)
+ 	      {
+-		return NULL;	/* ambiguous: never pick an arbitrary session */
++		break;
+ 	      }
+ 	    found = it->second;
+ 	    have = true;

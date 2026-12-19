@@ -1,0 +1,13 @@
+diff --git a/src/broker/cas_network.c b/src/broker/cas_network.c
+index 27c8fdd948..47e18035e3 100644
+--- a/src/broker/cas_network.c
++++ b/src/broker/cas_network.c
+@@ -619,7 +619,7 @@ net_read_into_ahead (SOCKET sock_fd, char *buf, int size)
+       net_read_ahead = (char *) MALLOC (ahead_size);
+       net_read_ahead_size = net_read_ahead != NULL ? ahead_size : 0;
+     }
+-  if (size >= net_read_ahead_size)
++  if (true)
+     {
+       return READ_FROM_NET (sock_fd, buf, size);
+     }

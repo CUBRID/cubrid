@@ -7034,7 +7034,6 @@ disk_can_overwrite_data_volume (THREAD_ENTRY * thread_p, const char *vol_label_p
 
   *can_overwrite = false;
 
-#if !defined(CS_MODE)
   /* Is volume already mounted ? */
   vol_fd = fileio_find_volume_descriptor_with_label (vol_label_p);
   if (vol_fd != NULL_VOLDES)
@@ -7042,7 +7041,6 @@ disk_can_overwrite_data_volume (THREAD_ENTRY * thread_p, const char *vol_label_p
       /* Can't overwrite the mounted volume. */
       return NO_ERROR;
     }
-#endif /* !CS_MODE */
 
   data = PTR_ALIGN (data_buf, MAX_ALIGNMENT);
   page_reserver_area = offsetof (FILEIO_PAGE, page);

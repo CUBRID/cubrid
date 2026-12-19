@@ -1,0 +1,49 @@
+diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
+index 7b14cf4f..437cdbd2 100644
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -48,6 +48,7 @@
+ #include <ctime>
+ #include <map>
+ #include <mutex>
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+@@ -89,6 +90,8 @@ static T_SHM_APPL_SERVER cas_Shm_stub;
+ volatile sig_atomic_t cas_shutdown_signo = 0;
+ static thread_local T_APPL_SERVER_INFO cas_As_slot;
+ static thread_local int cas_Log_lease_fd = -1;
++static std::mutex cas_Log_local_mutex;	/* mutant no_lease: the indexes this process's sessions hold */
++static std::set<int> cas_Log_local_taken;
+ #if defined (CUBRID_UNIT_TEST_ENABLED)
+ static thread_local int bridge_lease_next = 0;	/* the index (from 1) the session tries next */
+ #endif
+@@ -395,11 +398,11 @@ cas_server_session_log_begin (void)
+ 	{
+ 	  return -1;
+ 	}
+-      do
+-	{
+-	  result = flock (fd, LOCK_EX | LOCK_NB);
+-	}
+-      while (result < 0 && errno == EINTR);
++      {
++	std::lock_guard<std::mutex> local_guard (cas_Log_local_mutex);
++	result = cas_Log_local_taken.insert (index).second ? 0 : -1;
++	errno = EWOULDBLOCK;
++      }
+       if (result == 0)
+ 	{
+ 	  cas_Log_lease_fd = fd;
+@@ -455,6 +458,10 @@ cas_server_session_slot_end (void)
+       er_set_cas_msglog (NULL);
+       if (cas_Log_lease_fd >= 0)
+ 	{
++	  {
++	    std::lock_guard<std::mutex> local_guard (cas_Log_local_mutex);
++	    cas_Log_local_taken.erase (shm_as_index);
++	  }
+ 	  close (cas_Log_lease_fd);
+ 	  cas_Log_lease_fd = -1;
+ 	}

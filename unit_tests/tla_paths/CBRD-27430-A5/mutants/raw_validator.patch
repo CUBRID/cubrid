@@ -1,0 +1,14 @@
+diff --git a/src/base/system_parameter.c b/src/base/system_parameter.c
+index 3bfe242563..b0c523d696 100644
+--- a/src/base/system_parameter.c
++++ b/src/base/system_parameter.c
+@@ -8041,7 +8041,8 @@ sysprm_validate_escape_char_parameters (const SYSPRM_ASSIGN_VALUE * assignment_l
+   /* the current values of this session (the folded client half's are its session's copies) */
+   if (!set_no_backslash_escape)
+     {
+-      is_no_backslash_escape = prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES);
++      /* mutant raw_validator: the process value */
++      is_no_backslash_escape = PRM_GET_BOOL (GET_PRM (PRM_ID_NO_BACKSLASH_ESCAPES)->value);
+     }
+ 
+   if (!set_require_like_escape)

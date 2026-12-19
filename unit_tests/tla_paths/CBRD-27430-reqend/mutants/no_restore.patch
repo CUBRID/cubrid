@@ -1,0 +1,16 @@
+diff --git a/src/transaction/lock_manager.c b/src/transaction/lock_manager.c
+index aee77eaeda..f85531d143 100644
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -8547,10 +8547,7 @@ lock_nested_request_end (THREAD_ENTRY * thread_p)
+   lk_outer_request_states.pop_back ();
+   lock_deferred_wake_on_request_end (thread_p);
+   thread_p->deferred_wake.request.recheck = outer.recheck;
+-  if (outer.epoch_seen != 0)
+-    {
+-      __atomic_store_n (&thread_p->deferred_wake.request.epoch_seen, outer.epoch_seen, __ATOMIC_SEQ_CST);
+-    }
++  /* mutant no_restore: the epoch the request below had seen is not put back */
+ #endif /* SERVER_MODE */
+ }
+ 

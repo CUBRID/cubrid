@@ -1,0 +1,57 @@
+diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
+index 6f4f443c77..3c971c1640 100644
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -252,6 +252,7 @@ cas_server_session_config_take (void)
+     {
+       cas_server_session_config_apply (&config, false);
+       UNIT_TEST_STEP ("conf.take.applied");
++      cubconn::adoption::registry_take_config_clear ();
+     }
+ }
+ 
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index e88a00067c..8fbdef532d 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -895,17 +895,26 @@ namespace cubconn
+     registry_take_config (session_config &config, session_log_own &own)
+     {
+       /* the flag is cleared before config is read: a change written after this read sets it again */
+-      if (current_session == nullptr || !current_session->config_changed.exchange (false))
++      if (current_session == nullptr || !current_session->config_changed.load ())
+ 	{
+ 	  return false;
+ 	}
+-      UNIT_TEST_STEP ("conf.take.cleared");
+       std::lock_guard<std::mutex> guard (current_session->control_mutex);
+       config = current_session->config;
+       own = current_session->log_own;
+       return true;
+     }
+ 
++    void
++    registry_take_config_clear (void)
++    {
++      if (current_session != nullptr)
++	{
++	  current_session->config_changed.store (false);
++	  UNIT_TEST_STEP ("conf.take.cleared");
++	}
++    }
++
+     void
+     registry_publish_stats (const session_stat_row &row, bool in_tran)
+     {
+diff --git a/src/connection/adoption.hpp b/src/connection/adoption.hpp
+index 6d390ad7c6..96088083e7 100644
+--- a/src/connection/adoption.hpp
++++ b/src/connection/adoption.hpp
+@@ -391,6 +391,7 @@ namespace cubconn
+     /* true when the session's broker changed its conf, or the session's own SQL_LOG mode, since the session
+      * last took them: config and own are the ones of now */
+     bool registry_take_config (session_config &config, session_log_own &own);
++    void registry_take_config_clear (void);
+ 
+     /* 'cubrid broker status': one row per driver session, as the session's thread last published it */
+     /* the session's thread, after its connect reply and after every request: row is its statistics of now,

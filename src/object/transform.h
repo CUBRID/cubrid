@@ -57,7 +57,6 @@ typedef struct tf_meta_class
   META_ATTRIBUTE *mc_atts;
 } META_CLASS;
 
-#if !defined(CS_MODE)
 typedef struct tf_ct_attribute
 {
   const char *ca_name;
@@ -72,7 +71,6 @@ typedef struct tf_ct_class
   int cc_n_atts;
   CT_ATTR *cc_atts;
 } CT_CLASS;
-#endif /* !CS_MODE */
 
 /*
  * Meta OID information
@@ -136,7 +134,6 @@ extern META_CLASS tf_Metaclass_repattribute;
 extern META_CLASS tf_Metaclass_query_spec;
 extern META_CLASS tf_Metaclass_partition;
 
-#if !defined(CS_MODE)
 extern CT_CLASS ct_Class;
 extern CT_CLASS ct_Attribute;
 extern CT_CLASS ct_Attrid;
@@ -226,7 +223,6 @@ typedef enum
 } CT_ATTR_ATTRIBUTE_INDEX;
 
 // TODO: create CT_ATTR_*_INDEX of other CT_CLASSes
-#endif /* !CS_MODE */
 
 extern int set_auto_increment_serial_name (char *serial_name, const char *class_name, const char *attr_name);
 
@@ -236,8 +232,6 @@ extern bool tf_is_catalog_class (OID * class_oid);
 
 /* This is available only on the server for catalog initialization */
 
-#if !defined(CS_MODE)
 extern int tf_install_meta_classes (void);
-#endif /* !CS_MODE */
 
 #endif /* _TRANSFORM_H_ */

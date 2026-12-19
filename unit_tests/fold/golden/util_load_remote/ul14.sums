@@ -1,0 +1,17 @@
+DB_indexes: 4be7b00f06ee sorted 8636ddf915c9 bytes 99 mode 644
+DB_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_objects: sorted e6249fc564a8 bytes 77565 mode 644
+DB_schema_class: de193ae6846f sorted f7fddcbc86eb bytes 1485 mode 644
+DB_schema_fk: 7a5bb942de43 sorted e3d435253e15 bytes 145 mode 644
+DB_schema_grant: f07c7ed6f0df sorted 4bc8c1ca47aa bytes 52 mode 644
+DB_schema_info: b37cbd3e35d7 sorted 905a7c9c5ea8 bytes 325 mode 644
+DB_schema_pk: 3896dbec6a09 sorted 11fd94377351 bytes 184 mode 644
+DB_schema_procedure: ce2dbc48e732 sorted e12616b3dcf3 bytes 215 mode 644
+DB_schema_procedure_body: c03fd4859ea9 sorted b211499b2773 bytes 126 mode 644
+DB_schema_serial: 9b8e8833a254 sorted 44e4c54e20f9 bytes 162 mode 644
+DB_schema_uk: 0f3147002061 sorted a45378c4584a bytes 95 mode 644
+DB_schema_user: c8610275bd26 sorted 817e37941841 bytes 60 mode 644
+DB_schema_vclass: b3f1331146b3 sorted a9319bafc8dd bytes 69 mode 644
+DB_schema_vclass_query_spec: cb33db906729 sorted ec13f8b7981d bytes 451 mode 644
+DB_trigger: a97c0fec236e sorted 12f398574a6c bytes 128 mode 644
+DB_unloaddb.log: f98b222ca7d8 sorted afb0755eb2ba bytes 830 mode 644

@@ -1,0 +1,14 @@
+diff --git a/src/object/authenticate_cache.cpp b/src/object/authenticate_cache.cpp
+index 4caed6874a..27f53bfc3c 100644
+--- a/src/object/authenticate_cache.cpp
++++ b/src/object/authenticate_cache.cpp
+@@ -185,8 +185,7 @@ au_compute_privilege (DB_OBJECT_TYPE obj_type, MOP mop, MOP owner, unsigned int
+    * transaction that began before a REVOKE committed would otherwise compile a plan the REVOKE took away, and the
+    * plan would serve prepared statements of later transactions. The snapshot version is bumped so the workspace
+    * fetches them again; they stay cached at that version. */
+-  db_set_read_fetch_instance_version (LC_FETCH_CATALOG_VERSION);
+-  ws_increment_mvcc_snapshot_version ();
++  /* mutant snapshot-auth: the grants are read through the transaction's snapshot */
+ #endif
+ 
+   if (au_get_set (Au_user, "groups", &groups) != NO_ERROR)

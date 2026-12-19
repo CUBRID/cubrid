@@ -1,0 +1,13 @@
+diff --git a/src/executables/util_cs.c b/src/executables/util_cs.c
+--- a/src/executables/util_cs.c
++++ b/src/executables/util_cs.c
+@@ -6196,8 +6196,7 @@ util_sv_flashback_forget (void)
+   util_Sv_flashback.tables = NULL;
+   free_and_init (util_Sv_flashback.oids);
+ 
+-  /* the session's thread stands for the tool's connection: what a closed connection did for a flashback client */
+-  flashback_reset_if_owner (thread_get_thread_entry_info ());
++  /* mutant no_reset_at_session_end: the session gives the server's flashback session up nowhere */
+ }
+ 
+ static int

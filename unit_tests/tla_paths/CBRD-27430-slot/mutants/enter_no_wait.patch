@@ -1,0 +1,15 @@
+diff --git a/src/thread/concurrency_slot.cpp b/src/thread/concurrency_slot.cpp
+index 60cf29b090..01f667690e 100644
+--- a/src/thread/concurrency_slot.cpp
++++ b/src/thread/concurrency_slot.cpp
+@@ -376,6 +376,10 @@ namespace cubthread
+ 	    return true;
+ 	  }
+ 
++	if (is_request && !retry)
++	  {
++	    return false;	// mutant enter_no_wait
++	  }
+ 	// into waiting list; a thread woken without a slot goes back to its place, so the queue stays in arrival order
+ 	if (!is_request)
+ 	  {

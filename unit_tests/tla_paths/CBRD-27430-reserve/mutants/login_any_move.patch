@@ -1,0 +1,14 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -991,8 +991,8 @@
+   else
+     {
+       reserve->num_curr_conn--;
+-      *seat = CSS_FOLD_SEAT_NONE;
+-      error = ER_CSS_CLIENTS_EXCEEDED;
++      css_Conn_rules[CSS_CR_NORMAL_ONLY_IDX].num_curr_conn++;	/* mutant login_any_move */
++      *seat = CSS_FOLD_SEAT_RULE;
+     }
+   pthread_mutex_unlock (&css_Conn_rule_lock);
+ 

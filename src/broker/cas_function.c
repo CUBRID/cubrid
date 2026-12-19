@@ -54,7 +54,9 @@
 #include "cas_function.h"
 #include "cas_execute.h"
 #include "cas_common_execute.h"
+#include "cas_dispatch.h"
 #include "query_replace.h"
+#include "adoption.hpp"
 #include "broker_filename.h"
 #include "dbtype.h"
 #include "db_session.h"
@@ -66,6 +68,10 @@
 /* ========================================================================
  * Forward Function Declarations
  * ======================================================================== */
+static bool crash_sql_may_hold_password (const char *text, int size);
+static void crash_sql_begin (const char *sql, int sql_size, void **argv, int first, int end);
+#define CRASH_SQL_BEGIN(sql, sql_size, argv, first, end) crash_sql_begin (sql, sql_size, argv, first, end)
+#define CRASH_SQL_END() cas_server_crash_sql_end ()
 static FN_RETURN fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 				      int *ret_srv_h_id);
 static FN_RETURN fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
@@ -133,7 +139,8 @@ fn_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_I
     }
 
   timeout =
-    ut_check_timeout (&tran_start_time, &end_tran_end, shm_appl->long_transaction_time, &elapsed_sec, &elapsed_msec);
+    ut_check_timeout (&tran_start_time, &end_tran_end, CAS_SHM_CFG (long_transaction_time), &elapsed_sec,
+		      &elapsed_msec);
   if (timeout >= 0)
     {
       as_info->num_long_transactions %= MAX_DIAG_DATA_VALUE;
@@ -172,10 +179,10 @@ fn_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_I
     {
       cas_slow_log_reset (broker_name);
     }
-  if (shm_appl->sql_log2 != as_info->cur_sql_log2)
+  if (CAS_SHM_CFG (sql_log2) != as_info->cur_sql_log2)
     {
       sql_log2_end (false);
-      as_info->cur_sql_log2 = shm_appl->sql_log2;
+      as_info->cur_sql_log2 = CAS_SHM_CFG (sql_log2);
       sql_log2_init (broker_name, shm_as_index, as_info->cur_sql_log2, true);
     }
 
@@ -234,6 +241,78 @@ fn_prepare (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_IN
   return (fn_prepare_internal (sock_fd, argc, argv, net_buf, req_info, NULL));
 }
 
+
+/*
+ * crash_sql_may_hold_password () - true when a statement not parsed yet may give a password (CREATE or ALTER
+ *                                  USER or SERVER, a dblink url): the crash handler is not shown such a text
+ */
+static bool
+crash_sql_may_hold_password (const char *text, int size)
+{
+  int i;
+
+  for (i = 0; i + 6 <= size; i++)
+    {
+      if ((text[i] == 'p' || text[i] == 'P') && i + 8 <= size && strncasecmp (text + i, "password", 8) == 0)
+	{
+	  return true;
+	}
+      if ((text[i] == 'd' || text[i] == 'D') && strncasecmp (text + i, "dblink", 6) == 0)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test asks what a request's code asks before it shows the crash handler a statement */
+bool
+bridge_crash_sql_may_hold_password (const char *text, int size)
+{
+  return crash_sql_may_hold_password (text, size);
+}
+#endif
+
+/*
+ * crash_sql_begin () - show the crash handler the statement this request compiles or executes, with the request's
+ *                      bytes from argument first up to argument end: its bind values, or nothing when first >= end
+ */
+static void
+crash_sql_begin (const char *sql, int sql_size, void **argv, int first, int end)
+{
+  const char *bind = NULL;
+  int bind_size = 0;
+
+  if (first < end)
+    {
+      int last_size;
+
+      /* the arguments of a request lie one after another, each a size and that many bytes */
+      net_arg_get_size (&last_size, argv[end - 1]);
+      bind = (const char *) argv[first];
+      bind_size = (int) ((const char *) argv[end - 1] + NET_SIZE_INT + MAX (last_size, 0) - bind);
+    }
+  cas_server_crash_sql_begin (sql, sql_size, bind, bind_size, false);
+}
+
+/*
+ * prepare_refused () - the crash block record refuses the statement before it is compiled or shown to the crash
+ *                      handler: the request fails as ux_prepare's failures do
+ */
+static int
+prepare_refused (char auto_commit_mode, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  const int err_code = ERROR_INFO_SET (ER_CRASH_BLOCKED_STATEMENT, DBMS_ERROR_INDICATOR);
+
+  NET_BUF_ERR_SET (net_buf);
+  if (auto_commit_mode == TRUE)
+    {
+      req_info->need_auto_commit = TRAN_AUTOROLLBACK;
+    }
+  errors_in_transaction++;
+  return err_code;
+}
 
 static FN_RETURN
 fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
@@ -363,10 +442,23 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	  *s = *t;
 	}
       *s = '\0';
+      cubconn::adoption::registry_publish_sql (as_info->log_msg);
     }
 
-  srv_h_id = ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (),
-			 replace_rule_idx);
+  if (cas_server_crash_blocked (effective_sql, effective_size - 1, false))
+    {
+      srv_h_id = prepare_refused (auto_commit_mode, net_buf, req_info);
+    }
+  else
+    {
+      if (!crash_sql_may_hold_password (effective_sql, effective_size - 1))
+	{
+	  CRASH_SQL_BEGIN (effective_sql, effective_size - 1, argv, 0, 0);
+	}
+      srv_h_id = ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (),
+			     replace_rule_idx);
+      CRASH_SQL_END ();
+    }
 
   /* the replacement query failed to prepare or its BIND_MAP was invalid: fall back to the
    * original query so the client never sees the error.  whether the rule is also disabled
@@ -456,8 +548,21 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	   * whose caller rolls back, and would clear a deadlock victim too). */
 	  er_stmt_fail_next ();
 
-	  srv_h_id =
-	    ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (), -1);
+	  if (cas_server_crash_blocked (effective_sql, effective_size - 1, false))
+	    {
+	      srv_h_id = prepare_refused (auto_commit_mode, net_buf, req_info);
+	    }
+	  else
+	    {
+	      if (!crash_sql_may_hold_password (effective_sql, effective_size - 1))
+		{
+		  CRASH_SQL_BEGIN (effective_sql, effective_size - 1, argv, 0, 0);
+		}
+	      srv_h_id =
+		ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (),
+			    -1);
+	      CRASH_SQL_END ();
+	    }
 	}
       /* else the error of the replacement in net_buf and err_info, and the state prepare_error left
        * (TRAN_AUTOROLLBACK, the transaction error count), are those of a failed prepare of the original. */
@@ -677,10 +782,10 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
       app_query_timeout = 0;
     }
 
-  if (shm_appl->max_string_length >= 0)
+  if (CAS_SHM_CFG (max_string_length) >= 0)
     {
-      if (max_col_size <= 0 || max_col_size > shm_appl->max_string_length)
-	max_col_size = shm_appl->max_string_length;
+      if (max_col_size <= 0 || max_col_size > CAS_SHM_CFG (max_string_length))
+	max_col_size = CAS_SHM_CFG (max_string_length);
     }
 
   set_query_timeout (srv_handle, app_query_timeout);
@@ -755,6 +860,7 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	  *s = *t;
 	}
       *s = '\0';
+      cubconn::adoption::registry_publish_sql (as_info->log_msg);
     }
 
   gettimeofday (&exec_begin, NULL);
@@ -762,10 +868,10 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
   {
     int exec_bind_argc = argc - bind_value_index;
     void **exec_bind_argv = argv + bind_value_index;
-    /* CAS is single-threaded, so one process-wide scratch vector is safe; static
-     * keeps 4KB (2 * QR_MAX_BINDS pointers) off every execute's stack, as it is
-     * populated only on the rewritten-with-BIND_MAP path below. */
-    static void *remap_argv[2 * QR_MAX_BINDS];
+    /* the session's own scratch vector: in the server every session's thread executes at once. static keeps
+     * 4KB (2 * QR_MAX_BINDS pointers) off every execute's stack, as it is populated only on the
+     * rewritten-with-BIND_MAP path below. */
+    static CAS_TLS void *remap_argv[2 * QR_MAX_BINDS];
 
     /* when the query was rewritten, rebuild the bind argument vector so it matches the
      * replacement query's markers.  marker counts come from the handle (K_orig =
@@ -834,9 +940,16 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
     if (ret_code >= 0)
       {
+	/* a statement whose password the parser marked is not shown to the crash handler */
+	if (srv_handle->sql_stmt != NULL
+	    && (srv_handle->session == NULL || ((DB_SESSION *) srv_handle->session)->parser->hide_pwd_info.used == 0))
+	  {
+	    CRASH_SQL_BEGIN (srv_handle->sql_stmt, (int) strlen (srv_handle->sql_stmt), argv, bind_value_index, argc);
+	  }
 	ret_code =
 	  (*ux_exec_func) (srv_handle, flag, max_col_size, max_row, exec_bind_argc, exec_bind_argv, net_buf,
 			   req_info, clt_cache_time_ptr, &client_cache_reusable);
+	CRASH_SQL_END ();
       }
   }
 
@@ -896,7 +1009,7 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
   plan = db_get_execution_plan ();
 
   query_timeout =
-    ut_check_timeout (&query_start_time, &exec_end, shm_appl->long_query_time, &elapsed_sec, &elapsed_msec);
+    ut_check_timeout (&query_start_time, &exec_end, CAS_SHM_CFG (long_query_time), &elapsed_sec, &elapsed_msec);
   if (query_timeout >= 0 || ret_code < 0)
     {
       if (query_timeout >= 0)
@@ -1074,7 +1187,7 @@ fn_get_db_parameter (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
   else if (param_name == CCI_PARAM_MAX_STRING_LENGTH)
     {
 
-      int max_str_len = shm_appl->max_string_length;
+      int max_str_len = CAS_SHM_CFG (max_string_length);
 
       net_buf_cp_int (net_buf, 0, NULL);
       if (max_str_len <= 0 || max_str_len > DB_MAX_STRING_LENGTH)
@@ -1803,7 +1916,6 @@ fn_collection (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ
       FREE_MEM (ele_val);
     }
 
-  db_col_free (collection);
   db_value_clear (&val);
 
   return FN_KEEP_CONN;
@@ -1879,7 +1991,30 @@ fn_execute_batch (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
   set_query_timeout (NULL, query_timeout);
 
   cas_log_write (0, true, "execute_batch %d", argc - arg_index);
+  if (arg_index < argc)
+    {
+      /* the statements as the request carries them: each after its size */
+      int last_size, batch_size;
+      const char *batch = (const char *) argv[arg_index];
+
+      net_arg_get_size (&last_size, argv[argc - 1]);
+      batch_size = (int) ((const char *) argv[argc - 1] + NET_SIZE_INT + MAX (last_size, 0) - batch);
+      if (cas_server_crash_blocked (batch, batch_size, true))
+	{
+	  /* no statement of the batch runs */
+	  ERROR_INFO_SET (ER_CRASH_BLOCKED_STATEMENT, DBMS_ERROR_INDICATOR);
+	  NET_BUF_ERR_SET (net_buf);
+	  errors_in_transaction++;
+	  cas_log_write (0, true, "execute_batch error:%d", err_info.err_number);
+	  return FN_KEEP_CONN;
+	}
+      if (!crash_sql_may_hold_password (batch + NET_SIZE_INT, batch_size - NET_SIZE_INT))
+	{
+	  cas_server_crash_sql_begin (batch, batch_size, NULL, 0, true);
+	}
+    }
   ux_execute_batch (argc - arg_index, argv + arg_index, net_buf, req_info, auto_commit_mode);
+  CRASH_SQL_END ();
 
   cas_log_write (0, true, "execute_batch end");
 
@@ -1979,7 +2114,13 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
 
   gettimeofday (&exec_begin, NULL);
 
+  if (srv_handle->sql_stmt != NULL
+      && (srv_handle->session == NULL || ((DB_SESSION *) srv_handle->session)->parser->hide_pwd_info.used == 0))
+    {
+      CRASH_SQL_BEGIN (srv_handle->sql_stmt, (int) strlen (srv_handle->sql_stmt), argv, arg_index, argc);
+    }
   ret_code = ux_execute_array (srv_handle, argc - arg_index, argv + arg_index, net_buf, req_info);
+  CRASH_SQL_END ();
 
   gettimeofday (&exec_end, NULL);
   ut_timeval_diff (&exec_begin, &exec_end, &elapsed_sec, &elapsed_msec);
@@ -1991,7 +2132,7 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
 
 
   query_timeout =
-    ut_check_timeout (&query_start_time, &exec_end, shm_appl->long_query_time, &elapsed_sec, &elapsed_msec);
+    ut_check_timeout (&query_start_time, &exec_end, CAS_SHM_CFG (long_query_time), &elapsed_sec, &elapsed_msec);
 
   if (query_timeout >= 0 || ret_code < 0)
     {
@@ -2009,7 +2150,7 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
       if (as_info->cur_slow_log_mode == SLOW_LOG_MODE_ON)
 	{
 	  cas_slow_log_write (&query_start_time, SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false,
-			      "execute_array srv_h_id %d %d ", srv_h_id, (argc - 2) / 2);
+			      "execute_array srv_h_id %d %d ", srv_h_id, (argc - arg_index) / 2);
 	  if (srv_handle->sql_stmt != NULL)
 	    {
 	      /* see fn_execute_internal: the session may already be freed on this path */
@@ -2019,7 +2160,8 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
 
 	      cas_slow_log_write_query_string (srv_handle->sql_stmt, (int) strlen (srv_handle->sql_stmt),
 					       (psr != NULL) ? &psr->hide_pwd_info : NULL);
-	      cas_common_bind_value_log (&query_start_time, 2, argc - 1, argv, 0, NULL,
+	      /* the bind values start where the SQL log's do: a V4+ driver sends a query timeout in front */
+	      cas_common_bind_value_log (&query_start_time, arg_index, argc - 1, argv, 0, NULL,
 					 SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), true, CAS_SCHEMA_DEFAULT_CHARSET);
 	    }
 	  cas_slow_log_write (NULL, SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false,
@@ -2299,6 +2441,13 @@ FN_RETURN
 fn_con_close (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
   cas_log_write (0, true, "con_close");
+  /* The session's log is closed, and cut at its end, with the session.  Before the reply: a client that
+   * reads the log as soon as it disconnects must not meet the cut.  The lines a CAS wrote after the reply
+   * (the SQL_LOG2 file's name, the idle state) are written here with it. */
+  cas_log_write_and_end (0, true, "disconnect");
+  cas_log_write2 ("%s", sql_log2_get_filename ());
+  cas_log_write_and_end (0, false, "STATE idle");
+  cas_log_close (true);
   net_buf_cp_int (net_buf, 0, NULL);
 
   return FN_CLOSE_CONN;
@@ -2610,7 +2759,7 @@ fn_stream_upload_hold (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_bu
 void
 set_query_timeout (T_SRV_HANDLE * srv_handle, int query_timeout)
 {
-  int broker_timeout_in_millis = shm_appl->query_timeout * 1000;
+  int broker_timeout_in_millis = CAS_SHM_CFG (query_timeout) * 1000;
 
   if (tran_is_in_libcas () == false)
     {

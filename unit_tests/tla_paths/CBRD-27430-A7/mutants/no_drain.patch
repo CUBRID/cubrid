@@ -1,0 +1,13 @@
+diff --git a/src/method/query_method.cpp b/src/method/query_method.cpp
+--- a/src/method/query_method.cpp
++++ b/src/method/query_method.cpp
+@@ -264,7 +264,8 @@
+ 
+   /* the outermost exit frees the handles a transaction boundary deferred: no handle is on this thread's stack
+    * any more (CS: deferred_flush_guard at the end of the CAS request) */
+-  if (!tran_is_in_libcas ())
++  /* mutant no_drain: the deferred handles wait for the teardown */
++  if (false)
+     {
+       cubmethod::callback_handler *h = csc->method_callback_handler;
+       if (h != nullptr && h->has_deferred_query_handler ())

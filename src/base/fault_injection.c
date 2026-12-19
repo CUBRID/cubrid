@@ -35,6 +35,7 @@
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 
 #include <assert.h>
+#include <atomic>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -608,3 +609,51 @@ fi_handler_buffer_wait_timeout (THREAD_ENTRY * thread_p, void *arg, const char *
   return ER_CSS_PTHREAD_COND_TIMEDOUT;
 }
 #endif
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+// *INDENT-OFF*
+static std::atomic<UNIT_TEST_STEP_HOOK> unit_Test_step_hook { NULL };
+static std::atomic<UNIT_TEST_CHOICE_HOOK> unit_Test_choice_hook { NULL };
+// *INDENT-ON*
+
+void
+unit_test_set_step_hook (UNIT_TEST_STEP_HOOK hook)
+{
+  unit_Test_step_hook.store (hook);
+}
+
+void
+unit_test_set_choice_hook (UNIT_TEST_CHOICE_HOOK hook)
+{
+  unit_Test_choice_hook.store (hook);
+}
+
+void
+unit_test_step (const char *site)
+{
+  UNIT_TEST_STEP_HOOK hook = unit_Test_step_hook.load ();
+  if (hook != NULL)
+    {
+      hook (site);
+    }
+}
+
+void
+unit_test_step_unlocked (const char *site, pthread_mutex_t * mutex)
+{
+  UNIT_TEST_STEP_HOOK hook = unit_Test_step_hook.load ();
+  if (hook != NULL)
+    {
+      pthread_mutex_unlock (mutex);
+      hook (site);
+      pthread_mutex_lock (mutex);
+    }
+}
+
+bool
+unit_test_choice (const char *choice, const void *subject, bool computed)
+{
+  UNIT_TEST_CHOICE_HOOK hook = unit_Test_choice_hook.load ();
+  return hook != NULL ? hook (choice, subject, computed) : computed;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */

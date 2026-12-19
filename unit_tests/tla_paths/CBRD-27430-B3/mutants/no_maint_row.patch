@@ -1,0 +1,13 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+index 435d88d57a..73e808d33b 100644
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -256,7 +256,7 @@ namespace cubconn
+       switch (ha_state)
+ 	{
+ 	case HA_SERVER_STATE_MAINTENANCE:
+-	  if (!BOOT_CSQL_CLIENT_TYPE (client_type))
++	  if (false && !BOOT_CSQL_CLIENT_TYPE (client_type))
+ 	    {
+ 	      return "the server is in maintenance mode";
+ 	    }

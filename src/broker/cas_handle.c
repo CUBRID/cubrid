@@ -37,10 +37,13 @@
 #endif /* WINDOWS */
 
 #include "cas_log.h"
+#include "cas_common_vars.h"
 #include "dbtype.h"
 #include "cas_common_execute.h"
 #include "network_interface_cl.h"
 #include "db_stmt_cache.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define SRV_HANDLE_ALLOC_SIZE		256
 
@@ -49,14 +52,20 @@ static void srv_handle_release_internal_lob_uploads (int h_id, T_SRV_HANDLE * sr
 static void srv_handle_rm_tmp_file (int h_id, T_SRV_HANDLE * srv_handle);
 extern bool tran_is_in_libcas (void);
 
-static T_SRV_HANDLE **srv_handle_table = NULL;
-static int max_srv_handle = 0;
-static int max_handle_id = 0;
-static int current_handle_count = 0;
-static int current_handle_id = -1;	/* it is used for javasp */
-static int last_srv_handle_id = 0;	/* the id given last; the search for a free slot starts after it */
-static bool is_cgw_mode = false;
-static cgw_free_stmt_func_t cgw_free_stmt_func = NULL;
+static CAS_TLS T_SRV_HANDLE **srv_handle_table = NULL;
+static CAS_TLS int max_srv_handle = 0;
+static CAS_TLS int max_handle_id = 0;
+static CAS_TLS int current_handle_count = 0;
+static CAS_TLS int current_handle_id = -1;	/* it is used for javasp */
+static CAS_TLS int last_srv_handle_id = 0;	/* the id given last; the search for a free slot starts after it */
+static CAS_TLS bool is_cgw_mode = false;
+static CAS_TLS cgw_free_stmt_func_t cgw_free_stmt_func = NULL;
+
+/*
+ * The statement cache: compilations of statements the client closed or its stored routines freed, for a later PREPARE
+ * of the same text on this connection (stmt_cache::store). cas_execute.c decides what is kept, under which variant.
+ */
+static CAS_TLS STMT_CACHE_STORE *stmt_cache_store = NULL;
 
 int
 hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
@@ -67,7 +76,7 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
   T_SRV_HANDLE **new_srv_handle_table = NULL;
   T_SRV_HANDLE *srv_handle;
 
-  if (cas_shard_flag == OFF && current_handle_count >= shm_appl->max_prepared_stmt_count)
+  if (cas_shard_flag == OFF && current_handle_count >= CAS_SHM_CFG (max_prepared_stmt_count))
     {
       return ERROR_INFO_SET (CAS_ER_MAX_PREPARED_STMT_COUNT_EXCEEDED, CAS_ERROR_INDICATOR);
     }
@@ -232,6 +241,31 @@ hm_srv_handle_free_all (bool free_holdable)
     }
 }
 
+#if defined (SERVER_MODE)
+/*
+ * hm_srv_handle_table_final () - a session ends: its handles and the table that held them are freed
+ *
+ * NOTE: a CAS kept its table for its next client.
+ */
+void
+hm_srv_handle_table_final (void)
+{
+  if (srv_handle_table != NULL)
+    {
+      hm_srv_handle_free_all (true);
+      FREE_MEM (srv_handle_table);
+    }
+  /* the thread that owns the store ends with the session */
+  delete stmt_cache_store;
+  stmt_cache_store = NULL;
+  max_srv_handle = 0;
+  max_handle_id = 0;
+  current_handle_count = 0;
+  current_handle_id = -1;
+  last_srv_handle_id = 0;
+}
+#endif
+
 void
 hm_srv_handle_unset_prepare_flag_all (void)
 {
@@ -262,8 +296,8 @@ hm_srv_handle_unset_prepare_flag_all (void)
  *       statement must not be applied to whatever transaction is open now.  Call this after the
  *       per-handle cleanup, which still needs the flag to tell the two apart.
  *
- *       Walk the whole table rather than max_handle_id: hm_find_srv_handle () bounds ids by
- *       max_srv_handle, so the table is what keeps them reachable.
+ *       Every handle has an id up to max_handle_id, so the walk stops there: the table has at least
+ *       SRV_HANDLE_ALLOC_SIZE entries and a connection usually holds a few.
  */
 void
 hm_srv_handle_end_transaction_all (void)
@@ -271,7 +305,14 @@ hm_srv_handle_end_transaction_all (void)
   T_SRV_HANDLE *srv_handle;
   int i;
 
-  for (i = 0; i < max_srv_handle; i++)
+#if !defined (NDEBUG)
+  for (i = max_handle_id; i < max_srv_handle; i++)
+    {
+      assert (srv_handle_table[i] == NULL);
+    }
+#endif
+
+  for (i = 0; i < max_handle_id; i++)
     {
       srv_handle = srv_handle_table[i];
       if (srv_handle != NULL)
@@ -541,22 +582,17 @@ hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag)
   srv_handle->has_result_set = false;
 }
 
-/*
- * The statement cache: compilations of statements the client closed or its stored routines freed, for a later PREPARE
- * of the same text on this connection (stmt_cache::store). cas_execute.c decides what is kept, under which variant.
- */
-static STMT_CACHE_STORE *stmt_cache_store = NULL;
 
 /* NULL when the store cannot be allocated: the call goes on as with the cache off, and the next one tries again */
 static STMT_CACHE_STORE *
 stmt_cache_get (void)
 {
-  if (stmt_cache_store == NULL && shm_appl->max_cached_stmt_count > 0)
+  if (stmt_cache_store == NULL && CAS_SHM_CFG (max_cached_stmt_count) > 0)
     {
       /* *INDENT-OFF* */
       try
 	{
-	  stmt_cache_store = new stmt_cache::store (shm_appl->max_cached_stmt_count);
+	  stmt_cache_store = new stmt_cache::store (CAS_SHM_CFG (max_cached_stmt_count));
 	}
       catch (const std::bad_alloc &)
 	{
@@ -854,8 +890,7 @@ hm_has_result_tied_to_tran (void)
   T_SRV_HANDLE *srv_handle;
   int i, j;
 
-  /* not max_handle_id, for the reason hm_srv_handle_end_transaction_all () gives */
-  for (i = 0; i < max_srv_handle; i++)
+  for (i = 0; i < max_handle_id; i++)
     {
       srv_handle = srv_handle_table[i];
       if (srv_handle == NULL || srv_handle->q_result == NULL

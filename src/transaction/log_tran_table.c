@@ -82,6 +82,7 @@
 #include "transaction_cl.h"	/* for interrupt */
 #endif /* defined (SA_MODE) */
 #include "thread_entry.hpp"
+#include "fault_injection.h"
 #include "thread_manager.hpp"
 #include "xasl.h"
 #include "xasl_cache.h"
@@ -92,9 +93,6 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-#if defined(CS_MODE)
-#error Does not belong to CS_MODE
-#endif
 
 #define RMUTEX_NAME_TDES_TOPOP "TDES_TOPOP"
 
@@ -1044,6 +1042,7 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
   tdes->isolation = isolation;
   tdes->isloose_end = false;
   tdes->interrupt = false;
+  tdes->cancel_interrupt = 0;
   tdes->topops.stack = NULL;
   tdes->topops.max = 0;
   tdes->topops.last = -1;
@@ -1788,6 +1787,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
     }
   tdes->m_multiupd_stats.clear ();
   heap_file_order_cache_free (&tdes->file_order_cache);
+  tdes->cancel_interrupt = 0;
   if (tdes->interrupt == (int) true)
     {
       tdes->interrupt = false;
@@ -1928,6 +1928,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->prepare_restored = false;
   tdes->heuristic_decision = 0;
   tdes->interrupt = false;
+  tdes->cancel_interrupt = 0;
   tdes->wait_msecs = TRAN_LOCK_INFINITE_WAIT;
   tdes->isolation = TRAN_SERIALIZABLE;
   LSA_SET_NULL (&tdes->head_lsa);
@@ -3259,6 +3260,7 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 
 	  if (set == true)
 	    {
+	      UNIT_TEST_STEP ("interrupt.raised");
 	      pgbuf_force_to_check_for_interrupts ();
 	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTING, 1, tran_index);
 
@@ -3268,8 +3270,8 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 		  perfmon_inc_stat (thread_p, PSTAT_TRAN_NUM_INTERRUPTS);
 		}
 
-	      // Only TT_WORKER threads use pl_session
-	      if (thread_p && thread_p->type == TT_WORKER)
+	      // Only threads that run a client's request use pl_session
+	      if (thread_p && thread_runs_client_request (thread_p))
 		{
 		  cubpl::session * session = cubpl::get_session ();
 		  if (session)
@@ -3323,6 +3325,52 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
     }
 
   return false;
+}
+
+/*
+ * logtb_set_tran_index_cancel - interrupt the transaction for the cancel of the session that runs it
+ *
+ * return: false if the transaction is not active (nothing interrupted)
+ * tran_index (in): the session's transaction
+ *
+ * Note: the interrupt carries the cancel's mark, which logtb_clear_tran_index_cancel () looks for. The mark comes
+ *       after the interrupt: a clear between the two leaves the interrupt for the next one, and never takes a mark
+ *       whose interrupt is not set yet.
+ */
+bool
+logtb_set_tran_index_cancel (THREAD_ENTRY * thread_p, int tran_index)
+{
+  if (!logtb_set_tran_index_interrupt (thread_p, tran_index, true))
+    {
+      return false;
+    }
+  (void) ATOMIC_TAS_32 (&LOG_FIND_TDES (tran_index)->cancel_interrupt, 1);
+  return true;
+}
+
+/*
+ * logtb_clear_tran_index_cancel - clear the transaction's interrupt when the cancel of its session set it
+ *
+ * tran_index (in): the session's transaction
+ *
+ * Note: an interrupt another transaction's KILL QUERY set has no mark and stays for the session's next request, as a
+ *       client process cleared only the interrupt its own cancel signal set. A KILL QUERY pending with the cancel is
+ *       cleared with it: the two share the transaction's one flag.
+ */
+void
+logtb_clear_tran_index_cancel (THREAD_ENTRY * thread_p, int tran_index)
+{
+  LOG_TDES *tdes;
+
+  if (tran_index == NULL_TRAN_INDEX || tran_index == LOG_SYSTEM_TRAN_INDEX || log_Gl.trantable.area == NULL)
+    {
+      return;
+    }
+  tdes = LOG_FIND_TDES (tran_index);
+  if (tdes != NULL && ATOMIC_TAS_32 (&tdes->cancel_interrupt, 0) != 0)
+    {
+      (void) logtb_set_tran_index_interrupt (thread_p, tran_index, false);
+    }
 }
 
 /*
@@ -7137,10 +7185,18 @@ int
 xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill_user_p, char *kill_host_p,
 			int kill_pid)
 {
-  const char *slam_progname_p;	/* Client program name for tran */
   const char *slam_user_p;	/* Client user name for tran */
   const char *slam_host_p;	/* Client host for tran */
+  char slam_user_buf[DB_MAX_USER_LENGTH];
+  char slam_host_buf[MAXHOSTNAMELEN];
   int slam_pid;			/* Client process id for tran */
+  int slam_client_id;
+  TRANID slam_trid;
+  int target_client_id = -1;
+  TRANID target_trid = NULL_TRANID;
+  bool active;
+  bool user_host_match;
+  bool same_occupant;
   bool signaled = false;
   int error_code = NO_ERROR;
   bool killed = false;
@@ -7169,8 +7225,37 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
   signaled = false;
   for (i = 0; i < LOGTB_RETRY_SLAM_MAX_TIMES && error_code == NO_ERROR && !killed; i++)
     {
-      if (logtb_find_client_name_host_pid (kill_tran_index, &slam_progname_p, &slam_user_p, &slam_host_p, &slam_pid) !=
-	  NO_ERROR)
+      LOG_TDES *tdes;
+
+      active = false;
+      user_host_match = false;
+      slam_pid = -1;
+      slam_client_id = -1;
+      slam_trid = NULL_TRANID;
+      slam_user_buf[0] = '\0';
+      slam_host_buf[0] = '\0';
+
+      TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+      tdes = (log_Gl.trantable.area != NULL) ? LOG_FIND_TDES (kill_tran_index) : NULL;
+      if (tdes != NULL && tdes->trid != NULL_TRANID)
+	{
+	  active = true;
+	  slam_trid = tdes->trid;
+	  slam_client_id = tdes->client_id;
+	  slam_user_p = tdes->client.get_db_user ();
+	  slam_host_p = tdes->client.get_host_name ();
+	  slam_pid = tdes->client.process_id;
+	  user_host_match = (kill_pid == slam_pid && strcmp (kill_user_p, slam_user_p) == 0
+			     && strcmp (kill_host_p, slam_host_p) == 0);
+	  if (!user_host_match && !signaled)
+	    {
+	      snprintf (slam_user_buf, sizeof (slam_user_buf), "%s", slam_user_p);
+	      snprintf (slam_host_buf, sizeof (slam_host_buf), "%s", slam_host_p);
+	    }
+	}
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (!active)
 	{
 	  if (signaled == false)
 	    {
@@ -7185,23 +7270,30 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
 	  break;
 	}
 
-      if (kill_pid == slam_pid && strcmp (kill_user_p, slam_user_p) == 0 && strcmp (kill_host_p, slam_host_p) == 0)
+      if (signaled)
 	{
+	  /* Multiple local sessions can share cub_server's PID; stop once another client reuses the slot. */
+	  same_occupant = user_host_match
+	    && (target_client_id >= 0 ? slam_client_id == target_client_id : slam_trid == target_trid);
+	  if (!same_occupant)
+	    {
+	      killed = true;
+	      break;
+	    }
+	  logtb_slam_transaction (thread_p, kill_tran_index, LOGTB_SLAM_WAIT_SECONDS);
+	}
+      else if (user_host_match)
+	{
+	  target_client_id = slam_client_id;
+	  target_trid = slam_trid;
 	  logtb_slam_transaction (thread_p, kill_tran_index, LOGTB_SLAM_WAIT_SECONDS);
 	  signaled = true;
 	}
       else
 	{
-	  if (signaled == false)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_KILL_DOES_NOTMATCH, 8, kill_tran_index, kill_user_p,
-		      kill_host_p, kill_pid, kill_tran_index, slam_user_p, slam_host_p, slam_pid);
-	      error_code = ER_CSS_KILL_DOES_NOTMATCH;
-	    }
-	  else
-	    {
-	      killed = true;
-	    }
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_KILL_DOES_NOTMATCH, 8, kill_tran_index, kill_user_p,
+		  kill_host_p, kill_pid, kill_tran_index, slam_user_buf, slam_host_buf, slam_pid);
+	  error_code = ER_CSS_KILL_DOES_NOTMATCH;
 	  break;
 	}
       thread_sleep_for (std::chrono::seconds (1));

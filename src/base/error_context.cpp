@@ -46,7 +46,12 @@ namespace cuberr
                        (em).msg_area_size, (em).msg_buffer, (em).msg_buffer, (em).args, (em).nargs
 #define ERMSG_LOG(text, var) ERROR_CONTEXT_LOG (text #var " = " ERMSG_MSG, ERMSG_ARGS (var))
 
+#if defined (SERVER_MODE)
+  /* read by every er_errid (): without a call in the server, which loads its library at its start */
+  thread_local __attribute__ ((tls_model ("initial-exec"))) context *tl_Context_p = NULL;
+#else
   thread_local context *tl_Context_p = NULL;
+#endif
 
   er_message::er_message (const bool &logging)
     : err_id (NO_ERROR)
@@ -305,6 +310,12 @@ namespace cuberr
   context::has_error_stack (void)
   {
     return !m_stack.empty ();
+  }
+
+  std::size_t
+  context::get_stack_depth (void)
+  {
+    return m_stack.size ();
   }
 
   const bool &

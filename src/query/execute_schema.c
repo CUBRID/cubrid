@@ -66,6 +66,14 @@
 #include "histogram_cl.hpp"
 #include "object_printer.hpp"
 #include "string_buffer.hpp"
+#include "client_session_context.hpp"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -449,14 +457,14 @@ static PT_NODE *create_select_to_insert_into (PARSER_CONTEXT * parser, const cha
 static int execute_create_select_query (PARSER_CONTEXT * parser, const char *const class_name, PT_NODE * create_select,
 					PT_CREATE_SELECT_ACTION create_select_action, DB_QUERY_TYPE * query_columns,
 					PT_NODE * flagged_statement);
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
 static int do_supplemental_create_select_name (DB_OBJECT * class_obj, string_buffer & name);
 static int do_supplemental_create_select_table_text (DB_OBJECT * class_obj);
 static void do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj);
 static void do_supplemental_create_select_rollback (PT_NODE * node, DB_OBJECT * class_obj);
 static void do_supplemental_create_select_index (PARSER_CONTEXT * parser, PT_NODE * create_index,
 						 DB_OBJECT * class_obj);
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
 static int do_set_auto_increment (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, const char *attr_name,
 				  PT_NODE * attribute, SM_ATTRIBUTE ** attr);
@@ -483,7 +491,12 @@ static int check_ha_repl_constraints_in_subclass_list (const char *superclass_na
 static int check_ha_repl_constraints_in_subclass_tree (const char *superclass_name, DB_OBJECT * subclass_obj,
 						       DB_OBJLIST * classes_to_drop);
 
+#if defined (SERVER_MODE)
+/* the online-index thread count of the session's running DDL */
+#define ib_thread_count (csc_current ()->ib_thread_count)
+#else
 int ib_thread_count = 0;
+#endif
 
 /*
  * Function Group :
@@ -10852,7 +10865,7 @@ check_ha_repl_constraints_in_hierarchy (DB_OBJECT * class_obj)
   return check_ha_repl_constraints_in_subclass_list (superclass_name, class_->users, NULL);
 }
 
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
 /*
  * do_supplemental_create_select_name () - Makes "[owner].[name]" of a class for the CDC DDL of CREATE ... AS SELECT
  *   return: NO_ERROR or error code
@@ -11104,7 +11117,7 @@ do_supplemental_create_select_rollback (PT_NODE * node, DB_OBJECT * class_obj)
     }
   er_stack_pop ();
 }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
 /*
  * do_create_entity() - Creates a new class/vclass
@@ -11659,10 +11672,10 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 
   if (create_select)
     {
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
       /* the CDC DDL goes before the INSERT items of the rows */
       do_supplemental_create_select_table (node, class_obj);
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
       error =
 	execute_create_select_query (parser, class_name, create_select, node->info.create_entity.create_select_action,
@@ -11706,12 +11719,12 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	  goto error_exit;
 	}
 
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
       if (node->info.create_entity.cdc_ddl_logged)
 	{
 	  do_supplemental_create_select_index (parser, create_index, class_obj);
 	}
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
     }
 
   return error;
@@ -11728,13 +11741,13 @@ error_exit:
     }
   if (do_rollback_on_error && error != ER_LK_UNILATERALLY_ABORTED)
     {
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
       if (node->info.create_entity.cdc_ddl_logged)
 	{
 	  /* before the rollback, while the class is there */
 	  do_supplemental_create_select_rollback (node, class_obj);
 	}
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
       tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CREATE_ENTITY);
     }
 

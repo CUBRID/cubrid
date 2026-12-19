@@ -1,0 +1,22 @@
+diff --git a/src/transaction/boot_cl.c b/src/transaction/boot_cl.c
+index b4e53800..1554b577 100644
+--- a/src/transaction/boot_cl.c
++++ b/src/transaction/boot_cl.c
+@@ -939,7 +939,8 @@ boot_initialize_client_modules (void)
+   csc_activate (boot_Shared_client_context);
+   unsigned int save_on_server = db_on_server;
+   db_on_server = 0;
+-  error_code = showstmt_metadata_init ();
++  /* mutant show_in_session: the first session's boot builds the SHOW metadata, in its own workspace heap */
++  error_code = NO_ERROR;
+   db_on_server = save_on_server;
+   csc_deactivate ();
+ 
+@@ -1102,7 +1103,6 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential)
+       return error_code;
+     }
+ 
+-  if (BOOT_INIT_SHARED_MODULES)
+     {
+       error_code = showstmt_metadata_init ();
+       if (error_code != NO_ERROR)

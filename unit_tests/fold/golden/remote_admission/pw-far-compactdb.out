@@ -1,0 +1,273 @@
+Class db_root
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_user
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_password
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_authorization
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_class
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_attribute
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_domain
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_method
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_meth_sig
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_meth_arg
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_meth_file
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_query_spec
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_index
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_index_key
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_auth
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_trigger
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_partition
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_data_type
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_stored_procedure
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_stored_procedure_args
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_stored_procedure_code
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_serial
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_ha_apply_info
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_collation
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_charset
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class dual
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_synonym
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_server
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_histogram
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_global_tran
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_ha_apply_stat
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_ha_apply_worker_stat
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_ha_applied_tx_marker
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_sensitivity_label
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_sensitivity_label_grade
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_sensitivity_label_info_type
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_sensitivity_label_source
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class dba.rNt
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class dba.rNl
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class db_root
+Heap compact succeeded...
+Class _db_user
+Heap compact succeeded...
+Class _db_password
+Heap compact succeeded...
+Class _db_authorization
+Heap compact succeeded...
+Class _db_class
+Heap compact succeeded...
+Class _db_attribute
+Heap compact succeeded...
+Class _db_domain
+Heap compact succeeded...
+Class _db_method
+Heap compact succeeded...
+Class _db_meth_sig
+Heap compact succeeded...
+Class _db_meth_arg
+Heap compact succeeded...
+Class _db_meth_file
+Heap compact succeeded...
+Class _db_query_spec
+Heap compact succeeded...
+Class _db_index
+Heap compact succeeded...
+Class _db_index_key
+Heap compact succeeded...
+Class _db_auth
+Heap compact succeeded...
+Class _db_trigger
+Heap compact succeeded...
+Class _db_partition
+Heap compact succeeded...
+Class _db_data_type
+Heap compact succeeded...
+Class _db_stored_procedure
+Heap compact succeeded...
+Class _db_stored_procedure_args
+Heap compact succeeded...
+Class _db_stored_procedure_code
+Heap compact succeeded...
+Class _db_serial
+Heap compact succeeded...
+Class _db_ha_apply_info
+Heap compact succeeded...
+Class _db_collation
+Heap compact succeeded...
+Class _db_charset
+Heap compact succeeded...
+Class dual
+Heap compact succeeded...
+Class _db_synonym
+Heap compact succeeded...
+Class _db_server
+Heap compact succeeded...
+Class _db_histogram
+Heap compact succeeded...
+Class _db_global_tran
+Heap compact succeeded...
+Class _db_ha_apply_stat
+Heap compact succeeded...
+Class _db_ha_apply_worker_stat
+Heap compact succeeded...
+Class _db_ha_applied_tx_marker
+Heap compact succeeded...
+Class _db_sensitivity_label
+Heap compact succeeded...
+Class _db_sensitivity_label_grade
+Heap compact succeeded...
+Class _db_sensitivity_label_info_type
+Heap compact succeeded...
+Class _db_sensitivity_label_source
+Heap compact succeeded...
+Class dba.rNt
+Heap compact succeeded...
+Class dba.rNl
+Heap compact succeeded...

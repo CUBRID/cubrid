@@ -1,0 +1,11 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -987,6 +987,7 @@
+     {
+       /* a session of the reserve had been moved to a normal seat: this one takes it */
+       *seat = CSS_FOLD_SEAT_RULE;
++      css_Dba_reserve_admitted++;	/* mutant login_move_no_dec */
+     }
+   else
+     {

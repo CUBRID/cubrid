@@ -1,0 +1,18 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+index 2dba1f169e..888e8b37db 100644
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -1415,10 +1415,9 @@ css_wake_session_of_tran (int tran_index, int client_id)
+ {
+   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+ 
+-  UNIT_TEST_STEP ("kill.shut");
+-  (void) logtb_set_tran_index_interrupt (thread_p, tran_index, true);
+-  UNIT_TEST_STEP ("kill.woke");
+-  net_server_wakeup_workers (thread_p, tran_index, client_id);
++  (void) thread_p;
++  (void) tran_index;
++  (void) client_id;		// mutant shut_only
+ }
+ 
+ #if defined (CUBRID_UNIT_TEST_ENABLED)

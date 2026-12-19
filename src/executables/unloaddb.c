@@ -44,11 +44,45 @@
 #include "utility.h"
 #include "util_func.h"
 
+#include "unload_object_file.h"
+#if defined (SA_MODE)
+#include "cas_protocol.h"
+#include "csql.h"
+#include "csql_wire.h"
+#include <string>
+#endif
+#if defined (SERVER_MODE)
+#include "cas_protocol.h"
+#define UTIL_SERVER_TOOL_CONSOLE
+#include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
-char *database_name = NULL;
-const char *output_dirname = NULL;
-char *input_filename = NULL;
-FILE *output_file = NULL;
+/* what a thin command tool's request says with its first integer */
+#define UNLD_REQ_INCLUDE_REFERENCE	0x0001
+#define UNLD_REQ_INPUT_CLASS_ONLY	0x0002
+#define UNLD_REQ_DATAFILE_PER_CLASS	0x0004
+#define UNLD_REQ_SCHEMA_ONLY		0x0008
+#define UNLD_REQ_DATA_ONLY		0x0010
+#define UNLD_REQ_LATEST_IMAGE		0x0020
+#define UNLD_REQ_VERBOSE		0x0040
+#define UNLD_REQ_KEEP_STORAGE_ORDER	0x0080
+#define UNLD_REQ_SPLIT_SCHEMA_FILES	0x0100
+#define UNLD_REQ_AS_DBA			0x0200
+#define UNLD_REQ_ENHANCED_ESTIMATES	0x0400
+#define UNLD_REQ_HAS_INPUT_FILE		0x0800
+#define UNLD_REQ_HAS_OUTPUT_PATH	0x1000
+#define UNLD_REQ_HAS_HASH_FILE		0x2000
+#define UNLD_REQ_NAMES			6	/* the names of the request's second string, a line each */
+
+
+
+
+UNLD_VAR (char *database_name = NULL);
+UNLD_VAR (const char *output_dirname = NULL);
+UNLD_VAR (char *input_filename = NULL);
+UNLD_VAR (FILE * output_file = NULL);
 
 #define DFLT_PRE_ALLOC_VARCHAR_SIZE (1024)	// 1024 characters
 #define MAX_PRE_ALLOC_VARCHAR_SIZE  (DB_MAX_VARCHAR_PRECISION)
@@ -56,31 +90,34 @@ FILE *output_file = NULL;
 #define MAX_REQ_DATA_PAGES          (1024)	//
 #define MAX_THREAD_COUNT            (127)
 
-int g_pre_alloc_varchar_size = DFLT_PRE_ALLOC_VARCHAR_SIZE;
-int g_request_pages = DFLT_REQ_DATASIZE;
-int g_read_ahead_sectors = LC_FETCH_READ_AHEAD_MAX_SECTORS;
-int g_fetcher_count = 0;
+UNLD_VAR (int g_pre_alloc_varchar_size = DFLT_PRE_ALLOC_VARCHAR_SIZE);
+UNLD_VAR (int g_request_pages = DFLT_REQ_DATASIZE);
+UNLD_VAR (int g_read_ahead_sectors = LC_FETCH_READ_AHEAD_MAX_SECTORS);
+UNLD_VAR (int g_fetcher_count = 0);
 
-int page_size = 4096;
-int cached_pages = 100;
-int64_t est_size = 0;
-char *hash_filename = NULL;
-int debug_flag = 0;
-bool verbose_flag = false;
-bool latest_image_flag = false;
-bool include_references = false;
+UNLD_VAR (int page_size = 4096);
+UNLD_VAR (int cached_pages = 100);
+UNLD_VAR (int64_t est_size = 0);
+UNLD_VAR (char *hash_filename = NULL);
+UNLD_VAR (int debug_flag = 0);
+UNLD_VAR (bool verbose_flag = false);
+UNLD_VAR (bool latest_image_flag = false);
+UNLD_VAR (bool include_references = false);
 
-bool required_class_only = false;
-bool datafile_per_class = false;
-bool split_schema_files = false;
-bool is_as_dba = false;
-LIST_MOPS *class_table = NULL;
-DB_OBJECT **req_class_table = NULL;
+UNLD_VAR (bool required_class_only = false);
+UNLD_VAR (bool datafile_per_class = false);
+UNLD_VAR (bool split_schema_files = false);
+UNLD_VAR (bool is_as_dba = false);
+UNLD_VAR (LIST_MOPS * class_table = NULL);
+UNLD_VAR (DB_OBJECT ** req_class_table = NULL);
 
-char *output_prefix = NULL;
-bool ignore_err_flag = false;
+UNLD_VAR (char *output_prefix = NULL);
+UNLD_VAR (bool ignore_err_flag = false);
 
-int g_data_format = (int) OBJECT_FORMAT_TEXT;	/* 0: plain text, 1: pure binary, 2: compressed */
+UNLD_VAR (int g_data_format = (int) OBJECT_FORMAT_TEXT);	/* 0: plain text, 1: pure binary, 2: compressed */
+#if defined (SERVER_MODE)
+UNLD_RUN_TLS unld_main_vars *unld_Main = NULL;
+#endif
 
 /*
  * unload_usage() - print an usage of the unload-utility
@@ -102,6 +139,15 @@ unload_usage (const char *argv0)
  *    argc(in): number of command line arguments
  *    argv(in): array containing command line arguments
  */
+static int unloaddb_extract (extract_context & unload_context, const char *exec_name, char *user, bool do_schema,
+			     bool do_objects, EMIT_STORAGE_ORDER order, int thread_count, int sampling_records,
+			     bool enhanced_estimates, int data_format, bool * gave_up);
+#if defined (SA_MODE)
+static int unloaddb_thin (const char *exec_name, const char *user, const char *password, int flags,
+			  int sampling_records, int data_format, int thread_count);
+#endif
+
+#if !defined (SERVER_MODE)
 int
 unloaddb (UTIL_FUNCTION_ARG * arg)
 {
@@ -112,7 +158,7 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
   int status = 1;
   int i;
   char *user, *password;
-  int au_save;
+  bool gave_up = false;
   EMIT_STORAGE_ORDER order;
   extract_context unload_context;
 
@@ -266,6 +312,32 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
   snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", database_name, exec_name);
   er_init (er_msg_file, ER_NEVER_EXIT);
 
+#if defined (SA_MODE)
+  if (arg->thin)
+    {
+      /* not standalone: the server unloads, unloaddb_server_request () */
+      static char input_path[PATH_MAX], output_path[PATH_MAX], hash_path[PATH_MAX];
+
+      /* the server, another process, opens the files by these paths */
+      input_filename = (char *) csql_wire_tool_path (input_filename, input_path);
+      output_dirname = csql_wire_tool_path (output_dirname, output_path);
+      hash_filename = (char *) csql_wire_tool_path (hash_filename, hash_path);
+      int flags = (include_references ? UNLD_REQ_INCLUDE_REFERENCE : 0)
+	| (required_class_only ? UNLD_REQ_INPUT_CLASS_ONLY : 0) | (datafile_per_class ? UNLD_REQ_DATAFILE_PER_CLASS : 0)
+	| (do_schema ? UNLD_REQ_SCHEMA_ONLY : 0) | (do_objects ? UNLD_REQ_DATA_ONLY : 0)
+	| (latest_image_flag ? UNLD_REQ_LATEST_IMAGE : 0) | (verbose_flag ? UNLD_REQ_VERBOSE : 0)
+	| (order == FOLLOW_STORAGE_ORDER ? UNLD_REQ_KEEP_STORAGE_ORDER : 0)
+	| (split_schema_files ? UNLD_REQ_SPLIT_SCHEMA_FILES : 0) | (is_as_dba ? UNLD_REQ_AS_DBA : 0)
+	| (enhanced_estimates ? UNLD_REQ_ENHANCED_ESTIMATES : 0)
+	| (input_filename != NULL ? UNLD_REQ_HAS_INPUT_FILE : 0)
+	| (output_dirname != NULL ? UNLD_REQ_HAS_OUTPUT_PATH : 0)
+	| (hash_filename != NULL ? UNLD_REQ_HAS_HASH_FILE : 0);
+
+      status = unloaddb_thin (exec_name, user, password, flags, sampling_records, data_format, thread_count);
+      goto end;
+    }
+#endif
+
   /*
    * Open db
    */
@@ -300,6 +372,57 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
       goto end;
     }
 
+  status = unloaddb_extract (unload_context, exec_name, user, do_schema, do_objects, order, thread_count,
+			     sampling_records, enhanced_estimates, data_format, &gave_up);
+  if (gave_up)
+    {
+      goto end;
+    }
+
+  /*
+   * Shutdown db
+   */
+  error = db_shutdown ();
+  if (error != NO_ERROR)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", exec_name, db_error_string (3));
+      status = error;
+    }
+
+end:
+  if (class_table)
+    {
+      locator_free_list_mops (class_table);
+    }
+  if (req_class_table)
+    {
+      free_and_init (req_class_table);
+    }
+
+  unload_context.clear_schema_workspace ();
+
+  return status;
+}
+#endif /* !SERVER_MODE */
+
+/*
+ * unloaddb_extract - unload the schema and the objects of the database the caller is connected to
+ *    return: the utility's exit status
+ *    gave_up(out): the unload ended before its end
+ *
+ * In the server this runs for a thin command tool: the files are the tool's.
+ */
+static int
+unloaddb_extract (extract_context & unload_context, const char *exec_name, char *user, bool do_schema,
+		  bool do_objects, EMIT_STORAGE_ORDER order, int thread_count, int sampling_records,
+		  bool enhanced_estimates, int data_format, bool * gave_up)
+{
+  int status = 0;
+  int au_save;
+  int i;
+
+  *gave_up = false;
+
   ignore_err_flag = prm_get_bool_value (PRM_ID_UNLOADDB_IGNORE_ERROR);
 
   if (!status)
@@ -308,30 +431,30 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
     }
 
   class_table = locator_get_all_mops (sm_Root_class_mop, DB_FETCH_READ, NULL);
-  if (input_filename)
+  if (UNLD_G (input_filename))
     {
       /* It may not be needed */
       if (locator_decache_all_lock_instances (sm_Root_class_mop) != NO_ERROR)
 	{
 	  util_log_write_errstr ("%s\n", db_error_string (3));
-	  status = 1;
-	  goto end;
+	  *gave_up = true;
+	  return 1;
 	}
     }
 
   if (class_table == NULL)
     {
       util_log_write_errstr ("%s\n", db_error_string (3));
-      status = 1;
-      goto end;
+      *gave_up = true;
+      return 1;
     }
 
-  req_class_table = (DB_OBJECT **) malloc (DB_SIZEOF (void *) * class_table->num);
+  req_class_table = (DB_OBJECT **) malloc (DB_SIZEOF (void *) *class_table->num);
   if (req_class_table == NULL)
     {
       util_log_write_errid (MSGCAT_UTIL_GENERIC_NO_MEM);
-      status = 1;
-      goto end;
+      *gave_up = true;
+      return 1;
     }
 
   for (i = 0; i < class_table->num; ++i)
@@ -339,14 +462,14 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
       req_class_table[i] = NULL;
     }
 
-  if (get_requested_classes (input_filename, req_class_table) != 0)
+  if (get_requested_classes (UNLD_G (input_filename), req_class_table) != 0)
     {
       util_log_write_errstr ("%s\n", db_error_string (3));
-      status = 1;
-      goto end;
+      *gave_up = true;
+      return 1;
     }
 
-  if (input_filename)
+  if (UNLD_G (input_filename))
     {
       int error;
 
@@ -369,7 +492,8 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
 
       if (status != 0)
 	{
-	  goto end;
+	  *gave_up = true;
+	  return status;
 	}
     }
 
@@ -380,7 +504,8 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
       if (unload_context.is_dba_group_member == false)
 	{
 	  fprintf (stderr, "\n--%s is an option available only when the user is a DBA Group.\n", UNLOAD_AS_DBA_L);
-	  goto end;
+	  *gave_up = true;
+	  return status;
 	}
     }
   else
@@ -393,18 +518,20 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
       char indexes_output_filename[PATH_MAX * 2] = { '\0' };
       char trigger_output_filename[PATH_MAX * 2] = { '\0' };
 
-      if (create_filename_trigger (output_dirname, output_prefix, trigger_output_filename,
+      if (create_filename_trigger (UNLD_G (output_dirname), UNLD_G (output_prefix), trigger_output_filename,
 				   sizeof (trigger_output_filename)) != 0)
 	{
 	  util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
-	  goto end;
+	  *gave_up = true;
+	  return status;
 	}
 
-      if (create_filename_indexes (output_dirname, output_prefix, indexes_output_filename,
+      if (create_filename_indexes (UNLD_G (output_dirname), UNLD_G (output_prefix), indexes_output_filename,
 				   sizeof (indexes_output_filename)) != 0)
 	{
 	  util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
-	  goto end;
+	  *gave_up = true;
+	  return status;
 	}
 
       /* do authorization as well in extractschema () */
@@ -412,7 +539,7 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
       unload_context.storage_order = order;
       unload_context.exec_name = exec_name;
       unload_context.login_user = user;
-      unload_context.output_prefix = output_prefix;
+      unload_context.output_prefix = UNLD_G (output_prefix);
 
       if (extract_classes_to_file (unload_context) != 0)
 	{
@@ -437,7 +564,7 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
     {
       unload_context.exec_name = exec_name;
       unload_context.login_user = user;
-      unload_context.output_prefix = output_prefix;
+      unload_context.output_prefix = UNLD_G (output_prefix);
 
       struct timeval startTime, endTime;
       double diffTime;
@@ -447,7 +574,7 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
 	}
 
       if (extract_objects
-	  (unload_context, output_dirname, thread_count, sampling_records, enhanced_estimates, data_format))
+	  (unload_context, UNLD_G (output_dirname), thread_count, sampling_records, enhanced_estimates, data_format))
 	{
 	  status = 1;
 	}
@@ -479,27 +606,240 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
 	}
     }
 
-  /*
-   * Shutdown db
-   */
-  error = db_shutdown ();
+  return status;
+}
+
+
+
+#if defined (SA_MODE)
+#if defined(WINDOWS)
+static BOOL WINAPI
+#else
+static void
+#endif
+unloaddb_thin_term_handler (int sig_no)
+{
+  /* the client ended at once, with this status; the server's unload ends when the tool is gone */
+  _exit (1);
+}
+
+/*
+ * unloaddb_thin_file - what a path the server of another host names is to this command line: the tool reads the
+ *                      list of classes, writes the names that begin with the output prefix in the output
+ *                      directory, and creates the name of the hash file
+ */
+static CSQL_WIRE_FILE_CLASS
+unloaddb_thin_file (const char *path)
+{
+  std::string outputs = std::string (output_dirname != NULL ? output_dirname : ".") + "/" + output_prefix;
+
+  if (input_filename != NULL && strcmp (path, input_filename) == 0)
+    {
+      return CSQL_WIRE_FILE_INPUT;
+    }
+  if (hash_filename != NULL && strcmp (path, hash_filename) == 0)
+    {
+      return CSQL_WIRE_FILE_WORK;
+    }
+  if (strncmp (path, outputs.c_str (), outputs.size ()) == 0 && strchr (path + outputs.size (), '/') == NULL)
+    {
+      return CSQL_WIRE_FILE_OUTPUT;
+    }
+  return CSQL_WIRE_FILE_OTHER;
+}
+
+/*
+ * unloaddb_thin - unloaddb as a thin command tool: the server unloads (unloaddb_server_request ())
+ *    return: the utility's exit status
+ *    flags(in): UNLD_REQ_* of the arguments, which are checked
+ */
+static int
+unloaddb_thin (const char *exec_name, const char *user, const char *password, int flags, int sampling_records,
+	       int data_format, int thread_count)
+{
+  const int int_args[CAS_CSQL_UTILITY_INT_ARGS] = {
+    flags, (int) est_size, cached_pages, g_pre_alloc_varchar_size, g_request_pages, sampling_records,
+    data_format | (thread_count << 8), g_read_ahead_sectors | (g_fetcher_count << 16)
+  };
+  const char *names[UNLD_REQ_NAMES] = {
+    input_filename, output_dirname, output_prefix, user, exec_name, hash_filename
+  };
+  const char *str_args[CAS_CSQL_UTILITY_STR_ARGS];
+  std::string all_names, tool;
+  char cwd[PATH_MAX];
+  mode_t mask;
+  char *msg = NULL;
+  int error, status, i;
+
+  if (user == NULL || user[0] == '\0')
+    {
+      user = names[3] = "DBA";
+    }
+
+  csql_wire_set_utility (exec_name, false);
+  csql_wire_set_file_checker (unloaddb_thin_file);
+  csql_Output_fp = stdout;
+  csql_Error_fp = stderr;
+  csql_Pager_cmd[0] = '\0';
+  error = csql_wire_connect (database_name, user, password, DB_CLIENT_TYPE_ADMIN_UTILITY);
+  if (error != NO_ERROR && password == NULL && csql_wire_prompt_password ())
+    {
+      /* console input a password */
+      password =
+	getpass (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_PASSWORD_PROMPT));
+      error = csql_wire_connect (database_name, user, password, DB_CLIENT_TYPE_ADMIN_UTILITY);
+    }
   if (error != NO_ERROR)
     {
-      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", exec_name, db_error_string (3));
-      status = error;
+      (void) csql_wire_last_error (&msg);
+      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", exec_name, msg != NULL ? msg : "");
+      return error;
     }
 
-end:
-  if (class_table)
+  for (i = 0; i < UNLD_REQ_NAMES; i++)
     {
-      locator_free_list_mops (class_table);
+      all_names.append (names[i] != NULL ? names[i] : "").push_back ('\n');
     }
-  if (req_class_table)
-    {
-      free_and_init (req_class_table);
-    }
+  str_args[0] = database_name;
+  str_args[1] = all_names.c_str ();
+  /* a server of this host opens the files: a relative path is this directory's, a new file takes this process's
+   * umask */
+  mask = umask (0);
+  (void) umask (mask);
+  tool = std::to_string ((int) mask) + "\n" + (getcwd (cwd, sizeof (cwd)) != NULL ? cwd : "");
+  str_args[2] = tool.c_str ();
 
-  unload_context.clear_schema_workspace ();
+  (void) os_set_signal_handler (SIGINT, unloaddb_thin_term_handler);
+  (void) os_set_signal_handler (SIGTERM, unloaddb_thin_term_handler);
+#if !defined(WINDOWS)
+  (void) os_set_signal_handler (SIGQUIT, unloaddb_thin_term_handler);
+#endif
+  status = csql_wire_utility (int_args, str_args);
+  error = csql_wire_last_error (&msg);
+  if (error == ER_NET_SERVER_CRASHED)
+    {
+      /* the unload's next request found the server gone */
+      msg = (char *) msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED);
+    }
+  if (error != NO_ERROR)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", exec_name, msg != NULL ? msg : "");
+      status = 1;
+    }
+  csql_wire_disconnect ();
 
   return status;
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* the path check of a thin unloaddb with these file names of its command line */
+CSQL_WIRE_FILE_CHECKER
+bridge_unloaddb_thin_file_checker (char *input, const char *dirname, char *prefix, char *hash)
+{
+  input_filename = input;
+  output_dirname = dirname;
+  output_prefix = prefix;
+  hash_filename = hash;
+  return unloaddb_thin_file;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+#endif /* SA_MODE */
+
+#if defined (SERVER_MODE)
+/*
+ * unloaddb_server_request () - unload for a thin command tool, on its session's thread
+ *   return: the utility's exit status
+ *   iv(in): UNLD_REQ_* flags, the estimated size, the cached pages, the string buffer size, the request pages, the
+ *           sampling records, the data format (8 bits) under the thread count, the process's index and count (16
+ *           bits each)
+ *   sv(in): the database's name; the input class file, the output path, the output prefix, the user, the utility's
+ *           name and the hash file, a line each; the tool's umask and, on the next line, its directory
+ */
+int
+unloaddb_server_request (const int *iv, const char *const *sv)
+{
+  extract_context unload_context;
+  std::string names[UNLD_REQ_NAMES];
+  std::string db_name (sv[0]);
+  const char *name = sv[1], *end;
+  bool gave_up = false;
+  int status = 1, i;
+  int data_format = iv[6] & 0xff, thread_count = iv[6] >> 8;
+  unld_main_vars run_vars;
+
+  for (i = 0; i < UNLD_REQ_NAMES && (end = strchr (name, '\n')) != NULL; i++, name = end + 1)
+    {
+      names[i].assign (name, end - name);
+    }
+  /* the tool's own checks, for a request that did not come from it */
+  if (i < UNLD_REQ_NAMES || db_name.empty () || names[2].empty () || names[3].empty ()
+      || iv[3] < 0 || iv[3] > MAX_PRE_ALLOC_VARCHAR_SIZE || iv[4] < 0 || iv[4] > MAX_REQ_DATA_PAGES || iv[5] < -1
+      || data_format >= OBJECT_FORMAT_LAST || thread_count < 0 || thread_count > MAX_THREAD_COUNT
+      || (iv[7] & 0xffff) > LC_FETCH_READ_AHEAD_MAX_SECTORS || ((unsigned int) iv[7] >> 16) > UNLOAD_MAX_FETCHERS)
+    {
+      return 1;
+    }
+
+  /* what the client process had from its start and its arguments: this run's, and its threads' */
+  unld_Main = &run_vars;
+  unload_object_file_run_vars (true);
+  extract_objects_run_vars (true);
+  database_name = (char *) db_name.c_str ();
+  UNLD_G (input_filename) = (iv[0] & UNLD_REQ_HAS_INPUT_FILE) != 0 ? (char *) names[0].c_str () : NULL;
+  UNLD_G (output_dirname) = (iv[0] & UNLD_REQ_HAS_OUTPUT_PATH) != 0 ? names[1].c_str () : NULL;
+  UNLD_G (output_prefix) = (char *) names[2].c_str ();
+  hash_filename = (iv[0] & UNLD_REQ_HAS_HASH_FILE) != 0 ? (char *) names[5].c_str () : NULL;
+  util_server_set_tool (atoi (sv[2]), strchr (sv[2], '\n') != NULL ? strchr (sv[2], '\n') + 1 : "");
+  include_references = (iv[0] & UNLD_REQ_INCLUDE_REFERENCE) != 0;
+  required_class_only = (iv[0] & UNLD_REQ_INPUT_CLASS_ONLY) != 0;
+  datafile_per_class = (iv[0] & UNLD_REQ_DATAFILE_PER_CLASS) != 0;
+  latest_image_flag = (iv[0] & UNLD_REQ_LATEST_IMAGE) != 0;
+  verbose_flag = (iv[0] & UNLD_REQ_VERBOSE) != 0;
+  split_schema_files = (iv[0] & UNLD_REQ_SPLIT_SCHEMA_FILES) != 0;
+  is_as_dba = (iv[0] & UNLD_REQ_AS_DBA) != 0;
+  est_size = iv[1];
+  cached_pages = iv[2];
+  g_pre_alloc_varchar_size = iv[3];
+  g_request_pages = iv[4];
+  g_read_ahead_sectors = iv[7] & 0xffff;
+  g_fetcher_count = (unsigned int) iv[7] >> 16;
+  if (UNLD_G (output_dirname) != NULL)
+    {
+      unload_context.output_dirname = UNLD_G (output_dirname);
+    }
+
+  try
+  {
+    status = unloaddb_extract (unload_context, names[4].c_str (), (char *) names[3].c_str (),
+			       (iv[0] & UNLD_REQ_SCHEMA_ONLY) != 0, (iv[0] & UNLD_REQ_DATA_ONLY) != 0,
+			       (iv[0] & UNLD_REQ_KEEP_STORAGE_ORDER) !=
+			       0 ? FOLLOW_STORAGE_ORDER : FOLLOW_ATTRIBUTE_ORDER, thread_count, iv[5],
+			       (iv[0] & UNLD_REQ_ENHANCED_ESTIMATES) != 0, data_format, &gave_up);
+  }
+  catch (const unload_fatal &)
+  {
+    extract_objects_give_up ();
+    status = 1;
+  }
+  catch (const std::bad_alloc &)
+  {
+    extract_objects_give_up ();
+    status = 1;
+  }
+
+  if (class_table != NULL)
+    {
+      locator_free_list_mops (class_table);
+    }
+  if (req_class_table != NULL)
+    {
+      free_and_init (req_class_table);
+    }
+  unload_context.clear_schema_workspace ();
+  extract_objects_run_vars (false);
+  unload_object_file_run_vars (false);
+  unld_Main = NULL;
+
+  return status;
+}
+#endif /* SERVER_MODE */

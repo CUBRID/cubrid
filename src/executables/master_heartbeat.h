@@ -414,6 +414,7 @@ extern bool hb_is_registered_process (CSS_CONN_ENTRY * conn, char *args);
 extern void hb_register_new_process (CSS_CONN_ENTRY * conn);
 extern void hb_resource_receive_changemode (CSS_CONN_ENTRY * conn);
 extern void hb_resource_receive_get_eof (CSS_CONN_ENTRY * conn);
+extern void hb_resource_receive_group_notice (CSS_CONN_ENTRY * conn);
 
 extern int hb_check_request_eligibility (SOCKET sd);
 extern void hb_start_deactivate_server_info (void);

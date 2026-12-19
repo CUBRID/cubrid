@@ -1,0 +1,76 @@
+# the detail of each kind of class: defaults of every type, inheritance, methods, views, system classes, constraints; one that is not there; one read by its owner that is not DBA (test_fold_cmdep.cpp)
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tdef
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tdef2
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tpk
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tfk
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tmc
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tall
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.p1
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.c3
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.sh
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.meth
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.v1
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	db_root
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	_db_class
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.nosuch
+@cm_ts_class
+_DBNAME	@DB@
+_DBID	u1
+_DBPASSWD	p1
+classname	u1.tu1

@@ -1,0 +1,16 @@
+diff --git a/src/object/client_session_context.cpp b/src/object/client_session_context.cpp
+index 8774393bdf..9c7fe0fa2e 100644
+--- a/src/object/client_session_context.cpp
++++ b/src/object/client_session_context.cpp
+@@ -173,8 +173,10 @@ csc_deactivate (void)
+   tl_Csc_active = NULL;
+   UNIT_TEST_STEP ("csc.deact");
+   ctx->bracket_mutex.unlock ();
++  UNIT_TEST_STEP ("csc.reread");
++  const bool again = ctx->orphaned;	/* mutant reread: the orphan mark is read after the unlock */
+   UNIT_TEST_STEP ("csc.unlocked");
+-  if (orphaned)
++  if (again)
+     {
+       /* the session is gone, so no other thread can reach this context */
+       delete ctx;

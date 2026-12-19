@@ -1,0 +1,1986 @@
+ TIMESTAMP
+ *** SERVER EXECUTION STATISTICS ***
+Num_file_creates = N
+Num_file_removes = N
+Num_file_ioreads = N
+Num_file_iowrites = N
+Num_file_iosynches = N
+The timer values for file_iosync_all are:
+Num_file_iosync_all = N
+Total_time_file_iosync_all = N
+Max_time_file_iosync_all = N
+Avg_time_file_iosync_all = N
+Num_file_page_allocs = N
+Num_file_page_deallocs = N
+Num_data_page_fetches = N
+Num_data_page_dirties = N
+Num_data_page_ioreads = N
+Num_data_page_iowrites = N
+Num_data_page_flushed = N
+Num_data_page_read_ahead = N
+Num_data_page_private_quota = N
+Num_data_page_private_count = N
+Num_data_page_fixed = N
+Num_data_page_dirty = N
+Num_data_page_lruN = N
+Num_data_page_lruN = N
+Num_data_page_lruN = N
+Num_data_page_victim_candidate = N
+Num_log_page_fetches = N
+Num_log_page_ioreads = N
+Num_log_page_iowrites = N
+Num_log_append_records = N
+Num_log_archives = N
+Num_log_start_checkpoints = N
+Num_log_end_checkpoints = N
+Num_log_wals = N
+Num_log_page_iowrites_for_replacement = N
+Num_log_page_replacements = N
+Num_page_locks_acquired = N
+Num_object_locks_acquired = N
+Num_page_locks_converted = N
+Num_object_locks_converted = N
+Num_page_locks_re-requested = N
+Num_object_locks_re-requested = N
+Num_page_locks_waits = N
+Num_object_locks_waits = N
+Num_object_locks_time_waited_usec = N
+Num_tran_commits = N
+Num_tran_rollbacks = N
+Num_tran_savepoints = N
+Num_tran_start_topops = N
+Num_tran_end_topops = N
+Num_tran_interrupts = N
+Num_tran_postpone_cache_hits = N
+Num_tran_postpone_cache_miss = N
+Num_tran_topop_postpone_cache_hits = N
+Num_tran_topop_postpone_cache_miss = N
+Num_btree_inserts = N
+Num_btree_deletes = N
+Num_btree_updates = N
+Num_btree_covered = N
+Num_btree_noncovered = N
+Num_btree_resumes = N
+Num_btree_multirange_optimization = N
+Num_btree_splits = N
+Num_btree_merges = N
+Num_btree_get_stats = N
+The timer values for btree_online_load are:
+Num_btree_online_load = N
+Total_time_btree_online_load = N
+Max_time_btree_online_load = N
+Avg_time_btree_online_load = N
+The timer values for btree_online_insert_task are:
+Num_btree_online_insert_task = N
+Total_time_btree_online_insert_task = N
+Max_time_btree_online_insert_task = N
+Avg_time_btree_online_insert_task = N
+The timer values for btree_online_prepare_task are:
+Num_btree_online_prepare_task = N
+Total_time_btree_online_prepare_task = N
+Max_time_btree_online_prepare_task = N
+Avg_time_btree_online_prepare_task = N
+The timer values for btree_online_insert_leaf are:
+Num_btree_online_insert_leaf = N
+Total_time_btree_online_insert_leaf = N
+Max_time_btree_online_insert_leaf = N
+Avg_time_btree_online_insert_leaf = N
+Num_btree_online_inserts = N
+Num_btree_online_inserts_same_page_hold = N
+Num_btree_online_inserts_retry = N
+Num_btree_online_inserts_retry_nice = N
+Num_query_selects = N
+Num_query_inserts = N
+Num_query_deletes = N
+Num_query_updates = N
+Num_query_sscans = N
+Num_query_iscans = N
+Num_query_lscans = N
+Num_query_setscans = N
+Num_query_methscans = N
+Num_query_nljoins = N
+Num_query_mjoins = N
+Num_query_hashjoins = N
+Num_query_hashjoins_partitioned = N
+Num_query_hashjoins_parallel = N
+Num_query_objfetches = N
+Num_query_holdable_cursors = N
+Num_sort_io_pages = N
+Num_sort_data_pages = N
+Num_network_requests = N
+Num_eager_receive_requests = N
+Num_eager_receive_timeouts = N
+Num_eager_receive_budget_stops = N
+Num_adaptive_flush_pages = N
+Num_adaptive_flush_log_pages = N
+Num_adaptive_flush_max_pages = N
+Num_prior_lsa_list_size = N
+Num_prior_lsa_list_maxed = N
+Num_prior_lsa_list_removed = N
+The timer values for prior_drain_flush are:
+Num_prior_drain_flush = N
+Total_time_prior_drain_flush = N
+Max_time_prior_drain_flush = N
+Avg_time_prior_drain_flush = N
+The timer values for prior_drain_reader_guard are:
+Num_prior_drain_reader_guard = N
+Total_time_prior_drain_reader_guard = N
+Max_time_prior_drain_reader_guard = N
+Avg_time_prior_drain_reader_guard = N
+Num_prior_inflight_window_hit = N
+Num_prior_inflight_window_miss = N
+Num_log_page_fetches_skipped = N
+The timer values for log_commit_batch_wait are:
+Num_log_commit_batch_wait = N
+Total_time_log_commit_batch_wait = N
+Max_time_log_commit_batch_wait = N
+Avg_time_log_commit_batch_wait = N
+Num_log_commit_batch_close_returned = N
+Num_log_commit_batch_close_gap = N
+Num_log_commit_batch_close_cap = N
+Num_log_commit_batch_close_flushed = N
+Num_log_commit_batch_close_urgent = N
+Num_log_commit_batch_skip_urgent = N
+Num_log_commit_batch_skip_small = N
+Num_log_commit_batch_skip_ready = N
+Num_log_commit_batch_skip_slow_return = N
+Num_log_commit_batch_skip_queued = N
+Num_log_commit_batch_skip_low_return = N
+Num_log_commit_batch_skip_capped = N
+Num_log_commit_batch_skip_late = N
+Num_log_commit_batch_urgent_prior_list = N
+Num_log_commit_batch_urgent_pages_fixed = N
+Num_log_commit_batch_urgent_Npc = N
+Num_log_commit_batch_urgent_ha_server_state = N
+Num_log_commit_batch_urgent_retained_locks = N
+Num_log_commit_batch_cycles = N
+Num_log_commit_batch_released = N
+Num_log_commit_batch_return_pct = N
+Num_log_commit_batch_capped_pct = N
+Time_log_commit_batch_return_tN_usec = N
+Time_log_commit_batch_flush_usec = N
+Time_ha_replication_delay = N
+Num_plan_cache_add = N
+Num_plan_cache_lookup = N
+Num_plan_cache_hit = N
+Num_plan_cache_miss = N
+Num_plan_cache_full = N
+Num_plan_cache_delete = N
+Num_plan_cache_invalid_xasl_id = N
+Num_plan_cache_entries = N
+Num_vacuum_log_pages_vacuumed = N
+Num_vacuum_log_pages_to_vacuum = N
+Num_vacuum_prefetch_requests_log_pages = N
+Num_vacuum_prefetch_hits_log_pages = N
+Num_heap_home_inserts = N
+Num_heap_big_inserts = N
+Num_heap_assign_inserts = N
+Num_heap_home_deletes = N
+Num_heap_home_mvcc_deletes = N
+Num_heap_home_to_rel_deletes = N
+Num_heap_home_to_big_deletes = N
+Num_heap_rel_deletes = N
+Num_heap_rel_mvcc_deletes = N
+Num_heap_rel_to_home_deletes = N
+Num_heap_rel_to_big_deletes = N
+Num_heap_rel_to_rel_deletes = N
+Num_heap_big_deletes = N
+Num_heap_big_mvcc_deletes = N
+Num_heap_home_updates = N
+Num_heap_home_to_rel_updates = N
+Num_heap_home_to_big_updates = N
+Num_heap_rel_updates = N
+Num_heap_rel_to_home_updates = N
+Num_heap_rel_to_rel_updates = N
+Num_heap_rel_to_big_updates = N
+Num_heap_big_updates = N
+Num_heap_home_vacuums = N
+Num_heap_big_vacuums = N
+Num_heap_rel_vacuums = N
+Num_heap_insid_vacuums = N
+Num_heap_remove_vacuums = N
+The timer values for heap_insert_prepare are:
+Num_heap_insert_prepare = N
+Total_time_heap_insert_prepare = N
+Max_time_heap_insert_prepare = N
+Avg_time_heap_insert_prepare = N
+The timer values for heap_insert_execute are:
+Num_heap_insert_execute = N
+Total_time_heap_insert_execute = N
+Max_time_heap_insert_execute = N
+Avg_time_heap_insert_execute = N
+The timer values for heap_insert_log are:
+Num_heap_insert_log = N
+Total_time_heap_insert_log = N
+Max_time_heap_insert_log = N
+Avg_time_heap_insert_log = N
+The timer values for heap_delete_prepare are:
+Num_heap_delete_prepare = N
+Total_time_heap_delete_prepare = N
+Max_time_heap_delete_prepare = N
+Avg_time_heap_delete_prepare = N
+The timer values for heap_delete_execute are:
+Num_heap_delete_execute = N
+Total_time_heap_delete_execute = N
+Max_time_heap_delete_execute = N
+Avg_time_heap_delete_execute = N
+The timer values for heap_delete_log are:
+Num_heap_delete_log = N
+Total_time_heap_delete_log = N
+Max_time_heap_delete_log = N
+Avg_time_heap_delete_log = N
+The timer values for heap_update_prepare are:
+Num_heap_update_prepare = N
+Total_time_heap_update_prepare = N
+Max_time_heap_update_prepare = N
+Avg_time_heap_update_prepare = N
+The timer values for heap_update_execute are:
+Num_heap_update_execute = N
+Total_time_heap_update_execute = N
+Max_time_heap_update_execute = N
+Avg_time_heap_update_execute = N
+The timer values for heap_update_log are:
+Num_heap_update_log = N
+Total_time_heap_update_log = N
+Max_time_heap_update_log = N
+Avg_time_heap_update_log = N
+The timer values for heap_vacuum_prepare are:
+Num_heap_vacuum_prepare = N
+Total_time_heap_vacuum_prepare = N
+Max_time_heap_vacuum_prepare = N
+Avg_time_heap_vacuum_prepare = N
+The timer values for heap_vacuum_execute are:
+Num_heap_vacuum_execute = N
+Total_time_heap_vacuum_execute = N
+Max_time_heap_vacuum_execute = N
+Avg_time_heap_vacuum_execute = N
+The timer values for heap_vacuum_log are:
+Num_heap_vacuum_log = N
+Total_time_heap_vacuum_log = N
+Max_time_heap_vacuum_log = N
+Avg_time_heap_vacuum_log = N
+The timer values for bt_fix_ovf_oids are:
+Num_bt_fix_ovf_oids = N
+Total_time_bt_fix_ovf_oids = N
+Max_time_bt_fix_ovf_oids = N
+Avg_time_bt_fix_ovf_oids = N
+The timer values for bt_unique_rlocks are:
+Num_bt_unique_rlocks = N
+Total_time_bt_unique_rlocks = N
+Max_time_bt_unique_rlocks = N
+Avg_time_bt_unique_rlocks = N
+The timer values for bt_unique_wlocks are:
+Num_bt_unique_wlocks = N
+Total_time_bt_unique_wlocks = N
+Max_time_bt_unique_wlocks = N
+Avg_time_bt_unique_wlocks = N
+The timer values for bt_leaf are:
+Num_bt_leaf = N
+Total_time_bt_leaf = N
+Max_time_bt_leaf = N
+Avg_time_bt_leaf = N
+The timer values for bt_traverse are:
+Num_bt_traverse = N
+Total_time_bt_traverse = N
+Max_time_bt_traverse = N
+Avg_time_bt_traverse = N
+The timer values for bt_find_unique are:
+Num_bt_find_unique = N
+Total_time_bt_find_unique = N
+Max_time_bt_find_unique = N
+Avg_time_bt_find_unique = N
+The timer values for bt_find_unique_traverse are:
+Num_bt_find_unique_traverse = N
+Total_time_bt_find_unique_traverse = N
+Max_time_bt_find_unique_traverse = N
+Avg_time_bt_find_unique_traverse = N
+The timer values for bt_range_search are:
+Num_bt_range_search = N
+Total_time_bt_range_search = N
+Max_time_bt_range_search = N
+Avg_time_bt_range_search = N
+The timer values for bt_range_search_traverse are:
+Num_bt_range_search_traverse = N
+Total_time_bt_range_search_traverse = N
+Max_time_bt_range_search_traverse = N
+Avg_time_bt_range_search_traverse = N
+The timer values for bt_insert are:
+Num_bt_insert = N
+Total_time_bt_insert = N
+Max_time_bt_insert = N
+Avg_time_bt_insert = N
+The timer values for bt_insert_traverse are:
+Num_bt_insert_traverse = N
+Total_time_bt_insert_traverse = N
+Max_time_bt_insert_traverse = N
+Avg_time_bt_insert_traverse = N
+The timer values for bt_delete_obj are:
+Num_bt_delete_obj = N
+Total_time_bt_delete_obj = N
+Max_time_bt_delete_obj = N
+Avg_time_bt_delete_obj = N
+The timer values for bt_delete_obj_traverse are:
+Num_bt_delete_obj_traverse = N
+Total_time_bt_delete_obj_traverse = N
+Max_time_bt_delete_obj_traverse = N
+Avg_time_bt_delete_obj_traverse = N
+The timer values for bt_mvcc_delete are:
+Num_bt_mvcc_delete = N
+Total_time_bt_mvcc_delete = N
+Max_time_bt_mvcc_delete = N
+Avg_time_bt_mvcc_delete = N
+The timer values for bt_mvcc_delete_traverse are:
+Num_bt_mvcc_delete_traverse = N
+Total_time_bt_mvcc_delete_traverse = N
+Max_time_bt_mvcc_delete_traverse = N
+Avg_time_bt_mvcc_delete_traverse = N
+The timer values for bt_mark_delete are:
+Num_bt_mark_delete = N
+Total_time_bt_mark_delete = N
+Max_time_bt_mark_delete = N
+Avg_time_bt_mark_delete = N
+The timer values for bt_mark_delete_traverse are:
+Num_bt_mark_delete_traverse = N
+Total_time_bt_mark_delete_traverse = N
+Max_time_bt_mark_delete_traverse = N
+Avg_time_bt_mark_delete_traverse = N
+The timer values for bt_undo_insert are:
+Num_bt_undo_insert = N
+Total_time_bt_undo_insert = N
+Max_time_bt_undo_insert = N
+Avg_time_bt_undo_insert = N
+The timer values for bt_undo_insert_traverse are:
+Num_bt_undo_insert_traverse = N
+Total_time_bt_undo_insert_traverse = N
+Max_time_bt_undo_insert_traverse = N
+Avg_time_bt_undo_insert_traverse = N
+The timer values for bt_undo_delete are:
+Num_bt_undo_delete = N
+Total_time_bt_undo_delete = N
+Max_time_bt_undo_delete = N
+Avg_time_bt_undo_delete = N
+The timer values for bt_undo_delete_traverse are:
+Num_bt_undo_delete_traverse = N
+Total_time_bt_undo_delete_traverse = N
+Max_time_bt_undo_delete_traverse = N
+Avg_time_bt_undo_delete_traverse = N
+The timer values for bt_undo_mvcc_delete are:
+Num_bt_undo_mvcc_delete = N
+Total_time_bt_undo_mvcc_delete = N
+Max_time_bt_undo_mvcc_delete = N
+Avg_time_bt_undo_mvcc_delete = N
+The timer values for bt_undo_mvcc_delete_traverse are:
+Num_bt_undo_mvcc_delete_traverse = N
+Total_time_bt_undo_mvcc_delete_traverse = N
+Max_time_bt_undo_mvcc_delete_traverse = N
+Avg_time_bt_undo_mvcc_delete_traverse = N
+The timer values for bt_vacuum are:
+Num_bt_vacuum = N
+Total_time_bt_vacuum = N
+Max_time_bt_vacuum = N
+Avg_time_bt_vacuum = N
+The timer values for bt_vacuum_traverse are:
+Num_bt_vacuum_traverse = N
+Total_time_bt_vacuum_traverse = N
+Max_time_bt_vacuum_traverse = N
+Avg_time_bt_vacuum_traverse = N
+The timer values for bt_vacuum_insid are:
+Num_bt_vacuum_insid = N
+Total_time_bt_vacuum_insid = N
+Max_time_bt_vacuum_insid = N
+Avg_time_bt_vacuum_insid = N
+The timer values for bt_vacuum_insid_traverse are:
+Num_bt_vacuum_insid_traverse = N
+Total_time_bt_vacuum_insid_traverse = N
+Max_time_bt_vacuum_insid_traverse = N
+Avg_time_bt_vacuum_insid_traverse = N
+The timer values for vacuum_master are:
+Num_vacuum_master = N
+Total_time_vacuum_master = N
+Max_time_vacuum_master = N
+Avg_time_vacuum_master = N
+The timer values for vacuum_job are:
+Num_vacuum_job = N
+Total_time_vacuum_job = N
+Max_time_vacuum_job = N
+Avg_time_vacuum_job = N
+The timer values for vacuum_worker_process_log are:
+Num_vacuum_worker_process_log = N
+Total_time_vacuum_worker_process_log = N
+Max_time_vacuum_worker_process_log = N
+Avg_time_vacuum_worker_process_log = N
+The timer values for vacuum_worker_execute are:
+Num_vacuum_worker_execute = N
+Total_time_vacuum_worker_execute = N
+Max_time_vacuum_worker_execute = N
+Avg_time_vacuum_worker_execute = N
+Time_get_snapshot_acquire_time = N
+Count_get_snapshot_retry = N
+Time_tran_complete_time = N
+The timer values for compute_oldest_visible are:
+Num_compute_oldest_visible = N
+Total_time_compute_oldest_visible = N
+Max_time_compute_oldest_visible = N
+Avg_time_compute_oldest_visible = N
+Count_get_oldest_mvcc_retry = N
+Data_page_buffer_hit_ratio = N
+Log_page_buffer_hit_ratio = N
+Vacuum_data_page_buffer_hit_ratio = N
+Vacuum_page_efficiency_ratio = N
+Vacuum_page_fetch_ratio = N
+Data_page_fix_lock_acquire_time_msec = N
+Data_page_fix_hold_acquire_time_msec = N
+Data_page_fix_acquire_time_msec = N
+Data_page_allocate_time_ratio = N
+Data_page_total_promote_success = N
+Data_page_total_promote_fail = N
+Data_page_total_promote_time_msec = N
+Num_unfix_void_to_private_top = N
+Num_unfix_void_to_private_mid = N
+Num_unfix_void_to_shared_mid = N
+Num_unfix_lruN_private_to_shared_mid = N
+Num_unfix_lruN_private_to_shared_mid = N
+Num_unfix_lruN_private_to_shared_mid = N
+Num_unfix_lruN_private_keep = N
+Num_unfix_lruN_shared_keep = N
+Num_unfix_lruN_private_to_top = N
+Num_unfix_lruN_shared_to_top = N
+Num_unfix_lruN_private_to_top = N
+Num_unfix_lruN_shared_to_top = N
+Num_unfix_lruN_private_keep = N
+Num_unfix_lruN_shared_keep = N
+Num_unfix_void_to_private_mid_vacuum = N
+Num_unfix_lruN_any_keep_vacuum = N
+Num_unfix_lruN_any_keep_vacuum = N
+Num_unfix_lruN_any_keep_vacuum = N
+Num_unfix_void_aout_found = N
+Num_unfix_void_aout_not_found = N
+Num_unfix_void_aout_found_vacuum = N
+Num_unfix_void_aout_not_found_vacuum = N
+Num_data_page_hash_anchor_waits = N
+Time_data_page_hash_anchor_wait = N
+The timer values for flush_collect are:
+Num_flush_collect = N
+Total_time_flush_collect = N
+Max_time_flush_collect = N
+Avg_time_flush_collect = N
+The timer values for flush_flush are:
+Num_flush_flush = N
+Total_time_flush_flush = N
+Max_time_flush_flush = N
+Avg_time_flush_flush = N
+The timer values for flush_sleep are:
+Num_flush_sleep = N
+Total_time_flush_sleep = N
+Max_time_flush_sleep = N
+Avg_time_flush_sleep = N
+The timer values for flush_collect_per_page are:
+Num_flush_collect_per_page = N
+Total_time_flush_collect_per_page = N
+Max_time_flush_collect_per_page = N
+Avg_time_flush_collect_per_page = N
+The timer values for flush_flush_per_page are:
+Num_flush_flush_per_page = N
+Total_time_flush_flush_per_page = N
+Max_time_flush_flush_per_page = N
+Avg_time_flush_flush_per_page = N
+Num_data_page_writes = N
+Num_data_page_dirty_to_post_flush = N
+Num_data_page_skipped_flush = N
+Num_data_page_skipped_flush_need_wal = N
+Num_data_page_skipped_flush_already_flushed = N
+Num_data_page_skipped_flush_fixed_or_hot = N
+The timer values for compensate_flush are:
+Num_compensate_flush = N
+Total_time_compensate_flush = N
+Max_time_compensate_flush = N
+Avg_time_compensate_flush = N
+The timer values for assign_direct_bcb are:
+Num_assign_direct_bcb = N
+Total_time_assign_direct_bcb = N
+Max_time_assign_direct_bcb = N
+Avg_time_assign_direct_bcb = N
+The timer values for wake_flush_waiter are:
+Num_wake_flush_waiter = N
+Total_time_wake_flush_waiter = N
+Max_time_wake_flush_waiter = N
+Avg_time_wake_flush_waiter = N
+The timer values for alloc_bcb are:
+Num_alloc_bcb = N
+Total_time_alloc_bcb = N
+Max_time_alloc_bcb = N
+Avg_time_alloc_bcb = N
+The timer values for alloc_bcb_search_victim are:
+Num_alloc_bcb_search_victim = N
+Total_time_alloc_bcb_search_victim = N
+Max_time_alloc_bcb_search_victim = N
+Avg_time_alloc_bcb_search_victim = N
+The timer values for alloc_bcb_cond_wait_high_prio are:
+Num_alloc_bcb_cond_wait_high_prio = N
+Total_time_alloc_bcb_cond_wait_high_prio = N
+Max_time_alloc_bcb_cond_wait_high_prio = N
+Avg_time_alloc_bcb_cond_wait_high_prio = N
+The timer values for alloc_bcb_cond_wait_low_prio are:
+Num_alloc_bcb_cond_wait_low_prio = N
+Total_time_alloc_bcb_cond_wait_low_prio = N
+Max_time_alloc_bcb_cond_wait_low_prio = N
+Avg_time_alloc_bcb_cond_wait_low_prio = N
+Num_alloc_bcb_prioritize_vacuum = N
+Num_victim_use_invalid_bcb = N
+The timer values for alloc_bcb_get_victim_search_own_private_list are:
+Num_alloc_bcb_get_victim_search_own_private_list = N
+Total_time_alloc_bcb_get_victim_search_own_private_list = N
+Max_time_alloc_bcb_get_victim_search_own_private_list = N
+Avg_time_alloc_bcb_get_victim_search_own_private_list = N
+The timer values for alloc_bcb_get_victim_search_others_private_list are:
+Num_alloc_bcb_get_victim_search_others_private_list = N
+Total_time_alloc_bcb_get_victim_search_others_private_list = N
+Max_time_alloc_bcb_get_victim_search_others_private_list = N
+Avg_time_alloc_bcb_get_victim_search_others_private_list = N
+The timer values for alloc_bcb_get_victim_search_shared_list are:
+Num_alloc_bcb_get_victim_search_shared_list = N
+Total_time_alloc_bcb_get_victim_search_shared_list = N
+Max_time_alloc_bcb_get_victim_search_shared_list = N
+Avg_time_alloc_bcb_get_victim_search_shared_list = N
+Num_victim_assign_direct_vacuum_void = N
+Num_victim_assign_direct_vacuum_lru = N
+Num_victim_assign_direct_flush = N
+Num_victim_assign_direct_panic = N
+Num_victim_assign_direct_adjust_lru = N
+Num_victim_assign_direct_adjust_lru_to_vacuum = N
+Num_victim_assign_direct_search_for_flush = N
+Num_victim_shared_lru_success = N
+Num_victim_own_private_lru_success = N
+Num_victim_other_private_lru_success = N
+Num_victim_shared_lru_fail = N
+Num_victim_own_private_lru_fail = N
+Num_victim_other_private_lru_fail = N
+Num_victim_all_lru_fail = N
+Num_victim_get_from_lru = N
+Num_victim_get_from_lru_was_empty = N
+Num_victim_get_from_lru_fail = N
+Num_victim_get_from_lru_bad_hint = N
+Num_lfcq_prv_get_total_calls = N
+Num_lfcq_prv_get_empty = N
+Num_lfcq_prv_get_big = N
+Num_lfcq_shr_get_total_calls = N
+Num_lfcq_shr_get_empty = N
+The timer values for DWB_flush_block are:
+Num_DWB_flush_block = N
+Total_time_DWB_flush_block = N
+Max_time_DWB_flush_block = N
+Avg_time_DWB_flush_block = N
+The timer values for DWB_file_sync_helper are:
+Num_DWB_file_sync_helper = N
+Total_time_DWB_file_sync_helper = N
+Max_time_DWB_file_sync_helper = N
+Avg_time_DWB_file_sync_helper = N
+The timer values for DWB_flush_block_cond_wait are:
+Num_DWB_flush_block_cond_wait = N
+Total_time_DWB_flush_block_cond_wait = N
+Max_time_DWB_flush_block_cond_wait = N
+Avg_time_DWB_flush_block_cond_wait = N
+The timer values for DWB_flush_block_sort are:
+Num_DWB_flush_block_sort = N
+Total_time_DWB_flush_block_sort = N
+Max_time_DWB_flush_block_sort = N
+Avg_time_DWB_flush_block_sort = N
+The timer values for DWB_decache_pages_after_write are:
+Num_DWB_decache_pages_after_write = N
+Total_time_DWB_decache_pages_after_write = N
+Max_time_DWB_decache_pages_after_write = N
+Avg_time_DWB_decache_pages_after_write = N
+The timer values for DWB_wait_flush_block are:
+Num_DWB_wait_flush_block = N
+Total_time_DWB_wait_flush_block = N
+Max_time_DWB_wait_flush_block = N
+Avg_time_DWB_wait_flush_block = N
+The timer values for DWB_wait_file_sync_helper are:
+Num_DWB_wait_file_sync_helper = N
+Total_time_DWB_wait_file_sync_helper = N
+Max_time_DWB_wait_file_sync_helper = N
+Avg_time_DWB_wait_file_sync_helper = N
+The timer values for DWB_flush_force are:
+Num_DWB_flush_force = N
+Total_time_DWB_flush_force = N
+Max_time_DWB_flush_force = N
+Avg_time_DWB_flush_force = N
+The timer values for Log_LZN_compress are:
+Num_Log_LZN_compress = N
+Total_time_Log_LZN_compress = N
+Max_time_Log_LZN_compress = N
+Avg_time_Log_LZN_compress = N
+The timer values for Log_LZN_decompress are:
+Num_Log_LZN_decompress = N
+Total_time_Log_LZN_decompress = N
+Max_time_Log_LZN_decompress = N
+Avg_time_Log_LZN_decompress = N
+Num_alloc_bcb_wait_threads_high_priority = N
+Num_alloc_bcb_wait_threads_low_priority = N
+Num_flushed_bcbs_wait_for_direct_victim = N
+Num_lfcq_big_private_lists = N
+Num_lfcq_private_lists = N
+Num_lfcq_shared_lists = N
+Num_data_page_avoid_dealloc = N
+Num_data_page_avoid_victim = N
+Num_request_concurrency_total = N
+Num_request_concurrency_target = N
+Num_request_concurrency_busy = N
+Num_request_worker_total = N
+Num_request_worker_target = N
+Num_request_worker_busy = N
+The timer values for Log_redo_async are:
+Num_Log_redo_async = N
+Total_time_Log_redo_async = N
+Max_time_Log_redo_async = N
+Avg_time_Log_redo_async = N
+The timer values for Log_redo_func_exec are:
+Num_Log_redo_func_exec = N
+Total_time_Log_redo_func_exec = N
+Max_time_Log_redo_func_exec = N
+Avg_time_Log_redo_func_exec = N
+The timer values for Regu_regu_eval_time_msec are:
+Num_Regu_regu_eval_time_msec = N
+Total_time_Regu_regu_eval_time_msec = N
+Max_time_Regu_regu_eval_time_msec = N
+Avg_time_Regu_regu_eval_time_msec = N
+Num_regu_fetches = N
+Num_regu_ioreads = N
+Num_regu_call_evals = N
+Num_data_page_fix_ext:
+Num_data_page_promote_ext:
+Num_data_page_promote_time_ext:
+Num_data_page_unfix_ext:
+Time_data_page_lock_acquire_time:
+Time_data_page_hold_acquire_time:
+Time_data_page_fix_acquire_time:
+Num_mvcc_snapshot_ext:
+Time_obj_lock_acquire_time:
+Thread_stats_counters_timers:
+Thread_pgbuf_daemon_stats_counters_timers:
+Num_dwb_flushed_block_volumes:
+Thread_loaddb_stats_counters_timers:
+ TIMESTAMP
+ *** SERVER EXECUTION STATISTICS ***
+Num_file_creates = N
+Num_file_removes = N
+Num_file_ioreads = N
+Num_file_iowrites = N
+Num_file_iosynches = N
+The timer values for file_iosync_all are:
+Num_file_iosync_all = N
+Total_time_file_iosync_all = N
+Max_time_file_iosync_all = N
+Avg_time_file_iosync_all = N
+Num_file_page_allocs = N
+Num_file_page_deallocs = N
+Num_data_page_fetches = N
+Num_data_page_dirties = N
+Num_data_page_ioreads = N
+Num_data_page_iowrites = N
+Num_data_page_flushed = N
+Num_data_page_read_ahead = N
+Num_data_page_private_quota = N
+Num_data_page_private_count = N
+Num_data_page_fixed = N
+Num_data_page_dirty = N
+Num_data_page_lruN = N
+Num_data_page_lruN = N
+Num_data_page_lruN = N
+Num_data_page_victim_candidate = N
+Num_log_page_fetches = N
+Num_log_page_ioreads = N
+Num_log_page_iowrites = N
+Num_log_append_records = N
+Num_log_archives = N
+Num_log_start_checkpoints = N
+Num_log_end_checkpoints = N
+Num_log_wals = N
+Num_log_page_iowrites_for_replacement = N
+Num_log_page_replacements = N
+Num_page_locks_acquired = N
+Num_object_locks_acquired = N
+Num_page_locks_converted = N
+Num_object_locks_converted = N
+Num_page_locks_re-requested = N
+Num_object_locks_re-requested = N
+Num_page_locks_waits = N
+Num_object_locks_waits = N
+Num_object_locks_time_waited_usec = N
+Num_tran_commits = N
+Num_tran_rollbacks = N
+Num_tran_savepoints = N
+Num_tran_start_topops = N
+Num_tran_end_topops = N
+Num_tran_interrupts = N
+Num_tran_postpone_cache_hits = N
+Num_tran_postpone_cache_miss = N
+Num_tran_topop_postpone_cache_hits = N
+Num_tran_topop_postpone_cache_miss = N
+Num_btree_inserts = N
+Num_btree_deletes = N
+Num_btree_updates = N
+Num_btree_covered = N
+Num_btree_noncovered = N
+Num_btree_resumes = N
+Num_btree_multirange_optimization = N
+Num_btree_splits = N
+Num_btree_merges = N
+Num_btree_get_stats = N
+The timer values for btree_online_load are:
+Num_btree_online_load = N
+Total_time_btree_online_load = N
+Max_time_btree_online_load = N
+Avg_time_btree_online_load = N
+The timer values for btree_online_insert_task are:
+Num_btree_online_insert_task = N
+Total_time_btree_online_insert_task = N
+Max_time_btree_online_insert_task = N
+Avg_time_btree_online_insert_task = N
+The timer values for btree_online_prepare_task are:
+Num_btree_online_prepare_task = N
+Total_time_btree_online_prepare_task = N
+Max_time_btree_online_prepare_task = N
+Avg_time_btree_online_prepare_task = N
+The timer values for btree_online_insert_leaf are:
+Num_btree_online_insert_leaf = N
+Total_time_btree_online_insert_leaf = N
+Max_time_btree_online_insert_leaf = N
+Avg_time_btree_online_insert_leaf = N
+Num_btree_online_inserts = N
+Num_btree_online_inserts_same_page_hold = N
+Num_btree_online_inserts_retry = N
+Num_btree_online_inserts_retry_nice = N
+Num_query_selects = N
+Num_query_inserts = N
+Num_query_deletes = N
+Num_query_updates = N
+Num_query_sscans = N
+Num_query_iscans = N
+Num_query_lscans = N
+Num_query_setscans = N
+Num_query_methscans = N
+Num_query_nljoins = N
+Num_query_mjoins = N
+Num_query_hashjoins = N
+Num_query_hashjoins_partitioned = N
+Num_query_hashjoins_parallel = N
+Num_query_objfetches = N
+Num_query_holdable_cursors = N
+Num_sort_io_pages = N
+Num_sort_data_pages = N
+Num_network_requests = N
+Num_eager_receive_requests = N
+Num_eager_receive_timeouts = N
+Num_eager_receive_budget_stops = N
+Num_adaptive_flush_pages = N
+Num_adaptive_flush_log_pages = N
+Num_adaptive_flush_max_pages = N
+Num_prior_lsa_list_size = N
+Num_prior_lsa_list_maxed = N
+Num_prior_lsa_list_removed = N
+The timer values for prior_drain_flush are:
+Num_prior_drain_flush = N
+Total_time_prior_drain_flush = N
+Max_time_prior_drain_flush = N
+Avg_time_prior_drain_flush = N
+The timer values for prior_drain_reader_guard are:
+Num_prior_drain_reader_guard = N
+Total_time_prior_drain_reader_guard = N
+Max_time_prior_drain_reader_guard = N
+Avg_time_prior_drain_reader_guard = N
+Num_prior_inflight_window_hit = N
+Num_prior_inflight_window_miss = N
+Num_log_page_fetches_skipped = N
+The timer values for log_commit_batch_wait are:
+Num_log_commit_batch_wait = N
+Total_time_log_commit_batch_wait = N
+Max_time_log_commit_batch_wait = N
+Avg_time_log_commit_batch_wait = N
+Num_log_commit_batch_close_returned = N
+Num_log_commit_batch_close_gap = N
+Num_log_commit_batch_close_cap = N
+Num_log_commit_batch_close_flushed = N
+Num_log_commit_batch_close_urgent = N
+Num_log_commit_batch_skip_urgent = N
+Num_log_commit_batch_skip_small = N
+Num_log_commit_batch_skip_ready = N
+Num_log_commit_batch_skip_slow_return = N
+Num_log_commit_batch_skip_queued = N
+Num_log_commit_batch_skip_low_return = N
+Num_log_commit_batch_skip_capped = N
+Num_log_commit_batch_skip_late = N
+Num_log_commit_batch_urgent_prior_list = N
+Num_log_commit_batch_urgent_pages_fixed = N
+Num_log_commit_batch_urgent_Npc = N
+Num_log_commit_batch_urgent_ha_server_state = N
+Num_log_commit_batch_urgent_retained_locks = N
+Num_log_commit_batch_cycles = N
+Num_log_commit_batch_released = N
+Num_log_commit_batch_return_pct = N
+Num_log_commit_batch_capped_pct = N
+Time_log_commit_batch_return_tN_usec = N
+Time_log_commit_batch_flush_usec = N
+Time_ha_replication_delay = N
+Num_plan_cache_add = N
+Num_plan_cache_lookup = N
+Num_plan_cache_hit = N
+Num_plan_cache_miss = N
+Num_plan_cache_full = N
+Num_plan_cache_delete = N
+Num_plan_cache_invalid_xasl_id = N
+Num_plan_cache_entries = N
+Num_vacuum_log_pages_vacuumed = N
+Num_vacuum_log_pages_to_vacuum = N
+Num_vacuum_prefetch_requests_log_pages = N
+Num_vacuum_prefetch_hits_log_pages = N
+Num_heap_home_inserts = N
+Num_heap_big_inserts = N
+Num_heap_assign_inserts = N
+Num_heap_home_deletes = N
+Num_heap_home_mvcc_deletes = N
+Num_heap_home_to_rel_deletes = N
+Num_heap_home_to_big_deletes = N
+Num_heap_rel_deletes = N
+Num_heap_rel_mvcc_deletes = N
+Num_heap_rel_to_home_deletes = N
+Num_heap_rel_to_big_deletes = N
+Num_heap_rel_to_rel_deletes = N
+Num_heap_big_deletes = N
+Num_heap_big_mvcc_deletes = N
+Num_heap_home_updates = N
+Num_heap_home_to_rel_updates = N
+Num_heap_home_to_big_updates = N
+Num_heap_rel_updates = N
+Num_heap_rel_to_home_updates = N
+Num_heap_rel_to_rel_updates = N
+Num_heap_rel_to_big_updates = N
+Num_heap_big_updates = N
+Num_heap_home_vacuums = N
+Num_heap_big_vacuums = N
+Num_heap_rel_vacuums = N
+Num_heap_insid_vacuums = N
+Num_heap_remove_vacuums = N
+The timer values for heap_insert_prepare are:
+Num_heap_insert_prepare = N
+Total_time_heap_insert_prepare = N
+Max_time_heap_insert_prepare = N
+Avg_time_heap_insert_prepare = N
+The timer values for heap_insert_execute are:
+Num_heap_insert_execute = N
+Total_time_heap_insert_execute = N
+Max_time_heap_insert_execute = N
+Avg_time_heap_insert_execute = N
+The timer values for heap_insert_log are:
+Num_heap_insert_log = N
+Total_time_heap_insert_log = N
+Max_time_heap_insert_log = N
+Avg_time_heap_insert_log = N
+The timer values for heap_delete_prepare are:
+Num_heap_delete_prepare = N
+Total_time_heap_delete_prepare = N
+Max_time_heap_delete_prepare = N
+Avg_time_heap_delete_prepare = N
+The timer values for heap_delete_execute are:
+Num_heap_delete_execute = N
+Total_time_heap_delete_execute = N
+Max_time_heap_delete_execute = N
+Avg_time_heap_delete_execute = N
+The timer values for heap_delete_log are:
+Num_heap_delete_log = N
+Total_time_heap_delete_log = N
+Max_time_heap_delete_log = N
+Avg_time_heap_delete_log = N
+The timer values for heap_update_prepare are:
+Num_heap_update_prepare = N
+Total_time_heap_update_prepare = N
+Max_time_heap_update_prepare = N
+Avg_time_heap_update_prepare = N
+The timer values for heap_update_execute are:
+Num_heap_update_execute = N
+Total_time_heap_update_execute = N
+Max_time_heap_update_execute = N
+Avg_time_heap_update_execute = N
+The timer values for heap_update_log are:
+Num_heap_update_log = N
+Total_time_heap_update_log = N
+Max_time_heap_update_log = N
+Avg_time_heap_update_log = N
+The timer values for heap_vacuum_prepare are:
+Num_heap_vacuum_prepare = N
+Total_time_heap_vacuum_prepare = N
+Max_time_heap_vacuum_prepare = N
+Avg_time_heap_vacuum_prepare = N
+The timer values for heap_vacuum_execute are:
+Num_heap_vacuum_execute = N
+Total_time_heap_vacuum_execute = N
+Max_time_heap_vacuum_execute = N
+Avg_time_heap_vacuum_execute = N
+The timer values for heap_vacuum_log are:
+Num_heap_vacuum_log = N
+Total_time_heap_vacuum_log = N
+Max_time_heap_vacuum_log = N
+Avg_time_heap_vacuum_log = N
+The timer values for bt_fix_ovf_oids are:
+Num_bt_fix_ovf_oids = N
+Total_time_bt_fix_ovf_oids = N
+Max_time_bt_fix_ovf_oids = N
+Avg_time_bt_fix_ovf_oids = N
+The timer values for bt_unique_rlocks are:
+Num_bt_unique_rlocks = N
+Total_time_bt_unique_rlocks = N
+Max_time_bt_unique_rlocks = N
+Avg_time_bt_unique_rlocks = N
+The timer values for bt_unique_wlocks are:
+Num_bt_unique_wlocks = N
+Total_time_bt_unique_wlocks = N
+Max_time_bt_unique_wlocks = N
+Avg_time_bt_unique_wlocks = N
+The timer values for bt_leaf are:
+Num_bt_leaf = N
+Total_time_bt_leaf = N
+Max_time_bt_leaf = N
+Avg_time_bt_leaf = N
+The timer values for bt_traverse are:
+Num_bt_traverse = N
+Total_time_bt_traverse = N
+Max_time_bt_traverse = N
+Avg_time_bt_traverse = N
+The timer values for bt_find_unique are:
+Num_bt_find_unique = N
+Total_time_bt_find_unique = N
+Max_time_bt_find_unique = N
+Avg_time_bt_find_unique = N
+The timer values for bt_find_unique_traverse are:
+Num_bt_find_unique_traverse = N
+Total_time_bt_find_unique_traverse = N
+Max_time_bt_find_unique_traverse = N
+Avg_time_bt_find_unique_traverse = N
+The timer values for bt_range_search are:
+Num_bt_range_search = N
+Total_time_bt_range_search = N
+Max_time_bt_range_search = N
+Avg_time_bt_range_search = N
+The timer values for bt_range_search_traverse are:
+Num_bt_range_search_traverse = N
+Total_time_bt_range_search_traverse = N
+Max_time_bt_range_search_traverse = N
+Avg_time_bt_range_search_traverse = N
+The timer values for bt_insert are:
+Num_bt_insert = N
+Total_time_bt_insert = N
+Max_time_bt_insert = N
+Avg_time_bt_insert = N
+The timer values for bt_insert_traverse are:
+Num_bt_insert_traverse = N
+Total_time_bt_insert_traverse = N
+Max_time_bt_insert_traverse = N
+Avg_time_bt_insert_traverse = N
+The timer values for bt_delete_obj are:
+Num_bt_delete_obj = N
+Total_time_bt_delete_obj = N
+Max_time_bt_delete_obj = N
+Avg_time_bt_delete_obj = N
+The timer values for bt_delete_obj_traverse are:
+Num_bt_delete_obj_traverse = N
+Total_time_bt_delete_obj_traverse = N
+Max_time_bt_delete_obj_traverse = N
+Avg_time_bt_delete_obj_traverse = N
+The timer values for bt_mvcc_delete are:
+Num_bt_mvcc_delete = N
+Total_time_bt_mvcc_delete = N
+Max_time_bt_mvcc_delete = N
+Avg_time_bt_mvcc_delete = N
+The timer values for bt_mvcc_delete_traverse are:
+Num_bt_mvcc_delete_traverse = N
+Total_time_bt_mvcc_delete_traverse = N
+Max_time_bt_mvcc_delete_traverse = N
+Avg_time_bt_mvcc_delete_traverse = N
+The timer values for bt_mark_delete are:
+Num_bt_mark_delete = N
+Total_time_bt_mark_delete = N
+Max_time_bt_mark_delete = N
+Avg_time_bt_mark_delete = N
+The timer values for bt_mark_delete_traverse are:
+Num_bt_mark_delete_traverse = N
+Total_time_bt_mark_delete_traverse = N
+Max_time_bt_mark_delete_traverse = N
+Avg_time_bt_mark_delete_traverse = N
+The timer values for bt_undo_insert are:
+Num_bt_undo_insert = N
+Total_time_bt_undo_insert = N
+Max_time_bt_undo_insert = N
+Avg_time_bt_undo_insert = N
+The timer values for bt_undo_insert_traverse are:
+Num_bt_undo_insert_traverse = N
+Total_time_bt_undo_insert_traverse = N
+Max_time_bt_undo_insert_traverse = N
+Avg_time_bt_undo_insert_traverse = N
+The timer values for bt_undo_delete are:
+Num_bt_undo_delete = N
+Total_time_bt_undo_delete = N
+Max_time_bt_undo_delete = N
+Avg_time_bt_undo_delete = N
+The timer values for bt_undo_delete_traverse are:
+Num_bt_undo_delete_traverse = N
+Total_time_bt_undo_delete_traverse = N
+Max_time_bt_undo_delete_traverse = N
+Avg_time_bt_undo_delete_traverse = N
+The timer values for bt_undo_mvcc_delete are:
+Num_bt_undo_mvcc_delete = N
+Total_time_bt_undo_mvcc_delete = N
+Max_time_bt_undo_mvcc_delete = N
+Avg_time_bt_undo_mvcc_delete = N
+The timer values for bt_undo_mvcc_delete_traverse are:
+Num_bt_undo_mvcc_delete_traverse = N
+Total_time_bt_undo_mvcc_delete_traverse = N
+Max_time_bt_undo_mvcc_delete_traverse = N
+Avg_time_bt_undo_mvcc_delete_traverse = N
+The timer values for bt_vacuum are:
+Num_bt_vacuum = N
+Total_time_bt_vacuum = N
+Max_time_bt_vacuum = N
+Avg_time_bt_vacuum = N
+The timer values for bt_vacuum_traverse are:
+Num_bt_vacuum_traverse = N
+Total_time_bt_vacuum_traverse = N
+Max_time_bt_vacuum_traverse = N
+Avg_time_bt_vacuum_traverse = N
+The timer values for bt_vacuum_insid are:
+Num_bt_vacuum_insid = N
+Total_time_bt_vacuum_insid = N
+Max_time_bt_vacuum_insid = N
+Avg_time_bt_vacuum_insid = N
+The timer values for bt_vacuum_insid_traverse are:
+Num_bt_vacuum_insid_traverse = N
+Total_time_bt_vacuum_insid_traverse = N
+Max_time_bt_vacuum_insid_traverse = N
+Avg_time_bt_vacuum_insid_traverse = N
+The timer values for vacuum_master are:
+Num_vacuum_master = N
+Total_time_vacuum_master = N
+Max_time_vacuum_master = N
+Avg_time_vacuum_master = N
+The timer values for vacuum_job are:
+Num_vacuum_job = N
+Total_time_vacuum_job = N
+Max_time_vacuum_job = N
+Avg_time_vacuum_job = N
+The timer values for vacuum_worker_process_log are:
+Num_vacuum_worker_process_log = N
+Total_time_vacuum_worker_process_log = N
+Max_time_vacuum_worker_process_log = N
+Avg_time_vacuum_worker_process_log = N
+The timer values for vacuum_worker_execute are:
+Num_vacuum_worker_execute = N
+Total_time_vacuum_worker_execute = N
+Max_time_vacuum_worker_execute = N
+Avg_time_vacuum_worker_execute = N
+Time_get_snapshot_acquire_time = N
+Count_get_snapshot_retry = N
+Time_tran_complete_time = N
+The timer values for compute_oldest_visible are:
+Num_compute_oldest_visible = N
+Total_time_compute_oldest_visible = N
+Max_time_compute_oldest_visible = N
+Avg_time_compute_oldest_visible = N
+Count_get_oldest_mvcc_retry = N
+Data_page_buffer_hit_ratio = N
+Log_page_buffer_hit_ratio = N
+Vacuum_data_page_buffer_hit_ratio = N
+Vacuum_page_efficiency_ratio = N
+Vacuum_page_fetch_ratio = N
+Data_page_fix_lock_acquire_time_msec = N
+Data_page_fix_hold_acquire_time_msec = N
+Data_page_fix_acquire_time_msec = N
+Data_page_allocate_time_ratio = N
+Data_page_total_promote_success = N
+Data_page_total_promote_fail = N
+Data_page_total_promote_time_msec = N
+Num_unfix_void_to_private_top = N
+Num_unfix_void_to_private_mid = N
+Num_unfix_void_to_shared_mid = N
+Num_unfix_lruN_private_to_shared_mid = N
+Num_unfix_lruN_private_to_shared_mid = N
+Num_unfix_lruN_private_to_shared_mid = N
+Num_unfix_lruN_private_keep = N
+Num_unfix_lruN_shared_keep = N
+Num_unfix_lruN_private_to_top = N
+Num_unfix_lruN_shared_to_top = N
+Num_unfix_lruN_private_to_top = N
+Num_unfix_lruN_shared_to_top = N
+Num_unfix_lruN_private_keep = N
+Num_unfix_lruN_shared_keep = N
+Num_unfix_void_to_private_mid_vacuum = N
+Num_unfix_lruN_any_keep_vacuum = N
+Num_unfix_lruN_any_keep_vacuum = N
+Num_unfix_lruN_any_keep_vacuum = N
+Num_unfix_void_aout_found = N
+Num_unfix_void_aout_not_found = N
+Num_unfix_void_aout_found_vacuum = N
+Num_unfix_void_aout_not_found_vacuum = N
+Num_data_page_hash_anchor_waits = N
+Time_data_page_hash_anchor_wait = N
+The timer values for flush_collect are:
+Num_flush_collect = N
+Total_time_flush_collect = N
+Max_time_flush_collect = N
+Avg_time_flush_collect = N
+The timer values for flush_flush are:
+Num_flush_flush = N
+Total_time_flush_flush = N
+Max_time_flush_flush = N
+Avg_time_flush_flush = N
+The timer values for flush_sleep are:
+Num_flush_sleep = N
+Total_time_flush_sleep = N
+Max_time_flush_sleep = N
+Avg_time_flush_sleep = N
+The timer values for flush_collect_per_page are:
+Num_flush_collect_per_page = N
+Total_time_flush_collect_per_page = N
+Max_time_flush_collect_per_page = N
+Avg_time_flush_collect_per_page = N
+The timer values for flush_flush_per_page are:
+Num_flush_flush_per_page = N
+Total_time_flush_flush_per_page = N
+Max_time_flush_flush_per_page = N
+Avg_time_flush_flush_per_page = N
+Num_data_page_writes = N
+Num_data_page_dirty_to_post_flush = N
+Num_data_page_skipped_flush = N
+Num_data_page_skipped_flush_need_wal = N
+Num_data_page_skipped_flush_already_flushed = N
+Num_data_page_skipped_flush_fixed_or_hot = N
+The timer values for compensate_flush are:
+Num_compensate_flush = N
+Total_time_compensate_flush = N
+Max_time_compensate_flush = N
+Avg_time_compensate_flush = N
+The timer values for assign_direct_bcb are:
+Num_assign_direct_bcb = N
+Total_time_assign_direct_bcb = N
+Max_time_assign_direct_bcb = N
+Avg_time_assign_direct_bcb = N
+The timer values for wake_flush_waiter are:
+Num_wake_flush_waiter = N
+Total_time_wake_flush_waiter = N
+Max_time_wake_flush_waiter = N
+Avg_time_wake_flush_waiter = N
+The timer values for alloc_bcb are:
+Num_alloc_bcb = N
+Total_time_alloc_bcb = N
+Max_time_alloc_bcb = N
+Avg_time_alloc_bcb = N
+The timer values for alloc_bcb_search_victim are:
+Num_alloc_bcb_search_victim = N
+Total_time_alloc_bcb_search_victim = N
+Max_time_alloc_bcb_search_victim = N
+Avg_time_alloc_bcb_search_victim = N
+The timer values for alloc_bcb_cond_wait_high_prio are:
+Num_alloc_bcb_cond_wait_high_prio = N
+Total_time_alloc_bcb_cond_wait_high_prio = N
+Max_time_alloc_bcb_cond_wait_high_prio = N
+Avg_time_alloc_bcb_cond_wait_high_prio = N
+The timer values for alloc_bcb_cond_wait_low_prio are:
+Num_alloc_bcb_cond_wait_low_prio = N
+Total_time_alloc_bcb_cond_wait_low_prio = N
+Max_time_alloc_bcb_cond_wait_low_prio = N
+Avg_time_alloc_bcb_cond_wait_low_prio = N
+Num_alloc_bcb_prioritize_vacuum = N
+Num_victim_use_invalid_bcb = N
+The timer values for alloc_bcb_get_victim_search_own_private_list are:
+Num_alloc_bcb_get_victim_search_own_private_list = N
+Total_time_alloc_bcb_get_victim_search_own_private_list = N
+Max_time_alloc_bcb_get_victim_search_own_private_list = N
+Avg_time_alloc_bcb_get_victim_search_own_private_list = N
+The timer values for alloc_bcb_get_victim_search_others_private_list are:
+Num_alloc_bcb_get_victim_search_others_private_list = N
+Total_time_alloc_bcb_get_victim_search_others_private_list = N
+Max_time_alloc_bcb_get_victim_search_others_private_list = N
+Avg_time_alloc_bcb_get_victim_search_others_private_list = N
+The timer values for alloc_bcb_get_victim_search_shared_list are:
+Num_alloc_bcb_get_victim_search_shared_list = N
+Total_time_alloc_bcb_get_victim_search_shared_list = N
+Max_time_alloc_bcb_get_victim_search_shared_list = N
+Avg_time_alloc_bcb_get_victim_search_shared_list = N
+Num_victim_assign_direct_vacuum_void = N
+Num_victim_assign_direct_vacuum_lru = N
+Num_victim_assign_direct_flush = N
+Num_victim_assign_direct_panic = N
+Num_victim_assign_direct_adjust_lru = N
+Num_victim_assign_direct_adjust_lru_to_vacuum = N
+Num_victim_assign_direct_search_for_flush = N
+Num_victim_shared_lru_success = N
+Num_victim_own_private_lru_success = N
+Num_victim_other_private_lru_success = N
+Num_victim_shared_lru_fail = N
+Num_victim_own_private_lru_fail = N
+Num_victim_other_private_lru_fail = N
+Num_victim_all_lru_fail = N
+Num_victim_get_from_lru = N
+Num_victim_get_from_lru_was_empty = N
+Num_victim_get_from_lru_fail = N
+Num_victim_get_from_lru_bad_hint = N
+Num_lfcq_prv_get_total_calls = N
+Num_lfcq_prv_get_empty = N
+Num_lfcq_prv_get_big = N
+Num_lfcq_shr_get_total_calls = N
+Num_lfcq_shr_get_empty = N
+The timer values for DWB_flush_block are:
+Num_DWB_flush_block = N
+Total_time_DWB_flush_block = N
+Max_time_DWB_flush_block = N
+Avg_time_DWB_flush_block = N
+The timer values for DWB_file_sync_helper are:
+Num_DWB_file_sync_helper = N
+Total_time_DWB_file_sync_helper = N
+Max_time_DWB_file_sync_helper = N
+Avg_time_DWB_file_sync_helper = N
+The timer values for DWB_flush_block_cond_wait are:
+Num_DWB_flush_block_cond_wait = N
+Total_time_DWB_flush_block_cond_wait = N
+Max_time_DWB_flush_block_cond_wait = N
+Avg_time_DWB_flush_block_cond_wait = N
+The timer values for DWB_flush_block_sort are:
+Num_DWB_flush_block_sort = N
+Total_time_DWB_flush_block_sort = N
+Max_time_DWB_flush_block_sort = N
+Avg_time_DWB_flush_block_sort = N
+The timer values for DWB_decache_pages_after_write are:
+Num_DWB_decache_pages_after_write = N
+Total_time_DWB_decache_pages_after_write = N
+Max_time_DWB_decache_pages_after_write = N
+Avg_time_DWB_decache_pages_after_write = N
+The timer values for DWB_wait_flush_block are:
+Num_DWB_wait_flush_block = N
+Total_time_DWB_wait_flush_block = N
+Max_time_DWB_wait_flush_block = N
+Avg_time_DWB_wait_flush_block = N
+The timer values for DWB_wait_file_sync_helper are:
+Num_DWB_wait_file_sync_helper = N
+Total_time_DWB_wait_file_sync_helper = N
+Max_time_DWB_wait_file_sync_helper = N
+Avg_time_DWB_wait_file_sync_helper = N
+The timer values for DWB_flush_force are:
+Num_DWB_flush_force = N
+Total_time_DWB_flush_force = N
+Max_time_DWB_flush_force = N
+Avg_time_DWB_flush_force = N
+The timer values for Log_LZN_compress are:
+Num_Log_LZN_compress = N
+Total_time_Log_LZN_compress = N
+Max_time_Log_LZN_compress = N
+Avg_time_Log_LZN_compress = N
+The timer values for Log_LZN_decompress are:
+Num_Log_LZN_decompress = N
+Total_time_Log_LZN_decompress = N
+Max_time_Log_LZN_decompress = N
+Avg_time_Log_LZN_decompress = N
+Num_alloc_bcb_wait_threads_high_priority = N
+Num_alloc_bcb_wait_threads_low_priority = N
+Num_flushed_bcbs_wait_for_direct_victim = N
+Num_lfcq_big_private_lists = N
+Num_lfcq_private_lists = N
+Num_lfcq_shared_lists = N
+Num_data_page_avoid_dealloc = N
+Num_data_page_avoid_victim = N
+Num_request_concurrency_total = N
+Num_request_concurrency_target = N
+Num_request_concurrency_busy = N
+Num_request_worker_total = N
+Num_request_worker_target = N
+Num_request_worker_busy = N
+The timer values for Log_redo_async are:
+Num_Log_redo_async = N
+Total_time_Log_redo_async = N
+Max_time_Log_redo_async = N
+Avg_time_Log_redo_async = N
+The timer values for Log_redo_func_exec are:
+Num_Log_redo_func_exec = N
+Total_time_Log_redo_func_exec = N
+Max_time_Log_redo_func_exec = N
+Avg_time_Log_redo_func_exec = N
+The timer values for Regu_regu_eval_time_msec are:
+Num_Regu_regu_eval_time_msec = N
+Total_time_Regu_regu_eval_time_msec = N
+Max_time_Regu_regu_eval_time_msec = N
+Avg_time_Regu_regu_eval_time_msec = N
+Num_regu_fetches = N
+Num_regu_ioreads = N
+Num_regu_call_evals = N
+Num_data_page_fix_ext:
+Num_data_page_promote_ext:
+Num_data_page_promote_time_ext:
+Num_data_page_unfix_ext:
+Time_data_page_lock_acquire_time:
+Time_data_page_hold_acquire_time:
+Time_data_page_fix_acquire_time:
+Num_mvcc_snapshot_ext:
+Time_obj_lock_acquire_time:
+Thread_stats_counters_timers:
+Thread_pgbuf_daemon_stats_counters_timers:
+Num_dwb_flushed_block_volumes:
+Thread_loaddb_stats_counters_timers:
+ TIMESTAMP
+ *** SERVER EXECUTION STATISTICS ***
+Num_file_creates = N
+Num_file_removes = N
+Num_file_ioreads = N
+Num_file_iowrites = N
+Num_file_iosynches = N
+The timer values for file_iosync_all are:
+Num_file_iosync_all = N
+Total_time_file_iosync_all = N
+Max_time_file_iosync_all = N
+Avg_time_file_iosync_all = N
+Num_file_page_allocs = N
+Num_file_page_deallocs = N
+Num_data_page_fetches = N
+Num_data_page_dirties = N
+Num_data_page_ioreads = N
+Num_data_page_iowrites = N
+Num_data_page_flushed = N
+Num_data_page_read_ahead = N
+Num_data_page_private_quota = N
+Num_data_page_private_count = N
+Num_data_page_fixed = N
+Num_data_page_dirty = N
+Num_data_page_lruN = N
+Num_data_page_lruN = N
+Num_data_page_lruN = N
+Num_data_page_victim_candidate = N
+Num_log_page_fetches = N
+Num_log_page_ioreads = N
+Num_log_page_iowrites = N
+Num_log_append_records = N
+Num_log_archives = N
+Num_log_start_checkpoints = N
+Num_log_end_checkpoints = N
+Num_log_wals = N
+Num_log_page_iowrites_for_replacement = N
+Num_log_page_replacements = N
+Num_page_locks_acquired = N
+Num_object_locks_acquired = N
+Num_page_locks_converted = N
+Num_object_locks_converted = N
+Num_page_locks_re-requested = N
+Num_object_locks_re-requested = N
+Num_page_locks_waits = N
+Num_object_locks_waits = N
+Num_object_locks_time_waited_usec = N
+Num_tran_commits = N
+Num_tran_rollbacks = N
+Num_tran_savepoints = N
+Num_tran_start_topops = N
+Num_tran_end_topops = N
+Num_tran_interrupts = N
+Num_tran_postpone_cache_hits = N
+Num_tran_postpone_cache_miss = N
+Num_tran_topop_postpone_cache_hits = N
+Num_tran_topop_postpone_cache_miss = N
+Num_btree_inserts = N
+Num_btree_deletes = N
+Num_btree_updates = N
+Num_btree_covered = N
+Num_btree_noncovered = N
+Num_btree_resumes = N
+Num_btree_multirange_optimization = N
+Num_btree_splits = N
+Num_btree_merges = N
+Num_btree_get_stats = N
+The timer values for btree_online_load are:
+Num_btree_online_load = N
+Total_time_btree_online_load = N
+Max_time_btree_online_load = N
+Avg_time_btree_online_load = N
+The timer values for btree_online_insert_task are:
+Num_btree_online_insert_task = N
+Total_time_btree_online_insert_task = N
+Max_time_btree_online_insert_task = N
+Avg_time_btree_online_insert_task = N
+The timer values for btree_online_prepare_task are:
+Num_btree_online_prepare_task = N
+Total_time_btree_online_prepare_task = N
+Max_time_btree_online_prepare_task = N
+Avg_time_btree_online_prepare_task = N
+The timer values for btree_online_insert_leaf are:
+Num_btree_online_insert_leaf = N
+Total_time_btree_online_insert_leaf = N
+Max_time_btree_online_insert_leaf = N
+Avg_time_btree_online_insert_leaf = N
+Num_btree_online_inserts = N
+Num_btree_online_inserts_same_page_hold = N
+Num_btree_online_inserts_retry = N
+Num_btree_online_inserts_retry_nice = N
+Num_query_selects = N
+Num_query_inserts = N
+Num_query_deletes = N
+Num_query_updates = N
+Num_query_sscans = N
+Num_query_iscans = N
+Num_query_lscans = N
+Num_query_setscans = N
+Num_query_methscans = N
+Num_query_nljoins = N
+Num_query_mjoins = N
+Num_query_hashjoins = N
+Num_query_hashjoins_partitioned = N
+Num_query_hashjoins_parallel = N
+Num_query_objfetches = N
+Num_query_holdable_cursors = N
+Num_sort_io_pages = N
+Num_sort_data_pages = N
+Num_network_requests = N
+Num_eager_receive_requests = N
+Num_eager_receive_timeouts = N
+Num_eager_receive_budget_stops = N
+Num_adaptive_flush_pages = N
+Num_adaptive_flush_log_pages = N
+Num_adaptive_flush_max_pages = N
+Num_prior_lsa_list_size = N
+Num_prior_lsa_list_maxed = N
+Num_prior_lsa_list_removed = N
+The timer values for prior_drain_flush are:
+Num_prior_drain_flush = N
+Total_time_prior_drain_flush = N
+Max_time_prior_drain_flush = N
+Avg_time_prior_drain_flush = N
+The timer values for prior_drain_reader_guard are:
+Num_prior_drain_reader_guard = N
+Total_time_prior_drain_reader_guard = N
+Max_time_prior_drain_reader_guard = N
+Avg_time_prior_drain_reader_guard = N
+Num_prior_inflight_window_hit = N
+Num_prior_inflight_window_miss = N
+Num_log_page_fetches_skipped = N
+The timer values for log_commit_batch_wait are:
+Num_log_commit_batch_wait = N
+Total_time_log_commit_batch_wait = N
+Max_time_log_commit_batch_wait = N
+Avg_time_log_commit_batch_wait = N
+Num_log_commit_batch_close_returned = N
+Num_log_commit_batch_close_gap = N
+Num_log_commit_batch_close_cap = N
+Num_log_commit_batch_close_flushed = N
+Num_log_commit_batch_close_urgent = N
+Num_log_commit_batch_skip_urgent = N
+Num_log_commit_batch_skip_small = N
+Num_log_commit_batch_skip_ready = N
+Num_log_commit_batch_skip_slow_return = N
+Num_log_commit_batch_skip_queued = N
+Num_log_commit_batch_skip_low_return = N
+Num_log_commit_batch_skip_capped = N
+Num_log_commit_batch_skip_late = N
+Num_log_commit_batch_urgent_prior_list = N
+Num_log_commit_batch_urgent_pages_fixed = N
+Num_log_commit_batch_urgent_Npc = N
+Num_log_commit_batch_urgent_ha_server_state = N
+Num_log_commit_batch_urgent_retained_locks = N
+Num_log_commit_batch_cycles = N
+Num_log_commit_batch_released = N
+Num_log_commit_batch_return_pct = N
+Num_log_commit_batch_capped_pct = N
+Time_log_commit_batch_return_tN_usec = N
+Time_log_commit_batch_flush_usec = N
+Time_ha_replication_delay = N
+Num_plan_cache_add = N
+Num_plan_cache_lookup = N
+Num_plan_cache_hit = N
+Num_plan_cache_miss = N
+Num_plan_cache_full = N
+Num_plan_cache_delete = N
+Num_plan_cache_invalid_xasl_id = N
+Num_plan_cache_entries = N
+Num_vacuum_log_pages_vacuumed = N
+Num_vacuum_log_pages_to_vacuum = N
+Num_vacuum_prefetch_requests_log_pages = N
+Num_vacuum_prefetch_hits_log_pages = N
+Num_heap_home_inserts = N
+Num_heap_big_inserts = N
+Num_heap_assign_inserts = N
+Num_heap_home_deletes = N
+Num_heap_home_mvcc_deletes = N
+Num_heap_home_to_rel_deletes = N
+Num_heap_home_to_big_deletes = N
+Num_heap_rel_deletes = N
+Num_heap_rel_mvcc_deletes = N
+Num_heap_rel_to_home_deletes = N
+Num_heap_rel_to_big_deletes = N
+Num_heap_rel_to_rel_deletes = N
+Num_heap_big_deletes = N
+Num_heap_big_mvcc_deletes = N
+Num_heap_home_updates = N
+Num_heap_home_to_rel_updates = N
+Num_heap_home_to_big_updates = N
+Num_heap_rel_updates = N
+Num_heap_rel_to_home_updates = N
+Num_heap_rel_to_rel_updates = N
+Num_heap_rel_to_big_updates = N
+Num_heap_big_updates = N
+Num_heap_home_vacuums = N
+Num_heap_big_vacuums = N
+Num_heap_rel_vacuums = N
+Num_heap_insid_vacuums = N
+Num_heap_remove_vacuums = N
+The timer values for heap_insert_prepare are:
+Num_heap_insert_prepare = N
+Total_time_heap_insert_prepare = N
+Max_time_heap_insert_prepare = N
+Avg_time_heap_insert_prepare = N
+The timer values for heap_insert_execute are:
+Num_heap_insert_execute = N
+Total_time_heap_insert_execute = N
+Max_time_heap_insert_execute = N
+Avg_time_heap_insert_execute = N
+The timer values for heap_insert_log are:
+Num_heap_insert_log = N
+Total_time_heap_insert_log = N
+Max_time_heap_insert_log = N
+Avg_time_heap_insert_log = N
+The timer values for heap_delete_prepare are:
+Num_heap_delete_prepare = N
+Total_time_heap_delete_prepare = N
+Max_time_heap_delete_prepare = N
+Avg_time_heap_delete_prepare = N
+The timer values for heap_delete_execute are:
+Num_heap_delete_execute = N
+Total_time_heap_delete_execute = N
+Max_time_heap_delete_execute = N
+Avg_time_heap_delete_execute = N
+The timer values for heap_delete_log are:
+Num_heap_delete_log = N
+Total_time_heap_delete_log = N
+Max_time_heap_delete_log = N
+Avg_time_heap_delete_log = N
+The timer values for heap_update_prepare are:
+Num_heap_update_prepare = N
+Total_time_heap_update_prepare = N
+Max_time_heap_update_prepare = N
+Avg_time_heap_update_prepare = N
+The timer values for heap_update_execute are:
+Num_heap_update_execute = N
+Total_time_heap_update_execute = N
+Max_time_heap_update_execute = N
+Avg_time_heap_update_execute = N
+The timer values for heap_update_log are:
+Num_heap_update_log = N
+Total_time_heap_update_log = N
+Max_time_heap_update_log = N
+Avg_time_heap_update_log = N
+The timer values for heap_vacuum_prepare are:
+Num_heap_vacuum_prepare = N
+Total_time_heap_vacuum_prepare = N
+Max_time_heap_vacuum_prepare = N
+Avg_time_heap_vacuum_prepare = N
+The timer values for heap_vacuum_execute are:
+Num_heap_vacuum_execute = N
+Total_time_heap_vacuum_execute = N
+Max_time_heap_vacuum_execute = N
+Avg_time_heap_vacuum_execute = N
+The timer values for heap_vacuum_log are:
+Num_heap_vacuum_log = N
+Total_time_heap_vacuum_log = N
+Max_time_heap_vacuum_log = N
+Avg_time_heap_vacuum_log = N
+The timer values for bt_fix_ovf_oids are:
+Num_bt_fix_ovf_oids = N
+Total_time_bt_fix_ovf_oids = N
+Max_time_bt_fix_ovf_oids = N
+Avg_time_bt_fix_ovf_oids = N
+The timer values for bt_unique_rlocks are:
+Num_bt_unique_rlocks = N
+Total_time_bt_unique_rlocks = N
+Max_time_bt_unique_rlocks = N
+Avg_time_bt_unique_rlocks = N
+The timer values for bt_unique_wlocks are:
+Num_bt_unique_wlocks = N
+Total_time_bt_unique_wlocks = N
+Max_time_bt_unique_wlocks = N
+Avg_time_bt_unique_wlocks = N
+The timer values for bt_leaf are:
+Num_bt_leaf = N
+Total_time_bt_leaf = N
+Max_time_bt_leaf = N
+Avg_time_bt_leaf = N
+The timer values for bt_traverse are:
+Num_bt_traverse = N
+Total_time_bt_traverse = N
+Max_time_bt_traverse = N
+Avg_time_bt_traverse = N
+The timer values for bt_find_unique are:
+Num_bt_find_unique = N
+Total_time_bt_find_unique = N
+Max_time_bt_find_unique = N
+Avg_time_bt_find_unique = N
+The timer values for bt_find_unique_traverse are:
+Num_bt_find_unique_traverse = N
+Total_time_bt_find_unique_traverse = N
+Max_time_bt_find_unique_traverse = N
+Avg_time_bt_find_unique_traverse = N
+The timer values for bt_range_search are:
+Num_bt_range_search = N
+Total_time_bt_range_search = N
+Max_time_bt_range_search = N
+Avg_time_bt_range_search = N
+The timer values for bt_range_search_traverse are:
+Num_bt_range_search_traverse = N
+Total_time_bt_range_search_traverse = N
+Max_time_bt_range_search_traverse = N
+Avg_time_bt_range_search_traverse = N
+The timer values for bt_insert are:
+Num_bt_insert = N
+Total_time_bt_insert = N
+Max_time_bt_insert = N
+Avg_time_bt_insert = N
+The timer values for bt_insert_traverse are:
+Num_bt_insert_traverse = N
+Total_time_bt_insert_traverse = N
+Max_time_bt_insert_traverse = N
+Avg_time_bt_insert_traverse = N
+The timer values for bt_delete_obj are:
+Num_bt_delete_obj = N
+Total_time_bt_delete_obj = N
+Max_time_bt_delete_obj = N
+Avg_time_bt_delete_obj = N
+The timer values for bt_delete_obj_traverse are:
+Num_bt_delete_obj_traverse = N
+Total_time_bt_delete_obj_traverse = N
+Max_time_bt_delete_obj_traverse = N
+Avg_time_bt_delete_obj_traverse = N
+The timer values for bt_mvcc_delete are:
+Num_bt_mvcc_delete = N
+Total_time_bt_mvcc_delete = N
+Max_time_bt_mvcc_delete = N
+Avg_time_bt_mvcc_delete = N
+The timer values for bt_mvcc_delete_traverse are:
+Num_bt_mvcc_delete_traverse = N
+Total_time_bt_mvcc_delete_traverse = N
+Max_time_bt_mvcc_delete_traverse = N
+Avg_time_bt_mvcc_delete_traverse = N
+The timer values for bt_mark_delete are:
+Num_bt_mark_delete = N
+Total_time_bt_mark_delete = N
+Max_time_bt_mark_delete = N
+Avg_time_bt_mark_delete = N
+The timer values for bt_mark_delete_traverse are:
+Num_bt_mark_delete_traverse = N
+Total_time_bt_mark_delete_traverse = N
+Max_time_bt_mark_delete_traverse = N
+Avg_time_bt_mark_delete_traverse = N
+The timer values for bt_undo_insert are:
+Num_bt_undo_insert = N
+Total_time_bt_undo_insert = N
+Max_time_bt_undo_insert = N
+Avg_time_bt_undo_insert = N
+The timer values for bt_undo_insert_traverse are:
+Num_bt_undo_insert_traverse = N
+Total_time_bt_undo_insert_traverse = N
+Max_time_bt_undo_insert_traverse = N
+Avg_time_bt_undo_insert_traverse = N
+The timer values for bt_undo_delete are:
+Num_bt_undo_delete = N
+Total_time_bt_undo_delete = N
+Max_time_bt_undo_delete = N
+Avg_time_bt_undo_delete = N
+The timer values for bt_undo_delete_traverse are:
+Num_bt_undo_delete_traverse = N
+Total_time_bt_undo_delete_traverse = N
+Max_time_bt_undo_delete_traverse = N
+Avg_time_bt_undo_delete_traverse = N
+The timer values for bt_undo_mvcc_delete are:
+Num_bt_undo_mvcc_delete = N
+Total_time_bt_undo_mvcc_delete = N
+Max_time_bt_undo_mvcc_delete = N
+Avg_time_bt_undo_mvcc_delete = N
+The timer values for bt_undo_mvcc_delete_traverse are:
+Num_bt_undo_mvcc_delete_traverse = N
+Total_time_bt_undo_mvcc_delete_traverse = N
+Max_time_bt_undo_mvcc_delete_traverse = N
+Avg_time_bt_undo_mvcc_delete_traverse = N
+The timer values for bt_vacuum are:
+Num_bt_vacuum = N
+Total_time_bt_vacuum = N
+Max_time_bt_vacuum = N
+Avg_time_bt_vacuum = N
+The timer values for bt_vacuum_traverse are:
+Num_bt_vacuum_traverse = N
+Total_time_bt_vacuum_traverse = N
+Max_time_bt_vacuum_traverse = N
+Avg_time_bt_vacuum_traverse = N
+The timer values for bt_vacuum_insid are:
+Num_bt_vacuum_insid = N
+Total_time_bt_vacuum_insid = N
+Max_time_bt_vacuum_insid = N
+Avg_time_bt_vacuum_insid = N
+The timer values for bt_vacuum_insid_traverse are:
+Num_bt_vacuum_insid_traverse = N
+Total_time_bt_vacuum_insid_traverse = N
+Max_time_bt_vacuum_insid_traverse = N
+Avg_time_bt_vacuum_insid_traverse = N
+The timer values for vacuum_master are:
+Num_vacuum_master = N
+Total_time_vacuum_master = N
+Max_time_vacuum_master = N
+Avg_time_vacuum_master = N
+The timer values for vacuum_job are:
+Num_vacuum_job = N
+Total_time_vacuum_job = N
+Max_time_vacuum_job = N
+Avg_time_vacuum_job = N
+The timer values for vacuum_worker_process_log are:
+Num_vacuum_worker_process_log = N
+Total_time_vacuum_worker_process_log = N
+Max_time_vacuum_worker_process_log = N
+Avg_time_vacuum_worker_process_log = N
+The timer values for vacuum_worker_execute are:
+Num_vacuum_worker_execute = N
+Total_time_vacuum_worker_execute = N
+Max_time_vacuum_worker_execute = N
+Avg_time_vacuum_worker_execute = N
+Time_get_snapshot_acquire_time = N
+Count_get_snapshot_retry = N
+Time_tran_complete_time = N
+The timer values for compute_oldest_visible are:
+Num_compute_oldest_visible = N
+Total_time_compute_oldest_visible = N
+Max_time_compute_oldest_visible = N
+Avg_time_compute_oldest_visible = N
+Count_get_oldest_mvcc_retry = N
+Data_page_buffer_hit_ratio = N
+Log_page_buffer_hit_ratio = N
+Vacuum_data_page_buffer_hit_ratio = N
+Vacuum_page_efficiency_ratio = N
+Vacuum_page_fetch_ratio = N
+Data_page_fix_lock_acquire_time_msec = N
+Data_page_fix_hold_acquire_time_msec = N
+Data_page_fix_acquire_time_msec = N
+Data_page_allocate_time_ratio = N
+Data_page_total_promote_success = N
+Data_page_total_promote_fail = N
+Data_page_total_promote_time_msec = N
+Num_unfix_void_to_private_top = N
+Num_unfix_void_to_private_mid = N
+Num_unfix_void_to_shared_mid = N
+Num_unfix_lruN_private_to_shared_mid = N
+Num_unfix_lruN_private_to_shared_mid = N
+Num_unfix_lruN_private_to_shared_mid = N
+Num_unfix_lruN_private_keep = N
+Num_unfix_lruN_shared_keep = N
+Num_unfix_lruN_private_to_top = N
+Num_unfix_lruN_shared_to_top = N
+Num_unfix_lruN_private_to_top = N
+Num_unfix_lruN_shared_to_top = N
+Num_unfix_lruN_private_keep = N
+Num_unfix_lruN_shared_keep = N
+Num_unfix_void_to_private_mid_vacuum = N
+Num_unfix_lruN_any_keep_vacuum = N
+Num_unfix_lruN_any_keep_vacuum = N
+Num_unfix_lruN_any_keep_vacuum = N
+Num_unfix_void_aout_found = N
+Num_unfix_void_aout_not_found = N
+Num_unfix_void_aout_found_vacuum = N
+Num_unfix_void_aout_not_found_vacuum = N
+Num_data_page_hash_anchor_waits = N
+Time_data_page_hash_anchor_wait = N
+The timer values for flush_collect are:
+Num_flush_collect = N
+Total_time_flush_collect = N
+Max_time_flush_collect = N
+Avg_time_flush_collect = N
+The timer values for flush_flush are:
+Num_flush_flush = N
+Total_time_flush_flush = N
+Max_time_flush_flush = N
+Avg_time_flush_flush = N
+The timer values for flush_sleep are:
+Num_flush_sleep = N
+Total_time_flush_sleep = N
+Max_time_flush_sleep = N
+Avg_time_flush_sleep = N
+The timer values for flush_collect_per_page are:
+Num_flush_collect_per_page = N
+Total_time_flush_collect_per_page = N
+Max_time_flush_collect_per_page = N
+Avg_time_flush_collect_per_page = N
+The timer values for flush_flush_per_page are:
+Num_flush_flush_per_page = N
+Total_time_flush_flush_per_page = N
+Max_time_flush_flush_per_page = N
+Avg_time_flush_flush_per_page = N
+Num_data_page_writes = N
+Num_data_page_dirty_to_post_flush = N
+Num_data_page_skipped_flush = N
+Num_data_page_skipped_flush_need_wal = N
+Num_data_page_skipped_flush_already_flushed = N
+Num_data_page_skipped_flush_fixed_or_hot = N
+The timer values for compensate_flush are:
+Num_compensate_flush = N
+Total_time_compensate_flush = N
+Max_time_compensate_flush = N
+Avg_time_compensate_flush = N
+The timer values for assign_direct_bcb are:
+Num_assign_direct_bcb = N
+Total_time_assign_direct_bcb = N
+Max_time_assign_direct_bcb = N
+Avg_time_assign_direct_bcb = N
+The timer values for wake_flush_waiter are:
+Num_wake_flush_waiter = N
+Total_time_wake_flush_waiter = N
+Max_time_wake_flush_waiter = N
+Avg_time_wake_flush_waiter = N
+The timer values for alloc_bcb are:
+Num_alloc_bcb = N
+Total_time_alloc_bcb = N
+Max_time_alloc_bcb = N
+Avg_time_alloc_bcb = N
+The timer values for alloc_bcb_search_victim are:
+Num_alloc_bcb_search_victim = N
+Total_time_alloc_bcb_search_victim = N
+Max_time_alloc_bcb_search_victim = N
+Avg_time_alloc_bcb_search_victim = N
+The timer values for alloc_bcb_cond_wait_high_prio are:
+Num_alloc_bcb_cond_wait_high_prio = N
+Total_time_alloc_bcb_cond_wait_high_prio = N
+Max_time_alloc_bcb_cond_wait_high_prio = N
+Avg_time_alloc_bcb_cond_wait_high_prio = N
+The timer values for alloc_bcb_cond_wait_low_prio are:
+Num_alloc_bcb_cond_wait_low_prio = N
+Total_time_alloc_bcb_cond_wait_low_prio = N
+Max_time_alloc_bcb_cond_wait_low_prio = N
+Avg_time_alloc_bcb_cond_wait_low_prio = N
+Num_alloc_bcb_prioritize_vacuum = N
+Num_victim_use_invalid_bcb = N
+The timer values for alloc_bcb_get_victim_search_own_private_list are:
+Num_alloc_bcb_get_victim_search_own_private_list = N
+Total_time_alloc_bcb_get_victim_search_own_private_list = N
+Max_time_alloc_bcb_get_victim_search_own_private_list = N
+Avg_time_alloc_bcb_get_victim_search_own_private_list = N
+The timer values for alloc_bcb_get_victim_search_others_private_list are:
+Num_alloc_bcb_get_victim_search_others_private_list = N
+Total_time_alloc_bcb_get_victim_search_others_private_list = N
+Max_time_alloc_bcb_get_victim_search_others_private_list = N
+Avg_time_alloc_bcb_get_victim_search_others_private_list = N
+The timer values for alloc_bcb_get_victim_search_shared_list are:
+Num_alloc_bcb_get_victim_search_shared_list = N
+Total_time_alloc_bcb_get_victim_search_shared_list = N
+Max_time_alloc_bcb_get_victim_search_shared_list = N
+Avg_time_alloc_bcb_get_victim_search_shared_list = N
+Num_victim_assign_direct_vacuum_void = N
+Num_victim_assign_direct_vacuum_lru = N
+Num_victim_assign_direct_flush = N
+Num_victim_assign_direct_panic = N
+Num_victim_assign_direct_adjust_lru = N
+Num_victim_assign_direct_adjust_lru_to_vacuum = N
+Num_victim_assign_direct_search_for_flush = N
+Num_victim_shared_lru_success = N
+Num_victim_own_private_lru_success = N
+Num_victim_other_private_lru_success = N
+Num_victim_shared_lru_fail = N
+Num_victim_own_private_lru_fail = N
+Num_victim_other_private_lru_fail = N
+Num_victim_all_lru_fail = N
+Num_victim_get_from_lru = N
+Num_victim_get_from_lru_was_empty = N
+Num_victim_get_from_lru_fail = N
+Num_victim_get_from_lru_bad_hint = N
+Num_lfcq_prv_get_total_calls = N
+Num_lfcq_prv_get_empty = N
+Num_lfcq_prv_get_big = N
+Num_lfcq_shr_get_total_calls = N
+Num_lfcq_shr_get_empty = N
+The timer values for DWB_flush_block are:
+Num_DWB_flush_block = N
+Total_time_DWB_flush_block = N
+Max_time_DWB_flush_block = N
+Avg_time_DWB_flush_block = N
+The timer values for DWB_file_sync_helper are:
+Num_DWB_file_sync_helper = N
+Total_time_DWB_file_sync_helper = N
+Max_time_DWB_file_sync_helper = N
+Avg_time_DWB_file_sync_helper = N
+The timer values for DWB_flush_block_cond_wait are:
+Num_DWB_flush_block_cond_wait = N
+Total_time_DWB_flush_block_cond_wait = N
+Max_time_DWB_flush_block_cond_wait = N
+Avg_time_DWB_flush_block_cond_wait = N
+The timer values for DWB_flush_block_sort are:
+Num_DWB_flush_block_sort = N
+Total_time_DWB_flush_block_sort = N
+Max_time_DWB_flush_block_sort = N
+Avg_time_DWB_flush_block_sort = N
+The timer values for DWB_decache_pages_after_write are:
+Num_DWB_decache_pages_after_write = N
+Total_time_DWB_decache_pages_after_write = N
+Max_time_DWB_decache_pages_after_write = N
+Avg_time_DWB_decache_pages_after_write = N
+The timer values for DWB_wait_flush_block are:
+Num_DWB_wait_flush_block = N
+Total_time_DWB_wait_flush_block = N
+Max_time_DWB_wait_flush_block = N
+Avg_time_DWB_wait_flush_block = N
+The timer values for DWB_wait_file_sync_helper are:
+Num_DWB_wait_file_sync_helper = N
+Total_time_DWB_wait_file_sync_helper = N
+Max_time_DWB_wait_file_sync_helper = N
+Avg_time_DWB_wait_file_sync_helper = N
+The timer values for DWB_flush_force are:
+Num_DWB_flush_force = N
+Total_time_DWB_flush_force = N
+Max_time_DWB_flush_force = N
+Avg_time_DWB_flush_force = N
+The timer values for Log_LZN_compress are:
+Num_Log_LZN_compress = N
+Total_time_Log_LZN_compress = N
+Max_time_Log_LZN_compress = N
+Avg_time_Log_LZN_compress = N
+The timer values for Log_LZN_decompress are:
+Num_Log_LZN_decompress = N
+Total_time_Log_LZN_decompress = N
+Max_time_Log_LZN_decompress = N
+Avg_time_Log_LZN_decompress = N
+Num_alloc_bcb_wait_threads_high_priority = N
+Num_alloc_bcb_wait_threads_low_priority = N
+Num_flushed_bcbs_wait_for_direct_victim = N
+Num_lfcq_big_private_lists = N
+Num_lfcq_private_lists = N
+Num_lfcq_shared_lists = N
+Num_data_page_avoid_dealloc = N
+Num_data_page_avoid_victim = N
+Num_request_concurrency_total = N
+Num_request_concurrency_target = N
+Num_request_concurrency_busy = N
+Num_request_worker_total = N
+Num_request_worker_target = N
+Num_request_worker_busy = N
+The timer values for Log_redo_async are:
+Num_Log_redo_async = N
+Total_time_Log_redo_async = N
+Max_time_Log_redo_async = N
+Avg_time_Log_redo_async = N
+The timer values for Log_redo_func_exec are:
+Num_Log_redo_func_exec = N
+Total_time_Log_redo_func_exec = N
+Max_time_Log_redo_func_exec = N
+Avg_time_Log_redo_func_exec = N
+The timer values for Regu_regu_eval_time_msec are:
+Num_Regu_regu_eval_time_msec = N
+Total_time_Regu_regu_eval_time_msec = N
+Max_time_Regu_regu_eval_time_msec = N
+Avg_time_Regu_regu_eval_time_msec = N
+Num_regu_fetches = N
+Num_regu_ioreads = N
+Num_regu_call_evals = N
+Num_data_page_fix_ext:
+Num_data_page_promote_ext:
+Num_data_page_promote_time_ext:
+Num_data_page_unfix_ext:
+Time_data_page_lock_acquire_time:
+Time_data_page_hold_acquire_time:
+Time_data_page_fix_acquire_time:
+Num_mvcc_snapshot_ext:
+Time_obj_lock_acquire_time:
+Thread_stats_counters_timers:
+Thread_pgbuf_daemon_stats_counters_timers:
+Num_dwb_flushed_block_volumes:
+Thread_loaddb_stats_counters_timers:

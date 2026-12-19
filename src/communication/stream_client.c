@@ -113,3 +113,19 @@ stream_kind_client_authorize (int kind, const char *config, int config_len)
 
   return stream_client_kind_table ()[kind].authorize (config, config_len);
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/*
+ * stream_kind_client_unit_test_forget () - Forget the client half of a kind a consumer of the library registered at
+ *                                          load
+ *   kind(in): STREAM_KIND_*
+ */
+void
+stream_kind_client_unit_test_forget (int kind)
+{
+  stream_kind_client_desc none = { false, NULL };
+
+  stream_client_kind_table ()[kind] = none;
+  stream_client_kind_registered ()[kind] = false;
+}
+#endif

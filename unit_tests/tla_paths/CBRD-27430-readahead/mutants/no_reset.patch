@@ -1,0 +1,15 @@
+diff --git a/src/broker/cas_network.c b/src/broker/cas_network.c
+index 27c8fdd948..6e39732565 100644
+--- a/src/broker/cas_network.c
++++ b/src/broker/cas_network.c
+@@ -578,10 +578,6 @@ net_session_reset (void)
+   unset_net_timeout_flag ();
+   net_timeout = NET_DEFAULT_TIMEOUT;
+ #if defined (SERVER_MODE)
+-  FREE_MEM (net_read_ahead);
+-  net_read_ahead_size = 0;
+-  net_read_ahead_pos = 0;
+-  net_read_ahead_len = 0;
+ #endif
+ }
+ 

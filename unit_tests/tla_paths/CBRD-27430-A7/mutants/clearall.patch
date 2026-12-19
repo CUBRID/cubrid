@@ -1,0 +1,23 @@
+diff --git a/src/transaction/transaction_cl.c b/src/transaction/transaction_cl.c
+--- a/src/transaction/transaction_cl.c
++++ b/src/transaction/transaction_cl.c
+@@ -485,7 +485,8 @@
+   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
+     {
+       ws_clear_all_hints (retain_lock, error_code == NO_ERROR);
+-      er_stack_clear_above (csc_er_stack_floor ());
++      /* mutant clearall */
++      er_stack_clear_above (0);
+     }
+ 
+   /* allow triggers AFTER the commit */
+@@ -615,7 +616,8 @@
+   /* Increment snapshot version in work space */
+   ws_increment_mvcc_snapshot_version ();
+ 
+-  er_stack_clear_above (csc_er_stack_floor ());
++  /* mutant clearall: the clear-all reaches below the dispatch's floor */
++  er_stack_clear_above (0);
+ 
+   if (error_code == NO_ERROR)
+     {

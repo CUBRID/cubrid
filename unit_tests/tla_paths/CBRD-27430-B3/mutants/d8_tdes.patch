@@ -1,0 +1,99 @@
+diff --git a/src/compat/db.h b/src/compat/db.h
+index 0bb8f3d9..bd93254f 100644
+--- a/src/compat/db.h
++++ b/src/compat/db.h
+@@ -110,7 +110,10 @@ extern CUB_THREAD_LOCAL int db_Disable_modifications;
+  * is the server's (logtb_disable_update), which the transaction's gate is seeded from. */
+ #if defined (SERVER_MODE)
+ #define db_Client_disable_modifications (csc_db ()->disable_modifications)
++extern int db_d8_tdes_gate (void);
++#define db_Client_gate_d8 (db_Client_disable_modifications + db_d8_tdes_gate ())
+ #else
++#define db_Client_gate_d8 db_Client_disable_modifications
+ #define db_Client_disable_modifications db_Disable_modifications
+ #endif
+ 
+@@ -171,14 +174,14 @@ extern char db_Program_name[];
+ /* CHECK MODIFICATION */
+ #define CHECK_MODIFICATION_VOID()                                            \
+   do {                                                                       \
+-    if (db_Client_disable_modifications) {                                          \
++    if (db_Client_gate_d8) {                                          \
+       er_set(ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DB_NO_MODIFICATIONS, 0);   \
+       return;                                                                \
+     }                                                                        \
+   } while (0)
+ 
+ #define CHECK_MODIFICATION_AND_RETURN_EXPR(return_expr_)                     \
+-  if (db_Client_disable_modifications) {                                            \
++  if (db_Client_gate_d8) {                                            \
+     er_set(ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DB_NO_MODIFICATIONS, 0);     \
+     return (return_expr_);                                                   \
+   }
+@@ -198,7 +201,7 @@ extern char db_Program_name[];
+   error = NO_ERROR;
+ #else /* SA_MODE */
+ #define CHECK_MODIFICATION_NO_RETURN(error)                                  \
+-  if (db_Client_disable_modifications) {                                            \
++  if (db_Client_gate_d8) {                                            \
+     er_set(ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DB_NO_MODIFICATIONS, 0);     \
+     er_log_debug (ARG_FILE_LINE, "db_Disable_modification = %d\n",           \
+ 		  db_Client_disable_modifications);                                  \
+diff --git a/src/compat/db_admin.c b/src/compat/db_admin.c
+index 45c9fc18..d7e711ad 100644
+--- a/src/compat/db_admin.c
++++ b/src/compat/db_admin.c
+@@ -1128,6 +1128,15 @@ db_ping_server (int client_val, int *server_val)
+  *
+  * NOTE: This function will change 'db_Disable_modifications'.
+  */
++#if defined (SERVER_MODE)
++extern int logtb_is_tran_modification_disabled (THREAD_ENTRY * thread_p);
++int
++db_d8_tdes_gate (void)
++{
++  return logtb_is_tran_modification_disabled (NULL);
++}
++#endif
++
+ int
+ db_disable_modification (void)
+ {
+diff --git a/src/transaction/boot_cl.c b/src/transaction/boot_cl.c
+index 9a15eefd..a16aec49 100644
+--- a/src/transaction/boot_cl.c
++++ b/src/transaction/boot_cl.c
+@@ -1213,7 +1213,7 @@ boot_restart_client (BOOT_CLIENT_CREDENTIAL * client_credential)
+ #endif /* !WINDOWS && !SERVER_MODE */
+ 
+   /* read only mode? */
+-  if (prm_get_bool_value (PRM_ID_READ_ONLY_MODE) || BOOT_READ_ONLY_CLIENT_TYPE (client_credential->client_type))
++  if (false)
+     {
+       db_disable_modification ();
+     }
+@@ -1301,7 +1301,8 @@ boot_resume_client (BOOT_CLIENT_CREDENTIAL * client_credential, const char *pass
+ 
+   /* the new connection's broker may be of another access mode than the one the session was made through */
+   db_set_client_type (client_credential->client_type);
+-  db_Client_disable_modifications =
++  if (false)
++    db_Client_disable_modifications =
+     (prm_get_bool_value (PRM_ID_READ_ONLY_MODE) || BOOT_READ_ONLY_CLIENT_TYPE (client_credential->client_type)) ? 1 : 0;
+ 
+   error_code = au_login (client_credential->get_db_user (), password, true);
+diff --git a/src/transaction/log_tran_table.c b/src/transaction/log_tran_table.c
+index 1e2fe838..a9d70a22 100644
+--- a/src/transaction/log_tran_table.c
++++ b/src/transaction/log_tran_table.c
+@@ -1668,6 +1668,10 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+     {
+       tdes->disable_modifications = 0;
+     }
++  else if (BOOT_READ_ONLY_CLIENT_TYPE (tdes->client.client_type))
++    {
++      tdes->disable_modifications = 1;
++    }
+   else
+     {
+       tdes->disable_modifications = db_Disable_modifications;

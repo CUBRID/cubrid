@@ -52,6 +52,7 @@
 #include "network_interface_cl.h"
 #include "locator_cl.h"
 #include "db_json.hpp"
+#include "release_string.h"
 
 #include "dbtype.h"
 
@@ -62,11 +63,13 @@
 #include <cas_cci.h>
 #include <broker_cas_protocol.h>	/* CAS_*_DBMS_* values returned by cci_get_dbms_type */
 #include "shard_key.h"		/* the engine's LOB u_types, which cas_cci.h names otherwise or lacks */
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 extern "C"
 {
-  extern int parser_function_code;
-  extern size_t json_table_column_count;
+  extern CSQL_PARSER_TLS int parser_function_code;
+  extern CSQL_PARSER_TLS size_t json_table_column_count;
 }
 
 #define PT_NAMES_HASH_SIZE                50
@@ -1356,7 +1359,12 @@ pt_bind_scope (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind_arg)
 		    }
 
 		  /* remote table's column list */
+#if defined (SERVER_MODE) && !defined (CUB_ADDRESS_SANITIZER)
+		  /* memory_wrapper.hpp makes new the noexcept file/line form, which returns NULL */
+		  rmt_tbl_cols = new S_REMOTE_TBL_COLS;
+#else
 		  rmt_tbl_cols = new (std::nothrow) S_REMOTE_TBL_COLS;
+#endif
 		  if (rmt_tbl_cols == NULL)
 		    {
 		      PT_ERRORf (parser, table, "Failed to get column information for memory allocation error",
@@ -6359,7 +6367,7 @@ static int
 pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_REMOTE_TBL_COLS * rmt_tbl_cols,
 				 bool star_removed)
 {
-  int req = -1, conn = -1, col_cnt, err = ER_DBLINK, i;
+  int req = -1, conn = -1, col_cnt, err = ER_DBLINK, i, dbms_type;
   T_CCI_ERROR cci_error;
   T_CCI_COL_INFO *col_info;
   T_CCI_CUBRID_STMT stmt_type;
@@ -6428,6 +6436,20 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
   if (conn < 0)
     {
       goto set_parser_error;
+    }
+
+  /* a CUBRID remote of an earlier release is refused here as the executor refuses it; a vendor gateway passes */
+  dbms_type = cci_get_dbms_type (conn);
+  if (dbms_type == CAS_DBMS_CUBRID || dbms_type == CAS_PROXY_DBMS_CUBRID)
+    {
+      char remote_rel[64] = { 0, };
+
+      if (cci_get_db_version (conn, remote_rel, sizeof (remote_rel)) < 0 || rel_is_earlier_release (remote_rel))
+	{
+	  snprintf (cci_error.err_msg, sizeof (cci_error.err_msg), "remote CUBRID %s is older than this server (%s)",
+		    remote_rel[0] != '\0' ? remote_rel : "of an unknown release", rel_build_number ());
+	  goto set_parser_error;
+	}
     }
 
   if (table_name != NULL)

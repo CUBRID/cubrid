@@ -47,4 +47,9 @@ extern int stream_kind_client_check_driver_open (int kind);
 /* Run the kind's authorize; a kind with none is refused, since the question was never answered. */
 extern int stream_kind_client_authorize (int kind, const char *config, int config_len);
 
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* Forgets the client half of a kind, so a unit test registers a consumer of its own under that number. */
+extern void stream_kind_client_unit_test_forget (int kind);
+#endif
+
 #endif /* _STREAM_CLIENT_H_ */

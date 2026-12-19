@@ -1,0 +1,17 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index e7e8cb0618..bd7f3b25b8 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -8181,8 +8181,10 @@ stream_from_read_open (int stream_kind, const char *config, int config_len, int
+   RETURN_IF_STMT_FAIL_REFUSED (NET_SERVER_STREAM_READ_OPEN, stream_fold_error (er_errid ()));
+   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_STREAM_READ_OPEN);
+ 
+-  rc = xstream_read_open (thread_p, stream_kind, config, config_len, first_max, flags, buf, &reply_nread, reply_flags,
+-			  handle);
++  /* mutant gate_read */
++  rc = modification_is_refused (thread_p) ? ER_DB_NO_MODIFICATIONS
++    : xstream_read_open (thread_p, stream_kind, config, config_len, first_max, flags, buf, &reply_nread, reply_flags,
++			 handle);
+ 
+   exit_server (*thread_p);
+ 

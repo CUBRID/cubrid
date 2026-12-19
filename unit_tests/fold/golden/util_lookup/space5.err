@@ -1,0 +1,11 @@
+spacedb: Display usage/free space of the database.
+usage: cubrid spacedb [OPTION] database-name
+valid options:
+ -o, --output-file=FILE redirect output messages to FILE; default: none
+ -S, --SA-mode stand-alone mode execution
+ -C, --CS-mode client-server mode execution
+ --size-unit={PAGE|M|G|T|H}
+ set the display unit (page, mega, giga, tera, human readable); default: H
+ -s, --summarize display only a summary for each volume purpose
+ -p, --purpose display the used size of each purpose(data/index/temp) of each volume
+ --dba-password=PASS password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given

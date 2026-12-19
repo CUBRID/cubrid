@@ -1,0 +1,39 @@
+diff --git a/src/executables/csql_wire.c b/src/executables/csql_wire.c
+index cb37626951..9cb7ebc999 100644
+--- a/src/executables/csql_wire.c
++++ b/src/executables/csql_wire.c
+@@ -1382,25 +1382,6 @@ wire_roundtrip (wire_body * b, bool replay)
+   memset (head + 4, 0xff, 4);
+ 
+   pthread_mutex_lock (&wire_Cancel_mutex);
+-  while (wire_Cancel_inflight)
+-    {
+-      pthread_cond_wait (&wire_Cancel_cv, &wire_Cancel_mutex);
+-    }
+-  if (wire_Cancel_thread_up)
+-    {
+-      for (;;)
+-	{
+-	  if (sem_trywait (&wire_Cancel_sem) == 0)
+-	    {
+-	      continue;
+-	    }
+-	  if (errno == EINTR)
+-	    {
+-	      continue;
+-	    }
+-	  break;
+-	}
+-    }
+   wire_Next_gen = (wire_Next_gen <= 0 || wire_Next_gen >= INT_MAX) ? 1 : wire_Next_gen + 1;
+   wire_Active_gen = wire_Next_gen;
+   pthread_mutex_unlock (&wire_Cancel_mutex);
+@@ -2172,7 +2153,7 @@ wire_cancel_send (void)
+ 		  UNIT_TEST_STEP ("wire.cancel.sent");
+ 		  cubconn::adoption::msg_header rheader;
+ 		  cubconn::adoption::cancel_reply_body rbody;
+-		  if (wire_read_exact (fd, &rheader, sizeof (rheader)) == NO_ERROR
++		  if (false && wire_read_exact (fd, &rheader, sizeof (rheader)) == NO_ERROR
+ 		      && rheader.magic == cubconn::adoption::PROTO_MAGIC
+ 		      && rheader.op == (unsigned int) cubconn::adoption::msg_op::CANCEL_REPLY
+ 		      && rheader.length == sizeof (rbody))

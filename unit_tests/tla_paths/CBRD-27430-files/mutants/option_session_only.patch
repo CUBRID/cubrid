@@ -1,0 +1,88 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2074,7 +2074,8 @@
+       desc_obj = make_desc_obj (g_uci->class_ptr, g_pre_alloc_varchar_size);
+     }
+ 
+-  while ((UNIT_TEST_STEP ("unload.s.fetch"), nobjects != nfetched) && (error_occurred == false))
++  extern void unld_hand_pump (void);
++  while ((UNIT_TEST_STEP ("unload.s.fetch"), unld_hand_pump (), nobjects != nfetched) && (error_occurred == false))
+     {
+       UNIT_TEST_STEP ("unload.s.fetching");
+       TIMER_BEGIN ((g_sampling_records >= 0), wi_fetch);
+@@ -2763,6 +2764,8 @@
+   er_context_p->register_thread_local ();
+ #endif
+ 
++  extern thread_local bool unld_hand_writer;
++  unld_hand_writer = csql_tool_files ();	/* option session_only */
+   while (UNIT_TEST_STEP ("unload.w.loop"), writer_thread_proc_terminate == false)
+     {
+       ret = flushing_write_blk_queue ();
+diff --git a/src/executables/unload_object_file.c b/src/executables/unload_object_file.c
+--- a/src/executables/unload_object_file.c
++++ b/src/executables/unload_object_file.c
+@@ -72,6 +72,35 @@
+ #include "unloaddb.h"
+ #include "util_func.h"
+ #include "fault_injection.h"
++#include "csql.h"
++#include <condition_variable>
++#include <mutex>
++
++/* option session_only: the writer hands its bytes to the session's thread, which sends them where it looks for one */
++static std::mutex unld_hand_mtx;
++static std::condition_variable unld_hand_cv;
++static const char *unld_hand_buf = NULL;
++static int unld_hand_len = 0;
++static bool unld_hand_done = false;
++static int unld_hand_res = -1;
++thread_local bool unld_hand_writer = false;
++
++void
++unld_hand_pump (void)
++{
++  std::unique_lock<std::mutex> l (unld_hand_mtx);
++  if (unld_hand_buf != NULL && !unld_hand_done && UNIT_TEST_CHOICE ("unload.pump", NULL, true))
++    {
++      const char *buf = unld_hand_buf;
++      int len = unld_hand_len;
++      l.unlock ();
++      int n = (int) util_server_write (g_fd_handle, buf, len);
++      l.lock ();
++      unld_hand_res = n;
++      unld_hand_done = true;
++      unld_hand_cv.notify_all ();
++    }
++}
+ #if defined (SERVER_MODE)
+ #include "utility.h"
+ #define UTIL_SERVER_TOOL_CONSOLE
+@@ -2400,7 +2429,25 @@
+ {
+ #if defined (SERVER_MODE)
+   /* the tool's own host's file when the tool is another host's: util_server_write () writes it all or fails */
+-  if (UNIT_TEST_CHOICE ("unload.write_error", buf, false) || util_server_write (g_fd_handle, buf, len) != len)
++  int written;
++  if (unld_hand_writer)
++    {
++      std::unique_lock<std::mutex> l (unld_hand_mtx);
++      unld_hand_buf = buf;
++      unld_hand_len = len;
++      unld_hand_done = false;
++      l.unlock ();
++      UNIT_TEST_STEP ("unload.w.hand");
++      l.lock ();
++      unld_hand_cv.wait (l, [] { return unld_hand_done; });
++      unld_hand_buf = NULL;
++      written = unld_hand_res;
++    }
++  else
++    {
++      written = (int) util_server_write (g_fd_handle, buf, len);
++    }
++  if (UNIT_TEST_CHOICE ("unload.write_error", buf, false) || written != len)
+     {
+       /* the newline ends a progress line of -v on the screen; the utility log takes the message alone */
+       fprintf (stderr, "\n");

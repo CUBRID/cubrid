@@ -1,0 +1,16 @@
+diff --git a/src/method/query_method.cpp b/src/method/query_method.cpp
+--- a/src/method/query_method.cpp
++++ b/src/method/query_method.cpp
+@@ -285,7 +285,11 @@
+       er_stack_pop_and_keep_error ();
+     }
+ 
+-  db_on_server = save_on_server;
++  /* mutant err_keeps_hat: an error exit leaves the client hat on */
++  if (error == NO_ERROR)
++    {
++      db_on_server = save_on_server;
++    }
+   return error;
+ }
+ 

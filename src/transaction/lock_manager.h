@@ -132,6 +132,9 @@ struct lk_entry
   int transient_scope;		/* depth of the statement scope that counted them, 0 when none did */
   bool shared_requested;	/* a request on this entry asked for S: the holder read the object and decided */
   LOCK escalated_from;		/* class mode before this statement's escalation, to lower back to; else NULL_LOCK */
+  OID key_oid;			/* a class or root class entry: the class, also while the entry has no resource */
+  bool is_fastpath;		/* a weak class lock kept only in its transaction's hold list: res_head is NULL */
+  bool holds_close_count;	/* the entry holds one count of its class in lk_Fp_close_count */
 #else				/* not SERVER_MODE */
   int dummy;
 #endif				/* not SERVER_MODE */
@@ -281,7 +284,19 @@ extern void lock_deferred_wake_mark (THREAD_ENTRY * thread_p, int tran_index);
 extern void lock_deferred_wake_clear (THREAD_ENTRY * thread_p, int tran_index);
 extern void lock_deferred_wake_on_row_write (THREAD_ENTRY * thread_p);
 extern void lock_deferred_wake_on_request_end (THREAD_ENTRY * thread_p);
+extern void lock_nested_request_begin (THREAD_ENTRY * thread_p);
+extern void lock_nested_request_end (THREAD_ENTRY * thread_p);
 extern void lock_end_parallel_task (THREAD_ENTRY * thread_p, THREAD_ENTRY * reserver_p);
+#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
+extern bool bridge_lock_wakeup_deadlock_victim_aborted (int tran_index);
+extern void bridge_lock_deferred_wake_epochs (int tran_index, UINT64 * due, UINT64 * last);
+extern void bridge_lock_recheck_add_waited (THREAD_ENTRY * thread_p, MVCCID mvccid);
+extern int bridge_lock_fp_partition (const OID * class_oid);
+extern const void *bridge_lock_fp_tran_lock (int tran_index);
+extern void bridge_lock_fp_state (const OID * class_oid, int n, const int *tran_index, THREAD_ENTRY * const *threads,
+				  LOCK * fp, LOCK * shg, LOCK * shb, LOCK * wm, int *wpos, LOCK * n2, bool * flag,
+				  int *count, int *cnt);
+#endif
 extern bool lock_has_xlock_or_self_lock (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid);
 extern int lock_subclass (THREAD_ENTRY * thread_p, const OID * subclass_oid, const OID * superclass_oid, LOCK lock,
 			  int cond_flag);

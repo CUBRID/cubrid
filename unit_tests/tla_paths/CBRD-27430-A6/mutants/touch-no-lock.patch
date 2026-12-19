@@ -1,0 +1,23 @@
+diff --git a/src/object/authenticate_grant.cpp b/src/object/authenticate_grant.cpp
+index 5c2e220243..f906b5c2a8 100644
+--- a/src/object/authenticate_grant.cpp
++++ b/src/object/authenticate_grant.cpp
+@@ -35,6 +35,8 @@
+ #include "transaction_cl.h" /* tran_system_savepoint () */
+ #include "execute_schema.h" /* UNIQUE_PARTITION_SAVEPOINT_GRANT */
+ #include "fault_injection.h" /* UNIT_TEST_STEP */
++#include "xasl_cache.h"
++#include "thread_manager.hpp"
+ #include "set_object.h" /* set_free () */
+ #include "object_accessor.h" /* obj_inst_lock () */
+ #include "object_primitive.h"
+@@ -671,7 +673,8 @@ au_revoke_class (MOP user, MOP class_mop, DB_AUTH type, MOP drop_user)
+ 		      if (error == NO_ERROR)
+ 			{
+ 			  UNIT_TEST_STEP ("revoke.updated");
+-			  error = sm_touch_class (class_mop);
++			  /* mutant touch-no-lock: the plans are removed with no lock on the class */
++			  xcache_remove_by_oid (thread_get_thread_entry_info (), WS_OID (class_mop));
+ 			  if (error == NO_ERROR)
+ 			    {
+ 			      UNIT_TEST_STEP ("revoke.touched");

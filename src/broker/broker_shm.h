@@ -196,8 +196,8 @@ typedef enum t_con_status T_CON_STATUS;
 typedef INT64 int64_t;
 #endif
 
-typedef struct ip_info IP_INFO;
-struct ip_info
+typedef struct br_acl_ip_info BR_ACL_IP_INFO;
+struct br_acl_ip_info		/* renamed from ip_info: the tag collided with connection_sr.h in merged-server TUs (stage B1) */
 {
   unsigned char address_list[ACL_MAX_IP_COUNT * IP_BYTE_COUNT];
   time_t last_access_time[ACL_MAX_IP_COUNT];
@@ -210,7 +210,7 @@ struct access_list
   char dbname[ACL_MAX_DBNAME_LENGTH];
   char dbuser[ACL_MAX_DBUSER_LENGTH];
   char ip_files[LINE_MAX + 1];	/* reserve buffer for '\0' */
-  IP_INFO ip_info;
+  BR_ACL_IP_INFO ip_info;
 };
 
 typedef struct t_shard_conn_info T_SHARD_CONN_INFO;
@@ -626,6 +626,11 @@ struct t_shm_appl_server
   int max_string_length;
   int job_queue_size;
   int sql_log_max_size;
+  char sql_log_user[SQL_LOG_LIST_MAX];
+  char sql_log_client_ip[SQL_LOG_LIST_MAX];
+  /* counts broker_changer's changes of SQL_LOG, SQL_LOG_USER and SQL_LOG_CLIENT_IP: the broker's next copy of
+   * the conf for its sessions is the first of a new SQL_LOG setting (broker_direct.cpp config_snapshot) */
+  int sql_log_change_count;
   int long_query_time;		/* msec */
   int long_transaction_time;	/* msec */
   int max_prepared_stmt_count;
@@ -657,6 +662,24 @@ struct t_shm_appl_server
   T_APPL_SERVER_INFO as_info[APPL_SERVER_NUM_LIMIT];
 
   T_DB_SERVER unusable_databases[PAIR_LIST][UNUSABLE_DATABASE_MAX];
+
+  /* a DIRECT_HANDOFF broker has no CAS rows: what `cubrid broker status` shows of it, written by cub_broker */
+  INT64 brd_num_accepted;	/* clients taken for the db_info read */
+  INT64 brd_num_handoffs;	/* connections a server acknowledged */
+  INT64 brd_num_rejected;	/* clients turned away (ACL, job queue, no server, no slot, a server's refusal) */
+  INT64 brd_num_tx;
+  INT64 brd_num_qx;
+  INT64 brd_num_lt;
+  INT64 brd_num_lq;
+  INT64 brd_num_eq;
+  INT64 brd_num_select;
+  INT64 brd_num_insert;
+  INT64 brd_num_update;
+  INT64 brd_num_delete;
+  INT64 brd_num_qr_prepare;
+  INT64 brd_num_qr_execute;
+  INT64 brd_num_qr_fallback;
+  int brd_slots_used;		/* sessions that hold a slot */
 };
 
 /* shared memory information */

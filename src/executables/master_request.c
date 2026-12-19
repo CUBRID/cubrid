@@ -2296,6 +2296,9 @@ css_process_heartbeat_request (CSS_CONN_ENTRY * conn)
 	case SERVER_GET_EOF:
 	  css_process_get_eof (conn);
 	  break;
+	case SERVER_HA_GROUP_NOTICE:
+	  hb_resource_receive_group_notice (conn);
+	  break;
 	default:
 	  MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "receive unexpected request. (request:%d).\n", request);
 	  break;

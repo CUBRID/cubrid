@@ -1,0 +1,20 @@
+diff --git a/src/base/system_parameter.c b/src/base/system_parameter.c
+index 92df28e2..20221cc0 100644
+--- a/src/base/system_parameter.c
++++ b/src/base/system_parameter.c
+@@ -7478,8 +7478,13 @@ prm_load_by_section (INI_TABLE * ini, const char *section, bool ignore_section,
+ 	}
+ #endif /* !SERVER_MODE && !SA_MODE */
+ 
+-      /* SERVER_MODE loads the client-only parameters too: the folded client half reads them, with the values a
+-       * client reading this file had (session parameters seed every session's copy) */
++#if defined (SERVER_MODE)
++      /* mutant no_conf_load: the server skips the client-only parameters of the conf */
++      if (PRM_IS_FOR_CLIENT (prm) && !PRM_IS_FOR_SERVER (prm))
++	{
++	  continue;
++	}
++#endif /* SERVER_MODE */
+ 
+       if (reload && !PRM_IS_RELOADABLE (prm))
+ 	{

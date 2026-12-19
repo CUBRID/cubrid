@@ -1,0 +1,12 @@
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -291,7 +291,7 @@
+ 	{
+ 	  return true;
+ 	}
+-      if ((n < 0 && errno != EINTR) || logtb_is_interrupted_tran (thread_p, false, &continue_checking, w->tran_index))
++      if (n < 0 && errno != EINTR)	/* mutant no_abandon: the interrupt is not looked at */
+ 	{
+ 	  return false;
+ 	}

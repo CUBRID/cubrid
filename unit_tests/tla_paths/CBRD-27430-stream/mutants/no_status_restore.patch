@@ -1,0 +1,17 @@
+diff --git a/src/broker/cas_execute.c b/src/broker/cas_execute.c
+index b8def1b90d..c92a83c103 100644
+--- a/src/broker/cas_execute.c
++++ b/src/broker/cas_execute.c
+@@ -12435,11 +12435,7 @@ ux_stream_status_to_restore (void)
+   int status = stream_Status_to_restore;
+ 
+   stream_Status_to_restore = -1;
+-  if (status != CON_STATUS_OUT_TRAN || stream_from_holds_download () || hm_has_result_tied_to_tran ())
+-    {
+-      return -1;
+-    }
+-  return status;
++  return -1;			/* mutant no_status_restore */
+ }
+ 
+ /*

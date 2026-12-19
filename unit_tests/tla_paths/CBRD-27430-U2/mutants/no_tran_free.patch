@@ -1,0 +1,13 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2446,8 +2446,7 @@
+   if (tran_assigned)
+     {
+       /* the fetcher only read: its end gives its locks and the snapshot it took over back */
+-      (void) xtran_server_commit (entry_p, false);
+-      logtb_free_tran_index (entry_p, entry_p->tran_index);
++      /* mutant no_tran_free: the fetcher's transaction is left */
+     }
+   unload_Fetcher_entry = NULL;
+   unld_Main = NULL;

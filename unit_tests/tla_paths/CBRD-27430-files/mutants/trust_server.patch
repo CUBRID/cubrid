@@ -1,0 +1,16 @@
+diff --git a/src/executables/csql_wire.c b/src/executables/csql_wire.c
+--- a/src/executables/csql_wire.c
++++ b/src/executables/csql_wire.c
+@@ -326,11 +326,7 @@
+ 	  (void) unlink (body);
+ 	  return 0;
+ 	}
+-      if (cls != CSQL_WIRE_FILE_OUTPUT && (cls != CSQL_WIRE_FILE_INPUT || op == CAS_CSQL_FILE_REMOVE
+-					   || (op == CAS_CSQL_FILE_OPEN && arg1 != CAS_CSQL_FILE_O_READ)))
+-	{
+-	  return -EACCES;
+-	}
++      /* mutant trust_server: the tool does whatever operation the server names */
+       if (op == CAS_CSQL_FILE_REMOVE)
+ 	{
+ 	  return remove (body) == 0 ? 0 : -errno;

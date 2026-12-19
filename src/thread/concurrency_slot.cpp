@@ -25,6 +25,7 @@
 #include "server_support.h"
 #include "system_parameter.h"
 #include "error_manager.h"
+#include "fault_injection.h"
 
 #include <algorithm>
 #include <utility>
@@ -219,6 +220,9 @@ namespace cubthread
     , m_slot_count (0)
     , m_target_count (0)
     , m_wait_queue ()
+    , m_request_wait_queue ()
+    , m_request_entries ()
+    , m_completed_request_count (0)
     , m_slotless_wait_count (0)
     , m_mutex (&mtx)
   {
@@ -268,7 +272,8 @@ namespace cubthread
 	m_slot_count = concurrency;
 	for (; i < concurrency; i++)
 	  {
-	    release_slot (std::unique_ptr<concurrency_slot> (new concurrency_slot (this)), ulock);
+	    // a slot added for a waiter is handed to it
+	    release_slot (std::unique_ptr<concurrency_slot> (new concurrency_slot (this)), ulock, true);
 	  }
       }
     else if (m_slot_count > concurrency)
@@ -352,39 +357,88 @@ namespace cubthread
   bool
   concurrency_slot_pool::acquire_slot (cubthread::entry *thread_p, std::unique_lock<std::mutex> &ulock)
   {
+    return acquire_slot (thread_p, ulock, false);
+  }
+
+  bool
+  concurrency_slot_pool::acquire_slot (cubthread::entry *thread_p, std::unique_lock<std::mutex> &ulock, bool is_request)
+  {
     assert (thread_p);
     assert (!thread_p->m_slot);
     assert (ulock.owns_lock ());
 
     thread_resume_suspend_status saved_status;
+    std::chrono::time_point<std::chrono::steady_clock> arrived_at;
+    bool retry = false;
 
-    if (!m_available_slots.empty ())
+    while (true)
       {
-	thread_p->m_slot = std::move (m_available_slots.front ());
-	m_available_slots.pop ();
+	if (!m_available_slots.empty ())
+	  {
+	    thread_p->m_slot = std::move (m_available_slots.front ());
+	    m_available_slots.pop ();
 
-	assert (thread_p->m_slot);
-	thread_p->m_slot->set_holder_pool (this);
-	assert (thread_p->m_slot->get_owner_pool () && thread_p->m_slot->get_holder_pool ());
+	    assert (thread_p->m_slot);
+	    thread_p->m_slot->set_holder_pool (this);
+	    assert (thread_p->m_slot->get_owner_pool () && thread_p->m_slot->get_holder_pool ());
 
-	check_surplus_slots ();
-	return true;
-      }
+	    check_surplus_slots ();
+	    return true;
+	  }
 
-    // into waiting list
-    m_wait_queue.push_back (thread_p);
+	// into waiting list; a thread woken without a slot goes back to its place, so the queue stays in arrival order
+	if (!is_request)
+	  {
+	    if (retry)
+	      {
+		m_wait_queue.push_front (thread_p);
+	      }
+	    else
+	      {
+		m_wait_queue.push_back (thread_p);
+	      }
+	  }
+	else if (retry)
+	  {
+	    auto it = std::find_if (m_request_wait_queue.begin (), m_request_wait_queue.end (), [&arrived_at] (const auto &waiter)
+	    {
+	      return waiter.arrived_at > arrived_at;
+	    });
+	    m_request_wait_queue.insert (it, request_waiter { thread_p, arrived_at, std::chrono::steady_clock::now () });
+	  }
+	else
+	  {
+	    arrived_at = std::chrono::steady_clock::now ();
+	    m_request_wait_queue.push_back (request_waiter { thread_p, arrived_at, arrived_at });
+	  }
 
-    ulock.unlock ();
+	ulock.unlock ();
 
-    saved_status = thread_p->resume_status;
-    // a new wait, even when it follows the lock or queue wait of the same suspension; the caller stops the clock
-    thread_p->start_wait_clock ();
-    thread_p->resume_status = THREAD_CONCURRENCY_SLOT_SUSPENDED;
+	saved_status = thread_p->resume_status;
+	if (!retry)
+	  {
+	    // a new wait, even when it follows the lock or queue wait of the same suspension; the caller stops the clock
+	    thread_p->start_wait_clock ();
+	  }
+	thread_p->resume_status = THREAD_CONCURRENCY_SLOT_SUSPENDED;
+	UNIT_TEST_STEP_UNLOCKED ("slot.wait", &thread_p->th_entry_lock);
 
-    // wait until the wakeup predicate is true
-    while (thread_p->resume_status == THREAD_CONCURRENCY_SLOT_SUSPENDED)
-      {
-	pthread_cond_wait (&thread_p->wakeup_cond, &thread_p->th_entry_lock);
+	// wait until the wakeup predicate is true
+	while (thread_p->resume_status == THREAD_CONCURRENCY_SLOT_SUSPENDED)
+	  {
+	    pthread_cond_wait (&thread_p->wakeup_cond, &thread_p->th_entry_lock);
+	  }
+	UNIT_TEST_STEP_UNLOCKED ("slot.woken", &thread_p->th_entry_lock);
+
+	if (thread_p->resume_status != THREAD_CONCURRENCY_SLOT_RESUMED || thread_p->m_slot)
+	  {
+	    break;
+	  }
+
+	// woken without a slot: the releaser left it in the pool, where a thread that entered meanwhile may have taken it
+	thread_p->resume_status = saved_status;
+	ulock.lock ();
+	retry = true;
       }
 
     // the restore is intentional. resume_status must preserve the result of the original wait
@@ -421,18 +475,134 @@ namespace cubthread
       }
 
     // remove myself from the waiter list
-    auto it = std::find (m_wait_queue.begin (), m_wait_queue.end (), thread_p);
-    if (it != m_wait_queue.end ())
+    if (is_request)
       {
-	m_wait_queue.erase (it);
+	auto it = std::find_if (m_request_wait_queue.begin (), m_request_wait_queue.end (), [thread_p] (const auto &waiter)
+	{
+	  return waiter.thread_p == thread_p;
+	});
+	if (it != m_request_wait_queue.end ())
+	  {
+	    m_request_wait_queue.erase (it);
+	  }
       }
     else
       {
-	// maybe I was removed in the release_slot loop as stale slot
+	auto it = std::find (m_wait_queue.begin (), m_wait_queue.end (), thread_p);
+	if (it != m_wait_queue.end ())
+	  {
+	    m_wait_queue.erase (it);
+	  }
+	else
+	  {
+	    // maybe I was removed in the release_slot loop as stale slot
+	  }
+      }
+
+    if (!m_available_slots.empty () && (!m_wait_queue.empty () || !m_request_wait_queue.empty ()))
+      {
+	// I was woken for the slot a releaser left in the pool: the next waiter is woken for it instead
+	std::unique_ptr<concurrency_slot> slot = std::move (m_available_slots.front ());
+	m_available_slots.pop ();
+	release_slot (std::move (slot), ulock);
       }
 
     ulock.unlock ();
     return false;
+  }
+
+  void
+  concurrency_slot_pool::enter_request (cubthread::entry *thread_p)
+  {
+    assert (thread_p && !thread_p->m_slot);
+
+    {
+      // slots come back every few tens of microseconds under load: after giving up the CPU once, most requests
+      // that found none start without a sleep and a wake
+      std::unique_lock<std::mutex> ulock (*m_mutex);
+      if (m_available_slots.empty ())
+	{
+	  ulock.unlock ();
+	  sched_yield ();
+	}
+    }
+
+    thread_p->lock ();
+    cubthread::entry::status old_status = thread_p->m_status;
+    thread_p->m_status = cubthread::entry::status::TS_WAIT;
+    {
+      std::unique_lock<std::mutex> ulock (*m_mutex);
+
+      m_request_entries.push_back (thread_p);
+      // an interrupted wait leaves the request without a slot, as an interrupted wait after a lock does
+      (void) acquire_slot (thread_p, ulock, true);
+    }
+    thread_p->m_status = old_status;
+    thread_p->stop_wait_clock ();
+    thread_p->unlock ();
+    UNIT_TEST_STEP ("enter.done");
+  }
+
+  void
+  concurrency_slot_pool::leave_request (cubthread::entry *thread_p)
+  {
+    thread_p->lock ();
+    std::unique_ptr<concurrency_slot> slot = std::move (thread_p->m_slot);
+    thread_p->m_slot = nullptr;
+    thread_p->unlock ();
+    UNIT_TEST_STEP ("leave.took");
+
+    {
+      std::unique_lock<std::mutex> ulock (*m_mutex);
+
+      // shortcut: a linear find, the list holds only this core's threads inside a request; keep the index in the
+      // entry when one core serves thousands of them
+      auto it = std::find (m_request_entries.begin (), m_request_entries.end (), thread_p);
+      assert (it != m_request_entries.end ());
+      if (it != m_request_entries.end ())
+	{
+	  *it = m_request_entries.back ();
+	  m_request_entries.pop_back ();
+	}
+      ++m_completed_request_count;
+
+      if (slot && slot->m_owner_pool == this)
+	{
+	  // where return_to_pool () ends for a slot whose owner is also its holder
+	  release_slot (std::move (slot), ulock);
+	  wakeup_workers (ulock);
+	}
+    }
+
+    if (slot)
+      {
+	slot->return_to_pool (std::move (slot));
+      }
+    UNIT_TEST_STEP ("leave.done");
+  }
+
+  bool
+  concurrency_slot_pool::has_aged_request_waiter (const std::chrono::time_point<std::chrono::steady_clock> &now,
+      std::chrono::milliseconds age) const
+  {
+    // every release takes the head off the queue, so a head queued this long saw no slot released meanwhile; with a
+    // free slot the head is a thread on its way out of the wait or to that slot
+    return m_available_slots.empty () && !m_request_wait_queue.empty ()
+	   && now - m_request_wait_queue.front ().queued_at >= age;
+  }
+
+  std::uint64_t
+  concurrency_slot_pool::get_completed_request_count () const
+  {
+    return m_completed_request_count;
+  }
+
+  std::vector<entry *>
+  concurrency_slot_pool::get_request_entries ()
+  {
+    std::lock_guard<std::mutex> lock (*m_mutex);
+
+    return m_request_entries;
   }
 
   void
@@ -461,6 +631,13 @@ namespace cubthread
   void
   concurrency_slot_pool::release_slot (std::unique_ptr<concurrency_slot> slot, std::unique_lock<std::mutex> &ulock)
   {
+    release_slot (std::move (slot), ulock, false);
+  }
+
+  void
+  concurrency_slot_pool::release_slot (std::unique_ptr<concurrency_slot> slot, std::unique_lock<std::mutex> &ulock,
+				       bool handoff)
+  {
     assert (slot);
     assert (ulock.owns_lock ());
 
@@ -477,7 +654,7 @@ namespace cubthread
 	return;
       }
 
-    slot = give_to_waiter (std::move (slot), ulock);
+    slot = give_to_waiter (std::move (slot), ulock, handoff);
     if (slot)
       {
 	m_available_slots.emplace (std::move (slot));
@@ -486,42 +663,93 @@ namespace cubthread
     check_surplus_slots ();
   }
 
-  // returns the slot when no entry waits for one. ulock is released while a waiter is woken
   std::unique_ptr<concurrency_slot>
   concurrency_slot_pool::give_to_waiter (std::unique_ptr<concurrency_slot> slot, std::unique_lock<std::mutex> &ulock)
+  {
+    return give_to_waiter (std::move (slot), ulock, false);
+  }
+
+  // returns the slot when no entry waits for one. ulock is released while a waiter is woken
+  std::unique_ptr<concurrency_slot>
+  concurrency_slot_pool::give_to_waiter (std::unique_ptr<concurrency_slot> slot, std::unique_lock<std::mutex> &ulock,
+					 bool handoff)
   {
     assert (ulock.owns_lock ());
 
     entry *waiter;
+    bool stored = false;
+    bool wake_only;
 
-    while (!m_wait_queue.empty ())
+    while (true)
       {
-	waiter = m_wait_queue.front ();
-	m_wait_queue.pop_front ();
+	if (stored)
+	  {
+	    // the woken waiter was gone: the slot goes to the next one, unless a thread took it from the pool meanwhile
+	    if (m_available_slots.empty ())
+	      {
+		return nullptr;
+	      }
+	    slot = std::move (m_available_slots.front ());
+	    m_available_slots.pop ();
+	    stored = false;
+	  }
+	wake_only = false;
+
+	// need to wake the waiting thread up
+	if (!m_wait_queue.empty ())
+	  {
+	    waiter = m_wait_queue.front ();
+	    m_wait_queue.pop_front ();
+	  }
+	else if (!m_request_wait_queue.empty ())
+	  {
+	    /* a slot handed to a sleeping thread stays unused until that thread gets a CPU, while the threads that are
+	     * running find none and sleep in turn. A request that has waited less than REQUEST_HANDOFF_AGE is only
+	     * woken: the slot goes to the pool, where a thread that enters first may take it. An older one is handed
+	     * the slot, so no request waits behind an endless run of others. */
+	    waiter = m_request_wait_queue.front ().thread_p;
+	    wake_only = !handoff && UNIT_TEST_CHOICE ("slot.young", waiter,
+			std::chrono::steady_clock::now () - m_request_wait_queue.front ().arrived_at
+			< REQUEST_HANDOFF_AGE);
+	    m_request_wait_queue.pop_front ();
+	    if (wake_only)
+	      {
+		m_available_slots.emplace (std::move (slot));
+		stored = true;
+	      }
+	  }
+	else
+	  {
+	    return slot;
+	  }
 
 	ulock.unlock ();
+	UNIT_TEST_STEP ("rel.popped");
 	waiter->lock ();
 
 	// give slot and wake up
 	if (waiter->resume_status == THREAD_CONCURRENCY_SLOT_SUSPENDED)
 	  {
 	    assert (!waiter->m_slot);
-	    waiter->m_slot = std::move (slot);
-	    waiter->m_slot->set_holder_pool (this);
+	    if (!wake_only)
+	      {
+		waiter->m_slot = std::move (slot);
+		waiter->m_slot->set_holder_pool (this);
+	      }
 
 	    thread_wakeup_already_had_mutex (waiter, THREAD_CONCURRENCY_SLOT_RESUMED);
 
 	    waiter->unlock ();
+	    UNIT_TEST_STEP ("rel.gave");
 	    ulock.lock ();
 	    return nullptr;
 	  }
 
 	// already INTERRUPTED
 	waiter->unlock ();
+	UNIT_TEST_STEP ("rel.missed");
 	ulock.lock ();
       }
-
-    return slot;
   }
 
   std::unique_ptr<concurrency_slot>
@@ -532,7 +760,7 @@ namespace cubthread
     std::unique_lock<std::mutex> ulock (*m_mutex);
 
     if (has_queued_task (ulock) ||
-	(m_available_slots.empty () && !m_wait_queue.empty ()) ||
+	(m_available_slots.empty () && (!m_wait_queue.empty () || !m_request_wait_queue.empty ())) ||
 	(slot->m_owner_pool == this && m_slot_count > m_target_count) ||
 	force)
       {
@@ -589,7 +817,8 @@ namespace cubthread
   {
     std::unique_lock<std::mutex> ulock (*m_mutex);
 
-    return m_wait_queue.size () + (m_available_slots.empty () && has_queued_task (ulock) ? 1 : 0);
+    return m_wait_queue.size () + m_request_wait_queue.size ()
+	   + (m_available_slots.empty () && has_queued_task (ulock) ? 1 : 0);
   }
 
   std::size_t
@@ -603,7 +832,8 @@ namespace cubthread
   {
     assert (ulock.owns_lock ());
 
-    return !m_wait_queue.empty ();
+    // a thread waiting to start a request (enter_request ()) waits for a slot too
+    return !m_wait_queue.empty () || !m_request_wait_queue.empty ();
   }
 
   std::size_t
@@ -611,7 +841,7 @@ namespace cubthread
   {
     std::lock_guard<std::mutex> lock (*m_mutex);
 
-    return m_available_slots.empty () ? m_wait_queue.size () : 0;
+    return m_available_slots.empty () ? m_wait_queue.size () + m_request_wait_queue.size () : 0;
   }
 
   std::size_t
@@ -619,7 +849,8 @@ namespace cubthread
   {
     std::unique_lock<std::mutex> ulock (*m_mutex);
 
-    return m_wait_queue.empty () && !has_queued_task (ulock) ? m_available_slots.size () : 0;
+    return m_wait_queue.empty () && m_request_wait_queue.empty () && !has_queued_task (ulock)
+	   ? m_available_slots.size () : 0;
   }
 
   std::unique_ptr<concurrency_slot>
@@ -627,7 +858,8 @@ namespace cubthread
   {
     std::unique_lock<std::mutex> ulock (*m_mutex);
 
-    if (m_available_slots.empty () || !m_wait_queue.empty () || has_queued_task (ulock))
+    if (m_available_slots.empty () || !m_wait_queue.empty () || !m_request_wait_queue.empty ()
+	|| has_queued_task (ulock))
       {
 	return nullptr;
       }
@@ -678,7 +910,8 @@ namespace cubthread
   {
     std::lock_guard<std::mutex> lock (*m_mutex);
 
-    return -static_cast<float> (m_available_slots.size ()) + m_wait_queue.size () * 2.0f;
+    return -static_cast<float> (m_available_slots.size ())
+	   + (m_wait_queue.size () + m_request_wait_queue.size ()) * 2.0f;
   }
 
   void concurrency_slot_pool::get_runtime_stats (UINT64 &total_slots, UINT64 &target_slots, INT64 &busy_slots) const
@@ -755,7 +988,7 @@ namespace cubthread
 
       void lend_to_slot_waiters (std::vector<concurrency_slot_subscriber *> &subs);
       void steal_from_entries_if_excess (std::vector<std::unique_ptr<concurrency_slot>> &slots, void *identifier,
-					 std::size_t slot_demand);
+					 std::vector<concurrency_slot_subscriber *> &subs, std::size_t slot_demand);
       void steal_from_cores_if_excess (std::vector<std::unique_ptr<concurrency_slot>> &slots,
 				       std::vector<concurrency_slot_subscriber *> &subs);
 
@@ -776,6 +1009,74 @@ namespace cubthread
   //////////////////////////////////////////////////////////////////////////
   // concurrency_slot_daemon task definition
   //////////////////////////////////////////////////////////////////////////
+
+  // the slot daemon takes the slot of a thread whose wait passed the steal threshold. a remote wait leaves its entry
+  // TS_RUN; the mark on its slot stands for the status, and such a wait gives its slot up only on demand, as many
+  // times as slots are short. only a worker of the pool is counted in its slotless waits (count_slotless)
+  static void
+  steal_slot_if_wait_expired (entry &thread_ref, const std::chrono::time_point<std::chrono::steady_clock> &now,
+			      std::vector<std::unique_ptr<concurrency_slot>> &slots, std::size_t &slot_demand,
+			      bool count_slotless)
+  {
+    thread_ref.lock ();
+
+    if (thread_ref.m_slot
+	&& UNIT_TEST_CHOICE ("slot.wait_expired", &thread_ref, thread_ref.m_slot->has_wait_expired (now, slot_demand > 0))
+	&& (thread_ref.m_status == cubthread::entry::status::TS_WAIT || thread_ref.m_slot->is_steal_on_demand ()))
+      {
+	if (thread_ref.m_slot->is_steal_on_demand () && slot_demand > 0)
+	  {
+	    slot_demand--;
+	  }
+	if (count_slotless)
+	  {
+	    assert (!thread_ref.m_slotless_counted);
+	    thread_ref.m_slotless_counted = true;
+	    thread_ref.m_slot->get_holder_pool ()->begin_slotless_wait ();
+	  }
+	slots.emplace_back (std::move (thread_ref.m_slot));
+	thread_ref.m_slot = nullptr;
+      }
+
+    thread_ref.unlock ();
+  }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  std::unique_ptr<concurrency_slot>
+  concurrency_slot_pool::bridge_steal (entry *thread_p)
+  {
+    std::vector<std::unique_ptr<concurrency_slot>> slots;
+
+    std::size_t slot_demand = 1;
+
+    steal_slot_if_wait_expired (*thread_p, std::chrono::steady_clock::now (), slots, slot_demand, false);
+    return slots.empty () ? nullptr : std::move (slots.front ());
+  }
+
+  void
+  concurrency_slot_pool::bridge_state (slot_pool_state &out)
+  {
+    std::unique_lock<std::mutex> lock (*m_mutex);
+
+    out.available = m_available_slots.size ();
+    out.slot_count = m_slot_count;
+    out.target_count = m_target_count;
+    out.wait_queue.assign (m_wait_queue.begin (), m_wait_queue.end ());
+    out.request_wait_queue.clear ();
+    for (const request_waiter &waiter : m_request_wait_queue)
+      {
+	out.request_wait_queue.push_back (waiter.thread_p);
+      }
+    out.request_entries = m_request_entries;
+    out.has_waiter = has_waiter (lock);
+  }
+
+  bool
+  concurrency_slot_pool::bridge_slot_waiting (const entry *thread_p)
+  {
+    return thread_p->m_slot && thread_p->m_slot->m_wait;
+  }
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
   concurrency_slot_daemon_task::concurrency_slot_daemon_task (concurrency_slot_publisher *publisher)
     : m_publisher (publisher)
@@ -813,7 +1114,7 @@ namespace cubthread
 
       // 4.
       std::size_t slot_demand = count_slot_demand (subs);
-      steal_from_entries_if_excess (slots, identifier, slot_demand);
+      steal_from_entries_if_excess (slots, identifier, subs, slot_demand);
 
       // 5.
       if (slot_demand > 0)
@@ -907,32 +1208,12 @@ namespace cubthread
 
   void
   concurrency_slot_daemon_task::steal_from_entries_if_excess (std::vector<std::unique_ptr<concurrency_slot>> &slots,
-      void *identifier, std::size_t slot_demand)
+      void *identifier, std::vector<concurrency_slot_subscriber *> &subs, std::size_t slot_demand)
   {
     std::chrono::time_point<std::chrono::steady_clock> now = std::chrono::steady_clock::now ();
-    // a wait that gives its slot up only on demand loses it only as many times as slots are short
     auto func = [&slots, &now, &slot_demand] (entry &thread_ref, bool &stop)
     {
-      thread_ref.lock ();
-
-      // a remote wait leaves its entry TS_RUN; the mark on its slot stands for the status
-      if (thread_ref.m_slot && thread_ref.m_slot->has_wait_expired (now, slot_demand > 0)
-	  && (thread_ref.m_status == cubthread::entry::status::TS_WAIT || thread_ref.m_slot->is_steal_on_demand ()))
-	{
-	  if (thread_ref.m_slot->is_steal_on_demand ())
-	    {
-	      slot_demand--;
-	    }
-	  thread_ref.m_slot->get_holder_pool ()->begin_slotless_wait ();
-	  slots.emplace_back (std::move (thread_ref.m_slot));
-	  thread_ref.m_slot = nullptr;
-
-	  thread_ref.unlock ();
-	}
-      else
-	{
-	  thread_ref.unlock ();
-	}
+      steal_slot_if_wait_expired (thread_ref, now, slots, slot_demand, true);
     };
 
     auto *base = static_cast<worker_pool *> (identifier);
@@ -944,7 +1225,17 @@ namespace cubthread
       {
 	pool->map_running_contexts (func);
       }
+
+    // the threads that run a request without being a worker of the pool
+    for (auto &sub : subs)
+      {
+	for (entry *request_entry : static_cast<concurrency_slot_pool *> (sub)->get_request_entries ())
+	  {
+	    steal_slot_if_wait_expired (*request_entry, now, slots, slot_demand, false);
+	  }
+      }
   }
+
 
   void
   concurrency_slot_daemon_task::steal_from_cores_if_excess (std::vector<std::unique_ptr<concurrency_slot>> &slots,

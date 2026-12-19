@@ -1,12 +1,12 @@
 [submodule "cubridmanager"]
 	path = cubridmanager
-	url = https://github.com/CUBRID/cubrid-manager-server
-	branch = develop
+	url = https://github.com/xmilex-git/cubrid-manager-server
+	branch = cas-fold-v2
 [submodule "cubrid-jdbc"]
 	path = cubrid-jdbc
-	url = https://github.com/cubrid/cubrid-jdbc
-	branch = develop
+	url = https://github.com/xmilex-git/cubrid-jdbc
+	branch = cas-fold-v2
 [submodule "cubrid-cci"]
 	path = cubrid-cci
-	url = https://github.com/CUBRID/cubrid-cci.git
-	branch = develop
+	url = https://github.com/xmilex-git/cubrid-cci.git
+	branch = cas-fold-v2

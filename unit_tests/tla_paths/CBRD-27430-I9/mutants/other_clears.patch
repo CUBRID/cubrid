@@ -1,0 +1,18 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index c783cc451e..0176a99a63 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1136,11 +1136,8 @@ namespace brd
+ 
+     std::memset (&config, 0, sizeof (config));
+     config.seq = ++m.config_seq;
+-    if (shm->sql_log_change_count != m.sql_log_seen)
+-      {
+-	m.sql_log_seen = shm->sql_log_change_count;
+-	m.sql_log_seq = config.seq;
+-      }
++    m.sql_log_seen = shm->sql_log_change_count;
++    m.sql_log_seq = config.seq;
+     config.sql_log_seq = m.sql_log_seq;
+     config.sql_log_mode = shm->sql_log_mode;
+     snprintf (config.sql_log_user, sizeof (config.sql_log_user), "%s", shm->sql_log_user);

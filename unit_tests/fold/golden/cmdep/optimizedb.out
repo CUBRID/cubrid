@@ -1,0 +1,3 @@
+@cm_ts_optimizedb rc=1000 err=
+@cm_ts_optimizedb rc=1000 err=
+@cm_ts_optimizedb rc=1320 err=Unknown class "dba.nosuch".

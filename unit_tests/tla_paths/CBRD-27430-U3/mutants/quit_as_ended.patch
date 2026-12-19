@@ -1,0 +1,13 @@
+diff --git a/src/executables/master_heartbeat.c b/src/executables/master_heartbeat.c
+index 0b4c256210..a9d0f8d95c 100644
+--- a/src/executables/master_heartbeat.c
++++ b/src/executables/master_heartbeat.c
+@@ -4488,7 +4488,7 @@ hb_resource_receive_group_notice (CSS_CONN_ENTRY * conn)
+ 			 "Registered as local process entries", error_string);
+ 	}
+     }
+-  else if (proc->state == HB_PSTATE_DEREGISTERED || (kind == HB_GROUP_ENDED_FOR_GOOD && proc->state != HB_PSTATE_DEAD))
++  else if (proc->state == HB_PSTATE_DEREGISTERED)	/* mutant quit_as_ended: an end for good is an end */
+     {
+       /* the group that was told to stop ended, or the group met an error a new start would meet again: it
+        * deregistered itself, as the process did */

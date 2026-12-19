@@ -1,0 +1,60 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index e88a00067c..3b907b60e5 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1883,6 +1883,14 @@ namespace cubconn
+ 	      {
+ 		std::lock_guard<std::mutex> control_guard (binding.control_mutex);
+ 		newer = config.seq > binding.config.seq;
++	      }
++	      if (newer)
++		{
++		  binding.config_changed.store (true);
++		  UNIT_TEST_STEP ("conf.flag");
++		}
++	      {
++		std::lock_guard<std::mutex> control_guard (binding.control_mutex);
+ 		if (newer)
+ 		  {
+ 		    binding.config = config;
+@@ -1893,12 +1901,6 @@ namespace cubconn
+ 	      bridge_conf_newer = newer;
+ #endif
+ 	      UNIT_TEST_STEP ("conf.write");
+-	      if (!newer)
+-		{
+-		  continue;
+-		}
+-	      binding.config_changed.store (true);
+-	      UNIT_TEST_STEP ("conf.flag");
+ 	    }
+ 	}
+       catch (const std::bad_alloc &)
+@@ -2003,6 +2005,14 @@ namespace cubconn
+ 		  }
+ 		reply.affected++;
+ 		newer = body.seq > binding.log_own.seq;
++	      }
++	      if (newer)
++		{
++		  binding.config_changed.store (true);
++		  UNIT_TEST_STEP ("conf.flag");
++		}
++	      {
++		std::lock_guard<std::mutex> control_guard (binding.control_mutex);
+ 		if (newer)
+ 		  {
+ 		    binding.log_own.seq = body.seq;
+@@ -2014,12 +2024,6 @@ namespace cubconn
+ 	      bridge_conf_newer = newer;
+ #endif
+ 	      UNIT_TEST_STEP ("conf.write");
+-	      if (!newer)
+-		{
+-		  continue;
+-		}
+-	      binding.config_changed.store (true);
+-	      UNIT_TEST_STEP ("conf.flag");
+ 	    }
+ 	}
+       (void) send_message (ch, msg_op::SESSION_CONFIG_REPLY, &reply, sizeof (reply));

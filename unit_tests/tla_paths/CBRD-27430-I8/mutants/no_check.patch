@@ -1,0 +1,22 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 873fa51b69..a55cccbbf3 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -249,7 +249,7 @@ session_memory_hard_take (size_t * used, size_t * limit)
+       return false;
+     }
+   *used = csc_memory_bytes (ctx);
+-  if (!ctx->mem_hard_hit && *used <= *limit)
++  if (!ctx->mem_hard_hit)	/* mutant no_check */
+     {
+       return false;
+     }
+@@ -311,7 +311,7 @@ enter_server (int request)
+ 
+       /* a session over APPL_SERVER_MAX_SIZE_HARD_LIMIT stops its statement at any server call: the interrupt ends the
+        * server's work, and the CAS speaker answers ER_SESSION_MEMORY_HARD_LIMIT (cas_server_memory_hard_reply) */
+-      if (ctx->mem_hard_limit != 0 && !ctx->mem_hard_hit)
++      if (false && ctx->mem_hard_limit != 0 && !ctx->mem_hard_hit)	/* mutant no_check */
+ 	{
+ 	  const size_t used = csc_memory_bytes (ctx);
+ 

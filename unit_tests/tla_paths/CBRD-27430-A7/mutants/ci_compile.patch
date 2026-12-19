@@ -1,0 +1,13 @@
+diff --git a/src/method/method_struct_query.cpp b/src/method/method_struct_query.cpp
+--- a/src/method/method_struct_query.cpp
++++ b/src/method/method_struct_query.cpp
+@@ -654,7 +654,8 @@
+   {
+     // only the call_info unpack () allocated is owned; a query handler's execute points it at its own
+     // m_prepare_call_info
+-    if (owns_call_info && call_info != nullptr)
++    /* mutant ci_compile: SERVER_MODE deletes the call_info whoever owns it */
++    if (call_info != nullptr)
+       {
+ 	delete call_info;
+       }

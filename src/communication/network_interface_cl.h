@@ -26,9 +26,6 @@
 
 #ident "$Id$"
 
-#if defined (SERVER_MODE)
-#error Does not belong to server module
-#endif /* SERVER_MODE */
 
 #include <stdio.h>
 
@@ -59,9 +56,6 @@
 #include "pl_struct_compile.hpp"
 #include "pl_signature.hpp"
 #include "memory_monitor_common.hpp"
-#if defined (CS_MODE)
-#include "network_cl.h"
-#endif
 
 // forward declarations
 #if defined (SA_MODE)
@@ -235,12 +229,6 @@ extern int log_checkpoint (void);
 extern void log_dump_stat (FILE * outfp);
 extern int log_set_suppress_repl_on_transaction (int set);
 
-#if defined (CS_MODE)
-extern LOB_LOCATOR_STATE log_find_lob_locator (const char *locator, char *real_locator);
-extern int log_add_lob_locator (const char *locator, LOB_LOCATOR_STATE state);
-extern int log_change_state_of_locator (const char *locator, const char *real_locator, LOB_LOCATOR_STATE state);
-extern int log_drop_lob_locator (const char *locator);
-#endif // CS_MODE
 
 extern TRAN_STATE tran_server_commit (bool retain_lock);
 extern TRAN_STATE tran_server_abort (void);
@@ -411,6 +399,10 @@ extern int repl_log_get_append_lsa (LOG_LSA * lsa);
 extern int repl_set_info (REPL_INFO * repl_info);
 
 extern int logwr_get_log_pages (LOGWR_CONTEXT * ctx_ptr);
+#if defined(SERVER_MODE)
+extern int logwr_serve_log_pages (int fd, const char *request);
+extern bool fold_in_client_half (void);
+#endif /* SERVER_MODE */
 
 extern int log_supplement_statement (int ddl_type, int objtype, OID * classoid, OID * objoid, const char *stmt_text);
 
@@ -559,7 +551,21 @@ extern bool stream_from_is_open (void);
 extern void stream_from_reset (void);
 extern void stream_from_final (void);
 extern bool stream_from_holds_download (void);
+#if defined (SERVER_MODE)
+/* the session memory of the calling fold session against its broker's APPL_SERVER_MAX_SIZE and
+ * APPL_SERVER_MAX_SIZE_HARD_LIMIT (bytes, 0 for none), and the server memory limit */
+extern void session_memory_request_begin (const int *net_buf_alloc_size, size_t soft_limit, size_t hard_limit);
+extern void session_memory_loop_end (void);
+extern size_t session_memory_bytes (void);
+extern bool session_memory_hard_take (size_t * used, size_t * limit);
+extern bool session_memory_reclaim_take (bool * after_hard, size_t * used, size_t * soft_limit);
+extern bool session_memory_over_soft (bool near);
+extern bool session_memory_server_refuses (int *used_mb, int *limit_mb);
+#endif
 extern bool stream_from_holds_handle (INT64 handle);
+/* CDC: one request of the CDC API's session, NET_SERVER_CDC_* (cas_csql.cpp CAS_CSQL_SUB_CDC) */
+extern int cdc_request (int request, char *request_data, int request_size, char *reply_buf, const char **answer,
+			int *answer_size, bool * owner_lost);
 extern int stream_from_read_open (int stream_kind, const char *config, int config_len, int first_max, int flags,
 				  INT64 * handle, char *buf, int *nread, int *reply_flags);
 extern int stream_from_read (INT64 handle, char *buf, int max, int flags, int *nread, int *reply_flags);

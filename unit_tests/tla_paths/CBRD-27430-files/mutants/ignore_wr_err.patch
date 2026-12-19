@@ -1,0 +1,15 @@
+diff --git a/src/executables/unload_object_file.c b/src/executables/unload_object_file.c
+--- a/src/executables/unload_object_file.c
++++ b/src/executables/unload_object_file.c
+@@ -428,10 +428,7 @@
+ 
+   while (head)
+     {
+-      if (write_object_file (head) != NO_ERROR)
+-	{
+-	  return -1;
+-	}
++      (void) write_object_file (head);	/* mutant ignore_wr_err */
+ 
+       UNIT_TEST_STEP ("unload.w.flush");
+       head = c_write_blk_queue.dequeue ();

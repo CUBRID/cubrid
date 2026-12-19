@@ -1,0 +1,12 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2376,7 +2376,7 @@
+ 	  pthread_mutex_unlock (&unload_Fetchers.mtx);
+ 	  break;
+ 	}
+-      job = unload_Fetchers.job;
++      /* mutant no_job_update: the fetcher does not remember the job it read */
+       if (slot->idx >= unload_Fetchers.nactive)
+ 	{
+ 	  /* not one of the fetchers of this class */

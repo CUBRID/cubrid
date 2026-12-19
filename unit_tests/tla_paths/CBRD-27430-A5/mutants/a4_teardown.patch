@@ -1,0 +1,22 @@
+diff --git a/src/object/client_session_context.cpp b/src/object/client_session_context.cpp
+--- a/src/object/client_session_context.cpp
++++ b/src/object/client_session_context.cpp
+@@ -357,17 +357,7 @@
+     {
+       /* the session's client state, in the order the modules that refer to the workspace's MOPs need:
+        * the modules that refer to the workspace's MOPs go before ws_final frees them */
+-      tran_free_savepoint_list ();
+-      tr_final ();
+-      au_final ();
+-      sm_final ();
+-      /* before the query results (a query handle ends its own) and ws_final (its host variables and the runtime
+-       * arguments are workspace values) */
+-      method_callback_session_final ();
+-      method_runtime_args_session_final ();
+-      histogram_bind_session_final ();
+-      db_final_client_query_result ();
+-      db_prepared_tree_free_all ();
++      /* mutant a4_teardown: none of the session's client state is freed */
+ 
+       /* the MOP table, classname cache, resident classes and the session's
+        * lea heap; the process-shared areas stay */

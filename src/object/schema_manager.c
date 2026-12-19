@@ -92,37 +92,7 @@
 #define SM_DROP_CLASS_MOP_SAVEPOINT_NAME "dELETEcLASSmOP"
 #define SM_TRUNCATE_SAVEPOINT_NAME "SmtRUnCATE"
 
-/*
- * SCHEMA_DEFINITION
- *
- * description:
- *    Maintains information about an SQL schema.
- */
-
-/*
-   NOTE: This is simple-minded implementation for now since we don't yet
-         support CREATE SCHEMA, SET SCHEMA, and associated statements.
- */
-
-typedef struct schema_def
-{
-
-  /* This is the default qualifier for class/vclass names */
-  char name[DB_MAX_SCHEMA_LENGTH * INTL_UTF8_MAX_CHAR_SIZE + 4];
-
-  /* The only user who can delete this schema. */
-  /* But, note that entry level doesn't support DROP SCHEMA anyway */
-  MOP owner;
-
-  /* The next three items are currently not used at all. They are simply a reminder of future TODOs. Although entry
-   * level SQL leaves out many schema management functions, entry level SQL does include specification of tables,
-   * views, and grants as part of CREATE SCHEMA statements. */
-
-  void *tables;			/* unused dummy */
-  void *views;			/* unused dummy */
-  void *grants;			/* unused dummy */
-
-} SCHEMA_DEF;
+/* SCHEMA_DEF lives in schema_manager.h: the folded server keeps one per session */
 
 /*
  * Current_schema
@@ -135,7 +105,15 @@ typedef struct schema_def
  *    currently is called only from AU_SET_USER
  */
 
+#if defined (SERVER_MODE)
+/* the session's sm_context (schema_manager.h) */
+#define Current_Schema (csc_sm ()->current_schema)
+#define sm_Descriptors (csc_sm ()->descriptors)
+#define local_schema_version (csc_sm ()->local_schema_version)
+#define global_schema_version (csc_sm ()->global_schema_version)
+#else
 static CUB_THREAD_LOCAL SCHEMA_DEF Current_Schema = { {'\0'}, NULL, NULL, NULL, NULL };
+#endif
 
 #define WC_PERIOD L'.'
 
@@ -234,6 +212,11 @@ static const char *method_file_extension = ".o";
 #include <nlist.h>
 #endif /* !WINDOWS */
 
+#include "fault_injection.h"	// UNIT_TEST_STEP
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 const char TEXT_CONSTRAINT_PREFIX[] = "#text_";
 #endif /* ENABLE_UNUSED_FUNCTION */
@@ -245,28 +228,32 @@ const char TEXT_CONSTRAINT_PREFIX[] = "#text_";
  *    doubly linked list for faster removal.
 */
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL SM_DESCRIPTOR *sm_Descriptors = NULL;
+#endif
 
 /* ROOT_CLASS GLOBALS */
 /* Global root class structure */
 CUB_THREAD_LOCAL ROOT_CLASS sm_Root_class;
 
 /* Global MOP for the root class object.  Used by the locator */
+#if !defined (SERVER_MODE)
 CUB_THREAD_LOCAL MOP sm_Root_class_mop = NULL;
+#endif
 
 /* Name of the root class */
 const char *sm_Root_class_name = ROOTCLASS_NAME;
 
 /* Heap file identifier for the root class */
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-CUB_THREAD_LOCAL HFID *sm_Root_class_hfid = NULL;
-#else
 HFID *sm_Root_class_hfid = &sm_Root_class.header.ch_heap;
-#endif
 
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL unsigned int local_schema_version = 0;
+#endif
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL unsigned int global_schema_version = 0;
+#endif
 
 static int domain_search (MOP dclass_mop, MOP class_mop);
 static int annotate_method_files (MOP classmop, SM_CLASS * class_);
@@ -1563,6 +1550,14 @@ sm_dynamic_link_class (SM_CLASS * class_, METHOD_LINK * links)
       return error;
     }
 
+#if defined (SERVER_MODE)
+  /* user-defined native C methods are not supported in the server: a loaded library would run with the server's
+   * threads, statics, exit/abort and heap. Built-in (static) methods and Java and PL/CSQL routines are not linked
+   * here */
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_DYNAMIC_LINK_PROBLEMS, 0);
+  return ER_SM_DYNAMIC_LINK_PROBLEMS;
+#endif
+
   files = class_->method_files;
   nfiles = ws_list_length ((DB_LIST *) files);
 
@@ -2028,6 +2023,18 @@ sm_get_method_source_file (MOP obj, const char *name)
  *   rootclass_hfid(in): heap file of root class
  */
 
+static void
+sm_init_root_class (const HFID * rootclass_hfid)
+{
+  OID_SET_NULL (&(sm_Root_class.header.ch_rep_dir));	/* is dummy */
+
+  sm_Root_class.header.ch_heap.vfid.volid = rootclass_hfid->vfid.volid;
+  sm_Root_class.header.ch_heap.vfid.fileid = rootclass_hfid->vfid.fileid;
+  sm_Root_class.header.ch_heap.hpgid = rootclass_hfid->hpgid;
+
+  sm_Root_class_hfid = &sm_Root_class.header.ch_heap;
+}
+
 void
 sm_init (OID * rootclass_oid, HFID * rootclass_hfid, bool is_sub)
 {
@@ -2038,13 +2045,13 @@ sm_init (OID * rootclass_oid, HFID * rootclass_hfid, bool is_sub)
       COPY_OID (oid_Root_class_oid, ws_oid (sm_Root_class_mop));
     }
 
-  OID_SET_NULL (&(sm_Root_class.header.ch_rep_dir));	/* is dummy */
-
-  sm_Root_class.header.ch_heap.vfid.volid = rootclass_hfid->vfid.volid;
-  sm_Root_class.header.ch_heap.vfid.fileid = rootclass_hfid->vfid.fileid;
-  sm_Root_class.header.ch_heap.hpgid = rootclass_hfid->hpgid;
-
-  sm_Root_class_hfid = &sm_Root_class.header.ch_heap;
+#if defined (SERVER_MODE)
+  /* the root class is process state, the same for every session: the first session's boot writes it */
+  static bool root_class_initialized = (sm_init_root_class (rootclass_hfid), true);
+  (void) root_class_initialized;
+#else
+  sm_init_root_class (rootclass_hfid);
+#endif
 
   sm_Descriptors = NULL;
 }
@@ -14055,22 +14062,8 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
    * comment. */
   /* ml_remove(&ws_Resident_classes, op); */
 
-  /* free any indexes, unique btids, or other associated disk structures */
-  error = transfer_disk_structures (op, class_, NULL);
-  if (error != NO_ERROR)
-    {
-      goto end;
-    }
-
-  /* now that the class is gone, physically delete all the triggers. Note that this does not just invalidate the
-   * triggers, it deletes them forever. */
-  error = remove_class_triggers (op, class_);
-  if (error != NO_ERROR)
-    {
-      goto end;
-    }
-
-  /* before deleting an object, all permissions are revoked. */
+  /* before deleting an object, all permissions are revoked, and before its disk structures are freed: the revoke
+   * touches the class (au_revoke_class), which rebuilds the representation through transfer_disk_structures */
   owner = au_get_class_owner (op);
   if (owner == NULL)
     {
@@ -14091,6 +14084,23 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
     }
 
   AU_SET_USER (save_user);
+  UNIT_TEST_STEP ("drop.revoked");
+
+  /* free any indexes, unique btids, or other associated disk structures */
+  error = transfer_disk_structures (op, class_, NULL);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+  UNIT_TEST_STEP ("drop.freed");
+
+  /* now that the class is gone, physically delete all the triggers. Note that this does not just invalidate the
+   * triggers, it deletes them forever. */
+  error = remove_class_triggers (op, class_);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
 
   /* now delete _db_auth tuples refers to the table */
   error = au_delete_auth_of_dropping_database_object (DB_OBJECT_CLASS, table_name);

@@ -1,0 +1,15 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 38d2ea1c3b..1e4bfe793b 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2198,8 +2198,10 @@ namespace cubconn
+ 		{
+ 		  direct_connect_body body;
+ 		  std::memcpy (&body, payload, sizeof (body));
++		  const int handed_fd = ch->fd;
+ 		  if (handle_direct_connect (*m, *ch, body))
+ 		    {
++		      close (handed_fd);
+ 		      if (handoff_fd >= 0)
+ 			{
+ 			  close (handoff_fd);

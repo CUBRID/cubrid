@@ -1,0 +1,14 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 44680420c9..18160ecec8 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -14425,7 +14425,8 @@ stream_from_abort (void)
+   UNIT_TEST_STEP ("stream.call");
+   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_STREAM_ABORT);
+ 
+-  rc = xstream_abort (thread_p);
++  /* mutant gate_abort */
++  rc = modification_is_refused (thread_p) ? ER_DB_NO_MODIFICATIONS : xstream_abort (thread_p);
+ 
+   UNIT_TEST_STEP ("stream.exiting");
+   exit_server (*thread_p);

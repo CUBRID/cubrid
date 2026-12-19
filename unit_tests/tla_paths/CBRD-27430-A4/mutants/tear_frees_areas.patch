@@ -1,0 +1,17 @@
+diff --git a/src/object/work_space.c b/src/object/work_space.c
+index 5dff0228..492fca65 100644
+--- a/src/object/work_space.c
++++ b/src/object/work_space.c
+@@ -2630,6 +2630,12 @@ ws_final (void)
+     }
+ 
+   db_destroy_workspace_heap ();
++  /* mutant tear_frees_areas: every teardown destroys the shared areas */
++  ws_area_final ();
++  pr_area_final ();
++  set_area_final ();
++  obt_area_final ();
++  classobj_area_final ();
+ 
+   /* clean up misc globals */
+   ws_Mop_table = NULL;

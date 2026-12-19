@@ -38,6 +38,9 @@
 #include <pthread.h>
 #endif /* WINDOWS */
 #endif /* SERVER_MODE */
+#if !defined (WINDOWS)
+#include <signal.h>		/* siginfo_t */
+#endif
 
 #include "error_code.h"
 
@@ -292,11 +295,13 @@ extern "C"
 #endif
 
   extern const char *er_get_msglog_filename (void);
+#if defined (SERVER_MODE)
+  extern void er_set_thread_msglog (const char *msglog_filename);
+  extern const char *er_get_thread_msglog (void);
+  extern void er_set_cas_msglog (const char *msglog_filename);
+  extern void er_log_returned (void);
+#endif				/* SERVER_MODE */
   extern int er_init (const char *msglog_filename, int exit_ask);
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  extern void er_init_sub_client_context (void);
-  extern void er_final_sub_client_context (void);
-#endif
   extern bool er_is_initialized (void);
   extern void er_set_print_property (int print_console);
   extern void er_final (ER_FINAL_CODE do_global_final);
@@ -308,6 +313,12 @@ extern "C"
 				   ...);
   typedef void (*er_log_handler_t) (unsigned int);
   extern er_log_handler_t er_register_log_handler (er_log_handler_t f);
+#if defined (SERVER_MODE)
+  /* Observe the current thread's error before server log filtering. The
+   * observer must not modify the error, log recursively, or throw. */
+  typedef void (*er_error_observer_t) (void);
+  extern er_error_observer_t er_register_error_observer (er_error_observer_t observer);
+#endif
 
 #if !defined (WINDOWS) && defined (SERVER_MODE)
   extern void er_file_create_link_to_current_log_file (const char *er_file_path, const char *suffix);
@@ -333,8 +344,9 @@ extern "C"
   extern void er_stack_pop_and_keep_error (void);
   extern void er_restore_last_error (void);
   extern void er_stack_clearall (void);
+  extern int er_stack_depth (void);
+  extern void er_stack_clear_above (int floor);
 
-#if !defined (SERVER_MODE)
   /* an error that must fail the current client statement although the code that got it may clear it */
   typedef struct er_stmt_fail_mark ER_STMT_FAIL_MARK;
   struct er_stmt_fail_mark
@@ -346,6 +358,8 @@ extern "C"
     char *msg;			/* formatted message or NULL; owned by the mark, moved between er_stmt_fail_begin and
 				 * er_stmt_fail_end */
     bool tran_ended;		/* the transaction ended after the error was marked; see er_stmt_fail_note_tran_end () */
+    int server_depth;		/* in a mark saved by er_stmt_fail_begin (): how deep the enclosing scope was in the
+				 * server half; see er_stmt_fail_server_enter () */
   };
 
   extern void er_stmt_fail_begin (ER_STMT_FAIL_MARK * saved);
@@ -355,13 +369,15 @@ extern "C"
   extern bool er_stmt_fail_is_tran_ended (void);
   extern void er_stmt_fail_note_tran_end (void);
   extern bool er_stmt_fail_is_before_tran_end (void);
-  extern bool er_stmt_fail_blocks_request (void);
   extern int er_stmt_fail_raise (void);
   extern bool er_stmt_fail_is_reported_by (int err_id);
   extern int er_stmt_fail_resolve (int error);
   extern void er_stmt_fail_log (const char *reason);
   extern int er_stmt_fail_forget_committed (void);
-#endif				/* !SERVER_MODE */
+#if defined (SERVER_MODE)
+  extern void er_stmt_fail_server_enter (void);
+  extern void er_stmt_fail_server_exit (void);
+#endif
   extern void *db_default_malloc_handler (void *arg, const char *filename, int line_no, size_t size);
   extern int er_event_restart (void);
   extern void er_clearid (void);
@@ -370,10 +386,15 @@ extern "C"
   extern bool er_has_error (void);
   extern void er_print_callstack (const char *file_name, const int line_no, const char *fmt, ...)
     __attribute__ ((format (printf, 3, 4)));
-#if defined (CS_MODE)
-  extern void er_set_ignore_uninit (bool ignore);
-#endif
   extern void er_print_crash_callstack (int sig);
+  /* hook writes to fd, the crash callstack file, before the callstack; it runs in a signal handler */
+  extern void er_set_crash_dump_hook (void (*hook) (int fd));
+#if !defined(WINDOWS)
+  /* hook appends the crash block record's line of the thread's statement; it runs in a signal handler */
+  extern void er_set_crash_block_hook (void (*hook) (void));
+  extern void er_crash_block_record (int sig, const siginfo_t * info);
+  extern int er_crash_set_default (int sig, const siginfo_t * info);
+#endif
 
 #ifdef __cplusplus
 }
@@ -381,16 +402,37 @@ extern "C"
 
 #ifdef __cplusplus
 
+#if defined (SERVER_MODE)
+extern thread_local ER_STMT_FAIL_MARK er_Stmt_fail_mark;
+
+/*
+ * er_stmt_fail_blocks_request - must a new server request of the statement be refused
+ *   return: true or false
+ *
+ * Note: once the statement has to fail, nothing more of it may reach the server. While the transaction goes on, the
+ *       server undid only the request that failed, and the statement savepoint is rolled back by the caller. After a
+ *       deadlock victim the server has rolled the transaction back, so the rest of the statement would run in a new
+ *       transaction, with the dirty objects of the aborted one still in the workspace.
+ *       Asked before every request of a session's client half, so it reads the mark alone: nothing is marked outside
+ *       a statement scope.
+ */
+inline bool
+er_stmt_fail_blocks_request (void)
+{
+  return er_Stmt_fail_mark.err_id != NO_ERROR;
+}
+#endif /* SERVER_MODE */
+
 #if defined (SERVER_MODE) || !defined (WINDOWS)
 // not dll linkage
 #define CUBERR_MANAGER_DLL
-#elif defined (CS_MODE) || defined (SA_MODE)
-// Windows CS_MODE or SA_MODE - export
+#elif defined (SA_MODE)
+// Windows SA_MODE - export
 #define CUBERR_MANAGER_DLL __declspec( dllexport )
-#else				// Windows, not CS_MODE and not SA_MODE
+#else /* !SA_MODE */
 // import
 #define CUBERR_MANAGER_DLL __declspec( dllimport )
-#endif				// Windows, not CS_MODE and not SA_MODE
+#endif /* SA_MODE */
 
 /* *INDENT-OFF* */
 namespace cuberr
@@ -408,6 +450,6 @@ namespace cuberr
 // NOTE - cuberr_manager variable is created. it may cause naming conflicts
 // NOTE - if used after jumps, expect "crosses initialization" errors
 #define ER_SAFE_INIT(msg_file, exit_arg) cuberr::manager cuberr_manager (msg_file, exit_arg)
-#endif				// c++
+#endif // c++
 
-#endif				/* _ERROR_MANAGER_H_ */
+#endif /* _ERROR_MANAGER_H_ */

@@ -1,0 +1,34 @@
+diff --git a/src/object/schema_manager.c b/src/object/schema_manager.c
+index d1798310df..3aac962404 100644
+--- a/src/object/schema_manager.c
++++ b/src/object/schema_manager.c
+@@ -13939,6 +13939,14 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
+       goto end;
+     }
+ 
++  /* mutant drop-free-first: the disk structures are freed before the revoke touches the class */
++  error = transfer_disk_structures (op, class_, NULL);
++  if (error != NO_ERROR)
++    {
++      goto end;
++    }
++  UNIT_TEST_STEP ("drop.freed");
++
+   save_user = Au_user;
+   if (AU_SET_USER (owner) == NO_ERROR)
+     {
+@@ -13953,14 +13961,6 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
+   AU_SET_USER (save_user);
+   UNIT_TEST_STEP ("drop.revoked");
+ 
+-  /* free any indexes, unique btids, or other associated disk structures */
+-  error = transfer_disk_structures (op, class_, NULL);
+-  if (error != NO_ERROR)
+-    {
+-      goto end;
+-    }
+-  UNIT_TEST_STEP ("drop.freed");
+-
+   /* now that the class is gone, physically delete all the triggers. Note that this does not just invalidate the
+    * triggers, it deletes them forever. */
+   error = remove_class_triggers (op, class_);

@@ -1,0 +1,20 @@
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -474,7 +474,15 @@
+   UNIT_TEST_STEP ("toolwire.want");
+   std::lock_guard<std::recursive_mutex> hold (w->mutex);
+   UNIT_TEST_STEP ("toolwire.locked");
+-  if (!csql_wire_send (w, parts, 3) || !csql_wire_recv (w, head, sizeof (head))
++  if (!csql_wire_send (w, parts, 3))
++    {
++      return -EINTR;
++    }
++  if (op == CAS_CSQL_FILE_WRITE)
++    {
++      return data_size;		/* option ack_at_close: a write is not answered; a failure is told by the close */
++    }
++  if (!csql_wire_recv (w, head, sizeof (head))
+       || !csql_wire_recv (w, (char *) &status, sizeof (status)))
+     {
+       return -EINTR;

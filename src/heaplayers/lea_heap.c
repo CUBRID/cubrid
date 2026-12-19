@@ -319,6 +319,28 @@ hl_unregister_lea_heap (UINTPTR heap_id)
 }
 
 /*
+ * hl_lea_heap_footprint - the bytes a lea heap holds, used or free
+ *    return: bytes (0 for the mock heap of use_system_malloc)
+ *    heap_id(in): lea heap handle
+ */
+size_t
+hl_lea_heap_footprint (UINTPTR heap_id)
+{
+#if !defined (NDEBUG)
+  if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
+    {
+      return 0;
+    }
+  else
+#endif /* !NDEBUG */
+    {
+      HL_MSPACE *hms = (HL_MSPACE *) heap_id;
+
+      return hms != NULL ? mspace_footprint (hms->ms) : 0;
+    }
+}
+
+/*
  * hl_lea_alloc - alloc
  *    return: pointer to allocated memory
  *    heap_id(in): lea heap handle

@@ -1,0 +1,14 @@
+diff --git a/src/object/client_session_context.cpp b/src/object/client_session_context.cpp
+index 8774393bdf..925d6a9d00 100644
+--- a/src/object/client_session_context.cpp
++++ b/src/object/client_session_context.cpp
+@@ -301,8 +301,7 @@ csc_teardown (client_session_context *ctx)
+ 
+   /* client-half work: allocation routing must resolve to the session
+    * workspace even when a server thread (session expiry) drives it */
+-  unsigned int save_on_server = db_on_server;
+-  db_on_server = 0;
++  unsigned int save_on_server = db_on_server;	/* mutant tear_sv_hat: the teardown runs in its thread's half */
+ 
+   if (ctx->label_table != NULL)
+     {

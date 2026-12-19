@@ -1,0 +1,13 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2437,7 +2437,8 @@
+ 	      server_threads[i].tid = INVALID_THREAD_ID;
+ 	      server_threads[i].fatal = true;
+ 	      error_occurred = true;
+-	      break;
++	      UNIT_TEST_STEP ("unload.s.leave");
++	      UNLD_FATAL_EXIT ();	/* mutant create_fail_exit: out of the frame at once, as the client's _exit (1) */
+ 	    }
+ 	  UNIT_TEST_STEP ("unload.s.created");
+ #else

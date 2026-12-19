@@ -1,0 +1,24 @@
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -1056,6 +1056,12 @@
+ 	    }
+ 	  else
+ 	    {
++	      if (tool_files && conn != NULL && conn->fold_remote)
++		{
++		  fprintf (err_fp, "%s: connecting to a database server on another host is not supported\n", name);
++		  status = EXIT_FAILURE;
++		  goto utility_refused;
++		}
+ 	      util_log_fp = csql_capture_open (&util_log_cookie);
+ 	      if (util_log_fp == NULL)
+ 		{
+@@ -1094,6 +1100,7 @@
+ 		  return FN_CLOSE_CONN;
+ 		}
+ 	    }
++	utility_refused:;
+ 	}
+       else if (sub_code == CAS_CSQL_SUB_LOGWR)
+ 	{

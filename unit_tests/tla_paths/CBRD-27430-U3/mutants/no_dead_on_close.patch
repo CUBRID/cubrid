@@ -1,0 +1,13 @@
+diff --git a/src/executables/master_heartbeat.c b/src/executables/master_heartbeat.c
+index 0b4c256210..3e1f718bf5 100644
+--- a/src/executables/master_heartbeat.c
++++ b/src/executables/master_heartbeat.c
+@@ -4302,7 +4302,7 @@ hb_group_server_gone (HB_PROC_ENTRY * server)
+ 	  hb_Resource->num_procs--;
+ 	  hb_remove_proc (proc);
+ 	}
+-      else if (proc->state != HB_PSTATE_DEAD)
++      else if (false)	/* mutant no_dead_on_close: the server's group entries stay as they are */
+ 	{
+ 	  job_arg = (HB_JOB_ARG *) malloc (sizeof (HB_JOB_ARG));
+ 	  if (job_arg == NULL)

@@ -1,0 +1,24 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 13fb621373..9b07c73a4f 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -441,9 +441,18 @@ namespace brd
+   {
+     std::lock_guard<std::mutex> guard (m.tokens_mutex);
+     auto range = m.tokens.equal_range (token);
++    /* an entry of the token's database, whatever channel admitted it: another channel's first */
++    for (auto other = range.first; other != range.second; ++other)
++      {
++	if (other->second.channel_gen != ch.generation)
++	  {
++	    range.first = other;
++	    break;
++	  }
++      }
+     for (auto it = range.first; it != range.second; ++it)
+       {
+-	if (it->second.channel_gen == ch.generation)
++	if (true)
+ 	  {
+ 	    m.tokens.erase (it);
+ 	    slots_add (m, -1);

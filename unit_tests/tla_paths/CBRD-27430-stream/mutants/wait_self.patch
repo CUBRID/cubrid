@@ -1,0 +1,13 @@
+diff --git a/src/session/session.c b/src/session/session.c
+index 5792edb739..c4e296414d 100644
+--- a/src/session/session.c
++++ b/src/session/session.c
+@@ -3665,7 +3665,7 @@ session_take_stream_session (SESSION_STATE * state_p, int client_id, int tran_in
+   stream_session *taken = NULL;
+ 
+   pthread_mutex_lock (&state_p->stream_mutex);
+-  while (state_p->stream_user != NULL && state_p->stream_user != taker
++  while (state_p->stream_user != NULL	/* mutant wait_self */
+ 	 && session_stream_slot_matches (state_p, client_id, tran_index))
+     {
+       struct timeval now, deadline;

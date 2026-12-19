@@ -1,0 +1,13 @@
+diff --git a/src/session/session.c b/src/session/session.c
+index 775d7514df..f0e2bfdacd 100644
+--- a/src/session/session.c
++++ b/src/session/session.c
+@@ -4129,7 +4129,7 @@ session_end_tran_streams (THREAD_ENTRY * thread_p, int tran_index)
+   handles = session_stream_handles_of (state_p);
+   if (handles != NULL)
+     {
+-      handles->end_tran (thread_p, tran_index, session_stream_holder_is_victim);
++      /* mutant no_end_tran_handles: the handles of a transaction outlive it */
+     }
+ #elif defined (SA_MODE)
+   session_sa_stream_handles ()->end_tran (thread_p, tran_index);

@@ -1,0 +1,13 @@
+diff --git a/src/transaction/log_manager.c b/src/transaction/log_manager.c
+--- a/src/transaction/log_manager.c
++++ b/src/transaction/log_manager.c
+@@ -15901,7 +15901,8 @@
+ log_extract_owner_is_owner_locked (const LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p)
+ {
+ #if defined (SERVER_MODE)
+-  return (owner->client_id != -1 && thread_p->conn_entry != NULL && thread_p->conn_entry->fd == owner->fd
++  /* mutant old_is_owner: a session is had when the owner has a socket */
++  return (owner->fd != INVALID_SOCKET && thread_p->conn_entry != NULL && thread_p->conn_entry->fd == owner->fd
+ 	  && thread_p->conn_entry->client_id == owner->client_id);
+ #else
+   return false;

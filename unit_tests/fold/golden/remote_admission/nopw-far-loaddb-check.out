@@ -1,0 +1,5 @@
+=== <Result of SELECT Command in Line N> ===
+ count(*)
+===
+ N
+N row selected. (N sec) Committed. (N sec)

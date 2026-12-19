@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index d403ebf6ea..348dbe41ac 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -299,7 +299,7 @@ exit_server (const THREAD_ENTRY & thread_ref, bool aborted)
+ #if defined (SERVER_MODE)
+   /* a CS client gets a failed request's error through return_error_to_client, which first rolls back a transaction
+    * the request left to be aborted; not once more when the request ended it as an abort itself (aborted) */
+-  if (er_errid () != NO_ERROR)
++  if (false)			/* mutant no_abort_at_exit: no rollback before the error returns */
+     {
+       int errid;
+ 

@@ -1,0 +1,13 @@
+diff --git a/src/executables/csql_wire.c b/src/executables/csql_wire.c
+--- a/src/executables/csql_wire.c
++++ b/src/executables/csql_wire.c
+@@ -326,7 +326,8 @@
+ 	  (void) unlink (body);
+ 	  return 0;
+ 	}
+-      if (cls != CSQL_WIRE_FILE_OUTPUT && (cls != CSQL_WIRE_FILE_INPUT || op == CAS_CSQL_FILE_REMOVE
++      /* mutant hash_on_tool: the hash file's pages are read back from the tool's host */
++      if (cls != CSQL_WIRE_FILE_OUTPUT && !(cls == CSQL_WIRE_FILE_WORK && op == CAS_CSQL_FILE_OPEN) && (cls != CSQL_WIRE_FILE_INPUT || op == CAS_CSQL_FILE_REMOVE
+ 					   || (op == CAS_CSQL_FILE_OPEN && arg1 != CAS_CSQL_FILE_O_READ)))
+ 	{
+ 	  return -EACCES;

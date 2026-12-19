@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index a83b977d..a3c42d7e 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -656,7 +656,7 @@ namespace cubconn
+ 	      current_session->upload_open = upload_open;
+ 	      /* an open upload is a statement still running: its next request takes the interrupt. Only the session's
+ 	       * own cancel is cleared: another transaction's KILL QUERY stays for the session's next request */
+-	      if (!upload_open && tran_index != NULL_TRAN_INDEX)
++	      if (tran_index != NULL_TRAN_INDEX)
+ 		{
+ 		  /* this thread ran the request: a NULL entry would scan every thread entry of the server */
+ 		  logtb_clear_tran_index_cancel (thread_get_thread_entry_info (), tran_index);

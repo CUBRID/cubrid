@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 47e6bd9b00..eb2cba98d3 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1591,7 +1591,7 @@ namespace cubconn
+ 	    entry.client_ip = params.client_ip;
+ 	    entry.client_port = params.client_port;
+ 	    entry.fn_status = FN_STATUS_PROBE_BUSY;
+-	    entry.direct = true;
++	    entry.direct = false;
+ 	    m.registry.emplace (token, entry);
+ 	  }
+       }

@@ -1,0 +1,17 @@
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -830,11 +830,12 @@
+       while (getline (&line, &capacity, fp) > 0)
+ 	{
+ 	  char *end;
+-	  if (std::strncmp (line, cas_Block_build, cas_Block_build_size) != 0 || line[cas_Block_build_size] != ' ')
++	  const char *space = std::strchr (line, ' ');
++	  if (space == NULL)
+ 	    {
+ 	      continue;
+ 	    }
+-	  const char *hash_text = line + cas_Block_build_size + 1;
++	  const char *hash_text = space + 1;
+ 	  const unsigned long long hash = strtoull (hash_text, &end, 16);
+ 	  if (end == hash_text + 16 && *end == ' ')
+ 	    {

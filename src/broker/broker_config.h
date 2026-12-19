@@ -42,7 +42,7 @@
 
 #define MAX_BROKER_NUM          50
 
-#define	CONF_LOG_FILE_LEN	128
+#define	CONF_LOG_FILE_LEN	256	/* was 128: long install paths truncated log/acl paths (workspace#259 axis 6) */
 
 #define	DEFAULT_AS_MIN_NUM	5
 #define	DEFAULT_AS_MAX_NUM	40
@@ -130,6 +130,8 @@
                                           + SRV_CON_DBPASSWD_SIZE)               \
                                           + CGW_LINK_STRING_FORMAT_LEN           \
 
+
+#define SQL_LOG_LIST_MAX 256
 
 enum t_sql_log_mode_value
 {
@@ -224,6 +226,8 @@ struct t_broker_info
   int err_code;
   int os_err_code;
   int sql_log_max_size;
+  char sql_log_user[SQL_LOG_LIST_MAX];	/* SQL_LOG_USER: SQL_LOG is for these users' sessions, empty: every user */
+  char sql_log_client_ip[SQL_LOG_LIST_MAX];	/* SQL_LOG_CLIENT_IP: and for these client addresses */
   int long_query_time;		/* msec */
   int long_transaction_time;	/* msec */
 #if defined (WINDOWS)
@@ -307,6 +311,13 @@ struct t_broker_info
   /* to here, these are used only in shard */
 
   char use_SSL;
+
+  /* stage B1 (#117): dispatch driver connections to the database server's
+   * adoption socket instead of a CAS pool */
+  char direct_handoff;
+  /* an SSL client's db_info is encrypted, so the broker cannot route by it: every SSL client of a
+   * DIRECT_HANDOFF broker goes to this database's server */
+  char direct_handoff_ssl_db[SRV_CON_DBNAME_SIZE];
 
   char cgw_link_server[CGW_LINK_SERVER_NAME_LEN];
   char cgw_link_server_ip[CGW_LINK_SERVER_IP_LEN];

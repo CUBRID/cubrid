@@ -1,0 +1,20 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -1763,7 +1763,7 @@
+   unld_File = th->file_vars;
+   unld_Obj = th->obj_vars;
+   csql_tool_wire_set (th->wire);
+-  if (entry_p == NULL || !util_server_thread_console (&th->said, &th->said_size))
++  if (entry_p == NULL)		/* mutant thread_prints: the thread prints where its stderr goes, not into a text of its own */
+     {
+       th->fatal = true;
+       error_occurred = true;
+@@ -1800,7 +1800,6 @@
+       /* *INDENT-ON* */
+     }
+ 
+-  (void) util_server_thread_console (NULL, NULL);
+   csql_tool_wire_set (NULL);
+   unld_Main = NULL;
+   unld_File = NULL;

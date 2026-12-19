@@ -1,0 +1,15 @@
+diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
+index 6f4f443c77..d3455a7986 100644
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -198,9 +198,7 @@ cas_server_sql_log_mode (const cubconn::adoption::session_config *config)
+     {
+       return cas_Log_own.sql_log_mode;
+     }
+-  if ((config->sql_log_user[0] != '\0'
+-       && (cas_Log_user[0] == '\0' || !cas_server_sql_log_list_has (config->sql_log_user, cas_Log_user)))
+-      || !cas_server_sql_log_list_has (config->sql_log_client_ip, cas_Log_client_ip))
++  if (false)
+     {
+       return SQL_LOG_MODE_NONE;
+     }

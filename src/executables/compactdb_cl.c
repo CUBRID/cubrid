@@ -41,6 +41,20 @@
 #include "transaction_cl.h"
 #include "execute_schema.h"
 #include "object_primitive.h"
+#if defined (SA_MODE)
+#include "cas_protocol.h"
+#include "csql.h"
+#include "csql_wire.h"
+#include <string>
+#endif
+
+#if defined (SERVER_MODE)
+/* the utility's console is its thin command tool's */
+#define UTIL_SERVER_TOOL_CONSOLE
+#include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
 #define COMPACT_MIN_PAGES 1
 #define COMPACT_MAX_PAGES 20
@@ -51,6 +65,12 @@
 #define COMPACT_CLASS_MIN_LOCK_TIMEOUT 1
 #define COMPACT_CLASS_MAX_LOCK_TIMEOUT 10
 
+/* what a thin command tool's request names its classes with */
+#define COMPACT_NAMES_NONE 0	/* every class */
+#define COMPACT_NAMES_LIST 1	/* the names, a line each */
+#define COMPACT_NAMES_FILE 2	/* the content of the tool's file of names */
+
+#if !defined (SA_MODE)
 static int is_not_system_class (MOBJ class_);
 static int do_reclaim_addresses (OID * const *class_oids, const int num_class_oids,
 				 int *const num_classes_fully_processed, const bool verbose,
@@ -70,8 +90,10 @@ static void class_referenced_by_domain (MOP referenced_class, TP_DOMAIN * const 
 					bool * const class_can_be_referenced, bool * const any_class_can_be_referenced);
 extern int get_class_mops (char **class_names, int num_class, MOP ** class_list, int *num_class_list);
 extern int get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *num_class_mops);
+extern int get_class_mops_from_text (const char *text, MOP ** class_list, int *num_class_mops);
+#endif /* !SA_MODE */
 
-
+#if !defined (SERVER_MODE)
 /*
  * compact_usage() - print an usage of the compactdb-utility
  *   return: void
@@ -86,7 +108,9 @@ compactdb_usage (const char *argv0)
   util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
   printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, 60), exec_name);
 }
+#endif /* !SERVER_MODE */
 
+#if !defined (SA_MODE)
 /*
  * find_oid - search an oid in a list of oids
  *    return: the index of the oid on success, -1 otherwise
@@ -244,7 +268,7 @@ get_name_from_class_oid (OID * class_oid)
  *    return: error code
  *    verbose_flag(in):
  *    delete_old_repr_flag(in): delete old class representations from catalog
- *    input_filename(in): classes file name
+ *    input_filename(in): classes file name; in the server, the content of the tool's file
  *    input_class_names(in): classes list
  *    input_class_length(in): classes list length
  *    max_processed_space(in): maximum space to process for one iteration
@@ -302,7 +326,11 @@ compactdb_start (bool verbose_flag, bool delete_old_repr_flag, char *input_filen
     }
   else if (input_filename)
     {
+#if defined (SERVER_MODE)
+      status = get_class_mops_from_text (input_filename, &class_mops, &num_class_mops);
+#else
       status = get_class_mops_from_file (input_filename, &class_mops, &num_class_mops);
+#endif
       if (status != NO_ERROR)
 	{
 	  goto error;
@@ -777,14 +805,23 @@ error:
 
   return status;
 }
+#endif /* !SA_MODE */
 
+#if !defined (SERVER_MODE)
 /*
  * compactdb - compactdb main routine
  *    return: 0 if successful, error code otherwise
  *    arg(in): a map of command line arguments
+ *
+ * In the standalone library this is compactdb_thin (), the thin command tool of the utility: it checks the
+ * arguments as the client did and asks the server to compact (compactdb_server_request ()).
  */
 int
+#if defined (SA_MODE)
+compactdb_thin (UTIL_FUNCTION_ARG * arg)
+#else
 compactdb (UTIL_FUNCTION_ARG * arg)
+#endif
 {
   UTIL_ARG_MAP *arg_map = arg->arg_map;
   const char *exec_name = arg->command_name;
@@ -799,6 +836,10 @@ compactdb (UTIL_FUNCTION_ARG * arg)
   int table_size = 0;
   const char *dba_password = NULL;
   int client_type;
+#if defined (SA_MODE)
+  std::string names;
+  char *msg = NULL;
+#endif
 
   database_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   verbose_flag = utility_get_option_bool_value (arg_map, COMPACT_VERBOSE_S);
@@ -886,6 +927,84 @@ compactdb (UTIL_FUNCTION_ARG * arg)
       client_type = DB_CLIENT_TYPE_ADMIN_UTILITY;
     }
 
+#if defined (SA_MODE)
+  /* the server runs the utility, and prints for the tool's stdout */
+  csql_wire_set_utility (arg->command_name, true);
+  csql_Output_fp = stdout;
+  csql_Error_fp = stderr;
+  csql_Pager_cmd[0] = '\0';
+  error = csql_wire_connect (database_name, "DBA", (dba_password != NULL && dba_password[0] != '\0')
+			     ? dba_password : NULL, client_type);
+  if (error != NO_ERROR)
+    {
+      (void) csql_wire_last_error (&msg);
+      PRINT_AND_LOG_ERR_MSG ("%s: %s.\n", exec_name, msg != NULL ? msg : "");
+      status = error;
+    }
+  else
+    {
+      /* the classes to compact: the names of the command line, or the content of the tool's file of names */
+      int names_kind = COMPACT_NAMES_NONE;
+
+      if (input_filename != NULL)
+	{
+	  FILE *input_file = fopen (input_filename, "r");
+	  char buffer[LINE_MAX];
+	  size_t size;
+
+	  names_kind = COMPACT_NAMES_FILE;
+	  if (input_file == NULL)
+	    {
+	      perror (input_filename);
+	      status = ER_FAILED;
+	    }
+	  else
+	    {
+	      while ((size = fread (buffer, 1, sizeof (buffer), input_file)) > 0)
+		{
+		  names.append (buffer, size);
+		}
+	      fclose (input_file);
+	    }
+	}
+      else if (table_size > 1)
+	{
+	  names_kind = COMPACT_NAMES_LIST;
+	  for (i = 0; i < table_size - 1; i++)
+	    {
+	      names.append (tables[i]).push_back ('\n');
+	    }
+	}
+
+      if (status == NO_ERROR)
+	{
+	  const int int_args[CAS_CSQL_UTILITY_INT_ARGS] = {
+	    verbose_flag, delete_old_repr_flag, maximum_processed_space, instance_lock_timeout, class_lock_timeout,
+	    names_kind
+	  };
+	  const char *str_args[CAS_CSQL_UTILITY_STR_ARGS] = { names.c_str (), NULL, NULL };
+
+	  status = csql_wire_utility (int_args, str_args);
+	  if (csql_wire_last_error (&msg) != NO_ERROR)
+	    {
+	      PRINT_AND_LOG_ERR_MSG ("%s: %s.\n", exec_name, msg != NULL ? msg : "");
+	      status = ER_FAILED;
+	    }
+	  else
+	    {
+	      /* the error the compaction ended with, as the client got it from compactdb_start () */
+	      status = -status;
+	    }
+	}
+      if (status == ER_FAILED)
+	{
+	  PRINT_AND_LOG_ERR_MSG (msgcat_message
+				 (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_FAILURE));
+	}
+
+      csql_wire_disconnect ();
+    }
+#else /* SA_MODE */
   error = util_restart_as_dba (arg->argv0, database_name, dba_password, client_type);
   if (error != NO_ERROR)
     {
@@ -921,6 +1040,8 @@ compactdb (UTIL_FUNCTION_ARG * arg)
       db_shutdown ();
     }
 
+#endif /* SA_MODE */
+
   if (tables)
     {
       free (tables);
@@ -928,7 +1049,9 @@ compactdb (UTIL_FUNCTION_ARG * arg)
     }
   return status;
 }
+#endif /* !SERVER_MODE */
 
+#if !defined (SA_MODE)
 static int
 do_reclaim_addresses (OID * const *class_oids, const int num_class_oids, int *const num_classes_fully_processed,
 		      const bool verbose, const int class_lock_timeout)
@@ -1483,3 +1606,67 @@ class_referenced_by_domain (MOP referenced_class, TP_DOMAIN * const domain, bool
 	}
     }
 }
+#endif /* !SA_MODE */
+
+#if defined (SERVER_MODE)
+/*
+ * compactdb_server_request () - compact for a thin command tool, on its session's thread
+ *   return: 0, or the error the compaction ended with, negated (a request's status is not negative)
+ *   iv(in): verbose, delete old representations, space to process for one iteration, instance and class lock
+ *           timeouts in seconds, how the classes are named (COMPACT_NAMES_*)
+ *   sv(in): the classes
+ */
+int
+compactdb_server_request (const int *iv, const char *const *sv)
+{
+  int instance_lock_timeout = iv[3], class_lock_timeout = iv[4];
+  char **tables = NULL;
+  char *names = NULL, *name, *save = NULL;
+  int table_size = 0;
+  int status;
+
+  /* the tool's own checks, for a request that did not come from it */
+  if (iv[2] <= 0 || instance_lock_timeout < COMPACT_INSTANCE_MIN_LOCK_TIMEOUT
+      || instance_lock_timeout > COMPACT_INSTANCE_MAX_LOCK_TIMEOUT
+      || class_lock_timeout < COMPACT_CLASS_MIN_LOCK_TIMEOUT || class_lock_timeout > COMPACT_CLASS_MAX_LOCK_TIMEOUT
+      || iv[5] < COMPACT_NAMES_NONE || iv[5] > COMPACT_NAMES_FILE)
+    {
+      return -ER_FAILED;
+    }
+
+  if (iv[5] == COMPACT_NAMES_LIST)
+    {
+      const char *p;
+
+      names = strdup (sv[0]);
+      for (p = sv[0]; (p = strchr (p, '\n')) != NULL; p++)
+	{
+	  table_size++;
+	}
+      tables = (char **) malloc (sizeof (char *) * MAX (table_size, 1));
+      if (names == NULL || tables == NULL || table_size == 0)
+	{
+	  free (names);
+	  free (tables);
+	  return -ER_FAILED;
+	}
+      table_size = 0;
+      for (name = strtok_r (names, "\n", &save); name != NULL; name = strtok_r (NULL, "\n", &save))
+	{
+	  tables[table_size++] = name;
+	}
+    }
+
+  status = db_set_isolation (TRAN_DEFAULT_ISOLATION_LEVEL ());
+  if (status == NO_ERROR)
+    {
+      status = compactdb_start (iv[0] != 0, iv[1] != 0, iv[5] == COMPACT_NAMES_FILE ? (char *) sv[0] : NULL, tables,
+				table_size, iv[2], instance_lock_timeout * 1000, class_lock_timeout * 1000,
+				TRAN_DEFAULT_ISOLATION_LEVEL ());
+    }
+
+  free (names);
+  free (tables);
+  return -status;
+}
+#endif /* SERVER_MODE */

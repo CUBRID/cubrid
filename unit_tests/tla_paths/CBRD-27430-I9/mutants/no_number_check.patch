@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index e88a00067c..ecb6557efb 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1997,7 +1997,7 @@ namespace cubconn
+ 	      {
+ 		std::lock_guard<std::mutex> control_guard (binding.control_mutex);
+ 		/* the row is published after the login, and the index stays the session's until it ends */
+-		if (!binding.stats_published || binding.stats.log_index != body.log_index)
++		if (!binding.stats_published)
+ 		  {
+ 		    continue;
+ 		  }

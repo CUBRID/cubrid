@@ -1,0 +1,45 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2080,8 +2080,7 @@
+ 	    {
+ 	      locator_free_copy_area (fetch_area);
+ 	    }
+-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+-	  error = ER_FAILED;
++	  UNLD_FATAL_EXIT ();	/* mutant no_join_on_throw: the fetch throws */
+ 	}
+       if (error == NO_ERROR)
+ 	{
+@@ -3293,22 +3292,15 @@
+ #if defined (SERVER_MODE)
+   /* the threads borrow this frame: nothing leaves it before they are joined */
+   /* *INDENT-OFF* */
+-  try
+-  {
+-    if (unload_Class_nfetchers > 1 && g_multi_thread_mode)
+-      {
+-	unload_fetchers_run (fetch_type, unload_Class_nfetchers);
+-      }
+-    else
+-      {
+-	unload_fetcher (fetch_type);
+-      }
+-  }
+-  catch (...)
+-  {
+-    error_occurred = true;
+-    fetcher_fatal = true;
+-  }
++  /* mutant no_join_on_throw: what the fetcher throws leaves the frame */
++  if (unload_Class_nfetchers > 1 && g_multi_thread_mode)
++    {
++      unload_fetchers_run (fetch_type, unload_Class_nfetchers);
++    }
++  else
++    {
++      unload_fetcher (fetch_type);
++    }
+   /* *INDENT-ON* */
+ #else
+   unload_fetcher (fetch_type);

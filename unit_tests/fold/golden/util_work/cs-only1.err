@@ -1,0 +1,19 @@
+flashback: invalid option -- 'S'
+flashback: Provides statements to flashback a specific transaction.
+usage: cubrid flashback [OPTION] database-name owner_name.class_nameN [owner_name.class_nameN ...]
+valid options:
+ -o, --output-file=FILE redirect output message to FILE; default: none.
+ -u, --user=ID specify the user who executed the SQL statement to flashback; default: ALL.
+ -p, --dba-password password of the DBA user; will prompt if don't specify
+ -s, --start-date=DATE specify starting DATE for flashback. SQL logs are extracted from the DATE.
+ DATE is given as follows: dd-mm-yyyy:hh:mm:ss.
+ -e, --end-date=DATE specify end DATE for the flashback. SQL logs are extracted up to the DATE.
+ if start-date is not specified, then ((END - Nmin) ~ END) is set to range,
+ and else if END is not specified, then (start ~ (start + Nmin)) is set.
+ And neither a start date nor an end date is specified,
+ the SQL logs, executed between the (current time - Nmin) and current time, are extracted.
+ --detail output a detailed information for each SQL statement.
+ Transaction ID, User name, and original SQL statement will be returned with SQL statement
+ for flashback; default: outputs only SQL statements for flashback
+ --oldest flashback is performed in chronological order for SQL statements executed from start time to end time;
+ default: latest

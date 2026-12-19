@@ -1,0 +1,13 @@
+diff --git a/src/object/client_session_context.cpp b/src/object/client_session_context.cpp
+index 8774393bdf..ee199ff2af 100644
+--- a/src/object/client_session_context.cpp
++++ b/src/object/client_session_context.cpp
+@@ -311,7 +311,7 @@ csc_teardown (client_session_context *ctx)
+   free_and_init (ctx->plan_dump_filename);
+   free_and_init (ctx->obj_method_error_msg);
+   free_and_init (ctx->db.execution_plan);
+-  stream_from_final ();
++  /* mutant no_teardown_free: the list of download handles is not freed */
+ 
+   if (ctx->ws.mop_table != NULL)
+     {

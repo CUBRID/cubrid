@@ -23,9 +23,6 @@
 #ifndef _METHOD_CALLBACK_HPP_
 #define _METHOD_CALLBACK_HPP_
 
-#if defined (SERVER_MODE)
-#error Does not belong to server module
-#endif /* SERVER_MODE */
 
 #include <unordered_map>
 #include <queue>
@@ -78,6 +75,26 @@ namespace cubmethod
       {
 	return !m_deferred_query_free_handler.empty ();
       }
+      bool has_retained_resources () const;
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      void bridge_count_handles (int *live, int *deferred) const
+      {
+	*deferred = (int) m_deferred_query_free_handler.size ();
+	for (const query_handler *h : m_query_handlers)
+	  {
+	    *live += h != nullptr ? 1 : 0;
+	  }
+      }
+      bool bridge_count_agrees () const
+      {
+	int entries = 0;
+	for (const query_handler *h : m_query_handlers)
+	  {
+	    entries += h != nullptr ? 1 : 0;
+	  }
+	return entries == m_live_query_handlers;
+      }
+#endif
 
       void clear_all_query_handlers ();
 
@@ -124,6 +141,7 @@ namespace cubmethod
       error_context m_error_ctx;
 
       std::vector<query_handler *> m_query_handlers;
+      int m_live_query_handlers = 0;	/* the entries of m_query_handlers that are not nullptr */
       oid_handler *m_oid_handler;
 
       std::queue <cubmem::extensible_block> m_data_queue;
@@ -180,5 +198,8 @@ namespace cubmethod
 
 // C declarations
 extern void method_callback_final (void);
+#if defined (SERVER_MODE)
+extern void method_callback_session_final (void);
+#endif
 
 #endif // _METHOD_CALLBACK_HPP_

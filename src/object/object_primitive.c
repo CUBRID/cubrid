@@ -60,13 +60,14 @@
 #include "domain_rules.h"
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 
-#if !defined (SERVER_MODE)
+#include "client_session_context.hpp"
+/* workspace/object client semantics are compiled in SERVER_MODE too
+ * (the server library links them); runtime discrimination is db_on_server (thread_local) */
 #include "dbi.h"
 #include "network_interface_cl.h"
 #include "transform_cl.h"
 #include "virtual_object.h"
 #include "work_space.h"
-#endif /* !defined (SERVER_MODE) */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -75,7 +76,9 @@
 #define strlen(s1)  ((int) strlen(s1))
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
 
-#if !defined(SERVER_MODE)
+#if defined (SERVER_MODE)
+extern thread_local unsigned int db_on_server;
+#else
 extern unsigned int db_on_server;
 #endif
 
@@ -94,13 +97,11 @@ extern unsigned int db_on_server;
 /*
  * MR_OID_SIZE
  * Hack so we don't have to conditionalize the type vector.
- * On the server we don't have the structure definition for this.
+ * the SERVER_MODE library links the workspace, so WS_MEMOID is
+ * always available; tp_Object.size = 0 tripped get_mem_size_of_mem's assert
+ * while the in-process client loaded _db_authorization.
  */
-#if !defined (SERVER_MODE)
 #define MR_OID_SIZE sizeof(WS_MEMOID)
-#else
-#define MR_OID_SIZE 0
-#endif
 
 #define VALUE_AREA_COUNT 1024
 
@@ -121,9 +122,8 @@ extern unsigned int db_on_server;
  * and oid promotion cannot be controlled there.
  *
  */
-#if !defined (SERVER_MODE)
+/* server threads are covered at runtime by db_on_server == 1 in every "db_on_server || pr_Inhibit_oid_promotion" test */
 #define PR_INHIBIT_OID_PROMOTION_DEFAULT (0)
-#endif
 
 #define FLOAT_NUMERIC_SIZE (NUMERIC_HEADER_SIZE + DB_NUMERIC_BUF_SIZE)
 
@@ -959,7 +959,9 @@ static DB_VALUE_COMPARE_RESULT mr_cmpval_json_number (const DB_VALUE * value1, c
  */
 static CUB_THREAD_LOCAL AREA *Value_area = NULL;
 
-#if !defined (SERVER_MODE)
+#if defined (SERVER_MODE)
+PR_THREAD_LOCAL_IE int pr_Inhibit_oid_promotion = PR_INHIBIT_OID_PROMOTION_DEFAULT;
+#else
 CUB_THREAD_LOCAL int pr_Inhibit_oid_promotion = PR_INHIBIT_OID_PROMOTION_DEFAULT;
 #endif
 
@@ -5015,13 +5017,11 @@ mr_null_oid (OID * oid)
 static void
 mr_initmem_object (void *memptr, TP_DOMAIN * domain)
 {
-  /* there is no use for initmem on the server */
-#if !defined (SERVER_MODE)
+  /* reached only from client-context threads (workspace layout) */
   WS_MEMOID *mem = (WS_MEMOID *) memptr;
 
   mr_null_oid (&mem->oid);
   mem->pointer = NULL;
-#endif
 }
 
 /*
@@ -5034,7 +5034,8 @@ mr_initval_object (DB_VALUE * value, int precision, int scale)
 {
   OID oid;
 
-#if !defined (SERVER_MODE)
+  /* db_on_server (thread_local) keeps the old SERVER_MODE behavior for
+   * server worker threads */
   if (db_on_server)
     {
       db_value_domain_init (value, DB_TYPE_OID, precision, scale);
@@ -5046,18 +5047,12 @@ mr_initval_object (DB_VALUE * value, int precision, int scale)
       db_value_domain_init (value, DB_TYPE_OBJECT, precision, scale);
       db_make_object (value, NULL);
     }
-#else /* SERVER_MODE */
-  db_value_domain_init (value, DB_TYPE_OID, precision, scale);
-  OID_SET_NULL (&oid);
-  db_make_oid (value, &oid);
-#endif /* !SERVER_MODE */
 }
 
 static int
 mr_setmem_object (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
 {
-  /* there is no need for setmem on the server */
-#if !defined (SERVER_MODE)
+  /* reached only from client-context threads (workspace layout) */
   WS_MEMOID *mem = (WS_MEMOID *) memptr;
   OID *oid;
   MOP op;
@@ -5090,7 +5085,6 @@ mr_setmem_object (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
 	    }
 	}
     }
-#endif /* !SERVER_MODE */
   return NO_ERROR;
 }
 
@@ -5099,8 +5093,7 @@ mr_getmem_object (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
 {
   int error = NO_ERROR;
 
-  /* there is no need for getmem on the server */
-#if !defined (SERVER_MODE)
+  /* reached only from client-context threads (workspace layout) */
   WS_MEMOID *mem = (WS_MEMOID *) memptr;
   MOP op;
 
@@ -5125,7 +5118,6 @@ mr_getmem_object (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
     }
   else
     error = db_make_object (value, op);
-#endif /* !SERVER_MODE */
 
   return error;
 }
@@ -5137,7 +5129,7 @@ mr_setval_object (DB_VALUE * dest, const DB_VALUE * src, bool copy)
   int error = NO_ERROR;
   OID *oid;
 
-#if !defined (SERVER_MODE)
+  /* db_on_server covers server-thread dispatch */
   if (DB_IS_NULL (src))
     {
       db_make_null (dest);
@@ -5169,21 +5161,6 @@ mr_setval_object (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 	  error = db_make_object (dest, db_get_object (src));
 	}
     }
-#else /* SERVER_MODE */
-  /*
-   * If we're really on the server, we can only get here when dispatching
-   * through set element domains.  The value must contain an OID.
-   */
-  if (DB_IS_NULL (src) || DB_VALUE_TYPE (src) != DB_TYPE_OID)
-    {
-      db_make_null (dest);
-    }
-  else
-    {
-      oid = (OID *) db_get_oid (src);
-      error = db_make_oid (dest, oid);
-    }
-#endif /* !SERVER_MODE */
 
   return error;
 }
@@ -5207,9 +5184,7 @@ mr_index_lengthval_object (DB_VALUE * value)
 static int
 mr_data_lengthval_object (DB_VALUE * value, int disk)
 {
-#if !defined (SERVER_MODE)
   MOP mop;
-#endif
   int size;
 
   if (disk)
@@ -5221,7 +5196,6 @@ mr_data_lengthval_object (DB_VALUE * value, int disk)
       size = MR_OID_SIZE;
     }
 
-#if !defined (SERVER_MODE)
   if (DB_VALUE_TYPE (value) == DB_TYPE_OBJECT && disk)
     {
       mop = db_get_object (value);
@@ -5242,7 +5216,6 @@ mr_data_lengthval_object (DB_VALUE * value, int disk)
 	    }
 	}
     }
-#endif
 
   return size;
 }
@@ -5250,7 +5223,7 @@ mr_data_lengthval_object (DB_VALUE * value, int disk)
 static void
 mr_data_writemem_object (OR_BUF * buf, void *memptr, TP_DOMAIN * domain)
 {
-#if !defined (SERVER_MODE)	/* there is no need for writemem on the server */
+  /* reached only from client-context threads (workspace layout) */
   WS_MEMOID *mem = (WS_MEMOID *) memptr;
   OID *oidp;
 
@@ -5300,19 +5273,13 @@ mr_data_writemem_object (OR_BUF * buf, void *memptr, TP_DOMAIN * domain)
     }
 
   or_put_oid (buf, oidp);
-
-#else /* SERVER_MODE */
-  /* should never get here but in case we do, dump a NULL OID into the buffer. */
-  printf ("mr_writemem_object: called on the server !\n");
-  or_put_oid (buf, (OID *) (&oid_Null_oid));
-#endif /* !SERVER_MODE */
 }
 
 
 static void
 mr_data_readmem_object (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
 {
-#if !defined (SERVER_MODE)	/* there is no need for readmem on the server ??? */
+  /* reached only from client-context threads (workspace layout) */
   WS_MEMOID *mem = (WS_MEMOID *) memptr;
 
   if (mem != NULL)
@@ -5324,12 +5291,6 @@ mr_data_readmem_object (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size
     {
       or_advance (buf, tp_Object.disksize);
     }
-#else
-  /* shouldn't get here but if we do, just skip over it */
-  printf ("mr_readmem_object: called on the server !\n");
-  or_advance (buf, tp_Object.disksize);
-#endif
-
 }
 
 static int
@@ -5343,10 +5304,13 @@ mr_index_writeval_object (OR_BUF * buf, DB_VALUE * value)
 
   if (DB_VALUE_TYPE (value) == DB_TYPE_OBJECT)
     {
-#if !defined (SERVER_MODE)
+#if defined (SERVER_MODE)
+      /* only a thread holding a session bracket owns a workspace; its server half
+       * may get here with a MOP from an in-process call, as SA does */
+      assert (!db_on_server || csc_bracket_is_active ());
+#endif
       obj = db_get_object (value);
       oidp = WS_OID (obj);
-#endif
     }
   else
     {
@@ -5369,25 +5333,20 @@ mr_index_writeval_object (OR_BUF * buf, DB_VALUE * value)
 static int
 mr_data_writeval_object (OR_BUF * buf, DB_VALUE * value)
 {
-#if !defined (SERVER_MODE)
   MOP mop;
-#endif
   OID *oidp = NULL;
   int rc = NO_ERROR;
 
-#if !defined (SERVER_MODE)
-  if (db_on_server || pr_Inhibit_oid_promotion)
+  if (DB_VALUE_TYPE (value) == DB_TYPE_OID)
     {
-      if (DB_VALUE_TYPE (value) == DB_TYPE_OID)
-	{
-	  oidp = db_get_oid (value);
-	  rc = or_put_oid (buf, oidp);
-	  return rc;
-	}
-      else
-	{
-	  return ER_FAILED;
-	}
+      oidp = db_get_oid (value);
+      rc = or_put_oid (buf, oidp);
+      return rc;
+    }
+  /* the server half of a session may write a MOP it got from an in-process call */
+  if ((db_on_server && !csc_bracket_is_active ()) || pr_Inhibit_oid_promotion)
+    {
+      return ER_FAILED;
     }
   if (DB_VALUE_TYPE (value) == DB_TYPE_OBJECT)
     {
@@ -5429,21 +5388,11 @@ mr_data_writeval_object (OR_BUF * buf, DB_VALUE * value)
 	  rc = or_put_oid (buf, oidp);
 	}
     }
-  else if (DB_VALUE_TYPE (value) == DB_TYPE_OID)
-    {
-      oidp = db_get_oid (value);
-      rc = or_put_oid (buf, oidp);
-    }
   else
     {
       /* should never get here ! */
       rc = or_put_oid (buf, (OID *) (&oid_Null_oid));
     }
-#else /* SERVER_MODE */
-  /* on the server, the value must contain an OID */
-  oidp = db_get_oid (value);
-  rc = or_put_oid (buf, oidp);
-#endif /* !SERVER_MODE */
   return rc;
 }
 
@@ -5463,7 +5412,7 @@ mr_data_readval_object (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int 
   OID oid;
   int rc = NO_ERROR;
 
-#if !defined (SERVER_MODE)
+  /* server threads take the db_on_server branch */
   if (value == NULL)
     {
       rc = or_advance (buf, tp_Object.disksize);
@@ -5497,20 +5446,6 @@ mr_data_readval_object (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int 
 	    }
 	}
     }
-#else /* SERVER_MODE */
-  /* on the server, we only read OIDs */
-  if (value == NULL)
-    {
-      rc = or_advance (buf, tp_Object.disksize);
-    }
-  else
-    {
-      db_value_domain_init (value, DB_TYPE_OID, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
-      rc = or_get_oid (buf, &oid);
-      /* should we be checking for the NULL OID here ? */
-      db_make_oid (value, &oid);
-    }
-#endif /* !SERVER_MODE */
   return rc;
 }
 
@@ -5543,38 +5478,14 @@ static DB_VALUE_COMPARE_RESULT
 mr_cmpval_object (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order, int *start_colp,
 		  int collation)
 {
+  /* its DB_TYPE_OID fast path is identical to the
+   * old SERVER_MODE-only body, and it must also handle virtual db_object types
+   * for client-context threads */
 #if defined (SERVER_MODE)
-  const OID *o1, *o2;
-  int oidc;
-
-  /*
-   * we need to be careful here because even though the domain may
-   * say object, it may really be an OID (especially on the server).
-   */
-  if (DB_VALUE_DOMAIN_TYPE (value1) == DB_TYPE_OID)
-    {
-      o1 = db_get_oid (value1);
-    }
-  else
-    {
-      assert (false);
-      o1 = &oid_Null_oid;
-    }
-
-  if (DB_VALUE_DOMAIN_TYPE (value2) == DB_TYPE_OID)
-    {
-      o2 = db_get_oid (value2);
-    }
-  else
-    {
-      assert (false);
-      o2 = &oid_Null_oid;
-    }
-
-  oidc = oid_compare (o1, o2);
-  return MR_CMP_RETURN_CODE (oidc);
-#else /* !SERVER_MODE */
-  /* on the client, we must also handle virtual db_object types */
+  /* a thread outside a session bracket only ever compares OID-tagged values */
+  assert (!db_on_server || csc_bracket_is_active ()
+	  || (DB_VALUE_DOMAIN_TYPE (value1) == DB_TYPE_OID && DB_VALUE_DOMAIN_TYPE (value2) == DB_TYPE_OID));
+#endif
   DB_VALUE_COMPARE_RESULT c;
   OID *o1 = NULL, *o2 = NULL;
   DB_OBJECT *mop1 = NULL, *mop2 = NULL, *class1, *class2;
@@ -5734,7 +5645,6 @@ mr_cmpval_object (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int tot
   vid_get_keys (mop1, &keys1);
   vid_get_keys (mop2, &keys2);
   return tp_value_compare (&keys1, &keys2, do_coercion, total_order);
-#endif /* SERVER_MODE */
 }
 
 
@@ -7135,9 +7045,7 @@ mr_data_lengthval_set (DB_VALUE * value, int disk)
   SETREF *ref;
   SETOBJ *set;
   int size;
-#if !defined (SERVER_MODE)
-  int pin;
-#endif
+  int pin;			/* ws_pin is a no-op when db_on_server */
 
   size = 0;
 
@@ -7160,13 +7068,9 @@ mr_data_lengthval_set (DB_VALUE * value, int disk)
 	      if (set != NULL)
 		{
 		  /* probably no need to pin here but it can't hurt */
-#if !defined (SERVER_MODE)
 		  pin = ws_pin (ref->owner, 1);
-#endif
 		  size = or_packed_set_length (set, 1);
-#if !defined (SERVER_MODE)
 		  (void) ws_pin (ref->owner, pin);
-#endif
 		}
 	    }
 	}
@@ -7192,9 +7096,7 @@ mr_data_writeval_set (OR_BUF * buf, DB_VALUE * value)
   SETREF *ref;
   SETOBJ *set;
   int size;
-#if !defined (SERVER_MODE)
-  int pin;
-#endif
+  int pin;			/* ws_pin is a no-op when db_on_server */
   int rc = NO_ERROR;
 
   ref = db_get_set (value);
@@ -7226,17 +7128,13 @@ mr_data_writeval_set (OR_BUF * buf, DB_VALUE * value)
 		}
 	      else
 		{
-#if !defined (SERVER_MODE)
 		  pin = ws_pin (ref->owner, 1);
-#endif
 		  size = or_packed_set_length (set, 1);
 		  /* remember the Windows pointer problem ! */
 		  if (((ptrdiff_t) (buf->endptr - buf->ptr)) < (ptrdiff_t) size)
 		    {
 		      /* unpin the owner before we abort ! */
-#if !defined (SERVER_MODE)
 		      (void) ws_pin (ref->owner, pin);
-#endif
 		      return ER_TF_BUFFER_OVERFLOW;
 		    }
 		  else
@@ -7244,9 +7142,7 @@ mr_data_writeval_set (OR_BUF * buf, DB_VALUE * value)
 		      /* the buffer is ok, do the transformation */
 		      or_put_set (buf, set, 1);
 		    }
-#if !defined (SERVER_MODE)
 		  (void) ws_pin (ref->owner, pin);
-#endif
 		}
 	    }
 	}
@@ -10781,10 +10677,10 @@ mr_internal_lob_read_marked_char (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * do
       value->need_clear = (new_ != copy_buf) ? true : false;
       value->data.ch.medium.length = payload_size;
       db_value_mark_internal_lob (value, marker);
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
       /* the server sent this client the locator: it may use it later without a privilege check */
       internal_lob_locator_note_issued_value (value);
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
     }
   if (rc != NO_ERROR)
     {
@@ -10974,10 +10870,10 @@ mr_internal_lob_read_marked_varbit (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * 
 	}
       value->need_clear = (new_ != copy_buf) ? true : false;
       db_value_mark_internal_lob (value, marker);
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
       /* the server sent this client the locator: it may use it later without a privilege check */
       internal_lob_locator_note_issued_value (value);
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
     }
   if (rc != NO_ERROR)
     {
@@ -11776,9 +11672,6 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
 			       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
       value->need_clear = (decompressed_string != copy_buf) ? true : false;
 
-#if defined(CS_MODE)
-      db_set_compressed_string (value, NULL, DB_NOT_YET_COMPRESSED, false);
-#else
       compressed_string = (char *) db_private_alloc (NULL, compressed_size + 1);
       if (compressed_string == NULL)
 	{
@@ -11789,7 +11682,6 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
       memcpy (compressed_string, buf->ptr, compressed_size);
       compressed_string[compressed_size] = '\0';
       db_set_compressed_string (value, compressed_string, compressed_size, true);
-#endif
     }
   else
     {
@@ -13108,9 +13000,6 @@ mr_readval_char_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, in
       value->data.ch.medium.length = precision;
       value->need_clear = (decompressed_string != copy_buf) ? true : false;
 
-#if defined(CS_MODE)
-      db_set_compressed_string (value, NULL, DB_NOT_YET_COMPRESSED, false);
-#else
       compressed_string = (char *) db_private_alloc (NULL, compressed_size + 1);
       if (compressed_string == NULL)
 	{
@@ -13121,7 +13010,6 @@ mr_readval_char_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, in
       memcpy (compressed_string, buf->ptr, compressed_size);
       compressed_string[compressed_size] = '\0';
       db_set_compressed_string (value, compressed_string, compressed_size, true);
-#endif
     }
   else
     {
@@ -16452,14 +16340,14 @@ mr_setmem_clob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
       return NO_ERROR;
     }
 
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
   /* a locator kept in an instance is written back as a reference: the rule a host variable gets */
   error = internal_lob_locator_check_value (value);
   if (error != NO_ERROR)
     {
       return error;
     }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
   src_length = db_get_string_size (value);
   if (src_length < 0)
@@ -16683,12 +16571,12 @@ mr_data_readmem_clob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
       /* a record from the server holds a CLOB as the locator it built, never as content */
       MR_LOB_MEM_MARKER (new_) = internal_lob_marker_parse_locator (cur, len, NULL)
 	? DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR : DB_VALUE_INTERNAL_LOB_MARKER_NONE;
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
       if (MR_LOB_MEM_MARKER (new_) == DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR)
 	{
 	  internal_lob_locator_note_issued (cur, len);
 	}
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
       /* obey a size larger than what was consumed */
       pad = size - (int) (buf->ptr - start);
@@ -17021,9 +16909,6 @@ mr_readval_clob_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, in
       db_make_clob (value, precision, decompressed_string, expected_decompressed_size);
       value->need_clear = (decompressed_string != copy_buf) ? true : false;
 
-#if defined(CS_MODE)
-      db_set_compressed_string (value, NULL, DB_NOT_YET_COMPRESSED, false);
-#else
       compressed_string = (char *) db_private_alloc (NULL, compressed_size + 1);
       if (compressed_string == NULL)
 	{
@@ -17034,7 +16919,6 @@ mr_readval_clob_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, in
       memcpy (compressed_string, buf->ptr, compressed_size);
       compressed_string[compressed_size] = '\0';
       db_set_compressed_string (value, compressed_string, compressed_size, true);
-#endif
     }
   else
     {
@@ -17451,14 +17335,14 @@ mr_setmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
        * since we really only care about the byte size of the value for varbit.
        * Whether or not the value "fits" should have been checked by now.
        */
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
       /* a locator kept in an instance is written back as a reference: the rule a host variable gets */
       error = internal_lob_locator_check_value (value);
       if (error != NO_ERROR)
 	{
 	  return error;
 	}
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
       src_precision = db_value_precision (value);
       src_length = db_get_string_size (value);	/* size in bytes */
       src_length_bits = db_get_string_length (value);	/* size in bits */
@@ -17700,12 +17584,12 @@ mr_data_readmem_blob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
 	      /* same as mr_data_readmem_clob (): the server sends a BLOB as its locator */
 	      MR_LOB_MEM_MARKER (new_) = internal_lob_marker_parse_locator (cur, BITS_TO_BYTES (bit_len), NULL)
 		? DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR : DB_VALUE_INTERNAL_LOB_MARKER_NONE;
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
 	      if (MR_LOB_MEM_MARKER (new_) == DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR)
 		{
 		  internal_lob_locator_note_issued (cur, BITS_TO_BYTES (bit_len));
 		}
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 	    }
 
 	  /*

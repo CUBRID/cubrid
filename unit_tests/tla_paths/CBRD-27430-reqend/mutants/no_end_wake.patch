@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 44680420c9..b8b5ed750a 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -340,7 +340,7 @@ exit_server (const THREAD_ENTRY & thread_ref, bool aborted)
+ #if defined (CUBRID_UNIT_TEST_ENABLED)
+       bridge_request_end_heap_footprint (thread_p);
+ #endif
+-      lock_deferred_wake_on_request_end (thread_p);
++      UNIT_TEST_STEP ("reqend.end.sent");	/* mutant no_end_wake: the outermost end sends nothing */
+       css_set_thread_info (thread_p, thread_p->client_id, thread_p->rid, thread_p->tran_index, -1);
+       css_request_slot_leave (thread_p, fold_request_slot_pool);
+       fold_request_slot_pool = NULL;

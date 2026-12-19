@@ -1,0 +1,18 @@
+diff --git a/src/method/method_callback.cpp b/src/method/method_callback.cpp
+--- a/src/method/method_callback.cpp
++++ b/src/method/method_callback.cpp
+@@ -1467,13 +1467,7 @@
+ void
+ method_callback_session_final (void)
+ {
+-  client_session_context *ctx = csc_current ();
+-  if (ctx->method_callback_handler != nullptr)
+-    {
+-      ctx->method_callback_handler->clear_all_query_handlers ();
+-      delete ctx->method_callback_handler;
+-      ctx->method_callback_handler = nullptr;
+-    }
++  /* mutant no_retire: the teardown does not retire the handler */
+ }
+ 
+ /* boot_client_all_finalize (): the bracket's session, if any */

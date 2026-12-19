@@ -1,0 +1,13 @@
+diff --git a/src/executables/util_cs.c b/src/executables/util_cs.c
+--- a/src/executables/util_cs.c
++++ b/src/executables/util_cs.c
+@@ -7258,7 +7258,8 @@
+   UNIT_TEST_STEP ("tde.locked");
+ 
+   /* a descriptor of its own: the volume cache would hand out the one a running backup holds */
+-  vdes = fileio_open (mk_path, O_RDWR, 0);
++  /* mutant volume_cache: the volume cache hands out the descriptor of a mounted key file */
++  vdes = fileio_mount (thread_get_thread_entry_info (), boot_db_full_name (), mk_path, LOG_DBTDE_KEYS_VOLID, 1, false);
+   if (vdes == NULL_VOLDES)
+     {
+       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, mk_path);

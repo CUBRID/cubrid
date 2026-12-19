@@ -44,6 +44,11 @@
 #endif /* SERVER_MODE */
 
 #include "dbtype.h"
+#if defined (SERVER_MODE)
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -232,6 +237,31 @@ static PARSER_VARCHAR *pt_append_bytes_for (PARSER_CONTEXT * parser, PARSER_VARC
 					    const int new_tail_length);
 static void pt_free_string_blocks (PARSER_CONTEXT * parser);
 
+/* a block's bytes in the session memory of the context the parser was made in */
+static void
+pt_count_block_bytes (const PARSER_CONTEXT * parser, size_t bytes, bool add)
+{
+  if (parser->block_bytes != NULL)
+    {
+      assert (add || *parser->block_bytes >= bytes);
+      *parser->block_bytes = add ? *parser->block_bytes + bytes : *parser->block_bytes - bytes;
+    }
+}
+
+static size_t
+pt_node_block_bytes (const PARSER_NODE_BLOCK * block)
+{
+  return offsetof (PARSER_NODE_BLOCK, nodes) + block->node_count * sizeof (PT_NODE);
+}
+
+static size_t
+pt_string_block_bytes (const PARSER_STRING_BLOCK * block)
+{
+  /* a large block is the only one whose string area is not the default */
+  return block->block_end == STRING_BLOCK_DEFAULT_SIZE - 1 ? sizeof (PARSER_STRING_BLOCK)
+    : STRING_BLOCK_OVERHEAD + block->block_end + 1;
+}
+
 /*
  * parser_create_node_block () - creates a new block of nodes and links it on the parser's own list
  *   return: the new block, none of whose nodes is handed out yet
@@ -277,6 +307,7 @@ parser_create_node_block (const PARSER_CONTEXT * parser)
   /* nodes are handed out from the front as they are asked for, so no node is written before it is used */
   block->node_count = node_count;
   block->used_count = 0;
+  pt_count_block_bytes (parser, alloc_size, true);
   block->next = pool->blocks;
   pool->blocks = block;
 
@@ -336,6 +367,7 @@ pt_free_node_pool (PARSER_CONTEXT * parser)
   while (block != NULL)
     {
       PARSER_NODE_BLOCK *next = block->next;
+      pt_count_block_bytes (parser, pt_node_block_bytes (block), false);
       free_and_init (block);
       block = next;
     }
@@ -386,6 +418,7 @@ parser_create_string_block (PARSER_CONTEXT * parser, const int length)
     }
 
   block->block_end = block_end;
+  pt_count_block_bytes (parser, alloc_size, true);
   block->last_string_start = -1;
   block->last_string_end = -1;
   block->u.chars[0] = 0;
@@ -462,6 +495,7 @@ pt_free_one_string_block (PARSER_CONTEXT * parser, PARSER_STRING_BLOCK * block)
   if (curr)
     {
       *prev = curr->next;
+      pt_count_block_bytes (parser, pt_string_block_bytes (curr), false);
       free_and_init (curr);
     }
 }
@@ -966,6 +1000,7 @@ pt_free_string_blocks (PARSER_CONTEXT * parser)
   while (block != NULL)
     {
       PARSER_STRING_BLOCK *next = block->next;
+      pt_count_block_bytes (parser, pt_string_block_bytes (block), false);
       free_and_init (block);
       block = next;
     }
@@ -997,10 +1032,15 @@ parser_create_parser (void)
     }
 
   INIT_HIDE_PASSWORD_INFO (&parser->hide_pwd_info);
+#if defined (SERVER_MODE)
+  parser->block_bytes = csc_bracket_is_active ()? &csc_current ()->parser_block_bytes : NULL;
+#endif
 
-#if !defined (SERVER_MODE)
+  /* the in-process client creates PARSER_CONTEXTs in the
+   * SERVER_MODE binary too, and pt_init_f/pt_apply_f stay NULL without this
+   * one-time table setup.  The assignment is an idempotent
+   * constant-table fill */
   parser_init_func_vectors ();
-#endif /* !SERVER_MODE */
 
 #if defined(SERVER_MODE)
   rv = pthread_mutex_lock (&parser_id_lock);

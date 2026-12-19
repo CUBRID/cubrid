@@ -1,0 +1,11 @@
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -888,7 +888,7 @@ cas_server_crash_block_record (void)
+   int text_size = 0;
+   int pipe_fd[2];
+ 
+-  if (!cas_Block_armed || slot == nullptr || !fold_in_client_half ())
++  if (!cas_Block_armed || slot == nullptr)
+     {
+       return;
+     }

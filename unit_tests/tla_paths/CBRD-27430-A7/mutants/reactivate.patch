@@ -1,0 +1,12 @@
+diff --git a/src/method/query_method.cpp b/src/method/query_method.cpp
+--- a/src/method/query_method.cpp
++++ b/src/method/query_method.cpp
+@@ -231,6 +231,8 @@
+ {
+   int error = NO_ERROR;
+   client_session_context *csc = csc_current ();
++  /* mutant reactivate: the dispatch activates the context again */
++  csc_activate (csc);
+   unsigned int save_on_server = db_on_server;
+   int save_er_floor = csc->er_dispatch_floor;
+ 

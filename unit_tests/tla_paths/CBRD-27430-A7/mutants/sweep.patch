@@ -1,0 +1,15 @@
+diff --git a/src/storage/page_buffer.c b/src/storage/page_buffer.c
+--- a/src/storage/page_buffer.c
++++ b/src/storage/page_buffer.c
+@@ -3293,10 +3293,7 @@
+   /* a folded session's method callback ends its transaction on the thread whose outer executor is suspended
+    * holding its fixes; in CS the callback ran in the CAS process and this sweep never saw them. The callback's
+    * own queries release their fixes before they return */
+-  if (csc_in_method_dispatch ())
+-    {
+-      return;
+-    }
++  /* mutant sweep: the sweep runs inside a dispatch too */
+ #endif
+ #if defined(NDEBUG)
+ #else /* NDEBUG */

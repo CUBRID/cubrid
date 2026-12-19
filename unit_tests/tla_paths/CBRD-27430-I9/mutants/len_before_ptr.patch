@@ -1,0 +1,21 @@
+diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
+index a33aa036ca..009a1e1d50 100644
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -524,7 +524,7 @@ cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int
+     {
+       return;
+     }
+-  slot->sql_size.store (0, std::memory_order_relaxed);
++  slot->sql_size.store (sql_size, std::memory_order_release);
+   slot->bind_size.store (0, std::memory_order_relaxed);
+   UNIT_TEST_STEP ("crash.begin");
+   slot->sql.store (sql, std::memory_order_relaxed);
+@@ -532,7 +532,6 @@ cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int
+   slot->bind.store (bind, std::memory_order_relaxed);
+   slot->bind_size.store (bind != NULL && bind_size > 0 ? bind_size : 0, std::memory_order_relaxed);
+   UNIT_TEST_STEP ("crash.ptr");
+-  slot->sql_size.store (sql_size, std::memory_order_release);
+   UNIT_TEST_STEP ("crash.len");
+ }
+ 

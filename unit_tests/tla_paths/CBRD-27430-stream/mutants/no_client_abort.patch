@@ -1,0 +1,15 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 44680420c9..c3f5e30463 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -14013,9 +14013,7 @@ stream_fold_error (int rc)
+ 
+   if (rc == ER_LK_UNILATERALLY_ABORTED || rc == ER_DB_NO_MODIFICATIONS)
+     {
+-      er_stack_push ();
+-      (void) tran_abort_only_client (false);
+-      er_stack_pop ();
++      /* mutant no_client_abort */
+     }
+ 
+   return rc;

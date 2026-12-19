@@ -1,0 +1,22 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index f18931209c..fafc788550 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2125,7 +2125,7 @@ namespace cubconn
+ 	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
+ 	std::lock_guard<std::mutex> reg_guard (m.registry_mutex);
+ 	std::uint32_t token = 0;
+-	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false) || m.stopping.load () || ch.fd < 0)
++	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false) || ch.fd < 0)
+ 	  {
+ 	    refused = true;
+ 	    reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
+@@ -3056,7 +3056,7 @@ channel_done:
+       THREAD_ENTRY *stopper = thread_get_thread_entry_info ();
+       {
+ 	std::unique_lock<std::mutex> lock (m->registry_mutex);
+-	while (!m->registry.empty ())
++	while (false && !m->registry.empty ())
+ 	  {
+ 	    for (auto &pair : m->registry)
+ 	      {

@@ -1,0 +1,28 @@
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -882,6 +882,25 @@ static void
+ cas_server_crash_block_record (void)
+ {
+   const cas_crash_slot *slot = cas_Crash_slot;
++  if (cas_Block_armed && slot != nullptr && fold_in_client_half ())
++    {
++      static thread_local bool others = false;
++      if (!others)
++	{
++	  others = true;
++	  cas_crash_slot *const mine = cas_Crash_slot;
++	  for (cas_crash_slot *other = cas_Crash_slots.load (); other != nullptr; other = other->next)
++	    {
++	      if (other != mine && other->in_use.load () != 0 && other->sql_size.load () > 0)
++		{
++		  cas_Crash_slot = other;
++		  cas_server_crash_block_record ();
++		}
++	    }
++	  cas_Crash_slot = mine;
++	  others = false;
++	}
++    }
+   char chunk[512];
+   char line[sizeof (cas_Block_build) + 1 + 16 + 1 + 20 + 1 + CAS_CRASH_BLOCK_TEXT_MAX + 1];
+   char text[CAS_CRASH_BLOCK_TEXT_MAX];

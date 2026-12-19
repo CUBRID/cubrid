@@ -1,0 +1,16 @@
+checksumdb: check replication integrity.
+usage: cubrid checksumdb [OPTION] database-name@hostname
+valid options:
+ -c, --chunk-size=NUMBER the number of rows to select for each checksum calculation
+ default: N rows, minimum: N rows
+ -s, --sleep=NUMBER sleep time between checksum calculation; default: N ms
+ -i, --include-class-file=FILE input FILE of table names to include
+ -e, --exclude-class-file=FILE input FILE of table names to exclude; either -i or -e can be used, not both
+ -t, --timeout=NUMBER query timeout in milliseconds; default: N ms
+ -n, --table-name=NAME table name to save checksum results; default: dba.db_ha_checksum
+ -r, --report-only report replication integrity based on checksum calculation
+ any options except --table-name will be ignored
+ --resume resume calculating checksum
+ --schema-only check only schema consistency
+ --cont-on-error continue on calculation error
+ -p, --dba-password=PASS password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given

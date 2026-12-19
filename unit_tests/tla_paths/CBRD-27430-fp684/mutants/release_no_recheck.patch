@@ -1,0 +1,14 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -4379,9 +4379,10 @@
+   pthread_mutex_lock (&tran_lock->hold_mutex);
+   if (!entry_ptr->is_fastpath)
+     {
++      /* mutant release_no_recheck: the entry moved into the holder list is taken as released */
+       pthread_mutex_unlock (&tran_lock->hold_mutex);
+       LOCK_FP_ENTRY_STEP ("lockfp.ugone", entry_ptr);
+-      return false;
++      return true;
+     }
+ 
+   if (OID_IS_ROOTOID (&entry_ptr->key_oid))

@@ -23,6 +23,8 @@
 #ident "$Id$"
 
 #include "cas_common_execute.h"
+#include "fault_injection.h"
+#include "cas_common_vars.h"
 #include "cas_net_buf.h"
 #include "cas_util.h"
 #include "perf_monitor.h"
@@ -33,10 +35,12 @@
 #include <strings.h>
 #include <stdlib.h>
 #include <stdio.h>
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 
 /* Shared cas_u_type array for CAS and CGW */
-static char cas_u_type[] = { 0,	/* 0 */
+static CAS_TLS char cas_u_type[] = { 0,	/* 0 */
   CCI_U_TYPE_INT,		/* 1 */
   CCI_U_TYPE_FLOAT,		/* 2 */
   CCI_U_TYPE_DOUBLE,		/* 3 */
@@ -75,7 +79,7 @@ static char cas_u_type[] = { 0,	/* 0 */
   CCI_U_TYPE_CFILE,		/* 42 */
 };
 
-static CAS_ERROR_LOG_HANDLE_CONTEXT *cas_EHCTX = NULL;
+static CAS_TLS CAS_ERROR_LOG_HANDLE_CONTEXT *cas_EHCTX = NULL;
 
 char
 ux_db_type_to_cas_type (int db_type)
@@ -382,6 +386,7 @@ update_query_execution_count (T_APPL_SERVER_INFO * as_info_p, char stmt_type)
 
   as_info_p->num_queries_processed %= MAX_DIAG_DATA_VALUE;
   as_info_p->num_queries_processed++;
+  UNIT_TEST_STEP ("stat.count.a");
 
   switch (stmt_type)
     {
@@ -620,8 +625,8 @@ cas_log_error_handler (unsigned int eid)
 char *
 get_error_log_eids (int err)
 {
-  static char *pending_alloc = NULL;
-  static char buffer[512];
+  static CAS_TLS char *pending_alloc = NULL;
+  static CAS_TLS char buffer[512];
   char *buf;
 
   if (err >= 0)
@@ -664,7 +669,7 @@ cas_log_error_handler_begin (void)
     }
 
   cas_EHCTX = ectx;
-  (void) db_register_error_log_handler (cas_log_error_handler);
+  (void) db_register_error_log_handler (cas_log_error_handler);	/* in the server, the handler of this thread */
 }
 
 void

@@ -1,0 +1,7 @@
+select charset(?), collation(?), ? = 'ABC', ? < 'b' => [utf8|utf8_en_ci|1|1]
+set names utf8 collate utf8_en_ci =>
+select charset(?), collation(?), ? = 'ABC', ? < 'b' => [utf8|utf8_en_ci|1|1]
+set names utf8 collate utf8_bin =>
+select charset(?), collation(?), ? = 'ABC', ? < 'b' => [utf8|utf8_bin|0|1]
+set names iso88591 =>
+select charset(?), collation(?), ? = 'ABC', ? < 'b' => [iso88591|iso88591_bin|0|1]

@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 38d2ea1c3b..d032937a43 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1243,7 +1243,7 @@ namespace cubconn
+       }
+       m->registry_cv.notify_all ();
+       UNIT_TEST_STEP ("adopt.finish.erased");
+-      if (!found || direct)
++      if (!found)
+ 	{
+ 	  UNIT_TEST_STEP ("adopt.finish.direct");
+ 	  m->active_finishers.fetch_sub (1);

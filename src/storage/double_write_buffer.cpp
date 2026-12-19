@@ -2870,12 +2870,10 @@ int dwb_synchronize (THREAD_ENTRY *thread_p, int vol_fd, const char *vlabel)
     }
 #endif
 
-#if !defined (CS_MODE)
   if (fileio_is_permanent_volume_descriptor (thread_p, vol_fd))
     {
       error = dwb_flush_force (thread_p, &complete);
     }
-#endif
 
   /* If complete is true, everything was synchronized. if not, directly sync the volume */
   if (error == NO_ERROR && complete == false)

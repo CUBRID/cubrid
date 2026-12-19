@@ -1,0 +1,12 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2543,7 +2543,7 @@
+       UNIT_TEST_STEP ("unload.s.wjoin");
+       if (server_threads[nthreads].tid != INVALID_THREAD_ID)
+ 	{
+-	  pthread_join (server_threads[nthreads].tid, &retval);
++	  /* mutant no_join: the writer is not joined */
+ 	}
+       for (i = 0; i <= nthreads; i++)
+ 	{

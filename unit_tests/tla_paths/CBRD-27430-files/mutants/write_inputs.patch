@@ -1,0 +1,14 @@
+diff --git a/src/executables/csql_wire.c b/src/executables/csql_wire.c
+--- a/src/executables/csql_wire.c
++++ b/src/executables/csql_wire.c
+@@ -326,8 +326,8 @@
+ 	  (void) unlink (body);
+ 	  return 0;
+ 	}
+-      if (cls != CSQL_WIRE_FILE_OUTPUT && (cls != CSQL_WIRE_FILE_INPUT || op == CAS_CSQL_FILE_REMOVE
+-					   || (op == CAS_CSQL_FILE_OPEN && arg1 != CAS_CSQL_FILE_O_READ)))
++      /* mutant write_inputs: a file named for reading may be written or removed */
++      if (cls != CSQL_WIRE_FILE_OUTPUT && cls != CSQL_WIRE_FILE_INPUT)
+ 	{
+ 	  return -EACCES;
+ 	}

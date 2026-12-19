@@ -22,6 +22,7 @@
 #ifndef _LOAD_OBJECT_THREADING_H_
 #define _LOAD_OBJECT_THREADING_H_
 
+
 class print_output;
 
 #define INVALID_FILE_NO  (-1)
@@ -135,12 +136,50 @@ extern int text_print_request_flush (TEXT_OUTPUT * tout, bool force);
 extern int internal_lob_unload_sidecar_open (const char *output_dirname, const char *output_prefix);
 extern void internal_lob_unload_sidecar_close (void);
 
-extern volatile bool error_occurred;
-extern int g_sampling_records;
-extern int g_io_buffer_size;
-extern int g_fd_handle;
-extern char g_fd_name[PATH_MAX];
-extern bool g_multi_thread_mode;
-extern UNLD_THR_PARAM *g_thr_param;
+/* as unloaddb.h: in the server what an unload keeps of this file is its run's structure */
+#if defined (SERVER_MODE)
+#if !defined (UNLD_VAR)
+#define UNLD_VAR(decl)
+#endif
+#if !defined (UNLD_RUN_TLS)
+#define UNLD_RUN_TLS thread_local __attribute__ ((tls_model ("initial-exec")))
+#endif
+// *INDENT-OFF*
+struct unld_file_vars
+{
+  volatile bool error_occurred = false;
+  int g_io_buffer_size = 4096;
+  int g_fd_handle = -1;
+  char g_fd_name[PATH_MAX] = { 0 };
+  bool g_multi_thread_mode = false;
+  UNLD_THR_PARAM *g_thr_param = NULL;
+  int g_sampling_records = -1;
+  S_WAITING_INFO wi_write_file;
+  FILE *internal_lob_unload_fp = NULL;	/* the run's LOB sidecar, written by its threads under the lock */
+  pthread_mutex_t internal_lob_unload_lock = PTHREAD_MUTEX_INITIALIZER;
+};
+// *INDENT-ON*
+extern UNLD_RUN_TLS unld_file_vars *unld_File;
+#define error_occurred (unld_File->error_occurred)
+#define g_io_buffer_size (unld_File->g_io_buffer_size)
+#define g_fd_handle (unld_File->g_fd_handle)
+#define g_fd_name (unld_File->g_fd_name)
+#define g_multi_thread_mode (unld_File->g_multi_thread_mode)
+#define g_thr_param (unld_File->g_thr_param)
+#define g_sampling_records (unld_File->g_sampling_records)
+#define wi_write_file (unld_File->wi_write_file)
+#define internal_lob_unload_fp (unld_File->internal_lob_unload_fp)
+#define internal_lob_unload_lock (unld_File->internal_lob_unload_lock)
+#elif !defined (UNLD_VAR)
+#define UNLD_VAR(decl) decl
+#endif
+
+UNLD_VAR (extern volatile bool error_occurred);
+UNLD_VAR (extern int g_sampling_records);
+UNLD_VAR (extern int g_io_buffer_size);
+UNLD_VAR (extern int g_fd_handle);
+UNLD_VAR (extern char g_fd_name[PATH_MAX]);
+UNLD_VAR (extern bool g_multi_thread_mode);
+UNLD_VAR (extern UNLD_THR_PARAM * g_thr_param);
 
 #endif // _LOAD_OBJECT_THREADING_H_

@@ -355,7 +355,7 @@ es_posix_init (const char *base_path)
   return NO_ERROR;
 #else /* SA_MODE || SERVER_MODE */
   return NO_ERROR;
-#endif /* CS_MODE */
+#endif /* SA_MODE || SERVER_MODE */
 }
 
 /*

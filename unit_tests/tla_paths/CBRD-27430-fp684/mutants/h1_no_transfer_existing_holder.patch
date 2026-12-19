@@ -1,0 +1,11 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -5019,7 +5019,7 @@
+ 		  LOCK_FP_STEP ("lockfp.raised", oid);
+ 		}
+ 
+-	      if (entry_ptr != NULL && !fp_is_fastpath && !fp_closes)
++	      if (entry_ptr != NULL && !fp_is_fastpath)	/* mutant h1_no_transfer_existing_holder */
+ 		{
+ 		  /* Its entry is in the holder list: avoid the expensive resource mutex. */
+ 		  res_ptr = entry_ptr->res_head;

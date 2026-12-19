@@ -1,0 +1,31 @@
+diff --git a/src/transaction/transaction_cl.c b/src/transaction/transaction_cl.c
+--- a/src/transaction/transaction_cl.c
++++ b/src/transaction/transaction_cl.c
+@@ -134,6 +134,10 @@
+  */
+ // TODO: FIX-ME: fix me for call method 
+ // When the method is called, the task must be executed by the same existing thread.
++#if defined (SERVER_MODE)
++LOCK mutant_shared_rep_read_lock = NULL_LOCK;
++int mutant_shared_invalidate_snapshot = 0;
++#endif
+ #if !defined (SERVER_MODE)
+ static CUB_THREAD_LOCAL QUERY_TIMEOUT_INFO tm_Query_timeout_info = { 0, 0 };
+ #endif
+diff --git a/src/transaction/transaction_cl.h b/src/transaction/transaction_cl.h
+--- a/src/transaction/transaction_cl.h
++++ b/src/transaction/transaction_cl.h
+@@ -95,9 +95,11 @@
+ #define tm_Tran_wait_msecs (csc_tm ()->tran_wait_msecs)
+ #define tm_Tran_ID (csc_tm ()->tran_id)
+ #define tm_Tran_check_interrupt (csc_tm ()->tran_check_interrupt)
+-#define tm_Tran_rep_read_lock (csc_tm ()->tran_rep_read_lock)
++extern LOCK mutant_shared_rep_read_lock;	/* mutant shared_tm: one flag and one mirror for the process */
++extern int mutant_shared_invalidate_snapshot;
++#define tm_Tran_rep_read_lock (mutant_shared_rep_read_lock)
+ #define tm_Tran_read_fetch_instance_version (csc_tm ()->tran_read_fetch_instance_version)
+-#define tm_Tran_invalidate_snapshot (csc_tm ()->tran_invalidate_snapshot)
++#define tm_Tran_invalidate_snapshot (mutant_shared_invalidate_snapshot)
+ #define tm_Tran_auth_epoch (csc_tm ()->tran_auth_epoch)
+ #define tm_Tran_auth_own_change (csc_tm ()->tran_auth_own_change)
+ #else /* SERVER_MODE */

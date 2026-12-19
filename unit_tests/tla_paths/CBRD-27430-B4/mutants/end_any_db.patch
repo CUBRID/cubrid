@@ -1,0 +1,13 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index cb43c942ab..894080fa78 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -489,7 +489,7 @@ namespace brd
+     auto range = m.tokens.equal_range (token);
+     for (auto it = range.first; it != range.second; ++it)
+       {
+-	if (it->second.channel_gen == ch.generation)
++	if (it->second.channel_gen != ch.generation || std::next (it) == range.second)
+ 	  {
+ 	    m.tokens.erase (it);
+ 	    slots_add (m, -1);

@@ -1,0 +1,13 @@
+diff --git a/src/storage/file_io.c b/src/storage/file_io.c
+index 76c48ef8b4..94e5e8b3ef 100644
+--- a/src/storage/file_io.c
++++ b/src/storage/file_io.c
+@@ -1369,7 +1369,7 @@ fileio_lock_la_dbname (int *lockf_vdes, char *db_name, char *log_path)
+ 	{
+ 	  assert_release (strcmp (db_name, tmp_db_name) == 0);
+ 
+-	  if (strcmp (db_name, tmp_db_name) || strcmp (log_path, tmp_log_path))
++	  if (strcmp (db_name, tmp_db_name))	/* mutant no_owner_check: another peer's record does not refuse */
+ 	    {
+ 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_LOCKED, 6, lock_path, db_name, "-", pid, "-", "-");
+ 

@@ -1,0 +1,31 @@
+diff --git a/src/connection/server_support.c b/src/connection/server_support.c
+--- a/src/connection/server_support.c
++++ b/src/connection/server_support.c
+@@ -23,6 +23,7 @@
+ #ident "$Id$"
+ 
+ #include "server_support.h"
++#include "fault_injection.h"	// mutant shutdown_first: UNIT_TEST_STEP
+ 
+ #include "config.h"
+ #include "load_worker_manager.hpp"
+@@ -1786,13 +1787,17 @@
+   int tran_indexes[DIM (group->tran_indexes)];
+   int i, n;
+ 
++  // mutant shutdown_first: the socket is shut in a section of its own, the flag set in a later one
+   pthread_mutex_lock (&group->mutex);
+-  group->stop = true;
+-  pthread_cond_broadcast (&group->cond);
+   if (group->peer_fd >= 0)
+     {
+       (void) shutdown (group->peer_fd, SHUT_RDWR);
+     }
++  pthread_mutex_unlock (&group->mutex);
++  UNIT_TEST_STEP_UNLOCKED ("recvstop.halfstop", &css_Ha_group_mutex);	// css_ha_group_stop holds the table
++  pthread_mutex_lock (&group->mutex);
++  group->stop = true;
++  pthread_cond_broadcast (&group->cond);
+   n = group->num_tran_indexes;
+   memcpy (tran_indexes, group->tran_indexes, n * sizeof (int));
+   pthread_mutex_unlock (&group->mutex);

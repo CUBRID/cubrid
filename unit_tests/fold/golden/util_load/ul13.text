@@ -1,0 +1,97 @@
+pfx_indexes: CREATE INDEX [i1] ON [dba].[t1] ([b]);
+pfx_indexes: CREATE INDEX [ui2] ON [dba].[ut2] ([b] DESC);
+pfx_indexes: COMMIT WORK;
+pfx_lob: CUBRID_LOB_UNLOAD 2
+pfx_lob: utf-8	utf8_bin
+pfx_schema: call [add_user]('U1', '') on class [db_root];
+pfx_schema: CREATE SERIAL [dba].[us1]
+pfx_schema: 	 START WITH 100
+pfx_schema: 	 INCREMENT BY 1
+pfx_schema: 	 MINVALUE 100
+pfx_schema: 	 MAXVALUE 99999999999999999999999999999999999999
+pfx_schema: 	 noCYCLE
+pfx_schema: 	 NOCACHE
+pfx_schema: ;
+pfx_schema: CREATE FUNCTION [dba].[uf1] ([a] IN integer) RETURN integer AUTHID OWNER AS LANGUAGE PLCSQL BEGIN RAISE_APPLICATION_ERROR(1001, '[dba].[uf1]: incomplete during loaddb'); /* __CUBRID_NO_BODY__ */ END;
+pfx_schema: CREATE CLASS [dba].[ut1] REUSE_OID, COLLATE utf8_bin;
+pfx_schema: CREATE CLASS [dba].[ut3] REUSE_OID, COLLATE utf8_bin;
+pfx_schema: CREATE CLASS [dba].[t1] REUSE_OID, COLLATE utf8_bin;
+pfx_schema: CREATE CLASS [dba].[t2] REUSE_OID, COLLATE utf8_bin;
+pfx_schema: CREATE CLASS [u1].[t3] REUSE_OID, COLLATE utf8_bin;
+pfx_schema: CREATE CLASS [dba].[ut2] REUSE_OID, COLLATE utf8_bin;
+pfx_schema: CREATE CLASS [u1].[ut4] REUSE_OID, COLLATE utf8_bin;
+pfx_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
+pfx_schema:        [a] integer AUTO_INCREMENT(1, 1) NOT NULL,
+pfx_schema:        [b] character varying(100) COLLATE utf8_bin,
+pfx_schema:        [c] date,
+pfx_schema:        [d] datetime,
+pfx_schema:        [e] numeric(10,2),
+pfx_schema:        [f] bit varying(64),
+pfx_schema:        [g] set(integer),
+pfx_schema:        [h] enum('x', 'y') COLLATE utf8_bin,
+pfx_schema:        [j] double,
+pfx_schema:        [k] character(5) COLLATE utf8_bin,
+pfx_schema:        [l] bigint;
+pfx_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
+pfx_schema:        CONSTRAINT [pk_ut1_a] PRIMARY KEY([a]);
+pfx_schema: ALTER CLASS [dba].[ut3] ADD ATTRIBUTE
+pfx_schema:        [a] integer,
+pfx_schema:        [b] character varying(50) COLLATE utf8_bin;
+pfx_schema: ALTER CLASS [dba].[ut3] 
+pfx_schema: PARTITION BY HASH ( [a] ) 
+pfx_schema:   PARTITIONS 3;
+pfx_schema: ALTER CLASS [dba].[t1] ADD ATTRIBUTE
+pfx_schema:        [a] integer NOT NULL,
+pfx_schema:        [b] character varying(10) COLLATE utf8_bin;
+pfx_schema: ALTER CLASS [dba].[t1] ADD ATTRIBUTE
+pfx_schema:        CONSTRAINT [pk_t1_a] PRIMARY KEY([a]);
+pfx_schema: ALTER CLASS [dba].[t2] ADD ATTRIBUTE
+pfx_schema:        [a] integer;
+pfx_schema: ALTER CLASS [u1].[t3] ADD ATTRIBUTE
+pfx_schema:        [a] integer;
+pfx_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+pfx_schema:        [a] integer,
+pfx_schema:        [b] character varying(20) COLLATE utf8_bin;
+pfx_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+pfx_schema:        CONSTRAINT [ui3] UNIQUE([a], [b]);
+pfx_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE
+pfx_schema:        [a] integer,
+pfx_schema:        [b] character varying(10) COLLATE utf8_bin;
+pfx_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 3;
+pfx_schema: SELECT [dba.ut1_ai_a].NEXT_VALUE;
+pfx_schema: CREATE VCLASS [dba].[v1];
+pfx_schema: CREATE VCLASS [dba].[uv1];
+pfx_schema: GRANT SELECT ON [dba].[ut2] TO [U1];
+pfx_schema: ALTER VCLASS [dba].[v1] ADD ATTRIBUTE
+pfx_schema:        [a] integer,
+pfx_schema:        [b] character varying(10) COLLATE utf8_bin;
+pfx_schema: ALTER VCLASS [dba].[uv1] ADD ATTRIBUTE
+pfx_schema:        [a] integer,
+pfx_schema:        [b] character varying(100) COLLATE utf8_bin;
+pfx_schema: ALTER VCLASS [dba].[v1] ADD QUERY select [dba.t1].[a], [dba.t1].[b] from [dba.t1] [dba.t1] ;
+pfx_schema: ALTER VCLASS [dba].[uv1] ADD QUERY select [dba.ut1].[a], [dba.ut1].[b] from [dba.ut1] [dba.ut1] where [dba.ut1].[a]>0 ;
+pfx_schema: CREATE OR REPLACE FUNCTION [dba].[uf1]([a] IN integer) RETURN integer AUTHID OWNER AS
+pfx_schema: BEGIN RETURN a + 1; END;
+pfx_schema: ALTER CLASS [dba].[ut2] ADD CONSTRAINT [fk_ut2_a] FOREIGN KEY([a]) REFERENCES [dba].[ut1] ON DELETE RESTRICT ON UPDATE RESTRICT ;
+pfx_schema: COMMIT WORK;
+pfx_trigger: CREATE TRIGGER [dba].[utr1]
+pfx_trigger:   STATUS ACTIVE
+pfx_trigger:   PRIORITY 0.000000
+pfx_trigger:   BEFORE UPDATE ON [dba].[ut2]
+pfx_trigger:   EXECUTE REJECT;
+pfx_trigger: COMMIT WORK;
+pfx_unloaddb.log: -------------------------------+--------------------------------
+pfx_unloaddb.log:     Class Name                 |          Total Instances 
+pfx_unloaddb.log: -------------------------------+--------------------------------
+pfx_unloaddb.log:     dba.ut1                    |           3 (100% /     0%)
+pfx_unloaddb.log:     dba.ut3                    |           0 (100% /     0%)
+pfx_unloaddb.log:     dba.ut3__p__p0             |        1708 (100% /    21%)
+pfx_unloaddb.log:     dba.ut3__p__p1             |        1614 (100% /    41%)
+pfx_unloaddb.log:     dba.t1                     |           3 (100% /    41%)
+pfx_unloaddb.log:     dba.t2                     |        3000 (100% /    78%)
+pfx_unloaddb.log:     u1.t3                      |           1 (100% /    79%)
+pfx_unloaddb.log:     dba.ut2                    |           3 (100% /    79%)
+pfx_unloaddb.log:     dba.ut3__p__p2             |        1678 (100% /    99%)
+pfx_unloaddb.log:     u1.ut4                     |           1 (100% /   100%)
+pfx_unloaddb.log: 8011 objects dumped.
+pfx_unloaddb.log: LSA : N N

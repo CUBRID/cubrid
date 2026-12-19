@@ -1,0 +1,14 @@
+diff --git a/src/base/system_parameter.c b/src/base/system_parameter.c
+index 92df28e2..d4a76de7 100644
+--- a/src/base/system_parameter.c
++++ b/src/base/system_parameter.c
+@@ -9770,7 +9770,8 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
+     }
+ 
+ #if defined (SERVER_MODE)
+-  if (check && SYSPRM_IS_CLIENT_HALF ())
++  /* mutant server_scope: the server's rules in a bracket */
++  if (check && false)
+     {
+       /* check the scope of parameter */
+       if (PRM_IS_FOR_CLIENT (prm))

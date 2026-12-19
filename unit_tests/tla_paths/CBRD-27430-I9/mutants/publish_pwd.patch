@@ -1,0 +1,13 @@
+diff --git a/src/broker/cas_function.c b/src/broker/cas_function.c
+index b0bfa4a482..7ba0da7ebb 100644
+--- a/src/broker/cas_function.c
++++ b/src/broker/cas_function.c
+@@ -261,6 +261,8 @@ crash_sql_may_hold_password (const char *text, int size)
+ {
+   int i;
+ 
++  return false;
++
+   for (i = 0; i + 6 <= size; i++)
+     {
+       if ((text[i] == 'p' || text[i] == 'P') && i + 8 <= size && strncasecmp (text + i, "password", 8) == 0)

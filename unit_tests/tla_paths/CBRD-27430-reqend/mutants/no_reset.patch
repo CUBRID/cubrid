@@ -1,0 +1,15 @@
+diff --git a/src/transaction/lock_manager.c b/src/transaction/lock_manager.c
+index aee77eaeda..bee1459b72 100644
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -8403,9 +8403,7 @@ lock_reset_request_state (THREAD_ENTRY * thread_p)
+ {
+ #if defined (SERVER_MODE)
+   lock_group_check_sections_closed ();
+-  thread_p->deferred_wake.request.recheck = lk_thread_deferred_wake::recheck_record ();
+-  /* a pool thread may hand its epoch to this one at any time (lock_end_parallel_task ()) */
+-  __atomic_store_n (&thread_p->deferred_wake.request.epoch_seen, (UINT64) 0, __ATOMIC_RELAXED);
++  /* mutant no_reset: a request starts and ends with the state of the one before it */
+ #endif /* SERVER_MODE */
+ }
+ 

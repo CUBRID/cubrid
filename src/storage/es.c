@@ -31,9 +31,10 @@
 #include "es_posix.h"
 #include "es_owfs.h"
 
-#if !defined (SERVER_MODE)
 #include "network_interface_cl.h"
-#endif /* !defined (SERVER_MODE) */
+#if defined (SERVER_MODE)
+#include "client_session_context.hpp"
+#endif /* SERVER_MODE */
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -45,6 +46,16 @@
  * es_storage_type - to be set by es_init() and to be reset by es_final()
  */
 static ES_TYPE es_initialized_type = ES_NONE;
+
+#if defined (SERVER_MODE)
+extern thread_local unsigned int db_on_server;	/* network_interface_sr.cpp */
+
+/* the client half of a session in the server sends its requests through the in-process stubs, which ask the
+ * write check a CS client's requests meet on the wire; the server's own callers go straight to the files */
+#define ES_IN_CLIENT_HALF() (csc_bracket_is_active () && db_on_server == 0)
+#else
+#define ES_IN_CLIENT_HALF() false
+#endif
 
 /*
  * es_init - initialization action of External Storage module
@@ -159,13 +170,15 @@ es_create_file (char *out_uri)
   else if (es_initialized_type == ES_POSIX)
     {
       memcpy (out_uri, ES_POSIX_PATH_PREFIX, sizeof (ES_POSIX_PATH_PREFIX));
-#if defined (CS_MODE)
-      ret = es_posix_create_file (ES_POSIX_PATH_POS (out_uri));
-      es_log ("es_create_file: es_posix_create_file() -> %s: %d\n", out_uri, ret);
-#else /* CS_MODE */
-      ret = xes_posix_create_file (ES_POSIX_PATH_POS (out_uri));
+      if (ES_IN_CLIENT_HALF ())
+	{
+	  ret = es_posix_create_file (ES_POSIX_PATH_POS (out_uri));
+	}
+      else
+	{
+	  ret = xes_posix_create_file (ES_POSIX_PATH_POS (out_uri));
+	}
       es_log ("es_create_file: xes_posix_create_file() -> %s: %d\n", out_uri, ret);
-#endif /* SERVER_MODE || SA_MODE */
     }
   else
     {
@@ -216,15 +229,16 @@ es_write_file (const char *uri, const void *buf, size_t count, off_t offset)
     }
   else if (es_type == ES_POSIX)
     {
-#if defined (CS_MODE)
-      ret = es_posix_write_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_write_file: es_posix_write_file(%s count %llu, offset %lld) -> %lld\n", uri,
-	      (unsigned long long) count, (long long) offset, (long long) ret);
-#else /* CS_MODE */
-      ret = xes_posix_write_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
+      if (ES_IN_CLIENT_HALF ())
+	{
+	  ret = es_posix_write_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
+	}
+      else
+	{
+	  ret = xes_posix_write_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
+	}
       es_log ("es_write_file: xes_posix_write_file(%s count %llu, offset %lld) -> %lld\n", uri,
 	      (unsigned long long) count, (long long) offset, (long long) ret);
-#endif /* SERVER_MODE || SA_MODE */
     }
   else
     {
@@ -275,15 +289,16 @@ es_read_file (const char *uri, void *buf, size_t count, off_t offset)
     }
   else if (es_type == ES_POSIX)
     {
-#if defined (CS_MODE)
-      ret = es_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: es_posix_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
-	      (unsigned long long) count, (long long) offset, (long long) ret);
-#else /* CS_MODE */
-      ret = xes_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
+      if (ES_IN_CLIENT_HALF ())
+	{
+	  ret = es_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
+	}
+      else
+	{
+	  ret = xes_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
+	}
       es_log ("es_read_file: xes_posix_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
 	      (unsigned long long) count, (long long) offset, (long long) ret);
-#endif /* SERVER_MODE || SA_MODE */
     }
   else if (es_type == ES_LOCAL)
     {
@@ -333,13 +348,15 @@ es_delete_file (const char *uri)
     }
   else if (es_type == ES_POSIX)
     {
-#if defined (CS_MODE)
-      ret = es_posix_delete_file (ES_POSIX_PATH_POS (uri));
-      es_log ("es_delete_file: es_posix_delete_file(%s) -> %d\n", uri, ret);
-#else /* CS_MODE */
-      ret = xes_posix_delete_file (ES_POSIX_PATH_POS (uri));
+      if (ES_IN_CLIENT_HALF ())
+	{
+	  ret = es_posix_delete_file (ES_POSIX_PATH_POS (uri));
+	}
+      else
+	{
+	  ret = xes_posix_delete_file (ES_POSIX_PATH_POS (uri));
+	}
       es_log ("es_delete_file: xes_posix_delete_file(%s) -> %d\n", uri, ret);
-#endif /* SERVER_MODE || SA_MODE */
     }
   else
     {
@@ -397,13 +414,15 @@ es_copy_file (const char *in_uri, const char *metaname, char *out_uri)
   else if (es_type == ES_POSIX)
     {
       memcpy (out_uri, ES_POSIX_PATH_PREFIX, sizeof (ES_POSIX_PATH_PREFIX));
-#if defined (CS_MODE)
-      ret = es_posix_copy_file (ES_POSIX_PATH_POS (in_uri), metaname, ES_POSIX_PATH_POS (out_uri));
-      es_log ("es_copy_file: es_posix_copy_file(%s) -> %s: %d\n", in_uri, out_uri, ret);
-#else /* CS_MODE */
-      ret = xes_posix_copy_file (ES_POSIX_PATH_POS (in_uri), (char *) metaname, ES_POSIX_PATH_POS (out_uri));
+      if (ES_IN_CLIENT_HALF ())
+	{
+	  ret = es_posix_copy_file (ES_POSIX_PATH_POS (in_uri), metaname, ES_POSIX_PATH_POS (out_uri));
+	}
+      else
+	{
+	  ret = xes_posix_copy_file (ES_POSIX_PATH_POS (in_uri), (char *) metaname, ES_POSIX_PATH_POS (out_uri));
+	}
       es_log ("es_copy_file: xes_posix_copy_file(%s) -> %s: %d\n", in_uri, out_uri, ret);
-#endif /* SERVER_MODE || SA_MODE */
     }
   else
     {
@@ -468,7 +487,7 @@ es_copy_file_with_prefix (const char *in_uri, const char *metaname, const char *
 
   return ret;
 #else /* SERVER_MODE || SA_MODE */
-  return ER_FAILED;		/* Not supported in CS_MODE because it handles server-side external storage. */
+  return ER_FAILED;		/* Not supported outside the engine because it handles server-side external storage. */
 #endif
 }
 
@@ -519,13 +538,15 @@ es_rename_file (const char *in_uri, const char *metaname, char *out_uri)
   else if (es_type == ES_POSIX)
     {
       memcpy (out_uri, ES_POSIX_PATH_PREFIX, sizeof (ES_POSIX_PATH_PREFIX));
-#if defined (CS_MODE)
-      ret = es_posix_rename_file (ES_POSIX_PATH_POS (in_uri), metaname, ES_POSIX_PATH_POS (out_uri));
-      es_log ("es_rename_file: es_posix_rename_file(%s) -> %s: %d\n", in_uri, out_uri, ret);
-#else /* CS_MODE */
-      ret = xes_posix_rename_file (ES_POSIX_PATH_POS (in_uri), metaname, ES_POSIX_PATH_POS (out_uri));
+      if (ES_IN_CLIENT_HALF ())
+	{
+	  ret = es_posix_rename_file (ES_POSIX_PATH_POS (in_uri), metaname, ES_POSIX_PATH_POS (out_uri));
+	}
+      else
+	{
+	  ret = xes_posix_rename_file (ES_POSIX_PATH_POS (in_uri), metaname, ES_POSIX_PATH_POS (out_uri));
+	}
       es_log ("es_rename_file: xes_posix_rename_file(%s) -> %s: %d\n", in_uri, out_uri, ret);
-#endif /* SERVER_MODE || SA_MODE */
     }
   else
     {
@@ -590,7 +611,7 @@ es_move_file_with_prefix (const char *src_path, const char *metaname, const char
 
   return ret;
 #else /* SERVER_MODE || SA_MODE */
-  return ER_FAILED;		/* Not supported in CS_MODE because it handles server-side external storage. */
+  return ER_FAILED;		/* Not supported outside the engine because it handles server-side external storage. */
 #endif
 }
 
@@ -627,13 +648,8 @@ es_get_file_size (const char *uri)
     }
   else if (es_type == ES_POSIX)
     {
-#if defined (CS_MODE)
-      ret = es_posix_get_file_size (ES_POSIX_PATH_POS (uri));
-      es_log ("es_copy_file: es_posix_get_file_size(%s) -> %lld\n", uri, (long long) ret);
-#else /* CS_MODE */
       ret = xes_posix_get_file_size (ES_POSIX_PATH_POS (uri));
       es_log ("es_copy_file: xes_posix_get_file_size(%s) -> %lld\n", uri, (long long) ret);
-#endif /* SERVER_MODE || SA_MODE */
     }
   else if (es_type == ES_LOCAL)
     {

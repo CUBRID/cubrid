@@ -1,0 +1,28 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+index 2dba1f169e..fecb0b2abb 100644
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -1415,9 +1415,7 @@ css_wake_session_of_tran (int tran_index, int client_id)
+ {
+   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+ 
+-  UNIT_TEST_STEP ("kill.shut");
+-  (void) logtb_set_tran_index_interrupt (thread_p, tran_index, true);
+-  UNIT_TEST_STEP ("kill.woke");
++  UNIT_TEST_STEP ("kill.woke");	// mutant pool_only: no interrupt of its own
+   net_server_wakeup_workers (thread_p, tran_index, client_id);
+ }
+ 
+diff --git a/src/connection/server_support.c b/src/connection/server_support.c
+index 442db4f541..6a5ba3d5a7 100644
+--- a/src/connection/server_support.c
++++ b/src/connection/server_support.c
+@@ -3285,7 +3285,7 @@ css_count_transaction_session_threads_mapfunc (THREAD_ENTRY & thread_ref, bool &
+                                                THREAD_ENTRY * caller_thread, int tran_index, int client_id,
+                                                size_t & count)
+ {
+-  if (thread_ref.type != TT_WORKER)
++  if (thread_ref.type != TT_WORKER && false)	// mutant pool_only
+     {
+       css_count_transaction_worker_threads_mapfunc (thread_ref, stop_mapper, caller_thread, tran_index, client_id,
+                                                     count);

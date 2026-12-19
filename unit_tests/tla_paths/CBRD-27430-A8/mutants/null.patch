@@ -1,0 +1,13 @@
+diff --git a/src/base/area_alloc.c b/src/base/area_alloc.c
+index 0db7f5bc3d..46682f0173 100644
+--- a/src/base/area_alloc.c
++++ b/src/base/area_alloc.c
+@@ -215,7 +215,7 @@ area_create (const char *name, size_t element_size, size_t alloc_count)
+    * server only the client half of a session's bracket has one, see
+    * ws_abort_transaction); elsewhere the caller just sees NULL with
+    * ER_OUT_OF_VIRTUAL_MEMORY set */
+-  area->failure_function = ws_abort_transaction;
++  area->failure_function = NULL;	/* mutant null: no callback in the server, as before */
+ 
+   area->blockset_list = area_alloc_blockset (area);
+   if (area->blockset_list == NULL)

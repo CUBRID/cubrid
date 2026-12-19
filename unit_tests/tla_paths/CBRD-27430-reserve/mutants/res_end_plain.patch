@@ -1,0 +1,12 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -948,7 +948,7 @@
+   pthread_mutex_lock (&css_Conn_rule_lock);
+   assert (css_Dba_reserve_admitted > 0 && reserve->num_curr_conn <= css_Dba_reserve_admitted);
+   css_Dba_reserve_admitted--;
+-  if (css_Dba_reserve_admitted >= reserve->num_curr_conn)
++  if (false)	/* mutant res_end_plain */
+     {
+       /* a session of the reserve had been moved to a normal seat: that seat is given back */
+       css_decrement_num_conn_internal (&css_Conn_rules[CSS_CR_NORMAL_ONLY_IDX]);

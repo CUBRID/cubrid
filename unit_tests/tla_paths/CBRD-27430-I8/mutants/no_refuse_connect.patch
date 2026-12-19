@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index b8565ce7d6..0916f89ea4 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -294,7 +294,7 @@ session_memory_over_soft (bool near)
+ bool
+ session_memory_server_refuses (int *used_mb, int *limit_mb)
+ {
+-  return session_server_memory_refuses (used_mb, limit_mb) && !au_is_dba_group_member (Au_user);
++  return false;			/* mutant no_refuse_connect */
+ }
+ 
+ /* the crash handler: no in-process request of this thread is open, so it runs the client half */

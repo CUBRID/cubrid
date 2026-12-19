@@ -1,0 +1,22 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 3d94bde4bc..ba81d0218e 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -3353,7 +3353,7 @@ tran_server_commit (bool retain_lock)
+     }
+ 
+   /* the reply of a CS commit carries this; its client is reset, and a session is that client */
+-  if (xtran_should_connection_reset (thread_p, has_updated))
++  if (false && xtran_should_connection_reset (thread_p, has_updated))
+     {
+       db_Connect_status = DB_CONNECTION_STATUS_RESET;
+     }
+@@ -3427,7 +3427,7 @@ tran_server_abort (void)
+   tran_state = xtran_server_abort (thread_p);
+ 
+ #if defined (SERVER_MODE)
+-  if (xtran_should_connection_reset (thread_p, has_updated))
++  if (false && xtran_should_connection_reset (thread_p, has_updated))
+     {
+       db_Connect_status = DB_CONNECTION_STATUS_RESET;
+     }

@@ -1,0 +1,13 @@
+diff --git a/src/session/session.c b/src/session/session.c
+index 5792edb739..fa4f6583a3 100644
+--- a/src/session/session.c
++++ b/src/session/session.c
+@@ -3684,7 +3684,7 @@ session_take_stream_session (SESSION_STATE * state_p, int client_id, int tran_in
+     }
+   if (session_stream_slot_matches (state_p, client_id, tran_index))
+     {
+-      if (state_p->stream_user == taker)
++      if (false)		/* mutant reentrant_take_frees */
+ 	{
+ 	  /* The outer request on this thread still holds the stream_session pointer (for example, a
+ 	   * unilateral abort running inside receive_chunk () or finish ()). Defer abort and delete

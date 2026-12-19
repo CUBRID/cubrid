@@ -1,0 +1,15 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -1094,10 +1094,7 @@
+ 	      else if (err == NO_ERROR)
+ 		{
+ 		  /* this thread goes on in the context the session kept, once its previous connection left it */
+-		  csc_deactivate ();
+-		  csc_retire_and_delete (ctx);
+-		  ctx = kept;
+-		  csc_activate (ctx);
++		  (void) kept;		/* the thread goes on in a context of its own */
+ 		  UNIT_TEST_STEP ("drv.sess.swapped");
+ 		  adopted = true;
+ 		  resumed = true;

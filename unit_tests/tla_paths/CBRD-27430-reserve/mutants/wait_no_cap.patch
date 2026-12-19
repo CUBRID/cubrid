@@ -1,0 +1,13 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+index 124f4f30..f6b8cc88 100644
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -1011,7 +1011,7 @@ css_fold_seat_wait_begin (void)
+   bool ok;
+ 
+   pthread_mutex_lock (&css_Conn_rule_lock);
+-  ok = css_Dba_reserve_waiters < css_Conn_rules[CSS_CR_DBA_RESERVE_IDX].max_num_conn - 1;
++  ok = css_Dba_reserve_waiters < css_Conn_rules[CSS_CR_DBA_RESERVE_IDX].max_num_conn;	/* mutant wait_no_cap */
+   if (ok)
+     {
+       css_Dba_reserve_waiters++;

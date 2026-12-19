@@ -1,0 +1,24 @@
+diff --git a/src/object/client_session_context.cpp b/src/object/client_session_context.cpp
+index 77940551..d441920f 100644
+--- a/src/object/client_session_context.cpp
++++ b/src/object/client_session_context.cpp
+@@ -345,6 +345,8 @@ csc_teardown (client_session_context *ctx)
+     {
+       /* the session's client state, in the order the modules that refer to the workspace's MOPs need:
+        * the modules that refer to the workspace's MOPs go before ws_final frees them */
++      ws_final ();	/* mutant ws_first: the MOPs go before what refers to them */
++      UNIT_TEST_STEP ("dc.ws.final");
+       tran_free_savepoint_list ();
+       tr_final ();
+       au_final ();
+@@ -356,10 +358,6 @@ csc_teardown (client_session_context *ctx)
+       db_final_client_query_result ();
+       db_prepared_tree_free_all ();
+ 
+-      /* the MOP table, classname cache, resident classes and the session's
+-       * lea heap; the process-shared areas stay */
+-      ws_final ();
+-      UNIT_TEST_STEP ("dc.ws.final");
+       /* after ws_final (): the workspace's classes point at these domains, and the domains at its MOPs */
+       tp_free_sub_client_domains ();
+       UNIT_TEST_STEP ("dc.lists.freed");

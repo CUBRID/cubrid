@@ -35,6 +35,9 @@
 #include "virtual_object.h"
 #include "schema_system_catalog.hpp" /* sm_is_system_class () */
 #include "sp_context_rules.hpp"
+#include "fault_injection.h"	// UNIT_TEST_STEP
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define UNIQUE_SAVEPOINT_CHANGE_OWNER_WITH_RENAME "cHANGEoWNERwITHrENAME"
 #define IS_CATALOG_CLASS(name) sm_is_system_class (std::string_view (name))
@@ -906,6 +909,13 @@ check_authorization (MOP classobj, SM_CLASS *sm_class, DB_AUTH type)
 {
   int error = NO_ERROR;
   unsigned int *bits;
+  /* a unit test names the class whose check it follows; its lock is held here */
+  const bool watched = UNIT_TEST_CHOICE ("auth.watched", classobj, false);
+
+  if (watched)
+    {
+      UNIT_TEST_STEP ("auth.locked");
+    }
 
   /*
    * Callers generally check Au_disable already to avoid the function call.
@@ -961,6 +971,11 @@ check_authorization (MOP classobj, SM_CLASS *sm_class, DB_AUTH type)
 	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
 	    }
 	}
+    }
+
+  if (watched)
+    {
+      UNIT_TEST_STEP (error == NO_ERROR ? "auth.passed" : "auth.refused");
     }
 
   return error;

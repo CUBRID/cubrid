@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 1ad32b938a..e62a24a20f 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1998,7 +1998,7 @@ namespace cubconn
+ 		    admission_body admission;
+ 		    admission.refused_types = admission_refused_types ();
+ 		    UNIT_TEST_STEP ("adopt.hello.read");
+-		    (void) send_message (*ch, msg_op::ADMISSION, &admission, sizeof (admission));
++		    (void) admission;
+ 		  }
+ 		  UNIT_TEST_STEP ("adopt.hello.sent");
+ 		}

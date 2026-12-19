@@ -1,0 +1,18 @@
+diff --git a/src/storage/file_io.c b/src/storage/file_io.c
+index 76c48ef8b4..aca936c238 100644
+--- a/src/storage/file_io.c
++++ b/src/storage/file_io.c
+@@ -5664,12 +5664,7 @@ fileio_cache (VOLID vol_id, const char *vol_label_p, int vol_fd, FILEIO_LOCKF_TY
+   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p;
+   int i, j, rv;
+ 
+-#if defined(SERVER_MODE)
+-  if (fileio_Thread_keeps_own_volumes)
+-    {
+-      return vol_fd;
+-    }
+-#endif /* SERVER_MODE */
++  /* mutant volume_cache: a receiver's copy log is cached as the copylogdb process cached it */
+ 
+   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLDES);
+ 

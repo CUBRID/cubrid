@@ -72,12 +72,9 @@
 #include "connection_sr.h"
 #else
 #include "connection_cl.h"
+#include "transaction_global.hpp"
 #endif
 
-#if defined(CS_MODE)
-#include "network_interface_cl.h"
-#include "network.h"
-#endif
 
 #if defined (SERVER_MODE)
 #include "log_impl.h"
@@ -94,12 +91,6 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-#if defined(CS_MODE)
-extern bool tran_is_in_libcas (void);
-#if !defined (NDEBUG)
-extern bool tran_is_in_no_reply_callback (void);
-#endif
-#endif
 
 #if !defined (SERVER_MODE)
 #define pthread_mutex_init(a, b)
@@ -163,7 +154,7 @@ static int css_net_send_large_data_with_arg (CSS_CONN_ENTRY *conn, const char *h
 static char *css_trim_str (char *str);
 #endif
 
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 static int css_make_access_status_exist_user (THREAD_ENTRY *thread_p, OID *class_oid,
     LAST_ACCESS_STATUS **access_status_array, int num_user,
     SHOWSTMT_ARRAY_CONTEXT *ctx);
@@ -176,7 +167,7 @@ static LAST_ACCESS_STATUS *css_get_unused_access_status (LAST_ACCESS_STATUS **ac
 static int css_send_request_with_data_buffer (CSS_CONN_ENTRY *conn, int request, unsigned short *request_id,
     const char *arg_buffer, int arg_size, char *reply_buffer, int reply_size);
 #endif
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 
 #if !defined(SERVER_MODE)
 static int
@@ -654,7 +645,7 @@ css_net_recv (CSS_CONN_ENTRY *conn, char *buffer, int *maxlen, int timeout)
 	{
 	  if (errno == ETIMEDOUT && timeout > elapsed)
 	    {
-#if defined (CS_MODE) && !defined (WINDOWS)
+#if (!defined (SERVER_MODE) && !defined (SA_MODE)) && !defined (WINDOWS)
 	      if (CHECK_SERVER_IS_ALIVE ())
 		{
 		  if (css_peer_alive (conn->fd, time_unit) == false)
@@ -669,7 +660,7 @@ css_net_recv (CSS_CONN_ENTRY *conn, char *buffer, int *maxlen, int timeout)
 			}
 		    }
 		}
-#endif /* CS_MODE && !WINDOWS */
+#endif /* (!SERVER_MODE && !SA_MODE) && !WINDOWS */
 	      elapsed += time_unit;
 	      continue;
 	    }
@@ -1481,14 +1472,6 @@ css_set_net_header (NET_HEADER *header_p, int type, short function_code, int req
       flags |= NET_HEADER_FLAG_INVALIDATE_SNAPSHOT;
     }
 
-#if defined (CS_MODE)
-  /* sent while handling a no-reply callback, it waits until the request that sent the callback next waits or ends */
-  assert (type != COMMAND_TYPE || !tran_is_in_no_reply_callback () || net_request_is_no_reply (function_code));
-  if (tran_is_in_libcas ())
-    {
-      flags |= NET_HEADER_FLAG_METHOD_MODE;
-    }
-#endif
 
   header_p->flags = htons (flags);
 }
@@ -2302,7 +2285,7 @@ css_check_magic (CSS_CONN_ENTRY *conn)
   return NO_ERRORS;
 }
 
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * css_user_access_status_start_scan () -  start scan function for show access status
  *   return: NO_ERROR, or ER_CODE
@@ -2633,7 +2616,7 @@ css_get_unused_access_status (LAST_ACCESS_STATUS **access_status_array, int num_
 
   return access_status;
 }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 
 int
 css_platform_independent_poll (POLL_FD *fds, int num_of_fds, int timeout)
@@ -2899,7 +2882,7 @@ css_send_req_with_large_buffer (CSS_CONN_ENTRY *conn, int request, unsigned shor
 }
 #endif /* 0 */
 
-#endif /* CS_MODE || SA_MODE */
+#endif /* !SERVER_MODE */
 
 
 

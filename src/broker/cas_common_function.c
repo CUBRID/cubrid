@@ -30,6 +30,10 @@
 #include "broker_cas_cci.h"
 #include "dbtype.h"
 #include "broker_util.h"
+#if defined (SERVER_MODE)
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
 /* the SQL log line after the time, before the value, e.g. " (3) bind 1 (IN) : INT " */
 #define BIND_HEADER_FMT " (%u) bind %d %s: %s "
@@ -556,6 +560,139 @@ cas_common_bind_value_log (struct timeval *log_time, int start, int argc, void *
     }
 
 }
+
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+/* the crash handler's line: one handler writes at a time, and its signal stack has no room for a line */
+static int crash_bind_fd = -1;
+static BIND_LINE crash_bind_line;
+
+static void
+crash_bind_fwrite (char *value, int size)
+{
+  while (size > 0)
+    {
+      ssize_t n = write (crash_bind_fd, value, size);
+
+      if (n <= 0)
+	{
+	  return;
+	}
+      value += n;
+      size -= (int) n;
+    }
+}
+
+/*
+ * cas_common_bind_value_crash_dump () - write the bind values of an execute request to the crash callstack file
+ *   fd(in): the file
+ *   args(in): a copy of the request's bytes from its first bind argument on: a type argument and a value argument
+ *             per bind, each a size and that many bytes
+ *   size(in): bytes of the copy
+ *
+ * The copy may be cut or be other bytes (the session went on while it was taken): every size is checked against
+ * the copy.  Numbers, strings and date-times are written as the SQL log writes them, the other types by name
+ * and size: their writers allocate.
+ */
+void
+cas_common_bind_value_crash_dump (int fd, char *args, int size)
+{
+  BIND_LINE *line = &crash_bind_line;
+  BIND_HEADER header;
+  char *p = args;
+  char *end = args + size;
+
+  crash_bind_fd = fd;
+  line->fwrite_func = crash_bind_fwrite;
+  line->len = 0;
+  header.query_seq_num = 0;
+  header.mode = "";
+
+  for (header.bind_num = 1; end - p >= NET_SIZE_INT + 1 + NET_SIZE_INT; header.bind_num++)
+    {
+      int type_size, data_size;
+      char type;
+      char *net_value;
+
+      net_arg_get_size (&type_size, p);
+      type = p[NET_SIZE_INT];
+      net_value = p + NET_SIZE_INT + 1;
+      net_arg_get_size (&data_size, net_value);
+      if (type_size != 1 || data_size < 0 || data_size > end - net_value - NET_SIZE_INT)
+	{
+	  break;		/* not a request's arguments, or the copy ends inside the value */
+	}
+      p = net_value + NET_SIZE_INT + data_size;
+
+      if (type <= CCI_U_TYPE_FIRST || type > CCI_U_TYPE_LAST || data_size == 0)
+	{
+	  bind_line_printf (line, " (0) bind %d : NULL", header.bind_num);
+	}
+      else
+	{
+	  bool fixed_size_ok = false, written = false;
+
+	  header.type_name = bind_type_tbl[(int) type].name;
+	  switch (type)
+	    {
+	    case CCI_U_TYPE_CHAR:
+	    case CCI_U_TYPE_STRING:
+	    case CCI_U_TYPE_ENUM:
+	    case CCI_U_TYPE_JSON:
+	      BIND_PRINT (line, &header, "(%d)", data_size - 1);
+	      bind_line_append (line, net_value + NET_SIZE_INT, data_size - 1);
+	      written = true;
+	      break;
+	    case CCI_U_TYPE_NUMERIC:
+	      bind_write_numeric (line, &header, type, net_value, INTL_CODESET_NONE);
+	      written = true;
+	      break;
+	    case CCI_U_TYPE_INT:
+	    case CCI_U_TYPE_UINT:
+	    case CCI_U_TYPE_FLOAT:
+	      fixed_size_ok = data_size == NET_SIZE_INT;
+	      break;
+	    case CCI_U_TYPE_SHORT:
+	    case CCI_U_TYPE_USHORT:
+	      fixed_size_ok = data_size == NET_SIZE_SHORT;
+	      break;
+	    case CCI_U_TYPE_BIGINT:
+	    case CCI_U_TYPE_UBIGINT:
+	    case CCI_U_TYPE_DOUBLE:
+	    case CCI_U_TYPE_MONETARY:
+	      fixed_size_ok = data_size == NET_SIZE_BIGINT;
+	      break;
+	    case CCI_U_TYPE_DATE:
+	    case CCI_U_TYPE_TIME:
+	    case CCI_U_TYPE_TIMESTAMP:
+	    case CCI_U_TYPE_DATETIME:
+	      fixed_size_ok = data_size == NET_SIZE_DATETIME;
+	      break;
+	    case CCI_U_TYPE_TIMESTAMPTZ:
+	    case CCI_U_TYPE_DATETIMETZ:
+	      fixed_size_ok = data_size >= NET_SIZE_DATETIME;
+	      break;
+	    default:
+	      break;
+	    }
+	  if (fixed_size_ok)
+	    {
+	      bind_type_tbl[(int) type].write_func (line, &header, type, net_value, INTL_CODESET_NONE);
+	    }
+	  else if (!written)
+	    {
+	      BIND_PRINT (line, &header, "(%d bytes)", data_size);
+	    }
+	}
+      bind_line_append (line, "\n", 1);
+      bind_line_flush (line);
+    }
+  if (p != end)
+    {
+      bind_line_printf (line, " (the bind values end here: %d of %d bytes read)\n", (int) (p - args), size);
+      bind_line_flush (line);
+    }
+}
+#endif /* SERVER_MODE && !WINDOWS */
 
 FN_RETURN
 fn_not_supported (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)

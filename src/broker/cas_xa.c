@@ -32,6 +32,8 @@
 #include "cas_execute.h"
 #include "cas_db_inc.h"
 #include "xa.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define CAS_SUPPORT_XA
 #define MAX_GTRIDS	100	/* first guess of the number of prepared transactions */
@@ -44,7 +46,8 @@ static int get_prepared_gtrids (int **gtrids);
 static bool is_not_xa_branch (int err_code);
 #endif /* CAS_SUPPORT_XA */
 
-static bool xa_prepare_flag = false;
+/* of the connection: in the server, of the session's thread */
+static CAS_TLS bool xa_prepare_flag = false;
 
 FN_RETURN
 fn_xa_prepare (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)

@@ -1,0 +1,17 @@
+diff --git a/src/transaction/log_writer.c b/src/transaction/log_writer.c
+index a29d1d274d..869408687a 100644
+--- a/src/transaction/log_writer.c
++++ b/src/transaction/log_writer.c
+@@ -1697,11 +1697,7 @@ logwr_peer_read (void *buf, size_t size)
+ static int
+ logwr_peer_lost (void)
+ {
+-  UNIT_TEST_STEP ("recvstop.failed");
+-  if (logwr_need_shutdown)
+-    {
+-      return NO_ERROR;
+-    }
++  UNIT_TEST_STEP ("recvstop.failed");	// mutant no_check: a recv the stop request ended is a dead peer
+   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_CRASHED, 0);
+   return ER_NET_SERVER_CRASHED;
+ }

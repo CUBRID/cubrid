@@ -1,0 +1,12 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 0bb538d4d0..54a37b705f 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1244,7 +1244,6 @@ namespace brd
+     int affected = 0;
+ 
+     UNIT_TEST_STEP ("conf.ctl.begin");
+-    dial_listening_servers (m);
+ 
+     std::vector<std::shared_ptr<channel>> targets;
+     {

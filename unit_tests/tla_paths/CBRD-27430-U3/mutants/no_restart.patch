@@ -1,0 +1,17 @@
+diff --git a/src/executables/master_heartbeat.c b/src/executables/master_heartbeat.c
+index 0b4c256210..f28f4832df 100644
+--- a/src/executables/master_heartbeat.c
++++ b/src/executables/master_heartbeat.c
+@@ -3204,6 +3204,12 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
+ 	  free_and_init (arg);
+ 	  return;
+ 	}
++      if (true)		/* mutant no_restart: a dead group's entry is not started again */
++	{
++	  pthread_mutex_unlock (&hb_Resource->lock);
++	  free_and_init (arg);
++	  return;
++	}
+       if (server == NULL || !hb_group_send (server, SERVER_START_HA_GROUP, proc->args))
+ 	{
+ 	  pthread_mutex_unlock (&hb_Resource->lock);

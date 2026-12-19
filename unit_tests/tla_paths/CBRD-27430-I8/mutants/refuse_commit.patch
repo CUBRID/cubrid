@@ -1,0 +1,13 @@
+diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
+index 3b4b227b81..3e17311d41 100644
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -1221,7 +1221,7 @@ cas_server_memory_refuses_statement (int func_code)
+ 
+   if (func_code != CAS_FC_PREPARE && func_code != CAS_FC_EXECUTE && func_code != CAS_FC_PREPARE_AND_EXECUTE
+       && func_code != CAS_FC_PREPARE_AND_EXECUTE_FOR_PROTO_V2 && func_code != CAS_FC_EXECUTE_BATCH
+-      && func_code != CAS_FC_EXECUTE_ARRAY)
++      && func_code != CAS_FC_EXECUTE_ARRAY && func_code != CAS_FC_END_TRAN)	/* mutant refuse_commit */
+     {
+       return false;
+     }
