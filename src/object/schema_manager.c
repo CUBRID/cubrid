@@ -422,6 +422,7 @@ static bool sm_filter_index_pred_have_invalid_attrs (SM_CLASS_CONSTRAINT * const
 
 static int sm_save_nested_view_versions (PARSER_CONTEXT * parser, DB_OBJECT * class_object, SM_CLASS * class_);
 static bool sm_is_nested_view_recached (PARSER_CONTEXT * parser);
+static bool sm_is_virtual_query_cache_stale (SM_CLASS * cl);
 
 #if defined(CUBRID_DEBUG)
 static void sm_print (MOP classmop);
@@ -4162,11 +4163,15 @@ sm_get_class_with_statistics (MOP classop)
 	}
     }
 
-  /* a cached histogram is valid only with the class statistics it was read with. Statistics sent again also count:
-   * the server sends them on every request while their time stamp is 0, and that 0 equals the 0 of the empty
-   * cache CREATE TABLE leaves, so comparing time stamps alone would keep the empty cache */
+  /* a cached histogram is valid only with the class statistics it was read with: every path that writes a
+   * histogram changes the time stamp of the class statistics. The server sends the statistics again on every
+   * request while their time stamp is 0; a cache read from the catalog under that 0 that found no histogram stays,
+   * or each compilation would look every column up in the catalog again (CBRD-28113). A cache that found
+   * histograms under that 0 (a class analyzed while empty keeps the ones written before) and the empty cache
+   * CREATE TABLE leaves are replaced whenever statistics are sent again (from_catalog false) */
   if (class_->histogram != NULL
-      && (updated || class_->histogram->class_stats_time_stamp != STATS_CLASS_TIME_STAMP (class_->stats)))
+      && (class_->histogram->class_stats_time_stamp != STATS_CLASS_TIME_STAMP (class_->stats)
+	  || (updated && !class_->histogram->from_catalog)))
     {
       stats_free_histogram_and_init_and_set_null (class_->histogram);
     }
@@ -6931,6 +6936,69 @@ sm_is_nested_view_recached (PARSER_CONTEXT * parser)
   return false;
 }
 
+/*
+ * sm_is_virtual_query_cache_stale() - whether the virtual query cache of a class has to be made again
+ *   return: true if it has to
+ *   cl(in): a class that has a virtual query cache
+ */
+static bool
+sm_is_virtual_query_cache_stale (SM_CLASS * cl)
+{
+  assert (cl->virtual_query_cache != NULL);
+
+  if (cl->virtual_cache_local_schema_id != sm_local_schema_version ())
+    {
+      /* Always recache if current client bumped schema version. */
+      return true;
+    }
+
+  if ((cl->virtual_cache_global_schema_id != sm_global_schema_version ())
+      && (cl->virtual_cache_snapshot_version != ws_get_mvcc_snapshot_version ()))
+    {
+      /* Recache if somebody else bumped schema version and if we are not protected by current snapshot. We don't
+       * want to recache virtual queries already cached in current statement preparation (most of all, because we
+       * can cause terrible damage). For RR, it also helps keeping cached virtual queries for the entire
+       * transaction. */
+      return true;
+    }
+
+  return sm_is_nested_view_recached (cl->virtual_query_cache);
+}
+
+/*
+ * sm_cached_virtual_queries() - the virtual query cache of a class, if it is made and up to date
+ *   return: the cache, NULL if it is to be made (sm_virtual_queries ())
+ *   parser(in): the outer parser, NULL if there is none
+ *   class_object(in): the class
+ *
+ * Note: unlike sm_virtual_queries (), the classes of the query are not fetched: for a caller that reads only what the
+ *	 cache keeps about the query.
+ */
+struct parser_context *
+sm_cached_virtual_queries (PARSER_CONTEXT * parser, DB_OBJECT * class_object)
+{
+  SM_CLASS *cl;
+
+  if (au_fetch_class_force (class_object, &cl, AU_FETCH_READ) != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  if (cl->virtual_query_cache == NULL || cl->virtual_query_cache->view_cache == NULL
+      || sm_is_virtual_query_cache_stale (cl))
+    {
+      return NULL;
+    }
+
+  (void) ws_pin (class_object, 1);
+
+  if (parser != NULL)
+    {
+      sm_save_nested_view_versions (parser, class_object, cl);
+    }
+
+  return cl->virtual_query_cache;
+}
 
 /*
  * sm_virtual_queries() - Frees a session for a class.
@@ -6956,24 +7024,7 @@ sm_virtual_queries (PARSER_CONTEXT * parser, DB_OBJECT * class_object)
 
   if (cl->virtual_query_cache != NULL)
     {
-      if (cl->virtual_cache_local_schema_id != sm_local_schema_version ())
-	{
-	  /* Always recache if current client bumped schema version. */
-	  recache = true;
-	}
-      else if ((cl->virtual_cache_global_schema_id != sm_global_schema_version ())
-	       && (cl->virtual_cache_snapshot_version != ws_get_mvcc_snapshot_version ()))
-	{
-	  /* Recache if somebody else bumped schema version and if we are not protected by current snapshot. We don't
-	   * want to recache virtual queries already cached in current statement preparation (most of all, because we
-	   * can cause terrible damage). For RR, it also helps keeping cached virtual queries for the entire
-	   * transaction. */
-	  recache = true;
-	}
-      else if (sm_is_nested_view_recached (cl->virtual_query_cache))
-	{
-	  recache = true;
-	}
+      recache = sm_is_virtual_query_cache_stale (cl);
     }
 
   if (!recache && cl->virtual_query_cache != NULL && cl->virtual_query_cache->view_cache != NULL

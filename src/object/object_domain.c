@@ -38,6 +38,7 @@
 #include "object_domain.h"
 #include "object_domain_convert.h"
 #include "db_date_status.h"
+#include <atomic>
 #include <utility>
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -46,6 +47,7 @@
 #include "tz_support.h"
 #include "db_date.h"
 #include "mprec.h"
+#include "memory_hash.h"
 #include "porting_inline.hpp"
 #include "set_object.h"
 #include "string_opfunc.h"
@@ -581,6 +583,26 @@ static_assert (sizeof (tp_Domain_conversion_matrix) / sizeof (tp_Domain_conversi
 static pthread_mutex_t tp_domain_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif /* SERVER_MODE */
 
+#if !defined (CS_MODE)
+/* A packed domain and the cached domain it unpacks to. Entries are only added, and tp_final () frees them with the
+ * cached domains, so they are read without a lock. */
+typedef struct tp_packed_domain_entry TP_PACKED_DOMAIN_ENTRY;
+struct tp_packed_domain_entry
+{
+  TP_PACKED_DOMAIN_ENTRY *next;
+  UINT64 hash;
+  TP_DOMAIN *domain;
+  int size;
+  char packed[1];		/* really size bytes */
+};
+
+#define TP_PACKED_DOMAIN_BUCKETS 1024
+
+/* *INDENT-OFF* */
+static std::atomic<TP_PACKED_DOMAIN_ENTRY *> tp_Packed_domains[TP_PACKED_DOMAIN_BUCKETS];
+/* *INDENT-ON* */
+#endif /* !CS_MODE */
+
 
 /* *INDENT-OFF* */
 /* Notice)
@@ -763,6 +785,21 @@ tp_final (void)
       assert (tp_Domain_area == NULL);
       return;
     }
+
+#if !defined (CS_MODE)
+  for (i = 0; i < TP_PACKED_DOMAIN_BUCKETS; i++)
+    {
+      TP_PACKED_DOMAIN_ENTRY *entry = tp_Packed_domains[i].exchange (NULL);
+
+      while (entry != NULL)
+	{
+	  TP_PACKED_DOMAIN_ENTRY *next_entry = entry->next;
+
+	  free_and_init (entry);
+	  entry = next_entry;
+	}
+    }
+#endif /* !CS_MODE */
 
   /*
    * Make sure the next pointer on all the built-in domains is clear.
@@ -3398,6 +3435,97 @@ tp_domain_cache (TP_DOMAIN * transient)
 
   return domain;
 }
+
+#if !defined (CS_MODE)
+/*
+ * tp_hash_packed_domain - hash the words of a packed domain
+ *    return: hash value
+ *    packed(in): packed domain
+ *    size(in): its length; bytes after the last whole word are not hashed, only compared
+ */
+static UINT64
+tp_hash_packed_domain (const char *packed, int size)
+{
+  UINT64 hash = MHT_FNV_OFFSET_64;
+  int i;
+
+  for (i = 0; i + OR_INT_SIZE <= size; i += OR_INT_SIZE)
+    {
+      unsigned int word;
+
+      memcpy (&word, packed + i, OR_INT_SIZE);
+      hash = (hash ^ word) * MHT_FNV_PRIME_64;
+    }
+
+  return mht_mixhash64 (hash);
+}
+
+/*
+ * tp_domain_from_packed - the cached domain of a packed domain
+ *    return: cached domain or NULL for error
+ *    packed(in): packed domain (or_put_domain ())
+ *    size(in): its length
+ * Note:
+ *    Returns what or_get_domain () does, without unpacking a packed domain that is in the table.
+ */
+TP_DOMAIN *
+tp_domain_from_packed (const char *packed, int size)
+{
+  TP_PACKED_DOMAIN_ENTRY *entry;
+  TP_DOMAIN *domain;
+  UINT64 hash;
+  OR_BUF buf;
+
+  assert (size >= OR_INT_SIZE);
+
+  hash = tp_hash_packed_domain (packed, size);
+
+  /* *INDENT-OFF* */
+  std::atomic<TP_PACKED_DOMAIN_ENTRY *> &bucket = tp_Packed_domains[hash % TP_PACKED_DOMAIN_BUCKETS];
+  /* *INDENT-ON* */
+
+  for (entry = bucket.load (std::memory_order_acquire); entry != NULL; entry = entry->next)
+    {
+      if (entry->hash == hash && entry->size == size && memcmp (entry->packed, packed, size) == 0)
+	{
+#if !defined (NDEBUG)
+	  /* not the pointers: threads that unpack an object domain together can each cache one */
+	  or_init (&buf, CONST_CAST (char *, packed), size);
+	  assert (tp_domain_match (or_get_domain (&buf, NULL, NULL), entry->domain, TP_EXACT_MATCH));
+#endif /* !NDEBUG */
+	  return entry->domain;
+	}
+    }
+
+  or_init (&buf, CONST_CAST (char *, packed), size);
+  domain = or_get_domain (&buf, NULL, NULL);
+  if (domain == NULL)
+    {
+      return NULL;
+    }
+  assert (buf.ptr == packed + size);
+
+  entry = (TP_PACKED_DOMAIN_ENTRY *) malloc (offsetof (TP_PACKED_DOMAIN_ENTRY, packed) + size);
+  if (entry == NULL)
+    {
+      /* not an error: the next call unpacks it again */
+      return domain;
+    }
+  entry->hash = hash;
+  entry->domain = domain;
+  entry->size = size;
+  memcpy (entry->packed, packed, size);
+
+  /* threads that miss together may each add an entry; the entries are equal */
+  entry->next = bucket.load (std::memory_order_relaxed);
+  while (!bucket.compare_exchange_weak (entry->next, entry, std::memory_order_release, std::memory_order_relaxed))
+    {
+      ;
+    }
+
+  return domain;
+}
+#endif /* !CS_MODE */
 
 /*
  * tp_domain_resolve - Find a domain object that matches the type, class,
@@ -8238,6 +8366,13 @@ tp_domain_status_er_set (TP_DOMAIN_STATUS status, const char *file_name, const i
       if (error == ER_JSON_INVALID_JSON)
 	{
 	  // We keep invalid json errors that happend during cast since they are more descriptive
+	  return error;
+	}
+
+      if (TP_IS_LOBFILE_TYPE (TP_DOMAIN_TYPE (domain)) && ER_IS_ES_ERROR (error))
+	{
+	  /* converting to BFILE/CFILE makes a LOB file (db_create_fbo ()); keep the external storage error that tells
+	   * why it could not be made (e.g. the LOB directory is missing) instead of a type conflict */
 	  return error;
 	}
 

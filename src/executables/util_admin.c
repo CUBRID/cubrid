@@ -473,6 +473,10 @@ static UTIL_ARG_MAP ua_Killtran_Option_Map[] = {
   {KILLTRAN_DISPLAY_INFORMATION_S, {ARG_BOOLEAN}, {0}},
   {KILLTRAN_DISPLAY_QUERY_INFO_S, {ARG_BOOLEAN}, {0}},
   {KILLTRAN_FORCE_S, {ARG_BOOLEAN}, {0}},
+  {KILLTRAN_COMMIT_PREPARED_S, {ARG_BOOLEAN}, {0}},
+  {KILLTRAN_ROLLBACK_PREPARED_S, {ARG_BOOLEAN}, {0}},
+  {KILLTRAN_FORGET_S, {ARG_BOOLEAN}, {0}},
+  {KILLTRAN_XID_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -487,6 +491,10 @@ static GETOPT_LONG ua_Killtran_Option[] = {
   {KILLTRAN_DISPLAY_INFORMATION_L, 0, 0, KILLTRAN_DISPLAY_INFORMATION_S},
   {KILLTRAN_DISPLAY_QUERY_INFO_L, 0, 0, KILLTRAN_DISPLAY_QUERY_INFO_S},
   {KILLTRAN_FORCE_L, 0, 0, KILLTRAN_FORCE_S},
+  {KILLTRAN_COMMIT_PREPARED_L, 0, 0, KILLTRAN_COMMIT_PREPARED_S},
+  {KILLTRAN_ROLLBACK_PREPARED_L, 0, 0, KILLTRAN_ROLLBACK_PREPARED_S},
+  {KILLTRAN_FORGET_L, 0, 0, KILLTRAN_FORGET_S},
+  {KILLTRAN_XID_L, 1, 0, KILLTRAN_XID_S},
   {0, 0, 0, 0}
 };
 
@@ -775,6 +783,7 @@ static UTIL_ARG_MAP ua_ApplyInfo_Option_Map[] = {
   {APPLYINFO_VERBOSE_S, {ARG_BOOLEAN}, {0}},
   {APPLYINFO_INTERVAL_S, {ARG_INTEGER}, {0}},
   {APPLYINFO_DBA_PASSWORD_S, {ARG_STRING}, {0}},
+  {APPLYINFO_PARALLEL_S, {ARG_BOOLEAN}, {0}},
   {0, {0}, {0}}
 };
 
@@ -786,6 +795,7 @@ static GETOPT_LONG ua_ApplyInfo_Option[] = {
   {APPLYINFO_VERBOSE_L, 0, 0, APPLYINFO_VERBOSE_S},
   {APPLYINFO_INTERVAL_L, 1, 0, APPLYINFO_INTERVAL_S},
   {APPLYINFO_DBA_PASSWORD_L, 1, 0, APPLYINFO_DBA_PASSWORD_S},
+  {APPLYINFO_PARALLEL_L, 0, 0, APPLYINFO_PARALLEL_S},
   {0, 0, 0, 0}
 };
 
@@ -1259,7 +1269,7 @@ error_exit:
  * which does not pay for the thread local variables of that build. Add a utility here when it starts to use
  * sub-clients, e.g. APPLYLOGDB.
  */
-static const int ua_Sub_client_utilities[] = { UNLOADDB };
+static const int ua_Sub_client_utilities[] = { UNLOADDB, APPLYLOGDB };
 
 /*
  * util_get_cs_library_name - the client library of a utility run in CS mode

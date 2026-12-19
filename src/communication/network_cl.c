@@ -255,6 +255,9 @@ set_server_error (int error)
 	case ER_AU_DBA_ONLY:
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, server_error, 1, "");
 	  return server_error;
+	case ER_LOG_2PC_PREPARED_ONLY_END:
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, server_error, 0);
+	  return server_error;
 	}
       [[fallthrough]];
     default:
@@ -3644,6 +3647,8 @@ net_client_ping_server (int client_val, int *server_val, int timeout)
   error = __gv_cvar.css_receive_data_from_server_with_timeout (eid, &reply, &reply_size, timeout);
   if (error || reply == NULL)
     {
+      /* reply_buf is on this stack: do not leave it queued for a reply that may still come */
+      __gv_cvar.css_remove_receive_data_buffer (eid);
       COMPARE_AND_FREE_BUFFER (reply_buf, reply);
       error = ER_NET_SERVER_DATA_RECEIVE;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
