@@ -3069,6 +3069,17 @@ csession_find_or_create_session (SESSION_ID * session_id, int *row_count, char *
 	    }
 	}
     }
+
+  /* the user's last access, which SHOW ACCESS STATUS shows: the server recorded it as it set up the session */
+  if (db_user != NULL && host != NULL && program_name != NULL)
+    {
+      const char *current_user = logtb_find_current_client_name (thread_p);
+
+      if (current_user != NULL)
+	{
+	  css_set_user_access_status (current_user, host, program_name);
+	}
+    }
 #endif /* SERVER_MODE */
 
   /* get row count */
