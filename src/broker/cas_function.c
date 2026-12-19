@@ -1916,7 +1916,6 @@ fn_collection (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ
       FREE_MEM (ele_val);
     }
 
-  db_col_free (collection);
   db_value_clear (&val);
 
   return FN_KEEP_CONN;

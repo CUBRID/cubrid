@@ -1285,12 +1285,8 @@ classobj_put_index (DB_SEQ ** properties, SM_CLASS_CONSTRAINT * con, const BTID 
   db_make_sequence (&value, unique_property);
   unique_property = NULL;
   classobj_put_prop (*properties, prop_name, &value);
+  /* frees unique_property, the set pvalue held when the property was found */
   pr_clear_value (&value);
-
-  if (found)
-    {
-      pr_clear_value (&pvalue);
-    }
 
   /* Just to be sure. */
   pr_clear_value (&value);

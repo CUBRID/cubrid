@@ -1515,6 +1515,7 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
 	  ERROR1 (error, ER_SM_CONSTRAINT_NOT_FOUND, constraint_name);
 	}
 
+      /* newval lends oldval's set to the put, which copies it: the clear of oldval frees it */
       db_make_sequence (&newval, seq);
       classobj_put_prop (template_->properties, prop_type, &newval);
     }
@@ -1524,7 +1525,6 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
     }
 
   pr_clear_value (&oldval);
-  pr_clear_value (&newval);
 
   return error;
 }

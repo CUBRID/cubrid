@@ -6723,7 +6723,11 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
 	  }
 
 	if (fetch_flag)
-	  db_set_free (set);
+	  {
+	    db_set_free (set);
+	    /* the caller clears the value too: in the server another session may have the freed reference by then */
+	    db_make_null (val);
+	  }
       }
       break;
 
