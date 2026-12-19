@@ -135,7 +135,10 @@ namespace cubconn
       UINT64 *base = NULL;
       UINT64 *snapshot = NULL;
       /* the client's own execution statistics, of the session's thread: its CPU at the start and when last seen */
-      struct timeval usr_base {}, sys_base {}, usr_now {}, sys_now {};
+      struct timeval usr_base = { 0, 0 };
+      struct timeval sys_base = { 0, 0 };
+      struct timeval usr_now = { 0, 0 };
+      struct timeval sys_now = { 0, 0 };
       time_t elapsed_base = 0;
       ~session_histogram ()
       {
