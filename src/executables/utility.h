@@ -2130,6 +2130,10 @@ extern "C"
       { \
 	fprintf (util_server_log (), __VA_ARGS__);\
       } \
+    else if (util_server_stderr () == stderr) \
+      { \
+	util_log_write_errstr (__VA_ARGS__);\
+      } \
     _Pragma("GCC diagnostic pop") \
   } while (0)
 /* checksumdb.c */

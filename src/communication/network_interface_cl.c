@@ -63,6 +63,7 @@
 #include "list_file.h"
 #include "session.h"
 #include "server_support.h"
+#include "critical_section.h"
 #include "lock_manager.h"
 #include "page_buffer.h"
 #endif /* SERVER_MODE */
@@ -5521,7 +5522,11 @@ thread_kill_or_interrupt_tran (int *tran_index_list, int num_tran_index, bool is
 void
 thread_dump_cs_stat (FILE * outfp)
 {
+#if defined (SERVER_MODE)
+  csect_dump_statistics (outfp);
+#else
   er_log_debug (ARG_FILE_LINE, "thread_dump_cs_stat: THIS IS ONLY a C/S function");
+#endif
   return;
 }
 
