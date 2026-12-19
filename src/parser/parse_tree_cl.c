@@ -18016,6 +18016,17 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
   int prt_coll_id = -1;
   INTL_CODESET prt_cs = INTL_CODESET_NONE;
 
+  /* the cache key prints the value: the text a DEFAULT () folds to stays the same when a view below changes it */
+  if (p->info.value.is_folded_default && p->info.value.text != NULL && (parser->custom_print & PT_PRINT_HOST_VAR_COUNT))
+    {
+      const char *text = p->info.value.text;
+
+      p->info.value.text = NULL;
+      q = pt_print_value (parser, p);
+      p->info.value.text = text;
+      return q;
+    }
+
   /* at first, check NULL value */
   if (p->info.value.db_value_is_initialized)
     {
