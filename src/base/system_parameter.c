@@ -13525,7 +13525,16 @@ sysprm_is_in_qry_string (PARAM_ID prm_id, const char *qry_string)
     {
       return false;
     }
-  n = prm_print (GET_PRM (prm_id), buf, LINE_MAX - 2, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
+  SYSPRM_PARAM prm = *GET_PRM (prm_id);
+#if defined (SERVER_MODE)
+  /* the folded client half printed its session's value into the text (sysprm_print_parameters_for_qry_string) */
+  SESSION_PARAM *sprm = sysprm_get_session_value (prm_id, true);
+  if (sprm != NULL)
+    {
+      prm.value.v = sprm->value;
+    }
+#endif
+  n = prm_print (&prm, buf, LINE_MAX - 2, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
   if (n <= 0)
     {
       return false;
