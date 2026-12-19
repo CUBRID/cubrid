@@ -2112,6 +2112,9 @@ qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * from, PT_N
       return -1.0;
     }
 
+  /* remove outer join info, which is included in the spec too */
+  query->info.query.q.select.from->info.spec.join_type = PT_JOIN_NONE;
+
   if (qo_get_query_cost (parser, query, NULL, &filtered_rows, NULL) && filtered_rows < rows)
     {
       rows = filtered_rows;
