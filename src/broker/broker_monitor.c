@@ -1576,12 +1576,55 @@ set_monitor_items (BR_MONITORING_ITEM * mnt_items, T_BROKER_INFO * br_info_p, T_
 
   if (br_info_p->direct_handoff == ON)
     {
-      /* no CAS rows: the counters cub_broker keeps of its clients */
+      /* no CAS rows: the counters cub_broker keeps of its clients plus live sessions */
       mnt_item_p->num_appl_server = shm_appl->brd_slots_used;
       mnt_item_p->num_connect = shm_appl->brd_num_accepted;
       mnt_item_p->num_connect_reject = shm_appl->brd_num_rejected;
       mnt_item_p->num_request = shm_appl->brd_num_handoffs;
       mnt_item_p->num_busy = shm_appl->brd_slots_used;
+#if !defined (WINDOWS)
+      {
+	cubconn::adoption::broker_status_row * rows = NULL;
+	int row_count = direct_status_rows (br_info_p->appl_server_shm_id, &rows);
+	UINT64 dml_sum;
+
+	/* query live rows first so any prior SESSION_END on the channel has updated brd_num_* */
+	mnt_item_p->num_tx = (UINT64) __atomic_load_n (&shm_appl->brd_num_tx, __ATOMIC_RELAXED);
+	mnt_item_p->num_qx = (UINT64) __atomic_load_n (&shm_appl->brd_num_qx, __ATOMIC_RELAXED);
+	mnt_item_p->num_lt = (UINT64) __atomic_load_n (&shm_appl->brd_num_lt, __ATOMIC_RELAXED);
+	mnt_item_p->num_lq = (UINT64) __atomic_load_n (&shm_appl->brd_num_lq, __ATOMIC_RELAXED);
+	mnt_item_p->num_eq = (UINT64) __atomic_load_n (&shm_appl->brd_num_eq, __ATOMIC_RELAXED);
+	mnt_item_p->num_select_query = (UINT64) __atomic_load_n (&shm_appl->brd_num_select, __ATOMIC_RELAXED);
+	mnt_item_p->num_insert_query = (UINT64) __atomic_load_n (&shm_appl->brd_num_insert, __ATOMIC_RELAXED);
+	mnt_item_p->num_update_query = (UINT64) __atomic_load_n (&shm_appl->brd_num_update, __ATOMIC_RELAXED);
+	mnt_item_p->num_delete_query = (UINT64) __atomic_load_n (&shm_appl->brd_num_delete, __ATOMIC_RELAXED);
+	mnt_item_p->num_qr_prepare = (UINT64) __atomic_load_n (&shm_appl->brd_num_qr_prepare, __ATOMIC_RELAXED);
+	mnt_item_p->num_qr_execute = (UINT64) __atomic_load_n (&shm_appl->brd_num_qr_execute, __ATOMIC_RELAXED);
+	mnt_item_p->num_qr_fallback = (UINT64) __atomic_load_n (&shm_appl->brd_num_qr_fallback, __ATOMIC_RELAXED);
+
+	for (i = 0; i < row_count; i++)
+	  {
+	    const cubconn::adoption::session_stat_row & row = rows[i].row;
+	    mnt_item_p->num_tx += (UINT64) row.num_transactions;
+	    mnt_item_p->num_qx += (UINT64) row.num_queries;
+	    mnt_item_p->num_lt += (UINT64) row.num_long_transactions;
+	    mnt_item_p->num_lq += (UINT64) row.num_long_queries;
+	    mnt_item_p->num_eq += (UINT64) row.num_errors;
+	    mnt_item_p->num_select_query += (UINT64) row.num_selects;
+	    mnt_item_p->num_insert_query += (UINT64) row.num_inserts;
+	    mnt_item_p->num_update_query += (UINT64) row.num_updates;
+	    mnt_item_p->num_delete_query += (UINT64) row.num_deletes;
+	    mnt_item_p->num_qr_prepare += (UINT64) row.num_query_replace_prepare;
+	    mnt_item_p->num_qr_execute += (UINT64) row.num_query_replace_execute;
+	    mnt_item_p->num_qr_fallback += (UINT64) row.num_query_replace_fallback;
+	  }
+	free (rows);
+
+	dml_sum = mnt_item_p->num_select_query + mnt_item_p->num_insert_query
+	  + mnt_item_p->num_update_query + mnt_item_p->num_delete_query;
+	mnt_item_p->num_others_query = (mnt_item_p->num_qx > dml_sum) ? (mnt_item_p->num_qx - dml_sum) : 0;
+      }
+#endif
       return;
     }
 

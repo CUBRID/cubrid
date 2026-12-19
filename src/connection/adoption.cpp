@@ -1456,6 +1456,7 @@ namespace cubconn
       current_session.reset ();
 
       char owner_broker[BROKER_NAME_MAX];
+      session_end_totals totals = {};
       bool found = false;
       bool direct = false;
       {
@@ -1465,6 +1466,26 @@ namespace cubconn
 	  {
 	    std::memcpy (owner_broker, it->second.broker_name, sizeof (owner_broker));
 	    direct = it->second.direct;
+	    if (!direct && it->second.binding != NULL)
+	      {
+		session_binding &binding = *it->second.binding;
+		std::lock_guard<std::mutex> control_guard (binding.control_mutex);
+		if (binding.stats_published)
+		  {
+		    totals.num_transactions = binding.stats.num_transactions;
+		    totals.num_queries = binding.stats.num_queries;
+		    totals.num_long_transactions = binding.stats.num_long_transactions;
+		    totals.num_long_queries = binding.stats.num_long_queries;
+		    totals.num_errors = binding.stats.num_errors;
+		    totals.num_selects = binding.stats.num_selects;
+		    totals.num_inserts = binding.stats.num_inserts;
+		    totals.num_updates = binding.stats.num_updates;
+		    totals.num_deletes = binding.stats.num_deletes;
+		    totals.num_query_replace_prepare = binding.stats.num_query_replace_prepare;
+		    totals.num_query_replace_execute = binding.stats.num_query_replace_execute;
+		    totals.num_query_replace_fallback = binding.stats.num_query_replace_fallback;
+		  }
+	      }
 	    m->registry.erase (it);
 	    found = true;
 	  }
@@ -1502,8 +1523,9 @@ namespace cubconn
       UNIT_TEST_STEP ("adopt.finish.picked");
       if (ch != NULL)
 	{
-	  token_body body;
+	  session_end_body body = {};
 	  body.token = token;
+	  body.totals = totals;
 	  (void) send_message (*ch, msg_op::SESSION_END, &body, sizeof (body));
 	}
       m->active_finishers.fetch_sub (1);

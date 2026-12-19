@@ -667,6 +667,18 @@ struct t_shm_appl_server
   INT64 brd_num_accepted;	/* clients taken for the db_info read */
   INT64 brd_num_handoffs;	/* connections a server acknowledged */
   INT64 brd_num_rejected;	/* clients turned away (ACL, job queue, no server, no slot, a server's refusal) */
+  INT64 brd_num_tx;
+  INT64 brd_num_qx;
+  INT64 brd_num_lt;
+  INT64 brd_num_lq;
+  INT64 brd_num_eq;
+  INT64 brd_num_select;
+  INT64 brd_num_insert;
+  INT64 brd_num_update;
+  INT64 brd_num_delete;
+  INT64 brd_num_qr_prepare;
+  INT64 brd_num_qr_execute;
+  INT64 brd_num_qr_fallback;
   int brd_slots_used;		/* sessions that hold a slot */
 };
 

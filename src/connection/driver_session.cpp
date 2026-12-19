@@ -960,7 +960,7 @@ namespace cubconn
       const unsigned char *const client_ip = (const unsigned char *) &params.client_ip;
       char client_ip_str[16];
       struct timeval session_start;
-      session_stat_row stats;
+      session_stat_row stats = {};
 
       UNIT_TEST_STEP ("drv.sess.start");
 
@@ -1524,6 +1524,11 @@ namespace cubconn
       UNIT_TEST_STEP ("drv.sess.loop_done");
 
 retire:
+      /* publish final counters before SESSION_END carries them to the broker's cumulative totals */
+      if (as_info != NULL && stats.token != 0)
+	{
+	  publish_stats (stats);
+	}
       /* cas.c's end of a connection: a yield (CHANGE CLIENT, a broker reset) keeps the session for the client's
        * next connection and session_state_timeout runs from here; any other end rolls back and ends it */
       yielded = registry_auto_finish ();

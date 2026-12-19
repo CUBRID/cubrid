@@ -921,7 +921,31 @@ namespace brd
 	  }
 	if ((adopt::msg_op) header.op == adopt::msg_op::SESSION_END)
 	  {
-	    if (header.length == sizeof (adopt::token_body))
+	    if (header.length == sizeof (adopt::session_end_body))
+	      {
+		adopt::session_end_body eb;
+		std::memcpy (&eb, body.data (), sizeof (eb));
+		if (m->shm != NULL)
+		  {
+		    __atomic_add_fetch (&m->shm->brd_num_tx, eb.totals.num_transactions, __ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_qx, eb.totals.num_queries, __ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_lt, eb.totals.num_long_transactions, __ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_lq, eb.totals.num_long_queries, __ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_eq, eb.totals.num_errors, __ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_select, eb.totals.num_selects, __ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_insert, eb.totals.num_inserts, __ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_update, eb.totals.num_updates, __ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_delete, eb.totals.num_deletes, __ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_qr_prepare, eb.totals.num_query_replace_prepare,
+					__ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_qr_execute, eb.totals.num_query_replace_execute,
+					__ATOMIC_RELAXED);
+		    __atomic_add_fetch (&m->shm->brd_num_qr_fallback, eb.totals.num_query_replace_fallback,
+					__ATOMIC_RELAXED);
+		  }
+		tokens_end (*m, *ch, eb.token);
+	      }
+	    else if (header.length == sizeof (adopt::token_body))
 	      {
 		adopt::token_body tb;
 		std::memcpy (&tb, body.data (), sizeof (tb));
@@ -1936,6 +1960,10 @@ brd_init (const char *broker_name, T_SHM_APPL_SERVER *shm_appl, int shm_key, con
   m->broker_name = broker_name;
   m->shm = shm_appl;
   shm_appl->brd_num_accepted = shm_appl->brd_num_handoffs = shm_appl->brd_num_rejected = 0;
+  shm_appl->brd_num_tx = shm_appl->brd_num_qx = shm_appl->brd_num_lt = shm_appl->brd_num_lq = 0;
+  shm_appl->brd_num_eq = shm_appl->brd_num_select = shm_appl->brd_num_insert = 0;
+  shm_appl->brd_num_update = shm_appl->brd_num_delete = 0;
+  shm_appl->brd_num_qr_prepare = shm_appl->brd_num_qr_execute = shm_appl->brd_num_qr_fallback = 0;
   shm_appl->brd_slots_used = 0;
   m->shm_key = shm_key;
   m->ssl_db = ssl_db;

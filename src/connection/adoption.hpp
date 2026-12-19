@@ -215,6 +215,30 @@ namespace cubconn
       std::uint32_t token;
     };
 
+    struct session_end_totals
+    {
+      std::int64_t num_transactions;
+      std::int64_t num_queries;
+      std::int64_t num_long_transactions;
+      std::int64_t num_long_queries;
+      std::int64_t num_errors;
+      std::int64_t num_selects;
+      std::int64_t num_inserts;
+      std::int64_t num_updates;
+      std::int64_t num_deletes;
+      std::int64_t num_query_replace_prepare;
+      std::int64_t num_query_replace_execute;
+      std::int64_t num_query_replace_fallback;
+    };
+
+    /* extended SESSION_END payload carrying a retiring session's final cumulative totals */
+    struct session_end_body
+    {
+      std::uint32_t token;
+      std::uint32_t reserved;
+      session_end_totals totals;
+    };
+
     /* a CANCEL or STATUS names its session by the token and, when the client sent them, by its own port and
      * by the session id the session's connect reply gave it.  The server checks both again: the session may have
      * ended and another one have its token by the time the message arrives. */
