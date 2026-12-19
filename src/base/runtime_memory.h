@@ -56,6 +56,10 @@ typedef struct rtmem_qctx_shard rtmem_qctx_shard_t;
 #define RTMEM_ACC_ABORT_KIB_SHIFT    4U
 #define RTMEM_ACC_ABORT_KIB_MAX      0x0FFFFFFFU
 
+#define RTMEM_ABORT_NONE             0U
+#define RTMEM_ABORT_MARKED           1U
+#define RTMEM_ABORT_INTERRUPT        2U
+
 /* Combined per-query memory account (coordinator + parallel workers + query_ctx),
  * or persistent per-session account (RTMEM_ACC_FLAG_SESSION) for session variables
  * and holdable temp files. Fits within a single 64B cache line. */
@@ -110,6 +114,7 @@ extern void rtmem_set_session_callbacks (rtmem_tran_eligible_cb_t eligible_cb, r
 extern void rtmem_set_pressure_mode (bool under_pressure);
 extern bool rtmem_is_under_pressure (void);
 extern void rtmem_check_pressure_hook (void);
+extern void rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc);
 extern void rtmem_periodic_check (void);
 
 /* Global accounting queries and updates (used by work_memory and session states) */

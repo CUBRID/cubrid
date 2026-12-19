@@ -356,6 +356,7 @@ static rtmem_stat_stripe_t g_rtmem_stats[RTMEM_STAT_STRIPES] = { {0, 0} };
 static rtmem_padded_i64_t g_rtmem_tunable = { 0 };
 static rtmem_padded_u64_t g_rtmem_reclaim_epoch = { 0 };
 static rtmem_padded_u64_t g_rtmem_pressure = { 0 };
+static rtmem_padded_u64_t g_rtmem_marked_accounts = { 0 };
 static rtmem_padded_u64_t g_rtmem_retain_cap = { RTMEM_DEFAULT_RETAIN_CAP };
 static rtmem_padded_u64_t g_rtmem_limit_bytes = { 0 };
 
@@ -420,14 +421,20 @@ rtmem_under_pressure_fast (void)
 }
 
 static inline void
-rtmem_check_pressure_fast (void)
+rtmem_check_pressure_fast_account (rtmem_query_account_t * caller_acc)
 {
   size_t limit = (size_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_RELAXED);
   if (__builtin_expect (limit == 0, 1))
     {
       return;
     }
-  rtmem_check_pressure_hook ();
+  rtmem_check_pressure_hook_account (caller_acc);
+}
+
+static inline void
+rtmem_check_pressure_fast (void)
+{
+  rtmem_check_pressure_fast_account (NULL);
 }
 
 static inline rtmem_heap_t *
@@ -738,13 +745,20 @@ rtmem_account_unref (rtmem_query_account_t * acc)
     }
 }
 
-static void
-rtmem_account_unlink_locked (rtmem_query_account_t * acc, rtmem_accounts_line * bucket)
+static inline void
+rtmem_account_clear_abort_req (rtmem_query_account_t * acc)
 {
-  if (__atomic_exchange_n (&acc->abort_req, 0U, __ATOMIC_ACQ_REL) != 0U)
+  uint32_t prev = __atomic_exchange_n (&acc->abort_req, RTMEM_ABORT_NONE, __ATOMIC_ACQ_REL);
+  if (prev == RTMEM_ABORT_INTERRUPT)
     {
       __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
     }
+}
+
+static void
+rtmem_account_unlink_locked (rtmem_query_account_t * acc, rtmem_accounts_line * bucket)
+{
+  rtmem_account_clear_abort_req (acc);
   if (acc->prev != NULL)
     {
       acc->prev->next = acc->next;
@@ -805,10 +819,7 @@ rtmem_session_account_destroy (rtmem_query_account_t * acc)
     {
       return;
     }
-  if (__atomic_exchange_n (&acc->abort_req, 0U, __ATOMIC_ACQ_REL) != 0U)
-    {
-      __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
-    }
+  rtmem_account_clear_abort_req (acc);
   rtmem_account_destroy (acc);
 }
 
@@ -844,12 +855,9 @@ rtmem_account_release_or_park (rtmem_query_account_t * acc, rtmem_heap_t * cur_h
 	      rtmem_account_destroy (acc);
 	      return;
 	    }
-	  if (__builtin_expect (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) != 0U, 0))
+	  if (__builtin_expect (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) != RTMEM_ABORT_NONE, 0))
 	    {
-	      if (__atomic_exchange_n (&acc->abort_req, 0U, __ATOMIC_ACQ_REL) != 0U)
-		{
-		  __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
-		}
+	      rtmem_account_clear_abort_req (acc);
 	    }
 	  acc->session_id = 0U;
 	  acc->abort_since_sec = 0U;
@@ -919,7 +927,7 @@ rtmem_account_set_abort_bytes (rtmem_query_account_t * acc, int64_t combined_byt
 bool
 rtmem_account_is_aborted (const rtmem_query_account_t * acc)
 {
-  return (acc != NULL) && (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) != 0);
+  return (acc != NULL) && (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) == RTMEM_ABORT_INTERRUPT);
 }
 
 bool
@@ -929,7 +937,7 @@ rtmem_account_was_aborted (const rtmem_query_account_t * acc)
     {
       return false;
     }
-  return (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) != 0U)
+  return (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) == RTMEM_ABORT_INTERRUPT)
     || ((__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_ABORTED_SEEN) != 0U);
 }
 
@@ -1186,24 +1194,28 @@ rtmem_is_under_pressure (void)
   return rtmem_under_pressure_fast ();
 }
 
-#define RTMEM_KILL_GRACE_SECONDS  30U
-#define RTMEM_MIN_VICTIM_BYTES    ((int64_t) (4U * 1024U * 1024U))
-#define RTMEM_SCAN_MAX_SESSIONS   128U
-#define RTMEM_SCAN_MAX_ACTIONS    16U
+#define RTMEM_INTERRUPT_DELAY_SECONDS  2U
+#define RTMEM_KILL_GRACE_SECONDS       30U
+#define RTMEM_MIN_REQ_BYTES            ((int64_t) (4U * 1024U * 1024U))
+#define RTMEM_SCAN_MAX_SESSIONS        128U
+#define RTMEM_SCAN_MAX_ACTIONS         16U
 
 typedef struct rtmem_scan_session
 {
   uint64_t key;
   int64_t untunable;
   int64_t tunable;
+  int64_t call_bytes;
+  int64_t idle_bytes;
   int tran_index;
   uint32_t session_id;
   uint32_t earliest_abort_since;
   uint8_t key_kind;		/* 0 = session_id, 1 = tran_index, 2 = acc ptr */
-  uint8_t has_bound;
+  uint8_t caller_match;
   uint8_t already_killed;
   uint8_t eligible;
   uint8_t selected;
+  uint8_t ineligible_top;
 } rtmem_scan_session_t;
 
 typedef struct rtmem_scan_action
@@ -1212,6 +1224,7 @@ typedef struct rtmem_scan_action
   uint32_t session_id;
   int64_t untunable;
   int64_t combined;
+  const char *label;
   bool is_kill;
 } rtmem_scan_action_t;
 
@@ -1222,14 +1235,14 @@ rtmem_cancel_all_aborts_locked (void)
     {
       for (rtmem_query_account_t * acc = g_rtmem_accounts[s].head; acc != NULL; acc = acc->next)
 	{
-	  uint32_t expected = 1U;
-	  if (__atomic_compare_exchange_n (&acc->abort_req, &expected, 0U, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+	  if (__atomic_load_n (&acc->abort_req, __ATOMIC_RELAXED) != RTMEM_ABORT_NONE)
 	    {
-	      __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+	      rtmem_account_clear_abort_req (acc);
 	    }
 	  acc->abort_since_sec = 0U;
 	}
     }
+  __atomic_store_n (&g_rtmem_marked_accounts.v, 0ULL, __ATOMIC_RELEASE);
 }
 
 static inline void
@@ -1291,7 +1304,7 @@ rtmem_recheck_cancel_aborts_if_below_limit (void)
 }
 
 static RTMEM_NOINLINE_COLD void
-rtmem_stage2_enforce (void)
+rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
 {
   if (__atomic_exchange_n (&g_rtmem_scan_busy.v, 1ULL, __ATOMIC_ACQ_REL) != 0ULL)
     {
@@ -1402,13 +1415,22 @@ rtmem_stage2_enforce (void)
 	    {
 	      sess[idx].tran_index = ti;
 	    }
+	  uint32_t acc_flags = __atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE);
 	  sess[idx].untunable += au;
 	  sess[idx].tunable += at;
-	  if ((rb >> 32) > 0ULL)
+	  if ((rb >> 32) > 0ULL && (acc_flags & RTMEM_ACC_FLAG_SESSION) == 0U)
 	    {
-	      sess[idx].has_bound = 1U;
+	      sess[idx].call_bytes += au + at;
 	    }
-	  if ((__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_KILLED) != 0U)
+	  else
+	    {
+	      sess[idx].idle_bytes += au + at;
+	    }
+	  if (caller_acc != NULL && acc == caller_acc)
+	    {
+	      sess[idx].caller_match = 1U;
+	    }
+	  if ((acc_flags & RTMEM_ACC_FLAG_KILLED) != 0U)
 	    {
 	      sess[idx].already_killed = 1U;
 	    }
@@ -1422,7 +1444,6 @@ rtmem_stage2_enforce (void)
 
   int64_t excess = active - (int64_t) limit;
   int64_t in_flight_reclaim = 0;
-  int64_t eligible_bound_sum = 0;
   size_t order[RTMEM_SCAN_MAX_SESSIONS];
   size_t num_candidates = 0U;
 
@@ -1436,15 +1457,8 @@ rtmem_stage2_enforce (void)
       bool elig = (eligible_cb != NULL) ? eligible_cb (sess[i].tran_index, sess[i].session_id)
 	: (sess[i].tran_index != 0);
       sess[i].eligible = elig ? 1U : 0U;
-      if (!elig)
-	{
-	  continue;
-	}
-      if (sess[i].has_bound)
-	{
-	  eligible_bound_sum += sess[i].untunable + sess[i].tunable;
-	}
-      if (sess[i].untunable > 0 || (sess[i].has_bound && sess[i].tunable > 0))
+      /* Include ineligible top holders in ranking so they shield smaller normal sessions. */
+      if (sess[i].untunable > 0 && (sess[i].untunable + sess[i].tunable) > RTMEM_MIN_REQ_BYTES)
 	{
 	  size_t pos = num_candidates++;
 	  while (pos > 0U && rtmem_session_beats (&sess[i], &sess[order[pos - 1U]]))
@@ -1457,67 +1471,70 @@ rtmem_stage2_enforce (void)
     }
 
   int64_t remaining_excess = excess - in_flight_reclaim;
-  int64_t min_victim = (int64_t) ((limit / 4U < (size_t) RTMEM_MIN_VICTIM_BYTES)
-				  ? (limit / 4U) : (size_t) RTMEM_MIN_VICTIM_BYTES);
-
   if (remaining_excess > 0)
     {
       int64_t covered = 0;
-      size_t large_picked = 0U;
-      for (size_t c = 0; c < num_candidates && covered < remaining_excess; c++)
+      for (size_t c = 0; c < num_candidates && covered <= remaining_excess; c++)
 	{
 	  rtmem_scan_session_t *sv = &sess[order[c]];
-	  if (sv->untunable >= min_victim)
+	  /* Active query bytes reclaim directly; idle session memory is discounted to 1/8. */
+	  covered += sv->call_bytes + (sv->idle_bytes >> 3);
+	  if (sv->eligible)
 	    {
 	      sv->selected = 1U;
-	      covered += sv->untunable + sv->tunable;
-	      large_picked++;
 	    }
-	}
-      if (large_picked == 0U && eligible_bound_sum >= remaining_excess)
-	{
-	  for (size_t c = 0; c < num_candidates && covered < remaining_excess; c++)
+	  else
 	    {
-	      rtmem_scan_session_t *sv = &sess[order[c]];
-	      if (sv->has_bound && (sv->untunable + sv->tunable) > 0)
-		{
-		  sv->selected = 1U;
-		  covered += sv->untunable + sv->tunable;
-		}
+	      sv->ineligible_top = 1U;
 	    }
 	}
     }
 
   uint32_t now_sec = rtmem_monotonic_sec ();
+  uint32_t session_start[RTMEM_SCAN_MAX_SESSIONS];
   uint8_t kill_now[RTMEM_SCAN_MAX_SESSIONS];
+  uint8_t want_interrupt[RTMEM_SCAN_MAX_SESSIONS];
+  uint8_t want_mark[RTMEM_SCAN_MAX_SESSIONS];
+  uint8_t logged_abort[RTMEM_SCAN_MAX_SESSIONS];
+  memset (session_start, 0, sizeof (session_start));
   memset (kill_now, 0, sizeof (kill_now));
+  memset (want_interrupt, 0, sizeof (want_interrupt));
+  memset (want_mark, 0, sizeof (want_mark));
+  memset (logged_abort, 0, sizeof (logged_abort));
+
   for (size_t i = 0; i < num_sess; i++)
     {
       if (!sess[i].selected)
 	{
 	  continue;
 	}
-      if (sess[i].earliest_abort_since == 0U)
-	{
-	  if (num_actions < RTMEM_SCAN_MAX_ACTIONS)
-	    {
-	      actions[num_actions++] =
-	      {
-	      sess[i].tran_index, sess[i].session_id, sess[i].untunable, sess[i].untunable + sess[i].tunable, false};
-	    }
-	}
-      else if (kill_cb != NULL && (now_sec - sess[i].earliest_abort_since) >= RTMEM_KILL_GRACE_SECONDS)
+      bool newly_marked = (sess[i].earliest_abort_since == 0U);
+      session_start[i] = newly_marked ? now_sec : sess[i].earliest_abort_since;
+      uint32_t elapsed = newly_marked ? 0U : (now_sec - session_start[i]);
+      bool self_over = (sess[i].untunable + sess[i].tunable) > (int64_t) limit;
+      bool alloc_while_marked = (sess[i].caller_match != 0U && !newly_marked);
+      if (!newly_marked && kill_cb != NULL && elapsed >= RTMEM_KILL_GRACE_SECONDS)
 	{
 	  kill_now[i] = 1U;
 	  if (num_actions < RTMEM_SCAN_MAX_ACTIONS)
 	    {
 	      actions[num_actions++] =
 	      {
-	      sess[i].tran_index, sess[i].session_id, sess[i].untunable, sess[i].untunable + sess[i].tunable, true};
+	      sess[i].tran_index, sess[i].session_id, sess[i].untunable, sess[i].untunable + sess[i].tunable,
+		  "killing session", true};
 	    }
+	}
+      else if (self_over || alloc_while_marked || elapsed >= RTMEM_INTERRUPT_DELAY_SECONDS)
+	{
+	  want_interrupt[i] = 1U;
+	}
+      else
+	{
+	  want_mark[i] = 1U;
 	}
     }
 
+  uint64_t marked_cnt = 0ULL;
   for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
     {
       for (rtmem_query_account_t * acc = g_rtmem_accounts[s].head; acc != NULL; acc = acc->next)
@@ -1543,19 +1560,19 @@ rtmem_stage2_enforce (void)
 	    }
 	  if (idx == num_sess || (!sess[idx].selected && !sess[idx].already_killed))
 	    {
-	      uint32_t expected = 1U;
-	      if (__atomic_compare_exchange_n (&acc->abort_req, &expected, 0U, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+	      if (__atomic_load_n (&acc->abort_req, __ATOMIC_RELAXED) != RTMEM_ABORT_NONE)
 		{
-		  __atomic_fetch_sub (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+		  rtmem_account_clear_abort_req (acc);
 		}
 	      acc->abort_since_sec = 0U;
 	      continue;
 	    }
+	  marked_cnt++;
 	  if (sess[idx].selected)
 	    {
-	      if (sess[idx].earliest_abort_since == 0U && acc->abort_since_sec == 0U)
+	      if (acc->abort_since_sec == 0U || acc->abort_since_sec > session_start[idx])
 		{
-		  acc->abort_since_sec = now_sec;
+		  acc->abort_since_sec = session_start[idx];
 		}
 	      if (kill_now[idx])
 		{
@@ -1564,14 +1581,45 @@ rtmem_stage2_enforce (void)
 	      if ((rb >> 32) > 0ULL && (__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_SESSION) == 0U)
 		{
 		  rtmem_account_set_abort_bytes (acc, sess[idx].untunable + sess[idx].tunable);
-		  if (__atomic_exchange_n (&acc->abort_req, 1U, __ATOMIC_ACQ_REL) == 0U)
+		  if (want_interrupt[idx])
 		    {
-		      __atomic_fetch_add (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+		      uint32_t prev = __atomic_exchange_n (&acc->abort_req, RTMEM_ABORT_INTERRUPT, __ATOMIC_ACQ_REL);
+		      if (prev != RTMEM_ABORT_INTERRUPT)
+			{
+			  __atomic_fetch_add (&g_rtmem_pending_aborts, 1ULL, __ATOMIC_RELEASE);
+			  if (!logged_abort[idx] && !kill_now[idx] && num_actions < RTMEM_SCAN_MAX_ACTIONS)
+			    {
+			      actions[num_actions++] =
+			      {
+			      sess[idx].tran_index, sess[idx].session_id, sess[idx].untunable,
+				  sess[idx].untunable + sess[idx].tunable, "aborting query", false};
+			      logged_abort[idx] = 1U;
+			    }
+			}
+		    }
+		  else if (want_mark[idx])
+		    {
+		      uint32_t expected = RTMEM_ABORT_NONE;
+		      (void) __atomic_compare_exchange_n (&acc->abort_req, &expected, RTMEM_ABORT_MARKED, 0,
+							  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 		    }
 		}
 	    }
 	}
     }
+
+  for (size_t i = 0; i < num_sess; i++)
+    {
+      if (sess[i].selected && sess[i].earliest_abort_since == 0U && !logged_abort[i] && !kill_now[i]
+	  && num_actions < RTMEM_SCAN_MAX_ACTIONS)
+	{
+	  actions[num_actions++] =
+	  {
+	  sess[i].tran_index, sess[i].session_id, sess[i].untunable, sess[i].untunable + sess[i].tunable,
+	      "marking session", false};
+	}
+    }
+  __atomic_store_n (&g_rtmem_marked_accounts.v, marked_cnt, __ATOMIC_RELEASE);
 
   for (size_t s = RTMEM_STAT_STRIPES; s > 0; s--)
     {
@@ -1586,8 +1634,7 @@ rtmem_stage2_enforce (void)
 	  _er_log_debug (ARG_FILE_LINE,
 			 "runtime memory hard limit exceeded (total=%lld, limit=%zu): %s "
 			 "(tran_index=%d, session_id=%u, untunable=%lld, combined=%lld)\n",
-			 (long long) total, limit, actions[i].is_kill ? "killing session" : "aborting query",
-			 actions[i].tran_index, actions[i].session_id,
+			 (long long) total, limit, actions[i].label, actions[i].tran_index, actions[i].session_id,
 			 (long long) actions[i].untunable, (long long) actions[i].combined);
 	}
       if (actions[i].is_kill && kill_cb != NULL)
@@ -1598,7 +1645,7 @@ rtmem_stage2_enforce (void)
 }
 
 void
-rtmem_check_pressure_hook (void)
+rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc)
 {
   size_t limit = (size_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
   if (__builtin_expect (limit == 0, 1))
@@ -1617,7 +1664,8 @@ rtmem_check_pressure_hook (void)
   if (__builtin_expect (total <= (int64_t) limit, 1))
     {
       if (__builtin_expect (rtmem_under_pressure_fast ()
-			    || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_ACQUIRE) > 0, 0))
+			    || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_ACQUIRE) > 0
+			    || __atomic_load_n (&g_rtmem_marked_accounts.v, __ATOMIC_ACQUIRE) > 0, 0))
 	{
 	  rtmem_recheck_cancel_aborts_if_below_limit ();
 	}
@@ -1640,14 +1688,21 @@ rtmem_check_pressure_hook (void)
    * whose active consumption (total - freeable) is still at or below the hard limit. */
   if (active <= (int64_t) limit)
     {
-      if (__builtin_expect (__atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_ACQUIRE) > 0, 0))
+      if (__builtin_expect (__atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_ACQUIRE) > 0
+			    || __atomic_load_n (&g_rtmem_marked_accounts.v, __ATOMIC_ACQUIRE) > 0, 0))
 	{
 	  rtmem_recheck_cancel_aborts_if_below_limit ();
 	}
       return;
     }
 
-  rtmem_stage2_enforce ();
+  rtmem_stage2_enforce (caller_acc);
+}
+
+void
+rtmem_check_pressure_hook (void)
+{
+  rtmem_check_pressure_hook_account (NULL);
 }
 
 void
@@ -2305,7 +2360,7 @@ rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next
       /* Reusing already-resident granules leaves total (untunable + tunable + freeable) unchanged. */
       if (reused_resident < need || rtmem_under_pressure_fast ())
 	{
-	  rtmem_check_pressure_fast ();
+	  rtmem_check_pressure_fast_account (account);
 	}
     }
 
@@ -2959,7 +3014,7 @@ rtmem_heap_alloc_slow (rtmem_heap_t * heap, size_t size, size_t req_chunk)
 	}
       heap->live_chunks++;
       heap->live_bytes += meta->size;
-      rtmem_check_pressure_fast ();
+      rtmem_check_pressure_fast_account (heap->account);
       return meta->base;
     }
 
@@ -3801,7 +3856,7 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
 	}
       shard->local_live_chunks++;
       shard->local_live_bytes += meta->size;
-      rtmem_check_pressure_fast ();
+      rtmem_check_pressure_fast_account (qctx->account);
       return meta->base;
     }
 

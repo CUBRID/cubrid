@@ -379,7 +379,7 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
 	      || (delta < 0
 		  && (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)))
 	    {
-	      rtmem_check_pressure_hook ();
+	      rtmem_check_pressure_hook_account ((delta > 0) ? area->account : NULL);
 	    }
 	}
       cur_grant = workmem_area_check_grant (area);
@@ -431,7 +431,7 @@ workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
 	  || (actual_delta < 0
 	      && (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)))
 	{
-	  rtmem_check_pressure_hook ();
+	  rtmem_check_pressure_hook_account ((actual_delta > 0) ? area->account : NULL);
 	}
     }
 }
