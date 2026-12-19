@@ -29,4 +29,16 @@
 #define EMS_SA_CLASS_INFO       1
 #define EMS_SA_DBMT_USER_LOGIN  2
 
+#if defined(WINDOWS)
+#define NULL_DEVICE "NUL:"
+#else
+#define NULL_DEVICE "/dev/null"
+#endif
+
+typedef enum
+{
+  STDERR_REDIRECT_SUCCESS,
+  STDERR_REDIRECT_FAILURE
+} STDERR_REDIRECT_RESULT;
+
 #endif /* _CM_EXECUTE_SA_H_ */

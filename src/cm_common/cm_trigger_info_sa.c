@@ -35,20 +35,9 @@
 #endif
 
 #include "dbi.h"
+#include "cm_execute_sa.h"
 
 #define MSGFMT	"%s:%s\n"
-
-#if defined(WINDOWS)
-#define NULL_DEVICE "NUL:"
-#else
-#define NULL_DEVICE "/dev/null"
-#endif
-
-typedef enum
-{
-  STDERR_REDIRECT_SUCCESS,
-  STDERR_REDIRECT_FAILURE
-} STDERR_REDIRECT_RESULT;
 
 
 static void write_err_msg (char *errfile, char *msg);

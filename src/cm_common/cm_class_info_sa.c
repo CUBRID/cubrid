@@ -42,18 +42,6 @@
 
 #define MSGFMT	"%s %s\n"
 
-#if defined(WINDOWS)
-#define NULL_DEVICE "NUL:"
-#else
-#define NULL_DEVICE "/dev/null"
-#endif
-
-typedef enum
-{
-  STDERR_REDIRECT_SUCCESS,
-  STDERR_REDIRECT_FAILURE
-} STDERR_REDIRECT_RESULT;
-
 static int dbmt_user_login (int argc, char *argv[], int opt_begin);
 static int class_info (int argc, char *argv[], int opt_begin);
 
