@@ -1901,6 +1901,7 @@ typedef struct cursor_id PT_CURSOR_ID;
 typedef struct qfile_list_id PT_LIST_ID;
 typedef struct nested_view_version_info NESTED_VIEW_VERSION_INFO;
 typedef struct view_cache_info VIEW_CACHE_INFO;
+typedef struct view_default_src VIEW_DEFAULT_SRC;
 typedef struct semantic_chk_info SEMANTIC_CHK_INFO;
 typedef struct parser_hint PT_HINT;
 typedef struct pt_set_names_info PT_SET_NAMES_INFO;
@@ -1961,6 +1962,13 @@ struct nested_view_version_info
   NESTED_VIEW_VERSION_INFO *next;
 };
 
+struct view_default_src
+{
+  DB_OBJECT *class_object;	/* NULL if the column selects no attribute as it is */
+  const char *attr_name;
+  int attr_order;		/* the order of the attribute in its class when the cache was made */
+};
+
 struct view_cache_info
 {
   PT_NODE *attrs;
@@ -1971,6 +1979,8 @@ struct view_cache_info
   PT_NODE *vquery_for_partial_update;
   PT_NODE *inverted_vquery_for_update;
   PT_NODE *inverted_vquery_for_update_in_gdb;
+  VIEW_DEFAULT_SRC *default_srcs;	/* per query spec column, the class attribute it selects as it is */
+  int n_default_srcs;
   char **expressions;
   int number_of_attrs;
   DB_AUTH authorization;
@@ -3429,7 +3439,8 @@ struct pt_merge_info
   PT_NODE *remote_stmt_as_written;
 #define PT_MERGE_INFO_HAS_UNIQUE  1	/* has unique constraints */
 #define PT_MERGE_INFO_SERVER_OP	  2	/* server side operation */
-#define PT_MERGE_INFO_INSERT_ONLY 4	/* merge condition always false */
+/* no row is updated: the merge condition, or the SELECT of the update part, is false at compile time */
+#define PT_MERGE_INFO_INSERT_ONLY 4
 /* name resolution filled in the INSERT column list the statement omits */
 #define PT_MERGE_INFO_INSERT_COLUMNS_FILLED 8
   short flags;			/* statement specific flags */
@@ -3556,6 +3567,7 @@ struct pt_value_info
   PT_NODE *false_query;		/* the query a false where value was folded from (pt_to_false_subquery ()), printed in
 				 * place of the value where a query is expected: a derived table or a CTE definition */
   bool is_reserved_hash_key;	/* the hash key placeholder at the front of a hash join input list */
+  bool is_folded_default;	/* folded from DEFAULT (): the text does not show the value, which the schema decides */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int host_var_index;		/* save the host_var index which it comes from. -1 means it is a normal value. it does
 				 * not come from any host_var. */
