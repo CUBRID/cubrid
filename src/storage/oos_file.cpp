@@ -2686,18 +2686,19 @@ oos_chain_max_chunk_payload (void)
  * oos_chain_insert_begin () - start an incremental chain write.
  *
  * total_data_length (in) : payload byte count of the whole value, stamped into every chunk header.
- * total_chunks (in)      : number of chunks the value is split into; chunk_index is stamped from
- *                          total_chunks - 1 down to 0 as chunks arrive tail-first.
+ * index_count (in)       : the chunk indexes of the chain are below it; chunk_index is stamped from
+ *                          index_count - 1 down to 0 as chunks arrive tail-first, skipping the indexes
+ *                          oos_chain_insert_skip_to () leaves unused.
  */
 void
-oos_chain_insert_begin (const VFID &oos_vfid, INT64 total_data_length, int total_chunks,
+oos_chain_insert_begin (const VFID &oos_vfid, INT64 total_data_length, int index_count,
 			OOS_CHAIN_WRITER &writer)
 {
-  assert (total_chunks >= 1);
+  assert (index_count >= 1);
 
   writer.oos_vfid = oos_vfid;
   writer.total_data_length = total_data_length;
-  writer.next_index = total_chunks - 1;
+  writer.next_index = index_count - 1;
   OID_SET_NULL (&writer.next_chunk_oid);
   LSA_SET_NULL (&writer.next_chunk_stamp);
 }
@@ -2844,6 +2845,20 @@ oos_chain_read_chunk (THREAD_ENTRY *thread_p, const OID &oid, oos_buffer dest, i
     {
       std::memcpy (dest.data (), oos_recdes.data + OOS_RECORD_HEADER_SIZE, (std::size_t) payload_len);
     }
+  return NO_ERROR;
+}
+
+int
+oos_chain_insert_skip_to (OOS_CHAIN_WRITER &writer, int chunk_index)
+{
+  if (chunk_index < 0 || chunk_index > writer.next_index)
+    {
+      oos_error ("oos_chain_insert_skip_to: index %d is not at or below the next index %d", chunk_index,
+		 writer.next_index);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_INVALID_ARGUMENT, 0);
+      return ER_HEAP_OOS_INVALID_ARGUMENT;
+    }
+  writer.next_index = chunk_index;
   return NO_ERROR;
 }
 
@@ -3528,7 +3543,7 @@ oos_read_open (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, OOS_READER &rea
   OID_SET_NULL (&reader.prev);
   LSA_SET_NULL (&reader.prev_identity_stamp);
   reader.chunk_consumed = 0;
-  reader.next_index = 0;
+  reader.prev_index = -1;
   return NO_ERROR;
 }
 
@@ -3619,7 +3634,7 @@ oos_read_pull (THREAD_ENTRY *thread_p, OOS_READER &reader, oos_buffer dest, int 
 
 	std::memcpy (&header, oos_recdes.data, OOS_RECORD_HEADER_SIZE);
 
-	if (reader.next_index == 0)
+	if (reader.prev_index < 0)
 	  {
 	    /* Head identity first, as oos_read does: the reader has no expected length, so only the stamp and
 	     * the head position are checked. */
@@ -3631,12 +3646,13 @@ oos_read_pull (THREAD_ENTRY *thread_p, OOS_READER &reader, oos_buffer dest, int 
 	      }
 	  }
 
-	/* chunk_index must match the walk order; a mismatch, or a stamp other than the previous chunk's link (or the
-	 * one read before) carries, is a slot that now holds another chain's chunk (CBRD-27981) */
-	if (header.chunk_index != reader.next_index || !LSA_EQ (&header.identity_stamp, &reader.current_identity_stamp))
+	/* chunk_index must grow along the chain; an index that does not, or a stamp other than the previous chunk's
+	 * link (or the one read before) carries, is a slot that now holds another chain's chunk (CBRD-27981) */
+	if (header.chunk_index <= reader.prev_index
+	    || !LSA_EQ (&header.identity_stamp, &reader.current_identity_stamp))
 	  {
-	    oos_error ("oos_read_pull: chunk at oid={vol=%d,page=%d,slot=%d} is no longer chunk %d of the chain",
-		       OID_AS_ARGS (&reader.current), reader.next_index);
+	    oos_error ("oos_read_pull: chunk at oid={vol=%d,page=%d,slot=%d} is no longer the chunk after index %d of"
+		       " the chain", OID_AS_ARGS (&reader.current), reader.prev_index);
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
 	    return ER_HEAP_OOS_CORRUPTED_RECORD;
 	  }
@@ -3671,7 +3687,7 @@ oos_read_pull (THREAD_ENTRY *thread_p, OOS_READER &reader, oos_buffer dest, int 
 	reader.chunk_consumed += static_cast<int> (to_copy);
       }
 
-      if (first_visit && reader.next_index > 0)
+      if (first_visit && reader.prev_index >= 0)
 	{
 	  /* after the page is released, so no two chunk pages are latched at once */
 	  int err = oos_chain_check_link (thread_p, reader.prev, reader.prev_identity_stamp, reader.current);
@@ -3686,10 +3702,10 @@ oos_read_pull (THREAD_ENTRY *thread_p, OOS_READER &reader, oos_buffer dest, int 
 	{
 	  reader.prev = reader.current;
 	  reader.prev_identity_stamp = header.identity_stamp;
+	  reader.prev_index = header.chunk_index;
 	  reader.current = header.next_chunk_oid;
 	  reader.current_identity_stamp = header.next_chunk_stamp;
 	  reader.chunk_consumed = 0;
-	  reader.next_index++;
 	}
     }
 
@@ -4250,7 +4266,7 @@ oos_collect_chain_prefix (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, std:
   /* A chain holds at most one chunk per DB_PAGESIZE of payload. The bound keeps a corrupted link cycle
    * from looping forever. */
   std::size_t max_chunks = 1;
-  int expected_index = 0;
+  int prev_index = -1;
 
   while (true)
     {
@@ -4273,16 +4289,17 @@ oos_collect_chain_prefix (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, std:
 	}
       pgbuf_unfix_and_init (thread_p, page_ptr);
 
-      if (header.chunk_index != expected_index)
+      if (prev_index < 0 ? header.chunk_index != 0 : header.chunk_index <= prev_index)
 	{
-	  /* The stamp matched, so the slot holds the chunk this link was written for; another index means
-	   * the reference or the chain is malformed. Reject before anything is modified. */
-	  oos_error ("OOS reclaim rejected: chunk at oid={vol=%d,page=%d,slot=%d} has chunk_index=%d, expected %d",
-		     OID_AS_ARGS (&expected.head_oid), header.chunk_index, expected_index);
+	  /* The stamp matched, so the slot holds the chunk this link was written for; a head whose index is
+	   * not 0, or an index that does not grow along the chain (an internal LOB chain skips indexes, so not
+	   * always by one), means the reference or the chain is malformed. Reject before anything is modified. */
+	  oos_error ("OOS reclaim rejected: chunk at oid={vol=%d,page=%d,slot=%d} has chunk_index=%d after %d"
+		     " (-1 for the head)", OID_AS_ARGS (&expected.head_oid), header.chunk_index, prev_index);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
 	  return ER_HEAP_OOS_CORRUPTED_RECORD;
 	}
-      if (expected_index == 0)
+      if (prev_index < 0)
 	{
 	  max_chunks = (std::size_t) MAX (header.total_data_length, 0) / (std::size_t) (DB_PAGESIZE / 2) + 2;
 	}
@@ -4310,7 +4327,7 @@ oos_collect_chain_prefix (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, std:
 	}
       expected.head_oid = header.next_chunk_oid;
       expected.identity_stamp = header.next_chunk_stamp;
-      expected_index++;
+      prev_index = header.chunk_index;
     }
 }
 
@@ -5816,11 +5833,12 @@ oos_check_peek_chunk (THREAD_ENTRY *thread_p, const OID &oid, OOS_RECORD_HEADER 
  *   length(in): value length the stub stores
  *   report_out(out): the verdict, and the chunk it is about
  *
- * NOTE: The rules are those of oos_read and of the reclaimer, which follows a link only into a slot that carries the
- *       stamp the link stores. Identity is checked first at every chunk, because a chunk that carries another stamp
- *       belongs to another chain and its other properties say nothing about this one. Only one OOS page is fixed at a
- *       time. The caller keeps the owning heap record from changing (the heap page latch): the chains a record names
- *       are reclaimed only after the record no longer names them.
+ * NOTE: The rules are those of oos_read, chunk indexes growing by one (checkdb sees no internal LOB chain), and a
+ *       link is followed, as the reclaimer does, only into a slot that carries the stamp the link stores. Identity is
+ *       checked first at every chunk, because a chunk that carries another stamp belongs to another chain and its
+ *       other properties say nothing about this one. Only one OOS page is fixed at a time. The caller keeps the
+ *       owning heap record from changing (the heap page latch): the chains a record names are reclaimed only after
+ *       the record no longer names them.
  */
 int
 oos_check_chain (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, DB_BIGINT length, oos_check_report &report_out)

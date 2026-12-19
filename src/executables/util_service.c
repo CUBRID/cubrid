@@ -316,6 +316,7 @@ static void print_result (const char *util_name, int status, int command_type);
 static char *make_exec_abspath (char *buf, int buf_len, char *cmd);
 static const char *command_string (int command_type);
 static bool is_server_running (const char *type, const char *server_name, int pid);
+static void wait_server_unlisted (const char *server_name);
 static int shutdown_reviving_server (const char *server_name);
 static int is_broker_running (void);
 static int is_gateway_running (void);
@@ -374,6 +375,13 @@ static int us_hb_util_get_options (char *db_name, int db_name_size, char *node_n
 
 #define US_HB_DEREG_WAIT_TIME_IN_SEC	100
 #endif /* !WINDOWS */
+
+/* how often to check whether a master or server being waited for is ready */
+#define UTIL_POLL_INTERVAL_MSECS	100
+#define WAIT_TIMEOUT_MASTER_MSECS	(180 * 1000)
+#define MASTER_RELAUNCH_INTERVAL_MSECS	1000
+/* how long a stopped server may stay in the master's list after its process ends */
+#define WAIT_TIMEOUT_SERVER_UNLISTED_MSECS	(10 * 1000)
 
 static char *
 make_exec_abspath (char *buf, int buf_len, char *cmd)
@@ -1005,7 +1013,8 @@ process_master (int command_type)
 {
   int status = NO_ERROR;
   int pid = 0;
-  int waited_seconds = 0;
+  int waited_msecs = 0;
+  int launched_msecs = 0;
 
   int master_port = prm_get_master_port_id ();
 
@@ -1025,9 +1034,12 @@ process_master (int command_type)
 #endif
 
 	    status = ER_GENERIC_ERROR;
-	    while (status != NO_ERROR && waited_seconds < 180)
+	    while (status != NO_ERROR && waited_msecs < WAIT_TIMEOUT_MASTER_MSECS)
 	      {
-		if (pid == 0 || (pid != 0 && is_terminated_process (pid)))
+		/* relaunch a dead master at most once a second, so that a master that keeps failing is not
+		 * restarted (and logged) more often than before */
+		if (pid == 0 || (waited_msecs - launched_msecs >= MASTER_RELAUNCH_INTERVAL_MSECS
+				 && is_terminated_process (pid)))
 		  {
 		    if (pid != 0)
 		      {
@@ -1047,11 +1059,12 @@ process_master (int command_type)
 			util_log_write_errstr ("Could not start master process.\n");
 			break;
 		      }
+		    launched_msecs = waited_msecs;
 		  }
 
 		/* The master process needs a few seconds to bind port */
-		sleep (1);
-		waited_seconds++;
+		SLEEP_MILISEC (0, UTIL_POLL_INTERVAL_MSECS);
+		waited_msecs += UTIL_POLL_INTERVAL_MSECS;
 
 		status = __gv_cvar.css_does_master_exist (master_port) ? NO_ERROR : ER_GENERIC_ERROR;
 	      }
@@ -1612,7 +1625,8 @@ is_server_running (const char *type, const char *server_name, int pid)
 	    {
 	      return true;
 	    }
-	  sleep (1);
+	  /* each check runs a cub_commdb process, so do not poll more often than this */
+	  SLEEP_MILISEC (0, UTIL_POLL_INTERVAL_MSECS);
 
 	  /* A child process is defunct because the SIGCHLD signal ignores. */
 	  /*
@@ -1622,6 +1636,29 @@ is_server_running (const char *type, const char *server_name, int pid)
 	{
 	  return false;
 	}
+    }
+}
+
+/*
+ * wait_server_unlisted - wait until the master no longer lists a server whose process has ended
+ *
+ * return:
+ *
+ *      server_name(in):
+ *
+ * note: cub_commdb returns from a server stop when the server process ends, and the master takes the
+ *       server out of its list only when it sees the connection close. A server start right after the
+ *       stop (cubrid server restart) would find the server still listed and skip the start.
+ */
+static void
+wait_server_unlisted (const char *server_name)
+{
+  int waited_msecs = 0;
+
+  while (waited_msecs < WAIT_TIMEOUT_SERVER_UNLISTED_MSECS && is_server_running (CHECK_SERVER, server_name, 0))
+    {
+      SLEEP_MILISEC (0, UTIL_POLL_INTERVAL_MSECS);
+      waited_msecs += UTIL_POLL_INTERVAL_MSECS;
     }
 }
 
@@ -1859,6 +1896,10 @@ process_server (int command_type, int argc, char **argv, bool show_usage, bool c
 		    }
 #endif /* !WINDOWS */
 		  status = proc_execute (UTIL_COMMDB_NAME, args, true, false, false, NULL);
+		  if (status == NO_ERROR)
+		    {
+		      wait_server_unlisted (token);
+		    }
 		}
 	      print_result (PRINT_SERVER_NAME, status, command_type);
 	    }
