@@ -9213,13 +9213,15 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		      cross_codeset = (remote_cs < 0 || outer_cs < 0 || remote_cs != outer_cs);
 		    }
 
-		  if (corr_col != NULL && !cross_codeset)
+		  bool remote_name = (corr_col != NULL && pt_dblink_is_remote_col_name (derived_table, corr_col));
+
+		  if (remote_name && !cross_codeset)
 		    {
 		      dinfo->corr_key_col_names[dinfo->corr_key_count] = corr_col;
 		      dinfo->corr_key_count++;
 		    }
-		  /* else: cross-codeset key, or no column name -> leave keys cleared (already
-		   * done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
+		  /* else: cross-codeset key, renamed column, or no column name -> leave keys cleared
+		   * (already done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
 		}
 	    }
 

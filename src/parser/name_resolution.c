@@ -14770,6 +14770,63 @@ pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name)
   return -1;
 }
 
+/*
+ * pt_dblink_is_remote_col_name () - whether a DBLink column has the same name at the remote
+ *   return: true if col_name names the same column at the remote
+ *   dblink(in): PT_DBLINK_TABLE node
+ *   col_name(in): local column name, as declared in the AS clause
+ *
+ * The AS clause of DBLINK () may rename the remote columns. Its names match the remote
+ * columns by position. A pushed correlated key is sent with the local name, so the remote
+ * must have that name at that position and nowhere else. Otherwise the remote does not
+ * know the name, or filters another column.
+ */
+bool
+pt_dblink_is_remote_col_name (PT_NODE * dblink, const char *col_name)
+{
+  S_REMOTE_TBL_COLS *rmt_tbl_cols;
+  PT_NODE *col;
+  int i, pos = -1;
+
+  rmt_tbl_cols = (S_REMOTE_TBL_COLS *) dblink->info.dblink_table.remote_col_list;
+  if (rmt_tbl_cols == NULL || col_name == NULL)
+    {
+      return false;
+    }
+
+  /* tbl@server takes its column names from the remote. Its cols may hold only the
+   * referenced columns in another order, so they cannot be matched by position. */
+  if (rmt_tbl_cols->is_select_star ())
+    {
+      return true;
+    }
+
+  for (col = dblink->info.dblink_table.cols, i = 0; col != NULL; col = col->next, i++)
+    {
+      if (intl_identifier_casecmp (col->info.attr_def.attr_name->info.name.original, col_name) == 0)
+	{
+	  pos = i;
+	  break;
+	}
+    }
+  if (pos < 0 || pos >= rmt_tbl_cols->get_attr_size ())
+    {
+      return false;
+    }
+
+  for (i = 0; i < rmt_tbl_cols->get_attr_size (); i++)
+    {
+      bool same = (intl_identifier_casecmp_for_dblink (col_name, rmt_tbl_cols->get_name (i)) == 0);
+
+      if (same != (i == pos))
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
 void
 pt_free_dblink_remote_cols (PARSER_CONTEXT * parser)
 {
