@@ -4249,7 +4249,7 @@ hb_return_server_proc (const char *db_name, bool registered)
  * The request and the group's args go in one send, under hb_Resource->lock.
  */
 static bool
-hb_group_send (HB_PROC_ENTRY * server, int request, const char *args)
+hb_group_send_conn (CSS_CONN_ENTRY * conn, int request, const char *args)
 {
   struct
   {
@@ -4261,7 +4261,13 @@ hb_group_send (HB_PROC_ENTRY * server, int request, const char *args)
   msg.request = htonl (request);
   strncpy_bufsize (msg.args, args);
 
-  return css_send_heartbeat_data (server->conn, (const char *) &msg, sizeof (msg)) == NO_ERRORS;
+  return css_send_heartbeat_data (conn, (const char *) &msg, sizeof (msg)) == NO_ERRORS;
+}
+
+static bool
+hb_group_send (HB_PROC_ENTRY * server, int request, const char *args)
+{
+  return hb_group_send_conn (server->conn, request, args);
 }
 
 /*
@@ -7303,6 +7309,208 @@ hb_start_util_process (char *args)
 
   return NO_ERROR;
 }
+
+/*
+ * Non-HA local thread groups (ha_mode=off): copylogdb / applylogdb run by hand
+ * live as thread groups inside the local cub_server. cub_master is single-threaded
+ * while HA is disabled, so no heartbeat worker or hb_Resource lock is used.
+ */
+typedef struct hb_local_group HB_LOCAL_GROUP;
+struct hb_local_group
+{
+  char args[HB_MAX_SZ_PROC_ARGS];
+  CSS_CONN_ENTRY *conn;
+  int state;
+  HB_LOCAL_GROUP *next;
+};
+
+static HB_LOCAL_GROUP *hb_Local_groups = NULL;
+
+static HB_LOCAL_GROUP **
+hb_local_group_find_slot (const char *args)
+{
+  HB_LOCAL_GROUP **pp;
+
+  for (pp = &hb_Local_groups; *pp != NULL; pp = &(*pp)->next)
+    {
+      if (strcmp ((*pp)->args, args) == 0)
+	{
+	  return pp;
+	}
+    }
+  return NULL;
+}
+
+/* caller holds css_Master_socket_anchor_lock (from css_check_master_socket_input) */
+int
+hb_local_group_start (const char *args)
+{
+  char db_name[HB_MAX_SZ_PROC_ARGS], name[HB_MAX_SZ_PROC_ARGS + PATH_MAX];
+  SOCKET_QUEUE_ENTRY *server;
+  HB_LOCAL_GROUP *group;
+
+  if (hb_local_group_find_slot (args) != NULL)
+    {
+      return NO_ERROR;
+    }
+  if (hb_group_parse (args, db_name, sizeof (db_name), name, sizeof (name)) == HB_PTYPE_MAX)
+    {
+      return ER_FAILED;
+    }
+  server = css_return_entry_of_server (db_name, css_Master_socket_anchor);
+  if (server == NULL || server->info_p || IS_INVALID_SOCKET (server->fd) || server->conn_ptr == NULL)
+    {
+      return ER_FAILED;
+    }
+  group = (HB_LOCAL_GROUP *) malloc (sizeof (HB_LOCAL_GROUP));
+  if (group == NULL)
+    {
+      return ER_FAILED;
+    }
+  if (!hb_group_send_conn (server->conn_ptr, SERVER_START_HA_GROUP, args))
+    {
+      free (group);
+      return ER_FAILED;
+    }
+  strncpy_bufsize (group->args, args);
+  group->conn = server->conn_ptr;
+  group->state = HB_PSTATE_STARTED;
+  group->next = hb_Local_groups;
+  hb_Local_groups = group;
+  return NO_ERROR;
+}
+
+bool
+hb_local_group_is_registered (const char *args)
+{
+  return hb_local_group_find_slot (args) != NULL;
+}
+
+void
+hb_local_group_stop (const char *args)
+{
+  HB_LOCAL_GROUP **slot = hb_local_group_find_slot (args);
+
+  if (slot == NULL || (*slot)->state == HB_PSTATE_DEREGISTERED)
+    {
+      return;
+    }
+  (void) hb_group_send_conn ((*slot)->conn, SERVER_STOP_HA_GROUP, (*slot)->args);
+  (*slot)->state = HB_PSTATE_DEREGISTERED;
+}
+
+void
+hb_local_group_server_gone (CSS_CONN_ENTRY * conn)
+{
+  HB_LOCAL_GROUP **pp = &hb_Local_groups;
+
+  while (*pp != NULL)
+    {
+      if ((*pp)->conn == conn)
+	{
+	  HB_LOCAL_GROUP *dead = *pp;
+	  *pp = dead->next;
+	  free (dead);
+	}
+      else
+	{
+	  pp = &(*pp)->next;
+	}
+    }
+}
+
+bool
+hb_local_group_has_conn (CSS_CONN_ENTRY * conn)
+{
+  HB_LOCAL_GROUP *g;
+
+  for (g = hb_Local_groups; g != NULL; g = g->next)
+    {
+      if (g->conn == conn)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+void
+hb_local_group_notice (CSS_CONN_ENTRY * conn)
+{
+  HBP_GROUP_NOTICE notice;
+  HB_LOCAL_GROUP **slot;
+  int kind;
+
+  if (css_receive_heartbeat_data (conn, (char *) &notice, sizeof (notice)) != NO_ERRORS)
+    {
+      hb_local_group_server_gone (conn);
+      return;
+    }
+  kind = ntohl (notice.started);
+  notice.args[sizeof (notice.args) - 1] = '\0';
+
+  slot = hb_local_group_find_slot (notice.args);
+  if (slot == NULL || (*slot)->conn != conn)
+    {
+      return;
+    }
+  if (kind == HB_GROUP_STARTED)
+    {
+      if ((*slot)->state == HB_PSTATE_STARTED)
+	{
+	  (*slot)->state = HB_PSTATE_REGISTERED;
+	}
+    }
+  else
+    {
+      HB_LOCAL_GROUP *done = *slot;
+      *slot = done->next;
+      free (done);
+    }
+}
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+void
+bridge_hb_local_group_reset (void)
+{
+  while (hb_Local_groups != NULL)
+    {
+      HB_LOCAL_GROUP *g = hb_Local_groups;
+      hb_Local_groups = g->next;
+      free (g);
+    }
+}
+
+int
+bridge_hb_local_group_insert (const char *args, CSS_CONN_ENTRY * conn)
+{
+  HB_LOCAL_GROUP *group;
+
+  if (hb_local_group_find_slot (args) != NULL)
+    {
+      return NO_ERROR;
+    }
+  group = (HB_LOCAL_GROUP *) malloc (sizeof (HB_LOCAL_GROUP));
+  if (group == NULL)
+    {
+      return ER_FAILED;
+    }
+  strncpy_bufsize (group->args, args);
+  group->conn = conn;
+  group->state = HB_PSTATE_STARTED;
+  group->next = hb_Local_groups;
+  hb_Local_groups = group;
+  return NO_ERROR;
+}
+
+int
+bridge_hb_local_group_state (const char *args)
+{
+  HB_LOCAL_GROUP **slot = hb_local_group_find_slot (args);
+
+  return slot != NULL ? (*slot)->state : -1;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 
 /*

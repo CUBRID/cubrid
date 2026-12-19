@@ -210,6 +210,13 @@ target_include_directories(test_ha_master_paths PRIVATE ${TEST_INCLUDES} ${EP_IN
 
 # the server's mutants are test_ha_group_paths' items: cub_master's side follows their paths
 tla_path_items(test_ha_master_paths CBRD-27430-U3 HaGroupImpl tla_master_ "[.]mutant-(no-busy|notice-while-stopping)$")
+# CBRD-27430-U3, HaLocalGroup (cbrd_27749-1): non-HA local thread groups in cub_master (ha_mode=off).
+add_executable(test_ha_local_group_paths test_ha_local_group_paths.cpp ${TLA_PATHS_MASTER_SOURCES})
+target_link_libraries(test_ha_local_group_paths PRIVATE ${EP_LIBS} cubridcommon GTest::gtest)
+target_compile_definitions(test_ha_local_group_paths PRIVATE ${COMMON_DEFS})
+target_include_directories(test_ha_local_group_paths PRIVATE ${TEST_INCLUDES} ${EP_INCLUDES})
+
+tla_path_items(test_ha_local_group_paths CBRD-27430-U3 HaLocalGroup tla_master_)
 get_property(master_tests DIRECTORY PROPERTY TESTS)
 foreach(master_test IN LISTS master_tests)
   if(master_test MATCHES "^tla_master_")

@@ -1,0 +1,12 @@
+--- a/src/executables/master_heartbeat.c
++++ b/src/executables/master_heartbeat.c
+@@ -7450,8 +7450,5 @@
+   if (kind == HB_GROUP_STARTED)
+     {
+-      if ((*slot)->state == HB_PSTATE_STARTED)
+-	{
+-	  (*slot)->state = HB_PSTATE_REGISTERED;
+-	}
++      (*slot)->state = HB_PSTATE_REGISTERED;
+     }
+   else

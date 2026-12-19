@@ -425,6 +425,13 @@ extern void hb_finish_deactivate_server_info (void);
 
 extern int hb_start_util_process (char *args);
 
+extern int hb_local_group_start (const char *args);
+extern bool hb_local_group_is_registered (const char *args);
+extern void hb_local_group_stop (const char *args);
+extern void hb_local_group_notice (CSS_CONN_ENTRY * conn);
+extern void hb_local_group_server_gone (CSS_CONN_ENTRY * conn);
+extern bool hb_local_group_has_conn (CSS_CONN_ENTRY * conn);
+
 extern void hb_enable_er_log (void);
 extern void hb_disable_er_log (int reason, const char *msg_fmt, ...) __attribute__ ((format (printf, 2, 3)));
 
