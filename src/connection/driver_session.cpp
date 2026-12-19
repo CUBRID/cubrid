@@ -1517,6 +1517,9 @@ retire:
       /* cas.c's end of a connection: a yield (CHANGE CLIENT, a broker reset) keeps the session for the client's
        * next connection and session_state_timeout runs from here; any other end rolls back and ends it */
       yielded = registry_auto_finish ();
+      /* xa_end_tran ended a branch it attached to, and the connection's index went with it: the server refuses every
+       * request of such a connection with ER_LOG_UNKNOWN_TRANINDEX (net_server_request), so its end sends none */
+      tran_lost = conn != NULL && conn->get_lost_tran_index () != NULL_TRAN_INDEX;
       if (registered)
 	{
 	  if (!yielded && !is_xa_prepared ())
@@ -1533,7 +1536,10 @@ retire:
 	      UNIT_TEST_STEP ("drv.sess.drop_begin");
 	    }
 	  db_set_keep_session (yielded || login_refused);
-	  (void) ux_end_session ();
+	  if (!tran_lost)
+	    {
+	      (void) ux_end_session ();
+	    }
 	  UNIT_TEST_STEP (yielded || login_refused ? "drv.sess.kept" : "drv.sess.ended");
 	  if (!yielded && !login_refused)
 	    {
@@ -1584,7 +1590,10 @@ retire:
 	}
       if (registered)
 	{
-	  (void) boot_unregister_client (tm_Tran_index);
+	  if (!tran_lost)
+	    {
+	      (void) boot_unregister_client (tm_Tran_index);
+	    }
 	  tm_Tran_index = NULL_TRAN_INDEX;
 	}
       if (conn != NULL)
