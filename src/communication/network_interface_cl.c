@@ -502,6 +502,27 @@ exit_server (const THREAD_ENTRY & thread_ref, bool aborted)
 #endif
 }
 
+/*
+ * failed_state_error () - the error a CS client has after a reply whose transaction state says the request failed
+ *
+ * Note: the server sends its error along with such a state (return_error_to_client) even when it set none, and the
+ *       client's er_set_area_error () makes that one ER_FAILED. The callers (tran_commit, tm_2pc_prepare) take the
+ *       error from er_errid ().
+ */
+static void
+failed_state_error (void)
+{
+#if defined (SERVER_MODE)
+  if (er_errid () == NO_ERROR)
+    {
+      OR_ALIGNED_BUF (1024) a_buffer;
+      int length = 1024;
+
+      (void) er_set_area_error (er_get_area_error (OR_ALIGNED_BUF_START (a_buffer), &length));
+    }
+#endif
+}
+
 #if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
 /* a unit test's thread enters and leaves the server half as a session thread's request does */
 THREAD_ENTRY *
@@ -2044,6 +2065,10 @@ tran_server_commit (bool retain_lock)
 
   exit_server (*thread_p, tran_state == TRAN_UNACTIVE_ABORTED
 	       || tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS);
+  if (tran_state != TRAN_UNACTIVE_COMMITTED && tran_state != TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS)
+    {
+      failed_state_error ();
+    }
 
   return tran_state;
 }
@@ -2312,6 +2337,10 @@ tran_server_2pc_prepare (void)
   state = xtran_server_2pc_prepare (thread_p);
 
   exit_server (*thread_p, state == TRAN_UNACTIVE_ABORTED || state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS);
+  if (state != TRAN_UNACTIVE_2PC_PREPARE && state != TRAN_UNACTIVE_COMMITTED)
+    {
+      failed_state_error ();
+    }
 
   return (state);
 }
@@ -2386,6 +2415,10 @@ tran_server_2pc_prepare_global_tran (int gtrid)
 
   exit_server (*thread_p, tran_state == TRAN_UNACTIVE_ABORTED
 	       || tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS);
+  if (tran_state != TRAN_UNACTIVE_2PC_PREPARE && tran_state != TRAN_UNACTIVE_COMMITTED)
+    {
+      failed_state_error ();
+    }
 
   return tran_state;
 }
