@@ -2209,7 +2209,7 @@ css_set_thread_info (THREAD_ENTRY * thread_p, int client_id, int rid, int tran_i
   lock_reset_request_state (thread_p);
   thread_p->query_entry = NULL;
   thread_p->tran_next_wait = NULL;
-  thread_p->oos_oids.clear ();
+  thread_p->clear_oos_tracking ();
 
   thread_p->end_resource_tracks ();
   thread_clear_recursion_depth (thread_p);
@@ -2263,6 +2263,13 @@ css_get_current_conn_entry (void)
 void
 css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_options options)
 {
+  int tran_index = conn_ref.get_tran_index ();
+  if (options.admission == cubthread::task_admission::regular && tran_index != NULL_TRAN_INDEX
+      && lock_is_tran_waited_for (tran_index))
+    {
+      options.admission = cubthread::task_admission::lock_owner;
+    }
+
   // push the task
   //
   // note: cores are partitioned by connection index. this is particularly important in order to avoid having tasks
@@ -2795,19 +2802,27 @@ css_get_request_core (const THREAD_ENTRY &thread_ref)
 //                                              transaction waits to start, or -1
 //
 int
-css_get_queued_transaction_request_core (void)
+css_get_queued_transaction_request_core (int (*get_holder_waits) (int tran_index))
 {
   CSS_CONN_ENTRY *conn;
   int core = -1;
+  int most_waits = 0;
+  int waits;
   int r;
 
   START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
   for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
     {
-      if (conn->in_transaction && conn->has_pending_request ())
+      if (!conn->in_transaction || !conn->has_pending_request ())
+	{
+	  continue;
+	}
+      waits = get_holder_waits (conn->get_tran_index ());
+      /* prefer the transaction the most lock waits are behind, the first on a tie: its request may end them */
+      if (core < 0 || waits > most_waits)
 	{
 	  core = conn->idx % (int) css_Server_request_worker_pool->get_core_count ();
-	  break;
+	  most_waits = waits;
 	}
     }
   END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
@@ -2952,6 +2967,6 @@ css_start_all_threads (void)
                 "\tstarting transaction workers: %s\n"
                 "\telapsed time: %lld microseconds",
                 start_workers ? "true" : "false",
-                std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
+                (long long) std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
 }
 // *INDENT-ON*

@@ -1,5 +1,4 @@
 #
-#  Copyright 2008 Search Solution Corporation
 #  Copyright 2016 CUBRID Corporation
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,6 +20,7 @@ project (test_system_parameter)
 set (TEST_SYSTEM_PARAMETER_SRC
   test_main.cpp
   test_system_parameter.cpp
+  test_size_time_string.cpp
   )
 SET_SOURCE_FILES_PROPERTIES(
   ${TEST_SYSTEM_PARAMETER_SRC}

@@ -34,12 +34,14 @@
 #include "xa.h"
 
 #define CAS_SUPPORT_XA
-#define MAX_GTRIDS	100
+#define MAX_GTRIDS	100	/* first guess of the number of prepared transactions */
 
 #ifdef CAS_SUPPORT_XA
 static int net_arg_get_xid (XID * xid, char *buf);
 static void net_buf_cp_xid (T_NET_BUF * net_buf, XID * xid);
 static int compare_xid (XID * xid1, XID * xid2);
+static int get_prepared_gtrids (int **gtrids);
+static bool is_not_xa_branch (int err_code);
 #endif /* CAS_SUPPORT_XA */
 
 static bool xa_prepare_flag = false;
@@ -98,12 +100,12 @@ FN_RETURN
 fn_xa_recover (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
 #ifdef CAS_SUPPORT_XA
-  int count;
-  int gtrids[MAX_GTRIDS];
+  int count, num_xids;
+  int *gtrids = NULL;
   int i, err_code;
-  XID xid;
+  XID *xids;
 
-  count = db_2pc_prepared_transactions (gtrids, MAX_GTRIDS);
+  count = get_prepared_gtrids (&gtrids);
   if (count < 0)
     {
       ERROR_INFO_SET (count, DBMS_ERROR_INDICATOR);
@@ -111,19 +113,42 @@ fn_xa_recover (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ
       return FN_KEEP_CONN;
     }
 
-  net_buf_cp_int (net_buf, count, NULL);
-
-  for (i = 0; i < count; i++)
+  /* the reply starts with the number of XIDs, so look them all up first: a branch that is not an XA branch is left
+   * out of the count */
+  xids = (XID *) malloc (sizeof (XID) * (count > 0 ? count : 1));
+  if (xids == NULL)
     {
-      err_code = db_get_global_transaction_info (gtrids[i], (void *) &xid, sizeof (XID));
+      free (gtrids);
+      ERROR_INFO_SET (ER_OUT_OF_VIRTUAL_MEMORY, DBMS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
+
+  for (i = 0, num_xids = 0; i < count; i++)
+    {
+      err_code = db_get_global_transaction_info (gtrids[i], (void *) &xids[num_xids], sizeof (XID));
+      if (is_not_xa_branch (err_code))
+	{
+	  continue;
+	}
       if (err_code < 0)
 	{
 	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	  NET_BUF_ERR_SET (net_buf);
+	  free (xids);
+	  free (gtrids);
 	  return FN_KEEP_CONN;
 	}
-      net_buf_cp_xid (net_buf, &xid);
+      num_xids++;
     }
+  free (gtrids);
+
+  net_buf_cp_int (net_buf, num_xids, NULL);
+  for (i = 0; i < num_xids; i++)
+    {
+      net_buf_cp_xid (net_buf, &xids[i]);
+    }
+  free (xids);
 
   cas_log_write (0, true, "xa_recover");
 #else /* CAS_SUPPORT_XA */
@@ -139,7 +164,7 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
 #ifdef CAS_SUPPORT_XA
   int tran_type;
   XID xid, tmp_xid;
-  int gtrids[MAX_GTRIDS];
+  int *gtrids = NULL;
   int i, err_code, gtrid, count;
 
   if ((argc < 2) || (net_arg_get_xid (&xid, (char *) argv[0]) < 0))
@@ -156,7 +181,9 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
       return FN_KEEP_CONN;
     }
 
-  count = db_2pc_prepared_transactions (gtrids, MAX_GTRIDS);
+  /* look among all the prepared transactions: a decision for one left out would be lost silently, and the DBLink
+   * coordinator would drop it as delivered */
+  count = get_prepared_gtrids (&gtrids);
   if (count < 0)
     {
       ERROR_INFO_SET (count, DBMS_ERROR_INDICATOR);
@@ -167,10 +194,17 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
   for (gtrid = -1, i = 0; i < count; i++)
     {
       err_code = db_get_global_transaction_info (gtrids[i], (void *) &tmp_xid, sizeof (XID));
+      if (is_not_xa_branch (err_code))
+	{
+	  /* not an XA branch, or ended after the list was taken: the others are still looked at, and if it had the
+	   * XID, it is checked below as a branch past its decision */
+	  continue;
+	}
       if (err_code < 0)
 	{
 	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	  NET_BUF_ERR_SET (net_buf);
+	  free (gtrids);
 	  return FN_KEEP_CONN;
 	}
       if (compare_xid (&xid, &tmp_xid) == 0)
@@ -179,6 +213,7 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
 	  break;
 	}
     }
+  free (gtrids);
 
   if (gtrid >= 0)
     {
@@ -187,15 +222,47 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
 #endif
 
       err_code = db_2pc_attach_transaction (gtrid);
+      if (err_code == ER_LOG_2PC_UNKNOWN_GTID)
+	{
+	  /* ended after the list was taken, by cubrid killtran for one: it is checked below as a branch past its
+	   * decision, or the coordinator would take the error as delivered and skip the check */
+	  gtrid = -1;
+	}
+      else if (err_code < 0)
+	{
+	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  NET_BUF_ERR_SET (net_buf);
+	  return FN_KEEP_CONN;
+	}
+      else
+	{
+	  err_code = ux_end_tran (tran_type, true, true);
+	  /* the connection is closed below either way; do not let its cleanup roll back a branch the failed request
+	   * may have left prepared */
+	  set_xa_prepare_flag ();
+	  if (err_code < 0)
+	    {
+	      /* e.g. the server refused the commit and rolled the branch back: the coordinator must hear it, not
+	       * believe the branch committed (ux_end_tran () has set the error info) */
+	      NET_BUF_ERR_SET (net_buf);
+	      cas_log_write (0, true, "xa_end_tran %d error:%d", tran_type, err_code);
+	      return FN_CLOSE_CONN;
+	    }
+	}
+    }
+
+  if (gtrid < 0)
+    {
+      /* No prepared branch has the XID: the branch is past its decision, and the decision counts as delivered.
+       * Unless the DBA ended the branch the other way with cubrid killtran: then it is refused, and the coordinator
+       * keeps it until the DBA reconciles the data and forgets one of the two. */
+      err_code = db_2pc_check_heuristic_decision ((void *) &xid, sizeof (XID), tran_type == CCI_TRAN_COMMIT);
       if (err_code < 0)
 	{
 	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	  NET_BUF_ERR_SET (net_buf);
 	  return FN_KEEP_CONN;
 	}
-
-      ux_end_tran (tran_type, true, true);
-      set_xa_prepare_flag ();
     }
 
   net_buf_cp_int (net_buf, 0, NULL);
@@ -281,6 +348,76 @@ compare_xid (XID * xid1, XID * xid2)
   if (xid1->bqual_length != xid2->bqual_length)
     return -1;
   return (memcmp (xid1->data, xid2->data, xid1->gtrid_length + xid1->bqual_length));
+}
+
+/*
+ * get_prepared_gtrids - The global transaction ids of all the prepared transactions of the server
+ *
+ * return: their number, or an error code
+ *
+ *   gtrids(out): the ids, in an array the caller frees; NULL on an error
+ *
+ * Note: db_2pc_prepared_transactions () returns as many as the array holds. The array grows until they fit, since
+ *     max_prepared_transactions can keep more than MAX_GTRIDS of them, and an id left out is a branch whose decision
+ *     fn_xa_end_tran () would not find.
+ */
+static int
+get_prepared_gtrids (int **gtrids)
+{
+  int size = MAX_GTRIDS;
+  int count;
+  int *array = NULL;
+  int *grown;
+
+  for (;;)
+    {
+      grown = (int *) realloc (array, sizeof (int) * size);
+      if (grown == NULL)
+	{
+	  free (array);
+	  *gtrids = NULL;
+	  /* the callers report it as a DBMS error, as they do the errors of db_2pc_prepared_transactions () */
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      array = grown;
+
+      count = db_2pc_prepared_transactions (array, size);
+      if (count < size)
+	{
+	  break;
+	}
+      size *= 2;
+    }
+
+  if (count < 0)
+    {
+      free (array);
+      array = NULL;
+    }
+  *gtrids = array;
+  return count;
+}
+
+/*
+ * is_not_xa_branch () - is a prepared transaction that db_get_global_transaction_info () failed for one that an XA
+ *			 request must skip ?
+ *
+ *   return: true to skip it
+ *   err_code(in): what db_get_global_transaction_info () returned
+ *
+ * Note: A transaction prepared without an XID, such as PREPARE TO COMMIT in csql, has no global transaction
+ *	 information: no XA coordinator can know or decide it, and it must not fail the requests for the XA branches
+ *	 next to it. Neither may one that ended between get_prepared_gtrids () and the lookup.
+ */
+static bool
+is_not_xa_branch (int err_code)
+{
+  if (err_code == ER_LOG_CANNOT_GET_GTRINFO || err_code == ER_LOG_2PC_UNKNOWN_GTID)
+    {
+      er_clear ();
+      return true;
+    }
+  return false;
 }
 #endif /* CAS_SUPPORT_XA */
 

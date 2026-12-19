@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,7 +22,9 @@
 
 #include "oid.h"
 #include "oos_file.hpp"
+#include "oos_small_vector.hpp"
 #include "record_descriptor.hpp"
+#include "thread_compat.hpp"
 
 #include <cstddef>
 #include <vector>
@@ -34,6 +35,7 @@ class heap_pending_record
 {
   public:
     heap_pending_record ();
+    explicit heap_pending_record (THREAD_ENTRY *thread_p);
     ~heap_pending_record ();
     heap_pending_record (heap_pending_record &&other) noexcept;
     heap_pending_record (const heap_pending_record &) = delete;
@@ -49,9 +51,15 @@ class heap_pending_record
     }
     std::size_t retained_bytes () const
     {
-      return m_record.get_recdes ().area_size + m_bytes + m_values.capacity () * sizeof (oos_buffer);
+      return m_record.get_recdes ().area_size + m_bytes + m_values.heap_capacity_bytes ();
     }
-    int retain (oos_buffer value, int &index);
+    bool has_scratch () const noexcept
+    {
+      return m_scratch_owner != nullptr;
+    }
+    void reserve_payload_scratch (std::size_t total_bytes) noexcept;
+    char *try_alloc_payload (std::size_t size) noexcept;
+    int retain (oos_buffer value, int &index, bool heap_owned = true);
     oos_buffer resolve (const RECDES &record, std::size_t index, std::size_t length) const;
     bool owns (const RECDES &record) const;
     bool is_prepared () const
@@ -74,7 +82,9 @@ class heap_pending_record
 	  m_record.set_type (REC_HOME);
 	}
     }
-    // The record reuses stubs of an older version of a row of class_oid; they name chains of that class's OOS file.
+    // The record reuses stubs of an older version of a row, read through class_oid's attr_info. They name chains of
+    // class_oid's OOS file when the record goes to class_oid; for any other destination, finalization copies the
+    // values. ODKU on a partitioned table records the root, which owns no OOS file.
     void set_reused_stubs_class (const OID &class_oid)
     {
       m_reused_stubs_class = class_oid;
@@ -83,11 +93,65 @@ class heap_pending_record
     {
       return OID_EQ (&m_reused_stubs_class, &class_oid);
     }
+    // An internal LOB column whose stub the record reuses (its chain is written at preparation, so a stub alone
+    // does not tell reused from new).
+    void add_reused_lob_attr (int attrid)
+    {
+      m_reused_lob_attrs.push_back (attrid);
+    }
+    bool reuses_lob_attr (int attrid) const
+    {
+      for (int reused : m_reused_lob_attrs)
+	{
+	  if (reused == attrid)
+	    {
+	      return true;
+	    }
+	}
+      return false;
+    }
+    bool reuses_stubs () const
+    {
+      return !OID_ISNULL (&m_reused_stubs_class);
+    }
+    // A partitioned table's row writes its internal LOB values again: the row can move to a partition whose LOB
+    // file must hold the chain, and a replica rebuilds only a chain it is sent.
+    void set_lob_stubs_not_reusable ()
+    {
+      m_lob_stubs_not_reusable = true;
+    }
+    bool lob_stubs_reusable () const
+    {
+      return !m_lob_stubs_not_reusable;
+    }
+    // A partitioned table's INSERT lays the row out with the root's attr_info, so its BFILE/CFILE files go to the
+    // root's LOB directory, which partition DDL does not remove. Its internal LOB chains go to the partition the row
+    // is routed to.
+    void set_internal_lob_class (const OID &class_oid)
+    {
+      m_internal_lob_class = class_oid;
+    }
+    // The class whose internal LOB file takes the chains the record writes: the one set above, else attr_class.
+    const OID *internal_lob_class (const OID *attr_class) const
+    {
+      return OID_ISNULL (&m_internal_lob_class) ? attr_class : &m_internal_lob_class;
+    }
 
   private:
+    struct retained_value
+    {
+      oos_buffer buffer;
+      bool heap_owned;
+    };
+
     record_descriptor m_record;
-    std::vector<oos_buffer> m_values;
+    oos_small_vector<retained_value, 4> m_values;
     OID m_reused_stubs_class = OID_INITIALIZER;
+    OID m_internal_lob_class = OID_INITIALIZER;
+    std::vector<int> m_reused_lob_attrs;
+    bool m_lob_stubs_not_reusable = false;
+    THREAD_ENTRY *m_scratch_owner = nullptr;
+    std::size_t m_payload_used = 0;
     std::size_t m_bytes = 0;
     enum class state { empty, prepared, finalized, failed };
     state m_state = state::empty;

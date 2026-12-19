@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,7 +34,7 @@
  *   this the same chain".
  */
 bool
-oos_refs_contain_head_oid (const std::vector<oos_chain_ref> &refs, const OID *head_oid)
+oos_refs_contain_head_oid (cubbase::span<const oos_chain_ref> refs, const OID *head_oid)
 {
   for (const oos_chain_ref &candidate : refs)
     {
@@ -45,6 +44,12 @@ oos_refs_contain_head_oid (const std::vector<oos_chain_ref> &refs, const OID *he
 	}
     }
   return false;
+}
+
+bool
+oos_refs_contain_head_oid (const std::vector<oos_chain_ref> &refs, const OID *head_oid)
+{
+  return oos_refs_contain_head_oid (cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()), head_oid);
 }
 
 #if !defined (NDEBUG)
