@@ -1177,7 +1177,8 @@ namespace cubconn
       }
       UNIT_TEST_STEP ("drv.sess.admitted");
 
-      logddl_init (APP_NAME_CAS);
+      /* a thin csql audits its DDL as the csql process did (csql_<db>_ddl.log), a broker's session as its CAS */
+      logddl_init (params.direct && BOOT_CSQL_CLIENT_TYPE (params.client_type) ? APP_NAME_CSQL : APP_NAME_CAS);
       logddl_check_ddl_audit_param ();
       logddl_set_broker_info (shm_as_index, broker_name);
       logddl_set_ip (client_ip_str);
