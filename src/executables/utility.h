@@ -2100,6 +2100,7 @@ extern "C"
  * tool's utility), a question to its operator, the paging of flashback's summary */
   extern FILE *util_server_stdout (void);
   extern FILE *util_server_stderr (void);
+  extern int util_server_fflush (FILE * fp);
   extern bool util_server_thread_console (char **text, size_t * size);
   extern FILE *util_server_log (void);
   extern int util_server_log_write (const char *format, ...);
@@ -2161,6 +2162,7 @@ extern "C"
 #define printf(...) fprintf (stdout, __VA_ARGS__)
 #define vprintf(format, ap) vfprintf (stdout, format, ap)
 #define perror(s) fprintf (stderr, "%s: %s\n", (s), strerror (errno))
+#define fflush(fp) util_server_fflush (fp)
 #define util_log_write_errstr util_server_log_write
 #define util_log_write_errid(id) util_server_log_write (utility_get_generic_message (id))
 #undef UTIL_SERVER_TOOL_STREAMS

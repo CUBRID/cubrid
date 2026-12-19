@@ -7058,6 +7058,24 @@ util_server_stdout (void)
   return util_Sv_stdout;
 }
 
+extern void csql_capture_mark_flush (void);	/* cas_csql.cpp */
+
+/*
+ * util_server_fflush () - fflush (); a flush of the tool's stdout is where the tool flushes its own, so what it
+ *                         prints on stderr after it follows it in 2>&1, as it did when the tool ran the utility
+ */
+int
+util_server_fflush (FILE * fp)
+{
+  int rc = fflush (fp);
+
+  if (fp != NULL && fp == util_Sv_stdout)
+    {
+      csql_capture_mark_flush ();
+    }
+  return rc;
+}
+
 /*
  * util_server_stderr () - the stderr of the tool whose utility this thread is running, the server's own when it
  *                         runs none
