@@ -1275,6 +1275,35 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 	      domain = tp_domain_cache (domain);
 	    }
 
+	  /* TO_CHAR over an argument typed only at run time, such as a session variable, has no data type, and its domain
+	   * is the variable domain, whose codeset and collation are not a string's: compute it in the domain the server
+	   * does (pt_to_regu_variable gives T_TO_CHAR a VARCHAR that leaves the collation of a string argument as it is
+	   * when the node has no data type) */
+	  if (op == PT_TO_CHAR && TP_DOMAIN_TYPE (domain) == DB_TYPE_VARIABLE)
+	    {
+	      PT_NODE *to_char_type = pt_make_prim_data_type (parser, PT_TYPE_VARCHAR);
+
+	      domain = NULL;
+	      if (to_char_type != NULL)
+		{
+		  to_char_type->info.data_type.collation_flag = TP_DOMAIN_COLL_LEAVE;
+		  domain = tp_domain_cache (pt_data_type_to_db_domain (parser, to_char_type, NULL));
+		  parser_free_tree (parser, to_char_type);
+		}
+
+	      if (domain == NULL)
+		{
+		  if (!pt_has_error (parser))
+		    {
+		      PT_INTERNAL_ERROR (parser, "make the domain of TO_CHAR");
+		    }
+		  db_value_clear (&opd1);
+		  db_value_clear (&opd2);
+		  db_value_clear (&opd3);
+		  break;
+		}
+	    }
+
 	  /* PT_BETWEEN_xxxx, PT_ASSIGN, PT_LIKE_ESCAPE do not need to be evaluated and will return 0 from
 	   * 'pt_evaluate_db_value_expr()' */
 	  if (!pt_is_between_range_op (op) && op != PT_ASSIGN && op != PT_LIKE_ESCAPE && op != PT_CURRENT_VALUE)
