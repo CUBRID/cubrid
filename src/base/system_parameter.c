@@ -6609,6 +6609,33 @@ sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_D
   const SYSPRM_PARAM *prm;
   char dmarker;
   char *ptr;
+#if defined (SERVER_MODE)
+  /* the client parameters of a thin tool's paramdump are those a client process read from the files: a parameter the
+   * server shares and no session holds is the server's, whose value a user may have changed since (SET SYSTEM
+   * PARAMETERS, csql ;set), and a client process did not see that change */
+  PARAM_ID client_ids[MAX_SYSTEM_PARAMS];
+  SYSPRM_VALUE client_vals[MAX_SYSTEM_PARAMS];
+  SYSPRM_CLIENT_VALUES client_values = { client_ids, 0, client_vals, false };
+  int k = 0;
+
+  if (pmarker == 'C')
+    {
+      for (i = 0; i < MAX_SYSTEM_PARAMS; i++)
+	{
+	  prm = GET_PRM (i);
+	  if (PRM_IS_FOR_CLIENT (prm) && PRM_IS_FOR_SERVER (prm) && PRM_USER_CAN_CHANGE (prm)
+	      && !(prm->static_flag & PRM_FOR_HA) && !PRM_SESSION_VALUE (i))
+	    {
+	      client_ids[client_values.count++] = (PARAM_ID) i;
+	    }
+	}
+      if (sysprm_read_client_values (boot_db_name (), &client_values) != NO_ERROR)
+	{
+	  /* print the server's values then */
+	  client_values.count = 0;
+	}
+    }
+#endif
 
   fprintf (fp, "#\n# cubrid.conf\n#\n\n");
   fprintf (fp, "# system parameters were loaded from the files ([@section])\n");
@@ -6645,7 +6672,24 @@ sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_D
 	  continue;
 	}
 
-      prm_print (prm, buf, LINE_MAX, PRM_PRINT_NAME, PRM_PRINT_CURR_VAL);
+#if defined (SERVER_MODE)
+      /* the ids are in the order of the parameters, and the ones skipped above are passed here */
+      while (k < client_values.count && client_ids[k] < i)
+	{
+	  k++;
+	}
+      if (k < client_values.count && client_ids[k] == i)
+	{
+	  SYSPRM_PARAM client_prm = *prm;
+
+	  client_prm.value.v = client_vals[k];
+	  prm_print (&client_prm, buf, LINE_MAX, PRM_PRINT_NAME, PRM_PRINT_CURR_VAL);
+	}
+      else
+#endif
+	{
+	  prm_print (prm, buf, LINE_MAX, PRM_PRINT_NAME, PRM_PRINT_CURR_VAL);
+	}
       prm_print (prm, tmpbuf, LINE_MAX, PRM_PRINT_NONE, PRM_PRINT_DEFAULT_VAL);
 
       /* check if it is different from the default value */
@@ -6665,6 +6709,10 @@ sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_D
 	  fprintf (fp, "[%c%c] %s (%s)\n", pmarker, dmarker, buf, tmpbuf);
 	}
     }
+
+#if defined (SERVER_MODE)
+  sysprm_clear_client_values (&client_values);
+#endif
 }
 
 /*
@@ -7392,6 +7440,13 @@ sysprm_read_client_values (const char *db_name, SYSPRM_CLIENT_VALUES * client_va
     {
       prm = GET_PRM (client_values->ids[i]);
       memset (&client_values->values[i], 0, sizeof (SYSPRM_VALUE));
+      if (prm->id == PRM_ID_CALL_STACK_DUMP_ACTIVATION)
+	{
+	  /* the generator's DEFAULT of it is the list of codes a server dumps (and it parses the text in place); its
+	   * default value, a client's until the files set it, is no list */
+	  assert (PRM_GET_INTEGER_LIST (prm->default_value) == NULL);
+	  continue;
+	}
       if (sysprm_generate_new_value (prm, PRM_VALUE_DEFAULT, false, &client_values->values[i]) != PRM_ERR_NO_ERROR)
 	{
 	  client_values->count = i;
@@ -13572,23 +13627,28 @@ sysprm_print_parameters_for_qry_string (void)
   for (i = 0; i < MAX_SYSTEM_PARAMS; i++)
     {
 #if defined (SERVER_MODE)
-      SESSION_PARAM *sprm = sysprm_get_session_value ((PARAM_ID) i, true);
-      if (sprm != NULL)
+      if (csc_bracket_is_active () && !db_on_server)
 	{
 	  /* the folded client half: print the value of this thread's session, if it differs from the default value
-	   * (the process value is another session's or nobody's) */
-	  SYSPRM_PARAM session_prm = *GET_PRM (i);
-
-	  session_prm.value.v = sprm->value;
-	  if (PRM_IS_FOR_QRY_STRING (&session_prm) && sysprm_compare_values (&session_prm) != 0)
+	   * (the process value is another session's or nobody's). The CS client printed no other parameter: only a
+	   * value set apart from the default on the client was printed (PRM_DIFFERENT), which a value read from the
+	   * configuration is not */
+	  SESSION_PARAM *sprm = sysprm_get_session_value ((PARAM_ID) i, true);
+	  if (sprm != NULL)
 	    {
-	      n = prm_print (&session_prm, ptr, len, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
-	      ptr += n;
-	      len -= n;
+	      SYSPRM_PARAM session_prm = *GET_PRM (i);
 
-	      *ptr++ = ';';
-	      len--;
-	      assert (len > 0);
+	      session_prm.value.v = sprm->value;
+	      if (PRM_IS_FOR_QRY_STRING (&session_prm) && sysprm_compare_values (&session_prm) != 0)
+		{
+		  n = prm_print (&session_prm, ptr, len, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
+		  ptr += n;
+		  len -= n;
+
+		  *ptr++ = ';';
+		  len--;
+		  assert (len > 0);
+		}
 	    }
 	  continue;
 	}
