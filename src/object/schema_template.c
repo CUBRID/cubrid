@@ -51,6 +51,8 @@
 #endif
 
 #include "dbtype.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define DOWNCASE_NAME(a, b) \
   do { \
