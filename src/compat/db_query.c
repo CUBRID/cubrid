@@ -2020,7 +2020,7 @@ db_query_format_class_name (DB_QUERY_TYPE * query_type)
 }
 
 /*
- * db_query_format_attribute () - CBRD-28912: the attribute that the current type list node is selected from
+ * db_query_format_attribute () - the attribute that the current type list node is selected from
  *   return: attribute, NULL if none
  *   query_type(in): Pointer to the current type list node
  *
@@ -2049,7 +2049,7 @@ db_query_format_attribute (DB_QUERY_TYPE * query_type)
 }
 
 /*
- * db_query_format_is_non_null () - CBRD-28912: whether the current type list node has the NOT NULL constraint
+ * db_query_format_is_non_null () - whether the current type list node has the NOT NULL constraint
  *   return: non-zero if it has, 0 if not, ER_OBJ_INVALID_ARGUMENT if query_type is NULL
  *   query_type(in): Pointer to the current type list node
  *

@@ -2461,13 +2461,13 @@ intl_char_toupper_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, 
 }
 
 /*
- * intl_identifier_casecmp_w_size()
- *   return:  0 if strings are equal, -1 if str1 < str2 , 1 if str1 > str2
- *   str1(in):
- *   str2(in):
+ * intl_identifier_casecmp_w_size() - compare two identifiers ignoring case
+ *   return: 0 if strings are equal, -1 if str1 < str2, 1 if str1 > str2
+ *   lang_id(in): language whose identifier alphabet is used for UTF-8
+ *   str1(in): first identifier
+ *   str2(in): second identifier
  *   size_str1(in): size in bytes of str1
  *   size_str2(in): size in bytes of str2
- *
  */
 int
 intl_identifier_casecmp_w_size (const INTL_LANG lang_id, unsigned char *str1, unsigned char *str2, const int size_str1,
@@ -3046,7 +3046,7 @@ intl_identifier_lower_string_size (const char *src)
 	for (s = usrc; s < usrc + src_size;)
 	  {
 	    assert (s_size > 0);
-	    assert (*s != '\0');	/* strlen-bounded; the ASCII shortcut counts NUL as one byte, the code below as none */
+	    assert (*s != '\0');	/* strlen-bounded; the ASCII shortcut counts NUL as one byte, the general path as none */
 
 	    if (intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *s, &cp))
 	      {
@@ -3159,7 +3159,7 @@ intl_identifier_lower (const char *src, char *dst)
  * intl_identifier_upper_string_size() - determine the size required for holding
  *					 upper case of the input string
  *   return: required size
- *   src(in): string to lowercase
+ *   src(in): string to uppercase
  */
 int
 intl_identifier_upper_string_size (const char *src)
@@ -3189,7 +3189,7 @@ intl_identifier_upper_string_size (const char *src)
 	for (s = usrc; s < usrc + src_size;)
 	  {
 	    assert (s_size > 0);
-	    assert (*s != '\0');	/* strlen-bounded; the ASCII shortcut counts NUL as one byte, the code below as none */
+	    assert (*s != '\0');	/* strlen-bounded; the ASCII shortcut counts NUL as one byte, the general path as none */
 
 	    if (intl_ascii_case_cp (alphabet, alphabet->upper_cp, alphabet->upper_multiplier, *s, &cp))
 	      {
@@ -3409,13 +3409,13 @@ check_truncation:
 }
 
 /*
- * intl_identifier_mht_1strlowerhash - hash a identifier key (in lowercase)
+ * intl_identifier_mht_1strlowerhash - hash an identifier key (in lowercase)
  *   return: hash value
  *   key(in): key to hash
  *   ht_size(in): size of hash table
  *
  * Note:
- *   - charset dependent version of mht_1strlowerhash
+ *   - charset-dependent version of mht_1strlowerhash
  */
 unsigned int
 intl_identifier_mht_1strlowerhash (const void *key, const unsigned int ht_size)

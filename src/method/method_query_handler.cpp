@@ -1177,6 +1177,28 @@ namespace cubmethod
       }
   }
 
+  /*
+   * set_column_info () - write the info of one result column
+   *   return: info of the column
+   *   dbType(in): type of the column
+   *   setType(in): set type of the column
+   *   scale(in): scale of the column
+   *   prec(in): precision of the column
+   *   charset(in): charset of the column
+   *   col_name(in): name of the column, the alias when the column has one
+   *   written_col_name(in): name of the column as written in the select list
+   *   attr_name(in): name of the attribute the column is selected from
+   *   class_name(in): name of the class that owns the attribute
+   *   attr(in): attribute the column is selected from, NULL for an expression
+   *
+   * Behavior:
+   *   - the flags of the column are those of attr
+   *   - a NULL attr gives nullable, those flags off and no default value
+   *
+   * Reason:
+   *   - col_name is the alias when the column has one, so attr is not looked up here by it
+   *   - the caller finds attr once, from the class and attribute name
+   */
   column_info
   query_handler::set_column_info (int dbType, int setType, short scale, int prec, char charset, const char *col_name,
 				  const char *written_col_name, const char *attr_name,
@@ -1205,7 +1227,7 @@ namespace cubmethod
 
     if (er_errid () == ER_OBJ_INVALID_ATTRIBUTE || er_errid () == ER_OBJ_INVALID_ARGUMENTS)
       {
-	// do not check
+	// a column that is no attribute of its class (class t1) leaves this error from db_query_format_attribute
 	er_clear ();
       }
 

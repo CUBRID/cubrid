@@ -5151,7 +5151,7 @@ get_column_default_as_string (DB_ATTRIBUTE * attr, bool * alloc)
 }
 
 /*
- * set_column_info () - CBRD-28912: write the info of one result column into the reply
+ * set_column_info () - write the info of one result column into the reply
  *   return: none
  *   net_buf(out): reply buffer
  *   ut(in): CCI type of the column
