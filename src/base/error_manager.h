@@ -247,6 +247,14 @@ typedef void (*PTR_FNERLOG) (int err_id);
   ((err) == ER_LK_UNILATERALLY_ABORTED \
    || (err) == ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED)
 
+/* an external storage (BFILE/CFILE file) error, e.g. the LOB directory could not be made */
+#define ER_IS_ES_ERROR(err) \
+  ((err) == ER_ES_GENERAL \
+   || (err) == ER_ES_INVALID_PATH \
+   || (err) == ER_ES_COPY_TO_DIFFERENT_TYPE \
+   || (err) == ER_ES_NO_LOBFILE_PATH \
+   || (err) == ER_ES_FILE_NOT_FOUND)
+
 #define ER_IS_SERVER_DOWN_ERROR(err) \
   ((err) == ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED \
    || (err) == ER_NET_SERVER_CRASHED \
@@ -311,7 +319,8 @@ extern "C"
   extern const char *er_msg (void);
   extern void er_all (int *err_id, int *severity, int *nlevels, int *line_no, const char **file_name, const char **msg);
 
-  extern void _er_log_debug (const char *file_name, const int line_no, const char *fmt, ...);
+  extern void _er_log_debug (const char *file_name, const int line_no, const char *fmt, ...)
+    __attribute__ ((format (printf, 3, 4)));
 #define er_log_debug(...) if (prm_get_bool_value (PRM_ID_ER_LOG_DEBUG)) _er_log_debug(__VA_ARGS__)
 
   extern char *er_get_ermsg_from_area_error (char *buffer);
@@ -324,13 +333,43 @@ extern "C"
   extern void er_stack_pop_and_keep_error (void);
   extern void er_restore_last_error (void);
   extern void er_stack_clearall (void);
+
+#if !defined (SERVER_MODE)
+  /* an error that must fail the current client statement although the code that got it may clear it */
+  typedef struct er_stmt_fail_mark ER_STMT_FAIL_MARK;
+  struct er_stmt_fail_mark
+  {
+    int err_id;			/* NO_ERROR if not marked */
+    int severity;
+    const char *file_name;	/* where the error was set; a static string, not owned */
+    int line_no;
+    char *msg;			/* formatted message or NULL; owned by the mark, moved between er_stmt_fail_begin and
+				 * er_stmt_fail_end */
+    bool tran_ended;		/* the transaction ended after the error was marked; see er_stmt_fail_note_tran_end () */
+  };
+
+  extern void er_stmt_fail_begin (ER_STMT_FAIL_MARK * saved);
+  extern void er_stmt_fail_end (ER_STMT_FAIL_MARK * saved);
+  extern void er_stmt_fail_next (void);
+  extern int er_stmt_fail_get (void);
+  extern bool er_stmt_fail_is_tran_ended (void);
+  extern void er_stmt_fail_note_tran_end (void);
+  extern bool er_stmt_fail_is_before_tran_end (void);
+  extern bool er_stmt_fail_blocks_request (void);
+  extern int er_stmt_fail_raise (void);
+  extern bool er_stmt_fail_is_reported_by (int err_id);
+  extern int er_stmt_fail_resolve (int error);
+  extern void er_stmt_fail_log (const char *reason);
+  extern int er_stmt_fail_forget_committed (void);
+#endif				/* !SERVER_MODE */
   extern void *db_default_malloc_handler (void *arg, const char *filename, int line_no, size_t size);
   extern int er_event_restart (void);
   extern void er_clearid (void);
   extern void er_setid (int err_id);
 
   extern bool er_has_error (void);
-  extern void er_print_callstack (const char *file_name, const int line_no, const char *fmt, ...);
+  extern void er_print_callstack (const char *file_name, const int line_no, const char *fmt, ...)
+    __attribute__ ((format (printf, 3, 4)));
 #if defined (CS_MODE)
   extern void er_set_ignore_uninit (bool ignore);
 #endif

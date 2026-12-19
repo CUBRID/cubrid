@@ -81,6 +81,7 @@ namespace cubpl
     , m_last_conn_epoch (CONN_EPOCH_NEVER)
     , m_stack_idx {-1}
     , m_interrupt_id (NO_ERROR)
+    , m_call_deadline {0}
     , m_id (id)
   {
     m_exec_stack.reserve (METHOD_MAX_RECURSION_DEPTH + 1);
@@ -89,9 +90,15 @@ namespace cubpl
   session::~session ()
   {
     er_log_debug (ARG_FILE_LINE, "pl_session (delete): %d\n", m_id);
-    destroy_pl_context_jvm ();
 
     std::lock_guard<std::mutex> lock (m_mutex_connection);
+    if (!m_session_connections.empty ())
+      {
+	/* The PL server keeps the context of the session until SP_CODE_DESTROY, also when a failed call closed the
+	 * connection: send_buffer () connects again. */
+	cubmethod::header header (m_id, SP_CODE_DESTROY);
+	m_session_connections.front ()->send_buffer_args (header);
+      }
     m_session_connections.clear ();
     // TODO: delete other resources
   }
@@ -494,6 +501,13 @@ namespace cubpl
   void
   session::clear_interrupt ()
   {
+    clear_interrupt_reason ();
+    m_call_deadline = 0;
+  }
+
+  void
+  session::clear_interrupt_reason ()
+  {
     m_interrupt_id = NO_ERROR;
     m_interrupt_msg.clear ();
   }
@@ -539,6 +553,25 @@ namespace cubpl
     std::lock_guard<std::mutex> lock (m_mutex_stack);
     // px executions live in m_stack_map only (see create_px_stack ())
     return !m_stack_map.empty ();
+  }
+
+  INT64
+  session::get_call_deadline ()
+  {
+    return m_call_deadline;
+  }
+
+  void
+  session::set_call_deadline (INT64 deadline)
+  {
+    m_call_deadline = deadline;
+  }
+
+  bool
+  session::is_call_deadline_passed ()
+  {
+    INT64 deadline = m_call_deadline;
+    return deadline > 0 && deadline < log_get_clock_msec ();
   }
 
   query_cursor *

@@ -40,6 +40,13 @@
 #include "thread_compat.hpp"
 #endif /* defined(SERVER_MODE) || defined(SA_MODE) */
 
+#define REPL_OOS_METADATA_MAGIC 0x4f4f5332	/* "OOS2": trailer = magic, target attrid */
+
+/* replication records of OOS and internal LOB nodes; new ones end with the REPL_OOS_METADATA_MAGIC trailer */
+#define REPL_IS_OOS_RCVINDEX(rcvindex) \
+  ((rcvindex) == RVREPL_OOS_INSERT || (rcvindex) == RVREPL_INTERNAL_LOB_INSERT || (rcvindex) == RVREPL_DUMMY_OOS_RECORD \
+   || (rcvindex) == RVREPL_OOS_REUSE)
+
 typedef enum
 {
   REPL_INFO_TYPE_SBR,		/* statement-based */
@@ -112,10 +119,28 @@ extern int repl_log_insert_serial_write_back (THREAD_ENTRY * thread_p, const OID
 					      const struct or_index *index, DB_VALUE * prior_dbvalue);
 extern int repl_log_insert_serial_issue (THREAD_ENTRY * thread_p, const OID * serial_class_oidp,
 					 const OID * serial_oidp, DB_VALUE * key_dbvalue, const struct or_index *index);
+extern int repl_log_insert_oos (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * inst_oid,
+				LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const struct or_index *index,
+				REPL_INFO_TYPE repl_type, int attrid);
 extern int repl_log_insert_statement (THREAD_ENTRY * thread_p, REPL_INFO_SBR * repl_info);
+/* Replication records observed before SYSOP postpone processing; policy is resolved at its end. */
+struct repl_sysop_info
+{
+  int item_count;
+  int flushed_item_count;
+  bool leftover;
+  const char *source;		/* replication-item source, for trace only */
+};
+typedef struct repl_sysop_info REPL_SYSOP_INFO;
+
+extern void repl_prepare_sysop (THREAD_ENTRY * thread_p, LOG_TDES * tdes, REPL_SYSOP_INFO * info);
+extern void repl_finish_sysop (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
+			       int data_size, const char *data, bool append_end, const REPL_SYSOP_INFO * info);
 extern void repl_start_flush_mark (THREAD_ENTRY * thread_p);
 extern void repl_end_flush_mark (THREAD_ENTRY * thread_p, bool need_undo);
 extern int repl_log_abort_after_lsa (LOG_TDES * tdes, LOG_LSA * start_lsa);
+extern int repl_get_record_count (THREAD_ENTRY * thread_p);
+extern void repl_cancel_unfilled_update (THREAD_ENTRY * thread_p, int from);
 #if !defined (NDEBUG)
 extern void repl_assert_oos_items_follow_row (const LOG_TDES * tdes, int from, bool row_may_follow);
 #endif /* !NDEBUG */

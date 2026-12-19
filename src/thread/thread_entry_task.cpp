@@ -66,6 +66,8 @@ namespace cubthread
     // clear error messages
     context.get_error_context ().deregister_thread_local ();
 
+    assert (!context.m_pending_record_scratch.in_use);
+
     context.end_resource_tracks ();
 
     // todo: here we should do more operations to clear thread entry before being reused
@@ -90,6 +92,7 @@ namespace cubthread
   entry_manager::recycle_context (entry &context)
   {
     er_clear ();    // clear errors
+    assert (!context.m_pending_record_scratch.in_use);
     context.end_resource_tracks ();
     std::memset (&context.event_stats, 0, sizeof (context.event_stats));  // clear even stats
     context.tran_index = NULL_TRAN_INDEX;    // clear transaction ID

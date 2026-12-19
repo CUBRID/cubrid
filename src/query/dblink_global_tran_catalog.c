@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -38,6 +37,7 @@
 #include "dbtype.h"
 #include "error_manager.h"
 #include "crypt_opfunc.h"
+#include "object_representation_sr.h"
 
 #include <assert.h>
 #include <stddef.h>
@@ -256,9 +256,12 @@ cleanup:
   return error;
 }
 
+static int dblink_global_tran_scan (THREAD_ENTRY * thread_p, bool match_gtrid, int gtrid, MVCCID mvccid,
+				    dblink_global_tran_scan_callback callback, void *arg);
+
 static int
 find_row_by_gtrid_bqual (THREAD_ENTRY * thread_p, int gtrid, int bqual, OID * out_oid, HEAP_CACHE_ATTRINFO * attr_info,
-			 HEAP_SCANCACHE * scan_p, const HFID * hfid_p, const OID * class_oid_p)
+			 HEAP_SCANCACHE * scan_p, const HFID * hfid_p, const OID * class_oid_p, bool * not_found)
 {
   OID inst_oid;
   RECDES recdes = RECDES_INITIALIZER;
@@ -320,6 +323,12 @@ find_row_by_gtrid_bqual (THREAD_ENTRY * thread_p, int gtrid, int bqual, OID * ou
 		   HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
     }
 
+  /* the scan read every row: an error of it is S_ERROR */
+  if (sc == S_END && not_found != NULL)
+    {
+      *not_found = true;
+    }
+
 end:
   scan_p->mvcc_snapshot = save_snapshot;
   dblink_global_tran_live_snapshot_end (thread_p, &live_snapshot, holds_vacuum);
@@ -367,7 +376,7 @@ dblink_global_tran_update_state (THREAD_ENTRY * thread_p, int gtrid, int bqual, 
     }
   attr_inited = true;
 
-  error = find_row_by_gtrid_bqual (thread_p, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid);
+  error = find_row_by_gtrid_bqual (thread_p, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid, NULL);
   if (error != NO_ERROR)
     {
       goto cleanup;
@@ -411,6 +420,19 @@ cleanup:
 int
 dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, int gtrid, int bqual)
 {
+  return dblink_global_tran_delete_row_ex (thread_p, gtrid, bqual, NULL);
+}
+
+/*
+ * dblink_global_tran_delete_row_ex () - dblink_global_tran_delete_row () that tells a missing row from an error
+ *
+ * return: NO_ERROR, or an error code; ER_FAILED with *not_found set when no live row has the pair
+ *
+ *   not_found(out): set to true when no live row has (gtrid, bqual); may be NULL
+ */
+int
+dblink_global_tran_delete_row_ex (THREAD_ENTRY * thread_p, int gtrid, int bqual, bool * not_found)
+{
   OID class_oid, oid;
   CLS_INFO *cls_info = NULL;
   HFID *hfid_p;
@@ -446,7 +468,11 @@ dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, int gtrid, int bqual)
     }
   attr_inited = true;
 
-  error = find_row_by_gtrid_bqual (thread_p, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid);
+  if (not_found != NULL)
+    {
+      *not_found = false;
+    }
+  error = find_row_by_gtrid_bqual (thread_p, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid, not_found);
   if (error != NO_ERROR)
     {
       goto cleanup;
@@ -473,7 +499,41 @@ cleanup:
 }
 
 int
-dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tran_scan_callback callback)
+dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tran_scan_callback callback, void *arg)
+{
+  return dblink_global_tran_scan (thread_p, false, 0, MVCCID_NULL, callback, arg);
+}
+
+/*
+ * dblink_global_tran_scan_own_rows () - call callback for each row of gtrid that the transaction of mvccid wrote
+ *
+ * Note: A gtrid alone does not name one global transaction: the rows of an earlier one with the same gtrid stay until
+ *	 their decision is delivered (a participant that could not be reached), and a gtrid can be given again
+ *	 (PREPARE TO COMMIT takes any number, and log_2pc_make_global_tran_id () repeats). The rows of a transaction
+ *	 are the versions it wrote: its 'P' rows (inserted in a system operation, with its MVCCID) and their update
+ *	 to 'C'.
+ */
+int
+dblink_global_tran_scan_own_rows (THREAD_ENTRY * thread_p, int gtrid, MVCCID mvccid,
+				  dblink_global_tran_scan_callback callback, void *arg)
+{
+  return dblink_global_tran_scan (thread_p, true, gtrid, mvccid, callback, arg);
+}
+
+/*
+ * dblink_global_tran_scan () - call callback for each row of _db_global_tran in state 'P', 'A' or 'C'
+ *
+ * return: NO_ERROR or error code
+ *
+ *   match_gtrid(in): only the rows of gtrid that the transaction of mvccid wrote
+ *   gtrid(in): the global transaction id, if match_gtrid
+ *   mvccid(in): the MVCCID of that transaction, if match_gtrid
+ *   callback(in): returns false to stop the scan
+ *   arg(in): passed to callback
+ */
+static int
+dblink_global_tran_scan (THREAD_ENTRY * thread_p, bool match_gtrid, int gtrid, MVCCID mvccid,
+			 dblink_global_tran_scan_callback callback, void *arg)
 {
   OID class_oid, inst_oid;
   CLS_INFO *cls_info = NULL;
@@ -492,6 +552,7 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
   MVCC_SNAPSHOT live_snapshot;
   MVCC_SNAPSHOT *snapshot_p;
   bool holds_vacuum = false;
+  MVCC_REC_HEADER mvcc_header;
 
   if (callback == NULL)
     {
@@ -536,6 +597,11 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
 	}
       memset (&row, 0, sizeof (row));
       cipher[0] = '\0';
+      row.insert_mvccid = MVCCID_NULL;
+      if (or_mvcc_get_header (&recdes, &mvcc_header) == NO_ERROR)
+	{
+	  row.insert_mvccid = MVCC_GET_INSID (&mvcc_header);
+	}
       for (i = 0, heap_value = attr_info.values; i < attr_info.num_values; i++, heap_value++)
 	{
 	  if (DB_IS_NULL (&heap_value->dbvalue))
@@ -579,9 +645,14 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
 	      break;
 	    }
 	}
-      /* Include 'P' (Prepare), 'A' (Abort), 'C' (Commit) states for recovery */
-      if (row.state == DBLINK_2PC_STATE_PREPARE || row.state == DBLINK_2PC_STATE_ABORT
-	  || row.state == DBLINK_2PC_STATE_COMMIT)
+      /* Include 'P' (Prepare), 'A' (Abort), 'C' (Commit) states for recovery; with match_gtrid, the rows of gtrid
+       * that the transaction of mvccid wrote only */
+      if (match_gtrid && (row.gtrid != gtrid || row.insert_mvccid != mvccid))
+	{
+	  /* not one of the rows asked for */
+	}
+      else if (row.state == DBLINK_2PC_STATE_PREPARE || row.state == DBLINK_2PC_STATE_ABORT
+	       || row.state == DBLINK_2PC_STATE_COMMIT)
 	{
 	  /* Decrypt the participant password back to the raw form used to reconnect. A single corrupt
 	   * row must not block recovery of the others, so log and skip it instead of aborting. */
@@ -591,7 +662,7 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
 			    "dblink_global_tran: skip recovery row (gtrid=%d, bqual=%d): password decrypt failed\n",
 			    row.gtrid, row.bqual);
 	    }
-	  else if (!(*callback) (&row))
+	  else if (!(*callback) (&row, arg))
 	    {
 	      break;
 	    }

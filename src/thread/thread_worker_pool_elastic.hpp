@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -49,7 +48,7 @@ namespace cubthread
   // description
   //    worker pool that keeps runnable concurrency near its CPU-oriented slot target and adds temporary slot/worker
   //    capacity only when all progress stops, an admitted request waits too long for a saturated slot, or a free slot
-  //    waits too long for a thread.
+  //    has no thread: at once if every worker of the core lost its slot in a wait, after a short wait otherwise.
   //
   template <stats_t Stats>
   class worker_pool_elastic final : public worker_pool_impl<Stats>
@@ -107,7 +106,7 @@ namespace cubthread
       static constexpr std::size_t MAX_BLOCKING_CONTINUATION_WORKER_RESERVE = 32;
       // the slot daemon normally wakes every 50 ms. poll at the same cadence, but gate actual pool-wide capacity
       // changes to 500 ms so daemon wakeup jitter cannot multiply the growth rate. only a thread for a free slot is
-      // added on every poll, at most MAX_CAPACITY_ADJUSTMENT_COUNT.
+      // added on every poll, at most MAX_CAPACITY_ADJUSTMENT_COUNT, or between polls (needs_worker_at_once_unlocked).
       static constexpr std::chrono::milliseconds PROGRESS_CHECK_INTERVAL { 50 };
       static constexpr std::chrono::milliseconds CAPACITY_ADJUSTMENT_INTERVAL { 500 };
       static constexpr std::chrono::milliseconds QUEUED_TASK_WAIT_TIMEOUT { 50 };
@@ -346,7 +345,7 @@ namespace cubthread
       void release_slot (unique_slot slot, std::unique_lock<std::mutex> &ulock);
 
       std::optional<std::pair<wrapped_task, unique_slot>> get_task_and_slot_or_become_available (worker &worker_arg,
-	  bool completed_task);
+	  bool completed_task, unique_slot finished_slot);
 
       void worker_thread_exited (worker_elastic *w);
 
@@ -380,13 +379,17 @@ namespace cubthread
 	  worker_reservation_mode reservation_mode, bool *reserved_new_worker = nullptr);
       bool has_available_worker (task_admission admission) const;
       bool has_queued_task_unlocked (void) const;
+      bool has_waiting_work (std::unique_lock<std::mutex> &ulock);
       bool has_aged_regular_task_unlocked (std::chrono::steady_clock::time_point now);
       bool has_unstaffed_regular_task_unlocked (std::chrono::steady_clock::time_point now);
+      bool needs_worker_at_once_unlocked (void);
       bool has_retirable_regular_worker_unlocked (void) const;
+      bool must_retire_unlocked (const worker_elastic *worker_p) const;
       std::size_t get_target_slot_count (void) const;
       std::size_t get_target_regular_worker_count (void) const;
       void enqueue_task (wrapped_task &&task_ref, bool front = false);
       wrapped_task dequeue_task (void);
+      bool try_dispatch_lock_owner (wrapped_task &task_ref, std::unique_lock<std::mutex> &ulock);
       bool try_dispatch_queued_task (std::unique_lock<std::mutex> &ulock,
 				     worker_reservation_mode reservation_mode,
 				     bool *reserved_new_worker = nullptr);
@@ -423,8 +426,8 @@ namespace cubthread
       std::size_t m_stall_slot_count;
       std::size_t m_worker_capacity_count;
       std::uint64_t m_completed_task_count;
-      // queued work could not start a thread, which the worker counts cannot show; cleared by the next successful
-      // hand-off or when the queues drain
+      // queued work could not start a thread, which the worker counts cannot show; cleared when a queued task gets a
+      // worker or when the queues drain
       bool m_thread_start_failed;
 
       stats_base m_retired_stats;
@@ -462,7 +465,7 @@ namespace cubthread
       bool request_retire (void);
       bool can_retire (void) const;
 
-      // guarded by m_task_mutex
+      // guarded by m_task_mutex. between two tasks it holds the slot of the finished one, for this worker alone
       unique_slot m_slot;
 
       // accessed only by the worker thread
@@ -1069,9 +1072,8 @@ namespace cubthread
       }
 
     completed_task_count = m_completed_task_count;
-    bool has_queued_task = has_queued_task_unlocked ();
     bool has_aged_queued_task = has_aged_regular_task_unlocked (now);
-    auto decision = tracker.observe (now, has_queued_task, m_completed_task_count, has_aged_queued_task,
+    auto decision = tracker.observe (now, has_waiting_work (ulock), m_completed_task_count, has_aged_queued_task,
 				     has_retirable_regular_worker_unlocked ());
     decision.request_worker_expansion = has_unstaffed_regular_task_unlocked (now);
     return decision;
@@ -1083,7 +1085,7 @@ namespace cubthread
   {
     std::unique_lock<std::mutex> ulock (this->m_core_mutex);
 
-    if (!this->m_parent_pool->is_running () || !has_queued_task_unlocked ()
+    if (!this->m_parent_pool->is_running () || !has_waiting_work (ulock)
 	|| m_completed_task_count != completed_task_count)
       {
 	return false;
@@ -1170,6 +1172,13 @@ namespace cubthread
   {
     assert (task_p != nullptr);
 
+    // in the queue it is a regular task: a lock owner is let in at once or not at all
+    const bool is_lock_owner = options.admission == task_admission::lock_owner;
+    if (is_lock_owner)
+      {
+	options.admission = task_admission::regular;
+      }
+
     wrapped_task task_ref (task_p, options);
     std::unique_lock<std::mutex> ulock (this->m_core_mutex);
 
@@ -1181,10 +1190,18 @@ namespace cubthread
 	return;
       }
 
+    if (is_lock_owner && try_dispatch_lock_owner (task_ref, ulock))
+      {
+	return;
+      }
+
     // blocking continuations are kept in their own FIFO. the capacity granted by their admission is therefore
     // consumed by a continuation itself, rather than by unrelated regular work that may block its caller.
     enqueue_task (std::move (task_ref));
-    (void) try_dispatch_queued_task (ulock, worker_reservation_mode::normal);
+    if (!try_dispatch_queued_task (ulock, worker_reservation_mode::normal) && needs_worker_at_once_unlocked ())
+      {
+	(void) try_expand_for_queued_task (ulock);
+      }
   }
 
   template <stats_t Stats>
@@ -1275,7 +1292,7 @@ namespace cubthread
   template <stats_t Stats>
   std::optional<std::pair<typename worker_pool_elastic<Stats>::wrapped_task, typename worker_pool_elastic<Stats>::unique_slot>>
       worker_pool_elastic<Stats>::core_elastic::get_task_and_slot_or_become_available (worker &worker_arg,
-	  bool completed_task)
+	  bool completed_task, unique_slot finished_slot)
   {
     std::unique_lock<std::mutex> ulock (this->m_core_mutex);
 
@@ -1286,6 +1303,18 @@ namespace cubthread
 
     worker_elastic *worker_p = static_cast<worker_elastic *> (&worker_arg);
 
+    if (finished_slot)
+      {
+	// given back and taken again for a queued task under one hold of the core mutex: another worker woken for that
+	// task would leave this one without a slot, at the cost of two thread switches for each task
+	release_slot (std::move (finished_slot), ulock);
+	if (must_retire_unlocked (worker_p))
+	  {
+	    // this worker leaves the queued tasks to the others
+	    adjust_workers (ulock);
+	  }
+      }
+
     if (!this->m_parent_pool->is_running ())
       {
 	this->m_available_workers.push_back (&worker_arg);
@@ -1293,11 +1322,7 @@ namespace cubthread
 	return std::nullopt;
       }
 
-    bool has_blocking_continuation = !m_blocking_continuation_queue.empty ();
-    std::size_t target_worker_count = get_target_regular_worker_count ();
-    bool is_excess_worker = get_active_regular_worker_count () > target_worker_count;
-    if (!has_blocking_continuation && (worker_p->m_blocking_continuation_only || is_excess_worker)
-	&& worker_p->can_retire ())
+    if (must_retire_unlocked (worker_p))
       {
 	worker_p->m_replace_with_regular_on_retire = worker_p->m_blocking_continuation_only
 	    && !this->m_task_queue.empty ();
@@ -1312,6 +1337,9 @@ namespace cubthread
 	unique_slot slot = acquire_slot (admission, ulock);
 	if (slot)
 	  {
+	    m_thread_start_failed = false;
+	    // a slot given back without waking a worker can be free beside the tasks that remain
+	    adjust_workers (ulock);
 	    return std::optional<std::pair<wrapped_task, unique_slot>> (std::in_place, std::move (queued_task), std::move (slot));
 	  }
 
@@ -1426,7 +1454,7 @@ namespace cubthread
       worker_reservation_mode reservation_mode)
   {
     // the regular target is a steady-state limit and may temporarily trail active workers after asynchronous shrink.
-    // only a controller-issued stall recovery dispatch may bypass it; the pool-wide ceilings below always apply.
+    // only a stall recovery dispatch may bypass it; the pool-wide ceilings below always apply.
     if (admission == task_admission::regular
 	&& reservation_mode == worker_reservation_mode::normal
 	&& get_active_regular_worker_count () >= get_target_regular_worker_count ())
@@ -1692,6 +1720,15 @@ namespace cubthread
 
   template <stats_t Stats>
   bool
+  worker_pool_elastic<Stats>::core_elastic::has_waiting_work (std::unique_lock<std::mutex> &ulock)
+  {
+    // a slot waiter is waiting work: it can trigger stall expansion and holds off idle shrink. the aged-queue and
+    // unstaffed-queue paths still need a queued task, since a slot waiter was already admitted
+    return has_queued_task_unlocked () || m_slots.has_waiter (ulock);
+  }
+
+  template <stats_t Stats>
+  bool
   worker_pool_elastic<Stats>::core_elastic::has_aged_regular_task_unlocked (
 	  std::chrono::steady_clock::time_point now)
   {
@@ -1718,6 +1755,18 @@ namespace cubthread
     return now - this->m_task_queue.front ().get_submission_time () >= QUEUED_TASK_WAIT_TIMEOUT;
   }
 
+  // every worker of the core lost its slot in a wait that outlasted the steal threshold, so the task need not age too.
+  // unless it retires, the worker added for it must lose its slot before the next one, which bounds the growth.
+  template <stats_t Stats>
+  bool
+  worker_pool_elastic<Stats>::core_elastic::needs_worker_at_once_unlocked (void)
+  {
+    // more means that the end of a wait was not counted
+    assert (m_slots.slotless_wait_count () <= m_reserved_worker_count - m_retiring_worker_count);
+    return m_blocking_continuation_queue.empty () && !this->m_task_queue.empty () && m_slots.available_slots () > 0
+	   && m_slots.slotless_wait_count () == m_reserved_worker_count - m_retiring_worker_count;
+  }
+
   template <stats_t Stats>
   bool
   worker_pool_elastic<Stats>::core_elastic::has_retirable_regular_worker_unlocked (void) const
@@ -1727,6 +1776,16 @@ namespace cubthread
       worker_elastic *worker = static_cast<worker_elastic *> (worker_p);
       return !worker->m_blocking_continuation_only && worker->can_retire ();
     });
+  }
+
+  // whether a worker that finished its task retires instead of taking another one
+  template <stats_t Stats>
+  bool
+  worker_pool_elastic<Stats>::core_elastic::must_retire_unlocked (const worker_elastic *worker_p) const
+  {
+    return m_blocking_continuation_queue.empty () && worker_p->can_retire ()
+	   && (worker_p->m_blocking_continuation_only
+	       || get_active_regular_worker_count () > get_target_regular_worker_count ());
   }
 
   template <stats_t Stats>
@@ -1783,7 +1842,8 @@ namespace cubthread
   {
     assert (ulock.owns_lock ());
 
-    if (!this->m_parent_pool->is_running () || !has_queued_task_unlocked ())
+    // with no queued task, the slot added below goes to an entry waiting to take a slot again
+    if (!this->m_parent_pool->is_running () || !has_waiting_work (ulock))
       {
 	return false;
       }
@@ -1873,6 +1933,41 @@ namespace cubthread
 	m_slots.adjust_concurrency (get_target_slot_count (), ulock);
       }
     return false;
+  }
+
+  // runs the task ahead of the queued ones, over the concurrency target if the core has no free slot: while it waited,
+  // the waiters of the lock would wait too. it takes a regular worker, as the continuation reserve must stay for the
+  // callbacks that a lock holder may wait for. returns false, with the task untouched, when there is no worker.
+  template <stats_t Stats>
+  bool
+  worker_pool_elastic<Stats>::core_elastic::try_dispatch_lock_owner (wrapped_task &task_ref,
+      std::unique_lock<std::mutex> &ulock)
+  {
+    assert (ulock.owns_lock ());
+
+    const bool is_at_worker_target = get_active_regular_worker_count () >= get_target_regular_worker_count ();
+    bool reserved_new_worker = false;
+    worker_elastic *worker_p = get_or_make_available_worker (task_admission::regular,
+			       worker_reservation_mode::stall_recovery, &reserved_new_worker);
+    if (worker_p == nullptr)
+      {
+	return false;
+      }
+
+    unique_slot slot = m_slots.try_acquire_slot (ulock);
+    if (!slot)
+      {
+	slot = m_slots.acquire_temporary_slot (ulock);
+      }
+
+    if (try_execute_task_with_slot (worker_p, std::move (task_ref), std::move (slot), ulock)
+	&& reserved_new_worker && is_at_worker_target)
+      {
+	// as in try_expand_for_queued_task (): the worker over the target becomes ordinary capacity
+	++m_worker_capacity_count;
+      }
+    // on failure the task is back in the queue
+    return true;
   }
 
   template <stats_t Stats>
@@ -2021,12 +2116,13 @@ namespace cubthread
     std::unique_lock<std::mutex> ulock (this->m_task_mutex, std::defer_lock);
     bool completed_task = m_completed_task;
     m_completed_task = false;
+    unique_slot finished_slot = std::move (m_slot);
 
     if (!this->m_stop && !m_retire_requested.load (std::memory_order_acquire))
       {
 	std::optional<std::pair<wrapped_task, unique_slot>> queued =
 		    static_cast<core_elastic *> (this->m_parent_core)->get_task_and_slot_or_become_available (*this,
-			completed_task);
+			completed_task, std::move (finished_slot));
 	if (queued.has_value ())
 	  {
 	    // stats: found in queue
@@ -2072,6 +2168,10 @@ namespace cubthread
       }
     else if (this->m_stop)
       {
+	if (finished_slot)
+	  {
+	    finished_slot->return_to_pool (std::move (finished_slot));
+	  }
 	// keep this worker visible to the core while it is stopping
 	static_cast<core_elastic *> (this->m_parent_core)->become_available (*this);
 
@@ -2081,6 +2181,7 @@ namespace cubthread
       {
 	// retiring worker was already removed from the available list by the core.
 	assert (m_retire_requested.load (std::memory_order_acquire));
+	assert (!finished_slot);
 	ulock.lock ();
       }
 
@@ -2171,12 +2272,14 @@ namespace cubthread
   {
     m_completed_task = true;
 
-    // return the slot to the pool
-    if (this->m_context_p->m_slot)
+    unique_slot slot = std::move (this->m_context_p->m_slot);
+    if (slot && slot->get_owner_pool () != slot->get_holder_pool ())
       {
-	this->m_context_p->m_slot->return_to_pool (std::move (this->m_context_p->m_slot));
-	this->m_context_p->m_slot = nullptr;
+	// borrowed: the core it belongs to comes first
+	slot->return_to_pool (std::move (slot));
       }
+    // get_new_task () gives the core's own slot back, with the queue in sight
+    m_slot = std::move (slot);
   }
 
 } // namespace cubthread

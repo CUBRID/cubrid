@@ -489,7 +489,7 @@ log_rv_get_log_rec_redo_data<LOG_REC_UNDOREDO> (THREAD_ENTRY *thread_p, log_rv_r
 	}
       redo_context.m_reader.align ();
       return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv,
-	     redo_context.m_undo_zip.data_length, redo_context.m_undo_zip.log_data,
+	     record_info.m_logrec.data.rcvindex, redo_context.m_undo_zip.data_length, redo_context.m_undo_zip.log_data,
 	     redo_context.m_redo_zip);
     }
   else
@@ -505,7 +505,7 @@ log_rv_get_log_rec_redo_data<LOG_REC_UNDOREDO> (THREAD_ENTRY *thread_p, log_rv_r
 	  return ER_FAILED;
 	}
       redo_context.m_reader.align ();
-      return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv, 0, nullptr,
+      return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv, RV_NOT_DEFINED, 0, nullptr,
 	     redo_context.m_redo_zip);
     }
 }
@@ -525,7 +525,7 @@ inline int
 log_rv_get_log_rec_redo_data<LOG_REC_MVCC_REDO> (THREAD_ENTRY *thread_p, log_rv_redo_context &redo_context,
     const log_rv_redo_rec_info<LOG_REC_MVCC_REDO> &log_rec, log_rcv &rcv)
 {
-  return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv, 0, nullptr,
+  return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv, RV_NOT_DEFINED, 0, nullptr,
 	 redo_context.m_redo_zip);
 }
 
@@ -534,7 +534,7 @@ inline int
 log_rv_get_log_rec_redo_data<LOG_REC_REDO> (THREAD_ENTRY *thread_p, log_rv_redo_context &redo_context,
     const log_rv_redo_rec_info<LOG_REC_REDO> &log_rec, log_rcv &rcv)
 {
-  return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv, 0, nullptr,
+  return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv, RV_NOT_DEFINED, 0, nullptr,
 	 redo_context.m_redo_zip);
 }
 
@@ -543,7 +543,7 @@ inline int
 log_rv_get_log_rec_redo_data<LOG_REC_RUN_POSTPONE> (THREAD_ENTRY *thread_p, log_rv_redo_context &redo_context,
     const log_rv_redo_rec_info<LOG_REC_RUN_POSTPONE> &log_rec, log_rcv &rcv)
 {
-  return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv, 0, nullptr,
+  return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv, RV_NOT_DEFINED, 0, nullptr,
 	 redo_context.m_redo_zip);
 }
 
@@ -552,7 +552,7 @@ inline int
 log_rv_get_log_rec_redo_data<LOG_REC_COMPENSATE> (THREAD_ENTRY *thread_p, log_rv_redo_context &redo_context,
     const log_rv_redo_rec_info<LOG_REC_COMPENSATE> &log_rec, log_rcv &rcv)
 {
-  return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv, 0, nullptr,
+  return log_rv_get_unzip_and_diff_redo_log_data (thread_p, redo_context.m_reader, &rcv, RV_NOT_DEFINED, 0, nullptr,
 	 redo_context.m_redo_zip);
 }
 

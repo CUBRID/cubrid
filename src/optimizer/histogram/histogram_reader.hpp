@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,12 +36,12 @@ namespace hist
 {
 
 // ---- Flat binary layout v2 (LE) ----
-// [Header(48B)] [MCV area] [Buckets area] [String blob....]
+// [Header(56B)] [MCV area] [Buckets area] [String blob....]
 //
 // format: MCVs (most common values) live in their own section, separate from the
 // equi-depth histogram buckets which now hold ONLY the non-MCV non-null distribution.
 //
-// Header (fixed, 48B; fields read/written little-endian via OR_*):
+// Header (fixed, 56B; fields read/written little-endian via OR_*):
 //   magic          : 'HST2' (4B) @0
 //   version        : u32    (2) @4
 //   nmcv           : u32       @8    number of MCV entries
@@ -53,6 +52,8 @@ namespace hist
 //   reserved       : u32       @28   (0, alignment)
 //   total_rows     : int64     @32   population rows incl nulls
 //   null_frequency : double    @40   nulls / total_rows
+//   nonmcv_ndv_raw : int64     @48   sum of the bucket NDV estimates before they were scaled to the
+//                                    column's NDV (the bucket records hold the scaled ones)
 //
 // MCV area (nmcv * MCV_RECORD_SIZE):
 //   For each i in [0, nmcv):  (sorted by value ascending)
@@ -87,7 +88,8 @@ namespace hist
     HV2_PRECISION  = 28,
     HV2_TOTAL_ROWS = 32,
     HV2_NULL_FREQ  = 40,
-    HEADER_V2_SIZE = 48
+    HV2_NONMCV_NDV_RAW = 48,
+    HEADER_V2_SIZE = 56
   };
 
   class HistogramReader
@@ -141,6 +143,18 @@ namespace hist
       {
 	compute_aggregates ();
 	return nonmcv_distinct_;
+      }
+      /* the non-MCV distinct count an equality join divides by: the bucket NDVs as they were estimated, before
+       * they were scaled to the column's NDV, when that sum is the smaller one.  Scaling a sum down undoes the
+       * bucket estimates growing toward the row count for a column with a few rows a value in a large table
+       * (CBRD-28765), and the join keeps it.  Scaling a sum up makes the NDV closer to the truth, but for a
+       * foreign key whose rows crowd on the same parents in the tables it joins, the uniform estimate then
+       * falls far below the rows the join returns (CBRD-29028), so the join keeps the estimate it had before.
+       * An equality to a constant uses nonmcv_distinct (). */
+      std::int64_t nonmcv_distinct_for_join () const noexcept
+      {
+	const std::int64_t scaled = nonmcv_distinct ();
+	return (nonmcv_ndv_raw_ >= 1 && nonmcv_ndv_raw_ < scaled) ? nonmcv_ndv_raw_ : scaled;
       }
       /* sum of MCV population frequencies (fraction of all rows) */
       double mcv_total_frequency() const noexcept
@@ -255,6 +269,7 @@ namespace hist
 
       std::int64_t total_rows_hdr_   = 0;
       double       null_freq_        = 0.0;
+      std::int64_t nonmcv_ndv_raw_   = 0;	/* header nonmcv_ndv_raw */
       /* computed on first use, not by reset (): a probe that needs neither (an equality that hits
        * an MCV, a range bound) does not pay a pass over every bucket and MCV */
       void compute_aggregates () const noexcept;
