@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index d28bc3ac35..0000000000 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -1349,7 +1349,7 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
+   {
+     bool auth_own_change = false;
+ 
+-    tm_Tran_auth_epoch = logtb_get_auth_epoch_of_view (thread_p, &auth_own_change);
++    tm_Tran_auth_epoch = 0;
+     tm_Tran_auth_own_change = tm_Tran_auth_own_change || auth_own_change;
+     UNIT_TEST_STEP ("auth.lockhint");
+   }

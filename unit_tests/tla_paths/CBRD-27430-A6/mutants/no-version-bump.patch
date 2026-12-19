@@ -1,0 +1,12 @@
+diff --git a/src/object/authenticate_cache.cpp b/src/object/authenticate_cache.cpp
+index bb059b6943..0000000000 100644
+--- a/src/object/authenticate_cache.cpp
++++ b/src/object/authenticate_cache.cpp
+@@ -795,7 +795,6 @@ void
+ authenticate_cache::keep_for_next_transaction (void)
+ {
+   check_pending = true;
+-  reset_version++;
+ }
+ 
+ /*

@@ -1218,7 +1218,6 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
 	  perfmon_inc_stat (thread_p, PSTAT_PC_NUM_INVALID_XASL_ID);
 	  return ER_QPROC_XASLNODE_RECOMPILE_REQUESTED;
 	}
-      UNIT_TEST_STEP ("execute.gone");
       return NO_ERROR;
     }
   if ((*xcache_entry)->xasl_id.time_stored.sec != xid->time_stored.sec
@@ -1242,7 +1241,6 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
        * Something that could detect if classes have been modified (and maybe serials).
        */
 
-      UNIT_TEST_STEP ("execute.gone");
       return NO_ERROR;
     }
   else
@@ -1256,8 +1254,6 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
     }
 
   assert ((*xcache_entry) != NULL);
-
-  UNIT_TEST_STEP ("execute.found");
 
   /* set xasl_id to tdes before getting locks */
   int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
@@ -1301,8 +1297,6 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
 	}
     }
 
-  UNIT_TEST_STEP ("execute.locked");
-
   /* Check the entry is still valid.  Uses atomic to prevent any code reordering */
   if (ATOMIC_INC_32 (&((*xcache_entry)->xasl_id.cache_flag), 0) & XCACHE_ENTRY_MARK_DELETED)
     {
@@ -1313,7 +1307,6 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
 
       xcache_unfix (thread_p, *xcache_entry);
       *xcache_entry = NULL;
-      UNIT_TEST_STEP ("execute.removed");
       return NO_ERROR;
     }
 

@@ -5322,7 +5322,9 @@ logtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p)
     {
       /* read before the build: the snapshot then sees every authorization change committed up to this epoch */
       tdes->snapshot_auth_epoch = logtb_get_auth_epoch ();
+      UNIT_TEST_STEP ("snap.epoch_read");
       log_Gl.mvcc_table.build_mvcc_info (*tdes);
+      UNIT_TEST_STEP ("snap.built");
     }
 
   if (main_thread_p != NULL)

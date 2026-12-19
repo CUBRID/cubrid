@@ -5827,8 +5827,9 @@ static void
 log_publish_commit (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
   logtb_complete_mvcc (thread_p, tdes, true);
-  UNIT_TEST_STEP ("revoke.committed");
+  UNIT_TEST_STEP ("revoke.mvcc");
   logtb_move_auth_epoch_on_commit (tdes);
+  UNIT_TEST_STEP ("revoke.epoch");
 }
 
 /*
@@ -5917,7 +5918,6 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	      log_publish_commit (thread_p, tdes);
 	    }
 	  log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
-	  UNIT_TEST_STEP ("revoke.cleaned");
 
 	  /* Release the space saved for undo only after the commit log is appended. A log that reuses the space after
 	   * this point has a larger LSA than the commit log, so it cannot reach the disk without the commit log, and
@@ -5951,7 +5951,6 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	      log_publish_commit (thread_p, tdes);
 	    }
 	  log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
-	  UNIT_TEST_STEP ("revoke.cleaned");
 
 	  /* Postpone appending replication and commit log, the writeset dependency and publish, and releasing locks
 	   * to log_complete_for_2pc.

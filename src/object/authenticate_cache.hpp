@@ -167,6 +167,14 @@ class authenticate_cache
     {
       return reset_version;
     }
+    INT64 get_kept_epoch (void) const
+    {
+      return kept_epoch;
+    }
+    bool is_check_pending (void) const
+    {
+      return check_pending;
+    }
 
     void remove_user_cache (MOP user);
     void reset_user_cache (void);

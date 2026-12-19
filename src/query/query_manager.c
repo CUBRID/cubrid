@@ -1165,7 +1165,6 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
 		  xasl_stream_get_stmt_info (cache_entry_p->stream.buffer, *stream->stmt_info);
 		}
 	      xcache_unfix (thread_p, cache_entry_p);
-	      UNIT_TEST_STEP ("prepare.inserted");
 	      goto exit_on_end;
 	    }
 	}
@@ -1238,7 +1237,6 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
     }
   XASL_ID_COPY (stream->xasl_id, &cache_entry_p->xasl_id);
   xcache_unfix (thread_p, cache_entry_p);
-  UNIT_TEST_STEP ("prepare.inserted");
 
 exit_on_end:
 

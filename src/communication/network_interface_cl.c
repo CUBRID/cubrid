@@ -1351,6 +1351,7 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
 
     tm_Tran_auth_epoch = logtb_get_auth_epoch_of_view (thread_p, &auth_own_change);
     tm_Tran_auth_own_change = tm_Tran_auth_own_change || auth_own_change;
+    UNIT_TEST_STEP ("auth.lockhint");
   }
 #endif /* SERVER_MODE */
 
