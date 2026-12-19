@@ -1285,7 +1285,7 @@ TEST (OosServerTest, ReplicaRowFailureRollsBackItsAppliedOosItem)
   const int error = xlocator_repl_force (thread_p, area, &reply);
   EXPECT_NE (error, NO_ERROR);
   EXPECT_NE (error, ER_LC_PARTIALLY_FAILED_TO_FLUSH);
-  EXPECT_NE (std::string (er_msg ()).find ("not enough OOS OIDs"), std::string::npos) << er_msg ();
+  EXPECT_NE (std::string (er_msg ()).find ("OOS OID count does not match"), std::string::npos) << er_msg ();
   EXPECT_EQ (get_current_tdes ()->topops.last, original_depth);
   EXPECT_TRUE (thread_p->oos_oids.empty ());
   er_clear ();
