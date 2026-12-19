@@ -4747,6 +4747,9 @@ csql_server_request_begin (const CSQL_SERVER_EXEC_OPTS * opts, FILE * out_fp, FI
   csql_Row_count = 0;
   csql_Num_failures = 0;
   csql_server_apply_column_widths (opts->column_widths);
+  /* the lexer's line is the thread's: a request's text is counted from its first line, as the csql process counted
+   * its only -c or -i text */
+  csql_yyset_lineno (1);
 }
 
 static void
