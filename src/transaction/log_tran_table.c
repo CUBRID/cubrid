@@ -7185,10 +7185,18 @@ int
 xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill_user_p, char *kill_host_p,
 			int kill_pid)
 {
-  const char *slam_progname_p;	/* Client program name for tran */
   const char *slam_user_p;	/* Client user name for tran */
   const char *slam_host_p;	/* Client host for tran */
+  char slam_user_buf[DB_MAX_USER_LENGTH];
+  char slam_host_buf[MAXHOSTNAMELEN];
   int slam_pid;			/* Client process id for tran */
+  int slam_client_id;
+  TRANID slam_trid;
+  int target_client_id = -1;
+  TRANID target_trid = NULL_TRANID;
+  bool active;
+  bool user_host_match;
+  bool same_occupant;
   bool signaled = false;
   int error_code = NO_ERROR;
   bool killed = false;
@@ -7217,8 +7225,37 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
   signaled = false;
   for (i = 0; i < LOGTB_RETRY_SLAM_MAX_TIMES && error_code == NO_ERROR && !killed; i++)
     {
-      if (logtb_find_client_name_host_pid (kill_tran_index, &slam_progname_p, &slam_user_p, &slam_host_p, &slam_pid) !=
-	  NO_ERROR)
+      LOG_TDES *tdes;
+
+      active = false;
+      user_host_match = false;
+      slam_pid = -1;
+      slam_client_id = -1;
+      slam_trid = NULL_TRANID;
+      slam_user_buf[0] = '\0';
+      slam_host_buf[0] = '\0';
+
+      TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+      tdes = (log_Gl.trantable.area != NULL) ? LOG_FIND_TDES (kill_tran_index) : NULL;
+      if (tdes != NULL && tdes->trid != NULL_TRANID)
+	{
+	  active = true;
+	  slam_trid = tdes->trid;
+	  slam_client_id = tdes->client_id;
+	  slam_user_p = tdes->client.get_db_user ();
+	  slam_host_p = tdes->client.get_host_name ();
+	  slam_pid = tdes->client.process_id;
+	  user_host_match = (kill_pid == slam_pid && strcmp (kill_user_p, slam_user_p) == 0
+			     && strcmp (kill_host_p, slam_host_p) == 0);
+	  if (!user_host_match && !signaled)
+	    {
+	      snprintf (slam_user_buf, sizeof (slam_user_buf), "%s", slam_user_p);
+	      snprintf (slam_host_buf, sizeof (slam_host_buf), "%s", slam_host_p);
+	    }
+	}
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (!active)
 	{
 	  if (signaled == false)
 	    {
@@ -7233,23 +7270,30 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
 	  break;
 	}
 
-      if (kill_pid == slam_pid && strcmp (kill_user_p, slam_user_p) == 0 && strcmp (kill_host_p, slam_host_p) == 0)
+      if (signaled)
 	{
+	  /* Multiple local sessions can share cub_server's PID; stop once another client reuses the slot. */
+	  same_occupant = user_host_match
+	    && (target_client_id >= 0 ? slam_client_id == target_client_id : slam_trid == target_trid);
+	  if (!same_occupant)
+	    {
+	      killed = true;
+	      break;
+	    }
+	  logtb_slam_transaction (thread_p, kill_tran_index, LOGTB_SLAM_WAIT_SECONDS);
+	}
+      else if (user_host_match)
+	{
+	  target_client_id = slam_client_id;
+	  target_trid = slam_trid;
 	  logtb_slam_transaction (thread_p, kill_tran_index, LOGTB_SLAM_WAIT_SECONDS);
 	  signaled = true;
 	}
       else
 	{
-	  if (signaled == false)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_KILL_DOES_NOTMATCH, 8, kill_tran_index, kill_user_p,
-		      kill_host_p, kill_pid, kill_tran_index, slam_user_p, slam_host_p, slam_pid);
-	      error_code = ER_CSS_KILL_DOES_NOTMATCH;
-	    }
-	  else
-	    {
-	      killed = true;
-	    }
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_KILL_DOES_NOTMATCH, 8, kill_tran_index, kill_user_p,
+		  kill_host_p, kill_pid, kill_tran_index, slam_user_buf, slam_host_buf, slam_pid);
+	  error_code = ER_CSS_KILL_DOES_NOTMATCH;
 	  break;
 	}
       thread_sleep_for (std::chrono::seconds (1));
