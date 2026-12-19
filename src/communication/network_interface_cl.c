@@ -1898,10 +1898,21 @@ log_set_interrupt (int set)
 int
 log_checkpoint (void)
 {
+#if defined (SERVER_MODE)
+  RETURN_IF_STMT_FAIL_REFUSED (NET_SERVER_LOG_CHECKPOINT, er_errid ());
+  THREAD_ENTRY *thread_p = enter_server (NET_SERVER_LOG_CHECKPOINT);
+
+  log_wakeup_checkpoint_daemon ();
+
+  exit_server (*thread_p);
+
+  return NO_ERROR;
+#else
   /* Cannot run in standalone mode */
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_IN_STANDALONE, 1, "checkpoint");
 
   return ER_NOT_IN_STANDALONE;
+#endif
 }
 
 /*
