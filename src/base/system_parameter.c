@@ -13629,26 +13629,25 @@ sysprm_print_parameters_for_qry_string (void)
 #if defined (SERVER_MODE)
       if (csc_bracket_is_active () && !db_on_server)
 	{
-	  /* the folded client half: print the value of this thread's session, if it differs from the default value
-	   * (the process value is another session's or nobody's). The CS client printed no other parameter: only a
-	   * value set apart from the default on the client was printed (PRM_DIFFERENT), which a value read from the
-	   * configuration is not */
+	  /* the folded client half prints what the CS client printed: a value that differs from the default value
+	   * (PRM_DIFFERENT, which every change of a client value updates, the configuration's too). The value of this
+	   * thread's session if it has one (the process value is another session's or nobody's), else the process's */
 	  SESSION_PARAM *sprm = sysprm_get_session_value ((PARAM_ID) i, true);
+	  SYSPRM_PARAM client_prm = *GET_PRM (i);
+
 	  if (sprm != NULL)
 	    {
-	      SYSPRM_PARAM session_prm = *GET_PRM (i);
+	      client_prm.value.v = sprm->value;
+	    }
+	  if (PRM_IS_FOR_QRY_STRING (&client_prm) && sysprm_compare_values (&client_prm) != 0)
+	    {
+	      n = prm_print (&client_prm, ptr, len, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
+	      ptr += n;
+	      len -= n;
 
-	      session_prm.value.v = sprm->value;
-	      if (PRM_IS_FOR_QRY_STRING (&session_prm) && sysprm_compare_values (&session_prm) != 0)
-		{
-		  n = prm_print (&session_prm, ptr, len, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
-		  ptr += n;
-		  len -= n;
-
-		  *ptr++ = ';';
-		  len--;
-		  assert (len > 0);
-		}
+	      *ptr++ = ';';
+	      len--;
+	      assert (len > 0);
 	    }
 	  continue;
 	}
