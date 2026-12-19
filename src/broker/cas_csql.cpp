@@ -72,7 +72,6 @@
 #include "adoption.hpp"
 #include "network.h"
 #include "network_interface_sr.h"
-#include "fault_injection.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -128,7 +127,6 @@ class csql_hangup_watch
 
 	    if (poll (pfd, 2, -1) > 0 && (pfd[0].revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0)
 	      {
-		UNIT_TEST_STEP (site);
 		interrupt (tran_index, client_id);
 	      }
 	  });
@@ -268,30 +266,9 @@ struct csql_tool_wire
   std::recursive_mutex mutex;
   bool gave_up = false;		/* an answer was not read, or a frame not sent */
   bool torn = false;		/* a frame may have gone out in part */
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  ~csql_tool_wire ();
-#endif
 };
 
 static thread_local csql_tool_wire *csql_Wire = nullptr;
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* the file operation this thread asks its tool for (bridge_csql_asked) */
-static thread_local int csql_Asked_op = 0;
-static thread_local int csql_Asked_handle = -1;
-static thread_local const char *csql_Asked_path = NULL;
-
-/* the last state of the wire this thread's request ended with (bridge_csql_wire_end): the wire is a local of
- * fn_csql_request, gone once the request returns */
-static thread_local bool csql_Wire_end_gave_up = false;
-static thread_local bool csql_Wire_end_torn = false;
-
-csql_tool_wire::~csql_tool_wire ()
-{
-  csql_Wire_end_gave_up = gave_up;
-  csql_Wire_end_torn = torn;
-}
-#endif
 
 /* wait for the tool's side of the connection; false when the request was interrupted meanwhile (the tool hung up,
  * a kill, the server stopping): a tool that is stopped does not hold the request */
@@ -306,10 +283,6 @@ csql_wire_wait (csql_tool_wire *w, short events)
       struct pollfd pfd = { w->fd, events, 0 };
       int n = poll (&pfd, 1, 1000);
 
-      if (n > 0 && UNIT_TEST_CHOICE ("toolwire.not_ready", w, false))
-	{
-	  n = 0;		/* what was polled for comes just after the poll's second */
-	}
       if (n > 0)
 	{
 	  return true;
@@ -333,13 +306,11 @@ csql_wire_send (csql_tool_wire *w, const struct iovec *part, int parts)
     {
       return false;
     }
-  UNIT_TEST_STEP ("toolwire.head");
   for (int i = 0; i < parts; i++)
     {
       for (size_t done = 0; done < part[i].iov_len;)
 	{
-	  ssize_t n = UNIT_TEST_CHOICE ("toolwire.no_room", w, false) ? (errno = EAGAIN, -1)
-		      : send (w->fd, (const char *) part[i].iov_base + done, part[i].iov_len - done, MSG_DONTWAIT | MSG_NOSIGNAL);
+	  ssize_t n = send (w->fd, (const char *) part[i].iov_base + done, part[i].iov_len - done, MSG_DONTWAIT | MSG_NOSIGNAL);
 
 	  if (n > 0)
 	    {
@@ -352,7 +323,6 @@ csql_wire_send (csql_tool_wire *w, const struct iovec *part, int parts)
 	    }
 	}
     }
-  UNIT_TEST_STEP ("toolwire.sent");
   return true;
 }
 
@@ -394,44 +364,6 @@ csql_tool_lost (void)
   std::lock_guard<std::recursive_mutex> hold (csql_Wire->mutex);
   return csql_Wire->gave_up;
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* the wire's state, read by a thread that does not use it: is its mutex held, was it given up, may a frame have
- * gone out in part */
-void
-bridge_csql_wire_state (void *wire, bool *held, bool *gave_up, bool *torn)
-{
-  csql_tool_wire *w = (csql_tool_wire *) wire;
-
-  *held = !w->mutex.try_lock ();
-  if (!*held)
-    {
-      w->mutex.unlock ();
-    }
-  *gave_up = w->gave_up;
-  *torn = w->torn;
-}
-
-/* the state the calling thread's last wire ended with, read once its request returned */
-void
-bridge_csql_wire_end (bool *gave_up, bool *torn)
-{
-  *gave_up = csql_Wire_end_gave_up;
-  *torn = csql_Wire_end_torn;
-}
-#endif
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* the file operation the calling thread asks its tool for, read at its toolwire.want */
-void
-bridge_csql_asked (int *op, int *handle, const char **path)
-{
-  *op = csql_Asked_op;
-  *handle = csql_Asked_handle;
-  *path = csql_Asked_path;
-}
-#endif
-
 /* a thread the utility starts takes the wire of the thread that starts it */
 void *
 csql_tool_wire_of_thread (void)
@@ -496,15 +428,7 @@ csql_tool_file_op (int op, int handle, int arg1, int arg2, INT64 offset, const v
   put_int ((int) (offset & 0xffffffff));
   assert (p == frame + sizeof (frame));
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  csql_Asked_op = op;
-  csql_Asked_handle = handle;
-  csql_Asked_path = (op == CAS_CSQL_FILE_READ || op == CAS_CSQL_FILE_WRITE || op == CAS_CSQL_FILE_CLOSE)
-		    ? NULL : (const char *) data;
-#endif
-  UNIT_TEST_STEP ("toolwire.want");
   std::lock_guard<std::recursive_mutex> hold (w->mutex);
-  UNIT_TEST_STEP ("toolwire.locked");
   if (!csql_wire_send (w, parts, 3) || !csql_wire_recv (w, head, sizeof (head))
       || !csql_wire_recv (w, (char *) &status, sizeof (status)))
     {
@@ -553,9 +477,7 @@ csql_send_partial (SOCKET fd, csql_chunk_vec &chunks)
   if (csql_Wire != nullptr)
     {
       const struct iovec part = { &frame[0], frame.size () };
-      UNIT_TEST_STEP ("toolwire.out");
       std::lock_guard<std::recursive_mutex> hold (csql_Wire->mutex);
-      UNIT_TEST_STEP ("toolwire.locked");
 
       if (csql_Wire->gave_up && !csql_Wire->torn)
 	{
@@ -563,12 +485,10 @@ csql_send_partial (SOCKET fd, csql_chunk_vec &chunks)
 	}
       chunks.clear ();
       const bool sent = csql_wire_send (csql_Wire, &part, 1);
-      UNIT_TEST_STEP ("cancel.partial.sent");
       return sent;
     }
   chunks.clear ();
   const bool sent = net_write_stream (fd, frame.data (), (int) frame.size ()) == 0;
-  UNIT_TEST_STEP ("cancel.partial.sent");
   return sent;
 }
 
@@ -584,8 +504,7 @@ csql_capture_write (void *cookie, const char *buf, size_t size)
     }
   if (size > 0 && !*cap->overflow)
     {
-      if (!cap->chunks->empty () && !IS_INVALID_SOCKET (cap->fd)
-	  && (*cap->total + size > CSQL_CAPTURE_FLUSH || UNIT_TEST_CHOICE ("cancel.partial.now", cap, false)))
+      if (!cap->chunks->empty () && !IS_INVALID_SOCKET (cap->fd) && *cap->total + size > CSQL_CAPTURE_FLUSH)
 	{
 	  if (!csql_send_partial (cap->fd, *cap->chunks))
 	    {
@@ -824,7 +743,6 @@ csql_arg_str_ok (void *arg, char **value, int *size)
 static void
 csql_reply_chunks (T_NET_BUF *net_buf, int status, const csql_chunk_vec &chunks)
 {
-  UNIT_TEST_STEP ("toolwire.reply");	/* the request's last reply, which the dispatcher writes */
   net_buf_cp_int (net_buf, 0, NULL);	/* result code */
   net_buf_cp_int (net_buf, status, NULL);
   /* the thin client's exit paths mirror the fat client's

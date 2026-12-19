@@ -83,7 +83,6 @@
 #include "connection_sr.h"
 #include "adoption.hpp"
 #include "network_interface_sr.h"	// for net_server_wakeup_workers
-#include "fault_injection.h"	// for UNIT_TEST_STEP
 #include "intl_support.h"
 #include "server_support.h"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
@@ -1592,50 +1591,9 @@ css_wake_session_of_tran (int tran_index, int client_id)
 {
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
 
-  UNIT_TEST_STEP ("kill.shut");
   (void) logtb_set_tran_index_interrupt (thread_p, tran_index, true);
-  UNIT_TEST_STEP ("kill.woke");
   net_server_wakeup_workers (thread_p, tran_index, client_id);
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-void
-bridge_css_wake_session_of_tran (int tran_index, int client_id)
-{
-  css_wake_session_of_tran (tran_index, client_id);
-}
-
-/* the seat rules with the given sizes and no seat taken (HA off: no HA seat) */
-void
-bridge_css_seats_reset (int max_clients, int reserved_dba_clients)
-{
-  int i;
-
-  pthread_mutex_lock (&css_Conn_rule_lock);
-  css_init_conn_rules ();
-  for (i = 0; i < css_Conn_rules_size; i++)
-    {
-      css_Conn_rules[i].num_curr_conn = 0;
-    }
-  css_Conn_rules[CSS_CR_NORMAL_ONLY_IDX].max_num_conn = max_clients;
-  css_Conn_rules[CSS_CR_DBA_RESERVE_IDX].max_num_conn = reserved_dba_clients;
-  css_Dba_reserve_admitted = 0;
-  css_Dba_reserve_waiters = 0;
-  pthread_mutex_unlock (&css_Conn_rule_lock);
-}
-
-/* the normal seats taken, the admin rule's reserve, the DBA reserve, the sessions admitted into the DBA reserve */
-void
-bridge_css_seats (int *normal, int *admin, int *reserve, int *admitted)
-{
-  pthread_mutex_lock (&css_Conn_rule_lock);
-  *normal = css_Conn_rules[CSS_CR_NORMAL_ONLY_IDX].num_curr_conn;
-  *admin = css_Conn_rules[1].num_curr_conn;
-  *reserve = css_Conn_rules[CSS_CR_DBA_RESERVE_IDX].num_curr_conn;
-  *admitted = css_Dba_reserve_admitted;
-  pthread_mutex_unlock (&css_Conn_rule_lock);
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 /*
  * css_get_request_id() - return the next valid request id

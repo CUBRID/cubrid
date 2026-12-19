@@ -20,7 +20,7 @@
 // (max_request_concurrency=2 here), and gives it back while it sleeps. So statements beyond the slots are not held
 // up by the sleeping ones. (A lock waiter and a session waiting for the PL server are not tested here: the pool
 // also adds a slot for a request that has waited 50 ms, so a test of statements cannot tell a waiter that keeps
-// its slot from one that lends it. The lending itself is in tla_paths, the slot spec's paths.)
+// its slot from one that lends it.)
 
 #include "fold_test_env.hpp"
 

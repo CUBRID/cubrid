@@ -76,25 +76,6 @@ namespace cubmethod
 	return !m_deferred_query_free_handler.empty ();
       }
       bool has_retained_resources () const;
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-      void bridge_count_handles (int *live, int *deferred) const
-      {
-	*deferred = (int) m_deferred_query_free_handler.size ();
-	for (const query_handler *h : m_query_handlers)
-	  {
-	    *live += h != nullptr ? 1 : 0;
-	  }
-      }
-      bool bridge_count_agrees () const
-      {
-	int entries = 0;
-	for (const query_handler *h : m_query_handlers)
-	  {
-	    entries += h != nullptr ? 1 : 0;
-	  }
-	return entries == m_live_query_handlers;
-      }
-#endif
 
       void clear_all_query_handlers ();
 

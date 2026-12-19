@@ -43,7 +43,6 @@
 #endif // not WINDOWS
 #include "system_parameter.h"
 #include "stack_dump.h"
-#include "fault_injection.h"	/* UNIT_TEST_STEP */
 #if !defined (SERVER_MODE)
 #include "transaction_cl.h"
 #endif /* !SERVER_MODE */
@@ -4073,7 +4072,6 @@ er_crash_block_record (int sig, const siginfo_t * info)
     {
       (*er_Crash_block_hook) ();
     }
-  UNIT_TEST_STEP ("block.write");
 }
 
 /*
@@ -4089,7 +4087,6 @@ er_crash_set_default (int sig, const siginfo_t * info)
     {
       return ER_FAILED;
     }
-  UNIT_TEST_STEP ("block.reset");
   return NO_ERROR;
 }
 #endif

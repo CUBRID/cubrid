@@ -1254,16 +1254,6 @@ for (const std::string & table:args.repartition_tables)
 
   return status;
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* the path check of a thin loaddb with these arguments */
-CSQL_WIRE_FILE_CHECKER
-bridge_loaddb_thin_file_checker (const load_args * args)
-{
-  loaddb_thin_args = args;
-  return loaddb_thin_file;
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
 #endif /* SA_MODE */
 
 #if defined (SERVER_MODE)

@@ -19,8 +19,7 @@
 // A session reads a request's header and body with one read (#726): what a read brings past the bytes asked for is
 // handed out by the connection's next reads before the socket is polled again, and goes with the connection. Each
 // case is a driver connection made by hand on an AUTO broker; the bytes go out split, joined or two requests at once,
-// and every request must get its reply in order. The read-ahead's own steps are the paths of
-// docs/tla/CBRD-27430-readahead (unit_tests/tla_paths/CBRD-27430-readahead).
+// and every request must get its reply in order.
 
 #include "fold_test_cci.hpp"
 #include "fold_test_wire.hpp"

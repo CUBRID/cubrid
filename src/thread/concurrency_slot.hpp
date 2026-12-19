@@ -187,24 +187,6 @@ namespace cubthread
 
       void get_runtime_stats (UINT64 &total_slots, UINT64 &target_slots, INT64 &busy_slots) const;
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-      // what a unit test that follows a path of the slot model reads and does (docs/tla/CBRD-27430-slot MAP.md)
-      struct slot_pool_state
-      {
-	std::size_t available;		// avail
-	std::size_t slot_count;		// total
-	std::size_t target_count;	// Slots + stall
-	std::vector<entry *> wait_queue;	// wq
-	std::vector<entry *> request_wait_queue;	// rq
-	std::vector<entry *> request_entries;	// reg
-	bool has_waiter;		// has_waiter (): the pool's waiting work, the gate of a stall slot
-      };
-      void bridge_state (slot_pool_state &out);
-      static bool bridge_slot_waiting (const entry *thread_p);	// wflag
-      // the daemon's Steal of one thread, with the wait threshold decided by the test's "slot.wait_expired" choice
-      static std::unique_ptr<concurrency_slot> bridge_steal (entry *thread_p);
-#endif
-
     private:
       // must be greater than 1
       static constexpr std::size_t SLOT_SURPLUS_THRESHOLD = 2;

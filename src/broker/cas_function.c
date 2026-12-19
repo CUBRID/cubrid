@@ -265,15 +265,6 @@ crash_sql_may_hold_password (const char *text, int size)
   return false;
 }
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test asks what a request's code asks before it shows the crash handler a statement */
-bool
-bridge_crash_sql_may_hold_password (const char *text, int size)
-{
-  return crash_sql_may_hold_password (text, size);
-}
-#endif
-
 /*
  * crash_sql_begin () - show the crash handler the statement this request compiles or executes, with the request's
  *                      bytes from argument first up to argument end: its bind values, or nothing when first >= end

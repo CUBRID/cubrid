@@ -379,12 +379,8 @@ namespace
       "an AREA made once at server boot; area_alloc is lock-free in the server"
     },
     {
-      "client_session_context.cpp csc_Live_count",
-      "csc_Live_count is an atomic count; server_connect_status is the server's own, outside any session"
-    },
-    {
       "client_session_context.cpp csc_db_connect_status()::server_connect_status",
-      "csc_Live_count is an atomic count; server_connect_status is the server's own, outside any session"
+      "server_connect_status is the server's own, outside any session"
     },
     {
       "csql.c csql_Database_connected",
@@ -1222,10 +1218,6 @@ namespace
     },
     {
       "work_space.c Objlist_area",
-      "an AREA made once at server boot; area_alloc is lock-free in the server"
-    },
-    {
-      "work_space.c ws_Area_creations",
       "an AREA made once at server boot; area_alloc is lock-free in the server"
     }
   };

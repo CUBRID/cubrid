@@ -58,7 +58,6 @@
 #if defined (SERVER_MODE)
 #include <stdint.h>
 #include "adoption.hpp"
-#include "fault_injection.h"	// UNIT_TEST_STEP
 #endif
 
 #if defined(WINDOWS)
@@ -621,13 +620,6 @@ net_read_into_ahead (SOCKET sock_fd, char *buf, int size)
     {
       int ahead_size = NET_READ_AHEAD_SIZE;
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-      /* the paths of docs/tla/CBRD-27430-readahead count the read-ahead in units of four bytes */
-      if (getenv ("CUBRID_UNIT_TEST_READ_AHEAD_SIZE") != NULL)
-	{
-	  ahead_size = atoi (getenv ("CUBRID_UNIT_TEST_READ_AHEAD_SIZE"));
-	}
-#endif
       net_read_ahead = (char *) MALLOC (ahead_size);
       net_read_ahead_size = net_read_ahead != NULL ? ahead_size : 0;
     }
@@ -647,15 +639,6 @@ net_read_into_ahead (SOCKET sock_fd, char *buf, int size)
   return net_read_ahead_pos;
 }
 
-#endif
-
-#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
-/* the path test of docs/tla/CBRD-27430-readahead: the bytes the calling thread's read-ahead holds */
-int
-bridge_net_read_ahead_held (void)
-{
-  return net_read_ahead_len - net_read_ahead_pos;
-}
 #endif
 
 static int
@@ -686,7 +669,6 @@ read_buffer (SOCKET sock_fd, char *buf, int size)
       read_len = MIN (size, net_read_ahead_len - net_read_ahead_pos);
       memcpy (buf, net_read_ahead + net_read_ahead_pos, read_len);
       net_read_ahead_pos += read_len;
-      UNIT_TEST_STEP ("cas.read.ahead");
       return read_len;
     }
 #endif
@@ -708,9 +690,6 @@ read_buffer (SOCKET sock_fd, char *buf, int size)
 	}
     }
 
-#if defined (SERVER_MODE)
-  UNIT_TEST_STEP ("cas.read.poll");
-#endif
 retry_poll:
   if (ssl_client && is_ssl_data_ready (sock_fd))
     {
@@ -774,7 +753,6 @@ retry_poll:
 	  /* RECEIVE NEW REQUEST */
 #if defined (SERVER_MODE)
 	  read_len = net_read_into_ahead (sock_fd, buf, size);
-	  UNIT_TEST_STEP ("cas.read.read");
 #else
 	  read_len = READ_FROM_NET (sock_fd, buf, size);
 #endif

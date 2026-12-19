@@ -12934,32 +12934,6 @@ ux_stream_give_up_upload (void)
     }
 }
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test reads what the calling session thread keeps of its open upload */
-void
-bridge_ux_stream_state (bool * deferred_auto_commit, bool * release_commit_owed, int *status_before_upload)
-{
-  *deferred_auto_commit = stream_Deferred_auto_commit;
-  *release_commit_owed = stream_Release_commit_owed;
-  *status_before_upload = stream_Status_before_upload;
-}
-
-/* a unit test's session thread registers again as the client of the session it took up (the credential is built
- * here: its strings are this library's) */
-int
-bridge_ux_resume_client (int client_type, const char *db_name, const char *db_user, const char *program_name)
-{
-  BOOT_CLIENT_CREDENTIAL credential;
-
-  credential.client_type = (BOOT_CLIENT_TYPE) client_type;
-  credential.db_name = db_name;
-  credential.db_user = db_user;
-  credential.program_name = program_name;
-  credential.process_id = -1;
-  return boot_resume_client (&credential, "");
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
-
 /*
  * ux_stream_status_to_restore () - The status to set after a request that gave up an upload, or -1
  *

@@ -63,7 +63,6 @@
 #include "cas_handle.h"
 #include "network_interface_cl.h"
 #include "query_replace.h"
-#include "fault_injection.h"
 #include "adoption.hpp"
 #include "transaction_cl.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -866,7 +865,6 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
   else if (cas_server_memory_refuses_statement (func_code))
     {
       server_fn = fn_server_memory_refused;
-      UNIT_TEST_STEP ("mem.refused");
     }
 #endif
 
@@ -906,7 +904,6 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
   set_hang_check_time ();
   cubconn::adoption::registry_request_begin ();
   cubconn::adoption::registry_publish_request (as_info->log_msg);
-  UNIT_TEST_STEP ("cancel.req.begun");
 #if defined (SERVER_MODE)
   cas_server_memory_request_begin (func_code, net_buf);
 #endif
@@ -929,10 +926,6 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
     }
   set_hang_check_time ();
 #if defined (SERVER_MODE)
-  if (fn_ret == FN_KEEP_CONN && cas_server_memory_hard_reply (net_buf))
-    {
-      UNIT_TEST_STEP ("mem.hard.replied");
-    }
 #endif
   if (err_info.err_number == CAS_ER_STMT_POOLING)
     {
@@ -1065,7 +1058,6 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
       logddl_write_end ();
     }
 
-  UNIT_TEST_STEP ("cancel.req.done");
   cubconn::adoption::registry_request_end (tm_Tran_index, ux_stream_is_open ());
 
   if (net_buf->err_code)
@@ -1121,8 +1113,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
     }
 
 
-  /* a path test of the fold sets the reset of a transaction's end (an HA state change, a server restart) */
-  if (UNIT_TEST_CHOICE ("cas.reset_flag", NULL, as_info->reset_flag)
+  if (as_info->reset_flag
       &&
       ((as_info->con_status != CON_STATUS_IN_TRAN && as_info->num_holdable_results < 1
 	&& as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !stream_from_is_open ()

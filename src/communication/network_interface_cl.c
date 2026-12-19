@@ -322,15 +322,6 @@ fold_in_client_half (void)
 {
   return fold_request_depth == 0;
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test puts its thread in the server half (an in-process request open) or back in the client half */
-void
-bridge_fold_request_depth (int depth)
-{
-  fold_request_depth = depth;
-}
-#endif
 #endif /* SERVER_MODE */
 
 static THREAD_ENTRY *
@@ -363,7 +354,6 @@ enter_server (int request)
 	      ctx->mem_hard_hit = true;
 	      ctx->mem_hard_used = used;
 	      (void) logtb_set_tran_index_interrupt (thread_p, thread_p->tran_index, true);
-	      UNIT_TEST_STEP ("mem.hit");
 	    }
 	}
     }
@@ -528,21 +518,6 @@ failed_state_error (void)
     }
 #endif
 }
-
-#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test's thread enters and leaves the server half as a session thread's request does */
-THREAD_ENTRY *
-bridge_enter_server (void)
-{
-  return enter_server ();
-}
-
-void
-bridge_exit_server (THREAD_ENTRY * thread_p)
-{
-  exit_server (*thread_p);
-}
-#endif /* SERVER_MODE && CUBRID_UNIT_TEST_ENABLED */
 
 #if defined (SERVER_MODE)
 /*
@@ -1325,7 +1300,6 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
     }
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_LC_FIND_LOCKHINT_CLASSOIDS);
 
-  UNIT_TEST_STEP ("call.entered");
   allfind =
     xlocator_find_lockhint_class_oids (thread_p, num_classes, many_classnames, many_locks, many_need_subclasses,
 				       many_flags, guessed_class_oids, guessed_class_chns, quit_on_errors, lockhint,
@@ -1338,11 +1312,9 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
       && LOG_FIND_CURRENT_TDES (thread_p)->tran_abort_reason == TRAN_NORMAL
       && xtran_lock_rep_read (thread_p, lock_rr_tran) != NO_ERROR)
     {
-      UNIT_TEST_STEP ("call.lock_failed");
       allfind = LC_CLASSNAME_ERROR;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
     }
-  UNIT_TEST_STEP ("call.stepped");
   tm_Tran_rep_read_lock = lock_rr_tran;
 
   /* the authorization epoch of the transaction's view, which a CS client gets with this reply (CBRD-28724) */
@@ -1351,7 +1323,6 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
 
     tm_Tran_auth_epoch = logtb_get_auth_epoch_of_view (thread_p, &auth_own_change);
     tm_Tran_auth_own_change = tm_Tran_auth_own_change || auth_own_change;
-    UNIT_TEST_STEP ("auth.lockhint");
   }
 #endif /* SERVER_MODE */
 
@@ -2036,7 +2007,6 @@ tran_server_commit (bool retain_lock)
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_TM_SERVER_COMMIT);
 
 #if defined (SERVER_MODE)
-  UNIT_TEST_STEP ("call.entered");
   const bool has_updated = logtb_has_updated (thread_p);
 
   /* net_server_request refuses the commit of a transaction that wrote and may not write any more; the commit is the
@@ -2076,7 +2046,6 @@ tran_server_commit (bool retain_lock)
     {
       db_Connect_status = DB_CONNECTION_STATUS_RESET;
     }
-  UNIT_TEST_STEP ("call.stepped");
 #else /* !SERVER_MODE */
   tran_state = xtran_server_commit (thread_p, retain_lock);
 #endif /* SERVER_MODE */
@@ -5477,7 +5446,6 @@ thread_kill_or_interrupt_tran (int *tran_index_list, int num_tran_index, bool is
   RETURN_IF_STMT_FAIL_REFUSED (NET_SERVER_CSS_KILL_OR_INTERRUPT_TRANSACTION, ER_FAILED);
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_CSS_KILL_OR_INTERRUPT_TRANSACTION);
 
-  UNIT_TEST_STEP ("call.entered");
   *num_killed = 0;
   for (i = 0; i < num_tran_index; i++)
     {
@@ -5494,10 +5462,8 @@ thread_kill_or_interrupt_tran (int *tran_index_list, int num_tran_index, bool is
 	  killed_self = killed_self || (is_csql && !interrupt_only && tran_index_list[i] == thread_p->tran_index);
 	}
       er_clear ();
-      UNIT_TEST_STEP ("call.killed");
     }
 
-  UNIT_TEST_STEP ("call.stepped");
   if (killed_self && success == NO_ERROR)
     {
       success = ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED;
@@ -6917,10 +6883,8 @@ tran_lock_rep_read (LOCK lock_rr_tran)
   RETURN_IF_STMT_FAIL_REFUSED (NET_SERVER_LOCK_RR, er_errid ());
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_LOCK_RR);
 
-  UNIT_TEST_STEP ("call.entered");
   int req_error = xtran_lock_rep_read (thread_p, lock_rr_tran);
 
-  UNIT_TEST_STEP ("call.stepped");
   exit_server (*thread_p);
 
   if (req_error == NO_ERROR)
@@ -7465,7 +7429,6 @@ cdc_request (int request, char *request_data, int request_size, char *reply_buf,
     }
 
   /* a START of another session may have taken CDC since the request was admitted: the owner is checked again */
-  UNIT_TEST_STEP (error == ER_AU_DBA_ONLY ? "cdc.refused" : "cdc.served");
   if (request == NET_SERVER_CDC_START_SESSION)
     {
       /* a START that failed owns nothing and is answered */
@@ -7917,29 +7880,12 @@ file_dump_file_list (FILE * outfp, bool invalid_only)
 #define stream_Download_count (csc_current ()->stream_download_count)
 #define stream_Download_capacity (csc_current ()->stream_download_capacity)
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test reads how many clients have a list of download handles allocated */
-static int bridge_Stream_download_lists = 0;
-
-int
-bridge_stream_download_lists (void)
-{
-  return bridge_Stream_download_lists;
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
-
 static int
 stream_download_add (INT64 handle)
 {
   if (stream_Download_count == stream_Download_capacity)
     {
       int capacity = stream_Download_capacity == 0 ? 16 : 2 * stream_Download_capacity;
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-      if (stream_Downloads == NULL)
-	{
-	  ATOMIC_INC_32 (&bridge_Stream_download_lists, 1);
-	}
-#endif
       INT64 *grown = (INT64 *) realloc (stream_Downloads, capacity * sizeof (INT64));
 
       if (grown == NULL)
@@ -8062,12 +8008,6 @@ stream_from_final (void)
       return;
     }
 #endif /* SERVER_MODE */
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  if (stream_Downloads != NULL)
-    {
-      ATOMIC_INC_32 (&bridge_Stream_download_lists, -1);
-    }
-#endif
   free_and_init (stream_Downloads);
   stream_Download_count = 0;
   stream_Download_capacity = 0;
@@ -8126,7 +8066,6 @@ stream_from_holds_handle (INT64 handle)
 static int
 stream_fold_error (int rc)
 {
-  UNIT_TEST_STEP ("stream.cl_post");
   if (rc != NO_ERROR && er_errid () == ER_LK_UNILATERALLY_ABORTED)
     {
       rc = ER_LK_UNILATERALLY_ABORTED;
@@ -8168,7 +8107,6 @@ stream_from_init (int stream_kind, const char *config, int config_len, int flags
   bool ends = false;
   INT64 final_count = 0;
 
-  UNIT_TEST_STEP ("stream.call");
   if (STMT_FAIL_REFUSES (NET_SERVER_STREAM_INIT))
     {
       if (count != NULL)
@@ -8192,7 +8130,6 @@ stream_from_init (int stream_kind, const char *config, int config_len, int flags
       rc = xstream_from_init (thread_p, stream_kind, flags, config, config_len, data, data_len, &final_count, &ends);
     }
 
-  UNIT_TEST_STEP ("stream.exiting");
   exit_server (*thread_p);
 
   rc = stream_fold_error (rc);
@@ -8845,7 +8782,6 @@ stream_from_send_data (const char *data, int data_len)
 #if   defined(SERVER_MODE)
   int rc = NO_ERROR;
 
-  UNIT_TEST_STEP ("stream.call");
   if (STMT_FAIL_REFUSES (NET_SERVER_STREAM_SEND_DATA))
     {
       /* the chunk never reached the session: nothing is rolled back to its savepoint from here */
@@ -8865,7 +8801,6 @@ stream_from_send_data (const char *data, int data_len)
       rc = xstream_send_data (thread_p, data, data_len);
     }
 
-  UNIT_TEST_STEP ("stream.exiting");
   exit_server (*thread_p);
 
   rc = stream_fold_error (rc);
@@ -8897,7 +8832,6 @@ stream_from_end (INT64 * count, const char *data, int data_len)
 
   *count = 0;
 
-  UNIT_TEST_STEP ("stream.call");
   if (STMT_FAIL_REFUSES (NET_SERVER_STREAM_END))
     {
       /* the end never reached the session: nothing is rolled back to its savepoint from here */
@@ -8917,7 +8851,6 @@ stream_from_end (INT64 * count, const char *data, int data_len)
       rc = xstream_end (thread_p, data, data_len, count);
     }
 
-  UNIT_TEST_STEP ("stream.exiting");
   exit_server (*thread_p);
 
   /* the server drops the session on END whether or not it reported an error */
@@ -8955,12 +8888,10 @@ stream_from_abort (void)
 #if   defined(SERVER_MODE)
   int rc = NO_ERROR;
 
-  UNIT_TEST_STEP ("stream.call");
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_STREAM_ABORT);
 
   rc = xstream_abort (thread_p);
 
-  UNIT_TEST_STEP ("stream.exiting");
   exit_server (*thread_p);
 
   /* the session is gone either way: the server dropped it, or it was never there */

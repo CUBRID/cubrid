@@ -203,13 +203,6 @@ extern bool csc_bracket_is_active (void);
  * only marks it orphaned: its csc_deactivate does the rest. */
 extern void csc_retire_and_delete (client_session_context *ctx);
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-extern client_session_context *bridge_csc_active (void);
-extern bool bridge_csc_bracket_is_held (client_session_context *ctx);
-extern bool bridge_csc_is_orphaned (client_session_context *ctx);
-extern int bridge_csc_live_count (void);
-#endif
-
 /* the error-stack floor of the innermost method dispatch; 0 (a plain clear-all) outside a bracket */
 extern int csc_er_stack_floor (void);
 

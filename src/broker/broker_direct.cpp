@@ -80,7 +80,6 @@
 #include "language_support.h"
 #include "message_catalog.h"
 #include "system_parameter.h"
-#include "fault_injection.h"
 
 namespace brd
 {
@@ -430,10 +429,6 @@ namespace brd
   };
 
   static manager *brd_Manager = NULL;
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  /* a unit test's broker restart in the same process: the conf stays as the test set it */
-  static bool bridge_restarting = false;
-#endif
 
   struct channel
   {
@@ -518,10 +513,6 @@ namespace brd
     m.shm->brd_slots_used = m.slots_used.fetch_add (delta) + delta;
   }
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  static unsigned int (*token_source) (void) = NULL;	/* a unit test's draws */
-#endif
-
   /* the token of a new session: random, so that a client cannot tell another session's token from its own;
    * positive, since a driver reads a negative pid in the connect reply as an error; and none of this broker's
    * sessions has it, whatever its database, since a cancel finds its session in this table by the token.
@@ -532,23 +523,14 @@ namespace brd
     for (;;)
       {
 	std::uint32_t token = 0;
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-	if (token_source != NULL)
+	try
 	  {
-	    token = token_source ();
+	    std::random_device kernel ("/dev/urandom");
+	    token = kernel ();
 	  }
-	else
-#endif
+	catch (const std::exception &)
 	  {
-	    try
-	      {
-		std::random_device kernel ("/dev/urandom");
-		token = kernel ();
-	      }
-	    catch (const std::exception &)
-	      {
-		return 0;
-	      }
+	    return 0;
 	  }
 	token &= 0x7FFFFFFF;
 	std::lock_guard<std::mutex> guard (m.tokens_mutex);
@@ -710,12 +692,10 @@ namespace brd
 	    {
 	      list.generation = pj->seen;
 	    }
-	  UNIT_TEST_STEP ("seat.parked");
 	  list.jobs.push_back (pj.release ());
 	  return;
 	}
     }
-    UNIT_TEST_STEP ("seat.passed");
     job_enqueue (m, std::move (pj));
   }
 
@@ -751,7 +731,6 @@ namespace brd
 	    }
 	}
     }
-    UNIT_TEST_STEP ("seat.woken");
     for (pending_job *pj : woken)
       {
 	job_enqueue (m, std::unique_ptr<pending_job> (pj));
@@ -782,7 +761,6 @@ namespace brd
 	pj->waiting = true;
 	pj->deadline = (time_t) back.wait_deadline;
       }
-    UNIT_TEST_STEP ("seat.returned");
     seat_wait (m, ch.db_name.c_str (), std::move (pj));
   }
 
@@ -803,7 +781,6 @@ namespace brd
     }
     if (next != NULL)
       {
-	UNIT_TEST_STEP ("seat.passed_on");
 	job_enqueue (m, std::unique_ptr<pending_job> (next));
       }
   }
@@ -819,7 +796,7 @@ namespace brd
 	{
 	  for (auto job = pair.second.jobs.begin (); job != pair.second.jobs.end ();)
 	    {
-	      if ((*job)->deadline <= now || UNIT_TEST_CHOICE ("brd.seat.expired", *job, false))
+	      if ((*job)->deadline <= now)
 		{
 		  (*job)->last = true;
 		  due.push_back (*job);
@@ -908,15 +885,6 @@ namespace brd
 	  {
 	    close (returned_fd);	/* no other message carries one */
 	  }
-	/* a message of the handoff protocol arrived; it is applied below */
-	if ((adopt::msg_op) header.op == adopt::msg_op::HELLO_ACK || (adopt::msg_op) header.op == adopt::msg_op::HANDOFF_ACK
-	    || (adopt::msg_op) header.op == adopt::msg_op::HANDOFF_REJECT
-	    || (adopt::msg_op) header.op == adopt::msg_op::RESYNC_REPLY
-	    || (adopt::msg_op) header.op == adopt::msg_op::SESSION_END)
-	  {
-	    UNIT_TEST_STEP ("brd.reader.recv");
-	  }
-
 	if ((adopt::msg_op) header.op == adopt::msg_op::SEAT_HINT)
 	  {
 	    if (header.length == sizeof (adopt::seat_hint_body))
@@ -929,13 +897,11 @@ namespace brd
 	  }
 	if ((adopt::msg_op) header.op == adopt::msg_op::ADMISSION)
 	  {
-	    UNIT_TEST_STEP ("brd.reader.admission");
 	    if (header.length == sizeof (adopt::admission_body))
 	      {
 		adopt::admission_body ab;
 		std::memcpy (&ab, body.data (), sizeof (ab));
 		ch->refused_types.store (ab.refused_types);
-		UNIT_TEST_STEP ("brd.reader.stored");
 		/* after the store: the server ends the sessions this verdict refuses only now, so their drivers
 		 * reconnecting here meet it (ADR 0096) */
 		(void) channel_send (*ch, adopt::msg_op::ADMISSION_ACK, &ab, sizeof (ab));
@@ -1001,7 +967,6 @@ namespace brd
 
     /* channel death: server restart, protocol violation or a killed channel
      * (#117 D7) — the db is dialed again on the next dispatch */
-    UNIT_TEST_STEP ("brd.reader.closed");
     ch->dead.store (true);
     ch->reply_cv.notify_all ();
     /* invalidate under send_mutex so no request/cancel thread can write a
@@ -1021,9 +986,7 @@ namespace brd
 	  published = true;
 	}
     }
-    UNIT_TEST_STEP ("brd.reader.erased");
     tokens_drop_for_channel (*m, *ch);
-    UNIT_TEST_STEP ("brd.reader.dropped");
     if (published)
       {
 	/* the server is dialed and re-synced again by the next connection of its own database */
@@ -1059,11 +1022,6 @@ namespace brd
 	*fd_transferred = false;
       }
     std::lock_guard<std::mutex> request_guard (ch.request_mutex);
-    if (UNIT_TEST_CHOICE ("chan.send.failed", &ch, false))
-      {
-	return -1;		/* the channel failed before anything left */
-      }
-
     {
       std::lock_guard<std::mutex> guard (ch.reply_mutex);
       ch.reply_ready = false;
@@ -1163,7 +1121,6 @@ namespace brd
 	}
     }
 
-    UNIT_TEST_STEP ("brd.req.sent");
 
     /* a driver's connection waits for the server as long as the legacy CAS waited for SERVER_CONNECTED: below
      * zero is no limit, zero takes only a reply that is already here */
@@ -1175,16 +1132,11 @@ namespace brd
     auto replied = [&ch] { return ch.reply_ready || ch.dead.load (); };
 
     std::unique_lock<std::mutex> lock (ch.reply_mutex);
-    if (UNIT_TEST_CHOICE ("isl.chan.park", ch.db_name.c_str (), false))
-      {
-	UNIT_TEST_STEP_UNLOCKED ("isl.chan.wait", ch.reply_mutex.native_handle ());
-      }
     if (timeout < 0)
       {
 	ch.reply_cv.wait (lock, replied);
       }
-    else if (UNIT_TEST_CHOICE ("chan.reply.expired", ch.db_name.c_str (), false)
-	     || !ch.reply_cv.wait_for (lock, std::chrono::seconds (timeout), replied))
+    else if (!ch.reply_cv.wait_for (lock, std::chrono::seconds (timeout), replied))
       {
 	/* a late reply must never satisfy a LATER request on this channel:
 	 * kill it — the next use redials (codex F5) */
@@ -1300,7 +1252,6 @@ namespace brd
 	close (fd);
 	return NULL;
       }
-    UNIT_TEST_STEP ("brd.dial.connected");
 
     std::shared_ptr<channel> ch;
     try
@@ -1360,7 +1311,6 @@ namespace brd
 	return NULL;	/* died after its reply: the reader already dropped it */
       }
     m.channels[db_name] = ch;
-    UNIT_TEST_STEP_UNLOCKED ("brd.dial.published", m.channels_mutex.native_handle ());
     return ch;
   }
 
@@ -1498,7 +1448,7 @@ namespace brd
 	for (auto it = m->parked.begin (); it != m->parked.end ();)
 	  {
 	    parked_client *pc = it->first;
-	    if (pc->deadline <= now || UNIT_TEST_CHOICE ("peek.expired", pc, false))
+	    if (pc->deadline <= now)
 	      {
 		(void) epoll_ctl (m->epoll_fd, EPOLL_CTL_DEL, pc->fd, NULL);
 		it = m->parked.erase (it);
@@ -1673,7 +1623,6 @@ namespace brd
 	    dial ();
 	  }
       }
-    UNIT_TEST_STEP ("isl.recv.dialing");
     std::unique_lock<std::mutex> lock (race->mutex);
     race->cv.wait (lock, [&race] ()
     {
@@ -1728,7 +1677,6 @@ namespace brd
     bool incomplete = false;
     int affected = 0;
 
-    UNIT_TEST_STEP ("conf.ctl.begin");
     dial_listening_servers (m);
 
     std::vector<std::shared_ptr<channel>> targets;
@@ -1742,7 +1690,6 @@ namespace brd
 	    }
 	}
     }
-    UNIT_TEST_STEP ("conf.ctl.start");
 
     adopt::session_config config;
     adopt::session_log_body log_body;
@@ -1766,7 +1713,6 @@ namespace brd
       {
 	config_snapshot (m, config);
       }
-    UNIT_TEST_STEP ("conf.ctl.snap");
     for (const auto &ch : targets)
       {
 	if (op == BRD_CONTROL_RESET)
@@ -1783,11 +1729,9 @@ namespace brd
 	    || (adopt::msg_op) header.op != adopt::msg_op::SESSION_CONFIG_REPLY || header.length != sizeof (reply))
 	  {
 	    incomplete = true;
-	    UNIT_TEST_STEP ("conf.ctl.replied");
 	    continue;
 	  }
 	affected += reply.affected;
-	UNIT_TEST_STEP ("conf.ctl.replied");
       }
     return incomplete ? -1 : affected;
   }
@@ -1848,7 +1792,6 @@ namespace brd
 		body.after_token = row.row.token;
 		rows.push_back (row);
 	      }
-	    UNIT_TEST_STEP ("status.list.took");
 	  }
 	while (reply.more != 0 && reply.count > 0);
       }
@@ -2011,12 +1954,7 @@ brd_init (const char *broker_name, T_SHM_APPL_SERVER *shm_appl, int shm_key, con
 
   /* connection_timeout of cubrid.conf; shortcut: a [@database] section is not read, read it per channel when
    * one broker must wait differently per database */
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  if (!bridge_restarting)
-#endif
-    {
-      (void) sysprm_load_and_init (NULL, NULL, SYSPRM_IGNORE_INTL_PARAMS);
-    }
+  (void) sysprm_load_and_init (NULL, NULL, SYSPRM_IGNORE_INTL_PARAMS);
   m->connection_timeout = prm_get_integer_value (PRM_ID_TCP_CONNECTION_TIMEOUT);
 
   m->peek_thread = std::thread (peek_thread_run, m);
@@ -2162,7 +2100,6 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
   std::memcpy (db_name, pj->db_info, len);
   db_name[len] = '\0';
 
-  UNIT_TEST_STEP ("brd.disp.start");
 
   /* only this database's server is dialed and re-synced (its channel's RESYNC): a server of another database
    * that has not been re-synced since this broker started may hold a session with the token drawn below */
@@ -2171,14 +2108,13 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
       std::snprintf (db_name, sizeof (db_name), "%.*s", SRV_CON_DBNAME_SIZE, pj->db_info);
     }
   std::shared_ptr<channel> ch = channel_get_or_dial (*m, db_name);
-  if (UNIT_TEST_CHOICE ("disp.server_down", m, false) || ch == NULL)
+  if (ch == NULL)
     {
       /* server not up: immediate retryable rejection (#117 D5/D7) */
       reject_client_no_server (*m, job->clt_sock_fd, db_name, job->driver_info);
       close (job->clt_sock_fd);
       return;
     }
-  UNIT_TEST_STEP ("brd.disp.channel");
 
   /* a new connection waits behind those of its database already waiting for a seat; another database's go on.  Ones
    * that went back after their login wait for a normal seat only: a new one, which may be a DBA's for the reserve,
@@ -2207,20 +2143,10 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
     }
   brd_debug ("dispatch db=%s gen=%llu sessions=%d", db_name, (unsigned long long) ch->generation,
 	     m->slots_used.load ());
-  if (UNIT_TEST_CHOICE ("brd.seat.gave_up", m, false))
-    {
-      /* a unit test: the connection's wait for a seat ended at its deadline, the driver gets the retryable error */
-      reject_client (*m, job->clt_sock_fd, CAS_ER_FREE_SERVER, job->driver_info);
-      close (job->clt_sock_fd);
-      return;
-    }
-
-  UNIT_TEST_STEP ("brd.disp.admitted");
 
   adopt::handoff_body body;
   std::memset (&body, 0, sizeof (body));
   config_snapshot (*m, body.config);
-  UNIT_TEST_STEP ("conf.disp.snap");
   std::memcpy (&body.client_ip, job->ip_addr, 4);
   body.client_port = job->port;
   body.slot_idx = 0;	/* per-slot identity retired with the CAS pool */
@@ -2271,7 +2197,6 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
 	{
 	  break;
 	}
-      UNIT_TEST_STEP ("brd.disp.taken");
     }
   if (handoff_result != 0)
     {
@@ -2422,11 +2347,7 @@ brd_route_job (T_MAX_HEAP_NODE *job)
 	  std::unique_ptr<lane> made (new lane ());
 	  try
 	    {
-	      /* a unit test's lane is an actor of the test (bridge_brd_lane_run_one) */
-	      if (!UNIT_TEST_CHOICE ("isl.route.no_thread", m, false))
-		{
-		  std::thread (lane_run, made.get ()).detach ();
-		}
+	      std::thread (lane_run, made.get ()).detach ();
 	    }
 	  catch (const std::exception &)
 	    {
@@ -2515,12 +2436,10 @@ brd_cancel (unsigned int token, const unsigned char *clt_ip, unsigned short clt_
     }
 
   std::shared_ptr<channel> ch = brd_token_channel (*m, token, clt_ip, clt_port);
-  UNIT_TEST_STEP ("brd.cancel.looked");
   if (ch == NULL)
     {
       return -1;
     }
-  UNIT_TEST_STEP ("tok.cancel.found");
   adopt::session_ref_body body = { token, session_id, clt_port, (std::uint8_t) (has_session_id ? 1 : 0), 0 };
   adopt::msg_header reply_header;
   adopt::cancel_reply_body reply;
@@ -2666,300 +2585,3 @@ brd_cancel_reply_async (SOCKET clt_sock_fd, unsigned int token, const unsigned c
     reply (CAS_ER_QUERY_CANCEL);
   });
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test dials a database's server as a dispatch does: true when the channel is in the table */
-bool
-bridge_brd_dial (const char *db_name)
-{
-  return brd::brd_Manager != NULL && brd::channel_get_or_dial (*brd::brd_Manager, db_name) != NULL;
-}
-
-/* the channel of a database in the broker's table, and the broker types its server refuses as the broker has them */
-bool
-bridge_brd_channel (const char *db_name, std::uint32_t *refused_types)
-{
-  if (brd::brd_Manager == NULL)
-    {
-      return false;
-    }
-  std::lock_guard<std::mutex> guard (brd::brd_Manager->channels_mutex);
-  auto it = brd::brd_Manager->channels.find (db_name);
-  if (it == brd::brd_Manager->channels.end ())
-    {
-      return false;
-    }
-  *refused_types = it->second->refused_types.load ();
-  return true;
-}
-
-/* the broker's slot count, the generation of the database's channel in its table (0: none) and its token table as
- * (token, admitting generation) pairs, each read under its own lock */
-bool
-bridge_brd_state (const char *db_name, int *slots, std::uint64_t *published_gen,
-		  std::vector<std::pair<unsigned int, std::uint64_t>> *tokens)
-{
-  brd::manager *m = brd::brd_Manager;
-  if (m == NULL)
-    {
-      return false;
-    }
-  *slots = m->slots_used.load ();
-  *published_gen = 0;
-  {
-    std::lock_guard<std::mutex> guard (m->channels_mutex);
-    auto it = m->channels.find (db_name);
-    if (it != m->channels.end ())
-      {
-	*published_gen = it->second->generation;	/* a killed channel stays in the table until its reader ends */
-      }
-  }
-  tokens->clear ();
-  std::lock_guard<std::mutex> guard (m->tokens_mutex);
-  for (const auto &pair : m->tokens)
-    {
-      tokens->emplace_back (pair.first, pair.second.channel_gen);
-    }
-  return true;
-}
-
-/* cubrid broker reset as the server of a database gets it: a RESET on its channel */
-void
-bridge_brd_reset_broker (void)
-{
-  brd::manager *m = brd::brd_Manager;
-  if (m == NULL)
-    {
-      return;
-    }
-  std::vector<std::shared_ptr<brd::channel>> targets;
-  {
-    std::lock_guard<std::mutex> guard (m->channels_mutex);
-    for (const auto &pair : m->channels)
-      {
-	targets.push_back (pair.second);
-      }
-  }
-  for (const auto &ch : targets)
-    {
-      (void) brd::channel_send (*ch, adopt::msg_op::RESET, NULL, 0);
-    }
-}
-
-/* the receiver's question before the ack: true when a server would take a session of this broker */
-bool
-bridge_brd_admits (void)
-{
-  return brd::brd_Manager != NULL && !brd::no_server_admits (*brd::brd_Manager);
-}
-
-/* the lane of the database takes its next job and hands it off; false when it has none (or no lane) */
-bool
-bridge_brd_lane_run_one (const char *db_name)
-{
-  brd::manager *m = brd::brd_Manager;
-  brd::lane *ln = NULL;
-  if (m != NULL)
-    {
-      std::lock_guard<std::mutex> guard (m->lanes_mutex);
-      auto it = m->lanes.find (db_name);
-      ln = it == m->lanes.end () ? NULL : it->second.get ();
-    }
-  return ln != NULL && lane_dispatch_one (ln, false);
-}
-
-/* the jobs the database's lane has, the one it holds included */
-int
-bridge_brd_lane_held (const char *db_name)
-{
-  brd::manager *m = brd::brd_Manager;
-  if (m == NULL)
-    {
-      return 0;
-    }
-  std::lock_guard<std::mutex> guard (m->lanes_mutex);
-  auto it = m->lanes.find (db_name);
-  if (it == m->lanes.end ())
-    {
-      return 0;
-    }
-  std::lock_guard<std::mutex> lane_guard (it->second->mutex);
-  return (int) it->second->jobs.size () + it->second->busy;
-}
-
-/* a driver's job as the peek thread leaves it for the dispatch: its db_info stored under the job's id */
-bool
-bridge_brd_queue_job (int job_id, const char *db_info)
-{
-  brd::manager *m = brd::brd_Manager;
-  if (m == NULL)
-    {
-      return false;
-    }
-  std::unique_ptr<pending_job> pj (new pending_job ());
-  std::memcpy (pj->db_info, db_info, adopt::DRIVER_DB_INFO_SIZE);
-  std::lock_guard<std::mutex> guard (m->db_info_mutex);
-  m->db_info_by_job[job_id] = std::move (pj);
-  return true;
-}
-
-/* the broker process dies and starts again, in this process: the old manager stops as brd_final, its channels are shut
- * (each server reads the end of its channel), and a new manager starts empty and re-syncs at its first dispatch.
- * shortcut: the old manager is not freed and its threads end on it (a real restart takes them with the process) */
-bool
-bridge_brd_restart (void)
-{
-  brd::manager *old = brd::brd_Manager;
-  if (old == NULL)
-    {
-      return false;
-    }
-  std::vector<std::shared_ptr<brd::channel>> channels;
-  {
-    std::lock_guard<std::mutex> guard (old->channels_mutex);
-    for (const auto &pair : old->channels)
-      {
-	channels.push_back (pair.second);
-      }
-  }
-  brd_final ();
-  for (const auto &ch : channels)
-    {
-      brd::channel_kill (*ch);
-    }
-  brd::bridge_restarting = true;
-  const int rc = brd_init (old->broker_name.c_str (), old->shm, old->shm_key, old->ssl_db.c_str (),
-			   old->job_queue, old->job_queue_size, old->job_queue_mutex, old->job_queue_cond);
-  brd::bridge_restarting = false;
-  return rc == 0;
-}
-
-/* a request of broker_changer as the broker's control thread serves it (BRD_CONTROL_CONFIG, or BRD_CONTROL_SESSION_LOG
- * for the session of log number log_index): the sessions reached, -1 when a server did not answer */
-int
-bridge_brd_control (unsigned int op, int log_index, int sql_log_mode)
-{
-  BRD_CONTROL_SESSION_LOG_BODY body;
-  std::memset (&body, 0, sizeof (body));
-  body.log_index = log_index;
-  body.sql_log_mode = sql_log_mode;
-  return brd::brd_Manager != NULL ? brd::control_broadcast (*brd::brd_Manager, op, &body) : -1;
-}
-
-/* the broker's last seq, its sql_log_seq and the SQL_LOG change count its last snapshot saw, under config_mutex */
-bool
-bridge_brd_conf (std::uint64_t *seq, std::uint64_t *sql_log_seq, std::uint32_t *seen)
-{
-  brd::manager *m = brd::brd_Manager;
-  if (m == NULL)
-    {
-      return false;
-    }
-  std::lock_guard<std::mutex> guard (m->config_mutex);
-  *seq = m->config_seq;
-  *sql_log_seq = m->sql_log_seq;
-  *seen = (std::uint32_t) m->sql_log_seen;
-  return true;
-}
-
-/* the databases the broker has a live channel to */
-int
-bridge_brd_channels (void)
-{
-  brd::manager *m = brd::brd_Manager;
-  int live = 0;
-  if (m != NULL)
-    {
-      std::lock_guard<std::mutex> guard (m->channels_mutex);
-      for (const auto &pair : m->channels)
-	{
-	  live += pair.second->dead.load () ? 0 : 1;
-	}
-    }
-  return live;
-}
-
-/* cubrid broker status of a DIRECT_HANDOFF broker as its control thread does it: false when a server did not answer */
-bool
-bridge_brd_status (std::vector<adopt::broker_status_row> *rows)
-{
-  return brd::brd_Manager != NULL && brd::control_status (*brd::brd_Manager, *rows);
-}
-
-/* the tokens the broker draws come from source (the path's), or at random again when it is NULL */
-void
-bridge_brd_token_source (unsigned int (*source) (void))
-{
-  brd::token_source = source;
-}
-
-/* the broker's token table and its slot count, each under its own lock */
-bool
-bridge_brd_table (std::vector<bridge_brd_entry> *entries, int *slots)
-{
-  brd::manager *m = brd::brd_Manager;
-  if (m == NULL)
-    {
-      return false;
-    }
-  *slots = m->slots_used.load ();
-  entries->clear ();
-  std::lock_guard<std::mutex> guard (m->tokens_mutex);
-  for (const auto &pair : m->tokens)
-    {
-      bridge_brd_entry e;
-      std::memset (&e, 0, sizeof (e));
-      e.token = pair.first;
-      std::snprintf (e.db_name, sizeof (e.db_name), "%s", pair.second.db_name.c_str ());
-      e.client_port = pair.second.clt_port;
-      e.channel_gen = pair.second.channel_gen;
-      entries->push_back (e);
-    }
-  return true;
-}
-
-/* the database's channel in the broker's table, when it is not dead, and its generation */
-bool
-bridge_brd_live (const char *db_name, std::uint64_t *generation)
-{
-  brd::manager *m = brd::brd_Manager;
-  if (m == NULL)
-    {
-      return false;
-    }
-  std::lock_guard<std::mutex> guard (m->channels_mutex);
-  auto it = m->channels.find (db_name);
-  if (it == m->channels.end () || it->second->dead.load ())
-    {
-      return false;
-    }
-  *generation = it->second->generation;
-  return true;
-}
-
-/* the broker ends a database's channel (channel_kill), as at a protocol violation */
-void
-bridge_brd_kill (const char *db_name)
-{
-  std::shared_ptr<brd::channel> ch;
-  if (brd::brd_Manager != NULL)
-    {
-      std::lock_guard<std::mutex> guard (brd::brd_Manager->channels_mutex);
-      auto it = brd::brd_Manager->channels.find (db_name);
-      if (it != brd::brd_Manager->channels.end ())
-	{
-	  ch = it->second;
-	}
-    }
-  if (ch != NULL)
-    {
-      brd::channel_kill (*ch);
-    }
-}
-
-void
-bridge_brd_accumulate_session_totals (T_SHM_APPL_SERVER *shm, const adopt::session_end_totals &totals)
-{
-  brd::brd_accumulate_session_totals (shm, totals);
-}
-#endif

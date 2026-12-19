@@ -82,7 +82,6 @@
 #include "transaction_cl.h"	/* for interrupt */
 #endif /* defined (SA_MODE) */
 #include "thread_entry.hpp"
-#include "fault_injection.h"
 #include "thread_manager.hpp"
 #include "xasl.h"
 #include "xasl_cache.h"
@@ -3260,7 +3259,6 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 
 	  if (set == true)
 	    {
-	      UNIT_TEST_STEP ("interrupt.raised");
 	      pgbuf_force_to_check_for_interrupts ();
 	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTING, 1, tran_index);
 
@@ -5322,9 +5320,7 @@ logtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p)
     {
       /* read before the build: the snapshot then sees every authorization change committed up to this epoch */
       tdes->snapshot_auth_epoch = logtb_get_auth_epoch ();
-      UNIT_TEST_STEP ("snap.epoch_read");
       log_Gl.mvcc_table.build_mvcc_info (*tdes);
-      UNIT_TEST_STEP ("snap.built");
     }
 
   if (main_thread_p != NULL)
@@ -7256,7 +7252,6 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
 	    }
 	}
       TR_TABLE_CS_EXIT (thread_p);
-      UNIT_TEST_STEP ("killtran.snap");
 
       if (!active)
 	{
@@ -7283,14 +7278,12 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
 	      killed = true;
 	      break;
 	    }
-	  UNIT_TEST_STEP ("killtran.slam");
 	  logtb_slam_transaction (thread_p, kill_tran_index, LOGTB_SLAM_WAIT_SECONDS);
 	}
       else if (user_host_match)
 	{
 	  target_client_id = slam_client_id;
 	  target_trid = slam_trid;
-	  UNIT_TEST_STEP ("killtran.slam");
 	  logtb_slam_transaction (thread_p, kill_tran_index, LOGTB_SLAM_WAIT_SECONDS);
 	  signaled = true;
 	}
@@ -7301,18 +7294,13 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
 	  error_code = ER_CSS_KILL_DOES_NOTMATCH;
 	  break;
 	}
-      UNIT_TEST_STEP ("killtran.sleep");
-      if (!UNIT_TEST_CHOICE ("killtran.no_sleep", NULL, false))
-	{
-	  thread_sleep_for (std::chrono::seconds (1));
-	}
+      thread_sleep_for (std::chrono::seconds (1));
     }
 
   if (error_code == NO_ERROR && !killed)
     {
       error_code = ER_FAILED;	/* timeout */
     }
-  UNIT_TEST_STEP ("killtran.done");
 
   return error_code;
 }

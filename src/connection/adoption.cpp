@@ -69,7 +69,6 @@
 #include "db_client_type.hpp"
 #include "environment_variable.h"
 #include "error_manager.h"
-#include "fault_injection.h"	// UNIT_TEST_STEP
 #include "log_impl.h"		// logtb_set_tran_index_interrupt
 #include "network.h"		// get_net_request_name, the request ids csql's histogram counts
 #include "perf_monitor.h"
@@ -426,7 +425,6 @@ namespace cubconn
 	}
 	admission_body body;
 	body.refused_types = admission_refused_types ();
-	UNIT_TEST_STEP ("adopt.admission.read");
 	for (const auto &ch : brokers)
 	  {
 	    (void) send_message (*ch, msg_op::ADMISSION, &body, sizeof (body));
@@ -449,7 +447,6 @@ namespace cubconn
 	      }
 	  }
       }
-      UNIT_TEST_STEP ("adopt.admission.sent");
       m->active_finishers.fetch_sub (1);
     }
 
@@ -598,14 +595,12 @@ namespace cubconn
 	    binding = it->second.binding;
 	  }
       }
-      UNIT_TEST_STEP ("adopt.cleanup.found");
       if (binding != nullptr)
 	{
 	  {
 	    std::lock_guard<std::mutex> guard (binding->mutex);
 	    binding->closing = true;
 	  }
-	  UNIT_TEST_STEP ("adopt.cleanup.closing");
 	  std::unique_lock<std::mutex> guard (binding->mutex);
 	  binding->drained.wait (guard, [&binding] { return binding->users == 0; });
 	  binding->tran_index = NULL_TRAN_INDEX;
@@ -613,7 +608,6 @@ namespace cubconn
 	  binding->wake_fd = -1;
 	  binding->thread = NULL;
 	}
-      UNIT_TEST_STEP ("adopt.cleanup.cleared");
     }
 
     bool
@@ -1035,7 +1029,6 @@ namespace cubconn
 	{
 	  return false;
 	}
-      UNIT_TEST_STEP ("conf.take.cleared");
       std::lock_guard<std::mutex> guard (current_session->control_mutex);
       config = current_session->config;
       own = current_session->log_own;
@@ -1064,7 +1057,6 @@ namespace cubconn
 	  stats.tran_start = tran_start;
 	  current_session->stats_published = true;
 	}
-      UNIT_TEST_STEP ("status.pub");
     }
 
     void
@@ -1084,7 +1076,6 @@ namespace cubconn
 	  stats.request_start = now;
 	  snprintf (stats.sql, sizeof (stats.sql), "%s", name);
 	}
-      UNIT_TEST_STEP ("status.req");
     }
 
     void
@@ -1095,41 +1086,7 @@ namespace cubconn
 	  std::lock_guard<std::mutex> guard (current_session->control_mutex);
 	  snprintf (current_session->stats.sql, sizeof (current_session->stats.sql), "%s", msg);
 	}
-      UNIT_TEST_STEP ("status.sql");
     }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-    /* a path test's order of a walk of the registry (a token's rank, smaller first), the row the status scan copied
-     * last (its token and the copy; an empty row for a binding with no row) and the rows of a status page (0: the
-     * protocol's) */
-    static int (*bridge_scan_rank) (std::uint32_t token) = nullptr;
-    static std::uint32_t bridge_scan_copied_token = 0;
-    static session_stat_row bridge_scan_copied;
-    static std::size_t bridge_status_page = 0;
-    static std::uint32_t bridge_conf_token = 0;	/* the session a SESSION_CONFIG or SESSION_LOG came to last */
-    static std::int32_t bridge_conf_affected = 0;	/* the sessions the last reply counted */
-    static int bridge_kill_fd = -1;	/* the descriptor the last kill pinned */
-    static bool bridge_conf_newer = false;	/* the handler took the message for the session it came to last */
-
-    /* the registry's entries in the order a path test names: the hash table's order, which the models leave open */
-    static std::vector<std::pair<const std::uint32_t, session_entry> *>
-    bridge_registry_walk (manager *m)
-    {
-      std::vector<std::pair<const std::uint32_t, session_entry> *> order;
-      for (auto &pair : m->registry)
-	{
-	  order.push_back (&pair);
-	}
-      if (bridge_scan_rank)
-	{
-	  std::stable_sort (order.begin (), order.end (), [] (const auto *a, const auto *b)
-	  {
-	    return bridge_scan_rank (a->first) < bridge_scan_rank (b->first);
-	  });
-	}
-      return order;
-    }
-#endif
 
     std::size_t
     registry_stats_snapshot (session_stat_row *rows, std::size_t max_rows)
@@ -1142,15 +1099,8 @@ namespace cubconn
 	  return 0;
 	}
       std::lock_guard<std::mutex> guard (m->registry_mutex);
-      UNIT_TEST_STEP ("status.scan.begun");
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-      for (auto *entry : bridge_registry_walk (m))
-	{
-	  const auto &pair = *entry;
-#else
       for (const auto &pair : m->registry)
 	{
-#endif
 	  if (count >= max_rows)
 	    {
 	      break;
@@ -1162,12 +1112,7 @@ namespace cubconn
 	      {
 		rows[count++] = binding.stats;
 	      }
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-	    bridge_scan_copied_token = pair.first;
-	    bridge_scan_copied = binding.stats_published ? rows[count - 1] : session_stat_row ();
-#endif
 	  }
-	  UNIT_TEST_STEP ("status.scan.row");
 	}
       return count;
     }
@@ -1181,23 +1126,12 @@ namespace cubconn
 	  return false;
 	}
       std::lock_guard<std::mutex> guard (m->registry_mutex);
-      UNIT_TEST_STEP ("skill.locked");
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-      for (auto *entry : bridge_registry_walk (m))
-	{
-	  const auto &pair = *entry;
-#else
       for (const auto &pair : m->registry)
 	{
-#endif
 	  /* the pin holds the session's cleanup back: the descriptor is still the session's connection */
 	  binding_pin pin (pair.second.binding);
 	  if (pin.tran_index == tran_index && pin.client_fd >= 0)
 	    {
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-	      bridge_kill_fd = pin.client_fd;
-#endif
-	      UNIT_TEST_STEP ("skill.pinned");
 	      /* the read side only: a statement the kill interrupted still sends its error to the driver */
 	      shutdown (pin.client_fd, SHUT_RD);
 	      return true;
@@ -1266,7 +1200,6 @@ namespace cubconn
 	{
 	  /* no verdict for a new broker name: its sessions end at their transaction boundary, as before */
 	}
-      UNIT_TEST_STEP ("adopt.haclose.set");
     }
 
     /* An idle AUTO session of this server, whatever its broker, yields for a handoff the full server refused: its
@@ -1291,7 +1224,6 @@ namespace cubconn
 	      }
 	  }
       }
-      UNIT_TEST_STEP ("adopt.yield.cas");
       if (binding == nullptr)
 	{
 	  return false;
@@ -1337,23 +1269,19 @@ namespace cubconn
       /* idle is published before the reset request and the seat mark are read, and both requesters publish theirs
        * before they look for an idle session: one side always sees the other */
       current_binding->state.store (execution_state::idle);
-      UNIT_TEST_STEP ("adopt.auto.idle");
       if (current_binding->reset_requested.load ())
 	{
 	  execution_state expected = execution_state::idle;
 	  (void) current_binding->state.compare_exchange_strong (expected, execution_state::yielded);
 	  wake_session (current_binding);
-	  UNIT_TEST_STEP ("adopt.auto.reset_yielded");
 	  return;
 	}
-      UNIT_TEST_STEP ("adopt.auto.no_reset");
       if (current_binding->ha_close != nullptr && (current_binding->ha_close->load () & current_binding->type_bit) != 0)
 	{
 	  /* the HA idle close (ADR 0096): read after the idle store, as ha_close_set walks after its verdict store */
 	  execution_state expected = execution_state::idle;
 	  (void) current_binding->state.compare_exchange_strong (expected, execution_state::yielded);
 	  wake_session (current_binding);
-	  UNIT_TEST_STEP ("adopt.auto.ha_yielded");
 	  return;
 	}
       if (!current_binding->keep_auto)
@@ -1370,10 +1298,8 @@ namespace cubconn
 	    {
 	      wake_session (current_binding);
 	    }
-	  UNIT_TEST_STEP ("adopt.auto.seat_yielded");
 	  return;
 	}
-      UNIT_TEST_STEP ("adopt.auto.seat_unwanted");
     }
 
     bool
@@ -1387,7 +1313,6 @@ namespace cubconn
       /* busy already: the session waited inside a transaction and was never a candidate */
       const bool taken = current_binding->state.compare_exchange_strong (expected, execution_state::busy)
 			 || expected == execution_state::busy;
-      UNIT_TEST_STEP ("adopt.auto.begin");
       return taken;
     }
 
@@ -1418,7 +1343,6 @@ namespace cubconn
 	{
 	  /* the session's own thread at a request boundary: no scan or reset needs to wake it */
 	  current_binding->state.store (execution_state::yielded);
-	  UNIT_TEST_STEP ("adopt.auto.reclaim_yielded");
 	}
     }
 
@@ -1429,20 +1353,13 @@ namespace cubconn
 	{
 	  return false;
 	}
-      UNIT_TEST_STEP ("adopt.auto.exit");
       /* from here no refused handoff or reset takes this session */
       const bool yielded = current_binding->state.exchange (execution_state::closing) == execution_state::yielded;
-      UNIT_TEST_STEP (yielded ? "adopt.auto.yield_ended" : "adopt.auto.finished");
       /* a yield keeps the session whatever the KEEP mode: only the server or the broker yields it, at a safe point */
       const bool keep = yielded;
       current_binding.reset ();
       return keep;
     }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-    /* the channel a sign-off picked for its SESSION_END, for a unit test (bridge_adoption_last_end) */
-    static std::atomic<std::uint64_t> bridge_last_end_channel { 0 };
-#endif
 
     void
     registry_session_finished (std::uint32_t token)
@@ -1497,12 +1414,9 @@ namespace cubconn
 	  }
       }
       m->registry_cv.notify_all ();
-      UNIT_TEST_STEP ("adopt.finish.erased");
       if (!found || direct)
 	{
-	  UNIT_TEST_STEP ("adopt.finish.direct");
 	  m->active_finishers.fetch_sub (1);
-	  UNIT_TEST_STEP ("adopt.finish.done");
 	  return;
 	}
 
@@ -1523,10 +1437,6 @@ namespace cubconn
 	      }
 	  }
       }
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-      bridge_last_end_channel = ch != NULL ? ch->id : 0;
-#endif
-      UNIT_TEST_STEP ("adopt.finish.picked");
       if (ch != NULL)
 	{
 	  session_end_body body = {};
@@ -1535,7 +1445,6 @@ namespace cubconn
 	  (void) send_message (*ch, msg_op::SESSION_END, &body, sizeof (body));
 	}
       m->active_finishers.fetch_sub (1);
-      UNIT_TEST_STEP ("adopt.finish.done");
     }
 
     void
@@ -1554,7 +1463,6 @@ namespace cubconn
 	m->seats_wanted.store (false);
       }
       m->seat_cv.notify_all ();
-      UNIT_TEST_STEP ("seat.given_back");
       if (!m->stopping.load ())
 	{
 	  std::vector<std::shared_ptr<channel>> brokers;
@@ -1699,7 +1607,6 @@ namespace cubconn
 	  std::memcpy (frame + sizeof (header), &body, sizeof (body));
 	  (void) send_all (ch->fd, frame + n, total - (std::size_t) n);
 	}
-      UNIT_TEST_STEP ("seat.returned");
       return true;
     }
 
@@ -1744,7 +1651,6 @@ namespace cubconn
 	    {
 	      driver_session_thread_reset (entry_p);
 	    }
-	  UNIT_TEST_STEP ("pool.back");
 
 	  std::shared_ptr<session_start> next;
 	  try
@@ -1769,7 +1675,6 @@ namespace cubconn
 	{
 	  driver_session_thread_end (entry_p);
 	}
-      UNIT_TEST_STEP ("pool.ended");
       std::lock_guard<std::mutex> guard (pool->mutex);
       pool->threads--;
     }
@@ -1784,7 +1689,6 @@ namespace cubconn
 	  {
 	    std::shared_ptr<session_start> start = m.pool->idle.back ();
 	    m.pool->idle.pop_back ();
-	    UNIT_TEST_STEP ("pool.taken");
 	    return start;
 	  }
 	m.pool->threads++;
@@ -1793,7 +1697,6 @@ namespace cubconn
 	{
 	  std::shared_ptr<session_start> start = std::make_shared<session_start> ();
 	  std::thread (session_thread_run, m.pool, start).detach ();
-	  UNIT_TEST_STEP ("pool.made");
 	  return start;
 	}
       catch (...)
@@ -1851,7 +1754,6 @@ namespace cubconn
     handle_handoff (manager &m, channel &ch, const handoff_body &body, int client_fd)
     {
       reject_body reject;
-      UNIT_TEST_STEP ("adopt.handoff.received");
       if (client_fd < 0 || body.token == 0 || body.token > INT32_MAX)
 	{
 	  if (client_fd >= 0)
@@ -1909,11 +1811,6 @@ namespace cubconn
 	std::lock_guard<std::mutex> guard (m.seat_mutex);
 	exceeded = css_increment_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, body.normal_seat_only != 0,
 						&seat) != NO_ERROR;
-	if (!exceeded && UNIT_TEST_CHOICE ("adopt.clients_exceeded", &ch, false))
-	  {
-	    css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
-	    exceeded = true;
-	  }
 	if (exceeded)
 	  {
 	    m.seats_wanted.store (true);
@@ -1938,7 +1835,6 @@ namespace cubconn
 	  return;
 	}
 
-      UNIT_TEST_STEP ("adopt.handoff.checked");
 
       session_params params;
       params.client_fd = client_fd;
@@ -2022,7 +1918,6 @@ namespace cubconn
 	    m.registry.emplace (token, entry);
 	  }
       }
-      UNIT_TEST_STEP ("adopt.handoff.registered");
       if (refused)
 	{
 	  session_start_release (start, NULL);
@@ -2047,7 +1942,6 @@ namespace cubconn
       ack.client_port = params.client_port;
       if (send_message (ch, msg_op::HANDOFF_ACK, &ack, sizeof (ack)) == NO_ERROR)
 	{
-	  UNIT_TEST_STEP ("adopt.handoff.acked");
 	  session_start_release (start, &params);
 	  return;
 	}
@@ -2111,8 +2005,7 @@ namespace cubconn
 
       /* the admission of boot_check_client_admission () goes by the peer's address, which the session's
        * socketless conn entry does not have */
-      const bool peer_near = UNIT_TEST_CHOICE ("adopt.peer_near", &ch,
-			     !ch.remote || css_peer_is_this_host (ch.fd) || css_is_ha_node_address (ch.fd));
+      const bool peer_near = !ch.remote || css_peer_is_this_host (ch.fd) || css_is_ha_node_address (ch.fd);
       struct sockaddr_in peer;
       socklen_t peer_len = sizeof (peer);
       std::memset (&peer, 0, sizeof (peer));
@@ -2180,7 +2073,6 @@ namespace cubconn
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  return false;
 	}
-      UNIT_TEST_STEP ("adopt.direct.prepped");
 
       session_params params;
       params.client_fd = -1;
@@ -2225,7 +2117,7 @@ namespace cubconn
 	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
 	std::lock_guard<std::mutex> reg_guard (m.registry_mutex);
 	std::uint32_t token = 0;
-	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false) || m.stopping.load () || ch.fd < 0)
+	if (m.stopping.load () || ch.fd < 0)
 	  {
 	    refused = true;
 	    reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
@@ -2263,7 +2155,6 @@ namespace cubconn
 	}
 
       session_start_release (start, &params);
-      UNIT_TEST_STEP ("adopt.direct.committed");
       return true;
     }
 
@@ -2342,7 +2233,6 @@ namespace cubconn
     handle_session_config (manager &m, channel &ch, const session_config &config)
     {
       session_change_reply reply = { 0 };
-      UNIT_TEST_STEP ("conf.handle.asked");
       try
 	{
 	  std::lock_guard<std::mutex> guard (m.registry_mutex);
@@ -2351,15 +2241,8 @@ namespace cubconn
 	    {
 	      latest = config;
 	    }
-	  UNIT_TEST_STEP ("conf.handle.begun");
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-	  for (auto *entry : bridge_registry_walk (&m))
-	    {
-	      const auto &pair = *entry;
-#else
 	  for (const auto &pair : m.registry)
 	    {
-#endif
 	      session_binding &binding = *pair.second.binding;
 	      if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) != 0)
 		{
@@ -2375,17 +2258,11 @@ namespace cubconn
 		    binding.config = config;
 		  }
 	      }
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-	      bridge_conf_token = pair.first;
-	      bridge_conf_newer = newer;
-#endif
-	      UNIT_TEST_STEP ("conf.write");
 	      if (!newer)
 		{
 		  continue;
 		}
 	      binding.config_changed.store (true);
-	      UNIT_TEST_STEP ("conf.flag");
 	    }
 	}
       catch (const std::bad_alloc &)
@@ -2393,10 +2270,6 @@ namespace cubconn
 	  return;		/* no reply: the broker reports the change as not delivered */
 	}
       (void) send_message (ch, msg_op::SESSION_CONFIG_REPLY, &reply, sizeof (reply));
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-      bridge_conf_affected = reply.affected;
-#endif
-      UNIT_TEST_STEP ("conf.handle.end");
     }
 
     /* SESSION_STATUS: 'cubrid broker status' asks for the rows of the broker's sessions, a page at a time. Each
@@ -2411,7 +2284,6 @@ namespace cubconn
       session_status_reply_body reply = { 0, 0, (std::int32_t) getpid () };
       std::size_t count, picked = 0;
 
-      UNIT_TEST_STEP ("status.scan.asked");
       buffer = (char *) malloc (sizeof (reply) + max_rows * sizeof (session_stat_row));
       if (buffer == NULL)
 	{
@@ -2419,7 +2291,6 @@ namespace cubconn
 	}
       rows = (session_stat_row *) (buffer + sizeof (reply));
       count = registry_stats_snapshot (rows, max_rows);
-      UNIT_TEST_STEP ("status.scan.done");
 
       /* the page: the SESSION_STATUS_PAGE smallest tokens above after_token, of this broker */
       for (std::size_t i = 0; i < count; i++)
@@ -2433,19 +2304,13 @@ namespace cubconn
       {
 	return a.token < b.token;
       });
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-      /* a path test's model pages by fewer rows than the protocol's page */
-      const std::size_t page = bridge_status_page != 0 ? bridge_status_page : SESSION_STATUS_PAGE;
-#else
       const std::size_t page = SESSION_STATUS_PAGE;
-#endif
       reply.count = (std::uint32_t) std::min<std::size_t> (picked, page);
       reply.more = picked > page ? 1 : 0;
       std::memcpy (buffer, &reply, sizeof (reply));
       (void) send_message (ch, msg_op::SESSION_STATUS_REPLY, buffer,
 			   sizeof (reply) + reply.count * sizeof (session_stat_row));
       free (buffer);
-      UNIT_TEST_STEP ("status.reply.sent");
     }
 
     /* SESSION_LOG: broker_changer gave one session of the broker a SQL_LOG mode of its own.  The broker does not
@@ -2456,19 +2321,11 @@ namespace cubconn
     handle_session_log (manager &m, channel &ch, const session_log_body &body)
     {
       session_change_reply reply = { 0 };
-      UNIT_TEST_STEP ("conf.handle.asked");
       if (body.log_index > 0)
 	{
 	  std::lock_guard<std::mutex> guard (m.registry_mutex);
-	  UNIT_TEST_STEP ("conf.handle.begun");
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-	  for (auto *entry : bridge_registry_walk (&m))
-	    {
-	      const auto &pair = *entry;
-#else
 	  for (const auto &pair : m.registry)
 	    {
-#endif
 	      session_binding &binding = *pair.second.binding;
 	      if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) != 0)
 		{
@@ -2497,24 +2354,14 @@ namespace cubconn
 		    binding.log_own.sql_log_mode = body.sql_log_mode;
 		  }
 	      }
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-	      bridge_conf_token = pair.first;
-	      bridge_conf_newer = newer;
-#endif
-	      UNIT_TEST_STEP ("conf.write");
 	      if (!newer)
 		{
 		  continue;
 		}
 	      binding.config_changed.store (true);
-	      UNIT_TEST_STEP ("conf.flag");
 	    }
 	}
       (void) send_message (ch, msg_op::SESSION_CONFIG_REPLY, &reply, sizeof (reply));
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-      bridge_conf_affected = reply.affected;
-#endif
-      UNIT_TEST_STEP ("conf.handle.end");
     }
 
     static void
@@ -2560,7 +2407,6 @@ namespace cubconn
     channel_thread_run (manager *m, std::shared_ptr<channel> ch)
     {
       pthread_setname_np (pthread_self (), "adoption-chan");
-      UNIT_TEST_STEP ("adopt.chan.start");
       /* CANCEL handling lands in engine code that uses the thread-local
        * error context (logtb interrupt notification) — register this foreign
        * thread like the session threads do */
@@ -2609,7 +2455,6 @@ namespace cubconn
 	  const bool control_op = (msg_op) header.op == msg_op::RESET;
 	  if (protocol_op)
 	    {
-	      UNIT_TEST_STEP (control_op ? "adopt.ctl.recv" : "adopt.chan.recv");
 	    }
 
 	  if (ch->remote
@@ -2645,15 +2490,12 @@ namespace cubconn
 		  (void) send_message (*ch, msg_op::HELLO_ACK, &ack, sizeof (ack));
 		  /* before the broker's next request is read: it has the refused types when its dial returns */
 		  ch->hello_done.store (true);
-		  UNIT_TEST_STEP ("adopt.hello.acked");
 		  {
 		    std::lock_guard<std::mutex> guard (m->admission_mutex);
 		    admission_body admission;
 		    admission.refused_types = admission_refused_types ();
-		    UNIT_TEST_STEP ("adopt.hello.read");
 		    (void) send_message (*ch, msg_op::ADMISSION, &admission, sizeof (admission));
 		  }
-		  UNIT_TEST_STEP ("adopt.hello.sent");
 		}
 	      break;
 	    case msg_op::HANDOFF:
@@ -2712,7 +2554,6 @@ namespace cubconn
 		{
 		  admission_body body;
 		  std::memcpy (&body, payload, sizeof (body));
-		  UNIT_TEST_STEP ("adopt.ack.recv");
 		  ha_close_set (*m, ch->broker_name, body.refused_types);
 		}
 	      break;
@@ -2745,7 +2586,6 @@ namespace cubconn
 	    }
 	  if (protocol_op)
 	    {
-	      UNIT_TEST_STEP (control_op ? "adopt.ctl.handled" : "adopt.chan.handled");
 	    }
 
 	  if (handoff_fd >= 0)
@@ -2771,7 +2611,6 @@ channel_done:
 	  }
       }
       ch->dead.store (true);
-      UNIT_TEST_STEP ("adopt.chan.closed");
       if (ch->hello_done.load () && !m->stopping.load ())
 	{
 	  /* no driver comes back through this broker before its next channel, whose HELLO carries the verdict of
@@ -2847,7 +2686,6 @@ channel_done:
       pthread_setname_np (pthread_self (), "adoption-accept");
       for (;;)
 	{
-	  UNIT_TEST_STEP ("adopt.accept.wait");
 	  int fd = accept (m->listen_fd, NULL, NULL);
 	  if (fd < 0)
 	    {
@@ -3045,7 +2883,6 @@ channel_done:
 	{
 	  m->accept_thread.join ();
 	}
-      UNIT_TEST_STEP ("adopt.stop.begun");
 
       /* wake the control-channel readers; their (joinable) threads mark
        * themselves dead and are joined below (codex review F3) */
@@ -3060,7 +2897,6 @@ channel_done:
 	      }
 	  }
       }
-      UNIT_TEST_STEP ("adopt.stop.channels_shut");
 
       /* stop every adopted session as css_stop_all_workers () stops a request
        * worker, round after round until each has signed off (their loops block
@@ -3106,11 +2942,9 @@ channel_done:
 	      }
 	    if (first)
 	      {
-		UNIT_TEST_STEP_UNLOCKED ("adopt.stop.registry_shut", m->registry_mutex.native_handle ());
 	      }
 	    else
 	      {
-		UNIT_TEST_STEP_UNLOCKED ("adopt.stop.round", m->registry_mutex.native_handle ());
 	      }
 	    if (!left)
 	      {
@@ -3133,11 +2967,9 @@ channel_done:
 	  er_log_debug (ARG_FILE_LINE, "adoption: sessions still registered after %d s; could not stop all sessions\n",
 			wait_secs);
 	  unlink (m->socket_path.c_str ());
-	  UNIT_TEST_STEP ("adopt.stop.exit");
 	  _exit (0);
 	}
 
-      UNIT_TEST_STEP ("adopt.stop.drained");
     }
 
     void
@@ -3166,13 +2998,11 @@ channel_done:
 		    css_stop_session_thread (*stopper, *pin.thread, THREAD_STOP_LOGWR);
 		  }
 	      }
-	    UNIT_TEST_STEP_UNLOCKED ("adopt.logwr.round", m->registry_mutex.native_handle ());
 	    if (css_is_shutdown_timeout_expired ())
 	      {
 		/* as css_stop_all_workers () when a log writer does not stop */
 		er_log_debug (ARG_FILE_LINE, "adoption: could not stop the sessions of log receivers\n");
 		unlink (m->socket_path.c_str ());
-		UNIT_TEST_STEP ("adopt.stop.exit");
 		_exit (0);
 	      }
 	    (void) m->registry_cv.wait_for (lock, std::chrono::milliseconds (50));
@@ -3185,7 +3015,6 @@ channel_done:
 	{
 	  std::this_thread::sleep_for (std::chrono::milliseconds (10));
 	}
-      UNIT_TEST_STEP ("adopt.stop.finished");
 
       /* join the channel threads outside channels_mutex: a handler that is
        * still running (HELLO, an undone handoff's sign-off) takes it */
@@ -3202,7 +3031,6 @@ channel_done:
 	    }
 	}
       channels.clear ();
-      UNIT_TEST_STEP ("adopt.stop.joined");
 
       unlink (m->socket_path.c_str ());
       adoption_Manager = NULL;
@@ -3215,453 +3043,6 @@ channel_done:
       stop_sessions ();
       stop_log_writers ();
     }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-    /*
-     * bridge_adoption_peek () - a unit test reads who owns a descriptor and the manager's counters
-     *   return: false when no manager exists
-     *   fd(in): a descriptor number
-     *   channel(out): a channel of the table holds fd
-     *   session(out): a registry entry's session holds fd
-     *   direct(out): that entry is a DIRECT_CONNECT session's
-     *   registered(out): the number of registry entries
-     *   finishers(out): active_finishers
-     */
-    bool
-    bridge_adoption_peek (int fd, bool *channel, bool *session, bool *direct, int *registered, int *finishers)
-    {
-      manager *m = adoption_Manager;
-      *channel = *session = *direct = false;
-      *registered = *finishers = 0;
-      if (m == NULL)
-	{
-	  return false;
-	}
-      {
-	std::lock_guard<std::mutex> guard (m->channels_mutex);
-	for (auto &pair : m->channels)
-	  {
-	    std::lock_guard<std::mutex> send_guard (pair.second->send_mutex);
-	    *channel = *channel || pair.second->fd == fd;
-	  }
-      }
-      {
-	std::lock_guard<std::mutex> guard (m->registry_mutex);
-	for (auto &pair : m->registry)
-	  {
-	    std::lock_guard<std::mutex> binding_guard (pair.second.binding->mutex);
-	    if (pair.second.binding->client_fd == fd)
-	      {
-		*session = true;
-		*direct = pair.second.direct;
-	      }
-	  }
-	*registered = (int) m->registry.size ();
-      }
-      *finishers = m->active_finishers.load ();
-      return true;
-    }
-
-    /* a unit test reads the channel the last sign-off picked for its SESSION_END (0: none) */
-    std::uint64_t
-    bridge_adoption_last_end (void)
-    {
-      return bridge_last_end_channel;
-    }
-
-    /* a unit test reads the AUTO state of the session whose driver has a port: 0 busy, 1 idle, 2 yielded, 3 closing;
-     * -1 when no registered session has it */
-    int
-    bridge_adoption_auto_state (int client_port)
-    {
-      manager *m = adoption_Manager;
-      if (m == NULL)
-	{
-	  return -1;
-	}
-      std::lock_guard<std::mutex> guard (m->registry_mutex);
-      for (const auto &pair : m->registry)
-	{
-	  if (pair.second.client_port == client_port)
-	    {
-	      switch (pair.second.binding->state.load ())
-		{
-		case execution_state::idle:
-		  return 1;
-		case execution_state::yielded:
-		  return 2;
-		case execution_state::closing:
-		  return 3;
-		default:
-		  return 0;
-		}
-	    }
-	}
-      return -1;
-    }
-
-    /* a unit test reads the broker types whose idle sessions the broker's HA idle close ends (ADR 0096); -1 when the
-     * server holds no verdict for the broker */
-    std::int64_t
-    bridge_adoption_ha_close (const char *broker_name)
-    {
-      manager *m = adoption_Manager;
-      if (m == NULL)
-	{
-	  return -1;
-	}
-      std::lock_guard<std::mutex> guard (m->registry_mutex);
-      auto it = m->ha_close.find (broker_name);
-      return it == m->ha_close.end () ? -1 : (std::int64_t) it->second->load ();
-    }
-
-    /* a unit test makes an idle AUTO session yield, as the refusal of a handoff to a full server does: the one whose
-     * driver has client_port, or any (0) */
-    bool
-    bridge_adoption_yield_idle (int client_port)
-    {
-      manager *m = adoption_Manager;
-      if (m == NULL)
-	{
-	  return false;
-	}
-      if (client_port == 0)
-	{
-	  return yield_idle_session (*m);
-	}
-      std::shared_ptr<session_binding> binding;
-      {
-	std::lock_guard<std::mutex> guard (m->registry_mutex);
-	for (const auto &pair : m->registry)
-	  {
-	    execution_state expected = execution_state::idle;
-	    if (pair.second.client_port == client_port
-		&& pair.second.binding->state.compare_exchange_strong (expected, execution_state::yielded))
-	      {
-		binding = pair.second.binding;
-		break;
-	      }
-	  }
-      }
-      if (binding == nullptr)
-	{
-	  return false;
-	}
-      wake_session (binding);
-      return true;
-    }
-
-    /* a unit test reads whether stop () has begun */
-    bool
-    bridge_adoption_stopping (void)
-    {
-      manager *m = adoption_Manager;
-      return m != NULL && m->stopping.load ();
-    }
-
-    /*
-     * bridge_adoption_registry () - a unit test reads the tokens of the registry's sessions
-     *   return: false when no manager exists
-     */
-    bool
-    bridge_adoption_registry (std::vector<std::uint32_t> *tokens)
-    {
-      manager *m = adoption_Manager;
-      tokens->clear ();
-      if (m == NULL)
-	{
-	  return false;
-	}
-      std::lock_guard<std::mutex> guard (m->registry_mutex);
-      for (const auto &pair : m->registry)
-	{
-	  tokens->push_back (pair.first);
-	}
-      return true;
-    }
-
-    /* the transaction of the session whose driver connection has the test's port at its other end */
-    bool
-    bridge_adoption_session_tran (int client_port, int *tran_index)
-    {
-      manager *m = adoption_Manager;
-      if (m == NULL)
-	{
-	  return false;
-	}
-      std::lock_guard<std::mutex> guard (m->registry_mutex);
-      for (auto &pair : m->registry)
-	{
-	  std::lock_guard<std::mutex> binding_guard (pair.second.binding->mutex);
-	  struct sockaddr_in peer;
-	  socklen_t len = sizeof (peer);
-	  if (pair.second.binding->client_fd >= 0
-	      && getpeername (pair.second.binding->client_fd, (struct sockaddr *) &peer, &len) == 0
-	      && peer.sin_family == AF_INET && ntohs (peer.sin_port) == client_port)
-	    {
-	      *tran_index = pair.second.binding->tran_index;
-	      return true;
-	    }
-	}
-      return false;
-    }
-
-    /*
-     * bridge_adoption_session () - a unit test reads the session whose connection is fd
-     *   return: false when no registered session holds fd
-     *   token(out): the session's token
-     *   executing(out): a request of the session runs
-     */
-    bool
-    bridge_adoption_session (int fd, std::uint32_t *token, bool *executing)
-    {
-      manager *m = adoption_Manager;
-      if (m == NULL)
-	{
-	  return false;
-	}
-      std::lock_guard<std::mutex> guard (m->registry_mutex);
-      for (auto &pair : m->registry)
-	{
-	  std::lock_guard<std::mutex> binding_guard (pair.second.binding->mutex);
-	  if (pair.second.binding->client_fd == fd)
-	    {
-	      *token = pair.first;
-	      *executing = pair.second.binding->executing;
-	      return true;
-	    }
-	}
-      return false;
-    }
-
-    /* a unit test names the order of the status scan by the rank of each token (nullptr: the hash table's order) and
-     * the rows of a status page (0: SESSION_STATUS_PAGE) */
-    void
-    bridge_adoption_status_scan (int (*rank) (std::uint32_t token), std::size_t page)
-    {
-      bridge_scan_rank = rank;
-      bridge_status_page = page;
-    }
-
-    /* the binding the status scan read last, and its row as copied (token 0 when the binding had no row); read by
-     * the test while the scanning thread is parked after it */
-    std::uint32_t
-    bridge_adoption_status_copied (session_stat_row *row)
-    {
-      *row = bridge_scan_copied;
-      return bridge_scan_copied_token;
-    }
-
-    /* the row the calling session thread has published (false: no session, or no row yet); a test runs it in the
-     * session's thread, so that no registry_mutex a parked scan holds is needed */
-    bool
-    bridge_adoption_current_row (session_stat_row *row)
-    {
-      if (current_session == nullptr)
-	{
-	  return false;
-	}
-      std::lock_guard<std::mutex> control_guard (current_session->control_mutex);
-      *row = current_session->stats;
-      return current_session->stats_published;
-    }
-
-    /* the session a SESSION_CONFIG or SESSION_LOG handler came to last */
-    std::uint32_t
-    bridge_adoption_conf_session (void)
-    {
-      return bridge_conf_token;
-    }
-
-    /* whether this server refuses a HANDOFF's token as TOKEN_TAKEN while its sessions hold the tokens held */
-    bool
-    bridge_adoption_token_taken (const std::vector<std::uint32_t> &held, std::uint32_t token)
-    {
-      std::unordered_map<std::uint32_t, session_entry> registry;
-      for (std::uint32_t t : held)
-	{
-	  registry.emplace (t, session_entry ());
-	}
-      return handoff_token_taken (registry, token);
-    }
-
-    /* whether a cancel or a status probe names a session with this port and session id (binding_is_named_by) */
-    bool
-    bridge_adoption_names (unsigned short client_port, unsigned int session_id, bool session_id_required,
-			   const session_ref_body &ref)
-    {
-      session_binding binding;
-      binding.client_port = client_port;
-      binding.session_id = session_id;
-      binding.session_id_required = session_id_required;
-      return binding_names_locked (binding, ref);
-    }
-
-    /* the one session in the registry: what a cancel names and what it finds (false: none, or more than one) */
-    bool
-    bridge_adoption_sole_session (std::uint32_t *token, unsigned int *session_id, int *tran_index, bool *executing,
-				  bool *upload_open)
-    {
-      manager *m = adoption_Manager;
-      if (m == NULL)
-	{
-	  return false;
-	}
-      std::lock_guard<std::mutex> guard (m->registry_mutex);
-      if (m->registry.size () != 1)
-	{
-	  return false;
-	}
-      auto it = m->registry.begin ();
-      std::lock_guard<std::mutex> binding_guard (it->second.binding->mutex);
-      *token = it->first;
-      *session_id = it->second.binding->session_id;
-      *tran_index = it->second.binding->tran_index;
-      *executing = it->second.binding->executing;
-      *upload_open = it->second.binding->upload_open;
-      return true;
-    }
-
-    /* whether the handler took its message for the session it came to last (newer than the session's) */
-    bool
-    bridge_adoption_conf_newer (void)
-    {
-      return bridge_conf_newer;
-    }
-
-    /* the affected count of the last SESSION_CONFIG_REPLY */
-    std::int32_t
-    bridge_adoption_conf_affected (void)
-    {
-      return bridge_conf_affected;
-    }
-
-    /* the conf the server keeps as the broker's latest (registry_mutex) */
-    bool
-    bridge_adoption_latest (const char *broker, session_config *config)
-    {
-      manager *m = adoption_Manager;
-      if (m == NULL)
-	{
-	  return false;
-	}
-      std::lock_guard<std::mutex> guard (m->registry_mutex);
-      auto it = m->latest_config.find (broker);
-      if (it == m->latest_config.end ())
-	{
-	  return false;
-	}
-      *config = it->second;
-      return true;
-    }
-
-    /* the descriptor the last registry_shutdown_session pinned */
-    int
-    bridge_adoption_kill_fd (void)
-    {
-      return bridge_kill_fd;
-    }
-
-    /* the calling session thread's binding: its descriptor, pins, closing mark and transaction (false: no session) */
-    bool
-    bridge_adoption_current_binding (int *client_fd, int *users, bool *closing, int *tran_index)
-    {
-      if (current_session == nullptr)
-	{
-	  return false;
-	}
-      std::lock_guard<std::mutex> guard (current_session->mutex);
-      *client_fd = current_session->client_fd;
-      *users = current_session->users;
-      *closing = current_session->closing;
-      *tran_index = current_session->tran_index;
-      return true;
-    }
-
-    /* the calling session thread's binding: its conf, its own SQL_LOG mode and its flag (false: no session) */
-    bool
-    bridge_adoption_current_config (session_config *config, session_log_own *own, bool *changed)
-    {
-      if (current_session == nullptr)
-	{
-	  return false;
-	}
-      std::lock_guard<std::mutex> control_guard (current_session->control_mutex);
-      *config = current_session->config;
-      *own = current_session->log_own;
-      *changed = current_session->config_changed.load ();
-      return true;
-    }
-
-    /* bind a fresh unpublished session_binding on the calling thread for unit tests */
-    void
-    bridge_adoption_ut_bind_empty (bool enable)
-    {
-      if (enable)
-	{
-	  current_session = std::make_shared<session_binding> ();
-	}
-      else
-	{
-	  current_session.reset ();
-	}
-    }
-
-    /* minimal registry setup/probe helpers for FnStatusProbe path tests (no sockets/DB boot required) */
-    bool
-    bridge_fn_status_init (std::uint32_t token)
-    {
-      if (adoption_Manager == NULL)
-	{
-	  adoption_Manager = new manager ();
-	}
-      auto binding = std::make_shared<session_binding> ();
-      {
-	std::lock_guard<std::mutex> guard (adoption_Manager->registry_mutex);
-	session_entry entry {};
-	entry.token = token;
-	entry.binding = binding;
-	adoption_Manager->registry[token] = std::move (entry);
-      }
-      current_session = binding;
-      current_session_token = token;
-      return true;
-    }
-
-    bool
-    bridge_fn_status_get (std::uint32_t token, int *out_status)
-    {
-      manager *m = adoption_Manager;
-      if (m == NULL)
-	{
-	  return false;
-	}
-      std::lock_guard<std::mutex> guard (m->registry_mutex);
-      auto it = m->registry.find (token);
-      if (it == m->registry.end ())
-	{
-	  return false;
-	}
-      *out_status = it->second.binding->fn_status.load (std::memory_order_acquire);
-      return true;
-    }
-
-    void
-    bridge_fn_status_erase (std::uint32_t token)
-    {
-      manager *m = adoption_Manager;
-      if (m != NULL)
-	{
-	  std::lock_guard<std::mutex> guard (m->registry_mutex);
-	  m->registry.erase (token);
-	}
-      if (current_session_token == token)
-	{
-	  current_session.reset ();
-	  current_session_token = 0;
-	}
-    }
-#endif /* CUBRID_UNIT_TEST_ENABLED */
   }				/* namespace adoption */
 }				/* namespace cubconn */
 

@@ -31,7 +31,6 @@
 #include "xserver_interface.h"
 #include "boot_sr.h"
 #include "connection_error.h"
-#include "fault_injection.h"
 #include "connection_sr.h"
 #include "critical_section.h"
 #include "event_log.h"
@@ -179,15 +178,6 @@ net_server_request_is_refused (THREAD_ENTRY * thread_p, int request)
   return true;
 }
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test that boots the server without its network layer fills the request table */
-void
-bridge_net_server_init (void)
-{
-  net_server_init ();
-}
-#endif
-
 /*
  * net_server_request_begin () - count and trace a request that is about to run, and start its resource tracking;
  *				 the request ends the tracking with pop_resource_tracks ()
@@ -283,7 +273,6 @@ net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_i
 
   /* count and interrupt if possible */
   active_workers = css_count_transaction_worker_threads (thread_p, tran_index, client_id);
-  UNIT_TEST_STEP ("wakeup.counted");
   if (active_workers > 0)
     {
       if (!logtb_is_interrupted_tran (thread_p, false, &continue_check, tran_index))

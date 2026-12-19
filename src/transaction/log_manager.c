@@ -5827,9 +5827,7 @@ static void
 log_publish_commit (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
   logtb_complete_mvcc (thread_p, tdes, true);
-  UNIT_TEST_STEP ("revoke.mvcc");
   logtb_move_auth_epoch_on_commit (tdes);
-  UNIT_TEST_STEP ("revoke.epoch");
 }
 
 /*

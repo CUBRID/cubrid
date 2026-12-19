@@ -49,7 +49,6 @@
 #include "packer.hpp"		/* packing_packer */
 #include "network_callback_cl.hpp"
 #include "sp_context_rules.hpp"
-#include "fault_injection.h"
 
 #if defined (SERVER_MODE)
 #include "client_session_context.hpp"
@@ -170,10 +169,8 @@ method_dispatch (packing_unpacker &unpacker)
   csc->er_dispatch_floor = er_stack_depth ();
 
   tran_begin_libcas_function ();
-  UNIT_TEST_STEP ("dispatch.in");
   int depth = tran_get_libcas_depth ();
-  /* a unit test gives the depth limit of its model */
-  if (UNIT_TEST_CHOICE ("dispatch.too_deep", NULL, depth > METHOD_MAX_RECURSION_DEPTH))
+  if (depth > METHOD_MAX_RECURSION_DEPTH)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_TOO_MANY_NESTED_CALL, 0);
       error = ER_SP_TOO_MANY_NESTED_CALL;
@@ -190,7 +187,6 @@ method_dispatch (packing_unpacker &unpacker)
       error = method_dispatch_internal (unpacker);
       er_stmt_fail_end (&stmt_fail_saved);
     }
-  UNIT_TEST_STEP ("dispatch.done");
 
   tran_end_libcas_function ();
 

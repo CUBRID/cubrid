@@ -730,19 +730,6 @@ unloaddb_thin (const char *exec_name, const char *user, const char *password, in
 
   return status;
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* the path check of a thin unloaddb with these file names of its command line */
-CSQL_WIRE_FILE_CHECKER
-bridge_unloaddb_thin_file_checker (char *input, const char *dirname, char *prefix, char *hash)
-{
-  input_filename = input;
-  output_dirname = dirname;
-  output_prefix = prefix;
-  hash_filename = hash;
-  return unloaddb_thin_file;
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
 #endif /* SA_MODE */
 
 #if defined (SERVER_MODE)

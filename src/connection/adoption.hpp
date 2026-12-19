@@ -417,37 +417,6 @@ namespace cubconn
     /* a socket cub_master handed over becomes a remote channel (its first frame: DIRECT_CONNECT or CANCEL), or
      * is refused with reason when that is not zero. Takes fd. Called by the thread that calls stop (). */
     void adopt_remote (int fd, reject_reason refuse);
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-    /* driver_session.cpp: connection_is_detachable of the calling session thread */
-    bool bridge_connection_is_detachable (void);
-    /* a unit test reads who owns a descriptor (a channel, a session) and the manager's counters */
-    bool bridge_adoption_peek (int fd, bool *channel, bool *session, bool *direct, int *registered, int *finishers);
-    /* a unit test reads the token of the session whose connection is fd and whether a request of it runs */
-    bool bridge_adoption_session (int fd, std::uint32_t *token, bool *executing);
-    void bridge_adoption_status_scan (int (*rank) (std::uint32_t token), std::size_t page);
-    std::uint32_t bridge_adoption_status_copied (session_stat_row *row);
-    bool bridge_adoption_current_row (session_stat_row *row);
-    std::uint32_t bridge_adoption_conf_session (void);
-    std::int32_t bridge_adoption_conf_affected (void);
-    bool bridge_adoption_conf_newer (void);
-    bool bridge_adoption_token_taken (const std::vector<std::uint32_t> &held, std::uint32_t token);
-    bool bridge_adoption_names (unsigned short client_port, unsigned int session_id, bool session_id_required,
-				const session_ref_body &ref);
-    bool bridge_adoption_sole_session (std::uint32_t *token, unsigned int *session_id, int *tran_index, bool *executing,
-				       bool *upload_open);
-    int bridge_adoption_kill_fd (void);
-    bool bridge_adoption_latest (const char *broker, session_config *config);
-    bool bridge_adoption_current_binding (int *client_fd, int *users, bool *closing, int *tran_index);
-    bool bridge_adoption_current_config (session_config *config, session_log_own *own, bool *changed);
-    bool bridge_adoption_session_tran (int client_port, int *tran_index);
-    /* the tokens of the registry's sessions */
-    bool bridge_adoption_registry (std::vector<std::uint32_t> *tokens);
-    bool bridge_adoption_stopping (void);
-    int bridge_adoption_auto_state (int client_port);
-    std::int64_t bridge_adoption_ha_close (const char *broker_name);
-    bool bridge_adoption_yield_idle (int client_port);
-    std::uint64_t bridge_adoption_last_end (void);
-#endif
     /* the HA state or the replication delay changed: every broker gets the types refused now */
     void admission_changed (void);
 

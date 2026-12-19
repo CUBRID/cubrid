@@ -58,7 +58,6 @@
 
 #define ADOPTION_PROTOCOL_ONLY
 #include "adoption.hpp"
-#include "fault_injection.h"
 #include "db.h"			/* db_Connect_status — the legacy connected contract */
 
 #include <limits.h>
@@ -1463,7 +1462,6 @@ wire_roundtrip (wire_body * b, bool replay)
       wire_close_fd ();
       return ER_FAILED;
     }
-  UNIT_TEST_STEP ("wire.req.sent");
 
   wire_output output = { NULL, SIG_ERR };
 next_frame:
@@ -1784,7 +1782,6 @@ next_frame:
 	}
       /* keep the pager open and the request active: the next frame continues this reply */
       free (reply);
-      UNIT_TEST_STEP ("wire.frame.more");
       goto next_frame;
     }
   wire_clear_active_request ();
@@ -2284,14 +2281,12 @@ wire_cancel_send (void)
   int client_type = 0;
   unsigned short client_port = 0;
 
-  UNIT_TEST_STEP ("wire.cancel.woke");
   pthread_mutex_lock (&wire_Cancel_mutex);
   sig_atomic_t active = wire_Active_gen;
   sig_atomic_t target = wire_Cancel_gen;
   if (wire_Fd < 0 || wire_Token == 0 || active == 0 || target != active)
     {
       pthread_mutex_unlock (&wire_Cancel_mutex);
-      UNIT_TEST_STEP ("wire.cancel.dropped");
       return;
     }
   wire_Cancel_inflight = true;
@@ -2313,7 +2308,6 @@ wire_cancel_send (void)
 	}
     }
   pthread_mutex_unlock (&wire_Cancel_mutex);
-  UNIT_TEST_STEP ("wire.cancel.taken");
 
   struct timeval tv;
   tv.tv_sec = WIRE_CANCEL_TIMEOUT_SEC;
@@ -2362,7 +2356,6 @@ wire_cancel_send (void)
 	      if (wire_write_exact (fd, &header, sizeof (header)) == NO_ERROR
 		  && wire_write_exact (fd, &body, sizeof (body)) == NO_ERROR)
 		{
-		  UNIT_TEST_STEP ("wire.cancel.sent");
 		  cubconn::adoption::msg_header rheader;
 		  cubconn::adoption::cancel_reply_body rbody;
 		  if (wire_read_exact (fd, &rheader, sizeof (rheader)) == NO_ERROR
@@ -2420,56 +2413,4 @@ wire_cancel_send (void)
   wire_Cancel_inflight = false;
   pthread_cond_broadcast (&wire_Cancel_cv);
   pthread_mutex_unlock (&wire_Cancel_mutex);
-  UNIT_TEST_STEP ("wire.cancel.done");
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a test that plays the server: the connection of a local session, as csql_wire_connect leaves it */
-void
-bridge_wire_attach (int fd, unsigned int token, unsigned int session_id, const char *db)
-{
-  wire_Fd = fd;
-  wire_Token = token;
-  wire_Session_id = session_id;
-  wire_Local = true;
-  wire_Master = false;
-  wire_copy (wire_Db, sizeof (wire_Db), db);
-  wire_cancel_thread_start ();
-}
-
-/* one request as csql_wire_execute sends it (the body is the test's) */
-int
-bridge_wire_roundtrip (const char *body, int size)
-{
-  wire_body b = { NULL, 0, 0 };
-  if (wire_body_append (&b, body, (size_t) size) != NO_ERROR)
-    {
-      return ER_FAILED;
-    }
-  int status = wire_roundtrip (&b, false);
-  free (b.buf);
-  return status;
-}
-
-/* the cancel plumbing: the request awaiting its reply (0: none), the semaphore's count, a cancel in flight */
-void
-bridge_wire_cancel_state (int *active_gen, int *sem_count, bool * inflight)
-{
-  pthread_mutex_lock (&wire_Cancel_mutex);
-  *active_gen = (int) wire_Active_gen;
-  *inflight = wire_Cancel_inflight;
-  pthread_mutex_unlock (&wire_Cancel_mutex);
-  if (sem_getvalue (&wire_Cancel_sem, sem_count) != 0)
-    {
-      *sem_count = 0;
-    }
-}
-
-/* a file operation as the chunk loop does it, for a test that plays the server's frames */
-int
-bridge_wire_file_op (int op, int handle, int arg1, int arg2, off_t offset, const char *body, int body_size,
-		     char *answer, int *answer_size)
-{
-  return wire_file_op (op, handle, arg1, arg2, offset, body, body_size, answer, answer_size);
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */

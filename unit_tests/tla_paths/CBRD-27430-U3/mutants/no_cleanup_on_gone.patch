@@ -1,8 +1,0 @@
---- a/src/executables/master_heartbeat.c
-+++ b/src/executables/master_heartbeat.c
-@@ -7400,4 +7400,5 @@
- hb_local_group_server_gone (CSS_CONN_ENTRY * conn)
- {
-+  return;
-   HB_LOCAL_GROUP **pp = &hb_Local_groups;
- 

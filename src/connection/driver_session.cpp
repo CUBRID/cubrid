@@ -57,7 +57,6 @@
 #include "db.h"
 #include "db_client_type.hpp"
 #include "error_manager.h"
-#include "fault_injection.h"	// UNIT_TEST_STEP
 #include "log_impl.h"		// logtb_find_state, TRAN_UNACTIVE_2PC_PREPARE
 #include "network_interface_cl.h"	// boot_unregister_client
 #include "server_support.h"	// css_ha_server_state
@@ -564,7 +563,6 @@ namespace cubconn
 	{
 	  /* the SIGUSR1 (re)arming of the CAS loop is retired: cancel arrives
 	   * as a tran interrupt via the control channel (#117 D4) */
-	  UNIT_TEST_STEP ("drv.sess.top");
 	  if (wake_fd >= 0 && connection_is_detachable ())
 	    {
 	      /* nothing of this connection outlives a detach here: the session may be yielded while it waits */
@@ -582,7 +580,6 @@ namespace cubconn
 	      /* the connection closes after its reply and the client reconnects; an AUTO session stays kept */
 	      reclaim = true;
 	      registry_auto_reclaim ();
-	      UNIT_TEST_STEP ("drv.sess.reclaim");
 	      break;
 	    }
 	}
@@ -590,7 +587,6 @@ namespace cubconn
 	{
 	  /* cas.c's FN_KEEP_SESS of a reset at a transaction's end (a yield's own is kept already): the connection
 	   * closes and the session is kept */
-	  UNIT_TEST_STEP ("drv.sess.keep_sess");
 	  registry_auto_reclaim ();
 	}
 
@@ -631,8 +627,7 @@ namespace cubconn
       "cubconn::adoption::histogram_stub_request", "cubconn::adoption::histogram_stub_generation",
       "cubconn::adoption::histogram_stub_started",
       "is_first_request",
-      "bridge_lease_next", "csql_Asked_op", "csql_Asked_handle", "csql_Asked_path", "csql_Wire_end_gave_up",
-      "csql_Wire_end_torn", "cas_Log_own", "stream_Log",
+      "cas_Log_own", "stream_Log",
       "(anonymous namespace)::crypt_Md_ctx_pool", "__tls_guard", "_net_buf_size", "base_client_timeb",
       "base_server_epoch", "base_server_timeb", "broker_name", "cas_As_slot", "cas_Log_client_ip", "cas_Log_user",
       "cas_client_type",
@@ -940,7 +935,6 @@ namespace cubconn
 #if !defined (NDEBUG)
       tls_check_end ();
 #endif
-      UNIT_TEST_STEP ("drv.thread.reset");
     }
 
     void
@@ -980,7 +974,6 @@ namespace cubconn
       struct timeval session_start;
       session_stat_row stats = {};
 
-      UNIT_TEST_STEP ("drv.sess.start");
 
       /* a routine's SQL takes its statements from the session's statement cache (CBRD-28483): the CAS did this once
        * at its start, the folded sessions share the operations */
@@ -1202,7 +1195,6 @@ namespace cubconn
 	    goto retire;
 	  }
       }
-      UNIT_TEST_STEP ("drv.sess.admitted");
 
       /* a thin csql audits its DDL as the csql process did (csql_<db>_ddl.log), a broker's session as its CAS */
       logddl_init (params.direct && BOOT_CSQL_CLIENT_TYPE (params.client_type) ? APP_NAME_CSQL : APP_NAME_CAS);
@@ -1239,8 +1231,6 @@ namespace cubconn
 	      err = session_claim_kept_context (entry_p, session_id, info.session_id,
 						info.session_id + SERVER_SESSION_KEY_SIZE + sizeof (SESSION_ID),
 						&kept);
-	      UNIT_TEST_STEP (err == NO_ERROR ? "drv.sess.claimed"
-			      : err == ER_SES_SESSION_EXPIRED ? "drv.sess.claim_gone" : "drv.sess.claim_refused");
 	      if (err == NO_ERROR && kept == NULL)
 		{
 		  /* kept without its context: this connection logs in afresh into the session, as a client did into
@@ -1254,7 +1244,6 @@ namespace cubconn
 		  csc_retire_and_delete (ctx);
 		  ctx = kept;
 		  csc_activate (ctx);
-		  UNIT_TEST_STEP ("drv.sess.swapped");
 		  adopted = true;
 		  resumed = true;
 		}
@@ -1294,7 +1283,6 @@ namespace cubconn
 	  credential.program_name = program_name;
 	  credential.process_id = -1;
 	  err = boot_resume_client (&credential, info.db_passwd);
-	  UNIT_TEST_STEP ("drv.sess.authed");
 	}
       else
 	{
@@ -1390,7 +1378,6 @@ namespace cubconn
 		    info.db_user, info.url, ER_SERVER_MEMORY_LIMIT, er_msg ());
 	  cas_log_write_and_end (0, false, "%s", msg_buf);
 	  login_refused = resumed || cold_resume;
-	  UNIT_TEST_STEP ("drv.sess.memory_refused");
 	  goto retire;
 	}
 
@@ -1406,7 +1393,6 @@ namespace cubconn
 	  seat_generation = 0;
 	  while (!css_take_moved_fold_seat (&conn->fold_seat) && registry_seat_wait (&seat_generation, deadline))
 	    {
-	      UNIT_TEST_STEP ("drv.sess.seat_waited");
 	    }
 	  css_fold_seat_wait_end ();
 	}
@@ -1471,7 +1457,6 @@ namespace cubconn
 				   PROTOCOL_V13));
       registry_set_fn_status (params.token, FN_STATUS_PROBE_CONN);
       cas_server_crash_slot_session (db_get_session_id (), tm_Tran_index);
-      UNIT_TEST_STEP ("drv.sess.login");
 
       /* the new-connection defaults capture ux_database_connect performs
        * (cas_execute.c:493): isolation/lock-timeout baselines + sys params */
@@ -1540,7 +1525,6 @@ namespace cubconn
 
       request_loop (params.client_fd, CAS_MAKE_PROTO_VER (params.driver_header), params.driver_header, wake_fd,
 		    params.token, stats, reclaim);
-      UNIT_TEST_STEP ("drv.sess.loop_done");
 
 retire:
       publish_retire_stats (stats);
@@ -1563,14 +1547,12 @@ retire:
 	    {
 	      kept_session = db_get_session_id ();
 	      session_drop_client_context_begin (entry_p);
-	      UNIT_TEST_STEP ("drv.sess.drop_begin");
 	    }
 	  db_set_keep_session (yielded || login_refused);
 	  if (!tran_lost)
 	    {
 	      (void) ux_end_session ();
 	    }
-	  UNIT_TEST_STEP (yielded || login_refused ? "drv.sess.kept" : "drv.sess.ended");
 	  if (!yielded && !login_refused)
 	    {
 	      /* the server session, and with it any stream session it held, is gone */
@@ -1581,7 +1563,6 @@ retire:
 	{
 	  /* the login on the claimed session failed: it stays as its client left it */
 	  session_rekeep_client_context (entry_p);
-	  UNIT_TEST_STEP ("drv.sess.kept");
 	}
       if (is_utility)
 	{
@@ -1631,7 +1612,6 @@ retire:
 	  entry_p->conn_entry = NULL;
 	  css_prepare_shutdown_conn (conn);
 	  css_free_conn (conn);	/* gives the seat back by conn->fold_seat */
-	  UNIT_TEST_STEP ("drv.sess.conn_freed");
 	}
       else
 	{
@@ -1643,7 +1623,6 @@ retire:
       entry_p->private_lru_index = -1;
       entry_p->m_is_private_lru_enabled = false;
       csc_deactivate ();
-      UNIT_TEST_STEP ("drv.sess.deact");
       if (!adopted)
 	{
 	  csc_retire_and_delete (ctx);
@@ -1651,7 +1630,6 @@ retire:
       else if (drop_context && session_drop_client_context_end (entry_p, kept_session, ctx))
 	{
 	  /* the session is kept without it now, and may be taken up again */
-	  UNIT_TEST_STEP ("drv.sess.dropped");
 	  csc_retire_and_delete (ctx);
 	}
 
@@ -1684,7 +1662,6 @@ retire:
 	  ssl_client = false;
 	}
       close (params.client_fd);
-      UNIT_TEST_STEP ("drv.sess.closed");
     }
 
     /*
@@ -1816,76 +1793,6 @@ fail:
       internal_session_end (s);
       return err;
     }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-    /* the safe point a session's reclaim waits for, on the calling session thread */
-    bool
-    bridge_connection_is_detachable (void)
-    {
-      return connection_is_detachable ();
-    }
-
-    bool
-    bridge_driver_session_retire_should_rollback (bool yielded)
-    {
-      return retire_should_rollback (yielded);
-    }
-
-    /* retire: publish final session counters into the registry binding */
-    void
-    bridge_driver_session_publish_retire_stats (std::uint32_t token, std::int64_t num_queries)
-    {
-      T_APPL_SERVER_INFO fake_info = {};
-      T_APPL_SERVER_INFO *saved_info = as_info;
-      cubconn::adoption::session_stat_row stats = {};
-      if (as_info == NULL)
-	{
-	  fake_info.num_queries_processed = (INT64) num_queries;
-	  as_info = &fake_info;
-	}
-      stats.token = token;
-      stats.num_queries = num_queries;
-      publish_retire_stats (stats);
-      as_info = saved_info;
-    }
-
-    /* evaluate production detach and retire rollback predicates for XA / SQL 2PC states */
-    void
-    bridge_driver_session_check_detach_2pc (int tran_index, bool xa, bool *out_detachable, bool *out_retire_rollback)
-    {
-      T_APPL_SERVER_INFO fake_info = {};
-      T_APPL_SERVER_INFO *saved_info = as_info;
-      const int saved_tran = tm_Tran_index;
-      const bool saved_xa = is_xa_prepared ();
-
-      fake_info.con_status = CON_STATUS_OUT_TRAN;
-      fake_info.num_holdable_results = 0;
-      fake_info.cas_change_mode = CAS_CHANGE_MODE_AUTO;
-      as_info = &fake_info;
-      tm_Tran_index = tran_index;
-      if (xa)
-	{
-	  set_xa_prepare_flag ();
-	}
-      else
-	{
-	  unset_xa_prepare_flag ();
-	}
-      *out_detachable = connection_is_detachable ();
-      *out_retire_rollback = retire_should_rollback (false);
-
-      if (saved_xa)
-	{
-	  set_xa_prepare_flag ();
-	}
-      else
-	{
-	  unset_xa_prepare_flag ();
-	}
-      tm_Tran_index = saved_tran;
-      as_info = saved_info;
-    }
-#endif
   }				/* namespace adoption */
 }				/* namespace cubconn */
 

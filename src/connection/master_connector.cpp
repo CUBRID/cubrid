@@ -111,46 +111,6 @@ namespace cubconn::master
       }
   }
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  /* the notices queued for cub_master, oldest first: their kinds and the groups' args; returns how many there are */
-  int bridge_ha_group_notices (int *kinds, char (*args)[HB_MAX_SZ_PROC_ARGS], int max)
-  {
-    std::lock_guard<std::mutex> guard (ha_notice_mutex);
-    int n = 0;
-    for (const hbp_group_notice &notice : ha_notices)
-      {
-	if (n < max)
-	  {
-	    kinds[n] = (int) ntohl (notice.started);
-	    strncpy_bufsize (args[n], notice.args);
-	  }
-	n++;
-      }
-    return n;
-  }
-
-  /* the connector's thread takes the oldest notice to send it (send_ha_group_notice): false when there is none */
-  bool bridge_take_ha_group_notice (int *kind, char *args)
-  {
-    std::lock_guard<std::mutex> guard (ha_notice_mutex);
-    if (ha_notices.empty ())
-      {
-	return false;
-      }
-    *kind = (int) ntohl (ha_notices.front ().started);
-    memcpy (args, ha_notices.front ().args, HB_MAX_SZ_PROC_ARGS);
-    ha_notices.pop_front ();
-    return true;
-  }
-
-  /* the queue of a server process that ended is gone with it */
-  void bridge_clear_ha_group_notices ()
-  {
-    std::lock_guard<std::mutex> guard (ha_notice_mutex);
-    ha_notices.clear ();
-  }
-#endif /* CUBRID_UNIT_TEST_ENABLED */
-
   connector::connector () :
     m_stop (false),
     m_eventfd_context (nullptr),

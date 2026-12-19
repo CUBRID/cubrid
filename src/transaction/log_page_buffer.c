@@ -3651,10 +3651,6 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 
       pthread_mutex_unlock (&writer_info->wr_list_mutex);
       pthread_mutex_unlock (&writer_info->flush_start_mutex);
-      if (fetched_writer)
-	{
-	  UNIT_TEST_STEP ("logwr.flush.woke");
-	}
     }
 #endif /* SERVER_MODE */
 

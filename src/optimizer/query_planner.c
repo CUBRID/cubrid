@@ -10979,15 +10979,6 @@ qo_plan_dump_cost_params (FILE * output)
 	   prm_get_integer_value (PRM_ID_COST_HEAP_FETCH_PER_OID));
 }
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test reads the cost parameters as the plan dump does */
-void
-bridge_qo_plan_dump_cost_params (FILE * output)
-{
-  qo_plan_dump_cost_params (output);
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
-
 /*
  * qo_plan_dump () - Print a representation of the plan on the indicated
  *		     stream

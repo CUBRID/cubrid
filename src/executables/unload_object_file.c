@@ -71,7 +71,6 @@
 #include "load_common.hpp"
 #include "unloaddb.h"
 #include "util_func.h"
-#include "fault_injection.h"
 #if defined (SERVER_MODE)
 #include "utility.h"
 #define UTIL_SERVER_TOOL_CONSOLE
@@ -315,16 +314,6 @@ public:
       }
   }
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  int bridge_count ()
-  {
-    pthread_mutex_lock (&m_cs_lock);
-    int count = m_q_size > 0 ? (m_rear - m_front + m_q_size) % m_q_size : 0;
-    pthread_mutex_unlock (&m_cs_lock);
-    return count;
-  }
-#endif
-
   bool enqueue (TEXT_BUFFER_BLK * tout)
   {
     pthread_mutex_lock (&m_cs_lock);
@@ -524,7 +513,6 @@ flushing_write_blk_queue ()
 {
   TEXT_BUFFER_BLK *head;
 
-  UNIT_TEST_STEP ("unload.w.flush");
   head = c_write_blk_queue.dequeue ();
   if (head == NULL)
     {
@@ -538,7 +526,6 @@ flushing_write_blk_queue ()
 	  return -1;
 	}
 
-      UNIT_TEST_STEP ("unload.w.flush");
       head = c_write_blk_queue.dequeue ();
     }
 
@@ -2299,10 +2286,7 @@ text_print_request_flush (TEXT_OUTPUT * tout, bool force)
   int flag = 0;
 
   tout->record_cnt++;
-  if (force
-      || UNIT_TEST_CHOICE ("unload.flush", tout,
-			   head->next
-			   || ((head->iosize - head->count) < (((double) head->count / tout->record_cnt) * 1.5))))
+  if (force || head->next || ((head->iosize - head->count) < (((double) head->count / tout->record_cnt) * 1.5)))
     {
       if (compress)
 	{
@@ -2327,11 +2311,10 @@ text_print_request_flush (TEXT_OUTPUT * tout, bool force)
 
       do
 	{
-	  if (UNIT_TEST_CHOICE ("unload.q_room", tout, true) && c_write_blk_queue.enqueue (head))
+	  if (c_write_blk_queue.enqueue (head))
 	    {
 	      break;
 	    }
-	  UNIT_TEST_STEP ("unload.q.full");
 
 	  if (flag == 0)
 	    {
@@ -2406,7 +2389,7 @@ write_object_file_bytes (const char *buf, int len)
 {
 #if defined (SERVER_MODE)
   /* the tool's own host's file when the tool is another host's: util_server_write () writes it all or fails */
-  if (UNIT_TEST_CHOICE ("unload.write_error", buf, false) || util_server_write (g_fd_handle, buf, len) != len)
+  if (util_server_write (g_fd_handle, buf, len) != len)
     {
       /* the newline ends a progress line of -v on the screen; the utility log takes the message alone */
       fprintf (stderr, "\n");
@@ -2506,12 +2489,3 @@ print_message_with_time (FILE * fp, const char *msg)
 	   (msg ? msg : ""));
 }
 #endif
-
-#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
-/* the blocks in the write queue of a run */
-int
-bridge_unload_queued (void *file_vars)
-{
-  return static_cast < unld_file_run * >((unld_file_vars *) file_vars)->write_blk_queue.bridge_count ();
-}
-#endif /* SERVER_MODE && CUBRID_UNIT_TEST_ENABLED */

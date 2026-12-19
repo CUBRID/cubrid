@@ -29,7 +29,6 @@
 #include "object_primitive.h"
 #include "optimizer.h" /* qo_get_optimization_param, qo_set_optimization_param */
 #include "sp_context_rules.hpp"
-#include "fault_injection.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -383,11 +382,6 @@ namespace cubmethod
 	error = execute_internal (flag, max_col_size, max_row, bind_values);
       }
 
-    /* a unit test gives a query's handle the call_info a CALL's execute leaves it (execute_internal_call) */
-    if (error == NO_ERROR && UNIT_TEST_CHOICE ("handler.as_call", this, false))
-      {
-	m_execute_info.call_info = &m_prepare_call_info;
-      }
     if (error == NO_ERROR)
       {
 	/* set max_col_size */

@@ -36,7 +36,6 @@
 #include "error_manager.h"
 #include "oid.h"
 #include "work_space.h"
-#include "fault_injection.h"
 #include "schema_manager.h"
 #include "authenticate.h"
 #include "object_accessor.h"
@@ -302,7 +301,6 @@ ws_abort_transaction (void)
       return;
     }
   ws_abort_in_progress = true;
-  UNIT_TEST_STEP ("ws.abort.begin");
 
   if (db_Client_disable_modifications)
     {
@@ -317,7 +315,6 @@ ws_abort_transaction (void)
        * allocations during the abort process */
 
       (void) tran_unilaterally_abort ();
-      UNIT_TEST_STEP ("ws.abort.done");
 
 #if !defined (SERVER_MODE)
       /* couldn't get to the catalog, use hard coded strings; the server has no
@@ -2495,7 +2492,7 @@ ws_init (void)
   allocsize = sizeof (WS_MOP_TABLE_ENTRY) * ws_Mop_table_size;
   ws_Mop_table = (WS_MOP_TABLE_ENTRY *) malloc (allocsize);
 
-  if (UNIT_TEST_CHOICE ("ws.init.no_memory", NULL, ws_Mop_table == NULL))
+  if (ws_Mop_table == NULL)
     {
       free_and_init (ws_Mop_table);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, allocsize);
@@ -4134,10 +4131,6 @@ ws_need_flush (void)
  * ws_area_init - initialize area for object list links.
  *    return: NO_ERROR or error code.
  */
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-static int ws_Area_creations = 0;
-#endif /* CUBRID_UNIT_TEST_ENABLED */
-
 int
 ws_area_init (void)
 {
@@ -4147,9 +4140,6 @@ ws_area_init (void)
       assert (er_errid () != NO_ERROR);
       return er_errid ();
     }
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  ws_Area_creations++;
-#endif /* CUBRID_UNIT_TEST_ENABLED */
 
   return NO_ERROR;
 }
@@ -4167,22 +4157,6 @@ ws_area_final (void)
       Objlist_area = NULL;
     }
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test reads whether the process-shared area of object list links exists */
-bool
-bridge_ws_area_is_live (void)
-{
-  return Objlist_area != NULL;
-}
-
-/* ... and how many times it was created */
-int
-bridge_ws_area_creations (void)
-{
-  return ws_Area_creations;
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 /*
  * LIST UTILITIES

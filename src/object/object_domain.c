@@ -2214,56 +2214,6 @@ tp_free_sub_client_domains (void)
 }
 #endif /* TP_HAS_SUB_CLIENT_DOMAINS */
 
-#if defined (CUBRID_UNIT_TEST_ENABLED) && defined (SERVER_MODE)
-/* the nodes of a session's lists that hold this class MOP */
-int
-bridge_tp_session_nodes (client_session_context * ctx, MOP class_mop)
-{
-  int n = 0;
-  for (TP_DOMAIN * d = ctx->tp_domains[DB_TYPE_OBJECT]; d != NULL; d = d->next_list)
-    {
-      n += d->class_mop == class_mop ? 1 : 0;
-    }
-  return n;
-}
-
-/* the nodes of the process lists that hold a MOP of this class (by the OID the domain copied: the MOP may be
- * freed) */
-int
-bridge_tp_process_mop_nodes (const OID * class_oid)
-{
-  int n = 0;
-  for (TP_DOMAIN * d = tp_Domains[DB_TYPE_OBJECT]; d != NULL; d = d->next_list)
-    {
-      n += d->class_mop != NULL && OID_EQ (&d->class_oid, class_oid) ? 1 : 0;
-    }
-  return n;
-}
-
-/* the nodes of this class in domain lists no session owns: none in the server, whose sub-client lists are a
- * session's */
-int
-bridge_tp_unowned_nodes (const OID * class_oid)
-{
-  (void) class_oid;
-  return 0;
-}
-
-/* whether the process lists have a node of this class by its OID alone */
-bool
-bridge_tp_process_oid_node (const OID * class_oid)
-{
-  for (TP_DOMAIN * d = tp_Domains[DB_TYPE_OBJECT]; d != NULL; d = d->next_list)
-    {
-      if (d->class_mop == NULL && OID_EQ (&d->class_oid, class_oid))
-	{
-	  return true;
-	}
-    }
-  return false;
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED && SERVER_MODE */
-
 /*
  * tp_domain_coll_flags_match - CBRD-28066: whether two domains a match found alike also carry the same collation
  *   flags, in themselves and in their element domains, nested included: a flag left to the values (ENFORCE, LEAVE)

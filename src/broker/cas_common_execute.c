@@ -23,7 +23,6 @@
 #ident "$Id$"
 
 #include "cas_common_execute.h"
-#include "fault_injection.h"
 #include "cas_common_vars.h"
 #include "cas_net_buf.h"
 #include "cas_util.h"
@@ -386,7 +385,6 @@ update_query_execution_count (T_APPL_SERVER_INFO * as_info_p, char stmt_type)
 
   as_info_p->num_queries_processed %= MAX_DIAG_DATA_VALUE;
   as_info_p->num_queries_processed++;
-  UNIT_TEST_STEP ("stat.count.a");
 
   switch (stmt_type)
     {

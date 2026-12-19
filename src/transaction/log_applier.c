@@ -92,7 +92,6 @@
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
 #if !defined(WINDOWS)
 #include "heartbeat.h"
-#include "fault_injection.h"	/* UNIT_TEST_STEP */
 #endif
 #include "mem_block.hpp"
 #include "string_buffer.hpp"
@@ -2906,7 +2905,6 @@ log_reopen:
 	}
     }
 
-  UNIT_TEST_STEP ("la.arv.range.read");
   log_hdr = (LOG_ARV_HEADER *) hdr_page->area;
   *fpageid = log_hdr->fpageid;
   *npages = log_hdr->npages;
@@ -15742,33 +15740,5 @@ bridge_la_run_delete (void *run_p)
   delete run->info.act_log.log_hdr;
   run->info.act_log.log_hdr = NULL;
   la_run_delete (run);
-}
-
-int
-bridge_la_get_range_of_archive (void *run_p, int arv_log_num, LOG_PAGEID * fpageid, int *npages)
-{
-  DKNPAGES pages = 0;
-  int error;
-
-  la_run_bind ((la_run *) run_p);
-  error = la_get_range_of_archive (arv_log_num, fpageid, &pages);
-  la_run_bind (NULL);
-  *npages = (int) pages;
-  return error;
-}
-
-int
-bridge_la_num_delay_history (void)
-{
-  return LA_NUM_DELAY_HISTORY;
-}
-
-void
-bridge_la_adaptive_time_commit_interval (void *run_p, time_t log_record_time, int *interval, int *delay_hist)
-{
-  la_run_bind ((la_run *) run_p);
-  la_Info.log_record_time = log_record_time;
-  la_get_adaptive_time_commit_interval (interval, delay_hist);
-  la_run_bind (NULL);
 }
 #endif /* CUBRID_UNIT_TEST_ENABLED && SERVER_MODE */

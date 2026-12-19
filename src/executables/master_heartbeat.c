@@ -60,7 +60,6 @@
 #include "tcp.h"
 #include "utility.h"
 #include "host_lookup.h"
-#include "fault_injection.h"	// for UNIT_TEST_CHOICE
 
 #define HB_INFO_STR_MAX         8192
 #define SERVER_DEREG_MAX_POLL_COUNT 10
@@ -3171,9 +3170,7 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
     }
 
   gettimeofday (&now, NULL);
-  /* a path test decides whether the delay has passed (a time the model leaves open) */
-  if (UNIT_TEST_CHOICE ("hbgroup.restart_delayed", proc->args,
-			HB_GET_ELAPSED_TIME (now, proc->frtime) < HB_PROC_RECOVERY_DELAY_TIME))
+  if (HB_GET_ELAPSED_TIME (now, proc->frtime) < HB_PROC_RECOVERY_DELAY_TIME)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "delay the restart of the process. (arg:%p, proc_arg:%p). \n", arg, proc_arg);
 
@@ -3853,8 +3850,7 @@ hb_resource_job_confirm_dereg (HB_JOB_ARG * arg)
     }
   else
     {
-      /* a path test decides whether the confirm retries are used up (a time the model leaves open) */
-      if (UNIT_TEST_CHOICE ("hbgroup.dereg_given_up", proc->args, ++(proc_arg->retries) > proc_arg->max_retries))
+      if (++(proc_arg->retries) > proc_arg->max_retries)
 	{
 	  assert (proc->pid > 0);
 	  if (proc->pid > 0)
@@ -4334,126 +4330,6 @@ hb_group_server_gone (HB_PROC_ENTRY * server)
 	}
     }
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* cub_master's resource table and its job queue as a slave node has them, with no process yet; no worker runs the
- * resource jobs (bridge_hb_run_resource_job does). A second call is a new cub_master process: every entry and job of
- * the one before is gone */
-int
-bridge_hb_group_master_init (void)
-{
-  HB_JOB_ENTRY *job, *next;
-
-  if (resource_Jobs != NULL)
-    {
-      pthread_mutex_lock (&resource_Jobs->lock);
-      for (job = resource_Jobs->jobs; job != NULL; job = next)
-	{
-	  next = job->next;
-	  free_and_init (job->arg);
-	  free_and_init (job);
-	}
-      resource_Jobs->jobs = NULL;
-      pthread_mutex_unlock (&resource_Jobs->lock);
-    }
-  if (hb_Resource != NULL)
-    {
-      pthread_mutex_lock (&hb_Resource->lock);
-      hb_remove_all_procs (hb_Resource->procs);
-      hb_Resource->procs = NULL;
-      pthread_mutex_unlock (&hb_Resource->lock);
-    }
-  return hb_resource_initialize () == NO_ERROR && hb_resource_job_initialize () == NO_ERROR ? NO_ERROR : ER_FAILED;
-}
-
-/* the server of a database registers (hb_register_new_process): its entry, with its connection and pid */
-int
-bridge_hb_group_server_registered (CSS_CONN_ENTRY * conn, int server_pid, const char *server_args)
-{
-  HB_PROC_ENTRY *proc;
-
-  pthread_mutex_lock (&hb_Resource->lock);
-  for (proc = hb_Resource->procs; proc != NULL && proc->type != HB_PTYPE_SERVER; proc = proc->next)
-    ;
-  if (proc == NULL && (proc = hb_alloc_new_proc ()) != NULL)
-    {
-      hb_Resource->num_procs++;
-    }
-  if (proc == NULL)
-    {
-      pthread_mutex_unlock (&hb_Resource->lock);
-      return ER_FAILED;
-    }
-  proc->type = HB_PTYPE_SERVER;
-  proc->state = HB_PSTATE_REGISTERED;
-  proc->pid = server_pid;
-  proc->conn = conn;
-  proc->sfd = conn->fd;
-  strncpy_bufsize (proc->args, server_args);
-  gettimeofday (&proc->rtime, NULL);
-  pthread_mutex_unlock (&hb_Resource->lock);
-  return NO_ERROR;
-}
-
-/* the state of the entry with these args (HB_PSTATE_*), -1 when there is none */
-int
-bridge_hb_proc_state (const char *args)
-{
-  HB_PROC_ENTRY *proc;
-  int state;
-
-  pthread_mutex_lock (&hb_Resource->lock);
-  proc = hb_return_proc_by_args ((char *) args);
-  state = proc != NULL ? (int) proc->state : -1;
-  pthread_mutex_unlock (&hb_Resource->lock);
-  return state;
-}
-
-/* runs the queued resource job of this type for these args, whatever its timer, as the job worker does
- * (hb_thread_resource_worker); false when none is queued */
-bool
-bridge_hb_run_resource_job (unsigned int job_type, const char *args)
-{
-  HB_JOB_ENTRY *job;
-
-  pthread_mutex_lock (&resource_Jobs->lock);
-  for (job = resource_Jobs->jobs; job != NULL; job = job->next)
-    {
-      if (job->type == job_type && job->arg != NULL && strcmp (job->arg->resource_job_arg.args, args) == 0)
-	{
-	  break;
-	}
-    }
-  if (job != NULL)
-    {
-      hb_list_remove ((HB_LIST *) job);
-    }
-  pthread_mutex_unlock (&resource_Jobs->lock);
-  if (job == NULL)
-    {
-      return false;
-    }
-  job->func (job->arg);
-  free_and_init (job);
-  return true;
-}
-
-/* whether a resource job of this type is queued for these args */
-bool
-bridge_hb_resource_job_queued (unsigned int job_type, const char *args)
-{
-  HB_JOB_ENTRY *job;
-  bool found = false;
-
-  pthread_mutex_lock (&resource_Jobs->lock);
-  for (job = resource_Jobs->jobs; job != NULL && !found; job = job->next)
-    {
-      found = job->type == job_type && job->arg != NULL && strcmp (job->arg->resource_job_arg.args, args) == 0;
-    }
-  pthread_mutex_unlock (&resource_Jobs->lock);
-  return found;
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 /*
  * hb_resource_receive_group_notice () - a server tells that one of its HA thread groups began or ended
@@ -7468,49 +7344,6 @@ hb_local_group_notice (CSS_CONN_ENTRY * conn)
       free (done);
     }
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-void
-bridge_hb_local_group_reset (void)
-{
-  while (hb_Local_groups != NULL)
-    {
-      HB_LOCAL_GROUP *g = hb_Local_groups;
-      hb_Local_groups = g->next;
-      free (g);
-    }
-}
-
-int
-bridge_hb_local_group_insert (const char *args, CSS_CONN_ENTRY * conn)
-{
-  HB_LOCAL_GROUP *group;
-
-  if (hb_local_group_find_slot (args) != NULL)
-    {
-      return NO_ERROR;
-    }
-  group = (HB_LOCAL_GROUP *) malloc (sizeof (HB_LOCAL_GROUP));
-  if (group == NULL)
-    {
-      return ER_FAILED;
-    }
-  strncpy_bufsize (group->args, args);
-  group->conn = conn;
-  group->state = HB_PSTATE_STARTED;
-  group->next = hb_Local_groups;
-  hb_Local_groups = group;
-  return NO_ERROR;
-}
-
-int
-bridge_hb_local_group_state (const char *args)
-{
-  HB_LOCAL_GROUP **slot = hb_local_group_find_slot (args);
-
-  return slot != NULL ? (*slot)->state : -1;
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 
 /*

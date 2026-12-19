@@ -29,7 +29,6 @@
 #include "schema_manager.h"
 #include "set_object.h"
 #include "transaction_cl.h" /* tm_Tran_auth_epoch */
-#include "fault_injection.h" /* UNIT_TEST_STEP */
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -272,7 +271,6 @@ end:
     }
 
   AU_RESTORE (save);
-  UNIT_TEST_STEP ("au.computed");
 
   return (error);
 }
@@ -813,14 +811,12 @@ authenticate_cache::check_kept (void)
 
   if (kept_epoch != 0 && kept_epoch == tm_Tran_auth_epoch && !tm_Tran_auth_own_change)
     {
-      UNIT_TEST_STEP ("au.check_kept");
       return;
     }
   invalidate_entries ();
   /* a user dropped and created again under the same name is another object */
   reset_user_cache ();
   kept_epoch = tm_Tran_auth_own_change ? 0 : tm_Tran_auth_epoch;
-  UNIT_TEST_STEP ("au.check_kept");
 }
 
 void

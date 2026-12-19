@@ -670,20 +670,17 @@ thread_suspend_wakeup_and_unlock_entry (cubthread::entry *thread_p, thread_resum
   void *holder = nullptr;
 
   thread_prepare_suspension (thread_p, status, suspended_reason, start_time, holder);
-  UNIT_TEST_STEP_UNLOCKED ("suspend.wait", &thread_p->th_entry_lock);
 
   // wait until the wakeup predicate is true
   while (thread_p->resume_status == suspended_reason)
     {
       pthread_cond_wait (&thread_p->wakeup_cond, &thread_p->th_entry_lock);
     }
-  UNIT_TEST_STEP_UNLOCKED ("suspend.woken", &thread_p->th_entry_lock);
 
   thread_prepare_resumption (thread_p, status, suspended_reason, false, start_time, holder);
 
   // unlock the th_entry_lock
   thread_p->unlock ();
-  UNIT_TEST_STEP ("suspend.done");
 }
 
 /*
@@ -705,7 +702,6 @@ thread_suspend_timeout_wakeup_and_unlock_entry (cubthread::entry *thread_p, stru
 
   // TODO: there may be no need to call the start_waiting when the steal threshold is shorter than time_p
   thread_prepare_suspension (thread_p, status, suspended_reason, start_time, holder);
-  UNIT_TEST_STEP_UNLOCKED ("suspend.wait", &thread_p->th_entry_lock);
 
   // wait until timeout or the wakeup predicate changes
   while (thread_p->resume_status == suspended_reason)
@@ -723,7 +719,6 @@ thread_suspend_timeout_wakeup_and_unlock_entry (cubthread::entry *thread_p, stru
 	  break;
 	}
     }
-  UNIT_TEST_STEP_UNLOCKED ("suspend.woken", &thread_p->th_entry_lock);
 
   thread_prepare_resumption (thread_p, status, suspended_reason, error == ER_CSS_PTHREAD_COND_TIMEDOUT,
 			     start_time, holder);
@@ -1091,11 +1086,6 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
   thread_p->resume_status = suspended_reason;
 
   pthread_mutex_unlock (&thread_p->th_entry_lock);
-  if (suspended_reason == THREAD_LOGWR_SUSPENDED)
-    {
-      UNIT_TEST_STEP ("logwr.wait.set");	/* mutex_p held into the wait */
-    }
-
   if (timeout == INF_WAIT)
     {
       pthread_cond_wait (&thread_p->wakeup_cond, mutex_p);
@@ -1104,11 +1094,6 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
     {
       r = pthread_cond_timedwait (&thread_p->wakeup_cond, mutex_p, to);
     }
-  if (suspended_reason == THREAD_LOGWR_SUSPENDED)
-    {
-      UNIT_TEST_STEP_UNLOCKED ("logwr.wait.woken", mutex_p);
-    }
-
   /* we should restore thread's status */
   if (r != NO_ERROR)
     {

@@ -26,7 +26,6 @@
 #include "thread_compat.hpp"
 #include "mem_block.hpp" /* cubmem::block */
 #include "packer.hpp" /* packing_packer */
-#include "fault_injection.h"
 
 
 std::queue <cubmem::extensible_block> &xs_get_data_queue ();
@@ -37,8 +36,7 @@ int xs_pack_and_queue (Args &&... args)
   packing_packer packer;
   cubmem::extensible_block eb;
   packer.set_buffer_and_pack_all (eb, std::forward<Args> (args)...);
-  /* a unit test makes a response fail to pack */
-  if (UNIT_TEST_CHOICE ("callback.pack_fails", NULL, packer.has_error ()))
+  if (packer.has_error ())
     {
       return er_errid ();
     }

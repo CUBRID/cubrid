@@ -184,30 +184,4 @@ extern bool fi_test_on (FI_TEST_CODE code);
 
 extern const FI_TEST_CODE *const fi_Groups[FI_GROUP_MAX + 1];
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-#include <pthread.h>
-
-/* Model steps of a unit test that drives the code along a path of a TLA+ spec (cubrid-unit-test skill). A step site
- * calls UNIT_TEST_STEP at the end of a model step's atomic section, or where the code waits; the test's hook parks the
- * thread there until the path lets it go on. UNIT_TEST_STEP_UNLOCKED parks with the given mutex released, at a site
- * where the code releases it anyway (around a condition wait). UNIT_TEST_CHOICE lets the test decide a branch the
- * model leaves open (a time threshold); it returns the computed value until a test installs a hook. */
-typedef void (*UNIT_TEST_STEP_HOOK) (const char *site);
-typedef bool (*UNIT_TEST_CHOICE_HOOK) (const char *choice, const void *subject, bool computed);
-
-extern void unit_test_set_step_hook (UNIT_TEST_STEP_HOOK hook);
-extern void unit_test_set_choice_hook (UNIT_TEST_CHOICE_HOOK hook);
-extern void unit_test_step (const char *site);
-extern void unit_test_step_unlocked (const char *site, pthread_mutex_t * mutex);
-extern bool unit_test_choice (const char *choice, const void *subject, bool computed);
-
-#define UNIT_TEST_STEP(site) unit_test_step (site)
-#define UNIT_TEST_STEP_UNLOCKED(site, mutex) unit_test_step_unlocked (site, mutex)
-#define UNIT_TEST_CHOICE(choice, subject, computed) unit_test_choice (choice, subject, computed)
-#else
-#define UNIT_TEST_STEP(site) ((void) 0)
-#define UNIT_TEST_STEP_UNLOCKED(site, mutex) ((void) 0)
-#define UNIT_TEST_CHOICE(choice, subject, computed) (computed)
-#endif /* CUBRID_UNIT_TEST_ENABLED */
-
 #endif /* _FAULT_INJECTION_H_ */

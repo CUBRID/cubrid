@@ -53,14 +53,6 @@ px_scan_unpack_source (const QMGR_QUERY_ENTRY *query_entry, THREAD_ENTRY *main_t
   return query_entry->xasl_unpack_info;
 }
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-XASL_UNPACK_INFO *
-bridge_px_scan_unpack_source (QMGR_QUERY_ENTRY *query_entry, THREAD_ENTRY *main_thread_p)
-{
-  return px_scan_unpack_source (query_entry, main_thread_p);
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
-
 namespace parallel_scan
 {
   template <RESULT_TYPE result_type, SCAN_TYPE ST>

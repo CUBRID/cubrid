@@ -46,7 +46,6 @@
 #include "error_manager.h"
 #include "system_parameter.h"
 #include "environment_variable.h"
-#include "fault_injection.h"
 #if defined(SERVER_MODE)
 #include "connection_sr.h"
 #else /* !defined (SERVER_MODE) = defined (SA_MODE) */
@@ -491,7 +490,6 @@ session_state_uninit (void *st)
       csc_retire_and_delete (session->csc_p);
       session->csc_p = NULL;
     }
-  UNIT_TEST_STEP ("session.uninit.csc_done");
 #endif
   if (session->internal_lob_upload_store_p != NULL)
     {
@@ -1060,7 +1058,6 @@ session_state_destroy (THREAD_ENTRY * thread_p, const SESSION_ID id, bool is_kee
     }
 #endif
 
-  UNIT_TEST_STEP ("session.destroy.locked");
 
   if (is_keep_session == true)
     {
@@ -1266,9 +1263,6 @@ session_remove_expired_sessions (THREAD_ENTRY * thread_p)
 
       if (n_expired_sids > 0)
 	{
-	  /* a client may come back between the iteration and the check below (named outside "session.", which
-	   * other path tests park at as a whole) */
-	  UNIT_TEST_STEP ("expiry.scanned");
 	}
 
       /* Remove expired sessions. */
@@ -1297,7 +1291,6 @@ session_remove_expired_sessions (THREAD_ENTRY * thread_p)
 	    }
 
 	  assert (state->ref_count == 0);
-	  UNIT_TEST_STEP ("session.expire.locked");
 
 	  /* Destroy the session related resources like session parameters */
 	  (void) session_state_uninit (state);
@@ -1310,7 +1303,6 @@ session_remove_expired_sessions (THREAD_ENTRY * thread_p)
 	      err = ER_FAILED;
 	      goto exit_on_end;
 	    }
-	  UNIT_TEST_STEP ("session.expire.erased");
 	}
       n_expired_sids = 0;
     }
@@ -1326,50 +1318,6 @@ exit_on_end:
 
 #undef EXPIRED_SESSION_BUFFER_SIZE
 }
-
-#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test's thread runs one round of the session control daemon */
-int
-bridge_session_remove_expired_sessions (THREAD_ENTRY * thread_p)
-{
-  return session_remove_expired_sessions (thread_p);
-}
-
-/*
- * bridge_session_peek () - a unit test reads a session state it holds a pointer to (session_get_session_state of
- *   the thread that created it), valid until the session is erased
- *   return : false when another thread holds the state mutex; the values are then read without it, which is
- *            stable only while the asking test has that thread parked
- */
-bool
-bridge_session_peek (struct session_state * state_p, int *ref_count, client_session_context ** csc, bool * kept)
-{
-  const bool locked = pthread_mutex_trylock (&state_p->mutex) == 0;
-
-  *ref_count = state_p->ref_count;
-  *csc = state_p->csc_p;
-  *kept = state_p->csc_kept;
-  if (locked)
-    {
-      pthread_mutex_unlock (&state_p->mutex);
-    }
-  return locked;
-}
-
-/* the retirement of a session's last connection is dropping its client context */
-bool
-bridge_session_csc_dropping (struct session_state * state_p)
-{
-  return state_p->csc_dropping;
-}
-
-/* what the "server-memory" daemon read last, set by a test that boots with no max_server_memory_size (no daemon) */
-void
-bridge_session_server_memory_set (INT64 kb)
-{
-  session_Server_memory_kb.store (kb, std::memory_order_relaxed);
-}
-#endif /* SERVER_MODE && CUBRID_UNIT_TEST_ENABLED */
 
 /*
  * session_check_timeout  () - verify if a session timeout expired
@@ -3787,26 +3735,6 @@ static const int SESSION_STREAM_ALL_CLIENTS = -1;
 /* session_take_stream_session () for a stream of any transaction; no transaction has this index */
 static const int SESSION_STREAM_ANY_TRAN = -2;
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test reads a session's upload slot; false while a thread holds stream_mutex */
-bool
-bridge_session_stream_peek (struct session_state *state_p, bool * has_upload, int *client_id, bool * in_use,
-			    bool * abort_pending, int *handles)
-{
-  if (pthread_mutex_trylock (&state_p->stream_mutex) != 0)
-    {
-      return false;
-    }
-  *has_upload = state_p->stream_session_p != NULL;
-  *client_id = state_p->stream_session_client_id;
-  *in_use = state_p->stream_user != NULL;
-  *abort_pending = state_p->stream_abort_pending;
-  *handles = state_p->stream_handles_p != NULL ? state_p->stream_handles_p->bridge_size () : 0;
-  pthread_mutex_unlock (&state_p->stream_mutex);
-  return true;
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
-
 /*
  * session_stream_client_id () - The connection a stream session or a handle belongs to
  *
@@ -3981,11 +3909,6 @@ session_reserve_stream_slot (THREAD_ENTRY * thread_p, struct session_state **hel
       *held = state_p;
     }
   pthread_mutex_unlock (&state_p->stream_mutex);
-  if (error_code == NO_ERROR)
-    {
-      UNIT_TEST_STEP ("stream.in_srv");
-    }
-
   return error_code;
 }
 
@@ -4100,11 +4023,6 @@ session_use_stream_session (THREAD_ENTRY * thread_p, REFPTR (stream_session, str
 	}
     }
   pthread_mutex_unlock (&state_p->stream_mutex);
-  if (*held != NULL)
-    {
-      UNIT_TEST_STEP ("stream.in_srv");
-    }
-
   return error_code;
 }
 
@@ -4125,7 +4043,6 @@ session_unuse_stream_session (THREAD_ENTRY * thread_p, struct session_state *hel
       return;
     }
 
-  UNIT_TEST_STEP ("stream.unusing");
   pthread_mutex_lock (&held->stream_mutex);
   if (held->stream_user == thread_p)
     {

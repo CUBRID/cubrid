@@ -51,7 +51,6 @@
 #include "log_volids.hpp"
 #include "tde.h"
 #include "crypt_opfunc.h"
-#include "fault_injection.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1645,7 +1644,6 @@ tde_add_mk (int vdes, const unsigned char *master_key, time_t created_time, int 
     {
       *mk_index = TDE_MK_FILE_ITEM_INDEX (location);
     }
-  UNIT_TEST_STEP ("tde.picked");
 
   /* add key */
   write (vdes, &adding_item, TDE_MK_FILE_ITEM_SIZE);

@@ -47,7 +47,6 @@
 #include <assert.h>
 #include <time.h>
 
-#include "fault_injection.h"	// UNIT_TEST_STEP
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 

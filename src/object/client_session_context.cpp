@@ -27,7 +27,6 @@
 #include "parser.h"		// pt_free_label_table
 #include "authenticate.h"	// au_final
 #include "db_query.h"		// db_final_client_query_result
-#include "fault_injection.h"	// UNIT_TEST_STEP
 #include "method_callback.hpp"	// cubmethod::callback_handler
 #include "network_interface_cl.h"	// stream_from_final
 #include "storage_common.h"	// DB_PAGESIZE
@@ -53,16 +52,8 @@ static thread_local client_session_context *tl_Csc_active = NULL;
 
 static void csc_teardown (client_session_context *ctx);
 
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* the contexts that exist, for a unit test to see a delete */
-static std::atomic<int> csc_Live_count { 0 };
-#endif
-
 client_session_context::client_session_context ()
 {
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  csc_Live_count++;
-#endif
   /* the CS build's static initializer of the credential; boot_client_common
    * fills it at registration */
   memset (&boot_server_credential, 0, sizeof (boot_server_credential));
@@ -78,9 +69,6 @@ client_session_context::client_session_context ()
 
 client_session_context::~client_session_context ()
 {
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  csc_Live_count--;
-#endif
   for (int i = 0; i < FIRST_PAGE_SLOTS; i++)
     {
       if (!first_page_slot_busy[i])
@@ -174,9 +162,7 @@ csc_deactivate (void)
       csc_teardown (ctx);
     }
   tl_Csc_active = NULL;
-  UNIT_TEST_STEP ("csc.deact");
   ctx->bracket_mutex.unlock ();
-  UNIT_TEST_STEP ("csc.unlocked");
   if (orphaned)
     {
       /* the session is gone, so no other thread can reach this context */
@@ -372,10 +358,8 @@ csc_teardown (client_session_context *ctx)
       /* the MOP table, classname cache, resident classes and the session's
        * lea heap; the process-shared areas stay */
       ws_final ();
-      UNIT_TEST_STEP ("dc.ws.final");
       /* after ws_final (): the workspace's classes point at these domains, and the domains at its MOPs */
       tp_free_sub_client_domains ();
-      UNIT_TEST_STEP ("dc.lists.freed");
     }
   else if (ctx->ws.heap_id != 0)
     {
@@ -399,48 +383,11 @@ csc_retire_and_delete (client_session_context *ctx)
       return;
     }
 
-  UNIT_TEST_STEP ("csc.retire");
   csc_activate (ctx);
-  UNIT_TEST_STEP ("csc.retire.active");
   csc_teardown (ctx);
   tl_Csc_active = NULL;
   ctx->bracket_mutex.unlock ();
-  UNIT_TEST_STEP ("csc.retire.torn");
   delete ctx;
 }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* a unit test reads a context's bracket state: the context of the calling thread's bracket, whether a thread holds
- * the bracket of ctx (not to be asked by the holder itself), and the orphan mark (stable while the asking test has
- * every thread that can write it parked) */
-client_session_context *
-bridge_csc_active (void)
-{
-  return tl_Csc_active;
-}
-
-bool
-bridge_csc_bracket_is_held (client_session_context *ctx)
-{
-  if (ctx->bracket_mutex.try_lock ())
-    {
-      ctx->bracket_mutex.unlock ();
-      return false;
-    }
-  return true;
-}
-
-bool
-bridge_csc_is_orphaned (client_session_context *ctx)
-{
-  return ctx->orphaned;
-}
-
-int
-bridge_csc_live_count (void)
-{
-  return csc_Live_count.load ();
-}
-#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 #endif /* SERVER_MODE */

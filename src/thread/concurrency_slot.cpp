@@ -25,7 +25,6 @@
 #include "server_support.h"
 #include "system_parameter.h"
 #include "error_manager.h"
-#include "fault_injection.h"
 
 #include <algorithm>
 #include <utility>
@@ -421,14 +420,12 @@ namespace cubthread
 	    thread_p->start_wait_clock ();
 	  }
 	thread_p->resume_status = THREAD_CONCURRENCY_SLOT_SUSPENDED;
-	UNIT_TEST_STEP_UNLOCKED ("slot.wait", &thread_p->th_entry_lock);
 
 	// wait until the wakeup predicate is true
 	while (thread_p->resume_status == THREAD_CONCURRENCY_SLOT_SUSPENDED)
 	  {
 	    pthread_cond_wait (&thread_p->wakeup_cond, &thread_p->th_entry_lock);
 	  }
-	UNIT_TEST_STEP_UNLOCKED ("slot.woken", &thread_p->th_entry_lock);
 
 	if (thread_p->resume_status != THREAD_CONCURRENCY_SLOT_RESUMED || thread_p->m_slot)
 	  {
@@ -540,7 +537,6 @@ namespace cubthread
     thread_p->m_status = old_status;
     thread_p->stop_wait_clock ();
     thread_p->unlock ();
-    UNIT_TEST_STEP ("enter.done");
   }
 
   void
@@ -550,7 +546,6 @@ namespace cubthread
     std::unique_ptr<concurrency_slot> slot = std::move (thread_p->m_slot);
     thread_p->m_slot = nullptr;
     thread_p->unlock ();
-    UNIT_TEST_STEP ("leave.took");
 
     {
       std::unique_lock<std::mutex> ulock (*m_mutex);
@@ -578,7 +573,6 @@ namespace cubthread
       {
 	slot->return_to_pool (std::move (slot));
       }
-    UNIT_TEST_STEP ("leave.done");
   }
 
   bool
@@ -708,9 +702,8 @@ namespace cubthread
 	     * woken: the slot goes to the pool, where a thread that enters first may take it. An older one is handed
 	     * the slot, so no request waits behind an endless run of others. */
 	    waiter = m_request_wait_queue.front ().thread_p;
-	    wake_only = !handoff && UNIT_TEST_CHOICE ("slot.young", waiter,
-			std::chrono::steady_clock::now () - m_request_wait_queue.front ().arrived_at
-			< REQUEST_HANDOFF_AGE);
+	    wake_only = !handoff
+			&& (std::chrono::steady_clock::now () - m_request_wait_queue.front ().arrived_at < REQUEST_HANDOFF_AGE);
 	    m_request_wait_queue.pop_front ();
 	    if (wake_only)
 	      {
@@ -724,7 +717,6 @@ namespace cubthread
 	  }
 
 	ulock.unlock ();
-	UNIT_TEST_STEP ("rel.popped");
 	waiter->lock ();
 
 	// give slot and wake up
@@ -740,14 +732,12 @@ namespace cubthread
 	    thread_wakeup_already_had_mutex (waiter, THREAD_CONCURRENCY_SLOT_RESUMED);
 
 	    waiter->unlock ();
-	    UNIT_TEST_STEP ("rel.gave");
 	    ulock.lock ();
 	    return nullptr;
 	  }
 
 	// already INTERRUPTED
 	waiter->unlock ();
-	UNIT_TEST_STEP ("rel.missed");
 	ulock.lock ();
       }
   }
@@ -1020,8 +1010,7 @@ namespace cubthread
   {
     thread_ref.lock ();
 
-    if (thread_ref.m_slot
-	&& UNIT_TEST_CHOICE ("slot.wait_expired", &thread_ref, thread_ref.m_slot->has_wait_expired (now, slot_demand > 0))
+    if (thread_ref.m_slot && thread_ref.m_slot->has_wait_expired (now, slot_demand > 0)
 	&& (thread_ref.m_status == cubthread::entry::status::TS_WAIT || thread_ref.m_slot->is_steal_on_demand ()))
       {
 	if (thread_ref.m_slot->is_steal_on_demand () && slot_demand > 0)
@@ -1040,43 +1029,6 @@ namespace cubthread
 
     thread_ref.unlock ();
   }
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  std::unique_ptr<concurrency_slot>
-  concurrency_slot_pool::bridge_steal (entry *thread_p)
-  {
-    std::vector<std::unique_ptr<concurrency_slot>> slots;
-
-    std::size_t slot_demand = 1;
-
-    steal_slot_if_wait_expired (*thread_p, std::chrono::steady_clock::now (), slots, slot_demand, false);
-    return slots.empty () ? nullptr : std::move (slots.front ());
-  }
-
-  void
-  concurrency_slot_pool::bridge_state (slot_pool_state &out)
-  {
-    std::unique_lock<std::mutex> lock (*m_mutex);
-
-    out.available = m_available_slots.size ();
-    out.slot_count = m_slot_count;
-    out.target_count = m_target_count;
-    out.wait_queue.assign (m_wait_queue.begin (), m_wait_queue.end ());
-    out.request_wait_queue.clear ();
-    for (const request_waiter &waiter : m_request_wait_queue)
-      {
-	out.request_wait_queue.push_back (waiter.thread_p);
-      }
-    out.request_entries = m_request_entries;
-    out.has_waiter = has_waiter (lock);
-  }
-
-  bool
-  concurrency_slot_pool::bridge_slot_waiting (const entry *thread_p)
-  {
-    return thread_p->m_slot && thread_p->m_slot->m_wait;
-  }
-#endif /* CUBRID_UNIT_TEST_ENABLED */
 
   concurrency_slot_daemon_task::concurrency_slot_daemon_task (concurrency_slot_publisher *publisher)
     : m_publisher (publisher)

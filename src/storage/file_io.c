@@ -98,9 +98,6 @@
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info and thread_sleep
 #endif // SERVER_MODE
-#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
-#include <vector>
-#endif /* SERVER_MODE && CUBRID_UNIT_TEST_ENABLED */
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1309,7 +1306,6 @@ fileio_lock_la_dbname (int *lockf_vdes, char *db_name, char *log_path)
   /* *INDENT-OFF* */
   std::lock_guard<std::mutex> owner_guard (fileio_La_dbname_mutex);
   /* *INDENT-ON* */
-  UNIT_TEST_STEP ("laowner.lock.entered");
 #endif /* SERVER_MODE */
 
   envvar_vardir_file (lock_dir, sizeof (lock_dir), "APPLYLOGDB");
@@ -1389,9 +1385,6 @@ fileio_lock_la_dbname (int *lockf_vdes, char *db_name, char *log_path)
       goto error_return;
     }
 
-#if defined(SERVER_MODE)
-  UNIT_TEST_STEP ("laowner.lock.checked");
-#endif /* SERVER_MODE */
   if (fileio_lock_file_write (fd, 0, SEEK_SET, 0) < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_LOCKED, 6, lock_path, db_name, "-", 0, "-", "-");
@@ -1460,7 +1453,6 @@ fileio_unlock_la_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
   /* *INDENT-OFF* */
   std::lock_guard<std::mutex> owner_guard (fileio_La_dbname_mutex);
   /* *INDENT-ON* */
-  UNIT_TEST_STEP ("laowner.unlock.entered");
 #endif /* SERVER_MODE */
 
   envvar_vardir_file (lock_dir, sizeof (lock_dir), "APPLYLOGDB");
@@ -1504,9 +1496,6 @@ fileio_unlock_la_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
 	}
       fflush (fp);
       fclose (fp);
-#if defined(SERVER_MODE)
-      UNIT_TEST_STEP ("laowner.unlock.cleared");
-#endif /* SERVER_MODE */
     }
 
   error = fileio_release_lock ((*lockf_vdes));
@@ -1528,20 +1517,6 @@ fileio_unlock_la_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
 
   return result;
 }
-
-#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
-/* whether a log applier is inside the section of the owner record */
-bool
-bridge_fileio_la_dbname_mutex_held (void)
-{
-  if (!fileio_La_dbname_mutex.try_lock ())
-    {
-      return true;
-    }
-  fileio_La_dbname_mutex.unlock ();
-  return false;
-}
-#endif /* SERVER_MODE && CUBRID_UNIT_TEST_ENABLED */
 
 static void
 fileio_check_lockby_file (char *name_info_lock_p)
@@ -2933,40 +2908,6 @@ fileio_traverse_system_volume (THREAD_ENTRY * thread_p, SYS_VOLINFO_APPLY_FN app
 
   return NULL;
 }
-
-#if defined (SERVER_MODE) && defined (CUBRID_UNIT_TEST_ENABLED)
-/* *INDENT-OFF* */
-static thread_local std::vector<int> bridge_fileio_found_vdes;
-/* *INDENT-ON* */
-
-static bool
-bridge_fileio_collect_vdes (THREAD_ENTRY * thread_p, FILEIO_SYSTEM_VOLUME_INFO * sys_vol_info_p, APPLY_ARG * arg)
-{
-  if (sys_vol_info_p->volid == arg->vol_id)
-    {
-      bridge_fileio_found_vdes.push_back (sys_vol_info_p->vdes);
-    }
-  return false;
-}
-
-/* the descriptors the volume cache holds under a system volume's number, in the order a walk of the list meets
- * them; returns how many there are */
-int
-bridge_fileio_system_volume_descriptors (VOLID vol_id, int *vdes, int max)
-{
-  APPLY_ARG arg = { 0 };
-  int i;
-
-  bridge_fileio_found_vdes.clear ();
-  arg.vol_id = vol_id;
-  (void) fileio_traverse_system_volume (NULL, bridge_fileio_collect_vdes, &arg);
-  for (i = 0; i < (int) bridge_fileio_found_vdes.size () && i < max; i++)
-    {
-      vdes[i] = bridge_fileio_found_vdes[i];
-    }
-  return (int) bridge_fileio_found_vdes.size ();
-}
-#endif /* SERVER_MODE && CUBRID_UNIT_TEST_ENABLED */
 
 static FILEIO_VOLUME_INFO *
 fileio_traverse_permanent_volume (THREAD_ENTRY * thread_p, VOLINFO_APPLY_FN apply_function, APPLY_ARG * arg)
