@@ -51,6 +51,8 @@ jobs:
     <<: *defaults
     environment:
       MAKEFLAGS: -j 8
+      # Fail at once if anything in this job still tries to fetch over SSH.
+      GIT_SSH_COMMAND: "false"
     resource_class: xlarge
     steps:
       # The image's OpenSSH 5.3 offers only Diffie-Hellman key exchanges and ssh-rsa (SHA-1)
