@@ -38,7 +38,6 @@
 #include "expr_batch.h"
 #include "expr_compile.h"
 #include "query_executor.h"
-#include "query_hash_scan.h"	// qdata_hash_scan_value
 #include "query_opfunc.h"
 #include "regu_var.hpp"
 #include "string_opfunc.h"
@@ -50,6 +49,7 @@
 #include <cmath>
 #include "perf_monitor.h"
 #include "thread_manager.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -3106,6 +3106,7 @@ qdata_alloc_agg_hkey (cubthread::entry *thread_p, int val_cnt, bool alloc_vals, 
   key->free_values = alloc_vals;
   key->in_slab = false;
   key->compares = compares;
+  key->hash = 0;
   return key;
 }
 
@@ -3455,6 +3456,7 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, aggregat
   k->free_values = false;
   k->in_slab = true;
   k->compares = key->compares;	/* the context's key comparisons, as qdata_copy_agg_hkey () carries them */
+  k->hash = key->hash;
   for (i = 0; i < key->val_count; i++)
     {
       k->values[i] = &kv[i];
@@ -3589,23 +3591,18 @@ qdata_free_agg_hentry (const void *key, void *data, void *args)
 void
 qdata_key_sketch_add (unsigned char *regs, const aggregate_hash_key *key)
 {
-  qdata_key_sketch_add_hashed (regs, qdata_hash_agg_hkey (key, 0xffffffffu));
+  qdata_key_sketch_add_hashed (regs, qdata_hash_agg_hkey (key));
 }
 
-/* the same with the key's full-range hash, qdata_hash_agg_hkey (key, 0xffffffffu), computed by the caller (which
- * looks the key up in the table with it too: qdata_hash_agg_hkey_bucket ()) */
+/* the same with the key's full-range hash, qdata_hash_agg_hkey (key), computed by the caller (as the
+ * key's aggregate_hash_key::hash, which the table reads too: qdata_hash_agg_hkey_bucket ()) */
 void
 qdata_key_sketch_add_hashed (unsigned char *regs, unsigned int h)
 {
   unsigned int w;
   unsigned char rank;
 
-  /* the key's hash mixed again: an integer key's is little more than the integer */
-  h ^= h >> 16;
-  h *= 0x7feb352du;
-  h ^= h >> 15;
-  h *= 0x846ca68bu;
-  h ^= h >> 16;
+  /* h needs no mixing: qdata_hash_agg_hkey () folds a combination of mixed hashes (mht_valhash64 ()) */
   w = h << 10;
   /* 1 + the leading zeros of the 22 bits after the prefix, 23 when all are zero */
   rank = (w == 0) ? 23 : (unsigned char) (__builtin_clz (w) + 1);
@@ -3647,8 +3644,10 @@ qdata_key_sketch_estimate (const unsigned char *regs)
     {
       est = m * log (m / zeros);
     }
-  else if (est > 4294967296.0 / 30)
+  else if (est > 4294967296.0 / 30 && est < 4294967296.0)
     {
+      /* the 32-bit hash space correction; at or past 2^32 its log would take 0 or less (-inf, NaN), so a raw
+       * estimate that large is kept as it is (CBRD-28749) */
       est = -4294967296.0 * log (1 - est / 4294967296.0);
     }
   return est;
@@ -3658,30 +3657,27 @@ qdata_key_sketch_estimate (const unsigned char *regs)
  * qdata_hash_agg_hkey () - compute hash of aggregate key
  *   returns: hash value
  *   key(in): key
- *   ht_size(in): hash table size (in buckets)
  *
- * Keys the comparison finds equal hash alike, but for a JSON key and a string of a collation with expansions: a
- * FLOAT, DOUBLE or MONETARY -0 hashes as +0 (qdata_hash_scan_value ()).  The hash merge of the GROUP BY leftovers
- * (qexec_gby_hash_merge ()) meets two groups only when their hashes are equal, and goes out without the sort that
- * brings a -0 group and a +0 group together.  A JSON key hashes its text while its comparison takes a scalar's value
- * (true as 'true'), and a collation with expansions hashes the weights its comparison skips
- * (lang_mht2str_utf8_exp ()), so the merge leaves those keys to the sort (qexec_gby_keys_hash_as_compared ()).
+ * Behavior:
+ *   - Keys the comparison finds equal hash alike (mht_valhash64 ()), but for the keys
+ *     qexec_gby_keys_hash_as_compared () rejects.
+ *   - The hash merge of the GROUP BY leftovers (qexec_gby_hash_merge ()) meets two groups only when their hashes are
+ *     equal, so it leaves those keys to the sort.
  */
 unsigned int
-qdata_hash_agg_hkey (const void *key, unsigned int ht_size)
+qdata_hash_agg_hkey (const void *key)
 {
   aggregate_hash_key *ckey = (aggregate_hash_key *) key;
-  unsigned int hash_val = 0;
+  UINT64 hash_val = 0;
   int i;
 
   /* build hash value */
   for (i = 0; i < ckey->val_count; i++)
     {
-      hash_val = ROTL32 (hash_val, 13);
-      hash_val ^= qdata_hash_scan_value (ckey->values[i], ht_size);
+      hash_val = mht_combinehash64 (hash_val, mht_valhash64 (ckey->values[i]));
     }
 
-  return hash_val;
+  return mht_foldhash64_to_32 (hash_val);
 }
 
 /*
@@ -3690,14 +3686,17 @@ qdata_hash_agg_hkey (const void *key, unsigned int ht_size)
  *   key(in): key
  *   ht_size(in): hash table size (in buckets)
  *
- * The table (qexec_alloc_agg_hash_context ()) is registered with this one so that the bucket is a function of
- * the one hash the row loop computes per key (mht_get_hash ()); the table itself calls it when it inserts and
- * when it rehashes.
+ * The table (qexec_alloc_agg_hash_context ()) is registered with this one so that the bucket comes from the one
+ * hash the row path computes per key (aggregate_hash_key::hash; the keys the table holds are copies that carry it):
+ * the table calls it on every lookup, insert, removal and rehash.
  */
 unsigned int
 qdata_hash_agg_hkey_bucket (const void *key, unsigned int ht_size)
 {
-  return qdata_hash_agg_hkey (key, 0xffffffffu) % ht_size;
+  const aggregate_hash_key *ckey = (const aggregate_hash_key *) key;
+
+  assert (ckey->hash == qdata_hash_agg_hkey (key));
+  return ckey->hash % ht_size;
 }
 
 /*
@@ -3732,8 +3731,8 @@ qdata_agg_hkey_compare (aggregate_hash_key *ckey1, aggregate_hash_key *ckey2, in
   for (i = 0; i < ckey1->val_count; i++)
     {
       /* a key from the scan and one read back from a partial list are values of the key's one domain (the scan's key
-       * regu's, which types the partial list's column): they hash alike when they compare equal, but for JSON and
-       * a collation with expansions (qdata_hash_agg_hkey ()) */
+       * regu's, which types the partial list's column): keys the comparison finds equal hash alike, but for the keys
+       * qexec_gby_keys_hash_as_compared () rejects (qdata_hash_agg_hkey ()) */
       assert (ckey1->compares != NULL);
       result = domain_compare_in_domain (ckey1->compares[i], ckey1->values[i], ckey2->values[i], 0, 1);
       if (result != DB_EQ)
@@ -3792,6 +3791,7 @@ qdata_copy_agg_hkey (cubthread::entry *thread_p, aggregate_hash_key *key)
 	}
 
       new_key->free_values = true;
+      new_key->hash = key->hash;
     }
 
   return new_key;
@@ -3862,13 +3862,15 @@ qdata_load_agg_hvalue_in_agg_list (aggregate_hash_value *value, cubxasl::aggrega
 
 	      /* reset accumulator values. */
 	      value->accumulators[i].value->need_clear = false;
-	      if (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (value->accumulators[i].value)))
+	      if (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (value->accumulators[i].value))
+		  || DB_VALUE_DOMAIN_TYPE (value->accumulators[i].value) == DB_TYPE_CLOB)
 		{
 		  value->accumulators[i].value->data.ch.info.compressed_need_clear = false;
 		}
 
 	      value->accumulators[i].value2->need_clear = false;
-	      if (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (value->accumulators[i].value2)))
+	      if (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (value->accumulators[i].value2))
+		  || DB_VALUE_DOMAIN_TYPE (value->accumulators[i].value2) == DB_TYPE_CLOB)
 		{
 		  value->accumulators[i].value2->data.ch.info.compressed_need_clear = false;
 		}
@@ -3953,11 +3955,12 @@ qdata_save_agg_hentry_to_list (cubthread::entry *thread_p, aggregate_hash_key *k
       list_id->tpl_descr.f_valp[col++] = value->accumulators[i].value;
       list_id->tpl_descr.f_valp[col++] = value->accumulators[i].value2;
 
-      db_make_int (&temp_dbval_array[i], value->accumulators[i].curr_cnt);
+      /* BIGINT: a group's rows past 2^31 in one partial result must not wrap (CBRD-28749) */
+      db_make_bigint (&temp_dbval_array[i], value->accumulators[i].curr_cnt);
       list_id->tpl_descr.f_valp[col++] = &temp_dbval_array[i];
     }
 
-  db_make_int (&tuple_count, value->tuple_count);
+  db_make_bigint (&tuple_count, value->tuple_count);
   list_id->tpl_descr.f_valp[col++] = &tuple_count;
   list_id->tpl_descr.f_cnt = col;
 
@@ -4016,13 +4019,14 @@ qdata_load_agg_hentry_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple,
 				  aggregate_hash_value *value, tp_domain **key_dom,
 				  cubxasl::aggregate_accumulator_domain **acc_dom, unsigned int *key_hash)
 {
-  DB_VALUE int_val;
+  DB_VALUE int_val, count_val;
   QFILE_TUPLE_WALK walk;
   bool is_null;
   int i, rc = NO_ERROR;
 
   /* domain-driven walk: (the key's hash,) key columns, then value/value2/count per function, then the tuple count */
   db_make_int (&int_val, 0);
+  db_make_bigint (&count_val, 0);
   qfile_tuple_walk_init (&walk, tuple, hdr_size, (key_hash != NULL ? 1 : 0) + key->val_count + 3 * value->func_count
 			 + 1);
   if (key_hash != NULL)
@@ -4077,8 +4081,8 @@ qdata_load_agg_hentry_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple,
 	  db_make_null (value->accumulators[i].value2);
 	}
 
-      /* read tuple count */
-      rc = qfile_tuple_walk_read_value (&walk, &tp_Integer_domain, &int_val, true, &is_null);
+      /* read the accumulator's count, a BIGINT (qdata_save_agg_hentry_to_list ()) */
+      rc = qfile_tuple_walk_read_value (&walk, &tp_Bigint_domain, &count_val, true, &is_null);
       if (rc != NO_ERROR)
 	{
 	  goto end;
@@ -4089,11 +4093,11 @@ qdata_load_agg_hentry_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple,
 	  rc = ER_FAILED;
 	  goto end;
 	}
-      value->accumulators[i].curr_cnt = int_val.data.i;
+      value->accumulators[i].curr_cnt = db_get_bigint (&count_val);
     }
 
   /* read tuple count */
-  rc = qfile_tuple_walk_read_value (&walk, &tp_Integer_domain, &int_val, true, &is_null);
+  rc = qfile_tuple_walk_read_value (&walk, &tp_Bigint_domain, &count_val, true, &is_null);
   if (rc != NO_ERROR)
     {
       goto end;
@@ -4104,7 +4108,7 @@ qdata_load_agg_hentry_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple,
       rc = ER_FAILED;
       goto end;
     }
-  value->tuple_count = int_val.data.i;
+  value->tuple_count = db_get_bigint (&count_val);
 
 end:
   return rc;

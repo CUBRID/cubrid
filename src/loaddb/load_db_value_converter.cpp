@@ -69,6 +69,7 @@ namespace cubload
   int to_db_char (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_varchar (const char *str, const size_t str_size, const attribute *attr, db_value *val);
 
+  int to_db_clob (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_string (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_float (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_double (const char *str, const size_t str_size, const attribute *attr, db_value *val);
@@ -85,6 +86,8 @@ namespace cubload
   int to_db_monetary (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_varbit_from_bin_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_varbit_from_hex_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
+  int to_db_blob_from_bin_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
+  int to_db_blob_from_hex_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_elem_varbit_from_bin_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_elem_varbit_from_hex_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_elo_ext (const char *str, const size_t str_size, const attribute *attr, db_value *val);
@@ -178,11 +181,15 @@ namespace cubload
     setters_[DB_TYPE_BIT][LDR_XSTR] = &to_db_varbit_from_hex_str;
     setters_[DB_TYPE_VARBIT][LDR_BSTR] = &to_db_varbit_from_bin_str;
     setters_[DB_TYPE_VARBIT][LDR_XSTR] = &to_db_varbit_from_hex_str;
+    setters_[DB_TYPE_BLOB][LDR_BSTR] = &to_db_blob_from_bin_str;
+    setters_[DB_TYPE_BLOB][LDR_XSTR] = &to_db_blob_from_hex_str;
 
-    setters_[DB_TYPE_BLOB][LDR_ELO_EXT] = &to_db_elo_ext;
-    setters_[DB_TYPE_BLOB][LDR_ELO_INT] = &to_db_elo_int;
-    setters_[DB_TYPE_CLOB][LDR_ELO_EXT] = &to_db_elo_ext;
-    setters_[DB_TYPE_CLOB][LDR_ELO_INT] = &to_db_elo_int;
+    setters_[DB_TYPE_CLOB][LDR_STR] = &to_db_clob;
+
+    setters_[DB_TYPE_BFILE][LDR_ELO_EXT] = &to_db_elo_ext;
+    setters_[DB_TYPE_BFILE][LDR_ELO_INT] = &to_db_elo_int;
+    setters_[DB_TYPE_CFILE][LDR_ELO_EXT] = &to_db_elo_ext;
+    setters_[DB_TYPE_CFILE][LDR_ELO_INT] = &to_db_elo_int;
 
     setters_[DB_TYPE_JSON][LDR_STR] = &to_db_json;
 
@@ -501,7 +508,7 @@ namespace cubload
 	return DB_TYPE_MONETARY;
       case LDR_ELO_EXT:
       case LDR_ELO_INT:
-	return DB_TYPE_BLOB;
+	return DB_TYPE_BFILE;
       case LDR_JSON:
 	return DB_TYPE_JSON;
       default:
@@ -880,6 +887,30 @@ namespace cubload
   }
 
   int
+  to_db_clob (const char *str, const size_t str_size, const attribute *attr, db_value *val)
+  {
+    /*
+     * Internal CLOB is stored inline like a character string, but it is not a
+     * fixed-precision type: the trailing-pad truncation that to_db_generic_char
+     * performs for CHAR/VARCHAR is meaningless here. A CLOB only has the single
+     * absolute LOB size limit (DB_MAX_LOB_PRECISION), so apply a plain bound check.
+     */
+    int char_count = 0;
+    const tp_domain &domain = attr->get_domain ();
+    INTL_CODESET codeset = (INTL_CODESET) domain.codeset;
+
+    intl_char_count ((unsigned char *) str, (int) str_size, codeset, &char_count);
+
+    if (char_count > domain.precision)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (DB_TYPE_CLOB));
+	return ER_IT_DATA_OVERFLOW;
+      }
+
+    return db_make_clob (val, domain.precision, str, (int) str_size);
+  }
+
+  int
   to_db_string (const char *str, const size_t str_size, const attribute *attr, db_value *val)
   {
     /*
@@ -901,14 +932,16 @@ namespace cubload
   int
   to_db_float (const char *str, const size_t str_size, const attribute *attr, db_value *val)
   {
-    double d;
+    float f;
     char *str_ptr;
 
     db_make_float (val, (float) 0.0);
-    d = strtod (str, &str_ptr);
+
+    /* a FLOAT is read by strtof (): rounding the double that strtod () reads to a float would round twice */
+    f = strtof (str, &str_ptr);
 
     /* The ascii representation should be ok, check for overflow */
-    if (str_ptr == str || OR_CHECK_FLOAT_OVERFLOW (d))
+    if (str_ptr == str || OR_CHECK_FLOAT_OVERFLOW (f))
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1,
 		overflow_type_name (attr, DB_TYPE_FLOAT));
@@ -916,7 +949,7 @@ namespace cubload
       }
     else
       {
-	val->data.f = (float) d;
+	val->data.f = f;
       }
 
     return NO_ERROR;
@@ -1266,6 +1299,110 @@ namespace cubload
     return make_varbit_value (str, str_size, true, attr, val);
   }
 
+  /*
+   * Internal BLOB is stored inline like a bit string, but it must be built with
+   * the BLOB primitive (db_make_blob), not by borrowing the VARBIT conversion
+   * path. The on-disk layout being identical today is incidental; routing BLOB
+   * through VARBIT functions couples the two types and would break if the BLOB
+   * storage diverges later. The literal is parsed into a raw bit buffer here and
+   * handed directly to db_make_blob.
+   */
+  int
+  to_db_blob_from_bin_str (const char *str, const size_t str_size, const attribute *attr, db_value *val)
+  {
+    int error_code = NO_ERROR;
+    char *bstring = NULL;
+    std::size_t dest_size;
+
+    /* A literal is materialized in a DB_VALUE, whose bit length is an int bounded by the LOB precision. */
+    if (str_size > (std::size_t) DB_MAX_LOB_PRECISION)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (DB_TYPE_BLOB));
+	return ER_IT_DATA_OVERFLOW;
+      }
+
+    dest_size = (str_size + 7) / 8;
+
+    bstring = (char *) db_private_alloc (NULL, dest_size + 1);
+    if (bstring == NULL)
+      {
+	error_code = er_errid ();
+	assert (error_code != NO_ERROR);
+
+	return error_code;
+      }
+
+    if (qstr_bit_to_bin (bstring, (int) dest_size, const_cast<char *> (str), (int) str_size) != (int) str_size)
+      {
+	db_private_free_and_init (NULL, bstring);
+
+	error_code = ER_OBJ_DOMAIN_CONFLICT;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, attr->get_name ());
+
+	return error_code;
+      }
+
+    error_code = db_make_blob (val, DB_MAX_LOB_PRECISION, bstring, (int) str_size);
+    if (error_code != NO_ERROR)
+      {
+	db_private_free_and_init (NULL, bstring);
+	return error_code;
+      }
+
+    /* val takes ownership of bstring */
+    val->need_clear = true;
+
+    return error_code;
+  }
+
+  int
+  to_db_blob_from_hex_str (const char *str, const size_t str_size, const attribute *attr, db_value *val)
+  {
+    int error_code = NO_ERROR;
+    char *bstring = NULL;
+    std::size_t dest_size;
+
+    /* Four bits per hex digit: the bit length str_size * 4 must stay within the int LOB precision. */
+    if (str_size > (std::size_t) DB_MAX_LOB_PRECISION / 4)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (DB_TYPE_BLOB));
+	return ER_IT_DATA_OVERFLOW;
+      }
+
+    dest_size = (str_size + 1) / 2;
+
+    bstring = (char *) db_private_alloc (NULL, dest_size + 1);
+    if (bstring == NULL)
+      {
+	error_code = er_errid ();
+	assert (error_code != NO_ERROR);
+
+	return error_code;
+      }
+
+    if (qstr_hex_to_bin (bstring, (int) dest_size, const_cast<char *> (str), (int) str_size) != (int) str_size)
+      {
+	db_private_free_and_init (NULL, bstring);
+
+	error_code = ER_OBJ_DOMAIN_CONFLICT;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, attr->get_name ());
+
+	return error_code;
+      }
+
+    error_code = db_make_blob (val, DB_MAX_LOB_PRECISION, bstring, ((int) str_size) * 4);
+    if (error_code != NO_ERROR)
+      {
+	db_private_free_and_init (NULL, bstring);
+	return error_code;
+      }
+
+    /* val takes ownership of bstring */
+    val->need_clear = true;
+
+    return error_code;
+  }
+
   int
   to_db_elo_ext (const char *str,  const size_t str_size, const attribute *attr, db_value *val)
   {
@@ -1314,11 +1451,11 @@ namespace cubload
 
     if (str[0] == 'B')
       {
-	type = DB_TYPE_BLOB;
+	type = DB_TYPE_BFILE;
       }
     else
       {
-	type = DB_TYPE_CLOB;
+	type = DB_TYPE_CFILE;
       }
 
     /* size */
@@ -2075,8 +2212,8 @@ namespace cubload
       case DB_TYPE_JSON:
 	return to_db_json (col.data, col.size, attr, val);
 
-      case DB_TYPE_BLOB:
-      case DB_TYPE_CLOB:
+      case DB_TYPE_BFILE:
+      case DB_TYPE_CFILE:
       {
 	/* the text of ^E'...', which to_db_elo_ext () reads as a null terminated string */
 	std::string elo_text (col.data, col.size);

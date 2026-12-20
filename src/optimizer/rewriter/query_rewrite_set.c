@@ -35,6 +35,9 @@
  *   node(in): possible query
  *   arg(in):
  *   continue_walk(in):
+ *
+ * Note: qo_push_rownum_bound_to_derived () copies the ROWNUM bound of a query into its ordered derived table in the
+ *       same way.
  */
 PT_NODE *
 qo_push_limit_to_union (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * limit)

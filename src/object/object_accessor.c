@@ -57,6 +57,8 @@
 #include "network_interface_cl.h"
 #include "execute_statement.h"
 #include "dbtype.h"
+#include "internal_lob_marker.h"
+#include "internal_lob_stream_kind.h"
 
 /*
  * OBJ_MAX_ARGS
@@ -660,6 +662,29 @@ assign_set_value (MOP op, SM_ATTRIBUTE * att, char *mem, SETREF * setref)
  *    This is called by obj_set and by the template assignment function.
  */
 
+/*
+ * obj_is_unresolved_internal_lob_transport () - Does the value still carry an Internal LOB transport envelope?
+ *    return: true if the payload has not been resolved into storage yet
+ *    value(in): value about to be assigned to an attribute
+ *
+ * Note: only the server heap path resolves an envelope into storage; a LOCATOR marker is already resolved, and an
+ *       upload is staged in the session, so the record carries it as a locator is carried.
+ */
+static bool
+obj_is_unresolved_internal_lob_transport (const DB_VALUE * value)
+{
+  int marker = db_value_get_internal_lob_marker (value);
+
+#if defined (SA_MODE)
+  /* the heap path of this process reads a file source itself */
+  if (marker == DB_VALUE_INTERNAL_LOB_MARKER_FILE_SOURCE || marker == DB_VALUE_INTERNAL_LOB_MARKER_PENDING)
+    {
+      return false;
+    }
+#endif /* SA_MODE */
+  return marker != DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD && internal_lob_marker_is_unresolved_transport (marker);
+}
+
 int
 obj_assign_value (MOP op, SM_ATTRIBUTE * att, char *mem, DB_VALUE * value)
 {
@@ -671,6 +696,18 @@ obj_assign_value (MOP op, SM_ATTRIBUTE * att, char *mem, DB_VALUE * value)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  /* The client object path serializes the memory representation, which no longer carries the transport marker, so an
+   * unresolved envelope would be stored as if it were the user payload.  Refuse instead of losing the LOB.  */
+  if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (att->domain)) && obj_is_unresolved_internal_lob_transport (value))
+    {
+      char detail[SM_MAX_IDENTIFIER_LENGTH + 128];
+
+      snprintf (detail, sizeof (detail),
+		"LOB payload for attribute \"%s\" cannot be written through the client object path;"
+		" a trigger, a view, or object-level DML forces that path", att->header.name);
+      return stream_session_set_error (detail);
     }
 
   if (DB_IS_NULL (value))
@@ -3365,6 +3402,32 @@ obj_desc_send_array_quick (MOP obj, SM_DESCRIPTOR * desc, DB_VALUE * returnval, 
  */
 
 /*
+ * fetch_indexed_object - fetch an object whose OID came from an index
+ *    return: error code
+ *    obj(in): object
+ *    classop(in): class of the index
+ *    fetchmode(in): access type
+ *    fetch_version_type(in): fetch version type
+ */
+static int
+fetch_indexed_object (MOP obj, MOP classop, AU_FETCHMODE fetchmode, LC_FETCH_VERSION_TYPE fetch_version_type)
+{
+  int error;
+
+  /* another class is the one of a partition, or one that the object remembers from before the row took its OID */
+  if (obj != NULL && ws_class_mop (obj) != classop)
+    {
+      error = locator_refresh_class_of_instance (obj);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return au_fetch_instance_force (obj, NULL, fetchmode, fetch_version_type);
+}
+
+/*
  * find_unique_key_matches () - CBRD-27583: an uncompiled lookup's key must have the indexed attribute's type and, for
  *   a string, its collation: the B-tree compares its own domain only (btree_compare_own_values), nothing casts the
  *   key for the caller
@@ -3521,7 +3584,7 @@ find_unique (MOP classop, SM_ATTRIBUTE * att, DB_VALUE * value, AU_FETCHMODE fet
       /* Using LC_FETCH_DIRTY_VERSION instead current version, is a quick fix. Thus, we need to avoid fetching current
        * version without any instance or shared/exclusive class lock, since btree_find_unique does not acquire locks in
        * all cases. */
-      if (au_fetch_instance_force (found, NULL, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
+      if (fetch_indexed_object (found, classop, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
 	{
 	  return NULL;
 	}
@@ -3900,9 +3963,9 @@ obj_find_multi_attr_internal (MOP op, int size, const char *attr_names[], const 
   if (result == BTREE_KEY_FOUND)
     {
       obj = ws_mop (&oid, NULL);
-      if (au_fetch_instance_force (obj, NULL, fetchmode,
-				   (lookup == OBJ_FIND_CATALOG_READ) ? LC_FETCH_CATALOG_VERSION :
-				   LC_FETCH_DIRTY_VERSION) != NO_ERROR)
+      if (fetch_indexed_object (obj, op, fetchmode,
+				(lookup == OBJ_FIND_CATALOG_READ) ? LC_FETCH_CATALOG_VERSION :
+				LC_FETCH_DIRTY_VERSION) != NO_ERROR)
 	{
 	  obj = NULL;
 	}
@@ -3994,6 +4057,175 @@ MOP
 obj_find_multi_attr_for_update (MOP op, int size, const char *attr_names[], const DB_VALUE * values[])
 {
   return obj_find_multi_attr_internal (op, size, attr_names, values, AU_FETCH_UPDATE, OBJ_FIND_FOR_UPDATE);
+}
+
+/*
+ * obj_count_catalog_keys - count the keys of a list that a unique index of a catalog class has, with one request
+ *                          to the server for the whole list
+ *   return : error code
+ *   op(in): class pointer
+ *   size(in): number of attributes of the unique index
+ *   attr_names(in): array of the attribute names of the unique index
+ *   values(in): n_keys * size values, the values of one key after those of another
+ *   n_keys(in): number of keys to look for
+ *   n_found(out): number of the keys found
+ *
+ * Note: a caller that looked each key up on its own sent the server a request per key even when no key was there
+ *       (CBRD-28750: DROP TABLE of a table of 100 columns and 32 partitions sent about 3,300 requests, for no
+ *       row). This is the lookup of obj_find_multi_attr_catalog () for many keys: S_SELECT, without a lock, under
+ *       a catalog read snapshot. It neither fetches nor locks the instances and does not tell which keys were
+ *       found: a caller that changes them looks them up one by one, with their own locks, when the count is not 0.
+ *       No partition pruning is done: it is meant for catalog classes such as _db_histogram.
+ */
+int
+obj_count_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VALUE * values[], int n_keys, int *n_found)
+{
+  int error = NO_ERROR;
+  SM_CLASS_CONSTRAINT *cons;
+  SM_ATTRIBUTE **attp;
+  const char **namep;
+  SM_CLASS *class_ = NULL;
+  BTID *btids = NULL;
+  DB_VALUE *keys = NULL;
+  OID *found_oids = NULL;
+  int found_count = 0;
+  int n_made = 0;
+  int i, k;
+  BTREE_SEARCH result;
+
+  if (n_found != NULL)
+    {
+      *n_found = 0;
+    }
+  if (op == NULL || attr_names == NULL || values == NULL || size < 1 || n_keys < 1 || n_found == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  error = au_fetch_class (op, &class_, AU_FETCH_READ, AU_SELECT);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (!TM_TRAN_ASYNC_WS () && sm_flush_objects (op) != NO_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  for (cons = class_->constraints; cons; cons = cons->next)
+    {
+      if (SM_IS_CONSTRAINT_INDEX_FAMILY (cons->type))
+	{
+	  attp = cons->attributes;
+	  namep = attr_names;
+	  if (!attp || !namep)
+	    {
+	      continue;
+	    }
+
+	  i = 0;
+	  while (i < size && *attp && *namep && !SM_COMPARE_NAMES ((*attp)->header.name, *namep))
+	    {
+	      attp++;
+	      namep++;
+	      i++;
+	    }
+	  if (!*attp && i == size)
+	    {
+	      break;
+	    }
+	}
+    }
+  if (cons == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  btids = (BTID *) malloc (n_keys * sizeof (BTID));
+  keys = (DB_VALUE *) malloc (n_keys * sizeof (DB_VALUE));
+  if (btids == NULL || keys == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) n_keys * (sizeof (BTID) + sizeof (DB_VALUE)));
+      goto end;
+    }
+
+  for (k = 0; k < n_keys; k++)
+    {
+      const DB_VALUE **key_values = values + (size_t) k * size;
+
+      for (i = 0; i < size; i++)
+	{
+	  if (key_values[i] == NULL
+	      || tp_domain_select (cons->attributes[i]->domain, key_values[i], 1, TP_ANY_MATCH) == NULL)
+	    {
+	      error = ER_OBJ_INVALID_ARGUMENTS;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	      goto end;
+	    }
+	  /* a temporary OID has no key in the index yet: flush it as obj_find_multi_attr_internal () does */
+	  if (DB_VALUE_TYPE (key_values[i]) == DB_TYPE_OBJECT)
+	    {
+	      int temp_oid_result = flush_temporary_OID (op, (DB_VALUE *) key_values[i]);
+	      if (temp_oid_result == TEMPOID_FLUSH_NOT_SUPPORT)
+		{
+		  error = ER_OBJ_INVALID_ARGUMENTS;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+		  goto end;
+		}
+	      else if (temp_oid_result == TEMPOID_FLUSH_FAIL)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  goto end;
+		}
+	    }
+	}
+
+      BTID_COPY (&btids[k], &cons->index_btid);
+      db_make_null (&keys[k]);
+      error = do_create_midxkey_from_values (key_values, size, cons, &keys[k]);
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
+      n_made++;
+    }
+
+  result =
+    btree_find_multi_uniques (ws_oid (op), DB_NOT_PARTITIONED_CLASS, btids, keys, n_keys, S_SELECT, &found_oids,
+			      &found_count);
+  if (result == BTREE_ERROR_OCCURRED)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      goto end;
+    }
+  if (result == BTREE_KEY_FOUND)
+    {
+      *n_found = found_count;
+    }
+
+end:
+  for (k = 0; k < n_made; k++)
+    {
+      db_value_clear (&keys[k]);
+    }
+  if (keys != NULL)
+    {
+      free_and_init (keys);
+    }
+  if (btids != NULL)
+    {
+      free_and_init (btids);
+    }
+  if (found_oids != NULL)
+    {
+      free_and_init (found_oids);
+    }
+
+  return error;
 }
 
 /*
@@ -4245,7 +4477,7 @@ obj_find_object_by_cons_and_key (MOP classop, SM_CLASS_CONSTRAINT * cons, DB_VAL
 	  /* Using LC_FETCH_DIRTY_VERSION instead current version, is a quick fix. Thus, we need to avoid fetching
 	   * current version without any instance or shared/exclusive class lock, since btree_find_unique does not
 	   * acquire locks in all cases. */
-	  if (au_fetch_instance_force (obj, NULL, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
+	  if (fetch_indexed_object (obj, classop, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
 	    {
 	      return NULL;
 	    }
@@ -4436,7 +4668,7 @@ obj_find_object_by_pkey (MOP classop, DB_VALUE * key, AU_FETCHMODE fetchmode)
       /* Using LC_FETCH_DIRTY_VERSION instead current version, is a quick fix. Thus, we need to avoid fetching current
        * version without any instance or shared/exclusive class lock, since btree_find_unique does not acquire locks in
        * all cases. */
-      if (au_fetch_instance_force (obj, NULL, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
+      if (fetch_indexed_object (obj, classop, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
 	{
 	  return NULL;
 	}

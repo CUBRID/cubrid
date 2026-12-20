@@ -2,8 +2,9 @@
 # TC Branch Finalize — Cleanup TC branches/PRs when engine PR closes
 #
 # Trigger: pull_request_target (closed)
-# - PR merged: close draft PR with merge note, delete tc/pr-<N> branch
-# - PR closed without merge: close draft PR with close note, delete tc/pr-<N> branch
+# - PR merged: close the TC PR and delete tc/pr-<N> only when the TC PR has no change.
+#   TC Pin (tc-pin.yml) merges a TC PR that has a change, then deletes tc/pr-<N>.
+# - PR closed without merge: close the TC PR with a close note, delete tc/pr-<N> branch
 #
 # Security: pull_request_target runs from base branch — secrets available
 #           but PR code is NEVER checked out or executed.
@@ -48,6 +49,8 @@ jobs:
           private-key: ${{ secrets.TC_APP_PRIVATE_KEY }}
           repositories: ${{ matrix.tc-repo }}
           owner: ${{ env.OWNER }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Mask token
         env:
@@ -55,7 +58,7 @@ jobs:
         shell: bash
         run: echo "::add-mask::${APP_TOKEN}"
 
-      - name: Close draft PR and delete TC branch
+      - name: Close the TC PR and delete TC branch
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -68,29 +71,37 @@ jobs:
           set -euo pipefail
           BRANCH_NAME="tc/pr-${PR_NUMBER}"
           
-          DRAFT_PR_DATA=$(gh pr list --repo "${OWNER}/${TC_REPO}" --head "${BRANCH_NAME}" --state open --json number,title,url --jq '.[0]' || echo "")
-          DRAFT_PR_NUMBER=$(echo "${DRAFT_PR_DATA}" | jq -r '.number // empty')
-          DRAFT_PR_TITLE=$(echo "${DRAFT_PR_DATA}" | jq -r '.title // empty')
-          DRAFT_PR_URL=$(echo "${DRAFT_PR_DATA}" | jq -r '.url // empty')
-          
-          if [ -n "${DRAFT_PR_NUMBER}" ]; then
+          TC_PR_DATA=$(gh pr list --repo "${OWNER}/${TC_REPO}" --head "${BRANCH_NAME}" --state open \
+            --json number,title,url,changedFiles,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0] // empty')
+          TC_PR_NUMBER=$(echo "${TC_PR_DATA}" | jq -r '.number // empty')
+          TC_PR_TITLE=$(echo "${TC_PR_DATA}" | jq -r '.title // empty')
+          TC_PR_URL=$(echo "${TC_PR_DATA}" | jq -r '.url // empty')
+          TC_PR_FILES=$(echo "${TC_PR_DATA}" | jq -r '.changedFiles // empty')
+          echo "tc_pr_number=${TC_PR_NUMBER}" >> "${GITHUB_OUTPUT}"
+          echo "tc_pr_title=${TC_PR_TITLE}" >> "${GITHUB_OUTPUT}"
+          echo "tc_pr_url=${TC_PR_URL}" >> "${GITHUB_OUTPUT}"
+
+          if [ -n "${TC_PR_NUMBER}" ] && [ "${IS_MERGED}" == "true" ] && [ "${TC_PR_FILES}" != 0 ]; then
+            echo "::notice::TC PR #${TC_PR_NUMBER} in ${TC_REPO} has a change. TC Pin merges it and deletes '${BRANCH_NAME}'."
+            echo "tc_pr_closed=false" >> "${GITHUB_OUTPUT}"
+            echo "tc_pr_left=true" >> "${GITHUB_OUTPUT}"
+            echo "branch_deleted=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "tc_pr_left=false" >> "${GITHUB_OUTPUT}"
+
+          if [ -n "${TC_PR_NUMBER}" ]; then
             if [ "${IS_MERGED}" == "true" ]; then
-              gh pr close "${DRAFT_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --comment "Engine PR ${ENGINE_REPO}#${PR_NUMBER} was merged. Closing this draft PR."
-              echo "::notice::Closed draft PR #${DRAFT_PR_NUMBER} in ${TC_REPO}"
+              gh pr close "${TC_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --comment "Engine PR ${ENGINE_REPO}#${PR_NUMBER} was merged, and this PR has no change. Closing it."
+              echo "::notice::Closed TC PR #${TC_PR_NUMBER} in ${TC_REPO} (no change)"
             else
-              gh pr close "${DRAFT_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --comment "Engine PR ${ENGINE_REPO}#${PR_NUMBER} was closed without merge. Closing this draft PR."
-              echo "::notice::Closed draft PR #${DRAFT_PR_NUMBER} in ${TC_REPO} (PR not merged)"
+              gh pr close "${TC_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --comment "Engine PR ${ENGINE_REPO}#${PR_NUMBER} was closed without merge. Closing this PR."
+              echo "::notice::Closed TC PR #${TC_PR_NUMBER} in ${TC_REPO} (PR not merged)"
             fi
-            echo "draft_pr_closed=true" >> "${GITHUB_OUTPUT}"
-            echo "draft_pr_number=${DRAFT_PR_NUMBER}" >> "${GITHUB_OUTPUT}"
-            echo "draft_pr_title=${DRAFT_PR_TITLE}" >> "${GITHUB_OUTPUT}"
-            echo "draft_pr_url=${DRAFT_PR_URL}" >> "${GITHUB_OUTPUT}"
+            echo "tc_pr_closed=true" >> "${GITHUB_OUTPUT}"
           else
-            echo "::notice::No open draft PR found for ${BRANCH_NAME} in ${TC_REPO}"
-            echo "draft_pr_closed=false" >> "${GITHUB_OUTPUT}"
-            echo "draft_pr_number=" >> "${GITHUB_OUTPUT}"
-            echo "draft_pr_title=" >> "${GITHUB_OUTPUT}"
-            echo "draft_pr_url=" >> "${GITHUB_OUTPUT}"
+            echo "::notice::No open TC PR found for ${BRANCH_NAME} in ${TC_REPO}"
+            echo "tc_pr_closed=false" >> "${GITHUB_OUTPUT}"
           fi
           
           if gh api "repos/${OWNER}/${TC_REPO}/git/refs/heads/${BRANCH_NAME}" > /dev/null 2>&1; then
@@ -112,10 +123,11 @@ jobs:
           ENGINE_REPO: ${{ github.repository }}
           IS_MERGED: ${{ github.event.pull_request.merged }}
           BRANCH_DELETED: ${{ steps.finalize.outputs.branch_deleted }}
-          DRAFT_PR_CLOSED: ${{ steps.finalize.outputs.draft_pr_closed }}
-          DRAFT_PR_NUMBER: ${{ steps.finalize.outputs.draft_pr_number }}
-          DRAFT_PR_TITLE: ${{ steps.finalize.outputs.draft_pr_title }}
-          DRAFT_PR_URL: ${{ steps.finalize.outputs.draft_pr_url }}
+          TC_PR_CLOSED: ${{ steps.finalize.outputs.tc_pr_closed }}
+          TC_PR_LEFT: ${{ steps.finalize.outputs.tc_pr_left }}
+          TC_PR_NUMBER: ${{ steps.finalize.outputs.tc_pr_number }}
+          TC_PR_TITLE: ${{ steps.finalize.outputs.tc_pr_title }}
+          TC_PR_URL: ${{ steps.finalize.outputs.tc_pr_url }}
         shell: bash
         run: |
           set -euo pipefail
@@ -130,9 +142,13 @@ jobs:
           fi
 
           CLEANUP_ITEMS=""
-          if [ "${DRAFT_PR_CLOSED}" == "true" ] && [ -n "${DRAFT_PR_NUMBER}" ]; then
+          if [ "${TC_PR_CLOSED}" == "true" ] && [ -n "${TC_PR_NUMBER}" ]; then
             CLEANUP_ITEMS="${CLEANUP_ITEMS}
-          - [Draft PR #${DRAFT_PR_NUMBER}: ${DRAFT_PR_TITLE}](${DRAFT_PR_URL}): Closed"
+          - [TC PR #${TC_PR_NUMBER}: ${TC_PR_TITLE}](${TC_PR_URL}): Closed"
+          fi
+          if [ "${TC_PR_LEFT}" == "true" ]; then
+            CLEANUP_ITEMS="${CLEANUP_ITEMS}
+          - [TC PR #${TC_PR_NUMBER}: ${TC_PR_TITLE}](${TC_PR_URL}): Left open. TC Pin merges it and deletes \`${BRANCH_NAME}\`."
           fi
           if [ "${BRANCH_DELETED}" == "true" ]; then
             CLEANUP_ITEMS="${CLEANUP_ITEMS}
