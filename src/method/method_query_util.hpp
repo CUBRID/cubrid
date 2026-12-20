@@ -47,7 +47,6 @@ namespace cubmethod
 
 #if !defined(SERVER_MODE)
   int get_stmt_type (std::string sql);
-  int calculate_num_markers (const std::string &sql);
 
   std::string get_column_default_as_string (DB_ATTRIBUTE *attr);
   void serialize_collection_as_string (DB_VALUE *col, std::string &out);
