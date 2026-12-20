@@ -14885,11 +14885,16 @@ opt_orderby_clause
 						|| (intl_identifier_casecmp (n_str, c_str) == 0
 						    && (is_col = true)))
 					      {
-						if (is_col && !is_alias && this_parser->flag.is_parsing_static_sql)
+						if (is_col && !is_alias && this_parser->flag.is_parsing_static_sql
+						    && stmt->node_type == PT_SELECT
+						    && stmt->info.query.all_distinct != PT_DISTINCT && n->node_type != PT_NAME)
 						  {
 						    /* a PL/CSQL variable in the expression is not known yet, and it must be replaced in the text of
 						     * the static SQL (see pt_collect_static_sql_edits ()): the expression is matched with the select
-						     * list after name resolution (see pt_check_order_by ()) */
+						     * list after name resolution (see pt_check_order_by ()), which adds it as a hidden column if it
+						     * does not match. Not with DISTINCT or a set operation, where a hidden column is not allowed, nor
+						     * for a single name, which may be a PL/CSQL variable: replaced by the position, the text edits
+						     * fail to be verified and the tree is printed instead */
 						    continue;
 						  }
 						if (found_star)
