@@ -10202,7 +10202,20 @@ end:
       /* An ordinary OOS record must be forced with the heap record that refers to it (the server fills the
        * placeholder with the OID the same call produced). An internal LOB chunk must not hold the flush back:
        * the chain has any length, the slave rebuilds it across calls, and holding it would keep it in memory. */
-      la_oos_pending_flush = (item->item_type != RVREPL_INTERNAL_LOB_INSERT);
+      if (item->item_type != RVREPL_INTERNAL_LOB_INSERT)
+	{
+	  la_oos_pending_flush = true;
+	}
+      else
+	{
+	  error = la_flush_repl_items (false, stats, NULL);
+	  if (error == NO_ERROR && __gv_loc_repl.ws_get_repl_obj_count () == 0)
+	    {
+	      /* the flushed chunks no longer wait for the row nor refer to the pool's records */
+	      la_oos_unpaired_count = 0;
+	      la_release_oversized_recdes (context);
+	    }
+	}
     }
 
   if (old_pageid != NULL_PAGEID)
