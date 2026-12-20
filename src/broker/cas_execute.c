@@ -208,7 +208,7 @@ static int oid_data_set (T_NET_BUF * net_buf, DB_OBJECT * obj, int attr_num, cha
 static int prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_RESULT * q_result,
 					 T_NET_BUF * net_buf, T_BROKER_VERSION client_version);
 static void set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
-			     const char *attr_name, const char *class_name, char is_non_null,
+			     const char *attr_name, const char *class_name, DB_ATTRIBUTE * attr,
 			     T_BROKER_VERSION client_version);
 
 /*
@@ -4481,19 +4481,19 @@ note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, i
   INT64 token;
   int i, n_tokens = 0;
 
-  if (count > 0)
-    {
-      tokens = (INT64 *) MALLOC (sizeof (INT64) * count);
-      if (tokens == NULL)
-	{
-	  return;
-	}
-    }
   for (i = 0; i < count; i++)
     {
       token = internal_lob_upload_token (&values[i]);
       if (token > 0)
 	{
+	  if (tokens == NULL)
+	    {
+	      tokens = (INT64 *) MALLOC (sizeof (INT64) * count);
+	      if (tokens == NULL)
+		{
+		  return;
+		}
+	    }
 	  tokens[n_tokens++] = token;
 	}
     }
@@ -5150,12 +5150,34 @@ get_column_default_as_string (DB_ATTRIBUTE * attr, bool * alloc)
   return default_value_string;
 }
 
+/*
+ * set_column_info () - write the info of one result column into the reply
+ *   return: none
+ *   net_buf(out): reply buffer
+ *   ut(in): CCI type of the column
+ *   scale(in): scale of the column
+ *   prec(in): precision of the column
+ *   charset(in): charset of the column
+ *   col_name(in): name of the column, the alias when the column has one
+ *   attr_name(in): name of the attribute the column is selected from
+ *   class_name(in): name of the class that owns the attribute
+ *   attr(in): attribute the column is selected from, NULL for an expression
+ *   client_version(in): version of the client
+ *
+ * Behavior:
+ *   - the non-null flag is that of attr
+ *   - for a client of version 8.3.0 or later, attr also gives the auto_increment, unique key, primary key,
+ *     reverse index, reverse unique, foreign key and shared flags and the default value
+ *   - a NULL attr gives nullable, those flags off and no default value
+ *
+ * Reason:
+ *   - col_name is the alias when the column has one, so attr is not looked up here by it
+ *   - the caller finds attr once, from the class and attribute name
+ */
 static void
 set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
-		 const char *attr_name, const char *class_name, char is_non_null, T_BROKER_VERSION client_version)
+		 const char *attr_name, const char *class_name, DB_ATTRIBUTE * attr, T_BROKER_VERSION client_version)
 {
-  DB_OBJECT *class_obj;
-  DB_ATTRIBUTE *attr;
   char auto_increment = 0;
   char unique_key = 0;
   char primary_key = 0;
@@ -5163,14 +5185,12 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
   char reverse_unique = 0;
   char foreign_key = 0;
   char shared = 0;
+  char is_non_null = db_attribute_is_non_null (attr);
   const char *default_value_string = NULL;
   bool alloced_default_value_string = false;
 
   if (client_version >= CAS_MAKE_VER (8, 3, 0))
     {
-      class_obj = db_find_class (class_name);
-      attr = db_get_attribute (class_obj, col_name);
-
       auto_increment = db_attribute_is_auto_increment (attr);
       unique_key = db_attribute_is_unique (attr);
       primary_key = db_attribute_is_primary_key (attr);
@@ -6937,6 +6957,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
   T_QUERY_RESULT *q_result;
   char sensitive_flag = fetch_flag & CCI_FETCH_SENSITIVE;
   DB_OBJECT *db_obj;
+  bool need_seek;
   T_BROKER_VERSION client_version = req_info->client_version;
 
   if (result_set_idx <= 0)
@@ -6972,7 +6993,11 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
       return ERROR_INFO_SET (CAS_ER_NO_MORE_DATA, CAS_ERROR_INDICATOR);
     }
 
-  if (srv_handle->cursor_pos != cursor_pos)
+  need_seek = srv_handle->cursor_pos != cursor_pos;
+  /* a fetch that fails leaves the cursor on another row: unless this one succeeds, the next one must seek */
+  srv_handle->cursor_pos = 0;
+
+  if (need_seek)
     {
       if (cursor_pos == 1)
 	{
@@ -8735,7 +8760,7 @@ prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_R
 
 
 	  set_column_info (net_buf, cas_type, scale, precision, charset, col_name, attr_name, class_name,
-			   (char) db_query_format_is_non_null (col), client_version);
+			   db_query_format_attribute (col), client_version);
 
 	  num_cols++;
 	}
@@ -11875,7 +11900,7 @@ ux_make_out_rs (DB_BIGINT query_id, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 
 
       set_column_info (net_buf, cas_type, scale, precision, charset, col_name, attr_name, class_name,
-		       (char) db_query_format_is_non_null (col), client_version);
+		       db_query_format_attribute (col), client_version);
     }
 
   return 0;

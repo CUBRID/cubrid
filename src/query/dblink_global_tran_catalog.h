@@ -66,6 +66,12 @@ extern int dblink_global_tran_update_state (THREAD_ENTRY * thread_p, const OID *
  * Delete the row row_oid, which must still be the row of (gtrid, bqual). Returns NO_ERROR on success.
  */
 extern int dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual);
+/*
+ * Delete the row row_oid as above, or with row_oid NULL the only live row of (gtrid, bqual)
+ * (ER_LOG_2PC_FORGET_AMBIGUOUS if more than one); *not_found tells a missing row from an error.
+ */
+extern int dblink_global_tran_delete_row_ex (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual,
+					     bool * not_found);
 
 /*
  * Callback for scan: return true to continue, false to stop.

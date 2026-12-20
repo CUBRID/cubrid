@@ -269,11 +269,14 @@ static int dblink_global_tran_scan (THREAD_ENTRY * thread_p, bool match_gtrid, i
 /*
  * find_row () - find the row row_oid, if it is still there and still the row of (gtrid, bqual)
  *
- * return: NO_ERROR if found, ER_FAILED otherwise
+ * return: NO_ERROR if found, ER_LOG_2PC_FORGET_AMBIGUOUS, or ER_FAILED otherwise
  *
- *   row_oid(in): the row, as dblink_global_tran_insert_row () or a scan gave it
+ *   row_oid(in): the row, as dblink_global_tran_insert_row () or a scan gave it; NULL to take the only live row of
+ *		  (gtrid, bqual)
  *   gtrid(in), bqual(in): what the row must hold
- *   attr_info(in/out): read with the values of the row
+ *   out_oid(out): the row found
+ *   attr_info(in/out): read with the values of a row
+ *   not_found(out): set to true when no live row is found, unless the scan failed; may be NULL
  *
  * Note: (gtrid, bqual) alone does not name one row. bqual is the DBLink connection handle number, and a gtrid repeats:
  *	 log_2pc_make_global_tran_id () folds the host, the pid and the transaction id into it, and PREPARE TO COMMIT
@@ -281,15 +284,17 @@ static int dblink_global_tran_scan (THREAD_ENTRY * thread_p, bool match_gtrid, i
  *	 delivered (a participant that could not be reached), and taking it instead of the row of the caller would
  *	 change or remove the record of a decision that is still to deliver. The OID of a row does not change from its
  *	 insert to its delete; (gtrid, bqual) is checked as well, in case the slot was used again.
+ *	 Without row_oid, more than one live row of (gtrid, bqual) is an error: which of them is meant is not known.
  */
 static int
-find_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual, HEAP_CACHE_ATTRINFO * attr_info,
-	  HEAP_SCANCACHE * scan_p, const HFID * hfid_p, const OID * class_oid_p)
+find_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual, OID * out_oid,
+	  HEAP_CACHE_ATTRINFO * attr_info, HEAP_SCANCACHE * scan_p, const HFID * hfid_p, const OID * class_oid_p,
+	  bool * not_found)
 {
   OID inst_oid;
   RECDES recdes = RECDES_INITIALIZER;
   SCAN_CODE sc;
-  int i;
+  int i, num_found = 0;
   HEAP_ATTRVALUE *heap_value = NULL;
   bool valid_gtrid, valid_bqual;
   int found_gtrid = 0, found_bqual = 0;
@@ -297,11 +302,17 @@ find_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual, HE
   MVCC_SNAPSHOT live_snapshot;
   MVCC_SNAPSHOT *save_snapshot;
   bool holds_vacuum = false;
+  char what[64];
 
-  if (row_oid == NULL || OID_ISNULL (row_oid))
+  if (not_found != NULL)
     {
-      assert_release (row_oid != NULL && !OID_ISNULL (row_oid));
-      return ER_FAILED;
+      *not_found = false;
+    }
+  OID_SET_NULL (out_oid);
+
+  if (row_oid != NULL && OID_ISNULL (row_oid))
+    {
+      row_oid = NULL;
     }
 
   /* scan_p is the modify scan cache of the caller: look the row up under a snapshot, then give the cache back
@@ -312,7 +323,7 @@ find_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual, HE
   sc = heap_first (thread_p, hfid_p, (OID *) class_oid_p, &inst_oid, &recdes, scan_p, PEEK);
   while (sc == S_SUCCESS)
     {
-      if (!OID_EQ (&inst_oid, row_oid))
+      if (row_oid != NULL && !OID_EQ (&inst_oid, row_oid))
 	{
 	  goto next;
 	}
@@ -342,12 +353,20 @@ find_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual, HE
 	      break;
 	    }
 	}
-      /* the OID names the row; the slot of a removed row can be given to a new one, so it must still hold the pair */
       if (valid_gtrid && valid_bqual && found_gtrid == gtrid && found_bqual == bqual)
 	{
-	  error = NO_ERROR;
+	  if (row_oid != NULL || num_found == 0)
+	    {
+	      *out_oid = inst_oid;
+	    }
+	  num_found++;
 	}
-      goto end;
+      if (row_oid != NULL)
+	{
+	  /* the OID names the row; the slot of a removed row can be given to a new one, so it must still hold the pair */
+	  sc = S_END;
+	  break;
+	}
 
     next:
       /* a version that the snapshot does not see is read from the log into the scan cache area; with PEEK,
@@ -356,6 +375,27 @@ find_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual, HE
       sc =
 	heap_next (thread_p, hfid_p, (OID *) class_oid_p, &inst_oid, &recdes, scan_p, PEEK,
 		   HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+    }
+
+  /* the scan read every row it had to: an error of it is S_ERROR */
+  if (sc != S_END)
+    {
+      error = ER_FAILED;
+    }
+  else if (num_found == 1)
+    {
+      error = NO_ERROR;
+    }
+  else if (num_found > 1)
+    {
+      OID_SET_NULL (out_oid);
+      snprintf (what, sizeof (what), "GTRID %d, BQUAL %d", gtrid, bqual);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGET_AMBIGUOUS, 2, num_found, what);
+      error = ER_LOG_2PC_FORGET_AMBIGUOUS;
+    }
+  else if (not_found != NULL)
+    {
+      *not_found = true;
     }
 
 end:
@@ -379,6 +419,12 @@ dblink_global_tran_update_state (THREAD_ENTRY * thread_p, const OID * row_oid, i
   bool attr_inited = false;
 
   char state_str[2] = { new_state, '\0' };
+
+  if (row_oid == NULL || OID_ISNULL (row_oid))
+    {
+      assert_release (row_oid != NULL && !OID_ISNULL (row_oid));
+      return ER_FAILED;
+    }
 
   if (xlocator_find_class_oid (thread_p, CT_GLOBAL_TRAN_NAME, &class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST)
     {
@@ -405,12 +451,11 @@ dblink_global_tran_update_state (THREAD_ENTRY * thread_p, const OID * row_oid, i
     }
   attr_inited = true;
 
-  error = find_row (thread_p, row_oid, gtrid, bqual, &attr_info, &scan, hfid_p, &class_oid);
+  error = find_row (thread_p, row_oid, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid, NULL);
   if (error != NO_ERROR)
     {
       goto cleanup;
     }
-  oid = *row_oid;
 
   db_make_string (&dbval, state_str);
   if (heap_attrinfo_set (&oid, GLOBAL_TRAN_ATTR_STATE, &dbval, &attr_info) != NO_ERROR)
@@ -450,6 +495,27 @@ cleanup:
 int
 dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual)
 {
+  if (row_oid == NULL || OID_ISNULL (row_oid))
+    {
+      assert_release (row_oid != NULL && !OID_ISNULL (row_oid));
+      return ER_FAILED;
+    }
+
+  return dblink_global_tran_delete_row_ex (thread_p, row_oid, gtrid, bqual, NULL);
+}
+
+/*
+ * dblink_global_tran_delete_row_ex () - dblink_global_tran_delete_row () that tells a missing row from an error
+ *
+ * return: NO_ERROR, or an error code; ER_FAILED with *not_found set when no live row is found
+ *
+ *   row_oid(in): the row; NULL (or a NULL OID) to delete the only live row of (gtrid, bqual), and fail with
+ *		  ER_LOG_2PC_FORGET_AMBIGUOUS when there is more than one
+ *   not_found(out): set to true when no live row is found; may be NULL
+ */
+int
+dblink_global_tran_delete_row_ex (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual, bool * not_found)
+{
   OID class_oid, oid;
   CLS_INFO *cls_info = NULL;
   HFID *hfid_p;
@@ -485,12 +551,11 @@ dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, const OID * row_oid, int
     }
   attr_inited = true;
 
-  error = find_row (thread_p, row_oid, gtrid, bqual, &attr_info, &scan, hfid_p, &class_oid);
+  error = find_row (thread_p, row_oid, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid, not_found);
   if (error != NO_ERROR)
     {
       goto cleanup;
     }
-  oid = *row_oid;
 
   error =
     locator_delete_force (thread_p, hfid_p, &oid, true, SINGLE_ROW_DELETE, &scan, &force_count, NULL,

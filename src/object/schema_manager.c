@@ -422,6 +422,7 @@ static bool sm_filter_index_pred_have_invalid_attrs (SM_CLASS_CONSTRAINT * const
 
 static int sm_save_nested_view_versions (PARSER_CONTEXT * parser, DB_OBJECT * class_object, SM_CLASS * class_);
 static bool sm_is_nested_view_recached (PARSER_CONTEXT * parser);
+static bool sm_is_virtual_query_cache_stale (SM_CLASS * cl);
 
 #if defined(CUBRID_DEBUG)
 static void sm_print (MOP classmop);
@@ -6935,6 +6936,69 @@ sm_is_nested_view_recached (PARSER_CONTEXT * parser)
   return false;
 }
 
+/*
+ * sm_is_virtual_query_cache_stale() - whether the virtual query cache of a class has to be made again
+ *   return: true if it has to
+ *   cl(in): a class that has a virtual query cache
+ */
+static bool
+sm_is_virtual_query_cache_stale (SM_CLASS * cl)
+{
+  assert (cl->virtual_query_cache != NULL);
+
+  if (cl->virtual_cache_local_schema_id != sm_local_schema_version ())
+    {
+      /* Always recache if current client bumped schema version. */
+      return true;
+    }
+
+  if ((cl->virtual_cache_global_schema_id != sm_global_schema_version ())
+      && (cl->virtual_cache_snapshot_version != ws_get_mvcc_snapshot_version ()))
+    {
+      /* Recache if somebody else bumped schema version and if we are not protected by current snapshot. We don't
+       * want to recache virtual queries already cached in current statement preparation (most of all, because we
+       * can cause terrible damage). For RR, it also helps keeping cached virtual queries for the entire
+       * transaction. */
+      return true;
+    }
+
+  return sm_is_nested_view_recached (cl->virtual_query_cache);
+}
+
+/*
+ * sm_cached_virtual_queries() - the virtual query cache of a class, if it is made and up to date
+ *   return: the cache, NULL if it is to be made (sm_virtual_queries ())
+ *   parser(in): the outer parser, NULL if there is none
+ *   class_object(in): the class
+ *
+ * Note: unlike sm_virtual_queries (), the classes of the query are not fetched: for a caller that reads only what the
+ *	 cache keeps about the query.
+ */
+struct parser_context *
+sm_cached_virtual_queries (PARSER_CONTEXT * parser, DB_OBJECT * class_object)
+{
+  SM_CLASS *cl;
+
+  if (au_fetch_class_force (class_object, &cl, AU_FETCH_READ) != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  if (cl->virtual_query_cache == NULL || cl->virtual_query_cache->view_cache == NULL
+      || sm_is_virtual_query_cache_stale (cl))
+    {
+      return NULL;
+    }
+
+  (void) ws_pin (class_object, 1);
+
+  if (parser != NULL)
+    {
+      sm_save_nested_view_versions (parser, class_object, cl);
+    }
+
+  return cl->virtual_query_cache;
+}
 
 /*
  * sm_virtual_queries() - Frees a session for a class.
@@ -6960,24 +7024,7 @@ sm_virtual_queries (PARSER_CONTEXT * parser, DB_OBJECT * class_object)
 
   if (cl->virtual_query_cache != NULL)
     {
-      if (cl->virtual_cache_local_schema_id != sm_local_schema_version ())
-	{
-	  /* Always recache if current client bumped schema version. */
-	  recache = true;
-	}
-      else if ((cl->virtual_cache_global_schema_id != sm_global_schema_version ())
-	       && (cl->virtual_cache_snapshot_version != ws_get_mvcc_snapshot_version ()))
-	{
-	  /* Recache if somebody else bumped schema version and if we are not protected by current snapshot. We don't
-	   * want to recache virtual queries already cached in current statement preparation (most of all, because we
-	   * can cause terrible damage). For RR, it also helps keeping cached virtual queries for the entire
-	   * transaction. */
-	  recache = true;
-	}
-      else if (sm_is_nested_view_recached (cl->virtual_query_cache))
-	{
-	  recache = true;
-	}
+      recache = sm_is_virtual_query_cache_stale (cl);
     }
 
   if (!recache && cl->virtual_query_cache != NULL && cl->virtual_query_cache->view_cache != NULL
@@ -16208,8 +16255,9 @@ sm_truncate_using_destroy_heap (MOP class_mop)
       goto end;
     }
 
-  /* Destroy the old heap */
-  error = heap_destroy_newly_created (&prev_hfid, oid, true);
+  /* Destroy the old heap. The heap of a DONT_REUSE_OID class is only marked deleted, as DROP does: an application may
+   * keep OIDs of its rows, and another heap on the same pages would give them new rows. */
+  error = heap_destroy_newly_created (&prev_hfid, oid);
 
 end:
   return error;

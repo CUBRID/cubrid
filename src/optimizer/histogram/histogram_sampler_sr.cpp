@@ -120,6 +120,39 @@ namespace
     return heap_attrinfo_access (attrid, attr_info);
   }
 
+  /*
+   * cache_repr_of_read_row () - cache the representation of a row the scan read, before its values are read
+   *   return: error code
+   *   recdes(in): the row's record, which may point into the page scan_cache holds
+   *   scan_cache(in/out): the scan's cache
+   *   attr_info(in/out): caches the representation
+   *   read_again(out): true if the page was let go meanwhile: recdes is not valid, read the row again
+   *
+   * Note: a row stored before an ALTER has an older representation. Fetching it may let go of the page and fix it
+   *       again in another frame (CBRD-29097). attr_info keeps the representation, so the row read again does not
+   *       fetch it again.
+   */
+  int
+  cache_repr_of_read_row (THREAD_ENTRY *thread_p, RECDES *recdes, HEAP_SCANCACHE *scan_cache,
+			  HEAP_CACHE_ATTRINFO *attr_info, bool *read_again)
+  {
+    int error;
+
+    *read_again = false;
+    if (recdes->data != NULL && recdes->length >= OR_REP_OFFSET + OR_INT_SIZE && attr_info->read_classrepr != NULL
+	&& attr_info->read_classrepr->id == OR_GET_MVCC_REPID (recdes->data))
+      {
+	/* the usual row: the representation of the row before */
+	return NO_ERROR;
+      }
+    scan_cache->page_watcher.page_was_unfixed = false;
+    error = heap_attrinfo_cache_record_repr (thread_p, recdes, attr_info);
+    /* a copy in the area of scan_cache does not depend on the page */
+    *read_again = (error == NO_ERROR && scan_cache->page_watcher.page_was_unfixed
+		   && !scan_cache->is_recdes_assigned_to_area (*recdes));
+    return error;
+  }
+
   /* value category derived from the attribute domain type */
   enum class value_category
   {
@@ -1363,6 +1396,9 @@ namespace
 	OID_SET_NULL (&cur_oid);
 	while (true)
 	  {
+	    OID prev_oid = cur_oid;
+	    bool read_again;
+
 	    /* reset recdes before every fetch (mirrors the executor's heap scan): a stale PEEK
 	     * pointer left by the previous row makes heap_get_visible_version_from_log () treat
 	     * recdes as a caller-supplied buffer and fail with S_DOESNT_FIT when a concurrently
@@ -1372,6 +1408,17 @@ namespace
 	    if (sc != S_SUCCESS)
 	      {
 		break;
+	      }
+	    error = cache_repr_of_read_row (thread_p, &recdes, &scan_cache, &attr_info, &read_again);
+	    if (error != NO_ERROR)
+	      {
+		ASSERT_ERROR ();
+		goto cleanup;
+	      }
+	    if (read_again)
+	      {
+		cur_oid = prev_oid;
+		continue;
 	      }
 	    (*total_rows)++;
 	    error = heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info);
@@ -2658,6 +2705,9 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 
   while (true)
     {
+      OID prev_oid = inst_oid;
+      bool read_again;
+
       /* reset recdes before every fetch (mirrors the executor's heap scan): a stale PEEK
        * pointer left by the previous row makes heap_get_visible_version_from_log () treat
        * recdes as a caller-supplied buffer and fail with S_DOESNT_FIT when a concurrently
@@ -2682,6 +2732,17 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 	      error = ER_INTERRUPTED;
 	      goto cleanup;
 	    }
+	}
+      error = cache_repr_of_read_row (thread_p, &recdes, &scan_cache, &attr_info, &read_again);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto cleanup;
+	}
+      if (read_again)
+	{
+	  inst_oid = prev_oid;
+	  continue;
 	}
       (*out_total_rows)++;
 
