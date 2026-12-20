@@ -18884,15 +18884,33 @@ xlocator_demote_class_lock (THREAD_ENTRY * thread_p, const OID * class_oid, LOCK
 }
 
 /*
- * locator_bulk_use_page_logging () - Can the bulk page-fill loop log one page image instead of a record per row?
- *   return: true unless logical replication is on: its applier navigates by each row's own heap record LSA
+ * locator_bulk_use_page_logging () - Can the bulk page-fill loop log one page
+ *   image instead of a record per row?
+ *   return: true when nothing reads the per-row records
  *
- * Without the page image the loop still batches page allocation and skips the per-row MVCC id and lock.
+ * The page image is the cheaper record by a wide margin, but it is the wrong
+ * shape for anything that reads a row through the LSA of that row's own heap
+ * record, because a page image leaves no such record behind. Two readers do:
+ * logical replication, whose applier navigates by exactly that LSA, and
+ * supplemental logging, which stores the same LSA for the change feed. Each is
+ * turned on independently of the other, so both have to be asked.
+ *
+ * When the page image is not usable the loop still batches page allocation and
+ * still skips the per-row MVCC id and per-row lock; only the logging shape
+ * changes.
  */
 static bool
 locator_bulk_use_page_logging (THREAD_ENTRY * thread_p, OID * class_oid)
 {
-  return !log_does_allow_replication ();
+  if (log_does_allow_replication ())
+    {
+      return false;
+    }
+  if (heap_is_supplemental_log_needed (thread_p, class_oid))
+    {
+      return false;
+    }
+  return true;
 }
 
 // *INDENT-OFF*
@@ -18903,6 +18921,10 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
 			    FUNC_PRED_UNPACK_INFO * func_preds, UPDATE_INPLACE_STYLE force_in_place, bool dont_check_fk)
 {
   const bool use_page_logging = locator_bulk_use_page_logging (thread_p, class_oid);
+  /* Replication logs a row's OOS values with the row, from what finalizing the row published (thread_p->oos_oids and
+   * the transaction's OOS insert LSAs), and finalizing the next row replaces that. Under replication a row with OOS
+   * values is therefore finalized right before its own insert, alone, as a big record is inserted. */
+  const bool inserts_oos_rows_alone = log_does_allow_replication ();
   int error_code = NO_ERROR;
   size_t accumulated_records_size = 0;
   size_t heap_max_page_size;
@@ -18924,7 +18946,7 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
 
   *force_count = 0;
 
-  assert (pruning_type == DB_NOT_PARTITIONED_CLASS && HA_DISABLED ());
+  assert (pruning_type == DB_NOT_PARTITIONED_CLASS);
   scan_cache->cache_last_fix_page = false;
   if (scan_cache->page_watcher.pgptr != NULL)
     {
@@ -18934,6 +18956,10 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
   for (auto &row : recdes)
     {
       RECDES pending = row.get_recdes ();
+      if (inserts_oos_rows_alone && heap_recdes_contains_oos (&pending))
+	{
+	  continue;
+	}
       error_code = heap_oos_finalize_record (thread_p, class_oid, &pending, &row);
       if (error_code != NO_ERROR)
         {
@@ -18951,12 +18977,56 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
   // Take into account the unfill factor of the heap file.
   heap_max_page_size = heap_nonheader_page_capacity () * (1.0f - prm_get_float_value (PRM_ID_HF_UNFILL_FACTOR));
 
+  // Insert the rows collected for a page that is not full yet, each the normal way.
+  auto insert_collected_records = [&] () -> int
+  {
+    for (RECDES &collected : recdes_array)
+      {
+	scan_cache->cache_last_fix_page = false;
+	int error = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &collected, has_index, op_type,
+					  scan_cache, force_count, pruning_type, pcontext, func_preds, force_in_place,
+					  NULL, force_flags);
+	if (error != NO_ERROR)
+	  {
+	    ASSERT_ERROR ();
+	    return error;
+	  }
+      }
+    recdes_array.clear ();
+    accumulated_records_size = 0;
+    return NO_ERROR;
+  };
+
   for (size_t i = 0; i < recdes.size (); i++)
     {
       local_record = recdes[i].get_recdes ();
       // Loop until we insert all records.
 
-      if (heap_is_big_length (local_record.length))
+      const bool inserts_oos_row_alone = inserts_oos_rows_alone && heap_recdes_contains_oos (&local_record);
+      if ((inserts_oos_row_alone || heap_is_big_length (local_record.length)) && !dont_check_fk)
+	{
+	  /* A row inserted alone may reference a row collected before it, and its foreign keys are checked as it
+	   * is inserted: insert the collected rows first. */
+	  error_code = insert_collected_records ();
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	}
+
+      if (inserts_oos_row_alone)
+	{
+	  scan_cache->cache_last_fix_page = false;
+	  error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &local_record, has_index,
+					     op_type, scan_cache, force_count, pruning_type, pcontext, func_preds,
+					     force_in_place, NULL, force_flags, false, &recdes[i]);
+	  if (error_code != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error_code;
+	    }
+	}
+      else if (heap_is_big_length (local_record.length))
 	{
 	  scan_cache->cache_last_fix_page = false;
 	  // We insert other records normally.
@@ -19047,17 +19117,10 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
     }
 
   // We must check if we have records which did not fill an entire page.
-  for (size_t i = 0; i < recdes_array.size (); i++)
+  error_code = insert_collected_records ();
+  if (error_code != NO_ERROR)
     {
-      scan_cache->cache_last_fix_page = false;
-      error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &recdes_array[i], has_index, op_type,
-					 scan_cache, force_count, pruning_type, pcontext, func_preds, force_in_place,
-					 NULL, force_flags);
-      if (error_code != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  return error_code;
-	}
+      return error_code;
     }
 
   // Log the postpone operation
