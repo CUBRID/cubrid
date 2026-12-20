@@ -151,7 +151,7 @@ extern "C"
   extern const char *qr_get_rulepath (int rule_idx);
   extern short *qr_get_bind_src (int rule_idx);
   extern int qr_validate_markers (int rule_idx, int k_orig, int k_replace);
-  extern int qr_count_orig_markers (int rule_idx);
+  extern int qr_count_orig_markers (int rule_idx, int *k_orig);
   extern int qr_get_valid_k_orig (int rule_idx, int k_replace);
   extern void qr_set_valid_k_orig (int rule_idx, int k_orig, int k_replace);
 

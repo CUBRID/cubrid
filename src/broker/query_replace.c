@@ -3790,8 +3790,9 @@ qr_validate_markers (int rule_idx, int k_orig, int k_replace)
 
 /*
  * qr_count_orig_markers () - count the input markers of a rule's original query
- *   return: K_orig (>= 0), or -1 if the original query cannot be parsed here
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY if the parse ran out of memory
  *   rule_idx(in): rule slot index
+ *   k_orig(out): K_orig (>= 0), or -1 if the original query cannot be parsed here
  *
  * the text is parsed only (no compile, no schema access), with the same arguments as
  * db_open_buffer (), so K_orig is counted on the same basis as K_replace, which comes from
@@ -3800,31 +3801,45 @@ qr_validate_markers (int rule_idx, int k_orig, int k_replace)
  * count in qr_check_replace_policy () follows the value of the process that loads the rule,
  * which may differ (a db section of cubrid.conf, SET SYSTEM PARAMETERS); it is only a
  * load-time check, and this count is the one the prepare uses.
+ *
+ * NOTE: running out of memory says nothing about the rule, so it is returned apart from a
+ *       text that does not parse: the caller fails only this request and keeps the rule.
  */
 int
-qr_count_orig_markers (int rule_idx)
+qr_count_orig_markers (int rule_idx, int *k_orig)
 {
   PARSER_CONTEXT *parser;
   PT_NODE **tree;
-  int k_orig = -1;
+  int error = NO_ERROR;
 
   assert (qr_shm != NULL && rule_idx >= 0 && rule_idx < qr_local_cap);
+  assert (k_orig != NULL);
+
+  *k_orig = -1;
+
+  /* the replacement query was prepared without an error: clear what is left, so that an error
+   * read after the parse is one of the parse */
+  er_clear ();
 
   parser = parser_create_parser ();
   if (parser == NULL)
     {
-      return -1;
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
   tree = parser_parse_string_with_escapes (parser, qr_get_orig_query (rule_idx), false);
   if (tree != NULL && tree[0] != NULL && !pt_has_error (parser) && parser->statement_number == 1)
     {
-      k_orig = parser->host_var_count;
+      *k_orig = parser->host_var_count;
+    }
+  else if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
   parser_free_parser (parser);
 
-  return k_orig;
+  return error;
 }
 
 short *

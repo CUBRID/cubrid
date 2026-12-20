@@ -1844,7 +1844,8 @@ prepare_result_set:
    * (qr_count_orig_markers, same parser basis as K_replace), validate the BIND_MAP,
    * and record both counts on the handle.  on an unparsable ORIG or an invalid mapping
    * the rule is unusable: fail the prepare so fn_prepare_internal falls back to
-   * the original query.  (replace_rule_idx is always -1 for CCI_PREPARE_CALL.) */
+   * the original query.  running out of memory there fails with a CAS error, which
+   * keeps the rule (qr_exec_error_tier ()).  (replace_rule_idx is always -1 for CCI_PREPARE_CALL.) */
   if (replace_rule_idx >= 0)
     {
       /* marker counts and BIND_MAP validity depend only on the rule's immutable
@@ -1855,7 +1856,12 @@ prepare_result_set:
 
       if (k_orig < 0)
 	{
-	  k_orig = qr_count_orig_markers (replace_rule_idx);
+	  if (qr_count_orig_markers (replace_rule_idx, &k_orig) != NO_ERROR)
+	    {
+	      /* out of memory: not a defect of the rule, so this request falls back and the rule is kept */
+	      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+	      goto prepare_error;
+	    }
 
 	  if (!qr_validate_markers (replace_rule_idx, k_orig, num_markers))
 	    {
