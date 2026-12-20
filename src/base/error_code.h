@@ -1866,7 +1866,16 @@
 
 #define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1444
 
-#define ER_LAST_ERROR                               -1445
+#define ER_LOG_2PC_BRANCH_NOT_FOUND                 -1445
+#define ER_LOG_2PC_BRANCH_AMBIGUOUS                 -1446
+#define ER_LOG_2PC_HEURISTIC_DECISION               -1447
+#define ER_LOG_2PC_HEURISTIC_MISMATCH               -1448
+#define ER_LOG_2PC_FORGET_NOT_FOUND                 -1449
+#define ER_LOG_2PC_DECISION_IN_FLIGHT               -1450
+#define ER_LOG_2PC_FORGOTTEN                        -1451
+#define ER_LOG_2PC_BRANCH_IN_USE                    -1452
+
+#define ER_LAST_ERROR                               -1453
 
 /*
  * CAUTION!

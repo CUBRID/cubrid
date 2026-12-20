@@ -102,6 +102,7 @@ extern "C"
     VPID vpid;			/* Real page identifier containing tuple */
     int tpl_no;			/* Tuple number inside the page */
     int tpl_off;		/* Tuple offset inside the page */
+    int tuple_no;		/* Tuple position number in the list file */
   } DB_QUERY_TPLPOS;		/* Tuple position structure */
 
   typedef enum
@@ -176,6 +177,7 @@ extern "C"
   };
 
   extern SM_DOMAIN *db_query_format_src_domain (DB_QUERY_TYPE * query_type);
+  extern DB_ATTRIBUTE *db_query_format_attribute (DB_QUERY_TYPE * query_type);
 
   extern int db_execute_with_values (const char *CSQL_query, DB_QUERY_RESULT ** result, DB_QUERY_ERROR * query_error,
 				     int arg_count, DB_VALUE * vals);

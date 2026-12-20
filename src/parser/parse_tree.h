@@ -3439,7 +3439,8 @@ struct pt_merge_info
   PT_NODE *remote_stmt_as_written;
 #define PT_MERGE_INFO_HAS_UNIQUE  1	/* has unique constraints */
 #define PT_MERGE_INFO_SERVER_OP	  2	/* server side operation */
-#define PT_MERGE_INFO_INSERT_ONLY 4	/* merge condition always false */
+/* no row is updated: the merge condition, or the SELECT of the update part, is false at compile time */
+#define PT_MERGE_INFO_INSERT_ONLY 4
 /* name resolution filled in the INSERT column list the statement omits */
 #define PT_MERGE_INFO_INSERT_COLUMNS_FILLED 8
   short flags;			/* statement specific flags */

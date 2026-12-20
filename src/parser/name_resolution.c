@@ -199,6 +199,8 @@ static PT_NODE *pt_make_flat_list_from_data_types (PARSER_CONTEXT * parser, PT_N
 static PT_NODE *pt_undef_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_undef_names_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static void fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * const node);
+static bool pt_class_defaults_read_statement_clock (DB_OBJECT * class_obj);
+static PT_NODE *pt_find_insert_default_clock (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 static PT_NODE *pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int pt_function_name_is_spec_attr (PARSER_CONTEXT * parser, PT_NODE * name, PT_BIND_NAMES_ARG * bind_arg,
@@ -1947,6 +1949,105 @@ pt_set_fill_default_in_path_expression (PT_NODE * node)
 }
 
 /*
+ * pt_class_defaults_read_statement_clock () - whether a DEFAULT of a class reads the statement clock
+ *   return: true if server time synchronization is needed
+ *   class_obj(in): the class an INSERT or MERGE fills
+ */
+static bool
+pt_class_defaults_read_statement_clock (DB_OBJECT * class_obj)
+{
+  SM_CLASS *smclass = NULL;
+  SM_ATTRIBUTE *attr;
+
+  if (class_obj == NULL)
+    {
+      return false;
+    }
+
+  au_fetch_class_force (class_obj, &smclass, AU_FETCH_READ);
+  if (smclass == NULL)
+    {
+      return false;
+    }
+
+  /* a view also gives the DEFAULTs of the classes under it, which are not among its attributes */
+  if (sm_get_class_type (smclass) == SM_VCLASS_CT)
+    {
+      return true;
+    }
+
+  for (attr = smclass->attributes; attr != NULL; attr = (SM_ATTRIBUTE *) attr->header.next)
+    {
+      if (DB_IS_DEFAULT_DATETIME_EXPR (attr->default_value.default_expr.default_expr_type)
+	  || DB_IS_DEFAULT_UUID_TIMEBASE_EXPR (attr->default_value.default_expr.default_expr_type))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_find_insert_default_clock () - parser_walk_tree pre-function of pt_mark_translated_default_clock
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): bool, set when an INSERT or MERGE fills a class whose DEFAULT reads the clock
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_insert_default_clock (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *reads_clock = (bool *) arg;
+  PT_NODE *spec = NULL;
+
+  if (node->node_type == PT_INSERT)
+    {
+      spec = node->info.insert.spec;
+    }
+  else if (node->node_type == PT_MERGE)
+    {
+      spec = node->info.merge.into;
+    }
+
+  if (spec != NULL && spec->node_type == PT_SPEC && spec->info.spec.entity_name != NULL
+      && spec->info.spec.entity_name->node_type == PT_NAME
+      && pt_class_defaults_read_statement_clock (spec->info.spec.entity_name->info.name.db_object))
+    {
+      *reads_clock = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_mark_translated_default_clock () - mark a translated statement for the statement clock when an INSERT or
+ *	MERGE in it fills a class whose DEFAULT reads the clock.  Name resolution marks only that INSERT or MERGE, and
+ *	it may be nested, or reached only through a view; the clock is fetched by the mark of the top node.
+ *   return: none
+ *   parser(in):
+ *   statement(in/out): the translated statement, or the translated condition or action of a trigger
+ */
+void
+pt_mark_translated_default_clock (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  bool reads_clock = false;
+
+  if (statement == NULL || statement->flag.si_datetime)
+    {
+      return;
+    }
+
+  (void) parser_walk_tree (parser, statement, pt_find_insert_default_clock, &reads_clock, NULL, NULL);
+  if (reads_clock)
+    {
+      statement->flag.si_datetime = 1;
+    }
+}
+
+/*
  * fill_in_insert_default_function_arguments () - Fills in the argument of the
  *                                                DEFAULT function when used
  *                                                for INSERT, MERGE INSERT
@@ -1963,8 +2064,6 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
   PT_NODE *crt_attr = NULL;
   PT_NODE *crt_value = NULL;
   PT_NODE *crt_list = NULL;
-  SM_CLASS *smclass = NULL;
-  SM_ATTRIBUTE *attr = NULL;
   PT_NODE *cls_name = NULL;
   PT_NODE *values_list = NULL;
   PT_NODE *attrs_list = NULL;
@@ -1992,24 +2091,11 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
       return;
     }
 
-  au_fetch_class_force (cls_name->info.name.db_object, &smclass, AU_FETCH_READ);
-  if (smclass)
+  if (pt_class_defaults_read_statement_clock (cls_name->info.name.db_object))
     {
-      /* a view also gives the DEFAULTs of the classes under it, which are not among its attributes */
-      bool need_datetime = (sm_get_class_type (smclass) == SM_VCLASS_CT);
-
-      for (attr = smclass->attributes; attr != NULL && !need_datetime; attr = (SM_ATTRIBUTE *) attr->header.next)
-	{
-	  need_datetime = (DB_IS_DEFAULT_DATETIME_EXPR (attr->default_value.default_expr.default_expr_type)
-			   || DB_IS_DEFAULT_UUID_TIMEBASE_EXPR (attr->default_value.default_expr.default_expr_type));
-	}
-
-      if (need_datetime)
-	{
-	  node->flag.si_datetime = true;
-	  db_make_null (&parser->sys_datetime);
-	  db_make_null (&parser->sys_epochtime);
-	}
+      node->flag.si_datetime = true;
+      db_make_null (&parser->sys_datetime);
+      db_make_null (&parser->sys_epochtime);
     }
 
   for (crt_list = values_list; crt_list != NULL; crt_list = crt_list->next)
@@ -7698,13 +7784,15 @@ pt_find_entity (PARSER_CONTEXT * parser, const PT_NODE * scope, UINTPTR id)
 
 /*
  * pt_find_click_counter_spec () - find the spec of a click counter target
- *   return: the spec, or NULL if it is not in the FROM of the query or of a branch of the set operation
+ *   return: the spec, or NULL if it is not in the FROM of the query, of a branch of the set operation, or of a
+ *	     derived table in the FROM
  *   parser(in): the parser context
  *   query(in): the query that holds the click counter in its SELECT list
  *   arg(in): the argument of the click counter, a name or a path expression
  *
  * Note: the spec of a selector variable, as y in x.r{y}, is replaced in the FROM by a placeholder, and the path spec
  *       of x is returned for it.
+ *       A derived table is searched because mq_rewrite () can move the query of a click counter into a derived table.
  */
 PT_NODE *
 pt_find_click_counter_spec (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * arg)
@@ -7733,6 +7821,13 @@ pt_find_click_counter_spec (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * 
       if (spec != NULL && spec->info.spec.derived_table_type == PT_IS_WHACKED_SPEC)
 	{
 	  spec = pt_find_path_entity (parser, from, spec);
+	}
+      for (; spec == NULL && from != NULL; from = from->next)
+	{
+	  if (from->info.spec.derived_table != NULL && from->info.spec.derived_table_type == PT_IS_SUBQUERY)
+	    {
+	      spec = pt_find_click_counter_spec (parser, from->info.spec.derived_table, arg);
+	    }
 	}
       return spec;
 

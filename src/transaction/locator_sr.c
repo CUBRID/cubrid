@@ -2357,10 +2357,13 @@ end:
  *       check it here before they read the object.
  *       The class of a valid OID stays locked with SCH_S_LOCK until the transaction ends, so its heap stays for
  *       the read that follows.
- *       An OID whose page another heap file took looks like an OID of that heap and passes the check.
+ *       With no class from the client, an OID whose page another heap file took looks like an OID of that heap and
+ *       passes the check.
  *       With a class from the client, the heap of that class is checked first and the page is not read. A page of
  *       that heap that is not a heap page (a file table page) passes then, pgbuf_ordered_fix () reports it, and
  *       locator_fetch_object () answers that the object does not exist.
+ *       A page of another class is the error ER_HEAP_UNKNOWN_CLASS_OF_INSTANCE and not DISK_INVALID: the object may be
+ *       alive, and the client would skip it as deleted.
  */
 static DISK_ISVALID
 locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid_hint)
@@ -2387,7 +2390,6 @@ locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * 
 	{
 	  return valid;
 	}
-      /* the object may be of another class */
     }
 
   /* The sector check and the page read here only find the class. */
@@ -2396,10 +2398,16 @@ locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * 
     {
       return valid;
     }
-  if (class_oid_hint != NULL && OID_EQ (&class_oid, class_oid_hint))
+  if (class_oid_hint != NULL)
     {
-      /* checked above */
-      return DISK_INVALID;
+      if (OID_EQ (&class_oid, class_oid_hint))
+	{
+	  /* checked above */
+	  return DISK_INVALID;
+	}
+      /* the client would read and write the object of the other class as one of its class */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_CLASS_OF_INSTANCE, 3, OID_AS_ARGS (oid));
+      return DISK_ERROR;
     }
 
   return locator_check_page_of_class (thread_p, &vpid, &class_oid);
@@ -7216,7 +7224,10 @@ locator_test_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, 
  *   oid(in/out): The new object identifier
  *   recdes(in): The object in disk format
  *   has_index(in): false if we now for sure that there is not any index on the
- *              instances of the class.
+ *              instances of the class, or if the record must get no index key;
+ *              false skips the whole locator_add_or_remove_index call (the index
+ *              insert, the unique statistics and the replication of the keys)
+ *              and the foreign key check.
  *   op_type(in):
  *   scan_cache(in/out): Scan cache used to estimate the best space pages
  *              between heap changes.
@@ -7762,10 +7773,11 @@ locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * rec
 
 	if (!OID_ISNULL (&master_header.next_chunk_oid))
 	  {
-	    /* Verify the position rather than trust the order: the followed chunk must be in the same chain, one
-	     * index further from the head; a wrong link corrupts the value silently until it is read. */
+	    /* Verify the position rather than trust the order: the followed chunk must be in the same chain, at a
+	     * higher index (not always the next one: a compressed unit leaves indexes unused); a wrong link corrupts
+	     * the value silently until it is read. */
 	    if (chain == NULL || chain->total_data_length != master_header.total_data_length
-		|| chain->last_chunk_index != master_header.chunk_index + 1)
+		|| master_header.chunk_index >= chain->last_chunk_index)
 	      {
 		return locator_oos_repl_reject ("replicated LOB chunk does not continue the chain applied so far");
 	      }
@@ -17268,6 +17280,8 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
   OID cls_oid;
   LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
   MVCCID threshold_mvccid = MVCCID_NULL;
+  MVCC_REC_HEADER mvcc_rec_header;
+  bool insert_index_keys;
 
   assert (tdes != NULL);
 
@@ -17426,6 +17440,20 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
 		  goto exit;
 		}
 
+	      if (or_mvcc_get_header (&recdes, &mvcc_rec_header) != NO_ERROR)
+		{
+		  error = ER_FAILED;
+		  goto exit;
+		}
+	      /* A deleted version is copied with its delete MVCCID but gets no index key. The insert would add a live
+	       * key, and no delete log on the new partition lets vacuum remove it: scans would return the deleted row,
+	       * and the key would outlive the heap record once vacuum removes it. The same DELID test makes the heap
+	       * insert log the record with RVHF_MVCC_REDISTRIBUTE (is_redistribute_insert_with_delid).
+	       * One snapshot still sees such a row: a REPEATABLE READ snapshot of the redistributing transaction taken
+	       * before the delete committed. Until that transaction ends, its heap scans return the row and its index
+	       * scans do not. Other snapshots, and every snapshot after it commits, agree. */
+	      insert_index_keys = !MVCC_IS_HEADER_DELID_VALID (&mvcc_rec_header);
+
 	      /* *INDENT-OFF* */
               heap_pending_record prepared (thread_p);
 	      if (heap_oos_begin_insert_publication (thread_p) != S_SUCCESS)
@@ -17448,9 +17476,10 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
 	      /* make sure that pruning does not change the given class OID */
 	      COPY_OID (&cls_oid, class_oid);
 	      error =
-		locator_insert_force (thread_p, &class_hfid, &cls_oid, &oid, write_record, true, SINGLE_ROW_INSERT,
-				      &parent_scan_cache, &force_count, DB_PARTITIONED_CLASS, &pcontext, NULL,
-				      UPDATE_INPLACE_OLD_MVCCID, NULL, LC_FORCE_FLAG_NONE, false, &prepared);
+		locator_insert_force (thread_p, &class_hfid, &cls_oid, &oid, write_record, insert_index_keys,
+				      SINGLE_ROW_INSERT, &parent_scan_cache, &force_count, DB_PARTITIONED_CLASS,
+				      &pcontext, NULL, UPDATE_INPLACE_OLD_MVCCID, NULL, LC_FORCE_FLAG_NONE, false,
+				      &prepared);
 
 	      thread_p->no_supplemental_log = false;
 

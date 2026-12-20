@@ -7627,7 +7627,7 @@ mq_rewrite_query_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
       node->data_type = parser_copy_tree (parser, temp->data_type);
       spec->info.spec.as_attr_list = parser_append_node (node, spec->info.spec.as_attr_list);
       /* keep out hidden columns from derived select list */
-      if (query->info.query.order_by && temp->flag.is_hidden_column)
+      if ((query->info.query.order_by || query->flag.is_click_counter) && temp->flag.is_hidden_column)
 	{
 	  temp->flag.is_hidden_column = 0;
 	}
@@ -11009,6 +11009,7 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
  *
  * Note: pt_mark_click_counter_targets () marks the target specs, and mq_class_lambda () moves the mark of a view to
  *       its base specs. A target that lost the mark in a rewrite, or that a view reaches by a path, is rejected.
+ *       The derived tables in the FROM are checked too, since mq_rewrite () can move a click counter into one.
  */
 static void
 mq_check_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * query)
@@ -11025,6 +11026,14 @@ mq_check_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * query)
   if (!PT_IS_SELECT (query))
     {
       return;
+    }
+
+  for (spec = query->info.query.q.select.from; spec != NULL; spec = spec->next)
+    {
+      if (spec->info.spec.derived_table != NULL && spec->info.spec.derived_table_type == PT_IS_SUBQUERY)
+	{
+	  mq_check_click_counter_targets (parser, spec->info.spec.derived_table);
+	}
     }
 
   for (col = query->info.query.q.select.list; col != NULL && !pt_has_error (parser); col = col->next)
