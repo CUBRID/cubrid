@@ -926,6 +926,10 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
     }
   set_hang_check_time ();
 #if defined (SERVER_MODE)
+  if (fn_ret == FN_KEEP_CONN)
+    {
+      (void) cas_server_memory_hard_reply (net_buf);
+    }
 #endif
   if (err_info.err_number == CAS_ER_STMT_POOLING)
     {
