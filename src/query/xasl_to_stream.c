@@ -4029,9 +4029,8 @@ xts_process_ls_merge_info (char *ptr, const QFILE_LIST_MERGE_INFO * qfile_list_m
 static char *
 xts_save_upddel_class_info (char *ptr, const UPDDEL_CLASS_INFO * upd_cls)
 {
-  int offset = 0;
+  int offset = 0, lob_ids_offset;
   int i;
-  char *p;
 
   /* num_subclasses */
   ptr = or_pack_int (ptr, upd_cls->num_subclasses);
@@ -4080,13 +4079,12 @@ xts_save_upddel_class_info (char *ptr, const UPDDEL_CLASS_INFO * upd_cls)
   /* lobfile_attr_ids */
   if (upd_cls->lobfile_attr_ids)
     {
-      offset = xts_reserve_location_in_stream (upd_cls->num_subclasses * sizeof (int));
-      if (offset == ER_FAILED)
+      lob_ids_offset = xts_reserve_location_in_stream (upd_cls->num_subclasses * OR_INT_SIZE);
+      if (lob_ids_offset == ER_FAILED)
 	{
 	  return NULL;
 	}
-      ptr = or_pack_int (ptr, offset);
-      p = &xts_Stream_buffer[offset];
+      ptr = or_pack_int (ptr, lob_ids_offset);
       for (i = 0; i < upd_cls->num_subclasses; i++)
 	{
 	  offset = xts_save_int_array (upd_cls->lobfile_attr_ids[i], upd_cls->num_lobfile_attrs[i]);
@@ -4094,7 +4092,8 @@ xts_save_upddel_class_info (char *ptr, const UPDDEL_CLASS_INFO * upd_cls)
 	    {
 	      return NULL;
 	    }
-	  p = or_pack_int (p, offset);
+	  /* xts_save_int_array () may realloc xts_Stream_buffer; locate the slot from the buffer start each time */
+	  (void) or_pack_int (&xts_Stream_buffer[lob_ids_offset + i * OR_INT_SIZE], offset);
 	}
     }
   else
