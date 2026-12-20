@@ -45,9 +45,12 @@
 #include <future>
 #include <vector>
 
+#include "locator_sr.h"
 #include "scope_exit.hpp"
 #include "thread_entry_task.hpp"
 #include "thread_manager.hpp"
+#include "transaction_sr.h"
+#include "xserver_interface.h"
 
 namespace
 {
@@ -287,6 +290,94 @@ TEST_F (PgbufConditionalLatch, RefusedPromotionDoesNotBlockReaders)
   EXPECT_TRUE (read_granted);
 
   pgbuf_unfix_and_init (thread_p, page);
+}
+
+/* A heap with two data pages of one sector, for the look-ahead over a scan's page bitmap. */
+class HeapPageListLookAhead : public ::testing::Test
+{
+  protected:
+    void SetUp () override
+    {
+      /* borrow a real class OID: xheap_create reads the class record for the TDE algorithm */
+      ASSERT_EQ (xlocator_find_class_oid (thread_p, "db_user", &m_class_oid, NULL_LOCK), LC_CLASSNAME_EXIST);
+      ASSERT_EQ (xheap_create (thread_p, &m_hfid, &m_class_oid, false), NO_ERROR);
+      for (VPID &vpid : m_vpids)
+	{
+	  PGBUF_WATCHER last_watcher;
+	  ASSERT_EQ (heap_alloc_new_pages (thread_p, &m_hfid, 1, &vpid, &last_watcher, NULL), NO_ERROR);
+	  pgbuf_ordered_unfix (thread_p, &last_watcher);
+	}
+      ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+      ASSERT_TRUE (m_other.is_ready ());
+      ASSERT_LT (m_vpids[0].pageid, m_vpids[1].pageid);
+      ASSERT_EQ (SECTOR_FROM_PAGEID (m_vpids[0].pageid), SECTOR_FROM_PAGEID (m_vpids[1].pageid));
+
+      m_sector.vsid.volid = m_vpids[0].volid;
+      m_sector.vsid.sectid = SECTOR_FROM_PAGEID (m_vpids[0].pageid);
+      for (const VPID &vpid : m_vpids)
+	{
+	  m_sector.page_bitmap |= (FILE_ALLOC_BITMAP) 1 << (vpid.pageid - SECTOR_FIRST_PAGEID (m_sector.vsid.sectid));
+	}
+    }
+
+    void TearDown () override
+    {
+      if (!HFID_IS_NULL (&m_hfid))
+	{
+	  EXPECT_EQ (xheap_destroy (thread_p, &m_hfid, &m_class_oid), NO_ERROR);
+	  EXPECT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+	}
+    }
+
+    OID m_class_oid = OID_INITIALIZER;
+    HFID m_hfid = HFID_INITIALIZER;
+    VPID m_vpids[2] = { VPID_INITIALIZER, VPID_INITIALIZER };
+    FILE_PARTIAL_SECTOR m_sector = FILE_PARTIAL_SECTOR_INITIALIZER;
+    other_thread m_other { "heap-look-ahead" };
+};
+
+/* The look-ahead of a scan (CBRD-27791) meets a page another thread holds for WRITE: it passes the page at once, leaves
+ * no error and no wait override, and goes on to the next one. A look-ahead that waited would hang this binary, as the
+ * holder waits for it to return. */
+TEST_F (HeapPageListLookAhead, PassesBusyPageWithoutWaiting)
+{
+  PAGE_PTR busy_page = pgbuf_fix (thread_p, &m_vpids[0], OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  ASSERT_NE (busy_page, nullptr);
+
+  SCAN_CODE codes[3] = { S_ERROR, S_ERROR, S_ERROR };
+  VPID fixed_vpid = VPID_INITIALIZER;
+  bool held_after_busy = true;
+  int errid = ER_FAILED;
+  int override_before = 0;
+  int override_after = -1;
+  m_other.run ([&] (THREAD_ENTRY &entry)
+  {
+    size_t pgoffset = 0;
+    PGBUF_WATCHER watcher;
+    PGBUF_INIT_WATCHER (&watcher, PGBUF_ORDERED_HEAP_NORMAL, &m_hfid);
+
+    er_clear ();
+    override_before = entry.wait_msecs_override;
+    codes[0] = heap_page_list_try_fix_next (&entry, &m_hfid, &m_sector, &pgoffset, &watcher, &fixed_vpid);
+    held_after_busy = watcher.pgptr != NULL;
+    errid = er_errid ();
+    override_after = entry.wait_msecs_override;
+    codes[1] = heap_page_list_try_fix_next (&entry, &m_hfid, &m_sector, &pgoffset, &watcher, &fixed_vpid);
+    codes[2] = heap_page_list_try_fix_next (&entry, &m_hfid, &m_sector, &pgoffset, &watcher, &fixed_vpid);
+    if (watcher.pgptr != NULL)
+      {
+	pgbuf_ordered_unfix (&entry, &watcher);
+      }
+  });
+  pgbuf_unfix_and_init (thread_p, busy_page);
+
+  EXPECT_EQ (codes[0], S_DOESNT_EXIST);
+  EXPECT_FALSE (held_after_busy);
+  EXPECT_EQ (errid, NO_ERROR);
+  EXPECT_EQ (override_after, override_before);
+  EXPECT_EQ (codes[1], S_SUCCESS);
+  EXPECT_TRUE (VPID_EQ (&fixed_vpid, &m_vpids[1]));
+  EXPECT_EQ (codes[2], S_END);
 }
 
 int
