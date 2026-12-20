@@ -138,9 +138,7 @@ extern void xboot_notify_unregister_client (THREAD_ENTRY * thread_p, int tran_in
 
 extern const char *boot_db_name (void);
 extern const char *boot_db_full_name (void);
-#if !defined(CS_MODE)
 extern const char *boot_get_lobfile_path (void);
-#endif /* !CS_MODE */
 int boot_find_root_heap (HFID * root_hfid_p);
 
 extern VOLID boot_find_next_permanent_volid (THREAD_ENTRY * thread_p);

@@ -32,6 +32,7 @@
 #include "thread_entry_task.hpp"
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
+#include "adoption.hpp"
 #include "master_connector.hpp"
 #include "connection_pool.hpp"
 #include "connection_worker.hpp"
@@ -69,6 +70,7 @@
 #include "lock_manager.h"
 #include "log_lsa.hpp"
 #include "log_manager.h"
+#include "log_writer.h"		// flush_start_mutex
 #include "network.h"
 #include "object_representation.h"
 #include "pl_sr.h"
@@ -216,7 +218,6 @@ static void css_eager_receive_loop (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & 
 static void css_stop_non_log_writer (THREAD_ENTRY & thread_ref, bool &, THREAD_ENTRY & stopper_thread_ref);
 static void css_stop_log_writer (THREAD_ENTRY & thread_ref, bool &);
 static void css_find_not_stopped (THREAD_ENTRY & thread_ref, bool & stop, bool is_log_writer, bool & found);
-static bool css_is_log_writer (const THREAD_ENTRY & thread_arg);
 static void css_stop_all_workers (THREAD_ENTRY & thread_ref, css_thread_stop_type stop_phase);
 static void css_shutdown_all_conn_except_log_writer (void);
 
@@ -286,6 +287,7 @@ css_job_queues_start_scan (THREAD_ENTRY * thread_p, int show_type, DB_VALUE ** a
 
   return NO_ERROR;
 }
+
 #endif // SERVER_MODE
 
 /*
@@ -635,6 +637,18 @@ css_start_shutdown_server ()
  */
 // *INDENT-OFF*
 REGISTER_WORKERPOOL (transaction, CSS_MAX_CLIENT_COUNT);
+/* the threads an applier of an HA thread group makes, its workers and its apply info thread, each on an entry of its
+ * own: an applier for every other node of the HA list and for every replica */
+REGISTER_WORKERPOOL (ha_apply_thread, []()
+{
+  if (HA_GET_MODE () == HA_MODE_OFF)
+    {
+      return 0;
+    }
+  return (util_get_num_of_ha_nodes (prm_get_string_value (PRM_ID_HA_NODE_LIST))
+	  + util_get_num_of_ha_nodes (prm_get_string_value (PRM_ID_HA_REPLICA_LIST)))
+    * (MAX (1, MIN (prm_get_integer_value (PRM_ID_HA_APPLY_WORKER_COUNT), HB_MAX_APPLY_WORKER_COUNT)) + 1);
+});
 // *INDENT-ON*
 
 int
@@ -699,7 +713,9 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   connector.attach (*thread_p);
   /* attach pool */
   connector.attach (connections);
-  /* handshake and dispatch connection */
+
+  /* handshake and dispatch connection; adoption endpoint starts inside connector once registered with master
+   * so a duplicate server failing registration never unlinks the live server's adoption socket */
   if (!connector.run (port_id, name))
     {
       /* e.g. failed to register to master while starting. the server must not be left running unregistered. */
@@ -707,6 +723,13 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
     }
 
 shutdown:
+  /* adopted sessions unregister their transactions in their teardown; stop
+   * them while the server infrastructure is still fully up, all but the
+   * sessions that serve a peer's log receiver, which end with the log writers */
+  cubconn::adoption::stop_sessions ();
+  /* the log appliers are sessions too, and the server that lost its cub_master stops its HA thread groups */
+  css_ha_group_stop_all ();
+
   /*
    * start to shutdown server
    */
@@ -750,6 +773,7 @@ shutdown:
 #endif
 
   // stop log writers; each first sends the log up to its end
+  cubconn::adoption::stop_log_writers ();
   css_stop_all_workers (*thread_p, THREAD_STOP_LOGWR);
 
   // not before: closing a log writer's connection interrupts it before it has sent the log
@@ -1451,13 +1475,21 @@ css_is_ha_repl_delayed (void)
 void
 css_set_ha_repl_delayed (void)
 {
-  ha_Repl_delay_detected = true;
+  if (!ha_Repl_delay_detected)
+    {
+      ha_Repl_delay_detected = true;
+      cubconn::adoption::admission_changed ();
+    }
 }
 
 void
 css_unset_ha_repl_delayed (void)
 {
-  ha_Repl_delay_detected = false;
+  if (ha_Repl_delay_detected)
+    {
+      ha_Repl_delay_detected = false;
+      cubconn::adoption::admission_changed ();
+    }
 }
 
 /*
@@ -1600,6 +1632,7 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
 		  er_log_debug (ARG_FILE_LINE, "css_check_ha_server_state_for_client: " "logtb_disable_update() \n");
 		  logtb_disable_update (thread_p);
 		}
+	      cubconn::adoption::admission_changed ();
 	    }
 	}
       break;
@@ -1659,6 +1692,405 @@ css_check_ha_log_applier_working (void)
       return true;
     }
   return false;
+}
+
+/*
+ * HA thread groups: the log receiver and the log applier this server runs for an HA peer, what the copylogdb and
+ * applylogdb processes were. cub_master asks for a group's start and stop on the connection this server
+ * registered with, and is told when the group began and when it ended.
+ */
+typedef struct css_ha_group CSS_HA_GROUP;
+struct css_ha_group
+{
+  CSS_HA_GROUP *next;
+  int type;			/* HB_PTYPE_COPYLOGDB or HB_PTYPE_APPLYLOGDB */
+  char args[HB_MAX_SZ_PROC_ARGS];	/* cub_master's name of the group */
+  char log_path[PATH_MAX];	/* the copy log of the peer: one group of a type for a peer */
+  pthread_mutex_t mutex;	/* the members below */
+  pthread_cond_t cond;		/* a sleep of the group's thread waits here */
+  bool stop;
+  bool no_restart;		/* it ends on an error a new start would meet again */
+  int peer_fd;			/* the receiver's socket to its peer's server */
+  /* the transactions of the applier's sessions: its coordinator's, its workers', its apply info thread's */
+  int tran_indexes[HB_MAX_APPLY_WORKER_COUNT + 2];
+  int num_tran_indexes;
+};
+
+static pthread_mutex_t css_Ha_group_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t css_Ha_group_cond = PTHREAD_COND_INITIALIZER;	/* a group left the table */
+static CSS_HA_GROUP *css_Ha_groups = NULL;
+static bool css_Ha_groups_stopping = false;
+static thread_local CSS_HA_GROUP *css_Ha_group = NULL;	/* the group this thread runs */
+
+/*
+ * css_ha_group_parse () - the type and the copy log path in a group's arguments
+ *   return: false when the arguments name no group
+ *
+ * The arguments are what cub_master keeps for the entry: "cub_admin copylogdb -L <path> -m <mode> <db>@<host>",
+ * "cub_admin applylogdb -L <path> --max-mem-size=<n> <db>@localhost".
+ */
+static bool
+css_ha_group_parse (const char *args, int *type, char *log_path)
+{
+  char buf[HB_MAX_SZ_PROC_ARGS];
+  char *tok, *save;
+  int i;
+
+  strncpy_bufsize (buf, args);
+  *type = HB_PTYPE_MAX;
+  log_path[0] = '\0';
+  for (i = 0, tok = strtok_r (buf, " \t\n", &save); tok != NULL; i++, tok = strtok_r (NULL, " \t\n", &save))
+    {
+      if (i == 1)
+	{
+	  if (strcmp (tok, UTIL_COPYLOGDB) == 0)
+	    {
+	      *type = HB_PTYPE_COPYLOGDB;
+	    }
+	  else if (strcmp (tok, UTIL_APPLYLOGDB) == 0)
+	    {
+	      *type = HB_PTYPE_APPLYLOGDB;
+	    }
+	}
+      else if (strcmp (tok, "-L") == 0 && (tok = strtok_r (NULL, " \t\n", &save)) != NULL)
+	{
+	  strncpy (log_path, tok, PATH_MAX - 1);
+	  log_path[PATH_MAX - 1] = '\0';
+	}
+    }
+  return *type != HB_PTYPE_MAX && log_path[0] != '\0';
+}
+
+/* tell a group to stop: the flag its loops read, its sleep, its receive from the peer, its lock waits */
+static void
+css_ha_group_request_stop (CSS_HA_GROUP * group)
+{
+  int tran_indexes[DIM (group->tran_indexes)];
+  int i, n;
+
+  pthread_mutex_lock (&group->mutex);
+  group->stop = true;
+  pthread_cond_broadcast (&group->cond);
+  if (group->peer_fd >= 0)
+    {
+      (void) shutdown (group->peer_fd, SHUT_RDWR);
+    }
+  n = group->num_tran_indexes;
+  memcpy (tran_indexes, group->tran_indexes, n * sizeof (int));
+  pthread_mutex_unlock (&group->mutex);
+
+  for (i = 0; i < n; i++)
+    {
+      (void) logtb_set_tran_index_interrupt (thread_get_thread_entry_info (), tran_indexes[i], true);
+    }
+}
+
+static void *
+css_ha_group_thread (void *arg)
+{
+  CSS_HA_GROUP *group = (CSS_HA_GROUP *) arg;
+  CSS_HA_GROUP **p;
+  cubthread::entry * entry_p = cubthread::get_manager ()->claim_entry ();
+
+  pthread_setname_np (pthread_self (), "ha-group");
+  if (entry_p != NULL)
+    {
+      /* a foreign thread registers with the thread manager as a driver session's thread does */
+      entry_p->register_id ();
+      entry_p->type = TT_SERVER;
+      entry_p->tran_index = -1;
+      entry_p->m_status = cubthread::entry::status::TS_RUN;
+      entry_p->shutdown = false;
+      entry_p->get_error_context ().register_thread_local ();
+
+      css_Ha_group = group;
+      (void) util_server_ha_group (group->type, group->args);
+      css_Ha_group = NULL;
+
+      entry_p->tran_index = NULL_TRAN_INDEX;
+      entry_p->m_status = cubthread::entry::status::TS_DEAD;
+      entry_p->private_lru_index = -1;
+      entry_p->m_is_private_lru_enabled = false;
+      entry_p->get_error_context ().deregister_thread_local ();
+      entry_p->unregister_id ();
+      cubthread::get_manager ()->retire_entry (*entry_p);
+    }
+
+  /* the group leaves the table only now, after an applier's session unregistered, and its end is told after
+   * that: a group started for the same peer must not meet this one's state */
+  pthread_mutex_lock (&css_Ha_group_mutex);
+  for (p = &css_Ha_groups; *p != group; p = &(*p)->next)
+    ;
+  *p = group->next;
+  if (!css_Ha_groups_stopping)
+    {
+      /* a server that stops says nothing more: cub_master takes its groups as gone with its connection */
+      cubconn::master::post_ha_group_notice (group->no_restart ? HB_GROUP_ENDED_FOR_GOOD : HB_GROUP_ENDED, group->args);
+    }
+  pthread_cond_broadcast (&css_Ha_group_cond);
+  pthread_mutex_unlock (&css_Ha_group_mutex);
+
+  pthread_mutex_destroy (&group->mutex);
+  pthread_cond_destroy (&group->cond);
+  free (group);
+  return NULL;
+}
+
+/*
+ * css_ha_group_start () - cub_master asks for an HA thread group
+ *   args(in): the group's arguments
+ *
+ * The answer is the notice that the group began, or that it ended when it cannot begin: while a group of that
+ * type for that peer still exists, a second one is refused.
+ */
+void
+css_ha_group_start (const char *args)
+{
+  CSS_HA_GROUP *group = NULL, *g;
+  int type;
+  char log_path[PATH_MAX];
+  pthread_t tid;
+  pthread_attr_t attr;
+  bool started = false;
+
+  if (css_ha_group_parse (args, &type, log_path))
+    {
+      group = (CSS_HA_GROUP *) malloc (sizeof (CSS_HA_GROUP));
+    }
+
+  pthread_mutex_lock (&css_Ha_group_mutex);
+  for (g = css_Ha_groups; g != NULL && group != NULL; g = g->next)
+    {
+      if (g->type == type && strcmp (g->log_path, log_path) == 0)
+	{
+	  break;
+	}
+    }
+  if (group != NULL && g == NULL && !css_Ha_groups_stopping)
+    {
+      group->type = type;
+      strncpy_bufsize (group->args, args);
+      strcpy (group->log_path, log_path);
+      pthread_mutex_init (&group->mutex, NULL);
+      pthread_cond_init (&group->cond, NULL);
+      group->stop = false;
+      group->no_restart = false;
+      group->peer_fd = -1;
+      group->num_tran_indexes = 0;
+      group->next = css_Ha_groups;
+      css_Ha_groups = group;
+
+      pthread_attr_init (&attr);
+      pthread_attr_setdetachstate (&attr, PTHREAD_CREATE_DETACHED);
+      if (pthread_create (&tid, &attr, css_ha_group_thread, group) == 0)
+	{
+	  started = true;
+	}
+      else
+	{
+	  css_Ha_groups = group->next;
+	  pthread_mutex_destroy (&group->mutex);
+	  pthread_cond_destroy (&group->cond);
+	}
+      pthread_attr_destroy (&attr);
+    }
+  if (!css_Ha_groups_stopping)
+    {
+      cubconn::master::post_ha_group_notice (started ? HB_GROUP_STARTED : HB_GROUP_ENDED, args);
+    }
+  pthread_mutex_unlock (&css_Ha_group_mutex);
+
+  if (!started && group != NULL)
+    {
+      free (group);
+    }
+}
+
+/*
+ * css_ha_group_stop () - cub_master asks an HA thread group to stop
+ *   args(in): the group's arguments
+ */
+void
+css_ha_group_stop (const char *args)
+{
+  CSS_HA_GROUP *g;
+
+  pthread_mutex_lock (&css_Ha_group_mutex);
+  for (g = css_Ha_groups; g != NULL; g = g->next)
+    {
+      if (strcmp (g->args, args) == 0)
+	{
+	  css_ha_group_request_stop (g);
+	}
+    }
+  pthread_mutex_unlock (&css_Ha_group_mutex);
+}
+
+/*
+ * css_ha_group_stop_all () - the server stops (or lost its cub_master): every HA thread group stops, and no other
+ *                            starts
+ *
+ * Waits for the groups to end, as long as cub_master waits for a deregistered one.
+ */
+void
+css_ha_group_stop_all (void)
+{
+  CSS_HA_GROUP *g;
+  struct timespec until;
+
+  clock_gettime (CLOCK_REALTIME, &until);
+  until.tv_sec += (prm_get_integer_value (PRM_ID_HA_MAX_PROCESS_DEREG_CONFIRM)
+		   * prm_get_integer_value (PRM_ID_HA_PROCESS_DEREG_CONFIRM_INTERVAL_IN_MSECS)) / 1000;
+
+  pthread_mutex_lock (&css_Ha_group_mutex);
+  css_Ha_groups_stopping = true;
+  for (g = css_Ha_groups; g != NULL; g = g->next)
+    {
+      css_ha_group_request_stop (g);
+    }
+  while (css_Ha_groups != NULL)
+    {
+      if (pthread_cond_timedwait (&css_Ha_group_cond, &css_Ha_group_mutex, &until) == ETIMEDOUT)
+	{
+	  break;
+	}
+    }
+  pthread_mutex_unlock (&css_Ha_group_mutex);
+}
+
+bool
+css_ha_group_stop_requested (void)
+{
+  CSS_HA_GROUP *group = css_Ha_group;
+  bool stop;
+
+  if (group == NULL)
+    {
+      return false;
+    }
+  pthread_mutex_lock (&group->mutex);
+  stop = group->stop;
+  pthread_mutex_unlock (&group->mutex);
+  return stop;
+}
+
+/*
+ * css_ha_group_sleep () - the sleep of a group's thread, which a stop request ends
+ *   return: true when the group is to stop
+ */
+bool
+css_ha_group_sleep (int msecs)
+{
+  CSS_HA_GROUP *group = css_Ha_group;
+  struct timespec until;
+  bool stop;
+
+  if (group == NULL)
+    {
+      usleep (msecs * 1000);
+      return false;
+    }
+  clock_gettime (CLOCK_REALTIME, &until);
+  until.tv_sec += msecs / 1000;
+  until.tv_nsec += (msecs % 1000) * 1000000L;
+  if (until.tv_nsec >= 1000000000L)
+    {
+      until.tv_sec++;
+      until.tv_nsec -= 1000000000L;
+    }
+  pthread_mutex_lock (&group->mutex);
+  while (!group->stop && pthread_cond_timedwait (&group->cond, &group->mutex, &until) != ETIMEDOUT)
+    ;
+  stop = group->stop;
+  pthread_mutex_unlock (&group->mutex);
+  return stop;
+}
+
+/* the group's thread met an error a new start would meet again: cub_master is told not to start it again */
+void
+css_ha_group_no_restart (void)
+{
+  CSS_HA_GROUP *group = css_Ha_group;
+
+  if (group != NULL)
+    {
+      group->no_restart = true;
+    }
+}
+
+/* the receiver's socket to its peer, -1 before it is closed: a stop request shuts it down */
+void
+css_ha_group_set_peer_fd (int fd)
+{
+  CSS_HA_GROUP *group = css_Ha_group;
+
+  if (group != NULL)
+    {
+      pthread_mutex_lock (&group->mutex);
+      group->peer_fd = fd;
+      pthread_mutex_unlock (&group->mutex);
+    }
+}
+
+/*
+ * css_ha_group_add_tran_index () - the transaction of a session of the group's applier, from its begin to its end
+ *				    (css_ha_group_remove_tran_index): a stop request interrupts it
+ *
+ * A session that begins after the stop was requested is interrupted at once: the stop passed it by.
+ */
+void
+css_ha_group_add_tran_index (int tran_index)
+{
+  CSS_HA_GROUP *group = css_Ha_group;
+  bool stop;
+
+  if (group == NULL || tran_index == NULL_TRAN_INDEX)
+    {
+      return;
+    }
+  pthread_mutex_lock (&group->mutex);
+  assert (group->num_tran_indexes < (int) DIM (group->tran_indexes));
+  group->tran_indexes[group->num_tran_indexes++] = tran_index;
+  stop = group->stop;
+  pthread_mutex_unlock (&group->mutex);
+  if (stop)
+    {
+      (void) logtb_set_tran_index_interrupt (thread_get_thread_entry_info (), tran_index, true);
+    }
+}
+
+void
+css_ha_group_remove_tran_index (int tran_index)
+{
+  CSS_HA_GROUP *group = css_Ha_group;
+  int i;
+
+  if (group == NULL || tran_index == NULL_TRAN_INDEX)
+    {
+      return;
+    }
+  pthread_mutex_lock (&group->mutex);
+  for (i = 0; i < group->num_tran_indexes; i++)
+    {
+      if (group->tran_indexes[i] == tran_index)
+	{
+	  group->tran_indexes[i] = group->tran_indexes[--group->num_tran_indexes];
+	  break;
+	}
+    }
+  pthread_mutex_unlock (&group->mutex);
+}
+
+void *
+css_ha_group_current (void)
+{
+  return css_Ha_group;
+}
+
+void
+css_ha_group_adopt (void *group)
+{
+  css_Ha_group = (CSS_HA_GROUP *) group;
 }
 
 // *INDENT-OFF*
@@ -1858,6 +2290,8 @@ css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE state, bool
     }
 
   csect_exit (thread_p, CSECT_HA_SERVER_STATE);
+  /* outside the critical section: a broker that does not read its channel must not hold the state change */
+  cubconn::adoption::admission_changed ();
 
   return (state != HA_SERVER_STATE_NA) ? NO_ERROR : ER_FAILED;
 }
@@ -1933,6 +2367,7 @@ css_notify_ha_log_applier_state (THREAD_ENTRY * thread_p, HA_LOG_APPLIER_STATE s
     }
 
   csect_exit (thread_p, CSECT_HA_SERVER_STATE);
+  cubconn::adoption::admission_changed ();
   return NO_ERROR;
 }
 
@@ -2521,7 +2956,11 @@ css_stop_log_writer (THREAD_ENTRY & thread_ref, bool & stop_mapper)
     }
   if (thread_ref.m_status == cubthread::entry::status::TS_WAIT && logtb_is_current_active (&thread_ref))
     {
+      // the writer waits on flush_start_mutex, which it holds from its status to its wait: wake it holding that mutex,
+      // as the log flush does, or the signal can come between the two and be lost with the status already changed
+      pthread_mutex_lock (&log_Gl.writer_info->flush_start_mutex);
       thread_check_suspend_reason_and_wakeup (&thread_ref, THREAD_RESUME_DUE_TO_INTERRUPT, THREAD_LOGWR_SUSPENDED);
+      pthread_mutex_unlock (&log_Gl.writer_info->flush_start_mutex);
       thread_ref.interrupted = true;
     }
   // make sure not blocked in locks
@@ -2564,7 +3003,7 @@ css_find_not_stopped (THREAD_ENTRY & thread_ref, bool & stop_mapper, bool is_log
 // return          : true for log writer, false otherwise
 // thread_arg (in) : thread entry
 //
-static bool
+bool
 css_is_log_writer (const THREAD_ENTRY &thread_arg)
 {
   // note - access to thread entry is not exclusive and racing may occur
@@ -2638,6 +3077,29 @@ css_stop_all_workers (THREAD_ENTRY &thread_ref, css_thread_stop_type stop_phase)
   if (stop_phase == THREAD_STOP_LOGWR)
     {
       css_block_all_active_conn (stop_phase);
+    }
+}
+
+//
+// css_stop_session_thread () - what css_stop_all_workers () does to a request worker, for a fold session's thread, which
+//                              runs its requests out of the request worker pool
+//
+// stopper_ref (in) : the stopping thread
+// thread_ref (in)  : the session's thread
+// stop_phase (in)  : the phase of the stop
+//
+void
+css_stop_session_thread (THREAD_ENTRY &stopper_ref, THREAD_ENTRY &thread_ref, css_thread_stop_type stop_phase)
+{
+  bool stop_mapper = false;
+
+  if (stop_phase == THREAD_STOP_LOGWR)
+    {
+      css_stop_log_writer (thread_ref, stop_mapper);
+    }
+  else
+    {
+      css_stop_non_log_writer (thread_ref, stop_mapper, stopper_ref);
     }
 }
 
@@ -2811,6 +3273,40 @@ css_get_request_core (const THREAD_ENTRY &thread_ref)
 }
 
 //
+// css_request_slot_enter () - a thread that is not a request worker starts a request of its connection: it takes a
+//                             concurrency slot of the core the connection's requests run on, waiting as a queued
+//                             request does
+//
+// return : what css_request_slot_leave () takes, NULL when the thread runs the request without the pool's slot
+//
+void *
+css_request_slot_enter (THREAD_ENTRY *thread_p)
+{
+  if (css_Server_request_worker_pool == NULL || thread_p->conn_entry == NULL || thread_p->m_slot)
+    {
+      // a request worker inside its task already holds the slot
+      return NULL;
+    }
+
+  cubthread::concurrency_slot_pool *slot_pool =
+    css_Server_request_worker_pool->get_slot_pool (static_cast<std::size_t> (thread_p->conn_entry->idx));
+  if (slot_pool != NULL)
+    {
+      slot_pool->enter_request (thread_p);
+    }
+  return slot_pool;
+}
+
+void
+css_request_slot_leave (THREAD_ENTRY *thread_p, void *slot_pool)
+{
+  if (slot_pool != NULL)
+    {
+      static_cast<cubthread::concurrency_slot_pool *> (slot_pool)->leave_request (thread_p);
+    }
+}
+
+//
 // css_get_queued_transaction_request_core () - get the request worker core where a request of a connection inside a
 //                                              transaction waits to start, or -1
 //
@@ -2865,7 +3361,7 @@ css_count_transaction_worker_threads_mapfunc (THREAD_ENTRY & thread_ref, bool & 
   CSS_CONN_ENTRY *conn_p;
   bool does_belong = false;
 
-  if (caller_thread == &thread_ref || thread_ref.type != TT_WORKER)
+  if (caller_thread == &thread_ref || !thread_runs_client_request (&thread_ref))
     {
       // not what we need
       return;
@@ -2900,6 +3396,21 @@ css_count_transaction_worker_threads_mapfunc (THREAD_ENTRY & thread_ref, bool & 
 }
 
 //
+// css_count_transaction_session_threads_mapfunc () - the same over every thread entry, for the session threads: the
+//                                                    request workers are counted through their pool
+static void
+css_count_transaction_session_threads_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper,
+                                               THREAD_ENTRY * caller_thread, int tran_index, int client_id,
+                                               size_t & count)
+{
+  if (thread_ref.type != TT_WORKER)
+    {
+      css_count_transaction_worker_threads_mapfunc (thread_ref, stop_mapper, caller_thread, tran_index, client_id,
+                                                    count);
+    }
+}
+
+//
 // css_count_transaction_worker_threads () - count thread entries belonging to transaction/client (exclude current
 //                                           thread)
 //
@@ -2913,13 +3424,14 @@ css_count_transaction_worker_threads (THREAD_ENTRY * thread_p, int tran_index, i
 {
   size_t count = 0;
 
-  if (css_Server_request_worker_pool == NULL)
+  if (css_Server_request_worker_pool != NULL)
     {
-      return 0;
+      css_Server_request_worker_pool->map_running_contexts (css_count_transaction_worker_threads_mapfunc, thread_p,
+                                                            tran_index, client_id, count);
     }
-
-  css_Server_request_worker_pool->map_running_contexts (css_count_transaction_worker_threads_mapfunc, thread_p,
-                                                        tran_index, client_id, count);
+  /* session threads run their requests outside the pool, and may outlive it at the shutdown */
+  thread_get_manager ()->map_entries (css_count_transaction_session_threads_mapfunc, thread_p, tran_index, client_id,
+                                      count);
 
   return count;
 }

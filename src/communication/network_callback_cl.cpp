@@ -20,9 +20,16 @@
 
 #include "network_interface_cl.h" /* net_client_send_data */
 #include "method_callback.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 // +1 (one more slot): method_error need this when ER_SP_TOO_MANY_NESTED_CALL occurs in method_dispatch
+#if defined (SERVER_MODE)
+// per-thread: a method invocation and its nesting stay on one worker thread
+static thread_local unsigned int xs_method_eid [METHOD_MAX_RECURSION_DEPTH + 1];
+#else
 static unsigned int xs_method_eid [METHOD_MAX_RECURSION_DEPTH + 1];
+#endif
 
 std::queue <cubmem::extensible_block> &
 xs_get_data_queue ()
@@ -30,55 +37,3 @@ xs_get_data_queue ()
   return cubmethod::get_callback_handler()->get_data_queue ();
 }
 
-#if defined (CS_MODE)
-
-bool
-xs_is_in_method_rids (unsigned short rid)
-{
-  for (int i = 0; i <= METHOD_MAX_RECURSION_DEPTH ; i++)
-    {
-      unsigned int method_eid = xs_method_eid[i];
-      if (method_eid)
-	{
-	  unsigned short method_rid = CSS_RID_FROM_EID (method_eid);
-	  if (rid == method_rid)
-	    {
-	      return true;
-	    }
-	}
-    }
-
-  return false;
-}
-void
-xs_set_method_eid (int idx, unsigned int eid)
-{
-  assert (idx <= METHOD_MAX_RECURSION_DEPTH);
-  xs_method_eid [idx] = eid;
-}
-
-unsigned int
-xs_get_method_eid (int idx)
-{
-  assert (idx <= METHOD_MAX_RECURSION_DEPTH);
-  return xs_method_eid [idx];
-}
-
-int
-xs_queue_send ()
-{
-  int error = NO_ERROR;
-  int idx = tran_get_libcas_depth () - 1;
-  assert (idx <= METHOD_MAX_RECURSION_DEPTH);
-  int eid = xs_get_method_eid (idx);
-
-  if (!xs_get_data_queue().empty())
-    {
-      cubmem::extensible_block &blk = xs_get_data_queue().front ();
-      error = net_client_send_data (eid, blk.get_ptr (), blk.get_size());
-      xs_get_data_queue().pop ();
-    }
-
-  return error;
-}
-#endif

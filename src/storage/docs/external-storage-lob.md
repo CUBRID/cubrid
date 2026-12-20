@@ -17,13 +17,12 @@ file operations; object-level LOB locator behavior lives in `src/object/lob_loca
 
 External storage crosses server, standalone, and client builds.
 
-- `es.c`, `es_common.c`, `es_posix.c`, `file_io.c`, `oid.c`, `storage_common.c`, and `tde.c` are in CS/SA/server lists.
-- `es.c` includes `network_interface_cl.h` when not in `SERVER_MODE`; client paths can forward requests instead of
-  calling server backends directly.
-- CS and server targets append `es_owfs.c` only on UNIX; SA lists it directly. Windows dispatch in `es.c` reports OWFS
+- `es.c`, `es_common.c`, `es_posix.c`, `file_io.c`, `oid.c`, `storage_common.c`, and `tde.c` are in the SA and server
+  lists.
+- The server target appends `es_owfs.c` only on UNIX; SA lists it directly. Windows dispatch in `es.c` reports OWFS
   unsupported without calling the backend.
 - Where built without `CUBRID_OWFS`, OWFS operations report `ER_ES_GENERAL` through stubs. The void finalizer sets
-  the error rather than returning it. See [es_owfs.c](../es_owfs.c) and [cs/CMakeLists.txt](../../../cs/CMakeLists.txt).
+  the error rather than returning it. See [es_owfs.c](../es_owfs.c).
 
 ## URI Types
 
@@ -94,8 +93,8 @@ deletes the file directly. Preserve the locator states and rollback name restora
 
 ## Gotchas
 
-- External storage is not purely server-side. Check `SERVER_MODE`, `SA_MODE`, and `CS_MODE` paths before changing API
-  behavior.
+- External storage is not purely server-side: the client half calls it too. Check the `SERVER_MODE` and `SA_MODE` paths
+  before changing API behavior.
 - Local files (`ES_LOCAL`) are read-only helper paths in `es_posix.c`; do not assume they support full POSIX backend
   semantics.
 - URI creation/copy/rename operations must keep locator strings valid for object-layer LOB code.

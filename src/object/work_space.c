@@ -53,24 +53,50 @@
 #include "view_transform.h"
 #include "dbtype.h"
 #include "execute_statement.h"
+#include "client_session_context.hpp"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 
 #if defined (SERVER_MODE)
-#error Does not belong to server module
-#endif
-
+extern thread_local unsigned int db_on_server;
+#else
 extern unsigned int db_on_server;
+#endif
 
 /*
  * need these to get the allocation areas initialized, avoid including
  * the entire file
  */
 
+#if defined (SERVER_MODE)
+/* the workspace state lives in the session's ws_context (work_space.h) */
+#define ws_Mop_table (csc_ws ()->mop_table)
+#define ws_Mop_table_size (csc_ws ()->mop_table_size)
+#define ws_Stats (csc_ws ()->stats)
+#define ws_Num_dirty_mop (csc_ws ()->num_dirty_mop)
+#define Ws_dirty (csc_ws ()->dirty)
+#define ws_Defer_free (csc_ws ()->defer_free)
+#define ws_Deferred_instances (csc_ws ()->deferred_instances)
+#define ws_Deferred_classes (csc_ws ()->deferred_classes)
+#define Null_object (csc_ws ()->null_object)
+#define Classname_cache (csc_ws ()->classname_cache)
+#define ws_MVCC_snapshot_version (csc_ws ()->mvcc_snapshot_version)
+#endif /* SERVER_MODE */
+
 /*
  * ws_Commit_mops
  *    Linked list of mops to be reset at commit/abort.
  */
 
+#if !defined (SERVER_MODE)
 CUB_THREAD_LOCAL MOP ws_Commit_mops = NULL;
+#endif
 
 /*
  * ws_Mop_table
@@ -79,14 +105,18 @@ CUB_THREAD_LOCAL MOP ws_Commit_mops = NULL;
  *    transaction manager.
  */
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL WS_MOP_TABLE_ENTRY *ws_Mop_table = NULL;
+#endif
 
 /*
  * ws_Mop_table_size
  *    Records the current size of the OID to MOP hash table.
  */
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL unsigned int ws_Mop_table_size = 0;
+#endif
 
 /*
  * ws_Resident_classes
@@ -97,7 +127,9 @@ static CUB_THREAD_LOCAL unsigned int ws_Mop_table_size = 0;
  *    list.
  */
 
+#if !defined (SERVER_MODE)
 CUB_THREAD_LOCAL DB_OBJLIST *ws_Resident_classes = NULL;
+#endif
 
 /*
  * ws_Stats
@@ -105,9 +137,13 @@ CUB_THREAD_LOCAL DB_OBJLIST *ws_Resident_classes = NULL;
  *    This contains random information about the state of the workspace.
  */
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL WS_STATISTICS ws_Stats = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+#endif
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL int ws_Num_dirty_mop = 0;
+#endif
 
 /*
  * We used to keep a global dirty list here. But for more efficient traversals
@@ -116,7 +152,9 @@ static CUB_THREAD_LOCAL int ws_Num_dirty_mop = 0;
  * and visit each class' dirty list. The dirty flag here is consulted by
  * ws_has_updated to determine if there are dirty objects in this workspace.
  */
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL bool Ws_dirty;
+#endif
 
 /*
  * Deferred free
@@ -134,11 +172,15 @@ struct ws_deferred_free
   SM_CLASS *class_;		/* class of an instance, NULL if obj is a class */
 };
 
-/* Per thread like the other workspace state (ws_Mop_table, Ws_dirty, ...): with MULTI_CONN_TO_A_SERVER each
- * sub-client thread aborts and frees only the objects of its own workspace. */
-static CUB_THREAD_LOCAL bool ws_Defer_free = false;
-static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
-static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
+#if !defined (SERVER_MODE)
+static bool ws_Defer_free = false;
+#endif
+#if !defined (SERVER_MODE)
+static WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
+#endif
+#if !defined (SERVER_MODE)
+static WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
+#endif
 
 /*
  * Null_object
@@ -150,7 +192,9 @@ static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
  *    avoids having to keep an extra bit in the MOP structre.
  */
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL MOP Null_object;
+#endif
 
 /*
  * Classname_cache
@@ -159,7 +203,9 @@ static CUB_THREAD_LOCAL MOP Null_object;
  *    find class OIDs.
  */
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL MHT_TABLE *Classname_cache = NULL;
+#endif
 
 
 /*
@@ -174,7 +220,9 @@ static CUB_THREAD_LOCAL AREA *Objlist_area = NULL;
  * checking on server, mark fetched object with the snapshot version and
  * don't re-fetch until snapshot version is changed.
  */
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL unsigned int ws_MVCC_snapshot_version = 0;
+#endif
 
 /*
  * ws_area_init
@@ -182,8 +230,12 @@ static CUB_THREAD_LOCAL unsigned int ws_MVCC_snapshot_version = 0;
  *
  */
 
+#if !defined (SERVER_MODE)
 int ws_Error_ignore_list[-ER_LAST_ERROR];
+#endif
+#if !defined (SERVER_MODE)
 int ws_Error_ignore_count = 0;
+#endif
 
 #define OBJLIST_AREA_COUNT 4096
 
@@ -227,7 +279,30 @@ static void ws_examine_no_mop_has_cached_lock (void);
 void
 ws_abort_transaction (void)
 {
-  if (db_Disable_modifications)
+  /* the abort below may itself run out of memory and re-enter this callback;
+   * a second entry just leaves the already-set error and returns instead of
+   * recursing into another abort */
+  static thread_local bool ws_abort_in_progress = false;
+
+#if defined (SERVER_MODE)
+  /* only the client half of a registered session's bracket has a client transaction to abort.  A thread with no
+   * bracket, a bracket with no registered client (the server boot's shared context, a session retired after its
+   * logout), and the server half a bracket thread runs (its executor holds page fixes and the query in progress,
+   * which the abort would release under it) fail just the allocation with ER_OUT_OF_VIRTUAL_MEMORY set, as the
+   * server always did */
+  if (!csc_bracket_is_active () || tm_Tran_index == NULL_TRAN_INDEX || db_on_server != 0)
+    {
+      return;
+    }
+#endif /* SERVER_MODE */
+
+  if (ws_abort_in_progress)
+    {
+      return;
+    }
+  ws_abort_in_progress = true;
+
+  if (db_Client_disable_modifications)
     {
       if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	{
@@ -241,11 +316,16 @@ ws_abort_transaction (void)
 
       (void) tran_unilaterally_abort ();
 
-      /* couldn't get to the catalog, use hard coded strings */
+#if !defined (SERVER_MODE)
+      /* couldn't get to the catalog, use hard coded strings; the server has no
+       * console for this banner, and its session lives on with the transaction aborted */
       fprintf (stdout, "CUBRID cannot allocate main memory and must halt execution.\n");
       fprintf (stdout, "The current transaction has been aborted.\n");
       fprintf (stdout, "Data integrity has been preserved.\n");
+#endif /* !SERVER_MODE */
     }
+
+  ws_abort_in_progress = false;
 }
 
 /*
@@ -289,6 +369,9 @@ ws_make_mop (const OID * oid)
       op->mvcc_snapshot_version = ws_get_mvcc_snapshot_version () - 1;
 
       op->trigger_involved = 0;
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+      op->owner_ws = csc_ws ();
+#endif
       op->serial_restart = 0;
 
       /* this is NULL only for the Null_object hack */
@@ -1654,6 +1737,8 @@ ws_release_user_instance (MOP mop)
 void
 ws_dirty (MOP op)
 {
+  WS_ASSERT_OWNED (op);
+
   /*
    * don't add the root class to any dirty list. otherwise, later traversals
    * of that dirty list will loop forever.
@@ -1719,6 +1804,8 @@ ws_dirty (MOP op)
 void
 ws_clean (MOP op)
 {
+  WS_ASSERT_OWNED (op);
+
   /*
    * because pinned objects can be in a state of direct modification, we
    * can't reset the dirty bit after a workspace panic flush because this
@@ -2335,7 +2422,7 @@ ws_find_class (const char *name)
  *    initialization phase.
  */
 int
-ws_init (bool is_sub)
+ws_init (void)
 {
   int error_code = NO_ERROR;
   unsigned int i;
@@ -2349,17 +2436,16 @@ ws_init (bool is_sub)
       return ER_FAILED;
     }
 
-  if (!is_sub)
+  if (db_create_workspace_heap () == 0)
     {
-      if (db_create_workspace_heap () == 0)
-	{
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
+#if !defined (SERVER_MODE)
   /*
    * area_init() must have been called earlier.
    * These need to all be returning errors !
+   * The folded server's boot created them for every session (boot_initialize_client_modules).
    */
   error_code = ws_area_init ();	/* object lists */
   if (error_code != NO_ERROR)
@@ -2386,14 +2472,29 @@ ws_init (bool is_sub)
     {
       goto error;
     }
+#endif /* !SERVER_MODE */
 
   /* build the MOP table */
   ws_Mop_table_size = prm_get_integer_value (PRM_ID_WS_HASHTABLE_SIZE);
+#if defined (SERVER_MODE)
+  /* every session pays for its own table: unless the parameter was set,
+   * start at the bottom of its range */
+  if (!sysprm_param_is_set (PRM_ID_WS_HASHTABLE_SIZE))
+    {
+      int ws_table_min = 0, ws_table_max = 0;
+
+      if (sysprm_get_range (PRM_ID_WS_HASHTABLE_SIZE, &ws_table_min, &ws_table_max) == NO_ERROR)
+	{
+	  ws_Mop_table_size = ws_table_min;
+	}
+    }
+#endif
   allocsize = sizeof (WS_MOP_TABLE_ENTRY) * ws_Mop_table_size;
   ws_Mop_table = (WS_MOP_TABLE_ENTRY *) malloc (allocsize);
 
   if (ws_Mop_table == NULL)
     {
+      free_and_init (ws_Mop_table);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, allocsize);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error;
@@ -2432,16 +2533,17 @@ ws_init (bool is_sub)
   return NO_ERROR;
 
 error:
-  if (!is_sub)
-    {
-      db_destroy_workspace_heap ();
-    }
+  db_destroy_workspace_heap ();
 
+#if !defined (SERVER_MODE)
+  /* the folded server shares these areas between sessions: a failed session
+   * boot must not destroy allocators other sessions use */
   ws_area_final ();
   pr_area_final ();
   set_area_final ();
   obt_area_final ();
   classobj_area_final ();
+#endif
 
   if (ws_Mop_table != NULL)
     {
@@ -2471,15 +2573,12 @@ error:
  * Note: Must only be called prior to closing the database.
  */
 void
-ws_final (bool is_sub)
+ws_final (void)
 {
   MOP mop, next;
   unsigned int slot;
 
-  if (!is_sub)
-    {
-      tr_final ();
-    }
+  tr_final ();
 
   /* No call chain holds the objects detached by a server-down abort any more. After the server goes down,
    * db_shutdown () of the main client does nothing, so this runs at the next restart (boot_client_common ()); a
@@ -2528,19 +2627,7 @@ ws_final (bool is_sub)
       free_and_init (ws_Mop_table);
     }
 
-  if (!is_sub)
-    {
-      db_destroy_workspace_heap ();
-    }
-  else
-    {
-      /* a sub-client does not reach area_final (); destroy the areas of this thread created by ws_init () */
-      ws_area_final ();
-      pr_area_final ();
-      set_area_final ();
-      obt_area_final ();
-      classobj_area_final ();
-    }
+  db_destroy_workspace_heap ();
 
   /* clean up misc globals */
   ws_Mop_table = NULL;
@@ -2595,7 +2682,7 @@ ws_clear (void)
 {
 #if defined(SA_MODE)
   /* In SA_MODE, rollback calls ws_clear() instead of ws_abort_mops().
-   * ws_abort_mops() already calls au_reset_authorization_caches() in CS_MODE,
+   * ws_abort_mops() already calls au_reset_authorization_caches() on that path,
    * so we must do it here explicitly for the SA_MODE path. 
    */
   au_reset_authorization_caches ();
@@ -2775,6 +2862,8 @@ ws_cache_with_oid (MOBJ obj, OID * oid, MOP class_mop)
 void
 ws_decache (MOP mop)
 {
+  WS_ASSERT_OWNED (mop);
+
   /* these should be caught before we get here, issue a warning message */
 #if 0
   if (mop->pinned)

@@ -1,0 +1,5 @@
+*** Vacuum Dump ***
+First log page ID referenced = N (in fradm_lgat)
+*** Exceeding read threshold (N pages) for OID overflow pages (OVFP), Since N/N/N N:N:N ***
+ Class name Index name Count Num of OVFP recent read Max num of OVFP read
+===

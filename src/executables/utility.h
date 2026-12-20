@@ -1948,23 +1948,15 @@ typedef struct _ha_config
 #define RKCHECK_CHECK_FK_CONSTRAINT_L "fk-check"
 
 #if defined(WINDOWS)
-#define LIB_UTIL_CS_NAME                "cubridcs.dll"
 #define LIB_UTIL_SA_NAME                "cubridsa.dll"
 #elif defined(_AIX)
 #define makestring1(x) #x
 #define makestring(x) makestring1(x)
 
-#define LIB_UTIL_CS_NAME                \
-  "libcubridcs.a(libcubridcs.so." makestring(MAJOR_VERSION) ")"
 #define LIB_UTIL_SA_NAME                \
   "libcubridsa.a(libcubridsa.so." makestring(MAJOR_VERSION) ")"
 #else
-#define LIB_UTIL_CS_NAME                "libcubridcs.so"
 #define LIB_UTIL_SA_NAME                "libcubridsa.so"
-#if defined(LINUX)
-/* libcubridcs built with MULTI_CONN_TO_A_SERVER, for the utilities that use sub-clients (see cs/CMakeLists.txt) */
-#define LIB_UTIL_CS_MC_NAME             "libcubridcs_mc.so"
-#endif
 #endif
 
 #define UTILITY_GENERIC_MSG_FUNC_NAME	"utility_get_generic_message"
@@ -2033,10 +2025,12 @@ extern "C"
     char *argv0;
     char **argv;
     bool valid_arg;
+    bool thin;			/* run as a thin command tool: the server runs the utility */
   } UTIL_FUNCTION_ARG;
   typedef int (*UTILITY_FUNCTION) (UTIL_FUNCTION_ARG *);
 
   extern int compactdb (UTIL_FUNCTION_ARG * arg_map);
+  extern int compactdb_thin (UTIL_FUNCTION_ARG * arg_map);
 #if defined (ENABLE_UNUSED_FUNCTION)
   extern int loaddb_dba (UTIL_FUNCTION_ARG * arg_map);
 #endif
@@ -2095,7 +2089,95 @@ extern "C"
 
   extern void util_admin_usage (const char *argv0);
   extern void util_admin_version (const char *argv0);
+
+#if defined (SERVER_MODE)
+/* the utilities a thin command tool asks the server to run (util_cs.c) */
+  extern int util_server_request (const char *name, const int *iv, const char *const *sv, FILE * out, FILE * std,
+				  FILE * err, FILE * log);
+  extern void util_server_session_end (void);
+  extern int util_server_ha_group (int type, const char *args);
+/* for the server's code that talks to the client of a utility: the tool's stdout (NULL on a thread that runs no
+ * tool's utility), a question to its operator, the paging of flashback's summary */
+  extern FILE *util_server_stdout (void);
+  extern FILE *util_server_stderr (void);
+  extern bool util_server_has_tool_stderr (void);
+  extern int util_server_fflush (FILE * fp);
+  extern bool util_server_thread_console (char **text, size_t * size);
+  extern FILE *util_server_log (void);
+  extern int util_server_log_write (const char *format, ...);
+/* The utility opens the files its tool's command line names: a relative path is one of the tool's directory, and a
+ * file created gets the mode the tool's umask allows. */
+  extern void util_server_set_tool (int mask, const char *cwd);
+  extern const char *util_server_path (const char *path, char *buf);
+  extern int util_server_open (const char *path, int flags, mode_t mode);
+  extern FILE *util_server_fopen (const char *path, const char *mode);
+  extern int util_server_remove (const char *path);
+  extern int util_server_access (const char *path, int mode);
+  extern ssize_t util_server_write (int fd, const void *buf, size_t size);
+  extern int util_server_close (int fd);
+  extern bool util_server_tool_files (void);
+  extern int util_server_create_check (const char *path);
+  extern int util_server_prompt (int kind, const char *prompt, char *response, const char *failure_prompt,
+				 int range_low, int range_high, const char *secondary_prompt, int reprompt_value);
+  extern int util_server_pager_rows (void);
+/* a utility's code compiled into the server reports to its tool, where the tool reported to its own stderr and log */
+#undef PRINT_AND_LOG_ERR_MSG
+#define PRINT_AND_LOG_ERR_MSG(...) \
+  do {\
+    _Pragma("GCC diagnostic push") \
+    _Pragma("GCC diagnostic ignored \"-Wformat-security\"") \
+    fprintf (util_server_stderr (), __VA_ARGS__);\
+    if (util_server_log () != NULL) \
+      { \
+	fprintf (util_server_log (), __VA_ARGS__);\
+      } \
+    else if (!util_server_has_tool_stderr ()) \
+      { \
+	util_log_write_errstr (__VA_ARGS__);\
+      } \
+    _Pragma("GCC diagnostic pop") \
+  } while (0)
+/* checksumdb.c */
+  extern int chksum_server_request (const int *iv, const char *const *sv, FILE * out, FILE * std, FILE * err,
+				    FILE * log);
+/* compactdb_cl.c */
+  extern int compactdb_server_request (const int *iv, const char *const *sv);
+/* unloaddb.c */
+  extern int unloaddb_server_request (const int *iv, const char *const *sv);
+/* load_db.c */
+  extern int loaddb_server_request (const int *iv, const char *const *sv, FILE * log);
+#endif
 #ifdef __cplusplus
 }
 #endif
 #endif				/* _UTILITY_H_ */
+
+#if defined (SERVER_MODE) && (defined (UTIL_SERVER_TOOL_CONSOLE) || defined (UTIL_SERVER_TOOL_STREAMS))
+/*
+ * For a utility's file compiled into the server, included once more after its last header: the utility runs for a
+ * thin command tool on its session's thread, so its console is the tool's (UTIL_SERVER_TOOL_STREAMS: a thread that
+ * runs no tool's utility keeps the server's stderr and has no stdout, so a file other threads run too prints to
+ * stderr alone). With UTIL_SERVER_TOOL_CONSOLE it also opens the files of the tool's command line itself (ADR 0083
+ * decision 23): a relative path in the tool's directory, a new file with the tool's umask.
+ */
+#undef stdout
+#define stdout util_server_stdout ()
+#undef stderr
+#define stderr util_server_stderr ()
+#define printf(...) fprintf (stdout, __VA_ARGS__)
+#define vprintf(format, ap) vfprintf (stdout, format, ap)
+#define perror(s) fprintf (stderr, "%s: %s\n", (s), strerror (errno))
+#define fflush(fp) util_server_fflush (fp)
+#define util_log_write_errstr util_server_log_write
+#define util_log_write_errid(id) util_server_log_write (utility_get_generic_message (id))
+#undef UTIL_SERVER_TOOL_STREAMS
+#endif
+
+#if defined (SERVER_MODE) && defined (UTIL_SERVER_TOOL_CONSOLE)
+#undef UTIL_SERVER_TOOL_CONSOLE
+#define fopen(path, mode) util_server_fopen (path, mode)
+#define fopen_ex(path, mode) util_server_fopen (path, mode)
+#define remove(path) util_server_remove (path)
+#define unlink(path) util_server_remove (path)
+#define access(path, mode) util_server_access (path, mode)
+#endif

@@ -55,6 +55,7 @@
 #include "cas.h"
 #include "cas_common_main.h"
 #include "cas_execute.h"
+#include "boot_cl.h"
 #include "cas_schema_info.h"
 #include "cas_str_like.h"
 #include "broker_filename.h"
@@ -68,7 +69,7 @@
 #include "system_parameter.h"
 #include "schema_manager.h"
 #include "object_representation.h"
-#include "connection_cl.h"
+#include "connection_defs.h"	/* DB_HS_* (the only surface used here); connection_cl.h is CS-only */
 #include "db_set_function.h"
 #include "dbi.h"
 #include "parse_tree.h"
@@ -184,6 +185,9 @@ struct t_attr_table
 
 extern void set_query_timeout (T_SRV_HANDLE * srv_handle, int query_timeout);
 
+#define CAS_BIND_INLINE 8	/* bind values of an execute kept on its stack */
+static int make_bind_value_into (int num_bind, int argc, void **argv, DB_VALUE * inline_values, int inline_cap,
+				 DB_VALUE ** ret_val, T_NET_BUF * net_buf, char desired_type, bool typed_null);
 static int netval_to_dbval (void *type, void *value, DB_VALUE * db_val, T_NET_BUF * net_buf, char desired_type,
 			    bool typed_null);
 static DB_TYPE netval_null_type (char u_type);
@@ -376,11 +380,13 @@ static T_FETCH_FUNC fetch_func[] = {
   fetch_result,			/* SCH_FUNCTION_COLUMNS */
 };
 
-static char database_name[MAX_HA_DBINFO_LENGTH] = "";
-static char database_user[SRV_CON_DBUSER_SIZE] = "";
-static char database_passwd[SRV_CON_DBPASSWD_SIZE] = "";
-static char cas_db_sys_param[128] = "";
-static bool cas_qr_attach_tried = false;
+static CAS_TLS char database_name[MAX_HA_DBINFO_LENGTH] = "";
+static CAS_TLS char database_user[SRV_CON_DBUSER_SIZE] = "";
+static CAS_TLS char database_passwd[SRV_CON_DBPASSWD_SIZE] = "";
+static CAS_TLS char cas_db_sys_param[128] = "";
+#if !defined (SERVER_MODE)
+static CAS_TLS bool cas_qr_attach_tried = false;
+#endif
 
 /*
  * What a client changed that is not kept by the session itself, kept in the session variable
@@ -422,7 +428,7 @@ struct cas_session_restore
   bool api_changed;		/* SET_DB_PARAMETER changed api, not written yet */
 };
 
-static CAS_SESSION_RESTORE cas_restore = {
+static CAS_TLS CAS_SESSION_RESTORE cas_restore = {
   CAS_RESTORE_NOT_SET, CAS_RESTORE_NOT_SET, CAS_RESTORE_NOT_SET, CAS_RESTORE_NOT_SET, "", "", "", false, NULL, 0,
   0, 0, false
 };
@@ -435,8 +441,8 @@ struct cas_client_prm
   char *conf_value;
 };
 
-static CAS_CLIENT_PRM *cas_client_prms = NULL;
-static int cas_num_client_prms = 0;
+static CAS_TLS CAS_CLIENT_PRM *cas_client_prms = NULL;
+static CAS_TLS int cas_num_client_prms = 0;
 
 static int ux_prm_lock_timeout_to_msec (int lock_timeout);
 static void ux_get_prm_tran_setting (int *isolation_level, int *lock_timeout);
@@ -564,7 +570,7 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
 	  goto connect_error;
 	}
 
-      if (shm_appl->trigger_action_flag == false)
+      if (CAS_SHM_CFG (trigger_action_flag) == false)
 	{
 	  db_disable_trigger ();
 	}
@@ -599,6 +605,8 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
 	  ux_init_client_prms ();
 	}
 
+      /* a folded session attaches its broker's segment at its start (driver_session.cpp) */
+#if !defined (SERVER_MODE)
       if (!cas_qr_attach_tried)
 	{
 	  /* not at process start: qr_init reports through the CAS error log, whose file is bound
@@ -608,6 +616,7 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
 	  cas_qr_attach_tried = true;
 	  qr_init (shm_appl);
 	}
+#endif
     }
   else
     {
@@ -658,9 +667,45 @@ connect_error:
   return ERROR_INFO_SET_WITH_MSG (err_code, DBMS_ERROR_INDICATOR, p);
 }
 
+/* the adopted session boots through db_restart_ex directly (driver_session,
+ * B1-D11: client-type synthesis is B3 scope) and skips ux_database_connect,
+ * so the connected-identity bookkeeping it performs must be replayed here —
+ * otherwise ux_check_connection () reports "not connected" and the driver's
+ * first CHECK_CAS discards the connection and forces a second handoff */
+void
+ux_adopted_identity_record (const char *db_name, const char *db_user, const char *db_passwd)
+{
+  const char *host_connected = db_get_host_connected ();
+  const char *p = strchr (db_name, '@');
+  size_t name_len = (p != NULL) ? (size_t) (p - db_name) : strlen (db_name);
+
+  if (name_len >= sizeof (as_info->database_name))
+    {
+      name_len = sizeof (as_info->database_name) - 1;
+    }
+  memcpy (as_info->database_name, db_name, name_len);
+  as_info->database_name[name_len] = '\0';
+  strncpy (as_info->database_user, db_user, sizeof (as_info->database_user) - 1);
+  as_info->database_user[sizeof (as_info->database_user) - 1] = '\0';
+  strncpy (as_info->database_host, host_connected, sizeof (as_info->database_host) - 1);
+  as_info->last_connect_time = time (NULL);
+
+  strncpy (database_name, db_name, sizeof (database_name) - 1);
+  strncpy (database_user, db_user, sizeof (database_user) - 1);
+  strncpy (database_passwd, db_passwd, sizeof (database_passwd) - 1);
+}
+
+/* a pooled session thread forgets the password of its last session, which ux_database_shutdown clears only for a
+ * session that ends without being kept */
+void
+ux_adopted_password_forget (void)
+{
+  memset (database_passwd, 0, sizeof (database_passwd));
+}
+
 /* a statement that may change the database (not a query) was executed in the current request; see
  * ux_reset_executed () */
-static bool ux_Executed_may_write = false;
+static CAS_TLS bool ux_Executed_may_write = false;
 
 /*
  * ux_note_executed - remember that a statement was executed in the current request
@@ -709,8 +754,8 @@ ux_get_default_setting ()
 {
   /* The values of the conf, kept for new sessions. The transaction may already have the values of the session the
    * first client of this CAS reconnected to, which must not become the defaults for the next clients. */
-  cas_default_isolation_level = sysprm_get_cached_session_param_int (PRM_ID_LOG_ISOLATION_LEVEL, 0);
-  cas_default_lock_timeout = ux_prm_lock_timeout_to_msec (sysprm_get_cached_session_param_int (PRM_ID_LK_TIMEOUT, -1));
+  /* a session of the folded server keeps no copy of the session parameters: it reads them where they are */
+  ux_get_prm_tran_setting (&cas_default_isolation_level, &cas_default_lock_timeout);
 
   if (!IS_VALID_ISOLATION_LEVEL (cas_default_isolation_level))
     {
@@ -1195,7 +1240,6 @@ ux_restore_login (void)
    * attached to this CAS and expires in time if the client does not come back. The session stays for the client. */
   (void) db_abort_transaction ();
   er_clear ();
-  ux_database_shutdown_for_reconnect ();
 
   return error;
 }
@@ -1487,7 +1531,7 @@ ux_database_shutdown_for_reconnect (void)
 static bool
 stmt_cache_is_on (void)
 {
-  return cas_shard_flag == OFF && as_info->cur_statement_pooling && shm_appl->max_cached_stmt_count > 0;
+  return cas_shard_flag == OFF && as_info->cur_statement_pooling && CAS_SHM_CFG (max_cached_stmt_count) > 0;
 }
 
 /* a PREPARE the statement cache serves: not a CALL (its session does not own its text), no flag that changes its
@@ -2073,6 +2117,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 {
   int err_code;
   DB_VALUE *value_list = NULL;
+  DB_VALUE value_inline[CAS_BIND_INLINE];
   int num_bind = 0;
   int i, n, stmt_id;
   DB_QUERY_RESULT *result = NULL;
@@ -2119,7 +2164,9 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 
   if (num_bind > 0)
     {
-      err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL, true);
+      err_code =
+	make_bind_value_into (num_bind, argc, argv, value_inline, CAS_BIND_INLINE, &value_list, net_buf, DB_TYPE_NULL,
+			      true);
       if (err_code < 0)
 	{
 	  goto execute_error;
@@ -2325,7 +2372,10 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	{
 	  db_value_clear (&(value_list[i]));
 	}
-      FREE_MEM (value_list);
+      if (value_list != value_inline)
+	{
+	  FREE_MEM (value_list);
+	}
     }
 
   if (*clt_cache_reusable == TRUE)
@@ -2409,7 +2459,10 @@ execute_error:
 	{
 	  db_value_clear (&(value_list[i]));
 	}
-      FREE_MEM (value_list);
+      if (value_list != value_inline)
+	{
+	  FREE_MEM (value_list);
+	}
     }
   return err_code;
 }
@@ -2483,7 +2536,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
   db_rewind_statement (session);
   if (!srv_handle->auto_commit_mode && db_statement_count (session) > 1)
     {
-      static unsigned long long savepoint_count = 0;
+      static CAS_TLS unsigned long long savepoint_count = 0;	/* a name is a transaction's: the session's count */
 
       snprintf (savepoint, BROKER_PATH_MAX, "__MSS$%20lld__", savepoint_count++);
       db_savepoint_transaction (savepoint);
@@ -4518,6 +4571,19 @@ int
 make_bind_value (int num_bind, int argc, void **argv, DB_VALUE ** ret_val, T_NET_BUF * net_buf, char desired_type,
 		 bool typed_null)
 {
+  return make_bind_value_into (num_bind, argc, argv, NULL, 0, ret_val, net_buf, desired_type, typed_null);
+}
+
+/*
+ * make_bind_value_into () - make_bind_value () that fills the caller's array while the values fit
+ *   inline_values(in): array of inline_cap values, or NULL
+ *
+ * Note: the caller frees *ret_val when it is not inline_values.
+ */
+static int
+make_bind_value_into (int num_bind, int argc, void **argv, DB_VALUE * inline_values, int inline_cap,
+		      DB_VALUE ** ret_val, T_NET_BUF * net_buf, char desired_type, bool typed_null)
+{
   DB_VALUE *value_list = NULL;
   int i, type_idx, val_idx;
   int err_code;
@@ -4529,10 +4595,17 @@ make_bind_value (int num_bind, int argc, void **argv, DB_VALUE ** ret_val, T_NET
       return ERROR_INFO_SET (CAS_ER_NUM_BIND, CAS_ERROR_INDICATOR);
     }
 
-  value_list = (DB_VALUE *) MALLOC (sizeof (DB_VALUE) * num_bind);
-  if (value_list == NULL)
+  if (inline_values != NULL && num_bind <= inline_cap)
     {
-      return ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+      value_list = inline_values;
+    }
+  else
+    {
+      value_list = (DB_VALUE *) MALLOC (sizeof (DB_VALUE) * num_bind);
+      if (value_list == NULL)
+	{
+	  return ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+	}
     }
 
   memset (value_list, 0, sizeof (DB_VALUE) * num_bind);
@@ -4548,7 +4621,10 @@ make_bind_value (int num_bind, int argc, void **argv, DB_VALUE ** ret_val, T_NET
 	    {
 	      db_value_clear (&(value_list[i]));
 	    }
-	  FREE_MEM (value_list);
+	  if (value_list != inline_values)
+	    {
+	      FREE_MEM (value_list);
+	    }
 	  return err_code;
 	}
     }
@@ -5276,6 +5352,11 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	int val_size;
 	bool is_composed = false;
 	int composed_size;
+	/* looked up once for the value: every lookup reads the session's intl_collation parameter */
+	const int client_coll = lang_get_client_collation ();
+	const INTL_CODESET client_cs = lang_get_collation (client_coll)->codeset;
+
+	assert (client_cs == lang_get_client_charset ());
 
 	net_arg_get_str (&value, &val_size, net_value);
 
@@ -5283,7 +5364,7 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	assert (val_size > 0 && value[val_size - 1] == '\0');
 	val_size--;
 
-	if (intl_check_string (value, val_size, &invalid_pos, lang_get_client_charset ()) != INTL_UTF8_VALID)
+	if (intl_check_string (value, val_size, &invalid_pos, client_cs) != INTL_UTF8_VALID)
 	  {
 	    char msg[12];
 	    off_t p = invalid_pos != NULL ? (invalid_pos - value) : 0;
@@ -5291,7 +5372,7 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	    return ERROR_INFO_SET_WITH_MSG (ER_INVALID_CHAR, DBMS_ERROR_INDICATOR, msg);
 	  }
 
-	if (lang_get_client_charset () == INTL_CODESET_UTF8
+	if (client_cs == INTL_CODESET_UTF8
 	    && unicode_string_need_compose (value, val_size, &composed_size, lang_get_generic_unicode_norm ()))
 	  {
 	    char *composed = NULL;
@@ -5331,9 +5412,8 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	  }
 	else
 	  {
-	    err_code =
-	      db_make_char (&db_val, -1, value, val_size, lang_get_client_charset (), lang_get_client_collation ());
-	    db_string_put_cs_and_collation (&db_val, lang_get_client_charset (), lang_get_client_collation ());
+	    err_code = db_make_char (&db_val, -1, value, val_size, client_cs, client_coll);
+	    db_string_put_cs_and_collation (&db_val, client_cs, client_coll);
 	    db_val.need_clear = is_composed;
 	  }
       }
@@ -5724,6 +5804,13 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 
   if (desired_type == DB_TYPE_NULL || coercion_flag == FALSE)
     {
+      if (!db_val.need_clear && TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (&db_val)))
+	{
+	  /* the string stays in the request body, which outlives every use of the bind value (cas_dispatch.c); who
+	   * keeps the value longer copies it (pt_set_host_variables ()) */
+	  *out_val = db_val;
+	  return data_size;
+	}
       db_value_clone (&db_val, out_val);
     }
   else
@@ -6636,7 +6723,11 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
 	  }
 
 	if (fetch_flag)
-	  db_set_free (set);
+	  {
+	    db_set_free (set);
+	    /* the caller clears the value too: in the server another session may have the freed reference by then */
+	    db_make_null (val);
+	  }
       }
       break;
 
@@ -8730,11 +8821,11 @@ prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_R
 	   *   precision = 0;
 	   */
 
-	  if (shm_appl->max_string_length >= 0)
+	  if (CAS_SHM_CFG (max_string_length) >= 0)
 	    {
-	      if (precision < 0 || precision > shm_appl->max_string_length)
+	      if (precision < 0 || precision > CAS_SHM_CFG (max_string_length))
 		{
-		  precision = shm_appl->max_string_length;
+		  precision = CAS_SHM_CFG (max_string_length);
 		}
 	    }
 
@@ -11870,11 +11961,11 @@ ux_make_out_rs (DB_BIGINT query_id, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 	}
 
 
-      if (shm_appl->max_string_length >= 0)
+      if (CAS_SHM_CFG (max_string_length) >= 0)
 	{
-	  if (precision < 0 || precision > shm_appl->max_string_length)
+	  if (precision < 0 || precision > CAS_SHM_CFG (max_string_length))
 	    {
-	      precision = shm_appl->max_string_length;
+	      precision = CAS_SHM_CFG (max_string_length);
 	    }
 	}
 
@@ -11899,10 +11990,10 @@ static int
 get_client_result_cache_lifetime (DB_SESSION * session, int stmt_id)
 {
   bool jdbc_cache_is_hint;
-  int jdbc_cache_life_time = shm_appl->jdbc_cache_life_time;
+  int jdbc_cache_life_time = CAS_SHM_CFG (jdbc_cache_life_time);
   int isolation_level;
 
-  if (shm_appl->jdbc_cache == 0 || db_get_statement_type (session, stmt_id) != CUBRID_STMT_SELECT)
+  if (CAS_SHM_CFG (jdbc_cache) == 0 || db_get_statement_type (session, stmt_id) != CUBRID_STMT_SELECT)
     {
       return -1;
     }
@@ -11916,7 +12007,7 @@ get_client_result_cache_lifetime (DB_SESSION * session, int stmt_id)
 
   jdbc_cache_is_hint = db_get_jdbccachehint (session, stmt_id, &jdbc_cache_life_time);
 
-  if (shm_appl->jdbc_cache_only_hint && !jdbc_cache_is_hint)
+  if (CAS_SHM_CFG (jdbc_cache_only_hint) && !jdbc_cache_is_hint)
     {
       return -1;
     }
@@ -11963,7 +12054,7 @@ ux_auto_commit (T_NET_BUF * net_buf, T_REQ_INFO * req_info)
     }
 
   tran_timeout =
-    ut_check_timeout (&tran_start_time, NULL, shm_appl->long_transaction_time, &elapsed_sec, &elapsed_msec);
+    ut_check_timeout (&tran_start_time, NULL, CAS_SHM_CFG (long_transaction_time), &elapsed_sec, &elapsed_msec);
   if (tran_timeout >= 0)
     {
       as_info->num_long_transactions %= MAX_DIAG_DATA_VALUE;
@@ -12448,17 +12539,17 @@ encode_ext_type_to_short (T_BROKER_VERSION client_version, unsigned char cas_typ
 //
 /* Auto-commit owed by a statement that opened a stream session; the stream
  * END pays it once the transfer is done. */
-static bool stream_Deferred_auto_commit = false;
+static CAS_TLS bool stream_Deferred_auto_commit = false;
 
 /* the auto-commit a release owed while an upload was open, for the upload's close to settle */
-static bool stream_Release_commit_owed = false;
+static CAS_TLS bool stream_Release_commit_owed = false;
 
 /* An upload (a kind whose END finishes no statement) does no work in the transaction: its bytes go to the session.
  * Given up -- refused, or aborted -- it would leave the connection marked in a transaction with nothing to end it,
  * so the connection returns to the status it had before the upload opened. */
-static int stream_Status_before_request = CON_STATUS_OUT_TRAN;
-static int stream_Status_before_upload = -1;	/* while a driver-opened upload is open */
-static int stream_Status_to_restore = -1;
+static CAS_TLS int stream_Status_before_request = CON_STATUS_OUT_TRAN;
+static CAS_TLS int stream_Status_before_upload = -1;	/* while a driver-opened upload is open */
+static CAS_TLS int stream_Status_to_restore = -1;
 
 static bool
 do_commit_after_execute (const t_srv_handle & server_handle)
@@ -12655,7 +12746,7 @@ ux_stream_result_set_commit (T_REQ_INFO * req_info)
 
 /* What the SQL-log line at an upload's end reports, counted from its open. A stream a statement opened logs kind -1:
  * only its client half knows the kind, and the log names the statement already. */
-static struct
+static CAS_TLS struct
 {
   bool open;
   int kind;

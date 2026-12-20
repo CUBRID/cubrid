@@ -37,6 +37,7 @@
 
 extern HL_HEAPID db_create_workspace_heap (void);
 extern void db_destroy_workspace_heap (void);
+extern size_t db_workspace_heap_size (void);
 
 extern void db_ws_free (void *obj);
 extern void *db_ws_alloc (size_t bytes);

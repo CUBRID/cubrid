@@ -68,6 +68,7 @@
 #include "broker_env_def.h"
 #include "broker_process_size.h"
 #include "broker_admin_pub.h"
+#include "broker_direct.h"
 #include "broker_filename.h"
 #include "broker_error.h"
 #include "cas_sql_log2.h"
@@ -645,6 +646,13 @@ admin_add_cmd (int master_shm_id, const char *broker)
       uw_shm_detach (shm_br);
       return 0;
     }
+  if (shm_br->br_info[br_index].direct_handoff == ON)
+    {
+      sprintf (admin_err_msg, "Cannot add an appl server: broker [%s] hands its connections to the database server",
+	       broker);
+      uw_shm_detach (shm_br);
+      return -1;
+    }
 
   if (shm_br->br_info[br_index].auto_add_appl_server == ON)
     {
@@ -734,6 +742,12 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
     {
       uw_shm_detach (shm_br);
       return 0;
+    }
+  if (shm_br->br_info[br_index].direct_handoff == ON)
+    {
+      sprintf (admin_err_msg,
+	       "Cannot restart an appl server: broker [%s] hands its connections to the database server\n", broker);
+      goto restart_error;
     }
 
   shm_appl = (T_SHM_APPL_SERVER *) uw_shm_open (appl_shm_key, SHM_APPL_SERVER, SHM_MODE_ADMIN);
@@ -924,6 +938,13 @@ admin_drop_cmd (int master_shm_id, const char *broker)
     {
       uw_shm_detach (shm_br);
       return 0;
+    }
+  if (shm_br->br_info[br_index].direct_handoff == ON)
+    {
+      sprintf (admin_err_msg, "Cannot drop an appl server: broker [%s] hands its connections to the database server",
+	       broker);
+      uw_shm_detach (shm_br);
+      return -1;
     }
 
   shm_appl_server = (T_SHM_APPL_SERVER *) uw_shm_open (appl_shm_key, SHM_APPL_SERVER, SHM_MODE_ADMIN);
@@ -1209,6 +1230,63 @@ admin_off_cmd (int master_shm_id, const char *broker_name)
   return 0;
 }
 
+#if !defined (WINDOWS)
+/*
+ * admin_session_control () - ask a DIRECT_HANDOFF broker to give its conf to its sessions, or to reset them
+ *   return: 0, or -1 with admin_err_msg set
+ *   shm_key(in): the broker's appl shm key, which names its session control socket
+ *   op(in): BRD_CONTROL_CONFIG, BRD_CONTROL_RESET or BRD_CONTROL_SESSION_LOG
+ *   session_log(in): what BRD_CONTROL_SESSION_LOG changes; NULL with another op
+ */
+static int
+admin_session_control (int shm_key, unsigned int op, const BRD_CONTROL_SESSION_LOG_BODY * session_log)
+{
+  char directory[BROKER_PATH_MAX];
+  struct sockaddr_un address;
+  struct timeval timeout = { 60, 0 };
+  int fd, result = -1;
+
+  memset (&address, 0, sizeof (address));
+  address.sun_family = AF_UNIX;
+  get_cubrid_file (FID_SOCK_DIR, directory, sizeof (directory));
+  if ((size_t) snprintf (address.sun_path, sizeof (address.sun_path), BRD_CONTROL_SOCKET_FORMAT, directory, shm_key)
+      >= sizeof (address.sun_path))
+    {
+      sprintf (admin_err_msg, "The broker's session control socket path is too long");
+      return -1;
+    }
+  fd = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    {
+      sprintf (admin_err_msg, "Cannot open the broker's session control socket: %s", strerror (errno));
+      return -1;
+    }
+  (void) setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (timeout));
+  (void) setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof (timeout));
+  if (connect (fd, (struct sockaddr *) &address, sizeof (address)) != 0
+      || send (fd, &op, sizeof (op), MSG_NOSIGNAL) != (ssize_t) sizeof (op)
+      || (session_log != NULL
+	  && send (fd, session_log, sizeof (*session_log), MSG_NOSIGNAL) != (ssize_t) sizeof (*session_log))
+      || recv (fd, &result, sizeof (result), MSG_WAITALL) != (ssize_t) sizeof (result))
+    {
+      sprintf (admin_err_msg, "The broker did not answer on its session control socket: %s", strerror (errno));
+      result = -1;
+    }
+  else if (result < 0)
+    {
+      /* the shared memory holds the new value: sessions handed over from now on have it */
+      sprintf (admin_err_msg, "A database server did not answer: some sessions keep the previous setting");
+    }
+  else if (session_log != NULL && result == 0)
+    {
+      sprintf (admin_err_msg, "Invalid cas number : %d", session_log->log_index);
+      result = -1;
+    }
+  close (fd);
+  return result < 0 ? -1 : 0;
+}
+#endif /* !WINDOWS */
+
 int
 admin_reset_cmd (int master_shm_id, const char *broker_name)
 {
@@ -1260,6 +1338,17 @@ admin_reset_cmd (int master_shm_id, const char *broker_name)
       uw_shm_detach (shm_br);
       return -1;
     }
+
+#if !defined (WINDOWS)
+  if (shm_br->br_info[br_index].direct_handoff == ON)
+    {
+      /* no CAS to flag: the broker tells the servers that hold its sessions */
+      int result = admin_session_control (shm_br->br_info[br_index].appl_server_shm_id, BRD_CONTROL_RESET, NULL);
+
+      uw_shm_detach (shm_br);
+      return result;
+    }
+#endif /* !WINDOWS */
 
   shm_as_p =
     (T_SHM_APPL_SERVER *) uw_shm_open (shm_br->br_info[br_index].appl_server_shm_id, SHM_APPL_SERVER, SHM_MODE_ADMIN);
@@ -1851,6 +1940,74 @@ getid_error:
   return -1;
 }
 
+#if !defined (WINDOWS)
+/*
+ * admin_session_log_change () - broker_changer <broker> <N> SQL_LOG <mode>: the session of a
+ *                               DIRECT_HANDOFF broker that writes <broker>_<N>.sql.log takes the mode, until the
+ *                               broker's SQL_LOG setting changes
+ *   return: 0, or -1 with admin_err_msg set
+ */
+int
+admin_session_log_change (int master_shm_id, const char *br_name, int log_index,
+			  const char *conf_name, const char *conf_value)
+{
+  BRD_CONTROL_SESSION_LOG_BODY body;
+  T_SHM_BROKER *shm_br;
+  int i, shm_key = 0, result;
+
+  if (strcasecmp (conf_name, "SQL_LOG") != 0)
+    {
+      sprintf (admin_err_msg, "Only SQL_LOG is changed for one session");
+      return -1;
+    }
+  memset (&body, 0, sizeof (body));
+  body.sql_log_mode = conf_get_value_sql_log_mode (conf_value);
+  if (body.sql_log_mode < 0)
+    {
+      sprintf (admin_err_msg, "invalid value : %s", conf_value);
+      return -1;
+    }
+  body.log_index = log_index;
+
+  shm_br = (T_SHM_BROKER *) uw_shm_open (master_shm_id, SHM_BROKER, SHM_MODE_ADMIN);
+  if (shm_br == NULL)
+    {
+      sprintf (admin_err_msg, "Broker is not started.");
+      return -1;
+    }
+  for (i = 0; i < shm_br->num_broker; i++)
+    {
+      if (strcasecmp (br_name, shm_br->br_info[i].name) == 0)
+	{
+	  break;
+	}
+    }
+  if (i == shm_br->num_broker)
+    {
+      sprintf (admin_err_msg, "Cannot find Broker [%s]", br_name);
+    }
+  else if (shm_br->br_info[i].service_flag == OFF)
+    {
+      sprintf (admin_err_msg, "Broker [%s] is not running.", br_name);
+    }
+  else if (shm_br->br_info[i].direct_handoff != ON)
+    {
+      sprintf (admin_err_msg, "Broker [%s] is not a DIRECT_HANDOFF broker: it has no sessions", br_name);
+    }
+  else
+    {
+      shm_key = shm_br->br_info[i].appl_server_shm_id;
+    }
+  uw_shm_detach (shm_br);
+  if (shm_key == 0)
+    {
+      return -1;
+    }
+  result = admin_session_control (shm_key, BRD_CONTROL_SESSION_LOG, &body);
+  return result;
+}
+#endif /* !WINDOWS */
+
 int
 admin_conf_change (int master_shm_id, const char *br_name, const char *conf_name, const char *conf_value, int as_number)
 {
@@ -1923,6 +2080,12 @@ admin_conf_change (int master_shm_id, const char *br_name, const char *conf_name
 	}
     }
 
+  if (br_info_p->direct_handoff == ON && as_number > 0)
+    {
+      sprintf (admin_err_msg, "A DIRECT_HANDOFF broker has no CAS: the setting is changed for the whole broker");
+      goto set_conf_error;
+    }
+
   if (strcasecmp (conf_name, "SQL_LOG") == 0)
     {
       char sql_log_mode;
@@ -1933,6 +2096,7 @@ admin_conf_change (int master_shm_id, const char *br_name, const char *conf_name
 	  sprintf (admin_err_msg, "invalid value : %s", conf_value);
 	  goto set_conf_error;
 	}
+      shm_as_p->sql_log_change_count++;
 
       if (br_info_p->shard_flag == ON)
 	{
@@ -2113,6 +2277,24 @@ admin_conf_change (int master_shm_id, const char *br_name, const char *conf_name
 
       br_info_p->cas_rctime = rctime;
       shm_as_p->cas_rctime = rctime;
+    }
+  else if (strcasecmp (conf_name, "SQL_LOG_USER") == 0 || strcasecmp (conf_name, "SQL_LOG_CLIENT_IP") == 0)
+    {
+      bool is_user = strcasecmp (conf_name, "SQL_LOG_USER") == 0;
+
+      if (br_info_p->direct_handoff != ON)
+	{
+	  sprintf (admin_err_msg, "%s is a setting of a DIRECT_HANDOFF broker", conf_name);
+	  goto set_conf_error;
+	}
+      if (strlen (conf_value) >= SQL_LOG_LIST_MAX)
+	{
+	  sprintf (admin_err_msg, "value is too long : %s", conf_name);
+	  goto set_conf_error;
+	}
+      strcpy (is_user ? br_info_p->sql_log_user : br_info_p->sql_log_client_ip, conf_value);
+      strcpy (is_user ? shm_as_p->sql_log_user : shm_as_p->sql_log_client_ip, conf_value);
+      shm_as_p->sql_log_change_count++;
     }
   else if (strcasecmp (conf_name, "SQL_LOG_MAX_SIZE") == 0)
     {
@@ -2711,6 +2893,14 @@ admin_conf_change (int master_shm_id, const char *br_name, const char *conf_name
       goto set_conf_error;
     }
 
+#if !defined (WINDOWS)
+  if (br_info_p->direct_handoff == ON
+      && admin_session_control (br_info_p->appl_server_shm_id, BRD_CONTROL_CONFIG, NULL) < 0)
+    {
+      goto set_conf_error;
+    }
+#endif /* !WINDOWS */
+
   if (shm_proxy_p)
     {
       uw_shm_detach (shm_proxy_p);
@@ -3301,6 +3491,15 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
 		  goto end;
 		}
 	    }
+	}
+    }
+  else if (br_info->direct_handoff == ON)
+    {
+      /* stage B1 (#117): no CAS pool — connections are handed off to the
+       * database server; slots exist only as the broker's admission count */
+      for (i = 0; i < br_info->appl_server_max_num; i++)
+	{
+	  CON_STATUS_LOCK_INIT (&(shm_appl->as_info[i]));
 	}
     }
   else

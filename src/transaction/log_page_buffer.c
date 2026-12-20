@@ -116,9 +116,6 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-#if defined(CS_MODE)
-#error "Does not belong to cs module"
-#endif
 
 #if !defined(SERVER_MODE)
 #define pthread_mutex_init(a, b)
@@ -2871,9 +2868,7 @@ logpb_writev_append_pages (THREAD_ENTRY * thread_p, LOG_PAGE ** to_flush, DKNPAG
 
   enc_pgptr = (LOG_PAGE *) PTR_ALIGN (enc_pgbuf, MAX_ALIGNMENT);
 
-#if !defined (CS_MODE)
   write_mode = dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
-#endif
 
   /* In this point, flush buffer cannot be replaced by trans. So, bufptr's pageid and phy_pageid are not changed. */
   if (npages > 0)
@@ -3382,6 +3377,7 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   LOGWR_INFO *writer_info = log_Gl.writer_info;
   LOGWR_ENTRY *entry = NULL;
   THREAD_ENTRY *wait_thread_p = NULL;
+  bool fetched_writer = false;	/* a waiting log writer was woken: the unit tests' step site */
 #endif /* SERVER_MODE */
 
   assert (LOG_CS_OWN_WRITE_MODE (thread_p));
@@ -3625,6 +3621,7 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 	{
 	  if (entry->status == LOGWR_STATUS_WAIT)
 	    {
+	      fetched_writer = true;
 	      wait_thread_p = entry->thread_p;
 	      assert (wait_thread_p != thread_p);
 
@@ -12042,6 +12039,13 @@ logpb_delete (THREAD_ENTRY * thread_p, VOLID num_perm_vols, const char *db_fulln
 
   /* Destroy DWB, if still exists. */
   fileio_make_dwb_name (vol_fullname, log_Path, log_Prefix);
+  if (fileio_is_volume_exist (vol_fullname))
+    {
+      fileio_unformat (thread_p, vol_fullname);
+    }
+
+  /* the crash block record: a database created again under this name starts without its lines */
+  fileio_make_crash_block_name (vol_fullname, log_Path, log_Prefix);
   if (fileio_is_volume_exist (vol_fullname))
     {
       fileio_unformat (thread_p, vol_fullname);

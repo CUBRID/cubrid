@@ -1,0 +1,12 @@
+Ignore user-specified names when loading objects for all object types
+(--no-user-specified-name: enabled, unload version < N).
+Start schema loading.
+Total N statements executed.Total N statements executed.
+Schema loading from OUT/ld/sch-nous finished.
+Statistics for Catalog classes have been updated.
+Start object loading.
+ltN N instances committed
+Total N object(s) inserted, N object(s) failed.
+*** Updating class statistics ***
+Class dba.ltN
+*** Closing the database ***

@@ -92,6 +92,8 @@ namespace cubthread
       bool has_queued_tasks_at_worker_limit (void) const;
       // true if the core that core_hash maps to still has work that could not be dispatched
       bool has_queued_task_on_core (std::size_t core_hash) const;
+      // the slot pool of the core that core_hash maps to, for a thread that runs a request outside the pool
+      concurrency_slot_pool *get_slot_pool (std::size_t core_hash);
 
       void check_progress (void);
 
@@ -690,6 +692,18 @@ namespace cubthread
   }
 
   template <stats_t Stats>
+  concurrency_slot_pool *
+  worker_pool_elastic<Stats>::get_slot_pool (std::size_t core_hash)
+  {
+    if (!m_initialized.load (std::memory_order_acquire) || this->m_cores.empty ())
+      {
+	return nullptr;
+      }
+
+    return &static_cast<core_elastic *> (this->m_cores[core_hash % this->m_cores.size ()].get ())->m_slots;
+  }
+
+  template <stats_t Stats>
   void
   worker_pool_elastic<Stats>::check_progress (void)
   {
@@ -1071,9 +1085,11 @@ namespace cubthread
 	return typename progress_tracker::decision {};
       }
 
-    completed_task_count = m_completed_task_count;
-    bool has_aged_queued_task = has_aged_regular_task_unlocked (now);
-    auto decision = tracker.observe (now, has_waiting_work (ulock), m_completed_task_count, has_aged_queued_task,
+    // a request an outside thread finished is progress (has_waiting_work () counts the one it waits to start)
+    completed_task_count = m_completed_task_count + m_slots.get_completed_request_count ();
+    bool has_aged_queued_task = has_aged_regular_task_unlocked (now)
+				|| m_slots.has_aged_request_waiter (now, QUEUED_TASK_WAIT_TIMEOUT);
+    auto decision = tracker.observe (now, has_waiting_work (ulock), completed_task_count, has_aged_queued_task,
 				     has_retirable_regular_worker_unlocked ());
     decision.request_worker_expansion = has_unstaffed_regular_task_unlocked (now);
     return decision;
@@ -1086,7 +1102,7 @@ namespace cubthread
     std::unique_lock<std::mutex> ulock (this->m_core_mutex);
 
     if (!this->m_parent_pool->is_running () || !has_waiting_work (ulock)
-	|| m_completed_task_count != completed_task_count)
+	|| m_completed_task_count + m_slots.get_completed_request_count () != completed_task_count)
       {
 	return false;
       }
@@ -1100,7 +1116,8 @@ namespace cubthread
   {
     std::unique_lock<std::mutex> ulock (this->m_core_mutex);
 
-    if (!this->m_parent_pool->is_running () || !has_aged_regular_task_unlocked (now))
+    if (!this->m_parent_pool->is_running ()
+	|| (!has_aged_regular_task_unlocked (now) && !m_slots.has_aged_request_waiter (now, QUEUED_TASK_WAIT_TIMEOUT)))
       {
 	return false;
       }

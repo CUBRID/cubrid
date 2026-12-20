@@ -110,10 +110,6 @@ static TZ_REGION tz_Region_system;
  * thread of unloaddb, so reads that of the main client.
  */
 static TZ_REGION tz_Region_session;
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-static CUB_THREAD_LOCAL TZ_REGION tz_Region_sub_client_session;
-static CUB_THREAD_LOCAL bool tz_Region_sub_client_session_is_set = false;
-#endif
 #endif
 
 /*
@@ -792,14 +788,7 @@ tz_get_session_tz_region (TZ_REGION * tz_region)
 {
   TZ_REGION *session_tz_region;
 
-#if defined(CS_MODE)
-#if defined(MULTI_CONN_TO_A_SERVER)
-  if (tz_Region_sub_client_session_is_set)
-    {
-      *tz_region = tz_Region_sub_client_session;
-      return;
-    }
-#endif
+#if !defined (SERVER_MODE) && !defined (SA_MODE)
   session_tz_region = tz_get_client_tz_region_session ();
   *tz_region = *session_tz_region;
 #else /* SERVER or SA_MODE */
@@ -824,7 +813,7 @@ tz_get_session_tz_region (TZ_REGION * tz_region)
     {
       *tz_region = tz_Region_system;
     }
-#endif /* CS_MODE */
+#endif /* !SERVER_MODE && !SA_MODE */
 }
 
 /*
@@ -1664,7 +1653,7 @@ tz_utc_datetimetz_to_local_core (const DB_DATETIME * dt_utc, const TZ_ID * tz_id
       total_offset = tz_info.offset;
       if (total_offset == TZ_INVALID_OFFSET)
 	{
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 	  assert (BO_IS_SERVER_RESTARTED ());
 #endif
 	  err_status = ER_TZ_INTERNAL_ERROR;
@@ -2968,7 +2957,7 @@ tz_datetime_utc_conv_core (const DB_DATETIME * src_dt, TZ_DECODE_INFO * tz_info,
       total_offset_sec = tz_info->offset;
       if (total_offset_sec == TZ_INVALID_OFFSET)
 	{
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 	  assert (BO_IS_SERVER_RESTARTED ());
 #endif
 	  err_status = ER_TZ_INTERNAL_ERROR;
@@ -4069,7 +4058,7 @@ tz_explain_tz_id (const TZ_ID * tz_id, char *tzr, const int tzr_size, char *tzds
 
       if (tz_info.offset == TZ_INVALID_OFFSET)
 	{
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 	  assert (BO_IS_SERVER_RESTARTED ());
 #endif
 	  er_status = ER_TZ_INTERNAL_ERROR;
@@ -4820,30 +4809,6 @@ tz_get_client_tz_region_session (void)
 }
 #endif
 
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-/*
- * tz_get_sub_client_tz_region_session() - get a reference to the session timezone region of the sub-client of this
- *					   thread, to set it
- *
- * Returns: reference to the region of this thread, which this thread reads from now on instead of that of the process
- */
-TZ_REGION *
-tz_get_sub_client_tz_region_session (void)
-{
-  tz_Region_sub_client_session_is_set = true;
-  return &tz_Region_sub_client_session;
-}
-
-/*
- * tz_reset_sub_client_tz_region_session() - let this thread read the session timezone of the process again, as its
- *					     sub-client ends
- */
-void
-tz_reset_sub_client_tz_region_session (void)
-{
-  tz_Region_sub_client_session_is_set = false;
-}
-#endif
 
 /*
  * tz_get_server_tz_region_session() - get a reference to the session TZ_REGION
@@ -4888,7 +4853,7 @@ tz_get_server_tz_region_session (void)
 }
 #endif
 
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * tz_timezones_start_scan() - start scan function for 'SHOW TIMEZONES'
  *   return: NO_ERROR, or ER_code
@@ -5191,7 +5156,7 @@ tz_check_session_has_geographic_tz (void)
   return NO_ERROR;
 }
 
-#if !defined(SERVER_MODE)
+#if defined (SA_MODE)
 /*
  * put_timezone_checksum - Saves the timezone checksum into DB
  * return: error code
@@ -5214,7 +5179,7 @@ put_timezone_checksum (char *checksum)
 
   return err_status;
 }
-#endif /* SERVER_MODE */
+#endif /* SA_MODE */
 
 /*
  * check_timezone_compat - checks compatibility between a client timezone checksum and a server timezone checksum

@@ -26,6 +26,7 @@
 #include "thread_manager.hpp"
 #include "query_manager.h"
 #include "dblink_scan.h"
+#include "release_string.h"
 
 #include "xasl.h"
 
@@ -447,6 +448,36 @@ dblink_remote_is_cubrid (int conn_handle)
 }
 
 /*
+ * dblink_refuse_earlier_release () - refuse a CUBRID remote of an earlier release than this server
+ *   return: NO_ERROR, or ER_DBLINK with the error set
+ *   conn_handle(in): connection just opened
+ *
+ * Note: A remote that does not state its release is refused as well.  A vendor gateway is not a CUBRID
+ *   release and passes.
+ */
+static int
+dblink_refuse_earlier_release (int conn_handle)
+{
+  char remote_rel[64] = { 0, };
+  char errmsg[256];
+
+  if (!dblink_remote_is_cubrid (conn_handle))
+    {
+      return NO_ERROR;
+    }
+
+  if (cci_get_db_version (conn_handle, remote_rel, sizeof (remote_rel)) < 0 || rel_is_earlier_release (remote_rel))
+    {
+      snprintf (errmsg, sizeof (errmsg), "remote CUBRID %s is older than this server (%s)",
+		remote_rel[0] != '\0' ? remote_rel : "of an unknown release", rel_build_number ());
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, errmsg);
+      return ER_DBLINK;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * dblink_refuse_undeclared_codeset () - refuse a value that is not in the codeset declared to the remote
  *   return: ER_DBLINK
  *   dbval(in): value about to be bound
@@ -835,6 +866,13 @@ dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char
       if (conn_handle < 0)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
+	  return ER_DBLINK;
+	}
+
+      /* Only for a connection just created; a pooled one passed when it was opened. */
+      if (dblink_refuse_earlier_release (conn_handle) != NO_ERROR)
+	{
+	  (void) cci_disconnect (conn_handle, &err_buf);
 	  return ER_DBLINK;
 	}
 

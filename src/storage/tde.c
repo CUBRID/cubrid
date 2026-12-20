@@ -39,13 +39,11 @@
 #include <io.h>
 #endif /* WINDOWS */
 
-#if !defined(CS_MODE)
 #include "heap_file.h"
 #include "btree.h"
 #include "system_parameter.h"
 #include "boot_sr.h"
 #include "file_io.h"
-#endif /* !CS_MODE */
 
 #include "error_manager.h"
 #include "error_code.h"
@@ -68,7 +66,6 @@
   } while (0)
 #define restore_signals(old_mask) sigprocmask(SIG_SETMASK, &(old_mask), NULL)
 
-#if !defined(CS_MODE)
 TDE_CIPHER tde_Cipher;		/* global var for TDE Module */
 
 static OID tde_Keyinfo_oid = OID_INITIALIZER;	/* Location of keys */
@@ -1534,7 +1531,6 @@ exit:
   return err;
 }
 
-#endif /* !CS_MODE */
 
 /*
  * tde_create_mk () - Create a master key
@@ -1562,15 +1558,16 @@ tde_create_mk (unsigned char *master_key, time_t * created_time)
 /*
  * tde_print_mk () - Print a master key value
  *
+ * fp (in)            : where to print
  * master_key (out)   : Master key to print
  */
 void
-tde_print_mk (const unsigned char *master_key)
+tde_print_mk (FILE * fp, const unsigned char *master_key)
 {
   int i;
   for (i = 0; i < TDE_MASTER_KEY_LENGTH; i++)
     {
-      printf ("%02x", master_key[i]);
+      fprintf (fp, "%02x", master_key[i]);
     }
 }
 
@@ -1664,6 +1661,7 @@ exit:
  * tde_find_mk () - Find a master key in the master key file
  *
  * return               : Error code
+ * fp (in)              : where to print
  * vdes (in)            : Key file descriptor
  * mk_index (in)        : Index of the master key to find
  * master_key (out)     : The master key to add
@@ -1731,6 +1729,7 @@ exit:
  * tde_find_first_mk () - Find the first master key in the master key file
  *
  * return               : Error code
+ * fp (in)              : where to print
  * vdes (in)            : Key file descriptor
  * mk_index (out)       : Index of the master key first met
  * master_key (out)     : The master key to be found
@@ -1798,6 +1797,7 @@ exit:
  * tde_delete_mk () - Delete a master key in the master key file
  *
  * return               : Error code
+ * fp (in)              : where to print
  * vdes (in)            : Key file descriptor
  * mk_index (in)        : Index of the master key to delete
  */
@@ -1858,11 +1858,12 @@ exit:
  * tde_find_mk () - Dump master keys in a master key file
  *
  * return               : Error code
+ * fp (in)              : where to print
  * vdes (in)            : Key file descriptor
  * print_value (in)     : Wheter to print key value
  */
 int
-tde_dump_mks (int vdes, bool print_value)
+tde_dump_mks (FILE * fp, int vdes, bool print_value)
 {
   TDE_MK_FILE_ITEM item;
   int cnt_valid = 0;
@@ -1880,7 +1881,7 @@ tde_dump_mks (int vdes, bool print_value)
       return ER_FAILED;
     }
 
-  printf ("Keys Information: \n");
+  fprintf (fp, "Keys Information: \n");
 
   while (true)
     {
@@ -1897,21 +1898,21 @@ tde_dump_mks (int vdes, bool print_value)
 	{
 	  cnt_valid++;
 	  ctime_r (&item.created_time, ctime_buf);
-	  printf ("Key Index: %lu ", TDE_MK_FILE_ITEM_INDEX (location));
-	  printf ("created on %s", ctime_buf);
+	  fprintf (fp, "Key Index: %lu ", TDE_MK_FILE_ITEM_INDEX (location));
+	  fprintf (fp, "created on %s", ctime_buf);
 	  if (print_value)
 	    {
-	      printf ("Key: ");
-	      tde_print_mk (item.master_key);
-	      printf ("\n");
+	      fprintf (fp, "Key: ");
+	      tde_print_mk (fp, item.master_key);
+	      fprintf (fp, "\n");
 	    }
 	}
       location += TDE_MK_FILE_ITEM_SIZE;
     }
-  printf ("\n");
+  fprintf (fp, "\n");
 
 exit:
-  printf ("The number of keys: %d\n", cnt_valid);
+  fprintf (fp, "The number of keys: %d\n", cnt_valid);
 
 #if !defined(WINDOWS)
   restore_signals (old_mask);

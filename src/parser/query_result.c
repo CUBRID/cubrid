@@ -42,6 +42,8 @@
 #include "network_interface_cl.h"
 #include "transaction_cl.h"
 #include "dbtype.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 static int pt_find_size_from_dbtype (const DB_TYPE T_type);
 static int pt_arity_of_query_type (const DB_QUERY_TYPE * qt);
@@ -298,6 +300,12 @@ pt_report_to_ersys (const PARSER_CONTEXT * parser, const PT_ERROR_TYPE error_typ
       err = er_errid ();
       if (!ER_IS_LOCK_TIMEOUT_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err))
 	{
+	  if (error_node->info.error_msg.recursion_limit > 0)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MAX_RECURSION_SQL_DEPTH, 1,
+		      error_node->info.error_msg.recursion_limit);
+	      return;
+	    }
 	  switch (error_type)
 	    {
 	    case PT_SYNTAX:
@@ -365,6 +373,12 @@ pt_report_to_ersys_with_statement (PARSER_CONTEXT * parser, const PT_ERROR_TYPE 
       err = er_errid ();
       if (!ER_IS_LOCK_TIMEOUT_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err))
 	{
+	  if (error_node->info.error_msg.recursion_limit > 0)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MAX_RECURSION_SQL_DEPTH, 1,
+		      error_node->info.error_msg.recursion_limit);
+	      return;
+	    }
 	  switch (error_type)
 	    {
 	    case PT_SYNTAX:
@@ -1151,7 +1165,19 @@ pt_new_query_result_descriptor (PARSER_CONTEXT * parser, PT_NODE * query)
   r->type_cnt = degree;
   if (list_id)
     {
+      /* the cursor takes the first page over: list_id is freed just below, so a copy would only be freed again */
+      PAGE_PTR first_page = list_id->last_pgptr;
+
+      list_id->last_pgptr = NULL;
       failure = !cursor_open (&r->res.s.cursor_id, list_id, false, r->oid_included);
+      if (!failure)
+	{
+	  r->res.s.cursor_id.list_id.last_pgptr = first_page;
+	}
+      else if (first_page != NULL)
+	{
+	  cursor_free_first_page (first_page);
+	}
       /* free result, which was copied by open cursor operation! */
       cursor_free_self_list_id (list_id);
     }

@@ -69,6 +69,15 @@
 #include "shard_metadata.h"
 #include "util_func.h"
 #include "release_string.h"
+#if !defined (WINDOWS)
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include "broker_filename.h"
+#include "broker_direct.h"
+#define ADOPTION_PROTOCOL_ONLY
+#include "adoption.hpp"
+#endif
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -540,6 +549,12 @@ main (int argc, char **argv)
       return 3;
     }
 
+  if (argc == 2 && strcmp (argv[1], "--check-running") == 0)
+    {
+      uw_shm_detach (shm_br);
+      return 0;
+    }
+
   br_vector = (char *) malloc (shm_br->num_broker);
   if (br_vector == NULL)
     {
@@ -976,6 +991,114 @@ time2str (const time_t t, char *str)
   sprintf (str, "%02d:%02d:%02d", s_tm.tm_hour, s_tm.tm_min, s_tm.tm_sec);
 }
 
+#if !defined (WINDOWS)
+static int
+direct_row_cmp (const void *p1, const void *p2)
+{
+  return ((const cubconn::adoption::broker_status_row *) p1)->row.log_index
+    - ((const cubconn::adoption::broker_status_row *) p2)->row.log_index;
+}
+
+/*
+ * direct_status_rows () - ask a DIRECT_HANDOFF broker for the rows of its sessions
+ *   return: the number of rows in *rows_p (to be freed), in the order of their ids
+ *   shm_key(in): the broker's appl shm key, which names its session control socket
+ *
+ * A broker or a server that does not answer leaves its sessions out.
+ */
+static int
+direct_status_rows (int shm_key, cubconn::adoption::broker_status_row ** rows_p)
+{
+  char directory[BROKER_PATH_MAX];
+  struct sockaddr_un address;
+  struct timeval timeout = { 60, 0 };
+  unsigned int op = BRD_CONTROL_STATUS;
+  int fd, result = 0, count = 0;
+  cubconn::adoption::broker_status_row * rows = NULL;
+
+  *rows_p = NULL;
+  memset (&address, 0, sizeof (address));
+  address.sun_family = AF_UNIX;
+  get_cubrid_file (FID_SOCK_DIR, directory, sizeof (directory));
+  if ((size_t) snprintf (address.sun_path, sizeof (address.sun_path), BRD_CONTROL_SOCKET_FORMAT, directory, shm_key)
+      >= sizeof (address.sun_path))
+    {
+      return 0;
+    }
+  fd = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    {
+      return 0;
+    }
+  (void) setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (timeout));
+  (void) setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof (timeout));
+  if (connect (fd, (struct sockaddr *) &address, sizeof (address)) == 0
+      && send (fd, &op, sizeof (op), MSG_NOSIGNAL) == (ssize_t) sizeof (op)
+      && recv (fd, &result, sizeof (result), MSG_WAITALL) == (ssize_t) sizeof (result))
+    {
+      count = (result < 0) ? -(result + 1) : result;
+      if (count > 0 && count <= APPL_SERVER_NUM_LIMIT)
+	{
+	  rows = (cubconn::adoption::broker_status_row *) malloc (count * sizeof (*rows));
+	}
+      if (rows == NULL || recv (fd, rows, count * sizeof (*rows), MSG_WAITALL) != (ssize_t) (count * sizeof (*rows)))
+	{
+	  free (rows);
+	  rows = NULL;
+	  count = 0;
+	}
+    }
+  close (fd);
+  if (count > 0)
+    {
+      qsort (rows, count, sizeof (*rows), direct_row_cmp);
+    }
+  *rows_p = rows;
+  return count;
+}
+
+/* the CAS a session of a DIRECT_HANDOFF broker would have been: what appl_info_display () reads of it */
+static void
+direct_row_as_info (const cubconn::adoption::broker_status_row * r, T_APPL_SERVER_INFO * as_info_p)
+{
+  const cubconn::adoption::session_stat_row & row = r->row;
+
+  memset (as_info_p, 0, sizeof (*as_info_p));
+  as_info_p->service_flag = SERVICE_ON;
+  as_info_p->pid = r->server_pid;
+  as_info_p->uts_status = UTS_STATUS_BUSY;
+  as_info_p->con_status =
+    (row.status == cubconn::adoption::SESSION_CLOSE_WAIT) ? CON_STATUS_OUT_TRAN : CON_STATUS_IN_TRAN;
+  /* an empty log_msg in a transaction is CLIENT_WAIT */
+  if (row.status == cubconn::adoption::SESSION_BUSY)
+    {
+      snprintf (as_info_p->log_msg, sizeof (as_info_p->log_msg), "%s", row.sql[0] != '\0' ? row.sql : " ");
+    }
+  as_info_p->last_access_time = (time_t) (row.request_start != 0 ? row.request_start : row.connect_time);
+  as_info_p->last_connect_time = (time_t) row.connect_time;
+  as_info_p->transaction_start_time = (time_t) row.tran_start;
+  memcpy (as_info_p->cas_clt_ip, &row.client_ip, sizeof (as_info_p->cas_clt_ip));
+  snprintf (as_info_p->driver_version, sizeof (as_info_p->driver_version), "%s", row.client_version);
+  snprintf (as_info_p->database_name, sizeof (as_info_p->database_name), "%s", r->db_name);
+  snprintf (as_info_p->database_host, sizeof (as_info_p->database_host), "localhost");
+  as_info_p->num_connect_requests = 1;
+  as_info_p->num_requests_received = row.num_requests;
+  as_info_p->num_transactions_processed = row.num_transactions;
+  as_info_p->num_queries_processed = row.num_queries;
+  as_info_p->num_long_queries = row.num_long_queries;
+  as_info_p->num_long_transactions = row.num_long_transactions;
+  as_info_p->num_error_queries = row.num_errors;
+  as_info_p->num_select_queries = row.num_selects;
+  as_info_p->num_insert_queries = row.num_inserts;
+  as_info_p->num_update_queries = row.num_updates;
+  as_info_p->num_delete_queries = row.num_deletes;
+  as_info_p->num_query_replace_prepare = row.num_query_replace_prepare;
+  as_info_p->num_query_replace_execute = row.num_query_replace_execute;
+  as_info_p->num_query_replace_fallback = row.num_query_replace_fallback;
+  as_info_p->psize = (int) row.psize;
+}
+#endif /* !WINDOWS */
+
 static void
 appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index,
 		   APPL_MONITORING_ITEM * appl_mnt_old, time_t current_time, double elapsed_time)
@@ -1070,7 +1193,8 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
       print_value (FIELD_PSIZE, &(as_info_p->pdh_workset), FIELD_T_INT);
     }
 #else
-  psize = getsize (as_info_p->pid);
+  /* a session of a DIRECT_HANDOFF broker is no process: its PID is its server's, its size its session memory */
+  psize = (shm_br->br_info[br_index].direct_handoff == ON) ? as_info_p->psize : getsize (as_info_p->pid);
   print_value (FIELD_PSIZE, &psize, FIELD_T_INT);
 #endif
   print_value (FIELD_STATUS, get_status_string (as_info_p, shm_br->br_info[br_index].appl_server), FIELD_T_STRING);
@@ -1233,6 +1357,39 @@ appl_monitor (char *br_vector, double elapsed_time)
 	    {
 	      shard_flag = shm_appl->shard_flag;
 	      print_newline ();
+	      if (shm_br->br_info[i].direct_handoff == ON)
+		{
+		  /* no CAS: a row for each session, as the broker gathers them from the servers */
+		  cubconn::adoption::broker_status_row * rows = NULL;
+		  T_APPL_SERVER_INFO session_as_info;
+		  int row_count = direct_status_rows (shm_br->br_info[i].appl_server_shm_id, &rows);
+
+		  print_appl_header (false);
+		  current_time = time (NULL);
+		  appl_offset = 0;
+		  for (k = 0; k < i; k++)
+		    {
+		      appl_offset += shm_br->br_info[k].appl_server_max_num;
+		    }
+		  for (j = 0; j < row_count; j++)
+		    {
+		      /* the id is the N of the session's <broker>_<N>.sql.log */
+		      const int as_index = rows[j].row.log_index - 1;
+
+		      if (as_index < 0 || as_index >= shm_br->br_info[i].appl_server_max_num)
+			{
+			  continue;
+			}
+		      direct_row_as_info (&rows[j], &session_as_info);
+		      appl_info_display (shm_appl, &session_as_info, i, as_index,
+					 &(appl_mnt_olds[appl_offset + as_index]), current_time, elapsed_time);
+		    }
+		  free (rows);
+		  print_newline ();
+		  uw_shm_detach (shm_appl);
+		  shm_appl = NULL;
+		  continue;
+		}
 #if defined (WINDOWS)
 	      print_appl_header (shm_appl->use_pdh_flag);
 #else
@@ -1422,6 +1579,60 @@ set_monitor_items (BR_MONITORING_ITEM * mnt_items, T_BROKER_INFO * br_info_p, T_
   assert (mnt_type <= MONITOR_T_LAST);
 
   mnt_item_p = mnt_items;
+
+  if (br_info_p->direct_handoff == ON)
+    {
+      /* no CAS rows: the counters cub_broker keeps of its clients plus live sessions */
+      mnt_item_p->num_appl_server = shm_appl->brd_slots_used;
+      mnt_item_p->num_connect = shm_appl->brd_num_accepted;
+      mnt_item_p->num_connect_reject = shm_appl->brd_num_rejected;
+      mnt_item_p->num_request = shm_appl->brd_num_handoffs;
+      mnt_item_p->num_busy = shm_appl->brd_slots_used;
+#if !defined (WINDOWS)
+      {
+	cubconn::adoption::broker_status_row * rows = NULL;
+	int row_count = direct_status_rows (br_info_p->appl_server_shm_id, &rows);
+	UINT64 dml_sum;
+
+	/* query live rows first so any prior SESSION_END on the channel has updated brd_num_* */
+	mnt_item_p->num_tx = (UINT64) __atomic_load_n (&shm_appl->brd_num_tx, __ATOMIC_RELAXED);
+	mnt_item_p->num_qx = (UINT64) __atomic_load_n (&shm_appl->brd_num_qx, __ATOMIC_RELAXED);
+	mnt_item_p->num_lt = (UINT64) __atomic_load_n (&shm_appl->brd_num_lt, __ATOMIC_RELAXED);
+	mnt_item_p->num_lq = (UINT64) __atomic_load_n (&shm_appl->brd_num_lq, __ATOMIC_RELAXED);
+	mnt_item_p->num_eq = (UINT64) __atomic_load_n (&shm_appl->brd_num_eq, __ATOMIC_RELAXED);
+	mnt_item_p->num_select_query = (UINT64) __atomic_load_n (&shm_appl->brd_num_select, __ATOMIC_RELAXED);
+	mnt_item_p->num_insert_query = (UINT64) __atomic_load_n (&shm_appl->brd_num_insert, __ATOMIC_RELAXED);
+	mnt_item_p->num_update_query = (UINT64) __atomic_load_n (&shm_appl->brd_num_update, __ATOMIC_RELAXED);
+	mnt_item_p->num_delete_query = (UINT64) __atomic_load_n (&shm_appl->brd_num_delete, __ATOMIC_RELAXED);
+	mnt_item_p->num_qr_prepare = (UINT64) __atomic_load_n (&shm_appl->brd_num_qr_prepare, __ATOMIC_RELAXED);
+	mnt_item_p->num_qr_execute = (UINT64) __atomic_load_n (&shm_appl->brd_num_qr_execute, __ATOMIC_RELAXED);
+	mnt_item_p->num_qr_fallback = (UINT64) __atomic_load_n (&shm_appl->brd_num_qr_fallback, __ATOMIC_RELAXED);
+
+	for (i = 0; i < row_count; i++)
+	  {
+	    const cubconn::adoption::session_stat_row & row = rows[i].row;
+	    mnt_item_p->num_tx += (UINT64) row.num_transactions;
+	    mnt_item_p->num_qx += (UINT64) row.num_queries;
+	    mnt_item_p->num_lt += (UINT64) row.num_long_transactions;
+	    mnt_item_p->num_lq += (UINT64) row.num_long_queries;
+	    mnt_item_p->num_eq += (UINT64) row.num_errors;
+	    mnt_item_p->num_select_query += (UINT64) row.num_selects;
+	    mnt_item_p->num_insert_query += (UINT64) row.num_inserts;
+	    mnt_item_p->num_update_query += (UINT64) row.num_updates;
+	    mnt_item_p->num_delete_query += (UINT64) row.num_deletes;
+	    mnt_item_p->num_qr_prepare += (UINT64) row.num_query_replace_prepare;
+	    mnt_item_p->num_qr_execute += (UINT64) row.num_query_replace_execute;
+	    mnt_item_p->num_qr_fallback += (UINT64) row.num_query_replace_fallback;
+	  }
+	free (rows);
+
+	dml_sum = mnt_item_p->num_select_query + mnt_item_p->num_insert_query
+	  + mnt_item_p->num_update_query + mnt_item_p->num_delete_query;
+	mnt_item_p->num_others_query = (mnt_item_p->num_qx > dml_sum) ? (mnt_item_p->num_qx - dml_sum) : 0;
+      }
+#endif
+      return;
+    }
 
   mnt_item_p->num_appl_server = br_info_p->appl_server_num;
   for (i = 0; i < br_info_p->appl_server_max_num; i++)

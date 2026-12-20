@@ -1,0 +1,5 @@
+Start schema loading.
+'OUT/ld/sch-err' file does not have N lines.
+Error occurred during schema loading.
+Aborting current transaction... done.
+Restart loaddb with '-s OUT/ld/sch-err:N' option

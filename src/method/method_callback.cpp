@@ -24,7 +24,6 @@
 #include "pl_struct_compile.hpp"
 #include "method_query_util.hpp"
 #include "method_struct_oid_info.hpp"
-#include "method_schema_info.hpp"
 
 #include "parser.h"
 #include "db_session.h"
@@ -42,6 +41,14 @@
 #include "execute_statement.h"
 #include "schema_manager.h"
 #include "network_callback_cl.hpp"
+
+#include <algorithm>
+
+#if defined (SERVER_MODE)
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 using namespace cubpl;
 
@@ -173,7 +180,12 @@ namespace cubmethod
   }
 
   /* per thread, as the callback handler and the authentication context are */
+#if defined (SERVER_MODE)
+  /* a session is a thread in the server */
+  static thread_local callback_rights_scope *innermost_rights_scope = nullptr;
+#else
   static CUB_THREAD_LOCAL callback_rights_scope *innermost_rights_scope = nullptr;
+#endif
 
   callback_rights_scope::callback_rights_scope ()
     : m_outer (innermost_rights_scope)
@@ -334,11 +346,7 @@ namespace cubmethod
       }
 
 send:
-#if defined (CS_MODE)
-    xs_queue_send ();
-#else
     /* do nothing for SA_MODE */
-#endif
 
     /* The reply carries this callback's error to the routine, which may handle it. Left here, it would be taken for
      * the error of the callback this one is nested in, whose handler reads m_error_ctx when its own work returns. */
@@ -618,7 +626,12 @@ send:
   {
     if (m_oid_handler == nullptr)
       {
+#if defined (SERVER_MODE) && !defined (CUB_ADDRESS_SANITIZER)
+	/* memory_wrapper.hpp makes new the noexcept file/line form, which returns NULL */
+	m_oid_handler = new oid_handler (m_error_ctx);
+#else
 	m_oid_handler = new (std::nothrow) oid_handler (m_error_ctx);
+#endif
 	if (m_oid_handler == nullptr)
 	  {
 	    assert (false);
@@ -1379,7 +1392,11 @@ exit:
 	  }
       }
 
+#if defined (SERVER_MODE) && !defined (CUB_ADDRESS_SANITIZER)
+    query_handler *handler = new query_handler (m_error_ctx, idx);
+#else
     query_handler *handler = new (std::nothrow) query_handler (m_error_ctx, idx);
+#endif
     if (handler == nullptr)
       {
 	assert (false);
@@ -1394,6 +1411,7 @@ exit:
       {
 	m_query_handlers.push_back (handler);
       }
+    m_live_query_handlers++;
 
     return handler;
   }
@@ -1451,6 +1469,7 @@ exit:
 
 	    m_deferred_query_free_handler.push_back (m_query_handlers[id]);
 	    m_query_handlers[id] = nullptr;
+	    m_live_query_handlers--;
 	  }
 	else
 	  {
@@ -1462,6 +1481,15 @@ exit:
   void
   callback_handler::free_query_handle_all (bool is_free)
   {
+    /* every transaction end of a session comes here, most of them with no handle */
+    if (m_live_query_handlers == 0)
+      {
+	assert (std::all_of (m_query_handlers.begin (), m_query_handlers.end (), [] (const query_handler *h)
+	{
+	  return h == nullptr;
+	}));
+	return;
+      }
     for (int i = 0; i < (int) m_query_handlers.size(); i++)
       {
 	if (is_free)
@@ -1501,6 +1529,7 @@ exit:
 	  }
       }
     m_query_handlers.clear ();
+    m_live_query_handlers = 0;
 
     m_sql_handler_map.clear ();
     m_qid_handler_map.clear ();
@@ -1545,6 +1574,20 @@ exit:
   //////////////////////////////////////////////////////////////////////////
   // Global method callback handler interface
   //////////////////////////////////////////////////////////////////////////
+#if defined (SERVER_MODE)
+  /* the folded server: the handler is the session's (one CAS served one session); its query handles refer to the
+   * session's workspace */
+  callback_handler *
+  get_callback_handler (void)
+  {
+    client_session_context *ctx = csc_current ();
+    if (ctx->method_callback_handler == nullptr)
+      {
+	ctx->method_callback_handler = new callback_handler (100);
+      }
+    return ctx->method_callback_handler;
+  }
+#else
   /*
    * per-thread handler for multiple connections: the query handlers belong to the workspace of each thread.
    * It is allocated on first use and released by method_callback_final (). A thread_local object is not used,
@@ -1572,11 +1615,43 @@ exit:
 	handler = nullptr;
       }
   }
+#endif
+
+  bool
+  callback_handler::has_retained_resources () const
+  {
+    return !m_deferred_query_free_handler.empty () || !m_data_queue.empty () || m_live_query_handlers > 0;
+  }
 }
 
-/* called from boot_client_all_finalize() and boot_finalize_client_sub () before ws_final() */
+#if defined (SERVER_MODE)
+/* csc_teardown, in the session's bracket, before ws_final */
+void
+method_callback_session_final (void)
+{
+  client_session_context *ctx = csc_current ();
+  if (ctx->method_callback_handler != nullptr)
+    {
+      ctx->method_callback_handler->clear_all_query_handlers ();
+      delete ctx->method_callback_handler;
+      ctx->method_callback_handler = nullptr;
+    }
+}
+
+/* boot_client_all_finalize (): the bracket's session, if any */
+void
+method_callback_final (void)
+{
+  if (csc_bracket_is_active ())
+    {
+      method_callback_session_final ();
+    }
+}
+#else
+/* called from boot_client_all_finalize () before ws_final () */
 void
 method_callback_final (void)
 {
   cubmethod::destroy_callback_handler ();
 }
+#endif

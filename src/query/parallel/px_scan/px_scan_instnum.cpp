@@ -42,7 +42,6 @@
 
 namespace parallel_scan
 {
-#if !defined (SERVER_MODE)
   /* returns true if any TYPE_CONSTANT regu var in this subtree points at iv (the inst_num() value). */
   static bool regu_subtree_refs_instnum (REGU_VARIABLE *r, DB_VALUE *iv);
   static bool pred_refs_instnum (PRED_EXPR *p, DB_VALUE *iv);
@@ -214,7 +213,6 @@ namespace parallel_scan
       }
     return is_plain_instnum_buildlist (x, nullptr);
   }
-#endif /* !SERVER_MODE */
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
   instnum_mode

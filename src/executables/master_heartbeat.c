@@ -192,6 +192,10 @@ static void hb_remove_all_procs (HB_PROC_ENTRY * first);
 static HB_PROC_ENTRY *hb_return_proc_by_args (char *args);
 static HB_PROC_ENTRY *hb_return_proc_by_pid (int pid);
 static HB_PROC_ENTRY *hb_return_proc_by_fd (int sfd);
+static int hb_group_parse (const char *args, char *db_name, int db_name_size, char *name, int name_size);
+static HB_PROC_ENTRY *hb_return_server_proc (const char *db_name, bool registered);
+static bool hb_group_send (HB_PROC_ENTRY * server, int request, const char *args);
+static void hb_group_server_gone (HB_PROC_ENTRY * server);
 static void hb_proc_make_arg (char **arg, char *args);
 static HB_JOB_ARG *hb_deregister_process (HB_PROC_ENTRY * proc);
 #if defined (ENABLE_UNUSED_FUNCTION)
@@ -297,6 +301,10 @@ static HB_JOB_FUNC hb_resource_jobs[] = {
 
 #define HA_PROCESS_INFO_FORMAT_STRING    \
 	" HA-Process Info (master %d, state %s)\n"
+/* an HA thread group of a server: a log receiver or a log applier (see hb_group_parse ()) */
+#define HB_PROC_IS_GROUP(proc) \
+  ((proc)->type == HB_PTYPE_COPYLOGDB || (proc)->type == HB_PTYPE_APPLYLOGDB)
+
 #define HA_SERVER_PROCESS_FORMAT_STRING  \
 	"   Server %s (pid %d, state %s)\n"
 #define HA_COPYLOG_PROCESS_FORMAT_STRING \
@@ -1761,7 +1769,7 @@ hb_cluster_send_heartbeat_internal (struct sockaddr_in *saddr, socklen_t saddr_l
     }
 
   p = (char *) (hbp_header + 1);
-  p = or_pack_int (p, hb_Cluster->state);
+  OR_PUT_INT (p, hb_Cluster->state);
 
   hb_len = sizeof (HBP_HEADER) + OR_INT_SIZE;
 
@@ -1844,7 +1852,7 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 	HB_NODE_STATE_TYPE hb_state;
 
 	p = (char *) (hbp_header + 1);
-	or_unpack_int (p, &state);
+	state = OR_GET_INT (p);
 
 	hb_state = (HB_NODE_STATE_TYPE) state;
 
@@ -2977,7 +2985,8 @@ hb_resource_job_confirm_cleanup_all (HB_JOB_ARG * arg)
 
       if (proc->type != HB_PTYPE_SERVER)
 	{
-	  if (proc->pid > 0 && (kill (proc->pid, 0) == 0 || errno != ESRCH))
+	  /* an HA thread group ends with its server, which is shut down here too: its pid is that server's */
+	  if (!HB_PROC_IS_GROUP (proc) && proc->pid > 0 && (kill (proc->pid, 0) == 0 || errno != ESRCH))
 	    {
 	      kill (proc->pid, SIGKILL);
 
@@ -3175,6 +3184,46 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
       return;
     }
 
+  if (HB_PROC_IS_GROUP (proc))
+    {
+      /* an HA thread group is started by its server, once that server is registered (again) */
+      char db_name[HB_MAX_SZ_PROC_ARGS], name[HB_MAX_SZ_PROC_ARGS + PATH_MAX];
+      HB_PROC_ENTRY *server = NULL;
+
+      if (proc->state == HB_PSTATE_DEAD
+	  && hb_group_parse (proc->args, db_name, sizeof (db_name), name, sizeof (name)) != HB_PTYPE_MAX)
+	{
+	  server = hb_return_server_proc (db_name, true);
+	}
+      if (proc->state != HB_PSTATE_DEAD)
+	{
+	  /* started in the meantime */
+	  pthread_mutex_unlock (&hb_Resource->lock);
+	  free_and_init (arg);
+	  return;
+	}
+      if (server == NULL || !hb_group_send (server, SERVER_START_HA_GROUP, proc->args))
+	{
+	  pthread_mutex_unlock (&hb_Resource->lock);
+	  error = hb_resource_job_queue (HB_RJOB_PROC_START, arg, HB_JOB_TIMER_WAIT_A_SECOND);
+	  if (error != NO_ERROR)
+	    {
+	      assert (false);
+	      free_and_init (arg);
+	    }
+	  return;
+	}
+
+      snprintf (error_string, LINE_MAX, "(args:%s)", proc->args);
+      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2, "Restart the process", error_string);
+      proc->pid = server->pid;
+      proc->state = HB_PSTATE_STARTED;
+      gettimeofday (&proc->stime, NULL);
+      pthread_mutex_unlock (&hb_Resource->lock);
+      free_and_init (arg);
+      return;
+    }
+
   snprintf (error_string, LINE_MAX, "(args:%s)", proc->args);
   MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2, "Restart the process", error_string);
 
@@ -3267,7 +3316,8 @@ hb_resource_job_proc_dereg (HB_JOB_ARG * arg)
   rv = pthread_mutex_lock (&css_Master_socket_anchor_lock);
 #endif
   rv = pthread_mutex_lock (&hb_Resource->lock);
-  proc = hb_return_proc_by_pid (proc_arg->pid);
+  /* by its args: the HA thread groups of a server have the server's pid */
+  proc = hb_return_proc_by_args (proc_arg->args);
   if (proc == NULL)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "cannot find process entry. (unknown pid, pid:%d). \n", proc_arg->pid);
@@ -3307,6 +3357,12 @@ hb_resource_job_proc_dereg (HB_JOB_ARG * arg)
 		msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MASTER, MASTER_MSG_SERVER_STATUS),
 		sock_entq->name + 1, 0);
       css_process_start_shutdown (sock_entq, 0, buffer);
+    }
+  else if (HB_PROC_IS_GROUP (proc))
+    {
+      /* an HA thread group was told to stop when its entry was deregistered (hb_deregister_process). Its server
+       * tells its end (hb_resource_receive_group_notice), and a group whose server is gone goes with that
+       * server's connection (hb_group_server_gone). */
     }
   else
     {
@@ -3765,7 +3821,9 @@ hb_resource_job_confirm_dereg (HB_JOB_ARG * arg)
 #endif
 
   rv = pthread_mutex_lock (&hb_Resource->lock);
-  proc = hb_return_proc_by_pid (proc_arg->pid);
+  /* by its args: the HA thread groups of a server have the server's pid. The entry of a group that ended is
+   * gone already (hb_resource_receive_group_notice). */
+  proc = hb_return_proc_by_args (proc_arg->args);
   if (proc == NULL)
     {
       pthread_mutex_unlock (&hb_Resource->lock);
@@ -3797,9 +3855,18 @@ hb_resource_job_confirm_dereg (HB_JOB_ARG * arg)
 	  assert (proc->pid > 0);
 	  if (proc->pid > 0)
 	    {
+	      /* for an HA thread group that does not end this is its server: the group's threads cannot be ended
+	       * alone, and the server's restart gives back a state cub_master can start the group in */
 	      kill (proc->pid, SIGKILL);
 	    }
 	  retry = false;
+	  if (HB_PROC_IS_GROUP (proc))
+	    {
+	      /* its entry goes away with the server's connection (hb_group_server_gone) */
+	      pthread_mutex_unlock (&hb_Resource->lock);
+	      free_and_init (arg);
+	      return;
+	    }
 	}
     }
 
@@ -4067,7 +4134,8 @@ hb_return_proc_by_pid (int pid)
 
   for (proc = hb_Resource->procs; proc; proc = proc->next)
     {
-      if (proc->pid != pid)
+      /* a pid names a process: the HA thread groups of a server have its pid too */
+      if (proc->pid != pid || HB_PROC_IS_GROUP (proc))
 	{
 	  continue;
 	}
@@ -4075,6 +4143,271 @@ hb_return_proc_by_pid (int pid)
 
     }
   return NULL;
+}
+
+/*
+ * HA thread groups. A log receiver (copylogdb) or a log applier (applylogdb) entry is no process of its own: its
+ * threads run in the cub_server of its database on this node. cub_master asks that server to start and to stop
+ * the group on the server's connection, the server tells when the group began and when it ended, and the entry
+ * is found by its args (its pid is the server's).
+ */
+
+/*
+ * hb_group_parse () - what the args of an HA thread group say
+ *   return: HB_PTYPE_COPYLOGDB, HB_PTYPE_APPLYLOGDB, or HB_PTYPE_MAX when the args name no group
+ *   args(in): "cub_admin copylogdb -L <log path> -m <mode> <db>@<host>",
+ *             "cub_admin applylogdb -L <log path> --max-mem-size=<n> <db>@localhost"
+ *   db_name(out): the database whose server runs the group
+ *   name(out): the name the process list shows, "<db>@<host>:<log path>" as the process registered with
+ */
+static int
+hb_group_parse (const char *args, char *db_name, int db_name_size, char *name, int name_size)
+{
+  char buf[HB_MAX_SZ_PROC_ARGS];
+  char *tok, *save;
+  const char *log_path = NULL, *db_host = NULL;
+  int type = HB_PTYPE_MAX;
+  int i;
+
+  strncpy_bufsize (buf, args);
+  for (i = 0, tok = strtok_r (buf, " \t\n", &save); tok != NULL; i++, tok = strtok_r (NULL, " \t\n", &save))
+    {
+      if (i == 1)
+	{
+	  if (strcmp (tok, UTIL_COPYLOGDB) == 0)
+	    {
+	      type = HB_PTYPE_COPYLOGDB;
+	    }
+	  else if (strcmp (tok, UTIL_APPLYLOGDB) == 0)
+	    {
+	      type = HB_PTYPE_APPLYLOGDB;
+	    }
+	}
+      else if (strcmp (tok, "-L") == 0)
+	{
+	  log_path = strtok_r (NULL, " \t\n", &save);
+	}
+      else if (strcmp (tok, "-m") == 0 || strcmp (tok, "-S") == 0)
+	{
+	  (void) strtok_r (NULL, " \t\n", &save);
+	}
+      else if (i > 1 && tok[0] != '-')
+	{
+	  db_host = tok;
+	}
+    }
+  if (type == HB_PTYPE_MAX || log_path == NULL || db_host == NULL)
+    {
+      return HB_PTYPE_MAX;
+    }
+
+  snprintf (db_name, db_name_size, "%.*s", (int) strcspn (db_host, "@"), db_host);
+  snprintf (name, name_size, "%s:%s", db_host, log_path);
+
+  return type;
+}
+
+/*
+ * hb_return_server_proc () - the connected cub_server of a database
+ *   return: its entry or NULL
+ *   registered(in): only a server that is registered (a group is started in no other)
+ */
+static HB_PROC_ENTRY *
+hb_return_server_proc (const char *db_name, bool registered)
+{
+  HB_PROC_ENTRY *proc;
+  char buf[HB_MAX_SZ_PROC_ARGS];
+  char *tok, *save;
+
+  for (proc = hb_Resource->procs; proc; proc = proc->next)
+    {
+      if (proc->type != HB_PTYPE_SERVER || proc->conn == NULL || (registered && proc->state < HB_PSTATE_REGISTERED))
+	{
+	  continue;
+	}
+      /* "cub_server <db>" */
+      strncpy_bufsize (buf, proc->args);
+      tok = strtok_r (buf, " \t\n", &save);
+      tok = (tok != NULL) ? strtok_r (NULL, " \t\n", &save) : NULL;
+      if (tok != NULL && strcmp (tok, db_name) == 0)
+	{
+	  return proc;
+	}
+    }
+  return NULL;
+}
+
+/*
+ * hb_group_send () - ask a server to start or to stop one of its HA thread groups
+ *   return: false when the request did not go out
+ *   request(in): SERVER_START_HA_GROUP or SERVER_STOP_HA_GROUP
+ *
+ * The request and the group's args go in one send, under hb_Resource->lock.
+ */
+static bool
+hb_group_send_conn (CSS_CONN_ENTRY * conn, int request, const char *args)
+{
+  struct
+  {
+    int request;
+    char args[HB_MAX_SZ_PROC_ARGS];
+  } msg;
+
+  memset (&msg, 0, sizeof (msg));
+  msg.request = htonl (request);
+  strncpy_bufsize (msg.args, args);
+
+  return css_send_heartbeat_data (conn, (const char *) &msg, sizeof (msg)) == NO_ERRORS;
+}
+
+static bool
+hb_group_send (HB_PROC_ENTRY * server, int request, const char *args)
+{
+  return hb_group_send_conn (server->conn, request, args);
+}
+
+/*
+ * hb_group_server_gone () - a server's connection closed: its HA thread groups are gone with it
+ *   server(in): the server's entry
+ *
+ * A deregistered group's entry goes away. Any other is dead and is started again once the server is registered
+ * again.
+ */
+static void
+hb_group_server_gone (HB_PROC_ENTRY * server)
+{
+  HB_PROC_ENTRY *proc, *next;
+  HB_JOB_ARG *job_arg;
+  HB_RESOURCE_JOB_ARG *proc_arg;
+  char server_db[HB_MAX_SZ_PROC_ARGS], db_name[HB_MAX_SZ_PROC_ARGS], name[HB_MAX_SZ_PROC_ARGS + PATH_MAX];
+  char *tok, *save;
+
+  strncpy_bufsize (server_db, server->args);
+  tok = strtok_r (server_db, " \t\n", &save);
+  tok = (tok != NULL) ? strtok_r (NULL, " \t\n", &save) : NULL;
+  if (tok == NULL)
+    {
+      return;
+    }
+
+  for (proc = hb_Resource->procs; proc; proc = next)
+    {
+      next = proc->next;
+      if (!HB_PROC_IS_GROUP (proc)
+	  || hb_group_parse (proc->args, db_name, sizeof (db_name), name, sizeof (name)) == HB_PTYPE_MAX
+	  || strcmp (db_name, tok) != 0)
+	{
+	  continue;
+	}
+
+      if (proc->state == HB_PSTATE_DEREGISTERED)
+	{
+	  hb_Resource->num_procs--;
+	  hb_remove_proc (proc);
+	}
+      else if (proc->state != HB_PSTATE_DEAD)
+	{
+	  job_arg = (HB_JOB_ARG *) malloc (sizeof (HB_JOB_ARG));
+	  if (job_arg == NULL)
+	    {
+	      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HB_JOB_ARG));
+	      continue;
+	    }
+	  proc_arg = &(job_arg->resource_job_arg);
+	  proc_arg->pid = proc->pid;
+	  memcpy ((void *) &proc_arg->args[0], proc->args, sizeof (proc_arg->args));
+	  proc_arg->retries = 0;
+	  proc_arg->max_retries = prm_get_integer_value (PRM_ID_HA_MAX_PROCESS_START_CONFIRM);
+	  gettimeofday (&proc_arg->ftime, NULL);
+
+	  gettimeofday (&proc->ktime, NULL);
+	  proc->state = HB_PSTATE_DEAD;
+	  if (hb_resource_job_queue (HB_RJOB_PROC_START, job_arg, HB_JOB_TIMER_WAIT_A_SECOND) != NO_ERROR)
+	    {
+	      assert (false);
+	      free_and_init (job_arg);
+	    }
+	}
+    }
+}
+
+/*
+ * hb_resource_receive_group_notice () - a server tells that one of its HA thread groups began or ended
+ *   conn(in): the server's connection
+ */
+void
+hb_resource_receive_group_notice (CSS_CONN_ENTRY * conn)
+{
+  HBP_GROUP_NOTICE notice;
+  HB_PROC_ENTRY *proc;
+  HB_JOB_ARG *job_arg = NULL;
+  HB_RESOURCE_JOB_ARG *proc_arg;
+  char error_string[LINE_MAX] = "";
+  int kind;
+
+  if (hb_Resource == NULL || css_receive_heartbeat_data (conn, (char *) &notice, sizeof (notice)) != NO_ERRORS)
+    {
+      return;
+    }
+  kind = ntohl (notice.started);
+  notice.args[sizeof (notice.args) - 1] = '\0';
+
+  (void) pthread_mutex_lock (&hb_Resource->lock);
+  proc = hb_return_proc_by_args (notice.args);
+  if (proc == NULL || !HB_PROC_IS_GROUP (proc))
+    {
+      (void) pthread_mutex_unlock (&hb_Resource->lock);
+      return;
+    }
+
+  snprintf (error_string, LINE_MAX, "(pid:%d, args:%s)", proc->pid, proc->args);
+  if (kind == HB_GROUP_STARTED)
+    {
+      if (proc->state == HB_PSTATE_STARTED)
+	{
+	  proc->state = HB_PSTATE_REGISTERED;
+	  gettimeofday (&proc->rtime, NULL);
+	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
+			 "Registered as local process entries", error_string);
+	}
+    }
+  else if (proc->state == HB_PSTATE_DEREGISTERED || (kind == HB_GROUP_ENDED_FOR_GOOD && proc->state != HB_PSTATE_DEAD))
+    {
+      /* the group that was told to stop ended, or the group met an error a new start would meet again: it
+       * deregistered itself, as the process did */
+      hb_Resource->num_procs--;
+      hb_remove_proc (proc);
+    }
+  else if (proc->state != HB_PSTATE_DEAD)
+    {
+      /* it ended by itself, or its start was refused: it is started again */
+      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2, "Process failure detected",
+		     error_string);
+      gettimeofday (&proc->ktime, NULL);
+      proc->state = HB_PSTATE_DEAD;
+
+      job_arg = (HB_JOB_ARG *) malloc (sizeof (HB_JOB_ARG));
+      if (job_arg == NULL)
+	{
+	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HB_JOB_ARG));
+	}
+      else
+	{
+	  proc_arg = &(job_arg->resource_job_arg);
+	  proc_arg->pid = proc->pid;
+	  memcpy ((void *) &proc_arg->args[0], proc->args, sizeof (proc_arg->args));
+	  proc_arg->retries = 0;
+	  proc_arg->max_retries = prm_get_integer_value (PRM_ID_HA_MAX_PROCESS_START_CONFIRM);
+	  gettimeofday (&proc_arg->ftime, NULL);
+	}
+    }
+  (void) pthread_mutex_unlock (&hb_Resource->lock);
+
+  if (job_arg != NULL && hb_resource_job_queue (HB_RJOB_PROC_START, job_arg, HB_JOB_TIMER_WAIT_A_SECOND) != NO_ERROR)
+    {
+      assert (false);
+      free_and_init (job_arg);
+    }
 }
 
 /*
@@ -4163,6 +4496,11 @@ hb_cleanup_conn_and_start_process (CSS_CONN_ENTRY * conn, SOCKET sfd)
 
   proc->conn = NULL;
   proc->sfd = INVALID_SOCKET;
+
+  if (proc->type == HB_PTYPE_SERVER)
+    {
+      hb_group_server_gone (proc);
+    }
 
   if (proc->state < HB_PSTATE_REGISTERED)
     {
@@ -4679,7 +5017,7 @@ hb_resource_receive_get_eof (CSS_CONN_ENTRY * conn)
 
   if (proc->state == HB_PSTATE_REGISTERED_AND_ACTIVE)
     {
-      or_unpack_log_lsa (reply, &proc->curr_eof);
+      OR_GET_LOG_LSA (reply, &proc->curr_eof);
       proc->is_curr_eof_received = true;
     }
 
@@ -5329,7 +5667,7 @@ hb_master_init (void)
   if (error != NO_ERROR)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_cluster_initialize failed. " "(error=%d). \n", error);
-      util_log_write_errstr ("%s\n", db_error_string (3));
+      util_log_write_errstr ("%s\n", er_msg ());
       goto error_return;
     }
 
@@ -5337,7 +5675,7 @@ hb_master_init (void)
   if (error != NO_ERROR)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_cluster_job_initialize failed. " "(error=%d). \n", error);
-      util_log_write_errstr ("%s\n", db_error_string (3));
+      util_log_write_errstr ("%s\n", er_msg ());
       goto error_return;
     }
 
@@ -5345,7 +5683,7 @@ hb_master_init (void)
   if (error != NO_ERROR)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_resource_initialize failed. " "(error=%d). \n", error);
-      util_log_write_errstr ("%s\n", db_error_string (3));
+      util_log_write_errstr ("%s\n", er_msg ());
       goto error_return;
     }
 
@@ -5353,7 +5691,7 @@ hb_master_init (void)
   if (error != NO_ERROR)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_resource_job_initialize failed. " "(error=%d). \n", error);
-      util_log_write_errstr ("%s\n", db_error_string (3));
+      util_log_write_errstr ("%s\n", er_msg ());
       goto error_return;
     }
 
@@ -5361,7 +5699,7 @@ hb_master_init (void)
   if (error != NO_ERROR)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_thread_initialize failed. " "(error=%d). \n", error);
-      util_log_write_errstr ("%s\n", db_error_string (3));
+      util_log_write_errstr ("%s\n", er_msg ());
       goto error_return;
     }
 
@@ -6279,28 +6617,47 @@ hb_get_process_info_string (char **str, bool verbose_yn)
 
   for (proc = hb_Resource->procs; proc; proc = proc->next)
     {
-      sock_entq = css_return_entry_by_conn (proc->conn, &css_Master_socket_anchor);
-      assert_release (sock_entq == NULL || sock_entq->name != NULL);
-      if (sock_entq == NULL || sock_entq->name == NULL)
+      char db_name[HB_MAX_SZ_PROC_ARGS], group_name[HB_MAX_SZ_PROC_ARGS + PATH_MAX];
+      const char *name;
+
+      if (HB_PROC_IS_GROUP (proc))
 	{
-	  continue;
+	  /* an HA thread group has no connection of its own: it is listed while its threads run, under the name
+	   * its process registered with */
+	  if ((proc->state != HB_PSTATE_REGISTERED && proc->state != HB_PSTATE_DEREGISTERED)
+	      || hb_group_parse (proc->args, db_name, sizeof (db_name), group_name,
+				 sizeof (group_name)) == HB_PTYPE_MAX)
+	    {
+	      continue;
+	    }
+	  name = group_name;
+	}
+      else
+	{
+	  sock_entq = css_return_entry_by_conn (proc->conn, &css_Master_socket_anchor);
+	  assert_release (sock_entq == NULL || sock_entq->name != NULL);
+	  if (sock_entq == NULL || sock_entq->name == NULL)
+	    {
+	      continue;
+	    }
+	  name = sock_entq->name + 1;
 	}
 
       switch (proc->type)
 	{
 	case HB_PTYPE_SERVER:
 	  p +=
-	    snprintf (p, MAX ((last - p), 0), HA_SERVER_PROCESS_FORMAT_STRING, sock_entq->name + 1, proc->pid,
+	    snprintf (p, MAX ((last - p), 0), HA_SERVER_PROCESS_FORMAT_STRING, name, proc->pid,
 		      hb_process_state_string (proc->type, proc->state));
 	  break;
 	case HB_PTYPE_COPYLOGDB:
 	  p +=
-	    snprintf (p, MAX ((last - p), 0), HA_COPYLOG_PROCESS_FORMAT_STRING, sock_entq->name + 1, proc->pid,
+	    snprintf (p, MAX ((last - p), 0), HA_COPYLOG_PROCESS_FORMAT_STRING, name, proc->pid,
 		      hb_process_state_string (proc->type, proc->state));
 	  break;
 	case HB_PTYPE_APPLYLOGDB:
 	  p +=
-	    snprintf (p, MAX ((last - p), 0), HA_APPLYLOG_PROCESS_FORMAT_STRING, sock_entq->name + 1, proc->pid,
+	    snprintf (p, MAX ((last - p), 0), HA_APPLYLOG_PROCESS_FORMAT_STRING, name, proc->pid,
 		      hb_process_state_string (proc->type, proc->state));
 	  break;
 	default:
@@ -6394,7 +6751,8 @@ void
 hb_kill_all_heartbeat_process (char **str)
 {
   int rv, count, i;
-  pid_t *pids;
+  char (*args)[HB_MAX_SZ_PROC_ARGS];
+  void *grown;
   HB_PROC_ENTRY *proc;
   size_t size;
 
@@ -6404,22 +6762,25 @@ hb_kill_all_heartbeat_process (char **str)
     }
 
   count = 0;
-  pids = NULL;
+  args = NULL;
 
+  /* by their args: the pid of a log receiver or a log applier is its server's */
   rv = pthread_mutex_lock (&hb_Resource->lock);
   for (proc = hb_Resource->procs; proc; proc = proc->next)
     {
       if (proc->type == HB_PTYPE_APPLYLOGDB || proc->type == HB_PTYPE_COPYLOGDB)
 	{
-	  size = sizeof (pid_t) * (count + 1);
-	  pids = (pid_t *) realloc (pids, size);
-	  if (pids == NULL)
+	  size = sizeof (*args) * (count + 1);
+	  grown = realloc (args, size);
+	  if (grown == NULL)
 	    {
 	      pthread_mutex_unlock (&hb_Resource->lock);
+	      free (args);
 	      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 	      return;
 	    }
-	  pids[count] = proc->pid;
+	  args = (char (*)[HB_MAX_SZ_PROC_ARGS]) grown;
+	  memcpy (args[count], proc->args, sizeof (*args));
 	  count++;
 	}
     }
@@ -6427,10 +6788,10 @@ hb_kill_all_heartbeat_process (char **str)
 
   for (i = 0; i < count; i++)
     {
-      hb_deregister_by_pid (pids[i]);
+      hb_deregister_by_args (args[i]);
     }
 
-  free (pids);
+  free (args);
 }
 
 /*
@@ -6515,7 +6876,17 @@ hb_deregister_by_args (char *args)
       return;
     }
 
-  job_arg = hb_deregister_process (proc);
+  if (HB_PROC_IS_GROUP (proc) && proc->state == HB_PSTATE_DEAD)
+    {
+      /* an HA thread group that ended and is not started again yet: there is nothing to stop */
+      hb_Resource->num_procs--;
+      hb_remove_proc (proc);
+      job_arg = NULL;
+    }
+  else
+    {
+      job_arg = hb_deregister_process (proc);
+    }
   (void) pthread_mutex_unlock (&hb_Resource->lock);
 
   if (job_arg)
@@ -6566,6 +6937,22 @@ hb_deregister_process (HB_PROC_ENTRY * proc)
   proc_arg->max_retries = prm_get_integer_value (PRM_ID_HA_MAX_PROCESS_DEREG_CONFIRM);
   gettimeofday (&proc_arg->ftime, NULL);
 
+  if (HB_PROC_IS_GROUP (proc) && proc->state != HB_PSTATE_DEREGISTERED)
+    {
+      /* an HA thread group: its server is asked to stop it in the section that deregisters its entry, so that
+       * no start of the same group can come between the two */
+      char db_name[HB_MAX_SZ_PROC_ARGS], name[HB_MAX_SZ_PROC_ARGS + PATH_MAX];
+      HB_PROC_ENTRY *server = NULL;
+
+      if (hb_group_parse (proc->args, db_name, sizeof (db_name), name, sizeof (name)) != HB_PTYPE_MAX)
+	{
+	  server = hb_return_server_proc (db_name, false);
+	}
+      if (server != NULL)
+	{
+	  (void) hb_group_send (server, SERVER_STOP_HA_GROUP, proc->args);
+	}
+    }
   proc->state = HB_PSTATE_DEREGISTERED;
 
   return job_arg;
@@ -6747,14 +7134,9 @@ int
 hb_start_util_process (char *args)
 {
   char error_string[LINE_MAX] = "";
-  HB_PROC_ENTRY *proc;
-  int pid;
-
-  char executable_path[PATH_MAX];
-  int i, num_args = 0;
-  char *s, *save;
-  char argvs[HB_MAX_NUM_PROC_ARGV][HB_MAX_SZ_PROC_ARGV];
-  char *argvp[HB_MAX_NUM_PROC_ARGV];
+  HB_PROC_ENTRY *proc, *server;
+  char db_name[HB_MAX_SZ_PROC_ARGS], name[HB_MAX_SZ_PROC_ARGS + PATH_MAX];
+  int type;
 
   if (hb_Resource == NULL)
     {
@@ -6773,43 +7155,194 @@ hb_start_util_process (char *args)
       return NO_ERROR;
     }
 
-  pid = fork ();
-  if (pid < 0)
+  /* A log receiver or a log applier is an HA thread group of the database's server on this node: that server
+   * starts it. Without the server registered there is none. */
+  type = hb_group_parse (args, db_name, sizeof (db_name), name, sizeof (name));
+  server = (type != HB_PTYPE_MAX && !hb_Resource->shutdown) ? hb_return_server_proc (db_name, true) : NULL;
+  proc = (server != NULL) ? hb_alloc_new_proc () : NULL;
+  if (proc == NULL || !hb_group_send (server, SERVER_START_HA_GROUP, args))
     {
+      if (proc != NULL)
+	{
+	  hb_remove_proc (proc);
+	}
       (void) pthread_mutex_unlock (&hb_Resource->lock);
 
-      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_CANNOT_FORK, 0);
+      snprintf (error_string, LINE_MAX, "%s. (no server to start it in, args:%s)", HB_RESULT_FAILURE_STR, args);
+      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_COMMAND_EXECUTION, 2, HB_CMD_UTIL_START_STR, error_string);
       return ER_FAILED;
     }
-  else if (pid == 0)
+
+  proc->type = type;
+  proc->pid = server->pid;
+  proc->state = HB_PSTATE_STARTED;
+  proc->sfd = INVALID_SOCKET;
+  strncpy_bufsize (proc->args, args);
+  gettimeofday (&proc->frtime, NULL);
+  gettimeofday (&proc->stime, NULL);
+  hb_Resource->num_procs++;
+  (void) pthread_mutex_unlock (&hb_Resource->lock);
+
+  return NO_ERROR;
+}
+
+/*
+ * Non-HA local thread groups (ha_mode=off): copylogdb / applylogdb run by hand
+ * live as thread groups inside the local cub_server. cub_master is single-threaded
+ * while HA is disabled, so no heartbeat worker or hb_Resource lock is used.
+ */
+typedef struct hb_local_group HB_LOCAL_GROUP;
+struct hb_local_group
+{
+  char args[HB_MAX_SZ_PROC_ARGS];
+  CSS_CONN_ENTRY *conn;
+  int state;
+  HB_LOCAL_GROUP *next;
+};
+
+static HB_LOCAL_GROUP *hb_Local_groups = NULL;
+
+static HB_LOCAL_GROUP **
+hb_local_group_find_slot (const char *args)
+{
+  HB_LOCAL_GROUP **pp;
+
+  for (pp = &hb_Local_groups; *pp != NULL; pp = &(*pp)->next)
     {
-      memset (argvp, 0, sizeof (argvp));
-      memset (argvs, 0, sizeof (argvs));
-      s = strtok_r (args, " \t\n", &save);
-      while (s)
+      if (strcmp ((*pp)->args, args) == 0)
 	{
-	  strncpy (argvs[num_args++], s, HB_MAX_SZ_PROC_ARGV - 1);
-	  s = strtok_r (NULL, " \t\n", &save);
+	  return pp;
 	}
+    }
+  return NULL;
+}
 
-      for (i = 0; i < num_args; i++)
-	{
-	  argvp[i] = argvs[i];
-	}
+/* caller holds css_Master_socket_anchor_lock (from css_check_master_socket_input) */
+int
+hb_local_group_start (const char *args)
+{
+  char db_name[HB_MAX_SZ_PROC_ARGS], name[HB_MAX_SZ_PROC_ARGS + PATH_MAX];
+  SOCKET_QUEUE_ENTRY *server;
+  HB_LOCAL_GROUP *group;
 
-      envvar_bindir_file (executable_path, PATH_MAX, argvp[0]);
-      (void) execv (executable_path, argvp);
-
-      (void) pthread_mutex_unlock (&hb_Resource->lock);
-      css_master_cleanup (SIGTERM);
+  if (hb_local_group_find_slot (args) != NULL)
+    {
       return NO_ERROR;
+    }
+  if (hb_group_parse (args, db_name, sizeof (db_name), name, sizeof (name)) == HB_PTYPE_MAX)
+    {
+      return ER_FAILED;
+    }
+  server = css_return_entry_of_server (db_name, css_Master_socket_anchor);
+  if (server == NULL || server->info_p || IS_INVALID_SOCKET (server->fd) || server->conn_ptr == NULL)
+    {
+      return ER_FAILED;
+    }
+  group = (HB_LOCAL_GROUP *) malloc (sizeof (HB_LOCAL_GROUP));
+  if (group == NULL)
+    {
+      return ER_FAILED;
+    }
+  if (!hb_group_send_conn (server->conn_ptr, SERVER_START_HA_GROUP, args))
+    {
+      free (group);
+      return ER_FAILED;
+    }
+  strncpy_bufsize (group->args, args);
+  group->conn = server->conn_ptr;
+  group->state = HB_PSTATE_STARTED;
+  group->next = hb_Local_groups;
+  hb_Local_groups = group;
+  return NO_ERROR;
+}
+
+bool
+hb_local_group_is_registered (const char *args)
+{
+  return hb_local_group_find_slot (args) != NULL;
+}
+
+void
+hb_local_group_stop (const char *args)
+{
+  HB_LOCAL_GROUP **slot = hb_local_group_find_slot (args);
+
+  if (slot == NULL || (*slot)->state == HB_PSTATE_DEREGISTERED)
+    {
+      return;
+    }
+  (void) hb_group_send_conn ((*slot)->conn, SERVER_STOP_HA_GROUP, (*slot)->args);
+  (*slot)->state = HB_PSTATE_DEREGISTERED;
+}
+
+void
+hb_local_group_server_gone (CSS_CONN_ENTRY * conn)
+{
+  HB_LOCAL_GROUP **pp = &hb_Local_groups;
+
+  while (*pp != NULL)
+    {
+      if ((*pp)->conn == conn)
+	{
+	  HB_LOCAL_GROUP *dead = *pp;
+	  *pp = dead->next;
+	  free (dead);
+	}
+      else
+	{
+	  pp = &(*pp)->next;
+	}
+    }
+}
+
+bool
+hb_local_group_has_conn (CSS_CONN_ENTRY * conn)
+{
+  HB_LOCAL_GROUP *g;
+
+  for (g = hb_Local_groups; g != NULL; g = g->next)
+    {
+      if (g->conn == conn)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+void
+hb_local_group_notice (CSS_CONN_ENTRY * conn)
+{
+  HBP_GROUP_NOTICE notice;
+  HB_LOCAL_GROUP **slot;
+  int kind;
+
+  if (css_receive_heartbeat_data (conn, (char *) &notice, sizeof (notice)) != NO_ERRORS)
+    {
+      hb_local_group_server_gone (conn);
+      return;
+    }
+  kind = ntohl (notice.started);
+  notice.args[sizeof (notice.args) - 1] = '\0';
+
+  slot = hb_local_group_find_slot (notice.args);
+  if (slot == NULL || (*slot)->conn != conn)
+    {
+      return;
+    }
+  if (kind == HB_GROUP_STARTED)
+    {
+      if ((*slot)->state == HB_PSTATE_STARTED)
+	{
+	  (*slot)->state = HB_PSTATE_REGISTERED;
+	}
     }
   else
     {
-      (void) pthread_mutex_unlock (&hb_Resource->lock);
+      HB_LOCAL_GROUP *done = *slot;
+      *slot = done->next;
+      free (done);
     }
-
-  return NO_ERROR;
 }
 
 

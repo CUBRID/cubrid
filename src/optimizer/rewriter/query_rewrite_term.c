@@ -26,6 +26,9 @@
 #include <float.h>
 #include "query_rewrite.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /* the specs a bound of a comparison term reads; a bound of more specs is not paired */
 #define QO_COMP_PAIR_BOUND_MAX_SPECS 4
 

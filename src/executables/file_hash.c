@@ -43,12 +43,29 @@
 
 #if defined (WINDOWS)
 #include "porting.h"
+#if defined (SERVER_MODE)
+#include <new>
+#endif
+#endif
+
+#if defined (SERVER_MODE)
+/* what a thin command tool's utility prints here goes to the tool */
+#define UTIL_SERVER_TOOL_STREAMS
+#include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 #endif
 
 #define ISPOWER2(x) (((x) & (x-1)) == 0)
 
-static OID null_oid;
-static int null_int;
+/* in the server the unloads of several thin command tools hash at once, each on its session's thread */
+#if defined (SERVER_MODE)
+#define FH_TLS thread_local
+#else
+#define FH_TLS
+#endif
+static FH_TLS OID null_oid;
+static FH_TLS int null_int;
 
 
 /*
@@ -240,6 +257,11 @@ fh_create (const char *name, int est_size, int page_size, int cached_pages, cons
       fh_destroy (ht);
       return NULL;
     }
+
+#if defined (SERVER_MODE)
+  /* no name is left behind, however the unload ends: the server does not end with its utility */
+  (void) unlink (ht->hash_filename);
+#endif
 
   /* Allocate the page bitmap */
   ht->page_size = page_size;
@@ -812,8 +834,13 @@ fh_bittest (FH_TABLE * ht, int page)
       ht->bitmap = (char *) realloc (ht->bitmap, byte + 1);
       if (ht->bitmap == NULL)
 	{
+#if defined (SERVER_MODE)
+	  /* the server does not end for a utility: the request does */
+	  throw std::bad_alloc ();
+#else
 	  perror ("SYSTEM ERROR");
 	  exit (1);
+#endif
 	}
       memset (&ht->bitmap[ht->bitmap_size], 0, byte + 1 - ht->bitmap_size);
       ht->bitmap_size = byte + 1;

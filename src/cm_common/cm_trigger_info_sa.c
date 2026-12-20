@@ -58,7 +58,8 @@ main (int argc, char *argv[])
     }
 
   putenv ((char *) "CUBRID_ERROR_LOG=NULL");
-  close (2);
+  /* fd 2 stays open on /dev/null: closed, the next file or socket opened (output file, PL server) took it */
+  freopen ("/dev/null", "w", stderr);
 
   dbname = argv[1];
   uid = argv[2];

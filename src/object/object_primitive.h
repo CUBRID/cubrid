@@ -345,7 +345,12 @@ extern int pr_midxkey_add_prefix (DB_VALUE * result, DB_VALUE * prefix, DB_VALUE
 extern int pr_midxkey_remove_prefix (DB_VALUE * key, int prefix);
 extern int pr_midxkey_common_prefix (DB_VALUE * key1, DB_VALUE * key2);
 
-#if !defined (SERVER_MODE)
+#if defined (SERVER_MODE)
+/* set by a utility run of one session (desc_disk_to_obj) while other sessions decode classes; read and written for
+ * every record of an unload, so without a call (the server loads its library at its start) */
+#define PR_THREAD_LOCAL_IE thread_local __attribute__ ((tls_model ("initial-exec")))
+extern PR_THREAD_LOCAL_IE int pr_Inhibit_oid_promotion;
+#else
 extern CUB_THREAD_LOCAL int pr_Inhibit_oid_promotion;
 #endif
 

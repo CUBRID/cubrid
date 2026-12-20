@@ -1988,7 +1988,8 @@ process_server (int command_type, int argc, char **argv, bool show_usage, bool c
 static int
 is_broker_running (void)
 {
-  const char *args[] = { UTIL_MONITOR_NAME, 0 };
+  /* only the exit status is read; avoid asking every server for live session rows */
+  const char *args[] = { UTIL_MONITOR_NAME, "--check-running", 0 };
   int status = proc_execute (UTIL_MONITOR_NAME, args, true, true, false, NULL);
   return status;
 }
@@ -3439,16 +3440,16 @@ us_hb_copylogdb_start (dynamic_array * out_ap, HA_CONF * ha_conf, const char *db
 
 		  if (ha_mkdir (log_path, 0755))
 		    {
-		      status = proc_execute (UTIL_ADMIN_NAME, lw_argv, false, false, false, &pid);
-
+		      /* the log receiver is an HA thread group of this node's server: cub_master asks the
+		       * server for it, as it does on another host */
+		      const char *commdb_argv[] = {
+			UTIL_COMMDB_NAME,
+			COMMDB_HA_START_UTIL_PROCESS, lw_args,
+			NULL,
+		      };
+		      status = proc_execute (UTIL_COMMDB_NAME, commdb_argv, true, false, false, &pid);
 		      if (status != NO_ERROR)
 			{
-			  goto ret;
-			}
-
-		      if (out_ap && da_add (out_ap, &pid) != NO_ERROR)
-			{
-			  status = ER_GENERIC_ERROR;
 			  goto ret;
 			}
 		    }
@@ -3720,15 +3721,16 @@ us_hb_applylogdb_start (dynamic_array * out_ap, HA_CONF * ha_conf, const char *d
 		      continue;
 		    }
 
-		  status = proc_execute (UTIL_ADMIN_NAME, la_argv, false, false, false, &pid);
+		  /* the log applier is an HA thread group of this node's server: cub_master asks the server
+		   * for it, as it does on another host */
+		  const char *commdb_argv[] = {
+		    UTIL_COMMDB_NAME,
+		    COMMDB_HA_START_UTIL_PROCESS, la_args,
+		    NULL,
+		  };
+		  status = proc_execute (UTIL_COMMDB_NAME, commdb_argv, true, false, false, &pid);
 		  if (status != NO_ERROR)
 		    {
-		      goto ret;
-		    }
-
-		  if (out_ap && da_add (out_ap, &pid) != NO_ERROR)
-		    {
-		      status = ER_GENERIC_ERROR;
 		      goto ret;
 		    }
 		}

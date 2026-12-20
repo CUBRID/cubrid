@@ -42,19 +42,29 @@
 
 #include <atomic>
 
+#include "log_applier_run.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+#if !defined (SERVER_MODE)
 static pthread_mutex_t la_Worker_session_mutex = PTHREAD_MUTEX_INITIALIZER;	/* brings sessions up one at a time */
+#endif /* !SERVER_MODE */
 
+#if !defined (SERVER_MODE)
 static LA_WORKER_CONFIG la_Worker_config;	/* copied at start; read by every worker thread */
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Worker_count = 0;	/* workers started */
+#endif /* !SERVER_MODE */
 
 /* workers that can take tasks. Set to the number started; a worker that cannot open its session or apply
  * context takes itself out. Only when the last one is gone does the applier stop. The coordinator waits until
  * every worker has started or failed (la_worker_wait_started) and then sends tasks only to the workers that
  * started, so fewer workers only cost parallelism, never correctness. */
+#if !defined (SERVER_MODE)
 static volatile INT32 la_Live_worker_count = 0;
+#endif /* !SERVER_MODE */
 
 /* how far each worker got in its startup; la_worker_wait_started waits until none is still starting */
 typedef enum
@@ -64,13 +74,48 @@ typedef enum
   LA_WORKER_START_FAILED
 } LA_WORKER_START_STATE;
 
+#if !defined (SERVER_MODE)
 static pthread_mutex_t la_Worker_start_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static pthread_cond_t la_Worker_start_cond = PTHREAD_COND_INITIALIZER;	/* on CLOCK_MONOTONIC from la_worker_start */
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static LA_WORKER_START_STATE la_Worker_start_state[LA_MAX_WORKER_COUNT];
+#endif /* !SERVER_MODE */
 
 /* the commit interval in milliseconds: LA_WORKER_CONFIG.batch_max_msec at start, then what the coordinator adapts it
  * to (la_worker_set_commit_interval); read by every worker for its open transaction */
+#if !defined (SERVER_MODE)
 static std::atomic<int> la_Worker_commit_interval_msec (0);
+#endif /* !SERVER_MODE */
+
+#if defined (SERVER_MODE)
+/* the module's part of the run of the applier the calling thread works for (log_applier_run.hpp) */
+// *INDENT-OFF*
+struct la_worker_run_part
+{
+  pthread_mutex_t la_Worker_session_mutex = PTHREAD_MUTEX_INITIALIZER;	/* brings sessions up one at a time */
+  LA_WORKER_CONFIG la_Worker_config {};	/* copied at start; read by every worker thread */
+  int la_Worker_count = 0;	/* workers started */
+  volatile INT32 la_Live_worker_count = 0;
+  pthread_mutex_t la_Worker_start_mutex = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t la_Worker_start_cond = PTHREAD_COND_INITIALIZER;	/* on CLOCK_MONOTONIC from la_worker_start */
+  LA_WORKER_START_STATE la_Worker_start_state[LA_MAX_WORKER_COUNT] {};
+  std::atomic<int> la_Worker_commit_interval_msec {0};
+};
+// *INDENT-ON*
+static la_run_module_part<la_worker_run_part> la_worker_run_part_registrar (LA_RUN_WORKER);
+#define LA_THIS_PART LA_RUN_PART (la_worker_run_part, LA_RUN_WORKER)
+#define la_Worker_session_mutex (LA_THIS_PART.la_Worker_session_mutex)
+#define la_Worker_config (LA_THIS_PART.la_Worker_config)
+#define la_Worker_count (LA_THIS_PART.la_Worker_count)
+#define la_Live_worker_count (LA_THIS_PART.la_Live_worker_count)
+#define la_Worker_start_mutex (LA_THIS_PART.la_Worker_start_mutex)
+#define la_Worker_start_cond (LA_THIS_PART.la_Worker_start_cond)
+#define la_Worker_start_state (LA_THIS_PART.la_Worker_start_state)
+#define la_Worker_commit_interval_msec (LA_THIS_PART.la_Worker_commit_interval_msec)
+#endif /* SERVER_MODE */
 
 /* how often la_worker_wait_started looks at the shutdown request while a worker is still starting */
 #define LA_WORKER_START_WAIT_MSEC 100
@@ -175,7 +220,7 @@ la_worker_start (LA_WORKER *workers, int count, const LA_WORKER_CONFIG *config)
 
       la_worker_init (&workers[i], i);
 
-      if (pthread_create (&workers[i].tid, NULL, la_worker_main, &workers[i]) != 0)
+      if (LA_THREAD_CREATE (&workers[i].tid, la_worker_main, &workers[i]) != 0)
 	{
 	  return ER_FAILED;
 	}
@@ -335,6 +380,19 @@ la_worker_start_session (LA_WORKER_SESSION *session, int sub_index)
 
   tr_init ();
   (void) db_disable_trigger ();
+#elif defined (SERVER_MODE)
+  /* a session of the server of its own, as the applier's coordinator has; its client boot sets triggers up */
+  memset (session, 0, sizeof (*session));
+  session->client_context_started = true;
+
+  error = la_run_session_begin (sub_index);
+  if (error != NO_ERROR)
+    {
+      pthread_mutex_unlock (&la_Worker_session_mutex);
+      return error;
+    }
+
+  (void) db_disable_trigger ();
 #endif
 
   __gv_loc_repl.ws_init_repl_objs ();
@@ -360,6 +418,12 @@ la_worker_end_session (LA_WORKER_SESSION *session)
   if (session->client_context_started)
     {
       (void) db_shutdown_sub ();
+      session->client_context_started = false;
+    }
+#elif defined (SERVER_MODE)
+  if (session->client_context_started)
+    {
+      la_run_session_end ();
       session->client_context_started = false;
     }
 #endif
@@ -391,7 +455,7 @@ la_worker_main (void *arg)
   LA_WORKER *worker = (LA_WORKER *) arg;
   LA_WORKER_SESSION session;
   LA_APPLY_WORKER_CONTEXT worker_context;
-#if !defined(CS_MODE) || !defined(MULTI_CONN_TO_A_SERVER)
+#if !defined (SERVER_MODE) && (!defined(CS_MODE) || !defined(MULTI_CONN_TO_A_SERVER))
   cuberr::context *er_context_p = NULL;
 #endif
   bool session_started = false;
@@ -401,9 +465,9 @@ la_worker_main (void *arg)
   unsigned long long worker_applied_item_count = 0;
   const char *exit_reason = "normal_shutdown";
 
-#if !defined(CS_MODE) || !defined(MULTI_CONN_TO_A_SERVER)
+#if !defined (SERVER_MODE) && (!defined(CS_MODE) || !defined(MULTI_CONN_TO_A_SERVER))
   /* with sub-clients, db_restart_sub creates and registers this thread's error context, and db_shutdown_sub
-   * destroys it; a second one registered here would collide with it */
+   * destroys it; a second one registered here would collide with it. In the server the thread entry has it. */
   er_context_p = new cuberr::context ();
   er_context_p->register_thread_local ();
 #endif
@@ -443,6 +507,11 @@ la_worker_main (void *arg)
 
   worker_context.worker_idx = worker->index;
   worker_context_started = true;
+#if defined (SERVER_MODE)
+  /* the record pool counts toward the applier's memory limit from now, not from the first batch */
+  la_run_publish_session_bytes ((size_t) worker_context.recdes_pool.num_recdes
+				* (size_t) worker_context.recdes_pool.db_page_size);
+#endif /* SERVER_MODE */
 
   la_worker_set_start_state (worker->index, LA_WORKER_LIVE);
 
@@ -476,7 +545,7 @@ end:
   /* The locator area cache is one per process and shared by every worker; it is released once by the
    * client finalization after all workers have been joined. */
 
-#if !defined(CS_MODE) || !defined(MULTI_CONN_TO_A_SERVER)
+#if !defined (SERVER_MODE) && (!defined(CS_MODE) || !defined(MULTI_CONN_TO_A_SERVER))
   er_context_p->deregister_thread_local ();
   delete er_context_p;
 #endif

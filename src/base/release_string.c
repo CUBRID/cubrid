@@ -104,6 +104,34 @@ static REL_COMPATIBILITY rel_get_compatible_internal (const char *base_rel_str, 
 static float disk_compatibility_level = 11.5f;
 
 /*
+ * rel_is_earlier_release - is a release earlier than this build's?
+ *   return: true when rel_str names an earlier major.minor.patch, or names none
+ *   rel_str(in): release string of the other side, such as its rel_build_number ()
+ *
+ * Note: The build number, the fourth field, is not compared.
+ */
+bool
+rel_is_earlier_release (const char *rel_str)
+{
+  int major = 0, minor = 0, patch = 0;
+
+  if (rel_str == NULL || sscanf (rel_str, "%d.%d.%d", &major, &minor, &patch) < 2)
+    {
+      return true;
+    }
+
+  if (major != MAJOR_VERSION)
+    {
+      return major < MAJOR_VERSION;
+    }
+  if (minor != MINOR_VERSION)
+    {
+      return minor < MINOR_VERSION;
+    }
+  return patch < PATCH_VERSION;
+}
+
+/*
  * rel_copy_version_string - version string of the product
  *   return: void
  */

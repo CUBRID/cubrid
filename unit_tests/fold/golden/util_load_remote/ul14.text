@@ -1,0 +1,118 @@
+DB_indexes: CREATE INDEX [i1] ON [dba].[t1] ([b]);
+DB_indexes: CREATE INDEX [ui2] ON [dba].[ut2] ([b] DESC);
+DB_indexes: COMMIT WORK;
+DB_lob: CUBRID_LOB_UNLOAD 2
+DB_lob: utf-8	utf8_bin
+DB_schema_class: CREATE CLASS [dba].[ut1] REUSE_OID, COLLATE utf8_bin;
+DB_schema_class: CREATE CLASS [dba].[ut3] REUSE_OID, COLLATE utf8_bin;
+DB_schema_class: CREATE CLASS [dba].[t1] REUSE_OID, COLLATE utf8_bin;
+DB_schema_class: CREATE CLASS [dba].[t2] REUSE_OID, COLLATE utf8_bin;
+DB_schema_class: CREATE CLASS [u1].[t3] REUSE_OID, COLLATE utf8_bin;
+DB_schema_class: CREATE CLASS [dba].[ut2] REUSE_OID, COLLATE utf8_bin;
+DB_schema_class: CREATE CLASS [u1].[ut4] REUSE_OID, COLLATE utf8_bin;
+DB_schema_class: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
+DB_schema_class:        [a] integer AUTO_INCREMENT(1, 1) NOT NULL,
+DB_schema_class:        [b] character varying(100) COLLATE utf8_bin,
+DB_schema_class:        [c] date,
+DB_schema_class:        [d] datetime,
+DB_schema_class:        [e] numeric(10,2),
+DB_schema_class:        [f] bit varying(64),
+DB_schema_class:        [g] set(integer),
+DB_schema_class:        [h] enum('x', 'y') COLLATE utf8_bin,
+DB_schema_class:        [j] double,
+DB_schema_class:        [k] character(5) COLLATE utf8_bin,
+DB_schema_class:        [l] bigint;
+DB_schema_class: ALTER CLASS [dba].[ut3] ADD ATTRIBUTE
+DB_schema_class:        [a] integer,
+DB_schema_class:        [b] character varying(50) COLLATE utf8_bin;
+DB_schema_class: ALTER CLASS [dba].[ut3] 
+DB_schema_class: PARTITION BY HASH ( [a] ) 
+DB_schema_class:   PARTITIONS 3;
+DB_schema_class: ALTER CLASS [dba].[t1] ADD ATTRIBUTE
+DB_schema_class:        [a] integer NOT NULL,
+DB_schema_class:        [b] character varying(10) COLLATE utf8_bin;
+DB_schema_class: ALTER CLASS [dba].[t2] ADD ATTRIBUTE
+DB_schema_class:        [a] integer;
+DB_schema_class: ALTER CLASS [u1].[t3] ADD ATTRIBUTE
+DB_schema_class:        [a] integer;
+DB_schema_class: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+DB_schema_class:        [a] integer,
+DB_schema_class:        [b] character varying(20) COLLATE utf8_bin;
+DB_schema_class: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE
+DB_schema_class:        [a] integer,
+DB_schema_class:        [b] character varying(10) COLLATE utf8_bin;
+DB_schema_class: ALTER SERIAL [dba.ut1_ai_a] START WITH 3;
+DB_schema_class: SELECT [dba.ut1_ai_a].NEXT_VALUE;
+DB_schema_class: COMMIT WORK;
+DB_schema_fk: ALTER CLASS [dba].[ut2] ADD CONSTRAINT [fk_ut2_a] FOREIGN KEY([a]) REFERENCES [dba].[ut1] ON DELETE RESTRICT ON UPDATE RESTRICT ;
+DB_schema_fk: COMMIT WORK;
+DB_schema_grant: GRANT SELECT ON [dba].[ut2] TO [U1];
+DB_schema_grant: COMMIT WORK;
+DB_schema_info: futll@10.0.2.2_schema_user
+DB_schema_info: futll@10.0.2.2_schema_class
+DB_schema_info: futll@10.0.2.2_schema_vclass
+DB_schema_info: futll@10.0.2.2_schema_serial
+DB_schema_info: futll@10.0.2.2_schema_procedure
+DB_schema_info: futll@10.0.2.2_schema_pk
+DB_schema_info: futll@10.0.2.2_schema_fk
+DB_schema_info: futll@10.0.2.2_schema_uk
+DB_schema_info: futll@10.0.2.2_schema_grant
+DB_schema_info: futll@10.0.2.2_schema_vclass_query_spec
+DB_schema_info: futll@10.0.2.2_schema_procedure_body
+DB_schema_pk: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
+DB_schema_pk:        CONSTRAINT [pk_ut1_a] PRIMARY KEY([a]);
+DB_schema_pk: ALTER CLASS [dba].[t1] ADD ATTRIBUTE
+DB_schema_pk:        CONSTRAINT [pk_t1_a] PRIMARY KEY([a]);
+DB_schema_pk: COMMIT WORK;
+DB_schema_procedure: CREATE FUNCTION [dba].[uf1] ([a] IN integer) RETURN integer AUTHID OWNER AS LANGUAGE PLCSQL BEGIN RAISE_APPLICATION_ERROR(1001, '[dba].[uf1]: incomplete during loaddb'); /* __CUBRID_NO_BODY__ */ END;
+DB_schema_procedure: COMMIT WORK;
+DB_schema_procedure_body: CREATE OR REPLACE FUNCTION [dba].[uf1]([a] IN integer) RETURN integer AUTHID OWNER AS
+DB_schema_procedure_body: BEGIN RETURN a + 1; END;
+DB_schema_procedure_body: COMMIT WORK;
+DB_schema_serial: CREATE SERIAL [dba].[us1]
+DB_schema_serial: 	 START WITH 100
+DB_schema_serial: 	 INCREMENT BY 1
+DB_schema_serial: 	 MINVALUE 100
+DB_schema_serial: 	 MAXVALUE 99999999999999999999999999999999999999
+DB_schema_serial: 	 noCYCLE
+DB_schema_serial: 	 NOCACHE
+DB_schema_serial: ;
+DB_schema_serial: COMMIT WORK;
+DB_schema_uk: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+DB_schema_uk:        CONSTRAINT [ui3] UNIQUE([a], [b]);
+DB_schema_uk: COMMIT WORK;
+DB_schema_user: call [add_user]('U1', '') on class [db_root];
+DB_schema_user: COMMIT WORK;
+DB_schema_vclass: CREATE VCLASS [dba].[v1];
+DB_schema_vclass: CREATE VCLASS [dba].[uv1];
+DB_schema_vclass: COMMIT WORK;
+DB_schema_vclass_query_spec: ALTER VCLASS [dba].[v1] ADD ATTRIBUTE
+DB_schema_vclass_query_spec:        [a] integer,
+DB_schema_vclass_query_spec:        [b] character varying(10) COLLATE utf8_bin;
+DB_schema_vclass_query_spec: ALTER VCLASS [dba].[uv1] ADD ATTRIBUTE
+DB_schema_vclass_query_spec:        [a] integer,
+DB_schema_vclass_query_spec:        [b] character varying(100) COLLATE utf8_bin;
+DB_schema_vclass_query_spec: ALTER VCLASS [dba].[v1] ADD QUERY select [dba.t1].[a], [dba.t1].[b] from [dba.t1] [dba.t1] ;
+DB_schema_vclass_query_spec: ALTER VCLASS [dba].[uv1] ADD QUERY select [dba.ut1].[a], [dba.ut1].[b] from [dba.ut1] [dba.ut1] where [dba.ut1].[a]>0 ;
+DB_schema_vclass_query_spec: COMMIT WORK;
+DB_trigger: CREATE TRIGGER [dba].[utr1]
+DB_trigger:   STATUS ACTIVE
+DB_trigger:   PRIORITY 0.000000
+DB_trigger:   BEFORE UPDATE ON [dba].[ut2]
+DB_trigger:   EXECUTE REJECT;
+DB_trigger: COMMIT WORK;
+DB_unloaddb.log: -------------------------------+--------------------------------
+DB_unloaddb.log:     Class Name                 |          Total Instances 
+DB_unloaddb.log: -------------------------------+--------------------------------
+DB_unloaddb.log:     dba.ut1                    |           3 (100% /     0%)
+DB_unloaddb.log:     dba.ut3                    |           0 (100% /     0%)
+DB_unloaddb.log:     dba.ut3__p__p0             |        1708 (100% /    21%)
+DB_unloaddb.log:     dba.ut3__p__p1             |        1614 (100% /    41%)
+DB_unloaddb.log:     dba.t1                     |           3 (100% /    41%)
+DB_unloaddb.log:     dba.t2                     |        3000 (100% /    78%)
+DB_unloaddb.log:     u1.t3                      |           1 (100% /    79%)
+DB_unloaddb.log:     dba.ut2                    |           3 (100% /    79%)
+DB_unloaddb.log:     dba.ut3__p__p2             |        1678 (100% /    99%)
+DB_unloaddb.log:     u1.ut4                     |           1 (100% /   100%)
+DB_unloaddb.log: 8011 objects dumped.
+DB_unloaddb.log: LSA : N N

@@ -16,7 +16,7 @@ This subtree uses GoogleTest, an explicit exception to the Catch2 default in [th
 ## Adding a Test
 
 1. Create `test_oos_<name>.cpp` with `main ()` and the environment that matches its mode (see above).
-2. Add the name to `SA_MODE_TESTS` (links `cubridsa`, defines `SA_MODE`) or `SERVER_MODE_TESTS` (links `cubrid`, defines `SERVER_MODE`) in `CMakeLists.txt`. The `foreach` creates only the executable. In `sql/`, the `test_oos_sql_*.cpp` glob creates the executable. A `CS_MODE` test is declared on its own (see `test_oos_sql_log_cache`).
+2. Add the name to `SA_MODE_TESTS` (links `cubridsa`, defines `SA_MODE`) or `SERVER_MODE_TESTS` (links `cubrid`, defines `SERVER_MODE`) in `CMakeLists.txt`. The `foreach` creates only the executable. In `sql/`, the `test_oos_sql_*.cpp` glob creates the executable. A test with a link of its own is declared on its own (see `test_oos_sql_log_cache`, `SERVER_MODE` with a thread entry and an applier's run).
 3. Register it separately with `add_test(NAME ... COMMAND ...)` in the matching "Register ..." section. A target that is not registered never runs under `ctest`.
 4. Give every test a `TIMEOUT` from 1 to 60 seconds with `set_tests_properties`. `oos_check_test_timeouts` runs at the end of configure and stops it with `FATAL_ERROR` if any test in the directory breaks this rule.
 5. Choose the database fixture:

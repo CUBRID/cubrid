@@ -1,0 +1,37 @@
+DB_lob: CUBRID_LOB_UNLOAD 2
+DB_lob: utf-8	utf8_bin
+DB_schema: CREATE CLASS [dba].[ut1] REUSE_OID, COLLATE utf8_bin;
+DB_schema: CREATE CLASS [dba].[ut3] REUSE_OID, COLLATE utf8_bin;
+DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
+DB_schema:        [a] integer AUTO_INCREMENT(1, 1) NOT NULL,
+DB_schema:        [b] character varying(100) COLLATE utf8_bin,
+DB_schema:        [c] date,
+DB_schema:        [d] datetime,
+DB_schema:        [e] numeric(10,2),
+DB_schema:        [f] bit varying(64),
+DB_schema:        [g] set(integer),
+DB_schema:        [h] enum('x', 'y') COLLATE utf8_bin,
+DB_schema:        [j] double,
+DB_schema:        [k] character(5) COLLATE utf8_bin,
+DB_schema:        [l] bigint;
+DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
+DB_schema:        CONSTRAINT [pk_ut1_a] PRIMARY KEY([a]);
+DB_schema: ALTER CLASS [dba].[ut3] ADD ATTRIBUTE
+DB_schema:        [a] integer,
+DB_schema:        [b] character varying(50) COLLATE utf8_bin;
+DB_schema: ALTER CLASS [dba].[ut3] 
+DB_schema: PARTITION BY HASH ( [a] ) 
+DB_schema:   PARTITIONS 3;
+DB_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 3;
+DB_schema: SELECT [dba.ut1_ai_a].NEXT_VALUE;
+DB_schema: COMMIT WORK;
+DB_unloaddb.log: -------------------------------+--------------------------------
+DB_unloaddb.log:     Class Name                 |          Total Instances 
+DB_unloaddb.log: -------------------------------+--------------------------------
+DB_unloaddb.log:     dba.ut1                    |           3 (100% /     0%)
+DB_unloaddb.log:     dba.ut3                    |           0 (100% /     0%)
+DB_unloaddb.log:     dba.ut3__p__p0             |        1708 (100% /    34%)
+DB_unloaddb.log:     dba.ut3__p__p1             |        1614 (100% /    66%)
+DB_unloaddb.log:     dba.ut3__p__p2             |        1678 (100% /   100%)
+DB_unloaddb.log: 5003 objects dumped.
+DB_unloaddb.log: LSA : N N

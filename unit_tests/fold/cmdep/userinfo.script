@@ -1,0 +1,6 @@
+# every user with its groups and grants, read as DBA (test_fold_cmdep.cpp)
+@cm_ts_userinfo
+dbname	@DB@
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD

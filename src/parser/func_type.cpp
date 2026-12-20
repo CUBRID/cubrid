@@ -30,6 +30,9 @@
 
 #include <algorithm>
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 //PT_TYPE_MAYBE
 // - for the moment I don't see how to eliminate PT_TYPE_MAYBE from functions with multiple signature
 // - with PT_TYPE_MAYBE in signature, the final type will not be decided during type checking but later

@@ -1,0 +1,92 @@
+ VFID npages type FDES
+ N| N N HEAP
+ N| N N HEAP
+ N| N N HEAP
+ N| N N HASH CLASS_OID: N| N| N (Rootclass), ATTRID: -N
+ N| N N HASH_DIRECTORY CLASS_OID: N| N| N (Rootclass), ATTRID: -N
+ N| N N HASH CLASS_OID: N| N| N (Rootclass), ATTRID: -N
+ N| N N HASH_DIRECTORY CLASS_OID: N| N| N (Rootclass), ATTRID: -N
+ N| N N CATALOG
+ N| N N VACUUM DATA
+ N| N N DROPPED FILES
+ N| N N HEAP CLASS_OID: N| N| N (db_root)
+ N| N N HEAP CLASS_OID: N| N| N (_db_user)
+ N| N N BTREE CLASS_OID: N| N| N (_db_user), u__db_user_name, ATTRID: N
+ N| N N HEAP CLASS_OID: N| N| N (_db_password)
+ N|N N HEAP CLASS_OID: N| N| N (_db_authorization)
+ N|N N BTREE CLASS_OID: N| N| N (_db_class), i__db_class_unique_name, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_class), i__db_class_class_name_owner, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_class), i__db_class_class_of, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_class)
+ N|N N BTREE CLASS_OID: N| N| N (_db_attribute), i__db_attribute_class_of_attr_name_attr_type, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_attribute)
+ N|N N BTREE CLASS_OID: N| N| N (_db_domain), i__db_domain_object_of, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_domain), i__db_domain_data_type, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_domain)
+ N|N N BTREE CLASS_OID: N| N| N (_db_method), i__db_method_class_of_meth_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_method)
+ N|N N BTREE CLASS_OID: N| N| N (_db_meth_sig), i__db_meth_sig_meth_of, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_meth_sig)
+ N|N N BTREE CLASS_OID: N| N| N (_db_meth_arg), i__db_meth_arg_meth_sig_of, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_meth_arg)
+ N|N N BTREE CLASS_OID: N| N| N (_db_meth_file), i__db_meth_file_class_of, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_meth_file)
+ N|N N BTREE CLASS_OID: N| N| N (_db_query_spec), i__db_query_spec_class_of, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_query_spec)
+ N|N N BTREE CLASS_OID: N| N| N (_db_index), i__db_index_class_of, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_index), i__db_index_index_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_index)
+ N|N N BTREE CLASS_OID: N| N| N (_db_index_key), i__db_index_key_index_of, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_index_key)
+ N|N N BTREE CLASS_OID: N| N| N (_db_auth), i__db_auth_grantee, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_auth), i__db_auth_object_of, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_auth)
+ N|N N BTREE CLASS_OID: N| N| N (_db_trigger), pk__db_trigger_unique_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_trigger)
+ N|N N BTREE CLASS_OID: N| N| N (_db_partition), i__db_partition_class_of_pname, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_partition)
+ N|N N BTREE CLASS_OID: N| N| N (_db_data_type), pk__db_data_type_type_id_type_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_data_type)
+ N|N N BTREE CLASS_OID: N| N| N (_db_stored_procedure), pk_db_stored_procedure_unique_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_stored_procedure)
+ N|N N BTREE CLASS_OID: N| N| N (_db_stored_procedure_args), i__db_stored_procedure_args_sp_of, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_stored_procedure_args)
+ N|N N BTREE CLASS_OID: N| N| N (_db_stored_procedure_code), pk__db_stored_procedure_code_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_stored_procedure_code)
+ N|N N BTREE CLASS_OID: N| N| N (_db_serial), pk_db_serial_unique_name, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_serial), u__db_serial_name_owner, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_serial)
+ N|N N BTREE CLASS_OID: N| N| N (_db_ha_apply_info), u__db_ha_apply_info_stream_id, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_ha_apply_info), u__db_ha_apply_info_db_name_copied_log_path, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_ha_apply_info)
+ N|N N BTREE CLASS_OID: N| N| N (_db_collation), pk__db_collation_coll_id, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_collation)
+ N|N N HEAP CLASS_OID: N| N| N (_db_charset)
+ N|N N HEAP CLASS_OID: N| N| N (dual)
+ N|N N BTREE CLASS_OID: N| N| N (_db_synonym), pk__db_synonym_unique_name, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_synonym), i__db_synonym_name_owner_is_public, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_synonym)
+ N|N N BTREE CLASS_OID: N| N| N (_db_server), pk__db_server_link_name_owner, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_server)
+ N|N N BTREE CLASS_OID: N| N| N (_db_histogram), u__db_histogram_class_of_key_attr, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_histogram)
+ N|N N HEAP CLASS_OID: N| N| N (_db_global_tran)
+ N|N N BTREE CLASS_OID: N| N| N (_db_ha_apply_stat), u__db_ha_apply_stat_db_name_copied_log_path, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_ha_apply_stat)
+ N|N N BTREE CLASS_OID: N| N| N (_db_ha_apply_worker_stat), u__db_ha_apply_worker_stat_db_name_copied_log_path_worker_idx, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_ha_apply_worker_stat)
+ N|N N BTREE CLASS_OID: N| N| N (_db_ha_applied_tx_marker), pk__db_ha_applied_tx_marker_stream_id_commit_pageid_commit_offset, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_ha_applied_tx_marker)
+ N|N N BTREE CLASS_OID: N| N| N (_db_sensitivity_label), pk__db_sensitivity_label_attr_of, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_sensitivity_label)
+ N|N N BTREE CLASS_OID: N| N| N (_db_sensitivity_label_grade), pk__db_sensitivity_label_grade_name, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_sensitivity_label_grade), u__db_sensitivity_label_grade_grade_level, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_sensitivity_label_grade)
+ N|N N BTREE CLASS_OID: N| N| N (_db_sensitivity_label_info_type), pk__db_sensitivity_label_info_type_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_sensitivity_label_info_type)
+ N|N N BTREE CLASS_OID: N| N| N (_db_sensitivity_label_source), pk__db_sensitivity_label_source_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_sensitivity_label_source)
+ N|N N BTREE CLASS_OID: N| N| N (dba.tN), pk_tN_a, ATTRID: N
+ N|N N HEAP_REUSE_SLOTS CLASS_OID: N| N| N (dba.tN)
+ N|N N BTREE CLASS_OID: N| N| N (dba.tN), iN, ATTRID: N
+ N|N N HEAP_REUSE_SLOTS CLASS_OID: N| N| N (dba.tN)

@@ -24,6 +24,9 @@
 #include "parser.h"
 #include "string_buffer.hpp"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 const char *pt_generic_type_to_string (pt_generic_type_enum type)
 {
   static const char *arr[] =

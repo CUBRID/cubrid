@@ -51,6 +51,7 @@ main (int argc, char *argv[])
   T_BROKER_INFO br_info[MAX_BROKER_NUM];
   int num_broker, master_shm_id;
   int as_number = -1;
+  int i;
 
   if (argc == 2 && strcmp (argv[1], "--version") == 0)
     {
@@ -100,6 +101,23 @@ main (int argc, char *argv[])
     }
 
   admin_err_msg[0] = '\0';
+
+#if !defined (WINDOWS)
+  /* a DIRECT_HANDOFF broker has sessions where it had CAS processes: the number is the one of a session's SQL log */
+  for (i = 0; as_number > 0 && i < num_broker; i++)
+    {
+      if (strcasecmp (br_name, br_info[i].name) == 0 && br_info[i].direct_handoff == ON)
+	{
+	  if (admin_session_log_change (master_shm_id, br_name, as_number, conf_name, conf_value) < 0)
+	    {
+	      printf ("%s\n", admin_err_msg);
+	      exit (0);
+	    }
+	  printf ("OK\n");
+	  return 0;
+	}
+    }
+#endif /* !WINDOWS */
 
   if (admin_conf_change (master_shm_id, br_name, conf_name, conf_value, as_number) < 0)
     {

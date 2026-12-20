@@ -38,5 +38,6 @@ extern void *hl_lea_alloc (UINTPTR heap_id, size_t sz);
 extern void *hl_lea_realloc (UINTPTR heap_id, void *ptr, size_t sz);
 extern void hl_lea_free (UINTPTR heap_id, void *ptr);
 extern void hl_clear_lea_heap (UINTPTR heap_id);
+extern size_t hl_lea_heap_footprint (UINTPTR heap_id);
 
 #endif /* _CUSTOMHEAPS_H_ */

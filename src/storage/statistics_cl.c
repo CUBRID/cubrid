@@ -38,6 +38,9 @@
 #include "db.h"
 #include "dbtype_function.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 static CLASS_STATS *stats_client_unpack_statistics (char *buffer);
 
 /*

@@ -137,7 +137,7 @@ namespace cubpl
       // runtime (temporary)
       std::queue<cubmem::block> m_data_queue;
 
-      cubmethod::header m_client_header; // header sending to cubridcs
+      cubmethod::header m_client_header; // header sending to the client half
       cubmethod::header m_java_header; // header sending to cub_javasp
 
       /* the user whose rights CAS runs this stack's callbacks with; empty runs them as the user of its request */

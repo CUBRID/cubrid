@@ -44,9 +44,6 @@
 #include "vacuum.h"
 #endif /* SERVER_MODE */
 #if !defined(WINDOWS)
-#if defined(CS_MODE)
-#include "db.h"
-#endif /* CS_MODE */
 #if defined(SERVER_MODE)
 #include "server_support.h"
 #include "connection_defs.h"
@@ -274,18 +271,7 @@ log_does_allow_replication (void)
 #if defined(WINDOWS) || defined(SA_MODE)
   return false;
 
-#elif defined(CS_MODE)		/* WINDOWS || SA_MODE */
-  int client_type;
-
-  client_type = db_get_client_type ();
-  if (client_type == DB_CLIENT_TYPE_LOG_COPIER || client_type == DB_CLIENT_TYPE_LOG_APPLIER)
-    {
-      return false;
-    }
-
-  return true;
-
-#elif defined(SERVER_MODE)	/* CS_MODE */
+#elif defined(SERVER_MODE)
   HA_SERVER_STATE ha_state;
 
   /* Vacuum workers are not allowed to reach this code */

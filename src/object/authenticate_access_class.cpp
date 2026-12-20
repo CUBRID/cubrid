@@ -35,6 +35,8 @@
 #include "virtual_object.h"
 #include "schema_system_catalog.hpp" /* sm_is_system_class () */
 #include "sp_context_rules.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define UNIQUE_SAVEPOINT_CHANGE_OWNER_WITH_RENAME "cHANGEoWNERwITHrENAME"
 #define IS_CATALOG_CLASS(name) sm_is_system_class (std::string_view (name))
@@ -906,7 +908,6 @@ check_authorization (MOP classobj, SM_CLASS *sm_class, DB_AUTH type)
 {
   int error = NO_ERROR;
   unsigned int *bits;
-
   /*
    * Callers generally check Au_disable already to avoid the function call.
    * Check it again to be safe, at this point, it isn't going to add anything.

@@ -65,7 +65,6 @@
 #include "object_accessor.h"
 #include "load_object.h"
 #include "locator_cl.h"
-#include "network_cl.h"
 #include "network_interface_cl.h"
 #include "schema_system_catalog_constants.h"
 #include "file_io.h"
@@ -75,6 +74,16 @@
 #include "transaction_cl.h"
 #include "log_applier_sql_log.h"
 #include "replication.h"
+#if defined (SERVER_MODE)
+#include "xserver_interface.h"
+#include "client_session_context.hpp"
+#include "connection_support.hpp"
+#include "driver_session.hpp"
+#include "quick_fit.h"
+#include "server_support.h"
+#include "thread_manager.hpp"
+#endif /* SERVER_MODE */
+#include "log_applier_run.hpp"
 #include "util_func.h"
 #include "dbtype.h"
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
@@ -104,12 +113,15 @@
 
 
 #include <atomic>
+#include <mutex>
 #include <vector>
 
 #if defined(AIX)
 #include <procinfo.h>
 #include <sys/types.h>
 #endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define LA_DEFAULT_CACHE_BUFFER_SIZE            100
 #define LA_MAX_REPL_ITEM_WITHOUT_RELEASE_PB     50
@@ -185,6 +197,10 @@
     LA_LOG_READ_ALIGN(result, (offset), (pageid), (log_pgptr));   \
   } while(0)
 
+#if defined (SERVER_MODE)
+/* a log applier is threads of the server: a stop request of its HA thread group ends their sleep */
+#define LA_SLEEP(sec, usec) (void) css_ha_group_sleep ((sec) * 1000 + (usec) / 1000)
+#else /* SERVER_MODE */
 #define LA_SLEEP(sec, usec) \
  do { \
    struct timeval sleep_time_val; \
@@ -192,6 +208,7 @@
    sleep_time_val.tv_usec = (usec); \
    select (0, 0, 0, 0, &sleep_time_val); \
  } while(0)
+#endif /* !SERVER_MODE */
 
 /* move the data inside the record (identical to HEAP_MOVE_INSIDE_RECORD) */
 #define LA_MOVE_INSIDE_RECORD(rec, dest_offset, src_offset) \
@@ -502,8 +519,10 @@ struct la_ha_apply_info
   DB_DATETIME start_time;
 };
 
+#if !defined (SERVER_MODE)
 /* Global variable for LA */
 LA_INFO la_Info;
+#endif /* !SERVER_MODE */
 
 /*
  * Lookup index over la_Info.repl_lists. The coordinator keeps a slot until its commit retires, so the array holds
@@ -512,10 +531,12 @@ LA_INFO la_Info;
  * tranid field, so it stays valid while the slot is in the table), and la_Apply_free_slots is a stack of the
  * positions below cur_repl whose slot is free. The stack is sized with repl_lists, so pushing never fails.
  */
+#if !defined (SERVER_MODE)
 static MHT_TABLE *la_Apply_slot_of = NULL;
 static int *la_Apply_free_slots = NULL;
 static int la_Apply_free_count = 0;
 static int la_Apply_free_capacity = 0;
+#endif /* !SERVER_MODE */
 
 /* OOS sql.log value cache: one entry per OOS column value, keyed by master's
  * head OID (chunk_index=0).  Linked list owns memory; hash gives O(1) lookup.
@@ -573,12 +594,16 @@ static thread_local std::vector<char> la_sql_log_lob_stored;
 static thread_local std::vector<char> la_sql_log_lob_plain;
 /* *INDENT-ON* */
 
+#if !defined (SERVER_MODE)
 static bool la_applier_need_shutdown = false;
+#endif /* !SERVER_MODE */
 /* A worker stopped the applier after an error of its own. That stop does not count as a forced shutdown
  * (la_force_shutdown): the worker's error decides, as an error of the serial applier does, whether applylogdb
  * connects again. la_Worker_exit_error keeps the first such error so la_apply_log_file can return it. */
+#if !defined (SERVER_MODE)
 static bool la_applier_stop_by_worker = false;
 static volatile int la_Worker_exit_error = NO_ERROR;
+#endif /* !SERVER_MODE */
 static thread_local LA_PINNED_PAGE_BUFFER *la_Pinned_page_buffers = NULL;
 static thread_local int la_Pinned_page_buffer_count = 0;
 
@@ -611,6 +636,7 @@ static thread_local bool la_Item_free_deferred = false;	/* this thread is a work
 static thread_local LA_ITEM *la_Item_return_head = NULL;	/* this worker's spent items, not handed back yet */
 static thread_local LA_ITEM *la_Item_return_tail = NULL;
 static thread_local int la_Item_return_count = 0;
+#if !defined (SERVER_MODE)
 static pthread_mutex_t la_Item_returned_mutex = PTHREAD_MUTEX_INITIALIZER;
 static LA_ITEM *la_Item_returned = NULL;	/* handed back by the workers, for the coordinator to free */
 /* *INDENT-OFF* */
@@ -624,13 +650,16 @@ static std::atomic<INT64> la_Item_charged_bytes (0);
 /* *INDENT-ON* */
 /* the most la_Item_charged_bytes before the coordinator stops submitting units: la_read_ahead_item_budget_bytes */
 static INT64 la_Item_budget_bytes = 0;
+#endif /* !SERVER_MODE */
 static thread_local int la_Pinned_page_buffer_capacity = 0;
+#if !defined (SERVER_MODE)
 static bool la_applier_shutdown_by_signal = false;
 static char la_slave_db_name[DB_MAX_IDENTIFIER_LENGTH + 1];
 static char la_peer_host[CUB_MAXHOSTNAMELEN + 1];
 
 static bool la_enable_sql_logging = false;
 static LA_WORKER la_apply_Workers[LA_MAX_WORKER_COUNT];
+#endif /* !SERVER_MODE */
 
 /* The SQL parser keeps static globals that are not thread-safe; the coordinator (apply info) and a
  * worker (statement items) compiling at the same time trip assertions such as parser_pop_hint_node.
@@ -642,7 +671,9 @@ static LA_WORKER la_apply_Workers[LA_MAX_WORKER_COUNT];
  * and then waits for the mutex to store the statistics never releases it. The coordinator takes the mutex once for
  * its whole transaction, from the first statement to the commit or abort (la_coordinator_tran_begin), and its
  * statements take it again on the same thread (la_sql_compile_lock counts the depth). */
+#if !defined (SERVER_MODE)
 static pthread_mutex_t la_sql_compile_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif /* !SERVER_MODE */
 static thread_local int la_sql_compile_depth = 0;
 
 /* Inside its transaction the coordinator holds the mutex, so a statement of it waiting for a worker's lock keeps the
@@ -687,9 +718,12 @@ enum la_apply_info_thread_state
 
 /* la_Apply_info_mutex guards the variables after it up to la_Apply_info_thread_error, and la_Info.stored_required_lsa
  * while the thread runs */
+#if !defined (SERVER_MODE)
 static pthread_mutex_t la_Apply_info_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif /* !SERVER_MODE */
 /* the thread waits on it with a deadline on CLOCK_MONOTONIC, as the other applier waits do, so a change of the system
  * time does not stretch or cut its store interval (la_cond_init_monotonic in la_apply_info_thread_start) */
+#if !defined (SERVER_MODE)
 static pthread_cond_t la_Apply_info_cond = PTHREAD_COND_INITIALIZER;
 static bool la_Apply_info_cond_monotonic = false;
 static LA_APPLY_INFO_VALUES la_Apply_info_values;	/* the latest values the coordinator published */
@@ -698,26 +732,440 @@ static unsigned long la_Apply_info_store_failures = 0;	/* stores that failed; pu
 static bool la_Apply_info_thread_stop = false;
 static la_apply_info_thread_state la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_NONE;
 static int la_Apply_info_thread_error = NO_ERROR;	/* the server went down while the thread stored */
+#endif /* !SERVER_MODE */
 /* the coordinator's own: whether the thread runs and stores what is published */
+#if !defined (SERVER_MODE)
 static bool la_Apply_info_thread_running = false;
 static pthread_t la_Apply_info_thread;
+#endif /* !SERVER_MODE */
 
 /* another bounded delete of markers is needed even when no new task retires; set by the store, read by the
  * coordinator's main loop */
+#if !defined (SERVER_MODE)
 /* *INDENT-OFF* */
 static std::atomic<bool> la_Marker_cleanup_pending (false);
 /* *INDENT-ON* */
+#endif /* !SERVER_MODE */
 
 /* ranges of commit LSAs the previous run marked as applied above last_committed_lsa, sorted by their first LSA and
  * not overlapping; set at startup, read-only while the workers run (see LA_APPLIED_TX_MARKER_NAME) */
+#if !defined (SERVER_MODE)
 static LA_LSA_RANGE *la_Applied_tx_markers = NULL;
 static int la_Applied_tx_marker_count = 0;
+#endif /* !SERVER_MODE */
 /* every commit at or below it was applied by the previous run: the largest range marker loaded; NULL when none */
+#if !defined (SERVER_MODE)
 static LOG_LSA la_Applied_tx_upto_lsa = LSA_INITIALIZER;
+#endif /* !SERVER_MODE */
+
+#if defined (SERVER_MODE)
+/* A server runs a log applier for every HA peer: what the applylogdb process kept in file variables is the run
+ * structure of the applier the thread works for. Its coordinator, its workers and its apply info thread share the
+ * run; what the process kept per thread (thread_local above) stays per thread. */
+// *INDENT-OFF*
+struct la_run
+{
+  LA_INFO info;
+  MHT_TABLE *apply_slot_of = NULL;
+  int *apply_free_slots = NULL;
+  int apply_free_count = 0;
+  int apply_free_capacity = 0;
+  bool need_shutdown = false;
+  bool stop_by_worker = false;
+  volatile int worker_exit_error = NO_ERROR;
+  pthread_mutex_t item_returned_mutex = PTHREAD_MUTEX_INITIALIZER;
+  LA_ITEM *item_returned = NULL;
+  std::atomic<bool> item_returned_any {false};
+  std::atomic<INT64> item_charged_bytes {0};
+  INT64 item_budget_bytes = 0;
+  bool shutdown_by_signal = false;	/* stopped by its HA thread group */
+  char slave_db_name[DB_MAX_IDENTIFIER_LENGTH + 1] = {};
+  char peer_host[CUB_MAXHOSTNAMELEN + 1] = {};
+  bool enable_sql_logging = false;
+  LA_WORKER apply_workers[LA_MAX_WORKER_COUNT] = {};
+  pthread_mutex_t sql_compile_mutex = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_t apply_info_mutex = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t apply_info_cond = PTHREAD_COND_INITIALIZER;
+  bool apply_info_cond_monotonic = false;
+  LA_APPLY_INFO_VALUES apply_info_values = {};
+  UINT64 apply_info_publish_count = 0;
+  unsigned long apply_info_store_failures = 0;
+  bool apply_info_thread_stop = false;
+  la_apply_info_thread_state apply_info_thread_state = LA_APPLY_INFO_THREAD_NONE;
+  int apply_info_thread_error = NO_ERROR;
+  bool apply_info_thread_running = false;
+  pthread_t apply_info_thread = {};
+  std::atomic<bool> marker_cleanup_pending {false};
+  LA_LSA_RANGE *applied_tx_markers = NULL;
+  int applied_tx_marker_count = 0;
+  LOG_LSA applied_tx_upto_lsa = LSA_INITIALIZER;
+  /* what the process kept in function statics: the applier's own, as every applier of the server runs at once */
+  UINT64 store_last_ns = 0;	/* la_coordinator_store_apply_info_at_interval */
+  UINT64 last_stat_store_ns = 0;	/* la_apply_info_store */
+  UINT64 last_marker_delete_ns = 0;
+  LOG_PAGE *arv_hdr_page = NULL;	/* la_get_range_of_archive: the page an archive's header is read into */
+  unsigned int cache_replace_last = 0;	/* la_cache_buffer_replace: the last buffer it looked at */
+  int commit_check_ha_mode = -1;	/* la_check_time_commit: ha_mode of the files the run began with */
+  int delay_hist_idx = 0;	/* la_get_adaptive_time_commit_interval */
+  int replica_ha_mode = -1;	/* la_init and la_delay_replica: ha_mode as above, the parameters as the run read them */
+  int replica_delay = -1;
+  time_t replica_time_bound = -1;
+  char *replica_time_bound_str = (char *) -1;
+  /* the memory the sessions of the workers and of the apply info thread hold, as each last reported it */
+  std::atomic<size_t> session_bytes[LA_MAX_WORKER_COUNT + 1] = {};
+  void *modules[LA_RUN_MODULE_COUNT] = {};	/* the module parts of the run (log_applier_run.hpp) */
+
+  ~la_run ()
+  {
+    free (arv_hdr_page);
+  }
+};
+/* the run the calling thread works for (la_run_bind) */
+static thread_local __attribute__ ((tls_model ("initial-exec"))) la_run *la_Run_bound = NULL;
+// *INDENT-ON*
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test calls the applier's functions out of any run: the run of the process, as the applylogdb process had
+ * its globals */
+static la_run *la_run_process (void);
+#define la_Run (la_Run_bound != NULL ? la_Run_bound : la_run_process ())
+#else
+#define la_Run (assert (la_Run_bound != NULL), la_Run_bound)
+#endif
+
+#define la_Info (la_Run->info)
+#define la_Apply_slot_of (la_Run->apply_slot_of)
+#define la_Apply_free_slots (la_Run->apply_free_slots)
+#define la_Apply_free_count (la_Run->apply_free_count)
+#define la_Apply_free_capacity (la_Run->apply_free_capacity)
+#define la_applier_need_shutdown (la_need_shutdown_ref ())
+#define la_applier_stop_by_worker (la_Run->stop_by_worker)
+#define la_Worker_exit_error (la_Run->worker_exit_error)
+#define la_Item_returned_mutex (la_Run->item_returned_mutex)
+#define la_Item_returned (la_Run->item_returned)
+#define la_Item_returned_any (la_Run->item_returned_any)
+#define la_Item_charged_bytes (la_Run->item_charged_bytes)
+#define la_Item_budget_bytes (la_Run->item_budget_bytes)
+#define la_applier_shutdown_by_signal (la_Run->shutdown_by_signal)
+#define la_slave_db_name (la_Run->slave_db_name)
+#define la_peer_host (la_Run->peer_host)
+#define la_enable_sql_logging (la_Run->enable_sql_logging)
+#define la_apply_Workers (la_Run->apply_workers)
+#define la_sql_compile_mutex (la_Run->sql_compile_mutex)
+#define la_Apply_info_mutex (la_Run->apply_info_mutex)
+#define la_Apply_info_cond (la_Run->apply_info_cond)
+#define la_Apply_info_cond_monotonic (la_Run->apply_info_cond_monotonic)
+#define la_Apply_info_values (la_Run->apply_info_values)
+#define la_Apply_info_publish_count (la_Run->apply_info_publish_count)
+#define la_Apply_info_store_failures (la_Run->apply_info_store_failures)
+#define la_Apply_info_thread_stop (la_Run->apply_info_thread_stop)
+#define la_Apply_info_thread_state (la_Run->apply_info_thread_state)
+#define la_Apply_info_thread_error (la_Run->apply_info_thread_error)
+#define la_Apply_info_thread_running (la_Run->apply_info_thread_running)
+#define la_Apply_info_thread (la_Run->apply_info_thread)
+#define la_Marker_cleanup_pending (la_Run->marker_cleanup_pending)
+#define la_Applied_tx_markers (la_Run->applied_tx_markers)
+#define la_Applied_tx_marker_count (la_Run->applied_tx_marker_count)
+#define la_Applied_tx_upto_lsa (la_Run->applied_tx_upto_lsa)
+/* the ha_mode of the files the run read: the applier's own decisions take it, the server's code keeps the server's */
+#define LA_RUN_HA_MODE() (la_Run->replica_ha_mode)
+
+// *INDENT-OFF*
+thread_local __attribute__ ((tls_model ("initial-exec"))) void **la_Run_modules = NULL;
+// *INDENT-ON*
+
+/* the factories of the module parts, filled before main () by the modules' registrars */
+static void *(*la_Run_module_create[LA_RUN_MODULE_COUNT]) (void);
+static void (*la_Run_module_destroy[LA_RUN_MODULE_COUNT]) (void *);
+
+void
+la_run_register_module (la_run_module module, void *(*create) (void), void (*destroy) (void *))
+{
+  la_Run_module_create[module] = create;
+  la_Run_module_destroy[module] = destroy;
+}
+
+/* the calling thread works for the run (NULL: for none) */
+static void
+la_run_bind (la_run * run)
+{
+  la_Run_bound = run;
+  la_Run_modules = (run != NULL) ? run->modules : NULL;
+}
+
+/* a run that has opened nothing: la_shutdown () closes what a run has open */
+static void
+la_run_no_files (la_run * run)
+{
+  run->info.arv_log.log_vdes = NULL_VOLDES;
+  run->info.act_log.log_vdes = NULL_VOLDES;
+  run->info.log_path_lockf_vdes = NULL_VOLDES;
+  run->info.db_lockf_vdes = NULL_VOLDES;
+}
+
+/* a new run: zeroed as the process's globals were, with the module parts */
+static la_run *
+la_run_new (void)
+{
+  la_run *run = new la_run ();
+  int i;
+
+  la_run_no_files (run);
+  for (i = 0; i < LA_RUN_MODULE_COUNT; i++)
+    {
+      /* a unit test that compiles this file in leaves the modules to the library's registrations */
+      if (la_Run_module_create[i] != NULL)
+	{
+	  run->modules[i] = (*la_Run_module_create[i]) ();
+	}
+    }
+  return run;
+}
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+static la_run *
+la_run_process (void)
+{
+  static la_run *run = NULL;
+  static std::once_flag once;
+
+  // *INDENT-OFF*
+  std::call_once (once, [] ()
+    {
+      run = la_run_new ();
+    });
+  // *INDENT-ON*
+  return run;
+}
+
+void **
+la_run_process_modules (void)
+{
+  return la_run_process ()->modules;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+
+static void
+la_run_delete (la_run * run)
+{
+  int i;
+
+  for (i = 0; i < LA_RUN_MODULE_COUNT; i++)
+    {
+      if (run->modules[i] != NULL)
+	{
+	  (*la_Run_module_destroy[i]) (run->modules[i]);
+	}
+    }
+  delete run;
+}
+
+/* every read of the flag takes the stop request of the applier's HA thread group in */
+static bool &
+la_need_shutdown_ref (void)
+{
+  if (!la_Run->need_shutdown && css_ha_group_stop_requested ())
+    {
+      la_Run->need_shutdown = true;
+      la_Run->shutdown_by_signal = true;
+    }
+  return la_Run->need_shutdown;
+}
+
+/* what a thread of the run takes from the thread that makes it */
+struct la_run_thread_start
+{
+  la_run *run;
+  void *ha_group;
+  const SYSPRM_CLIENT_VALUES *client_values;
+  char msglog[PATH_MAX];
+  void *(*body) (void *);
+  void *arg;
+};
+
+/* a thread of the run: a thread of the server, as its HA thread group's own (css_ha_group_thread) */
+static void *
+la_run_thread (void *arg)
+{
+  la_run_thread_start start = *(la_run_thread_start *) arg;
+  cubthread::entry * entry_p;
+  cuberr::context * er_context_p = NULL;
+  void *ret;
+
+  free (arg);
+  pthread_setname_np (pthread_self (), "ha-apply");
+  entry_p = cubthread::get_manager ()->claim_entry ();
+  if (entry_p != NULL)
+    {
+      entry_p->register_id ();
+      entry_p->type = TT_SERVER;
+      entry_p->tran_index = -1;
+      entry_p->m_status = cubthread::entry::status::TS_RUN;
+      entry_p->shutdown = false;
+      entry_p->get_error_context ().register_thread_local ();
+    }
+  else
+    {
+      /* no entry to run the session on: the body fails to begin it (la_run_session_begin) and reports that */
+      er_context_p = new cuberr::context ();
+      er_context_p->register_thread_local ();
+    }
+  la_run_bind (start.run);
+  css_ha_group_adopt (start.ha_group);
+  sysprm_set_thread_client_values (start.client_values);
+  if (start.msglog[0] != '\0')
+    {
+      er_set_thread_msglog (start.msglog);
+    }
+
+  ret = (*start.body) (start.arg);
+
+  er_set_thread_msglog (NULL);
+  sysprm_set_thread_client_values (NULL);
+  css_ha_group_adopt (NULL);
+  la_run_bind (NULL);
+  if (entry_p != NULL)
+    {
+      entry_p->tran_index = NULL_TRAN_INDEX;
+      entry_p->m_status = cubthread::entry::status::TS_DEAD;
+      entry_p->private_lru_index = -1;
+      entry_p->m_is_private_lru_enabled = false;
+      entry_p->get_error_context ().deregister_thread_local ();
+      entry_p->unregister_id ();
+      cubthread::get_manager ()->retire_entry (*entry_p);
+    }
+  else
+    {
+      er_context_p->deregister_thread_local ();
+      delete er_context_p;
+    }
+  return ret;
+}
+
+int
+la_run_thread_create (pthread_t * tid, void *(*body) (void *), void *arg)
+{
+  la_run_thread_start *start = (la_run_thread_start *) malloc (sizeof (la_run_thread_start));
+  const char *msglog = er_get_thread_msglog ();
+  int error;
+
+  if (start == NULL)
+    {
+      return ENOMEM;
+    }
+  start->run = la_Run;
+  start->ha_group = css_ha_group_current ();
+  start->client_values = sysprm_get_thread_client_values ();
+  strncpy_bufsize (start->msglog, msglog != NULL ? msglog : "");
+  start->body = body;
+  start->arg = arg;
+  error = pthread_create (tid, NULL, la_run_thread, start);
+  if (error != 0)
+    {
+      free (start);
+    }
+  return error;
+}
+
+/* the session of this thread (a worker's or the apply info thread's) and its slot of la_run::session_bytes */
+// *INDENT-OFF*
+static thread_local cubconn::adoption::internal_session *la_Run_session = NULL;
+// *INDENT-ON*
+static thread_local int la_Run_session_slot = -1;
+
+int
+la_run_session_begin (int sub_index)
+{
+  char program_name[DB_MAX_IDENTIFIER_LENGTH];
+  int error;
+
+  assert (la_Run_session == NULL && sub_index >= 0 && sub_index <= LA_MAX_WORKER_COUNT);
+  if (thread_get_thread_entry_info () == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
+      return ER_CSS_CLIENTS_EXCEEDED;
+    }
+  /* the name db_restart_sub () gives a sub-client of the applylogdb process */
+  snprintf (program_name, sizeof (program_name), "%s(%d)", UTIL_APPLYLOGDB, sub_index + 1);
+  error = cubconn::adoption::internal_session_begin (DB_CLIENT_TYPE_LOG_APPLIER, program_name, la_slave_db_name,
+						     &la_Run_session);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  la_Run_session_slot = sub_index;
+  /* a stop request interrupts the session's transaction, which may wait for a lock without a limit */
+  css_ha_group_add_tran_index (tm_Tran_index);
+  la_run_publish_session_bytes (0);
+  return NO_ERROR;
+}
+
+void
+la_run_session_end (void)
+{
+  if (la_Run_session == NULL)
+    {
+      return;
+    }
+  css_ha_group_remove_tran_index (tm_Tran_index);
+  la_Run->session_bytes[la_Run_session_slot].store (0, std::memory_order_relaxed);
+  /* what the session still writes must go through after a stop interrupted its transaction (the stop's interrupt is no
+   * cancel of the session: log_set_interrupt () would leave it) */
+  xlogtb_set_interrupt (thread_get_thread_entry_info (), 0);
+  cubconn::adoption::internal_session_end (la_Run_session);
+  la_Run_session = NULL;
+  la_Run_session_slot = -1;
+}
+
+void
+la_run_publish_session_bytes (size_t other_bytes)
+{
+  if (la_Run_session_slot >= 0)
+    {
+      la_Run->session_bytes[la_Run_session_slot].store (csc_memory_bytes (csc_current ()) + other_bytes,
+							std::memory_order_relaxed);
+    }
+}
+
+/* the memory the sessions of the run's other threads hold, as they last reported it */
+static size_t
+la_run_sessions_bytes (void)
+{
+  size_t sum = 0;
+  int i;
+
+  for (i = 0; i <= LA_MAX_WORKER_COUNT; i++)
+    {
+      sum += la_Run->session_bytes[i].load (std::memory_order_relaxed);
+    }
+  return sum;
+}
+
+/* the record buffers of a worker */
+static size_t
+la_worker_recdes_pool_bytes (const LA_APPLY_WORKER_CONTEXT * context)
+{
+  const LA_RECDES_POOL *pool = &context->recdes_pool;
+
+  return (size_t) (pool->num_recdes + pool->overflow_count) * (size_t) pool->db_page_size;
+}
+#else /* SERVER_MODE */
+#define LA_RUN_HA_MODE() (prm_get_integer_value (PRM_ID_HA_MODE))
+#endif /* SERVER_MODE */
+
+#if defined(CUBRID_UNIT_TEST_ENABLED) && defined (SERVER_MODE)
+/* bridge_la_fail_repl_item (): an item applied with no client of a database, whose class is not found */
+static bool bridge_la_no_client = false;
+#define LA_FIND_CLASS(name) \
+  (bridge_la_no_client ? (er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_NO_CONNECT, 0), (DB_OBJECT *) NULL) \
+   : db_find_class (name))
+#else
+#define LA_FIND_CLASS(name) db_find_class (name)
+#endif
 
 static void la_stat_describe_applier (LA_STAT_APPLIER * applier);
 
-#if defined (WINDOWS)
+#if defined (SERVER_MODE)
+#elif defined (WINDOWS)
 static void la_shutdown_by_signal (void);
 #else /* !WINDOWS */
 static void la_shutdown_by_signal (int);
@@ -988,6 +1436,7 @@ static THREAD_RET_T THREAD_CALLING_CONVENTION la_process_dk_request (void *arg);
  *        set the "need_shutdown" flag as true, then each threads would
  *        process "shutdown"
  */
+#if !defined (SERVER_MODE)
 static void
 #if defined (WINDOWS)
 la_shutdown_by_signal (void)
@@ -998,6 +1447,7 @@ la_shutdown_by_signal (int ignore)
   la_applier_need_shutdown = true;
   la_applier_shutdown_by_signal = true;
 }
+#endif /* !SERVER_MODE */
 
 /*
  * la_force_shutdown() - whether applylogdb was told to stop, so it must not connect again after an error
@@ -1007,6 +1457,10 @@ la_shutdown_by_signal (int ignore)
 bool
 la_force_shutdown (void)
 {
+#if defined (SERVER_MODE)
+  /* asked by the group's thread between two runs of the applier */
+  return css_ha_group_stop_requested ();
+#endif /* SERVER_MODE */
   if (la_applier_shutdown_by_signal)
     {
       return true;
@@ -1174,7 +1628,11 @@ la_coordinator_add_result_stats (const LA_RESULT * result)
 static int
 la_coordinator_store_apply_info_at_interval (void)
 {
+#if defined (SERVER_MODE)
+  UINT64 & last_store_ns = la_Run->store_last_ns;
+#else
   static UINT64 last_store_ns = 0;
+#endif
   UINT64 now_ns;
   UINT64 interval_ns;
 
@@ -1324,7 +1782,7 @@ la_worker_find_class (LA_APPLY_WORKER_CONTEXT * context, const char *class_name)
       return context->cached_class_mop;
     }
 
-  class_mop = db_find_class (class_name);
+  class_mop = LA_FIND_CLASS (class_name);
   if (context == NULL)
     {
       return class_mop;
@@ -1589,6 +2047,9 @@ la_worker_commit_batch (LA_APPLY_WORKER_CONTEXT * context, int task_count, unsig
   context->tran_applied_tasks = 0;
 
   la_worker_take_flush_failures (results, task_count);
+#if defined (SERVER_MODE)
+  la_run_publish_session_bytes (la_worker_recdes_pool_bytes (context));
+#endif /* SERVER_MODE */
 
   return NO_ERROR;
 }
@@ -1658,6 +2119,9 @@ la_worker_abort_batch (LA_APPLY_WORKER_CONTEXT * context)
   la_Flush_uncounted_inserts = 0;
   la_Flush_uncounted_updates = 0;
   la_Flush_uncounted_deletes = 0;
+#if defined (SERVER_MODE)
+  la_run_publish_session_bytes (la_worker_recdes_pool_bytes (context));
+#endif /* SERVER_MODE */
 }
 
 /*
@@ -1689,7 +2153,7 @@ la_coordinator_initialize_resources (void)
 
   config.commit_order_capacity = la_Info.commit_order_capacity;
   config.worker_count = la_Info.worker_count;
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+#if (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)) || defined (SERVER_MODE)
   config.run_each_task_alone = false;
 #else
   config.run_each_task_alone = true;
@@ -1892,7 +2356,12 @@ la_apply_info_store (bool final_store, bool * stored)
   LA_APPLY_INFO_VALUES values;
   int save_wait_msecs;
   int res;
+#if defined (SERVER_MODE)
+  UINT64 & last_stat_store_ns = la_Run->last_stat_store_ns;
+  UINT64 & last_marker_delete_ns = la_Run->last_marker_delete_ns;
+#else
   static UINT64 last_stat_store_ns = 0, last_marker_delete_ns = 0;
+#endif
   UINT64 now_ns;
   bool do_stat_store, do_marker_delete;
 
@@ -2047,7 +2516,7 @@ la_apply_info_thread_get_error (void)
 static void
 la_apply_info_thread_start (void)
 {
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+#if (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)) || defined (SERVER_MODE)
   la_apply_info_thread_state state;
 
   assert (!la_Apply_info_thread_running);
@@ -2068,7 +2537,7 @@ la_apply_info_thread_start (void)
   la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_STARTING;
   pthread_mutex_unlock (&la_Apply_info_mutex);
 
-  if (pthread_create (&la_Apply_info_thread, NULL, la_apply_info_thread_main, NULL) != 0)
+  if (LA_THREAD_CREATE (&la_Apply_info_thread, la_apply_info_thread_main, NULL) != 0)
     {
       la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_NONE;
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
@@ -2093,7 +2562,7 @@ la_apply_info_thread_start (void)
     }
 
   la_Apply_info_thread_running = true;
-#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
+#endif /* (CS_MODE && MULTI_CONN_TO_A_SERVER) || SERVER_MODE */
 }
 
 /*
@@ -2170,6 +2639,9 @@ la_apply_info_thread_main (void *arg)
       pthread_mutex_unlock (&la_Apply_info_mutex);
 
       error = la_apply_info_store (false, &stored);
+#if defined (SERVER_MODE)
+      la_run_publish_session_bytes (0);
+#endif /* SERVER_MODE */
 
       pthread_mutex_lock (&la_Apply_info_mutex);
       if (stored)
@@ -2389,7 +2861,11 @@ la_get_range_of_archive (int arv_log_num, LOG_PAGEID * fpageid, DKNPAGES * npage
   int arv_log_vdes = NULL_VOLDES;
   char arv_log_path[PATH_MAX];
 
+#if defined (SERVER_MODE)
+  LOG_PAGE *&hdr_page = la_Run->arv_hdr_page;
+#else
   static LOG_PAGE *hdr_page = NULL;
+#endif
 
   if (hdr_page == NULL)
     {
@@ -2856,7 +3332,11 @@ la_cache_buffer_replace (LA_CACHE_PB * cache_pb, LOG_PAGEID pageid, int *error_o
   int error = NO_ERROR;
   LA_CACHE_BUFFER *cache_buffer = NULL;
   int i, num_recently_free, found = -1;
+#if defined (SERVER_MODE)
+  unsigned int &last = la_Run->cache_replace_last;
+#else
   static unsigned int last = 0;
+#endif
 
   while (found < 0)
     {
@@ -6878,7 +7358,7 @@ bridge_la_make_item (LA_ITEM * item, int item_type)
  *		    RVREPL_DATA_DELETE
  *   skip(in): leave the item out as la_apply_repl_log does when it does not apply it again
  *
- * Note: without a database connection db_find_class () fails, and so does the item.
+ * Note: the item is applied with no client of a database: its class is not found, and the item fails.
  */
 int
 bridge_la_fail_repl_item (int item_type, bool skip)
@@ -6889,6 +7369,9 @@ bridge_la_fail_repl_item (int item_type, bool skip)
 
   bridge_la_make_item (&item, item_type);
 
+#if defined (SERVER_MODE)
+  bridge_la_no_client = true;
+#endif /* SERVER_MODE */
   switch (item_type)
     {
     case RVREPL_OOS_INSERT:
@@ -6909,6 +7392,9 @@ bridge_la_fail_repl_item (int item_type, bool skip)
     default:
       assert (false);
     }
+#if defined (SERVER_MODE)
+  bridge_la_no_client = false;
+#endif /* SERVER_MODE */
 
   if (error != NO_ERROR && skip)
     {
@@ -10241,7 +10727,7 @@ la_apply_oos_reuse_log (LA_APPLY * apply, LA_ITEM * item, LA_STATS * stats)
       goto end;
     }
 
-  class_obj = db_find_class (item->class_name);
+  class_obj = LA_FIND_CLASS (item->class_name);
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -10952,6 +11438,16 @@ la_apply_repl_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LOG_LSA 
 
 	      assert (er_errid () != NO_ERROR);
 	      errid = er_errid ();
+
+#if defined (SERVER_MODE)
+	      if (la_applier_need_shutdown == true && errid == ER_INTERRUPTED)
+		{
+		  /* A stop request interrupts the worker's transaction. The item did not fail for good: the task fails
+		   * with its slave transaction, is not retired, and is applied again after the restart. */
+		  error = errid;
+		  goto end;
+		}
+#endif /* SERVER_MODE */
 
 	      sb.clear ();
 	      db_sprint_value (la_get_item_pk_value (item), sb);
@@ -12289,6 +12785,17 @@ la_check_mem_size (void)
       return NO_ERROR;
     }
 
+#if defined (SERVER_MODE)
+  /* The applier is sessions of the server: its coordinator's, its workers' and its apply info thread's. The limit is
+   * on what they hold: their workspaces, the log page cache, the workers' record pools and the items read ahead and
+   * not freed yet. The process's size is the server's, and "twice the size at the start" was a rule about the
+   * process. */
+  vsize = (unsigned long) ((db_workspace_heap_size () + la_run_sessions_bytes ()
+			    + (size_t) la_Info.cache_buffer_size
+			    * SIZEOF_LA_CACHE_LOG_BUFFER (la_Info.act_log.db_logpagesize)
+			    + (size_t) MAX (la_Item_charged_bytes.load (std::memory_order_relaxed), 0)) / ONE_K);
+  max_vsize = (unsigned long) la_Info.max_mem_size * ONE_K;
+#else /* SERVER_MODE */
   vsize = la_get_mem_size ();
 
   /* The baseline of the growth check is taken here, at the first check after the startup wait, not in
@@ -12298,8 +12805,10 @@ la_check_mem_size (void)
     {
       la_Info.start_vsize = vsize;
     }
+#endif /* !SERVER_MODE */
 
-#if defined(AIX)
+#if defined (SERVER_MODE)
+#elif defined(AIX)
   max_vsize = MAX ((unsigned long) (la_Info.max_mem_size * ONE_K), (la_Info.start_vsize * 60));
 #else
   max_vsize = MAX ((unsigned long) (la_Info.max_mem_size * ONE_K), (la_Info.start_vsize * 2));
@@ -12323,8 +12832,14 @@ int
 la_commit_transaction (unsigned long long applied_item_count)
 {
   int error = NO_ERROR;
+#if defined (SERVER_MODE)
+  /* the calling worker's own: the server runs the workers of every applier */
+  static thread_local int last_time = 0;
+  static thread_local unsigned long long last_applied_item = 0;
+#else /* SERVER_MODE */
   static CUB_THREAD_LOCAL int last_time = 0;
   static CUB_THREAD_LOCAL unsigned long long last_applied_item = 0;
+#endif /* SERVER_MODE */
   int curr_time;
   int diff_time;
   unsigned long long curr_applied_item;
@@ -12391,7 +12906,11 @@ la_check_time_commit (struct timeval *time_commit, unsigned int threshold)
   int diff_msec;
   bool need_commit = false;
 
+#if defined (SERVER_MODE)
+  int &ha_mode = la_Run->commit_check_ha_mode;
+#else
   static int ha_mode = -1;
+#endif
 
   assert (time_commit);
 
@@ -12641,7 +13160,7 @@ la_init (const char *log_path, const int max_mem_size)
   la_Info.worker_count = prm_get_integer_value (PRM_ID_HA_APPLY_WORKER_COUNT);
   la_Info.worker_count = MAX (1, MIN (la_Info.worker_count, LA_MAX_WORKER_COUNT));
   /* Keep replica apply single-worker until parallel delay/time-bound behavior is validated. */
-  if (prm_get_integer_value (PRM_ID_HA_MODE) == HA_MODE_REPLICA && la_Info.worker_count > 1)
+  if (LA_RUN_HA_MODE () == HA_MODE_REPLICA && la_Info.worker_count > 1)
     {
       char msg[LINE_MAX];
 
@@ -12650,7 +13169,7 @@ la_init (const char *log_path, const int max_mem_size)
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, msg);
       la_Info.worker_count = 1;
     }
-#if !defined (CS_MODE) || !defined (MULTI_CONN_TO_A_SERVER)
+#if !defined (SERVER_MODE) && (!defined (CS_MODE) || !defined (MULTI_CONN_TO_A_SERVER))
   /* without MULTI_CONN_TO_A_SERVER a worker has no connection of its own and uses this process's client,
    * so only one worker can run, and it runs each task alone (la_coordinator_submit_task) */
   if (la_Info.worker_count > 1)
@@ -12680,6 +13199,8 @@ la_init (const char *log_path, const int max_mem_size)
   la_Info.last_time_archive_deleted = la_Info.start_time;
 
   la_Info.db_lockf_vdes = NULL_VOLDES;
+  /* la_shutdown closes it: left 0 by the memset, it would close descriptor 0, which in the server is a session's */
+  la_Info.log_path_lockf_vdes = NULL_VOLDES;
 
   la_Info.num_unflushed = 0;
 
@@ -12894,6 +13415,25 @@ la_shutdown (void)
 
   return;
 }
+
+#if defined (SERVER_MODE)
+/* What applyinfo prints goes to the tool the server runs it for. */
+static thread_local FILE *la_Applyinfo_out = NULL;
+
+void
+la_set_applyinfo_out (FILE * out)
+{
+  la_Applyinfo_out = out;
+}
+
+FILE *
+la_applyinfo_out (void)
+{
+  return la_Applyinfo_out != NULL ? la_Applyinfo_out : stdout;
+}
+
+#define printf(...) fprintf (la_applyinfo_out (), __VA_ARGS__)
+#endif /* SERVER_MODE */
 
 /*
  * la_print_log_header () -
@@ -13123,6 +13663,34 @@ check_applied_info_end:
  *   copied_eof_lsa(in/out): inforamtion for delayed log count
  *   copied_append_lsa(in/out): current append location
  */
+#if defined (SERVER_MODE)
+static int la_get_copied_log_info_in_run (const char *database_name, const char *log_path, INT64 page_num,
+					  bool verbose, LOG_LSA * copied_eof_lsa, LOG_LSA * copied_append_lsa);
+
+/* the copied log is read with a run of its own, which is closed here: the process ended there */
+int
+la_get_copied_log_info (const char *database_name, const char *log_path, INT64 page_num, bool verbose,
+			LOG_LSA * copied_eof_lsa, LOG_LSA * copied_append_lsa)
+{
+  la_run *run = la_run_new ();
+  int error;
+
+  la_run_bind (run);
+  error = la_get_copied_log_info_in_run (database_name, log_path, page_num, verbose, copied_eof_lsa, copied_append_lsa);
+  if (la_Info.log_data != NULL)
+    {
+      free_and_init (la_Info.log_data);
+    }
+  la_shutdown ();
+  la_run_bind (NULL);
+  la_run_delete (run);
+
+  return error;
+}
+
+#define la_get_copied_log_info la_get_copied_log_info_in_run
+#endif /* SERVER_MODE */
+
 int
 la_get_copied_log_info (const char *database_name, const char *log_path, INT64 page_num, bool verbose,
 			LOG_LSA * copied_eof_lsa, LOG_LSA * copied_append_lsa)
@@ -13270,6 +13838,10 @@ check_copied_log_page_info_end:
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
+#undef la_get_copied_log_info
+#endif /* SERVER_MODE */
+
 void
 la_print_delay_info (LOG_LSA working_lsa, LOG_LSA target_lsa, float process_rate)
 {
@@ -13294,6 +13866,10 @@ la_print_delay_info (LOG_LSA working_lsa, LOG_LSA target_lsa, float process_rate
       printf ("%-30s : %ld second(s)\n", "Estimated Delay", estimated_delay);
     }
 }
+
+#if defined (SERVER_MODE)
+#undef printf
+#endif /* SERVER_MODE */
 
 /*
  * la_remove_archive_logs() -
@@ -13468,7 +14044,11 @@ la_get_adaptive_time_commit_interval (int *time_commit_interval, int *delay_hist
   int delay;
   int max_commit_interval;
   float avg_delay;
+#if defined (SERVER_MODE)
+  int &delay_hist_idx = la_Run->delay_hist_idx;
+#else
   static int delay_hist_idx = 0;
+#endif
 
   if (la_Info.log_record_time != 0)
     {
@@ -13952,6 +14532,30 @@ la_init_delay_history (int *delay_history)
  *            . catch the request
  *            . if shutdown request --> process
  */
+#if defined (SERVER_MODE)
+static int la_apply_log_file_in_run (const char *database_name, const char *log_path, const int max_mem_size);
+
+int
+la_apply_log_file (const char *database_name, const char *log_path, const int max_mem_size, const int ha_mode)
+{
+  la_run *run = la_run_new ();
+  int error;
+
+  run->commit_check_ha_mode = ha_mode;
+  run->replica_ha_mode = ha_mode;
+  la_run_bind (run);
+  error = la_apply_log_file_in_run (database_name, log_path, max_mem_size);
+  /* the process ended here: the SQL log of the run is closed, as the server goes on */
+  sl_final ();
+  la_run_bind (NULL);
+  la_run_delete (run);
+
+  return error;
+}
+
+#define la_apply_log_file la_apply_log_file_in_run
+#endif /* SERVER_MODE */
+
 int
 la_apply_log_file (const char *database_name, const char *log_path, const int max_mem_size)
 {
@@ -13978,12 +14582,15 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
   assert (database_name != NULL);
   assert (log_path != NULL);
 
+#if !defined (SERVER_MODE)
   la_applier_need_shutdown = false;
   la_applier_stop_by_worker = false;
   la_Worker_exit_error = NO_ERROR;
+#endif /* !SERVER_MODE */
 
   /* signal processing */
-#if defined(WINDOWS)
+#if defined (SERVER_MODE)
+#elif defined(WINDOWS)
   (void) os_set_signal_handler (SIGABRT, la_shutdown_by_signal);
   (void) os_set_signal_handler (SIGINT, la_shutdown_by_signal);
   (void) os_set_signal_handler (SIGTERM, la_shutdown_by_signal);
@@ -14767,7 +15374,13 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
       error = la_Worker_exit_error;
     }
 
+#if defined (SERVER_MODE)
+  /* A stop request interrupted the transactions of the applier's sessions: nothing is stored after it. The tasks it
+   * interrupted are not retired, so the position the apply info thread stored last does not pass them. */
+  if (la_Info.reinit_copylog == false && !css_ha_group_stop_requested ())
+#else /* SERVER_MODE */
   if (la_Info.reinit_copylog == false)
+#endif /* !SERVER_MODE */
     {
       /* the statistics are stored at most once a second; store the last of them with the final position */
       (void) la_coordinator_commit_apply_info (true);
@@ -14798,15 +15411,19 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
       LA_SLEEP (10, 0);
     }
 
+#if defined (SERVER_MODE)
+  /* the stop request interrupted the session's transaction: what the shutdown still writes must go through */
+  xlogtb_set_interrupt (thread_get_thread_entry_info (), 0);
+#endif /* SERVER_MODE */
   la_shutdown ();
 
-#if !defined(WINDOWS)
+#if !defined(WINDOWS) && !defined (SERVER_MODE)
   if (hb_Proc_shutdown == true)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
 	      "Disconnected with the cub_master and will shut itself down", "");
     }
-#endif /* ! WINDOWS */
+#endif /* !WINDOWS && !SERVER_MODE */
 
   if (la_applier_shutdown_by_signal == true)
     {
@@ -14826,10 +15443,17 @@ static int
 la_delay_replica (time_t eot_time)
 {
   int error = NO_ERROR;
+#if defined (SERVER_MODE)
+  int &ha_mode = la_Run->replica_ha_mode;
+  int &replica_delay = la_Run->replica_delay;
+  time_t & replica_time_bound = la_Run->replica_time_bound;
+  char *&replica_time_bound_str = la_Run->replica_time_bound_str;
+#else
   static int ha_mode = -1;
   static int replica_delay = -1;
   static time_t replica_time_bound = -1;
   static char *replica_time_bound_str = (char *) -1;
+#endif
   char buffer[LINE_MAX];
 
   if (ha_mode < HA_MODE_OFF)
@@ -14905,470 +15529,6 @@ la_delay_replica (time_t eot_time)
 
   return NO_ERROR;
 }
-
-#if defined(CS_MODE)
-static const char *
-la_repl_filter_type_string (REPL_FILTER_TYPE type)
-{
-  switch (type)
-    {
-    case REPL_FILTER_NONE:
-      return "REPL_FILTER_NONE";
-    case REPL_FILTER_INCLUDE_TBL:
-      return "REPL_FILTER_INCLUDE_TBL";
-    case REPL_FILTER_EXCLUDE_TBL:
-      return "REPL_FILTER_EXCLUDE_TBL";
-    default:
-      return "UNKNOWN";
-    }
-}
-
-static void
-la_count_repl_lists (const LA_INFO * info, int *active_repl_count, int *long_repl_count, int *active_repl_item_count)
-{
-  *active_repl_count = 0;
-  *long_repl_count = 0;
-  *active_repl_item_count = 0;
-
-  if (info->repl_lists == NULL || info->repl_cnt <= 0)
-    {
-      return;
-    }
-
-  for (int i = 0; i < info->repl_cnt; i++)
-    {
-      LA_APPLY *apply = info->repl_lists[i];
-
-      if (apply == NULL)
-	{
-	  continue;
-	}
-
-      if (apply->tranid != 0 || apply->num_items > 0)
-	{
-	  (*active_repl_count)++;
-	  *active_repl_item_count += apply->num_items;
-	}
-
-      if (apply->is_long_trans)
-	{
-	  (*long_repl_count)++;
-	}
-    }
-}
-
-static void
-la_dump_repl_filter (FILE * out, const LA_REPL_FILTER * filter, int indent)
-{
-  int filter_count;
-
-  if (filter == NULL)
-    {
-      fprintf (out, "%*s\"repl_filter\": null", indent, "");
-      return;
-    }
-
-  filter_count = filter->num_filters;
-  if (filter_count < 0)
-    {
-      filter_count = 0;
-    }
-  if (filter->list_size >= 0 && filter_count > filter->list_size)
-    {
-      filter_count = filter->list_size;
-    }
-  if (filter->list == NULL)
-    {
-      filter_count = 0;
-    }
-
-  fprintf (out, "%*s\"repl_filter\": {\n", indent, "");
-  fprintf (out, "%*s\"type\": ", indent + 2, "");
-  logwr_dump_json_string_value (out, la_repl_filter_type_string (filter->type));
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"list_size\": %d,\n", indent + 2, "", filter->list_size);
-  fprintf (out, "%*s\"num_filters\": %d,\n", indent + 2, "", filter->num_filters);
-  fprintf (out, "%*s\"filters\": [\n", indent + 2, "");
-  for (int i = 0; i < filter_count; i++)
-    {
-      fprintf (out, "%*s", indent + 4, "");
-      logwr_dump_json_string_value (out, filter->list[i]);
-      fprintf (out, "%s\n", (i + 1 < filter_count) ? "," : "");
-    }
-  fprintf (out, "%*s]\n", indent + 2, "");
-  fprintf (out, "%*s}", indent, "");
-}
-
-void
-la_dump_la_info (FILE * out)
-{
-  int indent = 2;
-  LA_INFO *info = &la_Info;
-  time_t now = time (NULL);
-  long delay_seconds;
-  long long apply_gap_pages;
-  long long commit_gap_pages;
-  long long required_gap_pages;
-  int active_repl_count;
-  int long_repl_count;
-  int active_repl_item_count;
-
-  if (out == NULL)
-    {
-      out = stdout;
-    }
-
-  delay_seconds =
-    (info->log_record_time > 0 && now >= info->log_record_time) ? (long) (now - info->log_record_time) : -1;
-  apply_gap_pages =
-    (info->append_lsa.pageid != NULL_PAGEID && info->final_lsa.pageid != NULL_PAGEID)
-    ? (long long) (info->append_lsa.pageid - info->final_lsa.pageid) : -1;
-  commit_gap_pages =
-    (info->final_lsa.pageid != NULL_PAGEID && info->committed_lsa.pageid != NULL_PAGEID)
-    ? (long long) (info->final_lsa.pageid - info->committed_lsa.pageid) : -1;
-  required_gap_pages =
-    (info->append_lsa.pageid != NULL_PAGEID && info->required_lsa.pageid != NULL_PAGEID)
-    ? (long long) (info->append_lsa.pageid - info->required_lsa.pageid) : -1;
-  la_count_repl_lists (info, &active_repl_count, &long_repl_count, &active_repl_item_count);
-
-  const char *apply_state = NULL;
-  switch (info->apply_state)
-    {
-    case HA_LOG_APPLIER_STATE_NA:
-      apply_state = "HA_LOG_APPLIER_STATE_NA";
-      break;
-    case HA_LOG_APPLIER_STATE_UNREGISTERED:
-      apply_state = "HA_LOG_APPLIER_STATE_UNREGISTERED";
-      break;
-    case HA_LOG_APPLIER_STATE_RECOVERING:
-      apply_state = "HA_LOG_APPLIER_STATE_RECOVERING";
-      break;
-    case HA_LOG_APPLIER_STATE_WORKING:
-      apply_state = "HA_LOG_APPLIER_STATE_WORKING";
-      break;
-    case HA_LOG_APPLIER_STATE_DONE:
-      apply_state = "HA_LOG_APPLIER_STATE_DONE";
-      break;
-    case HA_LOG_APPLIER_STATE_ERROR:
-      apply_state = "HA_LOG_APPLIER_STATE_ERROR";
-      break;
-    default:
-      apply_state = "UNKNOWN";
-    }
-
-  const char *last_file_state = NULL;
-  switch (info->last_file_state)
-    {
-    case LOG_HA_FILESTAT_CLEAR:
-      last_file_state = "LOG_HA_FILESTAT_CLEAR";
-      break;
-    case LOG_HA_FILESTAT_ARCHIVED:
-      last_file_state = "LOG_HA_FILESTAT_ARCHIVED";
-      break;
-    case LOG_HA_FILESTAT_SYNCHRONIZED:
-      last_file_state = "LOG_HA_FILESTAT_SYNCHRONIZED";
-      break;
-    default:
-      last_file_state = "UNKNOWN";
-    }
-
-  const char *last_server_state = NULL;
-  switch (info->last_server_state)
-    {
-    case HA_SERVER_STATE_NA:
-      last_server_state = "HA_SERVER_STATE_NA";
-      break;
-    case HA_SERVER_STATE_IDLE:
-      last_server_state = "HA_SERVER_STATE_IDLE";
-      break;
-    case HA_SERVER_STATE_ACTIVE:
-      last_server_state = "HA_SERVER_STATE_ACTIVE";
-      break;
-    case HA_SERVER_STATE_TO_BE_ACTIVE:
-      last_server_state = "HA_SERVER_STATE_TO_BE_ACTIVE";
-      break;
-    case HA_SERVER_STATE_STANDBY:
-      last_server_state = "HA_SERVER_STATE_STANDBY";
-      break;
-    case HA_SERVER_STATE_TO_BE_STANDBY:
-      last_server_state = "HA_SERVER_STATE_TO_BE_STANDBY";
-      break;
-    case HA_SERVER_STATE_MAINTENANCE:
-      last_server_state = "HA_SERVER_STATE_MAINTENANCE";
-      break;
-    case HA_SERVER_STATE_DEAD:
-      last_server_state = "HA_SERVER_STATE_DEAD";
-      break;
-    default:
-      last_server_state = "UNKNOWN";
-    }
-
-  const char *la_status = NULL;
-  switch (info->status)
-    {
-    case LA_STATUS_BUSY:
-      la_status = "LA_STATUS_BUSY";
-      break;
-    case LA_STATUS_IDLE:
-      la_status = "LA_STATUS_IDLE";
-      break;
-    default:
-      la_status = "UNKNOWN";
-    }
-
-  fprintf (out, "{\n");
-  fprintf (out, "%*s\"la_info\": {\n", indent, "");
-
-  fprintf (out, "%*s\"log_path\": ", indent + 2, "");
-  logwr_dump_json_string_value (out, info->log_path);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"loginf_path\": ", indent + 2, "");
-  logwr_dump_json_string_value (out, info->loginf_path);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"support_summary\": {\n", indent + 2, "");
-  fprintf (out, "%*s\"dump_time\": %ld,\n", indent + 4, "", (long) now);
-  fprintf (out, "%*s\"delay_seconds\": %ld,\n", indent + 4, "", delay_seconds);
-  fprintf (out, "%*s\"apply_gap_pages\": %lld,\n", indent + 4, "", apply_gap_pages);
-  fprintf (out, "%*s\"commit_gap_pages\": %lld,\n", indent + 4, "", commit_gap_pages);
-  fprintf (out, "%*s\"required_gap_pages\": %lld,\n", indent + 4, "", required_gap_pages);
-  fprintf (out, "%*s\"cur_repl\": %d,\n", indent + 4, "", info->cur_repl);
-  fprintf (out, "%*s\"active_repl_count\": %d,\n", indent + 4, "", active_repl_count);
-  fprintf (out, "%*s\"long_repl_count\": %d,\n", indent + 4, "", long_repl_count);
-  fprintf (out, "%*s\"active_repl_item_count\": %d,\n", indent + 4, "", active_repl_item_count);
-  fprintf (out, "%*s\"total_rows\": %d,\n", indent + 4, "", info->total_rows);
-  fprintf (out, "%*s\"prev_total_rows\": %d,\n", indent + 4, "", info->prev_total_rows);
-  fprintf (out, "%*s\"log_record_time\": %ld,\n", indent + 4, "", (long) info->log_record_time);
-  fprintf (out, "%*s\"log_commit_time\": %ld,\n", indent + 4, "", (long) info->log_commit_time);
-  fprintf (out, "%*s\"num_unflushed\": %d,\n", indent + 4, "", info->num_unflushed);
-  fprintf (out, "%*s\"apply_state\": ", indent + 4, "");
-  logwr_dump_json_string_value (out, apply_state);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"status\": ", indent + 4, "");
-  logwr_dump_json_string_value (out, la_status);
-  fprintf (out, "\n");
-  fprintf (out, "%*s},\n\n", indent + 2, "");
-
-  la_dump_la_act_log (out, indent + 2);
-  fprintf (out, ",\n\n");
-
-  la_dump_la_arv_log (out, indent + 2);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"last_file_state\": ", indent + 2, "");
-  logwr_dump_json_string_value (out, last_file_state);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"start_vsize\": %lu,\n", indent + 2, "", info->start_vsize);
-  fprintf (out, "%*s\"start_time\": %ld,\n", indent + 2, "", (long) info->start_time);
-  fprintf (out, "%*s\"log_record_time\": %ld,\n", indent + 2, "", (long) info->log_record_time);
-
-  fprintf (out, "%*s\"final_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &info->final_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"committed_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &info->committed_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"committed_rep_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &info->committed_rep_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"last_committed_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &info->last_committed_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"last_committed_rep_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &info->last_committed_rep_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"repl_cnt\": %d,\n", indent + 2, "", info->repl_cnt);
-  fprintf (out, "%*s\"cur_repl\": %d,\n", indent + 2, "", info->cur_repl);
-  fprintf (out, "%*s\"active_repl_count\": %d,\n", indent + 2, "", active_repl_count);
-  fprintf (out, "%*s\"long_repl_count\": %d,\n", indent + 2, "", long_repl_count);
-  fprintf (out, "%*s\"active_repl_item_count\": %d,\n", indent + 2, "", active_repl_item_count);
-  fprintf (out, "%*s\"total_rows\": %d,\n", indent + 2, "", info->total_rows);
-  fprintf (out, "%*s\"prev_total_rows\": %d,\n", indent + 2, "", info->prev_total_rows);
-  la_dump_la_apply_list (out, indent + 2);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"last_deleted_archive_num\": %d,\n", indent + 2, "", info->last_deleted_archive_num);
-  fprintf (out, "%*s\"last_time_archive_deleted\": %ld,\n", indent + 2, "", (long) info->last_time_archive_deleted);
-
-  fprintf (out, "%*s\"log_data\": ", indent + 2, "");
-  logwr_dump_json_pointer_value (out, info->log_data);
-  fprintf (out, ",\n");
-
-  fprintf (out, "%*s\"apply_state\": ", indent + 2, "");
-  logwr_dump_json_string_value (out, apply_state);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"max_mem_size\": %d,\n", indent + 2, "", info->max_mem_size);
-
-  fprintf (out, "%*s\"cache_pb\": ", indent + 2, "");
-  logwr_dump_json_pointer_value (out, info->cache_pb);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"cache_buffer_size\": %d,\n", indent + 2, "", info->cache_buffer_size);
-  fprintf (out, "%*s\"last_is_end_of_record\": %s,\n", indent + 2, "", info->last_is_end_of_record ? "true" : "false");
-  fprintf (out, "%*s\"is_end_of_record\": %s,\n", indent + 2, "", info->is_end_of_record ? "true" : "false");
-  fprintf (out, "%*s\"last_server_state\": ", indent + 2, "");
-  logwr_dump_json_string_value (out, last_server_state);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"is_role_changed\": %s,\n", indent + 2, "", info->is_role_changed ? "true" : "false");
-
-  fprintf (out, "%*s\"append_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &info->append_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"eof_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &info->eof_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"required_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &info->required_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"insert_counter\": %lu,\n", indent + 2, "", info->insert_counter);
-  fprintf (out, "%*s\"update_counter\": %lu,\n", indent + 2, "", info->update_counter);
-  fprintf (out, "%*s\"delete_counter\": %lu,\n", indent + 2, "", info->delete_counter);
-  fprintf (out, "%*s\"schema_counter\": %lu,\n", indent + 2, "", info->schema_counter);
-  fprintf (out, "%*s\"commit_counter\": %lu,\n", indent + 2, "", info->commit_counter);
-  fprintf (out, "%*s\"fail_counter\": %lu,\n", indent + 2, "", info->fail_counter);
-  fprintf (out, "%*s\"log_commit_time\": %ld,\n", indent + 2, "", (long) info->log_commit_time);
-  fprintf (out, "%*s\"required_lsa_changed\": %s,\n", indent + 2, "", info->required_lsa_changed ? "true" : "false");
-  fprintf (out, "%*s\"status\": ", indent + 2, "");
-  logwr_dump_json_string_value (out, la_status);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"is_apply_info_updated\": %s,\n", indent + 2, "", info->is_apply_info_updated ? "true" : "false");
-  fprintf (out, "%*s\"num_unflushed\": %d,\n", indent + 2, "", info->num_unflushed);
-
-  fprintf (out, "%*s\"log_path_lockf_vdes\": %d,\n", indent + 2, "", info->log_path_lockf_vdes);
-  fprintf (out, "%*s\"db_lockf_vdes\": %d,\n", indent + 2, "", info->db_lockf_vdes);
-
-  la_dump_repl_filter (out, &info->repl_filter, indent + 2);
-  fprintf (out, ",\n");
-
-  fprintf (out, "%*s\"reinit_copylog\": %s,\n", indent + 2, "", info->reinit_copylog ? "true" : "false");
-  fprintf (out, "%*s\"maxslotted_reclength\": %d\n", indent + 2, "", info->maxslotted_reclength);
-
-  fprintf (out, "%*s}\n", indent, "");
-  fprintf (out, "}\n");
-
-  fflush (out);
-}
-
-void
-la_dump_la_act_log (FILE * out, int indent)
-{
-  LA_ACT_LOG *a = &la_Info.act_log;
-  LOG_PAGE *hdr_page = a->hdr_page;
-  LOG_HEADER *log_hdr = a->log_hdr;
-
-  fprintf (out, "%*s\"la_act_log\": {\n", indent, "");
-  fprintf (out, "%*s\"path\": ", indent + 2, "");
-  logwr_dump_json_string_value (out, a->path);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"log_vdes\": %d,\n", indent + 2, "", a->log_vdes);
-
-  logwr_dump_log_page_hdr (out, hdr_page != NULL ? &hdr_page->hdr : NULL, indent + 2);
-  fprintf (out, ",\n\n");
-
-  logwr_dump_log_header (out, log_hdr, indent + 2);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"db_iopagesize\": %d,\n", indent + 2, "", a->db_iopagesize);
-  fprintf (out, "%*s\"db_logpagesize\": %d\n", indent + 2, "", a->db_logpagesize);
-
-  fprintf (out, "%*s}", indent, "");
-}
-
-void
-la_dump_la_arv_log (FILE * out, int indent)
-{
-  LA_ARV_LOG *r = &la_Info.arv_log;
-  LOG_PAGE *hdr_page = r->hdr_page;
-  LOG_ARV_HEADER *log_hdr = r->log_hdr;
-
-  if (r->log_vdes == NULL_VOLDES)
-    {
-      fprintf (out, "%*s\"la_arv_log\": null", indent, "");
-      return;
-    }
-
-  fprintf (out, "%*s\"la_arv_log\": {\n", indent, "");
-  fprintf (out, "%*s\"path\": ", indent + 2, "");
-  logwr_dump_json_string_value (out, r->path);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"log_vdes\": %d,\n", indent + 2, "", r->log_vdes);
-
-  logwr_dump_log_page_hdr (out, hdr_page != NULL ? &hdr_page->hdr : NULL, indent + 2);
-  fprintf (out, ",\n\n");
-
-  logwr_dump_log_arv_header (out, log_hdr, indent + 2);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"arv_num\": %d\n", indent + 2, "", r->arv_num);
-  fprintf (out, "%*s}", indent, "");
-}
-
-void
-la_dump_la_apply_list (FILE * out, int indent)
-{
-  if (la_Info.repl_lists == NULL)
-    {
-      fprintf (out, "%*s\"repl_lists\": null", indent, "");
-      return;
-    }
-
-  fprintf (out, "%*s\"repl_lists\": [\n", indent, "");
-  for (int i = 0; i < la_Info.repl_cnt; i++)
-    {
-      la_dump_la_apply (out, i, indent + 2);
-      fprintf (out, "%s\n", (i + 1 < la_Info.repl_cnt) ? "," : "");
-    }
-  fprintf (out, "%*s]", indent, "");
-}
-
-void
-la_dump_la_apply (FILE * out, int idx, int indent)
-{
-  if (idx < 0 || la_Info.repl_lists == NULL || idx >= la_Info.repl_cnt)
-    {
-      fprintf (out, "%*snull", indent, "");
-      return;
-    }
-
-  LA_APPLY *apply = la_Info.repl_lists[idx];
-  if (apply == NULL)
-    {
-      fprintf (out, "%*snull", indent, "");
-      return;
-    }
-
-  fprintf (out, "%*s{\n", indent, "");
-  fprintf (out, "%*s\"index\": %d,\n", indent + 2, "", idx);
-  fprintf (out, "%*s\"tranid\": %d,\n", indent + 2, "", apply->tranid);
-  fprintf (out, "%*s\"num_items\": %d,\n", indent + 2, "", apply->num_items);
-  fprintf (out, "%*s\"is_long_trans\": %s,\n", indent + 2, "", apply->is_long_trans ? "true" : "false");
-
-  fprintf (out, "%*s\"start_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &apply->start_lsa, indent + 4);
-  fprintf (out, ",\n");
-
-  fprintf (out, "%*s\"last_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &apply->last_lsa, indent + 4);
-  fprintf (out, ",\n");
-
-  fprintf (out, "%*s\"head\": ", indent + 2, "");
-  logwr_dump_json_pointer_value (out, apply->head);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"tail\": ", indent + 2, "");
-  logwr_dump_json_pointer_value (out, apply->tail);
-  fprintf (out, "\n");
-
-  fprintf (out, "%*s}", indent, "");
-}
-
-#endif /* CS_MODE */
 
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
 int
@@ -15550,3 +15710,35 @@ la_process_dk_request (void *arg)
   return (THREAD_RET_T) - 1;
 }
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
+
+#if defined (CUBRID_UNIT_TEST_ENABLED) && defined (SERVER_MODE)
+/* the run of an applier, for a test that calls the applier's functions as two appliers of the server at once */
+void *
+bridge_la_run_new (const char *log_path, const char *prefix_name, int log_pagesize)
+{
+  la_run *run = la_run_new ();
+
+  strncpy_bufsize (run->info.log_path, log_path);
+  run->info.act_log.db_logpagesize = log_pagesize;
+  run->info.act_log.log_hdr = new LOG_HEADER ();
+  snprintf (run->info.act_log.log_hdr->prefix_name, sizeof (run->info.act_log.log_hdr->prefix_name), "%s", prefix_name);
+  return run;
+}
+
+/* the run the calling thread's applier functions use, for a test that calls them outside a run (NULL ends it) */
+void
+bridge_la_run_set (void *run_p)
+{
+  la_run_bind ((la_run *) run_p);
+}
+
+void
+bridge_la_run_delete (void *run_p)
+{
+  la_run *run = (la_run *) run_p;
+
+  delete run->info.act_log.log_hdr;
+  run->info.act_log.log_hdr = NULL;
+  la_run_delete (run);
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED && SERVER_MODE */

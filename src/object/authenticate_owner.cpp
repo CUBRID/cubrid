@@ -36,6 +36,9 @@
 #include "authenticate_access_auth.hpp" /* au_object_revoke_all_privileges */
 #include "network_interface_cl.h" /* serial_decache */
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #define UNIQUE_SAVEPOINT_CHANGE_TRIGGER_OWNER "cHANGEtRIGGERoWNER"
 
 int

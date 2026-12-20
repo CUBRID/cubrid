@@ -45,6 +45,8 @@
 #include "execute_statement.h"
 #include "sp_context_rules.hpp"
 #include "xasl_stream.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 /*
  * check_sp_xasl_writes () - rules 2 and 3 for what the XASL a stored procedure inside a SQL statement is about to run
@@ -229,7 +231,7 @@ execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int var_cnt, const
   return ret;
 }
 
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
 enum internal_lob_dml_input_kind
 {
   INTERNAL_LOB_DML_INPUT_MEMORY,
@@ -775,9 +777,9 @@ query_needs_internal_lob_dml_stream (int var_cnt, const DB_VALUE * varptr, const
     }
   return false;
 }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
 /*
  * query_upload_internal_lob_dml_input () - Stream one LOB parameter up as the upload a driver sends
  *   return: error code
@@ -858,7 +860,7 @@ query_upload_internal_lob_dml_input (const DB_VALUE * value, DB_VALUE * upload, 
     }
   return error;
 }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
 /*
  * query_upload_client_internal_lob_dml_params () - Upload the LOB parameters a client-owned DML statement uses that
@@ -875,7 +877,7 @@ query_upload_client_internal_lob_dml_params (int var_cnt, DB_VALUE * varptr, con
   int error = NO_ERROR;
 
   memset (uploads, 0, sizeof (*uploads));
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
   for (int i = 0; i < var_cnt && error == NO_ERROR; i++)
     {
       DB_VALUE upload;
@@ -916,7 +918,7 @@ query_upload_client_internal_lob_dml_params (int var_cnt, DB_VALUE * varptr, con
     {
       (void) query_end_client_internal_lob_dml_params (varptr, uploads, error);
     }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
   return error;
 }
 
@@ -970,7 +972,7 @@ execute_query_with_internal_lob_dml (const XASL_ID * xasl_id, QUERY_ID * query_i
 				     CACHE_TIME * clt_cache_time, CACHE_TIME * srv_cache_time,
 				     const OID * direct_class_oid, const bool * used_vars, const bool * direct_vars)
 {
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
   DB_VALUE *stream_values = NULL;
   INTERNAL_LOB_DML_INPUT *inputs = NULL;
   internal_lob_dml_slot_config *slot_configs = NULL;
@@ -1141,9 +1143,9 @@ exit:
   query_free_internal_lob_dml_inputs (var_cnt, stream_values, inputs, slot_configs);
   free_and_init (result_list);
   return error;
-#else /* CS_MODE */
+#else /* SERVER_MODE */
   return execute_query (xasl_id, query_idp, var_cnt, varptr, list_idp, flag, clt_cache_time, srv_cache_time);
-#endif /* !CS_MODE */
+#endif /* !SERVER_MODE */
 }
 
 /*
@@ -1154,8 +1156,8 @@ exit:
 int
 query_set_one_shot_plan_key (COMPILE_CONTEXT * context)
 {
-  static CUB_THREAD_LOCAL unsigned int one_shot_count = 0;
-  static CUB_THREAD_LOCAL char hash_text[64];
+  static thread_local unsigned int one_shot_count = 0;
+  static thread_local char hash_text[64];
 
   snprintf (hash_text, sizeof (hash_text), "LOB one-shot DML %d %u", tm_Tran_index, ++one_shot_count);
   context->sql_hash_text = hash_text;
@@ -1178,7 +1180,7 @@ query_drop_one_shot_plan (const COMPILE_CONTEXT * context)
   er_stack_pop ();
 }
 
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
 /*
  * prepare_and_execute_query_with_internal_lob_dml () - prepare_and_execute_query () for an INSERT/UPDATE that was
  *   not prepared and has a LOB value to stream (query_needs_internal_lob_dml_stream ())
@@ -1242,7 +1244,7 @@ prepare_and_execute_query_with_internal_lob_dml (char *stream, int stream_size, 
   free_and_init (xasl_stream.xasl_id);
   return error;
 }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
 /*
  * prepare_and_execute_query () -

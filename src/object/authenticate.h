@@ -27,9 +27,6 @@
 
 #ident "$Id$"
 
-#if defined (SERVER_MODE)
-#error Does not belong to server module
-#endif /* defined (SERVER_MODE) */
 
 #ifndef __cplusplus
 #error Requires C++
@@ -41,6 +38,10 @@
 #include "error_manager.h"
 #include "class_object.h"
 #include "databases_file.h"
+
+// parser types used in prototypes below; full definition not needed here
+typedef struct parser_context PARSER_CONTEXT;
+typedef struct parser_node PT_NODE;
 #include "object_fetch.h"
 #include "extract_schema.hpp"
 #include "schema_system_catalog_constants.h"
@@ -135,10 +136,6 @@ class print_output;
     } \
   while (0)
 
-extern EXPORT_IMPORT authenticate_context *au_ctx (void);
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-extern void au_ctx_destructor (void);
-#endif
 
 extern int au_login (const char *name, const char *password, bool ignore_dba_privilege);
 extern int au_prove_password (const char *user_name, const char *des, const char *sha1, const char *sha2);

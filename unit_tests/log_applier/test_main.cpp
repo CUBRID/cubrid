@@ -19,12 +19,20 @@
 #include "catch2/catch.hpp"
 
 #include "error_manager.h"
+#if defined (SERVER_MODE)
+#include "thread_manager.hpp"
+#endif /* SERVER_MODE */
 
 int
 main (int argc, char *argv[])
 {
   /* the modules report overflow and lookup failures through er_set */
   (void) er_init (NULL, ER_NEVER_EXIT);
+#if defined (SERVER_MODE)
+  /* the applier runs in the server, on threads with a thread entry and its error context */
+  THREAD_ENTRY *thread_p = NULL;
+  cubthread::initialize (thread_p);
+#endif /* SERVER_MODE */
 
   return Catch::Session ().run (argc, argv);
 }

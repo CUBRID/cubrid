@@ -103,6 +103,22 @@ extern int css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE 
 				       bool heartbeat);
 extern int css_notify_ha_log_applier_state (THREAD_ENTRY * thread_p, HA_LOG_APPLIER_STATE state);
 
+/* the HA thread groups of this server: a log receiver and a log applier for every HA peer */
+extern void css_ha_group_start (const char *args);
+extern void css_ha_group_stop (const char *args);
+extern void css_ha_group_stop_all (void);
+/* for the thread of a group: its stop request, a sleep the stop ends, and what the stop has to reach */
+extern bool css_ha_group_stop_requested (void);
+extern bool css_ha_group_sleep (int msecs);
+extern void css_ha_group_no_restart (void);
+extern void css_ha_group_set_peer_fd (int fd);
+/* the transactions of the applier's sessions (its coordinator's, its workers', its apply info thread's) */
+extern void css_ha_group_add_tran_index (int tran_index);
+extern void css_ha_group_remove_tran_index (int tran_index);
+/* a thread the group's thread makes works in the group (NULL: in none) */
+extern void *css_ha_group_current (void);
+extern void css_ha_group_adopt (void *group);
+
 extern void css_push_external_task (CSS_CONN_ENTRY * conn, cubthread::entry_task * task);
 extern void css_push_server_task (CSS_CONN_ENTRY & conn_ref, cubthread::task_submission_options options);
 extern void css_get_thread_stats (UINT64 * stats_out);
@@ -111,6 +127,11 @@ extern void css_get_thread_runtime_stats (UINT64 * total_slots, UINT64 * target_
 extern size_t css_get_num_request_workers (void);
 extern bool css_are_all_request_handlers_suspended (void);
 extern int css_get_request_core (const THREAD_ENTRY & thread_ref);
+extern void *css_request_slot_enter (THREAD_ENTRY * thread_p);
+extern void css_request_slot_leave (THREAD_ENTRY * thread_p, void *slot_pool);
+extern bool css_is_log_writer (const THREAD_ENTRY & thread_arg);
+extern void css_stop_session_thread (THREAD_ENTRY & stopper_ref, THREAD_ENTRY & thread_ref,
+				     css_thread_stop_type stop_phase);
 extern int css_get_queued_transaction_request_core (int (*get_holder_waits) (int tran_index));
 extern size_t css_count_transaction_worker_threads (THREAD_ENTRY * thread_p, int tran_index, int client_id);
 extern void css_set_max_concurrency_and_workers (std::size_t max_concurrency, std::size_t max_worker);

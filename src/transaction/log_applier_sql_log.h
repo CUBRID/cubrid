@@ -56,5 +56,8 @@ extern int sl_write_insert_sql (DB_OTMPL * inst_tp, DB_VALUE * key, const SL_LOB
 extern int sl_write_update_sql (DB_OTMPL * inst_tp, DB_VALUE * key, const SL_LOB * lobs, int num_lobs);
 extern int sl_write_delete_sql (char *class_name, MOBJ mclass, DB_VALUE * key);
 extern int sl_init (const char *db_name, const char *repl_log_path);
+#if defined (SERVER_MODE)
+extern void sl_final (void);
+#endif /* SERVER_MODE */
 
 #endif /* LOG_APPLIER_SQL_LOG_H_ */

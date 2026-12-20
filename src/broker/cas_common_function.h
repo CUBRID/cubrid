@@ -38,6 +38,9 @@ typedef enum
 /* Server function pointer type */
 typedef FN_RETURN (*T_SERVER_FUNC) (SOCKET, int, void **, T_NET_BUF *, T_REQ_INFO *);
 
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+void cas_common_bind_value_crash_dump (int fd, char *args, int size);
+#endif
 void cas_common_bind_value_log (struct timeval *log_time, int start, int argc, void **argv, int param_size,
 				char *param_mode, unsigned int query_seq_num, bool slow_log, INTL_CODESET charset);
 

@@ -41,6 +41,9 @@
 
 #include "dbtype.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #define ENCODED_LEN(siz) (2*(siz))
 #define MAX_STRING_OID_LENGTH 4096
 #define MIN_STRING_OID_LENGTH 18

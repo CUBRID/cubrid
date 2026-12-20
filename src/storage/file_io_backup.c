@@ -65,13 +65,12 @@
 
 #if defined(SERVER_MODE)
 #include "network_interface_sr.h"
+#include "utility.h"
 #endif /* SERVER_MODE */
 
-#if !defined (CS_MODE)
 #include "double_write_buffer.hpp"
 #include "page_buffer.h"
 #include "xserver_interface.h"
-#endif /* !defined (CS_MODE) */
 
 #include "intl_support.h"
 
@@ -2697,7 +2696,6 @@ fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, 
       buffer_p += nbytes;
     }
 
-#if !defined (CS_MODE)
   if (session_p->dbfile.volid == LOG_DBLOG_ACTIVE_VOLID && page_id == 0)
     {
       /* The active log header names the archive volume cdc still needs. That belongs to this database and the
@@ -2706,7 +2704,6 @@ fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, 
        * link the log module. */
       logpb_strip_cdc_arv_num_from_header_page (&session_p->dbfile.area->iopage);
     }
-#endif /* !defined (CS_MODE) */
 
 #if defined(SERVER_MODE)
   /* Backup Thread is reading data/log pages slowly to avoid IO burst */
@@ -5236,6 +5233,13 @@ fileio_request_user_response (THREAD_ENTRY * thread_p, FILEIO_REMOTE_PROMPT_TYPE
   int data_size;
   int remote_status;
   char *ptr;
+
+  if (util_server_stdout () != NULL)
+    {
+      /* a thin command tool's utility: its session asks the tool */
+      return util_server_prompt (prompt_id, prompt_p, response_p, failure_prompt_p, range_low, range_high,
+				 secondary_prompt_p, reprompt_value);
+    }
 
   /* Send the prompt to the client */
   if (xio_send_user_prompt_to_client (thread_p, prompt_id, prompt_p, failure_prompt_p, range_low, range_high,

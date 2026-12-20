@@ -57,17 +57,15 @@
 #include "string_buffer.hpp"
 #include "db_value_printer.hpp"
 
-#if !defined (SERVER_MODE)
+#include "client_session_context.hpp"
+/* workspace/object client semantics are compiled in SERVER_MODE too
+ * (the server library links them); runtime discrimination is db_on_server (thread_local) */
 #include "work_space.h"
 #include "virtual_object.h"
 #include "schema_manager.h"
 #include "locator_cl.h"
 #include "object_template.h"
 #include "dbi.h"
-#endif /* !defined (SERVER_MODE) */
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-#include "boot_cl.h"
-#endif
 
 #include "dbtype.h"
 #include "error_manager.h"
@@ -93,8 +91,14 @@
           )
 
 
-#define TP_NUM_MIDXKEY_DOMAIN_LIST      (10)
 #define TP_NUM_PRECISION_DOMAIN_LIST    (251)	/* a prime: lengths are often multiples of 8 or of a power of 2 */
+
+/* a sub-client keeps the domains that refer to its class MOPs in its own lists (see tp_Sub_client_domains);
+ * the client half of a session of the server is one */
+#if defined (SERVER_MODE)
+#define TP_HAS_SUB_CLIENT_DOMAINS
+#define tp_is_sub_client() csc_bracket_is_active ()
+#endif
 
 
 typedef enum tp_coersion_mode
@@ -162,7 +166,11 @@ static int db_type_rank_order[DB_TYPE_LAST + 1] = { 0, };
 static AREA *tp_Domain_area = NULL;
 static bool tp_Initialized = false;
 
+#if defined (SERVER_MODE)
+extern thread_local unsigned int db_on_server;
+#else
 extern unsigned int db_on_server;
+#endif
 
 
 /*
@@ -585,7 +593,7 @@ TP_DOMAIN **tp_Domain_conversion_matrix[] = {
 static_assert (sizeof (tp_Domain_conversion_matrix) / sizeof (tp_Domain_conversion_matrix[0]) == DB_TYPE_LAST + 1,
 	       "tp_Domain_conversion_matrix is indexed by DB_TYPE");
 
-#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
 /* lock for domain list cache */
 static pthread_mutex_t tp_domain_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif /* SERVER_MODE */
@@ -668,7 +676,7 @@ static INLINE TP_DOMAIN **tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setd
   __attribute__ ((ALWAYS_INLINE));
 static INLINE TP_DOMAIN *tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scale)
   __attribute__ ((ALWAYS_INLINE));
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+#if defined (TP_HAS_SUB_CLIENT_DOMAINS)
 static bool tp_domain_list_has_class_mop (const TP_DOMAIN * domain_list);
 static TP_DOMAIN **tp_sub_client_domain_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain);
 static TP_DOMAIN *tp_domain_cache_for_sub_client (TP_DOMAIN * transient);
@@ -1241,11 +1249,13 @@ tp_domain_construct (DB_TYPE domain_type, DB_OBJECT * class_obj, int precision, 
 	   */
 	  if (class_obj)
 	    {
+	      /* reached only with a real MOP (client context) */
 #if defined (SERVER_MODE)
-	      assert_release (false);
-#else /* !defined (SERVER_MODE) */
+	      /* only a thread holding a session bracket owns a workspace; its server half
+	       * may get here with a MOP from an in-process call, as SA does */
+	      assert (!db_on_server || csc_bracket_is_active ());
+#endif
 	      new_dm->class_oid = class_obj->oid_info.oid;
-#endif /* !SERVER_MODE */
 	    }
 	}
 
@@ -1671,15 +1681,13 @@ tp_domain_match_internal (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2, TP_MAT
     case DB_TYPE_OBJECT:
     case DB_TYPE_SUB:
 
-#if defined (SERVER_MODE)
-      match = OID_EQ (&dom1->class_oid, &dom2->class_oid);
-#else /* !defined (SERVER_MODE) */
       /*
        * if "exact" is zero, we should be checking the subclass hierarchy of
        * dom1 to see id dom2 is in it !
        */
 
-      /* Always prefer comparison of MOPs */
+      /* Always prefer comparison of MOPs (the server compares them too: a client-half domain may carry only its
+       * class_mop, and two NULL class_oids would match any two such domains) */
       if (dom1->class_mop != NULL && dom2->class_mop != NULL)
 	{
 	  match = (dom1->class_mop == dom2->class_mop);
@@ -1704,7 +1712,6 @@ tp_domain_match_internal (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2, TP_MAT
 	      match = OID_EQ (WS_OID (dom1->class_mop), &dom2->class_oid);
 	    }
 	}
-#endif /* defined (SERVER_MODE) */
 
       if (match == 0 && exact == TP_SET_MATCH && dom1->class_mop == NULL && OID_ISNULL (&dom1->class_oid))
 	{
@@ -2048,7 +2055,7 @@ tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scal
   return *dlist;
 }
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+#if defined (TP_HAS_SUB_CLIENT_DOMAINS)
 /*
  * Domain lists of a sub-client.
  *
@@ -2058,8 +2065,14 @@ tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scal
  *       shared by all threads, and they are freed by tp_free_sub_client_domains () when the sub-client is shut down.
  *       The shared lists are searched without a lock, so their entries cannot be freed while the process runs.
  */
+#if defined (SERVER_MODE)
+/* a session moves between threads (a kept session is resumed on another), so its lists are the session's */
+#define tp_Sub_client_domains (csc_current ()->tp_domains)
+#define tp_Sub_client_midxkey_domains (csc_current ()->tp_midxkey_domains)
+#else
 static CUB_THREAD_LOCAL TP_DOMAIN *tp_Sub_client_domains[DB_TYPE_LAST + 1];
 static CUB_THREAD_LOCAL TP_DOMAIN *tp_Sub_client_midxkey_domains[TP_NUM_MIDXKEY_DOMAIN_LIST];
+#endif
 
 /*
  * tp_domain_list_has_class_mop - whether a domain list refers to a class MOP
@@ -2180,7 +2193,7 @@ void
 tp_free_sub_client_domains (void)
 {
   TP_DOMAIN **lists[] = { tp_Sub_client_domains, tp_Sub_client_midxkey_domains };
-  size_t counts[] = { DIM (tp_Sub_client_domains), DIM (tp_Sub_client_midxkey_domains) };
+  size_t counts[] = { DB_TYPE_LAST + 1, TP_NUM_MIDXKEY_DOMAIN_LIST };
   TP_DOMAIN *dom, *next;
   size_t i, k;
 
@@ -2199,7 +2212,7 @@ tp_free_sub_client_domains (void)
 	}
     }
 }
-#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
+#endif /* TP_HAS_SUB_CLIENT_DOMAINS */
 
 /*
  * tp_domain_coll_flags_match - CBRD-28066: whether two domains a match found alike also carry the same collation
@@ -2319,8 +2332,13 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
     case DB_TYPE_SUB:
 
 #if defined (SERVER_MODE)
-      /* not match for these types on server... fall through. */
-#else /* !defined (SERVER_MODE) */
+      /* no match for these types on a server thread; the client half of a session matches them as a client does,
+       * or every resolve of an object domain would add a node */
+      if (!csc_bracket_is_active ())
+	{
+	  break;
+	}
+#endif /* SERVER_MODE */
 
       while (domain)
 	{
@@ -2368,7 +2386,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	  *ins_pos = domain;
 	  domain = domain->next_list;
 	}
-#endif /* !defined (SERVER_MODE) */
       break;
 
     case DB_TYPE_VARIABLE:
@@ -3048,8 +3065,8 @@ tp_domain_find_object (DB_TYPE type, OID * class_oid, struct db_object * class_m
   /* tp_domain_find_with_classinfo */
 
   dom = tp_domain_get_list (type, NULL, 0, 0);
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  if (class_mop != NULL && boot_is_sub_client ())
+#if defined (TP_HAS_SUB_CLIENT_DOMAINS)
+  if (class_mop != NULL && tp_is_sub_client ())
     {
       /* the domain refers to a class MOP of this sub-client; see tp_Sub_client_domains */
       dom = *tp_sub_client_domain_list_ptr (type, NULL);
@@ -3078,9 +3095,12 @@ tp_domain_find_object (DB_TYPE type, OID * class_oid, struct db_object * class_m
 	}
       else
 	{
+	  /* class_mop is only non-NULL in client context. */
 #if defined (SERVER_MODE)
-	  assert_release (false);
-#else /* defined (SERVER_MODE) */
+	  /* only a thread holding a session bracket owns a workspace; its server half
+	   * may get here with a MOP from an in-process call, as SA does */
+	  assert (!db_on_server || csc_bracket_is_active ());
+#endif
 	  /*
 	   * We have a mixture of OID & MOPS, it probably isn't necessary to be
 	   * this general but try to avoid assuming the class OIDs have been set
@@ -3100,7 +3120,6 @@ tp_domain_find_object (DB_TYPE type, OID * class_oid, struct db_object * class_m
 		  break;	/* found */
 		}
 	    }
-#endif /* defined (SERVER_MODE) */
 	}
     }
 
@@ -3124,8 +3143,8 @@ tp_domain_find_set (DB_TYPE type, TP_DOMAIN * setdomain, bool is_desc)
   src_dsize = tp_domain_size (setdomain);
 
   dom = tp_domain_get_list (type, setdomain, 0, 0);
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  if (boot_is_sub_client () && tp_domain_list_has_class_mop (setdomain))
+#if defined (TP_HAS_SUB_CLIENT_DOMAINS)
+  if (tp_is_sub_client () && tp_domain_list_has_class_mop (setdomain))
     {
       /* the domain refers to a class MOP of this sub-client; see tp_Sub_client_domains */
       dom = *tp_sub_client_domain_list_ptr (type, setdomain);
@@ -3271,7 +3290,7 @@ tp_domain_cache (TP_DOMAIN * transient)
 {
   TP_DOMAIN *domain, **dlist;
   TP_DOMAIN *ins_pos = NULL;
-#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
   int rv;
 #endif /* SERVER_MODE */
 
@@ -3292,12 +3311,16 @@ tp_domain_cache (TP_DOMAIN * transient)
   tp_swizzle_oid (transient);
 #endif /* !SERVER_MODE */
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  if (boot_is_sub_client () && tp_domain_list_has_class_mop (transient))
+#if defined (TP_HAS_SUB_CLIENT_DOMAINS)
+  if (tp_is_sub_client () && tp_domain_list_has_class_mop (transient))
     {
       /* the domain refers to a class MOP of this sub-client; see tp_Sub_client_domains */
       return tp_domain_cache_for_sub_client (transient);
     }
+#endif
+#if defined (SERVER_MODE)
+  /* the shared lists outlive every workspace: a domain that refers to a MOP never gets there */
+  assert (!tp_domain_list_has_class_mop (transient));
 #endif
 
   /*
@@ -3326,7 +3349,7 @@ tp_domain_cache (TP_DOMAIN * transient)
   /*
    * second search stage: LOCK
    */
-#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
   rv = pthread_mutex_lock (&tp_domain_cache_lock);	/* LOCK */
 
   /* locate the root of the cache list for domains of this type */
@@ -3375,7 +3398,7 @@ tp_domain_cache (TP_DOMAIN * transient)
 
   domain = transient;
 
-#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
   pthread_mutex_unlock (&tp_domain_cache_lock);
 #endif /* SERVER_MODE */
 
@@ -3713,8 +3736,14 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 
 	case DB_TYPE_OBJECT:
 	  {
-#if !defined (SERVER_MODE)
+	    /* an OBJECT value only exists on client-context threads */
 	    DB_OBJECT *mop;
+
+#if defined (SERVER_MODE)
+	    /* only a thread holding a session bracket owns a workspace; its server half
+	     * may get here with a MOP from an in-process call, as SA does */
+	    assert (!db_on_server || csc_bracket_is_active ());
+#endif
 
 	    domain = &tp_Object_domain;
 	    mop = db_get_object (val);
@@ -3730,10 +3759,6 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 		    domain = &tp_Vobj_domain;
 		  }
 	      }
-#else
-	    /* We don't have mops on server */
-	    assert (false);
-#endif
 	  }
 	  break;
 
@@ -4113,7 +4138,6 @@ tp_domain_add (TP_DOMAIN ** dlist, TP_DOMAIN * domain)
   return error;
 }
 
-#if !defined (SERVER_MODE)
 /*
  * tp_domain_attach - concatenate two domains
  *    return: concatenated domain
@@ -4254,7 +4278,6 @@ tp_domain_drop (TP_DOMAIN ** dlist, TP_DOMAIN * domain)
 
   return dropped;
 }
-#endif /* !SERVER_MODE */
 
 
 /*
@@ -4271,17 +4294,20 @@ static int
 tp_domain_check_class (TP_DOMAIN * domain, int *change)
 {
   int error = NO_ERROR;
-#if !defined (SERVER_MODE)
   int status;
-#endif /* !SERVER_MODE */
 
   if (change != NULL)
     {
       *change = 0;
     }
 
-#if !defined (SERVER_MODE)
-  if (!db_on_server)
+  /* a server thread has no workspace: only the client half of a session downgrades a deleted class to the "object"
+   * domain */
+  if (!db_on_server
+#if defined (SERVER_MODE)
+      && csc_bracket_is_active ()
+#endif /* SERVER_MODE */
+    )
     {
       if (domain != NULL && domain->type == tp_Type_object && domain->class_mop != NULL)
 	{
@@ -4304,7 +4330,6 @@ tp_domain_check_class (TP_DOMAIN * domain, int *change)
 	    }
 	}
     }
-#endif /* !SERVER_MODE */
 
   return error;
 }
@@ -4599,7 +4624,6 @@ tp_domain_select (const TP_DOMAIN * domain_list, const DB_VALUE * value, int all
 		}
 	    }
 	}
-#if !defined (SERVER_MODE)
       else
 	{
 	  /*
@@ -4630,7 +4654,6 @@ tp_domain_select (const TP_DOMAIN * domain_list, const DB_VALUE * value, int all
 		}
 	    }
 	}
-#endif /* !SERVER_MODE */
     }
 
   /*
@@ -4658,7 +4681,6 @@ tp_domain_select (const TP_DOMAIN * domain_list, const DB_VALUE * value, int all
 	    }
 	  return best;
 	}
-#if !defined (SERVER_MODE)
       else
 	{
 	  /*
@@ -4676,12 +4698,14 @@ tp_domain_select (const TP_DOMAIN * domain_list, const DB_VALUE * value, int all
 		}
 	    }
 	}
-#endif /* !SERVER_MODE */
     }
 
-#if !defined (SERVER_MODE)
   else if (vtype == DB_TYPE_POINTER)
     {
+#if defined (SERVER_MODE)
+      /* an object template exists only on a thread holding a session bracket */
+      assert (!db_on_server || csc_bracket_is_active ());
+#endif
       /*
        * This is necessary in order to correctly choose an object domain from
        * the domain list when doing an insert nested inside a heterogeneous
@@ -4691,6 +4715,13 @@ tp_domain_select (const TP_DOMAIN * domain_list, const DB_VALUE * value, int all
        * insert into bar (b) values ({insert into foo values (1)});
        */
       DB_OTMPL *val_tmpl;
+
+      /* POINTER values wrap client object templates, which only exist on
+       * client-context threads — unlike the OID/OBJECT cases above there is
+       * no server-side meaning to fall back to */
+#if defined (SERVER_MODE)
+      assert (!db_on_server);
+#endif
 
       val_tmpl = (DB_OTMPL *) db_get_pointer (value);
       if (val_tmpl)
@@ -4704,7 +4735,6 @@ tp_domain_select (const TP_DOMAIN * domain_list, const DB_VALUE * value, int all
 	    }
 	}
     }
-#endif /* !SERVER_MODE */
 
   else if (TP_IS_SET_TYPE (vtype))
     {
@@ -7111,10 +7141,8 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
   int coercion, char_conv;
   DB_VALUE *v1, *v2;
   DB_TYPE vtype1, vtype2;
-#if !defined (SERVER_MODE)
   DB_OBJECT *mop;
   DB_IDENTIFIER *oid1, *oid2;
-#endif /* !defined (SERVER_MODE) */
   bool use_collation_of_v1 = false;
   bool use_collation_of_v2 = false;
   DB_VALUE_COMPARE_RESULT result = DB_UNK;
@@ -7163,15 +7191,15 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
        */
       if (vtype1 != vtype2)
 	{
-#if defined (SERVER_MODE)
-	  if (vtype1 == DB_TYPE_OBJECT || vtype2 == DB_TYPE_OBJECT)
-	    {
-	      assert_release (false);
-	      return DB_UNK;
-	    }
-#else /* !defined (SERVER_MODE) */
+	  /* an OBJECT value can only originate from a
+	   * client-context thread; genuine server threads never build one */
 	  if (vtype1 == DB_TYPE_OBJECT)
 	    {
+#if defined (SERVER_MODE)
+	      /* only a thread holding a session bracket owns a workspace; its server half
+	       * may get here with a MOP from an in-process call, as SA does */
+	      assert (!db_on_server || csc_bracket_is_active ());
+#endif
 	      if (vtype2 == DB_TYPE_OID)
 		{
 		  mop = db_get_object (v1);
@@ -7189,6 +7217,11 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 	    }
 	  else if (vtype2 == DB_TYPE_OBJECT)
 	    {
+#if defined (SERVER_MODE)
+	      /* only a thread holding a session bracket owns a workspace; its server half
+	       * may get here with a MOP from an in-process call, as SA does */
+	      assert (!db_on_server || csc_bracket_is_active ());
+#endif
 	      if (vtype1 == DB_TYPE_OID)
 		{
 		  oid1 = db_get_oid (v1);
@@ -7205,7 +7238,6 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 		    }
 		}
 	    }
-#endif /* !defined (SERVER_MODE) */
 
 	  /*
 	   * If value types aren't exact, try coercion.

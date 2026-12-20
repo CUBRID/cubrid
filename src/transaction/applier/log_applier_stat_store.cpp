@@ -38,8 +38,23 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined (SERVER_MODE)
+#include "log_applier_run.hpp"
+#endif /* SERVER_MODE */
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (SERVER_MODE)
+/* the copy a store of the run works on (la_stat_store_rows) */
+// *INDENT-OFF*
+struct la_stat_store_run_part
+{
+  LA_APPLY_STAT stat {};
+};
+static la_run_module_part<la_stat_store_run_part> la_stat_store_run_part_registrar (LA_RUN_STAT_STORE);
+// *INDENT-ON*
+#endif /* SERVER_MODE */
 
 #define LA_STAT_QUERY_BUF_SIZE 2048
 #define LA_STAT_SAVEPOINT_NAME "la_stat"
@@ -267,7 +282,11 @@ la_stat_update_rows (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execut
   const LA_WORKER_STAT *worker;
   LA_WORKER_STAT *kept;
   /* stores run one at a time (the caller holds la_sql_compile_mutex for its transaction), so one copy serves */
+#if defined (SERVER_MODE)
+  LA_APPLY_STAT &stat = LA_RUN_PART (la_stat_store_run_part, LA_RUN_STAT_STORE).stat;
+#else /* SERVER_MODE */
   static LA_APPLY_STAT stat;
+#endif /* !SERVER_MODE */
   int res = NO_ERROR;
   int idx, i, w, used;
 

@@ -49,10 +49,10 @@
 #include "tcp.h"
 #endif
 #include "error_manager.h"
-#if !defined (SERVER_MODE)
+#if defined (SA_MODE)
 #include "db.h"
 #include "authenticate.h"
-#endif /* !SERVER_MODE */
+#endif /* SA_MODE */
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -415,7 +415,7 @@ utility_check_class_name (const char *class_name)
   return NO_ERROR;
 }
 
-#if !defined (SERVER_MODE)
+#if defined (SA_MODE)
 /*
  * utility_check_class_is_vclass() - Check that a class given to a utility is not a view.
  *   return: ER_FAILED if the class exists and is a view (reported and logged here, like
@@ -457,7 +457,7 @@ utility_check_class_is_vclass (const char *class_name)
 
   return NO_ERROR;
 }
-#endif /* !SERVER_MODE */
+#endif /* SA_MODE */
 
 /*
  * fopen_ex - open a file for variable architecture
@@ -1511,7 +1511,7 @@ util_get_table_list_from_file (char *fname, dynamic_array * darray)
   return NO_ERROR;
 }
 
-#if !defined (SERVER_MODE)
+#if defined (SA_MODE)
 /*
  * util_login_as_dba () - log in as DBA and restart the client
  *   return: NO_ERROR, or the error the restart ended with
@@ -1601,4 +1601,4 @@ util_restart_as_dba (const char *program_name, const char *db_name, const char *
 
   return error;
 }
-#endif /* !SERVER_MODE */
+#endif /* SA_MODE */

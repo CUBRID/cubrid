@@ -1108,8 +1108,7 @@ static UTIL_MAP ua_Utility_Map[] = {
   {-1, -1, 0, 0, 0, 0, 0}
 };
 
-static const char *util_get_library_name (int utility_index);
-static const char *util_get_cs_library_name (int utility_index);
+static bool util_is_standalone (int utility_index);
 static int util_get_function_name (const char **function_name, const char *utility_name);
 static int util_get_utility_index (int *utility_index, const char *utility_name);
 static void print_admin_usage (const char *argv0);
@@ -1195,8 +1194,8 @@ main (int argc, char *argv[])
   DSO_HANDLE library_handle, symbol_handle;
   UTILITY_FUNCTION loaded_function;
   int utility_index;
-  const char *library_name;
   bool is_valid_arg = true;
+  bool is_thin;
 
   if (argc > 1 && strcmp (argv[1], "--version") == 0)
     {
@@ -1215,15 +1214,9 @@ main (int argc, char *argv[])
       argc = 2;
     }
 
-  library_name = util_get_library_name (utility_index);
-  status = utility_load_library (&library_handle, library_name);
-#if defined(LIB_UTIL_CS_MC_NAME)
-  if (status != NO_ERROR && strcmp (library_name, LIB_UTIL_CS_MC_NAME) == 0)
-    {
-      /* an install without libcubridcs_mc: run with one connection, the utility tells what it cannot do */
-      status = utility_load_library (&library_handle, LIB_UTIL_CS_NAME);
-    }
-#endif
+  /* a utility not run standalone is run by the server: its thin command tool is in libcubridsa too */
+  is_thin = !util_is_standalone (utility_index);
+  status = utility_load_library (&library_handle, LIB_UTIL_SA_NAME);
   if (status == NO_ERROR)
     {
       const char *symbol_name;
@@ -1242,6 +1235,7 @@ main (int argc, char *argv[])
 	  util_func_arg.argv0 = argv[0];
 	  util_func_arg.argv = argv;
 	  util_func_arg.valid_arg = is_valid_arg;
+	  util_func_arg.thin = is_thin;
 	  loaded_function = (UTILITY_FUNCTION) symbol_handle;
 	  status = (*loaded_function) (&util_func_arg);
 	}
@@ -1264,46 +1258,12 @@ error_exit:
 }
 
 /*
- * The utilities that open sub-clients (db_restart_sub ()) in CS mode. They load libcubridcs_mc, the client library
- * built with MULTI_CONN_TO_A_SERVER, where it is built (see cs/CMakeLists.txt); the other utilities load libcubridcs,
- * which does not pay for the thread local variables of that build. Add a utility here when it starts to use
- * sub-clients, e.g. APPLYLOGDB.
- */
-static const int ua_Sub_client_utilities[] = { UNLOADDB, APPLYLOGDB };
-
-/*
- * util_get_cs_library_name - the client library of a utility run in CS mode
+ * util_is_standalone - does the utility run standalone (SA mode) rather than on the server?
  *
- * return: LIB_UTIL_CS_MC_NAME for a utility of ua_Sub_client_utilities where that library is built,
- *         LIB_UTIL_CS_NAME otherwise
+ * return: true for an SA-only utility, or one of both modes given -S (and vacuumdb or tde given neither)
  */
-static const char *
-util_get_cs_library_name (int utility_index)
-{
-#if defined(LIB_UTIL_CS_MC_NAME)
-  size_t i;
-
-  for (i = 0; i < sizeof (ua_Sub_client_utilities) / sizeof (ua_Sub_client_utilities[0]); i++)
-    {
-      if (ua_Sub_client_utilities[i] == utility_index)
-	{
-	  return LIB_UTIL_CS_MC_NAME;
-	}
-    }
-#endif
-
-  return LIB_UTIL_CS_NAME;
-}
-
-/*
- * get_lib_util_name - check executable utility mode
- *
- * return:
- *
- * NOTE:
- */
-static const char *
-util_get_library_name (int utility_index)
+static bool
+util_is_standalone (int utility_index)
 {
   int utility_type = ua_Utility_Map[utility_index].utility_type;
   UTIL_ARG_MAP *arg_map = ua_Utility_Map[utility_index].arg_map;
@@ -1311,9 +1271,9 @@ util_get_library_name (int utility_index)
   switch (utility_type)
     {
     case SA_ONLY:
-      return LIB_UTIL_SA_NAME;
+      return true;
     case CS_ONLY:
-      return util_get_cs_library_name (utility_index);
+      return false;
     case SA_CS:
       {
 	int i;
@@ -1322,27 +1282,20 @@ util_get_library_name (int utility_index)
 	    int key = arg_map[i].arg_ch;
 	    if (key == 'C' && arg_map[i].arg_value.p != NULL)
 	      {
-		return util_get_cs_library_name (utility_index);
+		return false;
 	      }
 	    if (key == HIDDEN_CS_MODE_S && arg_map[i].arg_value.p != NULL)
 	      {
-		return util_get_cs_library_name (utility_index);
+		return false;
 	      }
 	    if (key == 'S' && arg_map[i].arg_value.p != NULL)
 	      {
-		return LIB_UTIL_SA_NAME;
+		return true;
 	      }
 	  }
       }
     }
-  if (utility_index == VACUUMDB || utility_index == TDE)
-    {
-      return LIB_UTIL_SA_NAME;
-    }
-  else
-    {
-      return util_get_cs_library_name (utility_index);
-    }
+  return utility_index == VACUUMDB || utility_index == TDE;
 }
 
 /*

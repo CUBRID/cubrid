@@ -1,0 +1,14 @@
+ Current number of objects which are allocated = N
+ Current number of objects which are locked = N
+ Current size of objects which are allocated = NK
+ Lock Escalation at = N, Run Deadlock interval = N
+*** Lock Table Dump ***
+Isolation COMMITTED READ
+Isolation COMMITTED READ
+Object Lock Table:
+State TRAN_ACTIVE
+State TRAN_ACTIVE
+Timeout_period : Infinite wait
+Timeout_period : No wait
+Transaction (index N, , @|N)
+Transaction (index N, lockdb, DBA@HOST|N)

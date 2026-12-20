@@ -36,9 +36,32 @@
 #include "utility.h"
 #include "authenticate.h"
 #include "ddl_log.h"
+#if defined (SA_MODE)
+#include "cas_protocol.h"
+#include "csql.h"
+#include "csql_wire.h"
+#endif
+#if defined (SERVER_MODE)
+#include "cas_protocol.h"
+#include "csql.h"
+#include "log_impl.h"
+#include "object_template.h"
+#include "thread_manager.hpp"
+#endif
 
 #include <fstream>
 #include <thread>
+
+#if defined (SERVER_MODE)
+/* the utility's console is its thin command tool's; what it keeps between its steps is the thread's */
+#define UTIL_SERVER_TOOL_CONSOLE
+#include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#define LOAD_TLS thread_local
+#else
+#define LOAD_TLS
+#endif
 
 
 #define fclose_and_init(fp) \
@@ -55,10 +78,25 @@ const char *LOADDB_LOG_FILENAME_SUFFIX = "loaddb.log";
 
 using namespace cubload;
 
-static FILE *loaddb_log_file;
+static LOAD_TLS FILE *loaddb_log_file;
 
-int interrupt_query = false;
-bool load_interrupted = false;
+LOAD_TLS int interrupt_query = false;
+LOAD_TLS bool load_interrupted = false;
+
+/* what a thin command tool's request says with its first integer */
+#define LOAD_REQ_SYNTAX_CHECK		0x0001
+#define LOAD_REQ_LOAD_ONLY		0x0002
+#define LOAD_REQ_VERBOSE		0x0004
+#define LOAD_REQ_NO_STATISTICS		0x0008
+#define LOAD_REQ_NO_OID			0x0010
+#define LOAD_REQ_IGNORE_LOGGING		0x0020
+#define LOAD_REQ_COMPARE_STORAGE_ORDER	0x0040
+#define LOAD_REQ_NO_USER_SPECIFIED_NAME	0x0080
+#define LOAD_REQ_NO_LOGGING_INDEX	0x0100
+#define LOAD_REQ_CS_MODE		0x0200
+#define LOAD_REQ_VERBOSE_COMMIT		0x0400
+#define LOAD_REQ_REPARTITIONING		0x0800
+#define LOAD_REQ_NAMES			8	/* the names of the request's second string, a line each */
 
 typedef struct t_schema_file_list_info T_SCHEMA_FILE_LIST_INFO;
 struct t_schema_file_list_info
@@ -67,22 +105,34 @@ struct t_schema_file_list_info
   FILE *schema_fp;
 };
 
+#if !defined (SERVER_MODE)
 static int ldr_validate_object_file (const char *argv0, load_args * args);
+static void get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args);
+#endif
 static int ldr_get_start_line_no (std::string & file_name);
 static void ldr_compat_call_target (DB_SESSION * session);
 static FILE *ldr_check_file (std::string & file_name, int &error_code);
+#if !defined (SERVER_MODE)
 static int loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode);
+#endif
+#if defined (SA_MODE)
+static int loaddb_thin (UTIL_FUNCTION_ARG * arg, load_args & args);
+#endif
+static int loaddb_load (load_args & args, bool & failed);
+#if !defined (SERVER_MODE)
 static void ldr_exec_query_interrupt_handler (void);
+#endif
 static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args);
 static int ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * attribute);
 static int ldr_compare_storage_order (FILE * schema_file);
-static void get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args);
 /* *INDENT-OFF* */
 static void print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *status);
 /* *INDENT-ON* */
 
 static void ldr_server_load (load_args * args, int *exit_status, bool * interrupted);
+#if !defined (SERVER_MODE)
 static void register_signal_handlers ();
+#endif
 /* *INDENT-OFF* */
 static int load_has_authorization (const std::string & class_name, DB_AUTH au_type);
 /* *INDENT-ON* */
@@ -113,6 +163,10 @@ print_log_msg (int verbose, const char *fmt, ...)
       vprintf (fmt, ap);
       fflush (stdout);
       va_end (ap);
+#if defined (SERVER_MODE)
+      /* the tool shows it now, as the client printed it now */
+      csql_capture_send_now ();
+#endif
     }
 
   if (loaddb_log_file != NULL)
@@ -163,6 +217,7 @@ print_er_msg ()
   fprintf (stderr, "%s\n", er_msg ());
 }
 
+#if !defined (SERVER_MODE)
 /*
  * load_usage() - print an usage of the load-utility
  *   return: void
@@ -245,6 +300,8 @@ ldr_validate_object_file (const char *argv0, load_args * args)
 
   return NO_ERROR;
 }
+
+#endif /* !SERVER_MODE */
 
 static FILE *
 ldr_check_file (std::string & file_name, int &error_code)
@@ -531,41 +588,25 @@ compare_end:
  *    argv(in): argv of main
  *    dba_mode(in):
  */
+#if !defined (SERVER_MODE)
 static int
 loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 {
   UTIL_ARG_MAP *arg_map = arg->arg_map;
   int error = NO_ERROR;
-  FILE *schema_file = NULL;
-  T_SCHEMA_FILE_LIST_INFO **schema_file_list = NULL;
-  FILE *index_file = NULL;
-  FILE *trigger_file = NULL;
-  FILE *error_file = NULL;
-  FILE *object_file = NULL;
-
   char *passwd;
   int status = 0;
-#if defined (SA_MODE)
-  /* to avoid compiler warning (clobbered by longjump) */
-  volatile bool interrupted = false;
-#else
-  bool interrupted = false;
-#endif
-  int au_save = 0;
+  bool failed = false;
   extern bool obt_Enable_autoincrement;
   char log_file_name[PATH_MAX];
-  const char *msg_format;
   obt_Enable_autoincrement = false;
   load_args args;
-  int num_schema_file_list = 0;
-  int schema_file_start_line = 1, index_file_start_line = 1, trigger_file_start_line = 1;
 
   get_loaddb_args (arg_map, &args);
 
   if (ldr_validate_object_file (arg->argv0, &args) != NO_ERROR)
     {
-      status = 1;
-      goto error_return;
+      return 1;
     }
 
   /* error message log file */
@@ -583,9 +624,18 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
   if (loaddb_log_file == NULL)
     {
       PRINT_AND_LOG_ERR_MSG ("Cannot open log file %s\n", log_file_name);
-      status = 2;
-      goto error_return;
+      return 2;
     }
+
+#if defined (SA_MODE)
+  if (arg->thin)
+    {
+      /* not standalone: the server loads, loaddb_server_request () */
+      status = loaddb_thin (arg, args);
+      fclose_and_init (loaddb_log_file);
+      return status;
+    }
+#endif
 
   /* login */
   if (!args.user_name.empty () || !dba_mode)
@@ -646,9 +696,62 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 	{
 	  PRINT_AND_LOG_ERR_MSG ("Cannot restart database %s\n", args.volume.c_str ());
 	}
-      status = 3;
-      goto error_return;
+      fclose_and_init (loaddb_log_file);
+      db_shutdown ();
+      return 3;
     }
+
+  status = loaddb_load (args, failed);
+  if (failed)
+    {
+      fclose_and_init (loaddb_log_file);
+      logddl_destroy ();
+      db_shutdown ();
+    }
+  else
+    {
+      (void) db_shutdown ();
+      fclose_and_init (loaddb_log_file);
+      logddl_destroy ();
+    }
+
+  return status;
+}
+#endif /* !SERVER_MODE */
+
+/*
+ * loaddb_load - load the files of the arguments into the database the caller is connected to
+ *    return: the utility's exit status
+ *    args(in/out): what to load; its file names lose their start lines
+ *    failed(out): the load was given up
+ *
+ * In the server this runs for a thin command tool: the files are opened here, by the absolute paths the tool sent,
+ * and the log goes into the tool's log file.
+ */
+static int
+loaddb_load (load_args & args, bool & failed)
+{
+  int error = NO_ERROR;
+  FILE *schema_file = NULL;
+  T_SCHEMA_FILE_LIST_INFO **schema_file_list = NULL;
+  FILE *index_file = NULL;
+  FILE *trigger_file = NULL;
+  FILE *error_file = NULL;
+  FILE *object_file = NULL;
+  int status = 0;
+#if defined (SA_MODE)
+  /* to avoid compiler warning (clobbered by longjump) */
+  volatile bool interrupted = false;
+#else
+  bool interrupted = false;
+#endif
+  int au_save = 0;
+  const char *msg_format;
+  int num_schema_file_list = 0;
+  int schema_file_start_line = 1, index_file_start_line = 1, trigger_file_start_line = 1;
+
+  failed = false;
+
 
   logddl_init (APP_NAME_LOADDB);
   logddl_check_ddl_audit_param ();
@@ -756,7 +859,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       goto error_return;
     }
 
-#if defined(CS_MODE)
+#if !defined (SA_MODE) && !defined (SERVER_MODE)
   if (args.load_only)
     {
       /* This is the default behavior. It is changed from the old one so we notify the user. */
@@ -765,6 +868,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
     }
 #endif
 
+#if !defined (SERVER_MODE)
   if (db_get_client_type () == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2)
     {
       if (args.verbose)
@@ -774,6 +878,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_UNDER_11_2));
 	}
     }
+#endif
 
   /* if multiload schema file is specified, do schema loading */
   if (schema_file_list != NULL && num_schema_file_list > 0)
@@ -834,9 +939,9 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
 #if defined (SA_MODE)
       ldr_sa_load (&args, &status, &interrupted);
-#else // !SA_MODE = CS_MODE
+#else /* !SA_MODE */
       ldr_server_load (&args, &status, &interrupted);
-#endif // !SA_MODE = CS_MODE
+#endif /* SA_MODE */
 
       if (interrupted || status != 0)
 	{
@@ -916,11 +1021,6 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   print_log_msg ((int) args.verbose, "%s",
 		 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CLOSING));
-  (void) db_shutdown ();
-
-  fclose_and_init (loaddb_log_file);
-
-  logddl_destroy ();
 
   return status;
 
@@ -941,19 +1041,297 @@ error_return:
     {
       fclose_and_init (trigger_file);
     }
-  if (loaddb_log_file != NULL)
-    {
-      fclose_and_init (loaddb_log_file);
-    }
   if (schema_file_list != NULL)
     {
       ldr_free_and_fclose (schema_file_list, num_schema_file_list);
     }
 
-  logddl_destroy ();
-  db_shutdown ();
+  failed = true;
   return status;
 }
+
+
+#if defined (SA_MODE)
+#if defined(WINDOWS)
+static BOOL WINAPI
+#else
+static void
+#endif
+loaddb_thin_intr_handler (int sig_no)
+{
+  /* the server's load sees it as the client's signal handler told it */
+  csql_wire_cancel ();
+#if defined(WINDOWS)
+  return TRUE;
+#endif
+}
+
+static const load_args *loaddb_thin_args = NULL;
+
+/*
+ * loaddb_thin_file - what a path the server of another host names is to this command line: the tool reads for
+ *                    the server only the files its own arguments name (and the LOB sidecar of the object
+ *                    file), and writes none
+ */
+static CSQL_WIRE_FILE_CLASS
+loaddb_thin_file (const char *path)
+{
+  const load_args & args = *loaddb_thin_args;
+  /* *INDENT-OFF* */
+  const std::string *names[] = {
+    &args.schema_file, &args.index_file, &args.trigger_file, &args.object_file, &args.error_file,
+    &args.ignore_class_file, &args.schema_file_list
+  };
+  /* *INDENT-ON* */
+  char line[PATH_MAX];
+  FILE *list;
+
+  for (size_t i = 0; i < sizeof (names) / sizeof (names[0]); i++)
+    {
+      std::string file_name = *names[i];
+
+      /* the server opens the name without its start line */
+      (void) ldr_get_start_line_no (file_name);
+      if (!file_name.empty () && (file_name == path || *names[i] == path))
+	{
+	  return CSQL_WIRE_FILE_INPUT;
+	}
+    }
+  /* the Internal LOB sidecar beside the object file, which the server reads with it */
+  if (!args.object_file.empty ())
+    {
+      std::string object_file = args.object_file;
+
+      (void) ldr_get_start_line_no (object_file);
+      if (cubload::internal_lob_sidecar_path (object_file) == path)
+	{
+	  return CSQL_WIRE_FILE_INPUT;
+	}
+    }
+  /* the files the list of schema files names, in its directory (ldr_check_file_list ()) */
+  list = args.schema_file_list.empty ()? NULL : fopen (args.schema_file_list.c_str (), "r");
+  if (list != NULL)
+    {
+      std::string::size_type separator = args.schema_file_list.find_last_of (PATH_SEPARATOR);
+      std::string dir;
+
+      if (separator != std::string::npos && separator > 0)
+	{
+	  dir = args.schema_file_list.substr (0, separator + 1);
+	}
+      while (fgets (line, LINE_MAX, list) != NULL)
+	{
+	  trim (line);
+	  if (line[0] != '\0' && dir + line == path)
+	    {
+	      fclose (list);
+	      return CSQL_WIRE_FILE_INPUT;
+	    }
+	}
+      fclose (list);
+    }
+  return CSQL_WIRE_FILE_OTHER;
+}
+
+/*
+ * loaddb_thin - loaddb as a thin command tool: the server loads (loaddb_server_request ())
+ *    return: the utility's exit status
+ *    arg(in):
+ *    args(in): the arguments, checked; the log file is open
+ */
+static int
+loaddb_thin (UTIL_FUNCTION_ARG * arg, load_args & args)
+{
+  /* *INDENT-OFF* */
+  std::string *names[LOAD_REQ_NAMES] = {
+    &args.schema_file, &args.index_file, &args.trigger_file, &args.object_file, &args.error_file,
+    &args.ignore_class_file, &args.schema_file_list, &args.user_name
+  };
+  /* *INDENT-ON* */
+  int int_args[CAS_CSQL_UTILITY_INT_ARGS] = { 0, args.estimated_size, args.periodic_commit };
+  const char *str_args[CAS_CSQL_UTILITY_STR_ARGS];
+  std::string all_names;
+  char cwd[PATH_MAX], path[PATH_MAX];
+  const char *passwd = args.password.empty ()? NULL : args.password.c_str ();
+  char *msg = NULL;
+  int client_type, error, status, i;
+
+  if (strcasecmp (args.user_name.c_str (), "DBA") == 0 && args.no_user_specified_name)
+    {
+      client_type = DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2;
+    }
+  else
+    {
+      client_type = DB_CLIENT_TYPE_LOADDB_UTILITY;
+    }
+
+  /* the server, another process, opens the files by these paths (the last name is the user's) */
+  for (i = 0; i < LOAD_REQ_NAMES - 1; i++)
+    {
+      const char *tool_path = csql_wire_tool_path (names[i]->c_str (), path);
+
+      if (tool_path != names[i]->c_str ())
+	{
+	  *names[i] = tool_path;
+	}
+    }
+
+  /* what the server logs goes into the log file, what it prints onto the terminal */
+  csql_wire_set_utility (arg->command_name, false);
+  loaddb_thin_args = &args;
+  csql_wire_set_file_checker (loaddb_thin_file);
+  csql_Output_fp = loaddb_log_file;
+  csql_Error_fp = stderr;
+  csql_Pager_cmd[0] = '\0';
+  error = csql_wire_connect (args.volume.c_str (), args.user_name.c_str (), passwd, client_type);
+  if (error != NO_ERROR && csql_wire_prompt_password ())
+    {
+      /* the server's login asks for a password: prompt for it and try again */
+      passwd = getpass (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_PASSWORD_PROMPT));
+      if (!strlen (passwd))
+	{
+	  passwd = NULL;
+	}
+      error = csql_wire_connect (args.volume.c_str (), args.user_name.c_str (), passwd, client_type);
+    }
+  if (error != NO_ERROR)
+    {
+      (void) csql_wire_last_error (&msg);
+      print_log_msg (1, "%s\n", msg != NULL ? msg : "");
+      util_log_write_errstr ("%s\n", msg != NULL ? msg : "");
+      return 3;
+    }
+
+  if (args.load_only && !args.syntax_check)
+    {
+      /* print before the compat notice below, matching CS-mode message order */
+      print_log_msg (1, "\n--load-only parameter is not supported on Client-Server mode. ");
+      print_log_msg (1, "The default behavior of loaddb is loading without checking the file.\n");
+    }
+  if (client_type == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2 && args.verbose
+      && !(args.load_only && args.syntax_check))
+    {
+      /* print in the thin tool's CUBRID_MSG_LANG rather than the server's locale */
+      print_log_msg (1, "\n");
+      print_log_msg (1, "%s",
+		     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_UNDER_11_2));
+    }
+  int_args[0] = (args.syntax_check ? LOAD_REQ_SYNTAX_CHECK : 0) | (args.load_only ? LOAD_REQ_LOAD_ONLY : 0)
+    | (args.verbose ? LOAD_REQ_VERBOSE : 0) | (args.disable_statistics ? LOAD_REQ_NO_STATISTICS : 0)
+    | (args.no_oid_hint ? LOAD_REQ_NO_OID : 0) | (args.ignore_logging ? LOAD_REQ_IGNORE_LOGGING : 0)
+    | (args.compare_storage_order ? LOAD_REQ_COMPARE_STORAGE_ORDER : 0)
+    | (args.no_user_specified_name ? LOAD_REQ_NO_USER_SPECIFIED_NAME : 0)
+    | (args.no_logging_index ? LOAD_REQ_NO_LOGGING_INDEX : 0) | (args.cs_mode ? LOAD_REQ_CS_MODE : 0)
+    | (args.verbose_commit ? LOAD_REQ_VERBOSE_COMMIT : 0) | (args.repartitioning ? LOAD_REQ_REPARTITIONING : 0);
+  for (i = 0; i < LOAD_REQ_NAMES; i++)
+    {
+      all_names.append (*names[i]).push_back ('\n');
+    }
+  /* a server of this host opens the files: a relative path is this directory's */
+  all_names.append (getcwd (cwd, sizeof (cwd)) != NULL ? cwd : "").push_back ('\n');
+  /* then the names of --repartitioning=LIST, a line each, as the tool split them */
+for (const std::string & table:args.repartition_tables)
+    {
+      all_names.append (table).push_back ('\n');
+    }
+  str_args[0] = args.volume.c_str ();
+  str_args[1] = all_names.c_str ();
+  str_args[2] = args.table_name.c_str ();
+
+  (void) os_set_signal_handler (SIGINT, loaddb_thin_intr_handler);
+#if !defined(WINDOWS)
+  (void) os_set_signal_handler (SIGQUIT, loaddb_thin_intr_handler);
+#endif
+  status = csql_wire_utility (int_args, str_args);
+  if (csql_wire_last_error (&msg) != NO_ERROR)
+    {
+      /* an error during the load: the client printed it to stderr (print_er_msg ()) */
+      fprintf (stderr, "%s\n", msg != NULL ? msg : "");
+      util_log_write_errstr ("%s\n", msg != NULL ? msg : "");
+      status = 3;
+    }
+  csql_wire_disconnect ();
+
+  return status;
+}
+#endif /* SA_MODE */
+
+#if defined (SERVER_MODE)
+/*
+ * loaddb_server_request () - load for a thin command tool, on its session's thread
+ *   return: the utility's exit status
+ *   iv(in): LOAD_REQ_* flags, the estimated size, the commit period
+ *   sv(in): the database's name; the schema, index, trigger, object, error control and ignored class files, the
+ *           list of schema files, the user's name, the tool's directory and the names of --repartitioning=LIST, a line
+ *           each (empty for none); the table's name
+ *   log(in): the tool's loaddb log file
+ */
+int
+loaddb_server_request (const int *iv, const char *const *sv, FILE * log)
+{
+  load_args args;
+  /* *INDENT-OFF* */
+  std::string *names[LOAD_REQ_NAMES] = {
+    &args.schema_file, &args.index_file, &args.trigger_file, &args.object_file, &args.error_file,
+    &args.ignore_class_file, &args.schema_file_list, &args.user_name
+  };
+  /* *INDENT-ON* */
+  const char *name = sv[1], *end;
+  bool failed = false;
+  int status, i;
+
+  for (i = 0; i < LOAD_REQ_NAMES && (end = strchr (name, '\n')) != NULL; i++, name = end + 1)
+    {
+      names[i]->assign (name, end - name);
+    }
+  /* then the tool's directory */
+  if (i == LOAD_REQ_NAMES && (end = strchr (name, '\n')) != NULL)
+    {
+      util_server_set_tool (-1, std::string (name, end - name).c_str ());
+      /* then the names of --repartitioning=LIST */
+      for (name = end + 1; (end = strchr (name, '\n')) != NULL; name = end + 1)
+	{
+	  args.repartition_tables.emplace_back (name, end - name);
+	}
+    }
+  /* the tool's own checks, for a request that did not come from it */
+  if (i < LOAD_REQ_NAMES || iv[2] <= 0 || sv[0][0] == '\0' || !BOOT_IS_LOADDB_CLIENT_TYPE (db_get_client_type ())
+      || (args.object_file.empty () && args.schema_file.empty () && args.schema_file_list.empty ()
+	  && args.index_file.empty ()) || (!args.schema_file.empty () && !args.schema_file_list.empty ()))
+    {
+      return 1;
+    }
+
+  args.volume = sv[0];
+  args.table_name = sv[2];
+  args.syntax_check = (iv[0] & LOAD_REQ_SYNTAX_CHECK) != 0;
+  args.load_only = (iv[0] & LOAD_REQ_LOAD_ONLY) != 0;
+  args.verbose = (iv[0] & LOAD_REQ_VERBOSE) != 0;
+  args.disable_statistics = (iv[0] & LOAD_REQ_NO_STATISTICS) != 0;
+  args.no_oid_hint = (iv[0] & LOAD_REQ_NO_OID) != 0;
+  args.ignore_logging = (iv[0] & LOAD_REQ_IGNORE_LOGGING) != 0;
+  args.compare_storage_order = (iv[0] & LOAD_REQ_COMPARE_STORAGE_ORDER) != 0;
+  args.no_user_specified_name = (iv[0] & LOAD_REQ_NO_USER_SPECIFIED_NAME) != 0;
+  args.no_logging_index = (iv[0] & LOAD_REQ_NO_LOGGING_INDEX) != 0;
+  args.cs_mode = (iv[0] & LOAD_REQ_CS_MODE) != 0;
+  args.verbose_commit = (iv[0] & LOAD_REQ_VERBOSE_COMMIT) != 0;
+  args.repartitioning = (iv[0] & LOAD_REQ_REPARTITIONING) != 0;
+  args.estimated_size = iv[1];
+  args.periodic_commit = iv[2];
+
+  loaddb_log_file = log;
+  interrupt_query = false;
+  load_interrupted = false;
+  er_filter_reset ();		/* a session thread may have run another load before */
+  obt_Enable_autoincrement = false;
+
+  status = loaddb_load (args, failed);
+  logddl_destroy ();
+  loaddb_log_file = NULL;
+
+  return status;
+}
+#endif /* SERVER_MODE */
 
 #if defined (ENABLE_UNUSED_FUNCTION)
 /*
@@ -969,6 +1347,7 @@ loaddb_dba (UTIL_FUNCTION_ARG * arg)
 }
 #endif /* ENABLE_UNUSED_FUNCTION */
 
+#if !defined (SERVER_MODE)
 /*
  * loaddb_user - loaddb in user mode
  *    return:  NO_ERROR if successful, error code otherwise
@@ -980,6 +1359,7 @@ loaddb_user (UTIL_FUNCTION_ARG * arg)
 {
   return loaddb_internal (arg, 0);
 }
+#endif /* !SERVER_MODE */
 
 /*
  * ldr_compat_call_target - Compatibility fix for CALL ... ON CLASS statements
@@ -1044,6 +1424,7 @@ ldr_compat_call_target (DB_SESSION * session)
  * util_arm_signal_handlers
  *    return: void
  */
+#if !defined (SERVER_MODE)
 static void
 ldr_exec_query_interrupt_handler (void)
 {
@@ -1051,6 +1432,7 @@ ldr_exec_query_interrupt_handler (void)
 
   log_set_interrupt (true);
 }
+#endif
 
 /*
  * ldr_exec_query_from_file - execute queries from file
@@ -1105,7 +1487,9 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
       goto end;
     }
 
+#if !defined (SERVER_MODE)
   util_arm_signal_handlers (&ldr_exec_query_interrupt_handler, &ldr_exec_query_interrupt_handler);
+#endif
 
   save_client_type = client_type = db_get_client_type ();
 
@@ -1249,6 +1633,12 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	}
       print_log_msg ((int) args->verbose, "Total %8d statements executed.\r", executed_cnt);
       fflush (stdout);
+#if defined (SERVER_MODE)
+      if (!args->verbose)
+	{
+	  csql_capture_send_now ();
+	}
+#endif
     }
 
 end:
@@ -1312,6 +1702,7 @@ end:
   return error;
 }
 
+#if !defined (SERVER_MODE)
 static void
 get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
 {
@@ -1395,6 +1786,8 @@ get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
 	}
     }
 }
+
+#endif /* !SERVER_MODE */
 
 /*
  * ldr_resolve_repartition_tables - check the names of --repartitioning=LIST and name them as the database does
@@ -1499,10 +1892,37 @@ ldr_resolve_repartition_tables (load_args & args)
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
+/*
+ * load_tool_interrupted () - did the tool interrupt the load (its SIGINT), or hang up?
+ *   return: load_interrupted
+ *
+ * What the signal handler did in the client: the load session is told to stop, once.
+ */
+static bool
+load_tool_interrupted (void)
+{
+  bool continue_checking = true;
+
+  /* a load whose tool is lost (its transaction was killed, it does not answer) is not interrupted by the tool:
+   * it ends as the client's did when the server was gone, with the counts it has */
+  if (!load_interrupted && !csql_tool_lost ()
+      && logtb_is_interrupted (thread_get_thread_entry_info (), true, &continue_checking))
+    {
+      load_interrupted = true;
+      loaddb_interrupt ();
+    }
+  return load_interrupted;
+}
+
+#endif /* SERVER_MODE */
+
 static void
 ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 {
+#if !defined (SERVER_MODE)
   register_signal_handlers ();
+#endif
 
   int error_code = loaddb_init (*args);
   if (error_code != NO_ERROR)
@@ -1516,10 +1936,27 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
   int load_client_type = client_type;
 
   error_code = load_object_file (args, exit_status);
+#if defined (SERVER_MODE)
+  if (error_code == ER_INTERRUPTED && !csql_tool_lost ())
+    {
+      /* shortcut: an interrupt of a load whose tool still answers is taken for the tool's, as killtran's is;
+       * tell them apart when the output of a killed local loaddb has to stay what it was */
+      load_interrupted = true;
+    }
+  if (csql_tool_lost ())
+    {
+      loaddb_interrupt ();
+      error_code = ER_INTERRUPTED;
+      *exit_status = 3;
+    }
+#endif
   if (error_code != NO_ERROR)
     {
       loaddb_interrupt ();
-      print_er_msg ();
+#if defined (SERVER_MODE)
+      if (error_code != ER_INTERRUPTED)	/* the tool's interrupt was a flag in the client, not an error */
+#endif
+	print_er_msg ();
       *exit_status = 3;
     }
 
@@ -1530,6 +1967,9 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 
   do
     {
+#if defined (SERVER_MODE)
+      (void) load_tool_interrupted ();
+#endif
       if (load_interrupted)
 	{
 	  *interrupted = true;
@@ -1652,6 +2092,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
     }
 }
 
+#if !defined (SERVER_MODE)
 static void
 register_signal_handlers ()
 {
@@ -1666,6 +2107,7 @@ register_signal_handlers ()
   // register handlers for SIGINT and SIGQUIT signals
   util_arm_signal_handlers (sig_handler, sig_handler);
 }
+#endif /* !SERVER_MODE */
 
 static int
 load_has_authorization (const std::string & class_name, DB_AUTH au_type)
@@ -1727,6 +2169,13 @@ load_object_file (load_args * args, int *exit_status)
     do
       {
 	load_status status;
+#if defined (SERVER_MODE)
+	if (load_tool_interrupted ())
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	    return ER_INTERRUPTED;
+	  }
+#endif
 	error_code = loaddb_load_batch (batch, use_temp_batch, is_batch_accepted, status);
 	if (error_code != NO_ERROR)
 	  {

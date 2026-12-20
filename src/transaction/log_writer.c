@@ -53,10 +53,18 @@
 #include "tcp.h"
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
 #if defined(SERVER_MODE)
+#include <fcntl.h>
+#include <sys/socket.h>
+#include "adoption.hpp"
+#include "cas_protocol.h"
+#include "connection_globals.h"
 #include "log_append.hpp"
 #include "log_manager.h"
+#include "network.h"
 #include "server_support.h"
 #include "network_interface_sr.h"
+#include "tcp.h"
+#include "utility.h"
 #else /* !defined(SERVER_MODE) */
 #include "network_interface_cl.h"
 #endif /* !defined(SERVER_MODE) */
@@ -72,8 +80,18 @@
 
 #define LOGWR_COPY_LOG_BUFFER_NPAGES      LOGPB_BUFFER_NPAGES_LOWER
 
+#if defined(SERVER_MODE)
+/* a log receiver is a thread of the server: its stop request is its HA thread group's */
+static thread_local int prev_ha_server_state = HA_SERVER_STATE_NA;
+#define logwr_need_shutdown css_ha_group_stop_requested ()
+/* background archiving is always on for a copy log (copylogdb set the parameter in its own process): the
+ * receiver does not read the server's */
+#define LOGWR_BG_ARCHIVING() (true)
+#else /* SERVER_MODE */
 static int prev_ha_server_state = HA_SERVER_STATE_NA;
 static bool logwr_need_shutdown = false;
+#define LOGWR_BG_ARCHIVING() prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING)
+#endif /* !SERVER_MODE */
 
 typedef struct log_bgarv_header LOG_BGARV_HEADER;
 struct log_bgarv_header
@@ -98,7 +116,7 @@ enum HEADER_FETCH_MODE
 
 static int logwr_check_page_checksum (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr);
 
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
 static log_header
 init_cs_logwr_header ()
 {
@@ -113,64 +131,71 @@ init_cs_logwr_header ()
 }
 
 // *INDENT-OFF*
-LOGWR_GLOBAL logwr_Gl = {
-  /* log header */
-  init_cs_logwr_header (),
-  /* loghdr_pgptr */
-  NULL,
-  /* db_name */
-  {'0'},
-  /* hostname */
-  NULL,
-  /* log_path */
-  {'0'},
-  /* loginf_path */
-  {'0'},
-  /* active_name */
-  {'0'},
-  /* append_vdes */
-  NULL_VOLDES,
-  /* logpg_area */
-  NULL,
-  /* logpg_area_size */
-  0,
-  /* logpg_fill_size */
-  0,
-  /* toflush */
-  NULL,
-  /* max_toflush */
-  0,
-  /* num_toflush */
-  0,
-  /* mode */
-  LOGWR_MODE_ASYNC,
-  /* action */
-  LOGWR_ACTION_NONE,
-  /* last_chkpt_pageid */
-  NULL_PAGEID,
-  /* last_recv_pageid */
-  NULL_PAGEID,
-  /* last_arv_fpageid */
-  NULL_PAGEID,
-  /* last_arv_lpageid */
-  NULL_PAGEID,
-  /* last_arv_num */
-  -1,
-  /* force_flush */
-  false,
-  /* last_flush_time */
-  {0, 0},
-  /* background archiving info */
-  background_archiving_info (),
-  /* bg_archive_name */
-  {'0'},
-  /* ori_nxarv_pageid */
-  NULL_PAGEID,
-  /* start_pageid */
-  -2,
-  /* reinit_copylog */
-  false
-};
+#define LOGWR_GLOBAL_INITIALIZER { \
+  /* log header */ \
+  init_cs_logwr_header (), \
+  /* loghdr_pgptr */ \
+  NULL, \
+  /* db_name */ \
+  {'0'}, \
+  /* hostname */ \
+  NULL, \
+  /* log_path */ \
+  {'0'}, \
+  /* loginf_path */ \
+  {'0'}, \
+  /* active_name */ \
+  {'0'}, \
+  /* append_vdes */ \
+  NULL_VOLDES, \
+  /* logpg_area */ \
+  NULL, \
+  /* logpg_area_size */ \
+  0, \
+  /* logpg_fill_size */ \
+  0, \
+  /* toflush */ \
+  NULL, \
+  /* max_toflush */ \
+  0, \
+  /* num_toflush */ \
+  0, \
+  /* mode */ \
+  LOGWR_MODE_ASYNC, \
+  /* action */ \
+  LOGWR_ACTION_NONE, \
+  /* last_chkpt_pageid */ \
+  NULL_PAGEID, \
+  /* last_recv_pageid */ \
+  NULL_PAGEID, \
+  /* last_arv_fpageid */ \
+  NULL_PAGEID, \
+  /* last_arv_lpageid */ \
+  NULL_PAGEID, \
+  /* last_arv_num */ \
+  -1, \
+  /* force_flush */ \
+  false, \
+  /* last_flush_time */ \
+  {0, 0}, \
+  /* background archiving info */ \
+  background_archiving_info (), \
+  /* bg_archive_name */ \
+  {'0'}, \
+  /* ori_nxarv_pageid */ \
+  NULL_PAGEID, \
+  /* start_pageid */ \
+  -2, \
+  /* reinit_copylog */ \
+  false \
+}
+#if defined(SERVER_MODE)
+/* a server runs a log receiver for every HA peer: logwr_Gl is the one of the receiver this thread runs */
+static thread_local __attribute__ ((tls_model ("initial-exec"))) LOGWR_GLOBAL *logwr_Run = NULL;
+#define logwr_Gl (*logwr_Run)
+#else /* SERVER_MODE */
+LOGWR_GLOBAL logwr_Gl = LOGWR_GLOBAL_INITIALIZER;
+#endif /* !SERVER_MODE */
 // *INDENT-ON*
 
 static int logwr_fetch_header_page (LOG_PAGE * log_pgptr, int vol_fd, HEADER_FETCH_MODE mode = NORMAL_FETCH_MODE);
@@ -420,6 +445,7 @@ logwr_read_bgarv_log_header (void)
  *        set the "logwr_need_shutdown" flag as true, then each threads would
  *        process "shutdown"
  */
+#if !defined(SERVER_MODE)
 static void
 logwr_shutdown_by_signal (int)
 {
@@ -427,6 +453,7 @@ logwr_shutdown_by_signal (int)
 
   return;
 }
+#endif /* !SERVER_MODE */
 
 bool
 logwr_force_shutdown (void)
@@ -457,7 +484,7 @@ logwr_initialize (const char *db_name, const char *log_path, int mode, LOG_PAGEI
   (void) os_set_signal_handler (SIGABRT, logwr_shutdown_by_signal);
   (void) os_set_signal_handler (SIGINT, logwr_shutdown_by_signal);
   (void) os_set_signal_handler (SIGTERM, logwr_shutdown_by_signal);
-#else /* ! WINDOWS */
+#elif !defined(SERVER_MODE)
   (void) os_set_signal_handler (SIGSTOP, logwr_shutdown_by_signal);
   (void) os_set_signal_handler (SIGTERM, logwr_shutdown_by_signal);
   (void) os_set_signal_handler (SIGPIPE, SIG_IGN);
@@ -537,7 +564,7 @@ logwr_initialize (const char *db_name, const char *log_path, int mode, LOG_PAGEI
 
   logwr_Gl.ori_nxarv_pageid = NULL_PAGEID;
 
-  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
+  if (LOGWR_BG_ARCHIVING ())
     {
       BACKGROUND_ARCHIVING_INFO *bg_arv_info;
       bg_arv_info = &logwr_Gl.bg_archive_info;
@@ -638,7 +665,7 @@ logwr_finalize (void)
   logwr_Gl.ori_nxarv_pageid = NULL_PAGEID;
   logwr_Gl.start_pageid = -2;
 
-  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
+  if (LOGWR_BG_ARCHIVING ())
     {
       if (logwr_Gl.bg_archive_info.vdes != NULL_VOLDES)
 	{
@@ -690,7 +717,7 @@ logwr_set_hdr_and_flush_info (void)
 	{
 	  logwr_Gl.last_arv_fpageid = logwr_Gl.hdr.nxarv_pageid;
 	  logwr_Gl.last_arv_num = logwr_Gl.hdr.nxarv_num;
-	  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
+	  if (LOGWR_BG_ARCHIVING ())
 	    {
 	      logwr_Gl.bg_archive_info.start_page_id = logwr_Gl.last_arv_fpageid;
 	    }
@@ -872,10 +899,6 @@ logwr_writev_append_pages (LOG_PAGE ** to_flush, DKNPAGES npages)
   int i;
   int tde_load_retries = 3;
 
-#if !defined (CS_MODE)
-  write_mode = dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
-#endif
-
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
   buf_pgptr = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
@@ -887,7 +910,7 @@ logwr_writev_append_pages (LOG_PAGE ** to_flush, DKNPAGES npages)
       (void) logwr_check_page_checksum (NULL, *to_flush);
 
       /* 1. archive temp write */
-      if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
+      if (LOGWR_BG_ARCHIVING ())
 	{
 	  bg_arv_info = &logwr_Gl.bg_archive_info;
 	  /* check archive temp descriptor */
@@ -1135,7 +1158,7 @@ logwr_flush_all_append_pages (void)
     }
 
   /* It's for dual write. */
-  if (need_sync == true && prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
+  if (need_sync == true && LOGWR_BG_ARCHIVING ())
     {
       if (fileio_synchronize (NULL, logwr_Gl.bg_archive_info.vdes, logwr_Gl.bg_archive_name, false) == NULL_VOLDES)
 	{
@@ -1176,7 +1199,7 @@ logwr_flush_bgarv_header_page (void)
 
   bg_arv_info = &logwr_Gl.bg_archive_info;
 
-  assert (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING));
+  assert (LOGWR_BG_ARCHIVING ());
   assert (bg_arv_info->vdes != NULL_VOLDES);
 
   aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
@@ -1344,7 +1367,7 @@ logwr_archive_active_log (void)
 
   fileio_make_log_archive_name (archive_name, logwr_Gl.log_path, logwr_Gl.db_name, arvhdr->arv_num);
   bg_arv_info = &logwr_Gl.bg_archive_info;
-  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
+  if (LOGWR_BG_ARCHIVING ())
     {
       if (bg_arv_info->vdes == NULL_VOLDES)
 	{
@@ -1390,7 +1413,7 @@ logwr_archive_active_log (void)
       goto error;
     }
 
-  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && bg_arv_info->vdes != NULL_VOLDES
+  if (LOGWR_BG_ARCHIVING () && bg_arv_info->vdes != NULL_VOLDES
       && logwr_Gl.last_arv_fpageid == bg_arv_info->start_page_id)
     {
       pageid = bg_arv_info->current_page_id;
@@ -1447,7 +1470,7 @@ logwr_archive_active_log (void)
   fileio_dismount (NULL, vdes);
   vdes = NULL_VOLDES;
 
-  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && bg_arv_info->vdes != NULL_VOLDES)
+  if (LOGWR_BG_ARCHIVING () && bg_arv_info->vdes != NULL_VOLDES)
     {
       bg_arv_info->vdes = NULL_VOLDES;
       if (fileio_rename (NULL_VOLID, logwr_Gl.bg_archive_name, archive_name) == NULL)
@@ -1597,75 +1620,396 @@ logwr_write_log_pages (void)
   return NO_ERROR;
 }
 
-#if !defined(WINDOWS)
+#if defined(SERVER_MODE)
 /*
- * logwr_copy_log_header_check
- * return:
+ * The receiver's session on its peer's server. The peer host's cub_master hands the connection to its server,
+ * which adopts it as a session of client type LOG_COPIER, as it adopts a thin command tool that names another
+ * host. One request starts the exchange (CAS_CSQL_SUB_LOGWR) and the connection ends with it.
+ */
+static thread_local int logwr_Peer_fd = -1;
+
+static void
+logwr_peer_close (void)
+{
+  if (logwr_Peer_fd >= 0)
+    {
+      /* a stop request shuts this socket down: it forgets the number before the number can be reused */
+      css_ha_group_set_peer_fd (-1);
+      close (logwr_Peer_fd);
+      logwr_Peer_fd = -1;
+    }
+}
+
+static bool
+logwr_peer_write (const void *buf, size_t size)
+{
+  const char *p = (const char *) buf;
+
+  while (size > 0)
+    {
+      ssize_t n = send (logwr_Peer_fd, p, size, MSG_NOSIGNAL);
+
+      if (n < 0 && errno == EINTR)
+	{
+	  continue;
+	}
+      if (n <= 0)
+	{
+	  return false;
+	}
+      p += n;
+      size -= (size_t) n;
+    }
+  return true;
+}
+
+/* the receiver waits here for the peer's log; a stop request ends the wait (the socket is shut down) */
+static bool
+logwr_peer_read (void *buf, size_t size)
+{
+  char *p = (char *) buf;
+
+  while (size > 0)
+    {
+      ssize_t n = recv (logwr_Peer_fd, p, size, 0);
+
+      if (n < 0 && errno == EINTR)
+	{
+	  continue;
+	}
+      if (n <= 0)
+	{
+	  return false;
+	}
+      p += n;
+      size -= (size_t) n;
+    }
+  return true;
+}
+
+/*
+ * logwr_peer_lost () - the exchange with the peer broke
+ *   return: ER_NET_SERVER_CRASHED, or NO_ERROR when this receiver is told to stop
  *
- *      master_eof_lsa(OUT): record eof_lsa to calculate replication delay
+ * A stop request shuts the socket down to end the wait for the peer's log, and the flag is set before that: the
+ * peer's server is not dead then, and the copy log's header must not say so to the applier, which would take the
+ * log as ended (the copylogdb process left its wait on the peer's next answer and wrote nothing).
+ */
+static int
+logwr_peer_lost (void)
+{
+  if (logwr_need_shutdown)
+    {
+      return NO_ERROR;
+    }
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_CRASHED, 0);
+  return ER_NET_SERVER_CRASHED;
+}
+
+/*
+ * logwr_peer_connect () - open the receiver's session on the peer's server
+ *   return: NO_ERROR, or ER_NET_CANT_CONNECT_SERVER (the peer's cub_master or server is not there, or refuses)
+ */
+static int
+logwr_peer_connect (void)
+{
+  const char *host = logwr_Gl.hostname != NULL ? logwr_Gl.hostname : "localhost";
+  const int timeout = prm_get_integer_value (PRM_ID_TCP_CONNECTION_TIMEOUT);
+  char arg[PATH_MAX + sizeof (int)];
+  NET_HEADER magic, command, data;
+  cubconn::adoption::msg_header header;
+  cubconn::adoption::direct_connect_body body;
+  char reply[CAS_CONNECTION_REPLY_SIZE];
+  int be_header = htonl ((int) sizeof (NET_HEADER));
+  int arg_len = (int) strlen (logwr_Gl.db_name) + 1;
+  int be_type = htonl (DB_CLIENT_TYPE_LOG_COPIER);
+  int be_arg, peek[2], length;
+  struct timeval limit = { timeout > 0 ? timeout : 0, 0 };
+  char *db_info = body.db_info;
+  bool ok;
+
+  logwr_Peer_fd = css_tcp_client_open_with_timeout (host, prm_get_master_port_id (), timeout > 0 ? timeout * 1000 : -1);
+  if (IS_INVALID_SOCKET (logwr_Peer_fd))
+    {
+      logwr_Peer_fd = -1;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_CANT_CONNECT_SERVER, 2, logwr_Gl.db_name, host);
+      return ER_NET_CANT_CONNECT_SERVER;
+    }
+  (void) fcntl (logwr_Peer_fd, F_SETFL, fcntl (logwr_Peer_fd, F_GETFL, 0) & ~O_NONBLOCK);
+  /* the peer takes the connection within the limit a client's connection has; its login and the log have none */
+  (void) setsockopt (logwr_Peer_fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof (limit));
+  css_ha_group_set_peer_fd (logwr_Peer_fd);
+
+  /* cub_master: the magic, then the request with the server's name and the client type, every part with its
+   * length in front */
+  memset (&magic, 0, sizeof (magic));
+  memcpy (&magic, css_Net_magic, sizeof (css_Net_magic));
+  memcpy (arg, logwr_Gl.db_name, arg_len);
+  memcpy (arg + arg_len, &be_type, sizeof (be_type));
+  arg_len += (int) sizeof (be_type);
+  be_arg = htonl (arg_len);
+  memset (&command, 0, sizeof (command));
+  memset (&data, 0, sizeof (data));
+  css_set_net_header (&command, COMMAND_TYPE, FOLD_REQUEST, 1, arg_len, -1, 0, 0);
+  css_set_net_header (&data, DATA_TYPE, 0, 1, arg_len, -1, 0, 0);
+
+  /* the server: the first frame of the channel it was handed, a session's connection data */
+  memset (&body, 0, sizeof (body));
+  header.magic = cubconn::adoption::PROTO_MAGIC;
+  header.op = (unsigned int) cubconn::adoption::msg_op::DIRECT_CONNECT;
+  header.length = (unsigned int) sizeof (body);
+  body.client_type = (unsigned char) DB_CLIENT_TYPE_LOG_COPIER;
+  memcpy (body.driver_header, "CUBRK", 5);
+  body.driver_header[SRV_CON_MSG_IDX_CLIENT_TYPE] = (char) CAS_CLIENT_CCI;
+  body.driver_header[SRV_CON_MSG_IDX_PROTO_VERSION] = (char) (CAS_PROTO_INDICATOR | CURRENT_PROTOCOL);
+  body.driver_header[SRV_CON_MSG_IDX_FUNCTION_FLAG] =
+    (char) (BROKER_RENEWED_ERROR_CODE | BROKER_SUPPORT_HOLDABLE_RESULT);
+  memcpy (db_info, logwr_Gl.db_name, strnlen (logwr_Gl.db_name, SRV_CON_DBNAME_SIZE - 1));
+  strcpy (db_info + SRV_CON_DBNAME_SIZE, "DBA");
+  strcpy (db_info + SRV_CON_DBNAME_SIZE + SRV_CON_DBUSER_SIZE + SRV_CON_DBPASSWD_SIZE, UTIL_COPYLOGDB);
+
+  ok = (logwr_peer_write (&be_header, sizeof (be_header)) && logwr_peer_write (&magic, sizeof (magic))
+	&& logwr_peer_write (&be_header, sizeof (be_header)) && logwr_peer_write (&command, sizeof (command))
+	&& logwr_peer_write (&be_header, sizeof (be_header)) && logwr_peer_write (&data, sizeof (data))
+	&& logwr_peer_write (&be_arg, sizeof (be_arg)) && logwr_peer_write (arg, arg_len)
+	&& logwr_peer_write (&header, sizeof (header)) && logwr_peer_write (&body, sizeof (body)));
+
+  /* cub_master answers itself when it has no such server: a data packet, whose first words are the size of a
+   * NET_HEADER and DATA_TYPE. The server refuses with a frame of its own protocol or an error reply; it takes
+   * the connection with a DIRECT_ACCEPT frame, and the session's connect reply after it is a length, the
+   * session's status and CAS_CONNECTION_REPLY_SIZE bytes. */
+  ok = (ok && recv (logwr_Peer_fd, peek, sizeof (peek), MSG_PEEK | MSG_WAITALL) == (ssize_t) sizeof (peek)
+	&& !(ntohl (peek[0]) == (int) sizeof (NET_HEADER) && ntohl (peek[1]) == DATA_TYPE)
+	&& logwr_peer_read (&header, sizeof (header)) && header.magic == cubconn::adoption::PROTO_MAGIC
+	&& header.op == (unsigned int) cubconn::adoption::msg_op::DIRECT_ACCEPT);
+  /* the limit ends with the DIRECT_ACCEPT, as a client's ended with SERVER_CONNECTED: a busy peer's login is
+   * waited for */
+  limit.tv_sec = 0;
+  (void) setsockopt (logwr_Peer_fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof (limit));
+  ok = (ok && logwr_peer_read (&length, sizeof (length)) && ntohl (length) == CAS_CONNECTION_REPLY_SIZE
+	&& logwr_peer_read (peek, CAS_INFO_SIZE) && logwr_peer_read (reply, sizeof (reply)));
+  if (!ok)
+    {
+      logwr_peer_close ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_CANT_CONNECT_SERVER, 2, logwr_Gl.db_name, host);
+      return ER_NET_CANT_CONNECT_SERVER;
+    }
+
+  return NO_ERROR;
+}
+
+/* tell the peer's log writer the receiver's next page request, or with an error that the exchange is over */
+static bool
+logwr_peer_send_request (LOG_PAGEID first_pageid, int mode, int error)
+{
+  OR_ALIGNED_BUF (CAS_CSQL_LOGWR_REQUEST_SIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  char *ptr;
+
+  ptr = or_pack_int64 (request, first_pageid);
+  ptr = or_pack_int (ptr, mode);
+  ptr = or_pack_int (ptr, error);
+
+  return logwr_peer_write (request, CAS_CSQL_LOGWR_REQUEST_SIZE);
+}
+
+/*
+ * logwr_get_log_pages () - ask the peer's server for log pages and take what it sends
+ *   return: error code
+ *   ctx_ptr(in/out): rc is -1 until the receiver's session on the peer is open
  *
- * note:
+ * The receiver's side of xlogwr_get_log_pages (), as the CS log writer client's logwr_get_log_pages () and
+ * net_client_request_with_logwr_context ().
+ */
+static int
+logwr_get_log_pages (LOGWR_CONTEXT * ctx_ptr)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  LOG_PAGEID first_pageid_torecv;
+  LOGWR_MODE mode, save_mode;
+  int error = NO_ERROR;
+  int server_request, length;
+  bool sent;
+
+  assert (logwr_Gl.last_recv_pageid <= logwr_Gl.hdr.eof_lsa.load ().pageid);
+  if (logwr_Gl.last_recv_pageid == logwr_Gl.hdr.eof_lsa.load ().pageid)
+    {
+      /* In case of synchronous request */
+      first_pageid_torecv = logwr_Gl.last_recv_pageid;
+      mode = (logwr_Gl.last_recv_pageid == NULL_PAGEID) ? LOGWR_MODE_ASYNC : logwr_Gl.mode;
+    }
+  else
+    {
+      /* In the middle of sending the pages which are already flushed */
+      if (logwr_Gl.last_recv_pageid == NULL_PAGEID)
+	{
+	  /* To check database equality at first, get the header page */
+	  first_pageid_torecv = LOGPB_HEADER_PAGE_ID;
+	}
+      else if (logwr_Gl.hdr.ha_file_status == LOG_HA_FILESTAT_SYNCHRONIZED)
+	{
+	  /* it overtook the server and its flush is not in step with the server's: the last page again */
+	  first_pageid_torecv = logwr_Gl.last_recv_pageid;
+	}
+      else
+	{
+	  first_pageid_torecv = logwr_Gl.last_recv_pageid + 1;
+	}
+      /* In case of archiving, not replication delay */
+      mode = (first_pageid_torecv == logwr_Gl.ori_nxarv_pageid) ? logwr_Gl.mode : LOGWR_MODE_ASYNC;
+    }
+
+  er_log_debug (ARG_FILE_LINE, "logwr_get_log_pages, fpageid(%lld), mode(%s)", (long long) first_pageid_torecv,
+		mode == LOGWR_MODE_SYNC ? "sync" : (mode == LOGWR_MODE_ASYNC ? "async" : "semisync"));
+
+  save_mode = logwr_Gl.mode;
+  logwr_Gl.mode = mode;
+
+  if (first_pageid_torecv == NULL_PAGEID && logwr_Gl.start_pageid >= NULL_PAGEID)
+    {
+      first_pageid_torecv = logwr_Gl.start_pageid;
+      mode = (LOGWR_MODE) (mode | LOGWR_COPY_FROM_FIRST_PHY_PAGE_MASK);
+    }
+
+  if (ctx_ptr->rc == -1)
+    {
+      /* the session's one request: the function, the sub-command, the first page request */
+      char frame[8 + 1 + 8 + 4];
+      int be;
+
+      error = logwr_peer_connect ();
+      if (error != NO_ERROR)
+	{
+	  logwr_Gl.mode = save_mode;
+	  ctx_ptr->shutdown = true;
+	  return error;
+	}
+      ctx_ptr->rc = logwr_Peer_fd;
+
+      be = htonl (1 + 8 + 4 + CAS_CSQL_LOGWR_REQUEST_SIZE);
+      memcpy (frame, &be, 4);
+      memset (frame + 4, 0xff, 4);
+      frame[8] = (char) CAS_FC_CSQL_REQUEST;
+      be = htonl (4);
+      memcpy (frame + 9, &be, 4);
+      be = htonl (CAS_CSQL_SUB_LOGWR);
+      memcpy (frame + 13, &be, 4);
+      be = htonl (CAS_CSQL_LOGWR_REQUEST_SIZE);
+      memcpy (frame + 17, &be, 4);
+      sent = logwr_peer_write (frame, sizeof (frame));
+    }
+  else
+    {
+      sent = true;
+    }
+  sent = sent && logwr_peer_send_request (first_pageid_torecv, mode, ctx_ptr->last_error);
+
+  if (!sent || !logwr_peer_read (reply, OR_ALIGNED_BUF_SIZE (a_reply)))
+    {
+      error = logwr_peer_lost ();
+    }
+  else
+    {
+      char *ptr = or_unpack_int (reply, &server_request);
+
+      ptr = or_unpack_int (ptr, &length);
+      if (server_request == (int) GET_NEXT_LOG_PAGES)
+	{
+	  /* a peer whose log pages or log buffer are of another size cannot be copied from */
+	  if (length < 0 || logwr_Gl.logpg_area_size < length || !logwr_peer_read (logwr_Gl.logpg_area, length))
+	    {
+	      error = logwr_peer_lost ();
+	    }
+	  else
+	    {
+	      logwr_Gl.logpg_fill_size = length;
+	      error = logwr_set_hdr_and_flush_info ();
+	      if (error == NO_ERROR)
+		{
+		  if (logwr_Gl.mode == LOGWR_MODE_ASYNC)
+		    {
+		      logwr_Gl.action = (LOGWR_ACTION) (logwr_Gl.action | LOGWR_ACTION_ASYNC_WRITE);
+		    }
+		  else
+		    {
+		      error = logwr_write_log_pages ();
+		    }
+		}
+	    }
+	}
+      else
+	{
+	  /* END_CALLBACK with the error the peer's log writer ended with: the peer's error or its shutdown,
+	   * unless it only repeats what this receiver told it */
+	  if (server_request != (int) END_CALLBACK)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+	      error = ER_NET_SERVER_DATA_RECEIVE;
+	    }
+	  else if (length != ctx_ptr->last_error)
+	    {
+	      error = length;
+	      if (error != ER_HA_LW_FAILED_GET_LOG_PAGE)
+		{
+		  error = ER_NET_SERVER_CRASHED;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+		}
+	    }
+	  ctx_ptr->shutdown = true;
+	}
+    }
+
+  logwr_Gl.mode = save_mode;
+
+  if (error == ER_NET_SERVER_CRASHED)
+    {
+      /* Write the server is dead at the log header */
+      logwr_Gl.hdr.ha_server_state = HA_SERVER_STATE_DEAD;
+      logwr_flush_header_page ();
+      ctx_ptr->shutdown = true;
+    }
+  else if (error == ER_HA_LW_FAILED_GET_LOG_PAGE)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, first_pageid_torecv);
+      ctx_ptr->shutdown = true;
+    }
+
+  if (logwr_Gl.start_pageid >= NULL_PAGEID
+      && logwr_Gl.hdr.eof_lsa.load ().pageid == logwr_Gl.hdr.append_lsa.load ().pageid
+      && logwr_Gl.hdr.ha_file_status == LOG_HA_FILESTAT_SYNCHRONIZED)
+    {
+      ctx_ptr->shutdown = true;
+      error = NO_ERROR;
+    }
+
+  return error;
+}
+#endif /* SERVER_MODE */
+
+#if defined(SERVER_MODE)
+/*
+ * logwr_copy_log_header_check () - print this server's log header for an applyinfo that asks the active node
+ *   return: NO_ERROR
+ *   master_eof_lsa(out): eof_lsa to calculate replication delay
  */
 int
 logwr_copy_log_header_check (const char *db_name, bool verbose, LOG_LSA * master_eof_lsa)
 {
-  int error = NO_ERROR;
-  LOGWR_CONTEXT ctx = { -1, 0, false };
-  OR_ALIGNED_BUF (OR_INT_SIZE * 2 + OR_INT64_SIZE) a_request;
-  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
-  char *request, *reply;
-  char *ptr;
-  char *logpg_area = NULL;
-  LOG_PAGE *loghdr_pgptr;
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
   LOG_HEADER hdr;
-  char *atchar;
 
-  atchar = (char *) strchr (db_name, '@');
-  if (atchar)
-    {
-      *atchar = '\0';
-    }
+  LOG_CS_ENTER_READ_MODE (thread_p);
+  memcpy ((void *) &hdr, (void *) &log_Gl.hdr, sizeof (LOG_HEADER));
+  LOG_CS_EXIT (thread_p);
 
-  request = OR_ALIGNED_BUF_START (a_request);
-  reply = OR_ALIGNED_BUF_START (a_reply);
+  *master_eof_lsa = hdr.eof_lsa;
+  la_print_log_header (db_name, &hdr, verbose);
 
-  /* HEADER PAGE REQUEST */
-  ptr = or_pack_int64 (request, LOGPB_HEADER_PAGE_ID);
-  ptr = or_pack_int (ptr, LOGWR_MODE_ASYNC);
-  ptr = or_pack_int (ptr, NO_ERROR);
-
-  error =
-    net_client_check_log_header (&ctx, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
-				 OR_ALIGNED_BUF_SIZE (a_reply), (char **) &logpg_area, verbose);
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-  else
-    {
-
-      loghdr_pgptr = (LOG_PAGE *) logpg_area;
-      memcpy ((void *) &hdr, loghdr_pgptr->area, sizeof (LOG_HEADER));
-
-      *master_eof_lsa = hdr.eof_lsa;
-
-      la_print_log_header (db_name, &hdr, verbose);
-
-      free_and_init (logpg_area);
-    }
-
-  /* END REQUEST */
-  ptr = or_pack_int64 (request, LOGPB_HEADER_PAGE_ID);
-  ptr = or_pack_int (ptr, LOGWR_MODE_ASYNC);
-  /* send ER_GENERIC_ERROR to make LWT not wait for more page requests */
-  ptr = or_pack_int (ptr, ER_GENERIC_ERROR);
-
-  error =
-    net_client_check_log_header (&ctx, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
-				 OR_ALIGNED_BUF_SIZE (a_reply), (char **) &logpg_area, verbose);
-  return error;
+  return NO_ERROR;
 }
-#endif /* !WINDOWS */
+#endif /* SERVER_MODE */
+
 
 /*
  * logwr_copy_log_file -
@@ -1683,10 +2027,17 @@ logwr_copy_log_file (const char *db_name, const char *log_path, int mode, INT64 
 {
   LOGWR_CONTEXT ctx = { -1, 0, false };
   int error = NO_ERROR;
+  /* *INDENT-OFF* */
+  LOGWR_GLOBAL run = LOGWR_GLOBAL_INITIALIZER;
+  /* *INDENT-ON* */
+
+  logwr_Run = &run;
+  prev_ha_server_state = HA_SERVER_STATE_NA;
 
   if ((error = logwr_initialize (db_name, log_path, mode, start_page_id)) != NO_ERROR)
     {
       logwr_finalize ();
+      logwr_Run = NULL;
       return error;
     }
 
@@ -1700,8 +2051,9 @@ logwr_copy_log_file (const char *db_name, const char *log_path, int mode, INT64 
 
 	  if (error == ER_HA_LW_FAILED_GET_LOG_PAGE)
 	    {
+	      /* cub_master does not start this receiver again */
+	      css_ha_group_no_restart ();
 #if !defined(WINDOWS)
-	      hb_deregister_from_master ();
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
 		      "Encountered an unrecoverable error and will shut itself down", "");
 #endif /* !WINDOWS */
@@ -1736,13 +2088,6 @@ logwr_copy_log_file (const char *db_name, const char *log_path, int mode, INT64 
       logwr_Gl.action = (LOGWR_ACTION) (logwr_Gl.action & LOGWR_ACTION_DELAYED_WRITE);
     }
 
-#if !defined(WINDOWS)
-  if (hb_Proc_shutdown == true)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
-	      "Disconnected with the cub_master and will shut itself down", "");
-    }
-#endif /* ! WINDOWS */
 
   /* SIGNAL caught and shutdown */
   if (logwr_need_shutdown)
@@ -1760,18 +2105,15 @@ logwr_copy_log_file (const char *db_name, const char *log_path, int mode, INT64 
 end:
   if (ctx.rc > 0)
     {
-      if (logwr_Gl.start_pageid >= NULL_PAGEID && error == NO_ERROR)
-	{
-	  /* to shutdown log writer thread of cub_server */
-	  net_client_logwr_send_end_msg (ctx.rc, ER_FAILED);
-	}
-      else
-	{
-	  net_client_logwr_send_end_msg (ctx.rc, error);
-	}
+      /* to shutdown log writer thread of cub_server */
+      const int end_error = (logwr_Gl.start_pageid >= NULL_PAGEID && error == NO_ERROR) ? ER_FAILED : error;
+
+      (void) logwr_peer_send_request (LOGPB_HEADER_PAGE_ID, LOGWR_MODE_ASYNC, end_error);
     }
+  logwr_peer_close ();
 
   logwr_finalize ();
+  logwr_Run = NULL;
   return error;
 }
 
@@ -1791,7 +2133,7 @@ logwr_reinit_copylog (void)
   logwr_flush_header_page ();
 
   /* remove background archive */
-  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
+  if (LOGWR_BG_ARCHIVING ())
     {
       if (logwr_Gl.bg_archive_info.vdes != NULL_VOLDES)
 	{
@@ -1985,13 +2327,13 @@ logwr_load_tde (void)
 }
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
 
-#else /* CS_MODE */
+#else /* !SERVER_MODE */
 int
 logwr_copy_log_file (const char *db_name, const char *log_path, int mode, INT64 start_page_id)
 {
   return ER_FAILED;
 }
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE */
 
 
 
@@ -2907,7 +3249,6 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
   return ER_FAILED;
 
 error:
-
   logwr_er_log ("[tid:%ld] xlogwr_get_log_pages, error(%d)\n", thread_p->get_posix_id (), error_code);
 
   logwr_cs_exit (thread_p, &check_cs_own);
@@ -2956,461 +3297,4 @@ logwr_get_min_copied_fpageid (void)
 
   return (min_fpageid);
 }
-
 #endif /* SERVER_MODE */
-
-
-#if defined(CS_MODE)
-void
-logwr_dump_json_string_value (FILE * out, const char *str)
-{
-  const unsigned char *p;
-
-  if (str == NULL)
-    {
-      fprintf (out, "null");
-      return;
-    }
-
-  fputc ('"', out);
-  for (p = (const unsigned char *) str; *p != '\0'; p++)
-    {
-      switch (*p)
-	{
-	case '"':
-	  fprintf (out, "\\\"");
-	  break;
-	case '\\':
-	  fprintf (out, "\\\\");
-	  break;
-	case '\b':
-	  fprintf (out, "\\b");
-	  break;
-	case '\f':
-	  fprintf (out, "\\f");
-	  break;
-	case '\n':
-	  fprintf (out, "\\n");
-	  break;
-	case '\r':
-	  fprintf (out, "\\r");
-	  break;
-	case '\t':
-	  fprintf (out, "\\t");
-	  break;
-	default:
-	  if (*p < 0x20)
-	    {
-	      fprintf (out, "\\u%04x", (unsigned int) *p);
-	    }
-	  else
-	    {
-	      fputc (*p, out);
-	    }
-	  break;
-	}
-    }
-  fputc ('"', out);
-}
-
-void
-logwr_dump_json_pointer_value (FILE * out, const void *ptr)
-{
-  if (ptr == NULL)
-    {
-      fprintf (out, "null");
-      return;
-    }
-
-  fprintf (out, "\"%p\"", ptr);
-}
-
-static void
-logwr_dump_json_string_field (FILE * out, int indent, const char *name, const char *value, bool has_comma)
-{
-  fprintf (out, "%*s\"%s\": ", indent, "", name);
-  logwr_dump_json_string_value (out, value);
-  fprintf (out, "%s\n", has_comma ? "," : "");
-}
-
-void
-logwr_dump_logwr_gl (FILE * out)
-{
-  int indent = 2;
-  LOG_PAGE *loghdr_pgptr = logwr_Gl.loghdr_pgptr;
-
-  if (out == NULL)
-    {
-      out = stdout;
-    }
-
-  fprintf (out, "{\n");
-  fprintf (out, "%*s\"logwr_global\": {\n", indent, "");
-
-  logwr_dump_log_header (out, &logwr_Gl.hdr, indent + 2);
-  fprintf (out, ",\n\n");
-
-  logwr_dump_log_page_hdr (out, loghdr_pgptr != NULL ? &loghdr_pgptr->hdr : NULL, indent + 2);
-  fprintf (out, ",\n\n");
-
-  logwr_dump_logwr_gl_topfields (out, indent + 2);
-
-  fprintf (out, "%*s}\n", indent, "");
-  fprintf (out, "}\n");
-
-  fflush (out);
-}
-
-void
-logwr_dump_log_lsa (FILE * out, const LOG_LSA * lsa, int indent)
-{
-  if (lsa == NULL)
-    {
-      fprintf (out, "null");
-      return;
-    }
-
-  fprintf (out, "{\n");
-  fprintf (out, "%*s\"pageid\": %lld,\n", indent + 2, "", (long long) lsa->pageid);
-  fprintf (out, "%*s\"offset\": %lld\n", indent + 2, "", (long long) lsa->offset);
-  fprintf (out, "%*s}", indent, "");
-}
-
-void
-logwr_dump_log_header (FILE * out, const LOG_HEADER * hdr, int indent)
-{
-  const char *ha_file_status = NULL;
-  const char *ha_server_state = NULL;
-  LOG_LSA append_lsa;
-
-  if (hdr == NULL)
-    {
-      fprintf (out, "%*s\"log_header\": null", indent, "");
-      return;
-    }
-
-  switch (hdr->ha_file_status)
-    {
-    case LOG_HA_FILESTAT_CLEAR:
-      ha_file_status = "LOG_HA_FILESTAT_CLEAR";
-      break;
-    case LOG_HA_FILESTAT_ARCHIVED:
-      ha_file_status = "LOG_HA_FILESTAT_ARCHIVED";
-      break;
-    case LOG_HA_FILESTAT_SYNCHRONIZED:
-      ha_file_status = "LOG_HA_FILESTAT_SYNCHRONIZED";
-      break;
-    default:
-      ha_file_status = "UNKNOWN";
-      break;
-    }
-
-  switch (hdr->ha_server_state)
-    {
-    case HA_SERVER_STATE_NA:
-      ha_server_state = "HA_SERVER_STATE_NA";
-      break;
-    case HA_SERVER_STATE_IDLE:
-      ha_server_state = "HA_SERVER_STATE_IDLE";
-      break;
-    case HA_SERVER_STATE_ACTIVE:
-      ha_server_state = "HA_SERVER_STATE_ACTIVE";
-      break;
-    case HA_SERVER_STATE_TO_BE_ACTIVE:
-      ha_server_state = "HA_SERVER_STATE_TO_BE_ACTIVE";
-      break;
-    case HA_SERVER_STATE_STANDBY:
-      ha_server_state = "HA_SERVER_STATE_STANDBY";
-      break;
-    case HA_SERVER_STATE_TO_BE_STANDBY:
-      ha_server_state = "HA_SERVER_STATE_TO_BE_STANDBY";
-      break;
-    case HA_SERVER_STATE_MAINTENANCE:
-      ha_server_state = "HA_SERVER_STATE_MAINTENANCE";
-      break;
-    case HA_SERVER_STATE_DEAD:
-      ha_server_state = "HA_SERVER_STATE_DEAD";
-      break;
-    default:
-      ha_server_state = "UNKNOWN";
-      break;
-    }
-
-  fprintf (out, "%*s\"log_header\": {\n", indent, "");
-  logwr_dump_json_string_field (out, indent + 2, "magic", hdr->magic, true);
-  fprintf (out, "%*s\"db_creation\": %lld,\n", indent + 2, "", (long long) hdr->db_creation);
-  fprintf (out, "%*s\"vol_creation\": %lld,\n", indent + 2, "", (long long) hdr->vol_creation);
-  logwr_dump_json_string_field (out, indent + 2, "db_release", hdr->db_release, true);
-  fprintf (out, "%*s\"db_compatibility\": %f,\n", indent + 2, "", hdr->db_compatibility);
-  fprintf (out, "%*s\"db_iopagesize\": %d,\n", indent + 2, "", hdr->db_iopagesize);
-  fprintf (out, "%*s\"db_logpagesize\": %d,\n", indent + 2, "", hdr->db_logpagesize);
-  fprintf (out, "%*s\"is_shutdown\": %s,\n", indent + 2, "", hdr->is_shutdown ? "true" : "false");
-  fprintf (out, "%*s\"next_trid\": %d,\n", indent + 2, "", hdr->next_trid);
-  fprintf (out, "%*s\"mvcc_next_id\": %llu,\n", indent + 2, "", (unsigned long long) hdr->mvcc_next_id);
-  fprintf (out, "%*s\"avg_ntrans\": %d,\n", indent + 2, "", hdr->avg_ntrans);
-  fprintf (out, "%*s\"avg_nlocks\": %d,\n", indent + 2, "", hdr->avg_nlocks);
-  fprintf (out, "%*s\"npages\": %d,\n", indent + 2, "", hdr->npages);
-  fprintf (out, "%*s\"db_charset\": %d,\n", indent + 2, "", hdr->db_charset);
-  fprintf (out, "%*s\"was_copied\": %s,\n", indent + 2, "", hdr->was_copied ? "true" : "false");
-  fprintf (out, "%*s\"fpageid\": %lld,\n", indent + 2, "", (long long) hdr->fpageid);
-
-  fprintf (out, "%*s\"append_lsa\": ", indent + 2, "");
-  append_lsa = hdr->append_lsa;
-  logwr_dump_log_lsa (out, &append_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"chkpt_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &hdr->chkpt_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"nxarv_pageid\": %lld,\n", indent + 2, "", (long long) hdr->nxarv_pageid);
-  fprintf (out, "%*s\"nxarv_phy_pageid\": %lld,\n", indent + 2, "", (long long) hdr->nxarv_phy_pageid);
-  fprintf (out, "%*s\"nxarv_num\": %d,\n", indent + 2, "", hdr->nxarv_num);
-  fprintf (out, "%*s\"last_arv_num_for_syscrashes\": %d,\n", indent + 2, "", hdr->last_arv_num_for_syscrashes);
-  fprintf (out, "%*s\"last_deleted_arv_num\": %d,\n", indent + 2, "", hdr->last_deleted_arv_num);
-
-  fprintf (out, "%*s\"bkup_level0_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &hdr->bkup_level0_lsa, indent + 4);
-  fprintf (out, ",\n");
-
-  fprintf (out, "%*s\"bkup_level1_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &hdr->bkup_level1_lsa, indent + 4);
-  fprintf (out, ",\n");
-
-  fprintf (out, "%*s\"bkup_level2_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &hdr->bkup_level2_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"bkinfo\": [\n", indent + 2, "");
-  for (int i = 0; i < FILEIO_BACKUP_UNDEFINED_LEVEL; i++)
-    {
-      fprintf (out,
-	       "%*s{ \"bkup_attime\": %lld, \"io_baseln_time\": %lld, \"io_bkuptime\": %lld, "
-	       "\"ndirty_pages_post_bkup\": %d, \"io_numpages\": %d }%s\n",
-	       indent + 4, "",
-	       (long long) hdr->bkinfo[i].bkup_attime,
-	       (long long) hdr->bkinfo[i].io_baseln_time,
-	       (long long) hdr->bkinfo[i].io_bkuptime,
-	       hdr->bkinfo[i].ndirty_pages_post_bkup,
-	       hdr->bkinfo[i].io_numpages, (i + 1 < FILEIO_BACKUP_UNDEFINED_LEVEL) ? "," : "");
-    }
-  fprintf (out, "%*s],\n\n", indent + 2, "");
-
-  logwr_dump_json_string_field (out, indent + 2, "prefix_name", hdr->prefix_name, true);
-  fprintf (out, "%*s\"has_logging_been_skipped\": %s,\n", indent + 2, "",
-	   hdr->has_logging_been_skipped ? "true" : "false");
-  fprintf (out, "%*s\"vacuum_last_blockid\": %lld,\n", indent + 2, "", (long long) hdr->vacuum_last_blockid);
-  fprintf (out, "%*s\"is_restore_incomplete\": %s,\n", indent + 2, "", hdr->is_restore_incomplete ? "true" : "false");
-  logwr_dump_json_string_field (out, indent + 2, "ha_server_state", ha_server_state, true);
-  logwr_dump_json_string_field (out, indent + 2, "ha_file_status", ha_file_status, true);
-
-  const LOG_LSA eof_lsa = hdr->eof_lsa;
-
-  fprintf (out, "%*s\"eof_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &eof_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"smallest_lsa_at_last_chkpt\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &hdr->smallest_lsa_at_last_chkpt, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"mvcc_op_log_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &hdr->mvcc_op_log_lsa, indent + 4);
-  fprintf (out, ",\n\n");
-
-  fprintf (out, "%*s\"oldest_visible_mvccid\": %llu,\n", indent + 2, "",
-	   (unsigned long long) hdr->oldest_visible_mvccid);
-  fprintf (out, "%*s\"newest_block_mvccid\": %llu,\n", indent + 2, "", (unsigned long long) hdr->newest_block_mvccid);
-  fprintf (out, "%*s\"ha_promotion_time\": %lld,\n", indent + 2, "", (long long) hdr->ha_promotion_time);
-  fprintf (out, "%*s\"db_restore_time\": %lld,\n", indent + 2, "", (long long) hdr->db_restore_time);
-  fprintf (out, "%*s\"mark_will_del\": %s,\n", indent + 2, "", hdr->mark_will_del ? "true" : "false");
-  fprintf (out, "%*s\"does_block_need_vacuum\": %s,\n", indent + 2, "", hdr->does_block_need_vacuum ? "true" : "false");
-  fprintf (out, "%*s\"was_active_log_reset\": %s\n", indent + 2, "", hdr->was_active_log_reset ? "true" : "false");
-  fprintf (out, "%*s}", indent, "");
-}
-
-void
-logwr_dump_log_arv_header (FILE * out, const LOG_ARV_HEADER * arv_hdr, int indent)
-{
-  if (arv_hdr == NULL)
-    {
-      fprintf (out, "%*s\"log_arv_header\": null", indent, "");
-      return;
-    }
-
-  fprintf (out, "%*s\"log_arv_header\": {\n", indent, "");
-  fprintf (out, "%*s\"db_creation\": %lld,\n", indent + 2, "", (long long) arv_hdr->db_creation);
-  fprintf (out, "%*s\"vol_creation\": %lld,\n", indent + 2, "", (long long) arv_hdr->vol_creation);
-  fprintf (out, "%*s\"next_trid\": %d,\n", indent + 2, "", arv_hdr->next_trid);
-  fprintf (out, "%*s\"npages\": %d,\n", indent + 2, "", arv_hdr->npages);
-  fprintf (out, "%*s\"fpageid\": %lld,\n", indent + 2, "", (long long) arv_hdr->fpageid);
-  fprintf (out, "%*s\"arv_num\": %d\n", indent + 2, "", arv_hdr->arv_num);
-  fprintf (out, "%*s}", indent, "");
-}
-
-void
-logwr_dump_log_page_hdr (FILE * out, const LOG_HDRPAGE * p, int indent)
-{
-  if (p == NULL)
-    {
-      fprintf (out, "%*s\"log_page_hdr\": null", indent, "");
-      return;
-    }
-
-  fprintf (out, "%*s\"log_page_hdr\": {\n", indent, "");
-  fprintf (out, "%*s\"logical_pageid\": %lld,\n", indent + 2, "", (long long) p->logical_pageid);
-  fprintf (out, "%*s\"offset\": %d,\n", indent + 2, "", p->offset);
-  fprintf (out, "%*s\"flags\": %d,\n", indent + 2, "", p->flags);
-  fprintf (out, "%*s\"checksum\": %d\n", indent + 2, "", p->checksum);
-  fprintf (out, "%*s}", indent, "");
-}
-
-static void
-logwr_dump_logwr_action_item (FILE * out, const char *action_string, bool * need_separator)
-{
-  if (*need_separator)
-    {
-      fprintf (out, ", ");
-    }
-  logwr_dump_json_string_value (out, action_string);
-  *need_separator = true;
-}
-
-static void
-logwr_dump_logwr_action (FILE * out, LOGWR_ACTION action)
-{
-  LOGWR_ACTION known_actions =
-    (LOGWR_ACTION) (LOGWR_ACTION_DELAYED_WRITE | LOGWR_ACTION_ASYNC_WRITE | LOGWR_ACTION_HDR_WRITE
-		    | LOGWR_ACTION_ARCHIVING);
-  bool need_separator = false;
-
-  fprintf (out, "[");
-  if (action == LOGWR_ACTION_NONE)
-    {
-      logwr_dump_logwr_action_item (out, "LOGWR_ACTION_NONE", &need_separator);
-    }
-  else
-    {
-      if (action & LOGWR_ACTION_DELAYED_WRITE)
-	{
-	  logwr_dump_logwr_action_item (out, "LOGWR_ACTION_DELAYED_WRITE", &need_separator);
-	}
-      if (action & LOGWR_ACTION_ASYNC_WRITE)
-	{
-	  logwr_dump_logwr_action_item (out, "LOGWR_ACTION_ASYNC_WRITE", &need_separator);
-	}
-      if (action & LOGWR_ACTION_HDR_WRITE)
-	{
-	  logwr_dump_logwr_action_item (out, "LOGWR_ACTION_HDR_WRITE", &need_separator);
-	}
-      if (action & LOGWR_ACTION_ARCHIVING)
-	{
-	  logwr_dump_logwr_action_item (out, "LOGWR_ACTION_ARCHIVING", &need_separator);
-	}
-      if (action & ~known_actions)
-	{
-	  char unknown_action[64];
-
-	  snprintf (unknown_action, sizeof (unknown_action), "UNKNOWN_BITS(0x%x)",
-		    (unsigned int) (action & ~known_actions));
-	  logwr_dump_logwr_action_item (out, unknown_action, &need_separator);
-	}
-    }
-  fprintf (out, "]");
-}
-
-void
-logwr_dump_logwr_gl_topfields (FILE * out, int indent)
-{
-  const char *mode;
-  long long copy_gap_pages;
-  long long archive_gap_pages;
-  long long last_arv_page_count;
-  time_t now = time (NULL);
-
-  switch (logwr_Gl.mode)
-    {
-    case LOGWR_MODE_ASYNC:
-      mode = "LOGWR_MODE_ASYNC";
-      break;
-    case LOGWR_MODE_SEMISYNC:
-      mode = "LOGWR_MODE_SEMISYNC";
-      break;
-    case LOGWR_MODE_SYNC:
-      mode = "LOGWR_MODE_SYNC";
-      break;
-    default:
-      mode = "LOGWR_MODE_UNKNOWN";
-      break;
-    }
-
-  copy_gap_pages =
-    (logwr_Gl.hdr.eof_lsa.load ().pageid != NULL_PAGEID && logwr_Gl.last_recv_pageid != NULL_PAGEID)
-    ? (long long) (logwr_Gl.hdr.eof_lsa.load ().pageid - logwr_Gl.last_recv_pageid) : -1;
-  archive_gap_pages =
-    (logwr_Gl.hdr.nxarv_pageid != NULL_PAGEID && logwr_Gl.last_arv_fpageid != NULL_PAGEID)
-    ? (long long) (logwr_Gl.hdr.nxarv_pageid - logwr_Gl.last_arv_fpageid) : -1;
-  last_arv_page_count =
-    (logwr_Gl.last_arv_fpageid != NULL_PAGEID && logwr_Gl.last_arv_lpageid >= logwr_Gl.last_arv_fpageid)
-    ? (long long) (logwr_Gl.last_arv_lpageid - logwr_Gl.last_arv_fpageid + 1) : 0;
-
-  fprintf (out, "%*s\"support_summary\": {\n", indent, "");
-  fprintf (out, "%*s\"dump_time\": %ld,\n", indent + 2, "", (long) now);
-  fprintf (out, "%*s\"copy_gap_pages\": %lld,\n", indent + 2, "", copy_gap_pages);
-  fprintf (out, "%*s\"pending_flush_pages\": %d,\n", indent + 2, "", logwr_Gl.num_toflush);
-  fprintf (out, "%*s\"archive_gap_pages\": %lld,\n", indent + 2, "", archive_gap_pages);
-  fprintf (out, "%*s\"action\": ", indent + 2, "");
-  logwr_dump_logwr_action (out, logwr_Gl.action);
-  fprintf (out, "\n");
-  fprintf (out, "%*s},\n\n", indent, "");
-
-  logwr_dump_json_string_field (out, indent, "db_name", logwr_Gl.db_name, true);
-  logwr_dump_json_string_field (out, indent, "hostname", logwr_Gl.hostname, true);
-  logwr_dump_json_string_field (out, indent, "log_path", logwr_Gl.log_path, true);
-  logwr_dump_json_string_field (out, indent, "loginf_path", logwr_Gl.loginf_path, true);
-  logwr_dump_json_string_field (out, indent, "active_name", logwr_Gl.active_name, true);
-  fprintf (out, "%*s\"append_vdes\": %d,\n", indent, "", logwr_Gl.append_vdes);
-  fprintf (out, "%*s\"logpg_area\": ", indent, "");
-  logwr_dump_json_pointer_value (out, logwr_Gl.logpg_area);
-  fprintf (out, ",\n");
-  fprintf (out, "%*s\"logpg_area_size\": %d,\n", indent, "", logwr_Gl.logpg_area_size);
-  fprintf (out, "%*s\"logpg_fill_size\": %d,\n", indent, "", logwr_Gl.logpg_fill_size);
-  fprintf (out, "%*s\"max_toflush\": %d,\n", indent, "", logwr_Gl.max_toflush);
-  fprintf (out, "%*s\"num_toflush\": %d,\n", indent, "", logwr_Gl.num_toflush);
-  logwr_dump_json_string_field (out, indent, "mode", mode, true);
-  fprintf (out, "%*s\"action\": ", indent, "");
-  logwr_dump_logwr_action (out, logwr_Gl.action);
-  fprintf (out, ",\n");
-
-  fprintf (out, "%*s\"last_chkpt_pageid\": %lld,\n", indent, "", (long long) logwr_Gl.last_chkpt_pageid);
-  fprintf (out, "%*s\"last_recv_pageid\": %lld,\n", indent, "", (long long) logwr_Gl.last_recv_pageid);
-
-  fprintf (out, "%*s\"last_arv_page_range\": {\n", indent, "");
-  fprintf (out, "%*s\"from\": %lld,\n", indent + 2, "", (long long) logwr_Gl.last_arv_fpageid);
-  fprintf (out, "%*s\"to\": %lld,\n", indent + 2, "", (long long) logwr_Gl.last_arv_lpageid);
-  fprintf (out, "%*s\"count\": %lld,\n", indent + 2, "", last_arv_page_count);
-  fprintf (out, "%*s\"archive_num\": %d\n", indent + 2, "", logwr_Gl.last_arv_num);
-  fprintf (out, "%*s},\n\n", indent, "");
-
-  fprintf (out, "%*s\"force_flush\": %s,\n", indent, "", logwr_Gl.force_flush ? "true" : "false");
-
-  fprintf (out, "%*s\"last_flush_time\": {\n", indent, "");
-  fprintf (out, "%*s\"tv_sec\": %ld,\n", indent + 2, "", (long) logwr_Gl.last_flush_time.tv_sec);
-  fprintf (out, "%*s\"tv_usec\": %ld\n", indent + 2, "", (long) logwr_Gl.last_flush_time.tv_usec);
-  fprintf (out, "%*s},\n\n", indent, "");
-
-  fprintf (out, "%*s\"background_archiving_info\": {\n", indent, "");
-  fprintf (out, "%*s\"start_page_id\": %lld,\n", indent + 2, "", (long long) logwr_Gl.bg_archive_info.start_page_id);
-  fprintf (out, "%*s\"current_page_id\": %lld,\n", indent + 2, "",
-	   (long long) logwr_Gl.bg_archive_info.current_page_id);
-  fprintf (out, "%*s\"last_sync_pageid\": %lld,\n", indent + 2, "",
-	   (long long) logwr_Gl.bg_archive_info.last_sync_pageid);
-  fprintf (out, "%*s\"vdes\": %d\n", indent + 2, "", logwr_Gl.bg_archive_info.vdes);
-  fprintf (out, "%*s},\n\n", indent, "");
-
-  logwr_dump_json_string_field (out, indent, "bg_archive_name", logwr_Gl.bg_archive_name, true);
-  fprintf (out, "%*s\"ori_nxarv_pageid\": %lld,\n", indent, "", (long long) logwr_Gl.ori_nxarv_pageid);
-  fprintf (out, "%*s\"start_pageid\": %lld,\n", indent, "", (long long) logwr_Gl.start_pageid);
-  fprintf (out, "%*s\"reinit_copylog\": %s\n", indent, "", logwr_Gl.reinit_copylog ? "true" : "false");
-}
-#endif

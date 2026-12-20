@@ -35,7 +35,8 @@
 #include "object_representation.h"
 #include "util_func.h"
 #include "utility.h"
-#if defined (CS_MODE)
+#include "scope_exit.hpp"
+#if defined (SERVER_MODE)
 #include "network_interface_cl.h"
 #include "internal_lob_stream_kind.h"
 #endif
@@ -47,6 +48,8 @@
 #include <fstream>
 #include <limits>
 #include <algorithm>
+#include <memory>
+#include <new>
 #include <vector>
 
 #if !defined (WINDOWS)
@@ -58,12 +61,99 @@
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 #endif
+#if defined (SERVER_MODE)
+/* what a thin command tool's utility prints here goes to the tool */
+#define UTIL_SERVER_TOOL_STREAMS
+#include "utility.h"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 ///////////////////// Function declarations /////////////////////
 namespace cubload
 {
+#if defined (SERVER_MODE)
+  /*
+   * A file the command line of a thin loaddb names, read for it in the server: the server's own host's file for a
+   * local tool, the tool's host's for a tool of another host (util_server_fopen ()).
+   */
+  class tool_ifstream : public std::istream
+  {
+    public:
+      tool_ifstream (const std::string &path, std::ios_base::openmode)
+	: std::istream (&m_buf)
+      {
+	m_buf.fp = util_server_fopen (path.c_str (), "r");
+	if (m_buf.fp == NULL)
+	  {
+	    setstate (std::ios_base::failbit);
+	  }
+      }
+
+      ~tool_ifstream ()
+      {
+	close ();
+      }
+
+      void close ()
+      {
+	if (m_buf.fp != NULL)
+	  {
+	    fclose (m_buf.fp);
+	    m_buf.fp = NULL;
+	  }
+      }
+
+    private:
+      struct buf : public std::streambuf
+      {
+	FILE *fp = NULL;
+	char area[64 * 1024];
+
+	int_type underflow () override
+	{
+	  size_t n = fp != NULL ? fread (area, 1, sizeof (area), fp) : 0;
+
+	  setg (area, area, area + n);
+	  return n == 0 ? traits_type::eof () : traits_type::to_int_type (area[0]);
+	}
+
+	pos_type seekoff (off_type off, std::ios_base::seekdir dir, std::ios_base::openmode) override
+	{
+	  /* the file is ahead of the stream by what is still in the area */
+	  off_type ahead = egptr () - gptr ();
+
+	  if (fp == NULL)
+	    {
+	      return pos_type (off_type (-1));
+	    }
+	  if (dir == std::ios_base::cur && off == 0)
+	    {
+	      return pos_type (ftello (fp) - ahead);
+	    }
+	  if (dir == std::ios_base::cur)
+	    {
+	      off -= ahead;
+	    }
+	  setg (area, area, area);
+	  if (fseeko (fp, off, dir == std::ios_base::beg ? SEEK_SET : dir == std::ios_base::cur ? SEEK_CUR : SEEK_END)
+	      != 0)
+	    {
+	      return pos_type (off_type (-1));
+	    }
+	  return pos_type (ftello (fp));
+	}
+
+	pos_type seekpos (pos_type pos, std::ios_base::openmode mode) override
+	{
+	  return seekoff (off_type (pos), std::ios_base::beg, mode);
+	}
+      } m_buf;
+  };
+  typedef tool_ifstream load_ifstream;
+#else
+  typedef std::ifstream load_ifstream;
+#endif
 
   /*
    * A wrapper function for calling batch handler. Used by split function and does some extra checks
@@ -411,7 +501,7 @@ namespace cubload
 	return NO_ERROR;
       }
 
-    std::ifstream file (ignore_class_file, std::fstream::in);
+    load_ifstream file (ignore_class_file, std::fstream::in);
     if (!file)
       {
 	return ER_FILE_UNKNOWN_FILE;
@@ -813,7 +903,7 @@ namespace cubload
 
 
 #define LOADDB_BUFFER_SIZE_LIMIT ((size_t)(((1024 * 1024 * 2) - 1) * 1024LL)) /* (2GB - 1K) */
-  static std::string
+  std::string
   internal_lob_sidecar_path (const std::string &object_file)
   {
     const std::string object_suffix = "_objects";
@@ -837,7 +927,7 @@ namespace cubload
   /* Format 2 records the unload-time charset and collation.  CLOB / BLOB keep no per-value charset, so a charset
    * mismatch is refused when the unload holds a LOB value (its bytes would read as other characters). */
   static int
-  internal_lob_sidecar_read_charset (std::ifstream &sidecar_file, std::string &file_charset, const char *&db_charset)
+  internal_lob_sidecar_read_charset (std::istream &sidecar_file, std::string &file_charset, const char *&db_charset)
   {
     std::string line;
     std::size_t tab;
@@ -877,7 +967,7 @@ namespace cubload
   }
 
   static bool
-  internal_lob_sidecar_read_field (std::ifstream &sidecar_file, std::string &field, char delimiter)
+  internal_lob_sidecar_read_field (std::istream &sidecar_file, std::string &field, char delimiter)
   {
     char ch;
 
@@ -895,7 +985,7 @@ namespace cubload
   }
 
   static int
-  internal_lob_sidecar_parse_entry (std::ifstream &sidecar_file, const std::shared_ptr<const std::string> &path,
+  internal_lob_sidecar_parse_entry (std::istream &sidecar_file, const std::shared_ptr<const std::string> &path,
 				    int format_version,
 				    internal_lob_sidecar_map &sidecar)
   {
@@ -1014,7 +1104,6 @@ namespace cubload
 			     bool &sidecar_available)
   {
     std::string path;
-    std::ifstream sidecar_file;
     std::string line;
     std::string file_charset;
     const char *db_charset = NULL;
@@ -1029,8 +1118,9 @@ namespace cubload
       }
 
     path = internal_lob_sidecar_path (object_file_name);
-    sidecar_file.open (path, std::ios::in | std::ios::binary);
-    if (!sidecar_file.is_open ())
+    /* as the object file: in the server, the file of the tool's host */
+    load_ifstream sidecar_file (path, std::ios::in | std::ios::binary);
+    if (!sidecar_file)
       {
 	return NO_ERROR;
       }
@@ -1099,7 +1189,7 @@ namespace cubload
   };
 
   static int
-  internal_lob_sidecar_read_block_header (std::ifstream &sidecar_file, std::streamoff pos, int &plain_size,
+  internal_lob_sidecar_read_block_header (std::istream &sidecar_file, std::streamoff pos, int &plain_size,
 					  int &compressed_size)
   {
     char header[INTERNAL_LOB_SIDECAR_BLOCK_HEADER_SIZE];
@@ -1124,7 +1214,7 @@ namespace cubload
   }
 
   static int
-  internal_lob_sidecar_build_block_index (std::ifstream &sidecar_file, const internal_lob_sidecar_entry &entry,
+  internal_lob_sidecar_build_block_index (std::istream &sidecar_file, const internal_lob_sidecar_entry &entry,
 					  internal_lob_sidecar_block_index &index)
   {
     DB_BIGINT block_start = 0;
@@ -1157,41 +1247,80 @@ namespace cubload
   }
 
   /* One sidecar stream per thread, kept open across calls.  Every LOB value in a batch is read in 64 KB
-   * pieces, and opening the file again for each piece dominated the cost; only a path change reopens. */
+   * pieces, and opening the file again for each piece dominated the cost; only a path change reopens. A load
+   * drops it and the block index when it ends (split ()): a session thread of the server serves the next load,
+   * which may read a sidecar written again under the same path. */
   struct internal_lob_sidecar_open_file
   {
     std::string path;
-    std::ifstream file;
+    std::unique_ptr<load_ifstream> file;	/* as the object file: in the server, the file of the tool's host */
+    bool opened = false;
   };
 
-  static std::ifstream &
+  // *INDENT-OFF*
+  static thread_local std::unique_ptr<internal_lob_sidecar_open_file> internal_lob_Sidecar_file;
+  static thread_local std::unique_ptr<internal_lob_sidecar_block_index> internal_lob_Sidecar_index;
+  // *INDENT-ON*
+
+  static void
+  internal_lob_sidecar_cache_end (void)
+  {
+    internal_lob_Sidecar_file.reset ();
+    internal_lob_Sidecar_index.reset ();
+  }
+
+  static std::istream *
   internal_lob_sidecar_open (const std::string &path, bool &opened)
   {
-    static thread_local internal_lob_sidecar_open_file cache;
-
-    if (cache.path != path || !cache.file.is_open ())
+    opened = false;
+    if (internal_lob_Sidecar_file == nullptr)
       {
-	cache.file.close ();
-	cache.file.clear ();
-	cache.file.open (path, std::ios::in | std::ios::binary);
+	try
+	  {
+	    internal_lob_Sidecar_file.reset (new internal_lob_sidecar_open_file ());
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	  }
+	if (internal_lob_Sidecar_file == nullptr)
+	  {
+	    return nullptr;
+	  }
+      }
+
+    internal_lob_sidecar_open_file &cache = *internal_lob_Sidecar_file;
+    if (cache.path != path || !cache.opened)
+      {
+	cache.file.reset ();
+	cache.opened = false;
 	cache.path = path;
+	try
+	  {
+	    cache.file.reset (new load_ifstream (path, std::ios::in | std::ios::binary));
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	  }
+	if (cache.file == nullptr)
+	  {
+	    return nullptr;
+	  }
+	cache.opened = (bool) *cache.file;
       }
     else
       {
-	cache.file.clear ();	/* a previous read may have left eof/fail set */
+	cache.file->clear ();	/* a previous read may have left eof/fail set */
       }
-    opened = cache.file.is_open ();
-    return cache.file;
+    opened = cache.opened;
+    return cache.file.get ();
   }
 
   static int
   internal_lob_sidecar_read_blocks (const internal_lob_sidecar_entry &entry, DB_BIGINT byte_offset, char *buf,
 				    int read_size)
   {
-    static thread_local internal_lob_sidecar_block_index index;
-
     bool opened = false;
-    std::ifstream &sidecar_file = internal_lob_sidecar_open (*entry.path, opened);
+    std::istream *sidecar_file_p = internal_lob_sidecar_open (*entry.path, opened);
     std::vector<char> compressed;
     int copied = 0;
 
@@ -1199,6 +1328,23 @@ namespace cubload
       {
 	return internal_lob_sidecar_set_error ();
       }
+    if (internal_lob_Sidecar_index == nullptr)
+      {
+	try
+	  {
+	    internal_lob_Sidecar_index.reset (new internal_lob_sidecar_block_index ());
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	  }
+	if (internal_lob_Sidecar_index == nullptr)
+	  {
+	    return internal_lob_sidecar_set_error ();
+	  }
+      }
+
+    std::istream &sidecar_file = *sidecar_file_p;
+    internal_lob_sidecar_block_index &index = *internal_lob_Sidecar_index;
 
     if (index.path != *entry.path || index.body_offset != entry.body_offset)
       {
@@ -1318,11 +1464,12 @@ namespace cubload
       }
 
     bool opened = false;
-    std::ifstream &sidecar_file = internal_lob_sidecar_open (*entry.path, opened);
+    std::istream *sidecar_file_p = internal_lob_sidecar_open (*entry.path, opened);
     if (!opened)
       {
 	return internal_lob_sidecar_set_error ();
       }
+    std::istream &sidecar_file = *sidecar_file_p;
 
     sidecar_file.seekg (entry.body_offset + (std::streamoff) byte_offset * 2, std::ios_base::beg);
     if (!sidecar_file.good ())
@@ -1361,7 +1508,7 @@ namespace cubload
   internal_lob_make_ref_from_sidecar_entry (class_id clsid, batch_id id, const internal_lob_sidecar_entry &entry,
       std::string &ref)
   {
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
     const int frame_payload_size = 64 * 1024;
     OR_ALIGNED_BUF (INTERNAL_LOB_LOAD_STREAM_FRAME_HEADER_SIZE + 64 * 1024) a_frame;
     char *frame = OR_ALIGNED_BUF_START (a_frame);
@@ -1440,7 +1587,7 @@ cleanup:
       }
     return error;
 #else
-    /* Unreachable: only the CS-mode loader gets here.  SA mode goes through ldr_sa_load (), which streams
+    /* Unreachable: only the loader of a session gets here.  SA mode goes through ldr_sa_load (), which streams
      * the sidecar payload into heap_internal_lob_insert_stream ().  A new caller needs a streaming path of
      * its own, never a whole-value literal - a 4 GB value cannot be materialized. */
     assert (false);
@@ -1618,7 +1765,7 @@ cleanup:
    *       scanner gives them in SA mode, see the BINARY_BLOCK rules and read_binary_block () in load_lexer.l.
    */
   static int
-  gathering_binary_record (std::ifstream &object_file, std::streampos file_end, int lineno, bool class_is_ignored,
+  gathering_binary_record (load_ifstream &object_file, std::streampos file_end, int lineno, bool class_is_ignored,
 			   bool compressed, std::size_t format_line_size, bool &binary_mode, int64_t &rows,
 			   std::string &one_row_buffer)
   {
@@ -1885,6 +2032,9 @@ cleanup:
     std::string one_row_buffer;
     internal_lob_sidecar_map internal_lob_sidecar;
     bool internal_lob_sidecar_available = false;
+    // *INDENT-OFF*
+    scope_exit sidecar_cache_end ([] () noexcept { internal_lob_sidecar_cache_end (); });
+    // *INDENT-ON*
     bool class_is_ignored = false;
     short single_quote_checker = 0;
     bool  size_over = false;
@@ -1907,7 +2057,7 @@ cleanup:
 	return ER_FILE_UNKNOWN_FILE;
       }
 
-    std::ifstream object_file (object_file_name, std::fstream::in | std::fstream::binary);
+    load_ifstream object_file (object_file_name, std::fstream::in | std::fstream::binary);
     if (!object_file)
       {
 	// file does not exists

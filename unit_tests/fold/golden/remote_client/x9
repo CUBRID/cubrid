@@ -1,0 +1,8 @@
+ASKED open OUT/x/srv/secret
+ASKED close handle N, N bytes
+ASKED open OUT/x/srv/secret
+ASKED open OUT/x/srv/secret_lob
+ASKED read handle N, N bytes
+ASKED read handle N, N bytes
+ASKED close handle N, N bytes
+REPLY status N Start object loading. | Start object loading. | Total N object(s) inserted, N object(s) failed. | Total N object(s) inserted, N object(s) failed. | *** Closing the database ***

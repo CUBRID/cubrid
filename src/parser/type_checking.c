@@ -65,6 +65,9 @@
 
 #include "dbtype.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #define SET_EXPECTED_DOMAIN(node, dom) \
   do \
     { \

@@ -60,6 +60,8 @@
 #include "xasl.h"
 
 #include <malloc.h>
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -102,6 +104,15 @@ struct pt_find_id_info
   bool found;
 };
 
+/* a node whose 'or_next' or 'next' list is being walked, and the mode its pre function set */
+typedef struct pt_walk_pending PT_WALK_PENDING;
+struct pt_walk_pending
+{
+  PT_NODE *node;
+  bool in_or_next;
+  int save_continue;
+};
+
 typedef struct pt_walk_arg PT_WALK_ARG;
 struct pt_walk_arg
 {
@@ -110,6 +121,12 @@ struct pt_walk_arg
   PT_NODE_WALK_FUNCTION post_function;
   void *post_argument;
   int continue_walk;
+  /* the nodes whose list is being walked; the nested walks of one tree walk share it as a stack. A list walked by
+   * recursion would use the C stack per node (CBRD-27430). */
+  PT_WALK_PENDING *pending;
+  int n_pending;
+  int max_pending;
+  PT_WALK_PENDING inline_pending[8];
 };
 
 typedef struct pt_print_buffer PT_PRINT_BUFFER;
@@ -502,8 +519,8 @@ static PARSER_PRINT_NODE_FUNC pt_print_func_array[PT_NODE_NUMBER];
 
 extern "C"
 {
-  extern char *g_query_string;
-  extern int g_query_string_len;
+  extern CSQL_PARSER_TLS char *g_query_string;
+  extern CSQL_PARSER_TLS int g_query_string_len;
 }
 /*
  * pt_print_buffer_disable () - give the body back and let nothing more into the buffer
@@ -1175,11 +1192,80 @@ copy_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * new_node, void *arg, 
 }
 
 /*
+ * pt_walk_arg_init () - sets up the argument of one tree walk
+ */
+static void
+pt_walk_arg_init (PT_WALK_ARG * walk, PT_NODE_WALK_FUNCTION pre_function, void *pre_argument,
+		  PT_NODE_WALK_FUNCTION post_function, void *post_argument)
+{
+  walk->continue_walk = PT_CONTINUE_WALK;
+  walk->pre_function = pre_function;
+  walk->pre_argument = pre_argument;
+  walk->post_function = post_function;
+  walk->post_argument = post_argument;
+  walk->pending = walk->inline_pending;
+  walk->n_pending = 0;
+  walk->max_pending = (int) (sizeof (walk->inline_pending) / sizeof (walk->inline_pending[0]));
+}
+
+/*
+ * pt_walk_arg_clear () - frees what a tree walk allocated
+ *
+ * Note: an arena OOM longjmps past this, like past a print buffer (see PT_PRINT_BUFFER_INITIALIZER), and what leaks is
+ *       the pending stack of one statement's longest list.
+ */
+static void
+pt_walk_arg_clear (PT_WALK_ARG * walk)
+{
+  assert (walk->n_pending == 0);
+  if (walk->pending != walk->inline_pending)
+    {
+      free (walk->pending);
+      walk->pending = walk->inline_pending;
+    }
+}
+
+/*
+ * pt_walk_push_pending () - keeps a node until the list it is walking into is walked
+ *   return: false when out of memory
+ */
+static bool
+pt_walk_push_pending (PT_WALK_ARG * walk, PT_NODE * node, bool in_or_next, int save_continue)
+{
+  if (walk->n_pending == walk->max_pending)
+    {
+      PT_WALK_PENDING *pending = (PT_WALK_PENDING *) malloc (sizeof (PT_WALK_PENDING) * walk->max_pending * 2);
+
+      if (pending == NULL)
+	{
+	  return false;
+	}
+      memcpy (pending, walk->pending, sizeof (PT_WALK_PENDING) * walk->n_pending);
+      if (walk->pending != walk->inline_pending)
+	{
+	  free (walk->pending);
+	}
+      walk->pending = pending;
+      walk->max_pending *= 2;
+    }
+
+  walk->pending[walk->n_pending].node = node;
+  walk->pending[walk->n_pending].in_or_next = in_or_next;
+  walk->pending[walk->n_pending].save_continue = save_continue;
+  walk->n_pending++;
+  return true;
+}
+
+/*
  * pt_walk_private () - implements the higher order tree walk routine parser_walk_tree
  *   return:
  *   parser(in):
  *   node(in/out):
  *   void_arg(in/out):
+ *
+ * Note: the 'or_next' and 'next' lists are walked by a loop, so their length does not use the C stack: a node whose
+ *       list is being walked waits on walk->pending, and when the list is walked, it is linked to the walked list and
+ *       goes on (its 'next' list after its 'or_next' list, then its post visit), in the order of a walk by recursion.
  */
 static PT_NODE *
 pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
@@ -1187,16 +1273,18 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
   PT_WALK_ARG *walk = (PT_WALK_ARG *) void_arg;
   PT_NODE_TYPE node_type;
   PARSER_APPLY_NODE_FUNC apply;
-  int save_continue;
+  int save_continue = PT_CONTINUE_WALK;
+  const int base = walk->n_pending;
 
   assert (node != NULL);
 
+enter:
   /* PT_STOP_WALK ends the walk: a node after it is not entered. Any other mode set at an earlier node was for that
    * node only, so this one is entered in PT_CONTINUE_WALK (CBRD-28372: a PT_LIST_WALK set at a subquery used to skip
    * the subtrees of the siblings after it, and the pre function kept being called on the nodes after a stop). */
   if (walk->continue_walk == PT_STOP_WALK)
     {
-      return node;
+      goto walked;
     }
   walk->continue_walk = PT_CONTINUE_WALK;
 
@@ -1205,54 +1293,73 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
       node = (*walk->pre_function) (parser, node, walk->pre_argument, &(walk->continue_walk));
       if (!node)
 	{
-	  return NULL;
+	  goto walked;
 	}
     }
 
-  if (walk->continue_walk != PT_STOP_WALK)
+  if (walk->continue_walk == PT_STOP_WALK)
     {
-      /* the mode the pre function set for this node; its children and lists are entered in PT_CONTINUE_WALK */
-      save_continue = walk->continue_walk;
-      walk->continue_walk = PT_CONTINUE_WALK;
-
-      /* visit sub-trees */
-      if (save_continue == PT_CONTINUE_WALK || save_continue == PT_LEAF_WALK)
-	{
-	  /* this is an optimization to remove a procedure call per node from the recursion path. It is the same as
-	   * calling pt_apply. */
-	  node_type = node->node_type;
-
-	  assert (node_type >= PT_NODE_NONE);
-	  if (node_type == PT_NODE_NONE)
-	    {
-	      assert (pt_has_error (parser));
-	      return NULL;
-	    }
-
-	  if (node_type >= PT_LAST_NODE_NUMBER || !(apply = pt_apply_f[node_type]))
-	    {
-	      return NULL;
-	    }
-
-	  (*apply) (parser, node, walk);
-
-	  PT_APPLY_WALK (parser, node->data_type, walk);
-
-	}
-
-      /* visit rest of list first, follow 'or_next' list */
-      if (save_continue == PT_CONTINUE_WALK || save_continue == PT_LEAF_WALK || save_continue == PT_LIST_WALK)
-	{
-	  PT_APPLY_WALK (parser, node->or_next, walk);
-	}
-
-      /* then, follow 'next' list */
-      if (save_continue == PT_CONTINUE_WALK || save_continue == PT_LIST_WALK)
-	{
-	  PT_APPLY_WALK (parser, node->next, walk);
-	}
+      goto post_visit;
     }
 
+  /* the mode the pre function set for this node; its children and lists are entered in PT_CONTINUE_WALK */
+  save_continue = walk->continue_walk;
+  walk->continue_walk = PT_CONTINUE_WALK;
+
+  /* visit sub-trees */
+  if (save_continue == PT_CONTINUE_WALK || save_continue == PT_LEAF_WALK)
+    {
+      /* this is an optimization to remove a procedure call per node from the recursion path. It is the same as
+       * calling pt_apply. */
+      node_type = node->node_type;
+
+      assert (node_type >= PT_NODE_NONE);
+      if (node_type == PT_NODE_NONE)
+	{
+	  assert (pt_has_error (parser));
+	  node = NULL;
+	  goto walked;
+	}
+
+      if (node_type >= PT_LAST_NODE_NUMBER || !(apply = pt_apply_f[node_type]))
+	{
+	  node = NULL;
+	  goto walked;
+	}
+
+      (*apply) (parser, node, walk);
+
+      PT_APPLY_WALK (parser, node->data_type, walk);
+    }
+
+  /* visit rest of list first, follow 'or_next' list */
+  if ((save_continue == PT_CONTINUE_WALK || save_continue == PT_LEAF_WALK || save_continue == PT_LIST_WALK)
+      && node->or_next != NULL)
+    {
+      if (pt_walk_push_pending (walk, node, true, save_continue))
+	{
+	  node = node->or_next;
+	  goto enter;
+	}
+
+      /* no memory for the pending stack: this node walks its list by recursion */
+      PT_APPLY_WALK (parser, node->or_next, walk);
+    }
+
+or_next_walked:
+  /* then, follow 'next' list */
+  if ((save_continue == PT_CONTINUE_WALK || save_continue == PT_LIST_WALK) && node->next != NULL)
+    {
+      if (pt_walk_push_pending (walk, node, false, save_continue))
+	{
+	  node = node->next;
+	  goto enter;
+	}
+
+      PT_APPLY_WALK (parser, node->next, walk);
+    }
+
+post_visit:
   /* and visit this node again; the post function may end the walk, or go on with it after a stop */
   if (walk->post_function)
     {
@@ -1263,6 +1370,24 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
     {
       /* a mode set at this node does not reach the nodes after it */
       walk->continue_walk = PT_CONTINUE_WALK;
+    }
+
+walked:
+  /* node is what the walk of a list returned: the node waiting for that list takes it and goes on */
+  if (walk->n_pending > base)
+    {
+      PT_WALK_PENDING *waiting = &walk->pending[--walk->n_pending];
+      PT_NODE *list = node;
+
+      node = waiting->node;
+      save_continue = waiting->save_continue;
+      if (waiting->in_or_next)
+	{
+	  node->or_next = list;
+	  goto or_next_walked;
+	}
+      node->next = list;
+      goto post_visit;
     }
 
   return node;
@@ -1288,11 +1413,7 @@ parser_walk_leaves (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTI
   PT_WALK_ARG walk_argument;
   PT_NODE *walk;
 
-  walk_argument.continue_walk = PT_CONTINUE_WALK;
-  walk_argument.pre_function = pre_function;
-  walk_argument.pre_argument = pre_argument;
-  walk_argument.post_function = post_function;
-  walk_argument.post_argument = post_argument;
+  pt_walk_arg_init (&walk_argument, pre_function, pre_argument, post_function, post_argument);
 
   for (walk = node; walk && walk_argument.continue_walk != PT_STOP_WALK; walk = walk->or_next)
     {
@@ -1300,7 +1421,8 @@ parser_walk_leaves (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTI
 
       if (node_type >= PT_LAST_NODE_NUMBER || !(apply = pt_apply_f[node_type]))
 	{
-	  return NULL;
+	  node = NULL;
+	  break;
 	}
 
       (*apply) (parser, walk, &walk_argument);
@@ -1308,6 +1430,7 @@ parser_walk_leaves (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTI
       PT_APPLY_WALK (parser, walk->data_type, &walk_argument);
     }
 
+  pt_walk_arg_clear (&walk_argument);
   return node;
 }
 
@@ -1334,13 +1457,10 @@ parser_walk_tree (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTION
 
   PT_WALK_ARG walk_argument;
 
-  walk_argument.continue_walk = PT_CONTINUE_WALK;
-  walk_argument.pre_function = pre_function;
-  walk_argument.pre_argument = pre_argument;
-  walk_argument.post_function = post_function;
-  walk_argument.post_argument = post_argument;
+  pt_walk_arg_init (&walk_argument, pre_function, pre_argument, post_function, post_argument);
 
   PT_APPLY_WALK (parser, node, &walk_argument);
+  pt_walk_arg_clear (&walk_argument);
   return node;
 }
 

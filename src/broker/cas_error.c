@@ -44,6 +44,9 @@
 #include "cas_schema_info.h"
 #include "cas_log.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #define CUBRID_CAS_ERR_TRACE        "CUBRID_CAS_ERR_TRACE"
 
 static bool server_aborted = false;

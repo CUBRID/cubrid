@@ -34,6 +34,9 @@
 #include "printer.hpp" /* print_output */
 #include "jsp_cl.h" /* jsp_get_owner () */
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /*
  * CLASS_GRANT
  *

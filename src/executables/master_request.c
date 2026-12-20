@@ -1323,6 +1323,17 @@ error_return:
 #endif
 }
 
+#if !defined(WINDOWS)
+static bool
+css_is_local_unix_peer (SOCKET fd)
+{
+  struct sockaddr_storage req_addr;
+  socklen_t req_addr_len = sizeof (req_addr);
+
+  return getpeername (fd, (struct sockaddr *) &req_addr, &req_addr_len) == 0 && req_addr.ss_family == AF_UNIX;
+}
+#endif
+
 /*
  * css_process_is_registered_ha_proc()
  *   return: none
@@ -1334,21 +1345,28 @@ css_process_is_registered_ha_proc (CSS_CONN_ENTRY * conn, unsigned short request
 {
 #if !defined(WINDOWS)
   int result;
+  bool registered = false;
 
   if (!HA_DISABLED ())
     {
       result = hb_check_request_eligibility (conn->fd);
       if (result == HB_HC_ELIGIBLE_LOCAL || result == HB_HC_ELIGIBLE_REMOTE)
 	{
-	  if (hb_is_registered_process (conn, buf))
-	    {
-	      if (css_send_data (conn, request_id, HA_REQUEST_SUCCESS, HA_REQUEST_RESULT_SIZE) != NO_ERRORS)
-		{
-		  css_cleanup_info_connection (conn);
-		}
-	      return;
-	    }
+	  registered = hb_is_registered_process (conn, buf);
 	}
+    }
+  else if (css_is_local_unix_peer (conn->fd))
+    {
+      registered = hb_local_group_is_registered (buf);
+    }
+
+  if (registered)
+    {
+      if (css_send_data (conn, request_id, HA_REQUEST_SUCCESS, HA_REQUEST_RESULT_SIZE) != NO_ERRORS)
+	{
+	  css_cleanup_info_connection (conn);
+	}
+      return;
     }
 
   if (css_send_data (conn, request_id, HA_REQUEST_FAILURE, HA_REQUEST_RESULT_SIZE) != NO_ERRORS)
@@ -1449,6 +1467,10 @@ css_process_ha_deregister_by_args (CSS_CONN_ENTRY * conn, unsigned short request
 	}
 
       hb_deregister_by_args (args);
+    }
+  else if (css_is_local_unix_peer (conn->fd))
+    {
+      hb_local_group_stop (args);
     }
   else
     {
@@ -1887,19 +1909,24 @@ css_process_ha_start_util_process (CSS_CONN_ENTRY * conn, unsigned short request
 
   if (HA_DISABLED ())
     {
-      goto error_return;
+      if (!css_is_local_unix_peer (conn->fd) || hb_local_group_start (args) != NO_ERROR)
+	{
+	  goto error_return;
+	}
     }
-
-  result = hb_check_request_eligibility (conn->fd);
-  if (result != HB_HC_ELIGIBLE_LOCAL && result != HB_HC_ELIGIBLE_REMOTE)
+  else
     {
-      goto error_return;
-    }
+      result = hb_check_request_eligibility (conn->fd);
+      if (result != HB_HC_ELIGIBLE_LOCAL && result != HB_HC_ELIGIBLE_REMOTE)
+	{
+	  goto error_return;
+	}
 
-  error = hb_start_util_process (args);
-  if (error != NO_ERROR)
-    {
-      goto error_return;
+      error = hb_start_util_process (args);
+      if (error != NO_ERROR)
+	{
+	  goto error_return;
+	}
     }
 
   if (css_send_data (conn, request_id, HA_REQUEST_SUCCESS, HA_REQUEST_RESULT_SIZE) != NO_ERRORS)
@@ -2295,6 +2322,9 @@ css_process_heartbeat_request (CSS_CONN_ENTRY * conn)
 	  break;
 	case SERVER_GET_EOF:
 	  css_process_get_eof (conn);
+	  break;
+	case SERVER_HA_GROUP_NOTICE:
+	  hb_resource_receive_group_notice (conn);
 	  break;
 	default:
 	  MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "receive unexpected request. (request:%d).\n", request);

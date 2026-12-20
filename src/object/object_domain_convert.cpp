@@ -50,14 +50,13 @@
 #include "string_buffer.hpp"
 #include "db_value_printer.hpp"
 
-#if !defined (SERVER_MODE)
+#include "client_session_context.hpp"
 #include "work_space.h"
 #include "virtual_object.h"
 #include "schema_manager.h"
 #include "locator_cl.h"
 #include "object_template.h"
 #include "dbi.h"
-#endif /* !defined (SERVER_MODE) */
 
 #include "dbtype.h"
 #include "error_manager.h"
@@ -2342,11 +2341,18 @@ tp_value_convert_enumeration_to_time (const DB_VALUE *src, DB_VALUE *target, con
   return status;
 }
 
-#if !defined (SERVER_MODE)
 static TP_DOMAIN_STATUS
 tp_value_convert_object_to_object (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
 				   date_conversion_error *error)
 {
+#if defined (SERVER_MODE)
+  if (!csc_bracket_is_active ())
+    {
+      /* only a thread inside a session bracket owns a workspace to hold an object */
+      return DOMAIN_INCOMPATIBLE;
+    }
+#endif /* SERVER_MODE */
+
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
 
   {
@@ -2403,13 +2409,19 @@ tp_value_convert_object_to_object (const DB_VALUE *src, DB_VALUE *target, const 
 
   return status;
 }
-#endif /* !defined (SERVER_MODE) */
 
-#if !defined (SERVER_MODE)
 static TP_DOMAIN_STATUS
 tp_value_convert_oid_to_object (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
 				date_conversion_error *error)
 {
+#if defined (SERVER_MODE)
+  if (!csc_bracket_is_active ())
+    {
+      /* only a thread inside a session bracket owns a workspace to hold an object */
+      return DOMAIN_INCOMPATIBLE;
+    }
+#endif /* SERVER_MODE */
+
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
 
   {
@@ -2463,13 +2475,19 @@ tp_value_convert_oid_to_object (const DB_VALUE *src, DB_VALUE *target, const TP_
 
   return status;
 }
-#endif /* !defined (SERVER_MODE) */
 
-#if !defined (SERVER_MODE)
 static TP_DOMAIN_STATUS
 tp_value_convert_pointer_to_object (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
 				    date_conversion_error *error)
 {
+#if defined (SERVER_MODE)
+  if (!csc_bracket_is_active ())
+    {
+      /* only a thread inside a session bracket owns a workspace to hold an object */
+      return DOMAIN_INCOMPATIBLE;
+    }
+#endif /* SERVER_MODE */
+
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
 
   {
@@ -2487,13 +2505,19 @@ tp_value_convert_pointer_to_object (const DB_VALUE *src, DB_VALUE *target, const
 
   return status;
 }
-#endif /* !defined (SERVER_MODE) */
 
-#if !defined (SERVER_MODE)
 static TP_DOMAIN_STATUS
 tp_value_convert_vobj_to_object (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
 				 date_conversion_error *error)
 {
+#if defined (SERVER_MODE)
+  if (!csc_bracket_is_active ())
+    {
+      /* only a thread inside a session bracket owns a workspace to hold an object */
+      return DOMAIN_INCOMPATIBLE;
+    }
+#endif /* SERVER_MODE */
+
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
 
   {
@@ -2554,13 +2578,19 @@ tp_value_convert_vobj_to_object (const DB_VALUE *src, DB_VALUE *target, const TP
 
   return status;
 }
-#endif /* !defined (SERVER_MODE) */
 
-#if !defined (SERVER_MODE)
 static TP_DOMAIN_STATUS
 tp_value_convert_object_to_vobj (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
 				 date_conversion_error *error)
 {
+#if defined (SERVER_MODE)
+  if (!csc_bracket_is_active ())
+    {
+      /* only a thread inside a session bracket owns a workspace to hold an object */
+      return DOMAIN_INCOMPATIBLE;
+    }
+#endif /* SERVER_MODE */
+
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
 
   {
@@ -2577,7 +2607,6 @@ tp_value_convert_object_to_vobj (const DB_VALUE *src, DB_VALUE *target, const TP
 
   return status;
 }
-#endif /* !defined (SERVER_MODE) */
 
 static TP_DOMAIN_STATUS
 tp_value_convert_oid_to_vobj (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
@@ -8415,25 +8444,14 @@ tp_value_find_converter (DB_TYPE src, DB_TYPE dst)
     case DB_TYPE_OBJECT:
       switch (src)
 	{
-#if !defined (SERVER_MODE)
 	case DB_TYPE_OBJECT:
 	  return tp_value_convert_object_to_object;
-#else /* !defined (SERVER_MODE) */
-	case DB_TYPE_OBJECT:
-	  return tp_value_convert_incompatible;
-#endif /* !defined (SERVER_MODE) */
-#if !defined (SERVER_MODE)
 	case DB_TYPE_OID:
 	  return tp_value_convert_oid_to_object;
-#endif /* !defined (SERVER_MODE) */
-#if !defined (SERVER_MODE)
 	case DB_TYPE_VOBJ:
 	  return tp_value_convert_vobj_to_object;
-#endif /* !defined (SERVER_MODE) */
-#if !defined (SERVER_MODE)
 	case DB_TYPE_POINTER:
 	  return tp_value_convert_pointer_to_object;
-#endif /* !defined (SERVER_MODE) */
 	default:
 	  break;
 	}
@@ -8451,10 +8469,8 @@ tp_value_find_converter (DB_TYPE src, DB_TYPE dst)
     case DB_TYPE_VOBJ:
       switch (src)
 	{
-#if !defined (SERVER_MODE)
 	case DB_TYPE_OBJECT:
 	  return tp_value_convert_object_to_vobj;
-#endif /* !defined (SERVER_MODE) */
 	case DB_TYPE_OID:
 	  return tp_value_convert_oid_to_vobj;
 	case DB_TYPE_VOBJ:

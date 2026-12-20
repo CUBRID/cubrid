@@ -55,10 +55,16 @@
 #include "error_code.h"
 #include "broker_util.h"
 #include "cas_ssl.h"
+#if defined (SERVER_MODE)
+#include <stdint.h>
+#include "adoption.hpp"
+#endif
 
 #if defined(WINDOWS)
 #include "broker_wsa_init.h"
 #endif /* WINDOWS */
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define SELECT_MASK	fd_set
 
@@ -72,10 +78,21 @@ static void unset_net_timeout_flag (void);
 static int get_host_ip (unsigned char *ip_addr);
 #endif /* WINDOWS */
 
-static bool net_timeout_flag = false;
+static CAS_TLS bool net_timeout_flag = false;
 
-static char net_error_flag;
-static int net_timeout = NET_DEFAULT_TIMEOUT;
+static CAS_TLS char net_error_flag;
+static CAS_TLS int net_timeout = NET_DEFAULT_TIMEOUT;
+
+#if defined (SERVER_MODE)
+/* A folded session reads a request's header and body with one read: a read smaller than the read-ahead asks the
+ * socket for as much as it holds, and what came past the bytes asked for is handed out by the connection's next
+ * reads before the socket is polled again.  net_session_reset () empties it at the connection's end. */
+#define NET_READ_AHEAD_SIZE (16 * 1024)
+static CAS_TLS char *net_read_ahead = NULL;
+static CAS_TLS int net_read_ahead_size = 0;
+static CAS_TLS int net_read_ahead_pos = 0;
+static CAS_TLS int net_read_ahead_len = 0;
+#endif
 
 #define READ_FROM_NET(sd, buf, size) ssl_client ? cas_ssl_read (sd, buf, size) : \
 	READ_FROM_SOCKET(sd, buf, size)
@@ -399,11 +416,24 @@ net_read_int (SOCKET sock_fd, int *value)
 int
 net_decode_str (char *msg, int msg_size, char *func_code, void ***ret_argv)
 {
+  return net_decode_str_into (msg, msg_size, func_code, ret_argv, NULL, 0);
+}
+
+/*
+ * net_decode_str_into () - net_decode_str () that fills the caller's array while the arguments fit
+ *   inline_argv(in): array of inline_cap slots, or NULL
+ *
+ * Note: the caller frees *ret_argv when it is not inline_argv.
+ */
+int
+net_decode_str_into (char *msg, int msg_size, char *func_code, void ***ret_argv, void **inline_argv, int inline_cap)
+{
   int remain_size = msg_size;
   char *cur_p = msg;
   char *argp;
   int i_val;
-  void **argv = NULL;
+  void **argv = inline_argv;
+  int argv_cap = (inline_argv != NULL) ? inline_cap : 0;
   int argc = 0;
 
   *ret_argv = (void **) NULL;
@@ -419,7 +449,10 @@ net_decode_str (char *msg, int msg_size, char *func_code, void ***ret_argv)
     {
       if (remain_size < 4)
 	{
-	  FREE_MEM (argv);
+	  if (argv != inline_argv)
+	    {
+	      FREE_MEM (argv);
+	    }
 	  return CAS_ER_COMMUNICATION;
 	}
       argp = cur_p;
@@ -430,16 +463,43 @@ net_decode_str (char *msg, int msg_size, char *func_code, void ***ret_argv)
 
       if (remain_size < i_val)
 	{
-	  FREE_MEM (argv);
+	  if (argv != inline_argv)
+	    {
+	      FREE_MEM (argv);
+	    }
 	  return CAS_ER_COMMUNICATION;
 	}
 
-      argc++;
-      argv = (void **) REALLOC (argv, sizeof (void *) * argc);
-      if (argv == NULL)
-	return CAS_ER_NO_MORE_MEMORY;
+      if (argc >= argv_cap)
+	{
+	  int new_cap = (argv_cap > 0) ? argv_cap * 2 : 8;
+	  void **new_argv;
 
-      argv[argc - 1] = argp;
+	  if (argv == inline_argv)
+	    {
+	      new_argv = (void **) MALLOC (sizeof (void *) * new_cap);
+	      if (new_argv != NULL && argc > 0)
+		{
+		  memcpy (new_argv, argv, sizeof (void *) * argc);
+		}
+	    }
+	  else
+	    {
+	      new_argv = (void **) realloc (argv, sizeof (void *) * new_cap);
+	    }
+	  if (new_argv == NULL)
+	    {
+	      if (argv != inline_argv)
+		{
+		  FREE_MEM (argv);
+		}
+	      return CAS_ER_NO_MORE_MEMORY;
+	    }
+	  argv = new_argv;
+	  argv_cap = new_cap;
+	}
+
+      argv[argc++] = argp;
 
       cur_p += i_val;
       remain_size -= i_val;
@@ -523,10 +583,63 @@ net_write_from_file (SOCKET sock_fd, int file_size, char *filename)
 }
 
 void
+net_session_reset (void)
+{
+  net_error_flag = 0;
+  unset_net_timeout_flag ();
+  net_timeout = NET_DEFAULT_TIMEOUT;
+#if defined (SERVER_MODE)
+  FREE_MEM (net_read_ahead);
+  net_read_ahead_size = 0;
+  net_read_ahead_pos = 0;
+  net_read_ahead_len = 0;
+#endif
+}
+
+void
 net_timeout_set (int timeout_sec)
 {
   net_timeout = timeout_sec;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * net_read_into_ahead () - the read of read_buffer () once the socket is readable
+ *   return: the bytes handed to buf, or what the read returned when it brought none
+ *
+ * A read smaller than the read-ahead goes through it; a larger one, or one whose read-ahead cannot be had, reads
+ * exactly what is asked into buf.
+ */
+static int
+net_read_into_ahead (SOCKET sock_fd, char *buf, int size)
+{
+  int read_len;
+
+  assert (net_read_ahead_pos == net_read_ahead_len);
+  if (net_read_ahead == NULL && size < NET_READ_AHEAD_SIZE)
+    {
+      int ahead_size = NET_READ_AHEAD_SIZE;
+
+      net_read_ahead = (char *) MALLOC (ahead_size);
+      net_read_ahead_size = net_read_ahead != NULL ? ahead_size : 0;
+    }
+  if (size >= net_read_ahead_size)
+    {
+      return READ_FROM_NET (sock_fd, buf, size);
+    }
+
+  read_len = READ_FROM_NET (sock_fd, net_read_ahead, net_read_ahead_size);
+  if (read_len <= 0)
+    {
+      return read_len;
+    }
+  net_read_ahead_len = read_len;
+  net_read_ahead_pos = MIN (size, read_len);
+  memcpy (buf, net_read_ahead, net_read_ahead_pos);
+  return net_read_ahead_pos;
+}
+
+#endif
 
 static int
 read_buffer (SOCKET sock_fd, char *buf, int size)
@@ -549,6 +662,16 @@ read_buffer (SOCKET sock_fd, char *buf, int size)
       net_error_flag = 1;
       return -1;
     }
+
+#if defined (SERVER_MODE)
+  if (net_read_ahead_pos < net_read_ahead_len)
+    {
+      read_len = MIN (size, net_read_ahead_len - net_read_ahead_pos);
+      memcpy (buf, net_read_ahead + net_read_ahead_pos, read_len);
+      net_read_ahead_pos += read_len;
+      return read_len;
+    }
+#endif
 
 #if defined(ASYNC_MODE)
   timeout = net_timeout < 0 ? -1 : net_timeout * 1000;
@@ -608,6 +731,15 @@ retry_poll:
     {
       if (cas_shard_flag == OFF && !IS_INVALID_SOCKET (new_req_sock_fd) && (po[1].revents & POLLIN))
 	{
+#if defined (SERVER_MODE)
+	  /* the folded session's wake descriptor: a yield ends the wait as CHANGE CLIENT */
+	  uint64_t wakeups;
+	  (void) read (new_req_sock_fd, &wakeups, sizeof (wakeups));
+	  if (!cubconn::adoption::registry_auto_is_yielded ())
+	    {
+	      goto retry_poll;
+	    }
+#endif
 	  /* CHANGE CLIENT */
 	  return -1;
 	}
@@ -619,7 +751,11 @@ retry_poll:
 	{
 #endif /* ASYNC_MODE */
 	  /* RECEIVE NEW REQUEST */
+#if defined (SERVER_MODE)
+	  read_len = net_read_into_ahead (sock_fd, buf, size);
+#else
 	  read_len = READ_FROM_NET (sock_fd, buf, size);
+#endif
 #if defined(ASYNC_MODE)
 	}
     }

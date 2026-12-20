@@ -83,6 +83,7 @@
 #define FILEIO_VOLLOCK_SUFFIX        "__lock"
 #define FILEIO_SUFFIX_DWB            "_dwb"
 #define FILEIO_SUFFIX_KEYS           "_keys"
+#define FILEIO_SUFFIX_CRASH_BLOCK    "_crash_block"
 #define FILEIO_MAX_SUFFIX_LENGTH     7
 
 #define FILEIO_DISK_FORMAT_MODE            (O_RDWR | O_CREAT)
@@ -238,9 +239,7 @@ extern int fileio_create (THREAD_ENTRY * thread_p, const char *db_fullname, cons
 extern int fileio_format (THREAD_ENTRY * thread_p, const char *db_fullname, const char *vlabel, VOLID volid,
 			  DKNPAGES npages, bool sweep_clean, bool dolock, bool dosync, size_t page_size,
 			  int kbytes_to_be_written_per_sec, bool reuse_file);
-#if !defined (CS_MODE)
 extern int fileio_expand_to (THREAD_ENTRY * threda_p, VOLID volid, DKNPAGES npages_toadd, DB_VOLTYPE voltype);
-#endif /* not CS_MODE */
 extern void *fileio_initialize_pages (THREAD_ENTRY * thread_p, int vdes, FILEIO_PAGE * io_pgptr, DKNPAGES start_pageid,
 				      DKNPAGES npages, size_t page_size, bool ensure_metadata,
 				      int kbytes_to_be_written_per_sec);
@@ -257,6 +256,9 @@ extern int fileio_reset_volume (THREAD_ENTRY * thread_p, int vdes, const char *v
 extern int fileio_mount (THREAD_ENTRY * thread_p, const char *db_fullname, const char *vlabel, VOLID volid,
 			 int lockwait, bool dosync);
 extern void fileio_dismount (THREAD_ENTRY * thread_p, int vdes);
+#if defined(SERVER_MODE)
+extern void fileio_set_thread_keeps_own_volumes (bool keeps);
+#endif /* SERVER_MODE */
 extern void fileio_dismount_without_fsync (THREAD_ENTRY * thread_p, int vdes);
 extern void fileio_dismount_all (THREAD_ENTRY * thread_p);
 extern void *fileio_read (THREAD_ENTRY * thread_p, int vol_fd, void *io_page_p, PAGEID page_id, size_t page_size);
@@ -317,6 +319,7 @@ extern void fileio_make_log_archive_temp_name (char *log_archive_temp_name_p, co
 					       const char *db_name_p);
 extern void fileio_make_log_info_name (char *loginfo_name, const char *log_path, const char *dbname);
 extern void fileio_make_dwb_name (char *dwb_name_p, const char *dwb_path_p, const char *db_name_p);
+extern void fileio_make_crash_block_name (char *name_p, const char *log_path_p, const char *log_prefix_p);
 extern void fileio_make_keys_name (char *keys_name_p, const char *db_name_p);
 extern void fileio_make_keys_name_given_path (char *keys_name_p, const char *keys_path_p, const char *db_name_p);
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG

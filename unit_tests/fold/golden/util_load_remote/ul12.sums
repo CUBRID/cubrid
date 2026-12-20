@@ -1,0 +1,24 @@
+DB_dba.t1_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_dba.t1_objects: sorted 347c29c54cf0 bytes 46 mode 644
+DB_dba.t2_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_dba.t2_objects: sorted 9dab3affcc85 bytes 13917 mode 644
+DB_dba.ut1_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_dba.ut1_objects: sorted fd6ed4cf0bd1 bytes 360 mode 644
+DB_dba.ut2_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_dba.ut2_objects: sorted 20c5d63a8a50 bytes 54 mode 644
+DB_dba.ut3__p__p0_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_dba.ut3__p__p0_objects: sorted 08bdd5ee8aec bytes 21494 mode 644
+DB_dba.ut3__p__p1_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_dba.ut3__p__p1_objects: sorted 2e584f486212 bytes 20342 mode 644
+DB_dba.ut3__p__p2_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_dba.ut3__p__p2_objects: sorted 9520ef260b7b bytes 21058 mode 644
+DB_dba.ut3_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_dba.ut3_objects: sorted 3acd351a651c bytes 29 mode 644
+DB_indexes: 4be7b00f06ee sorted 8636ddf915c9 bytes 99 mode 644
+DB_schema: 6135175f7066 sorted ac901ef05935 bytes 2901 mode 644
+DB_trigger: a97c0fec236e sorted 12f398574a6c bytes 128 mode 644
+DB_u1.t3_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_u1.t3_objects: sorted fa412db0aad2 bytes 25 mode 644
+DB_u1.ut4_lob: bcc26bec37c2 sorted bcc26bec37c2 bytes 35 mode 644
+DB_u1.ut4_objects: sorted f12331b67d7c bytes 34 mode 644
+DB_unloaddb.log: f98b222ca7d8 sorted afb0755eb2ba bytes 830 mode 644

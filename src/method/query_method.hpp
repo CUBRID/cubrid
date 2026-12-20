@@ -36,11 +36,6 @@ struct method_sig_list;
 struct qfile_list_id;
 
 
-#if defined(CS_MODE)
-extern int method_dispatch (unsigned int rc, char *methoddata, int methoddata_size);
-extern int method_error (unsigned int rc, int error_id);
-#else
 extern int method_dispatch (packing_unpacker &unpacker);
-#endif
 
 #endif /* _QUERY_METHOD_H_ */

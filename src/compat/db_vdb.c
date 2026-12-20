@@ -63,6 +63,8 @@
 #include "xasl.h"
 #include "query_cl.h"
 #include "sp_context_rules.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define BUF_SIZE 1024
 
@@ -80,14 +82,21 @@ enum
   StatementExecutedStage,
 };
 
-static struct timeb base_server_timeb = { 0, 0, 0, 0 };
-static struct timeb base_client_timeb = { 0, 0, 0, 0 };
+/* the thread's: in the server every session's thread compiles at once */
+static thread_local struct timeb base_server_timeb = { 0, 0, 0, 0 };
+static thread_local struct timeb base_client_timeb = { 0, 0, 0, 0 };
 
 /* base_server_timeb is the server's local time read in the client's time zone; this is the server's own epoch */
-static time_t base_server_epoch = 0;
-static CUB_THREAD_LOCAL int db_Statement_depth = 0;
-static CUB_THREAD_LOCAL DB_DATETIME db_Statement_datetime = DATETIME_NULL_VALUE;
+static thread_local time_t base_server_epoch = 0;
+/* a session is a thread in the server: CUB_THREAD_LOCAL is empty there */
+static thread_local int db_Statement_depth = 0;
+static thread_local DB_DATETIME db_Statement_datetime = DATETIME_NULL_VALUE;
+#if defined (SERVER_MODE)
+/* db_compile_environment_version () of the session */
+#define compile_env_version (csc_db ()->compile_env_version)
+#else
 static CUB_THREAD_LOCAL unsigned int compile_env_version = 0;	/* db_compile_environment_version () */
+#endif
 
 static int get_dimension_of (PT_NODE ** array);
 static bool db_may_change_compile_environment (int stmt_type);
@@ -887,7 +896,11 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
   return err;
 }
 
+#if defined (SERVER_MODE)
+thread_local int g_open_buffer_control_flags = 0;
+#else
 int g_open_buffer_control_flags = 0;
+#endif
 
 /* Registry of the compiled subsessions of SQL-level prepared statements
  * (PREPARE name FROM '...'). Keeping the post-transform tree between EXECUTE requests
@@ -911,10 +924,13 @@ int g_open_buffer_control_flags = 0;
  * -- a stored procedure or a method running DEALLOCATE PREPARE or PREPARE on the same name --
  * would otherwise free the tree under the execution. The list has the scope of the server
  * session id it is matched by (db_Session_id, CUB_THREAD_LOCAL): one per process, or one per
- * sub-client thread of a multi-connection client, so it takes no lock and a sub-client sees
- * only its own entries.
+ * fold session, so it takes no lock and a session sees only its own entries.
  */
+#if defined (SERVER_MODE)
+#define db_Kept_trees (csc_db ()->kept_trees)
+#else
 static CUB_THREAD_LOCAL DB_SESSION *db_Kept_trees = NULL;
+#endif
 
 /*
  * db_prepared_tree_unlink() - detach the subsession kept under a prepared name from the
@@ -1586,6 +1602,7 @@ db_calculate_current_server_time (PARSER_CONTEXT * parser)
 {
 
   struct tm *c_time_struct;
+  struct tm c_time_buf;
   DB_DATETIME datetime;
 
   struct timeb curr_server_timeb;
@@ -1627,7 +1644,7 @@ db_calculate_current_server_time (PARSER_CONTEXT * parser)
 	  curr_server_timeb.millitm -= 1000;
 	}
 
-      c_time_struct = localtime (&curr_server_timeb.time);
+      c_time_struct = localtime_r (&curr_server_timeb.time, &c_time_buf);
       if (c_time_struct == NULL)
 	{
 	  base_server_timeb.time = 0;
@@ -1912,7 +1929,11 @@ db_compile_statement_local_internal (DB_SESSION * session)
   CUBRID_STMT_TYPE cmd_type;
   int err;
   bool is_ddl;
+#if defined (SERVER_MODE)
+  static thread_local long seed = 0;
+#else
   static long seed = 0;
+#endif
 
   /* obvious error checking - invalid parameter */
   if (!session || !session->parser)
@@ -7067,7 +7088,6 @@ db_check_driver_multiple_statements (DB_SESSION * session)
   return NO_ERROR;
 }
 
-#if !defined (SERVER_MODE)
 /*
  * db_get_parser() - This function returns session's parser
  * returns: session->parser
@@ -7080,7 +7100,6 @@ db_get_parser (DB_SESSION * session)
 {
   return session->parser;
 }
-#endif /* !defined (SERVER_MODE) */
 
 /*
  * db_get_statement() - This function returns session's statement for id

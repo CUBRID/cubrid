@@ -18,11 +18,12 @@
 project (test_log_applier)
 
 # The coordinator's bookkeeping modules (in-flight list, gate, pending list, task and result queues) keep their
-# state in file statics and are not exported from cubridcs, so their sources are compiled into the test; cubridcs
-# supplies the error manager and the other client runtime they call. The worker module is compiled in too: its
-# sub-client calls (db_restart_sub, db_shutdown_sub) need a server, and test_log_applier_worker.cpp defines them
-# in place of cubridcs's. Coordinator effects on the legacy applier state are callbacks, so its scheduling can be
-# tested without a server connection.
+# state in the run of the applier (log_applier_run.hpp), which a test out of any run takes as the process's. Their
+# sources are compiled into the test, and cubrid, the server the applier runs in, supplies the error manager and the
+# rest they call. The worker module is compiled in too: the session of each worker (la_run_session_begin,
+# la_run_session_end) and the thread it runs on (la_run_thread_create) need a server, and test_log_applier_worker.cpp
+# defines them in place of the server's. Coordinator effects on the legacy applier state are callbacks, so its
+# scheduling can be tested without a server connection.
 set (TEST_LOG_APPLIER_SRC
   test_main.cpp
   test_log_applier_coordinator.cpp
@@ -43,10 +44,7 @@ set (TEST_LOG_APPLIER_SRC
   ${APPLIER_DIR}/log_applier_wset_label.cpp
   )
 
-# The worker test drives the sub-client session of each worker (db_restart_sub, db_shutdown_sub), which only
-# the multi-connection client has. applylogdb loads libcubridcs_mc, so the test is built the same way: with
-# MULTI_CONN_TO_A_SERVER and linked to cubridcs_mc. The single-connection build runs every task alone and is not
-# tested here.
+# The worker test drives the session of each worker, which every worker of an applier in the server has.
 list(APPEND TEST_LOG_APPLIER_SRC test_log_applier_worker.cpp)
 
 SET_SOURCE_FILES_PROPERTIES(
@@ -59,8 +57,7 @@ add_executable(test_log_applier
   )
 
 target_compile_definitions(test_log_applier PRIVATE
-  CS_MODE
-  MULTI_CONN_TO_A_SERVER
+  SERVER_MODE
   ${COMMON_DEFS}
   )
 
@@ -73,7 +70,7 @@ target_link_libraries(test_log_applier PRIVATE
   )
 if(UNIX)
   target_link_libraries(test_log_applier PRIVATE
-    cubridcs_mc
+    cubrid
     ${CMAKE_THREAD_LIBS_INIT}
     )
 else()
@@ -89,13 +86,13 @@ add_dependencies(test_log_applier
   )
 
 # The tests below reach static functions of log_applier.c by compiling it into their own source, so they take the
-# defines of libcubridcs, which the applier is built into. -ffunction-sections with --gc-sections drops what they do
-# not reach: libcubridcs exports few of the symbols the rest of log_applier.c calls.
+# defines of libcubrid, which the applier is built into. -ffunction-sections with --gc-sections drops what they do
+# not reach.
 function (test_log_applier_private target)
   SET_SOURCE_FILES_PROPERTIES(${ARGN} PROPERTIES LANGUAGE CXX)
   add_executable(${target} ${ARGN})
   target_compile_definitions(${target} PRIVATE
-    CS_MODE
+    SERVER_MODE
     ${COMMON_DEFS}
     )
   target_include_directories(${target} PRIVATE
@@ -106,7 +103,7 @@ function (test_log_applier_private target)
   target_link_options(${target} PRIVATE "LINKER:--gc-sections")
   if(UNIX)
     target_link_libraries(${target} PRIVATE
-      cubridcs
+      cubrid
       ${CMAKE_THREAD_LIBS_INIT}
       ${CMAKE_DL_LIBS}
       )
@@ -135,8 +132,8 @@ test_log_applier_private(test_log_applier_allocation_fault
   )
 target_link_options(test_log_applier_allocation_fault PRIVATE "LINKER:--wrap=malloc" "LINKER:--wrap=realloc")
 
-# Every test needs CUBRID set to an installed CUBRID when ctest runs: the client library reads its message catalogs
-# and locales from it. None of them needs a server or a database.
+# Every test needs CUBRID set to an installed CUBRID when ctest runs: the server library reads its message catalogs
+# and locales from it. None of them needs a running server or a database.
 add_test(NAME test_log_applier COMMAND test_log_applier)
 add_test(NAME test_log_applier_marker COMMAND test_log_applier_marker)
 add_test(NAME test_log_applier_allocation_fault COMMAND test_log_applier_allocation_fault)

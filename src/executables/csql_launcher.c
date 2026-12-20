@@ -117,7 +117,7 @@ main (int argc, char *argv[])
   int error = 0;
   CSQL_ARGUMENT csql_arg;
   DSO_HANDLE util_library;
-  CSQL csql;
+  CSQL csql_body;
   int check_output_style = 0;
   bool explicit_single_line = false;
 
@@ -451,26 +451,26 @@ main (int argc, char *argv[])
   else if (csql_arg.sa_mode)
     {
       utility_load_library (&util_library, LIB_UTIL_SA_NAME);
+      if (util_library == NULL)
+	{
+	  utility_load_print_error (stderr);
+	  goto exit_on_error;
+	}
+
+      utility_load_symbol (util_library, (DSO_HANDLE *) (&csql_body), "csql");
+      if (csql_body == NULL)
+	{
+	  utility_load_print_error (stderr);
+	  goto exit_on_error;
+	}
     }
   else
     {
-      utility_load_library (&util_library, LIB_UTIL_CS_NAME);
+      /* the thin csql: this executable's own body, DB work on the server's wire */
+      csql_body = csql;
     }
 
-  if (util_library == NULL)
-    {
-      utility_load_print_error (stderr);
-      goto exit_on_error;
-    }
-
-  utility_load_symbol (util_library, (DSO_HANDLE *) (&csql), "csql");
-  if (csql == NULL)
-    {
-      utility_load_print_error (stderr);
-      goto exit_on_error;
-    }
-
-  error = (*csql) (argv[0], &csql_arg);
+  error = (*csql_body) (argv[0], &csql_arg);
 
 exit_on_end:
   if (csql_arg.user_name != NULL)

@@ -1,0 +1,46 @@
+ TIMESTAMP
+ *** SERVER EXECUTION STATISTICS ***
+Num_page_locks_acquired = N
+Num_object_locks_acquired = N
+Num_page_locks_converted = N
+Num_object_locks_converted = N
+Num_page_locks_re-requested = N
+Num_object_locks_re-requested = N
+Num_page_locks_waits = N
+Num_object_locks_waits = N
+Num_object_locks_time_waited_usec = N
+Num_log_commit_batch_urgent_retained_locks = N
+The timer values for bt_unique_rlocks are:
+Num_bt_unique_rlocks = N
+Total_time_bt_unique_rlocks = N
+Max_time_bt_unique_rlocks = N
+Avg_time_bt_unique_rlocks = N
+The timer values for bt_unique_wlocks are:
+Num_bt_unique_wlocks = N
+Total_time_bt_unique_wlocks = N
+Max_time_bt_unique_wlocks = N
+Avg_time_bt_unique_wlocks = N
+Data_page_fix_lock_acquire_time_msec = N
+The timer values for DWB_flush_block are:
+Num_DWB_flush_block = N
+Total_time_DWB_flush_block = N
+Max_time_DWB_flush_block = N
+Avg_time_DWB_flush_block = N
+The timer values for DWB_flush_block_cond_wait are:
+Num_DWB_flush_block_cond_wait = N
+Total_time_DWB_flush_block_cond_wait = N
+Max_time_DWB_flush_block_cond_wait = N
+Avg_time_DWB_flush_block_cond_wait = N
+The timer values for DWB_flush_block_sort are:
+Num_DWB_flush_block_sort = N
+Total_time_DWB_flush_block_sort = N
+Max_time_DWB_flush_block_sort = N
+Avg_time_DWB_flush_block_sort = N
+The timer values for DWB_wait_flush_block are:
+Num_DWB_wait_flush_block = N
+Total_time_DWB_wait_flush_block = N
+Max_time_DWB_wait_flush_block = N
+Avg_time_DWB_wait_flush_block = N
+Time_data_page_lock_acquire_time:
+Time_obj_lock_acquire_time:
+Num_dwb_flushed_block_volumes:

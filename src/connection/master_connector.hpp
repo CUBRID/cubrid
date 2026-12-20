@@ -39,6 +39,9 @@
 
 namespace cubconn::master
 {
+  /* queue a notice of an HA thread group for cub_master (any thread) */
+  void post_ha_group_notice (int kind, const char *args);
+
   class connector
   {
     private:
@@ -156,6 +159,8 @@ namespace cubconn::master
 
       /* HA */
       inline result change_ha_mode (context *ctx) noexcept;
+      inline result ha_group_request (context *ctx) noexcept;
+      inline void send_ha_group_notice () noexcept;
 
       inline bool handle_master_reception (context *ctx) noexcept;
 

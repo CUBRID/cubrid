@@ -81,6 +81,8 @@
 #include "connection_context.hpp"
 #include "connection_worker.hpp"
 #include "connection_sr.h"
+#include "adoption.hpp"
+#include "network_interface_sr.h"	// for net_server_wakeup_workers
 #include "intl_support.h"
 #include "server_support.h"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
@@ -274,8 +276,6 @@ css_initialize_conn (CSS_CONN_ENTRY * conn, SOCKET fd)
   conn->client_id = err;
   conn->db_error = 0;
   conn->in_transaction = false;
-  conn->cdc_auth_done = false;
-  conn->cdc_auth_busy = 0;
   conn->unanswered_callbacks = 0;
   conn->auth_user[0] = '\0';
   conn->auth_verified = false;
@@ -299,6 +299,9 @@ css_initialize_conn (CSS_CONN_ENTRY * conn, SOCKET fd)
   conn->context = nullptr;
   conn->session_p = NULL;
   conn->client_type = DB_CLIENT_TYPE_UNKNOWN;
+  conn->fold_peer_near = false;
+  conn->fold_remote = false;
+  conn->fold_seat = CSS_FOLD_SEAT_RULE;
 #endif
 
   err = css_initialize_list (&conn->request_queue, 0);
@@ -874,6 +877,183 @@ css_decrement_num_conn (BOOT_CLIENT_TYPE client_type)
   return;
 }
 
+/* Sessions admitted into the DBA reserve, those of them that a normal seat given back has moved over included:
+ * css_Conn_rules[CSS_CR_DBA_RESERVE_IDX].num_curr_conn counts those still in it.  Seats are pools, as for the
+ * admin rule, so a session admitted into the reserve does not know whether it was moved; the difference does.
+ * Guarded by css_Conn_rule_lock. */
+static int css_Dba_reserve_admitted = 0;
+
+/*
+ * css_increment_num_conn_fold() - take the seat of a fold session
+ *   return: NO_ERROR or ER_CSS_CLIENTS_EXCEEDED
+ *   client_type(in): the session's client type
+ *   normal_only(in): an earlier login of the connection found a user outside the DBA group
+ *   seat(out): the seat taken
+ *
+ * A normal client type that finds the normal seats full enters the DBA reserve before its user is known, unless
+ * its user is known to be outside the DBA group; its login settles it (css_settle_fold_seat).
+ */
+int
+css_increment_num_conn_fold (BOOT_CLIENT_TYPE client_type, bool normal_only, CSS_FOLD_SEAT * seat)
+{
+  CSS_CONN_RULE_INFO *reserve = &css_Conn_rules[CSS_CR_DBA_RESERVE_IDX];
+  int i;
+  int error = NO_ERROR;
+
+  *seat = CSS_FOLD_SEAT_RULE;
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  for (i = 0; i < css_Conn_rules_size; i++)
+    {
+      if (css_Conn_rules[i].check_client_type_fn (client_type))
+	{
+	  error = css_increment_num_conn_internal (&css_Conn_rules[i]);
+	  if (error != NO_ERROR && i == CSS_CR_NORMAL_ONLY_IDX && !normal_only
+	      && reserve->num_curr_conn < reserve->max_num_conn)
+	    {
+	      reserve->num_curr_conn++;
+	      css_Dba_reserve_admitted++;
+	      *seat = CSS_FOLD_SEAT_DBA_RESERVE;
+	      error = NO_ERROR;
+	    }
+	  break;
+	}
+    }
+  pthread_mutex_unlock (&css_Conn_rule_lock);
+
+  return error;
+}
+
+/*
+ * css_decrement_num_conn_fold() - give back the seat of a fold session
+ *   return:
+ *   client_type(in): the session's client type
+ *   seat(in): the seat css_increment_num_conn_fold took, as its login left it
+ */
+void
+css_decrement_num_conn_fold (BOOT_CLIENT_TYPE client_type, CSS_FOLD_SEAT seat)
+{
+  CSS_CONN_RULE_INFO *reserve = &css_Conn_rules[CSS_CR_DBA_RESERVE_IDX];
+
+  if (seat == CSS_FOLD_SEAT_RULE)
+    {
+      css_decrement_num_conn (client_type);
+      return;
+    }
+  if (seat == CSS_FOLD_SEAT_NONE)
+    {
+      return;
+    }
+
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  assert (css_Dba_reserve_admitted > 0 && reserve->num_curr_conn <= css_Dba_reserve_admitted);
+  css_Dba_reserve_admitted--;
+  if (css_Dba_reserve_admitted >= reserve->num_curr_conn)
+    {
+      /* a session of the reserve had been moved to a normal seat: that seat is given back */
+      css_decrement_num_conn_internal (&css_Conn_rules[CSS_CR_NORMAL_ONLY_IDX]);
+    }
+  else
+    {
+      reserve->num_curr_conn--;
+    }
+  pthread_mutex_unlock (&css_Conn_rule_lock);
+}
+
+/*
+ * css_settle_fold_seat() - settle a fold session's seat once its login knows the user
+ *   return: NO_ERROR, or ER_CSS_CLIENTS_EXCEEDED when the session must be refused
+ *   seat(in/out): the session's seat
+ *   is_dba(in): the user is a member of the DBA group
+ *
+ * A member of the DBA group keeps its reserve seat. Any other user moves to a normal seat given back since its
+ * admission, or gives the reserve seat back and is refused.
+ */
+int
+css_settle_fold_seat (CSS_FOLD_SEAT * seat, bool is_dba)
+{
+  CSS_CONN_RULE_INFO *reserve = &css_Conn_rules[CSS_CR_DBA_RESERVE_IDX];
+  int error = NO_ERROR;
+
+  if (*seat != CSS_FOLD_SEAT_DBA_RESERVE || is_dba)
+    {
+      return NO_ERROR;
+    }
+
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  assert (css_Dba_reserve_admitted > 0 && reserve->num_curr_conn <= css_Dba_reserve_admitted);
+  css_Dba_reserve_admitted--;
+  if (css_Dba_reserve_admitted >= reserve->num_curr_conn)
+    {
+      /* a session of the reserve had been moved to a normal seat: this one takes it */
+      *seat = CSS_FOLD_SEAT_RULE;
+    }
+  else
+    {
+      reserve->num_curr_conn--;
+      *seat = CSS_FOLD_SEAT_NONE;
+      error = ER_CSS_CLIENTS_EXCEEDED;
+    }
+  pthread_mutex_unlock (&css_Conn_rule_lock);
+
+  return error;
+}
+
+/* SSL sessions of users outside the DBA group that wait in the DBA reserve for a normal seat (css_Conn_rule_lock) */
+static int css_Dba_reserve_waiters = 0;
+
+/*
+ * css_fold_seat_wait_begin() - let a session of a user outside the DBA group wait in its reserve seat
+ *   return: false when reserved_dba_clients - 1 sessions wait already, so that a DBA still finds a seat
+ */
+bool
+css_fold_seat_wait_begin (void)
+{
+  bool ok;
+
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  ok = css_Dba_reserve_waiters < css_Conn_rules[CSS_CR_DBA_RESERVE_IDX].max_num_conn - 1;
+  if (ok)
+    {
+      css_Dba_reserve_waiters++;
+    }
+  pthread_mutex_unlock (&css_Conn_rule_lock);
+
+  return ok;
+}
+
+void
+css_fold_seat_wait_end (void)
+{
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  assert (css_Dba_reserve_waiters > 0);
+  css_Dba_reserve_waiters--;
+  pthread_mutex_unlock (&css_Conn_rule_lock);
+}
+
+/*
+ * css_take_moved_fold_seat() - a session in the DBA reserve takes a normal seat given back since its admission
+ *   return: true when it did (*seat is then CSS_FOLD_SEAT_RULE)
+ *   seat(in/out): the session's seat
+ */
+bool
+css_take_moved_fold_seat (CSS_FOLD_SEAT * seat)
+{
+  CSS_CONN_RULE_INFO *reserve = &css_Conn_rules[CSS_CR_DBA_RESERVE_IDX];
+  bool taken = false;
+
+  assert (*seat == CSS_FOLD_SEAT_DBA_RESERVE);
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  if (css_Dba_reserve_admitted > reserve->num_curr_conn)
+    {
+      css_Dba_reserve_admitted--;
+      *seat = CSS_FOLD_SEAT_RULE;
+      taken = true;
+    }
+  pthread_mutex_unlock (&css_Conn_rule_lock);
+
+  return taken;
+}
+
 /*
  * css_free_conn() - destroy all connection related structures, and free conn
  *                   entry, delete from css_Active_conn_anchor list
@@ -884,6 +1064,8 @@ void
 css_free_conn (CSS_CONN_ENTRY * conn)
 {
   CSS_CONN_ENTRY *p, *prev = NULL, *next;
+  BOOT_CLIENT_TYPE client_type;
+  CSS_FOLD_SEAT fold_seat;
   int r;
 
   START_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
@@ -923,9 +1105,13 @@ css_free_conn (CSS_CONN_ENTRY * conn)
       CSS_LOG_STACK ("css_free_conn - not found conn = %p in " CSS_ACTIVE_CONN_MSG, conn, CSS_ACTIVE_CONN_ARGS);
     }
 
+  /* read before css_dealloc_conn returns conn to the LIFO free list */
+  client_type = conn->client_type;
+  fold_seat = conn->fold_seat;
+
   css_shutdown_conn (conn);
   css_dealloc_conn (conn);
-  css_decrement_num_conn (conn->client_type);
+  css_decrement_num_conn_fold (client_type, fold_seat);
 
   END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
 }
@@ -1351,6 +1537,8 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
   CSS_CONN_ENTRY *conn = NULL;
   int error = ER_FAILED;
   int r;
+  bool wake_session = false;
+  int client_id = -1;
 
   if (css_Active_conn_anchor != NULL)
     {
@@ -1364,9 +1552,18 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
 		{
 		  conn->status = CONN_CLOSING;
 
-		  css_request_shutdown_conn (conn,
-					     static_cast < uint8_t >
-					     (cubconn::connection::ignore_level::DONT_IGNORE), false, wait_time);
+		  /* a driver session has no connection worker: its thread reads the driver's socket itself */
+		  if (cubconn::adoption::registry_shutdown_session (tran_index))
+		    {
+		      wake_session = true;
+		      client_id = conn->client_id;
+		    }
+		  else
+		    {
+		      css_request_shutdown_conn (conn,
+						 static_cast < uint8_t >
+						 (cubconn::connection::ignore_level::DONT_IGNORE), false, wait_time);
+		    }
 
 		  error = NO_ERROR;
 		}
@@ -1377,7 +1574,31 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
       END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
     }
 
+  if (wake_session)
+    {
+      css_wake_session_of_tran (tran_index, client_id);
+    }
+
   return error;
+}
+
+/*
+ * css_wake_session_of_tran() - the interrupt and the wake of a session whose socket a kill has shut, or whose client
+ *                              hung up (cas_csql.cpp's csql_hangup_watch)
+ *   tran_index(in): the session's transaction
+ *   client_id(in): the client id of its connection entry
+ *
+ * Note: what the connection worker does when it closes a connection: the session thread is inside a statement, or
+ *       suspended in one, and reads its socket only after it. The interrupt whatever the thread does now: it may
+ *       have read a request it has not entered yet, which no count of running threads sees.
+ */
+void
+css_wake_session_of_tran (int tran_index, int client_id)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+
+  (void) logtb_set_tran_index_interrupt (thread_p, tran_index, true);
+  net_server_wakeup_workers (thread_p, tran_index, client_id);
 }
 
 /*

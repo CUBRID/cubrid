@@ -90,9 +90,16 @@ extern FN_RETURN fn_stream_end (SOCKET sock_fd, int argc, void **argv, T_NET_BUF
 extern FN_RETURN fn_stream_init (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 extern FN_RETURN fn_stream_abort (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 extern FN_RETURN fn_stream_refused (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
+#if defined (SERVER_MODE)
+extern FN_RETURN fn_server_memory_refused (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
+					   T_REQ_INFO * req_info);
+#endif
 extern FN_RETURN fn_stream_read_open (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 				      T_REQ_INFO * req_info);
 extern FN_RETURN fn_stream_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 extern FN_RETURN fn_stream_release (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
+#if defined(SERVER_MODE)
+extern FN_RETURN fn_csql_request (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
+#endif
 
 #endif /* _CAS_FUNCTION_H_ */

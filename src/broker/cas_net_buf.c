@@ -44,9 +44,12 @@
 #include "error_code.h"
 #include "dbtype.h"
 #include "byte_order.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 static int net_buf_realloc (T_NET_BUF * net_buf, int size);
-static int _net_buf_size = INT_DEFAULE_NET_BUF_SIZE;
+/* the session's: in the server each session sets its broker's NET_BUF_SIZE */
+static CAS_TLS int _net_buf_size = INT_DEFAULE_NET_BUF_SIZE;
 
 void
 net_buf_init (T_NET_BUF * net_buf, T_BROKER_VERSION client_version)
@@ -865,7 +868,7 @@ void
 set_net_buf_size ()
 {
   _net_buf_size = (shm_appl == NULL
-		   || shm_appl->net_buf_size <= 0) ? INT_DEFAULE_NET_BUF_SIZE : shm_appl->net_buf_size * ONE_K;
+		   || CAS_SHM_CFG (net_buf_size) <= 0) ? INT_DEFAULE_NET_BUF_SIZE : CAS_SHM_CFG (net_buf_size) * ONE_K;
 
   return;
 }

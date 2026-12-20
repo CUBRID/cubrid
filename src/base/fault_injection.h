@@ -143,6 +143,11 @@ typedef enum
 							 * notification consumer defers its block, and a reclaim
 							 * postpone stops the server */
 
+  /* QUERY MANAGER */
+  FI_TEST_QMGR_EXECUTE_INTERRUPT_CLEARED = 1100000,	/* (FI_INSERTED only) a client half sets an interrupt and clears it
+							 * right before it asks to execute a query, as a path that swallows
+							 * the error would (CBRD-27549) */
+
   /* etc .... */
 
 } FI_TEST_CODE;

@@ -1,0 +1,6 @@
+Ready to kill the following transactions:
+Tran index User name Host name Process id Program name
+---
+ N(ACTIVE) DBA HOST N csql
+---
+Do you wish to proceed ? (Y/N)

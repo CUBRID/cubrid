@@ -47,6 +47,9 @@
 #include "error_manager.h"
 #include "system_parameter.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 static char cubrid_Dir[BROKER_PATH_MAX] = "";
 
 #define NUM_CUBRID_FILE		MAX_CUBRID_FILE

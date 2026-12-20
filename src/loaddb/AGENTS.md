@@ -4,18 +4,17 @@ The `cubrid loaddb` utility: a Bison/Flex grammar for the loaddb object-file for
 
 ## Load Modes
 
-`cubrid loaddb` is an `SA_CS` utility. Its entry function is `loaddb_user ()` in `load_db.c`, which builds into both `libcubridsa` and `libcubridcs`. A change can affect either path, so build and check both.
+`cubrid loaddb` is an `SA_CS` utility. Its entry function is `loaddb_user ()` in `load_db.c`, which builds into both `libcubridsa` and `libcubrid`. A change can affect either path, so build and check both.
 
 - **Standalone** (`-S`, the default; `libcubridsa`): `ldr_sa_load ()` in `load_sa_loader.cpp` parses and loads in the utility process. `ua_Load_Option_Map` (`util_admin.c`) defaults `-S` on, so `cubrid loaddb` runs SA unless `-C` is given.
-- **Client-server** (`-C`; `libcubridcs`): `ldr_server_load ()` in `load_db.c` sends the input to `cub_server`. The server parses it with `load_driver` and loads it in parallel with `load_session`, `load_worker_manager`, and `load_server_loader` (server-only files).
+- **Client-server** (`-C`): a thin command tool (`loaddb_thin ()`); the server runs `loaddb_user ()` on a fold session, and `ldr_server_load ()` parses the input with `load_driver` and loads it in parallel with `load_session`, `load_worker_manager`, and `load_server_loader` (server-only files).
 
-| File | Server (`cubrid/`) | CS (`cs/`) | SA (`sa/`) |
-|------|:--:|:--:|:--:|
-| `load_db.c`, `load_object.c` | — | ✓ | ✓ |
-| `load_common.cpp` | ✓ | ✓ | ✓ |
-| `load_driver.cpp`, `load_class_registry.cpp`, `load_db_value_converter.cpp`, `load_error_handler.cpp`, `load_semantic_helper.cpp` | ✓ | — | ✓ |
-| `load_sa_loader.cpp`, `load_object_table.c` | — | — | ✓ |
-| `load_session.cpp`, `load_worker_manager.cpp`, `load_server_loader.cpp` | ✓ | — | — |
+| File | Server (`cubrid/`) | SA (`sa/`) |
+|------|:--:|:--:|
+| `load_db.c`, `load_object.c`, `load_common.cpp` | ✓ | ✓ |
+| `load_driver.cpp`, `load_class_registry.cpp`, `load_db_value_converter.cpp`, `load_error_handler.cpp`, `load_semantic_helper.cpp` | ✓ | ✓ |
+| `load_sa_loader.cpp`, `load_object_table.c` | — | ✓ |
+| `load_session.cpp`, `load_worker_manager.cpp`, `load_server_loader.cpp` | ✓ | — |
 
 ## Where to Look
 

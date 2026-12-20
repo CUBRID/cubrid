@@ -41,7 +41,14 @@
 #include "schema_manager.h"
 #include "transaction_cl.h"
 #include "util_func.h"
+#if defined (SERVER_MODE)
+#include "server_support.h"
+#else
 #include "client_support.h"
+#include "cas_protocol.h"
+#include "csql.h"
+#include "csql_wire.h"
+#endif
 #include "connection_support.hpp"
 #include "environment_variable.h"
 #include "network_interface_cl.h"
@@ -50,6 +57,9 @@
 #include "mem_block.hpp"
 #include "string_buffer.hpp"
 #include "dbtype.h"
+#include <string>
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define CHKSUM_DEFAULT_LIST_SIZE	10
 #define CHKSUM_MIN_CHUNK_SIZE		100
@@ -75,9 +85,31 @@
       ((ER_IS_SERVER_DOWN_ERROR(err) == true) || \
       ((arg)->cont_on_err == false)))
 
+/* In the server the utility runs for a thin command tool on its session's thread: what the utility keeps is the
+ * thread's, and it prints into the streams of the tool's request (its stdout, its stderr, its utility log). */
+#if defined (SERVER_MODE)
+#define CHKSUM_TLS thread_local
+static thread_local FILE *chksum_Sv_stdout = NULL;
+static thread_local FILE *chksum_Sv_err = NULL;
+static thread_local FILE *chksum_Sv_log = NULL;
+#define CHKSUM_STDOUT chksum_Sv_stdout
+#undef PRINT_AND_LOG_ERR_MSG
+#define PRINT_AND_LOG_ERR_MSG(...) \
+  do {\
+    _Pragma("GCC diagnostic push") \
+    _Pragma("GCC diagnostic ignored \"-Wformat-security\"") \
+    fprintf (chksum_Sv_err, __VA_ARGS__);\
+    fprintf (chksum_Sv_log, __VA_ARGS__);\
+    _Pragma("GCC diagnostic pop") \
+  } while (0)
+#else
+#define CHKSUM_TLS
+#define CHKSUM_STDOUT stdout
+#endif
+
 #define CHKSUM_PRINT_AND_LOG(fp, ...) \
   do {\
-    fprintf(stdout, __VA_ARGS__);\
+    fprintf(CHKSUM_STDOUT, __VA_ARGS__);\
     fprintf(fp, __VA_ARGS__);\
   }while (0)
 
@@ -104,9 +136,9 @@ struct chksum_arg
   dynamic_array *exclude_list;
 };
 
-CHKSUM_RESULT *chksum_Prev_results = NULL;
-char chksum_result_Table_name[SM_MAX_IDENTIFIER_LENGTH];
-char chksum_schema_Table_name[SM_MAX_IDENTIFIER_LENGTH];
+CHKSUM_TLS CHKSUM_RESULT *chksum_Prev_results = NULL;
+CHKSUM_TLS char chksum_result_Table_name[SM_MAX_IDENTIFIER_LENGTH];
+CHKSUM_TLS char chksum_schema_Table_name[SM_MAX_IDENTIFIER_LENGTH];
 
 static int chksum_drop_and_create_checksum_table (void);
 static int chksum_init_checksum_tables (bool resume);
@@ -148,11 +180,12 @@ static int chksum_calculate_checksum (PARSER_CONTEXT * parser, const OID * class
 				      DB_ATTRIBUTE * attributes, PARSER_VARCHAR * lower_bound, int chunk_id,
 				      int chunk_size);
 static int chksum_start (CHKSUM_ARG * chksum_arg);
-static int chksum_report (const char *command_name, const char *database);
+static int chksum_report (FILE * fp, const char *database);
 static int chksum_report_summary (FILE * fp);
 static int chksum_report_diff (FILE * fp);
 static int chksum_report_schema_diff (FILE * fp);
 static void chksum_report_header (FILE * fp, const char *database);
+#if !defined (SERVER_MODE)
 static FILE *chksum_report_open_file (const char *command_name);
 
 
@@ -170,6 +203,7 @@ chksum_report_open_file (const char *command_name)
 
   return fp;
 }
+#endif /* !SERVER_MODE */
 
 static void
 chksum_report_header (FILE * fp, const char *database)
@@ -528,14 +562,12 @@ chksum_report_summary (FILE * fp)
 }
 
 static int
-chksum_report (const char *command_name, const char *database)
+chksum_report (FILE * fp, const char *database)
 {
-  FILE *fp;
   char err_msg[LINE_MAX];
   char *missing_table = NULL;
   int error = NO_ERROR;
 
-  fp = chksum_report_open_file (command_name);
   if (fp == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CHKSUM_GENERIC_ERR, 2, "Failed to open a report file", ER_FAILED);
@@ -579,7 +611,6 @@ chksum_report (const char *command_name, const char *database)
 
 exit:
   fflush (fp);
-  fclose (fp);
 
   return error;
 }
@@ -823,6 +854,7 @@ chksum_get_prev_checksum_results (void)
   if (chksum_Prev_results != NULL)
     {
       chksum_free_results (chksum_Prev_results);
+      chksum_Prev_results = NULL;
     }
 
   snprintf (query_buf, sizeof (query_buf),
@@ -2096,6 +2128,7 @@ exit:
   if (chksum_Prev_results != NULL)
     {
       chksum_free_results (chksum_Prev_results);
+      chksum_Prev_results = NULL;
     }
 
   if (error == NO_ERROR)
@@ -2110,6 +2143,7 @@ exit:
   return error;
 }
 
+#if !defined (SERVER_MODE)
 /*
  * checksumdb() - checksumdb main routine
  *   return: EXIT_SUCCESS/EXIT_FAILURE
@@ -2124,7 +2158,6 @@ checksumdb (UTIL_FUNCTION_ARG * arg)
 
   return EXIT_FAILURE;
 #else /* WINDOWS */
-#if defined (CS_MODE)
   UTIL_ARG_MAP *arg_map = arg->arg_map;
   char er_msg_file[PATH_MAX];
   const char *database_name = NULL;
@@ -2135,7 +2168,7 @@ checksumdb (UTIL_FUNCTION_ARG * arg)
   char *excl_class_file = NULL;
   char *checksum_table = NULL;
   bool report_only = false;
-  HA_SERVER_STATE ha_state = HA_SERVER_STATE_NA;
+  FILE *report_fp = NULL;
   int error = NO_ERROR;
   int i = 0;
   const char *dba_password = NULL;
@@ -2302,75 +2335,69 @@ begin:
   snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", database_name, arg->command_name);
   er_init (er_msg_file, ER_NEVER_EXIT);
 
-  /* initialize system parameters */
-  if (sysprm_load_and_init (database_name, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
+  if (arg->thin)
     {
-      util_log_write_errid (MSGCAT_UTIL_GENERIC_SERVICE_PROPERTY_FAIL);
-      error = ER_FAILED;
-      goto error_exit;
-    }
+      const int int_args[CAS_CSQL_UTILITY_INT_ARGS] = {
+	report_only, chksum_arg.chunk_size, chksum_arg.sleep_msecs, chksum_arg.timeout_msecs, chksum_arg.resume,
+	chksum_arg.cont_on_err, chksum_arg.schema_only,
+	chksum_arg.include_list != NULL ? 1 : chksum_arg.exclude_list != NULL ? 2 : 0
+      };
+      const char *str_args[CAS_CSQL_UTILITY_STR_ARGS] = { database_name, chksum_result_Table_name, NULL };
+      std::string tables;
 
-  error = util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY);
-  if (error != NO_ERROR)
-    {
-      fprintf (stderr, "%s\n", db_error_string (3));
-      goto error_exit;
-    }
-
-  db_set_lock_timeout (-1);
-  db_set_isolation (TRAN_REPEATABLE_READ);
-
-  /* initialize system parameters */
-  if (sysprm_load_and_init (database_name, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
-    {
-      (void) db_shutdown ();
-
-      error = ER_FAILED;
-      goto error_exit;
-    }
-
-  if (report_only == true)
-    {
-      error = chksum_report (arg->command_name, database_name);
-    }
-  else
-    {
-      ha_state = css_ha_server_state ();
-      if (ha_state != HA_SERVER_STATE_ACTIVE)
+      list = chksum_arg.include_list != NULL ? chksum_arg.include_list : chksum_arg.exclude_list;
+      for (i = 0; list != NULL && i < da_size (list); i++)
 	{
-	  PRINT_AND_LOG_ERR_MSG (msgcat_message
-				 (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_CHECKSUMDB, CHECKSUMDB_MSG_MUST_RUN_ON_ACTIVE),
-				 database_name, css_ha_server_state_string (ha_state));
+	  da_get (list, i, table_in_list);
+	  tables.append (table_in_list).push_back ('\n');
+	}
+      str_args[2] = tables.c_str ();
 
-	  (void) db_shutdown ();
+      /* the server runs the utility: it prints the report for the tool's stdout and for the report file */
+      csql_wire_set_utility (arg->command_name, true);
+      csql_Output_fp = NULL;
+      csql_Error_fp = stderr;
+      csql_Pager_cmd[0] = '\0';
+      if (csql_wire_connect (database_name, "DBA", (dba_password != NULL && dba_password[0] != '\0')
+			     ? dba_password : NULL, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
+	{
+	  char *msg = NULL;
 
-	  error = ER_FAILED;
+	  (void) csql_wire_last_error (&msg);
+	  fprintf (stderr, "%s\n", msg != NULL ? msg : "");
+	  goto error_exit;
+	}
+      if (report_only)
+	{
+	  report_fp = chksum_report_open_file (arg->command_name);
+	  csql_Output_fp = report_fp;
+	}
+      error = (report_only && report_fp == NULL) ? EXIT_FAILURE : csql_wire_utility (int_args, str_args);
+      csql_wire_disconnect ();
+      if (report_fp != NULL)
+	{
+	  fclose (report_fp);
+	}
+      if (error != EXIT_SUCCESS)
+	{
 	  goto error_exit;
 	}
 
-      error = chksum_start (&chksum_arg);
+      if (chksum_arg.include_list != NULL)
+	{
+	  da_destroy (chksum_arg.include_list);
+	}
+      if (chksum_arg.exclude_list != NULL)
+	{
+	  da_destroy (chksum_arg.exclude_list);
+	}
+      return EXIT_SUCCESS;
     }
 
-  if (error != NO_ERROR)
-    {
-      (void) db_shutdown ();
-
-      goto error_exit;
-    }
-
-  if (chksum_arg.include_list != NULL)
-    {
-      da_destroy (chksum_arg.include_list);
-    }
-
-  if (chksum_arg.exclude_list != NULL)
-    {
-      da_destroy (chksum_arg.exclude_list);
-    }
-
-  (void) db_shutdown ();
-
-  return EXIT_SUCCESS;
+  PRINT_AND_LOG_ERR_MSG (msgcat_message
+			 (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_CHECKSUMDB, CHECKSUMDB_MSG_NOT_IN_STANDALONE),
+			 basename (arg->argv0));
+  goto error_exit;
 
 print_checksumdb_usage:
   fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_CHECKSUMDB, CHECKSUMDB_MSG_USAGE),
@@ -2389,13 +2416,114 @@ error_exit:
     }
 
   return EXIT_FAILURE;
-#else /* CS_MODE */
-  PRINT_AND_LOG_ERR_MSG (msgcat_message
-			 (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_CHECKSUMDB, CHECKSUMDB_MSG_NOT_IN_STANDALONE),
-			 basename (arg->argv0));
-
-error_exit:
-  return EXIT_FAILURE;
-#endif /* !CS_MODE */
 #endif /* !WINDOWS */
 }
+#endif /* !SERVER_MODE */
+
+#if defined (SERVER_MODE)
+/*
+ * chksum_server_request () - run checksumdb for a thin command tool, on its session's thread
+ *   return: the utility's exit status
+ *   iv(in): report only, chunk size, sleep and timeout in msecs, resume, continue on error, schema only,
+ *           what the list of tables is (1: the ones to include, 2: to exclude, 0: none)
+ *   sv(in): the database's name, the checksum table's name, the tables of the list, a line each
+ *   out(in): the tool's report file
+ *   std(in): the tool's stdout
+ *   err(in): the tool's stderr
+ *   log(in): the tool's utility log
+ */
+int
+chksum_server_request (const int *iv, const char *const *sv, FILE * out, FILE * std, FILE * err, FILE * log)
+{
+  CHKSUM_ARG chksum_arg;
+  dynamic_array *list = NULL;
+  char table_in_list[SM_MAX_IDENTIFIER_LENGTH];
+  HA_SERVER_STATE ha_state;
+  const char *tables, *end;
+  int error = NO_ERROR;
+
+  chksum_Sv_stdout = std;
+  chksum_Sv_err = err;
+  chksum_Sv_log = log;
+
+  memset (&chksum_arg, 0, sizeof (CHKSUM_ARG));
+  chksum_arg.chunk_size = iv[1];
+  chksum_arg.sleep_msecs = MAX (iv[2], 0);
+  chksum_arg.timeout_msecs = MAX (iv[3], 0);
+  chksum_arg.resume = iv[4] != 0;
+  chksum_arg.cont_on_err = iv[5] != 0;
+  chksum_arg.schema_only = iv[6] != 0;
+
+  /* the tool's own checks, for a request that did not come from it */
+  if ((iv[0] == 0 && chksum_arg.chunk_size < CHKSUM_MIN_CHUNK_SIZE)
+      || snprintf (chksum_result_Table_name, SM_MAX_IDENTIFIER_LENGTH, "%s", sv[1]) >= SM_MAX_IDENTIFIER_LENGTH
+      || snprintf (chksum_schema_Table_name, SM_MAX_IDENTIFIER_LENGTH, "%s%s", sv[1],
+		   CHKSUM_SCHEMA_TABLE_SUFFIX) >= SM_MAX_IDENTIFIER_LENGTH || sv[1][0] == '\0')
+    {
+      error = ER_FAILED;
+      goto end;
+    }
+
+  if (iv[7] != 0)
+    {
+      list = da_create (CHKSUM_DEFAULT_LIST_SIZE, SM_MAX_IDENTIFIER_LENGTH);
+      for (tables = sv[2]; list != NULL && (end = strchr (tables, '\n')) != NULL; tables = end + 1)
+	{
+	  memset (table_in_list, 0, sizeof (table_in_list));
+	  memcpy (table_in_list, tables, MIN ((size_t) (end - tables), sizeof (table_in_list) - 1));
+	  if (da_add (list, table_in_list) != NO_ERROR)
+	    {
+	      da_destroy (list);
+	      list = NULL;
+	    }
+	}
+      if (list == NULL)
+	{
+	  error = ER_FAILED;
+	  goto end;
+	}
+      if (iv[7] == 1)
+	{
+	  chksum_arg.include_list = list;
+	}
+      else
+	{
+	  chksum_arg.exclude_list = list;
+	}
+    }
+
+  db_set_lock_timeout (-1);
+  db_set_isolation (TRAN_REPEATABLE_READ);
+
+  if (iv[0] != 0)
+    {
+      error = chksum_report (out, sv[0]);
+    }
+  else
+    {
+      ha_state = css_ha_server_state ();
+      if (ha_state != HA_SERVER_STATE_ACTIVE)
+	{
+	  PRINT_AND_LOG_ERR_MSG (msgcat_message
+				 (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_CHECKSUMDB, CHECKSUMDB_MSG_MUST_RUN_ON_ACTIVE),
+				 sv[0], css_ha_server_state_string (ha_state));
+	  error = ER_FAILED;
+	}
+      else
+	{
+	  error = chksum_start (&chksum_arg);
+	}
+    }
+
+end:
+  if (list != NULL)
+    {
+      da_destroy (list);
+    }
+  chksum_free_results (chksum_Prev_results);
+  chksum_Prev_results = NULL;
+  chksum_Sv_stdout = chksum_Sv_err = chksum_Sv_log = NULL;
+
+  return error == NO_ERROR ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+#endif /* SERVER_MODE */

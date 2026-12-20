@@ -563,7 +563,7 @@ TEST_F (OosSqlVisibleVersion, ClientFetchRetryAreaLeavesRoomForObjectDescriptor)
   const int oneobj = static_cast<int> (sizeof (LC_COPYAREA_ONEOBJ));
   const int target = ((pages * network_page - manyobjs) / MAX_ALIGNMENT) * MAX_ALIGNMENT;
   int length = expanded_length ();
-  for (int attempt = 0; attempt < 4 && DB_ALIGN (length, MAX_ALIGNMENT) != target; attempt++)
+  for (int attempt = 0; attempt < 4 && (int) DB_ALIGN (length, MAX_ALIGNMENT) != target; attempt++)
     {
       ASSERT_GT (length, 0);
       payload_bytes += target - length;

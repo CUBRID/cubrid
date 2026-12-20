@@ -414,6 +414,7 @@ extern bool hb_is_registered_process (CSS_CONN_ENTRY * conn, char *args);
 extern void hb_register_new_process (CSS_CONN_ENTRY * conn);
 extern void hb_resource_receive_changemode (CSS_CONN_ENTRY * conn);
 extern void hb_resource_receive_get_eof (CSS_CONN_ENTRY * conn);
+extern void hb_resource_receive_group_notice (CSS_CONN_ENTRY * conn);
 
 extern int hb_check_request_eligibility (SOCKET sd);
 extern void hb_start_deactivate_server_info (void);
@@ -423,6 +424,13 @@ extern bool hb_is_deactivation_ready (void);
 extern void hb_finish_deactivate_server_info (void);
 
 extern int hb_start_util_process (char *args);
+
+extern int hb_local_group_start (const char *args);
+extern bool hb_local_group_is_registered (const char *args);
+extern void hb_local_group_stop (const char *args);
+extern void hb_local_group_notice (CSS_CONN_ENTRY * conn);
+extern void hb_local_group_server_gone (CSS_CONN_ENTRY * conn);
+extern bool hb_local_group_has_conn (CSS_CONN_ENTRY * conn);
 
 extern void hb_enable_er_log (void);
 extern void hb_disable_er_log (int reason, const char *msg_fmt, ...) __attribute__ ((format (printf, 2, 3)));

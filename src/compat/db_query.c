@@ -42,6 +42,13 @@
 #include "network_interface_cl.h"
 #include "transaction_cl.h"
 #include "dbtype.h"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define DB_OID_INCLUDED(r)      ((r)->oid_included == true)
 #define DB_INVALID_INDEX(i,cnt) ((i) < 0 || (i) >= (cnt))
@@ -69,6 +76,12 @@ struct alloc_resource
   DB_QUERY_RESULT *free_qres_list;	/* list of free query entry structures */
 };
 
+#if defined (SERVER_MODE)
+/* the session's db_cl_context (db.h): one session's commit ends only its own results */
+#define Qres_table (csc_db ()->qres_table)
+#define db_Execution_plan (csc_db ()->execution_plan)
+#define db_Execution_plan_length (csc_db ()->execution_plan_length)
+#else /* SERVER_MODE */
 /* query result table of the connection; per connection (thread-local) for multiple connections, because the
  * end of a transaction ends the results in it (db_clear_client_query_result ()) */
 static CUB_THREAD_LOCAL struct
@@ -84,6 +97,7 @@ static CUB_THREAD_LOCAL struct
   {
   0, 0, (DB_QUERY_RESULT *) NULL}
 };				/* query result table */
+#endif /* !SERVER_MODE */
 
 static const int QP_QRES_LIST_INIT_CNT = 10;
 			       /* query result list initial cnt */
@@ -91,8 +105,12 @@ static const float QP_QRES_LIST_INC_RATE = 1.25f;
 			   /* query result list increment ratio */
 
 /* execution plan of the last query of the connection */
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL char *db_Execution_plan = NULL;
+#endif
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL int db_Execution_plan_length = -1;
+#endif
 
 static DB_QUERY_RESULT *allocate_query_result (void);
 static void free_query_result (DB_QUERY_RESULT * q_res);
@@ -1443,13 +1461,13 @@ db_clear_client_query_result (int notify_server, bool end_holdable)
     }
 }
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+#if defined (SERVER_MODE)
 /*
  * db_final_client_query_result () - end the remaining query results and free the query result table of the
  *				     connection of this thread
  * return : none
  *
- * Note: Called when a sub-client is shut down, after its connection is closed and before its workspace is finalized
+ * Note: Called when a fold session's client state is torn down (csc_teardown), before its workspace is finalized
  *       (the values of the results are freed with the memory areas of the workspace).
  *       The results still open (e.g., holdable ones, ones not ended by db_query_end (), or ones of a transaction
  *       not ended because nothing was updated) are ended here; the caller must not use them any more.
@@ -3890,12 +3908,8 @@ db_query_plan_dump_fp_open ()
 	}
     }
 
-  if (query_Plan_dump_fp == NULL)
-    {
-      query_Plan_dump_fp = stdout;
-    }
-
-  return query_Plan_dump_fp;
+  /* stdout is not kept: in the server it names the stream of the request that prints (a csql's, a SQL_LOG2 file) */
+  return db_query_get_plan_dump_fp ();
 }
 
 /*

@@ -1875,7 +1875,11 @@
 #define ER_LOG_2PC_FORGOTTEN                        -1451
 #define ER_LOG_2PC_BRANCH_IN_USE                    -1452
 
-#define ER_LAST_ERROR                               -1453
+#define ER_SESSION_MEMORY_HARD_LIMIT                -1453
+#define ER_SERVER_MEMORY_LIMIT                      -1454
+#define ER_CRASH_BLOCKED_STATEMENT                  -1455
+
+#define ER_LAST_ERROR                               -1456
 
 /*
  * CAUTION!

@@ -27,6 +27,9 @@
 
 #include "query_rewrite.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 
 /*
  * qo_push_limit_to_union () - push limit on union query

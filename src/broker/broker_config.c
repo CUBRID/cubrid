@@ -258,8 +258,12 @@ const char *broker_keywords[] = {
   "SLOW_LOG_DIR",
   "SQL_LOG",
   "SQL_LOG_MAX_SIZE",
+  "SQL_LOG_USER",
+  "SQL_LOG_CLIENT_IP",
   "SERVICE",
   "SSL",
+  "DIRECT_HANDOFF",
+  "DIRECT_HANDOFF_SSL_DB",
 #if defined (FOR_ODBC_GATEWAY)
   "CGW_LINK_SERVER",
   "CGW_LINK_SERVER_IP",
@@ -663,6 +667,22 @@ broker_config_read_internal (const char *conf_file, T_BROKER_INFO * br_info, int
 	  errcode = PARAM_BAD_VALUE;
 	  goto conf_error;
 	}
+
+      INI_GETSTR_CHK (s, ini, sec_name, "DIRECT_HANDOFF", "OFF", &lineno);
+      br_info[num_brs].direct_handoff = conf_get_value_table_on_off (s);
+      if (br_info[num_brs].direct_handoff < 0)
+	{
+	  errcode = PARAM_BAD_VALUE;
+	  goto conf_error;
+	}
+
+      INI_GETSTR_CHK (s, ini, sec_name, "DIRECT_HANDOFF_SSL_DB", "", &lineno);
+      if (strlen (s) >= sizeof (br_info[num_brs].direct_handoff_ssl_db))
+	{
+	  errcode = PARAM_BAD_VALUE;
+	  goto conf_error;
+	}
+      strcpy (br_info[num_brs].direct_handoff_ssl_db, s);
 #if defined (FOR_ODBC_GATEWAY)
       INI_GETSTR_CHK (s, ini, sec_name, "CGW_LINK_SERVER", DEFAULT_EMPTY_STRING, &lineno);
       strcpy (br_info[num_brs].cgw_link_server, s);
@@ -863,6 +883,22 @@ broker_config_read_internal (const char *conf_file, T_BROKER_INFO * br_info, int
 	  errcode = PARAM_BAD_VALUE;
 	  goto conf_error;
 	}
+
+      INI_GETSTR_CHK (s, ini, sec_name, "SQL_LOG_USER", DEFAULT_EMPTY_STRING, &lineno);
+      if (strlen (s) >= SQL_LOG_LIST_MAX)
+	{
+	  errcode = PARAM_BAD_VALUE;
+	  goto conf_error;
+	}
+      strcpy (br_info[num_brs].sql_log_user, s);
+
+      INI_GETSTR_CHK (s, ini, sec_name, "SQL_LOG_CLIENT_IP", DEFAULT_EMPTY_STRING, &lineno);
+      if (strlen (s) >= SQL_LOG_LIST_MAX)
+	{
+	  errcode = PARAM_BAD_VALUE;
+	  goto conf_error;
+	}
+      strcpy (br_info[num_brs].sql_log_client_ip, s);
 
       INI_GETSTR_CHK (s, ini, sec_name, "SLOW_LOG", "ON", &lineno);
       br_info[num_brs].slow_log_mode = conf_get_value_table_on_off (s);
@@ -1277,6 +1313,15 @@ broker_config_read_internal (const char *conf_file, T_BROKER_INFO * br_info, int
 	  goto conf_error;
 	}
 
+#if !defined (WINDOWS)
+      /* there is no CAS process on UNIX: a broker hands every connection to its database's server.  A gateway
+       * keeps its own processes. */
+      if (br_info[num_brs].appl_server == APPL_SERVER_CAS && br_info[num_brs].shard_flag == OFF)
+	{
+	  br_info[num_brs].direct_handoff = ON;
+	}
+#endif
+
       num_brs++;
     }
 
@@ -1349,6 +1394,21 @@ broker_config_read_internal (const char *conf_file, T_BROKER_INFO * br_info, int
 		  PRINTERROR ("config error, %s, SHARD_DB_NAME\n", br_info[i].name);
 		  error_flag = TRUE;
 		}
+	    }
+
+#if !defined (WINDOWS)
+	  /* a broker has no CAS processes to hand a shard's connections to */
+	  if (br_info[i].shard_flag == ON)
+	    {
+	      PRINTERROR ("config error, %s, SHARD is not supported\n", br_info[i].name);
+	      error_flag = TRUE;
+	    }
+#endif
+	  /* a gateway keeps its own processes */
+	  if (br_info[i].direct_handoff == ON && br_info[i].appl_server != APPL_SERVER_CAS)
+	    {
+	      PRINTERROR ("config error, %s, DIRECT_HANDOFF requires APPL_SERVER=CAS\n", br_info[i].name);
+	      error_flag = TRUE;
 	    }
 	}			/* end for (i) */
     }				/* end if (admin_flag) */
@@ -1666,6 +1726,11 @@ broker_config_dump (FILE * fp, const T_BROKER_INFO * br_info, int num_broker, in
 #endif
       fprintf (fp, "APPL_SERVER_SHM_ID\t=%x\n", br_info[i].appl_server_shm_id);
       fprintf (fp, "SSL\t\t\t=%s\n", br_info[i].use_SSL ? "ON" : "OFF");
+      fprintf (fp, "DIRECT_HANDOFF\t\t=%s\n", br_info[i].direct_handoff ? "ON" : "OFF");
+      if (br_info[i].direct_handoff_ssl_db[0] != '\0')
+	{
+	  fprintf (fp, "DIRECT_HANDOFF_SSL_DB\t=%s\n", br_info[i].direct_handoff_ssl_db);
+	}
       fprintf (fp, "APPL_SERVER_MAX_SIZE\t=%d\n", br_info[i].appl_server_max_size / ONE_K);
       fprintf (fp, "SESSION_TIMEOUT\t\t=%d\n", br_info[i].session_timeout);
       fprintf (fp, "LOG_DIR\t\t\t=%s\n", br_info[i].log_dir);
@@ -1682,6 +1747,8 @@ broker_config_dump (FILE * fp, const T_BROKER_INFO * br_info, int num_broker, in
 	{
 	  fprintf (fp, "SQL_LOG\t\t\t=%s\n", tmp_str);
 	}
+      fprintf (fp, "SQL_LOG_USER\t\t=%s\n", br_info[i].sql_log_user);
+      fprintf (fp, "SQL_LOG_CLIENT_IP\t=%s\n", br_info[i].sql_log_client_ip);
       tmp_str = get_conf_string (br_info[i].slow_log_mode, tbl_on_off);
       if (tmp_str)
 	{

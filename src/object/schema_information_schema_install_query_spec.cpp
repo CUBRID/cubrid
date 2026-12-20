@@ -29,6 +29,9 @@
 
 #include <cstdio>
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /* CUBRID does not currently support column privilege.
  * This view returns empty results until column privilege support is implemented.
  */
