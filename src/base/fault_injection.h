@@ -71,6 +71,10 @@ typedef enum
   FI_TEST_FILE_IO_WRITE_PARTS1 = 100101,
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
 
+  /* PAGE BUFFER (100200 ~ 100299) */
+  FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
+						 * it took the page's oldest unflushed LSA and before it writes */
+
   /* FILE MANAGER */
   FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER = 200000,	/* unused */
   FI_TEST_FILE_MANAGER_DESTROY_HOLD = 200001,	/* hold a destroy after its pages are discarded, before its sectors are freed */

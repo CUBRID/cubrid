@@ -894,6 +894,8 @@ enum
 static VPID pgbuf_Fi_write_hold_vpid = VPID_INITIALIZER;
 /* *INDENT-OFF* */
 static std::atomic<int> pgbuf_Fi_write_hold_state (PGBUF_FI_WRITE_HOLD_NONE);
+/* FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD: true once the page flush thread took its hold; it holds only once */
+static std::atomic<bool> pgbuf_Fi_page_flush_hold_taken (false);
 /* *INDENT-ON* */
 #endif /* !NDEBUG */
 
@@ -1261,6 +1263,8 @@ STATIC_INLINE int pgbuf_bcb_flush_with_wal (THREAD_ENTRY * thread_p, PGBUF_BCB *
 					    bool * is_bcb_locked) __attribute__ ((ALWAYS_INLINE));
 #if !defined (NDEBUG)
 static void pgbuf_fi_hold_write (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr);
+static void pgbuf_fi_hold_page_flush (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr, const FILEIO_PAGE * iopage,
+				      const LOG_LSA * oldest_unflush_lsa);
 #endif /* !NDEBUG */
 static void pgbuf_wake_flush_waiters (THREAD_ENTRY * thread_p, PGBUF_BCB * bcb);
 STATIC_INLINE bool pgbuf_is_exist_blocked_reader_writer (PGBUF_BCB * bufptr) __attribute__ ((ALWAYS_INLINE));
@@ -12022,6 +12026,10 @@ copy_unflushed_lsa:
 
 #if !defined (NDEBUG)
       pgbuf_fi_hold_write (thread_p, bufptr);
+      if (is_page_flush_thread && !is_temp)
+	{
+	  pgbuf_fi_hold_page_flush (thread_p, bufptr, iopage, &oldest_unflush_lsa);
+	}
 #endif /* !NDEBUG */
       perfmon_inc_stat (thread_p, PSTAT_PB_NUM_IOWRITES);
       if (fileio_write (thread_p, fileio_get_volume_descriptor (bufptr->vpid.volid), iopage, bufptr->vpid.pageid,
@@ -12176,6 +12184,41 @@ pgbuf_fi_hold_write (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr)
 		VPID_AS_ARGS (&bufptr->vpid));
   (void) FI_TEST_ARG (thread_p, FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD, &hold_seconds, FI_INIT_STATE);
   pgbuf_Fi_write_hold_state.store (PGBUF_FI_WRITE_HOLD_NONE);
+}
+
+/*
+ * pgbuf_fi_hold_page_flush () - stop the first write of a heap page by the page flush thread for 60 seconds, after it
+ *                               took the oldest unflushed LSA of the page and before it writes the copy
+ *                               (FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD)
+ *
+ * return        : void
+ * thread_p (in) : thread entry
+ * bufptr (in)   : the BCB that the caller writes, flushing and unlocked
+ * iopage (in)   : the copy of the page that the caller writes
+ * oldest_unflush_lsa (in) : the oldest unflushed LSA that the caller took out of the page
+ *
+ *  Note: a page without a logged change, such as one that only the bestspace checkpoint changed, is not held.
+ */
+static void
+pgbuf_fi_hold_page_flush (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr, const FILEIO_PAGE * iopage,
+			  const LOG_LSA * oldest_unflush_lsa)
+{
+  bool taken = false;
+  int hold_seconds = 60;
+
+  if (!FI_INSERTED (FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD) || iopage->prv.ptype != PAGE_HEAP
+      || LSA_ISNULL (oldest_unflush_lsa) || pgbuf_Fi_page_flush_hold_taken.load ()
+      || !pgbuf_Fi_page_flush_hold_taken.compare_exchange_strong (taken, true))
+    {
+      return;
+    }
+
+  er_log_debug (ARG_FILE_LINE,
+		"pgbuf_bcb_flush_with_wal: the page flush thread holds the write of page %d|%d, oldest unflushed LSA %lld|%d\n",
+		VPID_AS_ARGS (&bufptr->vpid), LSA_AS_ARGS (oldest_unflush_lsa));
+  (void) FI_TEST_ARG (thread_p, FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD, &hold_seconds, FI_INIT_STATE);
+  er_log_debug (ARG_FILE_LINE, "pgbuf_bcb_flush_with_wal: the page flush thread releases the write of page %d|%d\n",
+		VPID_AS_ARGS (&bufptr->vpid));
 }
 #endif /* !NDEBUG */
 
