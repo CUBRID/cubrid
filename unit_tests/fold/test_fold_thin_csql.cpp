@@ -382,6 +382,33 @@ TEST_F (FoldThinCsql, ServerStopsMidFileStatementReportsLineAndServerDown)
   ASSERT_NO_FATAL_FAILURE (R ().start_broker (brokers (R ())));
 }
 
+// A server stop while a piped local csql is idle between statements reports -111 exactly once (bug_bts_9010).
+TEST_F (FoldThinCsql, ServerStopsWhileIdleReportsServerDownOnce)
+{
+  std::string out;
+  const std::string cmd = "(echo 'SELECT 1;'; sleep 3; echo 'SELECT 2;') | csql -u dba '" + R ().db + "'";
+  const pid_t client = R ().spawn ({"/bin/bash", "-c", cmd}, out);
+  ASSERT_GT (client, 0);
+  usleep (1000 * 1000);
+  R ().stop_broker ();
+  R ().stop_server ();
+  const int rc = root::wait (client);
+  const std::string text = read_file (out);
+  const std::string needle = "Your transaction has been aborted by the system due to server failure or mode change.";
+  size_t count = 0;
+  size_t pos = 0;
+  while ((pos = text.find (needle, pos)) != std::string::npos)
+    {
+      count++;
+      pos += needle.size ();
+    }
+  EXPECT_NE (rc, 0) << text;
+  EXPECT_EQ (count, 1u) << text;
+  EXPECT_NE (text.find ("Exiting ..."), std::string::npos) << text;
+  ASSERT_NO_FATAL_FAILURE (R ().start_server ());
+  ASSERT_NO_FATAL_FAILURE (R ().start_broker (brokers (R ())));
+}
+
 int
 main (int argc, char **argv)
 {

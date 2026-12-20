@@ -2624,19 +2624,25 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 
   if (status < 0)
     {
-      int err_line_no = 0;
-
-      if (first_line_no > 0)
+      /* A connection already closed before the request started (e.g. server stopped while idle)
+       * is reported once via csql_check_server_down; a drop mid-statement prints the statement's
+       * line prefix and error first, then exits via csql_check_server_down. */
+      if (!csql_wire_lost_before_send () || csql_wire_last_error (NULL) != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED)
 	{
-	  err_line_no = (csql_Is_interactive || csql_edit_contents_get_start_line () <= 0) ? 1 : first_line_no;
-	}
-      else if (type == STRING_INPUT)
-	{
-	  err_line_no = 1;
-	}
+	  int err_line_no = 0;
 
-      csql_display_csql_err (err_line_no, 0);
-      fflush (csql_Error_fp);
+	  if (first_line_no > 0)
+	    {
+	      err_line_no = (csql_Is_interactive || csql_edit_contents_get_start_line () <= 0) ? 1 : first_line_no;
+	    }
+	  else if (type == STRING_INPUT)
+	    {
+	      err_line_no = 1;
+	    }
+
+	  csql_display_csql_err (err_line_no, 0);
+	  fflush (csql_Error_fp);
+	}
       csql_check_server_down ();
       csql_Num_failures = 1;
       return 1;

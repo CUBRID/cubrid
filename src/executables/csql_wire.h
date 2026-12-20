@@ -49,6 +49,7 @@ extern "C"
   extern int csql_wire_connect_cdc (const char *host, int port, const char *db, const char *user, const char *passwd);
   extern int csql_wire_cdc (int op, const char *request, int request_size, char **answer, int *answer_size);
   extern bool csql_wire_is_connected (void);
+  extern bool csql_wire_lost_before_send (void);
 
 /* last wire/server error: returns the error code (0 if none) and copies the
  * server message when msg_buf is given */

@@ -99,6 +99,7 @@ static int wire_Err_code = 0;
 static char wire_Err_msg[WIRE_ERR_MSG_MAX];
 static bool wire_Prompt_password = false;
 static bool wire_Tran_dirty = false;
+static bool wire_Lost_before_send = false;
 
 static bool wire_Time_on = true;
 static bool wire_Echo_on = false;
@@ -1012,6 +1013,7 @@ csql_wire_connect (const char *db_name, const char *user_name, const char *passw
   wire_set_error (0, NULL);
   wire_Prompt_password = false;
   wire_Tran_dirty = false;
+  wire_Lost_before_send = false;
 
   if (db_name == NULL || db_name[0] == '\0')
     {
@@ -1148,6 +1150,7 @@ void
 csql_wire_disconnect (void)
 {
   db_Connect_status = DB_CONNECTION_STATUS_NOT_CONNECTED;
+  wire_Lost_before_send = false;
   wire_close_fd ();
 }
 
@@ -1155,6 +1158,12 @@ bool
 csql_wire_is_connected (void)
 {
   return wire_Fd >= 0;
+}
+
+bool
+csql_wire_lost_before_send (void)
+{
+  return wire_Lost_before_send;
 }
 
 int
@@ -1428,10 +1437,12 @@ wire_roundtrip (wire_body * b, bool replay)
   int status = ER_FAILED;
 
   wire_set_error (NO_ERROR, NULL);
+  wire_Lost_before_send = false;
   if (wire_Fd < 0 || wire_peer_closed ())
     {
       /* a request after the connection was lost, or after the server closed it while idle
        * (server stop): the fat client's server-down abort */
+      wire_Lost_before_send = true;
       wire_close_fd ();
       wire_set_error (ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED,
 		      msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR,
