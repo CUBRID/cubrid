@@ -90,9 +90,15 @@ static CUB_THREAD_LOCAL int tm_Tran_schema_undo_epoch = 0;
 /* a statement failed after its changes were made, and they were not undone: the transaction must not commit.
  * The error it failed with, or NO_ERROR. */
 static CUB_THREAD_LOCAL int tm_Tran_rollback_required_by = NO_ERROR;
+/* the transaction is prepared for 2PC (a successful prepare, or a 2PC attach): it takes no change until its commit
+ * or rollback (ER_LOG_2PC_PREPARED_ONLY_END) */
+static CUB_THREAD_LOCAL bool tm_Tran_2pc_prepared = false;
 /* the number of user savepoints when tm_Tran_rollback_required_by was set; a rollback to one of them undoes the
  * statement. See tran_abort_upto_user_savepoint (). */
 static CUB_THREAD_LOCAL int tm_Tran_rollback_required_savepoints = 0;
+/* the number of user savepoints when a 2PC prepare ran the BEFORE COMMIT triggers; it holds while
+ * tr_commit_triggers_have_run (). A rollback to one of them undoes what the triggers did. */
+static CUB_THREAD_LOCAL int tm_Tran_commit_triggers_savepoints = 0;
 
 static int tran_set_failed_stmt_error (void);
 static int tran_count_user_savepoints (void);
@@ -343,10 +349,24 @@ tran_commit (bool retain_lock)
   /* tell the schema manager to flush any transaction caches */
   sm_transaction_boundary ();
 
-  error_code = tran_flush_to_commit ();
-  if (error_code != NO_ERROR)
+  if (tm_Tran_2pc_prepared)
     {
-      return error_code;
+      /* nothing is flushed into a prepared transaction: what is dirty was left by a statement refused after the
+       * prepare (e.g. a DROP whose check marked the class), and the flush would refuse the commit too */
+#if defined(SA_MODE)
+      ws_clear ();
+#else /* SA_MODE */
+      ws_abort_mops (false);
+      ws_filter_dirty ();
+#endif /* SA_MODE */
+    }
+  else
+    {
+      error_code = tran_flush_to_commit ();
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
     }
 
   if (tran_was_latest_query_aborted ())
@@ -466,6 +486,7 @@ tran_commit (bool retain_lock)
     }
 
   tm_Tran_rep_read_lock = NULL_LOCK;
+  tm_Tran_2pc_prepared = false;
 
   tran_reset_latest_query_status ();
 
@@ -526,6 +547,7 @@ tran_abort (void)
   /* free the local list of savepoint names */
   tran_free_savepoint_list ();
   tm_Tran_rollback_required_by = NO_ERROR;
+  tm_Tran_2pc_prepared = false;
   /* a statement failed before, e.g. by a BEFORE ROLLBACK trigger, has gone with the transaction */
   er_stmt_fail_note_tran_end ();
 
@@ -806,6 +828,17 @@ tran_is_active_and_has_updated (void)
 }
 
 /*
+ * tran_is_2pc_prepared - Is the transaction of the client prepared for 2PC (a successful prepare, or a 2PC attach)?
+ *
+ * return: true while it is, until its commit or rollback
+ */
+bool
+tran_is_2pc_prepared (void)
+{
+  return tm_Tran_2pc_prepared;
+}
+
+/*
  * tran_set_global_tran_info - Set global transaction information
  *
  * return: NO_ERROR if all OK, ER status otherwise
@@ -910,6 +943,17 @@ tran_2pc_prepare (void)
       return tran_set_failed_stmt_error ();
     }
 
+  /* what the commit runs first runs now, while the transaction still runs statements */
+  if (!tr_commit_triggers_have_run ())
+    {
+      tm_Tran_commit_triggers_savepoints = tran_count_user_savepoints ();
+    }
+  error_code = tr_check_prepare_triggers ();
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
   /* flush all dirty objects */
   error_code = locator_all_flush ();
   if (error_code != NO_ERROR)
@@ -936,6 +980,8 @@ tran_2pc_prepare (void)
     case TRAN_UNACTIVE_2PC_PREPARE:
       /* Successful to prepare (or repeated preparation). */
       error_code = NO_ERROR;
+      tr_set_commit_triggers_prepared ();
+      tm_Tran_2pc_prepared = true;
       break;
 
     case TRAN_UNACTIVE_ABORTED:
@@ -1042,8 +1088,37 @@ tran_2pc_attach_global_tran (int gtrid)
   tm_Tran_index = new_tran_index;
   /* the server aborted the local transaction before attaching; what it must not commit went with it */
   tm_Tran_rollback_required_by = NO_ERROR;
+  /* the commit of the prepared transaction runs no commit trigger: they ran before its prepare */
+  tr_set_commit_triggers_prepared ();
+  tm_Tran_2pc_prepared = true;
 
   return NO_ERROR;
+}
+
+/*
+ * tran_2pc_resolve - cubrid killtran on a distributed (2PC) transaction
+ *
+ * return: NO_ERROR if all OK, ER_ status otherwise
+ *
+ *   op(in): LOG_2PC_RESOLVE_OP
+ *   tran_index(in), xid(in), gtrid(in), bqual(in): the target, as log_2pc_resolve () takes it
+ *
+ * NOTE: A commit or rollback of a prepared branch moves the client to the transaction index of the branch, as an
+ *       attach does (tran_2pc_attach_global_tran ()).
+ */
+int
+tran_2pc_resolve (int op, int tran_index, const struct xid_t *xid, int gtrid, int bqual)
+{
+  int new_tran_index = NULL_TRAN_INDEX;
+  int error;
+
+  error = log_2pc_resolve (op, tran_index, xid, gtrid, bqual, &new_tran_index);
+  if (new_tran_index != NULL_TRAN_INDEX)
+    {
+      tm_Tran_index = new_tran_index;
+    }
+
+  return error;
 }
 
 /*
@@ -1070,6 +1145,17 @@ tran_2pc_prepare_global_tran (int gtrid)
     {
       /* see tran_2pc_prepare () */
       return tran_set_failed_stmt_error ();
+    }
+
+  /* see tran_2pc_prepare () */
+  if (!tr_commit_triggers_have_run ())
+    {
+      tm_Tran_commit_triggers_savepoints = tran_count_user_savepoints ();
+    }
+  error_code = tr_check_prepare_triggers ();
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
     }
 
   /* Flush all dirty objects */
@@ -1100,6 +1186,8 @@ tran_2pc_prepare_global_tran (int gtrid)
     case TRAN_UNACTIVE_2PC_PREPARE:
       /* Successful preperation to commit */
       error_code = NO_ERROR;
+      tr_set_commit_triggers_prepared ();
+      tm_Tran_2pc_prepared = true;
       break;
 
     case TRAN_UNACTIVE_ABORTED:
@@ -1402,6 +1490,15 @@ tran_abort_upto_user_savepoint (const char *savepoint_name)
       er_log_debug (ARG_FILE_LINE, "the changes of a statement failed with error %d are rolled back to savepoint %s\n",
 		    tm_Tran_rollback_required_by, savepoint_name);
       tm_Tran_rollback_required_by = NO_ERROR;
+    }
+
+  if (tr_commit_triggers_have_run () && is_user_savepoint
+      && tran_count_user_savepoints () <= tm_Tran_commit_triggers_savepoints)
+    {
+      /* a 2PC prepare that failed ran the BEFORE COMMIT triggers after this savepoint, and what they did is rolled
+       * back with the rest: the next prepare or the commit runs them again. After a savepoint taken later what they
+       * did stays, and they run no more. */
+      tr_forget_commit_triggers_ran ();
     }
 
   return error_code;

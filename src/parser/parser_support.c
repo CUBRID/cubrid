@@ -61,6 +61,8 @@
 #include "dbtype.h"
 #include "parser_allocator.hpp"
 #include "execute_schema.h"
+#include "internal_lob_marker.h"
+#include "string_opfunc.h"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -108,6 +110,9 @@ static int packing_level = 0;
 static void pt_free_packing_buf (int slot);
 
 static bool pt_datatypes_match (const PT_NODE * a, const PT_NODE * b);
+static PT_NODE *pt_routine_call_arg_list (PT_NODE * node);
+static void pt_instnum_compatibility_of_arg (PT_NODE * expr, PT_NODE * arg);
+static void pt_groupbynum_compatibility_of_arg (PT_NODE * expr, PT_NODE * arg);
 static PT_NODE *pt_get_select_from_spec (const PT_NODE * spec);
 static PT_NODE *pt_insert_host_var (PARSER_CONTEXT * parser, PT_NODE * h_var, PT_NODE * list);
 static PT_NODE *pt_collect_host_info (PARSER_CONTEXT * parser, PT_NODE * node, void *h_var, int *continue_walk);
@@ -1635,6 +1640,83 @@ pt_is_pseudocolumn_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int
 }
 
 /*
+ * pt_routine_call_arg_list () - CBRD-25824: the arguments of a call of a stored routine or method, which carries no
+ *				 compatibility flags of its own: a PT_GENERIC function while parsing, a stored routine
+ *				 call after the names are bound
+ *   return: the argument list, or NULL when node is not such a call
+ *   node(in):
+ */
+static PT_NODE *
+pt_routine_call_arg_list (PT_NODE * node)
+{
+  if (node->node_type == PT_FUNCTION && node->info.function.function_type == PT_GENERIC)
+    {
+      return node->info.function.arg_list;
+    }
+
+  if (PT_IS_SP (node))
+    {
+      return node->info.method_call.arg_list;
+    }
+
+  return NULL;
+}
+
+/*
+ * pt_instnum_compatibility_of_arg () - flag expr with the inst_num() compatibility of one of its arguments, and of the
+ *					arguments of a routine call there, as in sp (ROWNUM) = 1 OR a = 20
+ *   return:
+ *   expr(in/out):
+ *   arg(in):
+ */
+static void
+pt_instnum_compatibility_of_arg (PT_NODE * expr, PT_NODE * arg)
+{
+  PT_NODE *call_arg;
+
+  if (COMPATIBLE_WITH_INSTNUM (arg))
+    {
+      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_C);
+    }
+  if (NOT_COMPATIBLE_WITH_INSTNUM (arg))
+    {
+      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_NC);
+    }
+
+  for (call_arg = pt_routine_call_arg_list (arg); call_arg != NULL; call_arg = call_arg->next)
+    {
+      pt_instnum_compatibility_of_arg (expr, call_arg);
+    }
+}
+
+/*
+ * pt_groupbynum_compatibility_of_arg () - flag expr with the groupby_num() compatibility of one of its arguments, and
+ *					    of the arguments of a routine call there
+ *   return:
+ *   expr(in/out):
+ *   arg(in):
+ */
+static void
+pt_groupbynum_compatibility_of_arg (PT_NODE * expr, PT_NODE * arg)
+{
+  PT_NODE *call_arg;
+
+  if (COMPATIBLE_WITH_GROUPBYNUM (arg))
+    {
+      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_C);
+    }
+  if (NOT_COMPATIBLE_WITH_GROUPBYNUM (arg))
+    {
+      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_NC);
+    }
+
+  for (call_arg = pt_routine_call_arg_list (arg); call_arg != NULL; call_arg = call_arg->next)
+    {
+      pt_groupbynum_compatibility_of_arg (expr, call_arg);
+    }
+}
+
+/*
  * pt_instnum_compatibility () -
  *   return:
  *   expr(in/out):
@@ -1656,28 +1738,14 @@ pt_instnum_compatibility (PT_NODE * expr)
       arg1 = expr->info.expr.arg1;
       if (arg1)
 	{
-	  if (COMPATIBLE_WITH_INSTNUM (arg1))
-	    {
-	      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_C);
-	    }
-	  if (NOT_COMPATIBLE_WITH_INSTNUM (arg1))
-	    {
-	      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_NC);
-	    }
+	  pt_instnum_compatibility_of_arg (expr, arg1);
 	}
     }
 
   arg2 = expr->info.expr.arg2;
   if (arg2)
     {
-      if (COMPATIBLE_WITH_INSTNUM (arg2))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_C);
-	}
-      if (NOT_COMPATIBLE_WITH_INSTNUM (arg2))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_NC);
-	}
+      pt_instnum_compatibility_of_arg (expr, arg2);
     }
 
   if (expr->info.expr.op != PT_CASE && expr->info.expr.op != PT_DECODE)
@@ -1685,14 +1753,7 @@ pt_instnum_compatibility (PT_NODE * expr)
       arg3 = expr->info.expr.arg3;
       if (arg3)
 	{
-	  if (COMPATIBLE_WITH_INSTNUM (arg3))
-	    {
-	      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_C);
-	    }
-	  if (NOT_COMPATIBLE_WITH_INSTNUM (arg3))
-	    {
-	      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_NC);
-	    }
+	  pt_instnum_compatibility_of_arg (expr, arg3);
 	}
     }
 
@@ -1766,40 +1827,19 @@ pt_groupbynum_compatibility (PT_NODE * expr)
   arg1 = expr->info.expr.arg1;
   if (arg1)
     {
-      if (COMPATIBLE_WITH_GROUPBYNUM (arg1))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_C);
-	}
-      if (NOT_COMPATIBLE_WITH_GROUPBYNUM (arg1))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_NC);
-	}
+      pt_groupbynum_compatibility_of_arg (expr, arg1);
     }
 
   arg2 = expr->info.expr.arg2;
   if (arg2)
     {
-      if (COMPATIBLE_WITH_GROUPBYNUM (arg2))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_C);
-	}
-      if (NOT_COMPATIBLE_WITH_GROUPBYNUM (arg2))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_NC);
-	}
+      pt_groupbynum_compatibility_of_arg (expr, arg2);
     }
 
   arg3 = expr->info.expr.arg3;
   if (arg3)
     {
-      if (COMPATIBLE_WITH_GROUPBYNUM (arg3))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_C);
-	}
-      if (NOT_COMPATIBLE_WITH_GROUPBYNUM (arg3))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_NC);
-	}
+      pt_groupbynum_compatibility_of_arg (expr, arg3);
     }
 
   switch (expr->info.expr.op)
@@ -2444,6 +2484,26 @@ pt_right_part (const PT_NODE * node)
       return node->info.dot.arg2;
     }
   return NULL;
+}
+
+/*
+ * pt_eq_right_part () - returns the right part of an equality term: arg2 of '=', or the bound of a RANGE of one
+ *			 equality range, which the optimizer takes as '=' (qo_is_equi_join_term (), expr_is_mergable ())
+ *   return:
+ *   node(in):
+ */
+PT_NODE *
+pt_eq_right_part (const PT_NODE * node)
+{
+  PT_NODE *right = pt_right_part (node);
+
+  if (right != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_RANGE)
+    {
+      assert (right->or_next == NULL && PT_IS_EXPR_NODE_WITH_OPERATOR (right, PT_BETWEEN_EQ_NA));
+      right = right->info.expr.arg1;
+    }
+
+  return right;
 }
 
 /*
@@ -3573,6 +3633,11 @@ pt_has_order_sensitive_agg (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_SELECT:
       (void) parser_walk_tree (parser, node->info.query.q.select.list, pt_is_order_sensitive_agg,
 			       &has_order_sensitive_agg, pt_is_order_sensitive_agg_post, &has_order_sensitive_agg);
+      if (!has_order_sensitive_agg)
+	{
+	  (void) parser_walk_tree (parser, node->info.query.q.select.having, pt_is_order_sensitive_agg,
+				   &has_order_sensitive_agg, pt_is_order_sensitive_agg_post, &has_order_sensitive_agg);
+	}
       break;
 
     case PT_UNION:
@@ -5169,6 +5234,166 @@ pt_to_null_ordering (PT_NODE * sort_spec)
   return S_NULLS_LAST;
 }
 
+bool
+pt_is_internal_lob_direct_source_expr (const PT_NODE * node)
+{
+  if (node == NULL || node->node_type != PT_EXPR || !node->info.expr.is_lob_direct_target)
+    {
+      return false;
+    }
+
+  return node->info.expr.op == PT_BLOB_FROM_FILE || node->info.expr.op == PT_CLOB_FROM_FILE
+    || node->info.expr.op == PT_BFILE_TO_BLOB || node->info.expr.op == PT_CFILE_TO_CLOB
+    || node->info.expr.op == PT_BIT_TO_BLOB || node->info.expr.op == PT_CHAR_TO_BLOB
+    || node->info.expr.op == PT_CHAR_TO_CLOB;
+}
+
+/*
+ * pt_is_internal_lob_file_source_expr () - Is node a BLOB/CLOB/BFILE/CFILE_FROM_FILE expression?
+ */
+bool
+pt_is_internal_lob_file_source_expr (const PT_NODE * node)
+{
+  if (node == NULL || node->node_type != PT_EXPR)
+    {
+      return false;
+    }
+
+  return node->info.expr.op == PT_BFILE_FROM_FILE || node->info.expr.op == PT_CFILE_FROM_FILE
+    || node->info.expr.op == PT_BLOB_FROM_FILE || node->info.expr.op == PT_CLOB_FROM_FILE;
+}
+
+/*
+ * pt_fold_internal_lob_direct_source () - Evaluate the direct Internal LOB source at *link into an auto parameter.
+ */
+static int
+pt_fold_internal_lob_direct_source (PARSER_CONTEXT * parser, PT_NODE ** link)
+{
+  PT_NODE *source = *link;
+  PT_NODE *file_arg = source->info.expr.arg1;
+  PT_NODE *value_node;
+  PT_NODE *host_var;
+  PT_NODE *save_next;
+  DB_VALUE value;
+  DB_VALUE path;
+  int marker;
+  int error = NO_ERROR;
+
+  db_make_null (&value);
+  if ((source->info.expr.op == PT_CFILE_TO_CLOB && PT_IS_EXPR_NODE_WITH_OPERATOR (file_arg, PT_CFILE_FROM_FILE))
+      || (source->info.expr.op == PT_BFILE_TO_BLOB && PT_IS_EXPR_NODE_WITH_OPERATOR (file_arg, PT_BFILE_FROM_FILE)))
+    {
+      /* name the file as CLOB/BLOB_FROM_FILE does: the ES copy *FILE_FROM_FILE makes belongs to this transaction
+       * and would be gone when a later execution reuses the folded value */
+      db_make_null (&path);
+      pt_evaluate_tree (parser, file_arg->info.expr.arg1, &path, 1);
+      if (!pt_has_error (parser))
+	{
+	  error = (source->info.expr.op == PT_CFILE_TO_CLOB
+		   ? db_clob_from_file_pending (&path, &value) : db_blob_from_file_pending (&path, &value));
+	  if (error != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, source, er_msg ());
+	    }
+	}
+      pr_clear_value (&path);
+    }
+  else
+    {
+      pt_evaluate_tree (parser, source, &value, 1);
+    }
+  if (pt_has_error (parser))
+    {
+      ASSERT_ERROR_AND_SET (error);
+      pr_clear_value (&value);
+      return error;
+    }
+
+  marker = db_value_get_internal_lob_marker (&value);
+
+  value_node = pt_dbval_to_value (parser, &value);
+  pr_clear_value (&value);
+  if (value_node == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  /* Rewrite first, free the old source only on success: on failure *link must keep pointing at a live node so the
+   * caller's statement teardown frees it exactly once, not at a dangling one. */
+  save_next = source->next;
+  value_node->next = NULL;
+  host_var = pt_rewrite_to_auto_param (parser, value_node);
+  if (host_var == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  source->next = NULL;
+  parser_free_tree (parser, source);
+  if (marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+    {
+      db_value_mark_internal_lob (&parser->host_variables[host_var->info.host_var.index], marker);
+    }
+  host_var->next = save_next;
+  *link = host_var;
+
+  return NO_ERROR;
+}
+
+int
+pt_fold_internal_lob_direct_source_values (PARSER_CONTEXT * parser, PT_NODE ** values)
+{
+  PT_NODE **link;
+  int error;
+
+  if (values == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  for (link = values; *link != NULL; link = &(*link)->next)
+    {
+      if (pt_is_internal_lob_direct_source_expr (*link))
+	{
+	  error = pt_fold_internal_lob_direct_source (parser, link);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * pt_fold_internal_lob_direct_source_assignments () - Evaluate direct Internal LOB source assignment RHS values.
+ *
+ * The value is auto-parameterized here because the generic auto-parameterizer skips qualified MERGE assignment LHS
+ * nodes; execution can then swap the host value for a DML slot streamed with the statement.
+ */
+int
+pt_fold_internal_lob_direct_source_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments)
+{
+  PT_NODE *assign;
+  int error;
+
+  for (assign = assignments; assign != NULL; assign = assign->next)
+    {
+      if (PT_IS_ASSIGN_NODE (assign) && pt_is_internal_lob_direct_source_expr (assign->info.expr.arg2))
+	{
+	  error = pt_fold_internal_lob_direct_source (parser, &assign->info.expr.arg2);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+    }
+
+  return NO_ERROR;
+}
+
 /*
  * pt_create_param_for_value () - Creates a PT_NODE to be used as a host
  *                                variable that replaces an existing value
@@ -5189,7 +5414,8 @@ pt_create_param_for_value (PARSER_CONTEXT * parser, PT_NODE * value, int host_va
 
   host_var->type_enum = value->type_enum;
   host_var->expected_domain = value->expected_domain;
-  host_var->data_type = parser_copy_tree (parser, value->data_type);
+  /* a collection's data_type is a list of its element types */
+  host_var->data_type = parser_copy_tree_list (parser, value->data_type);
   host_var->info.host_var.var_type = PT_HOST_IN;
   host_var->info.host_var.str = pt_append_string (parser, NULL, "?");
   if (PT_IS_VALUE_NODE (value) && value->info.value.host_var_index != -1)
@@ -5370,6 +5596,38 @@ pt_host_var_value_domain (PARSER_CONTEXT * parser, int index)
       return tp_domain_resolve_default (type);
     }
   return type == DB_TYPE_NULL ? &tp_Null_domain : tp_domain_cache (tp_domain_resolve_value (val, NULL));
+}
+
+/*
+ * pt_type_host_var_by_value () - CBRD-27583: in the compilation of a bind type signature, an untyped (MAYBE) user host
+ *   variable that its context does not type (no expected domain, none recorded for its position) takes the type of
+ *   its value, as a literal of the value would have (a NULL value the NULL type); the position compiles as
+ *   value-typed. Never under set_host_var: that compilation consumes the values and keeps the types it was given.
+ *   Returns whether hv was typed.
+ */
+bool
+pt_type_host_var_by_value (PARSER_CONTEXT * parser, PT_NODE * hv)
+{
+  if (hv == NULL || hv->node_type != PT_HOST_VAR || hv->type_enum != PT_TYPE_MAYBE || parser->flag.set_host_var != 0
+      || hv->info.host_var.var_type != PT_HOST_IN || hv->info.host_var.index >= parser->host_var_count
+      || parser->host_variables == NULL || parser->host_var_compiled_domains == NULL
+      || parser->host_var_expected_domains == NULL || hv->expected_domain != NULL
+      || TP_DOMAIN_TYPE (parser->host_var_expected_domains[hv->info.host_var.index]) != DB_TYPE_UNKNOWN)
+    {
+      return false;
+    }
+  TP_DOMAIN *domain = pt_host_var_value_domain (parser, hv->info.host_var.index);
+  hv->info.host_var.typed_by_value = true;
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
+    {
+      /* pt_db_to_type_enum gives no type for it */
+      hv->type_enum = PT_TYPE_NULL;
+      return true;
+    }
+  hv->type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+  parser_free_tree (parser, hv->data_type);
+  hv->data_type = pt_domain_to_data_type (parser, domain);
+  return true;
 }
 
 /*
@@ -6238,6 +6496,7 @@ pt_copy_statement_flags (PT_NODE * source, PT_NODE * destination)
 {
   destination->flag.recompile = source->flag.recompile;
   destination->flag.cannot_prepare = source->flag.cannot_prepare;
+  destination->flag.cannot_prepare_only_internal_lob_file = source->flag.cannot_prepare_only_internal_lob_file;
   destination->flag.si_datetime = source->flag.si_datetime;
   destination->flag.si_tran_id = source->flag.si_tran_id;
 }
@@ -12722,10 +12981,12 @@ pt_mk_spec_derived_dblink_table (PARSER_CONTEXT * parser, PT_NODE * from_tbl)
   class_spec_info->remote_server_name = NULL;
 
   // alias table_name
-  PARSER_VARCHAR *var_buf = 0;
+  /* Keep the raw identifier text, as remote_table_name above. The printed text is quoted when the name
+   * needs it, and kept as a name it is quoted once more in a stored view definition, which fails to parse. */
   if (class_spec_info->range_var)
     {				/* alias table name */
-      var_buf = pt_print_bytes (parser, class_spec_info->range_var);
+      new_range_var->info.name.original =
+	pt_append_string (parser, NULL, class_spec_info->range_var->info.name.original);
     }
   else
     {
@@ -12734,10 +12995,17 @@ pt_mk_spec_derived_dblink_table (PARSER_CONTEXT * parser, PT_NODE * from_tbl)
        * What if the remote table and local table name are the same?
        * In the case of "<server_name>_<table_naem>", it is necessary to review the length limitation.  
        */
-      var_buf = pt_print_bytes (parser, class_spec_info->entity_name);
-    }
+      const char *owner_name = class_spec_info->entity_name->info.name.resolved;
+      const char *exposed_name = NULL;
 
-  new_range_var->info.name.original = pt_append_string (parser, NULL, (char *) var_buf->bytes);
+      if (owner_name && owner_name[0])
+	{
+	  exposed_name = pt_append_string (parser, NULL, owner_name);
+	  exposed_name = pt_append_string (parser, exposed_name, ".");
+	}
+      new_range_var->info.name.original =
+	pt_append_string (parser, exposed_name, class_spec_info->entity_name->info.name.original);
+    }
 
 
   derived_spec->info.dblink_table.qstr = class_spec_info->entity_name;;
@@ -14418,14 +14686,9 @@ pt_convert_dblink_insert_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
       remote_ins = 1;
     }
 
-  /* remote INSERT / REPLACE SELECT: INSERT INTO remote_t@conn SELECT ... FROM local_t
-   *
-   * REPLACE INTO ... SELECT takes the same sink. The sink sends one statement per source row and
-   * REPLACE carries that meaning row by row, so honoring it is a matter of which statement
-   * dblink_dml_open prepares; the values travel the same way.
-   *
-   * ON DUPLICATE KEY UPDATE rides along. Whether every assignment can be printed or bound is judged
-   * after name resolution, by pt_dblink_dml_check_sink (). */
+  /* remote INSERT ... SELECT from a local source. REPLACE and ON DUPLICATE KEY UPDATE take the same
+   * sink. Whether the ON DUPLICATE KEY UPDATE assignments can be sent is judged after name
+   * resolution, by pt_dblink_dml_check_sink (). */
   if (remote_ins && pt_get_subquery_of_insert_select (node) != NULL)
     {
       snl->sink_kind = DBLINK_REMOTE_SINK_INSERT_SELECT;
@@ -14508,14 +14771,13 @@ static void
 pt_dblink_dml_walk_source (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTION pre_function,
 			   SERVER_NAME_LIST * snl)
 {
-  PT_NODE *cond, *assigns, *list;
+  PT_NODE *cond, *assigns;
 
   if (node->node_type == PT_INSERT)
     {
-      for (list = node->info.insert.value_clauses->info.node_list.list; list != NULL; list = list->next)
-	{
-	  parser_walk_tree (parser, list, pre_function, snl, NULL, NULL);
-	}
+      /* Walk every row of VALUES, not only the first. Each row is a PT_NODE_LIST chained by next.
+       * The walk follows next and descends into each row's list. INSERT ... SELECT has one such node. */
+      parser_walk_tree (parser, node->info.insert.value_clauses, pre_function, snl, NULL, NULL);
       return;
     }
 
@@ -14574,8 +14836,8 @@ pt_dblink_dml_convert_specs (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAM
   pt_dblink_dml_walk_source (parser, node, pt_check_sub_query_spec, snl);
 
   /* Rewrite flips has_dblink_query, as a derived dblink looks like dblink (). Restore it unless one
-   * was already present. DELETE and UPDATE are not exempt from the caller's has_dblink_query
-   * rejection. */
+   * was already present. No sink is exempt from the has_dblink_query rejection in
+   * pt_convert_dblink_dml_query (). */
   if (!had_dblink_before)
     {
       snl->has_dblink_query = false;
@@ -14679,13 +14941,32 @@ pt_dblink_dml_reject_declined (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE 
   return false;
 }
 
+/* A DBLINK () is refused in every remote DML, with or without a local table beside it, so the
+ * message names no such condition. It names the ON DUPLICATE KEY UPDATE clause when only that
+ * clause reads the DBLINK (). */
+static void
+pt_dblink_dml_reject_dblink (PARSER_CONTEXT * parser, PT_NODE * node, bool odku_only_dblink, PT_NODE * loc)
+{
+  char errmsg[128];
+
+  if (odku_only_dblink)
+    {
+      PT_ERROR (parser, loc, "dblink: remote INSERT does not support a DBLINK () in ON DUPLICATE KEY UPDATE");
+      return;
+    }
+
+  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s does not support a DBLINK () source",
+	    pt_dblink_dml_stmt_name (node, false));
+  PT_ERRORc (parser, loc, errmsg);
+}
+
 /* The mixed local/remote rejection, in the voice of the declines above. A DELETE or an UPDATE gets
- * here when no decline above names its cause. A DBLINK () it reads is named here, and otherwise the
- * bare sentence is all there is to say. The shape of a sink statement is not judged here.
- * pt_dblink_dml_check_sink () refuses it after name resolution. */
+ * here when no decline above names its cause. A DBLINK () the statement reads is named first, and
+ * otherwise the bare sentence is all there is to say. The shape of a sink statement is not judged
+ * here. pt_dblink_dml_check_sink () refuses it after name resolution. */
 static void
 pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAME_LIST * snl, int odku_local_cnt,
-				int odku_new_servers, PT_NODE * loc)
+				int odku_new_servers, bool odku_only_dblink, PT_NODE * loc)
 {
   const char *stmt = pt_dblink_dml_stmt_name (node, false);
   char errmsg[256];
@@ -14708,6 +14989,13 @@ pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 	  PT_ERRORc (parser, loc, errmsg);
 	  return;
 	}
+      /* For a SELECT source the DBLINK () is named first, as DELETE and UPDATE below name it. One
+       * that only the ON DUPLICATE KEY UPDATE clause reads names that clause instead. */
+      if (snl->has_dblink_query)
+	{
+	  pt_dblink_dml_reject_dblink (parser, node, odku_only_dblink, loc);
+	  return;
+	}
       /* Blamed only when the clause is what refuses the statement: a local table in it, with or
        * without a server only it reads. A source that reads another server itself is refused
        * whatever the clause holds. */
@@ -14727,11 +15015,10 @@ pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 
     case PT_DELETE:
     case PT_UPDATE:
+    case PT_MERGE:
       if (snl->has_dblink_query)
 	{
-	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with a local subquery does not support a DBLINK () "
-		    "source", stmt);
-	  PT_ERRORc (parser, loc, errmsg);
+	  pt_dblink_dml_reject_dblink (parser, node, false, loc);
 	  return;
 	}
       break;
@@ -15112,6 +15399,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
   int sub_sel_server_cnt = 0;	/* remote server count in the sink subquery, set per statement kind below */
   int odku_local_cnt = 0;	/* local table count found in the ON DUPLICATE KEY UPDATE clause */
   int odku_new_servers = 0;	/* remote servers that only the ON DUPLICATE KEY UPDATE clause reads */
+  bool odku_only_dblink = false;	/* that clause alone reads a DBLINK () */
   unsigned int save_custom_print;
 
   PT_NODE *into_spec = NULL, *upd_spec = NULL, *server;
@@ -15148,10 +15436,12 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
       if (remote_upd > 0 && node->info.insert.odku_assignments)
 	{
 	  int local_cnt_before = snl->local_cnt, distinct_cnt_before = snl->distinct_cnt;
+	  bool had_dblink_before = snl->has_dblink_query;	/* the source's DBLINK () */
 
 	  parser_walk_tree (parser, node->info.insert.odku_assignments, pt_get_server_name_list, snl, NULL, NULL);
 	  odku_local_cnt = snl->local_cnt - local_cnt_before;
 	  odku_new_servers = snl->distinct_cnt - distinct_cnt_before;
+	  odku_only_dblink = !had_dblink_before && snl->has_dblink_query;
 	}
       break;
     case PT_DELETE:
@@ -15221,7 +15511,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
    * pt_dblink_dml_reject_mixed_ref () words the message after the cause where it can tell it. */
   if (remote_upd > 0 && (odku_local_cnt > 0 || (snl->local_cnt > 0 && snl->sink_kind == DBLINK_REMOTE_SINK_NONE)))
     {
-      pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers,
+      pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers, odku_only_dblink,
 				      upd_spec ? upd_spec : into_spec);
       return;
     }
@@ -15232,13 +15522,20 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
       return;
     }
 
-  if (snl->has_dblink_query && snl->sink_kind != DBLINK_REMOTE_SINK_INSERT_SELECT)
+  /* A sink statement is not exempt. Its source is read locally, so a DBLINK () in it reads
+   * whatever server it names. One written with a URL names no server to match against the
+   * target. */
+  if (snl->has_dblink_query)
     {
-      char errmsg[128];
+      /* With a local table in the source, the mixed rejection decides which cause it names. */
+      if (snl->local_cnt > 0)
+	{
+	  pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers, odku_only_dblink,
+					  upd_spec ? upd_spec : into_spec);
+	  return;
+	}
 
-      snprintf (errmsg, sizeof (errmsg), "dblink: remote %s does not support a DBLINK () source",
-		pt_dblink_dml_stmt_name (node, false));
-      PT_ERRORc (parser, upd_spec ? upd_spec : into_spec, errmsg);
+      pt_dblink_dml_reject_dblink (parser, node, odku_only_dblink, upd_spec ? upd_spec : into_spec);
       return;
     }
 
@@ -16160,44 +16457,6 @@ pt_static_sql_tokenize (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * list)
   return true;
 }
 
-/*
- * pt_static_sql_depends_on_parameters () - check if the text is lexed differently by the parameters of the session or
- *					     the client that runs the rewritten query
- *   return: true if so
- *   list(in): text and its tokens
- *
- * Note: the rewritten query is lexed again at runtime with the parameters of the caller, while the compiled tree was
- *	 lexed with those of the creator:
- *	 - a backslash in a string literal is an escape or not by no_backslash_escapes (a session parameter)
- *	 - "..." is a delimited identifier or a string literal by ansi_quotes (a client parameter)
- */
-static bool
-pt_static_sql_depends_on_parameters (const PT_STATIC_SQL_EDIT_LIST * list)
-{
-  int i;
-
-  for (i = 0; i < list->token_count; i++)
-    {
-      const PT_STATIC_SQL_TOKEN *token = &list->tokens[i];
-
-      if (token->kind != PT_SS_TOKEN_QUOTED)
-	{
-	  continue;
-	}
-      if (list->text[token->start] == '"')
-	{
-	  return true;
-	}
-      if (list->text[token->start] == '\''
-	  && memchr (list->text + token->start, '\\', token->end - token->start) != NULL)
-	{
-	  return true;
-	}
-    }
-
-  return false;
-}
-
 static PT_NODE *
 pt_collect_static_sql_edits_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
@@ -16211,15 +16470,6 @@ pt_collect_static_sql_edits_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *
 
   switch (node->node_type)
     {
-    case PT_EXPR:
-      if (node->info.expr.op == PT_WEEKF && node->info.expr.arg2 != NULL
-	  && node->info.expr.arg2->node_type == PT_VALUE && node->info.expr.arg2->buffer_pos < 0)
-	{
-	  /* the mode of WEEK () not written is taken from default_week_format (a session parameter) by the parser */
-	  list->failed = true;
-	}
-      break;
-
     case PT_HOST_VAR:
       if (node->info.host_var.label != NULL && node->info.host_var.index >= 0
 	  && node->info.host_var.index < parser->host_var_count)
@@ -16609,16 +16859,14 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
       return;
     }
 
+  /* the text is tokenized with the parameters of the creator; the rewritten query is parsed again with those of the
+   * caller, as any other SQL (e.g. ansi_quotes, no_backslash_escapes, pipes_as_concat, default_week_format) */
   memset (&list, 0, sizeof (list));
   list.text = parser->original_buffer;
   list.text_len = (int) strlen (parser->original_buffer);
   list.backslash_escapes = !prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES) && !parser->flag.strings_have_no_escapes;
   list.ansi_quotes = prm_get_bool_value (PRM_ID_ANSI_QUOTES);
   if (!pt_static_sql_tokenize (parser, &list))
-    {
-      return;
-    }
-  if (pt_static_sql_depends_on_parameters (&list))
     {
       return;
     }
@@ -16722,20 +16970,25 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   parser(in):
  *   statement(in): the statement right after name resolution
  *
- * Note: an INSERT given the DEFAULTs of a view is printed before view translation: the compiled tree names the base
- *	 class, and the DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
+ * Note: an INSERT on a view is printed before view translation. The translated tree does not always print as a
+ *	 statement that compiles again (the assignments of an ON DUPLICATE KEY UPDATE still name the view), and the
+ *	 DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
  */
 void
 pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   unsigned int save_custom;
+  PT_NODE *entity;
 
-  if (statement == NULL)
+  if (statement == NULL || statement->node_type != PT_INSERT || statement->info.insert.spec == NULL)
     {
       return;
     }
 
-  if (statement->node_type == PT_INSERT && statement->info.insert.default_values != NULL)
+  entity = statement->info.insert.spec->info.spec.entity_name;
+  if (statement->info.insert.default_values != NULL
+      || (entity != NULL && entity->node_type == PT_NAME && entity->info.name.db_object != NULL
+	  && db_is_vclass (entity->info.name.db_object) > 0))
     {
       save_custom = parser->custom_print;
       parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;

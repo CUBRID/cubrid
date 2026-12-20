@@ -117,6 +117,7 @@ extern int sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, c
 			      const DB_DATETIME * created_time = NULL, const DB_DATETIME * updated_time = NULL);
 extern int sm_add_histogram (MOP classop, const char *attr_name, int bucket_count, bool with_fullscan);
 extern int sm_drop_histogram (MOP classop, const char *attr_name);
+extern int sm_class_has_histograms (MOP classop, bool * has_histogram);
 extern int sm_drop_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
 			       const char **att_names, bool class_attributes, bool mysql_index_name);
 extern int sm_drop_index (MOP classop, const char *constraint_name);
@@ -257,6 +258,7 @@ extern void sm_bump_local_schema_version (void);
 extern unsigned int sm_global_schema_version (void);
 extern void sm_bump_global_schema_version (void);
 extern struct parser_context *sm_virtual_queries (struct parser_context *parser, DB_OBJECT * class_object);
+extern struct parser_context *sm_cached_virtual_queries (struct parser_context *parser, DB_OBJECT * class_object);
 
 
 extern int sm_flush_objects (MOP obj);
