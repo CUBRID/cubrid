@@ -28,6 +28,9 @@
 
 #include <algorithm>
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 using namespace cubschema;
 
 namespace cubschema

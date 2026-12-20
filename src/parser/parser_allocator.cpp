@@ -26,6 +26,9 @@
 
 #include <cstring>
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 parser_block_allocator::parser_block_allocator (parser_context *parser)
   : cubmem::block_allocator (std::bind (&parser_block_allocator::alloc, this, std::placeholders::_1,
 					std::placeholders::_2),

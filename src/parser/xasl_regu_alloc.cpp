@@ -34,6 +34,9 @@
 
 #include <cstring>
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 static void regu_xasl_proc_init (xasl_node &node, PROC_TYPE type);
 static void regu_spec_target_init (access_spec_node &spec, TARGET_TYPE type);
 
@@ -324,7 +327,7 @@ regu_init (cubxasl::sp_node &sp)
   regu_alloc (sp.sig);
   if (sp.sig)
     {
-      new (sp.sig) cubpl::pl_signature();
+      placement_new (sp.sig);
       regu_init (*sp.sig);
     }
 }

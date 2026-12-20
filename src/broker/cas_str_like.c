@@ -57,6 +57,9 @@
 #include "cas_util.h"
 #include "cas_str_like.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #define STK_SIZE 100
 #define B_ERROR -1
 #define B_TRUE	1

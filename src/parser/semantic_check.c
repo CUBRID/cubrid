@@ -51,6 +51,9 @@
 #include "network_interface_cl.h"
 
 #include "dbtype.h"
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 #define PT_CHAIN_LENGTH 10
 
 typedef enum

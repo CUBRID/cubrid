@@ -17,6 +17,9 @@
 
 #include "schema_system_metadata_definition.hpp"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 namespace cubschema
 {
   attribute::attribute (const std::string &n, const std::string &t, default_value_init_type dval_f)

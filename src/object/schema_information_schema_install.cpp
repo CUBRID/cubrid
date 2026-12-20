@@ -26,6 +26,9 @@
 #include "schema_system_metadata_builder.hpp"
 #include "schema_system_metadata_definition.hpp"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /*
  * Column order policy for information_schema views
  * Goal: make SELECT * predictable and keep the layout close to PostgreSQL information_schema.

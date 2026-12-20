@@ -43,6 +43,9 @@
 #include "transaction_cl.h"
 #include "dbtype.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 typedef struct trigger_exec_info TRIGGER_EXEC_INFO;
 struct trigger_exec_info
 {

@@ -35,6 +35,9 @@
 #include "work_space.h"
 #include "dbtype.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 object_description::object_description ()
   : classname (0)
   , oid (0)

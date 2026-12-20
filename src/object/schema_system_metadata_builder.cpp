@@ -27,6 +27,9 @@
 #include "locator_cl.h"
 #include "schema_system_catalog.hpp"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 namespace cubschema
 {
   static int

@@ -53,6 +53,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /*
  *  CLASS LOCATION
  */

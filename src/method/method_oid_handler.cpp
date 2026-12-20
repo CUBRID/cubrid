@@ -29,6 +29,9 @@
 #include "oid.h"
 #include "sp_context_rules.hpp"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 namespace cubmethod
 {
   oid_handler::~oid_handler ()

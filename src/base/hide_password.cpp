@@ -47,6 +47,9 @@
 #include "system_parameter.h"
 #include "chartype.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 //==========================================================================
 #define SKIP_SPACE_CHARACTERS(p)                \
   do {                                          \

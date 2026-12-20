@@ -35,6 +35,9 @@
 #include "cas_net_buf.h"
 #include "language_support.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 void
 schema_table_meta (T_NET_BUF * net_buf)
 {

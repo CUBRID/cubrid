@@ -37,6 +37,9 @@
 #include "schema_manager.h"
 #include "schema_system_catalog_constants.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /*
  * USER/GROUP ACCESS
  */

@@ -26,6 +26,9 @@
 #include "query_rewrite.h"
 #include "dbi.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /* hints whose argument list names the specs they apply to; with no argument they apply to every spec */
 #define QO_UNNEST_SPEC_HINTS \
   (PT_HINT_USE_NL | PT_HINT_USE_IDX | PT_HINT_USE_MERGE | PT_HINT_USE_HASH | PT_HINT_NO_USE_HASH \

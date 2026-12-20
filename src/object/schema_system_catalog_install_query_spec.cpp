@@ -30,6 +30,9 @@
 #include "trigger_manager.h"
 #include "system_parameter.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 std::string
 sm_define_view_class_spec (void)
 {
