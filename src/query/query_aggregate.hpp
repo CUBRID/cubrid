@@ -56,7 +56,7 @@ namespace cubquery
   struct aggregate_hash_value
   {
     int curr_size;		/* last computed size of structure */
-    int tuple_count;		/* # of tuples aggregated in structure */
+    INT64 tuple_count;		/* # of tuples aggregated in structure (a partial result spilled to a list carries it as a BIGINT) */
     int func_count;		/* # of functions (i.e. accumulators) */
     struct agg_group_slab *slab;	/* the slab block this group lives in (key and value in one), or NULL */
     int batch_slot;		/* the page batch GROUP BY node's cache slot that named this group last, or -1; a hint

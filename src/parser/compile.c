@@ -90,7 +90,7 @@ static PT_NODE *pt_set_trigger_obj_pre (PARSER_CONTEXT * parser, PT_NODE * node,
 static PT_NODE *pt_set_trigger_obj_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
-static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int *chn);
+static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached);
 static PT_NODE *pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 						   int *continue_walk);
 static DB_CLASS_MODIFICATION_STATUS pt_check_modified_classes (PT_NODE * classes, bool refetch_decached);
@@ -799,7 +799,8 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
 
       if (class_->info.name.virt_object != NULL)
 	{
-	  status = pt_check_class_chn (class_->info.name.virt_object, &class_->info.name.virt_object_chn);
+	  status =
+	    pt_check_class_chn (class_->info.name.virt_object, &class_->info.name.virt_object_chn, refetch_decached);
 	  if (status != DB_CLASS_NOT_MODIFIED)
 	    {
 	      return status;
@@ -886,15 +887,16 @@ pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void
  *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
  *   clsmop(in):
  *   chn(in/out): the recorded CHN; recorded here if it is NULL_CHN
+ *   refetch_decached(in): true = fetch a decached class again and compare its CHN, false = take it as modified
  */
 static DB_CLASS_MODIFICATION_STATUS
-pt_check_class_chn (MOP clsmop, int *chn)
+pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached)
 {
   SM_CLASS *sm_class = NULL;
   int error = NO_ERROR;
   int current_chn;
 
-  if (clsmop->decached)
+  if (clsmop->decached && !refetch_decached)
     {
       /* the class might be aborted. */
       return DB_CLASS_MODIFIED;
@@ -1500,6 +1502,9 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
       upd->info.update.spec = entity;
     }
 
+  /* An INSERT or REPLACE action takes its rows from its query as the statement does (CBRD-29057) */
+  pt_mark_statement_stay_queries (parser, statement->info.scope.stmt->info.trigger_action.expression);
+
   /* prevents forced cast() within the code. (parser->flag.is_parsing_trigger == 1 && p->info.expr.flag != 0) */
   parser->flag.is_parsing_trigger = 1;
 
@@ -1557,6 +1562,9 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
       else
 	{
 	  statement->info.scope.stmt->info.trigger_action.expression = mq_translate (parser, expression);
+
+	  /* name resolution marked only the INSERT that fills the class, which may be nested or behind a view */
+	  pt_mark_translated_default_clock (parser, statement->info.scope.stmt->info.trigger_action.expression);
 	}
       /*
        * Trigger statement node must use the datetime information of the

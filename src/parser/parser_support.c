@@ -61,6 +61,8 @@
 #include "dbtype.h"
 #include "parser_allocator.hpp"
 #include "execute_schema.h"
+#include "internal_lob_marker.h"
+#include "string_opfunc.h"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -3631,6 +3633,11 @@ pt_has_order_sensitive_agg (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_SELECT:
       (void) parser_walk_tree (parser, node->info.query.q.select.list, pt_is_order_sensitive_agg,
 			       &has_order_sensitive_agg, pt_is_order_sensitive_agg_post, &has_order_sensitive_agg);
+      if (!has_order_sensitive_agg)
+	{
+	  (void) parser_walk_tree (parser, node->info.query.q.select.having, pt_is_order_sensitive_agg,
+				   &has_order_sensitive_agg, pt_is_order_sensitive_agg_post, &has_order_sensitive_agg);
+	}
       break;
 
     case PT_UNION:
@@ -5227,6 +5234,166 @@ pt_to_null_ordering (PT_NODE * sort_spec)
   return S_NULLS_LAST;
 }
 
+bool
+pt_is_internal_lob_direct_source_expr (const PT_NODE * node)
+{
+  if (node == NULL || node->node_type != PT_EXPR || !node->info.expr.is_lob_direct_target)
+    {
+      return false;
+    }
+
+  return node->info.expr.op == PT_BLOB_FROM_FILE || node->info.expr.op == PT_CLOB_FROM_FILE
+    || node->info.expr.op == PT_BFILE_TO_BLOB || node->info.expr.op == PT_CFILE_TO_CLOB
+    || node->info.expr.op == PT_BIT_TO_BLOB || node->info.expr.op == PT_CHAR_TO_BLOB
+    || node->info.expr.op == PT_CHAR_TO_CLOB;
+}
+
+/*
+ * pt_is_internal_lob_file_source_expr () - Is node a BLOB/CLOB/BFILE/CFILE_FROM_FILE expression?
+ */
+bool
+pt_is_internal_lob_file_source_expr (const PT_NODE * node)
+{
+  if (node == NULL || node->node_type != PT_EXPR)
+    {
+      return false;
+    }
+
+  return node->info.expr.op == PT_BFILE_FROM_FILE || node->info.expr.op == PT_CFILE_FROM_FILE
+    || node->info.expr.op == PT_BLOB_FROM_FILE || node->info.expr.op == PT_CLOB_FROM_FILE;
+}
+
+/*
+ * pt_fold_internal_lob_direct_source () - Evaluate the direct Internal LOB source at *link into an auto parameter.
+ */
+static int
+pt_fold_internal_lob_direct_source (PARSER_CONTEXT * parser, PT_NODE ** link)
+{
+  PT_NODE *source = *link;
+  PT_NODE *file_arg = source->info.expr.arg1;
+  PT_NODE *value_node;
+  PT_NODE *host_var;
+  PT_NODE *save_next;
+  DB_VALUE value;
+  DB_VALUE path;
+  int marker;
+  int error = NO_ERROR;
+
+  db_make_null (&value);
+  if ((source->info.expr.op == PT_CFILE_TO_CLOB && PT_IS_EXPR_NODE_WITH_OPERATOR (file_arg, PT_CFILE_FROM_FILE))
+      || (source->info.expr.op == PT_BFILE_TO_BLOB && PT_IS_EXPR_NODE_WITH_OPERATOR (file_arg, PT_BFILE_FROM_FILE)))
+    {
+      /* name the file as CLOB/BLOB_FROM_FILE does: the ES copy *FILE_FROM_FILE makes belongs to this transaction
+       * and would be gone when a later execution reuses the folded value */
+      db_make_null (&path);
+      pt_evaluate_tree (parser, file_arg->info.expr.arg1, &path, 1);
+      if (!pt_has_error (parser))
+	{
+	  error = (source->info.expr.op == PT_CFILE_TO_CLOB
+		   ? db_clob_from_file_pending (&path, &value) : db_blob_from_file_pending (&path, &value));
+	  if (error != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, source, er_msg ());
+	    }
+	}
+      pr_clear_value (&path);
+    }
+  else
+    {
+      pt_evaluate_tree (parser, source, &value, 1);
+    }
+  if (pt_has_error (parser))
+    {
+      ASSERT_ERROR_AND_SET (error);
+      pr_clear_value (&value);
+      return error;
+    }
+
+  marker = db_value_get_internal_lob_marker (&value);
+
+  value_node = pt_dbval_to_value (parser, &value);
+  pr_clear_value (&value);
+  if (value_node == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  /* Rewrite first, free the old source only on success: on failure *link must keep pointing at a live node so the
+   * caller's statement teardown frees it exactly once, not at a dangling one. */
+  save_next = source->next;
+  value_node->next = NULL;
+  host_var = pt_rewrite_to_auto_param (parser, value_node);
+  if (host_var == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  source->next = NULL;
+  parser_free_tree (parser, source);
+  if (marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+    {
+      db_value_mark_internal_lob (&parser->host_variables[host_var->info.host_var.index], marker);
+    }
+  host_var->next = save_next;
+  *link = host_var;
+
+  return NO_ERROR;
+}
+
+int
+pt_fold_internal_lob_direct_source_values (PARSER_CONTEXT * parser, PT_NODE ** values)
+{
+  PT_NODE **link;
+  int error;
+
+  if (values == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  for (link = values; *link != NULL; link = &(*link)->next)
+    {
+      if (pt_is_internal_lob_direct_source_expr (*link))
+	{
+	  error = pt_fold_internal_lob_direct_source (parser, link);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * pt_fold_internal_lob_direct_source_assignments () - Evaluate direct Internal LOB source assignment RHS values.
+ *
+ * The value is auto-parameterized here because the generic auto-parameterizer skips qualified MERGE assignment LHS
+ * nodes; execution can then swap the host value for a DML slot streamed with the statement.
+ */
+int
+pt_fold_internal_lob_direct_source_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments)
+{
+  PT_NODE *assign;
+  int error;
+
+  for (assign = assignments; assign != NULL; assign = assign->next)
+    {
+      if (PT_IS_ASSIGN_NODE (assign) && pt_is_internal_lob_direct_source_expr (assign->info.expr.arg2))
+	{
+	  error = pt_fold_internal_lob_direct_source (parser, &assign->info.expr.arg2);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+    }
+
+  return NO_ERROR;
+}
+
 /*
  * pt_create_param_for_value () - Creates a PT_NODE to be used as a host
  *                                variable that replaces an existing value
@@ -5247,7 +5414,8 @@ pt_create_param_for_value (PARSER_CONTEXT * parser, PT_NODE * value, int host_va
 
   host_var->type_enum = value->type_enum;
   host_var->expected_domain = value->expected_domain;
-  host_var->data_type = parser_copy_tree (parser, value->data_type);
+  /* a collection's data_type is a list of its element types */
+  host_var->data_type = parser_copy_tree_list (parser, value->data_type);
   host_var->info.host_var.var_type = PT_HOST_IN;
   host_var->info.host_var.str = pt_append_string (parser, NULL, "?");
   if (PT_IS_VALUE_NODE (value) && value->info.value.host_var_index != -1)
@@ -5428,6 +5596,38 @@ pt_host_var_value_domain (PARSER_CONTEXT * parser, int index)
       return tp_domain_resolve_default (type);
     }
   return type == DB_TYPE_NULL ? &tp_Null_domain : tp_domain_cache (tp_domain_resolve_value (val, NULL));
+}
+
+/*
+ * pt_type_host_var_by_value () - CBRD-27583: in the compilation of a bind type signature, an untyped (MAYBE) user host
+ *   variable that its context does not type (no expected domain, none recorded for its position) takes the type of
+ *   its value, as a literal of the value would have (a NULL value the NULL type); the position compiles as
+ *   value-typed. Never under set_host_var: that compilation consumes the values and keeps the types it was given.
+ *   Returns whether hv was typed.
+ */
+bool
+pt_type_host_var_by_value (PARSER_CONTEXT * parser, PT_NODE * hv)
+{
+  if (hv == NULL || hv->node_type != PT_HOST_VAR || hv->type_enum != PT_TYPE_MAYBE || parser->flag.set_host_var != 0
+      || hv->info.host_var.var_type != PT_HOST_IN || hv->info.host_var.index >= parser->host_var_count
+      || parser->host_variables == NULL || parser->host_var_compiled_domains == NULL
+      || parser->host_var_expected_domains == NULL || hv->expected_domain != NULL
+      || TP_DOMAIN_TYPE (parser->host_var_expected_domains[hv->info.host_var.index]) != DB_TYPE_UNKNOWN)
+    {
+      return false;
+    }
+  TP_DOMAIN *domain = pt_host_var_value_domain (parser, hv->info.host_var.index);
+  hv->info.host_var.typed_by_value = true;
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
+    {
+      /* pt_db_to_type_enum gives no type for it */
+      hv->type_enum = PT_TYPE_NULL;
+      return true;
+    }
+  hv->type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+  parser_free_tree (parser, hv->data_type);
+  hv->data_type = pt_domain_to_data_type (parser, domain);
+  return true;
 }
 
 /*
@@ -6296,6 +6496,7 @@ pt_copy_statement_flags (PT_NODE * source, PT_NODE * destination)
 {
   destination->flag.recompile = source->flag.recompile;
   destination->flag.cannot_prepare = source->flag.cannot_prepare;
+  destination->flag.cannot_prepare_only_internal_lob_file = source->flag.cannot_prepare_only_internal_lob_file;
   destination->flag.si_datetime = source->flag.si_datetime;
   destination->flag.si_tran_id = source->flag.si_tran_id;
 }
@@ -12780,10 +12981,12 @@ pt_mk_spec_derived_dblink_table (PARSER_CONTEXT * parser, PT_NODE * from_tbl)
   class_spec_info->remote_server_name = NULL;
 
   // alias table_name
-  PARSER_VARCHAR *var_buf = 0;
+  /* Keep the raw identifier text, as remote_table_name above. The printed text is quoted when the name
+   * needs it, and kept as a name it is quoted once more in a stored view definition, which fails to parse. */
   if (class_spec_info->range_var)
     {				/* alias table name */
-      var_buf = pt_print_bytes (parser, class_spec_info->range_var);
+      new_range_var->info.name.original =
+	pt_append_string (parser, NULL, class_spec_info->range_var->info.name.original);
     }
   else
     {
@@ -12792,10 +12995,17 @@ pt_mk_spec_derived_dblink_table (PARSER_CONTEXT * parser, PT_NODE * from_tbl)
        * What if the remote table and local table name are the same?
        * In the case of "<server_name>_<table_naem>", it is necessary to review the length limitation.  
        */
-      var_buf = pt_print_bytes (parser, class_spec_info->entity_name);
-    }
+      const char *owner_name = class_spec_info->entity_name->info.name.resolved;
+      const char *exposed_name = NULL;
 
-  new_range_var->info.name.original = pt_append_string (parser, NULL, (char *) var_buf->bytes);
+      if (owner_name && owner_name[0])
+	{
+	  exposed_name = pt_append_string (parser, NULL, owner_name);
+	  exposed_name = pt_append_string (parser, exposed_name, ".");
+	}
+      new_range_var->info.name.original =
+	pt_append_string (parser, exposed_name, class_spec_info->entity_name->info.name.original);
+    }
 
 
   derived_spec->info.dblink_table.qstr = class_spec_info->entity_name;;
@@ -14561,14 +14771,13 @@ static void
 pt_dblink_dml_walk_source (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTION pre_function,
 			   SERVER_NAME_LIST * snl)
 {
-  PT_NODE *cond, *assigns, *list;
+  PT_NODE *cond, *assigns;
 
   if (node->node_type == PT_INSERT)
     {
-      for (list = node->info.insert.value_clauses->info.node_list.list; list != NULL; list = list->next)
-	{
-	  parser_walk_tree (parser, list, pre_function, snl, NULL, NULL);
-	}
+      /* Walk every row of VALUES, not only the first. Each row is a PT_NODE_LIST chained by next.
+       * The walk follows next and descends into each row's list. INSERT ... SELECT has one such node. */
+      parser_walk_tree (parser, node->info.insert.value_clauses, pre_function, snl, NULL, NULL);
       return;
     }
 
@@ -16761,20 +16970,25 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   parser(in):
  *   statement(in): the statement right after name resolution
  *
- * Note: an INSERT given the DEFAULTs of a view is printed before view translation: the compiled tree names the base
- *	 class, and the DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
+ * Note: an INSERT on a view is printed before view translation. The translated tree does not always print as a
+ *	 statement that compiles again (the assignments of an ON DUPLICATE KEY UPDATE still name the view), and the
+ *	 DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
  */
 void
 pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   unsigned int save_custom;
+  PT_NODE *entity;
 
-  if (statement == NULL)
+  if (statement == NULL || statement->node_type != PT_INSERT || statement->info.insert.spec == NULL)
     {
       return;
     }
 
-  if (statement->node_type == PT_INSERT && statement->info.insert.default_values != NULL)
+  entity = statement->info.insert.spec->info.spec.entity_name;
+  if (statement->info.insert.default_values != NULL
+      || (entity != NULL && entity->node_type == PT_NAME && entity->info.name.db_object != NULL
+	  && db_is_vclass (entity->info.name.db_object) > 0))
     {
       save_custom = parser->custom_print;
       parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;

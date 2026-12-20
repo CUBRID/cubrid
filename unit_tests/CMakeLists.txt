@@ -45,6 +45,8 @@ option (UNIT_TEST_DOUBLE_WRITE_BUFFER "Unit testing: double write buffer")
 option (UNIT_TEST_OOS "Unit testing: oos")
 option (UNIT_TEST_LOG_RECOVERY "Unit testing: log recovery (no-logging index judgment)")
 option (UNIT_TEST_JSON_BUILDER "Unit testing: JSON tree building for plan output")
+option (UNIT_TEST_LOG_WRITESET "Unit testing: writeset collection and global commit history")
+option (UNIT_TEST_LOG_APPLIER "Unit testing: log applier in-flight list, gate, pending list and queues")
 option (UNIT_TEST_BESTSPACE_MAP "Unit testing: bestspace map and sector table")
 option (UNIT_TEST_STREAM_SESSION "Unit testing: byte-stream transport consumer registry")
 option (UNIT_TEST_RADIX_SORT "Unit testing: radix run sorter")
@@ -54,6 +56,7 @@ option (UNIT_TEST_CONNECTION "Unit testing: connection placement")
 option (UNIT_TEST_WORKER_POOL_ELASTIC "Unit testing: elastic worker pool capacity policy")
 option (UNIT_TEST_SYSTEM_PARAMETER "Unit testing: server check of a system parameter change request")
 option (UNIT_TEST_SYSTEM_CATALOG "Unit testing: catalog file records")
+option (UNIT_TEST_HISTOGRAM "Unit testing: histogram blob and join selectivity")
 
 message("  unit_tests/...")
 
@@ -110,6 +113,16 @@ if (UNIT_TESTS OR UNIT_TEST_PACKING)
   message("    packing")
   add_subdirectory(packing)
 endif(UNIT_TESTS OR UNIT_TEST_PACKING)
+
+if (UNIT_TESTS OR UNIT_TEST_LOG_WRITESET)
+  message("    writeset")
+  add_subdirectory(writeset)
+endif(UNIT_TESTS OR UNIT_TEST_LOG_WRITESET)
+
+if (UNIT_TESTS OR UNIT_TEST_LOG_APPLIER)
+  message("    log_applier")
+  add_subdirectory(log_applier)
+endif(UNIT_TESTS OR UNIT_TEST_LOG_APPLIER)
 
 if (UNIT_TESTS OR UNIT_TEST_OBJECT_FACTORY)
   message("    object_factory")
@@ -187,6 +200,11 @@ if (UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
   message("    system_catalog")
   add_subdirectory(system_catalog)
 endif(UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
+
+if (UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
+  message("    histogram")
+  add_subdirectory(histogram)
+endif(UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
 
 #[[
 TODO compilation fails

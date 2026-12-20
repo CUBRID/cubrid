@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -30,6 +29,7 @@
 #endif
 
 #include "thread_compat.hpp"
+#include "storage_common.h"
 
 #ifdef CCI_XA
 
@@ -43,6 +43,7 @@ struct dblink_global_tran_row
   char user_name[DB_MAX_USER_LENGTH + 1];
   char password[DB_MAX_PASSWORD_LENGTH + 1];
   char state;			/* 'P', 'A', 'C' */
+  MVCCID insert_mvccid;		/* the transaction that wrote this version of the row */
 };
 
 /*
@@ -63,18 +64,26 @@ extern int dblink_global_tran_update_state (THREAD_ENTRY * thread_p, int gtrid, 
  * Delete the row with (gtrid, bqual). Returns NO_ERROR on success.
  */
 extern int dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, int gtrid, int bqual);
+extern int dblink_global_tran_delete_row_ex (THREAD_ENTRY * thread_p, int gtrid, int bqual, bool * not_found);
 
 /*
  * Callback for scan: return true to continue, false to stop.
  * row_data is valid only during the callback.
  */
-typedef bool (*dblink_global_tran_scan_callback) (const DBLINK_GLOBAL_TRAN_ROW * row_data);
+typedef bool (*dblink_global_tran_scan_callback) (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg);
 
 /*
  * Scan _db_global_tran rows where state is 'P', 'A', or 'C' (for recovery).
- * Invokes callback for each matching row. row_oid can be used for delete after send decision.
+ * Invokes callback for each matching row, passing arg along. row_oid can be used for delete after send decision.
  */
-extern int dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tran_scan_callback callback);
+extern int dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tran_scan_callback callback,
+						 void *arg);
+
+/*
+ * The same, for the rows of one global transaction only.
+ */
+extern int dblink_global_tran_scan_own_rows (THREAD_ENTRY * thread_p, int gtrid, MVCCID mvccid,
+					     dblink_global_tran_scan_callback callback, void *arg);
 
 #endif /* CCI_XA */
 

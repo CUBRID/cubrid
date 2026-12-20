@@ -7216,38 +7216,35 @@ qfile_reassign_list_cache_entry_owner (THREAD_ENTRY * thread_p, void *data, void
 }
 
 /*
- * qfile_reassign_list_cache_owner () - re-point every entry of a list cache hash table at a
- *   new owning XASL cache entry. Used when a recompile hands its result cache over to the
- *   replacing XASL cache entry: the entries' back-pointers (xcache_entry, query_string) were
- *   set at creation and would otherwise dangle once the old entry is freed.
- *   return: NO_ERROR or ER_FAILED
- *   list_ht_no(in): hash table id being handed over
- *   new_owner(in): the XASL cache entry that now owns the hash table
+ * qfile_move_list_cache () - Hand the result cache of an XASL cache entry over to the entry that replaces it.
+ *   return:
+ *   from(in/out) : the entry that is recompiled
+ *   to(in/out)   : the entry that replaces it
+ *
+ * Note: The back-pointers of the results (xcache_entry, query_string) are set at creation and would dangle once the old
+ *       entry is freed, so they are moved too. It is all done in CSECT_QPROC_LIST_CACHE: one who removes the entries of
+ *       the query meanwhile (xcache_invalidate_entries) clears the result cache of both, and would free the hash table
+ *       the new entry is about to have.
+ *       If nothing is moved, the results go with the last user of the old entry (xcache_unfix).
  */
-int
-qfile_reassign_list_cache_owner (THREAD_ENTRY * thread_p, int list_ht_no, XASL_CACHE_ENTRY * new_owner)
+void
+qfile_move_list_cache (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * from, XASL_CACHE_ENTRY * to)
 {
-  if (QFILE_IS_LIST_CACHE_DISABLED)
+  if (QFILE_IS_LIST_CACHE_DISABLED || csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
     {
-      return NO_ERROR;
-    }
-  if (list_ht_no < 0 || (unsigned int) list_ht_no >= qfile_List_cache.n_hts || new_owner == NULL)
-    {
-      assert (false);
-      return ER_FAILED;
+      return;
     }
 
-  if (csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
+  /* the new entry is in the cache already, and one who runs it may have given it a result cache */
+  if (from->list_ht_no >= 0 && to->list_ht_no < 0)
     {
-      return ER_FAILED;
+      to->list_ht_no = from->list_ht_no;
+      from->list_ht_no = -1;
+      (void) mht_map_no_key (thread_p, qfile_List_cache.list_hts[to->list_ht_no],
+			     qfile_reassign_list_cache_entry_owner, to);
     }
-
-  (void) mht_map_no_key (thread_p, qfile_List_cache.list_hts[list_ht_no], qfile_reassign_list_cache_entry_owner,
-			 new_owner);
 
   csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
-
-  return NO_ERROR;
 }
 
 /*
@@ -7677,7 +7674,11 @@ qfile_delete_list_cache_entry (THREAD_ENTRY * thread_p, void *data)
       /* this hash table has no entries and invalidated
        * it needs to free
        */
-      lent->xcache_entry->list_ht_no = -1;
+      if (lent->xcache_entry->list_ht_no == ht_no)
+	{
+	  /* otherwise the owner left the cache while the result was in use, and its memory may be another entry now */
+	  lent->xcache_entry->list_ht_no = -1;
+	}
       qcache_free_ht_no (thread_p, ht_no);
     }
 
@@ -7706,6 +7707,10 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
     {
       lent->invalidate = *((bool *) args);
     }
+
+  /* the call below drops this transaction from the users of the entry and may delete the entry; the query entries
+   * of this transaction must not end the use of it again */
+  qmgr_forget_list_cache_entry (thread_p, lent);
 
   return qfile_end_use_of_list_cache_entry (thread_p, lent, true);
 }
@@ -7930,7 +7935,6 @@ qfile_is_early_time (struct timeval *a, struct timeval *b)
  * qfile_update_list_cache_entry () - Update list cache entry if exist or create new
  *                               one
  *   return:
- *   list_ht_no(in) :
  *   params(in) :
  *   list_id(in) :
  *   xasl(in) :
@@ -7941,8 +7945,8 @@ qfile_is_early_time (struct timeval *a, struct timeval *b)
  *   - If an entry with the same key is already there, return it and keep its result.
  */
 QFILE_LIST_CACHE_ENTRY *
-qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB_VALUE_ARRAY * params,
-			       const QFILE_LIST_ID * list_id, XASL_CACHE_ENTRY * xasl)
+qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * params, const QFILE_LIST_ID * list_id,
+			       XASL_CACHE_ENTRY * xasl)
 {
   QFILE_LIST_CACHE_ENTRY *lent;
   MHT_TABLE *ht;
@@ -7962,6 +7966,7 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
   HL_HEAPID old_pri_heap_id;
   int i;
   int alloc_size;
+  int list_ht_no;
 
   if (QFILE_IS_LIST_CACHE_DISABLED)
     {
@@ -7991,6 +7996,14 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
    * Then, try to delete the previous one and insert new one.
    * If fail to delete, leave the cache without touch.
    */
+
+  list_ht_no = xasl->list_ht_no;
+  if (list_ht_no < 0)
+    {
+      /* the entry was removed from the cache, or handed its result cache over to its replacement, while it ran */
+      lent = NULL;
+      goto end;
+    }
 
   ht = qfile_List_cache.list_hts[list_ht_no];
   do

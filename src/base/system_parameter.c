@@ -849,6 +849,9 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_STATISTICS_SAMPLE_PAGES "statistics_sample_pages"
 
 #define PRM_NAME_PLAN_CACHE_BIND_SENSITIVITY "plan_cache_bind_sensitivity"
+#define PRM_NAME_HA_WRITESET_MAX_KEYS "ha_writeset_max_keys"
+#define PRM_NAME_HA_WRITESET_TRACE_LEVEL "ha_writeset_trace_level"
+#define PRM_NAME_HA_APPLY_WORKER_COUNT "ha_apply_worker_count"
 
 #define PRM_NAME_COST_SEQ_PAGE "cost_seq_page"
 #define PRM_NAME_COST_RANDOM_PAGE "cost_random_page"
@@ -5977,6 +5980,45 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
+  /* one value for two limits: the writeset keys of one transaction (past it, the transaction is applied in commit
+   * order) and the keys the master writeset history holds (wset_config_get_key_limit). The coupling is intended: a
+   * transaction never publishes more keys than the history can hold. A transaction near the limit can empty the
+   * history when it publishes, and then every transaction after it waits for it on the slave. A larger value also
+   * lets the history grow larger in memory. Separating the history capacity is left for the history redesign after
+   * the develop merge. */
+  {PRM_ID_HA_WRITESET_MAX_KEYS,
+   PRM_NAME_HA_WRITESET_MAX_KEYS,
+   (PRM_FOR_SERVER | PRM_FOR_HA),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 1000000}},
+   {false, {.i = 1000000}},
+   {false, {.i = 10000000}}, {false, {.i = 1}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_HA_WRITESET_TRACE_LEVEL,
+   PRM_NAME_HA_WRITESET_TRACE_LEVEL,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_FOR_HA | PRM_HIDDEN),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = 3}}, {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_HA_APPLY_WORKER_COUNT,
+   PRM_NAME_HA_APPLY_WORKER_COUNT,
+   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
+   {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
+   {false, {.i = HB_MAX_APPLY_WORKER_COUNT}}, {false, {.i = 1}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
 };
 
 /* The PL server (cub_pl) is a separate Java process that hard-codes the ordinals of the
@@ -8638,7 +8680,10 @@ prm_print (const SYSPRM_PARAM * prm, char *buf, size_t len, PRM_PRINT_MODE print
 	}
       else
 	{
-	  n = snprintf (buf, len, "%s%f", left_side, val);
+	  /* by id, the text is a key (the XASL cache's of a query string, sysprm_print_parameters_for_qry_string ()):
+	   * %f keeps 6 decimals, so two costs apart by less than 1e-6 shared one key and its plan; 9 significant digits
+	   * give a float back exactly (CBRD-28746) */
+	  n = snprintf (buf, len, (print_mode == PRM_PRINT_ID) ? "%s%.9g" : "%s%f", left_side, val);
 	}
     }
   else if (PRM_IS_STRING (prm))
@@ -8859,7 +8904,10 @@ sysprm_print_sysprm_value (PARAM_ID prm_id, SYSPRM_VALUE value, char *buf, size_
 	}
       else
 	{
-	  n = snprintf (buf, len, "%s%f", left_side, val);
+	  /* by id, the text is a key (the XASL cache's of a query string, sysprm_print_parameters_for_qry_string ()):
+	   * %f keeps 6 decimals, so two costs apart by less than 1e-6 shared one key and its plan; 9 significant digits
+	   * give a float back exactly (CBRD-28746) */
+	  n = snprintf (buf, len, (print_mode == PRM_PRINT_ID) ? "%s%.9g" : "%s%f", left_side, val);
 	}
     }
   else if (PRM_IS_STRING (prm))
