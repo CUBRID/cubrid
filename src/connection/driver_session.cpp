@@ -776,18 +776,28 @@ namespace cubconn
     static std::once_flag tls_Layout_once;
     static thread_local std::vector<unsigned char> tls_Made;	/* the thread's TLS block when it was made */
 
+    struct tls_phdr_query
+    {
+      std::uintptr_t base;
+      void *data;
+      std::size_t *memsz;
+    };
+
     static int
     tls_block_of (struct dl_phdr_info *info, size_t, void *arg)
     {
-      std::pair<std::uintptr_t, void *> *found = static_cast<std::pair<std::uintptr_t, void *> *> (arg);
-      if ((std::uintptr_t) info->dlpi_addr == found->first)
+      tls_phdr_query *found = static_cast<tls_phdr_query *> (arg);
+      if ((std::uintptr_t) info->dlpi_addr == found->base)
 	{
-	  found->second = info->dlpi_tls_data;
-	  for (int i = 0; i < info->dlpi_phnum; i++)
+	  found->data = info->dlpi_tls_data;
+	  if (found->memsz != nullptr)
 	    {
-	      if (info->dlpi_phdr[i].p_type == PT_TLS)
+	      for (int i = 0; i < info->dlpi_phnum; i++)
 		{
-		  tls_Layout.memsz = info->dlpi_phdr[i].p_memsz;
+		  if (info->dlpi_phdr[i].p_type == PT_TLS)
+		    {
+		      *found->memsz = info->dlpi_phdr[i].p_memsz;
+		    }
 		}
 	    }
 	  return 1;
@@ -799,9 +809,9 @@ namespace cubconn
     static unsigned char *
     tls_block (void)
     {
-      std::pair<std::uintptr_t, void *> found (tls_Layout.base, nullptr);
+      tls_phdr_query found = { tls_Layout.base, nullptr, nullptr };
       (void) dl_iterate_phdr (tls_block_of, &found);
-      return static_cast<unsigned char *> (found.second);
+      return static_cast<unsigned char *> (found.data);
     }
 
     /* the library's TLS symbols, from its symbol table */
@@ -851,7 +861,7 @@ namespace cubconn
 	    }
 	}
       munmap (map, st.st_size);
-      std::pair<std::uintptr_t, void *> found (tls_Layout.base, nullptr);
+      tls_phdr_query found = { tls_Layout.base, nullptr, &tls_Layout.memsz };
       (void) dl_iterate_phdr (tls_block_of, &found);
     }
 

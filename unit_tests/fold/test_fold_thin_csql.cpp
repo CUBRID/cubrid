@@ -337,7 +337,7 @@ TEST_F (FoldThinCsql, KilledClientsTransactionEnds)
   EXPECT_TRUE (gone) << list;
 }
 
-// A server stop while a local csql runs a statement ends cleanly; the server starts again.
+// A server stop while a local csql runs a statement reports line + -111 and exits cleanly; the server starts again.
 TEST_F (FoldThinCsql, ServerStopsWithRunningLocalSession)
 {
   std::string out;
@@ -347,6 +347,37 @@ TEST_F (FoldThinCsql, ServerStopsWithRunningLocalSession)
   R ().stop_broker ();
   R ().stop_server ();
   root::wait (client);
+  const std::string text = read_file (out);
+  EXPECT_NE (text.find ("In the command from line 1,"), std::string::npos) << text;
+  EXPECT_NE (text.find ("Your transaction has been aborted by the system due to server failure or mode change."),
+	     std::string::npos) << text;
+  EXPECT_EQ (text.find ("Server no longer responding."), std::string::npos) << text;
+  ASSERT_NO_FATAL_FAILURE (R ().start_server ());
+  ASSERT_NO_FATAL_FAILURE (R ().start_broker (brokers (R ())));
+}
+
+// A server stop mid-file reports the failing statement's line number with -111 and exits.
+TEST_F (FoldThinCsql, ServerStopsMidFileStatementReportsLineAndServerDown)
+{
+  const auto file = R ().dir / "tmp" / "server_down_line.sql";
+  std::ofstream (file) << "-- comment line 1\n"
+		       << "SELECT 1;\n"
+		       << "SELECT SLEEP(10);\n"
+		       << "SELECT 2;\n";
+  std::string out;
+  const pid_t client = R ().spawn ({"csql", "-u", "dba", R ().db, "-i", file.string ()}, out);
+  ASSERT_GT (client, 0);
+  usleep (1000 * 1000);
+  R ().stop_broker ();
+  R ().stop_server ();
+  const int rc = root::wait (client);
+  const std::string text = read_file (out);
+  EXPECT_NE (rc, 0) << text;
+  EXPECT_NE (text.find ("In the command from line 3,"), std::string::npos) << text;
+  EXPECT_NE (text.find ("Your transaction has been aborted by the system due to server failure or mode change."),
+	     std::string::npos) << text;
+  EXPECT_NE (text.find ("Exiting ..."), std::string::npos) << text;
+  EXPECT_EQ (text.find ("Server no longer responding."), std::string::npos) << text;
   ASSERT_NO_FATAL_FAILURE (R ().start_server ());
   ASSERT_NO_FATAL_FAILURE (R ().start_broker (brokers (R ())));
 }

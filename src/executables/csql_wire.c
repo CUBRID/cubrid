@@ -1408,6 +1408,17 @@ wire_peer_closed (void)
   return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
 }
 
+static void
+wire_set_lost_error (void)
+{
+  /* Thin csql matches the legacy client's boot_server_die_or_changed() ->
+   * tran_abort_only_client(true) error (-111); thin command utilities keep -199
+   * (unloaddb translates it and loaddb reports it). */
+  int code = (wire_Utility[0] != '\0') ? ER_NET_SERVER_CRASHED : ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED;
+
+  wire_set_error (code, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -code));
+}
+
 /* Send the assembled body and replay the reply; return the server status or
  * a negative code on a wire/server error. */
 static int
@@ -1457,8 +1468,7 @@ wire_roundtrip (wire_body * b, bool replay)
 
   if (wire_write_exact (wire_Fd, head, 8) != NO_ERROR || wire_write_exact (wire_Fd, b->buf, b->len) != NO_ERROR)
     {
-      wire_set_error (ER_NET_SERVER_CRASHED,
-		      msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_NET_SERVER_CRASHED));
+      wire_set_lost_error ();
       wire_close_fd ();
       return ER_FAILED;
     }
@@ -1471,11 +1481,7 @@ next_frame:
     {
       wire_clear_active_request ();
       wire_close_output (&output);
-      /* lost while awaiting the reply (killtran, server restart): like the send
-       * failure above, the legacy client's ER_NET_SERVER_CRASHED, which leaves
-       * csql running for ;restart */
-      wire_set_error (ER_NET_SERVER_CRASHED,
-		      msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_NET_SERVER_CRASHED));
+      wire_set_lost_error ();
       wire_close_fd ();
       return ER_FAILED;
     }
@@ -1497,8 +1503,7 @@ next_frame:
       wire_clear_active_request ();
       wire_close_output (&output);
       free (reply);
-      wire_set_error (ER_NET_SERVER_CRASHED,
-		      msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_NET_SERVER_CRASHED));
+      wire_set_lost_error ();
       wire_close_fd ();
       return ER_FAILED;
     }

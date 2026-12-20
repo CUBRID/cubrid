@@ -1064,6 +1064,8 @@ void
 css_free_conn (CSS_CONN_ENTRY * conn)
 {
   CSS_CONN_ENTRY *p, *prev = NULL, *next;
+  BOOT_CLIENT_TYPE client_type;
+  CSS_FOLD_SEAT fold_seat;
   int r;
 
   START_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
@@ -1103,9 +1105,13 @@ css_free_conn (CSS_CONN_ENTRY * conn)
       CSS_LOG_STACK ("css_free_conn - not found conn = %p in " CSS_ACTIVE_CONN_MSG, conn, CSS_ACTIVE_CONN_ARGS);
     }
 
+  /* read before css_dealloc_conn returns conn to the LIFO free list */
+  client_type = conn->client_type;
+  fold_seat = conn->fold_seat;
+
   css_shutdown_conn (conn);
   css_dealloc_conn (conn);
-  css_decrement_num_conn_fold (conn->client_type, conn->fold_seat);
+  css_decrement_num_conn_fold (client_type, fold_seat);
 
   END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
 }

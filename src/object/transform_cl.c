@@ -4472,9 +4472,22 @@ disk_to_root (OR_BUF * buf)
     {
       assert (OID_ISNULL (sm_ch_rep_dir ((MOBJ) & sm_Root_class)));	/* is dummy */
 
-      sm_Root_class.header.ch_heap.vfid.fileid = (FILEID) or_get_int (buf, &rc);
-      sm_Root_class.header.ch_heap.vfid.volid = (VOLID) or_get_int (buf, &rc);
-      sm_Root_class.header.ch_heap.hpgid = (PAGEID) or_get_int (buf, &rc);
+      FILEID fileid = (FILEID) or_get_int (buf, &rc);
+      VOLID volid = (VOLID) or_get_int (buf, &rc);
+      PAGEID hpgid = (PAGEID) or_get_int (buf, &rc);
+
+#if defined (SERVER_MODE)
+      /* sm_Root_class is process-wide and initialized once in sm_init (); avoid racing redundant writes. */
+      assert (sm_Root_class.header.ch_heap.vfid.fileid == fileid
+	      && sm_Root_class.header.ch_heap.vfid.volid == volid && sm_Root_class.header.ch_heap.hpgid == hpgid);
+      (void) fileid;
+      (void) volid;
+      (void) hpgid;
+#else
+      sm_Root_class.header.ch_heap.vfid.fileid = fileid;
+      sm_Root_class.header.ch_heap.vfid.volid = volid;
+      sm_Root_class.header.ch_heap.hpgid = hpgid;
+#endif
 
       /* name - could make sure its the same as sm_Root_class_name */
       or_advance (buf, vars[0].length);
@@ -4537,6 +4550,17 @@ tf_disk_to_class (OID * oid, RECDES * record)
   if (oid_is_root (oid))
     {
       class_ = (MOBJ) disk_to_root (buf);
+      if (class_ != NULL)
+	{
+#if defined (SERVER_MODE)
+	  /* sm_Root_class is process-wide and immutable after DB creation; publish its chn once. */
+	  static bool root_chn_initialized = ((((SM_CLASS *) class_)->header.ch_obj_header.chn = chn), true);
+	  (void) root_chn_initialized;
+	  assert (((SM_CLASS *) class_)->header.ch_obj_header.chn == (int) chn);
+#else
+	  ((SM_CLASS *) class_)->header.ch_obj_header.chn = chn;
+#endif
+	}
     }
   else
     {
@@ -4544,12 +4568,8 @@ tf_disk_to_class (OID * oid, RECDES * record)
       if (class_ != NULL)
 	{
 	  ((SM_CLASS *) class_)->repid = repid;
+	  ((SM_CLASS *) class_)->header.ch_obj_header.chn = chn;
 	}
-    }
-
-  if (class_ != NULL)
-    {
-      ((SM_CLASS *) class_)->header.ch_obj_header.chn = chn;
     }
 
   sm_bump_global_schema_version ();
