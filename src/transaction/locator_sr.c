@@ -2357,10 +2357,13 @@ end:
  *       check it here before they read the object.
  *       The class of a valid OID stays locked with SCH_S_LOCK until the transaction ends, so its heap stays for
  *       the read that follows.
- *       An OID whose page another heap file took looks like an OID of that heap and passes the check.
+ *       With no class from the client, an OID whose page another heap file took looks like an OID of that heap and
+ *       passes the check.
  *       With a class from the client, the heap of that class is checked first and the page is not read. A page of
  *       that heap that is not a heap page (a file table page) passes then, pgbuf_ordered_fix () reports it, and
  *       locator_fetch_object () answers that the object does not exist.
+ *       A page of another class is the error ER_HEAP_UNKNOWN_CLASS_OF_INSTANCE and not DISK_INVALID: the object may be
+ *       alive, and the client would skip it as deleted.
  */
 static DISK_ISVALID
 locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid_hint)
@@ -2387,7 +2390,6 @@ locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * 
 	{
 	  return valid;
 	}
-      /* the object may be of another class */
     }
 
   /* The sector check and the page read here only find the class. */
@@ -2396,10 +2398,16 @@ locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * 
     {
       return valid;
     }
-  if (class_oid_hint != NULL && OID_EQ (&class_oid, class_oid_hint))
+  if (class_oid_hint != NULL)
     {
-      /* checked above */
-      return DISK_INVALID;
+      if (OID_EQ (&class_oid, class_oid_hint))
+	{
+	  /* checked above */
+	  return DISK_INVALID;
+	}
+      /* the client would read and write the object of the other class as one of its class */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_CLASS_OF_INSTANCE, 3, OID_AS_ARGS (oid));
+      return DISK_ERROR;
     }
 
   return locator_check_page_of_class (thread_p, &vpid, &class_oid);

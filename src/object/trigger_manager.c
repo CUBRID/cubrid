@@ -1286,7 +1286,8 @@ object_to_trigger (DB_OBJECT * object, TR_TRIGGER * trigger)
    * Save the cache coherency number so we know when to re-calculate the
    * cache. Get the last dirty version.
    */
-  if (au_fetch_instance_force (object, &obj, AU_FETCH_READ, TM_TRAN_READ_FETCH_VERSION ()))
+  if (locator_refresh_class_of_instance (object) != NO_ERROR
+      || au_fetch_instance_force (object, &obj, AU_FETCH_READ, TM_TRAN_READ_FETCH_VERSION ()))
     {
       goto error;
     }

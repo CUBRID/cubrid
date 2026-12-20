@@ -80,6 +80,7 @@ extern int locator_get_cache_coherency_number (MOP mop);
 extern MOBJ locator_fetch_object (MOP mop, DB_FETCH_MODE purpose, LC_FETCH_VERSION_TYPE fetch_version_type);
 extern MOBJ locator_fetch_class (MOP class_mop, DB_FETCH_MODE purpose);
 extern MOBJ locator_fetch_class_of_instance (MOP inst_mop, MOP * class_mop, DB_FETCH_MODE purpose);
+extern int locator_refresh_class_of_instance (MOP inst_mop);
 extern MOBJ locator_fetch_instance (MOP mop, DB_FETCH_MODE purpose, LC_FETCH_VERSION_TYPE fetch_version_type);
 extern MOBJ locator_fetch_set (int num_mops, MOP * mop_set, DB_FETCH_MODE inst_purpose, DB_FETCH_MODE class_purpose,
 			       int quit_on_errors);

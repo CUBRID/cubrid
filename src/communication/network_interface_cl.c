@@ -1425,14 +1425,14 @@ heap_destroy (const HFID * hfid)
  * NOTE:
  */
 int
-heap_destroy_newly_created (const HFID * hfid, const OID * class_oid, const bool force)
+heap_destroy_newly_created (const HFID * hfid, const OID * class_oid)
 {
   int success = ER_FAILED;
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_HEAP_DESTROY_WHEN_NEW);
   RETURN_IF_MODIFICATION_REFUSED (thread_p, ER_FAILED);
 
-  success = xheap_destroy_newly_created (thread_p, hfid, class_oid, force);
+  success = xheap_destroy_newly_created (thread_p, hfid, class_oid);
 
   exit_server (*thread_p);
 

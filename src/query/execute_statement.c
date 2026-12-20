@@ -12288,7 +12288,11 @@ delete_list_by_oids (PARSER_CONTEXT * parser, PT_NODE * statement, QFILE_LIST_ID
 
   while ((error >= NO_ERROR) && cursor_status == DB_CURSOR_SUCCESS)
     {
-      error = cursor_get_tuple_value_list (&cursor_id, attrs_cnt, oids);
+      if (cursor_get_tuple_value_list (&cursor_id, attrs_cnt, oids) != NO_ERROR)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto cleanup;
+	}
       /* The select list contains instance OID - class OID pairs */
       for (idx = 0; idx < attrs_cnt && error >= NO_ERROR; idx++)
 	{
@@ -14760,6 +14764,7 @@ do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * 
   int ret_code = 0;
   OID *oids = NULL;
   int oids_count = 0;
+  MOP row;
 
   retval = do_find_unique_constraint_violations (tmpl, true, &oids, &oids_count);
   if (retval != NO_ERROR)
@@ -14773,7 +14778,13 @@ do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * 
       return NO_ERROR;
     }
 
-  update_stmt->info.update.object = ws_mop (oids, NULL);
+  row = ws_mop (oids, NULL);
+  retval = locator_refresh_class_of_instance (row);
+  if (retval != NO_ERROR)
+    {
+      goto cleanup;
+    }
+  update_stmt->info.update.object = row;
 
   ret_code = update_object_by_oid (parser, update_stmt, ON_DUPLICATE_KEY_UPDATE);
   update_stmt->info.update.object = NULL;
@@ -14833,6 +14844,12 @@ do_replace_into (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * spec, PT_NO
   for (i = 0; i < oids_count; i++)
     {
       obj = ws_mop (&oids[i], NULL);
+      error = locator_refresh_class_of_instance (obj);
+      if (error != NO_ERROR)
+	{
+	  retval = error;
+	  goto cleanup;
+	}
       error = db_is_deleted (obj);
       if (error < 0)
 	{
@@ -15658,7 +15675,9 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		  /* get current tuple of subquery result */
 		  if (cursor_get_tuple_value_list (&cursor_id, degree, vals) != NO_ERROR)
 		    {
-		      break;
+		      cursor_close (&cursor_id);
+		      ASSERT_ERROR_AND_SET (cnt);
+		      goto cleanup;
 		    }
 
 		  error = evaluate_given_defaults (parser, given, vals + degree, false);
