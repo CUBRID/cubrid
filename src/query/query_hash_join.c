@@ -2288,7 +2288,7 @@ hjoin_chain_defers_rows (const XASL_NODE * xasl)
  *   xasl(in): the block of the scan
  *
  * Note: the builds run before the block opens its scans. The rows of a spilled partition are joined after the scan
- *	 ends, out of the order of the rows of the scan.
+ *	 ends, out of the order of the rows of the scan. A build that has no state built no rows.
  */
 bool
 hjoin_chain_build_spilled (const XASL_NODE * xasl)
@@ -2299,7 +2299,7 @@ hjoin_chain_build_spilled (const XASL_NODE * xasl)
 	{
 	  const XASL_NODE *bx = ACCESS_SPEC_HASH_PROBE_SPEC (x->spec_list).build_xasl;
 
-	  if (bx == NULL || bx->proc.hashbuild.build_state == NULL || bx->proc.hashbuild.build_state->spilled)
+	  if (bx != NULL && bx->proc.hashbuild.build_state != NULL && bx->proc.hashbuild.build_state->spilled)
 	    {
 	      return true;
 	    }

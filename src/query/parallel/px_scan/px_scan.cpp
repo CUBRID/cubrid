@@ -890,10 +890,10 @@ extern "C"
   {
     *follows_chain = false;
 
-    /* a spilled hash partition is joined after the scan ends, and these blocks number, group or sort their rows */
+    /* these blocks number, group or sort their rows */
     if (!ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST) || xasl->type != BUILDLIST_PROC
 	|| xasl->proc.buildlist.groupby_list != nullptr || xasl->instnum_pred != nullptr || xasl->instnum_val != nullptr
-	|| xasl->topn_items != nullptr || hjoin_chain_build_spilled (xasl))
+	|| xasl->topn_items != nullptr)
       {
 	return NO_ERROR;
       }
@@ -991,7 +991,9 @@ extern "C"
 	return NO_ERROR;
       }
 
-    const bool keep_order = ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_KEEP_LIST_ORDER);
+    /* the rows of a spilled hash partition are joined after the scan, out of the order of the list even serially */
+    const bool keep_order = ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_KEEP_LIST_ORDER)
+			    && !hjoin_chain_build_spilled (xasl);
     if (keep_order)
       {
 	bool follows_chain = false;
