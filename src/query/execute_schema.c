@@ -455,6 +455,11 @@ static const char *get_attr_name (PT_NODE * attribute);
 static int do_add_attribute (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * atts, PT_NODE * constraints,
 			     bool error_on_not_normal);
 static int do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, DB_QUERY_TYPE * column);
+static int do_take_view_attribute_default (PARSER_CONTEXT * parser, MOP view, const char *attr_name, TP_DOMAIN * domain,
+					   DB_VALUE * default_value, DB_DEFAULT_EXPR ** default_expr,
+					   DB_DEFAULT_EXPR_TYPE ** on_update_expr);
+static int do_check_taken_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, TP_DOMAIN * domain,
+				   bool on_update);
 static DB_QUERY_TYPE *query_get_column_with_name (DB_QUERY_TYPE * query_columns, const char *name);
 static PT_NODE *get_attribute_with_name (PT_NODE * atts, const char *name);
 static PT_NODE *create_select_to_insert_into (PARSER_CONTEXT * parser, const char *class_name, PT_NODE * create_select,
@@ -9194,6 +9199,16 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
 	{
 	  goto error_exit;
 	}
+
+      if (db_is_vclass (class_obj) > 0)
+	{
+	  error = do_take_view_attribute_default (parser, class_obj, column->attr_name, column->domain, &default_value,
+						  &default_expr, &on_update_default_expr);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+	}
     }
 
   error = smt_add_attribute_w_dflt (ctemplate, attr_name, NULL, column->domain, &default_value, ID_ATTRIBUTE,
@@ -9214,6 +9229,149 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
   /* smt_add_attribute_w_dflt () keeps a clone of default_value */
 error_exit:
   db_value_clear (&default_value);
+  return error;
+}
+
+/*
+ * do_take_view_attribute_default() - give a column made from a view attribute without a DEFAULT or an ON UPDATE of
+ *				      its own the one that the view attribute takes from the attribute it selects
+ *   return: Error code
+ *   parser(in): Parser context
+ *   view(in): the view
+ *   attr_name(in): the attribute of the view
+ *   domain(in): the domain of the column
+ *   default_value(in/out): the DEFAULT value of the view attribute
+ *   default_expr(in/out): the DEFAULT expression of the view attribute
+ *   on_update_expr(in/out): the ON UPDATE of the view attribute
+ *
+ * Note : a DEFAULT goes in as a value of each view attribute on its way up, as in an INSERT through the view. An
+ *	  expression and an ON UPDATE have to suit the domain of the column, as those CREATE is given do.
+ */
+static int
+do_take_view_attribute_default (PARSER_CONTEXT * parser, MOP view, const char *attr_name, TP_DOMAIN * domain,
+				DB_VALUE * default_value, DB_DEFAULT_EXPR ** default_expr,
+				DB_DEFAULT_EXPR_TYPE ** on_update_expr)
+{
+  DB_ATTRIBUTE *view_att, *att, *casts[MQ_MAX_DEFAULT_CASTS];
+  DB_VALUE converted;
+  TP_DOMAIN_STATUS status;
+  int n_casts, i, error = NO_ERROR;
+  bool is_view_attr;
+
+  /* the caller read the DEFAULT of the attribute */
+  view_att = db_get_attribute_force (view, attr_name);
+  if (view_att == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  if ((*default_expr)->default_expr_type == DB_DEFAULT_NONE && DB_IS_NULL (default_value))
+    {
+      att = mq_fetch_default_attribute (parser, view, view_att, &is_view_attr, casts, &n_casts);
+      if (att != NULL)
+	{
+	  *default_expr = &att->default_value.default_expr;
+	  error = pr_clone_value (&att->default_value.value, default_value);
+	  if ((*default_expr)->default_expr_type != DB_DEFAULT_NONE || DB_IS_NULL (default_value))
+	    {
+	      n_casts = 0;
+	    }
+	  for (i = 0; i < n_casts && error == NO_ERROR; i++)
+	    {
+	      db_make_null (&converted);
+	      status = tp_value_cast (default_value, &converted, casts[i]->domain, false);
+	      if (status != DOMAIN_COMPATIBLE)
+		{
+		  error = tp_domain_status_er_set (status, ARG_FILE_LINE, default_value, casts[i]->domain);
+		  pr_clear_value (&converted);
+		  break;
+		}
+	      pr_clear_value (default_value);
+	      error = pr_clone_value (&converted, default_value);
+	      pr_clear_value (&converted);
+	    }
+	  if (error == NO_ERROR && (*default_expr)->default_expr_type != DB_DEFAULT_NONE)
+	    {
+	      error = do_check_taken_default (parser, att, domain, false);
+	    }
+	  if (error != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error;
+	    }
+	}
+    }
+
+  if (**on_update_expr == DB_DEFAULT_NONE)
+    {
+      att = mq_fetch_on_update_attribute (parser, view, view_att);
+      if (att != NULL && att->on_update_default_expr != DB_DEFAULT_NONE)
+	{
+	  error = do_check_taken_default (parser, att, domain, true);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	  *on_update_expr = &att->on_update_default_expr;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_check_taken_default() - check the DEFAULT expression or the ON UPDATE that a column takes from an attribute
+ *			      against the domain of the column, as CREATE checks one it is given
+ *   return: Error code
+ *   parser(in): Parser context
+ *   att(in): the attribute
+ *   domain(in): the domain of the column
+ *   on_update(in): whether the ON UPDATE is checked, not the DEFAULT expression
+ */
+static int
+do_check_taken_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, TP_DOMAIN * domain, bool on_update)
+{
+  PT_NODE *attribute, *data_type;
+  PT_TYPE_ENUM type;
+  int error;
+
+  if (tp_domain_match (att->domain, domain, TP_EXACT_MATCH))
+    {
+      /* it was checked against this domain when the attribute was given it */
+      return NO_ERROR;
+    }
+
+  /* of a collection, the types of its elements, none if it has none */
+  type = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+  data_type = pt_domain_to_data_type (parser, domain);
+  attribute = parser_new_node (parser, PT_ATTR_DEF);
+  if ((data_type == NULL && !PT_IS_COLLECTION_TYPE (type)) || attribute == NULL)
+    {
+      parser_free_tree (parser, data_type);
+      parser_free_tree (parser, attribute);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PT_NODE));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  attribute->type_enum = type;
+  attribute->data_type = data_type;
+
+  if (on_update)
+    {
+      attribute->info.attr_def.on_update = att->on_update_default_expr;
+      error = check_default_on_update_clause (parser, attribute);
+    }
+  else
+    {
+      error = do_check_kept_default_expr (parser, att, attribute);
+    }
+  if (error != NO_ERROR && pt_has_error (parser))
+    {
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      error = er_errid ();
+    }
+
+  parser_free_tree (parser, attribute);
   return error;
 }
 
