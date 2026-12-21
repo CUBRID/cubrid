@@ -2981,6 +2981,12 @@ intl_identifier_lower_string_size (const char *src)
 		    src_lower_size += intl_cp_to_utf8 (*lower_cp, lower);
 		  }
 	      }
+	    else if (cp == 0xffffffff)
+	      {
+		/* a byte that starts no valid sequence: intl_char_tolower_utf8 () copies it as it is (UTF-8 text
+		 * validation is off by default), so it takes one byte, and it is no code point to encode */
+		src_lower_size += 1;
+	      }
 	    else
 	      {
 		src_lower_size += intl_cp_to_utf8 (cp, lower);
@@ -3114,6 +3120,12 @@ intl_identifier_upper_string_size (const char *src)
 		  {
 		    src_upper_size += intl_cp_to_utf8 (*upper_cp, upper);
 		  }
+	      }
+	    else if (cp == 0xffffffff)
+	      {
+		/* a byte that starts no valid sequence: intl_char_toupper_utf8 () copies it as it is (UTF-8 text
+		 * validation is off by default), so it takes one byte, and it is no code point to encode */
+		src_upper_size += 1;
 	      }
 	    else
 	      {
