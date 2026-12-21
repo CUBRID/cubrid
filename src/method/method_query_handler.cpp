@@ -81,6 +81,7 @@ namespace cubmethod
     , m_has_result_set (false)
     , m_is_occupied (false)
     , m_query_id (-1)
+    , m_column_signature (0)
     , m_prepare_info ()
     , m_execute_info ()
     , m_prepare_call_info ()
@@ -216,7 +217,7 @@ namespace cubmethod
       }
     for (const column_info &column : m_prepare_info.column_infos)
       {
-	if (column.db_type == DB_TYPE_NULL || column.db_type == DB_TYPE_VARIABLE)
+	if (db_is_untyped_column_type ((DB_TYPE) column.db_type))
 	  {
 	    return NULL;
 	  }
@@ -297,6 +298,21 @@ namespace cubmethod
 	m_prepare_info.num_markers = get_num_markers ();
 	set_prepare_column_list_info (m_prepare_info.column_infos);
 
+	/* an execution that compiles the statement again compares its result columns with these */
+	if (m_query_result.stmt_type == CUBRID_STMT_SELECT)
+	  {
+	    error = db_get_column_signature (m_session, m_query_result.stmt_id, m_query_result.null_type_column.data (),
+					     (int) m_query_result.null_type_column.size (), &m_column_signature);
+	    if (error != NO_ERROR)
+	      {
+		m_error_ctx.set_error (error, db_error_string (1), __FILE__, __LINE__);
+		m_is_prepared = false;
+	      }
+	  }
+      }
+
+    if (error == NO_ERROR)
+      {
 	m_is_occupied = true;
       }
     else
@@ -317,11 +333,15 @@ namespace cubmethod
       }
 
     std::vector<column_info> column_infos = m_prepare_info.column_infos;
+    std::vector<char> null_type_column = m_query_result.null_type_column;
+    UINT64 column_signature = m_column_signature;
     int error = prepare_in_new_session (m_prepare_flag);
 
     if (error != NO_ERROR)
       {
 	m_prepare_info.column_infos = column_infos;
+	m_query_result.null_type_column = null_type_column;
+	m_column_signature = column_signature;
       }
     else if (has_stmt_result_set (m_query_result.stmt_type)
 	     && !is_same_column_list (column_infos, m_prepare_info.column_infos))
@@ -329,6 +349,8 @@ namespace cubmethod
 	close_and_free_session ();
 	m_is_prepared = false;
 	m_prepare_info.column_infos = column_infos;
+	m_query_result.null_type_column = null_type_column;
+	m_column_signature = column_signature;
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
 	error = ER_QPROC_INVALID_XASLNODE;
       }
@@ -817,6 +839,42 @@ namespace cubmethod
 	  }
       }
 
+    /* a compilation in this execution request is compared with the result columns of the PREPARE, the one of a
+     * session variable statement made here so that it is the one that executes */
+    error = m_session != NULL ? db_compile_before_execution (m_session) : NO_ERROR;
+    if (error == NO_ERROR && m_session != NULL && m_session->column_check == DB_COLUMNS_NEW_COMPILE)
+      {
+	if (m_query_result.stmt_type != CUBRID_STMT_SELECT)
+	  {
+	    m_session->column_check = DB_COLUMNS_NOT_CHECKED;
+	  }
+	else
+	  {
+	    UINT64 signature;
+	    error = db_get_column_signature (m_session, m_query_result.stmt_id, m_query_result.null_type_column.data (),
+					     (int) m_query_result.null_type_column.size (), &signature);
+	    if (error == NO_ERROR)
+	      {
+		m_session->column_check = signature == m_column_signature ? DB_COLUMNS_SAME : DB_COLUMNS_DIFFERENT;
+	      }
+	  }
+      }
+    if (error != NO_ERROR)
+      {
+	m_session->compiled_before_execution = false;
+	m_error_ctx.set_error (error, db_error_string (1), __FILE__, __LINE__);
+	return error;
+      }
+    if (m_session != NULL && m_session->column_check == DB_COLUMNS_DIFFERENT && !qo_need_skip_execution ())
+      {
+	/* as the server refuses a plan a DDL made invalid: the caller prepares the statement again (prepare_retry ()),
+	 * and the session is not kept */
+	close_and_free_session ();
+	m_is_prepared = false;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+	return ER_QPROC_INVALID_XASLNODE;
+      }
+
     if (flag & EXEC_RETURN_GENERATED_KEYS)
       {
 	db_session_set_return_generated_keys ((DB_SESSION *) m_session, true);
@@ -1140,7 +1198,7 @@ namespace cubmethod
 		charset = db_domain_codeset (domain);
 	      }
 
-	    if (db_type == DB_TYPE_NULL)
+	    if (db_is_untyped_column_type (db_type))
 	      {
 		m_query_result.null_type_column.push_back (1);
 	      }

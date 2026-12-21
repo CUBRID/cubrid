@@ -4608,36 +4608,20 @@ bind_term_key (PT_NODE *name, int op, DB_VALUE *v1, DB_VALUE *v2)
 /* value behind a comparison operand: a bound host variable, or a constant the rewriter left in
  * place. Auto-parameterized literals arrive as host variables too and are resolved here -- for
  * a range term they are part of the term's selectivity even though they are not what makes the
- * term value-dependent (that test stays histogram_is_user_host_var). */
+ * term value-dependent (that test stays histogram_is_user_host_var).
+ * The optimizer prices these operands with the same function (qo_operand_value), so the
+ * cardinality this walk derives tracks the one the plan was costed with -- a cast of a constant
+ * included. It computes that cast without raising a parser error (pt_value_to_db could, on a
+ * tree that is only being measured, and the statement itself would fail). The caller clears
+ * buf with db_value_clear () when done with the value. */
 static DB_VALUE *
-bind_card_arg_value (PARSER_CONTEXT *parser, PT_NODE *arg)
+bind_card_arg_value (PARSER_CONTEXT *parser, PT_NODE *arg, PT_NODE *column, DB_VALUE *buf)
 {
   if (arg == NULL)
     {
       return NULL;
     }
-
-  /* same classification the optimizer prices these bounds with (qo_between_range_arg_value), so
-   * the cardinality this walk derives tracks the one the plan was costed with. Materializing a
-   * value here instead (pt_value_to_db) could raise a parser error on a tree that is only being
-   * measured, which would surface as a failure of the statement itself. */
-  switch (qo_classify (arg))
-    {
-    case PC_HOST_VAR:
-    {
-      int idx = arg->info.host_var.index;
-
-      if (parser->host_variables == NULL || idx < 0 || idx >= parser->host_var_count + parser->auto_param_count)
-	{
-	  return NULL;
-	}
-      return &parser->host_variables[idx];
-    }
-    case PC_CONST:
-      return &arg->info.value.db_value;
-    default:
-      return NULL;
-    }
+  return qo_operand_value (parser, arg, column, buf);
 }
 
 /* does a (column RANGE {...}) term move with the bound values? A property of the statement. */
@@ -4668,15 +4652,22 @@ bind_range_key (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *name)
   for (range_node = node->info.expr.arg2; range_node != NULL; range_node = range_node->or_next)
     {
       DB_VALUE *v1, *v2;
+      DB_VALUE b1, b2;
+      bool mixed;
 
       if (range_node->node_type != PT_EXPR)
 	{
 	  return 0;
 	}
-      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1);
-      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2);
+      db_make_null (&b1);
+      db_make_null (&b2);
+      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1, name, &b1);
+      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2, name, &b2);
       h = bind_fp_mix (h, (std::uint64_t) range_node->info.expr.op);
-      if ((v1 != NULL && !bind_value_image_mix (&h, v1)) || (v2 != NULL && !bind_value_image_mix (&h, v2)))
+      mixed = (v1 == NULL || bind_value_image_mix (&h, v1)) && (v2 == NULL || bind_value_image_mix (&h, v2));
+      db_value_clear (&b1);
+      db_value_clear (&b2);
+      if (!mixed)
 	{
 	  return 0;
 	}
@@ -4716,10 +4707,13 @@ bind_card_range_selectivity (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *nam
   for (range_node = node->info.expr.arg2; range_node != NULL && priced; range_node = range_node->or_next)
     {
       DB_VALUE *v1, *v2;
+      DB_VALUE b1, b2;
       double item_sel = 0.0;
 
-      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1);
-      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2);
+      db_make_null (&b1);
+      db_make_null (&b2);
+      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1, name, &b1);
+      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2, name, &b2);
       if (v1 == NULL)
 	{
 	  priced = false;
@@ -4740,6 +4734,8 @@ bind_card_range_selectivity (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *nam
 	{
 	  priced = qo_between_range_histogram_selectivity (name, range_node->info.expr.op, v1, v2, &item_sel);
 	}
+      db_value_clear (&b1);
+      db_value_clear (&b2);
       total += item_sel;
     }
 
@@ -4791,7 +4787,10 @@ bind_term_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_
     }
 
   {
-    DB_VALUE *val = bind_card_arg_value (parser, hv);
+    /* hv is a host variable (histogram_split_hv_predicate): with no column, nothing is computed into the buffer */
+    DB_VALUE unused;
+    db_make_null (&unused);
+    DB_VALUE *val = bind_card_arg_value (parser, hv, NULL, &unused);
 
     if (val == NULL)
       {
