@@ -270,6 +270,13 @@ static int locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES
 						 FUNC_PRED_UNPACK_INFO * func_preds,
 						 LOCATOR_INDEX_ACTION_FLAG idx_action_flag, bool has_BU_lock);
 static bool locator_index_has_attr (OR_INDEX * index, ATTR_ID * att_id, int n_att_id);
+static bool locator_update_may_change_index (OR_CLASSREP * classrep, ATTR_ID * att_id, int n_att_id);
+static int locator_find_replication_key_index (THREAD_ENTRY * thread_p, const OID * class_oid, OR_CLASSREP * classrep,
+					       const REPL_INFO * repl_info, int *rk_index);
+static int locator_repl_log_update (THREAD_ENTRY * thread_p, OID * class_oid, OID * oid, RECDES * old_recdes,
+				    RECDES * new_recdes, HEAP_CACHE_ATTRINFO * old_attrinfo,
+				    HEAP_CACHE_ATTRINFO * new_attrinfo, int rk_index, DB_VALUE * old_key,
+				    REPL_INFO * repl_info);
 static int locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID * inst_oid,
 				      RECDES * recdes, RECDES * new_recdes, bool * is_cached, LC_COPYAREA ** copyarea,
 				      ATTR_ID * att_id, int n_att_id);
@@ -4608,6 +4615,27 @@ locator_index_has_attr (OR_INDEX * index, ATTR_ID * att_id, int n_att_id)
 }
 
 /*
+ * locator_update_may_change_index () - may an UPDATE of the attributes change an index of the class?
+ *
+ * return: true when an index has one of them, or has a filter predicate, which may read any attribute
+ */
+static bool
+locator_update_may_change_index (OR_CLASSREP * classrep, ATTR_ID * att_id, int n_att_id)
+{
+  int i;
+
+  for (i = 0; i < classrep->n_indexes; i++)
+    {
+      if (classrep->indexes[i].filter_predicate != NULL
+	  || locator_index_has_attr (&classrep->indexes[i], att_id, n_att_id))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
  * locator_check_foreign_key () -
  *
  * return: NO_ERROR if all OK, ER_ status otherwise
@@ -8606,26 +8634,18 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		}
 	    }
 
-	  if (!HEAP_IS_UPDATE_INPLACE (force_in_place))
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+	  if (!HEAP_IS_UPDATE_INPLACE (force_in_place) && !(has_index & LC_FLAG_HAS_UNIQUE_INDEX))
 	    {
-	      LOG_TDES *tdes;
+	      MVCC_REC_HEADER old_rec_header;
 
-	      tdes = LOG_FIND_CURRENT_TDES (thread_p);
-	      if (!(has_index & LC_FLAG_HAS_UNIQUE_INDEX))
-		{
-		  MVCC_REC_HEADER old_rec_header;
-
-		  or_mvcc_get_header (oldrecdes, &old_rec_header);
-		  if (logtb_find_current_mvccid (thread_p) != old_rec_header.mvcc_ins_id)
-		    {
-#if defined (SERVER_MODE)
-		      /* If not inserted by me, I must have lock. */
-		      assert (lock_has_lock_on_object (oid, class_oid, X_LOCK) > 0);
-#endif /* SERVER_MODE */
-		    }
-		}
+	      or_mvcc_get_header (oldrecdes, &old_rec_header);
+	      /* If not inserted by me, I must have lock. */
+	      assert (logtb_find_current_mvccid (thread_p) == old_rec_header.mvcc_ins_id
+		      || lock_has_lock_on_object (oid, class_oid, X_LOCK) > 0);
 	    }
-	  else if (force_in_place == UPDATE_INPLACE_OLD_MVCCID)
+#endif /* SERVER_MODE && !NDEBUG */
+	  if (force_in_place == UPDATE_INPLACE_OLD_MVCCID)
 	    {
 	      MVCC_REC_HEADER old_rec_header, new_rec_header;
 
@@ -12650,6 +12670,150 @@ end:
 }
 
 /*
+ * locator_find_replication_key_index () - find the index whose key identifies a row of the class in the replication log
+ *
+ * return: NO_ERROR or error code
+ *   rk_index(out): its position in the representation, or -1 when the change of the row is not replicated
+ */
+static int
+locator_find_replication_key_index (THREAD_ENTRY * thread_p, const OID * class_oid, OR_CLASSREP * classrep,
+				    const REPL_INFO * repl_info, int *rk_index)
+{
+  bool repl_on = false;
+  int i, error_code;
+
+  *rk_index = -1;
+  if (repl_info == NULL || !locator_should_collect_wset (thread_p, repl_info->need_replication))
+    {
+      return NO_ERROR;
+    }
+
+  for (i = 0; i < classrep->n_indexes; i++)
+    {
+      if (or_is_replication_candidate_key (&classrep->indexes[i]))
+	{
+	  /* A class-record fetch failure here can carry a real error such as ER_INTERRUPTED
+	   * (e.g. the transaction was killed); propagate it instead of dropping it. */
+	  error_code = heap_get_class_repl_on (thread_p, class_oid, &repl_on);
+	  if (error_code == NO_ERROR && repl_on)
+	    {
+	      *rk_index = i;
+	    }
+	  return error_code;
+	}
+    }
+  return NO_ERROR;
+}
+
+/*
+ * locator_repl_log_update () - write the replication records of an updated row
+ *
+ * return: NO_ERROR or error code
+ *   new_attrinfo(in): index values of the new row, or NULL when the UPDATE changes no key: the key of the old row is
+ *		       then the key of both rows, and old_attrinfo holds no values yet
+ *   rk_index(in): what locator_find_replication_key_index () found
+ *   old_key(in): replication key of the old row if the caller has it, or NULL
+ */
+static int
+locator_repl_log_update (THREAD_ENTRY * thread_p, OID * class_oid, OID * oid, RECDES * old_recdes, RECDES * new_recdes,
+			 HEAP_CACHE_ATTRINFO * old_attrinfo, HEAP_CACHE_ATTRINFO * new_attrinfo, int rk_index,
+			 DB_VALUE * old_key, REPL_INFO * repl_info)
+{
+  OR_INDEX *index;
+  DB_VALUE old_dbvalue, new_dbvalue, *new_key;
+  char oldbuf[DBVAL_BUFSIZE + MAX_ALIGNMENT], newbuf[DBVAL_BUFSIZE + MAX_ALIGNMENT];
+  TP_DOMAIN *key_domain = NULL;
+  BTID btid;
+  bool collect_old_key = (old_key == NULL);	/* the loop did not take the key, nor its writeset key */
+  int error_code = NO_ERROR;
+
+  if (rk_index == -1)
+    {
+      /* A foreign key action must not take the LSA of this update as the target of its own record. */
+      LSA_SET_NULL (&LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p))->repl_insert_lsa);
+      if (repl_info != NULL)
+	{
+	  repl_info->need_replication = false;
+	}
+      return NO_ERROR;
+    }
+
+  index = &old_attrinfo->last_classrepr->indexes[rk_index];
+  db_make_null (&old_dbvalue);
+  db_make_null (&new_dbvalue);
+
+  if (old_key == NULL)
+    {
+      /* a key of several columns is read from the record */
+      if (new_attrinfo == NULL && index->n_atts == 1)
+	{
+	  error_code = heap_attrinfo_read_dbvalues (thread_p, oid, old_recdes, old_attrinfo);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	}
+      old_key =
+	heap_attrvalue_get_key (thread_p, rk_index, old_attrinfo, old_recdes, &btid, &old_dbvalue,
+				PTR_ALIGN (oldbuf, MAX_ALIGNMENT), NULL, &key_domain);
+      if (old_key == NULL)
+	{
+	  return ER_FAILED;
+	}
+      if (DB_VALUE_DOMAIN_TYPE (old_key) == DB_TYPE_MIDXKEY)
+	{
+	  /* the asc/desc properties in a midxkey of the log applier may be inaccurate: give it the index's domain */
+	  old_key->data.midxkey.domain = key_domain;
+	}
+    }
+
+  if (heap_recdes_contains_oos (new_recdes))
+    {
+      new_key = old_key;
+      if (new_attrinfo != NULL)
+	{
+	  key_domain = NULL;
+	  new_key =
+	    heap_attrvalue_get_key (thread_p, rk_index, new_attrinfo, new_recdes, &btid, &new_dbvalue,
+				    PTR_ALIGN (newbuf, MAX_ALIGNMENT), NULL, &key_domain);
+	  if (new_key == NULL)
+	    {
+	      error_code = ER_FAILED;
+	      goto end;
+	    }
+	  if (DB_VALUE_DOMAIN_TYPE (new_key) == DB_TYPE_MIDXKEY)
+	    {
+	      /* without its domain, or_pack_mem_value () packs no key */
+	      new_key->data.midxkey.domain = key_domain;
+	    }
+	}
+      error_code = locator_repl_log_oos_inserts (thread_p, class_oid, new_key, index);
+      if (error_code != NO_ERROR)
+	{
+	  goto end;
+	}
+    }
+
+  error_code =
+    repl_log_insert (thread_p, class_oid, oid, LOG_REPLICATION_DATA, RVREPL_DATA_UPDATE, old_key, index,
+		     (REPL_INFO_TYPE) repl_info->repl_info_type);
+  if (error_code == NO_ERROR && collect_old_key)
+    {
+      /* The loop did not take the replication key: the UPDATE changes none of its columns, so the old key is the key
+       * of both rows. It also orders the other keys that the UPDATE leaves alone, since every change that gives them
+       * to the row or takes them from it collects this key too. */
+      error_code =
+	locator_collect_wset_key (thread_p, repl_info->need_replication, old_attrinfo, rk_index, oid, old_key,
+				  key_domain, "UPDATE", "OLD");
+    }
+
+end:
+  pr_clear_value (&new_dbvalue);
+  pr_clear_value (&old_dbvalue);
+  return error_code;
+}
+
+/*
  * locator_update_index () - Update index entries
  *
  * return: NO_ERROR if all OK, ER_ status otherwise
@@ -12684,8 +12848,8 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   bool new_isnull, old_isnull;
   const PR_TYPE *pr_type;
   OR_INDEX *index = NULL;
-  int i, j, k, num_btids, old_num_btids, unique_pk;
-  bool found_btid = true;
+  int i, num_btids, old_num_btids, unique_pk;
+  bool found_btid;
   btree_unique_stats *unique_stat_info;
   HEAP_IDX_ELEMENTS_INFO new_idx_info;
   HEAP_IDX_ELEMENTS_INFO old_idx_info;
@@ -12751,6 +12915,38 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
       return ER_FAILED;
     }
   new_attrinfo = &space_attrinfo[0];
+
+  if (new_num_found > 0)
+    {
+      bool may_change_index = locator_update_may_change_index (new_attrinfo->last_classrepr, att_id, n_att_id);
+
+      if (!may_change_index && !log_does_allow_replication ())
+	{
+	  if (repl_info != NULL)
+	    {
+	      repl_info->need_replication = false;
+	    }
+	  heap_attrinfo_end (thread_p, new_attrinfo);
+	  return NO_ERROR;
+	}
+
+      error_code =
+	locator_find_replication_key_index (thread_p, class_oid, new_attrinfo->last_classrepr, repl_info,
+					    &rk_btid_index);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+      if (!may_change_index)
+	{
+	  /* only the replication record needs a key, and the old row has it */
+	  error_code =
+	    locator_repl_log_update (thread_p, class_oid, oid, old_recdes, new_recdes, new_attrinfo, NULL,
+				     rk_btid_index, NULL, repl_info);
+	  heap_attrinfo_end (thread_p, new_attrinfo);
+	  return error_code;
+	}
+    }
 
   old_num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &space_attrinfo[1], &old_idx_info);
   old_num_btids = old_idx_info.num_btids;
@@ -12827,52 +13023,11 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   for (i = 0; i < num_btids; i++)
     {
       index = &(new_attrinfo->last_classrepr->indexes[i]);
-      /* the check below sets found_btid only for some indexes: start every index from true */
-      found_btid = true;
-      /* TODO: The replication condition is checked here inside the loop, but the actual
-       *       replication log is generated after the loop. This split is worth cleaning up
-       *       in a future refactoring. */
-      if (rk_btid_index == -1 && repl_info != NULL
-	  && locator_should_collect_wset (thread_p, repl_info->need_replication)
-	  && or_is_replication_candidate_key (index))
+      /* an index with none of the updated attributes keeps its key, but the row may enter or leave its filter */
+      found_btid = locator_index_has_attr (index, att_id, n_att_id);
+      if (!found_btid && index->filter_predicate == NULL)
 	{
-	  bool repl_on = false;
-
-	  /* A class-record fetch failure here can carry a real error such as ER_INTERRUPTED
-	   * (e.g. the transaction was killed); propagate it instead of dropping it. */
-	  error_code = heap_get_class_repl_on (thread_p, class_oid, &repl_on);
-	  if (error_code != NO_ERROR)
-	    {
-	      goto error;
-	    }
-	  if (repl_on)
-	    {
-	      rk_btid_index = i;
-	    }
-	}
-
-      /* check for specified update attributes */
-      if ((att_id != NULL) && ((use_mvcc == false) || (index->type == BTREE_PRIMARY_KEY && index->fk != NULL)))
-	{
-	  found_btid = false;	/* guess as not found */
-
-	  for (j = 0; j < n_att_id && !found_btid; j++)
-	    {
-	      for (k = 0; k < index->n_atts && !found_btid; k++)
-		{
-		  if (att_id[j] == (ATTR_ID) (index->atts[k]->id))
-		    {		/* the index key_type has updated attr */
-		      found_btid = true;
-		    }
-		}
-	    }
-
-	  /* in MVCC, in case of BTREE_PRIMARY_KEY having FK need to update PK index but skip foreign key restrictions
-	   * checking */
-	  if (!found_btid && !index->filter_predicate && (index->type != BTREE_PRIMARY_KEY || index->fk == NULL))
-	    {
-	      continue;		/* skip and go ahead */
-	    }
+	  continue;
 	}
 
       do_delete_only = false;
@@ -13155,9 +13310,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	  CUBRID_IDX_UPDATE_END (classname, index->btname, 0);
 #endif /* ENABLE_SYSTEMTAP */
 
-	  /* In MVCC need to check for specified update attributes */
-	  if (!locator_Dont_check_foreign_key && !same_key && index->type == BTREE_PRIMARY_KEY && index->fk
-	      && found_btid)
+	  if (!locator_Dont_check_foreign_key && !same_key && index->type == BTREE_PRIMARY_KEY && index->fk)
 	    {
 	      assert (do_insert_only == false && do_delete_only == false);
 
@@ -13235,124 +13388,18 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	}
     }
 
-  if (rk_btid_index != -1)
+  error_code =
+    locator_repl_log_update (thread_p, class_oid, oid, old_recdes, new_recdes, old_attrinfo, new_attrinfo,
+			     rk_btid_index, repl_old_key, repl_info);
+  if (error_code != NO_ERROR)
     {
-      assert (repl_info != NULL);
-
-      if (repl_old_key == NULL)
-	{
-	  key_domain = NULL;
-	  repl_old_key =
-	    heap_attrvalue_get_key (thread_p, rk_btid_index, old_attrinfo, old_recdes, &old_btid, &old_dbvalue,
-				    aligned_oldbuf, NULL, &key_domain);
-	  if (repl_old_key == NULL)
-	    {
-	      error_code = ER_FAILED;
-	      goto error;
-	    }
-
-	  old_isnull = db_value_is_null (repl_old_key);
-	  pr_type = pr_type_from_id (DB_VALUE_DOMAIN_TYPE (repl_old_key));
-	  if (pr_type == NULL)
-	    {
-	      error_code = ER_FAILED;
-	      goto error;
-	    }
-
-	  if (pr_type->id == DB_TYPE_MIDXKEY)
-	    {
-	      /*
-	       * The asc/desc properties in midxkey from log_applier may be
-	       * inaccurate. therefore, we should use btree header's domain
-	       * while processing btree search request from log_applier.
-	       */
-	      repl_old_key->data.midxkey.domain = key_domain;
-	    }
-	}
-
-      /* insert oos replication log */
-      if (heap_recdes_contains_oos (new_recdes))
-	{
-	  /* The loop above leaves new_key at the key of the last index it visited, not necessarily the RK. A MIDXKEY
-	   * needs its domain: without one, or_pack_mem_value () packs no key. */
-	  db_make_null (&new_dbvalue);
-	  key_domain = NULL;
-	  new_key =
-	    heap_attrvalue_get_key (thread_p, rk_btid_index, new_attrinfo, new_recdes, &new_btid, &new_dbvalue,
-				    aligned_newbuf, NULL, &key_domain);
-	  if (new_key == NULL)
-	    {
-	      error_code = ER_FAILED;
-	      goto error;
-	    }
-	  if (DB_VALUE_DOMAIN_TYPE (new_key) == DB_TYPE_MIDXKEY)
-	    {
-	      new_key->data.midxkey.domain = key_domain;
-	    }
-
-	  error_code =
-	    locator_repl_log_oos_inserts (thread_p, class_oid, new_key,
-					  &new_attrinfo->last_classrepr->indexes[rk_btid_index]);
-	  if (error_code != NO_ERROR)
-	    {
-	      goto error;
-	    }
-
-	  if (new_key == &new_dbvalue)
-	    {
-	      pr_clear_value (&new_dbvalue);
-	      new_key = NULL;
-	    }
-	}
-
-      error_code =
-	repl_log_insert (thread_p, class_oid, oid, LOG_REPLICATION_DATA, RVREPL_DATA_UPDATE, repl_old_key,
-			 &new_attrinfo->last_classrepr->indexes[rk_btid_index],
-			 (REPL_INFO_TYPE) repl_info->repl_info_type);
-
-      if (error_code == NO_ERROR && !free_old_key)
-	{
-	  /* Reached only when the loop skipped the replication key index: an in-place update on an
-	   * MVCC-disabled class (e.g. db_serial) with the replication key columns untouched - the key is
-	   * unchanged, so the old key alone identifies the row. Mutually exclusive with the in-loop
-	   * block (no double counting). old_btid, filled by the fetch above, has that index's VFID. */
-	  error_code = locator_collect_wset_key (thread_p, repl_info->need_replication, old_attrinfo,
-						 rk_btid_index, oid, repl_old_key, key_domain, "UPDATE", "OLD");
-	}
-
-      if (free_old_key)
-	{
-	  pr_free_ext_value (repl_old_key);
-	  repl_old_key = NULL;
-	  free_old_key = false;
-	}
-      else if (repl_old_key == &old_dbvalue)
-	{
-	  pr_clear_value (&old_dbvalue);
-	  repl_old_key = NULL;
-	}
-
-      if (error_code != NO_ERROR)
-	{
-	  goto error;
-	}
+      goto error;
     }
-  else
+  if (free_old_key)
     {
-      /*
-       * clear repl_insert_lsa to make sure that FK action
-       * does not overwrite the original update's target lsa.
-       */
-      tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-      tdes = LOG_FIND_TDES (tran_index);
-
-      LSA_SET_NULL (&tdes->repl_insert_lsa);
-
-      /* No need to replicate this record since there is no primary key */
-      if (repl_info != NULL)
-	{
-	  repl_info->need_replication = false;
-	}
+      pr_free_ext_value (repl_old_key);
+      repl_old_key = NULL;
+      free_old_key = false;
     }
 
   heap_attrinfo_end (thread_p, new_attrinfo);
