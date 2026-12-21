@@ -12161,8 +12161,10 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
     }
 
   /* Whether these row locks are the statement's (a DML target or a click counter's scan), not SELECT ... FOR UPDATE's.
-   * The fact sits on the top node only, so the caller passes it in; the opener decides per class whether they end. */
-  upddel_target_scan = (mvcc_select_lock_needed && stmt_scoped_locks);
+   * The fact sits on the top node only, so the caller passes it in; the opener decides per class whether they end.
+   * A click counter (force_select_lock) locks every spec, and those FOR UPDATE names stay locked to commit. */
+  upddel_target_scan = (mvcc_select_lock_needed && stmt_scoped_locks
+			&& !(force_select_lock && ACCESS_SPEC_IS_FLAGED (curr_spec, ACCESS_SPEC_FLAG_FOR_UPDATE)));
 
   /* Finalize cached-scan activation once per open, before dispatching on access method. The
    * driving-scan gate is assigned next to fixed_scan in qexec_execute_mainblock_internal ();
