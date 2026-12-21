@@ -179,6 +179,7 @@ static QMGR_QUERY_ENTRY *qmgr_find_query_entry (QMGR_QUERY_ENTRY * query_list_p,
 static void qmgr_delete_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int trans_ind);
 static void qmgr_free_tran_entries (void);
 
+static bool qmgr_record_modified_classes (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_ENTRY * tran_entry_p);
 static void qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p);
 static bool qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index);
 static OID_BLOCK_LIST *qmgr_allocate_oid_block (THREAD_ENTRY * thread_p);
@@ -2496,6 +2497,40 @@ xqmgr_dump_query_cache (THREAD_ENTRY * thread_p, FILE * out_fp)
  *       	       TRANSACTION COORDINATION ROUTINES
  */
 
+/*
+ * qmgr_record_modified_classes () - record in the list cache that the committing transaction changed its classes
+ *   return: true if the list cache has entries to invalidate
+ *   tran_index(in) : the transaction index
+ *   tran_entry_p(in) : the transaction entry
+ *
+ * Note: recorded also when the cache has no entries: a transaction whose snapshot is older than this commit must not
+ *       store its result afterwards (CBRD-29020).
+ */
+static bool
+qmgr_record_modified_classes (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_ENTRY * tran_entry_p)
+{
+  OID_BLOCK_LIST *oid_block_p;
+  LOG_TDES *tdes_p;
+  MVCCID mvccid = MVCCID_NULL;
+  bool has_entries = false;
+
+  tdes_p = LOG_FIND_TDES (tran_index);
+  if (tdes_p != NULL)
+    {
+      mvccid = tdes_p->mvccinfo.id;
+    }
+
+  for (oid_block_p = tran_entry_p->modified_classes_p; oid_block_p; oid_block_p = oid_block_p->next)
+    {
+      if (qfile_record_list_cache_changes (thread_p, mvccid, oid_block_p->oid_array, oid_block_p->last_oid_idx))
+	{
+	  has_entries = true;
+	}
+    }
+
+  return has_entries;
+}
+
 static void
 qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p)
 {
@@ -2657,10 +2692,11 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
    * whoever is assigned the index next. */
   tran_entry_p->is_dblink_sink_aborted = false;
 
-  /* if the transaction is aborting, clear relative cache entries */
+  /* if the transaction is committing, clear relative cache entries */
   if (tran_entry_p->modified_classes_p)
     {
-      if (!is_abort && !QFILE_IS_LIST_CACHE_DISABLED && !qfile_has_no_cache_entries ())
+      if (!is_abort && !QFILE_IS_LIST_CACHE_DISABLED
+	  && qmgr_record_modified_classes (thread_p, tran_index, tran_entry_p))
 	{
 	  qmgr_clear_relative_cache_entries (thread_p, tran_entry_p);
 	}
