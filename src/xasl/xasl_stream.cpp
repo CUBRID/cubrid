@@ -56,7 +56,9 @@ stx_get_xasl_errcode (THREAD_ENTRY *thread_p)
 void
 stx_set_xasl_errcode (THREAD_ENTRY *thread_p, int errcode)
 {
-  /* CBRD-29142: keep the first error; callers that see a restore fail often set ER_OUT_OF_VIRTUAL_MEMORY over it */
+  /* CBRD-29142: keep the first error; callers that see a restore fail often set ER_OUT_OF_VIRTUAL_MEMORY over it.
+   * So the entry point of an unpacking must clear the error with NO_ERROR before it starts, as the three stream maps
+   * of stream_to_xasl.c do; an error left from an earlier unpacking would otherwise stay. */
   if (errcode != NO_ERROR && stx_get_xasl_errcode (thread_p) != NO_ERROR)
     {
       return;
@@ -89,6 +91,9 @@ stx_set_invalid_stream (THREAD_ENTRY *thread_p)
  *
  * Note: CBRD-29142: the stream comes from the client. A wrong offset in it made the server read outside the stream
  *       and stop, so the offsets that lead to a restore are checked here and turn into an error for the query.
+ *       The restore of a structure checks its first OR_INT_SIZE bytes only, as the packed size of a structure is
+ *       not known here: an offset near the end of the stream still passes, and the stx_build_* function that
+ *       follows can read past the stream. Arrays, strings and program images are checked for all their bytes.
  */
 bool
 stx_check_stream_range (THREAD_ENTRY *thread_p, const char *ptr, INT64 size)
@@ -380,11 +385,19 @@ stx_restore_string (THREAD_ENTRY *thread_p, char *&ptr)
     }
 
   length = OR_GET_INT (bufptr);
-  if (length != -1 && (length <= 0 || !stx_check_stream_range (thread_p, bufptr, OR_INT_SIZE + (INT64) length)))
+  if (length != -1)
     {
       /* CBRD-29142 */
-      stx_set_invalid_stream (thread_p);
-      return NULL;
+      if (length <= 0)
+	{
+	  stx_set_invalid_stream (thread_p);
+	  return NULL;
+	}
+      if (!stx_check_stream_range (thread_p, bufptr, OR_INT_SIZE + (INT64) length))
+	{
+	  /* the error is set by the check */
+	  return NULL;
+	}
     }
 
   if (length == -1)
