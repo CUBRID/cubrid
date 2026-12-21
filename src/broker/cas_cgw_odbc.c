@@ -1272,6 +1272,8 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NO_MORE_MEMORY, 0);
 	    return ER_INTERFACE_NO_MORE_MEMORY;
 	  }
+	/* held by the list at once, so that cgw_free_bind_value () frees it also when the conversion fails */
+	value_list->wchar_val = out_string;
 
 	err_code = cgw_utf8_to_unicode (value, out_string, out_length);
 
@@ -1281,7 +1283,6 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    goto ODBC_ERROR;
 	  }
 
-	value_list->wchar_val = out_string;
 	value_list->cbValue = SQL_NTS;
 
 	SQL_CHK_ERR (srv_handle->cgw_hstmt,
