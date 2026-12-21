@@ -307,6 +307,9 @@ public class ExecuteThread extends Thread {
                     }
                 } finally {
                     ctx = null;
+                    // its target class may hold the Context of the session in a static field (the
+                    // connection of the generated code): do not keep it after the session has ended
+                    storedProcedure = null;
                 }
 
                 if (exchangePending) {
