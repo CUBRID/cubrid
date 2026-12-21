@@ -56,8 +56,8 @@ namespace parallel_scan
 	  m_rtmem_account ((query_entry != nullptr && query_entry->qctx != nullptr)
 			   ? rtmem_qctx_get_account (query_entry->qctx)
 			   : rtmem_heap_get_account ((thread_get_thread_entry_info () != nullptr)
-						     ? thread_get_thread_entry_info ()->private_heap_id
-						     : parent_thread_p->private_heap_id)),
+			       ? thread_get_thread_entry_info ()->private_heap_id
+			       : parent_thread_p->private_heap_id)),
 	  m_query_entry (query_entry),
 	  m_xasl_cache_entry (nullptr),
 	  m_xasl_clone ({nullptr, nullptr}),

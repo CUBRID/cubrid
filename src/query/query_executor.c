@@ -18881,8 +18881,7 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
   *done = stop;
 
   const UINT64 mem_limit = ctx->wm_area.registered
-    ? (UINT64) workmem_area_check_grant (&ctx->wm_area)
-    : qexec_hash_gby_mem_limit ();
+    ? (UINT64) workmem_area_check_grant (&ctx->wm_area) : qexec_hash_gby_mem_limit ();
   if ((UINT64) MAX (ctx->hash_size, 0) > mem_limit)
     {
       n_note = qexec_gby_index_note (st, ctx, note_he, note_slot);

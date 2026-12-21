@@ -43,8 +43,8 @@ namespace parallel_query
     assert (m_worker_manager != nullptr);
     cubthread::entry *cur_thread_p = thread_get_thread_entry_info ();
     m_rtmem_account = rtmem_heap_get_account ((cur_thread_p != nullptr)
-					      ? cur_thread_p->private_heap_id
-					      : main_thread_ref.private_heap_id);
+		      ? cur_thread_p->private_heap_id
+		      : main_thread_ref.private_heap_id);
   }
 
   void

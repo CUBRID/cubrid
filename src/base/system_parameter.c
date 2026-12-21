@@ -9767,8 +9767,7 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
-      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value->bi != 0ULL
-	  && value->bi < PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES)
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value->bi != 0ULL && value->bi < PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
