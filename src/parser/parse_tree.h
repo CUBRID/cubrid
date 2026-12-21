@@ -4210,6 +4210,8 @@ struct parser_node
 				 * checks read */
     unsigned auto_param_cast_arg:1;	/* a CAST of a literal whose literal qo_auto_parameterize () turns into a
 					 * host variable, as it does a bare literal */
+    unsigned semi_anti_do_not_fold:1;	/* CBRD-28792: do_not_fold is set by pt_check_semi_anti_join () to print the
+					 * ON condition as written, and a trigger clears both after printing it */
   } flag;
   PT_STATEMENT_INFO info;	/* depends on 'node_type' field */
 };

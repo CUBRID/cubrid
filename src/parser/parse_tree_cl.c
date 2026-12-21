@@ -20006,7 +20006,7 @@ pt_is_const_expr_node (PT_NODE * node)
 	  return pt_is_const_expr_node (node->info.expr.arg1);
 	case PT_COERCIBILITY:
 	  /* coercibility is always folded to constant */
-	  assert (false);
+	  return true;
 	case PT_WIDTH_BUCKET:
 
 	  return (pt_is_const_expr_node (node->info.expr.arg1) && pt_is_const_expr_node (node->info.expr.arg2)
