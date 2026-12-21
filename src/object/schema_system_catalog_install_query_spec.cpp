@@ -1208,7 +1208,7 @@ sm_define_view_package_spec (void)
 std::string
 sm_define_view_package_code_spec (void)
 {
-  char stmt [2048];
+  char stmt [4096];
 
   // *INDENT-OFF*
   int n = snprintf (stmt, sizeof(stmt),
@@ -1217,12 +1217,16 @@ sm_define_view_package_code_spec (void)
 	  "SUBSTRING_INDEX ([c].[pkg_unique_name], '.', -1) AS [pkg_name], "
 	  "[c].[owner].[name] AS [owner], "
 	  "[c].[scode_spec] AS [spec_code], "
-	  "[c].[scode_body] AS [body_code] "
+	  /* the spec is the interface for the users with EXECUTE, the body is only for the owner */
+	  "CASE "
+	    "WHEN " AUTH_CHECK_USER ("[c].[owner].[name]") " THEN [c].[scode_body] "
+	    "ELSE NULL "
+	    "END AS [body_code] "
 	"FROM "
 	  /* CT_PACKAGE_CODE_NAME */
 	  "[%s] AS [c] "
 	"WHERE "
-	  AUTH_CHECK_USER ("[c].[owner].[name]"),
+	  AUTH_CHECK_PRIVILEGE ("[c].[owner].[name]", "[c].[pkg_of]", "EXECUTE"),
 	CT_PACKAGE_CODE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
