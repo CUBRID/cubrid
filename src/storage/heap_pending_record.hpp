@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -28,6 +27,7 @@
 #include "thread_compat.hpp"
 
 #include <cstddef>
+#include <vector>
 
 // RECDES views borrow this owner's record and payload allocations. Moving the
 // owner preserves those allocations; readers must finish before its destruction.
@@ -93,9 +93,48 @@ class heap_pending_record
     {
       return OID_EQ (&m_reused_stubs_class, &class_oid);
     }
+    // An internal LOB column whose stub the record reuses (its chain is written at preparation, so a stub alone
+    // does not tell reused from new).
+    void add_reused_lob_attr (int attrid)
+    {
+      m_reused_lob_attrs.push_back (attrid);
+    }
+    bool reuses_lob_attr (int attrid) const
+    {
+      for (int reused : m_reused_lob_attrs)
+	{
+	  if (reused == attrid)
+	    {
+	      return true;
+	    }
+	}
+      return false;
+    }
     bool reuses_stubs () const
     {
       return !OID_ISNULL (&m_reused_stubs_class);
+    }
+    // A partitioned table's row writes its internal LOB values again: the row can move to a partition whose LOB
+    // file must hold the chain, and a replica rebuilds only a chain it is sent.
+    void set_lob_stubs_not_reusable ()
+    {
+      m_lob_stubs_not_reusable = true;
+    }
+    bool lob_stubs_reusable () const
+    {
+      return !m_lob_stubs_not_reusable;
+    }
+    // A partitioned table's INSERT lays the row out with the root's attr_info, so its BFILE/CFILE files go to the
+    // root's LOB directory, which partition DDL does not remove. Its internal LOB chains go to the partition the row
+    // is routed to.
+    void set_internal_lob_class (const OID &class_oid)
+    {
+      m_internal_lob_class = class_oid;
+    }
+    // The class whose internal LOB file takes the chains the record writes: the one set above, else attr_class.
+    const OID *internal_lob_class (const OID *attr_class) const
+    {
+      return OID_ISNULL (&m_internal_lob_class) ? attr_class : &m_internal_lob_class;
     }
 
   private:
@@ -108,6 +147,9 @@ class heap_pending_record
     record_descriptor m_record;
     oos_small_vector<retained_value, 4> m_values;
     OID m_reused_stubs_class = OID_INITIALIZER;
+    OID m_internal_lob_class = OID_INITIALIZER;
+    std::vector<int> m_reused_lob_attrs;
+    bool m_lob_stubs_not_reusable = false;
     THREAD_ENTRY *m_scratch_owner = nullptr;
     std::size_t m_payload_used = 0;
     std::size_t m_bytes = 0;

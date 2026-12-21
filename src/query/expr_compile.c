@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -1726,6 +1725,11 @@ expr_k_generic (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
     }
   /* as fetch_peek_arith (), which this step replaces */
   assert (!regu_opcode_may_wait (a.arithptr->opcode) || !pgbuf_holds_heap_or_btree_page (ctx->thread_p));
+  /* a scalar stream marker is no operand (fetch_peek_arith () refuses it the same way) */
+  if (fetch_arith_reject_stream_operands (&a) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
   expr_frames_add (ctx, step->level);
   rc = ((FETCH_ARITH_OP) step->fn) (ctx->thread_p, &a);
   expr_frames_add (ctx, -step->level);
@@ -2195,8 +2199,8 @@ expr_new_step_with_cell (EXPR_BUILD_CTX * bctx, int kernel, int *cell_out)
 
 /* build-time position, taken before a node (or a root) is compiled so that everything the
  * attempt emitted can be dropped again when it is rejected */
-typedef struct expr_build_mark EXPR_BUILD_MARK;
-struct expr_build_mark
+typedef struct expr_build_mark_s EXPR_BUILD_MARK;
+struct expr_build_mark_s
 {
   int n_steps, n_cells, n_cse, n_slots, n_guards, n_node_cells, cur_guard, in_branch;
 };
@@ -2472,9 +2476,17 @@ expr_literal_same (const DB_VALUE * a, const DB_VALUE * b)
        * numeric_coerce_num_to_num (), which carries the sign as its own argument).
        * Comparing only the buffer made 1.5 and -1.5 the same literal, so "n * 1.5,
        * n * -1.5" shared one step and returned the first column's value twice. */
-      return DB_VALUE_PRECISION (a) == DB_VALUE_PRECISION (b) && DB_VALUE_SCALE (a) == DB_VALUE_SCALE (b)
-	&& (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (a) ? 1 : 0) == (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (b) ? 1 : 0)
-	&& memcmp (db_locate_numeric (a), db_locate_numeric (b), DB_NUMERIC_BUF_SIZE) == 0;
+      {
+	int precision_a, scale_a, precision_b, scale_b;
+	bool is_float_a, is_float_b;
+
+	/* a float NUMERIC keeps its digits and scale in the value header, not in the domain */
+	db_get_numeric_precision_and_scale (a, &precision_a, &scale_a, NULL, &is_float_a);
+	db_get_numeric_precision_and_scale (b, &precision_b, &scale_b, NULL, &is_float_b);
+	return is_float_a == is_float_b && precision_a == precision_b && scale_a == scale_b
+	  && (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (a) ? 1 : 0) == (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (b) ? 1 : 0)
+	  && memcmp (db_locate_numeric (a), db_locate_numeric (b), DB_NUMERIC_BUF_SIZE) == 0;
+      }
     case DB_TYPE_DATE:
       return *db_get_date (a) == *db_get_date (b);
     case DB_TYPE_TIME:
@@ -5482,7 +5494,7 @@ expr_compile_pred_impl (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, bool * comp
 	  {
 	    const LIKE_EVAL_TERM *et_like = &pr->pe.m_eval_term.et.et_like;
 	    DB_TYPE ts = expr_node_type (bctx, et_like->src);
-	    int c2, c3 = -1;
+	    int c3 = -1;
 
 	    /* string operands only, mirroring the interpreted path's support */
 	    if (ts != DB_TYPE_CHAR && ts != DB_TYPE_VARCHAR)
@@ -6006,6 +6018,8 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
       /* left, then right (when the node has one) for a non-NULL left (the LOB conversions) */
     case T_BLOB_TO_BIT:
     case T_CLOB_TO_CHAR:
+    case T_BFILE_TO_BIT:
+    case T_CFILE_TO_CHAR:
       return "L?r";
 
       /* the left operand */
@@ -6013,6 +6027,13 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
     case T_CHAR_TO_CLOB:
     case T_LOB_LENGTH:
     case T_CURRENT_VALUE_BY_OID:
+    case T_BIT_TO_BFILE:
+    case T_CHAR_TO_CFILE:
+    case T_LOBFILE_LENGTH:
+    case T_BFILE_TO_BLOB:
+    case T_BLOB_TO_BFILE:
+    case T_CFILE_TO_CLOB:
+    case T_CLOB_TO_CFILE:
       return "L";
 
       /* the right operand */
@@ -6560,8 +6581,15 @@ expr_compile_node_impl (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * comp
 	step->domain = NULL;
 	step->out = NULL;
 	step->arg1p = NULL;
-	/* stash the cell index in a parallel array via cse */
-	expr_cse_add (bctx, NULL, TYPE_POS_VALUE, vidx, -1, -1, cell, 0);
+	/* stash the cell index in a parallel array via cse -- only for a publish that runs once per execution.  Inside a
+	 * branch (a try operand, which keeps its CSE entries, or a CASE arm) the publish runs only when that range runs,
+	 * so it does not reach a use of the same position in another range: a WHERE distributed into
+	 * (a = 1 OR YEAR (CAST (? AS DATE)) > c) AND (b = 2 OR YEAR (CAST (? AS DATE)) > c) would read the cell of the
+	 * first copy in rows where only the second one runs (CBRD-28748).  Each such range publishes its own. */
+	if (bctx->in_branch == 0)
+	  {
+	    expr_cse_add (bctx, NULL, TYPE_POS_VALUE, vidx, -1, -1, cell, 0);
+	  }
 	/* the bound value array is fixed for a whole execution: publish once per
 	 * execution, not per row */
 	bctx->step_exec_prologue[step - bctx->steps] = (bctx->in_branch == 0);
@@ -7245,6 +7273,13 @@ expr_build_free_preds (EXPR_BUILD_CTX * bctx)
     {
       expr_pred_free ((EXPR_PRED *) bctx->steps[i].pred);
       bctx->steps[i].pred = NULL;
+      /* a nested-program step holds a reference of its own, apart from the nest memo's (expr_compile_nested ()):
+       * give it back as expr_build_rewind () does, or the program leaks on every abandoned compile (CBRD-28748) */
+      if (bctx->steps[i].kernel_id == EXPR_KID_nested_prog)
+	{
+	  expr_prog_free ((EXPR_PROG *) bctx->steps[i].fn);
+	  bctx->steps[i].fn = NULL;
+	}
     }
 }
 

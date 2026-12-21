@@ -4441,10 +4441,10 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
 		     sort_args->class_ids[sort_args->cur_class].slotid,
 		     sort_args->btid->sys_btid->root_pageid,
 		     sort_args->btid->sys_btid->vfid.volid, sort_args->btid->sys_btid->vfid.fileid,
-		     MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_INSID)
-		     ? MVCC_GET_INSID (mvcc_header) : MVCCID_ALL_VISIBLE,
-		     MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_DELID)
-		     ? MVCC_GET_DELID (mvcc_header) : MVCCID_NULL);
+		     (unsigned long long) (MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_INSID)
+					   ? MVCC_GET_INSID (mvcc_header) : MVCCID_ALL_VISIBLE),
+		     (unsigned long long) (MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_DELID)
+					   ? MVCC_GET_DELID (mvcc_header) : MVCCID_NULL));
     }
 
   assert (buf.ptr == PTR_ALIGN (buf.ptr, INT_ALIGNMENT));
@@ -4557,8 +4557,9 @@ bt_load_get_buf_from_record (RECDES * recdes, LOAD_ARGS * load_args, S_PARAM_ST 
 		     "mvccinfo=%llu| %llu", pparam->rec_oid.volid, pparam->rec_oid.pageid, pparam->rec_oid.slotid,
 		     pparam->class_oid.volid, pparam->class_oid.pageid, pparam->class_oid.slotid,
 		     load_args->btid->sys_btid->root_pageid, load_args->btid->sys_btid->vfid.volid,
-		     load_args->btid->sys_btid->vfid.fileid, MVCC_GET_INSID (&pparam->mvcc_header),
-		     MVCC_GET_DELID (&pparam->mvcc_header));
+		     load_args->btid->sys_btid->vfid.fileid,
+		     (unsigned long long) MVCC_GET_INSID (&pparam->mvcc_header),
+		     (unsigned long long) MVCC_GET_DELID (&pparam->mvcc_header));
     }
 
   /* the rest of the record is the key image */
@@ -5210,8 +5211,9 @@ bt_load_notify_to_vacuum (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, S_PARA
 		     pparam->rec_oid.pageid, pparam->rec_oid.slotid, pparam->class_oid.volid,
 		     pparam->class_oid.pageid, pparam->class_oid.slotid,
 		     load_args->btid->sys_btid->root_pageid, load_args->btid->sys_btid->vfid.volid,
-		     load_args->btid->sys_btid->vfid.fileid, MVCC_GET_INSID (&pparam->mvcc_header),
-		     MVCC_GET_DELID (&pparam->mvcc_header));
+		     load_args->btid->sys_btid->vfid.fileid,
+		     (unsigned long long) MVCC_GET_INSID (&pparam->mvcc_header),
+		     (unsigned long long) MVCC_GET_DELID (&pparam->mvcc_header));
     }
 
   /* Some objects have been recently deleted and couldn't be filtered (because there may be running transaction
@@ -5239,8 +5241,9 @@ bt_load_notify_to_vacuum (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, S_PARA
 			 pparam->orig_oid.volid, pparam->orig_oid.pageid, pparam->orig_oid.slotid,
 			 pparam->orig_class_oid.volid, pparam->orig_class_oid.pageid, pparam->orig_class_oid.slotid,
 			 load_args->btid->sys_btid->root_pageid, load_args->btid->sys_btid->vfid.volid,
-			 load_args->btid->sys_btid->vfid.fileid, MVCC_GET_INSID (&pparam->orig_mvcc_header),
-			 MVCC_GET_DELID (&pparam->orig_mvcc_header));
+			 load_args->btid->sys_btid->vfid.fileid,
+			 (unsigned long long) MVCC_GET_INSID (&pparam->orig_mvcc_header),
+			 (unsigned long long) MVCC_GET_DELID (&pparam->orig_mvcc_header));
 	}
 
       /* append log data */
@@ -7833,9 +7836,23 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
   // Otherwise, we might be doomed to failure to abort the transaction.
   // We are going to do best to avoid lock promotion errors such as timeout and deadlocked.
 
+#if !defined (NDEBUG)
+  /* lets a test have another transaction write to the class before the promotion: hold until one holds it for
+   * writing, at most a minute */
+  for (int hold_msecs = 0; hold_msecs < 60 * 1000 && FI_INSERTED (FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD)
+       && !lock_class_has_other_writer (thread_p, &class_oids[0]); hold_msecs += 10)
+    {
+      thread_sleep (10);
+    }
+#endif /* !NDEBUG */
+
   // never give up
   old_wait_msec = xlogtb_reset_wait_msecs (thread_p, LK_INFINITE_WAIT);
   old_check_intr = logtb_set_check_interrupt (thread_p, false);
+
+  /* Chosen as a deadlock victim, the transaction would roll back the index under IX_LOCK, while the transactions that
+   * write to the index are still running. A deadlock with the promotion has to end at one of the others. */
+  lock_set_never_victim (LOG_FIND_THREAD_TRAN_INDEX (thread_p), true);
 
   /* The retry loop below consumes and clears its own errors (interrupted waits,
    * shutdown-forced timeouts). Preserve the error that belongs to `ret` (set by
@@ -7883,6 +7900,7 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
   er_stack_pop ();
 
   // reset back
+  lock_set_never_victim (LOG_FIND_THREAD_TRAN_INDEX (thread_p), false);
   (void) xlogtb_reset_wait_msecs (thread_p, old_wait_msec);
   (void) logtb_set_check_interrupt (thread_p, old_check_intr);
 
