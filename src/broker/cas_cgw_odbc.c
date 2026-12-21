@@ -295,6 +295,15 @@ cgw_execute (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, SQLLEN * row_count)
       goto ODBC_ERROR;
     }
 
+  /* The values of the last execute are gone when it failed while it bound them (cgw_make_bind_value). A FETCH that goes
+   * back to the first row would run the statement here, and a driver may still read the addresses it was given:
+   * Oracle ODBC does not forget them on SQL_RESET_PARAMS. */
+  if (srv_handle->num_markers > 0 && srv_handle->cgw_bind_list == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CGW_NUM_BIND, 0);
+      goto ODBC_ERROR;
+    }
+
   if (srv_handle->cgw_hstmt == NULL)
     {
       if (hdbc == NULL)
