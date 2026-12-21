@@ -11252,8 +11252,9 @@ log_wakeup_remove_log_archive_daemon ()
 {
   if (log_Remove_log_archive_daemon)
     {
-      /* the daemon drops a wakeup that comes while it runs: the flag makes it run again. with the interval 0 the flag
-       * also tells this wakeup from the timed one that only reads the parameter again */
+      /* the daemon drops a wakeup that comes while it runs: the flag keeps the request. the daemon runs again when the
+       * flag is set during its run, or at its next timed wake when the flag is set after its last check. with the
+       * interval 0 the flag also tells this wakeup from the timed one that only reads the parameter again */
       log_Remove_log_archive_has_been_requested = true;
       log_Remove_log_archive_daemon->wakeup ();
     }
