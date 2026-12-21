@@ -56,11 +56,63 @@ stx_get_xasl_errcode (THREAD_ENTRY *thread_p)
 void
 stx_set_xasl_errcode (THREAD_ENTRY *thread_p, int errcode)
 {
+  /* CBRD-29142: keep the first error; callers that see a restore fail often set ER_OUT_OF_VIRTUAL_MEMORY over it */
+  if (errcode != NO_ERROR && stx_get_xasl_errcode (thread_p) != NO_ERROR)
+    {
+      return;
+    }
+
 #if defined(SERVER_MODE)
   thread_p->xasl_errcode = errcode;
 #else /* SERVER_MODE */
   stx_Xasl_errcode = errcode;
 #endif /* SERVER_MODE */
+}
+
+/*
+ * stx_set_invalid_stream () - fail the unpacking of a stream that does not hold what the server reads from it
+ *   return:
+ */
+void
+stx_set_invalid_stream (THREAD_ENTRY *thread_p)
+{
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+  stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
+}
+
+/*
+ * stx_check_stream_range () - check that a position found from an offset in the stream lies inside the stream
+ *   return: true if size bytes from ptr are inside the stream at an aligned offset; else false, with
+ *           ER_QPROC_INVALID_XASLNODE set
+ *   ptr(in): position in the stream being unpacked
+ *   size(in): bytes read from ptr
+ *
+ * Note: CBRD-29142: the stream comes from the client. A wrong offset in it made the server read outside the stream
+ *       and stop, so the offsets that lead to a restore are checked here and turn into an error for the query.
+ */
+bool
+stx_check_stream_range (THREAD_ENTRY *thread_p, const char *ptr, INT64 size)
+{
+#if !defined (CS_MODE)
+  XASL_UNPACK_INFO *unpack_info = get_xasl_unpack_info_ptr (thread_p);
+  UINT64 offset;
+
+  if (unpack_info == NULL || unpack_info->packed_xasl == NULL)
+    {
+      return true;
+    }
+
+  /* compare as integers: a wrong offset can put ptr outside the stream */
+  offset = (UINT64) ((uintptr_t) ptr - (uintptr_t) unpack_info->packed_xasl);
+  if ((uintptr_t) ptr < (uintptr_t) unpack_info->packed_xasl || size < 0 || (offset & XASL_STREAM_ALIGN_MASK) != 0
+      || offset + (UINT64) size > (UINT64) unpack_info->packed_size)
+    {
+      stx_set_invalid_stream (thread_p);
+      return false;
+    }
+#endif /* !CS_MODE */
+
+  return true;
 }
 
 /*
@@ -316,7 +368,7 @@ stx_restore_string (THREAD_ENTRY *thread_p, char *&ptr)
     }
 
   char *bufptr = &get_xasl_unpack_info_ptr (thread_p)->packed_xasl[offset];
-  if (ptr == NULL)
+  if (ptr == NULL || !stx_check_stream_range (thread_p, bufptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -328,6 +380,12 @@ stx_restore_string (THREAD_ENTRY *thread_p, char *&ptr)
     }
 
   length = OR_GET_INT (bufptr);
+  if (length != -1 && (length <= 0 || !stx_check_stream_range (thread_p, bufptr, OR_INT_SIZE + (INT64) length)))
+    {
+      /* CBRD-29142 */
+      stx_set_invalid_stream (thread_p);
+      return NULL;
+    }
 
   if (length == -1)
     {
