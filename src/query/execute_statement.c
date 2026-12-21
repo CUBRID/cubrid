@@ -11341,6 +11341,29 @@ do_get_internal_lob_direct_class_oid (DB_OBJECT * class_obj)
   return ws_oid (class_obj);
 }
 
+/*
+ * do_has_internal_lob_host_var () - Does any host variable hold a BLOB/CLOB value?
+ *
+ * The class and the host variable flags of an Internal LOB DML are read for such a value only, so a statement
+ * without one skips the class fetch, a server request under auto-commit, and the parse tree walk.
+ */
+static bool
+do_has_internal_lob_host_var (const PARSER_CONTEXT * parser)
+{
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+
+  for (int i = 0; i < var_count; i++)
+    {
+      const DB_VALUE *value = &parser->host_variables[i];
+
+      if (!DB_IS_NULL (value) && TP_IS_LOB_TYPE (DB_VALUE_TYPE (value)))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
 static PT_NODE *
 do_mark_used_host_var (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
@@ -11402,7 +11425,8 @@ do_mark_internal_lob_direct_assignments (PARSER_CONTEXT * parser, PT_NODE * assi
 /*
  * do_get_internal_lob_direct_host_vars () - Flag the host variables that are LOB column values as they are
  *   return: error code
- *   direct_vars_out (out): one flag per host variable, or NULL to treat all as such; free with free_and_init ()
+ *   direct_vars_out (out): one flag per host variable, or NULL when none holds a LOB value; free with
+ *                          free_and_init ()
  *
  * Only such a value is streamed as a DML slot, resolved when the row is written. A LOB parameter inside an
  * expression, CLOB_TO_CHAR (?) for one, is sent with its content like any other parameter.
@@ -11415,7 +11439,7 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
   bool *direct_vars;
 
   *direct_vars_out = NULL;
-  if (var_count <= 0)
+  if (!do_has_internal_lob_host_var (parser))
     {
       return NO_ERROR;
     }
@@ -11471,7 +11495,7 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
 /*
  * do_get_internal_lob_used_host_vars () - Flag the host variables a statement uses
  *   return: error code
- *   used_vars_out (out): one flag per host variable of the parser, or NULL to treat all as used;
+ *   used_vars_out (out): one flag per host variable of the parser, or NULL when none holds a LOB value;
  *                        free with free_and_init ()
  *
  * The statements of one buffer share a host variable array, so it still holds the LOB values of earlier statements;
@@ -11484,7 +11508,7 @@ do_get_internal_lob_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement
   bool *used_vars;
 
   *used_vars_out = NULL;
-  if (var_count <= 0)
+  if (!do_has_internal_lob_host_var (parser))
     {
       return NO_ERROR;
     }
@@ -11864,8 +11888,9 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = execute_query_with_internal_lob_dml (statement->xasl_id, &parser->query_id,
 							 parser->host_var_count + parser->auto_param_count,
 							 parser->host_variables, &list_id, query_flag, NULL, NULL,
-							 do_get_internal_lob_update_class_oid (statement), used_vars,
-							 direct_vars);
+							 used_vars != NULL
+							 ? do_get_internal_lob_update_class_oid (statement) : NULL,
+							 used_vars, direct_vars);
 	    }
 	  else
 	    {
@@ -12260,7 +12285,11 @@ delete_list_by_oids (PARSER_CONTEXT * parser, PT_NODE * statement, QFILE_LIST_ID
 
   while ((error >= NO_ERROR) && cursor_status == DB_CURSOR_SUCCESS)
     {
-      error = cursor_get_tuple_value_list (&cursor_id, attrs_cnt, oids);
+      if (cursor_get_tuple_value_list (&cursor_id, attrs_cnt, oids) != NO_ERROR)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto cleanup;
+	}
       /* The select list contains instance OID - class OID pairs */
       for (idx = 0; idx < attrs_cnt && error >= NO_ERROR; idx++)
 	{
@@ -14728,6 +14757,7 @@ do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * 
   int ret_code = 0;
   OID *oids = NULL;
   int oids_count = 0;
+  MOP row;
 
   retval = do_find_unique_constraint_violations (tmpl, true, &oids, &oids_count);
   if (retval != NO_ERROR)
@@ -14741,7 +14771,13 @@ do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * 
       return NO_ERROR;
     }
 
-  update_stmt->info.update.object = ws_mop (oids, NULL);
+  row = ws_mop (oids, NULL);
+  retval = locator_refresh_class_of_instance (row);
+  if (retval != NO_ERROR)
+    {
+      goto cleanup;
+    }
+  update_stmt->info.update.object = row;
 
   ret_code = update_object_by_oid (parser, update_stmt, ON_DUPLICATE_KEY_UPDATE);
   update_stmt->info.update.object = NULL;
@@ -14801,6 +14837,12 @@ do_replace_into (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * spec, PT_NO
   for (i = 0; i < oids_count; i++)
     {
       obj = ws_mop (&oids[i], NULL);
+      error = locator_refresh_class_of_instance (obj);
+      if (error != NO_ERROR)
+	{
+	  retval = error;
+	  goto cleanup;
+	}
       error = db_is_deleted (obj);
       if (error < 0)
 	{
@@ -15626,7 +15668,9 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		  /* get current tuple of subquery result */
 		  if (cursor_get_tuple_value_list (&cursor_id, degree, vals) != NO_ERROR)
 		    {
-		      break;
+		      cursor_close (&cursor_id);
+		      ASSERT_ERROR_AND_SET (cnt);
+		      goto cleanup;
 		    }
 
 		  error = evaluate_given_defaults (parser, given, vals + degree, false);
@@ -16516,19 +16560,18 @@ do_execute_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
   list_id = NULL;
 
   const OID *direct_class_oid = NULL;
-  if (statement->info.insert.spec != NULL)
-    {
-      PT_NODE *direct_flat = statement->info.insert.spec->info.spec.flat_entity_list;
-      DB_OBJECT *direct_class_obj = direct_flat != NULL ? direct_flat->info.name.db_object : NULL;
-      direct_class_oid = do_get_internal_lob_direct_class_oid (direct_class_obj);
-    }
-
   bool *used_vars = NULL, *direct_vars = NULL;
 
   err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
   if (err == NO_ERROR)
     {
       err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
+    }
+  if (err == NO_ERROR && used_vars != NULL && statement->info.insert.spec != NULL)
+    {
+      PT_NODE *direct_flat = statement->info.insert.spec->info.spec.flat_entity_list;
+      DB_OBJECT *direct_class_obj = direct_flat != NULL ? direct_flat->info.name.db_object : NULL;
+      direct_class_oid = do_get_internal_lob_direct_class_oid (direct_class_obj);
     }
   if (err == NO_ERROR)
     {
@@ -20044,7 +20087,8 @@ do_merge_internal_lob_at_server (PARSER_CONTEXT * parser, PT_NODE * statement, b
     {
       err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
     }
-  for (i = 0; err == NO_ERROR && i < var_count && !has_payload; i++)
+  /* both flag arrays are NULL when no host variable holds a LOB value */
+  for (i = 0; err == NO_ERROR && used_vars != NULL && i < var_count && !has_payload; i++)
     {
       const DB_VALUE *value = &parser->host_variables[i];
 
@@ -21291,8 +21335,9 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  err = execute_query_with_internal_lob_dml (statement->xasl_id, &parser->query_id,
 						     parser->host_var_count + parser->auto_param_count,
 						     parser->host_variables, &list_id, query_flag, NULL, NULL,
-						     do_get_internal_lob_direct_class_oid (class_obj), used_vars,
-						     direct_vars);
+						     used_vars != NULL
+						     ? do_get_internal_lob_direct_class_oid (class_obj) : NULL,
+						     used_vars, direct_vars);
 	}
       free_and_init (used_vars);
       free_and_init (direct_vars);
