@@ -8758,6 +8758,14 @@ pt_fold_constants_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
       return node;
     }
 
+  if (node->node_type != PT_EXPR && node->node_type != PT_FUNCTION)
+    {
+      return node;
+    }
+
+  /* a function may succeed and leave an error, and ROUND () returns an error that was left before it */
+  er_stack_push ();
+
   switch (node->node_type)
     {
     case PT_EXPR:
@@ -8776,6 +8784,15 @@ pt_fold_constants_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
       break;
     default:
       break;
+    }
+
+  if (pt_has_error (parser))
+    {
+      er_stack_pop_and_keep_error ();
+    }
+  else
+    {
+      er_stack_pop ();
     }
 
   if (node == NULL)
@@ -21487,7 +21504,7 @@ pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANT
       return ER_FAILED;
     }
 
-  if (!parser->flag.is_parsing_static_sql)
+  if (!parser->flag.is_parsing_static_sql && !parser->flag.is_verifying_static_sql_text)
     {
       result = parser_walk_tree (parser, *tree, pt_fold_constants_outside_query_pre, &spec_list,
 				 pt_fold_constants_outside_query_post, sc_info_ptr);
@@ -21570,12 +21587,21 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
       return ER_FAILED;
     }
 
-  /* Parsing static sql is only for semantic check. Any kind of execution should be avoided */
-  if (!parser->flag.is_parsing_static_sql)
+  /* Parsing static sql is only for semantic check. Any kind of execution should be avoided. Its edited text is
+   * compiled again only to make sure that it can be parsed and resolved again (see make_static_sql_text ()) */
+  if (!parser->flag.is_parsing_static_sql && !parser->flag.is_verifying_static_sql_text)
     {
       PT_NODE *spec_list = NULL;
+      PT_NODE *top_node = sc_info_ptr->top_node;
+
+      if (PT_IS_QUERY (*tree))
+	{
+	  /* pt_fold_union () may have freed the set operation that the top node is or refers to */
+	  sc_info_ptr->top_node = *tree;
+	}
       /* do constant folding */
       result = parser_walk_tree (parser, *tree, pt_fold_constants_pre, &spec_list, pt_fold_constants_post, sc_info_ptr);
+      sc_info_ptr->top_node = top_node;
       /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them, and a recompilation
        * (a BIND_SENSITIVE replan of UPDATE or DELETE) would add them to the parser memory again */
       parser_free_tree (parser, spec_list);
