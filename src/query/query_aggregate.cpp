@@ -1379,6 +1379,110 @@ qdata_evaluate_aggregate_batch (cubthread::entry *thread_p, cubxasl::aggregate_l
 }
 
 /*
+ * qdata_evaluate_aggregate_scatter () - accumulate rows of one page batch, each into its own group
+ *   return: NO_ERROR, or an error code
+ *   agg_list_p(in): a hash GROUP BY's aggregate list
+ *   plan(in), batch(in): the page batch expr_batch_run () evaluated
+ *   rows(in): the batch rows, in row order
+ *   accs(in): accs[t] is the accumulators of row t's group (AGGREGATE_HASH_VALUE.accumulators)
+ *   n(in): the rows
+ *   grown(out): grown[t] set when an accumulator of row t's group changed its value's size
+ *
+ * What qdata_evaluate_aggregate_batch () does a group at a time, done an aggregate at a time over rows of many
+ * groups: a group's rows still go into it in row order, so its accumulators end as the row path leaves them.
+ */
+int
+qdata_evaluate_aggregate_scatter (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list_p,
+				  EXPR_BATCH_PLAN *plan, const EXPR_BATCH *batch, const int *rows,
+				  cubxasl::aggregate_accumulator *const *accs, int n, unsigned char *grown)
+{
+  cubxasl::aggregate_list_node *agg_p;
+  int i, t, pos, error;
+
+  for (agg_p = agg_list_p, i = 0; agg_p != NULL; agg_p = agg_p->next, i++)
+    {
+      if (!expr_batch_agg_covered (plan, i))
+	{
+	  /* an aggregate that shares another's accumulator is left to it, as qdata_evaluate_aggregate_batch () does */
+	  for (t = 0; t < n; t++)
+	    {
+	      if (accs[t][i].shared_from == 0)
+		{
+		  assert (false);
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+		  return ER_FAILED;
+		}
+	    }
+	  continue;
+	}
+      if (agg_p->function == PT_MIN || agg_p->function == PT_MAX)
+	{
+	  for (t = 0; t < n; t++)
+	    {
+	      cubxasl::aggregate_accumulator *accumulator = &accs[t][i];
+	      DB_VALUE dbv;
+
+	      if (accumulator->shared_from > 0 || !expr_batch_agg_value_at (plan, batch, i, rows[t], &dbv))
+		{
+		  continue;
+		}
+	      error = qdata_aggregate_value_to_accumulator (thread_p, accumulator, &agg_p->accumulator_domain,
+		      agg_p->function, agg_p->domain, &dbv, false);
+	      pr_clear_value (&dbv);
+	      if (error != NO_ERROR)
+		{
+		  return error;
+		}
+	      accumulator->curr_cnt++;
+	      grown[t] = 1;
+	    }
+	  continue;
+	}
+      for (pos = 0;;)
+	{
+	  cubxasl::aggregate_accumulator *accumulator;
+	  DB_VALUE dbv;
+
+	  error = expr_batch_agg_scatter (plan, batch, i, agg_p->function, rows, accs, n, &pos, grown);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	  if (pos >= n)
+	    {
+	      break;
+	    }
+	  /* the first value of row pos's group: the call the row path makes for it (qdata_evaluate_aggregate_batch ()) */
+	  accumulator = &accs[pos][i];
+	  if (!expr_batch_agg_value_at (plan, batch, i, rows[pos], &dbv))
+	    {
+	      assert (false);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	      return ER_FAILED;
+	    }
+	  error = qdata_aggregate_value_to_accumulator (thread_p, accumulator, &agg_p->accumulator_domain,
+		  agg_p->function, agg_p->domain, &dbv, false);
+	  pr_clear_value (&dbv);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	  accumulator->curr_cnt++;
+	  grown[pos] = 1;
+	  if (!accumulator->sum_acc.is_active
+	      || accumulator->sum_acc.sum_type != sum_acc_agg_sum_type_for (expr_batch_agg_type (plan, i)))
+	    {
+	      assert (false);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	      return ER_FAILED;
+	    }
+	  pos++;
+	}
+    }
+  return NO_ERROR;
+}
+
+/*
  * qdata_evaluate_aggregate_list () -
  *   return: NO_ERROR, or ER_code
  *   agg_list(in): aggregate expression node list
@@ -3195,6 +3299,7 @@ qdata_alloc_agg_hvalue (cubthread::entry *thread_p, int func_cnt, cubxasl::aggre
 
   value->func_count = func_cnt;
   value->batch_slot = -1;
+  value->batch_mark = -1;
   value->slab = NULL;
   /* alloc DB_VALUEs */
   for (i = 0; i < func_cnt; i++)
@@ -3479,6 +3584,7 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, aggregat
   memset (v, 0, sizeof (*v));
   v->slab = slab;
   v->batch_slot = -1;
+  v->batch_mark = -1;
   v->func_count = slab->n_funcs;
   v->accumulators = (slab->n_funcs > 0) ? (cubxasl::aggregate_accumulator *) (b + slab->off_accs) : NULL;
   av = (DB_VALUE *) (b + slab->off_accvals);
