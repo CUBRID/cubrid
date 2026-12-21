@@ -1769,6 +1769,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->xa_gtrid_length = 0;
   tdes->prepare_time = 0;
   tdes->prepare_restored = false;
+  tdes->heuristic_decision = 0;
   /* tranlist --global reads gtrinfo of other transactions under this lock. Only this transaction sets it, so
    * the common case - nothing to free - is told without the lock. */
   if (tdes->gtrinfo.info_data != NULL)
@@ -1925,6 +1926,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->gtrinfo.info_data = NULL;
   tdes->prepare_time = 0;
   tdes->prepare_restored = false;
+  tdes->heuristic_decision = 0;
   tdes->interrupt = false;
   tdes->wait_msecs = TRAN_LOCK_INFINITE_WAIT;
   tdes->isolation = TRAN_SERIALIZABLE;
@@ -3324,6 +3326,38 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 }
 
 /*
+ * logtb_is_query_deadline_passed - find if the query of the transaction passed its deadline
+ *
+ * return: true if the query has a deadline and it passed
+ *
+ *   tdes(in):
+ *   now(out): the current time in milliseconds, set when the query has a deadline
+ */
+bool
+logtb_is_query_deadline_passed (const LOG_TDES * tdes, INT64 * now)
+{
+#if !defined(SERVER_MODE)
+  struct timeval tv;
+#endif /* !SERVER_MODE */
+
+  if (tdes->query_timeout <= 0)
+    {
+      return false;
+    }
+
+  /* In order to prevent performance degradation, we use log_Clock_msec set by thread_log_clock_thread instead of
+   * calling gettimeofday here if the system supports atomic built-ins. */
+#if defined(SERVER_MODE)
+  *now = log_get_clock_msec ();
+#else /* SERVER_MODE */
+  gettimeofday (&tv, NULL);
+  *now = (tv.tv_sec * 1000LL) + (tv.tv_usec / 1000LL);
+#endif /* !SERVER_MODE */
+
+  return tdes->query_timeout < *now;
+}
+
+/*
  * logtb_is_interrupted_tdes -
  *
  * return:
@@ -3339,10 +3373,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 {
   bool interrupt;
   INT64 now;
-#if !defined(SERVER_MODE)
-  struct timeval tv;
-
-#else /* SERVER_MODE */
+#if defined(SERVER_MODE)
   /* vacuum threads should not be interruptible (unless this is still recovery). */
   assert (!BO_IS_SERVER_RESTARTED () || !VACUUM_IS_THREAD_VACUUM (thread_p));
 #endif /* SERVER_MODE */
@@ -3393,31 +3424,20 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	  session->set_interrupt (ER_INTERRUPTED);
 	}
     }
-  else if (interrupt == false && tdes->query_timeout > 0)
+  else if (interrupt == false && logtb_is_query_deadline_passed (tdes, &now))
     {
-      /* In order to prevent performance degradation, we use log_Clock_msec set by thread_log_clock_thread instead of
-       * calling gettimeofday here if the system supports atomic built-ins. */
-#if defined(SERVER_MODE)
-      now = log_get_clock_msec ();
-#else /* SERVER_MODE */
-      gettimeofday (&tv, NULL);
-      now = (tv.tv_sec * 1000LL) + (tv.tv_usec / 1000LL);
-#endif /* !SERVER_MODE */
-      if (tdes->query_timeout < now)
-	{
-	  er_log_debug (ARG_FILE_LINE,
-			"logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
-			(long long) (now - tdes->query_timeout), (long long) tdes->query_timeout, (long long) now);
-	  interrupt = true;
+      er_log_debug (ARG_FILE_LINE,
+		    "logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
+		    (long long) (now - tdes->query_timeout), (long long) tdes->query_timeout, (long long) now);
+      interrupt = true;
 
-	  /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
-	  if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+      /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
+      if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+	{
+	  cubpl::session * session = cubpl::get_session ();
+	  if (session && session->is_sp_running ())
 	    {
-	      cubpl::session * session = cubpl::get_session ();
-	      if (session && session->is_sp_running ())
-		{
-		  session->set_interrupt (ER_INTERRUPTED);
-		}
+	      session->set_interrupt (ER_INTERRUPTED);
 	    }
 	}
     }
@@ -7639,6 +7659,7 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, gtrinfo);
   REPLACE_COPY_2_DEST (dest, prepare_time);
   REPLACE_COPY_2_DEST (dest, prepare_restored);
+  REPLACE_COPY_2_DEST (dest, heuristic_decision);
   REPLACE_COPY_2_DEST (dest, coord);
   REPLACE_COPY_2_DEST (dest, num_unique_btrees);
   REPLACE_COPY_2_DEST (dest, max_unique_btrees);

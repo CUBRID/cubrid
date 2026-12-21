@@ -5127,6 +5127,17 @@ pt_type_null_signature_binds (PARSER_CONTEXT * parser, PT_NODE * node)
 static void
 pt_type_signature_binds_by_value (PARSER_CONTEXT * parser, PT_NODE * node)
 {
+  PT_NODE *number = node->info.expr.arg1;
+
+  if (node->info.expr.op == PT_FORMAT && number != NULL && number->node_type == PT_HOST_VAR
+      && number->info.host_var.var_type == PT_HOST_IN && parser->host_variables != NULL
+      && number->info.host_var.index < parser->host_var_count
+      && DB_VALUE_DOMAIN_TYPE (&parser->host_variables[number->info.host_var.index]) == DB_TYPE_NULL)
+    {
+      /* a NULL formats to NULL in any type, so it keeps the type of the PREPARE. Typed NULL, the result would be a
+       * string of another domain than the PREPARE gave */
+      return;
+    }
   (void) pt_type_host_var_by_value (parser, node->info.expr.arg1);
   if (node->info.expr.op == PT_FIELD)
     {
@@ -8758,6 +8769,14 @@ pt_fold_constants_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
       return node;
     }
 
+  if (node->node_type != PT_EXPR && node->node_type != PT_FUNCTION)
+    {
+      return node;
+    }
+
+  /* a function may succeed and leave an error, and ROUND () returns an error that was left before it */
+  er_stack_push ();
+
   switch (node->node_type)
     {
     case PT_EXPR:
@@ -8776,6 +8795,15 @@ pt_fold_constants_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
       break;
     default:
       break;
+    }
+
+  if (pt_has_error (parser))
+    {
+      er_stack_pop_and_keep_error ();
+    }
+  else
+    {
+      er_stack_pop ();
     }
 
   if (node == NULL)
@@ -21497,7 +21525,7 @@ pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANT
       return ER_FAILED;
     }
 
-  if (!parser->flag.is_parsing_static_sql)
+  if (!parser->flag.is_parsing_static_sql && !parser->flag.is_verifying_static_sql_text)
     {
       result = parser_walk_tree (parser, *tree, pt_fold_constants_outside_query_pre, &spec_list,
 				 pt_fold_constants_outside_query_post, sc_info_ptr);
@@ -21580,12 +21608,21 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
       return ER_FAILED;
     }
 
-  /* Parsing static sql is only for semantic check. Any kind of execution should be avoided */
-  if (!parser->flag.is_parsing_static_sql)
+  /* Parsing static sql is only for semantic check. Any kind of execution should be avoided. Its edited text is
+   * compiled again only to make sure that it can be parsed and resolved again (see make_static_sql_text ()) */
+  if (!parser->flag.is_parsing_static_sql && !parser->flag.is_verifying_static_sql_text)
     {
       PT_NODE *spec_list = NULL;
+      PT_NODE *top_node = sc_info_ptr->top_node;
+
+      if (PT_IS_QUERY (*tree))
+	{
+	  /* pt_fold_union () may have freed the set operation that the top node is or refers to */
+	  sc_info_ptr->top_node = *tree;
+	}
       /* do constant folding */
       result = parser_walk_tree (parser, *tree, pt_fold_constants_pre, &spec_list, pt_fold_constants_post, sc_info_ptr);
+      sc_info_ptr->top_node = top_node;
       /* CBRD-27976: the walk copied the entity specs it met, for the NOT NULL check of a LIKE pattern. A copy keeps the
        * id of its spec, so no name holds the address of the copy as its id, and the copy goes back whole */
       parser_free_tree_with_specs (parser, spec_list);
@@ -22064,6 +22101,12 @@ pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest
     {
       PT_ERRORmf2 (parser, src, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO,
 		   pt_short_print (parser, src), pt_show_type_enum (desired_type));
+    }
+  else if (err < 0 && PT_IS_LOBFILE_TYPE (desired_type) && ER_IS_ES_ERROR (err) && er_errid () == err)
+    {
+      /* the LOB file of the value could not be made (e.g. the LOB directory is missing): say why, not that the
+       * value cannot be coerced (CBRD-28899) */
+      PT_ERRORc (parser, src, er_msg ());
     }
   else if (err < 0)
     {
