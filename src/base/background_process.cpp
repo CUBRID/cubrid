@@ -311,13 +311,14 @@ background_process_start (const char *path, const char *const args[], const char
     }
   int result = -1;
   int saved = 0;
-  const char *relay_args[] = {relay_path, log_path, nullptr};
+  const char *relay_args[] = {relay_path, nullptr};
   int relay_sources[10];
   int server_sources[3];
   char marker[1024];
   char database[513];
   int marker_size;
   bool marker_truncated = false;
+  size_t log_path_len = 0;
 
   fds[0] = owned_fd (open ("/dev/null", O_RDWR | O_CLOEXEC));
   fds[1] = owned_fd (console_log::open_lock (log_path));
@@ -366,6 +367,16 @@ background_process_start (const char *path, const char *const args[], const char
 	{
 	  goto cleanup;
 	}
+    }
+  log_path_len = strlen (log_path);
+  if (log_path_len == 0 || log_path_len >= PATH_MAX)
+    {
+      errno = ENAMETOOLONG;
+      goto cleanup;
+    }
+  if (!console_log::write_all (fds[11], log_path, log_path_len + 1))
+    {
+      goto cleanup;
     }
   relay_sources[0] = relay_sources[1] = relay_sources[2] = fds[0];
   relay_sources[3] = fds[1];

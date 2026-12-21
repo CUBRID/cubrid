@@ -23,6 +23,7 @@
 #include "console_log.hpp"
 
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <fcntl.h>
 #include <poll.h>
@@ -52,15 +53,45 @@ write_all (int fd, const char *buffer, size_t size)
   return true;
 }
 
-int
-main (int argc, char **argv)
+static bool
+read_log_path (int fd, char *path, size_t capacity)
 {
-  if (argc != 2)
+  size_t used = 0;
+  while (used < capacity)
+    {
+      char ch = '\0';
+      ssize_t count = read (fd, &ch, 1);
+      if (count < 0 && errno == EINTR)
+	{
+	  continue;
+	}
+      if (count <= 0)
+	{
+	  return false;
+	}
+      path[used++] = ch;
+      if (ch == '\0')
+	{
+	  return used > 1;
+	}
+    }
+  return false;
+}
+
+int
+main (int argc, char **)
+{
+  if (argc != 1)
     {
       return 1;
     }
   signal (SIGPIPE, SIG_IGN);
   signal (SIGXFSZ, SIG_IGN);
+  char log_path[PATH_MAX];
+  if (!read_log_path (8, log_path, sizeof (log_path)))
+    {
+      return 1;
+    }
   int log_error = 0;
   bool startup = true;
   unsigned char status = 0;
@@ -128,7 +159,7 @@ main (int argc, char **argv)
 		    }
 		  break;
 		}
-	      if (!console_log::append (3, argv[1], buffer, count, log_error))
+	      if (!console_log::append (3, log_path, buffer, count, log_error))
 		{
 		  status = 1;
 		}
