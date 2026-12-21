@@ -4528,7 +4528,7 @@ oos_collect_chain_prefix (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, std:
 	}
       expected.head_oid = known_head_header->next_chunk_oid;
       expected.identity_stamp = known_head_header->next_chunk_stamp;
-      expected_index = 1;
+      prev_index = 0;
     }
 
   while (true)
