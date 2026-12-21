@@ -25960,6 +25960,19 @@ qexec_execute_increment (THREAD_ENTRY * thread_p, const OID * oid, const OID * c
 	  error = ER_FAILED;
 	  goto wrapup;
 	}
+      else if (!OID_EQ (&copy_oid, oid) && lock_row_lock_outlives_statement (thread_p, oid, class_oid))
+	{
+	  /* The row moved to another partition.  A lock held to commit (FOR UPDATE) follows it before the increment
+	   * commits on its own: nothing else keeps other writers off the new row. */
+	  OID moved_class_oid;
+
+	  if (heap_get_class_oid (thread_p, &copy_oid, &moved_class_oid) != S_SUCCESS
+	      || lock_object (thread_p, &copy_oid, &moved_class_oid, X_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
+	    {
+	      error = ER_FAILED;
+	      goto wrapup;
+	    }
+	}
     }
 
 #if 0				/* yaw */
