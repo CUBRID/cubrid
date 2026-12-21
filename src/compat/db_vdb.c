@@ -127,6 +127,7 @@ static int do_recompile_and_execute_prepared_statement (DB_SESSION * session, PT
 							DB_QUERY_RESULT ** result);
 static int do_replan_statement_with_bind_peek (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool force_compile);
+static PT_NODE *db_reset_cte_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 /* what one bind-value check of the hint (or the first peek) says about the cached plan */
 typedef enum
@@ -4015,6 +4016,8 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 		}
 	      else
 		{
+		  /* an earlier generation of this tree left its marks, so reset them before generating again */
+		  (void) parser_walk_tree (parser, statement, db_reset_cte_xasl_pre, NULL, NULL, NULL);
 		  prepare_err = do_prepare_statement (parser, statement);
 		}
 	      /* the plan that read the lost result is replaced now; left set, the flag would make every
@@ -5463,6 +5466,12 @@ db_reset_cte_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
       /* the previous generation's CTE proc must not be reused: with host variables
        * bound, parser_generate_xasl_post () asserts cte.xasl == NULL and regenerates */
       node->info.cte.xasl = NULL;
+    }
+  else if (node != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_QPRIOR)
+    {
+      /* the previous generation turned this PRIOR into QPRIOR and pointed it at its XASL, so turn it back */
+      node->info.expr.op = PT_PRIOR;
+      node->etc = NULL;
     }
   else if (node != NULL && PT_IS_QUERY (node) && node->info.query.flag.uncorr_hoisted)
     {

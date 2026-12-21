@@ -6687,6 +6687,8 @@ get_savepoint_name_from_db_value (DB_VALUE * val)
   (&(ref)->info.event_object)
 
 static int tr_savepoint_number = 0;
+/* used to generate unique savepoint names */
+static int delete_savepoint_number = 0;
 
 static int merge_mop_list_extension (DB_OBJLIST * new_objlist, DB_OBJLIST ** list);
 static DB_TRIGGER_EVENT convert_event_to_tr_event (const PT_EVENT_TYPE ev);
@@ -7469,6 +7471,7 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
   PT_NODE *node = NULL;
   int affected_count, error = 0;
   PT_NODE *next = NULL;
+  const char *savepoint_name = NULL;
 
   if (prm_get_bool_value (PRM_ID_BLOCK_NOWHERE_STATEMENT) && statement->info.delete_.search_cond == NULL)
     {
@@ -7487,6 +7490,18 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 	{
 	  return 0;
 	}
+
+      /* the tables are deleted one after the other, and a failure at a later one undoes them all */
+      savepoint_name = mq_generate_name (parser, "UmdsP", &delete_savepoint_number);
+      if (savepoint_name == NULL)
+	{
+	  return ER_GENERIC_ERROR;
+	}
+      error = tran_system_savepoint (savepoint_name);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   if (statement->flag.use_auto_commit)
@@ -7503,7 +7518,7 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
    * classes beacuse the original join would have deleted no record */
   if (error <= NO_ERROR)
     {
-      return error;
+      goto end;
     }
 
   affected_count = error;
@@ -7519,7 +7534,7 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 	  node->next = next;
 	  if (error < NO_ERROR)
 	    {
-	      return error;
+	      goto end;
 	    }
 	  affected_count += error;
 
@@ -7527,7 +7542,16 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 	}
     }
 
-  return affected_count;
+  error = affected_count;
+
+end:
+  /* the savepoint has gone with a transaction that the server ended */
+  if (error < NO_ERROR && savepoint_name != NULL && error != ER_LK_UNILATERALLY_ABORTED
+      && !tran_was_latest_query_ended ())
+    {
+      (void) tran_abort_upto_system_savepoint (savepoint_name);
+    }
+  return error;
 }
 
 /*
@@ -11313,6 +11337,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = pt_copy_upddel_hints_to_select (parser, statement, select_statement);
 	      if (err != NO_ERROR)
 		{
+		  select_statement->info.query.with = NULL;
 		  parser_free_tree (parser, select_statement);
 		  AU_RESTORE (au_save);
 		  break;
@@ -11326,6 +11351,9 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
+	      /* the WITH clause belongs to the UPDATE statement, so detach it before freeing the select */
+	      assert (select_statement->info.query.with == statement->info.update.with);
+	      select_statement->info.query.with = NULL;
 	      parser_free_tree (parser, select_statement);
 	    }
 	  else
@@ -12061,9 +12089,6 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
  * DO functions for delete statements
  *
  */
-
-/* used to generate unique savepoint names */
-static int delete_savepoint_number = 0;
 
 static int select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE * delete_stmt);
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -13084,6 +13109,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	  err = pt_copy_upddel_hints_to_select (parser, statement, select_statement);
 	  if (err != NO_ERROR)
 	    {
+	      select_statement->info.query.with = NULL;
 	      parser_free_tree (parser, select_statement);
 	      break;
 	    }
@@ -13101,6 +13127,9 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
+	      /* the WITH clause belongs to the DELETE statement, so detach it before freeing the select */
+	      assert (select_statement->info.query.with == delete_info->with);
+	      select_statement->info.query.with = NULL;
 	      parser_free_tree (parser, select_statement);
 	    }
 	  else
