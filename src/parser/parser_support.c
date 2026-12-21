@@ -17013,6 +17013,44 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
       return;
     }
 
+  /* a PL/CSQL variable can be removed from the tree before this (e.g. the ORDER BY of an IN subquery in a derived
+   * table, removed by the type check of the derived table during name resolution): its position was recorded by
+   * pt_parameterize_for_static_sql (), so it is replaced there. the statement compiled again at runtime removes it
+   * again, and the caller binds it by its label */
+  if (parser->static_sql_host_vars != NULL)
+    {
+      for (i = 0; i < parser->host_var_count && !list.failed; i++)
+	{
+	  const PT_STATIC_SQL_HOST_VAR *pl_var = &parser->static_sql_host_vars[i];
+	  int start;
+	  char *hv;
+
+	  for (j = 0; j < list.count; j++)
+	    {
+	      if (list.edits[j].host_var_index == i)
+		{
+		  break;
+		}
+	    }
+	  if (j < list.count || pl_var->label == NULL || pl_var->end <= 0)
+	    {
+	      continue;
+	    }
+
+	  start = pt_static_sql_path_start (&list, pl_var->end, pl_var->label);
+	  if (start < 0 || (hv = (char *) parser_alloc (parser, 16)) == NULL)
+	    {
+	      return;
+	    }
+	  sprintf (hv, "?:%d", i);
+	  pt_static_sql_add_edit (parser, &list, start, pl_var->end, hv, i);
+	}
+      if (list.failed)
+	{
+	  return;
+	}
+    }
+
   if (list.count > 1)
     {
       qsort (list.edits, list.count, sizeof (PT_STATIC_SQL_EDIT), pt_static_sql_compare_edits);
