@@ -1874,8 +1874,9 @@
 #define ER_LOG_2PC_DECISION_IN_FLIGHT               -1450
 #define ER_LOG_2PC_FORGOTTEN                        -1451
 #define ER_LOG_2PC_BRANCH_IN_USE                    -1452
+#define ER_LOG_2PC_FORGET_AMBIGUOUS                 -1453
 
-#define ER_LAST_ERROR                               -1453
+#define ER_LAST_ERROR                               -1454
 
 /*
  * CAUTION!

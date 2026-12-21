@@ -104,6 +104,7 @@ static int db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE 
 				      const PARSER_CONTEXT * bind_domains_from, DB_SESSION ** typed_p);
 static int db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * values);
 static int db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
+static int db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
 static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
 static int is_vclass_object (MOBJ class_);
 static char *get_reasonable_predicate (DB_ATTRIBUTE * att, char *predicate, int predicate_buf_sz);
@@ -126,6 +127,7 @@ static int do_recompile_and_execute_prepared_statement (DB_SESSION * session, PT
 							DB_QUERY_RESULT ** result);
 static int do_replan_statement_with_bind_peek (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool force_compile);
+static PT_NODE *db_reset_cte_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 /* what one bind-value check of the hint (or the first peek) says about the cached plan */
 typedef enum
@@ -2049,8 +2051,11 @@ db_compile_statement_local_internal (DB_SESSION * session)
       if (subquery_info)
 	{
 	  int q;
+	  bool held = qmgr_closed_queries_held ();
 
 	  err = do_execute_prepared_subquery (parser, statement, num_query, subquery_info);
+	  /* the EXECUTE that reads them takes them along */
+	  qmgr_hold_closed_queries (held);
 
 	  /* clear subquery's prepare info. */
 	  for (q = 0; q < num_query; q++)
@@ -3578,7 +3583,7 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
 }
 
 /*
- * db_execute_and_keep_statement_local() - This function executes the SQL
+ * db_execute_and_keep_statement_local_internal() - This function executes the SQL
  *    statement identified by the stmt argument and returns the result.
  *    The statement ID must have already been returned by a successful call
  *    to the db_open_file() function or the db_open_buffer() function that
@@ -3593,7 +3598,7 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
  * result(out): query results descriptor
  */
 static int
-db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result)
+db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result)
 {
   PARSER_CONTEXT *parser;
   PT_NODE *statement;
@@ -4012,6 +4017,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		}
 	      else
 		{
+		  /* an earlier generation of this tree left its marks, so reset them before generating again */
+		  (void) parser_walk_tree (parser, statement, db_reset_cte_xasl_pre, NULL, NULL, NULL);
 		  prepare_err = do_prepare_statement (parser, statement);
 		}
 	      /* the plan that read the lost result is replaced now; left set, the flag would make every
@@ -4220,6 +4227,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		    {
 		      assert (er_errid () != NO_ERROR);
 		      err = er_errid ();
+		      /* no result will end the query */
+		      pt_end_query (parser, NULL_QUERY_ID);
 		    }
 		  break;
 		}
@@ -4315,6 +4324,21 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
       parser_free_tree (parser, statement);
     }
 
+  return err;
+}
+
+/*
+ * db_execute_and_keep_statement_local () - db_execute_and_keep_statement_local_internal (), after which the closed
+ *					    queries that the cached subqueries of the statement held go with the next
+ *					    request (qmgr_hold_closed_queries ())
+ */
+static int
+db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result)
+{
+  bool held = qmgr_closed_queries_held ();
+  int err = db_execute_and_keep_statement_local_internal (session, stmt_ndx, result);
+
+  qmgr_hold_closed_queries (held);
   return err;
 }
 
@@ -5452,6 +5476,12 @@ db_reset_cte_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
       /* the previous generation's CTE proc must not be reused: with host variables
        * bound, parser_generate_xasl_post () asserts cte.xasl == NULL and regenerates */
       node->info.cte.xasl = NULL;
+    }
+  else if (node != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_QPRIOR)
+    {
+      /* the previous generation turned this PRIOR into QPRIOR and pointed it at its XASL, so turn it back */
+      node->info.expr.op = PT_PRIOR;
+      node->etc = NULL;
     }
   else if (node != NULL && PT_IS_QUERY (node) && node->info.query.flag.uncorr_hoisted)
     {
