@@ -323,6 +323,7 @@ static void ux_database_shutdown_for_reconnect (void);
 static void ux_note_executed (int stmt_type);
 
 static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values);
+static int check_unexecuted_statements (unsigned int seq_num, const char *func_name, int num_statements);
 static bool stmt_cache_is_on (void);
 static bool stmt_cache_serves (int flag, int replace_rule_idx);
 static int stmt_cache_variant (char flag, char auto_commit_mode);
@@ -1768,12 +1769,8 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
       goto prepare_error;
     }
-  err_code = db_check_driver_multiple_statements (session);
-  if (err_code != NO_ERROR)
-    {
-      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
-      goto prepare_error;
-    }
+  srv_handle->num_statements = db_statement_count (session);
+  srv_handle->compiles_with_values = db_driver_compiles_with_values (session);
 
   updatable_flag = flag & CCI_PREPARE_UPDATABLE;
   if (updatable_flag)
@@ -1829,7 +1826,9 @@ prepare_compiled:
     {
       num_markers = get_num_markers (sql_stmt);
       stmt_type = db_get_statement_type (session, stmt_id);
-      srv_handle->is_prepared = TRUE;
+      /* CBRD-27763: the first statement compiled, for its errors and its columns; every execution of a text that
+       * compiles with values opens the text again (ux_execute_all ()) */
+      srv_handle->is_prepared = srv_handle->compiles_with_values ? FALSE : TRUE;
     }
 prepare_result_set:
   srv_handle->num_markers = num_markers;
@@ -2115,6 +2114,18 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       session = (DB_SESSION *) srv_handle->session;
     }
 
+  if (srv_handle->num_statements > 1)
+    {
+      /* only the first statement runs here (no CCI_EXEC_QUERY_ALL) */
+      err_code = check_unexecuted_statements (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), "execute",
+					      srv_handle->num_statements);
+      if (err_code != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  goto execute_error;
+	}
+    }
+
   num_bind = srv_handle->num_markers;
 
   if (num_bind > 0)
@@ -2294,7 +2305,8 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
     {
       srv_handle->q_result->stmt_id = stmt_id;
       srv_handle->q_result->stmt_type = stmt_type;
-      srv_handle->is_prepared = TRUE;
+      /* CBRD-27763: a text that compiles with values stays unprepared */
+      srv_handle->is_prepared = srv_handle->compiles_with_values ? FALSE : TRUE;
       srv_handle->replace_fallback = 0;
     }
 
@@ -2562,7 +2574,11 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
       if (n < 0)
 	{
-	  if (srv_handle->is_pooled && (n == ER_QPROC_INVALID_XASLNODE || n == ER_HEAP_UNKNOWN_OBJECT))
+	  /* CBRD-27763: the driver runs the whole text again after CAS_ER_STMT_POOLING, and the auto-commit is not
+	   * rolled back for it: once an earlier statement of the text has run in auto-commit, the error is returned
+	   * as it is and the transaction is rolled back */
+	  if (srv_handle->is_pooled && (n == ER_QPROC_INVALID_XASLNODE || n == ER_HEAP_UNKNOWN_OBJECT)
+	      && (is_first_stmt == TRUE || !srv_handle->auto_commit_mode))
 	    {
 	      err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
 	      goto execute_all_error;
@@ -2670,10 +2686,11 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
   /* query replace self-healing: adopt the recompiled original as prepared (see
    * ux_execute).  q_result->stmt_id/stmt_type were already set above for the
-   * is_prepared == FALSE path, so only the handle flag needs flipping. */
+   * is_prepared == FALSE path, so only the handle flag needs flipping.
+   * CBRD-27763: a text that compiles with values stays unprepared. */
   if (srv_handle->replace_fallback)
     {
-      srv_handle->is_prepared = TRUE;
+      srv_handle->is_prepared = srv_handle->compiles_with_values ? FALSE : TRUE;
       srv_handle->replace_fallback = 0;
     }
 
@@ -3083,6 +3100,14 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	  cas_log_compile_end_write_query_string_nonl (sql_stmt, strlen (sql_stmt), &session->parser->hide_pwd_info);
 	}
 
+      /* a query of the batch runs only its first statement; IGNORE notes it once the query's log line ends */
+      if (db_statement_count (session) > 1 && shm_appl->multi_stmt_unexecuted != MULTI_STMT_UNEXECUTED_IGNORE)
+	{
+	  cas_log_write2 ("%s", "");
+	  (void) check_unexecuted_statements (0, "batch", db_statement_count (session));
+	  goto batch_error;
+	}
+
       SQL_LOG2_COMPILE_BEGIN (as_info->cur_sql_log2, sql_stmt);
 
       stmt_id = db_compile_statement (session);
@@ -3112,6 +3137,10 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       SQL_LOG2_EXEC_BEGIN (as_info->cur_sql_log2, stmt_id);
       db_get_cacheinfo (session, stmt_id, &use_plan_cache, &use_query_cache);
       cas_log_write2 (" %s", use_plan_cache ? "(PC)" : "");
+      if (db_statement_count (session) > 1)
+	{
+	  (void) check_unexecuted_statements (0, "batch", db_statement_count (session));
+	}
 
       if (db_set_statement_auto_commit (session, auto_commit_mode) != NO_ERROR)
 	{
@@ -3298,6 +3327,18 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
       net_buf_cp_int (net_buf, 0, NULL);	/* result code */
       net_buf_cp_int (net_buf, 0, NULL);	/* num_query */
       goto return_success;
+    }
+
+  if (srv_handle->num_statements > 1)
+    {
+      /* each row runs only the first statement */
+      err_code = check_unexecuted_statements (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), "execute_array",
+					      srv_handle->num_statements);
+      if (err_code != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  goto execute_array_error;
+	}
     }
 
   hm_qresult_end (srv_handle, FALSE);
@@ -12349,6 +12390,30 @@ report_abnormal_host_status (int err_code)
 	}
     }
 
+}
+
+/*
+ * check_unexecuted_statements () - CBRD-27763: an execution that runs only the first statement of a text of several
+ *   statements (execute without CCI_EXEC_QUERY_ALL, execute_array, execute_batch) refuses the text when
+ *   MULTI_STATEMENT_UNEXECUTED is ERROR, and notes in the SQL log the statements it leaves unexecuted when IGNORE
+ *
+ *   return: NO_ERROR, or ER_IT_MULTIPLE_STATEMENT (set)
+ *   seq_num(in): the query sequence number of the SQL log
+ *   func_name(in): the execution, for the SQL log
+ *   num_statements(in): the statements of the text
+ */
+static int
+check_unexecuted_statements (unsigned int seq_num, const char *func_name, int num_statements)
+{
+  if (shm_appl->multi_stmt_unexecuted == MULTI_STMT_UNEXECUTED_IGNORE)
+    {
+      cas_log_write (seq_num, false, "%s warning: %d of %d statements are not executed (MULTI_STATEMENT_UNEXECUTED)",
+		     func_name, num_statements - 1, num_statements);
+      return NO_ERROR;
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_MULTIPLE_STATEMENT, 0);
+  return ER_IT_MULTIPLE_STATEMENT;
 }
 
 /*

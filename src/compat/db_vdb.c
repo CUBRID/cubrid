@@ -3201,21 +3201,15 @@ db_needs_bind_signature_plan (const DB_SESSION * session)
       return false;
     }
 
-  /* several statements prepared at once (a driver's "a; b") share the positions: the plan of a signature is the
-   * compilation of the whole text, so every statement must be one a plan serves */
-  bool plan_statement = false;
-  for (int i = 0; i < session->dimension; i++)
+  /* CBRD-27763: the CAS runs a text of several statements with values (db_driver_compiles_with_values): it compiles
+   * each statement at its turn in a session the values are pushed into before any compilation (stage == NULL) */
+  if (session->dimension != 1)
     {
-      const PT_NODE *statement = session->statements[i];
-      /* the statements after stmt_ndx are not compiled yet (ux_execute_all compiles each before executing it) */
-      if (statement == NULL || statement->flag.cannot_prepare
-	  || (i < session->stmt_ndx && session->stage[i] < StatementPreparedStage))
-	{
-	  return false;
-	}
-      plan_statement = plan_statement || db_is_plan_statement (statement);
+      return false;
     }
-  if (!plan_statement)
+  const PT_NODE *statement = session->statements[0];
+  if (statement == NULL || statement->flag.cannot_prepare
+      || (session->stmt_ndx > 0 && session->stage[0] < StatementPreparedStage) || !db_is_plan_statement (statement))
     {
       return false;
     }
@@ -3316,9 +3310,7 @@ db_swap_compilation (DB_SESSION * a, DB_SESSION * b)
   std::swap (a->type_list, b->type_list);
   std::swap (a->stage, b->stage);
   std::swap (a->dimension, b->dimension);
-  /* stmt_ndx stays: it is the driver's progress through the statements (the CAS compiles each one just before it
-   * executes it), not the compilation's; a compilation swapped in has the statements compiled so far compiled, the
-   * rest compile at their turn (db_compile_signature_text) */
+  /* stmt_ndx stays: both compilations are of the one statement, compiled */
   std::swap (a->include_oid, b->include_oid);
 }
 
@@ -3337,10 +3329,9 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
   DB_SESSION *typed = NULL;
   int err = NO_ERROR;
 
-  /* one statement compiles from its own text; several, from the text they were prepared from together */
-  const char *text = session->dimension == 1 ? statement->sql_user_text : old_parser->original_buffer;
-  const size_t text_len = session->dimension == 1 ? (size_t) statement->sql_user_text_len : strlen (text);
-  typed = *typed_p = db_open_buffer_copy_local (text, text_len);
+  /* one statement (db_needs_bind_signature_plan) */
+  assert (session->dimension == 1);
+  typed = *typed_p = db_open_buffer_copy_local (statement->sql_user_text, (size_t) statement->sql_user_text_len);
   if (typed == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -3351,7 +3342,7 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
       pt_report_to_ersys (typed->parser, PT_SYNTAX);
       return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
     }
-  if (typed->dimension != session->dimension || typed->parser->host_var_count != old_parser->host_var_count)
+  if (typed->dimension != 1 || typed->parser->host_var_count != old_parser->host_var_count)
     {
       err = ER_IT_INCORRECT_HOSTVAR_COUNT;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 2, old_parser->host_var_count, typed->parser->host_var_count);
@@ -3373,12 +3364,7 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
     {
       return err;
     }
-  bool selects_only = true;
-  for (int i = 0; i < typed->dimension; i++)
-    {
-      selects_only = selects_only && pt_node_to_cmd_type (typed->statements[i]) == CUBRID_STMT_SELECT;
-    }
-  if (selects_only)
+  if (pt_node_to_cmd_type (typed->statements[0]) == CUBRID_STMT_SELECT)
     {
       db_bind_value_types (typed->parser, count, values);
     }
@@ -3388,20 +3374,8 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
       pt_set_host_variables (typed->parser, count, values);
       typed->parser->flag.set_host_var = 0;
     }
-  /* the statements the session has compiled so far (a prefix: the CAS compiles each one just before it executes it);
-   * a later one may read a table an earlier one creates, so it compiles at its turn, in this compilation */
-  int compiled = 0;
-  while (compiled < session->dimension && session->stage[compiled] >= StatementPreparedStage)
-    {
-      compiled++;
-    }
   typed->bind_domains_from = bind_domains_from;
-  do
-    {
-      /* db_compile_statement_local compiles the next statement, 0 after the last */
-      err = db_compile_statement_local (typed);
-    }
-  while (err > 0 && typed->stmt_ndx < compiled);
+  err = db_compile_statement_local (typed);
   typed->bind_domains_from = NULL;
   return err < 0 ? err : NO_ERROR;
 }
@@ -3420,8 +3394,8 @@ db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * val
   DB_SESSION *typed = NULL;
   int err = NO_ERROR;
 
-  if (session->dimension == 1 ? statement->sql_user_text == NULL || statement->sql_user_text_len <= 0
-      : session->parser->original_buffer == NULL)
+  assert (session->dimension == 1);
+  if (statement->sql_user_text == NULL || statement->sql_user_text_len <= 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       return ER_QPROC_INVALID_XASLNODE;
@@ -7068,33 +7042,35 @@ db_check_single_query (DB_SESSION * session)
 }
 
 /*
- * db_check_driver_multiple_statements () - CBRD-27583: several statements a driver prepares at once share one bind
- *   type signature, and a statement reading or assigning a session variable compiles at every execution: such a text
- *   with host variables or session variables is refused (sets the error)
- * return : NO_ERROR or ER_IT_MULTIPLE_STATEMENT
+ * db_driver_compiles_with_values () - CBRD-27763: whether a driver runs a text of several statements by compiling each
+ *   statement at its turn with the values of the execution. The statements of one text share the host variable
+ *   positions, so one bind type signature cannot plan them all, and a statement reading or assigning a session
+ *   variable compiles at every execution: a text of several statements with host variables or session variables is
+ *   compiled again at every execution, with the values bound before any of its statements compiles.
+ * return : true for such a text
  * session(in) : the parsed statements
  */
-int
-db_check_driver_multiple_statements (DB_SESSION * session)
+bool
+db_driver_compiles_with_values (DB_SESSION * session)
 {
   if (session->dimension < 2)
     {
-      return NO_ERROR;
+      return false;
     }
 
-  /* shortcut: until CBRD-27763 decides how a driver prepares several statements */
-  bool refused = session->parser->host_var_count > 0;
-  for (int i = 0; i < session->dimension && !refused; i++)
+  if (session->parser->host_var_count > 0)
     {
-      refused = session->statements[i] != NULL && pt_has_session_variable (session->parser, session->statements[i]);
+      return true;
     }
-  if (refused)
+  for (int i = 0; i < session->dimension; i++)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_MULTIPLE_STATEMENT, 0);
-      return ER_IT_MULTIPLE_STATEMENT;
+      if (session->statements[i] != NULL && pt_has_session_variable (session->parser, session->statements[i]))
+	{
+	  return true;
+	}
     }
 
-  return NO_ERROR;
+  return false;
 }
 
 #if !defined (SERVER_MODE)
