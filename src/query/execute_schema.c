@@ -360,6 +360,7 @@ static bool is_att_property_structure_checked (const SM_ATTR_PROP_CHG * attr_chg
 static bool is_att_change_needed (const SM_ATTR_PROP_CHG * attr_chg_properties);
 
 static bool is_att_change_histogram_neutral (const SM_ATTR_PROP_CHG * attr_chg_properties, bool is_srv_update_needed);
+static int drop_changed_attribute_histogram (MOP class_obj, const char *attr_name);
 
 static void reset_att_property_structure (SM_ATTR_PROP_CHG * attr_chg_properties);
 
@@ -12404,7 +12405,8 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
        * stored values changed: a histogram collected under the old definition would be found under a name that
        * is gone or decoded with stale semantics (an ENUM's member indices, a different key kind), so drop it --
        * the next UPDATE STATISTICS rebuilds it under the new definition. A missing histogram row is not an error:
-       * sm_drop_histogram () returns NO_ERROR for it, so any error is a failed drop and fails the ALTER. The drop
+       * sm_drop_histogram () returns NO_ERROR for it, and drop_changed_attribute_histogram () clears the error of a
+       * row that went away during the drop, so any other error is a failed drop and fails the ALTER. The drop
        * needs no SELECT authorization: ALTER authorization on the class is enough to drop its histogram. */
       PT_NODE *hist_att_def = alter->info.alter.alter_clause.attr_mthd.attr_def_list;
       PT_NODE *hist_old = alter->info.alter.alter_clause.attr_mthd.attr_old_name;
@@ -12416,14 +12418,14 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
       AU_SAVE_AND_DISABLE (au_save);
       if (hist_new_name != NULL)
 	{
-	  error = sm_drop_histogram (class_obj, hist_new_name);
+	  error = drop_changed_attribute_histogram (class_obj, hist_new_name);
 	}
       /* the histogram is looked up by the name as written, so drop the old name too when it is written otherwise,
        * also when it differs only in letter case (CHANGE c1 C1 BIGINT finds no row under 'C1') */
       if (error == NO_ERROR && hist_old_name != NULL
 	  && (hist_new_name == NULL || strcmp (hist_old_name, hist_new_name) != 0))
 	{
-	  error = sm_drop_histogram (class_obj, hist_old_name);
+	  error = drop_changed_attribute_histogram (class_obj, hist_old_name);
 	}
       AU_RESTORE (au_save);
 
@@ -15431,6 +15433,30 @@ is_att_change_needed (const SM_ATTR_PROP_CHG * attr_chg_properties)
 	}
     }
   return false;
+}
+
+/*
+ * drop_changed_attribute_histogram() - Drops the histogram of an attribute
+ *					changed by MODIFY or CHANGE COLUMN
+ *   return: Error code
+ *   class_obj(in): The class of the attribute
+ *   attr_name(in): The attribute name as written in the statement
+ *
+ * Note: ER_LC_UNKNOWN_CLASSNAME means the row went away between the check and
+ *	 the delete of sm_drop_histogram (): nothing is left to drop, as in
+ *	 update_or_drop_histogram_helper ().
+ */
+static int
+drop_changed_attribute_histogram (MOP class_obj, const char *attr_name)
+{
+  int error = sm_drop_histogram (class_obj, attr_name);
+
+  if (error == ER_LC_UNKNOWN_CLASSNAME)
+    {
+      er_clear ();
+      error = NO_ERROR;
+    }
+  return error;
 }
 
 /*
