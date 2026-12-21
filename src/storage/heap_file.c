@@ -13088,6 +13088,35 @@ heap_attrinfo_raw_key_locator (HEAP_CACHE_ATTRINFO * attr_info, ATTR_ID attrid, 
 }
 
 /*
+ * heap_attrinfo_bind_unset_to_null () - Bind every attribute that has not been set
+ *                                       to NULL
+ *   return: void
+ *   attr_info(in/out): The attribute information structure
+ *
+ * Note: Without a record, heap_attrvalue_read () reads an unset attribute as its
+ *       default value.  Call this before building a new record whose unset
+ *       attributes are to be stored as NULL.
+ */
+void
+heap_attrinfo_bind_unset_to_null (HEAP_CACHE_ATTRINFO * attr_info)
+{
+  HEAP_ATTRVALUE *value;	/* Disk value Attr info for a particular attr */
+  int i;
+
+  for (i = 0; i < attr_info->num_values; i++)
+    {
+      value = &attr_info->values[i];
+      if (value->state == HEAP_UNINIT_ATTRVALUE && value->last_attrepr != NULL)
+	{
+	  /* same as an attribute that is not bound in the record */
+	  (void) db_value_domain_init (&value->dbvalue, value->last_attrepr->type,
+				       value->last_attrepr->domain->precision, value->last_attrepr->domain->scale);
+	  value->state = HEAP_READ_ATTRVALUE;
+	}
+    }
+}
+
+/*
  * heap_attrvalue_point_fixed () -
  *
  *   return: NO_ERROR
