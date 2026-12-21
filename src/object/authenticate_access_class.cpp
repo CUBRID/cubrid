@@ -277,7 +277,8 @@ au_change_class_owner_including_partitions (MOP class_mop, MOP owner_mop)
 	{
 	  error = sm_add_constraint (class_mop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				     saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				     saved->func_index_info, saved->comment, saved->index_status);
+				     saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				     &saved->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
@@ -992,6 +993,16 @@ is_protected_class (MOP classmop, SM_CLASS *sm_class, DB_AUTH auth)
       illegal = auth & (AU_ALTER);
     }
   return illegal;
+}
+
+/*
+ * au_authorization_cache_version () - changes whenever the authorization caches are reset (at the end of every
+ *   transaction): a privilege checked under an older version may since have been revoked by another client
+ */
+unsigned int
+au_authorization_cache_version (void)
+{
+  return Au_cache.get_reset_version ();
 }
 
 /*

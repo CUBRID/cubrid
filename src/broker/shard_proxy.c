@@ -26,6 +26,9 @@
 
 #include <signal.h>
 #include <errno.h>
+#if !defined(WINDOWS)
+#include <unistd.h>
+#endif
 
 /* SHARD TODO : MV include .. */
 #include "porting.h"
@@ -170,6 +173,7 @@ int
 main (int argc, char *argv[])
 {
   int error;
+  const char *conf_file = NULL;
 
   signal (SIGTERM, cleanup);
   signal (SIGINT, cleanup);
@@ -220,10 +224,20 @@ main (int argc, char *argv[])
       return error;
     }
 
-  if (sysprm_load_and_init (NULL, NULL, SYSPRM_IGNORE_INTL_PARAMS) != NO_ERROR)
+#if !defined(WINDOWS)
+  /* load the copy of cubrid.conf made at broker start, as the CAS does (boot_restart_client),
+   * so that cubrid.conf edited after the start does not change or stop a restarted proxy */
+  conf_file = getenv (CUBRID_CONF_FOR_BROKER);
+  if (conf_file != NULL && access (conf_file, R_OK) != 0)
+    {
+      conf_file = NULL;
+    }
+#endif
+
+  if (sysprm_load_and_init (NULL, conf_file, SYSPRM_IGNORE_INTL_PARAMS) != NO_ERROR)
     {
       PROXY_LOG (PROXY_LOG_MODE_ERROR, "System Parameter load failed.");
-      return error;
+      return -1;
     }
 
   PROXY_LOG (PROXY_LOG_MODE_ERROR, "Shard proxy started.");

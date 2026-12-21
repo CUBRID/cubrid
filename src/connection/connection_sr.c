@@ -141,7 +141,7 @@ int css_Num_access_user = 0;
 static char css_Server_exec_path[PATH_MAX];
 static char **css_Server_argv;
 
-#define CSS_CONN_IDX(conn_arg) ((conn_arg) - css_Conn_array)
+#define CSS_CONN_IDX(conn_arg) ((int) ((conn_arg) - css_Conn_array))
 
 #define CSS_FREE_CONN_MSG "Free count = %d, head = %d"
 #define CSS_FREE_CONN_ARGS css_Num_free_conn, CSS_CONN_IDX (css_Free_conn_anchor)
@@ -276,6 +276,7 @@ css_initialize_conn (CSS_CONN_ENTRY * conn, SOCKET fd)
   conn->in_transaction = false;
   conn->cdc_auth_done = false;
   conn->cdc_auth_busy = 0;
+  conn->unanswered_callbacks = 0;
   conn->auth_user[0] = '\0';
   conn->auth_verified = false;
   conn->auth_dba_group = false;
@@ -612,6 +613,8 @@ css_make_conn (SOCKET fd)
     {
       if (css_initialize_conn (conn, fd) != NO_ERROR)
 	{
+	  /* the caller still owns the fd when NULL is returned. do not close it here. */
+	  conn->fd = INVALID_SOCKET;
 	  css_prepare_shutdown_conn (conn);
 	  css_free_conn (conn);
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CONN_INIT, 0);
@@ -1173,7 +1176,7 @@ css_connect_to_master_server (int master_port_id, const char *server_name, int n
       if (!css_tcp_setup_server_datagram (pname.c_str (), &socket_fd))
 	{
 	  (void) unlink (pname.c_str ());
-	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
+	  css_set_server_connect_error (server_name);
 	  goto fail_end;
 	}
       if (css_send_data (conn, rid, pname.c_str (), pname.length () + 1) != NO_ERRORS)
@@ -1194,7 +1197,13 @@ css_connect_to_master_server (int master_port_id, const char *server_name, int n
       (void) unlink (pname.c_str ());
       css_free_conn (conn);
       close (socket_fd);
-      return (css_make_conn (datagram_fd));
+      conn = css_make_conn (datagram_fd);
+      if (conn == NULL)
+	{
+	  /* css_make_conn leaves the fd to the caller on failure */
+	  close (datagram_fd);
+	}
+      return conn;
 #endif /* WINDOWS */
     }
 

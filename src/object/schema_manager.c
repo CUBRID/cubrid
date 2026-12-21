@@ -422,6 +422,7 @@ static bool sm_filter_index_pred_have_invalid_attrs (SM_CLASS_CONSTRAINT * const
 
 static int sm_save_nested_view_versions (PARSER_CONTEXT * parser, DB_OBJECT * class_object, SM_CLASS * class_);
 static bool sm_is_nested_view_recached (PARSER_CONTEXT * parser);
+static bool sm_is_virtual_query_cache_stale (SM_CLASS * cl);
 
 #if defined(CUBRID_DEBUG)
 static void sm_print (MOP classmop);
@@ -2961,7 +2962,7 @@ sm_rename_class (MOP class_mop, const char *new_name)
 	}
     }
 
-  error = au_fetch_class (class_mop, &class_, AU_FETCH_UPDATE, AU_ALTER);
+  error = au_fetch_class (class_mop, &class_, AU_FETCH_WRITE, AU_ALTER);
   if (error != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -2974,6 +2975,21 @@ sm_rename_class (MOP class_mop, const char *new_name)
 
   /* make sure this gets into the server table with no capitalization */
   sm_user_specified_name (new_name, buf, SM_MAX_IDENTIFIER_LENGTH);
+
+  if (sm_find_synonym (buf) != NULL)
+    {
+      ERROR_SET_ERROR_1ARG (error, ER_SYNONYM_ALREADY_EXIST, buf);
+      return error;
+    }
+
+  if (er_errid () != ER_SYNONYM_NOT_EXIST)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  er_clear ();
+
   class_new_name = db_private_strdup (NULL, buf);
   if (class_new_name == NULL)
     {
@@ -3329,6 +3345,26 @@ sm_check_reuse_oid_class (MOP op)
 
       return (class_->flags & SM_CLASSFLAG_REUSE_OID);
     }
+
+  return false;
+}
+
+/*
+ * sm_is_replication_class() - tests the replication class flag of a class object.
+ * return: true if replication is enabled, false otherwise
+ * op(in): class object
+ */
+bool
+sm_is_replication_class (MOP op)
+{
+  SM_CLASS *class_;
+
+  if (op != NULL && au_fetch_class_force (op, &class_, AU_FETCH_READ) == NO_ERROR)
+    {
+      return !(class_->flags & SM_CLASSFLAG_DATA_REPLICATION_OFF);
+    }
+
+  assert (false);
 
   return false;
 }
@@ -4036,6 +4072,20 @@ sm_clean_class (MOP classmop, SM_CLASS * class_)
 
 /* CLASS STATISTICS FUNCTIONS */
 /*
+ * sm_tran_has_ended () - has the transaction ended while a request of this client was failing
+ *   return: true or false
+ *
+ * Note: the code that got the error may have replaced it (e.g. a missing catalog class reported after the server went
+ *       down), so the client state is checked rather than the current error.
+ */
+static bool
+sm_tran_has_ended (void)
+{
+  return (!BOOT_IS_CLIENT_RESTARTED () || er_stmt_fail_is_tran_ended () || ER_IS_SERVER_DOWN_ERROR (er_errid ())
+	  || ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()));
+}
+
+/*
  * sm_get_class_with_statistics() - Fetches and returns the statistics information for a
  *    class from the system catalog on the server.
  *    Must make sure callers keep the class MOP visible to the garbage
@@ -4113,11 +4163,15 @@ sm_get_class_with_statistics (MOP classop)
 	}
     }
 
-  /* a cached histogram is valid only with the class statistics it was read with. Statistics sent again also count:
-   * the server sends them on every request while their time stamp is 0, and that 0 equals the 0 of the empty
-   * cache CREATE TABLE leaves, so comparing time stamps alone would keep the empty cache */
+  /* a cached histogram is valid only with the class statistics it was read with: every path that writes a
+   * histogram changes the time stamp of the class statistics. The server sends the statistics again on every
+   * request while their time stamp is 0; a cache read from the catalog under that 0 that found no histogram stays,
+   * or each compilation would look every column up in the catalog again (CBRD-28113). A cache that found
+   * histograms under that 0 (a class analyzed while empty keeps the ones written before) and the empty cache
+   * CREATE TABLE leaves are replaced whenever statistics are sent again (from_catalog false) */
   if (class_->histogram != NULL
-      && (updated || class_->histogram->class_stats_time_stamp != STATS_CLASS_TIME_STAMP (class_->stats)))
+      && (class_->histogram->class_stats_time_stamp != STATS_CLASS_TIME_STAMP (class_->stats)
+	  || (updated && !class_->histogram->from_catalog)))
     {
       stats_free_histogram_and_init_and_set_null (class_->histogram);
     }
@@ -4132,15 +4186,24 @@ sm_get_class_with_statistics (MOP classop)
 	    {
 	      return NULL;
 	    }
+	  /* histogram is optional; a transient fetch failure (e.g. concurrent ANALYZE rewriting _db_histogram,
+	   * lock timeout, interrupt) must not fail the query -- proceed without it. The error stack level makes
+	   * such a failure ignorable, but an ended transaction is still returned. */
+	  er_stack_push ();
 	  int err = stats_get_histogram (classop, &class_->histogram);
 	  if (err != NO_ERROR)
 	    {
-	      /* histogram is optional; a transient fetch failure (e.g. concurrent ANALYZE
-	       * rewriting _db_histogram) must not fail the query -- proceed without it */
-	      stats_free_histogram_and_init (class_->histogram);
-	      class_->histogram = NULL;
-	      er_clear ();
+	      if (sm_tran_has_ended () || ER_IS_ABORTED_DUE_TO_DEADLOCK (err))
+		{
+		  /* the transaction was aborted and the abort freed class_: do not touch it, keep the error, the
+		   * statement must fail (CBRD-28653) */
+		  er_stack_pop_and_keep_error ();
+		  (void) er_stmt_fail_raise ();
+		  return NULL;
+		}
+	      /* stats_get_histogram () left class_->histogram NULL */
 	    }
+	  er_stack_pop ();
 	}
     }
 
@@ -6873,6 +6936,69 @@ sm_is_nested_view_recached (PARSER_CONTEXT * parser)
   return false;
 }
 
+/*
+ * sm_is_virtual_query_cache_stale() - whether the virtual query cache of a class has to be made again
+ *   return: true if it has to
+ *   cl(in): a class that has a virtual query cache
+ */
+static bool
+sm_is_virtual_query_cache_stale (SM_CLASS * cl)
+{
+  assert (cl->virtual_query_cache != NULL);
+
+  if (cl->virtual_cache_local_schema_id != sm_local_schema_version ())
+    {
+      /* Always recache if current client bumped schema version. */
+      return true;
+    }
+
+  if ((cl->virtual_cache_global_schema_id != sm_global_schema_version ())
+      && (cl->virtual_cache_snapshot_version != ws_get_mvcc_snapshot_version ()))
+    {
+      /* Recache if somebody else bumped schema version and if we are not protected by current snapshot. We don't
+       * want to recache virtual queries already cached in current statement preparation (most of all, because we
+       * can cause terrible damage). For RR, it also helps keeping cached virtual queries for the entire
+       * transaction. */
+      return true;
+    }
+
+  return sm_is_nested_view_recached (cl->virtual_query_cache);
+}
+
+/*
+ * sm_cached_virtual_queries() - the virtual query cache of a class, if it is made and up to date
+ *   return: the cache, NULL if it is to be made (sm_virtual_queries ())
+ *   parser(in): the outer parser, NULL if there is none
+ *   class_object(in): the class
+ *
+ * Note: unlike sm_virtual_queries (), the classes of the query are not fetched: for a caller that reads only what the
+ *	 cache keeps about the query.
+ */
+struct parser_context *
+sm_cached_virtual_queries (PARSER_CONTEXT * parser, DB_OBJECT * class_object)
+{
+  SM_CLASS *cl;
+
+  if (au_fetch_class_force (class_object, &cl, AU_FETCH_READ) != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  if (cl->virtual_query_cache == NULL || cl->virtual_query_cache->view_cache == NULL
+      || sm_is_virtual_query_cache_stale (cl))
+    {
+      return NULL;
+    }
+
+  (void) ws_pin (class_object, 1);
+
+  if (parser != NULL)
+    {
+      sm_save_nested_view_versions (parser, class_object, cl);
+    }
+
+  return cl->virtual_query_cache;
+}
 
 /*
  * sm_virtual_queries() - Frees a session for a class.
@@ -6898,24 +7024,7 @@ sm_virtual_queries (PARSER_CONTEXT * parser, DB_OBJECT * class_object)
 
   if (cl->virtual_query_cache != NULL)
     {
-      if (cl->virtual_cache_local_schema_id != sm_local_schema_version ())
-	{
-	  /* Always recache if current client bumped schema version. */
-	  recache = true;
-	}
-      else if ((cl->virtual_cache_global_schema_id != sm_global_schema_version ())
-	       && (cl->virtual_cache_snapshot_version != ws_get_mvcc_snapshot_version ()))
-	{
-	  /* Recache if somebody else bumped schema version and if we are not protected by current snapshot. We don't
-	   * want to recache virtual queries already cached in current statement preparation (most of all, because we
-	   * can cause terrible damage). For RR, it also helps keeping cached virtual queries for the entire
-	   * transaction. */
-	  recache = true;
-	}
-      else if (sm_is_nested_view_recached (cl->virtual_query_cache))
-	{
-	  recache = true;
-	}
+      recache = sm_is_virtual_query_cache_stale (cl);
     }
 
   if (!recache && cl->virtual_query_cache != NULL && cl->virtual_query_cache->view_cache != NULL
@@ -9272,7 +9381,9 @@ static int
 retain_former_ids (SM_TEMPLATE * flat)
 {
   SM_ATTRIBUTE *new_att, *found, *super_new, *super_old;
+  SM_ATTRIBUTE *current_atts;
   SM_CLASS *sclass;
+  bool is_shared;
 
   /* Does this class have a previous representation ? */
   if (flat->current != NULL)
@@ -9358,8 +9469,13 @@ retain_former_ids (SM_TEMPLATE * flat)
 	      /* is it inherited ? */
 	      if (new_att->class_mop != NULL && new_att->class_mop != flat->op)
 		{
+		  /* the template lists shared attributes with the instance ones, a class keeps them apart; a partition
+		   * takes its parent's ids in build_storage_order, and its own could collide with them */
+		  is_shared = (!is_partition && new_att->header.name_space == ID_SHARED_ATTRIBUTE);
+		  current_atts = is_shared ? flat->current->shared : flat->current->attributes;
+
 		  /* look for a matching attribute in the existing representation */
-		  found = find_matching_att (flat->current->attributes, new_att, 0);
+		  found = find_matching_att (current_atts, new_att, 0);
 		  if (found != NULL)
 		    {
 		      /* re-use this attribute */
@@ -9390,13 +9506,14 @@ retain_former_ids (SM_TEMPLATE * flat)
 				   * search the supers original attribute list
 				   * based on the id of the new one
 				   */
-				  super_old = find_matching_att (sclass->attributes, super_new, 1);
+				  super_old =
+				    find_matching_att (is_shared ? sclass->shared : sclass->attributes, super_new, 1);
 				  if (super_old != NULL)
 				    {
 				      if (SM_COMPARE_NAMES (super_old->header.name, new_att->header.name) != 0)
 					{
 					  /* search our old list with the old name */
-					  found = find_matching_att (flat->current->attributes, super_old, 0);
+					  found = find_matching_att (current_atts, super_old, 0);
 					  if (found != NULL)
 					    {
 					      /* found the renamed attribute, reuse id */
@@ -9910,7 +10027,7 @@ assign_attribute_id (SM_CLASS * class_, SM_ATTRIBUTE * attribute, int class_attr
 	    }
 	}
 
-      if (attribute->id)
+      if (attribute->id == -1)
 	{
 	  /* couldn't find an existing one, generate a new one */
 	  attribute->id = class_->att_ids++;
@@ -10152,6 +10269,11 @@ build_storage_order (SM_CLASS * class_, SM_TEMPLATE * flat)
 		{
 		  found = a;
 		  found->id = supatt->id;
+		  /* after DROP COLUMN, the parent's ids can be above this class's own counter */
+		  if (class_->att_ids <= found->id)
+		    {
+		      class_->att_ids = found->id + 1;
+		    }
 
 		  if (prev == NULL)
 		    {
@@ -12375,12 +12497,24 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
   SM_ATTRIBUTE *a;
   SM_METHOD *m;
   int needrep, newrep;
+  DB_VALUE current_datetime;
 
   assert (classop != NULL);
 
   if (classop == NULL)
     {
       return ER_FAILED;
+    }
+
+  if (DATETIME_IS_NULL (&class_->created_time))
+    {
+      error = db_get_statement_datetime (&current_datetime);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      class_->created_time = *db_get_datetime (&current_datetime);
+      class_->updated_time = class_->created_time;
     }
 
   /* now that we're ready, make sure attribute/methods are stamped with the proper class mop */
@@ -12417,7 +12551,7 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
     }
 
   /* the attribute ids are final now and nothing is installed yet: an error here leaves the class as it was */
-  error = sensitivity_label_drop_of_removed_attributes (classop, class_, flat);
+  error = sensitivity_label_drop_of_removed_attributes (class_, flat);
   if (error != NO_ERROR)
     {
       return error;
@@ -13611,8 +13745,11 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
   SM_CLASS_CONSTRAINT *pk;
   char *fk_name = NULL;
   const char *table_name;
+  char *dropped_class_name = NULL;
+  bool drop_labels = false;
   MOP save_user, owner;
   DB_OBJECT *histogram_obj = NULL;
+  bool has_histogram = false;
   int au_save;
   int save;
   bool is_au_disabled = false;
@@ -13692,6 +13829,18 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
       goto end;
     }
 
+  /* the internal queries below (revoking privileges, deleting the labels) can end the transaction as a deadlock
+   * victim, and the abort frees class_ and the name in it: keep what is read after them (CBRD-28653) */
+  dropped_class_name = strdup (table_name);
+  if (dropped_class_name == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (table_name) + 1);
+      goto end;
+    }
+  table_name = dropped_class_name;
+  drop_labels = sensitivity_label_is_allowed_on_class (class_);
+
   error = lockhint_subclasses (NULL, class_);
   if (error != NO_ERROR)
     {
@@ -13716,8 +13865,16 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
 	}
     }
 
+  /* one request tells whether any column has a row: a partition or a table never analyzed has none, and the loop
+   * would ask the server once per column for nothing (CBRD-28750) */
+  error = sm_class_has_histograms (op, &has_histogram);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
   AU_SAVE_AND_DISABLE (au_save);
-  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+  for (att = has_histogram ? class_->attributes : NULL; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
     {
 
       /* class_of, key_attr */
@@ -13942,10 +14099,13 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
       goto end;
     }
 
-  error = sensitivity_label_drop_of_dropped_class (class_);
-  if (error != NO_ERROR)
+  if (drop_labels)
     {
-      goto end;
+      error = sensitivity_label_drop_of_dropped_class (table_name);
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
     }
 
   /* This to be maintained as long as the class is cached in the workspace, dirty or not. When the deleted class is
@@ -13977,6 +14137,10 @@ end:
   if (oldsubs != NULL)
     {
       ml_free (oldsubs);
+    }
+  if (dropped_class_name != NULL)
+    {
+      free_and_init (dropped_class_name);
     }
 
   if (error != NO_ERROR && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED && error != ER_LK_UNILATERALLY_ABORTED)
@@ -14679,7 +14843,9 @@ sm_add_secondary_index_on_partition (MOP classop, DB_CONSTRAINT_TYPE constraint_
 				     const char *constraint_name, const char **att_names, const int *asc_desc,
 				     const int *attrs_prefix_length, int class_attributes,
 				     SM_PREDICATE_INFO * filter_index, SM_FUNCTION_INFO * function_index,
-				     const char *comment, SM_INDEX_STATUS index_status, MOP * sub_partitions)
+				     const char *comment, SM_INDEX_STATUS index_status,
+				     const DB_DATETIME * created_time, const DB_DATETIME * updated_time,
+				     MOP * sub_partitions)
 {
   int error, i;
   bool set_savept = false;
@@ -14787,7 +14953,7 @@ sm_add_secondary_index_on_partition (MOP classop, DB_CONSTRAINT_TYPE constraint_
 
       error = sm_add_constraint (sub_partitions[i], constraint_type, constraint_name, att_names, asc_desc,
 				 attrs_prefix_length, class_attributes, new_filter_index_info, new_func_index_info,
-				 comment, index_status);
+				 comment, index_status, created_time, updated_time);
     }
 
 end:
@@ -14825,6 +14991,9 @@ end:
  *     		refer to instance attributes.
  *   comment(in): constraint comment
  *   is_online_index(in):
+ *   created_time(in): created_time of the index that this one replaces; NULL for a new index
+ *   updated_time(in): updated_time of the index that this one replaces when the statement does not name the index;
+ *		       NULL otherwise
  *
  *  Note: When adding NOT NULL constraint, this function doesn't check the
  *	  existing values of the attribute. To make sure NOT NULL constraint
@@ -14834,7 +15003,7 @@ int
 sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name, const char **att_names,
 		   const int *asc_desc, const int *attrs_prefix_length, int class_attributes,
 		   SM_PREDICATE_INFO * filter_index, SM_FUNCTION_INFO * function_index, const char *comment,
-		   SM_INDEX_STATUS index_status)
+		   SM_INDEX_STATUS index_status, const DB_DATETIME * created_time, const DB_DATETIME * updated_time)
 {
   int error = NO_ERROR;
   SM_TEMPLATE *def = NULL;
@@ -14978,7 +15147,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 	      error = sm_add_secondary_index_on_partition (classop, constraint_type, constraint_name, att_names,
 							   asc_desc, attrs_prefix_length, class_attributes,
 							   filter_index, function_index, comment, index_status,
-							   sub_partitions);
+							   created_time, updated_time, sub_partitions);
 	      if (error != NO_ERROR)
 		{
 		  if (sub_partitions != NULL)
@@ -14997,7 +15166,8 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 	}
 
       error = smt_add_constraint (def, constraint_type, constraint_name, att_names, asc_desc, attrs_prefix_length,
-				  class_attributes, NULL, filter_index, function_index, comment, index_status);
+				  class_attributes, NULL, filter_index, function_index, comment, index_status,
+				  created_time, updated_time);
       if (error != NO_ERROR)
 	{
 	  smt_quit (def);
@@ -15400,6 +15570,8 @@ sm_save_constraint_info (SM_CONSTRAINT_INFO ** save_info, const SM_CLASS_CONSTRA
 
   new_constraint->comment = (c->comment == NULL) ? NULL : strdup (c->comment);
   new_constraint->index_status = c->index_status;
+  new_constraint->created_time = c->created_time;
+  new_constraint->updated_time = c->updated_time;
 
   assert (c->attributes != NULL);
   for (crt_att_p = c->attributes, num_atts = 0; *crt_att_p != NULL; ++crt_att_p)
@@ -15643,6 +15815,100 @@ error_exit:
   return error;
 }
 
+
+/*
+ * sm_class_has_histograms () - tell whether any attribute of a class has a _db_histogram row
+ *   return: error code
+ *   classop(in): class
+ *   has_histogram(out): true when at least one attribute has a row
+ *
+ * Note: one server request for all the attributes (obj_count_catalog_keys ()), read without a lock like
+ *       smt_check_histogram_exist (). A caller that drops the rows still looks each one up with its own lock when
+ *       this says there is one; when it says there is none, looking each attribute up asked the server once per
+ *       attribute for nothing, which made DROP TABLE of a wide partitioned table take most of its time
+ *       (CBRD-28750: about 3,300 requests for 100 columns and 32 partitions).
+ */
+int
+sm_class_has_histograms (MOP classop, bool * has_histogram)
+{
+  int error = NO_ERROR;
+  int au_save;
+  SM_CLASS *class_ = NULL;
+  SM_ATTRIBUTE *att;
+  DB_OBJECT *histogram_class;
+  const char *search_attrs[2] = { "class_of", "key_attr" };
+  DB_VALUE *values = NULL;
+  const DB_VALUE **value_ptrs = NULL;
+  int n_found = 0;
+  int n_keys = 0;
+  int k;
+
+  *has_histogram = false;
+
+  /* _db_histogram is an internal catalog: read it bypassing user authorization (CBRD-26667) */
+  AU_SAVE_AND_DISABLE (au_save);
+
+  error = au_fetch_class (classop, &class_, AU_FETCH_READ, AU_SELECT);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      n_keys++;
+    }
+  if (n_keys == 0)
+    {
+      goto end;
+    }
+
+  histogram_class = sm_find_class (CT_HISTOGRAM_NAME);
+  if (histogram_class == NULL)
+    {
+      error = ER_BO_MISSING_OR_INVALID_CATALOG;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      goto end;
+    }
+
+  values = (DB_VALUE *) malloc ((size_t) n_keys * 2 * sizeof (DB_VALUE));
+  value_ptrs = (const DB_VALUE **) malloc ((size_t) n_keys * 2 * sizeof (DB_VALUE *));
+  if (values == NULL || value_ptrs == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1,
+	      (size_t) n_keys * 2 * (sizeof (DB_VALUE) + sizeof (DB_VALUE *)));
+      goto end;
+    }
+
+  /* the names point into class_: the keys are built from them before anything can decache the class */
+  for (k = 0, att = class_->attributes; att != NULL && k < n_keys; att = (SM_ATTRIBUTE *) att->header.next, k++)
+    {
+      db_make_object (&values[2 * k], classop);
+      db_make_string (&values[2 * k + 1], att->header.name);
+      value_ptrs[2 * k] = &values[2 * k];
+      value_ptrs[2 * k + 1] = &values[2 * k + 1];
+    }
+
+  error = obj_count_catalog_keys (histogram_class, 2, search_attrs, value_ptrs, n_keys, &n_found);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+  *has_histogram = (n_found > 0);
+
+end:
+  AU_RESTORE (au_save);
+  if (values != NULL)
+    {
+      free_and_init (values);
+    }
+  if (value_ptrs != NULL)
+    {
+      free_and_init (value_ptrs);
+    }
+
+  return error;
+}
 
 int
 sm_drop_histogram (MOP classop, const char *attr_name)
@@ -15989,8 +16255,9 @@ sm_truncate_using_destroy_heap (MOP class_mop)
       goto end;
     }
 
-  /* Destroy the old heap */
-  error = heap_destroy_newly_created (&prev_hfid, oid, true);
+  /* Destroy the old heap. The heap of a DONT_REUSE_OID class is only marked deleted, as DROP does: an application may
+   * keep OIDs of its rows, and another heap on the same pages would give them new rows. */
+  error = heap_destroy_newly_created (&prev_hfid, oid);
 
 end:
   return error;
@@ -16884,4 +17151,45 @@ sm_is_catcls_disabled (void)
 #else
   return false;
 #endif
+}
+
+/*
+ * sm_update_class_timestamp() - set updated_time of the class a statement names to the statement time, and flush
+ *				 the class
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): class object
+ */
+int
+sm_update_class_timestamp (MOP classop)
+{
+  SM_CLASS *class_ = NULL;
+  DB_VALUE current_datetime;
+  const DB_DATETIME *now;
+  int error;
+
+  error = au_fetch_class_force (classop, &class_, AU_FETCH_WRITE);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  error = db_get_statement_datetime (&current_datetime);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  now = db_get_datetime (&current_datetime);
+
+  /* stamped and flushed earlier in this statement */
+  if (class_->updated_time.date == now->date && class_->updated_time.time == now->time)
+    {
+      return NO_ERROR;
+    }
+
+  ws_dirty (classop);
+  class_->updated_time = *now;
+
+  /* flush now: _db_class is written only when the class is flushed, and a
+   * later SELECT on the catalog in the same transaction does not flush it */
+  return locator_flush_class (classop);
 }

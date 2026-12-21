@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -104,14 +103,10 @@ namespace parallel_query_execute
 		|| code == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD))
 	  {
 	    /* a CTE or late child executor raised a px-internal error without the root's run_jobs () clearing
-	     * the tran/pl_session interrupt */
-	    bool continue_checking = true;
-	    bool is_interrupt = true;
-	    while (continue_checking && is_interrupt)
-	      {
-		is_interrupt = logtb_is_interrupted_tran (m_root_thread_p, true, &continue_checking,
-			       m_root_thread_p->tran_index);
-	      }
+	     * the tran/pl_session interrupt. One call clears it, as in step 6 of run_jobs (): past the query
+	     * timeout a loop until logtb_is_interrupted_tran () answers false does not end (CBRD-28503). */
+	    bool continue_checking = false;
+	    (void) logtb_is_interrupted_tran (m_root_thread_p, true, &continue_checking, m_root_thread_p->tran_index);
 	    session_clear_pl_session_interrupt (m_root_thread_p);
 	  }
 	m_job_execution_queue->push_last();
@@ -234,13 +229,13 @@ namespace parallel_query_execute
 	  {
 	    if (m_is_root_executor)
 	      {
-		bool continue_checking = true;
-		bool is_interrupt = true;
-		while (continue_checking && is_interrupt)
-		  {
-		    /* this function set interrupt when session got pl_session, so we need to clear interrupt before set error */
-		    is_interrupt = logtb_is_interrupted_tran (thread_p, true, &continue_checking, thread_p->tran_index);
-		  }
+		/* this function set interrupt when session got pl_session, so we need to clear interrupt before set error.
+		 * One call clears it, as task_manager::clear_interrupt () does: past the query timeout
+		 * logtb_is_interrupted_tran () answers true whatever the flag, and leaves continue_checking as it was,
+		 * which another transaction's raised interrupt keeps true, so a loop until it answers false did not end
+		 * (CBRD-28503). */
+		bool continue_checking = false;
+		(void) logtb_is_interrupted_tran (thread_p, true, &continue_checking, thread_p->tran_index);
 		if (m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD
 		    || m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD)
 		  {
@@ -452,5 +447,45 @@ extern "C" {
 	return false;
       }
     return true;
+  }
+
+  /* the end of the statement: every executor make_parallel_query_executor_recursively () put in the tree goes, also
+   * on a block the clear does not reach (a CTE part a job left XASL_INITIALIZED), so that the next execution of the
+   * plan makes its own. The root goes first: it stops the statement's workers and waits for them, and a child shares
+   * its queue, wake event and interrupt. */
+  void delete_parallel_query_executors (xasl_node *xasl)
+  {
+    bool has_child = false;
+    std::function<bool (xasl_node *)> delete_root = [&has_child] (xasl_node *xasl_p) -> bool
+    {
+      if (xasl_p->px_executor != NULL)
+	{
+	  if (xasl_p->px_executor->is_root_executor ())
+	    {
+	      delete xasl_p->px_executor;
+	      xasl_p->px_executor = NULL;
+	    }
+	  else
+	    {
+	      has_child = true;
+	    }
+	}
+      return true;
+    };
+    cubxasl::iterate_xasl_tree (xasl, delete_root, true);
+    if (!has_child)
+      {
+	return;
+      }
+    std::function<bool (xasl_node *)> delete_child = [] (xasl_node *xasl_p) -> bool
+    {
+      if (xasl_p->px_executor != NULL)
+	{
+	  delete xasl_p->px_executor;
+	  xasl_p->px_executor = NULL;
+	}
+      return true;
+    };
+    cubxasl::iterate_xasl_tree (xasl, delete_child, true);
   }
 }

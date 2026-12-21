@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,6 +26,7 @@
 #include "oos_file.hpp"
 #include "storage_common.h"
 
+#include <functional>
 #include <vector>
 
 class heap_pending_record;
@@ -78,6 +78,11 @@ heap_oos_demote_candidate_precedes (const heap_oos_demote_candidate &a, const he
 
 extern SCAN_CODE heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context);
 
+/* Replace the OOS stubs of a record with values fetch supplies instead of the OOS file (cdc and flashback take them
+ * from the log). fetch fills value with the full value of the chain ref names, length bytes. */
+using heap_oos_value_fetch = std::function<int (const oos_chain_ref &ref, DB_BIGINT length, std::vector<char> &value)>;
+extern int heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_fetch &fetch, std::vector<char> &dst);
+
 /* Grouped lazy OOS Resolve for heap_attrinfo_read_dbvalues (heap_file.c dispatches into it). */
 
 /* Parse the OOS inline stub [OID (8B) | full_length (8B) | identity stamp (8B)] of OOS-marked variable
@@ -86,6 +91,14 @@ extern SCAN_CODE heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_
  * (CBRD-26950). */
 extern int heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,
 				      DB_BIGINT *oos_len);
+/* The same parse for a stub of kind expect_kind (or OR_OOS_KIND_ANY), returning the kind and its length:
+ * bytes for OOS and CLOB, BITS for BLOB. */
+extern int heap_oos_parse_inline_stub (const RECDES *recdes, int location, int expect_kind, oos_chain_ref *oos_ref,
+				       int *kind, DB_BIGINT *length);
+/* heap_oos_parse_inline_ref without the error: ER_FAILED, no error set, for a caller that reports a corrupted stub
+ * itself (checkdb). */
+extern int heap_oos_decode_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,
+				       DB_BIGINT *oos_len);
 
 /* Prefetch requested OOS-marked attributes of an OOS-bearing record through a single oos_read_many()
  * when grouped Resolve applies. The caller filters non-OOS records before entering this helper.
@@ -129,6 +142,15 @@ extern int heap_oos_log_update_drop (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONT
 /* Notification for a committed eager reclaim that skipped chains; see heap_oos_delete_unreferenced. */
 extern void heap_oos_diagnose_skipped_cleanup (const OID &owner_oid, const char *op_ctx,
     const oos_chain_ref &first_ref, oos_delete_outcome first_outcome, int skipped_count);
+
+/* Supplemental log of the OOS values of a DML, for cdc and flashback (LOG_SUPPLEMENT_OOS_REF/COPY).
+ * An UPDATE or DELETE first remembers the chains of the row version it replaces; just before the DML's
+ * supplemental record, heap_oos_append_supplemental_values logs every OOS value of its row images. */
+extern void heap_oos_reset_supplemental_old_refs (THREAD_ENTRY *thread_p);
+extern int heap_oos_capture_supplemental_old_refs (THREAD_ENTRY *thread_p, const OID *owner_oid,
+    const RECDES *old_recdes);
+extern int heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *class_oid, const OID *owner_oid,
+    const RECDES *new_recdes, bool replaces_old_version);
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)
 /* Observability of the skipped-cleanup diagnostic: how many notifications committed eager reclaims

@@ -215,6 +215,19 @@ fn_get_last_insert_id (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_bu
 }
 
 
+/* a handle the client closed; a JDBC driver sends them with its next PREPARE */
+static void
+close_srv_handle (int srv_h_id)
+{
+  T_SRV_HANDLE *srv_handle = hm_find_srv_handle (srv_h_id);
+
+  if (srv_handle != NULL)
+    {
+      ux_stmt_cache_keep (srv_handle);
+    }
+  hm_srv_handle_free (srv_h_id);
+}
+
 FN_RETURN
 fn_prepare (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
@@ -237,6 +250,8 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
   int effective_size;
   int replace_rule_idx = -1;
   int replace_failed_err = 0;
+  bool replace_failed_kept = false;	/* the failed rule stays enabled (a TRANSIENT error) */
+  bool replace_failed_tran_ended = false;	/* the failure ended the transaction: no fallback */
   char *log_sql;		/* writable alias of effective_sql for the compile-end log */
   char *app_sql = NULL;		/* copy of the client's text, handed over to a replaced handle */
 
@@ -260,7 +275,7 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	      int deferred_close_handle;
 	      net_arg_get_int (&deferred_close_handle, argv[i]);
 	      cas_log_write (0, true, "close_req_handle srv_h_id %d", deferred_close_handle);
-	      hm_srv_handle_free (deferred_close_handle);
+	      close_srv_handle (deferred_close_handle);
 	    }
 	}
     }
@@ -355,10 +370,11 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
   /* the replacement query failed to prepare or its BIND_MAP was invalid: fall back to the
    * original query so the client never sees the error.  whether the rule is also disabled
-   * depends on the error (below). */
+   * depends on the error (below).  a failure that ended the transaction -- a deadlock victim
+   * or a server down -- is the exception: the request fails with it (below). */
   if (replace_rule_idx >= 0 && srv_h_id < 0)
     {
-      char msg[QR_RELPATH_LEN + 128];
+      char msg[QR_RELPATH_LEN + 256];
       char qr_reason[128];
 
       /* distinguish a BIND_MAP/marker validation failure (ux_prepare sets
@@ -374,21 +390,42 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
       FREE_MEM (app_sql);	/* back to the original query: nothing to demote to */
 
-      replace_failed_err = err_info.err_number;	/* logged after the statement is masked */
-#if !defined(NDEBUG)
-      _er_log_debug (ARG_FILE_LINE, "query replace [debug] prepare rejected: %s reason=%s (err:%d)\n",
-		     qr_get_rulepath (replace_rule_idx), qr_reason, err_info.err_number);
-#endif
-      snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=%s", qr_get_rulepath (replace_rule_idx),
-		qr_reason);
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, msg);
-
       /* a marker/BIND_MAP validation failure is a defect in the rule itself, so it disables
        * the rule whatever its tier: qr_exec_error_tier maps every CAS layer code (including
        * CAS_ER_NUM_BIND) to TRANSIENT, which is right for execute but not here.  the other
        * TRANSIENT causes -- server down, deadlock, interrupt, out of memory, handle pool
-       * exhausted -- keep the rule enabled for sibling CAS processes and later requests. */
-      if (err_info.err_number == CAS_ER_NUM_BIND || qr_exec_error_tier (err_info.err_number) != QR_ERR_TRANSIENT)
+       * exhausted -- keep the rule enabled for sibling CAS processes and later requests;
+       * this request still falls back (unless the transaction ended, below), and the notice says which
+       * of the two happened. */
+      replace_failed_kept = (err_info.err_number != CAS_ER_NUM_BIND
+			     && qr_exec_error_tier (err_info.err_number) == QR_ERR_TRANSIENT);
+
+      replace_failed_err = err_info.err_number;	/* logged after the statement is masked */
+
+      /* a deadlock victim or a server down ended the transaction: the original query would only fail
+       * with the same error (network_cl blocks requests while the mark is set), and running it in its
+       * place would hide the rollback from the client.  so the request ends here with the error of the
+       * replacement, as a failed prepare of the original would.  such errors are TRANSIENT, so the rule
+       * is kept. */
+      replace_failed_tran_ended = er_stmt_fail_is_tran_ended ();
+#if !defined(NDEBUG)
+      _er_log_debug (ARG_FILE_LINE, "query replace [debug] prepare rejected: %s reason=%s (err:%d)\n",
+		     qr_get_rulepath (replace_rule_idx), qr_reason, err_info.err_number);
+#endif
+      if (replace_failed_kept)
+	{
+	  snprintf (msg, sizeof (msg), "query replace rule kept: %s reason=%s (%s)", qr_get_rulepath (replace_rule_idx),
+		    qr_reason, replace_failed_tran_ended ? "the request failed with it: the transaction ended"
+		    : "fell back to the original for this request");
+	}
+      else
+	{
+	  snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=%s", qr_get_rulepath (replace_rule_idx),
+		    qr_reason);
+	}
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, msg);
+
+      if (!replace_failed_kept)
 	{
 	  qr_set_disabled (replace_rule_idx);
 	}
@@ -396,22 +433,34 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
       replace_rule_idx = -1;
       effective_sql = sql_stmt;
       effective_size = sql_size;
-      as_info->num_query_replace_fallback++;
 
-      net_buf_clear (net_buf);
-      error_info_clear ();
-
-      /* the failed replacement prepare went through prepare_error, which set
-       * TRAN_AUTOROLLBACK (auto-commit only) and counted a transaction error;
-       * so the fallback retry below starts from a clean request state. */
-      req_info->need_auto_commit = TRAN_NOT_AUTOCOMMIT;
-      if (errors_in_transaction > 0)
+      if (!replace_failed_tran_ended)
 	{
-	  errors_in_transaction--;
-	}
+	  as_info->num_query_replace_fallback++;
 
-      srv_h_id =
-	ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (), -1);
+	  net_buf_clear (net_buf);
+	  error_info_clear ();
+
+	  /* the failed replacement prepare went through prepare_error, which set
+	   * TRAN_AUTOROLLBACK (auto-commit only) and counted a transaction error;
+	   * so the fallback retry below starts from a clean request state. */
+	  req_info->need_auto_commit = TRAN_NOT_AUTOCOMMIT;
+	  if (errors_in_transaction > 0)
+	    {
+	      errors_in_transaction--;
+	    }
+
+	  /* the original query is a new statement: a lock timeout or an interrupt of the replacement
+	   * prepare must not fail it.  er_stmt_fail_next () keeps only a server down, so it is called
+	   * only here, where the mark does not end the transaction (it is for batch and array execution,
+	   * whose caller rolls back, and would clear a deadlock victim too). */
+	  er_stmt_fail_next ();
+
+	  srv_h_id =
+	    ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (), -1);
+	}
+      /* else the error of the replacement in net_buf and err_info, and the state prepare_error left
+       * (TRAN_AUTOROLLBACK, the transaction error count), are those of a failed prepare of the original. */
     }
   else if (replace_rule_idx >= 0 && srv_h_id >= 0)
     {
@@ -458,8 +507,9 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
   if (replace_failed_err != 0)
     {
-      cas_log_write (query_seq_num_current_value (), false,
-		     "[REPLACE-FAILED] prepare err:%d, disabled, fallback to orig", replace_failed_err);
+      cas_log_write (query_seq_num_current_value (), false, "[REPLACE-FAILED] prepare err:%d, %s, %s",
+		     replace_failed_err, replace_failed_kept ? "kept" : "disabled",
+		     replace_failed_tran_ended ? "request failed" : "fallback to orig");
     }
 
   cas_log_write (query_seq_num_current_value (), false, "prepare srv_h_id %s%d%s%s", (srv_h_id < 0) ? "error:" : "",
@@ -824,7 +874,7 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 #endif
 	      snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=execution failed (err:%d)",
 			qr_get_rulepath (srv_handle->replace_rule_idx), err_number_execute);
-	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, msg);
+	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, msg);
 
 	      qr_set_disabled (srv_handle->replace_rule_idx);
 	      as_info->num_query_replace_fallback++;
@@ -1221,7 +1271,7 @@ fn_close_req_handle (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
   cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false, "close_req_handle srv_h_id %d", srv_h_id);
 
-  hm_srv_handle_free (srv_h_id);
+  close_srv_handle (srv_h_id);
 
   net_buf_cp_int (net_buf, 0, NULL);	/* res code */
 
@@ -2344,11 +2394,11 @@ fn_get_generated_keys (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_bu
 }
 
 FN_RETURN
-fn_lob_new (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+fn_lobfile_new (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
-  int lob_type, err_code;
+  int lobfile_type, err_code;
   int elapsed_sec = 0, elapsed_msec = 0;
-  struct timeval lob_new_begin, lob_new_end;
+  struct timeval lobfile_new_begin, lobfile_new_end;
 
   if (argc != 1)
     {
@@ -2361,8 +2411,8 @@ fn_lob_new (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_IN
       return FN_KEEP_CONN;
     }
 
-  net_arg_get_int (&lob_type, argv[0]);
-  if (lob_type != CCI_U_TYPE_BLOB && lob_type != CCI_U_TYPE_CLOB)
+  net_arg_get_int (&lobfile_type, argv[0]);
+  if (lobfile_type != CCI_U_TYPE_BFILE && lobfile_type != CCI_U_TYPE_CFILE)
     {
 #if defined(CAS_FOR_DBMS)
       ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
@@ -2373,29 +2423,29 @@ fn_lob_new (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_IN
       return FN_KEEP_CONN;
     }
 
-  cas_log_write (0, false, "lob_new lob_type=%d", lob_type);
-  gettimeofday (&lob_new_begin, NULL);
+  cas_log_write (0, false, "lobfile_new lobfile_type=%d", lobfile_type);
+  gettimeofday (&lobfile_new_begin, NULL);
 
-  err_code = ux_lob_new (lob_type, net_buf);
+  err_code = ux_lobfile_new (lobfile_type, net_buf);
 
-  gettimeofday (&lob_new_end, NULL);
-  ut_timeval_diff (&lob_new_begin, &lob_new_end, &elapsed_sec, &elapsed_msec);
+  gettimeofday (&lobfile_new_end, NULL);
+  ut_timeval_diff (&lobfile_new_begin, &lobfile_new_end, &elapsed_sec, &elapsed_msec);
 
-  cas_log_write (0, false, "lob_new %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
+  cas_log_write (0, false, "lobfile_new %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
 		 elapsed_sec, elapsed_msec, get_error_log_eids (err_info.err_number));
 
   return FN_KEEP_CONN;
 }
 
 FN_RETURN
-fn_lob_write (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+fn_lobfile_write (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
-  DB_VALUE lob_dbval;
+  DB_VALUE lobfile_dbval;
   INT64 offset;
   char *data_buf = NULL;
   int err_code, data_length = 0;
   int elapsed_sec = 0, elapsed_msec = 0;
-  struct timeval lob_new_begin, lob_new_end;
+  struct timeval lobfile_new_begin, lobfile_new_end;
   DB_ELO *elo_debug;
 
   if (argc != 3)
@@ -2409,34 +2459,35 @@ fn_lob_write (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_
       return FN_KEEP_CONN;
     }
 
-  net_arg_get_lob_value (&lob_dbval, argv[0]);
+  net_arg_get_lobfile_value (&lobfile_dbval, argv[0]);
   net_arg_get_bigint (&offset, argv[1]);
   net_arg_get_str (&data_buf, &data_length, argv[2]);
 
-  elo_debug = db_get_elo (&lob_dbval);
-  cas_log_write (0, false, "lob_write lob_type=%d offset=%lld, length=%d", elo_debug->type, offset, data_length);
-  gettimeofday (&lob_new_begin, NULL);
+  elo_debug = db_get_elo (&lobfile_dbval);
+  cas_log_write (0, false, "lobfile_write lobfile_type=%d offset=%lld, length=%d", elo_debug->type, (long long) offset,
+		 data_length);
+  gettimeofday (&lobfile_new_begin, NULL);
 
-  err_code = ux_lob_write (&lob_dbval, offset, data_length, data_buf, net_buf);
+  err_code = ux_lobfile_write (&lobfile_dbval, offset, data_length, data_buf, net_buf);
 
-  gettimeofday (&lob_new_end, NULL);
-  ut_timeval_diff (&lob_new_begin, &lob_new_end, &elapsed_sec, &elapsed_msec);
+  gettimeofday (&lobfile_new_end, NULL);
+  ut_timeval_diff (&lobfile_new_begin, &lobfile_new_end, &elapsed_sec, &elapsed_msec);
 
-  cas_log_write (0, false, "lob_write %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
+  cas_log_write (0, false, "lobfile_write %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
 		 elapsed_sec, elapsed_msec, get_error_log_eids (err_info.err_number));
 
-  db_value_clear (&lob_dbval);
+  db_value_clear (&lobfile_dbval);
   return FN_KEEP_CONN;
 }
 
 FN_RETURN
-fn_lob_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+fn_lobfile_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
-  DB_VALUE lob_dbval;
+  DB_VALUE lobfile_dbval;
   INT64 offset;
   int err_code, data_length = 0;
   int elapsed_sec = 0, elapsed_msec = 0;
-  struct timeval lob_new_begin, lob_new_end;
+  struct timeval lobfile_new_begin, lobfile_new_end;
   DB_ELO *elo_debug;
 
   if (argc != 3)
@@ -2450,25 +2501,110 @@ fn_lob_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_I
       return FN_KEEP_CONN;
     }
 
-  net_arg_get_lob_value (&lob_dbval, argv[0]);
+  net_arg_get_lobfile_value (&lobfile_dbval, argv[0]);
   net_arg_get_bigint (&offset, argv[1]);
   net_arg_get_int (&data_length, argv[2]);
 
-  elo_debug = db_get_elo (&lob_dbval);
-  cas_log_write (0, false, "lob_read lob_type=%d offset=%lld, length=%d", elo_debug->type, offset, data_length);
-  gettimeofday (&lob_new_begin, NULL);
+  elo_debug = db_get_elo (&lobfile_dbval);
+  cas_log_write (0, false, "lobfile_read lobfile_type=%d offset=%lld, length=%d", elo_debug->type, (long long) offset,
+		 data_length);
+  gettimeofday (&lobfile_new_begin, NULL);
 
-  err_code = ux_lob_read (&lob_dbval, offset, data_length, net_buf);
+  err_code = ux_lobfile_read (&lobfile_dbval, offset, data_length, net_buf);
 
-  gettimeofday (&lob_new_end, NULL);
-  ut_timeval_diff (&lob_new_begin, &lob_new_end, &elapsed_sec, &elapsed_msec);
+  gettimeofday (&lobfile_new_end, NULL);
+  ut_timeval_diff (&lobfile_new_begin, &lobfile_new_end, &elapsed_sec, &elapsed_msec);
 
-  cas_log_write (0, false, "lob_read %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
+  cas_log_write (0, false, "lobfile_read %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
 		 elapsed_sec, elapsed_msec, get_error_log_eids (err_info.err_number));
 
-  db_value_clear (&lob_dbval);
+  db_value_clear (&lobfile_dbval);
   return FN_KEEP_CONN;
 }
+
+/* UPLOAD_RELEASE: token [, token ...], uploads the driver discarded before an execute bound them */
+FN_RETURN
+fn_stream_upload_release (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  DB_BIGINT token = 0;
+  int i, size;
+
+  if (argc < 1 || argc > CAS_STREAM_UPLOAD_RELEASE_MAX)
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
+  for (i = 0; i < argc; i++)
+    {
+      NET_ARG_GET_SIZE (size, argv[i]);
+      if (size != NET_SIZE_BIGINT)
+	{
+	  ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+	  NET_BUF_ERR_SET (net_buf);
+	  return FN_KEEP_CONN;
+	}
+    }
+
+  for (i = 0; i < argc; i++)
+    {
+      net_arg_get_bigint (&token, argv[i]);
+      hm_internal_lob_upload_release ((INT64) token);
+    }
+  net_buf_cp_int (net_buf, 0, NULL);
+
+  return FN_KEEP_CONN;
+}
+
+/* UPLOAD_HOLD: srv_h_id, token [, token ...], uploads a statement binds before it executes */
+FN_RETURN
+fn_stream_upload_hold (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  INT64 tokens[CAS_STREAM_UPLOAD_RELEASE_MAX];
+  T_SRV_HANDLE *srv_handle;
+  DB_BIGINT token = 0;
+  int srv_h_id = 0, i, size;
+
+  if (argc < 2 || argc - 1 > CAS_STREAM_UPLOAD_RELEASE_MAX)
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
+  for (i = 0; i < argc; i++)
+    {
+      NET_ARG_GET_SIZE (size, argv[i]);
+      if (size != (i == 0 ? NET_SIZE_INT : NET_SIZE_BIGINT))
+	{
+	  ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+	  NET_BUF_ERR_SET (net_buf);
+	  return FN_KEEP_CONN;
+	}
+    }
+
+  net_arg_get_int (&srv_h_id, argv[0]);
+  srv_handle = hm_find_srv_handle (srv_h_id);
+  if (srv_handle == NULL)
+    {
+      ERROR_INFO_SET (CAS_ER_SRV_HANDLE, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
+  for (i = 1; i < argc; i++)
+    {
+      net_arg_get_bigint (&token, argv[i]);
+      tokens[i - 1] = (INT64) token;
+    }
+  if (hm_srv_handle_hold_internal_lob_uploads (srv_handle, tokens, argc - 1) < 0)
+    {
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
+  net_buf_cp_int (net_buf, 0, NULL);
+
+  return FN_KEEP_CONN;
+}
+
 
 
 void

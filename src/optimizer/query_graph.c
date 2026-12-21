@@ -61,6 +61,7 @@
 #include "network_interface_cl.h"
 #include "dbtype.h"
 #include "xasl.h"
+#include "px_scan_checker.hpp"
 
 /* figure out how many bytes a QO_USING_INDEX struct with n entries requires */
 #define SIZEOF_USING_INDEX(n) \
@@ -245,7 +246,6 @@ static void qo_discover_sort_limit_nodes (QO_ENV * env);
 static void qo_equivalence (QO_SEGMENT *, QO_SEGMENT *);
 static void qo_seg_nodes (QO_ENV *, BITSET *, BITSET *);
 static QO_ENV *qo_env_new (PARSER_CONTEXT *, PT_NODE *);
-static void qo_discover_partitions (QO_ENV *);
 static void qo_discover_indexes (QO_ENV *);
 static void qo_assign_eq_classes (QO_ENV *);
 static void qo_generate_implied_join_terms (QO_ENV *);
@@ -255,9 +255,12 @@ static int qo_collect_implied_join_pairs (QO_ENV * env, int *root_arr, int *segs
 static void qo_discover_edges (QO_ENV *);
 static void qo_add_null_supplier_dep_set (QO_ENV *);
 static void qo_get_on_cond_null_suppliers (QO_ENV * env, QO_NODE * node, BITSET * suppliers);
+static bool qo_refs_path_node (QO_ENV * env, BITSET * refs);
+static void qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes);
 static void qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BITSET * suppliers);
 static void qo_classify_outerjoin_terms (QO_ENV *);
 static void qo_classify_antijoin_terms (QO_ENV *);
+static void qo_classify_hashable_terms (QO_ENV *);
 static void qo_term_clear (QO_ENV *, int);
 static void qo_seg_clear (QO_ENV *, int);
 static void qo_node_clear (QO_ENV *, int);
@@ -266,7 +269,8 @@ static void qo_free_index (QO_ENV * env, QO_INDEX *);
 static QO_INDEX *qo_alloc_index (QO_ENV * env, int);
 static void qo_free_node_index_info (QO_ENV * env, QO_NODE_INDEX * node_indexp);
 static void qo_free_attr_info (QO_ENV * env, QO_ATTR_INFO * info);
-static DB_VALUE *qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src);
+static bool qo_histogram_value_equals (DB_VALUE * copy, DB_VALUE * src);
+static DB_VALUE *qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src, DB_VALUE * prev);
 static QO_ATTR_INFO *qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg);
 static QO_ATTR_INFO *qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_str);
 static void qo_free_class_info (QO_ENV * env, QO_CLASS_INFO *);
@@ -274,6 +278,17 @@ static QO_CLASS_INFO *qo_get_class_info (QO_ENV * env, QO_NODE * node);
 static QO_SEGMENT *qo_eqclass_wrt (QO_EQCLASS *, BITSET *);
 static void qo_env_dump (QO_ENV *, FILE *);
 static int qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
+static bool qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
+static PT_NODE *qo_ils_agg_arg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+
+/* CBRD-28564: the node a loose index scan reads for a single tuple query, and whether every aggregate seen so far
+ * reads a plain column of it (qo_ils_agg_arg_pre ()) */
+typedef struct qo_ils_agg_check QO_ILS_AGG_CHECK;
+struct qo_ils_agg_check
+{
+  UINTPTR spec_id;
+  bool plain;
+};
 static bool qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
 static void qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * nodep, BITSET * order_nodes, BITSET * dep_nodes);
 static bool qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node);
@@ -586,6 +601,7 @@ qo_optimize_helper (QO_ENV * env)
   QO_DETACHED_LINK link;
   QO_ENV *local_env;		/* So we can safely take its address */
   QO_PLAN *plan;
+  bool can_merge_partitions;
   int level;
   QO_TERM *term;
   QO_NODE *node, *p_node;
@@ -798,15 +814,19 @@ qo_optimize_helper (QO_ENV * env)
    */
   qo_assign_eq_classes (env);
 
+  /* All terms must exist and their QO_TERM_MERGEABLE_EDGE flags be final: qo_generate_implied_join_terms () adds
+   * the last terms, and qo_discover_edges () is the last to clear the flag. */
+  qo_classify_hashable_terms (env);
+
   get_local_subqueries (env, tree);
   get_rank (env);
   qo_discover_indexes (env);
-  qo_discover_partitions (env);
+  can_merge_partitions = qo_discover_partitions (env, false);
   qo_discover_sort_limit_nodes (env);
   qo_mark_fk_join_selectivity_floor (env);
   /* now optimize */
 
-  plan = qo_planner_search (env);
+  plan = qo_planner_search (env, can_merge_partitions);
 
   /* need to set est_card for the select in case it is a subquery */
 
@@ -1272,7 +1292,7 @@ build_query_graph_function_index (PARSER_CONTEXT * parser, PT_NODE * tree, void 
 		      char *expr_str = parser_print_function_index_expr (env->parser, tree);
 
 		      if (expr_str != NULL
-			  && !intl_identifier_casecmp (expr_str, constraints->func_index_info->expr_str))
+			  && pt_str_compare_print (expr_str, constraints->func_index_info->expr_str) == 0)
 			{
 			  /* name resolution marks the expression only over the class itself; one over a view
 			   * reaches here unmarked, and the hash join, which finds the column a segment is fetched
@@ -1283,7 +1303,7 @@ build_query_graph_function_index (PARSER_CONTEXT * parser, PT_NODE * tree, void 
 			      seg_fi = QO_ENV_SEG (env, i);
 			      seg_name = QO_SEG_NAME (seg_fi);
 			      if ((QO_SEG_FUNC_INDEX (seg_fi) == true)
-				  && !intl_identifier_casecmp (seg_name, constraints->func_index_info->expr_str))
+				  && pt_str_compare_print (seg_name, constraints->func_index_info->expr_str) == 0)
 				{
 				  /* Also need to check whether the class alias names are matched. */
 				  if (!intl_identifier_casecmp (node->class_name, QO_SEG_HEAD (seg_fi)->class_name))
@@ -1486,6 +1506,7 @@ qo_add_node (PT_NODE * entity, QO_ENV * env)
   QO_NODE_NAME (node) = entity->info.spec.range_var->info.name.original;
   QO_NODE_IDX (node) = env->nnodes;
   QO_NODE_SORT_LIMIT_CANDIDATE (node) = false;
+  QO_NODE_ORDERED_LIST (node) = false;
   QO_NODE_SNAPSHOT_CARD (node) = -1;
 
   env->nnodes++;
@@ -1552,6 +1573,8 @@ qo_add_node (PT_NODE * entity, QO_ENV * env)
 		    {
 		      QO_NODE_TCARD (node) = 1;
 		    }
+
+		  QO_NODE_ORDERED_LIST (node) = scan_is_ordered_list_source (xasl);
 		}
 	      break;
 	    case PT_DBLINK_TABLE:
@@ -1868,7 +1891,7 @@ lookup_seg (QO_NODE * head, PT_NODE * name, QO_ENV * env)
 		}
 
 	      /* match function index expression against the expression in the given query */
-	      if (!intl_identifier_casecmp (QO_SEG_NAME (QO_ENV_SEG (env, i)), expr_str))
+	      if (pt_str_compare_print (QO_SEG_NAME (QO_ENV_SEG (env, i)), expr_str) == 0)
 		{
 		  /* Also need to check whether the class alias names are matched. */
 		  if (head != NULL
@@ -3209,7 +3232,18 @@ qo_analyze_term (QO_TERM * term, int term_type)
 		  lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr);
 		  break;
 		default:
-		  lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr);
+		  {
+		    /* pt_to_list_key builds the key list at plan time, but a host variable or a session variable
+		     * gets its value only at execution, and one plan serves every value */
+		    PT_NODE *set_arg = rhs_expr;
+
+		    while (PT_IS_EXPR_NODE_WITH_OPERATOR (set_arg, PT_CAST))
+		      {
+			set_arg = set_arg->info.expr.arg1;
+		      }
+		    lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr) && !PT_IS_HOSTVAR (set_arg)
+		      && !PT_IS_EXPR_NODE_WITH_OPERATOR (set_arg, PT_EVALUATE_VARIABLE);
+		  }
 		}
 	    }
 	  else
@@ -3760,6 +3794,8 @@ set_seg_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_
     {
     case PT_SPEC:
       (void) parser_walk_tree (parser, tree->info.spec.derived_table, set_seg_expr, arg, pt_continue_walk, NULL);
+      /* the ON of a SEMI / ANTI JOIN that unnesting a subquery made can read an enclosing query */
+      (void) parser_walk_tree (parser, tree->info.spec.on_cond, set_seg_expr, arg, pt_continue_walk, NULL);
       *continue_walk = PT_LIST_WALK;
       break;
 
@@ -3897,20 +3933,50 @@ qo_is_equi_join_term (QO_TERM * term)
       pt_expr = QO_TERM_PT_EXPR (term);
       if (pt_is_attr (pt_expr->info.expr.arg1))
 	{
-	  rhs_expr = pt_expr->info.expr.arg2;
-	  if (pt_expr->info.expr.op == PT_RANGE)
-	    {
-	      assert (rhs_expr->info.expr.op == PT_BETWEEN_EQ_NA);
-	      assert (rhs_expr->or_next == NULL);
-	      /* has only one range */
-	      rhs_expr = rhs_expr->info.expr.arg1;
-	    }
+	  rhs_expr = pt_eq_right_part (pt_expr);
 
 	  return pt_is_attr (rhs_expr);
 	}
     }
 
   return false;
+}
+
+/*
+ * qo_multi_node_key_node () - the node whose index a condition over three or more nodes gives a key range
+ *   return: that node, or NULL
+ *   term(in): a QO_TC_OTHER or QO_TC_DURING_JOIN term
+ *
+ * Note: the term compares a column of one node with values of the other nodes, e.g. u.id = p.a OR u.id = c.b.
+ *       It is a key range of that node's index once the other nodes are joined (CBRD-28841). A QO_TC_OTHER term
+ *       of the ON clause of an outer, semi or anti join node is left out: it is no inner join condition.
+ */
+QO_NODE *
+qo_multi_node_key_node (QO_TERM * term)
+{
+  QO_ENV *env = QO_TERM_ENV (term);
+  QO_NODE *on_node;
+
+  if (QO_TERM_CAN_USE_INDEX (term) == 0 || bitset_cardinality (&(QO_TERM_NODES (term))) < 3)
+    {
+      return NULL;
+    }
+
+  if (QO_TERM_CLASS (term) == QO_TC_OTHER && QO_ON_COND_TERM (term))
+    {
+      on_node = QO_ENV_NODE (env, QO_TERM_LOCATION (term));
+      if (QO_NODE_IS_OUTER_JOIN (on_node) || QO_NODE_IS_SEMI_ANTI_JOIN (on_node))
+	{
+	  return NULL;
+	}
+    }
+  else if (QO_TERM_CLASS (term) != QO_TC_OTHER && QO_TERM_CLASS (term) != QO_TC_DURING_JOIN)
+    {
+      return NULL;
+    }
+
+  /* one side reads two or more nodes, so only the other side, a column of one node, is indexable */
+  return QO_SEG_HEAD (term->index_seg[0]);
 }
 
 /*
@@ -4318,6 +4384,8 @@ get_opcode_rank (PT_OP_TYPE opcode)
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
     case PT_TO_BASE64:
     case PT_FROM_BASE64:
@@ -4511,6 +4579,8 @@ qo_expr_op_may_wait (PT_OP_TYPE op)
     case PT_ESTIMATED_TABLE_ROWS:
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_ESTIMATED_DATA_FREE:
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       return true;
@@ -5998,7 +6068,15 @@ grok_classes (QO_ENV * env, PT_NODE * p, QO_CLASS_INFO_ENTRY * info)
       if (smclass == NULL)
 	{
 	  PARSER_CONTEXT *parser = env->parser;
-	  PT_INTERNAL_ERROR (parser, "info");
+	  /* report why the class could not be fetched, e.g. the server went down */
+	  if (er_errid () != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, QO_ENV_PT_TREE (env), er_msg ());
+	    }
+	  else
+	    {
+	      PT_INTERNAL_ERROR (parser, "info");
+	    }
 	  return info;
 	}
 
@@ -6048,7 +6126,7 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
   QO_ATTR_CUM_STATS *cum_statsp;
   BTREE_STATS *bstatsp = NULL;
   ATTR_STATS *attr_statsp = NULL;
-  int n, i, j;
+  int n, i, j, k;
   int attr_id;
   int n_attrs;
   CLASS_STATS *stats;
@@ -6115,7 +6193,7 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
 	    }
 
 	  if (consp->func_index_info && consp->func_index_info->col_id == 0
-	      && !intl_identifier_casecmp (expr_str, consp->func_index_info->expr_str))
+	      && pt_str_compare_print (expr_str, consp->func_index_info->expr_str) == 0)
 	    {
 	      attr_id = consp->attributes[0]->id;
 
@@ -6177,9 +6255,10 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
 		    }
 
 		  assert (cum_statsp->pkeys_size <= BTREE_STATS_PKEYS_NUM);
-		  for (i = 0; i < cum_statsp->pkeys_size; i++)
+		  /* not i: that counts the classes of the loop this one is inside (CBRD-28746) */
+		  for (k = 0; k < cum_statsp->pkeys_size; k++)
 		    {
-		      cum_statsp->pkeys[i] = bstatsp->pkeys[i];
+		      cum_statsp->pkeys[k] = bstatsp->pkeys[k];
 		    }
 		}
 	    }
@@ -6189,11 +6268,43 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
   return attr_infop;
 }
 
+/* a histogram copy qo_copy_histogram_value () made, on the list its parser keeps */
+struct parser_histogram_copy
+{
+  DB_VALUE *value;
+  PARSER_HISTOGRAM_COPY *next;
+};
+
+/*
+ * qo_histogram_value_equals () - whether a histogram copy holds the very bytes of a histogram blob
+ *   return: true when copy is not NULL and has src's type, precision and bits
+ *   copy(in): a parser-arena copy, or NULL
+ *   src(in): a histogram blob, BIT or VARBIT, not NULL
+ */
+static bool
+qo_histogram_value_equals (DB_VALUE * copy, DB_VALUE * src)
+{
+  const char *copy_buf, *src_buf;
+  int copy_bit_len = 0, src_bit_len = 0;
+
+  if (copy == NULL || DB_IS_NULL (copy) || DB_VALUE_DOMAIN_TYPE (copy) != DB_VALUE_DOMAIN_TYPE (src)
+      || DB_VALUE_PRECISION (copy) != DB_VALUE_PRECISION (src))
+    {
+      return false;
+    }
+
+  copy_buf = db_get_bit (copy, &copy_bit_len);
+  src_buf = db_get_bit (src, &src_bit_len);
+  return (copy_buf != NULL && src_buf != NULL && copy_bit_len == src_bit_len
+	  && memcmp (copy_buf, src_buf, (src_bit_len + 7) / 8) == 0);
+}
+
 /*
  * qo_copy_histogram_value () - parser-arena copy of a cached histogram blob
  *   return: the copy, or NULL when there is nothing usable to copy
  *   parser(in):
  *   src(in): DB_VALUE owned by the workspace class cache (smclass->histogram)
+ *   prev(in): the copy the name carried before this optimization, or NULL
  *
  * Note: PT_NAME.histogram used to alias the cache-owned blob directly, but the cache frees the
  *	 blob on any statistics refresh or class decache (sm_get_class_with_statistics () when
@@ -6205,11 +6316,22 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
  *	 block had been reused.  Copy the blob into the parser arena, whose lifetime covers the
  *	 whole optimization, so the annotation owns what it points to.  The buffer is arena
  *	 memory, so the copy carries no need_clear and is freed with the parser.
+ *
+ *	 Arena memory is freed only with the parser, and a replan (BIND_SENSITIVE, a plan variant)
+ *	 optimizes the statement again with the same parser: a fresh copy each time would pile up
+ *	 one copy per column per replan until the statement is closed.  So a copy of the very same
+ *	 blob is handed out again: the one the name already carries (an earlier optimization's, or
+ *	 the bind fingerprint's, both arena copies), or else one the parser made before.  The parser
+ *	 keeps the list because a name does not always outlive the optimization: UPDATE and DELETE
+ *	 build their SELECT anew from copies at every compilation (pt_to_upd_del_query ()).  Handing
+ *	 out the same pointer also keeps the bind-term memo valid, which takes the pointer for the
+ *	 histogram's identity; a changed blob still gets a new copy.
  */
 static DB_VALUE *
-qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src)
+qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src, DB_VALUE * prev)
 {
   DB_VALUE *copy;
+  PARSER_HISTOGRAM_COPY *entry;
   const char *src_buf;
   char *buf;
   int bit_len = 0, size;
@@ -6234,9 +6356,22 @@ qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src)
     }
   size = (bit_len + 7) / 8;
 
+  if (qo_histogram_value_equals (prev, src))
+    {
+      return prev;
+    }
+  for (entry = parser->histogram_copies; entry != NULL; entry = entry->next)
+    {
+      if (qo_histogram_value_equals (entry->value, src))
+	{
+	  return entry->value;
+	}
+    }
+
   copy = (DB_VALUE *) parser_alloc (parser, (int) sizeof (DB_VALUE));
   buf = (char *) parser_alloc (parser, size);
-  if (copy == NULL || buf == NULL)
+  entry = (PARSER_HISTOGRAM_COPY *) parser_alloc (parser, (int) sizeof (PARSER_HISTOGRAM_COPY));
+  if (copy == NULL || buf == NULL || entry == NULL)
     {
       return NULL;		/* same effect as having no histogram */
     }
@@ -6250,6 +6385,10 @@ qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src)
     {
       db_make_varbit (copy, DB_VALUE_PRECISION (src), buf, bit_len);
     }
+
+  entry->value = copy;
+  entry->next = parser->histogram_copies;
+  parser->histogram_copies = entry;
 
   return copy;
 }
@@ -6280,7 +6419,11 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   SM_CLASS_CONSTRAINT *consp;
   CLASS_STATS *stats;
   HIST_STATS *hist_stats;
+  DB_VALUE *prev_histogram;
   bool is_reserved_name = false;
+
+  /* the copy an earlier optimization of this tree left: reused when the blob is unchanged */
+  prev_histogram = QO_SEG_PT_NODE (seg)->info.name.histogram;
 
   if ((QO_SEG_PT_NODE (seg))->info.name.meta_class == PT_RESERVED)
     {
@@ -6341,6 +6484,12 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   cum_statsp->pkeys = NULL;
   attr_infop->ndv = 0;
 
+  /* unknown until a class's statistics record the column: a class without attribute statistics, or without this
+   * attribute in them, leaves the loop below before its own reset, and the zero that parser_init_node () leaves would
+   * read as "no NULL" (CBRD-28310) */
+  QO_SEG_PT_NODE (seg)->info.name.histogram = NULL;
+  QO_SEG_PT_NODE (seg)->info.name.null_frequency = -1.0;
+
   /* set the statistics from the class information(QO_CLASS_INFO_ENTRY) */
   for (i = 0; i < n; class_info_entryp++, i++)
     {
@@ -6393,7 +6542,10 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
        * NOT the attr_stats order searched above (attr_stats loses id order on schema updates such
        * as column drops), so match the slot by attribute id instead of reusing that index. */
       QO_SEG_PT_NODE (seg)->info.name.histogram = NULL;
-      QO_SEG_PT_NODE (seg)->info.name.null_frequency = 0.0;
+      /* -1 until the column's slot is found: unknown, so the planner falls back to its default selectivity. 0 would
+       * say the column has no NULL and make IS NULL select nothing, as with the empty histogram CREATE TABLE caches,
+       * whose slots carry no attribute id (do_cache_empty_histogram (), CBRD-28310) */
+      QO_SEG_PT_NODE (seg)->info.name.null_frequency = -1.0;
       if (hist_stats != NULL && hist_stats->attr_ids != NULL)
 	{
 	  int h;
@@ -6405,7 +6557,7 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 		  /* own a copy: the cache-owned blob can be freed before the term analysis
 		   * consumes this annotation (see qo_copy_histogram_value ()) */
 		  QO_SEG_PT_NODE (seg)->info.name.histogram =
-		    qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h]);
+		    qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h], prev_histogram);
 		  QO_SEG_PT_NODE (seg)->info.name.null_frequency = hist_stats->null_frequency[h];
 		  break;
 		}
@@ -6427,8 +6579,9 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 	    {
 	      n_func_indexes++;
 	    }
-
-	  if (!sm_is_index_visible (class_info_entryp->smclass->constraints, attr_statsp->bt_stats->btid))
+	  /* each index of the attribute: the first one's visibility counted n times made a visible index unusable
+	   * when an invisible one came first, and an invisible function index is counted once (CBRD-28746) */
+	  else if (!sm_is_index_visible (class_info_entryp->smclass->constraints, attr_statsp->bt_stats[j].btid))
 	    {
 	      n_unavail_indexes++;
 	    }
@@ -6988,8 +7141,11 @@ qo_env_new (PARSER_CONTEXT * parser, PT_NODE * query)
   env->implied_pairs = NULL;
   env->bail_out = 0;
   env->planner = NULL;
+  env->alt_plan = NULL;
+  env->alt_planner = NULL;
   env->dump_enable = prm_get_bool_value (PRM_ID_QO_DUMP);
   env->serial_level = -1;
+  env->reads_list_in_order = -1;
   bitset_init (&(env->fake_terms), env);
   bitset_init (&QO_ENV_SORT_LIMIT_NODES (env), env);
   db_make_null (&QO_ENV_LIMIT_VALUE (env));
@@ -7200,6 +7356,13 @@ qo_env_free (QO_ENV * env)
       bitset_delset (&(env->fake_terms));
       bitset_delset (&QO_ENV_SORT_LIMIT_NODES (env));
       pr_clear_value (&QO_ENV_LIMIT_VALUE (env));
+
+      if (env->alt_plan != NULL || env->alt_planner != NULL)
+	{
+	  qo_planner_discard_candidate (env->alt_plan, env->alt_planner);
+	  env->alt_plan = NULL;
+	  env->alt_planner = NULL;
+	}
 
       if (env->planner)
 	{
@@ -7422,6 +7585,7 @@ qo_discover_edges (QO_ENV * env)
  * qo_get_null_suppliers_of_nodes () - Collect every preceding outer join on_node that
  *   can null-pad a node in REFS: a LEFT OUTER on_node that is itself in REFS,
  *   or a RIGHT/FULL OUTER on_node whose own outer_dep_set holds a node in REFS.
+ *   The RIGHT/FULL OUTER check also reads a path node in REFS as the head node of its path.
  *   env(in):
  *   node(in): on_node whose ON clause reads REFS; NULL for a WHERE term (no location bound)
  *   refs(in): nodes read by NODE's ON clause or by one of its terms
@@ -7439,6 +7603,16 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
   int k;
   QO_NODE *k_node;
   bool null_supplies;
+  BITSET path_refs;
+  BITSET *right_refs = refs;
+
+  bitset_init (&path_refs, env);
+  if (qo_refs_path_node (env, refs))
+    {
+      bitset_assign (&path_refs, refs);
+      qo_add_path_head_nodes (env, &path_refs);
+      right_refs = &path_refs;
+    }
 
   for (k = 1; k < env->nnodes; k++)
     {
@@ -7456,7 +7630,7 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
       else if (QO_NODE_PT_JOIN_TYPE (k_node) == PT_JOIN_RIGHT_OUTER
 	       || QO_NODE_PT_JOIN_TYPE (k_node) == PT_JOIN_FULL_OUTER)
 	{
-	  null_supplies = bitset_intersects (refs, &(QO_NODE_OUTER_DEP_SET (k_node)));
+	  null_supplies = bitset_intersects (right_refs, &(QO_NODE_OUTER_DEP_SET (k_node)));
 	}
 
       if (null_supplies)
@@ -7464,6 +7638,67 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
 	  bitset_add (suppliers, k);
 	}
     }
+
+  bitset_delset (&path_refs);
+}
+
+/*
+ * qo_refs_path_node () - Check whether REFS holds a path node.
+ *   return: true if a node in REFS is a path entity
+ *   env(in):
+ *   refs(in):
+ */
+static bool
+qo_refs_path_node (QO_ENV * env, BITSET * refs)
+{
+  BITSET_ITERATOR iter;
+  int n;
+
+  for (n = bitset_iterate (refs, &iter); n != -1; n = bitset_next_member (&iter))
+    {
+      if (QO_NODE_LOCATION (QO_ENV_NODE (env, n)) < 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_add_path_head_nodes () - Add to NODES the head node of every path term whose tail is in NODES,
+ *   repeated until nested paths reach their first head.
+ *   return: void
+ *   env(in):
+ *   nodes(in/out):
+ */
+static void
+qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes)
+{
+  QO_TERM *term;
+  int i, head_idx;
+  bool changed;
+
+  do
+    {
+      changed = false;
+      for (i = 0; i < env->nterms; i++)
+	{
+	  term = QO_ENV_TERM (env, i);
+	  if (QO_TERM_CLASS (term) != QO_TC_PATH || !BITSET_MEMBER (*nodes, QO_NODE_IDX (QO_TERM_TAIL (term))))
+	    {
+	      continue;
+	    }
+
+	  head_idx = QO_NODE_IDX (QO_TERM_HEAD (term));
+	  if (!BITSET_MEMBER (*nodes, head_idx))
+	    {
+	      bitset_add (nodes, head_idx);
+	      changed = true;
+	    }
+	}
+    }
+  while (changed);
 }
 
 /*
@@ -7672,6 +7907,16 @@ qo_classify_outerjoin_terms (QO_ENV * env)
 		  || QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_FULL_OUTER)
 		{
 		  QO_TERM_CLASS (term) = QO_TC_AFTER_JOIN;
+		}
+	      else if (qo_refs_path_node (env, &(QO_TERM_NODES (term))))
+		{
+		  /* nothing depends on a path node, so the dependency closure below cannot see its null-padded head */
+		  BITSET_CLEAR (suppliers);
+		  qo_get_null_suppliers_of_nodes (env, NULL, &(QO_TERM_NODES (term)), &suppliers);
+		  if (!bitset_is_empty (&suppliers))
+		    {
+		      QO_TERM_CLASS (term) = QO_TC_AFTER_JOIN;
+		    }
 		}
 	    }
 	}
@@ -7897,6 +8142,30 @@ qo_classify_antijoin_terms (QO_ENV * env)
 }
 
 /*
+ * qo_classify_hashable_terms () - CBRD-28060: flag the mergeable terms whose operands hash alike (QO_TERM_HASHABLE)
+ *   return: nothing
+ *   env(in): the optimizer environment
+ *
+ * Reason:
+ *   A hash join is made only of mergeable terms, and whether a term hashes alike depends on the term alone, so it
+ *   is decided once here instead of for every join the enumeration examines.
+ */
+static void
+qo_classify_hashable_terms (QO_ENV * env)
+{
+  for (int t = 0; t < env->nterms; t++)
+    {
+      QO_TERM *term = QO_ENV_TERM (env, t);
+
+      if (QO_TERM_IS_FLAGED (term, QO_TERM_MERGEABLE_EDGE)
+	  && qo_is_hashable_expr (QO_ENV_PARSER (env), QO_TERM_PT_EXPR (term)))
+	{
+	  QO_TERM_SET_FLAG (term, QO_TERM_HASHABLE);
+	}
+    }
+}
+
+/*
  * qo_find_index_terms () - Find the terms which contain the passed segments
  *			    and terms which contain just the passed segments
  *   return:
@@ -7986,15 +8255,16 @@ qo_find_index_seg_terms (QO_ENV * env, QO_INDEX_ENTRY * index_entry, int idx, BI
 	  /* check for range list term; RANGE (r1, r2, ...) */
 	  if (QO_TERM_IS_FLAGED (qo_termp, QO_TERM_RANGELIST))
 	    {
-	      if (index_entry->rangelist_seg_idx != -1 && QO_TERM_IDX (qo_termp) != index_entry->rangelist_term_idx)
+	      if (index_entry->rangelist_seg_idx == -1)
+		{
+		  index_entry->rangelist_seg_idx = idx;
+		  index_entry->rangelist_term_idx = QO_TERM_IDX (qo_termp);
+		}
+	      else if (QO_TERM_IDX (qo_termp) != index_entry->rangelist_term_idx)
 		{
 		  /* (a,b) range (={..},..) if a is rangelist_seg_idx then b can scan using index */
 		  continue;	/* already found. give up */
 		}
-
-	      /* is the first time */
-	      index_entry->rangelist_seg_idx = idx;
-	      index_entry->rangelist_term_idx = QO_TERM_IDX (qo_termp);
 	    }
 
 	  /* collect this term */
@@ -8196,7 +8466,7 @@ qo_find_index_segs (QO_ENV * env, SM_CLASS_CONSTRAINT * consp, QO_NODE * nodep, 
 	    {
 	      segp = QO_ENV_SEG (env, iseg);
 	      if (QO_SEG_FUNC_INDEX (segp) == true
-		  && !intl_identifier_casecmp (QO_SEG_NAME (segp), consp->func_index_info->expr_str))
+		  && pt_str_compare_print (QO_SEG_NAME (segp), consp->func_index_info->expr_str) == 0)
 		{
 		  bitset_add (segs, iseg);	/* add the segment to the index segment set */
 		  bitset_remove (&working, iseg);	/* remove the segment from the working set */
@@ -8339,7 +8609,7 @@ qo_seg_used_raw_walk (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 	  char *expr_str = qo_print_func_index_expr (parser, tree);
 
 	  if (expr_str != NULL && info->func_expr_str != NULL
-	      && !intl_identifier_casecmp (expr_str, info->func_expr_str))
+	      && pt_str_compare_print (expr_str, info->func_expr_str) == 0)
 	    {
 	      *continue_walk = PT_LIST_WALK;
 	      return tree;
@@ -8405,7 +8675,7 @@ qo_find_func_index_seg (QO_ENV * env, QO_NODE * nodep, const char *expr_str)
       seg = QO_ENV_SEG (env, i);
       /* segment names are copies of expr_str, so strcmp skips the costly casecmp on the usual match */
       if (seg != NULL && QO_SEG_FUNC_INDEX (seg) && QO_SEG_HEAD (seg) == nodep && QO_SEG_NAME (seg) != NULL
-	  && (strcmp (QO_SEG_NAME (seg), expr_str) == 0 || !intl_identifier_casecmp (QO_SEG_NAME (seg), expr_str)))
+	  && (strcmp (QO_SEG_NAME (seg), expr_str) == 0 || pt_str_compare_print (QO_SEG_NAME (seg), expr_str) == 0))
 	{
 	  return seg;
 	}
@@ -8907,12 +9177,16 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
 {
   PT_NODE *tree;
   int prefix_len = 0, i;
+  bool single_tuple;
+  QO_ILS_AGG_CHECK agg_check;
 
   /* check for nulls */
   if (env == NULL || nodep == NULL || index_entry == NULL)
     {
       return 0;
     }
+
+  agg_check.plain = true;
 
   /* loose scan has no point on single column index */
   if (!QO_ENTRY_MULTI_COL (index_entry))
@@ -8941,6 +9215,15 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
 
   if (PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_DISABLE_LOOSE_SCAN))
     {
+      return 0;			/* not applicable */
+    }
+
+  if (pt_has_analytic (env->parser, tree))
+    {
+      /* an analytic function of this block is computed over every row the scan returns, before DISTINCT, while a
+       * loose scan returns one row for each value of the key prefix and skips the rest: COUNT (*) OVER () would count
+       * the prefix values, not the rows (CBRD-28641). A GROUP BY with analytic functions is planned with them in an
+       * outer query, so the grouping block itself keeps the loose scan. */
       return 0;			/* not applicable */
     }
 
@@ -8973,20 +9256,170 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
       return 0;
     }
 
-  if (!pt_is_single_tuple (env->parser, env->pt_tree))
+  single_tuple = pt_is_single_tuple (env->parser, env->pt_tree);
+  if (single_tuple)
+    {
+      /* an aggregate skips the NULL a plain column of the node is in a row whose key is all NULL, so a single tuple
+       * query of such aggregates loses nothing with that row; NVL (c, 'z') or another node's column reads a value
+       * from it (CBRD-28564) */
+      agg_check.spec_id = QO_NODE_ENTITY_SPEC (nodep)->info.spec.id;
+      (void) parser_walk_tree (env->parser, tree->info.query.q.select.list, qo_ils_agg_arg_pre, &agg_check, NULL, NULL);
+      if (agg_check.plain)
+	{
+	  (void) parser_walk_tree (env->parser, tree->info.query.q.select.having, qo_ils_agg_arg_pre, &agg_check,
+				   NULL, NULL);
+	}
+    }
+
+  if (!single_tuple || !agg_check.plain)
     {
       /* if not a single tuple query, then we either have a GROUP BY clause or we don't have any kind of aggregation;
-       * in these cases, pure NULL keys qualify iff no terms are used
+       * a row whose key is all NULL is not in the index, so the loose scan would lose its group, its DISTINCT row or
+       * the value an aggregate reads from it.  Such a row qualifies when no term is used, and CBRD-28564: also when
+       * the terms used do not reject it, as a NOT EXISTS whose subquery reads the key or an IS NULL does not; the ON
+       * condition of a join is not counted
        */
-      if (bitset_cardinality (&index_entry->terms) <= 0)
+      if (bitset_cardinality (&index_entry->terms) <= 0 || !qo_all_null_key_rejected (env, nodep, index_entry))
 	{
-	  /* no terms specified, so NULL keys can't be skipped; disable ILS */
+	  /* NULL keys can't be skipped; disable ILS */
 	  return 0;
 	}
     }
 
   /* all done */
   return prefix_len;
+}
+
+/*
+ * qo_all_null_key_rejected () - CBRD-28564: can no row whose key is all NULL satisfy the terms of the query? The
+ *   index holds no such key, so a scan of the index alone (a loose index scan) would leave that row out.
+ *   returns: true if such a row cannot qualify
+ *   env(in): environment
+ *   nodep(in): graph node
+ *   index_entry(in): index structure that covers every column of the node the query reads
+ */
+static bool
+qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
+{
+  BITSET_ITERATOR iter;
+  QO_TERM *termp;
+  QO_SEGMENT *segp;
+  PT_NODE *expr, *name;
+  UINTPTR spec_id;
+  bool func_index;
+  int t, i;
+
+  /* a key column NOT NULL by schema, or a term that rejects a NULL of a key column, as the sort skip asks */
+  if (qo_index_holds_all_rows (env, index_entry))
+    {
+      return true;
+    }
+
+  spec_id = QO_NODE_ENTITY_SPEC (nodep)->info.spec.id;
+  func_index = (index_entry->constraints->func_index_info != NULL);
+
+  for (t = bitset_iterate (&index_entry->terms, &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      termp = QO_ENV_TERM (env, t);
+      expr = QO_TERM_PT_EXPR (termp);
+      if (expr == NULL || QO_IS_PATH_TERM (termp) || QO_IS_FAKE_TERM (termp))
+	{
+	  continue;
+	}
+      if (QO_ON_COND_TERM (termp))
+	{
+	  QO_NODE *join_nodep = QO_ENV_NODE (env, QO_TERM_LOCATION (termp));
+
+	  /* the ON condition of a join counts only where the join drops the rows it does not match: an inner join's,
+	   * a semi join's (an IN subquery), and a LEFT OUTER JOIN's on the side it pads with NULL, the node the term is
+	   * located at, whose rows show only where the condition holds. An outer join's does not filter its preserved
+	   * rows and an anti join's keeps the rows it does not match, as qo_classify_antijoin_terms () reads the join
+	   * of a term */
+	  if (QO_NODE_PT_JOIN_TYPE (join_nodep) != PT_JOIN_INNER && QO_NODE_PT_JOIN_TYPE (join_nodep) != PT_JOIN_SEMI
+	      && !(QO_NODE_PT_JOIN_TYPE (join_nodep) == PT_JOIN_LEFT_OUTER && join_nodep == nodep))
+	    {
+	      continue;
+	    }
+	}
+
+      if (!func_index)
+	{
+	  /* the index covers the columns of the node the term reads, so taking all of them as NULL takes the key as
+	   * all NULL: also an OR over two key columns rejects the row, which the check by column above gives up on */
+	  if (qo_expr_rejects_null (env->parser, expr, spec_id, NULL))
+	    {
+	      return true;
+	    }
+	  continue;
+	}
+
+      /* an indexed expression can be NULL while its argument is not: take only a key column as NULL */
+      for (i = 0; i < index_entry->nsegs; i++)
+	{
+	  if (index_entry->seg_idxs[i] == -1)
+	    {
+	      continue;
+	    }
+	  segp = QO_ENV_SEG (env, index_entry->seg_idxs[i]);
+	  if (QO_SEG_FUNC_INDEX (segp))
+	    {
+	      /* a key range or key filter term on the indexed expression (=, <, BETWEEN, IN, RANGE) is not TRUE on a
+	       * NULL key value */
+	      if ((BITSET_MEMBER (index_entry->seg_equal_terms[i], t)
+		   || BITSET_MEMBER (index_entry->seg_other_terms[i], t)) && !qo_check_nullable_op (expr))
+		{
+		  return true;
+		}
+	      continue;
+	    }
+	  name = QO_SEG_PT_NODE (segp);
+	  if (name != NULL && name->node_type == PT_NAME && qo_expr_rejects_null (env->parser, expr, spec_id, name))
+	    {
+	      return true;
+	    }
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_ils_agg_arg_pre () - CBRD-28564: is the argument of every aggregate a plain column of the node a loose index
+ *   scan reads? Such a column is NULL in a row whose key is all NULL, which the aggregate skips; NVL (c, 'z'), an
+ *   expression or another node's column is not. A subquery is not entered
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): QO_ILS_AGG_CHECK
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_ils_agg_arg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_ILS_AGG_CHECK *check = (QO_ILS_AGG_CHECK *) arg;
+  PT_NODE *agg_arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      /* an aggregate in a subquery is the subquery's, evaluated over its own rows: a query with no GROUP BY does not
+       * own one even when it reads only the columns of this query (pt_find_aggregate_names ()) */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  if (node->node_type == PT_FUNCTION && pt_is_aggregate_function (parser, node))
+    {
+      agg_arg = node->info.function.arg_list;
+      if (agg_arg != NULL
+	  && (agg_arg->node_type != PT_NAME || agg_arg->next != NULL || agg_arg->info.name.spec_id != check->spec_id))
+	{
+	  check->plain = false;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+      *continue_walk = PT_LIST_WALK;
+    }
+  return node;
 }
 
 /*
@@ -9663,12 +10096,14 @@ qo_discover_indexes (QO_ENV * env)
 }
 
 /*
- * qo_discover_partitions () -
- *   return:
- *   env(in):
+ * qo_discover_partitions () - partition the join graph along its join edges, optionally merging multi-node key nodes
+ *   return: when merge_multi_node_key is false, true iff at least one key-node merge is possible;
+ *           when true, true iff the merged partitions were built within join_info capacity
+ *   env(in): optimizer environment
+ *   merge_multi_node_key(in): merge multi-node key nodes into the partition of their other nodes
  */
-static void
-qo_discover_partitions (QO_ENV * env)
+bool
+qo_discover_partitions (QO_ENV * env, bool merge_multi_node_key)
 {
   int N = env->nnodes;		/* The number of nodes in the join graph */
   int E = env->nedges;		/* The number of edges (in the strict sense) */
@@ -9680,9 +10115,18 @@ qo_discover_partitions (QO_ENV * env)
   BITSET_ITERATOR bi;
   int hi, ti, r;
   QO_TERM *term;
+  QO_NODE *key_node;
+  bool merged, any_merged;
+  int size;
   QO_PARTITION *part;
   int M_offset, join_info_size;
   int rel_idx;
+
+  for (p = 0; p < env->npartitions; ++p)
+    {
+      qo_partition_free (QO_ENV_PARTITION (env, p));
+    }
+  env->npartitions = 0;
 
   buddy = NULL;
   if (N > 0)
@@ -9691,12 +10135,12 @@ qo_discover_partitions (QO_ENV * env)
       if (buddy == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (int) * (2 * N));
-	  return;
+	  return false;
 	}
     }
   else
     {
-      return;
+      return false;
     }
 
   partition = buddy + N;
@@ -9748,6 +10192,79 @@ qo_discover_partitions (QO_ENV * env)
 	}
     }
 
+  /* A multi-node key term can merge its key node's partition into the partition of its other nodes when those share
+   * one, so the planner can join the key node last by its index (planner_visit_node ()) instead of through a cross
+   * join of the partitions. Other nodes in different partitions keep the partitions apart. When merge_multi_node_key
+   * is false, leave buddy unchanged and only report whether a merge is possible; qo_planner_search () then plans both
+   * partition shapes and keeps the cheaper one. */
+  any_merged = false;
+  do
+    {
+      merged = false;
+      for (e = E; e < env->nterms; ++e)
+	{
+	  term = QO_ENV_TERM (env, e);
+	  if (QO_TERM_CLASS (term) != QO_TC_OTHER || (key_node = qo_multi_node_key_node (term)) == NULL)
+	    {
+	      continue;
+	    }
+
+	  /* hi = the root of the other nodes' partition, -1 if they are in two */
+	  hi = -2;
+	  for (n = bitset_iterate (&(QO_TERM_NODES (term)), &bi); n != -1 && hi != -1; n = bitset_next_member (&bi))
+	    {
+	      if (n == QO_NODE_IDX (key_node))
+		{
+		  continue;
+		}
+	      for (r = n; buddy[r] != -1; r = buddy[r])
+		{
+		  ;
+		}
+	      hi = (hi == -2 || hi == r) ? r : -1;
+	    }
+	  if (hi < 0)
+	    {
+	      continue;
+	    }
+
+	  for (ti = QO_NODE_IDX (key_node); buddy[ti] != -1; ti = buddy[ti])
+	    {
+	      ;
+	    }
+	  if (ti == hi)
+	    {
+	      continue;
+	    }
+
+	  /* no merge that makes a partition too large for its join_info vector (the check after the partitions are
+	   * assigned), which would skip cost-based optimization where the two partitions are planned apart */
+	  size = 0;
+	  for (n = 0; n < N; ++n)
+	    {
+	      for (r = n; buddy[r] != -1; r = buddy[r])
+		{
+		  ;
+		}
+	      size += (r == hi || r == ti) ? 1 : 0;
+	    }
+	  if (size > _WORDSIZE - 2 - LOG2_SIZEOF_POINTER)
+	    {
+	      continue;
+	    }
+
+	  any_merged = true;
+	  if (!merge_multi_node_key)
+	    {
+	      break;
+	    }
+
+	  buddy[ti] = hi;
+	  merged = true;
+	}
+    }
+  while (merged);
+
   /*
    * Now assign the actual partitions.
    */
@@ -9792,6 +10309,8 @@ qo_discover_partitions (QO_ENV * env)
 	    }
 	}
     }
+
+  env->npartitions = P;
 
   /*
    * Now go build the edge sets that correspond to each partition,
@@ -9849,6 +10368,10 @@ qo_discover_partitions (QO_ENV * env)
 	    {
 	      free_and_init (buddy);
 	    }
+	  if (merge_multi_node_key)
+	    {
+	      return false;
+	    }
 	  QO_ABORT (env);
 	}
       M_offset += join_info_size;
@@ -9862,12 +10385,12 @@ qo_discover_partitions (QO_ENV * env)
 	}
     }
 
-  env->npartitions = P;
-
   if (buddy)
     {
       free_and_init (buddy);
     }
+
+  return any_merged;
 }
 
 /*
@@ -10049,7 +10572,9 @@ qo_row_snapshot_apply (QO_ENV * env, bool * repriced)
       return NO_ERROR;
     }
 
-  snapshots = (ROW_SNAPSHOT **) parser_alloc (parser, env->nnodes * sizeof (ROW_SNAPSHOT *));
+  /* scratch for this call only: parser memory would stay until the parser is freed, one array per
+   * compilation of the statement */
+  snapshots = (ROW_SNAPSHOT **) malloc (env->nnodes * sizeof (ROW_SNAPSHOT *));
   if (snapshots == NULL)
     {
       return NO_ERROR;
@@ -10230,6 +10755,7 @@ qo_row_snapshot_apply (QO_ENV * env, bool * repriced)
     {
       row_snapshot_free (snapshots[n]);
     }
+  free_and_init (snapshots);
   return error;
 }
 
@@ -10744,6 +11270,7 @@ qo_node_clear (QO_ENV * env, int idx)
   QO_NODE_INFO (node) = NULL;
   QO_NODE_NCARD (node) = 0;
   QO_NODE_TCARD (node) = 0;
+  QO_NODE_ORDERED_LIST (node) = false;
   QO_NODE_NAME (node) = NULL;
   QO_NODE_INDEXES (node) = NULL;
   QO_NODE_USING_INDEX (node) = NULL;
@@ -12131,6 +12658,7 @@ qo_partition_init (QO_ENV * env, QO_PARTITION * part, int n)
   bitset_init (&(QO_PARTITION_DEPENDENCIES (part)), env);
   QO_PARTITION_M_OFFSET (part) = 0;
   QO_PARTITION_PLAN (part) = NULL;
+  QO_PARTITION_GROUPBY_SKIP_PLAN (part) = NULL;
   QO_PARTITION_IDX (part) = n;
 }
 
@@ -12156,6 +12684,7 @@ qo_partition_free (QO_PARTITION * part)
   qo_plan_del_ref (QO_PARTITION_PLAN (part));
 #else
   QO_PARTITION_PLAN (part) = NULL;
+  QO_PARTITION_GROUPBY_SKIP_PLAN (part) = NULL;
 #endif
 }
 
@@ -12435,6 +12964,8 @@ qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * node, BITSET * order_
  *  4. There is a foreign key in the fk_node which references the pk_node's
  *     primary key and the join uses the same prefix of the foreign key as
  *     that the of the primary key.
+ *  5. pk_node is not joined by an anti join, which drops the fk_node rows
+ *     that find a pk_node row.
  */
 static bool
 qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
@@ -12444,6 +12975,12 @@ qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
   QO_INDEX_ENTRY *pk_idx = NULL, *fk_idx = NULL;
   QO_TERM *term;
   QO_SEGMENT *fk_seg, *pk_seg;
+
+  if (QO_NODE_PT_JOIN_TYPE (pk_node) == PT_JOIN_ANTI)
+    {
+      /* the join terms of an anti join are marked JOIN_INNER, so the check of the join type below lets them pass */
+      return false;
+    }
 
   node_indexp = QO_NODE_INDEXES (pk_node);
   if (node_indexp == NULL)

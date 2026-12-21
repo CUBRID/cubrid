@@ -138,6 +138,9 @@ struct qmgr_query_entry
   QUERY_FLAG query_flag;
   bool is_holdable;		/* true if this query should be available */
   bool includes_tde_class;	/* true if this query include some tde class. It is from xasl node */
+  struct xasl_unpack_info *xasl_unpack_info;	/* a one-shot (not cached) XASL's unpack info, set while the query runs:
+						 * the stream its parallel workers unpack again (NULL for a cached
+						 * clone) */
   unsigned int alloc_no;	/* incremented on every retrieval from the free list (qmgr_allocate_query_entry()) */
 };
 
@@ -147,6 +150,14 @@ extern void qmgr_dump (void);
 extern int qmgr_initialize (THREAD_ENTRY * thread_p);
 extern void qmgr_finalize (THREAD_ENTRY * thread_p);
 extern void qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool tran_died, bool is_abort);
+extern int qmgr_fix_xasl_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
+				      XASL_CACHE_ENTRY ** xasl_cache_entry_p, XASL_CLONE * xclone_p);
+extern QFILE_LIST_ID *qmgr_execute_fixed_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
+						XASL_CACHE_ENTRY * xasl_cache_entry_p, XASL_CLONE * xclone_p,
+						QUERY_ID * query_id_p, int dbval_count, void *dbval_p,
+						QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
+						CACHE_TIME * server_cache_time_p, int query_timeout);
+extern void qmgr_forget_list_cache_entry (THREAD_ENTRY * thread_p, const QFILE_LIST_CACHE_ENTRY * list_ent);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern QMGR_TRAN_STATUS qmgr_get_tran_status (THREAD_ENTRY * thread_p, int tran_index);
 extern void qmgr_set_tran_status (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_STATUS trans_status);
@@ -186,6 +197,7 @@ extern DBLINK_CONN_ENTRY *qmgr_dblink_get_conn_entry (THREAD_ENTRY * thread_p, b
 extern int qmgr_dblink_clear_conn_entry (THREAD_ENTRY * thread_p, bool is_commit);
 extern int qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle);
 extern void qmgr_dblink_set_sink_aborted (THREAD_ENTRY * thread_p);
+extern bool qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p);
 extern void qmgr_dblink_set_conn_dml (THREAD_ENTRY * thread_p, int conn_handle, bool has_dml);
 extern bool qmgr_dblink_conn_has_dml (THREAD_ENTRY * thread_p, int conn_handle);
 #endif /* _QUERY_MANAGER_H_ */

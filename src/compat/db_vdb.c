@@ -48,6 +48,7 @@
 #include "object_primitive.h"
 #include "schema_manager.h"
 #include "view_transform.h"
+#include "semantic_check.h"
 #include "execute_statement.h"
 #include "locator_cl.h"
 #include "server_interface.h"
@@ -67,6 +68,8 @@
 
 #define MAX_SERVER_TIME_CACHE	60	/* secs */
 
+#define MAX_XASL_RETRIES 3	/* times an execution prepares again a statement whose XASL left the cache */
+
 #define DB_MAX_SIGNATURE_PLANS 16	/* compilations a statement handle keeps for its other bind signatures */
 
 enum
@@ -80,7 +83,14 @@ enum
 static struct timeb base_server_timeb = { 0, 0, 0, 0 };
 static struct timeb base_client_timeb = { 0, 0, 0, 0 };
 
+/* base_server_timeb is the server's local time read in the client's time zone; this is the server's own epoch */
+static time_t base_server_epoch = 0;
+static CUB_THREAD_LOCAL int db_Statement_depth = 0;
+static CUB_THREAD_LOCAL DB_DATETIME db_Statement_datetime = DATETIME_NULL_VALUE;
+static CUB_THREAD_LOCAL unsigned int compile_env_version = 0;	/* db_compile_environment_version () */
+
 static int get_dimension_of (PT_NODE ** array);
+static bool db_may_change_compile_environment (int stmt_type);
 static DB_SESSION *db_open_local (void);
 static DB_SESSION *initialize_session (DB_SESSION * session);
 static DB_SESSION *db_open_buffer_copy_local (const char *text, size_t len);
@@ -94,7 +104,7 @@ static int db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE 
 				      const PARSER_CONTEXT * bind_domains_from, DB_SESSION ** typed_p);
 static int db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * values);
 static int db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
-static void db_mark_set_operations_stay_queries (PT_NODE * node);
+static int db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
 static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
 static int is_vclass_object (MOBJ class_);
 static char *get_reasonable_predicate (DB_ATTRIBUTE * att, char *predicate, int predicate_buf_sz);
@@ -104,6 +114,8 @@ static int values_list_to_values_array (PARSER_CONTEXT * parser, PT_NODE * value
 static int set_prepare_info_into_list (DB_PREPARE_INFO * prepare_info, PT_NODE * statement);
 static PT_NODE *char_array_to_name_list (PARSER_CONTEXT * parser, char **names, int length);
 static int do_process_prepare_statement (DB_SESSION * session, PT_NODE * statement);
+static int db_make_deferred_plan (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int db_plan_first_values (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_get_prepared_statement_info (DB_SESSION * session, int stmt_idx, int *subquery_num,
 					   DB_PREPARE_SUBQUERY_INFO ** subquery_info);
 static int do_set_user_host_variables (DB_SESSION * session, PT_NODE * using_list);
@@ -122,14 +134,19 @@ typedef enum
   BIND_WATCH_OFF,		/* not checked */
   BIND_WATCH_KEEP,		/* checked, and every predicate is inside the band */
   BIND_WATCH_REPLAN,		/* checked, and one is not: regenerate the plan */
-  BIND_WATCH_STOP		/* checked, but nothing here can be priced */
+  BIND_WATCH_STOP,		/* checked, but nothing here can be priced */
+  BIND_WATCH_ERROR		/* the check ended the transaction: the statement fails with the error left set */
 } BIND_WATCH_VERDICT;
 
 static BIND_WATCH_STATE **db_stmt_bind_watch_ptr (PT_NODE * statement);
 static BIND_WATCH_STATE *db_stmt_bind_watch_state (PARSER_CONTEXT * parser, PT_NODE * statement);
 static bool db_bind_watch_is_open (PT_NODE * statement);
 static BIND_WATCH_VERDICT db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int db_compile_statement_local_internal (DB_SESSION * session);
+static int db_bind_check_aborted_error (BIND_WATCH_STATE * ws);
 static bool db_bind_variant_mode (PT_NODE * statement);
+static int db_bind_variant_choose (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int db_bind_variant_restart (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH_STATE * ws);
 static int db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_reexecute_prepared_statement_from_kept_tree (DB_SESSION * session, DB_SESSION * kept,
 							   PT_NODE * statement, DB_QUERY_RESULT ** result,
@@ -185,7 +202,11 @@ db_is_bind_sensitive (PT_NODE * statement)
 	  return true;
 	}
     }
-  return prm_get_bool_value (PRM_ID_PLAN_CACHE_BIND_SENSITIVITY);
+  /* the parameter acts on the statements prepared with it on: their plan cache key names it (PRM_FOR_QRY_STRING).  A
+   * statement prepared before the session turned it on keeps the key the sessions with the default setting share, and
+   * a replan of it would compile their entry again with this session's plan (CBRD-28659) */
+  return (prm_get_bool_value (PRM_ID_PLAN_CACHE_BIND_SENSITIVITY)
+	  && statement != NULL && sysprm_is_in_qry_string (PRM_ID_PLAN_CACHE_BIND_SENSITIVITY, statement->alias_print));
 }
 
 /*
@@ -272,6 +293,31 @@ db_bind_watch_is_open (PT_NODE * statement)
 }
 
 /*
+ * db_bind_check_aborted_error () - the error of a bind-value check that ended the transaction
+ * return         : the error left set by the check (never NO_ERROR)
+ * ws (in)        : the statement's watch state
+ *
+ * Note: the check of the statistics behind a fingerprint is a request, and a request can make this transaction a
+ *       deadlock victim or find the server down. Its false is then not "nothing here is priced by a histogram":
+ *       the statement must fail with that error instead of running in the next transaction. The values are
+ *       forgotten too, so that the next execution checks them again whatever the interval says.
+ */
+static int
+db_bind_check_aborted_error (BIND_WATCH_STATE * ws)
+{
+  int err = er_errid ();
+
+  ws->value_hash = 0;
+  if (err == NO_ERROR)
+    {
+      /* the walk left it set; never let an abort pass for a success */
+      assert (false);
+      err = ER_FAILED;
+    }
+  return err;
+}
+
+/*
  * db_bind_watch_verdict () - one check of the hint path (or the first peek)
  * return         : what the caller should do with the plan
  * parser (in)    : parser holding the statement and the bound values
@@ -296,15 +342,20 @@ db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   value_hash = histogram_bind_value_hash (parser);
-  if (value_hash != 0 && value_hash == ws->value_hash)
+  if (histogram_bind_same_values (ws, value_hash))
     {
-      /* the same values as the last check: no estimate can have moved */
+      /* the same values as the last check, which is recent: no estimate can have moved */
       return BIND_WATCH_KEEP;
     }
-  ws->value_hash = value_hash;
   hinted = db_is_bind_sensitive (statement);
 
   replan = histogram_bind_watch_check (parser, statement, ws, hinted ? BIND_WATCH_HINT_BAND : BIND_WATCH_BAND, &usable);
+  if (!usable && histogram_bind_check_aborted ())
+    {
+      /* not "nothing to price": leave the watch as it is and let the caller fail the statement */
+      (void) db_bind_check_aborted_error (ws);
+      return BIND_WATCH_ERROR;
+    }
   if (!usable)
     {
       if (statement->flag.hv_pred_plan_unpeeked
@@ -332,11 +383,16 @@ db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement)
  * db_bind_variant_mode () - does this statement choose among plan variants (bind_variant.h)?
  * return         : true for a SELECT picked by target selection while the feature is on, unless
  *                  the hint asks for the every-execution path instead
+ *
+ * A statement that compiles on every prepare (the RECOMPILE hint, a DBLink DML) has no use for
+ * the variants: it runs the plan it has just compiled. Choosing a variant would run a plan
+ * compiled for another execution, and its compiles would not be the variants' to make.
  */
 static bool
 db_bind_variant_mode (PT_NODE * statement)
 {
-  if (statement == NULL || !statement->flag.bind_watch_candidate || statement->flag.cannot_prepare)
+  if (statement == NULL || !statement->flag.bind_watch_candidate || statement->flag.cannot_prepare
+      || statement->flag.recompile)
     {
       return false;
     }
@@ -391,7 +447,7 @@ db_bind_variant_key (PARSER_CONTEXT * parser, BIND_WATCH_STATE * ws, int variant
     }
   if (ws->variant_key[variant] == NULL)
     {
-      snprintf (buf, sizeof (buf), " /* bind variant %d.%06d #%d */", ws->base_time.sec, ws->base_time.usec, variant);
+      snprintf (buf, sizeof (buf), BIND_VARIANT_KEY_FORMAT, CACHE_TIME_AS_ARGS (&ws->base_time), variant);
       ws->variant_key[variant] = pt_append_string (parser, NULL, buf);
     }
   return ws->variant_key[variant];
@@ -423,7 +479,8 @@ db_bind_variant_remember (PT_NODE * statement)
  * A variant this statement ran before is reached by its remembered XASL_ID, without a round
  * trip. Otherwise this is a cache lookup; when the variant's entry was evicted it is compiled
  * again under the current values, which are the nearest to it anyway -- that decides nothing
- * about which plans the query has.
+ * about which plans the query has. It may also be missing because the whole generation is gone:
+ * ws->variant_missed has db_bind_variant_step look at the base entry.
  */
 static int
 db_bind_variant_switch (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH_STATE * ws, int variant, bool compile)
@@ -464,6 +521,10 @@ db_bind_variant_switch (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
     }
   ws->cur_variant = variant;
   db_bind_variant_remember (statement);
+  if (!compile && variant >= 0 && !statement->flag.use_plan_cache)
+    {
+      ws->variant_missed = true;
+    }
   return NO_ERROR;
 }
 
@@ -509,7 +570,7 @@ db_bind_variant_nearest (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATC
 
 /*
  * db_bind_variant_rebase () - attach the statement to the query's current base entry: its
- *   generation is gone (DDL, eviction, cache drop), so the variants start over
+ *   generation is gone (DDL, eviction, cache drop, recompile threshold), so the variants start over
  */
 static int
 db_bind_variant_rebase (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH_STATE * ws)
@@ -520,6 +581,7 @@ db_bind_variant_rebase (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
   ws->state = BIND_VARIANT_STATE_WATCH;
   ws->n_records = 0;
   ws->cur_variant = -1;
+  ws->variant_missed = false;
   ws->polls = 0;
   ws->checks = 0;
   ws->plans = 0;
@@ -547,7 +609,7 @@ db_bind_variant_rebase (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
 }
 
 /*
- * db_bind_variant_step () - choose the plan variant this execution runs (bind_variant.h)
+ * db_bind_variant_choose () - choose the plan variant this execution runs (bind_variant.h)
  * return         : error code; on success statement->xasl_id is the plan to run
  * parser (in)    : parser holding the statement and the bound values
  * statement (in) : SELECT in plan-variant mode, prepared
@@ -561,7 +623,7 @@ db_bind_variant_rebase (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
  * the nearest plan, without asking the server and without compiling.
  */
 static int
-db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
+db_bind_variant_choose (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   BIND_WATCH_STATE *ws;
   BIND_FINGERPRINT fp;
@@ -591,11 +653,10 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   value_hash = histogram_bind_value_hash (parser);
-  if (ws->cur_variant >= 0 && value_hash != 0 && value_hash == ws->value_hash)
+  if (histogram_bind_same_values (ws, value_hash) && ws->cur_variant >= 0)
     {
       return NO_ERROR;
     }
-  ws->value_hash = value_hash;
   if (ws->state == BIND_VARIANT_STATE_WATCH)
     {
       ws->checks++;
@@ -603,6 +664,11 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   if (!histogram_bind_fingerprint (parser, statement, &fp, NULL, &ws->memo))
     {
+      if (histogram_bind_check_aborted ())
+	{
+	  /* the check ended the transaction: the state stays, the statement fails */
+	  return db_bind_check_aborted_error (ws);
+	}
       /* no predicate of the statement is backed by a histogram: the plan cannot depend on the
        * values, and that cannot change while the plan lives */
       ws->state = BIND_VARIANT_STATE_DONE;
@@ -651,7 +717,10 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       req.sha1 = ws->base_sha1;
       req.time_stored = ws->base_time;
+      /* the error stack level lets an interrupt here be ignored like any other failure of this request */
+      er_stack_push ();
       err = qmgr_bind_variant (&req, &reply);
+      er_stack_pop ();
       if (err != NO_ERROR)
 	{
 	  /* the plan in hand still answers the query; never fail it over the variants */
@@ -733,7 +802,9 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
       req.variant = k;
       req.plan_sig = parser->bind_plan_sig;
       req.fp = fp;
+      er_stack_push ();
       err = qmgr_bind_variant (&req, &reply);
+      er_stack_pop ();
       if (err != NO_ERROR || reply.result == BIND_VARIANT_NOT_FOUND)
 	{
 	  /* the compiled plan suits these values; run it and let the next request sort it out */
@@ -752,6 +823,10 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  {
 	    histogram_bind_describe (buf, sizeof (buf), &named, names, (i >= 0) ? &ws->records[i].fp : NULL);
 	  }
+	else if (histogram_bind_check_aborted ())
+	  {
+	    return db_bind_check_aborted_error (ws);
+	  }
 	if (reply.result == BIND_VARIANT_SAME_PLAN && reply.variant != k)
 	  {
 	    _er_log_debug (ARG_FILE_LINE, "bind variant compile: same plan as #%d (%d compile(s), %d plan(s)); %s\n",
@@ -768,6 +843,49 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
     default:
       return NO_ERROR;
     }
+}
+
+/*
+ * db_bind_variant_restart () - choose the plan variant this execution runs from the query's current
+ *   base entry, after an entry of the generation the statement knows was not found
+ * return         : error code
+ */
+static int
+db_bind_variant_restart (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH_STATE * ws)
+{
+  int err = db_bind_variant_rebase (parser, statement, ws);
+
+  if (err == NO_ERROR)
+    {
+      err = db_bind_variant_choose (parser, statement);
+      /* the base entry is the current one: a variant missing now was only evicted */
+      ws->variant_missed = false;
+    }
+  return err;
+}
+
+/*
+ * db_bind_variant_step () - choose the plan variant this execution runs (bind_variant.h)
+ * return         : error code; on success statement->xasl_id is the plan to run
+ * parser (in)    : parser holding the statement and the bound values
+ * statement (in) : SELECT in plan-variant mode, prepared
+ *
+ * A client that is done learning never asks the server, so it would go on with the plans of a
+ * generation the server has dropped, compiling each of them again under the old names. A variant
+ * that is not in the cache tells it to look.
+ */
+static int
+db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  BIND_WATCH_STATE **ws_p;
+  int err = db_bind_variant_choose (parser, statement);
+
+  ws_p = db_stmt_bind_watch_ptr (statement);
+  if (err == NO_ERROR && ws_p != NULL && *ws_p != NULL && (*ws_p)->variant_missed)
+    {
+      err = db_bind_variant_restart (parser, statement, *ws_p);
+    }
+  return err;
 }
 
 int g_open_buffer_control_flags = 0;
@@ -1076,6 +1194,8 @@ db_open_local (void)
   session->kept_session_id = DB_EMPTY_SESSION;
   session->signature_plans = NULL;
   session->bind_domains_from = NULL;
+  session->stmt_cache_record = NULL;
+  session->stmt_cache_taken = false;
 
   return session;
 }
@@ -1158,6 +1278,10 @@ db_open_buffer_copy_local (const char *text, size_t len)
     {
       session->parser->flag.is_parsing_static_sql = 1;
     }
+  if (g_open_buffer_control_flags & PARSER_FOR_IN_ONLY_BIND)
+    {
+      session->parser->flag.is_in_only_bind = 1;
+    }
   session->statements = parser_parse_string_with_escapes (session->parser, copy, false);
   return session->statements != NULL ? initialize_session (session) : session;
 }
@@ -1179,6 +1303,100 @@ db_open_buffer (const char *buffer)
   session = db_open_buffer_local (buffer);
 
   return session;
+}
+
+/*
+ * db_open_buffer_copy() - db_open_buffer() of a copy of the text its parser owns, for a compilation that outlives
+ *    the buffer (one the statement cache keeps)
+ * return:new DB_SESSION
+ * buffer(in) : contains query text to be compiled
+ */
+DB_SESSION *
+db_open_buffer_copy (const char *buffer)
+{
+  CHECK_1ARG_NULL (buffer);
+  CHECK_CONNECT_NULL ();
+
+  return db_open_buffer_copy_local (buffer, strlen (buffer));
+}
+
+/*
+ * db_may_change_compile_environment () - whether a statement may change how later ones compile when it runs (SET,
+ *   PREPARE, DDL, ...). A statement that a stored function runs is judged here on its own, not with its caller.
+ */
+static bool
+db_may_change_compile_environment (int stmt_type)
+{
+  switch (stmt_type)
+    {
+    case CUBRID_STMT_SELECT:
+    case CUBRID_STMT_SELECT_UPDATE:
+    case CUBRID_STMT_INSERT:
+    case CUBRID_STMT_UPDATE:
+    case CUBRID_STMT_DELETE:
+    case CUBRID_STMT_MERGE:
+    case CUBRID_STMT_CALL:
+    case CUBRID_STMT_COMMIT_WORK:
+    case CUBRID_STMT_ROLLBACK_WORK:
+    case CUBRID_STMT_SAVEPOINT:
+      /* read a setting, or assign a session variable or :x, which no kept compilation takes in */
+    case CUBRID_STMT_GET_ISO_LVL:
+    case CUBRID_STMT_GET_TIMEOUT:
+    case CUBRID_STMT_GET_OPT_LVL:
+    case CUBRID_STMT_GET_TRIGGER:
+    case CUBRID_STMT_GET_STATS:
+    case CUBRID_STMT_EVALUATE:
+    case CUBRID_STMT_DO:
+    case CUBRID_STMT_SET_SESSION_VARIABLES:
+    case CUBRID_STMT_DROP_SESSION_VARIABLES:
+      return false;
+    default:
+      return true;
+    }
+}
+
+/*
+ * db_compile_environment_version () - changes when this thread runs a statement that may change how later ones compile
+ *   (db_may_change_compile_environment ()): a compilation kept from before (the statement cache) is no longer valid
+ */
+unsigned int
+db_compile_environment_version (void)
+{
+  return compile_env_version;
+}
+
+/* the values bound to the user's host variables and the copies of them that derived positions hold, as before the
+ * first bind; the auto-parameterized constants are the statement's own */
+static void
+db_clear_parser_bind_values (PARSER_CONTEXT * parser)
+{
+  if (parser->host_variables == NULL)
+    {
+      return;
+    }
+  for (int i = 0; i < parser->host_var_count + parser->auto_param_count; i++)
+    {
+      if (i < parser->host_var_count || pt_is_derived_host_var (parser, i))
+	{
+	  pr_clear_value (&parser->host_variables[i]);
+	}
+    }
+  parser->flag.set_host_var = 0;
+}
+
+/*
+ * db_clear_bind_values () - free the values of the last execution of a compilation and of its other bind type
+ *   signatures, which a compilation kept for later (the statement cache) would hold, however large, until it is
+ *   used again; the next execution binds its own (db_push_values ())
+ */
+void
+db_clear_bind_values (DB_SESSION * session)
+{
+  db_clear_parser_bind_values (session->parser);
+  for (DB_SESSION * plan = session->signature_plans; plan != NULL; plan = plan->next)
+    {
+      db_clear_parser_bind_values (plan->parser);
+    }
 }
 
 
@@ -1422,7 +1640,8 @@ db_calculate_current_server_time (PARSER_CONTEXT * parser)
 			      c_time_struct->tm_sec, curr_server_timeb.millitm);
 
 	  db_make_datetime (&parser->sys_datetime, &datetime);
-	  db_make_timestamp (&parser->sys_epochtime, (DB_TIMESTAMP) curr_server_timeb.time);
+	  db_make_timestamp (&parser->sys_epochtime,
+			     (DB_TIMESTAMP) (base_server_epoch + (curr_server_timeb.time - base_server_timeb.time)));
 	}
     }
 }
@@ -1430,14 +1649,16 @@ db_calculate_current_server_time (PARSER_CONTEXT * parser)
 /*
  * db_set_base_server_time() -
  * return:
- * server_info(in) :
+ * datetime_val(in) : the server's local time
+ * epoch_val(in) : the server's epoch at the same moment
  */
 static void
-db_set_base_server_time (DB_VALUE * db_val)
+db_set_base_server_time (DB_VALUE * datetime_val, DB_VALUE * epoch_val)
 {
   struct tm c_time_struct;
   DB_TIME time_val;
-  DB_DATETIME *dt = db_get_datetime (db_val);
+  DB_DATETIME *dt = db_get_datetime (datetime_val);
+  DB_TIMESTAMP *epoch = db_get_timestamp (epoch_val);
 
   time_val = dt->time / 1000;	/* milliseconds to seconds */
   db_tm_encode (&c_time_struct, &dt->date, &time_val);
@@ -1445,6 +1666,7 @@ db_set_base_server_time (DB_VALUE * db_val)
   base_server_timeb.millitm = dt->time % 1000;	/* set milliseconds */
 
   base_server_timeb.time = mktime (&c_time_struct);
+  base_server_epoch = (time_t) (*epoch);
   db_calculate_current_time (&base_client_timeb);
 }
 
@@ -1482,9 +1704,48 @@ db_ensure_server_info (PARSER_CONTEXT * parser, int server_info_bits)
       err = qp_get_server_info (parser, server_info_bits);
       if (err == NO_ERROR && (server_info_bits & SI_SYS_DATETIME))
 	{
-	  db_set_base_server_time (&parser->sys_datetime);
+	  db_set_base_server_time (&parser->sys_datetime, &parser->sys_epochtime);
 	}
     }
+
+  return err;
+}
+
+/*
+ * db_get_statement_datetime() - the server time that a statement stamps on the catalog objects it creates or changes.
+ *				 Every call made while one statement runs returns the same value.
+ * return: Error code
+ * result_datetime(out) :
+ */
+int
+db_get_statement_datetime (DB_VALUE * result_datetime)
+{
+  PARSER_CONTEXT *parser;
+  int err;
+
+  if (!DATETIME_IS_NULL (&db_Statement_datetime))
+    {
+      return db_make_datetime (result_datetime, &db_Statement_datetime);
+    }
+
+  parser = parser_create_parser ();
+  if (parser == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+
+  err = db_ensure_server_info (parser, SI_SYS_DATETIME);
+  if (err == NO_ERROR)
+    {
+      db_make_datetime (result_datetime, db_get_datetime (&parser->sys_datetime));
+      if (db_Statement_depth > 0)
+	{
+	  db_Statement_datetime = *db_get_datetime (result_datetime);
+	}
+    }
+
+  parser_free_parser (parser);
 
   return err;
 }
@@ -1618,6 +1879,32 @@ db_has_untyped_host_var (const PARSER_CONTEXT * parser)
 int
 db_compile_statement_local (DB_SESSION * session)
 {
+  unsigned int abort_count = tran_get_client_abort_count ();
+  int statement_id;
+  int error;
+
+  statement_id = db_compile_statement_local_internal (session);
+
+  /* a compile step that takes a failure as optional (the optimizer reading a histogram) may have hidden that the
+   * transaction was aborted during the compile, by going on or by failing with another error (the optimizer
+   * asserts on the class it could not read) (CBRD-28653) */
+  error = tran_check_client_abort_since (abort_count);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  return statement_id;
+}
+
+/*
+ * db_compile_statement_local_internal() -
+ * return:
+ * session(in) :
+ */
+static int
+db_compile_statement_local_internal (DB_SESSION * session)
+{
   PARSER_CONTEXT *parser;
   int stmt_ndx;
   PT_NODE *statement = NULL;
@@ -1625,6 +1912,7 @@ db_compile_statement_local (DB_SESSION * session)
   DB_QUERY_TYPE *qtype, *q;
   CUBRID_STMT_TYPE cmd_type;
   int err;
+  bool is_ddl;
   static long seed = 0;
 
   /* obvious error checking - invalid parameter */
@@ -1679,6 +1967,7 @@ db_compile_statement_local (DB_SESSION * session)
   statement->flag.use_plan_cache = 0;
   parser->flag.needs_bound_hostvar = 0;
   parser->flag.regu_has_sp_call = 0;
+  parser->flag.expanded_vclass = 0;
   statement->flag.use_query_cache = 0;
 
   statement->flag.is_system_generated_stmt = parser->flag.is_system_generated_stmt;
@@ -1761,8 +2050,11 @@ db_compile_statement_local (DB_SESSION * session)
       if (subquery_info)
 	{
 	  int q;
+	  bool held = qmgr_closed_queries_held ();
 
 	  err = do_execute_prepared_subquery (parser, statement, num_query, subquery_info);
+	  /* the EXECUTE that reads them takes them along */
+	  qmgr_hold_closed_queries (held);
 
 	  /* clear subquery's prepare info. */
 	  for (q = 0; q < num_query; q++)
@@ -1806,8 +2098,30 @@ db_compile_statement_local (DB_SESSION * session)
    * shares one plan), before type checking types the binds */
   parser->host_var_classified = n_markers > 0 ? statement : NULL;
 
+  /* CBRD-28385: a set operation of the statement whose operands are all empty from constant conditions would fold into
+   * a value, which leaves no query to execute: csql reported Execute OK and a driver's executeQuery () refused the
+   * statement. Marked like the set operations of a statement typed again with its bound values, it folds into one of
+   * its empty operands, which returns no row (pt_check_union_is_foldable ()). Only the statement's own set operations
+   * are marked, and those of the query an INSERT takes its rows from or a CREATE TABLE ... AS SELECT or a view takes
+   * its columns from (pt_mark_statement_stay_queries ()): one in a subquery or a derived table folds into a value as
+   * before (CBRD-27957). */
+  pt_mark_statement_stay_queries (parser, statement);
+
+  /* pt_compile () also runs again on DDL nodes while the DDL executes, so only the top-level compile reports */
+  is_ddl = pt_is_ddl_statement (statement) != 0;
+  if (is_ddl)
+    {
+      tdes_set_query_start_info (statement->sql_user_text);
+    }
+
   /* do semantic check for the statement */
   statement_result = pt_compile (parser, statement);
+
+  if (is_ddl)
+    {
+      tdes_reset_query_start_info ();
+    }
+
   /* every planned statement resolves its names */
   assert (parser->host_var_classified == NULL || pt_has_error (parser) || !db_is_plan_statement (statement)
 	  || parser->host_var_count <= 0 || parser->host_var_derived_from != NULL
@@ -1878,6 +2192,13 @@ db_compile_statement_local (DB_SESSION * session)
 	  return er_errid ();
 	}
       statement = statement_result;
+
+      /* name resolution marked only the INSERT that fills the class, which may be nested or behind a view; outside a
+       * trigger, only an INSERT or MERGE holds another INSERT */
+      if (statement->node_type == PT_INSERT || statement->node_type == PT_MERGE)
+	{
+	  pt_mark_translated_default_clock (parser, statement);
+	}
 
       /* prefetch and lock translated real classes to avoid deadlock */
       (void) pt_class_pre_fetch (parser, statement);
@@ -1984,8 +2305,12 @@ db_compile_statement_local (DB_SESSION * session)
 	    }
 	}
 
-      /* now, prepare the statement by calling do_prepare_statement() */
+      /* now, prepare the statement by calling do_prepare_statement(). CBRD-28656: every execution of a statement
+       * compiled here goes through db_execute_and_keep_statement_local (), which makes the plan the prepare left
+       * to it */
+      parser->flag.may_defer_plan = 1;
       err = do_prepare_statement (parser, statement);
+      parser->flag.may_defer_plan = 0;
 #if 0
       if (err == ER_QPROC_INVALID_XASLNODE)
 	{
@@ -2210,6 +2535,10 @@ db_get_errors (DB_SESSION * session)
  * col(out): source column number of error
  *
  * note : Do not free this list of errors.
+ *        A lock timeout or an interrupt stays the current error, as in pt_report_to_ersys (): the parser error then
+ *        only follows from it (e.g. a lookup that timed out reads as "not in the database"). A server down is
+ *        replaced as before, because csql reports a current server down again and exits on it; the statement
+ *        still fails with it through the statement failure mark.
  */
 DB_SESSION_ERROR *
 db_get_next_error (DB_SESSION_ERROR * errors, int *line, int *col)
@@ -2217,6 +2546,7 @@ db_get_next_error (DB_SESSION_ERROR * errors, int *line, int *col)
   DB_SESSION_ERROR *result;
   int stmt_no;
   const char *e_msg = NULL;
+  int err;
 
   if (!errors)
     {
@@ -2224,7 +2554,8 @@ db_get_next_error (DB_SESSION_ERROR * errors, int *line, int *col)
     }
 
   result = pt_get_next_error (errors, &stmt_no, line, col, &e_msg);
-  if (e_msg)
+  err = er_errid ();
+  if (e_msg && !ER_IS_LOCK_TIMEOUT_ERROR (err) && err != ER_LK_PAGE_TIMEOUT && err != ER_INTERRUPTED)
     {
       er_set (ER_SYNTAX_ERROR_SEVERITY, ARG_FILE_LINE, ER_PT_ERROR, 1, e_msg);
     }
@@ -3240,7 +3571,9 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
   sp_statement_savepoint_guard savepoint_guard;
 
   err = do_func (parser, statement);
-  if (err < NO_ERROR && err != ER_LK_UNILATERALLY_ABORTED)
+  /* The savepoint went with the transaction when the TM aborted it, or when the server ended it with the query: an
+   * auto-commit statement runs with EXECUTE_QUERY_WITH_COMMIT, and the server aborts the transaction on an error. */
+  if (err < NO_ERROR && err != ER_LK_UNILATERALLY_ABORTED && !tran_was_latest_query_ended ())
     {
       (void) tran_abort_upto_system_savepoint (SP_STATEMENT_SAVEPOINT_NAME);
     }
@@ -3249,28 +3582,7 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
 }
 
 /*
- * db_mark_set_operations_stay_queries() - mark the set operations a statement typed again with its bound values is made
- *					    of, to fold into an empty operand instead of a value
- *   return: void
- *   node(in): the statement, or one of its operands
- *
- * Note: the operands of the statement's set operations are PT_IS_UNION_QUERY (mq_set_union_query ()), so typing does
- *	 not fold a SELECT operand into a value. It folds a set operation whose operands are all empty, which would
- *	 then leave the set operation above it without a query to fold into.
- */
-static void
-db_mark_set_operations_stay_queries (PT_NODE * node)
-{
-  while (PT_IS_UNION (node) || PT_IS_DIFFERENCE (node) || PT_IS_INTERSECTION (node))
-    {
-      node->info.query.flag.stays_query = 1;
-      db_mark_set_operations_stay_queries (node->info.query.q.union_.arg2);
-      node = node->info.query.q.union_.arg1;
-    }
-}
-
-/*
- * db_execute_and_keep_statement_local() - This function executes the SQL
+ * db_execute_and_keep_statement_local_internal() - This function executes the SQL
  *    statement identified by the stmt argument and returns the result.
  *    The statement ID must have already been returned by a successful call
  *    to the db_open_file() function or the db_open_buffer() function that
@@ -3285,7 +3597,7 @@ db_mark_set_operations_stay_queries (PT_NODE * node)
  * result(out): query results descriptor
  */
 static int
-db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result)
+db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result)
 {
   PARSER_CONTEXT *parser;
   PT_NODE *statement;
@@ -3387,6 +3699,11 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
   pt_reset_error (parser);
 
   stmt_type = db_get_statement_type (session, stmt_ndx + 1);
+  /* before it runs: one that fails after it changed some settings counts too */
+  if (db_may_change_compile_environment (stmt_type))
+    {
+      compile_env_version++;
+    }
   if (sp_stmt_category_of (statement, (PT_NODE_TYPE) stmt_type) == SP_STMT_TCL)
     {
       err = sp_check_statement_allowed (SP_STMT_TCL, stmt_type);
@@ -3569,6 +3886,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
        * this, CCI/JDBC prepared statements -- which never build a PT_EXECUTE_PREPARE node and so never
        * reach the header-flag consumer in do_get_prepared_statement_info () -- would never price a
        * `?` predicate with real values. */
+      unsigned int abort_count = tran_get_client_abort_count ();
+
       if (db_bind_variant_mode (statement) && parser->flag.set_host_var && parser->host_var_count > 0
 	  && statement->xasl_id != NULL)
 	{
@@ -3585,18 +3904,25 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	  statement->flag.hv_pred_plan_unpeeked = 0;
 	}
       else if (db_bind_watch_is_open (statement) && parser->flag.set_host_var && parser->host_var_count > 0
-	       && statement->xasl_id != NULL)
+	       && (statement->xasl_id != NULL || statement->flag.plan_deferred))
 	{
 	  BIND_WATCH_VERDICT watch = db_bind_watch_verdict (parser, statement);
 
+	  if (watch == BIND_WATCH_ERROR)
+	    {
+	      err = er_errid ();
+	      update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
+	      assert (result == NULL || *result == NULL);
+	      return (err != NO_ERROR) ? err : ER_FAILED;
+	    }
 	  if (watch == BIND_WATCH_REPLAN)
 	    {
 	      /* The values price at least one predicate out of band against the plan -- or this
 	       * is the first execution and the plan was compiled with unbound markers. Regenerate
 	       * the plan FROM THE KEPT POST-TRANSFORM TREE: do_prepare_statement () redoes only
 	       * plan selection and XASL generation; parsing, semantic checks and rewrites are NOT
-	       * repeated. */
-	      err = do_replan_statement_with_bind_peek (parser, statement);
+	       * repeated. CBRD-28656: a statement whose prepare made no plan gets its only plan here. */
+	      err = db_plan_first_values (parser, statement);
 	      if (err != NO_ERROR)
 		{
 		  update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
@@ -3609,12 +3935,48 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	  statement->flag.hv_pred_plan_unpeeked = 0;
 	}
 
+      if (statement->flag.plan_deferred && statement->xasl_id == NULL)
+	{
+	  /* CBRD-28656: the prepare left the plan to this execution and the watch above did not make it: no value
+	   * of this execution is priced by a histogram (a NULL, a type its keys do not hold), or the values were
+	   * not pushed. The plan is made all the same, with what is bound. */
+	  err = db_make_deferred_plan (parser, statement);
+	  if (err != NO_ERROR)
+	    {
+	      update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
+	      assert (result == NULL || *result == NULL);
+	      return err;
+	    }
+	}
+      statement->flag.plan_deferred = 0;
+
+      /* pricing the values reads histograms and takes a failure to read one as no histogram: it may have hidden
+       * that the transaction was aborted, and the statement must not go on in the next one (CBRD-28653) */
+      err = tran_check_client_abort_since (abort_count);
+      if (err != NO_ERROR)
+	{
+	  update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
+	  assert (result == NULL || *result == NULL);
+	  return err;
+	}
+
       /* now, execute the statement by calling do_execute_statement() */
       err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
-      if (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
-	    || err == ER_QPROC_RESULT_CACHE_INVALID) && session->stage[stmt_ndx] == StatementPreparedStage)
-	  || (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED && session->stage[stmt_ndx] == StatementExecutedStage))
+      /* a session the statement cache handed out runs as a new compilation would: its XASL may have left the cache
+       * since its last execution. So may that of a statement executed before: the recompile threshold removes all
+       * entries of a query that has plan variants (bind_variant.h), and a driver that does not pool statements would
+       * report the error. The entry the retry prepares may be removed as well before it runs, hence the loop */
+      for (int retries = 0;
+	   retries < MAX_XASL_RETRIES
+	   && (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
+		 || err == ER_QPROC_RESULT_CACHE_INVALID)
+		&& (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
+	       || ((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE)
+		   && session->stage[stmt_ndx] == StatementExecutedStage)); retries++)
 	{
+	  /* the result-cache retry forces this one compile only (see below) */
+	  unsigned int save_recompile = statement->flag.recompile;
+
 	  /* The cache entry was deleted before 'execute' */
 	  if (statement->xasl_id)
 	    {
@@ -3632,7 +3994,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		}
 	    }
 
-	  cls_status = pt_has_modified_class (parser, statement);
+	  /* a rollback to a savepoint decaches every class, which is no reason to give up: compare the CHNs */
+	  cls_status = pt_has_modified_kept_class (parser, statement);
 	  if (err == ER_QPROC_RESULT_CACHE_INVALID || cls_status == DB_CLASS_NOT_MODIFIED)
 	    {
 	      /* forget all errors */
@@ -3641,7 +4004,24 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	      parser->query_id = NULL_QUERY_ID;	/* reset to re-try */
 
 	      /* retry the statement by calling do_prepare/execute_statement() */
-	      if (do_prepare_statement (parser, statement) == NO_ERROR)
+	      BIND_WATCH_STATE **ws_p = db_stmt_bind_watch_ptr (statement);
+	      int prepare_err;
+
+	      if (err != ER_QPROC_RESULT_CACHE_INVALID && db_bind_variant_mode (statement) && ws_p != NULL
+		  && *ws_p != NULL && (*ws_p)->base_known)
+		{
+		  /* the variant is gone, with its generation maybe: choose again from the query's base entry */
+		  prepare_err = db_bind_variant_restart (parser, statement, *ws_p);
+		}
+	      else
+		{
+		  prepare_err = do_prepare_statement (parser, statement);
+		}
+	      /* the plan that read the lost result is replaced now; left set, the flag would make every
+	       * later prepare of this statement compile and pass it for the RECOMPILE hint
+	       * (db_bind_variant_mode (), the statement cache) */
+	      statement->flag.recompile = save_recompile;
+	      if (prepare_err == NO_ERROR)
 		{
 		  if (db_bind_variant_mode (statement))
 		    {
@@ -3650,17 +4030,30 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		    }
 		  err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
 		}
+	      else
+		{
+		  if (ER_IS_ABORTED_DUE_TO_DEADLOCK (prepare_err) || ER_IS_SERVER_DOWN_ERROR (prepare_err))
+		    {
+		      /* the transaction was aborted during the retry: report the abort, not the error that asked for the
+		       * retry, which CAS answers by having the driver prepare and execute again in the next transaction
+		       * (CBRD-28653). Any other failure keeps that error, as before */
+		      err = prepare_err;
+		    }
+		  break;
+		}
 	    }
 	  else if (cls_status == DB_CLASS_MODIFIED)
 	    {
 	      err = ER_QPROC_INVALID_XASLNODE;
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	      break;
 	    }
 	  else
 	    {
 	      assert (cls_status == DB_CLASS_ERROR);
 	      assert (er_errid () != NO_ERROR);
 	      err = er_errid ();
+	      break;
 	    }
 	}
     }
@@ -3690,7 +4083,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	   * row (pt_check_union_is_foldable ()). A copy that failed is reported below. */
 	  if (statement != NULL)
 	    {
-	      db_mark_set_operations_stay_queries (statement);
+	      pt_mark_statement_stay_queries (parser, statement);
 	    }
 
 	  sc_info.top_node = statement;
@@ -3754,6 +4147,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 
   /* so now, the statement is executed */
   session->stage[stmt_ndx] = StatementExecutedStage;
+  session->stmt_cache_taken = false;
 
   /* execution succeeded, maybe. process result of the query */
   if (result && !(err < 0))
@@ -3820,6 +4214,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		    {
 		      assert (er_errid () != NO_ERROR);
 		      err = er_errid ();
+		      /* no result will end the query */
+		      pt_end_query (parser, NULL_QUERY_ID);
 		    }
 		  break;
 		}
@@ -3915,6 +4311,21 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
       parser_free_tree (parser, statement);
     }
 
+  return err;
+}
+
+/*
+ * db_execute_and_keep_statement_local () - db_execute_and_keep_statement_local_internal (), after which the closed
+ *					    queries that the cached subqueries of the statement held go with the next
+ *					    request (qmgr_hold_closed_queries ())
+ */
+static int
+db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result)
+{
+  bool held = qmgr_closed_queries_held ();
+  int err = db_execute_and_keep_statement_local_internal (session, stmt_ndx, result);
+
+  qmgr_hold_closed_queries (held);
   return err;
 }
 
@@ -4659,6 +5070,7 @@ do_cast_host_variables_to_expected_domain (DB_SESSION * session)
   TP_DOMAIN **expected_domains = session->parser->host_var_expected_domains;
   DB_VALUE *hv = NULL;
   TP_DOMAIN *hv_dom = NULL;
+  TP_DOMAIN_STATUS status;
   int i = 0;
 
   /* CBRD-27583: the derived positions a compilation made after the values were bound take their user value before
@@ -4694,13 +5106,12 @@ do_cast_host_variables_to_expected_domain (DB_SESSION * session)
       keep_varchar = TP_IS_CHAR_TYPE (hv_dom->type->id) && hv_dom->type->id != typ && typ == DB_TYPE_VARCHAR
 	&& !pt_host_var_is_assignment (session->parser, i);
       db_make_null (&char_cast);
-      if (tp_value_cast_preserve_domain (hv, keep_varchar ? &char_cast : hv, hv_dom, false, true) != DOMAIN_COMPATIBLE)
+      status = tp_value_cast_preserve_domain (hv, keep_varchar ? &char_cast : hv, hv_dom, false, true);
+      if (status != DOMAIN_COMPATIBLE)
 	{
 	  const char *target = pt_type_enum_to_db_domain_name (pt_db_to_type_enum (TP_DOMAIN_TYPE (hv_dom)));
-	  char name[256];
 	  pr_clear_value (&char_cast);
-	  PT_ERRORmf2 (session->parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
-		       pt_host_var_coerce_target (session->parser, i, typ, target, name, sizeof (name)));
+	  pt_host_var_coerce_error (session->parser, NULL, status, TP_DOMAIN_TYPE (hv_dom), i, typ, target);
 	  pt_report_to_ersys (session->parser, PT_EXECUTION);
 	  pt_reset_error (session->parser);
 	  return ER_PT_EXECUTE;
@@ -5090,6 +5501,102 @@ do_replan_statement_with_bind_peek (PARSER_CONTEXT * parser, PT_NODE * statement
 }
 
 /*
+ * db_make_deferred_plan () - CBRD-28656: make the plan the prepare left to the first execution
+ * return	  : error code
+ * parser (in)	  : parser holding the statement and the bound values
+ * statement (in) : a statement prepared without a plan (plan_deferred)
+ *
+ * Note: the one compilation of the statement's plan, so unlike a replan it prints the plan and queues its
+ *	 trace as the prepare would have. It is not forced: the entry another session made since the prepare is
+ *	 taken as a prepare takes it, and the entry made here is a new one, not the replacement of an entry others
+ *	 are using. An entry found there may still be a plan made without values (a session that saw no
+ *	 histogram yet made it): that one is replaced under the values as before.
+ */
+static int
+db_make_deferred_plan (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  int err;
+  DB_CLASS_MODIFICATION_STATUS cls_status;
+
+  assert (statement->flag.plan_deferred && statement->xasl_id == NULL);
+
+  /* the tree was made at the prepare: it holds only while its classes keep their schema, as a kept tree does */
+  cls_status = pt_has_modified_kept_class (parser, statement);
+  if (cls_status == DB_CLASS_MODIFIED)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+      return ER_QPROC_INVALID_XASLNODE;
+    }
+  else if (cls_status == DB_CLASS_ERROR)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  statement->flag.plan_deferred = 0;
+  statement->flag.hv_pred_plan_unpeeked = 0;
+  /* an execution that failed to make the plan left the marks of its generation on the tree, and its errors:
+   * they are cleared as before any generation from a tree planned before (do_replan_statement_internal ()) */
+  (void) parser_walk_tree (parser, statement, db_reset_cte_xasl_pre, NULL, NULL, NULL);
+  er_clear ();
+  pt_reset_error (parser);
+  parser->query_id = NULL_QUERY_ID;
+
+  err = do_prepare_statement (parser, statement);
+  if (err != NO_ERROR)
+    {
+      if (statement->xasl_id == NULL)
+	{
+	  /* still without a plan: an execution of this statement tried again makes it, it does not run without one */
+	  statement->flag.plan_deferred = 1;
+	  statement->flag.hv_pred_plan_unpeeked = 1;
+	}
+      return err;
+    }
+  if (statement->flag.hv_pred_plan_unpeeked && statement->xasl_id != NULL && parser->flag.set_host_var)
+    {
+      err = do_replan_statement_with_bind_peek (parser, statement);
+      statement->flag.hv_pred_plan_unpeeked = 0;
+    }
+  return err;
+}
+
+/*
+ * db_plan_first_values () - the plan of a first execution whose values the bind watch said to plan under
+ *   (BIND_WATCH_REPLAN)
+ * return	  : error code
+ * parser (in)	  : parser holding the statement and the bound values
+ * statement (in) : statement being executed
+ *
+ * Note: a statement whose prepare made no plan gets its plan here, the one of these values (CBRD-28656). With
+ *	 the hint, or with a plan in hand, the plan is replaced as before: the hint asks for the plan of this
+ *	 session's values whatever the cache holds.
+ */
+static int
+db_plan_first_values (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  if (statement->flag.plan_deferred && !db_is_bind_sensitive (statement))
+    {
+      return db_make_deferred_plan (parser, statement);
+    }
+  if (statement->flag.plan_deferred)
+    {
+      int err;
+
+      /* with the hint: the plan of these values, replacing what the cache holds */
+      statement->flag.plan_deferred = 0;
+      err = do_replan_statement_with_bind_peek (parser, statement);
+      if (err != NO_ERROR && statement->xasl_id == NULL)
+	{
+	  statement->flag.plan_deferred = 1;
+	  statement->flag.hv_pred_plan_unpeeked = 1;
+	}
+      return err;
+    }
+  return do_replan_statement_with_bind_peek (parser, statement);
+}
+
+/*
  * do_replan_statement_internal () - regenerate plan selection and XASL from the kept tree
  * return : error code
  * force_compile (in) : true = compile and replace the cache entry (a replan); false = take the
@@ -5104,8 +5611,10 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
   int save_level;
   DB_CLASS_MODIFICATION_STATUS cls_status;
 
-  /* a FK join elimination of the kept tree holds only while the removed PK tables keep their schema */
-  cls_status = pt_has_modified_fk_reduced_class (parser, statement);
+  /* the kept tree holds only while the classes it reads, and the PK tables a FK join elimination removed from it,
+   * keep their schema: it points at their class objects, and a dropped one fails as a deleted object. The caller
+   * compiles the statement text again on ER_QPROC_INVALID_XASLNODE */
+  cls_status = pt_has_modified_kept_class (parser, statement);
   if (cls_status == DB_CLASS_MODIFIED)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
@@ -5253,7 +5762,14 @@ do_reexecute_prepared_statement_from_kept_tree (DB_SESSION * session, DB_SESSION
 	 * forced plan replaced. It has to happen here: the equivalent check in
 	 * db_execute_and_keep_statement_local () is gated on parser->flag.set_host_var, which
 	 * this path clears before execution, so on the kept tree it never fires. */
-	if (db_bind_watch_verdict (kept->parser, stmt0) == BIND_WATCH_REPLAN)
+	BIND_WATCH_VERDICT watch = db_bind_watch_verdict (kept->parser, stmt0);
+
+	if (watch == BIND_WATCH_ERROR)
+	  {
+	    err = er_errid ();
+	    return (err != NO_ERROR) ? err : ER_FAILED;
+	  }
+	if (watch == BIND_WATCH_REPLAN)
 	  {
 	    replan = true;
 	  }
@@ -5473,9 +5989,14 @@ compile_text:
 	{
 	  BIND_WATCH_VERDICT watch = db_bind_watch_verdict (new_session->parser, new_session->statements[0]);
 
+	  if (watch == BIND_WATCH_ERROR)
+	    {
+	      err = er_errid ();
+	      return (err != NO_ERROR) ? err : ER_FAILED;
+	    }
 	  if (watch == BIND_WATCH_REPLAN)
 	    {
-	      err = do_replan_statement_with_bind_peek (new_session->parser, new_session->statements[0]);
+	      err = db_plan_first_values (new_session->parser, new_session->statements[0]);
 	      if (err != NO_ERROR)
 		{
 		  return err;
@@ -5637,7 +6158,12 @@ db_execute_and_keep_statement (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESU
 
   db_invalidate_mvcc_snapshot_before_statement ();
 
+  db_Statement_depth++;
   err = db_execute_and_keep_statement_local (session, stmt_ndx, result);
+  if (--db_Statement_depth == 0)
+    {
+      db_Statement_datetime = DATETIME_NULL_VALUE;
+    }
 
   db_set_read_fetch_instance_version (LC_FETCH_MVCC_VERSION);
 
@@ -5673,7 +6199,12 @@ db_execute_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT 
       return ER_OBJ_INVALID_ARGUMENTS;
     }
 
+  db_Statement_depth++;
   err = db_execute_and_keep_statement_local (session, stmt_ndx, result);
+  if (--db_Statement_depth == 0)
+    {
+      db_Statement_datetime = DATETIME_NULL_VALUE;
+    }
 
   statement = session->statements[stmt_ndx - 1];
   if (statement != NULL)
@@ -6122,6 +6653,7 @@ db_close_session_local (DB_SESSION * session)
   pt_free_orphans (session->parser);
   parser_free_parser (session->parser);
 
+  free_and_init (session->stmt_cache_record);
   free_and_init (session);
 }
 
@@ -6289,7 +6821,7 @@ db_validate_query_spec (DB_OBJECT * vclass, const char *query_spec)
   spec = parser_parse_string_use_sys_charset (parser, query_spec);
   if (spec != NULL && !pt_has_error (parser))
     {
-      rc = pt_validate_query_spec (parser, *spec, vclass);
+      rc = pt_validate_query_spec (parser, *spec, vclass, NULL);
     }
   else
     {
@@ -6812,7 +7344,9 @@ db_set_statement_auto_commit (DB_SESSION * session, bool auto_commit)
   /* Init statement auto commit. */
   statement->flag.use_auto_commit = 0;
 
-  if (!auto_commit || !db_session_is_last_statement (session))
+  /* a transaction that must not commit (see tran_set_rollback_required) is left to the client commit, which
+   * rolls it back */
+  if (!auto_commit || tran_is_rollback_required () || !db_session_is_last_statement (session))
     {
       return NO_ERROR;
     }

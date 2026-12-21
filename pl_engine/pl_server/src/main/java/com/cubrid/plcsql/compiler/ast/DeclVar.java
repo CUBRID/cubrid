@@ -45,6 +45,10 @@ public class DeclVar extends DeclIdTypeSpeced {
     public final boolean notNull;
     public final Expr val;
 
+    // the record :OBJ of a correlation name of a trigger, when the request names the
+    // correlation names to check the block
+    public boolean isCorrelationName = false;
+
     public DeclVar(
             ParserRuleContext ctx, String name, TypeSpec typeSpec, boolean notNull, Expr val) {
         super(ctx);

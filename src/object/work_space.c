@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <limits.h>
 
 #include "memory_alloc.h"
 #include "area_alloc.h"
@@ -133,9 +134,11 @@ struct ws_deferred_free
   SM_CLASS *class_;		/* class of an instance, NULL if obj is a class */
 };
 
-static bool ws_Defer_free = false;
-static WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
-static WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
+/* Per thread like the other workspace state (ws_Mop_table, Ws_dirty, ...): with MULTI_CONN_TO_A_SERVER each
+ * sub-client thread aborts and frees only the objects of its own workspace. */
+static CUB_THREAD_LOCAL bool ws_Defer_free = false;
+static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
+static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
 
 /*
  * Null_object
@@ -2479,8 +2482,9 @@ ws_final (bool is_sub)
     }
 
   /* No call chain holds the objects detached by a server-down abort any more. After the server goes down,
-   * db_shutdown () does nothing, so this runs at the next restart (boot_client_common ()); a client that
-   * exits without restarting leaves them to the process exit. */
+   * db_shutdown () of the main client does nothing, so this runs at the next restart (boot_client_common ()); a
+   * client that exits without restarting leaves them to the process exit. A sub-client still reaches here through
+   * db_shutdown_sub () after the server goes down. */
   ws_free_deferred_objects ();
 
   if (prm_get_bool_value (PRM_ID_WS_MEMORY_REPORT))
@@ -3506,14 +3510,15 @@ ws_clear_hints (MOP mop, bool leave_pinned)
  * has been committeed.
  *    return: void
  *    retain_lock(in): if set to true retain locks (no operation)
+ *    committed(in): the server committed: the authorization caches stay for the next transaction to check, else
+ *                   they are reset
  *
  * Note:
  *    Called by the transaction manager to reset all hint flags in the mops
- *    after a transaction has been committeed.  Also reset the
- *    authorization cache.
+ *    after a transaction has been committeed.
  */
 void
-ws_clear_all_hints (bool retain_lock)
+ws_clear_all_hints (bool retain_lock, bool committed)
 {
   MOP mop;
   MOP next;
@@ -3523,7 +3528,14 @@ ws_clear_all_hints (bool retain_lock)
       return;
     }
 
-  au_reset_authorization_caches ();
+  if (committed)
+    {
+      Au_cache.keep_for_next_transaction ();
+    }
+  else
+    {
+      au_reset_authorization_caches ();
+    }
 
   /* clear hints */
   mop = ws_Commit_mops;
@@ -5464,6 +5476,18 @@ ws_repl::ws_init_repl_objs (void)
 }
 
 /*
+ * ws_get_repl_obj_count() -
+ *    return: number of pending replication objects
+ */
+/* *INDENT-OFF* */
+int
+ws_repl::ws_get_repl_obj_count (void) const
+{
+  return m_Repl_objs.num_items;
+}
+/* *INDENT-ON* */
+
+/*
  * ws_get_repl_obj_from_list() -
  *    return: repl object
  */
@@ -5535,6 +5559,108 @@ ws_repl::ws_clear_all_repl_objs (void)
 }
 
 /*
+ * ws_detach_last_repl_objs() - take the objects added last out of the list
+ *   return: the objects taken out, linked by next from the last one to the first one; the caller frees each with
+ *           ws_free_repl_obj ()
+ *   count(in): how many of the last added objects to take out
+ *
+ * Note: the log applier takes back the OOS records it buffered for a row that then failed to apply; flushed without
+ *       their row they would be paired with the next row. It gives their recdes back to its pool, the last one first.
+ */
+WS_REPL_OBJ *
+ws_repl::ws_detach_last_repl_objs (int count)
+{
+  WS_REPL_OBJ *obj, *next_obj, *last_kept = NULL, *detached = NULL;
+  int keep, i;
+
+  assert (count >= 0 && count <= m_Repl_objs.num_items);
+  if (count <= 0)
+    {
+      return NULL;
+    }
+  if (count > m_Repl_objs.num_items)
+    {
+      count = m_Repl_objs.num_items;
+    }
+
+  keep = m_Repl_objs.num_items - count;
+  obj = m_Repl_objs.head;
+  for (i = 0; i < keep; i++)
+    {
+      last_kept = obj;
+      obj = obj->next;
+    }
+
+  while (obj != NULL)
+    {
+      next_obj = obj->next;
+      obj->next = detached;
+      detached = obj;
+      obj = next_obj;
+    }
+
+  if (last_kept == NULL)
+    {
+      m_Repl_objs.head = NULL;
+    }
+  else
+    {
+      last_kept->next = NULL;
+    }
+  m_Repl_objs.tail = last_kept;
+  m_Repl_objs.num_items = keep;
+
+  return detached;
+}
+
+/*
+ * ws_detach_trailing_oos_repl_objs() - take the OOS objects at the end of the list out of it
+ *    return: the objects taken out, linked by next from the last one to the first one; the caller frees each with
+ *            ws_free_repl_obj ()
+ *
+ * Note: they wait for the heap row that follows them (LC_IS_FLUSH_OOS_ITEM). The log applier takes them out when it
+ *       skips that heap row, which will not come.
+ */
+WS_REPL_OBJ *
+ws_repl::ws_detach_trailing_oos_repl_objs (void)
+{
+  WS_REPL_OBJ *obj, *next_obj, *last_kept = NULL, *detached = NULL;
+
+  for (obj = m_Repl_objs.head; obj != NULL; obj = obj->next)
+    {
+      if (!LC_IS_FLUSH_OOS_ITEM (obj->operation))
+	{
+	  last_kept = obj;
+	}
+    }
+
+  obj = (last_kept == NULL) ? m_Repl_objs.head : last_kept->next;
+  while (obj != NULL)
+    {
+      next_obj = obj->next;
+      obj->next = detached;
+      detached = obj;
+      m_Repl_objs.num_items--;
+
+      obj = next_obj;
+    }
+
+  if (last_kept == NULL)
+    {
+      m_Repl_objs.head = NULL;
+    }
+  else
+    {
+      last_kept->next = NULL;
+    }
+  m_Repl_objs.tail = last_kept;
+
+  assert (m_Repl_objs.num_items >= 0);
+
+  return detached;
+}
+
+/*
  * ws_add_to_repl_obj_list() - create a repl object and add it
  *  class_oid(in):
  *  key(in):
@@ -5549,8 +5675,9 @@ ws_repl::ws_clear_all_repl_objs (void)
  */
 int
 ws_repl::ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int packed_pkey_value_length,
-				  RECDES * recdes, int operation, bool has_index, char *packed_prior_value,
-				  int packed_prior_value_length, bool serial_issue)
+				  const char *rk_metadata, int rk_metadata_length, RECDES * recdes, int operation,
+				  bool has_index, char *packed_prior_value, int packed_prior_value_length,
+				  bool serial_issue, int oos_attrid)
 {
   WS_REPL_OBJ *repl_obj = NULL;
 
@@ -5566,15 +5693,27 @@ ws_repl::ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int 
 
   COPY_OID (&repl_obj->class_oid, class_oid);
 
+  if (packed_pkey_value_length > INT_MAX - rk_metadata_length)
+    {
+      free_and_init (repl_obj);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "Replication-key payload is too large.");
+      return ER_HA_GENERIC_ERROR;
+    }
+
   repl_obj->packed_pkey_value_length = packed_pkey_value_length;
-  repl_obj->packed_pkey_value = (char *) malloc (packed_pkey_value_length);
+  repl_obj->packed_pkey_value = (char *) malloc (packed_pkey_value_length + rk_metadata_length);
   if (repl_obj->packed_pkey_value == NULL)
     {
-      free (repl_obj);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WS_REPL_OBJ));
+      free_and_init (repl_obj);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      packed_pkey_value_length + rk_metadata_length);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+
   memcpy (repl_obj->packed_pkey_value, packed_pkey_value, packed_pkey_value_length);
+  repl_obj->rk_metadata = repl_obj->packed_pkey_value + packed_pkey_value_length;
+  memcpy (repl_obj->rk_metadata, rk_metadata, rk_metadata_length);
+  repl_obj->rk_metadata_length = rk_metadata_length;
 
   repl_obj->serial_issue = serial_issue;
   repl_obj->packed_prior_value = NULL;
@@ -5596,6 +5735,7 @@ ws_repl::ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int 
   repl_obj->recdes = recdes;
   repl_obj->has_index = has_index;
   repl_obj->operation = operation;
+  repl_obj->oos_attrid = oos_attrid;
   repl_obj->next = NULL;
 
   if (m_Repl_objs.tail == NULL)

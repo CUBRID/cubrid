@@ -32,6 +32,7 @@
 #include "schema_system_metadata_builder.hpp"
 #include "schema_system_metadata_definition.hpp"
 #include "authenticate.h"
+#include "system_parameter.h"
 
 #define CT_DUAL_DUMMY   "dummy"
 
@@ -98,9 +99,9 @@ catcls_add_data_type (DB_OBJECT *class_mop)
     NULL /* RESULTSET */, NULL /* MIDXKEY */,
     NULL /* TABLE */,
     "BIGINT", "DATETIME",
-    "BLOB", "CLOB", "ENUM",
-    "TIMESTAMPTZ", "TIMESTAMPLTZ", "DATETIMETZ", "DATETIMELTZ",
-    "JSON"
+    "BLOB", "CLOB",
+    "ENUM", "TIMESTAMPTZ", "TIMESTAMPLTZ", "DATETIMETZ", "DATETIMELTZ",
+    "JSON", "BFILE", "CFILE"
   };
 
   for (i = 0; i < DB_TYPE_LAST; i++)
@@ -288,6 +289,9 @@ catcls_get_class_definitions (void)
     system_catalog_initializer::get_server (),
     system_catalog_initializer::get_histogram (),
     system_catalog_initializer::get_global_tran (),
+    system_catalog_initializer::get_ha_apply_stat (),
+    system_catalog_initializer::get_ha_apply_worker_stat (),
+    system_catalog_initializer::get_ha_applied_tx_marker (),
     system_catalog_initializer::get_sensitivity_label (),
     system_catalog_initializer::get_sensitivity_label_grade (),
     system_catalog_initializer::get_sensitivity_label_info_type (),
@@ -606,7 +610,6 @@ namespace cubschema
       {"class_meth_count", "integer"},
       {"collation_id", "integer"},
       {"tde_algorithm", "integer"},
-      {"statistics_strategy", "integer"},
       {"flags", "integer"},
       {"sub_classes", format_sequence (CT_CLASS_NAME)},
       {"super_classes", format_sequence (CT_CLASS_NAME)},
@@ -621,8 +624,7 @@ namespace cubschema
       {"comment", format_varchar (2048)},
       {"partition", format_sequence (CT_PARTITION_NAME)},
       {"created_time", "datetime"},
-      {"updated_time", "datetime"},
-      {"checked_time", "datetime"}
+      {"updated_time", "datetime"}
     },
 // constraints
     {
@@ -681,8 +683,7 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_name", "attr_type", nullptr}},
-      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_id", nullptr}}
+      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_name", "attr_type", nullptr}}
     },
 // authorization
     make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
@@ -1173,6 +1174,8 @@ namespace cubschema
 		   CT_HA_APPLY_INFO_NAME,
 		   // columns
     {
+      {attribute_kind::CLASS_ATTRIBUTE, "last_stream_id", "bigint", make_int_value_fn (0)},
+      {"stream_id", "bigint"},
       {"db_name", format_varchar (255)},
       {"db_creation_time", "datetime"},
       {"copied_log_path", format_varchar (4096)},
@@ -1202,6 +1205,8 @@ namespace cubschema
     },
 // constraints
     {
+      {DB_CONSTRAINT_UNIQUE, "", {"stream_id", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"stream_id", nullptr}},
       {DB_CONSTRAINT_UNIQUE, "", {"db_name", "copied_log_path", nullptr}},
       {DB_CONSTRAINT_NOT_NULL, "", {"db_name", nullptr}},
       {DB_CONSTRAINT_NOT_NULL, "", {"copied_log_path", nullptr}},
@@ -1410,6 +1415,133 @@ namespace cubschema
 	   );
   }
 
+  /* parallel apply statistics of each applylogdb on this node, one row per applier; see log_applier.c */
+  system_metadata_definition
+  system_catalog_initializer::get_ha_apply_stat ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_HA_APPLY_STAT_NAME,
+		   // columns
+    {
+      {"db_name", format_varchar (255)},
+      {"copied_log_path", format_varchar (4096)},
+      {"start_time", "datetime"},
+      {"last_update_time", "datetime"},
+      {"worker_count", "integer"},
+      {"apply_state", format_varchar (32)},
+      {"done_hold_since", "datetime"},
+      {"commit_read_count", "bigint"},
+      {"dispatch_direct_count", "bigint"},
+      {"dispatch_parked_count", "bigint"},
+      {"inflight_count", "integer"},
+      {"pending_count", "integer"},
+      {"task_count", "bigint"},
+      {"dependency_wait_count", "bigint"},
+      {"dependency_wait_usec", "bigint"},
+      {"worker_wait_count", "bigint"},
+      {"worker_wait_usec", "bigint"},
+      {"queue_wait_usec", "bigint"},
+      {"result_collect_wait_usec", "bigint"},
+      {"total_task_usec", "bigint"},
+      {"total_worker_busy_usec", "bigint"},
+      {"out_of_order_completion_count", "bigint"},
+      {"running_worker_count", "integer"},
+      {"max_running_worker_count", "integer"},
+      {"max_task_queue_count", "integer"},
+      {"max_pending_count", "integer"},
+      {"observation_usec", "bigint"},
+      {"concurrency_usec", format_varchar (1024)}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_UNIQUE, "", {"db_name", "copied_log_path", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"db_name", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"copied_log_path", nullptr}},
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  /* per-worker statistics of each applylogdb on this node, one row per running worker; see log_applier.c */
+  system_metadata_definition
+  system_catalog_initializer::get_ha_apply_worker_stat ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_HA_APPLY_WORKER_STAT_NAME,
+		   // columns
+    {
+      {"db_name", format_varchar (255)},
+      {"copied_log_path", format_varchar (4096)},
+      {"worker_idx", "integer"},
+      {"start_time", "datetime"},
+      {"last_update_time", "datetime"},
+      {"state", format_varchar (16)},
+      {"applied_task_count", "bigint"},
+      {"applied_row_count", "bigint"},
+      {"busy_usec", "bigint"},
+      {"queue_wait_usec", "bigint"},
+      {"error_count", "bigint"},
+      {"applying_commit_lsa_pageid", "bigint"},
+      {"applying_commit_lsa_offset", "integer"},
+      {"applying_master_commit_time", "datetime"},
+      {"applying_since", "datetime"},
+      {"last_applied_commit_lsa_pageid", "bigint"},
+      {"last_applied_commit_lsa_offset", "integer"},
+      {"last_applied_master_commit_time", "datetime"},
+      {"last_applied_time", "datetime"},
+      {"last_error_code", "integer"},
+      {"last_error_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_UNIQUE, "", {"db_name", "copied_log_path", "worker_idx", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"db_name", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"copied_log_path", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"worker_idx", nullptr}},
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  /* commits an applylogdb on this node has applied above its stored position; a restart skips them. A row is keyed
+   * by the largest commit LSA it covers and is a range marker (applied_lsas NULL, every commit up to the key, which
+   * is the last task that applied a row) or a list marker (applied_lsas, the commits it lists: an entry is
+   * "pageid:offset," for one commit or "pageid:offset-pageid:offset," for the apply units from the first to the
+   * second). Written by the applier only; see LA_APPLIED_TX_MARKER_NAME in log_applier.c */
+  system_metadata_definition
+  system_catalog_initializer::get_ha_applied_tx_marker ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_HA_APPLIED_TX_MARKER_NAME,
+		   // columns
+    {
+      {"stream_id", "bigint"},
+      {"commit_pageid", "bigint"},
+      {"commit_offset", "integer"},
+      {"applied_lsas", format_varchar (4096)}
+    },
+// constraints
+    {
+      /* a PRIMARY KEY: the applier writes a marker through the replication path, which takes only a PRIMARY KEY as
+       * the replication key unless ha_enable_replication_option is set */
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"stream_id", "commit_pageid", "commit_offset", nullptr}},
+    },
+// authorization
+    make_authorization (Au_dba_user),
+// initializer
+    nullptr
+	   );
+  }
+
   system_metadata_definition
   system_catalog_initializer::get_sensitivity_label ()
   {
@@ -1418,9 +1550,7 @@ namespace cubschema
 		   CT_SENSITIVITY_LABEL_NAME,
 		   // columns
     {
-      // the class object and attr_id, not _db_class/_db_attribute rows: upgradedb truncates and rebuilds those rows
-      {"class_of", "object"},
-      {"attr_id", "integer"},
+      {"attr_of", CT_ATTRIBUTE_NAME},
       {"grade", CT_SENSITIVITY_LABEL_GRADE_NAME},
       {"info_type", CT_SENSITIVITY_LABEL_INFO_TYPE_NAME},
       {"source", CT_SENSITIVITY_LABEL_SOURCE_NAME},
@@ -1430,7 +1560,7 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "", {"class_of", "attr_id", nullptr}},
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"attr_of", nullptr}},
       {DB_CONSTRAINT_NOT_NULL, "", {"grade", nullptr}}
     },
 // authorization
@@ -1522,15 +1652,21 @@ namespace cubschema
   system_metadata_definition
   system_catalog_initializer::get_view_class ()
   {
-    return system_metadata_definition (
-		   // name
-		   CTV_CLASS_NAME,
-		   // columns
+    system_metadata_definition::attr_vec_type attributes =
     {
       {"class_name", format_varchar (255)},
       {"owner_name", format_varchar (DB_MAX_USER_LENGTH)},
       {"class_type", format_varchar (6)},
       {"is_system_class", format_varchar (3)},
+    };
+
+    if (prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+      {
+	attributes.emplace_back ("is_replication_class", format_varchar (3));
+      }
+
+    attributes.insert (attributes.end (),
+    {
       {"tde_algorithm", format_varchar (32)},
       {"statistics_strategy", format_varchar (8)},
       {"partitioned", format_varchar (3)},
@@ -1542,10 +1678,10 @@ namespace cubschema
       {"checked_time", "datetime"},
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_class_spec ()}
-    },
-// authorization
-    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
-	   );
+    });
+
+    return system_metadata_definition (CTV_CLASS_NAME, attributes,
+				       make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT));
   }
 
   system_metadata_definition

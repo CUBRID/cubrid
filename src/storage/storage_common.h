@@ -594,6 +594,7 @@ typedef enum
 {
   SPACEDB_INDEX_FILE,
   SPACEDB_HEAP_FILE,
+  SPACEDB_OOS_FILE,
   SPACEDB_SYSTEM_FILE,
   SPACEDB_TEMP_FILE,
 
@@ -819,10 +820,19 @@ typedef enum
   T_LAST_INSERT_ID,
   T_DEFAULT,
   T_LIST_DBS,
+  T_BIT_TO_BFILE,
+  T_BFILE_TO_BIT,
+  T_CHAR_TO_CFILE,
+  T_CFILE_TO_CHAR,
+  T_LOBFILE_LENGTH,
   T_BIT_TO_BLOB,
   T_BLOB_TO_BIT,
   T_CHAR_TO_CLOB,
   T_CLOB_TO_CHAR,
+  T_BFILE_TO_BLOB,
+  T_BLOB_TO_BFILE,
+  T_CFILE_TO_CLOB,
+  T_CLOB_TO_CFILE,
   T_LOB_LENGTH,
   T_TYPEOF,
   T_INDEX_CARDINALITY,
@@ -875,6 +885,8 @@ typedef enum
   T_COLLECTION_TO_STRING,
   T_CURRENT_VALUE_BY_OID,
   T_SENSITIVITY_LABEL_GRADE_LEVEL,
+  T_CLASS_LAST_ANALYZED_BY_OID,
+  T_CLASS_STATS_STRATEGY_BY_OID,
 } OPERATOR_TYPE;		/* arithmetic operator types */
 
 /************************************************************************/
@@ -982,6 +994,7 @@ typedef enum
   SHOWSTMT_TRAN_TABLES,
   SHOWSTMT_THREADS,
   SHOWSTMT_PAGE_BUFFER_STATUS,
+  SHOWSTMT_WRITESET_STATUS,
 
   /* append the new show statement types in here */
 
@@ -1036,16 +1049,18 @@ typedef enum
 
 /*
  * Enum values represent reverse indexes from the end of the constraint sequence to optional info:
- * e.g., COMMENT_INDEX == seq_len - 1, OPTIONS_INDEX == seq_len - 2, ...
+ * e.g., UPDATED_TIME_INDEX == seq_len - 1, CREATED_TIME_INDEX == seq_len - 2, ...
  * See SM_CLASS_CONSTRAINT in class_object.h for structure details.
 */
 typedef enum
 {
-  SM_CONSTRAINT_COMMENT_INDEX = 1,	// seq_len - 1
-  SM_CONSTRAINT_OPTIONS_INDEX = 2,	// seq_len - 2
-  SM_CONSTRAINT_INDEX_TYPE_INDEX = 3,	// seq_len - 3
-  SM_CONSTRAINT_STATUS_INDEX = 4,	// seq_len - 4
-  SM_CONSTRAINT_OPTIONAL_INFO_INDEX = 5,	// seq_len - 5 (optional)
+  SM_CONSTRAINT_UPDATED_TIME_INDEX = 1,	// seq_len - 1
+  SM_CONSTRAINT_CREATED_TIME_INDEX = 2,	// seq_len - 2
+  SM_CONSTRAINT_COMMENT_INDEX = 3,	// seq_len - 3
+  SM_CONSTRAINT_OPTIONS_INDEX = 4,	// seq_len - 4
+  SM_CONSTRAINT_INDEX_TYPE_INDEX = 5,	// seq_len - 5
+  SM_CONSTRAINT_STATUS_INDEX = 6,	// seq_len - 6
+  SM_CONSTRAINT_OPTIONAL_INFO_INDEX = 7,	// seq_len - 7 (optional)
   // [att_name|id, asc_desc]... (forward from here)
   // BTID
 

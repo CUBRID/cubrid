@@ -103,6 +103,9 @@
 #define COMMAND_MEMBERS         "members"
 #define COMMAND_GROUPS          "groups"
 
+/* the size of an answer to a log dump question of diagdb */
+#define DIAGDB_ANSWER_SIZE      64
+
 #if defined(WINDOWS)
 typedef int pid_t;
 #define strtok_r	strtok_s
@@ -118,6 +121,9 @@ static int parse_user_define_line (char *line, FILE * output_file);
 static int parse_user_define_file (FILE * user_define_file, FILE * output_file);
 static int parse_up_to_date (char *up_to_date, struct tm *time_date);
 static int print_backup_info (char *database_name, BO_RESTART_ARG * restart_arg);
+static bool diagdb_read_answer (char *answer, int answer_size);
+static bool diagdb_ask_int (const char *question, int *value);
+static bool diagdb_ask_bigint (const char *question, INT64 * value);
 static int synccoll_check (const char *db_name, int *db_obs_coll_cnt, int *new_sys_coll_cnt);
 static int synccoll_check_tables (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 static int synccoll_check_foreign_keys (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
@@ -126,10 +132,13 @@ static int synccoll_check_views (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt
 static int synccoll_check_triggers (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 static int synccoll_check_function_indexes (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 
+static bool make_directory_path (const char *path);
+static int get_copied_log_path (char *database_name, char *master_host_name, char *log_path, int size);
 static int delete_all_ha_apply_info (void);
-static int insert_ha_apply_info (char *database_name, char *master_host_name, INT64 database_creation, INT64 pageid,
+static int insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creation, INT64 pageid,
 				 int offset, INT64 committed_pageid, int committed_offset);
-static int delete_all_slave_ha_apply_info (char *database_name, char *master_host_name);
+static int keep_master_ha_apply_info (char *database_name, char *master_host_name, char *log_path, bool * master_found);
+static int delete_ha_applied_tx_markers (const char *keep_copied_log_path);
 
 static bool check_ha_db_and_node_list (char *database_name, char *source_host_name);
 
@@ -445,7 +454,7 @@ createdb (UTIL_FUNCTION_ARG * arg)
   const char *database_name;
   const char *volume_path;
   const char *log_path;
-  const char *lob_path;
+  const char *lobfile_path;
   const char *host_name;
   bool overwrite;
   bool verbose;
@@ -469,7 +478,7 @@ createdb (UTIL_FUNCTION_ARG * arg)
   const TZ_DATA *tzd;
 
   char required_size[16];
-  char abs_lob_path[PATH_MAX];
+  char abs_lobfile_path[PATH_MAX];
 
   database_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   cubrid_charset = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 1);
@@ -496,7 +505,7 @@ createdb (UTIL_FUNCTION_ARG * arg)
   program_name = arg->command_name;
   volume_path = utility_get_option_string_value (arg_map, CREATE_FILE_PATH_S, 0);
   log_path = utility_get_option_string_value (arg_map, CREATE_LOG_PATH_S, 0);
-  lob_path = utility_get_option_string_value (arg_map, CREATE_LOB_PATH_S, 0);
+  lobfile_path = utility_get_option_string_value (arg_map, CREATE_LOBFILE_PATH_S, 0);
   host_name = utility_get_option_string_value (arg_map, CREATE_SERVER_NAME_S, 0);
   overwrite = utility_get_option_bool_value (arg_map, CREATE_REPLACE_S);
   verbose = utility_get_option_bool_value (arg_map, CREATE_VERBOSE_S);
@@ -527,7 +536,8 @@ createdb (UTIL_FUNCTION_ARG * arg)
 				 CREATE_DB_PAGE_SIZE_L, db_page_str);
 	  goto error_exit;
 	}
-      db_page_size = (int) v;
+      /* check the range on UINT64 first; a value of 2G or more is truncated by the int cast */
+      db_page_size = (v > IO_MAX_PAGE_SIZE) ? IO_MAX_PAGE_SIZE : (int) v;
     }
   make_valid_page_size (&db_page_size);
 
@@ -585,7 +595,8 @@ createdb (UTIL_FUNCTION_ARG * arg)
 				 CREATE_LOG_PAGE_SIZE_L, log_page_str);
 	  goto error_exit;
 	}
-      log_page_size = (int) v;
+      /* check the range on UINT64 first; a value of 2G or more is truncated by the int cast */
+      log_page_size = (v > IO_MAX_PAGE_SIZE) ? IO_MAX_PAGE_SIZE : (int) v;
     }
   make_valid_page_size (&log_page_size);
 
@@ -735,13 +746,13 @@ createdb (UTIL_FUNCTION_ARG * arg)
   AU_DISABLE_PASSWORDS ();
   db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
 
-  if (lob_path && (IS_ABS_PATH (lob_path)) == false)
+  if (lobfile_path && (IS_ABS_PATH (lobfile_path)) == false)
     {
       char cwd[PATH_MAX];
 
       if (getcwd (cwd, PATH_MAX) != NULL)
 	{
-	  if (snprintf (abs_lob_path, PATH_MAX, "%s/%s", cwd, lob_path) >= PATH_MAX)
+	  if (snprintf (abs_lobfile_path, PATH_MAX, "%s/%s", cwd, lobfile_path) >= PATH_MAX)
 	    {
 	      /* TODO:  Temporarily processed to clean up "-Wformat-truncation=" warning.
 	       * Additional review will be required.
@@ -749,7 +760,7 @@ createdb (UTIL_FUNCTION_ARG * arg)
 	      goto error_exit;
 	    }
 
-	  lob_path = abs_lob_path;
+	  lobfile_path = abs_lobfile_path;
 	}
       else
 	{
@@ -758,7 +769,7 @@ createdb (UTIL_FUNCTION_ARG * arg)
     }
 
   db_login ("DBA", NULL);
-  status = db_init (program_name, true, database_name, volume_path, NULL, log_path, lob_path, host_name, overwrite,
+  status = db_init (program_name, true, database_name, volume_path, NULL, log_path, lobfile_path, host_name, overwrite,
 		    comment, volume_spec_file_name, db_volume_pages, db_page_size, log_volume_pages, log_page_size,
 		    cubrid_charset);
 
@@ -1273,7 +1284,7 @@ installdb (UTIL_FUNCTION_ARG * arg)
 {
   UTIL_ARG_MAP *arg_map = arg->arg_map;
   char er_msg_file[PATH_MAX];
-  char lob_path_buf[PATH_MAX];
+  char lobfile_path_buf[PATH_MAX];
   const char *server_name;
   const char *db_path;
   const char *log_path;
@@ -1327,13 +1338,13 @@ installdb (UTIL_FUNCTION_ARG * arg)
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
       goto error_exit;
     }
-  if (db->lobpath == NULL)
+  if (db->lobfilepath == NULL)
     {
       /* assign the data volume directory */
-      snprintf (lob_path_buf, sizeof (lob_path_buf), "%s%s%clob", LOB_PATH_DEFAULT_PREFIX, db->pathname,
+      snprintf (lobfile_path_buf, sizeof (lobfile_path_buf), "%s%s%clobfile", LOBFILE_PATH_DEFAULT_PREFIX, db->pathname,
 		PATH_SEPARATOR);
-      lob_path_buf[PATH_MAX - 1] = '\0';
-      db->lobpath = strdup (lob_path_buf);
+      lobfile_path_buf[PATH_MAX - 1] = '\0';
+      db->lobfilepath = strdup (lobfile_path_buf);
     }
 
   cfg_write_directory (dir);
@@ -1395,11 +1406,11 @@ copydb (UTIL_FUNCTION_ARG * arg)
   const char *server_name;
   const char *db_path;
   const char *log_path;
-  const char *lob_path;
-  char lob_pathbuf[PATH_MAX];
+  const char *lobfile_path;
+  char lobfile_pathbuf[PATH_MAX];
   const char *ext_path;
   const char *control_file_name;
-  bool overwrite, delete_src, copy_lob_path;
+  bool overwrite, delete_src, copy_lobfile_path;
 
   src_db_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   dest_db_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 1);
@@ -1411,25 +1422,25 @@ copydb (UTIL_FUNCTION_ARG * arg)
   server_name = utility_get_option_string_value (arg_map, COPY_SERVER_NAME_S, 0);
   db_path = utility_get_option_string_value (arg_map, COPY_FILE_PATH_S, 0);
   log_path = utility_get_option_string_value (arg_map, COPY_LOG_PATH_S, 0);
-  lob_path = utility_get_option_string_value (arg_map, COPY_LOB_PATH_S, 0);
+  lobfile_path = utility_get_option_string_value (arg_map, COPY_LOBFILE_PATH_S, 0);
   ext_path = utility_get_option_string_value (arg_map, COPY_EXTENTED_VOLUME_PATH_S, 0);
   control_file_name = utility_get_option_string_value (arg_map, COPY_CONTROL_FILE_S, 0);
   overwrite = utility_get_option_bool_value (arg_map, COPY_REPLACE_S);
   delete_src = utility_get_option_bool_value (arg_map, COPY_DELETE_SOURCE_S);
-  copy_lob_path = utility_get_option_bool_value (arg_map, COPY_COPY_LOB_PATH_S);
+  copy_lobfile_path = utility_get_option_bool_value (arg_map, COPY_COPY_LOBFILE_PATH_S);
 
   if (utility_get_option_string_table_size (arg_map) != 2)
     {
       goto print_copy_usage;
     }
 
-  if (lob_path != NULL && copy_lob_path == true)
+  if (lobfile_path != NULL && copy_lobfile_path == true)
     {
       goto print_copy_usage;
     }
-  if (delete_src == true && lob_path == NULL)
+  if (delete_src == true && lobfile_path == NULL)
     {
-      copy_lob_path = true;
+      copy_lobfile_path = true;
     }
 
   /* error message log file */
@@ -1460,15 +1471,15 @@ copydb (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 
-  if (copy_lob_path)
+  if (copy_lobfile_path)
     {
-      const char *s = boot_get_lob_path ();
+      const char *s = boot_get_lobfile_path ();
       if (*s != '\0')
 	{
-	  lob_path = strcpy (lob_pathbuf, s);
+	  lobfile_path = strcpy (lobfile_pathbuf, s);
 	}
     }
-  if (boot_copy (src_db_name, dest_db_name, db_path, log_path, lob_path, server_name, ext_path, control_file_name,
+  if (boot_copy (src_db_name, dest_db_name, db_path, log_path, lobfile_path, server_name, ext_path, control_file_name,
 		 overwrite) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
@@ -1759,6 +1770,102 @@ typedef enum
 } DIAGDUMP_TYPE;
 
 /*
+ * diagdb_read_answer () - read the answer to a log dump question of diagdb, a whitespace-delimited word,
+ *                         off the standard input
+ *   return: true if an answer was read; false, with a message, if the standard input has no more input or the
+ *           answer is too long
+ *   answer(out): the answer
+ *   answer_size(in): the size of answer
+ */
+static bool
+diagdb_read_answer (char *answer, int answer_size)
+{
+  char format[16];
+  int c;
+
+  fflush (stdout);
+
+  snprintf (format, sizeof (format), "%%%ds", answer_size - 1);
+  if (scanf (format, answer) != 1)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB, DIAGDB_MSG_NO_MORE_INPUT));
+      return false;
+    }
+
+  if (strlen (answer) == answer_size - 1)
+    {
+      /* the answer filled the buffer: it is too long unless the word ends here */
+      c = getchar ();
+      if (c != EOF)
+	{
+	  ungetc (c, stdin);
+	  if (!char_isspace (c))
+	    {
+	      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB,
+						     DIAGDB_MSG_INVALID_INPUT), answer);
+	      return false;
+	    }
+	}
+    }
+
+  return true;
+}
+
+/*
+ * diagdb_ask_int () - ask a log dump question of diagdb whose answer is an int
+ *   return: true if the answer is an int; false, with a message, otherwise
+ *   question(in): the question
+ *   value(out): the answer
+ */
+static bool
+diagdb_ask_int (const char *question, int *value)
+{
+  char answer[DIAGDB_ANSWER_SIZE];
+
+  printf ("%s", question);
+  if (!diagdb_read_answer (answer, sizeof (answer)))
+    {
+      return false;
+    }
+
+  if (parse_int (value, answer, 10) != 0)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB, DIAGDB_MSG_INVALID_INPUT),
+			     answer);
+      return false;
+    }
+
+  return true;
+}
+
+/*
+ * diagdb_ask_bigint () - ask a log dump question of diagdb whose answer is a bigint
+ *   return: true if the answer is a bigint; false, with a message, otherwise
+ *   question(in): the question
+ *   value(out): the answer
+ */
+static bool
+diagdb_ask_bigint (const char *question, INT64 * value)
+{
+  char answer[DIAGDB_ANSWER_SIZE];
+
+  printf ("%s", question);
+  if (!diagdb_read_answer (answer, sizeof (answer)))
+    {
+      return false;
+    }
+
+  if (parse_bigint (value, answer, 10) != 0)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB, DIAGDB_MSG_INVALID_INPUT),
+			     answer);
+      return false;
+    }
+
+  return true;
+}
+
+/*
  * diagdb() - diagdb main routine
  *   return: EXIT_SUCCESS/EXIT_FAILURE
  */
@@ -1909,35 +2016,42 @@ diagdb (UTIL_FUNCTION_ARG * arg)
   if (diag == DIAGDUMP_ALL || diag == DIAGDUMP_LOG)
     {
       /* this dumps the content of log */
-      int isforward, dump_npages, desired_tranid;
-      LOG_PAGEID start_logpageid;
-      long long int s;
+      int isforward = 0, dump_npages = 0, desired_tranid = 0;
+      LOG_PAGEID start_logpageid = 0;
 
       if (diag == DIAGDUMP_ALL || utility_get_option_string_table_size (arg_map) == 1)
 	{
-	  char yn[2];
+	  char yn[DIAGDB_ANSWER_SIZE];
+
+	  /* stop at the first answer that cannot be read, so the questions do not repeat without end */
 	  do
 	    {
 	      printf ("\n");
-	      printf ("isforward (1 or 0) ? ");
-	      scanf ("%d", &isforward);
-	      printf ("start_logpageid (-1 for the first/last page) ? ");
-	      scanf ("%lld", &s);
-	      start_logpageid = s;
-	      printf ("dump_npages (-1 for all pages) ? ");
-	      scanf ("%d", &dump_npages);
-	      printf ("desired_tranid (-1 for all transactions) ? ");
-	      scanf ("%d", &desired_tranid);
+	      if (!diagdb_ask_int ("isforward (1 or 0) ? ", &isforward)
+		  || !diagdb_ask_bigint ("start_logpageid (-1 for the first/last page) ? ", &start_logpageid)
+		  || !diagdb_ask_int ("dump_npages (-1 for all pages) ? ", &dump_npages)
+		  || !diagdb_ask_int ("desired_tranid (-1 for all transactions) ? ", &desired_tranid))
+		{
+		  goto error_exit;
+		}
 	      printf ("log_dump(%d, %lld, %d, %d) (y/n) ? ", isforward, (long long int) start_logpageid, dump_npages,
 		      desired_tranid);
-	      scanf ("%1s", yn);
+	      if (!diagdb_read_answer (yn, sizeof (yn)))
+		{
+		  goto error_exit;
+		}
+	      if (yn[0] != 'y' && yn[0] != 'n')
+		{
+		  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB,
+							 DIAGDB_MSG_INVALID_INPUT), yn);
+		  goto error_exit;
+		}
 	    }
 	  while (yn[0] != 'y');
 	}
       else if (utility_get_option_string_table_size (arg_map) == 5)
 	{
 	  const char *cp;
-	  start_logpageid = isforward = dump_npages = desired_tranid = 0;
 
 	  cp = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 1);
 	  if (cp != NULL)
@@ -3088,7 +3202,7 @@ synccolldb (UTIL_FUNCTION_ARG * arg)
 
   if (is_sync || is_force)
     {
-      char yn[2];
+      char yn[2] = { 0, 0 };
 
       if (!is_force && db_obs_coll_cnt == 0 && new_sys_coll_cnt == 0)
 	{
@@ -4639,6 +4753,136 @@ synccoll_force (void)
 }
 
 /*
+ * make_directory_path () - make a directory, and the directories above it that do not exist, as heartbeat makes the
+ *			    directory of a copied log
+ *   return: true if path is a directory at the end
+ *   path(in):
+ */
+static bool
+make_directory_path (const char *path)
+{
+  char parent[PATH_MAX];
+  struct stat statbuf;
+
+  if (stat (path, &statbuf) == 0)
+    {
+      if (S_ISDIR (statbuf.st_mode))
+	{
+	  return true;
+	}
+      errno = ENOTDIR;
+      return false;
+    }
+  if (errno != ENOENT)
+    {
+      return false;
+    }
+
+  if (cub_dirname_r (path, parent, PATH_MAX) > 0 && strcmp (parent, path) != 0 && !make_directory_path (parent))
+    {
+      return false;
+    }
+
+  return mkdir (path, 0755) == 0 || errno == EEXIST;
+}
+
+/*
+ * get_copied_log_path () - make the path of the log copied from the master on this node; applylogdb of this node
+ *			    finds its ha apply info by this path
+ *   return: NO_ERROR or error code
+ *   database_name(in):
+ *   master_host_name(in):
+ *   log_path(out):
+ *   size(in): size of log_path
+ */
+static int
+get_copied_log_path (char *database_name, char *master_host_name, char *log_path, int size)
+{
+  const char *copy_log_base;
+  char copy_log_base_buf[PATH_MAX];
+
+  copy_log_base = prm_get_string_value (PRM_ID_HA_COPY_LOG_BASE);
+  if (copy_log_base == NULL || *copy_log_base == '\0')
+    {
+      copy_log_base = envvar_get ("DATABASES");
+      if (copy_log_base == NULL)
+	{
+	  return ER_FAILED;
+	}
+    }
+
+  /* heartbeat makes the copy log base when it starts to copy the log, which is after the restore; a copy log base
+   * that is not a directory, such as a file, fails */
+  if (!make_directory_path (copy_log_base) || realpath (copy_log_base, copy_log_base_buf) == NULL)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_DIRECTORY_DOESNOT_EXIST, 1, copy_log_base);
+      return ER_BO_DIRECTORY_DOESNOT_EXIST;
+    }
+
+  if (snprintf (log_path, size, "%s/%s_%s", copy_log_base_buf, database_name, master_host_name) >= size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_NAME_IS_TOO_LONG, 3, copy_log_base_buf, database_name, size);
+      return ER_LOG_NAME_IS_TOO_LONG;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * delete_ha_applied_tx_markers () - delete the applied-transaction markers of the copied logs whose apply info
+ *     restoreslave deletes, in the caller's transaction
+ *   return: number of deleted markers, or error code
+ *   keep_copied_log_path(in): copied log whose markers stay with its apply info, or NULL to delete all
+ *
+ * Note: restoreslave -s master deletes all the apply info and inserts the master's row anew, so it passes NULL.
+ *       -s slave and -s replica keep the apply info of the master's copied log from the backup, so they pass that
+ *       path and its markers stay as well. The markers only mean something next to the apply info of their copied
+ *       log: left without it, they would skip the commits of a new log stream at the same positions.
+ *       The caller disables authorization: a user cannot change the system catalog.
+ */
+static int
+delete_ha_applied_tx_markers (const char *keep_copied_log_path)
+{
+#define QUERY_BUF_SIZE		2048
+
+  int res;
+  DB_VALUE in_value;
+  DB_QUERY_RESULT *result;
+  DB_QUERY_ERROR query_error;
+  char query_buf[QUERY_BUF_SIZE];
+
+  if (keep_copied_log_path == NULL)
+    {
+      snprintf (query_buf, sizeof (query_buf), "DELETE FROM %s ;", CT_HA_APPLIED_TX_MARKER_NAME);
+      res = db_execute (query_buf, &result, &query_error);
+    }
+  else
+    {
+      snprintf (query_buf, sizeof (query_buf),
+		"DELETE FROM %s WHERE stream_id NOT IN "
+		"(SELECT stream_id FROM %s WHERE copied_log_path = ?)",
+		CT_HA_APPLIED_TX_MARKER_NAME, CT_HA_APPLY_INFO_NAME);
+      db_make_varchar (&in_value, 4096, keep_copied_log_path, strlen (keep_copied_log_path), LANG_SYS_CODESET,
+		       LANG_SYS_COLLATION);
+      res = db_execute_with_values (query_buf, &result, &query_error, 1, &in_value);
+    }
+
+  if (res >= 0)
+    {
+      int error;
+
+      error = db_query_end (result);
+      if (error != NO_ERROR)
+	{
+	  res = error;
+	}
+    }
+
+  return res;
+#undef QUERY_BUF_SIZE
+}
+
+/*
  * delete_all_ha_apply_info () - delete ha apply info
  *   return:
  */
@@ -4668,6 +4912,16 @@ delete_all_ha_apply_info (void)
 	}
     }
 
+  if (res >= 0)
+    {
+      int deleted = delete_ha_applied_tx_markers (NULL);
+
+      if (deleted < 0)
+	{
+	  res = deleted;
+	}
+    }
+
   AU_RESTORE (au_save);
 
   return res;
@@ -4679,7 +4933,7 @@ delete_all_ha_apply_info (void)
  *   return:
  */
 static int
-insert_ha_apply_info (char *database_name, char *master_host_name, INT64 database_creation, INT64 pageid, int offset,
+insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creation, INT64 pageid, int offset,
 		      INT64 committed_pageid, int committed_offset)
 {
 #define APPLY_INFO_VALUES	15
@@ -4687,9 +4941,6 @@ insert_ha_apply_info (char *database_name, char *master_host_name, INT64 databas
 
   int i, res, au_save;
   int in_value_idx;
-  char *copy_log_base;
-  char copy_log_base_buf[PATH_MAX];
-  char log_path[PATH_MAX];
   char query_buf[QUERY_BUF_SIZE];
   DB_VALUE in_value[APPLY_INFO_VALUES];
   DB_DATETIME db_creation;
@@ -4697,18 +4948,6 @@ insert_ha_apply_info (char *database_name, char *master_host_name, INT64 databas
   DB_QUERY_ERROR query_error;
 
   db_localdatetime (&database_creation, &db_creation);
-  copy_log_base = prm_get_string_value (PRM_ID_HA_COPY_LOG_BASE);
-  if (copy_log_base == NULL || *copy_log_base == '\0')
-    {
-      copy_log_base = (char *) envvar_get ("DATABASES");
-      if (copy_log_base == NULL)
-	{
-	  return ER_FAILED;
-	}
-    }
-
-  copy_log_base = realpath (copy_log_base, copy_log_base_buf);
-  snprintf (log_path, PATH_MAX, "%s/%s_%s", copy_log_base, database_name, master_host_name);
 
   snprintf (query_buf, sizeof (query_buf), "INSERT INTO %s "	/* INSERT */
 	    "( db_name, "	/* 1 */
@@ -4736,8 +4975,8 @@ insert_ha_apply_info (char *database_name, char *master_host_name, INT64 databas
 	    "  schema_counter, "	/* 23 */
 	    "  commit_counter, "	/* 24 */
 	    "  fail_counter, "	/* 25 */
-	    "  start_time ) "	/* 26 */
-	    " VALUES ( ?, "	/* 1. db_name */
+	    "  start_time, "	/* 26 */
+	    "  stream_id ) " " VALUES ( ?, "	/* 1. db_name */
 	    "   ?, "		/* 2. db_creation_time */
 	    "   ?, "		/* 3. copied_log_path */
 	    "   ?, "		/* 4. committed_lsa_pageid */
@@ -4762,8 +5001,8 @@ insert_ha_apply_info (char *database_name, char *master_host_name, INT64 databas
 	    "   0, "		/* 23. schema_counter */
 	    "   0, "		/* 24. commit_counter */
 	    "   0, "		/* 25. fail_counter */
-	    "   NULL "		/* 26. start_time */
-	    "   ) ;", CT_HA_APPLY_INFO_NAME);
+	    "   NULL, "		/* 26. start_time */
+	    "   (SELECT last_stream_id FROM CLASS [%s]) " "   ) ;", CT_HA_APPLY_INFO_NAME, CT_HA_APPLY_INFO_NAME);
 
   in_value_idx = 0;
 
@@ -4792,7 +5031,16 @@ insert_ha_apply_info (char *database_name, char *master_host_name, INT64 databas
 
   AU_SAVE_AND_DISABLE (au_save);
 
-  res = db_execute_with_values (query_buf, &result, &query_error, in_value_idx, &in_value[0]);
+  res = db_execute ("UPDATE CLASS [" CT_HA_APPLY_INFO_NAME "] "
+		    "SET last_stream_id = last_stream_id + 1;", &result, &query_error);
+  if (res >= 0)
+    {
+      res = db_query_end (result);
+    }
+  if (res >= 0)
+    {
+      res = db_execute_with_values (query_buf, &result, &query_error, in_value_idx, &in_value[0]);
+    }
   if (res >= 0)
     {
       int error;
@@ -4818,67 +5066,139 @@ insert_ha_apply_info (char *database_name, char *master_host_name, INT64 databas
 }
 
 /*
- * delete_all_slave_ha_apply_info () - delete slave ha apply info
- *   return:
+ * keep_master_ha_apply_info () - keep only the ha apply info of the master, as the one of the log copied on this node
+ *   return: NO_ERROR or error code
+ *   database_name(in):
+ *   master_host_name(in):
+ *   log_path(in): path of the log copied from the master on this node
+ *   master_found(out): whether the database has an ha apply info of the master
+ *
+ * Note: an ha apply info is found by the path of its copied log, <copy log base>/<database name>_<host name>, and the
+ *	 backup of a slave has the copy log base of the backed up node, which can differ from the one of this node. The
+ *	 applied positions in an ha apply info are positions in the log of the master, so they mean the same on every
+ *	 node: the ha apply info of the master is kept and moved to the path of this node. When the backed up node has
+ *	 more than one of the master, after a change of its copy log base, the one applied the furthest is kept.
  */
 static int
-delete_all_slave_ha_apply_info (char *database_name, char *master_host_name)
+keep_master_ha_apply_info (char *database_name, char *master_host_name, char *log_path, bool * master_found)
 {
-#define APPLY_INFO_VALUES	2
 #define QUERY_BUF_SIZE		2048
 
-  int res, au_save;
-  int in_value_idx;
-  char *copy_log_base;
-  char copy_log_base_buf[PATH_MAX];
-  char log_path[PATH_MAX];
-  DB_VALUE in_value[APPLY_INFO_VALUES];
+  int res, error, au_save;
+  char log_name[PATH_MAX];
+  char query_buf[QUERY_BUF_SIZE];
+  DB_VALUE in_value[2];
+  DB_VALUE kept_log_path;
   DB_QUERY_RESULT *result;
   DB_QUERY_ERROR query_error;
-  char query_buf[QUERY_BUF_SIZE];
+  bool found = false;
 
-  copy_log_base = prm_get_string_value (PRM_ID_HA_COPY_LOG_BASE);
-  if (copy_log_base == NULL || *copy_log_base == '\0')
-    {
-      copy_log_base = (char *) envvar_get ("DATABASES");
-      if (copy_log_base == NULL)
-	{
-	  return ER_FAILED;
-	}
-    }
-
-  copy_log_base = realpath (copy_log_base, copy_log_base_buf);
-  snprintf (log_path, PATH_MAX, "%s/%s_%s", copy_log_base, database_name, master_host_name);
-
-  snprintf (query_buf, sizeof (query_buf), "DELETE FROM %s " "WHERE db_name = ? and copied_log_path <> ?",
-	    CT_HA_APPLY_INFO_NAME);
-
-  in_value_idx = 0;
-  /* 1. db_name */
-  db_make_varchar (&in_value[in_value_idx++], 255, database_name, strlen (database_name), LANG_SYS_CODESET,
-		   LANG_SYS_COLLATION);
-
-  /* 2. copied_log_path */
-  db_make_varchar (&in_value[in_value_idx++], 4096, log_path, strlen (log_path), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+  *master_found = false;
+  snprintf (log_name, sizeof (log_name), "%s_%s", database_name, master_host_name);
+  db_make_null (&kept_log_path);
 
   AU_SAVE_AND_DISABLE (au_save);
 
-  res = db_execute_with_values (query_buf, &result, &query_error, in_value_idx, &in_value[0]);
-  if (res >= 0)
+  /* find the ha apply info of the master: the last component of its path is <database name>_<master host name> */
+  snprintf (query_buf, sizeof (query_buf),
+	    "SELECT copied_log_path FROM %s WHERE db_name = ? AND SUBSTRING_INDEX (copied_log_path, '/', -1) = ? "
+	    "ORDER BY committed_lsa_pageid DESC, committed_lsa_offset DESC LIMIT 1", CT_HA_APPLY_INFO_NAME);
+
+  db_make_varchar (&in_value[0], 255, database_name, strlen (database_name), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+  db_make_varchar (&in_value[1], 4096, log_name, strlen (log_name), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+
+  res = db_execute_with_values (query_buf, &result, &query_error, 2, &in_value[0]);
+  if (res < 0)
     {
-      int error;
+      goto end;
+    }
+
+  error = db_query_first_tuple (result);
+  if (error == DB_CURSOR_SUCCESS)
+    {
+      error = db_query_get_tuple_value (result, 0, &kept_log_path);
+      found = (error == NO_ERROR);
+    }
+  else if (error == DB_CURSOR_END)
+    {
+      error = NO_ERROR;
+    }
+  db_query_end (result);
+  if (error != NO_ERROR)
+    {
+      res = error;
+      goto end;
+    }
+
+  /* delete the others: the ha apply info of the other nodes, and the other ones of the master */
+  snprintf (query_buf, sizeof (query_buf), "DELETE FROM %s WHERE db_name = ? AND copied_log_path <> ?",
+	    CT_HA_APPLY_INFO_NAME);
+
+  if (found)
+    {
+      res = db_value_clone (&kept_log_path, &in_value[1]);
+      if (res != NO_ERROR)
+	{
+	  goto end;
+	}
+    }
+  else
+    {
+      db_make_varchar (&in_value[1], 4096, log_path, strlen (log_path), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+    }
+
+  res = db_execute_with_values (query_buf, &result, &query_error, 2, &in_value[0]);
+  db_value_clear (&in_value[1]);
+  if (res < 0)
+    {
+      goto end;
+    }
+
+  error = db_query_end (result);
+  if (error != NO_ERROR)
+    {
+      res = error;
+      goto end;
+    }
+
+  if (found)
+    {
+      /* move the ha apply info of the master, the only one left, to the path of this node */
+      snprintf (query_buf, sizeof (query_buf), "UPDATE %s SET copied_log_path = ? WHERE db_name = ?",
+		CT_HA_APPLY_INFO_NAME);
+
+      db_make_varchar (&in_value[0], 4096, log_path, strlen (log_path), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+      db_make_varchar (&in_value[1], 255, database_name, strlen (database_name), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+
+      res = db_execute_with_values (query_buf, &result, &query_error, 2, &in_value[0]);
+      if (res < 0)
+	{
+	  goto end;
+	}
 
       error = db_query_end (result);
       if (error != NO_ERROR)
 	{
 	  res = error;
+	  goto end;
 	}
     }
 
+  /* the markers of the deleted ha apply info go with it; when no ha apply info is left, all of them go */
+  res = delete_ha_applied_tx_markers (log_path);
+  if (res < 0)
+    {
+      goto end;
+    }
+
+  *master_found = found;
+  res = NO_ERROR;
+
+end:
   AU_RESTORE (au_save);
+  db_value_clear (&kept_log_path);
 
   return res;
-#undef APPLY_INFO_VALUES
 #undef QUERY_BUF_SIZE
 }
 
@@ -4943,12 +5263,14 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
   UTIL_ARG_MAP *arg_map = arg->arg_map;
   DB_DATETIME datetime;
   bool init_ha_catalog;
+  bool master_found;
   int status, error_code;
   char er_msg_file[PATH_MAX];
   char db_creation_time[LINE_MAX];
   char *database_name;
   char *source_state;
   char *master_host_name;
+  char copied_log_path[PATH_MAX];
   const char *mk_path;
   BO_RESTART_ARG restart_arg;
 
@@ -5034,6 +5356,17 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
       return EXIT_SUCCESS;
     }
 
+  /* the ha apply info of the master is written with this path after the restore: make it first, so that a copy log
+   * base that cannot be made fails before anything is restored */
+  error_code = get_copied_log_path (database_name, master_host_name, copied_log_path, sizeof (copied_log_path));
+  if (error_code != NO_ERROR)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      fprintf (stderr,
+	       "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_RESTORESLAVE, RESTORESLAVE_MSG_FAILURE));
+      goto error_exit;
+    }
+
   AU_DISABLE_PASSWORDS ();
   db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
   db_login ("DBA", NULL);
@@ -5078,7 +5411,7 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
 	}
 
       error_code =
-	insert_ha_apply_info (database_name, master_host_name, restart_arg.db_creation,
+	insert_ha_apply_info (database_name, copied_log_path, restart_arg.db_creation,
 			      restart_arg.restart_repl_lsa.pageid, (int) restart_arg.restart_repl_lsa.offset,
 			      restart_arg.restart_committed_lsa.pageid, (int) restart_arg.restart_committed_lsa.offset);
       if (error_code < 0)
@@ -5094,7 +5427,7 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
     }
   else
     {
-      error_code = delete_all_slave_ha_apply_info (database_name, master_host_name);
+      error_code = keep_master_ha_apply_info (database_name, master_host_name, copied_log_path, &master_found);
       if (error_code < 0)
 	{
 	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
@@ -5106,8 +5439,25 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
 	  return EXIT_FAILURE;
 	}
 
+      if (!master_found)
+	{
+	  /* applylogdb of this node finds no ha apply info, so it starts from the end of the copied log */
+	  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_RESTORESLAVE,
+						 RESTORESLAVE_MSG_NO_MASTER_APPLY_INFO), master_host_name);
+	}
     }
-  db_commit_transaction ();
+  error_code = db_commit_transaction ();
+  if (error_code != NO_ERROR)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      fprintf (stderr,
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_RESTORESLAVE,
+			       RESTORESLAVE_MSG_HA_CATALOG_FAIL), db_creation_time,
+	       restart_arg.restart_repl_lsa.pageid, restart_arg.restart_repl_lsa.offset);
+      (void) db_abort_transaction ();
+      db_shutdown ();
+      return EXIT_FAILURE;
+    }
   db_shutdown ();
 
   return EXIT_SUCCESS;
@@ -5674,6 +6024,10 @@ exit:
   fclose (fp);
   return error;
 }
+
+/* the lookup below still steps the version by 1 and indexes the checksums by it (CBRD-28486) */
+static_assert (SYSTEM_METADATA_VERSION == 11500,
+	       "fix upgradedb_process_versioned_scripts () before changing SYSTEM_METADATA_VERSION");
 
 /*
  * upgradedb_load_decoded_script () - load the version -> version + 1 script,

@@ -357,6 +357,8 @@ cas_main_loop (CAS_MAIN_OPS * ops)
 
 	    if (as_info->cur_statement_pooling)
 	      {
+		/* no upload release: the server session keeps them for the driver's re-prepare after
+		 * CAS_ER_STMT_POOLING, and frees them when it ends */
 		hm_srv_handle_free_all (true);
 	      }
 
@@ -385,7 +387,7 @@ cas_main_loop (CAS_MAIN_OPS * ops)
 
 	as_info->transaction_start_time = (time_t) 0;
 	cas_log_write_and_end (0, true, "disconnect");
-	cas_log_write2 (sql_log2_get_filename ());
+	cas_log_write2 ("%s", sql_log2_get_filename ());
 	cas_log_write_and_end (0, false, "STATE idle");
 	cas_log_close (true);
 	cas_slow_log_close ();
@@ -601,6 +603,22 @@ cas_register_signal_handlers (void)
 }
 #endif /* !WINDOWS */
 
+#if !defined(WINDOWS)
+/* the size, in KB, past which the CAS restarts (restart_is_needed ()) */
+static int
+cas_max_process_size (void)
+{
+#if defined(AIX)
+  /* In linux, getsize() returns VSM(55M). but in AIX, getsize() returns vritual meory size for data(900K). so, the
+   * size of cub_cas process exceeds 'psize_at_start * 2' very easily. the linux's rule to restart cub_cas is not suit
+   * for AIX. In AIX, we use 20M as max_process_size. */
+  return (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : 20 * ONE_K;
+#else
+  return (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : (psize_at_start * 10);
+#endif
+}
+#endif /* !WINDOWS */
+
 void
 cas_final (void)
 {
@@ -671,14 +689,7 @@ cas_free (bool from_shutdown_signal)
 	}
     }
 #else /* WINDOWS */
-#if defined(AIX)
-  /* In linux, getsize() returns VSM(55M). but in AIX, getsize() returns vritual meory size for data(900K). so, the
-   * size of cub_cas process exceeds 'psize_at_start * 2' very easily. the linux's rule to restart cub_cas is not suit
-   * for AIX. In AIX, we use 20M as max_process_size. */
-  max_process_size = (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : 20 * ONE_K;
-#else
-  max_process_size = (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : (psize_at_start * 10);
-#endif
+  max_process_size = cas_max_process_size ();
   if (as_info->psize > max_process_size)
     {
 
@@ -889,14 +900,7 @@ restart_is_needed (void)
 #else /* WINDOWS */
   int max_process_size;
 
-#if defined(AIX)
-  /* In linux, getsize() returns VSM(55M). but in AIX, getsize() returns vritual meory size for data(900K). so, the
-   * size of cub_cas process exceeds 'psize_at_start * 2' very easily. the linux's rule to restart cub_cas is not suit
-   * for AIX. In AIX, we use 20M as max_process_size. */
-  max_process_size = (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : 20 * ONE_K;
-#else
-  max_process_size = (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : (psize_at_start * 10);
-#endif
+  max_process_size = cas_max_process_size ();
 
   if (as_info->psize > max_process_size)
     {
@@ -906,6 +910,17 @@ restart_is_needed (void)
     {
       return 0;
     }
+#endif /* !WINDOWS */
+}
+
+/* whether the CAS has grown past 80% of the size that restarts it, measured now: as_info->psize lags a second */
+int
+restart_is_near (void)
+{
+#if defined(WINDOWS)
+  return 0;
+#else /* WINDOWS */
+  return getsize (getpid ()) > cas_max_process_size () / 5 * 4;
 #endif /* !WINDOWS */
 }
 
@@ -1228,6 +1243,19 @@ cas_handle_db_connection (SOCKET client_sock_fd, T_REQ_INFO * req_info,
 	  unset_hang_check_time ();
 	  return -1;
 	}
+    }
+
+  if (!DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (req_info->client_version, PROTOCOL_V13))
+    {
+      char err_msg[1024];
+
+      snprintf (err_msg, sizeof (err_msg), CAS_OLD_DRIVER_ERR_MSG_FMT, as_info->driver_version);
+      cas_info[CAS_INFO_STATUS] = CAS_INFO_STATUS_INACTIVE;
+      net_write_error (client_sock_fd, req_info->client_version, req_info->driver_info, cas_info, cas_info_size,
+		       DBMS_ERROR_INDICATOR, CAS_ER_VERSION, err_msg);
+      cas_log_write_and_end (0, false, "connect db %s user %s url %s - rejected: %s", conn_info->db_name,
+			     conn_info->db_user, conn_info->url, err_msg);
+      return -1;
     }
 
   /* DB connection */

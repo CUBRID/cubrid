@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -198,6 +197,8 @@ namespace cubthread
       virtual std::size_t get_next_core (void);
       // get next core by round robin scheduling (default policy)
       std::size_t get_round_robin_core_hash (void);
+      // get the index into m_cores of the core that core_hash maps to
+      std::size_t get_core_index (std::size_t core_hash) const;
 
       bool begin_task_submission (void);
       void end_task_submission (void);
@@ -666,7 +667,7 @@ namespace cubthread
 	return;
       }
 
-    std::size_t core_index = core_hash % m_cores.size ();
+    std::size_t core_index = get_core_index (core_hash);
     m_cores[core_index]->execute_task (work_arg, options);
 
     end_task_submission ();
@@ -899,7 +900,7 @@ namespace cubthread
 	    ss << statset[index] << std::endl;
 	  }
 
-	_er_log_debug (ARG_FILE_LINE, ss.str ().c_str ());
+	_er_log_debug (ARG_FILE_LINE, "%s", ss.str ().c_str ());
       }
   }
 
@@ -1032,6 +1033,13 @@ namespace cubthread
       }
 
     return index;
+  }
+
+  template <stats_t Stats>
+  std::size_t
+  worker_pool_impl<Stats>::get_core_index (std::size_t core_hash) const
+  {
+    return core_hash % m_cores.size ();
   }
 
   //////////////////////////////////////////////////////////////////////////
@@ -1852,9 +1860,10 @@ namespace cubthread
     // execute task
     m_wrapped_task->execute (*m_context_p);
 
-    after_task_execution ();
-
+    // first, since the slot daemon reads the slot of a published context, which the next call takes away
     unpublish_running_context ();
+
+    after_task_execution ();
 
     // stats: execute task
     stats::time_and_increment (m_stats, stats::id::execute_task);

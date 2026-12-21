@@ -32,6 +32,10 @@ extern int ux_check_connection (void);
 extern int ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_err_msg);
 extern int ux_database_reconnect (void);
 extern int ux_is_database_connected (void);
+extern void ux_reset_executed (void);
+extern bool ux_executed_may_write (void);
+extern void ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle);
+extern void ux_stmt_cache_lend_to_routines (void);
 extern int ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * ne_buf, T_REQ_INFO * req_info,
 		       unsigned int query_seq_num, int replace_rule_idx);
 extern int ux_end_tran (int tran_type, bool reset_con_status, bool ddl_audit_log);
@@ -95,9 +99,9 @@ extern int ux_get_generated_keys (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf
 extern SESSION_ID ux_get_session_id (void);
 extern void ux_set_session_id (const SESSION_ID session_id);
 
-extern int ux_lob_new (int lob_type, T_NET_BUF * net_buf);
-extern int ux_lob_write (DB_VALUE * lob_dbval, int64_t offset, int size, char *data, T_NET_BUF * net_buf);
-extern int ux_lob_read (DB_VALUE * lob_dbval, int64_t offset, int size, T_NET_BUF * net_buf);
+extern int ux_lobfile_new (int lobfile_type, T_NET_BUF * net_buf);
+extern int ux_lobfile_write (DB_VALUE * lobfile_dbval, int64_t offset, int size, char *data, T_NET_BUF * net_buf);
+extern int ux_lobfile_read (DB_VALUE * lobfile_dbval, int64_t offset, int size, T_NET_BUF * net_buf);
 
 extern void ux_stream_reset (void);
 extern bool ux_stream_is_open (void);

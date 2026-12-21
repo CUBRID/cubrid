@@ -508,6 +508,7 @@ broker_shm_initialize_shm_as (T_BROKER_INFO * br_info_p, T_SHM_PROXY * shm_proxy
   shm_as_p->job_queue_size = br_info_p->job_queue_size;
   shm_as_p->job_queue[0].id = 0;	/* initialize max heap */
   shm_as_p->max_prepared_stmt_count = br_info_p->max_prepared_stmt_count;
+  shm_as_p->max_cached_stmt_count = br_info_p->max_cached_stmt_count;
 
   shm_as_p->monitor_hang_flag = br_info_p->monitor_hang_flag;
   shm_as_p->monitor_server_flag = br_info_p->monitor_server_flag;

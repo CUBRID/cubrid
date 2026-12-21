@@ -613,7 +613,7 @@ struct qfile_list_scan_id
   PAGE_PTR curr_pgptr;		/* current page pointer */
   QFILE_TUPLE curr_tpl;		/* current tuple pointer */
   bool keep_page_on_finish;	/* flag; when set, does not free page when scan ends */
-  bool is_read_only;		/* flag; when set, does not latch write */
+  bool is_read_only;		/* false only for a scan that overwrites tuples of its page (WRITE latch) */
   int curr_offset;		/* current page offset */
   int curr_tplno;		/* current tuple number */
   QFILE_TUPLE_RECORD tplrec;	/* used for overflow tuple peeking */
@@ -783,9 +783,11 @@ enum
 					 * variants (joined nodes, a skewed host-var predicate not
 					 * pinned by a unique key): its executions choose among the
 					 * query's plans by fingerprint (bind_variant.h) */
-  LIMIT_GUESS_UNPEEKED = 0x1 << 21	/* CBRD-28454: with HV_PRED_PLAN_UNPEEKED, the plan was charged by a LIMIT
+  LIMIT_GUESS_UNPEEKED = 0x1 << 21,	/* CBRD-28454: with HV_PRED_PLAN_UNPEEKED, the plan was charged by a LIMIT
 					 * the compilation saw no value of; the first execution replans under
 					 * the actual values even when no histogram prices them */
+  INTERNAL_LOB_STREAM_TO_CLIENT = 0x1 << 22	/* the rows go straight to the client: a LOB conversion in the
+						 * output list may come as a stream marker the client reads */
 };
 
 /* the plan choices a LIMIT value decides (pt_recompile_for_limit_optimizations) */

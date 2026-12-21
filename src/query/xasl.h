@@ -257,8 +257,8 @@ struct upddel_class_info
   int needs_pruning;		/* perform partition pruning */
   int has_uniques;		/* whether there are unique constraints */
 
-  int *num_lob_attrs;		/* number of lob attributes for each subclass */
-  int **lob_attr_ids;		/* list of log attribute ids for each subclass */
+  int *num_lobfile_attrs;	/* number of lobfile attributes for each subclass */
+  int **lobfile_attr_ids;	/* list of log attribute ids for each subclass */
 
   int num_extra_assign_reev;	/* no of integers in mvcc_extra_assign_reev */
   int *mvcc_extra_assign_reev;	/* indexes of classes in the select list that are referenced in assignments to the
@@ -419,7 +419,8 @@ struct hashbuild_proc_node
 };
 
 /* common DBLink remote push-sink fields, shared by any DML proc that pushes rows to a remote
- * table via a per-row CCI bind (INSERT SELECT, DELETE + local subquery, UPDATE + local subquery) */
+ * table via a per-row CCI bind (INSERT SELECT, DELETE + local subquery, UPDATE + local subquery,
+ * MERGE + local source) */
 typedef struct remote_dml_sink REMOTE_DML_SINK;
 struct remote_dml_sink
 {
@@ -431,6 +432,8 @@ struct remote_dml_sink
   char *remote_key_col;		/* remote WHERE column the per-row value is compared to, NULL when the proc sends
 				 * no WHERE (INSERT SELECT, and the UPDATE shape that updates every remote row) */
   char *remote_op;		/* comparison operator pushed to the remote WHERE, NULL together with remote_key_col */
+  char *remote_key_cast_type;	/* type name the per-row value is cast to before the remote compares it, NULL to
+				 * send it bare. Not used for a gateway remote. */
   char *remote_using_index;	/* the statement's USING INDEX clause, sent as written, NULL when there is none */
 };
 
@@ -450,9 +453,10 @@ struct update_proc_node
   int num_reev_classes;		/* no of classes involved in mvcc condition and assignment reevaluation */
   int *mvcc_reev_classes;	/* array of indexes into the SELECT list that references pairs of OID - CLASS OID used
 				 * in conditions and assignment reevaluation */
-  /* remote UPDATE + local subquery sink fields (UPDATE remote SET col = (SELECT FROM local)). A local
-   * subquery becomes a bind placeholder; what pt_dblink_dml_is_remote_only_expr accepts is deparsed into
-   * the SET text instead, its value not being computable on this side. */
+  /* remote UPDATE + local subquery sink fields (UPDATE remote SET col = (SELECT FROM local)). A
+   * local subquery becomes a bind placeholder; what pt_dblink_dml_classify_value () tells to be
+   * remote text is deparsed into the SET text instead, its value not being computable on this side.
+   */
   REMOTE_DML_SINK sink;
   char *remote_set_text;	/* SET clause with a placeholder per bound value: "c1 = ?, c2 = c2 + 1" */
   int remote_num_set_binds;	/* placeholders in remote_set_text; that many aptrs supply values, in chain order */
@@ -538,6 +542,20 @@ struct merge_proc_node
   XASL_NODE *update_xasl;	/* XASL for UPDATE part */
   XASL_NODE *insert_xasl;	/* XASL for INSERT part */
   bool has_delete;		/* MERGE statement has DELETE */
+  /* remote MERGE + local source sink fields (MERGE INTO remote USING local). Each source row is
+   * sent as MERGE INTO <table> <target alias> USING (SELECT <p1> AS c1, ...) <source alias>
+   * <remote_clause_text>. <pn> is a "?", or a CAST of it. Bound value n (0-based) is the USING
+   * column c<n + 1>. */
+  REMOTE_DML_SINK sink;
+  char *remote_target_alias;	/* the name the clauses qualify target columns with */
+  char *remote_source_alias;	/* the one-row USING's alias, which qualifies source columns */
+  char *remote_clause_text;	/* "ON (...) WHEN ...", source columns written as <alias>.c<n> */
+  int remote_num_binds;		/* columns of the one-row USING */
+  char **remote_bind_cast;	/* per column: CUBRID remote cast type, NULL for a bare "?" */
+  int *remote_bind_char_len;	/* per column: a CHAR source's length, 0 otherwise. Gateway only */
+  int remote_num_keys;		/* number of ON keys */
+  int *remote_key_pos;		/* per key: 0-based column of the source row the duplicate check
+				 * reads */
 };
 
 typedef struct cte_proc_node CTE_PROC_NODE;
@@ -579,6 +597,7 @@ struct cte_proc_node
 #define XASL_G_ORDER_FREE_ORDERBY   0x2	/* the ORDER BY has every GROUP BY key: it orders the groups whole */
 #define XASL_G_ORDER_KEPT           0x4	/* an output expression reads the groups in their order (a serial, a
 					 * stored routine, ...): the order reaches the result anyway */
+#define XASL_G_ORDER_ASKED          0x8	/* the query asked the groups in key order by an ORDER BY the GROUP BY covers */
 
 #define XASL_G_GRBYNUM_FLAG_SCAN_CONTINUE   0x01
 #define XASL_G_GRBYNUM_FLAG_SCAN_CHECK      0x02
@@ -705,37 +724,82 @@ struct cte_proc_node
 /*
  * CBRD-27583: the terms an ORDERBY_NUM predicate's upper bound comes from (qexec_get_orderbynum_upper_bound):
  * the comparisons of its AND tree's leaves of ORDERBY_NUM () (a constant) with a value, a host variable or an
- * expression, on either side. xasl_orderbynum_upper_bound gives the bound and the relation with the bound on the
- * right, NULL for another term or relation than < and <=. The compiler decides the operand coercion of bound - 1 of
- * each < (xasl_for_each_orderbynum_less_than, in that order), which the stream carries after the predicate with their
+ * expression, on either side. xasl_rownum_comparison gives the bound and the relation with the bound on the
+ * right, NULL for another term, and xasl_orderbynum_upper_bound keeps < and <= of them, while > and >= give a lower
+ * bound (qexec_get_rownum_lower_bound). The compiler decides the operand coercion of bound - 1 of each <
+ * (xasl_for_each_orderbynum_less_than, in that order), which the stream carries after the predicate with their
  * count. The compiler, unpack and the execution pick the terms with these two functions alone, which is why they pick
  * the same terms (unpack checks the count).
  */
 inline REGU_VARIABLE *
-xasl_orderbynum_upper_bound (const PRED_EXPR * pred, REL_OP * op)
+xasl_rownum_comparison (const PRED_EXPR * pred, REL_OP * op)
 {
+  if (pred == NULL || op == NULL)
+    {
+      return NULL;
+    }
+
   if (pred->type != T_EVAL_TERM || pred->pe.m_eval_term.et_type != T_COMP_EVAL_TERM)
     {
       return NULL;
     }
+
   const COMP_EVAL_TERM *term = &pred->pe.m_eval_term.et.et_comp;
-  REGU_VARIABLE *bound = term->rhs;
+  if (term->lhs == NULL || term->rhs == NULL)
+    {
+      /* Unary comparison terms such as R_NULL (IS NULL) or R_EXISTS have rhs == NULL. */
+      return NULL;
+    }
+
+  REGU_VARIABLE *bound_regu = term->rhs;
   *op = term->rel_op;
+
   if (term->lhs->type != TYPE_CONSTANT)
     {
-      /* the bound on the left: the reversed comparison */
+      /* The bound is on the left: normalize to `rownum <op> bound`. */
       if (term->rhs->type != TYPE_CONSTANT)
 	{
 	  return NULL;
 	}
-      bound = term->lhs;
-      *op = *op == R_GT ? R_LT : *op == R_GE ? R_LE : *op == R_LT ? R_GT : *op == R_LE ? R_GE : R_NONE;
+
+      bound_regu = term->lhs;
+      switch (*op)
+	{
+	case R_GT:
+	  *op = R_LT;
+	  break;
+
+	case R_GE:
+	  *op = R_LE;
+	  break;
+
+	case R_LT:
+	  *op = R_GT;
+	  break;
+
+	case R_LE:
+	  *op = R_GE;
+	  break;
+
+	default:
+	  *op = R_NONE;
+	  break;
+	}
     }
-  if (bound->type != TYPE_POS_VALUE && bound->type != TYPE_DBVAL && bound->type != TYPE_INARITH)
+
+  if (bound_regu->type != TYPE_POS_VALUE && bound_regu->type != TYPE_DBVAL && bound_regu->type != TYPE_INARITH)
     {
       return NULL;
     }
-  return *op == R_LT || *op == R_LE ? bound : NULL;
+
+  return bound_regu;
+}
+
+inline REGU_VARIABLE *
+xasl_orderbynum_upper_bound (const PRED_EXPR * pred, REL_OP * op)
+{
+  REGU_VARIABLE *bound_regu = xasl_rownum_comparison (pred, op);
+  return bound_regu != NULL && (*op == R_LT || *op == R_LE) ? bound_regu : NULL;
 }
 
 /* *INDENT-OFF* */
@@ -1393,6 +1457,15 @@ struct xasl_node
 						 * unpack from its domain; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
   int ordbynum_flag;		/* stop or continue ordering? */
+  /* CBRD-28839: an ORDER BY block with a row limit that keeps the output items holding a correlated subquery away
+   * from its sort. outptr_list, what the scan writes and the sort reads, then holds a NULL in the place of each
+   * such item and, after the block's own columns, the columns those items read. Once the sort and the limit are
+   * done, each row left is read back by ordby_post_regu_list (into the slots the items and their subqueries read
+   * and into those of the columns kept as they are) and ordby_post_outptr_list writes the block's list, whose
+   * columns are the ones the block would have written without this (qexec_orderby_post_output ()). Both are NULL
+   * for a block that evaluates all its output at the row. */
+  OUTPTR_LIST *ordby_post_outptr_list;
+  REGU_VARIABLE_LIST ordby_post_regu_list;
 
   VAL_LIST *single_tuple;	/* single tuple result */
 
@@ -1439,6 +1512,7 @@ struct xasl_node
 
   ACCESS_SPEC_TYPE *curr_spec;	/* current spec. node */
   int instnum_flag;		/* stop or continue scan? */
+  DB_BIGINT instnum_lower_bound;	/* instnum_pred is false up to this INST_NUM () (qexec_init_instnum_val) */
 
   SCAN_OPERATION_TYPE scan_op_type;	/* scan type */
   int upd_del_class_cnt;	/* number of classes affected by update or delete (used only in case of UPDATE or

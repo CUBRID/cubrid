@@ -43,6 +43,7 @@ EXPORTS
     da_get
     da_size
     db_2pc_attach_transaction
+    db_2pc_check_heuristic_decision
     db_2pc_prepare_transaction
     db_2pc_prepared_transactions
     db_2pc_start_transaction
@@ -261,6 +262,7 @@ EXPORTS
     db_objlist_free
     db_init_lexer_lineno
     db_open_buffer
+    db_open_buffer_copy
     db_ping_server
     db_push_values
     db_put
@@ -270,6 +272,7 @@ EXPORTS
     db_query_end
     db_query_first_tuple
     db_query_format_attr_name
+    db_query_format_attribute
     db_query_format_class_name
     db_query_format_col_type
     db_query_format_domain

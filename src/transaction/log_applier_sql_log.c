@@ -28,6 +28,7 @@
 #include <libgen.h>
 #include <errno.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "log_applier_sql_log.h"
 #include "system_parameter.h"
 #include "object_primitive.h"
@@ -48,11 +49,19 @@
 #include "mem_block.hpp"
 #include "string_buffer.hpp"
 
+#include <vector>
+
 #define SL_LOG_FILE_MAX_SIZE   \
   (prm_get_integer_value (PRM_ID_HA_SQL_LOG_MAX_SIZE_IN_MB) * 1024 * 1024)
 #define FILE_ID_FORMAT  "%u"
 #define SQL_ID_FORMAT   "%010u"
 #define CATALOG_FORMAT  FILE_ID_FORMAT " | " SQL_ID_FORMAT
+
+/* the explicit conversions a BLOB or CLOB value is written with */
+#define SL_BLOB_PREFIX  "BIT_TO_BLOB(X'"
+#define SL_BLOB_SUFFIX  "')"
+#define SL_CLOB_PREFIX  "CHAR_TO_CLOB("
+#define SL_CLOB_SUFFIX  ")"
 
 typedef struct sl_info SL_INFO;
 struct sl_info
@@ -61,20 +70,48 @@ struct sl_info
   unsigned int last_inserted_sql_id;
 };
 
+/* where an internal LOB value goes in the text of the statement being written */
+typedef struct sl_lob_mark SL_LOB_MARK;
+struct sl_lob_mark
+{
+  size_t offset;		/* the value is written before this byte of the text */
+  const SL_LOB *lob;
+};
+
 SL_INFO sl_Info;
 
 static FILE *log_fp;
 static FILE *catalog_fp;
+/* the workers write SQL log entries concurrently; one entry, the catalog update and the file switch are done
+ * under this lock so that entries do not interleave and no worker writes to a file another one has closed */
+static pthread_mutex_t sl_write_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int sql_log_max_cnt = 0;
 static char sql_log_base_path[PATH_MAX];
 static char sql_catalog_path[PATH_MAX];
 
-static int sl_write_sql (string_buffer & query, string_buffer * select);
-static void sl_print_insert_att_names (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments);
-static void sl_print_insert_att_values (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments);
-static int sl_print_pk (string_buffer & strbuf, SM_CLASS * sm_class, DB_VALUE * key);
+/* the marks of the INSERT or UPDATE being printed, in text order; reserved for every LOB of the row beforehand. One
+ * per thread: the apply workers print their rows in parallel and take sl_write_mutex only to write them */
+/* *INDENT-OFF* */
+static thread_local std::vector<SL_LOB_MARK> sl_lob_marks;
+/* *INDENT-ON* */
+
+static int sl_write_sql (string_buffer & query, string_buffer * select, const SL_LOB_MARK * lob_marks = NULL,
+			 int num_lob_marks = 0);
+static int sl_write_sql_locked (string_buffer & query, string_buffer * select, const SL_LOB_MARK * lob_marks,
+				int num_lob_marks);
+static int sl_reserve_lob_marks (int num_lobs);
+static const SL_LOB *sl_find_lob (const SL_LOB * lobs, int num_lobs, int att_order);
+static void sl_mark_lob (string_buffer & strbuf, const SL_LOB * lob);
+static size_t sl_lob_sql_length (const SL_LOB * lob);
+static void sl_write_lob (FILE * fp, const SL_LOB * lob);
+static void sl_print_insert_att_names (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments,
+				       const SL_LOB * lobs, int num_lobs);
+static void sl_print_insert_att_values (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments,
+					const SL_LOB * lobs, int num_lobs);
+static int sl_print_repl_key (string_buffer & strbuf, SM_CLASS * sm_class, DB_VALUE * key);
 static void sl_print_midxkey (string_buffer & strbuf, SM_ATTRIBUTE ** attributes, const DB_MIDXKEY * midxkey);
-static void sl_print_update_att_set (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments);
+static void sl_print_update_att_set (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments,
+				     const SL_LOB * lobs, int num_lobs);
 static void sl_print_att_value (string_buffer & strbuf, const char *att_name, OBJ_TEMPASSIGN ** assignments,
 				int num_assignments);
 static DB_VALUE *sl_find_att_value (const char *att_name, OBJ_TEMPASSIGN ** assignments, int num_assignments);
@@ -102,7 +139,7 @@ sl_print_select (string_buffer & strbuf, SM_CLASS * sm_class, DB_VALUE * key)
 {
   strbuf ("SELECT * FROM [%s] WHERE ", sm_ch_name ((MOBJ) sm_class));
 
-  if (sl_print_pk (strbuf, sm_class, key) != NO_ERROR)
+  if (sl_print_repl_key (strbuf, sm_class, key) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -218,13 +255,13 @@ sl_init (const char *db_name, const char *repl_log_path)
 }
 
 static int
-sl_print_pk (string_buffer & strbuf, SM_CLASS * sm_class, DB_VALUE * key)
+sl_print_repl_key (string_buffer & strbuf, SM_CLASS * sm_class, DB_VALUE * key)
 {
   DB_MIDXKEY *midxkey;
-  SM_ATTRIBUTE *pk_att;
-  SM_CLASS_CONSTRAINT *pk_cons = classobj_find_class_primary_key (sm_class);
+  SM_ATTRIBUTE *key_att;
+  SM_CLASS_CONSTRAINT *key_cons = classobj_find_cons_replication_key (sm_class->constraints);
 
-  if (pk_cons == NULL || pk_cons->attributes == NULL || pk_cons->attributes[0] == NULL)
+  if (key_cons == NULL || key_cons->attributes == NULL || key_cons->attributes[0] == NULL)
     {
       return ER_FAILED;
     }
@@ -232,12 +269,12 @@ sl_print_pk (string_buffer & strbuf, SM_CLASS * sm_class, DB_VALUE * key)
   if (DB_VALUE_TYPE (key) == DB_TYPE_MIDXKEY)
     {
       midxkey = db_get_midxkey (key);
-      sl_print_midxkey (strbuf, pk_cons->attributes, midxkey);
+      sl_print_midxkey (strbuf, key_cons->attributes, midxkey);
     }
   else
     {
-      pk_att = pk_cons->attributes[0];
-      strbuf ("\"%s\"=", pk_att->header.name);
+      key_att = key_cons->attributes[0];
+      strbuf ("\"%s\"=", key_att->header.name);
       db_value_printer printer (strbuf);
       printer.describe_value (key);
     }
@@ -245,39 +282,253 @@ sl_print_pk (string_buffer & strbuf, SM_CLASS * sm_class, DB_VALUE * key)
   return NO_ERROR;
 }
 
-static void
-sl_print_insert_att_names (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments)
+/*
+ * sl_find_lob - the internal LOB of the row for the attribute that is not assigned in the template, if it is one
+ */
+static const SL_LOB *
+sl_find_lob (const SL_LOB * lobs, int num_lobs, int att_order)
 {
-  if (num_assignments > 0)
+  for (int i = 0; i < num_lobs; i++)
     {
-      strbuf ("\"%s\"", assignments[0]->att->header.name);
+      if (lobs[i].att_order == att_order)
+	{
+	  return &lobs[i];
+	}
     }
-  for (int i = 1; i < num_assignments; i++)
+
+  return NULL;
+}
+
+static int
+sl_reserve_lob_marks (int num_lobs)
+{
+  sl_lob_marks.clear ();
+
+  /* *INDENT-OFF* */
+  try
     {
-      strbuf (", \"%s\"", assignments[i]->att->header.name);
+      /* sl_mark_lob () then never allocates */
+      sl_lob_marks.reserve (num_lobs);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_lobs * sizeof (SL_LOB_MARK));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
+
+  return NO_ERROR;
+}
+
+/*
+ * sl_mark_lob - mark where sl_write_sql () writes an internal LOB value into the text being printed
+ */
+static void
+sl_mark_lob (string_buffer & strbuf, const SL_LOB * lob)
+{
+  SL_LOB_MARK mark = { strbuf.len (), lob };
+
+  assert (sl_lob_marks.size () < sl_lob_marks.capacity ());
+  sl_lob_marks.push_back (mark);
+}
+
+/*
+ * sl_lob_introducer - the charset introducer describe_value () gives a CLOB of the same codeset
+ */
+static const char *
+sl_lob_introducer (const SL_LOB * lob)
+{
+  const char *introducer = NULL;
+
+  if (lob->codeset != LANG_SYS_CODESET)
+    {
+      introducer = lang_charset_introducer (lob->codeset);
+    }
+
+  return (introducer != NULL) ? introducer : "";
+}
+
+/*
+ * sl_lob_sql_length - the length of the text sl_write_lob () writes for an internal LOB value
+ */
+static size_t
+sl_lob_sql_length (const SL_LOB * lob)
+{
+  const void *chunk = lob->head;
+  const char *data, *quote;
+  int length;
+  size_t sql_length;
+
+  if (lob->type == DB_TYPE_BLOB)
+    {
+      /* a hex digit for every 4 bits */
+      return strlen (SL_BLOB_PREFIX) + (size_t) ((lob->length + 3) / 4) + strlen (SL_BLOB_SUFFIX);
+    }
+
+  /* the bytes in quotes, every quote in them doubled */
+  sql_length = strlen (SL_CLOB_PREFIX) + strlen (sl_lob_introducer (lob)) + 2 + (size_t) lob->length
+    + strlen (SL_CLOB_SUFFIX);
+  while ((data = lob->read (&chunk, &length)) != NULL)
+    {
+      for (quote = (const char *) memchr (data, '\'', length); quote != NULL;
+	   quote = (const char *) memchr (quote + 1, '\'', data + length - (quote + 1)))
+	{
+	  sql_length++;
+	}
+    }
+
+  return sql_length;
+}
+
+/*
+ * sl_write_lob - write an internal LOB value as sl_print_value () prints it, one chunk at a time
+ */
+static void
+sl_write_lob (FILE * fp, const SL_LOB * lob)
+{
+  static const char hex_digits[] = "0123456789abcdef";
+  const void *chunk = lob->head;
+  const char *data, *start, *quote;
+  int length, hex_length;
+  char hex[4096];
+  DB_BIGINT nibbles;
+
+  if (lob->type == DB_TYPE_BLOB)
+    {
+      fputs (SL_BLOB_PREFIX, fp);
+      /* a hex digit for every 4 bits; the last one holds the high half of a byte when the length ends inside it */
+      nibbles = (lob->length + 3) / 4;
+      hex_length = 0;
+      while (nibbles > 0 && (data = lob->read (&chunk, &length)) != NULL)
+	{
+	  for (int i = 0; i < length && nibbles > 0; i++)
+	    {
+	      hex[hex_length++] = hex_digits[((unsigned char) data[i]) >> 4];
+	      if (--nibbles > 0)
+		{
+		  hex[hex_length++] = hex_digits[((unsigned char) data[i]) & 0x0f];
+		  nibbles--;
+		}
+	      if (hex_length > (int) sizeof (hex) - 2)
+		{
+		  fwrite (hex, sizeof (char), hex_length, fp);
+		  hex_length = 0;
+		}
+	    }
+	}
+      fwrite (hex, sizeof (char), hex_length, fp);
+      fputs (SL_BLOB_SUFFIX, fp);
+      return;
+    }
+
+  fputs (SL_CLOB_PREFIX, fp);
+  fputs (sl_lob_introducer (lob), fp);
+  fputc ('\'', fp);
+  while ((data = lob->read (&chunk, &length)) != NULL)
+    {
+      /* double every quote, as describe_data () does */
+      start = data;
+      while ((quote = (const char *) memchr (start, '\'', data + length - start)) != NULL)
+	{
+	  fwrite (start, sizeof (char), quote - start + 1, fp);
+	  fputc ('\'', fp);
+	  start = quote + 1;
+	}
+      fwrite (start, sizeof (char), data + length - start, fp);
+    }
+  fputc ('\'', fp);
+  fputs (SL_CLOB_SUFFIX, fp);
+}
+
+static void
+sl_print_insert_att_names (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments,
+			   const SL_LOB * lobs, int num_lobs)
+{
+  const SL_LOB *lob;
+  bool is_first = true;
+
+  for (int i = 0; i < num_assignments; i++)
+    {
+      lob = NULL;
+      if (assignments[i] == NULL && (lob = sl_find_lob (lobs, num_lobs, i)) == NULL)
+	{
+	  continue;
+	}
+      if (!is_first)
+	{
+	  strbuf (", ");
+	}
+      is_first = false;
+      strbuf ("\"%s\"", (lob != NULL) ? lob->att_name : assignments[i]->att->header.name);
+    }
+}
+
+/*
+ * sl_print_value - print a value as SQL that assigns it to its column when the SQL log is replayed
+ *
+ * Note: a BLOB or CLOB value is printed as an explicit conversion, BIT_TO_BLOB (X'..') or CHAR_TO_CLOB ('..'):
+ *       describe_value () prints a BLOB as BLOB'..', which the parser does not accept, and a CLOB as a bare string.
+ */
+static void
+sl_print_value (string_buffer & strbuf, db_value_printer & printer, const DB_VALUE * value)
+{
+  switch (DB_VALUE_TYPE (value))
+    {
+    case DB_TYPE_BLOB:
+      strbuf (SL_BLOB_PREFIX);
+      printer.describe_data (value);
+      strbuf (SL_BLOB_SUFFIX);
+      break;
+
+    case DB_TYPE_CLOB:
+      strbuf (SL_CLOB_PREFIX);
+      printer.describe_value (value);
+      strbuf (SL_CLOB_SUFFIX);
+      break;
+
+    default:
+      printer.describe_value (value);
+      break;
     }
 }
 
 static void
-sl_print_insert_att_values (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments)
+sl_print_insert_att_values (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments,
+			    const SL_LOB * lobs, int num_lobs)
 {
   db_value_printer printer (strbuf);
+  const SL_LOB *lob;
+  bool is_first = true;
 
-  if (num_assignments > 0)
+  for (int i = 0; i < num_assignments; i++)
     {
-      printer.describe_value (assignments[0]->variable);
-    }
-
-  for (int i = 1; i < num_assignments; i++)
-    {
-      strbuf += ',';
-      printer.describe_value (assignments[i]->variable);
+      lob = NULL;
+      if (assignments[i] == NULL && (lob = sl_find_lob (lobs, num_lobs, i)) == NULL)
+	{
+	  continue;
+	}
+      if (!is_first)
+	{
+	  strbuf += ',';
+	}
+      is_first = false;
+      if (lob != NULL)
+	{
+	  sl_mark_lob (strbuf, lob);
+	}
+      else
+	{
+	  sl_print_value (strbuf, printer, assignments[i]->variable);
+	}
     }
 }
 
 /*
  * sl_print_sql_midxkey - print midxkey in the following format.
  *    key1=value1 AND key2=value2 AND ...
+ *
+ * Note: a NULL key value is printed as "key IS NULL", since "key=NULL" matches no row. An RK of a UNIQUE index needs
+ *       only one NOT NULL key column, so its other key columns can be NULL.
  */
 static void
 sl_print_midxkey (string_buffer & strbuf, SM_ATTRIBUTE ** attributes, const DB_MIDXKEY * midxkey)
@@ -294,6 +545,12 @@ sl_print_midxkey (string_buffer & strbuf, SM_ATTRIBUTE ** attributes, const DB_M
 	}
 
       pr_midxkey_get_element_nocopy (midxkey, i, &value, &prev_i_index, &prev_i_ptr);
+      if (DB_IS_NULL (&value))
+	{
+	  strbuf ("\"%s\" IS NULL", attributes[i]->header.name);
+	  continue;
+	}
+
       strbuf ("\"%s\"=", attributes[i]->header.name);
       db_value_printer printer (strbuf);
 
@@ -328,15 +585,18 @@ sl_print_att_value (string_buffer & strbuf, const char *att_name, OBJ_TEMPASSIGN
 }
 
 static void
-sl_print_update_att_set (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments)
+sl_print_update_att_set (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments,
+			 const SL_LOB * lobs, int num_lobs)
 {
   db_value_printer printer (strbuf);
+  const SL_LOB *lob;
   bool is_first = true;
 
   for (int i = 0; i < num_assignments; i++)
     {
-      /* a column the master's UPDATE reused was not assigned (CBRD-27230) */
-      if (assignments[i] == NULL)
+      /* a column the master's UPDATE reused (CBRD-27230) is not assigned, nor is an internal LOB, which is in lobs */
+      lob = NULL;
+      if (assignments[i] == NULL && (lob = sl_find_lob (lobs, num_lobs, i)) == NULL)
 	{
 	  continue;
 	}
@@ -345,20 +605,40 @@ sl_print_update_att_set (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, 
 	  strbuf (", ");
 	}
       is_first = false;
-      strbuf ("\"%s\"=", assignments[i]->att->header.name);
-      printer.describe_value (assignments[i]->variable);
+      if (lob != NULL)
+	{
+	  strbuf ("\"%s\"=", lob->att_name);
+	  sl_mark_lob (strbuf, lob);
+	}
+      else
+	{
+	  strbuf ("\"%s\"=", assignments[i]->att->header.name);
+	  sl_print_value (strbuf, printer, assignments[i]->variable);
+	}
     }
 }
 
+/*
+ * sl_write_insert_sql - write the INSERT of a row
+ *   inst_tp(in): the row, but its internal LOBs
+ *   key(in): the row's replication key
+ *   lobs(in): the row's internal LOBs, written from the applier's chunks
+ *   num_lobs(in):
+ */
 int
-sl_write_insert_sql (DB_OTMPL * inst_tp, DB_VALUE * key)
+sl_write_insert_sql (DB_OTMPL * inst_tp, DB_VALUE * key, const SL_LOB * lobs, int num_lobs)
 {
   string_buffer insert_strbuf;
 
+  if (sl_reserve_lob_marks (num_lobs) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
   insert_strbuf ("INSERT INTO [%s](", sm_ch_name ((MOBJ) (inst_tp->class_)));
-  sl_print_insert_att_names (insert_strbuf, inst_tp->assignments, inst_tp->nassigns);
+  sl_print_insert_att_names (insert_strbuf, inst_tp->assignments, inst_tp->nassigns, lobs, num_lobs);
   insert_strbuf (") VALUES (");
-  sl_print_insert_att_values (insert_strbuf, inst_tp->assignments, inst_tp->nassigns);
+  sl_print_insert_att_values (insert_strbuf, inst_tp->assignments, inst_tp->nassigns, lobs, num_lobs);
   insert_strbuf (");");
 
   string_buffer select_strbuf;
@@ -368,7 +648,7 @@ sl_write_insert_sql (DB_OTMPL * inst_tp, DB_VALUE * key)
       return ER_FAILED;
     }
 
-  if (sl_write_sql (insert_strbuf, &select_strbuf) != NO_ERROR)
+  if (sl_write_sql (insert_strbuf, &select_strbuf, sl_lob_marks.data (), (int) sl_lob_marks.size ()) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -376,8 +656,15 @@ sl_write_insert_sql (DB_OTMPL * inst_tp, DB_VALUE * key)
   return NO_ERROR;
 }
 
+/*
+ * sl_write_update_sql - write the UPDATE of a row
+ *   inst_tp(in): the row, but its internal LOBs
+ *   key(in): the row's replication key
+ *   lobs(in): the row's internal LOBs, written from the applier's chunks
+ *   num_lobs(in):
+ */
 int
-sl_write_update_sql (DB_OTMPL * inst_tp, DB_VALUE * key)
+sl_write_update_sql (DB_OTMPL * inst_tp, DB_VALUE * key, const SL_LOB * lobs, int num_lobs)
 {
   int result;
 
@@ -386,10 +673,15 @@ sl_write_update_sql (DB_OTMPL * inst_tp, DB_VALUE * key)
       /* ordinary tables */
       string_buffer update_strbuf;
 
+      if (sl_reserve_lob_marks (num_lobs) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+
       update_strbuf ("UPDATE [%s] SET ", sm_ch_name ((MOBJ) (inst_tp->class_)));
-      sl_print_update_att_set (update_strbuf, inst_tp->assignments, inst_tp->nassigns);
+      sl_print_update_att_set (update_strbuf, inst_tp->assignments, inst_tp->nassigns, lobs, num_lobs);
       update_strbuf (" WHERE ");
-      if (sl_print_pk (update_strbuf, inst_tp->class_, key) != NO_ERROR)
+      if (sl_print_repl_key (update_strbuf, inst_tp->class_, key) != NO_ERROR)
 	{
 	  return ER_FAILED;
 	}
@@ -402,7 +694,7 @@ sl_write_update_sql (DB_OTMPL * inst_tp, DB_VALUE * key)
 	  return ER_FAILED;
 	}
 
-      return sl_write_sql (update_strbuf, &select_strbuf);
+      return sl_write_sql (update_strbuf, &select_strbuf, sl_lob_marks.data (), (int) sl_lob_marks.size ());
     }
   else
     {
@@ -444,7 +736,7 @@ sl_write_delete_sql (char *class_name, MOBJ mclass, DB_VALUE * key)
   string_buffer delete_strbuf;
 
   delete_strbuf ("DELETE FROM [%s] WHERE ", class_name);
-  if (sl_print_pk (delete_strbuf, (SM_CLASS *) mclass, key) != NO_ERROR)
+  if (sl_print_repl_key (delete_strbuf, (SM_CLASS *) mclass, key) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -522,11 +814,38 @@ sl_write_statement_sql (char *class_name, char *db_user, int item_type, const ch
   return NO_ERROR;
 }
 
+/*
+ * sl_write_sql - write one applied change as SQL text to the SQL log file (only with ha_enable_sql_logging)
+ *   query(in): the text of the statement
+ *   select(in): the SELECT that verifies its row, or NULL
+ *   lob_marks(in): the internal LOB values written into the text, in text order
+ *   num_lob_marks(in):
+ */
 static int
-sl_write_sql (string_buffer & query, string_buffer * select)
+sl_write_sql (string_buffer & query, string_buffer * select, const SL_LOB_MARK * lob_marks, int num_lob_marks)
+{
+  int error;
+
+  pthread_mutex_lock (&sl_write_mutex);
+  error = sl_write_sql_locked (query, select, lob_marks, num_lob_marks);
+  pthread_mutex_unlock (&sl_write_mutex);
+
+  return error;
+}
+
+/*
+ * sl_write_sql_locked() - sl_write_sql with sl_write_mutex held
+ *
+ * Note:
+ *   The lock is needed because the apply workers run in parallel and may write entries at the same time.
+ */
+static int
+sl_write_sql_locked (string_buffer & query, string_buffer * select, const SL_LOB_MARK * lob_marks, int num_lob_marks)
 {
   time_t curr_time;
+  struct tm curr_tm;
   char time_buf[20];
+  size_t query_length, offset;
 
   assert (query.get_buffer () != NULL);
 
@@ -538,12 +857,21 @@ sl_write_sql (string_buffer & query, string_buffer * select)
 	}
     }
 
+  /* localtime_r: the apply workers and the coordinator run in parallel, and localtime's static result is shared by
+   * every caller in the process, not only by the writers that hold sl_write_mutex */
   curr_time = time (NULL);
-  strftime (time_buf, sizeof (time_buf), "%Y-%m-%d %H:%M:%S", localtime (&curr_time));
+  localtime_r (&curr_time, &curr_tm);
+  strftime (time_buf, sizeof (time_buf), "%Y-%m-%d %H:%M:%S", &curr_tm);
+
+  query_length = query.len ();
+  for (int i = 0; i < num_lob_marks; i++)
+    {
+      query_length += sl_lob_sql_length (lob_marks[i].lob);
+    }
 
   /* -- datetime | sql_id | is_ddl | select length | query length */
   fprintf (log_fp, "-- %s | %u | %zu | %zu\n", time_buf, ++sl_Info.last_inserted_sql_id,
-	   (select == NULL) ? 0 : select->len (), query.len ());
+	   (select == NULL) ? 0 : select->len (), query_length);
 
   /* print select for verifying data consistency */
   if (select != NULL)
@@ -554,8 +882,16 @@ sl_write_sql (string_buffer & query, string_buffer * select)
       fputc ('\n', log_fp);
     }
 
-  /* print SQL query */
-  fwrite (query.get_buffer (), sizeof (char), query.len (), log_fp);
+  /* print SQL query, with every internal LOB value at its mark */
+  offset = 0;
+  for (int i = 0; i < num_lob_marks; i++)
+    {
+      assert (offset <= lob_marks[i].offset && lob_marks[i].offset <= query.len ());
+      fwrite (query.get_buffer () + offset, sizeof (char), lob_marks[i].offset - offset, log_fp);
+      sl_write_lob (log_fp, lob_marks[i].lob);
+      offset = lob_marks[i].offset;
+    }
+  fwrite (query.get_buffer () + offset, sizeof (char), query.len () - offset, log_fp);
   fputc ('\n', log_fp);
 
   fflush (log_fp);
@@ -627,7 +963,11 @@ sl_open_next_file (FILE * old_fp)
 
   if (sl_write_catalog () != NO_ERROR)
     {
-      fclose (new_fp);
+      /* fopen above may have failed as well */
+      if (new_fp != NULL)
+	{
+	  fclose (new_fp);
+	}
       return NULL;
     }
 

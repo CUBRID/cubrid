@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -36,6 +35,7 @@
 
 namespace parallel_query
 {
+
   worker_manager::worker_manager()
     : m_active_tasks (0),
       m_reserved_workers (0),

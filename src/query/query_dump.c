@@ -1164,6 +1164,10 @@ qdump_data_type_string (DB_TYPE type)
       return "MULTISET";
     case DB_TYPE_SEQUENCE:
       return "SEQUENCE";
+    case DB_TYPE_BFILE:
+      return "BFILE";
+    case DB_TYPE_CFILE:
+      return "CFILE";
     case DB_TYPE_BLOB:
       return "BLOB";
     case DB_TYPE_CLOB:
@@ -2036,6 +2040,16 @@ qdump_arith_opcode_name (OPERATOR_TYPE opcode)
       return "T_DEFAULT";
     case T_LIST_DBS:
       return "T_LIST_DBS";
+    case T_BIT_TO_BFILE:
+      return "T_BIT_TO_BFILE";
+    case T_BFILE_TO_BIT:
+      return "T_BFILE_TO_BIT";
+    case T_CHAR_TO_CFILE:
+      return "T_CHAR_TO_CFILE";
+    case T_CFILE_TO_CHAR:
+      return "T_CFILE_TO_CHAR";
+    case T_LOBFILE_LENGTH:
+      return "T_LOBFILE_LENGTH";
     case T_BIT_TO_BLOB:
       return "T_BIT_TO_BLOB";
     case T_BLOB_TO_BIT:
@@ -2058,6 +2072,10 @@ qdump_arith_opcode_name (OPERATOR_TYPE opcode)
       return "T_ESTIMATED_DATA_LENGTH";
     case T_ESTIMATED_DATA_FREE:
       return "T_ESTIMATED_DATA_FREE";
+    case T_CLASS_LAST_ANALYZED_BY_OID:
+      return "T_CLASS_LAST_ANALYZED_BY_OID";
+    case T_CLASS_STATS_STRATEGY_BY_OID:
+      return "T_CLASS_STATS_STRATEGY_BY_OID";
     case T_SENSITIVITY_LABEL_GRADE_LEVEL:
       return "T_SENSITIVITY_LABEL_GRADE_LEVEL";
     case T_EVALUATE_VARIABLE:
@@ -2970,6 +2988,12 @@ qdump_print_xasl (xasl_node * xasl_p)
       fprintf (foutput, "\n");
     }
 
+  if (xasl_p->ordby_post_outptr_list)
+    {
+      qdump_print_outlist ("outptr list after order by", xasl_p->ordby_post_outptr_list);
+      fprintf (foutput, "\n");
+    }
+
   if (xasl_p->spec_list)
     {
       fprintf (foutput, "-->access spec:");
@@ -3203,6 +3227,33 @@ qdump_print_xasl (xasl_node * xasl_p)
 	  fprintf (foutput, "\n---->insert:");
 	  qdump_print_insert_proc_node (&xasl_p->proc.merge.insert_xasl->proc.insert);
 	  fprintf (foutput, "\n");
+	}
+      if (xasl_p->proc.merge.sink.is_remote)
+	{
+	  MERGE_PROC_NODE *merge_p = &xasl_p->proc.merge;
+	  int i;
+
+	  /* the remote sink of a MERGE with a local source, without the connection's password */
+	  fprintf (foutput, "\n---->remote sink: table %s, target alias %s, source alias %s, %d binds:",
+		   merge_p->sink.table_name ? merge_p->sink.table_name : "(null)",
+		   merge_p->remote_target_alias ? merge_p->remote_target_alias : "(null)",
+		   merge_p->remote_source_alias ? merge_p->remote_source_alias : "(null)", merge_p->remote_num_binds);
+	  for (i = 0; i < merge_p->remote_num_binds && merge_p->remote_bind_cast != NULL; i++)
+	    {
+	      fprintf (foutput, " c%d %s", i + 1, merge_p->remote_bind_cast[i] ? merge_p->remote_bind_cast[i] : "?");
+	      if (merge_p->remote_bind_char_len != NULL && merge_p->remote_bind_char_len[i] > 0)
+		{
+		  fprintf (foutput, " (gateway char %d)", merge_p->remote_bind_char_len[i]);
+		}
+	    }
+	  /* a key's position is a source row column, one of the bound ones */
+	  fprintf (foutput, ", %d keys at source column", merge_p->remote_num_keys);
+	  for (i = 0; i < merge_p->remote_num_keys && merge_p->remote_key_pos != NULL; i++)
+	    {
+	      fprintf (foutput, " %d", merge_p->remote_key_pos[i] + 1);
+	    }
+	  fprintf (foutput, "\n---->remote clauses: %s\n",
+		   merge_p->remote_clause_text ? merge_p->remote_clause_text : "(null)");
 	}
       break;
 

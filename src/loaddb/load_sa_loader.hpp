@@ -73,7 +73,7 @@ namespace cubload
 void ldr_sa_load (cubload::load_args *args, int *status, volatile bool *interrupted);
 
 /* log functions */
-void print_log_msg (int verbose, const char *fmt, ...);
+void print_log_msg (int verbose, const char *fmt, ...) __attribute__ ((format (printf, 2, 3)));
 
 void ldr_increment_err_total ();
 void ldr_increment_fails ();

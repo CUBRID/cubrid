@@ -375,9 +375,11 @@ trace_event_log_start (THREAD_ENTRY * thread_p, const char *log_name, const char
     }
   else
     {
+      size_t len;
+
       gettimeofday (&tv, NULL);
-      snprintf (time_array + strftime (time_array, 128, "%m/%d/%y %H:%M:%S", er_tm_p), 255, ".%03ld",
-		tv.tv_usec / 1000);
+      len = strftime (time_array, sizeof (time_array), "%m/%d/%y %H:%M:%S", er_tm_p);
+      snprintf (time_array + len, sizeof (time_array) - len, ".%03ld", tv.tv_usec / 1000);
     }
 
   fprintf (log_Fp, "%s - %s\n", time_array, log_name);

@@ -55,6 +55,7 @@ set(COMPAT_SOURCES
   ${COMPAT_DIR}/db_old.c
   ${COMPAT_DIR}/db_query.c
   ${COMPAT_DIR}/db_set.c
+  ${COMPAT_DIR}/db_stmt_cache.cpp
   ${COMPAT_DIR}/db_temp.c
   ${COMPAT_DIR}/db_value_printer.cpp
   ${COMPAT_DIR}/db_vdb.c
@@ -310,6 +311,7 @@ set(OBJECT_SOURCES
   ${OBJECT_DIR}/object_printer.cpp
   ${OBJECT_DIR}/object_print_util.cpp
   ${OBJECT_DIR}/object_representation.c
+  ${BASE_DIR}/replication_key.c
   ${OBJECT_DIR}/object_template.c
   ${OBJECT_DIR}/quick_fit.c
   ${OBJECT_DIR}/schema_class_truncator.cpp
@@ -480,6 +482,18 @@ if(UNIX)
   list(APPEND BASE_SOURCES ${BASE_DIR}/dynamic_load.c)
   list(APPEND TRANSACTION_SOURCES ${TRANSACTION_DIR}/log_applier_sql_log.c)
   list(APPEND TRANSACTION_SOURCES ${TRANSACTION_DIR}/log_applier.c)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_coordinator.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_task_queue.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_result_queue.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_inflight.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_gate.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_pending.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_worker.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_worker_context.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_wset_label.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_stat.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_stat_store.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_stat_print.cpp)
   list(APPEND STORAGE_SOURCES ${STORAGE_DIR}/es_owfs.c)
   SET_SOURCE_FILES_PROPERTIES(
     ${EXECUTABLES_DIR}/checksumdb.c
