@@ -79,7 +79,7 @@ MASTER_NOT_RUNNING_RE = re.compile(
     r'^\s*\+\+\s+cubrid\s+master\s+(?:is not running\.|\(이\)가 수행되고 있지 않습니다\.)',
     re.M,
 )
-SERVER_ENTRY_RE = re.compile(r'^\s*Server\s+(\S+)\s+\(rel\s+[^\n]*?,\s*pid\s+(\d+)\)', re.M)
+SERVER_ENTRY_RE = re.compile(r'^\s*(?:HA-)?Server\s+(\S+)\s+\(rel\s+[^\n]*?,\s*pid\s+(\d+)\)', re.M)
 
 
 def master_not_running(output):

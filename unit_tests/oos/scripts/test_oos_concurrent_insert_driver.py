@@ -119,10 +119,19 @@ class DriverChecks(unittest.TestCase):
         self.assertTrue(driver.master_not_running('@ cubrid server status\n++ cubrid master is not running.\n'))
         self.assertTrue(driver.master_not_running('@ cubrid server status\n++ cubrid master (이)가 수행되고 있지 않습니다.\n'))
         self.assertFalse(driver.master_not_running('@ cubrid server status\n Server other (rel 11, pid 7)\n'))
-        self.assertEqual(driver.running_servers(' Server a (rel 11, pid 3)\n Server b (rel 11, pid 9)\n'),
-                         [('a', 3), ('b', 9)])
+        self.assertFalse(driver.master_not_running('@ cubrid server status\n HA-Server other (rel 11, pid 7)\n'))
+        self.assertEqual(
+            driver.running_servers(' Server a (rel 11, pid 3)\n HA-Server b (rel 11, pid 9)\n'),
+            [('a', 3), ('b', 9)],
+        )
 
-    def _run_master_cleanup_case(self, master_initially_running, other_server_running=False, fail_start=False):
+    def _run_master_cleanup_case(
+        self,
+        master_initially_running,
+        other_server_running=False,
+        fail_start=False,
+        other_server_prefix='Server',
+    ):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'log/coredump').mkdir(parents=True)
@@ -143,7 +152,7 @@ class DriverChecks(unittest.TestCase):
                     if state['server_running']:
                         lines.append(f' Server db (rel 11, pid {os.getpid()})')
                     if other_server_running:
-                        lines.append(' Server otherdb (rel 11, pid 99)')
+                        lines.append(f' {other_server_prefix} otherdb (rel 11, pid 99)')
                     return result, '\n'.join(lines) + '\n'
                 if name == 'start':
                     state['master_running'] = True
@@ -188,6 +197,16 @@ class DriverChecks(unittest.TestCase):
     def test_preserves_master_when_other_server_running(self):
         rc, calls, summary = self._run_master_cleanup_case(
             master_initially_running=False, other_server_running=True)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(('stop-master', ['cub_commdb', '-A']), calls)
+        self.assertNotIn('master_stopped', summary)
+
+    def test_preserves_master_when_other_ha_server_running(self):
+        rc, calls, summary = self._run_master_cleanup_case(
+            master_initially_running=False,
+            other_server_running=True,
+            other_server_prefix='HA-Server',
+        )
         self.assertEqual(rc, 0)
         self.assertNotIn(('stop-master', ['cub_commdb', '-A']), calls)
         self.assertNotIn('master_stopped', summary)
