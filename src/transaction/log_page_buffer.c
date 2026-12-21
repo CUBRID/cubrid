@@ -7490,11 +7490,13 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
   int flushed_page_cnt = 0, vdes;
   bool detailed_logging = prm_get_bool_value (PRM_ID_LOG_CHKPT_DETAILED);
   bool bestspace_busy = false;
+  bool log_cs_entered;		/* whether this function holds its own LOG_CS entry; the caller may hold one too */
   // *INDENT-OFF*
   log_system_tdes::map_func mapper;
   // *INDENT-ON*
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
 #if defined(SERVER_MODE)
   if (BO_IS_SERVER_RESTARTED () && log_Gl.run_nxchkpt_atpageid == NULL_PAGEID)
@@ -7557,6 +7559,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_EXIT (thread_p);
+  log_cs_entered = false;
 
   detailed_er_log ("logpb_checkpoint: call logtb_reflect_global_unique_stats_to_btree()\n");
   if (logtb_reflect_global_unique_stats_to_btree (thread_p) != NO_ERROR)
@@ -7591,6 +7594,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
     }
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
   if (LSA_ISNULL (&tmp_chkpt.redo_lsa))
     {
@@ -7822,6 +7826,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_EXIT (thread_p);
+  log_cs_entered = false;
 
   /*
    * Record the checkpoint address on every volume header
@@ -7859,6 +7864,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
   /*
    * If the log archives are not needed for any normal undos and redos,
@@ -7977,7 +7983,9 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   /* ******** */
 error_cannot_chkpt:
-  if (!LOG_CS_OWN_WRITE_MODE (thread_p))
+  /* do not check LOG_CS_OWN_WRITE_MODE (): it is also true when only the caller holds LOG_CS, as log_final () does, and
+   * the exit below would then release the entry of the caller */
+  if (!log_cs_entered)
     {
       LOG_CS_ENTER (thread_p);
     }
