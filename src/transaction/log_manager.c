@@ -423,6 +423,7 @@ static void log_abort_task_execute (cubthread::entry &thread_ref, LOG_TDES &tdes
 static cubthread::daemon *log_Clock_daemon = NULL;
 static cubthread::daemon *log_Checkpoint_daemon = NULL;
 static cubthread::daemon *log_Remove_log_archive_daemon = NULL;
+static std::atomic_bool log_Remove_log_archive_has_been_requested = {false};
 static cubthread::daemon *log_Check_ha_delay_info_daemon = NULL;
 
 static cubthread::daemon *log_Flush_daemon = NULL;
@@ -11251,6 +11252,8 @@ log_wakeup_remove_log_archive_daemon ()
 {
   if (log_Remove_log_archive_daemon)
     {
+      /* the daemon drops a wakeup that comes while it runs: the flag makes it run again */
+      log_Remove_log_archive_has_been_requested = true;
       log_Remove_log_archive_daemon->wakeup ();
     }
 }
@@ -11432,8 +11435,14 @@ class log_remove_log_archive_daemon_task : public cubthread::entry_task
 	}
       else
 	{
-	  // remove all unnecessary logs
-	  logpb_remove_archive_logs_exceed_limit (&thread_ref, 0);
+	  // remove all unnecessary logs. a wakeup that came while this ran was dropped, and what it was for (a new
+	  // archive, or archives that a checkpoint released) may come after the run read the log header: run again
+	  do
+	    {
+	      log_Remove_log_archive_has_been_requested = false;
+	      logpb_remove_archive_logs_exceed_limit (&thread_ref, 0);
+	    }
+	  while (log_Remove_log_archive_has_been_requested);
 	}
     }
 };

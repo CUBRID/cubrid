@@ -7950,6 +7950,13 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 	    }
 
 	  logpb_flush_header (thread_p);	/* Yes, one more time, to get rid of archives */
+
+#if defined(SERVER_MODE)
+	  /* the archive removal daemon runs when a new archive is made, and also every
+	   * remove_log_archive_interval_in_secs seconds when that is not 0. wake it for the archives released here:
+	   * after the writes stop, no new archive may come to wake it. */
+	  log_wakeup_remove_log_archive_daemon ();
+#endif /* SERVER_MODE */
 	}
     }
 
