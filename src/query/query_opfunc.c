@@ -685,6 +685,19 @@ end:
 }
 
 /*
+ * qdata_copy_tuple_desc_to_tuple () - assemble the row whose descriptor returned QPROC_TPLDESCR_RETRY_BIG_REC
+ *   return: NO_ERROR, or ER_code
+ *
+ * The descriptor collected every value of the row before it retried, so the row is not evaluated a second time.
+ */
+int
+qdata_copy_tuple_desc_to_tuple (THREAD_ENTRY * thread_p, QFILE_TUPLE_DESCRIPTOR * tuple_desc_p,
+				qfile_tuple_value_type_list * type_list, qfile_tuple_record * tuple_record_p)
+{
+  return qdata_copy_values_to_tuple (thread_p, tuple_desc_p->f_valp, tuple_desc_p->f_cnt, type_list, tuple_record_p);
+}
+
+/*
  * qdata_copy_values_to_tuple () - assemble n values into the (growable) private tuple buffer of tuple_record_p
  *   return: NO_ERROR, or ER_code
  */

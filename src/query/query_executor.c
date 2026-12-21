@@ -1641,8 +1641,11 @@ qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 		}
 	    }
 
-	  if ((qdata_copy_valptr_list_to_tuple (thread_p, xasl->outptr_list, &xasl_state->vd, &xasl->list_id->type_list,
-						tplrec) != NO_ERROR))
+	  /* a BIG record: the descriptor holds the whole row, so it is not evaluated again (a CHAR_TO_CLOB staged once) */
+	  if ((tpldescr_status == QPROC_TPLDESCR_RETRY_BIG_REC
+	       ? qdata_copy_tuple_desc_to_tuple (thread_p, &xasl->list_id->tpl_descr, &xasl->list_id->type_list, tplrec)
+	       : qdata_copy_valptr_list_to_tuple (thread_p, xasl->outptr_list, &xasl_state->vd,
+						  &xasl->list_id->type_list, tplrec)) != NO_ERROR)
 	    {
 	      /* the columns after a SET-type value are computed here, not by the descriptor */
 	      if (!qexec_defer_update_row (thread_p, xasl))
