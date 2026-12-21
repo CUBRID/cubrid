@@ -573,6 +573,19 @@ set_tests_properties(test_oos_real_vacuum_reclaim_hold
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
+# When vacuum cannot log the OOS reclaim intent of a relocated row, the abort restores the row's forward record, and no
+# INSERT may have taken its slot (CBRD-28820, CBRD-27858). Fault injection 800002
+# (FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL) fails the intent once per vacuum worker, so the case uses one worker.
+add_test(NAME test_oos_real_vacuum_intent_fail
+  COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumIntentFail.*
+)
+# A release build has no fault injection and skips the case. ctest then reports it as skipped, not passed.
+set_tests_properties(test_oos_real_vacuum_intent_fail
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_FAULT_INJECTION_IDS=800002;CUBRID_VACUUM_WORKER_COUNT=1"
+    SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]"
+)
+
 # test_oos_update_reuse_server updates rows of user tables, which a SERVER_MODE binary booted without a client cannot
 # create; this fixture creates them in unittestdb in standalone mode (CBRD-27230).
 add_test(NAME oos_setup_update_reuse_tables
