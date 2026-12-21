@@ -10865,9 +10865,9 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	       * that query alone and every row not matched would be inserted into its class. With an UPDATE clause the
 	       * target is rewritten as a derived table below: it is updated through it if there is no INSERT clause, and
 	       * mq_translate_merge () refuses the statement if there is one. The message is the one mq_translate_merge ()
-	       * gives, not the MULTIPLE_INSERT_TARGETS of INSERT, so that every MERGE into such a view is refused with the
-	       * same message. It names the view of more than one query, or the first view if the rewrite comes from a
-	       * spec of more than one class. */
+	       * gives, not the MULTIPLE_INSERT_TARGETS of INSERT, so that every MERGE with an INSERT clause into such a
+	       * view is refused with the same message. It names the view of more than one query, or the first view if the
+	       * rewrite comes from a spec of more than one class. */
 	      assert (vclass_entity != NULL);
 	      PT_ERRORmf (parser, *spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VCLASS_NOT_UPDATABLE,
 			  db_get_class_name ((rewrite_entity != NULL ? rewrite_entity : vclass_entity)->info.name.db_object));
