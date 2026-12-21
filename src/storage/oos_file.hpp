@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,8 +30,10 @@
 
 struct oos_record_header
 {
-  INT64 total_data_length;	/* total length of user data across all chunks (excluding OOS headers) */
-  int chunk_index;		/* 0-based index of this chunk in the chain */
+  INT64 total_data_length;	/* total length of user data across all chunks (excluding OOS headers); for an internal
+				 * LOB chain, the value's length before compression, not the bytes its chunks hold */
+  int chunk_index;		/* 0 at the head, one more at each chunk toward the tail; an internal LOB chain
+				 * skips the indexes its compressed units leave unused */
   OID next_chunk_oid;		/* OID of next chunk, or NULL OID if this is the last */
   LOG_LSA next_chunk_stamp;	/* identity stamp the next chunk carries, or NULL_LSA if this is the last.
 				 * Chains are written tail first, so it is known when this link is written.
@@ -223,9 +224,10 @@ extern int oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbas
 
 /* ---- Incremental chain writer ----------------------------------------------------------------
  *
- * Builds the same chunk chain as oos_insert () without the whole value in memory.  Chunks come TAIL-FIRST, so
- * each header is stamped with the already-written next chunk's OID and the last one inserted is the head.  Each
- * is published for replication as a standalone record; the chunk count must be known up front.
+ * Builds the same chunk chain as oos_insert () without the whole value in memory, except that
+ * oos_chain_insert_skip_to () can leave chunk indexes unused, as an internal LOB chain does.  Chunks come TAIL-FIRST,
+ * so each header is stamped with the already-written next chunk's OID and the last one inserted is the head.  Each
+ * is published for replication as a standalone record; the chunk indexes must be known up front.
  */
 struct oos_chain_writer
 {
@@ -239,9 +241,12 @@ using OOS_CHAIN_WRITER = struct oos_chain_writer;
 
 /* Usable payload bytes in one chunk (the chain header is already excluded). */
 extern int oos_chain_max_chunk_payload (void);
-/* total_chunks: how many chunks the value will be split into (>= 1). */
-extern void oos_chain_insert_begin (const VFID &oos_vfid, INT64 total_data_length, int total_chunks,
+/* index_count: the chunk indexes of the chain are below it (>= 1); the first chunk inserted takes the highest. */
+extern void oos_chain_insert_begin (const VFID &oos_vfid, INT64 total_data_length, int index_count,
 				    OOS_CHAIN_WRITER &writer);
+/* The next chunk inserted takes chunk_index, which may not be above the next index; the indexes skipped stay unused
+ * (an internal LOB unit that compression shortened). */
+extern int oos_chain_insert_skip_to (OOS_CHAIN_WRITER &writer, int chunk_index);
 /* Inserts the next chunk (tail-first order) and returns its OID; identity_stamp_out (optional) receives the
  * chunk's identity stamp, and the head chunk's is the one the OOS inline stub must carry. */
 extern int oos_chain_insert_next (THREAD_ENTRY *thread_p, OOS_CHAIN_WRITER &writer, oos_buffer chunk, OID &oid,
@@ -323,7 +328,8 @@ struct oos_reader
   OID prev;			/* the chunk before `current`, which must still link to it */
   LOG_LSA prev_identity_stamp;
   int chunk_consumed;		/* bytes already returned from current chunk's payload */
-  int next_index;		/* expected chunk_index of `current` (0 at head) */
+  int prev_index;		/* chunk_index of `prev`, -1 while `current` is the head: `current` must carry a
+				 * higher one, not always the next (an internal LOB chain skips indexes) */
 };
 using OOS_READER = struct oos_reader;
 

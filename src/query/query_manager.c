@@ -131,6 +131,14 @@ struct qmgr_temp_file_list
   int count;
 };
 
+/* the query execution info of tdes kept while a stored procedure called in a query runs a query */
+typedef struct qmgr_outer_query_exec_info QMGR_OUTER_QUERY_EXEC_INFO;
+struct qmgr_outer_query_exec_info
+{
+  INT64 start_time;
+  INT64 deadline;
+};
+
 /*
  * Global query table variable used to keep track of query entries and
  * the anchor for the out of space in the temp vol WFG.
@@ -186,7 +194,8 @@ static XASL_NODE *qmgr_find_leaf (XASL_NODE * xasl);
 static QFILE_LIST_ID *qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_stream,
 					  int xasl_stream_size, int dbval_count, const DB_VALUE * dbvals_p,
 					  QUERY_FLAG flag, QMGR_QUERY_ENTRY * query_p, QMGR_TRAN_ENTRY * tran_entry_p);
-static void qmgr_reset_query_exec_info (int tran_index);
+static void qmgr_get_query_exec_info (int tran_index, QMGR_OUTER_QUERY_EXEC_INFO * outer_info);
+static void qmgr_reset_query_exec_info (int tran_index, const QMGR_OUTER_QUERY_EXEC_INFO * outer_info);
 static bool qmgr_is_list_cache_entry_held_by_other_query (QMGR_TRAN_ENTRY * tran_entry_p,
 							  const QMGR_QUERY_ENTRY * query_p,
 							  const QFILE_LIST_CACHE_ENTRY * list_ent);
@@ -1541,6 +1550,7 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   DB_VALUE *dbval;
   HL_HEAPID old_pri_heap_id;
   char *data;
+  QMGR_OUTER_QUERY_EXEC_INFO outer_info;
 #endif
   int i;
   DB_VALUE_ARRAY params;
@@ -1576,6 +1586,10 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 #endif
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+#if defined (SERVER_MODE)
+  /* keep the execution info of the outer statement, given back at end */
+  qmgr_get_query_exec_info (tran_index, &outer_info);
+#endif
 
   saved_is_stats_on = perfmon_server_is_stats_on (thread_p);
 
@@ -1876,19 +1890,8 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
 	  /* update the cache entry for the result associated with the used parameter values (DB_VALUE array) if there
 	   * is, or make new one
-	   * in case list_ht_no is less than 0,
-	   *     the cache is not found and should be newly added (surely list_cache_entry_p is null)
-	   * in case list_ht_no is not less than 0 and list_cache_entry_p is null
-	   *     the cache entry is found but the entry is used by other transaction
 	   */
-	  if (list_cache_entry_p && xasl_cache_entry_p->list_ht_no < 0)
-	    {
-	      assert (false);
-	    }
-
-	  list_cache_entry_p =
-	    qfile_update_list_cache_entry (thread_p, xasl_cache_entry_p->list_ht_no, &params, list_id_p,
-					   xasl_cache_entry_p);
+	  list_cache_entry_p = qfile_update_list_cache_entry (thread_p, &params, list_id_p, xasl_cache_entry_p);
 
 	  if (list_cache_entry_p == NULL)
 	    {
@@ -1962,7 +1965,7 @@ end:
     }
 
 #if defined (SERVER_MODE)
-  qmgr_reset_query_exec_info (tran_index);
+  qmgr_reset_query_exec_info (tran_index, &outer_info);
 #endif
 
   if (params.vals)
@@ -2098,6 +2101,7 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   HL_HEAPID old_pri_heap_id;
   char *data;
   int i;
+  QMGR_OUTER_QUERY_EXEC_INFO outer_info;
 #endif
   DB_VALUE *dbvals_p;
   QMGR_QUERY_ENTRY *query_p;
@@ -2167,6 +2171,10 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   /* Make an query entry */
   /* mark that this transaction is running a query */
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+#if defined (SERVER_MODE)
+  /* keep the execution info of the outer statement, given back at end */
+  qmgr_get_query_exec_info (tran_index, &outer_info);
+#endif
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
 #if defined(ENABLE_SYSTEMTAP)
@@ -2282,7 +2290,7 @@ end:
     }
 
 #if defined (SERVER_MODE)
-  qmgr_reset_query_exec_info (tran_index);
+  qmgr_reset_query_exec_info (tran_index, &outer_info);
 #endif
 
   return list_id_p;
@@ -3971,6 +3979,31 @@ qmgr_get_temp_file_membuf_pages (QMGR_TEMP_FILE * temp_file_p)
 
 #if defined (SERVER_MODE)
 /*
+ * qmgr_get_query_exec_info () - get query_start_time and the deadline of tdes
+ *   return: void
+ *   tran_index(in):
+ *   outer_info(out): the execution info of the statement running now, or of none
+ */
+static void
+qmgr_get_query_exec_info (int tran_index, QMGR_OUTER_QUERY_EXEC_INFO * outer_info)
+{
+  LOG_TDES *tdes_p;
+
+  tdes_p = LOG_FIND_TDES (tran_index);
+  assert (tdes_p != NULL);
+  if (tdes_p != NULL)
+    {
+      outer_info->start_time = tdes_p->query_start_time;
+      outer_info->deadline = tdes_p->query_timeout;
+    }
+  else
+    {
+      outer_info->start_time = 0;
+      outer_info->deadline = 0;
+    }
+}
+
+/*
  * qmgr_set_query_exec_info_to_tdes () - calculate timeout and set to transaction
  *                                     descriptor
  *   return: void
@@ -4024,12 +4057,13 @@ qmgr_set_query_exec_info_to_tdes (int tran_index, int query_timeout, const XASL_
 }
 
 /*
- * qmgr_reset_query_exec_info () - reset query_start_time and xasl_id of tdes
+ * qmgr_reset_query_exec_info () - reset xasl_id of tdes and give back query_start_time and the deadline
  *   return: void
  *   tran_index(in):
+ *   outer_info(in): the execution info saved when the query started
  */
 static void
-qmgr_reset_query_exec_info (int tran_index)
+qmgr_reset_query_exec_info (int tran_index, const QMGR_OUTER_QUERY_EXEC_INFO * outer_info)
 {
   LOG_TDES *tdes_p;
 
@@ -4037,13 +4071,13 @@ qmgr_reset_query_exec_info (int tran_index)
   assert (tdes_p != NULL);
   if (tdes_p != NULL)
     {
-      /* a query run by a DDL hands tranlist back to the DDL */
-      tdes_p->query_start_time = tdes_p->ddl_start_time;
+      /* A query run by a DDL or by a stored procedure called in a query hands tranlist back to the outer statement */
+      tdes_p->query_start_time = outer_info->start_time;
       XASL_ID_SET_NULL (&tdes_p->xasl_id);
       /* Hand the deadline to the commit path, which runs after this reset and lets it wait for the
        * 2PC decisions longer than its built-in bound when more than that is left. */
       tdes_p->last_query_deadline = tdes_p->query_timeout;
-      tdes_p->query_timeout = 0;
+      tdes_p->query_timeout = outer_info->deadline;
     }
 }
 #endif
@@ -4216,6 +4250,9 @@ qmgr_dblink_add_conn_handle (THREAD_ENTRY * thread_p, int conn_handle, char *con
 
   dblink_conn_entry->conn_info.conn_handle = conn_handle;
   dblink_conn_entry->conn_info.xa_unsupported = false;
+  /* filled by the first phase insert or by a scan of _db_global_tran: until then NULL, so a use before that is
+   * caught by the OID_ISNULL guard of find_row () */
+  OID_SET_NULL (&dblink_conn_entry->conn_info.global_tran_oid);
   dblink_conn_entry->is_2pc_participant = set_participant;
   dblink_conn_entry->has_uncommitted_dml = false;
 
