@@ -32,27 +32,22 @@
 #include "system_parameter.h"
 #include "dbtype.h"
 #include "lock_table.h"		// lock_to_lockmode_string
-
 #if defined (SERVER_MODE)
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
 #include "px_scan_trace_handler.hpp"
 #include "px_query_executor.hpp"
 #include "query_hash_lookup.hpp"	// HASH_LOOKUP_INFO
 #endif // SERVER_MODE
-
 #include "xasl.h"
 #include "xasl_aggregate.hpp"
 #include "xasl_predicate.hpp"
-
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "expr_compile.h"
 #include "query_opfunc.h"
 #endif
-
 #include "subquery_cache.h"
 #include "query_hash_join.h"
 #include "memoize.hpp"
-
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 

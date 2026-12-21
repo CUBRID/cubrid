@@ -1145,7 +1145,6 @@ eval_is_hash_lookup_subquery (const XASL_NODE * subquery)
  * Reason:
  *   - The list's column count is known only after the subquery executes: the unpacked list_id has no type list.
  *   - hash_lookup_prepare () decides by the comparison.
- *   - A PX hash join worker evaluates no term with a subquery: plan_generation.c keeps it out of the join's predicates.
  */
 STATIC_INLINE bool
 eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID * list_id)
@@ -1170,8 +1169,7 @@ eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID *
  * Steps:
  *   Step 1: leave a subquery no hash lookup term reads, a term that looks nothing up by equality, or a subquery
  *           eval_is_hash_lookup_subquery () refuses.
- *   Step 2: leave a subquery that has not executed, an empty list, or one eval_is_hash_lookup_candidate () refuses by
- *           its column count.
+ *   Step 2: leave a subquery that has not executed, an empty list, or a list of more than one column.
  *   Step 3: build the hash (hash_lookup_prepare ()); a comparison hash_lookup_comparable () refuses gets a table with
  *           no hash, which the lookups read the list through.
  */

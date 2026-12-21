@@ -28,8 +28,8 @@
  *   - A value the hash cannot take as its comparison compares it (a conversion that fails, a type left out) sends that
  *     lookup, or the whole execution, back to reading the list.
  *
- * Only an uncorrelated subquery's list is hashed (eval_is_hash_lookup_candidate ()), and one that executes again builds
- * its table again.
+ * Only an uncorrelated subquery's list is hashed (eval_is_hash_lookup_candidate ()), and its table stays through the
+ * subquery's later executions until the clear of the subquery's XASL.
  */
 
 #include "config.h"
@@ -70,6 +70,7 @@ struct hash_lookup_table
 /* the hash of a value: the comparisons and the values it takes */
 static bool hash_lookup_type (DB_TYPE type);
 static bool hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value, unsigned int *hash_key);
+static bool hash_lookup_comparable (const DOMAIN_COMPARE *compare);
 
 /* a node's table */
 static int hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_LIST_ID *list_id,
@@ -121,7 +122,7 @@ hash_lookup_type (DB_TYPE type)
  * Reason:
  *   A string brought to an ENUM's codeset is left out: hash_lookup_key () converts by conv and target alone.
  */
-bool
+static bool
 hash_lookup_comparable (const DOMAIN_COMPARE *compare)
 {
   if (compare == NULL)
@@ -430,9 +431,6 @@ hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table)
  *   - A table made by an earlier execution stays until the clear of the subquery's XASL frees it
  *     (hash_lookup_destroy ()): an uncorrelated subquery's list holds the same values.
  *   - A comparison the hash does not answer gets a table with no hash table (hash_lookup_create_table ()).
- *
- * Steps:
- *   Step 1: the table.
  */
 int
 hash_lookup_prepare (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *list_id, const DOMAIN_COMPARE *compare)
@@ -453,7 +451,6 @@ hash_lookup_prepare (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID 
       return NO_ERROR;
     }
 
-  /* Step 1: the table */
   if (info->table == NULL)
     {
       return hash_lookup_create_table (thread_p, info, list_id, compare);

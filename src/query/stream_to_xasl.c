@@ -5986,14 +5986,12 @@ stx_build_alsm_eval_term (THREAD_ENTRY * thread_p, char *ptr, ALSM_EVAL_TERM * a
     {
       return ptr;
     }
-
   /* CBRD-27583: 0 none, or 1 and the item's domain and the elements' */
   ptr = or_unpack_int (ptr, &tmp);
   if (tmp == 0)
     {
       return ptr;
     }
-
   TP_DOMAIN *prune_domain = NULL, *prune_element = NULL;
   ptr = stx_unpack_domain (thread_p, ptr, &prune_domain);
   ptr = stx_unpack_domain (thread_p, ptr, &prune_element);

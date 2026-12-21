@@ -92,9 +92,6 @@ struct hash_lookup_info
   HASH_LOOKUP_STATS stats;	/* the subquery's hash's trace */
 };
 
-/* the comparisons the hash answers for */
-extern bool hash_lookup_comparable (const DOMAIN_COMPARE *compare);
-
 /* the hash: built as the subquery's execution ends (eval_hash_lookup_prepare ()), then found by each lookup */
 extern int hash_lookup_prepare (THREAD_ENTRY *thread_p, xasl_node *subquery, qfile_list_id *list_id,
 				const DOMAIN_COMPARE *compare);
