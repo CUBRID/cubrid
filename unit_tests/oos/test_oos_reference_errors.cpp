@@ -309,6 +309,53 @@ TEST (OosReferenceErrors, SkippingPendingStubsStillRejectsMalformedStub)
   EXPECT_TRUE (refs.empty ());
 }
 
+TEST (OosReferenceErrors, ReferencesRejectCorruptedStubContent)
+{
+  // The field boundaries are intact and the head OID is readable; only the packed kind and length are invalid.
+  const DB_BIGINT corrupted_lengths[] =
+  {
+    0,
+    (DB_BIGINT) DB_MAX_STRING_LENGTH + 1,
+    (DB_BIGINT) (((UINT64) OR_OOS_KIND_RESERVED << OR_OOS_KIND_SHIFT) | 100)
+  };
+  const bool skip_options[] = { false, true };
+  for (const DB_BIGINT corrupted_length : corrupted_lengths)
+    {
+      SCOPED_TRACE (corrupted_length);
+      alignas (MAX_ALIGNMENT) char bytes[256];
+      RECDES record;
+      make_record (bytes, 2, record);
+      // Corrupt the second stub, after the first reference was collected.
+      char *stub = bytes + OR_MVCC_REP_SIZE + OR_CHN_SIZE + 3 * OR_INT_SIZE + OR_OOS_INLINE_SIZE;
+      OR_PUT_BIGINT (stub + OR_OID_SIZE, &corrupted_length);
+      for (const bool skip_pending_stubs : skip_options)
+	{
+	  HEAP_OOS_REFERENCE_VECTOR refs;
+	  expect_malformed_stub_error ([&]
+	  {
+	    return heap_recdes_get_oos_references (nullptr, &record, refs, skip_pending_stubs);
+	  });
+	  EXPECT_TRUE (refs.empty ());
+	}
+    }
+}
+
+TEST (OosReferenceErrors, PendingOnlyRecordHasNoReferences)
+{
+  alignas (MAX_ALIGNMENT) char bytes[256];
+  RECDES record;
+  make_record (bytes, 1, record);
+  OR_PUT_OID (bytes + OR_MVCC_REP_SIZE + OR_CHN_SIZE + 2 * OR_INT_SIZE, &oid_Null_oid);
+  HEAP_OOS_REFERENCE_VECTOR refs;
+  er_clear ();
+  EXPECT_EQ (heap_recdes_get_oos_references (nullptr, &record, refs, true), NO_ERROR);
+  EXPECT_EQ (er_errid (), NO_ERROR);
+  EXPECT_TRUE (refs.empty ());
+  // In a finalized record a NULL head OID is corruption.
+  expect_malformed_stub_error ([&] { return heap_recdes_get_oos_references (nullptr, &record, refs, false); });
+  EXPECT_TRUE (refs.empty ());
+}
+
 TEST (OosReferenceErrors, EagerCleanupReturnsMalformedStubError)
 {
   alignas (MAX_ALIGNMENT) char good_bytes[256];

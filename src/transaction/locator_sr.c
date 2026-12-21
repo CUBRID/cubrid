@@ -11020,8 +11020,11 @@ xlocator_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, int num_ignor
 	    else if (resolved_area != NULL && thread_p->internal_lob_adopts_locators
 		     && heap_recdes_contains_oos (&resolved_recdes))
 	      {
-		/* standalone loaddb drops a row whose insert it ignores; the chains it adopted go with it */
+		/* standalone loaddb drops a row whose insert it ignores; the chains it adopted go with it. A failure to
+		 * collect them must not replace the insert error. */
+		er_stack_push ();
 		(void) heap_recdes_get_oos_references (thread_p, &resolved_recdes, orphan_refs);
+		er_stack_pop ();
 		COPY_OID (&orphan_class_oid, &lob_class_oid);
 	      }
 	  }
