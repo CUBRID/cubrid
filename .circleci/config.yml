@@ -38,10 +38,27 @@ jobs:
     <<: *defaults
     environment:
       MAKEFLAGS: -j2
+      # Fail at once if anything in this job still tries to fetch over SSH.
+      GIT_SSH_COMMAND: "false"
     
     steps:
+      # The image's OpenSSH 5.3 offers only Diffie-Hellman key exchanges and ssh-rsa (SHA-1)
+      # signatures, which GitHub no longer accepts, so clone over HTTPS instead of SSH.
+      - run:
+          name: Check out over HTTPS
+          command: git config --global url."https://github.com/".insteadOf "git@github.com:"
       - checkout:
           path: cubrid
+      - run:
+          name: Drop the checkout step's URL rewrites
+          command: |
+            # The checkout step rewrites https://github.com to SSH, which the image's OpenSSH
+            # cannot use with GitHub; drop the rewrites so the build's git clone of lz4 uses HTTPS.
+            for scope in --global --local; do
+              { git -C cubrid config $scope --name-only --get-regexp '^url\..*\.insteadof$' || true; } | while read -r key; do
+                git -C cubrid config $scope --unset-all "$key"
+              done
+            done
       - run:
           name: Build
           command: scl enable devtoolset-8 -- /entrypoint.sh build
