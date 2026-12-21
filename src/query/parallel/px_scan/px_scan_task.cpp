@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -100,6 +99,9 @@ namespace parallel_scan
     thread_ref.conn_entry = m_parent_thread_p->conn_entry;
     thread_ref.tran_index = m_parent_thread_p->tran_index;
     thread_ref.on_trace = m_parent_thread_p->on_trace;
+    /* ;plan detail: trace_handler::add_expr_compile_dump () reports this clone's compiled programs only under it, and
+     * the worker's entry starts with it off (CBRD-28748); finalize () turns it off again for the next task */
+    thread_ref.trace_plan_detail = m_parent_thread_p->trace_plan_detail;
 
     /* the worker keeps its own statistics whenever anyone reads them, trace or not; finalize () hands them over */
     if (perfmon_parallel_stats_needed (&thread_ref))
@@ -203,11 +205,9 @@ namespace parallel_scan
 		    return err_code;
 		  }
 		/* the heap step of a bitmap heap scan keeps its page while the block takes a row only where the main thread
-		 * found the block may (qexec_open_scan (): the innermost scan, no subquery run for each row). A lookup
-		 * under the leaf keeps none: the walker would read its next leaf with the page held */
-		m_scan_id->s.isid.keep_heap_page = (m_orig_xasl != nullptr && m_orig_xasl->spec_list != nullptr
-						    && m_orig_xasl->spec_list->s_id.s.isid.keep_heap_page
-						    && ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN));
+		 * found the block may (qexec_open_scan (): the innermost scan, no subquery run for each row) */
+		m_scan_id->s.isid.bitmap_keep_page = (m_orig_xasl != nullptr && m_orig_xasl->spec_list != nullptr
+						      && m_orig_xasl->spec_list->s_id.s.isid.bitmap_keep_page);
 		m_slot_iterator.set_filter_keeps_page (!qexec_block_waits_per_row (m_xasl));
 		/* the leaf walker drains every key's OIDs through the scan's OID buffer, covering or not */
 		err_code = scan_index_alloc_oid_buffer (&m_scan_id->s.isid);
@@ -582,6 +582,8 @@ namespace parallel_scan
 	m_trace_handler->add_px_stats (thread_ref.m_px_stats);
       }
     perfmon_destroy_parallel_stats (&thread_ref);
+    /* the worker goes back to the pool: the next task sets its own (initialize ()) */
+    thread_ref.trace_plan_detail = false;
 
     return NO_ERROR;
   }
@@ -616,12 +618,15 @@ namespace parallel_scan
     if (m_uses_xasl_clone)
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = xcache_find_xasl_id_for_execute (&thread_ref, &m_query_entry->xasl_id, &m_xasl_cache_entry, &m_xasl_clone);
+	/* the entry the main thread executes, not a lookup by XASL_ID: a recompile of the query while it runs leaves the
+	 * XASL_ID to another plan, whose node of the same id this worker would scan (CBRD-28655) */
+	err_code = xcache_clone_fixed_entry (&thread_ref, m_query_entry->xasl_ent, &m_xasl_clone);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
 	    return err_code;
 	  }
+	m_xasl_cache_entry = m_query_entry->xasl_ent;
 	m_xasl = xasl_find_by_id (m_xasl_clone.xasl, m_xasl_id);
 	if (m_xasl == nullptr)
 	  {
@@ -634,8 +639,10 @@ namespace parallel_scan
     else
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = stx_map_stream_to_xasl (&thread_ref, &m_xasl_tree, false, main_thread_p->xasl_unpack_info_ptr->packed_xasl,
-					   main_thread_p->xasl_unpack_info_ptr->packed_size, &m_xasl_unpack_info);
+	/* the query's stream, not the main thread's unpack info pointer: that names whatever the main thread unpacks at
+	 * the moment, such as a partition expression the pruning frees right after (CBRD-28602) */
+	err_code = stx_map_stream_to_xasl (&thread_ref, &m_xasl_tree, false, m_query_entry->xasl_unpack_info->packed_xasl,
+					   m_query_entry->xasl_unpack_info->packed_size, &m_xasl_unpack_info);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
@@ -649,6 +656,25 @@ namespace parallel_scan
 	    return ER_FAILED;
 	  }
 	pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
+      }
+
+    /* which output columns stream is decided per execution on the main thread's XASL; follow it, set or cleared */
+    if (m_orig_xasl != nullptr && m_orig_xasl->outptr_list != nullptr && m_xasl->outptr_list != nullptr)
+      {
+	REGU_VARIABLE_LIST src = m_orig_xasl->outptr_list->valptrp;
+	REGU_VARIABLE_LIST dst = m_xasl->outptr_list->valptrp;
+
+	for (; src != nullptr && dst != nullptr; src = src->next, dst = dst->next)
+	  {
+	    if (REGU_VARIABLE_IS_FLAGED (&src->value, REGU_VARIABLE_INTERNAL_LOB_STREAM))
+	      {
+		REGU_VARIABLE_SET_FLAG (&dst->value, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	      }
+	    else
+	      {
+		REGU_VARIABLE_CLEAR_FLAG (&dst->value, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	      }
+	  }
       }
 
     /* the agg-expr marking is the clone's unpack's (stx_mark_aggregate_operands) */

@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -43,6 +42,7 @@
 #include "log_impl.h"
 #include "memoize.hpp"
 #include "memory_alloc.h"
+#include "memory_hash.h"
 #include "object_domain.h"
 #include "object_domain_convert.h"
 #include "object_primitive.h"
@@ -800,22 +800,11 @@ hjoin_convert_key_value (const HJOIN_KEY_DOMAIN * kd, bool is_probe, const DB_VA
 	}
     }
 
-  const DB_VALUE *src_use = src;
-  DB_VALUE num_tmp;
-  if (TP_DOMAIN_TYPE (kd->common_dom) == DB_TYPE_NUMERIC && DB_VALUE_DOMAIN_TYPE (src) == DB_TYPE_NUMERIC
-      && kd->common_dom->precision == DB_DEFAULT_NUMERIC_PRECISION
-      && src->domain.numeric_info.precision != DB_DEFAULT_NUMERIC_PRECISION && src->domain.numeric_info.scale < 0)
-    {
-      num_tmp = *src;
-      num_tmp.domain.numeric_info.precision = DB_HJOIN_NUMERIC_PRECISION_DEFERRED;
-      src_use = &num_tmp;
-    }
-
   pr_clear_value (dst);
-  TP_DOMAIN_STATUS status = tp_value_convert (fn, kd->common_dom, src_use, dst);
+  TP_DOMAIN_STATUS status = tp_value_convert (fn, kd->common_dom, src, dst);
   if (status != DOMAIN_COMPATIBLE)
     {
-      tp_domain_status_er_set (status, ARG_FILE_LINE, src_use, kd->common_dom);
+      tp_domain_status_er_set (status, ARG_FILE_LINE, src, kd->common_dom);
       pr_clear_value (dst);
       return -1;
     }
@@ -832,12 +821,12 @@ hjoin_convert_key_value (const HJOIN_KEY_DOMAIN * kd, bool is_probe, const DB_VA
 static inline UINT32
 hjoin_hash_key_values (const DB_VALUE * const *vals, int key_cnt)
 {
-  unsigned int h32 = 0;
+  UINT64 h64 = 0;
   for (int i = 0; i < key_cnt; i++)
     {
-      h32 = qdata_hash_scan_key_step (h32, vals[i], UINT_MAX);
+      h64 = mht_combinehash64 (h64, mht_valhash64 (vals[i]));
     }
-  return qdata_hash_scan_key_finish (h32, HASH_METH_IN_MEM);
+  return mht_foldhash64_to_32 (h64);
 }
 
 /*
@@ -2185,6 +2174,38 @@ hjoin_clear_val_fast (DB_VALUE * v)
   pr_clear_value (v);
 }
 
+/* Build key i of a tuple, converted as its comparison takes it. Returns: 1 ok (*cmp_val points into raw_val or
+ * tmp_build_key; the caller clears raw_val after comparing), 0 NULL, -1 error. */
+static inline int
+hjoin_read_build_key (const QFILE_TUPLE_VALUE_TYPE_LIST * build_type_list, QFILE_TUPLE_RECORD * rec, int i,
+		      const HJOIN_KEY_DOMAIN * kd, DB_VALUE * raw_val, DB_VALUE * tmp_build_key,
+		      const DB_VALUE ** cmp_val)
+{
+  bool is_null = false;
+  bool need_copy = qfile_col_body_needs_copy (&build_type_list->column_layout_array[i], build_type_list->domp[i]);
+  int rc;
+
+  db_make_null (raw_val);
+  rc = qfile_slot_read_column_value (rec, i, build_type_list->domp[i], raw_val, need_copy, &is_null);
+  if (rc != NO_ERROR)
+    {
+      hjoin_clear_val_fast (raw_val);
+      return -1;
+    }
+  if (is_null)
+    {
+      hjoin_clear_val_fast (raw_val);
+      return 0;
+    }
+
+  int conv_rc = hjoin_convert_key_value (kd, false, raw_val, tmp_build_key, cmp_val);
+  if (conv_rc <= 0)
+    {
+      hjoin_clear_val_fast (raw_val);
+    }
+  return conv_rc;
+}
+
 /* Returns: 1 match, 0 mismatch, -1 error. */
 static int
 hjoin_tuple_keys_equal (const QFILE_TUPLE_VALUE_TYPE_LIST * build_type_list, char *build_tpl,
@@ -2198,41 +2219,51 @@ hjoin_tuple_keys_equal (const QFILE_TUPLE_VALUE_TYPE_LIST * build_type_list, cha
     {
       DB_VALUE raw_val;
       const DB_VALUE *cmp_val = NULL;
-      bool is_null = false;
       const HJOIN_KEY_DOMAIN *kd = &key_domains[i];
-      bool need_copy = qfile_col_body_needs_copy (&build_type_list->column_layout_array[i], build_type_list->domp[i]);
-      int rc;
+      int rc = hjoin_read_build_key (build_type_list, &rec, i, kd, &raw_val, &tmp_build_keys[i], &cmp_val);
 
-      db_make_null (&raw_val);
-      rc = qfile_slot_read_column_value (&rec, i, build_type_list->domp[i], &raw_val, need_copy, &is_null);
-      if (rc != NO_ERROR)
+      if (rc <= 0)
 	{
-	  hjoin_clear_val_fast (&raw_val);
-	  return -1;
+	  return rc;
 	}
-      if (is_null)
-	{
-	  hjoin_clear_val_fast (&raw_val);
-	  return 0;
-	}
-
-      int conv_rc = hjoin_convert_key_value (kd, false, &raw_val, &tmp_build_keys[i], &cmp_val);
-      if (conv_rc < 0)
-	{
-	  hjoin_clear_val_fast (&raw_val);
-	  return -1;
-	}
-      if (conv_rc == 0)
-	{
-	  hjoin_clear_val_fast (&raw_val);
-	  return 0;
-	}
-
       DB_VALUE_COMPARE_RESULT cmp = hjoin_compare_key (&kd->compare, &probe_keys[i], cmp_val);
       hjoin_clear_val_fast (&raw_val);
       if (cmp != DB_EQ)
 	{
-	  return 0;
+	  return (cmp == DB_UNK && er_errid () != NO_ERROR) ? -1 : 0;
+	}
+    }
+
+  return 1;
+}
+
+/* hjoin_tuple_keys_equal () for the keys of another build tuple. The key's comparison is decided for a probe and a
+ * build value, which a pair of one hash type keeps in their own domains (domain_decide_hash_join_key ()), so two
+ * build values compare by their values. Returns: 1 match, 0 mismatch, -1 error. */
+static int
+hjoin_build_keys_equal (const QFILE_TUPLE_VALUE_TYPE_LIST * build_type_list, char *build_tpl,
+			const HJOIN_KEY_DOMAIN * key_domains, int key_cnt, const DB_VALUE * build_keys,
+			DB_VALUE * tmp_build_keys)
+{
+  QFILE_TUPLE_RECORD rec = QFILE_TUPLE_RECORD_INITIALIZER;
+  qfile_slot_set_tuple_ptr_and_layout (&rec, build_tpl, 0, build_type_list);
+
+  for (int i = 0; i < key_cnt; i++)
+    {
+      DB_VALUE raw_val;
+      const DB_VALUE *cmp_val = NULL;
+      int rc = hjoin_read_build_key (build_type_list, &rec, i, &key_domains[i], &raw_val, &tmp_build_keys[i],
+				     &cmp_val);
+
+      if (rc <= 0)
+	{
+	  return rc;
+	}
+      DB_VALUE_COMPARE_RESULT cmp = tp_value_compare_with_error (&build_keys[i], cmp_val, 1, 0, NULL);
+      hjoin_clear_val_fast (&raw_val);
+      if (cmp != DB_EQ)
+	{
+	  return (cmp == DB_UNK && er_errid () != NO_ERROR) ? -1 : 0;
 	}
     }
 
@@ -2320,6 +2351,18 @@ hjoin_chain_defers_rows (const XASL_NODE * xasl)
 	}
     }
   return false;
+}
+
+/*
+ * hjoin_build_stats_reset () - clear the trace counters of a hash build
+ *   return: none
+ *   stats(out): the counters to clear
+ */
+void
+hjoin_build_stats_reset (HASHBUILD_STATS * stats)
+{
+  memset (stats, 0, sizeof (HASHBUILD_STATS));
+  stats->rtf_keys = -1;
 }
 
 bool
@@ -2628,8 +2671,7 @@ hjoin_prepare_chain_before_aptrs (XASL_NODE * root_xasl)
 	  spec->build_xasl->proc.hashbuild.key_domains = spec->key_domains;
 	  spec->build_xasl->proc.hashbuild.want_rtf =
 	    rtf_enabled && (hjoin_find_rtf_target_stage (root_xasl, x, spec, NULL, NULL) != NULL);
-	  memset (&spec->build_xasl->proc.hashbuild.stats, 0, sizeof (HASHBUILD_STATS));
-	  spec->build_xasl->proc.hashbuild.stats.rtf_keys = -1;
+	  hjoin_build_stats_reset (&spec->build_xasl->proc.hashbuild.stats);
 	}
       memset (&spec->stats, 0, sizeof (HASHPROBE_STATS));
     }
@@ -2791,8 +2833,10 @@ hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 
   return disabled_mask;
 }
 
+/* The hash of one probe key of a runtime filter, in the domain the build side hashes it (mht_valhash64 ()).
+ * Returns: 1 with *out_hash64 set, 0 NULL, -1 a key that fails to convert (its error cleared). */
 int
-hjoin_rtf_hash_outer_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT32 * out_hash32)
+hjoin_rtf_hash_probe_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT64 * out_hash64)
 {
   if (kd == NULL || val == NULL)
     {
@@ -2804,7 +2848,7 @@ hjoin_rtf_hash_outer_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UIN
 	{
 	  return 0;
 	}
-      *out_hash32 = qdata_hash_scan_value (val, UINT_MAX);
+      *out_hash64 = mht_valhash64 (val);
       return 1;
     }
 
@@ -2814,7 +2858,7 @@ hjoin_rtf_hash_outer_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UIN
   int rc = hjoin_convert_key_value (kd, true, val, &conv, &ptr);
   if (rc == 1)
     {
-      *out_hash32 = qdata_hash_scan_value (ptr, UINT_MAX);
+      *out_hash64 = mht_valhash64 (ptr);
     }
   else if (rc < 0)
     {
@@ -2850,60 +2894,25 @@ hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int
 	  continue;
 	}
 
+      UINT64 h64 = 0;
+      int rc = 1;
+
       e->applied = true;
-      DB_VALUE conv_vals[HJOIN_RTF_MAX_KEYS];
-      const DB_VALUE *key_ptrs[HJOIN_RTF_MAX_KEYS];
-      /* the key loop may stop early (a NULL key, a failed conversion): the keys after it were never converted */
-      bool used_conv[HJOIN_RTF_MAX_KEYS] = { false };
-      bool pass = true;
-
       for (int k = 0; k < e->key_cnt; k++)
 	{
-	  if (e->key_domains[k].probe_conv_kind == DOMAIN_HASH_KEY_AS_IS)
+	  UINT64 key_h64 = 0;
+
+	  rc = hjoin_rtf_hash_probe_key (&e->key_domains[k], e->key_vals[k], &key_h64);
+	  if (rc <= 0)
 	    {
-	      if (DB_IS_NULL (e->key_vals[k]))
-		{
-		  pass = false;
-		  break;
-		}
-	      key_ptrs[k] = e->key_vals[k];
+	      break;
 	    }
-	  else
-	    {
-	      db_make_null (&conv_vals[k]);
-	      used_conv[k] = true;
-	      int rc = hjoin_convert_key_value (&e->key_domains[k], true, e->key_vals[k], &conv_vals[k], &key_ptrs[k]);
-	      if (rc == 0)
-		{
-		  /* NULL probe key never matches INNER/SEMI join -> drop row. */
-		  pass = false;
-		  break;
-		}
-	      if (rc < 0)
-		{
-		  /* Conversion failure: defer to probe path so the error semantics remain exact. */
-		  er_clear ();
-		  pass = true;
-		  goto next_entry_cleanup;
-		}
-	    }
+	  h64 = mht_combinehash64 (h64, key_h64);
 	}
 
-      if (pass)
-	{
-	  UINT32 h32 = hjoin_hash_key_values (key_ptrs, e->key_cnt);
-	  UINT64 h64 = hjoin_mix64 (h32);
-	  pass = hjoin_rtf_test_hash64 (e->rtf, h64);
-	}
-
-    next_entry_cleanup:
-      for (int k = 0; k < e->key_cnt; k++)
-	{
-	  if (used_conv[k])
-	    {
-	      hjoin_clear_val_fast (&conv_vals[k]);
-	    }
-	}
+      /* a NULL key never matches an INNER/SEMI join: the row drops. A key that fails to convert passes the row, so that
+       * the probe raises the error. Otherwise the keys' hash as hjoin_hash_key_values () gives it. */
+      bool pass = (rc > 0) ? hjoin_rtf_test_hash64 (e->rtf, hjoin_mix64 (mht_foldhash64_to_32 (h64))) : (rc < 0);
 
       e->rows++;
       if (!pass)
@@ -3264,7 +3273,7 @@ hjoin_build_lane_dedup_check (HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane, U
 	  in_keys_decoded = true;
 	}
 
-      int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_rec_tuple (e), bs->key_domains, key_cnt, conv_buf,
+      int eq = hjoin_build_keys_equal (&bs->type_list, hjoin_rec_tuple (e), bs->key_domains, key_cnt, conv_buf,
 				       cmp_buf);
       if (eq < 0)
 	{
@@ -3648,8 +3657,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
       db_make_null (&bs->key_conv_buf[i]);
     }
 
-  memset (&node->stats, 0, sizeof (node->stats));
-  node->stats.rtf_keys = -1;
+  hjoin_build_stats_reset (&node->stats);
   bs->on_trace = thread_is_on_trace (thread_p);
   if (bs->on_trace)
     {
@@ -7877,22 +7885,24 @@ private:
     if (m_ctx->uses_xasl_clone)
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = xcache_find_xasl_id_for_execute (&thread_ref, &m_ctx->query_entry->xasl_id, &m_xasl_cache_entry,
-						    &m_xasl_clone);
+	/* the entry the main thread executes, not a lookup by XASL_ID (CBRD-28655, as task::clone_xasl ()) */
+	err_code = xcache_clone_fixed_entry (&thread_ref, m_ctx->query_entry->xasl_ent, &m_xasl_clone);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
 	    return err_code;
 	  }
+	m_xasl_cache_entry = m_ctx->query_entry->xasl_ent;
 	m_xasl = xasl_find_by_id (m_xasl_clone.xasl, m_ctx->root_xasl->header.id);
 	pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
       }
     else
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
+	/* the query's stream, not the main thread's unpack info pointer (CBRD-28602, as task::clone_xasl ()) */
 	err_code = stx_map_stream_to_xasl (&thread_ref, &m_xasl_tree, false,
-					   main_thread_p->xasl_unpack_info_ptr->packed_xasl,
-					   main_thread_p->xasl_unpack_info_ptr->packed_size, &m_xasl_unpack_info);
+					   m_ctx->query_entry->xasl_unpack_info->packed_xasl,
+					   m_ctx->query_entry->xasl_unpack_info->packed_size, &m_xasl_unpack_info);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
@@ -8875,12 +8885,30 @@ private:
       }
   }
 
+  /* A worker that stopped early (its LIMIT quota is full, a row failed) left its inner scans where they stopped, and a
+   * fixed heap scan among them still holds its page. Let it go before the barrier: the leader waits there for every
+   * worker, and a sibling worker that queues for the page behind a writer waiting for it never arrives */
+  void release_chain_pages (cubthread::entry & thread_ref)
+  {
+    for (XASL_NODE * xptr = m_stage_xasl->scan_ptr; xptr != nullptr; xptr = xptr->scan_ptr)
+      {
+	ACCESS_SPEC_TYPE *specp = xptr->spec_list;
+	if (specp != nullptr && specp->type != TARGET_HASH_PROBE && xptr->curr_spec != nullptr
+	    && specp->s_id.type == S_HEAP_SCAN && specp->s_id.s.hsid.scan_cache.page_watcher.pgptr != NULL)
+	  {
+	    pgbuf_ordered_unfix (&thread_ref, &specp->s_id.s.hsid.scan_cache.page_watcher);
+	  }
+      }
+  }
+
   void wave_loop (cubthread::entry & thread_ref)
   {
     UINT64 my_gen = 0;
 
     for (;;)
       {
+	/* the leader waits here for every worker: a page held across the wait can wait for a writer that waits for it */
+	assert (!pgbuf_holds_heap_or_btree_page (&thread_ref));
 	{
 	  std::unique_lock<std::mutex> lk (m_ctx->wave_mu);
 	  m_ctx->wave_cv.wait (lk, [&] () { return m_ctx->wave_gen != my_gen || m_ctx->stage_done; });
@@ -8895,6 +8923,7 @@ private:
 	hjoin_trace_mark (&thread_ref, &mark);
 	run_one_wave (thread_ref);
 	hjoin_trace_add (&thread_ref, &mark, &m_own, 1);
+	release_chain_pages (thread_ref);
 
 	{
 	  std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
@@ -9193,8 +9222,7 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 
   int sha_nz = qentry->xasl_id.sha1.h[0] | qentry->xasl_id.sha1.h[1] | qentry->xasl_id.sha1.h[2]
     | qentry->xasl_id.sha1.h[3] | qentry->xasl_id.sha1.h[4];
-  THREAD_ENTRY *main_thread_p = thread_get_main_thread (thread_p);
-  if (sha_nz == 0 && main_thread_p->xasl_unpack_info_ptr == nullptr)
+  if (sha_nz == 0 && qentry->xasl_unpack_info == nullptr)
     {
       return NO_ERROR;
     }
@@ -10958,22 +10986,24 @@ private:
     if (m_exch->uses_xasl_clone)
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = xcache_find_xasl_id_for_execute (&thread_ref, &m_exch->query_entry->xasl_id, &m_xasl_cache_entry,
-						    &m_xasl_clone);
+	/* the entry the main thread executes, not a lookup by XASL_ID (CBRD-28655, as task::clone_xasl ()) */
+	err_code = xcache_clone_fixed_entry (&thread_ref, m_exch->query_entry->xasl_ent, &m_xasl_clone);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
 	    return err_code;
 	  }
+	m_xasl_cache_entry = m_exch->query_entry->xasl_ent;
 	m_xasl = xasl_find_by_id (m_xasl_clone.xasl, m_exch->root_xasl->header.id);
 	pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
       }
     else
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
+	/* the query's stream, not the main thread's unpack info pointer (CBRD-28602, as task::clone_xasl ()) */
 	err_code = stx_map_stream_to_xasl (&thread_ref, &m_xasl_tree, false,
-					   main_thread_p->xasl_unpack_info_ptr->packed_xasl,
-					   main_thread_p->xasl_unpack_info_ptr->packed_size, &m_xasl_unpack_info);
+					   m_exch->query_entry->xasl_unpack_info->packed_xasl,
+					   m_exch->query_entry->xasl_unpack_info->packed_size, &m_xasl_unpack_info);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
@@ -11428,8 +11458,7 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
 
   int sha_nz = qentry->xasl_id.sha1.h[0] | qentry->xasl_id.sha1.h[1] | qentry->xasl_id.sha1.h[2]
     | qentry->xasl_id.sha1.h[3] | qentry->xasl_id.sha1.h[4];
-  THREAD_ENTRY *main_thread_p = thread_get_main_thread (thread_p);
-  if (sha_nz == 0 && main_thread_p->xasl_unpack_info_ptr == nullptr)
+  if (sha_nz == 0 && qentry->xasl_unpack_info == nullptr)
     {
       wm->release_workers ();
       exch->promo_failed = true;

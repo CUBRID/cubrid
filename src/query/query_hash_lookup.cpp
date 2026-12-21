@@ -44,7 +44,7 @@
 #include "language_support.h"
 #include "list_file.h"
 #include "memory_alloc.h"
-#include "numeric_opfunc.h"
+#include "memory_hash.h"
 #include "object_primitive.h"
 #include "qfile_tuple_layout.h"
 #include "query_hash_join.h"
@@ -70,7 +70,6 @@ struct hash_lookup_table
 /* the hash of a value: the comparisons and the values it takes */
 static bool hash_lookup_type (DB_TYPE type);
 static bool hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value, unsigned int *hash_key);
-static bool hash_lookup_value_hash (const DB_VALUE *value, unsigned int *hash_key);
 
 /* a node's table */
 static int hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_LIST_ID *list_id,
@@ -87,12 +86,6 @@ static void hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table);
  * Reason:
  *   The list is its own, beside domain_hashable_resolve (): a comparison here gives the type it compares in, not the
  *   two sides' domains.
- *
- * Note:
- *   Once CBRD-28060 merges, domain_hashable () can decide this for the type's default domain on both sides, with
- *   domain_hash_type (): the types whose hash follows their comparison whatever their domains, and CHAR and VARCHAR,
- *   whose collation hash_lookup_key () checks on each value. An ENUM and a collection stay out: the comparison does not
- *   give the two sides' domains their hash depends on.
  */
 static bool
 hash_lookup_type (DB_TYPE type)
@@ -144,7 +137,7 @@ hash_lookup_comparable (const DOMAIN_COMPARE *compare)
 
 /*
  * hash_lookup_key () - get the hash key of a comparison side's value
- *   return: false if the conversion fails or the value has no hash key
+ *   return: false if the conversion fails or the value is not of the type the comparison compares in
  *   compare(in): the comparison
  *   side(in): 0 the row's item, 1 a list value
  *   value(in): the value
@@ -153,7 +146,9 @@ hash_lookup_comparable (const DOMAIN_COMPARE *compare)
  * Behavior:
  *   - The value is converted as the comparison converts that side, and hashed in the type the comparison compares it
  *     in: values the comparison finds equal get one hash key.
- *   - A string hashes by its collation, which must be the comparison's. CHAR and VARCHAR hash alike.
+ *   - mht_valhash64 () hashes it, so values the comparison finds equal get one hash key: a number by its value, -0.0 and
+ *     0.0 alike, a NUMERIC whatever its precision and scale, a string by its collation without the trailing pad.
+ *   - A string must be of the comparison's collation. CHAR and VARCHAR hash alike.
  *
  * Steps:
  *   Step 1: convert the value as the comparison converts that side.
@@ -199,112 +194,12 @@ hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value,
   /* Step 3: the hash key */
   if (in_compare_type)
     {
-      hashed = hash_lookup_value_hash (compared, hash_key);
+      *hash_key = mht_foldhash64_to_32 (mht_valhash64 (compared));
+      hashed = true;
     }
 
   pr_clear_value (&converted);
   return hashed;
-}
-
-/*
- * hash_lookup_value_hash () - hash a value of a type hash_lookup_type () takes
- *   return: false for a string of a collation it does not follow: the lookup reads the list
- *   value(in): the value
- *   hash_key(out): the hash
- *
- * Behavior:
- *   Values their comparison finds equal hash alike:
- *     - a number, a date or a time by qdata_hash_scan_value (): -0.0 and 0.0 alike, every NaN alike
- *     - a NUMERIC with the trailing zeros of its scale left out: 1.0 and 1.00 alike
- *     - a CHAR or VARCHAR of a collation lang_fastcmp_byte () compares, by its weights: a space weighs 0, and the
- *       trailing weights 0 are left out as a comparison that ignores trailing spaces leaves them out
- *
- * Method:
- *   A NUMERIC goes through float_numeric_normalize_for_hash () and numeric_repr_fold32 (), as mht_valhash () hashes a
- *   NUMERIC.
- *
- * Reason:
- *   mht_valhash () follows the comparison only from CBRD-28060 on.
- *
- * Note:
- *   Once CBRD-28060 merges, mht_valhash () replaces this function: hash_lookup_key () sets the hash key to
- *   mht_valhash (compared, UINT_MAX).
- */
-static bool
-hash_lookup_value_hash (const DB_VALUE *value, unsigned int *hash_key)
-{
-  assert (value != NULL);
-  assert (hash_key != NULL);
-
-  switch (DB_VALUE_DOMAIN_TYPE (value))
-    {
-    case DB_TYPE_NUMERIC:
-    {
-      uint8_t calc_buf[DB_NUMERIC_BUF_SIZE];
-      int precision, scale, digits;
-
-      /* the digits of the value, not its type, so a fixed value hashes as an equal float value (mht_valhash ()) */
-      db_get_numeric_precision_and_scale (value, &precision, &scale, &digits, NULL);
-      if (scale == 0 || (digits == DB_MAX_NUMERIC_PRECISION && scale < 0))
-	{
-	  *hash_key = numeric_repr_fold32 (db_locate_numeric (value));
-	}
-      else
-	{
-	  float_numeric_normalize_for_hash ((DB_C_NUMERIC) db_locate_numeric (value), calc_buf, digits, scale);
-	  *hash_key = numeric_repr_fold32 (calc_buf);
-	}
-
-      return true;
-    }
-
-    case DB_TYPE_CHAR:
-    case DB_TYPE_VARCHAR:
-    {
-      const unsigned char *str = (const unsigned char *) db_get_string (value);
-      const int size = db_get_string_size (value);
-      const unsigned int *weights;
-      unsigned int hash = 0, weight;
-      int i, zeros = 0;
-
-      switch (db_get_string_collation (value))
-	{
-	case LANG_COLL_ISO_BINARY:
-	case LANG_COLL_UTF8_BINARY:
-	case LANG_COLL_ISO_EN_CS:
-	case LANG_COLL_ISO_EN_CI:
-	case LANG_COLL_UTF8_EN_CS:
-	case LANG_COLL_UTF8_EN_CI:
-	  break;
-	default:
-	  return false;
-	}
-
-      weights = lang_get_collation (db_get_string_collation (value))->coll.weights;
-      for (i = 0; i < size; i++)
-	{
-	  weight = (str[i] == ' ') ? 0 : weights[str[i]];
-	  if (weight == 0)
-	    {
-	      /* hashed only if a weight other than 0 follows */
-	      zeros++;
-	      continue;
-	    }
-	  for (; zeros > 0; zeros--)
-	    {
-	      hash = hash * 31;
-	    }
-	  hash = hash * 31 + weight;
-	}
-
-      *hash_key = hash;
-      return true;
-    }
-
-    default:
-      *hash_key = qdata_hash_scan_value (value, UINT_MAX);
-      return true;
-    }
 }
 
 /*

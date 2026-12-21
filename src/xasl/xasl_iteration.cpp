@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -140,6 +139,56 @@ extern "C" {
     dst->agl = NULL;
   }
 
+  static bool xasl_hash_join_stats_greater (const HASHBUILD_STATS *a_build, const HASHPROBE_STATS *a_probe,
+      const HASHBUILD_STATS *b_build, const HASHPROBE_STATS *b_probe)
+  {
+    if (a_build->build_rows != b_build->build_rows)
+      {
+	return a_build->build_rows > b_build->build_rows;
+      }
+    /* -1 when no filter was built: a build of 0 rows that built one still beats a clone that never ran */
+    if (a_build->rtf_keys != b_build->rtf_keys)
+      {
+	return a_build->rtf_keys > b_build->rtf_keys;
+      }
+    if (a_probe->probe_rows != b_probe->probe_rows)
+      {
+	return a_probe->probe_rows > b_probe->probe_rows;
+      }
+    if (a_build->spilled_rows != b_build->spilled_rows)
+      {
+	return a_build->spilled_rows > b_build->spilled_rows;
+      }
+    if (a_build->rtf_applied != b_build->rtf_applied)
+      {
+	return a_build->rtf_applied;
+      }
+    return a_build->rtf_off > b_build->rtf_off;
+  }
+
+  /* the counters are reset at each run, so adding up the clones means nothing: like the serial trace, show one run,
+   * and its build and probe together */
+  static void xasl_merge_hash_join_stats (ACCESS_SPEC_TYPE *dst_spec, ACCESS_SPEC_TYPE *src_spec)
+  {
+    HASH_PROBE_SPEC_TYPE *dst_probe = &ACCESS_SPEC_HASH_PROBE_SPEC (dst_spec);
+    HASH_PROBE_SPEC_TYPE *src_probe = &ACCESS_SPEC_HASH_PROBE_SPEC (src_spec);
+
+    if (dst_probe->build_xasl == nullptr || src_probe->build_xasl == nullptr
+	|| dst_probe->build_xasl->type != HASHBUILD_PROC || src_probe->build_xasl->type != HASHBUILD_PROC)
+      {
+	return;
+      }
+
+    HASHBUILD_STATS *dst_build = &dst_probe->build_xasl->proc.hashbuild.stats;
+    const HASHBUILD_STATS *src_build = &src_probe->build_xasl->proc.hashbuild.stats;
+
+    if (xasl_hash_join_stats_greater (src_build, &src_probe->stats, dst_build, &dst_probe->stats))
+      {
+	*dst_build = *src_build;
+	dst_probe->stats = src_probe->stats;
+      }
+  }
+
   void xasl_merge_stats (XASL_NODE *src, XASL_NODE *dst)
   {
     std::function<bool (XASL_NODE *)> merge_stats = [dst] (XASL_NODE* src_node) -> bool
@@ -211,6 +260,10 @@ extern "C" {
 	      src_node->spec_list->s_id.scan_stats.covered_index;
 	  dst_node->spec_list->s_id.scan_stats.multi_range_opt = dst_node->spec_list->s_id.scan_stats.multi_range_opt ? true :
 	      src_node->spec_list->s_id.scan_stats.multi_range_opt;
+	  if (src_node->spec_list->type == TARGET_HASH_PROBE && dst_node->spec_list->type == TARGET_HASH_PROBE)
+	    {
+	      xasl_merge_hash_join_stats (dst_node->spec_list, src_node->spec_list);
+	    }
 	  /* agl copy needed..? */
 
 	  /* partition stats copy needed */

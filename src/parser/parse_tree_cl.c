@@ -393,6 +393,8 @@ static PARSER_VARCHAR *pt_print_event_spec (PARSER_CONTEXT * parser, PT_NODE * p
 static PARSER_VARCHAR *pt_print_event_target (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_execute_trigger (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_folded_case_arm (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE * p,
+						 const char *continued_sep);
 static PARSER_VARCHAR *pt_print_file_path (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_function (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_get_opt_lvl (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -4502,6 +4504,24 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "uuid ";
     case PT_OID_OF_DUPLICATE_KEY:
       return "oid_of_duplicate_key ";
+    case PT_BIT_TO_BFILE:
+      return "bit_to_bfile";
+    case PT_CHAR_TO_BFILE:
+      return "char_to_bfile";
+    case PT_BFILE_TO_BIT:
+      return "bfile_to_bit";
+    case PT_CHAR_TO_CFILE:
+      return "char_to_cfile";
+    case PT_CFILE_TO_CHAR:
+      return "cfile_to_char";
+    case PT_BFILE_FROM_FILE:
+      return "bfile_from_file";
+    case PT_CFILE_FROM_FILE:
+      return "cfile_from_file";
+    case PT_BFILE_LENGTH:
+      return "bfile_length";
+    case PT_CFILE_LENGTH:
+      return "cfile_length";
     case PT_BIT_TO_BLOB:
       return "bit_to_blob";
     case PT_CHAR_TO_BLOB:
@@ -4520,6 +4540,14 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "blob_length";
     case PT_CLOB_LENGTH:
       return "clob_length";
+    case PT_BFILE_TO_BLOB:
+      return "bfile_to_blob";
+    case PT_BLOB_TO_BFILE:
+      return "blob_to_bfile";
+    case PT_CFILE_TO_CLOB:
+      return "cfile_to_clob";
+    case PT_CLOB_TO_CFILE:
+      return "clob_to_cfile";
     case PT_TYPEOF:
       return "typeof ";
     case PT_INDEX_CARDINALITY:
@@ -4720,6 +4748,10 @@ pt_show_type_enum (PT_TYPE_ENUM t)
     case PT_TYPE_COMPOUND:
       return "unknown";
 
+    case PT_TYPE_BFILE:
+      return "bfile";
+    case PT_TYPE_CFILE:
+      return "cfile";
     case PT_TYPE_BLOB:
       return "blob";
     case PT_TYPE_CLOB:
@@ -6120,6 +6152,38 @@ pt_append_quoted_string (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, co
   buf = pt_append_nulstring (parser, buf, "'");
 
   return buf;
+}
+
+/*
+ * pt_append_session_variable_name () - append a session variable name, in brackets when it does not lex as a plain name
+ *   return:
+ *   parser(in):
+ *   buf(out):
+ *   name(in):
+ */
+static PARSER_VARCHAR *
+pt_append_session_variable_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, const char *name)
+{
+  const unsigned char *c;
+  bool need_delimiter = (char_isdigit (name[0]) || pt_is_keyword (name));
+
+  /* non-ASCII bytes are left plain: they lex as a name and existing output prints them that way */
+  for (c = (const unsigned char *) name; *c != '\0' && !need_delimiter; c++)
+    {
+      need_delimiter = (*c < 0x80 && !char_isalnum (*c) && *c != '_' && *c != '#');
+    }
+
+  /* same rule as pt_append_name (): a column title (PT_SUPPRESS_QUOTES) prints the name bare */
+  if ((parser->custom_print & PT_PRINT_QUOTES) == 0
+      && (!need_delimiter || (parser->custom_print & (PT_SUPPRESS_QUOTES | PT_PRINT_SUPPRESS_FOR_DBLINK))))
+    {
+      return pt_append_nulstring (parser, buf, name);
+    }
+
+  /* an identifier never holds '[' or ']' (pt_check_identifier), so brackets always delimit it */
+  buf = pt_append_nulstring (parser, buf, "[");
+  buf = pt_append_nulstring (parser, buf, name);
+  return pt_append_nulstring (parser, buf, "]");
 }
 
 /*
@@ -10512,6 +10576,16 @@ print_join_cond:
       q = pt_append_nulstring (parser, q, " on ");
       q = pt_append_varchar (parser, q, r1);
     }
+  else if (p->info.spec.using_cond == NULL && !p->info.spec.natural
+	   && (p->info.spec.join_type == PT_JOIN_LEFT_OUTER || p->info.spec.join_type == PT_JOIN_RIGHT_OUTER
+	       || p->info.spec.join_type == PT_JOIN_FULL_OUTER))
+    {
+      /* the grammar takes no outer join without ON, but type checking (pt_where_type ()) cuts an ON condition that
+       * folded to true, such as ON TRUE, or ON 1 = 1 in a derived table, which is folded before the outer query is
+       * typed. A view stores its query printed after type checking, so print the condition back as true (the form of
+       * a logical value without text), or the stored view definition does not parse again (CBRD-28642). */
+      q = pt_append_nulstring (parser, q, " on 1 <> 0");
+    }
   if (p->info.spec.using_cond)
     {
       r1 = pt_print_and_list (parser, p->info.spec.using_cond);
@@ -10840,6 +10914,74 @@ pt_print_range_op (PARSER_CONTEXT * parser, PT_PRINT_BUFFER * print_buf, PT_NODE
 	  pt_print_buffer_append_nulstring (parser, print_buf, (const char *) rhs2->bytes);
 	}
     }
+}
+
+/*
+ * pt_print_folded_case_arm () - print an arm of a simple CASE or a DECODE whose comparison folded into a value
+ *   return: q with the arm appended
+ *   parser(in):
+ *   q(in/out): the text so far
+ *   p(in): the arm: arg3 the folded comparison, arg1 its result, arg2 the arms after it (or the ELSE)
+ *   continued_sep(in): what the enclosing arm leaves out before a continued arm (" else ", ", ")
+ *
+ * Note: the operand and the WHEN value of a folded comparison cannot be printed apart, so the arm prints as a searched
+ *       CASE of the truth the comparison folded into ("1=1", "1=0" or "null"), not of its text before folding, which
+ *       need not compare as the arm did (DECODE compares NULL equal to NULL, and its text prints "="). An arm that
+ *       continues the one before it becomes that arm's ELSE or default, and the arms after it print whole, as the
+ *       ELSE of this one.
+ *       Printing the folded comparison on both sides made it compare with itself, always true (CBRD-28562).
+ */
+static PARSER_VARCHAR *
+pt_print_folded_case_arm (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE * p, const char *continued_sep)
+{
+  PT_NODE *rest = p->info.expr.arg2;
+  PARSER_VARCHAR *cond, *result, *else_part = NULL;
+  DB_VALUE *truth;
+
+  truth = pt_value_to_db (parser, p->info.expr.arg3);
+  if (truth != NULL && (DB_IS_NULL (truth) || DB_VALUE_TYPE (truth) == DB_TYPE_INTEGER))
+    {
+      /* the truth, not the text of the comparison, which a view reads back: DECODE compares with NULL equal to NULL
+       * (PT_EQ_TORDER), but its text prints "=" */
+      const char *folded = DB_IS_NULL (truth) ? "null" : (db_get_int (truth) != 0) ? "1=1" : "1=0";
+
+      cond = pt_append_nulstring (parser, NULL, folded);
+    }
+  else
+    {
+      cond = pt_print_bytes (parser, p->info.expr.arg3);
+    }
+  result = pt_print_bytes (parser, p->info.expr.arg1);
+  if (rest != NULL && rest->type_enum != PT_TYPE_NULL)
+    {
+      if (rest->node_type == PT_EXPR && rest->info.expr.op == p->info.expr.op && rest->info.expr.continued_case)
+	{
+	  rest->info.expr.continued_case = 0;
+	  else_part = pt_print_bytes (parser, rest);
+	  rest->info.expr.continued_case = 1;
+	}
+      else
+	{
+	  else_part = pt_print_bytes (parser, rest);
+	}
+    }
+
+  if (p->info.expr.continued_case)
+    {
+      q = pt_append_nulstring (parser, q, continued_sep);
+    }
+  q = pt_append_nulstring (parser, q, "case when ");
+  q = pt_append_varchar (parser, q, cond);
+  q = pt_append_nulstring (parser, q, " then ");
+  q = pt_append_varchar (parser, q, result);
+  if (else_part != NULL)
+    {
+      q = pt_append_nulstring (parser, q, " else ");
+      q = pt_append_varchar (parser, q, else_part);
+    }
+  q = pt_append_nulstring (parser, q, " end");
+
+  return q;
 }
 
 /*
@@ -12534,15 +12676,14 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 
 	  assert (arg3->node_type == PT_EXPR || arg3->node_type == PT_VALUE);
 
-	  if (arg3->node_type == PT_EXPR)
+	  if (arg3->node_type != PT_EXPR)
 	    {
-	      r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
-	      r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
+	      /* the WHEN comparison folded into a value: its operand and WHEN value are gone (CBRD-28562) */
+	      q = pt_print_folded_case_arm (parser, q, p, " else ");
+	      break;
 	    }
-	  else
-	    {
-	      r2 = r1 = pt_print_bytes (parser, arg3);
-	    }
+	  r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
+	  r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
 	  r3 = pt_print_bytes (parser, p->info.expr.arg1);
 	  /* the ELSE is NULL when name resolution failed for it (a dotted name or a function that does not exist, a
 	   * subquery that failed to bind), and the error is reported with the statement printed (CBRD-28028). The
@@ -12664,15 +12805,14 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 
       assert (arg3->node_type == PT_EXPR || arg3->node_type == PT_VALUE);
 
-      if (arg3->node_type == PT_EXPR)
+      if (arg3->node_type != PT_EXPR)
 	{
-	  r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
-	  r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
+	  /* the search comparison folded into a value, as in a simple CASE (CBRD-28562) */
+	  q = pt_print_folded_case_arm (parser, q, p, ", ");
+	  break;
 	}
-      else
-	{
-	  r2 = r1 = pt_print_bytes (parser, arg3);
-	}
+      r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
+      r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
       r3 = pt_print_bytes (parser, p->info.expr.arg1);
       r4 = ((p->info.expr.arg2 == NULL || p->info.expr.arg2->type_enum == PT_TYPE_NULL)
 	    ? NULL : pt_print_bytes (parser, p->info.expr.arg2));
@@ -12817,6 +12957,81 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, ")");
       break;
 
+    case PT_BIT_TO_BFILE:
+      q = pt_append_nulstring (parser, q, " bit_to_bfile(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CHAR_TO_BFILE:
+      q = pt_append_nulstring (parser, q, " char_to_bfile(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_BFILE_TO_BIT:
+      q = pt_append_nulstring (parser, q, " bfile_to_bit(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      if (p->info.expr.arg2)
+	{
+	  r2 = pt_print_bytes (parser, p->info.expr.arg2);
+	  q = pt_append_nulstring (parser, q, ", ");
+	  q = pt_append_varchar (parser, q, r2);
+	}
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CHAR_TO_CFILE:
+      q = pt_append_nulstring (parser, q, " char_to_cfile(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CFILE_TO_CHAR:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " cfile_to_char(");
+      q = pt_append_varchar (parser, q, r1);
+      if (p->info.expr.arg2 != NULL && p->info.expr.arg2->node_type == PT_VALUE
+	  && p->info.expr.arg2->info.value.data_value.i != LANG_SYS_CODESET)
+	{
+	  q = pt_append_nulstring (parser, q, " using ");
+	  q = pt_append_nulstring (parser, q, lang_get_codeset_name (p->info.expr.arg2->info.value.data_value.i));
+	}
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_BFILE_FROM_FILE:
+      q = pt_append_nulstring (parser, q, " bfile_from_file(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CFILE_FROM_FILE:
+      q = pt_append_nulstring (parser, q, " cfile_from_file(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_BFILE_LENGTH:
+      q = pt_append_nulstring (parser, q, " bfile_length(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CFILE_LENGTH:
+      q = pt_append_nulstring (parser, q, " cfile_length(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
     case PT_BIT_TO_BLOB:
       q = pt_append_nulstring (parser, q, " bit_to_blob(");
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
@@ -12887,6 +13102,34 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 
     case PT_CLOB_LENGTH:
       q = pt_append_nulstring (parser, q, " clob_length(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_BFILE_TO_BLOB:
+      q = pt_append_nulstring (parser, q, " bfile_to_blob(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_BLOB_TO_BFILE:
+      q = pt_append_nulstring (parser, q, " blob_to_bfile(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CFILE_TO_CLOB:
+      q = pt_append_nulstring (parser, q, " cfile_to_clob(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CLOB_TO_CFILE:
+      q = pt_append_nulstring (parser, q, " clob_to_cfile(");
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
       q = pt_append_varchar (parser, q, r1);
       q = pt_append_nulstring (parser, q, ")");
@@ -13061,11 +13304,11 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       break;
     case PT_EVALUATE_VARIABLE:
       q = pt_append_nulstring (parser, q, "@");
-      q = pt_append_nulstring (parser, q, p->info.expr.arg1->info.value.text);
+      q = pt_append_session_variable_name (parser, q, p->info.expr.arg1->info.value.text);
       break;
     case PT_DEFINE_VARIABLE:
       q = pt_append_nulstring (parser, q, "@");
-      q = pt_append_nulstring (parser, q, p->info.expr.arg1->info.value.text);
+      q = pt_append_session_variable_name (parser, q, p->info.expr.arg1->info.value.text);
       q = pt_append_nulstring (parser, q, " := ");
       r2 = pt_print_bytes (parser, p->info.expr.arg2);
       q = pt_append_varchar (parser, q, r2);
@@ -17778,6 +18021,17 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
   int prt_coll_id = -1;
   INTL_CODESET prt_cs = INTL_CODESET_NONE;
 
+  /* the cache key prints the value: the text a DEFAULT () folds to stays the same when a view below changes it */
+  if (p->info.value.is_folded_default && p->info.value.text != NULL && (parser->custom_print & PT_PRINT_HOST_VAR_COUNT))
+    {
+      const char *text = p->info.value.text;
+
+      p->info.value.text = NULL;
+      q = pt_print_value (parser, p);
+      p->info.value.text = text;
+      return q;
+    }
+
   /* at first, check NULL value */
   if (p->info.value.db_value_is_initialized)
     {
@@ -17972,7 +18226,17 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  if (p->info.value.text && prt_cs == INTL_CODESET_NONE && prt_coll_id == -1)
 	    {
-	      if (parser->flag.dont_prt_long_string && (strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH))
+	      /* only a long string is left out of a key print: the text printed here is long and it is the
+	       * string itself. The text of a value folded from an expression (pt_fold_const_expr ()) is that
+	       * expression, and judging it by its length alone made the length of the printed expression
+	       * decide whether the statement is prepared (CBRD-28637): the same query took the cached or the
+	       * per-execution path by how its folded CASE printed. A literal's text is its quoted form, a few
+	       * characters longer than its string (a bit string's string is its digits), so a literal just under
+	       * the limit is now printed whole, and the key still holds all of it; a short text is printed
+	       * whatever the string it stands for. */
+	      r1 = p->info.value.data_value.str;
+	      if (parser->flag.dont_prt_long_string && strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH
+		  && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
 		{
 		  parser->flag.long_string_skipped = 1;
 		  break;
@@ -18048,7 +18312,17 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  if (p->info.value.text && prt_cs == INTL_CODESET_NONE && prt_coll_id == -1)
 	    {
-	      if (parser->flag.dont_prt_long_string && (strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH))
+	      /* only a long string is left out of a key print: the text printed here is long and it is the
+	       * string itself. The text of a value folded from an expression (pt_fold_const_expr ()) is that
+	       * expression, and judging it by its length alone made the length of the printed expression
+	       * decide whether the statement is prepared (CBRD-28637): the same query took the cached or the
+	       * per-execution path by how its folded CASE printed. A literal's text is its quoted form, a few
+	       * characters longer than its string (a bit string's string is its digits), so a literal just under
+	       * the limit is now printed whole, and the key still holds all of it; a short text is printed
+	       * whatever the string it stands for. */
+	      r1 = p->info.value.data_value.str;
+	      if (parser->flag.dont_prt_long_string && strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH
+		  && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
 		{
 		  parser->flag.long_string_skipped = 1;
 		  break;
@@ -18125,6 +18399,55 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
       break;
     case PT_TYPE_BLOB:
     case PT_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      if (!(parser->custom_print & PT_PRINT_SUPPRESS_FOR_DBLINK))
+	{
+	  if (p->info.value.text && prt_cs == INTL_CODESET_NONE && prt_coll_id == -1)
+	    {
+	      if (parser->flag.dont_prt_long_string && (strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH))
+		{
+		  parser->flag.long_string_skipped = 1;
+		  break;
+		}
+
+	      q = pt_append_nulstring (parser, q, p->info.value.text);
+
+	      break;
+	    }
+	}
+      r1 = p->info.value.data_value.str;
+      if (parser->flag.dont_prt_long_string)
+	{
+	  if (r1 && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
+	    {
+	      parser->flag.long_string_skipped = 1;
+	      break;
+	    }
+	}
+
+      q = pt_append_string_prefix (parser, q, p);
+      if (prt_cs != INTL_CODESET_NONE)
+	{
+	  q = pt_append_nulstring (parser, q, lang_charset_introducer (prt_cs));
+	}
+      if (r1)
+	{
+	  q = pt_append_quoted_string (parser, q, (const char *) r1->bytes, r1->length);
+	}
+      else
+	{
+	  q = pt_append_nulstring (parser, q, "''");
+	}
+
+      if (prt_coll_id != -1)
+	{
+	  q = pt_append_nulstring (parser, q, " collate ");
+	  q = pt_append_nulstring (parser, q, lang_get_collation_name (prt_coll_id));
+	}
+      break;
+
+    case PT_TYPE_BFILE:
+    case PT_TYPE_CFILE:
     case PT_TYPE_NULL:
     case PT_TYPE_NA:
     case PT_TYPE_STAR:		/* as in count (*) */
@@ -18155,9 +18478,21 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
       break;
     case PT_TYPE_JSON:
       assert (p->info.value.data_value.str != NULL);
-      q = pt_append_nulstring (parser, q, "json \'");
-      q = pt_append_nulstring (parser, q, (char *) p->info.value.data_value.str->bytes);
-      q = pt_append_nulstring (parser, q, "\'");
+      {
+	const char *json_text = (const char *) p->info.value.data_value.str->bytes;
+	const char *quote;
+
+	/* not pt_append_quoted_string (): the json literal grammar takes a single string piece, so it must not split */
+	q = pt_append_nulstring (parser, q, "json \'");
+	while ((quote = strchr (json_text, '\'')) != NULL)
+	  {
+	    q = pt_append_bytes (parser, q, json_text, (int) (quote - json_text) + 1);
+	    q = pt_append_nulstring (parser, q, "\'");
+	    json_text = quote + 1;
+	  }
+	q = pt_append_nulstring (parser, q, json_text);
+	q = pt_append_nulstring (parser, q, "\'");
+      }
       break;
     default:
       q = pt_append_nulstring (parser, q, "-- Unknown value type --");
@@ -18619,6 +18954,7 @@ pt_apply_merge (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.merge.update.del_search_cond, arg);
   PT_APPLY_WALK (parser, p->info.merge.check_where, arg);
   PT_APPLY_WALK (parser, p->info.merge.waitsecs_hint, arg);
+  PT_APPLY_WALK (parser, p->info.merge.remote_source_select, arg);
 
   return p;
 }

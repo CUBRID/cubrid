@@ -39,6 +39,8 @@ struct val_descr;
 typedef struct val_descr VAL_DESCR;
 struct remote_dml_sink;
 typedef struct remote_dml_sink REMOTE_DML_SINK;
+struct merge_proc_node;
+typedef struct merge_proc_node MERGE_PROC_NODE;
 struct tp_domain;
 typedef struct tp_domain TP_DOMAIN;
 
@@ -97,6 +99,10 @@ struct dblink_conn_info
    * entries rebuilt from _db_global_tran during recovery lose this flag and
    * are guarded by the permanent-failure error-code check instead */
   bool xa_unsupported;
+  /* the _db_global_tran row of this participant (CCI_XA): set when the row is inserted, or read back from it.
+   * Its update and delete find the row by it: (gtrid, conn_handle) does not name one row, since the row of an
+   * earlier transaction with the same gtrid and connection handle number can still wait for its decision */
+  OID global_tran_oid;
 };
 
 /*
@@ -127,7 +133,8 @@ extern int dblink_close_scan (DBLINK_SCAN_INFO * scan_info, bool is_final);
 extern SCAN_CODE dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list);
 extern SCAN_CODE dblink_scan_reset (DBLINK_SCAN_INFO * scan_info);
 
-/* remote DML push-sink state, shared by INSERT / REPLACE SELECT and DELETE / UPDATE + local subquery */
+/* remote DML push-sink state, shared by INSERT / REPLACE SELECT and DELETE / UPDATE + local subquery,
+ * and by MERGE + local source */
 typedef struct dblink_dml_state DBLINK_DML_STATE;
 struct dblink_dml_state
 {
@@ -138,8 +145,12 @@ struct dblink_dml_state
 				 * (unsupported by the remote, or the request failed), so a failure must roll
 				 * back and tear down the whole remote transaction; the local transaction's
 				 * commit is then refused only when that rollback discards work of earlier
-				 * statements (the connection's has_uncommitted_dml mark). */
+				 * statements (the connection's has_uncommitted_dml mark).
+				 * Always false when commit_at_stmt_end (no savepoint). */
   bool rows_sent;		/* this statement has executed at least one row on the remote */
+  bool commit_at_stmt_end;	/* true: DBLINK_AUTO_COMMIT is on. The connection is this
+				 * statement's own. It commits when the statement succeeds,
+				 * and is closed when the statement ends. */
 };
 
 /* Assignments a remote ON DUPLICATE KEY UPDATE clause carries. cols[i] is the remote column name. exprs[i] is
@@ -158,16 +169,17 @@ typedef enum dblink_dml_kind
 {
   DBLINK_DML_INSERT,		/* uses attr_names/num_attrs/num_bind/odku */
   DBLINK_DML_REPLACE,		/* same params as INSERT but never odku: the grammar makes the two exclusive */
-  DBLINK_DML_DELETE,		/* uses key_col/op and src_dom */
-  DBLINK_DML_UPDATE		/* uses set_text/num_set, and key_col/op and src_dom when the statement has a WHERE */
+  DBLINK_DML_DELETE,		/* uses key_col/op */
+  DBLINK_DML_UPDATE,		/* uses set_text/num_set, and key_col/op when the statement has a WHERE */
+  DBLINK_DML_MERGE		/* uses merge */
 } DBLINK_DML_KIND;
 
 extern int dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML_SINK * sink,
 			    char **attr_names, int num_attrs, int num_bind, const char *set_text, int num_set,
-			    const DBLINK_ODKU_ASSIGNS * odku, TP_DOMAIN * src_dom, DBLINK_DML_STATE * state);
+			    const DBLINK_ODKU_ASSIGNS * odku, const MERGE_PROC_NODE * merge, DBLINK_DML_STATE * state);
 extern int dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VALUE ** vals,
 				   int num_vals, int *affected_rows);
-extern void dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state);
+extern int dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state);
 extern void dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state);
 extern void dblink_dml_close (DBLINK_DML_STATE * state);
 

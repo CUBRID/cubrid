@@ -70,3 +70,6 @@ elseif(WIN32)
 else()
   message( SEND_ERROR "Memory alloc unit test is only for unix/windows")
 endif ()
+
+add_test(NAME test_memory_alloc COMMAND test_memory_alloc)
+set_tests_properties(test_memory_alloc PROPERTIES TIMEOUT 120)

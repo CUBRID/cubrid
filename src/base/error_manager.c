@@ -339,6 +339,44 @@ static context *er_Singleton_context_p;
 static thread_local context *er_Sub_client_context_p = NULL;
 #endif
 
+#if !defined (SERVER_MODE)
+/*
+ * Statement failure mark.
+ *
+ * A client caller (csql, CAS) opens a statement scope with er_stmt_fail_begin (). Inside the scope, an error saying
+ * that the transaction ended (server down, deadlock victim) or that the statement must fail while the transaction
+ * goes on (lock timeout, interrupt) is remembered here, apart from the error area, so that er_clear () or a later
+ * er_set () cannot hide it from the caller. Nothing is remembered outside a scope, so programs that never open one
+ * (C API applications, utilities) behave as before.
+ *
+ * Code that wraps a best-effort attempt in er_stack_push () / er_stack_pop () declares that its failure may be
+ * ignored: a lock timeout or an interrupt marked inside is undone by er_stack_pop (). A transaction end is never
+ * undone.
+ */
+enum
+{
+  ER_STMT_FAIL_NONE = 0,
+  ER_STMT_FAIL_STMT,		/* the statement must fail; the transaction is still alive */
+  ER_STMT_FAIL_TRAN,		/* the transaction has ended (deadlock victim) */
+  ER_STMT_FAIL_DOWN		/* the transaction has ended because the server is down; CAS and drivers reconnect on it */
+};
+
+#define ER_STMT_FAIL_MAX_SAVED 64
+
+static thread_local int er_Stmt_fail_scope_depth = 0;
+static thread_local ER_STMT_FAIL_MARK er_Stmt_fail_mark = { NO_ERROR, ER_WARNING_SEVERITY, NULL, -1, NULL, false };
+
+static thread_local int er_Stmt_fail_saved_count = 0;
+static thread_local int er_Stmt_fail_saved[ER_STMT_FAIL_MAX_SAVED];	/* marked error id when a level was pushed */
+
+static int er_stmt_fail_kind (int err_id);
+static bool er_stmt_fail_is_kept (void);
+static void er_stmt_fail_clear (void);
+static void er_stmt_fail_note (int err_id, int severity, const char *file_name, int line_no, const char *msg);
+static void er_stmt_fail_save_on_push (void);
+static void er_stmt_fail_restore_on_pop (bool keep_error);
+#endif /* !SERVER_MODE */
+
 static void er_event_sigpipe_handler (int sig);
 static void er_event (void);
 static int er_event_init (void);
@@ -352,7 +390,8 @@ static FILE *er_file_open (const char *path);
 static bool er_file_isa_null_device (const char *path);
 static FILE *er_file_backup (FILE * fp, const char *path);
 
-static void er_call_stack_dump_on_error (int severity, int err_id);
+static bool er_call_stack_dump_needed (int severity, int err_id);
+static void er_log_call_stack (const char *entry_name, FILE * log_fh, long log_pos);
 static void er_notify_event_on_error (int err_id);
 static int er_set_internal (int severity, const char *file_name, const int line_no, int err_id, int num_args,
 			    bool include_os_error, FILE * fp, va_list * ap_ptr);
@@ -368,7 +407,9 @@ static ER_FMT *er_create_fmt_msg (ER_FMT * fmt, int err_id, const char *msg);
 static void er_clear_fmt (ER_FMT * fmt);
 static void er_internal_msg (ER_FMT * fmt, int code, int msg_num);
 static void *er_malloc_helper (std::size_t size, const char *file, int line);
-static void er_emergency (const char *file, int line, const char *fmt, ...);
+/* er_emergency formats only %d, %s and %% (%d reads an int); the printf attribute checks argument count and types only
+ * when the format uses just these, and does not check non-literal formats. */
+static void er_emergency (const char *file, int line, const char *fmt, ...) __attribute__ ((format (printf, 3, 4)));
 static int er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap);
 
 static int er_call_stack_init (void);
@@ -597,14 +638,14 @@ static void
 er_call_stack_final (void)
 {
 #if defined(LINUX)
-  if (fname_table == NULL)
+  fname_table_mutex.lock ();
+  if (fname_table != NULL)
     {
-      return;
+      mht_map (fname_table, er_fname_free, NULL);
+      mht_destroy (fname_table);
+      fname_table = NULL;
     }
-
-  mht_map (fname_table, er_fname_free, NULL);
-  mht_destroy (fname_table);
-  fname_table = NULL;
+  fname_table_mutex.unlock ();
 #endif
 }
 
@@ -937,7 +978,7 @@ er_init (const char *msglog_filename, int exit_ask)
   if (msgcat_init () != NO_ERROR)
     {
       // todo
-      er_emergency (__FILE__, __LINE__, er_Cached_msg[ER_ER_NO_CATALOG]);
+      er_emergency (__FILE__, __LINE__, "%s", er_Cached_msg[ER_ER_NO_CATALOG]);
       status = ER_FAILED;
     }
   else if (er_Is_cached_msg == false)
@@ -1364,6 +1405,9 @@ void
 er_print_callstack (const char *file_name, const int line_no, const char *fmt, ...)
 {
   va_list ap;
+  char entry_name[PATH_MAX];
+  FILE *log_fh;
+  long log_pos;
 
   // *INDENT-OFF*
   // protect log file mutex
@@ -1374,40 +1418,71 @@ er_print_callstack (const char *file_name, const int line_no, const char *fmt, .
   _er_log_debug_internal (file_name, line_no, fmt, &ap);
   va_end (ap);
 
-  FILE *out = (er_Msglog_fh != NULL) ? er_Msglog_fh : stderr;
-  er_dump_call_stack (out);
-  fprintf (out, "\n");
+  log_fh = er_Msglog_fh;
+  log_pos = (log_fh != NULL) ? ftell (log_fh) : -1;
+  log_file_lock.unlock ();
+
+  snprintf (entry_name, sizeof (entry_name), "file %s, line %d", file_name, line_no);
+  er_log_call_stack (entry_name, log_fh, log_pos);
 }
 
 /*
- * er_call_stack_dump_on_error - call stack dump
- *   return: none
+ * er_call_stack_dump_needed - whether the error is logged with the call stack
+ *   return: true to dump the call stack
  *   severity(in):
  *   err_id(in):
  */
-static void
-er_call_stack_dump_on_error (int severity, int err_id)
+static bool
+er_call_stack_dump_needed (int severity, int err_id)
 {
   assert (err_id != NO_ERROR);
 
   if (severity == ER_FATAL_ERROR_SEVERITY)
     {
-      er_dump_call_stack (er_Msglog_fh);
+      return true;
     }
   else if (prm_get_bool_value (PRM_ID_CALL_STACK_DUMP_ON_ERROR))
     {
-      if (!sysprm_find_err_in_integer_list (PRM_ID_CALL_STACK_DUMP_DEACTIVATION, err_id))
-	{
-	  er_dump_call_stack (er_Msglog_fh);
-	}
+      return !sysprm_find_err_in_integer_list (PRM_ID_CALL_STACK_DUMP_DEACTIVATION, err_id);
     }
   else
     {
-      if (sysprm_find_err_in_integer_list (PRM_ID_CALL_STACK_DUMP_ACTIVATION, err_id))
-	{
-	  er_dump_call_stack (er_Msglog_fh);
-	}
+      return sysprm_find_err_in_integer_list (PRM_ID_CALL_STACK_DUMP_ACTIVATION, err_id);
     }
+}
+
+/*
+ * er_log_call_stack - log the call stack of an entry that is already in the log
+ *   return: none
+ *   entry_name(in): what identifies the entry in the log
+ *   log_fh(in): log file of the entry
+ *   log_pos(in): position in log_fh right after the entry
+ *
+ * Note: the caller does not hold er_Log_file_mutex. Symbolizing can take seconds, and every log writer waits for it.
+ */
+static void
+er_log_call_stack (const char *entry_name, FILE * log_fh, long log_pos)
+{
+  char *call_stack = er_dump_call_stack_to_string ();
+
+  // *INDENT-OFF*
+  // protect log file mutex
+  std::unique_lock<std::mutex> log_file_lock (er_Log_file_mutex); // mutex is released on destructor
+  // *INDENT-ON*
+
+  if (call_stack != NULL)
+    {
+      FILE *out = (er_Msglog_fh != NULL) ? er_Msglog_fh : stderr;
+
+      if (out != log_fh || log_pos < 0 || ftell (out) != log_pos)
+	{
+	  /* another thread has logged since the entry */
+	  fprintf (out, "\nCall stack of %s\n", entry_name);
+	}
+      fputs (call_stack, out);
+      (void) fflush (out);
+    }
+  free_and_init (call_stack);
 }
 
 /*
@@ -1539,14 +1614,16 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
       && !(prm_get_bool_value (PRM_ID_ER_LOG_WARNING) == false && severity == ER_WARNING_SEVERITY)
       && er_Fnlog[severity] != NULL)
     {
+      bool dump_call_stack = er_call_stack_dump_needed (severity, err_id);
+      char entry_name[32];
+      FILE *log_fh;
+      long log_pos = -1;
+
       // *INDENT-OFF*
       // protect log file mutex
       std::unique_lock<std::mutex> log_file_lock (er_Log_file_mutex); // mutex is released on destructor
       // *INDENT-ON*
       (*er_Fnlog[severity]) (err_id);
-
-      /* call stack dump */
-      er_call_stack_dump_on_error (severity, err_id);
 
       /* event handler */
       er_notify_event_on_error (err_id);
@@ -1565,7 +1642,19 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
 	    }
 	}
 
+      snprintf (entry_name, sizeof (entry_name), "EID = %u", er_Eid);
+      log_fh = er_Msglog_fh;
+      if (dump_call_stack && log_fh != NULL)
+	{
+	  log_pos = ftell (log_fh);
+	}
+
       log_file_lock.unlock ();
+
+      if (dump_call_stack)
+	{
+	  er_log_call_stack (entry_name, log_fh, log_pos);
+	}
 
       if (er_Print_to_console && severity <= ER_ERROR_SEVERITY && crt_error.msg_area)
 	{
@@ -1587,6 +1676,11 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
     }
 
 end:
+
+#if !defined (SERVER_MODE)
+  /* mark even if the message could not be formatted; the message area may then hold a previous message */
+  er_stmt_fail_note (err_id, severity, file_name, line_no, (ret_val == NO_ERROR) ? crt_error.msg_area : NULL);
+#endif /* !SERVER_MODE */
 
   if (need_stack_pop)
     {
@@ -1761,10 +1855,14 @@ er_log (int err_id)
       {
 	ret = snprintf (more_info, sizeof (more_info), ", CLIENT = %s:%s(%d), EID = %u",
 			host_name ? host_name : "unknown", prog_name ? prog_name : "unknown", pid, er_Eid);
-	if (ret > 0)
-	  {
-	    more_info_p = &more_info[0];
-	  }
+      }
+    else
+      {
+	ret = snprintf (more_info, sizeof (more_info), ", EID = %u", er_Eid);
+      }
+    if (ret > 0)
+      {
+	more_info_p = &more_info[0];
       }
   }
 #else /* SERVER_MODE */
@@ -2248,7 +2346,47 @@ er_set_area_error (char *server_area)
 	}
     }
 
+#if !defined (SERVER_MODE)
+  er_stmt_fail_note (crt_error.err_id, severity, crt_error.file_name, crt_error.line_no, crt_error.msg_area);
+#endif /* !SERVER_MODE */
+
   return crt_error.err_id;
+}
+
+/*
+ * er_set_without_log - Set the error of this thread to one met in another thread of the process
+ *   return: nothing
+ *   err_id(in): the error id, er_errid () there
+ *   severity(in): its severity, er_get_severity () there
+ *   msg(in): its message, er_msg () there
+ *
+ * Note: The error is not logged: er_set () logged it in the thread that met it, with the same parameters.
+ */
+void
+er_set_without_log (int err_id, int severity, const char *msg)
+{
+  std::size_t length;
+
+  // *INDENT-OFF*
+  er_message &crt_error = context::get_thread_local_error ();
+  // *INDENT-ON*
+
+  assert (err_id < NO_ERROR && ER_LAST_ERROR < err_id);
+  assert (ER_FATAL_ERROR_SEVERITY <= severity && severity <= ER_MAX_SEVERITY);
+
+  if (msg == NULL)
+    {
+      msg = "";
+    }
+
+  crt_error.err_id = ((err_id >= 0 || err_id <= ER_LAST_ERROR) ? -1 : err_id);
+  crt_error.severity = severity;
+  crt_error.file_name = "Unknown from another thread";
+  crt_error.line_no = -1;
+
+  length = strlen (msg) + 1;
+  crt_error.reserve_message_area (length);
+  memcpy (crt_error.msg_area, msg, length);
 }
 
 /*
@@ -2269,6 +2407,9 @@ void
 er_stack_push (void)
 {
   (void) context::get_thread_local_context ().push_error_stack ();
+#if !defined (SERVER_MODE)
+  er_stmt_fail_save_on_push ();
+#endif /* !SERVER_MODE */
 }
 
 /*
@@ -2297,6 +2438,9 @@ er_stack_push_if_exists (void)
 
   // push
   (void) tl_context.push_error_stack ();
+#if !defined (SERVER_MODE)
+  er_stmt_fail_save_on_push ();
+#endif /* !SERVER_MODE */
 }
 
 /*
@@ -2307,6 +2451,12 @@ er_stack_push_if_exists (void)
 void
 er_stack_pop (void)
 {
+#if !defined (SERVER_MODE)
+  if (context::get_thread_local_context ().has_error_stack ())
+    {
+      er_stmt_fail_restore_on_pop (false);
+    }
+#endif /* !SERVER_MODE */
   context::get_thread_local_context ().pop_error_stack_and_destroy ();
 }
 
@@ -2330,6 +2480,9 @@ er_stack_pop_and_keep_error (void)
       return;
     }
 
+#if !defined (SERVER_MODE)
+  er_stmt_fail_restore_on_pop (true);
+#endif /* !SERVER_MODE */
   tl_context.pop_error_stack (top);
   if (top.err_id != NO_ERROR)
     {
@@ -2386,6 +2539,462 @@ er_stack_clearall (void)
       er_stack_pop_and_keep_error ();
     }
 }
+
+#if !defined (SERVER_MODE)
+/*
+ * er_stmt_fail_kind - classify an error for the statement failure mark
+ *   return: ER_STMT_FAIL_NONE, ER_STMT_FAIL_STMT, ER_STMT_FAIL_TRAN or ER_STMT_FAIL_DOWN
+ *   err_id(in): error identifier
+ *
+ * Note: ER_IS_LOCK_TIMEOUT_ERROR () includes ER_LK_UNILATERALLY_ABORTED, so the transaction end is tested first.
+ */
+static int
+er_stmt_fail_kind (int err_id)
+{
+  if (ER_IS_SERVER_DOWN_ERROR (err_id))
+    {
+      return ER_STMT_FAIL_DOWN;
+    }
+
+  if (err_id == ER_LK_UNILATERALLY_ABORTED)
+    {
+      return ER_STMT_FAIL_TRAN;
+    }
+
+  if (ER_IS_LOCK_TIMEOUT_ERROR (err_id) || err_id == ER_LK_PAGE_TIMEOUT || err_id == ER_INTERRUPTED)
+    {
+      return ER_STMT_FAIL_STMT;
+    }
+
+  return ER_STMT_FAIL_NONE;
+}
+
+/*
+ * er_stmt_fail_is_kept - is the mark kept across statement and error level boundaries
+ *   return: true if the marked error ended the transaction
+ */
+static bool
+er_stmt_fail_is_kept (void)
+{
+  return er_stmt_fail_kind (er_Stmt_fail_mark.err_id) >= ER_STMT_FAIL_TRAN;
+}
+
+/*
+ * er_stmt_fail_clear - remove the mark
+ *   return: none
+ */
+static void
+er_stmt_fail_clear (void)
+{
+  free_and_init (er_Stmt_fail_mark.msg);
+  er_Stmt_fail_mark.err_id = NO_ERROR;
+  er_Stmt_fail_mark.severity = ER_WARNING_SEVERITY;
+  er_Stmt_fail_mark.file_name = NULL;
+  er_Stmt_fail_mark.line_no = -1;
+  er_Stmt_fail_mark.tran_ended = false;
+}
+
+/*
+ * er_stmt_fail_note - remember an error that must fail the current statement
+ *   return: none
+ *   err_id(in): error identifier
+ *   severity(in): error severity
+ *   file_name(in): file where the error was set (a static string)
+ *   line_no(in): line where the error was set
+ *   msg(in): formatted message
+ */
+static void
+er_stmt_fail_note (int err_id, int severity, const char *file_name, int line_no, const char *msg)
+{
+  int new_kind, old_kind;
+
+  if (er_Stmt_fail_scope_depth <= 0 || severity > ER_ERROR_SEVERITY)
+    {
+      return;
+    }
+
+  new_kind = er_stmt_fail_kind (err_id);
+  if (new_kind == ER_STMT_FAIL_NONE)
+    {
+      return;
+    }
+
+  /* keep the first cause, but an ended transaction outranks a failed statement and a server down outranks
+   * a deadlock victim, so that CAS and drivers still reconnect */
+  old_kind = er_stmt_fail_kind (er_Stmt_fail_mark.err_id);
+  if (old_kind >= new_kind)
+    {
+      return;
+    }
+
+  er_stmt_fail_clear ();
+  er_Stmt_fail_mark.err_id = err_id;
+  er_Stmt_fail_mark.severity = severity;
+  er_Stmt_fail_mark.file_name = file_name;
+  er_Stmt_fail_mark.line_no = line_no;
+  if (msg != NULL)
+    {
+      size_t length = strlen (msg) + 1;
+
+      /* without memory the error id is still marked; the message is then empty */
+      er_Stmt_fail_mark.msg = (char *) malloc (length);
+      if (er_Stmt_fail_mark.msg != NULL)
+	{
+	  memcpy (er_Stmt_fail_mark.msg, msg, length);
+	}
+    }
+}
+
+/*
+ * er_stmt_fail_save_on_push - save the mark when an error level is pushed
+ *   return: none
+ */
+static void
+er_stmt_fail_save_on_push (void)
+{
+  if (er_Stmt_fail_scope_depth <= 0)
+    {
+      /* nothing is marked outside a statement scope, and the outermost er_stmt_fail_begin () starts counting anew */
+      return;
+    }
+
+  if (er_Stmt_fail_saved_count < ER_STMT_FAIL_MAX_SAVED)
+    {
+      er_Stmt_fail_saved[er_Stmt_fail_saved_count] = er_Stmt_fail_mark.err_id;
+    }
+  else if (er_Stmt_fail_saved_count == ER_STMT_FAIL_MAX_SAVED)
+    {
+      /* a statement failure marked in a deeper level is then kept: the statement fails rather than goes on */
+      er_log_debug (ARG_FILE_LINE, "er_stmt_fail_save_on_push: more than %d error levels in a statement scope\n",
+		    ER_STMT_FAIL_MAX_SAVED);
+    }
+  er_Stmt_fail_saved_count++;
+}
+
+/*
+ * er_stmt_fail_restore_on_pop - undo a statement failure marked inside a popped error level
+ *   return: none
+ *   keep_error(in): true if the popped level's error is kept
+ *
+ * Note: a level popped without keeping its error was a best-effort attempt, so a lock timeout or an interrupt
+ *       marked inside it is forgotten. A transaction end stays marked.
+ */
+static void
+er_stmt_fail_restore_on_pop (bool keep_error)
+{
+  if (er_Stmt_fail_saved_count <= 0)
+    {
+      return;
+    }
+
+  er_Stmt_fail_saved_count--;
+  if (keep_error || er_Stmt_fail_saved_count >= ER_STMT_FAIL_MAX_SAVED)
+    {
+      return;
+    }
+
+  if (er_stmt_fail_is_kept ())
+    {
+      return;
+    }
+
+  if (er_Stmt_fail_saved[er_Stmt_fail_saved_count] == NO_ERROR)
+    {
+      er_stmt_fail_clear ();
+    }
+  else
+    {
+      /* the first statement failure is kept, so a level pushed over it cannot have replaced it; only the error id
+       * is saved for that reason (er_stmt_fail_next () is not called inside a pushed level) */
+      assert (er_Stmt_fail_mark.err_id == er_Stmt_fail_saved[er_Stmt_fail_saved_count]);
+    }
+}
+
+/*
+ * er_stmt_fail_begin - open a statement scope
+ *   return: none
+ *   saved(out): the mark of the enclosing scope, to be passed to er_stmt_fail_end ()
+ *
+ * Note: scopes nest, e.g. a SQL statement run by a stored procedure callback inside a CAS request. A nested scope
+ *       starts without the enclosing statement failure, but an ended transaction stays marked.
+ *       The message of the enclosing mark moves to saved, so it is never copied; er_stmt_fail_end () must be called
+ *       with the same saved, or the message leaks.
+ */
+void
+er_stmt_fail_begin (ER_STMT_FAIL_MARK * saved)
+{
+  assert (saved != NULL);
+
+  if (er_Stmt_fail_scope_depth <= 0)
+    {
+      /* nothing outside a scope is kept */
+      er_stmt_fail_clear ();
+      er_Stmt_fail_scope_depth = 0;
+      er_Stmt_fail_saved_count = 0;
+      *saved = er_Stmt_fail_mark;
+    }
+  else if (er_stmt_fail_is_kept ())
+    {
+      /* the ended transaction stays marked in the nested scope; the mark keeps its message */
+      *saved = er_Stmt_fail_mark;
+      saved->msg = NULL;
+    }
+  else
+    {
+      /* move the enclosing statement failure to saved */
+      *saved = er_Stmt_fail_mark;
+      er_Stmt_fail_mark.msg = NULL;
+      er_stmt_fail_clear ();
+    }
+
+  er_Stmt_fail_scope_depth++;
+}
+
+/*
+ * er_stmt_fail_end - close a statement scope
+ *   return: none
+ *   saved(in/out): the mark returned by er_stmt_fail_begin (); its message is taken back or freed
+ *
+ * Note: the caller must have taken the outcome of the scope with er_stmt_fail_resolve () before. Closing the
+ *       outermost scope removes the mark.
+ */
+void
+er_stmt_fail_end (ER_STMT_FAIL_MARK * saved)
+{
+  assert (saved != NULL);
+
+  if (er_Stmt_fail_scope_depth <= 0)
+    {
+      assert (false);
+      free_and_init (saved->msg);
+      return;
+    }
+
+  er_Stmt_fail_scope_depth--;
+  if (er_Stmt_fail_scope_depth == 0 || er_stmt_fail_is_kept ())
+    {
+      /* the outermost scope is closed, or an ended transaction outranks the enclosing statement failure */
+      if (er_Stmt_fail_scope_depth == 0)
+	{
+	  er_stmt_fail_clear ();
+	}
+      free_and_init (saved->msg);
+      return;
+    }
+
+  er_stmt_fail_clear ();
+  er_Stmt_fail_mark = *saved;
+  saved->msg = NULL;
+}
+
+/*
+ * er_stmt_fail_next - start the next statement of the same scope
+ *   return: none
+ *
+ * Note: for callers that run several statements in one request (CAS batch and array execution) and report each
+ *       outcome on its own. A deadlock victim is cleared too: the caller has already rolled the transaction back
+ *       (auto commit) or stopped running statements, so the next statement runs in a new transaction. A server
+ *       down stays marked, since CAS does not reconnect in the middle of a request.
+ */
+void
+er_stmt_fail_next (void)
+{
+  if (er_Stmt_fail_scope_depth > 0 && er_stmt_fail_kind (er_Stmt_fail_mark.err_id) < ER_STMT_FAIL_DOWN)
+    {
+      er_stmt_fail_clear ();
+    }
+}
+
+/*
+ * er_stmt_fail_get - get the error that must fail the current statement
+ *   return: error identifier, or NO_ERROR
+ */
+int
+er_stmt_fail_get (void)
+{
+  if (er_Stmt_fail_scope_depth <= 0)
+    {
+      return NO_ERROR;
+    }
+
+  return er_Stmt_fail_mark.err_id;
+}
+
+/*
+ * er_stmt_fail_is_tran_ended - is the marked error the end of the transaction
+ *   return: true or false
+ */
+bool
+er_stmt_fail_is_tran_ended (void)
+{
+  return er_stmt_fail_get () != NO_ERROR && er_stmt_fail_is_kept ();
+}
+
+/*
+ * er_stmt_fail_note_tran_end - remember that the transaction ended after the statement failure was marked
+ *   return: none
+ *
+ * Note: called by the client transaction manager when it rolls the transaction back. What the statement did before
+ *       went with that transaction, so the next one must not be refused a commit for it; see
+ *       tran_set_rollback_required (). Once marked, the statement can change nothing more (see
+ *       er_stmt_fail_blocks_request ()), so nothing of it is left in the next transaction either.
+ */
+void
+er_stmt_fail_note_tran_end (void)
+{
+  if (er_stmt_fail_get () != NO_ERROR)
+    {
+      er_Stmt_fail_mark.tran_ended = true;
+    }
+}
+
+/*
+ * er_stmt_fail_is_before_tran_end - did the transaction end after the error was marked
+ *   return: true or false
+ */
+bool
+er_stmt_fail_is_before_tran_end (void)
+{
+  return er_stmt_fail_get () != NO_ERROR && er_Stmt_fail_mark.tran_ended;
+}
+
+/*
+ * er_stmt_fail_blocks_request - must a new server request of the statement be refused
+ *   return: true or false
+ *
+ * Note: once the statement has to fail, nothing more of it may reach the server. While the transaction goes on, the
+ *       server undid only the request that failed, and the statement savepoint is rolled back by the caller. After a
+ *       deadlock victim the server has rolled the transaction back, so the rest of the statement would run in a new
+ *       transaction, with the dirty objects of the aborted one still in the workspace. After a server down there is
+ *       no server to reach.
+ */
+bool
+er_stmt_fail_blocks_request (void)
+{
+  return er_stmt_fail_get () != NO_ERROR;
+}
+
+/*
+ * er_stmt_fail_raise - make the marked error the current error
+ *   return: the marked error, or NO_ERROR
+ */
+int
+er_stmt_fail_raise (void)
+{
+  int err_id = er_stmt_fail_get ();
+
+  if (err_id == NO_ERROR)
+    {
+      return NO_ERROR;
+    }
+
+  // *INDENT-OFF*
+  er_message &crt_error = context::get_thread_local_error ();
+  // *INDENT-ON*
+  const char *msg = (er_Stmt_fail_mark.msg != NULL) ? er_Stmt_fail_mark.msg : "";
+  size_t length = strlen (msg) + 1;
+
+  /* keep where the error was first set, for the error log and call stack dumps */
+  crt_error.set_error (err_id, er_Stmt_fail_mark.severity, er_Stmt_fail_mark.file_name, er_Stmt_fail_mark.line_no);
+  crt_error.reserve_message_area (length);
+  memcpy (crt_error.msg_area, msg, length);
+
+  return err_id;
+}
+
+/*
+ * er_stmt_fail_is_reported_by - does an error already report the marked failure
+ *   return: true or false
+ *   err_id(in): error that is about to be reported
+ *
+ * Note: an error of the same kind as the mark, or of a higher kind (e.g. a server down after a lock timeout or a
+ *       deadlock victim), may stand. Server down errors are one kind, so CAS and drivers reconnect on any of them.
+ */
+bool
+er_stmt_fail_is_reported_by (int err_id)
+{
+  int err_kind;
+
+  if (er_stmt_fail_get () == NO_ERROR)
+    {
+      return true;
+    }
+
+  err_kind = er_stmt_fail_kind (err_id);
+  return err_kind != ER_STMT_FAIL_NONE && err_kind >= er_stmt_fail_kind (er_Stmt_fail_mark.err_id);
+}
+
+/*
+ * er_stmt_fail_resolve - decide the outcome of a statement against the mark
+ *   return: error to report, or the given result if the statement may stand
+ *   error(in): result of the statement (negative on error)
+ *
+ * Note: a statement that succeeded, or failed with an error that does not report the mark, reports the marked
+ *       error instead.
+ */
+int
+er_stmt_fail_resolve (int error)
+{
+  if (er_stmt_fail_get () == NO_ERROR)
+    {
+      return error;
+    }
+
+  if (error < NO_ERROR && er_stmt_fail_is_reported_by (er_errid ()))
+    {
+      return error;
+    }
+
+  return er_stmt_fail_raise ();
+}
+
+/*
+ * er_stmt_fail_log - log the error marked on the current statement, where it was set and its message
+ *   return: none
+ *   reason(in): what the marked error leads to
+ *
+ * Note: written only while the er_log_debug parameter is on. An error from the server is marked without its place.
+ */
+void
+er_stmt_fail_log (const char *reason)
+{
+  int err_id = er_stmt_fail_get ();
+
+  if (err_id == NO_ERROR)
+    {
+      return;
+    }
+
+  er_log_debug (ARG_FILE_LINE, "statement failure mark: error %d (%s:%d) %s: %s\n", err_id,
+		er_Stmt_fail_mark.file_name != NULL ? er_Stmt_fail_mark.file_name : "", er_Stmt_fail_mark.line_no,
+		reason, er_Stmt_fail_mark.msg != NULL ? er_Stmt_fail_mark.msg : "");
+}
+
+/*
+ * er_stmt_fail_forget_committed - forget the failure of a statement the server has already committed
+ *   return: the forgotten error, or NO_ERROR
+ *
+ * Note: a statement run with auto commit may be committed by the server at the end of its execution. A failure
+ *       marked during or after that request cannot undo the statement any more, and reporting it would make the
+ *       application retry a statement that is committed. The error is only logged. A server down stays marked, so
+ *       that CAS still reconnects and the next request of the scope is refused.
+ */
+int
+er_stmt_fail_forget_committed (void)
+{
+  int err_id = er_stmt_fail_get ();
+
+  if (err_id == NO_ERROR || er_stmt_fail_kind (err_id) >= ER_STMT_FAIL_DOWN)
+    {
+      return NO_ERROR;
+    }
+
+  er_stmt_fail_log ("after the server commit");
+  er_stmt_fail_clear ();
+
+  return err_id;
+}
+#endif /* !SERVER_MODE */
 
 
 /*

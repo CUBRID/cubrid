@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,13 +30,17 @@
 
 struct oos_record_header
 {
-  int total_data_length;	/* total length of user data across all chunks (excluding OOS headers) */
-  int chunk_index;		/* 0-based index of this chunk in the chain */
+  INT64 total_data_length;	/* total length of user data across all chunks (excluding OOS headers); for an internal
+				 * LOB chain, the value's length before compression, not the bytes its chunks hold */
+  int chunk_index;		/* 0 at the head, one more at each chunk toward the tail; an internal LOB chain
+				 * skips the indexes its compressed units leave unused */
   OID next_chunk_oid;		/* OID of next chunk, or NULL OID if this is the last */
   LOG_LSA next_chunk_stamp;	/* identity stamp the next chunk carries, or NULL_LSA if this is the last.
 				 * Chains are written tail first, so it is known when this link is written.
 				 * The reclaimer follows a link only when the slot it names still carries
-				 * this stamp, so a rerun never walks into a reused slot (ADR-0008). */
+				 * this stamp, so a rerun never walks into a reused slot (ADR-0008), and a
+				 * read checks it the same way, so a read that overlaps a reclaim never
+				 * returns bytes of a reused slot (CBRD-27981). */
   LOG_LSA identity_stamp;	/* Identity stamp of this chunk (CBRD-26950): the page LSA observed under
 				 * the write latch immediately before this chunk's insert was logged. The
 				 * head chunk's value is also stored in the owning heap record's OOS inline
@@ -76,48 +79,38 @@ struct oos_chain_ref
  * for a malformed chain, which a rerun rejects again: it is reported and left in place. */
 enum oos_reclaim_intent_flag
 {
-  OOS_RECLAIM_DIAGNOSE_SKIPS = 0x1	/* the owner held the only reference; report a skipped chain */
+  OOS_RECLAIM_DIAGNOSE_SKIPS = 0x1,	/* the owner held the only reference; report a skipped chain */
+  OOS_RECLAIM_INTERNAL_LOB = 0x2	/* the chains are in the heap's internal LOB file, not its OOS file */
 };
 
 extern int oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
+				   const char *op_ctx, cubbase::span<const oos_chain_ref> refs);
+extern int oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
 				   const char *op_ctx, const std::vector<oos_chain_ref> &refs);
+extern int oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid,
+					int flags, const char *op_ctx, cubbase::span<const oos_chain_ref> refs);
 extern int oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid,
 					int flags, const char *op_ctx, const std::vector<oos_chain_ref> &refs);
 extern int oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid,
-				       const std::vector<oos_chain_ref> &refs);
-/* Vacuum's consumer of one RVOOS_NOTIFY_VACUUM record. emptied_vpids receives the pages the deletes
- * emptied. The notify record names its OOS file; it is returned through oos_vfid_out. Returns NO_ERROR,
- * ER_INTERRUPTED (shutdown), the error of a failed heap header lookup for the OOS file, whose heap is
- * returned through heap_hfid_out (the caller leaves the block for a later run), or, with defer_transient,
- * ER_VACUUM_OOS_RECLAIM_DEFERRED for a wait that timed out or a failed allocation in the reclaim (the caller
- * leaves the block for a later run, which finishes the chains); any other failure stops the server, so
- * restart processes the block again. A notification that needs the OOS file of a heap in deferred_heaps (may be
- * NULL) is left alone: NO_ERROR, nothing reclaimed, because the caller already left the block for a later run.
- * notify_data is copied before the first page fix, so it may point into the caller's log page. */
+				       cubbase::span<const oos_chain_ref> refs, int flags = 0);
+extern int oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid,
+				       const std::vector<oos_chain_ref> &refs, int flags = 0);
+/* Vacuum's consumer of one RVOOS_NOTIFY_VACUUM record. Returns NO_ERROR, ER_INTERRUPTED (shutdown), the error
+ * of a failed heap header lookup for the OOS file, whose heap is returned through heap_hfid_out (the caller
+ * leaves the block for a later run), or, with defer_transient, ER_VACUUM_OOS_RECLAIM_DEFERRED for a wait that
+ * timed out or a failed allocation in the reclaim (the caller leaves the block for a later run, which finishes
+ * the chains); any other failure stops the server, so restart processes the block again. A notification that
+ * needs the OOS file of a heap in deferred_heaps (may be NULL) is left alone: NO_ERROR, nothing reclaimed,
+ * because the caller already left the block for a later run. notify_data is copied before the first page fix,
+ * so it may point into the caller's log page. */
 extern int oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *notify_data, int notify_length,
-					VFID *oos_vfid_out, HFID *heap_hfid_out, std::vector<VPID> *emptied_vpids,
-					const std::vector<VFID> *deferred_heaps, bool defer_transient);
-
-/* While one is in scope on a thread, the reclaim postpones that run on that thread report the pages
- * they empty to it instead of discarding them. Vacuum opens one around the sysop commit of a REMOVE,
- * then hands the pages to oos_reclaim_empty_pages after unfixing the heap page. */
-class oos_emptied_page_sink
-{
-  public:
-    explicit oos_emptied_page_sink (std::vector<VPID> &pages);
-    ~oos_emptied_page_sink ();
-    oos_emptied_page_sink (const oos_emptied_page_sink &) = delete;
-    oos_emptied_page_sink &operator= (const oos_emptied_page_sink &) = delete;
-
-  private:
-    std::vector<VPID> *m_previous;
-};
+					HFID *heap_hfid_out, const std::vector<VFID> *deferred_heaps, bool defer_transient);
 
 /* What oos_delete did with the chain a reference names. Every skip is a successful call that modified
- * nothing, set no error and reported no reclaim candidate: the chain the reference described is gone,
- * and whatever occupies its head location now belongs to another slot or page incarnation. The outcome
- * lets a caller tell a real reclamation from a skip without an occupancy probe, and name the reason when
- * it diagnoses the skip (CBRD-26950). A failed call reports OOS_DELETE_OUTCOME_UNKNOWN, so a caller that
+ * nothing and set no error: the chain the reference described is gone, and whatever occupies its head
+ * location now belongs to another slot or page incarnation. The outcome lets a caller tell a real
+ * reclamation from a skip without an occupancy probe, and name the reason when it diagnoses the skip
+ * (CBRD-26950). A failed call reports OOS_DELETE_OUTCOME_UNKNOWN, so a caller that
  * reads the outcome before the return code is never told a chain was reclaimed when it was not. */
 enum oos_delete_outcome
 {
@@ -209,17 +202,17 @@ struct oos_hdr_stats
 };
 
 extern int oos_create_file (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &class_oid, VFID &oos_vfid);
+/* Internal LOB storage reuses the OOS file layout under its own file type; the owner descriptor is required so
+ * FILE_INTERNAL_LOB stays traversable and lock-protectable exactly like FILE_OOS. */
+extern int oos_create_file_with_type (THREAD_ENTRY *thread_p, int file_type, const HFID &heap_hfid,
+				      const OID &class_oid, VFID &oos_vfid);
 #if defined (CUBRID_UNIT_TEST_ENABLED)
 /* Low-level OOS tests use a synthetic, non-null owner descriptor while exercising storage in isolation. */
 extern int oos_create_file (THREAD_ENTRY *thread_p, VFID &oos_vfid);
 #endif /* CUBRID_UNIT_TEST_ENABLED */
 extern int oos_remove_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
-/* Batch empty-page reclaim for an explicit candidate list (vacuum's fast path). Candidates are
- * sorted and deduped in place. Idempotent and zero-wait per page: busy, already-deallocated,
- * re-filled and sticky-first-page candidates are skipped. Stops at the first error (notably
- * ER_INTERRUPTED) and propagates it; unprocessed candidates stay allocated for a future pass.
- * Chunk deletes are redo-only and never undone (ADR-0008), so no undo can target an empty page. */
-extern int oos_reclaim_empty_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, std::vector<VPID> &candidates);
+/* Forgets the bestspace hints of an OOS file that file_destroy destroys. */
+extern void oos_bestspace_drop_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
 /* Inserts src.size() bytes; on multi-page payloads, oid is the head-chunk OID. identity_stamp_out
  * (optional) receives the head chunk's identity stamp; a caller that persists an OOS inline stub
  * must store it next to the head OOS OID (CBRD-26950). */
@@ -228,15 +221,66 @@ extern int oos_insert (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer 
 /* Inserts requests in logical order; each request receives its head OOS OID and, when asked, the
  * head chunk's identity stamp. */
 extern int oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos_insert_request> requests);
+
+/* ---- Incremental chain writer ----------------------------------------------------------------
+ *
+ * Builds the same chunk chain as oos_insert () without the whole value in memory, except that
+ * oos_chain_insert_skip_to () can leave chunk indexes unused, as an internal LOB chain does.  Chunks come TAIL-FIRST,
+ * so each header is stamped with the already-written next chunk's OID and the last one inserted is the head.  Each
+ * is published for replication as a standalone record; the chunk indexes must be known up front.
+ */
+struct oos_chain_writer
+{
+  VFID oos_vfid;
+  INT64 total_data_length;	/* stamped into every chunk header */
+  int next_index;		/* chunk_index of the next chunk to insert; counts down to 0 (head) */
+  OID next_chunk_oid;		/* the already-written following chunk; NULL while writing the tail */
+  LOG_LSA next_chunk_stamp;	/* that chunk's identity stamp, stored in the link (ADR-0008) */
+};
+using OOS_CHAIN_WRITER = struct oos_chain_writer;
+
+/* Usable payload bytes in one chunk (the chain header is already excluded). */
+extern int oos_chain_max_chunk_payload (void);
+/* index_count: the chunk indexes of the chain are below it (>= 1); the first chunk inserted takes the highest. */
+extern void oos_chain_insert_begin (const VFID &oos_vfid, INT64 total_data_length, int index_count,
+				    OOS_CHAIN_WRITER &writer);
+/* The next chunk inserted takes chunk_index, which may not be above the next index; the indexes skipped stay unused
+ * (an internal LOB unit that compression shortened). */
+extern int oos_chain_insert_skip_to (OOS_CHAIN_WRITER &writer, int chunk_index);
+/* Inserts the next chunk (tail-first order) and returns its OID; identity_stamp_out (optional) receives the
+ * chunk's identity stamp, and the head chunk's is the one the OOS inline stub must carry. */
+extern int oos_chain_insert_next (THREAD_ENTRY *thread_p, OOS_CHAIN_WRITER &writer, oos_buffer chunk, OID &oid,
+				  LOG_LSA *identity_stamp_out = NULL);
+/* Inserts one chunk with a caller-supplied chain position.  Used where the position is dictated from
+ * outside instead of a local countdown - notably HA apply, which re-inserts a replicated chunk keeping
+ * the master's chunk_index but relinking next_chunk_oid to the slave's own preceding chunk. */
+extern int oos_chain_insert_chunk (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer chunk,
+				   INT64 total_data_length, int chunk_index, const OID &next_chunk_oid,
+				   const LOG_LSA &next_chunk_stamp, OID &oid,
+				   LOG_LSA *identity_stamp_out = NULL);
+/* Reads one chunk addressed directly by OID, returning its chain header (with its identity stamp) and payload; an
+ * empty dest fetches only the header (to walk a chain without copying payload). */
+extern int oos_chain_read_chunk (THREAD_ENTRY *thread_p, const OID &oid, oos_buffer dest, int &payload_len,
+				 OOS_RECORD_HEADER &header);
+/* True when the next chunk to insert is the chain head (chunk_index 0). */
+extern bool oos_chain_insert_is_head_next (const OOS_CHAIN_WRITER &writer);
+/* True once every chunk has been inserted (the last returned OID is the head). */
+extern bool oos_chain_insert_done (const OOS_CHAIN_WRITER &writer);
 /* Reads exactly dest.size() bytes of the chain ref names; the caller obtains the length from the
  * heap record's inline 8B field (or oos_get_length in tests) and sizes dest. A stale reference fails
- * with ER_HEAP_OOS_CORRUPTED_RECORD and never delivers another chain's bytes into dest: a
- * deallocated head page, a head page that is no longer an OOS page, a missing head slot, a head
- * chunk whose identity stamp differs from ref.identity_stamp, and a stamp-matching target that is
- * not a chain head are all rejected before any payload is copied. Identity is compared before any
- * other property of the current occupant is interpreted. Operational failures (I/O, interrupt)
- * keep their own error. The head page is fixed with the deallocation-tolerant fix, which adds a
- * sector-reservation check (two fixes of cached volume pages) per head page (CBRD-26950). */
+ * with ER_HEAP_OOS_CORRUPTED_RECORD and, as long as the chain was written with logging enabled
+ * (identity stamps are unique across slot reuse only for logged writes; see oos_delete), never
+ * delivers another chain's bytes into dest: a deallocated head page, a head page that is no longer an
+ * OOS page, a missing head slot, a head chunk whose identity stamp differs from ref.identity_stamp,
+ * and a stamp-matching target that is not a chain head are all rejected before any payload is
+ * copied. Every continuation chunk is checked the same way against the link of the chunk before it
+ * (next-chunk OID and next-chunk stamp), so a read that passed the head check while the reclaimer was
+ * deleting the chain from its tail fails at the first deleted, reused or deallocated continuation
+ * instead of returning bytes of another chain (CBRD-27981). Identity is compared before the current
+ * occupant's position and length are interpreted; only the minimum record size, which every record
+ * of an OOS page meets, is checked first. Operational failures (I/O, interrupt) keep their own error.
+ * Every chunk page is fixed with the deallocation-tolerant fix, whose sector-reservation check is
+ * served from disk_manager's in-memory bitmap cache after restart recovery (CBRD-26950, CBRD-27981). */
 extern int oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest);
 extern int oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests);
 /* The OOS reclaimer (ADR-0008): deletes the OOS value chain ref names with redo-only records, so a
@@ -246,22 +290,19 @@ extern int oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request
  * it names carries the stamp stored in the link. It deletes from the tail and the head last, so an
  * interrupted reclaim leaves a linked prefix with an intact head and a rerun finishes it.
  * A deallocated head page, a head page that is no longer an OOS page, a missing head slot or a
- * mismatched head stamp is a successful no-op that modifies nothing, leaves the error stack clean
- * and reports no candidate, which gives every caller retry idempotency without extra state as long
+ * mismatched head stamp is a successful no-op that modifies nothing and leaves the error stack clean,
+ * which gives every caller retry idempotency without extra state as long
  * as the chain was written with logging enabled; the page type is checked under the latch before the
  * page is read as a slotted page.
  * A stamp-matching reference to a continuation chunk is malformed and fails with
  * ER_HEAP_OOS_CORRUPTED_RECORD before any chunk is modified, and a reference with no head OOS OID at
  * all fails with ER_HEAP_OOS_INVALID_ARGUMENT. Operational failures keep their own error (CBRD-26950).
- * emptied_vpids (optional): every page this delete left with zero records is appended once, so
- * batch-boundary callers can feed oos_reclaim_empty_pages after committing. Pages that still
- * hold other chunks are not candidates and are not reported.
  * outcome_out (optional): receives what happened, see oos_delete_outcome. Vacuum passes nothing and
  * stays quiet, because a retry finding its target gone is expected there; the eager cleanup of a
  * non-MVCC UPDATE or DELETE asks and diagnoses every skip, because the row it completes was the only
  * reference and a vanished or reused target is unexpected. */
 extern int oos_delete (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_ref &ref,
-		       std::vector<VPID> *emptied_vpids = NULL, oos_delete_outcome *outcome_out = NULL);
+		       oos_delete_outcome *outcome_out = NULL);
 /* Occupancy probe for tests and diagnostics: *out_exists is true iff SOME record occupies the slot
  * at oid. A deallocated page, a page that is no longer an OOS page and a removed slot all report
  * "gone" with NO_ERROR; any other failure is propagated. It proves occupancy, not identity: it
@@ -272,7 +313,101 @@ extern int oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_e
  * reference in tests and diagnostics. Fails when the page is deallocated or no longer an OOS page,
  * or the slot is absent. */
 extern int oos_get_identity_stamp (THREAD_ENTRY *thread_p, const OID &head_oid, LOG_LSA *identity_stamp_out);
-extern int oos_get_length (THREAD_ENTRY *thread_p, const OID &oid);
+extern INT64 oos_get_length (THREAD_ENTRY *thread_p, const OID &oid);
+
+/* Forward-only streaming reader over an OOS chunk chain: open with oos_read_open on the chain reference, then call
+ * oos_read_pull until nread == 0.  Memory stays bounded and the chain is walked once, unlike repeated oos_read.
+ * A dest with no buffer (data () NULL) skips dest.size () bytes without copying them.
+ * A head chunk that does not carry the reference's identity stamp, or a chunk whose slot another chain took while
+ * the walk was on its way, fails with ER_HEAP_OOS_CORRUPTED_RECORD. */
+struct oos_reader
+{
+  OID current;			/* chunk currently being read; NULL OID once exhausted */
+  LOG_LSA head_identity_stamp;	/* the reference's identity stamp, checked when the head is read */
+  LOG_LSA current_identity_stamp;	/* stamp `current` must carry: the previous chunk's link (CBRD-27981) */
+  OID prev;			/* the chunk before `current`, which must still link to it */
+  LOG_LSA prev_identity_stamp;
+  int chunk_consumed;		/* bytes already returned from current chunk's payload */
+  int prev_index;		/* chunk_index of `prev`, -1 while `current` is the head: `current` must carry a
+				 * higher one, not always the next (an internal LOB chain skips indexes) */
+};
+using OOS_READER = struct oos_reader;
+
+extern int oos_read_open (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, OOS_READER &reader);
+extern int oos_chain_check_link (THREAD_ENTRY *thread_p, const OID &prev, const LOG_LSA &prev_stamp, const OID &next);
+extern int oos_read_pull (THREAD_ENTRY *thread_p, OOS_READER &reader, oos_buffer dest, int &nread);
+
+/* checkdb: what oos_check_chain found at the chunk where it stopped. */
+enum oos_check_verdict
+{
+  OOS_CHECK_CHAIN_OK = 0,	/* every chunk is in place and the chain matches the reference */
+  OOS_CHECK_PAGE_GONE,		/* the page of the chunk is deallocated or no longer an OOS page */
+  OOS_CHECK_SLOT_EMPTY,		/* the slot of the chunk holds no record */
+  OOS_CHECK_SHORT_RECORD,	/* the slot holds a record shorter than a chunk header */
+  OOS_CHECK_RECORD_OUT_OF_PAGE,	/* the slot holds a record that reaches past the end of its page */
+  OOS_CHECK_STAMP_MISMATCH,	/* the chunk carries another identity stamp than the stub or the link expects */
+  OOS_CHECK_BAD_CHUNK_INDEX,	/* the chunk is not the next one of the chain (the head must have index 0) */
+  OOS_CHECK_BAD_TOTAL_LENGTH,	/* the chunk's chain length differs from the length the stub stores */
+  OOS_CHECK_EMPTY_CHUNK,	/* the chunk holds no data */
+  OOS_CHECK_BAD_DATA_LENGTH,	/* the chunks hold more or fewer bytes than the chain length */
+  OOS_CHECK_TOO_MANY_CHUNKS	/* the links do not end within the chunk count the chain length allows */
+};
+
+/* checkdb: the verdict on one chain and where it was reached. */
+struct oos_check_report
+{
+  oos_check_verdict verdict;
+  int chunk_index;		/* position in the chain of the chunk the verdict is about; 0 is the head */
+  OID chunk_oid;		/* OID of that chunk */
+  LOG_LSA expected_stamp;	/* OOS_CHECK_STAMP_MISMATCH: the stamp the stub or the link expects */
+  LOG_LSA found_stamp;		/* OOS_CHECK_STAMP_MISMATCH: the stamp the chunk carries */
+  INT64 expected;		/* chunk index, chain length or data length the chain must have */
+  INT64 found;			/* the value found */
+};
+
+/* checkdb: walks the chain ref names, reading the chunk headers only, and checks it against the length the stub
+ * stores, with the rules oos_read applies: the head carries ref.identity_stamp, has chunk index 0 and that length;
+ * every link leads to a chunk that carries the stamp the link stores and has the next index and the same length;
+ * the links end and the chunks hold exactly that many bytes. Every page is fixed with the deallocation-tolerant fix,
+ * so a link into a deallocated page is a verdict, not an assertion. Returns NO_ERROR with the verdict in report_out,
+ * or the error of an operational failure (I/O, interrupt). */
+extern int oos_check_chain (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, DB_BIGINT length,
+			    oos_check_report &report_out);
+/* checkdb: writes an English description of a verdict other than OOS_CHECK_CHAIN_OK to buf. */
+extern void oos_check_describe (const oos_check_report &report, char *buf, std::size_t buf_size);
+
+/* Strict order of chain references by head OID and then identity stamp, for sorted lookups. */
+inline bool
+oos_chain_ref_less (const oos_chain_ref &a, const oos_chain_ref &b)
+{
+  if (a.head_oid.volid != b.head_oid.volid)
+    {
+      return a.head_oid.volid < b.head_oid.volid;
+    }
+  if (a.head_oid.pageid != b.head_oid.pageid)
+    {
+      return a.head_oid.pageid < b.head_oid.pageid;
+    }
+  if (a.head_oid.slotid != b.head_oid.slotid)
+    {
+      return a.head_oid.slotid < b.head_oid.slotid;
+    }
+  return LSA_LT (&a.identity_stamp, &b.identity_stamp);
+}
+
+/* checkdb: a chain head (chunk index 0) of an OOS file and the chain length it stores. */
+struct oos_check_head
+{
+  oos_chain_ref ref;
+  int length;
+};
+
+/* checkdb: appends to unreferenced_out every chain head of oos_vfid whose OID and identity stamp no element of
+ * sorted_refs (sorted by oos_chain_ref_less) has. The caller must exclude every writer of the file and every pending
+ * reclaim for the result to be exact. */
+extern int oos_check_find_unreferenced_heads (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
+    const std::vector<oos_chain_ref> &sorted_refs,
+    std::vector<oos_check_head> &unreferenced_out);
 
 extern int oos_rv_redo_delete (THREAD_ENTRY *thread_p, LOG_RCV *rcv);
 extern int oos_rv_undo_insert (THREAD_ENTRY *thread_p, LOG_RCV *rcv);
@@ -321,6 +456,9 @@ struct oos_debug_counters
   unsigned long long read_values_per_fixed_page;
   unsigned long long reclaim_growth_examined_pages;
   unsigned long long reclaim_growth_laps;
+  unsigned long long reclaim_growth_reused_pages;	/* empty pages a growth took instead of allocating */
+  unsigned long long reclaim_growth_reinit_pages;	/* of those, pages reinitialized for want of room */
+  unsigned long long bestspace_busy_candidates;
 };
 
 /* One-shot publication failure seams used by focused SERVER_MODE tests. */
@@ -330,13 +468,22 @@ extern void oos_test_disarm_insert_publication_failures ();
 /* Simulates a process restart for the reclaim bookkeeping: the next growth of each file falls
  * under the boot rule. */
 extern void oos_test_reclaim_reset_side_map ();
-/* Deterministic concurrency seams for the growth-gate single-flight contract. */
+/* Deterministic concurrency seams for the growth lock: oos_test_reclaim_claim_growth takes the lock,
+ * waiting like a grower (it checks thread_p's interrupt before each wait), and releases it at once. */
 extern void oos_test_reclaim_force_sweep_in_progress (const VFID &oos_vfid);
 extern void oos_test_reclaim_release_sweep (const VFID &oos_vfid);
-extern int oos_test_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
+extern int oos_test_reclaim_claim_growth (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
 extern int oos_test_reclaim_waiter_count ();
 extern void oos_test_fail_next_reclaim_write_fix ();
 extern void oos_test_fail_next_reclaim_read_fix ();
+/* Makes a header fix of oos_find_best_page fail with error (ER_INTERRUPTED, ER_PAGE_LATCH_TIMEDOUT
+ * or ER_GENERIC_ERROR) instead of fixing the page. The first fixes_to_skip fixes still succeed; 1
+ * fails the re-fix after the bestspace sync scan. NO_ERROR disarms the hook. */
+extern void oos_test_fail_next_find_best_page_header_fix (int error, int fixes_to_skip = 0);
+/* Makes every bestspace lookup see vpid as latched by another thread; NULL disarms. */
+extern void oos_test_bestspace_set_busy_page (const VPID *vpid);
+/* The free space the bestspace hash records for vpid, or -1 when it holds no hint for the page. */
+extern int oos_test_bestspace_hint_freespace (const VPID &vpid);
 /* Sets how many pages a file's emptied-page set holds before it marks the file unknown; 0 restores
  * the default. */
 extern void oos_test_reclaim_set_emptied_limit (std::size_t limit);
@@ -354,9 +501,15 @@ extern std::vector<char> oos_test_make_update_drop_notify_payload (const HFID &h
 extern void oos_test_fail_reclaim_after_chunk_deletes (int n_deletes);
 extern void oos_test_fail_reclaim_after_chunk_deletes (int n_deletes, int error);
 extern void oos_test_set_reclaim_fail_stop_hook (void (*hook) (int error));
+/* A hook the reclaim postpone (RVOOS_RECLAIM_POSTPONE) calls before its first chunk delete, so a test can hold the
+ * reclaim and observe what its unit holds meanwhile (NULL disarms). */
+extern void oos_test_set_reclaim_postpone_hook (void (*hook) (THREAD_ENTRY *thread_p));
 /* Stops the process with std::_Exit (exit_code) right after the n-th following UPDATE drop postpone appended its
  * RVOOS_NOTIFY_VACUUM, with the log flushed up to it: a crash in the middle of a commit's postpones (0 disarms). */
 extern void oos_test_exit_after_update_drop_notifications (int n_notifications, int exit_code);
+/* Stops the process with std::_Exit (exit_code) right after oos_reinit_empty_page logs RVPGBUF_NEW_PAGE
+ * (redo-only) and flushes the log, before the caller logs RVOOS_INSERT into the page (0 disarms). */
+extern void oos_test_exit_after_empty_page_reinit (int exit_code);
 /* Removes the files the synthetic-owner oos_create_file overload created that still exist. */
 extern void oos_test_remove_created_files (THREAD_ENTRY *thread_p);
 #endif

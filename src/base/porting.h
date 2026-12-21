@@ -1015,13 +1015,6 @@ template <typename T, typename V> inline void ATOMIC_STORE (volatile T *ptr, V a
 
 #endif /* defined(HAVE_ATOMIC_BUILTINS) */
 
-#if defined (WINDOWS)
-extern double strtod_win (const char *str, char **end_ptr);
-#define string_to_double(str, end_ptr) strtod_win((str), (end_ptr));
-#else
-#define string_to_double(str, end_ptr) strtod((str), (end_ptr))
-#endif
-
 extern INT64 timeval_diff_in_msec (const struct timeval *end_time, const struct timeval *start_time);
 extern int timeval_add_msec (struct timeval *added_time, const struct timeval *start_time, int msec);
 extern int timeval_to_timespec (struct timespec *to, const struct timeval *from);
@@ -1031,6 +1024,7 @@ extern FILE *port_open_memstream (char **ptr, size_t * sizeloc);
 extern void port_close_memstream (FILE * fp, char **ptr, size_t * sizeloc);
 
 extern int parse_bigint (INT64 * ret_p, const char *str_p, int base);
+extern int parse_ubigint (UINT64 * ret_p, const char *str_p, int base);
 
 extern int str_to_int32 (int *ret_p, char **end_p, const char *str_p, int base);
 extern int str_to_uint32 (unsigned int *ret_p, char **end_p, const char *str_p, int base);

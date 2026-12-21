@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -103,6 +102,10 @@ int analyze_classes_multi_by_reservoir (THREAD_ENTRY *thread_p, const char *tbl_
 bool histogram_stmt_has_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement);
 /* true if HAVING compares an aggregate the planner prices with a value against a host variable (CBRD-27811) */
 bool histogram_stmt_has_having_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement);
+/* CBRD-28656: true if a histogram prices one of the statement's (column op ?) predicates: the first execution of
+ * a plan made without values replans it. Reads no value. Checks the statistics of the predicates' classes against
+ * the server as a fingerprint does; false with histogram_bind_check_aborted () when a check ended the transaction */
+bool histogram_stmt_has_histogram_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement);
 
 /*===========================================================================*/
 /* bind-value plans (per-predicate fingerprint)
@@ -140,6 +143,8 @@ struct bind_term_memo
   PT_NODE *name[BIND_WATCH_MAX_TERMS];	/* the column node total_rows was read for */
   DB_VALUE *histogram[BIND_WATCH_MAX_TERMS];	/* ... and the histogram it carried */
   double total_rows[BIND_WATCH_MAX_TERMS];
+  UINT64 refresh_generation;	/* the statistics checks of this client the statement's histogram copies are up to
+				 * date with (bind_refresh_histograms ()); 0 = none yet */
 };
 typedef struct bind_term_memo BIND_TERM_MEMO;
 
@@ -149,6 +154,7 @@ struct bind_watch_state
   int terms;			/* recorded predicates; -1 = nothing recorded yet */
   int replans;			/* replans the hint has caused (observability) */
   UINT64 value_hash;		/* hash of the packed values the last check ran on; 0 = none yet */
+  INT64 value_hash_ms;		/* when that check ran (steady clock, milliseconds) */
   double rows[BIND_WATCH_MAX_TERMS];	/* rows each predicate was expected to scan */
   char name[BIND_WATCH_MAX_TERMS][BIND_WATCH_NAME_LEN];
 
@@ -158,6 +164,7 @@ struct bind_watch_state
   CACHE_TIME base_time;
   int state;			/* BIND_VARIANT_STATE */
   int cur_variant;		/* the variant the statement's XASL_ID belongs to; -1 = the base entry */
+  bool variant_missed;		/* the variant was not in the cache and had to be compiled again */
   int polls;			/* times the query was found done learning with a compile still in flight */
   int checks;			/* sets of new values fingerprinted while learning (BIND_VARIANT_SETTLE_CHECKS) */
   int plans;			/* distinct plans of the query, as last heard from the server */
@@ -165,7 +172,7 @@ struct bind_watch_state
   BIND_VARIANT_RECORD records[BIND_VARIANT_MAX_COMPILES];
   /* the XASL_ID each variant was last prepared to, so moving between variants needs no prepare
    * round trip; a stale one fails the execution with ER_QPROC_INVALID_XASLNODE, whose retry
-   * prepares the variant again and refreshes the slot */
+   * chooses again from the query's base entry (db_bind_variant_restart) */
   bool id_known[BIND_VARIANT_MAX_COMPILES];
   XASL_ID variant_id[BIND_VARIANT_MAX_COMPILES];
   /* the hash-text key of each variant of the generation, built once: a statement that moves
@@ -224,6 +231,15 @@ bool histogram_bind_watch_check (PARSER_CONTEXT *parser, PT_NODE *statement, BIN
  * execution re-binds the same values. 0 when there are none. */
 UINT64 histogram_bind_value_hash (PARSER_CONTEXT *parser);
 
+/* are these the values of the statement's last check, and is that check recent enough to stand? Records the
+ * values and the time when not. */
+bool histogram_bind_same_values (BIND_WATCH_STATE *ws, UINT64 value_hash);
+
+/* did the last histogram_bind_fingerprint () or histogram_bind_watch_check () of this thread stop because a
+ * statistics check ended the transaction (a deadlock victim, the server down)? Its false then is not "nothing
+ * here is priced": the error is left set and the statement must fail with it. */
+bool histogram_bind_check_aborted (void);
+
 /* store all collected per-column histograms into the catalog; returns the first error, if any. */
 int store_collected_histograms (MOP classop, HISTOGRAM_COLLECT *hc, bool with_fullscan);
 /* free everything owned by a HISTOGRAM_COLLECT and reset it. */
@@ -250,10 +266,17 @@ void histogram_get_group_size_selectivity (PT_NODE *attr, double min_rows, doubl
  * need the same one-row floor the single probes apply. Returns false when the column has no
  * usable histogram. */
 bool histogram_get_total_rows (PT_NODE *lhs, double *total_rows);
+bool histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi, bool hi_unbounded,
+    bool (*live_extent) (void *arg, double *current_rows, DB_VALUE *max_value), void *arg,
+    double *selectivity);
 /* histogram utility functions */
 int db_get_histogram (MOP classop, const char *attr_name, DB_OBJECT **histogram_obj);
 int db_get_histogram_for_optimizer (MOP classop, const char *attr_name, DB_OBJECT **histogram_obj);
 bool is_histogrammable_type (DB_TYPE type);
+/* stats_get_histogram () sets *histogram only when it succeeds. On a failure it leaves *histogram alone, since the
+ * failure may have aborted the transaction (ER_IS_ABORTED_DUE_TO_DEADLOCK ()), and the abort frees the class
+ * structure that usually holds *histogram: the caller must then neither touch that class structure nor clear the
+ * error (CBRD-28653) */
 int stats_get_histogram (MOP classop, HIST_STATS **histogram);
 int stats_free_histogram_and_init (HIST_STATS *histogram);
 int dump_histogram (MOP classop, const char *attr_name, DB_TYPE attr_type, bool detailed, int error, FILE *f);

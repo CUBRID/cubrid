@@ -2505,6 +2505,34 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
     {
+      xasl->ordby_post_outptr_list = NULL;
+    }
+  else
+    {
+      xasl->ordby_post_outptr_list = stx_restore_outptr_list (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+      if (xasl->ordby_post_outptr_list == NULL)
+	{
+	  goto error;
+	}
+    }
+
+  ptr = or_unpack_int (ptr, &offset);
+  if (offset == 0)
+    {
+      xasl->ordby_post_regu_list = NULL;
+    }
+  else
+    {
+      xasl->ordby_post_regu_list = stx_restore_regu_variable_list (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+      if (xasl->ordby_post_regu_list == NULL)
+	{
+	  goto error;
+	}
+    }
+
+  ptr = or_unpack_int (ptr, &offset);
+  if (offset == 0)
+    {
       xasl->selected_upd_list = NULL;
     }
   else
@@ -3172,22 +3200,16 @@ stx_build_memoize_key (THREAD_ENTRY * thread_p, char *ptr, SQ_KEY ** key_p)
     }
   key->n_elements = n_elements;
   key->dbv_array = NULL;
-  key->domains = NULL;
 
   if (n_elements > 0)
     {
       ptr = or_unpack_int (ptr, &offset);
       key->dbv_array =
 	stx_restore_db_value_array_extra (thread_p, &xasl_unpack_info->packed_xasl[offset], n_elements, n_elements);
-      key->domains = (TP_DOMAIN **) stx_alloc_struct (thread_p, sizeof (TP_DOMAIN *) * n_elements);
-      if (key->dbv_array == NULL || key->domains == NULL)
+      if (key->dbv_array == NULL)
 	{
 	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
 	  return NULL;
-	}
-      for (int i = 0; i < n_elements; i++)
-	{
-	  ptr = or_unpack_domain (ptr, &key->domains[i], NULL);
 	}
     }
 
@@ -3226,18 +3248,6 @@ stx_build_sq_cache (THREAD_ENTRY * thread_p, char *ptr, SQ_CACHE ** sq_cache_p)
 	}
 
       new_sq_cache->sq_key_struct->n_elements = n_elements;
-      /* CBRD-27583: the key positions' regu domains (xts_process_sq_cache) */
-      new_sq_cache->sq_key_struct->domains =
-	(TP_DOMAIN **) stx_alloc_struct (thread_p, sizeof (TP_DOMAIN *) * n_elements);
-      if (new_sq_cache->sq_key_struct->domains == NULL)
-	{
-	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
-	  return NULL;
-	}
-      for (int i = 0; i < n_elements; i++)
-	{
-	  ptr = stx_unpack_domain (thread_p, ptr, &new_sq_cache->sq_key_struct->domains[i]);
-	}
       *sq_cache_p = new_sq_cache;
     }
 
@@ -4332,31 +4342,31 @@ stx_build_update_class_info (THREAD_ENTRY * thread_p, char *ptr, UPDDEL_CLASS_IN
   /* has_uniques */
   ptr = or_unpack_int (ptr, &upd_cls->has_uniques);
 
-  /* num_lob_attrs */
+  /* num_lobfile_attrs */
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0 || upd_cls->num_subclasses == 0)
     {
-      upd_cls->num_lob_attrs = NULL;
+      upd_cls->num_lobfile_attrs = NULL;
     }
   else
     {
-      upd_cls->num_lob_attrs =
+      upd_cls->num_lobfile_attrs =
 	stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], upd_cls->num_subclasses);
-      if (upd_cls->num_lob_attrs == NULL)
+      if (upd_cls->num_lobfile_attrs == NULL)
 	{
 	  return NULL;
 	}
     }
-  /* lob_attr_ids */
+  /* lobfile_attr_ids */
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0 || upd_cls->num_subclasses == 0)
     {
-      upd_cls->lob_attr_ids = NULL;
+      upd_cls->lobfile_attr_ids = NULL;
     }
   else
     {
-      upd_cls->lob_attr_ids = (int **) stx_alloc_struct (thread_p, upd_cls->num_subclasses * sizeof (int *));
-      if (!upd_cls->lob_attr_ids)
+      upd_cls->lobfile_attr_ids = (int **) stx_alloc_struct (thread_p, upd_cls->num_subclasses * sizeof (int *));
+      if (!upd_cls->lobfile_attr_ids)
 	{
 	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
 	  return NULL;
@@ -4365,23 +4375,24 @@ stx_build_update_class_info (THREAD_ENTRY * thread_p, char *ptr, UPDDEL_CLASS_IN
       for (i = 0; i < upd_cls->num_subclasses; i++)
 	{
 	  p = or_unpack_int (p, &offset);
-	  if (offset == 0 || upd_cls->num_lob_attrs[i] == 0)
+	  if (offset == 0 || upd_cls->num_lobfile_attrs[i] == 0)
 	    {
-	      upd_cls->lob_attr_ids[i] = NULL;
+	      upd_cls->lobfile_attr_ids[i] = NULL;
 	    }
 	  else
 	    {
-	      upd_cls->lob_attr_ids[i] =
-		stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], upd_cls->num_lob_attrs[i]);
-	      if (upd_cls->lob_attr_ids[i] == NULL)
+	      upd_cls->lobfile_attr_ids[i] =
+		stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], upd_cls->num_lobfile_attrs[i]);
+	      if (upd_cls->lobfile_attr_ids[i] == NULL)
 		{
 		  return NULL;
 		}
 	    }
 	}
     }
-  /* make sure num_lob_attrs and lob_attr_ids are both NULL or are both not NULL */
-  assert ((upd_cls->num_lob_attrs && upd_cls->lob_attr_ids) || (!upd_cls->num_lob_attrs && !upd_cls->lob_attr_ids));
+  /* make sure num_lobfile_attrs and lobfile_attr_ids are both NULL or are both not NULL */
+  assert ((upd_cls->num_lobfile_attrs && upd_cls->lobfile_attr_ids)
+	  || (!upd_cls->num_lobfile_attrs && !upd_cls->lobfile_attr_ids));
 
   /* num_extra_assign_reev & mvcc_extra_assign_reev */
   ptr = or_unpack_int (ptr, &upd_cls->num_extra_assign_reev);
@@ -4695,7 +4706,7 @@ error:
  * stx_restore_remote_dml_sink () - restore the common DBLink remote push-sink fields (is_remote flag +
  *   url/user/pwd/table_name + the remote WHERE key column and operator + the USING INDEX clause), shared
  *   by the INSERT SELECT,
- *   DELETE and UPDATE local-subquery procs.
+ *   DELETE and UPDATE local-subquery procs, and the MERGE local-source proc.
  *   return: advanced ptr
  */
 static char *
@@ -4712,6 +4723,7 @@ stx_restore_remote_dml_sink (THREAD_ENTRY * thread_p, char *ptr, REMOTE_DML_SINK
   sink->table_name = stx_restore_string (thread_p, ptr);
   sink->remote_key_col = stx_restore_string (thread_p, ptr);
   sink->remote_op = stx_restore_string (thread_p, ptr);
+  sink->remote_key_cast_type = stx_restore_string (thread_p, ptr);
   sink->remote_using_index = stx_restore_string (thread_p, ptr);
 
   return ptr;
@@ -5143,7 +5155,7 @@ stx_plan_insert_assignments (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 static char *
 stx_build_merge_proc (THREAD_ENTRY * thread_p, char *ptr, MERGE_PROC_NODE * merge_info)
 {
-  int offset;
+  int offset, i;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
   int tmp;
 
@@ -5181,6 +5193,91 @@ stx_build_merge_proc (THREAD_ENTRY * thread_p, char *ptr, MERGE_PROC_NODE * merg
     {
       /* the UPDATE's SELECT carries should_delete before the values assigned */
       stx_plan_update_assignments (merge_info->update_xasl, true);
+    }
+
+  /* remote MERGE + local source sink fields */
+  ptr = stx_restore_remote_dml_sink (thread_p, ptr, &merge_info->sink);
+
+  merge_info->remote_target_alias = stx_restore_string (thread_p, ptr);
+  merge_info->remote_source_alias = stx_restore_string (thread_p, ptr);
+  merge_info->remote_clause_text = stx_restore_string (thread_p, ptr);
+
+  ptr = or_unpack_int (ptr, &merge_info->remote_num_binds);
+  if (merge_info->remote_num_binds < 0)
+    {
+      /* packing never writes a negative count */
+      assert (false);
+      stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
+      return NULL;
+    }
+  else if (merge_info->remote_num_binds == 0)
+    {
+      merge_info->remote_bind_cast = NULL;
+    }
+  else
+    {
+      merge_info->remote_bind_cast =
+	(char **) stx_alloc_struct (thread_p, sizeof (char *) * merge_info->remote_num_binds);
+      if (merge_info->remote_bind_cast == NULL)
+	{
+	  goto error;
+	}
+      for (i = 0; i < merge_info->remote_num_binds; i++)
+	{
+	  merge_info->remote_bind_cast[i] = stx_restore_string (thread_p, ptr);
+	}
+    }
+
+  /* Packing writes the per-column and per-key arrays whenever their count is non-zero.
+   * A zero offset with a count means the stream is not what was packed. */
+  ptr = or_unpack_int (ptr, &offset);
+  if (merge_info->remote_num_binds == 0)
+    {
+      merge_info->remote_bind_char_len = NULL;
+    }
+  else if (offset == 0)
+    {
+      assert (false);
+      stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
+      return NULL;
+    }
+  else
+    {
+      merge_info->remote_bind_char_len =
+	stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], merge_info->remote_num_binds);
+      if (merge_info->remote_bind_char_len == NULL)
+	{
+	  goto error;
+	}
+    }
+
+  ptr = or_unpack_int (ptr, &merge_info->remote_num_keys);
+  ptr = or_unpack_int (ptr, &offset);
+  if (merge_info->remote_num_keys < 0)
+    {
+      /* packing never writes a negative count */
+      assert (false);
+      stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
+      return NULL;
+    }
+  else if (merge_info->remote_num_keys == 0)
+    {
+      merge_info->remote_key_pos = NULL;
+    }
+  else if (offset == 0)
+    {
+      assert (false);
+      stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
+      return NULL;
+    }
+  else
+    {
+      merge_info->remote_key_pos =
+	stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], merge_info->remote_num_keys);
+      if (merge_info->remote_key_pos == NULL)
+	{
+	  goto error;
+	}
     }
 
   return ptr;
@@ -6230,6 +6327,10 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
   access_spec->page_list_keep.npages = 0;
   access_spec->page_list_keep.nsects = 0;
   access_spec->page_list_keep.partsect_ftab = NULL;
+  /* scan_heap_scan_page_list () compares the heap the bitmap lists before it reads the bitmap (CBRD-28748) */
+  HFID_SET_NULL (&access_spec->page_list_keep_hfid);
+  access_spec->page_list_keep_snapshot = 0;
+  access_spec->page_list_keep_npages = 0;
   access_spec->parts = NULL;
   access_spec->curent = NULL;
   access_spec->row_pruning = NULL;
@@ -7602,10 +7703,10 @@ stx_arith_cast_target (const ARITH_TYPE * arith, int i, DB_TYPE src_type)
 	&& TP_IS_CHAR_BIT_TYPE (TP_DOMAIN_TYPE (arith->domain)) ? arith->domain : NULL;
     case T_OCTET_LENGTH:
       return i != 1 || TP_IS_STRING_TYPE (src_type) ? NULL
-	: src_type == DB_TYPE_BLOB ? &tp_VarBit_domain : &tp_Char_domain;
+	: src_type == DB_TYPE_BFILE || src_type == DB_TYPE_BLOB ? &tp_VarBit_domain : &tp_Char_domain;
     case T_BIT_LENGTH:
       return i != 1 || TP_IS_CHAR_TYPE (src_type) || src_type == DB_TYPE_BIT || src_type == DB_TYPE_VARBIT ? NULL
-	: src_type == DB_TYPE_BLOB ? &tp_VarBit_domain : &tp_Char_domain;
+	: src_type == DB_TYPE_BFILE || src_type == DB_TYPE_BLOB ? &tp_VarBit_domain : &tp_Char_domain;
     case T_TO_DATE:
     case T_TO_TIME:
     case T_TO_TIMESTAMP:

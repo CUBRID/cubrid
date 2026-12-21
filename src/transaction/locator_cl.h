@@ -83,6 +83,7 @@ extern int locator_get_cache_coherency_number (MOP mop);
 extern MOBJ locator_fetch_object (MOP mop, DB_FETCH_MODE purpose, LC_FETCH_VERSION_TYPE fetch_version_type);
 extern MOBJ locator_fetch_class (MOP class_mop, DB_FETCH_MODE purpose);
 extern MOBJ locator_fetch_class_of_instance (MOP inst_mop, MOP * class_mop, DB_FETCH_MODE purpose);
+extern int locator_refresh_class_of_instance (MOP inst_mop);
 extern MOBJ locator_fetch_instance (MOP mop, DB_FETCH_MODE purpose, LC_FETCH_VERSION_TYPE fetch_version_type);
 extern MOBJ locator_fetch_set (int num_mops, MOP * mop_set, DB_FETCH_MODE inst_purpose, DB_FETCH_MODE class_purpose,
 			       int quit_on_errors);
@@ -148,6 +149,8 @@ extern LC_FIND_CLASSNAME locator_reserve_class_name (const char *class_name, OID
 extern int locator_lob_create_or_remove_dir (HFID * old_hfid, HFID * new_hfid, int *lob_attrid_arr,
 					     int lob_attrid_arr_length);
 extern int locator_lob_process_dir (SM_CLASS * class_, HFID * prev_hfid, HFID * new_hfid);
+typedef void (*LC_FLUSH_IGNORED_HANDLER) (MOP mop);
+extern void locator_set_flush_ignored_handler (LC_FLUSH_IGNORED_HANDLER handler);
 
 
 typedef struct locator_mflush_cache LOCATOR_MFLUSH_CACHE;
