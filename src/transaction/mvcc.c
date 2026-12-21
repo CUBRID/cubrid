@@ -108,19 +108,6 @@ mvcc_is_id_in_snapshot (THREAD_ENTRY * thread_p, MVCCID mvcc_id, MVCC_SNAPSHOT *
 }
 
 /*
- * mvcc_is_id_completed_in_snapshot () - check whether the snapshot sees mvcc id as completed (committed or aborted)
- *   return: true/false
- *   thread_p(in): thread entry
- *   mvcc_id(in): mvcc id
- *   snapshot(in): mvcc snapshot
- */
-bool
-mvcc_is_id_completed_in_snapshot (THREAD_ENTRY * thread_p, MVCCID mvcc_id, MVCC_SNAPSHOT * snapshot)
-{
-  return !mvcc_is_id_in_snapshot (thread_p, mvcc_id, snapshot);
-}
-
-/*
  * mvcc_is_active_id - check whether given mvccid is active
  *
  * return: bool

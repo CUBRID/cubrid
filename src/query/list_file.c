@@ -190,11 +190,12 @@ struct qfile_list_cache_entry_pool
 static QFILE_LIST_CACHE qfile_List_cache = { NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 };
 
 #if defined (SERVER_MODE)
-/* the MVCCID of the last committing transaction that changed a class, by a hash of the class OID: a result that a
- * snapshot not seeing that MVCCID made (or that such a snapshot would read) must not be shared through the cache.
- * Classes that share a slot share the newest MVCCID, which only makes the check stricter. It is kept under
- * CSECT_QPROC_LIST_CACHE, also when the cache has no entries, and never cleared: once every snapshot sees an MVCCID
- * the check passes. */
+/* the highest MVCCID of the committing transactions that changed a class, by a hash of the class OID: a result that a
+ * snapshot that may miss one of those commits made (or that such a snapshot would read) must not be shared through
+ * the cache. Only the highest MVCCID is kept, and commits do not come in MVCCID order, so the check compares it with
+ * the lowest active MVCCID of the snapshot (see qfile_is_list_cache_older_than_change ()). Classes that share a slot
+ * share the highest MVCCID, which only makes the check stricter. It is kept under CSECT_QPROC_LIST_CACHE, also when
+ * the cache has no entries, and never cleared: once every snapshot starts above an MVCCID the check passes. */
 #define QFILE_LIST_CACHE_CHANGE_SLOTS 1024
 #define QFILE_LIST_CACHE_CHANGE_SLOT(oidp) (OID_PSEUDO_KEY (oidp) % QFILE_LIST_CACHE_CHANGE_SLOTS)
 static MVCCID qfile_List_cache_last_change[QFILE_LIST_CACHE_CHANGE_SLOTS];
@@ -7732,13 +7733,17 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
 
 #if defined (SERVER_MODE)
 /*
- * qfile_is_list_cache_older_than_change () - whether the snapshot of the transaction misses the last committed
- *					      change of a class the query reads
- *   return: true if it misses one
+ * qfile_is_list_cache_older_than_change () - whether the snapshot of the transaction may miss a committed change of
+ *					      a class the query reads
+ *   return: true if it may miss one
  *   xasl(in) : the XASL cache entry of the query
  *   no_snapshot_is_older(in) : the result when the transaction has no snapshot and a change is recorded
  *
- * Note: called within CSECT_QPROC_LIST_CACHE. A snapshot taken now sees every recorded change whose transaction has
+ * Note: called within CSECT_QPROC_LIST_CACHE. Every commit a snapshot does not see has an MVCCID at or above the
+ *       lowest active MVCCID of the snapshot, and the slot keeps the highest MVCCID of the commits of its classes.
+ *       So a slot below that bound means the snapshot sees every recorded commit of the classes; a slot at or above
+ *       it may hide a commit with a smaller MVCCID that ended after the one recorded (commits do not come in MVCCID
+ *       order), so it counts as missed. A snapshot taken now sees every recorded change whose transaction has
  *       finished committing, so without a snapshot a lookup is not older than any change: an entry is only stored
  *       by a snapshot that sees every recorded change (or before the change, then the commit removes it).
  */
@@ -7770,8 +7775,9 @@ qfile_is_list_cache_older_than_change (THREAD_ENTRY * thread_p, const XASL_CACHE
 	  continue;
 	}
 
-      if (!mvcc_is_id_completed_in_snapshot (thread_p, change_mvccid, snapshot))
+      if (!MVCC_ID_PRECEDES (change_mvccid, snapshot->lowest_active_mvccid))
 	{
+	  /* a commit at or above the lowest active MVCCID of the snapshot may be one the snapshot does not see */
 	  return true;
 	}
     }
