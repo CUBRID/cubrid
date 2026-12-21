@@ -1683,7 +1683,10 @@ _[uU][tT][fF]8[']		{
 							        csql_yylval.cptr = pt_makename(yytext);
                                                                 return PLCSQL_TEXT_SOME; }
 
+<PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]+([iI][fF]|[cC][aA][sS][eE]|[lL][oO][oO][pP]){IDL}+   |
 <PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]*                     {
+                                                                // the first pattern takes an END label starting with if, case or loop,
+                                                                // such as END if_p, away from the END IF, END CASE and END LOOP rule
                                                                 plcsql_begin_end_balance--;
                                                                 if (!check_begin_end_balance()) {
                                                                     return UNMATCHED_ENDS;
