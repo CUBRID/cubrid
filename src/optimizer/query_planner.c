@@ -15717,6 +15717,7 @@ qo_generate_join_index_scan (QO_INFO * infop, JOIN_TYPE join_type, QO_PLAN * out
       assert (false);
       return 0;
     }
+  BITSET_CLEAR (index_entryp->multi_col_range_segs);
 
   found_rangelist = false;
   rangelist_term_idx = -1;
@@ -15854,6 +15855,7 @@ qo_generate_join_index_scan (QO_INFO * infop, JOIN_TYPE join_type, QO_PLAN * out
 	}
     }
 
+  BITSET_CLEAR (index_entryp->multi_col_range_segs);
   bitset_delset (&remaining_terms);
   bitset_delset (&empty_terms);
   bitset_delset (&range_terms);
@@ -15981,6 +15983,7 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
       assert (false);
       return 0;
     }
+  BITSET_CLEAR (index_entryp->multi_col_range_segs);
 
   if (QO_ENTRY_MULTI_COL (index_entryp))
     {
@@ -16056,6 +16059,7 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
       bitset_remove (&range_terms, t);
     }
 
+  BITSET_CLEAR (index_entryp->multi_col_range_segs);
   bitset_delset (&seg_other_terms);
   bitset_delset (&range_terms);
 
@@ -20115,7 +20119,7 @@ qo_is_full_iscan_candidate (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY * 
     }
 
   if (index_entryp->constraints->filter_predicate != NULL || index_entryp->constraints->func_index_info != NULL
-      || index_entryp->is_iss_candidate || !bitset_is_empty (&(index_entryp->multi_col_range_segs)))
+      || index_entryp->is_iss_candidate)
     {
       return false;
     }
