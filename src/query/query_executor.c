@@ -24538,6 +24538,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   if (qexec_setup_list_id (thread_p, xasl) != NO_ERROR)
     {
       qexec_failure_line (__LINE__, xasl_state);
+      if (stages_lob_uploads)
+	{
+	  session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+	}
       return ER_FAILED;
     }
 
@@ -24557,6 +24561,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	  error = ER_FAILED;
 	}
       qexec_failure_line (__LINE__, xasl_state);
+      if (stages_lob_uploads)
+	{
+	  session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+	}
       return error;
     }
 
@@ -24566,6 +24574,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   if (xtran_server_start_topop (thread_p, &lsa) != NO_ERROR)
     {
       qexec_failure_line (__LINE__, xasl_state);
+      if (stages_lob_uploads)
+	{
+	  session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+	}
       return ER_FAILED;
     }
   savepoint_used = 1;
