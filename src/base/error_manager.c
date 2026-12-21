@@ -390,7 +390,8 @@ static FILE *er_file_open (const char *path);
 static bool er_file_isa_null_device (const char *path);
 static FILE *er_file_backup (FILE * fp, const char *path);
 
-static void er_call_stack_dump_on_error (int severity, int err_id);
+static bool er_call_stack_dump_needed (int severity, int err_id);
+static void er_log_call_stack (const char *entry_name, FILE * log_fh, long log_pos);
 static void er_notify_event_on_error (int err_id);
 static int er_set_internal (int severity, const char *file_name, const int line_no, int err_id, int num_args,
 			    bool include_os_error, FILE * fp, va_list * ap_ptr);
@@ -406,7 +407,9 @@ static ER_FMT *er_create_fmt_msg (ER_FMT * fmt, int err_id, const char *msg);
 static void er_clear_fmt (ER_FMT * fmt);
 static void er_internal_msg (ER_FMT * fmt, int code, int msg_num);
 static void *er_malloc_helper (std::size_t size, const char *file, int line);
-static void er_emergency (const char *file, int line, const char *fmt, ...);
+/* er_emergency formats only %d, %s and %% (%d reads an int); the printf attribute checks argument count and types only
+ * when the format uses just these, and does not check non-literal formats. */
+static void er_emergency (const char *file, int line, const char *fmt, ...) __attribute__ ((format (printf, 3, 4)));
 static int er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap);
 
 static int er_call_stack_init (void);
@@ -635,14 +638,14 @@ static void
 er_call_stack_final (void)
 {
 #if defined(LINUX)
-  if (fname_table == NULL)
+  fname_table_mutex.lock ();
+  if (fname_table != NULL)
     {
-      return;
+      mht_map (fname_table, er_fname_free, NULL);
+      mht_destroy (fname_table);
+      fname_table = NULL;
     }
-
-  mht_map (fname_table, er_fname_free, NULL);
-  mht_destroy (fname_table);
-  fname_table = NULL;
+  fname_table_mutex.unlock ();
 #endif
 }
 
@@ -975,7 +978,7 @@ er_init (const char *msglog_filename, int exit_ask)
   if (msgcat_init () != NO_ERROR)
     {
       // todo
-      er_emergency (__FILE__, __LINE__, er_Cached_msg[ER_ER_NO_CATALOG]);
+      er_emergency (__FILE__, __LINE__, "%s", er_Cached_msg[ER_ER_NO_CATALOG]);
       status = ER_FAILED;
     }
   else if (er_Is_cached_msg == false)
@@ -1402,6 +1405,9 @@ void
 er_print_callstack (const char *file_name, const int line_no, const char *fmt, ...)
 {
   va_list ap;
+  char entry_name[PATH_MAX];
+  FILE *log_fh;
+  long log_pos;
 
   // *INDENT-OFF*
   // protect log file mutex
@@ -1412,40 +1418,71 @@ er_print_callstack (const char *file_name, const int line_no, const char *fmt, .
   _er_log_debug_internal (file_name, line_no, fmt, &ap);
   va_end (ap);
 
-  FILE *out = (er_Msglog_fh != NULL) ? er_Msglog_fh : stderr;
-  er_dump_call_stack (out);
-  fprintf (out, "\n");
+  log_fh = er_Msglog_fh;
+  log_pos = (log_fh != NULL) ? ftell (log_fh) : -1;
+  log_file_lock.unlock ();
+
+  snprintf (entry_name, sizeof (entry_name), "file %s, line %d", file_name, line_no);
+  er_log_call_stack (entry_name, log_fh, log_pos);
 }
 
 /*
- * er_call_stack_dump_on_error - call stack dump
- *   return: none
+ * er_call_stack_dump_needed - whether the error is logged with the call stack
+ *   return: true to dump the call stack
  *   severity(in):
  *   err_id(in):
  */
-static void
-er_call_stack_dump_on_error (int severity, int err_id)
+static bool
+er_call_stack_dump_needed (int severity, int err_id)
 {
   assert (err_id != NO_ERROR);
 
   if (severity == ER_FATAL_ERROR_SEVERITY)
     {
-      er_dump_call_stack (er_Msglog_fh);
+      return true;
     }
   else if (prm_get_bool_value (PRM_ID_CALL_STACK_DUMP_ON_ERROR))
     {
-      if (!sysprm_find_err_in_integer_list (PRM_ID_CALL_STACK_DUMP_DEACTIVATION, err_id))
-	{
-	  er_dump_call_stack (er_Msglog_fh);
-	}
+      return !sysprm_find_err_in_integer_list (PRM_ID_CALL_STACK_DUMP_DEACTIVATION, err_id);
     }
   else
     {
-      if (sysprm_find_err_in_integer_list (PRM_ID_CALL_STACK_DUMP_ACTIVATION, err_id))
-	{
-	  er_dump_call_stack (er_Msglog_fh);
-	}
+      return sysprm_find_err_in_integer_list (PRM_ID_CALL_STACK_DUMP_ACTIVATION, err_id);
     }
+}
+
+/*
+ * er_log_call_stack - log the call stack of an entry that is already in the log
+ *   return: none
+ *   entry_name(in): what identifies the entry in the log
+ *   log_fh(in): log file of the entry
+ *   log_pos(in): position in log_fh right after the entry
+ *
+ * Note: the caller does not hold er_Log_file_mutex. Symbolizing can take seconds, and every log writer waits for it.
+ */
+static void
+er_log_call_stack (const char *entry_name, FILE * log_fh, long log_pos)
+{
+  char *call_stack = er_dump_call_stack_to_string ();
+
+  // *INDENT-OFF*
+  // protect log file mutex
+  std::unique_lock<std::mutex> log_file_lock (er_Log_file_mutex); // mutex is released on destructor
+  // *INDENT-ON*
+
+  if (call_stack != NULL)
+    {
+      FILE *out = (er_Msglog_fh != NULL) ? er_Msglog_fh : stderr;
+
+      if (out != log_fh || log_pos < 0 || ftell (out) != log_pos)
+	{
+	  /* another thread has logged since the entry */
+	  fprintf (out, "\nCall stack of %s\n", entry_name);
+	}
+      fputs (call_stack, out);
+      (void) fflush (out);
+    }
+  free_and_init (call_stack);
 }
 
 /*
@@ -1577,14 +1614,16 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
       && !(prm_get_bool_value (PRM_ID_ER_LOG_WARNING) == false && severity == ER_WARNING_SEVERITY)
       && er_Fnlog[severity] != NULL)
     {
+      bool dump_call_stack = er_call_stack_dump_needed (severity, err_id);
+      char entry_name[32];
+      FILE *log_fh;
+      long log_pos = -1;
+
       // *INDENT-OFF*
       // protect log file mutex
       std::unique_lock<std::mutex> log_file_lock (er_Log_file_mutex); // mutex is released on destructor
       // *INDENT-ON*
       (*er_Fnlog[severity]) (err_id);
-
-      /* call stack dump */
-      er_call_stack_dump_on_error (severity, err_id);
 
       /* event handler */
       er_notify_event_on_error (err_id);
@@ -1603,7 +1642,19 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
 	    }
 	}
 
+      snprintf (entry_name, sizeof (entry_name), "EID = %u", er_Eid);
+      log_fh = er_Msglog_fh;
+      if (dump_call_stack && log_fh != NULL)
+	{
+	  log_pos = ftell (log_fh);
+	}
+
       log_file_lock.unlock ();
+
+      if (dump_call_stack)
+	{
+	  er_log_call_stack (entry_name, log_fh, log_pos);
+	}
 
       if (er_Print_to_console && severity <= ER_ERROR_SEVERITY && crt_error.msg_area)
 	{
@@ -1804,10 +1855,14 @@ er_log (int err_id)
       {
 	ret = snprintf (more_info, sizeof (more_info), ", CLIENT = %s:%s(%d), EID = %u",
 			host_name ? host_name : "unknown", prog_name ? prog_name : "unknown", pid, er_Eid);
-	if (ret > 0)
-	  {
-	    more_info_p = &more_info[0];
-	  }
+      }
+    else
+      {
+	ret = snprintf (more_info, sizeof (more_info), ", EID = %u", er_Eid);
+      }
+    if (ret > 0)
+      {
+	more_info_p = &more_info[0];
       }
   }
 #else /* SERVER_MODE */

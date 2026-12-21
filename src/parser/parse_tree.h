@@ -232,9 +232,17 @@ struct trace_json_t;
 	  ((t) == PT_TYPE_BIT)	    || \
 	  ((t) == PT_TYPE_ENUMERATION))
 
+#define PT_IS_LOBFILE_TYPE(t) \
+        ( ((t) == PT_TYPE_BFILE)  || \
+	  ((t) == PT_TYPE_CFILE))
+
 #define PT_IS_LOB_TYPE(t) \
         ( ((t) == PT_TYPE_BLOB)  || \
 	  ((t) == PT_TYPE_CLOB))
+
+#define PT_IS_LOB_FAMILY_TYPE(t) \
+        ( PT_IS_LOB_TYPE(t)      || \
+          PT_IS_LOBFILE_TYPE(t))
 
 #define PT_HAS_COLLATION(t) \
         ( ((t) == PT_TYPE_CHAR)     || \
@@ -482,6 +490,7 @@ struct trace_json_t;
            (n)->info.expr.op == PT_RAND || \
            (n)->info.expr.op == PT_SYS_GUID || \
            (n)->info.expr.op == PT_UUID || \
+           (n)->info.expr.op == PT_NEXT_VALUE || \
            (n)->info.expr.op == PT_CURRENT_VALUE_BY_OID ))
 
 #define PT_IS_EXPR_WITH_PRIOR_ARG(x) (PT_IS_EXPR_NODE (x) && \
@@ -1256,6 +1265,8 @@ enum pt_type_enum
 
   PT_TYPE_BIGINT,
 
+  PT_TYPE_BFILE,
+  PT_TYPE_CFILE,
   PT_TYPE_BLOB,
   PT_TYPE_CLOB,
   PT_TYPE_ELO,
@@ -1600,9 +1611,14 @@ typedef enum
   PT_OID_OF_DUPLICATE_KEY,
   PT_LIKE_LOWER_BOUND, PT_LIKE_UPPER_BOUND,
 
+  PT_BIT_TO_BFILE, PT_BFILE_FROM_FILE, PT_BFILE_LENGTH, PT_BFILE_TO_BIT,
+  PT_CHAR_TO_BFILE, PT_CHAR_TO_CFILE, PT_CFILE_FROM_FILE, PT_CFILE_LENGTH,
+  PT_CFILE_TO_CHAR,
+  PT_BLOB_TO_BFILE, PT_CLOB_TO_CFILE,
   PT_BIT_TO_BLOB, PT_BLOB_FROM_FILE, PT_BLOB_LENGTH, PT_BLOB_TO_BIT,
   PT_CHAR_TO_BLOB, PT_CHAR_TO_CLOB, PT_CLOB_FROM_FILE, PT_CLOB_LENGTH,
   PT_CLOB_TO_CHAR,
+  PT_BFILE_TO_BLOB, PT_CFILE_TO_CLOB,
   PT_TYPEOF,
   PT_FUNCTION_HOLDER,		/* special operator : wrapper for PT_FUNCTION node */
   PT_INDEX_CARDINALITY,
@@ -1728,9 +1744,11 @@ typedef enum
 							 * at select as FOR UPDATE where the executor does not
 							 * reevaluate */
   PT_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x100000,	/* the spec's index scan reads its heap rows through a bitmap */
-  PT_SPEC_FLAG_NOT_SYNONYM = 0x200000	/* the dblink rewrite found the name the statement gave the spec not to be a
+  PT_SPEC_FLAG_NOT_SYNONYM = 0x200000,	/* the dblink rewrite found the name the statement gave the spec not to be a
 					 * synonym, and the class prefetches of the compilation do not ask again;
 					 * unset: not checked, or a synonym */
+  PT_SPEC_FLAG_CLICK_COUNTER_TARGET = 0x400000	/* a click counter changes the spec's rows, and the user needs UPDATE on
+						 * it */
 } PT_SPEC_FLAG;
 
 typedef enum
@@ -1883,6 +1901,7 @@ typedef struct cursor_id PT_CURSOR_ID;
 typedef struct qfile_list_id PT_LIST_ID;
 typedef struct nested_view_version_info NESTED_VIEW_VERSION_INFO;
 typedef struct view_cache_info VIEW_CACHE_INFO;
+typedef struct view_default_src VIEW_DEFAULT_SRC;
 typedef struct semantic_chk_info SEMANTIC_CHK_INFO;
 typedef struct parser_hint PT_HINT;
 typedef struct pt_set_names_info PT_SET_NAMES_INFO;
@@ -1943,6 +1962,13 @@ struct nested_view_version_info
   NESTED_VIEW_VERSION_INFO *next;
 };
 
+struct view_default_src
+{
+  DB_OBJECT *class_object;	/* NULL if the column selects no attribute as it is */
+  const char *attr_name;
+  int attr_order;		/* the order of the attribute in its class when the cache was made */
+};
+
 struct view_cache_info
 {
   PT_NODE *attrs;
@@ -1953,6 +1979,8 @@ struct view_cache_info
   PT_NODE *vquery_for_partial_update;
   PT_NODE *inverted_vquery_for_update;
   PT_NODE *inverted_vquery_for_update_in_gdb;
+  VIEW_DEFAULT_SRC *default_srcs;	/* per query spec column, the class attribute it selects as it is */
+  int n_default_srcs;
   char **expressions;
   int number_of_attrs;
   DB_AUTH authorization;
@@ -2169,6 +2197,7 @@ struct pt_create_entity_info
   PT_CREATE_SELECT_ACTION create_select_action;	/* nothing | REPLACE | IGNORE for CREATE SELECT */
   unsigned or_replace:1;	/* OR REPLACE clause for create view */
   unsigned if_not_exists:1;	/* IF NOT EXISTS clause for create table | class */
+  unsigned cdc_ddl_logged:1;	/* CREATE ... AS SELECT logged its CDC DDL before inserting the rows */
 };
 
 /* ANALYZE UPDATE/DROP HISTOGRAM INFO */
@@ -2591,6 +2620,7 @@ struct pt_expr_info
   short continued_case;		/* 0 - false, 1 - true */
   short location;		/* 0 : WHERE; n : join condition of n-th FROM */
   bool is_order_dependent;	/* true if expression is order dependent */
+  bool is_lob_direct_target;	/* a LOB source that is the direct value of an INSERT/UPDATE/MERGE column */
   PT_TYPE_ENUM recursive_type;	/* common type for recursive expression arguments (like PT_GREATEST, PT_LEAST,...) */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int pred_order;		/* for view-merge or predicate-push. pred is ordered by pred_order in qo_discover_edges */
@@ -2688,6 +2718,9 @@ struct pt_host_var_info
 				 * moves it to a derived position of that domain (pt_assign_host_var_position); a later
 				 * translation, which makes no derived position, leaves it at its user position for its
 				 * consumer to convert */
+  bool typed_by_value;		/* CBRD-25678: typed by its value in the compilation of a bind type signature
+				 * (pt_type_host_var_by_value); a collation context converts it with a CAST, as it converts
+				 * a string literal, since the value is sent in its own codeset and collation */
 };
 
 /* Info for lists of PT_NODE */
@@ -3406,7 +3439,8 @@ struct pt_merge_info
   PT_NODE *remote_stmt_as_written;
 #define PT_MERGE_INFO_HAS_UNIQUE  1	/* has unique constraints */
 #define PT_MERGE_INFO_SERVER_OP	  2	/* server side operation */
-#define PT_MERGE_INFO_INSERT_ONLY 4	/* merge condition always false */
+/* no row is updated: the merge condition, or the SELECT of the update part, is false at compile time */
+#define PT_MERGE_INFO_INSERT_ONLY 4
 /* name resolution filled in the INSERT column list the statement omits */
 #define PT_MERGE_INFO_INSERT_COLUMNS_FILLED 8
   short flags;			/* statement specific flags */
@@ -3533,6 +3567,7 @@ struct pt_value_info
   PT_NODE *false_query;		/* the query a false where value was folded from (pt_to_false_subquery ()), printed in
 				 * place of the value where a query is expected: a derived table or a CTE definition */
   bool is_reserved_hash_key;	/* the hash key placeholder at the front of a hash join input list */
+  bool is_folded_default;	/* folded from DEFAULT (): the text does not show the value, which the schema decides */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int host_var_index;		/* save the host_var index which it comes from. -1 means it is a normal value. it does
 				 * not come from any host_var. */
@@ -3790,9 +3825,9 @@ typedef struct pt_dblink_info
   void *remote_col_list;	/* remote table's column list */
 
   /* Correlated equality push-down (single equality: count == 1).
-   * corr_key_col_names: stable copy for SQL; corr_key_outer_copy: owning copy for XASL (parser_copy_tree). */
+   * corr_key_col_names: stable copy for SQL.
+   * The outer side is read at XASL generation from the term flagged PT_EXPR_INFO_DBLINK_PUSHED. */
   int corr_key_count;
-  PT_NODE *corr_key_outer_copy[PT_DBLINK_MAX_CORR_KEYS];
   const char *corr_key_col_names[PT_DBLINK_MAX_CORR_KEYS];
 
   /* true once mq_dblink_append_corr_pred_sql has written "col = ?" into rewritten.
@@ -4107,6 +4142,7 @@ struct parser_node
   {
     unsigned recompile:1;	/* the statement should be recompiled - used for plan cache */
     unsigned cannot_prepare:1;	/* the statement cannot be prepared - used for plan cache */
+    unsigned cannot_prepare_only_internal_lob_file:1;	/* file source is the only prepare blocker */
     unsigned partition_pruned:1;	/* partition pruning takes place */
     unsigned si_datetime:1;	/* get server info; SYS_DATETIME */
     unsigned si_tran_id:1;	/* get server info; LOCAL_TRANSACTION_ID */
@@ -4150,10 +4186,16 @@ struct parser_node
 					 * is not reached by CCI/JDBC prepared statements. */
     unsigned limit_guess_unpeeked:1;	/* CBRD-28454: the plan carries LIMIT_GUESS_UNPEEKED: one of the reasons
 					 * for hv_pred_plan_unpeeked is a LIMIT priced by its guess */
+    unsigned plan_deferred:1;	/* CBRD-28656: the prepare found no plan in the XASL cache and made none: a
+				 * histogram prices one of the statement's host variable predicates, so the
+				 * plan the prepare would make is the one the first execution replaces. The
+				 * first execution makes the plan under its values (db_make_deferred_plan) */
     unsigned has_sp_call:1;	/* the semantic check found a stored procedure call in this query, and the root of a
 				 * view cache or a statement also gets it from a view under it or from the
 				 * statement it is made from, which mq_mark_sp_call () and the stored procedure
 				 * checks read */
+    unsigned auto_param_cast_arg:1;	/* a CAST of a literal whose literal qo_auto_parameterize () turns into a
+					 * host variable, as it does a bare literal */
   } flag;
   PT_STATEMENT_INFO info;	/* depends on 'node_type' field */
 };
@@ -4444,8 +4486,13 @@ struct parser_context
     unsigned is_skip_auto_parameterize:1;	/* set to 1 when skip auto parameterize, now only used for merge xasl generation */
     unsigned is_verifying_static_sql_text:1;	/* compile the edited text of a PL/CSQL static SQL without preparing it, so that
 						 * the verification leaves no XASL cache entry (see make_static_sql_text ()) */
+    unsigned may_defer_plan:1;	/* CBRD-28656: set while db_compile_statement () prepares a statement whose
+				 * execution goes through db_execute_and_keep_statement_local (): the
+				 * prepare may leave the plan to the first execution (plan_deferred) */
     unsigned is_generating_merge_xasl:1;	/* set while pt_to_merge_xasl () runs: the queries it plans, the USING source
 						 * included, execute under a system operation, so serially */
+    unsigned translated_dml_target_view:1;	/* set by mq_translate () while it runs: it expanded a view as the
+						 * target of an INSERT, UPDATE or MERGE */
     unsigned dblink_skip_implicit_serial_qualifier:1;	/* DBLink: do not merge current schema into unqualified SERIAL names */
     unsigned print_host_var_source:1;	/* CBRD-27583: a plan dump or trace print: a derived host variable
 					 * position prints as the user position it is derived from */

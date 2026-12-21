@@ -312,6 +312,7 @@ static int mq_copypush_sargable_terms_dblink (PARSER_CONTEXT * parser, PT_NODE *
 					      PT_NODE * new_query, FIND_ID_INFO * infop);
 static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
+static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
 static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
 static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
@@ -337,6 +338,14 @@ static PT_NODE *mq_collapse_dot (PARSER_CONTEXT * parser, PT_NODE * tree);
 #endif /* ENABLE_UNUSED_FUNCTION */
 static PT_NODE *mq_set_types (PARSER_CONTEXT * parser, PT_NODE * query_spec, PT_NODE * attributes,
 			      DB_OBJECT * vclass_object, int cascaded_check);
+static void mq_save_default_srcs (PARSER_CONTEXT * parser, PT_NODE * query_spec);
+static bool mq_is_attribute_named (const DB_ATTRIBUTE * att, const char *name);
+static DB_ATTRIBUTE *mq_find_attribute_after (DB_OBJECT * class_object, DB_ATTRIBUTE * prev, const char *name);
+static MQ_DEFAULT_CLASS *mq_get_default_class (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object);
+static DB_ATTRIBUTE *mq_get_default_src_attribute (MQ_DEFAULT_LOOKUP * lookup, const VIEW_DEFAULT_SRC * src);
+static DB_ATTRIBUTE *mq_follow_selected_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object,
+						   DB_ATTRIBUTE * att, bool on_update, bool * is_view_attr,
+						   DB_ATTRIBUTE ** path, int *n_path);
 static PT_NODE *mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_NODE * attributes,
 					 DB_AUTH * authorization);
 static void mq_invert_assign (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * &expr, PT_NODE * inverted);
@@ -384,6 +393,7 @@ static PT_NODE *mq_translate_paths (PARSER_CONTEXT * parser, PT_NODE * statement
 static void mq_invert_insert_values (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE ** value);
 static void mq_invert_insert_subquery (PARSER_CONTEXT * parser, PT_NODE ** attr, PT_NODE * subquery);
 static void mq_invert_insert_defaults (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int mq_invert_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
 static PT_NODE *mq_push_arg2 (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * dot_arg2);
 static PT_NODE *mq_lambda_node_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *continue_walk);
 static PT_NODE *mq_lambda_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
@@ -2498,8 +2508,19 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   /*****************************/
   /**** 1. MAIN QUERY CHECK ****/
   /*****************************/
+  /* do not rewrite vclass_query as a derived table if spec belongs to an insert statement: a derived table cannot be
+   * an insert target. INSERT does not read rows from its target, so the NO_MERGE and QUERY_CACHE hints of the view
+   * query below have nothing to apply to. The same holds for the target of a MERGE with an INSERT clause. */
+  if (mainquery->node_type == PT_INSERT)
+    {
+      /* pushable */
+      return PUSHABLE;
+    }
+
   /* NO_MERGE and QUERY_CACHE hint check */
-  if (subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+  if ((subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+      && !(mainquery->node_type == PT_MERGE && class_spec == mainquery->info.merge.into
+	   && mainquery->info.merge.insert.value_clauses != NULL))
     {
       return NON_PUSHABLE;
     }
@@ -2526,12 +2547,6 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
 				   || (orderby_for->node_type == PT_EXPR
 				       && !PT_EXPR_INFO_IS_FLAGED (orderby_for, PT_EXPR_INFO_ROWNUM_ONLY)));
 
-  /* do not rewrite vclass_query as a derived table if spec belongs to an insert statement. */
-  if (mainquery->node_type == PT_INSERT)
-    {
-      /* pushable */
-      return PUSHABLE;
-    }
   /* check for (non-pushable) spec set (spec set??) */
   if (class_spec->info.spec.entity_name != NULL && class_spec->info.spec.entity_name->node_type == PT_SPEC)
     {
@@ -3373,6 +3388,9 @@ mq_keep_check_option_of_derived_vclass (PARSER_CONTEXT * parser, PT_NODE * state
 
   cw->info.check_option.expr = parser_append_node (check_part, cw->info.check_option.expr);
 
+  /* the client evaluates the condition, maybe with the statement clock (see mq_class_lambda ()) */
+  parser->flag.translated_dml_target_view = 1;
+
   return NO_ERROR;
 }
 
@@ -3972,6 +3990,19 @@ mq_check_authorization_path_entities (PARSER_CONTEXT * parser, PT_NODE * class_s
 			   db_get_class_name (entity->info.name.db_object));
 	      return error;
 	    }
+
+	  if ((path_spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET)
+	      && ((int) class_spec->info.spec.auth_bypass_mask & DB_AUTH_UPDATE) != DB_AUTH_UPDATE)
+	    {
+	      error = db_check_authorization (entity->info.name.db_object, DB_AUTH_UPDATE);
+	      if (error != NO_ERROR)
+		{
+		  PT_ERRORmf2 (parser, entity, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON,
+			       get_authorization_name (DB_AUTH_UPDATE),
+			       db_get_class_name (entity->info.name.db_object));
+		  return error;
+		}
+	    }
 	}
 
       /* Traverse sub-path list */
@@ -4071,6 +4102,7 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
       /* need to loop through entity specs! Currently, theres no way to represent the all correct results in a parse
        * tree or in xasl. */
       bool skip_auth_check = false;
+      bool check_click_counter_update_auth = false;
       int update_flag = class_spec->info.spec.flag & PT_SPEC_FLAG_UPDATE;
       int delete_flag = class_spec->info.spec.flag & PT_SPEC_FLAG_DELETE;
       bool fetch_for_update;
@@ -4102,6 +4134,12 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 	{
 	  assert (what_for != DB_AUTH_NONE);
 	  skip_auth_check = true;
+	}
+
+      if ((class_spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET)
+	  && ((int) class_spec->info.spec.auth_bypass_mask & DB_AUTH_UPDATE) != DB_AUTH_UPDATE)
+	{
+	  check_click_counter_update_auth = true;
 	}
 
       if (PT_SPEC_IS_DERIVED (class_spec))
@@ -4159,6 +4197,14 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 				   db_get_class_name (my_class->info.name.db_object));
 		      return NULL;
 		    }
+		  if (check_click_counter_update_auth
+		      && db_check_authorization (my_class->info.name.db_object, DB_AUTH_UPDATE) != NO_ERROR)
+		    {
+		      PT_ERRORmf2 (parser, entity, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON,
+				   get_authorization_name (DB_AUTH_UPDATE),
+				   db_get_class_name (my_class->info.name.db_object));
+		      return NULL;
+		    }
 		  my_class->next = real_classes;
 		  real_classes = my_class;
 		}
@@ -4175,6 +4221,16 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 		  if (PT_IS_FOR_PL_COMPILE (parser) && sm_is_system_vclass (entity->info.name.original))
 		    {
 		      continue;
+		    }
+
+		  if (check_click_counter_update_auth)
+		    {
+		      /* the view must allow the UPDATE that the click counter does, and its query is fetched as for SELECT */
+		      (void) mq_fetch_subqueries_for_update (parser, entity, PT_PARTIAL_SELECT, DB_AUTH_UPDATE);
+		      if (pt_has_error (parser))
+			{
+			  return NULL;
+			}
 		    }
 
 		  if (!fetch_for_update)
@@ -4243,6 +4299,14 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 	  if (mq_check_authorization_path_entities (parser, class_spec, DB_AUTH_SELECT) != NO_ERROR)
 	    {
 	      return NULL;	/* authorization fails */
+	    }
+	}
+      else if (class_spec->info.spec.meta_class == PT_META_CLASS && check_click_counter_update_auth)
+	{
+	  /* a click counter changes the rows of a path of the class spec */
+	  if (mq_check_authorization_path_entities (parser, class_spec, DB_AUTH_SELECT) != NO_ERROR)
+	    {
+	      return NULL;
 	    }
 	}
 
@@ -6603,7 +6667,7 @@ mq_detect_dblink_corr_eq (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE *
   return corr_eq_count;
 }
 
-/* Clear correlated key slots; free owning corr_key_outer_copy trees. */
+/* Clear correlated key slots. */
 void
 mq_dblink_clear_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
 {
@@ -6613,11 +6677,6 @@ mq_dblink_clear_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
 
   for (i = 0; i < dinfo->corr_key_count; i++)
     {
-      if (dinfo->corr_key_outer_copy[i] != NULL)
-	{
-	  parser_free_tree (parser, dinfo->corr_key_outer_copy[i]);
-	  dinfo->corr_key_outer_copy[i] = NULL;
-	}
       dinfo->corr_key_col_names[i] = NULL;
     }
   dinfo->corr_key_count = 0;
@@ -6864,6 +6923,32 @@ mq_clear_or_derived_marks (PT_NODE * term)
 }
 
 /*
+ * mq_has_define_vars_in_select_list () - check if any item of the select list of a query, or of an argument of a set
+ *					   operation, assigns a session variable (':=')
+ *   return: true if found
+ *   parser(in):
+ *   query(in):
+ */
+static bool
+mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  switch (query->node_type)
+    {
+    case PT_SELECT:
+      return pt_has_define_vars (parser, query->info.query.q.select.list);
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      return (mq_has_define_vars_in_select_list (parser, query->info.query.q.union_.arg1)
+	      || mq_has_define_vars_in_select_list (parser, query->info.query.q.union_.arg2));
+
+    default:
+      return false;
+    }
+}
+
+/*
  * mq_copypush_sargable_terms_helper() -
  *   return:
  *   parser(in):
@@ -6883,12 +6968,14 @@ mq_clear_or_derived_marks (PT_NODE * term)
  * 2. subquery check
  *  - has inst num or orderby_num
  *  - has analytic functions
+ *  - assigns a session variable (':=') in any item of its select list
  *
  * 3. term check
  *  - on_cond term
  *  - nullable-term of outer join spec
  *  - query in predicate(term)
  *  - method in predicate(term)
+ *  - expression which can return a different result for each evaluation in predicate(term)
  *  - correlated column with aggregation in predicate(term)
  *  - OID column
  *
@@ -6942,6 +7029,14 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 
   /* check inst num or orderby_num */
   if (pt_has_inst_in_where_and_select_list (parser, subquery))
+    {
+      return 0;
+    }
+
+  /* A session variable assigned in the select list is assigned once for each row the subquery generates. A pushed
+   * term, on any column, takes rows out before the assignment, so the variable would be assigned fewer times than
+   * with NO_PUSH_PRED. The view merge gives up on such a subquery too (mq_is_pushable_subquery ()). */
+  if (PT_IS_QUERY (subquery) && mq_has_define_vars_in_select_list (parser, subquery))
     {
       return 0;
     }
@@ -7015,10 +7110,10 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	    }
 	}
 
-      /* The term of an outer joined spec is evaluated both in the derived table and in the main query
-       * (see below), so a term which can return a different result for each evaluation is not pushed.
-       * Neither is it for analytic functions, since it can keep only some rows of a partition. */
-      if ((is_outer_joined || has_analytic) && pt_has_non_deterministic_expr (parser, term))
+      /* A term which can return a different result for each evaluation is not pushed: the pushed copy would be
+       * evaluated once per row of the derived table instead of once per row of the main query, and for an outer
+       * joined spec it is also kept in the main query (see below), where it is evaluated once more. */
+      if (pt_has_non_deterministic_expr (parser, term))
 	{
 	  continue;
 	}
@@ -7330,7 +7425,7 @@ static PT_NODE *
 mq_rewrite_dblink_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
 {
   PT_NODE *new_query = NULL, *derived = NULL;
-  PT_NODE *range = NULL, *spec = NULL, *temp, *node = NULL;
+  PT_NODE *range = NULL, *spec = NULL, *temp, *node = NULL, *attr_name;
   PT_NODE **head;
   int i = 0;
 
@@ -7395,6 +7490,22 @@ mq_rewrite_dblink_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
       *head = parser_copy_tree (parser, node);
 
       head = &((*head)->next);
+
+      /* The column definitions now belong to _dbl, so bind them to it.
+       * Left bound to the outer spec, a later name resolution of a copy of this tree
+       * (e.g. the non-cached execute path) asserts in pt_bind_name_to_spec () in debug builds.
+       * The attr_name nodes may also be the outer spec's as_attr_list.
+       * So bind a copy and leave the outer spec's names as they are. */
+      attr_name = parser_copy_tree (parser, temp->info.attr_def.attr_name);
+      if (attr_name == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  goto exit_on_error;
+	}
+      attr_name->info.name.spec_id = spec->info.spec.id;
+      attr_name->info.name.resolved = range->info.name.original;
+      attr_name->info.name.meta_class = PT_NORMAL;
+      temp->info.attr_def.attr_name = attr_name;
 
       temp = temp->next;
     }
@@ -7516,7 +7627,7 @@ mq_rewrite_query_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
       node->data_type = parser_copy_tree (parser, temp->data_type);
       spec->info.spec.as_attr_list = parser_append_node (node, spec->info.spec.as_attr_list);
       /* keep out hidden columns from derived select list */
-      if (query->info.query.order_by && temp->flag.is_hidden_column)
+      if ((query->info.query.order_by || query->flag.is_click_counter) && temp->flag.is_hidden_column)
 	{
 	  temp->flag.is_hidden_column = 0;
 	}
@@ -8632,6 +8743,10 @@ mq_translate_insert (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 	}
       /* need to recheck this in case something went wrong */
       insert_statement = pt_check_odku_assignments (parser, insert_statement);
+      if (insert_statement == NULL || pt_has_error (parser))
+	{
+	  return NULL;
+	}
     }
 
   /* no need rewrite names in case of dblink query */
@@ -8710,8 +8825,19 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
   PT_NODE *from, *flat, *using_spec, *entity;
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   DB_AUTH auth = DB_AUTH_NONE;
+  DB_OBJECT *into_class = NULL;
 
   from = merge_statement->info.merge.into;
+  if (from != NULL && !PT_SPEC_IS_DERIVED (from) && from->info.spec.flat_entity_list != NULL)
+    {
+      into_class = from->info.spec.flat_entity_list->info.name.db_object;
+    }
+  else if (from != NULL && PT_SPEC_IS_DERIVED (from))
+    {
+      /* a UNION ALL view (or a view of more than one query) target is a derived table already
+       * (mq_rewrite_upd_del_top_level_specs ()); the view it was expanded from names it in the error below */
+      into_class = from->info.spec.orig_view;
+    }
   if (merge_statement->info.merge.update.assignment)
     {
       /* flag spec for update/delete */
@@ -8739,6 +8865,18 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
     }
 
   merge_statement = mq_translate_tree (parser, merge_statement, from, NULL, auth);
+
+  if (merge_statement != NULL && into_class != NULL && merge_statement->info.merge.insert.value_clauses != NULL
+      && PT_SPEC_IS_DERIVED (merge_statement->info.merge.into) && !pt_has_error (parser))
+    {
+      /* The target is a view that cannot be merged into the statement (LIMIT, ORDERBY_NUM () range, ...), or a view
+       * over such a view, and it was rewritten as a derived table. The INSERT clause needs a class to insert into,
+       * and a derived table has none. 'from' may be freed by the translation, so the error is set on the new target
+       * spec. */
+      PT_ERRORmf (parser, merge_statement->info.merge.into, MSGCAT_SET_PARSER_RUNTIME,
+		  MSGCAT_RUNTIME_VCLASS_NOT_UPDATABLE, db_get_class_name (into_class));
+      return NULL;
+    }
 
   /* check statement */
   if (merge_statement)
@@ -9078,15 +9216,7 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		  if (corr_col != NULL && !cross_codeset)
 		    {
 		      dinfo->corr_key_col_names[dinfo->corr_key_count] = corr_col;
-		      dinfo->corr_key_outer_copy[dinfo->corr_key_count] = parser_copy_tree (parser, outer_expr);
-		      if (dinfo->corr_key_outer_copy[dinfo->corr_key_count] == NULL)
-			{
-			  mq_dblink_clear_corr_keys (parser, dinfo);
-			}
-		      else
-			{
-			  dinfo->corr_key_count++;
-			}
+		      dinfo->corr_key_count++;
 		    }
 		  /* else: cross-codeset key, or no column name -> leave keys cleared (already
 		   * done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
@@ -9865,6 +9995,140 @@ mq_add_dummy_from_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 }
 
 /*
+ * mq_save_default_srcs() - save the class attribute that each column of a query spec selects as it is
+ *   return: none
+ *   parser(in): the parser of a virtual query cache
+ *   query_spec(in): a compiled query spec, the views in it not translated yet
+ *
+ * Note: an attribute of the view that has no DEFAULT takes the DEFAULT of that attribute
+ *       (mq_fetch_default_attribute ()). Only the first query spec of the view is saved: the columns of a view are
+ *       those of its leftmost query, also when a UNION ALL or ALTER VIEW ... ADD QUERY made it several query specs.
+ */
+static void
+mq_save_default_srcs (PARSER_CONTEXT * parser, PT_NODE * query_spec)
+{
+  VIEW_CACHE_INFO *info = parser->view_cache;
+  VIEW_DEFAULT_SRC *srcs;
+  PT_NODE *col, *name, *spec, *entity_name;
+  DB_OBJECT *class_object, *prev_class = NULL;
+  DB_ATTRIBUTE *att = NULL;
+  int n_cols, i;
+
+  if (info == NULL)
+    {
+      return;
+    }
+
+  /* the columns of a set operation are those of its leftmost query */
+  while (PT_IS_QUERY (query_spec) && query_spec->node_type != PT_SELECT)
+    {
+      query_spec = query_spec->info.query.q.union_.arg1;
+    }
+  if (query_spec == NULL || query_spec->node_type != PT_SELECT || PT_IS_VALUE_QUERY (query_spec))
+    {
+      return;
+    }
+
+  n_cols = 0;
+  for (col = query_spec->info.query.q.select.list; col != NULL && !col->flag.is_hidden_column; col = col->next)
+    {
+      n_cols++;
+    }
+  if (n_cols == 0)
+    {
+      return;
+    }
+
+  srcs = (VIEW_DEFAULT_SRC *) parser_alloc (parser, n_cols * sizeof (VIEW_DEFAULT_SRC));
+  if (srcs == NULL)
+    {
+      return;
+    }
+
+  for (col = query_spec->info.query.q.select.list, i = 0; i < n_cols; col = col->next, i++)
+    {
+      /* the cast to the type of the view attribute keeps the DEFAULT */
+      name = col;
+      while (PT_IS_EXPR_NODE_WITH_OPERATOR (name, PT_CAST))
+	{
+	  name = name->info.expr.arg1;
+	}
+
+      if (!PT_IS_NAME_NODE (name) || name->info.name.meta_class != PT_NORMAL || name->info.name.original == NULL)
+	{
+	  continue;
+	}
+
+      spec = pt_find_entity (parser, query_spec->info.query.q.select.from, name->info.name.spec_id);
+      entity_name = (spec != NULL) ? spec->info.spec.entity_name : NULL;
+      if (!PT_IS_NAME_NODE (entity_name) || entity_name->info.name.db_object == NULL)
+	{
+	  continue;
+	}
+
+      /* the columns mostly select the attributes of a class in their order */
+      class_object = entity_name->info.name.db_object;
+      att = mq_find_attribute_after (class_object, (class_object == prev_class) ? att : NULL, name->info.name.original);
+      prev_class = class_object;
+      if (att != NULL)
+	{
+	  srcs[i].class_object = class_object;
+	  srcs[i].attr_name = name->info.name.original;
+	  srcs[i].attr_order = att->order;
+	}
+    }
+
+  info->default_srcs = srcs;
+  info->n_default_srcs = n_cols;
+}
+
+/*
+ * mq_is_attribute_named() - whether an attribute has a name
+ *   return: true if it has
+ *   att(in): the attribute
+ *   name(in): the name
+ */
+static bool
+mq_is_attribute_named (const DB_ATTRIBUTE * att, const char *name)
+{
+  /* the names of attributes are kept in lower case, as a query mostly gives them */
+  return strcmp (att->header.name, name) == 0 || intl_identifier_casecmp (att->header.name, name) == 0;
+}
+
+/*
+ * mq_find_attribute_after() - find an attribute of a class by its name, from the one after an attribute on
+ *   return: the attribute, NULL if there is none
+ *   class_object(in): the class
+ *   prev(in): an attribute of the class, NULL to start from the first one
+ *   name(in): the name
+ */
+static DB_ATTRIBUTE *
+mq_find_attribute_after (DB_OBJECT * class_object, DB_ATTRIBUTE * prev, const char *name)
+{
+  DB_ATTRIBUTE *first, *start, *att;
+
+  start = (prev != NULL) ? prev->order_link : NULL;
+  for (att = start; att != NULL; att = att->order_link)
+    {
+      if (mq_is_attribute_named (att, name))
+	{
+	  return att;
+	}
+    }
+
+  first = db_get_attributes_force (class_object);
+  for (att = first; att != NULL && att != start; att = att->order_link)
+    {
+      if (mq_is_attribute_named (att, name))
+	{
+	  return att;
+	}
+    }
+
+  return NULL;
+}
+
+/*
  * mq_translate_subqueries() - Translates virtual instance population
  *                             queries of any class
  *   return: a select or union of selects
@@ -9886,6 +10150,7 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
   int cascaded_check;
   int local_check;
   bool spec_has_sp_call;
+  bool is_first_spec = true;
 
   if (db_is_class (class_object))
     {
@@ -9950,6 +10215,12 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
        * messages provided by parser_parse_string. */
       if (!query_spec)
 	return NULL;
+
+      if (is_first_spec)
+	{
+	  mq_save_default_srcs (parser, query_spec);
+	  is_first_spec = false;
+	}
 
       if (local_check && query_spec->node_type == PT_SELECT)
 	{
@@ -10090,20 +10361,16 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
   PT_NODE *attr = NULL;
   PT_NODE *column_next = NULL;
   PT_NODE *attr_next = NULL;
-  PT_NODE **column_prev = NULL;
   PT_NODE *inverted = NULL;
-  PT_NODE **head = NULL;
   PT_NODE *temp = NULL;
 
   while (select_statements)
     {
+      /* column points to the link that holds the current node: the list head or the next of the previous node */
       column = &select_statements->info.query.q.select.list;
       attr = parser_copy_tree_list (parser, attributes);
 
-      // save the head before deleting a node if necesserary
-      head = column;
-
-      while (attr)
+      while (attr != NULL && *column != NULL)
 	{
 	  column_next = (*column)->next;
 	  attr_next = attr->next;
@@ -10119,19 +10386,8 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
 	      temp = *column;
 	      temp->next = NULL;
 
-	      if (column_prev != NULL)
-		{
-		  // link the previous node to the next node
-		  (*column_prev)->next = column_next;
-		}
-	      else
-		{
-		  // move head to the right
-		  head = &column_next;
-		}
-
-	      // move forward in list
-	      column = &((*column_prev)->next);
+	      // unlink the node; column now holds the next node, which is the head when the first column is removed
+	      *column = column_next;
 
 	      // avoid a mem leak
 	      parser_free_tree (parser, temp);
@@ -10148,7 +10404,6 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
 
 	      // set the link of the new node to next
 	      (*column)->next = column_next;
-	      column_prev = column;
 	      // move forward in list
 	      column = &((*column)->next);
 	    }
@@ -10156,7 +10411,6 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
 	  attr = attr_next;
 	}
 
-      select_statements->info.query.q.select.list = *head;
       select_statements = select_statements->next;
     }
 }
@@ -10747,6 +11001,58 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 }
 
 /*
+ * mq_check_click_counter_targets () - check that the click counters of a query change only specs that were checked
+ *				       for UPDATE
+ *   return: none
+ *   parser(in): the parser context
+ *   query(in): a translated top-level query
+ *
+ * Note: pt_mark_click_counter_targets () marks the target specs, and mq_class_lambda () moves the mark of a view to
+ *       its base specs. A target that lost the mark in a rewrite, or that a view reaches by a path, is rejected.
+ *       The derived tables in the FROM are checked too, since mq_rewrite () can move a click counter into one.
+ */
+static void
+mq_check_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *col, *spec;
+
+  if (PT_IS_UNION (query) || PT_IS_DIFFERENCE (query) || PT_IS_INTERSECTION (query))
+    {
+      mq_check_click_counter_targets (parser, query->info.query.q.union_.arg1);
+      mq_check_click_counter_targets (parser, query->info.query.q.union_.arg2);
+      return;
+    }
+
+  if (!PT_IS_SELECT (query))
+    {
+      return;
+    }
+
+  for (spec = query->info.query.q.select.from; spec != NULL; spec = spec->next)
+    {
+      if (spec->info.spec.derived_table != NULL && spec->info.spec.derived_table_type == PT_IS_SUBQUERY)
+	{
+	  mq_check_click_counter_targets (parser, spec->info.spec.derived_table);
+	}
+    }
+
+  for (col = query->info.query.q.select.list; col != NULL && !pt_has_error (parser); col = col->next)
+    {
+      if (col->node_type != PT_EXPR || (col->info.expr.op != PT_INCR && col->info.expr.op != PT_DECR))
+	{
+	  continue;
+	}
+
+      spec = pt_find_click_counter_spec (parser, query, col->info.expr.arg1);
+      if (spec == NULL || !(spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET))
+	{
+	  PT_ERRORf (parser, col, "Attribute of derived class is not permitted in %s()",
+		     (col->info.expr.op == PT_INCR ? "INCR" : "DECR"));
+	}
+    }
+}
+
+/*
  * mq_translate_helper() - main workhorse for mq_translate
  *   return:
  *   parser(in):
@@ -10824,6 +11130,11 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 	  if (node)
 	    {
 	      node = pt_semantic_type (parser, node, NULL);
+	    }
+
+	  if (node && !pt_has_error (parser))
+	    {
+	      mq_check_click_counter_targets (parser, node);
 	    }
 
 	  /* CBRD-27351: on the final tree, the references to one view that are the same query read one result */
@@ -11126,9 +11437,29 @@ mq_translate (PARSER_CONTEXT * parser, PT_NODE * volatile node)
       parser->flag.is_skip_auto_parameterize = 1;
     }
 
+  const bool save_translated_dml_target_view = parser->flag.translated_dml_target_view;
+  parser->flag.translated_dml_target_view = 0;
+
   return_node = mq_translate_helper (parser, node);
 
   parser->flag.is_skip_auto_parameterize = save_skip_auto_parameterize;
+
+  /* the statement text does not show a clock function the view brings in: have the statement clock fetched before
+   * the statement executes */
+  if (return_node != NULL && parser->flag.translated_dml_target_view)
+    {
+      switch (return_node->node_type)
+	{
+	case PT_INSERT:
+	case PT_UPDATE:
+	case PT_MERGE:
+	  ((PT_NODE *) return_node)->flag.si_datetime = 1;
+	  break;
+	default:
+	  break;
+	}
+    }
+  parser->flag.translated_dml_target_view = save_translated_dml_target_view;
 
   if (return_node != NULL && parser->flag.view_has_sp_call)
     {
@@ -12935,6 +13266,67 @@ mq_share_pass_view (PT_NODE * specs, DB_OBJECT * view)
 }
 
 /*
+ * mq_invert_assignments () - turn the assignments to view columns into assignments to the attributes they read
+ *   return: NO_ERROR, or ER_FAILED with the error in the parser
+ *   parser(in): parser context
+ *   assignments(in/out): the assignments of an UPDATE, of the update part of a MERGE, or of ON DUPLICATE KEY UPDATE
+ */
+static int
+mq_invert_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments)
+{
+  PT_NODE *assign, *result;
+  PT_NODE **lhs, **rhs, *lhs_next, *rhs_next;
+
+  for (assign = assignments; assign != NULL; assign = assign->next)
+    {
+      /* get lhs, rhs */
+      lhs = &(assign->info.expr.arg1);
+      rhs = &(assign->info.expr.arg2);
+      if (PT_IS_N_COLUMN_UPDATE_EXPR (*lhs))
+	{
+	  /* get lhs element */
+	  lhs = &((*lhs)->info.expr.arg1);
+
+	  /* get rhs element */
+	  rhs = &((*rhs)->info.query.q.select.list);
+	}
+
+      for (; *lhs && *rhs; *lhs = lhs_next, *rhs = rhs_next)
+	{
+	  /* cut-off and save next link */
+	  lhs_next = (*lhs)->next;
+	  (*lhs)->next = NULL;
+	  rhs_next = (*rhs)->next;
+	  (*rhs)->next = NULL;
+
+	  *rhs = mq_translate_value (parser, *rhs);
+
+	  result = pt_invert (parser, *lhs, *rhs);
+	  if (!result)
+	    {
+	      /* error not invertible/updatable */
+	      PT_ERRORmf (parser, assign, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VASG_TGT_UNINVERTBL,
+			  pt_short_print (parser, *lhs));
+	      return ER_FAILED;
+	    }
+
+	  if (*lhs)
+	    {
+	      parser_free_tree (parser, *lhs);
+	    }
+	  *lhs = result->next;	/* the name */
+	  result->next = NULL;
+	  *rhs = result;	/* the right hand side */
+
+	  lhs = &((*lhs)->next);
+	  rhs = &((*rhs)->next);
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * mq_class_lambda() - replace class specifiers with their corresponding
  *                     virtual from list
  *   return:
@@ -12970,12 +13362,11 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
   PT_NODE **check_where_part = NULL;
   PT_NODE *newspec = NULL;
   PT_NODE *oldnext = NULL;
-  PT_NODE *assign, *result;
+  PT_NODE *result;
   PT_NODE *attr = NULL, *attr_next = NULL;
   PT_NODE **value, *value_next;
   PT_NODE *crt_list = NULL, *attr_names = NULL, *attr_names_crt = NULL;
-  bool build_att_names_list = false, for_update = false;
-  PT_NODE **lhs, **rhs, *lhs_next, *rhs_next;
+  bool build_att_names_list = false, for_update = false, click_counter_target = false;
   const char *newresolved = class_->info.name.resolved;
 
   if (statement == NULL)
@@ -13062,50 +13453,9 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	  check_where_part = &cw->info.check_option.expr;
 	}
 
-      for (assign = statement->info.update.assignment; assign != NULL; assign = assign->next)
+      if (mq_invert_assignments (parser, statement->info.update.assignment) != NO_ERROR)
 	{
-	  /* get lhs, rhs */
-	  lhs = &(assign->info.expr.arg1);
-	  rhs = &(assign->info.expr.arg2);
-	  if (PT_IS_N_COLUMN_UPDATE_EXPR (*lhs))
-	    {
-	      /* get lhs element */
-	      lhs = &((*lhs)->info.expr.arg1);
-
-	      /* get rhs element */
-	      rhs = &((*rhs)->info.query.q.select.list);
-	    }
-
-	  for (; *lhs && *rhs; *lhs = lhs_next, *rhs = rhs_next)
-	    {
-	      /* cut-off and save next link */
-	      lhs_next = (*lhs)->next;
-	      (*lhs)->next = NULL;
-	      rhs_next = (*rhs)->next;
-	      (*rhs)->next = NULL;
-
-	      *rhs = mq_translate_value (parser, *rhs);
-
-	      result = pt_invert (parser, *lhs, *rhs);
-	      if (!result)
-		{
-		  /* error not invertible/updatable */
-		  PT_ERRORmf (parser, assign, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VASG_TGT_UNINVERTBL,
-			      pt_short_print (parser, *lhs));
-		  goto exit_on_error;
-		}
-
-	      if (*lhs)
-		{
-		  parser_free_tree (parser, *lhs);
-		}
-	      *lhs = result->next;	/* the name */
-	      result->next = NULL;
-	      *rhs = result;	/* the right hand side */
-
-	      lhs = &((*lhs)->next);
-	      rhs = &((*rhs)->next);
-	    }
+	  goto exit_on_error;
 	}
       break;
 
@@ -13222,6 +13572,12 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	{
 	  assert (false);
 	}
+
+      /* the assignments of ON DUPLICATE KEY UPDATE set view columns as an UPDATE does */
+      if (!pt_has_error (parser) && mq_invert_assignments (parser, statement->info.insert.odku_assignments) != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
       break;
 
     case PT_MERGE:
@@ -13253,53 +13609,9 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	}
 
       /* check invertible on update assignments */
-      if (statement->info.merge.update.assignment != NULL)
+      if (mq_invert_assignments (parser, statement->info.merge.update.assignment) != NO_ERROR)
 	{
-	  for (assign = statement->info.merge.update.assignment; assign != NULL; assign = assign->next)
-	    {
-	      /* get lhs, rhs */
-	      lhs = &(assign->info.expr.arg1);
-	      rhs = &(assign->info.expr.arg2);
-	      if (PT_IS_N_COLUMN_UPDATE_EXPR (*lhs))
-		{
-		  /* get lhs element */
-		  lhs = &((*lhs)->info.expr.arg1);
-
-		  /* get rhs element */
-		  rhs = &((*rhs)->info.query.q.select.list);
-		}
-
-	      for (; *lhs && *rhs; *lhs = lhs_next, *rhs = rhs_next)
-		{
-		  /* cut-off and save next link */
-		  lhs_next = (*lhs)->next;
-		  (*lhs)->next = NULL;
-		  rhs_next = (*rhs)->next;
-		  (*rhs)->next = NULL;
-
-		  *rhs = mq_translate_value (parser, *rhs);
-
-		  result = pt_invert (parser, *lhs, *rhs);
-		  if (!result)
-		    {
-		      /* error not invertible/updatable */
-		      PT_ERRORmf (parser, assign, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VASG_TGT_UNINVERTBL,
-				  pt_short_print (parser, *lhs));
-		      goto exit_on_error;
-		    }
-
-		  if (*lhs)
-		    {
-		      parser_free_tree (parser, *lhs);
-		    }
-		  *lhs = result->next;	/* the name */
-		  result->next = NULL;
-		  *rhs = result;	/* the right hand side */
-
-		  lhs = &((*lhs)->next);
-		  rhs = &((*rhs)->next);
-		}
-	    }
+	  goto exit_on_error;
 	}
 
       /* check insert part attributes */
@@ -13420,6 +13732,14 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
       goto exit_on_error;
     }
 
+  /* the view is the target of an INSERT, UPDATE or MERGE: the expansion adds the view's WITH CHECK OPTION predicate,
+   * inverts the view's column expressions into the new values and replaces the target with the base class, whose
+   * attributes the view hides get their DEFAULTs. The client may compute any of these with the statement clock. */
+  if (check_where_part != NULL && statement->node_type != PT_SELECT)
+    {
+      parser->flag.translated_dml_target_view = 1;
+    }
+
   /* check found spec */
   spec = pt_find_spec (parser, *specptr, class_);
   if (spec == NULL)
@@ -13511,6 +13831,7 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 		}
 	      for_update = (PT_SELECT_INFO_IS_FLAGED (statement, PT_SELECT_INFO_FOR_UPDATE)
 			    && (spec->info.spec.flag & PT_SPEC_FLAG_FOR_UPDATE_CLAUSE));
+	      click_counter_target = (spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET) != 0;
 	      parser_free_tree (parser, spec);
 
 	      if (newspec)
@@ -13631,6 +13952,7 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 		}
 	      for_update = (PT_SELECT_INFO_IS_FLAGED (statement, PT_SELECT_INFO_FOR_UPDATE)
 			    && (spec->info.spec.flag & PT_SPEC_FLAG_FOR_UPDATE_CLAUSE));
+	      click_counter_target = (spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET) != 0;
 	      parser_free_tree (parser, spec);
 
 	      if (newspec)
@@ -13681,6 +14003,12 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	  if (for_update)
 	    {
 	      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_FOR_UPDATE_CLAUSE);
+	    }
+
+	  /* mq_translate_tree () checked the view for the click counter, so the base spec is not checked again */
+	  if (click_counter_target)
+	    {
+	      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_CLICK_COUNTER_TARGET);
 	    }
 	}
 
@@ -16326,6 +16654,373 @@ mq_fetch_one_real_class (DB_OBJECT * vclass_object)
   return NULL;
 }
 
+/*
+ * mq_default_class - what a lookup keeps about a class on the way down
+ */
+struct mq_default_class
+{
+  DB_OBJECT *class_object;
+  int is_vclass;
+  DB_ATTRIBUTE **atts;		/* the attributes in their order */
+  int n_atts;
+  const VIEW_CACHE_INFO *info;	/* of the virtual query cache of a view, NULL if there is none */
+};
+
+/*
+ * mq_init_default_lookup() - start a lookup of the attributes that give their DEFAULT to attributes of views
+ *   return: none
+ *   lookup(out): the lookup
+ *   parser(in): the parser of the statement, NULL if there is none
+ *
+ * Note: a lookup reads each class on the way once, however many attributes it looks for. It is for one statement,
+ *	 in which no class changes, and is cleared by mq_clear_default_lookup ().
+ */
+void
+mq_init_default_lookup (MQ_DEFAULT_LOOKUP * lookup, PARSER_CONTEXT * parser)
+{
+  lookup->parser = parser;
+  lookup->local_parser = NULL;
+  lookup->classes = NULL;
+  lookup->n_classes = 0;
+  lookup->max_classes = 0;
+}
+
+/*
+ * mq_clear_default_lookup() - free what a lookup keeps
+ *   return: none
+ *   lookup(in/out): the lookup
+ */
+void
+mq_clear_default_lookup (MQ_DEFAULT_LOOKUP * lookup)
+{
+  int i;
+
+  for (i = 0; i < lookup->n_classes; i++)
+    {
+      if (lookup->classes[i].atts != NULL)
+	{
+	  free_and_init (lookup->classes[i].atts);
+	}
+    }
+  lookup->n_classes = 0;
+  if (lookup->classes != NULL)
+    {
+      free_and_init (lookup->classes);
+    }
+  lookup->max_classes = 0;
+
+  if (lookup->local_parser != NULL)
+    {
+      parser_free_parser (lookup->local_parser);
+      lookup->local_parser = NULL;
+    }
+}
+
+/*
+ * mq_get_default_class() - read a class for a lookup, once
+ *   return: what the lookup keeps about the class, NULL if it cannot be read
+ *   lookup(in/out): the lookup
+ *   class_object(in): the class
+ */
+static MQ_DEFAULT_CLASS *
+mq_get_default_class (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object)
+{
+  MQ_DEFAULT_CLASS *entry, *classes;
+  PARSER_CONTEXT *parser, *query_cache;
+  DB_ATTRIBUTE *att;
+  int is_vclass, n_atts, i;
+
+  for (i = 0; i < lookup->n_classes; i++)
+    {
+      if (lookup->classes[i].class_object == class_object)
+	{
+	  return &lookup->classes[i];
+	}
+    }
+
+  is_vclass = db_is_vclass (class_object);
+  if (is_vclass < 0)
+    {
+      return NULL;
+    }
+
+  query_cache = NULL;
+  if (is_vclass > 0)
+    {
+      /* the query spec of the view is read only, so the classes it uses are not fetched as for a translation */
+      query_cache = sm_cached_virtual_queries (lookup->parser, class_object);
+      if (query_cache == NULL)
+	{
+	  parser = lookup->parser;
+	  if (parser == NULL)
+	    {
+	      if (lookup->local_parser == NULL)
+		{
+		  lookup->local_parser = parser_create_parser ();
+		}
+	      parser = lookup->local_parser;
+	    }
+	  /* a view is cached again before the views below it are read: a stale one makes the views above it stale
+	   * (sm_is_nested_view_recached ()), so no class the lookup read is cached again */
+	  if (parser != NULL)
+	    {
+	      /* a view that cannot be translated has its error set when the statement is translated */
+	      er_stack_push ();
+	      query_cache = sm_virtual_queries (parser, class_object);
+	      er_stack_pop ();
+	    }
+	}
+    }
+
+  if (lookup->n_classes == lookup->max_classes)
+    {
+      classes = (MQ_DEFAULT_CLASS *) realloc (lookup->classes, (lookup->max_classes + 4) * sizeof (MQ_DEFAULT_CLASS));
+      if (classes == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (lookup->max_classes + 4) * sizeof (MQ_DEFAULT_CLASS));
+	  return NULL;
+	}
+      lookup->classes = classes;
+      lookup->max_classes += 4;
+    }
+
+  entry = &lookup->classes[lookup->n_classes];
+  entry->class_object = class_object;
+  entry->is_vclass = is_vclass;
+  entry->info = (query_cache != NULL) ? query_cache->view_cache : NULL;
+  entry->atts = NULL;
+  entry->n_atts = 0;
+
+  n_atts = 0;
+  for (att = db_get_attributes_force (class_object); att != NULL; att = att->order_link)
+    {
+      n_atts++;
+    }
+  if (n_atts > 0)
+    {
+      entry->atts = (DB_ATTRIBUTE **) malloc (n_atts * sizeof (DB_ATTRIBUTE *));
+      if (entry->atts == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, n_atts * sizeof (DB_ATTRIBUTE *));
+	  return NULL;
+	}
+      for (att = db_get_attributes_force (class_object); att != NULL; att = att->order_link)
+	{
+	  entry->atts[entry->n_atts++] = att;
+	}
+    }
+
+  lookup->n_classes++;
+  return entry;
+}
+
+/*
+ * mq_get_default_src_attribute() - get the attribute that a column of a view selects as it is
+ *   return: the attribute, NULL if the class has no longer one of its name
+ *   lookup(in/out): the lookup
+ *   src(in): what the virtual query cache of the view keeps about the column
+ */
+static DB_ATTRIBUTE *
+mq_get_default_src_attribute (MQ_DEFAULT_LOOKUP * lookup, const VIEW_DEFAULT_SRC * src)
+{
+  MQ_DEFAULT_CLASS *entry;
+  DB_ATTRIBUTE *att;
+
+  entry = mq_get_default_class (lookup, src->class_object);
+  if (entry == NULL)
+    {
+      return NULL;
+    }
+
+  /* the class may have changed after the cache was made */
+  if (src->attr_order < entry->n_atts && mq_is_attribute_named (entry->atts[src->attr_order], src->attr_name))
+    {
+      return entry->atts[src->attr_order];
+    }
+
+  er_stack_push ();
+  att = db_get_attribute_force (src->class_object, src->attr_name);
+  er_stack_pop ();
+
+  return att;
+}
+
+/*
+ * mq_follow_selected_attribute() - go down the attributes that the columns of views select as they are
+ *   return: the first attribute that has a DEFAULT (an ON UPDATE) of its own, or the attribute of the real class;
+ *	     NULL if none is found
+ *   lookup(in/out): the lookup
+ *   class_object(in): a view
+ *   att(in): an attribute of the view
+ *   on_update(in): whether to look for an ON UPDATE instead of a DEFAULT
+ *   is_view_attr(out): whether the attribute found is one of a view
+ *   path(out): if not NULL, the view attributes on the way, from the top, MQ_MAX_DEFAULT_CASTS at most
+ *   n_path(out): the number of attributes in path
+ */
+static DB_ATTRIBUTE *
+mq_follow_selected_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object, DB_ATTRIBUTE * att,
+			      bool on_update, bool * is_view_attr, DB_ATTRIBUTE ** path, int *n_path)
+{
+  MQ_DEFAULT_CLASS *entry;
+  DB_ATTRIBUTE *found = NULL;
+  const VIEW_DEFAULT_SRC *src;
+  int depth;
+  bool has_own;
+
+  *is_view_attr = false;
+  *n_path = 0;
+
+  for (depth = 0; att != NULL && depth < MAX_CYCLE && *n_path < MQ_MAX_DEFAULT_CASTS; depth++)
+    {
+      entry = mq_get_default_class (lookup, class_object);
+      if (entry == NULL)
+	{
+	  break;
+	}
+
+      if (on_update)
+	{
+	  has_own = (att->on_update_default_expr != DB_DEFAULT_NONE);
+	}
+      else
+	{
+	  has_own = (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE
+		     || !DB_IS_NULL (&att->default_value.value));
+	}
+      if (entry->is_vclass == 0 || has_own)
+	{
+	  found = att;
+	  *is_view_attr = (entry->is_vclass > 0);
+	  break;
+	}
+
+      if (path != NULL)
+	{
+	  path[*n_path] = att;
+	}
+      (*n_path)++;
+
+      /* the attributes of a view are the columns of its query spec, in their order */
+      if (entry->info == NULL || att->order < 0 || att->order >= entry->info->n_default_srcs)
+	{
+	  break;
+	}
+      src = &entry->info->default_srcs[att->order];
+      if (src->class_object == NULL)
+	{
+	  break;
+	}
+
+      class_object = src->class_object;
+      att = mq_get_default_src_attribute (lookup, src);
+    }
+
+  return found;
+}
+
+/*
+ * mq_fetch_default_attribute() - find the attribute that gives its DEFAULT to an attribute of a view
+ *   return: the attribute, NULL if none is found
+ *   parser(in): the parser of the statement, NULL if there is none
+ *   class_object(in): a view
+ *   att(in): an attribute of the view
+ *   is_view_attr(out): whether the attribute found is one of a view
+ *   casts(out): the attributes, MQ_MAX_DEFAULT_CASTS at most, that the DEFAULT goes in as a value of, from the one
+ *		 nearest to the attribute found up to the attribute of the view
+ *   n_casts(out): the number of casts
+ *
+ * Note: as mq_lookup_default_attribute () does, for one attribute.
+ */
+DB_ATTRIBUTE *
+mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, DB_ATTRIBUTE * att,
+			    bool * is_view_attr, DB_ATTRIBUTE ** casts, int *n_casts)
+{
+  MQ_DEFAULT_LOOKUP lookup;
+  DB_ATTRIBUTE *found;
+
+  mq_init_default_lookup (&lookup, parser);
+  found = mq_lookup_default_attribute (&lookup, class_object, att, is_view_attr, casts, n_casts);
+  mq_clear_default_lookup (&lookup);
+
+  return found;
+}
+
+/*
+ * mq_lookup_default_attribute() - find the attribute that gives its DEFAULT to an attribute of a view
+ *   return: the attribute, NULL if none is found
+ *   lookup(in/out): the lookup (mq_init_default_lookup ())
+ *   class_object(in): a view
+ *   att(in): an attribute of the view
+ *   is_view_attr(out): whether the attribute found is one of a view
+ *   casts(out): the attributes, MQ_MAX_DEFAULT_CASTS at most, that the DEFAULT goes in as a value of, from the one
+ *		 nearest to the attribute found up to the attribute of the view
+ *   n_casts(out): the number of casts
+ *
+ * Note: an attribute without a DEFAULT of its own takes the DEFAULT of the attribute that its query spec selects as
+ *       it is, as a value of its own domain. The search ends at the first view attribute that has a DEFAULT, or at
+ *       the attribute of the real class, whose DEFAULT is the present one and not the one it had when the view was
+ *       created. Each attribute on the way whose domain is not that of the attribute below it is in casts.
+ */
+DB_ATTRIBUTE *
+mq_lookup_default_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object, DB_ATTRIBUTE * att,
+			     bool * is_view_attr, DB_ATTRIBUTE ** casts, int *n_casts)
+{
+  DB_ATTRIBUTE *found;
+  TP_DOMAIN *domain;
+  int n_path, i;
+
+  *n_casts = 0;
+
+  found = mq_follow_selected_attribute (lookup, class_object, att, false, is_view_attr, casts, &n_path);
+  if (found != NULL)
+    {
+      /* from the bottom up, keep the attributes whose domain is not that of the value that reaches them */
+      for (i = 0; i < n_path / 2; i++)
+	{
+	  att = casts[i];
+	  casts[i] = casts[n_path - 1 - i];
+	  casts[n_path - 1 - i] = att;
+	}
+      domain = found->domain;
+      for (i = 0; i < n_path; i++)
+	{
+	  if (!tp_domain_match (casts[i]->domain, domain, TP_EXACT_MATCH))
+	    {
+	      domain = casts[i]->domain;
+	      casts[(*n_casts)++] = casts[i];
+	    }
+	}
+    }
+
+  return found;
+}
+
+/*
+ * mq_fetch_on_update_attribute() - find the attribute that gives its ON UPDATE to an attribute of a view
+ *   return: the first view attribute on the way that has an ON UPDATE, or the attribute of the real class;
+ *	     NULL if none is found
+ *   parser(in): the parser of the statement, NULL if there is none
+ *   class_object(in): a view
+ *   att(in): an attribute of the view
+ *
+ * Note: the search goes down as mq_lookup_default_attribute () does.
+ */
+DB_ATTRIBUTE *
+mq_fetch_on_update_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, DB_ATTRIBUTE * att)
+{
+  MQ_DEFAULT_LOOKUP lookup;
+  DB_ATTRIBUTE *found;
+  bool is_view_attr;
+  int n_path;
+
+  mq_init_default_lookup (&lookup, parser);
+  found = mq_follow_selected_attribute (&lookup, class_object, att, true, &is_view_attr, NULL, &n_path);
+  mq_clear_default_lookup (&lookup);
+
+  return found;
+}
+
 
 /*
  * mq_get_expression() -
@@ -17409,11 +18104,20 @@ mq_auto_param_merge_clauses (PARSER_CONTEXT * parser, PT_NODE * stmt)
   int i;
 
   /* auto-parameterize update assignments */
+  if (pt_fold_internal_lob_direct_source_assignments (parser, stmt->info.merge.update.assignment) != NO_ERROR)
+    {
+      return;
+    }
   qo_auto_parameterize (parser, stmt->info.merge.update.assignment);
 
   /* auto-parameterize insert values clause */
   if (stmt->info.merge.insert.value_clauses)
     {
+      if (pt_fold_internal_lob_direct_source_values
+	  (parser, &stmt->info.merge.insert.value_clauses->info.node_list.list) != NO_ERROR)
+	{
+	  return;
+	}
       p = values_list = stmt->info.merge.insert.value_clauses->info.node_list.list;
       first = prev = NULL;
       for (i = 0; p != NULL; i++)

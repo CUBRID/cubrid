@@ -210,6 +210,10 @@ struct or_index
    * It lives with this cached representation, so a DDL recomputes it. */
   // *INDENT-OFF*
   mutable std::atomic<UINT64> repl_key_digest;
+
+  /* Not read from disk: the cached domain of a multi-column key, made on first use by heap_midxkey_key_get ();
+   * NULL = not yet. Cached domains live until tp_final (), after the last representation is freed. */
+  mutable std::atomic<TP_DOMAIN *> midxkey_domain;
   // *INDENT-ON*
 };
 

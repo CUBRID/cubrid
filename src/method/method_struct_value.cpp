@@ -126,6 +126,13 @@ namespace cubmethod
 	assert (false);
 	break;
 
+      case DB_TYPE_BLOB:
+      case DB_TYPE_CLOB:
+      case DB_TYPE_BFILE:
+      case DB_TYPE_CFILE:
+	// NOTE: the PL server does not read LOB values; only the type is sent and reading the column is refused there
+	break;
+
       case DB_TYPE_DATE:
       {
 	int year, month, day;
@@ -337,6 +344,13 @@ namespace cubmethod
       case DB_TYPE_VARBIT:
 	// NOTE: This type was not implemented at the previous version
 	assert (false);
+	break;
+
+      case DB_TYPE_BLOB:
+      case DB_TYPE_CLOB:
+      case DB_TYPE_BFILE:
+      case DB_TYPE_CFILE:
+	// only the type, see pack_value_internal ()
 	break;
 
       case DB_TYPE_OID:

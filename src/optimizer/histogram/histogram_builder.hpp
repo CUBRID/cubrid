@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -56,6 +55,12 @@ namespace hist
 		std::int64_t approx_ndv);
       /* add an MCV entry; MCVs must be added in ascending value order (binary-searched) */
       void add_mcv (HistogramTypes value, double freq);
+      /* the sum of the bucket NDV estimates before they were scaled to the column's NDV; when it is not set,
+       * build () writes the sum of the bucket NDVs added */
+      void set_nonmcv_ndv_raw (std::int64_t ndv)
+      {
+	nonmcv_ndv_raw_ = ndv;
+      }
       /* serialize the v2 blob. total_rows is the population row count incl nulls;
        * null_frequency is nulls/total_rows. column_precision is the column's declared width in
        * characters, or 0 when it has none: the planner re-pads stored CHAR values to it, so a
@@ -67,6 +72,7 @@ namespace hist
       std::vector<Mcv> mcvs_;
       std::vector<Bucket> buckets_;
       std::int32_t cur_str_off_ = 0;
+      std::int64_t nonmcv_ndv_raw_ = -1;
 
       // endian writers
       template<typename T>
