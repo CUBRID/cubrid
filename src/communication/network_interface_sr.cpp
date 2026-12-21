@@ -6947,6 +6947,7 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
   int response_time;
   UINT64 *current_stats;
   UINT64 *diff_stats;
+  int error = NO_ERROR;
 
   if (exec_log->trace_slow_msec >= 0 || exec_log->trace_ioreads > 0)
     {
@@ -6957,15 +6958,18 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
       current_stats = perfmon_allocate_values ();
       if (current_stats == NULL)
 	{
+	  /* without memory for the statistics only the slow query and many ioreads logs are skipped */
 	  perfmon_stop_watch (thread_p);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto log_extend_pages;
 	}
       diff_stats = perfmon_allocate_values ();
       if (diff_stats == NULL)
 	{
 	  free_and_init (current_stats);
 	  perfmon_stop_watch (thread_p);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto log_extend_pages;
 	}
 
       if (exec_log->trace_level != TRACE_LOG_LEVEL_OFF)
@@ -7009,12 +7013,13 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
       free_and_init (diff_stats);
     }
 
+log_extend_pages:
   if (thread_p->event_stats.extend_pages > 0)
     {
       event_log_extend_pages (thread_p, info);
     }
 
-  return NO_ERROR;
+  return error;
 }
 
 /*
