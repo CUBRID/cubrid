@@ -208,8 +208,6 @@ static PT_UNION_COMPATIBLE pt_check_vclass_attr_qspec_compatible (PARSER_CONTEXT
 static PT_NODE *pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, const char *self,
 					    const bool do_semantic_check, PT_NODE ** reached);
 static PT_NODE *pt_type_cast_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs);
-static PT_NODE *pt_check_default_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs,
-						    PT_NODE * own_attrs);
 static void pt_check_create_view (PARSER_CONTEXT * parser, PT_NODE * stmt);
 static void pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_user (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -8378,146 +8376,6 @@ pt_type_cast_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE 
 }
 
 /*
- * pt_check_default_vclass_query_spec () -
- *   return: new attrs node including default values
- *   parser(in):
- *   qry(in):
- *   attrs(in):
- *
- * For all those view attributes that don't have implicit default values,
- * copy the default values from the original table
- *
- * NOTE: there are two ways attrs is constructed at this point:
- *  - stmt: create view (attr_list) as select... and the attrs will be created directly from the statement
- *  - stmt: create view as select... and the attrs will be created from the query's select list
- * In both cases, each attribute in attrs will correspond to the column in the select list at the same index
- */
-static PT_NODE *
-pt_check_default_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, PT_NODE * own_attrs)
-{
-  PT_NODE *attr, *col;
-  PT_NODE *columns = pt_get_select_list (parser, qry);
-  PT_NODE *default_data = NULL;
-  PT_NODE *default_value = NULL;
-  PT_NODE *spec, *entity_name;
-  DB_OBJECT *obj;
-  DB_ATTRIBUTE *col_attr;
-  bool is_inherited = (attrs != own_attrs);
-
-  /* Import default value and on update default expr from referenced table
-   * for those attributes in the the view that don't have them. */
-  for (attr = attrs, col = columns; attr && col; attr = attr->next, col = col->next)
-    {
-      if (attr == own_attrs)
-	{
-	  is_inherited = false;
-	}
-      if (attr->info.attr_def.data_default != NULL && attr->info.attr_def.on_update != DB_DEFAULT_NONE)
-	{
-	  /* default values are overwritten */
-	  continue;
-	}
-      if (col->node_type != PT_NAME)
-	{
-	  continue;
-	}
-      if (col->info.name.spec_id == 0)
-	{
-	  continue;
-	}
-
-      spec = (PT_NODE *) col->info.name.spec_id;
-      entity_name = spec->info.spec.entity_name;
-      if (entity_name == NULL || !PT_IS_NAME_NODE (entity_name))
-	{
-	  continue;
-	}
-
-      obj = entity_name->info.name.db_object;
-      if (obj == NULL)
-	{
-	  continue;
-	}
-
-      col_attr = db_get_attribute_force (obj, col->info.name.original);
-      if (col_attr == NULL)
-	{
-	  continue;
-	}
-
-      if (attr->info.attr_def.on_update == DB_DEFAULT_NONE)
-	{
-	  attr->info.attr_def.on_update = col_attr->on_update_default_expr;
-	}
-
-      /* an inherited attribute takes its default from the super view, and its node is not in the statement, which
-       * would never free a default made for it (pt_number_of_attributes ()) */
-      if (attr->info.attr_def.data_default == NULL && !is_inherited)
-	{
-	  if (DB_IS_NULL (&col_attr->default_value.value)
-	      && (col_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE))
-	    {
-	      /* don't create any default node if default value is null unless default expression type is not
-	       * DB_DEFAULT_NONE */
-	      continue;
-	    }
-
-	  if (col_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE)
-	    {
-	      default_value = pt_dbval_to_value (parser, &col_attr->default_value.value);
-	      if (default_value == NULL)
-		{
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-
-	      default_data = parser_new_node (parser, PT_DATA_DEFAULT);
-	      if (default_data == NULL)
-		{
-		  parser_free_tree (parser, default_value);
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-	      default_data->info.data_default.default_value = default_value;
-	      default_data->info.data_default.shared = PT_DEFAULT;
-	      default_data->info.data_default.default_expr_type = DB_DEFAULT_NONE;
-	    }
-	  else
-	    {
-	      default_value =
-		pt_make_default_value_tree_from_default_expr (parser, &col_attr->default_value.default_expr);
-	      if (default_value == NULL)
-		{
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-
-	      default_data = parser_new_node (parser, PT_DATA_DEFAULT);
-	      if (default_data == NULL)
-		{
-		  parser_free_tree (parser, default_value);
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-
-	      default_data->info.data_default.default_value = default_value;
-	      default_data->info.data_default.shared = PT_DEFAULT;
-	      default_data->info.data_default.default_expr_type =
-		col_attr->default_value.default_expr.default_expr_type;
-	    }
-
-	  attr->info.attr_def.data_default = default_data;
-	}
-    }
-
-  return attrs;
-
-error:
-  parser_free_tree (parser, attrs);
-  return NULL;
-}
-
-/*
  * pt_check_create_view () - do semantic checks on a create vclass statement
  *   or an "ALTER VIEW AS SELECT" statement
  *
@@ -8732,17 +8590,6 @@ pt_check_create_view (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  return;
 	}
       crt_qry = result_stmt;
-
-      all_attrs = pt_check_default_vclass_query_spec (parser, crt_qry, all_attrs, *attr_def_list_ptr);
-      if (pt_has_error (parser))
-	{
-	  return;
-	}
-      if (all_attrs == NULL)
-	{
-	  PT_ERRORm (parser, stmt, MSGCAT_SET_ERROR, -(ER_GENERIC_ERROR));
-	  return;
-	}
 
       result_stmt = pt_type_cast_vclass_query_spec (parser, crt_qry, all_attrs);
       if (pt_has_error (parser))
@@ -11424,23 +11271,9 @@ pt_semi_anti_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
 }
 
 /*
- * pt_semi_anti_conjunct_info - per-conjunct state for the C1 direct-join-conjunct classifier
+ * pt_semi_anti_conjunct_pre () - classify one ON leaf conjunct: inner ref, nested query, distinct outers, other specs.
  */
-typedef struct pt_semi_anti_conjunct_info PT_SEMI_ANTI_CONJUNCT_INFO;
-struct pt_semi_anti_conjunct_info
-{
-  UINTPTR inner_id;		/* spec id of the semi/anti inner */
-  PT_NODE *from_list;		/* local from-list */
-  bool found_inner;		/* conjunct references the inner spec */
-  bool has_nested;		/* conjunct contains a nested query node */
-  UINTPTR outer_id;		/* first distinct local-outer spec referenced (0 = none) */
-  bool multi_outer;		/* >1 distinct local-outer spec referenced (third table in conjunct) */
-};
-
-/*
- * pt_semi_anti_conjunct_pre () - classify one ON leaf conjunct: inner ref, nested query, distinct outers.
- */
-static PT_NODE *
+PT_NODE *
 pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   PT_SEMI_ANTI_CONJUNCT_INFO *info = (PT_SEMI_ANTI_CONJUNCT_INFO *) arg;
@@ -11452,6 +11285,13 @@ pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
     {
       /* nested query disqualifies a direct join conjunct; skip subtree, keep walking siblings */
       info->has_nested = true;
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  if (node->node_type == PT_DATA_TYPE)
+    {
+      /* the names in a data type are class names, not references */
       *continue_walk = PT_LIST_WALK;
       return node;
     }
@@ -11472,6 +11312,10 @@ pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	    {
 	      info->multi_outer = true;
 	    }
+	}
+      else
+	{
+	  info->found_other = true;
 	}
     }
 
@@ -11508,6 +11352,7 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
   info.has_nested = false;
   info.outer_id = 0;
   info.multi_outer = false;
+  info.found_other = false;
 
   /* inspect only THIS conjunct: detach ->next so the walk cannot spill into sibling conjuncts when a caller
    * passes one element of a CNF list. or_next stays (OR alternatives still seen); no-op for a pre-CNF tree. */
@@ -11594,15 +11439,34 @@ not_permitted:
 }
 
 /*
+ * pt_semi_anti_do_not_fold_pre () - walk helper: set the do_not_fold flag of each expression of an ON condition
+ *      that is not a constant, and mark the ones it sets with semi_anti_do_not_fold.
+ */
+static PT_NODE *
+pt_semi_anti_do_not_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if ((node->node_type == PT_EXPR || node->node_type == PT_FUNCTION) && !node->flag.do_not_fold
+      && !pt_is_const_expr_node (node))
+    {
+      node->flag.do_not_fold = 1;
+      node->flag.semi_anti_do_not_fold = 1;
+    }
+
+  return node;
+}
+
+/*
  * pt_check_semi_anti_join () - enforce v1 SEMI/ANTI JOIN semantic rules:
  *      (1) the ON predicate must reference the outer (left) side;
  *      (2) inner columns may not be referenced outside the join's own ON predicate.
  *   return:  none
  *   parser(in): the parser context
- *   stmt(in): a select, update or delete statement
+ *   stmt(in): a select, update, delete or insert statement
  *
  * Note: an UPDATE or DELETE is turned into a SELECT by pt_to_upd_del_query () only when its XASL is built,
- *       after the semantic check, so the rules are checked on the statement itself.
+ *       after the semantic check, so the rules are checked on the statement itself. Of an INSERT, only the ON
+ *       DUPLICATE KEY UPDATE is checked: pt_bind_names () binds it in the scope of the SELECT's FROM, and the
+ *       SELECT is checked on its own.
  */
 static void
 pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
@@ -11650,6 +11514,16 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
       target_cnt = 1;
       break;
 
+    case PT_INSERT:
+      if (!PT_IS_SELECT (stmt->info.insert.value_clauses->info.node_list.list))
+	{
+	  return;
+	}
+      from = stmt->info.insert.value_clauses->info.node_list.list->info.query.q.select.from;
+      targets[0] = stmt->info.insert.odku_assignments;
+      target_cnt = 1;
+      break;
+
     default:
       return;
     }
@@ -11685,14 +11559,24 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  }
 
 	/* require a direct 2-node inner<->local-outer join conjunct (the only shape the optimizer freeze
-	 * models); reject nested-subquery-only and n>=3-table-only outer refs. */
-	if (spec->info.spec.on_cond == NULL || !info.found_outer
-	    || !pt_semi_anti_has_direct_join_conjunct (parser, spec->info.spec.on_cond, spec->info.spec.id, from))
+	 * models); reject nested-subquery-only and n>=3-table-only outer refs. The SELECT of an INSERT passed this
+	 * before constant folding, which may since have reduced the ON to a constant. */
+	if (stmt->node_type != PT_INSERT
+	    && (spec->info.spec.on_cond == NULL || !info.found_outer
+		|| !pt_semi_anti_has_direct_join_conjunct (parser, spec->info.spec.on_cond, spec->info.spec.id, from)))
 	  {
 	    PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SEMI_ANTI_JOIN_NEEDS_OUTER_PRED);
 	    continue;
 	  }
       }
+
+      /* a create/alter view and a trigger store the query printed after the semantic check, and each use checks (1) on
+       * that text again: keep the ON condition as written (CBRD-28792). a trigger also runs that query, so
+       * pt_compile_trigger_stmt () clears the flags after printing it */
+      if (stmt->flag.do_not_replace_orderby || parser->flag.is_parsing_trigger)
+	{
+	  (void) parser_walk_tree (parser, spec->info.spec.on_cond, pt_semi_anti_do_not_fold_pre, NULL, NULL, NULL);
+	}
 
       /* (2) inner cols allowed only in this join's own ON; scan the statement's clauses, sibling ON and derived tables.
        * both forms stop scanning the inner early -- ANTI survives only when it fetched nothing at all, and
@@ -12088,6 +11972,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	    {
 	      break;
 	    }
+
+	  /* inner columns of a SEMI / ANTI JOIN in the SELECT may not be assigned from */
+	  pt_check_semi_anti_join (parser, node);
 	}
 
       /* Flag streaming LOB source nodes that are the direct value for an internal LOB column before
@@ -12224,6 +12111,10 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	{
 	  break;
 	}
+
+      /* WITH INCREMENT FOR of an operand sets the flag after the grammar did it for INCR () */
+      node->flag.is_click_counter |= (node->info.query.q.union_.arg1->flag.is_click_counter
+				      | node->info.query.q.union_.arg2->flag.is_click_counter);
 
       fold_as = pt_check_union_is_foldable (parser, node);
       if (fold_as != STATEMENT_SET_FOLD_NOTHING)
@@ -18189,6 +18080,12 @@ pt_check_defaultf (PARSER_CONTEXT * parser, PT_NODE * node)
 
   arg = node->info.expr.arg1;
 
+  if (arg == NULL && pt_has_error (parser))
+    {
+      /* the error that dropped the argument, as a DEFAULT that does not convert, is already reported */
+      return ER_FAILED;
+    }
+
   /* OIDs don't have default value */
   if (arg == NULL || arg->node_type != PT_NAME || arg->info.name.meta_class == PT_OID_ATTR
       || !PT_NAME_INFO_IS_FLAGED (arg, PT_NAME_DEFAULTF_ACCEPTS))
@@ -20581,9 +20478,10 @@ pt_try_set_subquery_distinct (PARSER_CONTEXT * parser, PT_NODE * query)
  *   return: void
  *   node(in): the query, or one of its operands
  *
- * Note: called for the statement when it is compiled (db_compile_statement_local (), CBRD-28385) and again on the copy
- *	 that is typed with its bound values (db_execute_and_keep_statement_local ()): a statement left as a value is
- *	 not a query, and nothing executes it. It does not go into a SELECT, so the set operations of its subqueries
+ * Note: called for the statement when it is compiled (db_compile_statement_local (), CBRD-28385), for the statement
+ *	 of a trigger action (pt_compile_trigger_stmt (), CBRD-29057) and again on the copy that is typed with its
+ *	 bound values (db_execute_and_keep_statement_local ()): a statement left as a value is not a query, and
+ *	 nothing executes it. It does not go into a SELECT, so the set operations of its subqueries
  *	 and derived tables are not marked; neither are those of a view (pt_mark_view_query_stay_queries ()).
  *
  * Note: the operands of the statement's set operations are PT_IS_UNION_QUERY (mq_set_union_query ()), so typing does
@@ -20631,6 +20529,73 @@ pt_mark_view_query_stay_queries (PARSER_CONTEXT * parser, PT_NODE * query)
     }
 
   pt_mark_set_operations_stay_queries (query);
+}
+
+/*
+ * pt_mark_statement_stay_queries () - mark the queries of a statement that stay queries: the statement itself, or the
+ *				       query it takes its rows or columns from
+ *   return: void
+ *   parser(in): parser context
+ *   statement(in): the statement, or the statement a trigger action executes
+ *
+ * Note: INSERT ... SELECT (and REPLACE) takes its rows from its query, and CREATE TABLE ... AS SELECT, CREATE VIEW and
+ *	 ALTER VIEW (AS, ADD QUERY, CHANGE QUERY) take their columns from theirs. A set operation there whose operands
+ *	 are all empty from constant conditions folded into a value, which has no column: the INSERT failed on the
+ *	 number of its columns, CREATE TABLE with no error message and the view with an internal error (CBRD-28385).
+ *	 Marked, it folds into one of its empty operands, as a SELECT with a false WHERE stays a query there. A view
+ *	 marks its query when it is read as well (pt_mark_view_query_stay_queries ()), and a trigger marks the INSERT
+ *	 of its action when the action is compiled (pt_compile_trigger_stmt (), CBRD-29057).
+ */
+void
+pt_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *query;
+
+  if (statement == NULL)
+    {
+      return;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_INSERT:
+      if (statement->info.insert.value_clauses != NULL
+	  && statement->info.insert.value_clauses->info.node_list.list_type == PT_IS_SUBQUERY)
+	{
+	  pt_mark_set_operations_stay_queries (statement->info.insert.value_clauses->info.node_list.list);
+	}
+      break;
+
+    case PT_CREATE_ENTITY:
+      pt_mark_set_operations_stay_queries (statement->info.create_entity.create_select);
+      for (query = statement->info.create_entity.as_query_list; query != NULL; query = query->next)
+	{
+	  if (statement->info.create_entity.entity_type == PT_VCLASS)
+	    {
+	      pt_mark_view_query_stay_queries (parser, query);
+	    }
+	  else
+	    {
+	      pt_mark_set_operations_stay_queries (query);
+	    }
+	}
+      break;
+
+    case PT_ALTER:
+      if (statement->info.alter.code == PT_RESET_QUERY || statement->info.alter.code == PT_ADD_QUERY
+	  || statement->info.alter.code == PT_MODIFY_QUERY)
+	{
+	  for (query = statement->info.alter.alter_clause.query.query; query != NULL; query = query->next)
+	    {
+	      pt_mark_view_query_stay_queries (parser, query);
+	    }
+	}
+      break;
+
+    default:
+      pt_mark_set_operations_stay_queries (statement);
+      break;
+    }
 }
 
 /*

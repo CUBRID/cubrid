@@ -1764,8 +1764,8 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
 	    }
 	}
 
-      /* look for unsupported argument types in the list */
-      for (int i = 0; i < DIM (has_arg_type); i++)
+      /* look for unsupported argument types in the list; stop once bad_types is full */
+      for (int i = 0; i < DIM (has_arg_type) && num_bad < DIM (bad_types); i++)
 	{
 	  if (has_arg_type[i] == false)
 	    {
@@ -1819,11 +1819,6 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
 	      if (k == num_bad)
 		{
 		  bad_types[num_bad++] = (PT_TYPE_ENUM) (PT_TYPE_MIN + i);
-
-		  if (num_bad == DIM (bad_types))
-		    {
-		      break;
-		    }
 		}
 	    }
 	    } // switch()

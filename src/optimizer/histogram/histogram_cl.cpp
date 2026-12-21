@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -2876,9 +2875,10 @@ histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity,
   const int nmcv1 = static_cast<int> (reader1.mcv_count ());
   const int nmcv2 = static_cast<int> (reader2.mcv_count ());
   /* per-side distinct count from the same blob the MCV masses came from, so the
-   * (nd - nmcv) and (nd - nmatches) denominators below can never go negative */
-  const double nd1 = static_cast<double> (reader1.nonmcv_distinct ()) + nmcv1;
-  const double nd2 = static_cast<double> (reader2.nonmcv_distinct ()) + nmcv2;
+   * (nd - nmcv) and (nd - nmatches) denominators below can never go negative. The non-MCV part is the one a
+   * join divides by (nonmcv_distinct_for_join ()): bucket NDVs scaled up to the column's NDV are left out */
+  const double nd1 = static_cast<double> (reader1.nonmcv_distinct_for_join ()) + nmcv1;
+  const double nd2 = static_cast<double> (reader2.nonmcv_distinct_for_join ()) + nmcv2;
 
   matchprodfreq = clamp01 (matchprodfreq);
   matchfreq1 = clamp01 (matchfreq1);
@@ -4440,6 +4440,68 @@ histogram_stmt_has_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement)
   hv_pred_ctx ctx;
   ctx.found = false;
   (void) parser_walk_tree (parser, statement, hv_pred_walk, &ctx, NULL, NULL);
+  return ctx.found;
+}
+
+/* a (column op ?) predicate the fingerprint prices (bind_term_walk ()) whose column has a histogram */
+static PT_NODE *
+hv_histogram_pred_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+{
+  hv_pred_ctx *ctx = (hv_pred_ctx *) arg;
+  PT_NODE *name = NULL;
+  hist::HistogramReader reader;
+
+  if ((histogram_split_hv_range (parser, node, &name) || histogram_split_hv_predicate (parser, node, &name, NULL, NULL))
+      && histogram_init_reader_from_lhs (name, reader))
+    {
+      ctx->found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * histogram_stmt_has_histogram_hv_predicate () - CBRD-28656: does a histogram price one of the statement's host
+ *   variable predicates?
+ *
+ * The question the first fingerprint of a plan made without values answers with the values (bind_term_vector ()),
+ * asked before there are values: the predicates are the same ones, and a column has a histogram or not whatever
+ * the value is. A value the histogram cannot price (a NULL, a type its keys do not hold) is the one case the two
+ * differ in, and the caller must not depend on them agreeing.
+ * The statistics are checked as a fingerprint checks them (bind_refresh_histograms ()): the statement was not
+ * compiled, so nothing else has brought the class cache up to date.
+ */
+bool
+histogram_stmt_has_histogram_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement)
+{
+  hv_pred_ctx ctx;
+  bind_refresh_ctx refresh;
+
+  ctx.found = false;
+  bind_refresh_last_aborted = false;
+  if (parser == NULL || statement == NULL || parser->host_var_count <= 0)
+    {
+      return false;
+    }
+
+  bind_refresh_histograms (parser, statement, refresh, NULL);
+  bind_refresh_last_aborted = refresh.aborted;
+  if (refresh.aborted)
+    {
+      /* the error of the abort is left set for the caller's statement to fail with */
+      return false;
+    }
+
+  bind_fp_active_parser = parser;
+  bind_fp_active_statement = statement;
+  bind_fp_active_refresh = &refresh;
+
+  (void) parser_walk_tree (parser, statement, hv_histogram_pred_walk, &ctx, NULL, NULL);
+
+  bind_fp_active_parser = NULL;
+  bind_fp_active_statement = NULL;
+  bind_fp_active_refresh = NULL;
+
   return ctx.found;
 }
 

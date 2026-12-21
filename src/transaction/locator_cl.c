@@ -2365,6 +2365,61 @@ locator_fetch_class_of_instance (MOP inst_mop, MOP * class_mop, DB_FETCH_MODE pu
 }
 
 /*
+ * locator_refresh_class_of_instance () - Forget the class of an instance if that class was dropped or truncated
+ *
+ * return: NO_ERROR if all OK, ER status otherwise
+ *
+ *   inst_mop(in/out): Memory Object Pointer of an OID that a query of the current statement returned
+ *
+ * Note: The mop may have got its class in an earlier transaction. If another session dropped or truncated the class
+ *              since, the OID may be a row of another class now. Locking the class brings its current definition, and a
+ *              class that changed decaches its instances. The next fetch gets the class of the row from the server.
+ *              Not for an OID that the application kept: its deleted row would turn into a row of the other class.
+ */
+int
+locator_refresh_class_of_instance (MOP inst_mop)
+{
+  MOP class_mop;
+  int error_code;
+
+  if (inst_mop != NULL && WS_ISVID (inst_mop))
+    {
+      /* an instance of a view: the row belongs to the class under it */
+      inst_mop = vid_get_referenced_mop (inst_mop);
+    }
+  if (inst_mop == NULL || WS_ISVID (inst_mop))
+    {
+      return NO_ERROR;
+    }
+
+  class_mop = ws_class_mop (inst_mop);
+  if (class_mop == NULL || locator_is_root (class_mop))
+    {
+      return NO_ERROR;
+    }
+
+  /* decached: the class was fetched for another row after this mop was looked up */
+  if (!inst_mop->decached && ws_get_lock (class_mop) == NULL_LOCK
+      && locator_fetch_class (class_mop, DB_FETCH_READ) == NULL)
+    {
+      error_code = er_errid ();
+      if (error_code != ER_HEAP_UNKNOWN_OBJECT)
+	{
+	  return (error_code != NO_ERROR) ? error_code : ER_FAILED;
+	}
+      er_clear ();
+    }
+
+  if (inst_mop->decached)
+    {
+      /* ws_mop () clears the class of a decached instance */
+      (void) ws_mop (ws_oid (inst_mop), NULL);
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * locator_fetch_instance () - Fetch an instance
  *
  * return: MOBJ
@@ -7149,6 +7204,9 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
   int key_length, round_length, wasted_length;
   char *ptr, *obj_start_p;
   bool pending_oos_item = false;
+  /* a partial failure of one copy area must survive the areas forced after it, as in locator_repl_flush_all;
+   * the caller learns from this return value that the error link holds the objects that failed */
+  bool continued_on_error = false;
 
   while (true)
     {
@@ -7209,7 +7267,11 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
 	      else
 		{
 		  error_code = locator_repl_mflush_force (mflush);
-		  if (error_code != NO_ERROR && error_code != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+		  if (error_code == ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+		    {
+		      continued_on_error = true;
+		    }
+		  else if (error_code != NO_ERROR)
 		    {
 		      return error_code;
 		    }
@@ -7306,7 +7368,7 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
       ws_free_repl_obj (repl_obj);
     }
 
-  return error_code;
+  return continued_on_error ? ER_LC_PARTIALLY_FAILED_TO_FLUSH : NO_ERROR;
 }
 
 

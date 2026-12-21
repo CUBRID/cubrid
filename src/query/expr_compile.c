@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -2474,9 +2473,17 @@ expr_literal_same (const DB_VALUE * a, const DB_VALUE * b)
        * numeric_coerce_num_to_num (), which carries the sign as its own argument).
        * Comparing only the buffer made 1.5 and -1.5 the same literal, so "n * 1.5,
        * n * -1.5" shared one step and returned the first column's value twice. */
-      return DB_VALUE_PRECISION (a) == DB_VALUE_PRECISION (b) && DB_VALUE_SCALE (a) == DB_VALUE_SCALE (b)
-	&& (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (a) ? 1 : 0) == (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (b) ? 1 : 0)
-	&& memcmp (db_locate_numeric (a), db_locate_numeric (b), DB_NUMERIC_BUF_SIZE) == 0;
+      {
+	int precision_a, scale_a, precision_b, scale_b;
+	bool is_float_a, is_float_b;
+
+	/* a float NUMERIC keeps its digits and scale in the value header, not in the domain */
+	db_get_numeric_precision_and_scale (a, &precision_a, &scale_a, NULL, &is_float_a);
+	db_get_numeric_precision_and_scale (b, &precision_b, &scale_b, NULL, &is_float_b);
+	return is_float_a == is_float_b && precision_a == precision_b && scale_a == scale_b
+	  && (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (a) ? 1 : 0) == (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (b) ? 1 : 0)
+	  && memcmp (db_locate_numeric (a), db_locate_numeric (b), DB_NUMERIC_BUF_SIZE) == 0;
+      }
     case DB_TYPE_DATE:
       return *db_get_date (a) == *db_get_date (b);
     case DB_TYPE_TIME:

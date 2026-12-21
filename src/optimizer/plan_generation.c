@@ -111,6 +111,7 @@ static int qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_
 						    QO_PLAN * plan, bool * is_valid, int *first_col_idx_pos,
 						    bool * reverse);
 static int qo_check_terms_for_multiple_range_opt (QO_PLAN * plan, int first_sort_col_idx, bool * can_optimize);
+static bool qo_iscan_keeps_data_filter (QO_PLAN * plan);
 static bool qo_check_subqueries_for_multi_range_opt (QO_PLAN * plan, int sort_col_idx_pos);
 
 static int qo_check_subplans_for_multi_range_opt (QO_PLAN * parent, QO_PLAN * plan, QO_PLAN * sortplan, bool * is_valid,
@@ -1877,9 +1878,8 @@ make_pred_from_plan (QO_ENV * env, QO_PLAN * plan, PT_NODE ** key_predp, PT_NODE
       else if (qo_index_infop->need_copy_multi_range_term != -1)
 	{
 	  index_entryp = qo_index_infop->ni_entry->head;
-	  if (index_entryp && index_entryp->constraints && index_entryp->constraints->func_index_info
-	      && index_entryp->cover_segments == false
-	      && !qo_is_func_index_key_filter_routable (env, plan->plan_un.scan.node, index_entryp))
+	  if (index_entryp && index_entryp->constraints
+	      && qo_index_forbids_key_filter (env, plan->plan_un.scan.node, index_entryp))
 	    {
 	      /* if predicate has function index column then do not permit key-filter. so force-copy to sarg */
 	      bitset_add (&(plan->sarged_terms), qo_index_infop->need_copy_multi_range_term);
@@ -2617,7 +2617,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 			left = pt_eq_right_part (pt_expr);
 		      }
 
-		    if (!pt_is_name_node (left))
+		    if (!pt_is_name_node (pt_get_end_path_node (left)))
 		      {
 			/* append to the expr list */
 			left_elist = parser_append_node (pt_point (parser, left), left_elist);
@@ -2629,7 +2629,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 			bitset_union (&plan_segs, &(QO_TERM_SEGS (term)));
 		      }
 
-		    if (!pt_is_name_node (rght))
+		    if (!pt_is_name_node (pt_get_end_path_node (rght)))
 		      {
 			/* append to the expr list */
 			rght_elist = parser_append_node (pt_point (parser, rght), rght_elist);
@@ -4331,10 +4331,16 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
   index_infop->nterms = nterms;
   index_infop->term_exprs = (PT_NODE **) malloc (nterms * sizeof (PT_NODE *));
   index_infop->multi_col_pos = (int *) malloc (nterms * sizeof (int));
-  if (index_infop->term_exprs == NULL)
+  if (index_infop->term_exprs == NULL || index_infop->multi_col_pos == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nterms * sizeof (PT_NODE *));
       goto error;
+    }
+
+  for (i = 0; i < nterms; i++)
+    {
+      index_infop->term_exprs[i] = NULL;
+      index_infop->multi_col_pos[i] = -1;
     }
 
   if (qo_is_index_iss_scan (plan))
@@ -4426,6 +4432,13 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
 	    }
 	}
     }
+
+#if !defined (NDEBUG)
+  for (i = qo_is_index_iss_scan (plan) ? 1 : 0; i < nterms; i++)
+    {
+      assert (index_infop->term_exprs[i] != NULL);
+    }
+#endif
 
   bitset_delset (&multi_col_segs);
   bitset_delset (&multi_col_range_segs);
@@ -5634,8 +5647,55 @@ qo_check_terms_for_multiple_range_opt (QO_PLAN * plan, int first_sort_col_idx, b
 	}
     }
 
+  if (qo_iscan_keeps_data_filter (plan))
+    {
+      return NO_ERROR;
+    }
+
   *can_optimize = true;
   return NO_ERROR;
+}
+
+/*
+ * qo_iscan_keeps_data_filter () - will the index scan evaluate a term as a data filter?
+ *   return: true if make_pred_from_plan () gives the scan a data filter
+ *   plan(in): index scan plan
+ */
+static bool
+qo_iscan_keeps_data_filter (QO_PLAN * plan)
+{
+  QO_ENV *env = plan->info->env;
+  QO_INDEX_ENTRY *index_entryp = plan->plan_un.scan.index->head;
+  QO_TERM *termp;
+  BITSET_ITERATOR iter;
+  int t;
+
+  for (t = bitset_iterate (&(plan->sarged_terms), &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      if (is_normal_access_term (QO_ENV_TERM (env, t)))
+	{
+	  return true;
+	}
+    }
+
+  if (!qo_index_forbids_key_filter (env, plan->plan_un.scan.node, index_entryp))
+    {
+      return false;
+    }
+
+  /* make_pred_from_plan () copies a multiple column term that is not all key range to the data filter */
+  for (t = bitset_iterate (&(plan->plan_un.scan.terms), &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      termp = QO_ENV_TERM (env, t);
+      if (QO_TERM_IS_FLAGED (termp, QO_TERM_MULTI_COLL_PRED)
+	  && (!bitset_subset (&(plan->plan_un.scan.multi_col_range_segs), &(QO_TERM_SEGS (termp)))
+	      || QO_TERM_IS_FLAGED (termp, QO_TERM_MULTI_COLL_CONST)))
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }
 
 /*

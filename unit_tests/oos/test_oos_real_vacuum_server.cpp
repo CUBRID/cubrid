@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -925,7 +924,7 @@ TEST_F (OosRealVacuum, PreDropTransactionUpdateInNewHeapIsReclaimed)
   HFID dropped_hfid;
   ASSERT_EQ (xheap_create (thread_p, &dropped_hfid, &class_oid, false), NO_ERROR);
   commit_current_tran ();
-  ASSERT_EQ (xheap_destroy_newly_created (thread_p, &dropped_hfid, &class_oid, false), NO_ERROR);
+  ASSERT_EQ (xheap_destroy_newly_created (thread_p, &dropped_hfid, &class_oid), NO_ERROR);
   commit_current_tran ();
 
   bool t_records_skipped = false;
