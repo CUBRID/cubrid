@@ -895,6 +895,7 @@ namespace cubload
     , m_pcontext_loaded (false)
     , m_is_partitioned_class (false)
     , m_routes_internal_lobs (false)
+    , m_has_internal_lobs (false)
     , m_first_partition_pos (-1)
     , m_buckets ()
     , m_bucket_slots (0)
@@ -959,18 +960,19 @@ namespace cubload
 
     start_scancache (class_oid);
     start_attrinfo (class_oid);
+    for (int i = 0; m_attrinfo_started && i < m_attrinfo.num_values; i++)
+      {
+	DB_TYPE type = m_attrinfo.values[i].last_attrepr->type;
+	if (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
+	  {
+	    m_has_internal_lobs = true;
+	    break;
+	  }
+      }
     if (m_is_partitioned_class)
       {
 	start_buckets ();
-	for (int i = 0; m_attrinfo_started && i < m_attrinfo.num_values; i++)
-	  {
-	    DB_TYPE type = m_attrinfo.values[i].last_attrepr->type;
-	    if (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
-	      {
-		m_routes_internal_lobs = true;
-		break;
-	      }
-	  }
+	m_routes_internal_lobs = m_has_internal_lobs;
       }
 
     // lock class when batch starts, check that the transaction has BU lock
@@ -996,6 +998,7 @@ namespace cubload
       }
     m_is_partitioned_class = false;
     m_routes_internal_lobs = false;
+    m_has_internal_lobs = false;
     m_first_partition_pos = -1;
 
     m_clsid = NULL_CLASS_ID;
@@ -1192,6 +1195,9 @@ namespace cubload
 	heap_pending_record record;
 	int partition_pos = -1;
 
+	// a column the object file does not list is stored as NULL, not as its DEFAULT
+	heap_attrinfo_bind_unset_to_null (&m_attrinfo);
+
 	if (m_error_handler.current_line_has_error ())
 	  {
 	    is_record_valid = false;
@@ -1286,9 +1292,10 @@ namespace cubload
 	      {
 		m_bucket_slots += queue.capacity () - capacity_before;
 	      }
-	    /* Under HA the row's Internal LOB chains were published when it was prepared, and the next row's
-	     * preparation resets that state: insert the row now so its chunks replicate with it. */
-	    if (!HA_DISABLED () && !m_thread_ref->oos_oids.empty ())
+	    /* Under HA a row's Internal LOB chains are published when the row is prepared, and the next row's
+	     * preparation clears them. A row with OOS values finalized before it would log them as its own, so each
+	     * row of a class with a BLOB or CLOB attribute is inserted alone, right after it is prepared. */
+	    if (!HA_DISABLED () && m_has_internal_lobs)
 	      {
 		flush_records ();
 	      }
