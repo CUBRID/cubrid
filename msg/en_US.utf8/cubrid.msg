@@ -1607,7 +1607,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1452 The prepared transaction branch %1$s (transaction index %2$d) is in use by a client. Try again after the client disconnects, or disconnect it with cubrid killtran -i and that transaction index.
 
-1453 Last Error
+1453 %1$d undelivered decisions match %2$s, and none of them is queued. Restart the server so that recovery queues them, then forget them again.
+
+1454 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
