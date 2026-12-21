@@ -1845,10 +1845,12 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
 		}
 	      pred = pt_make_pred_term_comp (regu_var1, NULL, R_EXISTS, data_type);
 
-	      /* exists op must fetch one tuple; but not when HAVING or FOR ORDERBY_NUM() (e.g. LIMIT with offset)
-	       * may filter out the first tuple */
+	      /* exists op must fetch one tuple; but not when HAVING, FOR ORDERBY_NUM() (e.g. LIMIT with offset) or an
+	       * inst_num() lower limit evaluated after the analytic functions may filter out the first tuple */
 	      if (!pt_has_having_with_predicate (parser, node->info.expr.arg1)
-		  && !pt_has_orderby_for_with_predicate (parser, node->info.expr.arg1) && regu_var1 && regu_var1->xasl)
+		  && !pt_has_orderby_for_with_predicate (parser, node->info.expr.arg1) && regu_var1 && regu_var1->xasl
+		  && !((regu_var1->xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC)
+		       && !qo_is_instnum_upper_bound (parser, regu_var1->xasl)))
 		{
 		  XASL_SET_FLAG (regu_var1->xasl, XASL_NEED_SINGLE_TUPLE_SCAN);
 		}

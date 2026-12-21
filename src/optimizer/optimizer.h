@@ -242,6 +242,8 @@ extern QO_LIMIT_INFO *qo_get_key_limit_from_instnum (PARSER_CONTEXT * parser, QO
 extern QO_LIMIT_INFO *qo_get_key_limit_from_ordbynum (PARSER_CONTEXT * parser, QO_PLAN * plan, xasl_node * xasl,
 						      bool ignore_lower);
 
+extern bool qo_is_instnum_upper_bound (PARSER_CONTEXT * parser, xasl_node * xasl);
+
 extern bool qo_check_iscan_for_multi_range_opt (QO_PLAN * plan);
 extern bool qo_check_join_for_multi_range_opt (QO_PLAN * plan);
 extern int qo_find_subplan_using_multi_range_opt (QO_PLAN * plan, QO_PLAN ** result, int *join_idx);

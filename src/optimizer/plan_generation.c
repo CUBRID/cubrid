@@ -5053,6 +5053,32 @@ qo_get_key_limit_from_ordbynum (PARSER_CONTEXT * parser, QO_PLAN * plan, xasl_no
 }
 
 /*
+ * qo_is_instnum_upper_bound () - check if the instnum predicate gives no lower limit
+ *   return: true if there is no instnum predicate or it is only upper limits; false if it has a lower limit or a term
+ *	     that cannot be read as a limit
+ *   parser(in): the parser context
+ *   xasl(in): the full XASL node
+ */
+bool
+qo_is_instnum_upper_bound (PARSER_CONTEXT * parser, xasl_node * xasl)
+{
+  REGU_PTR_LIST lower = NULL, upper = NULL;
+  bool is_upper_bound;
+
+  if (xasl == NULL || xasl->instnum_pred == NULL)
+    {
+      return true;
+    }
+
+  is_upper_bound = (qo_get_limit_from_instnum_pred (parser, xasl->instnum_pred, &lower, &upper) && lower == NULL);
+
+  regu_ptr_list_free (lower);
+  regu_ptr_list_free (upper);
+
+  return is_upper_bound;
+}
+
+/*
  * qo_check_iscan_for_multi_range_opt () - check that current index scan can
  *					   use multi range key-limit
  *					   optimization
