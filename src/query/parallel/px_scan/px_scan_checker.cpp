@@ -51,7 +51,10 @@ namespace parallel_scan
   /* survives a subquery boundary: a subquery that reads or writes the session state keeps the
    * scan serial as the same access in the block itself does */
   const possible_flags SESSION_STATE_ACCESS = 0x1 << 4;
-  const possible_flags SUBQUERY_BLOCKERS = CANNOT_RUN_IN_WORKER | SESSION_STATE_ACCESS;
+  /* a serial NEXT_VALUE: its value follows the order the rows are evaluated in. Survives a subquery boundary too, and
+   * tells only whether the lists a block reads may lose their order (mark_list_sources_unobserved ()) */
+  const possible_flags ROW_ORDER_BOUND = 0x1 << 5;
+  const possible_flags SUBQUERY_BLOCKERS = CANNOT_RUN_IN_WORKER | SESSION_STATE_ACCESS | ROW_ORDER_BOUND;
 
   static bool
   is_buildvalue_opt_supported_function (FUNC_CODE function)
@@ -96,6 +99,19 @@ namespace parallel_scan
   /* sibling_check results, one map per (is_outptr_list, leader_builds). A nested subquery is reached through
    * its regu and through its parent's aptr / dptr link, so without the cache deep nesting costs 2^depth. */
   thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_sibling_check_cache[4];
+
+  /* blocks whose output rows nobody reads in order: they may scan an ordered list in parallel */
+  thread_local std::unordered_set<XASL_NODE *> order_unobserved_set;
+
+  static void
+  clear_check_caches ()
+  {
+    xasl_check_cache.clear ();
+    for (auto &cache : xasl_sibling_check_cache)
+      {
+	cache.clear ();
+      }
+  }
 
   static void set_flag (possible_flags &flags, possible_flags flag)
   {
@@ -233,6 +249,247 @@ namespace parallel_scan
     return arg->orderby_list == nullptr || qfile_is_sort_list_covered (arg->after_iscan_list, arg->orderby_list);
   }
 
+  /* the aggregates whose result does not depend on the order of their input rows */
+  static bool
+  is_order_free_function (FUNC_CODE function)
+  {
+    switch (function)
+      {
+      case PT_COUNT_STAR:
+      case PT_COUNT:
+      case PT_MIN:
+      case PT_MAX:
+      case PT_SUM:
+      case PT_AVG:
+      case PT_AGG_BIT_AND:
+      case PT_AGG_BIT_OR:
+      case PT_AGG_BIT_XOR:
+      case PT_STDDEV:
+      case PT_STDDEV_POP:
+      case PT_STDDEV_SAMP:
+      case PT_VARIANCE:
+      case PT_VAR_POP:
+      case PT_VAR_SAMP:
+      case PT_MEDIAN:
+      case PT_PERCENTILE_CONT:
+      case PT_PERCENTILE_DISC:
+      case PT_CUME_DIST:
+      case PT_PERCENT_RANK:
+	return true;
+      default:
+	return false;
+      }
+  }
+
+  /* the block's result does not depend on the order of its input rows. A GROUP BY is not: a column that is neither
+   * a key nor an aggregate takes the value of the first row of its group. */
+  static bool
+  is_input_order_free (XASL_NODE *arg)
+  {
+    if (arg->type == HASHBUILD_PROC)
+      {
+	return true;
+      }
+    if (arg->type != BUILDVALUE_PROC || arg->proc.buildvalue.agg_list == nullptr)
+      {
+	return false;
+      }
+    for (AGGREGATE_TYPE *agg = arg->proc.buildvalue.agg_list; agg != nullptr; agg = agg->next)
+      {
+	if (!is_order_free_function (agg->function))
+	  {
+	    return false;
+	  }
+      }
+    return true;
+  }
+
+  /* the groups read only their keys and aggregates (XASL_G_FIRST_TUPLE_NONE, proven for a hash eligible GROUP BY
+   * only), and no aggregate depends on the order of its input rows */
+  static bool
+  is_order_free_group_by (XASL_NODE *arg)
+  {
+    if (arg->type != BUILDLIST_PROC || arg->proc.buildlist.groupby_list == nullptr
+	|| arg->proc.buildlist.a_eval_list != nullptr || !arg->proc.buildlist.g_hash_eligible
+	|| arg->proc.buildlist.g_first_tuple != XASL_G_FIRST_TUPLE_NONE)
+      {
+	return false;
+      }
+    for (AGGREGATE_TYPE *agg = arg->proc.buildlist.g_agg_list; agg != nullptr; agg = agg->next)
+      {
+	if (!is_order_free_function (agg->function))
+	  {
+	    return false;
+	  }
+      }
+    return true;
+  }
+
+  /* the block writes its rows as its scans and joins give them: no sort, GROUP BY or analytic function */
+  static bool
+  is_plain_list_block (XASL_NODE *arg)
+  {
+    return arg->type == BUILDLIST_PROC && arg->orderby_list == nullptr && arg->option != Q_DISTINCT
+	   && arg->proc.buildlist.groupby_list == nullptr && arg->proc.buildlist.a_eval_list == nullptr;
+  }
+
+  /* the block forwards the rows of the list that drives it, in the order of that list */
+  static bool
+  is_pass_through_list (XASL_NODE *arg)
+  {
+    return is_plain_list_block (arg) && arg->spec_list != nullptr && arg->spec_list->type == TARGET_LIST;
+  }
+
+  /* DISTINCT sorts the rows on all their columns */
+  static bool
+  is_distinct_list_block (XASL_NODE *arg)
+  {
+    return arg->type == BUILDLIST_PROC && arg->option == Q_DISTINCT && arg->proc.buildlist.groupby_list == nullptr
+	   && arg->proc.buildlist.a_eval_list == nullptr;
+  }
+
+  /* the list keeps the order its ORDER BY (or the GROUP BY that covers it) or index scan gave it, and so does the
+   * list of a block that only forwards it, whose own scan of it stays serial. A hierarchical query gives its rows in
+   * the order of the hierarchy, and UNION ALL appends its operands as they are. */
+  static bool
+  is_ordered_list_source (XASL_NODE *src)
+  {
+    while (src != nullptr)
+      {
+	if (src->type == CTE_PROC)
+	  {
+	    if (src->proc.cte.recursive_part != nullptr)
+	      {
+		return false;
+	      }
+	    src = src->proc.cte.non_recursive_part;
+	    continue;
+	  }
+	if (src->orderby_list != nullptr || is_scan_order_result (src)
+	    || (src->type == BUILDLIST_PROC && (src->proc.buildlist.g_order_free & XASL_G_ORDER_ASKED) != 0))
+	  {
+	    return true;
+	  }
+	if (src->type == UNION_PROC && src->option != Q_DISTINCT)
+	  {
+	    return is_ordered_list_source (src->proc.union_.left) || is_ordered_list_source (src->proc.union_.right);
+	  }
+	if (!is_plain_list_block (src))
+	  {
+	    return false;
+	  }
+	if (src->connect_by_ptr != nullptr)
+	  {
+	    return true;
+	  }
+	if (!is_pass_through_list (src))
+	  {
+	    return false;
+	  }
+	src = src->spec_list->s.list_node.xasl_node;
+      }
+    return false;
+  }
+
+  /* a list that this reader alone reads: the result of a shared view has other readers, which may read it in order */
+  static bool
+  is_own_list_spec (const ACCESS_SPEC_TYPE *specp)
+  {
+    return specp->type == TARGET_LIST && specp->s.list_node.xasl_node != nullptr
+	   && !ACCESS_SPEC_IS_FLAGED (specp, ACCESS_SPEC_FLAG_SHARED_VIEW_READER);
+  }
+
+  /* the lists the block reads -- by its own scan and by the later tables of its join -- are read in no observed order,
+   * unless the block evaluates per row what follows the order of the rows: a session variable, a serial NEXT_VALUE,
+   * an SP not declared PARALLEL_ENABLE or a method. These flags do not depend on the scan flags set later, the rest
+   * of the cached results may. */
+  static void
+  mark_list_sources_unobserved (XASL_NODE *arg)
+  {
+    /* a hierarchical query takes the order of its input as the order of the siblings, and its predicates may count
+     * the rows in that order */
+    if (arg->connect_by_ptr != nullptr)
+      {
+	return;
+      }
+    bool reads_list = false;
+    for (XASL_NODE *xaslp = arg; xaslp != nullptr && !reads_list; xaslp = xaslp->scan_ptr)
+      {
+	for (ACCESS_SPEC_TYPE *specp = xaslp->spec_list; specp != nullptr; specp = specp->next)
+	  {
+	    if (is_own_list_spec (specp))
+	      {
+		reads_list = true;
+		break;
+	      }
+	  }
+      }
+    if (!reads_list)
+      {
+	return;
+      }
+    /* check (XASL_NODE *) carries only CANNOT_PARALLEL_SCAN of if_pred and after_join_pred, and looks at neither
+     * during_join_pred nor the aggregate operands */
+    possible_flags flags = check<false> (arg) | check<false> (arg->if_pred) | check<false> (arg->after_join_pred)
+			   | check<false> (arg->during_join_pred);
+    AGGREGATE_TYPE *agg = nullptr;
+    if (arg->type == BUILDVALUE_PROC)
+      {
+	agg = arg->proc.buildvalue.agg_list;
+      }
+    else if (arg->type == BUILDLIST_PROC)
+      {
+	agg = arg->proc.buildlist.g_agg_list;
+      }
+    for (; agg != nullptr; agg = agg->next)
+      {
+	flags |= check<false> (agg);
+      }
+    const bool follows_row_order = (flags & SUBQUERY_BLOCKERS) != 0;
+    clear_check_caches ();
+    if (follows_row_order)
+      {
+	return;
+      }
+    for (XASL_NODE *xaslp = arg; xaslp != nullptr; xaslp = xaslp->scan_ptr)
+      {
+	for (ACCESS_SPEC_TYPE *specp = xaslp->spec_list; specp != nullptr; specp = specp->next)
+	  {
+	    if (is_own_list_spec (specp))
+	      {
+		order_unobserved_set.insert (specp->s.list_node.xasl_node);
+	      }
+	  }
+      }
+  }
+
+  /* all but UNION ALL sort both operands on all their columns; UNION ALL appends the right one to the left one, which
+   * matters only where its own rows are read in order or a limit picks the first of them, and not where its own
+   * ORDER BY sorts them again */
+  static void
+  mark_set_operands_unobserved (XASL_NODE *arg)
+  {
+    if (arg->type != UNION_PROC && arg->type != DIFFERENCE_PROC && arg->type != INTERSECTION_PROC)
+      {
+	return;
+      }
+    if (arg->type == UNION_PROC && arg->option != Q_DISTINCT
+	&& (arg->orderby_list == nullptr || XASL_IS_FLAGED (arg, XASL_SKIP_ORDERBY_LIST))
+	&& (order_unobserved_set.count (arg) == 0 || arg->ordbynum_pred != nullptr || arg->ordbynum_val != nullptr
+	    || arg->limit_row_count != nullptr))
+      {
+	return;
+      }
+    if (arg->proc.union_.left != nullptr)
+      {
+	order_unobserved_set.insert (arg->proc.union_.left);
+      }
+    if (arg->proc.union_.right != nullptr)
+      {
+	order_unobserved_set.insert (arg->proc.union_.right);
+      }
+  }
+
   template <bool is_outptr_list>
   possible_flags check (REGU_VARIABLE *arg)
   {
@@ -245,7 +502,7 @@ namespace parallel_scan
     if (arg->xasl)
       {
 	temp = sibling_check<is_outptr_list> (arg->xasl);
-	result |= temp & SESSION_STATE_ACCESS;
+	result |= temp & (SESSION_STATE_ACCESS | ROW_ORDER_BOUND);
 	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -399,6 +656,10 @@ namespace parallel_scan
     if (arg->opcode == T_TRACE_STATS || arg->opcode == T_EVALUATE_VARIABLE || arg->opcode == T_DEFINE_VARIABLE)
       {
 	set_flag (result, SESSION_STATE_ACCESS);
+      }
+    if (arg->opcode == T_NEXT_VALUE)
+      {
+	set_flag (result, ROW_ORDER_BOUND);
       }
     return result;
   }
@@ -664,7 +925,7 @@ namespace parallel_scan
 	set_flag (result, CANNOT_RUN_IN_WORKER);
 	set_flag (result, CANNOT_PARALLEL_SCAN);
       }
-    result |= temp & SESSION_STATE_ACCESS;
+    result |= temp & (SESSION_STATE_ACCESS | ROW_ORDER_BOUND);
     return result;
   }
 
@@ -1018,7 +1279,10 @@ namespace parallel_scan
       case BUILDVALUE_PROC:
 	/* agg-less buildvalue too: MERGEABLE_LIST would misread proc.buildlist in result_handler init. */
 	set_flag (result, CANNOT_LIST_MERGE);
-	if (arg->proc.buildvalue.agg_list)
+	/* an output list that reads a column of the scan needs the row loop, which keeps the last row it aggregates
+	 * (XASL_OUTPUT_READS_SCAN, qexec_keep_last_row ()): workers that aggregate on their own leave the leader no
+	 * row, so the column came out NULL.  Row by row the leader runs that loop. */
+	if (arg->proc.buildvalue.agg_list && !XASL_IS_FLAGED (arg, XASL_OUTPUT_READS_SCAN))
 	  {
 	    buildvalue_opt = true;
 	    AGGREGATE_TYPE *agg_it = arg->proc.buildvalue.agg_list;
@@ -1291,6 +1555,31 @@ namespace parallel_scan
 	break;
       }
 
+    const bool has_instnum = (arg->instnum_pred != nullptr || arg->instnum_val != nullptr);
+    /* ORDER BY decides the output order of such a block, whatever the order of its input rows */
+    const bool sorts_own_output = arg->type == BUILDLIST_PROC && arg->orderby_list != nullptr && !has_instnum
+				  && !XASL_IS_FLAGED (arg, XASL_SKIP_ORDERBY_LIST)
+				  && arg->proc.buildlist.groupby_list == nullptr && arg->proc.buildlist.a_eval_list == nullptr;
+    const bool ignores_input_order = is_input_order_free (arg) || is_distinct_list_block (arg)
+				     || is_order_free_group_by (arg)
+				     || (is_plain_list_block (arg) && order_unobserved_set.count (arg) != 0);
+    if ((ignores_input_order && !has_instnum) || sorts_own_output)
+      {
+	mark_list_sources_unobserved (arg);
+      }
+    mark_set_operands_unobserved (arg);
+    /* a hash build reads its input in no order whatever reads the join; marked before that input is visited */
+    for (XASL_NODE *xaslp = arg; xaslp != nullptr; xaslp = xaslp->scan_ptr)
+      {
+	for (XASL_NODE *ap = xaslp->aptr_list; ap != nullptr; ap = ap->next)
+	  {
+	    if (ap->type == HASHBUILD_PROC)
+	      {
+		mark_list_sources_unobserved (ap);
+	      }
+	  }
+      }
+
     for (XASL_NODE *xaslp = arg->aptr_list; xaslp; xaslp = xaslp->next)
       {
 	/* regu-linked subqueries force-blocked from parallelism (CBRD-26722) except uncorrelated
@@ -1343,16 +1632,21 @@ namespace parallel_scan
 
     /* index keys and a temp list (possibly a sorted result) have a row order that ROWNUM must follow;
      * only a heap has none, so inst_num runs in parallel on heap specs only */
-    const bool has_instnum = (arg->instnum_pred != nullptr || arg->instnum_val != nullptr);
     const bool block_index_spec = has_instnum
 				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT)
 				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT);
     const bool block_list_spec = has_instnum;
+    /* the workers' lists are concatenated in no fixed order, so an ordered list is read serially unless the block's
+     * result ignores the order; ROWNUM numbers the rows in that order even under a block that does */
+    const bool block_ordered_list = !ignores_input_order || has_instnum;
 
     /* a groupby skip that runs in parallel keeps the group order its ORDER BY skipped: the leader merges in key order;
      * otherwise the list keeps the scan order when ORDER BY was skipped or its sort is skipped at run time */
     const bool block_all_specs = (XASL_IS_FLAGED (arg, XASL_SKIP_ORDERBY_LIST) && !is_groupby_skip_parallel (arg))
 				 || is_scan_order_result (arg);
+
+    /* the check of the block alone, before its statement is checked, takes its rows as read in no order */
+    XASL_CLEAR_FLAG (arg, XASL_HASH_PROBE_EXCHANGE_ELIGIBLE);
 
     if (is_flag_set (result, CANNOT_PARALLEL_SCAN) || block_all_specs)
       {
@@ -1363,18 +1657,17 @@ namespace parallel_scan
       }
     else
       {
-	if (block_index_spec || block_list_spec)
+	for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
 	  {
-	    for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
+	    if (block_index_spec && specp->type == TARGET_CLASS && specp->access == ACCESS_METHOD_INDEX)
 	      {
-		if (block_index_spec && specp->type == TARGET_CLASS && specp->access == ACCESS_METHOD_INDEX)
-		  {
-		    ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
-		  }
-		if (block_list_spec && specp->type == TARGET_LIST)
-		  {
-		    ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
-		  }
+		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+	      }
+	    if (specp->type == TARGET_LIST
+		&& (block_list_spec
+		    || (block_ordered_list && !sorts_own_output && is_ordered_list_source (specp->s.list_node.xasl_node))))
+	      {
+		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
 	      }
 	  }
 
@@ -1419,6 +1712,9 @@ namespace parallel_scan
 	    && !XASL_IS_FLAGED (arg, XASL_HAS_CONNECT_BY) && !XASL_IS_FLAGED (arg, XASL_NEED_SINGLE_TUPLE_SCAN)
 	    && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT) && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT)
 	    && !is_groupby_skip_parallel (arg)
+	    /* the exchange would hand the rows of an ordered list read serially to the workers out of order */
+	    && ! (block_ordered_list && !sorts_own_output && arg->spec_list->type == TARGET_LIST
+		  && is_ordered_list_source (arg->spec_list->s.list_node.xasl_node))
 	    /* a hash build: only where the workers of its own scan may fill it; its spilled stages are joined by
 	     * workers, it has no exchange */
 	    && (arg->type == HASHBUILD_PROC
@@ -1547,26 +1843,34 @@ namespace parallel_scan
 /* The optimizer costs scans and nested-loop blocks as parallel only where this check lets them run in
  * parallel, and it cannot call this check (it runs on the XASL, after the plan is chosen): the
  * conditions that serialize a whole block -- the XASL types, the regu and operator kinds rejected in
- * check () -- are repeated on the parse tree in qo_query_serial_level () (query_planner.c). Change
+ * check () -- are repeated on the parse tree in qo_query_serial_level () (query_planner.c), and the
+ * block side of the serial scan of an ordered list in qo_query_reads_list_in_order (). Change
  * both together. */
 extern int
-scan_check_parallel_scan_possible (XASL_NODE *xasl)
+scan_check_parallel_scan_possible (XASL_NODE *xasl, bool is_statement)
 {
-  parallel_scan::xasl_check_cache.clear ();
+  parallel_scan::clear_check_caches ();
   parallel_scan::xasl_processing_set.clear ();
-  for (auto &cache : parallel_scan::xasl_sibling_check_cache)
+  parallel_scan::order_unobserved_set.clear ();
+  if (!is_statement)
     {
-      cache.clear ();
+      /* who reads the block's rows is known only when its statement is checked */
+      parallel_scan::order_unobserved_set.insert (xasl);
     }
 
   parallel_scan::process_xasl_node_recursive (xasl);
 
-  parallel_scan::xasl_check_cache.clear ();
+  parallel_scan::clear_check_caches ();
   parallel_scan::xasl_processing_set.clear ();
-  for (auto &cache : parallel_scan::xasl_sibling_check_cache)
-    {
-      cache.clear ();
-    }
+  parallel_scan::order_unobserved_set.clear ();
 
   return NO_ERROR;
+}
+
+/* the optimizer costs the scan of a derived table's list as serial where a block that reads it in order would keep
+ * it serial (qo_scan_runs_parallel ()) */
+extern bool
+scan_is_ordered_list_source (XASL_NODE *xasl)
+{
+  return parallel_scan::is_ordered_list_source (xasl);
 }

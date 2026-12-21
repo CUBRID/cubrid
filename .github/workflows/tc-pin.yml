@@ -141,11 +141,12 @@ jobs:
           $RUN_URL" || echo "::warning::Could not comment on $ENGINE#$3"
           }
 
-          # land <engine branch> <engine PR>: merges the engine PR's TC PR in each TC repository, or closes it when it
-          # has no change. Sets stop when one cannot merge: the table of the branch then stops before this engine commit.
+          # land <engine branch> <engine PR> <engine commit>: merges the engine PR's TC PR in each TC repository, or closes
+          # it when it has no change. Sets stop when one cannot merge: the table of the branch then stops before this engine
+          # commit.
           # Call it outside a condition, so that a failed read ends the run instead of reading as "no TC PR".
           land() {
-            local b=$1 n=$2 i r line pr state base sha draft files url err conflict by msgs key who body t
+            local b=$1 n=$2 x=$3 i r line pr state base sha draft files url err conflict by msgs key kind who body t
             for i in "${!tcs[@]}"; do
               r=${tcs[i]}
               [ "$r" != cubrid-testcases-private ] || continue
@@ -185,11 +186,13 @@ jobs:
               # around the mark, as people add the marks by hand. Without text, or with a placeholder of the form left, the
               # JIRA link of the engine PR's issue key (the form has it on top) unless the messages start with it, then the
               # shape GitHub writes by default in the TC repositories (the commits' messages), without merge commits. The
-              # engine PR's author is added as co-author.
+              # engine PR's author is added as co-author with the name and email of the engine commit, which GitHub
+              # squashes as the PR's author with the commit email the author chose.
               # A body edited on the web has CRLF line ends.
-              t=$(gh api "repos/$ENGINE/pulls/$n" --jq '(.title | capture("^\\[(?<k>[A-Z]+-[0-9]+)\\]").k) // "",
-                (select(.user.type == "User") | "Co-authored-by: \(.user.login) <\(.user.id)+\(.user.login)@users.noreply.github.com>")')
-              { read -r key; read -r who || :; } <<< "$t"
+              t=$(gh api "repos/$ENGINE/pulls/$n" --jq '(.title | capture("^\\[(?<k>[A-Z]+-[0-9]+)\\]").k) // "", .user.type')
+              { read -r key; read -r kind || :; } <<< "$t"
+              who=
+              if [ "$kind" = User ]; then who=$(git -C "$eng" show -s --format='Co-authored-by: %an <%ae>' "$x"); fi
               msgs=$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json body --jq '.body | gsub("\r"; "")
                 | [capture("(^|\n)[ \t]*<!-- squash-message -->[ \t]*\n(?<m>[\\s\\S]*?)\n[ \t]*<!-- /squash-message -->[ \t]*(\n|$)")][0].m
                   // "" | gsub("<!--[\\s\\S]*?-->"; "") | gsub("^\\s+|\\s+$"; "")')
@@ -278,7 +281,7 @@ jobs:
               pr=$(B=$b X=$x gh api "repos/$ENGINE/commits/$x/pulls" \
                 --jq '[.[] | select(.merge_commit_sha == env.X and .base.ref == env.B) | .number][0] // "-"')
               stop=0
-              if [ "$pr" != - ]; then land "$b" "$pr"; fi
+              if [ "$pr" != - ]; then land "$b" "$pr" "$x"; fi
               if [ "$stop" = 1 ]; then
                 echo "::warning::$b: the table stops before $x until the TC PRs of $ENGINE#$pr merge"
                 return 0

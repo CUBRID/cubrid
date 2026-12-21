@@ -6958,13 +6958,12 @@ xheap_destroy (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid
  *   return: NO_ERROR
  *   hfid(in): Object heap file identifier.
  *   class_oid(in): class OID
- *   force (in): destroy the heap forcefully, not just marking delete  even if it is DONT_REUSE_OID
  *
  * Note: Destroy the heap file associated with the given heap
  * identifier if it is a newly created heap file.
  */
 int
-xheap_destroy_newly_created (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid, const bool force)
+xheap_destroy_newly_created (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid)
 {
   VFID vfid;
   FILE_TYPE file_type;
@@ -6977,7 +6976,7 @@ xheap_destroy_newly_created (THREAD_ENTRY * thread_p, const HFID * hfid, const O
       ASSERT_ERROR ();
       return ret;
     }
-  if (file_type == FILE_HEAP_REUSE_SLOTS || force)
+  if (file_type == FILE_HEAP_REUSE_SLOTS)
     {
       ret = xheap_destroy (thread_p, hfid, class_oid);
       return ret;
@@ -7945,6 +7944,7 @@ heap_scancache_start_internal (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_ca
   scan_cache->local_cache_handle = NULL;
   VPID_SET_NULL (&scan_cache->local_cache_vpid);
   heap_scancache_reset_insert_hint (scan_cache);
+  scan_cache->reset_oos_prep ();
   scan_cache->read_mode = HEAP_SCAN_READ_COPY;
   if (copy_to_local_cache && is_queryscan)
     {
@@ -7980,6 +7980,7 @@ exit_on_error:
   scan_cache->local_cache_handle = NULL;
   VPID_SET_NULL (&scan_cache->local_cache_vpid);
   heap_scancache_reset_insert_hint (scan_cache);
+  scan_cache->reset_oos_prep ();
   scan_cache->read_mode = HEAP_SCAN_READ_COPY;
 
   return (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
@@ -8146,6 +8147,7 @@ heap_scancache_reset_modify (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cach
     {
       if (!OID_EQ (class_oid, &scan_cache->node.class_oid))
 	{
+	  scan_cache->reset_oos_prep ();
 	  ret = heap_get_class_hfid (thread_p, class_oid, &scan_cache->node.hfid, &scan_cache->file_type);
 	  if (ret != NO_ERROR)
 	    {
@@ -8159,6 +8161,7 @@ heap_scancache_reset_modify (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cach
     }
   else
     {
+      scan_cache->reset_oos_prep ();
       OID_SET_NULL (&scan_cache->node.class_oid);
       scan_cache->mvcc_disabled_class = true;
       if (!HFID_EQ (&scan_cache->node.hfid, hfid))
@@ -8273,6 +8276,7 @@ heap_scancache_quick_start_internal (HEAP_SCANCACHE * scan_cache, const HFID * h
   scan_cache->local_cache_handle = NULL;
   VPID_SET_NULL (&scan_cache->local_cache_vpid);
   heap_scancache_reset_insert_hint (scan_cache);
+  scan_cache->reset_oos_prep ();
   scan_cache->read_mode = HEAP_SCAN_READ_COPY;
 
   return NO_ERROR;
@@ -8341,6 +8345,7 @@ heap_scancache_quick_end (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache)
   scan_cache->page_latch = PGBUF_LATCH_INVALID;
   assert (PGBUF_IS_CLEAN_WATCHER (&(scan_cache->page_watcher)));
   scan_cache->end_area ();
+  scan_cache->reset_oos_prep ();
   scan_cache->file_type = FILE_UNKNOWN_TYPE;
   scan_cache->debug_initpattern = 0;
 
@@ -8433,6 +8438,7 @@ heap_scancache_switch_class (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cach
   scan_cache->mvcc_disabled_class = mvcc_is_mvcc_disabled_class (class_oid);
   PGBUF_INIT_WATCHER (&(scan_cache->page_watcher), PGBUF_ORDERED_HEAP_NORMAL, hfid);
   heap_scancache_reset_insert_hint (scan_cache);
+  scan_cache->reset_oos_prep ();
 
   return NO_ERROR;
 }
@@ -13037,6 +13043,35 @@ heap_attrinfo_raw_key_locator (HEAP_CACHE_ATTRINFO * attr_info, ATTR_ID attrid, 
 }
 
 /*
+ * heap_attrinfo_bind_unset_to_null () - Bind every attribute that has not been set
+ *                                       to NULL
+ *   return: void
+ *   attr_info(in/out): The attribute information structure
+ *
+ * Note: Without a record, heap_attrvalue_read () reads an unset attribute as its
+ *       default value.  Call this before building a new record whose unset
+ *       attributes are to be stored as NULL.
+ */
+void
+heap_attrinfo_bind_unset_to_null (HEAP_CACHE_ATTRINFO * attr_info)
+{
+  HEAP_ATTRVALUE *value;	/* Disk value Attr info for a particular attr */
+  int i;
+
+  for (i = 0; i < attr_info->num_values; i++)
+    {
+      value = &attr_info->values[i];
+      if (value->state == HEAP_UNINIT_ATTRVALUE && value->last_attrepr != NULL)
+	{
+	  /* same as an attribute that is not bound in the record */
+	  (void) db_value_domain_init (&value->dbvalue, value->last_attrepr->type,
+				       value->last_attrepr->domain->precision, value->last_attrepr->domain->scale);
+	  value->state = HEAP_READ_ATTRVALUE;
+	}
+    }
+}
+
+/*
  * heap_attrvalue_point_fixed () -
  *
  *   return: NO_ERROR
@@ -13186,11 +13221,13 @@ heap_recdes_get_oos_inline_stub (const RECDES * recdes, int location, char **stu
       return ER_FAILED;
     }
 
-  /* The field must start past the table entries just read, be exactly one stub wide and end inside the record. */
+  /* The field must start past the table entries just read, be exactly one stub wide and end inside the record.
+   * The start is bounded by the bytes left in the record before the end is derived from it, so corrupted
+   * 4-byte offsets cannot overflow any of these expressions into a passing check (CBRD-29074). */
   this_offset = OR_GET_VAR_OFFSET (this_entry);
   next_offset = OR_GET_VAR_OFFSET (next_entry);
-  if (this_offset < (location + 2) * offset_size || next_offset - this_offset != OR_OOS_INLINE_SIZE
-      || header_size + next_offset > recdes->length)
+  if (this_offset < (location + 2) * offset_size || this_offset > recdes->length - header_size - OR_OOS_INLINE_SIZE
+      || next_offset != this_offset + OR_OOS_INLINE_SIZE)
     {
       return ER_FAILED;
     }
@@ -15916,16 +15953,6 @@ heap_attrinfo_determine_disk_layout (HEAP_CACHE_ATTRINFO * attr_info, bool is_mv
 try
 /* *INDENT-ON* */
 {
-/* *INDENT-OFF* */
-  int small_column_size[8];
-  std::vector<int> large_column_size;
-  int *column_size = small_column_size;
-  if (attr_info->num_values > (int) (sizeof (small_column_size) / sizeof (small_column_size[0])))
-    {
-      large_column_size.resize (attr_info->num_values);
-      column_size = large_column_size.data ();
-    }
-/* *INDENT-ON* */
   int payload_size, header_size;
   int mvcc_extra;
   int i;
@@ -15941,22 +15968,20 @@ try
       HEAP_ATTRVALUE *value = &attr_info->values[i];
       if (value->last_attrepr->is_fixed != 0)
 	{
-	  column_size[i] = tp_domain_disk_size (value->last_attrepr->domain);
-	  payload_size += column_size[i];
+	  payload_size += tp_domain_disk_size (value->last_attrepr->domain);
 	}
       else if (!oos_plan->empty () && (*oos_plan)[i].reused)
 	{
 	  /* already a stub, so neither forced out nor a demotion candidate */
-	  column_size[i] = OR_OOS_INLINE_SIZE;
 	  payload_size += OR_OOS_INLINE_SIZE;
 	  *has_oos = true;
 	}
       else
 	{
-	  column_size[i] = heap_attrvalue_serial_declared_size (attr_info, value);
-	  if (column_size[i] == 0)
+	  int col_size = heap_attrvalue_serial_declared_size (attr_info, value);
+	  if (col_size == 0)
 	    {
-	      column_size[i] = pr_data_writeval_disk_size (&value->dbvalue);
+	      col_size = pr_data_writeval_disk_size (&value->dbvalue);
 	    }
 	  if (keep_form != NULL)
 	    {
@@ -15972,10 +15997,10 @@ try
 		}
 	      else
 		{
-		  payload_size += column_size[i];
+		  payload_size += col_size;
 		}
 	    }
-	  else if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (value->last_attrepr->domain)) && column_size[i] > 0)
+	  else if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (value->last_attrepr->domain)) && col_size > 0)
 	    {
 	      if (lobfile_create_flag == LOB_FLAG_KEY_PROBE)
 		{
@@ -15993,7 +16018,7 @@ try
 	      *has_oos = true;
 	    }
 	  else if (value->last_attrepr->oos_storage == OR_ATTRIBUTE_OOS_STORAGE_FORCE_OUTLINE
-		   && !db_value_is_null (&value->dbvalue) && column_size[i] > OR_OOS_INLINE_SIZE)
+		   && !db_value_is_null (&value->dbvalue) && col_size > OR_OOS_INLINE_SIZE)
 	    {
 	      if (oos_plan->empty ())
 		{
@@ -16005,7 +16030,7 @@ try
 	    }
 	  else
 	    {
-	      payload_size += column_size[i];
+	      payload_size += col_size;
 	    }
 	}
     }
@@ -16028,17 +16053,21 @@ try
 	  /* a variable column is OOS-eligible only if externalizing it shrinks the inline record: its value must be
 	   * larger than the OOS stub (OID + length) it is replaced with.  An internal LOB column never joins: the
 	   * loop above already chose its chain path, or a key probe left it NULL without selecting it */
-	  if ((oos_plan->empty () || !(*oos_plan)[i].selected) && !attr_info->values[i].last_attrepr->is_fixed
+	  if ((oos_plan->empty () || (!(*oos_plan)[i].selected && !(*oos_plan)[i].reused))
+	      && !attr_info->values[i].last_attrepr->is_fixed
 	      && !TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (attr_info->values[i].last_attrepr->domain))
-	      && attr_info->values[i].last_attrepr->oos_storage != OR_ATTRIBUTE_OOS_STORAGE_FORCE_INLINE
-	      && column_size[i] > OR_OOS_INLINE_SIZE)
+	      && attr_info->values[i].last_attrepr->oos_storage != OR_ATTRIBUTE_OOS_STORAGE_FORCE_INLINE)
 	    {
-	      /* *INDENT-OFF* */
-	      heap_oos_demote_priority priority =
-		heap_oos_get_demote_priority (attr_info->values[i].last_attrepr->oos_storage
-					      == OR_ATTRIBUTE_OOS_STORAGE_PREFER_INLINE);
-	      oos_candidates.push_back ({ priority, column_size[i], i });
-	      /* *INDENT-ON* */
+	      int col_size = pr_data_writeval_disk_size (&attr_info->values[i].dbvalue);
+	      if (col_size > OR_OOS_INLINE_SIZE)
+		{
+		  /* *INDENT-OFF* */
+		  heap_oos_demote_priority priority =
+		    heap_oos_get_demote_priority (attr_info->values[i].last_attrepr->oos_storage
+						  == OR_ATTRIBUTE_OOS_STORAGE_PREFER_INLINE);
+		  oos_candidates.push_back ({ priority, col_size, i });
+		  /* *INDENT-ON* */
+		}
 	    }
 	}
 
@@ -16079,10 +16108,50 @@ catch (const std::bad_alloc &)
 {
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
           (size_t) attr_info->num_values
-          * (sizeof (int) + sizeof (heap_oos_column_plan) + sizeof (heap_oos_demote_candidate)));
+          * (sizeof (heap_oos_column_plan) + sizeof (heap_oos_demote_candidate)));
   return ER_OUT_OF_VIRTUAL_MEMORY;
 }
 /* *INDENT-ON* */
+
+static bool
+heap_oos_fix_and_read_hdr_vfid (THREAD_ENTRY * thread_p, const VPID * vpid, FILE_TYPE file_type,
+				PGBUF_LATCH_MODE latch_mode, PGBUF_LATCH_CONDITION latch_cond,
+				PAGE_PTR * hdr_pgptr_out, HEAP_HDR_STATS ** heap_hdr_out, VFID * vfid_out)
+{
+  RECDES hdr_recdes;
+
+  *hdr_pgptr_out = pgbuf_fix (thread_p, vpid, OLD_PAGE, latch_mode, latch_cond);
+  if (*hdr_pgptr_out == NULL)
+    {
+      return false;
+    }
+
+#if !defined (NDEBUG)
+  (void) pgbuf_check_page_ptype (thread_p, *hdr_pgptr_out, PAGE_HEAP);
+#endif /* !NDEBUG */
+
+  if (spage_get_record (thread_p, *hdr_pgptr_out, HEAP_HEADER_AND_CHAIN_SLOTID, &hdr_recdes, PEEK) != S_SUCCESS)
+    {
+      return false;
+    }
+
+  *heap_hdr_out = (HEAP_HDR_STATS *) hdr_recdes.data;
+  switch (file_type)
+    {
+    case FILE_OOS:
+      VFID_COPY (vfid_out, &(*heap_hdr_out)->oos_vfid);
+      break;
+    case FILE_INTERNAL_LOB:
+      heap_get_internal_lob_vfid (*heap_hdr_out, vfid_out);
+      break;
+    default:
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return false;
+    }
+
+  return true;
+}
 
 /*
  * heap_oos_find_vfid_internal () - find (or optionally create) one of the OOS-layout files of a heap
@@ -16105,8 +16174,6 @@ heap_oos_find_vfid_internal (THREAD_ENTRY * thread_p, const HFID * hfid, FILE_TY
   HEAP_HDR_STATS *heap_hdr;	/* Header of heap structure */
   LOG_DATA_ADDR addr_hdr;	/* Address of logging data */
   VPID vpid;			/* Page-volume identifier */
-  RECDES hdr_recdes;		/* Header record descriptor */
-  PGBUF_LATCH_MODE mode;
   bool success;
 
   success = true;
@@ -16119,35 +16186,11 @@ heap_oos_find_vfid_internal (THREAD_ENTRY * thread_p, const HFID * hfid, FILE_TY
   vpid.volid = hfid->vfid.volid;
   vpid.pageid = hfid->hpgid;
 
-  mode = (docreate == true ? PGBUF_LATCH_WRITE : PGBUF_LATCH_READ);
-  addr_hdr.pgptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, mode, latch_cond);
-  if (addr_hdr.pgptr == NULL)
+  /* Always start with a READ latch so concurrent OOS inserts do not queue on a WRITE latch once
+   * the OOS file already exists. Only upgrade (release READ, fix WRITE, recheck) when creating. */
+  if (!heap_oos_fix_and_read_hdr_vfid (thread_p, &vpid, file_type, PGBUF_LATCH_READ, latch_cond, &addr_hdr.pgptr,
+				       &heap_hdr, vfid))
     {
-      goto exit_on_error;
-    }
-
-#if !defined (NDEBUG)
-  (void) pgbuf_check_page_ptype (thread_p, addr_hdr.pgptr, PAGE_HEAP);
-#endif /* !NDEBUG */
-
-  /* Peek the header record */
-  if (spage_get_record (thread_p, addr_hdr.pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &hdr_recdes, PEEK) != S_SUCCESS)
-    {
-      goto exit_on_error;
-    }
-
-  heap_hdr = (HEAP_HDR_STATS *) hdr_recdes.data;
-  switch (file_type)
-    {
-    case FILE_OOS:
-      VFID_COPY (vfid, &heap_hdr->oos_vfid);
-      break;
-    case FILE_INTERNAL_LOB:
-      heap_get_internal_lob_vfid (heap_hdr, vfid);
-      break;
-    default:
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       goto exit_on_error;
     }
 
@@ -16156,6 +16199,19 @@ heap_oos_find_vfid_internal (THREAD_ENTRY * thread_p, const HFID * hfid, FILE_TY
       if (docreate == true)
 	{
 	  TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
+
+	  /* Release the READ latch before taking WRITE to avoid latch-upgrade deadlocks, then recheck. */
+	  pgbuf_unfix_and_init (thread_p, addr_hdr.pgptr);
+	  if (!heap_oos_fix_and_read_hdr_vfid (thread_p, &vpid, file_type, PGBUF_LATCH_WRITE, latch_cond,
+					       &addr_hdr.pgptr, &heap_hdr, vfid))
+	    {
+	      goto exit_on_error;
+	    }
+
+	  if (!VFID_ISNULL (vfid))
+	    {
+	      goto end;
+	    }
 
 	  /* START A TOP SYSTEM OPERATION */
 	  log_sysop_start (thread_p);
@@ -25077,8 +25133,7 @@ heap_bestspace_checkpoint (THREAD_ENTRY * thread_p, bool * busy)
   if (!LOG_ISRESTARTED () && log_Gl.rcv_phase == LOG_RECOVERY_ANALYSIS_PHASE)
     {
       /* log_final () at a shutdown with 2PC loose ends: the shutdown wrote the maps before it, as for any shutdown,
-       * and the system transactions are gone, so nothing can be logged now. Nor may this fail: logpb_checkpoint ()
-       * would then release the log critical section that log_final () holds */
+       * and the system transactions are gone, so nothing can be logged now */
       return NO_ERROR;
     }
   if (!LOG_ISRESTARTED ())

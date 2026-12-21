@@ -96,8 +96,8 @@
                                    - (int) sizeof (BTSORT_PAGE_SLOT), (int) INT_ALIGNMENT))
 
 /* Smallest record area worth offering to the input function: below it the sort buffer counts as
- * full and the run is flushed. A unique index makes no record shorter than this, a non-unique one
- * only 8 bytes shorter. */
+ * full and the run is flushed. A record that stores its class OID is never shorter than this, any
+ * other one only 8 bytes shorter. */
 #define BTSORT_MIN_REC_AREA  ((ssize_t) (BTSORT_REC_HEADER_SIZE + 2 * OR_OID_SIZE + (int) INT_ALIGNMENT))
 
 #define BTSORT_MAX_PARALLEL	PRM_MAX_PARALLELISM

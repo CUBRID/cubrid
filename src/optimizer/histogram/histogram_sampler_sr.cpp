@@ -208,7 +208,10 @@ namespace
       }
   }
 
-  /* group a sorted-able sample into distinct (value, count) pairs */
+  /* group a sorted-able sample into distinct (value, count) pairs.
+   * The sample is consumed: the first value of each group is moved into the result and `samples` is left empty.
+   * A sampled string keeps its full length, so a copy of the values would double the memory of a wide string
+   * column (CBRD-29129). */
   template <typename T>
   std::vector<std::pair<T, std::int64_t>>
 				       group_counts (std::vector<T> &samples)
@@ -219,22 +222,18 @@ namespace
 	return vc;
       }
     std::sort (samples.begin (), samples.end ());
-    T cur = samples[0];
-    std::int64_t cnt = 0;
-    for (const T &v : samples)
+    const std::size_t n = samples.size ();
+    for (std::size_t first = 0, next; first < n; first = next)
       {
-	if (v == cur)
+	/* find the end of the group before its first value is moved out */
+	next = first + 1;
+	while (next < n && samples[next] == samples[first])
 	  {
-	    cnt++;
+	    next++;
 	  }
-	else
-	  {
-	    vc.emplace_back (cur, cnt);
-	    cur = v;
-	    cnt = 1;
-	  }
+	vc.emplace_back (std::move (samples[first]), (std::int64_t) (next - first));
       }
-    vc.emplace_back (cur, cnt);
+    std::vector<T> ().swap (samples);
     return vc;
   }
 
@@ -263,7 +262,7 @@ namespace
   }
 
   /* group a typed sample and estimate its population NDV (non-null). n_nn = exact population
-   * non-null rows. Shared by the histogram blob build and the NDV-only collection path. */
+   * non-null rows. Used by the NDV-only collection path. Consumes the sample (see group_counts ()). */
   template <typename T>
   static INT64
   estimate_ndv_from_samples (std::vector<T> &samples, std::int64_t n_nn)
@@ -285,7 +284,8 @@ namespace
    *   n_total : population rows incl nulls
    *   n_nn    : population non-null rows (exact, from the full reservoir scan)
    * MCVs are selected by the analyze_mcv_list criterion and stored in their own blob
-   * section with population frequencies; the remaining values form the equi-depth buckets. */
+   * section with population frequencies; the remaining values form the equi-depth buckets.
+   * Consumes the sample (see group_counts ()): the values are moved from one list to the next, never copied. */
   template <typename T>
   char *
   build_blob (THREAD_ENTRY *thread_p, std::vector<T> &samples, DB_TYPE attr_type, int attr_precision,
@@ -383,7 +383,7 @@ namespace
     mcvs.reserve (num_mcv);
     for (int i = 0; i < num_mcv; i++)
       {
-	mcvs.push_back (vc[order[i]]);
+	mcvs.push_back (std::move (vc[order[i]]));
       }
     std::sort (mcvs.begin (), mcvs.end (),
 	       [] (const std::pair<T, std::int64_t> &a, const std::pair<T, std::int64_t> &b)
@@ -398,10 +398,10 @@ namespace
       {
 	if (!is_mcv[i])
 	  {
-	    nonmcv.push_back (vc[i]);
+	    nonmcv.push_back (std::move (vc[i]));
 	  }
       }
-    std::vector<hist::sample_bucket<T>> buckets = hist::bucketize_sample<T> (nonmcv, max_buckets);
+    std::vector<hist::sample_bucket<T>> buckets = hist::bucketize_sample<T> (std::move (nonmcv), max_buckets);
 
     /* scaling sample -> population */
     const double scale_nn = (total_sample > 0) ? (double) n_nn / (double) total_sample : 1.0;
