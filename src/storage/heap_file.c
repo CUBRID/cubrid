@@ -12738,8 +12738,7 @@ exit_on_error:
  *       uses it again checks the page.
  */
 static RECDES *
-heap_attrinfo_recache_record (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACHE_ATTRINFO * attr_info,
-			      RECDES * recdes)
+heap_attrinfo_recache_record (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACHE_ATTRINFO * attr_info, RECDES * recdes)
 {
   OR_CLASSREP *repr = NULL;
   int repr_cacheindex = -1;
@@ -12747,8 +12746,7 @@ heap_attrinfo_recache_record (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACH
   assert (recdes != NULL);
   assert (attr_info->read_classrepr == NULL || attr_info->read_classrepr->id != reprid);
 
-  if (recdes->data != NULL && recdes->area_size < 0 && reprid != NULL_REPRID
-      && reprid != attr_info->last_classrepr->id)
+  if (recdes->data != NULL && recdes->area_size < 0 && reprid != NULL_REPRID && reprid != attr_info->last_classrepr->id)
     {
       /* a representation the cache holds is fixed with no page fix: the copy is paid only on a miss */
       repr = heap_classrepr_get_from_cache (thread_p, &attr_info->class_oid, NULL, reprid, &repr_cacheindex, true);
