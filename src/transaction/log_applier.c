@@ -902,7 +902,8 @@ static void la_init (const char *log_path, const int max_mem_size);
 
 static int la_check_duplicated (const char *logpath, const char *dbname, int *lockf_vdes, int *last_deleted_arv_num);
 static int la_lock_dbname (int *lockf_vdes, char *db_name, char *log_path);
-static int la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, bool * ended_stale);
+static int la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER * stale_hdr,
+			     bool * ended_stale);
 
 static void la_shutdown (void);
 
@@ -12007,10 +12008,12 @@ la_needs_recovering (const LOG_HEADER * log_hdr)
  *   return: NO_ERROR or the error of the notification
  *   log_hdr(in): the header copy la_needs_recovering judged
  *
- * Note: a promotion that went through on a done from a dead source is reported when the source is now active,
- *       to-be-standby or still dead. A source back as a standby or in maintenance is taken as a failback or a
- *       restart and not reported, so a switchover that ends before the take-back is missed. The server state is
- *       read after the notification, so a promotion that starts later waits instead.
+ * Note: when the local server is already active, a promotion may have passed on the done, so this is logged if the
+ *       done came from a dead source and the source is now active, to-be-standby or still dead. It is a hint, not
+ *       proof: it also shows after a normal promotion when the old source restarts, some of its log is copied, and
+ *       it dies again before this applier sees it as a standby. A source back as a standby or in maintenance is
+ *       taken as a failback or a restart and not logged, so a switchover that ends before the take-back is missed.
+ *       The server state is read after the notification, so a promotion that starts later waits instead.
  */
 static int
 la_notify_recovering (const LOG_HEADER * log_hdr)
@@ -12037,15 +12040,18 @@ la_notify_recovering (const LOG_HEADER * log_hdr)
 
   la_Info.apply_state = HA_LOG_APPLIER_STATE_RECOVERING;
   la_Info.done_source_state = HA_SERVER_STATE_NA;
-  /* la_change_state must judge again at the record end, or a source that dies again with no new log gets no done */
+  /* la_change_state must judge again at the record end, or a source that is dead again there gets no done */
   la_Info.last_is_end_of_record = false;
 
   if (done_source_state == HA_SERVER_STATE_DEAD
       && (source_state == HA_SERVER_STATE_ACTIVE || source_state == HA_SERVER_STATE_TO_BE_STANDBY
 	  || source_state == HA_SERVER_STATE_DEAD) && css_ha_server_state () == HA_SERVER_STATE_ACTIVE)
     {
-      snprintf (buffer, sizeof (buffer), "%s became active on a stale done of this applier, before the copied log of "
-		"%s was all applied", la_slave_db_name, la_peer_host);
+      snprintf (buffer, sizeof (buffer), "%s is active and this applier takes back the done it reported when %s was "
+		"dead: a promotion may not have waited for the log copied since (applied up to %lld|%d, copied up to "
+		"%lld|%d)", la_slave_db_name, la_peer_host, (long long int) la_Info.final_lsa.pageid,
+		(int) la_Info.final_lsa.offset, (long long int) log_hdr->eof_lsa.load ().pageid,
+		(int) log_hdr->eof_lsa.load ().offset);
       /* not ER_WARNING_SEVERITY: a warning is not logged unless error_log_warning is set */
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
     }
@@ -12654,16 +12660,17 @@ la_lock_dbname (int *lockf_vdes, char *db_name, char *log_path)
 /*
  * la_unlock_dbname() - release the dbname lock; with clear_owner, give an applier of another source 60 s to take it
  *   return: NO_ERROR or ER_FAILED
- *   ended_stale(out): if not NULL, the 60 s ends once the done the slave server holds is stale (la_needs_recovering),
- *                     and this tells whether it did
+ *   stale_hdr(out): if not NULL, the 60 s ends once the done the slave server holds is stale (la_needs_recovering),
+ *                   and stale_hdr gets the copied log header that showed it
+ *   ended_stale(out): with stale_hdr, whether the wait ended that way
  */
 static int
-la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, bool * ended_stale)
+la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER * stale_hdr, bool * ended_stale)
 {
   int error = NO_ERROR;
   int result;
-  time_t deadline;
-  LOG_HEADER log_hdr;
+  UINT64 deadline_ns;
+  static LOG_PAGE *hdr_page = NULL;
 
   if (ended_stale != NULL)
     {
@@ -12688,31 +12695,33 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, bool * ended
       return error;
     }
 
-  if (ended_stale == NULL)
+  if (stale_hdr != NULL && hdr_page == NULL)
+    {
+      hdr_page = (LOG_PAGE *) malloc (la_Info.act_log.db_logpagesize);
+    }
+
+  if (stale_hdr == NULL || hdr_page == NULL)
     {
       LA_SLEEP (60, 0);
       return error;
     }
 
-  deadline = time (NULL) + 60;
-  while (time (NULL) < deadline && la_applier_need_shutdown == false)
+  /* the header is read into a page of its own: the apply workers re-read the shared one in place */
+  deadline_ns = la_monotonic_now_ns () + 60 * 1000000000ULL;
+  while (la_monotonic_now_ns () < deadline_ns && la_applier_need_shutdown == false)
     {
       LA_SLEEP (1, 0);
 
-      /* workers re-read the header in place under the cache mutex (see the main loop) */
-      pthread_mutex_lock (&la_Info.cache_pb->mutex);
-      if (la_fetch_log_hdr (&la_Info.act_log) != NO_ERROR)
+      if (la_log_io_read_with_max_retries (la_Info.act_log.path, la_Info.act_log.log_vdes, hdr_page, 0,
+					   la_Info.act_log.db_logpagesize, 10) != NO_ERROR)
 	{
-	  pthread_mutex_unlock (&la_Info.cache_pb->mutex);
-	  /* stop reading: the failed read is logged once and the rest of the 60 s is waited out */
-	  LA_SLEEP (MAX (deadline - time (NULL), 0), 0);
+	  /* the main loop reads the header next and ends the applier if it cannot */
 	  break;
 	}
-      memcpy ((void *) &log_hdr, la_Info.act_log.log_hdr, sizeof (LOG_HEADER));
-      pthread_mutex_unlock (&la_Info.cache_pb->mutex);
 
-      if (la_needs_recovering (&log_hdr))
+      if (la_needs_recovering ((LOG_HEADER *) hdr_page->area))
 	{
+	  memcpy ((void *) stale_hdr, hdr_page->area, sizeof (LOG_HEADER));
 	  *ended_stale = true;
 	  break;
 	}
@@ -12941,7 +12950,7 @@ la_shutdown (void)
       int error;
       bool clear_owner = false;
 
-      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL);
+      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL, NULL);
       if (error == NO_ERROR)
 	{
 	  la_Info.db_lockf_vdes = NULL_VOLDES;
@@ -14093,6 +14102,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
   int last_nxarv_num = 0;
   bool clear_owner;
   bool ended_stale;
+  LOG_HEADER stale_hdr;
   int now = 0, last_eof_time = 0;
   LOG_LSA last_eof_lsa;
   int time_commit_interval;
@@ -14410,7 +14420,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		      && la_coordinator_drain_complete ())
 		    {
 		      clear_owner = true;
-		      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL);
+		      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL, NULL);
 		      assert_release (error == NO_ERROR);
 		    }
 		}
@@ -14441,8 +14451,21 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	    {
 	      /* if there's no replication log to be applied, we should release dbname lock */
 	      clear_owner = true;
-	      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, &ended_stale);
+	      error =
+		la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, &stale_hdr, &ended_stale);
 	      assert_release (error == NO_ERROR);
+
+	      /* take the done back on the header that showed it stale, before the apply info is saved */
+	      if (ended_stale)
+		{
+		  error = la_notify_recovering (&stale_hdr);
+		  if (error != NO_ERROR)
+		    {
+		      la_coordinator_exit ("notify_recovering", error);
+		      la_applier_need_shutdown = true;
+		      break;
+		    }
+		}
 
 	      if (final_log_hdr.ha_server_state != HA_SERVER_STATE_DEAD)
 		{
@@ -14844,7 +14867,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      /* everything read is applied: no record time is left held */
 	      la_coordinator_show_applied_record_time ();
 	      clear_owner = true;
-	      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL);
+	      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL, NULL);
 	      assert_release (error == NO_ERROR);
 	    }
 
