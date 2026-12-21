@@ -750,10 +750,13 @@ struct sm_class
   int object_size;		/* memory size in bytes */
   int att_count;		/* number of instance attributes */
   SM_ATTRIBUTE *attributes;	/* list of instance attribute definitions */
+  SM_ATTRIBUTE **attributes_by_name;	/* attributes, sorted by name; see classobj_fixup_loaded_class () */
   SM_ATTRIBUTE *shared;		/* list of shared attribute definitions */
+  SM_ATTRIBUTE **shared_by_name;	/* shared, sorted by name; see classobj_fixup_loaded_class () */
   int shared_count;		/* number of shared attributes */
   int class_attribute_count;	/* number of class attributes */
   SM_ATTRIBUTE *class_attributes;	/* list of class attribute definitions */
+  SM_ATTRIBUTE **class_attributes_by_name;	/* class_attributes, sorted by name; see classobj_fixup_loaded_class () */
 
   SM_METHOD_FILE *method_files;	/* list of method files */
   const char *loader_commands;	/* command string to the dynamic loader */
