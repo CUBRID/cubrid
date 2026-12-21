@@ -7697,7 +7697,25 @@ scan_bitmap_table::init (int entries, int buckets, struct rtmem_query_ctx *qctx_
     }
   if (e == nullptr || b == nullptr)
     {
-      destroy ();
+      if (qctx != nullptr)
+	{
+	  HL_HEAPID hid = rtmem_qctx_to_heap_id (qctx);
+	  if (e != nullptr)
+	    {
+	      (void) rtmem_free (hid, e);
+	      e = nullptr;
+	    }
+	  if (b != nullptr)
+	    {
+	      (void) rtmem_free (hid, b);
+	      b = nullptr;
+	    }
+	}
+      else
+	{
+	  free_and_init (e);
+	  free_and_init (b);
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, e_bytes);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
