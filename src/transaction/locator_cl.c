@@ -6331,7 +6331,8 @@ locator_lockhint_classes (int num_classes, const char **many_classnames, LOCK * 
   all_found = LC_CLASSNAME_EXIST;
   need_call_server = need_flush = false;
 #if defined (CS_MODE)
-  /* only the server takes the repeatable read lock, even when every class is already locked */
+  /* only the server takes the repeatable read lock, even when every class is already locked; a hint without classes
+   * is never sent */
   need_call_server = (lock_rr_tran != NULL_LOCK && num_classes > 0);
 #endif /* CS_MODE */
 
