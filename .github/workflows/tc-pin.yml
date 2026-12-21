@@ -2,6 +2,8 @@
 # the testcase commits that test it, in <engine branch>/<VERSION>.tsv with the newest line on top.
 # Before it writes the line of an engine commit, it squashes the TC PR of that commit's engine PR (tc/pr-<N>)
 # in cubrid-testcases and cubrid-testcases-private-ex, so the line holds the TC change.
+# The squash body is the text between the squash-message marks in the TC PR's body, or else the JIRA link and the
+# commits' messages.
 # People do not merge such a TC PR: the TC develop rulesets require its commit status "tc-sync-bot: merge-guard",
 # which this workflow sets to "Do not merge by hand" on every TC PR from tc/pr-<N> and on any PR with the same commit,
 # and to "OK to merge." on the rest.
@@ -139,11 +141,12 @@ jobs:
           $RUN_URL" || echo "::warning::Could not comment on $ENGINE#$3"
           }
 
-          # land <engine branch> <engine PR>: merges the engine PR's TC PR in each TC repository, or closes it when it
-          # has no change. Sets stop when one cannot merge: the table of the branch then stops before this engine commit.
+          # land <engine branch> <engine PR> <engine commit>: merges the engine PR's TC PR in each TC repository, or closes
+          # it when it has no change. Sets stop when one cannot merge: the table of the branch then stops before this engine
+          # commit.
           # Call it outside a condition, so that a failed read ends the run instead of reading as "no TC PR".
           land() {
-            local b=$1 n=$2 i r line pr state base sha draft files url err conflict by msgs who body t
+            local b=$1 n=$2 x=$3 i r line pr state base sha draft files url err conflict by msgs key kind who body t
             for i in "${!tcs[@]}"; do
               r=${tcs[i]}
               [ "$r" != cubrid-testcases-private ] || continue
@@ -178,13 +181,34 @@ jobs:
                   echo "::warning::Could not delete tc/pr-$n of CUBRID/$r"
                 continue
               fi
-              # The squash body in the shape GitHub writes by default in the TC repositories (the commits' messages),
-              # without merge commits, and the engine PR's author as co-author.
-              msgs=$(GH_TOKEN=$TC_TOKEN gh api --paginate "repos/CUBRID/$r/pulls/$pr/commits?per_page=100" \
-                --jq '[.[] | select(.parents | length == 1) | .commit.message]
-                      | if length == 1 then .[0] else map("* " + .) | join("\n\n") end')
-              who=$(gh api "repos/$ENGINE/pulls/$n" \
-                --jq 'select(.user.type == "User") | "Co-authored-by: \(.user.login) <\(.user.id)+\(.user.login)@users.noreply.github.com>"')
+              # The squash body: the text between the squash-message lines in the TC PR's body, without HTML comments and
+              # the white space around it, as TC Branch Sync puts a form there in a comment. A mark line may have spaces
+              # around the mark, as people add the marks by hand. Without text, or with a placeholder of the form left, the
+              # JIRA link of the engine PR's issue key (the form has it on top) unless the messages start with it, then the
+              # shape GitHub writes by default in the TC repositories (the commits' messages), without merge commits. The
+              # engine PR's author is added as co-author with the name and email of the engine commit, which GitHub
+              # squashes as the PR's author with the commit email the author chose.
+              # A body edited on the web has CRLF line ends.
+              t=$(gh api "repos/$ENGINE/pulls/$n" --jq '(.title | capture("^\\[(?<k>[A-Z]+-[0-9]+)\\]").k) // "", .user.type')
+              { read -r key; read -r kind || :; } <<< "$t"
+              who=
+              if [ "$kind" = User ]; then who=$(git -C "$eng" show -s --format='Co-authored-by: %an <%ae>' "$x"); fi
+              msgs=$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json body --jq '.body | gsub("\r"; "")
+                | [capture("(^|\n)[ \t]*<!-- squash-message -->[ \t]*\n(?<m>[\\s\\S]*?)\n[ \t]*<!-- /squash-message -->[ \t]*(\n|$)")][0].m
+                  // "" | gsub("<!--[\\s\\S]*?-->"; "") | gsub("^\\s+|\\s+$"; "")')
+              # The placeholders are text of the form in tc-branch-sync.yml: change them together.
+              if [[ $msgs == *'(What the engine change does'* || $msgs == *'`path`:'* || $msgs == *CBRD-XXXXX* ]]; then
+                echo "::notice::$url still has a placeholder of the squash-message form, so the bot ignores the text there"
+                msgs=
+              fi
+              if [[ ! $msgs =~ [^[:space:]] ]]; then
+                msgs=$(GH_TOKEN=$TC_TOKEN gh api --paginate "repos/CUBRID/$r/pulls/$pr/commits?per_page=100" \
+                  --jq '[.[] | select(.parents | length == 1) | .commit.message]
+                        | if length == 1 then .[0] else map("* " + .) | join("\n\n") end')
+                if [ -n "$key" ] && [[ ! $msgs =~ ^https?://jira\.cubrid\.org/browse/$key([^0-9]|$) ]]; then
+                  msgs=$(printf 'https://jira.cubrid.org/browse/%s\n\n%s' "$key" "$msgs")
+                fi
+              fi
               body=$(printf '%s\n' "$msgs" "" "$who" | sed '/./,$!d')
               conflict=''
               if [ "$draft" = true ] && ! err=$(GH_TOKEN=$TC_W gh pr ready "$pr" --repo "CUBRID/$r" 2>&1); then
@@ -257,7 +281,7 @@ jobs:
               pr=$(B=$b X=$x gh api "repos/$ENGINE/commits/$x/pulls" \
                 --jq '[.[] | select(.merge_commit_sha == env.X and .base.ref == env.B) | .number][0] // "-"')
               stop=0
-              if [ "$pr" != - ]; then land "$b" "$pr"; fi
+              if [ "$pr" != - ]; then land "$b" "$pr" "$x"; fi
               if [ "$stop" = 1 ]; then
                 echo "::warning::$b: the table stops before $x until the TC PRs of $ENGINE#$pr merge"
                 return 0

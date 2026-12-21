@@ -106,6 +106,7 @@
 #include "authenticate.h"
 #include "stream_client.h"
 #include "stream_session.hpp"
+#include "xa_xid.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -121,6 +122,8 @@
 #define NET_DEFER_END_QUERIES_MAX 5
 static CUB_THREAD_LOCAL QUERY_ID net_Deferred_end_queries[NET_DEFER_END_QUERIES_MAX];
 static CUB_THREAD_LOCAL int net_Deferred_end_queries_count = 0;
+/* see qmgr_hold_closed_queries () */
+static CUB_THREAD_LOCAL bool net_Deferred_end_queries_held = false;
 #endif /* CS_MODE */
 
 /*
@@ -1794,13 +1797,13 @@ heap_destroy (const HFID * hfid)
  * NOTE:
  */
 int
-heap_destroy_newly_created (const HFID * hfid, const OID * class_oid, const bool force)
+heap_destroy_newly_created (const HFID * hfid, const OID * class_oid)
 {
 #if defined(CS_MODE)
   int error = ER_NET_CLIENT_DATA_RECEIVE;
   int req_error;
   char *ptr;
-  OR_ALIGNED_BUF (OR_HFID_SIZE + OR_OID_SIZE + OR_INT_SIZE) a_request;
+  OR_ALIGNED_BUF (OR_HFID_SIZE + OR_OID_SIZE) a_request;
   char *request;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply;
@@ -1810,7 +1813,6 @@ heap_destroy_newly_created (const HFID * hfid, const OID * class_oid, const bool
 
   ptr = or_pack_hfid (request, hfid);
   ptr = or_pack_oid (ptr, class_oid);
-  ptr = or_pack_int (ptr, (int) force);
 
   req_error =
     net_client_request (NET_SERVER_HEAP_DESTROY_WHEN_NEW, request, OR_ALIGNED_BUF_SIZE (a_request),
@@ -1826,7 +1828,7 @@ heap_destroy_newly_created (const HFID * hfid, const OID * class_oid, const bool
 
   THREAD_ENTRY *thread_p = enter_server ();
 
-  success = xheap_destroy_newly_created (thread_p, hfid, class_oid, force);
+  success = xheap_destroy_newly_created (thread_p, hfid, class_oid);
 
   exit_server (*thread_p);
 
@@ -4053,6 +4055,9 @@ boot_register_client (BOOT_CLIENT_CREDENTIAL * client_credential, int client_loc
   cubmem::extensible_block ext_blk;
   int clisol_toint = (int) client_isolation;
   packer.set_buffer_and_pack_all (ext_blk, *client_credential, client_lock_wait, clisol_toint);
+
+  /* queries of an earlier connection; their ids may be given to queries of this one */
+  net_Deferred_end_queries_count = 0;
 
   req_error =
     net_client_request2 (NET_SERVER_BO_REGISTER_CLIENT, ext_blk.get_ptr (),
@@ -7941,7 +7946,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   OR_ALIGNED_BUF (OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE
 		  + OR_PTR_SIZE * NET_DEFER_END_QUERIES_MAX + EXECUTE_QUERY_MAX_ARGUMENT_DATA_SIZE) a_request;
   OR_ALIGNED_BUF (OR_INT_SIZE * 7 + OR_PTR_ALIGNED_SIZE + OR_CACHE_TIME_SIZE) a_reply;
-  int i, request_len;
+  int i, request_len, n_end_queries;
   const DB_VALUE *dbval;
   CACHE_TIME local_srv_cache_time;
   int should_conn_reset, end_query_result, tran_state;
@@ -8004,17 +8009,25 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   OR_PACK_CACHE_TIME (ptr, clt_cache_time);
   ptr = or_pack_int (ptr, query_timeout);
 
-  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 4 + OR_CACHE_TIME_SIZE;
-  if (IS_QUERY_EXECUTE_WITH_COMMIT (flag))
+  /* the execute carries the closed queries, so that they need no request of their own. While a statement holds them,
+   * only an execute that commits does, as a closed holdable result must end at the commit. */
+  assert (net_Deferred_end_queries_count <= NET_DEFER_END_QUERIES_MAX);
+  n_end_queries = (net_Deferred_end_queries_held && !IS_QUERY_EXECUTE_WITH_COMMIT (flag))
+    ? 0 : net_Deferred_end_queries_count;
+  ptr = or_pack_int (ptr, n_end_queries);
+  for (i = 0; i < n_end_queries; i++)
     {
-      assert (net_Deferred_end_queries_count <= NET_DEFER_END_QUERIES_MAX);
-      ptr = or_pack_int (ptr, net_Deferred_end_queries_count);
-      for (i = 0; i < net_Deferred_end_queries_count; i++)
-	{
-	  ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
-	}
-
-      request_len += OR_INT_SIZE + OR_PTR_SIZE * net_Deferred_end_queries_count;
+      ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
+    }
+  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_PTR_SIZE * n_end_queries;
+  /* emptied before the request, because a stored procedure it calls closes queries of its own meanwhile.
+   * The queries stay for a request that will not run: one of a statement that has to fail is not sent
+   * (net_client_check_stmt_fail ()), and the server refuses one of a prepared transaction
+   * (net_server_request_is_refused_when_prepared ()). */
+  if (n_end_queries > 0 && !IS_QUERY_EXECUTE_WITH_COMMIT (flag) && !er_stmt_fail_blocks_request ()
+      && !tran_is_2pc_prepared ())
+    {
+      net_Deferred_end_queries_count = 0;
     }
 
   /* Add message in log in case of autocommit transactions. It helps to trace query execution. */
@@ -8313,8 +8326,8 @@ qmgr_end_query (QUERY_ID query_id)
   net_Deferred_end_queries[net_Deferred_end_queries_count++] = query_id;
   if (net_Deferred_end_queries_count < NET_DEFER_END_QUERIES_MAX)
     {
-      /* Do not create a request for now. Defer it until NET_DEFER_END_QUERIES_MAX requests are collected or until
-       * commit/abort. */
+      /* Do not create a request for now. The next qmgr_execute_query () or commit takes the queries along. They need a
+       * request only when NET_DEFER_END_QUERIES_MAX of them are collected before that. */
       return NO_ERROR;
     }
   assert (net_Deferred_end_queries_count == NET_DEFER_END_QUERIES_MAX);
@@ -8354,6 +8367,36 @@ qmgr_end_query (QUERY_ID query_id)
 
   return success;
 #endif /* !CS_MODE */
+}
+
+/*
+ * qmgr_hold_closed_queries () - hold the closed queries off the execute requests that do not commit, or stop
+ *   hold(in): whether to hold them
+ *
+ * The query of a cached subquery keeps its cache entry in use, and a full cache may delete the entry once the query
+ * ends. The statement reads the entry after the subquery, maybe after other requests of its own (a MERGE that the
+ * client runs in parts), so its subqueries hold the closed queries until the statement has run.
+ */
+void
+qmgr_hold_closed_queries (bool hold)
+{
+#if defined (CS_MODE)
+  net_Deferred_end_queries_held = hold;
+#endif /* CS_MODE */
+}
+
+/*
+ * qmgr_closed_queries_held () - whether the closed queries are held (qmgr_hold_closed_queries ())
+ *   return: true while they are held
+ */
+bool
+qmgr_closed_queries_held (void)
+{
+#if defined (CS_MODE)
+  return net_Deferred_end_queries_held;
+#else /* CS_MODE */
+  return false;
+#endif /* CS_MODE */
 }
 
 /*
@@ -9681,6 +9724,8 @@ logtb_get_global_tran_info (void)
       branch->restored = (ival != 0);
       ptr = or_unpack_int (ptr, &branch->process_id);
       ptr = or_unpack_int (ptr, &branch->format_id);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->heuristic_decision = (char) ival;
       ptr = logtb_unpack_time (ptr, &branch->prepare_time);
       ptr = or_unpack_string_nocopy (ptr, &branch->gtrid);
       ptr = or_unpack_string_nocopy (ptr, &branch->bqual);
@@ -9743,6 +9788,32 @@ logtb_get_global_tran_info (void)
       ptr = or_unpack_string_nocopy (ptr, &pending->last_error_msg);
     }
 
+  ptr = or_unpack_int (ptr, &info->num_heuristics);
+  if (info->num_heuristics > 0)
+    {
+      info->heuristics = (GLOBAL_TRAN_HEURISTIC *) calloc (info->num_heuristics, sizeof (GLOBAL_TRAN_HEURISTIC));
+      if (info->heuristics == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_heuristics * sizeof (GLOBAL_TRAN_HEURISTIC));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_heuristics; i++)
+    {
+      GLOBAL_TRAN_HEURISTIC *heuristic = &info->heuristics[i];
+
+      ptr = or_unpack_int (ptr, &heuristic->format_id);
+      ptr = or_unpack_int (ptr, &ival);
+      heuristic->decision = (char) ival;
+      ptr = or_unpack_int (ptr, &heuristic->tran_index);
+      ptr = or_unpack_int (ptr, &heuristic->conflict_count);
+      ptr = logtb_unpack_time (ptr, &heuristic->decided_time);
+      ptr = logtb_unpack_time (ptr, &heuristic->last_conflict_time);
+      ptr = or_unpack_string_nocopy (ptr, &heuristic->gtrid);
+      ptr = or_unpack_string_nocopy (ptr, &heuristic->bqual);
+    }
+
   if (ptr == NULL || (int) (ptr - info->buffer) != bufsize)
     {
       /* unpacking didn't match size, garbage */
@@ -9788,11 +9859,153 @@ logtb_free_global_tran_info (GLOBAL_TRAN_INFO * info)
     {
       free_and_init (info->pending);
     }
+  if (info->heuristics != NULL)
+    {
+      free_and_init (info->heuristics);
+    }
   if (info->buffer != NULL)
     {
       free_and_init (info->buffer);
     }
   free_and_init (info);
+}
+
+/*
+ * log_2pc_pack_xid - pack an XID for NET_SERVER_LOG_2PC_RESOLVE and NET_SERVER_LOG_2PC_CHECK_HEURISTIC: formatID,
+ *                    gtrid_length and bqual_length as ints, then the XIDDATASIZE bytes of data (zeros without one)
+ */
+static char *
+log_2pc_pack_xid (char *ptr, const XID * xid)
+{
+  if (xid == NULL)
+    {
+      ptr = or_pack_int (ptr, -1);
+      ptr = or_pack_int (ptr, 0);
+      ptr = or_pack_int (ptr, 0);
+      memset (ptr, 0, XIDDATASIZE);
+      return ptr + XIDDATASIZE;
+    }
+
+  ptr = or_pack_int (ptr, (int) xid->formatID);
+  ptr = or_pack_int (ptr, (int) xid->gtrid_length);
+  ptr = or_pack_int (ptr, (int) xid->bqual_length);
+  memcpy (ptr, xid->data, XIDDATASIZE);
+  return ptr + XIDDATASIZE;
+}
+
+/*
+ * log_2pc_resolve - cubrid killtran on a distributed (2PC) transaction
+ *
+ * return: NO_ERROR or error code
+ *
+ *   op(in): LOG_2PC_RESOLVE_OP
+ *   tran_index(in): transaction index of a prepared branch, when xid is NULL (commit or rollback)
+ *   xid(in): XID of a prepared branch or of a heuristic decision, or NULL
+ *   gtrid(in), bqual(in): when xid is NULL, the undelivered decision of a coordinator (forget)
+ *   new_tran_index(out): the transaction index of the client afterwards; NULL_TRAN_INDEX when it does not change
+ */
+int
+log_2pc_resolve (int op, int tran_index, const XID * xid, int gtrid, int bqual, int *new_tran_index)
+{
+  int error = NO_ERROR;
+
+  *new_tran_index = NULL_TRAN_INDEX;
+
+#if defined(CS_MODE)
+  int req_error;
+  char *ptr;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 8 + XIDDATASIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  ptr = or_pack_int (request, op);
+  ptr = or_pack_int (ptr, tran_index);
+  ptr = or_pack_int (ptr, (xid != NULL) ? 1 : 0);
+  ptr = or_pack_int (ptr, gtrid);
+  ptr = or_pack_int (ptr, bqual);
+  ptr = log_2pc_pack_xid (ptr, xid);
+
+  req_error =
+    net_client_request (NET_SERVER_LOG_2PC_RESOLVE, request, (int) (ptr - request), reply,
+			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (req_error)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  ptr = or_unpack_int (reply, &error);
+  ptr = or_unpack_int (ptr, new_tran_index);
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  switch (op)
+    {
+    case LOG_2PC_RESOLVE_COMMIT_PREPARED:
+    case LOG_2PC_RESOLVE_ROLLBACK_PREPARED:
+      error = xlog_2pc_heuristic_end (thread_p, (xid != NULL) ? NULL_TRAN_INDEX : tran_index, xid, gtrid,
+				      op == LOG_2PC_RESOLVE_COMMIT_PREPARED, new_tran_index);
+      break;
+    case LOG_2PC_RESOLVE_FORGET:
+      error = xlog_2pc_forget (thread_p, xid, gtrid, bqual);
+      break;
+    default:
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      error = ER_OBJ_INVALID_ARGUMENTS;
+      break;
+    }
+
+  exit_server (*thread_p);
+#endif /* !CS_MODE */
+
+  return error;
+}
+
+/*
+ * log_2pc_check_heuristic - check the decision of a coordinator for a branch that is no longer prepared against the
+ *                           heuristic decision cubrid killtran made for it
+ *
+ * return: NO_ERROR, or ER_LOG_2PC_HEURISTIC_MISMATCH when the decisions disagree
+ *
+ *   xid(in): XID of the branch
+ *   commit(in): the decision of the coordinator
+ */
+int
+log_2pc_check_heuristic (const XID * xid, bool commit)
+{
+  int error = NO_ERROR;
+
+#if defined(CS_MODE)
+  int req_error;
+  char *ptr;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 4 + XIDDATASIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  ptr = or_pack_int (request, commit ? 1 : 0);
+  ptr = log_2pc_pack_xid (ptr, xid);
+
+  req_error =
+    net_client_request (NET_SERVER_LOG_2PC_CHECK_HEURISTIC, request, (int) (ptr - request), reply,
+			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (req_error)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  (void) or_unpack_int (reply, &error);
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xlog_2pc_check_heuristic (thread_p, xid, commit);
+
+  exit_server (*thread_p);
+#endif /* !CS_MODE */
+
+  return error;
 }
 
 /*
