@@ -350,6 +350,7 @@ static void logpb_archive_active_log (THREAD_ENTRY * thread_p);
 static int logpb_remove_archive_logs_internal (THREAD_ENTRY * thread_p, int first, int last, const char *info_reason);
 static void logpb_append_archives_removed_to_log_info (int first, int last, const char *info_reason);
 static int logpb_verify_length (const char *db_fullname, const char *log_path, const char *log_prefix);
+static bool logpb_write_volume_info_entry (FILE * volinfo_fp, VOLID volid, const char *vol_fullname);
 static int logpb_backup_for_volume (THREAD_ENTRY * thread_p, VOLID volid, LOG_LSA * chkpt_lsa,
 				    FILEIO_BACKUP_SESSION * session, bool only_updated);
 static int logpb_update_backup_volume_info (const char *bkupinfo_file_name);
@@ -4875,6 +4876,31 @@ logpb_find_volume_info_exist (void)
 }
 
 /*
+ * logpb_write_volume_info_entry - Write an entry to the volume information and close the file
+ *
+ * return: true if the entry is written; otherwise false, and errno is the one of the first failure
+ *
+ *   volinfo_fp(in): Volume information file; it is closed in any case
+ *   volid(in): Volume identifier of the entry
+ *   vol_fullname(in): Volume name of the entry
+ */
+static bool
+logpb_write_volume_info_entry (FILE * volinfo_fp, VOLID volid, const char *vol_fullname)
+{
+  int write_errno;
+
+  if (fprintf (volinfo_fp, "%4d %s\n", volid, vol_fullname) < 0 || fflush (volinfo_fp) != 0)
+    {
+      write_errno = errno;
+      (void) fclose (volinfo_fp);
+      errno = write_errno;
+      return false;
+    }
+
+  return fclose (volinfo_fp) == 0;
+}
+
+/*
  * logpb_create_volume_info - Create the volume information and add first volume
  *
  * return: NO_ERROR or error code
@@ -4904,8 +4930,8 @@ logpb_create_volume_info (const char *db_fullname)
   if (volinfo_fp == NULL)
     {
       /* Unable to create the database volume information */
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname, db_fullname,
-			   er_get_msglog_filename ());
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname,
+			   (db_fullname != NULL) ? db_fullname : log_Db_fullname, er_get_msglog_filename ());
       return ER_BO_CANNOT_CREATE_VOL;
     }
   /*
@@ -4913,10 +4939,14 @@ logpb_create_volume_info (const char *db_fullname)
    * the active log and the first volume of the database
    * in the volume information file
    */
-  fprintf (volinfo_fp, "%4d %s\n", LOG_DBVOLINFO_VOLID, volinfo_fullname);
-
-  fflush (volinfo_fp);
-  fclose (volinfo_fp);
+  if (!logpb_write_volume_info_entry (volinfo_fp, LOG_DBVOLINFO_VOLID, volinfo_fullname))
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname,
+			   (db_fullname != NULL) ? db_fullname : log_Db_fullname, er_get_msglog_filename ());
+      /* The file is truncated and its entry is not written: do not leave it */
+      (void) remove (volinfo_fullname);
+      return ER_BO_CANNOT_CREATE_VOL;
+    }
 
   return NO_ERROR;
 }
@@ -4939,7 +4969,8 @@ logpb_recreate_volume_info (THREAD_ENTRY * thread_p)
   error_code = logpb_create_volume_info (NULL);
   if (error_code != NO_ERROR)
     {
-      goto error;
+      /* The file is as it was, since it could not be opened, or it is already removed */
+      return error_code;
     }
   if (logpb_add_volume (NULL, LOG_DBLOG_INFO_VOLID, log_Name_info, DISK_UNKNOWN_PURPOSE) != LOG_DBLOG_INFO_VOLID)
     {
@@ -4984,6 +5015,8 @@ logpb_recreate_volume_info (THREAD_ENTRY * thread_p)
 
   /* ****** */
 error:
+  /* The list is partial. Remove the file, so that it is created again on restart: boot_find_rest_permanent_volumes ()
+   * cannot tell a partial list from a complete one when the database has one volume. */
   (void) remove (log_Name_volinfo);
   return error_code;
 }
@@ -5020,18 +5053,17 @@ logpb_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volf
 	  volinfo_fullname = log_Name_volinfo;
 	}
 
+      /* Write information about this volume in the volume information file */
       volinfo_fp = fopen (volinfo_fullname, "a");
-      if (volinfo_fp != NULL)
+      if (volinfo_fp != NULL && logpb_write_volume_info_entry (volinfo_fp, new_volid, new_volfullname))
 	{
-	  /* Write information about this volume in the volume information file */
-	  fprintf (volinfo_fp, "%4d %s\n", new_volid, new_volfullname);
-	  fflush (volinfo_fp);
-	  fclose (volinfo_fp);
-
 	  return new_volid;
 	}
       else
 	{
+	  /* Unable to add the volume to the database volume information */
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname,
+			       (db_fullname != NULL) ? db_fullname : log_Db_fullname, er_get_msglog_filename ());
 	  return NULL_VOLID;
 	}
     }

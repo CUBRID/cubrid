@@ -1420,8 +1420,11 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
     }
 
   ret = disk_unformat (thread_p, (char *) rcv->data);
-  /* we need to remove from volume info file too... the only way is to recreate it. */
+  /* we need to remove from volume info file too... the only way is to recreate it. a failure here is logged, but it
+   * must not replace the error that caused the rollback. */
+  er_stack_push ();
   (void) logpb_recreate_volume_info (thread_p);
+  er_stack_pop ();
   log_append_dboutside_redo (thread_p, RVLOG_OUTSIDE_LOGICAL_REDO_NOOP, 0, NULL);
 
   return ret;
