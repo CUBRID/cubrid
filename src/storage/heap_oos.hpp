@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -40,7 +39,7 @@ extern int heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destinat
 extern int heap_oos_validate_disk_record (THREAD_ENTRY *thread_p, const OID *class_oid, const RECDES *record);
 /* Keep received inline bytes when the current representation and size rule out OOS demotion. */
 extern int heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *record,
-    bool *needs_preparation);
+    bool *needs_preparation, HEAP_SCANCACHE *scan_cache = nullptr);
 extern int heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES *source,
 				    heap_pending_record *pending);
 
@@ -92,6 +91,10 @@ extern int heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_
  * (CBRD-26950). */
 extern int heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,
 				      DB_BIGINT *oos_len);
+/* The same parse for a stub of kind expect_kind (or OR_OOS_KIND_ANY), returning the kind and its length:
+ * bytes for OOS and CLOB, BITS for BLOB. */
+extern int heap_oos_parse_inline_stub (const RECDES *recdes, int location, int expect_kind, oos_chain_ref *oos_ref,
+				       int *kind, DB_BIGINT *length);
 /* heap_oos_parse_inline_ref without the error: ER_FAILED, no error set, for a caller that reports a corrupted stub
  * itself (checkdb). */
 extern int heap_oos_decode_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,

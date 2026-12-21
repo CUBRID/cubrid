@@ -849,6 +849,9 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_STATISTICS_SAMPLE_PAGES "statistics_sample_pages"
 
 #define PRM_NAME_PLAN_CACHE_BIND_SENSITIVITY "plan_cache_bind_sensitivity"
+#define PRM_NAME_HA_WRITESET_MAX_KEYS "ha_writeset_max_keys"
+#define PRM_NAME_HA_WRITESET_TRACE_LEVEL "ha_writeset_trace_level"
+#define PRM_NAME_HA_APPLY_WORKER_COUNT "ha_apply_worker_count"
 
 #define PRM_NAME_COST_SEQ_PAGE "cost_seq_page"
 #define PRM_NAME_COST_RANDOM_PAGE "cost_random_page"
@@ -875,6 +878,10 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_MAX_PREPARED_TRANSACTIONS "max_prepared_transactions"
 #define PRM_NAME_LOG_COMMIT_BATCHING "log_commit_batching"
 #define PRM_NAME_LOG_COMMIT_BATCHING_MAX_WAIT_USECS "log_commit_batching_max_wait_in_usecs"
+
+#define PRM_NAME_MALLOC_TRIM_INTERVAL_IN_SECS "malloc_trim_interval_in_secs"
+
+#define PRM_NAME_MALLOC_ARENA_MAX "malloc_arena_max"
 
 // #endregion
 
@@ -5435,13 +5442,13 @@ SYSPRM_PARAM prm_Def[] = {
 #if defined (SERVER_MODE)
    {false, {.i = prm_default_max_connection_worker ()}},
    {false, {.i = prm_default_max_connection_worker ()}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    /* TODO: unused - the connection pool is server-only; to be removed */
    {false, {.i = 2}},
    {false, {.i = 2}},
-   NULL_SYSPRM_PARAM_VALUE,
 #endif
+   /* no upper limit: prm_tune_parameters () lowers a value above the core count to the core count */
+   NULL_SYSPRM_PARAM_VALUE,
    {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -5974,6 +5981,72 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 1000}},
    {false, {.i = 10000}},
    {false, {.i = 50}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* CBRD-28844: how often the server hands the free pages malloc keeps back to the system (0: never), when its
+   * resident size has grown enough since the last time; a change takes effect without a restart */
+  {PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS,
+   PRM_NAME_MALLOC_TRIM_INTERVAL_IN_SECS,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 60}},
+   {false, {.i = 60}},
+   {false, {.i = 60 * 60 * 24}},
+   {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* CBRD-28844: the most malloc arenas of the server (0: the C library's default) */
+  {PRM_ID_MALLOC_ARENA_MAX,
+   PRM_NAME_MALLOC_ARENA_MAX,
+   (PRM_FOR_SERVER | PRM_HIDDEN),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = 1024}},
+   {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* one value for two limits: the writeset keys of one transaction (past it, the transaction is applied in commit
+   * order) and the keys the master writeset history holds (wset_config_get_key_limit). The coupling is intended: a
+   * transaction never publishes more keys than the history can hold. A transaction near the limit can empty the
+   * history when it publishes, and then every transaction after it waits for it on the slave. A larger value also
+   * lets the history grow larger in memory. Separating the history capacity is left for the history redesign after
+   * the develop merge. */
+  {PRM_ID_HA_WRITESET_MAX_KEYS,
+   PRM_NAME_HA_WRITESET_MAX_KEYS,
+   (PRM_FOR_SERVER | PRM_FOR_HA),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 1000000}},
+   {false, {.i = 1000000}},
+   {false, {.i = 10000000}}, {false, {.i = 1}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_HA_WRITESET_TRACE_LEVEL,
+   PRM_NAME_HA_WRITESET_TRACE_LEVEL,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_FOR_HA | PRM_HIDDEN),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = 3}}, {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_HA_APPLY_WORKER_COUNT,
+   PRM_NAME_HA_APPLY_WORKER_COUNT,
+   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
+   {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
+   {false, {.i = HB_MAX_APPLY_WORKER_COUNT}}, {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},

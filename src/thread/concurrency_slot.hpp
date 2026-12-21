@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -30,6 +29,7 @@
 #include "thread_entry.hpp"
 #include "thread_daemon.hpp"
 
+#include <atomic>
 #include <map>
 #include <chrono>
 #include <vector>
@@ -166,6 +166,12 @@ namespace cubthread
       std::unique_ptr<concurrency_slot> lend_spare_slot ();
       std::unique_ptr<concurrency_slot> hand_to_waiter (std::unique_ptr<concurrency_slot> slot);
 
+      // entries in a wait that lost its slot to the slot daemon. a wait for client data, which may be short, gives its
+      // slot back by itself and is not counted
+      void begin_slotless_wait ();
+      void end_slotless_wait ();
+      std::size_t slotless_wait_count () const;
+
       const void *get_parent ();
       float get_score ();
 
@@ -187,7 +193,10 @@ namespace cubthread
 
       std::list<entry *> m_wait_queue; // list of entries waiting to acquire a slot
 
-      // slot pool state is guarded by the owning core mutex
+      // changed under the lock of the waiting entry, not the core mutex
+      std::atomic<std::size_t> m_slotless_wait_count;
+
+      // the rest of the slot pool state is guarded by the owning core mutex
       std::mutex *m_mutex;
 
       void check_surplus_slots ();

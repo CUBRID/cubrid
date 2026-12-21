@@ -346,12 +346,14 @@ struct filter_index_info
 /* Layout of the sort record that bt_load_put_buf_to_record () hands to the index build sort
  * (btree_sort.c):
  *
- *   [BTSORT_REC_HEADER 4B][OID 8B][class OID 8B, unique index only][insert MVCCID 8B, if HAS_INSID]
+ *   [BTSORT_REC_HEADER 4B][OID 8B][class OID 8B, if HAS_CLASS_OID][insert MVCCID 8B, if HAS_INSID]
  *   [delete MVCCID 8B, if HAS_DELID][key]
  *
- * The header (btree_sort.h) tells which MVCCIDs follow, where the key starts and whether it has a
- * NULL column. The record starts INT_ALIGNMENT-aligned and every field above is a multiple of it,
- * so the key is aligned too. Readers: bt_load_get_buf_from_record () and the sort (btree_sort.c and its sorters). */
+ * The class OID is stored only in a unique index and only when the row is not of the top class of the index.
+ * The header (btree_sort.h) tells whether the class OID follows, which MVCCIDs follow, where the key starts and
+ * whether it has a NULL column. The record starts INT_ALIGNMENT-aligned and every field above is a multiple of
+ * it, so the key is aligned too.
+ * Readers: bt_load_get_buf_from_record () and the sort (btree_sort.c and its sorters). */
 
 typedef struct sort_args SORT_ARGS;
 struct sort_args
@@ -444,8 +446,8 @@ extern int btree_change_root_header_delta (THREAD_ENTRY * thread_p, VFID * vfid,
 
 extern int btree_get_disk_size_of_key (DB_VALUE *);
 extern TP_DOMAIN *btree_generate_prefix_domain (BTID_INT * btid);
-extern int btree_glean_root_header_info (THREAD_ENTRY * thread_p, BTREE_ROOT_HEADER * root_header, BTID_INT * btid,
-					 bool is_key_type);
+extern int btree_glean_root_header_info (THREAD_ENTRY * thread_p, PAGE_PTR root_page,
+					 BTREE_ROOT_HEADER * root_header, BTID_INT * btid, bool is_key_type);
 extern DISK_ISVALID btree_verify_tree (THREAD_ENTRY * thread_p, const OID * class_oid_p, BTID_INT * btid,
 				       const char *btname);
 extern int btree_get_prefix_separator (const DB_VALUE * key1, const DB_VALUE * key2, DB_VALUE * prefix_key,

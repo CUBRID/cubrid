@@ -28,6 +28,7 @@
 #include <stdarg.h>
 #include <ctype.h>
 #include <assert.h>
+#include <new>
 
 #include "authenticate.h"
 #include "error_manager.h"
@@ -63,6 +64,8 @@
 #include "jsp_cl.h"
 #include "msgcat_glossary.hpp"
 #include "histogram_cl.hpp"
+#include "object_printer.hpp"
+#include "string_buffer.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -87,6 +90,7 @@
 #define UNIQUE_SAVEPOINT_GRANT_USER "gRANTuSER"
 #define UNIQUE_SAVEPOINT_REVOKE_USER "rEVOKEuSER"
 #define UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM "uPDATEhISTOGRAM"
+#define UNIQUE_SAVEPOINT_CHANGE_INHERITANCE "cHANGEiNHERITANCE"
 
 #define QUERY_MAX_SIZE	1024 * 1024
 #define MAX_FILTER_PREDICATE_STRING_LENGTH (1073741823)
@@ -279,12 +283,24 @@ struct db_value_slist
   DB_VALUE *max;		/* max range for partition */
 };
 
+/* the LOB directory of a LOB attribute: <hfid of the class>_<attribute id> */
+typedef struct lob_attr_dir LOB_ATTR_DIR;
+struct lob_attr_dir
+{
+  MOP class_mop;
+  HFID hfid;
+  int attrid;
+};
+
 static int drop_class_name (const char *name, bool is_cascade_constraints);
 static int check_procedure_grantable (MOP proc_mop);
 
 static int do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter);
 static int lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count);
-static int lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name);
+static int lob_collect_attr_dirs (MOP class_mop, LOB_ATTR_DIR ** dirs, int *dir_count);
+static int lob_collect_attr_dirs_of_class (MOP class_mop, DB_OBJLIST ** visited, LOB_ATTR_DIR ** dirs, int *dir_count,
+					   int *dir_capacity);
+static int lob_remove_dropped_attr_dirs (const LOB_ATTR_DIR * dirs, int dir_count);
 static int do_alter_clause_rename_entity (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_clause_add_index (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter,
@@ -369,6 +385,24 @@ static const char *get_hard_default_for_type (PT_TYPE_ENUM type);
 
 static int do_run_upgrade_instances_domain (PARSER_CONTEXT * parser, OID * p_class_oid, int att_id, bool check_only);
 static int do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_id);
+static bool do_adds_instance_attribute (PT_NODE * attr_def_list);
+static int do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, DB_OBJLIST ** checked);
+static int do_check_force_inline_rows_fit (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * smclass);
+
+/* the smallest record size (sm_min_record_size) of a class, saved before a DDL that can widen it without rewriting its
+ * rows */
+typedef struct do_min_record_size DO_MIN_RECORD_SIZE;
+struct do_min_record_size
+{
+  DO_MIN_RECORD_SIZE *next;
+  MOP class_mop;
+  INT64 size;
+};
+
+static bool do_alter_may_widen_instance_attributes (const PT_NODE * alter);
+static int do_save_min_record_sizes (MOP class_mop, DO_MIN_RECORD_SIZE ** sizes);
+static int do_check_force_inline_rows_of_widened_classes (PARSER_CONTEXT * parser, DO_MIN_RECORD_SIZE * sizes);
+static void do_free_min_record_sizes (DO_MIN_RECORD_SIZE * sizes);
 
 static int do_drop_att_constraints (MOP class_mop, SM_CONSTRAINT_INFO * constr_info_list);
 
@@ -421,6 +455,11 @@ static const char *get_attr_name (PT_NODE * attribute);
 static int do_add_attribute (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * atts, PT_NODE * constraints,
 			     bool error_on_not_normal);
 static int do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, DB_QUERY_TYPE * column);
+static int do_take_view_attribute_default (PARSER_CONTEXT * parser, MOP view, const char *attr_name, TP_DOMAIN * domain,
+					   DB_VALUE * default_value, DB_DEFAULT_EXPR ** default_expr,
+					   DB_DEFAULT_EXPR_TYPE ** on_update_expr);
+static int do_check_taken_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, TP_DOMAIN * domain,
+				   bool on_update);
 static DB_QUERY_TYPE *query_get_column_with_name (DB_QUERY_TYPE * query_columns, const char *name);
 static PT_NODE *get_attribute_with_name (PT_NODE * atts, const char *name);
 static PT_NODE *create_select_to_insert_into (PARSER_CONTEXT * parser, const char *class_name, PT_NODE * create_select,
@@ -429,6 +468,14 @@ static PT_NODE *create_select_to_insert_into (PARSER_CONTEXT * parser, const cha
 static int execute_create_select_query (PARSER_CONTEXT * parser, const char *const class_name, PT_NODE * create_select,
 					PT_CREATE_SELECT_ACTION create_select_action, DB_QUERY_TYPE * query_columns,
 					PT_NODE * flagged_statement);
+#if defined (CS_MODE)
+static int do_supplemental_create_select_name (DB_OBJECT * class_obj, string_buffer & name);
+static int do_supplemental_create_select_table_text (DB_OBJECT * class_obj);
+static void do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj);
+static void do_supplemental_create_select_rollback (PT_NODE * node, DB_OBJECT * class_obj);
+static void do_supplemental_create_select_index (PARSER_CONTEXT * parser, PT_NODE * create_index,
+						 DB_OBJECT * class_obj);
+#endif /* CS_MODE */
 
 static int do_set_auto_increment (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, const char *attr_name,
 				  PT_NODE * attribute, SM_ATTRIBUTE ** attr);
@@ -505,6 +552,9 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
   bool partition_savepoint = false;
   bool change_might_affect_visibility = false;
   const PT_ALTER_CODE alter_code = alter->info.alter.code;
+  LOB_ATTR_DIR *lob_dirs = NULL;
+  int lob_dir_count = 0;
+  bool drop_lob_attr = false;
 #if defined (ENABLE_RENAME_CONSTRAINT)
   SM_CONSTRAINT_FAMILY constraint_family;
 #endif
@@ -512,6 +562,8 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
   PT_NODE *super_node = NULL;
   MOP super_class;
   DB_DEFAULT_EXPR default_expr;
+  DO_MIN_RECORD_SIZE *min_sizes = NULL;
+  const char *widen_savepoint = UNIQUE_SAVEPOINT_CHANGE_INHERITANCE;
 
   entity_name = alter->info.alter.entity_name->info.name.original;
   if (entity_name == NULL)
@@ -660,6 +712,28 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 		dbt_abort_class (ctemplate);
 		tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
 		return error;
+	      }
+
+	    /* ADD COLUMN does not rewrite rows; the new column takes its space in a row the next time the row is
+	     * written. A row with a STORAGE FORCE_INLINE value cannot shrink by moving that value to OOS, so reject the
+	     * ALTER if such a row would no longer fit in a page; otherwise every later UPDATE of that row, and loading
+	     * its unloaded data, would fail. The other DDLs that widen a class without rewriting its rows (ADD or DROP
+	     * SUPERCLASS, INHERIT, DROP or RENAME of an inherited column, DROP of a superclass) run the same check
+	     * through do_check_force_inline_rows_of_widened_classes (). */
+	    if (do_adds_instance_attribute (alter->info.alter.alter_clause.attr_mthd.attr_def_list))
+	      {
+		DB_OBJLIST *checked = NULL;
+
+		error = do_check_force_inline_rows_fit_in_hierarchy (parser, vclass, &checked);
+		ml_free (checked);
+		if (error != NO_ERROR)
+		  {
+		    if (error != ER_LK_UNILATERALLY_ABORTED)
+		      {
+			tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
+		      }
+		    return error;
+		  }
 	      }
 
 	    ctemplate = dbt_edit_class (vclass);
@@ -812,6 +886,10 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      found_attr = db_get_attribute (vclass, attr_mthd_name);
 	      if (found_attr)
 		{
+		  if (TP_IS_LOBFILE_TYPE (db_attribute_type (found_attr)))
+		    {
+		      drop_lob_attr = true;
+		    }
 		  error = dbt_drop_attribute (ctemplate, attr_mthd_name);
 		}
 	      else
@@ -843,13 +921,6 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      dbt_abort_class (ctemplate);
 	      return error;
 	    }
-	}
-
-      error = lob_process_dir_drop_attr (ctemplate->current, (char *) attr_mthd_name);
-      if (error != NO_ERROR)
-	{
-	  dbt_abort_class (ctemplate);
-	  return error;
 	}
 
       change_might_affect_visibility = true;
@@ -893,7 +964,7 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	    {
 	      pt_desired_type = p->type_enum;
 
-	      if (pt_desired_type == PT_TYPE_BLOB || pt_desired_type == PT_TYPE_CLOB)
+	      if (PT_IS_LOB_FAMILY_TYPE (pt_desired_type))
 		{
 		  error = ER_INTERFACE_NOT_SUPPORTED_OPERATION;
 		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
@@ -1422,6 +1493,49 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	}
     }
 
+  if (!partition_savepoint && do_alter_may_widen_instance_attributes (alter))
+    {
+      /* the class, or a class under it, may resolve an inherited attribute to a wider one; save the smallest record
+       * size of each before the change, so only the classes that grow are scanned after it. ADD with an INHERIT
+       * resolution installed its new columns already, under its own savepoint; roll back to that one, so a rejected
+       * ALTER leaves no new column either. */
+      if (alter_code == PT_ADD_ATTR_MTHD)
+	{
+	  widen_savepoint = UNIQUE_SAVEPOINT_ADD_ATTR_MTHD;
+	}
+      else
+	{
+	  error = tran_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_INHERITANCE);
+	}
+      if (error == NO_ERROR)
+	{
+	  error = do_save_min_record_sizes (vclass, &min_sizes);
+	}
+      if (error != NO_ERROR)
+	{
+	  do_free_min_record_sizes (min_sizes);
+	  dbt_abort_class (ctemplate);
+	  return error;
+	}
+    }
+
+  if (drop_lob_attr)
+    {
+      /* The dropped columns also leave the subclasses and the partitions, each of which has its own LOB directories.
+       * Remember the LOB directories of all of them now, and after the change remove those whose attribute is gone. */
+      error = lob_collect_attr_dirs (ctemplate->op, &lob_dirs, &lob_dir_count);
+      if (error != NO_ERROR)
+	{
+	  dbt_abort_class (ctemplate);
+	  do_free_min_record_sizes (min_sizes);
+	  if (partition_savepoint)
+	    {
+	      goto alter_partition_fail;
+	    }
+	  return error;
+	}
+    }
+
   vclass = dbt_finish_class (ctemplate);
 
   /* the dbt_finish_class() failed, the template was not freed */
@@ -1429,12 +1543,44 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
     {
       assert (er_errid () != NO_ERROR);
       error = er_errid ();
+      free_and_init (lob_dirs);
       dbt_abort_class (ctemplate);
+      do_free_min_record_sizes (min_sizes);
       if (partition_savepoint)
 	{
 	  goto alter_partition_fail;
 	}
       return error;
+    }
+
+  if (min_sizes != NULL)
+    {
+      /* as for ADD COLUMN, the rows of a widened class are not rewritten */
+      error = do_check_force_inline_rows_of_widened_classes (parser, min_sizes);
+      do_free_min_record_sizes (min_sizes);
+      if (error != NO_ERROR)
+	{
+	  free_and_init (lob_dirs);
+	  if (error != ER_LK_UNILATERALLY_ABORTED)
+	    {
+	      tran_abort_upto_system_savepoint (widen_savepoint);
+	    }
+	  return error;
+	}
+    }
+
+  if (lob_dir_count > 0)
+    {
+      error = lob_remove_dropped_attr_dirs (lob_dirs, lob_dir_count);
+      free_and_init (lob_dirs);
+      if (error != NO_ERROR)
+	{
+	  if (partition_savepoint)
+	    {
+	      goto alter_partition_fail;
+	    }
+	  return error;
+	}
     }
 
   /* If we have an ADD COLUMN x NOT NULL without a default value, the existing rows will be filled with NULL for the
@@ -1541,7 +1687,7 @@ lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count)
     {
       attr = &class_->attributes[i];
 
-      if (TP_IS_LOB_TYPE (attr->type->id))
+      if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	{
 	  lob_attrid_arr_length++;
 	}
@@ -1572,7 +1718,7 @@ lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count)
     {
       attr = &class_->attributes[i];
 
-      if (TP_IS_LOB_TYPE (attr->type->id))
+      if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	{
 	  lob_attrid_arr[index++] = attr->id;
 	}
@@ -1592,45 +1738,173 @@ end:
 }
 
 /*
- * lob_process_dir_drop_attr() - This function is called during the execution of
- *                               ALTER TABLE ... DROP COLUMN. If the column being dropped is a LOB type,
- *                               it removes the corresponding LOB directory.
+ * lob_collect_attr_dirs() - Collect the LOB directories of a class and of all its subclasses and partitions.
+ *                           Called by ALTER TABLE ... DROP COLUMN before the change is applied, so that
+ *                           lob_remove_dropped_attr_dirs() can remove the directories of the dropped columns.
  *   return: Error code
- *   class_(in): Class information
- *   attr_name(in): Name of the attribute to be dropped
+ *   class_mop(in): Class whose columns are dropped
+ *   dirs(out): Array of LOB directories, allocated with malloc; NULL if there is none
+ *   dir_count(out): Number of elements in dirs
+ *
+ * NOTE: A subclass or a partition has its own heap and its own LOB directories, and the attribute id of an
+ *       inherited attribute can differ from the id in the superclass, so they are collected class by class.
  */
 static int
-lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name)
+lob_collect_attr_dirs (MOP class_mop, LOB_ATTR_DIR ** dirs, int *dir_count)
 {
-  SM_ATTRIBUTE attr;
+  DB_OBJLIST *visited = NULL;
+  int dir_capacity = 0;
   int error = NO_ERROR;
 
-  assert (class_ != NULL);
-  assert (attr_name != NULL);
+  assert (class_mop != NULL);
+  assert (dirs != NULL && dir_count != NULL);
 
-  for (int i = 0; i < class_->att_count; i++)
+  *dirs = NULL;
+  *dir_count = 0;
+
+  error = lob_collect_attr_dirs_of_class (class_mop, &visited, dirs, dir_count, &dir_capacity);
+  ml_ext_free (visited);
+
+  if (error != NO_ERROR)
     {
-      attr = class_->attributes[i];
-
-      if (strcmp (attr.header.name, attr_name) == 0)
-	{
-	  if (TP_IS_LOB_TYPE (attr.type->id))
-	    {
-	      HFID lob_hfid = class_->header.ch_heap;
-	      int lob_attrid_arr[1] = { attr.id };
-
-	      error = locator_lob_create_or_remove_dir (&lob_hfid, NULL, lob_attrid_arr, 1);
-	      if (error != NO_ERROR)
-		{
-		  return error;
-		}
-	    }
-
-	  break;
-	}
+      free_and_init (*dirs);
+      *dir_count = 0;
     }
 
   return error;
+}
+
+/*
+ * lob_collect_attr_dirs_of_class() - Add the LOB directories of a class and of its subclasses to an array.
+ *   return: Error code
+ *   class_mop(in): Class
+ *   visited(in/out): Classes already added; with multiple inheritance a subclass can be reached more than once
+ *   dirs(in/out): Array of LOB directories, grown with realloc
+ *   dir_count(in/out): Number of elements in dirs
+ *   dir_capacity(in/out): Number of elements allocated for dirs
+ */
+static int
+lob_collect_attr_dirs_of_class (MOP class_mop, DB_OBJLIST ** visited, LOB_ATTR_DIR ** dirs, int *dir_count,
+				int *dir_capacity)
+{
+  SM_CLASS *class_ = NULL;
+  DB_OBJLIST *sub = NULL;
+  int added = 0;
+  int error = NO_ERROR;
+
+  error = ml_ext_add (visited, class_mop, &added);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (!added)
+    {
+      return NO_ERROR;
+    }
+
+  error = au_fetch_class_force (class_mop, &class_, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* a class without a heap (e.g. a view) has no LOB directory */
+  if (!HFID_IS_NULL (&class_->header.ch_heap))
+    {
+      for (int i = 0; i < class_->att_count; i++)
+	{
+	  SM_ATTRIBUTE *attr = &class_->attributes[i];
+
+	  if (!TP_IS_LOBFILE_TYPE (attr->type->id))
+	    {
+	      continue;
+	    }
+
+	  if (*dir_count == *dir_capacity)
+	    {
+	      int new_capacity = (*dir_capacity == 0) ? 8 : *dir_capacity * 2;
+	      LOB_ATTR_DIR *new_dirs = (LOB_ATTR_DIR *) realloc (*dirs, sizeof (LOB_ATTR_DIR) * new_capacity);
+
+	      if (new_dirs == NULL)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			  sizeof (LOB_ATTR_DIR) * new_capacity);
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+
+	      *dirs = new_dirs;
+	      *dir_capacity = new_capacity;
+	    }
+
+	  (*dirs)[*dir_count].class_mop = class_mop;
+	  (*dirs)[*dir_count].hfid = class_->header.ch_heap;
+	  (*dirs)[*dir_count].attrid = attr->id;
+	  (*dir_count)++;
+	}
+    }
+
+  for (sub = class_->users; sub != NULL; sub = sub->next)
+    {
+      error = lob_collect_attr_dirs_of_class (sub->op, visited, dirs, dir_count, dir_capacity);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * lob_remove_dropped_attr_dirs() - Remove the LOB directories whose attribute no longer exists in its class.
+ *                                  Called by ALTER TABLE ... DROP COLUMN after the change is applied.
+ *   return: Error code
+ *   dirs(in): LOB directories collected by lob_collect_attr_dirs() before the change
+ *   dir_count(in): Number of elements in dirs
+ *
+ * NOTE: An instance attribute id is never given again within a class, and an instance attribute that stays keeps
+ *       its id, so an id that is gone means that the attribute was dropped. The directory is removed at commit.
+ */
+static int
+lob_remove_dropped_attr_dirs (const LOB_ATTR_DIR * dirs, int dir_count)
+{
+  SM_CLASS *class_ = NULL;
+  int error = NO_ERROR;
+
+  for (int i = 0; i < dir_count; i++)
+    {
+      bool attr_exists = false;
+
+      error = au_fetch_class_force (dirs[i].class_mop, &class_, AU_FETCH_READ);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      for (int j = 0; j < class_->att_count; j++)
+	{
+	  if (class_->attributes[j].id == dirs[i].attrid)
+	    {
+	      attr_exists = true;
+	      break;
+	    }
+	}
+
+      if (!attr_exists)
+	{
+	  HFID lob_hfid = dirs[i].hfid;
+	  int lob_attrid_arr[1] = { dirs[i].attrid };
+
+	  error = locator_lob_create_or_remove_dir (&lob_hfid, NULL, lob_attrid_arr, 1);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -3012,6 +3286,8 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *entity_spec_list, *entity_spec;
   PT_NODE *entity;
   PT_NODE *entity_list;
+  DB_OBJECT *class_mop;
+  DO_MIN_RECORD_SIZE *min_sizes = NULL;
   DB_OBJLIST *subclasses_affected_by_drop = NULL;
   DB_OBJLIST *classes_to_drop = NULL;
   DB_OBJECT *class_obj = NULL;
@@ -3063,7 +3339,29 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
+  /* a subclass that resolved a name conflict in favor of a dropped class may now inherit a wider attribute, without
+   * its rows being rewritten. Save the smallest record size of every class under the dropped ones before any of
+   * them is dropped, and check them after all are dropped, so a class dropped by the same statement is not checked. */
   entity_spec_list = statement->info.drop.spec_list;
+  for (entity_spec = entity_spec_list; entity_spec != NULL; entity_spec = entity_spec->next)
+    {
+      entity_list = entity_spec->info.spec.flat_entity_list;
+      for (entity = entity_list; entity != NULL; entity = entity->next)
+	{
+	  class_mop = db_find_class (entity->info.name.original);
+	  if (class_mop == NULL)
+	    {
+	      /* drop_class_name () reports it */
+	      continue;
+	    }
+	  error = do_save_min_record_sizes (class_mop, &min_sizes);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+	}
+    }
+
   for (entity_spec = entity_spec_list; entity_spec != NULL; entity_spec = entity_spec->next)
     {
       entity_list = entity_spec->info.spec.flat_entity_list;
@@ -3093,10 +3391,18 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
+  error = do_check_force_inline_rows_of_widened_classes (parser, min_sizes);
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  do_free_min_record_sizes (min_sizes);
   ml_free (classes_to_drop);
   return error;
 
 error_exit:
+  do_free_min_record_sizes (min_sizes);
   if (subclasses_affected_by_drop != NULL)
     {
       ml_free (subclasses_affected_by_drop);
@@ -4806,6 +5112,23 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
   for (att = (DB_ATTRIBUTE *) db_get_attributes_force (obj); att != NULL; att = db_attribute_next (att))
     {
       n_atts++;
+    }
+
+  if (do_histogram == DO_HISTOGRAM_DROP && n_atts > 0)
+    {
+      /* one request tells whether any column has a row; without one the loop would ask the server once to three
+       * times per column for nothing (CBRD-28750) */
+      bool has_histogram = false;
+
+      error = sm_class_has_histograms (obj, &has_histogram);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      if (!has_histogram)
+	{
+	  n_atts = 0;
+	}
     }
 
   /* Walk the attributes by position, re-reading the list each time, and keep the name in a
@@ -8478,7 +8801,7 @@ validate_attribute_domain (PARSER_CONTEXT * parser, PT_NODE * attribute, const b
 		    PT_NODE *elem;
 		    for (elem = dtyp; elem != NULL; elem = elem->next)
 		      {
-			if (PT_IS_LOB_TYPE (elem->type_enum))
+			if (PT_IS_LOB_FAMILY_TYPE (elem->type_enum))
 			  {
 			    PT_ERRORmf2 (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC,
 					 MSGCAT_SEMANTIC_INVALID_SET_ELEMENT, pt_show_type_enum (attribute->type_enum),
@@ -8847,7 +9170,7 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
       TP_DOMAIN *elem;
       for (elem = column->domain->setdomain; elem != NULL; elem = elem->next)
 	{
-	  if (TP_DOMAIN_TYPE (elem) == DB_TYPE_BLOB || TP_DOMAIN_TYPE (elem) == DB_TYPE_CLOB)
+	  if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (elem)) || TP_IS_LOBFILE_TYPE (TP_DOMAIN_TYPE (elem)))
 	    {
 	      PT_TYPE_ENUM elem_type, set_type;
 	      elem_type = pt_db_to_type_enum (TP_DOMAIN_TYPE (elem));
@@ -8876,6 +9199,16 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
 	{
 	  goto error_exit;
 	}
+
+      if (db_is_vclass (class_obj) > 0)
+	{
+	  error = do_take_view_attribute_default (parser, class_obj, column->attr_name, column->domain, &default_value,
+						  &default_expr, &on_update_default_expr);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+	}
     }
 
   error = smt_add_attribute_w_dflt (ctemplate, attr_name, NULL, column->domain, &default_value, ID_ATTRIBUTE,
@@ -8896,6 +9229,149 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
   /* smt_add_attribute_w_dflt () keeps a clone of default_value */
 error_exit:
   db_value_clear (&default_value);
+  return error;
+}
+
+/*
+ * do_take_view_attribute_default() - give a column made from a view attribute without a DEFAULT or an ON UPDATE of
+ *				      its own the one that the view attribute takes from the attribute it selects
+ *   return: Error code
+ *   parser(in): Parser context
+ *   view(in): the view
+ *   attr_name(in): the attribute of the view
+ *   domain(in): the domain of the column
+ *   default_value(in/out): the DEFAULT value of the view attribute
+ *   default_expr(in/out): the DEFAULT expression of the view attribute
+ *   on_update_expr(in/out): the ON UPDATE of the view attribute
+ *
+ * Note : a DEFAULT goes in as a value of each view attribute on its way up, as in an INSERT through the view. An
+ *	  expression and an ON UPDATE have to suit the domain of the column, as those CREATE is given do.
+ */
+static int
+do_take_view_attribute_default (PARSER_CONTEXT * parser, MOP view, const char *attr_name, TP_DOMAIN * domain,
+				DB_VALUE * default_value, DB_DEFAULT_EXPR ** default_expr,
+				DB_DEFAULT_EXPR_TYPE ** on_update_expr)
+{
+  DB_ATTRIBUTE *view_att, *att, *casts[MQ_MAX_DEFAULT_CASTS];
+  DB_VALUE converted;
+  TP_DOMAIN_STATUS status;
+  int n_casts, i, error = NO_ERROR;
+  bool is_view_attr;
+
+  /* the caller read the DEFAULT of the attribute */
+  view_att = db_get_attribute_force (view, attr_name);
+  if (view_att == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  if ((*default_expr)->default_expr_type == DB_DEFAULT_NONE && DB_IS_NULL (default_value))
+    {
+      att = mq_fetch_default_attribute (parser, view, view_att, &is_view_attr, casts, &n_casts);
+      if (att != NULL)
+	{
+	  *default_expr = &att->default_value.default_expr;
+	  error = pr_clone_value (&att->default_value.value, default_value);
+	  if ((*default_expr)->default_expr_type != DB_DEFAULT_NONE || DB_IS_NULL (default_value))
+	    {
+	      n_casts = 0;
+	    }
+	  for (i = 0; i < n_casts && error == NO_ERROR; i++)
+	    {
+	      db_make_null (&converted);
+	      status = tp_value_cast (default_value, &converted, casts[i]->domain, false);
+	      if (status != DOMAIN_COMPATIBLE)
+		{
+		  error = tp_domain_status_er_set (status, ARG_FILE_LINE, default_value, casts[i]->domain);
+		  pr_clear_value (&converted);
+		  break;
+		}
+	      pr_clear_value (default_value);
+	      error = pr_clone_value (&converted, default_value);
+	      pr_clear_value (&converted);
+	    }
+	  if (error == NO_ERROR && (*default_expr)->default_expr_type != DB_DEFAULT_NONE)
+	    {
+	      error = do_check_taken_default (parser, att, domain, false);
+	    }
+	  if (error != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error;
+	    }
+	}
+    }
+
+  if (**on_update_expr == DB_DEFAULT_NONE)
+    {
+      att = mq_fetch_on_update_attribute (parser, view, view_att);
+      if (att != NULL && att->on_update_default_expr != DB_DEFAULT_NONE)
+	{
+	  error = do_check_taken_default (parser, att, domain, true);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	  *on_update_expr = &att->on_update_default_expr;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_check_taken_default() - check the DEFAULT expression or the ON UPDATE that a column takes from an attribute
+ *			      against the domain of the column, as CREATE checks one it is given
+ *   return: Error code
+ *   parser(in): Parser context
+ *   att(in): the attribute
+ *   domain(in): the domain of the column
+ *   on_update(in): whether the ON UPDATE is checked, not the DEFAULT expression
+ */
+static int
+do_check_taken_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, TP_DOMAIN * domain, bool on_update)
+{
+  PT_NODE *attribute, *data_type;
+  PT_TYPE_ENUM type;
+  int error;
+
+  if (tp_domain_match (att->domain, domain, TP_EXACT_MATCH))
+    {
+      /* it was checked against this domain when the attribute was given it */
+      return NO_ERROR;
+    }
+
+  /* of a collection, the types of its elements, none if it has none */
+  type = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+  data_type = pt_domain_to_data_type (parser, domain);
+  attribute = parser_new_node (parser, PT_ATTR_DEF);
+  if ((data_type == NULL && !PT_IS_COLLECTION_TYPE (type)) || attribute == NULL)
+    {
+      parser_free_tree (parser, data_type);
+      parser_free_tree (parser, attribute);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PT_NODE));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  attribute->type_enum = type;
+  attribute->data_type = data_type;
+
+  if (on_update)
+    {
+      attribute->info.attr_def.on_update = att->on_update_default_expr;
+      error = check_default_on_update_clause (parser, attribute);
+    }
+  else
+    {
+      error = do_check_kept_default_expr (parser, att, attribute);
+    }
+  if (error != NO_ERROR && pt_has_error (parser))
+    {
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      error = er_errid ();
+    }
+
+  parser_free_tree (parser, attribute);
   return error;
 }
 
@@ -10495,6 +10971,260 @@ check_ha_repl_constraints_in_hierarchy (DB_OBJECT * class_obj)
   return check_ha_repl_constraints_in_subclass_list (superclass_name, class_->users, NULL);
 }
 
+#if defined (CS_MODE)
+/*
+ * do_supplemental_create_select_name () - Makes "[owner].[name]" of a class for the CDC DDL of CREATE ... AS SELECT
+ *   return: NO_ERROR or error code
+ *   class_obj(in): the new class
+ *   name(out): "[owner].[name]"
+ */
+static int
+do_supplemental_create_select_name (DB_OBJECT * class_obj, string_buffer & name)
+{
+  const char *class_name = db_get_class_name (class_obj);
+  char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
+
+  if (class_name == NULL || sm_qualifier_name (class_name, owner_name, DB_MAX_USER_LENGTH) == NULL)
+    {
+      return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+    }
+
+  if (strchr (owner_name, ']') != NULL)
+    {
+      /* the SQL grammar rejects ']' in a name, but a user made by au_add_user () can have it; "[...]" cannot hold it */
+      return ER_FAILED;
+    }
+
+  name ("[%s].[%s]", owner_name, sm_remove_qualifier_name (class_name));
+  return NO_ERROR;
+}
+
+/*
+ * do_supplemental_create_select_table_text () - Logs CREATE TABLE text made from the class
+ *   return: NO_ERROR or error code
+ *   class_obj(in): the new class
+ */
+static int
+do_supplemental_create_select_table_text (DB_OBJECT * class_obj)
+{
+  const char *const create_table = "CREATE TABLE ";
+  OID null_oid = OID_INITIALIZER;
+  int error = NO_ERROR;
+
+  string_buffer qualified_name;
+  error = do_supplemental_create_select_name (class_obj, qualified_name);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  string_buffer class_text;
+  object_printer printer (class_text, true);
+  printer.describe_class (class_obj);
+
+  string_buffer head;
+  head ("%s[%s]", create_table, sm_remove_qualifier_name (db_get_class_name (class_obj)));
+
+  /* describe_class () leaves out a part of a column, such as NOT NULL, when it fails in the middle of it.
+   * The head is the form of object_printer::describe_class () and class_description::init (); if it changes,
+   * do_supplemental_statement () logs the user's text at the end of the statement again, after the rows */
+  if (er_errid () != NO_ERROR || class_text.len () == 0
+      || strncmp (class_text.get_buffer (), head.get_buffer (), head.len ()) != 0)
+    {
+      return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+    }
+
+  /* describe_class () prints the class name without the owner; the DDL names the owner, as a consumer may run it
+   * as another user */
+  string_buffer ddl_text;
+  ddl_text ("%s%s%s", create_table, qualified_name.get_buffer (), class_text.get_buffer () + head.len ());
+
+  /* a consumer runs the text: if a part of the printer makes text that the parser cannot read, the end of the
+   * statement logs the user's text instead of a broken DDL. This does not catch an error of a later step, such as
+   * the coercion of a default value */
+  PARSER_CONTEXT *check_parser = parser_create_parser ();
+  if (check_parser == NULL)
+    {
+      return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+    }
+  PT_NODE **check_stmts = parser_parse_string (check_parser, ddl_text.get_buffer ());
+  bool is_readable = (check_stmts != NULL && check_stmts[0] != NULL && check_parser->statement_number == 1
+		      && !pt_has_error (check_parser));
+  parser_free_parser (check_parser);
+  if (!is_readable)
+    {
+      return ER_FAILED;
+    }
+
+  return log_supplement_statement (CDC_CREATE, CDC_TABLE, ws_oid (class_obj), &null_oid, ddl_text.get_buffer ());
+}
+
+/*
+ * do_supplemental_create_select_table () - Logs the CDC DDL of CREATE TABLE ... AS SELECT before its rows are inserted
+ *   return: none
+ *   node(in/out): CREATE statement; info.create_entity.cdc_ddl_logged is set when the DDL is logged
+ *   class_obj(in): the new class
+ *
+ * Note: do_supplemental_statement () logs the DDL at the end of the statement, which puts it after the INSERT items
+ *       of the rows. This logs it here instead, as CREATE TABLE text made from the class: the user's text has
+ *       AS SELECT, and a consumer that runs it would insert the rows that it also gets as INSERT items.
+ *       The indexes of the statement do not exist yet and are logged one by one after they are created,
+ *       by do_supplemental_create_select_index (). If do_create_entity () fails after this and rolls back to its
+ *       savepoint, it logs DROP TABLE by do_supplemental_create_select_rollback (); a failure after
+ *       do_create_entity (), such as of the statement replication of HA, does not.
+ *       If the text cannot be made, read back by the parser or logged, or an index of the statement has no name,
+ *       cdc_ddl_logged stays 0 and
+ *       the end of the statement logs the user's text. The error of this does not change the error of the statement.
+ */
+static void
+do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj)
+{
+  int error = NO_ERROR;
+
+  assert (node != NULL && node->node_type == PT_CREATE_ENTITY);
+  assert (class_obj != NULL);
+
+  if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) != 1 || node->sql_user_text == NULL
+      || node->sql_user_text_len == 0)
+    {
+      /* do_supplemental_statement () does not log it either */
+      return;
+    }
+
+  for (const PT_NODE * create_index = node->info.create_entity.create_index; create_index != NULL;
+       create_index = create_index->next)
+    {
+      if (create_index->info.index.index_name == NULL)
+	{
+	  /* the grammar does not make an index of CREATE TABLE without a name: attr_index_def requires it, and
+	   * attr_constraint_def gives UNIQUE its CONSTRAINT name and rejects one with neither; this is only a guard, as
+	   * the server would name it and the CREATE INDEX text could not carry the name */
+	  return;
+	}
+    }
+
+  er_stack_push ();
+  try
+  {
+    error = do_supplemental_create_select_table_text (class_obj);
+  }
+  catch (const std::bad_alloc &)
+  {
+    /* string_buffer allocates by new; the end of the statement logs the user's text instead */
+    error = ER_OUT_OF_VIRTUAL_MEMORY;
+  }
+  if (error == NO_ERROR)
+    {
+      node->info.create_entity.cdc_ddl_logged = 1;
+    }
+  else
+    {
+      er_log_debug (ARG_FILE_LINE, "CDC: CREATE TABLE of CREATE ... AS SELECT is logged at the end of the statement:"
+		    " error %d\n", error);
+    }
+  er_stack_pop ();
+}
+
+/*
+ * do_supplemental_create_select_index () - Logs the CDC DDL of an index of CREATE TABLE ... AS SELECT
+ *   return: none
+ *   parser(in): Parser context
+ *   create_index(in): CREATE INDEX node of the statement, already created
+ *   class_obj(in): the new class
+ *
+ * Note: Called after the index is created, which is after the rows are inserted, in the order of the statement.
+ *       The error of this does not change the error of the statement.
+ */
+static void
+do_supplemental_create_select_index (PARSER_CONTEXT * parser, PT_NODE * create_index, DB_OBJECT * class_obj)
+{
+  SM_CLASS_CONSTRAINT *cons = NULL;
+  OID index_oid = OID_INITIALIZER;
+  const char *index_name = NULL;
+  char *text = NULL;
+  int error = NO_ERROR;
+
+  assert (create_index->node_type == PT_CREATE_INDEX);
+  /* do_supplemental_create_select_table () did not log the table otherwise */
+  assert (create_index->info.index.index_name != NULL);
+
+  er_stack_push ();
+
+  index_name = create_index->info.index.index_name->info.name.original;
+
+  /* the index is resolved by its constraint name, as do_supplemental_statement () does for CREATE INDEX */
+  cons = classobj_find_constraint_by_name (sm_class_constraints (class_obj), index_name);
+  if (cons != NULL)
+    {
+      memcpy (&index_oid, &cons->index_btid, sizeof (OID));
+    }
+
+  text = parser_print_tree (parser, create_index);
+  if (text == NULL)
+    {
+      error = ER_FAILED;
+    }
+  else
+    {
+      error = log_supplement_statement (CDC_CREATE, CDC_INDEX, ws_oid (class_obj), &index_oid, text);
+    }
+
+  if (error != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE, "CDC: CREATE INDEX %s of CREATE ... AS SELECT is not logged: error %d\n",
+		    index_name, error);
+    }
+  er_stack_pop ();
+}
+
+/*
+ * do_supplemental_create_select_rollback () - Logs DROP TABLE for CREATE TABLE ... AS SELECT that fails after
+ *                                             do_supplemental_create_select_table () logged its DDL
+ *   return: none
+ *   node(in/out): CREATE statement; info.create_entity.cdc_ddl_logged is cleared
+ *   class_obj(in): the new class, before the rollback to the savepoint of the statement
+ *
+ * Note: The rollback to the savepoint removes the table, but not the CDC items logged before it. DROP TABLE after
+ *       them leaves a consumer without the table, as the database is.
+ */
+static void
+do_supplemental_create_select_rollback (PT_NODE * node, DB_OBJECT * class_obj)
+{
+  int error = NO_ERROR;
+
+  assert (node->info.create_entity.cdc_ddl_logged);
+  node->info.create_entity.cdc_ddl_logged = 0;
+
+  er_stack_push ();
+
+  try
+  {
+    string_buffer qualified_name;
+    error = do_supplemental_create_select_name (class_obj, qualified_name);
+    if (error == NO_ERROR)
+      {
+	string_buffer drop_text;
+	drop_text ("DROP TABLE %s", qualified_name.get_buffer ());
+
+	error = log_supplement_statement (CDC_DROP, CDC_TABLE, ws_oid (class_obj), ws_oid (class_obj),
+					  drop_text.get_buffer ());
+      }
+  }
+  catch (const std::bad_alloc &)
+  {
+    /* string_buffer allocates by new; the error of the statement is kept below */
+    error = ER_OUT_OF_VIRTUAL_MEMORY;
+  }
+
+  if (error != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE, "CDC: DROP TABLE for the failed CREATE ... AS SELECT is not logged: error %d\n",
+		    error);
+    }
+  er_stack_pop ();
+}
+#endif /* CS_MODE */
+
 /*
  * do_create_entity() - Creates a new class/vclass
  *   return: Error code if the class/vclass is not created
@@ -10533,6 +11263,9 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
 
   CHECK_MODIFICATION_ERROR ();
+
+  /* a prepared statement can run again; only this run sets it */
+  node->info.create_entity.cdc_ddl_logged = 0;
 
   tbl_opt_charset = tbl_opt_coll = cs_node = coll_node = NULL;
   tbl_opt_comment = comment_node = NULL;
@@ -11045,6 +11778,11 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 
   if (create_select)
     {
+#if defined (CS_MODE)
+      /* the CDC DDL goes before the INSERT items of the rows */
+      do_supplemental_create_select_table (node, class_obj);
+#endif /* CS_MODE */
+
       error =
 	execute_create_select_query (parser, class_name, create_select, node->info.create_entity.create_select_action,
 				     query_columns, node);
@@ -11086,6 +11824,13 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  goto error_exit;
 	}
+
+#if defined (CS_MODE)
+      if (node->info.create_entity.cdc_ddl_logged)
+	{
+	  do_supplemental_create_select_index (parser, create_index, class_obj);
+	}
+#endif /* CS_MODE */
     }
 
   return error;
@@ -11102,6 +11847,13 @@ error_exit:
     }
   if (do_rollback_on_error && error != ER_LK_UNILATERALLY_ABORTED)
     {
+#if defined (CS_MODE)
+      if (node->info.create_entity.cdc_ddl_logged)
+	{
+	  /* before the rollback, while the class is there */
+	  do_supplemental_create_select_rollback (node, class_obj);
+	}
+#endif /* CS_MODE */
       tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CREATE_ENTITY);
     }
 
@@ -14672,7 +15424,7 @@ check_att_chg_allowed (const char *att_name, const PT_TYPE_ENUM t, const SM_ATTR
   /* NOT NULL : gaining is not always allowed */
   if (is_att_prop_set (attr_chg_prop->p[P_NOT_NULL], ATT_CHG_PROPERTY_GAINED))
     {
-      if (t == PT_TYPE_BLOB || t == PT_TYPE_CLOB)
+      if (PT_IS_LOB_FAMILY_TYPE (t))
 	{
 	  error = ER_SM_NOT_NULL_NOT_ALLOWED;
 	  *new_attempt = false;
@@ -15497,6 +16249,7 @@ get_hard_default_for_type (PT_TYPE_ENUM type)
 
     case PT_TYPE_CHAR:
     case PT_TYPE_VARCHAR:
+    case PT_TYPE_CLOB:
       return empty_str;
 
     case PT_TYPE_SET:
@@ -15506,6 +16259,7 @@ get_hard_default_for_type (PT_TYPE_ENUM type)
 
     case PT_TYPE_BIT:
     case PT_TYPE_VARBIT:
+    case PT_TYPE_BLOB:
       return empty_bit;
     case PT_TYPE_LOGICAL:
     case PT_TYPE_NONE:
@@ -15517,8 +16271,8 @@ get_hard_default_for_type (PT_TYPE_ENUM type)
     case PT_TYPE_MIDXKEY:
     case PT_TYPE_COMPOUND:
     case PT_TYPE_RESULTSET:
-    case PT_TYPE_BLOB:
-    case PT_TYPE_CLOB:
+    case PT_TYPE_BFILE:
+    case PT_TYPE_CFILE:
     case PT_TYPE_ELO:
       return NULL;
     case PT_TYPE_JSON:
@@ -16007,6 +16761,259 @@ do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_
     }
 
   return error;
+}
+
+/*
+ * do_adds_instance_attribute() - check whether an attribute definition list adds an instance attribute
+ *   return: true if any definition is neither a class nor a shared attribute
+ *   attr_def_list(in): attribute definitions of ALTER ... ADD
+ */
+static bool
+do_adds_instance_attribute (PT_NODE * attr_def_list)
+{
+  PT_NODE *def;
+
+  for (def = attr_def_list; def != NULL; def = def->next)
+    {
+      if (def->node_type == PT_ATTR_DEF && def->info.attr_def.attr_type != PT_META_ATTR
+	  && def->info.attr_def.attr_type != PT_SHARED)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * do_check_force_inline_rows_fit_in_hierarchy() - check that every row of a class, and of every class under it,
+ *						    that has a STORAGE FORCE_INLINE column still fits under the
+ *						    latest schema, without rewriting any row
+ *   return: Error code
+ *   parser(in): Parser context
+ *   class_mop(in): the class
+ *   checked(in/out): classes already visited; a class reached through more than one superclass is checked once.
+ *		      The caller frees it with ml_free ().
+ *
+ *  Note: ADD COLUMN calls this. The other DDLs that widen a class without rewriting its rows scan only the classes
+ *	  that grow (do_check_force_inline_rows_of_widened_classes). See do_check_force_inline_rows_fit for which
+ *	  classes are scanned.
+ */
+static int
+do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, DB_OBJLIST ** checked)
+{
+  SM_CLASS *smclass = NULL;
+  DB_OBJLIST *user;
+  int error = NO_ERROR;
+  int added = 0;
+  int au_save;
+
+  error = ml_add (checked, class_mop, &added);
+  if (error != NO_ERROR || !added)
+    {
+      return error;
+    }
+
+  AU_SAVE_AND_DISABLE (au_save);
+  error = au_fetch_class_by_classmop (class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+  AU_RESTORE (au_save);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  error = do_check_force_inline_rows_fit (parser, class_mop, smclass);
+
+  for (user = smclass->users; user != NULL && error == NO_ERROR; user = user->next)
+    {
+      error = do_check_force_inline_rows_fit_in_hierarchy (parser, user->op, checked);
+    }
+
+  return error;
+}
+
+/*
+ * do_check_force_inline_rows_fit() - check that every row of one class that has a STORAGE FORCE_INLINE column still
+ *				       fits under the latest schema, without rewriting any row
+ *   return: Error code; ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE for a row that no longer fits
+ *   parser(in): Parser context
+ *   class_mop(in): the class
+ *   smclass(in): the class, fetched
+ *
+ *  Note: Only a class with a FORCE_INLINE column is scanned, because such a value can never move to OOS and so
+ *	  a large one is the usual cause of a row that cannot grow. A row of another class can also be left unable
+ *	  to grow: variable-length values of OR_OOS_INLINE_SIZE bytes or less, and OOS stubs, also stay in the row.
+ *	  Such rows are not looked for, to keep such a DDL on a class without FORCE_INLINE from reading every row.
+ *	  The fixed-length part is checked against the limit when the schema changes (check_min_record_size).
+ */
+static int
+do_check_force_inline_rows_fit (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * smclass)
+{
+  SM_ATTRIBUTE *att;
+  HFID *hfid;
+
+  hfid = sm_ch_heap ((MOBJ) smclass);
+  if (smclass->class_type != SM_CLASS_CT || hfid == NULL || HFID_IS_NULL (hfid))
+    {
+      return NO_ERROR;
+    }
+
+  for (att = smclass->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (att->flags & SM_ATTFLAG_OOS_FORCE_INLINE)
+	{
+	  /* the check lays out the whole row with the latest representation; the attribute id is not used */
+	  return do_run_upgrade_instances_domain (parser, ws_oid (class_mop), att->id, true);
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_alter_may_widen_instance_attributes() - check whether an ALTER clause can widen the instance attributes of the
+ *					      class, or of a class under it, without rewriting their rows
+ *   return: true if it can
+ *   alter(in): the ALTER clause
+ *
+ *  Note: ADD SUPERCLASS adds inherited attributes. DROP SUPERCLASS, INHERIT (a resolution, alone or attached to
+ *	  another clause), and DROP or RENAME of an attribute that a class under this one inherits through a
+ *	  resolution can make that class resolve the name to a wider attribute of another superclass. ADD COLUMN runs
+ *	  its own check for its new columns, but an INHERIT attached to it is installed after that check, so ADD with a
+ *	  resolution is checked here too. CHANGE/MODIFY rewrites the rows (do_check_rows_fit_in_hierarchy).
+ */
+static bool
+do_alter_may_widen_instance_attributes (const PT_NODE * alter)
+{
+  switch (alter->info.alter.code)
+    {
+    case PT_ADD_SUPCLASS:
+    case PT_DROP_SUPCLASS:
+    case PT_RENAME_RESOLUTION:
+    case PT_DROP_ATTR_MTHD:
+    case PT_RENAME_ATTR_MTHD:
+      return true;
+
+    case PT_ADD_ATTR_MTHD:
+      /* ADD COLUMN checks its new columns itself, before an attached INHERIT is installed */
+      return alter->info.alter.super.resolution_list != NULL;
+
+    case PT_DROP_RESOLUTION:
+      return false;
+
+    default:
+      return alter->info.alter.super.resolution_list != NULL;
+    }
+}
+
+/*
+ * do_save_min_record_sizes() - save the smallest record size of a class and of every class under it
+ *   return: Error code
+ *   class_mop(in): the class
+ *   sizes(in/out): the saved sizes; a class already in it is not added again. The caller frees it with
+ *		    do_free_min_record_sizes (), also on an error.
+ *
+ *  Note: The sizes are taken from the installed classes, so call this before the DDL installs the new ones and pass
+ *	  the result to do_check_force_inline_rows_of_widened_classes () after it.
+ */
+static int
+do_save_min_record_sizes (MOP class_mop, DO_MIN_RECORD_SIZE ** sizes)
+{
+  SM_CLASS *smclass = NULL;
+  DO_MIN_RECORD_SIZE *entry;
+  DB_OBJLIST *user;
+  int error = NO_ERROR;
+  int au_save;
+
+  for (entry = *sizes; entry != NULL; entry = entry->next)
+    {
+      if (entry->class_mop == class_mop)
+	{
+	  return NO_ERROR;
+	}
+    }
+
+  AU_SAVE_AND_DISABLE (au_save);
+  error = au_fetch_class_by_classmop (class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+  AU_RESTORE (au_save);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  entry = (DO_MIN_RECORD_SIZE *) malloc (sizeof (DO_MIN_RECORD_SIZE));
+  if (entry == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DO_MIN_RECORD_SIZE));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  entry->class_mop = class_mop;
+  entry->size = sm_min_record_size (smclass->attributes);
+  entry->next = *sizes;
+  *sizes = entry;
+
+  for (user = smclass->users; user != NULL && error == NO_ERROR; user = user->next)
+    {
+      error = do_save_min_record_sizes (user->op, sizes);
+    }
+
+  return error;
+}
+
+/*
+ * do_check_force_inline_rows_of_widened_classes() - do_check_force_inline_rows_fit for every class whose smallest
+ *						      record size grew since do_save_min_record_sizes ()
+ *   return: Error code; ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE for a row that no longer fits
+ *   parser(in): Parser context
+ *   sizes(in): the sizes saved before the DDL
+ *
+ *  Note: A DDL that only re-resolves or adds inherited attributes does not rewrite the rows of the classes it
+ *	  widens, as ADD COLUMN does not. A class whose smallest record does not grow is not scanned, nor is a class
+ *	  the DDL dropped.
+ */
+static int
+do_check_force_inline_rows_of_widened_classes (PARSER_CONTEXT * parser, DO_MIN_RECORD_SIZE * sizes)
+{
+  SM_CLASS *smclass;
+  DO_MIN_RECORD_SIZE *entry;
+  int error = NO_ERROR;
+  int au_save;
+
+  for (entry = sizes; entry != NULL && error == NO_ERROR; entry = entry->next)
+    {
+      if (WS_IS_DELETED (entry->class_mop))
+	{
+	  continue;
+	}
+
+      smclass = NULL;
+      AU_SAVE_AND_DISABLE (au_save);
+      error = au_fetch_class_by_classmop (entry->class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+      AU_RESTORE (au_save);
+      if (error == NO_ERROR && sm_min_record_size (smclass->attributes) > entry->size)
+	{
+	  error = do_check_force_inline_rows_fit (parser, entry->class_mop, smclass);
+	}
+    }
+
+  return error;
+}
+
+/*
+ * do_free_min_record_sizes() - free the sizes saved by do_save_min_record_sizes ()
+ *   return: none
+ *   sizes(in): the sizes, may be NULL
+ */
+static void
+do_free_min_record_sizes (DO_MIN_RECORD_SIZE * sizes)
+{
+  DO_MIN_RECORD_SIZE *next;
+
+  for (; sizes != NULL; sizes = next)
+    {
+      next = sizes->next;
+      free (sizes);
+    }
 }
 
 /*

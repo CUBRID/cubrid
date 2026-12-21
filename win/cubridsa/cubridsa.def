@@ -601,6 +601,7 @@ EXPORTS
     db_query_execute_immediate
     db_query_first_tuple
     db_query_format_attr_name
+    db_query_format_attribute
     db_query_format_class_name
     db_query_format_col_type
     db_query_format_domain

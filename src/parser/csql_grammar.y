@@ -217,6 +217,9 @@ static bool parser_si_tran_id = false;
 
 /* check the condition that the statment is not able to be prepared */
 static bool parser_cannot_prepare = false;
+/* a statement blocked only by LOB FROM_FILE sources may still prepare as a direct-source DML */
+static bool parser_has_internal_lob_file_prepare_blocker = false;
+static bool parser_has_other_prepare_blocker = false;
 
 /* check the condition that the result of a query is not able to be cached */
 static bool parser_cannot_cache = false;
@@ -469,6 +472,8 @@ void _push_msg (int code, int line);
 void pop_msg (void);
 
 char *g_query_string;
+/* end of the IF that starts the condition of the CREATE TRIGGER being parsed */
+static int g_trigger_condition_text_start;
 int g_query_string_pos;
 int g_query_string_len;
 int g_original_buffer_len;
@@ -1178,6 +1183,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token BIT_LENGTH
 %token BITSHIFT_LEFT
 %token BITSHIFT_RIGHT
+%token BFILE_
 %token BLOB_
 %token BOOLEAN_
 %token BOTH_
@@ -1195,6 +1201,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token CHECK
 %token CLASS
 %token CLASSES
+%token CFILE_
 %token CLOB_
 %token COALESCE
 %token COLLATE
@@ -1572,6 +1579,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> CHARSET
 %token <cptr> CHR
 %token <cptr> CLOB_TO_CHAR
+%token <cptr> CFILE_TO_CHAR
 %token <cptr> CLOSE
 %token <cptr> COLLATION
 %token <cptr> COLUMNS
@@ -1785,6 +1793,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> WEEK
 %token <cptr> WITHIN
 %token <cptr> WORKSPACE
+%token <cptr> WRITESET
 
 
 %token <cptr> IdName
@@ -1979,6 +1988,9 @@ stmt
 			    node->flag.si_datetime = (parser_si_datetime == true) ? 1 : 0;
 			    node->flag.si_tran_id = (parser_si_tran_id == true) ? 1 : 0;
 			    node->flag.cannot_prepare = (parser_cannot_prepare == true) ? 1 : 0;
+			    node->flag.cannot_prepare_only_internal_lob_file =
+			      (parser_cannot_prepare && parser_has_internal_lob_file_prepare_blocker
+			       && !parser_has_other_prepare_blocker) ? 1 : 0;
 			  }
 
 			parser_restore_si_datetime ();
@@ -2965,6 +2977,29 @@ create_stmt
 			    node->info.create_trigger.action_time = $13;
 			    node->info.create_trigger.trigger_action = $14;
 			    node->info.create_trigger.comment = $15;
+			    if ($10 != NULL)
+			      {
+				node->info.create_trigger.condition_text_start = g_trigger_condition_text_start;
+				node->info.create_trigger.condition_text_end = @10.buffer_pos;
+			      }
+			    node->info.create_trigger.action_text_start = @13.buffer_pos;
+			    node->info.create_trigger.action_text_end = @14.buffer_pos;
+			    if (this_parser->original_buffer != NULL)
+			      {
+				node->info.create_trigger.text = this_parser->original_buffer;
+				node->info.create_trigger.text_base = 0;
+			      }
+			    else if (this_parser->file != NULL)
+			      {
+				/* read from a file: the positions are those of the file */
+				int text_base = ($10 != NULL) ? g_trigger_condition_text_start : @13.buffer_pos;
+
+				if (text_base > 0 && @14.buffer_pos > text_base)
+				  {
+				    node->info.create_trigger.text = pt_read_input_file (text_base, @14.buffer_pos);
+				    node->info.create_trigger.text_base = text_base;
+				  }
+			      }
 			  }
 
 			$$ = node;
@@ -5138,15 +5173,20 @@ stats_option
                 }}
         | unsigned_integer BUCKETS
                 {{
-                        int bcnt = $1->info.value.data_value.i;
+                        /* the count travels shifted left by 8 in an int (stats_option_list), which bounds it at
+                         * 0x7FFFFF. A literal past INTEGER is a BIGINT or a NUMERIC whose data_value.i is not its
+                         * value, and a count out of range is the user's mistake: both are errors, not a quietly
+                         * different number of buckets. */
+                        int bcnt = 0;
 
-                        if (bcnt < 1)
+                        if ($1->type_enum != PT_TYPE_INTEGER || $1->info.value.data_value.i < 1
+                            || $1->info.value.data_value.i > 0x7FFFFF)
                           {
-                            bcnt = 1;
+                            PT_ERRORf (this_parser, $1, "The number of BUCKETS must be between 1 and %d.", 0x7FFFFF);
                           }
-                        else if (bcnt > 0x7FFFFF)
+                        else
                           {
-                            bcnt = 0x7FFFFF;
+                            bcnt = $1->info.value.data_value.i;
                           }
                         $$ = (bcnt << 8);
                 }}
@@ -7760,6 +7800,10 @@ show_type
 		{{
 			$$ = SHOWSTMT_THREADS;
 		}}
+	| WRITESET STATUS
+		{{
+			$$ = SHOWSTMT_WRITESET_STATUS;
+		}}
 	;
 
 show_type_of_like
@@ -9172,6 +9216,7 @@ call_stmt
 			  }
 
 			parser_cannot_prepare = true;
+			parser_has_other_prepare_blocker = true;
 			parser_cannot_cache = true;
 
 			$$ = node;
@@ -11506,6 +11551,7 @@ opt_if_trigger_condition
 	| IF trigger_condition
 		{{
 			$$ = $2;
+			g_trigger_condition_text_start = @1.buffer_pos;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
 	;
@@ -14893,6 +14939,19 @@ opt_orderby_clause
 						|| (pt_str_compare_print (n_expr_str, c_str) == 0
 						    && (is_col = true)))
 					      {
+						if (is_col && !is_alias && this_parser->flag.is_parsing_static_sql
+						    && stmt->node_type == PT_SELECT
+						    && stmt->info.query.all_distinct != PT_DISTINCT && n->node_type != PT_NAME
+						    && n->node_type != PT_DOT_)
+						  {
+						    /* a PL/CSQL variable in the expression is not known yet, and it must be replaced in the text of
+						     * the static SQL (see pt_collect_static_sql_edits ()): the expression is matched with the select
+						     * list after name resolution (see pt_check_order_by ()), which adds it as a hidden column if it
+						     * does not match. Not with DISTINCT or a set operation, where a hidden column is not allowed, nor
+						     * for a single name or a record field (a.b), which may be a PL/CSQL variable: replaced by the
+						     * position, the text edits fail to be verified and the tree is printed instead */
+						    continue;
+						  }
 						if (found_star)
 						  {
 						    temp = parser_copy_tree (this_parser, col);
@@ -15012,6 +15071,15 @@ limit_factor
                                 node->type_enum = PT_TYPE_NONE;
 
                                 PARSER_SAVE_ERR_CONTEXT (node, @$.buffer_pos)
+
+                                /* the text edits replace it with "?:N" (see pt_collect_static_sql_edits ()) */
+                                if (pt_record_static_sql_host_var (this_parser, node->info.host_var.index,
+                                                                   $1->buffer_pos, node->info.host_var.label)
+                                    != NO_ERROR)
+                                  {
+                                    PT_ERRORm (this_parser, node, MSGCAT_SET_PARSER_SEMANTIC,
+                                               MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+                                  }
                               }
 
                             parser_free_node(this_parser, $1);
@@ -16376,6 +16444,16 @@ reserved_func
 		{ pop_msg(); }
 		{{
 			PT_NODE *node = parser_make_expression (this_parser, PT_CLOB_TO_CHAR, $4, $5, NULL);
+			PICE (node);
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| CFILE_TO_CHAR
+		{ push_msg(MSGCAT_SYNTAX_INVALID_CFILE_TO_CHAR); }
+	  '(' expression_ opt_using_charset ')'
+		{ pop_msg(); }
+		{{
+			PT_NODE *node = parser_make_expression (this_parser, PT_CFILE_TO_CHAR, $4, $5, NULL);
 			PICE (node);
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
@@ -17873,6 +17951,7 @@ generic_function_id
 			      }
 
 			    parser_cannot_prepare = true;
+			    parser_has_other_prepare_blocker = true;
 			    parser_cannot_cache = true;
 			  }
 
@@ -19679,16 +19758,48 @@ primitive_type
 			    parser_free_node (this_parser, coll_node);
 			  }
 		}}
-	| BLOB_ opt_internal_external
+	| BFILE_ opt_internal_external
 		{{
 			container_2 ctn;
-			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_BLOB), NULL);
+			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_BFILE), NULL);
 			$$ = ctn;
 		}}
-	| CLOB_ opt_internal_external
+	| CFILE_ opt_internal_external
 		{{
 			container_2 ctn;
-			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CLOB), NULL);
+			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CFILE), NULL);
+			$$ = ctn;
+		}}
+	| BLOB_
+		{{
+			/* BLOB: precision is the literal cap (DB_MAX_LOB_PRECISION bits); a stored value goes up to
+			 * DB_MAX_INTERNAL_LOB_LENGTH through BLOB_FROM_FILE/BFILE_TO_BLOB or a driver stream.
+			 * codeset / collation slots are not used — mirrors BFILE/CFILE.
+			 * Server uses LANG_SYS_CODESET (createdb codeset) at runtime. */
+			container_2 ctn;
+			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
+			if (dt)
+			  {
+			    dt->type_enum = PT_TYPE_BLOB;
+			    dt->info.data_type.precision = DB_MAX_LOB_PRECISION;
+			  }
+			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_BLOB), dt);
+			$$ = ctn;
+		}}
+	| CLOB_
+		{{
+			/* CLOB: precision is the literal cap (DB_MAX_LOB_PRECISION bytes); a stored value goes up to
+			 * DB_MAX_INTERNAL_LOB_LENGTH through CLOB_FROM_FILE/CFILE_TO_CLOB or a driver stream.
+			 * codeset / collation slots are not used — mirrors BFILE/CFILE.
+			 * Server uses LANG_SYS_CODESET (createdb codeset) at runtime. */
+			container_2 ctn;
+			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
+			if (dt)
+			  {
+			    dt->type_enum = PT_TYPE_CLOB;
+			    dt->info.data_type.precision = DB_MAX_LOB_PRECISION;
+			  }
+			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CLOB), dt);
 			$$ = ctn;
 		}}
 	| class_name opt_identity
@@ -21062,6 +21173,7 @@ identifier
 	| CHARSET                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CHR                    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CLOB_TO_CHAR           {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| CFILE_TO_CHAR          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CLOSE                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COLLATION              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COLUMNS                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
@@ -21270,6 +21382,7 @@ identifier
 	| WEEK                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| WITHIN                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| WORKSPACE              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }} 
+	| WRITESET               {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 /*}}}*/
 	;
 
@@ -23006,7 +23119,9 @@ dblink_column_definition
                         node->data_type = dt = CONTAINER_AT_1 ($2);
                         node->info.attr_def.attr_name = $1;
 
-                        if (typ == PT_TYPE_BLOB || typ == PT_TYPE_CLOB || typ == PT_TYPE_OBJECT || typ == PT_TYPE_ENUMERATION)
+                        if (typ == PT_TYPE_BFILE || typ == PT_TYPE_CFILE
+                            || typ == PT_TYPE_BLOB || typ == PT_TYPE_CLOB
+                            || typ == PT_TYPE_OBJECT || typ == PT_TYPE_ENUMERATION)
                           {
                                 PT_ERRORmf (this_parser, node, MSGCAT_SET_PARSER_SEMANTIC,
 					     MSGCAT_SEMANTIC_DBLINK_NOT_SUPPORTED_TYPE, pt_show_type_enum (typ));
@@ -23447,18 +23562,26 @@ parser_restore_si_tran_id ()
 }
 
 static int parser_cannot_prepare_saved;
+static int parser_has_internal_lob_file_prepare_blocker_saved;
+static int parser_has_other_prepare_blocker_saved;
 
 static void
 parser_save_and_set_cannot_prepare (bool value)
 {
   parser_cannot_prepare_saved = parser_cannot_prepare;
+  parser_has_internal_lob_file_prepare_blocker_saved = parser_has_internal_lob_file_prepare_blocker;
+  parser_has_other_prepare_blocker_saved = parser_has_other_prepare_blocker;
   parser_cannot_prepare = value;
+  parser_has_internal_lob_file_prepare_blocker = false;
+  parser_has_other_prepare_blocker = value;
 }
 
 static void
 parser_restore_cannot_prepare ()
 {
   parser_cannot_prepare = parser_cannot_prepare_saved;
+  parser_has_internal_lob_file_prepare_blocker = parser_has_internal_lob_file_prepare_blocker_saved;
+  parser_has_other_prepare_blocker = parser_has_other_prepare_blocker_saved;
 }
 
 static int parser_wjc_stack_default[STACK_SIZE];
@@ -24504,6 +24627,11 @@ parser_main (PARSER_CONTEXT * parser)
       /* record parser_input_host_index into parser->host_var_count for later use;
 	 e.g. parser_set_host_variables(), auto-parameterized query */
       parser->host_var_count = parser_input_host_index;
+      if (parser->static_sql_host_vars != NULL && parser->host_var_count > 0
+          && pt_record_static_sql_host_var (parser, parser->host_var_count - 1, -1, NULL) != NO_ERROR)
+        {
+          PT_ERRORm (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+        }
       if (parser->host_var_count > 0)
 	{
 	  /* allocate place holder for host variables */
@@ -24716,6 +24844,7 @@ parser_keyword_func (const char *name, PT_NODE * args)
 	}
       parser_cannot_cache = true;
       parser_cannot_prepare = true;
+      parser_has_other_prepare_blocker = true;
       return parser_make_expression (this_parser, key->op, NULL, NULL, NULL);
 
     case PT_SYS_GUID:
@@ -25303,11 +25432,20 @@ parser_keyword_func (const char *name, PT_NODE * args)
       return parser_make_expression (this_parser, key->op, a1, a2,
 				     parser_make_date_lang (c, a3));
 
+    case PT_BIT_TO_BFILE:
     case PT_BIT_TO_BLOB:
+    case PT_CHAR_TO_BFILE:
+    case PT_CHAR_TO_CFILE:
     case PT_CHAR_TO_BLOB:
     case PT_CHAR_TO_CLOB:
+    case PT_BFILE_LENGTH:
+    case PT_CFILE_LENGTH:
     case PT_BLOB_LENGTH:
     case PT_CLOB_LENGTH:
+    case PT_BFILE_TO_BLOB:
+    case PT_BLOB_TO_BFILE:
+    case PT_CFILE_TO_CLOB:
+    case PT_CLOB_TO_CFILE:
       if (c != 1)
 	{
 	  return NULL;
@@ -25318,17 +25456,17 @@ parser_keyword_func (const char *name, PT_NODE * args)
          a2 = parser_new_node (this_parser, PT_VALUE);
          if (a2)
          {
-         if (key->op == PT_BIT_TO_BLOB ||
-         key->op == PT_CHAR_TO_BLOB)
+         if (key->op == PT_BIT_TO_BFILE ||
+         key->op == PT_CHAR_TO_BFILE)
          {
-         a2->type_enum = PT_TYPE_BLOB;
+         a2->type_enum = PT_TYPE_BFILE;
          }
-         else if (key->op == PT_CHAR_TO_CLOB)
+         else if (key->op == PT_CHAR_TO_CFILE)
          {
-         a2->type_enum = PT_TYPE_CLOB;
+         a2->type_enum = PT_TYPE_CFILE;
          }
-         else if (key->op == PT_BLOB_LENGTH ||
-         key->op == PT_CLOB_LENGTH)
+         else if (key->op == PT_BFILE_LENGTH ||
+         key->op == PT_CFILE_LENGTH)
          {
          a2->type_enum = PT_TYPE_BIGINT;
          }
@@ -25336,6 +25474,7 @@ parser_keyword_func (const char *name, PT_NODE * args)
        */
       return parser_make_expression (this_parser, key->op, a1, NULL, NULL);
 
+    case PT_BFILE_TO_BIT:
     case PT_BLOB_TO_BIT:
       if (c != 1)
 	{
@@ -25345,6 +25484,8 @@ parser_keyword_func (const char *name, PT_NODE * args)
       a1 = args;
       return parser_make_expression (this_parser, key->op, a1, NULL, NULL);
 
+    case PT_BFILE_FROM_FILE:
+    case PT_CFILE_FROM_FILE:
     case PT_BLOB_FROM_FILE:
     case PT_CLOB_FROM_FILE:
       if (c != 1)
@@ -25359,19 +25500,29 @@ parser_keyword_func (const char *name, PT_NODE * args)
 	  a2 = parser_new_node (this_parser, PT_VALUE);
 	  if (a2)
 	    {
-	      if (key->op == PT_BLOB_FROM_FILE)
+	      if (key->op == PT_BFILE_FROM_FILE)
 		{
-		  a2->type_enum = PT_TYPE_BLOB;
+		  a2->type_enum = PT_TYPE_BFILE;
 		}
-	      else if (key->op == PT_CLOB_FROM_FILE)
+	      else if (key->op == PT_CFILE_FROM_FILE)
 		{
-		  a2->type_enum = PT_TYPE_CLOB;
+		  a2->type_enum = PT_TYPE_CFILE;
 		}
+              else if (key->op == PT_BLOB_FROM_FILE)
+                {
+                  a2->type_enum = PT_TYPE_BLOB;
+                }
+              else if (key->op == PT_CLOB_FROM_FILE)
+                {
+                  a2->type_enum = PT_TYPE_CLOB;
+                }
 	    }
 
-	  /* Those two functions should be evaluated at the compile time */
+	  /* File sources remain compile-time expressions unless semantic analysis proves that every source is the direct
+	   * value of an Internal LOB DML target. */
 	  parser_cannot_cache = true;
 	  parser_cannot_prepare = true;
+	  parser_has_internal_lob_file_prepare_blocker = true;
 	  node = parser_make_expression (this_parser, key->op, a1, a2, NULL);
 
 	  if (a1->node_type != PT_VALUE || a1->type_enum != PT_TYPE_CHAR)
@@ -26840,7 +26991,11 @@ pt_read_input_file(int start, int end)
 
     int file_pos = ftell(this_parser->file);
 
-    r = fseek(this_parser->file, start, SEEK_SET);
+    // the buffer positions start where the parser started to read the file, which loaddb does after the lines it skips
+    if (this_parser->file_base < 0) {
+        return NULL;
+    }
+    r = fseek(this_parser->file, this_parser->file_base + start, SEEK_SET);
     if (r != 0) {
         return NULL;
     }

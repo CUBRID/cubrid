@@ -64,6 +64,9 @@ struct scancache_list
   PRUNING_SCAN_CACHE scan_cache;
 };
 
+/* range or list partitions ordered by their values (partition.c) */
+typedef struct partition_lookup PARTITION_LOOKUP;
+
 typedef struct pruning_context PRUNING_CONTEXT;
 struct pruning_context
 {
@@ -96,6 +99,11 @@ struct pruning_context
 				 * (partition_prune_for_function ()) */
   xasl_node *row_xasl;		/* the scan pruned per outer row: its values and those of the scans after it are
 				 * not read yet for the row (partition_prune_spec_for_row ()) */
+  const PARTITION_LOOKUP *lookup;	/* CBRD-28861: range or list partitions ordered by their values, or NULL: the
+					 * cache entry's or one built for this context's own partitions */
+  bool owns_lookup;		/* lookup was built for this context, which frees it */
+  int lookup_searches;		/* searches before a context that owns its partitions builds lookup;
+				 * -1: it failed to build one */
 };
 
 extern void partition_init_pruning_context (PRUNING_CONTEXT * pinfo);
@@ -127,11 +135,18 @@ extern int partition_prune_insert (THREAD_ENTRY * thread_p, const OID * class_oi
 				   HEAP_SCANCACHE * scan_cache, PRUNING_CONTEXT * pcontext, int op_type,
 				   OID * pruned_class_oid, HFID * pruned_hfid, OID * superclass_oid,
                                 const heap_pending_record *pending = nullptr);
+extern int partition_prune_insert_attr_info (THREAD_ENTRY * thread_p, const OID * class_oid,
+					     HEAP_CACHE_ATTRINFO * attr_info, PRUNING_CONTEXT * pcontext,
+					     int pruning_type, OID * pruned_class_oid, HFID * pruned_hfid);
 
 extern int partition_load_uncached_pruning_context (THREAD_ENTRY * thread_p, const OID * class_oid,
 						    int *pruning_type, PRUNING_CONTEXT * pinfo);
 extern int partition_check_record_for_partition (PRUNING_CONTEXT * pcontext, const OID * class_oid, RECDES * recdes,
                                                  const heap_pending_record *pending = nullptr);
+extern int partition_find_partition_for_load (PRUNING_CONTEXT * pcontext, RECDES * recdes,
+                                              const heap_pending_record *pending, int first_pos, int *partition_pos);
+extern int partition_find_partition_for_load_attr_info (PRUNING_CONTEXT * pcontext, HEAP_CACHE_ATTRINFO * attr_info,
+							int *partition_pos);
 
 extern int partition_prune_update (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * recdes,
 				   PRUNING_CONTEXT * pcontext, int pruning_type, OID * pruned_class_oid,

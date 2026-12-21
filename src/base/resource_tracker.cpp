@@ -76,7 +76,7 @@ namespace cubbase
   void
   restrack_log (const std::string &str)
   {
-    _er_log_debug (ARG_FILE_LINE, str.c_str ());
+    _er_log_debug (ARG_FILE_LINE, "%s", str.c_str ());
   }
 
 } // namespace cubbase

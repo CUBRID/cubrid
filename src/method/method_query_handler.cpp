@@ -81,6 +81,7 @@ namespace cubmethod
     , m_has_result_set (false)
     , m_is_occupied (false)
     , m_query_id (-1)
+    , m_column_signature (0)
     , m_prepare_info ()
     , m_execute_info ()
     , m_prepare_call_info ()
@@ -216,7 +217,7 @@ namespace cubmethod
       }
     for (const column_info &column : m_prepare_info.column_infos)
       {
-	if (column.db_type == DB_TYPE_NULL || column.db_type == DB_TYPE_VARIABLE)
+	if (db_is_untyped_column_type ((DB_TYPE) column.db_type))
 	  {
 	    return NULL;
 	  }
@@ -297,6 +298,21 @@ namespace cubmethod
 	m_prepare_info.num_markers = get_num_markers ();
 	set_prepare_column_list_info (m_prepare_info.column_infos);
 
+	/* an execution that compiles the statement again compares its result columns with these */
+	if (m_query_result.stmt_type == CUBRID_STMT_SELECT)
+	  {
+	    error = db_get_column_signature (m_session, m_query_result.stmt_id, m_query_result.null_type_column.data (),
+					     (int) m_query_result.null_type_column.size (), &m_column_signature);
+	    if (error != NO_ERROR)
+	      {
+		m_error_ctx.set_error (error, db_error_string (1), __FILE__, __LINE__);
+		m_is_prepared = false;
+	      }
+	  }
+      }
+
+    if (error == NO_ERROR)
+      {
 	m_is_occupied = true;
       }
     else
@@ -317,11 +333,15 @@ namespace cubmethod
       }
 
     std::vector<column_info> column_infos = m_prepare_info.column_infos;
+    std::vector<char> null_type_column = m_query_result.null_type_column;
+    UINT64 column_signature = m_column_signature;
     int error = prepare_in_new_session (m_prepare_flag);
 
     if (error != NO_ERROR)
       {
 	m_prepare_info.column_infos = column_infos;
+	m_query_result.null_type_column = null_type_column;
+	m_column_signature = column_signature;
       }
     else if (has_stmt_result_set (m_query_result.stmt_type)
 	     && !is_same_column_list (column_infos, m_prepare_info.column_infos))
@@ -329,6 +349,8 @@ namespace cubmethod
 	close_and_free_session ();
 	m_is_prepared = false;
 	m_prepare_info.column_infos = column_infos;
+	m_query_result.null_type_column = null_type_column;
+	m_column_signature = column_signature;
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
 	error = ER_QPROC_INVALID_XASLNODE;
       }
@@ -606,8 +628,7 @@ namespace cubmethod
 
 		/* first tuple, store attribute info */
 		column_info c_info = set_column_info (db_type, set_type, scale, precision, charset, attr_name, attr_name,
-						      attr_name, class_name,
-						      false);
+						      attr_name, class_name, attr);
 
 		info.column_infos.push_back (c_info);
 	      }
@@ -816,6 +837,42 @@ namespace cubmethod
 	  {
 	    return error;
 	  }
+      }
+
+    /* a compilation in this execution request is compared with the result columns of the PREPARE, the one of a
+     * session variable statement made here so that it is the one that executes */
+    error = m_session != NULL ? db_compile_before_execution (m_session) : NO_ERROR;
+    if (error == NO_ERROR && m_session != NULL && m_session->column_check == DB_COLUMNS_NEW_COMPILE)
+      {
+	if (m_query_result.stmt_type != CUBRID_STMT_SELECT)
+	  {
+	    m_session->column_check = DB_COLUMNS_NOT_CHECKED;
+	  }
+	else
+	  {
+	    UINT64 signature;
+	    error = db_get_column_signature (m_session, m_query_result.stmt_id, m_query_result.null_type_column.data (),
+					     (int) m_query_result.null_type_column.size (), &signature);
+	    if (error == NO_ERROR)
+	      {
+		m_session->column_check = signature == m_column_signature ? DB_COLUMNS_SAME : DB_COLUMNS_DIFFERENT;
+	      }
+	  }
+      }
+    if (error != NO_ERROR)
+      {
+	m_session->compiled_before_execution = false;
+	m_error_ctx.set_error (error, db_error_string (1), __FILE__, __LINE__);
+	return error;
+      }
+    if (m_session != NULL && m_session->column_check == DB_COLUMNS_DIFFERENT && !qo_need_skip_execution ())
+      {
+	/* as the server refuses a plan a DDL made invalid: the caller prepares the statement again (prepare_retry ()),
+	 * and the session is not kept */
+	close_and_free_session ();
+	m_is_prepared = false;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+	return ER_QPROC_INVALID_XASLNODE;
       }
 
     if (flag & EXEC_RETURN_GENERATED_KEYS)
@@ -1141,7 +1198,7 @@ namespace cubmethod
 		charset = db_domain_codeset (domain);
 	      }
 
-	    if (db_type == DB_TYPE_NULL)
+	    if (db_is_untyped_column_type (db_type))
 	      {
 		m_query_result.null_type_column.push_back (1);
 	      }
@@ -1151,8 +1208,7 @@ namespace cubmethod
 	      }
 
 	    column_info info = set_column_info ((int) db_type, set_type, scale, precision, charset, col_name, written_col_name,
-						attr_name, class_name,
-						(char) db_query_format_is_non_null (col));
+						attr_name, class_name, db_query_format_attribute (col));
 	    infos.push_back (info);
 	    num_cols++;
 	  }
@@ -1179,14 +1235,33 @@ namespace cubmethod
       }
   }
 
+  /*
+   * set_column_info () - write the info of one result column
+   *   return: info of the column
+   *   dbType(in): type of the column
+   *   setType(in): set type of the column
+   *   scale(in): scale of the column
+   *   prec(in): precision of the column
+   *   charset(in): charset of the column
+   *   col_name(in): name of the column, the alias when the column has one
+   *   written_col_name(in): name of the column as written in the select list
+   *   attr_name(in): name of the attribute the column is selected from
+   *   class_name(in): name of the class that owns the attribute
+   *   attr(in): attribute the column is selected from, NULL for an expression
+   *
+   * Behavior:
+   *   - the flags of the column are those of attr
+   *   - a NULL attr gives nullable, those flags off and no default value
+   *
+   * Reason:
+   *   - col_name is the alias when the column has one, so attr is not looked up here by it
+   *   - the caller finds attr once, from the class and attribute name
+   */
   column_info
   query_handler::set_column_info (int dbType, int setType, short scale, int prec, char charset, const char *col_name,
 				  const char *written_col_name, const char *attr_name,
-				  const char *class_name, char is_non_null)
+				  const char *class_name, DB_ATTRIBUTE *attr)
   {
-    DB_OBJECT *class_obj = db_find_class (class_name);
-    DB_ATTRIBUTE *attr = db_get_attribute (class_obj, col_name);
-
     char auto_increment = db_attribute_is_auto_increment (attr);
     char unique_key = db_attribute_is_unique (attr);
     char primary_key = db_attribute_is_primary_key (attr);
@@ -1194,6 +1269,7 @@ namespace cubmethod
     char reverse_unique = db_attribute_is_reverse_unique (attr);
     char foreign_key = db_attribute_is_foreign_key (attr);
     char shared = db_attribute_is_shared (attr);
+    char is_non_null = db_attribute_is_non_null (attr);
 
     std::string col_name_string (col_name ? col_name : "");
     std::string written_col_name_string (written_col_name ? written_col_name : "");
@@ -1209,7 +1285,8 @@ namespace cubmethod
 
     if (er_errid () == ER_OBJ_INVALID_ATTRIBUTE || er_errid () == ER_OBJ_INVALID_ARGUMENTS)
       {
-	// do not check
+	// a column that is no attribute of its class (select class t1 from t1) leaves this error from
+	// db_query_format_attribute
 	er_clear ();
       }
 
