@@ -45,6 +45,8 @@
 #include <unistd.h>
 #include <sys/time.h>
 #include <sys/timeb.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <netinet/tcp.h>
 #endif
 
@@ -625,6 +627,25 @@ ut_get_as_port_name (char *port_name, char *broker_name, int as_id, int len)
       port_name[0] = '\0';
     }
 }
+
+#if !defined(WINDOWS)
+/*
+ * ut_is_valid_unix_socket_path () - check that a socket path fits in sun_path with its null terminator
+ *   return: false if the path is too long. errno is ENAMETOOLONG then
+ *   port_name(in): full path of the socket file
+ */
+bool
+ut_is_valid_unix_socket_path (const char *port_name)
+{
+  if (strlen (port_name) >= sizeof (((struct sockaddr_un *) 0)->sun_path))
+    {
+      errno = ENAMETOOLONG;
+      return false;
+    }
+
+  return true;
+}
+#endif /* !WINDOWS */
 
 double
 ut_size_string_to_kbyte (const char *size_str, const char *default_unit)

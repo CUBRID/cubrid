@@ -64,6 +64,7 @@
 
 static void net_server_init (void);
 static int net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int size, char *buffer);
+static bool net_server_request_is_refused_when_prepared (THREAD_ENTRY * thread_p, int request);
 
 static struct net_request net_Requests[NET_SERVER_REQUEST_END];
 
@@ -379,6 +380,20 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_TRANTB];
   req_p->processing_function = slogtb_get_pack_tran_table;
 
+  /* DBA only: it shows the remote connection (URL, user) of every distributed transaction */
+  req_p = &net_Requests[NET_SERVER_LOG_GETPACK_GLOBAL_TRAN];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
+  req_p->processing_function = slog_2pc_get_pack_global_tran_info;
+
+  /* DBA only: it ends a prepared branch, or drops a decision, outside the 2PC protocol */
+  req_p = &net_Requests[NET_SERVER_LOG_2PC_RESOLVE];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
+  req_p->processing_function = slog_2pc_resolve;
+
+  /* the CAS of any user delivers a decision of a coordinator; it changes nothing but the record of the decision */
+  req_p = &net_Requests[NET_SERVER_LOG_2PC_CHECK_HEURISTIC];
+  req_p->processing_function = slog_2pc_check_heuristic;
+
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_TRANTB];
   req_p->processing_function = slogtb_dump_trantable;
 
@@ -434,6 +449,10 @@ net_server_init (void)
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sbtree_get_key_type;
 
+  req_p = &net_Requests[NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sbtree_get_min_or_max_key;
+
   req_p = &net_Requests[NET_SERVER_BTREE_COMPACT_OVERFLOW];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sbtree_compact_overflow;
@@ -464,6 +483,10 @@ net_server_init (void)
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sqst_update_statistics;
 
+  req_p = &net_Requests[NET_SERVER_QST_LOG_STATS_PROGRESS];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sqst_log_stats_progress;
+
   /* query manager */
   req_p = &net_Requests[NET_SERVER_QM_QUERY_PREPARE];
   req_p->action_attribute = IN_TRANSACTION;
@@ -487,8 +510,18 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_SHA1_PLANS];
   req_p->processing_function = sqmgr_drop_query_plans_by_sha1;
 
+  req_p = &net_Requests[NET_SERVER_QM_QUERY_GET_STMT_INFO];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sqmgr_get_xasl_stmt_info;
+
+  req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_CLONES];
+  req_p->processing_function = sqmgr_drop_query_clones;
+
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DUMP_PLANS];
   req_p->processing_function = sqmgr_dump_query_plans;
+
+  req_p = &net_Requests[NET_SERVER_QM_BIND_VARIANT];
+  req_p->processing_function = sqmgr_bind_variant;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DUMP_CACHE];
   req_p->processing_function = sqmgr_dump_query_cache;
@@ -677,8 +710,21 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_VACUUM];
   req_p->processing_function = svacuum;
 
+  req_p = &net_Requests[NET_SERVER_INTERNAL_LOB_UPLOAD_RELEASE];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sinternal_lob_upload_release;
+
+  req_p = &net_Requests[NET_SERVER_INTERNAL_LOB_ISSUED];
+  req_p->processing_function = sinternal_lob_issued;
+
   req_p = &net_Requests[NET_SERVER_GET_MVCC_SNAPSHOT];
   req_p->processing_function = slogtb_get_mvcc_snapshot;
+
+  req_p = &net_Requests[NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT];
+  req_p->processing_function = slogtb_export_mvcc_snapshot;
+
+  req_p = &net_Requests[NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT];
+  req_p->processing_function = slogtb_import_mvcc_snapshot;
 
   req_p = &net_Requests[NET_SERVER_LOCK_RR];
   req_p->processing_function = stran_lock_rep_read;
@@ -710,6 +756,42 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_LD_UPDATE_STATS];
   req_p->processing_function = sloaddb_update_stats;
+
+  /* shared client->server byte-stream transport (COPY, internal-LOB, ...) */
+  req_p = &net_Requests[NET_SERVER_STREAM_INIT];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = sstream_from_init;
+
+  req_p = &net_Requests[NET_SERVER_STREAM_SEND_DATA];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = sstream_send_data;
+
+  req_p = &net_Requests[NET_SERVER_STREAM_END];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = sstream_end;
+
+  /* the only one of the four without CHECK_DB_MODIFICATION: it writes nothing, and a server that
+   * turned read-only mid-stream would otherwise refuse the request that cleans the stream up */
+  req_p = &net_Requests[NET_SERVER_STREAM_ABORT];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sstream_abort;
+
+  /* the download family reads, so a read-only server serves it */
+  req_p = &net_Requests[NET_SERVER_STREAM_READ_OPEN];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sstream_read_open;
+
+  req_p = &net_Requests[NET_SERVER_STREAM_READ];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sstream_read;
+
+  req_p = &net_Requests[NET_SERVER_STREAM_RELEASE];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sstream_release;
+
+  req_p = &net_Requests[NET_SERVER_INTERNAL_LOB_DML_END];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = sinternal_lob_dml_end;
 
   /* checksumdb replication */
   req_p = &net_Requests[NET_SERVER_CHKSUM_REPL];
@@ -747,7 +829,23 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_CDC_END_SESSION];
   req_p->processing_function = scdc_end_session;
 
-  /* flashback */
+  /* the CDC channel authenticates itself with these two, so they run before any
+   * authorization state exists on the connection */
+  req_p = &net_Requests[NET_SERVER_CDC_AUTH_CHALLENGE];
+  req_p->processing_function = scdc_auth_challenge;
+
+  req_p = &net_Requests[NET_SERVER_CDC_AUTH_RESPONSE];
+  req_p->processing_function = scdc_auth_response;
+
+  /* a client proves its password with these two before logging in or switching users */
+  req_p = &net_Requests[NET_SERVER_AU_CHALLENGE];
+  req_p->processing_function = sau_challenge;
+
+  req_p = &net_Requests[NET_SERVER_AU_RESPONSE];
+  req_p->processing_function = sau_response;
+
+  /* flashback : DBA-only, checked first thing in each handler with
+   * log_extract_check_authorization (), the function CDC uses too */
   req_p = &net_Requests[NET_SERVER_FLASHBACK_GET_SUMMARY];
   req_p->processing_function = sflashback_get_summary;
 
@@ -788,6 +886,71 @@ net_server_init (void)
 }
 
 /*
+ * net_server_request_runs_alongside () - whether a client sends the request while another request of it runs: it
+ *   takes no execution token, or it would wait for the request it is to stop
+ */
+static bool
+net_server_request_runs_alongside (int request)
+{
+  if (net_request_is_no_reply (request))
+    {
+      return true;
+    }
+
+  switch (request)
+    {
+    case NET_SERVER_TM_WAIT_SERVER_ACTIVE_TRANS:	/* db_shutdown () from a signal or atexit handler */
+    case NET_SERVER_PING:
+    case NET_SERVER_PING_WITH_HANDSHAKE:
+    case NET_SERVER_SHUTDOWN:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
+ * net_server_request_is_refused_when_prepared () - whether a request may not run in the transaction of the connection
+ *   because the transaction is prepared to commit (PREPARE TO COMMIT, xa_prepare)
+ *   return: true to refuse it
+ *   thread_p(in): this thread handle
+ *   request(in): request constant
+ *
+ * Note: A prepared transaction has released its shared locks and logged what it holds for its decision; it only
+ *	 waits for the commit or rollback of its coordinator. A statement or a change run in it now is not covered by
+ *	 the prepare record (debug builds assert on it), and a rollback to a savepoint would undo part of what the
+ *	 coordinator was told is ready to commit. Refuse what runs statements or changes the database; reads of the
+ *	 schema and the other requests a client sends around the end of a transaction go on.
+ */
+static bool
+net_server_request_is_refused_when_prepared (THREAD_ENTRY * thread_p, int request)
+{
+  LOG_TDES *tdes;
+
+  switch (request)
+    {
+    case NET_SERVER_TM_SERVER_COMMIT:
+      /* the decision */
+      return false;
+    case NET_SERVER_QM_QUERY_EXECUTE:
+    case NET_SERVER_QM_QUERY_PREPARE_AND_EXECUTE:
+    case NET_SERVER_TM_SERVER_PARTIAL_ABORT:
+    case NET_SERVER_PL_CALL:
+      /* a routine runs statements, and a Java routine may act outside the database */
+      break;
+    default:
+      if (!(net_Requests[request].action_attribute & CHECK_DB_MODIFICATION))
+	{
+	  return false;
+	}
+      break;
+    }
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  return tdes != NULL && LOG_ISTRAN_2PC_PREPARE (tdes);
+}
+
+/*
  * net_server_request () - The main server request dispatch handler
  *   return: error status
  *   thrd(in): this thread handle
@@ -802,6 +965,7 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
   net_server_func func;
   int status = CSS_NO_ERRORS;
   int error_code;
+  int lost_tran_index;
   CSS_CONN_ENTRY *conn;
 
   conn = thread_p->conn_entry;
@@ -812,6 +976,12 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
     {
       /* have nothing to do because the client has gone */
       goto end;
+    }
+
+  /* before any error path: return_error_to_client () may abort the transaction */
+  if (!net_server_request_runs_alongside (request))
+    {
+      logtb_exec_begin (thread_p);
     }
 
   if (buffer == NULL && size > 0)
@@ -840,6 +1010,25 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_NET_UNKNOWN_SERVER_REQ, 0);
       return_error_to_client (thread_p, rid);
+      goto end;
+    }
+
+  /* the connection's transaction has moved to another connection (2PC attach), so it has
+   * no transaction to run the request in */
+  lost_tran_index = conn->get_lost_tran_index ();
+  if (lost_tran_index != NULL_TRAN_INDEX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, lost_tran_index);
+      return_error_to_client (thread_p, rid);
+      css_send_abort_to_client (conn, rid);
+      goto end;
+    }
+
+  if (net_server_request_is_refused_when_prepared (thread_p, request))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_PREPARED_ONLY_END, 0);
+      return_error_to_client (thread_p, rid);
+      css_send_abort_to_client (conn, rid);
       goto end;
     }
 
@@ -921,6 +1110,8 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
     }
 
 end:
+  logtb_exec_end (thread_p);
+
   if (buffer != NULL && size > 0)
     {
       thread_p->release_packet (buffer);

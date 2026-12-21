@@ -25,12 +25,10 @@
 #include "authenticate.h"
 #include "dbi.h"
 #include "dbtype_function.h"
-#include "object_accessor.h"
 #include "object_print.h"
 #include "object_printer.hpp"
 #include "object_print_util.hpp"
 #include "printer.hpp"
-#include "set_object.h"
 #include "schema_manager.h"
 #include "trigger_manager.h"
 #include "work_space.h"
@@ -243,6 +241,7 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
   int save;
   const char *name;
   char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
+  char trigger_owner_name[DB_MAX_USER_LENGTH] = { '\0' };
   const char *trigger_name = NULL;
   const char *class_name = NULL;
   PARSER_CONTEXT *parser;
@@ -271,11 +270,21 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 	  class_name = sm_remove_qualifier_name (name);
 	}
 
+      if (ctxt.is_dba_user || ctxt.is_dba_group_member)
+	{
+	  if (sm_qualifier_name (trigger->name, trigger_owner_name, DB_MAX_USER_LENGTH) == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      AU_RESTORE (save);
+	      return error;
+	    }
+	}
+
       /* automatically filter out invalid triggers */
       output_ctx ("CREATE TRIGGER ");
       if (ctxt.is_dba_user || ctxt.is_dba_group_member)
 	{
-	  output_ctx ("[%s].[%s]\n", owner_name, sm_remove_qualifier_name (trigger->name));
+	  output_ctx ("[%s].[%s]\n", trigger_owner_name, sm_remove_qualifier_name (trigger->name));
 	}
       else
 	{
@@ -316,7 +325,13 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 	}
       output_ctx ("\n");
 
-      if (trigger->condition != NULL)
+      /* The stored text is written as it is. Printing it from a parse tree is only for taking the name of the
+       * current user out of it. */
+      if (trigger->condition != NULL && (ctxt.is_dba_user || ctxt.is_dba_group_member))
+	{
+	  output_ctx ("IF %s\n", trigger->condition->source);
+	}
+      else if (trigger->condition != NULL)
 	{
 	  char *text;
 	  int length;
@@ -344,10 +359,7 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 	      return error;
 	    }
 
-	  if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
-	    {
-	      parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
-	    }
+	  parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
 
 	  condition_node = parser_parse_string (parser, text);
 	  if (condition_node != NULL)
@@ -384,6 +396,19 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 	  switch (trigger->action->type)
 	    {
 	    case TR_ACT_EXPRESSION:
+	      if (trigger->block_source != NULL)
+		{
+		  /* CREATE TRIGGER makes the internal procedure again from the block */
+		  output_ctx ("%s", trigger->block_source);
+		  break;
+		}
+
+	      if (ctxt.is_dba_user || ctxt.is_dba_group_member)
+		{
+		  output_ctx ("%s", trigger->action->source);
+		  break;
+		}
+
 	      parser = parser_create_parser ();
 	      if (parser == NULL)
 		{
@@ -393,10 +418,7 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 		  return error;
 		}
 
-	      if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
-		{
-		  parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
-		}
+	      parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
 
 	      action_node = parser_parse_string (parser, trigger->action->source);
 	      if (action_node != NULL)
@@ -451,81 +473,54 @@ tr_dump_selective_triggers (extract_context &ctxt, print_output &output_ctx, DB_
 {
   int error = NO_ERROR;
   TR_TRIGGER *trigger;
-  DB_SET *table;
-  DB_VALUE value;
-  DB_OBJECT *trigger_object;
-  int max, i;
+  DB_OBJLIST *objects = NULL, *o;
 
-  if (Au_root == NULL)
-    {
-      return NO_ERROR;
-    }
-
-  error = obj_get (Au_root, "triggers", &value);
+  error = tr_find_trigger_objects (&objects);
   if (error != NO_ERROR)
     {
       return error;
     }
 
-  if (DB_IS_NULL (&value))
+  for (o = objects; o != NULL && error == NO_ERROR; o = o->next)
     {
-      table = NULL;
-    }
-  else
-    {
-      table = db_get_set (&value);
-    }
-
-  if (table == NULL)
-    {
-      return NO_ERROR;
-    }
-
-  error = set_filter (table);
-  max = set_size (table);
-  for (i = 1; i < max && error == NO_ERROR; i += 2)
-    {
-      error = set_get_element (table, i, &value);
-      if (error == NO_ERROR)
+      error = tr_map_trigger_if_exists (o->op, &trigger);
+      if (trigger != NULL)
 	{
-	  if (DB_VALUE_TYPE (&value) == DB_TYPE_OBJECT && !DB_IS_NULL (&value) && db_get_object (&value) != NULL)
+	  int is_system_class = 0;
+
+	  if (!ctxt.is_dba_user && !ctxt.is_dba_group_member && !ws_is_same_object (trigger->owner, Au_user))
 	    {
-	      trigger_object = db_get_object (&value);
-	      trigger = tr_map_trigger (trigger_object, 1);
-	      if (trigger == NULL)
-		{
-		  ASSERT_ERROR_AND_SET (error);
-		}
-	      else
-		{
-		  int is_system_class = 0;
+	      continue;
+	    }
 
-		  if (trigger->class_mop != NULL && !is_required_trigger (trigger, classes))
-		    {
-		      continue;
-		    }
+	  if (trigger->class_mop != NULL && !is_required_trigger (trigger, classes))
+	    {
+	      continue;
+	    }
 
-		  /* don't dump system class triggers */
-		  if (trigger->class_mop != NULL)
-		    {
-		      is_system_class = sm_is_system_class (trigger->class_mop);
-		    }
-		  if (is_system_class == 0)
-		    {
-		      if (trigger->status != TR_STATUS_INVALID)
-			{
-			  tr_dump_trigger (ctxt, output_ctx, trigger_object);
-			}
-		    }
-		  else if (is_system_class < 0)
-		    {
-		      error = is_system_class;
-		    }
+	  /* don't dump system class triggers */
+	  if (trigger->class_mop != NULL)
+	    {
+	      is_system_class = sm_is_system_class (trigger->class_mop);
+	    }
+	  if (is_system_class == 0)
+	    {
+	      if (trigger->status != TR_STATUS_INVALID)
+		{
+		  tr_dump_trigger (ctxt, output_ctx, o->op);
 		}
+	    }
+	  else if (is_system_class < 0)
+	    {
+	      error = is_system_class;
 	    }
 	}
     }
-  set_free (table);
+
+  if (objects != NULL)
+    {
+      ml_free (objects);
+    }
 
   return error;
 }

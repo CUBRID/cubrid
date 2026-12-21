@@ -39,6 +39,7 @@ import com.cubrid.plcsql.compiler.type.TypeVarchar;
 
 public class DBTypeAdapter {
 
+    // block_type_is_supported () in trigger_manager.c follows this list. Change them together.
     public static boolean isSupported(int dbType) {
         switch (dbType) {
             case DBType.DB_NULL:
@@ -132,6 +133,10 @@ public class DBTypeAdapter {
                 return "DATETIMELTZ";
             case DBType.DB_JSON:
                 return "JSON";
+            case DBType.DB_BFILE:
+                return "BFILE";
+            case DBType.DB_CFILE:
+                return "CFILE";
             default:
                 return "UNKNOWN (code " + dbType + ")";
         }

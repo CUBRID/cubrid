@@ -60,6 +60,7 @@
 #include "schema_system_catalog_constants.h"
 #include "execute_statement.h"
 #include "network_interface_cl.h"
+#include "sp_context_rules.hpp"
 
 #include "dbtype.h"
 
@@ -73,7 +74,11 @@
  * checking is enabled.
  * This state can be modifed using obt_enable_unique_checking()
  */
-bool obt_Check_uniques = true;
+#if defined (SA_MODE)
+static bool obt_Check_uniques = true;
+#else
+static const bool obt_Check_uniques = true;
+#endif
 
 /*
  * State variable used when creating object template, to indicate whether enable
@@ -86,7 +91,7 @@ bool obt_Enable_autoincrement = true;
  * to set the first generated AUTO_INCREMENT value as LAST_INSERT_ID.
  * It is only for client-side insertion.
  */
-bool obt_Last_insert_id_generated = false;
+CUB_THREAD_LOCAL bool obt_Last_insert_id_generated = false;
 
 /*
  *                            OBJECT MANAGER AREAS
@@ -104,8 +109,8 @@ bool obt_Last_insert_id_generated = false;
  *
  */
 
-static AREA *Template_area = NULL;
-static AREA *Assignment_area = NULL;
+static CUB_THREAD_LOCAL AREA *Template_area = NULL;
+static CUB_THREAD_LOCAL AREA *Assignment_area = NULL;
 
 /*
  * obj_Template_traversal
@@ -113,12 +118,12 @@ static AREA *Assignment_area = NULL;
  *
  */
 
-static unsigned int obj_Template_traversal = 0;
+static CUB_THREAD_LOCAL unsigned int obj_Template_traversal = 0;
 /*
  * Must make sure template savepoints have unique names to allow for concurrent
  * or nested updates.  Could be resetting this at db_restart() time.
  */
-static unsigned int template_savepoint_count = 0;
+static CUB_THREAD_LOCAL unsigned int template_savepoint_count = 0;
 
 
 static DB_VALUE *check_att_domain (SM_ATTRIBUTE * att, DB_VALUE * proposed_value);
@@ -349,6 +354,14 @@ check_att_domain (SM_ATTRIBUTE * att, DB_VALUE * proposed_value)
 	  break;
 	case DOMAIN_INCOMPATIBLE:
 	default:
+	  /* checking an object domain fetches classes (sm_check_object_domain); a fetch that failed because the
+	   * transaction ended, the lock wait timed out or the request was interrupted is not a domain conflict */
+	  if (ER_IS_SERVER_DOWN_ERROR (er_errid ()) || ER_IS_LOCK_TIMEOUT_ERROR (er_errid ())
+	      || er_errid () == ER_LK_PAGE_TIMEOUT || er_errid () == ER_INTERRUPTED)
+	    {
+	      break;
+	    }
+
 	  /*
 	   * the default case shouldn't really be encountered, might want to
 	   * signal a different error.  The OVERFLOW case should only
@@ -836,9 +849,17 @@ make_template (MOP object, MOP classobj, bool is_read_only)
    */
   if (object != NULL && object != classobj)
     {
+      bool was_dirty = WS_ISDIRTY (object);
+
       if (au_fetch_instance (object, &obj, AU_FETCH_UPDATE, LC_FETCH_MVCC_VERSION, AU_UPDATE))
 	{
 	  return NULL;
+	}
+
+      /* applying the template marks the row dirty; until then, a flush need not write the row again */
+      if (!was_dirty && base_object == NULL && !object->is_vid)
+	{
+	  ws_clean (object);
 	}
 
       /*
@@ -892,6 +913,7 @@ make_template (MOP object, MOP classobj, bool is_read_only)
       template_ptr->force_check_not_null = 0;
       template_ptr->force_flush = 0;
       template_ptr->is_autoincrement_set = 0;
+      template_ptr->no_default_values = 0;
       template_ptr->pruning_type = DB_NOT_PARTITIONED_CLASS;
       /*
        * Don't do this until we've initialized the other stuff;
@@ -1274,13 +1296,22 @@ auto_increment_error:
 static int
 populate_defaults (OBJ_TEMPLATE * template_ptr)
 {
-  SM_ATTRIBUTE *att, *base_att;
+  SM_ATTRIBUTE *att, *base_att, *default_att;
+  SM_ATTRIBUTE *casts[MQ_MAX_DEFAULT_CASTS];
   OBJ_TEMPASSIGN *a, *exists;
   SM_CLASS *class_;
-  DB_VALUE base_value;
+  DB_VALUE base_value, null_value, *default_value, *converted;
   const char *base_name;
+  bool is_view_attr;
+  int error, n_casts, i;
+
+  if (template_ptr->no_default_values)
+    {
+      return NO_ERROR;
+    }
 
   db_make_null (&base_value);
+  db_make_null (&null_value);
 
   if (!template_ptr->is_class_update)
     {
@@ -1298,8 +1329,75 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 	      /* only update the attribute if it is updatable */
 	      if (mq_is_updatable_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj))
 		{
-		  if (mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
-					   &att->default_value.value, &base_value, &base_name, DB_AUTH_INSERT))
+		  default_att = att;
+		  n_casts = 0;
+		  if (DB_IS_NULL (&att->default_value.value))
+		    {
+		      /*
+		       * the attribute takes the default of the attribute it selects:
+		       * the base class gives its own below, unless it has to go in
+		       * as a value of an attribute on the way; a virtual class on
+		       * the way does not
+		       */
+		      default_att = mq_fetch_default_attribute (NULL, template_ptr->classobj, att, &is_view_attr, casts,
+								&n_casts);
+		      if (default_att == NULL
+			  || (!is_view_attr && (DB_IS_NULL (&default_att->default_value.value) || n_casts == 0)))
+			{
+			  continue;
+			}
+		    }
+
+		  default_value = &default_att->default_value.value;
+		  if (n_casts > 0)
+		    {
+		      /*
+		       * the default of the attribute below goes in as a value of
+		       * the attributes on the way, unless the attribute was given a value
+		       */
+		      error =
+			mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
+					     &null_value, &base_value, &base_name, DB_AUTH_INSERT);
+		      if (error != NO_ERROR)
+			{
+			  assert (er_errid () != NO_ERROR);
+			  return er_errid ();
+			}
+		      pr_clear_value (&base_value);
+
+		      if (obt_find_attribute (template_ptr, 1, base_name, &base_att))
+			{
+			  assert (er_errid () != NO_ERROR);
+			  return er_errid ();
+			}
+		      if (template_ptr->assignments[base_att->order] != NULL)
+			{
+			  continue;
+			}
+
+		      for (i = 0; i < n_casts; i++)
+			{
+			  converted = check_att_domain (casts[i], default_value);
+			  if (converted != default_value && default_value != &default_att->default_value.value)
+			    {
+			      pr_free_ext_value (default_value);
+			    }
+			  if (converted == NULL)
+			    {
+			      assert (er_errid () != NO_ERROR);
+			      return er_errid ();
+			    }
+			  default_value = converted;
+			}
+		    }
+
+		  error = mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
+					       default_value, &base_value, &base_name, DB_AUTH_INSERT);
+		  if (default_value != &default_att->default_value.value)
+		    {
+		      pr_free_ext_value (default_value);
+		    }
+		  if (error != NO_ERROR)
 		    {
 		      assert (er_errid () != NO_ERROR);
 		      return er_errid ();
@@ -1321,23 +1419,33 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 
 		  if (exists == NULL && (!DB_IS_NULL (&base_value) || !DB_IS_NULL (&base_att->default_value.value)))
 		    {
-		      /* who owns base_value ? */
+		      /* the translated value goes in as a value of the base attribute, as in obt_assign () */
+		      default_value = check_att_domain (base_att, &base_value);
+		      if (default_value == NULL)
+			{
+			  pr_clear_value (&base_value);
+			  assert (er_errid () != NO_ERROR);
+			  return er_errid ();
+			}
+
 		      a = obt_make_assignment (template_ptr, base_att);
-		      if (a == NULL)
+		      if (a != NULL)
 			{
-			  goto memory_error;
+			  a->is_default = 1;
+			  a->variable = pr_make_ext_value ();
 			}
-		      a->is_default = 1;
-		      a->variable = pr_make_ext_value ();
-		      if (a->variable == NULL)
+		      error = (a == NULL || a->variable == NULL || pr_clone_value (default_value, a->variable));
+		      if (default_value != &base_value)
 			{
-			  goto memory_error;
+			  pr_free_ext_value (default_value);
 			}
-		      if (pr_clone_value (&base_value, a->variable))
+		      if (error)
 			{
+			  pr_clear_value (&base_value);
 			  goto memory_error;
 			}
 		    }
+		  pr_clear_value (&base_value);
 		}
 	    }
 
@@ -1902,6 +2010,13 @@ create_template_object (OBJ_TEMPLATE * template_ptr)
   ws_class_has_object_dependencies (template_ptr->classobj);
 
   class_ = template_ptr->class_;
+
+  if (sp_In_sql_depth > 0
+      && sp_check_object_write ((class_->class_type != SM_VCLASS_CT) ? template_ptr->classobj :
+				template_ptr->base_classobj) != NO_ERROR)
+    {
+      return NULL;
+    }
 
   /*
    * NOTE: garbage collection can occur in either the call to locator_add_instance
@@ -2495,9 +2610,19 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 	    }
 	  else
 	    {
+	      bool was_dirty = WS_ISDIRTY (OBT_BASE_OBJECT (template_ptr));
+	      bool cleaned = false;
+
 	      /* lock the object first, then evaluate the triggers */
 	      if (!(error = access_object (template_ptr, &object, &mobj)))
 		{
+		  /* the row is not changed yet: a flush in a BEFORE trigger need not write it */
+		  if (!was_dirty && template_ptr->base_object == NULL && !object->is_vid
+		      && !template_ptr->is_class_update)
+		    {
+		      ws_clean (object);
+		      cleaned = true;
+		    }
 		  if ((error = tr_before_object (trstate, object, temp)))
 		    {
 		      trstate = NULL;
@@ -2505,9 +2630,11 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		}
 
 	      /* in some cases, the object has been decached in before trigger. we need fetch it again. */
-	      if (error == NO_ERROR && object->decached)
+	      /* a cleaned row is fetched again too, to mark it dirty before it changes */
+	      if (error == NO_ERROR && (object->decached || (cleaned && !WS_IS_DELETED (object))))
 		{
 		  error = au_fetch_instance_force (object, &mobj, AU_FETCH_UPDATE, LC_FETCH_MVCC_VERSION);
+		  object->pruning_type = template_ptr->pruning_type;
 		  if (error != NO_ERROR)
 		    {
 		      if (trstate != NULL)
@@ -2567,13 +2694,13 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 	}
 
       /*
-       * The following code block is for handling LOB type.
-       * If the client is the log applier, it doesn't care LOB type.
+       * The following code block is for handling LOBFILE type.
+       * If the client is the log applier, it doesn't care LOBFILE type.
        */
       if (db_get_client_type () != DB_CLIENT_TYPE_LOG_APPLIER)
 	{
 
-	  if (a->att->type->id == DB_TYPE_BLOB || a->att->type->id == DB_TYPE_CLOB)
+	  if (a->att->type->id == DB_TYPE_BFILE || a->att->type->id == DB_TYPE_CFILE)
 	    {
 	      DB_VALUE old;
 	      DB_TYPE value_type;
@@ -2585,7 +2712,7 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		  DB_ELO *elo;
 
 		  value_type = db_value_type (&old);
-		  assert (value_type == DB_TYPE_BLOB || value_type == DB_TYPE_CLOB);
+		  assert (value_type == DB_TYPE_BFILE || value_type == DB_TYPE_CFILE);
 		  elo = db_get_elo (&old);
 		  if (elo)
 		    {
@@ -2600,7 +2727,7 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		  char *save_meta_data;
 
 		  value_type = db_value_type (a->variable);
-		  assert (value_type == DB_TYPE_BLOB || value_type == DB_TYPE_CLOB);
+		  assert (value_type == DB_TYPE_BFILE || value_type == DB_TYPE_CFILE);
 		  elo_p = db_get_elo (a->variable);
 
 		  assert (sm_ch_name ((MOBJ) class_) != NULL);
@@ -2617,7 +2744,7 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		      (a->variable)->need_clear = true;
 		    }
 		}
-	    }			/* if (a->att->type->id == DB_TYPE_BLOB) || */
+	    }			/* if (a->att->type->id == DB_TYPE_BFILE) || */
 	}			/* if (db_get_client_type () != */
 
       if (error == NO_ERROR)
@@ -2795,6 +2922,7 @@ obt_disable_serializable_conflict_checking (OBJ_TEMPLATE * template_ptr)
     }
 }
 
+#if defined (SA_MODE)
 /*
  * obt_enable_unique_checking - This is used by the loader to disable unique
  *                              constraint checking for all templates created.
@@ -2814,6 +2942,7 @@ obt_enable_unique_checking (bool new_state)
   obt_Check_uniques = new_state;
   return (old_state);
 }
+#endif
 
 /*
  * obj_set_force_flush - set force_flush flag of the template

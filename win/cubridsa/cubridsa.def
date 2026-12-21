@@ -227,6 +227,7 @@ EXPORTS
     db_add_shared_attribute
     db_add_super
     db_add_user
+    db_add_user_with_password
     db_add_volume
     db_add_volume_ex
     db_alloc_query_format
@@ -600,6 +601,7 @@ EXPORTS
     db_query_execute_immediate
     db_query_first_tuple
     db_query_format_attr_name
+    db_query_format_attribute
     db_query_format_class_name
     db_query_format_col_type
     db_query_format_domain

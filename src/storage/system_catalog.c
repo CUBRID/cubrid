@@ -30,6 +30,7 @@
 #include "system_catalog.h"
 
 #include "error_manager.h"
+#include "release_string.h"
 #include "file_manager.h"
 #include "log_append.hpp"
 #include "slotted_page.h"
@@ -123,20 +124,14 @@ static int rv;
 #define CATALOG_BT_STATS_KEYS_OFF        24
 #define CATALOG_BT_STATS_FUNC_INDEX_OFF	 28
 #define CATALOG_BT_STATS_PKEYS_OFF       32
-#define CATALOG_BT_STATS_RESERVED_OFF    (CATALOG_BT_STATS_PKEYS_OFF + (OR_INT_SIZE * BTREE_STATS_PKEYS_NUM))	/* 64 */
-#define CATALOG_BT_STATS_V0_SIZE         (CATALOG_BT_STATS_RESERVED_OFF + (OR_INT_SIZE * BTREE_STATS_RESERVED_NUM))	/* 64 + (4 * R_NUM) = 80 */
 
-/* CATALOG_STATS_LAYOUT_V1 (CBRD-27140): the V0 prefix above stays where it is (KEYS_OFF keeps a saturated 32-bit copy of
- * keys, PKEYS_OFF is unused) and the INT64 key counts follow it. Readers pick the layout from DISK_REPR.stats_layout;
- * writers always emit V1, so a V0 record disappears the next time the representation is rewritten (UPDATE STATISTICS,
- * schema change). */
+/* The INT64 key counts (CBRD-27140) start where the 32-bit pkeys used to. The two slots the 32-bit counts lived in
+ * (KEYS_OFF, and PKEYS_OFF up to V1_KEYS_OFF) are written as zero and are not read. */
 #define CATALOG_BT_STATS_V1_KEYS_OFF     (CATALOG_BT_STATS_PKEYS_OFF)	/* 32, INT64 */
 #define CATALOG_BT_STATS_V1_PKEYS_OFF    (CATALOG_BT_STATS_V1_KEYS_OFF + OR_INT64_SIZE)	/* 40, INT64 x PKEYS_NUM */
 #define CATALOG_BT_STATS_V1_RESERVED_OFF (CATALOG_BT_STATS_V1_PKEYS_OFF + (OR_INT64_SIZE * BTREE_STATS_PKEYS_NUM))	/* 104 */
 #define CATALOG_BT_STATS_V1_SIZE         (CATALOG_BT_STATS_V1_RESERVED_OFF + (OR_INT_SIZE * BTREE_STATS_RESERVED_NUM))	/* 120 */
-#define CATALOG_BT_STATS_SIZE            CATALOG_BT_STATS_V1_SIZE	/* what writers emit */
-#define CATALOG_BT_STATS_SIZE_OF(layout) \
-  ((layout) == CATALOG_STATS_LAYOUT_V0 ? CATALOG_BT_STATS_V0_SIZE : CATALOG_BT_STATS_V1_SIZE)
+#define CATALOG_BT_STATS_SIZE            CATALOG_BT_STATS_V1_SIZE
 
 #define CATALOG_GET_BT_STATS_BTID(var, ptr) \
     OR_GET_BTID((ptr) + CATALOG_BT_STATS_BTID_OFF, (var))
@@ -146,11 +141,11 @@ static int rv;
 #define CATALOG_CLS_INFO_TOT_OBJS_OFF      16
 #define CATALOG_CLS_INFO_TIME_STAMP_OFF    20
 #define CATALOG_CLS_INFO_REP_DIR_OFF       24
-#define CATALOG_CLS_INFO_TOT_OBJS64_OFF    32	/* INT64 row count (CBRD-27140); lives in the once-reserved tail, which
-						 * every writer zero-fills, so 0 here means "pre-CBRD-27140 record:
-						 * use the 32-bit field" */
+#define CATALOG_CLS_INFO_TOT_OBJS64_OFF    32	/* INT64 row count (CBRD-27140), in the once-reserved tail. The 32-bit
+						 * TOT_OBJS slot above is written as zero and is not read. */
+#define CATALOG_CLS_INFO_STATS_STRATEGY_OFF 40
 #define CATALOG_CLS_INFO_SIZE              56
-#define CATALOG_CLS_INFO_RESERVED          16	/* bytes after TOT_OBJS64 that writers still zero-fill */
+#define CATALOG_CLS_INFO_RESERVED          12	/* bytes after STATS_STRATEGY that writers still zero-fill */
 
 #define CATALOG_REPR_ITEM_PAGEID_PAGEID_OFF   0
 #define CATALOG_REPR_ITEM_PAGEID_VOLID_OFF    4
@@ -342,7 +337,7 @@ static int catalog_fetch_disk_representation (THREAD_ENTRY * thread_p, DISK_REPR
 static int catalog_fetch_disk_attribute (THREAD_ENTRY * thread_p, DISK_ATTR * disk_attrp, CATALOG_RECORD * ct_recordp);
 static int catalog_fetch_attribute_value (THREAD_ENTRY * thread_p, void *value, int length,
 					  CATALOG_RECORD * ct_recordp);
-static int catalog_fetch_btree_statistics (THREAD_ENTRY * thread_p, BTREE_STATS * bt_statsp, int stats_layout,
+static int catalog_fetch_btree_statistics (THREAD_ENTRY * thread_p, BTREE_STATS * bt_statsp,
 					   CATALOG_RECORD * ct_recordp);
 static int catalog_drop_disk_representation_from_page (THREAD_ENTRY * thread_p, VPID * page_id, PGSLOTID slot_id);
 static int catalog_drop_representation_class_from_page (THREAD_ENTRY * thread_p, VPID * dir_pgid, PAGE_PTR * dir_pgptr,
@@ -392,7 +387,7 @@ static void catalog_get_class_info_from_record (CLS_INFO * class_info_p, char *r
 static void catalog_put_class_info_to_record (char *rec_p, CLS_INFO * class_info_p);
 static void catalog_get_repr_item_from_record (CATALOG_REPR_ITEM * item_p, char *rec_p);
 static void catalog_put_repr_item_to_record (char *rec_p, CATALOG_REPR_ITEM * item_p);
-static int catalog_assign_attribute (THREAD_ENTRY * thread_p, DISK_ATTR * disk_attr_p, int stats_layout,
+static int catalog_assign_attribute (THREAD_ENTRY * thread_p, DISK_ATTR * disk_attr_p,
 				     CATALOG_RECORD * catalog_record_p);
 
 #if defined (SA_MODE)
@@ -401,9 +396,15 @@ static int catalog_file_map_is_empty (THREAD_ENTRY * thread_p, PAGE_PTR * page, 
 static int catalog_file_map_page_dump (THREAD_ENTRY * thread_p, PAGE_PTR * page, bool * stop, void *args);
 static int catalog_file_map_overflow_count (THREAD_ENTRY * thread_p, PAGE_PTR * page, bool * stop, void *args);
 
+/*
+ * The catalog_put_* writers below zero the whole fixed-size slot before they write its fields. The bytes that no field
+ * covers (alignment gaps, unused and reserved space) otherwise keep whatever the buffer held before, and they reach the
+ * catalog page and the log (RVCT_INSERT, RVCT_UPDATE) as they are. Catalog pages are not encrypted by TDE.
+ */
 static void
 catalog_put_page_header (char *rec_p, CATALOG_PAGE_HEADER * header_p)
 {
+  memset (rec_p, 0, CATALOG_PAGE_HEADER_SIZE);
   CATALOG_PUT_PGHEADER_OVFL_PGID_PAGEID (rec_p, header_p->overflow_page_id.pageid);
   CATALOG_PUT_PGHEADER_OVFL_PGID_VOLID (rec_p, header_p->overflow_page_id.volid);
   CATALOG_PUT_PGHEADER_DIR_COUNT (rec_p, header_p->dir_count);
@@ -420,22 +421,22 @@ catalog_get_disk_representation (DISK_REPR * disk_repr_p, char *rec_p)
   disk_repr_p->n_variable = OR_GET_INT (rec_p + CATALOG_DISK_REPR_N_VARIABLE_OFF);
   disk_repr_p->variable = NULL;
 
-  /* pre-CBRD-27140 writers stored 0 in this slot, which is CATALOG_STATS_LAYOUT_V0 */
-  disk_repr_p->stats_layout = OR_GET_INT (rec_p + CATALOG_DISK_REPR_RESERVED_1_OFF);
-  assert (disk_repr_p->stats_layout == CATALOG_STATS_LAYOUT_V0 || disk_repr_p->stats_layout == CATALOG_STATS_LAYOUT_V1);
+#if 0				/* reserved for future use */
+  disk_repr_p->repr_reserved_1 = OR_GET_INT (rec_p + CATALOG_DISK_REPR_RESERVED_1_OFF);
+#endif
 }
 
 static void
 catalog_put_disk_representation (char *rec_p, DISK_REPR * disk_repr_p)
 {
+  memset (rec_p, 0, CATALOG_DISK_REPR_SIZE);
   OR_PUT_INT (rec_p + CATALOG_DISK_REPR_ID_OFF, disk_repr_p->id);
   OR_PUT_INT (rec_p + CATALOG_DISK_REPR_N_FIXED_OFF, disk_repr_p->n_fixed);
   OR_PUT_INT (rec_p + CATALOG_DISK_REPR_FIXED_LENGTH_OFF, disk_repr_p->fixed_length);
   OR_PUT_INT (rec_p + CATALOG_DISK_REPR_N_VARIABLE_OFF, disk_repr_p->n_variable);
 
-  /* the BTREE_STATS that follow are always written in the current layout */
-  disk_repr_p->stats_layout = CATALOG_STATS_LAYOUT_V1;
-  OR_PUT_INT (rec_p + CATALOG_DISK_REPR_RESERVED_1_OFF, disk_repr_p->stats_layout);
+  /* reserved for future use */
+  OR_PUT_INT (rec_p + CATALOG_DISK_REPR_RESERVED_1_OFF, 0);
 }
 
 static void
@@ -454,7 +455,7 @@ catalog_get_disk_attribute (DISK_ATTR * attr_p, char *rec_p)
 }
 
 static void
-catalog_get_btree_statistics (BTREE_STATS * stat_p, char *rec_p, int stats_layout)
+catalog_get_btree_statistics (BTREE_STATS * stat_p, char *rec_p)
 {
   int i;
 
@@ -464,22 +465,10 @@ catalog_get_btree_statistics (BTREE_STATS * stat_p, char *rec_p, int stats_layou
   stat_p->has_function = OR_GET_INT (rec_p + CATALOG_BT_STATS_FUNC_INDEX_OFF);
 
   assert (stat_p->pkeys_size <= BTREE_STATS_PKEYS_NUM);
-  if (stats_layout == CATALOG_STATS_LAYOUT_V0)
+  OR_GET_INT64 (rec_p + CATALOG_BT_STATS_V1_KEYS_OFF, &stat_p->keys);
+  for (i = 0; i < stat_p->pkeys_size; i++)
     {
-      /* record written before CBRD-27140: 32-bit counts */
-      stat_p->keys = OR_GET_INT (rec_p + CATALOG_BT_STATS_KEYS_OFF);
-      for (i = 0; i < stat_p->pkeys_size; i++)
-	{
-	  stat_p->pkeys[i] = OR_GET_INT (rec_p + CATALOG_BT_STATS_PKEYS_OFF + (OR_INT_SIZE * i));
-	}
-    }
-  else
-    {
-      OR_GET_INT64 (rec_p + CATALOG_BT_STATS_V1_KEYS_OFF, &stat_p->keys);
-      for (i = 0; i < stat_p->pkeys_size; i++)
-	{
-	  OR_GET_INT64 (rec_p + CATALOG_BT_STATS_V1_PKEYS_OFF + (OR_INT64_SIZE * i), &stat_p->pkeys[i]);
-	}
+      OR_GET_INT64 (rec_p + CATALOG_BT_STATS_V1_PKEYS_OFF + (OR_INT64_SIZE * i), &stat_p->pkeys[i]);
     }
 #if 0				/* reserved for future use */
   for (i = 0; i < BTREE_STATS_RESERVED_NUM; i++)
@@ -492,6 +481,7 @@ catalog_get_btree_statistics (BTREE_STATS * stat_p, char *rec_p, int stats_layou
 static void
 catalog_put_disk_attribute (char *rec_p, DISK_ATTR * attr_p)
 {
+  memset (rec_p, 0, CATALOG_DISK_ATTR_SIZE);
   OR_PUT_INT (rec_p + CATALOG_DISK_ATTR_ID_OFF, attr_p->id);
   OR_PUT_INT (rec_p + CATALOG_DISK_ATTR_LOCATION_OFF, attr_p->location);
   OR_PUT_INT (rec_p + CATALOG_DISK_ATTR_TYPE_OFF, attr_p->type);
@@ -508,14 +498,15 @@ catalog_put_btree_statistics (char *rec_p, BTREE_STATS * stat_p)
 {
   int i;
 
+  memset (rec_p, 0, CATALOG_BT_STATS_SIZE);
   OR_PUT_BTID (rec_p + CATALOG_BT_STATS_BTID_OFF, &stat_p->btid);
   OR_PUT_INT (rec_p + CATALOG_BT_STATS_LEAFS_OFF, stat_p->leafs);
   OR_PUT_INT (rec_p + CATALOG_BT_STATS_PAGES_OFF, stat_p->pages);
   OR_PUT_INT (rec_p + CATALOG_BT_STATS_HEIGHT_OFF, stat_p->height);
-  OR_PUT_INT (rec_p + CATALOG_BT_STATS_KEYS_OFF, STATS_CLAMP_TO_INT (stat_p->keys));	/* V0 slot: saturated copy */
+  OR_PUT_INT (rec_p + CATALOG_BT_STATS_KEYS_OFF, 0);	/* the 32-bit slot is no longer read */
   OR_PUT_INT (rec_p + CATALOG_BT_STATS_FUNC_INDEX_OFF, stat_p->has_function);
 
-  /* CATALOG_STATS_LAYOUT_V1: INT64 counts */
+  /* INT64 counts (CBRD-27140) */
   OR_PUT_INT64 (rec_p + CATALOG_BT_STATS_V1_KEYS_OFF, &stat_p->keys);
   assert (stat_p->pkeys_size <= BTREE_STATS_PKEYS_NUM);
   for (i = 0; i < BTREE_STATS_PKEYS_NUM; i++)
@@ -539,15 +530,11 @@ catalog_get_class_info_from_record (CLS_INFO * class_info_p, char *rec_p)
 
   class_info_p->ci_tot_pages = OR_GET_INT (rec_p + CATALOG_CLS_INFO_TOT_PAGES_OFF);
   OR_GET_INT64 (rec_p + CATALOG_CLS_INFO_TOT_OBJS64_OFF, &class_info_p->ci_tot_objects);
-  if (class_info_p->ci_tot_objects == 0)
-    {
-      /* record written before CBRD-27140 (writers zero-filled this tail): the 32-bit field is the count */
-      class_info_p->ci_tot_objects = OR_GET_INT (rec_p + CATALOG_CLS_INFO_TOT_OBJS_OFF);
-    }
   class_info_p->ci_time_stamp = OR_GET_INT (rec_p + CATALOG_CLS_INFO_TIME_STAMP_OFF);
 
   OR_GET_OID (rec_p + CATALOG_CLS_INFO_REP_DIR_OFF, &(class_info_p->ci_rep_dir));
   assert (!OID_ISNULL (&(class_info_p->ci_rep_dir)));
+  class_info_p->ci_stats_strategy = OR_GET_INT (rec_p + CATALOG_CLS_INFO_STATS_STRATEGY_OFF);
 }
 
 static void
@@ -555,14 +542,16 @@ catalog_put_class_info_to_record (char *rec_p, CLS_INFO * class_info_p)
 {
   assert (!OID_ISNULL (&(class_info_p->ci_rep_dir)));
 
+  memset (rec_p, 0, CATALOG_CLS_INFO_SIZE);
   OR_PUT_HFID (rec_p + CATALOG_CLS_INFO_HFID_OFF, &class_info_p->ci_hfid);
 
   OR_PUT_INT (rec_p + CATALOG_CLS_INFO_TOT_PAGES_OFF, class_info_p->ci_tot_pages);
-  OR_PUT_INT (rec_p + CATALOG_CLS_INFO_TOT_OBJS_OFF, STATS_CLAMP_TO_INT (class_info_p->ci_tot_objects));	/* saturated copy */
+  OR_PUT_INT (rec_p + CATALOG_CLS_INFO_TOT_OBJS_OFF, 0);	/* the 32-bit slot is no longer read */
   OR_PUT_INT (rec_p + CATALOG_CLS_INFO_TIME_STAMP_OFF, class_info_p->ci_time_stamp);
 
   OR_PUT_OID (rec_p + CATALOG_CLS_INFO_REP_DIR_OFF, &(class_info_p->ci_rep_dir));
   OR_PUT_INT64 (rec_p + CATALOG_CLS_INFO_TOT_OBJS64_OFF, &class_info_p->ci_tot_objects);
+  OR_PUT_INT (rec_p + CATALOG_CLS_INFO_STATS_STRATEGY_OFF, class_info_p->ci_stats_strategy);
 }
 
 static void
@@ -574,9 +563,12 @@ catalog_get_repr_item_from_record (CATALOG_REPR_ITEM * item_p, char *rec_p)
   item_p->slot_id = OR_GET_SHORT (rec_p + CATALOG_REPR_ITEM_SLOTID_OFF);
 }
 
+/* The directory count (CATALOG_REPR_ITEM_COUNT_OFF) lies in the slot of the first item, so this clears it as well.
+ * Every caller writes the count after it writes the items. */
 static void
 catalog_put_repr_item_to_record (char *rec_p, CATALOG_REPR_ITEM * item_p)
 {
+  memset (rec_p, 0, CATALOG_REPR_ITEM_SIZE);
   OR_PUT_INT (rec_p + CATALOG_REPR_ITEM_PAGEID_PAGEID_OFF, item_p->page_id.pageid);
   OR_PUT_SHORT (rec_p + CATALOG_REPR_ITEM_PAGEID_VOLID_OFF, item_p->page_id.volid);
   OR_PUT_SHORT (rec_p + CATALOG_REPR_ITEM_REPRID_OFF, item_p->repr_id);
@@ -645,6 +637,9 @@ catalog_initialize_new_page (THREAD_ENTRY * thread_p, PAGE_PTR page, void *args)
   bool is_overflow_page = *(bool *) args;
 
   aligned_data = PTR_ALIGN (data, MAX_ALIGNMENT);
+
+  /* RVCT_NEWPAGE logs the structure itself, padding included */
+  memset (&page_header, 0, sizeof (page_header));
 
   pgbuf_set_page_ptype (thread_p, page, PAGE_CATALOG);
   spage_initialize (thread_p, page, ANCHORED_DONT_REUSE_SLOTS, MAX_ALIGNMENT, SAFEGUARD_RVSPACE);
@@ -1536,8 +1531,7 @@ catalog_fetch_attribute_value (THREAD_ENTRY * thread_p, void *value, int length,
  * Fetch BTREE_STATS structure from catalog record.
  */
 static int
-catalog_fetch_btree_statistics (THREAD_ENTRY * thread_p, BTREE_STATS * btree_stats_p, int stats_layout,
-				CATALOG_RECORD * catalog_record_p)
+catalog_fetch_btree_statistics (THREAD_ENTRY * thread_p, BTREE_STATS * btree_stats_p, CATALOG_RECORD * catalog_record_p)
 {
   VPID root_vpid;
   PAGE_PTR root_page_p;
@@ -1545,7 +1539,7 @@ catalog_fetch_btree_statistics (THREAD_ENTRY * thread_p, BTREE_STATS * btree_sta
   int i;
   OR_BUF buf;
 
-  if (catalog_read_unread_portion (thread_p, catalog_record_p, CATALOG_BT_STATS_SIZE_OF (stats_layout)) != NO_ERROR)
+  if (catalog_read_unread_portion (thread_p, catalog_record_p, CATALOG_BT_STATS_SIZE) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -1594,12 +1588,10 @@ catalog_fetch_btree_statistics (THREAD_ENTRY * thread_p, BTREE_STATS * btree_sta
   if (TP_DOMAIN_TYPE (btree_stats_p->key_type) == DB_TYPE_MIDXKEY)
     {
       btree_stats_p->pkeys_size = tp_domain_size (btree_stats_p->key_type->setdomain);
-      btree_stats_p->dedup_idx = GET_DECOMPRESS_IDX_HEADER (root_header);
     }
   else
     {
       btree_stats_p->pkeys_size = 1;
-      btree_stats_p->dedup_idx = -1;
     }
 
   /* cut-off to stats */
@@ -1619,8 +1611,8 @@ catalog_fetch_btree_statistics (THREAD_ENTRY * thread_p, BTREE_STATS * btree_sta
 
 exit_on_end:
 
-  catalog_get_btree_statistics (btree_stats_p, catalog_record_p->recdes.data + catalog_record_p->offset, stats_layout);
-  catalog_record_p->offset += CATALOG_BT_STATS_SIZE_OF (stats_layout);
+  catalog_get_btree_statistics (btree_stats_p, catalog_record_p->recdes.data + catalog_record_p->offset);
+  catalog_record_p->offset += CATALOG_BT_STATS_SIZE;
 
   return NO_ERROR;
 }
@@ -2166,6 +2158,8 @@ catalog_put_representation_item (THREAD_ENTRY * thread_p, OID * class_id_p, CATA
     {
       record.length = CATALOG_REPR_ITEM_SIZE * 2;
       catalog_put_repr_item_to_record (record.data, repr_item_p);
+      /* the second item stays unused until another representation is added */
+      memset (record.data + CATALOG_REPR_ITEM_SIZE, 0, CATALOG_REPR_ITEM_SIZE);
 
       /* save #repr */
       OR_PUT_BYTE (record.data + CATALOG_REPR_ITEM_COUNT_OFF, 1);
@@ -2555,7 +2549,6 @@ catalog_copy_btree_statistic (BTREE_STATS * new_btree_stats_p, int new_btree_sta
 	  new_stats_p->keys = pre_stats_p->keys;
 	  new_stats_p->key_type = pre_stats_p->key_type;
 	  new_stats_p->pkeys_size = pre_stats_p->pkeys_size;
-	  new_stats_p->dedup_idx = pre_stats_p->dedup_idx;
 
 	  assert (new_stats_p->pkeys_size <= BTREE_STATS_PKEYS_NUM);
 	  for (k = 0; k < new_stats_p->pkeys_size; k++)
@@ -2602,7 +2595,7 @@ catalog_copy_disk_attributes (DISK_ATTR * new_attrs_p, int new_attr_count, DISK_
 
 /*
  * catalog_initialize () - Initialize data for further catalog operations
- *   return: nothing
+ *   return: NO_ERROR or error code
  *   catid(in): Catalog identifier taken from the system page
  *
  * Note: Creates and initializes a main memory hash table that will be
@@ -2612,9 +2605,11 @@ catalog_copy_disk_attributes (DISK_ATTR * new_attrs_p, int new_attr_count, DISK_
  * data in the catalog header. This routine should always be
  * called before any other catalog operations, except catalog creation.
  */
-void
+int
 catalog_initialize (CTID * catalog_id_p)
 {
+  int error_code;
+
   // protect against repeated hashmap initializations
   catalog_Hashmap.destroy ();
 
@@ -2624,8 +2619,12 @@ catalog_initialize (CTID * catalog_id_p)
   catalog_Id.vfid.volid = catalog_id_p->vfid.volid;
   catalog_Id.hpgid = catalog_id_p->hpgid;
 
-  // init
-  catalog_Hashmap.init (catalog_Ts, THREAD_TS_CATALOG, CATALOG_HASH_SIZE, 2, 100, catalog_entry_Descriptor);
+  error_code = catalog_Hashmap.init (catalog_Ts, THREAD_TS_CATALOG, CATALOG_HASH_SIZE, 2, 100,
+				     catalog_entry_Descriptor);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
   catalog_Max_record_size =
     spage_max_record_size () - CATALOG_PAGE_HEADER_SIZE - CATALOG_MAX_SLOT_ID_SIZE - CATALOG_MAX_SLOT_ID_SIZE;
@@ -2635,6 +2634,7 @@ catalog_initialize (CTID * catalog_id_p)
       catalog_initialize_max_space (&catalog_Max_space);
       catalog_is_header_initialized = true;
     }
+  return NO_ERROR;
 }
 
 /*
@@ -3138,7 +3138,6 @@ catalog_add_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CLS_INFO * cl
   /* copy the given representation into a slotted page record */
   record.length = CATALOG_CLS_INFO_SIZE;
   catalog_put_class_info_to_record (record.data, class_info_p);
-  memset ((char *) record.data + (CATALOG_CLS_INFO_SIZE - CATALOG_CLS_INFO_RESERVED), 0, CATALOG_CLS_INFO_RESERVED);
 
   success = spage_insert (thread_p, page_p, &record, &repr_item.slot_id);
   if (success != SP_SUCCESS)
@@ -3290,7 +3289,6 @@ catalog_update_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CLS_INFO *
     }
 
   catalog_put_class_info_to_record (record.data, class_info_p);
-  memset ((char *) record.data + (CATALOG_CLS_INFO_SIZE - CATALOG_CLS_INFO_RESERVED), 0, CATALOG_CLS_INFO_RESERVED);
 
   if (spage_update (thread_p, page_p, repr_item.slot_id, &record) != SP_SUCCESS)
     {
@@ -3840,8 +3838,7 @@ end:
  *   catalog_record_p(in): pointer to CATALOG_RECORD structure (catalog record)
  */
 static int
-catalog_assign_attribute (THREAD_ENTRY * thread_p, DISK_ATTR * disk_attr_p, int stats_layout,
-			  CATALOG_RECORD * catalog_record_p)
+catalog_assign_attribute (THREAD_ENTRY * thread_p, DISK_ATTR * disk_attr_p, CATALOG_RECORD * catalog_record_p)
 {
   BTREE_STATS *btree_stats_p;
   int i, n_btstats;
@@ -3882,7 +3879,7 @@ catalog_assign_attribute (THREAD_ENTRY * thread_p, DISK_ATTR * disk_attr_p, int 
 	{
 	  btree_stats_p = &disk_attr_p->bt_stats[i];
 
-	  if (catalog_fetch_btree_statistics (thread_p, btree_stats_p, stats_layout, catalog_record_p) != NO_ERROR)
+	  if (catalog_fetch_btree_statistics (thread_p, btree_stats_p, catalog_record_p) != NO_ERROR)
 	    {
 	      return ER_FAILED;
 	    }
@@ -4054,8 +4051,7 @@ catalog_get_representation (THREAD_ENTRY * thread_p, OID * class_id_p, REPR_ID r
 
   for (i = 0; i < disk_repr_p->n_fixed; i++)
     {
-      if (catalog_assign_attribute (thread_p, &disk_repr_p->fixed[i], disk_repr_p->stats_layout, &catalog_record) !=
-	  NO_ERROR)
+      if (catalog_assign_attribute (thread_p, &disk_repr_p->fixed[i], &catalog_record) != NO_ERROR)
 	{
 	  goto exit_on_error;
 	}
@@ -4063,8 +4059,7 @@ catalog_get_representation (THREAD_ENTRY * thread_p, OID * class_id_p, REPR_ID r
 
   for (i = 0; i < disk_repr_p->n_variable; i++)
     {
-      if (catalog_assign_attribute (thread_p, &disk_repr_p->variable[i], disk_repr_p->stats_layout, &catalog_record) !=
-	  NO_ERROR)
+      if (catalog_assign_attribute (thread_p, &disk_repr_p->variable[i], &catalog_record) != NO_ERROR)
 	{
 	  goto exit_on_error;
 	}
@@ -4258,6 +4253,93 @@ catalog_get_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CATALOG_ACCES
   assert (!OID_ISNULL (&(class_info_p->ci_rep_dir)));
 
   return class_info_p;
+}
+
+/*
+ * catalog_get_class_info_nowait () - get the class information unless another transaction is changing the schema
+ *   return: error code; *class_info_p is left NULL when there is no value
+ *   class_oid_p(in): class identifier, possibly of a class dropped since the caller read it
+ *   class_info_p(out): class information, to be freed with catalog_free_class_info_and_init ()
+ *
+ * Note: never waits for a lock, and leaves none behind outside a parallel section. There is no value for an object
+ *	 that is not a class, a dropped class, a class another transaction holds in SCH_M, a class whose catalog
+ *	 directory another transaction holds or waits for in X, and, in a parallel section, a request that the lock
+ *	 group turns away while a sibling thread sleeps for a lock.
+ */
+int
+catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_INFO ** class_info_p)
+{
+  CATALOG_ACCESS_INFO locked_here = CATALOG_ACCESS_INFO_INITIALIZER;
+  OID class_of_class, dir_oid, dir_class_oid;
+  LOCK dir_class_lock;
+  int lock_result;
+  int error = NO_ERROR;
+
+  *class_info_p = NULL;
+
+  switch (heap_get_class_oid (thread_p, class_oid_p, &class_of_class))
+    {
+    case S_SUCCESS:
+      break;
+    case S_DOESNT_EXIST:
+      er_clear ();
+      return NO_ERROR;
+    default:
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  if (!OID_IS_ROOTOID (&class_of_class))
+    {
+      return NO_ERROR;
+    }
+
+  error = catalog_get_dir_oid_from_cache (thread_p, class_oid_p, &dir_oid);
+  if (error != NO_ERROR || OID_ISNULL (&dir_oid))
+    {
+      goto end;
+    }
+
+  /* the directory's virtual class is one per class, and its IS would otherwise stay until commit */
+  OID_GET_VIRTUAL_CLASS_OF_DIR_OID (class_oid_p, &dir_class_oid);
+  dir_class_lock = lock_get_object_lock (&dir_class_oid, oid_Root_class_oid);
+
+  lock_result = lock_object (thread_p, &dir_oid, &dir_class_oid, S_LOCK, LK_COND_LOCK);
+  if (lock_result == LK_GRANTED)
+    {
+      /* the directory lock keeps out one catalog write at a time, not a DDL between its writes or in its rollback,
+       * which holds SCH_M throughout but in an online index load, whose writes keep the time and the strategy;
+       * a catalog write under any other class lock commits at once */
+      if (!lock_class_has_conflicting_holder (thread_p, class_oid_p, SCH_S_LOCK))
+	{
+	  /* an access info not started tells catalog_get_class_info () that the directory lock is held here */
+	  *class_info_p = catalog_get_class_info (thread_p, class_oid_p, &locked_here);
+	  if (*class_info_p == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	    }
+	}
+      lock_unlock_object_donot_move_to_non2pl (thread_p, &dir_oid, &dir_class_oid, S_LOCK);
+    }
+  else if (lock_result != LK_NOTGRANTED_DUE_TIMEOUT)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
+
+  /* the jobs of an open parallel section share the transaction's locks: another job may hold the directory S under
+   * this IS */
+  if (dir_class_lock == NULL_LOCK && !lock_group_has_open_section (LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
+    {
+      lock_unlock_object_donot_move_to_non2pl (thread_p, &dir_class_oid, oid_Root_class_oid, IS_LOCK);
+    }
+
+end:
+  /* a class dropped since is gone from the root heap with its catalog entries; else the catalog is broken */
+  if (error == ER_HEAP_UNKNOWN_OBJECT && !heap_does_exist (thread_p, oid_Root_class_oid, class_oid_p))
+    {
+      er_clear ();
+      error = NO_ERROR;
+    }
+  return error;
 }
 
 /*
@@ -4757,7 +4839,8 @@ catalog_check_consistency (THREAD_ENTRY * thread_p)
 
   ct_valid = DISK_VALID;
 
-  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK) == S_SUCCESS)
+  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
+		    HEAP_RECDES_DONT_CONSUME_RAW_BYTES) == S_SUCCESS)
     {
 #if !defined(NDEBUG)
       classname = or_class_name (&peek);
@@ -4852,6 +4935,12 @@ catalog_dump_disk_attribute (DISK_ATTR * attr_p)
     case DB_TYPE_DATE:
       fprintf (stdout, "DB_TYPE_DATE \n");
       break;
+    case DB_TYPE_BFILE:
+      fprintf (stdout, "DB_TYPE_BFILE \n");
+      break;
+    case DB_TYPE_CFILE:
+      fprintf (stdout, "DB_TYPE_CFILE \n");
+      break;
     case DB_TYPE_BLOB:
       fprintf (stdout, "DB_TYPE_BLOB \n");
       break;
@@ -4905,9 +4994,7 @@ catalog_dump_disk_attribute (DISK_ATTR * attr_p)
 
       prefix = "";
       assert (bt_statsp->pkeys_size <= BTREE_STATS_PKEYS_NUM);
-      assert (bt_statsp->dedup_idx != 0);
-      int pkeys_size = (bt_statsp->dedup_idx >= 0) ? bt_statsp->dedup_idx : bt_statsp->pkeys_size;
-      for (i = 0; i < pkeys_size; i++)
+      for (i = 0; i < bt_statsp->pkeys_size; i++)
 	{
 	  fprintf (stdout, "%s%lld", prefix, (long long) bt_statsp->pkeys[i]);
 	  prefix = ",";
@@ -5068,7 +5155,8 @@ catalog_dump (THREAD_ENTRY * thread_p, FILE * fp, int dump_flag)
   class_oid.pageid = NULL_PAGEID;
   class_oid.slotid = NULL_SLOTID;
 
-  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK) == S_SUCCESS)
+  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
+		    HEAP_RECDES_DONT_CONSUME_RAW_BYTES) == S_SUCCESS)
     {
 #if !defined(NDEBUG)
       classname = or_class_name (&peek);
@@ -5471,11 +5559,6 @@ catalog_get_cardinality (THREAD_ENTRY * thread_p, OID * class_oid, DISK_REPR * r
   if (TP_DOMAIN_TYPE (p_stat_info->key_type) == DB_TYPE_MIDXKEY)
     {
       key_size = tp_domain_size (p_stat_info->key_type->setdomain);
-      if (p_stat_info->dedup_idx > 0)
-	{
-	  // Avoid providing information about columns added with deduplicate options.
-	  key_size--;
-	}
     }
   else
     {

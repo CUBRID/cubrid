@@ -81,6 +81,15 @@ struct qfile_page_header
 
 /* query result(list file) cache entry type definition */
 typedef struct qfile_list_cache_entry QFILE_LIST_CACHE_ENTRY;
+
+/* a list cache entry whose use a lookup started for a statement, ended when the statement's execution ends
+ * (qfile_end_use_of_list_cache_holders ()) */
+typedef struct qfile_list_cache_holder QFILE_LIST_CACHE_HOLDER;
+struct qfile_list_cache_holder
+{
+  QFILE_LIST_CACHE_ENTRY *lent;
+  QFILE_LIST_CACHE_HOLDER *next;
+};
 struct qfile_list_cache_entry
 {
   int list_ht_no;		/* list_ht no to which this entry belongs */
@@ -114,7 +123,8 @@ typedef enum
 {
   QFILE_PROHIBIT_DEPENDENT = 0,
   QFILE_SKIP_DEPENDENT = 1,
-  QFILE_MOVE_DEPENDENT = 2
+  QFILE_MOVE_DEPENDENT = 2,
+  QFILE_COPY_DEPENDENT = 3
 } QFILE_DEPENDENT_MODE;
 
 #if defined (SERVER_MODE)
@@ -164,20 +174,39 @@ extern void qfile_free_sort_list (THREAD_ENTRY * thread_p, SORT_LIST * sort_list
 /* Alloc routines */
 extern SORT_LIST *qfile_allocate_sort_list (THREAD_ENTRY * thread_p, int cnt);
 
-/* sort_list related routines */
-extern bool qfile_is_sort_list_covered (SORT_LIST * covering_list, SORT_LIST * covered_list);
-
 /* Sorting related routines */
 extern SORT_STATUS qfile_make_sort_key (THREAD_ENTRY * thread_p, SORTKEY_INFO * info, RECDES * key,
 					QFILE_LIST_SCAN_ID * input_scan, QFILE_TUPLE_RECORD * tplrec);
+extern QFILE_TUPLE qfile_generate_carried_tuple (SORTKEY_INFO * key_info_p, SORT_REC * sort_record_p,
+						 RECDES * output_recdes_p, QFILE_TUPLE_VALUE_TYPE_LIST * out_tl);
 extern QFILE_TUPLE qfile_generate_sort_tuple (SORTKEY_INFO * info, SORT_REC * sort_rec, RECDES * output_recdes,
 					      QFILE_TUPLE_VALUE_TYPE_LIST * out_tl);
 extern int qfile_compare_partial_sort_record (const void *pk0, const void *pk1, void *arg);
 extern int qfile_compare_all_sort_record (const void *pk0, const void *pk1, void *arg);
+
+/* the normalized key of a sort record (CBRD-28357): at most this many of its bytes are read */
+#define QFILE_SORT_NK_MAX_SIZE          240
+extern int qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, int key, int pos, int *key_start,
+			      unsigned char *dest, int cap);
+/* where qfile_sort_rec_nk_from () goes on building a normalized key */
+typedef struct qfile_sort_nk_resume QFILE_SORT_NK_RESUME;
+struct qfile_sort_nk_resume
+{
+  int key;			/* the key the bytes from pos on belong to */
+  int pos;			/* the byte to go on from */
+  int src;			/* -1: the key starts at pos; else the bytes of its string whose key is before pos */
+};
+extern int qfile_sort_rec_nk_from (const SORTKEY_INFO * key_info_p, const char *rec, QFILE_SORT_NK_RESUME * resume,
+				   int *key_start, unsigned char *dest, int cap);
+extern bool qfile_sort_rec_same_keys (const SORTKEY_INFO * key_info_p, const char *rec1, const char *rec2);
+extern int qfile_sort_rec_cmp_from (SORTKEY_INFO * key_info_p, const char *rec0, const char *rec1, int start);
+extern SORTKEY_INFO *qfile_sort_nk_key_info (SORT_CMP_FUNC * cmp_fn, void *cmp_arg);
+extern void qfile_sort_nk_limit (SORTKEY_INFO * key_info_p, int nkeys);
 extern int qfile_get_estimated_pages_for_sorting (QFILE_LIST_ID * listid, SORTKEY_INFO * info);
 extern SORTKEY_INFO *qfile_initialize_sort_key_info (SORTKEY_INFO * info, SORT_LIST * list,
 						     QFILE_TUPLE_VALUE_TYPE_LIST * types);
 extern void qfile_init_empty_sort_key_info (SORTKEY_INFO * info);
+extern void qfile_sort_carry_end (SORTKEY_INFO * key_info_p);
 extern void qfile_clear_sort_key_info (SORTKEY_INFO * info);
 extern QFILE_LIST_ID *qfile_sort_list_with_func (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id,
 						 SORT_LIST * sort_list, QUERY_OPTIONS option, int ls_flag,
@@ -191,7 +220,7 @@ extern QFILE_LIST_ID *qfile_sort_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * 
 extern int qfile_initialize_list_cache (THREAD_ENTRY * thread_p);
 extern int qfile_finalize_list_cache (THREAD_ENTRY * thread_p);
 extern int qfile_clear_list_cache (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, bool invalidate);
-extern int qfile_reassign_list_cache_owner (THREAD_ENTRY * thread_p, int list_ht_no, XASL_CACHE_ENTRY * new_owner);
+extern void qfile_move_list_cache (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * from, XASL_CACHE_ENTRY * to);
 extern int qfile_dump_list_cache_internal (THREAD_ENTRY * thread_p, FILE * fp);
 #if defined (CUBRID_DEBUG)
 extern int qfile_dump_list_cache (THREAD_ENTRY * thread_p, const char *fname);
@@ -199,10 +228,11 @@ extern int qfile_dump_list_cache (THREAD_ENTRY * thread_p, const char *fname);
 /* query result(list file) cache entry manipulation functions */
 void qfile_clear_uncommited_list_cache_entry (THREAD_ENTRY * thread_p, int tran_index);
 QFILE_LIST_CACHE_ENTRY *qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
-						       const DB_VALUE_ARRAY * params, bool * result_cached);
-QFILE_LIST_CACHE_ENTRY *qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no,
-						       const DB_VALUE_ARRAY * params, const QFILE_LIST_ID * list_id,
-						       XASL_CACHE_ENTRY * xasl);
+						       const DB_VALUE_ARRAY * params, bool * result_cached,
+						       QFILE_LIST_CACHE_HOLDER ** holders);
+void qfile_end_use_of_list_cache_holders (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_HOLDER ** holders);
+QFILE_LIST_CACHE_ENTRY *qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * params,
+						       const QFILE_LIST_ID * list_id, XASL_CACHE_ENTRY * xasl);
 int qcache_get_new_ht_no (THREAD_ENTRY * thread_p);
 void qcache_free_ht_no (THREAD_ENTRY * thread_p, int ht_no);
 
@@ -235,7 +265,7 @@ extern int qfile_truncate_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id
 extern int qfile_copy_tuple_descr_to_tuple (THREAD_ENTRY * thread_p, const QFILE_TUPLE_VALUE_TYPE_LIST * type_list,
 					    QFILE_TUPLE_DESCRIPTOR * tpl_descr, QFILE_TUPLE_RECORD * tplrec);
 extern int qfile_reallocate_tuple (QFILE_TUPLE_RECORD * tplrec, int tpl_size);
-extern int qfile_unify_types (QFILE_LIST_ID * list_id1, const QFILE_LIST_ID * list_id2);
+extern int qfile_unify_types (const QFILE_LIST_ID * list_id1, const QFILE_LIST_ID * list_id2);
 #if !defined(NDEBUG)
 extern void qfile_print_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id);
 extern void qfile_print_tuple (QFILE_TUPLE_VALUE_TYPE_LIST * type_list, QFILE_TUPLE tpl);
@@ -260,8 +290,6 @@ extern void qfile_close_scan (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * s_id
 
 /* Miscellaneous */
 extern bool qfile_has_next_page (PAGE_PTR page_p);
-extern int qfile_update_domains_on_type_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p,
-					      valptr_list_node * valptr_list_p);
 extern int qfile_set_tuple_column_value (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, PAGE_PTR curr_page_p,
 					 VPID * vpid_p, QFILE_TUPLE tuple_p, int col_num, DB_VALUE * value_p,
 					 TP_DOMAIN * domain);

@@ -39,6 +39,8 @@ extern unsigned int css_gethostid (void);
 extern int css_fd_down (SOCKET fd);
 #endif
 extern char *css_get_master_domain_path (void);
+extern int css_check_unix_socket_path (const char *path);
+extern void css_set_server_connect_error (const char *server_name);
 
 extern SOCKET css_tcp_client_open (const char *host, int port);
 extern SOCKET css_tcp_client_open_with_retry (const char *host, int port, bool will_retry);
@@ -61,8 +63,11 @@ extern int css_tcp_client_open_with_timeout (const char *host, int port, int tim
 extern int css_ping (SOCKET sd, struct sockaddr_in *sa_send, int timeout);
 extern bool css_peer_alive (SOCKET sd, int timeout);
 extern int css_hostname_to_ip (const char *host, unsigned char *ip_addr);
+extern int css_hostname_to_ip_quiet (const char *host, unsigned char *ip_addr);
 #endif /* !WINDOWS */
 
 extern int css_get_peer_name (SOCKET sockfd, char *hostname, size_t len);
 extern int css_get_sock_name (SOCKET sockfd, char *hostname, size_t len);
+extern bool css_peer_is_this_host (SOCKET sockfd);
+extern int css_get_peer_ipv4 (SOCKET sockfd, unsigned char *ip_addr);
 #endif /* _TCP_H_ */

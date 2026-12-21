@@ -33,6 +33,10 @@
 #include "lock_table.h"		// lock_conv
 #include "thread_compat.hpp"
 
+/* the upper bound of the read-ahead distance in sectors a fetch of all the rows of a class takes (unloaddb
+ * --read-ahead-sectors); a sector is 64 pages */
+#define LC_FETCH_READ_AHEAD_MAX_SECTORS (32)
+
 #define LC_AREA_ONEOBJ_PACKED_SIZE (OR_INT_SIZE * 4 + \
                                     OR_HFID_SIZE + \
                                     OR_OID_SIZE * 2)
@@ -54,6 +58,7 @@
 
 #define LC_RECDES_TO_GET_ONEOBJ(copy_area_ptr, oneobj_ptr, recdes_ptr) \
   do { \
+    (recdes_ptr)->type = REC_HOME; \
     (recdes_ptr)->data = (char *) ((copy_area_ptr)->mem + \
                                    (oneobj_ptr)->offset); \
     (recdes_ptr)->length = (recdes_ptr)->area_size = (oneobj_ptr)->length; \
@@ -64,16 +69,9 @@
       }	\
   } while (0)
 
-#define LC_REPL_RECDES_FOR_ONEOBJ(copy_area_ptr, oneobj_ptr, key_length, recdes_ptr)    \
-  do {                                                                                  \
-      (recdes_ptr)->data = (char *)((copy_area_ptr)->mem                                \
-                                    + (oneobj_ptr)->offset + (key_length));             \
-      (recdes_ptr)->length = (recdes_ptr)->area_size = (oneobj_ptr)->length             \
-                                    - (key_length);                                     \
-  } while (0)
-
 #define LC_RECDES_IN_COPYAREA(copy_area_ptr, recdes_ptr) \
   do { \
+    (recdes_ptr)->type = REC_HOME; \
     (recdes_ptr)->data = (copy_area_ptr)->mem; \
     (recdes_ptr)->area_size = \
       (copy_area_ptr)->length - DB_SIZEOF(LC_COPYAREA_MANYOBJS); \
@@ -112,16 +110,30 @@ typedef enum
   LC_FLUSH_INSERT,
   LC_FLUSH_INSERT_PRUNE,
   LC_FLUSH_INSERT_PRUNE_VERIFY,
+  LC_FLUSH_INSERT_OOS,
   LC_FLUSH_DELETE,
   LC_FLUSH_UPDATE,
   LC_FLUSH_UPDATE_PRUNE,
   LC_FLUSH_UPDATE_PRUNE_VERIFY,
-  LC_FETCH_VERIFY_CHN
+  LC_FETCH_VERIFY_CHN,
+  LC_FLUSH_INSERT_INTERNAL_LOB,
+  LC_FLUSH_REUSE_OOS
 } LC_COPYAREA_OPERATION;
 
+/* LC_FLUSH_INSERT_OOS is included on purpose: xlocator_repl_force handles an OOS item like an insert (it has no
+ * primary key to look up). locator_mflush never produces it. */
 #define LC_IS_FLUSH_INSERT(operation) \
   (operation == LC_FLUSH_INSERT || operation == LC_FLUSH_INSERT_PRUNE \
-   || operation == LC_FLUSH_INSERT_PRUNE_VERIFY)
+   || operation == LC_FLUSH_INSERT_PRUNE_VERIFY || operation == LC_FLUSH_INSERT_OOS \
+   || operation == LC_FLUSH_INSERT_INTERNAL_LOB)
+
+#define LC_IS_FLUSH_INSERT_OOS(operation) \
+  (operation == LC_FLUSH_INSERT_OOS || operation == LC_FLUSH_INSERT_INTERNAL_LOB)
+
+/* A replicated OOS item belongs to the heap row that follows it in the same force area: a new chain
+ * (LC_IS_FLUSH_INSERT_OOS) or a chain the master's UPDATE reused, which carries no record (LC_FLUSH_REUSE_OOS). */
+#define LC_IS_FLUSH_OOS_ITEM(operation) \
+  (LC_IS_FLUSH_INSERT_OOS (operation) || (operation) == LC_FLUSH_REUSE_OOS)
 
 #define LC_IS_FLUSH_UPDATE(operation) \
   (operation == LC_FLUSH_UPDATE || operation == LC_FLUSH_UPDATE_PRUNE \
@@ -182,8 +194,8 @@ typedef enum
   LC_FETCH_MVCC_VERSION = 0x02,	/* fetch MVCC - visible version */
   LC_FETCH_DIRTY_VERSION = 0x03,	/* fetch dirty version - S-locked */
   LC_FETCH_CURRENT_VERSION_NO_CHECK = 0x04,	/* fetch current version and not check server side */
-  LC_FETCH_COMMITTED_VERSION = 0x05,	/* fetch the latest committed version - no lock, no transaction snapshot
-					 * (see mvcc_satisfies_committed) */
+  LC_FETCH_CATALOG_VERSION = 0x05,	/* fetch the version a catalog read snapshot sees - no lock, no
+					 * transaction snapshot (see logtb_get_catalog_read_snapshot) */
 } LC_FETCH_VERSION_TYPE;
 
 #define LC_FETCH_IS_MVCC_VERSION_NEEDED(fetch_type) \
@@ -204,6 +216,8 @@ typedef enum
 #define LC_FLAG_HAS_UNIQUE_INDEX 0x04	/* Used for flushing, set if object has unique index */
 #define LC_FLAG_TRIGGER_INVOLVED 0x08	/* Used for supplemental logging to know whether trigger is involved
 					   or not, set if do_Trigger_involved is true */
+#define LC_FLAG_HAS_PRIOR_VALUE 0x10	/* Used for replication: a _db_serial write-back's replaced value
+					   follows the key */
 
 #define LC_ONEOBJ_SET_HAS_INDEX(obj) \
   (obj)->flag |= LC_FLAG_HAS_INDEX
@@ -222,6 +236,28 @@ typedef enum
 
 #define LC_ONEOBJ_IS_TRIGGER_INVOLVED(obj) \
   (((obj)->flag & LC_FLAG_TRIGGER_INVOLVED) != 0)
+
+#define LC_FLAG_SERIAL_RESTART 0x20	/* a _db_serial write that restarts the serial: current_val and started stand */
+
+#define LC_ONEOBJ_SET_SERIAL_RESTART(obj) \
+  (obj)->flag |= LC_FLAG_SERIAL_RESTART
+
+#define LC_ONEOBJ_IS_SERIAL_RESTART(obj) \
+  (((obj)->flag & LC_FLAG_SERIAL_RESTART) != 0)
+
+#define LC_ONEOBJ_SET_HAS_PRIOR_VALUE(obj) \
+  (obj)->flag |= LC_FLAG_HAS_PRIOR_VALUE
+
+#define LC_ONEOBJ_HAS_PRIOR_VALUE(obj) \
+  (((obj)->flag & LC_FLAG_HAS_PRIOR_VALUE) != 0)
+
+#define LC_FLAG_SERIAL_ISSUE 0x40	/* Used for replication: a _db_serial write that issued values */
+
+#define LC_ONEOBJ_SET_SERIAL_ISSUE(obj) \
+  (obj)->flag |= LC_FLAG_SERIAL_ISSUE
+
+#define LC_ONEOBJ_IS_SERIAL_ISSUE(obj) \
+  (((obj)->flag & LC_FLAG_SERIAL_ISSUE) != 0)
 
 typedef struct lc_copyarea_oneobj LC_COPYAREA_ONEOBJ;
 struct lc_copyarea_oneobj

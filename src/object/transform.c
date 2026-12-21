@@ -203,6 +203,8 @@ static META_ATTRIBUTE class_atts[] = {
   {"owner", DB_TYPE_OBJECT, 1, "object", 0, 0, NULL},
   {"collation_id", DB_TYPE_INTEGER, 1, NULL, 0, 0, NULL},
   {"tde_encryption_algorithm", DB_TYPE_INTEGER, 1, NULL, 0, 0, NULL},
+  {"created_time", DB_TYPE_DATETIME, 0, NULL, 0, 0, NULL},
+  {"updated_time", DB_TYPE_DATETIME, 0, NULL, 0, 0, NULL},
   {"name", DB_TYPE_STRING, 1, NULL, 0, 0, NULL},
   {"loader_commands", DB_TYPE_STRING, 1, NULL, 0, 0, NULL},
   {"representations", DB_TYPE_SET, 0, META_REPRESENTATION_NAME, 1, 0, NULL},
@@ -296,11 +298,9 @@ static CT_ATTR ct_class_atts[] = {
   {"owner", NULL_ATTRID, DB_TYPE_OBJECT},
   {"collation_id", NULL_ATTRID, DB_TYPE_INTEGER},
   {"tde_algorithm", NULL_ATTRID, DB_TYPE_INTEGER},
-  {"statistics_strategy", NULL_ATTRID, DB_TYPE_INTEGER},
   {"flags", NULL_ATTRID, DB_TYPE_INTEGER},
   {"created_time", NULL_ATTRID, DB_TYPE_DATETIME},
   {"updated_time", NULL_ATTRID, DB_TYPE_DATETIME},
-  {"checked_time", NULL_ATTRID, DB_TYPE_DATETIME},
   {"unique_name", NULL_ATTRID, DB_TYPE_VARCHAR},
   {"class_name", NULL_ATTRID, DB_TYPE_VARCHAR},
   {"sub_classes", NULL_ATTRID, DB_TYPE_SEQUENCE},
@@ -329,7 +329,8 @@ static CT_ATTR ct_attribute_atts[] = {
   {"default_value", NULL_ATTRID, DB_TYPE_VARCHAR},
   {"domains", NULL_ATTRID, DB_TYPE_SEQUENCE},
   {"flags", NULL_ATTRID, DB_TYPE_INTEGER},
-  {"comment", NULL_ATTRID, DB_TYPE_VARCHAR}
+  {"comment", NULL_ATTRID, DB_TYPE_VARCHAR},
+  {"attr_id", NULL_ATTRID, DB_TYPE_INTEGER}
 };
 
 static CT_ATTR ct_attrid_atts[] = {
@@ -573,46 +574,59 @@ tf_is_catalog_class (OID * class_oid)
 void
 tf_compile_meta_classes ()
 {
-  META_CLASS *class_;
-  META_ATTRIBUTE *att;
-  TP_DOMAIN *domain;
-  int c, i;
+  /* *INDENT-OFF* */        
+  static bool is_initialized =[](){
+    META_CLASS * class_;
+    META_ATTRIBUTE *att;
+    TP_DOMAIN *domain;
+    int c, i;
 
-  for (c = 0; Meta_classes[c] != NULL; c++)
-    {
-      class_ = Meta_classes[c];
+    for (c = 0; Meta_classes[c] != NULL; c++)
+      {
+	class_ = Meta_classes[c];
 
-      class_->mc_n_variable = class_->mc_fixed_size = 0;
+	class_->mc_n_variable = class_->mc_fixed_size = 0;
 
-      for (i = 0; class_->mc_atts[i].ma_name != NULL; i++)
-	{
-	  att = &class_->mc_atts[i];
-	  att->ma_id = i;
+	for (i = 0; class_->mc_atts[i].ma_name != NULL; i++)
+	  {
+	    att = &class_->mc_atts[i];
+	    att->ma_id = i;
 
-	  if (pr_is_variable_type (att->ma_type))
-	    {
-	      class_->mc_n_variable++;
-	    }
-	  else if (class_->mc_n_variable)
-	    {
-	      /*
-	       * can't have fixed width attributes AFTER variable width
-	       * attributes
-	       */
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TF_INVALID_METACLASS, 0);
-	    }
-	  else
-	    {
-	      /*
-	       * need a domain for size calculations, since we don't use
-	       * any parameterized types this isn't necessary but we still must
-	       * have it to call tp_domain_isk_size().
-	       */
-	      domain = tp_domain_resolve_default (att->ma_type);
-	      class_->mc_fixed_size += tp_domain_disk_size (domain);
-	    }
-	}
-    }
+	    if (pr_is_variable_type (att->ma_type))
+	      {
+		class_->mc_n_variable++;
+	      }
+	    else if (class_->mc_n_variable)
+	      {
+		/*
+		 * can't have fixed width attributes AFTER variable width
+		 * attributes
+		 */
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TF_INVALID_METACLASS, 0);
+	      }
+	    else
+	      {
+		/*
+		 * need a domain for size calculations, since we don't use
+		 * any parameterized types this isn't necessary but we still must
+		 * have it to call tp_domain_isk_size().
+		 */
+		domain = tp_domain_resolve_default (att->ma_type);
+		class_->mc_fixed_size += tp_domain_disk_size (domain);
+	      }
+	  }
+      }
+
+    return true;
+  } ();
+  /* *INDENT-ON* */
+
+/* Notice:
+   * This ensures the variable is not optimized away, even though it does not change the functional logic of the code
+   * Please do not delete the following two lines.
+   */
+  (void) is_initialized;	// Dummy Reference  
+  *(volatile bool *) &is_initialized;
 }
 
 #if !defined(CS_MODE)
@@ -703,7 +717,7 @@ set_auto_increment_serial_name (char *serial_name, const char *class_name, const
 	  return pos;
 	}
 
-      // make <user_name>.<serail_name>  
+      // make <user_name>.<serail_name>
       pos = (dot - class_name) + 1;
       memcpy (serial_name, class_name, pos);	// <user_name>.
       buf_ptr = serial_name + pos;

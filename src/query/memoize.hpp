@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -29,7 +28,6 @@
 
 namespace memoize
 {
-  constexpr size_t MEMOIZE_FREE_ITERATION_LIMIT = 1000;
   constexpr double MEMOIZE_HIT_RATIO_THRESHOLD = 0.5;
 
   template <typename T>
@@ -87,6 +85,17 @@ namespace memoize
       static storage *new_storage (THREAD_ENTRY *thread_p, size_t max_storage_size, xasl_node *xasl, bool match_only);
       void init (std::vector<DB_VALUE *> &key_ptr_src);
       result_code get ();
+      /* is the key of the current outer row stored? Nothing is replayed and no hit or miss is counted */
+      bool has_key ();
+      /* the hash of the current outer row's key */
+      size_t key_hash ();
+      /* the rows put next are those of the current outer row's key, with no lookup counted (a row joined later
+       * than its key was looked up); true when the key is stored already */
+      bool begin_key ();
+      bool is_key_changed () const
+      {
+	return key_changed;
+      }
       result_code put();
       void start_timer();
       void stop_timer();
@@ -125,6 +134,8 @@ namespace memoize
       key *get_key();
       value *get_value();
       result_code set_value (value *value);
+      bool can_insert ();
+      void stop_insert ();
 
       const size_t m_max_storage_size;
       const int m_key_cnt;
@@ -146,9 +157,16 @@ namespace memoize
       std::unordered_multimap<key *, value *, key::hash, key::equal> m_key_value_map;
       std::vector<value *> m_current_value_list;
       bool disabled;
+      /* the budget is used up: lookups go on, nothing more is inserted */
+      bool insert_stopped;
       bool has_range;
       bool key_changed;
       bool current_key_joined;
+      /* the outer value the inner's index scan looks up first, when the scan finds no row for a null one without
+       * reading the index or anything else (null_ends_scan ()); nullptr for any other inner */
+      DB_VALUE *m_null_ends;
+      /* a row with that value null went through get (): its key is stored with no row, or the storage was full */
+      bool m_null_ended;
       TSC_TICKS m_start_tick;
   };
 }
@@ -156,6 +174,9 @@ namespace memoize
 extern "C"
 {
   int new_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl, bool match_only);
+#if !defined (NDEBUG)
+  void memoize_check_key (xasl_node *head, xasl_node *inner);
+#endif
   void clear_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl);
   int memoize_get (THREAD_ENTRY *thread_p, xasl_node *xasl, bool *success, bool *is_ended);
   int memoize_put (THREAD_ENTRY *thread_p, xasl_node *xasl, bool *success);

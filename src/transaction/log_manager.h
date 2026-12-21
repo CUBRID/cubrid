@@ -64,7 +64,10 @@ extern bool log_is_in_crash_recovery_and_not_yet_completes_redo (void);
 extern LOG_LSA *log_get_restart_lsa (void);
 extern LOG_LSA *log_get_crash_point_lsa (void);
 extern LOG_LSA log_get_append_lsa (void);
-extern LOG_LSA *log_get_eof_lsa (void);
+extern void log_get_prior_lsa (LOG_LSA * lsa_out);
+extern bool logpb_no_logging_index_build_begin (void);
+extern void logpb_no_logging_index_build_end (void);
+extern LOG_LSA log_get_eof_lsa (void);
 extern bool log_is_logged_since_restart (const LOG_LSA * lsa_ptr);
 extern int log_get_db_start_parameters (INT64 * db_creation, LOG_LSA * chkpt_lsa);
 extern int log_get_num_pages_for_creation (int db_npages);
@@ -72,12 +75,14 @@ extern int log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const c
 		       const char *prefix_logname, DKNPAGES npages);
 extern void log_initialize (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 			    const char *prefix_logname, int ismedia_crash, bo_restart_arg * r_args);
+extern void log_run_deferred_restart_checkpoint (THREAD_ENTRY * thread_p);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern int log_update_compatibility_and_release (THREAD_ENTRY * thread_p, float compatibility, char release[]);
 #endif
 extern void log_abort_all_active_transaction (THREAD_ENTRY * thread_p);
 extern void log_final (THREAD_ENTRY * thread_p);
 extern void log_stop_ha_delay_registration ();
+extern void log_stop_checkpoint_daemon ();
 extern void log_restart_emergency (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 				   const char *prefix_logname);
 extern void log_append_undoredo_data (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,
@@ -96,6 +101,8 @@ extern void log_append_redo_data2 (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvinde
 extern void log_append_undoredo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,
 					int num_undo_crumbs, int num_redo_crumbs, const LOG_CRUMB * undo_crumbs,
 					const LOG_CRUMB * redo_crumbs);
+extern int log_append_mvcc_undo_data_with_mvccid (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex,
+						  LOG_DATA_ADDR * addr, int length, const void *data, MVCCID mvccid);
 extern void log_append_undo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,
 				    int num_crumbs, const LOG_CRUMB * crumbs);
 extern void log_append_redo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,
@@ -118,8 +125,8 @@ extern void log_append_redo_recdes2 (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvin
 				     PGLENGTH offset, const RECDES * recdes);
 
 extern void log_append_dboutside_redo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int length, const void *data);
-extern void log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr, int length,
-				 const void *data);
+extern int log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr, int length,
+				const void *data);
 extern void log_append_compensate (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, const VPID * vpid, PGLENGTH offset,
 				   PAGE_PTR pgptr, int length, const void *data, LOG_TDES * tdes);
 extern void log_append_compensate_with_undo_nxlsa (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, const VPID * vpid,
@@ -170,6 +177,11 @@ extern void log_append_run_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvin
 				     const VPID * rcv_vpid, int length, const void *data, const LOG_LSA * ref_lsa);
 extern int log_get_next_nested_top (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postpone_lsa,
 				    LOG_TOPOP_RANGE ** out_nxtop_range_stack);
+extern void log_append_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
+				  int data_size, const char *data);
+extern void log_append_repl_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
+				       int data_size, const char *data, bool by_keys, size_t key_begin,
+				       LOG_LSA * sysop_end_lsa_out);
 extern void log_append_repl_info (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
 
 extern void log_append_supplemental_info (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
@@ -177,7 +189,9 @@ extern void log_append_supplemental_info (THREAD_ENTRY * thread_p, SUPPLEMENT_RE
 extern int log_append_supplemental_lsa (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, OID * classoid,
 					LOG_LSA * undo_lsa, LOG_LSA * redo_lsa);
 
-extern int log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recdes);
+extern int log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recdes, TDE_ALGORITHM tde_algo);
+extern void log_append_supplemental_oos_copy (THREAD_ENTRY * thread_p, int length, const void *data,
+					      TDE_ALGORITHM tde_algo);
 
 extern int log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name, int cached_num,
 					   OID * classoid, const OID * serial_oid);
@@ -203,12 +217,22 @@ extern SCAN_CODE log_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_pa
 /* read an undo image out of the in-flight window instead of draining to a log page first */
 extern bool log_get_undo_record_from_inflight (THREAD_ENTRY * thread_p, const LOG_LSA * lsa, RECDES * recdes,
 					       SCAN_CODE * scan_out);
+/* read an undo image in place out of the log page buffer instead of copying its page first */
+extern bool log_get_undo_record_from_buffer (THREAD_ENTRY * thread_p, const LOG_LSA * lsa, const LOG_LSA * copied_lsa,
+					     RECDES * recdes, SCAN_CODE * scan_out);
 
 extern void log_sysop_start (THREAD_ENTRY * thread_p);
 extern void log_sysop_start_atomic (THREAD_ENTRY * thread_p);
 extern void log_sysop_abort (THREAD_ENTRY * thread_p);
+extern void log_sysop_abort_and_defer_wake (THREAD_ENTRY * thread_p, const LOG_LSA * start_lsa);
 extern void log_sysop_attach_to_outer (THREAD_ENTRY * thread_p);
 extern void log_sysop_commit (THREAD_ENTRY * thread_p);
+/* Releases the page latches the caller held to keep its system operation undoable. A crash before
+ * LOG_SYSOP_START_POSTPONE is durable still undoes the operation, so release only what WAL orders after it: no locks.
+ * It must not log. */
+typedef void (*LOG_SYSOP_RELEASE_FUNC) (THREAD_ENTRY * thread_p, void *arg);
+extern void log_sysop_commit_and_release (THREAD_ENTRY * thread_p, LOG_SYSOP_RELEASE_FUNC release_func,
+					  void *release_arg);
 extern void log_sysop_end_logical_undo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, const VFID * vfid,
 					int undo_size, const char *undo_data);
 extern void log_sysop_end_logical_compensate (THREAD_ENTRY * thread_p, LOG_LSA * undo_nxlsa);
@@ -226,6 +250,7 @@ extern INT64 log_get_clock_msec (void);
 extern void log_wakeup_remove_log_archive_daemon ();
 extern void log_wakeup_checkpoint_daemon ();
 extern void log_wakeup_log_flush_daemon ();
+extern void log_wakeup_log_flush_daemon_for_full_prior_list (THREAD_ENTRY * thread_p, const LOG_LSA * lsa);
 
 extern bool log_is_log_flush_daemon_available ();
 #if defined (SERVER_MODE)
@@ -242,8 +267,70 @@ extern void cdc_daemons_destroy ();
 extern LOG_PAGEID cdc_min_log_pageid_to_keep ();
 extern int cdc_find_lsa_in_progress ();
 
+/*
+ * Log-extraction sessions, common to CDC and flashback.
+ *
+ * Each of them keeps one server-wide session that only the connection which
+ * opened it may use or end, and both read the log on behalf of a DBA. The
+ * functions below are the single place that decides who may do so; CDC and
+ * flashback differ only in the arguments they pass (who counts as a DBA, and
+ * whether a new connection may take over a live session).
+ *
+ * The owner is remembered by fd and client id, not by CSS_CONN_ENTRY: an entry
+ * is reused once its connection closes, so a pointer alone cannot tell a later,
+ * unrelated connection from the one that opened the session.
+ */
+typedef struct log_extract_owner
+{
+  pthread_mutex_t lock;
+  SOCKET fd;			/* the owner's socket, INVALID_SOCKET if there is no session */
+  int client_id;		/* the owner's client id, -1 if there is no session */
+  bool busy;			/* one of the owner's requests is being served */
+} LOG_EXTRACT_OWNER;
+
+#define LOG_EXTRACT_OWNER_INITIALIZER { PTHREAD_MUTEX_INITIALIZER, INVALID_SOCKET, -1, false }
+
+typedef enum
+{
+  LOG_EXTRACT_CDC,		/* a CDC log-server channel, authenticated by its own handshake */
+  LOG_EXTRACT_FLASHBACK		/* a booted client connection running flashback */
+} LOG_EXTRACT_KIND;
+
+typedef enum
+{
+  LOG_EXTRACT_LSA_ISSUED,	/* the position the server handed out last */
+  LOG_EXTRACT_LSA_PREVIOUS,	/* the position before that, asked again after a lost reply */
+  LOG_EXTRACT_LSA_IN_RANGE,	/* not handed out, but inside the range the session was opened for */
+  LOG_EXTRACT_LSA_REJECTED
+} LOG_EXTRACT_LSA_MATCH;
+
+extern bool log_extract_check_authorization (THREAD_ENTRY * thread_p, LOG_EXTRACT_KIND kind);
+extern bool log_extract_owner_claim (LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p, bool takeover,
+				     SOCKET * prev_fd, int *prev_client_id);
+extern bool log_extract_owner_is_owner (LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p);
+extern bool log_extract_owner_is_active (LOG_EXTRACT_OWNER * owner);
+extern bool log_extract_owner_begin_request (LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p);
+extern void log_extract_owner_end_request (LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p);
+extern bool log_extract_owner_release (LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p);
+extern void log_extract_owner_lock (LOG_EXTRACT_OWNER * owner);
+extern void log_extract_owner_unlock (LOG_EXTRACT_OWNER * owner);
+extern bool log_extract_owner_is_owner_locked (const LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p);
+extern void log_extract_owner_clear_locked (LOG_EXTRACT_OWNER * owner);
+extern LOG_EXTRACT_LSA_MATCH log_extract_match_lsa (const LOG_LSA * lsa, const LOG_LSA * issued,
+						    const LOG_LSA * previous, const LOG_LSA * range_start,
+						    const LOG_LSA * range_end);
+
+/* The connection that opened the CDC session. Only a connection that passed the
+ * CDC challenge can claim it (scdc_start_session), so every other CDC request only
+ * has to check that its caller is this owner, with no new wire field. */
+extern LOG_EXTRACT_OWNER cdc_Session_owner;
+
 /* cdc functions */
 extern int cdc_find_lsa (THREAD_ENTRY * thread_p, time_t * input_time, LOG_LSA * start_lsa);
+extern int cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *password, int password_size,
+			       bool * is_dba_group, bool * is_loginable);
+extern bool cdc_get_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *password, int password_size,
+			       bool * is_dba_group);
 extern int cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **user, int num_user,
 				  uint64_t * classoids, int num_class);
 extern int cdc_get_logitem_info (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, int *total_length, int *num_log_info);
@@ -257,7 +344,7 @@ extern int cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa);
 extern int cdc_get_loginfo_metadata (LOG_LSA * lsa, int *length, int *num_log_info);
 
 extern int cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
-extern int cdc_set_extraction_lsa (LOG_LSA * lsa);
+extern int cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes);
 extern void cdc_reinitialize_queue (LOG_LSA * start_lsa);
 
 extern void cdc_pause_producer ();
@@ -274,7 +361,7 @@ extern int cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES *
 			   RECDES * redo_recdes, bool is_flashback);
 extern int cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYPE dml_type, OID classoid,
 				 RECDES * undo_recdes, RECDES * redo_recdes, CDC_LOGINFO_ENTRY * dml_entry,
-				 bool is_flashback);
+				 bool is_flashback, const LOG_LSA * dml_lsa);
 
 //
 // log critical section

@@ -95,6 +95,9 @@ extern bool ut_is_appl_server_ready (int pid, char *ready_flag,
 extern void ut_get_broker_port_name (char *port_name, char *broker_name, int len);
 extern void ut_get_proxy_port_name (char *port_name, char *broker_name, int proxy_id, int len);
 extern void ut_get_as_port_name (char *port_name, char *broker_name, int as_id, int len);
+#if !defined(WINDOWS)
+extern bool ut_is_valid_unix_socket_path (const char *port_name);
+#endif /* !WINDOWS */
 
 extern double ut_size_string_to_kbyte (const char *size_str, const char *default_unit);
 extern double ut_time_string_to_sec (const char *time_str, const char *default_unit);

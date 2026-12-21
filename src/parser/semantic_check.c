@@ -136,12 +136,27 @@ static PT_NODE *pt_make_cast_with_compatible_info (PARSER_CONTEXT * parser, PT_N
 						   SEMAN_COMPATIBLE_INFO * cinfo, bool * new_cast_added);
 static SEMAN_COMPATIBLE_INFO *pt_get_values_query_compatible_info (PARSER_CONTEXT * parser, PT_NODE * node,
 								   bool * need_cast);
+static void pt_keep_typed_null_column (PT_NODE * att);
 static SEMAN_COMPATIBLE_INFO *pt_get_compatible_info (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * select_list1,
 						      PT_NODE * select_list2, bool * need_cast);
+static bool pt_null_takes_info_of (const SEMAN_COMPATIBLE_INFO * cinfo);
 static bool pt_combine_compatible_info (PARSER_CONTEXT * parser, SEMAN_COMPATIBLE_INFO * cinfo1,
 					SEMAN_COMPATIBLE_INFO * cinfo2, PT_NODE * att1, PT_NODE * att2, int index);
 static bool pt_update_compatible_info (PARSER_CONTEXT * parser, SEMAN_COMPATIBLE_INFO * cinfo, PT_TYPE_ENUM common_type,
 				       SEMAN_COMPATIBLE_INFO * att1_info, SEMAN_COMPATIBLE_INFO * att2_info);
+static bool pt_fold_union_needs_derived (PT_NODE * union_node, PT_NODE * active);
+static bool pt_folds_without_distinct (PT_NODE * query);
+static PT_NODE *pt_set_operation_select_list (PARSER_CONTEXT * parser, PT_NODE * union_node, PT_NODE * first);
+static bool pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * order_by, PT_NODE * select_list,
+					    bool to_positions);
+static bool pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * empty_list,
+				     bool explicit_only, SEMAN_COMPATIBLE_INFO ** cinfo, int *cinfo_cnt);
+static void pt_fold_union_keep_collate (PT_NODE * active, SEMAN_COMPATIBLE_INFO * cinfo, int cinfo_cnt);
+static bool pt_fold_union_is_kept_collate (PT_NODE * col);
+static const char *pt_set_operation_column_name (PARSER_CONTEXT * parser, PT_NODE * col, bool * printed);
+static void pt_fold_union_name_columns (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list);
+static PT_NODE *pt_fold_union_as_derived (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list,
+					  bool distinct);
 
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 static PT_NODE *pt_make_parameter (PARSER_CONTEXT * parser, const char *name, int is_out_parameter);
@@ -167,6 +182,7 @@ static PT_NODE *pt_find_aggregate_analytic_post (PARSER_CONTEXT * parser, PT_NOD
 						 int *continue_walk);
 static PT_NODE *pt_find_aggregate_analytic_in_where (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_find_method_call (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+static PT_NODE *pt_find_hierarchical_op (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static void pt_check_attribute_domain (PARSER_CONTEXT * parser, PT_NODE * attr_defs, PT_MISC_TYPE class_type,
 				       const char *self, const bool reuse_oid, PT_NODE * stmt);
 static void pt_check_mutable_attributes (PARSER_CONTEXT * parser, DB_OBJECT * cls, PT_NODE * attr_defs);
@@ -190,9 +206,8 @@ static bool pt_is_compatible_type (const PT_TYPE_ENUM arg1_type, const PT_TYPE_E
 static PT_UNION_COMPATIBLE pt_check_vclass_attr_qspec_compatible (PARSER_CONTEXT * parser, PT_NODE * attr,
 								  PT_NODE * col);
 static PT_NODE *pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, const char *self,
-					    const bool do_semantic_check);
+					    const bool do_semantic_check, PT_NODE ** reached);
 static PT_NODE *pt_type_cast_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs);
-static PT_NODE *pt_check_default_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs);
 static void pt_check_create_view (PARSER_CONTEXT * parser, PT_NODE * stmt);
 static void pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_user (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -201,6 +216,7 @@ static void pt_check_alter_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
+static void pt_check_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -216,7 +232,10 @@ static PT_NODE *pt_check_single_valued_node (PARSER_CONTEXT * parser, PT_NODE * 
 static PT_NODE *pt_check_single_valued_node_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 						  int *continue_walk);
 static void pt_check_into_clause (PARSER_CONTEXT * parser, PT_NODE * qry);
-static void pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * select);
+static PT_NODE *pt_check_into_clause_in_set_operand (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
+						     int *continue_walk);
+static void pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt);
+static void pt_mark_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * select);
 static int pt_normalize_path (PARSER_CONTEXT * parser, REFPTR (char, c));
 static int pt_json_str_codeset_normalization (PARSER_CONTEXT * parser, REFPTR (char, c));
 static int pt_check_json_table_node (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -258,7 +277,7 @@ static PT_NODE *pt_is_parameter_node (PARSER_CONTEXT * parser, PT_NODE * node, v
 static PT_NODE *pt_resolve_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * sort_spec, PT_NODE * select_list);
 static PT_NODE *pt_find_matching_sort_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_list,
 					    PT_NODE * select_list);
-static PT_NODE *pt_remove_unusable_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list);
+static PT_NODE *pt_remove_unusable_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list, PT_NODE * select_list);
 static PT_NODE *pt_check_analytic_function (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_check_filter_index_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_check_filter_index_expr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
@@ -269,6 +288,9 @@ static PT_NODE *pt_get_assignments (PT_NODE * node, bool * dblinked);
 static int pt_check_cume_dist_percent_rank_order_by (PARSER_CONTEXT * parser, PT_NODE * func);
 static PT_UNION_COMPATIBLE pt_get_select_list_coll_compat (PARSER_CONTEXT * parser, PT_NODE * query,
 							   SEMAN_COMPATIBLE_INFO * cinfo, int num_cinfo);
+static PT_UNION_COMPATIBLE pt_apply_attr_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE ** attrs,
+							 bool set_query_type, SEMAN_COMPATIBLE_INFO * cinfo,
+							 int num_cinfo);
 static PT_UNION_COMPATIBLE pt_apply_union_select_list_collation (PARSER_CONTEXT * parser, PT_NODE * query,
 								 SEMAN_COMPATIBLE_INFO * cinfo, int num_cinfo);
 static PT_NODE *pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -281,6 +303,184 @@ static int pt_check_range_partition_strict_increasing (PARSER_CONTEXT * parser, 
 						       PT_NODE * part_next, PT_NODE * column_dt);
 static int pt_coerce_partition_value_with_data_type (PARSER_CONTEXT * parser, PT_NODE * value, PT_NODE * data_type);
 static int pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * param);
+static bool pt_is_direct_internal_lob_dml_source (PARSER_CONTEXT * parser, PT_TYPE_ENUM target_type,
+						  const PT_NODE * source);
+
+/*
+ * pt_is_internal_lob_literal_source () - Is arg a literal, optionally under CAST?
+ *
+ * Note:
+ *   pt_fold_internal_lob_direct_source_values () evaluates a direct source once at prepare time. Anything but a
+ *   literal (host variable, NEXT_VALUE, SYS_DATETIME, ...) can change per execution and must take the ordinary path.
+ */
+static bool
+pt_is_internal_lob_literal_source (const PT_NODE * arg)
+{
+  while (arg != NULL && arg->node_type == PT_EXPR && arg->info.expr.op == PT_CAST)
+    {
+      arg = arg->info.expr.arg1;
+    }
+
+  return arg != NULL && arg->node_type == PT_VALUE;
+}
+
+static bool
+pt_is_direct_internal_lob_dml_source (PARSER_CONTEXT * parser, PT_TYPE_ENUM target_type, const PT_NODE * source)
+{
+  PT_NODE *arg1;
+
+  if (source == NULL || source->node_type != PT_EXPR)
+    {
+      return false;
+    }
+
+  arg1 = (PT_NODE *) source->info.expr.arg1;
+
+  if (target_type == PT_TYPE_CLOB)
+    {
+      if (source->info.expr.op == PT_CLOB_FROM_FILE)
+	{
+	  return pt_is_internal_lob_literal_source (arg1);
+	}
+      if (source->info.expr.op == PT_CFILE_TO_CLOB)
+	{
+	  /* a *_FROM_FILE argument with a literal path can be folded at prepare time */
+	  return pt_is_internal_lob_literal_source (arg1)
+	    || (pt_is_internal_lob_file_source_expr (arg1) && pt_is_internal_lob_literal_source (arg1->info.expr.arg1));
+	}
+      return source->info.expr.op == PT_CHAR_TO_CLOB && pt_is_internal_lob_literal_source (arg1);
+    }
+
+  if (target_type == PT_TYPE_BLOB)
+    {
+      if (source->info.expr.op == PT_BLOB_FROM_FILE)
+	{
+	  return pt_is_internal_lob_literal_source (arg1);
+	}
+      if (source->info.expr.op == PT_BFILE_TO_BLOB)
+	{
+	  return pt_is_internal_lob_literal_source (arg1)
+	    || (pt_is_internal_lob_file_source_expr (arg1) && pt_is_internal_lob_literal_source (arg1->info.expr.arg1));
+	}
+      return (source->info.expr.op == PT_BIT_TO_BLOB || source->info.expr.op == PT_CHAR_TO_BLOB)
+	&& pt_is_internal_lob_literal_source (arg1);
+    }
+
+  return false;
+}
+
+/*
+ * pt_mark_direct_internal_lob_source () - Flag source when it is the direct streaming value of a target_type column.
+ */
+static void
+pt_mark_direct_internal_lob_source (PARSER_CONTEXT * parser, PT_TYPE_ENUM target_type, PT_NODE * source)
+{
+  if (PT_IS_LOB_TYPE (target_type) && pt_is_direct_internal_lob_dml_source (parser, target_type, source))
+    {
+      source->info.expr.is_lob_direct_target = true;
+    }
+}
+
+/*
+ * pt_mark_direct_internal_lob_values () - pt_mark_direct_internal_lob_source () for each column of a VALUES list.
+ */
+static void
+pt_mark_direct_internal_lob_values (PARSER_CONTEXT * parser, PT_NODE * attr_list, PT_NODE * values)
+{
+  for (; attr_list != NULL && values != NULL; attr_list = attr_list->next, values = values->next)
+    {
+      pt_mark_direct_internal_lob_source (parser, attr_list->type_enum, values);
+    }
+}
+
+typedef struct internal_lob_prepare_check INTERNAL_LOB_PREPARE_CHECK;
+struct internal_lob_prepare_check
+{
+  int direct_source_depth;
+  bool saw_file_source;
+  bool saw_uncovered_file_source;
+};
+
+static PT_NODE *
+pt_check_internal_lob_prepare_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  INTERNAL_LOB_PREPARE_CHECK *check = (INTERNAL_LOB_PREPARE_CHECK *) arg;
+
+  *continue_walk = PT_CONTINUE_WALK;
+  if (pt_is_internal_lob_direct_source_expr (node))
+    {
+      check->direct_source_depth++;
+    }
+
+  if (pt_is_internal_lob_file_source_expr (node))
+    {
+      check->saw_file_source = true;
+      if (check->direct_source_depth == 0)
+	{
+	  check->saw_uncovered_file_source = true;
+	}
+    }
+  return node;
+}
+
+static PT_NODE *
+pt_check_internal_lob_prepare_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  INTERNAL_LOB_PREPARE_CHECK *check = (INTERNAL_LOB_PREPARE_CHECK *) arg;
+
+  if (pt_is_internal_lob_direct_source_expr (node))
+    {
+      check->direct_source_depth--;
+    }
+  return node;
+}
+
+static void
+pt_allow_direct_internal_lob_file_dml_prepare (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  INTERNAL_LOB_PREPARE_CHECK check = { 0, false, false };
+
+  if (statement == NULL || !statement->flag.cannot_prepare_only_internal_lob_file)
+    {
+      return;
+    }
+
+  (void) parser_walk_tree (parser, statement, pt_check_internal_lob_prepare_pre, &check,
+			   pt_check_internal_lob_prepare_post, &check);
+  if (check.saw_file_source && !check.saw_uncovered_file_source)
+    {
+      statement->flag.cannot_prepare = 0;
+      statement->flag.cannot_prepare_only_internal_lob_file = 0;
+    }
+}
+
+/*
+ * pt_null_takes_info_of () - can an untyped NULL in a set operation or VALUES column take this domain as it is
+ *   return: true if the NULL side is cast to the domain, false if the column is left as it is
+ *   cinfo(in): compatible info of the non-NULL side
+ *
+ * Note: a string or numeric info without precision is no domain.
+ * shortcut: host variables, objects, collections and ENUM leave the NULL side uncast because the compatible info
+ *   cannot carry their class or element domain, and bit strings because the compatible info keeps no bit length and
+ *   a bit string NULL cast kept for execution breaks the list file; extend when such a column must keep its type.
+ */
+static bool
+pt_null_takes_info_of (const SEMAN_COMPATIBLE_INFO * cinfo)
+{
+  PT_TYPE_ENUM type = cinfo->type_enum;
+
+  if (PT_IS_BIT_STRING_TYPE (type))
+    {
+      return false;
+    }
+  if (PT_IS_STRING_TYPE (type) || type == PT_TYPE_NUMERIC)
+    {
+      return cinfo->prec != 0;
+    }
+
+  return ((PT_IS_NUMERIC_TYPE (type) && type != PT_TYPE_LOGICAL) || PT_IS_DATE_TIME_TYPE (type)
+	  || type == PT_TYPE_JSON || PT_IS_LOBFILE_TYPE (type));
+}
 
 /* pt_combine_compatible_info () - combine two cinfo into cinfo1
  *   return: true if compatible, else false
@@ -316,6 +516,17 @@ pt_combine_compatible_info (PARSER_CONTEXT * parser, SEMAN_COMPATIBLE_INFO * cin
     {
       cinfo2->idx = index;
       pt_get_compatible_info_from_node (att2, cinfo2);
+    }
+
+  /* an untyped NULL does not type the column: the other side keeps its domain */
+  if (cinfo2->type_enum == PT_TYPE_NULL && pt_null_takes_info_of (cinfo1))
+    {
+      return true;
+    }
+  if (cinfo1->type_enum == PT_TYPE_NULL && pt_null_takes_info_of (cinfo2))
+    {
+      *cinfo1 = *cinfo2;
+      return true;
     }
 
   common_type = pt_common_type (cinfo1->type_enum, cinfo2->type_enum);
@@ -416,6 +627,7 @@ pt_values_query_to_compatible_cast (PARSER_CONTEXT * parser, PT_NODE * node, SEM
   bool need_to_cast;
   PT_NODE_LIST_INFO *cur_node_list_info;
   bool is_select_data_type_set = false;
+  SEMAN_COMPATIBLE_INFO att_cinfo;
 
   assert (parser != NULL && node != NULL && cinfo != NULL);
   assert (node->node_type == PT_SELECT && PT_IS_VALUE_QUERY (node));
@@ -458,7 +670,17 @@ pt_values_query_to_compatible_cast (PARSER_CONTEXT * parser, PT_NODE * node, SEM
 		  goto end;
 		}
 
-	      new_att = pt_make_cast_with_compatible_info (parser, att, next_att, cinfo + i, &new_cast_added);
+	      memcpy (&att_cinfo, &(cinfo[i]), sizeof (att_cinfo));
+
+	      if (PT_HAS_COLLATION (att->type_enum) && att->data_type != NULL)
+		{
+		  /* keep the collation of the value, as pt_to_compatible_cast () does for a select list: the one in cinfo
+		   * is not inferred, and the collation of a set operation already cast to it must stay */
+		  att_cinfo.coll_infer.coll_id = att->data_type->info.data_type.collation_id;
+		  att_cinfo.coll_infer.codeset = (INTL_CODESET) att->data_type->info.data_type.units;
+		}
+
+	      new_att = pt_make_cast_with_compatible_info (parser, att, next_att, &att_cinfo, &new_cast_added);
 	      if (new_att == NULL)
 		{
 		  goto out_of_mem;
@@ -498,6 +720,46 @@ end:
 out_of_mem:
   PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
   return NULL;
+}
+
+/*
+ * pt_type_union_bind () - CBRD-27583: in the compilation of a bind type signature, a user host
+ *   variable a set operation's or a VALUES column leaves untyped (MAYBE) against a typed operand that is not a bind
+ *   takes its value's type, so the column's common type and casts are a literal's of that type (a NULL's a NULL
+ *   literal's); the position compiles as value-typed (pt_assign_host_var_positions records the value's domain).
+ *   A bind its context types (expected domain, a PL static SQL bind's declared type), a column of binds alone
+ *   (binds of different types fail with -494), and a bind against a number or a string keep their compilation: a
+ *   typed bind is fully coercible and would pass the collation check, and a number's column keeps the type it has
+ *   without a signature, whether or not another column makes the statement compile a signature.
+ */
+static void
+pt_type_union_bind (PARSER_CONTEXT * parser, PT_NODE * att, const PT_NODE * mate)
+{
+  if (mate->node_type == PT_HOST_VAR || mate->type_enum == PT_TYPE_MAYBE || mate->type_enum == PT_TYPE_NONE
+      || mate->type_enum == PT_TYPE_NULL || PT_IS_NUMERIC_TYPE (mate->type_enum)
+      || PT_IS_STRING_TYPE (mate->type_enum) || PT_HAS_COLLATION (mate->type_enum))
+    {
+      return;
+    }
+  (void) pt_type_host_var_by_value (parser, att);
+}
+
+/*
+ * pt_keep_typed_null_column () - keep the type of a typed NULL (CAST (NULL AS T)) in a set operation or VALUES
+ *				   column; folding would make it an untyped NULL after the column was typed T
+ *   return: none
+ *   att(in): column of a select list or VALUES row
+ */
+static void
+pt_keep_typed_null_column (PT_NODE * att)
+{
+  /* bit strings are left out as in pt_null_takes_info_of */
+  if (att->node_type == PT_EXPR && att->info.expr.op == PT_CAST && att->type_enum != PT_TYPE_NULL
+      && !PT_IS_BIT_STRING_TYPE (att->type_enum) && att->info.expr.arg1 != NULL
+      && att->info.expr.arg1->type_enum == PT_TYPE_NULL)
+    {
+      att->flag.do_not_fold = 1;
+    }
 }
 
 /*
@@ -558,6 +820,15 @@ pt_get_compatible_info (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * selec
   /* compare the columns */
   for (i = 0, att1 = select_list1, att2 = select_list2; i < cnt1; ++i, att1 = att1->next, att2 = att2->next)
     {
+      pt_keep_typed_null_column (att1);
+      pt_keep_typed_null_column (att2);
+
+      if (node->node_type != PT_CTE)
+	{
+	  /* a recursive CTE's recursive part was typed with its non-recursive part's binds untyped */
+	  pt_type_union_bind (parser, att1, att2);
+	  pt_type_union_bind (parser, att2, att1);
+	}
       compatible = pt_union_compatible (parser, att1, att2, false, &is_object_type);
       if (compatible == PT_UNION_INCOMP)
 	{
@@ -723,6 +994,13 @@ pt_make_cast_with_compatible_info (PARSER_CONTEXT * parser, PT_NODE * att, PT_NO
       PT_EXPR_INFO_SET_FLAG (new_att, PT_EXPR_INFO_CAST_SHOULD_FOLD);
 
       *new_cast_added = true;
+    }
+
+  /* folding would turn the cast NULL back into an untyped NULL and drop the column type (bit strings are left out
+   * as in pt_null_takes_info_of) */
+  if (new_att->info.expr.arg1->type_enum == PT_TYPE_NULL && !PT_IS_BIT_STRING_TYPE (new_att->type_enum))
+    {
+      new_att->flag.do_not_fold = 1;
     }
 
   return new_att;
@@ -1049,6 +1327,17 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
   if (arg1->node_type == PT_EXPR && arg1->info.expr.op == PT_CAST)
     {
       /* arg1 is a cast, so arg1.type_enum is not yet set; pull type from expression's cast type */
+      if (arg1->info.expr.cast_type == NULL)
+	{
+	  /* arg1 is a COLLATE modifier whose type could not be resolved (e.g. COLLATE on a non-string value).
+	   * Type checking does not stop at that error inside a collection constructor or an IN list, so the outer
+	   * CAST still comes here; the error is already set. */
+	  if (!pt_has_error (parser))
+	    {
+	      PT_INTERNAL_ERROR (parser, "null cast type");
+	    }
+	  return false;
+	}
       arg_type = arg1->info.expr.cast_type->type_enum;
     }
   else
@@ -1070,6 +1359,8 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_DATE:
 	  /* allow numeric to TIME and TIMESTAMP conversions */
 	case PT_TYPE_DATETIME:
@@ -1078,8 +1369,8 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1099,12 +1390,14 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_TIME:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1124,12 +1417,14 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_DATE:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1159,11 +1454,13 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1184,11 +1481,13 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1238,9 +1537,44 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
 	case PT_TYPE_CLOB:
+	case PT_TYPE_CFILE:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
 	  break;
 	default:
+	  break;
+	}
+      break;
+    case PT_TYPE_BLOB:
+      switch (cast_type)
+	{
+	case PT_TYPE_BIT:
+	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_ENUMERATION:
+	  break;
+	case PT_TYPE_CLOB:
+	case PT_TYPE_CFILE:
+	  cast_is_valid = PT_CAST_UNSUPPORTED;
+	  break;
+	default:
+	  cast_is_valid = PT_CAST_INVALID;
+	  break;
+	}
+      break;
+    case PT_TYPE_CLOB:
+      switch (cast_type)
+	{
+	case PT_TYPE_CHAR:
+	case PT_TYPE_VARCHAR:
+	case PT_TYPE_CLOB:
+	case PT_TYPE_ENUMERATION:
+	  break;
+	case PT_TYPE_BLOB:
+	case PT_TYPE_BFILE:
+	  cast_is_valid = PT_CAST_UNSUPPORTED;
+	  break;
+	default:
+	  cast_is_valid = PT_CAST_INVALID;
 	  break;
 	}
       break;
@@ -1265,6 +1599,7 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
 	case PT_TYPE_DATE:
 	case PT_TYPE_TIME:
 	case PT_TYPE_TIMESTAMP:
@@ -1273,11 +1608,12 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_DATETIME:
 	case PT_TYPE_DATETIMETZ:
 	case PT_TYPE_DATETIMELTZ:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
+	case PT_TYPE_CLOB:
 	case PT_TYPE_CHAR:
 	case PT_TYPE_VARCHAR:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
@@ -1286,15 +1622,15 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	  break;
 	}
       break;
-    case PT_TYPE_BLOB:
+    case PT_TYPE_BFILE:
       switch (cast_type)
 	{
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
-	case PT_TYPE_BLOB:
+	case PT_TYPE_BFILE:
 	case PT_TYPE_ENUMERATION:
 	  break;
-	case PT_TYPE_CLOB:
+	case PT_TYPE_CFILE:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
 	  break;
 	default:
@@ -1302,15 +1638,15 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	  break;
 	}
       break;
-    case PT_TYPE_CLOB:
+    case PT_TYPE_CFILE:
       switch (cast_type)
 	{
 	case PT_TYPE_CHAR:
 	case PT_TYPE_VARCHAR:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_ENUMERATION:
 	  break;
-	case PT_TYPE_BLOB:
+	case PT_TYPE_BFILE:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
 	  break;
 	default:
@@ -2229,6 +2565,18 @@ pt_union_compatible (PARSER_CONTEXT * parser, PT_NODE * item1, PT_NODE * item2, 
       return PT_UNION_COMP;
     }
 
+  /* an untyped NULL does not type the column: cast it to the other side's domain */
+  if (!view_definition_context && (typ1 == PT_TYPE_NULL || typ2 == PT_TYPE_NULL))
+    {
+      SEMAN_COMPATIBLE_INFO other_info;
+
+      pt_get_compatible_info_from_node ((typ1 == PT_TYPE_NULL) ? item2 : item1, &other_info);
+      if (pt_null_takes_info_of (&other_info))
+	{
+	  return PT_UNION_INCOMP;
+	}
+    }
+
   if (typ2 == PT_TYPE_NA || typ2 == PT_TYPE_NULL)
     {
       /* NA is compatible with any type except PT_TYPE_NONE */
@@ -2617,6 +2965,22 @@ pt_get_common_type_for_union (PARSER_CONTEXT * parser, PT_NODE * att1, PT_NODE *
   dt1 = att1->data_type;
   dt2 = att2->data_type;
 
+  if ((att1->type_enum == PT_TYPE_NULL) != (att2->type_enum == PT_TYPE_NULL))
+    {
+      PT_NODE *other = (att1->type_enum == PT_TYPE_NULL) ? att2 : att1;
+      SEMAN_COMPATIBLE_INFO other_info;
+
+      /* an untyped NULL does not type the column: the other side keeps its domain, the NULL side is cast to it */
+      pt_get_compatible_info_from_node (other, &other_info);
+      if (pt_null_takes_info_of (&other_info))
+	{
+	  other_info.idx = idx;
+	  *cinfo = other_info;
+	  *need_cast = true;
+	  return att1;
+	}
+    }
+
   if ((PT_IS_STRING_TYPE (att1->type_enum) && att2->type_enum == PT_TYPE_MAYBE)
       || (PT_IS_STRING_TYPE (att2->type_enum) && att1->type_enum == PT_TYPE_MAYBE))
     {
@@ -2706,6 +3070,43 @@ pt_check_union_compatibility (PARSER_CONTEXT * parser, PT_NODE * node)
     {
       return NULL;
     }
+
+  /* CBRD-26782: LOB family (BFILE / CFILE / BLOB / CLOB) columns are not
+   * allowed in UNION / INTERSECT / DIFFERENCE select lists. Only the visible
+   * select-list columns participate in the set operation (arity/compat below
+   * use EXCLUDE_HIDDEN_COLUMNS), so skip system-added hidden columns here.
+   * UNION ALL compares no values, so it carries a CLOB/BLOB as develop's LOB. */
+  {
+    PT_NODE *lob_iter;
+    bool is_union_all = (node->node_type == PT_UNION && node->info.query.all_distinct == PT_ALL);
+
+    for (lob_iter = attrs1; lob_iter != NULL; lob_iter = lob_iter->next)
+      {
+	if (lob_iter->flag.is_hidden_column)
+	  {
+	    continue;
+	  }
+	if (PT_IS_LOBFILE_TYPE (lob_iter->type_enum) || (!is_union_all && PT_IS_LOB_TYPE (lob_iter->type_enum)))
+	  {
+	    PT_ERRORmf2 (parser, lob_iter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
+			 pt_short_print (parser, lob_iter), pt_show_type_enum (lob_iter->type_enum));
+	    return NULL;
+	  }
+      }
+    for (lob_iter = attrs2; lob_iter != NULL; lob_iter = lob_iter->next)
+      {
+	if (lob_iter->flag.is_hidden_column)
+	  {
+	    continue;
+	  }
+	if (PT_IS_LOBFILE_TYPE (lob_iter->type_enum) || (!is_union_all && PT_IS_LOB_TYPE (lob_iter->type_enum)))
+	  {
+	    PT_ERRORmf2 (parser, lob_iter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
+			 pt_short_print (parser, lob_iter), pt_show_type_enum (lob_iter->type_enum));
+	    return NULL;
+	  }
+      }
+  }
 
   cnt1 = pt_length_of_select_list (attrs1, EXCLUDE_HIDDEN_COLUMNS);
   cnt2 = pt_length_of_select_list (attrs2, EXCLUDE_HIDDEN_COLUMNS);
@@ -4014,6 +4415,16 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 	  goto end;
 	}
 
+      /* LEVEL and the like have no value outside a hierarchical query */
+      node_ptr = NULL;
+      (void) parser_walk_tree (parser, default_value, pt_find_hierarchical_op, &node_ptr, NULL, NULL);
+      if (node_ptr != NULL)
+	{
+	  PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_EXPR_NOT_ALLOWED,
+		      pt_show_binopcode (node_ptr->info.expr.op));
+	  goto end;
+	}
+
       result = pt_semantic_type (parser, data_default, NULL);
       if (result != NULL)
 	{
@@ -4027,6 +4438,9 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 	      data_default_list = result;
 	    }
 	  data_default = result;
+	  /* pt_semantic_type () may fold the default value into a constant and free the node read above;
+	   * the checks below must walk the value the node holds now, not the freed one. */
+	  default_value = data_default->info.data_default.default_value;
 	}
       else
 	{
@@ -4114,12 +4528,23 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 int
 pt_attr_check_default_cs_coll (PARSER_CONTEXT * parser, PT_NODE * attr, int default_cs, int default_coll)
 {
-  int attr_cs = attr->data_type->info.data_type.units;
-  int attr_coll = attr->data_type->info.data_type.collation_id;
+  int attr_cs;
+  int attr_coll;
   LANG_COLLATION *lc;
   int err = NO_ERROR;
 
   assert (default_coll >= 0);
+
+  if (attr->data_type == NULL)
+    {
+      /* A view column derived from a NULL literal or a NULL-typed expression (e.g. "select null m",
+       * "select concat (null, null) m") is typed VARCHAR without a data type node. Leave it as is: the default domain
+       * is used, the same as when the view is first created. */
+      return NO_ERROR;
+    }
+
+  attr_cs = attr->data_type->info.data_type.units;
+  attr_coll = attr->data_type->info.data_type.collation_id;
 
   if (attr->data_type->info.data_type.has_cs_spec)
     {
@@ -4241,6 +4666,29 @@ pt_find_method_call (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *co
 }
 
 /*
+ * pt_find_hierarchical_op () - search for an operator that only a hierarchical query can evaluate
+ *
+ * result	  : parser tree node
+ * parser(in)	  : parser
+ * tree(in)	  : parser tree node
+ * arg(in/out)	  : the operator node found, if any
+ * continue_walk  : Continue walk.
+ */
+static PT_NODE *
+pt_find_hierarchical_op (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  PT_NODE **found = (PT_NODE **) arg;
+
+  if (PT_IS_EXPR_NODE (tree) && PT_REQUIRES_HIERARCHICAL_QUERY (tree->info.expr.op))
+    {
+      *found = tree;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return tree;
+}
+
+/*
  * pt_find_query () - search for a query
  *
  * result	  : parser tree node
@@ -4281,7 +4729,8 @@ pt_find_default_expression (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, 
 
   if (tree == NULL || !PT_IS_EXPR_NODE (tree))
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not under this node, but the nodes after it are still searched */
+      *continue_walk = PT_LIST_WALK;
       return tree;
     }
 
@@ -4339,7 +4788,8 @@ pt_find_aggregate_function (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, 
 
   if (tree == NULL || (!PT_IS_EXPR_NODE (tree) && !PT_IS_FUNCTION (tree)))
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not under this node, but the nodes after it are still searched */
+      *continue_walk = PT_LIST_WALK;
     }
 
   if (pt_is_aggregate_function (parser, tree))
@@ -4388,10 +4838,10 @@ pt_find_aggregate_analytic_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *a
       /*
        * Don't search children nodes of this query node, since
        * pt_find_aggregate_analytic_in_where already did it.
-       * We may continue walking to search in the rest parts,
-       * See pt_find_aggregate_analytic_post.
+       * The nodes after it (the next arguments of a function, the next items of a list) are still searched
+       * unless one was found here.
        */
-      *continue_walk = PT_STOP_WALK;
+      *continue_walk = (find != NULL) ? PT_STOP_WALK : PT_LIST_WALK;
     }
   else if (PT_IS_FUNCTION (tree))
     {
@@ -5134,6 +5584,8 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  MOP me = NULL;
 	  MOP owner = NULL;
 	  bool change_owner_flag = false;
+	  PT_NODE *const save_next = qry->next;
+	  PT_NODE *checked = NULL;
 
 	  if (db_client_type_is_loaddb ())
 	    {
@@ -5151,7 +5603,17 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 		}
 	    }
 
-	  pt_validate_query_spec (parser, qry, db);
+	  (void) pt_validate_query_spec (parser, qry, db, &checked);
+	  if (checked != NULL)
+	    {
+	      /* the checks can leave another node in place of the query and free the query, as a set operation whose
+	       * operands are all empty folds into one of them: the statement takes that node, as ALTER VIEW ... AS does
+	       * (pt_check_create_view ()). Left with the freed node, do_alter () got no query, so ADD QUERY added none
+	       * and CHANGE QUERY failed (CBRD-28385). On an error too: a check that fails after the fold leaves the
+	       * statement on the node in place, not the freed one (CBRD-28746); the error stays in the parser */
+	      checked->next = save_next;
+	      alter->info.alter.alter_clause.query.query = checked;
+	    }
 
 	  if (change_owner_flag)
 	    {
@@ -5647,6 +6109,15 @@ pt_find_partition_column_count (PT_NODE * expr, PT_NODE ** name_node)
     case PT_EXP:
     case PT_SQRT:
     case PT_TRUNC:
+    case PT_BIT_TO_BFILE:
+    case PT_BFILE_FROM_FILE:
+    case PT_BFILE_LENGTH:
+    case PT_BFILE_TO_BIT:
+    case PT_CHAR_TO_BFILE:
+    case PT_CHAR_TO_CFILE:
+    case PT_CFILE_FROM_FILE:
+    case PT_CFILE_LENGTH:
+    case PT_CFILE_TO_CHAR:
     case PT_BIT_TO_BLOB:
     case PT_BLOB_FROM_FILE:
     case PT_BLOB_LENGTH:
@@ -5656,6 +6127,10 @@ pt_find_partition_column_count (PT_NODE * expr, PT_NODE ** name_node)
     case PT_CLOB_FROM_FILE:
     case PT_CLOB_LENGTH:
     case PT_CLOB_TO_CHAR:
+    case PT_BFILE_TO_BLOB:
+    case PT_BLOB_TO_BFILE:
+    case PT_CFILE_TO_CLOB:
+    case PT_CLOB_TO_CFILE:
     case PT_TYPEOF:
     case PT_INET_ATON:
     case PT_INET_NTOA:
@@ -5936,7 +6411,7 @@ pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj)
   int name_count, valchk, parts_cnt;
   PT_VALUE_LINKS vlinks = { NULL, NULL };
   PT_VALUE_LINKS *pvl, *delpvl;
-  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false };
+  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   PT_NODE *expr_type;
   SM_CLASS *smclass;
   SM_ATTRIBUTE *smatt;
@@ -7516,6 +7991,8 @@ pt_check_cyclic_reference_in_view_spec (PARSER_CONTEXT * parser, PT_NODE * node,
 	  if (result != NULL)
 	    {
 	      query_spec = *result;
+	      /* specs referring a CTE are not views; resolve them so that they are not compared with self */
+	      query_spec = parser_walk_tree (query_cache, query_spec, NULL, NULL, pt_resolve_cte_specs, NULL);
 	      parser_walk_tree (query_cache, query_spec, pt_check_cyclic_reference_in_view_spec, arg, NULL, NULL);
 	    }
 
@@ -7546,6 +8023,11 @@ pt_check_cyclic_reference_in_view_spec (PARSER_CONTEXT * parser, PT_NODE * node,
  *   qry(in): a vclass query specification
  *   attrs(in): the attributes of the vclass
  *   self(in): name of vclass being created/altered
+ *   do_semantic_check(in): run the semantic check of qry first
+ *   reached(out): if not NULL, the node the checks left in place of qry so far, on an error too. The semantic check
+ *		   can leave another node and free qry, as a set operation whose operands are all empty folds into one
+ *		   of them, and a later check can still fail and return NULL: a caller that keeps qry takes this node
+ *		   (CBRD-28746)
  *
  * Note :
  * check that query_spec:
@@ -7556,10 +8038,15 @@ pt_check_cyclic_reference_in_view_spec (PARSER_CONTEXT * parser, PT_NODE * node,
 
 static PT_NODE *
 pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, const char *self,
-			    const bool do_semantic_check)
+			    const bool do_semantic_check, PT_NODE ** reached)
 {
   PT_NODE *columns, *col, *attr;
   int col_count, attr_count;
+
+  if (reached != NULL)
+    {
+      *reached = qry;
+    }
 
   if (!pt_is_query (qry))
     {
@@ -7577,7 +8064,16 @@ pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * at
       qry = pt_semantic_check (parser, qry);
       if (pt_has_error (parser) || qry == NULL)
 	{
+	  /* no node to hand back: the check failed before it left one */
+	  if (reached != NULL)
+	    {
+	      *reached = NULL;
+	    }
 	  return NULL;
+	}
+      if (reached != NULL)
+	{
+	  *reached = qry;
 	}
     }
 
@@ -7601,6 +8097,10 @@ pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * at
   if (pt_has_error (parser) || qry == NULL)
     {
       return NULL;
+    }
+  if (reached != NULL)
+    {
+      *reached = qry;
     }
 
   /* foreach normal/shared attribute and query_spec column do */
@@ -7876,139 +8376,6 @@ pt_type_cast_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE 
 }
 
 /*
- * pt_check_default_vclass_query_spec () -
- *   return: new attrs node including default values
- *   parser(in):
- *   qry(in):
- *   attrs(in):
- *
- * For all those view attributes that don't have implicit default values,
- * copy the default values from the original table
- *
- * NOTE: there are two ways attrs is constructed at this point:
- *  - stmt: create view (attr_list) as select... and the attrs will be created directly from the statement
- *  - stmt: create view as select... and the attrs will be created from the query's select list
- * In both cases, each attribute in attrs will correspond to the column in the select list at the same index
- */
-static PT_NODE *
-pt_check_default_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs)
-{
-  PT_NODE *attr, *col;
-  PT_NODE *columns = pt_get_select_list (parser, qry);
-  PT_NODE *default_data = NULL;
-  PT_NODE *default_value = NULL;
-  PT_NODE *spec, *entity_name;
-  DB_OBJECT *obj;
-  DB_ATTRIBUTE *col_attr;
-
-  /* Import default value and on update default expr from referenced table
-   * for those attributes in the the view that don't have them. */
-  for (attr = attrs, col = columns; attr && col; attr = attr->next, col = col->next)
-    {
-      if (attr->info.attr_def.data_default != NULL && attr->info.attr_def.on_update != DB_DEFAULT_NONE)
-	{
-	  /* default values are overwritten */
-	  continue;
-	}
-      if (col->node_type != PT_NAME)
-	{
-	  continue;
-	}
-      if (col->info.name.spec_id == 0)
-	{
-	  continue;
-	}
-
-      spec = (PT_NODE *) col->info.name.spec_id;
-      entity_name = spec->info.spec.entity_name;
-      if (entity_name == NULL || !PT_IS_NAME_NODE (entity_name))
-	{
-	  continue;
-	}
-
-      obj = entity_name->info.name.db_object;
-      if (obj == NULL)
-	{
-	  continue;
-	}
-
-      col_attr = db_get_attribute_force (obj, col->info.name.original);
-      if (col_attr == NULL)
-	{
-	  continue;
-	}
-
-      if (attr->info.attr_def.on_update == DB_DEFAULT_NONE)
-	{
-	  attr->info.attr_def.on_update = col_attr->on_update_default_expr;
-	}
-
-      if (attr->info.attr_def.data_default == NULL)
-	{
-	  if (DB_IS_NULL (&col_attr->default_value.value)
-	      && (col_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE))
-	    {
-	      /* don't create any default node if default value is null unless default expression type is not
-	       * DB_DEFAULT_NONE */
-	      continue;
-	    }
-
-	  if (col_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE)
-	    {
-	      default_value = pt_dbval_to_value (parser, &col_attr->default_value.value);
-	      if (default_value == NULL)
-		{
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-
-	      default_data = parser_new_node (parser, PT_DATA_DEFAULT);
-	      if (default_data == NULL)
-		{
-		  parser_free_tree (parser, default_value);
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-	      default_data->info.data_default.default_value = default_value;
-	      default_data->info.data_default.shared = PT_DEFAULT;
-	      default_data->info.data_default.default_expr_type = DB_DEFAULT_NONE;
-	    }
-	  else
-	    {
-	      default_value =
-		pt_make_default_value_tree_from_default_expr (parser, &col_attr->default_value.default_expr);
-	      if (default_value == NULL)
-		{
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-
-	      default_data = parser_new_node (parser, PT_DATA_DEFAULT);
-	      if (default_data == NULL)
-		{
-		  parser_free_tree (parser, default_value);
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-
-	      default_data->info.data_default.default_value = default_value;
-	      default_data->info.data_default.shared = PT_DEFAULT;
-	      default_data->info.data_default.default_expr_type =
-		col_attr->default_value.default_expr.default_expr_type;
-	    }
-
-	  attr->info.attr_def.data_default = default_data;
-	}
-    }
-
-  return attrs;
-
-error:
-  parser_free_tree (parser, attrs);
-  return NULL;
-}
-
-/*
  * pt_check_create_view () - do semantic checks on a create vclass statement
  *   or an "ALTER VIEW AS SELECT" statement
  *
@@ -8212,7 +8579,7 @@ pt_check_create_view (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
       crt_qry->next = NULL;
 
-      result_stmt = pt_check_vclass_query_spec (parser, crt_qry, all_attrs, name, false);
+      result_stmt = pt_check_vclass_query_spec (parser, crt_qry, all_attrs, name, false, NULL);
       if (pt_has_error (parser))
 	{
 	  return;
@@ -8223,17 +8590,6 @@ pt_check_create_view (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  return;
 	}
       crt_qry = result_stmt;
-
-      all_attrs = pt_check_default_vclass_query_spec (parser, crt_qry, all_attrs);
-      if (pt_has_error (parser))
-	{
-	  return;
-	}
-      if (all_attrs == NULL)
-	{
-	  PT_ERRORm (parser, stmt, MSGCAT_SET_ERROR, -(ER_GENERIC_ERROR));
-	  return;
-	}
 
       result_stmt = pt_type_cast_vclass_query_spec (parser, crt_qry, all_attrs);
       if (pt_has_error (parser))
@@ -8336,6 +8692,7 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   bool found_auto_increment = false;
   bool found_tbl_comment = false;
   bool found_tbl_encrypt = false;
+  bool found_tbl_replication = false;
   int error = NO_ERROR;
 
   entity_type = node->info.create_entity.entity_type;
@@ -8460,6 +8817,20 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	    else
 	      {
 		found_tbl_encrypt = true;
+	      }
+	  }
+	  break;
+	case PT_TABLE_OPTION_REPLICATION:
+	  {
+	    if (found_tbl_replication)
+	      {
+		PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DUPLICATE_TABLE_OPTION,
+			    parser_print_tree (parser, tbl_opt));
+		return;
+	      }
+	    else
+	      {
+		found_tbl_replication = true;
 	      }
 	  }
 	  break;
@@ -8726,7 +9097,9 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 		  return;
 		}
 
+	      /* the check folds a set operation into another node and frees the one the statement holds */
 	      select = pt_semantic_check (parser, select);
+	      node->info.create_entity.create_select = select;
 	    }
 	  /* INSERT ... SELECT needs to do a semantic check to handle the subquery cache. */
 	  else
@@ -8739,6 +9112,7 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	      if (has_cache_hint)
 		{
 		  select = pt_semantic_check (parser, select);
+		  node->info.create_entity.create_select = select;
 		}
 	    }
 
@@ -9407,6 +9781,58 @@ pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
   /* old_synonym_obj != NULL && new_synonym_obj == NULL && er_errid () == ER_LC_UNKNOWN_CLASSNAME */
 }
 
+/*
+ * pt_check_sensitivity_label () - static checks of CREATE/ALTER/DROP SENSITIVITY LABEL
+ *   return: none
+ *   parser(in): parser context
+ *   node(in): the statement
+ *
+ *   Whether a name or a level is registered is checked at execution, since it can change after prepare.
+ */
+static void
+pt_check_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_SENSITIVITY_LABEL_INFO *info = &node->info.sensitivity_label;
+  PT_NODE *target, *other;
+
+  if (info->level != NULL && info->level->info.value.data_value.i < 1)
+    {
+      PT_ERRORm (parser, info->level, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SENSITIVITY_LABEL_INVALID_LEVEL);
+      return;
+    }
+
+  if (node->node_type == PT_ALTER_SENSITIVITY_LABEL && info->new_name == NULL && info->level == NULL
+      && info->comment == NULL)
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SENSITIVITY_LABEL_ALTER_NO_OPTION);
+      return;
+    }
+
+  if (info->kind != PT_SENSITIVITY_LABEL_COLUMN)
+    {
+      return;
+    }
+
+  /* pt_set_user_specified_name () has put the current user on each class name written without an owner, so t.a and
+   * <current user>.t.a compare equal */
+  for (target = info->target_list; target != NULL; target = target->next)
+    {
+      for (other = target->next; other != NULL; other = other->next)
+	{
+	  if (!pt_str_compare (PT_NAME_ORIGINAL (target->info.dot.arg1), PT_NAME_ORIGINAL (other->info.dot.arg1),
+			       CASE_INSENSITIVE)
+	      && !pt_str_compare (PT_NAME_ORIGINAL (target->info.dot.arg2), PT_NAME_ORIGINAL (other->info.dot.arg2),
+				  CASE_INSENSITIVE))
+	    {
+	      PT_ERRORmf2 (parser, other, MSGCAT_SET_PARSER_SEMANTIC,
+			   MSGCAT_SEMANTIC_SENSITIVITY_LABEL_DUPLICATE_COLUMN, PT_NAME_ORIGINAL (other->info.dot.arg2),
+			   PT_NAME_ORIGINAL (other->info.dot.arg1));
+	      return;
+	    }
+	}
+    }
+}
+
 static bool
 pt_is_defined_class (PARSER_CONTEXT * parser, PT_NODE * data_type)
 {
@@ -10008,6 +10434,8 @@ pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node)
 
   bool is_for_spec = true;
   PT_NODE *auth_cmd_list = node->info.grant.auth_cmd_list;
+  const AU_SYSTEM_OBJECT *sys_obj = au_find_system_object (PT_GET_SYSTEM_OBJECT (node));
+
   while (auth_cmd_list)
     {
       PT_PRIV_TYPE pt_auth = auth_cmd_list->info.auth_cmd.auth_cmd;
@@ -10020,7 +10448,25 @@ pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node)
       auth_cmd_list = auth_cmd_list->next;
     }
 
-  if (is_for_spec == true)
+  if (sys_obj != NULL)
+    {
+      if (node->node_type == PT_GRANT && node->info.grant.grant_option == PT_GRANT_OPTION)
+	{
+	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_AU_GRANT_OPTION_NOT_ALLOWED,
+		      sys_obj->name);
+	}
+
+      for (auth_cmd_list = PT_GET_AUTH_CMD_LIST (node); auth_cmd_list != NULL; auth_cmd_list = auth_cmd_list->next)
+	{
+	  if ((pt_auth_to_db_auth (auth_cmd_list) & sys_obj->privileges) == 0)
+	    {
+	      PT_ERRORmf (parser, auth_cmd_list, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NOT_ALLOWED_HERE,
+			  pt_show_priv (auth_cmd_list->info.auth_cmd.auth_cmd));
+	      break;
+	    }
+	}
+    }
+  else if (is_for_spec == true)
     {
       /* Replace each Entity Spec with an Equivalent flat list */
       info.spec_parent = NULL;
@@ -10656,7 +11102,7 @@ pt_check_single_valued_node (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 	      for (group = info->group_by; group; group = group->next)
 		{
 		  expr = group->info.sort_spec.expr;
-		  if (expr->node_type == PT_EXPR && pt_str_compare (node_str, expr->alias_print, CASE_INSENSITIVE) == 0)
+		  if (expr->node_type == PT_EXPR && pt_str_compare_print (node_str, expr->alias_print) == 0)
 		    {
 		      /* find matched expression */
 		      *continue_walk = PT_LIST_WALK;
@@ -10825,23 +11271,9 @@ pt_semi_anti_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
 }
 
 /*
- * pt_semi_anti_conjunct_info - per-conjunct state for the C1 direct-join-conjunct classifier
+ * pt_semi_anti_conjunct_pre () - classify one ON leaf conjunct: inner ref, nested query, distinct outers, other specs.
  */
-typedef struct pt_semi_anti_conjunct_info PT_SEMI_ANTI_CONJUNCT_INFO;
-struct pt_semi_anti_conjunct_info
-{
-  UINTPTR inner_id;		/* spec id of the semi/anti inner */
-  PT_NODE *from_list;		/* local from-list */
-  bool found_inner;		/* conjunct references the inner spec */
-  bool has_nested;		/* conjunct contains a nested query node */
-  UINTPTR outer_id;		/* first distinct local-outer spec referenced (0 = none) */
-  bool multi_outer;		/* >1 distinct local-outer spec referenced (third table in conjunct) */
-};
-
-/*
- * pt_semi_anti_conjunct_pre () - classify one ON leaf conjunct: inner ref, nested query, distinct outers.
- */
-static PT_NODE *
+PT_NODE *
 pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   PT_SEMI_ANTI_CONJUNCT_INFO *info = (PT_SEMI_ANTI_CONJUNCT_INFO *) arg;
@@ -10853,6 +11285,13 @@ pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
     {
       /* nested query disqualifies a direct join conjunct; skip subtree, keep walking siblings */
       info->has_nested = true;
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  if (node->node_type == PT_DATA_TYPE)
+    {
+      /* the names in a data type are class names, not references */
       *continue_walk = PT_LIST_WALK;
       return node;
     }
@@ -10873,6 +11312,10 @@ pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	    {
 	      info->multi_outer = true;
 	    }
+	}
+      else
+	{
+	  info->found_other = true;
 	}
     }
 
@@ -10909,6 +11352,7 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
   info.has_nested = false;
   info.outer_id = 0;
   info.multi_outer = false;
+  info.found_other = false;
 
   /* inspect only THIS conjunct: detach ->next so the walk cannot spill into sibling conjuncts when a caller
    * passes one element of a CNF list. or_next stays (OR alternatives still seen); no-op for a pre-CNF tree. */
@@ -10923,24 +11367,168 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
 }
 
 /*
+ * pt_mark_click_counter_targets () - mark the specs whose rows the click counters of a SELECT list change
+ *   return:  none
+ *   parser(in): the parser context
+ *   select(in): a select statement
+ *
+ * Note: mq_translate_tree () checks UPDATE on the marked specs, and mq_translate_helper () rejects a click counter
+ *       whose target spec at the end of the translation is not marked.
+ */
+static void
+pt_mark_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * select)
+{
+  PT_NODE *from = select->info.query.q.select.from;
+  PT_NODE *col, *spec, *top_spec, *entity;
+  bool is_path_spec;
+
+  for (col = select->info.query.q.select.list; col != NULL; col = col->next)
+    {
+      if (col->node_type != PT_EXPR || (col->info.expr.op != PT_INCR && col->info.expr.op != PT_DECR))
+	{
+	  continue;
+	}
+
+      spec = pt_find_click_counter_spec (parser, select, col->info.expr.arg1);
+      if (spec == NULL)
+	{
+	  goto not_permitted;
+	}
+
+      is_path_spec = true;
+      for (top_spec = from; top_spec != NULL; top_spec = top_spec->next)
+	{
+	  if (top_spec == spec)
+	    {
+	      is_path_spec = false;
+	      break;
+	    }
+	  if (pt_find_entity (parser, top_spec->info.spec.path_entities, spec->info.spec.id) == spec)
+	    {
+	      break;
+	    }
+	}
+
+      if (top_spec != NULL && top_spec->info.spec.meta_class == PT_META_CLASS)
+	{
+	  if (!is_path_spec)
+	    {
+	      goto not_permitted;
+	    }
+	  /* mq_translate_tree () checks the path specs of a class spec (FROM CLASS) only when the class spec is marked */
+	  top_spec->info.spec.flag = (PT_SPEC_FLAG) (top_spec->info.spec.flag | PT_SPEC_FLAG_CLICK_COUNTER_TARGET);
+	}
+
+      /* the mark of a path spec is not moved to the base specs of a view, so a path to a view object is rejected */
+      for (entity = spec->info.spec.flat_entity_list; is_path_spec && entity != NULL; entity = entity->next)
+	{
+	  if (db_is_vclass (entity->info.name.db_object) > 0)
+	    {
+	      goto not_permitted;
+	    }
+	}
+
+      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_CLICK_COUNTER_TARGET);
+    }
+
+  return;
+
+not_permitted:
+  PT_ERRORf (parser, col, "Attribute of derived class is not permitted in %s()",
+	     (col->info.expr.op == PT_INCR ? "INCR" : "DECR"));
+}
+
+/*
+ * pt_semi_anti_do_not_fold_pre () - walk helper: set the do_not_fold flag of each expression of an ON condition
+ *      that is not a constant, and mark the ones it sets with semi_anti_do_not_fold.
+ */
+static PT_NODE *
+pt_semi_anti_do_not_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if ((node->node_type == PT_EXPR || node->node_type == PT_FUNCTION) && !node->flag.do_not_fold
+      && !pt_is_const_expr_node (node))
+    {
+      node->flag.do_not_fold = 1;
+      node->flag.semi_anti_do_not_fold = 1;
+    }
+
+  return node;
+}
+
+/*
  * pt_check_semi_anti_join () - enforce v1 SEMI/ANTI JOIN semantic rules:
  *      (1) the ON predicate must reference the outer (left) side;
  *      (2) inner columns may not be referenced outside the join's own ON predicate.
  *   return:  none
  *   parser(in): the parser context
- *   select(in): a PT_SELECT node
+ *   stmt(in): a select, update, delete or insert statement
+ *
+ * Note: an UPDATE or DELETE is turned into a SELECT by pt_to_upd_del_query () only when its XASL is built,
+ *       after the semantic check, so the rules are checked on the statement itself. Of an INSERT, only the ON
+ *       DUPLICATE KEY UPDATE is checked: pt_bind_names () binds it in the scope of the SELECT's FROM, and the
+ *       SELECT is checked on its own.
  */
 static void
-pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * select)
+pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
-  PT_NODE *spec;
+  PT_NODE *spec, *from, *connect_by = NULL;
+  PT_NODE *targets[9];
+  int target_cnt;
 
-  if (select == NULL || select->node_type != PT_SELECT)
+  if (stmt == NULL)
     {
       return;
     }
 
-  for (spec = select->info.query.q.select.from; spec != NULL; spec = spec->next)
+  /* the local from-list and the clauses in which the inner may not be referenced */
+  switch (stmt->node_type)
+    {
+    case PT_SELECT:
+      from = stmt->info.query.q.select.from;
+      connect_by = stmt->info.query.q.select.connect_by;
+      targets[0] = stmt->info.query.q.select.list;
+      targets[1] = stmt->info.query.q.select.where;
+      targets[2] = stmt->info.query.q.select.group_by;
+      targets[3] = stmt->info.query.q.select.having;
+      targets[4] = stmt->info.query.order_by;
+      targets[5] = stmt->info.query.q.select.connect_by;
+      targets[6] = stmt->info.query.q.select.start_with;
+      targets[7] = stmt->info.query.orderby_for;
+      targets[8] = stmt->info.query.q.select.with_increment;
+      target_cnt = 9;
+      break;
+
+    case PT_UPDATE:
+      /* the assignment list covers both sides: SET u.w = ... names the inner on its lhs */
+      from = stmt->info.update.spec;
+      targets[0] = stmt->info.update.assignment;
+      targets[1] = stmt->info.update.search_cond;
+      targets[2] = stmt->info.update.order_by;
+      targets[3] = stmt->info.update.orderby_for;
+      target_cnt = 4;
+      break;
+
+    case PT_DELETE:
+      from = stmt->info.delete_.spec;
+      targets[0] = stmt->info.delete_.search_cond;
+      target_cnt = 1;
+      break;
+
+    case PT_INSERT:
+      if (!PT_IS_SELECT (stmt->info.insert.value_clauses->info.node_list.list))
+	{
+	  return;
+	}
+      from = stmt->info.insert.value_clauses->info.node_list.list->info.query.q.select.from;
+      targets[0] = stmt->info.insert.odku_assignments;
+      target_cnt = 1;
+      break;
+
+    default:
+      return;
+    }
+
+  for (spec = from; spec != NULL; spec = spec->next)
     {
       if (spec->info.spec.join_type != PT_JOIN_SEMI && spec->info.spec.join_type != PT_JOIN_ANTI)
 	{
@@ -10950,7 +11538,7 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * select)
       /* v1: SEMI/ANTI JOIN is NL-inner only and does not compose with CONNECT BY -- the hierarchical
          traversal bypasses the NL semi/anti inner handling and yields wrong results, so reject it here
          instead of silently producing them. */
-      if (select->info.query.q.select.connect_by != NULL)
+      if (connect_by != NULL)
 	{
 	  PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SEMI_ANTI_JOIN_NOT_WITH_CONNECT_BY);
 	  continue;
@@ -10960,7 +11548,7 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * select)
       {
 	PT_SEMI_ANTI_REF_INFO info;
 	info.inner_id = spec->info.spec.id;
-	info.from_list = select->info.query.q.select.from;
+	info.from_list = from;
 	info.found_inner = false;
 	info.found_outer = false;
 	info.skip_nested_for_outer_gate = true;	/* nested-subquery refs not modelled by the freeze */
@@ -10971,43 +11559,41 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * select)
 	  }
 
 	/* require a direct 2-node inner<->local-outer join conjunct (the only shape the optimizer freeze
-	 * models); reject nested-subquery-only and n>=3-table-only outer refs. */
-	if (spec->info.spec.on_cond == NULL || !info.found_outer
-	    || !pt_semi_anti_has_direct_join_conjunct (parser, spec->info.spec.on_cond, spec->info.spec.id,
-						       select->info.query.q.select.from))
+	 * models); reject nested-subquery-only and n>=3-table-only outer refs. The SELECT of an INSERT passed this
+	 * before constant folding, which may since have reduced the ON to a constant. */
+	if (stmt->node_type != PT_INSERT
+	    && (spec->info.spec.on_cond == NULL || !info.found_outer
+		|| !pt_semi_anti_has_direct_join_conjunct (parser, spec->info.spec.on_cond, spec->info.spec.id, from)))
 	  {
 	    PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SEMI_ANTI_JOIN_NEEDS_OUTER_PRED);
 	    continue;
 	  }
       }
 
-      /* (2) inner cols allowed only in this join's own ON; scan select clauses + sibling ON/START WITH too.
+      /* a create/alter view and a trigger store the query printed after the semantic check, and each use checks (1) on
+       * that text again: keep the ON condition as written (CBRD-28792). a trigger also runs that query, so
+       * pt_compile_trigger_stmt () clears the flags after printing it */
+      if (stmt->flag.do_not_replace_orderby || parser->flag.is_parsing_trigger)
+	{
+	  (void) parser_walk_tree (parser, spec->info.spec.on_cond, pt_semi_anti_do_not_fold_pre, NULL, NULL, NULL);
+	}
+
+      /* (2) inner cols allowed only in this join's own ON; scan the statement's clauses, sibling ON and derived tables.
        * both forms stop scanning the inner early -- ANTI survives only when it fetched nothing at all, and
        * SEMI stops at the first match -- so which inner row (if any) is left behind is a plan artifact.
        * exposing its columns outside the ON would make the answer depend on the access path. */
       {
 	PT_SEMI_ANTI_REF_INFO info;
-	PT_NODE *targets[9];
-	PT_NODE *other;
+	PT_NODE *other, *t_node;
 	int i;
 
 	info.inner_id = spec->info.spec.id;
-	info.from_list = select->info.query.q.select.from;
+	info.from_list = from;
 	info.found_inner = false;
 	info.found_outer = false;
-	info.skip_nested_for_outer_gate = false;	/* the leak check must descend into scalar subqueries */
+	info.skip_nested_for_outer_gate = false;	/* the leak check must descend into subqueries */
 
-	targets[0] = select->info.query.q.select.list;
-	targets[1] = select->info.query.q.select.where;
-	targets[2] = select->info.query.q.select.group_by;
-	targets[3] = select->info.query.q.select.having;
-	targets[4] = select->info.query.order_by;
-	targets[5] = select->info.query.q.select.connect_by;
-	targets[6] = select->info.query.q.select.start_with;
-	targets[7] = select->info.query.orderby_for;
-	targets[8] = select->info.query.q.select.with_increment;
-
-	for (i = 0; i < 9 && !info.found_inner; i++)
+	for (i = 0; i < target_cnt && !info.found_inner; i++)
 	  {
 	    if (targets[i] != NULL)
 	      {
@@ -11015,14 +11601,37 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * select)
 	      }
 	  }
 
-	/* other from-list specs' ON conditions (this spec's own ON is the one legal place) */
-	for (other = select->info.query.q.select.from; other != NULL && !info.found_inner; other = other->next)
+	/* Check derived tables and other specs' ON conditions; only this spec's own ON is exempt. This spec's own
+	 * derived table is skipped as well: it cannot refer to this spec, and the names bound to this spec in it
+	 * are the column definitions of a JSON_TABLE or a DBLink table. */
+	for (other = from; other != NULL && !info.found_inner; other = other->next)
 	  {
-	    if (other == spec || other->info.spec.on_cond == NULL)
+	    if (other == spec)
 	      {
 		continue;
 	      }
-	    (void) parser_walk_tree (parser, other->info.spec.on_cond, pt_semi_anti_ref_pre, &info, NULL, NULL);
+	    if (other->info.spec.on_cond != NULL)
+	      {
+		(void) parser_walk_tree (parser, other->info.spec.on_cond, pt_semi_anti_ref_pre, &info, NULL, NULL);
+	      }
+	    if (!info.found_inner && other->info.spec.derived_table != NULL)
+	      {
+		(void) parser_walk_tree (parser, other->info.spec.derived_table, pt_semi_anti_ref_pre, &info, NULL,
+					 NULL);
+	      }
+	  }
+
+	/* a DELETE target names the inner as a whole (DELETE u FROM t SEMI JOIN u ...): the rows it would delete
+	 * are the ones the scan happened to stop at */
+	if (stmt->node_type == PT_DELETE)
+	  {
+	    for (t_node = stmt->info.delete_.target_classes; t_node != NULL && !info.found_inner; t_node = t_node->next)
+	      {
+		if (pt_find_spec_in_statement (parser, stmt, t_node) == spec)
+		  {
+		    info.found_inner = true;
+		  }
+	      }
 	  }
 
 	if (info.found_inner)
@@ -11032,6 +11641,41 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * select)
 	  }
       }
     }
+}
+
+/*
+ * pt_check_into_clause_in_set_operand () - parser_walk_tree function to reject INTO clause
+ *                                          in an operand of a set operation of a static SQL
+ *   return:  node
+ *   parser(in): the parser context
+ *   node(in): a node of the statement
+ *
+ * Note: INTO variables of PL/CSQL can receive only the final result of the query
+ */
+static PT_NODE *
+pt_check_into_clause_in_set_operand (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE *operands[2];
+  int i;
+
+  if (!PT_IS_UNION (node) && !PT_IS_INTERSECTION (node) && !PT_IS_DIFFERENCE (node))
+    {
+      return node;
+    }
+
+  operands[0] = node->info.query.q.union_.arg1;
+  operands[1] = node->info.query.q.union_.arg2;
+  for (i = 0; i < 2; i++)
+    {
+      if (operands[i] != NULL && operands[i]->node_type == PT_SELECT && operands[i]->info.query.into_list != NULL)
+	{
+	  PT_ERRORm (parser, operands[i], MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SELECT_INTO_IN_SET_OPERAND);
+	  *continue_walk = PT_STOP_WALK;
+	  break;
+	}
+    }
+
+  return node;
 }
 
 /*
@@ -11287,7 +11931,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 		  break;
 		}
 
-	      if (entity->info.spec.derived_table != NULL)
+	      /* The target of a remote sink has the derived shape, to take its columns. */
+	      if (entity->info.spec.derived_table != NULL
+		  && !PT_DBLINK_DML_IS_SINK (entity->info.spec.remote_server_name))
 		{
 		  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DELETE_DERIVED_TABLE);
 		  break;
@@ -11296,6 +11942,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	      t_node = t_node->next;
 	    }
 	}
+
+      /* inner columns of a SEMI / ANTI JOIN may not be filtered on, nor the inner deleted */
+      pt_check_semi_anti_join (parser, node);
 
       node = pt_semantic_type (parser, node, info);
       break;
@@ -11323,15 +11972,37 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	    {
 	      break;
 	    }
+
+	  /* inner columns of a SEMI / ANTI JOIN in the SELECT may not be assigned from */
+	  pt_check_semi_anti_join (parser, node);
 	}
+
+      /* Flag streaming LOB source nodes that are the direct value for an internal LOB column before
+       * pt_semantic_type () runs constant folding.  Only these direct INSERT values may produce streaming markers. */
+      if (node != NULL && node->info.insert.value_clauses != NULL)
+	{
+	  PT_NODE *value_clause;
+
+	  for (value_clause = node->info.insert.value_clauses; value_clause != NULL; value_clause = value_clause->next)
+	    {
+	      if (value_clause->info.node_list.list_type == PT_IS_VALUE)
+		{
+		  pt_mark_direct_internal_lob_values (parser, node->info.insert.attr_list,
+						      value_clause->info.node_list.list);
+		}
+	    }
+	}
+      pt_allow_direct_internal_lob_file_dml_prepare (parser, node);
+
       /* semantic check value clause for SELECT and INSERT subclauses */
       if (node)
 	{
 	  node = pt_semantic_type (parser, node, info);
 	}
 
-      /* try to coerce insert_values into types indicated by insert_attributes */
-      if (node && node->info.insert.spec && node->info.insert.spec->info.spec.remote_server_name == NULL)
+      /* try to coerce insert_values into types indicated by insert_attributes. A remote target with its columns,
+       * in the derived dblink table shape, gets the count check the function does. */
+      if (node && node->info.insert.spec && !PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (node->info.insert.spec))
 	{
 	  pt_coerce_insert_values (parser, node);
 	}
@@ -11368,12 +12039,25 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
       if (node->info.method_call.call_or_expr == PT_IS_MTHD_EXPR)
 	{
 	  pt_check_method (parser, node);
+	  if (top_node != NULL)
+	    {
+	      /* a statement that calls a procedure in an expression; a view whose query does carries this up to the
+	       * statements that read it */
+	      top_node->flag.has_sp_call = 1;
+	    }
 	}
       else if (node->info.method_call.call_or_expr == PT_IS_CALL_STMT)
 	{
 	  if (node->info.method_call.method_type == PT_SP_PROCEDURE && node->info.method_call.to_return_var != NULL)
 	    {
 	      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SP_CALL_WITH_INTO_CLAUSE);
+	      break;
+	    }
+
+	  if ((node->info.method_call.method_type == PT_SP_PROCEDURE
+	       || node->info.method_call.method_type == PT_SP_FUNCTION)
+	      && jsp_check_out_args_of_call (parser, node) != NO_ERROR)
+	    {
 	      break;
 	    }
 
@@ -11428,6 +12112,10 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  break;
 	}
 
+      /* WITH INCREMENT FOR of an operand sets the flag after the grammar did it for INCR () */
+      node->flag.is_click_counter |= (node->info.query.q.union_.arg1->flag.is_click_counter
+				      | node->info.query.q.union_.arg2->flag.is_click_counter);
+
       fold_as = pt_check_union_is_foldable (parser, node);
       if (fold_as != STATEMENT_SET_FOLD_NOTHING)
 	{
@@ -11448,6 +12136,13 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
       node = pt_semantic_type (parser, node, info);
       if (node == NULL)
 	{
+	  break;
+	}
+
+      if (!PT_IS_UNION (node) && !PT_IS_INTERSECTION (node) && !PT_IS_DIFFERENCE (node))
+	{
+	  /* the type checking folded the set operation into a value or one of its operands (pt_fold_union ()), which
+	   * it does when an operand is known to be empty only after its CTE is folded: nothing is left to check */
 	  break;
 	}
 
@@ -11512,6 +12207,25 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
       pt_check_into_clause (parser, node);
 
+      /* CBRD-26782: SELECT DISTINCT on LOB family column is not allowed. */
+      if (node->info.query.all_distinct == PT_DISTINCT)
+	{
+	  PT_NODE *sel_col;
+	  for (sel_col = node->info.query.q.select.list; sel_col != NULL; sel_col = sel_col->next)
+	    {
+	      if (sel_col->flag.is_hidden_column)
+		{
+		  continue;
+		}
+	      if (PT_IS_LOB_FAMILY_TYPE (sel_col->type_enum))
+		{
+		  PT_ERRORmf2 (parser, sel_col, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_1,
+			       "DISTINCT", pt_show_type_enum (sel_col->type_enum));
+		  break;
+		}
+	    }
+	}
+
       pt_check_semi_anti_join (parser, node);
 
       if (node->info.query.q.select.with_increment)
@@ -11528,6 +12242,8 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  top_node->flag.is_click_counter = 1;
 	  node->flag.is_click_counter = 1;
 	}
+
+      pt_mark_click_counter_targets (parser, node);
 
       /* check the group by */
       if (pt_check_group_by (parser, node) != NO_ERROR)
@@ -11636,6 +12352,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  return NULL;
 	}
 
+      /* inner columns of a SEMI / ANTI JOIN may be neither assigned, assigned from nor filtered on */
+      pt_check_semi_anti_join (parser, node);
+
       pt_no_double_updates (parser, node);
 
       /* cannot update derived tables */
@@ -11651,7 +12370,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	      break;
 	    }
 
-	  if (entity->info.spec.derived_table != NULL || PT_SPEC_IS_CTE (entity))
+	  /* The target of a remote sink has the derived shape, to take its columns. */
+	  if ((entity->info.spec.derived_table != NULL && !PT_DBLINK_DML_IS_SINK (entity->info.spec.remote_server_name))
+	      || PT_SPEC_IS_CTE (entity))
 	    {
 	      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UPDATE_DERIVED_TABLE);
 	      break;
@@ -11671,6 +12392,23 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
       /* Replace left to right attribute references in assignments before doing semantic check. The type checking phase
        * might have to perform some coercions on the replaced names. */
       node = pt_replace_names_in_update_values (parser, node);
+
+      /* Flag streaming LOB source nodes that are the direct RHS of an assignment to an internal LOB column
+       * before pt_semantic_type () runs constant folding. */
+      if (node != NULL)
+	{
+	  PT_NODE *upd_assign;
+
+	  for (upd_assign = node->info.update.assignment; upd_assign != NULL; upd_assign = upd_assign->next)
+	    {
+	      if (PT_IS_ASSIGN_NODE (upd_assign) && upd_assign->info.expr.arg1 != NULL)
+		{
+		  pt_mark_direct_internal_lob_source (parser, upd_assign->info.expr.arg1->type_enum,
+						      upd_assign->info.expr.arg2);
+		}
+	    }
+	}
+      pt_allow_direct_internal_lob_file_dml_prepare (parser, node);
 
       node = pt_semantic_type (parser, node, info);
 
@@ -11807,9 +12545,10 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
       pt_no_double_updates (parser, node);
 
-      /* check destination derived table */
+      /* check destination derived table. A remote target with its columns is in the derived dblink
+       * table shape. */
       entity = node->info.merge.into;
-      if (entity->info.spec.derived_table != NULL)
+      if (entity->info.spec.derived_table != NULL && entity->info.spec.remote_server_name == NULL)
 	{
 	  PT_ERRORm (parser, entity, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_MERGE_DERIVED_TABLE);
 	  break;
@@ -11833,6 +12572,19 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	      PT_ERRORm (parser, t_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_MERGE_CANT_AFFECT_SOURCE_TABLE);
 	      break;
 	    }
+	  /* A remote target's ENUM column is here without its elements, as DBLink cannot read the
+	   * type. Type checking fails with an internal error when it turns a literal into such an
+	   * ENUM. Any other value passes it, and the remote takes it into the ENUM. So does a
+	   * NULL. */
+	  if (entity->info.spec.remote_server_name != NULL && t_node->type_enum == PT_TYPE_ENUMERATION
+	      && ea.rhs != NULL && ea.rhs->node_type == PT_VALUE && ea.rhs->type_enum != PT_TYPE_NULL)
+	    {
+	      PT_ERRORf (parser, ea.rhs,
+			 "dblink: remote MERGE with a local source cannot set an ENUM target column to a literal, as "
+			 "the ENUM's elements are not known here; %s", pt_short_print (parser, ea.assignment));
+	      break;
+	    }
+	  pt_mark_direct_internal_lob_source (parser, t_node->type_enum, ea.rhs);
 	}
       if (pt_has_error (parser))
 	{
@@ -11864,12 +12616,23 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	    {
 	      break;
 	    }
+
+	  /* Flag direct Internal LOB sources in the MERGE INSERT clause before pt_semantic_type () can fold them. */
+	  if (node->info.merge.insert.value_clauses != NULL
+	      && node->info.merge.insert.value_clauses->info.node_list.list_type == PT_IS_VALUE)
+	    {
+	      pt_mark_direct_internal_lob_values (parser, node->info.merge.insert.attr_list,
+						  node->info.merge.insert.value_clauses->info.node_list.list);
+	    }
 	}
+      pt_allow_direct_internal_lob_file_dml_prepare (parser, node);
 
       node = pt_semantic_type (parser, node, info);
 
-      /* try to coerce insert_values into types indicated by insert_attributes */
-      if (node && node->info.merge.into && node->info.merge.into->info.spec.remote_server_name == NULL)
+      /* try to coerce insert_values into types indicated by insert_attributes. A remote target
+       * with its columns, in the derived dblink table shape, gets its values coerced, as a local
+       * target's are. */
+      if (node && node->info.merge.into && !PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (node->info.merge.into))
 	{
 	  pt_coerce_insert_values (parser, node);
 	}
@@ -12412,130 +13175,310 @@ pt_check_with_clause (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
- * pt_dblink_delete_subq_shadows_name () - true if subq's OWN top-level FROM rebinds name (as a range
- *   variable, or as a bare entity name when the spec has no alias).
- *   Only a plain SELECT has a single top-level FROM to check; UNION/INTERSECTION/DIFFERENCE and CTEs are
- *   conservatively treated as not shadowing (same as before this check existed), since a query's operands
- *   would each need this evaluated in their own right. Checks subq's own scope only -- a further-nested
- *   PT_SELECT (a derived table in this FROM, or any other nested subquery) may shadow the name again on
- *   its own terms, independently of this result; the caller (pt_dblink_delete_corr_ref_pre) re-evaluates
- *   this per scope as it descends, rather than relying on a single top-level call.
+ * pt_dblink_dml_translate_subq () - Translate a local subquery that a remote DML sink evaluates
+ *   stand-alone.
+ *   return: the translated subquery, or NULL with the parser error set
+ *   parser(in)   : parser context
+ *   stmt(in/out) : the remote DML, marked when the subquery calls a stored procedure. May be NULL.
+ *   subq(in)     : the local subquery, already resolved and checked
+ *   fail_msg(in) : PT_INTERNAL_ERROR message if mq_translate returns NULL without setting an error
+ *
+ * Note: The remote DML path skips the statement-level mq_translate (db_vdb.c), as the whole
+ *   statement is sent to the remote server. So the local subquery is translated here. That expands
+ *   views, rewrites dblink derived tables and marks set-operator operands, so their XASLs reach
+ *   aptr_list. A NULL result is a failure even when no error was recorded, as in db_vdb.c.
+ *   Without this the stale subquery would reach XASL generation.
+ *   mq_translate takes the subquery as the top query here. So it would accept FOR UPDATE
+ *   on it and mark its specs for update. That clause is refused first, with the message
+ *   of a local DML.
  */
-static bool
-pt_dblink_delete_subq_shadows_name (PT_NODE * subq, const char *name)
+static PT_NODE *
+pt_dblink_dml_translate_subq (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * subq, const char *fail_msg)
 {
-  PT_NODE *spec;
-
-  if (name == NULL || subq == NULL || subq->node_type != PT_SELECT)
+  if (subq != NULL && subq->node_type == PT_SELECT && PT_SELECT_INFO_IS_FLAGED (subq, PT_SELECT_INFO_FOR_UPDATE))
     {
-      return false;
+      PT_ERRORm (parser, subq, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INVALID_USE_FOR_UPDATE_CLAUSE);
+      return NULL;
     }
 
-  for (spec = subq->info.query.q.select.from; spec != NULL; spec = spec->next)
+  subq = mq_translate (parser, subq);
+  if (subq == NULL && !pt_has_error (parser))
     {
-      const char *spec_name = (spec->info.spec.range_var != NULL)
-	? spec->info.spec.range_var->info.name.original
-	: ((spec->info.spec.entity_name != NULL) ? spec->info.spec.entity_name->info.name.original : NULL);
-
-      if (spec_name != NULL && intl_identifier_casecmp (spec_name, name) == 0)
-	{
-	  return true;
-	}
+      PT_INTERNAL_ERROR (parser, fail_msg);
     }
 
-  return false;
+  if (subq != NULL && stmt != NULL && subq->flag.has_sp_call)
+    {
+      /* mq_translate marks the subquery when a view in it calls a stored procedure */
+      stmt->flag.has_sp_call = 1;
+    }
+
+  return subq;
 }
 
 /*
- * pt_dblink_delete_corr_ref_pre/_post () - walk callback pair: flag a subquery correlated to the outer
- *   remote DELETE target. A correlated reference is a qualified column (PT_DOT_) whose qualifier matches
- *   the target's range variable or entity name. Used by pt_check_with_info's DELETE branch before the
- *   subquery is bound stand-alone (which would otherwise fail with a confusing "Attribute <alias> was not
- *   found").
- *   Shadowing is re-evaluated at every PT_SELECT boundary the walk descends into (subq itself, a derived
- *   table, or any other nested subquery) via the scope stack the pre/post pair pushes/pops -- not just
- *   subq's own top-level FROM -- so a derived table that rebinds the name deeper in the tree is also
- *   recognized. A scope inherits its enclosing scope's shadow state (once shadowed, always shadowed
- *   going deeper -- see pt_dblink_delete_subq_shadows_name).
+ * pt_dblink_odku_carry_values_and_translate () - Carry the bound ON DUPLICATE KEY UPDATE values of a remote
+ *   INSERT ... SELECT in its source SELECT, then translate the source SELECT.
+ *   return: none. On failure the parser error is set.
+ *   parser(in): parser context
+ *   node(in/out): the INSERT, its target resolved with its columns
+ *
+ * Note: A value bound from the source row has no place in the row unless the source SELECT selects it. Each
+ *   such value is copied to the end of the select list as a hidden column, after name resolution and the
+ *   semantic check, so no position, DISTINCT or single value check sees it. A local INSERT ... ON DUPLICATE KEY
+ *   UPDATE adds the columns its values refer to after these checks too, at XASL generation
+ *   (pt_append_assignment_references). The copies are hidden here because num_vals is counted from the visible
+ *   columns. The copy and the value in the clause are
+ *   marked (is_dblink_odku_value): XASL generation binds the value in the clause and finds the copies in the
+ *   row by the mark.
  */
-typedef struct pt_dblink_del_corr_scope
+static void
+pt_dblink_odku_carry_values_and_translate (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-  struct pt_dblink_del_corr_scope *up;
-  bool alias_shadowed;		/* true if this scope's own top-level FROM (or an enclosing one) rebinds `alias` */
-  bool entity_shadowed;		/* true if this scope's own top-level FROM (or an enclosing one) rebinds `entity` */
-} PT_DBLINK_DEL_CORR_SCOPE;
+  PT_NODE *subq = pt_get_subquery_of_insert_select (node);
+  PT_NODE *assign, *value, *spec, *copy, *item;
+  int num_copies = 0, len_before = 0, len_after, pos, num_visible = 0;
 
-typedef struct
-{
-  const char *alias;		/* outer target range variable (e.g. "r" in remote_t AS r), may be NULL */
-  const char *entity;		/* outer target table name (e.g. "remote_t"), may be NULL */
-  PT_DBLINK_DEL_CORR_SCOPE *top;	/* innermost pushed scope; NULL before subq's own PT_SELECT is entered */
-  bool found;
-} PT_DBLINK_DEL_CORR;
-
-static PT_NODE *
-pt_dblink_delete_corr_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  PT_DBLINK_DEL_CORR *chk = (PT_DBLINK_DEL_CORR *) arg;
-
-  *continue_walk = PT_CONTINUE_WALK;
-  if (node->node_type == PT_SELECT)
+  if (subq == NULL)
     {
-      PT_DBLINK_DEL_CORR_SCOPE *scope = (PT_DBLINK_DEL_CORR_SCOPE *) parser_alloc (parser, sizeof (*scope));
-      bool up_alias_shadowed = (chk->top != NULL) && chk->top->alias_shadowed;
-      bool up_entity_shadowed = (chk->top != NULL) && chk->top->entity_shadowed;
-
-      scope->up = chk->top;
-      scope->alias_shadowed = up_alias_shadowed || pt_dblink_delete_subq_shadows_name (node, chk->alias);
-      scope->entity_shadowed = up_entity_shadowed || pt_dblink_delete_subq_shadows_name (node, chk->entity);
-      chk->top = scope;
+      return;
     }
-  else if (node->node_type == PT_DOT_ && node->info.dot.arg1 != NULL && node->info.dot.arg1->node_type == PT_NAME)
-    {
-      const char *q = node->info.dot.arg1->info.name.original;
-      bool alias_shadowed = (chk->top != NULL) && chk->top->alias_shadowed;
-      bool entity_shadowed = (chk->top != NULL) && chk->top->entity_shadowed;
 
-      if (q != NULL
-	  && ((chk->alias != NULL && !alias_shadowed && intl_identifier_casecmp (q, chk->alias) == 0)
-	      || (chk->entity != NULL && !entity_shadowed && intl_identifier_casecmp (q, chk->entity) == 0)))
+  if (subq->node_type == PT_SELECT)
+    {
+      /* An INSERT with these copies is a statement checked again. Its source SELECT is translated
+       * already. */
+      for (item = subq->info.query.q.select.list; item != NULL; item = item->next)
 	{
-	  chk->found = true;
-	  *continue_walk = PT_STOP_WALK;
+	  if (item->flag.is_dblink_odku_value)
+	    {
+	      return;
+	    }
+	}
+
+      for (assign = node->info.insert.odku_assignments; assign != NULL; assign = assign->next)
+	{
+	  if (assign->node_type != PT_EXPR || assign->info.expr.op != PT_ASSIGN)
+	    {
+	      continue;
+	    }
+	  value = assign->info.expr.arg2;
+	  if (value == NULL || value->node_type != PT_NAME)
+	    {
+	      continue;
+	    }
+
+	  /* A target column goes out as text for the remote to read on its row. */
+	  if (value->info.name.spec_id == node->info.insert.spec->info.spec.id)
+	    {
+	      continue;
+	    }
+
+	  /* pt_dblink_dml_check_odku () let a column in only when it was resolved to a table of the
+	   * source SELECT or to the target. Any other column would be printed into the remote
+	   * statement as the user wrote it. */
+	  for (spec = subq->info.query.q.select.from; spec != NULL; spec = spec->next)
+	    {
+	      if (spec->info.spec.id == value->info.name.spec_id)
+		{
+		  break;
+		}
+	    }
+	  if (spec == NULL || value->info.name.spec_id == 0)
+	    {
+	      PT_INTERNAL_ERROR (parser, "remote INSERT SELECT: an ODKU value is not a column of the source SELECT");
+	      return;
+	    }
+
+	  copy = parser_copy_tree (parser, value);
+	  if (copy == NULL)
+	    {
+	      PT_ERRORm (parser, assign, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      return;
+	    }
+	  copy->flag.is_hidden_column = 1;
+	  copy->flag.is_dblink_odku_value = 1;
+	  value->flag.is_dblink_odku_value = 1;
+	  subq->info.query.q.select.list = parser_append_node (copy, subq->info.query.q.select.list);
+	  num_copies++;
+	}
+      len_before = pt_length_of_select_list (subq->info.query.q.select.list, INCLUDE_HIDDEN_COLUMNS);
+      num_visible = pt_length_of_select_list (subq->info.query.q.select.list, EXCLUDE_HIDDEN_COLUMNS);
+    }
+
+  subq = pt_dblink_dml_translate_subq (parser, node, subq,
+				       "remote INSERT SELECT: failed to translate the SELECT subquery");
+  if (subq == NULL)
+    {
+      return;
+    }
+
+  if (num_copies > 0)
+    {
+      /* Translation may put a new node in place of a copy, as when a derived table in FROM is merged into the
+       * query, and that node has no mark. It leaves the items before the copies where they were: the hidden sort
+       * keys a merged view adds, for its ORDER BY (mq_update_order_by) or its analytic functions
+       * (mq_update_analytic_sort_spec_expr), are appended to the end. So the copies are marked again at the
+       * positions they were appended to, the visible columns must be as many as before, and anything after the
+       * copies must be hidden. */
+      item = (subq->node_type == PT_SELECT) ? subq->info.query.q.select.list : NULL;
+      len_after = pt_length_of_select_list (item, INCLUDE_HIDDEN_COLUMNS);
+      for (pos = 0; item != NULL; item = item->next, pos++)
+	{
+	  if (pos >= len_before - num_copies && pos < len_before)
+	    {
+	      item->flag.is_hidden_column = 1;
+	      item->flag.is_dblink_odku_value = 1;
+	    }
+	  else if (pos >= len_before && !item->flag.is_hidden_column)
+	    {
+	      break;
+	    }
+	}
+      if (subq->node_type != PT_SELECT || len_after < len_before || item != NULL
+	  || pt_length_of_select_list (subq->info.query.q.select.list, EXCLUDE_HIDDEN_COLUMNS) != num_visible)
+	{
+	  PT_INTERNAL_ERROR (parser, "remote INSERT SELECT: translation moved the bound ODKU values");
+	  return;
 	}
     }
-  return node;
-}
 
-static PT_NODE *
-pt_dblink_delete_corr_ref_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  PT_DBLINK_DEL_CORR *chk = (PT_DBLINK_DEL_CORR *) arg;
-
-  (void) parser;
-
-  *continue_walk = PT_CONTINUE_WALK;
-  if (node->node_type == PT_SELECT && chk->top != NULL)
-    {
-      chk->top = chk->top->up;
-    }
-  return node;
+  node->info.insert.value_clauses->info.node_list.list = subq;
 }
 
 /*
- * pt_bind_remote_dml_subq () - Bind a local subquery that a remote DML sink (INSERT SELECT / DELETE
- *   local-subquery) evaluates stand-alone: run the same steps a top-level SELECT receives
+ * pt_dblink_dml_target_as_derived () - Give a remote DML target the derived dblink table shape a
+ *   remote SELECT spec has, so that name resolution fetches its columns from the remote and binds
+ *   names to them.
+ *   return: NO_ERROR, or ER_FAILED with no parser error set
+ *   parser(in): parser context
+ *   spec(in/out): the target spec, its connection info resolved
+ *
+ * Note: The PT_DBLINK_TABLE_DML node stays in remote_server_name. db_vdb.c skips mq_translate for a
+ *   remote DML and the sink dispatch finds the statement by it. All the visible columns are
+ *   fetched, with "SELECT * FROM <table>". pt_gather_dblink_cols_in_dml_target () adds the columns
+ *   the statement names, so an invisible one is found too.
+ */
+static int
+pt_dblink_dml_target_as_derived (PARSER_CONTEXT * parser, PT_NODE * spec)
+{
+  PT_NODE *dml = spec->info.spec.remote_server_name;
+  PT_NODE *entity = spec->info.spec.entity_name;
+  PT_NODE *tbl, *range_var, *star;
+  PT_DBLINK_INFO *info;
+
+  if (dml == NULL || dml->node_type != PT_DBLINK_TABLE_DML || entity == NULL || dml->info.dblink_table.url == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  tbl = parser_new_node (parser, PT_DBLINK_TABLE);
+  range_var = parser_new_node (parser, PT_NAME);
+  star = parser_new_node (parser, PT_NAME);
+  if (tbl == NULL || range_var == NULL || star == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  info = &tbl->info.dblink_table;
+  info->remote_table_name = NULL;
+  if (entity->info.name.resolved != NULL)
+    {
+      info->remote_table_name = pt_append_string (parser, info->remote_table_name, entity->info.name.resolved);
+      info->remote_table_name = pt_append_string (parser, info->remote_table_name, ".");
+    }
+  info->remote_table_name = pt_append_string (parser, info->remote_table_name, entity->info.name.original);
+
+  info->is_name = true;
+  info->conn = dml->info.dblink_table.conn;
+  info->owner_name = dml->info.dblink_table.owner_name;
+  info->url = dml->info.dblink_table.url;
+  info->user = dml->info.dblink_table.user;
+  info->pwd = dml->info.dblink_table.pwd;
+  info->cols = NULL;
+
+  star->type_enum = PT_TYPE_STAR;
+  info->sel_list = star;
+
+  range_var->info.name.original = (spec->info.spec.range_var != NULL)
+    ? spec->info.spec.range_var->info.name.original : entity->info.name.original;
+
+  /* pt_remake_dblink_select_list () reads the name and the alias from qstr */
+  info->qstr = entity;
+  entity->next = spec->info.spec.range_var;
+  spec->info.spec.entity_name = NULL;
+  spec->info.spec.range_var = range_var;
+  spec->info.spec.derived_table = tbl;
+  spec->info.spec.derived_table_type = PT_DERIVED_DBLINK_TABLE;
+
+  return NO_ERROR;
+}
+
+/*
+ * pt_dblink_update_fold_driving_values () - Make the values of a remote UPDATE's IN / = ANY driving
+ *   subquery distinct, after its row cut.
+ *   return: the subquery to use, or NULL on error (parser error set)
+ *   parser(in) : parser context
+ *   subq(in)   : the bound driving subquery
+ *
+ * One statement goes out per value the driving subquery produces, so a repeated value writes the
+ * same remote row twice. The equality shapes this sink admits match disjoint rows for distinct
+ * values, so the values are de-duplicated. A scalar comparison is left as written. DISTINCT would
+ * hide its "more than a single tuple" error. DELETE does not need this, because a second statement
+ * finds the row gone.
+ * Distinct values match disjoint rows only when they are of the column's type family.
+ * pt_dblink_update_driving_types_agree () asks that first.
+ *
+ * This runs at the end of the statement's semantic check (pt_dblink_dml_sink_finish). That is ahead
+ * of the subquery cache prepare in do_prepare_statement (). When pt_try_set_subquery_distinct ()
+ * declines, the subquery is wrapped and folded outside.
+ */
+static PT_NODE *
+pt_dblink_update_fold_driving_values (PARSER_CONTEXT * parser, PT_NODE * subq)
+{
+  PT_NODE *wrapped;
+
+  /* The check can fold a set operation whose arms are empty into a value. XASL generation refuses it. */
+  if (!PT_IS_QUERY (subq))
+    {
+      return subq;
+    }
+
+  if (pt_try_set_subquery_distinct (parser, subq))
+    {
+      return subq;
+    }
+
+  wrapped = mq_rewrite_query_as_derived (parser, subq);
+  if (wrapped == NULL)
+    {
+      if (!pt_has_error (parser))
+	{
+	  PT_INTERNAL_ERROR (parser, "remote UPDATE: failed to wrap the WHERE subquery");
+	}
+      return NULL;
+    }
+  PT_NODE_MOVE_NUMBER_OUTERLINK (wrapped, subq);
+  wrapped->info.query.q.select.flavor = PT_USER_SELECT;
+  wrapped->info.query.is_subquery = PT_IS_SUBQUERY;
+  wrapped->info.query.correlation_level = 0;
+  wrapped->info.query.all_distinct = PT_DISTINCT;
+
+  parser_free_tree (parser, subq);
+  return wrapped;
+}
+
+/*
+ * pt_bind_remote_dml_subq () - Bind the source SELECT of a remote MERGE with a local source, which
+ *   the sink evaluates stand-alone: run the same steps a top-level SELECT receives
  *   (pt_resolve_names -> pt_check_where -> pt_mark_union_leaf_nodes -> pt_semantic_check_local ->
- *   mq_translate), since the remote DML path breaks out of the normal query semantic check before this
- *   subquery would otherwise be processed as one. Without this, WHERE / GROUP BY / HAVING / ORDER BY /
- *   LIMIT / expressions / aggregates / UNION on the subquery are never handled (e.g. ORDER BY raises a
- *   "generate order_by" system error, LIMIT is ignored).
+ *   mq_translate). The SELECT is built after the statement is resolved, so it is not resolved with
+ *   the statement.
  *   return: the translated subquery, or NULL on failure (parser error already set)
  *   parser(in)         : parser context
- *   subq(in)            : the local subquery to bind (SELECT for INSERT; WHERE right-hand side for DELETE)
+ *   subq(in)            : the source SELECT
  *   sc_info_ptr(in/out) : semantic check info; top_node is set to subq for the duration, then restored
  *   fail_msg(in)        : PT_INTERNAL_ERROR message if mq_translate returns NULL without setting an error
- *                         (its contract, like the canonical db_vdb.c caller, treats that as a failure too)
  */
 static PT_NODE *
 pt_bind_remote_dml_subq (PARSER_CONTEXT * parser, PT_NODE * subq, SEMANTIC_CHK_INFO * sc_info_ptr, const char *fail_msg)
@@ -12560,24 +13503,874 @@ pt_bind_remote_dml_subq (PARSER_CONTEXT * parser, PT_NODE * subq, SEMANTIC_CHK_I
     }
   if (subq != NULL && !pt_has_error (parser))
     {
-      /* The remote DML path skips the statement-level mq_translate (db_vdb.c, the whole statement is
-       * sent to the remote server). The local subquery runs stand-alone here, so translate it: this
-       * applies view expansion, dblink derived-table rewrite and set-operator operand marking
-       * (PT_IS_UNION_SUBQUERY) from the canonical code, so the operand/derived XASLs are gathered into
-       * aptr_list and executed. Runs after the local semantic check above, matching the normal
-       * semantic-check -> mq_translate order. */
-      subq = mq_translate (parser, subq);
-      if (subq == NULL && !pt_has_error (parser))
-	{
-	  /* Match the canonical mq_translate contract (db_vdb.c): a NULL result is a failure even when
-	   * no error was recorded. Without this the stale subquery would reach XASL generation. */
-	  PT_INTERNAL_ERROR (parser, fail_msg);
-	}
+      /* db_vdb.c skips the statement-level mq_translate for a remote DML, so the SELECT is
+       * translated here */
+      subq = pt_dblink_dml_translate_subq (parser, saved_top, subq, fail_msg);
     }
-
   sc_info_ptr->top_node = saved_top;
 
   return pt_has_error (parser) ? NULL : subq;
+}
+
+/* the SELECT list pt_dblink_merge_add_select_col builds */
+typedef struct pt_dblink_merge_select_cols PT_DBLINK_MERGE_SELECT_COLS;
+struct pt_dblink_merge_select_cols
+{
+  PT_NODE *list;
+  bool out_of_memory;
+};
+
+/* A pt_dblink_merge_walk_binds callback. It appends the source column to the SELECT list being
+ * built, by its name alone. The list is bound over a copy of the source, so the column's own
+ * resolution does not carry over. */
+static void
+pt_dblink_merge_add_select_col (PARSER_CONTEXT * parser, PT_NODE * value, bool is_key, void *arg)
+{
+  PT_DBLINK_MERGE_SELECT_COLS *cols = (PT_DBLINK_MERGE_SELECT_COLS *) arg;
+  PT_NODE *name = pt_name (parser, value->info.name.original);
+
+  if (name == NULL)
+    {
+      cols->out_of_memory = true;
+      return;
+    }
+  cols->list = parser_append_node (name, cols->list);
+}
+
+/*
+ * pt_dblink_merge_source_select () - Build and bind the SELECT a remote MERGE with a local source
+ *   scans. It reads FROM a copy of the USING source taken before name resolution. It has one column
+ *   per bound source column, in pt_dblink_merge_walk_binds () order.
+ *   return: the bound SELECT, or NULL on failure (parser error set)
+ *   parser(in): parser context
+ *   merge(in): the statement's remote_stmt_as_written
+ *   from(in): the copy of the USING spec
+ *   sc_info_ptr(in/out): semantic check info, passed through to pt_bind_remote_dml_subq
+ *
+ * Note: The source alone is in the SELECT's FROM, so a column found by its name is the source's.
+ *   A column the walk reports was resolved to the source, so the name is found there again.
+ */
+static PT_NODE *
+pt_dblink_merge_source_select (PARSER_CONTEXT * parser, PT_NODE * merge, PT_NODE * from,
+			       SEMANTIC_CHK_INFO * sc_info_ptr)
+{
+  PT_DBLINK_MERGE_SELECT_COLS cols = { NULL, false };
+  PT_NODE *select;
+
+  (void) pt_dblink_merge_walk_binds (parser, merge, pt_dblink_merge_add_select_col, &cols);
+  if (pt_has_error (parser))
+    {
+      goto error_exit;
+    }
+  if (cols.out_of_memory)
+    {
+      PT_ERRORm (parser, merge, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      goto error_exit;
+    }
+  if (cols.list == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "remote MERGE: no value to bind from the source");
+      goto error_exit;
+    }
+  select = parser_new_node (parser, PT_SELECT);
+  if (select == NULL)
+    {
+      PT_ERRORm (parser, merge, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      goto error_exit;
+    }
+  select->info.query.q.select.list = cols.list;
+  select->info.query.q.select.from = from;
+
+  return pt_bind_remote_dml_subq (parser, select, sc_info_ptr, "remote MERGE: failed to translate the source");
+
+error_exit:
+  /* the list is not in a SELECT yet. from stays the caller's. */
+  parser_free_tree (parser, cols.list);
+  return NULL;
+}
+
+/*
+ * pt_dblink_dml_sink_target () - Find the target of a remote DML that sends values to a sink.
+ *   return: the target spec, or NULL when the statement is not such a sink
+ *   node(in): a statement
+ *
+ * Note: A remote INSERT is such a sink only with a source SELECT. A remote MERGE is one with a
+ *   local source.
+ */
+static PT_NODE *
+pt_dblink_dml_sink_target (PT_NODE * node)
+{
+  PT_NODE *spec = NULL;
+
+  switch (node->node_type)
+    {
+    case PT_INSERT:
+      spec = (pt_get_subquery_of_insert_select (node) != NULL) ? node->info.insert.spec : NULL;
+      break;
+    case PT_DELETE:
+      spec = node->info.delete_.spec;
+      break;
+    case PT_UPDATE:
+      spec = node->info.update.spec;
+      break;
+    case PT_MERGE:
+      spec = node->info.merge.into;
+      break;
+    default:
+      break;
+    }
+
+  return (spec != NULL && PT_DBLINK_DML_IS_SINK (spec->info.spec.remote_server_name)) ? spec : NULL;
+}
+
+/* what pt_dblink_dml_spec_ref () looks for, and whether it found one */
+typedef struct
+{
+  UINTPTR spec_id;
+  bool found;
+} PT_DBLINK_DML_SPEC_REF;
+
+/*
+ * pt_dblink_dml_spec_ref () - walk callback, tells whether a resolved tree reads a column of a spec
+ *   arg(in/out): PT_DBLINK_DML_SPEC_REF
+ */
+static PT_NODE *
+pt_dblink_dml_spec_ref (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_DBLINK_DML_SPEC_REF *ref = (PT_DBLINK_DML_SPEC_REF *) arg;
+
+  (void) parser;
+
+  if (node->node_type == PT_NAME && ref->spec_id != 0 && node->info.name.spec_id == ref->spec_id)
+    {
+      ref->found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * pt_dblink_dml_sink_subq () - Check and translate a local subquery of a remote DELETE or UPDATE
+ *   sink.
+ *   return: the subquery to use, or NULL with the parser error set
+ *   parser(in): parser context
+ *   stmt(in): the DELETE or the UPDATE, for error reporting
+ *   target(in): its target spec
+ *   subq(in): the subquery, resolved and checked with the statement
+ *   clause(in): "WHERE" or "SET", to name the clause in both messages
+ *
+ * Note: The sink evaluates the subquery once, with no target row. So a subquery that reads a target
+ *   column is refused. The names were resolved with the statement, so the reference is found by its
+ *   spec id, qualified or not. db_vdb.c skips the statement-level mq_translate for a remote DML, so
+ *   the subquery is translated here.
+ */
+static PT_NODE *
+pt_dblink_dml_sink_subq (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * target, PT_NODE * subq, const char *clause)
+{
+  PT_DBLINK_DML_SPEC_REF ref = { target->info.spec.id, false };
+  const char *dml = pt_dblink_dml_stmt_name (stmt, false);
+  char msg[128];
+
+  parser_walk_tree (parser, subq, pt_dblink_dml_spec_ref, &ref, NULL, NULL);
+  if (ref.found)
+    {
+      snprintf (msg, sizeof (msg), "dblink: remote %s with a local subquery supports only a %s subquery that "
+		"does not read the target", dml, clause);
+      PT_ERRORc (parser, stmt, msg);
+      return NULL;
+    }
+
+  snprintf (msg, sizeof (msg), "remote %s: failed to translate the %s subquery", dml, clause);
+
+  return pt_dblink_dml_translate_subq (parser, stmt, subq, msg);
+}
+
+/*
+ * pt_dblink_dml_has_marked_literal () - Tell whether a value holds a literal written with a charset
+ *   introducer or a COLLATE modifier.
+ *   return: true if so
+ *   value(in): a literal, or an expression over literals and names
+ *
+ * Note: Such a literal goes out as written, and the remote need not read it alike. So no remote
+ *   DML sink sends one. A literal inside a braced collection is not looked at.
+ */
+bool
+pt_dblink_dml_has_marked_literal (PT_NODE * value)
+{
+  if (value == NULL)
+    {
+      return false;
+    }
+
+  if (value->node_type == PT_EXPR)
+    {
+      return pt_dblink_dml_has_marked_literal (value->info.expr.arg1)
+	|| pt_dblink_dml_has_marked_literal (value->info.expr.arg2);
+    }
+
+  return value->node_type == PT_VALUE
+    && (value->info.value.has_cs_introducer || value->info.value.print_charset || value->info.value.print_collation
+	|| value->info.value.coll_modifier != 0);
+}
+
+/*
+ * pt_dblink_dml_classify_value () - Tell how a remote DML sink sends a value of the statement.
+ *   return: the class of the value
+ *   value(in): the value, resolved
+ *   target(in): the target spec
+ *   source(in): the FROM list of the source SELECT of an INSERT, or NULL
+ *
+ * Note: A name is told by the spec it was resolved to. A literal, a target column and + - * / (and
+ *   unary -) over those go out as text. A bare subquery and a column of the source are computed
+ *   here and bound. A host variable would print as "?" with no bind, and a function call is text
+ *   nothing checks, so both are refused. "||" is refused too. CUBRID and Oracle concatenate with
+ *   it, and MySQL reads it as OR unless PIPES_AS_CONCAT is set. A literal with a charset introducer
+ *   or a COLLATE modifier is refused as well.
+ */
+PT_DBLINK_VALUE_CLASS
+pt_dblink_dml_classify_value (PT_NODE * value, PT_NODE * target, PT_NODE * source)
+{
+  PT_NODE *spec;
+
+  if (value == NULL)
+    {
+      return PT_DBLINK_VALUE_REJECT;
+    }
+
+  if (PT_IS_QUERY (value))
+    {
+      return PT_DBLINK_VALUE_LOCAL_BIND;
+    }
+
+  switch (value->node_type)
+    {
+    case PT_VALUE:
+      return pt_dblink_dml_has_marked_literal (value) ? PT_DBLINK_VALUE_REJECT : PT_DBLINK_VALUE_REMOTE_TEXT;
+
+    case PT_NAME:
+      if (value->info.name.meta_class != PT_NORMAL || value->info.name.spec_id == 0)
+	{
+	  return PT_DBLINK_VALUE_REJECT;
+	}
+      if (value->info.name.spec_id == target->info.spec.id)
+	{
+	  return PT_DBLINK_VALUE_REMOTE_TEXT;
+	}
+      for (spec = source; spec != NULL; spec = spec->next)
+	{
+	  if (value->info.name.spec_id == spec->info.spec.id)
+	    {
+	      return PT_DBLINK_VALUE_LOCAL_BIND;
+	    }
+	}
+      return PT_DBLINK_VALUE_REJECT;
+
+    case PT_EXPR:
+      switch (value->info.expr.op)
+	{
+	case PT_PLUS:
+	case PT_MINUS:
+	case PT_TIMES:
+	case PT_DIVIDE:
+	case PT_UNARY_MINUS:
+	  break;
+	default:
+	  return PT_DBLINK_VALUE_REJECT;
+	}
+
+      if (value->info.expr.arg3 != NULL
+	  || pt_dblink_dml_classify_value (value->info.expr.arg1, target, source) != PT_DBLINK_VALUE_REMOTE_TEXT
+	  || (value->info.expr.arg2 != NULL
+	      && pt_dblink_dml_classify_value (value->info.expr.arg2, target, source) != PT_DBLINK_VALUE_REMOTE_TEXT))
+	{
+	  return PT_DBLINK_VALUE_REJECT;
+	}
+      return PT_DBLINK_VALUE_REMOTE_TEXT;
+
+    default:
+      return PT_DBLINK_VALUE_REJECT;
+    }
+}
+
+/*
+ * pt_dblink_dml_is_subquery_pred () - Tell whether a predicate compares something with a subquery
+ *   through an operator the sink can push: IN, a quantified ANY or a scalar comparison.
+ *   return: true if so. What stands on the left is not looked at.
+ *   cond(in): a WHERE predicate
+ *
+ * Note: Each such shape is met by pushing the local values one at a time and letting the remote
+ *   compare each. ALL is not. It needs a reduction ordered by the remote column.
+ */
+static bool
+pt_dblink_dml_is_subquery_pred (PT_NODE * cond)
+{
+  if (cond == NULL || cond->node_type != PT_EXPR)
+    {
+      return false;
+    }
+
+  switch (cond->info.expr.op)
+    {
+    case PT_IS_IN:
+    case PT_EQ_SOME:
+    case PT_NE_SOME:
+    case PT_LT_SOME:
+    case PT_GT_SOME:
+    case PT_LE_SOME:
+    case PT_GE_SOME:
+    case PT_EQ:
+    case PT_NE:
+    case PT_LT:
+    case PT_GT:
+    case PT_LE:
+    case PT_GE:
+      break;
+    default:
+      return false;
+    }
+
+  return cond->info.expr.arg2 != NULL && PT_IS_QUERY (cond->info.expr.arg2);
+}
+
+/*
+ * pt_dblink_dml_pred_targets_can_overlap () - Tell whether the per-value remote predicates of a
+ *   driving predicate can match the same remote row more than once.
+ *   return: true if so
+ *   cond(in): a driving predicate
+ *
+ * Note: The sink sends one statement per local value. Equality never overlaps. Distinct values
+ *   match disjoint rows, and the values are de-duplicated. Every other quantified comparison
+ *   overlaps. "col < 2" and "col < 3" share every row below 2. DELETE does not care, as a row is
+ *   not deleted twice. UPDATE would write the row again, so only UPDATE asks this.
+ */
+static bool
+pt_dblink_dml_pred_targets_can_overlap (PT_NODE * cond)
+{
+  switch (cond->info.expr.op)
+    {
+    case PT_NE_SOME:
+    case PT_LT_SOME:
+    case PT_GT_SOME:
+    case PT_LE_SOME:
+    case PT_GE_SOME:
+      return true;
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * pt_dblink_dml_exposed_name () - The name a spec is referred to by: its alias, or its table name
+ *   without the owner. A local table's range variable carries its owner, and a remote target's does
+ *   not.
+ *   return: the name, or NULL
+ *   spec(in): a spec
+ */
+static const char *
+pt_dblink_dml_exposed_name (PT_NODE * spec)
+{
+  const char *name = NULL;
+
+  if (spec->info.spec.range_var != NULL)
+    {
+      name = spec->info.spec.range_var->info.name.original;
+    }
+  else if (spec->info.spec.entity_name != NULL && spec->info.spec.entity_name->node_type == PT_NAME)
+    {
+      name = spec->info.spec.entity_name->info.name.original;
+    }
+
+  return (name != NULL) ? sm_remove_qualifier_name (name) : NULL;
+}
+
+/*
+ * pt_dblink_dml_value_reads_name () - Tell whether a value sent as remote text reads a name.
+ *   return: true if a name is in it
+ *   value(in): the value, which pt_dblink_dml_classify_value () told to be remote text
+ */
+static bool
+pt_dblink_dml_value_reads_name (PT_NODE * value)
+{
+  if (value == NULL)
+    {
+      return false;
+    }
+  if (value->node_type == PT_NAME)
+    {
+      return true;
+    }
+  if (value->node_type == PT_EXPR)
+    {
+      return pt_dblink_dml_value_reads_name (value->info.expr.arg1)
+	|| pt_dblink_dml_value_reads_name (value->info.expr.arg2);
+    }
+  return false;
+}
+
+/*
+ * pt_dblink_dml_check_odku () - Tell whether every ON DUPLICATE KEY UPDATE assignment of a remote
+ *   INSERT ... SELECT can go to the remote.
+ *   return: true if so
+ *   node(in): the INSERT, resolved
+ *   target(in): its target spec
+ *
+ * Note: A literal the remote reads the same way is printed into the statement. So is a target
+ *   column, or + - * / over target columns and literals, which the remote computes on the row it
+ *   updates, as for an UPDATE SET value. A column of the source SELECT is bound per row. Anything
+ *   else is refused, an expression over source columns included. A computed value belongs in the
+ *   source SELECT.
+ *   When a table of the source has the exposed name of the target, a name qualified by it could
+ *   mean either. Name resolution takes the target, and the user may have meant the source. A value
+ *   that reads a name is refused then.
+ */
+static bool
+pt_dblink_dml_check_odku (PT_NODE * node, PT_NODE * target)
+{
+  PT_NODE *subq = pt_get_subquery_of_insert_select (node);
+  PT_NODE *source, *assign, *lhs, *rhs, *spec;
+  const char *target_name;
+  bool name_in_source = false;
+
+  /* The bound values are carried in one select list, which a set operation does not have. */
+  source = (subq != NULL && subq->node_type == PT_SELECT) ? subq->info.query.q.select.from : NULL;
+
+  target_name = pt_dblink_dml_exposed_name (target);
+  for (spec = source; spec != NULL && target_name != NULL; spec = spec->next)
+    {
+      if (pt_str_compare (pt_dblink_dml_exposed_name (spec), target_name, CASE_INSENSITIVE) == 0)
+	{
+	  name_in_source = true;
+	  break;
+	}
+    }
+
+  for (assign = node->info.insert.odku_assignments; assign != NULL; assign = assign->next)
+    {
+      if (assign->node_type != PT_EXPR || assign->info.expr.op != PT_ASSIGN)
+	{
+	  return false;
+	}
+
+      lhs = assign->info.expr.arg1;
+      if (lhs == NULL || lhs->node_type != PT_NAME || lhs->info.name.original == NULL
+	  || lhs->info.name.original[0] == '\0')
+	{
+	  return false;
+	}
+
+      rhs = assign->info.expr.arg2;
+      switch (pt_dblink_dml_classify_value (rhs, target, source))
+	{
+	case PT_DBLINK_VALUE_LOCAL_BIND:
+	  if (rhs->node_type != PT_NAME)
+	    {
+	      return false;
+	    }
+	  continue;
+
+	case PT_DBLINK_VALUE_REMOTE_TEXT:
+	  if (name_in_source && pt_dblink_dml_value_reads_name (rhs))
+	    {
+	      return false;
+	    }
+	  if (rhs->node_type == PT_NAME
+	      || (rhs->node_type == PT_EXPR
+		  && !(rhs->info.expr.op == PT_UNARY_MINUS && rhs->info.expr.arg1 != NULL
+		       && rhs->info.expr.arg1->node_type == PT_VALUE)))
+	    {
+	      /* Over target columns. Its literals are not looked at, as in an UPDATE SET value. */
+	      continue;
+	    }
+	  break;
+
+	default:
+	  return false;
+	}
+
+      /* A negative literal is a sign over the number until it is folded. */
+      if (rhs->node_type == PT_EXPR && rhs->info.expr.op == PT_UNARY_MINUS)
+	{
+	  rhs = rhs->info.expr.arg1;
+	  if (!PT_IS_NUMERIC_TYPE (rhs->type_enum))
+	    {
+	      return false;
+	    }
+	}
+
+      /* A braced container of literals is a value node too, and so is a parenthesized list. So the
+       * types that may go are named. */
+      if (rhs->node_type != PT_VALUE
+	  || !(PT_IS_NUMERIC_TYPE (rhs->type_enum) || PT_IS_SIMPLE_CHAR_STRING_TYPE (rhs->type_enum)
+	       || PT_IS_DATE_TIME_TYPE (rhs->type_enum) || rhs->type_enum == PT_TYPE_NULL))
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/* what pt_dblink_dml_cte_ref () looks for, and whether it found one */
+typedef struct
+{
+  PT_NODE *cte_list;
+  bool found;
+} PT_DBLINK_DML_CTE_REF;
+
+/*
+ * pt_dblink_dml_cte_ref () - walk callback, tells whether a resolved tree reads one of the given
+ *   CTEs
+ *   arg(in/out): PT_DBLINK_DML_CTE_REF
+ */
+static PT_NODE *
+pt_dblink_dml_cte_ref (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_DBLINK_DML_CTE_REF *ref = (PT_DBLINK_DML_CTE_REF *) arg;
+  PT_NODE *cte;
+
+  (void) parser;
+
+  if (node->node_type != PT_SPEC || !PT_SPEC_IS_CTE (node))
+    {
+      return node;
+    }
+
+  for (cte = ref->cte_list; cte != NULL; cte = cte->next)
+    {
+      if (node->info.spec.cte_pointer->info.pointer.node == cte)
+	{
+	  ref->found = true;
+	  *continue_walk = PT_STOP_WALK;
+	  break;
+	}
+    }
+  return node;
+}
+
+/*
+ * pt_dblink_dml_check_sink () - Judge the shape of a remote DML sink.
+ *   return: none. When the sink cannot run the statement, the parser error is set.
+ *   parser(in): parser context
+ *   node(in): the INSERT, the DELETE or the UPDATE, its names resolved
+ *   target(in): its target spec
+ *
+ * Note: The gate chose the sink before name resolution, by what the statement reads. The shape is
+ *   judged here, where a name is told by the spec it was resolved to. A SET column and the key of
+ *   the predicate are both columns of the target, so they are matched by name.
+ *   A DELETE needs a single WHERE predicate, <target column> <op> (subquery). An UPDATE takes that
+ *   predicate or no WHERE. Each SET value of it is a bare subquery or text the remote computes, and
+ *   the SET leaves the column of an IN or = ANY predicate alone. A row one statement writes could
+ *   otherwise match the key of a later statement and be updated again.
+ */
+static void
+pt_dblink_dml_check_sink (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * target)
+{
+  PT_NODE *cond, *with, *key = NULL;
+  PT_ASSIGNMENTS_HELPER ea;
+  const char *dml, *accepted = NULL;
+  bool driving_pred, other_op, has_local = false;
+  char errmsg[256];
+
+  if (node->node_type == PT_INSERT)
+    {
+      if (node->info.insert.odku_assignments != NULL && !pt_dblink_dml_check_odku (node, target))
+	{
+	  PT_ERROR (parser, target, "dblink: remote INSERT with local data supports only constants, source columns "
+		    "and + - * / over target columns in ON DUPLICATE KEY UPDATE");
+	  return;
+	}
+      return;
+    }
+
+  dml = pt_dblink_dml_stmt_name (node, false);
+  cond = (node->node_type == PT_DELETE) ? node->info.delete_.search_cond : node->info.update.search_cond;
+
+  /* The sink runs each subquery on its own. It builds nothing for a WITH clause of the statement,
+   * so a subquery that reads one has no producer. A WITH clause inside the subquery is run with
+   * it. A WITH clause of the statement that nothing reads does no harm. */
+  with = (node->node_type == PT_DELETE) ? node->info.delete_.with : node->info.update.with;
+  if (with != NULL)
+    {
+      PT_DBLINK_DML_CTE_REF cte_ref = { with->info.with_clause.cte_definition_list, false };
+
+      parser_walk_tree (parser, cond, pt_dblink_dml_cte_ref, &cte_ref, NULL, NULL);
+      if (!cte_ref.found && node->node_type == PT_UPDATE)
+	{
+	  parser_walk_tree (parser, node->info.update.assignment, pt_dblink_dml_cte_ref, &cte_ref, NULL, NULL);
+	}
+      if (cte_ref.found)
+	{
+	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with a local subquery supports only a WITH clause "
+		    "written inside the subquery, not on the statement", dml);
+	  PT_ERRORc (parser, target, errmsg);
+	  return;
+	}
+    }
+
+  driving_pred = (cond != NULL && cond->next == NULL && pt_dblink_dml_is_subquery_pred (cond));
+  /* a single predicate over a subquery, through an operator the sink does not push */
+  other_op = (!driving_pred && cond != NULL && cond->next == NULL && cond->node_type == PT_EXPR
+	      && cond->info.expr.arg2 != NULL && PT_IS_QUERY (cond->info.expr.arg2));
+  if (driving_pred)
+    {
+      key = cond->info.expr.arg1;
+      if (key == NULL || key->node_type != PT_NAME
+	  || pt_dblink_dml_classify_value (key, target, NULL) != PT_DBLINK_VALUE_REMOTE_TEXT)
+	{
+	  /* The statement has a single subquery predicate. It lacks a single column for the remote
+	   * to compare each value against. */
+	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with a local subquery supports only a single "
+		    "column on the left of the WHERE subquery predicate", dml);
+	  PT_ERRORc (parser, target, errmsg);
+	  return;
+	}
+
+      /* The remote compares the column with each local value. DBLink does not read a value of
+       * this type, so nothing tells how to send a local value for the comparison to come out as it
+       * would here. */
+      if (pt_dblink_type_is_unreadable (key->type_enum))
+	{
+	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with a local subquery supports only a column of a "
+		    "type DBLink can read on the left of the WHERE subquery predicate", dml);
+	  PT_ERRORc (parser, target, errmsg);
+	  return;
+	}
+    }
+
+  if (node->node_type == PT_DELETE)
+    {
+      if (!driving_pred)
+	{
+	  accepted = other_op
+	    ? "IN, a quantified ANY or a scalar comparison in the WHERE subquery predicate"
+	    : "a single uncorrelated WHERE subquery";
+	}
+    }
+  else if (driving_pred && pt_dblink_dml_pred_targets_can_overlap (cond))
+    {
+      accepted = "IN, = ANY or a scalar comparison; the other quantified forms would update a row twice";
+    }
+  else if (cond != NULL && !driving_pred)
+    {
+      accepted = other_op
+	? "IN, = ANY or a scalar comparison in the WHERE subquery predicate"
+	: "a single uncorrelated WHERE subquery, or no WHERE";
+    }
+  else
+    {
+      has_local = driving_pred;
+
+      pt_init_assignments_helper (parser, &ea, node->info.update.assignment);
+      while (accepted == NULL && pt_get_next_assignment (&ea))
+	{
+	  if (!ea.is_n_column && ea.rhs != NULL && PT_IS_QUERY (ea.rhs))
+	    {
+	      has_local = true;
+	    }
+	  else if (ea.is_n_column || pt_dblink_dml_classify_value (ea.rhs, target, NULL) != PT_DBLINK_VALUE_REMOTE_TEXT)
+	    {
+	      accepted = pt_dblink_dml_has_marked_literal (ea.rhs)
+		? "SET literals with no charset introducer and no COLLATE modifier"
+		: "SET values that are a bare subquery or an expression the remote computes";
+	    }
+	}
+
+      if (accepted == NULL && driving_pred && (cond->info.expr.op == PT_IS_IN || cond->info.expr.op == PT_EQ_SOME))
+	{
+	  pt_init_assignments_helper (parser, &ea, node->info.update.assignment);
+	  while (accepted == NULL && pt_get_next_assignment (&ea))
+	    {
+	      if (ea.lhs != NULL && ea.lhs->node_type == PT_NAME
+		  && pt_str_compare (ea.lhs->info.name.original, key->info.name.original, CASE_INSENSITIVE) == 0)
+		{
+		  accepted = "a SET that leaves the IN or = ANY column unchanged; assigning it would update a "
+		    "row twice";
+		}
+	    }
+	}
+
+      if (accepted == NULL && !has_local)
+	{
+	  PT_ERROR (parser, target, "dblink: this combination of local and remote references is not supported");
+	  return;
+	}
+    }
+
+  if (accepted != NULL)
+    {
+      snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with a local subquery supports only %s", dml, accepted);
+      PT_ERRORc (parser, target, errmsg);
+      return;
+    }
+}
+
+/*
+ * pt_dblink_dml_type_family () - Tell the family of a type, for the driving values of a remote
+ *   UPDATE.
+ *   return: 0 for a type of no family, or a number that two types of one family share
+ *   type(in): a type
+ */
+static int
+pt_dblink_dml_type_family (PT_TYPE_ENUM type)
+{
+  if (PT_IS_NUMERIC_TYPE (type))
+    {
+      return 1;
+    }
+  if (PT_IS_CHAR_STRING_TYPE (type))
+    {
+      return 2;
+    }
+  if (PT_IS_BIT_STRING_TYPE (type))
+    {
+      return 3;
+    }
+  if (PT_IS_DATE_TIME_TYPE (type))
+    {
+      return 4;
+    }
+  if (type == PT_TYPE_JSON)
+    {
+      return 5;
+    }
+  return 0;
+}
+
+/*
+ * pt_dblink_update_driving_types_agree () - Tell whether the values of a remote UPDATE's IN / = ANY
+ *   driving subquery are of the type family of the column they are compared with.
+ *   return: true if so
+ *   parser(in): parser context
+ *   key(in): the target column
+ *   subq(in): the driving subquery, type checked
+ *
+ * Note: The values are made distinct here, in their own type, and the remote compares each with the
+ *   column in the column's type. '1' and '01' are two values here and one INT there, so the row
+ *   would be updated twice. Within a family, values that differ here differ there too, as long as
+ *   a remote string column has a binary collation. DBLink does not support a remote string column
+ *   of another collation, such as a case-insensitive one, where two values could find one row.
+ *   A value with no type yet, as a host variable has, cannot be told and is refused. A null
+ *   changes no row.
+ */
+static bool
+pt_dblink_update_driving_types_agree (PARSER_CONTEXT * parser, PT_NODE * key, PT_NODE * subq)
+{
+  PT_NODE *value = pt_get_select_list (parser, subq);
+  int key_family, value_family;
+
+  if (value == NULL || PT_IS_NULL_NODE (value))
+    {
+      return true;
+    }
+
+  key_family = pt_dblink_dml_type_family (key->type_enum);
+  value_family = pt_dblink_dml_type_family (value->type_enum);
+
+  return key_family != 0 && key_family == value_family;
+}
+
+/*
+ * pt_dblink_dml_sink_finish () - Finish the semantic check of a remote DML sink resolved with its
+ *   target's columns.
+ *   return: none. On failure the parser error is set.
+ *   parser(in): parser context
+ *   node(in/out): the INSERT, the DELETE or the UPDATE, resolved and checked
+ *
+ * Note: The local subqueries are translated, since nothing else translates them. The driving
+ *   subquery is the right side of the single WHERE predicate. An UPDATE holds one more per SET
+ *   assignment. The values of an UPDATE's IN / = ANY driving subquery are made distinct. They must
+ *   be of the column's type family for that.
+ */
+static void
+pt_dblink_dml_sink_finish (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *target, *cond, *subq;
+  PT_ASSIGNMENTS_HELPER ea;
+
+  if (node->node_type == PT_INSERT)
+    {
+      pt_dblink_odku_carry_values_and_translate (parser, node);
+      return;
+    }
+
+  target = (node->node_type == PT_DELETE) ? node->info.delete_.spec : node->info.update.spec;
+  cond = (node->node_type == PT_DELETE) ? node->info.delete_.search_cond : node->info.update.search_cond;
+
+  /* The type check folds a subquery whose WHERE is constant false into a null value. The driving
+   * subquery then has no value to send, so the statement changes no row. Its WHERE becomes a
+   * false value, which is what a local statement gets, and no statement goes to the remote. This
+   * holds because every operator pt_dblink_dml_check_sink () lets in (IN, ANY, a scalar
+   * comparison) matches no row on an empty set. */
+  if (cond != NULL && cond->next == NULL && cond->node_type == PT_EXPR && cond->info.expr.arg2 != NULL
+      && cond->info.expr.arg2->node_type == PT_VALUE && cond->info.expr.arg2->info.value.is_false_where)
+    {
+      PT_NODE *false_where = parser_new_node (parser, PT_VALUE);
+
+      if (false_where == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return;
+	}
+      false_where->line_number = cond->line_number;
+      false_where->column_number = cond->column_number;
+      false_where->type_enum = PT_TYPE_LOGICAL;
+      false_where->info.value.data_value.i = 0;
+      (void) pt_value_to_db (parser, false_where);
+
+      parser_free_tree (parser, cond);
+      if (node->node_type == PT_DELETE)
+	{
+	  node->info.delete_.search_cond = false_where;
+	}
+      else
+	{
+	  node->info.update.search_cond = false_where;
+	}
+      return;
+    }
+
+  if (cond != NULL && cond->next == NULL && cond->node_type == PT_EXPR && cond->info.expr.arg2 != NULL
+      && PT_IS_QUERY (cond->info.expr.arg2))
+    {
+      if (node->node_type == PT_UPDATE && (cond->info.expr.op == PT_IS_IN || cond->info.expr.op == PT_EQ_SOME)
+	  && cond->info.expr.arg1 != NULL && cond->info.expr.arg1->node_type == PT_NAME
+	  && !pt_dblink_update_driving_types_agree (parser, cond->info.expr.arg1, cond->info.expr.arg2))
+	{
+	  PT_ERROR (parser, target, "dblink: remote UPDATE with a local subquery supports only IN or = ANY values of "
+		    "the type family of the column; a value of another family could update a row twice");
+	  return;
+	}
+
+      subq = pt_dblink_dml_sink_subq (parser, node, target, cond->info.expr.arg2, "WHERE");
+      if (subq != NULL && node->node_type == PT_UPDATE
+	  && (cond->info.expr.op == PT_IS_IN || cond->info.expr.op == PT_EQ_SOME))
+	{
+	  subq = pt_dblink_update_fold_driving_values (parser, subq);
+	}
+      if (subq != NULL)
+	{
+	  cond->info.expr.arg2 = subq;
+	}
+    }
+
+  if (node->node_type != PT_UPDATE)
+    {
+      return;
+    }
+
+  pt_init_assignments_helper (parser, &ea, node->info.update.assignment);
+  while (!pt_has_error (parser) && pt_get_next_assignment (&ea))
+    {
+      if (ea.rhs != NULL && PT_IS_QUERY (ea.rhs))
+	{
+	  subq = pt_dblink_dml_sink_subq (parser, node, target, ea.rhs, "SET");
+	  if (subq != NULL)
+	    {
+	      ea.assignment->info.expr.arg2 = subq;
+	    }
+	}
+    }
 }
 
 /*
@@ -12592,9 +14385,13 @@ static PT_NODE *
 pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO * info)
 {
   PT_NODE *next;
-  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false };
+  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   SEMANTIC_CHK_INFO *sc_info_ptr = info;
   bool save_donot_fold = false;
+  /* The copy of the USING that the source SELECT of a remote MERGE with a local source reads,
+   * taken before name resolution. It is set only on the statement's first check, so the steps it
+   * guards run once. */
+  PT_NODE *merge_src_from = NULL;
 
   assert (parser != NULL);
 
@@ -12620,11 +14417,6 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
   sc_info_ptr->donot_fold = false;
   next = node->next;
   node->next = NULL;
-
-  if (pt_is_ddl_statement (node))
-    {
-      tdes_set_query_start_info (node->sql_user_text);
-    }
 
   switch (node->node_type)
     {
@@ -12680,114 +14472,85 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 	      || (node->node_type == PT_UPDATE && node->info.update.spec->info.spec.remote_server_name)
 	      || (node->node_type == PT_MERGE && node->info.merge.into->info.spec.remote_server_name))
 	    {
-	      /* For a remote INSERT SELECT in the sink form (local SELECT streamed to the remote
-	       * target; see the qstr gate below) the SELECT subquery runs locally, but the remote DML path
-	       * breaks out of the normal query semantic check below, so the subquery is never processed
-	       * as a stand-alone query. Run the same steps a top-level SELECT receives
-	       * (pt_resolve_names -> pt_check_where -> pt_mark_union_leaf_nodes -> pt_semantic_check_local)
-	       * so its WHERE / GROUP BY / HAVING / ORDER BY / LIMIT / expressions / aggregates / UNION are
-	       * handled; otherwise ORDER BY raises a "generate order_by" system error, LIMIT is ignored, etc. */
-	      /* Sink form only (DML text not serialized, qstr == NULL): the SELECT subquery runs
-	       * locally, so it needs the local semantic pass below. The full-pushdown form
-	       * (qstr set) ships the whole statement to the remote server, where it is parsed
-	       * and type-checked; the local pass would fail on remote columns whose types are
-	       * unknown locally. */
-	      if (node->node_type == PT_INSERT
-		  && node->info.insert.spec->info.spec.remote_server_name->node_type == PT_DBLINK_TABLE_DML
-		  && node->info.insert.spec->info.spec.remote_server_name->info.dblink_table.qstr == NULL)
-		{
-		  PT_NODE *subq = pt_get_subquery_of_insert_select (node);
-		  if (subq != NULL)
-		    {
-		      subq = pt_bind_remote_dml_subq (parser, subq, sc_info_ptr,
-						      "remote INSERT SELECT: failed to translate the SELECT subquery");
-		      if (subq != NULL)
-			{
-			  node->info.insert.value_clauses->info.node_list.list = subq;
+	      PT_NODE *sink_target = pt_dblink_dml_sink_target (node);
 
-			  /* The remote path also skips the INSERT-level attribute/value count check, so an
-			   * explicit column list whose size differs from the SELECT projection would reach
-			   * XASL generation and abort there. Validate it here with the same semantic error a
-			   * local INSERT uses. */
-			  if (node->info.insert.attr_list != NULL)
-			    {
-			      int ac = pt_length_of_list (node->info.insert.attr_list);
-			      int cc = pt_length_of_select_list (pt_get_select_list (parser, subq),
-								 EXCLUDE_HIDDEN_COLUMNS);
-			      if (ac != cc)
-				{
-				  PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC,
-					       MSGCAT_SEMANTIC_ATT_CNT_COL_CNT_NE, ac, cc);
-				}
-			    }
+	      /* A statement sent as text is parsed and checked by the remote server. Its remote
+	       * columns have no type here, so it leaves now. */
+	      if (sink_target == NULL)
+		{
+		  if (parser->host_var_classified == node)
+		    {
+		      /* CBRD-27583: a remote DML resolves no names here, so its positions are classified on their own */
+		      parser->host_var_classified = NULL;
+		      node = pt_classify_host_var_positions (parser, node, NULL, NULL);
+		    }
+		  break;
+		}
+
+	      /* A sink resolves its names with the rest of the statement, so its target takes its
+	       * columns first. The statement then goes on to the steps below. A target already in
+	       * that shape is a statement checked again. */
+	      if (!PT_SPEC_IS_DERIVED (sink_target))
+		{
+		  if (pt_dblink_dml_target_as_derived (parser, sink_target) != NO_ERROR)
+		    {
+		      PT_INTERNAL_ERROR (parser, "remote DML sink: failed to take the target's columns");
+		      break;
+		    }
+		  /* Asked now. Name resolution fills an empty column list with the target's
+		   * columns. */
+		  if (node->node_type == PT_INSERT && node->info.insert.attr_list == NULL)
+		    {
+		      sink_target->info.spec.remote_server_name->info.dblink_table.dml_no_col_list = true;
+		    }
+		  pt_gather_dblink_cols_in_dml_target (parser, node, sink_target);
+
+		  /* A remote MERGE with a local source scans a SELECT over its source. The SELECT
+		   * reads a copy of the USING taken before name resolution. */
+		  if (node->node_type == PT_MERGE)
+		    {
+		      merge_src_from = parser_copy_tree (parser, node->info.merge.using_clause);
+		      if (merge_src_from == NULL)
+			{
+			  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+			  break;
 			}
 		    }
 		}
-	      else if (node->node_type == PT_DELETE)
-		{
-		  /* mirrors the remote INSERT SELECT handling above (same reason -- see that comment); here
-		   * the WHERE subquery's specs would lack range_var / spec id and XASL generation would
-		   * crash. Only the single-predicate "<col> <op> (subquery)" shape is touched; other remote
-		   * DELETEs have no subquery (or a value list) and use the qstr pushdown. */
-		  PT_NODE *remote = node->info.delete_.spec->info.spec.remote_server_name;
-		  PT_NODE *cond = node->info.delete_.search_cond;
-		  PT_NODE *subq = NULL;
+	    }
+	}
 
-		  /* Only the value-push sink. pt_rewrite_for_dblink (db_vdb.c, before this semantic check) already
-		   * converted the target to PT_DBLINK_TABLE_DML: the sink leaves qstr == NULL, while a full qstr
-		   * pushdown (e.g. same-server all-remote IN (SELECT ... FROM t@srv)) sets qstr and ships the whole
-		   * DELETE as text -- its subquery must NOT be translated locally. qstr == NULL is only produced when
-		   * the parser shape gate (pt_dblink_delete_where_is_inscope) accepted the form, so this also confines
-		   * resolution to the parser-approved single-predicate shapes. */
-		  if (remote != NULL && remote->node_type == PT_DBLINK_TABLE_DML
-		      && remote->info.dblink_table.qstr == NULL && cond != NULL && cond->next == NULL
-		      && cond->node_type == PT_EXPR && cond->info.expr.arg2 != NULL
-		      && PT_IS_QUERY (cond->info.expr.arg2))
-		    {
-		      subq = cond->info.expr.arg2;
-		    }
-		  if (subq != NULL)
-		    {
-		      PT_NODE *tgt = node->info.delete_.spec;
-		      PT_DBLINK_DEL_CORR corr;
-
-		      /* reject a subquery correlated to the outer DELETE target with a clear message, before the
-		       * stand-alone bind below (which would fail with "Attribute <alias> was not found"). The
-		       * value-push sink evaluates the subquery once with no outer row, so correlation is out of
-		       * scope (extension). */
-		      corr.alias =
-			(tgt->info.spec.range_var != NULL) ? tgt->info.spec.range_var->info.name.original : NULL;
-		      corr.entity =
-			(tgt->info.spec.entity_name != NULL) ? tgt->info.spec.entity_name->info.name.original : NULL;
-		      /* an inner FROM item that reuses the outer alias/table name for its OWN range shadows it --
-		       * any qualifier by that name inside that FROM item's scope then refers to the inner item,
-		       * not the outer target. Shadowing is (re-)computed per scope by the pre/post pair itself. */
-		      corr.top = NULL;
-		      corr.found = false;
-		      parser_walk_tree (parser, subq, pt_dblink_delete_corr_ref_pre, &corr,
-					pt_dblink_delete_corr_ref_post, &corr);
-		      if (corr.found)
-			{
-			  PT_ERROR (parser, node,
-				    "dblink: correlated subquery is not supported in a remote DELETE WHERE clause");
-			  subq = NULL;
-			}
-		    }
-		  if (subq != NULL)
-		    {
-		      subq = pt_bind_remote_dml_subq (parser, subq, sc_info_ptr,
-						      "remote DELETE: failed to translate the WHERE subquery");
-		      if (subq != NULL)
-			{
-			  cond->info.expr.arg2 = subq;
-			}
-		    }
-		}
+      if (parser->flag.is_parsing_static_sql == 1)
+	{
+	  /* must be done before pt_semantic_check_local () which takes INTO clauses out of the operands */
+	  (void) parser_walk_tree (parser, node, pt_check_into_clause_in_set_operand, NULL, NULL, NULL);
+	  if (pt_has_error (parser))
+	    {
 	      break;
 	    }
 	}
 
       node = pt_resolve_names (parser, node, sc_info_ptr);
+
+      /* The shape of a sink is judged on the names just resolved, ahead of the type check. The
+       * statement is still as written then, and a refused shape is named before a type error. */
+      if (!pt_has_error (parser) && node != NULL)
+	{
+	  PT_NODE *sink_target = pt_dblink_dml_sink_target (node);
+
+	  /* A MERGE is judged after the type check, on its clauses as written (merge_src_from below) */
+	  if (sink_target != NULL && PT_SPEC_IS_DERIVED (sink_target) && node->node_type != PT_MERGE)
+	    {
+	      pt_dblink_dml_check_sink (parser, node, sink_target);
+	    }
+	}
+
+      if (parser->flag.is_parsing_static_sql && !pt_has_error (parser))
+	{
+	  /* the text of a static SQL is taken before type checking and view translation transform the tree */
+	  pt_collect_static_sql_edits (parser, node);
+	  pt_keep_static_sql_tree (parser, node);
+	}
 
       if (!pt_has_error (parser))
 	{
@@ -12828,6 +14591,19 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 
 	  node = parser_walk_tree (parser, node, pt_mark_union_leaf_nodes, NULL, pt_continue_walk, NULL);
 
+	  if (merge_src_from != NULL && !pt_has_error (parser))
+	    {
+	      /* A remote MERGE with a local source sends its clauses as written. Type checking
+	       * below wraps a value in a CUBRID cast, turns a SET literal into a CUBRID literal
+	       * of the column type, and computes a constant expression ahead. Another vendor
+	       * may not take the result. */
+	      node->info.merge.remote_stmt_as_written = parser_copy_tree (parser, node);
+	      if (node->info.merge.remote_stmt_as_written == NULL)
+		{
+		  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		}
+	    }
+
 	  if (!pt_has_error (parser))
 	    {
 	      /* remove unnecessary variable */
@@ -12838,6 +14614,33 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 		  /* This must be done before CNF since we are adding disjuncts to the "IS NULL" expression. */
 		  node = parser_walk_tree (parser, node, pt_expand_isnull_preds, node, NULL, NULL);
 		}
+	    }
+
+	  if (merge_src_from != NULL && node != NULL && !pt_has_error (parser))
+	    {
+	      /* A remote MERGE with a local source. The keys are checked on the statement, where
+	       * type checking marks a key that compares with a conversion. The gate reads the
+	       * clauses as they are sent, and the source SELECT is laid out from them too, as
+	       * XASL generation lays out the remote text. So the bound columns are the ones those
+	       * clauses name. */
+	      if (pt_dblink_merge_check_key_types (parser, node) == NO_ERROR
+		  && pt_dblink_merge_is_inscope (parser, node->info.merge.remote_stmt_as_written))
+		{
+		  node->info.merge.remote_source_select =
+		    pt_dblink_merge_source_select (parser, node->info.merge.remote_stmt_as_written, merge_src_from,
+						   sc_info_ptr);
+		}
+	    }
+	}
+
+      /* A sink resolved with its target's columns is finished here, after the checks above. */
+      if (!pt_has_error (parser) && node != NULL)
+	{
+	  PT_NODE *sink_target = pt_dblink_dml_sink_target (node);
+
+	  if (sink_target != NULL && PT_SPEC_IS_DERIVED (sink_target) && node->node_type != PT_MERGE)
+	    {
+	      pt_dblink_dml_sink_finish (parser, node);
 	    }
 	}
 
@@ -12956,6 +14759,11 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 
     case PT_TRUNCATE:
       pt_check_truncate (parser, node);
+      if (parser->flag.is_parsing_static_sql && !pt_has_error (parser))
+	{
+	  /* the text of a static SQL is kept as written (see pt_collect_static_sql_edits ()) */
+	  pt_collect_static_sql_edits (parser, node);
+	}
       break;
 
     case PT_KILL_STMT:
@@ -13072,6 +14880,12 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
       pt_check_rename_synonym (parser, node);
       break;
 
+    case PT_CREATE_SENSITIVITY_LABEL:
+    case PT_ALTER_SENSITIVITY_LABEL:
+    case PT_DROP_SENSITIVITY_LABEL:
+      pt_check_sensitivity_label (parser, node);
+      break;
+
     case PT_CREATE_STORED_PROCEDURE:
       pt_check_create_stored_procedure (parser, node);
       break;
@@ -13100,7 +14914,6 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 
   if (pt_has_error (parser))
     {
-      tdes_reset_query_start_info (node);
       pt_register_orphan (parser, node);
       return NULL;
     }
@@ -13125,7 +14938,7 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 PT_NODE *
 pt_semantic_quick_check_node (PARSER_CONTEXT * parser, PT_NODE ** spec_p, PT_NODE ** node_p)
 {
-  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false };
+  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   int error = NO_ERROR;
   PT_NODE *node = NULL;
 
@@ -13359,6 +15172,39 @@ pt_assignment_compatible (PARSER_CONTEXT * parser, PT_NODE * lhs, PT_NODE * rhs)
       if (PT_HAS_COLLATION (lhs->type_enum))
 	{
 	  (void) pt_get_collation_info (lhs, &(sci.coll_infer));
+	}
+
+      if (lhs->type_enum == PT_TYPE_CLOB && rhs->type_enum != PT_TYPE_NULL)
+	{
+	  /* Allow only character string family: CHAR/VARCHAR/NCHAR/VARNCHAR/CLOB */
+	  if (PT_IS_CHAR_STRING_TYPE (rhs->type_enum))
+	    {
+	      /* If already CLOB, keep it. Otherwise wrap with CAST to CLOB. */
+	      if (rhs->type_enum != PT_TYPE_CLOB)
+		{
+		  PT_NODE *cast_dt = lhs->data_type;	/* usually NULL */
+		  rhs = pt_wrap_with_cast_op (parser, rhs, PT_TYPE_CLOB, 0, 0, cast_dt);
+		}
+	      return rhs;
+	    }
+	  /* Not compatible with CLOB */
+	  return NULL;
+	}
+
+      if (lhs->type_enum == PT_TYPE_BLOB && rhs->type_enum != PT_TYPE_NULL)
+	{
+	  /* Allow only binary family: BIT/VARBIT/BLOB */
+	  if (rhs->type_enum == PT_TYPE_BIT || rhs->type_enum == PT_TYPE_VARBIT || rhs->type_enum == PT_TYPE_BLOB)
+	    {
+	      if (rhs->type_enum != PT_TYPE_BLOB)
+		{
+		  PT_NODE *cast_dt = lhs->data_type;	/* usually NULL */
+		  rhs = pt_wrap_with_cast_op (parser, rhs, PT_TYPE_BLOB, 0, 0, cast_dt);
+		}
+	      return rhs;
+	    }
+	  /* Not compatible with BLOB */
+	  return NULL;
 	}
 
       if (pt_is_compatible_without_cast (parser, &sci, rhs, &is_cast_allowed))
@@ -13902,6 +15748,7 @@ pt_no_double_insert_assignments (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
   PT_NODE *attr = NULL, *spec = NULL;
   PT_NODE *entity_name;
+  const char *class_name;
 
   if (stmt == NULL || stmt->node_type != PT_INSERT)
     {
@@ -13910,18 +15757,29 @@ pt_no_double_insert_assignments (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   spec = stmt->info.insert.spec;
   entity_name = spec->info.spec.entity_name;
-  if (entity_name == NULL)
+  if (entity_name == NULL && spec->info.spec.remote_server_name != NULL && spec->info.spec.derived_table != NULL
+      && spec->info.spec.derived_table->node_type == PT_DBLINK_TABLE)
     {
-      assert (false);
-      PT_ERROR (parser, stmt,
-		"The parse tree of the insert statement is incorrect." " entity_name of spec must be set.");
-      return;
+      /* A remote target in the derived dblink table shape has no entity name. The name node it had is gone too:
+       * pt_remake_dblink_select_list () replaced it with the query text. */
+      class_name = spec->info.spec.derived_table->info.dblink_table.remote_table_name;
+    }
+  else
+    {
+      if (entity_name == NULL)
+	{
+	  assert (false);
+	  PT_ERROR (parser, stmt,
+		    "The parse tree of the insert statement is incorrect." " entity_name of spec must be set.");
+	  return;
+	}
+      class_name = entity_name->info.name.original;
     }
 
-  if (entity_name->info.name.original == NULL)
+  if (class_name == NULL)
     {
       assert (false);
-      PT_ERROR (parser, entity_name, er_msg ());
+      PT_ERROR (parser, stmt, er_msg ());
       return;
     }
 
@@ -13934,7 +15792,7 @@ pt_no_double_insert_assignments (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  if (pt_name_equal (parser, attr, attr2))
 	    {
 	      PT_ERRORmf2 (parser, attr2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_GT_1_ASSIGNMENT_TO,
-			   entity_name->info.name.original, attr2->info.name.original);
+			   class_name, attr2->info.name.original);
 	      return;
 	    }
 	}
@@ -14078,7 +15936,7 @@ pt_invert (PARSER_CONTEXT * parser, PT_NODE * name_expr, PT_NODE * result)
   int result_isnull = 0;
   PT_NODE *tmp;
   PT_NODE *msgs;
-  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false };
+  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
 
   assert (parser != NULL);
   msgs = parser->error_msgs;
@@ -14601,6 +16459,73 @@ pt_find_order_value_in_list (PARSER_CONTEXT * parser, const PT_NODE * sort_value
 }
 
 /*
+ * pt_fold_single_tuple_orderby_num_pre () - keep the fold of ORDERBY_NUM () out of a nested query
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in): the query whose ORDERBY_NUM () is folded
+ *   continue_walk(in/out):
+ *
+ * Note: an ORDERBY_NUM () inside a subquery numbers the rows of that subquery, not the one row of the query.
+ */
+static PT_NODE *
+pt_fold_single_tuple_orderby_num_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (node != (PT_NODE *) arg && PT_IS_QUERY (node))
+    {
+      *continue_walk = PT_LIST_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_fold_single_tuple_orderby_num () - replace ORDERBY_NUM () with 1
+ *   return: node, or the value 1 that replaces it
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in):
+ *
+ * Note: an aggregate query without GROUP BY gives exactly one row, so the ORDERBY_NUM () of that row is 1. Its
+ *       BUILDVALUE XASL neither numbers the row nor evaluates an ORDERBY_NUM () predicate (pt_to_buildvalue_proc ()),
+ *       so pt_check_order_by () folds the number here. The value keeps the column title of the expression it
+ *       replaces.
+ */
+static PT_NODE *
+pt_fold_single_tuple_orderby_num (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE *one;
+
+  if (!PT_IS_ORDERBYNUM (node))
+    {
+      return node;
+    }
+
+  one = parser_new_node (parser, PT_VALUE);
+  if (one == NULL)
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return node;
+    }
+  one->type_enum = PT_TYPE_BIGINT;
+  one->info.value.data_value.bigint = 1;
+  one->line_number = node->line_number;
+  one->column_number = node->column_number;
+  one->alias_print = node->alias_print;
+  if (one->alias_print == NULL)
+    {
+      one->alias_print = pt_append_string (parser, NULL, pt_short_print (parser, node));
+    }
+
+  one->next = node->next;
+  node->next = NULL;
+  parser_free_tree (parser, node);
+
+  return one;
+}
+
+/*
  * pt_check_order_by () - checking an ORDER_BY clause
  *   return:
  *   parser(in):
@@ -14692,6 +16617,33 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
        * we will remove order by clause to avoid error message
        * but, "select count(*) from athlete order by 2" should make out of range err
        */
+      if (query->info.query.order_by != NULL && !query->flag.do_not_replace_orderby
+	  && query->info.query.q.select.connect_by == NULL)
+	{
+	  /* the one row of the query is row 1 of its ORDER BY, and the BUILDVALUE XASL of the query evaluates neither
+	   * FOR ORDERBY_NUM () nor ORDERBY_NUM () in the select list (CBRD-28197): fold the number to 1 and move the
+	   * FOR condition to HAVING, which filters that row. It goes before the derived table of LIMIT below, which
+	   * moves HAVING out with the row. A CREATE or ALTER VIEW check keeps the clause as written (see
+	   * do_not_replace_orderby below); the query that reads the view gets the fold. */
+	  if (query->info.query.orderby_for != NULL)
+	    {
+	      PT_NODE *for_pred;
+
+	      for_pred = parser_walk_tree (parser, query->info.query.orderby_for, pt_fold_single_tuple_orderby_num_pre,
+					   query, pt_fold_single_tuple_orderby_num, NULL);
+	      query->info.query.orderby_for = NULL;
+	      query->info.query.q.select.having = parser_append_node (for_pred, query->info.query.q.select.having);
+	    }
+	  query->info.query.q.select.list =
+	    parser_walk_tree (parser, query->info.query.q.select.list, pt_fold_single_tuple_orderby_num_pre, query,
+			      pt_fold_single_tuple_orderby_num, NULL);
+	  select_list = query->info.query.q.select.list;
+	  if (pt_has_error (parser))
+	    {
+	      return ER_FAILED;
+	    }
+	}
+
       if (query->info.query.order_by != NULL)
 	{
 	  PT_NODE head;
@@ -14730,7 +16682,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
        */
       if (query->info.query.limit != NULL)
 	{
-	  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false };
+	  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
 	  PT_NODE *limit = query->info.query.limit;
 	  query->info.query.limit = NULL;
 
@@ -14858,7 +16810,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 		    }
 		  else
 		    {
-		      if (pt_str_compare (r_str, parser_print_tree (parser, col), CASE_INSENSITIVE) == 0)
+		      if (pt_str_compare_print (r_str, parser_print_tree (parser, col)) == 0)
 			{
 			  break;	/* match */
 			}
@@ -15053,6 +17005,16 @@ pt_check_group_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	    {
 	      continue;
 	    }
+
+	  /* CBRD-26782: GROUP BY on LOB family (BFILE / CFILE / BLOB / CLOB) is not allowed.
+	   * Mirror the top-level ORDER BY gate at semantic_check.c:15729. */
+	  if (PT_IS_LOB_FAMILY_TYPE (r->type_enum))
+	    {
+	      PT_ERRORmf (parser, r, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NO_GROUPBY_ALLOWED,
+			  pt_short_print (parser, r));
+	      continue;
+	    }
+
 	  /*
 	   * If a position is specified on group by clause,
 	   * we should check its range.
@@ -15094,6 +17056,17 @@ pt_check_group_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	    {
 	      t_node->info.sort_spec.expr = parser_copy_tree (parser, referred_node);
 	      parser_free_node (parser, r);
+
+	      /* CBRD-26782: a positional group key (e.g. GROUP BY 1) is resolved
+	       * to a select-list column only here, after the type_enum check
+	       * above. Re-check the resolved column so an ordinal cannot bypass
+	       * the LOB family (BFILE / CFILE / BLOB / CLOB) gate. */
+	      if (PT_IS_LOB_FAMILY_TYPE (referred_node->type_enum))
+		{
+		  PT_ERRORmf (parser, t_node->info.sort_spec.expr, MSGCAT_SET_PARSER_SEMANTIC,
+			      MSGCAT_SEMANTIC_NO_GROUPBY_ALLOWED, pt_short_print (parser, t_node->info.sort_spec.expr));
+		  continue;
+		}
 	    }
 	}
 
@@ -15264,7 +17237,7 @@ pt_check_path_eq (PARSER_CONTEXT * parser, const PT_NODE * p, const PT_NODE * q)
 
 	parser->custom_print = save_custom;	/* restore */
 
-	if (pt_str_compare (p_str, q_str, CASE_INSENSITIVE))
+	if (pt_str_compare_print (p_str, q_str))
 	  {
 	    return 1;
 	  }
@@ -15380,7 +17353,7 @@ pt_coerce_insert_values (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   if (stmt->node_type == PT_INSERT)
     {
-      if (stmt->info.insert.spec && stmt->info.insert.spec->info.spec.remote_server_name)
+      if (stmt->info.insert.spec && PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (stmt->info.insert.spec))
 	{
 	  assert (stmt->info.insert.spec->info.spec.remote_server_name->node_type == PT_DBLINK_TABLE_DML);
 	  return stmt;
@@ -15388,7 +17361,7 @@ pt_coerce_insert_values (PARSER_CONTEXT * parser, PT_NODE * stmt)
     }
   else if (stmt->node_type == PT_MERGE)
     {
-      if (stmt->info.merge.into && stmt->info.merge.into->info.spec.remote_server_name)
+      if (stmt->info.merge.into && PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (stmt->info.merge.into))
 	{
 	  assert (stmt->info.merge.into->info.spec.remote_server_name->node_type == PT_DBLINK_TABLE_DML);
 	  return stmt;
@@ -15407,6 +17380,11 @@ pt_coerce_insert_values (PARSER_CONTEXT * parser, PT_NODE * stmt)
     }
 
   a_cnt = pt_length_of_list (attr_list);
+  if (stmt->node_type == PT_INSERT)
+    {
+      /* the last attributes that take the DEFAULTs of a view have no column in the source */
+      a_cnt -= pt_length_of_list (stmt->info.insert.default_values);
+    }
 
   for (crt_list = value_clauses; crt_list != NULL; crt_list = crt_list->next)
     {
@@ -15672,16 +17650,25 @@ pt_has_using_index_clause (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   parser(in): handle to context used to parse the query_specs
  *   s(in): a query_spec in parse_tree form
  *   c(in): a vclass object
+ *   checked(out): if not NULL, the query_spec as the checks left it, on an error too (NULL only when no check ran or
+ *		   none left a node). The checks can leave another node in its place and free it, as a set operation
+ *		   whose operands are all empty folds into one of them (CBRD-28385), so a caller that keeps the query_spec
+ *		   takes this node -- also when a later check fails, or it keeps the freed one (CBRD-28746)
  */
 
 int
-pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c)
+pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c, PT_NODE ** checked)
 {
   PT_NODE *attrs = NULL;
   int error_code = NO_ERROR;
   bool do_not_replace_orderby;
 
   assert (parser != NULL && s != NULL && c != NULL);
+
+  if (checked != NULL)
+    {
+      *checked = NULL;
+    }
 
   /* a syntax error for query_spec */
   if (pt_has_error (parser))
@@ -15702,10 +17689,19 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c)
   s = parser_walk_tree (parser, s, pt_set_is_view_spec, (void *) &do_not_replace_orderby, NULL, NULL);
   assert (s != NULL);
 
+  /* specs referring a CTE have an entity name; resolve them to the CTE before name resolution */
+  s = parser_walk_tree (parser, s, NULL, NULL, pt_resolve_cte_specs, NULL);
+  if (s == NULL || pt_has_error (parser))
+    {
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      error_code = er_errid ();
+      goto error_exit;
+    }
+
   attrs = pt_get_attributes (parser, c);
 
   /* apply semantic checks to query_spec */
-  s = pt_check_vclass_query_spec (parser, s, attrs, db_get_class_name (c), true);
+  s = pt_check_vclass_query_spec (parser, s, attrs, db_get_class_name (c), true, checked);
   if (pt_has_error (parser))
     {
       pt_report_to_ersys (parser, PT_SEMANTIC);
@@ -15719,6 +17715,11 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c)
       goto error_exit;
     }
 
+  if (checked != NULL)
+    {
+      /* the node the checks left so far: the cast below can fail after the checks above folded the query */
+      *checked = s;
+    }
   s = pt_type_cast_vclass_query_spec (parser, s, attrs);
   if (pt_has_error (parser))
     {
@@ -15731,6 +17732,11 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c)
       error_code = ER_GENERIC_ERROR;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 0);
       goto error_exit;
+    }
+
+  if (checked != NULL)
+    {
+      *checked = s;
     }
 
   return error_code;
@@ -16079,6 +18085,12 @@ pt_check_defaultf (PARSER_CONTEXT * parser, PT_NODE * node)
 
   arg = node->info.expr.arg1;
 
+  if (arg == NULL && pt_has_error (parser))
+    {
+      /* the error that dropped the argument, as a DEFAULT that does not convert, is already reported */
+      return ER_FAILED;
+    }
+
   /* OIDs don't have default value */
   if (arg == NULL || arg->node_type != PT_NAME || arg->info.name.meta_class == PT_OID_ATTR
       || !PT_NAME_INFO_IS_FLAGED (arg, PT_NAME_DEFAULTF_ACCEPTS))
@@ -16284,7 +18296,7 @@ pt_check_group_concat_order_by (PARSER_CONTEXT * parser, PT_NODE * func)
 	  continue;
 	}
 
-      if (PT_IS_LOB_TYPE (r->type_enum))
+      if (PT_IS_LOB_FAMILY_TYPE (r->type_enum))
 	{
 	  PT_ERRORmf (parser, r, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NO_ORDERBY_ALLOWED,
 		      pt_short_print (parser, r));
@@ -16345,7 +18357,7 @@ pt_check_group_concat_order_by (PARSER_CONTEXT * parser, PT_NODE * func)
 		    }
 		  else
 		    {
-		      if (pt_str_compare (r_str, parser_print_tree (parser, arg), CASE_INSENSITIVE) == 0)
+		      if (pt_str_compare_print (r_str, parser_print_tree (parser, arg)) == 0)
 			{
 			  break;	/* match */
 			}
@@ -16508,7 +18520,7 @@ pt_check_cume_dist_percent_rank_order_by (PARSER_CONTEXT * parser, PT_NODE * fun
       /* check order by */
       order_expr = order->info.sort_spec.expr;
       if (order->node_type != PT_SORT_SPEC || (order_expr->node_type != PT_NAME && order_expr->node_type != PT_VALUE)
-	  || PT_IS_LOB_TYPE (order_expr->type_enum))
+	  || PT_IS_LOB_FAMILY_TYPE (order_expr->type_enum))
 	{
 	  PT_ERRORmf (parser, func, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INVALID_FUNCTION_ORDERBY, func_name);
 	  goto error_exit;
@@ -16699,7 +18711,7 @@ pt_compare_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * expr1, PT_NODE * e
       char *str_expr = parser_print_tree (parser, expr1);
       char *str_spec_expr = parser_print_tree (parser, expr2);
 
-      if (pt_str_compare (str_expr, str_spec_expr, CASE_INSENSITIVE) == 0)
+      if (pt_str_compare_print (str_expr, str_spec_expr) == 0)
 	{
 	  /* match */
 	  return true;
@@ -16766,14 +18778,16 @@ pt_find_matching_sort_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * s
  *   return: new list, after filtering sort specs
  *   parser(in): parser context
  *   list(in): spec list
+ *   select_list(in): statement's select list, for PT_VALUE lookup
  * Note:
  *  This call remove useless sort specs like NULL and constant expressions
- *  (e.g.: order by null, order by 1 + 5, etc)
+ *  (e.g.: order by null, order by 1 + 5, etc), and the position of a constant
+ *  or a constant expression in the select list (e.g.: select 7, ... over (order by 1))
  */
 static PT_NODE *
-pt_remove_unusable_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list)
+pt_remove_unusable_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list, PT_NODE * select_list)
 {
-  PT_NODE *item, *expr, *save_next;
+  PT_NODE *item, *expr, *col, *save_next;
 
   /* check nulls */
   if (parser == NULL)
@@ -16811,6 +18825,13 @@ pt_remove_unusable_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list)
       else if (expr->node_type == PT_EXPR && pt_is_const_expr_node (expr))
 	{
 	  /* order by constant which is not place holder, get rid of it */
+	  parser_free_tree (parser, item);
+	}
+      else if (expr->node_type == PT_VALUE && expr->type_enum == PT_TYPE_INTEGER
+	       && (col = pt_get_node_from_list (select_list, expr->info.value.data_value.i - 1)) != NULL
+	       && pt_is_const_expr_node (col))
+	{
+	  /* place holder of a constant in the select list (e.g. select 7, ... or select -7, ...), get rid of it */
 	  parser_free_tree (parser, item);
 	}
       else
@@ -16900,13 +18921,14 @@ pt_check_analytic_function (PARSER_CONTEXT * parser, PT_NODE * func, void *arg, 
     }
 
   /* remove NULL specs */
+  select_list = query->info.query.q.select.list;
   func->info.function.analytic.partition_by =
-    pt_remove_unusable_sort_specs (parser, func->info.function.analytic.partition_by);
-  func->info.function.analytic.order_by = pt_remove_unusable_sort_specs (parser, func->info.function.analytic.order_by);
+    pt_remove_unusable_sort_specs (parser, func->info.function.analytic.partition_by, select_list);
+  func->info.function.analytic.order_by =
+    pt_remove_unusable_sort_specs (parser, func->info.function.analytic.order_by, select_list);
 
   partition_by = func->info.function.analytic.partition_by;
   order_by = func->info.function.analytic.order_by;
-  select_list = query->info.query.q.select.list;
 
   /* order_by sort direction has priority over partition_by direction */
   if (order_by != NULL && partition_by != NULL)
@@ -17518,6 +19540,10 @@ pt_check_filter_index_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *a
 	case PT_DEFAULTF:
 	case PT_LIKE_LOWER_BOUND:
 	case PT_LIKE_UPPER_BOUND:
+	case PT_BFILE_LENGTH:
+	case PT_BFILE_TO_BIT:
+	case PT_CFILE_LENGTH:
+	case PT_CFILE_TO_CHAR:
 	case PT_BLOB_LENGTH:
 	case PT_BLOB_TO_BIT:
 	case PT_CLOB_LENGTH:
@@ -17854,6 +19880,7 @@ pt_check_odku_assignments (PARSER_CONTEXT * parser, PT_NODE * insert)
 	  PT_INTERNAL_ERROR (parser, "semantic");
 	  return NULL;
 	}
+      pt_mark_direct_internal_lob_source (parser, lhs->type_enum, assignment->info.expr.arg2);
       if (lhs->info.name.spec_id != spec->info.spec.id)
 	{
 	  PT_ERRORm (parser, lhs, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_ILLEGAL_LHS);
@@ -17969,6 +19996,95 @@ pt_get_select_list_coll_compat (PARSER_CONTEXT * parser, PT_NODE * query, SEMAN_
 }
 
 /*
+ * pt_apply_attr_list_collation () - casts each column of a select list, or of a row of a VALUES query, whose
+ *				     collation differs from the one of the column in 'cinfo' array
+ *
+ *   return:  union compatibility status
+ *   parser(in): the parser context
+ *   query(in): the SELECT node that owns the list
+ *   attrs(in/out): the head of the list, replaced when its first column gets a cast
+ *   set_query_type(in): take the type of the query from the first column when it gets a cast
+ *   cinfo(in): compatibility info array structure
+ *   num_cinfo(in): number of elements in cinfo
+ */
+static PT_UNION_COMPATIBLE
+pt_apply_attr_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE ** attrs, bool set_query_type,
+			      SEMAN_COMPATIBLE_INFO * cinfo, int num_cinfo)
+{
+  PT_NODE *att, *prev_att, *next_att, *new_att;
+  int i;
+  PT_UNION_COMPATIBLE status = PT_UNION_COMP;
+
+  prev_att = NULL;
+  next_att = NULL;
+
+  for (att = *attrs, i = 0; i < num_cinfo && att != NULL; ++i, prev_att = att, att = next_att)
+    {
+      SEMAN_COMPATIBLE_INFO cinfo_att;
+
+      next_att = att->next;
+
+      if (!PT_HAS_COLLATION (att->type_enum))
+	{
+	  continue;
+	}
+
+      assert (PT_HAS_COLLATION (cinfo[i].type_enum));
+
+      pt_get_compatible_info_from_node (att, &cinfo_att);
+
+      if (cinfo_att.coll_infer.coll_id != cinfo[i].coll_infer.coll_id)
+	{
+	  bool new_cast_added = false;
+
+	  if (pt_common_collation (&cinfo_att.coll_infer, &(cinfo[i].coll_infer), NULL, 2, false,
+				   &cinfo_att.coll_infer.coll_id, &cinfo_att.coll_infer.codeset) != 0)
+	    {
+	      PT_ERRORmf2 (parser, att, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
+			   pt_short_print (parser, att), pt_short_print (parser, cinfo[i].ref_att));
+	      return PT_UNION_INCOMP_CANNOT_FIX;
+	    }
+
+	  new_att = pt_make_cast_with_compatible_info (parser, att, next_att, &cinfo_att, &new_cast_added);
+	  if (new_att == NULL)
+	    {
+	      PT_ERRORmf2 (parser, att, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
+			   pt_short_print (parser, att), pt_short_print (parser, cinfo[i].ref_att));
+	      return PT_UNION_INCOMP_CANNOT_FIX;
+	    }
+
+	  att = new_att;
+
+	  if (new_cast_added)
+	    {
+	      if (prev_att == NULL)
+		{
+		  *attrs = att;
+		  if (set_query_type)
+		    {
+		      query->type_enum = att->type_enum;
+		      if (query->data_type)
+			{
+			  parser_free_tree (parser, query->data_type);
+			}
+
+		      query->data_type = parser_copy_tree_list (parser, att->data_type);
+		    }
+		}
+	      else
+		{
+		  prev_att->next = att;
+		}
+	    }
+
+	  status = PT_UNION_INCOMP;
+	}
+    }
+
+  return status;
+}
+
+/*
  * pt_apply_union_select_list_collation () - scans a UNION parse tree and
  *		sets for each node with collation the collation corresponding
  *		of the column in 'cinfo' array
@@ -17983,8 +20099,7 @@ static PT_UNION_COMPATIBLE
 pt_apply_union_select_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, SEMAN_COMPATIBLE_INFO * cinfo,
 				      int num_cinfo)
 {
-  PT_NODE *attrs, *att, *prev_att, *next_att, *new_att;
-  int i;
+  PT_NODE *row;
   PT_UNION_COMPATIBLE status = PT_UNION_COMP, status2;
 
   assert (query != NULL);
@@ -17992,70 +20107,29 @@ pt_apply_union_select_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, 
   switch (query->node_type)
     {
     case PT_SELECT:
-
-      attrs = pt_get_select_list (parser, query);
-
-      prev_att = NULL;
-      next_att = NULL;
-
-      for (att = attrs, i = 0; i < num_cinfo && att != NULL; ++i, prev_att = att, att = next_att)
+      if (PT_IS_VALUE_QUERY (query))
 	{
-	  SEMAN_COMPATIBLE_INFO cinfo_att;
-
-	  next_att = att->next;
-
-	  if (!PT_HAS_COLLATION (att->type_enum))
+	  /* the select list of a VALUES query is its list of rows (pt_get_select_list () returns the values of the
+	   * first one): each row takes the collations */
+	  for (row = query->info.query.q.select.list; row != NULL; row = row->next)
 	    {
-	      continue;
+	      status2 = pt_apply_attr_list_collation (parser, query, &row->info.node_list.list,
+						      row == query->info.query.q.select.list, cinfo, num_cinfo);
+	      if (status2 != PT_UNION_COMP && status2 != PT_UNION_INCOMP)
+		{
+		  return status2;
+		}
+
+	      if (status2 != PT_UNION_COMP)
+		{
+		  status = status2;
+		}
 	    }
-
-	  assert (PT_HAS_COLLATION (cinfo[i].type_enum));
-
-	  pt_get_compatible_info_from_node (att, &cinfo_att);
-
-	  if (cinfo_att.coll_infer.coll_id != cinfo[i].coll_infer.coll_id)
-	    {
-	      bool new_cast_added = false;
-
-	      if (pt_common_collation (&cinfo_att.coll_infer, &(cinfo[i].coll_infer), NULL, 2, false,
-				       &cinfo_att.coll_infer.coll_id, &cinfo_att.coll_infer.codeset) != 0)
-		{
-		  PT_ERRORmf2 (parser, att, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
-			       pt_short_print (parser, att), pt_short_print (parser, cinfo[i].ref_att));
-		  return PT_UNION_INCOMP_CANNOT_FIX;
-		}
-
-	      new_att = pt_make_cast_with_compatible_info (parser, att, next_att, &cinfo_att, &new_cast_added);
-	      if (new_att == NULL)
-		{
-		  PT_ERRORmf2 (parser, att, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
-			       pt_short_print (parser, att), pt_short_print (parser, cinfo[i].ref_att));
-		  return PT_UNION_INCOMP_CANNOT_FIX;
-		}
-
-	      att = new_att;
-
-	      if (new_cast_added)
-		{
-		  if (prev_att == NULL)
-		    {
-		      query->info.query.q.select.list = att;
-		      query->type_enum = att->type_enum;
-		      if (query->data_type)
-			{
-			  parser_free_tree (parser, query->data_type);
-			}
-
-		      query->data_type = parser_copy_tree_list (parser, att->data_type);
-		    }
-		  else
-		    {
-		      prev_att->next = att;
-		    }
-		}
-
-	      status = PT_UNION_INCOMP;
-	    }
+	}
+      else
+	{
+	  status = pt_apply_attr_list_collation (parser, query, &query->info.query.q.select.list, true, cinfo,
+						 num_cinfo);
 	}
       break;
     case PT_UNION:
@@ -18099,12 +20173,17 @@ pt_apply_union_select_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, 
 /*
  * pt_mark_union_leaf_nodes () - walking function for setting for each UNION
  *				 DIFFERENCE/INTERSECTION query if it is a root
- *				 of a leaf node.
+ *				 of a leaf node, and for each of its operands
+ *				 that it is one.
  *   return:
  *   parser(in):
  *   node(in):
  *   arg(in):
  *   continue_walk(in/out):
+ *
+ * Note: the semantic check types an operand before it reaches the set operation (pt_semantic_check_local ()): an
+ *	 operand is marked to stay a query here, ahead of the check, so that one that returns no row is left to the
+ *	 set operation to fold (pt_eval_type ()).
  */
 static PT_NODE *
 pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -18118,11 +20197,19 @@ pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
 	{
 	  arg->info.query.q.union_.is_leaf_node = 1;
 	}
+      if (arg != NULL && PT_IS_QUERY_NODE_TYPE (arg->node_type))
+	{
+	  arg->info.query.flag.stays_query = 1;
+	}
 
       arg = node->info.query.q.union_.arg2;
       if (PT_IS_UNION (arg) || PT_IS_INTERSECTION (arg) || PT_IS_DIFFERENCE (arg))
 	{
 	  arg->info.query.q.union_.is_leaf_node = 1;
+	}
+      if (arg != NULL && PT_IS_QUERY_NODE_TYPE (arg->node_type))
+	{
+	  arg->info.query.flag.stays_query = 1;
 	}
     }
 
@@ -18352,6 +20439,171 @@ pt_try_remove_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 
 
 /*
+ * pt_try_set_subquery_distinct - remove an unnecessary order_by and mark the query DISTINCT if that keeps its values
+ *  return: true if the query is DISTINCT afterwards, false if it could not be marked DISTINCT
+ *  parser(in): Parser context
+ *  query(in/out): Processed query
+ *
+ * Note: Only for a caller that needs the set of values, such as a range predicate.
+ *       DISTINCT is not set where rows are counted after it. An ORDER BY that stays is kept for ORDERBY_NUM ()
+ *       or a row cut. An orderby_for predicate and a LIMIT not yet rewritten cut rows after it.
+ *       EXCEPT ALL would become EXCEPT, so DISTINCT is not set either.
+ *       A false return sets no DISTINCT. The caller does not rely on the query being DISTINCT,
+ *       or removes duplicates outside the query. A range predicate does not rely on it,
+ *       and its join rewrite in qo_rewrite_subqueries () removes the duplicates outside.
+ *       Called before pt_eval_type_pre () rewrites the LIMIT of a SELECT, it leaves that SELECT without DISTINCT.
+ */
+bool
+pt_try_set_subquery_distinct (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  assert (PT_IS_QUERY_NODE_TYPE (query->node_type));
+
+  pt_try_remove_order_by (parser, query);
+
+  if (query->info.query.all_distinct == PT_DISTINCT)
+    {
+      return true;
+    }
+
+  if (query->info.query.order_by != NULL || query->info.query.orderby_for != NULL
+      || (query->info.query.limit != NULL && query->info.query.flag.rewrite_limit)
+      || (query->node_type == PT_DIFFERENCE && query->info.query.all_distinct == PT_ALL))
+    {
+      return false;
+    }
+
+  query->info.query.all_distinct = PT_DISTINCT;
+  return true;
+}
+
+
+/*
+ * pt_mark_set_operations_stay_queries () - mark the set operations and SELECTs a query is made of, to fold into an
+ *					     empty operand instead of a value
+ *   return: void
+ *   node(in): the query, or one of its operands
+ *
+ * Note: called for the statement when it is compiled (db_compile_statement_local (), CBRD-28385), for the statement
+ *	 of a trigger action (pt_compile_trigger_stmt (), CBRD-29057) and again on the copy that is typed with its
+ *	 bound values (db_execute_and_keep_statement_local ()): a statement left as a value is not a query, and
+ *	 nothing executes it. It does not go into a SELECT, so the set operations of its subqueries
+ *	 and derived tables are not marked; neither are those of a view (pt_mark_view_query_stay_queries ()).
+ *
+ * Note: the operands of the statement's set operations are PT_IS_UNION_QUERY (mq_set_union_query ()), so typing does
+ *	 not fold a SELECT operand into a value. It folds a set operation whose operands are all empty, which would
+ *	 then leave the set operation above it without a query to fold into.
+ */
+void
+pt_mark_set_operations_stay_queries (PT_NODE * node)
+{
+  while (PT_IS_UNION (node) || PT_IS_DIFFERENCE (node) || PT_IS_INTERSECTION (node))
+    {
+      node->info.query.flag.stays_query = 1;
+      pt_mark_set_operations_stay_queries (node->info.query.q.union_.arg2);
+      node = node->info.query.q.union_.arg1;
+    }
+
+  /* A SELECT in parentheses is typed as a subquery, which folds into a value when its WHERE turns out false only
+   * after its CTE is folded (pt_eval_type ()): the statement, or the operand its set operation folds into, would be
+   * left without a query. */
+  if (node != NULL && node->node_type == PT_SELECT)
+    {
+      node->info.query.flag.stays_query = 1;
+    }
+}
+
+/*
+ * pt_mark_view_query_stay_queries () - mark the query of a view to fold into an empty operand instead of a value
+ *   return: void
+ *   parser(in): parser context
+ *   query(in): the query of CREATE VIEW or ALTER VIEW, or the query spec of a view that a statement reads
+ *
+ * Note: a view takes its columns from its query, and a statement that reads the view types the query again from the
+ *	 text the view keeps (mq_translate_subqueries ()): a set operation of empty operands, as over a CTE whose WHERE
+ *	 is false, folded into a value there and left the view no query (CBRD-28385). Marked when the view is made and
+ *	 when it is read, it stays a query that returns no row. The queries of its derived tables and CTEs fold as in
+ *	 any statement: a view prints such a folded query in its place, not "(null)" (pt_print_false_query (),
+ *	 CBRD-28222).
+ */
+void
+pt_mark_view_query_stay_queries (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  if (!PT_IS_QUERY (query))
+    {
+      return;
+    }
+
+  pt_mark_set_operations_stay_queries (query);
+}
+
+/*
+ * pt_mark_statement_stay_queries () - mark the queries of a statement that stay queries: the statement itself, or the
+ *				       query it takes its rows or columns from
+ *   return: void
+ *   parser(in): parser context
+ *   statement(in): the statement, or the statement a trigger action executes
+ *
+ * Note: INSERT ... SELECT (and REPLACE) takes its rows from its query, and CREATE TABLE ... AS SELECT, CREATE VIEW and
+ *	 ALTER VIEW (AS, ADD QUERY, CHANGE QUERY) take their columns from theirs. A set operation there whose operands
+ *	 are all empty from constant conditions folded into a value, which has no column: the INSERT failed on the
+ *	 number of its columns, CREATE TABLE with no error message and the view with an internal error (CBRD-28385).
+ *	 Marked, it folds into one of its empty operands, as a SELECT with a false WHERE stays a query there. A view
+ *	 marks its query when it is read as well (pt_mark_view_query_stay_queries ()), and a trigger marks the INSERT
+ *	 of its action when the action is compiled (pt_compile_trigger_stmt (), CBRD-29057).
+ */
+void
+pt_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *query;
+
+  if (statement == NULL)
+    {
+      return;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_INSERT:
+      if (statement->info.insert.value_clauses != NULL
+	  && statement->info.insert.value_clauses->info.node_list.list_type == PT_IS_SUBQUERY)
+	{
+	  pt_mark_set_operations_stay_queries (statement->info.insert.value_clauses->info.node_list.list);
+	}
+      break;
+
+    case PT_CREATE_ENTITY:
+      pt_mark_set_operations_stay_queries (statement->info.create_entity.create_select);
+      for (query = statement->info.create_entity.as_query_list; query != NULL; query = query->next)
+	{
+	  if (statement->info.create_entity.entity_type == PT_VCLASS)
+	    {
+	      pt_mark_view_query_stay_queries (parser, query);
+	    }
+	  else
+	    {
+	      pt_mark_set_operations_stay_queries (query);
+	    }
+	}
+      break;
+
+    case PT_ALTER:
+      if (statement->info.alter.code == PT_RESET_QUERY || statement->info.alter.code == PT_ADD_QUERY
+	  || statement->info.alter.code == PT_MODIFY_QUERY)
+	{
+	  for (query = statement->info.alter.alter_clause.query.query; query != NULL; query = query->next)
+	    {
+	      pt_mark_view_query_stay_queries (parser, query);
+	    }
+	}
+      break;
+
+    default:
+      pt_mark_set_operations_stay_queries (statement);
+      break;
+    }
+}
+
+/*
  * pt_check_union_is_foldable - decide if union can be folded
  *
  *  return : union foldability
@@ -18416,19 +20668,632 @@ pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node)
 	}
     }
 
-  /* check if folding would require merging WITH clauses; in this case we give up folding */
+  if (fold_as == STATEMENT_SET_FOLD_AS_NULL && union_node->info.query.flag.stays_query)
+    {
+      /* A set operation of a statement, as compiled or typed again with its bound values, is not folded into a
+       * value, which would leave nothing to execute (pt_mark_set_operations_stay_queries ()). It folds into an empty
+       * operand instead, which returns no row; a SELECT with a false WHERE on top is not even sent to the server
+       * (do_select_internal ()). Neither is one that is itself an operand of a set operation, which reads the
+       * domains of its columns when it folds (pt_fold_union_collation ()). An operand already folded into a value
+       * cannot take its place. */
+      if (arg1_is_null && PT_IS_QUERY_NODE_TYPE (arg1->node_type))
+	{
+	  fold_as = STATEMENT_SET_FOLD_AS_ARG1;
+	}
+      else if (arg2_is_null && PT_IS_QUERY_NODE_TYPE (arg2->node_type))
+	{
+	  fold_as = STATEMENT_SET_FOLD_AS_ARG2;
+	}
+    }
+
   if (fold_as == STATEMENT_SET_FOLD_AS_ARG1 || fold_as == STATEMENT_SET_FOLD_AS_ARG2)
     {
       PT_NODE *active = (fold_as == STATEMENT_SET_FOLD_AS_ARG1 ? arg1 : arg2);
+      PT_NODE *select_list;
 
-      if (PT_IS_QUERY_NODE_TYPE (active->node_type) && active->info.query.with != NULL
-	  && union_node->info.query.with != NULL)
+      /* Clauses of the active node that those of the set operation cannot join make the node a derived table of the
+       * active node (pt_fold_union ()), whose SELECT sees only the columns of the set operation: an ORDER BY key
+       * outside them is left to the set operation, which reports it as when its empty operand is not constant
+       * (pt_check_order_by ()). Beside the WITH clause of the set operation, an active node with INTO or FOR UPDATE
+       * is not folded either, as before. */
+      if (PT_IS_QUERY_NODE_TYPE (active->node_type) && pt_fold_union_needs_derived (union_node, active))
 	{
-	  fold_as = STATEMENT_SET_FOLD_NOTHING;
+	  select_list = pt_set_operation_select_list (parser, union_node, arg1);
+	  if (select_list == NULL)
+	    {
+	      select_list = pt_get_select_list (parser, active);
+	    }
+
+	  if (!pt_orderby_matches_select_list (parser, union_node->info.query.order_by, select_list, false))
+	    {
+	      /* A set operation left with an operand folded into a value can neither check the key against the select
+	       * list of that operand (pt_check_order_by ()) nor run (mq_set_union_query ()): the key is reported here,
+	       * as the set operation reports it when its empty operand is not constant. */
+	      if (!PT_IS_QUERY_NODE_TYPE (arg1->node_type) || !PT_IS_QUERY_NODE_TYPE (arg2->node_type))
+		{
+		  PT_ERRORm (parser, union_node->info.query.order_by, MSGCAT_SET_PARSER_SEMANTIC,
+			     MSGCAT_SEMANTIC_ORDERBY_IS_NOT_INT);
+		}
+	      fold_as = STATEMENT_SET_FOLD_NOTHING;
+	    }
+	  else if (union_node->info.query.with != NULL && active->info.query.with != NULL
+		   && pt_folds_without_distinct (active))
+	    {
+	      fold_as = STATEMENT_SET_FOLD_NOTHING;
+	    }
 	}
     }
 
   return fold_as;
+}
+
+/*
+ * pt_fold_union_needs_derived - whether the operand a set operation folds to keeps clauses that those of the set
+ *				  operation cannot join in its block
+ *
+ *  return : true when both have a WITH clause, or the operand has LIMIT and the set operation ORDER BY or LIMIT
+ *  union_node (in) : the set operation
+ *  active (in) : the operand it folds to
+ */
+static bool
+pt_fold_union_needs_derived (PT_NODE * union_node, PT_NODE * active)
+{
+  if (active->info.query.with != NULL && union_node->info.query.with != NULL)
+    {
+      return true;
+    }
+
+  return ((active->info.query.limit != NULL || active->info.query.orderby_for != NULL)
+	  && (union_node->info.query.limit != NULL || union_node->info.query.order_by != NULL));
+}
+
+/*
+ * pt_folds_without_distinct - whether a set operation folds to this operand as before, without DISTINCT
+ *
+ *  return : true for an operand with INTO or FOR UPDATE
+ *  query (in) : the operand
+ *
+ *  Note: only a statement that is a SELECT assigns its INTO (do_select_internal ()) or locks the rows it reads
+ *	  (FOR UPDATE). The operand that takes the place of the set operation keeps them as it is, which a derived
+ *	  table of it would not (mq_rewrite_query_as_derived ()): INTO takes one row, so DISTINCT changes only a result
+ *	  INTO refuses, and FOR UPDATE refuses DISTINCT (pt_for_update_prepare_query ()).
+ */
+static bool
+pt_folds_without_distinct (PT_NODE * query)
+{
+  return (query->info.query.into_list != NULL
+	  || (query->node_type == PT_SELECT && PT_SELECT_INFO_IS_FLAGED (query, PT_SELECT_INFO_FOR_UPDATE)));
+}
+
+/*
+ * pt_set_operation_select_list - the select list that names the columns of a set operation
+ *
+ *  return : the select list of the first SELECT down the first operands, to which pt_check_order_by () matches the
+ *	     ORDER BY of the set operation; when that operand was folded into a value, the copy of it a set operation
+ *	     on the way kept when its select list was asked for before (pt_get_select_list ()), or NULL
+ *  parser (in) : Parser context.
+ *  union_node (in) : the set operation
+ *  first (in) : its first operand, which may be moved out of it already
+ */
+static PT_NODE *
+pt_set_operation_select_list (PARSER_CONTEXT * parser, PT_NODE * union_node, PT_NODE * first)
+{
+  PT_NODE *arg = first, *kept = union_node->info.query.q.union_.select_list;
+
+  while (PT_IS_UNION (arg) || PT_IS_DIFFERENCE (arg) || PT_IS_INTERSECTION (arg))
+    {
+      if (kept == NULL)
+	{
+	  kept = arg->info.query.q.union_.select_list;
+	}
+      arg = arg->info.query.q.union_.arg1;
+    }
+
+  if (arg != NULL && arg->node_type == PT_SELECT)
+    {
+      return pt_get_select_list (parser, arg);
+    }
+
+  return kept;
+}
+
+/*
+ * pt_orderby_matches_select_list - whether every ORDER BY key of a set operation is a column of its result
+ *
+ *  return : true when each key is a position in the select list or matches one of its columns, as
+ *	     pt_check_order_by () matches it
+ *  parser (in) : Parser context.
+ *  order_by (in/out) : the ORDER BY of the set operation
+ *  select_list (in) : the select list naming the columns of the set operation (pt_set_operation_select_list ())
+ *  to_positions (in) : when every key matches, replace each one with its position, which the SELECT from a derived
+ *			table of the operand left can order by (pt_fold_union_as_derived ())
+ *
+ *  Note: no error is raised here; a set operation reports a key outside its select list (pt_check_order_by ()).
+ */
+static bool
+pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * order_by, PT_NODE * select_list, bool to_positions)
+{
+  PT_NODE *order, *key, *col, *pos;
+  const char *key_str;
+  int n, count;
+
+  count = pt_length_of_select_list (select_list, EXCLUDE_HIDDEN_COLUMNS);
+
+  for (order = order_by; order != NULL; order = order->next)
+    {
+      key = (order->node_type == PT_SORT_SPEC ? order->info.sort_spec.expr : NULL);
+      if (key == NULL)
+	{
+	  return false;
+	}
+
+      if (key->node_type == PT_VALUE)
+	{
+	  if (key->type_enum != PT_TYPE_INTEGER || key->info.value.data_value.i < 1
+	      || key->info.value.data_value.i > count)
+	    {
+	      return false;
+	    }
+	  continue;
+	}
+
+      key_str = ((key->node_type == PT_NAME || key->node_type == PT_DOT_) ? NULL : parser_print_tree (parser, key));
+      for (col = select_list, n = 1; col != NULL && n <= count; col = col->next, n++)
+	{
+	  if (key->node_type == col->node_type)
+	    {
+	      if (key_str == NULL ? pt_check_path_eq (parser, key, col) == 0
+		  : pt_str_compare_print (key_str, parser_print_tree (parser, col)) == 0)
+		{
+		  break;
+		}
+	    }
+	  else if (pt_check_compatible_node_for_orderby (parser, key, col))
+	    {
+	      break;
+	    }
+	}
+
+      if (col == NULL || n > count)
+	{
+	  return false;
+	}
+
+      order->info.sort_spec.pos_descr.pos_no = n;
+    }
+
+  if (!to_positions)
+    {
+      return true;
+    }
+
+  for (order = order_by; order != NULL; order = order->next)
+    {
+      key = order->info.sort_spec.expr;
+      if (key->node_type == PT_VALUE)
+	{
+	  continue;
+	}
+
+      pos = parser_new_node (parser, PT_VALUE);
+      if (pos == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return false;
+	}
+      pos->type_enum = PT_TYPE_INTEGER;
+      pos->info.value.data_value.i = order->info.sort_spec.pos_descr.pos_no;
+      pt_value_to_db (parser, pos);
+      parser_free_tree (parser, key);
+      order->info.sort_spec.expr = pos;
+    }
+
+  return true;
+}
+
+/*
+ * pt_fold_union_collation - the collations in which a set operation compares the columns of the operand it folds to
+ *
+ *  return : false when they cannot be told, true otherwise
+ *  parser (in) : Parser context.
+ *  active (in) : the operand the set operation folds to
+ *  empty_list (in) : the select list of its empty operand, NULL when that operand was folded into a value
+ *  explicit_only (in) : take from the empty operand only a collation it gives with a COLLATE (pt_fold_union ())
+ *  cinfo (out) : allocated when a column of the active node takes the collation of the empty operand, NULL
+ *		  otherwise; the caller applies it (pt_apply_union_select_list_collation ()) and frees it
+ *  cinfo_cnt (out) : the number of its elements
+ *
+ *  Note: a set operation compares a column in the collation of its less coercible operand, which the semantic check
+ *	  infers for a set operation it does not fold (pt_semantic_check_local ()). Two collations of the same
+ *	  coercibility leave it undecided (pt_common_collation ()), and an operand already folded into a value has no
+ *	  column left to tell it.
+ */
+static bool
+pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * empty_list, bool explicit_only,
+			 SEMAN_COMPATIBLE_INFO ** cinfo, int *cinfo_cnt)
+{
+  PT_NODE *att1, *att2;
+  SEMAN_COMPATIBLE_INFO info2;
+  INTL_CODESET codeset;
+  int cnt, i, coll_id;
+  bool changed = false;
+
+  *cinfo = NULL;
+  *cinfo_cnt = 0;
+
+  att1 = pt_get_select_list (parser, active);
+  att2 = empty_list;
+  cnt = pt_length_of_select_list (att1, EXCLUDE_HIDDEN_COLUMNS);
+  if (cnt <= 0)
+    {
+      return true;
+    }
+
+  *cinfo = (SEMAN_COMPATIBLE_INFO *) malloc (cnt * sizeof (SEMAN_COMPATIBLE_INFO));
+  if (*cinfo == NULL)
+    {
+      PT_ERRORm (parser, active, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return false;
+    }
+
+  for (i = 0; i < cnt && att1 != NULL; i++, att1 = att1->next, att2 = (att2 != NULL ? att2->next : NULL))
+    {
+      pt_get_compatible_info_from_node (att1, &(*cinfo)[i]);
+      if (!PT_HAS_COLLATION (att1->type_enum))
+	{
+	  continue;
+	}
+
+      if (att2 == NULL)
+	{
+	  /* the empty operand was folded into a value, which no longer tells the collation of the column */
+	  free_and_init (*cinfo);
+	  return false;
+	}
+
+      if (!PT_HAS_COLLATION (att2->type_enum))
+	{
+	  continue;
+	}
+
+      pt_get_compatible_info_from_node (att2, &info2);
+      if ((*cinfo)[i].coll_infer.coll_id == info2.coll_infer.coll_id)
+	{
+	  continue;
+	}
+
+      if (pt_common_collation (&(*cinfo)[i].coll_infer, &info2.coll_infer, NULL, 2, false, &coll_id, &codeset) != 0)
+	{
+	  if (pt_fold_union_is_kept_collate (att2))
+	    {
+	      /* a COLLATE the empty operand keeps from a set operation folded into it, against a COLLATE of the active
+	       * node: the active node keeps its collation, as it did when the empty operand did not keep the COLLATE */
+	      continue;
+	    }
+
+	  free_and_init (*cinfo);
+	  return false;
+	}
+
+      if (coll_id != (*cinfo)[i].coll_infer.coll_id)
+	{
+	  if (explicit_only && info2.coll_infer.coerc_level != PT_COLLATION_NOT_COERC)
+	    {
+	      /* the active node keeps its own collation, as before */
+	      continue;
+	    }
+
+	  (*cinfo)[i] = info2;
+	  changed = true;
+	}
+    }
+
+  if (!changed)
+    {
+      free_and_init (*cinfo);
+      return true;
+    }
+
+  *cinfo_cnt = cnt;
+  return true;
+}
+
+/*
+ * pt_fold_union_keep_collate - keep as a COLLATE the collation that a column of an empty operand took from a COLLATE
+ *				of the operand folded away
+ *
+ *  return : void
+ *  active (in) : the empty SELECT that takes the place of the set operation, its collations applied
+ *  cinfo (in) : the collations it took (pt_fold_union_collation ())
+ *  cinfo_cnt (in) : the number of their elements
+ *
+ *  Note: a set operation above the node compares a column in the collation of its least coercible operand
+ *	  (pt_get_select_list_coll_compat (), pt_fold_union_collation ()). The cast that gave the column its collation
+ *	  takes the coercibility of the column under it (pt_get_collation_info ()), so without the COLLATE of the
+ *	  operand folded away a column of that set operation of the same coercibility left it undecided, and the set
+ *	  operation dropped its DISTINCT (CBRD-28385).
+ */
+static void
+pt_fold_union_keep_collate (PT_NODE * active, SEMAN_COMPATIBLE_INFO * cinfo, int cinfo_cnt)
+{
+  PT_NODE *att;
+  int i;
+
+  if (active->node_type != PT_SELECT || PT_IS_VALUE_QUERY (active))
+    {
+      return;
+    }
+
+  for (att = active->info.query.q.select.list, i = 0; att != NULL && i < cinfo_cnt; att = att->next, i++)
+    {
+      /* a column that took the collation is a cast (pt_make_cast_with_compatible_info ()); one with a COLLATE of its
+       * own did not take it */
+      if (cinfo[i].coll_infer.coerc_level == PT_COLLATION_NOT_COERC && att->node_type == PT_EXPR
+	  && att->info.expr.op == PT_CAST && !PT_HAS_COLLATION_MODIFIER (att) && PT_HAS_COLLATION (att->type_enum)
+	  && att->data_type != NULL && att->data_type->info.data_type.collation_id == cinfo[i].coll_infer.coll_id)
+	{
+	  PT_SET_NODE_COLL_MODIFIER (att, cinfo[i].coll_infer.coll_id);
+	}
+    }
+}
+
+/*
+ * pt_fold_union_is_kept_collate - whether a column of an empty operand is a COLLATE it keeps from a set operation
+ *				   folded into it (pt_fold_union_keep_collate ())
+ *
+ *  return : true for such a column
+ *  col (in) : a column of a select list
+ *
+ *  Note: the cast the set operation put on the column folds and has a COLLATE of no COLLATE modifier cast; a COLLATE
+ *	  written in the statement is a COLLATE modifier cast (pt_set_collation_modifier ()), and a cast the semantic
+ *	  check puts on a constant of another codeset has no COLLATE (pt_coerce_node_collation ()).
+ */
+static bool
+pt_fold_union_is_kept_collate (PT_NODE * col)
+{
+  return (col->node_type == PT_EXPR && col->info.expr.op == PT_CAST && PT_HAS_COLLATION_MODIFIER (col)
+	  && PT_EXPR_INFO_IS_FLAGED (col, PT_EXPR_INFO_CAST_SHOULD_FOLD)
+	  && !PT_EXPR_INFO_IS_FLAGED (col, PT_EXPR_INFO_CAST_COLL_MODIFIER));
+}
+
+/*
+ * pt_set_operation_column_name - the name a column of a select list gives a column of the result
+ *
+ *  return : the name, as pt_get_attr_list_of_derived_table () tells it, or NULL when the column tells none
+ *  parser (in) : Parser context.
+ *  col (in) : a column of a select list
+ *  printed (out) : whether the name is the text of an expression, printed here; may be NULL
+ */
+static const char *
+pt_set_operation_column_name (PARSER_CONTEXT * parser, PT_NODE * col, bool * printed)
+{
+  PT_NODE *name_att;
+  PARSER_VARCHAR *text;
+  unsigned int save_custom;
+
+  if (printed != NULL)
+    {
+      *printed = false;
+    }
+
+  if (col->alias_print != NULL)
+    {
+      return col->alias_print;
+    }
+
+  name_att = PT_IS_CAST_OF_UNTYPED_NULL (col) ? col->info.expr.arg1 : col;
+  if (name_att->node_type == PT_NAME && name_att->info.name.original != NULL && name_att->info.name.original[0] != '\0')
+    {
+      return name_att->info.name.original;
+    }
+  else if (name_att->node_type == PT_VALUE && name_att->info.value.text != NULL && name_att->info.value.text[0] != '\0')
+    {
+      return name_att->info.value.text;
+    }
+  else if (name_att->node_type == PT_EXPR || name_att->node_type == PT_FUNCTION)
+    {
+      save_custom = parser->custom_print;
+      parser->custom_print |= PT_PRINT_NO_SPECIFIED_USER_NAME;
+      text = pt_print_bytes (parser, name_att);
+      parser->custom_print = save_custom;
+      if (text != NULL)
+	{
+	  if (printed != NULL)
+	    {
+	      *printed = true;
+	    }
+	  return (const char *) text->bytes;
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * pt_fold_union_name_columns - name the columns of the later operand a set operation folds to as the set operation
+ *				 named them
+ *
+ *  return : void
+ *  parser (in) : Parser context.
+ *  active (in/out) : the operand the set operation folds to, which is not its first one
+ *  select_list (in) : the select list naming the columns of the set operation (pt_set_operation_select_list ())
+ *
+ *  Note: a set operation takes the names of its columns from its first operand. What reads the names before the fold
+ *	  has them (the titles of a statement, a derived table, a CTE), but what reads them after it would take
+ *	  those of the operand left: a view (pt_check_create_view ()), or the titles of a statement whose first
+ *	  operand selects "*" (pt_get_titles ()). Only a column whose name differs takes an alias, so the text of a
+ *	  view over operands that name their columns alike stays as it is.
+ *	  An active node that is a set operation tells its names in the copy of the select list it keeps
+ *	  (pt_get_select_list ()) and, to a set operation above that folds later, in the first SELECT down its first
+ *	  operands (pt_set_operation_select_list ()): both are named, and the copies of the set operations between.
+ */
+static void
+pt_fold_union_name_columns (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list)
+{
+  PT_NODE *arg, *col, *name, *col_att;
+  const char *col_name, *name_name;
+  bool printed;
+
+  for (arg = active; arg != NULL && PT_IS_QUERY_NODE_TYPE (arg->node_type); arg = arg->info.query.q.union_.arg1)
+    {
+      col = pt_get_select_list (parser, arg);
+      if (col == select_list)
+	{
+	  /* a first operand folded into a value left no names but those of the active node */
+	  return;
+	}
+
+      for (name = select_list;
+	   col != NULL && name != NULL && !col->flag.is_hidden_column && !name->flag.is_hidden_column;
+	   col = col->next, name = name->next)
+	{
+	  name_name = pt_set_operation_column_name (parser, name, &printed);
+	  if (name_name == NULL)
+	    {
+	      continue;
+	    }
+
+	  /* an expression of the operand left is not printed only to compare its text */
+	  col_att = PT_IS_CAST_OF_UNTYPED_NULL (col) ? col->info.expr.arg1 : col;
+	  if (!printed && (col->alias_print != NULL || col_att->node_type == PT_NAME || col_att->node_type == PT_VALUE))
+	    {
+	      col_name = pt_set_operation_column_name (parser, col, NULL);
+	      if (col_name != NULL && strcmp (col_name, name_name) == 0)
+		{
+		  continue;
+		}
+	    }
+
+	  col->alias_print = name_name;
+	}
+
+      if (arg->node_type == PT_SELECT)
+	{
+	  break;
+	}
+    }
+}
+
+/*
+ * pt_fold_union_as_derived - fold a set operation into a SELECT from a derived table of the operand it folds to
+ *
+ *  return : the SELECT that takes the place of the set operation, or NULL on error
+ *  parser (in) : Parser context.
+ *  active (in) : the operand the set operation folds to
+ *  select_list (in) : the select list naming the columns of the set operation (pt_set_operation_select_list ())
+ *  distinct (in) : whether the SELECT removes the duplicates, as the set operation without ALL did
+ *
+ *  Note: the columns of the derived table are named a_1, a_2, ... (mq_rewrite_query_as_derived ()). The SELECT names
+ *	  its columns as the set operation named them, the way pt_get_attr_list_of_derived_table () does, so that a
+ *	  derived table, a CTE, a view or a table made from the statement keeps them. When the statement is
+ *	  translated, a SELECT that can be merged with its derived table is merged (mq_translate ()), DISTINCT and all.
+ */
+static PT_NODE *
+pt_fold_union_as_derived (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list, bool distinct)
+{
+  PT_NODE *derived, *col, *name;
+  const char *col_name;
+
+  derived = mq_rewrite_query_as_derived (parser, active);
+  if (derived == NULL)
+    {
+      assert (pt_has_error (parser));
+      return NULL;
+    }
+
+  for (col = derived->info.query.q.select.list, name = select_list; col != NULL && name != NULL;
+       col = col->next, name = name->next)
+    {
+      col_name = pt_set_operation_column_name (parser, name, NULL);
+      if (col_name != NULL)
+	{
+	  col->alias_print = col_name;
+	}
+    }
+
+  if (distinct)
+    {
+      derived->info.query.all_distinct = PT_DISTINCT;
+      derived->info.query.flag.folded_distinct = 1;
+    }
+
+  /* A fold in a typing pass is not typed again (pt_eval_type ()), as a fold after the translation or with the values
+   * bound at execution: the SELECT takes the type of its first column, as pt_eval_type () gives a SELECT, which an
+   * expression over a subquery reads. */
+  col = derived->info.query.q.select.list;
+  if (col != NULL)
+    {
+      derived->type_enum = col->type_enum;
+      if (col->data_type != NULL)
+	{
+	  derived->data_type = parser_copy_tree_list (parser, col->data_type);
+	}
+    }
+
+  /* the derived table holds a copy of the active node (mq_rewrite_query_as_derived ()), and the set operation it was
+   * taken out of no longer frees it: free it here, or it stays in the parser memory each time the statement is
+   * folded (each execution of a statement typed again at execution). Only the strings the names above point to stay,
+   * in the parser's string blocks. */
+  parser_free_tree (parser, active);
+
+  return derived;
+}
+
+/*
+ * pt_fold_union_unwrap - the operand a set operation without ALL was folded to, in place of the SELECT DISTINCT from
+ *			  a derived table of it, where only the set of the rows counts
+ *
+ *  return : the operand, or the query as it is when it is not such a SELECT
+ *  parser (in) : Parser context.
+ *  query (in) : the subquery of EXISTS, IN, or a comparison with ANY, SOME or ALL
+ *
+ *  Note: those predicates read only which rows the subquery returns, which duplicates do not change, and the
+ *	  translation rewrites the operand itself into a semi join where it can. A correlated derived table is not
+ *	  merged (mq_translate ()), so the SELECT DISTINCT would keep the subquery from that rewrite and run it for each
+ *	  row of the outer query. A SELECT that took the ORDER BY, LIMIT or WITH clause of the set operation is kept.
+ */
+PT_NODE *
+pt_fold_union_unwrap (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *spec, *operand;
+
+  /* the SELECT pt_fold_union_as_derived () made has no clause but its select list and FROM: one that took any other,
+   * the ORDER BY, LIMIT or WITH of the set operation or a condition a later rewrite put on it, is kept */
+  if (query == NULL || query->node_type != PT_SELECT || !query->info.query.flag.folded_distinct
+      || query->info.query.order_by != NULL || query->info.query.orderby_for != NULL
+      || query->info.query.limit != NULL || query->info.query.with != NULL
+      || query->info.query.q.select.where != NULL || query->info.query.q.select.group_by != NULL
+      || query->info.query.q.select.having != NULL || query->info.query.q.select.connect_by != NULL)
+    {
+      return query;
+    }
+
+  /* the derived table may be merged into the SELECT already (mq_translate ()) */
+  spec = query->info.query.q.select.from;
+  if (spec == NULL || spec->next != NULL || spec->info.spec.derived_table == NULL
+      || spec->info.spec.derived_table_type != PT_IS_SUBQUERY)
+    {
+      return query;
+    }
+
+  operand = spec->info.spec.derived_table;
+  spec->info.spec.derived_table = NULL;
+
+  /* the derived table is one scope deeper than the SELECT (mq_rewrite_query_as_derived ()) */
+  if (operand->info.query.correlation_level > 0)
+    {
+      operand = mq_bump_correlation_level (parser, operand, -1, operand->info.query.correlation_level);
+    }
+
+  /* the operand takes the place of the SELECT, and is a subquery as the SELECT was (pt_fold_union ()) */
+  operand->info.query.is_subquery = query->info.query.is_subquery;
+  operand->line_number = query->line_number;
+  operand->column_number = query->column_number;
+  operand->next = query->next;
+  query->next = NULL;
+  parser_free_tree (parser, query);
+
+  return operand;
 }
 
 /*
@@ -18445,6 +21310,8 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
   PT_NODE *new_node, *next;
   int line, column;
   const char *alias_print;
+  char *sql_user_text;
+  int sql_user_text_len;
 
   assert (union_node->node_type == PT_UNION || union_node->node_type == PT_INTERSECTION
 	  || union_node->node_type == PT_DIFFERENCE);
@@ -18452,6 +21319,11 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
   line = union_node->line_number;
   column = union_node->column_number;
   alias_print = union_node->alias_print;
+  /* the parser puts a statement's length only on the statement node; its other nodes keep the length of the statement
+   * before it in the text (0 for the first). The node that takes the place of the statement takes its text, which a
+   * driver session compiles again for the types of its bind values */
+  sql_user_text = union_node->sql_user_text;
+  sql_user_text_len = union_node->sql_user_text_len;
   next = union_node->next;
   union_node->next = NULL;
 
@@ -18461,20 +21333,142 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
       parser_free_tree (parser, union_node);
       new_node = parser_new_node (parser, PT_VALUE);
       new_node->type_enum = PT_TYPE_NULL;
+      /* the set operation returns no row, as a subquery with a false WHERE folded by pt_to_false_subquery () does:
+       * EXISTS over it is false and NOT IN over it is true */
+      new_node->info.value.is_false_where = true;
+      /* the value prints as null even if the column of a view spec takes another type (pt_check_create_view ()) */
+      (void) pt_value_to_db (parser, new_node);
     }
   else if (fold_as == STATEMENT_SET_FOLD_AS_ARG1 || fold_as == STATEMENT_SET_FOLD_AS_ARG2)
     {
-      PT_NODE *active;
+      PT_NODE *active, *first, *empty, *select_list, *empty_list;
       PT_NODE *union_orderby, *union_orderby_for, *union_limit, *union_with_clause;
       unsigned int union_rewrite_limit;
+      SEMAN_COMPATIBLE_INFO *cinfo = NULL;
+      int cinfo_cnt = 0;
+      bool keep_distinct, as_derived;
+      bool types_united = false;
+
+      /* An empty operand that takes the place of a set operation that stays a query returns no row but the columns
+       * of the statement, so they take the set operation's types, as they do when no operand is folded away
+       * (pt_eval_type ()): left as they are, they had the types of that operand (CBRD-28385). An operand with rows
+       * keeps its types, as before, and so does a VALUES operand, typed with its rows. Operands of types the set
+       * operation cannot unite fold as before, without an error. */
+      active = (fold_as == STATEMENT_SET_FOLD_AS_ARG1 ? union_node->info.query.q.union_.arg1
+		: union_node->info.query.q.union_.arg2);
+      if (!pt_has_error (parser) && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg1->node_type)
+	  && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg2->node_type)
+	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg1)
+	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg2) && pt_false_where (parser, active))
+	{
+	  /* The types are tried on a copy first: a column the set operation cannot unite leaves its error there, which
+	   * is reset with the copy, and the node folds as before with its own types. pt_check_union_compatibility ()
+	   * casts the first operand before it gets to the second, so it is not tried on the node itself; there, after
+	   * the copy united, an error is a failure of its own (an allocation), which stays and fails the statement. */
+	  PT_NODE *probe = parser_copy_tree (parser, union_node);
+
+	  if (probe == NULL)
+	    {
+	      if (!pt_has_error (parser))
+		{
+		  PT_INTERNAL_ERROR (parser, "copy tree");
+		}
+	      return NULL;
+	    }
+	  (void) pt_check_union_compatibility (parser, probe);
+	  parser_free_tree (parser, probe);
+	  if (pt_has_error (parser))
+	    {
+	      /* pt_reset_error () also resets oid_included, which the statement keeps */
+	      PT_INCLUDE_OID_TYPE oid_included = parser->oid_included;
+
+	      pt_reset_error (parser);
+	      parser->oid_included = oid_included;
+	    }
+	  else
+	    {
+	      (void) pt_check_union_compatibility (parser, union_node);
+	      if (pt_has_error (parser))
+		{
+		  return NULL;
+		}
+	      types_united = true;
+	    }
+	}
 
       if (fold_as == STATEMENT_SET_FOLD_AS_ARG1)
 	{
 	  pt_move_node (active, union_node->info.query.q.union_.arg1);
+	  first = active;
+	  empty = union_node->info.query.q.union_.arg2;
 	}
       else
 	{
 	  pt_move_node (active, union_node->info.query.q.union_.arg2);
+	  first = empty = union_node->info.query.q.union_.arg1;
+	}
+
+      /* Only an empty operand that is still a query tells the collations of its columns. The copy of the select list a
+       * set operation keeps for an operand folded into a value names the columns (pt_set_operation_select_list ()),
+       * but not their domains: taken for the titles before the names are resolved, it is untyped (pt_get_titles ()),
+       * and taken later, it carries the domains of the other operand (pt_get_select_list ()). */
+      empty_list = (PT_IS_QUERY_NODE_TYPE (empty->node_type) ? pt_get_select_list (parser, empty) : NULL);
+
+      /* The empty operand that took the types of the set operation above takes as well the collation that a COLLATE
+       * of the operand folded away gives a column, which a set operation that is not folded compares and returns its
+       * columns in (pt_semantic_check_local ()), so that its columns are those of the statement with its conditions
+       * true. It keeps it as a COLLATE (pt_fold_union_keep_collate ()), which a set operation above it reads. A
+       * collation that a column or an expression of that operand gives, it could take only with the coercibility of
+       * its own column, which a set operation above it weighs otherwise: it keeps its own collation, as before. They
+       * are applied below with the ones that keep_distinct infers for an operand with rows, which this one is not. */
+      if (types_united && PT_IS_QUERY_NODE_TYPE (active->node_type)
+	  && !pt_fold_union_collation (parser, active, empty_list, true, &cinfo, &cinfo_cnt) && pt_has_error (parser))
+	{
+	  return NULL;
+	}
+
+      /* A set operation without ALL returns each row once, and the empty operand took none away: the node takes over
+       * that duplicate elimination (R UNION {} = R EXCEPT {} = DISTINCT R) as a SELECT DISTINCT from a derived table
+       * of the active node, which leaves the block of the active node, with its LIMIT, numbering and grouping, as it
+       * is (pt_fold_union_as_derived ()). The rows are compared in the collations of the set operation. An empty
+       * active node has no row to remove, and one with INTO or FOR UPDATE, an ORDER BY key outside the select list or
+       * collations that cannot be told fold as before. */
+      select_list = pt_set_operation_select_list (parser, union_node, first);
+      if (select_list == NULL)
+	{
+	  select_list = pt_get_select_list (parser, active);
+	}
+      keep_distinct = (union_node->info.query.all_distinct == PT_DISTINCT && PT_IS_QUERY_NODE_TYPE (active->node_type)
+		       && active->info.query.all_distinct != PT_DISTINCT && !pt_false_where (parser, active)
+		       && !pt_folds_without_distinct (active)
+		       && pt_orderby_matches_select_list (parser, union_node->info.query.order_by, select_list, false)
+		       && pt_fold_union_collation (parser, active, empty_list, false, &cinfo, &cinfo_cnt));
+      as_derived = (PT_IS_QUERY_NODE_TYPE (active->node_type)
+		    && (keep_distinct || pt_fold_union_needs_derived (union_node, active)));
+
+      if (cinfo != NULL)
+	{
+	  /* the columns of the active node take the collations of the set operation, as its operands do when it is
+	   * not folded (pt_semantic_check_local ()) */
+	  (void) pt_apply_union_select_list_collation (parser, active, cinfo, cinfo_cnt);
+	  if (types_united)
+	    {
+	      pt_fold_union_keep_collate (active, cinfo, cinfo_cnt);
+	    }
+	  free_and_init (cinfo);
+	  select_list = pt_set_operation_select_list (parser, union_node, first);
+	  if (select_list == NULL)
+	    {
+	      select_list = pt_get_select_list (parser, active);
+	    }
+	}
+
+      /* An operand is one scope deeper than its set operation, so its correlation levels are one higher. Lower them
+       * since the operand takes the place of the set operation; otherwise a subquery correlated to the outer query
+       * would be taken as correlated to a farther scope and evaluated only once. */
+      if (PT_IS_QUERY_NODE_TYPE (active->node_type) && active->info.query.correlation_level > 0)
+	{
+	  active = mq_bump_correlation_level (parser, active, -1, active->info.query.correlation_level);
 	}
 
       /* to save union's orderby or limit clause to arg1 or arg2 */
@@ -18484,26 +21478,45 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
       union_rewrite_limit = union_node->info.query.flag.rewrite_limit;
       pt_move_node (union_with_clause, union_node->info.query.with);
 
-      /* When active node has a limit or orderby_for clause and union node has a limit or ORDERBY clause, need a
-       * derived table to keep both conflicting clauses. When a subquery has orderby clause without
-       * limit/orderby_for, it may be ignored for meaningless cases. */
-      if ((active->info.query.limit || active->info.query.orderby_for) && (union_limit || union_orderby))
+      /* The clauses of the set operation go on a SELECT from a derived table of the active node when the SELECT
+       * removes the duplicates, or the active node keeps clauses of its own they cannot join: its WITH beside theirs,
+       * or its LIMIT beside their ORDER BY or LIMIT (pt_fold_union_needs_derived ()). The SELECT sees only the
+       * columns of the derived table, so the keys of their ORDER BY become positions, all of which
+       * pt_check_union_is_foldable () made sure of. When a subquery has orderby clause without limit/orderby_for, it
+       * may be ignored for meaningless cases. */
+      if (as_derived)
 	{
-	  PT_NODE *derived;
-
-	  derived = mq_rewrite_query_as_derived (parser, active);
-	  if (derived == NULL)
+	  if (union_orderby != NULL)
 	    {
-	      assert (pt_has_error (parser));
-	      return NULL;
+	      (void) pt_orderby_matches_select_list (parser, union_orderby, select_list, true);
 	    }
 
-	  new_node = derived;
+	  new_node = pt_fold_union_as_derived (parser, active, select_list, keep_distinct);
+	  if (new_node == NULL)
+	    {
+	      return NULL;
+	    }
 	}
       else
 	{
-	  /* just use active node */
+	  /* just use active node, under the names of the first operand when it is a later one */
+	  if (fold_as == STATEMENT_SET_FOLD_AS_ARG2 && PT_IS_QUERY_NODE_TYPE (active->node_type))
+	    {
+	      pt_fold_union_name_columns (parser, active, select_list);
+	    }
 	  new_node = active;
+	}
+
+      /* the node takes the place of the set operation, and whether it stays a query with it. It is a subquery, an
+       * operand or a CTE as the set operation was, not an operand of it any more: a subquery left marked as an operand
+       * is printed without its parentheses (pt_select_prints_paren ()), and a view spec printed so cannot be parsed
+       * again */
+      if (PT_IS_QUERY_NODE_TYPE (new_node->node_type))
+	{
+	  new_node->info.query.flag.stays_query = union_node->info.query.flag.stays_query;
+	  new_node->info.query.is_subquery = union_node->info.query.is_subquery;
+	  /* CBRD-27351: and the share groups of the set operation, whose members it keeps */
+	  new_node->info.query.flag.has_share_groups |= union_node->info.query.flag.has_share_groups;
 	}
 
       /* free union node */
@@ -18540,6 +21553,8 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
   new_node->line_number = line;
   new_node->column_number = column;
   new_node->alias_print = alias_print;
+  new_node->sql_user_text = sql_user_text;
+  new_node->sql_user_text_len = sql_user_text_len;
   new_node->next = next;
 
   return new_node;

@@ -345,6 +345,11 @@ static T_MAX_HEAP_NODE *session_request_q;
 
 static int hold_job = 0;
 
+
+static class client_support __gv_client_support_broker;
+#define __gv_cvar_broker (__gv_client_support_broker)
+
+
 static bool
 broker_add_new_cas (void)
 {
@@ -1792,10 +1797,19 @@ connect_srv (char *br_name, int as_index)
   struct sockaddr_in sock_addr;
 #else
   struct sockaddr_un sock_addr;
+  char port_name[BROKER_PATH_MAX];
 #endif
   SOCKET srv_sock_fd;
   int one = 1;
   char retry_count = 0;
+
+#if !defined(WINDOWS)
+  ut_get_as_port_name (port_name, br_name, as_index, BROKER_PATH_MAX);
+  if (!ut_is_valid_unix_socket_path (port_name))
+    {
+      return INVALID_SOCKET;
+    }
+#endif /* !WINDOWS */
 
 retry:
 
@@ -1816,8 +1830,7 @@ retry:
 
   memset (&sock_addr, 0, sizeof (struct sockaddr_un));
   sock_addr.sun_family = AF_UNIX;
-
-  ut_get_as_port_name (sock_addr.sun_path, br_name, as_index, sizeof (sock_addr.sun_path));
+  strncpy_bufsize (sock_addr.sun_path, port_name);
 
   sock_addr_len = strlen (sock_addr.sun_path) + sizeof (sock_addr.sun_family) + 1;
 #endif
@@ -1931,6 +1944,8 @@ cas_monitor_worker (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index, 
 	  CloseHandle (phandle);
 	}
 #else
+      /* a CAS writes pid 0 when it exits, and run_appl_server () leaves -1 when the new CAS does not get ready;
+       * kill (0, 0) would check the broker's process group instead, and kill (-1, 0) every process it can signal */
       if (as_info_p->pid <= 0 || kill (as_info_p->pid, 0) < 0)
 	{
 	  restart_appl_server (as_info_p, br_index, as_index);
@@ -1998,8 +2013,19 @@ connect_to_master_for_server_monitor (const char *db_name, const char *db_host)
 {
   int port_id;
   unsigned short rid;
+  const char *conf_file = NULL;
 
-  if (sysprm_load_and_init (db_name, NULL, SYSPRM_IGNORE_INTL_PARAMS) != NO_ERROR)
+#if !defined(WINDOWS)
+  /* load the copy of cubrid.conf made at broker start, as the CAS does (boot_restart_client),
+   * so that cubrid.conf edited after the start does not make the server look dead */
+  conf_file = getenv (CUBRID_CONF_FOR_BROKER);
+  if (conf_file != NULL && access (conf_file, R_OK) != 0)
+    {
+      conf_file = NULL;
+    }
+#endif
+
+  if (sysprm_load_and_init (db_name, conf_file, SYSPRM_IGNORE_INTL_PARAMS) != NO_ERROR)
     {
       return NULL;
     }
@@ -2011,7 +2037,7 @@ connect_to_master_for_server_monitor (const char *db_name, const char *db_host)
     }
 
   /* timeout : 5000 milliseconds */
-  return (__gv_cvar.css_connect_to_master_timeout (db_host, port_id, 5000, &rid));
+  return (__gv_cvar_broker.css_connect_to_master_timeout (db_host, port_id, 5000, &rid));
 }
 
 static int
@@ -2028,14 +2054,14 @@ get_server_state_from_master (CSS_CONN_ENTRY * conn, const char *db_name)
       return SERVER_STATE_DEAD;
     }
 
-  error = __gv_cvar.css_send_request (conn, GET_SERVER_STATE, &request_id, db_name, (int) strlen (db_name) + 1);
+  error = __gv_cvar_broker.css_send_request (conn, GET_SERVER_STATE, &request_id, db_name, (int) strlen (db_name) + 1);
   if (error != NO_ERRORS)
     {
       return SERVER_STATE_DEAD;
     }
 
   /* timeout : 5000 milliseconds */
-  error = __gv_cvar.css_receive_data (conn, request_id, (char **) &buffer, &buffer_size, 5000);
+  error = __gv_cvar_broker.css_receive_data (conn, request_id, (char **) &buffer, &buffer_size, 5000);
   if (error == NO_ERRORS)
     {
       if (buffer_size == sizeof (int))
@@ -2173,7 +2199,7 @@ server_monitor_thr_f (void *arg)
 
 	  if (conn != NULL)
 	    {
-	      __gv_cvar.css_free_conn (conn);
+	      __gv_cvar_broker.css_free_conn (conn);
 	      conn = NULL;
 	    }
 	}
@@ -2929,6 +2955,12 @@ static int
 init_proxy_env ()
 {
   int len;
+
+  if (!ut_is_valid_unix_socket_path (shm_appl->port_name))
+    {
+      SHARD_ERR ("<BROKER> the socket path is too long:[%s].\n", shm_appl->port_name);
+      return (-1);
+    }
 
   if ((proxy_sock_fd = socket (AF_UNIX, SOCK_STREAM, 0)) < 0)
     {

@@ -55,7 +55,10 @@ lob_locator_is_valid (const char *locator)
 const char *
 lob_locator_key (const char *locator)
 {
-  return std::strrchr (locator, '.') + 1;
+  const char *dot = std::strrchr (locator, '.');
+
+  // a locator not made by CUBRID (e.g. one loaded by loaddb) may have no '.', or nothing after its last '.'
+  return (dot != NULL && dot[1] != '\0') ? dot + 1 : NULL;
 }
 
 const char *

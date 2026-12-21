@@ -52,6 +52,17 @@ namespace cubload
 
       void start_line (int object_id) override;
       void process_line (constant_type *cons) override;
+      void process_binary_line (const string_type *row) override;
+
+    private:
+      /*
+       * Walks a value list. Calls itself for a collection's element list, which is one
+       * level down in the same structure, so being inside a collection travels as an
+       * argument instead of as a change of shared state.
+       */
+      void process_values (constant_type *cons, bool is_element);
+
+    public:
       void finish_line () override;
       void flush_records () override;
       std::size_t get_rows_number () override;
@@ -62,7 +73,7 @@ namespace cubload
 void ldr_sa_load (cubload::load_args *args, int *status, volatile bool *interrupted);
 
 /* log functions */
-void print_log_msg (int verbose, const char *fmt, ...);
+void print_log_msg (int verbose, const char *fmt, ...) __attribute__ ((format (printf, 2, 3)));
 
 void ldr_increment_err_total ();
 void ldr_increment_fails ();

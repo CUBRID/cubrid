@@ -34,6 +34,21 @@ typedef enum
   STATEMENT_SET_FOLD_AS_ARG2
 } STATEMENT_SET_FOLD;
 
+/*
+ * pt_semi_anti_conjunct_info - per-conjunct state of pt_semi_anti_conjunct_pre ()
+ */
+typedef struct pt_semi_anti_conjunct_info PT_SEMI_ANTI_CONJUNCT_INFO;
+struct pt_semi_anti_conjunct_info
+{
+  UINTPTR inner_id;		/* spec id of the semi/anti inner */
+  PT_NODE *from_list;		/* local from-list */
+  bool found_inner;		/* conjunct references the inner spec */
+  bool has_nested;		/* conjunct contains a nested query node */
+  UINTPTR outer_id;		/* first distinct local-outer spec referenced (0 = none) */
+  bool multi_outer;		/* >1 distinct local-outer spec referenced (third table in conjunct) */
+  bool found_other;		/* conjunct references a spec neither the inner nor of the local from-list */
+};
+
 extern int pt_class_assignable (PARSER_CONTEXT * parser, const PT_NODE * d_class, const PT_NODE * s_class);
 
 extern PT_NODE *pt_type_cast_vclass_query_spec_column (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * col);
@@ -47,6 +62,10 @@ extern PT_NODE *pt_check_union_type_compatibility_of_values_query (PARSER_CONTEX
 extern PT_NODE *pt_semantic_quick_check_node (PARSER_CONTEXT * parser, PT_NODE ** spec, PT_NODE ** node);
 
 extern PT_NODE *pt_semantic_check (PARSER_CONTEXT * parser, PT_NODE * statement);
+
+extern void pt_mark_set_operations_stay_queries (PT_NODE * node);
+extern void pt_mark_view_query_stay_queries (PARSER_CONTEXT * parser, PT_NODE * query);
+extern void pt_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 extern PT_NODE *pt_invert (PARSER_CONTEXT * parser, PT_NODE * name_expr, PT_NODE * result);
 #if defined (ENABLE_UNUSED_FUNCTION)
@@ -69,13 +88,16 @@ extern int pt_attr_check_default_cs_coll (PARSER_CONTEXT * parser, PT_NODE * att
 extern PT_NODE *pt_check_cyclic_reference_in_view_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 							int *continue_walk);
 extern void pt_try_remove_order_by (PARSER_CONTEXT * parser, PT_NODE * query);
+extern bool pt_try_set_subquery_distinct (PARSER_CONTEXT * parser, PT_NODE * query);
 
 extern STATEMENT_SET_FOLD pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node);
 
 extern PT_NODE *pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD fold_as);
+extern PT_NODE *pt_fold_union_unwrap (PARSER_CONTEXT * parser, PT_NODE * query);
 
 extern bool pt_compare_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * expr1, PT_NODE * expr2);
 
+extern PT_NODE *pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 extern bool pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, UINTPTR inner_id,
 						   PT_NODE * from_list);
 

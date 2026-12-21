@@ -111,6 +111,7 @@ int msg_ptr;
 int yybuffer_pos;
 int is_dblink_query_string = 0;
 int expecting_pl_lang_spec = 0;
+int expecting_trigger_plcsql_block = 0;
 
 /* TODO: 
  * For now, I've set it to ignore warnings in the automatically generated code. 
@@ -120,7 +121,7 @@ int expecting_pl_lang_spec = 0;
     _Pragma("GCC diagnostic push")                         \
     _Pragma("GCC diagnostic ignored \"-Wsign-compare\"")   \
     _Pragma("GCC diagnostic ignored \"-Wredundant-decls\"")\
-    _Pragma("GCC diagnostic ignored \"-Wimplicit-fallthrough=\"")
+    _Pragma("GCC diagnostic ignored \"-Wimplicit-fallthrough\"")
 
   #define END_SUPPRESS_WARNING_BISON_FLEX                  \
     _Pragma("GCC diagnostic pop")
@@ -208,7 +209,17 @@ IDL       [a-zA-Z0-9_]
 [aA][uU][tT][hH][iI][dD]						{ csql_yylval.cptr = pt_makename(yytext);
                                                                           return AUTHID; }
 [bB][eE][fF][oO][rR][eE]						{ return BEFORE; }
-[bB][eE][gG][iI][nN]							{ return BEGIN_; }
+[bB][eE][gG][iI][nN]							{
+                                                                          if (expecting_trigger_plcsql_block) {
+                                                                                /* reread it as PL/CSQL text */
+                                                                                expecting_trigger_plcsql_block = 0;
+                                                                                BEGIN(PLCSQL_TEXT);
+                                                                                init_plcsql_lexing();
+                                                                                CSQL_YY_LESS(0);
+                                                                          } else {
+                                                                                return BEGIN_;
+                                                                          }
+                                                                        }
 [bB][eE][nN][cC][hH][mM][aA][rR][kK]					{ csql_yylval.cptr = pt_makename(yytext);
                                                                           return BENCHMARK; }
 [bB][eE][tT][wW][eE][eE][nN]						{ return BETWEEN; }
@@ -222,6 +233,7 @@ IDL       [a-zA-Z0-9_]
 									  return BIT_OR; }
 [bB][iI][tT]_[xX][oO][rR]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return BIT_XOR; }
+[bB][fF][iI][lL][eE]							{ return BFILE_; }
 [bB][lL][oO][bB]							{ return BLOB_; }
 [bB][oO][oO][lL][eE][aA][nN]						{ return BOOLEAN_; }
 [bB][oO][tT][hH]							{ return BOTH_; }
@@ -253,6 +265,9 @@ IDL       [a-zA-Z0-9_]
 									  return CHR; }
 [cC][lL][aA][sS][sS]							{ return CLASS; }
 [cC][lL][aA][sS][sS][eE][sS]						{ return CLASSES; }
+[cC][fF][iI][lL][eE]							{ return CFILE_; }
+[cC][fF][iI][lL][eE]_[tT][oO]_[cC][hH][aA][rR]				{ csql_yylval.cptr = pt_makename(yytext);
+									  return CFILE_TO_CHAR; }
 [cC][lL][oO][bB]							{ return CLOB_; }
 [cC][lL][oO][bB]_[tT][oO]_[cC][hH][aA][rR]				{ csql_yylval.cptr = pt_makename(yytext);
 									  return CLOB_TO_CHAR; }
@@ -327,7 +342,17 @@ IDL       [a-zA-Z0-9_]
 [dD][eE][aA][lL][lL][oO][cC][aA][tT][eE]				{ return DEALLOCATE; }
 [dD][eE][cC]								{ return NUMERIC; }
 [dD][eE][cC][iI][mM][aA][lL]						{ return NUMERIC; }
-[dD][eE][cC][lL][aA][rR][eE]						{ return DECLARE; }
+[dD][eE][cC][lL][aA][rR][eE]						{
+                                                                          if (expecting_trigger_plcsql_block) {
+                                                                                /* reread it as PL/CSQL text */
+                                                                                expecting_trigger_plcsql_block = 0;
+                                                                                BEGIN(PLCSQL_TEXT);
+                                                                                init_plcsql_lexing();
+                                                                                CSQL_YY_LESS(0);
+                                                                          } else {
+                                                                                return DECLARE;
+                                                                          }
+                                                                        }
 [dD][eE][cC][rR][eE][mM][eE][nN][tT]					{ csql_yylval.cptr = pt_makename(yytext);
 									  return DECREMENT; }
 [dD][eE][dD][uU][pP][lL][iI][cC][aA][tT][eE] 	                        { csql_yylval.cptr = pt_makename(yytext);
@@ -393,6 +418,10 @@ IDL       [a-zA-Z0-9_]
 									  return FIRST_VALUE; }
 [fF][oO][rR][cC][eE]							{ csql_yylval.cptr = pt_makename(yytext);
                                                                           return FORCE; }
+[fF][oO][rR][cC][eE][_][iI][nN][lL][iI][nN][eE]				{ csql_yylval.cptr = pt_makename(yytext);
+									  return FORCE_INLINE; }
+[fF][oO][rR][cC][eE][_][oO][uU][tT][lL][iI][nN][eE]			{ csql_yylval.cptr = pt_makename(yytext);
+									  return FORCE_OUTLINE; }
 [fF][oO][rR][eE][iI][gG][nN]						{ return FOREIGN; }
 [fF][oO][uU][nN][dD]							{ return FOUND; }
 [fF][rR][oO][mM]							{ return FROM; }
@@ -417,6 +446,8 @@ IDL       [a-zA-Z0-9_]
 [gG][lL][oO][bB][aA][lL]						{ return GLOBAL; }
 [gG][oO]								{ return GO; }
 [gG][oO][tT][oO]							{ return GOTO; }
+[gG][rR][aA][dD][eE]							{ csql_yylval.cptr = pt_makename(yytext);
+									  return GRADE; }
 [gG][rR][aA][nN][tT]							{ return GRANT; }
 [gG][rR][aA][nN][tT][sS]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return GRANTS; }
@@ -470,6 +501,8 @@ IDL       [a-zA-Z0-9_]
 									  return INF_LE_; }
 [iI][nN][fF]_[lL][tT]							{ csql_yylval.cptr = pt_makename(yytext);
 									  return INF_LT_; }
+[iI][nN][fF][oO]_[tT][yY][pP][eE]					{ csql_yylval.cptr = pt_makename(yytext);
+									  return INFO_TYPE; }
 [iI][nN][hH][eE][rR][iI][tT]						{ return INHERIT; }
 [iI][nN][iI][tT][iI][aA][lL][lL][yY]					{ return INITIALLY; }
 [iI][nN][nN][eE][rR]							{ return INNER; }
@@ -565,9 +598,9 @@ IDL       [a-zA-Z0-9_]
 									  return KEYS; }
 [kK][iI][lL][lL]							{ csql_yylval.cptr = pt_makename(yytext);
                                                                           return KILL; }
+[lL][aA][bB][eE][lL]							{ csql_yylval.cptr = pt_makename(yytext);
+									  return LABEL; }
 [lL][aA][nN][gG][uU][aA][gG][eE]					{ return LANGUAGE; }
-[kK][eE][yY][lL][iI][mM][iI][tT]					{ csql_yylval.cptr = pt_makename(yytext);
-                                                                          return KEYLIMIT; }
 [lL][aA][gG]								{ csql_yylval.cptr = pt_makename(yytext);
 									  return LAG; }
 [lL][aA][sS][tT]							{ return LAST; }
@@ -669,6 +702,8 @@ IDL       [a-zA-Z0-9_]
 [oO][nN][lL][iI][nN][eE]						{ csql_yylval.cptr = pt_makename(yytext);
                                                                           return ONLINE; }
 [oO][nN][lL][yY]							{ return ONLY; }
+[oO][oO][sS]								{ csql_yylval.cptr = pt_makename(yytext);
+									  return OOS; }
 [oO][pP][eE][nN]							{ csql_yylval.cptr = pt_makename(yytext);
 									  return OPEN; }
 [oO][pP][tT][iI][mM][iI][zZ][aA][tT][iI][oO][nN]			{ return OPTIMIZATION; }
@@ -716,6 +751,10 @@ IDL       [a-zA-Z0-9_]
 									  return PORT; }
 [pP][oO][sS][iI][tT][iI][oO][nN]					{ return POSITION; }
 [pP][rR][eE][cC][iI][sS][iI][oO][nN]					{ return PRECISION; }
+[pP][rR][eE][fF][eE][rR][_][iI][nN][lL][iI][nN][eE]			{ csql_yylval.cptr = pt_makename(yytext);
+										  return PREFER_INLINE; }
+[pP][rR][eE][fF][eE][rR][_][oO][uU][tT][lL][iI][nN][eE]			{ csql_yylval.cptr = pt_makename(yytext);
+										  return PREFER_OUTLINE; }
 [pP][rR][eE][pP][aA][rR][eE]						{ return PREPARE; }
 [pP][rR][eE][sS][eE][rR][vV][eE]					{ return PRESERVE; }
 [pP][rR][iI][mM][aA][rR][yY]						{ return PRIMARY; }
@@ -788,6 +827,8 @@ IDL       [a-zA-Z0-9_]
 									  return REUSE_OID; }
 [rR][eE][vV][eE][rR][sS][eE]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return REVERSE; }
+[rR][eE][pP][lL][iI][cC][aA][tT][iI][oO][nN]				{ csql_yylval.cptr = pt_makename(yytext);
+									  return REPLICATION; }
 [dD][iI][sS][kK][_][sS][iI][zZ][Ee]				        { csql_yylval.cptr = pt_makename(yytext);
 									  return DISK_SIZE; }
 [rR][eE][vV][oO][kK][eE]						{ return REVOKE; }
@@ -818,6 +859,8 @@ IDL       [a-zA-Z0-9_]
 [sS][eE][lL][eE][cC][tT]						{ return SELECT; }
 [sS][eE][mM][iI]							{ return SEMI; }
 [sS][eE][nN][sS][iI][tT][iI][vV][eE]					{ return SENSITIVE; }
+[sS][eE][nN][sS][iI][tT][iI][vV][iI][tT][yY]				{ csql_yylval.cptr = pt_makename(yytext);
+									  return SENSITIVITY; }
 [sS][eE][pP][aA][rR][aA][tT][oO][rR]					{ csql_yylval.cptr = pt_makename(yytext);
 									  return SEPARATOR; }
 [sS][eE][qQ][uU][eE][nN][cC][eE]					{ return SEQUENCE; }
@@ -847,6 +890,8 @@ IDL       [a-zA-Z0-9_]
 [sS][lL][oO][tT][tT][eE][dD]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return SLOTTED; }
 [sS][oO][mM][eE]							{ return SOME; }
+[sS][oO][uU][rR][cC][eE]						{ csql_yylval.cptr = pt_makename(yytext);
+									  return SOURCE; }
 [sS][qQ][lL]								{ return SQL; }
 [sS][qQ][lL][cC][oO][dD][eE]						{ return SQLCODE; }
 [sS][qQ][lL][eE][rR][rR][oO][rR]					{ return SQLERROR; }
@@ -868,6 +913,8 @@ IDL       [a-zA-Z0-9_]
 									  return STDDEV_POP; }
 [sS][tT][dD][dD][eE][vV][_][sS][aA][mM][pP]				{ csql_yylval.cptr = pt_makename(yytext);
 									  return STDDEV_SAMP; }
+[sS][tT][oO][rR][aA][gG][eE]						{ csql_yylval.cptr = pt_makename(yytext);
+									  return STORAGE; }
 [sS][tT][rR][_][tT][oO][_][dD][aA][tT][eE]				{ csql_yylval.cptr = pt_makename(yytext);
 									  return STR_TO_DATE; }
 [sS][uU][bB][cC][lL][aA][sS][sS]					{ return SUBCLASS; }
@@ -985,6 +1032,8 @@ IDL       [a-zA-Z0-9_]
 [wW][oO][rR][kK][sS][pP][aA][cC][eE]					{ csql_yylval.cptr = pt_makename(yytext);
 									  return WORKSPACE; }
 [wW][rR][iI][tT][eE]							{ return WRITE; }
+[wW][rR][iI][tT][eE][sS][eE][tT]					{ csql_yylval.cptr = pt_makename(yytext);
+									  return WRITESET; }
 [xX][oO][rR]								{ return XOR; }
 [yY][eE][aA][rR]							{ return YEAR_; }
 [yY][eE][aA][rR]_[mM][oO][nN][tT][hH]      				{ return YEAR_MONTH; }
@@ -2237,7 +2286,7 @@ parser_yy_user_action (void)
 
   if (YY_START == INITIAL)	/* token start (not a continuation) */
     {
-      yytoken_start_line = csql_yylloc.first_line = yylineno;
+      yytoken_start_line = csql_yylloc.first_line = csql_yylloc.start_line = yylineno;
       yytoken_start_column = csql_yylloc.first_column = parser_column_position();
     }
 

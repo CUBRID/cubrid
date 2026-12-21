@@ -157,8 +157,10 @@ namespace test_memalloc
   void
   run_parallel (Func &&f, Args &&... args)
   {
+    // capped: a large host otherwise starts one thread per core and can hit the process limit
+    const unsigned int MAX_WORKER_COUNT = 24;
     unsigned int worker_count = std::thread::hardware_concurrency ();
-    worker_count = worker_count != 0 ? worker_count : 24;
+    worker_count = (worker_count == 0 || worker_count > MAX_WORKER_COUNT) ? MAX_WORKER_COUNT : worker_count;
 
     std::cout << std::endl;
     std::cout << "    starting test with " << worker_count << " concurrent threads - " << std::endl;;

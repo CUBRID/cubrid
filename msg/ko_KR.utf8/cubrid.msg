@@ -718,7 +718,7 @@ $ LOADDB
 645 시스템 에러: 트랜잭션 "%2$d"의 상태 "%1$s" (인덱스 "%3$d")은(는)\n 클라이언트 postpone/undo action을 적용하기 위한 올바른 상태가 아니기 때문에 무시됩니다.
 646 시스템 에러: 로그 인덱스 "%1$s"을(를) 위한 compensating 레코드가 없습니다.\n compensating 레코드가 없으면 crash recovery가 올바르게 끝나지 않습니다.
 647 백업 "%1$s"은(는) 주어진 데이터베이스에 속하지 않습니다. 
-648 백업이 현재 "%1$s" release "%2$s"와 호환되지 않습니다.
+648 백업(release "%3$s")이 현재 "%1$s" release "%2$s"와 호환되지 않습니다.
 649 주어진 precision %1$d는 유효하지 않습니다; %2$d에서 %3$d사이의 값이어야 합니다.
 650 'max_clients=%1$d'를 위한 충분한 스레드를 생성하지 못했습니다.
 651 %2$d 개의 스레드 각각에 정렬 버퍼 %1$d을(를) 할당할 수 없습니다.
@@ -1287,10 +1287,10 @@ $ LOADDB
 1214 Reserved error for JSON.
 1215 No more data to read from stream %1$s at position %2$lld, amount %3$zu.
 1216 Invalid object id %1$d when trying to unpack.
-1217 Reserved error for stream/replication.
-1218 Reserved error for stream/replication.
-1219 Reserved error for stream/replication.
-1220 Reserved error for stream/replication.
+1217 스트림 세션 오류: %1$s.
+1218 스트림이 열려 있지 않음: %1$s.
+1219 지원하지 않는 스트림: %1$s.
+1220 잘못된 스트림 사용: %1$s.
 1221 Reserved error for stream/replication.
 1222 Reserved error for stream/replication.
 1223 Reserved error for stream/replication.
@@ -1484,12 +1484,131 @@ $ LOADDB
 
 1379 CDC: 클라이언트에 전달한 추출 위치 (%1$lld|%2$d) 때문에 archive log 볼륨 %3$d 를 보존합니다.
 
-1380 PARALLEL_ENABLE로 선언된 저장 프로시저/함수는 서버측 연결로 SQL을 실행하거나 DBMS_OUTPUT을 사용할 수 없습니다.
+1380 PARALLEL_ENABLE로 선언되었거나 병렬 질의 워커에서 실행 중인 저장 프로시저/함수는 서버측 연결로 SQL을 실행하거나 DBMS_OUTPUT을 사용할 수 없습니다.
 
 1381 시스템 메타데이터가 현재 CUBRID 버전과 호환되지 않습니다. 'cubrid upgradedb'를 실행하세요.
 1382 시스템 메타데이터 버전이 현재 CUBRID 버전이 지원하는 것보다 최신입니다. 다운그레이드는 지원되지 않습니다.
 
-1383 마지막 에러
+1383 %1$s에서 질의 노드의 도메인이 확정되지 않았습니다 (질의 %2$s, 노드 %3$d, 도메인 %4$s).
+
+1384 세션변수 @%1$s 의 타입은 이 문장에서 %2$s 이며, %3$s 가 아닙니다.
+
+1385 유효하지 않은 사용자명 또는 비밀번호입니다.
+
+1386 HA repl info: 시리얼 "%1$s"의 복제된 _db_serial 이미지를 이 노드에 적용하지 않고 (%2$s) 이 노드의 행을 유지합니다: current_val %3$s, 이미지 %4$s, 블록 끝 %5$s.
+
+1387 sub-client %2$d개가 살아 있는 동안에는 %1$s을(를) 실행할 수 없습니다.
+1388 main client가 연결되어 있지 않거나 재시작 중이므로 sub-client를 시작할 수 없습니다.
+1389 %1$s은(는) main client 스레드에서 호출할 수 없습니다.
+
+1390 세션 %1$u의 비밀값이 일치하지 않습니다.
+1391 세션 %1$u은(는) 이 연결의 세션이 아니므로 종료하거나 유지할 수 없습니다.
+1392 연결이 트랜잭션 인덱스 %1$d 를 사용했으나, 서버가 이 연결에 할당한 인덱스는 %2$d 입니다. 할당된 인덱스를 사용했습니다.
+
+1393 시스템 생성 stored procedure를 변경(alter)할 수 없습니다.
+
+1394 시스템 생성 stored procedure에는 권한을 부여(grant)하거나 회수(revoke)할 수 없습니다.
+
+1395 CS 모드에서는 분할 테이블에 행을 로딩할 수 없습니다. 각 분할에 로딩하십시오.
+
+1396 내부 에러: 오브젝트 "%1$d|%2$d|%3$d"의 out-of-row storage 저장 레코드가 손상되었을 수 있습니다.
+
+1397 대상 가변 길이 컬럼을 out-of-row 저장소(OOS)로 옮긴 뒤에도 레코드 크기(%1$d 바이트)가 최대 레코드 크기(%2$d 바이트)를 넘어 저장할 수 없습니다. 레코드는 한 페이지에 들어가야 합니다. 고정 길이 컬럼, 작은 가변 길이 컬럼, STORAGE FORCE_INLINE 컬럼의 크기를 줄이십시오.
+
+1398 내부 에러: out-of-row storage 저장 레코드 메타데이터가 일치하지 않거나 손상되었습니다.
+
+1399 내부 에러: out-of-row storage 인자가 유효하지 않습니다.
+
+1400 오브젝트 %2$d|%3$d|%4$d 의 %1$s 처리 중 out-of-row storage(OOS) 정리를 건너뛰었습니다. 이전 레코드가 참조한 OOS value chain %9$d 개가 더 이상 존재하지 않으며, 그 중 첫 번째의 head OOS OID 는 %5$d|%6$d|%7$d 입니다(%8$s). 해당 chain 들에 대해 삭제된 데이터는 없으며 연산은 정상 완료되었습니다.
+
+1401 저장 형식이 호환되지 않는 CUBRID 빌드로 생성된 데이터베이스입니다(형식 %1$d, 현재 빌드 %2$d). 데이터베이스를 생성한 빌드로 unloaddb 한 뒤, 현재 빌드로 생성한 데이터베이스에 loaddb 하십시오.
+
+1402 Vacuum 이 heap 파일 %1$d|%2$d 의 OOS 파일을 찾지 못했습니다(오류 %3$d). 오브젝트 %4$d|%5$d|%6$d 와 현재 로그 블록에 있는 그 heap 파일의 나머지는 이 블록을 다시 실행할 때 처리합니다.
+
+1403 오브젝트 파일의 바이너리 영역이 손상되었거나 오프셋 %1$lld에서 잘렸습니다.
+
+1404 온라인 백업이 진행 중이어서 인덱스 %1$s 는 --no-logging-index 를 적용하지 않고 로그를 남기며 만듭니다.
+
+1405 질의 또는 DML 문 안에서 %1$s 을(를) 수행할 수 없습니다.
+1406 트리거 안에서 %1$s 을(를) 수행할 수 없습니다.
+1407 질의 안에서 DML 작업을 수행할 수 없습니다.
+1408 테이블 "%1$s" 은(는) 문장이 참조 중이므로 저장 프로시저가 수정할 수 없습니다.
+
+1409 시스템 생성 stored procedure를 교체(replace)할 수 없습니다.
+
+1410 Sensitivity label %1$s "%2$s"이(가) 이미 존재합니다.
+1411 Sensitivity label %1$s "%2$s"이(가) 존재하지 않습니다.
+1412 Sensitivity label %1$s "%2$s"을(를) 참조하는 라벨이 있습니다.
+1413 Sensitivity label grade level %1$d이(가) 이미 존재합니다.
+1414 "%2$s"의 컬럼 "%1$s"에 이미 sensitivity label이 있습니다.
+1415 "%2$s"의 컬럼 "%1$s"에 sensitivity label이 없습니다.
+1416 "%1$s"은(는) 시스템 클래스, 뷰 또는 파티션이므로 sensitivity label을 가질 수 없습니다.
+1417 Unix 도메인 소켓 경로 "%1$s"이(가) 너무 깁니다. 길이가 %2$d바이트인데, 최대 %3$d바이트까지 쓸 수 있습니다. 더 짧은 디렉터리 경로를 사용하십시오.
+1418 트랜잭션의 한 문장이 변경을 마친 뒤 오류 %1$d(으)로 실패했고 그 변경을 되돌릴 수 없어서, 트랜잭션을 커밋하지 않고 롤백했습니다.
+1419 %1$s
+
+1420 브로커를 통해서는 login 메서드를 호출할 수 없습니다.
+
+1421 session renewed: %1$u -> %2$u (%3$s)
+
+1422 세션 %1$u의 login 사용자 %2$s을(를) 복원할 수 없습니다. 새로 연결하십시오.
+
+1423 데이터베이스 %1$s의 복구(restoredb)가 끝나지 않았습니다. restoredb를 다시 실행하십시오. 복구가 오류 없이 끝날 때까지 이 데이터베이스는 사용할 수 없습니다. 같은 백업으로 다시 실패하면 다른 백업을 쓰거나 더 이른 시점까지(-d) 복구하십시오.
+1424 허용되지 않는 패스워드입니다.
+
+1425 Vacuum 이 heap 파일 %1$d|%2$d 의 UPDATE 가 버린 OOS chain 을 끝까지 회수하지 못했습니다(OOS 파일 %3$d|%4$d, 오류 %5$d). 남은 부분은 현재 로그 블록을 다시 실행할 때 회수합니다.
+
+$ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십시오.
+1426 이 백업과 로그 체인은 loaddb의 no-logging 인덱스 빌드 구간을 포함하여 그 지점을 넘어 재생할 수 없습니다. loaddb 이후에 받은 백업으로 복구하거나, 그 이전 시점까지만(-d) 복구하십시오. 데이터베이스 %1$s의 복구는 데이터베이스를 바꾸기 전에 멈췄습니다(barrier 레코드 LSA = %2$s).
+
+1427 힙 파일 %1$d|%2$d(헤더 페이지 %3$d)의 bestspace 맵: 페이지 %5$d장 중 %4$d장 낮게 기록, %6$d장 누락, %7$d장 미검증%8$s.
+
+1428 HA 복제 제약 위반: 테이블 생성 시 복제 후보 키(기본 키 또는 NOT NULL UNIQUE 제약)가 필요합니다. 없을 경우 REPLICATION 옵션을 OFF로 설정하십시오.
+
+1429 HA 복제 제약 위반: 클래스의 복제 옵션을 변경할 수 없습니다.
+
+1430 HA 복제 제약 위반: HA 모드에서는 복제가 활성화된 테이블이 복제 옵션이 OFF인 테이블을 외래 키로 참조할 수 없습니다.
+
+1431 HA 복제 제약 위반: %1$d개의 복제 제약 위반이 발생하여 HA 모드를 시작할 수 없습니다. 자세한 내용은 '%2$s'을(를) 참고하세요.
+
+1432 HA 복제 제약 위반: 상위 클래스 '%1$s'의 스키마 변경(삭제 포함)으로 복제 대상 하위 클래스 '%2$s'에 유효한 복제 제약조건이 남지 않습니다.
+
+1433 트랜잭션을 prepare 할 수 없습니다. 이미 %1$d개의 트랜잭션이 prepare 되어 결정을 기다리고 있습니다. max_prepared_transactions 파라미터 값을 늘리십시오.
+1434 CDC 또는 flashback 이 %4$lld|%5$d 에 기록된 변경의 out-of-row 값(head OOS OID %1$d|%2$d|%3$d)을 로그에서도 OOS 파일에서도 읽을 수 없습니다.
+1435 데이터베이스 %1$s를 복사하지 않았습니다. stand-alone vacuum이 로그 전체를 처리하기 전에 멈췄고, 새 로그로 시작하는 복사본은 남은 작업을 잃게 됩니다. 에러 로그에서 vacuum 에러를 확인한 뒤 copydb를 다시 실행하십시오.
+1436 클래스 %4$s 의 오브젝트 %1$d|%2$d|%3$d 가 손상된 out-of-row storage(OOS) 값을 참조합니다: %5$s.
+
+1437 클래스 %7$s 의 OOS 파일 %5$d|%6$d 에 있는 head OOS OID %1$d|%2$d|%3$d 의 out-of-row storage(OOS) value chain(값 길이 %4$d)을 참조하는 레코드가 없습니다.
+
+1438 어떤 레코드도 참조하지 않는 out-of-row storage(OOS) value chain 의 검사를 건너뛰었습니다: %1$s.
+1439 언로드 파일의 LOB charset(%1$s) 이 이 데이터베이스(%2$s) 와 다릅니다; 적재를 중단합니다.
+1440 LOB 로케이터에 대한 현재 사용자 또는 세션의 접근 권한이 없습니다.
+1441 LOB 사이드카 파일이 없거나, 적재 파일의 참조가 사이드카에 없습니다.
+1442 이 로케이터가 가리키는 LOB 값이 더 이상 없습니다. 행을 다시 조회하십시오.
+
+1443 커밋 준비(prepare)된 트랜잭션은 결정을 기다리는 중이므로 COMMIT 또는 ROLLBACK 만 받습니다.
+
+1444 Writeset 키 생성에 실패했습니다: %1$s.
+
+1445 %1$s에 해당하는 prepared 트랜잭션 브랜치가 없습니다.
+
+1446 XID %2$s에 해당하는 prepared 트랜잭션 브랜치가 %1$d개입니다. 트랜잭션 인덱스(-i)로 브랜치를 지정하십시오.
+
+1447 DBA가 prepared 트랜잭션 브랜치 XID %2$s(트랜잭션 인덱스 %3$d)를 heuristic %1$s 하였습니다.
+
+1448 트랜잭션 브랜치 XID %2$s에 대한 %1$s 결정이 이 데이터베이스에서 내린 heuristic %3$s와 충돌합니다. 전역 트랜잭션의 데이터를 확인한 후 cubrid killtran --forget으로 heuristic 기록을 삭제하십시오.
+
+1449 %1$s에 해당하는 forget 대상이 없습니다.
+
+1450 GTRID %2$d, BQUAL %3$d에 대한 %1$s 결정을 지금 전달하고 있습니다. 다시 시도하십시오.
+
+1451 DBA의 요청으로 %1$s를 삭제하였습니다.
+
+1452 prepared 트랜잭션 브랜치 %1$s(트랜잭션 인덱스 %2$d)를 클라이언트가 사용하고 있습니다. 클라이언트의 연결이 끊어진 후 다시 시도하거나, cubrid killtran -i와 그 트랜잭션 인덱스로 연결을 끊으십시오.
+
+1453 전달되지 않은 결정 %1$d개가 %2$s와 일치하며, 그 가운데 큐에 있는 결정이 없습니다. 서버를 다시 시작해 recovery가 큐에 넣게 한 뒤 다시 forget하십시오.
+
+1454 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -1636,7 +1755,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 116 잘못된 형식의 chr 함수입니다.\n  CHR ( number [using charset] )\n
 117 잘못된 형식의 charset 함수입니다.\n  CHARSET ( expression )\n
 118 잘못된 형식의 collation 함수입니다.\n  COLLATION ( expression )\n
-119 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
+119 잘못된 형식의 cfile_to_char 함수입니다.\n  CFILE_TO_CHAR ( expression [using charset] )\n
 120 잘못된 형식의 index_prefix 함수입니다.\n  INDEX_PREFIX ( expression, expression, expression )\n
 121 잘못 사용된 UNION과 ORDER BY 형식입니다.
 122 ON 절이 요구됩니다. 외부 조인은 조인 조건식을 필요로 합니다.
@@ -1655,9 +1774,10 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 135 ALTER SYNONYM에 대해 지정된 옵션이 없습니다.
 136 Server의 DBNAME 최대 길이는 %1$d 바이트입니다.
 137 Server의 USER 최대 길이는 %1$d 바이트입니다.
-138 Invalid level. 유효값은 %1$d부터 %2$d까지 입니다.
 139 저장 프로시저/함수의 인수 타입과 결과 타입에는 정밀도를 지정할 수 없습니다.
 140 FILL_FACTOR 인자 값은 %1$d에서 %2$d까지 허용됩니다.
+141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
+142 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다
@@ -2002,9 +2122,22 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 336 NUMERIC의 스케일 범위(-84부터 127)를 초과했습니다.
 337 파티션 이름이 너무 깁니다.
 338 잘못된 인자입니다. UUID는 UUIDv4, 또는 UUIDv7만 지원하며, 버전 인자는 NULL일 수 없습니다.
+339 '%1$s'은 CLASS 또는 SHARED 속성 컬럼입니다. 일반적인 컬럼에서만 storage 옵션을 정의할 수 있습니다.
+340 '%1$s'에는 이 STORAGE 옵션을 지정할 수 없습니다. STORAGE 옵션은 클래스의 일반 속성에만 지정할 수 있으며, 고정 타입 속성에는 DEFAULT와 FORCE_INLINE만 지정할 수 있습니다.
 341 SEMI/ANTI JOIN inner 테이블의 컬럼 '%1$s'은 참조할 수 없습니다.
 342 SEMI/ANTI JOIN은 outer(left) 측을 참조하는 join 술어가 필요합니다.
 343 SEMI/ANTI JOIN은 계층 질의(CONNECT BY)에서 사용할 수 없습니다.
+344 속성 '%1$s'의 타입이 클래스 %2$s와 %3$s에서 서로 다릅니다.
+345 Static SQL에서 UNION, INTERSECT, EXCEPT의 피연산자에는 SELECT INTO를 사용할 수 없습니다.
+346 %2$s의 %1$d번째 인자는 %3$s 매개변수로 전달되므로 바인드 변수(? 또는 :name)여야 합니다.
+347 %2$s의 %1$d번째 인자는 USING 절에서 IN 값으로 바인드되었지만 %3$s 매개변수로 전달됩니다.
+348 ALTER SENSITIVITY LABEL에 대해 지정된 옵션이 없습니다.
+349 sensitivity label grade의 level은 1 이상이어야 합니다.
+350 sensitivity label에 %1$s이(가) 두 번 이상 지정되었습니다.
+351 sensitivity label에는 GRADE를 지정해야 합니다.
+352 sensitivity label에 "%2$s"의 컬럼 "%1$s"이(가) 두 번 이상 지정되었습니다.
+353 CLOB 리터럴은 1GiB를 넘을 수 없습니다. 1GiB를 넘는 값은 CLOB_FROM_FILE 또는 CFILE_TO_CLOB으로 넣을 수 있습니다(최대 4GiB).
+354 BLOB 리터럴은 128MiB를 넘을 수 없습니다. 128MiB를 넘는 값은 BLOB_FROM_FILE 또는 BFILE_TO_BLOB으로 넣을 수 있습니다(최대 4GiB).
 
 
 
@@ -2188,6 +2321,9 @@ $set 14 MSGCAT_SET_LOCK
 48 %1$s 클래스
 49 %4$s 클래스의 %1$d|%2$d|%3$d 인스턴스
 50 MVCCID %1$llu 트랜잭션
+51 %1$s (%3$s 에 대한 %2$s)
+52 락 대상: 트랜잭션 락 (MVCCID = %1$llu).\n
+53 \t%1$13s Wait_for_row = %2$s, Wanted_mode = %3$s\n
 
 $set 15 MSGCAT_SET_IO
 1 \n*************************************************************************\n
@@ -2296,7 +2432,12 @@ $set 16 MSGCAT_SET_LOG
 29 COMMENT: 보관 로그 %1$s는 로그 페이지 %2$lld 이전까지만 포함되어 HA 유틸리티에서 더 이상 사용되지 않습니다.
 30 보관 로그의 개수가 허용 최대치를 초과했습니다.
 
-31 이 백업과 로그 체인은 loaddb의 no-logging 인덱스 빌드 구간을 포함하여 그 지점을 넘는 재생 복원이 불가능합니다. loaddb 이후에 받은 백업으로 복원하거나, 시점 복원으로 그 이전 시점까지만 복원하십시오.
+$ 31은 MSGCAT_SET_ERROR 1426의 앞 두 문장과 같습니다. 함께 바꾸십시오.
+31 이 백업과 로그 체인은 loaddb의 no-logging 인덱스 빌드 구간을 포함하여 그 지점을 넘어 재생할 수 없습니다. loaddb 이후에 받은 백업으로 복구하거나, 그 이전 시점까지만(-d) 복구하십시오.
+32 데이터베이스를 복구하는 도중, 어느 백업 레벨에도 없는 페이지를 포맷하다가 에러가 발생하였습니다\n\
+   Database Volume: %1$s\n\
+    Database Volid: %2$d\n\
+** 경고: 에러 없이 데이터베이스가 복구되기 전까지는 데이터베이스를 사용하지 마시오.\n
 $set 17 MSGCAT_SET_GLOSSARY
 1 클래스
 2 트리거

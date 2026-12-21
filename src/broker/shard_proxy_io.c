@@ -43,6 +43,7 @@
 #include "broker_cas_cci.h"
 #include "shard_shm.h"
 #include "broker_acl.h"
+#include "broker_util.h"
 #include "system_parameter.h"
 
 #ifndef min
@@ -92,7 +93,7 @@ extern T_PROXY_CONTEXT proxy_Context;
 typedef T_CAS_IO *(*T_FUNC_FIND_CAS) (int shard_id, int cas_id, int ctx_cid, unsigned int ctx_uid);
 
 extern void proxy_term (void);
-extern bool proxy_Keep_running;
+extern volatile sig_atomic_t proxy_Keep_running;
 
 extern const char *rel_build_number (void);
 
@@ -223,7 +224,7 @@ init_msg_header (MSG_HEADER * header)
   header->info_ptr[CAS_INFO_STATUS] = CAS_INFO_STATUS_INACTIVE;
   header->info_ptr[CAS_INFO_RESERVED_1] = CAS_INFO_RESERVED_DEFAULT;
   header->info_ptr[CAS_INFO_RESERVED_2] = CAS_INFO_RESERVED_DEFAULT;
-  header->info_ptr[CAS_INFO_ADDITIONAL_FLAG] = CAS_INFO_RESERVED_DEFAULT;
+  header->info_ptr[CAS_INFO_ADDITIONAL_FLAG] = CAS_INFO_ADDITIONAL_FLAG_DEFAULT;
 }
 
 void
@@ -1617,7 +1618,7 @@ proxy_process_client_register (T_SOCKET_IO * sock_io_p)
   char len;
   char *driver_info;
   T_BROKER_VERSION client_version;
-  char driver_version[SRV_CON_VER_STR_MAX_SIZE];
+  char driver_version[SRV_CON_VER_STR_MAX_SIZE] = "";
   char err_msg[256];
 
   ENTER_FUNC ();
@@ -1760,6 +1761,14 @@ proxy_process_client_register (T_SOCKET_IO * sock_io_p)
 
 	  goto connection_established;
 	}
+    }
+
+  if (!DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13))
+    {
+      snprintf (err_msg, sizeof (err_msg), CAS_OLD_DRIVER_ERR_MSG_FMT, driver_version);
+      proxy_context_set_error_with_msg (ctx_p, DBMS_ERROR_INDICATOR, CAS_ER_VERSION, err_msg);
+      PROXY_LOG (PROXY_LOG_MODE_ERROR, "%s (db_name:[%s], db_user:[%s]).", err_msg, db_name, db_user);
+      goto connection_established;
     }
 
   error = proxy_check_authorization (ctx_p, db_name, db_user, db_passwd);
@@ -3507,7 +3516,7 @@ proxy_cas_io_free_by_ctx (int shard_id, int cas_id, int ctx_cid, int unsigned ct
 
   if (cas_io_p->is_in_tran == false || cas_io_p->ctx_cid != ctx_cid || cas_io_p->ctx_uid != ctx_uid)
     {
-      PROXY_LOG (PROXY_LOG_MODE_ERROR, "Unable to find CAS entry. " "(context id:%d, context uid:%d). CAS(%S).",
+      PROXY_LOG (PROXY_LOG_MODE_ERROR, "Unable to find CAS entry. " "(context id:%d, context uid:%d). CAS(%s).",
 		 ctx_cid, ctx_uid, proxy_str_cas_io (cas_io_p));
 
       assert (false);
@@ -3597,7 +3606,7 @@ proxy_cas_find_io_by_ctx (int shard_id, int cas_id, int ctx_cid, unsigned int ct
 
   if (cas_io_p->is_in_tran == false || cas_io_p->ctx_cid != ctx_cid || cas_io_p->ctx_uid != ctx_uid)
     {
-      PROXY_LOG (PROXY_LOG_MODE_ERROR, "Unable to find CAS entry. " "(context id:%d, context uid:%d). CAS(%S).",
+      PROXY_LOG (PROXY_LOG_MODE_ERROR, "Unable to find CAS entry. " "(context id:%d, context uid:%d). CAS(%s).",
 		 ctx_cid, ctx_uid, proxy_str_cas_io (cas_io_p));
       return NULL;
     }
@@ -3736,7 +3745,7 @@ proxy_cas_release_by_ctx (int shard_id, int cas_id, int ctx_cid, unsigned int ct
 
   if (cas_io_p->is_in_tran == false || cas_io_p->ctx_cid != ctx_cid || cas_io_p->ctx_uid != ctx_uid)
     {
-      PROXY_LOG (PROXY_LOG_MODE_ERROR, "Unable to find CAS entry. " "(context id:%d, context uid:%d). CAS(%S).",
+      PROXY_LOG (PROXY_LOG_MODE_ERROR, "Unable to find CAS entry. " "(context id:%d, context uid:%d). CAS(%s).",
 		 ctx_cid, ctx_uid, proxy_str_cas_io (cas_io_p));
 
       assert (false);
@@ -3800,7 +3809,7 @@ proxy_client_add_waiter_by_shard (T_SHARD_IO * shard_io_p, int ctx_cid, int ctx_
   if (shard_info_p != NULL)
     {
       shard_info_p->waiter_count++;
-      PROXY_DEBUG_LOG ("Add waiter by shard. (waiter_count:%d).", shard_info_p->waiter_count);
+      PROXY_DEBUG_LOG ("Add waiter by shard. (waiter_count:%lld).", (long long) shard_info_p->waiter_count);
     }
 
   EXIT_FUNC ();
@@ -3828,7 +3837,7 @@ proxy_client_check_waiter_and_wakeup (T_SHARD_IO * shard_io_p, T_CAS_IO * cas_io
       if ((shard_info_p != NULL) && (shard_info_p->waiter_count > 0))
 	{
 	  shard_info_p->waiter_count--;
-	  PROXY_DEBUG_LOG ("Wakeup context by shard. (waiter_count:%d).", shard_info_p->waiter_count);
+	  PROXY_DEBUG_LOG ("Wakeup context by shard. (waiter_count:%lld).", (long long) shard_info_p->waiter_count);
 	}
 
       error = proxy_wakeup_context_by_shard (waiter_p, cas_io_p->shard_id, cas_io_p->cas_id);
@@ -3866,6 +3875,12 @@ proxy_io_connect_to_broker (void)
   /* FOR DEBUG */
   PROXY_LOG (PROXY_LOG_MODE_NOTICE, "Connect to broker. (port_name:[%s]).", port_name);
 
+  if (!ut_is_valid_unix_socket_path (port_name))
+    {
+      PROXY_LOG (PROXY_LOG_MODE_ERROR, "The socket path is too long. (port_name:[%s]).", port_name);
+      return (-1);
+    }
+
   if ((fd = socket (AF_UNIX, SOCK_STREAM, 0)) < 0)
     {
       return (-1);
@@ -3873,7 +3888,7 @@ proxy_io_connect_to_broker (void)
 
   memset (&shard_sock_addr, 0, sizeof (shard_sock_addr));
   shard_sock_addr.sun_family = AF_UNIX;
-  strcpy (shard_sock_addr.sun_path, port_name);
+  strncpy_bufsize (shard_sock_addr.sun_path, port_name);
 #ifdef  _SOCKADDR_LEN		/* 4.3BSD Reno and later */
   len = sizeof (shard_sock_addr.sun_len) + sizeof (shard_sock_addr.sun_family) + strlen (shard_sock_addr.sun_path) + 1;
   shard_sock_addr.sun_len = len;
@@ -3993,6 +4008,12 @@ proxy_io_unixd_lsnr (char *unixd_sock_name)
   int len, backlog_size;
   struct sockaddr_un shard_sock_addr;
 
+  if (!ut_is_valid_unix_socket_path (unixd_sock_name))
+    {
+      PROXY_LOG (PROXY_LOG_MODE_ERROR, "The socket path is too long. (port_name:[%s]).", unixd_sock_name);
+      return (-1);
+    }
+
   if ((fd = socket (AF_UNIX, SOCK_STREAM, 0)) < 0)
     {
       return (-1);
@@ -4000,7 +4021,7 @@ proxy_io_unixd_lsnr (char *unixd_sock_name)
 
   memset (&shard_sock_addr, 0, sizeof (shard_sock_addr));
   shard_sock_addr.sun_family = AF_UNIX;
-  strcpy (shard_sock_addr.sun_path, unixd_sock_name);
+  strncpy_bufsize (shard_sock_addr.sun_path, unixd_sock_name);
 
 #ifdef  _SOCKADDR_LEN		/* 4.3BSD Reno and later */
   len = sizeof (shard_sock_addr.sun_len) + sizeof (shard_sock_addr.sun_family) + strlen (shard_sock_addr.sun_path) + 1;

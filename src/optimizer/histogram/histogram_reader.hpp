@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,12 +36,12 @@ namespace hist
 {
 
 // ---- Flat binary layout v2 (LE) ----
-// [Header(48B)] [MCV area] [Buckets area] [String blob....]
+// [Header(56B)] [MCV area] [Buckets area] [String blob....]
 //
 // format: MCVs (most common values) live in their own section, separate from the
 // equi-depth histogram buckets which now hold ONLY the non-MCV non-null distribution.
 //
-// Header (fixed, 48B; fields read/written little-endian via OR_*):
+// Header (fixed, 56B; fields read/written little-endian via OR_*):
 //   magic          : 'HST2' (4B) @0
 //   version        : u32    (2) @4
 //   nmcv           : u32       @8    number of MCV entries
@@ -53,6 +52,8 @@ namespace hist
 //   reserved       : u32       @28   (0, alignment)
 //   total_rows     : int64     @32   population rows incl nulls
 //   null_frequency : double    @40   nulls / total_rows
+//   nonmcv_ndv_raw : int64     @48   sum of the bucket NDV estimates before they were scaled to the
+//                                    column's NDV (the bucket records hold the scaled ones)
 //
 // MCV area (nmcv * MCV_RECORD_SIZE):
 //   For each i in [0, nmcv):  (sorted by value ascending)
@@ -81,10 +82,14 @@ namespace hist
     HV2_STR_SIZE   = 16,
     HV2_TYPE       = 20,
     HV2_TOTAL_SIZE = 24,
-    HV2_RESERVED   = 28,
+    /* declared CHAR precision in characters; 0 = unknown (blobs collected before CBRD-27251
+     * wrote this field -- it was HV2_RESERVED, always written 0 -- or a column whose type
+     * carries no padding). The reader folds anything outside [0, DB_MAX_CHAR_PRECISION] to 0. */
+    HV2_PRECISION  = 28,
     HV2_TOTAL_ROWS = 32,
     HV2_NULL_FREQ  = 40,
-    HEADER_V2_SIZE = 48
+    HV2_NONMCV_NDV_RAW = 48,
+    HEADER_V2_SIZE = 56
   };
 
   class HistogramReader
@@ -101,6 +106,13 @@ namespace hist
       DB_TYPE value_type () const
       {
 	return static_cast<DB_TYPE> (type_);
+      }
+      /* declared precision of that column, in characters (HST2 header 'precision').
+       * 0 when the blob predates CBRD-27251 or the column needs no padding: callers that
+       * re-pad CHAR values must treat 0 as "do not pad", never as a width. */
+      int value_precision () const
+      {
+	return precision_;
       }
 
       std::uint64_t bucket_count() const noexcept
@@ -129,11 +141,25 @@ namespace hist
       /* sum of bucket approx_ndv == population distinct non-MCV values == ndistinct - nmcv */
       std::int64_t nonmcv_distinct() const noexcept
       {
+	compute_aggregates ();
 	return nonmcv_distinct_;
+      }
+      /* the non-MCV distinct count an equality join divides by: the bucket NDVs as they were estimated, before
+       * they were scaled to the column's NDV, when that sum is the smaller one.  Scaling a sum down undoes the
+       * bucket estimates growing toward the row count for a column with a few rows a value in a large table
+       * (CBRD-28765), and the join keeps it.  Scaling a sum up makes the NDV closer to the truth, but for a
+       * foreign key whose rows crowd on the same parents in the tables it joins, the uniform estimate then
+       * falls far below the rows the join returns (CBRD-29028), so the join keeps the estimate it had before.
+       * An equality to a constant uses nonmcv_distinct (). */
+      std::int64_t nonmcv_distinct_for_join () const noexcept
+      {
+	const std::int64_t scaled = nonmcv_distinct ();
+	return (nonmcv_ndv_raw_ >= 1 && nonmcv_ndv_raw_ < scaled) ? nonmcv_ndv_raw_ : scaled;
       }
       /* sum of MCV population frequencies (fraction of all rows) */
       double mcv_total_frequency() const noexcept
       {
+	compute_aggregates ();
 	return mcv_total_freq_;
       }
 
@@ -239,13 +265,49 @@ namespace hist
 
       std::uint32_t type_ = DB_TYPE_UNKNOWN;
 
+      std::int32_t precision_ = 0;
+
       std::int64_t total_rows_hdr_   = 0;
       double       null_freq_        = 0.0;
-      std::int64_t nonmcv_distinct_  = 0;   /* cached Σ bucket approx_ndv */
-      double       mcv_total_freq_   = 0.0; /* cached Σ mcv freq */
+      std::int64_t nonmcv_ndv_raw_   = 0;	/* header nonmcv_ndv_raw */
+      /* computed on first use, not by reset (): a probe that needs neither (an equality that hits
+       * an MCV, a range bound) does not pay a pass over every bucket and MCV */
+      void compute_aggregates () const noexcept;
+      mutable bool         aggregates_ready_ = false;
+      mutable std::int64_t nonmcv_distinct_  = 0;   /* cached Σ bucket approx_ndv */
+      mutable double       mcv_total_freq_   = 0.0; /* cached Σ mcv freq */
 
   };
 
+  /*
+   * string_key_size_for_column () - trailing-space normalization contract for string histogram keys
+   *   column_type(in) : DB_TYPE of the COLUMN the histogram describes (not the value's own type)
+   *   s(in)           : value bytes (may be NULL)
+   *   size(in)        : byte size of s
+   *   return          : byte size to key on
+   *
+   * Shared by the sampler (server side: stored MCV/bucket values and HLL hashes) and the planner
+   * probe (client side: constant keys), so both sides can only ever agree. Keyed on the column
+   * type because heap CHAR values are padded to the column precision and SQL CHAR comparison
+   * ignores trailing spaces -- the padding carries no information and is dropped. VARCHAR bytes
+   * are kept verbatim: under the default ignore_trailing_space=no the executor compares them
+   * exactly, so 'a' and 'a ' are distinct values and must stay distinct MCVs. The value's own
+   * type must NOT decide this: the type checker leaves a CHAR literal compared to a VARCHAR
+   * column as CHAR, so a probe keyed on the literal's type would strip what the sampler kept
+   * (CBRD-27251).
+   */
+  inline int
+  string_key_size_for_column (DB_TYPE column_type, const char *s, int size)
+  {
+    if (column_type == DB_TYPE_CHAR && s != NULL)
+      {
+	while (size > 0 && s[size - 1] == ' ')
+	  {
+	    size--;
+	  }
+      }
+    return size;
+  }
 
 } // namespace hist
 

@@ -33,6 +33,7 @@ package com.cubrid.plcsql.predefined.sp;
 import com.cubrid.jsp.Server;
 import com.cubrid.jsp.SysParam;
 import com.cubrid.jsp.context.Context;
+import com.cubrid.jsp.jdbc.CUBRIDServerSideConnection;
 import com.cubrid.jsp.jdbc.CUBRIDServerSideStatement;
 import com.cubrid.jsp.value.DateTimeParser;
 import com.cubrid.jsp.value.NumericValue;
@@ -279,7 +280,14 @@ public class SpLib {
         throw new PROGRAM_ERROR(); // unreachable
     }
 
+    // classes without a line offset call this, including the ones compiled before it was added
     public static List<CodeRangeMarker> buildCodeRangeMarkerList(String markers) {
+        return buildCodeRangeMarkerList(markers, 0);
+    }
+
+    // lineOffset(in): lines before the code of the user.
+    //   A line before it has no position, and the error is reported without one.
+    public static List<CodeRangeMarker> buildCodeRangeMarkerList(String markers, int lineOffset) {
 
         String[] split = markers.split(" ");
         assert split[0].length() == 0 && split[1].charAt(0) == '(';
@@ -299,12 +307,13 @@ public class SpLib {
                 stackHeight++;
                 String[] split2 = s.substring(1).split(",");
                 assert split2.length == 3;
-                ret.add(
-                        new CodeRangeMarker(
-                                true,
-                                Integer.parseInt(split2[0]),
-                                Integer.parseInt(split2[1]),
-                                Integer.parseInt(split2[2])));
+                int plcLine = Integer.parseInt(split2[1]) - lineOffset;
+                int plcColumn = Integer.parseInt(split2[2]);
+                if (plcLine <= 0) {
+                    plcLine = -1;
+                    plcColumn = -1;
+                }
+                ret.add(new CodeRangeMarker(true, Integer.parseInt(split2[0]), plcLine, plcColumn));
             } else {
                 // ending marker of the form ')<java-line>'
                 stackHeight--;
@@ -437,6 +446,14 @@ public class SpLib {
 
     public static Object throwInvalidCursor(String msg) {
         throw new INVALID_CURSOR(msg);
+    }
+
+    // EXECUTE IMMEDIATE binds the USING values as IN only.
+    // conn is always the server-side default connection of the generated code.
+    // Stored procedures call this method by name, so keep its signature.
+    public static PreparedStatement prepareDynamicSql(Connection conn, String sql)
+            throws SQLException {
+        return ((CUBRIDServerSideConnection) conn).prepareStatementInOnlyBind(sql);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -4005,8 +4022,19 @@ public class SpLib {
     }
 
     public static BigDecimal convStringToNumeric(String e) {
-        if (e == null || e.length() == 0) {
+        if (e == null) {
             return null;
+        }
+
+        if (e.trim().length() == 0) {
+            // '' is NULL with oracle_style_empty_string. Otherwise an empty or whitespace-only
+            // string is NULL with numeric_empty_string_as_null, and 0 like the other numeric types
+            if ((e.length() == 0
+                            && Context.getSystemParameterBool(SysParam.ORACLE_STYLE_EMPTY_STRING))
+                    || Context.getSystemParameterBool(SysParam.NUMERIC_EMPTY_STRING_AS_NULL)) {
+                return null;
+            }
+            return NUMERIC_ZERO;
         }
 
         return strToBigDecimal(e);
@@ -4350,6 +4378,7 @@ public class SpLib {
     private static final Long LONG_ZERO = Long.valueOf(0L);
     private static final Float FLOAT_ZERO = Float.valueOf(0.0f);
     private static final Double DOUBLE_ZERO = Double.valueOf(0.0);
+    private static final BigDecimal NUMERIC_ZERO = BigDecimal.ZERO;
 
     // TODO: update the locale with the value got from the server
     private static final DateFormat DATE_FORMAT = new SimpleDateFormat("MM/dd/yyyy", Locale.US);

@@ -34,6 +34,7 @@ import static com.cubrid.plcsql.compiler.antlrgen.PlcParser.*;
 import static com.cubrid.plcsql.compiler.antlrgen.StaticSqlWithRecordsParser.*;
 
 import com.cubrid.jsp.data.ColumnInfo;
+import com.cubrid.jsp.data.CompileInfo;
 import com.cubrid.jsp.data.DBType;
 import com.cubrid.jsp.data.Dependency;
 import com.cubrid.jsp.value.DateTimeParser;
@@ -76,11 +77,24 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
     public final Set<Dependency> dependenciesOfStaticSql = new HashSet<>();
     public int dataAccessLevel = ServerConstants.SP_SQL_TYPE_NO_SQL;
 
-    public ParseTreeConverter(InstanceStore iStore, String spOwner, String compileSeqNo) {
+    public ParseTreeConverter(
+            InstanceStore iStore,
+            String spOwner,
+            String compileSeqNo,
+            int lineOffset,
+            List<String> correlationNames) {
         this.iStore = iStore;
         this.spOwner = Misc.getNormalizedText(spOwner);
         this.compileSeqNo = compileSeqNo;
+        this.lineOffset = lineOffset;
+        for (String n : correlationNames) {
+            this.correlationNames.add(Misc.getNormalizedText(n));
+        }
         this.sqlSerialNo = 1;
+    }
+
+    public List<CompileInfo.CorrelationUse> getCorrelationUses() {
+        return new ArrayList<>(correlationUses.values());
     }
 
     public void askServerSemanticQuestions() {
@@ -956,6 +970,10 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String fieldName = Misc.getNormalizedText(ctx.field);
 
+        if (ctx.COLON() != null) {
+            return visitCorrelationField(Misc.getNormalizedText(ctx.record), fieldName, ctx);
+        }
+
         try {
             ExprId record = visitNonFuncIdentifier(ctx.record);
             if (!isRecordId(record)) {
@@ -991,7 +1009,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                 semanticQuestions.put(ret, new ServerAPI.SerialOrNot(recordText));
                 return ret;
             } else {
-                throw e; // s007: undeclared id ...
+                throw hintColonForm(
+                        e, Misc.getNormalizedText(ctx.record), fieldName); // s007: undeclared id
             }
         }
     }
@@ -1379,7 +1398,23 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
             }
         }
 
+        boolean isCorrelationRecord =
+                isTriggerBlock()
+                        && symbolStack.getCurrentScope().level == SymbolStack.LEVEL_MAIN + 1
+                        && name.startsWith(CORRELATION_RECORD_PREFIX);
+        String correlationName = null;
+        if (isCorrelationRecord) {
+            // The engine declares the record of :OBJ as __TRSP_OBJ among the declarations of
+            // the procedure. The compiler keeps it under the name :OBJ instead. No PL/CSQL name
+            // has a colon, so a name written without one does not resolve to the record.
+            correlationName = name.substring(CORRELATION_RECORD_PREFIX.length());
+            name = CORRELATION_SYMBOL_PREFIX + correlationName;
+        }
+
         DeclVar ret = new DeclVar(ctx, name, ty, ctx.NOT() != null, val);
+        if (isCorrelationRecord) {
+            ret.isCorrelationName = correlationNames.contains(correlationName);
+        }
         symbolStack.putDecl(name, ret);
 
         checkRedefinitionOfUsedName(name, ctx);
@@ -2550,8 +2585,9 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                 new StmtExecImme(
                         ctx, level, dynSql, intoTargetList, usedExprList, getSqlSerialNo());
         if (loopOptimizables != null) {
-            if (dynSql instanceof ExprStr) {
-                // only when it is a fixed string.
+            if (dynSql instanceof ExprStr
+                    && !patternExecutePrepared.matcher(((ExprStr) dynSql).val).find()) {
+                // only when it is a fixed string, and not EXECUTE of a statement prepared by name
                 loopOptimizables.sqlUses.add(ret);
             }
         }
@@ -2657,6 +2693,20 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
             "^[A-Za-z_\uAC00-\uD7A3][A-Za-z_0-9\uAC00-\uD7A3]*$"; // \uAC00-\uD7A3: Korean
     private static Pattern patternId = Pattern.compile(regexId);
 
+    private static final String regexBlockComment = "/\\*.*?\\*/"; // /* ... */, including a hint
+    private static final String regexLineComment =
+            "(?:--|//)[^\\n]*(?:\\n|$)"; // -- or // to the end of the line
+
+    private static final Pattern patternExecutePrepared =
+            Pattern.compile(
+                    "^(?:\\s++|"
+                            + regexBlockComment
+                            + "|"
+                            + regexLineComment
+                            + ")*+"
+                            + "execute\\b",
+                    Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+
     private static final int ID_LEN_MAX = 222; // see User Manual
 
     private static final BigInteger UINT_LITERAL_MAX =
@@ -2752,6 +2802,80 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
     private final String spOwner;
     private final String compileSeqNo;
 
+    // lines before the code of the user, subtracted from a line written in a message
+    private final int lineOffset;
+
+    // correlation names of a trigger given by the request, in upper case
+    private final Set<String> correlationNames = new HashSet<>();
+    // fields of the correlation names that are read, keyed by "NAME.FIELD"
+    private final LinkedHashMap<String, CompileInfo.CorrelationUse> correlationUses =
+            new LinkedHashMap<>();
+
+    private static boolean isCorrelationName(Decl decl) {
+        return decl instanceof DeclVar && ((DeclVar) decl).isCorrelationName;
+    }
+
+    // prefix the engine puts on the record of a correlation name, such as __TRSP_OBJ
+    private static final String CORRELATION_RECORD_PREFIX = "__TRSP_";
+    // prefix of the name the compiler keeps the record under, such as :OBJ.
+    // Misc.getJavaName() gives its name in the Java code
+    private static final String CORRELATION_SYMBOL_PREFIX = ":";
+
+    // The engine gives a line offset only for the procedure of a trigger block.
+    private boolean isTriggerBlock() {
+        return lineOffset > 0;
+    }
+
+    // :NAME.FIELD reads a field of the correlation name NAME of a trigger. The bare NAME is
+    // an ordinary name. A colon on another name is refused, as Oracle does.
+    private ExprField visitCorrelationField(String name, String field, ParserRuleContext ctx) {
+        if (!isTriggerBlock()) {
+            throw new SemanticError(
+                    Misc.getLineColumnOf(ctx),
+                    ":"
+                            + name
+                            + " is not a correlation name. Only a trigger block has them."
+                            + " A record is written without the colon, such as "
+                            + name
+                            + "."
+                            + field);
+        }
+
+        ExprId record;
+        try {
+            record = visitNonFuncIdentifier(CORRELATION_SYMBOL_PREFIX + name, ctx);
+        } catch (UndeclaredId e) {
+            throw new SemanticError(
+                    Misc.getLineColumnOf(ctx),
+                    ":" + name + " is not a correlation name of this trigger");
+        }
+        noteCorrelationField(record, field);
+        return new ExprField(ctx, record, field);
+    }
+
+    // A trigger block that writes NEW.QTY for a correlation name is told to write :NEW.QTY.
+    // The names are known only when the block is checked, which comes first.
+    private UndeclaredId hintColonForm(UndeclaredId e, String record, String field) {
+        if (!correlationNames.contains(record)) {
+            return e;
+        }
+        return new UndeclaredId(
+                e.line,
+                e.column,
+                e.getMessage()
+                        + ". A correlation name is written with a colon, such as :"
+                        + record
+                        + "."
+                        + field);
+    }
+
+    private void noteCorrelationField(ExprId record, String field) {
+        if (isCorrelationName(record.decl)) {
+            String n = record.decl.name().substring(CORRELATION_SYMBOL_PREFIX.length());
+            correlationUses.putIfAbsent(n + "." + field, new CompileInfo.CorrelationUse(n, field));
+        }
+    }
+
     private StmtLoop.LoopOptimizables loopOptimizables = null;
 
     private String spName;
@@ -2792,7 +2916,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                     Misc.getLineColumnOf(declCtx), // s068
                     String.format(
                             "name %s has already been used at line %d and column %d in the same declaration block",
-                            name, pos[0], pos[1]));
+                            name, pos[0] - lineOffset, pos[1]));
         }
     }
 
@@ -3050,6 +3174,14 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String hostExpr = Misc.getNormalizedText(s);
         hostExpr = hostExpr.replaceAll(" ", "");
+        if (hostExpr.startsWith(":")) {
+            hostExpr = hostExpr.substring(1);
+            String[] cs = hostExpr.split("\\.");
+            // The server keeps the colon only on :NAME.FIELD. It is read as a correlation field.
+            if (cs.length == 2) {
+                return visitCorrelationField(cs[0], cs[1], ctx);
+            }
+        }
         String[] split = hostExpr.split("\\.");
         if (split.length == 1) {
 
@@ -3057,7 +3189,12 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         } else if (split.length == 2) {
 
-            ExprId record = visitNonFuncIdentifier(split[0], ctx); // s432: undeclared id ...
+            ExprId record;
+            try {
+                record = visitNonFuncIdentifier(split[0], ctx); // s432: undeclared id ...
+            } catch (UndeclaredId e) {
+                throw hintColonForm(e, split[0], split[1]);
+            }
             if (!isRecordId(record)) {
                 throw new SemanticError(
                         Misc.getLineColumnOf(ctx), // s433

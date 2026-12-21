@@ -54,6 +54,7 @@
 #include "perf_monitor.h"
 #include "cas_sql_log2.h"
 #include "error_manager.h"
+#include "transaction_cl.h"
 #include "ddl_log.h"
 
 #include "cas.h"
@@ -62,9 +63,14 @@
 #include "cas_net_buf.h"
 #include "query_replace.h"
 #include "cas_execute.h"
+#include "network_interface_cl.h"
 #include "connection_support.hpp"
 #include "broker_process_size.h"
 #include "cas_ssl.h"
+#include "release_string.h"
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 static char cas_db_name[MAX_HA_DBINFO_LENGTH];
 static char cas_db_user[SRV_CON_DBUSER_SIZE];
@@ -108,16 +114,25 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_check_cas,			/* CAS_FC_CHECK_CAS */
   fn_make_out_rs,		/* CAS_FC_MAKE_OUT_RS */
   fn_get_generated_keys,	/* CAS_FC_GET_GENERATED_KEYS */
-  fn_lob_new,			/* CAS_FC_LOB_NEW */
-  fn_lob_write,			/* CAS_FC_LOB_WRITE */
-  fn_lob_read,			/* CAS_FC_LOB_READ */
+  fn_lobfile_new,		/* CAS_FC_LOBFILE_NEW */
+  fn_lobfile_write,		/* CAS_FC_LOBFILE_WRITE */
+  fn_lobfile_read,		/* CAS_FC_LOBFILE_READ */
   fn_end_session,		/* CAS_FC_END_SESSION */
   fn_get_row_count,		/* CAS_FC_GET_ROW_COUNT */
   fn_get_last_insert_id,	/* CAS_FC_GET_LAST_INSERT_ID */
   fn_prepare_and_execute,	/* CAS_FC_PREPARE_AND_EXECUTE */
   fn_cursor_close,		/* CAS_FC_CURSOR_CLOSE */
   fn_not_supported,		/* CAS_FC_GET_SHARD_INFO */
-  fn_set_cas_change_mode	/* CAS_FC_SET_CAS_CHANGE_MODE */
+  fn_set_cas_change_mode,	/* CAS_FC_SET_CAS_CHANGE_MODE */
+  fn_stream_send_data,		/* CAS_FC_STREAM_SEND_DATA */
+  fn_stream_end,		/* CAS_FC_STREAM_END */
+  fn_stream_init,		/* CAS_FC_STREAM_INIT */
+  fn_stream_abort,		/* CAS_FC_STREAM_ABORT */
+  fn_stream_read_open,		/* CAS_FC_STREAM_READ_OPEN */
+  fn_stream_read,		/* CAS_FC_STREAM_READ */
+  fn_stream_release,		/* CAS_FC_STREAM_RELEASE */
+  fn_stream_upload_release,	/* CAS_FC_STREAM_UPLOAD_RELEASE */
+  fn_stream_upload_hold		/* CAS_FC_STREAM_UPLOAD_HOLD */
 };
 
 static const char *server_func_name[] = {
@@ -155,23 +170,38 @@ static const char *server_func_name[] = {
   "check_cas",
   "fn_make_out_rs",
   "fn_get_generated_keys",
-  "fn_lob_new",
-  "fn_lob_write",
-  "fn_lob_read",
+  "fn_lobfile_new",
+  "fn_lobfile_write",
+  "fn_lobfile_read",
   "fn_end_session",
   "fn_get_row_count",
   "fn_get_last_insert_id",
   "fn_prepare_and_execute",
   "fn_cursor_close",
   "fn_get_shard_info",
-  "fn_set_cas_change_mode"
+  "fn_set_cas_change_mode",
+  "fn_stream_send_data",
+  "fn_stream_end",
+  "fn_stream_init",
+  "fn_stream_abort",
+  "fn_stream_read_open",
+  "fn_stream_read",
+  "fn_stream_release",
+  "fn_stream_upload_release",
+  "fn_stream_upload_hold"
 };
+
+static_assert (sizeof (server_fn_table) / sizeof (server_fn_table[0]) == CAS_FC_MAX - 1,
+	       "server_fn_table must have one entry per CAS function code");
+static_assert (sizeof (server_func_name) / sizeof (server_func_name[0]) == CAS_FC_MAX - 1,
+	       "server_func_name must have one entry per CAS function code");
 
 
 static void set_db_connection_info (void);
 static void clear_db_connection_info (void);
 static bool need_database_reconnect (void);
 static FN_RETURN process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOCKET srv_sock_fd);
+static void cas_apply_stmt_fail (int func_code, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 
 #if defined(WINDOWS)
 LONG WINAPI CreateMiniDump (struct _EXCEPTION_POINTERS *pException);
@@ -195,9 +225,14 @@ static void cas_post_db_connect (void *context, struct timeval *cas_start_time, 
 static void cas_cleanup_session (void);
 
 /* Protocol functions */
-static void cas_send_connect_reply_to_driver (T_CAS_PROTOCOL protocol, SOCKET client_sock_fd, char *cas_info);
+static void cas_send_connect_reply_to_driver (T_BROKER_VERSION protocol, SOCKET client_sock_fd, char *cas_info);
 static void cas_make_session_for_driver (char *out);
-static void cas_set_session_id (T_CAS_PROTOCOL protocol, char *session);
+static void cas_set_session_id (T_BROKER_VERSION protocol, char *session);
+static bool cas_check_session_renewed (SESSION_ID session_id);
+
+/* the session the driver asked for (cas_set_session_id ()); DB_EMPTY_SESSION if none */
+static SESSION_ID cas_requested_session_id = DB_EMPTY_SESSION;
+static char cas_requested_session_key[SERVER_SESSION_KEY_SIZE];
 
 #if defined(WINDOWS)
 int WINAPI
@@ -214,17 +249,7 @@ main (int argc, char *argv[])
   int res = 0;
 
 #if !defined(WINDOWS)
-  signal (SIGTERM, cas_sig_handler);
-  signal (SIGINT, cas_sig_handler);
-  signal (SIGSEGV, cas_sig_handler);
-  signal (SIGABRT, cas_sig_handler);
-  signal (SIGFPE, cas_sig_handler);
-  signal (SIGILL, cas_sig_handler);
-  signal (SIGBUS, cas_sig_handler);
-  signal (SIGSYS, cas_sig_handler);
-  signal (SIGUSR1, SIG_IGN);
-  signal (SIGPIPE, SIG_IGN);
-  signal (SIGXFSZ, SIG_IGN);
+  cas_register_signal_handlers ();
 #endif /* WINDOWS */
 
   if (cas_init () < 0)
@@ -237,7 +262,7 @@ main (int argc, char *argv[])
   program_name = argv[0];
   if (argc == 2 && strcmp (argv[1], "--version") == 0)
     {
-      printf ("%s\n", makestring (BUILD_NUMBER));
+      printf ("%s\n", rel_build_number ());
       return 0;
     }
 #else /* !WINDOWS */
@@ -261,24 +286,86 @@ main (int argc, char *argv[])
 }
 
 /* once-per-process initialization for the non-shard CAS (cub_cas).
- * invoked by cas_main_loop() before the request loop. */
+ * invoked by cas_main_loop() before the request loop.  the query replace rule segment is
+ * attached later, in ux_database_connect (), once the first DB connect has loaded the system
+ * parameters, so that its notifications reach the CAS error log. */
 static int
 cas_init_specific (void)
 {
-  /* attach to the query replace rule segment built by the broker.  a shard or CGW broker
-   * never publishes one (broker_shm.c leaves query_replace_shm_key at 0), so this is a
-   * no-op there.  the CAS_FOR_CGW guard is defensive: cas.c is built only into cub_cas. */
-#if !defined(CAS_FOR_CGW)
-  qr_init (shm_appl);
-#endif
+  ux_stmt_cache_lend_to_routines ();
   return 0;
+}
+
+/*
+ * cas_apply_stmt_fail - fail the reply of a request whose statement has to fail
+ *   return: none
+ *   func_code(in): function code of the request
+ *   net_buf(in/out): reply
+ *   req_info(in/out): request information
+ *
+ * Note: the engine may clear an error (lock timeout, interrupt, server down, deadlock victim) and still report
+ *       success, or report another error. The reply is replaced before the auto commit is decided, so that a
+ *       failed statement is rolled back instead of committed, and a server down still makes CAS reconnect.
+ *       A statement the server has already committed keeps its reply: it can no longer be rolled back.
+ *       Otherwise a statement that succeeded keeps its changes, so the transaction must not commit.
+ */
+static void
+cas_apply_stmt_fail (int func_code, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  int mark = er_stmt_fail_get ();
+
+  if (mark == NO_ERROR)
+    {
+      return;
+    }
+
+  if (ER_IS_SERVER_DOWN_ERROR (mark))
+    {
+      /* reconnect, also when the reply stands below */
+      as_info->reset_flag = TRUE;
+    }
+
+  /* batch and array execution report each query on its own */
+  if (func_code == CAS_FC_EXECUTE_BATCH || func_code == CAS_FC_EXECUTE_ARRAY)
+    {
+      return;
+    }
+
+  if (tran_was_latest_query_committed ())
+    {
+      /* the server committed the statement at the end of its execution (auto commit). A failure after that cannot
+       * undo it, so the reply stands; the error is only logged. See er_stmt_fail_forget_committed (). */
+      (void) er_stmt_fail_forget_committed ();
+      return;
+    }
+
+  if (err_info.err_indicator == DBMS_ERROR_INDICATOR && er_stmt_fail_is_reported_by (err_info.err_number))
+    {
+      return;
+    }
+
+  /* err_info is cleared for each request; net_buf->err_code is not the statement's result */
+  if (err_info.err_number == 0 && ux_executed_may_write ())
+    {
+      /* a statement that succeeded fails after its changes were made; see tran_stmt_fail_resolve () */
+      tran_set_rollback_required ();
+    }
+
+  (void) er_stmt_fail_raise ();
+  (void) ERROR_INFO_SET_FORCE (mark, DBMS_ERROR_INDICATOR);
+  NET_BUF_ERR_SET (net_buf);
+
+  if (req_info->need_auto_commit == TRAN_AUTOCOMMIT)
+    {
+      req_info->need_auto_commit = TRAN_AUTOROLLBACK;
+    }
 }
 
 static int
 cas_main (void)
 {
   CAS_MAIN_OPS ops = {
-    .init_specific = cas_init_specific,	/* attach query replace rule segment */
+    .init_specific = cas_init_specific,	/* lend the statement cache */
     .pre_db_connect = NULL,	/* No pre-connect processing for cas.c */
     .db_connect = cas_db_connect,
     .post_db_connect = cas_post_db_connect,
@@ -291,6 +378,9 @@ cas_main (void)
 
   return cas_main_loop (&ops);
 }
+
+static_assert (SERVER_SESSION_KEY_SIZE + sizeof (SESSION_ID) + SESSION_SECRET_SIZE == DRIVER_SESSION_SIZE,
+	       "server session key + session id + session secret must be exactly the driver session id size");
 
 static void
 cas_make_session_for_driver (char *out)
@@ -305,19 +395,22 @@ cas_make_session_for_driver (char *out)
   session = htonl (session);
   memcpy (out + size, &session, sizeof (SESSION_ID));
   size += sizeof (SESSION_ID);
-  memset (out + size, 0, DRIVER_SESSION_SIZE - size);
+  memcpy (out + size, db_get_session_secret (), SESSION_SECRET_SIZE);
 }
 
 static void
-cas_set_session_id (T_CAS_PROTOCOL protocol, char *session)
+cas_set_session_id (T_BROKER_VERSION protocol, char *session)
 {
   SESSION_ID id = DB_EMPTY_SESSION;
 
   if (DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (protocol, PROTOCOL_V3))
     {
-      id = *(SESSION_ID *) (session + 8);
+      id = *(SESSION_ID *) (session + SERVER_SESSION_KEY_SIZE);
       id = ntohl (id);
+      cas_requested_session_id = id;
+      memcpy (cas_requested_session_key, session, SERVER_SESSION_KEY_SIZE);
       db_set_server_session_key (session);
+      db_set_session_secret (session + SERVER_SESSION_KEY_SIZE + sizeof (SESSION_ID));
       db_set_session_id (id);
       cas_log_write_and_end (0, false, "session id for connection %u", id);
     }
@@ -326,15 +419,18 @@ cas_set_session_id (T_CAS_PROTOCOL protocol, char *session)
       /* always create new session for old drivers */
       char key[] =
 	{ (char) 0xFF, (char) 0xFF, (char) 0xFF, (char) 0xFF, (char) 0xFF, (char) 0xFF, (char) 0xFF, (char) 0xFF };
+      char secret[SESSION_SECRET_SIZE] = { 0 };
 
       cas_log_write_and_end (0, false, "session id (old protocol) for connection 0");
+      cas_requested_session_id = DB_EMPTY_SESSION;
       db_set_server_session_key (key);
+      db_set_session_secret (secret);
       db_set_session_id (DB_EMPTY_SESSION);
     }
 }
 
 static void
-cas_send_connect_reply_to_driver (T_CAS_PROTOCOL protocol, SOCKET client_sock_fd, char *cas_info)
+cas_send_connect_reply_to_driver (T_BROKER_VERSION protocol, SOCKET client_sock_fd, char *cas_info)
 {
   char msgbuf[CAS_CONNECTION_REPLY_SIZE + 8];
   char *p = msgbuf;
@@ -394,6 +490,16 @@ cas_db_connect (SOCKET client_sock_fd, const char *db_name, const char *db_user,
   int err_code;
   char *db_err_msg = NULL;
   err_code = ux_database_connect ((char *) db_name, (char *) db_user, (char *) db_passwd, &db_err_msg);
+  if (err_code >= 0)
+    {
+      /* give the client the state it had in its session; a login user that cannot be given back refuses the
+       * connection, rather than run the client as another user */
+      err_code = ux_restore_session_state (cas_check_session_renewed (db_get_session_id ()));
+      if (err_code < 0)
+	{
+	  db_err_msg = strdup (err_info.err_string);
+	}
+    }
   if (err_code < 0)
     {
       char msg_buf[LINE_MAX];
@@ -442,8 +548,47 @@ cas_post_db_connect (void *context, struct timeval *cas_start_time, int shm_as_i
 
   cas_log_write_and_end (0, false, "connect db %s@%s user %s url %s" " session id %u", as_info->database_name,
 			 as_info->database_host, db_user, url, session_id);
+}
 
-  ux_set_default_setting ();
+/*
+ * cas_check_session_renewed () - log it when the client did not get the session it asked for
+ *
+ * return : true if the client reconnected to its session
+ * session_id (in) : the session the client got
+ */
+static bool
+cas_check_session_renewed (SESSION_ID session_id)
+{
+  const char *reason;
+
+  if (cas_requested_session_id == DB_EMPTY_SESSION)
+    {
+      return false;
+    }
+
+  if (cas_requested_session_id == session_id
+      && memcmp (cas_requested_session_key, db_get_server_session_key (), SERVER_SESSION_KEY_SIZE) == 0)
+    {
+      return true;
+    }
+
+  /* the key changes when the server restarts; the driver may also have connected to another server (HA) */
+  if (memcmp (cas_requested_session_key, db_get_server_session_key (), SERVER_SESSION_KEY_SIZE) != 0)
+    {
+      reason = "server restarted or changed";
+    }
+  else
+    {
+      reason = "expired or rejected";
+    }
+
+  cas_log_write_and_end (0, false, "session renewed: %u -> %u (%s)", cas_requested_session_id, session_id, reason);
+
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_SES_SESSION_RENEWED, 3, cas_requested_session_id, session_id,
+	  reason);
+  er_clear ();
+
+  return false;
 }
 
 typedef struct
@@ -465,9 +610,28 @@ cas_cleanup_session (void)
 	}
     }
 
+  if (cas_shutdown_signo || cas_main_fn_ret == FN_KEEP_SESS)
+    {
+      /* the client may go on in another CAS: its session keeps the locators this CAS gave it */
+      (void) internal_lob_locator_hand_over_issued ();
+    }
+
+  if (cas_shutdown_signo)
+    {
+      /*
+       * Shutting down due to a signal.
+       * Leaves the server-side session intact so the client can restore it upon 
+       * reconnecting to another CAS; cas_final() disconnects without sending 
+       * a session termination request to the server.
+       */
+      return;
+    }
+
   if (cas_main_fn_ret != FN_KEEP_SESS)
     {
       ux_end_session ();
+      /* the server session, and with it any stream session it held, is gone */
+      ux_stream_reset ();
     }
 
   if (is_xa_prepared ())
@@ -499,8 +663,6 @@ shard_cas_main (void)
 
   bool is_first = true;
 
-  prev_cas_info[CAS_INFO_STATUS] = CAS_INFO_RESERVED_DEFAULT;
-
   net_buf_init (&net_buf, cas_get_client_version ());
   net_buf.data = (char *) MALLOC (SHARD_NET_BUF_ALLOC_SIZE);
   if (net_buf.data == NULL)
@@ -525,6 +687,16 @@ conn_retry:
       do
 	{
 	  SLEEP_SEC (1);
+	  /*
+	   * Waits for the RESTART/STOP status set on our slot by the broker to clear.
+	   * Because sleep() returns early upon receiving a signal, we must check for 
+	   * shutdown signals here; otherwise, the wait will simply resume and the 
+	   * shutdown request will be ignored without being acted on.
+	   */
+	  if (cas_shutdown_signo)
+	    {
+	      cas_final ();	/* does not return */
+	    }
 	}
       while (as_info->uts_status == UTS_STATUS_RESTART || as_info->uts_status == UTS_STATUS_STOP);
     }
@@ -558,7 +730,6 @@ conn_retry:
 
   if (as_info->reset_flag == TRUE)
     {
-      cas_log_debug (ARG_FILE_LINE, "main: set reset_flag");
       cas_set_db_connect_status (-1);	/* DB_CONNECTION_STATUS_RESET */
       as_info->reset_flag = FALSE;
     }
@@ -586,6 +757,15 @@ conn_retry:
     as_info->uts_status = UTS_STATUS_IDLE;
 
   conn_proxy_retry:
+    /*
+     * Both retry branches below sleep and jump back here. Without this check,
+     * a shutdown signal arriving while the proxy is unreachable would be ignored.
+     */
+    if (cas_shutdown_signo)
+      {
+	cas_final ();		/* does not return */
+      }
+
     net_timeout_set (NET_DEFAULT_TIMEOUT);
 
 #if defined(WINDOWS)
@@ -658,8 +838,10 @@ conn_retry:
 	cas_log_error_handler_begin ();
 	fn_ret = FN_KEEP_CONN;
 	as_info->con_status = CON_STATUS_OUT_TRAN;
+	/* keeping a session was decided for the previous connection's session, do not carry it over */
+	db_set_keep_session (false);
 
-	while (fn_ret == FN_KEEP_CONN)
+	while (fn_ret == FN_KEEP_CONN && !cas_shutdown_signo)
 	  {
 #if !defined(WINDOWS)
 	    signal (SIGUSR1, query_cancel);
@@ -681,8 +863,6 @@ conn_retry:
 	/* This is a only use in proxy-cas internal message */
 	req_info.client_version = CAS_PROTO_CURRENT_VER;
 
-	prev_cas_info[CAS_INFO_STATUS] = CAS_INFO_RESERVED_DEFAULT;
-
 	if (as_info->cur_statement_pooling)
 	  {
 	    hm_srv_handle_free_all (true);
@@ -693,12 +873,13 @@ conn_retry:
 	    ux_end_tran (CCI_TRAN_ROLLBACK, false, true);
 	  }
 
-	if (fn_ret != FN_KEEP_SESS)
+	/* On a shutdown signal, keep the session on the server alone. See cas_cleanup_session (). */
+	if (fn_ret != FN_KEEP_SESS && !cas_shutdown_signo)
 	  {
 	    ux_end_session ();
 	  }
 
-	if (as_info->reset_flag == TRUE || is_xa_prepared ())
+	if ((as_info->reset_flag == TRUE || is_xa_prepared ()) && !cas_shutdown_signo)
 	  {
 	    ux_database_shutdown (true);
 	    as_info->reset_flag = FALSE;
@@ -712,7 +893,7 @@ conn_retry:
 #endif /* WINDOWS */
 
 	cas_log_write_and_end (0, true, "disconnect");
-	cas_log_write2 (sql_log2_get_filename ());
+	cas_log_write2 ("%s", sql_log2_get_filename ());
 	cas_log_write_and_end (0, false, "STATE idle");
 	cas_log_close (true);
 	cas_slow_log_close ();
@@ -723,7 +904,7 @@ conn_retry:
 #endif /* WINDOWS */
 	CLOSE_SOCKET (proxy_sock_fd);
 
-	if (restart_is_needed ())
+	if (restart_is_needed () || cas_shutdown_signo)
 	  {
 	    cas_final ();
 	    return 0;
@@ -769,6 +950,12 @@ cas_init ()
 
   /* Set database shutdown callback for cas.c specific implementation */
   cas_set_database_shutdown_callback (ux_database_shutdown);
+
+  /*
+   * Registered unconditionally: a shard CAS must notice a shutdown request while
+   * waiting on the server, just as a CAS does.
+   */
+  css_register_abort_server_wait_fn (cas_abort_server_wait);
 
   if (cas_shard_flag == OFF)
     {
@@ -864,6 +1051,8 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
   int con_status_to_restore, old_con_status;
   T_SERVER_FUNC server_fn;
   FN_RETURN fn_ret = FN_KEEP_CONN;
+  bool func_code_unknown;
+  ER_STMT_FAIL_MARK stmt_fail_saved;
 
   error_info_clear ();
   init_msg_header (&client_msg_header);
@@ -909,7 +1098,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	    {
 	      cas_log_msg = "COMMUNICATION ERROR net_read_header()";
 	    }
-	  cas_log_write_and_end (0, true, cas_log_msg);
+	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	  return fn_ret;
 	}
       else
@@ -969,7 +1158,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	  if (as_info->reset_flag)
 	    {
 	      cas_log_msg = "RESET";
-	      cas_log_write_and_end (0, true, cas_log_msg);
+	      cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	      fn_ret = FN_KEEP_SESS;
 	      db_set_keep_session (true);
 	    }
@@ -982,7 +1171,11 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 
 	  if (cas_log_msg == NULL)
 	    {
-	      if (is_net_timed_out ())
+	      if (cas_shutdown_signo)
+		{
+		  cas_log_msg = "SHUTDOWN REQUESTED";
+		}
+	      else if (is_net_timed_out ())
 		{
 		  if (as_info->reset_flag == TRUE)
 		    {
@@ -998,15 +1191,19 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 		  cas_log_msg = "COMMUNICATION ERROR net_read_header()";
 		}
 	    }
-	  cas_log_write_and_end (0, true, cas_log_msg);
+	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	  return fn_ret;
 	}
     }
 
 #if !defined(WINDOWS)
   /* Before start to execute a new request, try to reset a previous interrupt request we might have. The interrupt
-   * request arrived too late to interrupt the previous request and still remains. */
-  db_set_interrupt (0);
+   * request arrived too late to interrupt the previous request and still remains. Not while an upload is open: the
+   * statement is still running, and the stream's next request carries the interrupt to the server, which ends it. */
+  if (!ux_stream_is_open ())
+    {
+      db_set_interrupt (0);
+    }
 #endif /* !WINDOWS */
 
   if (cas_shard_flag == ON)
@@ -1050,7 +1247,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
       return FN_CLOSE_CONN;
     }
 
-  if (func_code <= 0 || func_code >= CAS_FC_MAX)
+  if (func_code <= 0 || func_code >= CAS_FC_PROBE_MAX)
     {
       FREE_MEM (argv);
       FREE_MEM (read_msg);
@@ -1058,6 +1255,8 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 		       CAS_ERROR_INDICATOR, CAS_ER_COMMUNICATION, NULL);
       return FN_CLOSE_CONN;
     }
+  /* a code a later release adds: answered as not implemented, and it does no work in the transaction */
+  func_code_unknown = (func_code >= CAS_FC_MAX);
 
   /* PROTOCOL_V2 is used only 9.0.0 */
   if (DOES_CLIENT_MATCH_THE_PROTOCOL (req_info->client_version, PROTOCOL_V2))
@@ -1075,9 +1274,12 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	}
     }
 
+  ux_stream_note_status_before (is_first_request ? CON_STATUS_OUT_TRAN
+				: (con_status_before_check_cas != -1 ? con_status_before_check_cas : old_con_status));
+
   con_status_to_restore = -1;
 
-  if (FUNC_NEEDS_RESTORING_CON_STATUS (func_code))
+  if (FUNC_NEEDS_RESTORING_CON_STATUS (func_code) || ux_stream_finds_no_upload (func_code) || func_code_unknown)
     {
       if (is_first_request == true)
 	{
@@ -1105,25 +1307,19 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
       con_status_before_check_cas = -1;
     }
 
-  strcpy (as_info->log_msg, server_func_name[func_code - 1]);
-
-  server_fn = server_fn_table[func_code - 1];
-
-  if (prev_cas_info[CAS_INFO_STATUS] != CAS_INFO_RESERVED_DEFAULT)
+  if (func_code_unknown)
     {
-      assert (prev_cas_info[CAS_INFO_STATUS] == client_msg_header.info_ptr[CAS_INFO_STATUS]);
-#if defined (PROTOCOL_EXTENDS_DEBUG)	/* for debug cas <-> JDBC info */
-      if (prev_cas_info[CAS_INFO_STATUS] != client_msg_header.info_ptr[CAS_INFO_STATUS])
-	{
-	  cas_log_debug (ARG_FILE_LINE,
-			 "[%d][PREV : %d, RECV : %d], " "[preffunc : %d, recvfunc : %d], [REQ: %d, REQ: %d], "
-			 "[JID : %d] \n", func_code - 1, prev_cas_info[CAS_INFO_STATUS],
-			 client_msg_header.info_ptr[CAS_INFO_STATUS], prev_cas_info[CAS_INFO_RESERVED_1],
-			 client_msg_header.info_ptr[CAS_INFO_RESERVED_1], prev_cas_info[CAS_INFO_RESERVED_2],
-			 client_msg_header.info_ptr[CAS_INFO_RESERVED_2],
-			 client_msg_header.info_ptr[CAS_INFO_RESERVED_3]);
-	}
-#endif /* end for debug */
+      strcpy (as_info->log_msg, "fn_not_supported");
+      server_fn = fn_not_supported;
+    }
+  else
+    {
+      strcpy (as_info->log_msg, server_func_name[func_code - 1]);
+      server_fn = server_fn_table[func_code - 1];
+    }
+  if (!func_code_unknown && !ux_stream_admits_request (func_code))
+    {
+      server_fn = fn_stream_refused;
     }
 
   req_info->need_auto_commit = TRAN_NOT_AUTOCOMMIT;
@@ -1153,10 +1349,32 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 
   as_info->fn_status = FN_STATUS_BUSY;
 
+  if (cas_shard_flag == OFF && func_code != CAS_FC_SET_DB_PARAMETER)
+    {
+      ux_end_resend_window ();
+    }
+
   net_buf->client_version = req_info->client_version;
   set_hang_check_time ();
+  er_stmt_fail_begin (&stmt_fail_saved);
+  ux_reset_executed ();
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
+  if (fn_ret == FN_KEEP_CONN)
+    {
+      cas_apply_stmt_fail (func_code, net_buf, req_info);
+    }
+  er_stmt_fail_end (&stmt_fail_saved);
   set_hang_check_time ();
+  if (err_info.err_number == CAS_ER_STMT_POOLING)
+    {
+      /* a compilation went stale: the ones the statement cache keeps may have too */
+      hm_stmt_cache_clear ();
+    }
+
+  if (cas_shard_flag == OFF && ux_is_database_connected ())
+    {
+      ux_record_session_restore ();
+    }
 
   /* set back original utype for enum, date-time, JSON */
   if (DOES_CLIENT_MATCH_THE_PROTOCOL (req_info->client_version, PROTOCOL_V2))
@@ -1179,9 +1397,15 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
       ux_set_utype_for_json (CCI_U_TYPE_JSON);
     }
 
-  cas_log_debug (ARG_FILE_LINE, "process_request: %s() err_code %d", server_func_name[func_code - 1],
-		 err_info.err_number);
+  if (con_status_to_restore != -1)
+    {
+      CON_STATUS_LOCK (as_info, CON_STATUS_LOCK_CAS);
+      as_info->con_status = con_status_to_restore;
+      CON_STATUS_UNLOCK (as_info, CON_STATUS_LOCK_CAS);
+    }
 
+  /* an upload given up leaves nothing in the transaction */
+  con_status_to_restore = ux_stream_status_to_restore ();
   if (con_status_to_restore != -1)
     {
       CON_STATUS_LOCK (as_info, CON_STATUS_LOCK_CAS);
@@ -1288,19 +1512,16 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
       cas_msg_header.info_ptr[CAS_INFO_ADDITIONAL_FLAG] |=
 	(as_info->cci_default_autocommit & CAS_INFO_FLAG_MASK_AUTOCOMMIT);
 
+      /* init_msg_header () leaves it at 0 */
+      if (ux_stream_is_open ())
+	{
+	  cas_msg_header.info_ptr[CAS_INFO_ADDITIONAL_FLAG] |= CAS_INFO_FLAG_MASK_STREAM_OPEN;
+	}
+
       if (cas_shard_flag == ON)
 	{
 	  cas_msg_header.info_ptr[CAS_INFO_ADDITIONAL_FLAG] &= ~CAS_INFO_FLAG_MASK_FORCE_OUT_TRAN;
 	}
-#if defined (PROTOCOL_EXTENDS_DEBUG)	/* for debug cas<->jdbc info */
-      cas_msg_header.info_ptr[CAS_INFO_RESERVED_1] = func_code - 1;
-      cas_msg_header.info_ptr[CAS_INFO_RESERVED_2] = as_info->num_requests_received % 128;
-      prev_cas_info[CAS_INFO_STATUS] = cas_msg_header.info_ptr[CAS_INFO_STATUS];
-      prev_cas_info[CAS_INFO_RESERVED_1] = cas_msg_header.info_ptr[CAS_INFO_RESERVED_1];
-      prev_cas_info[CAS_INFO_RESERVED_2] = cas_msg_header.info_ptr[CAS_INFO_RESERVED_2];
-#endif /* end for debug */
-
-
 
       *(cas_msg_header.msg_body_size_ptr) = htonl (net_buf->data_size);
       memcpy (net_buf->data, cas_msg_header.msg_body_size_ptr, NET_BUF_HEADER_MSG_SIZE);
@@ -1334,7 +1555,6 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
       ((as_info->con_status != CON_STATUS_IN_TRAN && as_info->num_holdable_results < 1
 	&& as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO) || (cas_get_db_connect_status () == -1)))
     {
-      cas_log_debug (ARG_FILE_LINE, "process_request: reset_flag && !CON_STATUS_IN_TRAN");
       fn_ret = FN_KEEP_SESS;
       db_set_keep_session (true);
       goto exit_on_end;
@@ -1420,7 +1640,6 @@ net_read_process (SOCKET proxy_sock_fd, MSG_HEADER * client_msg_header, T_REQ_IN
 
 	      if (restart_is_needed ())
 		{
-		  cas_log_debug (ARG_FILE_LINE, "net_read_process: " "restart_is_needed()");
 		  ret_value = -1;
 		  break;
 		}
@@ -1579,8 +1798,6 @@ set_db_connection_info (void)
 
   strncpy (cas_db_passwd, as_info->database_passwd, SRV_CON_DBPASSWD_SIZE - 1);
   cas_db_passwd[SRV_CON_DBPASSWD_SIZE - 1] = '\0';
-
-  cas_log_debug (ARG_FILE_LINE, "db_name %s db_user %s", cas_db_name, cas_db_user);
 }
 
 static void

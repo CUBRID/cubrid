@@ -24,6 +24,7 @@
 
 #include "config.h"
 #include <stdio.h>
+#include <vector>
 
 #include "json_builder.h"
 #include "query_dump.h"
@@ -39,6 +40,10 @@
 #include "xasl.h"
 #include "xasl_aggregate.hpp"
 #include "xasl_predicate.hpp"
+#if defined (SERVER_MODE) || defined (SA_MODE)
+#include "expr_compile.h"
+#include "query_opfunc.h"
+#endif
 #include "subquery_cache.h"
 #include "query_hash_join.h"
 #include "memoize.hpp"
@@ -56,7 +61,7 @@ enum
 #define HASH_NUMBER 128
 
 #define HAVE_SUBQUERY_PROC(xasl_p) \
-  ((xasl_p)->type != MERGELIST_PROC && (xasl_p)->type != HASHJOIN_PROC && (xasl_p)->type != UNION_PROC \
+  ((xasl_p)->type != MERGELIST_PROC && (xasl_p)->type != UNION_PROC \
    && (xasl_p)->type != INTERSECTION_PROC && (xasl_p)->type != DIFFERENCE_PROC)
 
 typedef struct qdump_xasl_check_node QDUMP_XASL_CHECK_NODE;
@@ -74,7 +79,7 @@ static bool qdump_print_db_value_array (DB_VALUE ** array, int cnt);
 static bool qdump_print_column (const char *title_p, int col_count, int *column_p);
 static bool qdump_print_list_merge_info (QFILE_LIST_MERGE_INFO * ptr);
 static bool qdump_print_merge_list_proc_node (MERGELIST_PROC_NODE * ptr);
-static bool qdump_print_hashjoin_proc_node (HASHJOIN_PROC_NODE * ptr);
+static bool qdump_print_hashbuild_proc_node (HASHBUILD_PROC_NODE * ptr);
 static bool qdump_print_update_proc_node (UPDATE_PROC_NODE * ptr);
 static bool qdump_print_delete_proc_node (DELETE_PROC_NODE * ptr);
 static bool qdump_print_insert_proc_node (INSERT_PROC_NODE * ptr);
@@ -111,7 +116,6 @@ static bool qdump_print_value_type_addr (REGU_VARIABLE * value);
 static bool qdump_print_oid (OID * oidptr);
 static bool qdump_print_predicate (PRED_EXPR * predptr);
 static const char *qdump_relation_operator_string (int op);
-static const char *qdump_arith_operator_string (OPERATOR_TYPE opcode);
 static bool qdump_print_arith_expression (ARITH_TYPE * arith_p);
 static bool qdump_print_aggregate_expression (AGGREGATE_TYPE * aggptr);
 static bool qdump_print_arith (int type, void *ptr);
@@ -124,11 +128,9 @@ static QDUMP_XASL_CHECK_NODE *qdump_find_check_node_for (XASL_NODE * xasl,
 static void qdump_check_node (XASL_NODE * xasl, QDUMP_XASL_CHECK_NODE * chk_nodes[HASH_NUMBER]);
 static int qdump_print_inconsistencies (QDUMP_XASL_CHECK_NODE * chk_nodes[HASH_NUMBER]);
 #endif /* CUBRID_DEBUG */
-static const char *qdump_hashjoin_type_string (HASH_METHOD hash_method);
-static void qdump_print_hashjoin_stats_text (FILE * fp, xasl_node * xasl_p, int indent);
-static void qdump_print_hashjoin_stats_json (xasl_node * xasl_p, trace_json_t * parent);
 static void qdump_print_px_subquery_stats_json (parallel_query_execute::query_executor * px_executor,
 						trace_json_t * parent);
+static void qdump_print_px_subquery_stats_text (FILE * fp, parallel_query_execute::query_executor * px_executor);
 
 /*
  * qdump_print_xasl_type () -
@@ -166,8 +168,8 @@ qdump_print_xasl_type (XASL_NODE * xasl_p)
     case MERGELIST_PROC:
       type_string_p = "mergelist_proc";
       break;
-    case HASHJOIN_PROC:
-      type_string_p = "hashjoin_proc";
+    case HASHBUILD_PROC:
+      type_string_p = "hashbuild_proc";
       break;
     case UPDATE_PROC:
       type_string_p = "update_proc";
@@ -315,23 +317,10 @@ qdump_print_merge_list_proc_node (MERGELIST_PROC_NODE * node_p)
 }
 
 static bool
-qdump_print_hashjoin_proc_node (HASHJOIN_PROC_NODE * node_p)
+qdump_print_hashbuild_proc_node (HASHBUILD_PROC_NODE * node_p)
 {
-  /* outer */
-  fprintf (foutput, "[outer xasl:%p]", node_p->outer.xasl);
-  fprintf (foutput, "\n	regu_list_pred:");
-  qdump_print_regu_variable_list (node_p->outer.regu_list_pred);
-  fprintf (foutput, "\n");
-
-  /* inner */
-  fprintf (foutput, "[inner xasl:%p]", node_p->inner.xasl);
-  fprintf (foutput, "\n	regu_list_pred:");
-  qdump_print_regu_variable_list (node_p->inner.regu_list_pred);
-  fprintf (foutput, "\n");
-
-  qdump_print_list_merge_info (&node_p->merge_info);
-  fprintf (foutput, "\n");
-
+  fprintf (foutput, "[key_cnt:%d][join_type:%d][swapped:%d]\n", node_p->key_cnt, (int) node_p->join_type,
+	   node_p->swapped ? 1 : 0);
   return true;
 }
 
@@ -462,6 +451,8 @@ qdump_target_type_string (TARGET_TYPE type)
       return "method";
     case TARGET_DBLINK:
       return "dblink";
+    case TARGET_HASH_PROBE:
+      return "hash_probe";
     default:
       return "undefined";
     }
@@ -513,6 +504,10 @@ qdump_print_access_spec (ACCESS_SPEC_TYPE * spec_list_p)
   if (spec_list_p->flags & ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
     {
       fprintf (foutput, ",no_parallel_scan");
+    }
+  if (spec_list_p->flags & ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN)
+    {
+      fprintf (foutput, ",bitmap_heap_scan");
     }
 
   if (IS_ANY_INDEX_ACCESS (spec_list_p->access))
@@ -644,7 +639,6 @@ qdump_print_key_info (KEY_INFO * key_info_p)
       fprintf (foutput, "]");
     }
   fprintf (foutput, "<is constant:%d>", key_info_p->is_constant);
-  fprintf (foutput, "<is user given keylimit:%d>", key_info_p->is_user_given_keylimit);
   fprintf (foutput, "<reset:%d>", key_info_p->key_limit_reset);
 
   fprintf (foutput, " key limit: [");
@@ -1170,6 +1164,10 @@ qdump_data_type_string (DB_TYPE type)
       return "MULTISET";
     case DB_TYPE_SEQUENCE:
       return "SEQUENCE";
+    case DB_TYPE_BFILE:
+      return "BFILE";
+    case DB_TYPE_CFILE:
+      return "CFILE";
     case DB_TYPE_BLOB:
       return "BLOB";
     case DB_TYPE_CLOB:
@@ -1727,7 +1725,452 @@ qdump_relation_operator_string (int op)
     }
 }
 
-static const char *
+/*
+ * qdump_arith_opcode_name () - the OPERATOR_TYPE's own name (T_xxx), for a listing that names an operator the symbol
+ *   table above does not (a function opcode); generated from the enum in storage_common.h
+ */
+const char *
+qdump_arith_opcode_name (OPERATOR_TYPE opcode)
+{
+  switch (opcode)
+    {
+    case T_ADD:
+      return "T_ADD";
+    case T_SUB:
+      return "T_SUB";
+    case T_MUL:
+      return "T_MUL";
+    case T_DIV:
+      return "T_DIV";
+    case T_UNPLUS:
+      return "T_UNPLUS";
+    case T_UNMINUS:
+      return "T_UNMINUS";
+    case T_PRIOR:
+      return "T_PRIOR";
+    case T_CONNECT_BY_ROOT:
+      return "T_CONNECT_BY_ROOT";
+    case T_QPRIOR:
+      return "T_QPRIOR";
+    case T_BIT_NOT:
+      return "T_BIT_NOT";
+    case T_BIT_AND:
+      return "T_BIT_AND";
+    case T_BIT_OR:
+      return "T_BIT_OR";
+    case T_BIT_XOR:
+      return "T_BIT_XOR";
+    case T_BIT_COUNT:
+      return "T_BIT_COUNT";
+    case T_BITSHIFT_LEFT:
+      return "T_BITSHIFT_LEFT";
+    case T_BITSHIFT_RIGHT:
+      return "T_BITSHIFT_RIGHT";
+    case T_INTDIV:
+      return "T_INTDIV";
+    case T_INTMOD:
+      return "T_INTMOD";
+    case T_IF:
+      return "T_IF";
+    case T_IFNULL:
+      return "T_IFNULL";
+    case T_ISNULL:
+      return "T_ISNULL";
+    case T_ACOS:
+      return "T_ACOS";
+    case T_ASIN:
+      return "T_ASIN";
+    case T_ATAN:
+      return "T_ATAN";
+    case T_ATAN2:
+      return "T_ATAN2";
+    case T_COS:
+      return "T_COS";
+    case T_SIN:
+      return "T_SIN";
+    case T_TAN:
+      return "T_TAN";
+    case T_COT:
+      return "T_COT";
+    case T_PI:
+      return "T_PI";
+    case T_DEGREES:
+      return "T_DEGREES";
+    case T_RADIANS:
+      return "T_RADIANS";
+    case T_FORMAT:
+      return "T_FORMAT";
+    case T_CONCAT:
+      return "T_CONCAT";
+    case T_CONCAT_WS:
+      return "T_CONCAT_WS";
+    case T_FIELD:
+      return "T_FIELD";
+    case T_LEFT:
+      return "T_LEFT";
+    case T_RIGHT:
+      return "T_RIGHT";
+    case T_REPEAT:
+      return "T_REPEAT";
+    case T_SPACE:
+      return "T_SPACE";
+    case T_LOCATE:
+      return "T_LOCATE";
+    case T_MID:
+      return "T_MID";
+    case T_STRCMP:
+      return "T_STRCMP";
+    case T_REVERSE:
+      return "T_REVERSE";
+    case T_DISK_SIZE:
+      return "T_DISK_SIZE";
+    case T_LN:
+      return "T_LN";
+    case T_LOG2:
+      return "T_LOG2";
+    case T_LOG10:
+      return "T_LOG10";
+    case T_ADDDATE:
+      return "T_ADDDATE";
+    case T_DATE_ADD:
+      return "T_DATE_ADD";
+    case T_SUBDATE:
+      return "T_SUBDATE";
+    case T_DATE_SUB:
+      return "T_DATE_SUB";
+    case T_DATE_FORMAT:
+      return "T_DATE_FORMAT";
+    case T_STR_TO_DATE:
+      return "T_STR_TO_DATE";
+    case T_MOD:
+      return "T_MOD";
+    case T_POSITION:
+      return "T_POSITION";
+    case T_SUBSTRING:
+      return "T_SUBSTRING";
+    case T_SUBSTRING_INDEX:
+      return "T_SUBSTRING_INDEX";
+    case T_OCTET_LENGTH:
+      return "T_OCTET_LENGTH";
+    case T_BIT_LENGTH:
+      return "T_BIT_LENGTH";
+    case T_CHAR_LENGTH:
+      return "T_CHAR_LENGTH";
+    case T_MD5:
+      return "T_MD5";
+    case T_LOWER:
+      return "T_LOWER";
+    case T_UPPER:
+      return "T_UPPER";
+    case T_LIKE_LOWER_BOUND:
+      return "T_LIKE_LOWER_BOUND";
+    case T_LIKE_UPPER_BOUND:
+      return "T_LIKE_UPPER_BOUND";
+    case T_TRIM:
+      return "T_TRIM";
+    case T_LTRIM:
+      return "T_LTRIM";
+    case T_RTRIM:
+      return "T_RTRIM";
+    case T_LPAD:
+      return "T_LPAD";
+    case T_RPAD:
+      return "T_RPAD";
+    case T_REPLACE:
+      return "T_REPLACE";
+    case T_TRANSLATE:
+      return "T_TRANSLATE";
+    case T_ADD_MONTHS:
+      return "T_ADD_MONTHS";
+    case T_LAST_DAY:
+      return "T_LAST_DAY";
+    case T_MONTHS_BETWEEN:
+      return "T_MONTHS_BETWEEN";
+    case T_SYS_DATE:
+      return "T_SYS_DATE";
+    case T_SYS_TIME:
+      return "T_SYS_TIME";
+    case T_SYS_TIMESTAMP:
+      return "T_SYS_TIMESTAMP";
+    case T_UTC_TIME:
+      return "T_UTC_TIME";
+    case T_UTC_DATE:
+      return "T_UTC_DATE";
+    case T_TIME_FORMAT:
+      return "T_TIME_FORMAT";
+    case T_TIMESTAMP:
+      return "T_TIMESTAMP";
+    case T_UNIX_TIMESTAMP:
+      return "T_UNIX_TIMESTAMP";
+    case T_FROM_UNIXTIME:
+      return "T_FROM_UNIXTIME";
+    case T_SYS_DATETIME:
+      return "T_SYS_DATETIME";
+    case T_YEAR:
+      return "T_YEAR";
+    case T_MONTH:
+      return "T_MONTH";
+    case T_DAY:
+      return "T_DAY";
+    case T_HOUR:
+      return "T_HOUR";
+    case T_MINUTE:
+      return "T_MINUTE";
+    case T_SECOND:
+      return "T_SECOND";
+    case T_QUARTER:
+      return "T_QUARTER";
+    case T_WEEKDAY:
+      return "T_WEEKDAY";
+    case T_DAYOFWEEK:
+      return "T_DAYOFWEEK";
+    case T_DAYOFYEAR:
+      return "T_DAYOFYEAR";
+    case T_TODAYS:
+      return "T_TODAYS";
+    case T_FROMDAYS:
+      return "T_FROMDAYS";
+    case T_TIMETOSEC:
+      return "T_TIMETOSEC";
+    case T_SECTOTIME:
+      return "T_SECTOTIME";
+    case T_MAKEDATE:
+      return "T_MAKEDATE";
+    case T_MAKETIME:
+      return "T_MAKETIME";
+    case T_WEEK:
+      return "T_WEEK";
+    case T_TO_CHAR:
+      return "T_TO_CHAR";
+    case T_TO_DATE:
+      return "T_TO_DATE";
+    case T_TO_TIME:
+      return "T_TO_TIME";
+    case T_TO_TIMESTAMP:
+      return "T_TO_TIMESTAMP";
+    case T_TO_DATETIME:
+      return "T_TO_DATETIME";
+    case T_TO_NUMBER:
+      return "T_TO_NUMBER";
+    case T_CURRENT_VALUE:
+      return "T_CURRENT_VALUE";
+    case T_CURRENT_VALUE_BY_OID:
+      return "T_CURRENT_VALUE_BY_OID";
+    case T_NEXT_VALUE:
+      return "T_NEXT_VALUE";
+    case T_CAST:
+      return "T_CAST";
+    case T_CAST_NOFAIL:
+      return "T_CAST_NOFAIL";
+    case T_CAST_WRAP:
+      return "T_CAST_WRAP";
+    case T_CASE:
+      return "T_CASE";
+    case T_EXTRACT:
+      return "T_EXTRACT";
+    case T_LOCAL_TRANSACTION_ID:
+      return "T_LOCAL_TRANSACTION_ID";
+    case T_FLOOR:
+      return "T_FLOOR";
+    case T_CEIL:
+      return "T_CEIL";
+    case T_SIGN:
+      return "T_SIGN";
+    case T_POWER:
+      return "T_POWER";
+    case T_ROUND:
+      return "T_ROUND";
+    case T_LOG:
+      return "T_LOG";
+    case T_EXP:
+      return "T_EXP";
+    case T_SQRT:
+      return "T_SQRT";
+    case T_TRUNC:
+      return "T_TRUNC";
+    case T_ABS:
+      return "T_ABS";
+    case T_CHR:
+      return "T_CHR";
+    case T_INSTR:
+      return "T_INSTR";
+    case T_LEAST:
+      return "T_LEAST";
+    case T_GREATEST:
+      return "T_GREATEST";
+    case T_STRCAT:
+      return "T_STRCAT";
+    case T_NULLIF:
+      return "T_NULLIF";
+    case T_COALESCE:
+      return "T_COALESCE";
+    case T_NVL:
+      return "T_NVL";
+    case T_NVL2:
+      return "T_NVL2";
+    case T_DECODE:
+      return "T_DECODE";
+    case T_RAND:
+      return "T_RAND";
+    case T_DRAND:
+      return "T_DRAND";
+    case T_RANDOM:
+      return "T_RANDOM";
+    case T_DRANDOM:
+      return "T_DRANDOM";
+    case T_INCR:
+      return "T_INCR";
+    case T_DECR:
+      return "T_DECR";
+    case T_SYS_CONNECT_BY_PATH:
+      return "T_SYS_CONNECT_BY_PATH";
+    case T_DATE:
+      return "T_DATE";
+    case T_TIME:
+      return "T_TIME";
+    case T_DATEDIFF:
+      return "T_DATEDIFF";
+    case T_TIMEDIFF:
+      return "T_TIMEDIFF";
+    case T_ROW_COUNT:
+      return "T_ROW_COUNT";
+    case T_LAST_INSERT_ID:
+      return "T_LAST_INSERT_ID";
+    case T_DEFAULT:
+      return "T_DEFAULT";
+    case T_LIST_DBS:
+      return "T_LIST_DBS";
+    case T_BIT_TO_BFILE:
+      return "T_BIT_TO_BFILE";
+    case T_BFILE_TO_BIT:
+      return "T_BFILE_TO_BIT";
+    case T_CHAR_TO_CFILE:
+      return "T_CHAR_TO_CFILE";
+    case T_CFILE_TO_CHAR:
+      return "T_CFILE_TO_CHAR";
+    case T_LOBFILE_LENGTH:
+      return "T_LOBFILE_LENGTH";
+    case T_BIT_TO_BLOB:
+      return "T_BIT_TO_BLOB";
+    case T_BLOB_TO_BIT:
+      return "T_BLOB_TO_BIT";
+    case T_CHAR_TO_CLOB:
+      return "T_CHAR_TO_CLOB";
+    case T_CLOB_TO_CHAR:
+      return "T_CLOB_TO_CHAR";
+    case T_LOB_LENGTH:
+      return "T_LOB_LENGTH";
+    case T_TYPEOF:
+      return "T_TYPEOF";
+    case T_INDEX_CARDINALITY:
+      return "T_INDEX_CARDINALITY";
+    case T_ESTIMATED_TABLE_ROWS:
+      return "T_ESTIMATED_TABLE_ROWS";
+    case T_ESTIMATED_AVG_ROW_LENGTH:
+      return "T_ESTIMATED_AVG_ROW_LENGTH";
+    case T_ESTIMATED_DATA_LENGTH:
+      return "T_ESTIMATED_DATA_LENGTH";
+    case T_ESTIMATED_DATA_FREE:
+      return "T_ESTIMATED_DATA_FREE";
+    case T_CLASS_LAST_ANALYZED_BY_OID:
+      return "T_CLASS_LAST_ANALYZED_BY_OID";
+    case T_CLASS_STATS_STRATEGY_BY_OID:
+      return "T_CLASS_STATS_STRATEGY_BY_OID";
+    case T_SENSITIVITY_LABEL_GRADE_LEVEL:
+      return "T_SENSITIVITY_LABEL_GRADE_LEVEL";
+    case T_EVALUATE_VARIABLE:
+      return "T_EVALUATE_VARIABLE";
+    case T_DEFINE_VARIABLE:
+      return "T_DEFINE_VARIABLE";
+    case T_PREDICATE:
+      return "T_PREDICATE";
+    case T_EXEC_STATS:
+      return "T_EXEC_STATS";
+    case T_ADDTIME:
+      return "T_ADDTIME";
+    case T_BIN:
+      return "T_BIN";
+    case T_FINDINSET:
+      return "T_FINDINSET";
+    case T_HEX:
+      return "T_HEX";
+    case T_ASCII:
+      return "T_ASCII";
+    case T_CONV:
+      return "T_CONV";
+    case T_INET_ATON:
+      return "T_INET_ATON";
+    case T_INET_NTOA:
+      return "T_INET_NTOA";
+    case T_TO_ENUMERATION_VALUE:
+      return "T_TO_ENUMERATION_VALUE";
+    case T_CHARSET:
+      return "T_CHARSET";
+    case T_COLLATION:
+      return "T_COLLATION";
+    case T_WIDTH_BUCKET:
+      return "T_WIDTH_BUCKET";
+    case T_TRACE_STATS:
+      return "T_TRACE_STATS";
+    case T_AES_ENCRYPT:
+      return "T_AES_ENCRYPT";
+    case T_AES_DECRYPT:
+      return "T_AES_DECRYPT";
+    case T_SHA_ONE:
+      return "T_SHA_ONE";
+    case T_SHA_TWO:
+      return "T_SHA_TWO";
+    case T_INDEX_PREFIX:
+      return "T_INDEX_PREFIX";
+    case T_TO_BASE64:
+      return "T_TO_BASE64";
+    case T_FROM_BASE64:
+      return "T_FROM_BASE64";
+    case T_SYS_GUID:
+      return "T_SYS_GUID";
+    case T_UUID:
+      return "T_UUID";
+    case T_UUID_FORMAT:
+      return "T_UUID_FORMAT";
+    case T_SLEEP:
+      return "T_SLEEP";
+    case T_DBTIMEZONE:
+      return "T_DBTIMEZONE";
+    case T_SESSIONTIMEZONE:
+      return "T_SESSIONTIMEZONE";
+    case T_TZ_OFFSET:
+      return "T_TZ_OFFSET";
+    case T_NEW_TIME:
+      return "T_NEW_TIME";
+    case T_FROM_TZ:
+      return "T_FROM_TZ";
+    case T_TO_DATETIME_TZ:
+      return "T_TO_DATETIME_TZ";
+    case T_TO_TIMESTAMP_TZ:
+      return "T_TO_TIMESTAMP_TZ";
+    case T_UTC_TIMESTAMP:
+      return "T_UTC_TIMESTAMP";
+    case T_CRC32:
+      return "T_CRC32";
+    case T_CURRENT_DATETIME:
+      return "T_CURRENT_DATETIME";
+    case T_CURRENT_TIMESTAMP:
+      return "T_CURRENT_TIMESTAMP";
+    case T_CURRENT_DATE:
+      return "T_CURRENT_DATE";
+    case T_CURRENT_TIME:
+      return "T_CURRENT_TIME";
+    case T_CONV_TZ:
+      return "T_CONV_TZ";
+    case T_COLLECTION_TO_STRING:
+      return "T_COLLECTION_TO_STRING";
+    default:
+      return "T_?";
+    }
+}
+
+/* the operator's display symbol (+, -, ...) or "undefined" */
+const char *
 qdump_arith_operator_string (OPERATOR_TYPE opcode)
 {
   switch (opcode)
@@ -2032,18 +2475,7 @@ qdump_check_node (XASL_NODE * xasl_p, QDUMP_XASL_CHECK_NODE * chk_nodes[HASH_NUM
 	}
       break;
 
-    case HASHJOIN_PROC:
-      check_node1_p = qdump_find_check_node_for (xasl_p->proc.hashjoin.outer.xasl, chk_nodes);
-      if (check_node1_p)
-	{
-	  check_node1_p->referenced = 1;
-	}
-
-      check_node1_p = qdump_find_check_node_for (xasl_p->proc.hashjoin.inner.xasl, chk_nodes);
-      if (check_node1_p)
-	{
-	  check_node1_p->referenced = 1;
-	}
+    case HASHBUILD_PROC:
       break;
 
     case BUILDLIST_PROC:
@@ -2442,6 +2874,34 @@ qdump_print_xasl (xasl_node * xasl_p)
 	  nflag++;
 	}
 
+      if (XASL_IS_FLAGED (xasl_p, XASL_NO_MEMOIZE))
+	{
+	  XASL_CLEAR_FLAG (xasl_p, XASL_NO_MEMOIZE);
+	  fprintf (foutput, "%sXASL_NO_MEMOIZE", (nflag ? "|" : ""));
+	  nflag++;
+	}
+
+      if (XASL_IS_FLAGED (xasl_p, XASL_NL_FOLLOWING_JOIN))
+	{
+	  XASL_CLEAR_FLAG (xasl_p, XASL_NL_FOLLOWING_JOIN);
+	  fprintf (foutput, "%sXASL_NL_FOLLOWING_JOIN", (nflag ? "|" : ""));
+	  nflag++;
+	}
+
+      if (XASL_IS_FLAGED (xasl_p, XASL_NL_PER_ROW_PARTITIONS))
+	{
+	  XASL_CLEAR_FLAG (xasl_p, XASL_NL_PER_ROW_PARTITIONS);
+	  fprintf (foutput, "%sXASL_NL_PER_ROW_PARTITIONS", (nflag ? "|" : ""));
+	  nflag++;
+	}
+
+      if (XASL_IS_FLAGED (xasl_p, XASL_OUTPUT_READS_SCAN))
+	{
+	  XASL_CLEAR_FLAG (xasl_p, XASL_OUTPUT_READS_SCAN);
+	  fprintf (foutput, "%sXASL_OUTPUT_READS_SCAN", (nflag ? "|" : ""));
+	  nflag++;
+	}
+
       if (xasl_p->flag)
 	{
 	  fprintf (foutput, "%s%d", (nflag ? "|" : ""), xasl_p->flag);
@@ -2525,6 +2985,12 @@ qdump_print_xasl (xasl_node * xasl_p)
   if (xasl_p->outptr_list)
     {
       qdump_print_outlist ("outptr list", xasl_p->outptr_list);
+      fprintf (foutput, "\n");
+    }
+
+  if (xasl_p->ordby_post_outptr_list)
+    {
+      qdump_print_outlist ("outptr list after order by", xasl_p->ordby_post_outptr_list);
       fprintf (foutput, "\n");
     }
 
@@ -2719,10 +3185,8 @@ qdump_print_xasl (xasl_node * xasl_p)
       qdump_print_merge_list_proc_node (&xasl_p->proc.mergelist);
       break;
 
-    case HASHJOIN_PROC:
-      fprintf (foutput, "outer xasl:%p\n", xasl_p->proc.hashjoin.outer.xasl);
-      fprintf (foutput, "inner xasl:%p\n", xasl_p->proc.hashjoin.inner.xasl);
-      qdump_print_hashjoin_proc_node (&xasl_p->proc.hashjoin);
+    case HASHBUILD_PROC:
+      qdump_print_hashbuild_proc_node (&xasl_p->proc.hashbuild);
       break;
 
     case CONNECTBY_PROC:
@@ -2763,6 +3227,33 @@ qdump_print_xasl (xasl_node * xasl_p)
 	  fprintf (foutput, "\n---->insert:");
 	  qdump_print_insert_proc_node (&xasl_p->proc.merge.insert_xasl->proc.insert);
 	  fprintf (foutput, "\n");
+	}
+      if (xasl_p->proc.merge.sink.is_remote)
+	{
+	  MERGE_PROC_NODE *merge_p = &xasl_p->proc.merge;
+	  int i;
+
+	  /* the remote sink of a MERGE with a local source, without the connection's password */
+	  fprintf (foutput, "\n---->remote sink: table %s, target alias %s, source alias %s, %d binds:",
+		   merge_p->sink.table_name ? merge_p->sink.table_name : "(null)",
+		   merge_p->remote_target_alias ? merge_p->remote_target_alias : "(null)",
+		   merge_p->remote_source_alias ? merge_p->remote_source_alias : "(null)", merge_p->remote_num_binds);
+	  for (i = 0; i < merge_p->remote_num_binds && merge_p->remote_bind_cast != NULL; i++)
+	    {
+	      fprintf (foutput, " c%d %s", i + 1, merge_p->remote_bind_cast[i] ? merge_p->remote_bind_cast[i] : "?");
+	      if (merge_p->remote_bind_char_len != NULL && merge_p->remote_bind_char_len[i] > 0)
+		{
+		  fprintf (foutput, " (gateway char %d)", merge_p->remote_bind_char_len[i]);
+		}
+	    }
+	  /* a key's position is a source row column, one of the bound ones */
+	  fprintf (foutput, ", %d keys at source column", merge_p->remote_num_keys);
+	  for (i = 0; i < merge_p->remote_num_keys && merge_p->remote_key_pos != NULL; i++)
+	    {
+	      fprintf (foutput, " %d", merge_p->remote_key_pos[i] + 1);
+	    }
+	  fprintf (foutput, "\n---->remote clauses: %s\n",
+		   merge_p->remote_clause_text ? merge_p->remote_clause_text : "(null)");
 	}
       break;
 
@@ -2821,6 +3312,36 @@ qdump_print_xasl (xasl_node * xasl_p)
  */
 
 #if defined (SERVER_MODE)
+/* a hash build and the scan that probes it show one number in a trace: the builds of the dump under way, in the
+ * order they were first printed (as a build or through its probe scan) */
+/* *INDENT-OFF* */
+static thread_local std::vector<const xasl_node *> qdump_Stats_hash_builds;
+/* *INDENT-ON* */
+
+/*
+ * qdump_begin_stats () - start the numbering of one trace dump
+ */
+void
+qdump_begin_stats (void)
+{
+  qdump_Stats_hash_builds.clear ();
+}
+
+static int
+qdump_hash_build_number (const xasl_node * build_xasl)
+{
+  size_t i;
+
+  for (i = 0; i < qdump_Stats_hash_builds.size (); i++)
+    {
+      if (qdump_Stats_hash_builds[i] == build_xasl)
+	{
+	  return (int) i + 1;
+	}
+    }
+  qdump_Stats_hash_builds.push_back (build_xasl);
+  return (int) i + 1;
+}
 
 /*
  * qdump_xasl_type_string () -
@@ -2853,8 +3374,8 @@ qdump_xasl_type_string (XASL_NODE * xasl_p)
       return "INTERSECTION";
     case MERGELIST_PROC:
       return "MERGELIST";
-    case HASHJOIN_PROC:
-      return "HASHJOIN";
+    case HASHBUILD_PROC:
+      return "HASH BUILD";
     case CONNECTBY_PROC:
       return "CONNECTBY";
     case OBJFETCH_PROC:
@@ -3086,8 +3607,61 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 	{
 	  trace_json_object_set_new (scan, "access", trace_json_string ("dblink"));
 	}
+      else if (type == TARGET_HASH_PROBE)
+	{
+	  const HASHPROBE_STATS *st = &ACCESS_SPEC_HASH_PROBE_SPEC (spec).stats;
+	  trace_json_t *part;
 
-      scan_print_stats_json (&spec->s_id, scan);
+	  trace_json_object_set_new (scan, "access", trace_json_string ("hash_probe"));
+	  trace_json_object_set_new (scan, "hash_build",
+				     trace_json_integer (qdump_hash_build_number
+							 (ACCESS_SPEC_HASH_PROBE_SPEC (spec).build_xasl)));
+	  trace_json_object_set_new (scan, "time", trace_json_integer (st->time_usec / 1000));
+	  trace_json_object_set_new (scan, "readrows", trace_json_integer (st->probe_rows));
+	  trace_json_object_set_new (scan, "readkeys", trace_json_integer (st->key_rows));
+	  trace_json_object_set_new (scan, "rows", trace_json_integer (st->matched_rows));
+	  if (st->exch_workers > 0)
+	    {
+	      part = trace_json_object ();
+	      trace_json_object_set_new (part, "parallel_workers", trace_json_integer (st->exch_workers));
+	      trace_json_object_set_new (part, "time_min", trace_json_integer (st->exch_time_usec.min / 1000));
+	      trace_json_object_set_new (part, "time_max", trace_json_integer (st->exch_time_usec.max / 1000));
+	      trace_json_object_set_new (part, "readrows_min", trace_json_integer (st->exch_probe_rows.min));
+	      trace_json_object_set_new (part, "readrows_max", trace_json_integer (st->exch_probe_rows.max));
+	      trace_json_object_set_new (part, "rows_min", trace_json_integer (st->exch_matched_rows.min));
+	      trace_json_object_set_new (part, "rows_max", trace_json_integer (st->exch_matched_rows.max));
+	      trace_json_object_set_new (part, "input", trace_json_string ("exchange queue"));
+	      trace_json_object_set_new (scan, "parallel", part);
+	    }
+	  if (st->spilled_probe_rows > 0 || st->p2_probe_rows > 0)
+	    {
+	      part = trace_json_object ();
+	      if (st->p2_workers > 0)
+		{
+		  trace_json_object_set_new (part, "parallel_workers", trace_json_integer (st->p2_workers));
+		  trace_json_object_set_new (part, "time_min", trace_json_integer (st->p2_time_usec.min / 1000));
+		  trace_json_object_set_new (part, "time_max", trace_json_integer (st->p2_time_usec.max / 1000));
+		}
+	      else
+		{
+		  trace_json_object_set_new (part, "time", trace_json_integer (st->p2_time_usec.max / 1000));
+		}
+	      trace_json_object_set_new (part, "fetch", trace_json_integer (st->p2_fetches));
+	      trace_json_object_set_new (part, "ioread", trace_json_integer (st->p2_ioreads));
+	      trace_json_object_set_new (part, "readrows", trace_json_integer (st->p2_probe_rows));
+	      trace_json_object_set_new (part, "rows", trace_json_integer (st->p2_matched_rows));
+	      if (st->reversed)
+		{
+		  trace_json_object_set_new (part, "reversed", trace_json_true ());
+		}
+	      trace_json_object_set_new (scan, "spill", part);
+	    }
+	}
+
+      if (type != TARGET_HASH_PROBE)
+	{
+	  scan_print_stats_json (&spec->s_id, scan);
+	}
 
       if (part_scan_array != NULL)
 	{
@@ -3095,7 +3669,8 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 	}
 
 #if !WINDOWS
-      if (spec->s_id.type == S_PARALLEL_HEAP_SCAN)
+      /* a partitioned class goes back to S_HEAP_SCAN after its last partition, as the text dump expects */
+      if (spec->s_id.type == S_PARALLEL_HEAP_SCAN || spec->s_id.type == S_HEAP_SCAN)
 	{
 	  if (spec->s_id.s.phsid.trace_storage != NULL)
 	    {
@@ -3158,12 +3733,31 @@ qdump_print_px_subquery_stats_json (parallel_query_execute::query_executor * px_
 {
   trace_json_t *input;
   input = trace_json_object ();
-  trace_json_object_set_new (input, "parallel_workers", trace_json_integer (px_executor->get_parallelism () + 1));
+  if (px_executor->get_executed_parallelism () > 1)
+    {
+      trace_json_object_set_new (input, "parallel_workers",
+				 trace_json_integer (px_executor->get_executed_parallelism ()));
+    }
   trace_json_object_set_new (input, "time", trace_json_integer (TO_MSEC (px_executor->get_stats ().elapsed_time)));
   trace_json_object_set_new (input, "fetch", trace_json_integer (px_executor->get_stats ().fetches));
   trace_json_object_set_new (input, "fetch_time", trace_json_integer (px_executor->get_stats ().fetch_time));
   trace_json_object_set_new (input, "ioread", trace_json_integer (px_executor->get_stats ().ioreads));
   trace_json_object_set_new (parent, "parallel subquery execution", input);
+}
+
+/* the executor's statistics in parentheses; "parallel workers" only when other threads could run its jobs */
+static void
+qdump_print_px_subquery_stats_text (FILE * fp, parallel_query_execute::query_executor * px_executor)
+{
+  XASL_STATS stats = px_executor->get_stats ();
+
+  fprintf (fp, "(");
+  if (px_executor->get_executed_parallelism () > 1)
+    {
+      fprintf (fp, "parallel workers: %d, ", px_executor->get_executed_parallelism ());
+    }
+  fprintf (fp, "time: %d, fetch: %lld, fetch_time: %lld, ioread: %lld)", TO_MSEC (stats.elapsed_time),
+	   (long long int) stats.fetches, (long long int) stats.fetch_time, (long long int) stats.ioreads);
 }
 
 /*
@@ -3260,20 +3854,53 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
 	  qdump_print_px_subquery_stats_json (xasl_p->px_executor, proc);
 	}
 
+      /* "merge" prefix: "parallel workers" on this node already means the px subquery executor */
+      if (xasl_p->executed_parallelism > 1)
+	{
+	  trace_json_object_set_new (proc, "parallel merge workers", trace_json_integer (xasl_p->executed_parallelism));
+	}
+
       trace_json_object_set_new (proc, "outer", outer);
       trace_json_object_set_new (proc, "inner", inner);
       break;
 
-    case HASHJOIN_PROC:
-      trace_json_object_set_new (proc, "time", trace_json_integer (TO_MSEC (xasl_p->xasl_stats.elapsed_time)));
-      trace_json_object_set_new (proc, "fetch", trace_json_integer (xasl_p->xasl_stats.fetches));
-      trace_json_object_set_new (proc, "fetch_time", trace_json_integer (xasl_p->xasl_stats.fetch_time));
-      trace_json_object_set_new (proc, "ioread", trace_json_integer (xasl_p->xasl_stats.ioreads));
-      if (xasl_p->proc.hashjoin.stats_group.status == HASHJOIN_STATUS_PARALLEL && xasl_p->executed_parallelism > 1)
-	{
-	  trace_json_object_set_new (proc, "parallel workers", trace_json_integer (xasl_p->executed_parallelism));
-	}
-      qdump_print_hashjoin_stats_json (xasl_p, proc);
+    case HASHBUILD_PROC:
+      {
+	const HASHBUILD_STATS *st = &xasl_p->proc.hashbuild.stats;
+	trace_json_object_set_new (proc, "time", trace_json_integer (TO_MSEC (xasl_p->xasl_stats.elapsed_time)));
+	trace_json_object_set_new (proc, "fetch", trace_json_integer (xasl_p->xasl_stats.fetches));
+	trace_json_object_set_new (proc, "fetch_time", trace_json_integer (xasl_p->xasl_stats.fetch_time));
+	trace_json_object_set_new (proc, "ioread", trace_json_integer (xasl_p->xasl_stats.ioreads));
+	trace_json_object_set_new (proc, "rows", trace_json_integer (st->build_rows));
+	trace_json_object_set_new (proc, "method",
+				   trace_json_string ((st->spilled_rows > 0 || st->spilled_parts > 0)
+						      ? "hybrid" : "memory"));
+	trace_json_object_set_new (proc, "number", trace_json_integer (qdump_hash_build_number (xasl_p)));
+	if (st->num_parallel_threads > 1)
+	  {
+	    trace_json_object_set_new (proc, "parallel_workers", trace_json_integer (st->num_parallel_threads));
+	  }
+	if (st->rtf_keys >= 0)
+	  {
+	    trace_json_t *rtf = trace_json_object ();
+
+	    trace_json_object_set_new (rtf, "keys", trace_json_integer (st->rtf_keys));
+	    if (st->rtf_applied)
+	      {
+		trace_json_object_set_new (rtf, "rows", trace_json_integer (st->rtf_rows));
+		trace_json_object_set_new (rtf, "dropped", trace_json_integer (st->rtf_dropped));
+		if (st->rtf_off > 0)
+		  {
+		    trace_json_object_set_new (rtf, "off_after_rows", trace_json_integer (st->rtf_off));
+		  }
+	      }
+	    else
+	      {
+		trace_json_object_set_new (rtf, "applied", trace_json_false ());
+	      }
+	    trace_json_object_set_new (proc, "RUNTIME FILTER", rtf);
+	  }
+      }
       break;
 
     case MERGE_PROC:
@@ -3388,10 +4015,36 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
 	{
 	  trace_json_object_set_new (groupby, "sort", trace_json_false ());
 	}
+      /* the same items as the text trace (qdump_print_stats_text ()) */
+      if (gstats->groupby_hash_merge_parts > 0)
+	{
+	  trace_json_object_set_new (groupby, "hash_merge_partitions",
+				     trace_json_integer (gstats->groupby_hash_merge_parts));
+	  trace_json_object_set_new (groupby, "hash_merge_levels",
+				     trace_json_integer (gstats->groupby_hash_merge_levels));
+	  trace_json_object_set_new (groupby, "hash_merge_sorted_partitions",
+				     trace_json_integer (gstats->groupby_hash_merge_sorted));
+	  if (gstats->groupby_hash_merge_workers > 0)
+	    {
+	      trace_json_object_set_new (groupby, "hash_merge_workers",
+					 trace_json_integer (gstats->groupby_hash_merge_workers));
+	    }
+	  else if (gstats->groupby_hash_merge_why != NULL)
+	    {
+	      trace_json_object_set_new (groupby, "hash_merge_workers_why",
+					 trace_json_string (gstats->groupby_hash_merge_why));
+	    }
+	}
+      if (gstats->groupby_hash_groups > 0)
+	{
+	  trace_json_object_set_new (groupby, "groups_est", trace_json_integer (gstats->groupby_hash_groups));
+	}
 
       trace_json_object_set_new (groupby, "rows", trace_json_integer (gstats->rows));
       trace_json_object_set_new (groupby, "readrows", trace_json_integer (gstats->read_rows));
       trace_json_object_set_new (proc, "GROUPBY", groupby);
+      /* the stage that ran in parallel: the sort of the leftovers, or their hash merge (then the same workers as
+       * hash_merge_workers) */
       if (gstats->parallel_num > 0)
 	{
 	  parallel = trace_json_object ();
@@ -3618,9 +4271,25 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 		    {
 		      spec->s_id.s.pisid.trace_storage->dump_stats_text (fp, multi_spec_indent, class_name);
 		    }
+		  if (spec->s_id.scan_stats.bitmap_heap != 0)
+		    {
+		      /* the heap was read through a bitmap of the rows the index found: a second scan, under the
+		       * index scan */
+		      fprintf (fp, "\n%*cSCAN (bitmap heap lookup: %s), ", indent + 2, ' ',
+			       class_name != NULL ? class_name : "unknown");
+		      scan_print_bitmap_heap_stats_text (fp, &spec->s_id);
+		      spec->s_id.s.pisid.trace_storage->dump_bitmap_heap_stats_text (fp, multi_spec_indent + 2);
+		    }
 		  spec->s_id.s.pisid.trace_storage->~accumulative_trace_storage ();
 		  free (spec->s_id.s.pisid.trace_storage);
 		  spec->s_id.s.pisid.trace_storage = NULL;
+		}
+	      else if (spec->s_id.scan_stats.bitmap_heap != 0)
+		{
+		  /* a serial scan's heap step */
+		  fprintf (fp, "\n%*cSCAN (bitmap heap lookup: %s), ", indent + 2, ' ',
+			   class_name != NULL ? class_name : "unknown");
+		  scan_print_bitmap_heap_stats_text (fp, &spec->s_id);
 		}
 	    }
 #endif
@@ -3639,11 +4308,16 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 	      PARTITION_SPEC_TYPE *curr_part = NULL, *prev_part = NULL;
 	      SCAN_STATS *scan_stats, *curr_stats, *prev_stats;
 	      SCAN_STATS save_stats;
+	      const char *save_why_not = NULL;
 
 	      scan_stats = &spec->s_id.scan_stats;
 
 	      /* save */
 	      memcpy (&save_stats, scan_stats, sizeof (SCAN_STATS));
+	      if (spec->s_id.type == S_HEAP_SCAN)
+		{
+		  save_why_not = spec->s_id.s.hsid.batch_why_not;
+		}
 
 	      for (curr_part = spec->parts; curr_part != NULL; prev_part = curr_part, curr_part = curr_part->next)
 		{
@@ -3707,7 +4381,21 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 		  /* SCAN_STATS for DB_PARTITION_CLASS does not support AGL (Aggregate Lookup Optimization). */
 		  assert (scan_stats->agl == NULL);
 
+		  if (spec->s_id.type == S_HEAP_SCAN)
+		    {
+		      /* the batch's reason on this partition (qexec_init_next_partition ()), shown as the scan's own */
+		      spec->s_id.s.hsid.batch_why_not = curr_part->batch_why_not;
+		    }
 		  scan_print_stats_text (fp, &spec->s_id);
+#if defined (SERVER_MODE)
+		  if (scan_stats->bitmap_heap != 0)
+		    {
+		      /* the partition's heap was read through a bitmap: its heap step, as under the scan's own line */
+		      fprintf (fp, "\n%*cSCAN (bitmap heap lookup: %s), ", multi_spec_indent + 4, ' ',
+			       class_name != NULL ? class_name : "unknown");
+		      scan_print_bitmap_heap_stats_text (fp, &spec->s_id);
+		    }
+#endif
 
 		  if (class_name != NULL)
 		    {
@@ -3722,6 +4410,48 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 
 	      /* restore */
 	      memcpy (&spec->s_id.scan_stats, &save_stats, sizeof (SCAN_STATS));
+	      if (spec->s_id.type == S_HEAP_SCAN)
+		{
+		  spec->s_id.s.hsid.batch_why_not = save_why_not;
+		}
+	    }
+	}
+      else if (type == TARGET_HASH_PROBE)
+	{
+	  const HASHPROBE_STATS *st = &ACCESS_SPEC_HASH_PROBE_SPEC (spec).stats;
+
+	  /* the rows looked up as they arrived; then, each on a line of its own, the workers that took them from
+	   * the exchange queue and the rows of spilled partitions that were joined after the first scan ended */
+	  fprintf (fp, "(hash_probe: #%d), (time: %llu, readrows: %llu, readkeys: %llu, rows: %llu)",
+		   qdump_hash_build_number (ACCESS_SPEC_HASH_PROBE_SPEC (spec).build_xasl),
+		   (unsigned long long) (st->time_usec / 1000), (unsigned long long) st->probe_rows,
+		   (unsigned long long) st->key_rows, (unsigned long long) st->matched_rows);
+	  if (st->exch_workers > 0)
+	    {
+	      fprintf (fp, "\n%*c(parallel workers: %u, time: %llu..%llu, readrows: %llu..%llu, rows: %llu..%llu, "
+		       "input: exchange queue)", multi_spec_indent, ' ', st->exch_workers,
+		       (unsigned long long) (st->exch_time_usec.min / 1000),
+		       (unsigned long long) (st->exch_time_usec.max / 1000),
+		       (unsigned long long) st->exch_probe_rows.min, (unsigned long long) st->exch_probe_rows.max,
+		       (unsigned long long) st->exch_matched_rows.min, (unsigned long long) st->exch_matched_rows.max);
+	    }
+	  if (st->spilled_probe_rows > 0 || st->p2_probe_rows > 0)
+	    {
+	      fprintf (fp, "\n%*c(spill: ", multi_spec_indent, ' ');
+	      if (st->p2_workers > 0)
+		{
+		  fprintf (fp, "parallel workers: %u, time: %llu..%llu", st->p2_workers,
+			   (unsigned long long) (st->p2_time_usec.min / 1000),
+			   (unsigned long long) (st->p2_time_usec.max / 1000));
+		}
+	      else
+		{
+		  fprintf (fp, "time: %llu", (unsigned long long) (st->p2_time_usec.max / 1000));
+		}
+	      fprintf (fp, ", fetch: %llu, ioread: %llu, readrows: %llu, rows: %llu%s)",
+		       (unsigned long long) st->p2_fetches, (unsigned long long) st->p2_ioreads,
+		       (unsigned long long) st->p2_probe_rows, (unsigned long long) st->p2_matched_rows,
+		       st->reversed ? ", reversed: true" : "");
 	    }
 	}
       else
@@ -3749,6 +4479,156 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 
   return;
 }
+
+/*
+ * qdump_print_expr_compile_text () - compiled expression-program section of the SQL
+ *				      trace (see expr_compile.h): one summary line per
+ *				      program (is it active, what does it cover) and its
+ *				      per-step listing (kernels, cells, domains, prologue
+ *				      marks, jump targets), only for a session that shows its
+ *				      plans in detail (csql ;plan detail, XASL_TRACE_PLAN_DETAIL)
+ *				      -- it is the plan's execution shape, not something a user
+ *				      reading a plain trace needs, and the default trace stays
+ *				      what a build without this feature prints
+ */
+#if defined (SERVER_MODE) || defined (SA_MODE)
+void
+qdump_print_expr_compile_text (FILE * fp, xasl_node * xasl_p, int indent, const char *tag)
+{
+  cubxasl::aggregate_list_node * agg_list = NULL, *agg;
+  OUTPTR_LIST *outs[2] = { NULL, NULL };
+  const char *out_names[2] = { "output list", "group output list" };
+  const char *sfx = (tag != NULL) ? tag : "";
+  int i, k;
+
+  /* Nothing of this section is in the default trace: it is the compiler's coverage state
+   * (which lists compiled, how many columns a program covers, who owns an accumulator), and
+   * a user has no knob to act on it -- there is no hint and no parameter that turns the
+   * compiler on or off for a statement.  Printing it by default made every trace-carrying
+   * test answer depend on the coverage of the day and re-blessed again with each coverage
+   * commit.  A session that asks for its plans in detail (csql ;plan detail: the client sends
+   * XASL_TRACE_PLAN_DETAIL with the trace) gets the summary lines and the step listings
+   * together; the default trace stays byte-identical to a build without this feature. */
+  if (!thread_get_thread_entry_info ()->trace_plan_detail)
+    {
+      return;
+    }
+
+  outs[0] = xasl_p->outptr_list;
+  if (xasl_p->type == BUILDLIST_PROC)
+    {
+      agg_list = xasl_p->proc.buildlist.g_agg_list;
+      outs[1] = xasl_p->proc.buildlist.g_outptr_list;
+    }
+  else if (xasl_p->type == BUILDVALUE_PROC)
+    {
+      agg_list = xasl_p->proc.buildvalue.agg_list;
+    }
+
+  if (agg_list != NULL && agg_list->operand_prog_state == 3)
+    {
+      /* every candidate operand is a plain column or a wired constant: no program is
+       * needed, the accumulator's fast path reads such an operand in place */
+      fprintf (fp, "%*cEXPR_COMPILE (aggregate operands): plain operands (peeked in place, no program)%s\n", indent,
+	       ' ', sfx);
+    }
+  else if (agg_list != NULL && agg_list->operand_prog_state != 0)
+    {
+      if (agg_list->operand_prog_state != 1)
+	{
+	  /* "not covered" is a diagnostic: this list had compilable candidates and the
+	   * compiler left them interpreted.  A list that never offered a candidate --
+	   * COUNT(*)/GROUPBY_NUM-only, or nothing participates -- is not a missed
+	   * coverage, so it prints nothing (the same policy the output list uses).
+	   * The compiler marks candidates by assigning operand_prog_base >= 0. */
+	  bool had_candidates = false;
+
+	  for (agg = agg_list; agg != NULL; agg = agg->next)
+	    {
+	      if (agg->operand_prog_base >= 0)
+		{
+		  had_candidates = true;
+		  break;
+		}
+	    }
+	  if (had_candidates)
+	    {
+	      fprintf (fp, "%*cEXPR_COMPILE (aggregate operands): interpreted (not covered)%s\n", indent, ' ', sfx);
+	    }
+	}
+      else
+	{
+	  fprintf (fp, "%*cEXPR_COMPILE (aggregate operands): active%s\n", indent, ' ', sfx);
+	  for (agg = agg_list, i = 0; agg != NULL; agg = agg->next, i++)
+	    {
+	      if (agg->operand_prog_base >= 0)
+		{
+		  int root = agg_list->operand_prog_idx[agg->operand_prog_base];
+
+		  fprintf (fp, "%*cagg[%d]: %s", indent + 2, ' ', i,
+			   (root >= 0) ? "operand from program" : "operand interpreted");
+		  if (agg->accumulator.shared_from > 0)
+		    {
+		      /* a sharer adds nothing per row: it reads the owner's accumulator at finalize
+		       * -- an AVG divides that sum by the shared count, a SUM takes it as is */
+		      fprintf (fp, ", shares agg[%d]'s accumulator (%s)", agg->accumulator.shared_from - 1,
+			       (agg->function == PT_AVG) ? "avg = its sum / count at finalize"
+			       : (agg->function == PT_SUM) ? "sum read from it at finalize" : "read at finalize");
+		    }
+		  fprintf (fp, "\n");
+		}
+	    }
+	  expr_prog_dump (fp, (EXPR_PROG *) agg_list->operand_prog, indent + 2);
+	}
+    }
+
+  /* data filters of this node's access specs (compiled scan predicates) */
+  {
+    ACCESS_SPEC_TYPE *spec;
+
+    for (spec = xasl_p->spec_list; spec != NULL; spec = spec->next)
+      {
+	if (spec->where_pred == NULL || spec->where_pred->scan_prog_state == 0)
+	  {
+	    continue;
+	  }
+	fprintf (fp, "%*cEXPR_COMPILE (data filter): %s%s\n", indent, ' ',
+		 (spec->where_pred->scan_prog_state == 1) ? "active" : "interpreted (not covered)", sfx);
+	if (spec->where_pred->scan_prog_state == 1)
+	  {
+	    /* the operand program, when the filter's comparisons carry compiled arithmetic */
+	    expr_scan_pred_dump (fp, spec->where_pred->scan_prog, indent + 2);
+	  }
+      }
+  }
+
+  for (k = 0; k < 2; k++)
+    {
+      OUTPTR_LIST *out = outs[k];
+
+      /* Only an active program is reported. A list that was never tried (0) or that the
+       * compiler declined (2) runs entirely on the interpreted path, so its trace must stay
+       * byte-identical to a build without this feature -- printing a line for it would make
+       * every such statement's trace differ. */
+      if (out == NULL || out->eval_prog_state != 1)
+	{
+	  continue;
+	}
+      else
+	{
+	  int covered = 0;
+
+	  for (i = 0; i < out->valptr_cnt; i++)
+	    {
+	      covered += (out->eval_prog_idx[i] >= 0) ? 1 : 0;
+	    }
+	  fprintf (fp, "%*cEXPR_COMPILE (%s): active, columns covered %d/%d%s\n", indent, ' ', out_names[k], covered,
+		   out->valptr_cnt, sfx);
+	  expr_prog_dump (fp, (EXPR_PROG *) out->eval_prog, indent + 2);
+	}
+    }
+}
+#endif /* SERVER_MODE || SA_MODE */
 
 /*
  * qdump_print_stats_text () -
@@ -3801,6 +4681,9 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 		   (long long int) xasl_p->func_stats.time, (long long int) xasl_p->func_stats.fetches,
 		   (long long int) xasl_p->func_stats.ioreads, (long long int) xasl_p->func_stats.calls);
 	}
+#if defined (SERVER_MODE) || defined (SA_MODE)
+      qdump_print_expr_compile_text (fp, xasl_p, indent, NULL);
+#endif
       break;
 
     case UNION_PROC:
@@ -3813,12 +4696,9 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
       if (xasl_p->px_executor)
 	{
 	  int len = strlen (qdump_xasl_type_string (xasl_p));
-	  fprintf (fp, "%*c (parallel workers: %d, time: %d, fetch: %lld, fetch_time: %lld, ioread: %lld)\n",
-		   indent + len, ' ', xasl_p->px_executor->get_parallelism () + 1,
-		   TO_MSEC (xasl_p->px_executor->get_stats ().elapsed_time),
-		   (long long int) xasl_p->px_executor->get_stats ().fetches,
-		   (long long int) xasl_p->px_executor->get_stats ().fetch_time,
-		   (long long int) xasl_p->px_executor->get_stats ().ioreads);
+	  fprintf (fp, "%*c ", indent + len, ' ');
+	  qdump_print_px_subquery_stats_text (fp, xasl_p->px_executor);
+	  fprintf (fp, "\n");
 	}
 
       for (xptr = xasl_p->aptr_list; xptr; xptr = xptr->next)
@@ -3828,37 +4708,59 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
       break;
 
     case MERGELIST_PROC:
+      fprintf (fp, "MERGELIST");
+      /* "merge" prefix: "parallel workers" on this node already means the px subquery executor */
+      if (xasl_p->executed_parallelism > 1)
+	{
+	  fprintf (fp, " (parallel merge workers: %d)", xasl_p->executed_parallelism);
+	}
       if (xasl_p->px_executor)
 	{
-	  fprintf (fp,
-		   "MERGELIST (parallel workers: %d, time: %d, fetch: %lld, fetch_time: %lld, ioread: %lld)\n",
-		   xasl_p->px_executor->get_parallelism () + 1,
-		   TO_MSEC (xasl_p->px_executor->get_stats ().elapsed_time),
-		   (long long int) xasl_p->px_executor->get_stats ().fetches,
-		   (long long int) xasl_p->px_executor->get_stats ().fetch_time,
-		   (long long int) xasl_p->px_executor->get_stats ().ioreads);
+	  fprintf (fp, " ");
+	  qdump_print_px_subquery_stats_text (fp, xasl_p->px_executor);
 	}
-      else
-	{
-	  fprintf (fp, "MERGELIST\n");
-	}
+      fprintf (fp, "\n");
       qdump_print_stats_text (fp, xasl_p->proc.mergelist.outer_xasl, indent);
       qdump_print_stats_text (fp, xasl_p->proc.mergelist.inner_xasl, indent);
       break;
 
-    case HASHJOIN_PROC:
-      fprintf (fp, "%s (time: %d, fetch: %ld, fetch_time: %ld, ioread: %ld", qdump_xasl_type_string (xasl_p),
-	       TO_MSEC (xasl_p->xasl_stats.elapsed_time), xasl_p->xasl_stats.fetches, xasl_p->xasl_stats.fetch_time,
-	       xasl_p->xasl_stats.ioreads);
-      if (xasl_p->proc.hashjoin.stats_group.status == HASHJOIN_STATUS_PARALLEL && xasl_p->executed_parallelism > 1)
-	{
-	  fprintf (fp, ", parallel workers: %d)\n", xasl_p->executed_parallelism);
-	}
-      else
-	{
-	  fprintf (fp, ")\n");
-	}
-      qdump_print_hashjoin_stats_text (fp, xasl_p, indent);
+    case HASHBUILD_PROC:
+      {
+	const HASHBUILD_STATS *st = &xasl_p->proc.hashbuild.stats;
+	int head;
+
+	/* "hybrid": some partitions of the build rows went to temporary files */
+	head = fprintf (fp, "%s #%d ", qdump_xasl_type_string (xasl_p), qdump_hash_build_number (xasl_p));
+	fprintf (fp, "(time: %d, fetch: %ld, fetch_time: %ld, ioread: %ld, rows: %llu, method: %s)\n",
+		 TO_MSEC (xasl_p->xasl_stats.elapsed_time), xasl_p->xasl_stats.fetches,
+		 xasl_p->xasl_stats.fetch_time, xasl_p->xasl_stats.ioreads, (unsigned long long) st->build_rows,
+		 (st->spilled_rows > 0 || st->spilled_parts > 0) ? "hybrid" : "memory");
+	if (st->num_parallel_threads > 1)
+	  {
+	    fprintf (fp, "%*c(parallel workers: %u)\n", indent + head, ' ', st->num_parallel_threads);
+	  }
+
+	indent += 2;
+	if (st->rtf_keys >= 0)
+	  {
+	    /* the filter the build's keys made for the scans before its probe: rows and dropped are what those
+	     * scans checked and threw away. keys 0 is a filter too (every key was NULL, so no row can join) */
+	    if (!st->rtf_applied)
+	      {
+		fprintf (fp, "%*cRUNTIME FILTER (keys: %lld, not applied)\n", indent, ' ', (long long) st->rtf_keys);
+	      }
+	    else
+	      {
+		fprintf (fp, "%*cRUNTIME FILTER (keys: %lld, rows: %lld, dropped: %lld", indent, ' ',
+			 (long long) st->rtf_keys, (long long) st->rtf_rows, (long long) st->rtf_dropped);
+		if (st->rtf_off > 0)
+		  {
+		    fprintf (fp, ", off after %lld rows", (long long) st->rtf_off);
+		  }
+		fprintf (fp, ")\n");
+	      }
+	  }
+      }
       break;
 
     case MERGE_PROC:
@@ -3986,9 +4888,45 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 	{
 	  fprintf (fp, ", sort: false");
 	}
+      if (gstats->groupby_hash_merge_parts > 0)
+	{
+	  fprintf (fp, ", hash merge partitions: %d (levels: %d, sorted parts: %d)", gstats->groupby_hash_merge_parts,
+		   gstats->groupby_hash_merge_levels, gstats->groupby_hash_merge_sorted);
+	  if (gstats->groupby_hash_merge_workers > 0)
+	    {
+	      fprintf (fp, " (workers: %d", gstats->groupby_hash_merge_workers);
+	      if (thread_get_thread_entry_info ()->trace_plan_detail)
+		{
+		  /* with the plan details: the leader's finish of the workers' groups, the merge's serial tail */
+		  fprintf (fp, ", leader finish: %d ms, groups: %lld", TO_MSEC (gstats->groupby_hash_merge_finish_time),
+			   (long long) gstats->groupby_hash_merge_finish_groups);
+		}
+	      fprintf (fp, ")");
+	    }
+	  else if (gstats->groupby_hash_merge_why != NULL)
+	    {
+	      fprintf (fp, " (workers: none, %s)", gstats->groupby_hash_merge_why);
+	    }
+	}
+      if (gstats->groupby_hash_groups > 0)
+	{
+	  fprintf (fp, ", groups (est.): %lld", (long long) gstats->groupby_hash_groups);
+	}
+      if (gstats->batch_rows > 0 && thread_get_thread_entry_info ()->trace_plan_detail)
+	{
+	  /* the page batch's node of the serial scan, with the plan details as the scan's batch pages are: the rows
+	   * it accumulated from its cache, the ones the row path's table call took (their time is the GROUP BY's) */
+	  fprintf (fp,
+		   ", batch: rows %lld (cached %lld, row path %lld), groups %lld, flushes %lld, clears %lld, time %d",
+		   (long long) gstats->batch_rows, (long long) (gstats->batch_rows - gstats->batch_rows_rowpath),
+		   (long long) gstats->batch_rows_rowpath, (long long) gstats->batch_groups_cached,
+		   (long long) gstats->batch_flushes, (long long) gstats->batch_clears, TO_MSEC (gstats->batch_time));
+	}
       fprintf (fp, ", readrows: %lld", (long long int) gstats->read_rows);
       fprintf (fp, ", rows: %d)\n", gstats->rows);
 
+      /* the stage that ran in parallel: the sort of the leftovers, or their hash merge (then the same workers as
+       * "hash merge partitions: N (workers: M)") */
       if (gstats->parallel_num > 0)
 	{
 	  fprintf (fp, "%*c", indent + 8, ' ');
@@ -4038,13 +4976,9 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 	  fprintf (fp, "%*cSUBQUERY (uncorrelated)\n", indent, ' ');
 	  if (xasl_p->px_executor)
 	    {
-	      fprintf (fp,
-		       "%*c         (parallel workers: %d, time: %d, fetch: %lld, fetch_time: %lld, ioread: %lld)\n",
-		       indent, ' ', xasl_p->px_executor->get_parallelism () + 1,
-		       TO_MSEC (xasl_p->px_executor->get_stats ().elapsed_time),
-		       (long long int) xasl_p->px_executor->get_stats ().fetches,
-		       (long long int) xasl_p->px_executor->get_stats ().fetch_time,
-		       (long long int) xasl_p->px_executor->get_stats ().ioreads);
+	      fprintf (fp, "%*c         ", indent, ' ');
+	      qdump_print_px_subquery_stats_text (fp, xasl_p->px_executor);
+	      fprintf (fp, "\n");
 	    }
 	}
 
@@ -4064,689 +4998,5 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
     }
 }
 
-static const char *
-qdump_hashjoin_type_string (HASH_METHOD hash_method)
-{
-  switch (hash_method)
-    {
-    case HASH_METH_IN_MEM:
-      return "memory";
-
-    case HASH_METH_HYBRID:
-      return "hybrid";
-
-    case HASH_METH_HASH_FILE:
-      return "file";
-
-    case HASH_METH_NOT_USE:
-    default:
-      return "skip";
-    }
-}
-
-static void
-qdump_print_hashjoin_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
-{
-  XASL_NODE *outer_xasl, *inner_xasl;
-
-  HASHJOIN_PROC_NODE *proc;
-  HASHJOIN_STATS_GROUP *stats_group;
-  HASHJOIN_STATUS status;
-  HASHJOIN_STATS *stats, *part_stats, *current_stats;
-  UINT32 part_cnt, part_index;
-
-  char hash_method_str[24] = "";
-  const size_t hash_method_str_size = sizeof (hash_method_str);
-  static_assert (sizeof (hash_method_str) >= 24,
-		 "hash_method_str must hold \"memory+hybrid+file+skip\" (23 chars + NUL)");
-  int len;
-  bool need_separator;
-
-  assert (fp != NULL);
-  assert (xasl_p != NULL);
-
-  proc = &xasl_p->proc.hashjoin;
-  stats_group = &proc->stats_group;
-  status = stats_group->status;
-  stats = &stats_group->stats;
-  part_stats = stats_group->context_stats;
-  part_cnt = stats_group->context_cnt;
-
-  const bool is_partition_parallel = (status == HASHJOIN_STATUS_PARTITION || status == HASHJOIN_STATUS_PARALLEL);
-  assert (part_stats == NULL || is_partition_parallel || status == HASHJOIN_STATUS_PARALLEL_PROBE);
-
-  outer_xasl = proc->outer.xasl;
-  inner_xasl = proc->inner.xasl;
-  assert (outer_xasl != NULL);
-  assert (inner_xasl != NULL);
-
-  if (is_partition_parallel)
-    {
-      len = 0;
-      need_separator = false;
-
-      if (stats->use_hash_memory)
-	{
-	  len += snprintf (hash_method_str + len, hash_method_str_size - len, "%s",
-			   qdump_hashjoin_type_string (HASH_METH_IN_MEM));
-	  need_separator = true;
-	}
-
-      if (stats->use_hash_hybrid)
-	{
-	  len += snprintf (hash_method_str + len, hash_method_str_size - len, "%s%s",
-			   (need_separator) ? "+" : "", qdump_hashjoin_type_string (HASH_METH_HYBRID));
-	  need_separator = true;
-	}
-
-      if (stats->use_hash_file)
-	{
-	  len += snprintf (hash_method_str + len, hash_method_str_size - len, "%s%s",
-			   (need_separator) ? "+" : "", qdump_hashjoin_type_string (HASH_METH_HASH_FILE));
-	  need_separator = true;
-	}
-
-      if (stats->use_hash_skip)
-	{
-	  len += snprintf (hash_method_str + len, hash_method_str_size - len, "%s%s",
-			   (need_separator) ? "+" : "", qdump_hashjoin_type_string (HASH_METH_NOT_USE));
-	  need_separator = true;
-	}
-    }
-
-  indent += 2;
-
-  if (!is_partition_parallel)
-    {
-      XASL_NODE *build_xasl, *probe_xasl;
-
-      if (stats->swap_join_inputs)
-	{
-	  build_xasl = outer_xasl;
-	  probe_xasl = inner_xasl;
-	}
-      else
-	{
-	  build_xasl = inner_xasl;
-	  probe_xasl = outer_xasl;
-	}
-
-      /* no parallel subquery */
-      if (xasl_p->px_executor == NULL)
-	{
-	  TSC_ADD_TIMEVAL (stats->build.elapsed_time, build_xasl->xasl_stats.elapsed_time);
-	  stats->build.fetches += build_xasl->xasl_stats.fetches;
-	  stats->build.ioreads += build_xasl->xasl_stats.ioreads;
-
-	  TSC_ADD_TIMEVAL (stats->probe.elapsed_time, probe_xasl->xasl_stats.elapsed_time);
-	  stats->probe.fetches += probe_xasl->xasl_stats.fetches;
-	  stats->probe.ioreads += probe_xasl->xasl_stats.ioreads;
-	}
-
-      fprintf (fp, "%*cBUILD (time: %d, fetch: %ld, ioread: %ld, rows: %ld, method: %s", indent, ' ',
-	       TO_MSEC (stats->build.elapsed_time), stats->build.fetches, stats->build.ioreads,
-	       stats->build.qualified_rows, qdump_hashjoin_type_string (stats->hash_method));
-
-#if HASHJOIN_COLLISION_RATE
-      if (stats->use_hash_file)
-	{
-	  fprintf (fp, ")");
-	}
-      else
-	{
-	  fprintf (fp, ", collision_rate: %.0f%%)", stats->collision_rate * 100);
-	}
-#else
-      fprintf (fp, ")");
-#endif /* HASHJOIN_COLLISION_RATE */
-
-#if HASHJOIN_PROFILE_TIME
-      fprintf (fp, ", (F: %d, H: %d, I: %d)", TO_MSEC (stats->profile.build.fetch), TO_MSEC (stats->profile.build.hash),
-	       TO_MSEC (stats->profile.build.insert));
-#endif /* HASHJOIN_PROFILE_TIME */
-
-      fprintf (fp, "\n");
-
-      /* no parallel subquery */
-      if (xasl_p->px_executor == NULL)
-	{
-	  qdump_print_stats_text (fp, build_xasl, indent);
-	}
-
-      if (stats->num_parallel_threads > 1)
-	{
-	  assert (status == HASHJOIN_STATUS_PARALLEL_PROBE);
-	  fprintf (fp,
-		   "%*cPROBE (time: %d, fetch: %ld, ioread: %ld, readrows: %ld, readkeys: %ld, rows: %ld)\n",
-		   indent, ' ',
-		   TO_MSEC (stats->probe.elapsed_time),
-		   stats->probe.fetches, stats->probe.ioreads,
-		   stats->probe.read_rows, stats->probe.read_keys, stats->probe.qualified_rows);
-	  fprintf (fp,
-		   "%*c(parallel workers: %d, time: %d..%d, readrows: %lu..%lu, readkeys: %lu..%lu, rows: %lu..%lu)\n",
-		   indent + (int) (sizeof ("PROBE")), ' ', stats->num_parallel_threads,
-		   TO_MSEC (stats->probe.range.elapsed_time.min), TO_MSEC (stats->probe.range.elapsed_time.max),
-		   (unsigned long) stats->probe.range.read_rows.min, (unsigned long) stats->probe.range.read_rows.max,
-		   (unsigned long) stats->probe.range.read_keys.min, (unsigned long) stats->probe.range.read_keys.max,
-		   (unsigned long) stats->probe.range.qualified_rows.min,
-		   (unsigned long) stats->probe.range.qualified_rows.max);
-	}
-      else
-	{
-	  fprintf (fp,
-		   "%*cPROBE (time: %d, fetch: %ld, ioread: %ld, readrows: %ld, readkeys: %ld, rows: %ld)",
-		   indent, ' ', TO_MSEC (stats->probe.elapsed_time), stats->probe.fetches, stats->probe.ioreads,
-		   stats->probe.read_rows, stats->probe.read_keys, stats->probe.qualified_rows);
-
-#if HASHJOIN_PROFILE_TIME
-	  fprintf (fp, ", (F: %d, H: %d, S: %d, M: %d, A: %d)", TO_MSEC (stats->profile.probe.fetch),
-		   TO_MSEC (stats->profile.probe.hash), TO_MSEC (stats->profile.probe.search),
-		   TO_MSEC (stats->profile.probe.match), TO_MSEC (stats->profile.probe.add));
-#endif /* HASHJOIN_PROFILE_TIME */
-
-	  fprintf (fp, "\n");
-	}
-
-      /* no parallel subquery */
-      if (xasl_p->px_executor == NULL)
-	{
-	  qdump_print_stats_text (fp, probe_xasl, indent);
-	}
-    }
-  else
-    {
-      fprintf (fp, "%*cSPLIT (time: %d, fetch: %ld, ioread: %ld, partitions: %d)\n", indent, ' ',
-	       TO_MSEC (stats->split.elapsed_time), stats->split.fetches, stats->split.ioreads, part_cnt);
-
-      if (stats->num_parallel_threads > 1)
-	{
-	  fprintf (fp, "%*cPARALLEL (time: %d, fetch: %ld, ioread: %ld)\n", indent, ' ',
-		   TO_MSEC (stats->parallel.elapsed_time), stats->parallel.fetches, stats->parallel.ioreads);
-
-	  indent += 2;
-
-	  fprintf (fp, "%*cBUILD (time: %d..%d, fetch: %ld, ioread: %ld, rows: %ld, method: %s",
-		   indent, ' ', TO_MSEC (stats->build.range_elapsed_time.min),
-		   TO_MSEC (stats->build.range_elapsed_time.max), stats->build.fetches, stats->build.ioreads,
-		   stats->build.qualified_rows, hash_method_str);
-	}
-      else
-	{
-	  fprintf (fp, "%*cBUILD (time: %d, fetch: %ld, ioread: %ld, rows: %ld, method: %s",
-		   indent, ' ', TO_MSEC (stats->build.elapsed_time), stats->build.fetches, stats->build.ioreads,
-		   stats->build.qualified_rows, hash_method_str);
-	}
-
-#if HASHJOIN_COLLISION_RATE
-      if (stats->use_hash_file)
-	{
-	  fprintf (fp, ")\n");
-	}
-      else
-	{
-	  fprintf (fp, ", collision_rate: %.0f%%)\n", stats->collision_rate * 100);
-	}
-#else
-      fprintf (fp, ")\n");
-#endif /* HASHJOIN_COLLISION_RATE */
-
-#if HASHJOIN_DUMP_PARTITION
-      indent += 2;
-
-      for (part_index = 0; part_index < part_cnt; part_index++)
-	{
-	  current_stats = &part_stats[part_index];
-	  assert (current_stats != NULL);
-
-	  fprintf (fp, "%*c#%d (time: %d, fetch: %ld, ioread: %ld, rows: %ld, method: %s)", indent,
-		   ' ', part_index + 1, TO_MSEC (current_stats->build.elapsed_time), current_stats->build.fetches,
-		   current_stats->build.ioreads, current_stats->build.qualified_rows,
-		   qdump_hashjoin_type_string (current_stats->hash_method));
-
-#if HASHJOIN_PROFILE_TIME
-	  fprintf (fp, ", (F: %d, H: %d, I: %d)",
-		   TO_MSEC (current_stats->profile.build.fetch), TO_MSEC (current_stats->profile.build.hash),
-		   TO_MSEC (current_stats->profile.build.insert));
-#endif /* HASHJOIN_PROFILE_TIME */
-
-	  fprintf (fp, "\n");
-	}
-
-      indent -= 2;
-#endif /* HASHJOIN_DUMP_PARTITION */
-
-      if (stats->num_parallel_threads > 1)
-	{
-	  fprintf (fp,
-		   "%*cPROBE (time: %d..%d, fetch: %ld, ioread: %ld, readrows: %ld, readkeys: %ld, rows: %ld)\n",
-		   indent, ' ', TO_MSEC (stats->probe.range.elapsed_time.min),
-		   TO_MSEC (stats->probe.range.elapsed_time.max), stats->probe.fetches, stats->probe.ioreads,
-		   stats->probe.read_rows, stats->probe.read_keys, stats->probe.qualified_rows);
-	}
-      else
-	{
-	  fprintf (fp,
-		   "%*cPROBE (time: %d, fetch: %ld, ioread: %ld, readrows: %ld, readkeys: %ld, rows: %ld)\n",
-		   indent, ' ', TO_MSEC (stats->probe.elapsed_time),
-		   stats->probe.fetches, stats->probe.ioreads, stats->probe.read_rows, stats->probe.read_keys,
-		   stats->probe.qualified_rows);
-	}
-
-#if HASHJOIN_DUMP_PARTITION
-      indent += 2;
-
-      for (part_index = 0; part_index < part_cnt; part_index++)
-	{
-	  current_stats = &part_stats[part_index];
-	  assert (current_stats != NULL);
-
-	  fprintf (fp,
-		   "%*c#%d (time: %d, fetch: %ld, ioread: %ld, readrows: %ld, readkeys: %ld, rows: %ld)",
-		   indent, ' ', part_index + 1, TO_MSEC (current_stats->probe.elapsed_time),
-		   current_stats->probe.fetches, current_stats->probe.ioreads, current_stats->probe.read_rows,
-		   current_stats->probe.read_keys, current_stats->probe.qualified_rows);
-
-#if HASHJOIN_PROFILE_TIME
-	  fprintf (fp, ", (F: %d, H: %d, S: %d, M: %d, A: %d)",
-		   TO_MSEC (current_stats->profile.probe.fetch), TO_MSEC (current_stats->profile.probe.hash),
-		   TO_MSEC (current_stats->profile.probe.search), TO_MSEC (current_stats->profile.probe.match),
-		   TO_MSEC (current_stats->profile.probe.add));
-#endif /* HASHJOIN_PROFILE_TIME */
-
-	  fprintf (fp, "\n");
-	}
-
-      indent -= 2;
-#endif /* HASHJOIN_DUMP_PARTITION */
-
-      if (stats->num_parallel_threads > 1)
-	{
-	  indent -= 2;
-	}
-
-#if HASHJOIN_PROFILE_TIME
-      fprintf (fp, "%*cMERGE (time: %d, fetch: %ld, ioread: %ld, rows: %ld)\n", indent, ' ',
-	       TO_MSEC (stats->profile.merge.elapsed_time), stats->profile.merge.fetches, stats->profile.merge.ioreads,
-	       stats->profile.merge.qualified_rows);
-#endif /* HASHJOIN_PROFILE_TIME */
-    }
-
-  /* parallel subquery or partitioned hash join */
-  if (xasl_p->px_executor != NULL || is_partition_parallel)
-    {
-      fprintf (fp, "%*cSUBQUERY (uncorrelated)\n", indent, ' ');
-
-      if (xasl_p->px_executor)
-	{
-	  fprintf (fp,
-		   "%*c         (parallel workers: %d, time: %d, fetch: %lld, fetch_time: %lld, ioread: %lld)\n",
-		   indent, ' ', xasl_p->px_executor->get_parallelism () + 1,
-		   TO_MSEC (xasl_p->px_executor->get_stats ().elapsed_time),
-		   (long long int) xasl_p->px_executor->get_stats ().fetches,
-		   (long long int) xasl_p->px_executor->get_stats ().fetch_time,
-		   (long long int) xasl_p->px_executor->get_stats ().ioreads);
-	}
-
-      qdump_print_stats_text (fp, outer_xasl, indent);
-      qdump_print_stats_text (fp, inner_xasl, indent);
-    }
-}
-
-static void
-qdump_print_hashjoin_stats_json (xasl_node * xasl_p, trace_json_t * parent)
-{
-  trace_json_t *split, *part_array, *parallel, *build, *probe, *merge, *subquery;
-  trace_json_t *input, *profile;
-
-  XASL_NODE *outer_xasl, *inner_xasl;
-
-  HASHJOIN_PROC_NODE *proc;
-  HASHJOIN_STATS_GROUP *stats_group;
-  HASHJOIN_STATUS status;
-  HASHJOIN_STATS *stats, *part_stats, *current_stats;
-  UINT32 part_cnt, part_index;
-
-  char hash_method_str[24] = "";
-  char time_str[32];		/* 25 bytes needed; rounded up for 8-byte alignment */
-  char rows_str[48];		/* 43 bytes needed; rounded up for 8-byte alignment */
-  const size_t hash_method_str_size = sizeof (hash_method_str);
-  const size_t time_str_size = sizeof (time_str);
-  const size_t rows_str_size = sizeof (rows_str);
-  static_assert (sizeof (hash_method_str) >= 24,
-		 "hash_method_str must hold \"memory+hybrid+file+skip\" (23 chars + NUL)");
-  static_assert (sizeof (time_str) >= 25, "time_str must hold \"INT_MIN..INT_MAX\" (24 chars + NUL)");
-  static_assert (sizeof (rows_str) >= 43, "rows_str must hold \"ULONG_MAX..ULONG_MAX\" (42 chars + NUL)");
-  int len;
-  bool need_separator;
-
-  assert (xasl_p != NULL);
-  assert (parent != NULL);
-
-  proc = &xasl_p->proc.hashjoin;
-  stats_group = &proc->stats_group;
-  status = stats_group->status;
-  stats = &stats_group->stats;
-  part_stats = stats_group->context_stats;
-  part_cnt = stats_group->context_cnt;
-
-  const bool is_partition_parallel = (status == HASHJOIN_STATUS_PARTITION || status == HASHJOIN_STATUS_PARALLEL);
-  assert (part_stats == NULL || is_partition_parallel || status == HASHJOIN_STATUS_PARALLEL_PROBE);
-
-  outer_xasl = proc->outer.xasl;
-  inner_xasl = proc->inner.xasl;
-  assert (outer_xasl != NULL);
-  assert (inner_xasl != NULL);
-
-  if (is_partition_parallel)
-    {
-      len = 0;
-      need_separator = false;
-
-      if (stats->use_hash_memory)
-	{
-	  len += snprintf (hash_method_str + len, hash_method_str_size - len, "%s",
-			   qdump_hashjoin_type_string (HASH_METH_IN_MEM));
-	  need_separator = true;
-	}
-
-      if (stats->use_hash_hybrid)
-	{
-	  len += snprintf (hash_method_str + len, hash_method_str_size - len, "%s%s",
-			   (need_separator) ? "+" : "", qdump_hashjoin_type_string (HASH_METH_HYBRID));
-	  need_separator = true;
-	}
-
-      if (stats->use_hash_file)
-	{
-	  len += snprintf (hash_method_str + len, hash_method_str_size - len, "%s%s",
-			   (need_separator) ? "+" : "", qdump_hashjoin_type_string (HASH_METH_HASH_FILE));
-	  need_separator = true;
-	}
-
-      if (stats->use_hash_skip)
-	{
-	  len += snprintf (hash_method_str + len, hash_method_str_size - len, "%s%s",
-			   (need_separator) ? "+" : "", qdump_hashjoin_type_string (HASH_METH_NOT_USE));
-	  need_separator = true;
-	}
-    }
-
-  if (!is_partition_parallel)
-    {
-      XASL_NODE *build_xasl, *probe_xasl;
-
-      if (stats->swap_join_inputs)
-	{
-	  build_xasl = outer_xasl;
-	  probe_xasl = inner_xasl;
-	}
-      else
-	{
-	  build_xasl = inner_xasl;
-	  probe_xasl = outer_xasl;
-	}
-
-      /* no parallel subquery */
-      if (xasl_p->px_executor == NULL)
-	{
-	  TSC_ADD_TIMEVAL (stats->build.elapsed_time, build_xasl->xasl_stats.elapsed_time);
-	  stats->build.fetches += build_xasl->xasl_stats.fetches;
-	  stats->build.ioreads += build_xasl->xasl_stats.ioreads;
-
-	  TSC_ADD_TIMEVAL (stats->probe.elapsed_time, probe_xasl->xasl_stats.elapsed_time);
-	  stats->probe.fetches += probe_xasl->xasl_stats.fetches;
-	  stats->probe.ioreads += probe_xasl->xasl_stats.ioreads;
-	}
-
-      build = trace_json_object ();
-      trace_json_object_set_new (build, "time", trace_json_integer (TO_MSEC (stats->build.elapsed_time)));
-      trace_json_object_set_new (build, "fetch", trace_json_integer (stats->build.fetches));
-      trace_json_object_set_new (build, "ioread", trace_json_integer (stats->build.ioreads));
-      trace_json_object_set_new (build, "rows", trace_json_integer (stats->build.qualified_rows));
-      trace_json_object_set_new (build, "method", trace_json_string (qdump_hashjoin_type_string (stats->hash_method)));
-
-#if HASHJOIN_COLLISION_RATE
-      if (stats->use_hash_file)
-	{
-	  /* nothing to do */
-	}
-      else
-	{
-	  trace_json_object_set_new (build, "collision_rate", trace_json_real (stats->collision_rate * 100));
-	}
-#endif /* HASHJOIN_COLLISION_RATE */
-      trace_json_object_set_new (parent, "build", build);
-
-#if HASHJOIN_PROFILE_TIME
-      profile = trace_json_object ();
-      trace_json_object_set_new (profile, "F", trace_json_integer (TO_MSEC (stats->profile.build.fetch)));
-      trace_json_object_set_new (profile, "H", trace_json_integer (TO_MSEC (stats->profile.build.hash)));
-      trace_json_object_set_new (profile, "I", trace_json_integer (TO_MSEC (stats->profile.build.insert)));
-      trace_json_object_set_new (build, "profile", profile);
-#endif /* HASHJOIN_PROFILE_TIME */
-
-      /* no parallel subquery */
-      if (xasl_p->px_executor == NULL)
-	{
-	  input = trace_json_object ();
-	  qdump_print_stats_json (build_xasl, input);
-	  trace_json_object_set_new (build, "input", input);
-	}
-
-      probe = trace_json_object ();
-      trace_json_object_set_new (probe, "time", trace_json_integer (TO_MSEC (stats->probe.elapsed_time)));
-      trace_json_object_set_new (probe, "fetch", trace_json_integer (stats->probe.fetches));
-      trace_json_object_set_new (probe, "ioread", trace_json_integer (stats->probe.ioreads));
-      trace_json_object_set_new (probe, "readrows", trace_json_integer (stats->probe.read_rows));
-      trace_json_object_set_new (probe, "readkeys", trace_json_integer (stats->probe.read_keys));
-      trace_json_object_set_new (probe, "rows", trace_json_integer (stats->probe.qualified_rows));
-      trace_json_object_set_new (parent, "probe", probe);
-
-#if HASHJOIN_PROFILE_TIME
-      profile = trace_json_object ();
-      trace_json_object_set_new (profile, "F", trace_json_integer (TO_MSEC (stats->profile.probe.fetch)));
-      trace_json_object_set_new (profile, "H", trace_json_integer (TO_MSEC (stats->profile.probe.hash)));
-      trace_json_object_set_new (profile, "S", trace_json_integer (TO_MSEC (stats->profile.probe.search)));
-      trace_json_object_set_new (profile, "M", trace_json_integer (TO_MSEC (stats->profile.probe.match)));
-      trace_json_object_set_new (profile, "A", trace_json_integer (TO_MSEC (stats->profile.probe.add)));
-      trace_json_object_set_new (probe, "profile", profile);
-#endif /* HASHJOIN_PROFILE_TIME */
-
-      if (stats->num_parallel_threads > 1)
-	{
-	  parallel = trace_json_object ();
-
-	  trace_json_object_set_new (parallel, "parallel workers", trace_json_integer (stats->num_parallel_threads));
-
-	  snprintf (time_str, time_str_size, "%d..%d", TO_MSEC (stats->probe.range.elapsed_time.min),
-		    TO_MSEC (stats->probe.range.elapsed_time.max));
-	  trace_json_object_set_new (parallel, "time", trace_json_string (time_str));
-
-	  snprintf (rows_str, rows_str_size, "%lu..%lu", (unsigned long) stats->probe.range.read_rows.min,
-		    (unsigned long) stats->probe.range.read_rows.max);
-	  trace_json_object_set_new (parallel, "readrows", trace_json_string (rows_str));
-
-	  snprintf (rows_str, rows_str_size, "%lu..%lu", (unsigned long) stats->probe.range.read_keys.min,
-		    (unsigned long) stats->probe.range.read_keys.max);
-	  trace_json_object_set_new (parallel, "readkeys", trace_json_string (rows_str));
-
-	  snprintf (rows_str, rows_str_size, "%lu..%lu", (unsigned long) stats->probe.range.qualified_rows.min,
-		    (unsigned long) stats->probe.range.qualified_rows.max);
-	  trace_json_object_set_new (parallel, "rows", trace_json_string (rows_str));
-
-	  trace_json_object_set_new (probe, "parallel", parallel);
-	}
-
-      /* no parallel subquery */
-      if (xasl_p->px_executor == NULL)
-	{
-	  input = trace_json_object ();
-	  qdump_print_stats_json (probe_xasl, input);
-	  trace_json_object_set_new (probe, "input", input);
-	}
-    }
-  else
-    {
-      split = trace_json_object ();
-      trace_json_object_set_new (split, "time", trace_json_integer (TO_MSEC (stats->split.elapsed_time)));
-      trace_json_object_set_new (split, "fetch", trace_json_integer (stats->split.fetches));
-      trace_json_object_set_new (split, "ioread", trace_json_integer (stats->split.ioreads));
-      trace_json_object_set_new (split, "partitions", trace_json_integer (part_cnt));
-      trace_json_object_set_new (parent, "split", split);
-
-      build = trace_json_object ();
-      if (stats->num_parallel_threads > 1)
-	{
-	  snprintf (time_str, time_str_size, "%d..%d", TO_MSEC (stats->build.range_elapsed_time.min),
-		    TO_MSEC (stats->build.range_elapsed_time.max));
-
-	  trace_json_object_set_new (build, "time", trace_json_string (time_str));
-	}
-      else
-	{
-	  trace_json_object_set_new (build, "time", trace_json_integer (TO_MSEC (stats->build.elapsed_time)));
-	}
-      trace_json_object_set_new (build, "fetch", trace_json_integer (stats->build.fetches));
-      trace_json_object_set_new (build, "ioread", trace_json_integer (stats->build.ioreads));
-      trace_json_object_set_new (build, "rows", trace_json_integer (stats->build.qualified_rows));
-      trace_json_object_set_new (build, "method", trace_json_string (hash_method_str));
-
-#if HASHJOIN_COLLISION_RATE
-      if (stats->use_hash_file)
-	{
-	  /* nothing to do */
-	}
-      else
-	{
-	  trace_json_object_set_new (build, "collision_rate", trace_json_real (stats->collision_rate * 100));
-	}
-#endif /* HASHJOIN_COLLISION_RATE */
-
-#if HASHJOIN_DUMP_PARTITION
-      part_array = trace_json_array ();
-
-      for (part_index = 0; part_index < part_cnt; part_index++)
-	{
-	  current_stats = &part_stats[part_index];
-	  assert (current_stats != NULL);
-
-	  input = trace_json_object ();
-	  trace_json_object_set_new (input, "time", trace_json_integer (TO_MSEC (current_stats->build.elapsed_time)));
-	  trace_json_object_set_new (input, "fetch", trace_json_integer (current_stats->build.fetches));
-	  trace_json_object_set_new (input, "ioread", trace_json_integer (current_stats->build.ioreads));
-	  trace_json_object_set_new (input, "rows", trace_json_integer (current_stats->build.qualified_rows));
-	  trace_json_object_set_new (input, "method",
-				     trace_json_string (qdump_hashjoin_type_string (current_stats->hash_method)));
-	  trace_json_array_append_new (part_array, input);
-
-#if HASHJOIN_PROFILE_TIME
-	  profile = trace_json_object ();
-	  trace_json_object_set_new (profile, "F", trace_json_integer (TO_MSEC (current_stats->profile.build.fetch)));
-	  trace_json_object_set_new (profile, "H", trace_json_integer (TO_MSEC (current_stats->profile.build.hash)));
-	  trace_json_object_set_new (profile, "I", trace_json_integer (TO_MSEC (current_stats->profile.build.insert)));
-	  trace_json_object_set_new (input, "profile", profile);
-#endif /* HASHJOIN_PROFILE_TIME */
-	}
-
-      trace_json_object_set_new (build, "partition_list", part_array);
-#endif /* HASHJOIN_DUMP_PARTITION */
-
-      probe = trace_json_object ();
-      if (stats->num_parallel_threads > 1)
-	{
-	  snprintf (time_str, time_str_size, "%d..%d", TO_MSEC (stats->probe.range.elapsed_time.min),
-		    TO_MSEC (stats->probe.range.elapsed_time.max));
-	  trace_json_object_set_new (probe, "time", trace_json_string (time_str));
-	}
-      else
-	{
-	  trace_json_object_set_new (probe, "time", trace_json_integer (TO_MSEC (stats->probe.elapsed_time)));
-	}
-      trace_json_object_set_new (probe, "fetch", trace_json_integer (stats->probe.fetches));
-      trace_json_object_set_new (probe, "ioread", trace_json_integer (stats->probe.ioreads));
-      trace_json_object_set_new (probe, "readrows", trace_json_integer (stats->probe.read_rows));
-      trace_json_object_set_new (probe, "readkeys", trace_json_integer (stats->probe.read_keys));
-      trace_json_object_set_new (probe, "rows", trace_json_integer (stats->probe.qualified_rows));
-
-#if HASHJOIN_DUMP_PARTITION
-      part_array = trace_json_array ();
-
-      for (part_index = 0; part_index < part_cnt; part_index++)
-	{
-	  current_stats = &part_stats[part_index];
-	  assert (current_stats != NULL);
-
-	  input = trace_json_object ();
-	  trace_json_object_set_new (input, "part_id", trace_json_integer (part_index + 1));
-	  trace_json_object_set_new (input, "time", trace_json_integer (TO_MSEC (current_stats->probe.elapsed_time)));
-	  trace_json_object_set_new (input, "fetch", trace_json_integer (current_stats->probe.fetches));
-	  trace_json_object_set_new (input, "ioread", trace_json_integer (current_stats->probe.ioreads));
-	  trace_json_object_set_new (input, "readrows", trace_json_integer (current_stats->probe.read_rows));
-	  trace_json_object_set_new (input, "readkeys", trace_json_integer (current_stats->probe.read_keys));
-	  trace_json_object_set_new (input, "rows", trace_json_integer (current_stats->probe.qualified_rows));
-	  trace_json_array_append_new (part_array, input);
-
-#if HASHJOIN_PROFILE_TIME
-	  profile = trace_json_object ();
-	  trace_json_object_set_new (profile, "F", trace_json_integer (TO_MSEC (current_stats->profile.probe.fetch)));
-	  trace_json_object_set_new (profile, "H", trace_json_integer (TO_MSEC (current_stats->profile.probe.hash)));
-	  trace_json_object_set_new (profile, "S", trace_json_integer (TO_MSEC (current_stats->profile.probe.search)));
-	  trace_json_object_set_new (profile, "M", trace_json_integer (TO_MSEC (current_stats->profile.probe.match)));
-	  trace_json_object_set_new (profile, "A", trace_json_integer (TO_MSEC (current_stats->profile.probe.add)));
-	  trace_json_object_set_new (input, "profile", profile);
-#endif /* HASHJOIN_PROFILE_TIME */
-	}
-
-      trace_json_object_set_new (probe, "partition_list", part_array);
-#endif /* HASHJOIN_DUMP_PARTITION */
-
-      if (stats->num_parallel_threads > 1)
-	{
-	  parallel = trace_json_object ();
-	  trace_json_object_set_new (parallel, "time", trace_json_integer (TO_MSEC (stats->parallel.elapsed_time)));
-
-	  trace_json_object_set_new (parent, "parallel", parallel);
-	  trace_json_object_set_new (parallel, "build", build);
-	  trace_json_object_set_new (parallel, "probe", probe);
-	}
-      else
-	{
-	  trace_json_object_set_new (parent, "build", build);
-	  trace_json_object_set_new (parent, "probe", probe);
-	}
-
-#if HASHJOIN_PROFILE_TIME
-      merge = trace_json_object ();
-      trace_json_object_set_new (merge, "time", trace_json_integer (TO_MSEC (stats->profile.merge.elapsed_time)));
-      trace_json_object_set_new (merge, "fetch", trace_json_integer (stats->profile.merge.fetches));
-      trace_json_object_set_new (merge, "ioread", trace_json_integer (stats->profile.merge.ioreads));
-      trace_json_object_set_new (merge, "rows", trace_json_integer (stats->profile.merge.qualified_rows));
-      trace_json_object_set_new (parent, "merge", merge);
-#endif /* HASHJOIN_PROFILE_TIME */
-    }
-
-  /* parallel subquery or partitioned hash join */
-  if (xasl_p->px_executor != NULL || is_partition_parallel)
-    {
-      subquery = trace_json_array ();
-
-      if (xasl_p->px_executor)
-	{
-	  input = trace_json_object ();
-	  qdump_print_px_subquery_stats_json (xasl_p->px_executor, input);
-	  trace_json_array_append_new (subquery, input);
-	}
-
-      input = trace_json_object ();
-      qdump_print_stats_json (outer_xasl, input);
-      trace_json_array_append_new (subquery, input);
-
-      input = trace_json_object ();
-      qdump_print_stats_json (inner_xasl, input);
-      trace_json_array_append_new (subquery, input);
-
-      trace_json_object_set_new (parent, "SUBQUERY (uncorrelated)", subquery);
-    }
-}
 
 #endif /* SERVER_MODE */

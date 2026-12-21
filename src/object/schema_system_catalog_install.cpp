@@ -29,15 +29,12 @@
 #include "schema_system_catalog_constants.h"
 #include "sp_constants.hpp"
 #include "trigger_manager.h"
-#include "work_space.h"
-#include "schema_system_catalog_builder.hpp"
-#include "schema_system_catalog_definition.hpp"
-#include "schema_manager.h"
+#include "schema_system_metadata_builder.hpp"
+#include "schema_system_metadata_definition.hpp"
 #include "authenticate.h"
+#include "system_parameter.h"
 
 #define CT_DUAL_DUMMY   "dummy"
-
-using namespace std::literals;
 
 static std::function<int (DB_VALUE *)>
 make_int_value_fn (int num)
@@ -75,9 +72,9 @@ make_numeric_value_fn (const char *str)
 }
 
 /* ========================================================================== */
-/* NEW DEFINITION (initializers for CLASS) */
+/* ROW INITIALIZERS (CLASS) */
 /* ========================================================================== */
-int
+static int
 catcls_add_data_type (DB_OBJECT *class_mop)
 {
   DB_OBJECT *obj;
@@ -93,7 +90,7 @@ catcls_add_data_type (DB_OBJECT *class_mop)
     NULL /* OID */,
     NULL /* VALUE */, "NUMERIC", "BIT", "VARBIT", "CHAR",
 
-    /* TODO:
+    /*
      * DB_TYPE_NCHAR and DB_TYPE_VARNCHAR will no longer be used(NCHAR was deprecated).
      * However, to maintain compatibility with previous versions, the enum list will be preserved.
      */
@@ -102,9 +99,9 @@ catcls_add_data_type (DB_OBJECT *class_mop)
     NULL /* RESULTSET */, NULL /* MIDXKEY */,
     NULL /* TABLE */,
     "BIGINT", "DATETIME",
-    "BLOB", "CLOB", "ENUM",
-    "TIMESTAMPTZ", "TIMESTAMPLTZ", "DATETIMETZ", "DATETIMELTZ",
-    "JSON"
+    "BLOB", "CLOB",
+    "ENUM", "TIMESTAMPTZ", "TIMESTAMPLTZ", "DATETIMETZ", "DATETIMELTZ",
+    "JSON", "BFILE", "CFILE"
   };
 
   for (i = 0; i < DB_TYPE_LAST; i++)
@@ -215,8 +212,8 @@ catcls_add_dual (DB_OBJECT *class_mop)
   return error_code;
 }
 
-int
-catcls_add_charsets (struct db_object *class_mop)
+static int
+catcls_add_charsets (DB_OBJECT *class_mop)
 {
   int i;
 
@@ -259,168 +256,184 @@ catcls_add_charsets (struct db_object *class_mop)
 /* MAIN APIS */
 /* ========================================================================== */
 
-static std::vector<cubschema::catcls_function> clist;
-static std::vector<cubschema::catcls_function> vclist;
-
-void
-catcls_init (void)
+static std::vector<cubschema::system_metadata_definition>
+catcls_get_class_definitions (void)
 {
   using namespace cubschema;
 
-  // TODO: for late initialization (for au_init () to retrieve MOPs: Au_dba_user and Au_public_user)
-#define ADD_TABLE_DEFINITION(name,def) clist.emplace_back(name, def)
-#define ADD_VIEW_DEFINITION(name,def) vclist.emplace_back(name, def)
+  return
+  {
+    system_catalog_initializer::get_class (),
+    system_catalog_initializer::get_attribute (),
+    system_catalog_initializer::get_domain (),
+    system_catalog_initializer::get_method (),
+    system_catalog_initializer::get_meth_sig (),
+    system_catalog_initializer::get_meth_arg (),
+    system_catalog_initializer::get_meth_file (),
+    system_catalog_initializer::get_query_spec (),
+    system_catalog_initializer::get_index (),
+    system_catalog_initializer::get_index_key (),
+    system_catalog_initializer::get_auth (),
+    system_catalog_initializer::get_trigger (),
+    system_catalog_initializer::get_partition (),
+    system_catalog_initializer::get_data_type (),
+    system_catalog_initializer::get_stored_procedure (),
+    system_catalog_initializer::get_stored_procedure_args (),
+    system_catalog_initializer::get_stored_procedure_code (),
+    system_catalog_initializer::get_serial (),
+    system_catalog_initializer::get_ha_apply_info (),
+    system_catalog_initializer::get_collation (),
+    system_catalog_initializer::get_charset (),
+    system_catalog_initializer::get_dual (),
+    system_catalog_initializer::get_synonym (),
+    system_catalog_initializer::get_server (),
+    system_catalog_initializer::get_histogram (),
+    system_catalog_initializer::get_global_tran (),
+    system_catalog_initializer::get_ha_apply_stat (),
+    system_catalog_initializer::get_ha_apply_worker_stat (),
+    system_catalog_initializer::get_ha_applied_tx_marker (),
+    system_catalog_initializer::get_sensitivity_label (),
+    system_catalog_initializer::get_sensitivity_label_grade (),
+    system_catalog_initializer::get_sensitivity_label_info_type (),
+    system_catalog_initializer::get_sensitivity_label_source ()
+  };
+}
 
-  ADD_TABLE_DEFINITION (CT_CLASS_NAME, system_catalog_initializer::get_class ());
-  ADD_TABLE_DEFINITION (CT_ATTRIBUTE_NAME, system_catalog_initializer::get_attribute ());
-  ADD_TABLE_DEFINITION (CT_DOMAIN_NAME, system_catalog_initializer::get_domain ());
-  ADD_TABLE_DEFINITION (CT_METHOD_NAME, system_catalog_initializer::get_method ());
-  ADD_TABLE_DEFINITION (CT_METHSIG_NAME, system_catalog_initializer::get_meth_sig ());
-  ADD_TABLE_DEFINITION (CT_METHARG_NAME, system_catalog_initializer::get_meth_arg ());
-  ADD_TABLE_DEFINITION (CT_METHFILE_NAME, system_catalog_initializer::get_meth_file ());
-  ADD_TABLE_DEFINITION (CT_QUERYSPEC_NAME, system_catalog_initializer::get_query_spec ());
-  ADD_TABLE_DEFINITION (CT_INDEX_NAME, system_catalog_initializer::get_index ());
-  ADD_TABLE_DEFINITION (CT_INDEXKEY_NAME, system_catalog_initializer::get_index_key ());
-  ADD_TABLE_DEFINITION (CT_CLASSAUTH_NAME, system_catalog_initializer::get_auth ());
-  ADD_TABLE_DEFINITION (CT_TRIGGER_NAME, system_catalog_initializer::get_trigger ());
-  ADD_TABLE_DEFINITION (CT_PARTITION_NAME, system_catalog_initializer::get_partition ());
-  ADD_TABLE_DEFINITION (CT_DATATYPE_NAME, system_catalog_initializer::get_data_type ());
-  ADD_TABLE_DEFINITION (CT_STORED_PROC_NAME, system_catalog_initializer::get_stored_procedure ());
-  ADD_TABLE_DEFINITION (CT_STORED_PROC_ARGS_NAME, system_catalog_initializer::get_stored_procedure_args ());
-  ADD_TABLE_DEFINITION (CT_STORED_PROC_CODE_NAME, system_catalog_initializer::get_stored_procedure_code ());
-  ADD_TABLE_DEFINITION (CT_SERIAL_NAME, system_catalog_initializer::get_serial ());
-  ADD_TABLE_DEFINITION (CT_HA_APPLY_INFO_NAME, system_catalog_initializer::get_ha_apply_info ());
-  ADD_TABLE_DEFINITION (CT_COLLATION_NAME, system_catalog_initializer::get_collation ());
-  ADD_TABLE_DEFINITION (CT_CHARSET_NAME, system_catalog_initializer::get_charset ());
-  ADD_TABLE_DEFINITION (CT_DUAL_NAME, system_catalog_initializer::get_dual ());
-  ADD_TABLE_DEFINITION (CT_SYNONYM_NAME, system_catalog_initializer::get_synonym ());
-  ADD_TABLE_DEFINITION (CT_SERVER_NAME, system_catalog_initializer::get_server ());
-  ADD_TABLE_DEFINITION (CT_HISTOGRAM_NAME, system_catalog_initializer::get_histogram());
-  ADD_TABLE_DEFINITION (CT_GLOBAL_TRAN_NAME, system_catalog_initializer::get_global_tran ());
+static std::vector<cubschema::system_metadata_definition>
+catcls_get_vclass_definitions (void)
+{
+  using namespace cubschema;
 
-  ADD_VIEW_DEFINITION (CTV_CLASS_NAME, system_catalog_initializer::get_view_class ());
-  ADD_VIEW_DEFINITION (CTV_SUPER_CLASS_NAME, system_catalog_initializer::get_view_direct_super_class ());
-  ADD_VIEW_DEFINITION (CTV_VCLASS_NAME, system_catalog_initializer::get_view_vclass ());
-  ADD_VIEW_DEFINITION (CTV_ATTRIBUTE_NAME, system_catalog_initializer::get_view_attribute ());
-  ADD_VIEW_DEFINITION (CTV_ATTR_SD_NAME, system_catalog_initializer::get_view_attr_setdomain_elm ());
-  ADD_VIEW_DEFINITION (CTV_METHOD_NAME, system_catalog_initializer::get_view_method ());
-  ADD_VIEW_DEFINITION (CTV_METHARG_NAME, system_catalog_initializer::get_view_meth_arg ());
-  ADD_VIEW_DEFINITION (CTV_METHARG_SD_NAME, system_catalog_initializer::get_view_meth_arg_setdomain_elm ());
-  ADD_VIEW_DEFINITION (CTV_METHFILE_NAME, system_catalog_initializer::get_view_meth_file ());
-  ADD_VIEW_DEFINITION (CTV_INDEX_NAME, system_catalog_initializer::get_view_index ());
-  ADD_VIEW_DEFINITION (CTV_INDEXKEY_NAME, system_catalog_initializer::get_view_index_key ());
-  ADD_VIEW_DEFINITION (CTV_AUTH_NAME, system_catalog_initializer::get_view_auth ());
-  ADD_VIEW_DEFINITION (CTV_TRIGGER_NAME, system_catalog_initializer::get_view_trigger ());
-  ADD_VIEW_DEFINITION (CTV_PARTITION_NAME, system_catalog_initializer::get_view_partition ());
-  ADD_VIEW_DEFINITION (CTV_STORED_PROC_NAME, system_catalog_initializer::get_view_stored_procedure ());
-  ADD_VIEW_DEFINITION (CTV_STORED_PROC_ARGS_NAME, system_catalog_initializer::get_view_stored_procedure_args ());
-  ADD_VIEW_DEFINITION (CTV_SERIAL_NAME, system_catalog_initializer::get_view_serial ());
-  ADD_VIEW_DEFINITION (CTV_HA_APPLY_INFO_NAME, system_catalog_initializer::get_view_ha_apply_info ());
-  ADD_VIEW_DEFINITION (CTV_COLLATION_NAME, system_catalog_initializer::get_view_collation ());
-  ADD_VIEW_DEFINITION (CTV_USER_NAME, system_catalog_initializer::get_view_user ());
-  ADD_VIEW_DEFINITION (CTV_AUTHORIZATION_NAME, system_catalog_initializer::get_view_authorization ());
-  ADD_VIEW_DEFINITION (CTV_CHARSET_NAME, system_catalog_initializer::get_view_charset ());
-  ADD_VIEW_DEFINITION (CTV_SERVER_NAME, system_catalog_initializer::get_view_server ());
-  ADD_VIEW_DEFINITION (CTV_SYNONYM_NAME, system_catalog_initializer::get_view_synonym ());
-  ADD_VIEW_DEFINITION (CTV_HISTOGRAM_NAME, system_catalog_initializer::get_view_db_histogram ());
+  return
+  {
+    system_catalog_initializer::get_view_class (),
+    system_catalog_initializer::get_view_direct_super_class (),
+    system_catalog_initializer::get_view_vclass (),
+    system_catalog_initializer::get_view_attribute (),
+    system_catalog_initializer::get_view_attr_setdomain_elm (),
+    system_catalog_initializer::get_view_method (),
+    system_catalog_initializer::get_view_meth_arg (),
+    system_catalog_initializer::get_view_meth_arg_setdomain_elm (),
+    system_catalog_initializer::get_view_meth_file (),
+    system_catalog_initializer::get_view_index (),
+    system_catalog_initializer::get_view_index_key (),
+    system_catalog_initializer::get_view_auth (),
+    system_catalog_initializer::get_view_trigger (),
+    system_catalog_initializer::get_view_partition (),
+    system_catalog_initializer::get_view_stored_procedure (),
+    system_catalog_initializer::get_view_stored_procedure_args (),
+    system_catalog_initializer::get_view_serial (),
+    system_catalog_initializer::get_view_ha_apply_info (),
+    system_catalog_initializer::get_view_collation (),
+    system_catalog_initializer::get_view_user (),
+    system_catalog_initializer::get_view_authorization (),
+    system_catalog_initializer::get_view_charset (),
+    system_catalog_initializer::get_view_server (),
+    system_catalog_initializer::get_view_synonym (),
+    system_catalog_initializer::get_view_db_histogram (),
+    system_catalog_initializer::get_view_sensitivity_label (),
+    system_catalog_initializer::get_view_sensitivity_label_grade (),
+    system_catalog_initializer::get_view_sensitivity_label_info_type (),
+    system_catalog_initializer::get_view_sensitivity_label_source ()
+  };
 }
 
 int
 catcls_install (void)
 {
+  const std::vector<cubschema::system_metadata_definition> class_defs = catcls_get_class_definitions ();
+  const std::vector<cubschema::system_metadata_definition> vclass_defs = catcls_get_vclass_definitions ();
   int error_code = NO_ERROR;
-  const size_t num_classes = clist.size ();
-  const size_t num_vclasses = vclist.size ();
-  std::vector<MOP> class_mop (num_classes, nullptr);
   int save;
-  size_t i;
+
+  namespace metadata_builder = cubschema::system_metadata_builder;
+
   AU_SAVE_AND_DISABLE (save);
-
-  using catalog_builder = cubschema::system_catalog_builder;
-
-  au_set_user (Au_dba_user); // change to dba user
-
-  for (i = 0; i < num_classes; i++)
+  error_code = metadata_builder::install_classes (class_defs);
+  if (error_code == NO_ERROR)
     {
-      // new routine
-      class_mop[i] = catalog_builder::create_and_mark_system_class (clist[i].name);
-      if (class_mop[i] == nullptr)
-	{
-	  assert (false);
-	  error_code = er_errid ();
-	  goto end;
-	}
+      error_code = metadata_builder::install_vclasses (vclass_defs);
     }
-
-  for (i = 0; i < num_classes; i++)
-    {
-      // new routine
-      error_code = catalog_builder::build_class (class_mop[i], clist[i].definition);
-      if (error_code != NO_ERROR)
-	{
-	  assert (false);
-	  goto end;
-	}
-    }
-
-  for (i = 0; i < num_vclasses; i++)
-    {
-      // new routine
-      MOP class_mop = catalog_builder::create_and_mark_system_class (vclist[i].name);
-      if (class_mop != nullptr)
-	{
-	  error_code = catalog_builder::build_vclass (class_mop, vclist[i].definition);
-	}
-
-      error_code = er_errid();
-      if (error_code != NO_ERROR)
-	{
-	  goto end;
-	}
-    }
-
-end:
   AU_RESTORE (save);
 
-  clist.clear ();
-  vclist.clear ();
+  return error_code;
+}
+
+/*
+ * sm_check_vclass_names () - collect the objects whose name, after name_prefix, is a system vclass name
+ *   return: error code
+ *   query(in): a query that returns the name, owner name and kind of each object
+ *   name_prefix(in): the owner prefix the returned names lack
+ *   conflicts(out): the kind, owner and name appended for each name that is a system vclass name
+ */
+int
+sm_check_vclass_names (const char *query, const char *name_prefix, std::vector<sm_vclass_name_conflict> &conflicts)
+{
+  DB_QUERY_RESULT *query_result = NULL;
+  DB_QUERY_ERROR query_error;
+  DB_VALUE values[3];
+  int cursor;
+  int error_code = NO_ERROR;
+  int save;
+
+  AU_SAVE_AND_DISABLE (save);
+  error_code = db_compile_and_execute_local (query, &query_result, &query_error);
+  if (error_code >= 0)
+    {
+      error_code = NO_ERROR;
+      for (cursor = db_query_first_tuple (query_result); cursor == DB_CURSOR_SUCCESS;
+	   cursor = db_query_next_tuple (query_result))
+	{
+	  if (db_query_get_tuple_valuelist (query_result, 3, values) != NO_ERROR)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      break;
+	    }
+	  const std::string name = db_get_string (&values[0]);
+	  if (sm_is_system_vclass (std::string (name_prefix) + name))
+	    {
+	      conflicts.push_back ({db_get_string (&values[2]), db_get_string (&values[1]), name});
+	    }
+	  db_value_clear (&values[0]);
+	  db_value_clear (&values[1]);
+	  db_value_clear (&values[2]);
+	}
+      if (cursor == DB_CURSOR_ERROR)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	}
+      db_query_end (query_result);
+    }
+  AU_RESTORE (save);
 
   return error_code;
 }
 
 int
+catcls_check_vclass_names (std::vector<sm_vclass_name_conflict> &conflicts)
+{
+  /* a catalog vclass name is resolved without an owner, so a class or synonym of any owner takes it */
+  const char *query = "SELECT [class_name], [owner].[name], CASE [class_type] WHEN 0 THEN 'table' ELSE 'view' END "
+		      "FROM [" CT_CLASS_NAME "] WHERE [class_name] LIKE 'db_%' AND [is_system_class] = 0 UNION ALL "
+		      "SELECT [name], [owner].[name], 'synonym' FROM [" CT_SYNONYM_NAME "] WHERE [name] LIKE 'db_%'";
+
+  return sm_check_vclass_names (query, "", conflicts);
+}
+
+int
 catcls_rebuild_vclasses (void)
 {
+  const std::vector<cubschema::system_metadata_definition> vclass_defs = catcls_get_vclass_definitions ();
   int error_code = NO_ERROR;
+  /* the catalog vclasses are in no user schema, so their names carry no owner prefix */
+  const std::string owner_prefix = "";
   int save;
 
-  using catalog_builder = cubschema::system_catalog_builder;
+  namespace metadata_builder = cubschema::system_metadata_builder;
 
-  catcls_init ();
   AU_SAVE_AND_DISABLE (save);
-
-  for (size_t i = 0; i < vclist.size () && error_code == NO_ERROR; i++)
-    {
-      /* the existing object, so build_vclass () redefines it in place and the OID survives */
-      MOP class_mop = db_find_class (vclist[i].name.c_str ());
-      if (class_mop == nullptr)
-	{
-	  ASSERT_ERROR_AND_SET (error_code);
-	  break;
-	}
-
-      error_code = catalog_builder::build_vclass (class_mop, vclist[i].definition);
-      if (error_code == NO_ERROR)
-	{
-	  /* a vclass holds no instance, so nothing needs the superseded representation */
-	  error_code = sm_destroy_representations (class_mop);
-	}
-    }
-
+  error_code = metadata_builder::rebuild_vclasses (vclass_defs, owner_prefix);
   AU_RESTORE (save);
-
-  clist.clear ();
-  vclist.clear ();
 
   return error_code;
 }
@@ -428,13 +441,158 @@ catcls_rebuild_vclasses (void)
 namespace cubschema
 {
   /* ========================================================================== */
-  /* NEW DEFINITION (CLASS) */
+  /* DEFINITION (AUTHORIZATION CLASS) */
   /* ========================================================================== */
 
-  system_catalog_definition
+  /*
+   * The authorization classes are defined by au_install () before any user exists, so their definitions carry
+   * no authorization: once the users are created, au_install () changes their owner to DBA, grants SELECT and
+   * EXECUTE on db_root to PUBLIC, and grants SELECT on db_root, _db_user and _db_authorization to
+   * INFORMATION_SCHEMA. _db_password gets no grant.
+   */
+
+  system_metadata_definition
+  system_catalog_initializer::get_root ()
+  {
+    /*
+     * Authorization root, might not need this if we restrict the generation of
+     * user and group objects but could be useful in other ways.
+     */
+    return system_metadata_definition (
+		   // name
+		   AU_ROOT_CLASS_NAME,
+		   // columns
+    {
+      {"charset", "integer"},
+      {"lang", "string"},
+      {"timezone_checksum", "string"},
+      // class methods (only find_user declares its argument domain)
+      {attribute_kind::CLASS_METHOD, "add_user", "au_add_user_method"},
+      {attribute_kind::CLASS_METHOD, "drop_user", "au_drop_user_method"},
+      {attribute_kind::CLASS_METHOD, "find_user", "au_find_user_method", {"string"}},
+      {attribute_kind::CLASS_METHOD, "print_authorizations", "au_describe_root_method"},
+      {attribute_kind::CLASS_METHOD, "info", "au_info_method"},
+      {attribute_kind::CLASS_METHOD, "change_owner", "au_change_owner_method"},
+      {attribute_kind::CLASS_METHOD, "change_trigger_owner", "au_change_trigger_owner_method"},
+      {attribute_kind::CLASS_METHOD, "get_owner", "au_get_owner_method"},
+      {attribute_kind::CLASS_METHOD, "change_sp_owner", "au_change_sp_owner_method"}
+    },
+// constraints
+    {},
+// authorization (applied by au_install ())
+    {nullptr, {}},
+// initializer (au_install () creates the single root object)
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_user ()
+  {
+    return system_metadata_definition (
+		   // name
+		   AU_USER_CLASS_NAME,
+		   // columns
+    {
+      /* If the attribute configuration is changed, the CATCLS_USER_ATTR_IDX_NAME also be changed.
+       *   - CATCLS_USER_ATTR_IDX_NAME is defined in the cubload::server_class_installer::locate_class () function.
+       */
+      {"name", format_varchar (DB_MAX_USER_LENGTH)},
+      {"id", "integer"},
+      {"password", AU_PASSWORD_CLASS_NAME},
+      {"direct_groups", "set of (_db_user)"},
+      {"groups", "set of (_db_user)"},
+      {"authorization", AU_AUTH_CLASS_NAME},
+      {AU_USER_ATTR_IS_LOGINABLE, "integer"},
+      {AU_USER_ATTR_IS_SYSTEM_CREATED, "integer"},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // methods (no argument domains are declared)
+      {attribute_kind::METHOD, "set_password", "au_set_password_method"},
+      {attribute_kind::METHOD, "set_password_encoded", "au_set_password_encoded_method"},
+      {attribute_kind::METHOD, "set_password_encoded_sha1", "au_set_password_encoded_sha1_method"},
+      {attribute_kind::METHOD, "add_member", "au_add_member_method"},
+      {attribute_kind::METHOD, "drop_member", "au_drop_member_method"},
+      {attribute_kind::METHOD, "print_authorizations", "au_describe_user_method"},
+      // class methods
+      {attribute_kind::CLASS_METHOD, "add_user", "au_add_user_method"},
+      {attribute_kind::CLASS_METHOD, "drop_user", "au_drop_user_method"},
+      {attribute_kind::CLASS_METHOD, "find_user", "au_find_user_method", {"string"}},
+      {attribute_kind::CLASS_METHOD, "login", "au_login_method"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_UNIQUE, "", {"name", nullptr}}
+    },
+// authorization (applied by au_install ())
+    {nullptr, {}},
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_password ()
+  {
+    return system_metadata_definition (
+		   // name
+		   AU_PASSWORD_CLASS_NAME,
+		   // columns
+    {
+      {"password", "string"},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      /* not yet implemented */
+      {"expire_time", "datetime"}
+    },
+// constraints
+    {},
+// authorization (applied by au_install ())
+    {nullptr, {}},
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_authorization ()
+  {
+    /*
+     * Authorization object, the grant set could go directly in the user object
+     * but it might be better to keep it separate in order to use the special
+     * read-once lock for the authorization object only.
+     */
+    return system_metadata_definition (
+		   // name
+		   AU_AUTH_CLASS_NAME,
+		   // columns
+    {
+      {"owner", AU_USER_CLASS_NAME},
+      {"grants", "sequence"},
+      // class methods
+      {
+	attribute_kind::CLASS_METHOD, "check_authorization", "au_check_authorization_method",
+	{"integer", format_varchar (255), "integer"}
+      }
+    },
+// constraints
+    {},
+// authorization (applied by au_install ())
+    {nullptr, {}},
+// initializer
+    nullptr
+	   );
+  }
+
+  /* ========================================================================== */
+  /* DEFINITION (CLASS) */
+  /* ========================================================================== */
+
+  system_metadata_definition
   system_catalog_initializer::get_class ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_CLASS_NAME,
 		   // columns
@@ -452,7 +610,6 @@ namespace cubschema
       {"class_meth_count", "integer"},
       {"collation_id", "integer"},
       {"tde_algorithm", "integer"},
-      {"statistics_strategy", "integer"},
       {"flags", "integer"},
       {"sub_classes", format_sequence (CT_CLASS_NAME)},
       {"super_classes", format_sequence (CT_CLASS_NAME)},
@@ -467,8 +624,7 @@ namespace cubschema
       {"comment", format_varchar (2048)},
       {"partition", format_sequence (CT_PARTITION_NAME)},
       {"created_time", "datetime"},
-      {"updated_time", "datetime"},
-      {"checked_time", "datetime"}
+      {"updated_time", "datetime"}
     },
 // constraints
     {
@@ -492,29 +648,27 @@ namespace cubschema
       *
       *  Currently, it is solved by creating only general indexes, not primary keys or unique indexes.
       */
-      {DB_CONSTRAINT_INDEX, "i__db_class_unique_name", {"unique_name", nullptr}, false},
-      {DB_CONSTRAINT_INDEX, "", {"class_name", "owner", nullptr}, false},
-      {DB_CONSTRAINT_INDEX, "", {"class_of", nullptr}, false}
+      {DB_CONSTRAINT_INDEX, "i__db_class_unique_name", {"unique_name", nullptr}},
+      {DB_CONSTRAINT_INDEX, "", {"class_name", "owner", nullptr}},
+      {DB_CONSTRAINT_INDEX, "", {"class_of", nullptr}}
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_attribute ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_ATTRIBUTE_NAME,
 		   // columns
     {
       {"class_of", CT_CLASS_NAME},
+      {"attr_id", "integer"},
       {"attr_name", format_varchar (255)},
       {"attr_type", "integer"},
       {"from_class_of", CT_CLASS_NAME},
@@ -529,22 +683,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_name", "attr_type", nullptr}, false}
+      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_name", "attr_type", nullptr}}
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_domain ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_DOMAIN_NAME,
 		   // columns
@@ -562,23 +713,20 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"object_of", nullptr}, false},
-      {DB_CONSTRAINT_INDEX, "", {"data_type", nullptr}, false}
+      {DB_CONSTRAINT_INDEX, "", {"object_of", nullptr}},
+      {DB_CONSTRAINT_INDEX, "", {"data_type", nullptr}}
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_method ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_METHOD_NAME,
 		   // columns
@@ -592,22 +740,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"class_of", "meth_name", nullptr}, false},
+      {DB_CONSTRAINT_INDEX, "", {"class_of", "meth_name", nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_meth_sig ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_METHSIG_NAME,
 		   // columns
@@ -620,22 +765,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"meth_of", nullptr}, false},
+      {DB_CONSTRAINT_INDEX, "", {"meth_of", nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_meth_arg ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_METHARG_NAME,
 		   // columns
@@ -647,22 +789,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"meth_sig_of", nullptr}, false},
+      {DB_CONSTRAINT_INDEX, "", {"meth_sig_of", nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_meth_file ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_METHFILE_NAME,
 		   // columns
@@ -673,22 +812,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"class_of", nullptr}, false},
+      {DB_CONSTRAINT_INDEX, "", {"class_of", nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_query_spec ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_QUERYSPEC_NAME,
 		   // columns
@@ -699,22 +835,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"class_of", nullptr}, false},
+      {DB_CONSTRAINT_INDEX, "", {"class_of", nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_index ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_INDEX_NAME,
 		   // columns
@@ -742,23 +875,20 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"class_of", nullptr}, false},
-      {DB_CONSTRAINT_INDEX, "", {"index_name", nullptr}, false},
+      {DB_CONSTRAINT_INDEX, "", {"class_of", nullptr}},
+      {DB_CONSTRAINT_INDEX, "", {"index_name", nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_index_key ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_INDEXKEY_NAME,
 		   // columns
@@ -772,22 +902,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"index_of", nullptr}, false},
+      {DB_CONSTRAINT_INDEX, "", {"index_of", nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_auth ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_CLASSAUTH_NAME,
 		   // columns
@@ -803,23 +930,20 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"grantee", nullptr}, false},
-      {DB_CONSTRAINT_INDEX, "", {"object_of", nullptr}, false}
+      {DB_CONSTRAINT_INDEX, "", {"grantee", nullptr}},
+      {DB_CONSTRAINT_INDEX, "", {"object_of", nullptr}}
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
-// initializers
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_trigger ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_TRIGGER_NAME,
 		   // columns
@@ -841,24 +965,25 @@ namespace cubschema
       {TR_ATT_ACTION_TIME, "integer"},
       {TR_ATT_COMMENT, format_varchar (1024)},
       {TR_ATT_CREATED_TIME, "datetime"},
-      {TR_ATT_UPDATED_TIME, "datetime"}
+      {TR_ATT_UPDATED_TIME, "datetime"},
+      {TR_ATT_ACTION_BLOCK_SP, format_varchar (255)},
+      {TR_ATT_ACTION_BLOCK, "string"}
     },
 // constraints
-    {},
-// authorization
     {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {TR_ATT_UNIQUE_NAME, nullptr}}
     },
-// initializers
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_partition ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_PARTITION_NAME,
 		   // columns
@@ -873,22 +998,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"class_of", "pname", nullptr}, false},
+      {DB_CONSTRAINT_INDEX, "", {"class_of", "pname", nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_data_type ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_DATATYPE_NAME,
 		   // columns
@@ -898,22 +1020,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "", {"type_id", "type_name", nullptr}, false}
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"type_id", "type_name", nullptr}}
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     catcls_add_data_type
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_stored_procedure ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_STORED_PROC_NAME,
 		   // columns
@@ -938,22 +1057,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "pk_db_stored_procedure_unique_name", {"unique_name", nullptr}, false}
+      {DB_CONSTRAINT_PRIMARY_KEY, "pk_db_stored_procedure_unique_name", {"unique_name", nullptr}}
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_stored_procedure_args ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_STORED_PROC_ARGS_NAME,
 		   // columns
@@ -964,28 +1080,25 @@ namespace cubschema
       {SP_ARG_ATTR_ARG_NAME, format_varchar (255)},
       {SP_ARG_ATTR_DATA_TYPE, "integer"},
       {SP_ARG_ATTR_MODE, "integer"},
-      {SP_ARG_ATTR_DEFAULT_VALUE, format_varchar (DB_MAX_DEFAULT_EXPR_LENGTH)}, // TODO: CBRD-25261
+      {SP_ARG_ATTR_DEFAULT_VALUE, format_varchar (DB_MAX_DEFAULT_EXPR_LENGTH)},
       {SP_ARG_ATTR_IS_OPTIONAL, "integer"}, // default_value is used only when is_optional is 1
       {SP_ARG_ATTR_COMMENT, format_varchar (1024)},
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"sp_of", nullptr}, false},
+      {DB_CONSTRAINT_INDEX, "", {"sp_of", nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_stored_procedure_code ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_STORED_PROC_CODE_NAME,
 		   // columns
@@ -1002,22 +1115,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "", {"name", nullptr}, false}
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"name", nullptr}}
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_serial ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_SERIAL_NAME,
 		   // columns
@@ -1042,31 +1152,30 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "pk_db_serial_unique_name", {"unique_name", nullptr}, false},
-      {DB_CONSTRAINT_UNIQUE, "", {"name", "owner", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"current_val", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"increment_val", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"max_val", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"min_val", nullptr}, false}
+      {DB_CONSTRAINT_PRIMARY_KEY, "pk_db_serial_unique_name", {"unique_name", nullptr}},
+      {DB_CONSTRAINT_UNIQUE, "", {"name", "owner", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"current_val", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"increment_val", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"max_val", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"min_val", nullptr}}
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_ha_apply_info ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_HA_APPLY_INFO_NAME,
 		   // columns
     {
+      {attribute_kind::CLASS_ATTRIBUTE, "last_stream_id", "bigint", make_int_value_fn (0)},
+      {"stream_id", "bigint"},
       {"db_name", format_varchar (255)},
       {"db_creation_time", "datetime"},
       {"copied_log_path", format_varchar (4096)},
@@ -1096,28 +1205,27 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_UNIQUE, "", {"db_name", "copied_log_path", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"db_name", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"copied_log_path", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"committed_lsa_pageid", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"committed_lsa_offset", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"required_lsa_pageid", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"required_lsa_offset", nullptr}, false},
+      {DB_CONSTRAINT_UNIQUE, "", {"stream_id", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"stream_id", nullptr}},
+      {DB_CONSTRAINT_UNIQUE, "", {"db_name", "copied_log_path", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"db_name", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"copied_log_path", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"committed_lsa_pageid", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"committed_lsa_offset", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"required_lsa_pageid", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"required_lsa_offset", nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_collation ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_COLLATION_NAME,
 		   // columns
@@ -1133,22 +1241,19 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "", {CT_DBCOLL_COLL_ID_COLUMN, nullptr}, false},
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {CT_DBCOLL_COLL_ID_COLUMN, nullptr}},
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     catcls_add_collations
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_charset ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_CHARSET_NAME,
 		   // columns
@@ -1161,19 +1266,16 @@ namespace cubschema
 // constraints
     {},
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     catcls_add_charsets
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_dual ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_DUAL_NAME,
 		   // columns
@@ -1183,23 +1285,16 @@ namespace cubschema
 // constraints
     {},
 // authorization
-    {
-      // owner, grants
-      Au_dba_user,
-      {
-	{Au_public_user, AU_SELECT, false},
-	{Au_information_schema_user, AU_SELECT, false}
-      }
-    },
+    make_authorization (Au_dba_user, {Au_public_user, Au_information_schema_user}, AU_SELECT),
 // initializer
     catcls_add_dual
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_synonym ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_SYNONYM_NAME,
 		   // columns
@@ -1217,29 +1312,26 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "", {"unique_name", nullptr}, false},
-      {DB_CONSTRAINT_INDEX, "", {"name", "owner", "is_public", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"name", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"owner", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"is_public", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"target_unique_name", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"target_name", nullptr}, false},
-      {DB_CONSTRAINT_NOT_NULL, "", {"target_owner", nullptr}, false}
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"unique_name", nullptr}},
+      {DB_CONSTRAINT_INDEX, "", {"name", "owner", "is_public", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"name", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"owner", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"is_public", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"target_unique_name", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"target_name", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"target_owner", nullptr}}
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_server ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_SERVER_NAME,
 		   // columns
@@ -1260,13 +1352,10 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "", {"link_name", "owner", nullptr}, false}
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"link_name", "owner", nullptr}}
     },
 // authorization
-    {
-      // owner, grants
-      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
-    },
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
@@ -1274,11 +1363,10 @@ namespace cubschema
 
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_histogram ()
   {
-// db_class
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_HISTOGRAM_NAME,
 		   // columns
@@ -1289,25 +1377,22 @@ namespace cubschema
       {"null_frequency", "double"},
       {"histogram_values", format_varbit (1073741823) }
     },
-// constraint
+// constraints
     {
-      {DB_CONSTRAINT_UNIQUE, "", {"class_of", "key_attr", nullptr}, false}
+      {DB_CONSTRAINT_UNIQUE, "", {"class_of", "key_attr", nullptr}}
     },
 // authorization
-    {
-      // owner
-      Au_dba_user, {}
-    },
+    make_authorization (Au_dba_user),
 // initializer
     nullptr
 	   );
 
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_global_tran ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CT_GLOBAL_TRAN_NAME,
 		   // columns
@@ -1324,30 +1409,264 @@ namespace cubschema
 // constraints
     {},
 // authorization
+    make_authorization (Au_dba_user),
+// initializer
+    nullptr
+	   );
+  }
+
+  /* parallel apply statistics of each applylogdb on this node, one row per applier; see log_applier.c */
+  system_metadata_definition
+  system_catalog_initializer::get_ha_apply_stat ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_HA_APPLY_STAT_NAME,
+		   // columns
     {
-      Au_dba_user, {}
+      {"db_name", format_varchar (255)},
+      {"copied_log_path", format_varchar (4096)},
+      {"start_time", "datetime"},
+      {"last_update_time", "datetime"},
+      {"worker_count", "integer"},
+      {"apply_state", format_varchar (32)},
+      {"done_hold_since", "datetime"},
+      {"commit_read_count", "bigint"},
+      {"dispatch_direct_count", "bigint"},
+      {"dispatch_parked_count", "bigint"},
+      {"inflight_count", "integer"},
+      {"pending_count", "integer"},
+      {"task_count", "bigint"},
+      {"dependency_wait_count", "bigint"},
+      {"dependency_wait_usec", "bigint"},
+      {"worker_wait_count", "bigint"},
+      {"worker_wait_usec", "bigint"},
+      {"queue_wait_usec", "bigint"},
+      {"result_collect_wait_usec", "bigint"},
+      {"total_task_usec", "bigint"},
+      {"total_worker_busy_usec", "bigint"},
+      {"out_of_order_completion_count", "bigint"},
+      {"running_worker_count", "integer"},
+      {"max_running_worker_count", "integer"},
+      {"max_task_queue_count", "integer"},
+      {"max_pending_count", "integer"},
+      {"observation_usec", "bigint"},
+      {"concurrency_usec", format_varchar (1024)}
     },
+// constraints
+    {
+      {DB_CONSTRAINT_UNIQUE, "", {"db_name", "copied_log_path", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"db_name", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"copied_log_path", nullptr}},
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  /* per-worker statistics of each applylogdb on this node, one row per running worker; see log_applier.c */
+  system_metadata_definition
+  system_catalog_initializer::get_ha_apply_worker_stat ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_HA_APPLY_WORKER_STAT_NAME,
+		   // columns
+    {
+      {"db_name", format_varchar (255)},
+      {"copied_log_path", format_varchar (4096)},
+      {"worker_idx", "integer"},
+      {"start_time", "datetime"},
+      {"last_update_time", "datetime"},
+      {"state", format_varchar (16)},
+      {"applied_task_count", "bigint"},
+      {"applied_row_count", "bigint"},
+      {"busy_usec", "bigint"},
+      {"queue_wait_usec", "bigint"},
+      {"error_count", "bigint"},
+      {"applying_commit_lsa_pageid", "bigint"},
+      {"applying_commit_lsa_offset", "integer"},
+      {"applying_master_commit_time", "datetime"},
+      {"applying_since", "datetime"},
+      {"last_applied_commit_lsa_pageid", "bigint"},
+      {"last_applied_commit_lsa_offset", "integer"},
+      {"last_applied_master_commit_time", "datetime"},
+      {"last_applied_time", "datetime"},
+      {"last_error_code", "integer"},
+      {"last_error_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_UNIQUE, "", {"db_name", "copied_log_path", "worker_idx", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"db_name", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"copied_log_path", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"worker_idx", nullptr}},
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  /* commits an applylogdb on this node has applied above its stored position; a restart skips them. A row is keyed
+   * by the largest commit LSA it covers and is a range marker (applied_lsas NULL, every commit up to the key, which
+   * is the last task that applied a row) or a list marker (applied_lsas, the commits it lists: an entry is
+   * "pageid:offset," for one commit or "pageid:offset-pageid:offset," for the apply units from the first to the
+   * second). Written by the applier only; see LA_APPLIED_TX_MARKER_NAME in log_applier.c */
+  system_metadata_definition
+  system_catalog_initializer::get_ha_applied_tx_marker ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_HA_APPLIED_TX_MARKER_NAME,
+		   // columns
+    {
+      {"stream_id", "bigint"},
+      {"commit_pageid", "bigint"},
+      {"commit_offset", "integer"},
+      {"applied_lsas", format_varchar (4096)}
+    },
+// constraints
+    {
+      /* a PRIMARY KEY: the applier writes a marker through the replication path, which takes only a PRIMARY KEY as
+       * the replication key unless ha_enable_replication_option is set */
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"stream_id", "commit_pageid", "commit_offset", nullptr}},
+    },
+// authorization
+    make_authorization (Au_dba_user),
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_sensitivity_label ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_SENSITIVITY_LABEL_NAME,
+		   // columns
+    {
+      {"attr_of", CT_ATTRIBUTE_NAME},
+      {"grade", CT_SENSITIVITY_LABEL_GRADE_NAME},
+      {"info_type", CT_SENSITIVITY_LABEL_INFO_TYPE_NAME},
+      {"source", CT_SENSITIVITY_LABEL_SOURCE_NAME},
+      {"labeled_by", format_varchar (DB_MAX_USER_LENGTH)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"attr_of", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"grade", nullptr}}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_sensitivity_label_grade ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_SENSITIVITY_LABEL_GRADE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"grade_level", "integer"},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"name", nullptr}},
+      {DB_CONSTRAINT_UNIQUE, "", {"grade_level", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"grade_level", nullptr}}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_sensitivity_label_info_type ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"name", nullptr}}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_sensitivity_label_source ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_SENSITIVITY_LABEL_SOURCE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"name", nullptr}}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
 // initializer
     nullptr
 	   );
   }
 
   /* ========================================================================== */
-  /* NEW DEFINITION (VCLASS) */
+  /* DEFINITION (VCLASS) */
   /* ========================================================================== */
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_class ()
   {
-    return system_catalog_definition (
-		   // name
-		   CTV_CLASS_NAME,
-		   // columns
+    system_metadata_definition::attr_vec_type attributes =
     {
       {"class_name", format_varchar (255)},
       {"owner_name", format_varchar (DB_MAX_USER_LENGTH)},
       {"class_type", format_varchar (6)},
       {"is_system_class", format_varchar (3)},
+    };
+
+    if (prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+      {
+	attributes.emplace_back ("is_replication_class", format_varchar (3));
+      }
+
+    attributes.insert (attributes.end (),
+    {
       {"tde_algorithm", format_varchar (32)},
       {"statistics_strategy", format_varchar (8)},
       {"partitioned", format_varchar (3)},
@@ -1359,27 +1678,16 @@ namespace cubschema
       {"checked_time", "datetime"},
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_class_spec ()}
-    },
-// constraint
-    {},
-// authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
-	   );
+    });
+
+    return system_metadata_definition (CTV_CLASS_NAME, attributes,
+				       make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT));
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_direct_super_class ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_SUPER_CLASS_NAME,
 		   // columns
@@ -1391,26 +1699,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_direct_super_class_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_vclass ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_VCLASS_NAME,
 		   // columns
@@ -1425,26 +1722,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_vclass_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_attribute ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_ATTRIBUTE_NAME,
 		   // columns
@@ -1472,26 +1758,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_attribute_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_attr_setdomain_elm ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_ATTR_SD_NAME,
 		   // columns
@@ -1509,26 +1784,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_attr_setdomain_elm_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_method ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_METHOD_NAME,
 		   // columns
@@ -1544,26 +1808,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_method_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_meth_arg ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_METHARG_NAME,
 		   // columns
@@ -1582,26 +1835,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_method_arg_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_meth_arg_setdomain_elm ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_METHARG_SD_NAME,
 		   // columns
@@ -1620,26 +1862,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_meth_arg_setdomain_elm_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_meth_file ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_METHFILE_NAME,
 		   // columns
@@ -1652,26 +1883,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_meth_file_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_index ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_INDEX_NAME,
 		   // columns
@@ -1694,33 +1914,21 @@ namespace cubschema
       {"update_rule", format_varchar (32)},
       {"referential_match_option", format_varchar (7)},
       {"index_type", format_varchar (32)},
-      {"deduplicate_key_level", "integer"},
       {"comment", format_varchar (1024)},
       {"created_time", "datetime"},
       {"updated_time", "datetime"},
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_index_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_index_key ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_INDEXKEY_NAME,
 		   // columns
@@ -1736,19 +1944,8 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_index_key_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
@@ -1756,17 +1953,17 @@ namespace cubschema
    * that user can also view the list of privileges that other users have been granted.
    * Is this no problem? */
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_auth ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_AUTH_NAME,
 		   // columns
     {
       {"grantor_name", format_varchar (DB_MAX_USER_LENGTH)},
       {"grantee_name", format_varchar (DB_MAX_USER_LENGTH)},
-      {"object_type", format_varchar (16)},
+      {"object_type", format_varchar (32)},
       {"object_name", format_varchar (255)},
       {"owner_name", format_varchar (DB_MAX_USER_LENGTH)},
       {"auth_type", format_varchar (7)},
@@ -1776,26 +1973,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_auth_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_trigger ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_TRIGGER_NAME,
 		   // columns
@@ -1814,26 +2000,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_trigger_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_partition ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_PARTITION_NAME,
 		   // columns
@@ -1852,26 +2027,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_partition_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_stored_procedure ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_STORED_PROC_NAME,
 		   // columns
@@ -1895,26 +2059,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_stored_procedure_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_stored_procedure_args ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_STORED_PROC_ARGS_NAME,
 		   // columns
@@ -1932,26 +2085,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_stored_procedure_args_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_serial ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_SERIAL_NAME,
 		   // columns
@@ -1975,26 +2117,15 @@ namespace cubschema
       {"updated_time", "datetime"},
       {attribute_kind::QUERY_SPEC, sm_define_view_serial_spec ()},
     },
-// constraints
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_ha_apply_info ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_HA_APPLY_INFO_NAME,
 		   // columns
@@ -2027,26 +2158,15 @@ namespace cubschema
       {"start_time", "datetime"},
       {attribute_kind::QUERY_SPEC, sm_define_view_ha_apply_info_spec ()},
     },
-// constraints
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_collation ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_COLLATION_NAME,
 		   // columns
@@ -2061,26 +2181,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_collation_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_user ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_USER_NAME,
 		   // columns
@@ -2093,38 +2202,31 @@ namespace cubschema
       {"groups", format_set (format_varchar (DB_MAX_USER_LENGTH))},
       /* kept for compatibility; always NULL in view */
       {"authorization", AU_AUTH_CLASS_NAME},
-      {"triggers", format_sequence ("object")},
       {"is_loginable", format_varchar (3)},
       {"is_system_created", format_varchar (3)},
       {"comment", format_varchar (1024)},
       {"created_time", "datetime"},
       {"updated_time", "datetime"},
       // class methods (only find_user and login are exposed in view)
+      /*
+       * Temporary: class method support in system view class for
+       * compatibility. To be removed when class/instance method support
+       * is officially dropped.
+       */
       {attribute_kind::CLASS_METHOD, "find_user", "au_find_user_method"},
       {attribute_kind::CLASS_METHOD, "login", "au_login_method"},
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_user_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, (DB_AUTH) (AU_SELECT | AU_EXECUTE), false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, (DB_AUTH) (AU_SELECT | AU_EXECUTE))
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_authorization ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_AUTHORIZATION_NAME,
 		   // columns
@@ -2135,26 +2237,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_authorization_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_charset ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_CHARSET_NAME,
 		   // columns
@@ -2166,26 +2257,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_charset_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_synonym ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_SYNONYM_NAME,
 		   // columns
@@ -2201,26 +2281,15 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_synonym_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_server ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_SERVER_NAME,
 		   // columns
@@ -2231,7 +2300,6 @@ namespace cubschema
       {"db_name", format_varchar (255)},
       /* dblink remote user_name; kept 255 for external DBMS compatibility */
       {"user_name", format_varchar (255)},
-      // {"password", format_varchar(256)}
       {"properties", format_varchar (2048)},
       {"owner", format_varchar (DB_MAX_USER_LENGTH)},
       {"comment", format_varchar (1024)},
@@ -2241,33 +2309,22 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_server_spec ()}
     },
-// constraint
-    {},
 // authorization
-    {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
-    },
-// initializer
-    nullptr
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
 
   }
 
-  system_catalog_definition
+  system_metadata_definition
   system_catalog_initializer::get_view_db_histogram ()
   {
-    return system_catalog_definition (
+    return system_metadata_definition (
 		   // name
 		   CTV_HISTOGRAM_NAME,
 		   // columns
     {
       /* the view domain overrides the query spec result type, so class_name must be declared as a string
-       * (it was "object") and null_frequency must match the NUMERIC (18, 12) the spec casts to (CBRD-27043) */
+       * and null_frequency must match the NUMERIC (18, 12) the spec casts to (CBRD-27043) */
       {"owner_name", format_varchar (DB_MAX_USER_LENGTH)},
       {"class_name", format_varchar (255)},
       {"attr_name", format_varchar (255)},
@@ -2276,19 +2333,99 @@ namespace cubschema
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_histogram_spec ()}
     },
-// constraint
-    {},
 // authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
+	   );
+
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_view_sensitivity_label ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CTV_SENSITIVITY_LABEL_NAME,
+		   // columns
     {
-      // owner
-      Au_dba_user,
-      // grants
-      {
-	{Au_public_user, AU_SELECT, false}
-      }
+      {"owner_name", format_varchar (DB_MAX_USER_LENGTH)},
+      {"class_name", format_varchar (255)},
+      {"attr_name", format_varchar (255)},
+      {"grade", format_varchar (255)},
+      {"grade_level", "integer"},
+      {"info_type", format_varchar (255)},
+      {"source", format_varchar (255)},
+      {"labeled_by", format_varchar (DB_MAX_USER_LENGTH)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // query specs
+      {attribute_kind::QUERY_SPEC, sm_define_view_sensitivity_label_spec ()}
     },
-// initializer
-    nullptr
+// authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
+	   );
+
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_view_sensitivity_label_grade ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CTV_SENSITIVITY_LABEL_GRADE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"grade_level", "integer"},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // query specs
+      {attribute_kind::QUERY_SPEC, sm_define_view_sensitivity_label_grade_spec ()}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
+	   );
+
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_view_sensitivity_label_info_type ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CTV_SENSITIVITY_LABEL_INFO_TYPE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // query specs
+      {attribute_kind::QUERY_SPEC, sm_define_view_sensitivity_label_info_type_spec ()}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
+	   );
+
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_view_sensitivity_label_source ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CTV_SENSITIVITY_LABEL_SOURCE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // query specs
+      {attribute_kind::QUERY_SPEC, sm_define_view_sensitivity_label_source_spec ()}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
 
   }

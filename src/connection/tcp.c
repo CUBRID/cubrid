@@ -114,23 +114,21 @@ static int css_fd_error (SOCKET fd);
 int
 css_gethostname (char *name, size_t namelen)
 {
-  if (namelen <= 0)
+  if (name == NULL || namelen == 0)
     {
       return ER_FAILED;
     }
 
-  size_t namelen_ = (size_t) namelen;
-
-  char hostname[namelen_];
-  hostname[namelen_ - 1] = '\0';
-  if (gethostname (hostname, namelen_) < 0)
+  if (gethostname (name, namelen) < 0)
     {
       return ER_FAILED;
     }
-  else
-    {
-      strncpy (name, hostname, namelen);
-    }
+
+  /* gethostname() is not required to null terminate the name when it does not
+   * fit, and the bounce buffer this function used to copy through was a
+   * caller sized variable length array. Write into the caller buffer directly
+   * and terminate it here. */
+  name[namelen - 1] = '\0';
 
   return NO_ERROR;
 }
@@ -154,6 +152,58 @@ css_get_master_domain_path (void)
     }
 
   return path;
+}
+
+/*
+ * css_check_unix_socket_path () - check that a path fits in the address of a unix domain socket
+ *   return: NO_ERROR, or ER_CSS_UNIX_SOCKET_PATH_TOO_LONG
+ *   path(in): full path of the socket file
+ *
+ * Note: sun_path has a fixed size (108 bytes on Linux) that the kernel defines. Call this before the path is copied to
+ *       sun_path: a truncated path names another file, so the peer cannot find the socket. errno is ENAMETOOLONG on
+ *       failure, as callers tell the failures of a connection apart with errno.
+ */
+int
+css_check_unix_socket_path (const char *path)
+{
+  const size_t max_len = sizeof (((struct sockaddr_un *) 0)->sun_path) - 1;
+  size_t len;
+
+  assert (path != NULL);
+
+  len = strlen (path);
+  if (len > max_len)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_UNIX_SOCKET_PATH_TOO_LONG, 3, path, (int) len, (int) max_len);
+      errno = ENAMETOOLONG;
+      return ER_CSS_UNIX_SOCKET_PATH_TOO_LONG;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * css_set_server_connect_error () - report that css_tcp_setup_server_datagram () failed for a server
+ *   return: none
+ *   server_name(in): name of the server that connects to master
+ *
+ * Note: A path that is too long is the cause the user can fix, so it stays the current error, which the process prints
+ *       when it ends. ERR_CSS_ERROR_DURING_SERVER_CONNECT is only logged then, without the os error because no system
+ *       call failed.
+ */
+void
+css_set_server_connect_error (const char *server_name)
+{
+  if (er_errid () == ER_CSS_UNIX_SOCKET_PATH_TOO_LONG)
+    {
+      er_stack_push ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
+      er_stack_pop ();
+    }
+  else
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
+    }
 }
 
 /*
@@ -205,13 +255,14 @@ css_sockopt (SOCKET sd)
 }
 
 /*
- * css_hostname_to_ip()
+ * css_hostname_to_ip_internal()
  *   return:
  *   host(in):
  *   ip_addr(out):
+ *   set_error(in): whether a host that is not found sets the error
  */
-int
-css_hostname_to_ip (const char *host, unsigned char *ip_addr)
+static int
+css_hostname_to_ip_internal (const char *host, unsigned char *ip_addr, bool set_error)
 {
   in_addr_t in_addr;
 
@@ -235,7 +286,10 @@ css_hostname_to_ip (const char *host, unsigned char *ip_addr)
 
       if (gethostbyname_r_uhost (host, &hent, buf, sizeof (buf), &hp, &herr) != 0 || hp == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_FIND_HOSTNAME, 2, host, HOSTS_FILE);
+	  if (set_error)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_FIND_HOSTNAME, 2, host, HOSTS_FILE);
+	    }
 	  return ER_BO_UNABLE_TO_FIND_HOSTNAME;
 	}
       memcpy ((void *) ip_addr, (void *) hent.h_addr, hent.h_length);
@@ -246,7 +300,10 @@ css_hostname_to_ip (const char *host, unsigned char *ip_addr)
 
       if (gethostbyname_r_uhost (host, &hent, buf, sizeof (buf), &herr) == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_FIND_HOSTNAME, 2, host, HOSTS_FILE);
+	  if (set_error)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_FIND_HOSTNAME, 2, host, HOSTS_FILE);
+	    }
 	  return ER_BO_UNABLE_TO_FIND_HOSTNAME;
 	}
       memcpy ((void *) ip_addr, (void *) hent.h_addr, hent.h_length);
@@ -256,7 +313,10 @@ css_hostname_to_ip (const char *host, unsigned char *ip_addr)
 
       if (gethostbyname_r_uhost (host, &hent, &ht_data) == -1)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_FIND_HOSTNAME, 2, host, HOSTS_FILE);
+	  if (set_error)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_FIND_HOSTNAME, 2, host, HOSTS_FILE);
+	    }
 	  return ER_BO_UNABLE_TO_FIND_HOSTNAME;
 	}
       memcpy ((void *) ip_addr, (void *) hent.h_addr, hent.h_length);
@@ -271,7 +331,10 @@ css_hostname_to_ip (const char *host, unsigned char *ip_addr)
       if (hp == NULL)
 	{
 	  pthread_mutex_unlock (&gethostbyname_lock);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_FIND_HOSTNAME, 2, host, HOSTS_FILE);
+	  if (set_error)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_FIND_HOSTNAME, 2, host, HOSTS_FILE);
+	    }
 	  return ER_BO_UNABLE_TO_FIND_HOSTNAME;
 	}
       memcpy ((void *) ip_addr, (void *) hp->h_addr, hp->h_length);
@@ -280,6 +343,31 @@ css_hostname_to_ip (const char *host, unsigned char *ip_addr)
     }
 
   return NO_ERROR;
+}
+
+/*
+ * css_hostname_to_ip()
+ *   return:
+ *   host(in):
+ *   ip_addr(out):
+ */
+int
+css_hostname_to_ip (const char *host, unsigned char *ip_addr)
+{
+  return css_hostname_to_ip_internal (host, ip_addr, true);
+}
+
+/*
+ * css_hostname_to_ip_quiet() - css_hostname_to_ip () that leaves no error behind
+ *   when the host is not found, for a caller to whom that is no error
+ *   return: NO_ERROR, or ER_BO_UNABLE_TO_FIND_HOSTNAME
+ *   host(in):
+ *   ip_addr(out):
+ */
+int
+css_hostname_to_ip_quiet (const char *host, unsigned char *ip_addr)
+{
+  return css_hostname_to_ip_internal (host, ip_addr, false);
 }
 
 /*
@@ -376,6 +464,12 @@ css_sockaddr (const char *host, int port, struct sockaddr *saddr, socklen_t * sl
   memcpy ((void *) &in_addr, (void *) &tcp_saddr.sin_addr, sizeof (in_addr));
   if (in_addr == inet_addr ("127.0.0.1") && port == prm_get_master_port_id ())
     {
+      int error = css_check_unix_socket_path (css_get_master_domain_path ());
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
       memset ((void *) &unix_saddr, 0, sizeof (unix_saddr));
       unix_saddr.sun_family = AF_UNIX;
       strncpy (unix_saddr.sun_path, css_get_master_domain_path (), sizeof (unix_saddr.sun_path) - 1);
@@ -655,6 +749,7 @@ css_tcp_master_open (int port, SOCKET * sockfd)
   int retry_count = 0;
   int reuseaddr_flag = 1;
   struct stat unix_socket_stat;
+  int error;
 
   /*
    * We have to create a socket ourselves and bind our well-known address to it.
@@ -674,6 +769,13 @@ css_tcp_master_open (int port, SOCKET * sockfd)
       return ERR_CSS_TCP_PORT_ERROR;
     }
 
+  error = css_check_unix_socket_path (css_get_master_domain_path ());
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  memset ((void *) &unix_srv_addr, 0, sizeof (unix_srv_addr));
   unix_srv_addr.sun_family = AF_UNIX;
   strncpy (unix_srv_addr.sun_path, css_get_master_domain_path (), sizeof (unix_srv_addr.sun_path) - 1);
 
@@ -883,6 +985,12 @@ css_tcp_setup_server_datagram (const char *pathname, SOCKET * sockfd)
   int servlen;
   struct sockaddr_un serv_addr;
 
+  *sockfd = INVALID_SOCKET;
+  if (css_check_unix_socket_path (pathname) != NO_ERROR)
+    {
+      return false;
+    }
+
   *sockfd = socket (AF_UNIX, SOCK_STREAM, 0);
   if (IS_INVALID_SOCKET (*sockfd))
     {
@@ -898,6 +1006,9 @@ css_tcp_setup_server_datagram (const char *pathname, SOCKET * sockfd)
   if (bind (*sockfd, (struct sockaddr *) &serv_addr, servlen) < 0)
     {
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_TCP_DATAGRAM_BIND, 0);
+      /* no caller closes the socket on failure. release it here, or every retry leaks one */
+      close (*sockfd);
+      *sockfd = INVALID_SOCKET;
       return false;
     }
 
@@ -912,6 +1023,8 @@ css_tcp_setup_server_datagram (const char *pathname, SOCKET * sockfd)
   if (listen (*sockfd, 5) != 0)
     {
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_TCP_ACCEPT_ERROR, 0);
+      close (*sockfd);
+      *sockfd = INVALID_SOCKET;
       return false;
     }
 
@@ -970,6 +1083,12 @@ css_tcp_master_datagram (char *path_name, SOCKET * sockfd)
   bool will_retry = true;
   int success = -1;
   int num_retries = 0;
+
+  *sockfd = INVALID_SOCKET;
+  if (css_check_unix_socket_path (path_name) != NO_ERROR)
+    {
+      return false;
+    }
 
   memset ((void *) &serv_addr, 0, sizeof (serv_addr));
   serv_addr.sun_family = AF_UNIX;
@@ -1643,4 +1762,71 @@ css_get_sock_name (SOCKET sockfd, char *hostname, size_t len)
       return errno;
     }
   return getnameinfo_uhost (saddr, saddr_len, hostname, len, NULL, 0, NI_NOFQDN);
+}
+
+/*
+ * css_peer_is_this_host() - does the peer of a socket sit on this host?
+ *   return: true for a unix domain socket, a loopback peer, or a peer whose
+ *           address is the socket's own address
+ *   sockfd(in): a connected socket
+ *
+ * Note: cub_master's css_peer_is_local_host () also takes a peer from any other
+ *   address of this host, and css_check_accessibility () only a unix domain or
+ *   127.0.0.1 peer. This differs from the former only for a client on this host
+ *   that binds a source address of its own before it connects, which a CUBRID
+ *   client does not do: the kernel gives a connection to an address of this
+ *   host that same address as its source. The latter decides only whether the
+ *   access list applies.
+ */
+bool
+css_peer_is_this_host (SOCKET sockfd)
+{
+  union
+  {
+    struct sockaddr_in in;
+    struct sockaddr_un un;
+  } peer, self;
+  socklen_t peer_len = sizeof (peer), self_len = sizeof (self);
+
+  if (getpeername (sockfd, (struct sockaddr *) &peer, &peer_len) != 0)
+    {
+      return false;
+    }
+  if (peer.in.sin_family == AF_UNIX)
+    {
+      return true;
+    }
+  if (peer.in.sin_family != AF_INET || getsockname (sockfd, (struct sockaddr *) &self, &self_len) != 0
+      || self.in.sin_family != AF_INET)
+    {
+      return false;
+    }
+
+  /* only the peer's address tells where it is: a peer on another host can reach this host's loopback
+   * address too, as through DNAT to 127.0.0.1 */
+  return ((ntohl (peer.in.sin_addr.s_addr) >> 24) == 127 || peer.in.sin_addr.s_addr == self.in.sin_addr.s_addr);
+}
+
+/*
+ * css_get_peer_ipv4() - the IPv4 address of the peer of a socket
+ *   return: NO_ERROR, or ER_FAILED when the peer is not an IPv4 address
+ *   sockfd(in): a connected socket
+ *   ip_addr(out): the peer address, in network byte order
+ */
+int
+css_get_peer_ipv4 (SOCKET sockfd, unsigned char *ip_addr)
+{
+  union
+  {
+    struct sockaddr_in in;
+    struct sockaddr_un un;
+  } peer;
+  socklen_t peer_len = sizeof (peer);
+
+  if (getpeername (sockfd, (struct sockaddr *) &peer, &peer_len) != 0 || peer.in.sin_family != AF_INET)
+    {
+      return ER_FAILED;
+    }
+  memcpy (ip_addr, &peer.in.sin_addr, sizeof (peer.in.sin_addr));
+  return NO_ERROR;
 }

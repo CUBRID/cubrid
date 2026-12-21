@@ -1,24 +1,38 @@
+# TC Merge Gate keeps an engine PR from merging while the bot could not merge its testcase (TC) changes after it.
+# People and agents: read "Merge order" and "Do not" before you touch a TC PR or tc/pr-<N>.
 #
-# TC Merge Gate — Block engine PR merge while TC changes are still unlanded
+# How it works
+# - For engine PR <N>, TC Branch Sync creates the branch tc/pr-<N> and a TC PR from it in cubrid-testcases and
+#   cubrid-testcases-private-ex. The PR's TC changes go on tc/pr-<N>, and gha-ci tests the PR with tc/pr-<N>.
+# - The job "Check TC PRs" is the required check on develop. It runs when the PR opens, gets a push, reopens or
+#   becomes ready. It waits for TC Branch Sync, then blocks while a TC PR that has a change conflicts with its
+#   TC base, or is onto a TC base not named like the engine PR's base, or while tc/pr-<N> holds a file the TC base
+#   does not have and no TC PR is open from it. Being behind the TC base, or unreviewed, does not block.
+#   Anything it cannot confirm blocks. It writes the verdict in a PR comment.
+# - When the engine PR merges, TC Pin (tc-pin.yml) squashes its TC PRs and deletes tc/pr-<N>, and
+#   TC Branch Finalize closes the TC PRs that have no change.
+# - GitHub does not re-run required checks at merge time, so every 15 minutes the sweep judges open PRs again.
+#   When a pass is 30 minutes old and the PR now judges as blocked, it re-runs the gate. The sweep never lifts a block.
 #
-# Register as Required Status Check in Branch Protection Rules:
-#   Settings → Branches → develop → Require status checks → "Check TC PRs"
+# Merge order: the engine PR first, then the bot merges its TC PRs.
+# 1. Push the TC changes to tc/pr-<N>, and test them with /run.
+# 2. Merge the engine PR once its review, its CI and "Check TC PRs" pass.
+# 3. TC Pin merges the TC PRs. If one cannot merge, TC Pin comments on the engine PR, and the pin table of the base
+#    branch waits until it merges.
 #
-# Fail conditions (per TC repo, either one blocks):
-#   - An open TC PR for tc/pr-<N>                  →  merge it, or close it if it carries nothing
-#   - tc/pr-<N> holds content develop does not have →  merge the TC PR
+# Do not
+# - merge or close a TC PR from tc/pr-<N> by hand. The TC develop rulesets require the commit status
+#   "tc-sync-bot: merge-guard", which TC Pin sets to "Do not merge by hand" on it. TC Pin reopens a TC PR that
+#   a person closed in the last 7 days while its engine PR is open, or that has a change when its engine PR merges.
+# - delete or rename tc/pr-<N>, or put TC changes on another branch: gha-ci, this gate and TC Pin read only tc/pr-<N>.
+#   To drop a TC change, delete it from tc/pr-<N>.
+# - close the engine PR to start over. TC Branch Finalize then closes its TC PRs and deletes tc/pr-<N>, and what
+#   it held is lost.
+# - edit this file in an engine PR to pass the gate. pull_request_target runs the file of the base branch.
 #
-# The second condition exists because TC Branch Finalize closes the TC PR and
-# deletes tc/pr-<N> when the engine PR merges. Whatever the branch still holds
-# is gone at that moment (CUBRID/cubrid#7964 lost a reviewed commit that way).
-#
-# Every answer this gate cannot establish blocks. Losing a TC change costs more
-# than one re-run.
-#
-# The scheduled sweep judges open PRs again, because tc/pr-<N> changes after the
-# engine PR's last event and GitHub does not re-evaluate required checks when
-# the merge button is hit.
-#
+# Why the sweep never writes a check run: one written through the Checks API lands under whichever workflow
+# ran first and blocks on its own, and a re-run copies it over the fresh verdict (#8118). An earlier sweep
+# wrote such entries. They cannot be deleted, so ALIGN keeps them equal to the gate's verdict.
 
 name: TC Merge Gate
 
@@ -27,43 +41,36 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - develop
+      - 'feature/**'
   schedule:
     - cron: '*/15 * * * *'
-  workflow_dispatch:
-    inputs:
-      pr_number:
-        description: 'Engine PR number to check (required for workflow_dispatch)'
-        required: true
-        type: string
 
-permissions: {} # Least privilege — jobs opt in below
+permissions: {}
 
 concurrency:
-  group: tc-merge-gate-${{ github.event.pull_request.number || inputs.pr_number || 'sweep' }}
+  group: tc-merge-gate-${{ github.event.pull_request.number || 'sweep' }}
   cancel-in-progress: true
 
 env:
   OWNER: CUBRID
   TC_REPOS: 'cubrid-testcases cubrid-testcases-private-ex'
 
-  # judge <engine-pr-number> — needs GH_TOKEN scoped to the TC repos.
-  # stdout: first line PASS|BLOCK, rest a markdown bullet list.
   JUDGE: |
     set -uo pipefail
 
     PR_NUMBER="$1"
+    # A re-run of a run that began before the base argument existed passes none. Those runs were all on develop.
+    ENGINE_BASE="${2:-develop}"
     BRANCH="tc/pr-${PR_NUMBER}"
     VERDICT=PASS
     DETAIL=""
 
-    # Paths carry '%' and spaces; they must be encoded before they enter a URL.
     url_path() { jq -rn --arg s "$1" '$s|@uri' | sed 's|%2F|/|g'; }
 
-    # Blob sha of a path on develop, '-' when develop does not have it, '?' when
-    # the answer did not arrive. '?' matches nothing, so it blocks.
-    dev_blob() {
+    # '-' = the TC base lacks the path. '?' = no answer; it matches no blob, so it blocks.
+    base_blob() {
       local out
-      if out=$(gh api "repos/${OWNER}/${1}/contents/$(url_path "${2}")?ref=develop" --jq '.sha' 2>&1); then
+      if out=$(gh api "repos/${OWNER}/${1}/contents/$(url_path "${2}")?ref=$(url_path "${TC_BASE}")" --jq '.sha' 2>&1); then
         printf '%s' "${out}"
       elif [[ "${out}" == *"HTTP 404"* ]]; then
         printf '%s' '-'
@@ -73,20 +80,45 @@ env:
     }
 
     for TC_REPO in ${TC_REPOS}; do
-      # This call also stands in for an access check: a token that cannot see the
-      # repo fails here, before a 404 below could read as "no branch".
-      if ! OPEN_PR=$(gh pr list --repo "${OWNER}/${TC_REPO}" --head "${BRANCH}" \
-                       --state open --limit 1 --json url,isDraft --jq '.[0] // empty'); then
+      # Also the access check: it fails before a 404 below could read as "no branch".
+      if ! OPEN_PR=$(gh pr list --repo "${OWNER}/${TC_REPO}" --head "${BRANCH}" --state open \
+                       --json number,url,baseRefName,changedFiles,mergeable,isCrossRepository \
+                       --jq '[.[] | select(.isCrossRepository | not)][0] // empty'); then
         DETAIL+="- ⚠️ **${TC_REPO}**: could not read the TC PR list — re-run this check"$'\n'
         VERDICT=BLOCK
         continue
       fi
 
       if [ -n "${OPEN_PR}" ]; then
-        URL=$(jq -r '.url' <<< "${OPEN_PR}")
-        STATE=$( [ "$(jq -r '.isDraft' <<< "${OPEN_PR}")" = true ] && echo 'open (draft)' || echo open )
-        DETAIL+="- ❌ **${TC_REPO}**: TC PR [\`${BRANCH}\`](${URL}) is ${STATE} — merge it, or close it if it carries no change"$'\n'
-        VERDICT=BLOCK
+        IFS=$'\t' read -r NUMBER URL TC_BASE FILES MERGEABLE \
+          <<< "$(jq -r '[.number, .url, .baseRefName, .changedFiles, .mergeable] | @tsv' <<< "${OPEN_PR}")"
+        if [ "${FILES}" = 0 ]; then
+          DETAIL+="- ✅ **${TC_REPO}**: TC PR [\`${BRANCH}\`](${URL}) has no change. TC Branch Finalize closes it when this PR merges."$'\n'
+          continue
+        fi
+        if [ "${TC_BASE}" != "${ENGINE_BASE}" ]; then
+          DETAIL+="- ❌ **${TC_REPO}**: TC PR [\`${BRANCH}\`](${URL}) is onto \`${TC_BASE}\`, but this PR is onto \`${ENGINE_BASE}\`."
+          DETAIL+=" The bot merges a TC PR only onto the TC branch named like the engine PR's base,"
+          DETAIL+=" so create \`${ENGINE_BASE}\` in ${TC_REPO} if it is missing and change the TC PR's base to it."$'\n'
+          VERDICT=BLOCK
+          continue
+        fi
+        # GitHub computes mergeability when it is asked.
+        for _ in 1 2 3 4 5 6; do
+          [ "${MERGEABLE}" != UNKNOWN ] && break
+          sleep 5
+          MERGEABLE=$(gh pr view "${NUMBER}" --repo "${OWNER}/${TC_REPO}" --json mergeable --jq '.mergeable') || MERGEABLE=UNKNOWN
+        done
+        case "${MERGEABLE}" in
+          MERGEABLE)
+            DETAIL+="- ✅ **${TC_REPO}**: TC PR [\`${BRANCH}\`](${URL}) merges into \`${TC_BASE}\` without conflict."$'\n' ;;
+          CONFLICTING)
+            DETAIL+="- ❌ **${TC_REPO}**: TC PR [\`${BRANCH}\`](${URL}) conflicts with \`${TC_BASE}\`."$'\n'
+            VERDICT=BLOCK ;;
+          *)
+            DETAIL+="- ⚠️ **${TC_REPO}**: GitHub did not tell whether TC PR [\`${BRANCH}\`](${URL}) conflicts with \`${TC_BASE}\` — re-run this check"$'\n'
+            VERDICT=BLOCK ;;
+        esac
         continue
       fi
 
@@ -100,11 +132,16 @@ env:
         continue
       fi
 
-      # The three-dot file list only says which paths the branch touched. A squash
-      # merge leaves them all listed, so the content decides, not the commits.
-      if ! CHANGED=$(gh api "repos/${OWNER}/${TC_REPO}/compare/develop...${BRANCH}" \
+      # TC Branch Sync opens a TC PR onto develop when the TC repository has no branch named like the engine base.
+      TC_BASE=develop
+      if [ "${ENGINE_BASE}" != develop ] && gh api "repos/${OWNER}/${TC_REPO}/git/ref/heads/${ENGINE_BASE}" --silent 2> /dev/null; then
+        TC_BASE="${ENGINE_BASE}"
+      fi
+
+      # A squash merge leaves every touched path listed, so each file's content decides.
+      if ! CHANGED=$(gh api "repos/${OWNER}/${TC_REPO}/compare/$(url_path "${TC_BASE}")...${BRANCH}" \
                        --jq '.files[]? | "\(.status)\t\(if .status == "removed" then "-" else .sha end)\t\(.previous_filename // "-")\t\(.filename)"'); then
-        DETAIL+="- ⚠️ **${TC_REPO}**: could not compare \`${BRANCH}\` with develop — re-run this check"$'\n'
+        DETAIL+="- ⚠️ **${TC_REPO}**: could not compare \`${BRANCH}\` with \`${TC_BASE}\` — re-run this check"$'\n'
         VERDICT=BLOCK
         continue
       fi
@@ -113,14 +150,13 @@ env:
       [ -n "${CHANGED}" ] && FILE_COUNT=$(grep -c '' <<< "${CHANGED}")
 
       if [ "${FILE_COUNT}" -eq 0 ]; then
-        DETAIL+="- ✅ **${TC_REPO}**: \`${BRANCH}\` holds nothing develop lacks"$'\n'
+        DETAIL+="- ✅ **${TC_REPO}**: \`${BRANCH}\` holds nothing \`${TC_BASE}\` lacks"$'\n'
         continue
       fi
 
-      # The compare API reports at most 300 files. Past that, silence is not proof.
       if [ "${FILE_COUNT}" -ge 300 ]; then
         DETAIL+="- ❌ **${TC_REPO}**: \`${BRANCH}\` touches ${FILE_COUNT} files or more,"
-        DETAIL+=" which is past what the compare API reports. Merge the TC PR."$'\n'
+        DETAIL+=" which is past what the compare API reports, and no TC PR is open from it."$'\n'
         VERDICT=BLOCK
         continue
       fi
@@ -130,18 +166,15 @@ env:
       LIST=''
       while IFS=$'\t' read -r STATUS BRANCH_BLOB PREVIOUS FILE; do
         HIT=''
-        # Never skip a line quietly: an entry we cannot read is an answer we do not have.
         [ -z "${FILE}" ] && HIT='(an entry of the compare output could not be read)'
         if [ -n "${HIT}" ]; then
           :
         elif [ "${STATUS}" = removed ]; then
-          [ "$(dev_blob "${TC_REPO}" "${FILE}")" != '-' ] && HIT="${FILE} (deleted on the branch)"
+          [ "$(base_blob "${TC_REPO}" "${FILE}")" != '-' ] && HIT="${FILE} (deleted on the branch)"
         else
-          [ "$(dev_blob "${TC_REPO}" "${FILE}")" != "${BRANCH_BLOB}" ] && HIT="${FILE}"
-          # A rename also deletes its old path, and that deletion can be unlanded
-          # while the new path already matches.
+          [ "$(base_blob "${TC_REPO}" "${FILE}")" != "${BRANCH_BLOB}" ] && HIT="${FILE}"
           if [ -z "${HIT}" ] && [ "${STATUS}" = renamed ] && [ "${PREVIOUS}" != '-' ]; then
-            [ "$(dev_blob "${TC_REPO}" "${PREVIOUS}")" != '-' ] && HIT="${PREVIOUS} (renamed on the branch)"
+            [ "$(base_blob "${TC_REPO}" "${PREVIOUS}")" != '-' ] && HIT="${PREVIOUS} (renamed on the branch)"
           fi
         fi
 
@@ -152,18 +185,42 @@ env:
       done <<< "${CHANGED}"
 
       if [ "${UNLANDED}" -gt 0 ]; then
-        DETAIL+="- ❌ **${TC_REPO}**: \`${BRANCH}\` holds ${UNLANDED}${CAPPED} file(s) develop does not have."
-        DETAIL+=" Merging this PR closes the TC PR and deletes the branch, and they are lost."
-        DETAIL+=" Merge the TC PR first."$'\n'
+        DETAIL+="- ❌ **${TC_REPO}**: \`${BRANCH}\` holds ${UNLANDED}${CAPPED} file(s) \`${TC_BASE}\` does not have,"
+        DETAIL+=" but no TC PR is open from it, so the bot cannot merge them after this PR merges."$'\n'
         DETAIL+="${LIST}"
         VERDICT=BLOCK
       else
-        DETAIL+="- ✅ **${TC_REPO}**: \`${BRANCH}\` holds nothing develop lacks"$'\n'
+        DETAIL+="- ✅ **${TC_REPO}**: \`${BRANCH}\` holds nothing \`${TC_BASE}\` lacks"$'\n'
       fi
     done
 
     echo "${VERDICT}"
     printf '%s' "${DETAIL}"
+
+  ALIGN: |
+    set -uo pipefail
+
+    if [ "${2}" = failure ]; then
+      TITLE='The bot cannot merge a TC change after this PR'
+    else
+      TITLE='The bot can merge the TC changes after this PR'
+    fi
+    FOLLOWS='Follows the TC Merge Gate verdict. To judge again, re-run TC Merge Gate / Check TC PRs, not this entry.'
+
+    # The old text links the old sweep run, and re-running that run brings its code back.
+    IDS=$(gh api --paginate "repos/${ENGINE_REPO}/commits/${1}/check-runs?check_name=Check%20TC%20PRs&filter=all&per_page=100" \
+            --jq ".check_runs[] | select(.app.slug == \"github-actions\")
+                  | select((.details_url // \"\") | test(\"/actions/runs/\") | not)
+                  | select(.conclusion != \"${2}\" or ((.output.summary // \"\") | contains(\"${FOLLOWS}\") | not))
+                  | .id") || exit 1
+
+    N=0
+    for ID in ${IDS}; do
+      gh api -X PATCH "repos/${ENGINE_REPO}/check-runs/${ID}" -f conclusion="${2}" \
+        -f "output[title]=${TITLE}" -f "output[summary]=${3}"$'\n\n'"${FOLLOWS}" --silent || exit 1
+      N=$((N + 1))
+    done
+    echo "${N}"
 
 jobs:
   check-tc-prs:
@@ -172,6 +229,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
+      checks: write
+      contents: read
       pull-requests: write
     steps:
       - name: Generate GitHub App Token
@@ -182,6 +242,8 @@ jobs:
           private-key: ${{ secrets.TC_APP_PRIVATE_KEY }}
           repositories: cubrid-testcases,cubrid-testcases-private-ex
           owner: ${{ env.OWNER }}
+          permission-contents: read
+          permission-pull-requests: read
 
       - name: Mask token
         env:
@@ -193,40 +255,75 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           ENGINE_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [ -z "${PR_NUMBER}" ] || ! [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
-            echo "::error::PR_NUMBER is empty or not a valid number: '${PR_NUMBER}'"
+          # A re-run uses the workflow as it was when the run began.
+          if ! GH_TOKEN="${GITHUB_TOKEN}" gh api -H 'Accept: application/vnd.github.raw' \
+                 "repos/${ENGINE_REPO}/contents/.github/workflows/tc-merge-gate.yml?ref=develop" \
+               | yq -e '.env.JUDGE' > "${RUNNER_TEMP}/judge.sh"; then
+            echo "::error::Could not read the judge from develop — re-run this check"
             exit 1
           fi
 
-          printf '%s' "${JUDGE}" > "${RUNNER_TEMP}/judge.sh"
-          OUT=$(bash "${RUNNER_TEMP}/judge.sh" "${PR_NUMBER}")
+          # A verdict taken while TC Branch Sync runs sees no TC PR yet and passes.
+          REF=$(jq -rn --arg r "${HEAD_REF}" '$r | @uri')
+          for _ in $(seq 30); do
+            RUNNING=$(GH_TOKEN="${GITHUB_TOKEN}" gh api \
+                        "repos/${ENGINE_REPO}/actions/workflows/tc-branch-sync.yml/runs?branch=${REF}&event=pull_request_target" \
+                        --jq "[.workflow_runs[] | select(.head_repository.full_name == \"${HEAD_REPO}\" and .status != \"completed\")] | length") \
+              || RUNNING=unknown
+            [ "${RUNNING}" = 0 ] && break
+            sleep 10
+          done
+          OUT=$(bash "${RUNNER_TEMP}/judge.sh" "${PR_NUMBER}" "${BASE_REF}")
           VERDICT=$(head -n 1 <<< "${OUT}")
           DETAIL=$(tail -n +2 <<< "${OUT}")
+
+          printf '%s' "${ALIGN}" > "${RUNNER_TEMP}/align.sh"
+          HEAD_SHA=$(GH_TOKEN="${GITHUB_TOKEN}" gh api "repos/${ENGINE_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
+          CONCLUSION=$( [ "${VERDICT}" = BLOCK ] && echo failure || echo success )
+          if ! GH_TOKEN="${GITHUB_TOKEN}" bash "${RUNNER_TEMP}/align.sh" "${HEAD_SHA}" "${CONCLUSION}" \
+                 "${DETAIL}"$'\n\n'"Judged by ${RUN_URL}." > /dev/null; then
+            echo "::error::Could not align the check runs an earlier sweep wrote — re-run this check"
+            exit 1
+          fi
 
           if [ "${VERDICT}" = BLOCK ]; then
             COMMENT_BODY="## ❌ TC Merge Gate — Merge Blocked
 
-          TC changes for this PR are not on TC develop yet.
+          The bot cannot merge a TC change below after this PR merges.
 
           ${DETAIL}
+
           **Steps to unblock:**
-          1. Merge the TC PRs listed above. Close one only when it carries no change.
-          2. Re-run this check: **Actions tab → TC Merge Gate → Re-run failed jobs**"
+
+          1. Fix the TC branch. Do not merge or close the TC PR yourself: the bot merges it after this PR merges.
+             - A TC PR conflicts: merge TC develop into the TC branch and resolve the conflict.
+             - A TC PR is onto another base: change its base to the TC branch named like this PR's base.
+             - No TC PR is open from a TC branch with changes: reopen the closed TC PR, or open one from that branch.
+               The bot reopens within minutes a TC PR that a person closed in the last 7 days.
+          2. Run \`/run <suite>\` again, so the fixed TC is tested.
+          3. Re-run **TC Merge Gate / Check TC PRs** for this PR's latest run (Actions tab → TC Merge Gate → Re-run failed jobs).
+             Re-running any other workflow does not judge again.
+             If this PR's gate run is older than 30 days, GitHub refuses to re-run it: push to this PR instead, which starts a new gate run.
+
+          The scheduled sweep does not clear this block. Re-run the gate yourself."
           else
             COMMENT_BODY="## ✅ TC Merge Gate — Merge Allowed
 
-          Nothing is left on the TC branches that develop does not have.
+          When this PR merges, the bot merges the TC PRs below. Do not merge them by hand.
 
           ${DETAIL}"
           fi
 
-          # Best effort — the comment never decides the check result.
           {
             COMMENT_ID=$(GH_TOKEN="${GITHUB_TOKEN}" gh api "repos/${ENGINE_REPO}/issues/${PR_NUMBER}/comments" \
               --jq '.[] | select(.user.login=="github-actions[bot]" and (.body | contains("TC Merge Gate"))) | .id' \
@@ -243,7 +340,7 @@ jobs:
           echo "${DETAIL}" >> "${GITHUB_STEP_SUMMARY}"
 
           if [ "${VERDICT}" = BLOCK ]; then
-            echo "::error::TC Merge Gate FAILED — TC changes are not on TC develop yet"
+            echo "::error::TC Merge Gate FAILED — the bot cannot merge a TC change after this PR"
             exit 1
           fi
 
@@ -255,6 +352,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
+      actions: write
       checks: write
       pull-requests: read
     steps:
@@ -266,6 +364,8 @@ jobs:
           private-key: ${{ secrets.TC_APP_PRIVATE_KEY }}
           repositories: cubrid-testcases,cubrid-testcases-private-ex
           owner: ${{ env.OWNER }}
+          permission-contents: read
+          permission-pull-requests: read
 
       - name: Mask token
         env:
@@ -273,7 +373,7 @@ jobs:
         shell: bash
         run: echo "::add-mask::${APP_TOKEN}"
 
-      - name: Judge open PRs again, and post the verdict where the standing one is stale
+      - name: Judge open PRs again, and re-run the gate where the standing verdict is stale
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -284,84 +384,90 @@ jobs:
           set -euo pipefail
 
           printf '%s' "${JUDGE}" > "${RUNNER_TEMP}/judge.sh"
+          printf '%s' "${ALIGN}" > "${RUNNER_TEMP}/align.sh"
 
-          # An open TC PR blocks on its own, so one list per TC repo settles most
-          # PRs without asking about them one by one.
-          : > "${RUNNER_TEMP}/open-tc.txt"
+          # One list per TC repo spares a judge call for most PRs: when every TC repo has an open TC PR,
+          # the list decides. An unknown mergeability waits for the next sweep.
+          : > "${RUNNER_TEMP}/open-tc.tsv"
           for TC_REPO in ${TC_REPOS}; do
-            gh pr list --repo "${OWNER}/${TC_REPO}" --state open --limit 500 --json headRefName \
-              --jq '.[].headRefName | select(startswith("tc/pr-")) | ltrimstr("tc/pr-")' \
-              >> "${RUNNER_TEMP}/open-tc.txt"
+            gh pr list --repo "${OWNER}/${TC_REPO}" --state open --limit 500 \
+              --json headRefName,baseRefName,changedFiles,mergeable,isCrossRepository \
+              --jq '.[] | select(.isCrossRepository | not) | select(.headRefName | startswith("tc/pr-"))
+                    | [(.headRefName | ltrimstr("tc/pr-")), .baseRefName, .changedFiles, .mergeable] | @tsv' \
+              >> "${RUNNER_TEMP}/open-tc.tsv"
           done
-          sort -u -o "${RUNNER_TEMP}/open-tc.txt" "${RUNNER_TEMP}/open-tc.txt"
+          TC_REPO_N=$(wc -w <<< "${TC_REPOS}")
 
-          GH_TOKEN="${GITHUB_TOKEN}" gh pr list --repo "${ENGINE_REPO}" --base develop --state open \
-            --limit 300 --json number,headRefOid,statusCheckRollup > "${RUNNER_TEMP}/open-prs.json"
+          GH_TOKEN="${GITHUB_TOKEN}" gh pr list --repo "${ENGINE_REPO}" --state open \
+            --limit 300 --json number,baseRefName,headRefOid,statusCheckRollup > "${RUNNER_TEMP}/open-prs.json"
 
-          # Past the limit the rest would drop out without a word.
           OPEN_N=$(jq 'length' "${RUNNER_TEMP}/open-prs.json")
           if [ "${OPEN_N}" -ge 300 ]; then
             echo "::warning::${OPEN_N} open PRs reached the list limit — raise it"
           fi
 
-          jq -r '.[] | . as $pr
-                  | ([$pr.statusCheckRollup[]? | select(.name == "Check TC PRs")] | max_by(.completedAt // ""))
-                  | select(. != null)
-                  | "\($pr.number)\t\($pr.headRefOid)\t\(.conclusion // "")\t\(.completedAt // "")"' \
+          # Protection reads the gate's newest run (highest id). An entry with no job
+          # behind it is an earlier sweep's. No field may be empty: gh gives a running
+          # check an empty conclusion, and read folds empty fields together.
+          jq -r '.[] | select(.baseRefName == "develop" or (.baseRefName | startswith("feature/"))) | . as $pr
+                  | [$pr.statusCheckRollup[]? | select(.name == "Check TC PRs")] as $all
+                  | ([$all[] | select((.detailsUrl // "") | test("/actions/runs/[0-9]+/job/[0-9]+"))
+                      | . + (.detailsUrl | capture("/actions/runs/(?<run>[0-9]+)/job/(?<job>[0-9]+)"))]
+                     | max_by(.run | tonumber)) as $gate
+                  | [$all[] | select((.detailsUrl // "") | test("/actions/runs/") | not)] as $old
+                  | select($gate != null or ($old | length) > 0)
+                  | [$pr.number, $pr.baseRefName, $pr.headRefOid,
+                     (if $gate.status == "COMPLETED" then $gate.conclusion else "-" end), ($gate.job // "-"),
+                     ([$gate.completedAt, $old[].completedAt] | map(select(. != null)) | max // "-"),
+                     ($old | length)]
+                  | @tsv' \
             "${RUNNER_TEMP}/open-prs.json" > "${RUNNER_TEMP}/prs.tsv"
 
-          # Leave a verdict younger than this alone: its run may still be settling.
+          # A younger verdict may still be settling.
           MIN_AGE_SEC=1800
           NOW=$(date -u +%s)
-          POSTED_N=0
+          RERUN_N=0
+          ALIGNED_N=0
 
-          while IFS=$'\t' read -r PR_NUMBER HEAD_SHA STANDING COMPLETED; do
+          while IFS=$'\t' read -r PR_NUMBER BASE_REF HEAD_SHA STANDING JOB_ID COMPLETED SWEPT_N; do
             [ -z "${PR_NUMBER}" ] && continue
-            [ -z "${COMPLETED}" ] && continue
+            # Only blocks: while the newest run waits on GitHub the rollup hides it,
+            # and a re-run of an older run does not count.
+            [ "${STANDING}" = SUCCESS ] || continue
             [ $(( NOW - $(date -u -d "${COMPLETED}" +%s) )) -lt "${MIN_AGE_SEC}" ] && continue
 
-            OUT=''
-            if grep -qxF "${PR_NUMBER}" "${RUNNER_TEMP}/open-tc.txt"; then
-              EXPECTED=FAILURE
+            TC=$(awk -F '\t' -v n="${PR_NUMBER}" '$1 == n' "${RUNNER_TEMP}/open-tc.tsv")
+            if [ -n "${TC}" ] && [ "$(grep -c '' <<< "${TC}")" -ge "${TC_REPO_N}" ]; then
+              EXPECTED=$(awk -F '\t' -v b="${BASE_REF}" '$3 != 0 && ($4 == "CONFLICTING" || $2 != b) {f = 1}
+                                                         END {print f ? "FAILURE" : "SUCCESS"}' <<< "${TC}")
             else
-              OUT=$(bash "${RUNNER_TEMP}/judge.sh" "${PR_NUMBER}") || {
+              OUT=$(bash "${RUNNER_TEMP}/judge.sh" "${PR_NUMBER}" "${BASE_REF}") || {
                 echo "::warning::PR #${PR_NUMBER}: the judge did not finish — left as it stands"
                 continue
               }
               EXPECTED=$( [ "$(head -n 1 <<< "${OUT}")" = BLOCK ] && echo FAILURE || echo SUCCESS )
             fi
-            [ "${STANDING}" = "${EXPECTED}" ] && continue
+            [ "${EXPECTED}" = FAILURE ] || continue
 
-            if [ -z "${OUT}" ]; then
-              OUT=$(bash "${RUNNER_TEMP}/judge.sh" "${PR_NUMBER}") || {
-                echo "::warning::PR #${PR_NUMBER}: the judge did not finish — left as it stands"
+            if [ "${SWEPT_N}" != 0 ]; then
+              if ! N=$(GH_TOKEN="${GITHUB_TOKEN}" bash "${RUNNER_TEMP}/align.sh" "${HEAD_SHA}" "${EXPECTED,,}" \
+                         "Judged by the scheduled sweep (${RUN_URL})."); then
+                echo "::warning::PR #${PR_NUMBER}: could not align the entries an earlier sweep wrote — left as it stands"
                 continue
-              }
-            fi
-            VERDICT=$(head -n 1 <<< "${OUT}")
-            DETAIL=$(tail -n +2 <<< "${OUT}")
-
-            if [ "${VERDICT}" = BLOCK ]; then
-              CONCLUSION=failure
-              TITLE='TC changes are not on TC develop yet'
-            else
-              CONCLUSION=success
-              TITLE='Nothing is left on the TC branches that develop does not have'
+              fi
+              if [ "${N}" != 0 ]; then
+                echo "::notice::PR #${PR_NUMBER}: ${N} entries an earlier sweep wrote now say ${EXPECTED}"
+                ALIGNED_N=$((ALIGNED_N + 1))
+              fi
             fi
 
-            # Post the check run directly. A label or any other event raised with
-            # GITHUB_TOKEN starts no workflow run, so the verdict has to be written
-            # rather than triggered. The name is what branch protection requires.
-            if jq -n --arg sha "${HEAD_SHA}" --arg conclusion "${CONCLUSION}" --arg title "${TITLE}" \
-                    --arg summary "${DETAIL}"$'\n\n'"Posted by the scheduled sweep (${RUN_URL}), because the standing verdict no longer matched." \
-                    '{name: "Check TC PRs", head_sha: $sha, status: "completed",
-                      conclusion: $conclusion, output: {title: $title, summary: $summary}}' \
-               | GH_TOKEN="${GITHUB_TOKEN}" gh api -X POST "repos/${ENGINE_REPO}/check-runs" --input - > /dev/null; then
-              echo "::notice::PR #${PR_NUMBER}: standing ${STANDING}, now ${EXPECTED} — posted"
-              POSTED_N=$((POSTED_N + 1))
+            if ERR=$(GH_TOKEN="${GITHUB_TOKEN}" gh api -X POST "repos/${ENGINE_REPO}/actions/jobs/${JOB_ID}/rerun" --silent 2>&1); then
+              echo "::notice::PR #${PR_NUMBER}: standing ${STANDING}, now ${EXPECTED} — re-ran the gate"
+              RERUN_N=$((RERUN_N + 1))
             else
-              echo "::warning::PR #${PR_NUMBER}: could not post the check run"
+              echo "::warning::PR #${PR_NUMBER}: standing ${STANDING}, now ${EXPECTED}, but the gate could not be re-run: ${ERR//$'\n'/ }." \
+                   "GitHub refuses runs older than 30 days; a push to the PR starts a new one."
             fi
           done < "${RUNNER_TEMP}/prs.tsv"
 
-          echo "Posted a fresh verdict on ${POSTED_N} PR(s)." >> "${GITHUB_STEP_SUMMARY}"
+          echo "Re-ran the gate on ${RERUN_N} PR(s). Aligned earlier sweep entries on ${ALIGNED_N} PR(s)." >> "${GITHUB_STEP_SUMMARY}"

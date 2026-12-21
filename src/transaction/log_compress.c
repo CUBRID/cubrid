@@ -29,6 +29,8 @@
 
 #include "log_compress.h"
 #include "error_manager.h"
+#include "object_representation.h"
+#include "storage_common.h"
 #include "memory_alloc.h"
 #include "perf_monitor.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -165,27 +167,94 @@ log_unzip (LOG_ZIP * log_unzip, LOG_ZIP_SIZE_T length, const void *data)
 }
 
 /*
+ * log_recdes_image_body_offset - offset of the record body in a logged record image
+ *   return: offset of the body, or -1 if the data is not the image of a home record
+ *   length(in): length of the data
+ *   data(in): the record type (INT16) followed by the record, as log_append_undoredo_recdes logs it
+ *
+ * Note: The body is what follows the record header. The length of the header depends on its MVCC flags.
+ */
+static LOG_ZIP_SIZE_T
+log_recdes_image_body_offset (LOG_ZIP_SIZE_T length, const void *data)
+{
+  INT16 type;
+  int repid_and_flag_bits;
+  LOG_ZIP_SIZE_T offset;
+
+  if (length < (LOG_ZIP_SIZE_T) (sizeof (INT16) + OR_MVCC_REP_SIZE))
+    {
+      return -1;
+    }
+
+  memcpy (&type, data, sizeof (INT16));
+  if (type != REC_HOME && type != REC_NEWHOME)
+    {
+      return -1;
+    }
+
+  /* the record follows the 2 bytes of its type, so its header is not aligned: read the flags from a copy */
+  memcpy (&repid_and_flag_bits, (const char *) data + sizeof (INT16), OR_MVCC_REP_SIZE);
+  offset = (LOG_ZIP_SIZE_T) sizeof (INT16) + OR_HEADER_SIZE (&repid_and_flag_bits);
+  if (length < offset)
+    {
+      return -1;
+    }
+
+  return offset;
+}
+
+/*
  * log_diff - make log diff - redo data XORed with undo data
- *   return: true
+ *   return: true if the redo data was XORed, false if it was left as it is: the writer then logs it without the
+ *           diff, and a reader takes it for a corrupted log
+ *   rcvindex(in): recovery index of the log record
  *   undo_length(in): length of undo data
  *   undo_data(in): undo log data
  *   redo_length(in): length of redo data
  *   redo_data(in/out) redo log data; set as side effect
+ *
+ * Note: The same call on the result gives the redo data back: it is used both to make the diff and to read it.
+ *
+ *       A heap update logs the images of the record before and after the change. When the update changes the length
+ *       of the record header (it adds the insert MVCCID and the previous version LSA to a record that vacuum
+ *       cleaned), the whole body moves, and XORed from the first byte no byte of the body meets its old value. So
+ *       when the undo data is the image of a home record, the record type and the header of the redo data are left
+ *       as they are and the bodies are XORed from their first bytes. A reader finds the same offsets: the undo data
+ *       is given as it is, and the header of the redo data was not XORed.
  */
 bool
-log_diff (LOG_ZIP_SIZE_T undo_length, const void *undo_data, LOG_ZIP_SIZE_T redo_length, void *redo_data)
+log_diff (LOG_RCVINDEX rcvindex, LOG_ZIP_SIZE_T undo_length, const void *undo_data, LOG_ZIP_SIZE_T redo_length,
+	  void *redo_data)
 {
-  LOG_ZIP_SIZE_T i, size;
+  LOG_ZIP_SIZE_T i, size, undo_offset = 0, redo_offset = 0;
   unsigned char *p, *q;
 
   assert (undo_length > 0 && undo_data != NULL);
   assert (redo_length > 0 && redo_data != NULL);
 
-  size = MIN (undo_length, redo_length);
+  if (rcvindex == RVHF_UPDATE || rcvindex == RVHF_UPDATE_NOTIFY_VACUUM)
+    {
+      LOG_ZIP_SIZE_T undo_body_offset = log_recdes_image_body_offset (undo_length, undo_data);
+
+      if (undo_body_offset > 0)
+	{
+	  redo_offset = log_recdes_image_body_offset (redo_length, redo_data);
+	  if (redo_offset <= 0)
+	    {
+	      /* The new record is not a home record, so it has no body to XOR with. Such a record is the OID of the
+	       * record moved elsewhere, too short to be diffed: the writer never gets here. A reader that gets here
+	       * reads a corrupted log. */
+	      return false;
+	    }
+	  undo_offset = undo_body_offset;
+	}
+    }
+
+  size = MIN (undo_length - undo_offset, redo_length - redo_offset);
 
   /* redo = redo xor undo */
-  p = (unsigned char *) redo_data;
-  q = (unsigned char *) undo_data;
+  p = (unsigned char *) redo_data + redo_offset;
+  q = (unsigned char *) undo_data + undo_offset;
   for (i = 0; i < size; i++)
     {
       *(p++) ^= *(q++);

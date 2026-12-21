@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -57,9 +56,6 @@ T_ERROR_INFO err_info;
 /* Client info */
 char stripped_column_name;
 char cas_client_type;
-
-/* CAS info buffer */
-char prev_cas_info[CAS_INFO_SIZE];
 
 /* Network socket */
 SOCKET new_req_sock_fd = INVALID_SOCKET;

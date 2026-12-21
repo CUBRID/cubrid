@@ -42,6 +42,9 @@
 #include <unistd.h>
 #endif /* WINDOWS */
 #include <assert.h>
+#if defined (SERVER_MODE) && defined (__GLIBC__)
+#include <malloc.h>
+#endif /* SERVER_MODE && __GLIBC__ */
 
 #include "boot_sr.h"
 
@@ -106,6 +109,7 @@
 #ifdef CCI_XA
 #include "dblink_2pc_daemon.h"
 #endif /* CCI_XA */
+#include "domain_rules.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -116,7 +120,8 @@
 #define BOOT_FORMAT_MAX_LENGTH	500
 #define BOOTSR_MAX_LINE	 500
 
-#define BOOT_LOB_TEMP_DIR_KEYWORD "ces"
+/* ends in '_' so that fileio_lob_remove_matching_dir () matches it as a prefix (ces_NNN) */
+#define BOOT_LOB_TEMP_DIR_KEYWORD "ces_"
 
 typedef struct boot_dbparm BOOT_DB_PARM;
 struct boot_dbparm
@@ -144,11 +149,6 @@ enum remove_temp_vol_action
 { REMOVE_TEMP_VOL_DEFAULT_ACTION, ONLY_PHYSICAL_REMOVE_TEMP_VOL_ACTION };
 typedef enum remove_temp_vol_action REMOVE_TEMP_VOL_ACTION;
 
-#if defined(SA_MODE)
-extern void boot_client_all_finalize (int final_level);
-#endif /* SA_MODE */
-
-
 BOOT_SERVER_STATUS boot_Server_status = BOOT_SERVER_DOWN;
 
 #if defined(SERVER_MODE)
@@ -168,7 +168,7 @@ static OID boot_Header_oid;	/* Location of parameters */
 static BOOT_DB_PARM boot_Struct_db_parm;	/* The structure */
 static BOOT_DB_PARM *boot_Db_parm = &boot_Struct_db_parm;
 static OID *boot_Db_parm_oid = &boot_Header_oid;
-static char boot_Lob_path[PATH_MAX + LOB_PATH_PREFIX_MAX] = "";
+static char boot_Lob_path[PATH_MAX + LOBFILE_PATH_PREFIX_MAX] = "";
 static bool skip_to_check_ct_classes_for_rebuild = false;
 static char boot_Server_session_key[SERVER_SESSION_KEY_SIZE];
 
@@ -201,6 +201,8 @@ static int boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_C
 				    const char *db_comments, DKNPAGES db_npages, const char *file_addmore_vols,
 				    const char *log_path, const char *log_prefix, DKNPAGES log_npages,
 				    int client_lock_wait, TRAN_ISOLATION client_isolation);
+static int boot_load_new_db_parameters (const BOOT_CLIENT_CREDENTIAL * client_credential, PGLENGTH db_pagesize,
+					PGLENGTH log_pagesize);
 static int boot_remove_all_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log_path,
 				    const char *log_prefix, bool dirty_rem, bool force_delete);
 static char *boot_volume_info_log_path (char *log_path);
@@ -213,6 +215,7 @@ static void boot_check_db_at_num_shutdowns (bool force_nshutdowns);
 
 #if defined(SERVER_MODE)
 static void boot_shutdown_server_at_exit (void);
+static int boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_credential);
 #endif /* SERVER_MODE */
 
 static INTL_CODESET boot_get_db_charset_from_header (THREAD_ENTRY * thread_p, const char *log_path,
@@ -478,10 +481,10 @@ boot_db_full_name ()
 }
 
 /*
- * boot_get_lob_path - return the lob path which is read from databases.txt
+ * boot_get_lobfile_path - return the lobfile path which is read from databases.txt
  */
 const char *
-boot_get_lob_path (void)
+boot_get_lobfile_path (void)
 {
   return boot_Lob_path;
 }
@@ -1401,7 +1404,7 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
   char db_pathbuf[PATH_MAX];
   char vol_real_path[PATH_MAX];
   char log_pathbuf[PATH_MAX];
-  char lob_pathbuf[LOB_PATH_PREFIX_MAX + PATH_MAX];
+  char lobfile_pathbuf[LOBFILE_PATH_PREFIX_MAX + PATH_MAX];
   char dbtxt_label[PATH_MAX];
   char fixed_pathbuf[PATH_MAX];
   char original_namebuf[PATH_MAX];
@@ -1412,7 +1415,7 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
   void (*volatile old_ctrl_c_handler) (int sig_no) = SIG_ERR;
   struct stat stat_buf;
   bool is_exist_volume;
-  const char *db_path, *log_path, *lob_path;
+  const char *db_path, *log_path, *lobfile_path;
   char *p;
   THREAD_ENTRY *thread_p = NULL;
 
@@ -1484,8 +1487,8 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
       er_log_debug (ARG_FILE_LINE,
 		    "xboot_initialize_server: ** SYSTEM COMPILATION ERROR **"
 		    " Length (i.e., %d) of ROOTCLASS_NAME(i.e, %s) is bigger than"
-		    " length (i.e., %d) of bo_Dbparm->rootclass_name field", strlen (ROOTCLASS_NAME) + 1,
-		    ROOTCLASS_NAME, DB_SIZEOF (boot_Db_parm->rootclass_name));
+		    " length (i.e., %d) of bo_Dbparm->rootclass_name field", (int) strlen (ROOTCLASS_NAME) + 1,
+		    ROOTCLASS_NAME, (int) DB_SIZEOF (boot_Db_parm->rootclass_name));
       /* Destroy everything */
       goto exit_on_error;
     }
@@ -1498,13 +1501,13 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
     }
 
   /*
-   * Make sure that the db_path and log_path and lob_path are the canonicalized
+   * Make sure that the db_path and log_path and lobfile_path are the canonicalized
    * absolute pathnames
    */
 
   memset (db_pathbuf, 0, sizeof (db_pathbuf));
   memset (log_pathbuf, 0, sizeof (log_pathbuf));
-  memset (lob_pathbuf, 0, sizeof (lob_pathbuf));
+  memset (lobfile_pathbuf, 0, sizeof (lobfile_pathbuf));
 
   /*
    * for db path,
@@ -1540,49 +1543,49 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
   boot_remove_useless_path_separator (log_path, log_pathbuf);
 
   /*
-   * for lob path,
+   * for lobfile path,
    * convert to absolute path, remove useless PATH_SEPARATOR
    */
-  lob_path = db_path_info->lob_path;
-  if (es_get_type (lob_path) == ES_NONE)
+  lobfile_path = db_path_info->lobfile_path;
+  if (es_get_type (lobfile_path) == ES_NONE)
     {
-      snprintf (lob_pathbuf, sizeof (lob_pathbuf), "%s%s", LOB_PATH_DEFAULT_PREFIX, lob_path);
-      p = strchr (lob_pathbuf, ':') + 1;
+      snprintf (lobfile_pathbuf, sizeof (lobfile_pathbuf), "%s%s", LOBFILE_PATH_DEFAULT_PREFIX, lobfile_path);
+      p = strchr (lobfile_pathbuf, ':') + 1;
     }
   else
     {
-      p = strchr (strcpy (lob_pathbuf, lob_path), ':') + 1;
+      p = strchr (strcpy (lobfile_pathbuf, lobfile_path), ':') + 1;
     }
-  lob_path = p;
+  lobfile_path = p;
 
-  if (lob_path == NULL)
+  if (lobfile_path == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, lob_pathbuf);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, lobfile_pathbuf);
       return NULL_TRAN_INDEX;
     }
 
-  if (es_get_type (lob_pathbuf) == ES_POSIX)
+  if (es_get_type (lobfile_pathbuf) == ES_POSIX)
     {
 #if defined (WINDOWS)
-      if (realpath (lob_path, fixed_pathbuf) != NULL
+      if (realpath (lobfile_path, fixed_pathbuf) != NULL
 	  && (stat (fixed_pathbuf, &stat_buf) == 0 && S_ISDIR (stat_buf.st_mode)))
 #else
-      if (realpath (lob_path, fixed_pathbuf) != NULL)
+      if (realpath (lobfile_path, fixed_pathbuf) != NULL)
 #endif
 	{
-	  lob_path = fixed_pathbuf;
+	  lobfile_path = fixed_pathbuf;
 	}
       else
 	{
-	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_BO_DIRECTORY_DOESNOT_EXIST, 1, lob_path);
-	  if (mkdir (lob_path, 0700) < 0)
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_BO_DIRECTORY_DOESNOT_EXIST, 1, lobfile_path);
+	  if (mkdir (lobfile_path, 0700) < 0)
 	    {
-	      cub_dirname_r (lob_path, fixed_pathbuf, PATH_MAX);
+	      cub_dirname_r (lobfile_path, fixed_pathbuf, PATH_MAX);
 	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", fixed_pathbuf);
 	      goto exit_on_error;
 	    }
 	}
-      boot_remove_useless_path_separator (lob_path, p);
+      boot_remove_useless_path_separator (lobfile_path, p);
     }
 
   /*
@@ -1602,6 +1605,14 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 #if defined(SERVER_MODE)
   sysprm_load_and_init (boot_Db_full_name, NULL, SYSPRM_LOAD_ALL);
 #endif /* SERVER_MODE */
+
+  /* boot_create_all_volumes checks the threshold too, but only after a database being replaced has been removed.
+   * Check it here against the page size of the new database, which is set later. */
+  error_code = heap_oos_check_trigger_threshold_for_page_size (db_desired_pagesize);
+  if (error_code != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
 
   /* If the server is already restarted, shutdown the server */
   if (BO_IS_SERVER_RESTARTED ())
@@ -1626,6 +1637,11 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
   if (db_npages <= 0)
     {
       db_npages = (DKNPAGES) (prm_get_bigint_value (PRM_ID_DB_VOLUME_SIZE) / db_desired_pagesize);
+    }
+  /* createdb already applies this floor to a size it passes, so it changes only db_volume_size taken above */
+  if (db_npages > 0 && disk_sectors_to_extend_npages (db_npages) < DISK_MIN_FIRST_VOLUME_SECTS)
+    {
+      db_npages = DISK_SECTS_NPAGES (DISK_MIN_FIRST_VOLUME_SECTS);
     }
 
   if (log_npages <= 0)
@@ -1701,7 +1717,22 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	  /* Compose the original full name of the database */
 	  snprintf (original_namebuf, sizeof (original_namebuf), "%s%c%s", db->pathname, PATH_SEPARATOR, db->name);
 
+	  /* Stop on a parameter value the new database cannot use before the old database is removed */
+	  error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+
 	  error_code = boot_remove_all_volumes (thread_p, original_namebuf, db->logpath, log_prefix, false, true);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+
+	  /* boot_remove_all_volumes sets the page sizes of the old database and reloads the system parameters without
+	   * the [@db_name] section. Load them again as checked above. */
+	  error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
 	  if (error_code != NO_ERROR)
 	    {
 	      goto exit_on_error;
@@ -1805,15 +1836,15 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	  if (db == NULL)
 	    {
 	      db =
-		cfg_add_db (&dir, client_credential->get_db_name (), db_pathbuf, log_pathbuf, lob_pathbuf,
+		cfg_add_db (&dir, client_credential->get_db_name (), db_pathbuf, log_pathbuf, lobfile_pathbuf,
 			    db_path_info->db_host);
 	    }
 	  else
 	    {
-	      cfg_update_db (db, db_pathbuf, log_pathbuf, lob_pathbuf, db_path_info->db_host);
+	      cfg_update_db (db, db_pathbuf, log_pathbuf, lobfile_pathbuf, db_path_info->db_host);
 	    }
 
-	  if (db == NULL || db->name == NULL || db->pathname == NULL || db->logpath == NULL || db->lobpath == NULL
+	  if (db == NULL || db->name == NULL || db->pathname == NULL || db->logpath == NULL || db->lobfilepath == NULL
 	      || db->hosts == NULL)
 	    {
 	      goto exit_on_error;
@@ -1879,7 +1910,10 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
     }
 
   // sessions state is required to continue
-  session_states_init (thread_p);
+  if (session_states_init (thread_p) != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
 
   /* print_version string */
 #if defined (NDEBUG)
@@ -1952,6 +1986,234 @@ boot_make_session_server_key (void)
   boot_Server_session_key[6] = ip[2];
   boot_Server_session_key[7] = ip[3];
   return NO_ERROR;
+}
+
+/*
+ * CBRD-28844: glibc malloc keeps the pages a freed chunk leaves in its arenas and gives back only the top of an
+ * arena (MALLOC_TRIM_THRESHOLD_), so a server whose threads allocate and free a lot holds an ever larger resident
+ * size it does not use: one malloc_trim (0) gave 1004MB of 1590MB back on a test server. The memory-trim daemon
+ * hands those pages back periodically, and malloc_arena_max bounds the arenas they are spread over.
+ */
+// *INDENT-OFF*
+#if defined (SERVER_MODE)
+static cubthread::daemon *boot_Memory_trim_daemon = NULL;
+
+/*
+ * malloc_trim_interval_in_secs can be changed while the server runs, so the daemon runs even when it is 0, reads it
+ * on every round, and waits at most this long at once: a change, from 0 or to a shorter interval too, is taken within
+ * it.
+ */
+#define BOOT_MEMORY_TRIM_MAX_WAIT_SECS 60
+
+/*
+ * a due round trims only when the resident size has grown by this much since the last trim. malloc_trim (0) of glibc
+ * 2.28 madvises every free chunk of 4KB or more with the arena mutex held, the ones it gave back before too: with 16
+ * threads and about 192MB of free chunks every trim took 90 to 112 ms and the workers' p99.9 grew 2.4 times, also when
+ * it gave nothing back. Reading the resident size costs a few microseconds and takes no arena lock.
+ */
+#define BOOT_MEMORY_TRIM_MIN_RSS_GROWTH (64 * 1024 * 1024)
+
+/*
+ * after this many skipped due rounds a round trims whatever the resident size says (10 minutes at the default
+ * interval). A trim while a load still holds its memory takes the peak as the base: the pages the load frees after it
+ * stay in the arenas, so the resident size does not grow, nor drop, and without this bound they would never be given
+ * back until the size grows again. A trim that finds nothing to give back still costs what the comment above
+ * says, but only once in BOOT_MEMORY_TRIM_MAX_SKIPS + 1 due rounds instead of every round.
+ */
+#define BOOT_MEMORY_TRIM_MAX_SKIPS 10
+
+/*
+ * only the daemon thread uses these:
+ *   when the interval last ran out (or the daemon started), when the current round started, the resident size right
+ *   after the last trim (the lowest one seen since, -1 when unknown), and how many due rounds skipped the trim since.
+ */
+static std::chrono::steady_clock::time_point boot_Memory_trim_last_time;
+static std::chrono::steady_clock::time_point boot_Memory_trim_round_start;
+static INT64 boot_Memory_trim_base_rss = -1;
+static int boot_Memory_trim_skip_count = 0;
+
+/*
+ * boot_get_memory_trim_interval () - the period function of the memory-trim daemon: wait until the interval since
+ *                                    the last due round is over, but at most BOOT_MEMORY_TRIM_MAX_WAIT_SECS
+ */
+static void
+boot_get_memory_trim_interval (bool &is_timed_wait, cubthread::delta_time &period)
+{
+  const std::chrono::seconds max_wait (BOOT_MEMORY_TRIM_MAX_WAIT_SECS);
+  int interval_sec = prm_get_integer_value (PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS);
+
+  assert (interval_sec >= 0);
+
+  is_timed_wait = true;
+  period = max_wait;
+
+  if (interval_sec > 0)
+    {
+      /* the looper counts the wait from the start of the round */
+      std::chrono::steady_clock::duration until_due =
+	boot_Memory_trim_last_time + std::chrono::seconds (interval_sec) - boot_Memory_trim_round_start;
+
+      if (until_due <= std::chrono::steady_clock::duration::zero ())
+	{
+	  period = cubthread::delta_time::zero ();
+	}
+      else if (until_due < max_wait)
+	{
+	  period = std::chrono::duration_cast<cubthread::delta_time> (until_due);
+	}
+    }
+}
+
+/*
+ * boot_memory_trim_get_rss () - the resident size of the server in bytes, from /proc/self/statm (-1 when unknown)
+ */
+static INT64
+boot_memory_trim_get_rss (void)
+{
+#if defined (__linux__)
+  char buf[128];
+  long long size_pages = 0, resident_pages = 0;
+  long page_size = sysconf (_SC_PAGESIZE);
+  ssize_t nread;
+  int fd;
+
+  fd = open ("/proc/self/statm", O_RDONLY);
+  if (fd < 0)
+    {
+      return -1;
+    }
+  nread = read (fd, buf, sizeof (buf) - 1);
+  close (fd);
+  if (nread <= 0 || page_size <= 0)
+    {
+      return -1;
+    }
+  buf[nread] = '\0';
+
+  if (sscanf (buf, "%lld %lld", &size_pages, &resident_pages) != 2)
+    {
+      return -1;
+    }
+  return (INT64) resident_pages * page_size;
+#else /* __linux__ */
+  return -1;
+#endif /* __linux__ */
+}
+
+static void
+boot_memory_trim_execute (void)
+{
+  int interval_sec = prm_get_integer_value (PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS);
+  INT64 rss_before, rss_after;
+
+  boot_Memory_trim_round_start = std::chrono::steady_clock::now ();
+  if (interval_sec <= 0
+      || boot_Memory_trim_round_start - boot_Memory_trim_last_time < std::chrono::seconds (interval_sec))
+    {
+      /* turned off, or the interval since the last due round is not over yet */
+      return;
+    }
+  boot_Memory_trim_last_time = boot_Memory_trim_round_start;
+
+  rss_before = boot_memory_trim_get_rss ();
+  if (rss_before >= 0 && boot_Memory_trim_base_rss >= 0
+      && rss_before - boot_Memory_trim_base_rss < BOOT_MEMORY_TRIM_MIN_RSS_GROWTH
+      && boot_Memory_trim_skip_count < BOOT_MEMORY_TRIM_MAX_SKIPS)
+    {
+      /* too little to give back to pay for a trim; measure the growth from the lowest size seen */
+      if (rss_before < boot_Memory_trim_base_rss)
+	{
+	  boot_Memory_trim_base_rss = rss_before;
+	}
+      boot_Memory_trim_skip_count++;
+      return;
+    }
+
+#if defined (__GLIBC__)
+  (void) malloc_trim (0);
+#endif /* __GLIBC__ */
+  rss_after = boot_memory_trim_get_rss ();
+
+  er_log_debug (ARG_FILE_LINE, "memory-trim: malloc_trim (0) took %lld usecs, resident %lld KB -> %lld KB "
+		"(interval %d secs, %d due rounds skipped since the last trim)\n",
+		(long long) std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now ()
+		    - boot_Memory_trim_round_start).count (), (long long) (rss_before >= 0 ? rss_before / 1024 : -1),
+		(long long) (rss_after >= 0 ? rss_after / 1024 : -1), interval_sec, boot_Memory_trim_skip_count);
+
+  /* unknown (-1) makes the next due round trim again */
+  boot_Memory_trim_base_rss = rss_after;
+  boot_Memory_trim_skip_count = 0;
+}
+#endif /* SERVER_MODE */
+// *INDENT-ON*
+
+/*
+ * boot_tune_memory_allocator () - CBRD-28844: bound the malloc arenas by malloc_arena_max
+ *
+ * Note: called once the parameters are loaded. glibc makes an arena when threads contend for one, so the bound
+ *   holds for every arena made from here on; the ones made before stay, but only while there are few of them yet.
+ *   glibc fixes its arena limit the first time it needs a new arena with more than M_ARENA_TEST (8 on 64-bit)
+ *   arenas and no M_ARENA_MAX set, and ignores a later M_ARENA_MAX: with glibc 2.28 the bound held when set with up
+ *   to 9 arenas, but with 10 or more the arenas grew to the default limit (8 per core). So keep this call before the
+ *   worker pools (request, vacuum, recovery redo) are made, whose threads make the arenas.
+ */
+static void
+boot_tune_memory_allocator (void)
+{
+#if defined (SERVER_MODE) && defined (__GLIBC__)
+  int arena_max = prm_get_integer_value (PRM_ID_MALLOC_ARENA_MAX);
+
+  if (arena_max > 0)
+    {
+      (void) mallopt (M_ARENA_MAX, arena_max);
+    }
+#endif /* SERVER_MODE && __GLIBC__ */
+}
+
+/*
+ * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, which every
+ *                                   malloc_trim_interval_in_secs (the first time one interval after the start) trims
+ *                                   when the resident size has grown by BOOT_MEMORY_TRIM_MIN_RSS_GROWTH since the
+ *                                   last trim, or after BOOT_MEMORY_TRIM_MAX_SKIPS skipped due rounds
+ *
+ * Note: started even when the interval is 0, so that it can be turned on without a restart.
+ */
+// *INDENT-OFF*
+static void
+boot_memory_trim_daemon_init (void)
+{
+#if defined (SERVER_MODE) && defined (__GLIBC__)
+  assert (boot_Memory_trim_daemon == NULL);
+
+  boot_Memory_trim_last_time = std::chrono::steady_clock::now ();
+  boot_Memory_trim_round_start = boot_Memory_trim_last_time;
+
+  boot_Memory_trim_base_rss = -1;
+  boot_Memory_trim_skip_count = 0;
+
+  /* the task uses no thread entry, so the daemon takes none */
+  cubthread::looper looper = cubthread::looper (boot_get_memory_trim_interval);
+  boot_Memory_trim_daemon =
+    cubthread::get_manager ()->create_daemon_without_entry (looper,
+							    new cubthread::callable_task<void> (boot_memory_trim_execute),
+							    "memory-trim");
+#endif /* SERVER_MODE && __GLIBC__ */
+}
+// *INDENT-ON*
+
+/*
+ * boot_memory_trim_daemon_destroy () - CBRD-28844: stop the memory-trim daemon
+ */
+static void
+boot_memory_trim_daemon_destroy (void)
+{
+#if defined (SERVER_MODE)
+  if (boot_Memory_trim_daemon != NULL)
+    {
+      cubthread::get_manager ()->destroy_daemon_without_entry (boot_Memory_trim_daemon);
+      boot_Memory_trim_daemon = NULL;
+    }
+#endif /* SERVER_MODE */
 }
 
 /*
@@ -2032,6 +2294,8 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       error_code = ER_BO_CANT_LOAD_SYSPRM;
       goto error;
     }
+
+  boot_tune_memory_allocator ();
 
   common_ha_mode = HA_GET_MODE ();
 #endif /* SERVER_MODE */
@@ -2130,9 +2394,9 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       strcpy (log_path, db->logpath);
     }
 
-  if (db->lobpath != NULL)
+  if (db->lobfilepath != NULL)
     {
-      strlcpy (boot_Lob_path, db->lobpath, sizeof (boot_Lob_path));
+      strlcpy (boot_Lob_path, db->lobfilepath, sizeof (boot_Lob_path));
     }
   else
     {
@@ -2167,7 +2431,8 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
-  error_code = perfmon_initialize (MAX_NTRANS);
+  /* the statistics are kept per transaction index */
+  error_code = perfmon_initialize (MAX_NTRAN_INDICES);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -2294,11 +2559,25 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 	}
     }
 
-  spage_boot (thread_p);
+  error_code = spage_boot (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
   error_code = heap_manager_initialize ();
   if (error_code != NO_ERROR)
     {
       goto error;
+    }
+  /* A restore lays out no records, and failing after logpb_restore would leave a half-restored database. The next
+   * ordinary restart checks the threshold. */
+  if (from_backup == false)
+    {
+      error_code = heap_oos_check_trigger_threshold ();
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
   /*
@@ -2308,6 +2587,14 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   /* Mount the data volume */
   error_code = boot_mount (thread_p, LOG_DBFIRST_VOLID, boot_Db_full_name, NULL);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+
+  /* Refuse a database of another storage format before any other page is read, or rewritten by the double write
+   * buffer or log recovery. */
+  error_code = disk_check_storage_format (thread_p, LOG_DBFIRST_VOLID);
   if (error_code != NO_ERROR)
     {
       goto error;
@@ -2386,7 +2673,11 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       ASSERT_ERROR ();
       goto error;
     }
-  catalog_initialize (&boot_Db_parm->ctid);
+  error_code = catalog_initialize (&boot_Db_parm->ctid);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
 
   if (prm_get_bool_value (PRM_ID_DISABLE_VACUUM) == false)
     {
@@ -2425,6 +2716,13 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   log_initialize (thread_p, boot_Db_full_name, log_path, log_prefix, from_backup, r_args);
 
+  error_code = disk_stab_cache_load_all_volumes (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto error;
+    }
+
   error_code = boot_after_copydb (thread_p);	// only does something if this is first boot after copydb
   if (error_code != NO_ERROR)
     {
@@ -2445,6 +2743,12 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       ASSERT_ERROR ();
       goto error;
     }
+
+  /* the bestspace maintenance daemon: its rounds start once the server is up (SERVER_MODE only) */
+  heap_bestspace_daemon_init ();
+  boot_memory_trim_daemon_init ();
+
+  log_run_deferred_restart_checkpoint (thread_p);
 
   /*
    * Initialize the catalog manager, the query evaluator, and install meta
@@ -2584,7 +2888,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
     }
   else
     {
-      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
     }
 
   if (xtran_server_commit (thread_p, false) != TRAN_UNACTIVE_COMMITTED)
@@ -2597,10 +2901,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
   tran_index = NULL_TRAN_INDEX;
   logtb_set_to_system_tran_index (thread_p);
 
-  if (!tf_Metaclass_class.mc_n_variable)
-    {
-      tf_compile_meta_classes ();
-    }
+  tf_compile_meta_classes ();
 
   if (skip_to_check_ct_classes_for_rebuild == false)
     {
@@ -2617,7 +2918,10 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 	  error_code = catcls_compile_catalog_classes (thread_p);
 	  if (error_code != NO_ERROR)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_MISSING_OR_INVALID_CATALOG, 0);
+	      if (error_code != ER_SYSMETA_UPGRADE_REQUIRED)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_MISSING_OR_INVALID_CATALOG, 0);
+		}
 	      goto error;
 	    }
 	}
@@ -2650,6 +2954,10 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 	}
     }
 
+  /* the key pair table, the comparison of every pair of value keys, before the first query needs it: its time
+   * and memory move from the first comparison to the boot */
+  domain_type_pair_table_init ();
+
 #if defined (SA_MODE)
   /* Completely vacuum database. */
   if (r_args == NULL || r_args->is_restore_from_backup == false)
@@ -2669,8 +2977,8 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
     }
 
   /* Skip the eager _db_serial attribute-info load when restarting from a backup (restoredb,
-   * restoreslave): no client workspace yet. */
-  error_code = serial_initialize_cache_pool (thread_p, !from_backup);
+   * restoreslave): no client workspace yet. upgradedb loads it after its scripts instead. */
+  error_code = serial_initialize_cache_pool (thread_p, !from_backup && !skip_to_check_ct_classes_for_rebuild);
   if (error_code != NO_ERROR)
     {
       goto error;
@@ -2682,7 +2990,11 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
-  session_states_init (thread_p);
+  error_code = session_states_init (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
 
 #if defined (SERVER_MODE)
   if (prm_get_bool_value (PRM_ID_ACCESS_IP_CONTROL) == true && from_backup == false)
@@ -2709,6 +3021,16 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
     {
       goto error;
     }
+
+#if defined (SERVER_MODE) && defined (CCI_XA)
+  /* Hand the DBLink 2PC decisions left in _db_global_tran to the daemon.  This must run on every start,
+   * not only after crash recovery: rows survive a normal shutdown while a participant is unreachable
+   * (dblink_2pc_daemon_stop () drops the queue), and an SA_MODE restart can perform crash recovery
+   * without replaying them.  Either way the next server start is a normal one and never enters
+   * log_recovery (), so the participants would stay in doubt and keep holding their locks. */
+  dblink_2pc_daemon_recovery_with_thread (thread_p);
+  logtb_set_to_system_tran_index (thread_p);
+#endif /* SERVER_MODE && CCI_XA */
 
   cfg_free_directory (dir);
 
@@ -2768,6 +3090,11 @@ error:
 
 
   vacuum_stop_workers (thread_p);
+  /* as at shutdown: a checkpoint may run once the HA state change has put the server in maintenance */
+  log_stop_checkpoint_daemon ();
+  /* its system worker must be retired before log_final () */
+  heap_bestspace_daemon_destroy ();
+  boot_memory_trim_daemon_destroy ();
   vacuum_stop_master (thread_p);
 
 #if defined(SERVER_MODE)
@@ -2776,11 +3103,15 @@ error:
 #endif
   pl_server_destroy ();
   cdc_daemons_destroy ();
+  parallel_query::worker_manager_global::get_manager ().destroy ();
+  /* the ha delay check daemon reads the catalog heap, and a page fix that finds no free buffer wakes the page flush
+   * daemon; stop it before pgbuf_daemons_destroy deletes that daemon. this thread flushes by itself once the daemon is
+   * gone. */
+  log_stop_ha_delay_registration ();
 
   BO_DISABLE_FLUSH_DAEMONS ();
   pgbuf_daemons_destroy ();
   dwb_daemons_destroy ();
-  parallel_query::worker_manager_global::get_manager ().destroy ();
 #endif
 
   log_final (thread_p);
@@ -3065,6 +3396,9 @@ exit:
 bool
 xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_final)
 {
+  int error_code;
+  bool bestspace_busy;
+
   if (!BO_IS_SERVER_RESTARTED ())
     {
       return true;
@@ -3080,6 +3414,12 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   logtb_set_to_system_tran_index (thread_p);
   log_abort_all_active_transaction (thread_p);
   vacuum_stop_workers (thread_p);
+  /* wait for a checkpoint in progress and start no other: a checkpoint logs, so it must end before the vacuum master
+   * stops, and it clears the system transaction descriptor that the rest of the shutdown uses */
+  log_stop_checkpoint_daemon ();
+  /* before the maps are written below, so they stay unchanged, and before log_final () */
+  heap_bestspace_daemon_destroy ();
+  boot_memory_trim_daemon_destroy ();
 
   /* before removing temp vols */
   (void) logtb_reflect_global_unique_stats_to_btree (thread_p);
@@ -3093,21 +3433,23 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   /* remove lob ces temp dir */
   (void) fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
 
-  /* persist the latest heap bestspace hints before the log and buffer managers are finalized. */
-  (void) heap_update_all_bestspaces (thread_p);
-
-  /* Hand the unissued tail of every reserved serial cache block back to _db_serial, so a restart
-   * resumes at the last value issued instead of past the block end. Must run while the heap and log
-   * managers are still up; serial_finalize_cache_pool runs after the volumes are dismounted. The
-   * write opens a system operation, which the system main transaction may not do, so borrow a
-   * system worker - an interrupted xvacuum () may have left one - and put the main one back. */
-  if (thread_p->get_system_tdes () == NULL)
-    {
-      thread_p->claim_system_worker ();
-    }
+#if defined (SA_MODE)
+  /* Hand the unissued tail of every reserved serial cache block back to _db_serial, so the next
+   * standalone process resumes at the last value issued instead of past the block end. Must run while
+   * the heap and log managers are still up; serial_finalize_cache_pool runs after the volumes are
+   * dismounted. A server does this before its log writer stops, in serial_flush_cache_pool_replicated. */
   serial_flush_cache_pool (thread_p);
-  thread_p->retire_system_worker ();
-  logtb_set_to_system_tran_index (thread_p);
+#endif /* SA_MODE */
+
+  /* log_final () runs no checkpoint, so write the bestspace maps and the record estimates here: after the last heap
+   * change and while the vacuum master is up, as logging needs. A failure costs only space */
+  error_code = heap_bestspace_checkpoint (thread_p, &bestspace_busy);
+  if (error_code != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE, "xboot_shutdown_server: the bestspace maps were not written at shutdown (error %d)",
+		    error_code);
+      er_clear ();
+    }
 
   // ha delays are registered and logged, and must be stopped before vacuum master
   log_stop_ha_delay_registration ();
@@ -3121,10 +3463,13 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 #ifdef CCI_XA
   dblink_2pc_daemon_stop ();
 #endif /* CCI_XA */
-  pgbuf_daemons_destroy ();
+  /* a CDC producer that fixes a page while no buffer is free wakes the page flush daemon; stop it, the PL server and
+   * the parallel query workers before pgbuf_daemons_destroy deletes that daemon. this thread flushes by itself once
+   * the daemon is gone. the log flush daemon, which the page flush daemon wakes, stops later in log_final. */
   cdc_daemons_destroy ();
   pl_server_destroy ();
   parallel_query::worker_manager_global::get_manager ().destroy ();
+  pgbuf_daemons_destroy ();
 #endif
 
 #if defined (SA_MODE)
@@ -3163,6 +3508,86 @@ xboot_get_server_session_key (void)
 {
   return boot_Server_session_key;
 }
+
+#if defined(SERVER_MODE)
+/*
+ * boot_check_client_admission () - may this connection register as the user it declares?
+ *   return: NO_ERROR, or the error the registration is refused with
+ *   client_credential(in): the client's credential, its user already upper-cased
+ *
+ * Note: the client type is the client's own word. A client type that is not
+ *   defined is refused. Any client goes in with the declared user's password
+ *   proven, except a log replicator; an admin client that writes on a standby
+ *   also needs the user to be DBA or in the DBA group. Without that, only an
+ *   admin or log replicator client goes in, and only from this host or from an
+ *   HA node.
+ */
+static int
+boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_credential)
+{
+  CSS_CONN_ENTRY *conn = thread_p->conn_entry;
+  int client_type = client_credential->client_type;
+  bool proven, proven_dba_group;
+  bool writes_on_standby = BOOT_ADMIN_CLIENT_TYPE (client_type) && BOOT_WRITE_ON_STANDY_CLIENT_TYPE (client_type);
+
+  if (!BOOT_IS_DEFINED_CLIENT_TYPE (client_type))
+    {
+      /* a value no client sends: refused as a wrong password is, so as to tell nothing more */
+      er_log_debug (ARG_FILE_LINE, "boot_check_client_admission: undefined client type %d\n", client_type);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
+      return ER_AU_INVALID_PASSWORD;
+    }
+
+  proven = css_consume_auth_proof (conn, client_credential->get_db_user (), &proven_dba_group);
+
+  /* any client type but admin and log replicator: the proof alone decides */
+  if (!BOOT_PROOF_EXEMPT_CLIENT_TYPE (client_type))
+    {
+      if (proven)
+	{
+	  return NO_ERROR;
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
+      return ER_AU_INVALID_PASSWORD;
+    }
+
+  /* an admin client with the proof goes in from anywhere */
+  if (BOOT_ADMIN_CLIENT_TYPE (client_type) && proven && (!writes_on_standby || proven_dba_group))
+    {
+      return NO_ERROR;
+    }
+
+  /* from this host or an HA node, an admin or log replicator client goes in without the proof */
+  if (conn != NULL && (css_peer_is_this_host (conn->fd) || css_is_ha_node_address (conn->fd)))
+    {
+      return NO_ERROR;
+    }
+
+  if (BOOT_LOG_REPLICATOR_TYPE (client_type))
+    {
+      /* a log replicator is let in only from this host or an HA node; a password does not stand in for that */
+      unsigned char ip[4];
+      char ip_str[16] = "unknown";
+
+      if (conn != NULL && css_get_peer_ipv4 (conn->fd, ip) == NO_ERROR)
+	{
+	  snprintf (ip_str, sizeof (ip_str), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INACCESSIBLE_IP, 1, ip_str);
+      return ER_INACCESSIBLE_IP;
+    }
+
+  if (proven)
+    {
+      /* the password is right, but lifting the standby's read-only state is for the DBA group alone */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "write on standby");
+      return ER_AU_DBA_ONLY;
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
+  return ER_AU_INVALID_PASSWORD;
+}
+#endif /* SERVER_MODE */
 
 /*
  * xboot_register_client () - register a client
@@ -3254,12 +3679,35 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
   /* Initialize scan function pointers of show statements */
   showstmt_scan_init ();
 
+#if defined (SERVER_MODE)
+  /* a connection runs under one transaction index; registering again
+   * would orphan the first one, which nothing would then release */
+  if (thread_p->conn_entry != NULL && thread_p->conn_entry->get_tran_index () != NULL_TRAN_INDEX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      *tran_state = TRAN_UNACTIVE_UNKNOWN;
+      return NULL_TRAN_INDEX;
+    }
+#endif /* SERVER_MODE */
+
   db_user_save = client_credential->get_db_user ();
   if (!client_credential->db_user.empty ())
     {
       intl_identifier_upper (client_credential->get_db_user (), db_user_upper);
       client_credential->db_user = db_user_upper;
     }
+
+#if defined (SERVER_MODE)
+  /* the declared user is trusted only once this connection proved its
+   * password, or comes from where it may go without, so check it before a
+   * transaction index is given out */
+  if (boot_check_client_admission (thread_p, client_credential) != NO_ERROR)
+    {
+      *tran_state = TRAN_UNACTIVE_UNKNOWN;
+      client_credential->db_user = db_user_save;
+      return NULL_TRAN_INDEX;
+    }
+#endif /* SERVER_MODE */
 
   /* Assign a transaction index to the client */
   tran_index =
@@ -3272,16 +3720,23 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
       logtb_release_tran_index (thread_p, tran_index);
       tran_index = NULL_TRAN_INDEX;
     }
+  else if (tran_index != NULL_TRAN_INDEX && !thread_p->conn_entry->claim_tran_index (tran_index))
+    {
+      /* the only place an index is assigned to a connection. Another
+       * registration on this connection, run at the same time, passed the check
+       * above too and got its index in first: give this one back */
+      logtb_release_tran_index (thread_p, tran_index);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      *tran_state = TRAN_UNACTIVE_UNKNOWN;
+      tran_index = NULL_TRAN_INDEX;
+    }
 #endif /* SERVER_MODE */
 
   if (tran_index != NULL_TRAN_INDEX)
     {
-#if defined (SERVER_MODE)
-      thread_p->conn_entry->set_tran_index (tran_index);
-#endif /* SERVER_MODE */
       server_credential->db_full_name = boot_Db_full_name;
       server_credential->host_name = boot_Host_name;
-      server_credential->lob_path = boot_Lob_path;
+      server_credential->lobfile_path = boot_Lob_path;
       server_credential->process_id = getpid ();
       COPY_OID (&server_credential->root_class_oid, &boot_Db_parm->rootclass_oid);
       if (boot_find_root_heap (&(server_credential->root_class_hfid)) != NO_ERROR
@@ -3403,6 +3858,10 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 	}
 #endif /* SERVER_MODE */
 
+      /* no thread of the client is left to close a parallel section: one still open is leaked, and must not defer
+       * the abort below (lock_group_defer_abort ()) */
+      lock_group_clear (tran_index);
+
       /*
        * If the transaction is active only abort it.
        * Don't abort transactions in LOG_ISTRAN_2PC_PREPARE arbitrarily.
@@ -3425,6 +3884,8 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 #endif
 
       perfmon_stop_watch (thread_p);
+      /* a trace counts in these without a watch; the next client of this index must not read them */
+      memset (pstat_Global.tran_stats[tran_index], 0, pstat_Global.n_stat_values * sizeof (UINT64));
 
 #if defined(ENABLE_SYSTEMTAP) && defined(SERVER_MODE)
       CUBRID_CONN_END (client_id, tdes->client.get_db_user ());
@@ -3673,7 +4134,7 @@ xboot_checkdb_table (THREAD_ENTRY * thread_p, int check_flag, OID * oid, BTID * 
 	}
       heap_scancache_end (thread_p, &scan_cache);
 
-      valid = heap_check_heap_file (thread_p, &hfid);
+      valid = heap_check_heap_file (thread_p, &hfid, repair);
       if (valid == DISK_ERROR)
 	{
 	  lock_unlock_object (thread_p, oid, oid_Root_class_oid, IS_LOCK, true);
@@ -3816,7 +4277,7 @@ xboot_check_db_consistency (THREAD_ENTRY * thread_p, int check_flag, OID * oids,
     {
       if (isvalid != DISK_ERROR)
 	{
-	  isvalid = heap_check_all_heaps (thread_p);
+	  isvalid = heap_check_all_heaps (thread_p, repair);
 	  if (isvalid != DISK_VALID)
 	    {
 	      error_code = ER_FAILED;
@@ -3917,9 +4378,10 @@ boot_server_all_finalize (THREAD_ENTRY * thread_p, ER_FINAL_CODE is_er_final,
   if (shutdown_common_modules == BOOT_SHUTDOWN_ALL_MODULES)
     {
       es_final ();
+      /* the key pair table's string targets are cached domains */
+      domain_type_pair_table_final ();
       tp_final ();
       locator_free_areas ();
-      set_final ();
       sysprm_final ();
       area_final ();
       msgcat_final ();
@@ -3986,7 +4448,7 @@ xboot_backup (THREAD_ENTRY * thread_p, const char *backup_path, FILEIO_BACKUP_LE
  *   newdb_name(in): Name of new database
  *   newdb_path(in): Directory where the new database will reside
  *   newlog_path(in): Directory where the log volumes of the new database will reside
- *   newlob_path(in): Directory where the lob volumes of the new database will reside
+ *   newlobfile_path(in): Directory where the lobfile volumes of the new database will reside
  *   newdb_server_host(in): Server host where the new database reside
  *   new_volext_path(in): A path is included if all volumes are placed in one place/directory. If NULL is given,
  *                        - If file "fileof_vols_and_wherepaths" is given, the path is found in this file.
@@ -4000,7 +4462,7 @@ xboot_backup (THREAD_ENTRY * thread_p, const char *backup_path, FILEIO_BACKUP_LE
  */
 int
 xboot_copy (REFPTR (THREAD_ENTRY, thread_p), const char *from_dbname, const char *new_db_name, const char *new_db_path,
-	    const char *new_log_path, const char *new_lob_path, const char *new_db_server_host,
+	    const char *new_log_path, const char *new_lobfile_path, const char *new_db_server_host,
 	    const char *new_volext_path, const char *fileof_vols_and_copypaths, bool new_db_overwrite)
 {
   DB_INFO *dir = NULL;
@@ -4010,8 +4472,8 @@ xboot_copy (REFPTR (THREAD_ENTRY, thread_p), const char *from_dbname, const char
   char new_db_pathbuf[PATH_MAX];
   char new_db_pathbuf2[PATH_MAX];
   char new_log_pathbuf[PATH_MAX];
-  char new_lob_pathbuf2[PATH_MAX];
-  char new_lob_pathbuf[PATH_MAX];
+  char new_lobfile_pathbuf2[PATH_MAX];
+  char new_lobfile_pathbuf[PATH_MAX];
   char new_volext_pathbuf[PATH_MAX];
   char fixed_pathbuf[PATH_MAX];
   char new_db_server_host_buf[CUB_MAXHOSTNAMELEN + 1];
@@ -4023,6 +4485,19 @@ xboot_copy (REFPTR (THREAD_ENTRY, thread_p), const char *from_dbname, const char
 #endif
 
   assert (thread_p != NULL);
+
+#if defined (SA_MODE)
+  /* The copy starts with a new log, and its first boot resets the vacuum data (boot_after_copydb). Log blocks that the
+   * stand-alone vacuum at the restart of this database left for a later run (it stops at the first job that fails)
+   * would be lost in the copy, and with them their work, such as the OOS chains that an UPDATE dropped. A disabled
+   * vacuum leaves its work in the log on purpose, and the copy is made as before. */
+  if (!prm_get_bool_value (PRM_ID_DISABLE_VACUUM) && !vacuum_sa_is_complete ())
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_COPY_VACUUM_INCOMPLETE, 1, from_dbname);
+      error_code = ER_BO_COPY_VACUUM_INCOMPLETE;
+      goto error;
+    }
+#endif /* SA_MODE */
 
   /* If db_path and/or log_path are NULL find the defaults */
 
@@ -4066,39 +4541,43 @@ xboot_copy (REFPTR (THREAD_ENTRY, thread_p), const char *from_dbname, const char
       new_log_path = new_log_pathbuf;
     }
 
-  if (new_lob_path == NULL)
+  if (new_lobfile_path == NULL)
     {
       assert_release (new_db_path != NULL);
-      if (snprintf (new_lob_pathbuf2, sizeof (new_lob_pathbuf2), "%s%s/lob", LOB_PATH_DEFAULT_PREFIX, new_db_path) < 0)
+      if (snprintf
+	  (new_lobfile_pathbuf2, sizeof (new_lobfile_pathbuf2), "%s%s/lobfile", LOBFILE_PATH_DEFAULT_PREFIX,
+	   new_db_path) < 0)
 	{
 	  assert_release (false);
 	}
-      new_lob_path = new_lob_pathbuf2;
+      new_lobfile_path = new_lobfile_pathbuf2;
     }
 
-  if (new_lob_path != NULL)
+  if (new_lobfile_path != NULL)
     {
-      ES_TYPE es_type = es_get_type (new_lob_path);
+      ES_TYPE es_type = es_get_type (new_lobfile_path);
       char *p = NULL;
 
       switch (es_type)
 	{
 	case ES_NONE:
 	  /* prepend default prefix */
-	  if (snprintf (new_lob_pathbuf, sizeof (new_lob_pathbuf), "%s%s", LOB_PATH_DEFAULT_PREFIX, new_lob_path) < 0)
+	  if (snprintf
+	      (new_lobfile_pathbuf, sizeof (new_lobfile_pathbuf), "%s%s", LOBFILE_PATH_DEFAULT_PREFIX,
+	       new_lobfile_path) < 0)
 	    {
 	      assert_release (false);
 	    }
-	  new_lob_path = new_lob_pathbuf;
+	  new_lobfile_path = new_lobfile_pathbuf;
 	  es_type = ES_POSIX;
-	  p = (char *) strchr (new_lob_path, ':') + 1;
+	  p = (char *) strchr (new_lobfile_path, ':') + 1;
 	  break;
 	case ES_POSIX:
-	  p = strchr (strcpy (new_lob_pathbuf, new_lob_path), ':') + 1;
+	  p = strchr (strcpy (new_lobfile_pathbuf, new_lobfile_path), ':') + 1;
 	  break;
 	case ES_OWFS:
 #if !defined (CUBRID_OWFS)
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, new_lob_path);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, new_lobfile_path);
 	  error_code = ER_ES_INVALID_PATH;
 	  goto error;
 #endif /* !CUBRID_OWFS */
@@ -4235,8 +4714,8 @@ xboot_copy (REFPTR (THREAD_ENTRY, thread_p), const char *from_dbname, const char
 	  // get current thread entry
 	  thread_p = thread_get_thread_entry_info ();
 	  error_code =
-	    xboot_copy (thread_p, from_dbname, new_db_name, new_db_path, new_log_path, new_lob_path, new_db_server_host,
-			new_volext_path, fileof_vols_and_copypaths, false);
+	    xboot_copy (thread_p, from_dbname, new_db_name, new_db_path, new_log_path, new_lobfile_path,
+			new_db_server_host, new_volext_path, fileof_vols_and_copypaths, false);
 	  assert (thread_p == NULL);
 
 	  return error_code;
@@ -4307,7 +4786,7 @@ xboot_copy (REFPTR (THREAD_ENTRY, thread_p), const char *from_dbname, const char
 
       if (db == NULL)
 	{
-	  db = cfg_add_db (&dir, new_db_name, new_db_path, new_log_path, new_lob_path, new_db_server_host);
+	  db = cfg_add_db (&dir, new_db_name, new_db_path, new_log_path, new_lobfile_path, new_db_server_host);
 	}
       else
 	{
@@ -4578,18 +5057,18 @@ xboot_soft_rename (THREAD_ENTRY * thread_p, const char *old_db_name, const char 
     {
       if (db == NULL)
 	{
-	  const char *old_lob_path = NULL;
-	  char new_lob_pathbuf[PATH_MAX] = { '\0' };
-	  char *new_lob_path = NULL;
+	  const char *old_lobfile_path = NULL;
+	  char new_lobfile_pathbuf[PATH_MAX] = { '\0' };
+	  char *new_lobfile_path = NULL;
 
-	  old_lob_path = boot_get_lob_path ();
-	  if (*old_lob_path != '\0')
+	  old_lobfile_path = boot_get_lobfile_path ();
+	  if (*old_lobfile_path != '\0')
 	    {
-	      new_lob_path = strncpy_bufsize (new_lob_pathbuf, old_lob_path);
+	      new_lobfile_path = strncpy_bufsize (new_lobfile_pathbuf, old_lobfile_path);
 	    }
 
 	  cfg_delete_db (&dir, old_db_name);
-	  db = cfg_add_db (&dir, new_db_name, new_db_path, new_log_path, new_lob_path, new_db_server_host);
+	  db = cfg_add_db (&dir, new_db_name, new_db_path, new_log_path, new_lobfile_path, new_db_server_host);
 	}
       else
 	{
@@ -4918,8 +5397,17 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
 
   assert (client_credential != NULL);
 
-  spage_boot (thread_p);
+  error_code = spage_boot (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
   error_code = heap_manager_initialize ();
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+  error_code = heap_oos_check_trigger_threshold ();
   if (error_code != NO_ERROR)
     {
       goto error;
@@ -4953,8 +5441,10 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
   /* Create double write buffer if not already created. DWB creation must be done before first volume.
    * DWB file is created on log_path.
    */
-  if (dwb_create (thread_p, log_path, log_prefix) != NO_ERROR)
+  error_code = dwb_create (thread_p, log_path, log_prefix);
+  if (error_code != NO_ERROR)
     {
+      ASSERT_ERROR ();
       goto error;
     }
 
@@ -5134,7 +5624,11 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
    */
 
   oid_set_root (&boot_Db_parm->rootclass_oid);
-  catalog_initialize (&boot_Db_parm->ctid);
+  error_code = catalog_initialize (&boot_Db_parm->ctid);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
 
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
@@ -5183,6 +5677,30 @@ error:
   er_stack_pop ();
 
   return NULL_TRAN_INDEX;
+}
+
+/*
+ * boot_load_new_db_parameters () - Load the system parameters of a database being created, at its page sizes
+ *   return: NO_ERROR or ER_BO_CANT_LOAD_SYSPRM
+ *   client_credential(in): credential of the client creating the database
+ *   db_pagesize(in): IO page size of the new database
+ *   log_pagesize(in): log page size of the new database
+ *
+ * Note: Size parameters are converted to pages, and checked, at the page sizes set when they are loaded.
+ */
+static int
+boot_load_new_db_parameters (const BOOT_CLIENT_CREDENTIAL * client_credential, PGLENGTH db_pagesize,
+			     PGLENGTH log_pagesize)
+{
+  (void) db_set_page_size (db_pagesize, log_pagesize);
+
+  if (sysprm_load_and_init (client_credential->get_db_name (), NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANT_LOAD_SYSPRM, 0);
+      return ER_BO_CANT_LOAD_SYSPRM;
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -5489,8 +6007,17 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
   /* Initialize the transaction table */
   logtb_define_trantable (thread_p, -1, -1);
 
-  spage_boot (thread_p);
+  error_code = spage_boot (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
   error_code = heap_manager_initialize ();
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
+  error_code = heap_oos_check_trigger_threshold ();
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -5498,6 +6025,13 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 
   /* Mount the data volume */
   error_code = boot_mount (thread_p, LOG_DBFIRST_VOLID, boot_Db_full_name, NULL);
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  /* The emergency patch reads catalogs and may recreate the log; refuse another storage format first. */
+  error_code = disk_check_storage_format (thread_p, LOG_DBFIRST_VOLID);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -5569,7 +6103,11 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
       ASSERT_ERROR ();
       goto error_exit;
     }
-  catalog_initialize (&boot_Db_parm->ctid);
+  error_code = catalog_initialize (&boot_Db_parm->ctid);
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
 
   if (prm_get_bool_value (PRM_ID_DISABLE_VACUUM) == false)
     {
@@ -5652,6 +6190,15 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
       if (error_code != NO_ERROR)
 	{
 	  goto error_exit;
+	}
+
+      /* the blocks in vacuum data name pages of the old log, and the entries of dropped files hold its MVCC IDs; empty
+       * both even when vacuum is disabled now, as a later restart may enable it. the new log is already there, so the
+       * patch could not run again: a failure leaves them as they were, and the error stays in the error log */
+      if (vacuum_reset_data_after_log_recreate (thread_p, &boot_Db_parm->vacuum_data_vfid,
+						&boot_Db_parm->dropped_files_vfid) != NO_ERROR)
+	{
+	  er_clear ();
 	}
     }
 
@@ -6091,10 +6638,10 @@ boot_dbparm_save_volume (THREAD_ENTRY * thread_p, DB_VOLTYPE voltype, VOLID voli
 
   int error_code = NO_ERROR;
 
-  assert (log_check_system_op_is_started (thread_p));
-
   if (voltype == DB_PERMANENT_VOLTYPE)
     {
+      /* the volume addition is logged; a temporary volume is not, so it is added outside a system operation */
+      assert (log_check_system_op_is_started (thread_p));
       assert (boot_Db_parm->nvols >= 0);
       if (volid != boot_Db_parm->last_volid + 1)
 	{

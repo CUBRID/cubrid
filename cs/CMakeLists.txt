@@ -55,6 +55,7 @@ set(COMPAT_SOURCES
   ${COMPAT_DIR}/db_old.c
   ${COMPAT_DIR}/db_query.c
   ${COMPAT_DIR}/db_set.c
+  ${COMPAT_DIR}/db_stmt_cache.cpp
   ${COMPAT_DIR}/db_temp.c
   ${COMPAT_DIR}/db_value_printer.cpp
   ${COMPAT_DIR}/db_vdb.c
@@ -171,6 +172,7 @@ set(BASE_HEADERS
   ${BASE_DIR}/string_buffer.hpp
   ${BASE_DIR}/resource_tracker.hpp
   ${BASE_DIR}/ddl_log.h
+  ${BASE_DIR}/byte_span_writer.hpp
   ${BASE_DIR}/ifsys.hpp
   ${BASE_DIR}/filesys_parser.hpp
   ${BASE_DIR}/cgroup.hpp
@@ -200,6 +202,8 @@ set(COMMUNICATION_SOURCES
   ${COMMUNICATION_DIR}/network_common.cpp
   ${COMMUNICATION_DIR}/network_callback_cl.cpp
   ${COMMUNICATION_DIR}/network_interface_cl.c
+  ${COMMUNICATION_DIR}/stream_client.c
+  ${COMMUNICATION_DIR}/stream_debug_echo.cpp
   ${COMMUNICATION_DIR}/network_cl.c
   ${COMMUNICATION_DIR}/network_histogram.cpp
   )
@@ -264,7 +268,9 @@ set(QUERY_SOURCES
   ${QUERY_DIR}/cursor.c
   ${QUERY_DIR}/qfile_tuple_layout.c
   ${QUERY_DIR}/execute_schema.c
+  ${QUERY_DIR}/domain_rules.c
   ${QUERY_DIR}/execute_statement.c
+  ${QUERY_DIR}/expr_compile.c
   ${QUERY_DIR}/numeric_opfunc.c
   ${QUERY_DIR}/query_cl.c
   ${QUERY_DIR}/query_dump.c
@@ -293,28 +299,30 @@ set(OBJECT_SOURCES
   ${OBJECT_DIR}/authenticate_migration.cpp
   ${OBJECT_DIR}/class_description.cpp
   ${OBJECT_DIR}/class_object.c
-  ${OBJECT_DIR}/deduplicate_key.c
   ${OBJECT_DIR}/elo.c
   ${OBJECT_DIR}/identifier_store.cpp
   ${OBJECT_DIR}/lob_locator.cpp
   ${OBJECT_DIR}/object_accessor.c
   ${OBJECT_DIR}/object_description.cpp
   ${OBJECT_DIR}/object_domain.c
+  ${OBJECT_DIR}/object_domain_convert.cpp
   ${OBJECT_DIR}/object_primitive.c
   ${OBJECT_DIR}/object_print.c
   ${OBJECT_DIR}/object_printer.cpp
   ${OBJECT_DIR}/object_print_util.cpp
   ${OBJECT_DIR}/object_representation.c
+  ${BASE_DIR}/replication_key.c
   ${OBJECT_DIR}/object_template.c
   ${OBJECT_DIR}/quick_fit.c
   ${OBJECT_DIR}/schema_class_truncator.cpp
   ${OBJECT_DIR}/schema_manager.c
   ${OBJECT_DIR}/schema_system_catalog.cpp
-  ${OBJECT_DIR}/schema_system_catalog_builder.cpp
-  ${OBJECT_DIR}/schema_system_catalog_definition.cpp
   ${OBJECT_DIR}/schema_system_catalog_install.cpp
   ${OBJECT_DIR}/schema_system_catalog_install_query_spec.cpp
+  ${OBJECT_DIR}/schema_system_metadata_builder.cpp
+  ${OBJECT_DIR}/schema_system_metadata_definition.cpp
   ${OBJECT_DIR}/schema_template.c
+  ${OBJECT_DIR}/sensitivity_label.cpp
   ${OBJECT_DIR}/set_object.c
   ${OBJECT_DIR}/transform.c
   ${OBJECT_DIR}/transform_cl.c
@@ -323,8 +331,6 @@ set(OBJECT_SOURCES
   ${OBJECT_DIR}/virtual_object.c
   ${OBJECT_DIR}/work_space.c
   ${OBJECT_DIR}/schema_information_schema.cpp
-  ${OBJECT_DIR}/schema_information_schema_builder.cpp
-  ${OBJECT_DIR}/schema_information_schema_definition.cpp
   ${OBJECT_DIR}/schema_information_schema_install.cpp
   ${OBJECT_DIR}/schema_information_schema_install_query_spec.cpp
   )
@@ -334,6 +340,7 @@ set(OBJECT_HEADERS
 
 set(SP_SOURCES
   ${SP_DIR}/jsp_cl.cpp
+  ${SP_DIR}/sp_context_rules.cpp
   ${SP_DIR}/pl_signature.cpp
   ${SP_DIR}/pl_comm.c
   ${SP_DIR}/pl_struct_compile.cpp
@@ -454,10 +461,12 @@ set (HISTOGRAM_SOURCES
   ${OPTIMIZER_HISTOGRAM_DIR}/histogram_cl.cpp
   ${OPTIMIZER_HISTOGRAM_DIR}/histogram_builder.cpp
   ${OPTIMIZER_HISTOGRAM_DIR}/histogram_reader.cpp
+  ${OPTIMIZER_HISTOGRAM_DIR}/row_snapshot_cl.cpp
   )
 
 set (HISTOGRAM_HEADERS
   ${OPTIMIZER_HISTOGRAM_DIR}/histogram_cl.hpp
+  ${OPTIMIZER_HISTOGRAM_DIR}/row_snapshot_cl.hpp
   ${OPTIMIZER_HISTOGRAM_DIR}/histogram_builder.hpp
   ${OPTIMIZER_HISTOGRAM_DIR}/histogram_reader.hpp
   ${OPTIMIZER_HISTOGRAM_DIR}/histogram_bucketizer.hpp
@@ -473,6 +482,18 @@ if(UNIX)
   list(APPEND BASE_SOURCES ${BASE_DIR}/dynamic_load.c)
   list(APPEND TRANSACTION_SOURCES ${TRANSACTION_DIR}/log_applier_sql_log.c)
   list(APPEND TRANSACTION_SOURCES ${TRANSACTION_DIR}/log_applier.c)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_coordinator.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_task_queue.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_result_queue.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_inflight.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_gate.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_pending.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_worker.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_worker_context.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_wset_label.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_stat.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_stat_store.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_stat_print.cpp)
   list(APPEND STORAGE_SOURCES ${STORAGE_DIR}/es_owfs.c)
   SET_SOURCE_FILES_PROPERTIES(
     ${EXECUTABLES_DIR}/checksumdb.c
@@ -562,7 +583,7 @@ SET_SOURCE_FILES_PROPERTIES(
   PROPERTIES LANGUAGE C
   )
 
-add_library(cubridcs SHARED
+set(CUBRIDCS_SOURCES
   ${EXECUTABLE_SOURCES}
   ${EXECUTABLE_HEADERS}
   ${COMPAT_SOURCES}
@@ -603,9 +624,42 @@ add_library(cubridcs SHARED
   ${HISTOGRAM_SOURCES}
   ${HISTOGRAM_HEADERS}
   )
-set_target_properties(cubridcs PROPERTIES SOVERSION "${CUBRID_MAJOR_VERSION}.${CUBRID_MINOR_VERSION}")
 
-target_compile_definitions(cubridcs PRIVATE CS_MODE CUBRID_EXPORTING ${COMMON_DEFS})
+# Sets up a client library target built from CUBRIDCS_SOURCES. libcubridcs and libcubridcs_mc share it.
+function(cubrid_add_cs_library target)
+  add_library(${target} SHARED ${CUBRIDCS_SOURCES})
+  set_target_properties(${target} PROPERTIES SOVERSION "${CUBRID_MAJOR_VERSION}.${CUBRID_MINOR_VERSION}")
+
+  target_compile_definitions(${target} PRIVATE CS_MODE CUBRID_EXPORTING ${COMMON_DEFS})
+  target_include_directories(${target} PRIVATE ${FLEX_INCLUDE_DIRS} ${EP_INCLUDES})
+  if(UNIX)
+    target_link_libraries(${target} LINK_PRIVATE -Wl,-whole-archive ${EP_LIBS} -Wl,-no-whole-archive)
+    target_link_libraries(${target} PUBLIC stdc++fs)
+    target_link_libraries(${target} LINK_PUBLIC ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS})
+    target_link_libraries(${target} LINK_PUBLIC rt)
+    target_link_options(${target} PRIVATE "LINKER:--exclude-libs,libssl.a:libcrypto.a")
+  else(UNIX)
+    target_link_libraries(${target} LINK_PRIVATE ${EP_LIBS})
+  endif(UNIX)
+  # for dblink
+  target_link_libraries(${target} PUBLIC cascci)
+
+  add_dependencies(${target} gen_csql_grammar gen_csql_lexer gen_loader_grammar gen_loader_lexer)
+  add_dependencies(${target} ${EP_TARGETS})
+
+  if(ENABLE_SYSTEMTAP)
+    target_include_directories(${target} PRIVATE ${CMAKE_BINARY_DIR})
+    add_dependencies(${target} gen_probes)
+  endif(ENABLE_SYSTEMTAP)
+
+  install(TARGETS ${target}
+    RUNTIME DESTINATION ${CUBRID_BINDIR} COMPONENT Library
+    LIBRARY DESTINATION ${CUBRID_LIBDIR} COMPONENT Library
+    )
+endfunction(cubrid_add_cs_library)
+
+# libcubridcs: the client library for all client programs, with one connection to a server per process.
+cubrid_add_cs_library(cubridcs)
 if(WIN32)
   set_source_files_properties(${HEAPLAYERS_DIR}/customheaps.cpp PROPERTIES COMPILE_FLAGS -Od)
   SET_SOURCE_FILES_PROPERTIES(
@@ -620,31 +674,16 @@ if(WIN32)
   target_link_libraries(cubridcs LINK_PRIVATE ws2_32)
   set_target_properties(cubridcs PROPERTIES LINK_FLAGS "/DEF:\"${CMAKE_SOURCE_DIR}/win/cubridcs/cubridcs.def\"" LINK_FLAGS_RELEASE "/NODEFAULTLIB:libcmt.lib" LINK_FLAGS_DEBUG "/NODEFAULTLIB:msvcrt.lib")
 endif(WIN32)
-target_include_directories(cubridcs PRIVATE ${FLEX_INCLUDE_DIRS} ${EP_INCLUDES})
-if(UNIX)
-  target_link_libraries(cubridcs LINK_PRIVATE -Wl,-whole-archive ${EP_LIBS} -Wl,-no-whole-archive)
-  target_link_libraries(cubridcs PUBLIC stdc++fs)
-  target_link_libraries(cubridcs LINK_PUBLIC ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS})
-  target_link_libraries(cubridcs LINK_PUBLIC rt)
-  target_link_options(cubridcs PRIVATE "LINKER:--exclude-libs,libssl.a:libcrypto.a")
-else(UNIX)
-  target_link_libraries(cubridcs LINK_PRIVATE ${EP_LIBS})
-endif(UNIX)
-# for dblink
-target_link_libraries(cubridcs PUBLIC cascci)
 
-add_dependencies(cubridcs gen_csql_grammar gen_csql_lexer gen_loader_grammar gen_loader_lexer)
-add_dependencies(cubridcs ${EP_TARGETS})
-
-if(ENABLE_SYSTEMTAP)
-  target_include_directories(cubridcs PRIVATE ${CMAKE_BINARY_DIR})
-  add_dependencies(cubridcs gen_probes)
-endif(ENABLE_SYSTEMTAP)
-
-install(TARGETS cubridcs
-  RUNTIME DESTINATION ${CUBRID_BINDIR} COMPONENT Library
-  LIBRARY DESTINATION ${CUBRID_LIBDIR} COMPONENT Library
-  )
+# libcubridcs_mc: the same sources built with MULTI_CONN_TO_A_SERVER, so that a process can open more connections
+# (sub-clients) to a server. The thread local variables and the checks for the session parameters of a sub-client
+# cost the other programs, so only the programs that use sub-clients should load it (for a utility run by cub_admin,
+# return LIB_UTIL_CS_MC_NAME from util_get_library_name () in util_admin.c). Never load both libraries in one process:
+# they export the same symbols.
+if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+  cubrid_add_cs_library(cubridcs_mc)
+  target_compile_definitions(cubridcs_mc PRIVATE MULTI_CONN_TO_A_SERVER)
+endif()
 
 # install pdb files for debugging on windows
 if(WIN32)
@@ -654,3 +693,21 @@ if(WIN32)
     FILES_MATCHING PATTERN "*.pdb"
     )
 endif(WIN32)
+
+# lea_heap.c includes the unmodified 3rd party dlmalloc (malloc_2_8_3.c), which uses
+# the GNU null pointer arithmetic extension. Do not edit that file; silence the
+# diagnostic for this one translation unit instead.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  set_source_files_properties(${HEAPLAYERS_DIR}/lea_heap.c PROPERTIES COMPILE_OPTIONS "-Wno-gnu-null-pointer-arithmetic")
+endif()
+
+# The Bison generated load_grammar.hpp declares a copy assignment operator for
+# stack_symbol_type without the matching copy constructor. Generated file, so
+# suppress the diagnostic for the units that include it rather than patching it.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  set_source_files_properties(
+    ${LOADER_GRAMMAR_OUTPUT}
+    ${LOADER_LEXER_OUTPUT}
+    PROPERTIES COMPILE_OPTIONS "-Wno-deprecated-copy-with-user-provided-copy"
+  )
+endif()

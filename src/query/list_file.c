@@ -42,6 +42,8 @@
 #include "log_append.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
+#include "perf_monitor.h"
+#include "query_evaluator.h"
 #include "query_manager.h"
 #include "query_opfunc.h"
 #include "stream_to_xasl.h"
@@ -49,9 +51,16 @@
 #include "thread_manager.hpp"	// for thread_sleep
 #include "xasl.h"
 #include "xasl_cache.h"
+#include "language_support.h"
+#include "numeric_opfunc.h"
+#include "system_parameter.h"
 #if defined (SERVER_MODE)
 #include "bit.h"
 #endif /* SERVER_MODE */
+#include "lz4.h"
+
+#include <algorithm>
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -265,6 +274,45 @@ static int qfile_put_next_sort_item (THREAD_ENTRY * thread_p, const RECDES * rec
 #define QFILE_SORT_REC_A_LEN(rec, off)  OR_GET_INT ((char *) (rec) + (off) - QFILE_SORT_REC_A_HDR)
 #define QFILE_SORT_REC_A_SLOT(len)      (QFILE_SORT_REC_A_HDR + DB_ALIGN ((len), MAX_ALIGNMENT))
 
+/*
+ * A P_sort_key may carry its original tuple (SORT_REC_HAS_TUPLE) only when its columns that are no sort key take at
+ * most this many bytes. The copy saves a page fix of the input list per sorted tuple; at about 400 bytes the larger
+ * sort runs eat all of that even when the sorted tuples are scattered over the input pages (measured: 220 bytes
+ * 15-30% faster, 420 bytes no gain).
+ */
+#define QFILE_SORT_REC_CARRY_MAX_SIZE   256	/* carried columns: their mini tuple length, in bytes */
+
+/*
+ * Carrying pays only when the sorted tuples are scattered over the input pages; an input already near the sort order
+ * is read back page by page after the sort, and carrying would only grow the sort runs. The first input tuples are
+ * sorted as usual (by position) while every QFILE_SORT_CARRY_STRIDE-th of their records is copied to a sample. The
+ * sample sorted by the sort comparator gives, from the input distance of neighbours, the share of sorted tuples
+ * that move to another input page. A move costs a page fix, as much as about QFILE_SORT_CARRY_BYTES_PER_MOVE more
+ * bytes of sort records (measured on analytic sorts, whose runs cost the most per byte), so the remaining tuples are
+ * carried when that share times QFILE_SORT_CARRY_BYTES_PER_MOVE reaches the average length of the sampled tuples'
+ * carried columns (the bytes carrying adds to each record).
+ */
+#define QFILE_SORT_CARRY_STRIDE         8
+#define QFILE_SORT_CARRY_SAMPLES        1024
+#define QFILE_SORT_CARRY_MIN_SAMPLES    64
+#define QFILE_SORT_CARRY_MAX_TUPLES     (4 * QFILE_SORT_CARRY_STRIDE * QFILE_SORT_CARRY_SAMPLES)
+#define QFILE_SORT_CARRY_AREA_SIZE      (64 * 1024)
+#define QFILE_SORT_CARRY_BYTES_PER_MOVE 768
+
+struct qfile_sort_carry_sample
+{
+  int n_samples;
+  int n_tuples;			/* input tuples seen */
+  int n_pages;			/* input pages seen */
+  INT64 carry_bytes;		/* total length of the sampled tuples' carried columns */
+  VPID last_vpid;
+  int area_used;
+  SORT_REC *rec[QFILE_SORT_CARRY_SAMPLES];	/* copies of the sampled P_sort_key records, in area */
+  int pos[QFILE_SORT_CARRY_SAMPLES];	/* input position of each */
+  double area[QFILE_SORT_CARRY_AREA_SIZE / sizeof (double)];
+};
+typedef struct qfile_sort_carry_sample QFILE_SORT_CARRY_SAMPLE;
+
 /* column source staging for the sort paths: stack for the usual key counts, heap only beyond (cold) */
 #define QFILE_COL_SRC_STACK 64
 #define QFILE_COL_SRC_ACQUIRE(stack_buf, n) \
@@ -318,6 +366,10 @@ static int qfile_build_sort_rec (SORTKEY_INFO * key_info_p, QFILE_TUPLE_RECORD *
 				 const VPID * vpid, int tuple_offset);
 static QFILE_TUPLE_COL_SRC *qfile_sort_rec_a_sources (SORTKEY_INFO * key_info_p, SORT_REC * sort_record_p,
 						      QFILE_TUPLE_COL_SRC * src);
+static void qfile_sort_carry_add_sample (SORTKEY_INFO * key_info_p, const char *sort_rec, int length,
+					 const VPID * vpid, int carry_length, bool can_carry);
+static void qfile_sort_carry_decide (SORTKEY_INFO * key_info_p);
+static int qfile_init_sort_rest_columns (SORTKEY_INFO * key_info_p, QFILE_TUPLE_VALUE_TYPE_LIST * types);
 
 #if defined(SERVER_MODE)
 static BH_CMP_RESULT
@@ -486,15 +538,16 @@ qfile_copy_list_id (QFILE_LIST_ID * dest_list_id_p, const QFILE_LIST_ID * src_li
 		    QFILE_DEPENDENT_MODE dep_mode)
 {
   memcpy (dest_list_id_p, src_list_id_p, DB_SIZEOF (QFILE_LIST_ID));
+  dest_list_id_p->sort_list = NULL;
+  memset (&dest_list_id_p->tpl_descr, 0, sizeof (QFILE_TUPLE_DESCRIPTOR));
 
   /* copy domain info of type list */
   if (qfile_type_list_copy (&dest_list_id_p->type_list, &src_list_id_p->type_list) != NO_ERROR)
     {
-      return ER_FAILED;
+      goto exit_on_error;
     }
 
   /* copy sort list */
-  dest_list_id_p->sort_list = NULL;
   if (is_include_sort_list && src_list_id_p->sort_list)
     {
       SORT_LIST *src, *dest = NULL;
@@ -506,8 +559,7 @@ qfile_copy_list_id (QFILE_LIST_ID * dest_list_id_p, const QFILE_LIST_ID * src_li
 	  dest = qfile_allocate_sort_list (NULL, len);
 	  if (dest == NULL)
 	    {
-	      free_and_init (dest_list_id_p->type_list.domp);
-	      return ER_FAILED;
+	      goto exit_on_error;
 	    }
 	}
 
@@ -521,12 +573,6 @@ qfile_copy_list_id (QFILE_LIST_ID * dest_list_id_p, const QFILE_LIST_ID * src_li
 	  dest->pos_descr.pos_no = src->pos_descr.pos_no;
 	}
     }
-  else
-    {
-      dest_list_id_p->sort_list = NULL;
-    }
-
-  memset (&dest_list_id_p->tpl_descr, 0, sizeof (QFILE_TUPLE_DESCRIPTOR));
 
   if (src_list_id_p->dependent_list_id != NULL)
     {
@@ -542,11 +588,31 @@ qfile_copy_list_id (QFILE_LIST_ID * dest_list_id_p, const QFILE_LIST_ID * src_li
 	  const_cast < QFILE_LIST_ID * >(src_list_id_p)->dependent_list_id = NULL;
 	  break;
 
+	case QFILE_COPY_DEPENDENT:
+	  {
+	    /* Clone closed list descriptors, not ownership of the shared temporary files. */
+	    QFILE_LIST_ID **next = &dest_list_id_p->dependent_list_id;
+	    *next = NULL;
+	    for (const QFILE_LIST_ID * src = src_list_id_p->dependent_list_id; src != NULL;
+		 src = src->dependent_list_id)
+	      {
+		assert (src->last_pgptr == NULL);
+		*next = qfile_clone_list_id (src, false, QFILE_SKIP_DEPENDENT);
+		if (*next == NULL)
+		  {
+		    QFILE_FREE_AND_INIT_LIST_ID (dest_list_id_p->dependent_list_id);
+		    goto exit_on_error;
+		  }
+		next = &(*next)->dependent_list_id;
+	      }
+	  }
+	  break;
+
 	case QFILE_PROHIBIT_DEPENDENT:
 	default:
 	  /* impossible case */
 	  assert_release_error (false);
-	  return er_errid ();
+	  goto exit_on_error;
 	}
     }
   else
@@ -557,6 +623,21 @@ qfile_copy_list_id (QFILE_LIST_ID * dest_list_id_p, const QFILE_LIST_ID * src_li
   qfile_update_qlist_count (thread_get_thread_entry_info (), dest_list_id_p, 1);
 
   return NO_ERROR;
+
+exit_on_error:
+  /* the copy is not counted in m_qlist_count yet and owns nothing of the source: free what it allocated and leave
+   * an empty list id, which a caller's clear neither uncounts nor frees */
+  if (dest_list_id_p->sort_list != NULL)
+    {
+      qfile_free_sort_list (NULL, dest_list_id_p->sort_list);
+    }
+  free_and_init (dest_list_id_p->type_list.domp);
+  QFILE_CLEAR_LIST_ID (dest_list_id_p);
+  if (er_errid () == NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+    }
+  return ER_FAILED;
 }
 
 /*
@@ -767,43 +848,6 @@ qfile_get_sort_list_size (SORT_LIST * sort_list_p)
 }
 
 /*
- * qfile_is_sort_list_covered () -
- *   return: true or false
- *   covering_list(in): covering sort item list pointer
- *   covered_list(in): covered sort item list pointer
- *
- * Note: if covering_list covers covered_list returns true.
- *       otherwise, returns false.
- */
-bool
-qfile_is_sort_list_covered (SORT_LIST * covering_list_p, SORT_LIST * covered_list_p)
-{
-  SORT_LIST *s1, *s2;
-
-  if (covered_list_p == NULL)
-    {
-      return false;
-    }
-
-  for (s1 = covering_list_p, s2 = covered_list_p; s1 && s2; s1 = s1->next, s2 = s2->next)
-    {
-      if (s1->s_order != s2->s_order || s1->s_nulls != s2->s_nulls || s1->pos_descr.pos_no != s2->pos_descr.pos_no)
-	{
-	  return false;
-	}
-    }
-
-  if (s1 == NULL && s2)
-    {
-      return false;
-    }
-  else
-    {
-      return true;
-    }
-}
-
-/*
  * qfile_compare_tuple_values () -
  *   return: NO_ERROR or error code
  *   tpl1(in): First tuple value
@@ -863,81 +907,39 @@ qfile_compare_tuple_values (QFILE_TUPLE_RECORD * lhs, QFILE_TUPLE_RECORD * rhs, 
 }
 
 /*
- * qfile_unify_types () -
- *   return:
- *   list_id1(in/out): Destination list identifier
+ * qfile_unify_types () - CBRD-27583: the two lists of a set operation or of a recursive CTE have one domain per
+ *   column - XASL generation gives a branch column of NULLs the unified domain (pt_type_null_list_column) - so their
+ *   tuples are copied as they are. Two JSON domains of different schemas, or two variable strings of different
+ *   precisions, are one column type whose values are written alike: type checking casts neither, so
+ *   their domains stay apart and the first list's stands
+ *   return: NO_ERROR, or ER_QPROC_INCOMPATIBLE_TYPES / ER_QSTR_INCOMPATIBLE_COLLATIONS
+ *   list_id1(in): Destination list identifier
  *   list_id2(in): Source list identifier
- *
- * Note: For every destination type which is DB_TYPE_NULL,
- *       set it to the source type.
- *       This should probably set an error for non-null mismatches.
  */
 int
-qfile_unify_types (QFILE_LIST_ID * list_id1_p, const QFILE_LIST_ID * list_id2_p)
+qfile_unify_types (const QFILE_LIST_ID * list_id1_p, const QFILE_LIST_ID * list_id2_p)
 {
-  int i;
-  int max_count = list_id1_p->type_list.type_cnt;
-  DB_TYPE type1, type2;
+  /* a column count mismatch is ignored, as it always was */
+  const int max_count = MIN (list_id1_p->type_list.type_cnt, list_id2_p->type_list.type_cnt);
 
-  if (max_count != list_id2_p->type_list.type_cnt)
+  for (int i = 0; i < max_count; i++)
     {
-      /* error, but is ignored for now. */
-      if (max_count > list_id2_p->type_list.type_cnt)
+      const DB_TYPE type1 = TP_DOMAIN_TYPE (list_id1_p->type_list.domp[i]);
+      if (list_id1_p->type_list.domp[i] != list_id2_p->type_list.domp[i]
+	  && !(type1 == TP_DOMAIN_TYPE (list_id2_p->type_list.domp[i])
+	       && (type1 == DB_TYPE_JSON || (pr_is_string_type (type1) && pr_is_variable_type (type1)))))
 	{
-	  max_count = list_id2_p->type_list.type_cnt;
-	}
-    }
-
-  for (i = 0; i < max_count; i++)
-    {
-      type1 = TP_DOMAIN_TYPE (list_id1_p->type_list.domp[i]);
-      type2 = TP_DOMAIN_TYPE (list_id2_p->type_list.domp[i]);
-
-      if (type1 == DB_TYPE_VARIABLE)
-	{
-	  /* list1's column is unresolved: its tuples hold only NULL (0 bytes) there, so adopting list2's domain is safe */
-	  list_id1_p->type_list.domp[i] = list_id2_p->type_list.domp[i];
-	  continue;
-	}
-      else if (type2 == DB_TYPE_VARIABLE)
-	{
-	  /* list2's column is unresolved (NULL-only so far); list1's domain stands. */
-	  continue;
+	  assert (false);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INCOMPATIBLE_TYPES, 0);
+	  return ER_QPROC_INCOMPATIBLE_TYPES;
 	}
 
-      if (type1 == DB_TYPE_NULL)
-	{
-	  list_id1_p->type_list.domp[i] = list_id2_p->type_list.domp[i];
-	}
-      else
-	{
-	  if (type2 != DB_TYPE_NULL && (list_id1_p->type_list.domp[i] != list_id2_p->type_list.domp[i]))
-	    {
-	      if (type1 == type2
-		  && ((pr_is_string_type (type1) && pr_is_variable_type (type1)) || (type1 == DB_TYPE_JSON)))
-		{
-		  /* OK for variable string types with different precision or json types */
-		}
-	      else
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INCOMPATIBLE_TYPES, 0);
-		  qfile_set_layout (&list_id1_p->type_list);
-		  return ER_QPROC_INCOMPATIBLE_TYPES;
-		}
-	    }
-	}
-
-      if (TP_DOMAIN_COLLATION_FLAG (list_id1_p->type_list.domp[i]) != TP_DOMAIN_COLL_NORMAL
-	  || TP_DOMAIN_COLLATION_FLAG (list_id2_p->type_list.domp[i]) != TP_DOMAIN_COLL_NORMAL)
+      if (TP_DOMAIN_COLLATION_FLAG (list_id1_p->type_list.domp[i]) != TP_DOMAIN_COLL_NORMAL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_INCOMPATIBLE_COLLATIONS, 0);
-	  qfile_set_layout (&list_id1_p->type_list);
 	  return ER_QSTR_INCOMPATIBLE_COLLATIONS;
 	}
     }
-
-  /* domp of list1 may have changed above */
-  qfile_set_layout (&list_id1_p->type_list);
 
   return NO_ERROR;
 }
@@ -1146,6 +1148,10 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
     {
       list_id_p->tfile_vfid = qmgr_create_result_file (thread_p, query_id);
     }
+  else if (QFILE_IS_FLAG_SET (flag, QFILE_FLAG_NO_MEMBUF))
+    {
+      list_id_p->tfile_vfid = qmgr_create_new_temp_file (thread_p, query_id, TEMP_FILE_MEMBUF_NONE);
+    }
   else if (QFILE_IS_FLAG_SET (flag, QFILE_FLAG_USE_KEY_BUFFER))
     {
       list_id_p->tfile_vfid = qmgr_create_new_temp_file (thread_p, query_id, TEMP_FILE_MEMBUF_KEY_BUFFER);
@@ -1162,14 +1168,6 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 	  free_and_init (list_id_p);
 	}
       return NULL;
-    }
-
-  if (QFILE_IS_FLAG_SET (flag, QFILE_NOT_USE_MEMBUF))
-    {
-      list_id_p->tfile_vfid->membuf_last = prm_get_integer_value (PRM_ID_TEMP_MEM_BUFFER_PAGES) - 1;
-      list_id_p->tfile_vfid->membuf = NULL;
-      list_id_p->tfile_vfid->membuf_npages = 0;
-      list_id_p->tfile_vfid->membuf_type = TEMP_FILE_MEMBUF_NONE;
     }
 
   VFID_COPY (&(list_id_p->temp_vfid), &(list_id_p->tfile_vfid->temp_vfid));
@@ -1865,6 +1863,7 @@ qfile_merge_tuple_add_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, 
   QFILE_TUPLE_COL_SRC *src;
   QFILE_TUPLE_RECORD *rec;
   const char *body;
+  DB_VALUE hash_key;		/* src[] points to it until the tuple is written below the loop */
   int n = merge_info_p->ls_pos_cnt;
   int i, len, size;
   bool is_null;
@@ -1875,8 +1874,18 @@ qfile_merge_tuple_add_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, 
       return ER_FAILED;
     }
 
-  for (i = 0; i < n; i++)
+  i = 0;
+  if (n > 0 && merge_info_p->ls_pos_list[0] == QFILE_RESERVED_HASH_KEY_POS)
     {
+      db_make_int (&hash_key, -1);
+      qfile_col_src_set_value (&src[0], &hash_key);
+      i = 1;
+    }
+
+  for (; i < n; i++)
+    {
+      assert (merge_info_p->ls_pos_list[i] != QFILE_RESERVED_HASH_KEY_POS);
+
       rec = (merge_info_p->ls_outer_inner_list[i] == QFILE_OUTER_LIST) ? outer_rec : inner_rec;
       if (rec != NULL)
 	{
@@ -2175,7 +2184,7 @@ get_page:
   /* append pages until a network page is full */
   while ((*page_size_p + DB_PAGESIZE) <= IO_MAX_PAGE_SIZE)
     {
-      page_p = qmgr_get_old_page (thread_p, &vpid, tfile_vfid_p);
+      page_p = qmgr_get_old_page_read_only (thread_p, &vpid, tfile_vfid_p);
       if (page_p == NULL)
 	{
 	  assert (er_errid () != NO_ERROR);
@@ -2970,6 +2979,13 @@ qfile_truncate_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id)
       qfile_close_list (thread_p, list_id);
     }
 
+  if (list_id->dependent_list_id != NULL)
+    {
+      /* the truncated list no longer links to the pages of its dependent lists */
+      qfile_destroy_list (thread_p, list_id->dependent_list_id);
+      QFILE_FREE_AND_INIT_LIST_ID (list_id->dependent_list_id);
+    }
+
   list_id->tuple_cnt = 0;
   list_id->page_cnt = 0;
 #if !defined(NDEBUG)
@@ -3244,6 +3260,968 @@ qfile_print_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p)
 /*
  * Sorting Related Routines
  */
+/*
+ * The normalized key of a sort record (CBRD-28357)
+ *
+ * The normalized key of a sort record is its first nk_nkeys keys as one byte string such that memcmp of two of them
+ * (the shorter first when one is a prefix of the other) orders the records as the keys do with their sort_f, NULLS
+ * FIRST/LAST and DESC, and they are equal exactly when every one of those keys compares equal. The in-buffer sort of
+ * the sort module (sort_run_sort) orders the records on its bytes instead of calling sort_f once per key. It is not
+ * stored in the record: qfile_sort_rec_nk () builds its first bytes from the key columns of the record when the
+ * in-buffer sort needs them, so the records, the runs and the merge are as without it.
+ *
+ * Each key is a marker byte (NULL before or after any value, as NULLS FIRST/LAST say) and, unless NULL, the bytes of
+ * its value, inverted for DESC. A value's bytes are prefix-free (no value's bytes are a proper prefix of another
+ * one's), so the next key starts at the same place in two records whose earlier keys are equal:
+ *   - integers, DATE, TIME, TIMESTAMP, DATETIME, ENUM: big-endian, the sign bit flipped for a signed type
+ *   - FLOAT, DOUBLE, MONETARY: the IEEE bits with the sign rules (MR_CMP_FLOATING: -0.0 equals 0.0, a NaN equals a
+ *     NaN and is above everything)
+ *   - NUMERIC: sign, decimal exponent and the coefficient scaled to 40 digits, so values of different scales compare
+ *     by value
+ *   - strings: lang_sort_key_put () of the collation, when it has one
+ * A key whose sort_f has no such encoding (BIT, JSON, SET, a UCA collation, ...) ends the normalized key: nk_nkeys is
+ * the number of keys before it, and two records whose normalized keys are equal compare with sort_f.
+ *
+ * A sort whose keys are all fixed-size scalars (integers, floating point, date and time, ENUM) gets none (nk_nkeys 0):
+ * their sort_f is an inline comparison of a few bytes already, cheaper than building the bytes.
+ */
+
+#define QFILE_SORT_NK_NULL_FIRST        0x00
+#define QFILE_SORT_NK_VALUE             0x01
+#define QFILE_SORT_NK_NULL_LAST         0x02
+
+/* NUMERIC: the decimal exponent is stored with this bias, so it is positive and compares as unsigned */
+#define QFILE_SORT_NK_NUMERIC_EXP_BIAS  0x8000
+/* NUMERIC: the most decimal digits one multiplication by a power of ten in 64 bits scales the coefficient by */
+#define QFILE_SORT_NK_POW10_U64_MAX     19
+/* NUMERIC: the precision bits of the second header byte (the high bit is the sign of the scale) */
+#define QFILE_SORT_NK_NUMERIC_PREC_MASK 0x7F
+
+enum
+{
+  QFILE_SORT_NK_NONE = 0,
+  QFILE_SORT_NK_SHORT,
+  QFILE_SORT_NK_INT,
+  QFILE_SORT_NK_BIGINT,
+  QFILE_SORT_NK_FLOAT,
+  QFILE_SORT_NK_DOUBLE,
+  QFILE_SORT_NK_MONETARY,
+  QFILE_SORT_NK_UINT32,		/* DATE, TIME, TIMESTAMP (and with time zone) */
+  QFILE_SORT_NK_DATETIME,	/* DATETIME (and with time zone) */
+  QFILE_SORT_NK_ENUM,
+  QFILE_SORT_NK_NUMERIC,
+  QFILE_SORT_NK_STRING
+};
+
+#define QFILE_SORT_NK_PUT(dest, pos, cap, byte) \
+  do \
+    { \
+      if ((pos) < (cap)) \
+	{ \
+	  (dest)[(pos)] = (unsigned char) (byte); \
+	} \
+      (pos)++; \
+    } \
+  while (0)
+
+/* the encoding of a key whose comparator is sort_f, or QFILE_SORT_NK_NONE */
+static int
+qfile_sort_nk_kind_of (const SUBKEY_INFO * key)
+{
+  struct
+  {
+    const PR_TYPE *type;
+    int kind;
+  } fixed[] =
+  {
+    {
+    &tp_Short, QFILE_SORT_NK_SHORT},
+    {
+    &tp_Integer, QFILE_SORT_NK_INT},
+    {
+    &tp_Bigint, QFILE_SORT_NK_BIGINT},
+    {
+    &tp_Float, QFILE_SORT_NK_FLOAT},
+    {
+    &tp_Double, QFILE_SORT_NK_DOUBLE},
+    {
+    &tp_Monetary, QFILE_SORT_NK_MONETARY},
+    {
+    &tp_Date, QFILE_SORT_NK_UINT32},
+    {
+    &tp_Time, QFILE_SORT_NK_UINT32},
+    {
+    &tp_Utime, QFILE_SORT_NK_UINT32},
+    {
+    &tp_Timestamptz, QFILE_SORT_NK_UINT32},
+    {
+    &tp_Timestampltz, QFILE_SORT_NK_UINT32},
+    {
+    &tp_Datetime, QFILE_SORT_NK_DATETIME},
+    {
+    &tp_Datetimetz, QFILE_SORT_NK_DATETIME},
+    {
+    &tp_Datetimeltz, QFILE_SORT_NK_DATETIME},
+    {
+    &tp_Enumeration, QFILE_SORT_NK_ENUM}
+  };
+  size_t i;
+
+  if (key->use_cmp_dom || key->sort_f == NULL)
+    {
+      return QFILE_SORT_NK_NONE;
+    }
+
+  /* a fixed column is compared with the data_cmpdisk of its type, on its data_writeval bytes */
+  for (i = 0; i < DIM (fixed); i++)
+    {
+      if (key->sort_f == fixed[i].type->get_data_cmpdisk_function ())
+	{
+	  return fixed[i].kind;
+	}
+    }
+
+  /* NUMERIC: the index and data encodings are the same bytes, and so are their comparators */
+  if (key->sort_f == tp_Numeric.get_data_cmpdisk_function () || key->sort_f == tp_Numeric.get_index_cmpdisk_function ())
+    {
+      return QFILE_SORT_NK_NUMERIC;
+    }
+
+  if (key->sort_f == tp_String.get_data_cmpdisk_function () || key->sort_f == tp_String.get_index_cmpdisk_function ()
+      || key->sort_f == tp_Char.get_data_cmpdisk_function () || key->sort_f == tp_Char.get_index_cmpdisk_function ())
+    {
+      return QFILE_SORT_NK_STRING;
+    }
+
+  return QFILE_SORT_NK_NONE;
+}
+
+/*
+ * qfile_sort_nk_init () - decide the normalized key of a sort: the leading keys that have an encoding
+ */
+static void
+qfile_sort_nk_init (SORTKEY_INFO * key_info_p, QFILE_TUPLE_VALUE_TYPE_LIST * types)
+{
+  int i;
+
+  key_info_p->nk_nkeys = 0;
+  key_info_p->nk_key_cnt = key_info_p->nkeys;
+
+  for (i = 0; i < key_info_p->nkeys; i++)
+    {
+      SUBKEY_INFO *key = &key_info_p->key[i];
+      const TP_DOMAIN *cmp_dom;
+
+      key->nk_kind = qfile_sort_nk_kind_of (key);
+      key->nk_coll = NULL;
+      key->nk_lang_kind = LANG_SORT_KEY_NONE;
+      key->nk_ti = false;
+
+      if (key->nk_kind == QFILE_SORT_NK_STRING)
+	{
+	  /* the domain sort_f was given (qfile_initialize_sort_key_info) */
+	  cmp_dom = (key->col_dom->type->id == DB_TYPE_VARIABLE) ? types->domp[key->col] : key->col_dom;
+
+	  /* mr_data_cmpdisk_string ignores trailing spaces when the system parameter says so; CHAR always does
+	   * (mr_cmpdisk_char_internal) */
+	  key->nk_ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
+	  if ((key->sort_f == tp_Char.get_data_cmpdisk_function ()
+	       || key->sort_f == tp_Char.get_index_cmpdisk_function ()) && TP_DOMAIN_TYPE (cmp_dom) == DB_TYPE_CHAR)
+	    {
+	      key->nk_ti = true;
+	    }
+	  key->nk_coll = LANG_GET_COLLATION (TP_DOMAIN_COLLATION (cmp_dom));
+	  key->nk_lang_kind = lang_sort_key_kind ((const LANG_COLLATION *) key->nk_coll, key->nk_ti);
+	  if (key->nk_lang_kind == LANG_SORT_KEY_NONE)
+	    {
+	      key->nk_kind = QFILE_SORT_NK_NONE;
+	    }
+	}
+
+      if (key->nk_kind == QFILE_SORT_NK_NONE)
+	{
+	  break;
+	}
+    }
+
+  key_info_p->nk_nkeys = i;
+}
+
+/*
+ * qfile_sort_nk_limit () - keep the normalized key to the keys before key index nkeys (a key from it on compares in
+ *   another way, e.g. in the interpolation domain of MEDIAN), before the sort starts
+ */
+void
+qfile_sort_nk_limit (SORTKEY_INFO * key_info_p, int nkeys)
+{
+  if (key_info_p->nk_nkeys > nkeys)
+    {
+      key_info_p->nk_nkeys = MAX (nkeys, 0);
+    }
+}
+
+/* NUMERIC: the powers of ten one multiplication scales by, and 10^39 and 10^40 as 3 limbs (most significant first),
+ * the bounds of a coefficient scaled to 40 digits */
+struct qfile_sort_nk_pow10
+{
+  UINT64 u64[QFILE_SORT_NK_POW10_U64_MAX + 1];
+  UINT64 lo[3];			/* 10^(DB_MAX_NUMERIC_PRECISION - 1) */
+  UINT64 hi[3];			/* 10^DB_MAX_NUMERIC_PRECISION */
+
+    qfile_sort_nk_pow10 ()
+  {
+    int d;
+
+      u64[0] = 1;
+    for (d = 1; d <= QFILE_SORT_NK_POW10_U64_MAX; d++)
+      {
+	u64[d] = u64[d - 1] * 10;
+      }
+    lo[0] = 0;
+    lo[1] = 0;
+    lo[2] = 1;
+    for (d = DB_MAX_NUMERIC_PRECISION - 1; d > 0; d -= MIN (d, QFILE_SORT_NK_POW10_U64_MAX))
+      {
+	mul3 (lo, u64[MIN (d, QFILE_SORT_NK_POW10_U64_MAX)]);
+      }
+    hi[0] = lo[0];
+    hi[1] = lo[1];
+    hi[2] = lo[2];
+    mul3 (hi, 10);
+  }
+
+  static void mul3 (UINT64 * a, UINT64 m)
+  {
+    unsigned __int128 t;
+    UINT64 carry;
+
+    t = (unsigned __int128) a[2] * m;
+    a[2] = (UINT64) t;
+    carry = (UINT64) (t >> 64);
+    t = (unsigned __int128) a[1] * m + carry;
+    a[1] = (UINT64) t;
+    carry = (UINT64) (t >> 64);
+    a[0] = a[0] * m + carry;
+  }
+};
+
+static const qfile_sort_nk_pow10 &
+qfile_sort_nk_pow10_table (void)
+{
+  static const qfile_sort_nk_pow10 table;
+
+  return table;
+}
+
+static inline bool
+qfile_sort_nk_lt3 (const UINT64 * a, const UINT64 * b)
+{
+  return (a[0] != b[0]) ? (a[0] < b[0]) : (a[1] != b[1]) ? (a[1] < b[1]) : (a[2] < b[2]);
+}
+
+static inline UINT64
+qfile_sort_nk_get_be64 (const unsigned char *p)
+{
+  UINT64 v = 0;
+  int i;
+
+  for (i = 0; i < 8; i++)
+    {
+      v = (v << 8) | p[i];
+    }
+  return v;
+}
+
+/* scale a coefficient of nd digits to DB_MAX_NUMERIC_PRECISION digits */
+static inline void
+qfile_sort_nk_scale_numeric (const qfile_sort_nk_pow10 & p10, UINT64 * c, int nd)
+{
+  int k, step;
+
+  for (k = DB_MAX_NUMERIC_PRECISION - nd; k > 0; k -= step)
+    {
+      step = MIN (k, QFILE_SORT_NK_POW10_U64_MAX);
+      qfile_sort_nk_pow10::mul3 (c, p10.u64[step]);
+    }
+}
+
+/* nbytes of v, big-endian; none is written past cap */
+#define QFILE_SORT_NK_PUT_BE(dest, pos, cap, v, nbytes) \
+  do \
+    { \
+      int _b; \
+      if ((pos) >= (cap)) \
+	{ \
+	  (pos) += (nbytes); \
+	  break; \
+	} \
+      for (_b = (nbytes) - 1; _b >= 0; _b--) \
+	{ \
+	  QFILE_SORT_NK_PUT ((dest), (pos), (cap), ((v) >> (_b * 8)) & 0xFF); \
+	} \
+    } \
+  while (0)
+
+/*
+ * qfile_sort_nk_put_numeric () - a NUMERIC disk value: sign byte (negative first), then the decimal exponent e (the
+ *   value is c * 10^(e - 40) with c of exactly 40 digits) as 2 bytes and c as 17 bytes, inverted when negative.
+ *   numeric_db_value_compare () orders by the sign first (a negative zero too) and then by the value.
+ */
+static int
+qfile_sort_nk_put_numeric (const char *data, unsigned char *dest, int pos, int cap)
+{
+  const unsigned char *h = (const unsigned char *) data;
+  const qfile_sort_nk_pow10 & p10 = qfile_sort_nk_pow10_table ();
+  unsigned char buf[DB_NUMERIC_BUF_SIZE];
+  UINT64 c[3];
+  bool neg = (h[0] & NUMERIC_VALUE_SIGN_BIT_MASK) != 0;
+  int scale = (h[1] & NUMERIC_HEADER_SCALE_SIGN_BIT_MASK) ? -(int) h[2] : (int) h[2];
+  int start, nd, e, i;
+
+  QFILE_SORT_NK_PUT (dest, pos, cap, neg ? 0x00 : 0x01);
+  start = pos;
+  if (pos >= cap)
+    {
+      /* none of the rest is wanted: e, then c */
+      return pos + 2 + 1 + 8 + 8;
+    }
+
+  if (!numeric_repr_read_disk (buf, h + NUMERIC_HEADER_SIZE, h[0] & 0x7F))
+    {
+      assert (false);
+      memset (buf, 0, sizeof (buf));
+    }
+  c[0] = buf[0];
+  c[1] = qfile_sort_nk_get_be64 (buf + 1);
+  c[2] = qfile_sort_nk_get_be64 (buf + 9);
+
+  if (c[0] == 0 && c[1] == 0 && c[2] == 0)
+    {
+      /* zero: below every value of its sign */
+      e = 0;
+    }
+  else
+    {
+      /* the header carries the digits of the value (mr_data_writeval_numeric) */
+      UINT64 c0[3] = { c[0], c[1], c[2] };
+
+      nd = h[1] & QFILE_SORT_NK_NUMERIC_PREC_MASK;
+      if (nd < 1 || nd > DB_MAX_NUMERIC_PRECISION)
+	{
+	  nd = DB_MAX_NUMERIC_PRECISION;
+	}
+      qfile_sort_nk_scale_numeric (p10, c, nd);
+      if (qfile_sort_nk_lt3 (c, p10.lo) || !qfile_sort_nk_lt3 (c, p10.hi))
+	{
+	  /* the header digits do not match the coefficient: count them */
+	  assert (false);
+	  nd = numeric_get_precision_digits (buf);
+	  c[0] = c0[0];
+	  c[1] = c0[1];
+	  c[2] = c0[2];
+	  qfile_sort_nk_scale_numeric (p10, c, nd);
+	}
+      e = nd - scale + QFILE_SORT_NK_NUMERIC_EXP_BIAS;
+      assert (e > 0 && e <= 0xFFFF);
+    }
+
+  QFILE_SORT_NK_PUT_BE (dest, pos, cap, (unsigned int) e, 2);
+  QFILE_SORT_NK_PUT (dest, pos, cap, c[0] & 0xFF);
+  QFILE_SORT_NK_PUT_BE (dest, pos, cap, c[1], 8);
+  QFILE_SORT_NK_PUT_BE (dest, pos, cap, c[2], 8);
+
+  if (neg)
+    {
+      for (i = start; i < MIN (pos, cap); i++)
+	{
+	  dest[i] = ~dest[i];
+	}
+    }
+  return pos;
+}
+
+/* the functions that build a normalized key: copied into qfile_sort_rec_nk () and qfile_sort_rec_nk_from (), so the
+ * first does not test for a place to go on from at every key and char */
+#if defined(__GNUC__)
+#define QFILE_SORT_NK_INLINE    inline __attribute__ ((always_inline))
+#else
+#define QFILE_SORT_NK_INLINE    inline
+#endif
+
+/* the most bytes of a compressed string decompressed for the first bytes of its key (qfile_sort_nk_put_string) */
+#define QFILE_SORT_NK_PARTIAL_MAX 1024
+
+/*
+ * qfile_sort_nk_put_string () - a string in the index encoding mr_data_cmpdisk_string () reads: its size byte and
+ *   chars, or the compressed form
+ *   When the key is wanted only up to limit, a compressed string is decompressed only up to as many bytes as limit
+ *   chars can take. The key of that part has the first bytes of the whole key when it reaches limit: a char's code
+ *   does not depend on the chars after it, but the zero weights before the end that fastcmp ignores are left out, and
+ *   those are only left out when the key stops short of limit (then the whole string is decompressed).
+ *   src(in): the bytes of the string whose key is before pos (0: the whole string)
+ *   resume(in/out): if not NULL, where the key can go on from within cap (lang_sort_key_put ()), when that is past it
+ */
+static QFILE_SORT_NK_INLINE int
+qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned char *dest, int pos, int cap, int limit,
+			  int src, QFILE_SORT_NK_RESUME * resume)
+{
+  const LANG_COLLATION *coll = (const LANG_COLLATION *) key->nk_coll;
+  const LANG_SORT_KEY_KIND kind = (LANG_SORT_KEY_KIND) key->nk_lang_kind;
+  int str_length = OR_GET_BYTE (data);
+  int len, room, rsrc = 0, rlen = 0;
+  int *p_rsrc = (resume != NULL && pos <= cap) ? &rsrc : NULL;
+
+  room = MAX (cap - pos, 0);
+  if (str_length < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+    {
+      assert (src <= str_length);
+      len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) data + OR_BYTE_SIZE + src,
+			       str_length - src, dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
+    }
+  else
+    {
+      OR_BUF buf;
+      int compressed_length = 0, decompressed_length = 0;
+      char *string;
+      char part[QFILE_SORT_NK_PARTIAL_MAX];
+      int want, size;
+
+      or_init (&buf, (char *) data, 0);
+      if (or_get_varchar_compression_lengths (&buf, &compressed_length, &decompressed_length) != NO_ERROR)
+	{
+	  return -1;
+	}
+      if (compressed_length <= 0)
+	{
+	  /* stored as it is */
+	  assert (src <= decompressed_length);
+	  len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) buf.ptr + src,
+				   decompressed_length - src, dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
+	  goto end;
+	}
+
+      /* a char is at most 4 bytes and has a code of 1 byte at least */
+      want = src + 4 * MAX (limit - pos, 1) + 4;
+      if (want < decompressed_length && want <= (int) sizeof (part))
+	{
+	  size = LZ4_decompress_safe_partial (buf.ptr, part, compressed_length, want, (int) sizeof (part));
+	  if (size >= want)
+	    {
+	      if (kind == LANG_SORT_KEY_UTF8)
+		{
+		  /* without the last char, which may be cut */
+		  for (size--; size > 0 && ((unsigned char) part[size] & 0xC0) == 0x80; size--)
+		    {
+		      ;
+		    }
+		}
+	      if (size > src)
+		{
+		  len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) part + src, size - src,
+					   dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
+		  if (len >= limit - pos)
+		    {
+		      goto end;
+		    }
+		  rsrc = rlen = 0;
+		}
+	    }
+	}
+
+      string = (char *) db_private_alloc (NULL, decompressed_length + 1);
+      if (string == NULL)
+	{
+	  return -1;
+	}
+      if (pr_get_compressed_data_from_buffer (&buf, string, compressed_length, decompressed_length) != NO_ERROR)
+	{
+	  db_private_free_and_init (NULL, string);
+	  return -1;
+	}
+      assert (src <= decompressed_length);
+      len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) string + src,
+			       decompressed_length - src, dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
+      db_private_free_and_init (NULL, string);
+    }
+
+end:
+  if (len < 0)
+    {
+      return -1;
+    }
+  if (p_rsrc != NULL)
+    {
+      resume->src = src + rsrc;
+      resume->pos = pos + rlen;
+    }
+  return pos + len;
+}
+
+/*
+ * qfile_sort_nk_put_key () - write the bytes of one key (its marker and value) from pos
+ *   return: the position past them, or -1 on error; only the bytes before cap are written, and a string stops at limit
+ *   src(in): -1, or for a string, the bytes of it whose key is before pos (its marker and those are not written again)
+ *   resume(in/out): if not NULL, for a string, where the key can go on from within cap, when that is past it
+ */
+static QFILE_SORT_NK_INLINE int
+qfile_sort_nk_put_key (const SUBKEY_INFO * key, const char *data, bool is_null, unsigned char *dest, int pos, int cap,
+		       int limit, int src, QFILE_SORT_NK_RESUME * resume)
+{
+  int start;
+
+  if (src >= 0)
+    {
+      /* on in a string */
+      assert (!is_null && key->nk_kind == QFILE_SORT_NK_STRING);
+      start = pos;
+      pos = qfile_sort_nk_put_string (key, data, dest, pos, cap, limit, src, resume);
+      goto end;
+    }
+  if (is_null)
+    {
+      QFILE_SORT_NK_PUT (dest, pos, cap, key->is_nulls_first ? QFILE_SORT_NK_NULL_FIRST : QFILE_SORT_NK_NULL_LAST);
+      return pos;
+    }
+  QFILE_SORT_NK_PUT (dest, pos, cap, QFILE_SORT_NK_VALUE);
+
+  start = pos;
+  switch (key->nk_kind)
+    {
+    case QFILE_SORT_NK_SHORT:
+      {
+	unsigned int v = (unsigned short) OR_GET_SHORT (data) ^ 0x8000;
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 2);
+      }
+      break;
+
+    case QFILE_SORT_NK_INT:
+      {
+	unsigned int v = (unsigned int) OR_GET_INT (data) ^ 0x80000000U;
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 4);
+      }
+      break;
+
+    case QFILE_SORT_NK_BIGINT:
+      {
+	DB_BIGINT b;
+	UINT64 v;
+	OR_GET_BIGINT (data, &b);
+	v = (UINT64) b ^ ((UINT64) 1 << 63);
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 8);
+      }
+      break;
+
+    case QFILE_SORT_NK_FLOAT:
+      {
+	float f;
+	UINT32 v;
+	OR_GET_FLOAT (data, &f);
+	if (isnan (f))
+	  {
+	    v = 0xFFFFFFFFU;
+	  }
+	else
+	  {
+	    if (f == 0.0f)
+	      {
+		f = 0.0f;	/* -0.0 equals 0.0 */
+	      }
+	    memcpy (&v, &f, sizeof (v));
+	    v = (v & 0x80000000U) ? ~v : (v | 0x80000000U);
+	  }
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 4);
+      }
+      break;
+
+    case QFILE_SORT_NK_DOUBLE:
+    case QFILE_SORT_NK_MONETARY:
+      {
+	double d;
+	UINT64 v;
+	if (key->nk_kind == QFILE_SORT_NK_DOUBLE)
+	  {
+	    OR_GET_DOUBLE (data, &d);
+	  }
+	else
+	  {
+	    DB_MONETARY m;
+	    OR_GET_MONETARY (data, &m);
+	    d = m.amount;
+	  }
+	if (isnan (d))
+	  {
+	    v = ~(UINT64) 0;
+	  }
+	else
+	  {
+	    if (d == 0.0)
+	      {
+		d = 0.0;
+	      }
+	    memcpy (&v, &d, sizeof (v));
+	    v = (v & ((UINT64) 1 << 63)) ? ~v : (v | ((UINT64) 1 << 63));
+	  }
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 8);
+      }
+      break;
+
+    case QFILE_SORT_NK_UINT32:
+      {
+	/* DB_DATE, DB_TIME and DB_TIMESTAMP are unsigned int, compared as such (OR_GET_DATE/TIME/UTIME) */
+	unsigned int v = (unsigned int) OR_GET_INT (data);
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 4);
+      }
+      break;
+
+    case QFILE_SORT_NK_DATETIME:
+      {
+	DB_DATETIME dt;
+	OR_GET_DATETIME (data, &dt);
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, (unsigned int) dt.date, 4);
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, (unsigned int) dt.time, 4);
+      }
+      break;
+
+    case QFILE_SORT_NK_ENUM:
+      {
+	unsigned int v = (unsigned short) OR_GET_SHORT (data);
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 2);
+      }
+      break;
+
+    case QFILE_SORT_NK_NUMERIC:
+      pos = qfile_sort_nk_put_numeric (data, dest, pos, cap);
+      break;
+
+    case QFILE_SORT_NK_STRING:
+      pos = qfile_sort_nk_put_string (key, data, dest, pos, cap, limit, 0, resume);
+      break;
+
+    default:
+      assert (false);
+      return -1;
+    }
+
+end:
+  if (pos < 0)
+    {
+      return -1;
+    }
+  if (key->is_desc)
+    {
+      int j;
+      for (j = start; j < MIN (pos, cap); j++)
+	{
+	  dest[j] = ~dest[j];
+	}
+    }
+  return pos;
+}
+
+/*
+ * qfile_sort_rec_nk_internal () - qfile_sort_rec_nk () and qfile_sort_rec_nk_from ()
+ *   src(in): -1, or the bytes of the string of key whose key is before pos
+ *   resume(out): if not NULL, the last place within cap the normalized key can go on from
+ */
+static QFILE_SORT_NK_INLINE int
+qfile_sort_rec_nk_internal (const SORTKEY_INFO * key_info_p, const char *rec, int key, int pos, int src,
+			    int *key_start, unsigned char *dest, int cap, QFILE_SORT_NK_RESUME * resume)
+{
+  const SORT_REC *sort_rec = (const SORT_REC *) rec;
+  QFILE_TUPLE_RECORD slot = QFILE_TUPLE_RECORD_INITIALIZER;
+  const char *data;
+  int len, i;
+  bool is_null;
+
+  assert (key_info_p->nk_nkeys > 0);
+  assert (key >= 0 && key < key_info_p->nk_nkeys && pos >= 0);
+
+  if (key_info_p->use_original)
+    {
+      /* P_sort_key: the key mini tuple */
+      qfile_slot_set_tuple_ptr_and_layout (&slot, PTR_ALIGN (&(sort_rec->s.original.body[0]), MAX_ALIGNMENT), 0,
+					   &key_info_p->key_tl);
+    }
+
+  for (i = key; i < key_info_p->nk_nkeys && pos <= cap; i++)
+    {
+      if (key_start != NULL)
+	{
+	  key_start[i] = pos;
+	}
+      if (resume != NULL)
+	{
+	  resume->key = i;
+	  resume->pos = pos;
+	  resume->src = src;
+	}
+      if (key_info_p->use_original)
+	{
+	  data = qfile_slot_get_column_data (&slot, i, &len, &is_null);
+	}
+      else
+	{
+	  /* A_sort_key: offset[] (0 = NULL) */
+	  is_null = (sort_rec->s.offset[i] == 0);
+	  data = is_null ? NULL : rec + sort_rec->s.offset[i];
+	}
+      pos = qfile_sort_nk_put_key (&key_info_p->key[i], data, is_null, dest, pos, cap, cap + 1, src, resume);
+      if (pos < 0)
+	{
+	  return -1;
+	}
+      src = -1;
+    }
+
+  return pos;
+}
+
+/*
+ * qfile_sort_rec_nk () - build the first bytes of the normalized key of a sort record from its key columns
+ *   return: the length of the normalized key, or a value above cap when it is longer (the encoding stops there); -1 on
+ *           error
+ *   key_info_p(in): with nk_nkeys > 0
+ *   rec(in): the sort record
+ *   key(in), pos(in): start with the key of this index, whose bytes start at pos (0 and 0 for the whole key; the
+ *                     bytes of each key are told apart from those of a longer value, so records whose first pos bytes
+ *                     are equal have their keys start at the same places there)
+ *   key_start(out): if not NULL, where the bytes of each key from key on start, for the keys started before cap
+ *   dest(out): bytes [pos, cap) of the normalized key (fewer when it is shorter)
+ *   cap(in): how many bytes are wanted
+ */
+int
+qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, int key, int pos, int *key_start,
+		   unsigned char *dest, int cap)
+{
+  return qfile_sort_rec_nk_internal (key_info_p, rec, key, pos, -1, key_start, dest, cap, NULL);
+}
+
+/*
+ * qfile_sort_rec_nk_from () - qfile_sort_rec_nk () from a place an earlier build of the same record gave, so the bytes
+ *   before it are not built again
+ *   return: as qfile_sort_rec_nk ()
+ *   resume(in/out): in: where to go on from ({0, 0, -1}: the start); out: the last place within cap to go on from
+ *   key_start(out): as qfile_sort_rec_nk () (for the key resume->key and after it)
+ *   dest(out): bytes [resume->pos, cap) of the normalized key
+ */
+int
+qfile_sort_rec_nk_from (const SORTKEY_INFO * key_info_p, const char *rec, QFILE_SORT_NK_RESUME * resume,
+			int *key_start, unsigned char *dest, int cap)
+{
+  assert (resume->pos <= cap);
+  return qfile_sort_rec_nk_internal (key_info_p, rec, resume->key, resume->pos, resume->src, key_start, dest, cap,
+				     resume);
+}
+
+/*
+ * qfile_sort_rec_cmp_from () - qfile_compare_partial_sort_record () of two sort records whose keys before start are
+ *   known to be equal (their normalized keys are equal and hold those keys whole): the keys from start on
+ *   key_info_p(in): with use_original (P_sort_key)
+ *   start(in): the first key compared
+ */
+int
+qfile_sort_rec_cmp_from (SORTKEY_INFO * key_info_p, const char *rec0, const char *rec1, int start)
+{
+  const QFILE_TUPLE_VALUE_TYPE_LIST *type_list = &key_info_p->key_tl;
+  const SORT_REC *k0 = (const SORT_REC *) rec0;
+  const SORT_REC *k1 = (const SORT_REC *) rec1;
+  const char *t0, *t1, *b0, *b1, *d0, *d1;
+  int i, n = key_info_p->nkeys, order = 0, off0 = 0, off1 = 0, l0, l1, h0, h1;
+
+  assert (key_info_p->use_original && start >= 0 && start <= n);
+
+  t0 = PTR_ALIGN (&(k0->s.original.body[0]), MAX_ALIGNMENT);
+  t1 = PTR_ALIGN (&(k1->s.original.body[0]), MAX_ALIGNMENT);
+  if (!QFILE_GET_TUPLE_HAS_NULL (t0) && !QFILE_GET_TUPLE_HAS_NULL (t1))
+    {
+      /* as the second tier of qfile_compare_partial_sort_record (): walk the key mini tuples, comparing from start */
+      b0 = t0 + type_list->data_offset[0];
+      b1 = t1 + type_list->data_offset[0];
+      for (i = 0; i < n; i++)
+	{
+	  const QFILE_COL_LAYOUT *c = &type_list->column_layout_array[i];
+	  SUBKEY_INFO *key = &key_info_p->key[i];
+
+	  if (c->kind == QFILE_COL_FIXED)
+	    {
+	      off0 = DB_ALIGN (off0, c->alignby);
+	      off1 = DB_ALIGN (off1, c->alignby);
+	      d0 = b0 + off0;
+	      d1 = b1 + off1;
+	      l0 = l1 = c->size;
+	      off0 += c->size;
+	      off1 += c->size;
+	    }
+	  else if (c->value_format == QFILE_VALUE_DIRECT)
+	    {
+	      l0 = qfile_var_hdr_decode (b0 + off0, &h0);
+	      l1 = qfile_var_hdr_decode (b1 + off1, &h1);
+	      d0 = b0 + off0 + h0;
+	      d1 = b1 + off1 + h1;
+	      off0 += h0 + l0;
+	      off1 += h1 + l1;
+	    }
+	  else
+	    {
+	      break;
+	    }
+	  if (i < start)
+	    {
+	      continue;
+	    }
+
+	  if (key->use_cmp_dom)
+	    {
+	      order = qfile_compare_with_interpolation_domain (c, d0, l0, d1, l1, key, key_info_p);
+	    }
+	  else
+	    {
+	      order = (*key->sort_f) ((void *) d0, (void *) d1, key->col_dom, 0, 1, NULL);
+	    }
+	  if (key->is_desc)
+	    {
+	      order = -order;
+	    }
+	  if (order != 0)
+	    {
+	      return order;
+	    }
+	}
+      if (i == n)
+	{
+	  return 0;
+	}
+      /* a COMPOSITE key: the general way from the key it is at */
+      start = MAX (start, i);
+    }
+
+  {
+    QFILE_TUPLE_RECORD s0 = QFILE_TUPLE_RECORD_INITIALIZER;
+    QFILE_TUPLE_RECORD s1 = QFILE_TUPLE_RECORD_INITIALIZER;
+    bool null0, null1;
+
+    qfile_slot_set_tuple_ptr_and_layout (&s0, (char *) t0, 0, &key_info_p->key_tl);
+    qfile_slot_set_tuple_ptr_and_layout (&s1, (char *) t1, 0, &key_info_p->key_tl);
+    for (i = start; i < n; i++)
+      {
+	const QFILE_COL_LAYOUT *c = &key_info_p->key_tl.column_layout_array[i];
+
+	d0 = qfile_slot_get_column_data (&s0, i, &l0, &null0);
+	d1 = qfile_slot_get_column_data (&s1, i, &l1, &null1);
+	if (!null0 && !null1)
+	  {
+	    if (key_info_p->key[i].use_cmp_dom)
+	      {
+		order = qfile_compare_with_interpolation_domain (c, d0, l0, d1, l1, &key_info_p->key[i], key_info_p);
+	      }
+	    else
+	      {
+		order = (*key_info_p->key[i].sort_f) ((void *) d0, (void *) d1, key_info_p->key[i].col_dom, 0, 1, NULL);
+	      }
+	    order = key_info_p->key[i].is_desc ? -order : order;
+	  }
+	else
+	  {
+	    order = qfile_compare_with_null_value (null0 ? 0 : 1, null1 ? 0 : 1, key_info_p->key[i]);
+	  }
+	if (order != 0)
+	  {
+	    return order;
+	  }
+      }
+  }
+  return 0;
+}
+
+/*
+ * qfile_sort_rec_same_keys () - whether two sort records hold the same key bytes, so their keys are equal; false when
+ *   that is not known cheaply (the keys may still be equal)
+ */
+bool
+qfile_sort_rec_same_keys (const SORTKEY_INFO * key_info_p, const char *rec1, const char *rec2)
+{
+  const QFILE_TUPLE_VALUE_TYPE_LIST *type_list = &key_info_p->key_tl;
+  const char *t1, *t2, *bm, *b1, *b2;
+  int len, data, off = 0, w, h, i;
+  bool has_null;
+
+  if (!key_info_p->use_original)
+    {
+      return false;
+    }
+
+  /* P_sort_key: the key mini tuples; the length word (with the null flag), the null bitmap and the bytes of each key
+   * value, column by column: the padding between them is left as the sort buffer held it (qfile_tuple_fill ()) */
+  t1 = PTR_ALIGN (&(((const SORT_REC *) rec1)->s.original.body[0]), MAX_ALIGNMENT);
+  t2 = PTR_ALIGN (&(((const SORT_REC *) rec2)->s.original.body[0]), MAX_ALIGNMENT);
+  if (OR_GET_INT (t1 + QFILE_TUPLE_LENGTH_OFFSET) != OR_GET_INT (t2 + QFILE_TUPLE_LENGTH_OFFSET))
+    {
+      return false;
+    }
+  len = QFILE_GET_TUPLE_LENGTH (t1);
+  has_null = QFILE_GET_TUPLE_HAS_NULL (t1);
+  bm = t1 + type_list->hdr_size;
+  if (has_null && memcmp (bm, t2 + type_list->hdr_size, type_list->bitmap_size) != 0)
+    {
+      return false;
+    }
+  data = type_list->data_offset[has_null ? 1 : 0];
+  b1 = t1 + data;
+  b2 = t2 + data;
+  for (i = 0; i < type_list->type_cnt; i++)
+    {
+      const QFILE_COL_LAYOUT *c = &type_list->column_layout_array[i];
+
+      if (has_null && !QFILE_BITMAP_IS_BOUND (bm, i))
+	{
+	  /* NULL: no bytes */
+	  continue;
+	}
+      if (c->kind == QFILE_COL_FIXED)
+	{
+	  off = DB_ALIGN (off, c->alignby);
+	  w = c->size;
+	}
+      else if (c->value_format == QFILE_VALUE_DIRECT)
+	{
+	  /* the length header of the other value is compared with the bytes */
+	  w = qfile_var_hdr_decode (b1 + off, &h);
+	  w += h;
+	}
+      else
+	{
+	  /* a layout not walked here: the rest as bytes */
+	  return memcmp (b1 + off, b2 + off, len - data - off) == 0;
+	}
+      if (memcmp (b1 + off, b2 + off, w) != 0)
+	{
+	  return false;
+	}
+      off += w;
+    }
+  return true;
+}
+
+/*
+ * qfile_sort_nk_key_info () - the key info of a sort whose records the comparator cmp_fn orders as their normalized
+ *   keys do (the sort module's in-buffer sort), or NULL
+ */
+SORTKEY_INFO *
+qfile_sort_nk_key_info (SORT_CMP_FUNC * cmp_fn, void *cmp_arg)
+{
+  SORTKEY_INFO *key_info_p = (SORTKEY_INFO *) cmp_arg;
+
+  if ((cmp_fn != &qfile_compare_partial_sort_record && cmp_fn != &qfile_compare_all_sort_record) || cmp_arg == NULL)
+    {
+      return NULL;
+    }
+  if (key_info_p->nk_nkeys <= 0 || key_info_p->nkeys != key_info_p->nk_key_cnt)
+    {
+      return NULL;
+    }
+  return key_info_p;
+}
+
 
 /* qfile_make_sort_key () -
  *   return:
@@ -3267,6 +4245,7 @@ qfile_make_sort_key (THREAD_ENTRY * thread_p, SORTKEY_INFO * key_info_p, RECDES 
   scan_status = qfile_scan_list_next (thread_p, input_scan_p, tuple_record_p, PEEK);
   if (scan_status != S_SUCCESS)
     {
+      qfile_sort_carry_end (key_info_p);
       return ((scan_status == S_END) ? SORT_NOMORE_RECS : SORT_ERROR_OCCURRED);
     }
 
@@ -3297,7 +4276,9 @@ qfile_make_sort_key (THREAD_ENTRY * thread_p, SORTKEY_INFO * key_info_p, RECDES 
  *   return: required record length (the record is complete only when it is <= key_record_p->area_size, the
  *           SORT_REC_DOESNT_FIT protocol of the sort module), or ER_FAILED
  *   P_sort_key: header = original tuple position (vpid, tuple_offset), body = key mini tuple assembled with
- *               key_info_p->key_tl (one 8-byte aligned tuple of the key columns only)
+ *               key_info_p->key_tl (one 8-byte aligned tuple of the key columns only); when the tuple is carried,
+ *               the columns that are no key follow 8-byte aligned as one mini tuple laid out by key_info_p->rest_tl
+ *               (at most QFILE_SORT_REC_CARRY_MAX_SIZE bytes) and the header says so (SORT_REC_HAS_TUPLE)
  *   A_sort_key: header = offset[] (0 = NULL), body = QFILE_SORT_REC_A_* slots in key order
  */
 static int
@@ -3306,12 +4287,14 @@ qfile_build_sort_rec (SORTKEY_INFO * key_info_p, QFILE_TUPLE_RECORD * tuple_slot
 {
   SORT_REC *sort_record_p = (SORT_REC *) key_record_p->data;
   QFILE_TUPLE_COL_SRC src_buf[QFILE_COL_SRC_STACK], *src;
+  QFILE_TUPLE_COL_SRC rest_buf[QFILE_COL_SRC_STACK], *rest;
   int nkeys = key_info_p->nkeys;
+  int nrest = key_info_p->rest_tl.type_cnt;
   int i, length, size, slot;
   char *data;
   const char *body;
-  int len;
-  bool is_null, has_null;
+  int len, rest_size, rest_start;
+  bool is_null, has_null, rest_has_null, can_carry, carry_tuple;
 
   src = QFILE_COL_SRC_ACQUIRE (src_buf, nkeys);
   if (src == NULL)
@@ -3342,16 +4325,80 @@ qfile_build_sort_rec (SORTKEY_INFO * key_info_p, QFILE_TUPLE_RECORD * tuple_slot
 	}
       length += size;
 
-      if (length <= key_record_p->area_size)
+      /* the columns that are no sort key ride behind the key body when they are short, so the sorted output need not
+       * fix its input page again; the keys are not carried twice */
+      rest = NULL;
+      rest_size = 0;
+      rest_has_null = false;
+      can_carry = false;
+      if (key_info_p->carry_tuple != SORT_CARRY_NO)
 	{
-	  sort_record_p->s.original.pageid = vpid->pageid;
-	  sort_record_p->s.original.volid = vpid->volid;
-	  sort_record_p->s.original.offset = tuple_offset;
-	  if (qfile_tuple_fill (&key_info_p->key_tl, src, nkeys, data, size, has_null) != NO_ERROR)
+	  rest = QFILE_COL_SRC_ACQUIRE (rest_buf, nrest);
+	  if (rest == NULL)
 	    {
 	      QFILE_COL_SRC_RELEASE (src, src_buf);
 	      return ER_FAILED;
 	    }
+	  for (i = 0; i < nrest; i++)
+	    {
+	      body = qfile_slot_get_column_data (tuple_slot, key_info_p->rest_col[i], &len, &is_null);
+	      qfile_col_src_set_raw (&rest[i], body, len, is_null);
+	    }
+	  rest_size = qfile_tuple_size (&key_info_p->rest_tl, rest, nrest, &rest_has_null);
+	  if (rest_size < 0)
+	    {
+	      QFILE_COL_SRC_RELEASE (rest, rest_buf);
+	      QFILE_COL_SRC_RELEASE (src, src_buf);
+	      return ER_FAILED;
+	    }
+	}
+      rest_start = DB_ALIGN (length, MAX_ALIGNMENT);
+      can_carry = (rest != NULL && rest_size <= QFILE_SORT_REC_CARRY_MAX_SIZE && rest_start <= INT16_MAX);
+      carry_tuple = (can_carry && key_info_p->carry_tuple == SORT_CARRY_YES);
+      if (carry_tuple)
+	{
+	  length = rest_start + rest_size;
+	}
+
+      if (length <= key_record_p->area_size)
+	{
+	  if (carry_tuple)
+	    {
+	      sort_record_p->s.original.pageid = NULL_PAGEID;
+	      sort_record_p->s.original.volid = NULL_VOLID;
+	      sort_record_p->s.original.offset = rest_start;
+	      if (qfile_tuple_fill (&key_info_p->rest_tl, rest, nrest, key_record_p->data + rest_start, rest_size,
+				    rest_has_null) != NO_ERROR)
+		{
+		  QFILE_COL_SRC_RELEASE (rest, rest_buf);
+		  QFILE_COL_SRC_RELEASE (src, src_buf);
+		  return ER_FAILED;
+		}
+	    }
+	  else
+	    {
+	      sort_record_p->s.original.pageid = vpid->pageid;
+	      sort_record_p->s.original.volid = vpid->volid;
+	      sort_record_p->s.original.offset = tuple_offset;
+	    }
+	  if (qfile_tuple_fill (&key_info_p->key_tl, src, nkeys, data, size, has_null) != NO_ERROR)
+	    {
+	      if (rest != NULL)
+		{
+		  QFILE_COL_SRC_RELEASE (rest, rest_buf);
+		}
+	      QFILE_COL_SRC_RELEASE (src, src_buf);
+	      return ER_FAILED;
+	    }
+
+	  if (key_info_p->carry_tuple == SORT_CARRY_UNDECIDED)
+	    {
+	      qfile_sort_carry_add_sample (key_info_p, key_record_p->data, length, vpid, rest_size, can_carry);
+	    }
+	}
+      if (rest != NULL)
+	{
+	  QFILE_COL_SRC_RELEASE (rest, rest_buf);
 	}
     }
   else
@@ -3482,6 +4529,212 @@ qfile_sort_rec_a_sources (SORTKEY_INFO * key_info_p, SORT_REC * sort_record_p, Q
   return src;
 }
 
+/*
+ * qfile_generate_carried_tuple () - rebuild the original tuple of a P_sort_key that carries it (SORT_REC_HAS_TUPLE)
+ *   from its key columns and its carried columns, in list column order.
+ *   return: the tuple, in output_recdes_p (grown as needed), or NULL on error
+ *   out_tl(in): layout-ready descriptor of the list the tuple belongs to (the sort input list's columns)
+ */
+QFILE_TUPLE
+qfile_generate_carried_tuple (SORTKEY_INFO * key_info_p, SORT_REC * sort_record_p, RECDES * output_recdes_p,
+			      QFILE_TUPLE_VALUE_TYPE_LIST * out_tl)
+{
+  QFILE_TUPLE_RECORD key_slot = QFILE_TUPLE_RECORD_INITIALIZER;
+  QFILE_TUPLE_RECORD rest_slot = QFILE_TUPLE_RECORD_INITIALIZER;
+  QFILE_TUPLE_COL_SRC src_buf[QFILE_COL_SRC_STACK], *src;
+  int ncols = key_info_p->col_cnt;
+  int c, k, len, size;
+  const char *body;
+  bool is_null, has_null;
+  char *tuple_p;
+
+  assert (key_info_p->use_original && SORT_REC_HAS_TUPLE (sort_record_p));
+  assert (out_tl->type_cnt == ncols);
+
+  src = QFILE_COL_SRC_ACQUIRE (src_buf, ncols);
+  if (src == NULL)
+    {
+      return NULL;
+    }
+
+  qfile_slot_set_tuple_ptr_and_layout (&key_slot, PTR_ALIGN (&(sort_record_p->s.original.body[0]), MAX_ALIGNMENT), 0,
+				       &key_info_p->key_tl);
+  qfile_slot_set_tuple_ptr_and_layout (&rest_slot, SORT_REC_REST (sort_record_p), 0, &key_info_p->rest_tl);
+  for (c = 0; c < ncols; c++)
+    {
+      k = key_info_p->col_src[c];
+      if (k >= 0)
+	{
+	  body = qfile_slot_get_column_data (&key_slot, k, &len, &is_null);
+	}
+      else
+	{
+	  body = qfile_slot_get_column_data (&rest_slot, -1 - k, &len, &is_null);
+	}
+      qfile_col_src_set_raw (&src[c], body, len, is_null);
+    }
+
+  size = qfile_tuple_size (out_tl, src, ncols, &has_null);
+  if (size < 0)
+    {
+      QFILE_COL_SRC_RELEASE (src, src_buf);
+      return NULL;
+    }
+
+  if (output_recdes_p->area_size < size)
+    {
+      if (output_recdes_p->area_size == 0)
+	{
+	  tuple_p = (char *) db_private_alloc (NULL, size);
+	}
+      else
+	{
+	  tuple_p = (char *) db_private_realloc (NULL, output_recdes_p->data, size);
+	}
+
+      if (tuple_p == NULL)
+	{
+	  QFILE_COL_SRC_RELEASE (src, src_buf);
+	  return NULL;
+	}
+
+      output_recdes_p->data = tuple_p;
+      output_recdes_p->area_size = size;
+    }
+
+  tuple_p = output_recdes_p->data;
+  if (qfile_tuple_fill (out_tl, src, ncols, tuple_p, size, has_null) != NO_ERROR)
+    {
+      tuple_p = NULL;
+    }
+
+  QFILE_COL_SRC_RELEASE (src, src_buf);
+  return tuple_p;
+}
+
+/*
+ * qfile_sort_carry_add_sample () - account for an input tuple while tuple carrying is undecided, and decide when the
+ *   sample is complete. See QFILE_SORT_CARRY_STRIDE.
+ *   sort_rec(in): the P_sort_key record just built for the tuple at vpid, length bytes, not carrying the tuple
+ *   carry_length(in): the length its carried columns would add to the record
+ *   can_carry(in): whether those columns are short enough to be carried; only such tuples are sampled
+ */
+static void
+qfile_sort_carry_add_sample (SORTKEY_INFO * key_info_p, const char *sort_rec, int length, const VPID * vpid,
+			     int carry_length, bool can_carry)
+{
+  QFILE_SORT_CARRY_SAMPLE *sample = key_info_p->carry_sample;
+  int slot;
+
+  if (sample == NULL)
+    {
+      sample = (QFILE_SORT_CARRY_SAMPLE *) malloc (sizeof (QFILE_SORT_CARRY_SAMPLE));
+      if (sample == NULL)
+	{
+	  /* not worth an error: keep sorting by position */
+	  key_info_p->carry_tuple = SORT_CARRY_NO;
+	  return;
+	}
+      sample->n_samples = 0;
+      sample->n_tuples = 0;
+      sample->n_pages = 0;
+      sample->carry_bytes = 0;
+      VPID_SET_NULL (&sample->last_vpid);
+      sample->area_used = 0;
+      key_info_p->carry_sample = sample;
+    }
+
+  if (!VPID_EQ (vpid, &sample->last_vpid))
+    {
+      sample->n_pages++;
+      sample->last_vpid = *vpid;
+    }
+
+  slot = DB_ALIGN (length, MAX_ALIGNMENT);
+  if (can_carry && sample->n_tuples % QFILE_SORT_CARRY_STRIDE == 0
+      && sample->area_used + slot <= QFILE_SORT_CARRY_AREA_SIZE)
+    {
+      sample->rec[sample->n_samples] = (SORT_REC *) ((char *) sample->area + sample->area_used);
+      memcpy (sample->rec[sample->n_samples], sort_rec, length);
+      sample->pos[sample->n_samples] = sample->n_tuples;
+      sample->n_samples++;
+      sample->carry_bytes += carry_length;
+      sample->area_used += slot;
+    }
+  sample->n_tuples++;
+
+  if (sample->n_samples == QFILE_SORT_CARRY_SAMPLES || sample->n_tuples >= QFILE_SORT_CARRY_MAX_TUPLES
+      || sample->area_used + slot > QFILE_SORT_CARRY_AREA_SIZE)
+    {
+      qfile_sort_carry_decide (key_info_p);
+    }
+}
+
+/*
+ * qfile_sort_carry_decide () - decide on tuple carrying from the sample, and release it.
+ *   Neighbours in the sorted sample that are d input positions apart stand for sorted tuples about
+ *   d / QFILE_SORT_CARRY_STRIDE positions apart, which move to another page with probability (positions / tuples per
+ *   page), at most 1.
+ */
+static void
+qfile_sort_carry_decide (SORTKEY_INFO * key_info_p)
+{
+  QFILE_SORT_CARRY_SAMPLE *sample = key_info_p->carry_sample;
+  int order[QFILE_SORT_CARRY_SAMPLES];
+  double tuples_per_page, distance, page_moves;
+  int i, n;
+
+  if (sample == NULL)
+    {
+      return;
+    }
+
+  n = sample->n_samples;
+  if (n < QFILE_SORT_CARRY_MIN_SAMPLES)
+    {
+      key_info_p->carry_tuple = SORT_CARRY_NO;
+    }
+  else
+    {
+      for (i = 0; i < n; i++)
+	{
+	  order[i] = i;
+	}
+      // *INDENT-OFF*
+      std::sort (order, order + n, [sample, key_info_p] (int a, int b)
+        {
+          return qfile_compare_partial_sort_record (&sample->rec[a], &sample->rec[b], key_info_p) < 0;
+        });
+      // *INDENT-ON*
+
+      tuples_per_page = (double) sample->n_tuples / MAX (sample->n_pages, 1);
+      page_moves = 0;
+      for (i = 1; i < n; i++)
+	{
+	  distance = (double) abs (sample->pos[order[i]] - sample->pos[order[i - 1]]) / QFILE_SORT_CARRY_STRIDE;
+	  page_moves += MIN (1.0, distance / tuples_per_page);
+	}
+
+      key_info_p->carry_tuple =
+	((page_moves / (n - 1)) * QFILE_SORT_CARRY_BYTES_PER_MOVE >=
+	 (double) sample->carry_bytes / n ? SORT_CARRY_YES : SORT_CARRY_NO);
+    }
+
+  free_and_init (key_info_p->carry_sample);
+}
+
+/*
+ * qfile_sort_carry_end () - the input of the sort is exhausted: drop the sample of an undecided sort.
+ */
+void
+qfile_sort_carry_end (SORTKEY_INFO * key_info_p)
+{
+  if (key_info_p->carry_sample != NULL)
+    {
+      free_and_init (key_info_p->carry_sample);
+    }
+}
+
 #if defined (SERVER_MODE)
 /*
  * sector_page_iterator
@@ -3496,6 +4749,7 @@ sector_page_iterator::sector_page_iterator ()
   VSID_SET_NULL (&m_current_vsid);
   VPID_SET_NULL (&m_last_vpid);
   m_current_tfile = NULL;
+  m_failed = false;
 }
 
 PAGE_PTR
@@ -3517,10 +4771,11 @@ sector_page_iterator::get_next_page (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_
 	      vpid.volid = NULL_VOLID;
 	      vpid.pageid = m_membuf_index++;
 
-	      PAGE_PTR page = qmgr_get_old_page (thread_p, &vpid, sinfo->membuf_tfile);
+	      PAGE_PTR page = qmgr_get_old_page_read_only (thread_p, &vpid, sinfo->membuf_tfile);
 	      if (page == NULL)
 		{
 		  assert_release_error (er_errid () != NO_ERROR);
+		  m_failed = true;
 		  return NULL;
 		}
 
@@ -3571,10 +4826,11 @@ sector_page_iterator::get_next_page (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_
 	   * these are disk pages read by VPID, and qmgr_get_old_page/qmgr_free_old_page tolerate a NULL tfile. */
 	  QMGR_TEMP_FILE *tfile = (QMGR_TEMP_FILE *) tfiles[m_sector_index];
 
-	  PAGE_PTR page = qmgr_get_old_page (thread_p, &vpid, tfile);
+	  PAGE_PTR page = qmgr_get_old_page_read_only (thread_p, &vpid, tfile);
 	  if (page == NULL)
 	    {
 	      assert_release_error (er_errid () != NO_ERROR);
+	      m_failed = true;
 	      return NULL;
 	    }
 
@@ -3717,6 +4973,7 @@ qfile_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * recdes_p, void *
       PAGE_PTR page_p = state->page_iter.get_next_page (thread_p, *state->sector_scan);
       if (page_p == NULL)
 	{
+	  qfile_sort_carry_end (key_info_p);
 	  return (er_errid () != NO_ERROR) ? SORT_ERROR_OCCURRED : SORT_NOMORE_RECS;
 	}
 
@@ -3805,6 +5062,15 @@ qfile_put_next_sort_item (THREAD_ENTRY * thread_p, const RECDES * recdes_p, void
 
 	  list_id_p = &(sort_info_p->s_id->s_id->list_id);
 
+	  if (SORT_REC_HAS_TUPLE (key_p))
+	    {
+	      /* the record carries the tuple's other columns; rebuild it, no page fix */
+	      data = qfile_generate_carried_tuple (&sort_info_p->key_info, key_p, &sort_info_p->output_recdes,
+						   &sort_info_p->output_file->type_list);
+	      error = (data == NULL) ? ER_FAILED : qfile_add_tuple_to_list (thread_p, sort_info_p->output_file, data);
+	      continue;
+	    }
+
 	  vpid.pageid = key_p->s.original.pageid;
 	  vpid.volid = key_p->s.original.volid;
 
@@ -3836,7 +5102,7 @@ qfile_put_next_sort_item (THREAD_ENTRY * thread_p, const RECDES * recdes_p, void
 	      sort_info_p->fixed_page = page_p;
 	    }
 #else /* not SortCache */
-	  page_p = qmgr_get_old_page_simple_fix (thread_p, &vpid, list_id_p->tfile_vfid);
+	  page_p = qmgr_get_old_page_read_only (thread_p, &vpid, list_id_p->tfile_vfid);
 	  if (page_p == NULL)
 	    {
 	      assert (er_errid () != NO_ERROR);
@@ -3884,7 +5150,7 @@ qfile_put_next_sort_item (THREAD_ENTRY * thread_p, const RECDES * recdes_p, void
 		}
 	    }
 #if 1				/* not SortCache */
-	  qmgr_free_old_page_simple_fix_and_init (thread_p, page_p, list_id_p->tfile_vfid);
+	  qmgr_free_old_page_and_init (thread_p, page_p, list_id_p->tfile_vfid);
 #endif /* not SortCache */
 	}
       else
@@ -4235,6 +5501,19 @@ qfile_get_estimated_pages_for_sorting (QFILE_LIST_ID * list_id_p, SORTKEY_INFO *
        */
       sort_key_size = (int) offsetof (SORT_REC, s.original.body[0]);
       sort_key_overhead = (int) ceil (((double) (list_id_p->tuple_cnt * sort_key_size)) / DB_PAGESIZE);
+
+      /* the columns that are no key may ride in the sort records (qfile_build_sort_rec): count their share of the
+       * input, taking each column as an equal part of the average tuple (an upper-bound hint, not a measure) */
+      if (key_info_p->carry_tuple != SORT_CARRY_NO && list_id_p->tuple_cnt > 0 && key_info_p->col_cnt > 0)
+	{
+	  double carry_share = (double) key_info_p->rest_tl.type_cnt / key_info_p->col_cnt;
+	  double avg_tuple = (double) list_id_p->page_cnt * DB_PAGESIZE / list_id_p->tuple_cnt;
+
+	  if (avg_tuple * carry_share <= QFILE_SORT_REC_CARRY_MAX_SIZE)
+	    {
+	      sort_key_overhead += (int) ceil (prorated_pages * carry_share);
+	    }
+	}
     }
   else
     {
@@ -4251,6 +5530,35 @@ qfile_get_estimated_pages_for_sorting (QFILE_LIST_ID * list_id_p, SORTKEY_INFO *
 
   return prorated_pages + sort_key_overhead;
 }
+
+#if !defined (NDEBUG)
+/*
+ * qfile_sort_key_reads_column () - CBRD-27583: a sort key reads its list column's values: the same type and
+ *   collation, and the same precision and scale where the disk length depends on them; an object column (a view
+ *   object) keeps its object key
+ */
+static bool
+qfile_sort_key_reads_column (const TP_DOMAIN * key, const TP_DOMAIN * column)
+{
+  const DB_TYPE key_type = TP_DOMAIN_TYPE (key);
+  const DB_TYPE column_type = TP_DOMAIN_TYPE (column);
+  if (key == column)
+    {
+      return true;
+    }
+  if (column_type == DB_TYPE_OBJECT || column_type == DB_TYPE_OID || column_type == DB_TYPE_VOBJ)
+    {
+      return key_type == DB_TYPE_OBJECT || key_type == DB_TYPE_OID || key_type == DB_TYPE_VOBJ;
+    }
+  if (key_type != column_type
+      || (TP_TYPE_HAS_COLLATION (key_type) && TP_DOMAIN_COLLATION (key) != TP_DOMAIN_COLLATION (column)))
+    {
+      return false;
+    }
+  return (key_type != DB_TYPE_NUMERIC && key_type != DB_TYPE_CHAR && key_type != DB_TYPE_BIT)
+    || (key->precision == column->precision && key->scale == column->scale);
+}
+#endif
 
 /* qfile_initialize_sort_key_info () -
  *   return:
@@ -4282,6 +5590,15 @@ qfile_initialize_sort_key_info (SORTKEY_INFO * key_info_p, SORT_LIST * list_p, Q
   key_info_p->nkeys = n;
   key_info_p->use_original = (n != types->type_cnt);
   key_info_p->error = NO_ERROR;
+  SORTKEY_INFO_INIT_CARRY (key_info_p);
+  memset (&key_info_p->rest_tl, 0, sizeof (key_info_p->rest_tl));
+  key_info_p->rest_col = NULL;
+  key_info_p->col_src = NULL;
+  key_info_p->col_cnt = 0;
+  if (!key_info_p->use_original)
+    {
+      key_info_p->carry_tuple = SORT_CARRY_NO;	/* an A_sort_key holds every column already */
+    }
   memset (&key_info_p->key_tl, 0, sizeof (key_info_p->key_tl));
 
   if (n <= (int) DIM (key_info_p->default_keys))
@@ -4309,16 +5626,19 @@ qfile_initialize_sort_key_info (SORTKEY_INFO * key_info_p, SORT_LIST * list_p, Q
 	  subkey->col = p->pos_descr.pos_no;
 	  subkey->col_dom = p->pos_descr.dom;
 	  subkey->cmp_dom = NULL;
+	  subkey->cmp_conv = NULL;
 	  subkey->use_cmp_dom = false;
 
-	  if (p->pos_descr.dom->type->id == DB_TYPE_VARIABLE)
+	  /* XASL generation sorts each key in its list column's decided domain */
+	  assert (TP_DOMAIN_TYPE (p->pos_descr.dom) != DB_TYPE_VARIABLE
+		  && TP_DOMAIN_COLLATION_FLAG (p->pos_descr.dom) == TP_DOMAIN_COLL_NORMAL);
+#if !defined (NDEBUG)
+	  if (p->pos_descr.pos_no < types->type_cnt && p->pos_descr.dom != types->domp[p->pos_descr.pos_no])
 	    {
-	      subkey->sort_f = types->domp[i]->type->get_data_cmpdisk_function ();
+	      assert (qfile_sort_key_reads_column (p->pos_descr.dom, types->domp[p->pos_descr.pos_no]));
 	    }
-	  else
-	    {
-	      subkey->sort_f = p->pos_descr.dom->type->get_data_cmpdisk_function ();
-	    }
+#endif
+	  subkey->sort_f = p->pos_descr.dom->type->get_data_cmpdisk_function ();
 
 	  subkey->is_desc = (p->s_order == S_ASC) ? 0 : 1;
 	  subkey->is_nulls_first = (p->s_nulls == S_NULLS_LAST) ? 0 : 1;
@@ -4343,6 +5663,7 @@ qfile_initialize_sort_key_info (SORTKEY_INFO * key_info_p, SORT_LIST * list_p, Q
 	  subkey->permuted_col = i;
 	  subkey->col_dom = types->domp[i];
 	  subkey->cmp_dom = NULL;
+	  subkey->cmp_conv = NULL;
 	  subkey->use_cmp_dom = false;
 	  subkey->sort_f = types->domp[i]->type->get_data_cmpdisk_function ();
 	  subkey->is_desc = 0;
@@ -4377,7 +5698,67 @@ qfile_initialize_sort_key_info (SORTKEY_INFO * key_info_p, SORT_LIST * list_p, Q
       subkey->sort_f = qfile_col_cmpdisk_function (&key_info_p->key_tl.column_layout_array[i], cmp_dom);
     }
 
+  qfile_sort_nk_init (key_info_p, types);
+
+  if (key_info_p->use_original && qfile_init_sort_rest_columns (key_info_p, types) != NO_ERROR)
+    {
+      qfile_clear_sort_key_info (key_info_p);
+      return NULL;
+    }
+
   return key_info_p;
+}
+
+/*
+ * qfile_init_sort_rest_columns () - lay out the list columns that are no sort key, the ones a P_sort_key carries
+ *   (SORT_REC_HAS_TUPLE), and map every list column to the key or the carried column it is rebuilt from.
+ *   return: NO_ERROR or ER_FAILED
+ */
+static int
+qfile_init_sort_rest_columns (SORTKEY_INFO * key_info_p, QFILE_TUPLE_VALUE_TYPE_LIST * types)
+{
+  int ncols = types->type_cnt;
+  int c, i, nrest;
+
+  key_info_p->col_src = (int *) malloc (2 * MAX (ncols, 1) * sizeof (int));
+  if (key_info_p->col_src == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (2 * ncols * sizeof (int)));
+      return ER_FAILED;
+    }
+  key_info_p->rest_col = key_info_p->col_src + MAX (ncols, 1);
+  key_info_p->col_cnt = ncols;
+
+  nrest = 0;
+  for (c = 0; c < ncols; c++)
+    {
+      /* a column sorted on more than once is rebuilt from its first key */
+      for (i = 0; i < key_info_p->nkeys && key_info_p->key[i].col != c; i++)
+	{
+	  ;
+	}
+      if (i < key_info_p->nkeys)
+	{
+	  key_info_p->col_src[c] = i;
+	}
+      else
+	{
+	  key_info_p->col_src[c] = -1 - nrest;
+	  key_info_p->rest_col[nrest++] = c;
+	}
+    }
+
+  if (qfile_type_list_alloc (&key_info_p->rest_tl, nrest, QFILE_TUPLE_HDR_SIZE_FORWARD) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  for (i = 0; i < nrest; i++)
+    {
+      key_info_p->rest_tl.domp[i] = types->domp[key_info_p->rest_col[i]];
+    }
+  qfile_set_layout (&key_info_p->rest_tl);
+
+  return NO_ERROR;
 }
 
 /* qfile_init_empty_sort_key_info () - a SORTKEY_INFO with no key (the "no sort needed" analytic path, the hash
@@ -4390,7 +5771,15 @@ qfile_init_empty_sort_key_info (SORTKEY_INFO * key_info_p)
   key_info_p->nkeys = 0;
   key_info_p->use_original = 1;
   key_info_p->key = NULL;
+  key_info_p->nk_nkeys = 0;
+  key_info_p->nk_key_cnt = 0;
   key_info_p->error = NO_ERROR;
+  SORTKEY_INFO_INIT_CARRY (key_info_p);
+  key_info_p->carry_tuple = SORT_CARRY_NO;	/* no column layout to carry with */
+  memset (&key_info_p->rest_tl, 0, sizeof (key_info_p->rest_tl));
+  key_info_p->rest_col = NULL;
+  key_info_p->col_src = NULL;
+  key_info_p->col_cnt = 0;
   (void) qfile_type_list_alloc (&key_info_p->key_tl, 0, QFILE_TUPLE_HDR_SIZE_FORWARD);	/* no allocation for 0 columns */
   qfile_set_layout (&key_info_p->key_tl);
 }
@@ -4407,6 +5796,8 @@ qfile_clear_sort_key_info (SORTKEY_INFO * key_info_p)
       return;
     }
 
+  qfile_sort_carry_end (key_info_p);
+
   if (key_info_p->key && key_info_p->key != key_info_p->default_keys)
     {
       db_private_free_and_init (NULL, key_info_p->key);
@@ -4422,6 +5813,20 @@ qfile_clear_sort_key_info (SORTKEY_INFO * key_info_p)
   key_info_p->key_tl.column_layout_array = NULL;
   key_info_p->key_tl.type_cnt = 0;
   key_info_p->key_tl.layout_ready = false;
+
+  if (key_info_p->rest_tl.domp != NULL)
+    {
+      free_and_init (key_info_p->rest_tl.domp);
+    }
+  key_info_p->rest_tl.column_layout_array = NULL;
+  key_info_p->rest_tl.type_cnt = 0;
+  key_info_p->rest_tl.layout_ready = false;
+  if (key_info_p->col_src != NULL)
+    {
+      free_and_init (key_info_p->col_src);	/* one block with rest_col */
+    }
+  key_info_p->rest_col = NULL;
+  key_info_p->col_cnt = 0;
 }
 
 /* qfile_initialize_sort_info () -
@@ -4627,7 +6032,13 @@ qfile_sort_list_with_func (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, S
     {
       qfile_destroy_list (thread_p, list_id_p);
     }
-  qfile_copy_list_id (list_id_p, srlist_id, true, QFILE_MOVE_DEPENDENT);
+  if (qfile_copy_list_id (list_id_p, srlist_id, true, QFILE_MOVE_DEPENDENT) != NO_ERROR)
+    {
+      qfile_close_list (thread_p, srlist_id);
+      qfile_destroy_list (thread_p, srlist_id);
+      QFILE_FREE_AND_INIT_LIST_ID (srlist_id);
+      return NULL;
+    }
   QFILE_FREE_AND_INIT_LIST_ID (srlist_id);
 
   return list_id_p;
@@ -4920,7 +6331,7 @@ qfile_assemble_overflow_tuple (THREAD_ENTRY * thread_p, PAGE_PTR first_page_p, Q
 	}
 
       /* next overflow page */
-      overflow_page_p = qmgr_get_old_page (thread_p, &overflow_vpid, tfile_vfid_p);
+      overflow_page_p = qmgr_get_old_page_read_only (thread_p, &overflow_vpid, tfile_vfid_p);
       if (overflow_page_p == NULL)
 	{
 	  assert_release_error (er_errid () != NO_ERROR);
@@ -5384,7 +6795,7 @@ qfile_open_list_scan (QFILE_LIST_ID * list_id_p, QFILE_LIST_SCAN_ID * scan_id_p)
   scan_id_p->status = S_OPENED;
   scan_id_p->position = S_BEFORE;
   scan_id_p->keep_page_on_finish = 0;
-  scan_id_p->is_read_only = false;
+  scan_id_p->is_read_only = true;
   scan_id_p->curr_vpid.pageid = NULL_PAGEID;
   scan_id_p->curr_vpid.volid = NULL_VOLID;
   QFILE_CLEAR_LIST_ID (&scan_id_p->list_id);
@@ -5545,22 +6956,21 @@ qfile_compare_tran_id (const void *t1, const void *t2)
 static unsigned int
 qfile_hash_db_value_array (const void *key, unsigned int htsize)
 {
-  unsigned int hash = 0;
+  UINT64 hash = 0;
   int i;
-  const DB_VALUE_ARRAY *array = (DB_VALUE_ARRAY *) key;
+  const DB_VALUE_ARRAY *array = (const DB_VALUE_ARRAY *) key;
   const DB_VALUE *val;
 
   if (key != NULL && array->size > 0)
     {
+      /* each value's 64-bit hash, combined by rotation: a shift would push the earlier values' bits out */
       for (i = 0, val = array->vals; i < array->size; i++, val++)
 	{
-	  hash |= mht_valhash (val, htsize);
-	  hash <<= 8;
+	  hash = mht_combinehash64 (hash, mht_valhash64 (val));
 	}
-      hash |= array->size;
     }
 
-  return (hash % htsize);
+  return (mht_foldhash64_to_32 (hash) % htsize);
 }
 
 /*
@@ -5574,7 +6984,8 @@ static int
 qfile_compare_equal_db_value_array (const void *key1, const void *key2)
 {
   int i;
-  const DB_VALUE_ARRAY *array1 = (DB_VALUE_ARRAY *) key1, *array2 = (DB_VALUE_ARRAY *) key2;
+  const DB_VALUE_ARRAY *array1 = (const DB_VALUE_ARRAY *) key1;
+  const DB_VALUE_ARRAY *array2 = (const DB_VALUE_ARRAY *) key2;
   const DB_VALUE *val1, *val2;
 
   if (key1 == key2 || (array1->size == 0 && array2->size == 0))
@@ -5587,9 +6998,11 @@ qfile_compare_equal_db_value_array (const void *key1, const void *key2)
       return false;
     }
 
+  /* CBRD-28060: values a comparison finds equal can give different results ('A' and 'a', 1.0 and 1.00), so a cached
+   * result serves only identical values (domain_key_values_identical ()) */
   for (i = 0, val1 = array1->vals, val2 = array2->vals; i < array1->size; i += 3, val1 += 3, val2 += 3)
     {
-      if (mht_compare_dbvalues_are_equal (val1, val2) == false)
+      if (!domain_key_values_identical (val1, val2))
 	{
 	  return false;
 	}
@@ -5597,7 +7010,7 @@ qfile_compare_equal_db_value_array (const void *key1, const void *key2)
 
   for (i = 1, val1 = array1->vals + 1, val2 = array2->vals + 1; i < array1->size; i += 3, val1 += 3, val2 += 3)
     {
-      if (mht_compare_dbvalues_are_equal (val1, val2) == false)
+      if (!domain_key_values_identical (val1, val2))
 	{
 	  return false;
 	}
@@ -5605,7 +7018,7 @@ qfile_compare_equal_db_value_array (const void *key1, const void *key2)
 
   for (i = 2, val1 = array1->vals + 2, val2 = array2->vals + 2; i < array1->size; i += 3, val1 += 3, val2 += 3)
     {
-      if (mht_compare_dbvalues_are_equal (val1, val2) == false)
+      if (!domain_key_values_identical (val1, val2))
 	{
 	  return false;
 	}
@@ -5803,38 +7216,35 @@ qfile_reassign_list_cache_entry_owner (THREAD_ENTRY * thread_p, void *data, void
 }
 
 /*
- * qfile_reassign_list_cache_owner () - re-point every entry of a list cache hash table at a
- *   new owning XASL cache entry. Used when a recompile hands its result cache over to the
- *   replacing XASL cache entry: the entries' back-pointers (xcache_entry, query_string) were
- *   set at creation and would otherwise dangle once the old entry is freed.
- *   return: NO_ERROR or ER_FAILED
- *   list_ht_no(in): hash table id being handed over
- *   new_owner(in): the XASL cache entry that now owns the hash table
+ * qfile_move_list_cache () - Hand the result cache of an XASL cache entry over to the entry that replaces it.
+ *   return:
+ *   from(in/out) : the entry that is recompiled
+ *   to(in/out)   : the entry that replaces it
+ *
+ * Note: The back-pointers of the results (xcache_entry, query_string) are set at creation and would dangle once the old
+ *       entry is freed, so they are moved too. It is all done in CSECT_QPROC_LIST_CACHE: one who removes the entries of
+ *       the query meanwhile (xcache_invalidate_entries) clears the result cache of both, and would free the hash table
+ *       the new entry is about to have.
+ *       If nothing is moved, the results go with the last user of the old entry (xcache_unfix).
  */
-int
-qfile_reassign_list_cache_owner (THREAD_ENTRY * thread_p, int list_ht_no, XASL_CACHE_ENTRY * new_owner)
+void
+qfile_move_list_cache (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * from, XASL_CACHE_ENTRY * to)
 {
-  if (QFILE_IS_LIST_CACHE_DISABLED)
+  if (QFILE_IS_LIST_CACHE_DISABLED || csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
     {
-      return NO_ERROR;
-    }
-  if (list_ht_no < 0 || (unsigned int) list_ht_no >= qfile_List_cache.n_hts || new_owner == NULL)
-    {
-      assert (false);
-      return ER_FAILED;
+      return;
     }
 
-  if (csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
+  /* the new entry is in the cache already, and one who runs it may have given it a result cache */
+  if (from->list_ht_no >= 0 && to->list_ht_no < 0)
     {
-      return ER_FAILED;
+      to->list_ht_no = from->list_ht_no;
+      from->list_ht_no = -1;
+      (void) mht_map_no_key (thread_p, qfile_List_cache.list_hts[to->list_ht_no],
+			     qfile_reassign_list_cache_entry_owner, to);
     }
-
-  (void) mht_map_no_key (thread_p, qfile_List_cache.list_hts[list_ht_no], qfile_reassign_list_cache_entry_owner,
-			 new_owner);
 
   csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
-
-  return NO_ERROR;
 }
 
 /*
@@ -6264,7 +7674,11 @@ qfile_delete_list_cache_entry (THREAD_ENTRY * thread_p, void *data)
       /* this hash table has no entries and invalidated
        * it needs to free
        */
-      lent->xcache_entry->list_ht_no = -1;
+      if (lent->xcache_entry->list_ht_no == ht_no)
+	{
+	  /* otherwise the owner left the cache while the result was in use, and its memory may be another entry now */
+	  lent->xcache_entry->list_ht_no = -1;
+	}
       qcache_free_ht_no (thread_p, ht_no);
     }
 
@@ -6294,6 +7708,10 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
       lent->invalidate = *((bool *) args);
     }
 
+  /* the call below drops this transaction from the users of the entry and may delete the entry; the query entries
+   * of this transaction must not end the use of it again */
+  qmgr_forget_list_cache_entry (thread_p, lent);
+
   return qfile_end_use_of_list_cache_entry (thread_p, lent, true);
 }
 
@@ -6301,15 +7719,19 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
  * qfile_lookup_list_cache_entry () - Lookup the list cache with the parameter
  * values (DB_VALUE array) bound to the query
  *   return:
- *   list_ht_no(in)     :
+ *   xasl(in/out) :
  *   params(in) :
+ *   result_cached(out) : true if a cached result was found
+ *   holders(in/out)    : if not NULL and this lookup adds the transaction to the users of the entry, the entry is
+ *                        pushed here; the caller ends those uses with qfile_end_use_of_list_cache_holders ()
  *
- * Note: Look up the hash table to get the cached result with the parameter
- *       values as the key.
+ * Behavior:
+ *   - Look up the hash table to get the cached result with the parameter values as the key.
+ *   - As a side effect, xasl->list_ht_no gets a new hash table number if it was -1.
  */
 QFILE_LIST_CACHE_ENTRY *
 qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params,
-			       bool * result_cached)
+			       bool * result_cached, QFILE_LIST_CACHE_HOLDER ** holders)
 {
   QFILE_LIST_CACHE_ENTRY *lent = NULL;
 #if defined(SERVER_MODE)
@@ -6328,6 +7750,8 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 
 
 
+  QFILE_LIST_CACHE_HOLDER *holder = NULL;
+
   *result_cached = false;
 
   if (QFILE_IS_LIST_CACHE_DISABLED)
@@ -6340,8 +7764,25 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
       return NULL;
     }
 
+#if defined(SERVER_MODE)
+  if (holders != NULL)
+    {
+      /* allocated before the critical section; without it the use could not be ended, so it is a miss */
+      holder = (QFILE_LIST_CACHE_HOLDER *) malloc (sizeof (QFILE_LIST_CACHE_HOLDER));
+      if (holder == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_CACHE_HOLDER));
+	  return NULL;
+	}
+    }
+#endif /* SERVER_MODE */
+
   if (csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
     {
+      if (holder != NULL)
+	{
+	  free_and_init (holder);
+	}
       return NULL;
     }
 
@@ -6402,6 +7843,14 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 	      num_elements = (int) lent->last_ta_idx;
 	      (void) lsearch (&tran_index, lent->tran_index_array, &num_elements, sizeof (int), qfile_compare_tran_id);
 	      lent->last_ta_idx = num_elements;
+	      if (holder != NULL)
+		{
+		  /* pushed in the critical section: threads of one statement may share the list */
+		  holder->lent = lent;
+		  holder->next = *holders;
+		  *holders = holder;
+		  holder = NULL;
+		}
 	    }
 #if !defined (NDEBUG)
 	  for (i_idx = 0, num_active_users = 0; i_idx < lent->last_ta_idx; i_idx++)
@@ -6433,12 +7882,40 @@ end:
 
   csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
 
+  if (holder != NULL)
+    {
+      /* not used: a miss, or the transaction was already a user of the entry */
+      free_and_init (holder);
+    }
+
   if (*result_cached)
     {
       return lent;
     }
 
   return NULL;
+}
+
+/*
+ * qfile_end_use_of_list_cache_holders () - End the uses that qfile_lookup_list_cache_entry () pushed to holders
+ *   return:
+ *   holders(in/out) : the list; empty on return
+ *
+ * Note: called once the statement no longer reads the cached list files, after every thread of it has finished.
+ */
+void
+qfile_end_use_of_list_cache_holders (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_HOLDER ** holders)
+{
+  QFILE_LIST_CACHE_HOLDER *holder, *next;
+
+  for (holder = *holders; holder != NULL; holder = next)
+    {
+      next = holder->next;
+      (void) qfile_end_use_of_list_cache_entry (thread_p, holder->lent, false);
+      free_and_init (holder);
+    }
+
+  *holders = NULL;
 }
 
 static bool
@@ -6458,19 +7935,18 @@ qfile_is_early_time (struct timeval *a, struct timeval *b)
  * qfile_update_list_cache_entry () - Update list cache entry if exist or create new
  *                               one
  *   return:
- *   list_ht_no_ptr(in/out) :
  *   params(in) :
- *   list_id(in)        :
- *   query_string(in)   :
+ *   list_id(in) :
+ *   xasl(in) :
  *
- * Note: Put the query result into the proper hash table with the key of
- *       the parameter values (DB_VALUE array) and the data of LIST ID.
- *       If there already exists the entry with the same key, update its data.
- *       As a side effect, the given 'list_hash_no' will be change if it was -1.
+ * Behavior:
+ *   - Put the query result into the proper hash table with the key of the parameter values (DB_VALUE array) and the
+ *     data of LIST ID.
+ *   - If an entry with the same key is already there, return it and keep its result.
  */
 QFILE_LIST_CACHE_ENTRY *
-qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB_VALUE_ARRAY * params,
-			       const QFILE_LIST_ID * list_id, XASL_CACHE_ENTRY * xasl)
+qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * params, const QFILE_LIST_ID * list_id,
+			       XASL_CACHE_ENTRY * xasl)
 {
   QFILE_LIST_CACHE_ENTRY *lent;
   MHT_TABLE *ht;
@@ -6490,6 +7966,7 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
   HL_HEAPID old_pri_heap_id;
   int i;
   int alloc_size;
+  int list_ht_no;
 
   if (QFILE_IS_LIST_CACHE_DISABLED)
     {
@@ -6520,6 +7997,14 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
    * If fail to delete, leave the cache without touch.
    */
 
+  list_ht_no = xasl->list_ht_no;
+  if (list_ht_no < 0)
+    {
+      /* the entry was removed from the cache, or handed its result cache over to its replacement, while it ran */
+      lent = NULL;
+      goto end;
+    }
+
   ht = qfile_List_cache.list_hts[list_ht_no];
   do
     {
@@ -6530,16 +8015,20 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
 	  break;
 	}
 
-#if defined(SERVER_MODE)
-      /* check in-use by other transaction */
-      if (lent->last_ta_idx > 0)
+      /* an entry marked to be deleted (its query was invalidated while it was in use) must not be handed out again:
+       * its last user deletes it, so do not cache my result. It is not deleted here: deleting the last entry of an
+       * invalidated query also frees the hash table (qcache_free_ht_no) */
+      if (lent->deletion_marker)
 	{
-	  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
-	  return lent;
+	  lent = NULL;
+	  goto end;
 	}
 
+#if defined(SERVER_MODE)
       /* the entry that is in the cache is same with mine; do not duplicate the cache entry */
-      /* record my transaction id into the entry and adjust timestamp and reference counter */
+      /* record my transaction id into the entry and adjust timestamp and reference counter, also when other
+       * transactions use it: the caller keeps the entry (query_p->list_ent) and ends that use with
+       * qfile_end_use_of_list_cache_entry (), so the other users must not delete the entry before that */
       if (lent->last_ta_idx < (size_t) MAX_NTRANS)
 	{
 	  num_elements = (int) lent->last_ta_idx;
@@ -6919,101 +8408,6 @@ qfile_has_next_page (PAGE_PTR page_p)
 }
 
 /*
- * qfile_update_domains_on_type_list() - Update domain pointers belongs to
- *   type list of a given list file
- *  return: error code
- *
- */
-int
-qfile_update_domains_on_type_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, valptr_list_node * valptr_list_p)
-{
-  REGU_VARIABLE_LIST reg_var_p;
-  int i, count = 0;
-  bool changed = false;
-
-  assert (list_id_p != NULL);
-
-  list_id_p->is_domain_resolved = true;
-
-  reg_var_p = valptr_list_p->valptrp;
-
-  for (i = 0; i < valptr_list_p->valptr_cnt; i++, reg_var_p = reg_var_p->next)
-    {
-      if (REGU_VARIABLE_IS_FLAGED (&reg_var_p->value, REGU_VARIABLE_HIDDEN_COLUMN))
-	{
-	  continue;
-	}
-
-      if (count >= list_id_p->type_list.type_cnt)
-	{
-	  assert (false);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  goto exit_on_error;
-	}
-
-      if (TP_DOMAIN_TYPE (list_id_p->type_list.domp[count]) == DB_TYPE_VARIABLE)
-	{
-	  if (TP_DOMAIN_TYPE (reg_var_p->value.domain) == DB_TYPE_VARIABLE)
-	    {
-	      /* In this case, we cannot resolve the value's domain. We will try to do for the next tuple. */
-	      if (list_id_p->is_domain_resolved)
-		{
-		  list_id_p->is_domain_resolved = false;
-		}
-	    }
-	  else
-	    {
-	      list_id_p->type_list.domp[count] = reg_var_p->value.domain;
-	      changed = true;
-	    }
-	}
-
-      if (list_id_p->type_list.domp[count]->collation_flag != TP_DOMAIN_COLL_NORMAL)
-	{
-	  if (reg_var_p->value.domain->collation_flag != TP_DOMAIN_COLL_NORMAL)
-	    {
-	      /* In this case, we cannot resolve the value's domain. We will try to do for the next tuple. */
-	      if (list_id_p->is_domain_resolved)
-		{
-		  list_id_p->is_domain_resolved = false;
-		}
-	    }
-	  else
-	    {
-	      list_id_p->type_list.domp[count] = reg_var_p->value.domain;
-	      changed = true;
-	    }
-	}
-
-      count++;
-    }
-
-  /* The number of columns should be same. */
-  if (count != list_id_p->type_list.type_cnt)
-    {
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-      goto exit_on_error;
-    }
-
-  if (changed)
-    {
-      qfile_set_layout (&list_id_p->type_list);	/* late domain resolution: recompute layout */
-    }
-
-  return NO_ERROR;
-
-exit_on_error:
-
-  if (changed)
-    {
-      qfile_set_layout (&list_id_p->type_list);
-    }
-  list_id_p->is_domain_resolved = false;
-  return ER_FAILED;
-}
-
-/*
  * qfile_set_tuple_column_value() - Set column value for a fixed size column
  *				    of a tuple inside a list file (in-place)
  *  return: error code
@@ -7206,6 +8600,9 @@ qfile_overwrite_tuple (THREAD_ENTRY * thread_p, PAGE_PTR first_page_p, QFILE_TUP
  *  subkey(in):
  *
  *  NOTE: median analytic function sort string in different domain
+ *
+ *  The analytic setup gives the key its type before the sort (qexec_plan_interpolation_sort_key), so the workers
+ *  of a parallel sort, which share the key, only read it - a type over a session variable read too.
  */
 static int
 qfile_compare_with_interpolation_domain (const QFILE_COL_LAYOUT * c, const char *d0, int l0, const char *d1, int l1,
@@ -7213,44 +8610,19 @@ qfile_compare_with_interpolation_domain (const QFILE_COL_LAYOUT * c, const char 
 {
   int order = 0;
   DB_VALUE val0, val1;
-  TP_DOMAIN *cast_domain = NULL;
+  const TP_DOMAIN *cast_domain = subkey->cmp_dom;
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
   int error = NO_ERROR;
 
   assert (d0 != NULL && d1 != NULL && subkey != NULL && key_info != NULL);
   /* col_dom is a string type (see qexec_initialize_analytic_state): the bodies decode without a scratch copy */
   assert (!qfile_col_body_needs_copy (c, subkey->col_dom));
+  assert (cast_domain != NULL);
 
   db_make_null (&val0);
   db_make_null (&val1);
 
-  if (subkey->cmp_dom == NULL)
-    {
-      /* get the proper domain NOTE: col_dom is string type.  See qexec_initialize_analytic_state */
-      pr_clear_value (&val0);
-
-      error = qfile_col_read_body (c, d0, l0, subkey->col_dom, &val0, false);
-      if (error != NO_ERROR || DB_IS_NULL (&val0))
-	{
-	  goto end;
-	}
-
-      error = qdata_update_interpolation_func_value_and_domain (&val0, &val0, &cast_domain);
-      if (error != NO_ERROR)
-	{
-	  subkey->cmp_dom = NULL;
-	  goto end;
-	}
-      else
-	{
-	  subkey->cmp_dom = cast_domain;
-	}
-    }
-
-  /* cast to proper domain, then compare */
-  pr_clear_value (&val0);
-  pr_clear_value (&val1);
-
+  /* cast to proper domain with the converter planned with it, then compare */
   error = qfile_col_read_body (c, d0, l0, subkey->col_dom, &val0, false);
   if (error != NO_ERROR)
     {
@@ -7263,15 +8635,16 @@ qfile_compare_with_interpolation_domain (const QFILE_COL_LAYOUT * c, const char 
       goto end;
     }
 
-  cast_domain = subkey->cmp_dom;
-  status = tp_value_cast (&val0, &val0, cast_domain, false);
+  status = tp_value_cast_with_converter (&val0, &val0, cast_domain, false, TP_DOMAIN_TYPE (subkey->col_dom),
+					 subkey->cmp_conv);
   if (status != DOMAIN_COMPATIBLE)
     {
       error = ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
       goto end;
     }
 
-  status = tp_value_cast (&val1, &val1, cast_domain, false);
+  status = tp_value_cast_with_converter (&val1, &val1, cast_domain, false, TP_DOMAIN_TYPE (subkey->col_dom),
+					 subkey->cmp_conv);
   if (status != DOMAIN_COMPATIBLE)
     {
       error = ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;

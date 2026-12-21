@@ -25,7 +25,6 @@
  * When an entry is added here please ensure that the msg/<locale>/cubrid.msg
  * files are updated with matching error strings. See message_catalog.c for
  * details.
- * The error codes must also be added to compat/dbi_compat.h
  * ER_LAST_ERROR must also be updated.
  * In case of common,  
  * cci repository source (src/cci/base_error_code.h) must be updated,
@@ -1274,7 +1273,7 @@
 #define ER_ES_GENERAL                               -1016
 #define ER_ES_INVALID_PATH                          -1017
 #define ER_ES_COPY_TO_DIFFERENT_TYPE                -1018
-#define ER_ES_NO_LOB_PATH			    -1019
+#define ER_ES_NO_LOBFILE_PATH			    -1019
 #define ER_ES_FILE_NOT_FOUND                        -1020
 #define ER_LK_DEADLOCK_CYCLE_DETECTED		    -1021
 
@@ -1568,10 +1567,10 @@
 
 #define ER_STREAM_NO_MORE_DATA                      -1215
 #define ER_STREAM_UNPACKING_INV_OBJ_ID              -1216
-#define ER_STREAM_RESERVED_2                        -1217
-#define ER_STREAM_RESERVED_3                        -1218
-#define ER_STREAM_RESERVED_4                        -1219
-#define ER_STREAM_RESERVED_5                        -1220
+#define ER_STREAM_SESSION_ERROR                     -1217
+#define ER_STREAM_NOT_OPEN                          -1218
+#define ER_STREAM_NOT_SUPPORTED                     -1219
+#define ER_STREAM_INVALID_USE                       -1220
 #define ER_STREAM_RESERVED_6                        -1221
 #define ER_STREAM_RESERVED_7                        -1222
 #define ER_STREAM_RESERVED_8                        -1223
@@ -1769,7 +1768,7 @@
 
 #define ER_IMPLICITLY_ABORT_FOR_LOGIN_METHOD        -1376
 
-#define ER_BT_LOAD_NOTIFY_VACUUM_LIMIT              -1377
+#define ER_BT_LOAD_NOTIFY_VACUUM_LIMIT              -1377	/* not used */
 
 #define ER_AU_CANT_ALTER_LOGIN                      -1378
 
@@ -1780,8 +1779,104 @@
 #define ER_SYSMETA_UPGRADE_REQUIRED                 -1381
 #define ER_SYSMETA_DOWNGRADE_NOT_SUPPORTED          -1382
 
-#define ER_LAST_ERROR                               -1383
+#define ER_QPROC_DOMAIN_UNRESOLVED                  -1383
 
+#define ER_SES_VARIABLE_TYPE_FIXED                  -1384
+
+#define ER_AU_REJECT_LOGIN                          -1385
+
+#define ER_HA_REPL_SERIAL_IMAGE_SKIPPED             -1386
+
+#define ER_SUB_CLIENTS_ALIVE                        -1387
+#define ER_MAIN_CLIENT_NOT_READY                    -1388
+#define ER_SUB_CLIENT_ON_MAIN_THREAD                -1389
+
+#define ER_SES_SESSION_SECRET_MISMATCH              -1390
+#define ER_SES_SESSION_NOT_ATTACHED                 -1391
+#define ER_CSS_TRAN_INDEX_NOT_OWNED                 -1392
+#define ER_SP_ALTER_NOT_ALLOWED_SYSTEM_GENERATED    -1393
+#define ER_SP_GRANT_NOT_ALLOWED_SYSTEM_GENERATED    -1394
+#define ER_LDR_PARTITIONED_CLASS_NOT_SUPPORTED      -1395
+
+#define ER_HEAP_OOS_BAD_INLINE_HEADER               -1396
+
+#define ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE            -1397
+
+#define ER_HEAP_OOS_CORRUPTED_RECORD                -1398
+
+#define ER_HEAP_OOS_INVALID_ARGUMENT                -1399
+
+#define ER_HEAP_OOS_EAGER_CLEANUP_SKIPPED           -1400
+
+#define ER_BO_INCOMPATIBLE_STORAGE_FORMAT           -1401
+
+#define ER_VACUUM_OOS_LOOKUP_DEFERRED               -1402
+
+#define ER_LDR_CORRUPTED_BINARY_RECORD              -1403
+
+#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404
+
+#define ER_SP_TCL_DDL_IN_QUERY                      -1405
+#define ER_SP_TCL_DDL_IN_TRIGGER                    -1406
+#define ER_SP_DML_IN_QUERY                          -1407
+#define ER_SP_TABLE_REFERENCED                      -1408
+
+#define ER_SP_REPLACE_NOT_ALLOWED_SYSTEM_GENERATED  -1409
+
+#define ER_SENSITIVITY_LABEL_NAME_ALREADY_EXISTS    -1410
+#define ER_SENSITIVITY_LABEL_NAME_NOT_FOUND         -1411
+#define ER_SENSITIVITY_LABEL_NAME_IN_USE            -1412
+#define ER_SENSITIVITY_LABEL_LEVEL_ALREADY_EXISTS   -1413
+#define ER_SENSITIVITY_LABEL_ALREADY_EXISTS         -1414
+#define ER_SENSITIVITY_LABEL_NOT_FOUND              -1415
+#define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
+
+#define ER_CSS_UNIX_SOCKET_PATH_TOO_LONG            -1417
+#define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
+#define ER_QUERY_REPLACE_NOTICE                     -1419
+
+#define ER_AU_LOGIN_METHOD_NOT_ALLOWED_ON_BROKER    -1420
+#define ER_SES_SESSION_RENEWED                      -1421
+#define ER_SES_LOGIN_NOT_RESTORED                   -1422
+
+#define ER_LOG_RESTORE_INCOMPLETE                   -1423
+#define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
+#define ER_VACUUM_OOS_RECLAIM_DEFERRED              -1425
+#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426
+
+#define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
+
+#define ER_HA_REPLICATION_KEY_REQUIRED                      -1428
+#define ER_HA_REPLICATION_OPTION_CHANGE_NOT_ALLOWED         -1429
+#define ER_HA_FK_CONSTRAINT_VIOLATION                       -1430
+#define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
+#define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
+#define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
+#define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
+#define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
+#define ER_HEAP_OOS_CHECK_BAD_REFERENCE             -1436
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1437
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1438
+#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1439
+#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1440
+#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1441
+#define ER_INTERNAL_LOB_VALUE_GONE                   -1442
+
+#define ER_LOG_2PC_PREPARED_ONLY_END                -1443
+
+#define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1444
+
+#define ER_LOG_2PC_BRANCH_NOT_FOUND                 -1445
+#define ER_LOG_2PC_BRANCH_AMBIGUOUS                 -1446
+#define ER_LOG_2PC_HEURISTIC_DECISION               -1447
+#define ER_LOG_2PC_HEURISTIC_MISMATCH               -1448
+#define ER_LOG_2PC_FORGET_NOT_FOUND                 -1449
+#define ER_LOG_2PC_DECISION_IN_FLIGHT               -1450
+#define ER_LOG_2PC_FORGOTTEN                        -1451
+#define ER_LOG_2PC_BRANCH_IN_USE                    -1452
+#define ER_LOG_2PC_FORGET_AMBIGUOUS                 -1453
+
+#define ER_LAST_ERROR                               -1454
 
 /*
  * CAUTION!

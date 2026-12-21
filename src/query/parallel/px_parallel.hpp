@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,8 +31,14 @@ namespace parallel_query
     HASH_JOIN = 1,
     SORT      = 2,
     SUBQUERY  = 3,
+    MERGE_JOIN = 4,	/* range-partitioned merge of a sort-merge join's input lists */
   };
 
   UINT32 compute_parallel_degree (parallel_type type, UINT64 num_pages,
 				  int hint_degree = -1 /* auto-compute */ ) noexcept;
+
+  /* true when the system operation of the current thread's transaction is open on this thread or on a thread of the
+   * PL session; no worker sharing the transaction may be started then (CBRD-27492). compute_parallel_degree ()
+   * already applies it. */
+  bool is_under_system_operation () noexcept;
 }				/* namespace parallel_query */

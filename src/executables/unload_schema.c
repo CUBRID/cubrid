@@ -59,6 +59,7 @@
 #include "dbtype.h"
 #include "tde.h"
 #include "sp_catalog.hpp"
+#include "system_parameter.h"
 
 #define CLASS_NAME_MAX 80
 
@@ -72,6 +73,8 @@
 #define GRANT_SUFFIX          "_grant"
 #define PK_SUFFIX             "_pk"
 #define PROCEDURE_SUFFIX      "_procedure"
+#define PROCEDURE_BODY_SUFFIX "_procedure_body"
+#define SENSITIVITY_LABEL_SUFFIX "_sensitivity_label"
 #define SERIAL_SUFFIX         "_serial"
 #define SERVER_SUFFIX         "_server"
 #define SYNONYM_SUFFIX        "_synonym"
@@ -79,6 +82,10 @@
 #define VCLASS_SUFFIX         "_vclass"
 #define VCLASS_QUERY_SPEC_SUFFIX         "_vclass_query_spec"
 #define UK_SUFFIX            "_uk"
+
+/* The last value issued. For a cached serial, [current_val] alone is the end of its block. The function is NULL for a
+ * serial dropped during the query. */
+#define SERIAL_LAST_VALUE "nvl (serial_current_value_by_oid ([serial]), [serial].[current_val])"
 
 
 #define EX_ERROR_CHECK(c,d,m)                                 \
@@ -171,6 +178,18 @@ typedef enum
 
 typedef enum
 {
+  SENSITIVITY_LABEL_CLASS_OF,
+  SENSITIVITY_LABEL_CLASS_NAME,
+  SENSITIVITY_LABEL_ATTR_NAME,
+  SENSITIVITY_LABEL_GRADE,
+  SENSITIVITY_LABEL_INFO_TYPE,
+  SENSITIVITY_LABEL_SOURCE,
+
+  SENSITIVITY_LABEL_VALUE_INDEX_MAX
+} SENSITIVITY_LABEL_VALUE_INDEX;
+
+typedef enum
+{
   EXTRACT_CLASS_ALL,
   EXTRACT_CLASS,
   EXTRACT_VCLASS
@@ -239,6 +258,8 @@ static int emit_stored_procedure_code (extract_context & ctxt, print_output & ou
 				       const char *owner_name, DB_VALUE * comment);
 
 static int emit_foreign_key (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST * classes);
+static int export_sensitivity_label_components (extract_context & ctxt, print_output & output_ctx);
+static int emit_sensitivity_label (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST * classes);
 static int emit_grant (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST * classes);
 static void emit_unique_key (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST * classes);
 static int create_filename (const char *output_dirname, const char *output_prefix, const char *suffix,
@@ -255,12 +276,14 @@ static int extract_user (extract_context & ctxt);
 static int extract_serial (extract_context & ctxt);
 static int extract_synonym (extract_context & ctxt);
 static int extract_procedure (extract_context & ctxt);
+static int extract_procedure_body (extract_context & ctxt);
 static int extract_server (extract_context & ctxt);
 static int extract_class (extract_context & ctxt);
 static int extract_vclass (extract_context & ctxt);
 static int extract_vclass_query_spec (extract_context & ctxt);
 static int extract_pk (extract_context & ctxt);
 static int extract_fk (extract_context & ctxt);
+static int extract_sensitivity_label (extract_context & ctxt);
 static int extract_uk (extract_context & ctxt);
 static int extract_grant (extract_context & ctxt);
 static int get_classes (extract_context & ctxt, print_output & output_ctx);
@@ -704,14 +727,14 @@ export_serial (extract_context & ctxt, print_output & output_ctx)
    * when changing the following query. Notice the order of the result.
    */
   const char *query_all =
-    "select [unique_name], [name], [owner].[name], " "[current_val], " "[increment_val], " "[max_val], " "[min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], " "[started], " "[cached_num], " "[comment] "
-    "from [_db_serial] where [class_name] is null and [attr_name] is null";
+    "from [_db_serial] [serial] where [class_name] is null and [attr_name] is null";
 
   const char *query_user =
-    "select [unique_name], [name], [owner].[name], " "[current_val], " "[increment_val], " "[max_val], " "[min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], " "[started], " "[cached_num], " "[comment] "
-    "from [_db_serial] where [class_name] is null and [attr_name] is null and owner.name='%s'";
+    "from [_db_serial] [serial] where [class_name] is null and [attr_name] is null and owner.name='%s'";
 
   if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
     {
@@ -913,14 +936,14 @@ emit_class_alter_serial (extract_context & ctxt, print_output & output_ctx)
    * when changing the following query. Notice the order of the result.
    */
   const char *query_all =
-    "select [unique_name], [name], [owner].[name], [current_val], [increment_val], [max_val], [min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], [started], [cached_num], [class_name], [comment] "
-    "from [_db_serial] where [class_name] is not null and [attr_name] is not null";
+    "from [_db_serial] [serial] where [class_name] is not null and [attr_name] is not null";
 
   const char *query_user =
-    "select [unique_name], [name], [owner].[name], [current_val], [increment_val], [max_val], [min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], [started], [cached_num], [class_name], [comment] "
-    "from [_db_serial] where [class_name] is not null and [attr_name] is not null and owner.name='%s'";
+    "from [_db_serial] [serial] where [class_name] is not null and [attr_name] is not null and owner.name='%s'";
 
   if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
     {
@@ -1451,6 +1474,11 @@ extract_schema (extract_context & ctxt, print_output & schema_output_ctx)
       err_count++;
     }
 
+  if (required_class_only == false && export_sensitivity_label_components (ctxt, schema_output_ctx) != NO_ERROR)
+    {
+      err_count++;
+    }
+
   if (required_class_only == false && emit_stored_procedure_pre (ctxt, schema_output_ctx) != NO_ERROR)
     {
       err_count++;
@@ -1467,7 +1495,9 @@ extract_schema (extract_context & ctxt, print_output & schema_output_ctx)
     }
 
 
-  if (ctxt.classes != NULL && (emit_class_query_spec (ctxt, schema_output_ctx, EXTRACT_CLASS), er_errid () != NO_ERROR))
+  if (ctxt.classes != NULL
+      && (emit_class_query_spec (ctxt, schema_output_ctx, EXTRACT_CLASS), er_errid () != NO_ERROR
+	  || ctxt.emit_err_count > 0))
     {
       err_count++;
     }
@@ -1502,6 +1532,16 @@ extract_schema (extract_context & ctxt, print_output & schema_output_ctx)
 	}
     }
 
+  if (ctxt.classes != NULL && (emit_sensitivity_label (ctxt, schema_output_ctx, ctxt.classes) != NO_ERROR))
+    {
+      err_count++;
+    }
+
+  if (emit_grant (ctxt, schema_output_ctx, ctxt.classes) != NO_ERROR)
+    {
+      err_count++;
+    }
+
   if (ctxt.classes != NULL
       && (emit_class_query_spec (ctxt, schema_output_ctx, EXTRACT_VCLASS), er_errid () != NO_ERROR))
     {
@@ -1514,11 +1554,6 @@ extract_schema (extract_context & ctxt, print_output & schema_output_ctx)
     }
 
   if (ctxt.classes != NULL && (emit_foreign_key (ctxt, schema_output_ctx, ctxt.classes) != NO_ERROR))
-    {
-      err_count++;
-    }
-
-  if (emit_grant (ctxt, schema_output_ctx, ctxt.classes) != NO_ERROR)
     {
       err_count++;
     }
@@ -1790,6 +1825,18 @@ emit_schema (extract_context & ctxt, print_output & output_ctx, EXTRACT_CLASS_TY
 	  if (class_ != NULL)
 	    {
 	      output_ctx (", COLLATE %s", lang_get_collation_name (class_->collation_id));
+	    }
+
+	  if (prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+	    {
+	      if (sm_is_replication_class (cl->op))
+		{
+		  output_ctx (", REPLICATION=ON");
+		}
+	      else
+		{
+		  output_ctx (", REPLICATION=OFF");
+		}
 	    }
 
 	  if (class_ != NULL)
@@ -3081,9 +3128,25 @@ emit_attribute_def (extract_context & ctxt, print_output & output_ctx, DB_ATTRIB
       output_ctx (" INVISIBLE");
     }
 
+  /* emit storage prefer_inline */
+  if (db_attribute_is_oos_prefer_inline (attribute))
+    {
+      output_ctx (" STORAGE PREFER_INLINE");
+    }
+  else if (db_attribute_is_oos_force_outline (attribute))
+    {
+      output_ctx (" STORAGE FORCE_OUTLINE");
+    }
+  else if (db_attribute_is_oos_force_inline (attribute))
+    {
+      output_ctx (" STORAGE FORCE_INLINE");
+    }
+
   if (emit_autoincrement_def (output_ctx, attribute) != NO_ERROR)
     {
-      ;				/* just continue */
+      fprintf (stderr, "%s", db_error_string (3));
+      fprintf (stderr, " The AUTO_INCREMENT clause is missing from the schema file.\n");
+      ctxt.emit_err_count++;
     }
 
   if (qualifier == SHARED_ATTRIBUTE)
@@ -3646,7 +3709,6 @@ emit_index_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * c
   const int *prefix_length;
   int k, n_attrs = 0;
   char output_owner[DB_MAX_USER_LENGTH + 4] = { '\0' };
-  char reserved_col_buf[RESERVED_INDEX_ATTR_NAME_BUF_SIZE] = { 0x00, };
 
   PARSER_CONTEXT *parser = NULL;
   PARSER_VARCHAR *res_vstr = NULL;
@@ -3754,26 +3816,6 @@ emit_index_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * c
 	    }
 	}
 
-      reserved_col_buf[0] = '\0';
-      if (!DB_IS_CONSTRAINT_UNIQUE_FAMILY (ctype))
-	{
-	  k = dk_sm_deduplicate_key_position (n_attrs, atts, constraint->func_index_info);
-	  if (k != -1)
-	    {
-	      if (constraint->func_index_info && constraint->func_index_info->attr_index_start > 0)
-		{
-		  k--;
-		}
-
-	      if (IS_DEDUPLICATE_KEY_ATTR_ID (atts[k]->id))
-		{
-		  dk_print_deduplicate_key_info (reserved_col_buf, sizeof (reserved_col_buf),
-						 GET_DEDUPLICATE_KEY_ATTR_LEVEL (atts[k]->id));
-		  n_attrs--;	/* Hidden column should not be displayed. */
-		}
-	    }
-	}
-
       is_fail = false;
       k = 0;
       for (att = atts; k < n_attrs; att++)
@@ -3865,22 +3907,7 @@ emit_index_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * c
       assert ((constraint->index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
 	      || (ctype != DB_CONSTRAINT_UNIQUE && ctype != DB_CONSTRAINT_REVERSE_UNIQUE));
 
-      if ((reserved_col_buf[0] == '\0') && !DB_IS_CONSTRAINT_UNIQUE_FAMILY (ctype))
-	{
-	  dk_print_deduplicate_key_info (reserved_col_buf, sizeof (reserved_col_buf), DEDUPLICATE_KEY_LEVEL_OFF);
-	}
-      if (reserved_col_buf[0])
-	{
-	  if (constraint->index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
-	    {
-	      output_ctx (" WITH %s, ONLINE", reserved_col_buf);
-	    }
-	  else
-	    {
-	      output_ctx (" WITH %s", reserved_col_buf);
-	    }
-	}
-      else if (constraint->index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
+      if (constraint->index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
 	{
 	  output_ctx (" WITH ONLINE");
 	}
@@ -4056,19 +4083,23 @@ emit_autoincrement_def (print_output & output_ctx, DB_ATTRIBUTE * attribute)
   int error = NO_ERROR;
   DB_VALUE min_val, inc_val;
   char str_buf[NUMERIC_MAX_STRING_SIZE];
+  int save;
 
   if (attribute->auto_increment != NULL)
     {
       db_make_null (&min_val);
       db_make_null (&inc_val);
 
+      AU_SAVE_AND_DISABLE (save);
       error = db_get (attribute->auto_increment, "min_val", &min_val);
       if (error < 0)
 	{
+	  AU_RESTORE (save);
 	  return error;
 	}
 
       error = db_get (attribute->auto_increment, "increment_val", &inc_val);
+      AU_RESTORE (save);
       if (error < 0)
 	{
 	  pr_clear_value (&min_val);
@@ -4826,7 +4857,6 @@ emit_foreign_key (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST 
   char class_name[DB_MAX_CLASS_LENGTH] = { '\0' };
   MOP ref_clsop;
   char output_owner[DB_MAX_USER_LENGTH + 4] = { '\0' };
-  char reserved_col_buf[RESERVED_INDEX_ATTR_NAME_BUF_SIZE] = { 0x00, };
 
   for (cl = classes; cl != NULL; cl = cl->next)
     {
@@ -4846,12 +4876,6 @@ emit_foreign_key (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST 
 	    {
 	      if (db_attribute_class (*att) != cl->op)
 		{
-		  if (IS_DEDUPLICATE_KEY_ATTR_ID ((*att)->id))
-		    {
-		      assert (!SM_IS_CONSTRAINT_UNIQUE_FAMILY (constraint->type));
-		      assert (att[1] == NULL);
-		      break;
-		    }
 		  has_inherited_atts = true;
 		  break;
 		}
@@ -4870,17 +4894,8 @@ emit_foreign_key (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST 
 	  output_ctx ("\nALTER CLASS %s%s%s%s ADD", output_owner, PRINT_IDENTIFIER (class_name));
 	  output_ctx (" CONSTRAINT [%s] FOREIGN KEY(", constraint->name);
 
-	  reserved_col_buf[0] = '\0';
 	  for (att = atts; *att != NULL; att++)
 	    {
-	      if (IS_DEDUPLICATE_KEY_ATTR_ID (att[0]->id))
-		{
-		  assert (att[1] == NULL);
-		  dk_print_deduplicate_key_info (reserved_col_buf, sizeof (reserved_col_buf),
-						 GET_DEDUPLICATE_KEY_ATTR_LEVEL (att[0]->id));
-		  break;
-		}
-
 	      att_name = db_attribute_name (*att);
 	      if (att != atts)
 		{
@@ -4892,15 +4907,6 @@ emit_foreign_key (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST 
 		}
 	    }
 	  output_ctx (")");
-
-	  if (reserved_col_buf[0] == '\0')
-	    {
-	      dk_print_deduplicate_key_info (reserved_col_buf, sizeof (reserved_col_buf), DEDUPLICATE_KEY_LEVEL_OFF);
-	    }
-	  if (reserved_col_buf[0])
-	    {
-	      output_ctx (" WITH %s", reserved_col_buf);
-	    }
 
 	  ref_clsop = ws_mop (&(constraint->fk_info->ref_class_oid), NULL);
 	  SPLIT_USER_SPECIFIED_NAME (db_get_class_name (ref_clsop), owner_name, class_name);
@@ -4922,7 +4928,210 @@ emit_foreign_key (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST 
 	}
     }
 
+  if (er_errid () == ER_OBJ_NO_COMPONENTS)
+    {
+      er_clear ();
+    }
+
   return NO_ERROR;
+}
+
+/*
+ * export_sensitivity_label_components - export the grades, info types and sources of sensitivity labels
+ *    return: NO_ERROR if successful, error code otherwise
+ *    ctxt(in): extract context
+ *    output_ctx(in/out): output context
+ *
+ *    Written only for a DBA unload (DBA, or a DBA group member with --as-dba), like GRANT ... ON SENSITIVITY
+ *    LABEL: labels and their components belong to the system object SENSITIVITY LABEL, which the DBA owns,
+ *    and a non-DBA unload writes only what the user owns.
+ */
+static int
+export_sensitivity_label_components (extract_context & ctxt, print_output & output_ctx)
+{
+  int error = NO_ERROR;
+  int save;
+  size_t i;
+  DB_QUERY_RESULT *query_result = NULL;
+  DB_QUERY_ERROR query_error;
+  DB_VALUE name_value, level_value, comment_value;
+  const char *keywords[] = { "GRADE", "INFO_TYPE", "SOURCE" };
+  const char *queries[] = {
+    "SELECT [name], [grade_level], [comment] FROM [_db_sensitivity_label_grade] ORDER BY [grade_level]",
+    "SELECT [name], NULL, [comment] FROM [_db_sensitivity_label_info_type] ORDER BY [name]",
+    "SELECT [name], NULL, [comment] FROM [_db_sensitivity_label_source] ORDER BY [name]"
+  };
+
+  if (!(ctxt.is_dba_user || ctxt.is_dba_group_member))
+    {
+      return NO_ERROR;
+    }
+
+  db_make_null (&name_value);
+  db_make_null (&level_value);
+  db_make_null (&comment_value);
+
+  AU_SAVE_AND_DISABLE (save);
+
+  for (i = 0; i < sizeof (queries) / sizeof (queries[0]); i++)
+    {
+      /* error is row count if not negative. */
+      error = db_compile_and_execute_local (queries[i], &query_result, &query_error);
+      if (error < 0)
+	{
+	  goto exit;
+	}
+
+      while (db_query_next_tuple (query_result) == DB_CURSOR_SUCCESS)
+	{
+	  if (db_query_get_tuple_value (query_result, 0, &name_value) != NO_ERROR
+	      || db_query_get_tuple_value (query_result, 1, &level_value) != NO_ERROR
+	      || db_query_get_tuple_value (query_result, 2, &comment_value) != NO_ERROR)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      goto exit;
+	    }
+
+	  output_ctx ("\nCREATE SENSITIVITY LABEL %s ", keywords[i]);
+	  desc_value_print (output_ctx, &name_value);
+	  if (!DB_IS_NULL (&level_value))
+	    {
+	      output_ctx (" LEVEL %d", db_get_int (&level_value));
+	    }
+	  if (!DB_IS_NULL (&comment_value))
+	    {
+	      output_ctx (" COMMENT ");
+	      desc_value_print (output_ctx, &comment_value);
+	    }
+	  output_ctx (";\n");
+
+	  db_value_clear (&name_value);
+	  db_value_clear (&level_value);
+	  db_value_clear (&comment_value);
+	}
+
+      db_query_end (query_result);
+      query_result = NULL;
+    }
+
+  error = NO_ERROR;
+
+exit:
+  if (query_result != NULL)
+    {
+      db_query_end (query_result);
+    }
+
+  db_value_clear (&name_value);
+  db_value_clear (&level_value);
+  db_value_clear (&comment_value);
+
+  AU_RESTORE (save);
+
+  return error;
+}
+
+/*
+ * emit_sensitivity_label - emit the sensitivity labels on the columns of the given classes
+ *    return: NO_ERROR if successful, error code otherwise
+ *    ctxt(in): extract context
+ *    output_ctx(in/out): output context
+ *    classes(in): MOP list for dump sensitivity label
+ *
+ *    Written only for a DBA unload; see export_sensitivity_label_components ().
+ */
+static int
+emit_sensitivity_label (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST * classes)
+{
+  int error = NO_ERROR;
+  int i, save;
+  DB_QUERY_RESULT *query_result = NULL;
+  DB_QUERY_ERROR query_error;
+  DB_VALUE values[SENSITIVITY_LABEL_VALUE_INDEX_MAX];
+  char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
+  char class_name[DB_MAX_CLASS_LENGTH] = { '\0' };
+
+  /*
+   * You must check SENSITIVITY_LABEL_VALUE_INDEX enum defined on the top of this file
+   * when changing the following query. Notice the order of the result.
+   */
+  const char *query =
+    "SELECT [l].[attr_of].[class_of].[class_of], [l].[attr_of].[class_of].[unique_name], "
+    "[l].[attr_of].[attr_name], [l].[grade].[name], [l].[info_type].[name], [l].[source].[name] "
+    "FROM [_db_sensitivity_label] [l] ORDER BY [l].[attr_of].[class_of].[unique_name], [l].[attr_of].[def_order]";
+
+  if (!(ctxt.is_dba_user || ctxt.is_dba_group_member))
+    {
+      return NO_ERROR;
+    }
+
+  for (i = 0; i < SENSITIVITY_LABEL_VALUE_INDEX_MAX; i++)
+    {
+      db_make_null (&values[i]);
+    }
+
+  AU_SAVE_AND_DISABLE (save);
+
+  /* error is row count if not negative. */
+  error = db_compile_and_execute_local (query, &query_result, &query_error);
+  if (error < 0)
+    {
+      goto exit;
+    }
+
+  while (db_query_next_tuple (query_result) == DB_CURSOR_SUCCESS)
+    {
+      for (i = 0; i < SENSITIVITY_LABEL_VALUE_INDEX_MAX; i++)
+	{
+	  if (db_query_get_tuple_value (query_result, i, &values[i]) != NO_ERROR)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      goto exit;
+	    }
+	}
+
+      if (ml_find (classes, db_get_object (&values[SENSITIVITY_LABEL_CLASS_OF])))
+	{
+	  SPLIT_USER_SPECIFIED_NAME (db_get_string (&values[SENSITIVITY_LABEL_CLASS_NAME]), owner_name, class_name);
+	  output_ctx ("\nCREATE SENSITIVITY LABEL ON COLUMN %s%s%s.%s%s%s.%s%s%s ( GRADE = ",
+		      PRINT_IDENTIFIER (owner_name), PRINT_IDENTIFIER (class_name),
+		      PRINT_IDENTIFIER (db_get_string (&values[SENSITIVITY_LABEL_ATTR_NAME])));
+	  desc_value_print (output_ctx, &values[SENSITIVITY_LABEL_GRADE]);
+	  if (!DB_IS_NULL (&values[SENSITIVITY_LABEL_INFO_TYPE]))
+	    {
+	      output_ctx (", INFO_TYPE = ");
+	      desc_value_print (output_ctx, &values[SENSITIVITY_LABEL_INFO_TYPE]);
+	    }
+	  if (!DB_IS_NULL (&values[SENSITIVITY_LABEL_SOURCE]))
+	    {
+	      output_ctx (", SOURCE = ");
+	      desc_value_print (output_ctx, &values[SENSITIVITY_LABEL_SOURCE]);
+	    }
+	  output_ctx (" );\n");
+	}
+
+      for (i = 0; i < SENSITIVITY_LABEL_VALUE_INDEX_MAX; i++)
+	{
+	  db_value_clear (&values[i]);
+	}
+    }
+
+  error = NO_ERROR;
+
+exit:
+  if (query_result != NULL)
+    {
+      db_query_end (query_result);
+    }
+
+  for (i = 0; i < SENSITIVITY_LABEL_VALUE_INDEX_MAX; i++)
+    {
+      db_value_clear (&values[i]);
+    }
+
+  AU_RESTORE (save);
+
+  return error;
 }
 
 static int
@@ -5418,6 +5627,62 @@ extract_procedure (extract_context & ctxt)
       err = emit_stored_procedure_pre (ctxt, output_ctx);
     }
 
+  fflush (output_file);
+
+  if (ftell (output_file) == 0)
+    {
+      /* file is empty (database has no procedure to be emitted) */
+      fclose (output_file);
+      output_file = NULL;
+      remove (output_filename);
+    }
+  else
+    {
+      /* not empty */
+      if (err == NO_ERROR)
+	{
+	  output_ctx ("\n");
+	  output_ctx ("COMMIT WORK;\n");
+	}
+      fclose (output_file);
+      output_file = NULL;
+    }
+
+  return err;
+}
+
+static int
+extract_procedure_body (extract_context & ctxt)
+{
+  FILE *output_file = NULL;
+  int err = NO_ERROR;
+  char output_filename[PATH_MAX * 2] = { '\0' };
+  char output_schema_info[PATH_MAX * 2] = { '\0' };
+
+  if (create_filename
+      (ctxt.output_dirname, ctxt.output_prefix, SCHEMA_NAME, PROCEDURE_BODY_SUFFIX, output_filename,
+       sizeof (output_filename)) != 0)
+    {
+      util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
+      return ER_FAILED;
+    }
+
+  if (snprintf
+      (output_schema_info, sizeof (output_schema_info) - 1, "%s%s%s", ctxt.output_prefix, SCHEMA_NAME,
+       PROCEDURE_BODY_SUFFIX) > 0)
+    {
+      ctxt.schema_file_list.push_back (output_schema_info);
+    }
+
+  output_file = fopen_ex (output_filename, "w");
+  if (output_file == NULL)
+    {
+      (void) fprintf (stderr, "%s: %s.\n\n", ctxt.exec_name, strerror (errno));
+      return ER_FAILED;
+    }
+
+  file_print_output output_ctx (output_file);
+
   if (required_class_only == false)
     {
       err = emit_stored_procedure_post (ctxt, output_ctx);
@@ -5427,7 +5692,7 @@ extract_procedure (extract_context & ctxt)
 
   if (ftell (output_file) == 0)
     {
-      /* file is empty (database has no procedure to be emitted) */
+      /* file is empty (database has no procedure body to be emitted) */
       fclose (output_file);
       output_file = NULL;
       remove (output_filename);
@@ -5559,7 +5824,7 @@ extract_class (extract_context & ctxt)
     }
 
   emit_class_query_spec (ctxt, output_ctx, EXTRACT_CLASS);
-  if (er_errid () == ER_FAILED)
+  if (er_errid () == ER_FAILED || ctxt.emit_err_count > 0)
     {
       err = ER_FAILED;
       goto end_class;
@@ -5881,6 +6146,74 @@ extract_fk (extract_context & ctxt)
 }
 
 static int
+extract_sensitivity_label (extract_context & ctxt)
+{
+  FILE *output_file = NULL;
+  int err = NO_ERROR;
+  char output_filename[PATH_MAX * 2] = { '\0' };
+  char output_schema_info[PATH_MAX * 2] = { '\0' };
+
+  if (create_filename
+      (ctxt.output_dirname, ctxt.output_prefix, SCHEMA_NAME, SENSITIVITY_LABEL_SUFFIX, output_filename,
+       sizeof (output_filename)) != 0)
+    {
+      util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
+      return ER_FAILED;
+    }
+
+  if (snprintf
+      (output_schema_info, sizeof (output_schema_info) - 1, "%s%s%s", ctxt.output_prefix, SCHEMA_NAME,
+       SENSITIVITY_LABEL_SUFFIX) > 0)
+    {
+      ctxt.schema_file_list.push_back (output_schema_info);
+    }
+
+  output_file = fopen_ex (output_filename, "w");
+  if (output_file == NULL)
+    {
+      (void) fprintf (stderr, "%s: %s.\n\n", ctxt.exec_name, strerror (errno));
+      return ER_FAILED;
+    }
+
+  file_print_output output_ctx (output_file);
+
+  if (required_class_only == false)
+    {
+      err = export_sensitivity_label_components (ctxt, output_ctx);
+    }
+
+  /* ctxt.classes was filled by extract_fk; no get_classes here, so the components are written even without classes */
+  if (err == NO_ERROR && ctxt.classes != NULL)
+    {
+      err = emit_sensitivity_label (ctxt, output_ctx, ctxt.classes);
+    }
+
+  fflush (output_file);
+
+  if (ftell (output_file) == 0)
+    {
+      /* file is empty (database has no sensitivity label to be emitted) */
+      fclose (output_file);
+      output_file = NULL;
+      remove (output_filename);
+    }
+  else
+    {
+      /* not empty */
+      if (err == NO_ERROR)
+	{
+	  output_ctx ("\n");
+	  output_ctx ("COMMIT WORK;\n");
+	}
+
+      fclose (output_file);
+      output_file = NULL;
+    }
+
+  return err;
+}
+
+static int
 extract_uk (extract_context & ctxt)
 {
   FILE *output_file = NULL;
@@ -6079,6 +6412,25 @@ emit_grant (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST * clas
 	    }
 	  err = au_export_grants (ctxt, output_ctx, cls->op, DB_OBJECT_PROCEDURE);
 	}
+
+      /* only the DBA owns system objects, and a class-only unload skips them as it skips users */
+      if ((ctxt.is_dba_user || ctxt.is_dba_group_member) && required_class_only == false)
+	{
+	  for (int i = 0; i < AU_SYSTEM_OBJECTS_COUNT; i++)
+	    {
+	      /* set err only on a failure, not to hide one from the loops above */
+	      int error = au_export_grants (ctxt, output_ctx, NULL, AU_SYSTEM_OBJECTS[i].type);
+	      if (error != NO_ERROR)
+		{
+		  err = error;
+		}
+	    }
+	}
+    }
+
+  if (er_errid () == ER_OBJ_NO_COMPONENTS)
+    {
+      er_clear ();
     }
 
   return err;
@@ -6186,6 +6538,11 @@ extract_split_schema_files (extract_context & ctxt)
       err_count++;
     }
 
+  if (extract_sensitivity_label (ctxt) != NO_ERROR)
+    {
+      err_count++;
+    }
+
   if (extract_grant (ctxt) != NO_ERROR)
     {
       err_count++;
@@ -6207,6 +6564,11 @@ extract_split_schema_files (extract_context & ctxt)
     }
 
   if (extract_procedure (ctxt) != NO_ERROR)
+    {
+      err_count++;
+    }
+
+  if (extract_procedure_body (ctxt) != NO_ERROR)
     {
       err_count++;
     }
@@ -6313,7 +6675,7 @@ filter_user_classes (DB_OBJLIST ** class_list, const char *user)
       name = db_get_class_name (cl->op);
       sm_qualifier_name (name, owner_name, DB_MAX_IDENTIFIER_LENGTH);
 
-      if (owner_name != NULL && strcmp (owner_name, user) == 0)
+      if (strcmp (owner_name, user) == 0)
 	{
 	  prev = cl;
 	}
@@ -6348,7 +6710,8 @@ create_schema_info (extract_context & ctxt)
   const char *loading_order[] =
     { "_schema_user", "_schema_class", "_schema_vclass", "_schema_server", "_schema_synonym",
     "_schema_serial", "_schema_procedure",
-    "_schema_pk", "_schema_fk", "_schema_uk", "_schema_grant", "_schema_vclass_query_spec"
+    "_schema_pk", "_schema_fk", "_schema_uk", "_schema_sensitivity_label", "_schema_grant", "_schema_vclass_query_spec",
+    "_schema_procedure_body"
   };
 
   const size_t len = sizeof (loading_order) / sizeof (loading_order[0]);
@@ -6445,7 +6808,7 @@ do_recreate_where_clause_or_function_attr (PARSER_CONTEXT ** parser, const char 
 {
   PT_NODE **stmt;
   PT_NODE *expr;
-  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false };
+  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   PARSER_VARCHAR *res = NULL;
   char qry_buf[4096];
   char *query_str = qry_buf;

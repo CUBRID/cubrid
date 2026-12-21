@@ -35,6 +35,9 @@
 #endif /* !WINDDOWS */
 
 #include <vector>
+#if defined(MULTI_CONN_TO_A_SERVER)
+#include <mutex>
+#endif
 
 #include "network.h"
 #include "network_interface_cl.h"
@@ -48,6 +51,7 @@
 #include "boot_cl.h"
 #include "query_method.hpp"
 #include "method_callback.hpp"
+#include "sp_context_rules.hpp"
 
 #include "release_string.h"
 #include "log_comm.h"
@@ -111,10 +115,23 @@ namespace
 #define PLAN_DUMP_STREAM_CHUNK_SIZE (64 * 1024)
 
 /* Contains the name of the current sever host machine.  */
-static char net_Server_host[CUB_MAXHOSTNAMELEN + 1] = { 0x00, };
+static CUB_THREAD_LOCAL char net_Server_host[CUB_MAXHOSTNAMELEN + 1] = { 0x00, };
 
 /* Contains the name of the current server name. */
-static char net_Server_name[DB_MAX_IDENTIFIER_LENGTH + 1] = { 0x00, };
+static CUB_THREAD_LOCAL char net_Server_name[DB_MAX_IDENTIFIER_LENGTH + 1] = { 0x00, };
+
+#if defined(MULTI_CONN_TO_A_SERVER)
+/*
+ * The server host/name connected by the main client, which the sub-clients connect to.
+ * net_Server_host/net_Server_name are thread-local and may be cleared or changed by the main client thread
+ * (e.g., server failure, HA failover), so they are copied here and protected by g_server_name_mutex.
+ */
+static char g_server_host_name[CUB_MAXHOSTNAMELEN + 1] = { 0x00, };
+static char g_server_db_name[DB_MAX_IDENTIFIER_LENGTH + 1] = { 0x00, };
+/* *INDENT-OFF* */
+static std::mutex g_server_name_mutex;
+/* *INDENT-ON* */
+#endif
 
 static void return_error_to_server (char *host, unsigned int eid);
 static int client_capabilities (void);
@@ -125,8 +142,77 @@ static void net_consume_expected_packets (int rc, int num_packets);
 static int compare_size_and_buffer (int *replysize, int size, char **replybuf, char *buf, const char *file,
 				    const int line);
 static int net_client_request_internal (int request, char *argbuf, int argsize, char *replybuf, int replysize,
-					char *databuf, int datasize, char *replydata, int replydatasize);
+					char *databuf, int datasize, char *replydata, int replydatasize,
+					bool report_server_down);
 static int set_server_error (int error);
+static bool net_client_is_allowed_after_stmt_fail (int request);
+static int net_client_check_stmt_fail (int request);
+
+/*
+ * net_client_is_allowed_after_stmt_fail - may the request be sent by a statement that has to fail
+ *   return: true or false
+ *   request(in): server request
+ *
+ * Note: these requests only undo, clean up or restore what the failing statement set up, or end the connection.
+ *       Blocking them would leave a savepoint not rolled back, a query or a session setting behind on the server.
+ *       NET_SERVER_LC_DELETE_CLASSNAME is left out: the partial abort of the statement drops a class name it
+ *       reserved, while a name deleted before that is taken by the abort for a class that existed.
+ */
+static bool
+net_client_is_allowed_after_stmt_fail (int request)
+{
+  switch (request)
+    {
+    case NET_SERVER_TM_SERVER_ABORT:
+    case NET_SERVER_TM_SERVER_PARTIAL_ABORT:
+    case NET_SERVER_QM_QUERY_END:
+    case NET_SERVER_QM_QUERY_DROP_CLONES:
+    case NET_SERVER_LOG_RESET_WAIT_MSECS:
+    case NET_SERVER_LOG_RESET_ISOLATION:
+    case NET_SERVER_LOG_SET_INTERRUPT:
+      /* the statement turned the replication log off on the server; turning it back on restores it */
+    case NET_SERVER_LOG_SET_SUPPRESS_REPL_ON_TRANSACTION:
+      /* an insert that failed takes back the last insert id it set in the session */
+    case NET_SERVER_SES_RESET_CUR_INSERT_ID:
+      /* a PREPARE that failed drops the earlier statement of its name, so that EXECUTE does not run that one */
+    case NET_SERVER_SES_DELETE_PREPARED_STATEMENT:
+    case NET_SERVER_TDES_RESET_QUERY_START_INFO:
+    case NET_SERVER_LC_DEMOTE_CLASS_LOCK:
+    case NET_SERVER_HEAP_DESTROY_WHEN_NEW:
+    case NET_SERVER_BO_UNREGISTER_CLIENT:
+    case NET_SERVER_SES_END_SESSION:
+    case NET_SERVER_PING:
+    case NET_SERVER_LD_INTERRUPT:
+    case NET_SERVER_LD_DESTROY:
+      /* an upload given up is dropped and undone to its savepoint; a download handle is let go */
+    case NET_SERVER_STREAM_ABORT:
+    case NET_SERVER_STREAM_RELEASE:
+      return true;
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * net_client_check_stmt_fail - refuse a request of a statement that has to fail
+ *   return: NO_ERROR, or the error the statement fails with (set as the current error)
+ *   request(in): server request
+ *
+ * Note: a lock timeout, an interrupt, a deadlock victim or a server down may have been cleared by the code that got
+ *       it. Whatever the statement would send after it must not reach the server: the server undid only the request
+ *       that failed, or rolled the whole transaction back and would run the rest in a new one.
+ */
+static int
+net_client_check_stmt_fail (int request)
+{
+  if (!er_stmt_fail_blocks_request () || net_client_is_allowed_after_stmt_fail (request))
+    {
+      return NO_ERROR;
+    }
+
+  return er_stmt_fail_raise ();
+}
 
 /*
  * set_server_error -
@@ -168,6 +254,9 @@ set_server_error (int error)
 	  return server_error;
 	case ER_AU_DBA_ONLY:
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, server_error, 1, "");
+	  return server_error;
+	case ER_LOG_2PC_PREPARED_ONLY_END:
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, server_error, 0);
 	  return server_error;
 	}
       [[fallthrough]];
@@ -438,7 +527,12 @@ net_client_request_no_reply (int request, char *argbuf, int argsize)
 
   error = NO_ERROR;
 
-  assert (request == NET_SERVER_LOG_SET_INTERRUPT || request == NET_SERVER_LD_INTERRUPT);
+  assert (net_request_is_no_reply (request));
+
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
 
   if (net_Server_name[0] == '\0')
     {
@@ -478,6 +572,7 @@ net_client_request_no_reply (int request, char *argbuf, int argsize)
  *   datasize(in): size of data buffer
  *   replydata(in): receive data buffer (large)
  *   replydatasize(in): size of expected reply data
+ *   report_server_down(in): whether a failure to reach the server ends the connection as a server down
  *
  * Note: This is one of two functions that is called to perform a server
  *       request.  All network interface routines will call either this
@@ -485,7 +580,7 @@ net_client_request_no_reply (int request, char *argbuf, int argsize)
  */
 static int
 net_client_request_internal (int request, char *argbuf, int argsize, char *replybuf, int replysize,
-			     char *databuf, int datasize, char *replydata, int replydatasize)
+			     char *databuf, int datasize, char *replydata, int replydatasize, bool report_server_down)
 {
   unsigned int rc;
   int size;
@@ -493,6 +588,11 @@ net_client_request_internal (int request, char *argbuf, int argsize, char *reply
   char *reply = NULL;
 
   error = 0;
+
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
 
   if (net_Server_name[0] == '\0')
     {
@@ -513,7 +613,7 @@ net_client_request_internal (int request, char *argbuf, int argsize, char *reply
   if (rc == 0)
     {
       error = __gv_cvar.css_get_errno ();
-      return set_server_error (error);
+      return report_server_down ? set_server_error (error) : ER_NET_SERVER_CRASHED;
     }
 
   if (rc)
@@ -526,7 +626,7 @@ net_client_request_internal (int request, char *argbuf, int argsize, char *reply
       if (error != NO_ERROR)
 	{
 	  COMPARE_AND_FREE_BUFFER (replybuf, reply);
-	  return set_server_error (error);
+	  return report_server_down ? set_server_error (error) : ER_NET_SERVER_CRASHED;
 	}
       else
 	{
@@ -539,7 +639,7 @@ net_client_request_internal (int request, char *argbuf, int argsize, char *reply
 	  if (error != NO_ERROR)
 	    {
 	      COMPARE_AND_FREE_BUFFER (replydata, reply);
-	      return set_server_error (error);
+	      return report_server_down ? set_server_error (error) : ER_NET_SERVER_CRASHED;
 	    }
 	  else
 	    {
@@ -580,7 +680,27 @@ net_client_request (int request, char *argbuf, int argsize, char *replybuf, int 
 		    int datasize, char *replydata, int replydatasize)
 {
   return (net_client_request_internal (request, argbuf, argsize, replybuf, replysize, databuf, datasize, replydata,
-				       replydatasize));
+				       replydatasize, true));
+}
+
+/*
+ * net_client_request_best_effort - send a request whose result the caller does not need
+ *
+ * return: none
+ *
+ *   request(in): server request id
+ *   argbuf(in): argument buffer (small)
+ *   argsize(in): byte size of argbuf
+ *
+ * Note: for informational requests only. A failure neither ends the connection nor changes the error state;
+ *       a server that cannot be reached is left for the next request to find.
+ */
+void
+net_client_request_best_effort (int request, char *argbuf, int argsize)
+{
+  er_stack_push ();
+  (void) net_client_request_internal (request, argbuf, argsize, NULL, 0, NULL, 0, NULL, 0, false);
+  er_stack_pop ();
 }
 
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -613,6 +733,11 @@ net_client_request_send_large_data (int request, char *argbuf, int argsize, char
   char *reply = NULL;
 
   error = 0;
+
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
 
   if (net_Server_name[0] == '\0')
     {
@@ -710,6 +835,11 @@ net_client_request_recv_large_data (int request, char *argbuf, int argsize, char
 
   error = 0;
   *replydatasize_ptr = 0;
+
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
 
   if (net_Server_name[0] == '\0')
     {
@@ -826,6 +956,11 @@ net_client_request2 (int request, char *argbuf, int argsize, char *replybuf, int
   *replydata_ptr = NULL;
   *replydatasize_ptr = 0;
 
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
+
   if (net_Server_name[0] == '\0')
     {
       /* need to have a more appropriate "unexpected disconnect" message */
@@ -934,6 +1069,11 @@ net_client_request2_no_malloc (int request, char *argbuf, int argsize, char *rep
   error = 0;
   *replydatasize_ptr = 0;
 
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
+
   if (net_Server_name[0] == '\0')
     {
       /* need to have a more appropriate "unexpected disconnect" message */
@@ -1032,6 +1172,11 @@ net_client_request_3_data (int request, char *argbuf, int argsize, char *databuf
   char *reply = NULL, *ptr = NULL;
 
   error = rc = 0;
+
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
 
   if (net_Server_name[0] == '\0')
     {
@@ -1148,6 +1293,7 @@ net_client_request_with_callback (int request, char *argbuf, int argsize, char *
 				  int *replydatasize_page, char **replydata_plan, int *replydatasize_plan)
 {
   deferred_flush_guard _flush_guard;
+  cubmethod::callback_rights_scope _rights_scope;
 
   unsigned int rc;
   int size, error;
@@ -1170,6 +1316,11 @@ net_client_request_with_callback (int request, char *argbuf, int argsize, char *
   if (replydatasize_plan != NULL)
     {
       *replydatasize_plan = 0;
+    }
+
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
     }
 
   if (net_Server_name[0] == '\0')
@@ -1385,8 +1536,14 @@ net_client_request_with_callback (int request, char *argbuf, int argsize, char *
 
 			if (error == NO_ERROR)
 			  {
+			    sp_depth_guard sql_guard (sp_In_sql_depth);
+			    ER_STMT_FAIL_MARK stmt_fail_saved;
+
 			    COMPARE_AND_FREE_BUFFER (methoddata, reply);
+			    /* a stored procedure may catch the errors of the SQL it runs: give the callback a scope of its own */
+			    er_stmt_fail_begin (&stmt_fail_saved);
 			    error = method_dispatch (rc, methoddata, methoddata_size);
+			    er_stmt_fail_end (&stmt_fail_saved);
 			    free_and_init (methoddata);
 			  }
 
@@ -1727,6 +1884,7 @@ net_client_request_method_callback (int request, char *argbuf, int argsize, char
 				    char **replydata_ptr, int *replydatasize_ptr)
 {
   deferred_flush_guard _flush_guard;
+  cubmethod::callback_rights_scope _rights_scope;
 
   unsigned int rc;
   int error;
@@ -1738,6 +1896,11 @@ net_client_request_method_callback (int request, char *argbuf, int argsize, char
   error = NO_ERROR;
   *replydata_ptr = NULL;
   *replydatasize_ptr = 0;
+
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
 
   if (net_Server_name[0] == '\0')
     {
@@ -1802,8 +1965,13 @@ net_client_request_method_callback (int request, char *argbuf, int argsize, char
 
 		    if (error == NO_ERROR)
 		      {
+			ER_STMT_FAIL_MARK stmt_fail_saved;
+
 			COMPARE_AND_FREE_BUFFER (methoddata, reply);
+			/* a stored procedure may catch the errors of the SQL it runs: give the callback a scope of its own */
+			er_stmt_fail_begin (&stmt_fail_saved);
 			error = method_dispatch (rc, methoddata, methoddata_size);
+			er_stmt_fail_end (&stmt_fail_saved);
 			free_and_init (methoddata);
 		      }
 
@@ -2291,6 +2459,11 @@ net_client_request_recv_copyarea (int request, char *argbuf, int argsize, char *
   int decode_endian = 1;
 
   error = NO_ERROR;
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
+
   if (net_Server_name[0] == '\0')
     {
       /* need to have a more appropriate "unexpected disconnect" message */
@@ -2479,6 +2652,11 @@ net_client_request_2recv_copyarea (int request, char *argbuf, int argsize, char 
   int packed_desc_size;
 
   error = NO_ERROR;
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
+
   if (net_Server_name[0] == '\0')
     {
       /* need to have a more appropriate "unexpected disconnect" message */
@@ -2714,6 +2892,11 @@ net_client_request_3_data_recv_copyarea (int request, char *argbuf, int argsize,
   int success;
 
   error = NO_ERROR;
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
+
   if (net_Server_name[0] == '\0')
     {
       /* need to have a more appropriate "unexpected disconnect" message */
@@ -3095,6 +3278,11 @@ net_client_request_3recv_copyarea (int request, char *argbuf, int argsize, char 
   *recvbuffer = NULL;
   *recvbuffer_size = 0;
 
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
+
   if (net_Server_name[0] == '\0')
     {
       /* need to have a more appropriate "unexpected disconnect" message */
@@ -3288,6 +3476,11 @@ net_client_request_recv_stream (int request, char *argbuf, int argsize, char *re
 
   error = NO_ERROR;
 
+  if (net_client_check_stmt_fail (request) != NO_ERROR)
+    {
+      return er_errid ();
+    }
+
   send_argsize = argsize + OR_INT_SIZE;
   recv_replybuf_size = replybuf_size + OR_INT_SIZE;
 
@@ -3454,6 +3647,8 @@ net_client_ping_server (int client_val, int *server_val, int timeout)
   error = __gv_cvar.css_receive_data_from_server_with_timeout (eid, &reply, &reply_size, timeout);
   if (error || reply == NULL)
     {
+      /* reply_buf is on this stack: do not leave it queued for a reply that may still come */
+      __gv_cvar.css_remove_receive_data_buffer (eid);
       COMPARE_AND_FREE_BUFFER (reply_buf, reply);
       error = ER_NET_SERVER_DATA_RECEIVE;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
@@ -3658,6 +3853,15 @@ end:
     {
       __gv_cvar.css_terminate (false);
     }
+#if defined(MULTI_CONN_TO_A_SERVER)
+  else
+    {
+      std::lock_guard < std::mutex > lock (g_server_name_mutex);
+
+      strcpy (g_server_host_name, net_Server_host);
+      strcpy (g_server_db_name, net_Server_name);
+    }
+#endif
 
   return error;
 }
@@ -3666,13 +3870,47 @@ end:
 int
 net_client_sub_init ()
 {
-  return __gv_cvar.css_client_sub_init (net_Server_name, net_Server_host, db_get_client_type ());
+  int error = NO_ERROR;
+
+  {
+    std::lock_guard < std::mutex > lock (g_server_name_mutex);
+
+    strcpy (net_Server_host, g_server_host_name);
+    strcpy (net_Server_name, g_server_db_name);
+  }
+
+  if (net_Server_host[0] != '\0')
+    {
+      if (net_Server_name[0] == '\0')
+	{
+	  error = ER_NET_INVALID_SERVER_NAME;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, "");
+	}
+    }
+  else
+    {
+      error = ER_NET_INVALID_HOST_NAME;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, "");
+    }
+
+  if (error == NO_ERROR)
+    {
+      error =
+	__gv_cvar.css_client_sub_init (prm_get_integer_value (PRM_ID_TCP_PORT_ID), net_Server_name, net_Server_host,
+				       db_get_client_type ());
+      if (error == ER_CSS_ALLOC)
+	{
+	  __gv_cvar.css_client_sub_terminate (false);
+	}
+    }
+
+  return error;
 }
 
 void
-net_client_sub_final ()
+net_client_sub_final (bool server_error)
 {
-  __gv_cvar.css_client_sub_terminate (net_Server_host);
+  __gv_cvar.css_client_sub_terminate (server_error);
 }
 #endif
 

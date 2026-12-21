@@ -57,6 +57,9 @@ typedef struct cub_compiled_regex cub_compiled_regex;
 #define QSTR_IS_PADDED_LENGTH(s)     (((s) == DB_TYPE_CHAR)    || ((s) == DB_TYPE_BIT))
 #define QSTR_IS_UNPADDED_LENGTH(s)   (((s) == DB_TYPE_VARCHAR) || ((s) == DB_TYPE_VARBIT))
 
+#define QSTR_IS_LOB(s)           (((s)==DB_TYPE_CLOB) || \
+                                  ((s)==DB_TYPE_BLOB))
+
 #define QSTR_NUM_BYTES(a)            (((a) + 7) / 8)
 
 #define QSTR_CHAR_COMPARE(id, string1, size1, string2, size2, ti) \
@@ -206,6 +209,8 @@ extern int db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE 
 				    TP_DOMAIN * key_domain);
 extern int db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VALUE * result,
 				  DB_DATA_STATUS * data_status);
+extern int db_string_append (DB_VALUE * string1, const DB_VALUE * string2, int *capacity, int max_size);
+extern int db_string_append_zero_bytes (DB_VALUE * string, int bytes, int *capacity, int max_size);
 extern int db_string_chr (DB_VALUE * res, DB_VALUE * dbval1, DB_VALUE * dbval2);
 extern int db_string_instr (const DB_VALUE * src_string, const DB_VALUE * sub_string, const DB_VALUE * start_pos,
 			    DB_VALUE * result);
@@ -241,6 +246,17 @@ extern int db_string_trim (const MISC_OPERAND tr_operand, const DB_VALUE * trim_
 			   DB_VALUE * trimmed_string);
 extern int db_string_pad (const MISC_OPERAND pad_operand, const DB_VALUE * src_string, const DB_VALUE * pad_length,
 			  const DB_VALUE * pad_charset, DB_VALUE * padded_string);
+extern int qstr_like_match (const char *tar, int tar_length, const char *pattern, int pattern_length,
+			    INTL_CODESET codeset, int coll_id);
+/* The matcher for a LIKE without an ESCAPE under one (codeset, collation), chosen once with
+ * qstr_like_match_resolve (): the byte-lockstep instance qstr_eval_like () would dispatch to for every call when
+ * the collation is eligible for one (the generic loop stands in for a pattern it declines), qstr_like_match ()
+ * itself otherwise.  Calling the matcher decides what qstr_like_match () decides for the same arguments; a caller
+ * that matches many strings under one collation (the page batch's LIKE leaf) skips the collation lookup, the pad
+ * character and the dispatch per call. */
+typedef int (*QSTR_LIKE_MATCH_FN) (const char *tar, int tar_length, const char *pattern, int pattern_length,
+				   INTL_CODESET codeset, int coll_id);
+extern QSTR_LIKE_MATCH_FN qstr_like_match_resolve (INTL_CODESET codeset, int coll_id);
 extern int db_string_like (const DB_VALUE * src_string, const DB_VALUE * pattern, const DB_VALUE * esc_char,
 			   int *result);
 
@@ -313,6 +329,9 @@ extern int db_sys_date_and_epoch_time (DB_VALUE * dt_dbval, DB_VALUE * ts_dbval)
 extern int db_sys_timezone (DB_VALUE * result_timezone);
 extern int db_to_char (const DB_VALUE * src_value, const DB_VALUE * format_or_length, const DB_VALUE * lang_str,
 		       DB_VALUE * result_str, const TP_DOMAIN * domain);
+extern int db_to_char_with_converter (const DB_VALUE * src_value, const DB_VALUE * format_or_length,
+				      const DB_VALUE * lang_str, DB_VALUE * result_str, const TP_DOMAIN * domain,
+				      DB_TYPE src_conv_type, TP_VALUE_CONVERTER src_conv);
 extern int db_to_date (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VALUE * date_lang,
 		       DB_VALUE * result_date);
 extern int db_to_time (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VALUE * date_lang,
@@ -341,15 +360,36 @@ extern int db_date_diff (const DB_VALUE * date_value1, const DB_VALUE * date_val
 extern int db_from_unixtime (const DB_VALUE * src_date, const DB_VALUE * format, const DB_VALUE * date_lang,
 			     DB_VALUE * result, const TP_DOMAIN * domain);
 extern int db_time_diff (const DB_VALUE * datetime_value1, const DB_VALUE * datetime_value2, DB_VALUE * result);
+extern int db_bit_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_char_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_bfile_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VALUE * result_value);
+extern int db_bfile_from_file (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_bfile_length (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_char_to_cfile (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_cfile_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value);
+extern int db_cfile_from_file (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_cfile_length (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_bit_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_blob_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VALUE * result_value);
 extern int db_blob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_blob_from_file_pending (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_blob_length (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_char_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_clob_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value);
+#if defined (SERVER_MODE) || defined (SA_MODE)
+extern int db_internal_lob_to_scalar_stream (const DB_VALUE * src_value, const DB_VALUE * codeset_value,
+					     DB_VALUE * result_value, bool * is_streamed);
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 extern int db_clob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_clob_from_file_pending (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_clob_length (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_bfile_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_bfile_to_blob_pending (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_blob_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_cfile_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_cfile_to_clob_pending (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_clob_to_cfile (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_get_date_quarter (const DB_VALUE * src_date, DB_VALUE * result);
 #if !defined (SERVER_MODE)
 extern int db_get_date_weekday (const DB_VALUE * src_date, const int type, DB_VALUE * result);
@@ -382,13 +422,14 @@ extern int db_get_like_optimization_bounds (const DB_VALUE * const pattern, DB_V
 					    const bool compute_lower_bound, const int last_safe_logical_pos);
 extern int db_like_bound (const DB_VALUE * const src_pattern, const DB_VALUE * const src_escape,
 			  DB_VALUE * const result_bound, const bool compute_lower_bound);
-extern int db_hex (const DB_VALUE * param, DB_VALUE * result);
+extern int db_hex (const DB_VALUE * param, DB_VALUE * result, DB_TYPE param_conv_type, TP_VALUE_CONVERTER param_conv);
 extern int db_uuidv4 (DB_VALUE * result);
 extern int db_uuid_bin (UUID_VERSION version, UUID_STATE * uuid_state, uint64_t epoch_ms, DB_VALUE * result);
-extern int db_ascii (const DB_VALUE * param, DB_VALUE * result);
+extern int db_ascii (const DB_VALUE * param, DB_VALUE * result, DB_TYPE param_conv_type, TP_VALUE_CONVERTER param_conv);
 extern int db_conv (const DB_VALUE * num, const DB_VALUE * from_base, const DB_VALUE * to_base, DB_VALUE * result);
 extern void init_builtin_calendar_names (LANG_LOCALE_DATA * lld);
-extern int db_value_to_enumeration_value (const DB_VALUE * src, DB_VALUE * result, const TP_DOMAIN * enum_domain);
+extern int db_value_to_enumeration_value (const DB_VALUE * src, DB_VALUE * result, const TP_DOMAIN * enum_domain,
+					  DB_TYPE src_conv_type, TP_VALUE_CONVERTER src_conv);
 extern int db_inet_aton (DB_VALUE * result_numbered_ip, const DB_VALUE * string);
 extern int db_inet_ntoa (DB_VALUE * result_ip_string, const DB_VALUE * number);
 

@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -78,11 +77,15 @@ namespace parallel_query
       }
       inline int move_top_error_message_to_this ()
       {
-	int err_id = 0;
+	auto &err_level = cuberr::context::get_thread_local_context ().get_current_error_level ();
+	if (err_level.err_id == 0)
+	  {
+	    return 0;
+	  }
 	std::lock_guard<std::mutex> lock (m_mutex);
 	m_error_messages.push_back (new cuberr::er_message (s_no_logging));
-	err_id = cuberr::context::get_thread_local_context ().get_current_error_level ().err_id;
-	m_error_messages.back()->swap (cuberr::context::get_thread_local_context ().get_current_error_level ());
+	int err_id = err_level.err_id;
+	m_error_messages.back()->swap (err_level);
 	return err_id;
       }
   };

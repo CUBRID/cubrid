@@ -33,8 +33,8 @@
 
 #include "btree.h"
 
-#include "deduplicate_key.h"
 #include "btree_sort.h"
+#include "fault_injection.h"
 #include "heap_file.h"
 #include "file_io.h"
 #include "file_manager.h"
@@ -49,6 +49,7 @@
 #include "object_representation_sr.h"
 #include "partition.h"
 #include "partition_sr.h"
+#include "porting_inline.hpp"
 #include "query_executor.h"
 #include "query_opfunc.h"
 #include "server_support.h"
@@ -79,15 +80,16 @@ struct load_args
 {				/* This structure is never written to disk; thus logical ordering of fields is ok. */
   BTID_INT *btid;
   const char *bt_name;		/* index name */
-  bool no_redo;			/* No-logging index build: its pages skip content redo logging only; all disk writes take the ordinary flush path (including DWB when enabled).  Durability is enforced by the pre-commit flush+sync gate. */
+  BT_LOAD_PAGE_LOG_MODE page_log_mode;	/* how this thread's finished pages get their content redo */
+  bool shard_put;		/* the shard workers put the leaves, with the mode bt_load_alloc_shard_load_args () derives
+				 * from page_log_mode; false: the leader puts one merged run itself */
 
   RECDES *out_recdes;		/* Pointer to current record descriptor collecting objects. */
   RECDES leaf_nleaf_recdes;	/* Record descriptor used for leaf and non-leaf records. */
   RECDES ovf_recdes;		/* Record descriptor used for overflow OID's records. */
   char *new_pos;		/* Current pointer in record being built. */
-  DB_VALUE current_key;		/* Current key value */
-  int max_key_size;		/* The maximum key size encountered so far; used for string types */
-  int cur_key_len;		/* The length of the current key */
+  BTREE_KEY cur_key;		/* Key of the leaf record being collected; owns its bytes */
+  BTREE_KEY nleaf_key;		/* Scratch for the non-leaf separator image; owns its bytes */
 
   /* Linked list variables */
   BTREE_NODE *push_list;
@@ -113,6 +115,7 @@ struct load_args
   PGSLOTID last_leaf_insert_slotid;	/* Slotid of last inserted leaf record. */
 
   VPID vpid_first_leaf;
+  VPID vpid_last_leaf;
 
   /* CBRD-24094: directory (OID-ordered) overflow chain directory build state. */
   bool ovf_dir;			/* Build overflow chains in the directory format (non-unique indexes). */
@@ -122,30 +125,25 @@ struct load_args
   int ovf_dir_count;
   int ovf_dir_capacity;
   /*
-   * The fields below were added for the no-logging index build (loaddb --no-logging-index, i.e. no_redo == true with
-   * a parallel shard build).  An ordinary CREATE INDEX still maintains some of them, but only as write-only
-   * bookkeeping: it leaves provider == NULL, worker_idx == -1, new_page_fn == bt_load_new_page_serial and
-   * px_outcome == BT_PX_NOT_ATTEMPTED, keeps the vacuum_* queue empty (a worker_idx < 0 caller appends its
-   * notification directly instead of queueing it), and never has the report_* values consumed, because only
-   * bt_load_px_join_finalize () reads them.  Code that runs on both paths must therefore not depend on any of these
-   * carrying a meaningful value.
+   * The fields below serve the parallel shard build (shard_put).  An ordinary CREATE INDEX
+   * still maintains some of them, but only as write-only bookkeeping: it leaves provider == NULL, worker_idx == -1,
+   * new_page_fn == bt_load_new_page_serial and px_outcome == BT_PX_NOT_ATTEMPTED, and never has the report_* values
+   * consumed, because only bt_load_px_join_finalize () reads them.  Code that runs on both paths must therefore not
+   * depend on any of these carrying a meaningful value.
    */
 
   /* Build transaction's MVCCID, captured before the sort.  Only asserted non-null (SERVER_MODE), on both paths;
    * it exists because shard workers put records under the leader's transaction descriptor. */
   MVCCID build_mvccid;
 
-  /* MVCC vacuum notifications queued by a shard worker (worker_idx >= 0), which shares the leader's transaction
-   * descriptor and therefore cannot append to its log stream itself; the leader drains them after the join.  The
-   * transaction thread (worker_idx < 0) appends directly, so on the ordinary path this queue stays empty. */
-  BT_LOAD_VACUUM_ITEM *vacuum_items;
-  size_t vacuum_count;
-  size_t vacuum_capacity;
-  size_t vacuum_payload_size;
-
   SORT_ARGS *sort_args;		/* Leader's sort arguments; read by the parallel join to build the non-leaf levels. */
   BT_LOAD_PROVIDER *provider;	/* Shared page provider of the parallel build; NULL on the ordinary path. */
   int worker_idx;		/* Shard index of this worker; -1 for the transaction thread (serial or px leader). */
+  /* Vacuum notifications a shard worker made and has not mailed yet: a chain through LOG_PRIOR_NODE.next, oldest
+   * first, mailed as one when it reaches BT_LOAD_MAIL_CHAIN records and when the worker ends. */
+  LOG_PRIOR_NODE *mail_chain;
+  LOG_PRIOR_NODE *mail_chain_tail;
+  int mail_chain_count;
   BT_LOAD_NEW_PAGE_FUNC new_page_fn;	/* Page source: serial allocation, provider pool, or the leader's inline pool. */
   BT_LOAD_PX_OUTCOME px_outcome;	/* Why the parallel build was skipped, or that it ran. */
 
@@ -163,6 +161,17 @@ struct load_args
 };
 #define BT_LOAD_POOL_SPAN_NPAGES 64
 #define BT_LOAD_OVF_REFILL_NPAGES 256
+
+/* er_message keeps a reference to its logging flag; the provider's kept error never logs. */
+static const bool bt_load_er_message_logging = false;
+
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+/* FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD: the last leaf that a no-logging build left dirty for its gate, as
+ * volid << 32 | pageid, or -1 */
+/* *INDENT-OFF* */
+static std::atomic<std::int64_t> bt_load_Fi_left_page (-1);
+/* *INDENT-ON* */
+#endif /* !NDEBUG && SERVER_MODE */
 
 typedef enum bt_load_slot_state
 {
@@ -213,6 +222,18 @@ struct bt_load_vpid_pool
 };
 // *INDENT-ON*
 
+/* A log record a shard worker made for the leader to append: the content redo of a finished page (vpid set, one
+ * record), or a chain of vacuum notifications (vpid NULL, linked through LOG_PRIOR_NODE.next) */
+typedef struct bt_load_mail BT_LOAD_MAIL;
+struct bt_load_mail
+{
+  VPID vpid;
+  LOG_PRIOR_NODE *node;
+};
+#define BT_LOAD_MAIL_PER_WORKER 4	/* mailbox capacity per shard worker */
+#define BT_LOAD_MAIL_BATCH 16	/* mails the leader takes out per visit */
+#define BT_LOAD_MAIL_CHAIN 256	/* notifications a shard worker mails as one chain */
+
 typedef struct bt_load_worker_slot BT_LOAD_WORKER_SLOT;
 struct bt_load_worker_slot
 {
@@ -238,7 +259,14 @@ struct bt_load_provider
   pthread_mutex_t mtx;
   pthread_cond_t *cond_worker;
   pthread_cond_t cond_main;
+  pthread_cond_t cond_mail;	/* the workers waiting on a full mailbox (bt_load_provider_post_mail ()) */
   int first_error;
+    cuberr::er_message * first_error_msg;	/* Error context of the worker whose failure set first_error; the leader takes
+						 * it once every worker is done. */
+  BT_LOAD_MAIL *mails;		/* ring of records waiting for the leader (BT_LOAD_LOG_BY_LEADER) */
+  int mail_capacity;
+  int mail_head;
+  int mail_count;
   BT_LOAD_SPAN *main_inline_spans;
   BT_LOAD_SPAN *main_inline_current;
   BT_LOAD_SPAN *ovf_inline_spans;
@@ -269,9 +297,8 @@ struct btree_scan_partition_info
 class index_builder_loader_context : public cubthread::entry_manager
 {
   public:
-    std::atomic_bool m_has_error;
-    std::atomic<std::uint64_t> m_tasks_executed;
-    int m_error_code;
+    std::atomic_bool m_has_error;			/* set by a failed task; cleared only when the build starts */
+    std::atomic<std::uint64_t> m_tasks_executed;	/* a failed task sets m_has_error before it adds itself here */
     const TP_DOMAIN *m_key_type;
     css_conn_entry *m_conn;
 
@@ -330,8 +357,20 @@ static PAGE_PTR btree_connect_page (THREAD_ENTRY * thread_p, DB_VALUE * key, int
 				    LOAD_ARGS * load_args, int node_level);
 static int btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls, int n_oids, int n_keys);
 
-static int btree_log_page (THREAD_ENTRY * thread_p, VFID * vfid, PAGE_PTR page_ptr, bool no_redo,
-			   bool flush_after_unfix);
+static int btree_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID * vfid, PAGE_PTR page_ptr,
+			   BT_LOAD_PAGE_LOG_MODE mode);
+static int bt_load_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID * vfid, PAGE_PTR page_ptr,
+			     BT_LOAD_PAGE_LOG_MODE mode, LOG_RCVINDEX rcvindex, int offset, int length);
+static bool bt_load_fi_leave_page_dirty (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr);
+static void bt_load_fi_hold_write_of_left_page (THREAD_ENTRY * thread_p);
+static LOG_PRIOR_NODE *bt_load_make_log_record (THREAD_ENTRY * thread_p, LOG_RECTYPE rectype, LOG_RCVINDEX rcvindex,
+						VFID * vfid, PAGE_PTR page_ptr, int offset, int length,
+						const char *data);
+static int bt_load_provider_post_mail (BT_LOAD_PROVIDER * provider, const VPID * vpid, LOG_PRIOR_NODE * node);
+static int bt_load_provider_drain_mail (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provider);
+static void bt_load_provider_fail_locked (BT_LOAD_PROVIDER * provider, int error);
+static void bt_load_free_prior_chain (LOG_PRIOR_NODE * node);
+static int bt_load_mail_chain_flush (LOAD_ARGS * load_args);
 static int btree_load_new_page (THREAD_ENTRY * thread_p, const BTID * btid, BTREE_NODE_HEADER * header, int node_level,
 				VPID * vpid_new, PAGE_PTR * page_new, bool ovf_dir);
 static int bt_load_new_page_serial (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, BTREE_NODE_HEADER * header,
@@ -345,18 +384,17 @@ static int bt_load_new_page_main_inline (THREAD_ENTRY * thread_p, LOAD_ARGS * lo
 static int bt_load_capture_ovf_dir_entry (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, const OID * first_oid);
 static int bt_load_finalize_ovf_dir (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args);
 static PAGE_PTR btree_proceed_leaf (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args);
-static int btree_first_oid (THREAD_ENTRY * thread_p, DB_VALUE * this_key, OID * class_oid, OID * first_oid,
+static int btree_first_oid (THREAD_ENTRY * thread_p, const BTREE_KEY * key, OID * class_oid, OID * first_oid,
 			    MVCC_REC_HEADER * p_mvcc_rec_header, LOAD_ARGS * load_args);
 static int btree_construct_leafs (THREAD_ENTRY * thread_p, const RECDES * in_recdes, void *arg);
-static int bt_load_write_record (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, void *node_rec, DB_VALUE * key,
-				 BTREE_NODE_TYPE node_type, int key_type, int key_len, OID * class_oid, OID * oid,
-				 BTREE_MVCC_INFO * mvcc_info, RECDES * rec);
+static int bt_load_write_record (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, void *node_rec,
+				 const BTREE_KEY * key, BTREE_NODE_TYPE node_type, int key_type, OID * class_oid,
+				 OID * oid, BTREE_MVCC_INFO * mvcc_info, RECDES * rec);
 static int btree_get_value_from_leaf_slot (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR leaf_ptr,
 					   int slot_id, DB_VALUE * key, bool * clear_key);
 static int btree_index_sort (THREAD_ENTRY * thread_p, SORT_ARGS * sort_args, BTSORT_PUT_FUNC * out_func,
 			     void *out_args);
 static BTSORT_STATUS btree_sort_get_next (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg);
-static int compare_driver (const void *first, const void *second, void *arg);
 static int list_add (BTREE_NODE ** list, VPID * pageid);
 static void list_remove_first (BTREE_NODE ** list);
 static void list_clear (BTREE_NODE * list);
@@ -389,6 +427,8 @@ typedef struct
   MVCC_REC_HEADER mvcc_header;
 
   DB_VALUE this_key;		/* Key value in this sorted item (specified with in_recdes) */
+  BTREE_KEY key;		/* Key of this sorted item; borrowed from in_recdes */
+
   BTREE_MVCC_INFO mvcc_info;
   bool is_btree_ops_log;
 
@@ -400,7 +440,7 @@ typedef struct
 static int bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has_null, OID * rec_oid,
 				      MVCC_REC_HEADER * mvcc_header, DB_VALUE * dbvalue_ptr, int key_len,
 				      int cur_class, bool is_btree_ops_log);
-static int bt_load_get_buf_from_record (RECDES * recdes, LOAD_ARGS * load_args, S_PARAM_ST * pparam, bool copy);
+static int bt_load_get_buf_from_record (RECDES * recdes, LOAD_ARGS * load_args, S_PARAM_ST * pparam);
 static int bt_load_get_first_leaf_page_and_init_args (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args,
 						      S_PARAM_ST * pparam);
 static int bt_load_make_new_record_on_leaf_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, S_PARAM_ST * pparam,
@@ -411,8 +451,216 @@ static int bt_load_add_same_key_to_record (THREAD_ENTRY * thread_p, LOAD_ARGS * 
 					   int *sp_success);
 static int bt_load_notify_to_vacuum (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, S_PARAM_ST * pparam,
 				     char **notify_vacuum_rv_data, char *notify_vacuum_rv_data_bufalign);
-static int bt_load_append_vacuum_notifications (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args);
-static void bt_load_clear_vacuum_notifications (LOAD_ARGS * load_args);
+
+static void bt_load_key_clear (BTREE_KEY * key);
+static void bt_load_clear_keys (LOAD_ARGS * load_args);
+static void bt_load_key_borrow (BTREE_KEY * key, TP_DOMAIN * domain, const char *data, int length);
+static int bt_load_key_reserve (BTREE_KEY * key, int length);
+static int bt_load_key_assign (BTREE_KEY * dst, const BTREE_KEY * src);
+static int bt_load_key_from_value (BTREE_KEY * dst, DB_VALUE * value);
+static int bt_load_key_to_value (const BTREE_KEY * key, DB_VALUE * value, bool copy);
+static int bt_load_decode_key (S_PARAM_ST * pparam);
+
+/*
+ * The key helpers of the index build: a key travels through the build as a BTREE_KEY and becomes a
+ * DB_VALUE only where a value is needed.
+ */
+
+/*
+ * bt_load_key_clear () - Drop the key and, for a BTREE_KEY_COPY key, its storage
+ *   key(in/out):
+ */
+static void
+bt_load_key_clear (BTREE_KEY * key)
+{
+  if (key->mode == BTREE_KEY_COPY && key->storage != NULL)
+    {
+      free_and_init (key->storage);
+    }
+  key->capacity = 0;
+  key->data = NULL;
+  key->length = 0;
+}
+
+/*
+ * bt_load_clear_keys () - Clear both keys a LOAD_ARGS owns
+ *   load_args(in/out):
+ */
+static void
+bt_load_clear_keys (LOAD_ARGS * load_args)
+{
+  bt_load_key_clear (&load_args->cur_key);
+  bt_load_key_clear (&load_args->nleaf_key);
+}
+
+/*
+ * bt_load_key_borrow () - Start a key on bytes someone else owns
+ *   key(out):
+ *   domain(in): the domain the key was written with
+ *   data(in): index_writeval () output; its owner must keep it alive for as long as the image is used
+ *   length(in): its byte length
+ */
+static void
+bt_load_key_borrow (BTREE_KEY * key, TP_DOMAIN * domain, const char *data, int length)
+{
+  assert (data != NULL && length > 0);
+
+  key->domain = domain;
+  key->data = data;
+  key->length = length;
+  key->mode = BTREE_KEY_PEEK;
+  key->storage = NULL;
+  key->capacity = 0;
+}
+
+/*
+ * bt_load_key_reserve () - Make a key's storage hold at least length bytes
+ *   return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ *   key(in/out): a BTREE_KEY_COPY key
+ *   length(in):
+ *
+ * Note: Must stay a plain malloc: a shard's LOAD_ARGS is allocated in one thread and freed in another, so no thread
+ * private heap may be used, and os_realloc () leaves the resource tracker unaware of the block os_free () asks about.
+ */
+static int
+bt_load_key_reserve (BTREE_KEY * key, int length)
+{
+  char *storage;
+
+  assert (key->mode == BTREE_KEY_COPY);
+
+  if (key->capacity >= length)
+    {
+      return NO_ERROR;
+    }
+
+  storage = (char *) malloc ((size_t) length);
+  if (storage == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  if (key->storage != NULL)
+    {
+      key->data = NULL;
+      key->length = 0;
+      free_and_init (key->storage);
+    }
+
+  key->storage = storage;
+  key->capacity = length;
+
+  return NO_ERROR;
+}
+
+/*
+ * bt_load_key_assign () - Copy the key another key holds
+ *   return: NO_ERROR or error code
+ *   dst(in/out): a BTREE_KEY_COPY key; it takes its own copy of the bytes
+ *   src(in):
+ */
+static int
+bt_load_key_assign (BTREE_KEY * dst, const BTREE_KEY * src)
+{
+  int error;
+
+  assert (dst->mode == BTREE_KEY_COPY);
+  assert (dst->domain == src->domain);
+  assert (src->data != NULL && src->length > 0);
+
+  error = bt_load_key_reserve (dst, src->length);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  memcpy (dst->storage, src->data, (size_t) src->length);
+  dst->data = dst->storage;
+  dst->length = src->length;
+
+  return NO_ERROR;
+}
+
+/*
+ * bt_load_key_from_value () - Encode a value into a key
+ *   return: NO_ERROR or error code
+ *   dst(in/out): a BTREE_KEY_COPY key; the value is written with index_writeval () of dst->domain
+ *   value(in):
+ */
+static int
+bt_load_key_from_value (BTREE_KEY * dst, DB_VALUE * value)
+{
+  OR_BUF buf;
+  int length, error;
+
+  assert (dst->mode == BTREE_KEY_COPY);
+  assert (value != NULL && !DB_IS_NULL (value));
+
+  length = dst->domain->type->get_index_size_of_value (value);
+  if (length <= 0)
+    {
+      assert_release (false);
+      return ER_FAILED;
+    }
+
+  error = bt_load_key_reserve (dst, length);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  or_init (&buf, dst->storage, dst->capacity);
+
+  error = dst->domain->type->index_writeval (&buf, value);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  dst->data = dst->storage;
+  dst->length = CAST_BUFLEN (buf.ptr - buf.buffer);
+  assert (dst->length == length);
+
+  return NO_ERROR;
+}
+
+/*
+ * bt_load_key_to_value () - Read the value a key encodes
+ *   return: NO_ERROR or error code
+ *   key(in):
+ *   value(out): the caller clears it; with copy false it points into the key and must not outlive it
+ *   copy(in): whether the value takes its own copy of a string or of a multi-column key
+ */
+static int
+bt_load_key_to_value (const BTREE_KEY * key, DB_VALUE * value, bool copy)
+{
+  OR_BUF buf;
+  int size = -1;
+
+  /* index_readval () would walk the image to measure a multi-column key; the length is already known here */
+  if (TP_DOMAIN_TYPE (key->domain) == DB_TYPE_MIDXKEY)
+    {
+      size = key->length;
+    }
+  or_init (&buf, CONST_CAST (char *, key->data), key->length);
+
+  return key->domain->type->index_readval (&buf, value, key->domain, size, copy, NULL, 0);
+}
+
+/*
+ * bt_load_decode_key () - Give a sorted item its key as a value
+ *   return: NO_ERROR or error code
+ *   pparam(in/out):
+ *
+ * Note: this_key may already hold a key, and has to be cleared before it is written again.
+ */
+static int
+bt_load_decode_key (S_PARAM_ST * pparam)
+{
+  pr_clear_value (&pparam->this_key);
+
+  return bt_load_key_to_value (&pparam->key, &pparam->this_key, false);
+}
 
 /*
  * btree_get_node_header () -
@@ -1092,6 +1340,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   OID *notification_class_oid;
   bool is_sysop_started = false;
   bool built_nonempty_tree = false;
+  bool is_no_logging_build_registered = false;	/* holds a logpb_no_logging_index_build_begin () slot */
 
   /* Check for robustness */
   if (!btid || !hfids || !class_oids || !attr_ids || !key_type)
@@ -1115,6 +1364,9 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   load_args->build_mvccid = MVCCID_NULL;
   load_args->provider = NULL;
   load_args->worker_idx = -1;
+  load_args->mail_chain = NULL;
+  load_args->mail_chain_tail = NULL;
+  load_args->mail_chain_count = 0;
   load_args->new_page_fn = bt_load_new_page_serial;
   load_args->px_outcome = BT_PX_NOT_ATTEMPTED;
   load_args->sort_args = sort_args;
@@ -1127,24 +1379,56 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   load_args->report_published = false;
   VPID_SET_NULL (&load_args->report_first_leaf_vpid);
   VPID_SET_NULL (&load_args->report_last_leaf_vpid);
-  load_args->vacuum_items = NULL;
-  load_args->vacuum_count = 0;
-  load_args->vacuum_capacity = 0;
+  VPID_SET_NULL (&load_args->vpid_last_leaf);
 #if defined (SERVER_MODE)
-  load_args->no_redo = eligible_no_redo;
+  /* A no-logging build and the page copy of an online backup never overlap: while a backup waits for the registered
+   * builds or copies pages, build with logging instead, and a backup that is about to copy waits only for the builds
+   * already registered (see logpb_backup ()). */
+  if (eligible_no_redo)
+    {
+      if (logpb_no_logging_index_build_begin ())
+	{
+	  is_no_logging_build_registered = true;
+
+	  {
+	    /* lets a test request an online backup while a registered build has not written its pages */
+	    int hold_seconds = 20;
+	    (void) FI_TEST_ARG (thread_p, FI_TEST_BTREE_LOAD_NO_LOGGING_HOLD, &hold_seconds, FI_INIT_STATE);
+	  }
+	}
+      else
+	{
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_BT_LOAD_NO_LOGGING_DURING_BACKUP, 1, bt_name);
+	  er_clear ();
+	  eligible_no_redo = false;
+	}
+    }
+  /* The no-logging build writes no content redo at all; a logged build lets the shard workers put the leaves and
+   * mails their content redo to the leader, unless index_build_parallel_leaf is off. */
+  if (eligible_no_redo)
+    {
+      load_args->page_log_mode = BT_LOAD_LOG_NO_REDO;
+      load_args->shard_put = true;
+    }
+  else
+    {
+      load_args->page_log_mode = BT_LOAD_LOG_INLINE;
+      load_args->shard_put = prm_get_bool_value (PRM_ID_INDEX_BUILD_PARALLEL_LEAF);
+    }
   /* Do NOT open a build sysop here. For SERVER_MODE, the topop rmutex must not be held across
    * btree_index_sort()'s parallel in-phase sort: px workers share this transaction's tdes and briefly
-   * lock_topop() it themselves (e.g. disk_reserve_sectors() -> log_sysop_start() while creating their
-   * per-worker temp files); if the main thread already holds the rmutex from here, every worker blocks
-   * on it while the main thread blocks on BTSORT_WAIT_PARALLEL waiting for those same workers -- deadlock.
+   * lock_topop() it themselves whenever they open a system operation (before CBRD-27562 this included
+   * disk_reserve_sectors() while creating their per-worker temp files); if the main thread already holds the
+   * rmutex from here, every worker blocks on it while the main thread blocks on BTSORT_WAIT_PARALLEL waiting for
+   * those same workers -- deadlock.
    * The real build sysop for logged paths is opened deeper -- either by btree_sort()'s
    * single-process branch or by btsort_merge_run_for_parallel_index_leaf_build()'s legacy branch
    * -- always after the parallel wait has already returned, and is picked up below via
    * log_check_system_op_is_started() once btree_index_sort() completes. */
 #else
-  load_args->no_redo = false;
+  load_args->page_log_mode = BT_LOAD_LOG_INLINE;
+  load_args->shard_put = false;
 #endif
-  load_args->vacuum_payload_size = 0;
 
   /*
    * Start a TOP SYSTEM OPERATION.
@@ -1172,8 +1456,6 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   btid_int.key_type = key_type;
   VFID_SET_NULL (&btid_int.ovfid);
   btid_int.rev_level = BTREE_CURRENT_REV_LEVEL;
-  /* support for SUPPORT_DEDUPLICATE_KEY_MODE */
-  btid_int.deduplicate_key_idx = dk_get_deduplicate_key_position (n_attrs, attr_ids, func_attr_index_start);
 
   COPY_OID (&btid_int.topclass_oid, &class_oids[0]);
 
@@ -1187,6 +1469,9 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   btid_int.copy_buf_len = 0;
 
   btid_int.nonleaf_key_type = btree_generate_prefix_domain (&btid_int);
+
+  BTREE_KEY_INIT (&load_args->cur_key, btid_int.key_type);
+  BTREE_KEY_INIT (&load_args->nleaf_key, btid_int.nonleaf_key_type);
 
   /* Initialize the fields of sorting argument structures */
   sort_args->oldest_visible_mvccid = log_Gl.mvcc_table.get_global_oldest_visible ();
@@ -1281,7 +1566,6 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   /** Initialize the fields of loading argument structures **/
   load_args->btid = &btid_int;
   load_args->bt_name = bt_name;
-  db_make_null (&load_args->current_key);
   VPID_SET_NULL (&load_args->nleaf.vpid);
   load_args->nleaf.pgptr = NULL;
   VPID_SET_NULL (&load_args->leaf.vpid);
@@ -1340,30 +1624,22 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       goto error;
     }
 #if defined (SERVER_MODE) && !defined (NDEBUG)
-  /* no-redo builds are restricted to genuinely parallel construction, so no_redo can never be true together
-   * with px_outcome == BT_PX_NOT_ATTEMPTED -- both demotion points (btree_sort()'s single-process branch
-   * and btsort_px_construct_index_leaf()'s n_shards < 2 fallback) clear no_redo before returning
-   * BT_PX_NOT_ATTEMPTED. Whenever no_redo is (still) true here, the build sysop was already committed or
-   * aborted deep inside the parallel path, so no open sysop should remain at this level. */
-  assert (!load_args->no_redo || load_args->px_outcome != BT_PX_NOT_ATTEMPTED);
-  assert (!load_args->no_redo || tdes == NULL || tdes->topops.last < 0);
+  /* A shard-put build either ran (px_outcome != BT_PX_NOT_ATTEMPTED) or was demoted to the serial put before any
+   * content page was written (btree_sort ()'s single-process branch and btsort_px_construct_index_leaf ()'s
+   * n_shards < 2 fallback). When it ran, its build sysop was already committed or aborted deep inside the parallel
+   * path, so no open sysop should remain at this level. */
+  assert (!bt_load_parallel_enabled (load_args) || load_args->px_outcome != BT_PX_NOT_ATTEMPTED);
+  assert (!bt_load_parallel_enabled (load_args) || tdes == NULL || tdes->topops.last < 0);
 #endif
 
 #if defined (SERVER_MODE)
-  if (!load_args->no_redo || load_args->px_outcome == BT_PX_NOT_ATTEMPTED)
+  if (!bt_load_parallel_enabled (load_args) || load_args->px_outcome == BT_PX_NOT_ATTEMPTED)
     {
-      /* Legacy (fully logged) builds leave a build sysop for this layer to attach. Genuinely parallel
-       * no-redo builds already committed their own sysop deep inside btree_index_sort() and leave none open
-       * here. */
+      /* Legacy (fully logged) builds leave a build sysop for this layer to attach. Shard-put builds already
+       * committed their own sysop deep inside btree_index_sort() and leave none open here. */
       is_sysop_started = log_check_system_op_is_started (thread_p);
     }
 #endif /* SERVER_MODE */
-
-  if (bt_load_append_vacuum_notifications (thread_p, load_args) != NO_ERROR)
-    {
-      goto error;
-    }
-  bt_load_clear_vacuum_notifications (load_args);
 
 #if !defined (SERVER_MODE)
   bt_load_heap_scancache_end_for_attrinfo (thread_p, sort_args, NULL, NULL);
@@ -1387,7 +1663,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       os_free_and_init (load_args->leaf_nleaf_recdes.data);
       os_free_and_init (load_args->ovf_recdes.data);
       free_and_init (load_args->ovf_dir_entries);
-      pr_clear_value (&load_args->current_key);
+      bt_load_clear_keys (load_args);
 #if !defined(NDEBUG)
       (void) btree_verify_tree (thread_p, &class_oids[0], &btid_int, bt_name);
 #endif
@@ -1430,7 +1706,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       os_free_and_init (load_args->leaf_nleaf_recdes.data);
       os_free_and_init (load_args->ovf_recdes.data);
       free_and_init (load_args->ovf_dir_entries);
-      pr_clear_value (&load_args->current_key);
+      bt_load_clear_keys (load_args);
 
       if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
 	{
@@ -1444,11 +1720,10 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
     }
   else
     {
-      /* no-redo builds are restricted to genuinely parallel construction. An empty build (no leaves at all)
-       * can only reach here via the serial/legacy path -- btree_sort()'s single-process branch or
-       * btsort_px_construct_index_leaf()'s n_shards < 2 fallback -- both of which demote
-       * load_args->no_redo to false before any content page (or lack thereof) is decided here. */
-      assert (!load_args->no_redo);
+      /* An empty build (no leaves at all) can only reach here via the serial path -- btree_sort()'s single-process
+       * branch or btsort_px_construct_index_leaf()'s n_shards < 2 fallback -- both of which demote the build to
+       * the fully logged serial put before any content page (or lack thereof) is decided here. */
+      assert (!bt_load_parallel_enabled (load_args));
       if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
 	{
 	  _er_log_debug (ARG_FILE_LINE, "DEBUG_BTREE: load didn't build any leaves btid (%d, (%d, %d)).",
@@ -1461,11 +1736,11 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       os_free_and_init (load_args->leaf_nleaf_recdes.data);
       os_free_and_init (load_args->ovf_recdes.data);
       free_and_init (load_args->ovf_dir_entries);
-      pr_clear_value (&load_args->current_key);
+      bt_load_clear_keys (load_args);
 
       BTID_SET_NULL (btid);
       if (xbtree_add_index (thread_p, btid, key_type, &class_oids[0], attr_ids[0], unique_pk, sort_args->n_oids,
-			    sort_args->n_nulls, load_args->n_keys, btid_int.deduplicate_key_idx) == NULL)
+			    sort_args->n_nulls, load_args->n_keys) == NULL)
 	{
 	  goto error;
 	}
@@ -1485,19 +1760,21 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       BTREE_SET_CREATED_OVERFLOW_KEY_NOTIFICATION (thread_p, NULL, NULL, notification_class_oid, btid, bt_name);
     }
 
-  if (load_args->no_redo)
+  if (bt_load_is_no_logging (load_args))
     {
       /*
        * Durability barrier.  The leaf, non-leaf and overflow pages this build produced were only marked dirty
        * (btree_log_page () skipped their content redo), so before the barrier record
        * (RVBT_NO_LOGGING_INDEX_DURABLE) and the eventual commit can become durable, every one of them must
        * actually be ON DISK.  The sticky root is the one exception: btree_build_nleafs () publishes its final
-       * copy through WAL (btree_log_page () with no_redo == false), so recovery can always rebuild that page.
+       * copy through WAL (btree_log_page () with BT_LOAD_LOG_INLINE), so recovery can always rebuild that page.
        *
        * Flush the whole buffer pool, then synchronize every permanent volume (which also
        * drains the DWB when enabled).  A loaddb-only build has no concurrent traffic to
        * shield, so the global gate is the simplest correct form; most of those pages were
        * already written through right after their unfix, so the residue here is small.
+       * The pool flush also waits for a page that another thread (a checkpoint, the flush daemon) is writing:
+       * that page is not dirty any more, and without the DWB its write can still be on the way to the disk.
        * The order is: pool flush first, DWB drain + fsync second, barrier record append only after success.
        *
        * The barrier is appended as a commit-time postpone instead of a plain redo record, so that
@@ -1505,7 +1782,8 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
        * sysop region that was rolled back, and log_sysop_attach_to_outer () below hands this one
        * to the outer transaction's postpone list.
        */
-      if (pgbuf_flush_all (thread_p, NULL_VOLID) != NO_ERROR)
+      bt_load_fi_hold_write_of_left_page (thread_p);
+      if (pgbuf_flush_all_and_wait_ongoing_writes (thread_p, NULL_VOLID) != NO_ERROR)
 	{
 	  goto error;
 	}
@@ -1514,14 +1792,20 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 	  goto error;
 	}
     }
-  /* built_nonempty_tree is redundant here -- the empty-index path asserts !no_redo above, because both demotion
-   * points clear no_redo before it can be reached -- but it is kept so that a build with no leaves at all can never
-   * leave a barrier behind for recovery to trip over. */
-  if (load_args->no_redo && built_nonempty_tree)
+  /* built_nonempty_tree is redundant here -- the empty-index path asserts the serial put above, because both
+   * demotion points clear the no-redo mode before it can be reached -- but it is kept so that a build with no
+   * leaves at all can never leave a barrier behind for recovery to trip over. */
+  if (bt_load_is_no_logging (load_args) && built_nonempty_tree)
     {
       LOG_DATA_ADDR addr = { NULL, NULL, 0 };
 
       log_append_postpone (thread_p, RVBT_NO_LOGGING_INDEX_DURABLE, &addr, 0, NULL);
+    }
+  if (is_no_logging_build_registered)
+    {
+      /* the pages written without logging are on disk and the barrier above covers them: a backup may copy them */
+      logpb_no_logging_index_build_end ();
+      is_no_logging_build_registered = false;
     }
 
   bt_load_clear_pred_and_unpack (thread_p, sort_args, func_unpack_info);
@@ -1551,6 +1835,12 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 
 error:
 
+  if (er_errid () == NO_ERROR)
+    {
+      /* some failures of the build return an error code without setting an error; the caller expects one */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
+    }
+
   if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
     {
       _er_log_debug (ARG_FILE_LINE, "BTREE_DEBUG: load aborted index btid(%d, (%d, %d)).",
@@ -1575,8 +1865,7 @@ error:
       os_free_and_init (load_args->ovf_recdes.data);
     }
   free_and_init (load_args->ovf_dir_entries);
-  pr_clear_value (&load_args->current_key);
-  bt_load_clear_vacuum_notifications (load_args);
+  bt_load_clear_keys (load_args);
 
   pgbuf_unfix_and_init_after_check (thread_p, load_args->leaf.pgptr);
   pgbuf_unfix_and_init_after_check (thread_p, load_args->ovf.pgptr);
@@ -1600,6 +1889,11 @@ error:
   if (is_sysop_started)
     {
       log_sysop_abort (thread_p);
+    }
+
+  if (is_no_logging_build_registered)
+    {
+      logpb_no_logging_index_build_end ();
     }
 
   return NULL;
@@ -1636,8 +1930,9 @@ btree_save_last_leafrec (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
       assert (slotid > 0);
 
       /* Save the current overflow page */
-      ret = btree_log_page (thread_p, &load_args->btid->sys_btid->vfid, load_args->ovf.pgptr, load_args->no_redo,
-			    load_args->provider != NULL);
+      ret =
+	btree_log_page (thread_p, load_args, &load_args->btid->sys_btid->vfid, load_args->ovf.pgptr,
+			load_args->page_log_mode);
       load_args->ovf.pgptr = NULL;
       if (ret != NO_ERROR)
 	{
@@ -1676,7 +1971,7 @@ btree_save_last_leafrec (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
   assert (slotid > 0);
 
   /* Update the node header information for this record */
-  if (load_args->cur_key_len >= BTREE_MAX_KEYLEN_INPAGE)
+  if (load_args->cur_key.length >= BTREE_MAX_KEYLEN_INPAGE)
     {
       if (load_args->leaf.hdr.max_key_len < DISK_VPID_SIZE)
 	{
@@ -1685,9 +1980,9 @@ btree_save_last_leafrec (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
     }
   else
     {
-      if (load_args->leaf.hdr.max_key_len < load_args->cur_key_len)
+      if (load_args->leaf.hdr.max_key_len < load_args->cur_key.length)
 	{
-	  load_args->leaf.hdr.max_key_len = load_args->cur_key_len;
+	  load_args->leaf.hdr.max_key_len = load_args->cur_key.length;
 	}
     }
   load_args->report_local_max_key_len =
@@ -1703,13 +1998,15 @@ btree_save_last_leafrec (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
   *header = load_args->leaf.hdr;
 
   /* Save the current leaf page */
-  ret = btree_log_page (thread_p, &load_args->btid->sys_btid->vfid, load_args->leaf.pgptr, load_args->no_redo,
-			load_args->provider != NULL);
+  ret =
+    btree_log_page (thread_p, load_args, &load_args->btid->sys_btid->vfid, load_args->leaf.pgptr,
+		    load_args->page_log_mode);
   load_args->leaf.pgptr = NULL;
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
     }
+  load_args->vpid_last_leaf = load_args->leaf.vpid;
 
   return ret;
 
@@ -1757,7 +2054,12 @@ btree_connect_page (THREAD_ENTRY * thread_p, DB_VALUE * key, int max_key_len, VP
   cur_maxspace = spage_max_space_for_new_record (thread_p, load_args->nleaf.pgptr);
 
   nleaf_rec.pnt = *pageid;
-  key_len = btree_get_disk_size_of_key (key);
+
+  if (bt_load_key_from_value (&load_args->nleaf_key, key) != NO_ERROR)
+    {
+      return NULL;
+    }
+  key_len = load_args->nleaf_key.length;
   if (key_len < BTREE_MAX_KEYLEN_INPAGE)
     {
       nleaf_rec.key_len = key_len;
@@ -1777,7 +2079,7 @@ btree_connect_page (THREAD_ENTRY * thread_p, DB_VALUE * key, int max_key_len, VP
 	}
     }
 
-  if (bt_load_write_record (thread_p, load_args, &nleaf_rec, key, BTREE_NON_LEAF_NODE, key_type, key_len,
+  if (bt_load_write_record (thread_p, load_args, &nleaf_rec, &load_args->nleaf_key, BTREE_NON_LEAF_NODE, key_type,
 			    NULL, NULL, NULL, &load_args->leaf_nleaf_recdes) != NO_ERROR)
     {
       return NULL;
@@ -1799,8 +2101,9 @@ btree_connect_page (THREAD_ENTRY * thread_p, DB_VALUE * key, int max_key_len, VP
       *header = load_args->nleaf.hdr;
 
       /* Flush the current non-leaf page */
-      if (btree_log_page (thread_p, &load_args->btid->sys_btid->vfid, load_args->nleaf.pgptr, load_args->no_redo,
-			  load_args->provider != NULL) != NO_ERROR)
+      if (btree_log_page
+	  (thread_p, load_args, &load_args->btid->sys_btid->vfid, load_args->nleaf.pgptr,
+	   load_args->page_log_mode) != NO_ERROR)
 	{
 	  load_args->nleaf.pgptr = NULL;
 	  return NULL;
@@ -2097,8 +2400,9 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
   *header = load_args->nleaf.hdr;
 
   /* Flush the last non-leaf page */
-  ret = btree_log_page (thread_p, &load_args->btid->sys_btid->vfid, load_args->nleaf.pgptr, load_args->no_redo,
-			load_args->provider != NULL);
+  ret =
+    btree_log_page (thread_p, load_args, &load_args->btid->sys_btid->vfid, load_args->nleaf.pgptr,
+		    load_args->page_log_mode);
   load_args->nleaf.pgptr = NULL;
   if (ret != NO_ERROR)
     {
@@ -2232,8 +2536,9 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
       *header = load_args->nleaf.hdr;
 
       /* Flush the last non-leaf page */
-      ret = btree_log_page (thread_p, &load_args->btid->sys_btid->vfid, load_args->nleaf.pgptr, load_args->no_redo,
-			    load_args->provider != NULL);
+      ret =
+	btree_log_page (thread_p, load_args, &load_args->btid->sys_btid->vfid, load_args->nleaf.pgptr,
+			load_args->page_log_mode);
       load_args->nleaf.pgptr = NULL;
       if (ret != NO_ERROR)
 	{
@@ -2262,8 +2567,9 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
    *****************************************/
 
   /*
-   * Reconcile unused provider pages before publishing the root.  file_alloc_multiple/file_dealloc may touch the
-   * sticky root while the index file is still being built; the final root copy must be the last page mutation.
+   * Reconcile unused provider pages before publishing the root: the non-leaf build above took its pages from the
+   * provider too, so what is left is known only now, and whether the overflow key file is destroyed (below) has to
+   * be settled before the root header is built.
    */
   if (load_args->provider != NULL)
     {
@@ -2329,8 +2635,7 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
 
   root_header->ovfid = load_args->btid->ovfid;	/* structure copy */
 
-  root_header->_32.rev_level = BTREE_CURRENT_REV_LEVEL;
-  SET_DECOMPRESS_IDX_HEADER (root_header, load_args->btid->deduplicate_key_idx);
+  root_header->rev_level = BTREE_CURRENT_REV_LEVEL;
 
 #if defined (SERVER_MODE)
   root_header->creator_mvccid = logtb_get_current_mvccid (thread_p);
@@ -2378,10 +2683,11 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
   load_args->nleaf.vpid = cur_nleafpgid;
 
   /*
-   * The sticky root predates the no-redo provider allocations.  Publish it through WAL so commit/recovery cannot
+   * The sticky root predates the provider allocations.  Publish it through WAL so commit/recovery cannot
    * expose its original empty slotted-page image.
    */
-  ret = btree_log_page (thread_p, &load_args->btid->sys_btid->vfid, load_args->nleaf.pgptr, false, false);
+  ret = btree_log_page (thread_p, load_args, &load_args->btid->sys_btid->vfid, load_args->nleaf.pgptr,
+			BT_LOAD_LOG_INLINE);
   load_args->nleaf.pgptr = NULL;
   if (ret != NO_ERROR)
     {
@@ -2410,34 +2716,68 @@ end:
 }
 
 /*
- * btree_log_page () - Save the contents of the buffer
+ * btree_log_page () - Save the contents of a b+tree page: the whole page as RVBT_COPYPAGE
  *   return: error code
+ *   load_args(in): the load whose page it is (its provider and shard slot, for the BY_LEADER mail)
  *   vfid(in):
  *   page_ptr(in): pointer to the page buffer to be saved; consumed and
  *                 unfixed on both success and failure
- *   no_redo(in): when true (no-logging index build), skip the full-page content redo
- *   flush_after_unfix(in): when true (parallel no-logging index builds only), write the
- *                          finished no-redo page through to disk before the
- *                          unfix (best effort; never fails the build)
- *
- * Note: This function logs the contents (unless no_redo) and frees
- * the page after setting the dirty bit.
+ *   mode(in): how the content redo is made, see BT_LOAD_PAGE_LOG_MODE
  */
 static int
-btree_log_page (THREAD_ENTRY * thread_p, VFID * vfid, PAGE_PTR page_ptr, bool no_redo, bool flush_after_unfix)
+btree_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID * vfid, PAGE_PTR page_ptr,
+		BT_LOAD_PAGE_LOG_MODE mode)
 {
+  return bt_load_log_page (thread_p, load_args, vfid, page_ptr, mode, RVBT_COPYPAGE, -1, DB_PAGESIZE);
+}
 
-  if (!no_redo)
+/*
+ * bt_load_log_page () - Save the contents of a finished page
+ *   return: error code
+ *   load_args(in): the load whose page it is (its provider and shard slot, for the BY_LEADER mail)
+ *   vfid(in):
+ *   page_ptr(in): pointer to the page buffer to be saved; consumed and
+ *                 unfixed on both success and failure
+ *   mode(in): how the content redo is made, see BT_LOAD_PAGE_LOG_MODE
+ *   rcvindex(in): the redo record, RVBT_COPYPAGE or RVOVF_NEWPAGE_INSERT
+ *   offset(in): offset of the record in the page
+ *   length(in): bytes the record carries from the start of the page
+ *
+ * Note: This function logs the contents (unless NO_REDO) and frees the page after setting the dirty bit.
+ *       BY_LEADER: the record is made here, by the shard worker, and the leader appends it from the mailbox
+ *       (bt_load_provider_drain_mail ()); the page keeps the allocation's LSA until then, and a flush in between
+ *       is harmless because the redo rewrites the same content.
+ */
+static int
+bt_load_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID * vfid, PAGE_PTR page_ptr,
+		  BT_LOAD_PAGE_LOG_MODE mode, LOG_RCVINDEX rcvindex, int offset, int length)
+{
+  LOG_PRIOR_NODE *node = NULL;
+  VPID vpid;
+
+  if (mode == BT_LOAD_LOG_INLINE)
     {
       LOG_DATA_ADDR addr;
 
       addr.vfid = vfid;
       addr.pgptr = page_ptr;
-      addr.offset = -1;
-      log_append_redo_data (thread_p, RVBT_COPYPAGE, &addr, DB_PAGESIZE, page_ptr);
+      addr.offset = offset;
+      log_append_redo_data (thread_p, rcvindex, &addr, length, page_ptr);
+    }
+  else if (mode == BT_LOAD_LOG_BY_LEADER)
+    {
+      assert (load_args->provider != NULL && load_args->worker_idx >= 0);
+      node = bt_load_make_log_record (thread_p, LOG_REDO_DATA, rcvindex, vfid, page_ptr, offset, length,
+				      (const char *) page_ptr);
+      if (node == NULL)
+	{
+	  pgbuf_unfix_and_init (thread_p, page_ptr);
+	  return er_errid ();
+	}
+      pgbuf_get_vpid (page_ptr, &vpid);
     }
   /*
-   * no_redo == true: no-logging index pages skip ONLY the full-page content redo (RVBT_COPYPAGE).
+   * NO_REDO: no-logging index pages skip ONLY the full-page content redo (RVBT_COPYPAGE).
    * The page reaches disk through the ordinary flush path (background flusher, eviction,
    * checkpoint, the write-through below, and the pre-commit durability barrier in
    * xbtree_load_index), including DWB staging when enabled.  Content changes are never
@@ -2447,7 +2787,7 @@ btree_log_page (THREAD_ENTRY * thread_p, VFID * vfid, PAGE_PTR page_ptr, bool no
    * comes from the explicit gate in xbtree_load_index, not from this function.
    */
   pgbuf_set_dirty (thread_p, page_ptr, DONT_FREE);
-  if (no_redo && flush_after_unfix)
+  if (mode == BT_LOAD_LOG_NO_REDO && load_args->provider != NULL && !bt_load_fi_leave_page_dirty (thread_p, page_ptr))
     {
       /*
        * Write-through: submit the finished index page to the ordinary flush path now (write
@@ -2462,8 +2802,6 @@ btree_log_page (THREAD_ENTRY * thread_p, VFID * vfid, PAGE_PTR page_ptr, bool no
       er_stack_push ();
       if (pgbuf_flush_with_wal (thread_p, page_ptr) == NULL)
 	{
-	  VPID vpid;
-
 	  pgbuf_get_vpid (page_ptr, &vpid);
 	  _er_log_debug (ARG_FILE_LINE,
 			 "DEBUG_BTREE: no-logging index write-through flush failed for vpid(%d, %d) (error = %d); "
@@ -2472,7 +2810,305 @@ btree_log_page (THREAD_ENTRY * thread_p, VFID * vfid, PAGE_PTR page_ptr, bool no
       er_stack_pop ();
     }
   pgbuf_unfix_and_init (thread_p, page_ptr);
+  if (node != NULL)
+    {
+      return bt_load_provider_post_mail (load_args->provider, &vpid, node);
+    }
   return NO_ERROR;
+}
+
+/*
+ * bt_load_fi_leave_page_dirty () - a test makes a no-logging build leave its finished pages dirty, instead of writing
+ *                                  them through, so that the gate must write them; the last leaf is remembered
+ *                                  (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD)
+ *   return: true if the caller must not write the page through
+ *   page_ptr(in): the finished page
+ *
+ * Note: A page can come here more than once (a leaf first comes when it is started), so every page is left, not
+ *       only one. Only a leaf is remembered: the final copy of the root goes to the log, so recovery rebuilds it.
+ */
+static bool
+bt_load_fi_leave_page_dirty (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr)
+{
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+  BTREE_NODE_HEADER *header;
+  VPID vpid;
+
+  if (FI_INSERTED (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD))
+    {
+      if (pgbuf_get_page_ptype (thread_p, page_ptr) == PAGE_BTREE)
+	{
+	  header = btree_get_node_header (thread_p, page_ptr);
+	  if (header != NULL && header->node_level == 1)
+	    {
+	      pgbuf_get_vpid (page_ptr, &vpid);
+	      bt_load_Fi_left_page.store (((std::int64_t) vpid.volid << 32) | (std::uint32_t) vpid.pageid);
+	    }
+	}
+      return true;
+    }
+#endif /* !NDEBUG && SERVER_MODE */
+  return false;
+}
+
+/*
+ * bt_load_fi_hold_write_of_left_page () - before the gate, a test wakes the checkpoint and waits until the checkpoint
+ *                                         has copied the last leaf that bt_load_fi_leave_page_dirty () left and
+ *                                         stops before it writes it (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD)
+ *   return: void
+ */
+static void
+bt_load_fi_hold_write_of_left_page (THREAD_ENTRY * thread_p)
+{
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+  std::int64_t left_page = bt_load_Fi_left_page.exchange (-1);
+  VPID vpid;
+  int i;
+
+  if (left_page == -1)
+    {
+      return;
+    }
+  vpid.volid = (VOLID) (left_page >> 32);
+  vpid.pageid = (PAGEID) (left_page & 0xffffffff);
+
+  pgbuf_fi_arm_write_hold (&vpid);
+  for (i = 0; i < 600 && !pgbuf_fi_is_write_held (); i++)
+    {
+      if (i % 10 == 0)
+	{
+	  /* a checkpoint that was running when the page was armed may have passed the page */
+	  log_wakeup_checkpoint_daemon ();
+	}
+      thread_sleep (100);
+    }
+  if (!pgbuf_fi_is_write_held ())
+    {
+      pgbuf_fi_arm_write_hold (NULL);
+      er_log_debug (ARG_FILE_LINE, "btree load: no checkpoint wrote page %d|%d before the gate\n",
+		    VPID_AS_ARGS (&vpid));
+    }
+#endif /* !NDEBUG && SERVER_MODE */
+}
+
+/*
+ * bt_load_make_log_record () - Make a log record as log_append_* would, without appending it
+ *   return: the record, or NULL with an error set
+ *   rectype(in): LOG_REDO_DATA, or an undo type; data is then the redo, or the undo, of the record
+ *   page_ptr(in): the page of the record, still fixed, or NULL for a record without a page
+ *   offset(in), length(in), data(in): the record's position in the page and its data
+ *
+ * Note: The making (copy, compression, TDE mark) uses only the calling thread's buffers; the appending
+ *       (prior_lsa_next_record ()) is the transaction thread's.
+ */
+static LOG_PRIOR_NODE *
+bt_load_make_log_record (THREAD_ENTRY * thread_p, LOG_RECTYPE rectype, LOG_RCVINDEX rcvindex, VFID * vfid,
+			 PAGE_PTR page_ptr, int offset, int length, const char *data)
+{
+  LOG_DATA_ADDR addr;
+  LOG_CRUMB crumb;
+  int n_redo = rectype == LOG_REDO_DATA ? 1 : 0;
+  LOG_PRIOR_NODE *node;
+
+  addr.vfid = vfid;
+  addr.pgptr = page_ptr;
+  addr.offset = offset;
+  crumb.length = length;
+  crumb.data = data;
+  /* prior_lsa_alloc_and_copy_data () takes no LOG_REDO_DATA; the one crumb is the redo of a redo record and the
+   * undo of an undo record */
+  node = prior_lsa_alloc_and_copy_crumbs (thread_p, rectype, rcvindex, &addr, 1 - n_redo, &crumb, n_redo, &crumb);
+  if (node == NULL)
+    {
+      goto error;
+    }
+
+  /* the TDE mark, as the inline append makes it: a record without a page is not marked there either */
+  if (page_ptr != NULL && LOG_MAY_CONTAIN_USER_DATA (rcvindex)
+      && pgbuf_get_tde_algorithm (page_ptr) != TDE_ALGORITHM_NONE)
+    {
+      if (prior_set_tde_encrypted (node, rcvindex) != NO_ERROR)
+	{
+	  logpb_free_prior_node (node);
+	  goto error;
+	}
+    }
+  return node;
+
+error:
+  /* a record that could not be made leaves an error for the caller */
+  if (er_errid () == NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
+    }
+  return NULL;
+}
+
+/*
+ * bt_load_provider_post_mail () - Hand a record to the leader; waits while the mailbox is full
+ *   return: error code (the build failed elsewhere: the record is dropped and an error set)
+ *   vpid(in): the page the record belongs to, NULL for a chain of records without a page
+ *   node(in): the record, or the chain; the leader owns it from here on
+ */
+static int
+bt_load_provider_post_mail (BT_LOAD_PROVIDER * provider, const VPID * vpid, LOG_PRIOR_NODE * node)
+{
+  BT_LOAD_MAIL *mail;
+
+  pthread_mutex_lock (&provider->mtx);
+  while (provider->mail_count == provider->mail_capacity && provider->first_error == NO_ERROR)
+    {
+      pthread_cond_wait (&provider->cond_mail, &provider->mtx);
+    }
+  if (provider->first_error != NO_ERROR)
+    {
+      pthread_mutex_unlock (&provider->mtx);
+      bt_load_free_prior_chain (node);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
+      return ER_BTREE_LOAD_FAILED;
+    }
+  mail = &provider->mails[(provider->mail_head + provider->mail_count) % provider->mail_capacity];
+  if (vpid != NULL)
+    {
+      mail->vpid = *vpid;
+    }
+  else
+    {
+      VPID_SET_NULL (&mail->vpid);
+    }
+  mail->node = node;
+  provider->mail_count++;
+  pthread_cond_signal (&provider->cond_main);
+  pthread_mutex_unlock (&provider->mtx);
+  return NO_ERROR;
+}
+
+/*
+ * bt_load_free_prior_chain () - Drop records that were made but will never be appended
+ *   node(in): the first record of the chain, or NULL
+ */
+static void
+bt_load_free_prior_chain (LOG_PRIOR_NODE * node)
+{
+  while (node != NULL)
+    {
+      LOG_PRIOR_NODE *next = node->next;
+
+      logpb_free_prior_node (node);
+      node = next;
+    }
+}
+
+/*
+ * bt_load_mail_chain_flush () - Mail the vacuum notifications a shard worker has collected, as one chain
+ *   return: error code; the chain is the leader's, or dropped, either way
+ */
+static int
+bt_load_mail_chain_flush (LOAD_ARGS * load_args)
+{
+  LOG_PRIOR_NODE *chain = load_args->mail_chain;
+
+  if (chain == NULL)
+    {
+      return NO_ERROR;
+    }
+  load_args->mail_chain = NULL;
+  load_args->mail_chain_tail = NULL;
+  load_args->mail_chain_count = 0;
+  return bt_load_provider_post_mail (load_args->provider, NULL, chain);
+}
+
+/*
+ * bt_load_provider_drain_mail () - The leader appends every mailed record, a chain under one hold of
+ *                                  prior_lsa_mutex, and stamps the page of a page record
+ *   return: error code
+ *
+ * Note: Called without the provider mutex. On error the remaining records are dropped; the build fails.
+ *       One visit takes the mails found on entry, so that the page requests of the workers get their turn.
+ */
+static int
+bt_load_provider_drain_mail (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provider)
+{
+  BT_LOAD_MAIL batch[BT_LOAD_MAIL_BATCH];
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  int n, i, error = NO_ERROR;
+  int remaining = -1;		/* mails of this visit still in the mailbox */
+  bool failed;
+
+  /* prior_lsa_next_record () skips the checks of log_append_* */
+  assert (tdes != NULL && LOG_ISTRAN_ACTIVE (tdes));
+
+  for (;;)
+    {
+      pthread_mutex_lock (&provider->mtx);
+      if (remaining < 0)
+	{
+	  /* the mails found now; those that arrive meanwhile wait for the next visit, behind the page requests */
+	  remaining = provider->mail_count;
+	}
+      n = MIN (remaining, BT_LOAD_MAIL_BATCH);
+      for (i = 0; i < n; i++)
+	{
+	  batch[i] = provider->mails[(provider->mail_head + i) % provider->mail_capacity];
+	}
+      provider->mail_head = (provider->mail_head + n) % provider->mail_capacity;
+      provider->mail_count -= n;
+      remaining -= n;
+      failed = provider->first_error != NO_ERROR;
+      if (n > 0)
+	{
+	  /* room for the workers waiting on a full mailbox */
+	  pthread_cond_broadcast (&provider->cond_mail);
+	}
+      pthread_mutex_unlock (&provider->mtx);
+      if (n == 0)
+	{
+	  return NO_ERROR;
+	}
+
+      for (i = 0; i < n; i++)
+	{
+	  LOG_PRIOR_NODE *node = batch[i].node;
+	  PAGE_PTR page;
+	  LOG_LSA start_lsa;
+
+	  if (error != NO_ERROR || failed || log_is_no_logging ())
+	    {
+	      /* the build failed: its file goes away with the rollback, nothing of it needs a log record; or the
+	       * server runs with no_logging, where log_append_* appends no record either */
+	      bt_load_free_prior_chain (node);
+	      continue;
+	    }
+	  if (VPID_ISNULL (&batch[i].vpid))
+	    {
+	      /* a chain of vacuum notifications */
+	      prior_lsa_next_record_list (thread_p, node, tdes);
+	      continue;
+	    }
+	  page = pgbuf_fix (thread_p, &batch[i].vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+	  if (page == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      if (error == NO_ERROR)
+		{
+		  error = ER_BTREE_LOAD_FAILED;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+		}
+	      bt_load_free_prior_chain (node);
+	      continue;
+	    }
+	  /* the content redo of the page, one record */
+	  assert (node->next == NULL);
+	  start_lsa = prior_lsa_next_record (thread_p, node, tdes);
+	  pgbuf_set_lsa (thread_p, page, &start_lsa);
+	  pgbuf_set_dirty (thread_p, page, DONT_FREE);
+	  pgbuf_unfix_and_init (thread_p, page);
+	}
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
 }
 
 static int
@@ -2668,9 +3304,12 @@ bt_load_provider_claim_page (BT_LOAD_PROVIDER * provider, int worker_idx, bool i
 	}
       if (provider->first_error != NO_ERROR)
 	{
-	  error = provider->first_error;
+	  /* Another worker or the leader failed first and holds the build's error; this worker only stops.  Every
+	   * caller expects a failed claim to leave an error in this thread, so set one.  Only the first failure's
+	   * error reaches the leader (bt_load_worker_epilogue ()). */
 	  pthread_mutex_unlock (&provider->mtx);
-	  return error;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
+	  return ER_BTREE_LOAD_FAILED;
 	}
       span = slot->ready_span;
       slot->ready_span = NULL;
@@ -2731,7 +3370,12 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
   provider->n_workers = n_workers;
   provider->slots = (BT_LOAD_WORKER_SLOT *) calloc ((size_t) n_workers, sizeof (*provider->slots));
   provider->cond_worker = (pthread_cond_t *) malloc ((size_t) n_workers * sizeof (*provider->cond_worker));
+  provider->mail_capacity = n_workers * BT_LOAD_MAIL_PER_WORKER;
+  provider->mails = (BT_LOAD_MAIL *) malloc ((size_t) provider->mail_capacity * sizeof (*provider->mails));
+  provider->mail_head = 0;
+  provider->mail_count = 0;
   provider->first_error = NO_ERROR;
+  provider->first_error_msg = new cuberr::er_message (bt_load_er_message_logging);
   provider->main_inline_spans = NULL;
   provider->main_inline_current = NULL;
   provider->ovf_inline_spans = NULL;
@@ -2741,7 +3385,8 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
   provider->consumed_pages = 0;
   provider->consumed_ovf_pages = 0;
   provider->returned_pages = 0;
-  if (provider->slots == NULL || provider->cond_worker == NULL)
+  if (provider->slots == NULL || provider->cond_worker == NULL || provider->mails == NULL
+      || provider->first_error_msg == NULL)
     {
       if (provider->slots != NULL)
 	{
@@ -2751,13 +3396,20 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
 	{
 	  free_and_init (provider->cond_worker);
 	}
+      if (provider->mails != NULL)
+	{
+	  free_and_init (provider->mails);
+	}
+      delete provider->first_error_msg;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) n_workers * (sizeof (BT_LOAD_WORKER_SLOT) + sizeof (pthread_cond_t)));
+	      (size_t) n_workers * (sizeof (BT_LOAD_WORKER_SLOT) + sizeof (pthread_cond_t))
+	      + (size_t) provider->mail_capacity * sizeof (BT_LOAD_MAIL));
       delete provider;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   pthread_mutex_init (&provider->mtx, NULL);
   pthread_cond_init (&provider->cond_main, NULL);
+  pthread_cond_init (&provider->cond_mail, NULL);
   for (int i = 0; i < n_workers; i++)
     {
       pthread_cond_init (&provider->cond_worker[i], NULL);
@@ -2785,6 +3437,28 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
   return NO_ERROR;
 }
 
+/*
+ * bt_load_provider_fail_locked () - Latch the build's first failure and wake every waiting worker
+ *   error(in): the failure, with its context in the calling thread; NO_ERROR only wakes
+ *
+ * Note: Called with the provider mutex held. The first failure keeps its error context for the leader, which takes
+ *       it once every worker is done (bt_load_provider_service_loop ()).
+ */
+static void
+bt_load_provider_fail_locked (BT_LOAD_PROVIDER * provider, int error)
+{
+  if (error != NO_ERROR && provider->first_error == NO_ERROR)
+    {
+      provider->first_error = error;
+      provider->first_error_msg->swap (cuberr::context::get_thread_local_error ());
+    }
+  for (int i = 0; i < provider->n_workers; i++)
+    {
+      pthread_cond_broadcast (&provider->cond_worker[i]);
+    }
+  pthread_cond_broadcast (&provider->cond_mail);
+}
+
 int
 bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provider)
 {
@@ -2800,7 +3474,20 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
       const VFID *vfid;
       int error;
 
+      /* the mailed records first: a worker on a full mailbox waits, and the leader's page requests come after */
+      error = bt_load_provider_drain_mail (thread_p, provider);
+      if (error != NO_ERROR)
+	{
+	  pthread_mutex_lock (&provider->mtx);
+	  bt_load_provider_fail_locked (provider, error);
+	  pthread_mutex_unlock (&provider->mtx);
+	}
+
       pthread_mutex_lock (&provider->mtx);
+      if (provider->mail_count > 0)
+	{
+	  all_done = false;
+	}
       for (int i = 0; i < provider->n_workers; i++)
 	{
 	  BT_LOAD_SLOT_STATE state = provider->slots[i].state;
@@ -2819,11 +3506,20 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
       if (all_done)
 	{
 	  pthread_mutex_unlock (&provider->mtx);
+	  if (provider->first_error_msg->err_id != NO_ERROR)
+	    {
+	      /* A worker failed first.  No worker runs now, so take its error into the leader's own context. */
+	      cuberr::context::get_thread_local_error ().swap (*provider->first_error_msg);
+	    }
 	  return provider->first_error;
 	}
       if (selected < 0)
 	{
-	  pthread_cond_wait (&provider->cond_main, &provider->mtx);
+	  if (provider->mail_count == 0)
+	    {
+	      /* a record mailed after the drain above would have signaled before this wait: drain it first */
+	      pthread_cond_wait (&provider->cond_main, &provider->mtx);
+	    }
 	  pthread_mutex_unlock (&provider->mtx);
 	  continue;
 	}
@@ -2835,10 +3531,7 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	    {
 	      provider->slots[selected].state = BT_LOAD_SLOT_IDLE;
 	    }
-	  for (int i = 0; i < provider->n_workers; i++)
-	    {
-	      pthread_cond_broadcast (&provider->cond_worker[i]);
-	    }
+	  bt_load_provider_fail_locked (provider, NO_ERROR);
 	  pthread_mutex_unlock (&provider->mtx);
 	  continue;
 	}
@@ -2866,18 +3559,11 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	  bt_load_free_ledger_entry (ledger_entry);
 	  free_and_init (vpids);
 	  pthread_mutex_lock (&provider->mtx);
-	  if (provider->first_error == NO_ERROR)
-	    {
-	      provider->first_error = error;
-	    }
 	  if (provider->slots[selected].state == BT_LOAD_SLOT_ALLOCATING)
 	    {
 	      provider->slots[selected].state = BT_LOAD_SLOT_IDLE;
 	    }
-	  for (int i = 0; i < provider->n_workers; i++)
-	    {
-	      pthread_cond_broadcast (&provider->cond_worker[i]);
-	    }
+	  bt_load_provider_fail_locked (provider, error);
 	  pthread_mutex_unlock (&provider->mtx);
 	  continue;
 	}
@@ -2890,10 +3576,7 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	    {
 	      provider->slots[selected].state = BT_LOAD_SLOT_IDLE;
 	    }
-	  for (int i = 0; i < provider->n_workers; i++)
-	    {
-	      pthread_cond_broadcast (&provider->cond_worker[i]);
-	    }
+	  bt_load_provider_fail_locked (provider, NO_ERROR);
 	  pthread_mutex_unlock (&provider->mtx);
 	  log_sysop_abort (thread_p);
 	  bt_load_free_ledger_entry (ledger_entry);
@@ -2905,17 +3588,15 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 
       log_sysop_attach_to_outer (thread_p);
 
-      /* Recheck after attach; an unpublished span remains ledgered for statement rollback accounting. */
+      /* Recheck after attach; an unpublished span remains ledgered for statement rollback accounting.  It is kept
+       * as the ready span without making the slot READY: the worker reads its span lists without the mutex, and
+       * reads the ready span only of a READY slot. */
       pthread_mutex_lock (&provider->mtx);
       bt_load_append_ledger_entry (provider, ledger_entry);
-      if (provider->slots[selected].state != BT_LOAD_SLOT_ALLOCATING || provider->first_error != NO_ERROR)
+      assert (provider->slots[selected].ready_span == NULL);
+      provider->slots[selected].ready_span = published;
+      if (provider->slots[selected].state == BT_LOAD_SLOT_ALLOCATING && provider->first_error == NO_ERROR)
 	{
-	  bt_load_add_span (is_ovf ? &provider->slots[selected].ovf_spans
-			    : &provider->slots[selected].main_spans, published);
-	}
-      else
-	{
-	  provider->slots[selected].ready_span = published;
 	  provider->slots[selected].state = BT_LOAD_SLOT_READY;
 	}
       pthread_cond_signal (&provider->cond_worker[selected]);
@@ -3191,13 +3872,22 @@ bt_load_provider_close (BT_LOAD_PROVIDER * provider)
       pthread_cond_destroy (&provider->cond_worker[i]);
     }
   free_and_init (provider->slots);
+  /* records still mailed belong to a failed build; nobody appends them */
+  assert (provider->mail_count == 0 || provider->first_error != NO_ERROR);
+  for (int i = 0; i < provider->mail_count; i++)
+    {
+      bt_load_free_prior_chain (provider->mails[(provider->mail_head + i) % provider->mail_capacity].node);
+    }
+  free_and_init (provider->mails);
   free_and_init (provider->main_pool.vpids);
   free_and_init (provider->ovf_pool.vpids);
   bt_load_free_spans (provider->main_inline_spans);
   bt_load_free_spans (provider->ovf_inline_spans);
   bt_load_free_ledger (provider->ledger);
   free_and_init (provider->cond_worker);
+  delete provider->first_error_msg;
   pthread_cond_destroy (&provider->cond_main);
+  pthread_cond_destroy (&provider->cond_mail);
   pthread_mutex_destroy (&provider->mtx);
   delete provider;
 }
@@ -3306,18 +3996,35 @@ bt_load_new_page_main_inline (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, BT
   return bt_load_init_claimed_page (thread_p, load_args, header, node_level, vpid_new, page_new);
 }
 
+/*
+ * bt_load_parallel_enabled () - Whether the shard workers put the leaves themselves (the leader logs for them,
+ *                               or nothing is logged)
+ */
 bool
 bt_load_parallel_enabled (const LOAD_ARGS * load_args)
 {
 #if defined (SERVER_MODE)
-  return load_args != NULL && load_args->no_redo;
+  return load_args != NULL && load_args->shard_put;
 #else
   return false;
 #endif
 }
 
 /*
- * bt_load_demote_to_logged () - drop a no-logging-eligible build onto the fully logged path.  Called by the sort
+ * bt_load_is_no_logging () - The no-logging index build (loaddb --no-logging-index)
+ */
+bool
+bt_load_is_no_logging (const LOAD_ARGS * load_args)
+{
+#if defined (SERVER_MODE)
+  return load_args != NULL && load_args->page_log_mode == BT_LOAD_LOG_NO_REDO;
+#else
+  return false;
+#endif
+}
+
+/*
+ * bt_load_demote_to_logged () - drop a shard-put build onto the fully logged serial path.  Called by the sort
  *   layer at the moment a build finalizes as serial (single-process shape or n_shards < 2), strictly before
  *   any content page is written: the rest of the build then logs normally and no replay barrier record
  *   is appended for it.
@@ -3327,7 +4034,8 @@ bt_load_demote_to_logged (LOAD_ARGS * load_args)
 {
   if (load_args != NULL)
     {
-      load_args->no_redo = false;
+      load_args->page_log_mode = BT_LOAD_LOG_INLINE;
+      load_args->shard_put = false;
     }
 }
 
@@ -3508,8 +4216,9 @@ btree_proceed_leaf (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
   *header = load_args->leaf.hdr;
 
   /* Flush the current leaf page */
-  if (btree_log_page (thread_p, &load_args->btid->sys_btid->vfid, load_args->leaf.pgptr, load_args->no_redo,
-		      load_args->provider != NULL) != NO_ERROR)
+  if (btree_log_page
+      (thread_p, load_args, &load_args->btid->sys_btid->vfid, load_args->leaf.pgptr,
+       load_args->page_log_mode) != NO_ERROR)
     {
       load_args->leaf.pgptr = NULL;
       pgbuf_unfix_and_init (thread_p, new_leafpgptr);
@@ -3528,7 +4237,7 @@ btree_proceed_leaf (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
 /*
  * btree_first_oid () - Prepare record for the key and its first oid
  *   return: int
- *   this_key(in): Key
+ *   key(in): the key, as the image the leaf record takes
  *   class_oid(in):
  *   first_oid(in): First OID associated with this key; inserted into the
  *                  record.
@@ -3539,19 +4248,18 @@ btree_proceed_leaf (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
  * load_args->out_recdes field.
  */
 static int
-btree_first_oid (THREAD_ENTRY * thread_p, DB_VALUE * this_key, OID * class_oid, OID * first_oid,
+btree_first_oid (THREAD_ENTRY * thread_p, const BTREE_KEY * key, OID * class_oid, OID * first_oid,
 		 MVCC_REC_HEADER * p_mvcc_rec_header, LOAD_ARGS * load_args)
 {
-  int key_len;
   int key_type;
   int error;
   BTREE_MVCC_INFO mvcc_info;
 
   assert (load_args->out_recdes == &load_args->leaf_nleaf_recdes);
+  assert (key->domain == load_args->btid->key_type);
 
   /* form the leaf record (create the header & insert the key) */
-  key_len = load_args->cur_key_len = btree_get_disk_size_of_key (this_key);
-  if (key_len < BTREE_MAX_KEYLEN_INPAGE)
+  if (key->length < BTREE_MAX_KEYLEN_INPAGE)
     {
       key_type = BTREE_NORMAL_KEY;
     }
@@ -3569,8 +4277,8 @@ btree_first_oid (THREAD_ENTRY * thread_p, DB_VALUE * this_key, OID * class_oid, 
     }
   btree_mvcc_info_from_heap_mvcc_header (p_mvcc_rec_header, &mvcc_info);
   error =
-    bt_load_write_record (thread_p, load_args, NULL, this_key, BTREE_LEAF_NODE, key_type, key_len, class_oid,
-			  first_oid, &mvcc_info, load_args->out_recdes);
+    bt_load_write_record (thread_p, load_args, NULL, key, BTREE_LEAF_NODE, key_type, class_oid, first_oid, &mvcc_info,
+			  load_args->out_recdes);
   if (error != NO_ERROR)
     {
       /* this must be an overflow key insertion failure, we assume the overflow manager has logged an error. */
@@ -3581,11 +4289,7 @@ btree_first_oid (THREAD_ENTRY * thread_p, DB_VALUE * this_key, OID * class_oid, 
   load_args->new_pos = (load_args->out_recdes->data + load_args->out_recdes->length);
   assert (load_args->out_recdes->length <= load_args->out_recdes->area_size);
 
-  /* Set the current key value to this_key */
-  pr_clear_value (&load_args->current_key);	/* clear previous value */
-  load_args->cur_key_len = key_len;
-
-  error = pr_clone_value (this_key, &load_args->current_key);
+  error = bt_load_key_assign (&load_args->cur_key, key);
   if (error != NO_ERROR)
     {
       return error;
@@ -3623,7 +4327,7 @@ btree_first_oid (THREAD_ENTRY * thread_p, DB_VALUE * this_key, OID * class_oid, 
  *   rec_oid(in): Object identifier of current record.
  *   mvcc_header(in):
  *   dbvalue_ptr(in): Key value
- *   key_len(in):  get_disk_size_of_value(dbvalue_ptr)
+ *   key_len(in): the index_ size of dbvalue_ptr in sort_args->key_type
  *   cur_class(in):
  *   is_btree_ops_log(in)
  * Note:
@@ -3640,13 +4344,13 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
   UINT8 flags = 0;
   int mvcc_size = 0;
 
-  if (BTREE_IS_UNIQUE (sort_args->unique_pk))
+  /* a record of the top class leaves its class OID out (BTSORT_REC_HAS_CLASS_OID) */
+  oid_size = OR_OID_SIZE;
+  if (BTREE_IS_UNIQUE (sort_args->unique_pk)
+      && !OID_EQ (&sort_args->class_ids[cur_class], &sort_args->btid->topclass_oid))
     {
-      oid_size = 2 * OR_OID_SIZE;
-    }
-  else
-    {
-      oid_size = OR_OID_SIZE;
+      flags |= BTSORT_REC_HAS_CLASS_OID;
+      oid_size += OR_OID_SIZE;
     }
 
   /* only the MVCCIDs that carry information are stored (BTSORT_REC_HAS_INSID / _DELID) */
@@ -3662,7 +4366,7 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
     }
 
   record_size = (BTSORT_REC_HEADER_SIZE	/* header */
-		 + oid_size	/* OID, Class OID */
+		 + oid_size	/* OID and, when present, class OID */
 		 + mvcc_size	/* Insert and/or delete MVCCID, when present */
 		 + key_len	/* Key length */
 		 + (int) INT_ALIGNMENT /* Alignment */ );
@@ -3680,7 +4384,7 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
 
   assert (PTR_ALIGN (recdes->data, INT_ALIGNMENT) == recdes->data);
   /* area_size ends just below the sort's run slot arrays, and or_init with 0 would not bound the
-   * buffer at all: a data_writeval past the key_len estimate must fail, not overwrite them */
+   * buffer at all: an index_writeval past the key_len estimate must fail, not overwrite them */
   assert (recdes->area_size > 0);
   or_init (&buf, recdes->data, recdes->area_size);
 
@@ -3701,7 +4405,7 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
       return ER_FAILED;
     }
 
-  if (BTREE_IS_UNIQUE (sort_args->unique_pk))
+  if (flags & BTSORT_REC_HAS_CLASS_OID)
     {
       if (or_put_oid (&buf, &sort_args->class_ids[cur_class]) != NO_ERROR)
 	{
@@ -3737,22 +4441,22 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
 		     sort_args->class_ids[sort_args->cur_class].slotid,
 		     sort_args->btid->sys_btid->root_pageid,
 		     sort_args->btid->sys_btid->vfid.volid, sort_args->btid->sys_btid->vfid.fileid,
-		     MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_INSID)
-		     ? MVCC_GET_INSID (mvcc_header) : MVCCID_ALL_VISIBLE,
-		     MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_DELID)
-		     ? MVCC_GET_DELID (mvcc_header) : MVCCID_NULL);
+		     (unsigned long long) (MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_INSID)
+					   ? MVCC_GET_INSID (mvcc_header) : MVCCID_ALL_VISIBLE),
+		     (unsigned long long) (MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_DELID)
+					   ? MVCC_GET_DELID (mvcc_header) : MVCCID_NULL));
     }
 
   assert (buf.ptr == PTR_ALIGN (buf.ptr, INT_ALIGNMENT));
   assert (buf.ptr == recdes->data + header->key_off);
 
-  if (sort_args->key_type->type->data_writeval (&buf, dbvalue_ptr) != NO_ERROR)
+  if (sort_args->key_type->type->index_writeval (&buf, dbvalue_ptr) != NO_ERROR)
     {
       return ER_FAILED;
     }
 
   recdes->length = CAST_STRLEN (buf.ptr - buf.buffer);
-  assert (recdes->length <= record_size);	/* data_writeval must not exceed the key_len estimate */
+  assert (recdes->length <= record_size);	/* index_writeval must not exceed the key_len estimate */
   return NO_ERROR;
 }
 
@@ -3762,11 +4466,9 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
  *   recdes(in):
  *   load_args(in): Contains fields specifying where & how to create the record
  *   pparam(out): a bundle of record-related information
- *   copy(in):
- * Note: 
  */
 static int
-bt_load_get_buf_from_record (RECDES * recdes, LOAD_ARGS * load_args, S_PARAM_ST * pparam, bool copy)
+bt_load_get_buf_from_record (RECDES * recdes, LOAD_ARGS * load_args, S_PARAM_ST * pparam)
 {
   OR_BUF buf;
   int ret;
@@ -3794,14 +4496,21 @@ bt_load_get_buf_from_record (RECDES * recdes, LOAD_ARGS * load_args, S_PARAM_ST 
     }
 
   /* Instance level uniqueness checking */
-  if (BTREE_IS_UNIQUE (load_args->btid->unique_pk))
-    {				/* unique index */
+  if (flags & BTSORT_REC_HAS_CLASS_OID)
+    {
+      assert (BTREE_IS_UNIQUE (load_args->btid->unique_pk));
+
       /* extract class OID */
       ret = or_get_oid (&buf, &pparam->class_oid);
       if (ret != NO_ERROR)
 	{
 	  return ret;
 	}
+    }
+  else if (BTREE_IS_UNIQUE (load_args->btid->unique_pk))
+    {
+      /* a record of the top class does not store its class OID */
+      COPY_OID (&pparam->class_oid, &load_args->btid->topclass_oid);
     }
 
   /* Create MVCC header; an absent MVCCID means all-visible (insert) or null (delete) */
@@ -3855,27 +4564,20 @@ bt_load_get_buf_from_record (RECDES * recdes, LOAD_ARGS * load_args, S_PARAM_ST 
 		     "mvccinfo=%llu| %llu", pparam->rec_oid.volid, pparam->rec_oid.pageid, pparam->rec_oid.slotid,
 		     pparam->class_oid.volid, pparam->class_oid.pageid, pparam->class_oid.slotid,
 		     load_args->btid->sys_btid->root_pageid, load_args->btid->sys_btid->vfid.volid,
-		     load_args->btid->sys_btid->vfid.fileid, MVCC_GET_INSID (&pparam->mvcc_header),
-		     MVCC_GET_DELID (&pparam->mvcc_header));
+		     load_args->btid->sys_btid->vfid.fileid,
+		     (unsigned long long) MVCC_GET_INSID (&pparam->mvcc_header),
+		     (unsigned long long) MVCC_GET_DELID (&pparam->mvcc_header));
     }
 
-  int key_size = -1;
-
-  /* Do not copy the string--just use the pointer.  The pr_ routines for strings and sets have different semantics
-   * for length. */
-  if (TP_DOMAIN_TYPE (load_args->btid->key_type) == DB_TYPE_MIDXKEY)
+  /* the rest of the record is the key image */
+  if (buf.endptr - buf.ptr <= 0)
     {
-      key_size = CAST_STRLEN (buf.endptr - buf.ptr);
-    }
-
-  ret =
-    load_args->btid->key_type->type->data_readval (&buf, &pparam->this_key, load_args->btid->key_type, key_size, copy,
-						   NULL, 0);
-  if (ret != NO_ERROR)
-    {
+      assert_release (false);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TF_CORRUPTED, 0);
-      return ret;
+      return ER_TF_CORRUPTED;
     }
+
+  bt_load_key_borrow (&pparam->key, load_args->btid->key_type, buf.ptr, CAST_BUFLEN (buf.endptr - buf.ptr));
 
 /* Save OID, class OID and MVCC header since they may be replaced. */
   COPY_OID (&pparam->orig_oid, &pparam->rec_oid);
@@ -3922,7 +4624,7 @@ bt_load_get_first_leaf_page_and_init_args (THREAD_ENTRY * thread_p, LOAD_ARGS * 
 
   /* Create the first record of the current page in main memory */
   load_args->out_recdes = &load_args->leaf_nleaf_recdes;
-  return btree_first_oid (thread_p, &pparam->this_key, &pparam->class_oid, &pparam->rec_oid, &pparam->mvcc_header,
+  return btree_first_oid (thread_p, &pparam->key, &pparam->class_oid, &pparam->rec_oid, &pparam->mvcc_header,
 			  load_args);
 }
 
@@ -3970,16 +4672,16 @@ bt_load_make_new_record_on_leaf_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_
   assert (load_args->last_leaf_insert_slotid > 0);
 
   /* Update the node header information for this record */
-  if (load_args->cur_key_len >= BTREE_MAX_KEYLEN_INPAGE)
+  if (load_args->cur_key.length >= BTREE_MAX_KEYLEN_INPAGE)
     {
       if (load_args->leaf.hdr.max_key_len < DISK_VPID_SIZE)
 	{
 	  load_args->leaf.hdr.max_key_len = DISK_VPID_SIZE;
 	}
     }
-  else if (load_args->leaf.hdr.max_key_len < load_args->cur_key_len)
+  else if (load_args->leaf.hdr.max_key_len < load_args->cur_key.length)
     {
-      load_args->leaf.hdr.max_key_len = load_args->cur_key_len;
+      load_args->leaf.hdr.max_key_len = load_args->cur_key.length;
     }
   load_args->report_local_max_key_len =
     MAX (load_args->report_local_max_key_len, (int) load_args->leaf.hdr.max_key_len);
@@ -4001,8 +4703,9 @@ bt_load_make_new_record_on_leaf_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_
       assert (slotid > 0);
 
       /* Save the current overflow page */
-      ret = btree_log_page (thread_p, &load_args->btid->sys_btid->vfid, load_args->ovf.pgptr, load_args->no_redo,
-			    load_args->provider != NULL);
+      ret =
+	btree_log_page (thread_p, load_args, &load_args->btid->sys_btid->vfid, load_args->ovf.pgptr,
+			load_args->page_log_mode);
       load_args->ovf.pgptr = NULL;
       if (ret != NO_ERROR)
 	{
@@ -4027,7 +4730,7 @@ bt_load_make_new_record_on_leaf_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_
 
   /* Create the first part of the next record in main memory */
   load_args->out_recdes = &load_args->leaf_nleaf_recdes;
-  return btree_first_oid (thread_p, &pparam->this_key, &pparam->class_oid, &pparam->rec_oid, &pparam->mvcc_header,
+  return btree_first_oid (thread_p, &pparam->key, &pparam->class_oid, &pparam->rec_oid, &pparam->mvcc_header,
 			  load_args);
 }
 
@@ -4098,6 +4801,11 @@ bt_load_invalidate_mvcc_del_id (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, 
   else if (load_args->curr_non_del_obj_count > 1 && BTREE_IS_UNIQUE (load_args->btid->unique_pk))
     {
       /* Unique constrain violation - more than one visible records for this key. */
+      ret = bt_load_decode_key (pparam);
+      if (ret != NO_ERROR)
+	{
+	  return ret;
+	}
       BTREE_SET_UNIQUE_VIOLATION_ERROR (thread_p, &pparam->this_key, &pparam->rec_oid, &pparam->class_oid,
 					load_args->btid->sys_btid, load_args->bt_name);
       return ER_BTREE_UNIQUE_FAILED;
@@ -4224,8 +4932,7 @@ bt_load_finalize_ovf_dir (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
 	  VPID_COPY (&dir_hdr->next_vpid, &next_vpid);
 	}
 
-      ret = btree_log_page (thread_p, &load_args->btid->sys_btid->vfid, dir_pgptr, load_args->no_redo,
-			    load_args->provider != NULL);
+      ret = btree_log_page (thread_p, load_args, &load_args->btid->sys_btid->vfid, dir_pgptr, load_args->page_log_mode);
       dir_pgptr = NULL;
       if (ret != NO_ERROR)
 	{
@@ -4347,8 +5054,9 @@ bt_load_nospace_for_new_oid (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int
 	}
 
       /* Save the current overflow page */
-      ret = btree_log_page (thread_p, &load_args->btid->sys_btid->vfid, load_args->ovf.pgptr, load_args->no_redo,
-			    load_args->provider != NULL);
+      ret =
+	btree_log_page (thread_p, load_args, &load_args->btid->sys_btid->vfid, load_args->ovf.pgptr,
+			load_args->page_log_mode);
       load_args->ovf.pgptr = NULL;
       if (ret != NO_ERROR)
 	{
@@ -4510,8 +5218,9 @@ bt_load_notify_to_vacuum (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, S_PARA
 		     pparam->rec_oid.pageid, pparam->rec_oid.slotid, pparam->class_oid.volid,
 		     pparam->class_oid.pageid, pparam->class_oid.slotid,
 		     load_args->btid->sys_btid->root_pageid, load_args->btid->sys_btid->vfid.volid,
-		     load_args->btid->sys_btid->vfid.fileid, MVCC_GET_INSID (&pparam->mvcc_header),
-		     MVCC_GET_DELID (&pparam->mvcc_header));
+		     load_args->btid->sys_btid->vfid.fileid,
+		     (unsigned long long) MVCC_GET_INSID (&pparam->mvcc_header),
+		     (unsigned long long) MVCC_GET_DELID (&pparam->mvcc_header));
     }
 
   /* Some objects have been recently deleted and couldn't be filtered (because there may be running transaction
@@ -4539,11 +5248,18 @@ bt_load_notify_to_vacuum (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, S_PARA
 			 pparam->orig_oid.volid, pparam->orig_oid.pageid, pparam->orig_oid.slotid,
 			 pparam->orig_class_oid.volid, pparam->orig_class_oid.pageid, pparam->orig_class_oid.slotid,
 			 load_args->btid->sys_btid->root_pageid, load_args->btid->sys_btid->vfid.volid,
-			 load_args->btid->sys_btid->vfid.fileid, MVCC_GET_INSID (&pparam->orig_mvcc_header),
-			 MVCC_GET_DELID (&pparam->orig_mvcc_header));
+			 load_args->btid->sys_btid->vfid.fileid,
+			 (unsigned long long) MVCC_GET_INSID (&pparam->orig_mvcc_header),
+			 (unsigned long long) MVCC_GET_DELID (&pparam->orig_mvcc_header));
 	}
 
       /* append log data */
+      ret = bt_load_decode_key (pparam);
+      if (ret != NO_ERROR)
+	{
+	  return ret;
+	}
+
       btree_mvcc_info_from_heap_mvcc_header (&pparam->orig_mvcc_header, &pparam->mvcc_info);
       ret =
 	btree_rv_save_keyval_for_undo (load_args->btid, &pparam->this_key, &pparam->orig_class_oid, &pparam->orig_oid,
@@ -4557,106 +5273,46 @@ bt_load_notify_to_vacuum (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, S_PARA
 
       if (load_args->worker_idx < 0)
 	{
-	  /* Transaction thread (serial build, or the px leader's own put): append directly, as the
-	   * pre-parallel code did -- no queue, no memory cap.  Only shard workers must queue below: they
-	   * share the leader's transaction descriptor and cannot append to its log stream themselves. */
+	  /* the transaction thread (serial build, or the px leader's own put) appends directly */
 	  log_append_undo_data2 (thread_p, RVBT_MVCC_NOTIFY_VACUUM, &load_args->btid->sys_btid->vfid, NULL, -1,
 				 notify_vacuum_rv_data_length, *notify_vacuum_rv_data);
-	  pgbuf_set_dirty (thread_p, pgptr, DONT_FREE);
-	  return NO_ERROR;
-	}
-      size_t new_capacity = load_args->vacuum_capacity == 0 ? 16 : load_args->vacuum_capacity * 2;
-      size_t reserved_size;
-      BT_LOAD_VACUUM_ITEM *new_items;
-      char *data;
-
-      if (load_args->vacuum_count == load_args->vacuum_capacity)
-	{
-	  if (new_capacity < load_args->vacuum_capacity || new_capacity > SIZE_MAX / sizeof (*new_items))
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, SIZE_MAX);
-	      return ER_OUT_OF_VIRTUAL_MEMORY;
-	    }
 	}
       else
 	{
-	  new_capacity = load_args->vacuum_capacity;
-	}
+	  /* a shard worker shares the leader's transaction descriptor and cannot append to its log stream: it
+	   * makes the record and mails it to the leader, in chains of BT_LOAD_MAIL_CHAIN */
+	  LOG_PRIOR_NODE *node;
 
-      reserved_size = new_capacity * sizeof (*new_items);
-      if ((size_t) notify_vacuum_rv_data_length > BT_LOAD_VACUUM_SLOT_LIMIT
-	  || load_args->vacuum_payload_size > BT_LOAD_VACUUM_SLOT_LIMIT - (size_t) notify_vacuum_rv_data_length
-	  || reserved_size > BT_LOAD_VACUUM_SLOT_LIMIT
-	  || load_args->vacuum_payload_size + (size_t) notify_vacuum_rv_data_length
-	  > BT_LOAD_VACUUM_SLOT_LIMIT - reserved_size)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BT_LOAD_NOTIFY_VACUUM_LIMIT, 1, (int) BT_LOAD_VACUUM_SLOT_LIMIT);
-	  return ER_BT_LOAD_NOTIFY_VACUUM_LIMIT;
-	}
-
-      if (new_capacity != load_args->vacuum_capacity)
-	{
-	  new_items = (BT_LOAD_VACUUM_ITEM *) realloc (load_args->vacuum_items, reserved_size);
-	  if (new_items == NULL)
+	  node = bt_load_make_log_record (thread_p, LOG_IS_MVCC_OPERATION (RVBT_MVCC_NOTIFY_VACUUM)
+					  ? LOG_MVCC_UNDO_DATA : LOG_UNDO_DATA, RVBT_MVCC_NOTIFY_VACUUM,
+					  &load_args->btid->sys_btid->vfid, NULL, -1, notify_vacuum_rv_data_length,
+					  *notify_vacuum_rv_data);
+	  if (node == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, reserved_size);
-	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	      /* e.g. no MVCCID, which only a release build lets pass with a notification */
+	      return er_errid ();
 	    }
-	  load_args->vacuum_items = new_items;
-	  load_args->vacuum_capacity = new_capacity;
+	  if (load_args->mail_chain == NULL)
+	    {
+	      load_args->mail_chain = node;
+	    }
+	  else
+	    {
+	      load_args->mail_chain_tail->next = node;
+	    }
+	  load_args->mail_chain_tail = node;
+	  if (++load_args->mail_chain_count >= BT_LOAD_MAIL_CHAIN)
+	    {
+	      ret = bt_load_mail_chain_flush (load_args);
+	      if (ret != NO_ERROR)
+		{
+		  return ret;
+		}
+	    }
 	}
-
-      data = (char *) malloc ((size_t) notify_vacuum_rv_data_length);
-      if (data == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, notify_vacuum_rv_data_length);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-      memcpy (data, *notify_vacuum_rv_data, (size_t) notify_vacuum_rv_data_length);
-      load_args->vacuum_items[load_args->vacuum_count].data = data;
-      load_args->vacuum_items[load_args->vacuum_count].length = notify_vacuum_rv_data_length;
-      load_args->vacuum_count++;
-      load_args->vacuum_payload_size += (size_t) notify_vacuum_rv_data_length;
       pgbuf_set_dirty (thread_p, pgptr, DONT_FREE);
     }
 
-  return NO_ERROR;
-}
-
-static void
-bt_load_clear_vacuum_notifications (LOAD_ARGS * load_args)
-{
-  size_t i;
-
-  for (i = 0; i < load_args->vacuum_count; i++)
-    {
-      free (load_args->vacuum_items[i].data);
-    }
-  free (load_args->vacuum_items);
-  load_args->vacuum_items = NULL;
-  load_args->vacuum_count = 0;
-  load_args->vacuum_capacity = 0;
-  load_args->vacuum_payload_size = 0;
-}
-
-static int
-bt_load_append_vacuum_notifications (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
-{
-  size_t i;
-  for (i = 0; i < load_args->vacuum_count; i++)
-    {
-      int error_before = er_errid ();
-      if (error_before != NO_ERROR)
-	{
-	  return error_before;
-	}
-      log_append_undo_data2 (thread_p, RVBT_MVCC_NOTIFY_VACUUM, &load_args->btid->sys_btid->vfid, NULL, -1,
-			     load_args->vacuum_items[i].length, load_args->vacuum_items[i].data);
-      if (er_errid () != NO_ERROR)
-	{
-	  return er_errid ();
-	}
-    }
   return NO_ERROR;
 }
 
@@ -4677,7 +5333,6 @@ static int
 btree_construct_leafs (THREAD_ENTRY * thread_p, const RECDES * in_recdes, void *arg)
 {
   int ret = NO_ERROR;
-  bool copy = false;
   RECDES sort_key_recdes, *recdes;
   char notify_vacuum_rv_data_buffer[IO_MAX_PAGE_SIZE + BTREE_MAX_ALIGN];
   char *notify_vacuum_rv_data_bufalign = PTR_ALIGN (notify_vacuum_rv_data_buffer, BTREE_MAX_ALIGN);
@@ -4691,6 +5346,7 @@ btree_construct_leafs (THREAD_ENTRY * thread_p, const RECDES * in_recdes, void *
   sparam.orig_oid = oid_Null_oid;
   sparam.orig_class_oid = oid_Null_oid;
   db_make_null (&sparam.this_key);
+  BTREE_KEY_INIT (&sparam.key, load_args->btid->key_type);
 
 #if defined (SERVER_MODE)
   assert (load_args->build_mvccid != MVCCID_NULL);
@@ -4704,7 +5360,7 @@ btree_construct_leafs (THREAD_ENTRY * thread_p, const RECDES * in_recdes, void *
     {
       load_args->report_n_nulls++;
     }
-  if ((ret = bt_load_get_buf_from_record (recdes, load_args, &sparam, copy)) != NO_ERROR)
+  if ((ret = bt_load_get_buf_from_record (recdes, load_args, &sparam)) != NO_ERROR)
     {
       goto error;
     }
@@ -4725,8 +5381,9 @@ btree_construct_leafs (THREAD_ENTRY * thread_p, const RECDES * in_recdes, void *
        * If different, then dump the current record and create a new record.
        */
       int sp_success = SP_SUCCESS;
-      int c = btree_compare_key (&sparam.this_key, &load_args->current_key, load_args->btid->key_type, 0, 1, NULL);
-      /* EQUALITY test only - doesn't care the reverse index */
+
+      assert (load_args->cur_key.data != NULL);
+      int c = bt_load_cmp_key_bytes (load_args->btid->key_type, sparam.key.data, load_args->cur_key.data, true);
       if (c == DB_GT)
 	{			/* Current key is finished; dump this output record to the disk page */
 	  ret = bt_load_make_new_record_on_leaf_page (thread_p, load_args, &sparam, &sp_success);
@@ -4757,10 +5414,8 @@ btree_construct_leafs (THREAD_ENTRY * thread_p, const RECDES * in_recdes, void *
   load_args->leaf.hdr.node_level = 1;
   if (sparam.this_key.need_clear)
     {
-      copy = true;
+      pr_clear_value (&sparam.this_key);
     }
-
-  btree_clear_key_value (&copy, &sparam.this_key);
 
   if (notify_vacuum_rv_data != NULL && notify_vacuum_rv_data != notify_vacuum_rv_data_bufalign)
     {
@@ -4774,7 +5429,10 @@ error:
   pgbuf_unfix_and_init_after_check (thread_p, load_args->leaf.pgptr);
   pgbuf_unfix_and_init_after_check (thread_p, load_args->ovf.pgptr);
 
-  btree_clear_key_value (&copy, &sparam.this_key);
+  if (sparam.this_key.need_clear)
+    {
+      pr_clear_value (&sparam.this_key);
+    }
 
   if (notify_vacuum_rv_data != NULL && notify_vacuum_rv_data != notify_vacuum_rv_data_bufalign)
     {
@@ -4833,42 +5491,22 @@ bt_load_claim_ovf_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VPID * v
   return NO_ERROR;
 }
 
+/*
+ * bt_load_store_overflow_key () - Store an overflow key in pages the provider hands out
+ *   return: error code
+ *   load_args(in): the LOAD_ARGS of the shard being built
+ *   key(in): the key as the image its pages take
+ *   first_vpid(out): the first overflow page
+ */
 static int
-bt_load_store_overflow_key (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, DB_VALUE * key, int key_len,
-			    BTREE_NODE_TYPE node_type, VPID * first_vpid)
+bt_load_store_overflow_key (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, const BTREE_KEY * key, VPID * first_vpid)
 {
-  TP_DOMAIN *domain = node_type == BTREE_LEAF_NODE ? load_args->btid->key_type : load_args->btid->nonleaf_key_type;
-  DB_VALUE converted, *key_ptr = key;
-  RECDES rec = RECDES_INITIALIZER;
-  OR_BUF buf;
   VPID *vpids = NULL;
   int remaining, npages, error = NO_ERROR;
 
-  if (DB_VALUE_DOMAIN_TYPE (key) != domain->type->id)
-    {
-      db_make_null (&converted);
-      if (tp_value_cast (key, &converted, domain, false) != DOMAIN_COMPATIBLE)
-	{
-	  return ER_FAILED;
-	}
-      key_ptr = &converted;
-      key_len = btree_get_disk_size_of_key (key_ptr);
-    }
-  rec.area_size = key_len;
-  rec.data = (char *) db_private_alloc (thread_p, (size_t) key_len);
-  if (rec.data == NULL)
-    {
-      error = ER_OUT_OF_VIRTUAL_MEMORY;
-      goto end;
-    }
-  or_init (&buf, rec.data, rec.area_size);
-  error = domain->type->index_writeval (&buf, key_ptr);
-  if (error != NO_ERROR)
-    {
-      goto end;
-    }
-  rec.length = CAST_BUFLEN (buf.ptr - buf.buffer);
-  remaining = rec.length - (DB_PAGESIZE - (int) offsetof (OVERFLOW_FIRST_PART, data));
+  assert (key != NULL && key->data != NULL && key->length > 0);
+
+  remaining = key->length - (DB_PAGESIZE - (int) offsetof (OVERFLOW_FIRST_PART, data));
   npages = 1;
   if (remaining > 0)
     {
@@ -4892,8 +5530,8 @@ bt_load_store_overflow_key (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, DB_V
   *first_vpid = vpids[0];
 
   {
-    char *data = rec.data;
-    int length = rec.length;
+    const char *data = key->data;
+    int length = key->length;
     for (int i = 0; i < npages; i++)
       {
 	PAGE_PTR page = pgbuf_fix (thread_p, &vpids[i], OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
@@ -4921,7 +5559,9 @@ bt_load_store_overflow_key (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, DB_V
 	  }
 	copy_length = MIN (capacity, length);
 	memcpy (target, data, (size_t) copy_length);
-	error = btree_log_page (thread_p, &load_args->btid->ovfid, page, true, true);
+	/* the record overflow_insert () makes: the redo of RVBT_COPYPAGE would turn the page into a b+tree page */
+	error = bt_load_log_page (thread_p, load_args, &load_args->btid->ovfid, page, load_args->page_log_mode,
+				  RVOVF_NEWPAGE_INSERT, 0, (int) (target - (char *) page) + copy_length);
 	if (error != NO_ERROR)
 	  {
 	    goto end;
@@ -4936,14 +5576,6 @@ end:
     {
       free_and_init (vpids);
     }
-  if (rec.data != NULL)
-    {
-      db_private_free_and_init (thread_p, rec.data);
-    }
-  if (key_ptr != key)
-    {
-      pr_clear_value (key_ptr);
-    }
   return error;
 }
 
@@ -4953,11 +5585,10 @@ end:
  *   arg(in): the LOAD_ARGS of the shard being built
  */
 static int
-bt_load_store_overflow_key_hook (THREAD_ENTRY * thread_p, void *arg, DB_VALUE * key, int key_len,
-				 BTREE_NODE_TYPE node_type, VPID * first_vpid)
+bt_load_store_overflow_key_hook (THREAD_ENTRY * thread_p, void *arg, const BTREE_KEY * key, VPID * first_vpid)
 {
   LOAD_ARGS *load_args = (LOAD_ARGS *) arg;
-  int error = bt_load_store_overflow_key (thread_p, load_args, key, key_len, node_type, first_vpid);
+  int error = bt_load_store_overflow_key (thread_p, load_args, key, first_vpid);
 
   if (error == NO_ERROR)
     {
@@ -4967,25 +5598,20 @@ bt_load_store_overflow_key_hook (THREAD_ENTRY * thread_p, void *arg, DB_VALUE * 
 }
 
 /*
- * bt_load_write_record () - btree_write_record () for the index load, taking overflow-key pages from the provider
+ * bt_load_write_record () - btree_write_record_ex () for the index load, taking overflow-key pages from the provider
  *   return: error code
+ *   key(in): the key as the image the record takes
  *
- * Note: Only overflow keys of a parallel shard build need the provider's page pool; every other record goes through
- * btree_write_record () unchanged.
+ * Note: Only overflow keys of a parallel shard build need the provider's page pool.
  */
 static int
-bt_load_write_record (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, void *node_rec, DB_VALUE * key,
-		      BTREE_NODE_TYPE node_type, int key_type, int key_len, OID * class_oid, OID * oid,
-		      BTREE_MVCC_INFO * mvcc_info, RECDES * rec)
+bt_load_write_record (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, void *node_rec, const BTREE_KEY * key,
+		      BTREE_NODE_TYPE node_type, int key_type, OID * class_oid, OID * oid, BTREE_MVCC_INFO * mvcc_info,
+		      RECDES * rec)
 {
-  if (key_type != BTREE_OVERFLOW_KEY || load_args->provider == NULL)
-    {
-      return btree_write_record (thread_p, load_args->btid, node_rec, key, node_type, key_type, key_len, true,
-				 class_oid, oid, mvcc_info, rec);
-    }
-
-  return btree_write_record_ex (thread_p, load_args->btid, node_rec, key, node_type, key_type, key_len, true,
-				class_oid, oid, mvcc_info, rec, bt_load_store_overflow_key_hook, load_args);
+  return btree_write_record_ex (thread_p, load_args->btid, node_rec, key, node_type, key_type, class_oid, oid,
+				mvcc_info, rec,
+				load_args->provider != NULL ? bt_load_store_overflow_key_hook : NULL, load_args);
 }
 
 int
@@ -5056,6 +5682,7 @@ bt_load_alloc_shard_load_args (THREAD_ENTRY * thread_p, const LOAD_ARGS * src, B
   VPID_SET_NULL (&load_args->vpid_first_leaf);
   VPID_SET_NULL (&load_args->report_first_leaf_vpid);
   VPID_SET_NULL (&load_args->report_last_leaf_vpid);
+  VPID_SET_NULL (&load_args->vpid_last_leaf);
   load_args->n_keys = 0;
   load_args->report_local_max_key_len = 0;
   load_args->report_n_keys = 0;
@@ -5064,17 +5691,21 @@ bt_load_alloc_shard_load_args (THREAD_ENTRY * thread_p, const LOAD_ARGS * src, B
   load_args->report_overflow_key_count = 0;
   load_args->report_first_error = NO_ERROR;
   load_args->report_published = false;
-  load_args->vacuum_items = NULL;
-  load_args->vacuum_count = 0;
-  load_args->vacuum_capacity = 0;
-  load_args->vacuum_payload_size = 0;
+  /* A shard worker does not append to the log itself: the no-logging build writes no content redo, and a logged
+   * build has the worker mail the redo of its pages to the leader. */
+  assert (src->page_log_mode != BT_LOAD_LOG_BY_LEADER);
+  load_args->page_log_mode = (src->page_log_mode == BT_LOAD_LOG_NO_REDO) ? BT_LOAD_LOG_NO_REDO : BT_LOAD_LOG_BY_LEADER;
+  load_args->mail_chain = NULL;
+  load_args->mail_chain_tail = NULL;
+  load_args->mail_chain_count = 0;
   /* CBRD-24094: the overflow OID directory state is per-chain, hence per-worker; ovf_dir itself is a property of the index and
    * is inherited from the leader. */
   VPID_SET_NULL (&load_args->ovf_dir_vpid);
   load_args->ovf_dir_entries = NULL;
   load_args->ovf_dir_count = 0;
   load_args->ovf_dir_capacity = 0;
-  db_make_null (&load_args->current_key);
+  BTREE_KEY_INIT (&load_args->cur_key, load_args->btid->key_type);
+  BTREE_KEY_INIT (&load_args->nleaf_key, load_args->btid->nonleaf_key_type);
 
   load_args->leaf_nleaf_recdes.data = NULL;
   load_args->ovf_recdes.data = NULL;
@@ -5105,8 +5736,9 @@ bt_load_free_shard_load_args (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
   os_free_and_init (load_args->leaf_nleaf_recdes.data);
   os_free_and_init (load_args->ovf_recdes.data);
   free_and_init (load_args->ovf_dir_entries);
-  pr_clear_value (&load_args->current_key);
-  bt_load_clear_vacuum_notifications (load_args);
+  bt_load_clear_keys (load_args);
+  /* bt_load_worker_epilogue () mailed or dropped the chain */
+  assert (load_args->mail_chain == NULL);
   free_and_init (load_args);
 }
 
@@ -5137,7 +5769,7 @@ bt_load_worker_close_shard (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
       return error;
     }
   load_args->report_first_leaf_vpid = load_args->vpid_first_leaf;
-  load_args->report_last_leaf_vpid = load_args->leaf.vpid;
+  load_args->report_last_leaf_vpid = load_args->vpid_last_leaf;
   load_args->report_n_keys = load_args->n_keys;
   return NO_ERROR;
 }
@@ -5151,7 +5783,20 @@ bt_load_worker_epilogue (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int err
   pgbuf_unfix_and_init_after_check (thread_p, load_args->leaf.pgptr);
   pgbuf_unfix_and_init_after_check (thread_p, load_args->ovf.pgptr);
   pgbuf_unfix_and_init_after_check (thread_p, load_args->nleaf.pgptr);
-  pr_clear_value (&load_args->current_key);
+  bt_load_clear_keys (load_args);
+  if (error == NO_ERROR)
+    {
+      /* the notifications still collected, before this worker reports done: the leader stops draining the mailbox
+       * once every worker has */
+      error = bt_load_mail_chain_flush (load_args);
+    }
+  else
+    {
+      bt_load_free_prior_chain (load_args->mail_chain);
+      load_args->mail_chain = NULL;
+      load_args->mail_chain_tail = NULL;
+      load_args->mail_chain_count = 0;
+    }
   load_args->report_first_error = error;
   pthread_mutex_lock (&provider->mtx);
   if (error == NO_ERROR)
@@ -5161,14 +5806,7 @@ bt_load_worker_epilogue (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int err
   else
     {
       slot->state = BT_LOAD_SLOT_ERROR;
-      if (provider->first_error == NO_ERROR)
-	{
-	  provider->first_error = error;
-	}
-      for (int i = 0; i < provider->n_workers; i++)
-	{
-	  pthread_cond_broadcast (&provider->cond_worker[i]);
-	}
+      bt_load_provider_fail_locked (provider, error);
     }
   load_args->report_published = true;
   pthread_cond_signal (&provider->cond_main);
@@ -5182,13 +5820,19 @@ bt_load_decode_sort_record_key (THREAD_ENTRY * thread_p, const RECDES * recdes, 
 {
   S_PARAM_ST sparam;
   RECDES copy = *recdes;
+  DB_VALUE key;
+
   memset (&sparam, 0, sizeof (sparam));
-  db_make_null (&sparam.this_key);
-  if (bt_load_get_buf_from_record (&copy, load_args, &sparam, true) != NO_ERROR)
+  db_make_null (&key);
+
+  /* the splitter outlives the record, so the value must take its own copy.  A failed index_readval () can leave a
+   * half-built value behind, so key_out is published only once the decode succeeded. */
+  if (bt_load_get_buf_from_record (&copy, load_args, &sparam) != NO_ERROR
+      || bt_load_key_to_value (&sparam.key, &key, true) != NO_ERROR)
     {
       return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
     }
-  *key_out = sparam.this_key;
+  *key_out = key;
   return NO_ERROR;
 }
 
@@ -5252,13 +5896,15 @@ bt_load_patch_seam (THREAD_ENTRY * thread_p, LOAD_ARGS * main_load_args, LOAD_AR
     }
   header_left->next_vpid = right->report_first_leaf_vpid;
   header_right->prev_vpid = left->report_last_leaf_vpid;
-  error = btree_log_page (thread_p, &main_load_args->btid->sys_btid->vfid, page_left, true, true);
+  error = btree_log_page (thread_p, main_load_args, &main_load_args->btid->sys_btid->vfid, page_left,
+			  main_load_args->page_log_mode);
   page_left = NULL;
   if (error != NO_ERROR)
     {
       goto end;
     }
-  error = btree_log_page (thread_p, &main_load_args->btid->sys_btid->vfid, page_right, true, true);
+  error = btree_log_page (thread_p, main_load_args, &main_load_args->btid->sys_btid->vfid, page_right,
+			  main_load_args->page_log_mode);
   page_right = NULL;
 
 end:
@@ -5309,27 +5955,25 @@ bt_load_px_join_finalize (THREAD_ENTRY * thread_p, LOAD_ARGS * main_load_args, L
 	  return ER_FAILED;
 	}
       local_max_key_len = MAX (local_max_key_len, shard_load_args[i]->report_local_max_key_len);
-      if (bt_load_append_vacuum_notifications (thread_p, shard_load_args[i]) != NO_ERROR)
-	{
-	  return er_errid ();
-	}
-      bt_load_clear_vacuum_notifications (shard_load_args[i]);
     }
+
+  main_load_args->provider = provider;
   for (int i = 1; i < n_shards; i++)
     {
       error = bt_load_patch_seam (thread_p, main_load_args, shard_load_args[i - 1], shard_load_args[i]);
       if (error != NO_ERROR)
 	{
-	  return error;
+	  goto end;
 	}
     }
 
-  main_load_args->provider = provider;
   main_load_args->new_page_fn = bt_load_new_page_main_inline;
   main_load_args->vpid_first_leaf = shard_load_args[0]->report_first_leaf_vpid;
+  main_load_args->vpid_last_leaf = shard_load_args[n_shards - 1]->report_last_leaf_vpid;
   if (report_n_keys > INT_MAX)
     {
-      return ER_FAILED;
+      error = ER_FAILED;
+      goto end;
     }
   n_keys = (int) report_n_keys;
   main_load_args->n_keys = n_keys;
@@ -5344,11 +5988,19 @@ bt_load_px_join_finalize (THREAD_ENTRY * thread_p, LOAD_ARGS * main_load_args, L
   main_load_args->report_overflow_key_count = overflow_key_count;
 
   /*
-   * Fully-null keys never enter the final sort run. SORT_ARGS totals, which already include partial-null records,
-   * remain authoritative for root/global statistics; report_n_nulls is the checked construct-shard subtotal.
+   * The root statistics take the SORT_ARGS totals.  Its n_nulls counts the fully-null keys, which never enter a
+   * sort run, so the shards cannot count them; report_n_nulls counts the records of the runs that have a null
+   * column, another set.
    */
-  return btree_build_nleafs (thread_p, main_load_args, main_load_args->sort_args->n_nulls,
-			     main_load_args->sort_args->n_oids, n_keys);
+  error = btree_build_nleafs (thread_p, main_load_args, main_load_args->sort_args->n_nulls,
+			      main_load_args->sort_args->n_oids, n_keys);
+
+end:
+  /* the shard put closes the provider once this returns: the main load args let go of it, and of the page source
+   * that takes from it, here */
+  main_load_args->provider = NULL;
+  main_load_args->new_page_fn = bt_load_new_page_serial;
+  return error;
 }
 
 
@@ -5386,13 +6038,12 @@ btree_index_sort (THREAD_ENTRY * thread_p, SORT_ARGS * sort_args, BTSORT_PUT_FUN
 	}
     }
 
-  return btree_sort (thread_p, &btree_sort_get_next, sort_args, out_func, out_args, compare_driver,
-		     sort_args, includes_tde_class);
+  return btree_sort (thread_p, &btree_sort_get_next, sort_args, out_func, out_args, includes_tde_class);
 }
 
 static SCAN_CODE
 get_next_vpid (THREAD_ENTRY * thread_p, ftab_set & ftab, FILE_PARTIAL_SECTOR * fsector, int *offset,
-	       VPID * vpid_out, HEAP_SCANCACHE * scan_cache, PGBUF_WATCHER * old_pgwatcher, HFID * hfid)
+	       VPID * vpid_out, HEAP_SCANCACHE * scan_cache, HFID * hfid)
 {
   int error = NO_ERROR;
   assert (*offset >= 0);
@@ -5406,10 +6057,6 @@ get_next_vpid (THREAD_ENTRY * thread_p, ftab_set & ftab, FILE_PARTIAL_SECTOR * f
 	  if (VSID_IS_NULL (&new_fsector.vsid))
 	    {
 	      /* end */
-	      if (old_pgwatcher->pgptr != NULL)
-		{
-		  pgbuf_ordered_unfix (thread_p, old_pgwatcher);
-		}
 	      return S_END;
 	    }
 	  *fsector = new_fsector;
@@ -5433,9 +6080,11 @@ get_next_vpid (THREAD_ENTRY * thread_p, ftab_set & ftab, FILE_PARTIAL_SECTOR * f
 	    }
 	  if (bit64_is_set (fsector->page_bitmap, *offset))
 	    {
+	      /* release the current page first: the next VPID comes from the scan-start bitmap, not from this page's
+	       * chain link, and holding this page while waiting deadlocks with vacuum deallocating an empty page */
 	      if (scan_cache->page_watcher.pgptr != NULL)
 		{
-		  pgbuf_replace_watcher (thread_p, &scan_cache->page_watcher, old_pgwatcher);
+		  pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
 		}
 
 	      error = pgbuf_ordered_fix (thread_p, vpid_out, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ,
@@ -5448,10 +6097,6 @@ get_next_vpid (THREAD_ENTRY * thread_p, ftab_set & ftab, FILE_PARTIAL_SECTOR * f
 		  if (error != NO_ERROR && error != ER_PB_BAD_PAGEID)
 		    {
 		      /* non-dealloc error (e.g. ER_INTERRUPTED): propagate */
-		      if (old_pgwatcher->pgptr != NULL)
-			{
-			  pgbuf_ordered_unfix (thread_p, old_pgwatcher);
-			}
 		      return S_ERROR;
 		    }
 		  /* when bitmap is built, that page was valid.
@@ -5459,11 +6104,6 @@ get_next_vpid (THREAD_ENTRY * thread_p, ftab_set & ftab, FILE_PARTIAL_SECTOR * f
 		   * this is not error, it can be ignored */
 		  er_clear ();
 		  continue;
-		}
-
-	      if (old_pgwatcher->pgptr != NULL)
-		{
-		  pgbuf_ordered_unfix (thread_p, old_pgwatcher);
 		}
 
 	      if (error != NO_ERROR)
@@ -5506,8 +6146,6 @@ btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, voi
   MVCC_SATISFIES_SNAPSHOT_RESULT snapshot_dirty_satisfied;
   bool is_btree_ops_log = prm_get_bool_value (PRM_ID_LOG_BTREE_OPS);
 
-  PGBUF_WATCHER old_pgwatcher;
-  HFID hfid;
   VPID vpid = vpid_Null_vpid;
 
   OID slot_resume_oid;
@@ -5522,8 +6160,6 @@ btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, voi
   mvcc_snapshot_dirty.snapshot_fnc = mvcc_satisfies_dirty;
 
   VPID_SET_NULL (&vpid);
-  hfid = sort_args->hfids[0];
-  PGBUF_INIT_WATCHER (&old_pgwatcher, PGBUF_ORDERED_HEAP_NORMAL, &hfid);
 
   OID_SET_NULL (&slot_resume_oid);
 
@@ -5531,7 +6167,7 @@ btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, voi
     {
       page_iter_scan_result =
 	get_next_vpid (thread_p, (*sort_args->ftab_sets)[sort_args->cur_class], &sort_args->curr_sec,
-		       &sort_args->curr_pgoffset, &vpid, &sort_args->hfscan_cache, &old_pgwatcher,
+		       &sort_args->curr_pgoffset, &vpid, &sort_args->hfscan_cache,
 		       &sort_args->hfids[sort_args->cur_class]);
       if (page_iter_scan_result == S_END)
 	{
@@ -5595,7 +6231,7 @@ btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, voi
 	  {
 	    page_iter_scan_result =
 	      get_next_vpid (thread_p, (*sort_args->ftab_sets)[sort_args->cur_class], &sort_args->curr_sec,
-			     &sort_args->curr_pgoffset, &vpid, &sort_args->hfscan_cache, &old_pgwatcher,
+			     &sort_args->curr_pgoffset, &vpid, &sort_args->hfscan_cache,
 			     &sort_args->hfids[sort_args->cur_class]);
 	    if (page_iter_scan_result == S_END)
 	      {
@@ -5654,8 +6290,6 @@ btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, voi
 				   sort_args->btid->sys_btid->root_pageid, sort_args->btid->sys_btid->vfid.volid,
 				   sort_args->btid->sys_btid->vfid.fileid);
 		  }
-		hfid = sort_args->hfids[sort_args->cur_class];
-		PGBUF_INIT_WATCHER (&old_pgwatcher, PGBUF_ORDERED_HEAP_NORMAL, &hfid);
 	      }
 	    continue;
 	  }
@@ -5774,7 +6408,7 @@ btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, voi
 	  continue;
 	}
 
-      key_len = btree_get_disk_size_of_key (dbvalue_ptr);
+      key_len = sort_args->key_type->type->get_index_size_of_value (dbvalue_ptr);
       if (key_len > 0)
 	{
 	  result = bt_load_put_buf_to_record (temp_recdes, sort_args, value_has_null, &prev_oid, &mvcc_header,
@@ -5900,7 +6534,7 @@ btree_sort_get_next (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg)
       scan_result =
 	heap_next (thread_p, &sort_args->hfids[cur_class], &sort_args->class_ids[cur_class], &sort_args->cur_oid,
 		   &sort_args->in_recdes, &sort_args->hfscan_cache,
-		   sort_args->hfscan_cache.cache_last_fix_page ? PEEK : COPY);
+		   sort_args->hfscan_cache.cache_last_fix_page ? PEEK : COPY, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 
       switch (scan_result)
 	{
@@ -6070,7 +6704,7 @@ btree_sort_get_next (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg)
 	  continue;
 	}
 
-      key_len = sort_args->key_type->type->get_disk_size_of_value (dbvalue_ptr);
+      key_len = sort_args->key_type->type->get_index_size_of_value (dbvalue_ptr);
       if (key_len > 0)
 	{
 	  result = bt_load_put_buf_to_record (temp_recdes, sort_args, value_has_null, &prev_oid, &mvcc_header,
@@ -6119,151 +6753,6 @@ nofit:
     }
 
   return BTSORT_REC_DOESNT_FIT;
-}
-
-/*
- * compare_driver () -
- *   return:
- *   first(in): first sort record (see bt_load_put_buf_to_record)
- *   second(in): second sort record
- *   arg(in): SORT_ARGS
- */
-static int
-compare_driver (const void *first, const void *second, void *arg)
-{
-  char *mem1 = (char *) first;
-  char *mem2 = (char *) second;
-  int has_null;
-  SORT_ARGS *sort_args;
-  TP_DOMAIN *key_type;
-  char *oidptr1, *oidptr2;
-  int c = DB_UNK;
-
-  sort_args = (SORT_ARGS *) arg;
-  key_type = sort_args->key_type;
-
-  assert (PTR_ALIGN (mem1, INT_ALIGNMENT) == mem1);
-  assert (PTR_ALIGN (mem2, INT_ALIGNMENT) == mem2);
-
-  /* key_off skips the OIDs and the MVCCIDs at once */
-  has_null = BTSORT_REC_HDR (mem1)->has_null || BTSORT_REC_HDR (mem2)->has_null;
-
-  oidptr1 = BTSORT_REC_BODY (mem1);
-  oidptr2 = BTSORT_REC_BODY (mem2);
-
-  mem1 = BTSORT_REC_KEY (mem1);
-  mem2 = BTSORT_REC_KEY (mem2);
-
-  assert (PTR_ALIGN (mem1, INT_ALIGNMENT) == mem1);
-  assert (PTR_ALIGN (mem2, INT_ALIGNMENT) == mem2);
-
-  if (TP_DOMAIN_TYPE (key_type) == DB_TYPE_MIDXKEY)
-    {
-      int i;
-      char *nullmap_ptr1, *nullmap_ptr2;
-      int header_size;
-      TP_DOMAIN *dom;
-
-      /* fast implementation of pr_midxkey_compare (). do not use DB_VALUE container for speed-up */
-
-      nullmap_ptr1 = mem1;
-      nullmap_ptr2 = mem2;
-
-      header_size = or_multi_header_size (key_type->precision);
-
-      mem1 += header_size;
-      mem2 += header_size;
-
-#if !defined(NDEBUG)
-      for (i = 0, dom = key_type->setdomain; dom; dom = dom->next, i++);
-      assert (i == key_type->precision);
-
-      if (sort_args->func_index_info != NULL)
-	{
-	  /* In the following cases, the precision may be smaller than n_attrs.  
-	   * create index idx on tbl(left(s2, v1),v3); 
-	   * So, remove the assert().  */
-	  //assert (sort_args->n_attrs <= key_type->precision);
-	}
-      else
-	{
-	  assert (sort_args->n_attrs == key_type->precision);
-	}
-      assert (key_type->setdomain != NULL);
-#endif
-
-      for (i = 0, dom = key_type->setdomain; i < key_type->precision && dom; i++, dom = dom->next)
-	{
-	  /* val1 or val2 is NULL */
-	  if (has_null)
-	    {
-	      if (or_multi_is_null (nullmap_ptr1, i))
-		{		/* element val is null? */
-		  if (or_multi_is_null (nullmap_ptr2, i))
-		    {
-		      continue;
-		    }
-
-		  c = DB_LT;
-		  break;	/* exit for-loop */
-		}
-	      else if (or_multi_is_null (nullmap_ptr2, i))
-		{
-		  c = DB_GT;
-		  break;	/* exit for-loop */
-		}
-	    }
-
-	  /* check for val1 and val2 same domain */
-	  c = dom->type->index_cmpdisk (mem1, mem2, dom, 0, 1, NULL);
-	  assert (c == DB_LT || c == DB_EQ || c == DB_GT);
-
-	  if (c != DB_EQ)
-	    {
-	      break;		/* exit for-loop */
-	    }
-
-	  mem1 += pr_midxkey_element_disk_size (mem1, dom);
-	  mem2 += pr_midxkey_element_disk_size (mem2, dom);
-	}			/* for (i = 0; ... ) */
-      assert (c == DB_LT || c == DB_EQ || c == DB_GT);
-
-      if (dom && dom->is_desc)
-	{
-	  c = ((c == DB_GT) ? DB_LT : (c == DB_LT) ? DB_GT : c);
-	}
-    }
-  else
-    {
-      /* The sort record key is written by data_writeval (), so data_cmpdisk () is the matching reader.
-       * The index_ family is a different byte layout, for the key image on a b+tree page. */
-      assert (tp_valid_indextype (TP_DOMAIN_TYPE (key_type)));
-
-      c = key_type->type->data_cmpdisk (mem1, mem2, key_type, 0, 1, NULL);
-
-      /* for single-column desc index */
-      if (key_type->is_desc)
-	{
-	  c = ((c == DB_GT) ? DB_LT : (c == DB_LT) ? DB_GT : c);
-	}
-    }
-
-  /* the sort engine reads DB_UNK (-2) as "less than", which would silently break the order */
-  assert_release (c == DB_LT || c == DB_EQ || c == DB_GT);
-
-  /* compare OID for non-unique index */
-  if (c == DB_EQ)
-    {
-      OID first_oid, second_oid;
-
-      OR_GET_OID (oidptr1, &first_oid);
-      OR_GET_OID (oidptr2, &second_oid);
-
-      assert_release (!OID_EQ (&first_oid, &second_oid));
-      return (OID_LT (&first_oid, &second_oid) ? DB_LT : DB_GT);
-    }
-
-  return c;
 }
 
 /*
@@ -6509,22 +6998,9 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
   HFID pk_dummy_hfid;
   BTREE_SCAN_PART *partitions = NULL;
   bool has_nulls = false;
-
-  bool has_deduplicate_key_col = false;
-  DB_VALUE new_fk_key[2];
-  DB_VALUE *fk_key_ptr = &fk_key;
-
-  db_make_null (&(new_fk_key[0]));
-  db_make_null (&(new_fk_key[1]));
-  if (sort_args->n_attrs > 1)
-    {
-      // We cannot make a PK with a function. Therefore, only the last member is checked.  
-      has_deduplicate_key_col = IS_DEDUPLICATE_KEY_ATTR_ID (sort_args->attr_ids[sort_args->n_attrs - 1]);
-      if (has_deduplicate_key_col)
-	{
-	  fk_key_ptr = &(new_fk_key[0]);
-	}
-    }
+  bool is_lookup_each_key = false;
+  TP_DOMAIN *fk_dom, *pk_dom;
+  bool has_same_dir = false, has_reverse_dir = false;
 
   btree_init_temp_key_value (&clear_fk_key, &fk_key);
   btree_init_temp_key_value (&clear_pk_key, &pk_key);
@@ -6560,8 +7036,32 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
       goto end;
     }
 
-  /* Set the order. */
-  is_fk_scan_desc = (sort_args->key_type->is_desc != pk_bt_scan.btid_int.key_type->is_desc);
+  /* Walking both leaf levels together needs one key order: the FK is read forward when every column has the PK's
+   * direction and backward when every column has the opposite one. Otherwise each key is looked up from the root.
+   * A key that is not a midxkey is a list of one column. */
+  fk_dom = sort_args->key_type;
+  pk_dom = pk_bt_scan.btid_int.key_type;
+  if (TP_DOMAIN_TYPE (fk_dom) == DB_TYPE_MIDXKEY)
+    {
+      fk_dom = fk_dom->setdomain;
+    }
+  if (TP_DOMAIN_TYPE (pk_dom) == DB_TYPE_MIDXKEY)
+    {
+      pk_dom = pk_dom->setdomain;
+    }
+  for (; fk_dom != NULL && pk_dom != NULL; fk_dom = fk_dom->next, pk_dom = pk_dom->next)
+    {
+      if (fk_dom->is_desc == pk_dom->is_desc)
+	{
+	  has_same_dir = true;
+	}
+      else
+	{
+	  has_reverse_dir = true;
+	}
+    }
+  is_fk_scan_desc = (has_reverse_dir && !has_same_dir);
+  is_lookup_each_key = (has_reverse_dir && has_same_dir);
 
   /* Get the corresponding leaf of the foreign key. */
   if (!is_fk_scan_desc)
@@ -6571,8 +7071,8 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
     }
   else
     {
-      /* Get the last leaf. Current leaf is the last one. */
-      vpid = load_args->leaf.vpid;
+      /* Get the last leaf. */
+      vpid = load_args->vpid_last_leaf;
     }
 
   /* Init slot id */
@@ -6594,6 +7094,18 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
       part_count = pcontext.count - 1;	/* exclude partitioned table */
 
       assert (part_count <= MAX_PARTITIONS);
+
+      /* a DELETE or UPDATE that names a partition locks only the partition, out of reach of the SIX above */
+      for (i = 1; i < pcontext.count; i++)
+	{
+	  lock_ret =
+	    lock_object (thread_p, &pcontext.partitions[i].class_oid, oid_Root_class_oid, SIX_LOCK, LK_UNCOND_LOCK);
+	  if (lock_ret != LK_GRANTED)
+	    {
+	      ASSERT_ERROR_AND_SET (ret);
+	      goto end;
+	    }
+	}
 
       partitions = (BTREE_SCAN_PART *) malloc (part_count * sizeof (BTREE_SCAN_PART));
       if (partitions == NULL)
@@ -6684,31 +7196,14 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	  continue;
 	}
 
-      if (has_deduplicate_key_col)
-	{
-	  assert (!DB_IS_NULL (&fk_key));
-	  assert (DB_VALUE_DOMAIN_TYPE (&fk_key) == DB_TYPE_MIDXKEY);
-
-	  DB_VALUE *new_ptr = (fk_key_ptr == &(new_fk_key[0])) ? &(new_fk_key[1]) : &(new_fk_key[0]);
-
-	  pr_clear_value (new_ptr);
-	  ret = btree_remake_reference_key_with_FK (thread_p, pk_bt_scan.btid_int.key_type, &fk_key, new_ptr);
-	  if (ret != NO_ERROR)
-	    {
-	      ASSERT_ERROR ();
-	      break;
-	    }
-
-	  if (btree_compare_key (fk_key_ptr, new_ptr, pk_bt_scan.btid_int.key_type, 1, 1, NULL) == DB_EQ)
-	    {			/* Remove the added deduplicate_key_attr and it can be the same key. */
-	      continue;
-	    }
-
-	  fk_key_ptr = new_ptr;
-	}
-
       /* We got the value from the foreign key, now search through the primary key index. */
       found = false;
+
+      if (DB_VALUE_TYPE (&fk_key) == DB_TYPE_MIDXKEY)
+	{
+	  /* The key was read with the FK's domain; the PK is searched and compared with its own. */
+	  fk_key.data.midxkey.domain = pk_bt_scan.btid_int.key_type;
+	}
 
       if (partitions)
 	{
@@ -6716,16 +7211,25 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	  BTID_COPY (&pk_btid, sort_args->fk_refcls_pk_btid);
 
 	  /* Get the correct oid, btid and partition of the key we are looking for. */
-	  ret = partition_prune_partition_index (&pcontext, fk_key_ptr, &pk_clsoid, &pk_btid, &pos);
+	  ret = partition_prune_partition_index (&pcontext, &fk_key, &pk_clsoid, &pk_btid, &pos);
 	  if (ret != NO_ERROR)
 	    {
+	      break;
+	    }
+	  if (pos < 0)
+	    {
+	      /* No partition can hold the value: the foreign key is invalid. */
+	      val_print = pr_valstring (&fk_key);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, sort_args->fk_name,
+		      (val_print ? val_print : "unknown value"));
+	      ret = ER_FK_INVALID;
+	      db_private_free (thread_p, val_print);
 	      break;
 	    }
 
 	  if (BTID_IS_NULL (&partitions[pos].btid))
 	    {
-	      /* No need to lock individual partitions here, since the partitioned table is already locked */
-	      ret = partition_prune_unique_btid (&pcontext, fk_key_ptr, &pk_clsoid, &pk_dummy_hfid, &pk_btid);
+	      ret = partition_prune_unique_btid (&pcontext, &fk_key, &pk_clsoid, &pk_dummy_hfid, &pk_btid);
 	      if (ret != NO_ERROR)
 		{
 		  break;
@@ -6751,8 +7255,8 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
       if (pk_bt_scan.C_page == NULL)
 	{
 	  /* No search has been initiated yet, we start from root. */
-	  ret = btree_locate_key (thread_p, &pk_bt_scan.btid_int, fk_key_ptr, &pk_bt_scan.C_vpid, &pk_bt_scan.slot_id,
-				  &pk_bt_scan.C_page, &found);
+	  ret = btree_locate_key (thread_p, &pk_bt_scan.btid_int, &fk_key, NULL, DB_EQ, &pk_bt_scan.C_vpid,
+				  &pk_bt_scan.slot_id, &pk_bt_scan.C_page, &found);
 	  if (ret != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
@@ -6761,7 +7265,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	  else if (!found)
 	    {
 	      /* Value was not found at all, it means the foreign key is invalid. */
-	      val_print = pr_valstring (fk_key_ptr);
+	      val_print = pr_valstring (&fk_key);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, sort_args->fk_name,
 		      (val_print ? val_print : "unknown value"));
 	      ret = ER_FK_INVALID;
@@ -6784,7 +7288,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	      if (!pk_has_slot_visible)
 		{
 		  /* No visible object in current page, but the key was located here. Should not happen often. */
-		  val_print = pr_valstring (fk_key_ptr);
+		  val_print = pr_valstring (&fk_key);
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, sort_args->fk_name,
 			  (val_print ? val_print : "unknown value"));
 		  ret = ER_FK_INVALID;
@@ -6816,7 +7320,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 		{
 		  /* The primary key has ended, but the value from foreign key was not found. */
 		  /* Foreign key is invalid. Set error. */
-		  val_print = pr_valstring (fk_key_ptr);
+		  val_print = pr_valstring (&fk_key);
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, sort_args->fk_name,
 			  (val_print ? val_print : "unknown value"));
 		  ret = ER_FK_INVALID;
@@ -6825,7 +7329,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 		}
 
 	      /* We need to compare the current value with the new value from the primary key. */
-	      compare_ret = btree_compare_key (&pk_key, fk_key_ptr, pk_bt_scan.btid_int.key_type, 1, 1, NULL);
+	      compare_ret = btree_compare_key (&pk_key, &fk_key, pk_bt_scan.btid_int.key_type, 1, 1, NULL);
 	      if (compare_ret == DB_EQ)
 		{
 		  /* Found value, stop searching in pk. */
@@ -6839,7 +7343,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	      else
 		{
 		  /* Fk is invalid. Set error. */
-		  val_print = pr_valstring (fk_key_ptr);
+		  val_print = pr_valstring (&fk_key);
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, sort_args->fk_name,
 			  (val_print ? val_print : "unknown value"));
 		  ret = ER_FK_INVALID;
@@ -6853,6 +7357,11 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	      old_page = pk_bt_scan.C_page;
 	      pk_bt_scan.C_page = NULL;
 	    }
+	}
+
+      if (is_lookup_each_key)
+	{
+	  pgbuf_unfix_and_init_after_check (thread_p, pk_bt_scan.C_page);
 	}
 
       if (partitions)
@@ -6889,8 +7398,6 @@ end:
   btree_clear_key_value (&clear_fk_key, &fk_key);
   btree_clear_key_value (&clear_pk_key, &pk_key);
 
-  pr_clear_value (&(new_fk_key[0]));
-  pr_clear_value (&(new_fk_key[1]));
 
   if (clear_pcontext == true)
     {
@@ -7012,6 +7519,8 @@ btree_advance_to_next_slot_and_fix_page (THREAD_ENTRY * thread_p, BTID_INT * bti
   /* If it is the first search. */
   if (*slot_id == -1)
     {
+      /* A walk starts at the first leaf, or at the last one when it goes backward. */
+      assert (VPID_ISNULL (is_desc ? &local_header->next_vpid : &local_header->prev_vpid));
       *slot_id = is_desc ? (*key_cnt + 1) : 0;
     }
 
@@ -7044,13 +7553,14 @@ btree_advance_to_next_slot_and_fix_page (THREAD_ENTRY * thread_p, BTID_INT * bti
 	      /* unfix old page */
 	      pgbuf_unfix_and_init (thread_p, old_page);
 
-	      *slot_id = is_desc ? *key_cnt : 1;
-
 	      /* Get the new header. */
 	      local_header = btree_get_node_header (thread_p, page);
 
 	      /* Get number of keys in new page. */
 	      *key_cnt = btree_node_number_of_keys (thread_p, page);
+
+	      /* Needs the new page's key count: a backward walk starts at its last key. */
+	      *slot_id = is_desc ? *key_cnt : 1;
 	    }
 	}
 
@@ -7205,7 +7715,6 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
   btid_int.key_type = key_type;
   VFID_SET_NULL (&btid_int.ovfid);
   btid_int.rev_level = BTREE_CURRENT_REV_LEVEL;
-  btid_int.deduplicate_key_idx = dk_get_deduplicate_key_position (n_attrs, attr_ids, func_attr_index_start);
   COPY_OID (&btid_int.topclass_oid, &class_oids[0]);
   /*
    * for btree_range_search, part_key_desc is re-set at btree_initialize_bts
@@ -7334,9 +7843,23 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
   // Otherwise, we might be doomed to failure to abort the transaction.
   // We are going to do best to avoid lock promotion errors such as timeout and deadlocked.
 
+#if !defined (NDEBUG)
+  /* lets a test have another transaction write to the class before the promotion: hold until one holds it for
+   * writing, at most a minute */
+  for (int hold_msecs = 0; hold_msecs < 60 * 1000 && FI_INSERTED (FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD)
+       && !lock_class_has_other_writer (thread_p, &class_oids[0]); hold_msecs += 10)
+    {
+      thread_sleep (10);
+    }
+#endif /* !NDEBUG */
+
   // never give up
   old_wait_msec = xlogtb_reset_wait_msecs (thread_p, LK_INFINITE_WAIT);
   old_check_intr = logtb_set_check_interrupt (thread_p, false);
+
+  /* Chosen as a deadlock victim, the transaction would roll back the index under IX_LOCK, while the transactions that
+   * write to the index are still running. A deadlock with the promotion has to end at one of the others. */
+  lock_set_never_victim (LOG_FIND_THREAD_TRAN_INDEX (thread_p), true);
 
   /* The retry loop below consumes and clears its own errors (interrupted waits,
    * shutdown-forced timeouts). Preserve the error that belongs to `ret` (set by
@@ -7384,6 +7907,7 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
   er_stack_pop ();
 
   // reset back
+  lock_set_never_victim (LOG_FIND_THREAD_TRAN_INDEX (thread_p), false);
   (void) xlogtb_reset_wait_msecs (thread_p, old_wait_msec);
   (void) logtb_set_check_interrupt (thread_p, old_check_intr);
 
@@ -7495,7 +8019,6 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
   scancache->cache_last_fix_page = false;
 
   load_context.m_has_error = false;
-  load_context.m_error_code = NO_ERROR;
   load_context.m_tasks_executed = 0UL;
   load_context.m_key_type = key_type;
   load_context.m_conn = thread_p->conn_entry;
@@ -7518,7 +8041,8 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 
       cur_record.data = NULL;
 
-      sc = heap_next (thread_p, &hfids[cur_class], &class_oids[cur_class], &cur_oid, &cur_record, scancache, COPY);
+      sc = heap_next (thread_p, &hfids[cur_class], &class_oids[cur_class], &cur_oid, &cur_record, scancache, COPY,
+		      HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
       if (sc != S_SUCCESS)
         {
           if (sc != S_END)
@@ -7588,7 +8112,7 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	{
 	  /* Also stop all threads. */
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
-	  ret = load_context.m_error_code;
+	  ret = ER_IB_ERROR_ABORT;
 	  break;
 	}
     }
@@ -7607,11 +8131,11 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	{
 	  bool dummy_continue_checking = true;
 
-	  if (load_context.m_has_error != NO_ERROR)
+	  if (load_context.m_has_error)
 	    {
 	      /* Also stop all threads. */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
-	      ret = load_context.m_error_code;
+	      ret = ER_IB_ERROR_ABORT;
 	      break;
 	    }
 
@@ -7627,6 +8151,14 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	    }
 	}
       while (load_context.m_tasks_executed != tasks_started);
+
+      /* The last task can fail and count itself as executed while this thread sleeps, which ends the loop above
+       * before it reads the flag again. A task sets the flag before it counts itself, so the flag is set by now. */
+      if (ret == NO_ERROR && load_context.m_has_error)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
+	  ret = ER_IB_ERROR_ABORT;
+	}
     }
 
   PERF_UTIME_TRACKER_TIME (thread_p, &time_online_index, PSTAT_BT_ONLINE_LOAD);
@@ -7680,7 +8212,6 @@ index_builder_loader_task::index_builder_loader_task (const BTID *btid, const OI
   BTID_COPY (&m_btid, btid);
   COPY_OID (&m_class_oid, class_oid);
   m_unique_pk = unique_pk;
-  m_load_context.m_has_error = false;
   m_memsize = 0;
 }
 
@@ -7750,16 +8281,17 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
 
   while (m_insert_list.m_curr_pos < (int) m_insert_list.m_sorted_keys_oids.size ())
     {
-      ret = btree_online_index_list_dispatcher (&thread_ref, &m_btid, &m_class_oid, &m_insert_list,
-					        m_unique_pk, BTREE_OP_ONLINE_INDEX_IB_INSERT, NULL);
+      ret = FI_TEST (&thread_ref, FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL, 0);
+      if (ret == NO_ERROR)
+	{
+	  ret = btree_online_index_list_dispatcher (&thread_ref, &m_btid, &m_class_oid, &m_insert_list,
+						    m_unique_pk, BTREE_OP_ONLINE_INDEX_IB_INSERT, NULL);
+	}
 
       if (ret != NO_ERROR)
 	{
-	  if (!m_load_context.m_has_error.exchange (true))
-	    {
-	      m_load_context.m_error_code = ret;
-	      // TODO: We need a mechanism to also copy the error message!!
-	    }
+	  // TODO: We need a mechanism to also copy the error code and message!!
+	  m_load_context.m_has_error = true;
 	  break;
 	}
 
@@ -7787,6 +8319,8 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
       _er_log_debug (ARG_FILE_LINE, "Finished task; loaded %zu keys\n", key_count);
     }
 
+  /* After a failure, the flag is set above. Keep it before this count: the builder reads the flag after it sees
+   * every task counted. */
   m_load_context.m_tasks_executed++;
 }
 // *INDENT-ON*

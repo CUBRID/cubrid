@@ -40,12 +40,14 @@ class db_value_printer
   private:
     string_buffer &m_buf;
     bool m_padding;
+    bool m_exact_text;   /* print a text that reads back to the same value: FLOAT, DOUBLE and MONETARY with enough digits, every element of a collection */
   public:
     static const char DECIMAL_FORMAT[];
 
-    db_value_printer (string_buffer &buf, bool padding=false)
+    db_value_printer (string_buffer &buf, bool padding=false, bool exact_text=false)
       : m_buf (buf)
       , m_padding (padding)
+      , m_exact_text (exact_text)
     {}
 
     void describe_type  (const db_value *value);
@@ -62,8 +64,5 @@ class db_value_printer
 void db_fprint_value (FILE *fp, const db_value *value);
 void db_print_value (print_output &output_ctx, const db_value *value);
 void db_sprint_value (const db_value *value, string_buffer &sb);
-#ifndef NDEBUG
-void db_value_print_console (const db_value *value, bool add_newline, char *fmt, ...);
-#endif
 
 #endif //_DB_VALUE_PRINTER_HPP_

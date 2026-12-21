@@ -37,6 +37,7 @@
 #include "schema_manager.h"
 #include "set_object.h"
 #include "string_buffer.hpp"
+#include "system_parameter.h"
 #include "trigger_manager.h"
 #include "work_space.h"
 #include "tde.h"
@@ -56,7 +57,7 @@ void object_printer::describe_comment_for_session_cmd (const char *comment)
   m_buf ("COMMENT ");
   if (comment != NULL && comment[0] != '\0')
     {
-      db_value_printer printer (m_buf);
+      db_value_printer printer (m_buf, false, m_exact_text);
       printer.describe_comment_value (&comment_value);
     }
   else
@@ -80,7 +81,7 @@ void object_printer::describe_comment (const char *comment)
   m_buf ("COMMENT ");
   if (comment != NULL && comment[0] != '\0')
     {
-      db_value_printer printer (m_buf);
+      db_value_printer printer (m_buf, false, m_exact_text);
       printer.describe_value (&comment_value);
     }
   else
@@ -96,7 +97,7 @@ void object_printer::describe_partition_parts (const sm_partition &parts, class_
 {
   DB_VALUE ele;
   int setsize, i;
-  db_value_printer obj_print (m_buf);
+  db_value_printer obj_print (m_buf, false, m_exact_text);
 
   db_make_null (&ele);
 
@@ -136,6 +137,7 @@ void object_printer::describe_partition_parts (const sm_partition &parts, class_
 	  if (set_get_element (parts.values, i, &ele) == NO_ERROR)
 	    {
 	      obj_print.describe_value (&ele);
+	      pr_clear_value (&ele);
 	    }
 	}
       m_buf (")");
@@ -217,7 +219,9 @@ void object_printer::describe_domain (/*const*/tp_domain &domain, class_descript
 	case DB_TYPE_BIGINT:
 	case DB_TYPE_FLOAT:
 	case DB_TYPE_DOUBLE:
-	case DB_TYPE_BLOB:
+	case DB_TYPE_BFILE:
+	case DB_TYPE_CFILE:
+	case DB_TYPE_BLOB:	/* BLOB/CLOB take no length or COLLATE in DDL */
 	case DB_TYPE_CLOB:
 	case DB_TYPE_TIME:
 	case DB_TYPE_TIMESTAMP:
@@ -335,8 +339,25 @@ void object_printer::describe_domain (/*const*/tp_domain &domain, class_descript
 		  m_buf (", ");
 		}
 	      m_buf ("'");
-	      m_buf.add_bytes (DB_GET_ENUM_ELEM_STRING_SIZE (&DOM_GET_ENUM_ELEM (temp_domain, idx)),
-			       DB_GET_ENUM_ELEM_STRING (&DOM_GET_ENUM_ELEM (temp_domain, idx)));
+	      if (m_exact_text)
+		{
+		  /* an element can hold a quote; double it so that the text reads back */
+		  const char *elem = DB_GET_ENUM_ELEM_STRING (&DOM_GET_ENUM_ELEM (temp_domain, idx));
+		  const char *elem_end = elem + DB_GET_ENUM_ELEM_STRING_SIZE (&DOM_GET_ENUM_ELEM (temp_domain, idx));
+
+		  for (const char *quote; (quote = (const char *) memchr (elem, '\'', elem_end - elem)) != NULL;
+		       elem = quote + 1)
+		    {
+		      m_buf.add_bytes (quote - elem + 1, elem);
+		      m_buf += '\'';
+		    }
+		  m_buf.add_bytes (elem_end - elem, elem);
+		}
+	      else
+		{
+		  m_buf.add_bytes (DB_GET_ENUM_ELEM_STRING_SIZE (&DOM_GET_ENUM_ELEM (temp_domain, idx)),
+				   DB_GET_ENUM_ELEM_STRING (&DOM_GET_ENUM_ELEM (temp_domain, idx)));
+		}
 	      m_buf ("'");
 	    }
 	  m_buf (")");
@@ -490,7 +511,7 @@ void object_printer::describe_attribute (const struct db_object &cls, const sm_a
     bool is_inherited, class_description::type prt_type, bool force_print_collation)
 {
   char str_buf[NUMERIC_MAX_STRING_SIZE];
-  db_value_printer printer (m_buf);
+  db_value_printer printer (m_buf, false, m_exact_text);
 
   if (prt_type == class_description::CSQL_SCHEMA_COMMAND)
     {
@@ -510,6 +531,25 @@ void object_printer::describe_attribute (const struct db_object &cls, const sm_a
   if (attribute.flags & SM_ATTFLAG_INVISIBLE_COLUMN)
     {
       m_buf (" INVISIBLE");
+    }
+
+  switch (attribute.flags & SM_ATTFLAG_OOS_STORAGE_MASK)
+    {
+    case SM_ATTFLAG_OOS_PREFER_INLINE:
+      m_buf (" STORAGE PREFER_INLINE");
+      break;
+
+    case SM_ATTFLAG_OOS_FORCE_OUTLINE:
+      m_buf (" STORAGE FORCE_OUTLINE");
+      break;
+
+    case SM_ATTFLAG_OOS_FORCE_INLINE:
+      m_buf (" STORAGE FORCE_INLINE");
+      break;
+
+    default:
+      assert ((attribute.flags & SM_ATTFLAG_OOS_STORAGE_MASK) == 0);
+      break;
     }
 
   if (attribute.header.name_space == ID_SHARED_ATTRIBUTE)
@@ -533,22 +573,27 @@ void object_printer::describe_attribute (const struct db_object &cls, const sm_a
 	      DB_VALUE min_val, inc_val;
 	      char buff[DB_MAX_FIXED_NUMERIC_PRECISION * 2 + 4];
 	      int offset;
+	      int save;
 
 	      assert (attribute.auto_increment != NULL);
 
 	      db_make_null (&min_val);
 	      db_make_null (&inc_val);
 
+	      AU_SAVE_AND_DISABLE (save);
 	      if (db_get (attribute.auto_increment, "min_val", &min_val) != NO_ERROR)
 		{
+		  AU_RESTORE (save);
 		  return;
 		}
 
 	      if (db_get (attribute.auto_increment, "increment_val", &inc_val) != NO_ERROR)
 		{
+		  AU_RESTORE (save);
 		  pr_clear_value (&min_val);
 		  return;
 		}
+	      AU_RESTORE (save);
 
 	      offset = snprintf (buff, DB_MAX_FIXED_NUMERIC_PRECISION + 3, "(%s, ",
 				 numeric_db_value_print (&min_val, str_buf));
@@ -655,7 +700,6 @@ void object_printer::describe_constraint (const sm_class &cls, const sm_class_co
   const int *asc_desc;
   const int *prefix_length;
   int k, n_attrs = 0;
-  char reserved_col_buf[RESERVED_INDEX_ATTR_NAME_BUF_SIZE] = { 0x00, };
 
   if (prt_type == class_description::CSQL_SCHEMA_COMMAND)
     {
@@ -764,17 +808,6 @@ void object_printer::describe_constraint (const sm_class &cls, const sm_class_co
 	  break;
 	}
 
-      if (IS_DEDUPLICATE_KEY_ATTR_ID ((*attribute_p)->id))
-	{
-	  assert (k == (n_attrs - 1));
-	  int level = GET_DEDUPLICATE_KEY_ATTR_LEVEL ((*attribute_p)->id);
-	  dk_print_deduplicate_key_info (reserved_col_buf, sizeof (reserved_col_buf), level);
-
-	  /* Since there is no hidden column in the contents to be described in the REFERENCE clause. */
-	  n_attrs--;
-	  break;
-	}
-
       if (k > 0)
 	{
 	  m_buf (", ");
@@ -807,12 +840,6 @@ void object_printer::describe_constraint (const sm_class &cls, const sm_class_co
   if (constraint.filter_predicate && constraint.filter_predicate->pred_string)
     {
       m_buf (" WHERE %s", constraint.filter_predicate->pred_string);
-    }
-
-  // In case of PK (Unique Key also), reserved_col_buf will be empty.
-  if (reserved_col_buf[0])
-    {
-      m_buf (" WITH %s", reserved_col_buf);
     }
 
   if (constraint.type == SM_CONSTRAINT_FOREIGN_KEY && constraint.fk_info)
@@ -1029,7 +1056,7 @@ void object_printer::describe_class (struct db_object *class_op)
   TDE_ALGORITHM tde_algo;
   const char *tde_algo_str;
 
-  if (class_descr.init (class_op, class_description::SHOW_CREATE_TABLE, m_buf) != NO_ERROR)
+  if (class_descr.init (class_op, class_description::SHOW_CREATE_TABLE, m_buf, m_exact_text) != NO_ERROR)
     {
 #if 0 //what do we do in case of error???
       int error = er_errid();
@@ -1051,7 +1078,7 @@ void object_printer::describe_class (struct db_object *class_op)
 
   char **line_ptr;
 
-  /* class name */
+  /* class name; do_supplemental_create_select_table_text () expects this head */
   m_buf ("CREATE TABLE %s", class_descr.name);
 
   /* under or as subclass of */
@@ -1134,6 +1161,19 @@ void object_printer::describe_class (struct db_object *class_op)
       m_buf (", COLLATE %s", class_descr.collation);
     }
 
+  /* replication */
+  if (prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      if (sm_is_replication_class (class_op))
+	{
+	  m_buf (", REPLICATION=ON");
+	}
+      else
+	{
+	  m_buf (", REPLICATION=OFF");
+	}
+    }
+
   /* tde_algorithm */
   if (sm_get_class_tde_algorithm (class_op, &tde_algo) == NO_ERROR)
     {
@@ -1205,6 +1245,31 @@ void object_printer::describe_class (struct db_object *class_op)
 	}
     }
 
+  /* comment */
+  auto describe_comment = [&] ()
+  {
+    if (class_descr.comment != NULL && class_descr.comment[0] != '\0')
+      {
+	DB_VALUE comment_value;
+	db_make_null (&comment_value);
+	db_make_string (&comment_value, class_descr.comment);
+
+	m_buf (" COMMENT=");
+
+	db_value_printer printer (m_buf, false, m_exact_text);
+
+	printer.describe_value (&comment_value);
+	pr_clear_value (&comment_value);
+      }
+  };
+
+  /* The grammar reads COMMENT among the table options before the partition clause, so the exact text puts it first.
+   * SHOW CREATE TABLE keeps its output. */
+  if (m_exact_text)
+    {
+      describe_comment ();
+    }
+
   /* partition */
   if (!class_descr.partition.empty ())
     {
@@ -1223,19 +1288,9 @@ void object_printer::describe_class (struct db_object *class_op)
 	}
     }
 
-  /* comment */
-  if (class_descr.comment != NULL && class_descr.comment[0] != '\0')
+  if (!m_exact_text)
     {
-      DB_VALUE comment_value;
-      db_make_null (&comment_value);
-      db_make_string (&comment_value, class_descr.comment);
-
-      m_buf (" COMMENT=");
-
-      db_value_printer printer (m_buf);
-
-      printer.describe_value (&comment_value);
-      pr_clear_value (&comment_value);
+      describe_comment ();
     }
 }
 
@@ -1250,7 +1305,6 @@ void object_printer::describe_class (struct db_object *class_op)
 void object_printer::describe_partition_info (const sm_partition &partinfo)
 {
   DB_VALUE ele;
-  char col_name[DB_MAX_IDENTIFIER_LENGTH + 1];
 
   m_buf ("PARTITION BY ");
 
@@ -1277,9 +1331,9 @@ void object_printer::describe_partition_info (const sm_partition &partinfo)
       char *ptr2 = strstr (ptr + 7, " FROM ");
       if (ptr2)
 	{
-	  strncpy (col_name, ptr + 7, CAST_STRLEN (ptr2 - (ptr + 7)));
-	  col_name[CAST_STRLEN (ptr2 - (ptr + 7))] = 0;
-	  m_buf ("%s) ", col_name);
+	  /* the partition expression can be longer than an identifier */
+	  m_buf.add_bytes (ptr2 - (ptr + 7), ptr + 7);
+	  m_buf (") ");
 	}
     }
 

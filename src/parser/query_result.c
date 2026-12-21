@@ -398,6 +398,9 @@ pt_report_to_ersys_with_statement (PARSER_CONTEXT * parser, const PT_ERROR_TYPE 
  *   return:
  *   parser(in): handle to parser used to process & derive query
  *   query(out): abstract syntax tree form of a SELECT expression
+ *
+ * Note: the list belongs to query; for a set operation it is the copy kept in union_.select_list, which is freed with
+ *       query. A caller that keeps the list after query is freed has to copy it.
  */
 PT_NODE *
 pt_get_select_list (PARSER_CONTEXT * parser, PT_NODE * query)
@@ -521,6 +524,12 @@ pt_get_select_list (PARSER_CONTEXT * parser, PT_NODE * query)
 	  if (pt_is_value_node (col) && (col->type_enum == PT_TYPE_NA || col->type_enum == PT_TYPE_NULL))
 	    {
 	      db_make_null (&col->info.value.db_value);
+	    }
+
+	  /* named like an untyped NULL column below */
+	  if (col->alias_print == NULL && PT_IS_CAST_OF_UNTYPED_NULL (col))
+	    {
+	      col->alias_print = pt_append_string (parser, NULL, "null");
 	    }
 
 	  if ((attr2->type_enum == PT_TYPE_NONE) || (attr2->type_enum == PT_TYPE_NA)
@@ -1137,6 +1146,8 @@ pt_new_query_result_descriptor (PARSER_CONTEXT * parser, PT_NODE * query)
   r->res.s.cursor_id.buffer = NULL;
   r->res.s.cursor_id.tuple_record.tpl = NULL;
   r->res.s.holdable = parser->flag.is_holdable;
+  /* the query of an INSERT is never holdable on the server */
+  r->res.s.query_ends_with_tran = (query->node_type == PT_INSERT);
 
   list_id = (QFILE_LIST_ID *) query->etc;
   r->type_cnt = degree;
@@ -1197,6 +1208,11 @@ pt_free_query_etc_area (PARSER_CONTEXT * parser, PT_NODE * query)
 	  || pt_is_server_insert_with_generated_keys (parser, query)))
     {
       cursor_free_self_list_id (query->etc);
+      if (query->node_type == PT_INSERT && parser->query_id > 0)
+	{
+	  /* no result will end the query */
+	  pt_end_query (parser, NULL_QUERY_ID);
+	}
     }
 }
 

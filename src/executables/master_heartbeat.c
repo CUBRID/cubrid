@@ -95,8 +95,10 @@ static const char *hb_strtime (char *s, unsigned int max, struct timeval *tv_p);
 
 static int hb_job_queue (HB_JOB * jobs, unsigned int job_type, HB_JOB_ARG * arg, unsigned int msec);
 static HB_JOB_ENTRY *hb_job_dequeue (HB_JOB * jobs);
+static void hb_job_register_worker (HB_JOB * jobs);
+static void hb_job_unregister_worker (HB_JOB * jobs);
 static void hb_job_set_expire_and_reorder (HB_JOB * jobs, unsigned int job_type, unsigned int msec);
-static void hb_job_shutdown (HB_JOB * jobs);
+static void hb_job_shutdown (HB_JOB * jobs, bool wait_worker_exit);
 
 
 /* cluster jobs */
@@ -484,6 +486,7 @@ static const char *
 hb_strtime (char *s, unsigned int max, struct timeval *tv_p)
 {
   struct tm hb_tm, *hb_tm_p = &hb_tm;
+  size_t len;
 
   if (s == NULL || max < 24 || tv_p == NULL || tv_p->tv_sec == 0)
     {
@@ -498,8 +501,8 @@ hb_strtime (char *s, unsigned int max, struct timeval *tv_p)
       goto error_return;
     }
 
-  snprintf (s + strftime (s, (max - 5), "%m/%d/%y %H:%M:%S", hb_tm_p), (max - 1), ".%03ld", tv_p->tv_usec / 1000);
-  s[max - 1] = '\0';
+  len = strftime (s, max, "%m/%d/%y %H:%M:%S", hb_tm_p);
+  snprintf (s + len, max - len, ".%03ld", tv_p->tv_usec / 1000);
   return (const char *) s;
 
 error_return:
@@ -604,6 +607,35 @@ hb_job_dequeue (HB_JOB * jobs)
 }
 
 /*
+ * hb_job_register_worker() - count a worker thread of the job queue before it is created
+ *   return: none
+ *
+ *   jobs(in):
+ */
+static void
+hb_job_register_worker (HB_JOB * jobs)
+{
+  pthread_mutex_lock (&jobs->lock);
+  jobs->num_workers++;
+  pthread_mutex_unlock (&jobs->lock);
+}
+
+/*
+ * hb_job_unregister_worker() - uncount a worker thread of the job queue that has exited or failed to be created
+ *   return: none
+ *
+ *   jobs(in):
+ */
+static void
+hb_job_unregister_worker (HB_JOB * jobs)
+{
+  pthread_mutex_lock (&jobs->lock);
+  assert (jobs->num_workers > 0);
+  jobs->num_workers--;
+  pthread_mutex_unlock (&jobs->lock);
+}
+
+/*
  * hb_job_set_expire_and_reorder - set expiration time of the first job which match job_type
  *                                 reorder job with expiration time changed
  *   return: none
@@ -676,14 +708,28 @@ hb_job_set_expire_and_reorder (HB_JOB * jobs, unsigned int job_type, unsigned in
  *   return: none
  *
  *   jobs(in):
+ *   wait_worker_exit(in): wait for the worker threads to exit
  */
 static void
-hb_job_shutdown (HB_JOB * jobs)
+hb_job_shutdown (HB_JOB * jobs, bool wait_worker_exit)
 {
   int rv;
   HB_JOB_ENTRY *job, *job_next;
 
   rv = pthread_mutex_lock (&jobs->lock);
+  jobs->shutdown = true;
+
+  /* the worker dequeues no more jobs from now on, but the one it has already dequeued may still be running.
+   * wait for the worker to exit rather than for the job to finish: a worker that has finished the job but not yet
+   * seen the shutdown flag would keep running if the queue were initialized again in the meantime. */
+  while (wait_worker_exit && jobs->num_workers > 0)
+    {
+      pthread_mutex_unlock (&jobs->lock);
+      SLEEP_MILISEC (0, 10);
+      rv = pthread_mutex_lock (&jobs->lock);
+    }
+
+  /* clear the queue after the wait, so that the jobs queued by the running job are cleared as well */
   for (job = jobs->jobs; job; job = job_next)
     {
       job_next = job->next;
@@ -691,7 +737,6 @@ hb_job_shutdown (HB_JOB * jobs)
       hb_list_remove ((HB_LIST *) job);
       free_and_init (job);
     }
-  jobs->shutdown = true;
   pthread_mutex_unlock (&jobs->lock);
 }
 
@@ -879,7 +924,7 @@ hb_cluster_job_calc_score (HB_JOB_ARG * arg)
 
       if (hb_Cluster->num_ping_hosts > 0)
 	{
-	  if (prm_get_string_value (PRM_ID_HA_PING_HOSTS))
+	  if (!hb_Cluster->is_tcp_ping)
 	    {
 	      hb_help_sprint_ping_host_info (hb_info_str, HB_INFO_STR_MAX);
 	    }
@@ -1019,7 +1064,7 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
     {
       for (ping_host = hb_Cluster->ping_hosts; ping_host; ping_host = ping_host->next)
 	{
-	  if (prm_get_string_value (PRM_ID_HA_PING_HOSTS))
+	  if (!hb_Cluster->is_tcp_ping)
 	    {
 	      ping_result = hb_check_ping (ping_host->host_name);
 	    }
@@ -1199,7 +1244,7 @@ hb_cluster_job_failover (HB_JOB_ARG * arg)
 
   if (hb_Cluster->num_ping_hosts > 0)
     {
-      if (prm_get_string_value (PRM_ID_HA_PING_HOSTS))
+      if (!hb_Cluster->is_tcp_ping)
 	{
 	  hb_help_sprint_ping_host_info (hb_info_str, HB_INFO_STR_MAX);
 	}
@@ -1297,7 +1342,7 @@ hb_cluster_job_demote (HB_JOB_ARG * arg)
 
 	  if (hb_Cluster->num_ping_hosts > 0)
 	    {
-	      if (prm_get_string_value (PRM_ID_HA_PING_HOSTS))
+	      if (!hb_Cluster->is_tcp_ping)
 		{
 		  hb_help_sprint_ping_host_info (hb_info_str, HB_INFO_STR_MAX);
 		}
@@ -1377,7 +1422,7 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
 
   if (hb_Cluster->num_ping_hosts > 0)
     {
-      if (prm_get_string_value (PRM_ID_HA_PING_HOSTS))
+      if (!hb_Cluster->is_tcp_ping)
 	{
 	  hb_help_sprint_ping_host_info (hb_info_str, HB_INFO_STR_MAX);
 	}
@@ -1474,7 +1519,7 @@ hb_cluster_check_valid_ping_server (void)
 
   for (ping_host = hb_Cluster->ping_hosts; ping_host; ping_host = ping_host->next)
     {
-      if (prm_get_string_value (PRM_ID_HA_PING_HOSTS))
+      if (!hb_Cluster->is_tcp_ping)
 	{
 	  ping_host->ping_result = hb_check_ping (ping_host->host_name);
 	}
@@ -1781,8 +1826,8 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 
   if (len != (int) (sizeof (*hbp_header) + htons (hbp_header->len)))
     {
-      MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "size mismatch. " "(len:%d, msg_size:%d).\n", len,
-			   (sizeof (*hbp_header) + htons (hbp_header->len)));
+      MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "size mismatch. " "(len:%d, msg_size:%llu).\n", len,
+			   (unsigned long long) (sizeof (*hbp_header) + htons (hbp_header->len)));
       pthread_mutex_unlock (&hb_Cluster->lock);
       return;
     }
@@ -2113,7 +2158,9 @@ hb_cluster_job_set_expire_and_reorder (unsigned int job_type, unsigned int msec)
 static void
 hb_cluster_job_shutdown (void)
 {
-  return hb_job_shutdown (cluster_Jobs);
+  /* wait for the cluster worker to exit, since hb_cluster_cleanup () frees the cluster nodes its running job uses.
+   * it is safe to wait while holding css_Master_socket_anchor_lock, because no cluster job acquires it. */
+  return hb_job_shutdown (cluster_Jobs, true);
 }
 
 
@@ -3896,7 +3943,10 @@ hb_resource_job_set_expire_and_reorder (unsigned int job_type, unsigned int msec
 static void
 hb_resource_job_shutdown (void)
 {
-  return hb_job_shutdown (resource_Jobs);
+  /* do not wait for the resource worker. heartbeat deactivation and master shutdown call this while holding
+   * css_Master_socket_anchor_lock, and some resource jobs (e.g. hb_resource_job_cleanup_all,
+   * hb_resource_job_change_mode) acquire it, so waiting for them would deadlock. */
+  return hb_job_shutdown (resource_Jobs, false);
 }
 
 /*
@@ -4699,6 +4749,8 @@ hb_thread_cluster_worker (void *arg)
       SLEEP_MILISEC (0, 10);
     }
 
+  hb_job_unregister_worker (cluster_Jobs);
+
 #if defined (HB_VERBOSE_DEBUG)
   MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "thread exit.\n");
 #endif
@@ -4808,6 +4860,8 @@ hb_thread_resource_worker (void *arg)
 
       SLEEP_MILISEC (0, 10);
     }
+
+  hb_job_unregister_worker (resource_Jobs);
 
 #if defined (HB_VERBOSE_DEBUG)
   MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "thread exit.\n");
@@ -4943,6 +4997,7 @@ hb_cluster_job_initialize (void)
 	}
 
       pthread_mutex_init (&cluster_Jobs->lock, NULL);
+      cluster_Jobs->num_workers = 0;
     }
 
   rv = pthread_mutex_lock (&cluster_Jobs->lock);
@@ -5026,6 +5081,7 @@ hb_cluster_initialize (const char *nodes, const char *replicas)
       return ER_PRM_BAD_VALUE;
     }
 
+  hb_Cluster->is_tcp_ping = false;
   hb_Cluster->num_ping_hosts = hb_cluster_load_ping_host_list (prm_get_string_value (PRM_ID_HA_PING_HOSTS));
 
   if (hb_cluster_check_valid_ping_server () == false)
@@ -5037,6 +5093,7 @@ hb_cluster_initialize (const char *nodes, const char *replicas)
   if (hb_Cluster->num_ping_hosts == 0)
     {
       /* The ha_tcp_ping_hosts can be used instead of the ha_ping_hosts in case the ICMP protocol is disabled. To use TCP ping, ha_ping_hosts should not be set because ha_ping_hosts has a higher priority than ha_tcp_ping_hosts. */
+      hb_Cluster->is_tcp_ping = true;
       hb_Cluster->num_ping_hosts = hb_cluster_load_tcp_ping_host_list (prm_get_string_value (PRM_ID_HA_TCP_PING_HOSTS));
       hb_Cluster->ping_timeout = prm_get_integer_value (PRM_ID_HA_PING_TIMEOUT) * 1000;	/* change to msecs */
 
@@ -5135,6 +5192,7 @@ hb_resource_job_initialize ()
 	}
 
       pthread_mutex_init (&resource_Jobs->lock, NULL);
+      resource_Jobs->num_workers = 0;
     }
 
   rv = pthread_mutex_lock (&resource_Jobs->lock);
@@ -5229,16 +5287,21 @@ hb_thread_initialize (void)
       return ER_CSS_PTHREAD_CREATE;
     }
 
+  /* count the worker before creating it, so that hb_job_shutdown () does not miss a worker that has not started yet */
+  hb_job_register_worker (cluster_Jobs);
   rv = pthread_create (&cluster_worker_th, &thread_attr, hb_thread_cluster_worker, NULL);
   if (rv != 0)
     {
+      hb_job_unregister_worker (cluster_Jobs);
       MASTER_ER_SET_WITH_OSERROR (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_CREATE, 0);
       return ER_CSS_PTHREAD_CREATE;
     }
 
+  hb_job_register_worker (resource_Jobs);
   rv = pthread_create (&resource_worker_th, &thread_attr, hb_thread_resource_worker, NULL);
   if (rv != 0)
     {
+      hb_job_unregister_worker (resource_Jobs);
       MASTER_ER_SET_WITH_OSERROR (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_CREATE, 0);
       return ER_CSS_PTHREAD_CREATE;
     }
@@ -5327,14 +5390,16 @@ hb_master_init (void)
   return NO_ERROR;
 
 error_return:
-  if (hb_Cluster && hb_Cluster->shutdown == false)
-    {
-      hb_cluster_cleanup ();
-    }
-
+  /* as in hb_cluster_shutdown_and_cleanup (), wait for the cluster worker before freeing the cluster nodes.
+   * the worker may already be running the jobs queued by hb_cluster_job_initialize (). */
   if (cluster_Jobs && cluster_Jobs->shutdown == false)
     {
       hb_cluster_job_shutdown ();
+    }
+
+  if (hb_Cluster && hb_Cluster->shutdown == false)
+    {
+      hb_cluster_cleanup ();
     }
 
   if (hb_Resource && hb_Resource->shutdown == false)
@@ -5599,6 +5664,8 @@ hb_reload_config (void)
   HB_NODE_ENTRY *old_nodes;
   HB_NODE_ENTRY *old_node, *old_myself, *old_master, *new_node;
   HB_PING_HOST_ENTRY *old_ping_hosts;
+  char old_group_id[HB_MAX_GROUP_ID_LEN];
+  bool old_is_tcp_ping;
 
   if (hb_Cluster == NULL)
     {
@@ -5623,6 +5690,7 @@ hb_reload_config (void)
   hb_list_move ((HB_LIST **) (&old_ping_hosts), (HB_LIST **) (&hb_Cluster->ping_hosts));
   old_num_ping_hosts = hb_Cluster->num_ping_hosts;
   old_ping_timeout = hb_Cluster->ping_timeout;
+  old_is_tcp_ping = hb_Cluster->is_tcp_ping;
 
   hb_Cluster->ping_hosts = NULL;
 
@@ -5631,10 +5699,25 @@ hb_reload_config (void)
   old_myself = hb_Cluster->myself;
   old_master = hb_Cluster->master;
   old_num_nodes = hb_Cluster->num_nodes;
+  /* hb_cluster_load_group_and_node_list () overwrites the group id */
+  strncpy_bufsize (old_group_id, hb_Cluster->group_id);
 
   hb_Cluster->nodes = NULL;
 
-  /* reload ping hosts */
+  /* reload node list first, so that the ping hosts are checked against the new node list as in hb_cluster_initialize */
+  hb_Cluster->num_nodes =
+    hb_cluster_load_group_and_node_list ((char *) prm_get_string_value (PRM_ID_HA_NODE_LIST),
+					 (char *) prm_get_string_value (PRM_ID_HA_REPLICA_LIST));
+
+  if (hb_Cluster->num_nodes < 1
+      || (hb_Cluster->master && hb_return_node_by_name (hb_Cluster->master->host_name) == NULL))
+    {
+      error = ER_PRM_BAD_VALUE;
+      goto reconfig_error;
+    }
+
+  /* reload ping hosts. how they are checked follows the reloaded list, and goes back with it on failure */
+  hb_Cluster->is_tcp_ping = false;
   hb_Cluster->num_ping_hosts = hb_cluster_load_ping_host_list (prm_get_string_value (PRM_ID_HA_PING_HOSTS));
 
   if (hb_cluster_check_valid_ping_server () == false)
@@ -5647,26 +5730,15 @@ hb_reload_config (void)
   if (hb_Cluster->num_ping_hosts == 0)
     {
       /* The ha_tcp_ping_hosts can be used instead of the ha_ping_hosts in case the ICMP protocol is disabled. To use TCP ping, ha_ping_hosts should not be set because ha_ping_hosts has a higher priority than ha_tcp_ping_hosts. */
+      hb_Cluster->is_tcp_ping = true;
       hb_Cluster->num_ping_hosts = hb_cluster_load_tcp_ping_host_list (prm_get_string_value (PRM_ID_HA_TCP_PING_HOSTS));
       hb_Cluster->ping_timeout = prm_get_integer_value (PRM_ID_HA_PING_TIMEOUT) * 1000;	/* change to msecs */
 
       if (hb_cluster_check_valid_ping_server () == false)
 	{
-	  pthread_mutex_unlock (&hb_Cluster->lock);
-	  return ER_FAILED;
+	  error = ER_FAILED;
+	  goto reconfig_error;
 	}
-    }
-
-  /* reload node list */
-  hb_Cluster->num_nodes =
-    hb_cluster_load_group_and_node_list ((char *) prm_get_string_value (PRM_ID_HA_NODE_LIST),
-					 (char *) prm_get_string_value (PRM_ID_HA_REPLICA_LIST));
-
-  if (hb_Cluster->num_nodes < 1
-      || (hb_Cluster->master && hb_return_node_by_name (hb_Cluster->master->host_name) == NULL))
-    {
-      error = ER_PRM_BAD_VALUE;
-      goto reconfig_error;
     }
 
   for (new_node = hb_Cluster->nodes; new_node; new_node = new_node->next)
@@ -5719,6 +5791,7 @@ reconfig_error:
 /* restore ping hosts */
   hb_Cluster->num_ping_hosts = old_num_ping_hosts;
   hb_Cluster->ping_timeout = old_ping_timeout;
+  hb_Cluster->is_tcp_ping = old_is_tcp_ping;
 
   hb_cluster_remove_all_ping_hosts (hb_Cluster->ping_hosts);
 
@@ -5729,6 +5802,7 @@ reconfig_error:
   hb_Cluster->myself = old_myself;
   hb_Cluster->master = old_master;
   hb_Cluster->num_nodes = old_num_nodes;
+  strncpy_bufsize (hb_Cluster->group_id, old_group_id);
 
   hb_list_move ((HB_LIST **) (&hb_Cluster->nodes), (HB_LIST **) (&old_nodes));
 
@@ -5839,6 +5913,30 @@ hb_get_admin_info_string (char **str)
   pthread_mutex_unlock (&css_Master_er_log_enable_lock);
 
   return;
+}
+
+/*
+ * hb_is_tcp_ping - whether the ping hosts in use are checked by TCP (ha_tcp_ping_hosts)
+ *   return: true if TCP ping
+ *
+ * Note: it follows the loaded ping host list, not the parameter. A failed reload brings the old list back
+ *       while the parameters keep the reloaded values.
+ */
+bool
+hb_is_tcp_ping (void)
+{
+  bool is_tcp_ping;
+
+  if (hb_Cluster == NULL)
+    {
+      return prm_get_string_value (PRM_ID_HA_PING_HOSTS) == NULL;
+    }
+
+  pthread_mutex_lock (&hb_Cluster->lock);
+  is_tcp_ping = hb_Cluster->is_tcp_ping;
+  pthread_mutex_unlock (&hb_Cluster->lock);
+
+  return is_tcp_ping;
 }
 
 /*

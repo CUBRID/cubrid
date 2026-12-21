@@ -49,7 +49,7 @@
 #include <regex.h>
 #include <sys/time.h>
 #include <fcntl.h>
-#include <termio.h>
+#include <termios.h>
 #include <dlfcn.h>
 #endif
 
@@ -68,6 +68,7 @@
 #include "shard_shm.h"
 #include "shard_metadata.h"
 #include "util_func.h"
+#include "release_string.h"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -324,6 +325,7 @@ struct key_stat_item
 };
 
 static void str_to_screen (const char *msg);
+static void str_out (const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
 static void print_newline ();
 static int get_char (void);
 static void print_usage (void);
@@ -513,7 +515,7 @@ main (int argc, char **argv)
 
   if (argc == 2 && strcmp (argv[1], "--version") == 0)
     {
-      fprintf (stderr, "VERSION %s\n", makestring (BUILD_NUMBER));
+      fprintf (stderr, "VERSION %s\n", rel_build_number ());
       return 3;
     }
 
@@ -2571,7 +2573,7 @@ metadata_monitor (double elapsed_time)
 	  num_err_qr = err_queries;
 	}
 
-      str_out ("NUM-NO-HINT-ERR-Q : %d", num_err_qr);
+      str_out ("NUM-NO-HINT-ERR-Q : %lld", (long long) num_err_qr);
 
       print_newline ();
       print_newline ();

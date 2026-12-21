@@ -60,6 +60,7 @@
 #include "server_support.h"
 #include "dbtype.h"
 #include "thread_manager.hpp"
+#include "writeset_stat.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -78,7 +79,7 @@ struct show_request
   END_SCAN_FUNC end_func;	/* end scan function */
 };
 
-const size_t THREAD_SCAN_COLUMN_COUNT = 26;
+const size_t THREAD_SCAN_COLUMN_COUNT = 27;
 
 static SCAN_CODE showstmt_array_next_scan (THREAD_ENTRY * thread_p, int cursor, DB_VALUE ** out_values, int out_cnt,
 					   void *ptr);
@@ -170,6 +171,18 @@ showstmt_scan_init (void)
   req->next_func = heap_capacity_next_scan;
   req->end_func = heap_header_capacity_end_scan;
 
+  req = &show_Requests[SHOWSTMT_HEAP_OOS];
+  req->show_type = SHOWSTMT_HEAP_OOS;
+  req->start_func = heap_header_capacity_start_scan;
+  req->next_func = heap_oos_next_scan;
+  req->end_func = heap_header_capacity_end_scan;
+
+  req = &show_Requests[SHOWSTMT_ALL_HEAP_OOS];
+  req->show_type = SHOWSTMT_ALL_HEAP_OOS;
+  req->start_func = heap_header_capacity_start_scan;
+  req->next_func = heap_oos_next_scan;
+  req->end_func = heap_header_capacity_end_scan;
+
   req = &show_Requests[SHOWSTMT_INDEX_HEADER];
   req->show_type = SHOWSTMT_INDEX_HEADER;
   req->start_func = btree_index_start_scan;
@@ -233,6 +246,12 @@ showstmt_scan_init (void)
   req = &show_Requests[SHOWSTMT_PAGE_BUFFER_STATUS];
   req->show_type = SHOWSTMT_PAGE_BUFFER_STATUS;
   req->start_func = pgbuf_start_scan;
+  req->next_func = showstmt_array_next_scan;
+  req->end_func = showstmt_array_end_scan;
+
+  req = &show_Requests[SHOWSTMT_WRITESET_STATUS];
+  req->show_type = SHOWSTMT_WRITESET_STATUS;
+  req->start_func = wset_status_start_scan;
   req->next_func = showstmt_array_next_scan;
   req->end_func = showstmt_array_end_scan;
 
@@ -517,8 +536,12 @@ thread_scan_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper, THREAD_ENTRY
   time_t stime;
   int msecs;
   DB_DATETIME time_val;
+  cubthread::entry::status thread_status;
 
-  if (thrd->m_status == cubthread::entry::status::TS_DEAD)
+  /* read the status once so that a row whose Status is not WAIT never shows Wait_elapsed_msecs; a thread that
+   * resumes before its clock is read below still shows WAIT with NULL */
+  thread_status = thrd->m_status;
+  if (thread_status == cubthread::entry::status::TS_DEAD)
     {
       // thread entry does not belong to a running thread; should not be shown in SHOW THREADS statement
       return;
@@ -561,7 +584,7 @@ thread_scan_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper, THREAD_ENTRY
   idx++;
 
   /* Status */
-  db_make_string (&vals[idx], thread_status_to_string (thrd->m_status));
+  db_make_string (&vals[idx], thread_status_to_string (thread_status));
   idx++;
 
   /* Resume_status */
@@ -795,6 +818,18 @@ thread_scan_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper, THREAD_ENTRY
   if (next_thrd != NULL)
     {
       db_make_int (&vals[idx], next_thrd->index);
+    }
+  else
+    {
+      db_make_null (&vals[idx]);
+    }
+  idx++;
+
+  /* Wait_elapsed_msecs: time since the thread entered its current wait; NULL unless the thread is waiting */
+  i64val = thrd->get_wait_elapsed_msecs ();
+  if (thread_status == cubthread::entry::status::TS_WAIT && i64val >= 0)
+    {
+      db_make_bigint (&vals[idx], (DB_BIGINT) i64val);
     }
   else
     {

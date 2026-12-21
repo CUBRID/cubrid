@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -46,6 +45,9 @@
 #include "buffer.hpp"
 #include "thread_manager.hpp"
 #include "error_manager.h"
+#include "log_manager.h"
+#include "fault_injection.h"
+#include "perf_monitor.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -72,9 +74,169 @@ namespace cubconn::connection
     return prm_get_integer_value (PRM_ID_CSS_MAX_CONNECTION_WORKER);
   });
 
+  /* how long a waiting sender goes without re-checking its connection and the interrupt flag */
+  static constexpr std::chrono::milliseconds SEND_QUEUE_ROOM_WAIT_TURN (100);
+
+  /* runs a fault injection at most once per thread entry; true if it failed the caller */
+  static bool fi_test_once (cubthread::entry *thread_p, FI_TEST_CODE code)
+  {
+    bool failed = FI_TEST (thread_p, code, FI_INIT_STATE) != NO_ERROR;
+    FI_SET (thread_p, code, FI_INIT_STATE + 1);
+    return failed;
+  }
+
+  /* why a sender stopped waiting; anything but ROOM_AVAILABLE is logged as the reason its message was dropped */
+  enum class room_wait_result
+  {
+    ROOM_AVAILABLE,
+    NOT_PERMITTED,
+    DISABLED,
+    NOT_INTERRUPTIBLE,
+    TIMED_OUT,
+    INTERRUPTED,
+    RMUTEX_HELD,
+    NO_THREAD_ENTRY,
+    CONNECTION_GONE
+  };
+
+  static const char *
+  room_wait_result_name (room_wait_result r)
+  {
+    /* no default, so -Wswitch flags a new value that has no reason string */
+    switch (r)
+      {
+      case room_wait_result::ROOM_AVAILABLE:
+	return "room is available";
+      case room_wait_result::NOT_PERMITTED:
+	return "only the callback channel may wait";
+      case room_wait_result::DISABLED:
+	return "waiting is off (send_queue_room_wait_msecs = 0)";
+      case room_wait_result::NOT_INTERRUPTIBLE:
+	return "an interrupt cannot reach this sender, so only the timeout could end the wait";
+      case room_wait_result::TIMED_OUT:
+	return "no room within send_queue_room_wait_msecs";
+      case room_wait_result::INTERRUPTED:
+	return "the query was interrupted";
+      case room_wait_result::RMUTEX_HELD:
+	return "the sender holds conn->rmutex and may not wait";
+      case room_wait_result::NO_THREAD_ENTRY:
+	return "the sender has no thread entry, so waiting cannot be shown to be safe";
+      case room_wait_result::CONNECTION_GONE:
+	return "the connection was closed, taken over or handed to another client";
+      }
+
+    assert (false);
+    return "unknown";
+  }
+
+  /* waits for one more iovec of room; holds conn->cmutex except while asleep, which is all the drain needs */
+  static room_wait_result
+  wait_for_send_queue_room (cubthread::entry *thread_p, css_conn_entry *conn, context *ctx,
+			    worker *&owner)
+  {
+    int budget_msecs = prm_get_integer_value (PRM_ID_CSS_SEND_QUEUE_ROOM_WAIT_MSECS);
+    bool continue_checking = true;
+    uint64_t ctx_id;
+    int r;
+
+    if (budget_msecs <= 0)
+      {
+	return room_wait_result::DISABLED;
+      }
+
+    if (thread_p == NULL)
+      {
+	return room_wait_result::NO_THREAD_ENTRY;
+      }
+
+    /* the event loop also takes rmutex, so waiting with it held can stall the drain this waits for */
+    if (conn->rmutex.owner == thread_p->get_id ())
+      {
+	return room_wait_result::RMUTEX_HELD;
+      }
+
+    /* on a live connection only a cancel or a query timeout ends the wait early, and neither reaches a transaction that
+     * is not active */
+    if (!logtb_is_current_active (thread_p))
+      {
+	return room_wait_result::NOT_INTERRUPTIBLE;
+      }
+
+    /* conn and ctx are recycled together through LIFO free lists, so m_id tells whether ctx still serves this client */
+    ctx_id = ctx->m_id;
+
+    std::chrono::steady_clock::time_point deadline =
+	    std::chrono::steady_clock::now () + std::chrono::milliseconds (budget_msecs);
+
+    for (;;)
+      {
+	std::chrono::steady_clock::time_point now;
+	std::chrono::milliseconds remaining;
+	std::chrono::milliseconds turn;
+
+	/* Checked before every sleep, so a sender arriving after teardown's wake does not sleep a turn on a closing
+	 * connection. A handoff only changes the owner, so adopt it. conn->context != ctx comes before any read of ctx,
+	 * which may have been retired while this thread slept. */
+	owner = conn->worker;
+	if (owner == nullptr || conn->context != ctx || ctx->m_id != ctx_id || ctx->m_conn != conn
+	    || IS_INVALID_SOCKET (conn->fd) || conn->status != CONN_OPEN
+	    || ctx->m_ignore != ignore_level::DONT_IGNORE)
+	  {
+	    return room_wait_result::CONNECTION_GONE;
+	  }
+
+	if (!logtb_is_current_active (thread_p))
+	  {
+	    return room_wait_result::NOT_INTERRUPTIBLE;
+	  }
+
+	/* A cancel does not close the connection, so it is only visible here. */
+	if (logtb_is_interrupted (thread_p, false, &continue_checking))
+	  {
+	    return room_wait_result::INTERRUPTED;
+	  }
+
+	if (ctx->m_send.m_transmitter.prepare_append (1))
+	  {
+	    return room_wait_result::ROOM_AVAILABLE;
+	  }
+
+	now = std::chrono::steady_clock::now ();
+	if (now >= deadline)
+	  {
+	    return room_wait_result::TIMED_OUT;
+	  }
+
+	remaining = std::chrono::duration_cast<std::chrono::milliseconds> (deadline - now);
+	turn = (remaining < SEND_QUEUE_ROOM_WAIT_TURN) ? remaining : SEND_QUEUE_ROOM_WAIT_TURN;
+
+	std::shared_ptr<message_blocker> waiter = ctx->m_send.m_room;
+
+	/* A woken signal is not ours to wait on -- every waker moves it out of the context. */
+	if (waiter == nullptr || waiter->done)
+	  {
+	    waiter = std::make_shared<message_blocker> ();
+	    waiter->done = false;
+	    ctx->m_send.m_room = waiter;
+	  }
+
+	r = rmutex_unlock (NULL, &conn->cmutex);
+	assert (r == NO_ERROR);
+
+	{
+	  std::unique_lock<std::mutex> lock (waiter->m);
+	  waiter->cv.wait_for (lock, turn, [&waiter] { return waiter->done; });
+	}
+
+	r = rmutex_lock (NULL, &conn->cmutex);
+	assert (r == NO_ERROR);
+      }
+  }
+
   unsigned int
   worker::send_packet (css_conn_entry *conn, const cubbase::span<std::byte> *packet, std::size_t packet_count,
-		       const bool *retain_packet, std::function<void ()> &&deleter, int wait_time)
+		       const bool *retain_packet, std::function<void ()> &&deleter, int wait_time,
+		       bool may_wait_for_room)
   {
     std::array<uint32_t, MAX_DIRECT_PACKET_COUNT> record_size;
     std::array<struct iovec, MAX_DIRECT_PACKET_COUNT * 2> wire;
@@ -82,6 +244,7 @@ namespace cubconn::connection
     std::array<cubbase::span<std::byte>, MAX_DIRECT_PACKET_COUNT * 2> pending;
     std::array<std::byte *, MAX_DIRECT_PACKET_COUNT * 2> allocated {};
     std::shared_ptr<message_blocker> failed_waiter;
+    std::shared_ptr<message_blocker> failed_room;
     std::shared_ptr<message_blocker> waiter;
     struct msghdr msg = {};
     worker *owner;
@@ -248,16 +411,34 @@ namespace cubconn::connection
 
 	if (!ctx->m_send.m_transmitter.prepare_append (1))
 	  {
-	    release_allocated ();
-	    r = rmutex_unlock (NULL, &conn->cmutex);
-	    assert (r == NO_ERROR);
-	    if (deleter)
+	    room_wait_result waited = may_wait_for_room
+				      ? wait_for_send_queue_room (thread_get_thread_entry_info (), conn, ctx, owner)
+				      : room_wait_result::NOT_PERMITTED;
+
+	    if (waited != room_wait_result::ROOM_AVAILABLE)
 	      {
-		deleter ();
+		release_allocated ();
+		r = rmutex_unlock (NULL, &conn->cmutex);
+		assert (r == NO_ERROR);
+		if (deleter)
+		  {
+		    deleter ();
+		  }
+
+		/* unconditional: it is the only record of why a send failed */
+		_er_log_debug (ARG_FILE_LINE, "send queue full for connection %d: %s\n", conn->idx,
+			       room_wait_result_name (waited));
+
+		if (waited == room_wait_result::CONNECTION_GONE)
+		  {
+		    /* like the entry check: the connection is closing or already reused, so conn is not ours to close */
+		    return NO_ERROR;
+		  }
+
+		/* a dropped message must cost the connection, or its client waits for it forever */
+		css_request_shutdown_conn (conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
+		return INTERNAL_CSS_ERROR;
 	      }
-	    er_log_debug (ARG_FILE_LINE, "pending transmission reached IOV_MAX for connection %d\n", conn->idx);
-	    css_request_shutdown_conn (conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
-	    return INTERNAL_CSS_ERROR;
 	  }
 
 	release_allocated ();
@@ -326,6 +507,7 @@ namespace cubconn::connection
       {
 	ctx->m_send.m_transmitter.clear ();
 	failed_waiter = std::move (ctx->m_send.m_blocker);
+	failed_room = std::move (ctx->m_send.m_room);
 	r = rmutex_unlock (NULL, &conn->cmutex);
 	assert (r == NO_ERROR);
 	if (!retain_deleter && deleter)
@@ -333,6 +515,7 @@ namespace cubconn::connection
 	    deleter ();
 	  }
 	owner->wakeup_blocked_worker (failed_waiter);
+	owner->wakeup_blocked_worker (failed_room);
 	css_request_shutdown_conn (conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
 	return INTERNAL_CSS_ERROR;
       }
@@ -372,6 +555,94 @@ namespace cubconn::connection
     return NO_ERROR;
   }
 
+  /* Receive the next request of this connection on the calling thread.
+   *   1. Claim the socket; give up when it is busy or the connection is closing.
+   *   2. Wait up to window_ms for the next request.
+   *   3. Receive what came in, or leave a socket error to the worker.
+   *   4. Give the socket back. m_eager_running is lowered now,
+   *      or in eager_finish () once the caller has run what was received.
+   *   5. Request the close of a stream that cannot go on; no socket event tells the worker.
+   * When count_out > 0, the caller runs that many requests, then calls eager_finish (ctx_out).
+   * Returns whether the caller may wait again. */
+  bool worker::eager_poll_and_receive (css_conn_entry &conn, cubthread::entry *entry, int window_ms, int &count_out,
+				       context *&ctx_out)
+  {
+    statistics::metrics<statistics::context> recv_stats;
+    worker *owner;
+    context *ctx;
+    struct pollfd po;
+    SOCKET fd;
+    result status;
+    int n;
+    bool more_data;
+
+    count_out = 0;
+    ctx_out = nullptr;
+
+    /* STEP 1. Claim the socket; give up when it is busy or the connection is closing. */
+    ctx = eager_claim (conn, entry, owner, fd);
+    if (ctx == nullptr)
+      {
+	return false;
+      }
+
+    /* STEP 2. Wait up to window_ms for the next request. */
+    po.fd = fd;
+    po.events = POLLIN;
+    po.revents = 0;
+    n = poll (&po, 1, window_ms);
+
+    /* STEP 3. Receive what came in, or leave a socket error to the worker. */
+    status = result::Ok;
+    more_data = false;
+
+    if (n > 0 && (po.revents & POLLIN) != 0)
+      {
+	/* owner may have changed since the claim; eager_drain () needs no worker state */
+	status = owner->eager_drain (ctx, entry, recv_stats, count_out, more_data);
+	perfmon_add_stat (entry, PSTAT_NET_NUM_EAGER_RECEIVE_REQUESTS, count_out);
+	if (more_data)
+	  {
+	    perfmon_inc_stat (entry, PSTAT_NET_NUM_EAGER_RECEIVE_BUDGET_STOPS);
+	  }
+      }
+    else if (n == 0)
+      {
+	perfmon_inc_stat (entry, PSTAT_NET_NUM_EAGER_RECEIVE_TIMEOUTS);
+      }
+    else if (n > 0 || (n < 0 && errno != EINTR))
+      {
+	/* POLLERR, POLLHUP, POLLNVAL or a failed poll: leave the close to the worker */
+	status = result::Error;
+      }
+
+    /* STEP 4. Give the socket back. m_eager_running is lowered now,
+     * or in eager_finish () once the caller has run what was received. */
+    eager_release (conn, entry, ctx, recv_stats);
+    if (count_out == 0)
+      {
+	ctx->m_recv.m_eager_running.fetch_sub (1, std::memory_order_release);
+      }
+    else
+      {
+	ctx_out = ctx;
+      }
+
+    /* STEP 5. Request the close of a stream that cannot go on; no socket event tells the worker. */
+    if (status == result::ClosedConnection)
+      {
+	css_request_shutdown_conn (&conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
+      }
+
+    return status == result::Ok && !more_data && count_out > 0;
+  }
+
+  /* lower m_eager_running; ctx is passed in because a failed takeover clears conn.context */
+  void worker::eager_finish (context *ctx)
+  {
+    ctx->m_recv.m_eager_running.fetch_sub (1, std::memory_order_release);
+  }
+
   worker::worker (pool *pool, std::shared_ptr<coordinator> coord, std::shared_ptr<thread_watcher> watcher,
 		  std::size_t core, std::size_t index) :
     m_parent (pool),
@@ -382,8 +653,7 @@ namespace cubconn::connection
     m_stop (false),
     m_entry (nullptr),
     m_index (index),
-    m_notified (false),
-    m_has_retry (false)
+    m_notified (false)
   {
     std::size_t i;
 
@@ -410,19 +680,14 @@ namespace cubconn::connection
 	assert_release (false);
       }
 
-    /* timer */
+    /* timer: eventfd_addtimer () takes the first base time from m_timens */
+    m_timens = this->get_time_ns (CLOCK_MONOTONIC);
     for (i = 0; i < static_cast<std::size_t> (timer_type::TYPE_COUNT); i++)
       {
 	m_timer_handler[i].valid = false;
 	m_timer_handler[i].latency = timer_latency::NA;
 	m_timer_handler[i].function = nullptr;
 	m_timer_handler[i].last_time = this->get_time_ns (CLOCK_MONOTONIC);
-      }
-    if (!this->eventfd_addtimer (timer_type::HIBERNATE, timer_latency::MEDIUM_LATENCY,
-				 std::bind (&worker::hibernate_check, this)))
-      {
-	er_log_conn (__FILE__, __LINE__, "connection::worker: failed to add timer\n");
-	assert_release (false);
       }
     if (!this->eventfd_addtimer (timer_type::STATISTICS, timer_latency::MEDIUM_LATENCY,
 				 std::bind (&worker::statistics_metrics_to_coordinator, this)))
@@ -487,8 +752,7 @@ namespace cubconn::connection
     assert ((item.conn ? (item.conn->fd != -1) : false) ||
 	    (item.ctx ? (item.ctx->m_conn ? item.ctx->m_conn->fd != -1 : false) : false) ||
 	    (item.id > 0) ||
-	    (item.type == message_type::START || item.type == message_type::SHUTDOWN ||
-	     item.type == message_type::HIBERNATE || item.type == message_type::AWAKEN));
+	    (item.type == message_type::START || item.type == message_type::SHUTDOWN));
 
 #if !defined (NDEBUG)
     item.message_id = message_counter++;
@@ -618,6 +882,23 @@ namespace cubconn::connection
   void worker::push_task_into_worker_pool (context *ctx)
   {
     cubthread::task_submission_options options;
+
+    if (ctx->m_recv.m_eager_draining)
+      {
+	if ((ctx->m_recv.m_command_flags & NET_HEADER_FLAG_METHOD_MODE) == 0)
+	  {
+	    /* the eager receiver runs this request itself */
+	    ctx->m_conn->add_pending_request ();
+	    ctx->m_recv.m_eager_counted++;
+	    ctx->m_recv.m_command_flags = 0;
+	    return;
+	  }
+
+	/* a method-mode packet needs the pool's admission, and the rest of this drain follows it
+	 * or the two would pop from conn->request_queue against each other */
+	ctx->m_recv.m_eager_draining = false;
+      }
+
     if ((ctx->m_recv.m_command_flags & NET_HEADER_FLAG_METHOD_MODE) != 0
 	&& ctx->m_conn->has_outstanding_method_callback ())
       {
@@ -668,17 +949,47 @@ namespace cubconn::connection
 
   bool worker::requires_client_info (context *ctx)
   {
-    if (ctx->m_conn->fd == cdc_Gl.conn.fd)
-      {
-	return false;
-      }
+    bool is_cdc_session;
 
-    return true;
+    /* the CDC log-extraction channel is not a booted client; its session owner
+     * is kept in cdc_Session_owner (CBRD-27436) */
+    log_extract_owner_lock (&cdc_Session_owner);
+    is_cdc_session = (ctx->m_conn->fd == cdc_Session_owner.fd);
+    log_extract_owner_unlock (&cdc_Session_owner);
+
+    return !is_cdc_session;
   }
 
   bool worker::is_registering_client (context *ctx)
   {
     return ctx->m_conn->has_pending_request () || ctx->m_conn->has_working_task ();
+  }
+
+  bool worker::must_defer_close_for_eager_receiver (context *ctx)
+  {
+    bool busy;
+    int r;
+
+    if (prm_get_integer_value (PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS) <= 0)
+      {
+	return false;
+      }
+    if (m_status != status::TERMINATING && !css_is_shutdowning_server ())
+      {
+	/* the eager receiver carries no transaction index; it runs inside a working task */
+	return ctx->m_conn->has_working_task ();
+      }
+
+    /* During shutdown queued tasks retire without end_working_task (), so the close waits on m_eager_running.
+     * eager_claim () checks CONN_OPEN under this cmutex, so the count cannot be raised after the read.
+     * m_recv_busy is not read: a close from handle_reception () would wait on this worker's own claim. */
+    r = rmutex_lock (m_entry, &ctx->m_conn->cmutex);
+    assert (r == NO_ERROR);
+    busy = ctx->m_recv.m_eager_running.load (std::memory_order_acquire) > 0;
+    r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
+    assert (r == NO_ERROR);
+
+    return busy;
   }
 
   bool worker::has_remaining_tasks (context *ctx)
@@ -754,20 +1065,19 @@ namespace cubconn::connection
     /* this request must be handled as lazily */
     this->enqueue (queue_type::LAZY, std::move (request));
 
-    /* lazily notified */
-    m_has_retry = true;
-
-    return this->eventfd_addtimer (
-		   timer_type::QUEUE,
-		   timer_latency::LOW_LATENCY,
-		   std::bind (&worker::handle_message_queue, this)
-	   );
+    /* a timer handler stops the worker by returning false, which the queue drain never does */
+    return this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
+    {
+      this->handle_message_queue ();
+      return true;
+    });
   }
 
   bool worker::handle_connection_close (context *ctx, bool is_retry, std::shared_ptr<message_blocker> handle)
   {
     std::chrono::time_point<std::chrono::steady_clock> start, end;
     std::shared_ptr<message_blocker> transmission_blocker;
+    std::shared_ptr<message_blocker> room;
     int tran_index, client_id;
     int status;
 
@@ -799,6 +1109,8 @@ namespace cubconn::connection
 
 	return this->retry_connection_close (ctx, is_retry, handle);
       }
+
+    (void) fi_test_once (m_entry, FI_TEST_CONNECTION_WORKER_CLOSE_HOLD);
 
     /* change status */
 
@@ -850,12 +1162,28 @@ namespace cubconn::connection
 	net_server_wakeup_workers (m_entry, tran_index, client_id);
       }
 
+    /* A room waiter is one of the workers counted below, so the clear further down would come too late to wake it.
+     * CONN_CLOSING is already set, so a sender is either woken here or sees it before it sleeps. */
+    rmutex_lock (m_entry, &ctx->m_conn->cmutex);
+    room = std::move (ctx->m_send.m_room);
+    rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
+    this->wakeup_blocked_worker (room);
+
     /* retry until the worker related to the connection is complete */
 
     if (net_server_active_workers (m_entry, ctx->m_conn, tran_index, client_id) > 0)
       {
 	er_log_conn (__FILE__, __LINE__,
 		     "connection::worker->handle_connection_close: net_server_active_workers. conn = %p, fd = %d\n", ctx->m_conn,
+		     ctx->m_conn->fd);
+	goto retry;
+      }
+
+    /* an eager receiver may still use this context; closing now would retire it under that thread */
+    if (this->must_defer_close_for_eager_receiver (ctx))
+      {
+	er_log_conn (__FILE__, __LINE__,
+		     "connection::worker->handle_connection_close: eager receiver holds conn = %p, fd = %d\n", ctx->m_conn,
 		     ctx->m_conn->fd);
 	goto retry;
       }
@@ -870,20 +1198,29 @@ namespace cubconn::connection
 	goto retry;
       }
 
+    /* a context closed while has_remaining_tasks () pumped the queue must not be retired twice */
+    if (ctx->m_removed)
+      {
+	this->wakeup_blocked_worker (handle);
+	er_log_conn (__FILE__, __LINE__,
+		     "connection::worker->handle_connection_close: closed while draining the queue. conn = %p\n", ctx->m_conn);
+	return true;
+      }
+
     /* this context has no remaining tasks */
 
-    _er_log_debug (ARG_FILE_LINE,
-		   "handle_connection_close: conn %p { fd %d status %d transaction_id %d db_error %d stop_talk %d stop_phase %d }\n",
-		   ctx->m_conn, ctx->m_conn->fd, status, tran_index, ctx->m_conn->db_error, ctx->m_conn->stop_talk,
-		   ctx->m_conn->stop_phase);
+    er_log_conn (ARG_FILE_LINE,
+		 "handle_connection_close: conn %p { fd %d status %d transaction_id %d db_error %d stop_talk %d stop_phase %d }\n",
+		 ctx->m_conn, ctx->m_conn->fd, status, tran_index, ctx->m_conn->db_error, ctx->m_conn->stop_talk,
+		 ctx->m_conn->stop_phase);
 
     /* remove and close */
 
     /* Connection workers have drained; it is now safe to destroy the load session
-     * that was interrupted at the start of the close. */
+     * that was interrupted at the start of the close, and this connection's streams. */
     if (ctx->m_conn->session_p != NULL)
       {
-	ssession_destroy_load_session (m_entry, ctx->m_conn->session_p);
+	ssession_destroy_attached_sessions (m_entry, ctx->m_conn->session_p, ctx->m_conn->client_id);
       }
 
     m_events.remove_descriptor (ctx->m_conn->fd);
@@ -950,19 +1287,31 @@ retry:
     for (context *ctx : m_context)
       {
 	/* stats */
-	uint64_t bytes_out_total;
+	uint64_t bytes_out_total, bytes_in_total, recv_budget_hit;
 
 	r = rmutex_lock (m_entry, &ctx->m_conn->cmutex);
 	assert (r == NO_ERROR);
 
 	bytes_out_total = ctx->m_guarded_stats.bytes_out_total;
 	ctx->m_guarded_stats.bytes_out_total = 0;
+	bytes_in_total = ctx->m_guarded_stats.bytes_in_total;
+	ctx->m_guarded_stats.bytes_in_total = 0;
+	recv_budget_hit = ctx->m_guarded_stats.recv_budget_hit;
+	ctx->m_guarded_stats.recv_budget_hit = 0;
 
 	r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
 	assert (r == NO_ERROR);
 
-	/* integrate direct send stats to owned stats */
+	/* integrate the stats of direct send and eager receive to owned stats */
 	ctx->m_stats.add (statistics::context::BYTES_OUT_TOTAL, bytes_out_total);
+	ctx->m_stats.add (statistics::context::BYTES_IN_TOTAL, bytes_in_total);
+	ctx->m_stats.add (statistics::context::RECV_BUDGET_HIT, recv_budget_hit);
+
+	/* the eager receiver's reads are activity too; this message's time counts them in exactly one tick */
+	if (bytes_in_total > 0)
+	  {
+	    ctx->m_stats.set (statistics::context::LAST_ACTIVE_NS, message.statistics.time_ns);
+	  }
 
 	/* store */
 	message.statistics.contexts.emplace_back (ctx->m_id, ctx->m_stats);
@@ -970,28 +1319,6 @@ retry:
 
     /* just enqueue */
     m_coordinator->enqueue (std::move (message));
-
-    return true;
-  }
-
-  bool worker::hibernate_check ()
-  {
-    if (m_status != status::HIBERNATING || !m_context.empty ())
-      {
-	return true;
-      }
-
-    if (!this->eventfd_stoptimer ())
-      {
-	er_log_conn (__FILE__, __LINE__, "connection::worker->hibernate_check: failed to stop the timer\n");
-	assert_release (false);
-      }
-
-    assert (m_context.empty ());
-    assert (m_exhausted.empty ());
-
-    /* reset counters so resumed workers don't report stale totals */
-    m_stats.reset ();
 
     return true;
   }
@@ -1127,30 +1454,6 @@ retry:
     return false;
   }
 
-  bool worker::eventfd_starttimer ()
-  {
-    timer_latency min;
-    std::size_t i;
-
-    min = timer_latency::NA;
-    for (i = 0; i < static_cast<std::size_t> (timer_type::TYPE_COUNT); i++)
-      {
-	if (m_timer_handler[i].valid)
-	  {
-	    if (min == timer_latency::NA || static_cast<uint64_t> (min) > static_cast<uint64_t> (m_timer_handler[i].latency))
-	      {
-		min = m_timer_handler[i].latency;
-	      }
-	  }
-      }
-
-    if (min != timer_latency::NA)
-      {
-	return this->eventfd_settimer (m_timerfd, min);
-      }
-    return this->eventfd_stoptimer ();
-  }
-
   bool worker::eventfd_stoptimer ()
   {
     return eventfd_settimer (m_timerfd, 0, 0);
@@ -1201,6 +1504,11 @@ retry:
 
     m_timer_handler[static_cast<std::size_t> (type)].valid = false;
 
+    if (type == timer_type::QUEUE && fi_test_once (m_entry, FI_TEST_CONNECTION_WORKER_QUEUE_TIMER_STOP_FAIL))
+      {
+	return false;
+      }
+
     min = timer_latency::NA;
     for (i = 0; i < static_cast<std::size_t> (timer_type::TYPE_COUNT); i++)
       {
@@ -1224,25 +1532,21 @@ retry:
   {
     std::size_t i;
 
-    m_has_retry = false;
-
     /* event fd */
     if (eventfds[0])
       {
 	eventfds[0] = false;
 
+	/* an eventfd or timerfd failure costs at most spurious wake-ups; stopping would strand the connections */
 	if (!this->eventfd_clear (m_eventfd))
 	  {
-	    er_log_conn (__FILE__, __LINE__, "connection::worker->eventfd_handler: eventfd_clear failed\n");
-	    return false;
+	    _er_log_debug (ARG_FILE_LINE, "connection worker %zu: failed to read the eventfd: %s\n", m_index,
+			   strerror (errno));
 	  }
 
 	/* RMW closes the StoreLoad window */
 	m_notified.exchange (false, std::memory_order_acq_rel);
-	if (!this->handle_message_queue ())
-	  {
-	    return false;
-	  }
+	this->handle_message_queue ();
 
 	m_timer_handler[static_cast<std::size_t> (timer_type::QUEUE)].last_time = m_timens;
       }
@@ -1272,13 +1576,18 @@ retry:
 
 	if (!this->eventfd_clear (m_timerfd))
 	  {
-	    er_log_conn (__FILE__, __LINE__, "connection::worker->eventfd_handler: eventfd_clear failed\n");
-	    return false;
+	    _er_log_debug (ARG_FILE_LINE, "connection worker %zu: failed to read the timerfd: %s\n", m_index,
+			   strerror (errno));
 	  }
 
-	if (!m_has_retry)
+	/* a close retry waits in the LAZY queue with no wake-up but this timer */
+	if (m_queue_size[static_cast<std::size_t> (queue_type::LAZY)].load (std::memory_order_acquire) == 0)
 	  {
-	    return this->eventfd_removetimer (timer_type::QUEUE);
+	    if (!this->eventfd_removetimer (timer_type::QUEUE))
+	      {
+		_er_log_debug (ARG_FILE_LINE, "connection worker %zu: failed to stop the queue timer: %s\n", m_index,
+			       strerror (errno));
+	      }
 	  }
       }
 
@@ -1302,8 +1611,7 @@ retry:
     successor = item.conn->worker;
     if (successor != nullptr)
       {
-	successor->enqueue (type, std::move (item));
-	if (!successor->notify ())
+	if (!successor->enqueue_and_notify (type, std::move (item)))
 	  {
 	    assert_release (false);
 	  }
@@ -1316,7 +1624,7 @@ retry:
     return true;
   }
 
-  bool worker::handle_message_queue_release_packet (message &item)
+  void worker::handle_message_queue_release_packet (message &item)
   {
     context *ctx;
     css_conn_entry *conn;
@@ -1337,7 +1645,7 @@ retry:
 	er_log_conn (__FILE__, __LINE__,
 		     "connection::worker->handle_message_queue_release_packet: context is already cleared for conn = %p\n",
 		     static_cast<void *> (item.conn));
-	return true;
+	return;
       }
 
     conn = item.conn;
@@ -1346,14 +1654,14 @@ retry:
 	r = rmutex_unlock (m_entry, &conn->cmutex);
 	assert (r == NO_ERROR);
 
-	return true;
+	return;
       }
     if (this->forward_message_to_successor (queue_type::IMMEDIATE, item, ctx))
       {
 	r = rmutex_unlock (m_entry, &conn->cmutex);
 	assert (r == NO_ERROR);
 
-	return true;
+	return;
       }
 
     ctx->m_recv.m_receiver.release (item.packet);
@@ -1362,11 +1670,43 @@ retry:
 
     r = rmutex_unlock (m_entry, &item.conn->cmutex);
     assert (r == NO_ERROR);
-
-    return true;
   }
 
-  bool worker::handle_message_queue_new_client (message &item)
+  /* adds the connection of a NEW_CLIENT or TAKEOVER_CLIENT message to this worker's epoll set */
+  bool worker::register_connection (const message &item, int flags)
+  {
+    FI_TEST_CODE fi_code = (item.type == message_type::TAKEOVER_CLIENT
+			    ? FI_TEST_CONNECTION_WORKER_TAKEOVER_REGISTER_FAIL
+			    : FI_TEST_CONNECTION_WORKER_NEW_CLIENT_REGISTER_FAIL);
+
+    return !fi_test_once (m_entry, fi_code) && m_events.add_descriptor (item.ctx->m_conn->fd, flags, item.ctx);
+  }
+
+  /* closes a connection moved in whose registration failed; called with its cmutex held, which it releases */
+  void worker::close_failed_takeover (context *ctx)
+  {
+    _er_log_debug (ARG_FILE_LINE, "connection worker %zu: closing transferred connection fd %d, "
+		   "epoll registration failed: %s\n", m_index, ctx->m_conn->fd, strerror (errno));
+
+    /* unwatched, its queued sends never drain: shut the socket so no sender waits, and close it as a dead peer */
+    (void) ::shutdown (ctx->m_conn->fd, SHUT_RDWR);
+    ctx->m_conn->status = CONN_CLOSING;
+    ctx->m_ignore = ignore_level::IGNORE_ALL;
+    ctx->m_send.m_transmitter.clear ();
+    std::shared_ptr<message_blocker> blocker = std::move (ctx->m_send.m_blocker);
+    std::shared_ptr<message_blocker> room = std::move (ctx->m_send.m_room);
+    rmutex_unlock (NULL, &ctx->m_conn->cmutex);
+    this->wakeup_blocked_worker (blocker);
+    this->wakeup_blocked_worker (room);
+
+    /* adopted, so the requested close finds it */
+    m_context.insert (ctx);
+    m_stats.add (statistics::worker::CLIENT_NUM, 1);
+    /* requested, not closed here: the takeover can run inside another connection's close */
+    css_request_shutdown_conn (ctx->m_conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
+  }
+
+  void worker::handle_message_queue_new_client (message &item)
   {
     context *ctx;
 
@@ -1379,16 +1719,21 @@ retry:
     ctx->m_conn->worker = this;
     ctx->m_conn->context = ctx;
 
-    if (!m_events.add_descriptor (ctx->m_conn->fd, EPOLLET | EPOLLIN | EPOLLRDHUP, ctx))
+    if (!this->register_connection (item, EPOLLET | EPOLLIN | EPOLLRDHUP))
       {
+	_er_log_debug (ARG_FILE_LINE,
+		       "connection worker %zu: refused new connection fd %d, epoll registration failed: %s\n",
+		       m_index, ctx->m_conn->fd, strerror (errno));
 	ctx->m_conn->worker = nullptr;
 	ctx->m_conn->context = nullptr;
 	ctx->m_epoll_registered = false;
 	rmutex_unlock (NULL, &ctx->m_conn->cmutex);
 
+	/* handle_connection_close () gives back the client slot, and a refused connection never reaches it */
+	css_prepare_shutdown_conn (ctx->m_conn);
+	/* the coordinator frees the connection on RETURN_TO_POOL */
 	m_removed_context.push_back (ctx);
-	er_log_conn (__FILE__, __LINE__, "connection::worker->handle_message_queue_new_client: add_descriptor failed\n");
-	return false;
+	return;
       }
     ctx->m_epoll_registered = true;
     if (!m_context.insert (ctx).second)
@@ -1400,10 +1745,11 @@ retry:
 
 	m_events.remove_descriptor (ctx->m_conn->fd);
 
+	css_prepare_shutdown_conn (ctx->m_conn);
 	m_removed_context.push_back (ctx);
-	er_log_conn (__FILE__, __LINE__,
-		     "connection::worker->handle_message_queue_new_client: context can not be duplicated\n");
-	return false;
+	/* a context is handed to a worker only once */
+	assert_release (false);
+	return;
       }
 
     rmutex_unlock (NULL, &ctx->m_conn->cmutex);
@@ -1416,23 +1762,9 @@ retry:
     er_log_conn (__FILE__, __LINE__, "add new client that has fd = %d in the worker = %d\n", item.conn->fd, m_index);
 
     m_stats.add (statistics::worker::CLIENT_NUM, 1);
-
-    /* The condition below theoretically cannot be true, so there is no need to start the timer. */
-    /* But if the concurrency queue gets out of sync and the MQ processing order is disrupted,	 */
-    /* we must start the timer.									 */
-    if (m_status == status::HIBERNATING)
-      {
-	if (!this->eventfd_starttimer ())
-	  {
-	    er_log_conn (__FILE__, __LINE__, "connection::worker->handle_message_queue_new_client: failed to start the timer\n");
-	    assert_release (false);
-	  }
-      }
-
-    return true;
   }
 
-  bool worker::handle_message_queue_handoff_client (message &item)
+  void worker::handle_message_queue_handoff_client (message &item)
   {
     coordinator::message response;
     message request;
@@ -1488,8 +1820,7 @@ retry:
     /* hand off the context */
     request.type = message_type::TAKEOVER_CLIENT;
     request.ctx = ctx;
-    item.worker_ptr->enqueue (cubconn::connection::worker::queue_type::IMMEDIATE, std::move (request));
-    if (!item.worker_ptr->notify ())
+    if (!item.worker_ptr->enqueue_and_notify (cubconn::connection::worker::queue_type::IMMEDIATE, std::move (request)))
       {
 	assert_release (false);
       }
@@ -1511,10 +1842,9 @@ respond:
       {
 	assert_release (false);
       }
-    return true;
   }
 
-  bool worker::handle_message_queue_takeover_client (message &item)
+  void worker::handle_message_queue_takeover_client (message &item)
   {
     context *ctx;
     int flags;
@@ -1532,16 +1862,10 @@ respond:
 	flags |= EPOLLOUT;
       }
 
-    if (!m_events.add_descriptor (ctx->m_conn->fd, flags, ctx))
+    if (!this->register_connection (item, flags))
       {
-	ctx->m_conn->worker = nullptr;
-	ctx->m_conn->context = nullptr;
-	ctx->m_epoll_registered = false;
-	rmutex_unlock (NULL, &ctx->m_conn->cmutex);
-
-	m_removed_context.push_back (ctx);
-	er_log_conn (__FILE__, __LINE__, "connection::worker->handle_message_queue_new_client: add_descriptor failed\n");
-	return false;
+	this->close_failed_takeover (ctx);
+	return;
       }
     ctx->m_epoll_registered = true;
     if (!m_context.insert (ctx).second)
@@ -1554,9 +1878,9 @@ respond:
 	m_events.remove_descriptor (ctx->m_conn->fd);
 
 	m_removed_context.push_back (ctx);
-	er_log_conn (__FILE__, __LINE__,
-		     "connection::worker->handle_message_queue_new_client: context can not be duplicated\n");
-	return false;
+	/* a context is handed to a worker only once */
+	assert_release (false);
+	return;
       }
 
     rmutex_unlock (NULL, &ctx->m_conn->cmutex);
@@ -1567,24 +1891,9 @@ respond:
 		 m_index);
 
     m_stats.add (statistics::worker::CLIENT_NUM, 1);
-
-    /* The condition below theoretically cannot be true, so there is no need to start the timer. */
-    /* But if the concurrency queue gets out of sync and the MQ processing order is disrupted,	 */
-    /* we must start the timer.									 */
-    if (m_status == status::HIBERNATING)
-      {
-	if (!this->eventfd_starttimer ())
-	  {
-	    er_log_conn (__FILE__, __LINE__,
-			 "connection::worker->handle_message_queue_takeover_client: failed to start the timer\n");
-	    assert_release (false);
-	  }
-      }
-
-    return true;
   }
 
-  bool worker::handle_message_queue_shutdown_client (message &item)
+  void worker::handle_message_queue_shutdown_client (message &item)
   {
     context *ctx;
     css_conn_entry *conn;
@@ -1606,7 +1915,7 @@ respond:
 		     static_cast<void *> (item.conn));
 
 	this->wakeup_blocked_worker (item.waiter_handle);
-	return true;
+	return;
       }
 
     conn = item.conn;
@@ -1617,14 +1926,14 @@ respond:
 
 	this->wakeup_blocked_worker (item.waiter_handle);
 
-	return true;
+	return;
       }
     if (this->forward_message_to_successor (queue_type::LAZY, item, ctx))
       {
 	r = rmutex_unlock (m_entry, &conn->cmutex);
 	assert (r == NO_ERROR);
 
-	return true;
+	return;
       }
 
     ctx->m_ignore = item.ignore;
@@ -1633,58 +1942,30 @@ respond:
     assert (r == NO_ERROR);
 
     this->handle_connection_close (ctx, item.retry, item.waiter_handle);
-
-    return true;
   }
 
-  bool worker::handle_message_queue_start (message &item)
+  void worker::handle_message_queue_start (message &item)
   {
     assert (m_status == status::READY || m_status == status::RUNNING);
 
     m_status = status::RUNNING;
     this->wakeup_blocked_worker (item.waiter_handle);
-
-    return true;
   }
 
-  bool worker::handle_message_queue_hibernate (message &item)
-  {
-    m_status = status::HIBERNATING;
-
-    return true;
-  }
-
-  bool worker::handle_message_queue_awaken (message &item)
-  {
-    if (!this->eventfd_starttimer ())
-      {
-	er_log_conn (__FILE__, __LINE__, "connection::worker->handle_message_queue_awaken: failed to start the timer\n");
-	assert_release (false);
-      }
-
-    m_status = status::RUNNING;
-
-    return true;
-  }
-
-  bool worker::handle_message_queue_shutdown (message &item)
+  void worker::handle_message_queue_shutdown (message &item)
   {
     m_status = status::TERMINATING;
     m_stop = true;
-
-    return true;
   }
 
-  bool worker::handle_message_queue_by_index (queue_type type)
+  void worker::handle_message_queue_by_index (queue_type type)
   {
     static constexpr std::array<
-    std::pair<bool (worker::*) (message &), statistics::worker>, static_cast<std::size_t> (message_type::TYPE_COUNT)
+    std::pair<void (worker::*) (message &), statistics::worker>, static_cast<std::size_t> (message_type::TYPE_COUNT)
     > handler =
     {
       {
 	/* START	   */ { &worker::handle_message_queue_start,		statistics::worker::NA },
-	/* HIBERNATE	   */ { &worker::handle_message_queue_hibernate,	statistics::worker::NA },
-	/* AWAKEN	   */ { &worker::handle_message_queue_awaken,		statistics::worker::NA },
 	/* SHUTDOWN	   */ { &worker::handle_message_queue_shutdown,		statistics::worker::NA },
 	/* NEW_CLIENT	   */ { &worker::handle_message_queue_new_client,	statistics::worker::MQ_NEW_CLIENT },
 	/* HANDOFF_CLIENT  */ { &worker::handle_message_queue_handoff_client,	statistics::worker::MQ_HANDOFF_CLIENT },
@@ -1698,7 +1979,7 @@ respond:
 
     static_assert (static_cast<int> (message_type::START) == 0, "message_type must start at 0");
     static_assert (static_cast<int> (message_type::TYPE_COUNT) == handler.size (), "handler table size must match");
-    static_assert (static_cast<int> (message_type::TYPE_COUNT) == 9, "this must be modified");
+    static_assert (static_cast<int> (message_type::TYPE_COUNT) == 7, "this must be modified");
 
     i = 0;
     size = m_queue_size[static_cast<std::size_t> (type)].exchange (0, std::memory_order_acquire);
@@ -1719,37 +2000,26 @@ respond:
 	    continue;
 	  }
 
-	if (! (this->*handler[static_cast <std::size_t> (request.type)].first) (request))
-	  {
-	    return false;
-	  }
+	(this->*handler[static_cast <std::size_t> (request.type)].first) (request);
 	if (handler[static_cast <std::size_t> (request.type)].second != statistics::worker::NA)
 	  {
 	    m_stats.add (handler[static_cast <std::size_t> (request.type)].second, 1);
 	  }
 	m_stats.add (statistics::worker::MQ_COMPLETED, 1);
       }
-
-    return true;
   }
 
-  bool worker::handle_message_queue ()
+  void worker::handle_message_queue ()
   {
     std::size_t i;
 
     for (i = 0; i < static_cast<std::size_t> (queue_type::TYPE_COUNT); i++)
       {
-	if (!this->handle_message_queue_by_index (static_cast<queue_type> (i)))
-	  {
-	    er_log_conn (__FILE__, __LINE__, "connection::worker->handle_message_queue: handle_message_queue_by_index failed\n");
-	    return false;
-	  }
+	this->handle_message_queue_by_index (static_cast<queue_type> (i));
       }
 
     /* the actual release of the context is handled last */
     this->purge_stale_contexts ();
-
-    return true;
   }
 
   void worker::handle_hangup_or_error (context *ctx, bool err)
@@ -2076,6 +2346,7 @@ respond:
   {
     std::chrono::time_point<std::chrono::steady_clock> start, end;
     std::shared_ptr<message_blocker> transmission_blocker;
+    std::shared_ptr<message_blocker> room;
     std::vector<cubbase::span<std::byte>> *packets;
     result status, io_status;
     int mtx;
@@ -2096,8 +2367,10 @@ respond:
 	rmutex_lock (m_entry, &ctx->m_conn->cmutex);
 	ctx->m_send.m_transmitter.clear ();
 	transmission_blocker = std::move (ctx->m_send.m_blocker);
+	room = std::move (ctx->m_send.m_room);
 	rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
 	this->wakeup_blocked_worker (transmission_blocker);
+	this->wakeup_blocked_worker (room);
 	this->handle_connection_close (ctx);
 	return io_status == result::PeerReset ? result::PeerReset : result::ClosedConnection;
       }
@@ -2165,9 +2438,256 @@ respond:
     return io_status;
   }
 
+  /* Take this connection's socket for the worker.
+   *   1. Skip the claim with the window 0; no transaction thread takes the socket then.
+   *   2. Under cmutex, set m_recv_busy when the socket is free.
+   * Returns whether the worker may receive. */
+  bool worker::claim_reading (context *ctx)
+  {
+    bool claimed;
+    int r;
+
+    /* STEP 1. Skip the claim with the window 0; no transaction thread takes the socket then. */
+    if (prm_get_integer_value (PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS) <= 0)
+      {
+	return true;
+      }
+
+    /* STEP 2. Under cmutex, set m_recv_busy when the socket is free. */
+    r = rmutex_lock (m_entry, &ctx->m_conn->cmutex);
+    assert (r == NO_ERROR);
+    claimed = !ctx->m_recv.m_recv_busy.load (std::memory_order_acquire);
+    if (claimed)
+      {
+	ctx->m_recv.m_recv_busy.store (true, std::memory_order_relaxed);
+      }
+    r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
+    assert (r == NO_ERROR);
+
+    return claimed;
+  }
+
+  void worker::release_reading (context *ctx)
+  {
+    ctx->m_recv.m_recv_busy.store (false, std::memory_order_release);
+  }
+
+  /* Pending when the eager receiver holds the socket; an edge dropped here comes back when it releases */
+  result worker::receive_if_free (context *ctx, bool in_exhausted)
+  {
+    result status;
+
+    if (!this->claim_reading (ctx))
+      {
+	return result::Pending;
+      }
+    status = this->handle_reception (ctx, in_exhausted);
+    this->release_reading (ctx);
+
+    return status;
+  }
+
+  /* A granted claim raises m_eager_running; the close relies on the CONN_OPEN check under cmutex.
+   * It also takes EPOLLIN out of the worker's set, so that an arrival wakes this thread and not the worker. */
+  context *worker::eager_claim (css_conn_entry &conn, cubthread::entry *entry, worker *&owner_out, SOCKET &fd_out)
+  {
+    context *ctx;
+    int r;
+
+    if (rmutex_lock (entry, &conn.cmutex) != NO_ERROR)
+      {
+	return nullptr;
+      }
+    owner_out = conn.worker;
+    ctx = reinterpret_cast<context *> (conn.context);
+    if (owner_out == nullptr || ctx == nullptr || ctx->m_recv.m_recv_busy.load (std::memory_order_acquire)
+	|| conn.status != CONN_OPEN || conn.stop_talk || css_is_shutdowning_server ())
+      {
+	ctx = nullptr;
+      }
+    else if (ctx->m_epoll_registered
+	     && !owner_out->m_events.modify_descriptor (conn.fd, eager_epoll_flags (ctx, false), ctx))
+      {
+	/* EPOLLIN is still in the worker's set: leave the socket to the worker */
+	ctx = nullptr;
+      }
+    else
+      {
+	ctx->m_recv.m_recv_busy.store (true, std::memory_order_relaxed);
+	ctx->m_recv.m_eager_running.fetch_add (1, std::memory_order_relaxed);
+	fd_out = conn.fd;
+      }
+    r = rmutex_unlock (entry, &conn.cmutex);
+    assert (r == NO_ERROR);
+
+    return ctx;
+  }
+
+  /* Run the reception steps of handle_reception () on the eager receiver.
+   *   1. Read the socket up to the receive budget.
+   *   2. Recheck under rmutex that the connection is still open.
+   *   3. Handle the packets; complete requests are counted instead of pushed as tasks.
+   *      A close request or a packet that cannot be queued ends the stream: ClosedConnection.
+   *   4. Return the count, or push the counted requests to the pool when a method-mode packet ended counting.
+   * The worker's m_stats and LAST_ACTIVE_NS are left to the worker; the receiver counts into recv_stats.
+   * m_recv_budget is the only worker member read, and every worker has the same value. */
+  result worker::eager_drain (context *ctx, cubthread::entry *entry,
+			      statistics::metrics<statistics::context> &recv_stats, int &count_out, bool &more_data_out)
+  {
+    std::vector<cubbase::span<std::byte>> *packets;
+    result status, io_status;
+    int r;
+
+    count_out = 0;
+    more_data_out = false;
+
+    /* STEP 1. Read the socket up to the receive budget.
+     * The fd is read without cmutex: must_defer_close_for_eager_receiver () defers the close
+     * while this thread holds the socket. */
+    io_status = ctx->m_recv.m_receiver.drain (ctx->m_conn->fd, m_recv_budget, &recv_stats);
+    if (io_status == result::PeerReset || io_status == result::Error)
+      {
+	er_log_conn (__FILE__, __LINE__, "connection::worker->eager_drain: status = %d\n", io_status);
+	return result::Error;
+      }
+
+    assert (io_status == result::Pending || io_status == result::BudgetExhausted);
+
+    /* the budget stopped the drain: hand the rest to the worker instead of polling again */
+    more_data_out = (io_status == result::BudgetExhausted);
+
+    if (ctx->m_recv.m_receiver.get_result ()->empty ())
+      {
+	return result::Ok;
+      }
+
+    /* STEP 2. Recheck under rmutex that the connection is still open. */
+    if (rmutex_lock (entry, &ctx->m_conn->rmutex) != NO_ERROR)
+      {
+	return result::Error;
+      }
+    if (ctx->m_conn->status != CONN_OPEN || ctx->m_conn->stop_talk == true)
+      {
+	r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
+	assert (r == NO_ERROR);
+	return result::Error;
+      }
+
+    /* STEP 3. Handle the packets; complete requests are counted instead of pushed as tasks. */
+    ctx->m_recv.m_eager_draining = true;
+    ctx->m_recv.m_eager_counted = 0;
+
+    packets = ctx->m_recv.m_receiver.get_result ();
+    for (auto &packet : *packets)
+      {
+	status = this->handle_packet (ctx, packet);
+
+	if (status == result::Skewed)
+	  {
+	    ctx->m_recv.m_receiver.release (packet.data ());
+	  }
+	else if (status == result::ClosedConnection || status == result::Error)
+	  {
+	    er_log_conn (__FILE__, __LINE__, "connection::worker->eager_drain: handle_packet status = %d\n", status);
+	    this->eager_abort (ctx);
+	    r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
+	    assert (r == NO_ERROR);
+	    return result::ClosedConnection;
+	  }
+      }
+
+    /* STEP 4. Return the count, or push the counted requests to the pool when a method-mode packet ended counting. */
+    if (!ctx->m_recv.m_eager_draining)
+      {
+	this->eager_flush_counted_to_pool (ctx);
+      }
+    count_out = ctx->m_recv.m_eager_counted;
+    ctx->m_recv.m_eager_counted = 0;
+    ctx->m_recv.m_eager_draining = false;
+
+    r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
+    assert (r == NO_ERROR);
+
+    packets->clear ();
+
+    return result::Ok;
+  }
+
+  /* give back each counted request's add_pending_request (); caller holds rmutex */
+  void worker::eager_abort (context *ctx)
+  {
+    for (int i = 0; i < ctx->m_recv.m_eager_counted; i++)
+      {
+	ctx->m_conn->start_request ();
+      }
+    ctx->m_recv.m_eager_draining = false;
+    ctx->m_recv.m_eager_counted = 0;
+  }
+
+  /* give back each counted add_pending_request () before css_push_server_task () takes its own;
+   * caller holds rmutex */
+  void worker::eager_flush_counted_to_pool (context *ctx)
+  {
+    for (int i = 0; i < ctx->m_recv.m_eager_counted; i++)
+      {
+	ctx->m_conn->start_request ();
+	css_push_server_task (*ctx->m_conn, cubthread::task_submission_options ());
+      }
+    ctx->m_recv.m_eager_counted = 0;
+  }
+
+  /* Give the socket taken by eager_claim () back. Putting EPOLLIN back with EPOLL_CTL_MOD makes the kernel check
+   * the socket again, so data this thread left, or data whose edge the worker dropped meanwhile, wakes the worker. */
+  void worker::eager_release (css_conn_entry &conn, cubthread::entry *entry, context *ctx,
+			      statistics::metrics<statistics::context> &recv_stats)
+  {
+    bool rearmed;
+    int r;
+
+    if (rmutex_lock (entry, &conn.cmutex) != NO_ERROR)
+      {
+	ctx->m_recv.m_recv_busy.store (false, std::memory_order_release);
+	/* EPOLLIN cannot be put back without the lock, so the worker would never see this socket again */
+	css_request_shutdown_conn (&conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
+	return;
+      }
+    ctx->m_recv.m_recv_busy.store (false, std::memory_order_release);
+    ctx->m_guarded_stats.bytes_in_total += recv_stats.get (statistics::context::BYTES_IN_TOTAL);
+    ctx->m_guarded_stats.recv_budget_hit += recv_stats.get (statistics::context::RECV_BUDGET_HIT);
+
+    /* a context in handoff is not registered; the takeover's EPOLL_CTL_ADD checks the socket the same way */
+    rearmed = (!ctx->m_epoll_registered || conn.worker == nullptr || conn.context != ctx
+	       || conn.worker->m_events.modify_descriptor (conn.fd, eager_epoll_flags (ctx, true), ctx));
+    r = rmutex_unlock (entry, &conn.cmutex);
+    assert (r == NO_ERROR);
+
+    if (!rearmed)
+      {
+	er_log_conn (__FILE__, __LINE__, "connection::worker->eager_release: modify_descriptor failed, fd = %d\n", conn.fd);
+	css_request_shutdown_conn (&conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
+      }
+  }
+
+  /* the worker's epoll flags for a registered connection, with or without EPOLLIN; caller holds cmutex */
+  uint32_t worker::eager_epoll_flags (context *ctx, bool with_epollin)
+  {
+    uint32_t flags = EPOLLET | EPOLLRDHUP;
+
+    if (with_epollin)
+      {
+	flags |= EPOLLIN;
+      }
+    if (!ctx->m_send.m_transmitter.empty ())
+      {
+	flags |= EPOLLOUT;
+      }
+    return flags;
+  }
+
   result worker::handle_transmission (context *ctx, bool in_exhausted)
   {
     std::shared_ptr<message_blocker> blocker;
+    std::shared_ptr<message_blocker> room;
     result status;
     int r;
 
@@ -2189,16 +2709,25 @@ respond:
 	/* ctx will be forcibly removed */
 	ctx->m_ignore = ignore_level::IGNORE_ALL;
 	blocker = std::move (ctx->m_send.m_blocker);
+	room = std::move (ctx->m_send.m_room);
 
 	r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
 	assert (r == NO_ERROR);
 
 	this->wakeup_blocked_worker (blocker);
+	this->wakeup_blocked_worker (room);
 	this->handle_connection_close (ctx);
 	return status == result::PeerReset ? result::PeerReset : result::ClosedConnection;
       }
 
     assert (status == result::Ok || status == result::Pending || status == result::BudgetExhausted);
+
+    /* m_room is registered in the same cmutex hold as the prepare_append that failed, so nullptr means nobody waits and
+     * the drain skips prepare_append. Wake only on a free slot: a drain inside the first iovec frees none. */
+    if (ctx->m_send.m_room != nullptr && ctx->m_send.m_transmitter.prepare_append (1))
+      {
+	room = std::move (ctx->m_send.m_room);
+      }
 
     if (status == result::Ok)
       {
@@ -2214,6 +2743,7 @@ respond:
 	    assert (r == NO_ERROR);
 
 	    this->wakeup_blocked_worker (blocker);
+	    this->wakeup_blocked_worker (room);
 	    this->handle_connection_close (ctx);
 	    return result::ClosedConnection;
 	  }
@@ -2222,6 +2752,7 @@ respond:
 	assert (r == NO_ERROR);
 
 	this->wakeup_blocked_worker (blocker);
+	this->wakeup_blocked_worker (std::move (room));
 
 	rmutex_lock (m_entry, &ctx->m_conn->rmutex);
 	if (ctx->m_conn->status == CONN_CLOSING)
@@ -2246,6 +2777,8 @@ respond:
 	    handle_exhausted_add_context (ctx, EPOLLOUT);
 	  }
       }
+    this->wakeup_blocked_worker (room);
+
     return status;
   }
 
@@ -2288,7 +2821,7 @@ respond:
 	    er_log_conn (__FILE__, __LINE__,
 			 "connection::worker->handle_exhausted: try to receive from fd = %d\n", ctx->m_conn->fd);
 
-	    status = this->handle_reception (ctx, true);
+	    status = this->receive_if_free (ctx, true);
 	    if (status == result::ClosedConnection || status == result::PeerReset)
 	      {
 		it = m_exhausted.erase (it);
@@ -2450,8 +2983,6 @@ respond:
 		break;
 
 	      case message_type::START:
-	      case message_type::HIBERNATE:
-	      case message_type::AWAKEN:
 	      case message_type::SHUTDOWN:
 	      case message_type::HANDOFF_CLIENT:
 	      case message_type::RELEASE_PACKET:
@@ -2519,7 +3050,7 @@ respond:
 		    eventfds[1] = true;
 		    continue;
 		  }
-		status = this->handle_reception (ctx, false);
+		status = this->receive_if_free (ctx, false);
 		if (status == result::ClosedConnection || status == result::PeerReset)
 		  {
 		    continue;
@@ -2564,6 +3095,14 @@ respond:
 		return false;
 	      }
 	  }
+
+	/* A connection closed on the socket is otherwise released only on the next message queue pass, which may
+	 * never come while the worker is idle; until then the entry stays in the active conn list with its session id
+	 * and the session never expires. Release it here, after this round no longer refers to the context. */
+	if (!m_removed_context.empty ())
+	  {
+	    this->purge_stale_contexts ();
+	  }
       }
 
     return true;
@@ -2572,7 +3111,11 @@ respond:
   void worker::attach ()
   {
     this->initialize ();
-    this->run ();
+    if (!this->run ())
+      {
+	_er_log_debug (ARG_FILE_LINE, "connection worker %zu: stopped on an error, closing its %zu connections\n",
+		       m_index, m_context.size ());
+      }
     this->finalize ();
   }
 }

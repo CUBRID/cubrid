@@ -144,8 +144,8 @@
 
 #define DB_MAKE_SHORT DB_MAKE_SMALLINT
 
-#define DB_MAKE_NUMERIC(value, num, precision, scale, is_value_negative, is_float_numeric) \
-        db_make_numeric(value, num, precision, scale, DB_NUMERIC_BUF_SIZE, is_value_negative, is_float_numeric)
+#define DB_MAKE_NUMERIC(value, num, precision, scale, is_value_negative, digits, is_float_numeric) \
+        db_make_numeric(value, num, precision, scale, DB_NUMERIC_BUF_SIZE, is_value_negative, digits, is_float_numeric)
 
 #define DB_MAKE_BIT(value, bit_length, bit_str, bit_str_bit_size) \
         db_make_bit(value, bit_length, bit_str, bit_str_bit_size)
@@ -162,6 +162,12 @@
 #define DB_MAKE_STRING(value, str) db_make_string(value, str)
 #define DB_MAKE_ENUMERATION(value, index, str, size, codeset, collation) \
 	db_make_enumeration(value, index, str, size, codeset, collation)
+
+#define DB_MAKE_CLOB(value, max_char_length, str, char_str_byte_size) \
+        db_make_clob (value, max_char_length, str, char_str_byte_size)
+
+#define DB_MAKE_BLOB(value, max_byte_length, str, byte_str_size) \
+        db_make_blob(value, max_byte_length, str, byte_str_size)
 
 #define DB_MAKE_RESULTSET(value, handle) db_make_resultset(value, handle)
 
@@ -330,10 +336,10 @@ extern "C"
   extern int db_value_precision (const DB_VALUE * value);
   extern int db_value_scale (const DB_VALUE * value);
   extern JSON_DOC *db_get_json_document (const DB_VALUE * value);
-  extern int db_get_numeric_precision (const DB_VALUE * value, bool * is_float_numeric);
+  extern int db_get_numeric_precision (const DB_VALUE * value, int *digits, bool * is_float_numeric);
   extern int db_get_numeric_scale (const DB_VALUE * value, bool * is_float_numeric);
   extern void db_get_numeric_precision_and_scale (const DB_VALUE * value, int *precision_ptr, int *scale_ptr,
-						  bool * is_float_numeric_ptr);
+						  int *digits, bool * is_float_numeric_ptr);
 
   extern int db_make_null (DB_VALUE * value);
   extern int db_make_int (DB_VALUE * value, const int num);
@@ -354,7 +360,8 @@ extern "C"
   extern int db_make_short (DB_VALUE * value, const DB_C_SHORT num);
   extern int db_make_bigint (DB_VALUE * value, const DB_BIGINT num);
   extern int db_make_numeric (DB_VALUE * value, const DB_C_NUMERIC num, const int precision, const int scale,
-			      const int byte_size, const bool is_value_negative, const bool is_float_numeric);
+			      const int byte_size, const bool is_value_negative, const int digits,
+			      const bool is_float_numeric);
   extern int db_make_bit (DB_VALUE * value, const int bit_length, DB_CONST_C_BIT bit_str, const int bit_str_bit_size);
   extern int db_make_varbit (DB_VALUE * value, const int max_bit_length, DB_CONST_C_BIT bit_str,
 			     const int bit_str_bit_size);
@@ -381,7 +388,10 @@ extern "C"
 
   extern int db_make_time (DB_VALUE * value, const int hour, const int minute, const int second);
   extern int db_make_date (DB_VALUE * value, const int month, const int day, const int year);
-
+  extern int db_make_clob (DB_VALUE * value, const int max_char_length, DB_CONST_C_CHAR str,
+			   const int char_str_byte_size);
+  extern int db_make_blob (DB_VALUE * value, const int max_bit_length, DB_CONST_C_BIT bit_str,
+			   const int bit_str_bit_size);
   extern int db_get_compressed_size (DB_VALUE * value);
   extern void db_set_compressed_string (DB_VALUE * value, char *compressed_string,
 					int compressed_size, bool compressed_need_clear);

@@ -87,7 +87,7 @@ regu_xasl_proc_init (xasl_node &node, PROC_TYPE type)
     case MERGELIST_PROC:
       break;
 
-    case HASHJOIN_PROC:
+    case HASHBUILD_PROC:
       break;
 
     case SCAN_PROC:
@@ -205,6 +205,15 @@ regu_spec_target_init (access_spec_node &spec, TARGET_TYPE type)
       break;
     case TARGET_DBLINK:
       break;
+    case TARGET_HASH_PROBE:
+      spec.s.hash_probe_node.build_xasl = NULL;
+      spec.s.hash_probe_node.join_type = NO_JOIN;
+      spec.s.hash_probe_node.swapped = false;
+      spec.s.hash_probe_node.key_cnt = 0;
+      spec.s.hash_probe_node.probe_key_list = NULL;
+      spec.s.hash_probe_node.build_val_cnt = 0;
+      spec.s.hash_probe_node.build_val_pos = NULL;
+      break;
     default:
       // do nothing
       break;
@@ -222,11 +231,12 @@ regu_init (indx_info &ii)
   ii.key_info.key_ranges = NULL;
   ii.key_info.is_constant = false;
   ii.key_info.key_limit_reset = false;
-  ii.key_info.is_user_given_keylimit = false;
   ii.key_info.key_limit_l = NULL;
   ii.key_info.key_limit_u = NULL;
   ii.orderby_desc = 0;
   ii.groupby_desc = 0;
+  ii.analytic_sort_cols = 0;
+  ii.analytic_desc_cols = 0;
   ii.use_desc_index = 0;
   ii.orderby_skip = 0;
   ii.groupby_skip = 0;
@@ -234,6 +244,14 @@ regu_init (indx_info &ii)
   ii.iss_range.range = NA_NA;
   ii.iss_range.key1 = NULL;
   ii.iss_range.key2 = NULL;
+  ii.iss_range.key1_domain = NULL;
+  ii.iss_range.key2_domain = NULL;
+  ii.iss_range.key1_bound = NULL;
+  ii.iss_range.key2_bound = NULL;
+  ii.key_type = NULL;
+  ii.key_bounds = NULL;
+  ii.n_key_bounds = 0;
+  ii.key_ranges_compares = NULL;
 }
 
 void
@@ -242,6 +260,10 @@ regu_init (key_range &kr)
   kr.range = NA_NA;
   kr.key1 = NULL;
   kr.key2 = NULL;
+  kr.key1_domain = NULL;
+  kr.key2_domain = NULL;
+  kr.key1_bound = NULL;
+  kr.key2_bound = NULL;
 }
 
 void
@@ -265,6 +287,11 @@ regu_init (cubxasl::pred_expr &pr)
 {
   pr.type = T_NOT_TERM;
   pr.pe.m_not_term = NULL;
+  pr.scan_prog = NULL;
+  pr.scan_prog_state = 0;
+  pr.scan_prog_gen = 0;
+  /* the same three runtime fields stx_build_pred_expr () sets: the packing buffer is not zeroed,
+   * so an unset state would be read as a garbage program state in SA mode */
 }
 
 void
@@ -278,6 +305,10 @@ regu_init (arith_list_node &arith)
   arith.thirdptr = NULL;
   arith.misc_operand = LEADING;
   arith.rand_seed = NULL;
+  memset (arith.conv, 0, sizeof (arith.conv));
+  memset (arith.conv_type, 0, sizeof (arith.conv_type));
+  arith.fails = NO_ERROR;
+  arith.decided = {};
 
   regu_alloc (arith.value);
 }
@@ -338,9 +369,24 @@ regu_init (cubxasl::aggregate_list_node &agg)
   agg.list_id = NULL;
   agg.sort_list = NULL;
   agg.is_ended = false;
+  /* the generator sets only some of these; the XASL stream packs all of them (xts_process_aggregate_type ()) */
+  agg.flag.agg_optimized = false;
+  agg.flag.min_max_optimized = false;
+  agg.flag.part_key_descending = false;
+  agg.flag.dummy = false;
+  BTID_SET_NULL (&agg.btid);
   agg.accumulator.shared_from = 0;
   agg.accumulator.sum_acc.is_active = false;
   std::memset (&agg.info, 0, sizeof (AGGREGATE_SPECIFIC_FUNCTION_INFO));
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  /* SA_MODE executes this parser-built node directly (no stream_to_xasl pass) */
+  agg.operand_prog = NULL;
+  agg.operand_prog_idx = NULL;
+  agg.operand_prog_state = 0;
+  agg.operand_prog_base = -1;
+  agg.operand_prog_share_spec = NULL;
+  agg.operand_prog_link_stamp = 0;
+#endif
 
   regu_alloc (agg.accumulator.value);
   regu_alloc (agg.accumulator.value2);
@@ -379,6 +425,9 @@ regu_init (regu_variable_node &regu)
   regu.value.val_pos = 0;
   regu.vfetch_to = NULL;
   regu.domain = NULL;
+  regu.original_domain = NULL;
+  regu.conv = NULL;
+  regu.conv_mode = 0;
   regu.xasl = NULL;
 }
 
@@ -417,8 +466,8 @@ regu_init (upddel_class_info &upddel)
   upddel.num_subclasses = 0;
   upddel.num_attrs = 0;
   upddel.needs_pruning = DB_NOT_PARTITIONED_CLASS;
-  upddel.num_lob_attrs = NULL;
-  upddel.lob_attr_ids = NULL;
+  upddel.num_lobfile_attrs = NULL;
+  upddel.lobfile_attr_ids = NULL;
   upddel.num_extra_assign_reev = 0;
   upddel.mvcc_extra_assign_reev = NULL;
 }
@@ -430,6 +479,7 @@ regu_init (update_assignment &assign)
   assign.cls_idx = -1;
   assign.constant = NULL;
   assign.regu_var = NULL;
+  assign.domain = NULL;
 }
 
 void

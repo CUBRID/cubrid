@@ -28,6 +28,7 @@
 
 #include "dbtype_def.h"
 #include "load_session.hpp"
+#include "internal_lob_file.hpp"
 #include "query_list.h"
 #include "query_manager.h"
 #include "system_parameter.h"
@@ -37,12 +38,14 @@
 
 // forward definitions
 struct xasl_cache_ent;
+class stream_session;
+class stream_handle_table;
 
-extern void session_states_init (THREAD_ENTRY * thread_p);
+extern int session_states_init (THREAD_ENTRY * thread_p);
 extern void session_states_finalize (THREAD_ENTRY * thread_p);
-extern int session_state_create (THREAD_ENTRY * thread_p, SESSION_ID * id);
+extern int session_state_create (THREAD_ENTRY * thread_p, SESSION_ID * id, char *secret);
 extern int session_state_destroy (THREAD_ENTRY * thread_p, const SESSION_ID id, bool is_keep_session);
-extern int session_check_session (THREAD_ENTRY * thread_p, const SESSION_ID id);
+extern int session_check_session (THREAD_ENTRY * thread_p, const SESSION_ID id, const char *secret);
 extern int session_get_session_id (THREAD_ENTRY * thread_p, SESSION_ID * id);
 extern int session_get_last_insert_id (THREAD_ENTRY * thread_p, DB_VALUE * value, bool update_last_insert_id);
 extern int session_set_cur_insert_id (THREAD_ENTRY * thread_p, const DB_VALUE * value, bool force);
@@ -51,7 +54,6 @@ extern int session_begin_insert_values (THREAD_ENTRY * thread_p);
 extern int session_set_trigger_state (THREAD_ENTRY * thread_p, bool is_trigger);
 extern int session_get_row_count (THREAD_ENTRY * thread_p, int *row_count);
 extern int session_set_row_count (THREAD_ENTRY * thread_p, const int row_count);
-extern int session_set_is_keep_session (THREAD_ENTRY * thread_p, bool is_keep_session);
 extern int session_get_session_parameters (THREAD_ENTRY * thread_p, SESSION_PARAM ** session_parameters);
 extern int session_set_session_parameters (THREAD_ENTRY * thread_p, SESSION_PARAM * session_parameters);
 extern int session_create_prepared_statement (THREAD_ENTRY * thread_p, char *name, char *alias_print, SHA1Hash * sha1,
@@ -91,11 +93,43 @@ extern int session_set_tran_auto_commit (THREAD_ENTRY * thread_p, bool auto_comm
 extern int session_set_load_session (THREAD_ENTRY * thread_p, load_session * load_session_p);
 extern int session_get_load_session (THREAD_ENTRY * thread_p, REFPTR (load_session, load_session_ref_ptr));
 
+extern int session_stream_client_id (THREAD_ENTRY * thread_p);
+extern int session_reserve_stream_slot (THREAD_ENTRY * thread_p, struct session_state **held);
+extern int session_set_stream_session (THREAD_ENTRY * thread_p, struct session_state *held,
+				       stream_session * stream_session_p, int kind);
+extern void session_clear_stream_session (THREAD_ENTRY * thread_p, struct session_state *held);
+extern int session_use_stream_session (THREAD_ENTRY * thread_p, REFPTR (stream_session, stream_session_ref_ptr),
+				       int *kind, struct session_state **held);
+extern void session_unuse_stream_session (THREAD_ENTRY * thread_p, struct session_state *held);
+extern bool session_has_stream_session (THREAD_ENTRY * thread_p);
+extern void session_end_stream_session (THREAD_ENTRY * thread_p);
+extern int session_get_stream_handles (THREAD_ENTRY * thread_p, bool create, stream_handle_table ** handles);
+extern void session_end_tran_streams (THREAD_ENTRY * thread_p, int tran_index);
+#if defined (SA_MODE)
+extern stream_handle_table *session_sa_stream_handles (void);
+#endif /* SA_MODE */
+
 extern int session_get_pl_session (THREAD_ENTRY * thread_p, REFPTR (PL_SESSION, pl_session_ref_ptr));
 extern bool session_is_pl_session_running (THREAD_ENTRY * thread_p);
+extern bool session_is_pl_callback (THREAD_ENTRY * thread_p);
 extern void session_clear_pl_session_interrupt (THREAD_ENTRY * thread_p);
+
+extern bool session_has_internal_lob_dml_stream (THREAD_ENTRY * thread_p);
+extern int session_internal_lob_dml_consume (THREAD_ENTRY * thread_p, int slot, const OID * class_oid,
+					     DB_TYPE expected_type, INTERNAL_LOB_LOCATOR * locator);
+extern int session_internal_lob_upload_begin (THREAD_ENTRY * thread_p, DB_TYPE type, DB_BIGINT data_length,
+					      DB_BIGINT logical_length, INT64 * token);
+extern int session_internal_lob_upload_append (THREAD_ENTRY * thread_p, INT64 token, const char *data, int data_size);
+extern int session_internal_lob_upload_end (THREAD_ENTRY * thread_p, INT64 token);
+extern int session_internal_lob_upload_abort (THREAD_ENTRY * thread_p, INT64 token);
+extern int session_internal_lob_upload_release (THREAD_ENTRY * thread_p, INT64 token);
+extern int session_internal_lob_upload_consume (THREAD_ENTRY * thread_p, INT64 token, const OID * class_oid,
+						DB_TYPE expected_type, INTERNAL_LOB_LOCATOR * locator);
+extern int session_internal_lob_load_consume (THREAD_ENTRY * thread_p, INT64 slot, const OID * class_oid,
+					      DB_TYPE expected_type, INTERNAL_LOB_LOCATOR * locator);
+extern internal_lob_issued_locators *session_internal_lob_issued (THREAD_ENTRY * thread_p);
 
 extern void session_stop_attached_threads (THREAD_ENTRY * thread_p, void *session);
 extern void session_interrupt_attached_threads (THREAD_ENTRY * thread_p, void *session);
-extern void session_destroy_load_session (THREAD_ENTRY * thread_p, void *session);
+extern void session_destroy_attached_sessions (THREAD_ENTRY * thread_p, void *session, int client_id);
 #endif /* _SESSION_H_ */

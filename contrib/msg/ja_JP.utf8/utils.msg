@@ -326,12 +326,12 @@ copydb: データーベースコピー。\n\
       --server-name=HOST          サーバーホスト名; デフォルト: 現在ホスト名\n\
   -F, --file-path=PATH            データベースがセーブされるディレクトリーパス; デフォルト: 現在ディレクトリー\n\
   -L, --log-path=PATH             ログボリュームがセーブされるディレクトリーパス; デフォルト: <file-path>\n\
-  -B, --lob-base-path=PATH        LOBファイルがセーブされるディレクトリーパス; デフォルト: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    LOBファイルがセーブされるディレクトリーパス; デフォルト: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH 拡張ボリュームがセーブされるディレクトリーパス; デフォルト: データベースがセーブされるパスやcontrol-fileに入ってあるパス\n\
   -i, --control-file=FILE         格ボリュームがセーブされるディレクトリーパスを指定するコントロールするコントロールファイル; デフォルト: なし\n\
   -r, --replace                   同じ名前のデーターベースが存在するとオーバーライトする; デフォルト: オーバーライトしない\n\
   -d, --delete-source             コピーの後、原本データベースを削除。; デフォルト: 削除しない\n\
-      --copy-lob-path             原本データベースのLOBファイルディレクトリーパスをコピー。「-B」オプションと共に使えない。; デフォルト: コピーしない\n
+      --copy-lobfile-path         原本データベースのLOBファイルディレクトリーパスをコピー。「-B」オプションと共に使えない。; デフォルト: コピーしない\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -360,7 +360,7 @@ usage: %1$s createdb [OPTION] database-name database-locale\n\
       --comment=COMMENT               データベースのコメント; デフォルト: なし\n\
   -F, --file-path=PATH                データベースが生成されるディレクトリーパス; デフォルト: 現在ディレクトリー\n\
   -L, --log-path=PATH                 ログボリュームがセーブされるディレクトリーパス; デフォルト: <file-path>\n\
-  -B, --lob-base-path=PATH            LOBファイルがセーブされるディレクトリーパス; デフォルト: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        LOBファイルがセーブされるディレクトリーパス; デフォルト: <file-path>/lobfile\n\
       --server-name=HOST              サーバーホスト名; デフォルト: 現在ホスト\n\
   -r, --replace                       同じ名前のデータベースが存在するとオーバーライト; デフォルト: オーバーライトしない\n\
       --more-volume-file=FILE         加えて拡張されるボリュームに関するコントロールファイル\n\
@@ -559,7 +559,6 @@ unloaddb: データベースからスキーマとオブジェクトをアンロ�
   -C, --CS-mode               クライアントーサーバモードで実行\n\
       --datafile-per-class    格クラス別にオブジェクトファイル生成; デフォルト:　ひとつのオブジェクトファイルを生成\n\
       --split-schema-files    オブジェクトごとにスキーマ情報を分割し、各ファイルを生成します。 デフォルト: すべてのオブジェクトを含む 1 つのスキーマ ファイルを生成する\n\
-      --skip-index-detail     インデックスの作成時に、指定された WITH 句のオプションを出力しません。 デフォルト: 無効 \n\
       --as-dba                ログイン ユーザーが DBA グループのメンバーである場合、DBA と同じスキーマ ファイルを抽出します。\n
 
 

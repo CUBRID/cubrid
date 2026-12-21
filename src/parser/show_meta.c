@@ -79,6 +79,7 @@ static SHOWSTMT_METADATA *metadata_of_slotted_page_header (void);
 static SHOWSTMT_METADATA *metadata_of_slotted_page_slots (void);
 static SHOWSTMT_METADATA *metadata_of_heap_header (SHOW_ONLY_ALL flag);
 static SHOWSTMT_METADATA *metadata_of_heap_capacity (SHOW_ONLY_ALL flag);
+static SHOWSTMT_METADATA *metadata_of_heap_oos (SHOW_ONLY_ALL flag);
 static SHOWSTMT_METADATA *metadata_of_index_header (SHOW_ONLY_ALL flag);
 static SHOWSTMT_METADATA *metadata_of_index_capacity (SHOW_ONLY_ALL flag);
 static SHOWSTMT_METADATA *metadata_of_global_critical_sections (void);
@@ -356,7 +357,13 @@ metadata_of_heap_capacity (SHOW_ONLY_ALL flag)
     {"Num_variable_width_attrs", "int"},
     {"Num_shared_attrs", "int"},
     {"Num_class_attrs", "int"},
-    {"Total_size_fixed_width_attrs", "int"}
+    {"Total_size_fixed_width_attrs", "int"},
+    /* the bestspace map, filled only for a client that asks for it. The varchar widths must match
+     * HEAP_CAPACITY_BSMAP_CODES_WIDTH and HEAP_CAPACITY_BSMAP_COUNTERS_WIDTH in heap_file.c */
+    {"Bestspace_map_pages", "int"},
+    {"Bestspace_map_bytes", "bigint"},
+    {"Bestspace_pages_by_code", "varchar(256)"},
+    {"Bestspace_counters", "varchar(512)"}
   };
 
   static const SHOWSTMT_COLUMN_ORDERBY orderby[] = {
@@ -375,6 +382,47 @@ metadata_of_heap_capacity (SHOW_ONLY_ALL flag)
 
   static SHOWSTMT_METADATA md_all = {
     SHOWSTMT_ALL_HEAP_CAPACITY, true /* only_for_dba */ , "show all heap capacity of ",
+    cols, DIM (cols), orderby, DIM (orderby), args, DIM (args), pt_check_table_in_show_heap, NULL
+  };
+
+  return (flag == SHOW_ALL) ? &md_all : &md_only;
+}
+
+static SHOWSTMT_METADATA *
+metadata_of_heap_oos (SHOW_ONLY_ALL flag)
+{
+  static const SHOWSTMT_COLUMN cols[] = {
+    {"Table_name", "varchar(256)"},
+    {"Class_oid", "varchar(64)"},
+    {"Heap_volume_id", "int"},
+    {"Heap_file_id", "int"},
+    {"Heap_header_page_id", "int"},
+    {"Has_oos_file", "int"},
+    {"Oos_volume_id", "int"},
+    {"Oos_file_id", "int"},
+    {"Oos_num_user_pages", "int"},
+    {"Oos_page_size", "int"},
+    {"Oos_num_recs", "int"},
+    {"Oos_recs_sumlen", "bigint"},
+    {"Oos_physical_bytes", "bigint"},
+    {"Oos_unused_bytes", "bigint"}
+  };
+
+  static const SHOWSTMT_COLUMN_ORDERBY orderby[] = {
+    {1, ORDER_ASC}
+  };
+
+  static const SHOWSTMT_NAMED_ARG args[] = {
+    {NULL, AVT_IDENTIFIER, ARG_REQUIRED}
+  };
+
+  static SHOWSTMT_METADATA md_only = {
+    SHOWSTMT_HEAP_OOS, true /* only_for_dba */ , "show heap oos of ",
+    cols, DIM (cols), NULL, 0, args, DIM (args), pt_check_table_in_show_heap, NULL
+  };
+
+  static SHOWSTMT_METADATA md_all = {
+    SHOWSTMT_ALL_HEAP_OOS, true /* only_for_dba */ , "show all heap oos of ",
     cols, DIM (cols), orderby, DIM (orderby), args, DIM (args), pt_check_table_in_show_heap, NULL
   };
 
@@ -437,10 +485,8 @@ metadata_of_index_capacity (SHOW_ONLY_ALL flag)
     {"Btid", "varchar(64)"},
     {"Num_distinct_key", "int"},
     {"Total_value", "bigint"},
-    {"Deduplicate_distinct_key", "int"},	/* support for SUPPORT_DEDUPLICATE_KEY_MODE */
     {"Num_fence_key", "int"},
     {"Avg_num_value_per_key", "int"},
-    {"Avg_num_value_per_deduplicate_key", "int"},	/* support for SUPPORT_DEDUPLICATE_KEY_MODE */
     {"Num_leaf_page", "int"},
     {"Num_non_leaf_page", "int"},
     {"Num_ovf_page", "int"},
@@ -679,7 +725,8 @@ metadata_of_threads (void)
     {"Lockwait_state", "varchar(24)"},
     {"Next_wait_thread_index", "int"},
     {"Next_tran_wait_thread_index", "int"},
-    {"Next_worker_thread_index", "int"}
+    {"Next_worker_thread_index", "int"},
+    {"Wait_elapsed_msecs", "bigint"}
   };
 
   static const SHOWSTMT_COLUMN_ORDERBY orderby[] = {
@@ -730,6 +777,41 @@ metadata_of_page_buffer_status (void)
 
   static SHOWSTMT_METADATA md = {
     SHOWSTMT_PAGE_BUFFER_STATUS, true /* only_for_dba */ , "show page buffer status",
+    cols, DIM (cols), orderby, DIM (orderby), NULL, 0, NULL, NULL
+  };
+  return &md;
+}
+
+/* the HA master's writeset statistics, counted since the server started; see wset_status_start_scan in writeset_stat.cpp */
+static SHOWSTMT_METADATA *
+metadata_of_writeset_status (void)
+{
+  static const SHOWSTMT_COLUMN cols[] = {
+    {"Start_time", "datetime"},
+    {"History_capacity", "bigint"},
+    {"History_entry_count", "bigint"},
+    {"Commit_count", "bigint"},
+    {"Commit_fallback_count", "bigint"},
+    {"Commit_fallback_key_limit_count", "bigint"},
+    {"Commit_fallback_statement_count", "bigint"},
+    {"Commit_fallback_nan_count", "bigint"},
+    {"Commit_fallback_key_unavailable_count", "bigint"},
+    {"Dependency_from_ref_count", "bigint"},
+    {"Dependency_from_write_count", "bigint"},
+    {"History_capacity_clear_count", "bigint"},
+    {"Key_limit_exceeded_count", "bigint"},
+    {"Fallback_enter_count", "bigint"},
+    {"Write_publish_count", "bigint"},
+    {"Ref_publish_count", "bigint"},
+    {"History_clear_count", "bigint"}
+  };
+
+  static const SHOWSTMT_COLUMN_ORDERBY orderby[] = {
+    {1, ORDER_ASC}
+  };
+
+  static SHOWSTMT_METADATA md = {
+    SHOWSTMT_WRITESET_STATUS, true /* only_for_dba */ , "show writeset status",
     cols, DIM (cols), orderby, DIM (orderby), NULL, 0, NULL, NULL
   };
   return &md;
@@ -802,7 +884,8 @@ pt_check_table_in_show_heap (PARSER_CONTEXT * parser, PT_NODE * node)
 
   show_type = derived_table->info.showstmt.show_type;
   assert (show_type == SHOWSTMT_HEAP_HEADER || show_type == SHOWSTMT_ALL_HEAP_HEADER
-	  || show_type == SHOWSTMT_HEAP_CAPACITY || show_type == SHOWSTMT_ALL_HEAP_CAPACITY);
+	  || show_type == SHOWSTMT_HEAP_CAPACITY || show_type == SHOWSTMT_ALL_HEAP_CAPACITY
+	  || show_type == SHOWSTMT_HEAP_OOS || show_type == SHOWSTMT_ALL_HEAP_OOS);
 
   show_args_node = derived_table->info.showstmt.show_args;
   assert (show_args_node != NULL);
@@ -970,6 +1053,8 @@ showstmt_metadata_init (void)
   show_Metas[SHOWSTMT_ALL_HEAP_HEADER] = metadata_of_heap_header (SHOW_ALL);
   show_Metas[SHOWSTMT_HEAP_CAPACITY] = metadata_of_heap_capacity (SHOW_ONLY);
   show_Metas[SHOWSTMT_ALL_HEAP_CAPACITY] = metadata_of_heap_capacity (SHOW_ALL);
+  show_Metas[SHOWSTMT_HEAP_OOS] = metadata_of_heap_oos (SHOW_ONLY);
+  show_Metas[SHOWSTMT_ALL_HEAP_OOS] = metadata_of_heap_oos (SHOW_ALL);
   show_Metas[SHOWSTMT_INDEX_HEADER] = metadata_of_index_header (SHOW_ONLY);
   show_Metas[SHOWSTMT_INDEX_CAPACITY] = metadata_of_index_capacity (SHOW_ONLY);
   show_Metas[SHOWSTMT_ALL_INDEXES_HEADER] = metadata_of_index_header (SHOW_ALL);
@@ -981,6 +1066,7 @@ showstmt_metadata_init (void)
   show_Metas[SHOWSTMT_TRAN_TABLES] = metadata_of_tran_tables ();
   show_Metas[SHOWSTMT_THREADS] = metadata_of_threads ();
   show_Metas[SHOWSTMT_PAGE_BUFFER_STATUS] = metadata_of_page_buffer_status ();
+  show_Metas[SHOWSTMT_WRITESET_STATUS] = metadata_of_writeset_status ();
 
   for (i = 0; i < DIM (show_Metas); i++)
     {

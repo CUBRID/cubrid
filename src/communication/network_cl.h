@@ -44,6 +44,7 @@
 extern int net_client_request_no_reply (int request, char *argbuf, int argsize);
 extern int net_client_request (int request, char *argbuf, int argsize, char *replybuf, int replysize, char *databuf,
 			       int datasize, char *replydata, int replydatasize);
+extern void net_client_request_best_effort (int request, char *argbuf, int argsize);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern int net_client_request_send_large_data (int request, char *argbuf, int argsize, char *replybuf, int replysize,
 					       char *databuf, INT64 datasize, char *replydata, int replydatasize);
@@ -103,7 +104,7 @@ extern void net_client_shutdown_server (void);
 extern int net_client_init (const char *dbname, const char *hostname, int client_type);
 #if defined(MULTI_CONN_TO_A_SERVER)
 extern int net_client_sub_init ();
-extern void net_client_sub_final ();
+extern void net_client_sub_final (bool server_error);
 #endif
 extern int net_client_final (bool server_error);
 

@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,9 +31,13 @@
 #include "system_catalog.h"
 #include "heap_file.h"
 #include "locator_sr.h"
+#include "log_impl.h"
+#include "mvcc.h"
+#include "thread_manager.hpp"
 #include "dbtype.h"
 #include "error_manager.h"
 #include "crypt_opfunc.h"
+#include "object_representation_sr.h"
 
 #include <assert.h>
 #include <stddef.h>
@@ -62,9 +65,65 @@ dblink_global_tran_errid (void)
   return (error == NO_ERROR) ? ER_FAILED : error;
 }
 
+/*
+ * dblink_global_tran_live_snapshot_start () - build the snapshot a heap scan of _db_global_tran reads rows under
+ *
+ * return: local. Every caller runs on a worker transaction (the commit path, the daemon's delete and the restart
+ *	   recovery each have one), so NULL is not expected; a debug build asserts it. If it ever happens, the scan
+ *	   reads every version in the heap as it did before, and only the replay of deleted rows comes back.
+ *
+ *   thread_p(in): thread entry
+ *   local(out): snapshot owned by the caller until dblink_global_tran_live_snapshot_end ()
+ *   holds_vacuum(out): to pass to dblink_global_tran_live_snapshot_end ()
+ *
+ * Note: A row is removed with an MVCC delete once its decision has been delivered, and the deleted version stays
+ *	 in the heap until vacuum removes it. A scan without a snapshot returns that version as if the row were
+ *	 still there: recovery replays a decision that was already delivered, and an update or a delete finds a
+ *	 row that is gone already. A catalog read snapshot hides it and still shows the rows that the current
+ *	 transaction wrote itself, without building or changing the transaction snapshot of the caller.
+ */
+static MVCC_SNAPSHOT *
+dblink_global_tran_live_snapshot_start (THREAD_ENTRY * thread_p, MVCC_SNAPSHOT * local, bool * holds_vacuum)
+{
+  MVCC_SNAPSHOT *snapshot;
+
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+
+  snapshot = logtb_get_catalog_read_snapshot (thread_p, local, holds_vacuum);
+
+  /* a system transaction gets no snapshot: the scan would silently fall back to reading deleted rows */
+  assert (snapshot != NULL);
+
+  return snapshot;
+}
+
+/*
+ * dblink_global_tran_live_snapshot_end () - stop holding vacuum back for a snapshot that
+ *					      dblink_global_tran_live_snapshot_start () built
+ */
+static void
+dblink_global_tran_live_snapshot_end (THREAD_ENTRY * thread_p, const MVCC_SNAPSHOT * local, bool holds_vacuum)
+{
+  if (!holds_vacuum)
+    {
+      return;
+    }
+
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+
+  logtb_release_catalog_read_snapshot (thread_p, local);
+}
+
 int
 dblink_global_tran_insert_row (THREAD_ENTRY * thread_p, int gtrid, int bqual,
-			       const char *conn_url, const char *user_name, const char *password, char state)
+			       const char *conn_url, const char *user_name, const char *password, char state,
+			       OID * out_oid)
 {
   OID class_oid, oid;
   CLS_INFO *cls_info = NULL;
@@ -79,6 +138,9 @@ dblink_global_tran_insert_row (THREAD_ENTRY * thread_p, int gtrid, int bqual,
 
   char state_str[2] = { state, '\0' };
   char cipher[DBLINK_PASSWORD_MAX_BUFSIZE + 1] = { 0, };
+
+  assert (out_oid != NULL);
+  OID_SET_NULL (out_oid);
 
   /* Never persist the participant password in plaintext: encrypt it up-front (same cipher format as
    * server objects). On failure the caller aborts the enclosing 2PC sysop, so nothing is stored. */
@@ -179,7 +241,11 @@ dblink_global_tran_insert_row (THREAD_ENTRY * thread_p, int gtrid, int bqual,
   error = locator_attribute_info_force (thread_p, hfid_p, &oid, &attr_info, NULL, 0,
 					LC_FLUSH_INSERT, SINGLE_ROW_INSERT, &scan, &force_count,
 					true, REPL_INFO_TYPE_RBR_NORMAL, DB_NOT_PARTITIONED_CLASS,
-					NULL, NULL, NULL, UPDATE_INPLACE_NONE, NULL, false);
+					NULL, NULL, NULL, UPDATE_INPLACE_NONE, NULL, LOCATOR_LOCK_AT_SELECT);
+  if (error == NO_ERROR)
+    {
+      *out_oid = oid;
+    }
 
 cleanup:
   if (attr_inited)
@@ -197,24 +263,74 @@ cleanup:
   return error;
 }
 
+static int dblink_global_tran_scan (THREAD_ENTRY * thread_p, bool match_gtrid, int gtrid, MVCCID mvccid,
+				    dblink_global_tran_scan_callback callback, void *arg);
+
+/*
+ * find_row () - find the row row_oid, if it is still there and still the row of (gtrid, bqual)
+ *
+ * return: NO_ERROR if found, ER_LOG_2PC_FORGET_AMBIGUOUS, or ER_FAILED otherwise
+ *
+ *   row_oid(in): the row, as dblink_global_tran_insert_row () or a scan gave it; NULL to take the only live row of
+ *		  (gtrid, bqual)
+ *   gtrid(in), bqual(in): what the row must hold
+ *   out_oid(out): the row found
+ *   attr_info(in/out): read with the values of a row
+ *   not_found(out): set to true when no live row is found, unless the scan failed; may be NULL
+ *
+ * Note: (gtrid, bqual) alone does not name one row. bqual is the DBLink connection handle number, and a gtrid repeats:
+ *	 log_2pc_make_global_tran_id () folds the host, the pid and the transaction id into it, and PREPARE TO COMMIT
+ *	 or XA takes any number. The row of an earlier transaction with the same pair stays until its decision is
+ *	 delivered (a participant that could not be reached), and taking it instead of the row of the caller would
+ *	 change or remove the record of a decision that is still to deliver. The OID of a row does not change from its
+ *	 insert to its delete; (gtrid, bqual) is checked as well, in case the slot was used again.
+ *	 Without row_oid, more than one live row of (gtrid, bqual) is an error: which of them is meant is not known.
+ */
 static int
-find_row_by_gtrid_bqual (THREAD_ENTRY * thread_p, int gtrid, int bqual, OID * out_oid, HEAP_CACHE_ATTRINFO * attr_info,
-			 HEAP_SCANCACHE * scan_p, const HFID * hfid_p, const OID * class_oid_p)
+find_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual, OID * out_oid,
+	  HEAP_CACHE_ATTRINFO * attr_info, HEAP_SCANCACHE * scan_p, const HFID * hfid_p, const OID * class_oid_p,
+	  bool * not_found)
 {
   OID inst_oid;
-  RECDES recdes;
+  RECDES recdes = RECDES_INITIALIZER;
   SCAN_CODE sc;
-  int i;
+  int i, num_found = 0;
   HEAP_ATTRVALUE *heap_value = NULL;
   bool valid_gtrid, valid_bqual;
   int found_gtrid = 0, found_bqual = 0;
+  int error = ER_FAILED;	/* not found */
+  MVCC_SNAPSHOT live_snapshot;
+  MVCC_SNAPSHOT *save_snapshot;
+  bool holds_vacuum = false;
+  char what[64];
+
+  if (not_found != NULL)
+    {
+      *not_found = false;
+    }
+  OID_SET_NULL (out_oid);
+
+  if (row_oid != NULL && OID_ISNULL (row_oid))
+    {
+      row_oid = NULL;
+    }
+
+  /* scan_p is the modify scan cache of the caller: look the row up under a snapshot, then give the cache back
+   * unchanged so that the update/delete which follows behaves as before */
+  save_snapshot = scan_p->mvcc_snapshot;
+  scan_p->mvcc_snapshot = dblink_global_tran_live_snapshot_start (thread_p, &live_snapshot, &holds_vacuum);
 
   sc = heap_first (thread_p, hfid_p, (OID *) class_oid_p, &inst_oid, &recdes, scan_p, PEEK);
   while (sc == S_SUCCESS)
     {
+      if (row_oid != NULL && !OID_EQ (&inst_oid, row_oid))
+	{
+	  goto next;
+	}
       if (heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &recdes, attr_info) != NO_ERROR)
 	{
-	  return ER_FAILED;
+	  error = ER_FAILED;
+	  goto end;
 	}
       valid_gtrid = false;
       valid_bqual = false;
@@ -239,16 +355,57 @@ find_row_by_gtrid_bqual (THREAD_ENTRY * thread_p, int gtrid, int bqual, OID * ou
 	}
       if (valid_gtrid && valid_bqual && found_gtrid == gtrid && found_bqual == bqual)
 	{
-	  *out_oid = inst_oid;
-	  return NO_ERROR;
+	  if (row_oid != NULL || num_found == 0)
+	    {
+	      *out_oid = inst_oid;
+	    }
+	  num_found++;
 	}
-      sc = heap_next (thread_p, hfid_p, (OID *) class_oid_p, &inst_oid, &recdes, scan_p, PEEK);
+      if (row_oid != NULL)
+	{
+	  /* the OID names the row; the slot of a removed row can be given to a new one, so it must still hold the pair */
+	  sc = S_END;
+	  break;
+	}
+
+    next:
+      /* a version that the snapshot does not see is read from the log into the scan cache area; with PEEK,
+       * recdes still points into the page of the previous row, so let heap_next () assign the area again */
+      recdes.data = NULL;
+      sc =
+	heap_next (thread_p, hfid_p, (OID *) class_oid_p, &inst_oid, &recdes, scan_p, PEEK,
+		   HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
     }
-  return ER_FAILED;		/* not found */
+
+  /* the scan read every row it had to: an error of it is S_ERROR */
+  if (sc != S_END)
+    {
+      error = ER_FAILED;
+    }
+  else if (num_found == 1)
+    {
+      error = NO_ERROR;
+    }
+  else if (num_found > 1)
+    {
+      OID_SET_NULL (out_oid);
+      snprintf (what, sizeof (what), "GTRID %d, BQUAL %d", gtrid, bqual);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGET_AMBIGUOUS, 2, num_found, what);
+      error = ER_LOG_2PC_FORGET_AMBIGUOUS;
+    }
+  else if (not_found != NULL)
+    {
+      *not_found = true;
+    }
+
+end:
+  scan_p->mvcc_snapshot = save_snapshot;
+  dblink_global_tran_live_snapshot_end (thread_p, &live_snapshot, holds_vacuum);
+  return error;
 }
 
 int
-dblink_global_tran_update_state (THREAD_ENTRY * thread_p, int gtrid, int bqual, char new_state)
+dblink_global_tran_update_state (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual, char new_state)
 {
   OID class_oid, oid;
   CLS_INFO *cls_info = NULL;
@@ -262,6 +419,12 @@ dblink_global_tran_update_state (THREAD_ENTRY * thread_p, int gtrid, int bqual, 
   bool attr_inited = false;
 
   char state_str[2] = { new_state, '\0' };
+
+  if (row_oid == NULL || OID_ISNULL (row_oid))
+    {
+      assert_release (row_oid != NULL && !OID_ISNULL (row_oid));
+      return ER_FAILED;
+    }
 
   if (xlocator_find_class_oid (thread_p, CT_GLOBAL_TRAN_NAME, &class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST)
     {
@@ -288,7 +451,7 @@ dblink_global_tran_update_state (THREAD_ENTRY * thread_p, int gtrid, int bqual, 
     }
   attr_inited = true;
 
-  error = find_row_by_gtrid_bqual (thread_p, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid);
+  error = find_row (thread_p, row_oid, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid, NULL);
   if (error != NO_ERROR)
     {
       goto cleanup;
@@ -311,7 +474,7 @@ dblink_global_tran_update_state (THREAD_ENTRY * thread_p, int gtrid, int bqual, 
   error = locator_attribute_info_force (thread_p, hfid_p, &oid, &attr_info, NULL, 0,
 					LC_FLUSH_UPDATE, SINGLE_ROW_UPDATE, &scan, &force_count,
 					true, REPL_INFO_TYPE_RBR_NORMAL, DB_NOT_PARTITIONED_CLASS,
-					NULL, NULL, NULL, UPDATE_INPLACE_NONE, NULL, false);
+					NULL, NULL, NULL, UPDATE_INPLACE_NONE, NULL, LOCATOR_LOCK_AT_SELECT);
 
 cleanup:
   if (attr_inited)
@@ -330,7 +493,28 @@ cleanup:
 }
 
 int
-dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, int gtrid, int bqual)
+dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual)
+{
+  if (row_oid == NULL || OID_ISNULL (row_oid))
+    {
+      assert_release (row_oid != NULL && !OID_ISNULL (row_oid));
+      return ER_FAILED;
+    }
+
+  return dblink_global_tran_delete_row_ex (thread_p, row_oid, gtrid, bqual, NULL);
+}
+
+/*
+ * dblink_global_tran_delete_row_ex () - dblink_global_tran_delete_row () that tells a missing row from an error
+ *
+ * return: NO_ERROR, or an error code; ER_FAILED with *not_found set when no live row is found
+ *
+ *   row_oid(in): the row; NULL (or a NULL OID) to delete the only live row of (gtrid, bqual), and fail with
+ *		  ER_LOG_2PC_FORGET_AMBIGUOUS when there is more than one
+ *   not_found(out): set to true when no live row is found; may be NULL
+ */
+int
+dblink_global_tran_delete_row_ex (THREAD_ENTRY * thread_p, const OID * row_oid, int gtrid, int bqual, bool * not_found)
 {
   OID class_oid, oid;
   CLS_INFO *cls_info = NULL;
@@ -367,13 +551,15 @@ dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, int gtrid, int bqual)
     }
   attr_inited = true;
 
-  error = find_row_by_gtrid_bqual (thread_p, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid);
+  error = find_row (thread_p, row_oid, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid, not_found);
   if (error != NO_ERROR)
     {
       goto cleanup;
     }
 
-  error = locator_delete_force (thread_p, hfid_p, &oid, true, SINGLE_ROW_DELETE, &scan, &force_count, NULL, false);
+  error =
+    locator_delete_force (thread_p, hfid_p, &oid, true, SINGLE_ROW_DELETE, &scan, &force_count, NULL,
+			  LOCATOR_LOCK_AT_FORCE);
 
 cleanup:
   if (attr_inited)
@@ -392,14 +578,48 @@ cleanup:
 }
 
 int
-dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tran_scan_callback callback)
+dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tran_scan_callback callback, void *arg)
+{
+  return dblink_global_tran_scan (thread_p, false, 0, MVCCID_NULL, callback, arg);
+}
+
+/*
+ * dblink_global_tran_scan_own_rows () - call callback for each row of gtrid that the transaction of mvccid wrote
+ *
+ * Note: A gtrid alone does not name one global transaction: the rows of an earlier one with the same gtrid stay until
+ *	 their decision is delivered (a participant that could not be reached), and a gtrid can be given again
+ *	 (PREPARE TO COMMIT takes any number, and log_2pc_make_global_tran_id () repeats). The rows of a transaction
+ *	 are the versions it wrote: its 'P' rows (inserted in a system operation, with its MVCCID) and their update
+ *	 to 'C'.
+ */
+int
+dblink_global_tran_scan_own_rows (THREAD_ENTRY * thread_p, int gtrid, MVCCID mvccid,
+				  dblink_global_tran_scan_callback callback, void *arg)
+{
+  return dblink_global_tran_scan (thread_p, true, gtrid, mvccid, callback, arg);
+}
+
+/*
+ * dblink_global_tran_scan () - call callback for each row of _db_global_tran in state 'P', 'A' or 'C'
+ *
+ * return: NO_ERROR or error code
+ *
+ *   match_gtrid(in): only the rows of gtrid that the transaction of mvccid wrote
+ *   gtrid(in): the global transaction id, if match_gtrid
+ *   mvccid(in): the MVCCID of that transaction, if match_gtrid
+ *   callback(in): returns false to stop the scan
+ *   arg(in): passed to callback
+ */
+static int
+dblink_global_tran_scan (THREAD_ENTRY * thread_p, bool match_gtrid, int gtrid, MVCCID mvccid,
+			 dblink_global_tran_scan_callback callback, void *arg)
 {
   OID class_oid, inst_oid;
   CLS_INFO *cls_info = NULL;
   HFID *hfid_p;
   HEAP_SCANCACHE scan;
   HEAP_CACHE_ATTRINFO attr_info;
-  RECDES recdes;
+  RECDES recdes = RECDES_INITIALIZER;
   SCAN_CODE sc;
   int i;
   HEAP_ATTRVALUE *heap_value = NULL;
@@ -408,6 +628,10 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
   bool scan_cache_inited = false;
   bool attr_inited = false;
   char cipher[DBLINK_PASSWORD_MAX_BUFSIZE + 1];
+  MVCC_SNAPSHOT live_snapshot;
+  MVCC_SNAPSHOT *snapshot_p;
+  bool holds_vacuum = false;
+  MVCC_REC_HEADER mvcc_header;
 
   if (callback == NULL)
     {
@@ -425,7 +649,10 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
     }
   hfid_p = &cls_info->ci_hfid;
 
-  if (heap_scancache_start (thread_p, &scan, hfid_p, &class_oid, true, NULL) != NO_ERROR)
+  /* replay only the rows that are still there: a row whose decision was delivered is deleted, but its version
+   * stays in the heap until vacuum removes it */
+  snapshot_p = dblink_global_tran_live_snapshot_start (thread_p, &live_snapshot, &holds_vacuum);
+  if (heap_scancache_start (thread_p, &scan, hfid_p, &class_oid, true, snapshot_p) != NO_ERROR)
     {
       error = dblink_global_tran_errid ();
       goto cleanup;
@@ -449,6 +676,12 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
 	}
       memset (&row, 0, sizeof (row));
       cipher[0] = '\0';
+      row.oid = inst_oid;
+      row.insert_mvccid = MVCCID_NULL;
+      if (or_mvcc_get_header (&recdes, &mvcc_header) == NO_ERROR)
+	{
+	  row.insert_mvccid = MVCC_GET_INSID (&mvcc_header);
+	}
       for (i = 0, heap_value = attr_info.values; i < attr_info.num_values; i++, heap_value++)
 	{
 	  if (DB_IS_NULL (&heap_value->dbvalue))
@@ -492,9 +725,14 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
 	      break;
 	    }
 	}
-      /* Include 'P' (Prepare), 'A' (Abort), 'C' (Commit) states for recovery */
-      if (row.state == DBLINK_2PC_STATE_PREPARE || row.state == DBLINK_2PC_STATE_ABORT
-	  || row.state == DBLINK_2PC_STATE_COMMIT)
+      /* Include 'P' (Prepare), 'A' (Abort), 'C' (Commit) states for recovery; with match_gtrid, the rows of gtrid
+       * that the transaction of mvccid wrote only */
+      if (match_gtrid && (row.gtrid != gtrid || row.insert_mvccid != mvccid))
+	{
+	  /* not one of the rows asked for */
+	}
+      else if (row.state == DBLINK_2PC_STATE_PREPARE || row.state == DBLINK_2PC_STATE_ABORT
+	       || row.state == DBLINK_2PC_STATE_COMMIT)
 	{
 	  /* Decrypt the participant password back to the raw form used to reconnect. A single corrupt
 	   * row must not block recovery of the others, so log and skip it instead of aborting. */
@@ -504,12 +742,15 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
 			    "dblink_global_tran: skip recovery row (gtrid=%d, bqual=%d): password decrypt failed\n",
 			    row.gtrid, row.bqual);
 	    }
-	  else if (!(*callback) (&row))
+	  else if (!(*callback) (&row, arg))
 	    {
 	      break;
 	    }
 	}
-      sc = heap_next (thread_p, hfid_p, &class_oid, &inst_oid, &recdes, &scan, PEEK);
+      /* see find_row () */
+      recdes.data = NULL;
+      sc =
+	heap_next (thread_p, hfid_p, &class_oid, &inst_oid, &recdes, &scan, PEEK, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
     }
 
 cleanup:
@@ -521,6 +762,7 @@ cleanup:
     {
       heap_scancache_end (thread_p, &scan);
     }
+  dblink_global_tran_live_snapshot_end (thread_p, &live_snapshot, holds_vacuum);
   if (cls_info != NULL)
     {
       catalog_free_class_info (cls_info);

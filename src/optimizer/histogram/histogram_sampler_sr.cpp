@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -94,6 +93,66 @@ struct stats_ndv_sketch_set
 
 namespace
 {
+  /*
+   * attrinfo_value_at () - the value of the c-th requested attribute of the row heap_attrinfo_read_dbvalues () read
+   *   return: the value, or what heap_attrinfo_access () returns for attrid
+   *   attr_info(in): started with the requested attribute ids
+   *   c(in): position of the attribute in the requested ids
+   *   attrid(in): the c-th requested attribute id
+   *
+   * Note: heap_attrinfo_start () fills values[] in the order of the requested ids, and the recache that follows a
+   *       class representation change keeps that order, so values[c] is the c-th attribute. heap_attrinfo_access ()
+   *       looks the id up from the start of values[] for each column of each row, which is half the column count
+   *       squared per row (CBRD-28750). Anything else (a position past the values, another id there, a value not
+   *       read) takes heap_attrinfo_access () and its error.
+   */
+  DB_VALUE *
+  attrinfo_value_at (HEAP_CACHE_ATTRINFO *attr_info, int c, ATTR_ID attrid)
+  {
+    if (c >= 0 && c < attr_info->num_values)
+      {
+	HEAP_ATTRVALUE *value = &attr_info->values[c];
+	if (value->attrid == attrid && value->state != HEAP_UNINIT_ATTRVALUE)
+	  {
+	    return &value->dbvalue;
+	  }
+      }
+    return heap_attrinfo_access (attrid, attr_info);
+  }
+
+  /*
+   * cache_repr_of_read_row () - cache the representation of a row the scan read, before its values are read
+   *   return: error code
+   *   recdes(in): the row's record, which may point into the page scan_cache holds
+   *   scan_cache(in/out): the scan's cache
+   *   attr_info(in/out): caches the representation
+   *   read_again(out): true if the page was let go meanwhile: recdes is not valid, read the row again
+   *
+   * Note: a row stored before an ALTER has an older representation. Fetching it may let go of the page and fix it
+   *       again in another frame (CBRD-29097). attr_info keeps the representation, so the row read again does not
+   *       fetch it again.
+   */
+  int
+  cache_repr_of_read_row (THREAD_ENTRY *thread_p, RECDES *recdes, HEAP_SCANCACHE *scan_cache,
+			  HEAP_CACHE_ATTRINFO *attr_info, bool *read_again)
+  {
+    int error;
+
+    *read_again = false;
+    if (recdes->data != NULL && recdes->length >= OR_REP_OFFSET + OR_INT_SIZE && attr_info->read_classrepr != NULL
+	&& attr_info->read_classrepr->id == OR_GET_MVCC_REPID (recdes->data))
+      {
+	/* the usual row: the representation of the row before */
+	return NO_ERROR;
+      }
+    scan_cache->page_watcher.page_was_unfixed = false;
+    error = heap_attrinfo_cache_record_repr (thread_p, recdes, attr_info);
+    /* a copy in the area of scan_cache does not depend on the page */
+    *read_again = (error == NO_ERROR && scan_cache->page_watcher.page_was_unfixed
+		   && !scan_cache->is_recdes_assigned_to_area (*recdes));
+    return error;
+  }
+
   /* value category derived from the attribute domain type */
   enum class value_category
   {
@@ -149,7 +208,10 @@ namespace
       }
   }
 
-  /* group a sorted-able sample into distinct (value, count) pairs */
+  /* group a sorted-able sample into distinct (value, count) pairs.
+   * The sample is consumed: the first value of each group is moved into the result and `samples` is left empty.
+   * A sampled string keeps its full length, so a copy of the values would double the memory of a wide string
+   * column (CBRD-29129). */
   template <typename T>
   std::vector<std::pair<T, std::int64_t>>
 				       group_counts (std::vector<T> &samples)
@@ -160,22 +222,18 @@ namespace
 	return vc;
       }
     std::sort (samples.begin (), samples.end ());
-    T cur = samples[0];
-    std::int64_t cnt = 0;
-    for (const T &v : samples)
+    const std::size_t n = samples.size ();
+    for (std::size_t first = 0, next; first < n; first = next)
       {
-	if (v == cur)
+	/* find the end of the group before its first value is moved out */
+	next = first + 1;
+	while (next < n && samples[next] == samples[first])
 	  {
-	    cnt++;
+	    next++;
 	  }
-	else
-	  {
-	    vc.emplace_back (cur, cnt);
-	    cur = v;
-	    cnt = 1;
-	  }
+	vc.emplace_back (std::move (samples[first]), (std::int64_t) (next - first));
       }
-    vc.emplace_back (cur, cnt);
+    std::vector<T> ().swap (samples);
     return vc;
   }
 
@@ -204,7 +262,7 @@ namespace
   }
 
   /* group a typed sample and estimate its population NDV (non-null). n_nn = exact population
-   * non-null rows. Shared by the histogram blob build and the NDV-only collection path. */
+   * non-null rows. Used by the NDV-only collection path. Consumes the sample (see group_counts ()). */
   template <typename T>
   static INT64
   estimate_ndv_from_samples (std::vector<T> &samples, std::int64_t n_nn)
@@ -226,11 +284,12 @@ namespace
    *   n_total : population rows incl nulls
    *   n_nn    : population non-null rows (exact, from the full reservoir scan)
    * MCVs are selected by the analyze_mcv_list criterion and stored in their own blob
-   * section with population frequencies; the remaining values form the equi-depth buckets. */
+   * section with population frequencies; the remaining values form the equi-depth buckets.
+   * Consumes the sample (see group_counts ()): the values are moved from one list to the next, never copied. */
   template <typename T>
   char *
-  build_blob (THREAD_ENTRY *thread_p, std::vector<T> &samples, DB_TYPE attr_type, int max_buckets,
-	      std::int64_t n_total, std::int64_t n_nn, int *blob_length, INT64 *out_ndv = NULL,
+  build_blob (THREAD_ENTRY *thread_p, std::vector<T> &samples, DB_TYPE attr_type, int attr_precision,
+	      int max_buckets, std::int64_t n_total, std::int64_t n_nn, int *blob_length, INT64 *out_ndv = NULL,
 	      INT64 ndv_hint = -1)
   {
     std::vector<std::pair<T, std::int64_t>> vc = group_counts (samples);
@@ -324,7 +383,7 @@ namespace
     mcvs.reserve (num_mcv);
     for (int i = 0; i < num_mcv; i++)
       {
-	mcvs.push_back (vc[order[i]]);
+	mcvs.push_back (std::move (vc[order[i]]));
       }
     std::sort (mcvs.begin (), mcvs.end (),
 	       [] (const std::pair<T, std::int64_t> &a, const std::pair<T, std::int64_t> &b)
@@ -339,10 +398,10 @@ namespace
       {
 	if (!is_mcv[i])
 	  {
-	    nonmcv.push_back (vc[i]);
+	    nonmcv.push_back (std::move (vc[i]));
 	  }
       }
-    std::vector<hist::sample_bucket<T>> buckets = hist::bucketize_sample<T> (nonmcv, max_buckets);
+    std::vector<hist::sample_bucket<T>> buckets = hist::bucketize_sample<T> (std::move (nonmcv), max_buckets);
 
     /* scaling sample -> population */
     const double scale_nn = (total_sample > 0) ? (double) n_nn / (double) total_sample : 1.0;
@@ -363,11 +422,129 @@ namespace
     /* buckets: scale cumulative rows to the population; estimate each bucket's NDV independently
      * from its own sample (distinct d, singletons f1) and its population rows (DUj / f1-based
      * estimator), instead of scaling the sample distinct by a global ratio. */
-    for (const hist::sample_bucket<T> &b : buckets)
+    /* The estimate of one bucket comes from the few hundred sample rows that fell into it.  When the bucket holds far
+     * more rows than that, a value with a handful of rows (a foreign key) is seldom drawn twice, every sample row
+     * looks like a singleton, and the estimator returns the rows of the bucket: the sum over the buckets then
+     * grows toward the row count as the table grows (CBRD-28765: l_orderkey, 4 rows a value, summed to 2.1 times
+     * the column's NDV at 60 million rows and 3.7 times at 600 million).  The NDV of the whole column (d_pop) is
+     * estimated from every row scanned (HLL) or from the whole sample, hundreds of times the rows a bucket has,
+     * so the bucket estimates only share it out: each is scaled by the ratio of the distinct values left to the
+     * buckets (d_pop less the MCVs) to their sum. */
+    const std::size_t n_buckets = buckets.size ();
+    std::vector<std::int64_t> bucket_ndv (n_buckets);
+    std::vector<double> bucket_lo (n_buckets), bucket_hi (n_buckets);
+    double bucket_ndv_sum = 0.0;
+    /* the bucket NDVs as estimated, each no more than its rows: an equality join divides by this sum when it is
+     * smaller than the scaled one (HistogramReader::nonmcv_distinct_for_join ()) */
+    std::int64_t bucket_ndv_raw_sum = 0;
+    for (std::size_t i = 0; i < n_buckets; i++)
       {
+	const hist::sample_bucket<T> &b = buckets[i];
+	const std::int64_t bucket_pop_rows = (std::int64_t) ((double) b.rows_in_bucket * scale_nn + 0.5);
+
+	bucket_ndv[i] = estimate_ndv_from_grouped (b.rows_in_bucket, b.approx_ndv, b.f1, bucket_pop_rows);
+	if (bucket_ndv[i] < 1)
+	  {
+	    bucket_ndv[i] = 1;
+	  }
+	bucket_ndv_sum += (double) bucket_ndv[i];
+	bucket_ndv_raw_sum += (bucket_pop_rows >= 1 && bucket_ndv[i] > bucket_pop_rows) ? bucket_pop_rows : bucket_ndv[i];
+	/* a bucket has at least the distinct values its sample saw, and no more than its rows */
+	bucket_lo[i] = (double) std::max<std::int64_t> (b.approx_ndv, 1);
+	bucket_hi[i] = (bucket_pop_rows >= 1) ? (double) std::max<std::int64_t> (bucket_pop_rows, b.approx_ndv) : -1.0;
+      }
+    /* d_pop is itself an estimate: the HLL sketch has a relative standard error of 1.04 / sqrt (M), 0.81% with
+     * its 16384 registers.  A sum within three times that of the target is not evidence of a wrong sum (a unique
+     * column sums to its row count exactly while the sketch is off by a fraction of a percent), so the buckets
+     * are left as they are. */
+    const double bucket_ndv_tolerance = 3.0 * 1.04 / 128.0;	/* 128 = sqrt (cubsampling::hyperloglog::M) */
+    static_assert (cubsampling::hyperloglog::M == (std::size_t) 128 * 128, "tolerance assumes 16384 registers");
+    const double bucket_ndv_target = (double) d_pop - (double) num_mcv;
+    double bucket_ndv_scale = 1.0;
+    if (bucket_ndv_sum > 0.0 && bucket_ndv_target >= 1.0)
+      {
+	const double ratio = bucket_ndv_sum / bucket_ndv_target;
+
+	if (ratio > 1.0 + bucket_ndv_tolerance || ratio < 1.0 - bucket_ndv_tolerance)
+	  {
+	    bucket_ndv_scale = bucket_ndv_target / bucket_ndv_sum;
+	  }
+      }
+
+    /* share the target out: a bucket whose scaled estimate falls below its floor or above its rows takes that bound,
+     * and what is left of the target goes to the other buckets in proportion to their estimates. Raising a bucket
+     * to its floor after one common scale would bring the sum over the target again */
+    std::vector<double> bucket_share (n_buckets);
+    for (std::size_t i = 0; i < n_buckets; i++)
+      {
+	bucket_share[i] = (double) bucket_ndv[i];
+      }
+    if (bucket_ndv_scale != 1.0)
+      {
+	std::vector<char> bound (n_buckets, 0);
+
+	for (std::size_t pass = 0; pass <= n_buckets; pass++)
+	  {
+	    double free_est = 0.0, bound_sum = 0.0;
+	    for (std::size_t i = 0; i < n_buckets; i++)
+	      {
+		if (bound[i])
+		  {
+		    bound_sum += bucket_share[i];
+		  }
+		else
+		  {
+		    free_est += (double) bucket_ndv[i];
+		  }
+	      }
+	    double scale = (free_est > 0.0) ? (bucket_ndv_target - bound_sum) / free_est : 0.0;
+	    if (scale < 0.0)
+	      {
+		scale = 0.0;
+	      }
+
+	    bool newly_bound = false;
+	    for (std::size_t i = 0; i < n_buckets; i++)
+	      {
+		if (bound[i])
+		  {
+		    continue;
+		  }
+		const double v = (double) bucket_ndv[i] * scale;
+		if (v < bucket_lo[i])
+		  {
+		    bucket_share[i] = bucket_lo[i];
+		    bound[i] = 1;
+		    newly_bound = true;
+		  }
+		else if (bucket_hi[i] >= 1.0 && v > bucket_hi[i])
+		  {
+		    bucket_share[i] = bucket_hi[i];
+		    bound[i] = 1;
+		    newly_bound = true;
+		  }
+		else
+		  {
+		    bucket_share[i] = v;
+		  }
+	      }
+	    if (!newly_bound)
+	      {
+		break;
+	      }
+	  }
+      }
+
+    for (std::size_t i = 0; i < n_buckets; i++)
+      {
+	const hist::sample_bucket<T> &b = buckets[i];
 	std::int64_t pop_cum = (std::int64_t) ((double) b.cumulative * scale_nn + 0.5);
 	std::int64_t bucket_pop_rows = (std::int64_t) ((double) b.rows_in_bucket * scale_nn + 0.5);
-	std::int64_t ndv = estimate_ndv_from_grouped (b.rows_in_bucket, b.approx_ndv, b.f1, bucket_pop_rows);
+	std::int64_t ndv = (std::int64_t) (bucket_share[i] + 0.5);
+	if (ndv < (std::int64_t) b.approx_ndv)
+	  {
+	    ndv = (std::int64_t) b.approx_ndv;	/* at least the distinct values the sample saw in the bucket */
+	  }
 	if (pop_cum < 0)
 	  {
 	    pop_cum = 0;
@@ -383,8 +560,10 @@ namespace
 	builder.add (b.endpoint, pop_cum, ndv);
       }
 
+    builder.set_nonmcv_ndv_raw (bucket_ndv_raw_sum);
+
     const double null_frequency = (n_total > 0) ? (double) (n_total - n_nn) / (double) n_total : 0.0;
-    return builder.build (thread_p, attr_type, n_total, null_frequency, blob_length);
+    return builder.build (thread_p, attr_type, n_total, null_frequency, attr_precision, blob_length);
   }
 
   /* Exact, equality-preserving HLL hash of a NUMERIC value: raw coefficient bytes plus scale.
@@ -525,18 +704,17 @@ namespace
       }
     else
       {
-	s = db_get_string (v);
-	len = db_get_string_size (v);
-	if (t == DB_TYPE_CHAR && s != NULL)
+	if (!TP_IS_CHAR_TYPE (t))
 	  {
-	    /* fixed CHAR heap values are padded to the column precision; the probe key on the
-	     * client side is the (unpadded) constant. SQL CHAR comparison ignores trailing
-	     * spaces, so strip them here to keep MCV equality and range order consistent. */
-	    while (len > 0 && s[len - 1] == ' ')
-	      {
-		len--;
-	      }
+	    /* the request names this column a string, but its value is not one (a request whose attr_types does
+	     * not match the class): db_get_string () would read another member of the value as a pointer */
+	    assert (false);
+	    return false;
 	  }
+	s = db_get_string (v);
+	/* a heap value's type is the column type; the client probe normalizes its constant by the
+	 * same column-type rule, so MCV equality and range order agree (see the helper) */
+	len = hist::string_key_size_for_column (t, s, db_get_string_size (v));
       }
     if (s == NULL || len < 0)
       {
@@ -772,181 +950,6 @@ namespace
 
 #if defined (SERVER_MODE)
 
-  /* Scan every allocated data page contained in the ftab partition `part` (heap header page
-   * excluded), pull MVCC-visible rows with heap_next_1page under the shared snapshot, and feed
-   * the target attribute's non-null values to the partition-local reservoir `rs`. total_rows /
-   * null_rows are exact for this partition. Runs on a worker thread. */
-  template <typename T>
-  static int
-  scan_ftab_partition (THREAD_ENTRY *thread_p, const OID *class_oid, const HFID *hfid, ATTR_ID attr_id,
-		       MVCC_SNAPSHOT *snapshot, ftab_page_walker &part, cubsampling::reservoir_sampler<T> &rs,
-		       std::int64_t *total_rows, std::int64_t *null_rows, const std::atomic<bool> *abort_flag)
-  {
-    HEAP_SCANCACHE scan_cache;
-    HEAP_CACHE_ATTRINFO attr_info;
-    RECDES recdes;
-    OID cur_oid;
-    OID local_class_oid = *class_oid;
-    int error = NO_ERROR;
-    bool scancache_inited = false;
-    bool attrinfo_inited = false;
-    PGBUF_WATCHER old_pw;
-
-    PGBUF_INIT_WATCHER (&old_pw, PGBUF_ORDERED_HEAP_NORMAL, hfid);
-    *total_rows = 0;
-    *null_rows = 0;
-
-    error = heap_scancache_start (thread_p, &scan_cache, hfid, class_oid, true /* cache_last_fix_page */, snapshot);
-    if (error != NO_ERROR)
-      {
-	ASSERT_ERROR ();
-	goto cleanup;
-      }
-    scancache_inited = true;
-
-    error = heap_attrinfo_start (thread_p, class_oid, 1, &attr_id, &attr_info);
-    if (error != NO_ERROR)
-      {
-	ASSERT_ERROR ();
-	goto cleanup;
-      }
-    attrinfo_inited = true;
-
-    recdes.data = NULL;
-
-    VPID vpid;
-    while (part.next_data_vpid (hfid, &vpid))
-      {
-	SCAN_CODE sc;
-	int fix_err;
-	bool interrupt_dummy = true;
-	if (logtb_is_interrupted (thread_p, true, &interrupt_dummy))
-	  {
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-	    error = ER_INTERRUPTED;
-	    break;
-	  }
-	if (abort_flag != NULL && abort_flag->load (std::memory_order_relaxed))
-	  {
-	    /* a sibling worker failed; its error aborts the whole request, so the pages this
-	     * worker has not scanned yet would be wasted work -- stop early (partial results
-	     * are discarded by the coordinator's error path) */
-	    break;
-	  }
-
-	/* fix the page safely + confirm it is a heap data page before scanning (see the multi-column
-	 * variant): a bitmap page may have been deallocated since the snapshot or not be a heap page */
-	if (scan_cache.page_watcher.pgptr != NULL)
-	  {
-	    pgbuf_replace_watcher (thread_p, &scan_cache.page_watcher, &old_pw);
-	  }
-	fix_err = pgbuf_ordered_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ,
-				     &scan_cache.page_watcher);
-	if (fix_err != NO_ERROR && scan_cache.page_watcher.pgptr != NULL)
-	  {
-	    /* fixed, but with a pending error (e.g. ER_INTERRUPTED): treat as a hard error like
-	     * the px scan does instead of silently scanning on with the error state set */
-	    error = fix_err;
-	    goto cleanup;
-	  }
-	if (scan_cache.page_watcher.pgptr == NULL)
-	  {
-	    if (old_pw.pgptr != NULL)
-	      {
-		if (part.should_demote ())
-		  {
-		    pgbuf_mark_page_for_lru_bottom (thread_p, old_pw.pgptr);
-		  }
-		pgbuf_ordered_unfix (thread_p, &old_pw);
-	      }
-	    if (fix_err != NO_ERROR && fix_err != ER_PB_BAD_PAGEID)
-	      {
-		error = fix_err;
-		goto cleanup;
-	      }
-	    er_clear ();
-	    continue;
-	  }
-	if (old_pw.pgptr != NULL)
-	  {
-	    if (part.should_demote ())
-	      {
-		pgbuf_mark_page_for_lru_bottom (thread_p, old_pw.pgptr);
-	      }
-	    pgbuf_ordered_unfix (thread_p, &old_pw);
-	  }
-	if (pgbuf_get_page_ptype (thread_p, scan_cache.page_watcher.pgptr) != PAGE_HEAP)
-	  {
-	    continue;
-	  }
-	if (heap_page_is_bestspace (thread_p, scan_cache.page_watcher.pgptr))
-	  {
-	    continue;
-	  }
-
-	OID_SET_NULL (&cur_oid);
-	while (true)
-	  {
-	    /* reset recdes before every fetch (mirrors the executor's heap scan): a stale PEEK
-	     * pointer left by the previous row makes heap_get_visible_version_from_log () treat
-	     * recdes as a caller-supplied buffer and fail with S_DOESNT_FIT when a concurrently
-	     * updated row's visible version must be read from the undo log */
-	    recdes.data = NULL;
-	    sc = heap_next_1page (thread_p, hfid, &vpid, &local_class_oid, &cur_oid, &recdes, &scan_cache, PEEK);
-	    if (sc != S_SUCCESS)
-	      {
-		break;
-	      }
-	    (*total_rows)++;
-
-	    error = heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info);
-	    if (error != NO_ERROR)
-	      {
-		ASSERT_ERROR ();
-		goto cleanup;
-	      }
-
-	    DB_VALUE *v = heap_attrinfo_access (attr_id, &attr_info);
-	    if (v == NULL || DB_IS_NULL (v))
-	      {
-		(*null_rows)++;
-		continue;
-	      }
-	    if (!extract<T> (v, rs))
-	      {
-		(*null_rows)++;
-	      }
-	  }
-	if (sc != S_END)
-	  {
-	    /* make sure an er message exists: ER_FAILED alone reaches the client as "(null)" */
-	    if (er_errid () == NO_ERROR)
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	      }
-	    ASSERT_ERROR_AND_SET (error);
-	    goto cleanup;
-	  }
-      }
-    error = NO_ERROR;
-
-cleanup:
-    if (old_pw.pgptr != NULL)
-      {
-	pgbuf_mark_page_for_lru_bottom (thread_p, old_pw.pgptr);
-	pgbuf_ordered_unfix (thread_p, &old_pw);
-      }
-    if (attrinfo_inited)
-      {
-	heap_attrinfo_end (thread_p, &attr_info);
-      }
-    if (scancache_inited)
-      {
-	(void) heap_scancache_end (thread_p, &scan_cache);
-      }
-    return error;
-  }
-
   /* Reserve workers from the global parallel pool and split the heap's data pages for a parallel
    * full scan. Returns the number of partitions to run (== reserved workers, capped to the sector
    * count), or 0 to fall back to the serial scan. On a positive return, *out_wm holds the
@@ -1047,11 +1050,7 @@ cleanup:
       }
     degree = wm->get_reserved_workers ();
 
-    /* on failure file_get_all_data_sectors () owns the cleanup: its earliest exit returns before
-     * touching the collector at all, and every later one frees and NULLs the ftab it allocated.
-     * Freeing here on failure therefore either double-handled a NULL or -- for the earliest exit,
-     * reached through an interrupt or a latch timeout -- freed this UNINITIALIZED stack value and
-     * aborted the server in mspace_free () (CBRD-27285) */
+    /* on failure file_get_all_data_sectors () frees what it allocated and leaves the collector empty */
     FILE_FTAB_COLLECTOR collector = FILE_FTAB_COLLECTOR_INITIALIZER;
     if (file_get_all_data_sectors (thread_p, &hfid->vfid, &collector) != NO_ERROR)
       {
@@ -1100,8 +1099,14 @@ cleanup:
       bool sampled;		/* true when the scan visited only a page sample: counts are expanded
 				   estimates and the HLL saw the sample only */
 
+      /* the column's declared width in characters, picked up from the first non-null heap value
+       * (its domain carries the column precision); 0 until seen, and for columns that have no
+       * padding. Stored in the blob so the planner can re-pad CHAR values (CBRD-27251). */
+      int attr_precision;
+
       col_collector (ATTR_ID id, DB_TYPE t, value_category c)
 	: attr_id (id), attr_type (t), cat (c), null_rows (0), ndv (-1), unique (false), sampled (false)
+	, attr_precision (0)
       {
       }
 
@@ -1197,6 +1202,13 @@ cleanup:
 	    null_rows++;
 	    return;
 	  }
+	if (attr_precision == 0 && attr_type == DB_TYPE_CHAR)
+	  {
+	    /* a heap CHAR value is read through its domain (mr_readval_char_internal () inits the
+	     * DB_VALUE with domain->precision), so any non-null row carries the column width. Read it
+	     * once: every row of this column reports the same number. */
+	    attr_precision = db_value_precision (v);
+	  }
 	if (!extract<T> (v, rs, (unique || sampled) ? NULL : &m_hll))
 	  {
 	    null_rows++;
@@ -1219,6 +1231,19 @@ cleanup:
 	m_merged = cubsampling::merge_partition_samples<T> (parts, seens, capacity,
 		   cubsampling::RESERVOIR_DEFAULT_SEED ^ m_sample_seed);
 	m_has_merged = true;
+	if (attr_precision == 0)
+	  {
+	    /* the merged collector never feeds a row of its own (parallel_scan_merge_multi () builds it
+	     * fresh and only merges), so take the width the workers saw -- same column, same number */
+	    for (const col_collector *p : peers)
+	      {
+		if (p->attr_precision > 0)
+		  {
+		    attr_precision = p->attr_precision;
+		    break;
+		  }
+	      }
+	  }
       }
 
       INT64 estimate_ndv_sampled (std::int64_t n_nn) override
@@ -1230,8 +1255,9 @@ cleanup:
       char *build (THREAD_ENTRY *thread_p, int max_buckets, std::int64_t total_rows, int *blob_length) override
       {
 	std::vector<T> &s = m_has_merged ? m_merged : rs.samples ();
-	return build_blob<T> (thread_p, s, attr_type, max_buckets, total_rows, total_rows - null_rows, blob_length,
-			      &ndv, (sampled && !unique) ? -1 : estimate_ndv (total_rows));
+	return build_blob<T> (thread_p, s, attr_type, attr_precision, max_buckets, total_rows,
+			      total_rows - null_rows, blob_length, &ndv,
+			      (sampled && !unique) ? -1 : estimate_ndv (total_rows));
       }
   };
 
@@ -1284,9 +1310,7 @@ cleanup:
     bool scancache_inited = false;
     bool attrinfo_inited = false;
     VPID vpid;
-    PGBUF_WATCHER old_pw;
 
-    PGBUF_INIT_WATCHER (&old_pw, PGBUF_ORDERED_HEAP_NORMAL, hfid);
     *total_rows = 0;
 
     error = heap_scancache_start (thread_p, &scan_cache, hfid, class_oid, true /* cache_last_fix_page */, snapshot);
@@ -1314,9 +1338,11 @@ cleanup:
 	bool interrupt_dummy = true;
 	if (logtb_is_interrupted (thread_p, true, &interrupt_dummy))
 	  {
+	    /* leave through cleanup: falling out of the loop would reach the NO_ERROR below and report an
+	     * interrupted scan as a finished one, storing statistics of the rows read so far */
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	    error = ER_INTERRUPTED;
-	    break;
+	    goto cleanup;
 	  }
 	if (abort_flag != NULL && abort_flag->load (std::memory_order_relaxed))
 	  {
@@ -1329,9 +1355,15 @@ cleanup:
 	/* Fix the page safely and confirm it is a heap data page before scanning it: a page in the
 	 * ftab bitmap may have been deallocated since the snapshot, or not be a heap page. Feeding
 	 * such a page to heap_next_1page trips an spage assertion. Mirrors input_handler_heap. */
+	/* release the current page first, as input_handler_heap::get_next_vpid_with_fix () does: holding it while
+	 * waiting for the next bitmap page deadlocks with vacuum deallocating an empty page */
 	if (scan_cache.page_watcher.pgptr != NULL)
 	  {
-	    pgbuf_replace_watcher (thread_p, &scan_cache.page_watcher, &old_pw);
+	    if (part.should_demote ())
+	      {
+		pgbuf_mark_page_for_lru_bottom (thread_p, scan_cache.page_watcher.pgptr);
+	      }
+	    pgbuf_ordered_unfix (thread_p, &scan_cache.page_watcher);
 	  }
 	fix_err = pgbuf_ordered_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ,
 				     &scan_cache.page_watcher);
@@ -1344,14 +1376,6 @@ cleanup:
 	  }
 	if (scan_cache.page_watcher.pgptr == NULL)
 	  {
-	    if (old_pw.pgptr != NULL)
-	      {
-		if (part.should_demote ())
-		  {
-		    pgbuf_mark_page_for_lru_bottom (thread_p, old_pw.pgptr);
-		  }
-		pgbuf_ordered_unfix (thread_p, &old_pw);
-	      }
 	    if (fix_err != NO_ERROR && fix_err != ER_PB_BAD_PAGEID)
 	      {
 		error = fix_err;
@@ -1359,14 +1383,6 @@ cleanup:
 	      }
 	    er_clear ();
 	    continue;		/* deallocated since the ftab snapshot; skip */
-	  }
-	if (old_pw.pgptr != NULL)
-	  {
-	    if (part.should_demote ())
-	      {
-		pgbuf_mark_page_for_lru_bottom (thread_p, old_pw.pgptr);
-	      }
-	    pgbuf_ordered_unfix (thread_p, &old_pw);
 	  }
 	if (pgbuf_get_page_ptype (thread_p, scan_cache.page_watcher.pgptr) != PAGE_HEAP)
 	  {
@@ -1380,6 +1396,9 @@ cleanup:
 	OID_SET_NULL (&cur_oid);
 	while (true)
 	  {
+	    OID prev_oid = cur_oid;
+	    bool read_again;
+
 	    /* reset recdes before every fetch (mirrors the executor's heap scan): a stale PEEK
 	     * pointer left by the previous row makes heap_get_visible_version_from_log () treat
 	     * recdes as a caller-supplied buffer and fail with S_DOESNT_FIT when a concurrently
@@ -1389,6 +1408,17 @@ cleanup:
 	    if (sc != S_SUCCESS)
 	      {
 		break;
+	      }
+	    error = cache_repr_of_read_row (thread_p, &recdes, &scan_cache, &attr_info, &read_again);
+	    if (error != NO_ERROR)
+	      {
+		ASSERT_ERROR ();
+		goto cleanup;
+	      }
+	    if (read_again)
+	      {
+		cur_oid = prev_oid;
+		continue;
 	      }
 	    (*total_rows)++;
 	    error = heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info);
@@ -1403,7 +1433,7 @@ cleanup:
 		  {
 		    if (cols[c] != NULL)
 		      {
-			cols[c]->feed (heap_attrinfo_access (attr_ids[c], &attr_info));
+			cols[c]->feed (attrinfo_value_at (&attr_info, c, attr_ids[c]));
 		      }
 		  }
 	      }
@@ -1426,14 +1456,10 @@ cleanup:
 	    goto cleanup;
 	  }
       }
+    /* only a scan that reached the end of its pages, or stopped for a sibling's failure, gets here */
     error = NO_ERROR;
 
 cleanup:
-    if (old_pw.pgptr != NULL)
-      {
-	pgbuf_mark_page_for_lru_bottom (thread_p, old_pw.pgptr);
-	pgbuf_ordered_unfix (thread_p, &old_pw);
-      }
     if (attrinfo_inited)
       {
 	heap_attrinfo_end (thread_p, &attr_info);
@@ -2325,11 +2351,7 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
       const HFID *tgt_hfid = &tgt.second;
       std::int64_t tgt_rows = 0;
 
-      /* on failure file_get_all_data_sectors () owns the cleanup: its earliest exit returns
-       * before touching the collector at all, and every later one frees and NULLs the ftab it
-       * allocated. Freeing here on failure therefore either double-handled a NULL or -- for the
-       * earliest exit, reached through an interrupt or a latch timeout -- freed this
-       * UNINITIALIZED stack value and aborted the server in mspace_free () (CBRD-27285) */
+      /* on failure file_get_all_data_sectors () frees what it allocated and leaves the collector empty */
       FILE_FTAB_COLLECTOR ftab_collector = FILE_FTAB_COLLECTOR_INITIALIZER;
       if (file_get_all_data_sectors (thread_p, &tgt_hfid->vfid, &ftab_collector) != NO_ERROR)
 	{
@@ -2528,16 +2550,15 @@ namespace
 	  }
 	else
 	  {
-	    s = db_get_string (v);
-	    len = db_get_string_size (v);
-	    if (t == DB_TYPE_CHAR && s != NULL)
+	    if (!TP_IS_CHAR_TYPE (t))
 	      {
-		/* strip CHAR padding; must hash exactly like extract<std::string> () */
-		while (len > 0 && s[len - 1] == ' ')
-		  {
-		    len--;
-		  }
+		/* as extract<std::string> (): not a string value, whatever the request says */
+		assert (false);
+		return false;
 	      }
+	    s = db_get_string (v);
+	    /* must hash exactly the bytes extract<std::string> () keys on: same helper */
+	    len = hist::string_key_size_for_column (t, s, db_get_string_size (v));
 	  }
 	if (s == NULL || len < 0)
 	  {
@@ -2684,12 +2705,17 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 
   while (true)
     {
+      OID prev_oid = inst_oid;
+      bool read_again;
+
       /* reset recdes before every fetch (mirrors the executor's heap scan): a stale PEEK
        * pointer left by the previous row makes heap_get_visible_version_from_log () treat
        * recdes as a caller-supplied buffer and fail with S_DOESNT_FIT when a concurrently
        * updated row's visible version must be read from the undo log */
       recdes.data = NULL;
-      sc = heap_next (thread_p, hfid, &scan_class_oid, &inst_oid, &recdes, &scan_cache, PEEK);
+      sc =
+	      heap_next (thread_p, hfid, &scan_class_oid, &inst_oid, &recdes, &scan_cache, PEEK,
+			 HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
       if (sc != S_SUCCESS)
 	{
 	  break;
@@ -2707,6 +2733,17 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 	      goto cleanup;
 	    }
 	}
+      error = cache_repr_of_read_row (thread_p, &recdes, &scan_cache, &attr_info, &read_again);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto cleanup;
+	}
+      if (read_again)
+	{
+	  inst_oid = prev_oid;
+	  continue;
+	}
       (*out_total_rows)++;
 
       error = heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &recdes, &attr_info);
@@ -2722,7 +2759,7 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 	    {
 	      continue;
 	    }
-	  DB_VALUE *v = heap_attrinfo_access (attr_ids[i], &attr_info);
+	  DB_VALUE *v = attrinfo_value_at (&attr_info, i, attr_ids[i]);
 	  if (v == NULL || DB_IS_NULL (v))
 	    {
 	      continue;		/* NULLs do not feed the NDV reservoir */

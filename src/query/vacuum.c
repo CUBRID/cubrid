@@ -33,6 +33,7 @@
 #include "btree.h"
 #include "dbtype.h"
 #include "bestspace.hpp"
+#include "fault_injection.h"
 #include "heap_file.h"
 #include "lockfree_circular_queue.hpp"
 #include "log_append.hpp"
@@ -45,6 +46,8 @@
 #include "object_representation.h"
 #include "object_representation_sr.h"
 #include "overflow_file.h"
+#include "vacuum_oos.hpp"
+#include "vacuum_retry_schedule.hpp"
 #include "page_buffer.h"
 #include "perf_monitor.h"
 #include "resource_shared_pool.hpp"
@@ -62,9 +65,11 @@
 #include "util_func.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <stack>
+#include <vector>
 
 #include <cstring>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -296,9 +301,11 @@ class vacuum_job_cursor
     INT16 get_index () const;
 
     const vacuum_data_entry &get_current_entry () const;    // get current entry; cursor must be valid
-    void start_job_on_current_entry () const;
+    bool is_current_entry_due () const;                     // false while an interrupted job waits to run again
+    void start_job_on_current_entry ();
 
-    int force_data_update ();
+    // Rewind interrupted jobs only at the beginning of a master iteration.
+    int force_data_update (bool retry_interrupted = false);
     void unload ();                                   // unload page/index
     void load ();                                     // load page/index
 
@@ -309,6 +316,7 @@ class vacuum_job_cursor
     void search ();                                         // search page/index of cursor blockid
 
     VACUUM_LOG_BLOCKID m_blockid;     // current cursor blockid
+    vacuum_retry_schedule m_retries;  // when each interrupted job may run again
     VACUUM_DATA_PAGE *m_page;         // loaded page of blockid or null
     INT16 m_index;                    // loaded index of blockid or INDEX_NOT_FOUND
 };
@@ -368,8 +376,9 @@ struct vacuum_data
     vacuum_shutdown_sequence shutdown_sequence;
     bool is_archive_removal_safe;	/* Set to true after keep_from_log_pageid is updated. */
 
-    LOG_LSA recovery_lsa;		/* This is the LSA where recovery starts. It will be used to go backward in the log
-				   * if data on log blocks must be recovered.
+    LOG_LSA recovery_lsa;		/* This is the LSA where recovery starts, or the last vacuum complete record that
+				   * recovery redid. It will be used to go backward in the log if data on log blocks
+				   * must be recovered.
 				   */
     bool is_restoredb_session;
 
@@ -406,7 +415,7 @@ struct vacuum_data
     // same as last blockid
     void set_last_blockid (VACUUM_LOG_BLOCKID blockid);	// set new value for last blockid of vacuum data
 
-    int update ();
+    int update (vacuum_retry_schedule *retries = NULL);
     void set_oldest_unvacuumed_on_boot ();
 
   private:
@@ -520,6 +529,10 @@ struct vacuum_heap_helper
 
   HFID hfid;			/* Heap file identifier. */
   VFID overflow_vfid;		/* Overflow file identifier. */
+  VFID oos_vfid;		/* OOS file identifier (if any). */
+  VFID internal_lob_vfid;	/* Internal LOB file identifier (if any); resolved together with oos_vfid. */
+  bool oos_files_resolved;	/* True once oos_vfid or internal_lob_vfid was found. */
+  bool oos_files_from_caller;	/* The ids came from a caller holding heap pages: never wait for the header. */
   bool reusable;		/* True if heap file has reusable slots. */
 
   MVCC_SATISFIES_VACUUM_RESULT can_vacuum;	/* Result of vacuum check. */
@@ -528,12 +541,11 @@ struct vacuum_heap_helper
   PGSLOTID slots[MAX_SLOTS_IN_PAGE];	/* Slot ID's. */
   MVCC_SATISFIES_VACUUM_RESULT results[MAX_SLOTS_IN_PAGE];	/* Vacuum check results. */
 
-  OID forward_link;		/* REC_BIGONE, REC_RELOCATION forward links. (buffer for forward_recdes) */
+  HEAP_FWD_RECORD_AREA forward_area;	/* REC_BIGONE, REC_RELOCATION forwarding record (buffer for forward_recdes) */
   RECDES forward_recdes;	/* Record descriptor to read forward links. */
 
   int n_bulk_vacuumed;		/* Number of vacuumed objects to be logged in bulk mode. */
-  int n_vacuumed;		/* Number of vacuumed objects. */
-  int initial_home_free_space;	/* Free space in home page before vacuum */
+  int n_vacuumed;		/* Number of vacuumed objects. A removal that releases the home page starts it again. */
 
   /* Performance tracking. */
   PERF_UTIME_TRACKER time_track;
@@ -584,6 +596,12 @@ struct vacuum_dropped_file
   VFID vfid;
   MVCCID mvccid;
 };
+
+/* Files dropped while vacuum was disabled, found in the log by vacuum_recover_lost_block_data (). They are added to
+ * the dropped files list (vacuum_add_recovered_dropped_files) before the recovered blocks are produced. */
+// *INDENT-OFF*
+static std::vector<VACUUM_DROPPED_FILE> vacuum_Recovered_dropped_files;
+// *INDENT-ON*
 
 /* A page of dropped files entries */
 typedef struct vacuum_dropped_files_page VACUUM_DROPPED_FILES_PAGE;
@@ -676,13 +694,18 @@ class ovfp_threshold_mgr g_ovfp_threshold_mgr;
 /* Vacuum static functions. */
 static void vacuum_update_keep_from_log_pageid (THREAD_ENTRY * thread_p);
 static int vacuum_compare_blockids (const void *ptr1, const void *ptr2);
-static int vacuum_data_mark_finished (THREAD_ENTRY * thread_p);
+static int vacuum_data_mark_finished (THREAD_ENTRY * thread_p, vacuum_retry_schedule * retries);
+static void vacuum_retry_note_interrupted (vacuum_retry_schedule * retries, VACUUM_LOG_BLOCKID blockid);
+static void vacuum_retry_note_vacuumed (vacuum_retry_schedule * retries, VACUUM_LOG_BLOCKID blockid);
 static void vacuum_data_empty_page (THREAD_ENTRY * thread_p, VACUUM_DATA_PAGE * prev_data_page,
 				    VACUUM_DATA_PAGE ** data_page);
 static void vacuum_data_initialize_new_page (THREAD_ENTRY * thread_p, VACUUM_DATA_PAGE * data_page);
+static MVCCID vacuum_last_saved_entry_oldest_mvccid (THREAD_ENTRY * thread_p);
 static void vacuum_init_data_page_with_last_blockid (THREAD_ENTRY * thread_p, VACUUM_DATA_PAGE * data_page,
 						     VACUUM_LOG_BLOCKID blockid);
 static int vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p);
+static int vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID first_blockid);
+static int vacuum_add_recovered_dropped_files (THREAD_ENTRY * thread_p);
 
 static int vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * block_data,
 				     bool sa_mode_partial_block);
@@ -708,8 +731,11 @@ static int vacuum_collect_heap_objects (THREAD_ENTRY * thread_p, VACUUM_WORKER *
 static void vacuum_cleanup_collected_by_vfid (VACUUM_WORKER * worker, VFID * vfid);
 static int vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID threshold_mvccid, bool was_interrupted);
 static int vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
+static int vacuum_heap_prepare_oos_vfid (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, bool * pages_released);
 static int vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
 static int vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
+static void vacuum_heap_release_record_pages (THREAD_ENTRY * thread_p, void *helper_arg);
+static int vacuum_heap_commit_oos_sysop (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
 static int vacuum_heap_get_hfid_and_file_type (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, const VFID * vfid);
 static void vacuum_heap_page_log_and_reset (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
 					    bool update_best_space_stat, bool unlatch_page);
@@ -727,6 +753,7 @@ static int vacuum_compare_dropped_files_version (INT32 version_a, INT32 version_
 #endif // SERVER_MODE
 static int vacuum_add_dropped_file (THREAD_ENTRY * thread_p, VFID * vfid, MVCCID mvccid);
 static int vacuum_cleanup_dropped_files (THREAD_ENTRY * thread_p);
+static int vacuum_empty_dropped_files (THREAD_ENTRY * thread_p, const VFID * dropped_files_vfid, int *n_removed);
 static int vacuum_find_dropped_file (THREAD_ENTRY * thread_p, bool * is_file_dropped, VFID * vfid, MVCCID mvccid);
 static void vacuum_log_cleanup_dropped_files (THREAD_ENTRY * thread_p, PAGE_PTR page_p, INT16 * indexes,
 					      INT16 n_indexes);
@@ -749,8 +776,8 @@ static void vacuum_data_unload_first_and_last_page (THREAD_ENTRY * thread_p);
 static void vacuum_data_empty_update_last_blockid (THREAD_ENTRY * thread_p);
 
 #if defined (SA_MODE)
-static void vacuum_sa_run_job (THREAD_ENTRY * thread_p, const VACUUM_DATA_ENTRY & data_entry, bool is_partial,
-			       PERF_UTIME_TRACKER & perf_tracker);
+static int vacuum_sa_run_job (THREAD_ENTRY * thread_p, const VACUUM_DATA_ENTRY & data_entry, bool is_partial,
+			      PERF_UTIME_TRACKER & perf_tracker);
 #endif // SA_MODE
 
 #if !defined (NDEBUG)
@@ -762,6 +789,7 @@ static void vacuum_verify_vacuum_data_page_fix_count (THREAD_ENTRY * thread_p);
 #define VACUUM_VERIFY_VACUUM_DATA(thread_p)
 #endif /* NDEBUG */
 static void vacuum_check_shutdown_interruption (const THREAD_ENTRY * thread_p, int error_code);
+static bool vacuum_is_oos_deferral (int error_code);
 
 /* *INDENT-OFF* */
 void
@@ -947,7 +975,7 @@ static vacuum_worker_entry_manager *vacuum_Worker_entry_manager = NULL;	  // ent
 /* *INDENT-ON* */
 
 #if defined (SA_MODE)
-static void
+static int
 vacuum_sa_run_job (THREAD_ENTRY * thread_p, const VACUUM_DATA_ENTRY & data_entry, bool is_partial,
 		   PERF_UTIME_TRACKER & perf_tracker)
 {
@@ -959,13 +987,14 @@ vacuum_sa_run_job (THREAD_ENTRY * thread_p, const VACUUM_DATA_ENTRY & data_entry
   assert (save_type == thread_type::TT_VACUUM_MASTER);
 
   VACUUM_DATA_ENTRY copy_data_entry = data_entry;
-  vacuum_process_log_block (thread_p, &copy_data_entry, is_partial);
+  int error_code = vacuum_process_log_block (thread_p, &copy_data_entry, is_partial);
 
   vacuum_convert_thread_to_master (thread_p, save_type);
   assert (save_type == thread_type::TT_VACUUM_WORKER);
   vacuum_Worker_entry_manager->retire_worker (*worker_p);
 
   PERF_UTIME_TRACKER_START (thread_p, &perf_tracker);
+  return error_code;
 }
 #endif // SA_MODE
 
@@ -1027,16 +1056,18 @@ xvacuum (THREAD_ENTRY * thread_p)
     {
       if (logtb_is_interrupted (thread_p, true, &dummy_continue_check_interrupt))
 	{
-	  cursor.unload ();
-	  vacuum_Data.update ();
-	  return NO_ERROR;
+	  goto end;
 	}
 
       if (cursor.get_current_entry ().is_available ())
 	{
 	  cursor.start_job_on_current_entry ();
 	  // job will be executed immediately
-	  vacuum_sa_run_job (thread_p, cursor.get_current_entry (), false, perf_tracker);
+	  error_code = vacuum_sa_run_job (thread_p, cursor.get_current_entry (), false, perf_tracker);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto end;
+	    }
 	}
       else
 	{
@@ -1073,12 +1104,19 @@ xvacuum (THREAD_ENTRY * thread_p)
       // *INDENT-OFF*
       vacuum_data_entry partial_entry { log_Gl.hdr };
       // *INDENT-ON*
+      /* Do not publish this partial block while vacuum appends its own log records. */
       log_Gl.hdr.does_block_need_vacuum = false;
 
       // can't be interrupted
       bool save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
-      vacuum_sa_run_job (thread_p, partial_entry, true, perf_tracker);
+      error_code = vacuum_sa_run_job (thread_p, partial_entry, true, perf_tracker);
       (void) logtb_set_check_interrupt (thread_p, save_check_interrupt);
+      if (error_code != NO_ERROR)
+	{
+	  /* The saved LSA and MVCC bounds are unchanged; a later run must finish this partial block. */
+	  log_Gl.hdr.does_block_need_vacuum = true;
+	  goto end;
+	}
     }
 
   /* All vacuum complete. */
@@ -1103,13 +1141,41 @@ xvacuum (THREAD_ENTRY * thread_p)
 
   vacuum_Data.is_vacuum_complete = true;
 
+end:
+  if (!vacuum_Data.is_vacuum_complete)
+    {
+      /* Persist completed/interrupted jobs, but retain unfinished blocks and partial-block header information. */
+      cursor.unload ();
+      vacuum_Data.update ();
+      vacuum_data_unload_first_and_last_page (thread_p);
+    }
+
   PERF_UTIME_TRACKER_TIME (thread_p, &perf_tracker, PSTAT_VAC_MASTER);
 
   vacuum_restore_thread (thread_p, save_type);
 
-  return NO_ERROR;
+  return error_code;
 #endif /* SA_MODE */
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/*
+ * vacuum_wakeup_master_daemon () - Wake the vacuum master daemon for OOS tests.
+ */
+int
+vacuum_wakeup_master_daemon (void)
+{
+#if defined (SERVER_MODE)
+  if (vacuum_Master_daemon == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_FAILED;
+    }
+  vacuum_Master_daemon->wakeup ();
+#endif /* SERVER_MODE */
+  return NO_ERROR;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 /*
  * xvacuum_dump - Dump the contents of vacuum
@@ -1309,16 +1375,16 @@ vacuum_boot (THREAD_ENTRY * thread_p)
       thread_p = thread_get_thread_entry_info ();
     }
 
-  /* first things first... load vacuum data and do some recovery if required */
-  error_code = vacuum_data_load_and_recover (thread_p);
+  /* load dropped files from disk first: recovering vacuum data adds the files dropped while vacuum was disabled */
+  error_code = vacuum_load_dropped_files_from_disk (thread_p);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
       return error_code;
     }
 
-  /* load dropped files from disk */
-  error_code = vacuum_load_dropped_files_from_disk (thread_p);
+  /* load vacuum data and do some recovery if required */
+  error_code = vacuum_data_load_and_recover (thread_p);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -1357,6 +1423,33 @@ vacuum_boot (THREAD_ENTRY * thread_p)
 #endif /* SERVER_MODE */
 
   vacuum_Is_booted = true;
+
+#if defined (SERVER_MODE)
+  if (FI_INSERTED (FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK))
+    {
+      const LOG_PAGEID stop_pageid = log_Gl.prior_info.prior_lsa.load ().pageid + 2 * vacuum_Data.log_block_npages;
+      const bool had_block = log_Gl.hdr.does_block_need_vacuum;
+
+      while (log_Gl.hdr.does_block_need_vacuum && log_Gl.prior_info.prior_lsa.load ().pageid < stop_pageid)
+	{
+	  const LOG_LSA before = log_Gl.prior_info.prior_lsa.load ();
+	  LOG_LSA after;
+
+	  log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+	  after = log_Gl.prior_info.prior_lsa.load ();
+	  if (LSA_EQ (&before, &after))
+	    {
+	      /* the record was not appended (e.g. no memory): stop, and fail the boot below as without a block */
+	      break;
+	    }
+	}
+      er_log_debug (ARG_FILE_LINE, "vacuum_boot: fault injection: %s, block buffer %s\n",
+		    had_block ? "the cached block was passed on" : "no cached block",
+		    vacuum_Block_data_buffer->is_empty ()? "empty" : "not empty");
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+#endif /* SERVER_MODE */
 
   return NO_ERROR;
 }
@@ -1407,6 +1500,17 @@ vacuum_stop_master (THREAD_ENTRY * thread_p)
   delete vacuum_Master_entry_manager;
   vacuum_Master_entry_manager = NULL;
 
+#if !defined (NDEBUG)
+  /* free the tracked dropped files only after the master is stopped; the master still uses it while running
+   * (e.g., vacuum_cleanup_dropped_files ()). */
+  while (vacuum_Track_dropped_files)
+    {
+      VACUUM_TRACK_DROPPED_FILES *t = vacuum_Track_dropped_files;
+      vacuum_Track_dropped_files = t->next_tracked_page;
+      free (t);
+    }
+#endif
+
   vacuum_Is_booted = false;
 }
 
@@ -1431,7 +1535,7 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
   /* Make sure all finished job queues are consumed. */
   if (vacuum_Finished_job_queue != NULL)
     {
-      vacuum_data_mark_finished (thread_p);
+      vacuum_data_mark_finished (thread_p, NULL);
       if (!vacuum_Finished_job_queue->is_empty ())
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -1448,6 +1552,13 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
 	  // consume log block buffer; we need to do this in a loop because vacuum_consume_buffer_log_blocks adds new
 	  // log entries and may generate new log blocks
 
+	  if (!vacuum_Data.is_loaded && !VPID_ISNULL (&vacuum_Data_load.vpid_first))
+	    {
+	      /* vacuum_boot loaded vacuum data, but the master fixes its first and last pages only when it first runs
+	       * after the boot. A server that stops before that (e.g. its boot fails after the log moved to a new
+	       * block) must fix them here; otherwise the blocks in the buffer are lost. */
+	      vacuum_data_load_first_and_last_page (thread_p);
+	    }
 	  if (!vacuum_Data.is_loaded)
 	    {
 	      // safe-guard check: cannot consume if data is not loaded. should never happen
@@ -1504,6 +1615,7 @@ vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID threshold_m
   HFID hfid = HFID_INITIALIZER;
   bool reusable = false;
   int object_count = 0;
+  bool deferred = false;
 
   if (worker->n_heap_objects == 0)
     {
@@ -1538,7 +1650,33 @@ vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID threshold_m
 	}
       /* Vacuum page. */
       error_code =
-	vacuum_heap_page (thread_p, page_ptr, object_count, threshold_mvccid, &hfid, &reusable, was_interrupted);
+	vacuum_heap_page (thread_p, page_ptr, object_count, threshold_mvccid, &hfid, NULL, &reusable, was_interrupted);
+      if (error_code == ER_VACUUM_OOS_LOOKUP_DEFERRED)
+	{
+	  /* The first deferral decides the block. Every page of this heap would wait for its header again, so a later
+	   * run of the block retries the whole heap. */
+	  if (!deferred)
+	    {
+	      er_stack_push ();
+	      deferred = true;
+	    }
+	  else
+	    {
+	      er_clear ();
+	    }
+	  error_code = NO_ERROR;
+	  for (page_ptr = obj_ptr;
+	       page_ptr < worker->heap_objects + worker->n_heap_objects && VFID_EQ (&page_ptr->vfid, &vfid); page_ptr++)
+	    {
+	      ;
+	    }
+	  continue;
+	}
+      if (error_code == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* Keep the incomplete block retryable in both debug and release builds. */
+	  break;
+	}
       if (error_code != NO_ERROR)
 	{
 	  vacuum_check_shutdown_interruption (thread_p, error_code);
@@ -1557,12 +1695,25 @@ vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID threshold_m
 	    }
 #endif // not DEBUG
 
-	  return error_code;
+	  break;
 	}
       /* Advance to next page. */
       page_ptr = obj_ptr;
     }
-  return NO_ERROR;
+
+  if (deferred)
+    {
+      if (error_code == NO_ERROR)
+	{
+	  er_stack_pop ();
+	  error_code = ER_VACUUM_OOS_LOOKUP_DEFERRED;
+	}
+      else
+	{
+	  er_stack_pop_and_keep_error ();
+	}
+    }
+  return error_code;
 }
 
 /*
@@ -1574,12 +1725,15 @@ vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID threshold_m
  * n_heap_objects (in)	 : Number of objects.
  * threshold_mvccid (in) : Threshold MVCCID used to vacuum.
  * hfid (in/out)         : Heap file identifier
+ * oos_files (in)	 : The heap's OOS / Internal LOB file ids when the caller holds heap pages across this call, else
+ *			   NULL (looked up here).
  * reusable (in/out)	 : True if object slots are reusable.
  * was_interrutped (in)  : True if same job was executed and interrupted.
  */
 int
 vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, int n_heap_objects,
-		  MVCCID threshold_mvccid, HFID * hfid, bool * reusable, bool was_interrupted)
+		  MVCCID threshold_mvccid, HFID * hfid, const VACUUM_HEAP_OOS_FILES * oos_files, bool * reusable,
+		  bool was_interrupted)
 {
   VACUUM_HEAP_HELPER helper;	/* Vacuum heap helper. */
   HEAP_PAGE_VACUUM_STATUS page_vacuum_status;	/* Current page vacuum status. */
@@ -1619,8 +1773,16 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
   helper.n_vacuumed = 0;
   helper.n_bulk_vacuumed = 0;
   helper.can_vacuum = VACUUM_RECORD_CANNOT_VACUUM;
-  helper.initial_home_free_space = -1;
   VFID_SET_NULL (&helper.overflow_vfid);
+  VFID_SET_NULL (&helper.oos_vfid);
+  VFID_SET_NULL (&helper.internal_lob_vfid);
+  helper.oos_files_resolved = false;
+  helper.oos_files_from_caller = (oos_files != NULL);
+  if (oos_files != NULL)
+    {
+      helper.oos_vfid = oos_files->oos_vfid;
+      helper.internal_lob_vfid = oos_files->internal_lob_vfid;
+    }
 
   /* Fix heap page. */
   if (was_interrupted)
@@ -1679,8 +1841,6 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 #if !defined (NDEBUG)
   (void) pgbuf_check_page_ptype (thread_p, helper.home_page, PAGE_HEAP);
 #endif /* !NDEBUG */
-
-  helper.initial_home_free_space = spage_get_free_space_without_saving (thread_p, helper.home_page);
 
   if (HFID_IS_NULL (hfid))
     {
@@ -1761,6 +1921,16 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 	    {
 	      pgbuf_unfix_and_init (thread_p, helper.forward_page);
 	    }
+	  if (error_code == ER_INTERRUPTED)
+	    {
+	      vacuum_check_shutdown_interruption (thread_p, error_code);
+	      goto end;
+	    }
+	  if (error_code == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* The current sysop was aborted. Leave the block incomplete so this record can be retried. */
+	      goto end;
+	    }
 	  if (error_code != NO_ERROR)
 	    {
 	      vacuum_er_log_error (VACUUM_ER_LOG_HEAP,
@@ -1778,6 +1948,11 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 		{
 		  continue;
 		}
+	    }
+	  if (helper.home_page == NULL)
+	    {
+	      /* the page was deallocated while the OOS reclaim of its record ran (vacuum_heap_commit_oos_sysop) */
+	      goto end;
 	    }
 	  break;
 
@@ -1839,6 +2014,11 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 	  /* Set page dirty. */
 	  pgbuf_set_dirty (thread_p, helper.home_page, DONT_FREE);
 
+	  /* before the removal below: its ordered fixes can release the latch, and a checkpoint can then flush the page
+	   * and write the map */
+	  assert (!HFID_IS_NULL (&helper.hfid));
+	  heap_bestspace_feedback (thread_p, &helper.hfid, helper.home_page);
+
 	  if (spage_number_of_records (helper.home_page) <= 1 && helper.reusable)
 	    {
 	      /* Try to remove page from heap. */
@@ -1864,9 +2044,6 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 
 	  if (helper.home_page != NULL)
 	    {
-	      assert (!HFID_IS_NULL (&helper.hfid));
-	      heap_add_bestpage (thread_p, &helper.hfid, helper.home_page,
-				 helper.can_vacuum == VACUUM_RECORD_REMOVE ? 0 : helper.initial_home_free_space);
 	      pgbuf_unfix_and_init (thread_p, helper.home_page);
 	    }
 	  goto end;
@@ -1930,6 +2107,9 @@ vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper
   VPID forward_vpid;		/* Forward page VPID. */
   int error_code = NO_ERROR;	/* Error code. */
   PGBUF_LATCH_CONDITION fwd_condition;	/* Condition to latch forward page for REC_RELOCATION. */
+  /* Set once the OOS file lookup released the heap pages to wait for the heap header. Its answer is then final, so a
+   * failure it absorbed does not release the pages again. */
+  bool oos_header_waited = false;
 
   /* Assert expected arguments. */
   assert (helper != NULL);
@@ -1957,18 +2137,18 @@ retry_prepare:
       assert (!HFID_IS_NULL (&helper->hfid));
 
       /* Get forward OID. */
-      helper->forward_recdes.data = (char *) &helper->forward_link;
-      helper->forward_recdes.area_size = sizeof (helper->forward_link);
+      helper->forward_recdes.data = helper->forward_area.data;
+      helper->forward_recdes.area_size = sizeof (helper->forward_area.data);
       if (spage_get_record (thread_p, helper->home_page, helper->crt_slotid, &helper->forward_recdes, COPY) !=
 	  S_SUCCESS)
 	{
 	  assert_release (false);
 	  return ER_FAILED;
 	}
-      COPY_OID (&helper->forward_oid, &helper->forward_link);
+      heap_fwd_record_get_oid (&helper->forward_recdes, &helper->forward_oid);
 
       /* Get forward page. */
-      VPID_GET_FROM_OID (&forward_vpid, &helper->forward_link);
+      VPID_GET_FROM_OID (&forward_vpid, &helper->forward_oid);
       if (helper->forward_page != NULL)
 	{
 	  VPID crt_fwd_vpid = VPID_INITIALIZER;
@@ -2054,6 +2234,19 @@ retry_prepare:
 	  assert_release (false);
 	  return error_code;
 	}
+
+      if (!oos_header_waited)
+	{
+	  error_code = vacuum_heap_prepare_oos_vfid (thread_p, helper, &oos_header_waited);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  if (oos_header_waited)
+	    {
+	      goto retry_prepare;
+	    }
+	}
       return NO_ERROR;
 
     case REC_BIGONE:
@@ -2103,8 +2296,8 @@ retry_prepare:
       assert (helper->home_page != NULL);
 
       /* Get forward OID. */
-      helper->forward_recdes.data = (char *) &helper->forward_link;
-      helper->forward_recdes.area_size = sizeof (helper->forward_link);
+      helper->forward_recdes.data = helper->forward_area.data;
+      helper->forward_recdes.area_size = sizeof (helper->forward_area.data);
       if (spage_get_record (thread_p, helper->home_page, helper->crt_slotid, &helper->forward_recdes, COPY) !=
 	  S_SUCCESS)
 	{
@@ -2112,10 +2305,10 @@ retry_prepare:
 	  return ER_FAILED;
 	}
 
-      COPY_OID (&helper->forward_oid, &helper->forward_link);
+      heap_fwd_record_get_oid (&helper->forward_recdes, &helper->forward_oid);
 
       /* Fix first overflow page (forward_page). */
-      VPID_GET_FROM_OID (&forward_vpid, &helper->forward_link);
+      VPID_GET_FROM_OID (&forward_vpid, &helper->forward_oid);
       helper->forward_page =
 	pgbuf_fix (thread_p, &forward_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
       if (helper->forward_page == NULL)
@@ -2163,6 +2356,19 @@ retry_prepare:
 	  assert_release (false);
 	  return ER_FAILED;
 	}
+
+      if (!oos_header_waited)
+	{
+	  error_code = vacuum_heap_prepare_oos_vfid (thread_p, helper, &oos_header_waited);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  if (oos_header_waited)
+	    {
+	      goto retry_prepare;
+	    }
+	}
       break;
 
     default:
@@ -2183,6 +2389,76 @@ retry_prepare:
   VACUUM_PERF_HEAP_TRACK_PREPARE (thread_p, helper);
 
   /* Success. */
+  return NO_ERROR;
+}
+
+/*
+ * vacuum_heap_prepare_oos_vfid () - Find the OOS file of the heap if the current record needs it.
+ *
+ * return		   : Error code. On a vacuum worker a failed lookup is ER_VACUUM_OOS_LOOKUP_DEFERRED, and no
+ *			     heap page is fixed.
+ * thread_p (in)	   : Thread entry.
+ * helper (in/out)	   : Vacuum heap helper. Its record is a copy and stays valid while pages are released.
+ * pages_released (out) : True if the heap pages were released and only the home page was fixed again. The caller
+ *			  restarts from the slot, because the record may have changed.
+ *
+ * heap_alloc_new_pages latches the heap header before a heap page, and page latches have no deadlock detection. So
+ * this function waits for the heap header only after it releases the heap pages.
+ */
+static int
+vacuum_heap_prepare_oos_vfid (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, bool * pages_released)
+{
+  int error_code = NO_ERROR;
+
+  *pages_released = false;
+
+  if (helper->oos_files_resolved || !heap_recdes_contains_oos (&helper->record))
+    {
+      return NO_ERROR;
+    }
+
+  if (!helper->oos_files_from_caller
+      && !heap_oos_find_both_vfids_nowait (thread_p, &helper->hfid, &helper->oos_vfid, &helper->internal_lob_vfid))
+    {
+      VACUUM_PERF_HEAP_TRACK_PREPARE (thread_p, helper);
+
+      if (helper->forward_page != NULL)
+	{
+	  pgbuf_unfix_and_init (thread_p, helper->forward_page);
+	}
+      vacuum_heap_page_log_and_reset (thread_p, helper, false, true);
+      *pages_released = true;
+
+      error_code = vacuum_oos_find_vfid_for_heap_record (thread_p, &helper->hfid, &helper->record, &helper->oos_vfid,
+							 &helper->internal_lob_vfid);
+      if (error_code != NO_ERROR)
+	{
+	  if (vacuum_is_thread_vacuum_worker (thread_p))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VACUUM_OOS_LOOKUP_DEFERRED, 6,
+		      VFID_AS_ARGS (&helper->hfid.vfid), error_code, VPID_AS_ARGS (&helper->home_vpid),
+		      helper->crt_slotid);
+	      error_code = ER_VACUUM_OOS_LOOKUP_DEFERRED;
+	    }
+	  return error_code;
+	}
+
+      helper->home_page =
+	pgbuf_fix (thread_p, &helper->home_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+      if (helper->home_page == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  vacuum_check_shutdown_interruption (thread_p, error_code);
+	  vacuum_er_log_error (VACUUM_ER_LOG_HEAP, "Failed to fix page %d|%d.", VPID_AS_ARGS (&helper->home_vpid));
+	  return error_code;
+	}
+    }
+
+  helper->oos_files_resolved = !VFID_ISNULL (&helper->oos_vfid) || !VFID_ISNULL (&helper->internal_lob_vfid);
+  if (!helper->oos_files_resolved)
+    {
+      vacuum_oos_report_missing_oos_file (&helper->hfid, &helper->record, helper->crt_slotid, helper->record_type);
+    }
   return NO_ERROR;
 }
 
@@ -2219,8 +2495,8 @@ vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_
       /* Remove insert MVCCID and prev version lsa. */
       update_record = &helper->record;
       start_p = update_record->data;
-      repid_and_flag_bits = OR_GET_MVCC_REPID_AND_FLAG (start_p);
-      mvcc_flags = (repid_and_flag_bits >> OR_MVCC_FLAG_SHIFT_BITS) & OR_MVCC_FLAG_MASK;
+      repid_and_flag_bits = OR_GET_RECORD_REPID_AND_FLAGS (start_p);
+      mvcc_flags = OR_GET_MVCC_FLAGS (start_p);
 
       /* Skip bytes up to insid_offset. */
       existing_data_p = start_p + mvcc_header_size_lookup[mvcc_flags];
@@ -2238,7 +2514,8 @@ vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_
 	}
 
       /* Clear flag for valid insert MVCCID and prev version lsa. */
-      repid_and_flag_bits &= ~((OR_MVCC_FLAG_VALID_INSID | OR_MVCC_FLAG_VALID_PREV_VERSION) << OR_MVCC_FLAG_SHIFT_BITS);
+      repid_and_flag_bits &=
+	~((OR_MVCC_FLAG_VALID_INSID | OR_MVCC_FLAG_VALID_PREV_VERSION) << OR_RECORD_FLAG_SHIFT_BITS);
       OR_PUT_INT (start_p, repid_and_flag_bits);
 
       /* Expect new_data_p != existing_data_p in most of the cases. */
@@ -2254,6 +2531,10 @@ vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_
 	  return ER_FAILED;
 	}
 
+      /* feed the forward page now: the end of the visit feeds only the home page */
+      assert (!HFID_IS_NULL (&helper->hfid));
+      heap_bestspace_feedback (thread_p, &helper->hfid, helper->forward_page);
+
       /* Since forward page was vacuumed, log it immediately. Then unfix forward page. */
       vacuum_log_vacuum_heap_page (thread_p, helper->forward_page, 1, &helper->forward_oid.slotid, &helper->can_vacuum,
 				   helper->reusable, false);
@@ -2266,6 +2547,7 @@ vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_
     case REC_BIGONE:
       /* First overflow page is required. */
       assert (helper->forward_page != NULL);
+      assert (!RECORD_HEADER_HAS_OOS (&helper->mvcc_header));
 
       /* Replace current insert MVCCID with MVCCID_ALL_VISIBLE. Header must remain the same size. */
       MVCC_SET_INSID (&helper->mvcc_header, MVCCID_ALL_VISIBLE);
@@ -2278,9 +2560,10 @@ vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_
 			       "set mvcc header (flag=%d, repid=%d, chn=%d, insid=%llu, "
 			       "delid=%llu, forward object %d|%d|%d with record of type=%d and size=%d",
 			       (int) MVCC_GET_FLAG (&helper->mvcc_header), (int) MVCC_GET_REPID (&helper->mvcc_header),
-			       MVCC_GET_CHN (&helper->mvcc_header), MVCC_GET_INSID (&helper->mvcc_header),
-			       MVCC_GET_DELID (&helper->mvcc_header), helper->home_vpid.volid, helper->home_vpid.pageid,
-			       helper->crt_slotid, REC_BIGONE, helper->record.length);
+			       MVCC_GET_CHN (&helper->mvcc_header),
+			       (unsigned long long) MVCC_GET_INSID (&helper->mvcc_header),
+			       (unsigned long long) MVCC_GET_DELID (&helper->mvcc_header), helper->home_vpid.volid,
+			       helper->home_vpid.pageid, helper->crt_slotid, REC_BIGONE, helper->record.length);
 	  return error_code;
 	}
       /* Log changes and unfix first overflow page. */
@@ -2297,8 +2580,8 @@ vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_
       assert (helper->record.type == REC_HOME);
       update_record = &helper->record;
       start_p = update_record->data;
-      repid_and_flag_bits = OR_GET_MVCC_REPID_AND_FLAG (start_p);
-      mvcc_flags = (repid_and_flag_bits >> OR_MVCC_FLAG_SHIFT_BITS) & OR_MVCC_FLAG_MASK;
+      repid_and_flag_bits = OR_GET_RECORD_REPID_AND_FLAGS (start_p);
+      mvcc_flags = OR_GET_MVCC_FLAGS (start_p);
 
       /* Skip bytes up to insid_offset */
       existing_data_p = start_p + mvcc_header_size_lookup[mvcc_flags];
@@ -2316,7 +2599,8 @@ vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_
 	}
 
       /* Clear flag for valid insert MVCCID and prev version lsa. */
-      repid_and_flag_bits &= ~((OR_MVCC_FLAG_VALID_INSID | OR_MVCC_FLAG_VALID_PREV_VERSION) << OR_MVCC_FLAG_SHIFT_BITS);
+      repid_and_flag_bits &=
+	~((OR_MVCC_FLAG_VALID_INSID | OR_MVCC_FLAG_VALID_PREV_VERSION) << OR_RECORD_FLAG_SHIFT_BITS);
       OR_PUT_INT (start_p, repid_and_flag_bits);
 
       /* Expect new_data_p != existing_data_p in most of the cases. */
@@ -2368,10 +2652,36 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper)
   assert (helper->home_page != NULL);
   assert (MVCC_IS_HEADER_DELID_VALID (&helper->mvcc_header));
 
-  if (helper->record_type == REC_RELOCATION || helper->record_type == REC_BIGONE)
+  /* Does removing this record touch more than the home page?  Two independent axes decide:
+   *
+   *   body footprint (record_type)       OOS footprint (heap_recdes_contains_oos)
+   *   ----------------------------       ----------------------------------------
+   *   REC_HOME       : home only  (1)    no OOS  : 0 extra pages
+   *   REC_RELOCATION : home + fwd  (2)   has OOS : N OOS pages (N>=1; multi-chunk -> more)
+   *   REC_BIGONE     : home + ovf  (>1)
+   *
+   *   total footprint = body + OOS  ==>  a sysop is needed iff it crosses the home page (total > 1):
+   *
+   *     record_type     OOS?   pages touched          path
+   *     -----------     ----   -------------          ---------------------------------
+   *     REC_HOME        no     home only              bulk log, NO sysop
+   *     REC_HOME        yes    home + OOS pages       one sysop   (this is `has_oos`)
+   *     REC_RELOCATION  any    home + fwd (+ OOS)     one sysop
+   *     REC_BIGONE      n/a    home + ovf chain       one sysop   (OOS must not coexist; abort below)
+   *
+   * The sysop bundles every per-page log record of a multi-page removal into one atomic unit, so a crash
+   * cannot leave it half-done (heap slot vacuumed but its OOS chunks still referenced, or vice versa).
+   * Single-page REC_HOME needs no sysop: its single log record is already atomic, so it rides the bulk
+   * path.  record_type alone is only a proxy for the footprint -- OOS is the orthogonal axis that can push
+   * an otherwise single-page REC_HOME into the sysop path. */
+  bool has_oos = ((!VFID_ISNULL (&helper->oos_vfid) || !VFID_ISNULL (&helper->internal_lob_vfid))
+		  && (helper->record_type == REC_HOME || helper->record_type == REC_RELOCATION)
+		  && heap_recdes_contains_oos (&helper->record));
+
+  if (helper->record_type == REC_RELOCATION || helper->record_type == REC_BIGONE || has_oos)
     {
-      /* HOME record of rel/big records are performed as a single operation: flush all existing vacuumed slots before
-       * starting a system op for current record */
+      /* Multi-page operations (rel/big/oos) are performed as a single operation: flush all existing
+       * vacuumed slots before starting a system op for current record */
       vacuum_heap_page_log_and_reset (thread_p, helper, false, false);
       log_sysop_start (thread_p);
     }
@@ -2416,8 +2726,7 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper)
 
       spage_vacuum_slot (thread_p, helper->forward_page, helper->forward_oid.slotid, true);
 
-      /* add candidate page into bestspace candidates */
-      heap_add_bestpage (thread_p, &helper->hfid, helper->forward_page);
+      heap_bestspace_feedback (thread_p, &helper->hfid, helper->forward_page);
 
       VACUUM_PERF_HEAP_TRACK_EXECUTE (thread_p, helper);
 
@@ -2425,10 +2734,44 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper)
       vacuum_log_redoundo_vacuum_record (thread_p, helper->forward_page, helper->forward_oid.slotid, &helper->record,
 					 true);
 
-      pgbuf_set_dirty (thread_p, helper->forward_page, FREE);
-      helper->forward_page = NULL;
+      /* Keep the forward page fixed until no abort can roll the sysop back (LOG_SYSOP_START_POSTPONE). Until then, an
+       * abort puts REC_NEWHOME back into the vacuumed slot, so no other transaction may reuse the slot; a restart undo
+       * before that record is durable also undoes every later change to the slot, which WAL keeps off the disk. */
+      pgbuf_set_dirty (thread_p, helper->forward_page, DONT_FREE);
 
-      log_sysop_commit (thread_p);
+      /* Record the OOS chains (if any) as a reclaim intent of this sysop; its commit reclaims them. */
+      if (has_oos)
+	{
+	  OID owner_oid = { helper->home_vpid.pageid, helper->crt_slotid, helper->home_vpid.volid };
+	  int oos_err = vacuum_heap_oos_log_reclaim_intent (thread_p, &helper->oos_vfid, &helper->record, &owner_oid,
+							    &helper->internal_lob_vfid);
+	  if (oos_err != NO_ERROR)
+	    {
+	      /* The caller unfixes the forward page. */
+	      log_sysop_abort (thread_p);
+	      return oos_err;
+	    }
+	}
+
+      /* report the home page now, with the slots logged before the system operation, while it is still latched: the
+       * OOS commit below releases the page before it returns, and in SA mode the commit can run a checkpoint, which
+       * flushes the page and writes the map */
+      heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
+
+      if (has_oos)
+	{
+	  /* releases the home and forward pages before the reclaim runs, then fixes the home page again */
+	  int error_code = vacuum_heap_commit_oos_sysop (thread_p, helper);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	}
+      else
+	{
+	  log_sysop_commit (thread_p);
+	  pgbuf_unfix_and_init (thread_p, helper->forward_page);
+	}
 
       VACUUM_PERF_HEAP_TRACK_LOGGING (thread_p, helper);
 
@@ -2439,6 +2782,7 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper)
       assert (helper->forward_page != NULL);
       /* Overflow first page is required. */
       assert (!VFID_ISNULL (&helper->overflow_vfid));
+      assert (!RECORD_HEADER_HAS_OOS (&helper->mvcc_header));
 
       VACUUM_PERF_HEAP_TRACK_EXECUTE (thread_p, helper);
 
@@ -2460,6 +2804,9 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper)
 
       VACUUM_PERF_HEAP_TRACK_EXECUTE (thread_p, helper);
 
+      /* as for REC_RELOCATION above */
+      heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
+
       log_sysop_commit (thread_p);
 
       VACUUM_PERF_HEAP_TRACK_LOGGING (thread_p, helper);
@@ -2468,7 +2815,40 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper)
       break;
 
     case REC_HOME:
-      helper->n_bulk_vacuumed++;
+      if (has_oos)
+	{
+	  /* OOS-bearing REC_HOME: the heap-slot removal log and the OOS reclaim intent must share the one
+	   * sysop opened above. Its commit reclaims the chains with redo-only deletes; its abort discards the
+	   * intent and undoes the slot removal, so no chunk delete is ever undone (ADR-0008, CBRD-27781). The
+	   * bulk path would split them across sysop boundaries. The slot was already cleared via
+	   * spage_vacuum_slot; commit (or abort on failure) that sysop here, mirroring the REC_RELOCATION/REC_BIGONE
+	   * cases. */
+	  pgbuf_set_dirty (thread_p, helper->home_page, DONT_FREE);
+	  vacuum_log_redoundo_vacuum_record (thread_p, helper->home_page, helper->crt_slotid, &helper->record,
+					     helper->reusable);
+
+	  OID owner_oid = { helper->home_vpid.pageid, helper->crt_slotid, helper->home_vpid.volid };
+	  int oos_err = vacuum_heap_oos_log_reclaim_intent (thread_p, &helper->oos_vfid, &helper->record, &owner_oid,
+							    &helper->internal_lob_vfid);
+	  if (oos_err != NO_ERROR)
+	    {
+	      log_sysop_abort (thread_p);
+	      return oos_err;
+	    }
+
+	  /* as for REC_RELOCATION above */
+	  heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
+
+	  int error_code = vacuum_heap_commit_oos_sysop (thread_p, helper);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	}
+      else
+	{
+	  helper->n_bulk_vacuumed++;
+	}
 
       perfmon_inc_stat (thread_p, PSTAT_HEAP_HOME_VACUUMS);
       break;
@@ -2479,11 +2859,96 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper)
       return ER_FAILED;
     }
 
-  helper->n_vacuumed++;
+  if (has_oos)
+    {
+      /* vacuum_heap_commit_oos_sysop released the home page and fixed it again. Count the records again from zero:
+       * another vacuum worker may have finished the page meanwhile (HEAP_PAGE_VACUUM_NONE), and the page vacuum status
+       * that vacuum_heap_page reads next then belongs to a page in which this worker has vacuumed nothing. */
+      helper->n_vacuumed = 0;
+    }
+  else
+    {
+      helper->n_vacuumed++;
+    }
 
   assert (helper->forward_page == NULL);
 
   VACUUM_PERF_HEAP_TRACK_EXECUTE (thread_p, helper);
+
+  return NO_ERROR;
+}
+
+/*
+ * vacuum_heap_release_record_pages () - Unfix the heap pages of the record being removed (LOG_SYSOP_RELEASE_FUNC).
+ *
+ * return	   : Void.
+ * thread_p (in)   : Thread entry.
+ * helper_arg (in) : Vacuum heap helper.
+ */
+static void
+vacuum_heap_release_record_pages (THREAD_ENTRY * thread_p, void *helper_arg)
+{
+  VACUUM_HEAP_HELPER *helper = (VACUUM_HEAP_HELPER *) helper_arg;
+
+  if (helper->forward_page != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, helper->forward_page);
+    }
+  if (helper->home_page != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, helper->home_page);
+    }
+}
+
+/*
+ * vacuum_heap_commit_oos_sysop () - Commit the sysop that removed a record with OOS values, and fix the home page
+ *				     again.
+ *
+ * return		       : Error code. On error the home page is not fixed, but the removal is final: the sysop
+ *				 committed before the home page is fixed again.
+ * thread_p (in)	       : Thread entry.
+ * helper (in)		       : Vacuum heap helper. Its home page, and its forward page if any, are fixed on entry; on
+ *				 return the forward page is not fixed, and the home page is fixed unless an error occurred
+ *				 or the page was deallocated meanwhile.
+ *
+ * The commit runs the reclaim postpone, which deletes every chunk of the record's OOS chains. The heap pages are
+ * released before it runs, as soon as LOG_SYSOP_START_POSTPONE is appended: until then an abort would write the
+ * removed slots back, so no other transaction may take them (CBRD-27858). After it no abort follows, and a restart undo
+ * before the record is durable also loses every later change to those slots, because WAL orders such a change after
+ * the record. Holding the pages through the reclaim would make every transaction that needs them wait for it,
+ * and when the home page is the heap header page, that includes every INSERT that allocates a heap page or
+ * synchronizes the best space (CBRD-28022).
+ */
+static int
+vacuum_heap_commit_oos_sysop (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper)
+{
+  int error_code = NO_ERROR;
+
+  assert (helper->home_page != NULL);
+
+  log_sysop_commit_and_release (thread_p, vacuum_heap_release_record_pages, helper);
+  assert (helper->home_page == NULL && helper->forward_page == NULL);
+
+  /* The next records of the page, and the page vacuum status, need the home page. While it was released, another
+   * vacuum worker may have removed it from the heap, if the removal emptied it: this worker reruns an interrupted
+   * block and the other one runs the block that deleted the record (heap_remove_page_on_vacuum). */
+  error_code = pgbuf_fix_if_not_deallocated (thread_p, &helper->home_vpid, PGBUF_LATCH_WRITE,
+					     PGBUF_UNCONDITIONAL_LATCH, &helper->home_page);
+  if (error_code != NO_ERROR)
+    {
+      vacuum_er_log_error (VACUUM_ER_LOG_HEAP, "Failed to fix page %d|%d.", VPID_AS_ARGS (&helper->home_vpid));
+      return error_code;
+    }
+  if (helper->home_page != NULL && pgbuf_get_page_ptype (thread_p, helper->home_page) != PAGE_HEAP)
+    {
+      /* deallocated and reused as a page of another type */
+      pgbuf_unfix_and_init (thread_p, helper->home_page);
+    }
+  if (helper->home_page == NULL)
+    {
+      vacuum_er_log_warning (VACUUM_ER_LOG_HEAP, "Heap page %d|%d was deallocated while its OOS reclaim ran.",
+			     VPID_AS_ARGS (&helper->home_vpid));
+    }
 
   return NO_ERROR;
 }
@@ -2567,16 +3032,18 @@ vacuum_heap_get_hfid_and_file_type (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER 
  * return	 : Void.
  * thread_p (in) : Thread entry.
  * helper (in)	 : Vacuum heap helper.
- * update_best_space_stat (in)	 :
- * unlatch_page (in) :
+ * update_best_space_stat (in)	 : The visit of the page ends here.
+ * unlatch_page (in) : Release the page latch.
+ *
+ * Note: the slots logged here are reported to the bestspace map when the visit ends or the latch is released. A call
+ *	 that keeps the latch comes right before a removal in a system operation (REC_RELOCATION, REC_BIGONE, or a
+ *	 REC_HOME with OOS values), which reports the page before its system operation commits. The other changes of
+ *	 the home page are reported when they are logged.
  */
 static void
 vacuum_heap_page_log_and_reset (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, bool update_best_space_stat,
 				bool unlatch_page)
 {
-  int bestspace_prev_freespace;
-  int i;
-
   assert (helper != NULL);
   assert (helper->home_page != NULL);
 
@@ -2598,20 +3065,10 @@ vacuum_heap_page_log_and_reset (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * he
 
   /* Update statistics only for home pages; We assume that fwd pages (from relocated records) are home pages for other
    * OIDs and their statistics are updated in that context */
-  if (update_best_space_stat == true && helper->initial_home_free_space != -1)
+  if (update_best_space_stat == true || unlatch_page == true)
     {
-      bestspace_prev_freespace = helper->initial_home_free_space;
-      for (i = 0; i < helper->n_bulk_vacuumed; i++)
-	{
-	  if (helper->results[i] == VACUUM_RECORD_REMOVE)
-	    {
-	      bestspace_prev_freespace = 0;
-	      break;
-	    }
-	}
-
       assert (!HFID_IS_NULL (&helper->hfid));
-      heap_add_bestpage (thread_p, &helper->hfid, helper->home_page, bestspace_prev_freespace);
+      heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
     }
 
   VACUUM_PERF_HEAP_TRACK_EXECUTE (thread_p, helper);
@@ -2804,12 +3261,12 @@ vacuum_rv_redo_vacuum_heap_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
 	  /* Remove insert MVCCID */
 	  or_mvcc_get_header (&peek_record, &rec_header);
-	  old_header_size = mvcc_header_size_lookup[MVCC_GET_FLAG (&rec_header)];
+	  old_header_size = mvcc_header_size_lookup[MVCC_GET_FLAG (&rec_header) & OR_RECORD_MVCC_FLAG_MASK];
 	  /* Clear insert MVCCID. */
 	  MVCC_CLEAR_FLAG_BITS (&rec_header, OR_MVCC_FLAG_VALID_INSID);
 	  /* Clear previous version. */
 	  MVCC_CLEAR_FLAG_BITS (&rec_header, OR_MVCC_FLAG_VALID_PREV_VERSION);
-	  new_header_size = mvcc_header_size_lookup[MVCC_GET_FLAG (&rec_header)];
+	  new_header_size = mvcc_header_size_lookup[MVCC_GET_FLAG (&rec_header) & OR_RECORD_MVCC_FLAG_MASK];
 
 	  /* Rebuild record */
 	  rebuild_record.type = peek_record.type;
@@ -3010,6 +3467,16 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
 
   if (check_shutdown ())
     {
+      /* a checkpoint still running at shutdown waits for the vacuum data pages this thread keeps fixed, and shutdown
+       * waits for that checkpoint before it stops this thread: answer their flush requests until then */
+      if (vacuum_Data.first_page != NULL)
+	{
+	  pgbuf_flush_if_requested (&thread_ref, (PAGE_PTR) vacuum_Data.first_page);
+	}
+      if (vacuum_Data.last_page != NULL)
+	{
+	  pgbuf_flush_if_requested (&thread_ref, (PAGE_PTR) vacuum_Data.last_page);
+	}
       // stop on shutdown
       return;
     }
@@ -3032,7 +3499,8 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
       /* Load vacuum data. */
       /* This was initially in boot_restart_server. However, the "commit" of boot_restart_server will complain
        * about vacuum data first and last page not being unfixed (and it will also unfix them).
-       * So, we have to load the data here (vacuum master never commits).
+       * So, the master loads the data when it first runs after the boot (vacuum master never commits), and
+       * vacuum_finalize () loads it when the server stops before that.
        */
       vacuum_data_load_first_and_last_page (&thread_ref);
 
@@ -3042,7 +3510,7 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
   pgbuf_flush_if_requested (&thread_ref, (PAGE_PTR) vacuum_Data.first_page);
   pgbuf_flush_if_requested (&thread_ref, (PAGE_PTR) vacuum_Data.last_page);
 
-  decrease_outstanding_job (m_cursor.force_data_update ());
+  decrease_outstanding_job (m_cursor.force_data_update (true));
 
   /* any vacuum block may reference a TDE-encrypted log page. Keep its metadata persistent, but do not dispatch jobs
    * until the cipher is available. The backlog is preserved and can be processed after restarting with the key. */
@@ -3135,7 +3603,7 @@ vacuum_master_task::is_cursor_entry_ready_to_vacuum () const
       // too close to end of log; let more log be appended before trying to vacuum the block
       vacuum_er_log (VACUUM_ER_LOG_JOBS,
                        "Cannot generate job for " VACUUM_LOG_DATA_ENTRY_MSG ("entry") ". "
-                       "log_Gl.append.prev_lsa.pageid = %d.",
+                       "log_Gl.append.prev_lsa.pageid = %lld.",
                        VACUUM_LOG_DATA_ENTRY_AS_ARGS (&m_cursor.get_current_entry ()),
                        (long long int) log_Gl.append.prev_lsa.load ().pageid);
       return false;
@@ -3150,6 +3618,12 @@ vacuum_master_task::is_cursor_entry_available () const
   const vacuum_data_entry &entry = m_cursor.get_current_entry ();
   if (entry.is_available ())
     {
+      if (!m_cursor.is_current_entry_due ())
+        {
+          vacuum_er_log (VACUUM_ER_LOG_JOBS, "Job for blockid = %lld waits to run again. Skip.",
+                         (long long int) entry.get_blockid ());
+          return false;
+        }
       return true;
     }
   else
@@ -3286,6 +3760,9 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
   bool vacuum_complete = false;
   bool was_interrupted = false;
   bool is_file_dropped = false;
+  bool oos_deferred = false;
+  int oos_deferral_code = NO_ERROR;	/* the first OOS deferral of the block */
+  VACUUM_OOS_DEFERRED_HEAPS oos_deferred_heaps;
 
   PERF_UTIME_TRACKER perf_tracker;
   PERF_UTIME_TRACKER job_time_tracker;
@@ -3407,8 +3884,14 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	}
 
 #if !defined (NDEBUG)
-      if (MVCC_ID_FOLLOW_OR_EQUAL (mvccid, threshold_mvccid) || MVCC_ID_PRECEDES (mvccid, data->oldest_visible_mvccid)
-	  || MVCC_ID_PRECEDES (data->newest_mvccid, mvccid))
+      /* RVOOS_NOTIFY_VACUUM carries the MVCCID of an UPDATE that committed before the postpone logged it, so it may
+       * precede the block's oldest visible MVCCID (prior_update_header_mvcc_info does not lower the oldest to it).
+       * The dropped-file check above still finds the heap dropped for it: the dropped-file MVCCID is mvcc_next_id at
+       * the drop, which follows the UPDATE's MVCCID, and dropped-file entries are cleaned up only in SA_MODE after
+       * every block is vacuumed, or by emergency_patchlog -r, after which the log has no record older than a drop. */
+      if (MVCC_ID_FOLLOW_OR_EQUAL (mvccid, threshold_mvccid)
+	  || (MVCC_ID_PRECEDES (mvccid, data->oldest_visible_mvccid)
+	      && log_record_data.rcvindex != RVOOS_NOTIFY_VACUUM) || MVCC_ID_PRECEDES (data->newest_mvccid, mvccid))
 	{
 	  /* threshold_mvccid or mvccid or block data may be invalid */
 	  assert (0);
@@ -3557,7 +4040,7 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	{
 	  /* A lob file must be deleted */
 	  (void) or_unpack_string (undo_data, &es_uri);
-	  vacuum_er_log (VACUUM_ER_LOG_WORKER, "Delete lob %s based on %lld|%d", es_uri, LSA_AS_ARGS (&rcv_lsa));
+	  vacuum_er_log (VACUUM_ER_LOG_WORKER, "Delete lobfile %s based on %lld|%d", es_uri, LSA_AS_ARGS (&rcv_lsa));
 	  if (es_delete_file (es_uri) != NO_ERROR)
 	    {
 	      er_clear ();
@@ -3567,6 +4050,35 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	      ASSERT_NO_ERROR ();
 	    }
 	  db_private_free_and_init (thread_p, es_uri);
+	}
+      else if (log_record_data.rcvindex == RVOOS_NOTIFY_VACUUM)
+	{
+	  /* A committed UPDATE dropped these OOS chains (A', ADR-0008). Vacuum reaches the record only after the
+	   * UPDATE's MVCCID precedes every active snapshot, so no reader can still reach them through the old
+	   * version. */
+	  error_code = vacuum_oos_reclaim_notified_chains (thread_p, undo_data, undo_data_size, &oos_deferred_heaps);
+	  if (vacuum_is_oos_deferral (error_code))
+	    {
+	      /* The OOS file lookup failed, or a wait timed out in the reclaim (CBRD-28377). Keep the first deferral
+	       * and finish the rest of the block, as vacuum_heap does. The end of the block leaves it for a later run,
+	       * which reclaims the deferred chains. */
+	      if (!oos_deferred)
+		{
+		  oos_deferral_code = error_code;
+		  er_stack_push ();
+		  oos_deferred = true;
+		}
+	      else
+		{
+		  er_clear ();
+		}
+	      error_code = NO_ERROR;
+	    }
+	  else if (error_code != NO_ERROR)
+	    {
+	      vacuum_check_shutdown_interruption (thread_p, error_code);
+	      goto end;
+	    }
 	}
       else
 	{
@@ -3585,17 +4097,41 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
   error_code = vacuum_heap (thread_p, worker, threshold_mvccid, was_interrupted);
   if (error_code != NO_ERROR)
     {
-      vacuum_check_shutdown_interruption (thread_p, error_code);
+      if (error_code != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  vacuum_check_shutdown_interruption (thread_p, error_code);
+	}
       goto end;
     }
   assert (worker->state == VACUUM_WORKER_STATE_EXECUTE);
   assert (!LOG_FIND_CURRENT_TDES (thread_p)->is_under_sysop ());
+
+  if (oos_deferred)
+    {
+      /* The rest of the block is done; a later run reclaims the deferred chains. */
+      goto end;
+    }
 
   perfmon_add_stat (thread_p, PSTAT_VAC_NUM_VACUUMED_LOG_PAGES, vacuum_Data.log_block_npages);
 
   vacuum_complete = true;
 
 end:
+
+  if (oos_deferred)
+    {
+      if (error_code == NO_ERROR)
+	{
+	  /* The first deferral's error is back. */
+	  er_stack_pop ();
+	  error_code = oos_deferral_code;
+	  assert (er_errid () == oos_deferral_code);
+	}
+      else
+	{
+	  er_stack_pop_and_keep_error ();
+	}
+    }
 
   assert (!LOG_FIND_CURRENT_TDES (thread_p)->is_under_sysop ());
 
@@ -3747,20 +4283,23 @@ vacuum_finished_block_vacuum (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data,
     }
   else
     {
-      /* We expect that worker job is abandoned during shutdown. But all other cases are error cases. */
+      /* Shutdown, allocation failures and deferred OOS lookups and reclaims leave the block available for a later
+       * retry. */
       int error_level =
 #if defined (SERVER_MODE)
 	thread_p->shutdown ? VACUUM_ER_LOG_WARNING : VACUUM_ER_LOG_ERROR;
 
 #if !defined (NDEBUG)
-      /* Interrupting jobs without shutdown is unacceptable. */
-      assert (thread_p->shutdown);
-      assert (vacuum_Data.shutdown_sequence.is_shutdown_requested ());
+      /* Other reasons for abandoning a worker job remain unexpected. */
+      assert (thread_p->shutdown || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY || vacuum_is_oos_deferral (er_errid ()));
+      assert (vacuum_Data.shutdown_sequence.is_shutdown_requested () || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY
+	      || vacuum_is_oos_deferral (er_errid ()));
 #endif /* !NDEBUG */
 
 #else /* !SERVER_MODE */
 	er_errid () == ER_INTERRUPTED ? VACUUM_ER_LOG_WARNING : VACUUM_ER_LOG_ERROR;
-      assert (er_errid () == ER_INTERRUPTED);
+      assert (er_errid () == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY
+	      || vacuum_is_oos_deferral (er_errid ()));
 #endif /* !SERVER_MODE */
 
       /* Vacuum will have to be re-run */
@@ -3770,8 +4309,23 @@ vacuum_finished_block_vacuum (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data,
       /* The only relevant information is in fact the updated start_lsa if it has changed. */
       if (error_level == VACUUM_ER_LOG_ERROR)
 	{
+#if defined (SERVER_MODE)
+	  if (vacuum_Data.shutdown_sequence.is_shutdown_requested ())
+	    {
+	      /* The master may have stopped, and vacuum_finalize marks the block without a schedule. */
+	      vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
+				   "Processing log block %lld is interrupted!", (long long int) data->get_blockid ());
+	    }
+	  else
+	    {
+	      /* The master logs the interruption when it schedules the next run (vacuum_retry_note_interrupted). */
+	      vacuum_er_log (VACUUM_ER_LOG_WORKER | VACUUM_ER_LOG_JOBS,
+			     "Processing log block %lld stops before its end.", (long long int) data->get_blockid ());
+	    }
+#else /* !SERVER_MODE */
 	  vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
 			       "Processing log block %lld is interrupted!", (long long int) data->get_blockid ());
+#endif /* !SERVER_MODE */
 	}
       else
 	{
@@ -4069,7 +4623,8 @@ vacuum_process_log_record (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, LOG_
     }
 
   /* We are here because the file that will be vacuumed is not dropped. */
-  if (!LOG_IS_MVCC_BTREE_OPERATION (log_record_data->rcvindex) && log_record_data->rcvindex != RVES_NOTIFY_VACUUM)
+  if (!LOG_IS_MVCC_BTREE_OPERATION (log_record_data->rcvindex) && log_record_data->rcvindex != RVES_NOTIFY_VACUUM
+      && log_record_data->rcvindex != RVOOS_NOTIFY_VACUUM)
     {
       /* No need to unpack undo data */
       return NO_ERROR;
@@ -4630,9 +5185,10 @@ vacuum_is_work_in_progress (THREAD_ENTRY * thread_p)
  *
  * return	 : The count of jobs marked as finished.
  * thread_p (in) : Thread entry.
+ * retries (in/out): When the interrupted blocks may run again, or NULL if nothing runs them again.
  */
 static int
-vacuum_data_mark_finished (THREAD_ENTRY * thread_p)
+vacuum_data_mark_finished (THREAD_ENTRY * thread_p, vacuum_retry_schedule * retries)
 {
 #define TEMP_BUFFER_SIZE VACUUM_FINISHED_JOB_QUEUE_CAPACITY
   VACUUM_LOG_BLOCKID finished_blocks[TEMP_BUFFER_SIZE];
@@ -4656,7 +5212,7 @@ vacuum_data_mark_finished (THREAD_ENTRY * thread_p)
       /* Increment consumed finished blocks. */
       vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA, "Consumed from finished job queue %lld (flags %lld).",
 		     (long long int) VACUUM_BLOCKID_WITHOUT_FLAGS (finished_blocks[n_finished_blocks]),
-		     VACUUM_BLOCKID_GET_FLAGS (finished_blocks[n_finished_blocks]));
+		     (long long int) VACUUM_BLOCKID_GET_FLAGS (finished_blocks[n_finished_blocks]));
       ++n_finished_blocks;
     }
   if (n_finished_blocks == 0)
@@ -4692,6 +5248,10 @@ vacuum_data_mark_finished (THREAD_ENTRY * thread_p)
 	    {
 	      /* Block has been vacuumed. */
 	      data->set_vacuumed ();
+	      if (retries != NULL)
+		{
+		  vacuum_retry_note_vacuumed (retries, blockid);
+		}
 
 	      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
 			     "Mark block %lld as vacuumed.", (long long int) data->get_blockid ());
@@ -4700,6 +5260,10 @@ vacuum_data_mark_finished (THREAD_ENTRY * thread_p)
 	    {
 	      /* Block was not completely vacuumed. Job was interrupted. */
 	      data->set_interrupted ();
+	      if (retries != NULL)
+		{
+		  vacuum_retry_note_interrupted (retries, blockid);
+		}
 
 	      vacuum_er_log_warning (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
 				     "Mark block %lld as interrupted.", (long long int) data->get_blockid ());
@@ -4899,7 +5463,8 @@ vacuum_data_empty_page (THREAD_ENTRY * thread_p, VACUUM_DATA_PAGE * prev_data_pa
 	{
 	  assert_release (false);
 	  vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA,
-			       "Failed to update file descriptor!!!", save_first_vpid.volid, save_first_vpid.pageid);
+			       "Failed to update file descriptor!!! first vpid %d|%d", save_first_vpid.volid,
+			       save_first_vpid.pageid);
 	  log_sysop_abort (thread_p);
 
 	  return;
@@ -5316,7 +5881,8 @@ vacuum_consume_buffer_log_blocks (THREAD_ENTRY * thread_p)
 	      page_free_data->newest_mvccid = MVCCID_NULL;
 
 	      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA,
-			     "Block %lld has no MVCC ops and is skipped (marked as vacuumed).", next_blockid);
+			     "Block %lld has no MVCC ops and is skipped (marked as vacuumed).",
+			     (long long int) next_blockid);
 	    }
 	  vacuum_Data.set_last_blockid (next_blockid);
 
@@ -5470,18 +6036,390 @@ vacuum_rv_redo_append_data_dump (FILE * fp, int length, void *data)
 /*
  * vacuum_recover_lost_block_data () - If and when server crashed, the block data buffer may have not been empty.
  *				       These blocks must be recovered by processing MVCC op log records and must be
- *				       added back to vacuum data.
+ *				       added back to vacuum data. The same is done after a normal shutdown if the
+ *				       block of the MVCC op log records cached in log header is two or more blocks
+ *				       after the last block in vacuum data. The records span many blocks if they were
+ *				       logged while vacuum was disabled.
  *
  * return	 : Error code.
  * thread_p (in) : Thread entry.
  */
+/*
+ * vacuum_last_saved_entry_oldest_mvccid () - Oldest visible MVCCID of the last entry in vacuum data.
+ *
+ * return	 : The MVCCID, or MVCCID_NULL when vacuum data has no entry.
+ * thread_p (in) : Thread entry.
+ *
+ * The last page is empty after all its entries were vacuumed while an earlier page may still hold some, so the pages
+ * are walked from the first.
+ */
+static MVCCID
+vacuum_last_saved_entry_oldest_mvccid (THREAD_ENTRY * thread_p)
+{
+  MVCCID oldest = MVCCID_NULL;
+  VACUUM_DATA_PAGE *data_page = vacuum_Data.first_page;
+  VPID next_vpid;
+
+  while (data_page != NULL)
+    {
+      if (data_page->index_free > 0)
+	{
+	  oldest = data_page->data[data_page->index_free - 1].oldest_visible_mvccid;
+	}
+      VPID_COPY (&next_vpid, &data_page->next_page);
+      vacuum_unfix_data_page (thread_p, data_page);
+      if (VPID_ISNULL (&next_vpid))
+	{
+	  break;
+	}
+      data_page = vacuum_fix_data_page (thread_p, &next_vpid);
+      if (data_page == NULL)
+	{
+	  /* Keep what was found; the caller only uses it to keep the rebuilt entries ordered. */
+	  ASSERT_ERROR ();
+	  er_clear ();
+	  break;
+	}
+    }
+  return oldest;
+}
+
+/*
+ * vacuum_data_newest_mvccid () - Newest MVCCID of all entries in vacuum data.
+ *
+ * return	 : The MVCCID, or MVCCID_NULL when vacuum data has no entry.
+ * thread_p (in) : Thread entry.
+ */
+static MVCCID
+vacuum_data_newest_mvccid (THREAD_ENTRY * thread_p)
+{
+  MVCCID newest = MVCCID_NULL;
+  VACUUM_DATA_PAGE *data_page = vacuum_Data.first_page;
+  VPID next_vpid;
+  INT16 i;
+
+  while (data_page != NULL)
+    {
+      for (i = 0; i < data_page->index_free; i++)
+	{
+	  if (newest == MVCCID_NULL || MVCC_ID_PRECEDES (newest, data_page->data[i].newest_mvccid))
+	    {
+	      newest = data_page->data[i].newest_mvccid;
+	    }
+	}
+      VPID_COPY (&next_vpid, &data_page->next_page);
+      vacuum_unfix_data_page (thread_p, data_page);
+      if (VPID_ISNULL (&next_vpid))
+	{
+	  break;
+	}
+      data_page = vacuum_fix_data_page (thread_p, &next_vpid);
+      if (data_page == NULL)
+	{
+	  ASSERT_ERROR ();
+	  er_clear ();
+	  break;
+	}
+    }
+  return newest;
+}
+
+/*
+ * vacuum_collect_dropped_files_in_log () - Find the files dropped in the log that is not in vacuum data yet and keep
+ *					    them in vacuum_Recovered_dropped_files.
+ *
+ * return	       : Error code.
+ * thread_p (in)       : Thread entry.
+ * first_blockid (in)  : First log block that is not in vacuum data.
+ *
+ * While vacuum is disabled, a dropped file is not added to the dropped files list (vacuum_rv_notify_dropped_file), so
+ * its pages can be reused by another file while the blocks with its records are recovered here. Vacuum would then
+ * process those records on the pages of the new file. The dropped files are found by walking the log forward:
+ *   - a committed drop is the run postpone (LOG_SYSOP_END_LOGICAL_RUN_POSTPONE) of a RVVAC_NOTIFY_DROPPED_FILE
+ *     postpone;
+ *   - a rolled-back create is the compensate (LOG_SYSOP_END_LOGICAL_COMPENSATE) of a RVVAC_NOTIFY_DROPPED_FILE undo;
+ *     the compensate LSA is the previous LSA in transaction of the undone record (log_rollback).
+ * The MVCCID of a dropped file is one after the newest MVCCID logged before the drop. Every record of the dropped file
+ * was logged before the drop (the drop waits for the other transactions on the file), so its MVCCID precedes. The
+ * MVCCID of the next ID at recovery time is not used: the records of a new file that got the same VFID would be
+ * taken as dropped.
+ * The postpone record of a committed drop can precede the first block that vacuum still needs, and the archive with it
+ * can be removed already (vacuum_min_log_pageid_to_keep). Such a drop is skipped without reading the postpone record:
+ * every record of the file precedes it, so they are all in blocks vacuumed already.
+ */
+static int
+vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID first_blockid)
+{
+  char log_page_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  char aux_page_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  LOG_PAGE *log_page_p = (LOG_PAGE *) PTR_ALIGN (log_page_buf, MAX_ALIGNMENT);
+  LOG_PAGE *aux_page_p = (LOG_PAGE *) PTR_ALIGN (aux_page_buf, MAX_ALIGNMENT);
+  LOG_LSA log_lsa, copy_lsa;
+  LOG_LSA end_lsa = log_Gl.hdr.append_lsa;
+  LOG_RECORD_HEADER log_rec_header;
+  VACUUM_DROPPED_FILES_RCV_DATA rcv_data;
+  VACUUM_DROPPED_FILE dropped_file;
+  MVCCID newest_mvccid;
+  MVCCID mvccid;
+  LOG_PAGEID keep_from_pageid;
+  int error_code = NO_ERROR;
+  struct created_file
+  {
+    TRANID trid;
+    LOG_LSA prev_tranlsa;
+    VFID vfid;
+  };
+  // *INDENT-OFF*
+  std::vector<created_file> created_files;
+  // *INDENT-ON*
+
+  newest_mvccid = vacuum_data_newest_mvccid (thread_p);
+  /* the log before this page is not kept for vacuum (vacuum_update_keep_from_log_pageid) */
+  if (vacuum_is_empty ())
+    {
+      keep_from_pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (first_blockid);
+    }
+  else
+    {
+      keep_from_pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.get_first_blockid ());
+    }
+
+  /* Find the first log record of the first block. */
+  log_lsa.pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (first_blockid);
+  log_lsa.offset = 0;
+  while (true)
+    {
+      if (log_lsa.pageid > end_lsa.pageid)
+	{
+	  return NO_ERROR;
+	}
+      error_code = logpb_fetch_page (thread_p, &log_lsa, LOG_CS_SAFE_READER, log_page_p);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  return error_code;
+	}
+      if (log_page_p->hdr.offset != NULL_OFFSET)
+	{
+	  log_lsa.offset = log_page_p->hdr.offset;
+	  break;
+	}
+      log_lsa.pageid++;
+    }
+
+  while (!LSA_ISNULL (&log_lsa) && LSA_LT (&log_lsa, &end_lsa))
+    {
+      if (log_page_p->hdr.logical_pageid != log_lsa.pageid)
+	{
+	  error_code = logpb_fetch_page (thread_p, &log_lsa, LOG_CS_SAFE_READER, log_page_p);
+	  if (error_code != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error_code;
+	    }
+	}
+      log_rec_header = *LOG_GET_LOG_RECORD_HEADER (log_page_p, &log_lsa);
+      copy_lsa = log_lsa;
+      LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), &copy_lsa, log_page_p);
+
+      mvccid = MVCCID_NULL;
+      VFID_SET_NULL (&dropped_file.vfid);
+      switch (log_rec_header.type)
+	{
+	case LOG_MVCC_UNDO_DATA:
+	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_MVCC_UNDO), &copy_lsa, log_page_p);
+	  mvccid = ((LOG_REC_MVCC_UNDO *) (log_page_p->area + copy_lsa.offset))->mvccid;
+	  break;
+
+	case LOG_MVCC_UNDOREDO_DATA:
+	case LOG_MVCC_DIFF_UNDOREDO_DATA:
+	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_MVCC_UNDOREDO), &copy_lsa, log_page_p);
+	  mvccid = ((LOG_REC_MVCC_UNDOREDO *) (log_page_p->area + copy_lsa.offset))->mvccid;
+	  break;
+
+	case LOG_MVCC_REDO_DATA:
+	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_MVCC_REDO), &copy_lsa, log_page_p);
+	  mvccid = ((LOG_REC_MVCC_REDO *) (log_page_p->area + copy_lsa.offset))->mvccid;
+	  break;
+
+	case LOG_UNDO_DATA:
+	  {
+	    LOG_REC_UNDO undo;
+
+	    LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_UNDO), &copy_lsa, log_page_p);
+	    undo = *(LOG_REC_UNDO *) (log_page_p->area + copy_lsa.offset);
+	    if (undo.data.rcvindex == RVVAC_NOTIFY_DROPPED_FILE)
+	      {
+		/* a created file; dropped if this record is undone */
+		assert (!ZIP_CHECK (undo.length) && undo.length == (int) sizeof (rcv_data));
+		LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_UNDO), &copy_lsa, log_page_p);
+		logpb_copy_from_log (thread_p, (char *) &rcv_data, sizeof (rcv_data), &copy_lsa, log_page_p);
+		/* *INDENT-OFF* */
+		created_files.push_back ({log_rec_header.trid, log_rec_header.prev_tranlsa, rcv_data.vfid});
+		/* *INDENT-ON* */
+	      }
+	  }
+	  break;
+
+	case LOG_SYSOP_END:
+	  {
+	    LOG_REC_SYSOP_END sysop_end;
+
+	    LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_SYSOP_END), &copy_lsa, log_page_p);
+	    sysop_end = *(LOG_REC_SYSOP_END *) (log_page_p->area + copy_lsa.offset);
+	    if (sysop_end.type == LOG_SYSOP_END_LOGICAL_MVCC_UNDO)
+	      {
+		mvccid = sysop_end.mvcc_undo.mvccid;
+	      }
+	    else if (sysop_end.type == LOG_SYSOP_END_LOGICAL_RUN_POSTPONE)
+	      {
+		/* read the postpone record that was run */
+		LOG_REC_REDO redo;
+		LOG_RECORD_HEADER posp_header;
+
+		copy_lsa = sysop_end.run_postpone.postpone_lsa;
+		if (copy_lsa.pageid < keep_from_pageid)
+		  {
+		    /* the records of the file, if dropped, are all vacuumed and the postpone log may be removed */
+		    break;
+		  }
+		error_code = logpb_fetch_page (thread_p, &copy_lsa, LOG_CS_SAFE_READER, aux_page_p);
+		if (error_code != NO_ERROR)
+		  {
+		    ASSERT_ERROR ();
+		    return error_code;
+		  }
+		posp_header = *LOG_GET_LOG_RECORD_HEADER (aux_page_p, &copy_lsa);
+		if (posp_header.type != LOG_POSTPONE)
+		  {
+		    assert (false);
+		    break;
+		  }
+		LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), &copy_lsa, aux_page_p);
+		LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_REDO), &copy_lsa, aux_page_p);
+		redo = *(LOG_REC_REDO *) (aux_page_p->area + copy_lsa.offset);
+		if (redo.data.rcvindex == RVVAC_NOTIFY_DROPPED_FILE)
+		  {
+		    assert (!ZIP_CHECK (redo.length) && redo.length == (int) sizeof (rcv_data));
+		    LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_REDO), &copy_lsa, aux_page_p);
+		    logpb_copy_from_log (thread_p, (char *) &rcv_data, sizeof (rcv_data), &copy_lsa, aux_page_p);
+		    dropped_file.vfid = rcv_data.vfid;
+		  }
+	      }
+	    else if (sysop_end.type == LOG_SYSOP_END_LOGICAL_COMPENSATE)
+	      {
+		for (size_t i = 0; i < created_files.size (); i++)
+		  {
+		    if (created_files[i].trid == log_rec_header.trid
+			&& LSA_EQ (&created_files[i].prev_tranlsa, &sysop_end.compensate_lsa))
+		      {
+			dropped_file.vfid = created_files[i].vfid;
+			created_files.erase (created_files.begin () + i);
+			break;
+		      }
+		  }
+	      }
+	  }
+	  break;
+
+	default:
+	  break;
+	}
+
+      if (MVCCID_IS_VALID (mvccid) && (newest_mvccid == MVCCID_NULL || MVCC_ID_PRECEDES (newest_mvccid, mvccid)))
+	{
+	  newest_mvccid = mvccid;
+	}
+      if (!VFID_ISNULL (&dropped_file.vfid) && MVCCID_IS_VALID (newest_mvccid))
+	{
+	  /* with no MVCCID logged before, no record of the file can be vacuumed */
+	  dropped_file.mvccid = newest_mvccid;
+	  MVCCID_FORWARD (dropped_file.mvccid);
+	  vacuum_Recovered_dropped_files.push_back (dropped_file);
+	  vacuum_er_log (VACUUM_ER_LOG_DROPPED_FILES | VACUUM_ER_LOG_RECOVERY,
+			 "found dropped file %d|%d at lsa %lld|%d, mvccid = %llu", VFID_AS_ARGS (&dropped_file.vfid),
+			 LSA_AS_ARGS (&log_lsa), (unsigned long long int) dropped_file.mvccid);
+	}
+
+      log_lsa = log_rec_header.forw_lsa;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * vacuum_add_recovered_dropped_files () - Add the files found by vacuum_collect_dropped_files_in_log () to the dropped
+ *					   files list. An entry already newer in the list is kept.
+ *
+ * return	 : Error code.
+ * thread_p (in) : Thread entry.
+ */
+static int
+vacuum_add_recovered_dropped_files (THREAD_ENTRY * thread_p)
+{
+  int error_code = NO_ERROR;
+  bool is_newer_in_list;
+  MVCCID prev_mvccid;
+  bool claimed_worker = false;
+  int save_tran_index = NULL_TRAN_INDEX;
+
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+
+  // *INDENT-OFF*
+  for (VACUUM_DROPPED_FILE &dropped_file : vacuum_Recovered_dropped_files)
+    {
+      /* the entry in list is not older if the MVCCID before this one precedes it */
+      assert (MVCC_ID_PRECEDES (MVCCID_FIRST, dropped_file.mvccid));
+      prev_mvccid = dropped_file.mvccid - 1;
+      error_code = vacuum_find_dropped_file (thread_p, &is_newer_in_list, &dropped_file.vfid, prev_mvccid);
+      if (error_code != NO_ERROR)
+	{
+	  break;
+	}
+      if (is_newer_in_list)
+	{
+	  continue;
+	}
+
+      if (!claimed_worker && thread_p->get_system_tdes () == NULL)
+	{
+	  /* the boot thread runs as the system transaction that cannot start a system operation; borrow a system
+	   * worker transaction like the vacuum threads do */
+	  save_tran_index = thread_p->tran_index;
+	  thread_p->claim_system_worker ();
+	  claimed_worker = true;
+	}
+
+      log_sysop_start (thread_p);
+      error_code = vacuum_add_dropped_file (thread_p, &dropped_file.vfid, dropped_file.mvccid);
+      if (error_code != NO_ERROR)
+	{
+	  log_sysop_abort (thread_p);
+	  break;
+	}
+      log_sysop_commit (thread_p);
+    }
+  // *INDENT-ON*
+
+  if (claimed_worker)
+    {
+      thread_p->retire_system_worker ();
+      thread_p->tran_index = save_tran_index;
+    }
+
+  vacuum_Recovered_dropped_files.clear ();
+  return error_code;
+}
+
 static int
 vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 {
   int error_code = NO_ERROR;
   char log_page_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
   LOG_LSA log_lsa;
-  LOG_RECORD_HEADER log_rec_header;
   LOG_PAGE *log_page_p = NULL;
   LOG_PAGEID stop_at_pageid;
   VACUUM_DATA_ENTRY data;
@@ -5490,6 +6428,11 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
   MVCCID mvccid;
   VACUUM_LOG_BLOCKID crt_blockid;
   LOG_LSA mvcc_op_log_lsa = LSA_INITIALIZER;
+  MVCCID current_block_oldest_visible_mvccid = MVCCID_NULL;
+  MVCCID current_block_newest_mvccid = MVCCID_NULL;
+  bool restore_log_header = false;
+  MVCCID notify_oldest_floor = MVCCID_NULL;
+  MVCCID global_oldest_visible = MVCCID_NULL;
 
   vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
 		 "vacuum_recover_lost_block_data, lsa = %lld|%d, global_oldest_visible_mvccid = %llu",
@@ -5497,10 +6440,23 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 		 (unsigned long long int) log_Gl.mvcc_table.get_global_oldest_visible ());
   if (LSA_ISNULL (&vacuum_Data.recovery_lsa))
     {
-      /* No recovery was done. */
-      return NO_ERROR;
+      /* No recovery was done. The MVCC op log records that are not in vacuum data yet are those cached in log header.
+       * They normally fit in one block, which is handed to vacuum data once the log moves to the next block. But while
+       * vacuum is disabled, no block is handed over and the cache keeps growing over many blocks. A single entry made
+       * from the cache would vacuum only the last block, so split the records into blocks here, the same way as after
+       * a crash. If the cached block is next to the last block in vacuum data, all records are in that one block.
+       * The cached block can also be two blocks after the last block with vacuum enabled, when the last block was
+       * moved forward on empty vacuum data (vacuum_consume_buffer_log_blocks). Then the walk finds only the cached
+       * block.
+       * The walk reads the log, so it is skipped when the TDE key is not loaded: the log pages of encrypted tables
+       * cannot be read then, and the server must still start (vacuum dispatches no job until the key is loaded).
+       * Then the cache stays in log header as before. */
+      if (!log_Gl.hdr.does_block_need_vacuum || !tde_is_loaded ()
+	  || vacuum_get_log_blockid (log_Gl.hdr.mvcc_op_log_lsa.pageid) <= vacuum_Data.get_last_blockid () + 1)
+	{
+	  return NO_ERROR;
+	}
     }
-  /* Recovery was done. */
 
   /* Initialize log_page_p. */
   log_page_p = (LOG_PAGE *) PTR_ALIGN (log_page_buf, MAX_ALIGNMENT);
@@ -5513,70 +6469,15 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
       vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY, "%s",
 		     "vacuum_recover_lost_block_data, log_Gl.hdr.mvcc_op_log_lsa is null ");
 
-      LSA_COPY (&log_lsa, &vacuum_Data.recovery_lsa);
       /* todo: Find a better stopping point for this!! */
       /* Stop search if search reaches blocks already in vacuum data. */
       stop_at_pageid = VACUUM_LAST_LOG_PAGEID_IN_BLOCK (vacuum_Data.get_last_blockid ());
-      while (log_lsa.pageid > stop_at_pageid)
+      error_code = vacuum_find_last_mvcc_op_log_lsa (thread_p, &vacuum_Data.recovery_lsa, stop_at_pageid,
+						     LOG_CS_SAFE_READER, &mvcc_op_log_lsa);
+      if (error_code != NO_ERROR)
 	{
-	  if (log_page_p->hdr.logical_pageid != log_lsa.pageid)
-	    {
-	      /* Get log page. */
-	      error_code = logpb_fetch_page (thread_p, &log_lsa, LOG_CS_SAFE_READER, log_page_p);
-	      if (error_code != NO_ERROR)
-		{
-		  ASSERT_ERROR ();
-		  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
-		  return ER_FAILED;
-		}
-	    }
-	  log_rec_header = *LOG_GET_LOG_RECORD_HEADER (log_page_p, &log_lsa);
-	  if (log_rec_header.type == LOG_MVCC_UNDO_DATA || log_rec_header.type == LOG_MVCC_UNDOREDO_DATA
-	      || log_rec_header.type == LOG_MVCC_DIFF_UNDOREDO_DATA)
-	    {
-	      LSA_COPY (&mvcc_op_log_lsa, &log_lsa);
-	      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
-			     "vacuum_recover_lost_block_data, found mvcc op at lsa = %lld|%d ",
-			     LSA_AS_ARGS (&mvcc_op_log_lsa));
-	      break;
-	    }
-	  else if (log_rec_header.type == LOG_SYSOP_END)
-	    {
-	      /* we need to check if it is a logical MVCC undo */
-	      LOG_REC_SYSOP_END *sysop_end = NULL;
-	      LOG_LSA copy_lsa = log_lsa;
-
-	      LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), &copy_lsa, log_page_p);
-	      LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_SYSOP_END), &copy_lsa, log_page_p);
-	      sysop_end = (LOG_REC_SYSOP_END *) (log_page_p->area + copy_lsa.offset);
-	      if (sysop_end->type == LOG_SYSOP_END_LOGICAL_MVCC_UNDO)
-		{
-		  LSA_COPY (&mvcc_op_log_lsa, &log_lsa);
-		  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
-				 "vacuum_recover_lost_block_data, found mvcc op at lsa = %lld|%d ",
-				 LSA_AS_ARGS (&mvcc_op_log_lsa));
-		  break;
-		}
-	    }
-	  else if (log_rec_header.type == LOG_REDO_DATA)
-	    {
-	      /* is vacuum complete? */
-	      LOG_REC_REDO *redo = NULL;
-	      LOG_LSA copy_lsa = log_lsa;
-
-	      LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), &copy_lsa, log_page_p);
-	      LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_REDO), &copy_lsa, log_page_p);
-	      redo = (LOG_REC_REDO *) (log_page_p->area + copy_lsa.offset);
-	      if (redo->data.rcvindex == RVVAC_COMPLETE)
-		{
-		  /* stop looking */
-		  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY, "%s",
-				 "vacuum_recover_lost_block_data, complete vacuum ");
-		  break;
-		}
-	    }
-
-	  LSA_COPY (&log_lsa, &log_rec_header.back_lsa);
+	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
+	  return ER_FAILED;
 	}
       if (LSA_ISNULL (&mvcc_op_log_lsa))
 	{
@@ -5621,6 +6522,8 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
    * if a block + 1 MVCCID is smaller than all MVCCID's in block, then it must have been active (and probably suspended)
    * while block was logged. therefore, we must keep it. */
   data.oldest_visible_mvccid = MVCCID_NULL;
+  notify_oldest_floor = vacuum_last_saved_entry_oldest_mvccid (thread_p);
+  global_oldest_visible = log_Gl.mvcc_table.get_global_oldest_visible ();
   while (crt_blockid > vacuum_Data.get_last_blockid ())
     {
       /* Stop recovering this block when previous block is reached. */
@@ -5652,8 +6555,22 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
 	      return error_code;
 	    }
-	  /* Update oldest/newest MVCCID. */
-	  if (data.oldest_visible_mvccid == MVCCID_NULL || MVCC_ID_PRECEDES (mvccid, data.oldest_visible_mvccid))
+	  /* Update oldest/newest MVCCID. A notify's MVCCID may precede the block's oldest visible MVCCID at run time
+	   * (see vacuum_process_log_block), so it does not lower the oldest. When it is the first record seen, the
+	   * oldest starts at the oldest of the last saved entry if that is newer. The run-time oldest of this block was
+	   * not older than that entry's, so the entries stay ordered and the oldest does not pass its run-time value. */
+	  if (dummy_log_data.rcvindex == RVOOS_NOTIFY_VACUUM)
+	    {
+	      if (data.oldest_visible_mvccid == MVCCID_NULL)
+		{
+		  data.oldest_visible_mvccid = mvccid;
+		  if (MVCCID_IS_VALID (notify_oldest_floor) && MVCC_ID_PRECEDES (mvccid, notify_oldest_floor))
+		    {
+		      data.oldest_visible_mvccid = notify_oldest_floor;
+		    }
+		}
+	    }
+	  else if (data.oldest_visible_mvccid == MVCCID_NULL || MVCC_ID_PRECEDES (mvccid, data.oldest_visible_mvccid))
 	    {
 	      data.oldest_visible_mvccid = mvccid;
 	    }
@@ -5664,19 +6581,25 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 	  LSA_COPY (&log_lsa, &vacuum_info.prev_mvcc_op_log_lsa);
 	}
 
-      if (data.blockid == vacuum_get_log_blockid (log_Gl.prior_info.prior_lsa.pageid))
+      /* A transaction restored in the 2PC prepared state is active again, and the global oldest visible MVCCID is not
+       * newer than its MVCCID. Its records may be in an earlier block, so the MVCCIDs of this block do not show it,
+       * but it was active when this block was logged: the run-time oldest of the block was not newer than it either.
+       * Bounding by the global oldest keeps the entries ordered: the oldest of the last saved entry was not newer than
+       * the global oldest when that block was logged, and the global oldest now is not older than that. A transaction
+       * restored here was active then, so its MVCCID was not older than that global oldest, or it started later, with a
+       * newer MVCCID. vacuum_verify_vacuum_data_debug () checks the same for the saved entries. */
+      if (MVCCID_IS_VALID (global_oldest_visible)
+	  && MVCC_ID_PRECEDES (global_oldest_visible, data.oldest_visible_mvccid))
 	{
-	  log_Gl.hdr.oldest_visible_mvccid = data.oldest_visible_mvccid;
-	  log_Gl.hdr.newest_block_mvccid = data.newest_mvccid;
-	  log_Gl.hdr.does_block_need_vacuum = true;
-	  log_Gl.hdr.mvcc_op_log_lsa = mvcc_op_log_lsa;
+	  data.oldest_visible_mvccid = global_oldest_visible;
+	}
 
-	  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
-			 "Restore log global cached info: \n\t mvcc_op_log_lsa = %lld|%d \n"
-			 "\t oldest_visible_mvccid = %llu \n\t newest_block_mvccid = %llu ",
-			 LSA_AS_ARGS (&log_Gl.hdr.mvcc_op_log_lsa),
-			 (unsigned long long int) log_Gl.hdr.oldest_visible_mvccid,
-			 (unsigned long long int) log_Gl.hdr.newest_block_mvccid);
+      if (data.blockid == vacuum_get_log_blockid (log_Gl.prior_info.prior_lsa.load ().pageid))
+	{
+	  /* restored to log header after the older blocks are produced */
+	  current_block_oldest_visible_mvccid = data.oldest_visible_mvccid;
+	  current_block_newest_mvccid = data.newest_mvccid;
+	  restore_log_header = true;
 	}
       else
 	{
@@ -5686,17 +6609,63 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
       crt_blockid = vacuum_get_log_blockid (log_lsa.pageid);
     }
 
-  /* Produce recovered blocks. */
+  /* Records of the recovered blocks may belong to files dropped while vacuum was disabled. */
+  error_code = vacuum_collect_dropped_files_in_log (thread_p, vacuum_Data.get_last_blockid () + 1);
+  if (error_code != NO_ERROR)
+    {
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
+      return error_code;
+    }
+  /* Add them before producing the blocks. The next restart looks for dropped files only after the last block in vacuum
+   * data, so once a recovered block is logged into vacuum data, the dropped files must already be logged before it. If
+   * the server stops between the two, the next restart finds the files again and keeps the entries already added. */
+  error_code = vacuum_add_recovered_dropped_files (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
+      return error_code;
+    }
+
+  /* Produce recovered blocks, oldest first. There can be more blocks than the buffer holds (vacuum was disabled for
+   * long), so consume the buffer into vacuum data whenever it is full. The log header is restored only afterwards:
+   * if it held the current block while consuming, a log block change could produce that block ahead of older ones. */
+  thread_type tt;
+  vacuum_convert_thread_to_master (thread_p, tt);
   while (!vacuum_block_data_buffer_stack.empty ())
     {
-      vacuum_Block_data_buffer->produce (vacuum_block_data_buffer_stack.top ());
-      vacuum_block_data_buffer_stack.pop ();
+      if (vacuum_Block_data_buffer->produce (vacuum_block_data_buffer_stack.top ()))
+	{
+	  vacuum_block_data_buffer_stack.pop ();
+	  continue;
+	}
+      /* the buffer is full */
+      error_code = vacuum_consume_buffer_log_blocks (thread_p);
+      if (error_code != NO_ERROR)
+	{
+	  break;
+	}
+    }
+
+  if (error_code == NO_ERROR && restore_log_header)
+    {
+      log_Gl.hdr.oldest_visible_mvccid = current_block_oldest_visible_mvccid;
+      log_Gl.hdr.newest_block_mvccid = current_block_newest_mvccid;
+      log_Gl.hdr.does_block_need_vacuum = true;
+      log_Gl.hdr.mvcc_op_log_lsa = mvcc_op_log_lsa;
+
+      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
+		     "Restore log global cached info: \n\t mvcc_op_log_lsa = %lld|%d \n"
+		     "\t oldest_visible_mvccid = %llu \n\t newest_block_mvccid = %llu ",
+		     LSA_AS_ARGS (&log_Gl.hdr.mvcc_op_log_lsa),
+		     (unsigned long long int) log_Gl.hdr.oldest_visible_mvccid,
+		     (unsigned long long int) log_Gl.hdr.newest_block_mvccid);
     }
 
   /* Consume recovered blocks. */
-  thread_type tt;
-  vacuum_convert_thread_to_master (thread_p, tt);
-  error_code = vacuum_consume_buffer_log_blocks (thread_p);
+  if (error_code == NO_ERROR)
+    {
+      error_code = vacuum_consume_buffer_log_blocks (thread_p);
+    }
   if (error_code != NO_ERROR)
     {
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
@@ -6137,10 +7106,7 @@ vacuum_log_add_dropped_file (THREAD_ENTRY * thread_p, const VFID * vfid, const O
   LOG_DATA_ADDR addr;
   VACUUM_DROPPED_FILES_RCV_DATA rcv_data;
 
-  if (prm_get_bool_value (PRM_ID_DISABLE_VACUUM))
-    {
-      return;
-    }
+  /* logged even when vacuum is disabled: vacuum_rv_notify_dropped_file () also ends the bestspace lifetime */
 
   vacuum_er_log (VACUUM_ER_LOG_DROPPED_FILES, "Append %s log from dropped file %d|%d.",
 		 pospone_or_undo ? "postpone" : "undo", vfid->volid, vfid->fileid);
@@ -6310,7 +7276,7 @@ vacuum_rv_replace_dropped_file (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
       /* Error! */
       vacuum_er_log_error (VACUUM_ER_LOG_DROPPED_FILES | VACUUM_ER_LOG_RECOVERY,
 			   "Dropped files recovery error: expected to "
-			   "find vfid %d|%d at position %d and found %d|%d with MVCCID=%d. "
+			   "find vfid %d|%d at position %d and found %d|%d with MVCCID=%llu. "
 			   "Page is %d|%d at lsa %lld|%d. ", VFID_AS_ARGS (&dropped_file->vfid), position,
 			   VFID_AS_ARGS (&page->dropped_files[position].vfid),
 			   (unsigned long long) page->dropped_files[position].mvccid,
@@ -6370,7 +7336,8 @@ vacuum_notify_all_workers_dropped_file (const VFID & vfid_dropped, MVCCID mvccid
 
   vacuum_er_log (VACUUM_ER_LOG_DROPPED_FILES,
 		 "Added dropped file - vfid=%d|%d, mvccid=%llu - "
-		 "Wait for all workers to see my_version=%d", VFID_AS_ARGS (&vfid_dropped), mvccid, my_version);
+		 "Wait for all workers to see my_version=%d", VFID_AS_ARGS (&vfid_dropped),
+		 (unsigned long long int) mvccid, my_version);
 
   /* Wait until all workers have been notified of this change */
   for (workers_min_version = vacuum_get_worker_min_dropped_files_version ();
@@ -6408,36 +7375,80 @@ vacuum_rv_notify_dropped_file (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   OID *class_oid;
   MVCCID mvccid;
   VACUUM_DROPPED_FILES_RCV_DATA *rcv_data;
+  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
 
-  /* Copy VFID from current log recovery data but set MVCCID at this point. We will use the log_Gl.hdr.mvcc_next_id as
-   * borderline to distinguish this file from newer files. 1. All changes on this file must be done by transaction that
-   * have already committed which means their MVCCID will be less than current log_Gl.hdr.mvcc_next_id. 2. All changes
-   * on a new file that reused VFID must be done by transaction that start after this call, which means their MVCCID's
-   * will be at least equal to current log_Gl.hdr.mvcc_next_id. */
-
-  mvccid = ATOMIC_LOAD_64 (&log_Gl.hdr.mvcc_next_id);
-
-  /* Add dropped file to current list */
   rcv_data = (VACUUM_DROPPED_FILES_RCV_DATA *) rcv->data;
-  error = vacuum_add_dropped_file (thread_p, &rcv_data->vfid, mvccid);
-  if (error != NO_ERROR)
+
+  /* With vacuum disabled there is no dropped-files list and no worker to synchronize with; only the cache cleanup
+   * below applies. */
+  if (!prm_get_bool_value (PRM_ID_DISABLE_VACUUM))
     {
-      return error;
+      /* Copy VFID from current log recovery data but set MVCCID at this point. We will use the log_Gl.hdr.mvcc_next_id
+       * as borderline to distinguish this file from newer files. 1. All changes on this file must be done by
+       * transaction that have already committed which means their MVCCID will be less than current
+       * log_Gl.hdr.mvcc_next_id. 2. All changes on a new file that reused VFID must be done by transaction that start
+       * after this call, which means their MVCCID's will be at least equal to current log_Gl.hdr.mvcc_next_id. */
+
+      mvccid = ATOMIC_LOAD_64 (&log_Gl.hdr.mvcc_next_id);
+
+      /* Add dropped file to current list */
+      error = vacuum_add_dropped_file (thread_p, &rcv_data->vfid, mvccid);
+      if (error != NO_ERROR)
+	{
+	  /* workers were not notified, so destroying the bestspace here would reintroduce the use-after-free. The file
+	   * is destroyed anyway (the postpone's error is ignored): stop the bestspace upkeep on this heap for good */
+	  vacuum_er_log_error (VACUUM_ER_LOG_DROPPED_FILES,
+			       "failed to add dropped file %d|%d; its bestspace entry is left behind",
+			       VFID_AS_ARGS (&rcv_data->vfid));
+	  heap_bestspace_quiesce (&rcv_data->vfid, true);
+	  heap_bestspace_end_quiesce (&rcv_data->vfid);
+	  return error;
+	}
+
+      // make sure vacuum workers will not access dropped file
+      vacuum_notify_all_workers_dropped_file (rcv_data->vfid, mvccid);
+    }
+  else
+    {
+      /* nothing else is logged here; add a log or else the end of logical system operation will complain */
+      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, &addr);
     }
 
-  // make sure vacuum workers will not access dropped file
-  vacuum_notify_all_workers_dropped_file (rcv_data->vfid, mvccid);
-
-  /* vacuum is notified of the file drop, it is safe to remove from cache */
+  /* vacuum is notified of the file drop (or disabled), it is safe to remove from cache */
   class_oid = &rcv_data->class_oid;
   if (!OID_ISNULL (class_oid))
     {
       (void) heap_delete_hfid_from_cache (thread_p, class_oid);
     }
+  /* the pending feedback first: without the bestspace, a checkpoint would write it into the dropped heap */
+  heap_bestspace_drop (&rcv_data->vfid);
   cubstorage::bestspaces.destroy (&rcv_data->vfid);
 
   /* Success */
   return NO_ERROR;
+}
+
+/*
+ * vacuum_notify_dropped_file () - notify vacuum of a file destroyed without the commit postpone of a DROP, the same way
+ *				   that postpone does (see vacuum_log_add_dropped_file). no vacuum worker accesses
+ *				   the file after this. with vacuum disabled, the handler only cleans the caches.
+ *
+ * return	 : Error code.
+ * thread_p (in) : Thread entry.
+ * vfid (in)	 : File about to be destroyed.
+ */
+int
+vacuum_notify_dropped_file (THREAD_ENTRY * thread_p, const VFID * vfid)
+{
+  LOG_RCV rcv;
+  VACUUM_DROPPED_FILES_RCV_DATA rcv_data;
+
+  VFID_COPY (&rcv_data.vfid, vfid);
+  OID_SET_NULL (&rcv_data.class_oid);
+  rcv.data = (const char *) &rcv_data;
+  rcv.length = sizeof (rcv_data);
+
+  return vacuum_rv_notify_dropped_file (thread_p, &rcv);
 }
 
 /*
@@ -6681,7 +7692,7 @@ vacuum_find_dropped_file (THREAD_ENTRY * thread_p, bool * is_file_dropped, VFID 
 			     "found dropped file: vfid=%d|%d mvccid=%llu in page %d|%d. "
 			     "Entry at position %d, vfid=%d|%d mvccid=%llu. The vacuumed file is dropped.",
 			     VFID_AS_ARGS (vfid), (unsigned long long int) mvccid,
-			     PGBUF_PAGE_VPID_AS_ARGS ((PAGE_PTR) page), dropped_file - page->dropped_files,
+			     PGBUF_PAGE_VPID_AS_ARGS ((PAGE_PTR) page), (int) (dropped_file - page->dropped_files),
 			     VFID_AS_ARGS (&dropped_file->vfid), (unsigned long long int) dropped_file->mvccid);
 
 	      vacuum_unfix_dropped_entries_page (thread_p, page);
@@ -6696,7 +7707,7 @@ vacuum_find_dropped_file (THREAD_ENTRY * thread_p, bool * is_file_dropped, VFID 
 			     "found dropped file: vfid=%d|%d mvccid=%llu in page %d|%d. "
 			     "Entry at position %d, vfid=%d|%d mvccid=%llu. The vacuumed file is newer.",
 			     VFID_AS_ARGS (vfid), (unsigned long long int) mvccid,
-			     PGBUF_PAGE_VPID_AS_ARGS ((PAGE_PTR) page), dropped_file - page->dropped_files,
+			     PGBUF_PAGE_VPID_AS_ARGS ((PAGE_PTR) page), (int) (dropped_file - page->dropped_files),
 			     VFID_AS_ARGS (&dropped_file->vfid), (unsigned long long int) dropped_file->mvccid);
 
 	      vacuum_unfix_dropped_entries_page (thread_p, page);
@@ -6793,8 +7804,8 @@ vacuum_rv_redo_cleanup_dropped_files (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
       vacuum_er_log (VACUUM_ER_LOG_RECOVERY | VACUUM_ER_LOG_DROPPED_FILES,
 		     "Recovery of dropped classes: remove file %d|%d, mvccid=%llu at position %d.",
 		     (int) page->dropped_files[indexes[i]].vfid.volid,
-		     (int) page->dropped_files[indexes[i]].vfid.fileid, page->dropped_files[indexes[i]].mvccid,
-		     (int) indexes[i]);
+		     (int) page->dropped_files[indexes[i]].vfid.fileid,
+		     (unsigned long long int) page->dropped_files[indexes[i]].mvccid, (int) indexes[i]);
       mem_size = (page->n_dropped_files - indexes[i]) * sizeof (VACUUM_DROPPED_FILE);
 
       assert (mem_size >= 0);
@@ -7201,16 +8212,16 @@ vacuum_log_prefetch_vacuum_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * e
       if (error != NO_ERROR)
 	{
 	  assert (false);	// failure is not acceptable
-	  vacuum_er_log_error (VACUUM_ER_LOG_ERROR, "cannot prefetch log page %d", log_pageid);
+	  vacuum_er_log_error (VACUUM_ER_LOG_ERROR, "cannot prefetch log page %lld", (long long int) log_pageid);
 
 	  error = ER_FAILED;
 	  goto end;
 	}
     }
 
-  vacuum_er_log (VACUUM_ER_LOG_MASTER, "VACUUM : prefetched %d log pages from %lld to %lld",
-		 VACUUM_PREFETCH_LOG_BLOCK_BUFFER_PAGES, (long long int) worker->prefetch_first_pageid,
-		 (long long int) worker->prefetch_last_pageid);
+  vacuum_er_log (VACUUM_ER_LOG_MASTER, "VACUUM : prefetched %llu log pages from %lld to %lld",
+		 (unsigned long long int) VACUUM_PREFETCH_LOG_BLOCK_BUFFER_PAGES,
+		 (long long int) worker->prefetch_first_pageid, (long long int) worker->prefetch_last_pageid);
 
 end:
   return error;
@@ -7256,7 +8267,8 @@ vacuum_fetch_log_page (THREAD_ENTRY * thread_p, LOG_PAGEID log_pageid, LOG_PAGE 
 	{
 	  vacuum_er_log (VACUUM_ER_LOG_WARNING | VACUUM_ER_LOG_LOGGING,
 			 "log page %lld is not in prefetched range %lld - %lld",
-			 log_pageid, worker->prefetch_first_pageid, worker->prefetch_last_pageid);
+			 (long long int) log_pageid, (long long int) worker->prefetch_first_pageid,
+			 (long long int) worker->prefetch_last_pageid);
 	}
       // fall through
     }
@@ -7352,7 +8364,7 @@ print_not_vacuumed_to_log (OID * oid, OID * class_oid, MVCC_REC_HEADER * rec_hea
     }
   p += sprintf (p, "\n");
 
-  er_log_debug (ARG_FILE_LINE, mess);
+  er_log_debug (ARG_FILE_LINE, "%s", mess);
 }
 
 /*
@@ -7572,19 +8584,107 @@ vacuum_rv_redo_vacuum_heap_record (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 }
 
 /*
- * vacuum_notify_server_crashed () - Notify vacuum that server has crashed and that recovery is running. After
- *				     recovery, when vacuum data is being loaded, vacuum will also recover the
- *				     block data buffer that had not been saved to vacuum data before crash.
- *				     The recovery LSA argument is used in case no MVCC operation log record is found
- *				     during recovery.
+ * vacuum_find_last_mvcc_op_log_lsa () - Look back from a log record, record by record, for the last MVCC op log record.
  *
- * return	     : Void.
- * recovery_lsa (in) : Recovery starting LSA.
+ * return              : Error code.
+ * thread_p (in)       : Thread entry.
+ * start_lsa (in)      : The log record to start from.
+ * stop_at_pageid (in) : The search does not go into this log page or before it.
+ * access_mode (in)    : Access mode for the log pages.
+ * found_lsa (out)     : The MVCC op log record, or NULL_LSA when the search reaches stop_at_pageid, or a vacuum complete
+ *			 record, first.
+ */
+int
+vacuum_find_last_mvcc_op_log_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * start_lsa, LOG_PAGEID stop_at_pageid,
+				  LOG_CS_ACCESS_MODE access_mode, LOG_LSA * found_lsa)
+{
+  int error_code = NO_ERROR;
+  char log_page_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  LOG_PAGE *log_page_p = (LOG_PAGE *) PTR_ALIGN (log_page_buf, MAX_ALIGNMENT);
+  LOG_RECORD_HEADER log_rec_header;
+  LOG_LSA log_lsa = *start_lsa;
+
+  LSA_SET_NULL (found_lsa);
+  log_page_p->hdr.logical_pageid = NULL_PAGEID;
+  log_page_p->hdr.offset = NULL_OFFSET;
+
+  while (log_lsa.pageid > stop_at_pageid)
+    {
+      if (log_page_p->hdr.logical_pageid != log_lsa.pageid)
+	{
+	  /* Get log page. */
+	  error_code = logpb_fetch_page (thread_p, &log_lsa, access_mode, log_page_p);
+	  if (error_code != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error_code;
+	    }
+	}
+      log_rec_header = *LOG_GET_LOG_RECORD_HEADER (log_page_p, &log_lsa);
+      if (log_rec_header.type == LOG_MVCC_UNDO_DATA || log_rec_header.type == LOG_MVCC_UNDOREDO_DATA
+	  || log_rec_header.type == LOG_MVCC_DIFF_UNDOREDO_DATA)
+	{
+	  LSA_COPY (found_lsa, &log_lsa);
+	  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
+			 "vacuum_find_last_mvcc_op_log_lsa, found mvcc op at lsa = %lld|%d ", LSA_AS_ARGS (found_lsa));
+	  return NO_ERROR;
+	}
+      else if (log_rec_header.type == LOG_SYSOP_END)
+	{
+	  /* we need to check if it is a logical MVCC undo */
+	  LOG_REC_SYSOP_END *sysop_end = NULL;
+	  LOG_LSA copy_lsa = log_lsa;
+
+	  LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), &copy_lsa, log_page_p);
+	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_SYSOP_END), &copy_lsa, log_page_p);
+	  sysop_end = (LOG_REC_SYSOP_END *) (log_page_p->area + copy_lsa.offset);
+	  if (sysop_end->type == LOG_SYSOP_END_LOGICAL_MVCC_UNDO)
+	    {
+	      LSA_COPY (found_lsa, &log_lsa);
+	      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
+			     "vacuum_find_last_mvcc_op_log_lsa, found mvcc op at lsa = %lld|%d ",
+			     LSA_AS_ARGS (found_lsa));
+	      return NO_ERROR;
+	    }
+	}
+      else if (log_rec_header.type == LOG_REDO_DATA)
+	{
+	  /* is vacuum complete? */
+	  LOG_REC_REDO *redo = NULL;
+	  LOG_LSA copy_lsa = log_lsa;
+
+	  LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), &copy_lsa, log_page_p);
+	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_REDO), &copy_lsa, log_page_p);
+	  redo = (LOG_REC_REDO *) (log_page_p->area + copy_lsa.offset);
+	  if (redo->data.rcvindex == RVVAC_COMPLETE)
+	    {
+	      /* stop looking */
+	      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY, "%s",
+			     "vacuum_find_last_mvcc_op_log_lsa, complete vacuum ");
+	      return NO_ERROR;
+	    }
+	}
+
+      LSA_COPY (&log_lsa, &log_rec_header.back_lsa);
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * vacuum_set_recovery_lsa () - Save the LSA where vacuum starts its search for the lost block data when recovery finds
+ *				no MVCC op log record: the recovery starting LSA, or a vacuum complete record
+ *				(RVVAC_COMPLETE) that recovery redid. Every MVCC op log record before a vacuum complete
+ *				record is vacuumed, so the search must not go past it. Only the boot thread calls it,
+ *				before the vacuum threads exist.
+ *
+ * return   : Void.
+ * lsa (in) : Recovery starting LSA, or LSA of a vacuum complete record that recovery redid.
  */
 void
-vacuum_notify_server_crashed (LOG_LSA * recovery_lsa)
+vacuum_set_recovery_lsa (const LOG_LSA * lsa)
 {
-  LSA_COPY (&vacuum_Data.recovery_lsa, recovery_lsa);
+  LSA_COPY (&vacuum_Data.recovery_lsa, lsa);
 }
 
 /*
@@ -7755,6 +8855,20 @@ vacuum_is_empty (void)
   return false;
 }
 
+#if defined (SA_MODE)
+/*
+ * vacuum_sa_is_complete () - Did the stand-alone vacuum of this process run to the end?
+ *
+ * return : true when xvacuum processed every log block, the last partial one included, so no MVCC garbage and no
+ *	    reclaim that vacuum owes is left; false when vacuum is disabled, was skipped, failed or was interrupted.
+ */
+bool
+vacuum_sa_is_complete (void)
+{
+  return vacuum_Data.is_vacuum_complete;
+}
+#endif /* SA_MODE */
+
 /*
  *  vacuum_sa_reflect_last_blockid () - Update vacuum last blockid on SA_MODE
  *
@@ -7775,6 +8889,24 @@ vacuum_sa_reflect_last_blockid (THREAD_ENTRY * thread_p)
     }
 
   vacuum_data_load_first_and_last_page (thread_p);
+
+#if defined (SA_MODE)
+  if (!vacuum_Data.is_vacuum_complete)
+    {
+      /* A failed or skipped vacuum may leave full blocks, or a partial block published by later shutdown logging.
+       * Persist queued entries before log_final, and never reflect unfinished blocks as already covered. */
+      thread_type save_type;
+      vacuum_convert_thread_to_master (thread_p, save_type);
+      vacuum_Data.update ();
+      vacuum_restore_thread (thread_p, save_type);
+
+      if (!vacuum_Data.is_empty () || log_Gl.hdr.does_block_need_vacuum)
+	{
+	  vacuum_data_unload_first_and_last_page (thread_p);
+	  return;
+	}
+    }
+#endif /* SA_MODE */
 
   VACUUM_LOG_BLOCKID last_blockid = logpb_last_complete_blockid ();
 
@@ -7954,13 +9086,28 @@ vacuum_check_shutdown_interruption (const THREAD_ENTRY * thread_p, int error_cod
   // interrupted is accepted if:
   // 1. this is an active worker thread
   // 2. or server is shutting down
-  assert (!vacuum_is_thread_vacuum_worker (thread_p) || (thread_p->shutdown && error_code == ER_INTERRUPTED));
+  // 3. or the block is left for a later run
+  assert (!vacuum_is_thread_vacuum_worker (thread_p) || (thread_p->shutdown && error_code == ER_INTERRUPTED)
+	  || vacuum_is_oos_deferral (error_code));
 }
 
 //
-// vacuum_reset_data_after_copydb () - reset vacuum data after copydb. since complete vacuum is run on copied database
-//                                     there should be no actual data; however, last_blockid remains set in first
-//                                     data entry
+// vacuum_is_oos_deferral () - is the error one that leaves a log block for a later run because of its OOS work?
+//
+// return          : true for a failed OOS file lookup (CBRD-27933) or a timed-out wait in an OOS reclaim (CBRD-28377)
+// error_code (in) : error code
+//
+static bool
+vacuum_is_oos_deferral (int error_code)
+{
+  return error_code == ER_VACUUM_OOS_LOOKUP_DEFERRED || error_code == ER_VACUUM_OOS_RECLAIM_DEFERRED;
+}
+
+//
+// vacuum_reset_data_after_copydb () - reset vacuum data after copydb. the source database was completely vacuumed
+//                                     before the copy (xboot_copy refuses to copy otherwise, unless vacuum is
+//                                     disabled), so there should be no actual data; however, last_blockid remains
+//                                     set in first data entry
 //
 int
 vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p)
@@ -7998,6 +9145,223 @@ vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p)
   vacuum_unfix_first_and_last_data_page (thread_p);
 
   return NO_ERROR;
+}
+
+//
+// vacuum_empty_dropped_files () - remove every entry of dropped files, with the log record of their cleanup. a page
+//                                 that cannot be read ends the chain: the link to it is cut.
+//
+// return                  : error code
+// thread_p (in)           : thread entry
+// dropped_files_vfid (in) : dropped files file
+// n_removed (out)         : number of removed entries
+//
+static int
+vacuum_empty_dropped_files (THREAD_ENTRY * thread_p, const VFID * dropped_files_vfid, int *n_removed)
+{
+  VPID vpid = VPID_INITIALIZER;
+  VPID null_vpid = VPID_INITIALIZER;
+  VACUUM_DROPPED_FILES_PAGE *page = NULL;
+  VACUUM_DROPPED_FILES_PAGE *next_page = NULL;
+  INT16 removed_entries[VACUUM_DROPPED_FILES_MAX_PAGE_CAPACITY];
+  INT16 n_page_entries, i;
+  LOG_CRUMB redo_crumbs[2];
+  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  int error_code = NO_ERROR;
+
+  *n_removed = 0;
+
+  error_code = file_get_sticky_first_page (thread_p, dropped_files_vfid, &vpid);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  page = vacuum_fix_dropped_entries_page (thread_p, &vpid, PGBUF_LATCH_WRITE);
+  if (page == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  while (page != NULL)
+    {
+      n_page_entries = page->n_dropped_files;
+      if (n_page_entries > 0)
+	{
+	  // from the last entry, the order in which vacuum_cleanup_dropped_files () logs the entries it removes
+	  for (i = 0; i < n_page_entries; i++)
+	    {
+	      removed_entries[i] = n_page_entries - 1 - i;
+	    }
+	  redo_crumbs[0].data = &n_page_entries;
+	  redo_crumbs[0].length = sizeof (n_page_entries);
+	  redo_crumbs[1].data = removed_entries;
+	  redo_crumbs[1].length = n_page_entries * sizeof (removed_entries[0]);
+	  addr.vfid = dropped_files_vfid;
+	  addr.pgptr = (PAGE_PTR) page;
+	  addr.offset = 0;
+	  log_append_redo_crumbs (thread_p, RVVAC_DROPPED_FILE_CLEANUP, &addr, 2, redo_crumbs);
+
+	  page->n_dropped_files = 0;
+	  *n_removed += n_page_entries;
+	  vacuum_set_dirty_dropped_entries_page (thread_p, page, DONT_FREE);
+	}
+
+      next_page = NULL;
+      vpid = page->next_page;
+      if (!VPID_ISNULL (&vpid))
+	{
+	  // a crash that lost the log can leave a link to a page that never reached the disk
+	  next_page = (VACUUM_DROPPED_FILES_PAGE *) pgbuf_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED,
+							       PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+	  if (next_page != NULL && pgbuf_get_page_ptype (thread_p, (PAGE_PTR) next_page) != PAGE_DROPPED_FILES)
+	    {
+	      vacuum_unfix_dropped_entries_page (thread_p, next_page);
+	    }
+	  if (next_page == NULL)
+	    {
+	      er_clear ();
+	      vacuum_dropped_files_set_next_page (thread_p, page, &null_vpid);
+	    }
+	}
+      vacuum_unfix_dropped_entries_page (thread_p, page);
+      page = next_page;
+    }
+
+  return NO_ERROR;
+}
+
+//
+// vacuum_reset_data_after_log_recreate () - empty vacuum data and dropped files after the log was created again. the
+//                                           blocks of vacuum data name pages of the old log, which no longer exist;
+//                                           the records they cover stay unvacuumed. the entries of dropped files hold
+//                                           MVCC IDs of the old log, which the MVCC IDs of the new log would precede.
+//                                           a page of either chain that cannot be read ends the chain there.
+//
+// return                  : error code
+// thread_p (in)           : thread entry
+// vacuum_data_vfid (in)   : vacuum data file
+// dropped_files_vfid (in) : dropped files file
+//
+int
+vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacuum_data_vfid,
+				      const VFID * dropped_files_vfid)
+{
+  assert (vacuum_Data.first_page == NULL && vacuum_Data.last_page == NULL);
+
+  int error_code = NO_ERROR;
+  FILE_DESCRIPTORS fdes;
+  VACUUM_DATA_PAGE *first_page = NULL;
+  VACUUM_DATA_PAGE *data_page = NULL;
+  VPID next_vpid = VPID_INITIALIZER;
+  VPID page_vpid = VPID_INITIALIZER;
+  int n_entries = 0;
+  int n_freed_pages = 0;
+  int n_dropped_files = 0;
+  int save_tran_index = thread_p->tran_index;
+  bool is_worker_claimed = false;
+  bool is_chain_cut = false;
+
+  if (VFID_ISNULL (vacuum_data_vfid))
+    {
+      return NO_ERROR;
+    }
+
+  error_code = file_descriptor_get (thread_p, vacuum_data_vfid, &fdes);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+  assert (!VPID_ISNULL (&fdes.vacuum_data.vpid_first));
+
+  first_page = vacuum_fix_data_page (thread_p, &fdes.vacuum_data.vpid_first);
+  if (first_page == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  if (thread_p->get_system_tdes () == NULL)
+    {
+      // freeing pages needs a system operation, which the system transaction itself may not run
+      thread_p->claim_system_worker ();
+      is_worker_claimed = true;
+    }
+  log_sysop_start (thread_p);
+
+  n_entries = first_page->index_free - MAX (first_page->index_unvacuumed, 0);
+  next_vpid = first_page->next_page;
+  while (!VPID_ISNULL (&next_vpid))
+    {
+      // a crash that lost the log can leave a link to a page that never reached the disk: the walk ends there, and
+      // the init of the first page below cuts the chain
+      data_page = (VACUUM_DATA_PAGE *) pgbuf_fix (thread_p, &next_vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_WRITE,
+						  PGBUF_UNCONDITIONAL_LATCH);
+      if (data_page != NULL && pgbuf_get_page_ptype (thread_p, (PAGE_PTR) data_page) != PAGE_VACUUM_DATA)
+	{
+	  vacuum_unfix_data_page (thread_p, data_page);
+	}
+      if (data_page == NULL)
+	{
+	  er_clear ();
+	  is_chain_cut = true;
+	  break;
+	}
+      n_entries += data_page->index_free - MAX (data_page->index_unvacuumed, 0);
+      page_vpid = next_vpid;
+      next_vpid = data_page->next_page;
+      vacuum_unfix_data_page (thread_p, data_page);
+
+      error_code = file_dealloc (thread_p, vacuum_data_vfid, &page_vpid, FILE_VACUUM_DATA);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto error;
+	}
+      n_freed_pages++;
+    }
+
+  if (!VFID_ISNULL (dropped_files_vfid))
+    {
+      error_code = vacuum_empty_dropped_files (thread_p, dropped_files_vfid, &n_dropped_files);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto error;
+	}
+    }
+
+  // the first page stays, without blocks and without a last blockid, as after copydb
+  vacuum_init_data_page_with_last_blockid (thread_p, first_page, VACUUM_NULL_LOG_BLOCKID);
+
+  log_sysop_commit (thread_p);
+  if (is_worker_claimed)
+    {
+      thread_p->retire_system_worker ();
+      thread_p->tran_index = save_tran_index;
+    }
+
+  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_DROPPED_FILES, "Reset vacuum data page %d|%d, lsa %lld|%d, "
+		 "after the log was created again: dropped %d blocks, freed %d pages%s, removed %d dropped files",
+		 PGBUF_PAGE_STATE_ARGS ((PAGE_PTR) first_page), n_entries, n_freed_pages,
+		 is_chain_cut ? " up to a page that cannot be read" : "", n_dropped_files);
+
+  vacuum_unfix_data_page (thread_p, first_page);
+
+  return NO_ERROR;
+
+error:
+  log_sysop_abort (thread_p);
+  if (is_worker_claimed)
+    {
+      thread_p->retire_system_worker ();
+      thread_p->tran_index = save_tran_index;
+    }
+  vacuum_unfix_data_page (thread_p, first_page);
+  return error_code;
 }
 
 static void
@@ -8070,7 +9434,7 @@ vacuum_data::set_last_blockid (VACUUM_LOG_BLOCKID blockid)
 }
 
 int
-vacuum_data::update ()
+vacuum_data::update (vacuum_retry_schedule *retries)
 {
   cubthread::entry *thread_p = &cubthread::get_entry ();
   int mark_finished;
@@ -8086,7 +9450,7 @@ vacuum_data::update ()
   // When vacuum data is empty, just don't update oldest_unvacuumed
 
   // first remove vacuumed blocks
-  mark_finished = vacuum_data_mark_finished (thread_p);
+  mark_finished = vacuum_data_mark_finished (thread_p, retries);
 
   // then consume new generated blocks
   vacuum_consume_buffer_log_blocks (thread_p);
@@ -8140,7 +9504,8 @@ vacuum_data_entry::vacuum_data_entry (const log_lsa &lsa, MVCCID oldest, MVCCID 
   assert (!lsa.is_null ());
   assert (MVCCID_IS_VALID (oldest));
   assert (MVCCID_IS_VALID (newest));
-  assert (oldest <= newest);
+  /* No oldest <= newest check: a block that holds only RVOOS_NOTIFY_VACUUM records has the MVCCIDs of transactions
+   * that had committed before the block started (see prior_update_header_mvcc_info). Vacuum decides on newest. */
   blockid = vacuum_get_log_blockid (start_lsa.pageid);
 }
 
@@ -8249,6 +9614,7 @@ vacuum_data_page::get_first_blockid () const
 //
 vacuum_job_cursor::vacuum_job_cursor ()
   : m_blockid (VACUUM_NULL_LOG_BLOCKID)
+  , m_retries ()
   , m_page (NULL)
   , m_index (vacuum_data_page::INDEX_NOT_FOUND)
 {
@@ -8306,13 +9672,21 @@ vacuum_job_cursor::get_current_entry () const
   return m_page->data[m_index];
 }
 
+bool
+vacuum_job_cursor::is_current_entry_due () const
+{
+  assert (is_valid ());
+  return m_retries.empty () || m_retries.is_due (get_blockid (), vacuum_retry_schedule::clock::now ());
+}
+
 void
-vacuum_job_cursor::start_job_on_current_entry () const
+vacuum_job_cursor::start_job_on_current_entry ()
 {
   assert (is_valid ());
   cubthread::entry * thread_p = &cubthread::get_entry ();
   vacuum_data_entry &entry = m_page->data[m_index];
   entry.set_job_in_progress ();
+  m_retries.on_started (entry.get_blockid ());
   if (!entry.was_interrupted ())
     {
       /* Log that a new job is starting. After recovery, the system will then know this job was partially executed.
@@ -8325,13 +9699,74 @@ vacuum_job_cursor::start_job_on_current_entry () const
   vacuum_set_dirty_data_page_dont_free (thread_p, m_page);
 }
 
+static_assert (sizeof (VACUUM_LOG_BLOCKID) == sizeof (vacuum_retry_schedule::blockid_type), "blockid type");
+static_assert (VACUUM_NULL_LOG_BLOCKID == vacuum_retry_schedule::NULL_BLOCKID, "null blockid");
+
+#define VACUUM_RETRY_INTERRUPTED_MSG \
+  "Processing log block %lld is interrupted (interrupted runs in a row: %d). It runs again in %lld ms at the " \
+  "earliest, and the log from page %lld is kept until the block is vacuumed.%s"
+
+// Logs at the error level the first interrupted run of a block, each run after which its wait grows, and then about
+// one run an hour (vacuum_retry_schedule::interruption::log_as_error): for a failure that lasts, ten lines in about the
+// first 9 minutes and then one an hour, instead of one a second.
+static void
+vacuum_retry_note_interrupted (vacuum_retry_schedule *retries, VACUUM_LOG_BLOCKID blockid)
+{
+  const vacuum_retry_schedule::interruption run = retries->on_interrupted (blockid,
+                                                                           vacuum_retry_schedule::clock::now ());
+  const char *later_runs = run.wait == vacuum_retry_schedule::MAX_WAIT
+                           ? " Later interrupted runs of the block are logged again about once an hour." : "";
+
+  if (run.log_as_error)
+    {
+      vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS, VACUUM_RETRY_INTERRUPTED_MSG,
+                           (long long int) blockid, run.runs, (long long int) run.wait.count (),
+                           (long long int) VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (blockid), later_runs);
+    }
+  else
+    {
+      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS, VACUUM_RETRY_INTERRUPTED_MSG,
+                     (long long int) blockid, run.runs, (long long int) run.wait.count (),
+                     (long long int) VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (blockid), "");
+    }
+}
+
+#undef VACUUM_RETRY_INTERRUPTED_MSG
+
+static void
+vacuum_retry_note_vacuumed (vacuum_retry_schedule *retries, VACUUM_LOG_BLOCKID blockid)
+{
+  const int interrupted_runs = retries->on_vacuumed (blockid);
+  if (interrupted_runs > 0)
+    {
+      // Logged wherever the interrupted runs were, so that their last line is not left without an end.
+      vacuum_er_log (VACUUM_ER_LOG_ERROR | VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
+                     "Processing log block %lld is complete (interrupted runs before: %d).", (long long int) blockid,
+                     interrupted_runs);
+    }
+}
+
 int
-vacuum_job_cursor::force_data_update ()
+vacuum_job_cursor::force_data_update (bool retry_interrupted)
 {
   int mark_finished;
 
   unload ();   // can't be loaded while updating
-  mark_finished = vacuum_Data.update ();
+  mark_finished = vacuum_Data.update (&m_retries);
+  if (!vacuum_Data.is_empty ())
+    {
+      m_retries.forget_before (vacuum_Data.get_first_blockid ());
+    }
+  if (retry_interrupted)
+    {
+      // Go back to the earliest interrupted job whose wait is over, only at the start of a master iteration.
+      // Mid-iteration updates must keep forward progress.
+      const VACUUM_LOG_BLOCKID due_blockid = m_retries.first_due (vacuum_retry_schedule::clock::now ());
+      if (due_blockid != VACUUM_NULL_LOG_BLOCKID && due_blockid < m_blockid)
+        {
+          m_blockid = due_blockid;
+        }
+    }
   readjust_to_vacuum_data_changes ();
   load ();
   

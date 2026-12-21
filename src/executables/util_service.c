@@ -48,6 +48,8 @@
 
 #if defined(WINDOWS)
 #include "wintcp.h"
+#else
+#include "tcp.h"
 #endif
 #include "environment_variable.h"
 #include "release_string.h"
@@ -96,7 +98,8 @@ typedef enum
   GET_SHARID,
   QUERY_REPLACE,
   TEST,
-  REPLICATION
+  REPLICATION,
+  SC_RKCHECK
 } UTIL_SERVICE_COMMAND_E;
 
 typedef enum
@@ -228,6 +231,7 @@ static UTIL_SERVICE_OPTION_MAP_T us_Service_map[] = {
 #define COMMAND_TYPE_TEST       "test"
 #define COMMAND_TYPE_REPLICATION	"replication"
 #define COMMAND_TYPE_REPLICATION_SHORT	"repl"
+#define COMMAND_TYPE_RKCHECK    "rkcheck"
 
 static UTIL_SERVICE_OPTION_MAP_T us_Command_map[] = {
   {START, COMMAND_TYPE_START, MASK_ALL & ~MASK_PL},
@@ -249,6 +253,7 @@ static UTIL_SERVICE_OPTION_MAP_T us_Command_map[] = {
   {TEST, COMMAND_TYPE_TEST, MASK_BROKER},
   {REPLICATION, COMMAND_TYPE_REPLICATION, MASK_HEARTBEAT},
   {REPLICATION, COMMAND_TYPE_REPLICATION_SHORT, MASK_HEARTBEAT},
+  {SC_RKCHECK, COMMAND_TYPE_RKCHECK, MASK_HEARTBEAT},
   {-1, "", MASK_ALL}
 };
 
@@ -265,6 +270,13 @@ static UTIL_SERVICE_PROPERTY_T us_Property_map[] = {
 
 static const char **Argv;
 static int ha_mode_in_common;
+
+// TODO: Unless multi-threading is involved, variables may be declared separately for independent operation
+#if 0
+class client_support __gv_client_support_local;
+#undef __gv_cvar
+#define __gv_cvar (__gv_client_support_local)
+#endif
 
 static int util_get_service_option_mask (int util_type);
 static int util_get_command_option_mask (int command_type);
@@ -309,6 +321,7 @@ static const char *command_string (int command_type);
 static bool is_server_running (const char *type, const char *server_name, int pid,
 			       void (*wait_output) (void *) = NULL, void *context = NULL);
 /* *INDENT-ON* */
+static void wait_server_unlisted (const char *server_name);
 static int shutdown_reviving_server (const char *server_name);
 static int is_broker_running (void);
 static int is_gateway_running (void);
@@ -368,6 +381,13 @@ static int us_hb_util_get_options (char *db_name, int db_name_size, char *node_n
 #define US_HB_DEREG_WAIT_TIME_IN_SEC	100
 #endif /* !WINDOWS */
 
+/* how often to check whether a master or server being waited for is ready */
+#define UTIL_POLL_INTERVAL_MSECS	100
+#define WAIT_TIMEOUT_MASTER_MSECS	(180 * 1000)
+#define MASTER_RELAUNCH_INTERVAL_MSECS	1000
+/* how long a stopped server may stay in the master's list after its process ends */
+#define WAIT_TIMEOUT_SERVER_UNLISTED_MSECS	(10 * 1000)
+
 static char *
 make_exec_abspath (char *buf, int buf_len, char *cmd)
 {
@@ -417,6 +437,9 @@ command_string (int command_type)
       break;
     case REPLICATION:
       command = PRINT_CMD_REPLICATION;
+      break;
+    case SC_RKCHECK:
+      command = PRINT_CMD_RKCHECK;
       break;
     case STOP:
     default:
@@ -1003,7 +1026,8 @@ process_master (int command_type)
 {
   int status = NO_ERROR;
   int pid = 0;
-  int waited_seconds = 0;
+  int waited_msecs = 0;
+  int launched_msecs = 0;
 
   int master_port = prm_get_master_port_id ();
 
@@ -1015,7 +1039,11 @@ process_master (int command_type)
 	if (!__gv_cvar.css_does_master_exist (master_port))
 	  {
 	    const char *args[] = { UTIL_MASTER_NAME, NULL };
+	    bool can_retry = true;
+
 #if !defined(WINDOWS)
+	    /* cub_master fails in the same way each time if its socket path is too long */
+	    can_retry = (css_check_unix_socket_path (css_get_master_domain_path ()) == NO_ERROR);
             /* *INDENT-OFF* */
             background_process process;
             char executable[PATH_MAX], relay[PATH_MAX], console[PATH_MAX];
@@ -1026,12 +1054,19 @@ process_master (int command_type)
 #endif
 
 	    status = ER_GENERIC_ERROR;
-	    while (status != NO_ERROR && waited_seconds < 180)
+	    while (status != NO_ERROR && waited_msecs < WAIT_TIMEOUT_MASTER_MSECS)
 	      {
-		if (pid == 0 || (pid != 0 && is_terminated_process (pid)))
+		/* relaunch a dead master at most once a second, so that a master that keeps failing is not
+		 * restarted (and logged) more often than before */
+		if (pid == 0 || (waited_msecs - launched_msecs >= MASTER_RELAUNCH_INTERVAL_MSECS
+				 && is_terminated_process (pid)))
 		  {
 		    if (pid != 0)
 		      {
+			if (!can_retry)
+			  {
+			    break;
+			  }
 			util_log_write_errstr ("Master does not exist. Try to start it again.\n");
 		      }
 
@@ -1063,17 +1098,18 @@ process_master (int command_type)
 			util_log_write_errstr ("Could not start master process.\n");
 			break;
 		      }
+		    launched_msecs = waited_msecs;
 		  }
 
 		/* The master process needs a few seconds to bind port */
 #if !defined(WINDOWS)
                 /* *INDENT-OFF* */
-                background_process_wait (process, 1000);
+                background_process_wait (process, UTIL_POLL_INTERVAL_MSECS);
                 /* *INDENT-ON* */
 #else
-		sleep (1);
+		SLEEP_MILISEC (0, UTIL_POLL_INTERVAL_MSECS);
 #endif
-		waited_seconds++;
+		waited_msecs += UTIL_POLL_INTERVAL_MSECS;
 
 		status = __gv_cvar.css_does_master_exist (master_port) ? NO_ERROR : ER_GENERIC_ERROR;
 	      }
@@ -1649,7 +1685,8 @@ is_server_running (const char *type, const char *server_name, int pid, void (*wa
 	    }
 	  else
 	    {
-	      sleep (1);
+	      /* each check runs a cub_commdb process, so do not poll more often than this */
+	      SLEEP_MILISEC (0, UTIL_POLL_INTERVAL_MSECS);
 	    }
 
 	  /* A child process is defunct because the SIGCHLD signal ignores. */
@@ -1660,6 +1697,29 @@ is_server_running (const char *type, const char *server_name, int pid, void (*wa
 	{
 	  return false;
 	}
+    }
+}
+
+/*
+ * wait_server_unlisted - wait until the master no longer lists a server whose process has ended
+ *
+ * return:
+ *
+ *      server_name(in):
+ *
+ * note: cub_commdb returns from a server stop when the server process ends, and the master takes the
+ *       server out of its list only when it sees the connection close. A server start right after the
+ *       stop (cubrid server restart) would find the server still listed and skip the start.
+ */
+static void
+wait_server_unlisted (const char *server_name)
+{
+  int waited_msecs = 0;
+
+  while (waited_msecs < WAIT_TIMEOUT_SERVER_UNLISTED_MSECS && is_server_running (CHECK_SERVER, server_name, 0))
+    {
+      SLEEP_MILISEC (0, UTIL_POLL_INTERVAL_MSECS);
+      waited_msecs += UTIL_POLL_INTERVAL_MSECS;
     }
 }
 
@@ -1859,7 +1919,7 @@ process_server (int command_type, int argc, char **argv, bool show_usage, bool c
                     {
                       pid = process.pid;
                       if (!is_server_running (CHECK_SERVER, token, pid,
-                          [] (void *context) { background_process_wait (*static_cast<background_process *> (context), 1000); },
+                          [] (void *context) { background_process_wait (*static_cast<background_process *> (context), UTIL_POLL_INTERVAL_MSECS); },
                           &process))
                         {
                           status = ER_GENERIC_ERROR;
@@ -1931,6 +1991,10 @@ process_server (int command_type, int argc, char **argv, bool show_usage, bool c
 		    }
 #endif /* !WINDOWS */
 		  status = proc_execute (UTIL_COMMDB_NAME, args, true, false, false, NULL);
+		  if (status == NO_ERROR)
+		    {
+		      wait_server_unlisted (token);
+		    }
 		}
 	      print_result (PRINT_SERVER_NAME, status, command_type);
 	    }
@@ -3321,6 +3385,65 @@ ha_argv_to_args (char *args, int size, const char **argv, HB_PROC_TYPE type)
   return status;
 }
 
+static int
+us_hb_process_rkcheck (HA_CONF * ha_conf, const char *db_name)
+{
+  int status = NO_ERROR;
+  char **dbs;
+  int i;
+  int num_db_found = 0;
+
+  print_message (stdout, MSGCAT_UTIL_GENERIC_START_STOP_2S, UTIL_RKCHECK, PRINT_CMD_START);
+
+  dbs = ha_conf->db_names;
+
+  for (i = 0; dbs[i] != NULL; i++)
+    {
+
+      if (db_name != NULL && strcmp (dbs[i], db_name) != 0)
+	{
+	  continue;
+	}
+      num_db_found++;
+
+      prm_set_integer_value (PRM_ID_HA_MODE_FOR_SA_UTILS_ONLY, HA_MODE_FAIL_BACK);
+      status = sysprm_load_and_init (dbs[i], NULL, SYSPRM_IGNORE_INTL_PARAMS);
+      if (status != NO_ERROR)
+	{
+	  goto ret;
+	}
+
+      if (util_get_ha_mode_for_sa_utils () == HA_MODE_OFF)
+	{
+	  continue;
+	}
+
+      const char *rkcheck_args[] = { UTIL_ADMIN_NAME, UTIL_RKCHECK,
+	dbs[i], NULL,
+	NULL, NULL,
+	NULL,
+	NULL
+      };
+
+      status = proc_execute (UTIL_ADMIN_NAME, rkcheck_args, true, false, false, NULL);
+      if (status != NO_ERROR)
+	{
+	  break;
+	}
+    }
+  if (db_name != NULL && num_db_found == 0)
+    {
+      print_message (stderr, MSGCAT_UTIL_GENERIC_HA_MODE_NOT_LISTED_HA_DB);
+      util_log_write_errid (MSGCAT_UTIL_GENERIC_HA_MODE_NOT_LISTED_HA_DB);
+      status = ER_GENERIC_ERROR;
+      goto ret;
+    }
+
+ret:
+  print_result (UTIL_RKCHECK, status, START);
+  return status;
+}
+
 #if !defined(WINDOWS)
 /* *INDENT-OFF* */
 struct us_hb_background_process
@@ -4147,6 +4270,12 @@ us_hb_process_start (HA_CONF * ha_conf, const char *db_name, bool check_result)
     }
 
   status = us_hb_server_start (ha_conf, db_name);
+  if (status != NO_ERROR)
+    {
+      goto ret;
+    }
+
+  status = us_hb_process_rkcheck (ha_conf, db_name);
   if (status != NO_ERROR)
     {
       goto ret;
@@ -5230,6 +5359,9 @@ process_heartbeat_util (HA_CONF * ha_conf, int command_type, int argc, const cha
       break;
     case SC_APPLYLOGDB:
       status = us_hb_process_applylogdb (sub_command_type, ha_conf, db_name_p, node_name_p, host_name_p, &exec_failed);
+      break;
+    case SC_RKCHECK:
+      status = us_hb_process_rkcheck (ha_conf, db_name_p);
       break;
     }
 

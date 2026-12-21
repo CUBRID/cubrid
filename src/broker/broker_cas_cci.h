@@ -78,11 +78,15 @@
 #define CCI_EXEC_THREAD			0x10
 #define CCI_EXEC_NOT_USED		0x20	/* not currently used */
 #define CCI_EXEC_RETURN_GENERATED_KEYS	0x40
+/* the client sends the data the statement takes, such as COPY ... FROM STDIN; a stream the statement opens without it
+ * is given up (refuse_stream_client_cannot_carry ()) */
+#define CCI_EXEC_STREAM			((char) 0x80)
 
 #define CCI_FETCH_SENSITIVE		1
 
 #define CCI_CLASS_NAME_PATTERN_MATCH	1
 #define CCI_ATTR_NAME_PATTERN_MATCH	2
+#define CCI_PARAM_NAME_PATTERN_MATCH	4
 
 /* encoding of composed type :
  * TCCT TTTT  (T - set type bits ; C - collection bits) */
@@ -147,6 +151,7 @@ typedef enum
   CCI_U_TYPE_RESULTSET = 20,
   CCI_U_TYPE_BIGINT = 21,
   CCI_U_TYPE_DATETIME = 22,
+  /* 0..34 are the numbers of 11.4 and develop: BLOB/CLOB keep theirs, BFILE/CFILE follow JSON */
   CCI_U_TYPE_BLOB = 23,
   CCI_U_TYPE_CLOB = 24,
   CCI_U_TYPE_ENUM = 25,
@@ -161,7 +166,11 @@ typedef enum
   CCI_U_TYPE_TIMETZ = 33,	/* internal use only - RESERVED */
   /* end of disabled types */
   CCI_U_TYPE_JSON = 34,
-  CCI_U_TYPE_LAST = CCI_U_TYPE_JSON
+  CCI_U_TYPE_BFILE = 35,
+  CCI_U_TYPE_CFILE = 36,
+  CCI_U_TYPE_INTERNAL_BLOB_UPLOAD = 37,
+  CCI_U_TYPE_INTERNAL_CLOB_UPLOAD = 38,
+  CCI_U_TYPE_LAST = CCI_U_TYPE_INTERNAL_CLOB_UPLOAD
 } T_CCI_U_TYPE;
 
 
@@ -201,7 +210,13 @@ typedef enum
   CCI_SCH_EXPORTED_KEYS,
   CCI_SCH_CROSS_REFERENCE,
   CCI_SCH_ATTR_WITH_SYNONYM,
-  CCI_SCH_LAST = CCI_SCH_ATTR_WITH_SYNONYM
+  CCI_SCH_SCHEMAS,
+  CCI_SCH_CURRENT_SCHEMA,
+  CCI_SCH_PROCEDURES,
+  CCI_SCH_PROCEDURE_COLUMNS,
+  CCI_SCH_FUNCTIONS,
+  CCI_SCH_FUNCTION_COLUMNS,
+  CCI_SCH_LAST = CCI_SCH_FUNCTION_COLUMNS
 } T_CCI_SCH_TYPE;
 
 #define CUBRID_STMT_CALL_SP	0x7e

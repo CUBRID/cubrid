@@ -153,6 +153,8 @@ extern TP_DOMAIN tp_Set_domain;
 extern TP_DOMAIN tp_Multiset_domain;
 extern TP_DOMAIN tp_Sequence_domain;
 extern TP_DOMAIN tp_Elo_domain;
+extern TP_DOMAIN tp_Bfile_domain;
+extern TP_DOMAIN tp_Cfile_domain;
 extern TP_DOMAIN tp_Blob_domain;
 extern TP_DOMAIN tp_Clob_domain;
 extern TP_DOMAIN tp_Time_domain;
@@ -188,8 +190,17 @@ typedef enum tp_domain_status
   DOMAIN_COMPATIBLE = 0,	/* success */
   DOMAIN_INCOMPATIBLE,		/* can't be coerced */
   DOMAIN_OVERFLOW,		/* value out of range */
-  DOMAIN_ERROR			/* an error has been set */
+  DOMAIN_ERROR,			/* an error has been set */
+  DOMAIN_TRUNCATED		/* converted value retained; caller resolves acceptance */
 } TP_DOMAIN_STATUS;
+
+/* A converter of a value into a domain of another type (object_domain_convert.cpp, tp_value_find_converter): the one
+ * type the resolved converters and the casts share. The caller handles NULL and aliasing and initializes the target
+ * domain (tp_value_convert); a date or time conversion records its error in the last argument. */
+struct date_conversion_error;
+typedef TP_DOMAIN_STATUS (*TP_VALUE_CONVERTER) (const DB_VALUE *, DB_VALUE *, const TP_DOMAIN *,
+						struct date_conversion_error *);
+
 
 /*
  * TP_MATCH
@@ -238,9 +249,11 @@ typedef enum tp_match
  */
 
 #define TP_IS_CHAR_TYPE(typeid)           ((typeid) == DB_TYPE_VARCHAR || (typeid) == DB_TYPE_CHAR)
-#define TP_IS_LOB_TYPE(typeid)            ((typeid) == DB_TYPE_BLOB || (typeid) == DB_TYPE_CLOB)
+#define TP_IS_LOBFILE_TYPE(typeid)            ((typeid) == DB_TYPE_BFILE || (typeid) == DB_TYPE_CFILE)
+#define TP_IS_LOB_TYPE(typeid)                 ((typeid) == DB_TYPE_BLOB || (typeid) == DB_TYPE_CLOB)
+#define TP_IS_LOB_FAMILY_TYPE(typeid)          (TP_IS_LOBFILE_TYPE (typeid) || TP_IS_LOB_TYPE (typeid))
 #define TP_IS_FIXED_LEN_CHAR_TYPE(typeid) ((typeid) == DB_TYPE_CHAR)
-#define TP_IS_VAR_LEN_CHAR_TYPE(typeid)   ((typeid) == DB_TYPE_VARCHAR)
+#define TP_IS_VAR_LEN_CHAR_TYPE(typeid)   ((typeid) == DB_TYPE_VARCHAR || (typeid) == DB_TYPE_CLOB)
 
 /*
  * TP_IS_CHAR_BIT_TYPE
@@ -273,13 +286,61 @@ typedef enum tp_match
 #define TP_IS_DATE_OR_TIME_TYPE(typeid) \
   (((typeid) == DB_TYPE_TIME) || TP_IS_DATE_TYPE(typeid))
 
-#define TP_IS_FLOATING_NUMBER_TYPE(typeid) \
-  (((typeid) == DB_TYPE_FLOAT) || ((typeid) == DB_TYPE_DOUBLE) \
-   || ((typeid) == DB_TYPE_NUMERIC) || ((typeid) == DB_TYPE_MONETARY))
+/* a MONETARY is a floating-point number by its double amount */
+#define TP_IS_FLOATING_POINT_NUMBER_TYPE(typeid) \
+  (((typeid) == DB_TYPE_FLOAT) || ((typeid) == DB_TYPE_DOUBLE) || ((typeid) == DB_TYPE_MONETARY))
+
+#define TP_IS_FIXED_POINT_NUMBER_TYPE(typeid) \
+  ((typeid) == DB_TYPE_NUMERIC)
+
+#define TP_IS_CONTINUOUS_NUMBER_TYPE(typeid) \
+  (TP_IS_FLOATING_POINT_NUMBER_TYPE (typeid) || TP_IS_FIXED_POINT_NUMBER_TYPE (typeid))
 
 #define TP_IS_DISCRETE_NUMBER_TYPE(typeid) \
   (((typeid) == DB_TYPE_INTEGER) || ((typeid) == DB_TYPE_SMALLINT) \
    || ((typeid) == DB_TYPE_BIGINT))
+
+#define TP_IS_DATETIME_TYPE(typeid)     TP_IS_DATE_OR_TIME_TYPE (typeid)
+
+#define TP_IMPLICIT_COERCION_NOT_ALLOWED(src_type, dest_type) \
+  tp_implicit_coercion_not_allowed(src_type, dest_type)
+
+/* Returns true if 'dest' is an implicitly allowed target type
+ * when the source type is a character string.
+ */
+static inline bool
+tp_is_string_implicit_target_allowed (DB_TYPE dest)
+{
+  return TP_IS_CHAR_TYPE (dest) || TP_IS_DATETIME_TYPE (dest) || TP_IS_NUMERIC_TYPE (dest)
+    || dest == DB_TYPE_ENUMERATION;
+}
+
+/* Returns true if implicit coercion is not allowed for (src -> dest). */
+static inline bool
+tp_implicit_coercion_not_allowed (DB_TYPE src, DB_TYPE dest)
+{
+  /* Block both LOBFILE (BFILE/CFILE) and LOB (BLOB/CLOB). */
+  if (TP_IS_LOB_FAMILY_TYPE (src) || TP_IS_LOB_FAMILY_TYPE (dest))
+    {
+      return true;
+    }
+
+  /* From a character string, only these targets are implicitly allowed:
+   * character string, datetime, numeric, or ENUM. Otherwise, disallow. */
+  if (TP_IS_CHAR_TYPE (src))
+    {
+      return !tp_is_string_implicit_target_allowed (dest);
+    }
+
+  /* From a non-string (and not ENUM) to a character string is not allowed. */
+  if (src != DB_TYPE_ENUMERATION && TP_IS_CHAR_TYPE (dest))
+    {
+      return true;
+    }
+
+  /* Otherwise, implicit coercion is allowed by this rule set. */
+  return false;
+}
 
 /*
  * Precision for non-parameterized predefined types
@@ -392,6 +453,9 @@ extern "C"
   extern int tp_init (void);
   extern void tp_apply_sys_charset (void);
   extern void tp_final (void);
+#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+  extern void tp_free_sub_client_domains (void);
+#endif
   extern TP_DOMAIN *tp_domain_resolve (DB_TYPE domain_type, DB_OBJECT * class_obj, int precision, int scale,
 				       TP_DOMAIN * setdomain, int collation);
   extern TP_DOMAIN *tp_domain_resolve_default (DB_TYPE type);
@@ -408,6 +472,9 @@ extern "C"
   extern void tp_init_value_domain (TP_DOMAIN * domain, DB_VALUE * value);
 
   extern TP_DOMAIN *tp_domain_cache (TP_DOMAIN * domain);
+#if !defined (CS_MODE)
+  extern TP_DOMAIN *tp_domain_from_packed (const char *packed, int size);
+#endif				/* !CS_MODE */
 
   extern int tp_domain_add (TP_DOMAIN ** dlist, TP_DOMAIN * domain);
 
@@ -452,12 +519,20 @@ extern "C"
 
   extern TP_DOMAIN_STATUS tp_value_coerce (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain);
   extern int tp_value_coerce_strict (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain);
+  extern TP_DOMAIN_STATUS tp_value_to_row_bound (const DB_VALUE * value, bool exclusive, DB_TYPE source_type,
+						 TP_VALUE_CONVERTER converter, DB_BIGINT * row_bound);
 
   extern TP_DOMAIN_STATUS tp_value_cast (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain,
 					 bool implicit_coercion);
 
   extern TP_DOMAIN_STATUS tp_value_cast_force (const DB_VALUE * src, DB_VALUE * dest,
 					       const TP_DOMAIN * desired_domain, bool implicit_coercion);
+  extern TP_DOMAIN_STATUS tp_value_cast_with_converter (const DB_VALUE * src, DB_VALUE * dest,
+							const TP_DOMAIN * desired_domain, bool force, DB_TYPE src_type,
+							TP_VALUE_CONVERTER converter);
+  extern TP_DOMAIN_STATUS tp_value_coerce_with_converter (const DB_VALUE * src, DB_VALUE * dest,
+							  const TP_DOMAIN * desired_domain, DB_TYPE src_type,
+							  TP_VALUE_CONVERTER converter);
 
   extern TP_DOMAIN_STATUS tp_value_cast_preserve_domain (const DB_VALUE * src, DB_VALUE * dest,
 							 const TP_DOMAIN * desired_domain, bool implicit_coercion,
@@ -501,7 +576,14 @@ extern "C"
 
   extern TP_DOMAIN_STATUS tp_value_auto_cast_with_precision_check (const DB_VALUE * src, DB_VALUE * dest,
 								   const TP_DOMAIN * desired_domain);
+  extern TP_DOMAIN_STATUS tp_value_auto_cast_with_precision_check_converter (const DB_VALUE * src, DB_VALUE * dest,
+									     const TP_DOMAIN * desired_domain,
+									     DB_TYPE src_type,
+									     TP_VALUE_CONVERTER converter);
   extern TP_DOMAIN_STATUS tp_value_auto_cast (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain);
+  extern TP_DOMAIN_STATUS tp_value_auto_cast_with_converter (const DB_VALUE * src, DB_VALUE * dest,
+							     const TP_DOMAIN * desired_domain, DB_TYPE src_type,
+							     TP_VALUE_CONVERTER converter);
   extern int tp_value_str_auto_cast_to_number (DB_VALUE * src, DB_VALUE * dest, DB_TYPE * val_type);
   extern TP_DOMAIN *tp_infer_common_domain (TP_DOMAIN * arg1, TP_DOMAIN * arg2);
   extern int tp_value_string_to_double (const DB_VALUE * value, DB_VALUE * result);

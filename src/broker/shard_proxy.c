@@ -26,6 +26,9 @@
 
 #include <signal.h>
 #include <errno.h>
+#if !defined(WINDOWS)
+#include <unistd.h>
+#endif
 
 /* SHARD TODO : MV include .. */
 #include "porting.h"
@@ -56,7 +59,13 @@ T_SHM_SHARD_CONN *shm_conn_p = NULL;
 static int proxy_shm_initialize (void);
 /* END OF SHARD SHM */
 
-bool proxy_Keep_running;
+/* Cleared by cleanup() on SIGTERM/SIGINT to request a graceful shutdown that is
+ * carried out from the main loop. Initialised here rather than in main() so a
+ * signal arriving during start-up is not overwritten afterwards.
+ * volatile sig_atomic_t: written from a signal handler and polled by the loop,
+ * so the compiler must not cache it. 
+ */
+volatile sig_atomic_t proxy_Keep_running = true;
 
 static void cleanup (int signo);
 
@@ -82,12 +91,11 @@ proxy_term (void)
 static void
 cleanup (int signo)
 {
-  signal (signo, SIG_IGN);
 
-  proxy_term ();
-  exit (0);
+  (void) signo;
 
-  return;
+  /* Avoid async-signal-unsafe functions in signal handlers to prevent aborts; defer graceful shutdown to the main loop. */
+  proxy_Keep_running = false;
 }
 
 int
@@ -165,6 +173,7 @@ int
 main (int argc, char *argv[])
 {
   int error;
+  const char *conf_file = NULL;
 
   signal (SIGTERM, cleanup);
   signal (SIGINT, cleanup);
@@ -215,15 +224,24 @@ main (int argc, char *argv[])
       return error;
     }
 
-  if (sysprm_load_and_init (NULL, NULL, SYSPRM_IGNORE_INTL_PARAMS) != NO_ERROR)
+#if !defined(WINDOWS)
+  /* load the copy of cubrid.conf made at broker start, as the CAS does (boot_restart_client),
+   * so that cubrid.conf edited after the start does not change or stop a restarted proxy */
+  conf_file = getenv (CUBRID_CONF_FOR_BROKER);
+  if (conf_file != NULL && access (conf_file, R_OK) != 0)
+    {
+      conf_file = NULL;
+    }
+#endif
+
+  if (sysprm_load_and_init (NULL, conf_file, SYSPRM_IGNORE_INTL_PARAMS) != NO_ERROR)
     {
       PROXY_LOG (PROXY_LOG_MODE_ERROR, "System Parameter load failed.");
-      return error;
+      return -1;
     }
 
   PROXY_LOG (PROXY_LOG_MODE_ERROR, "Shard proxy started.");
-  proxy_Keep_running = true;
-  while (proxy_Keep_running == true)
+  while (proxy_Keep_running)
     {
       /*
        * Since every operation in proxy main is non-blocking

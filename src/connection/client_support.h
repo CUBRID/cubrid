@@ -54,8 +54,8 @@ public:
   int css_get_errno ();
   int css_client_init (int sockid, const char *server_name, const char *host_name, int client_type);
 #if defined(MULTI_CONN_TO_A_SERVER)
-  int css_client_sub_init (const char *server_name, const char *host_name, int client_type);
-  void css_client_sub_terminate (const char *host_name);
+  int css_client_sub_init (int sockid, const char *server_name, const char *host_name, int client_type);
+  void css_client_sub_terminate (bool server_error);
 #endif
   unsigned int css_send_request_to_server_with_buffer (char *host, int request, char *arg_buffer,
 						       int arg_buffer_size, char *data_buffer, int data_buffer_size);
@@ -66,6 +66,7 @@ public:
 					      int data2_buffer_size, char *reply_buffer, int reply_size);
   unsigned int css_send_req_to_server_no_reply (char *host, int request, char *arg_buffer, int arg_buffer_size);
   int css_queue_receive_data_buffer (unsigned int eid, char *buffer, int buffer_size);
+  void css_remove_receive_data_buffer (unsigned int eid);
   unsigned int css_send_error_to_server (char *host, unsigned int eid, char *buffer, int buffer_size);
   unsigned int css_send_data_to_server (char *host, unsigned int eid, char *buffer, int buffer_size);
   unsigned int css_receive_data_from_server (unsigned int eid, char **buffer, int *size);

@@ -126,6 +126,13 @@ namespace cubmethod
 	assert (false);
 	break;
 
+      case DB_TYPE_BLOB:
+      case DB_TYPE_CLOB:
+      case DB_TYPE_BFILE:
+      case DB_TYPE_CFILE:
+	// NOTE: the PL server does not read LOB values; only the type is sent and reading the column is refused there
+	break;
+
       case DB_TYPE_DATE:
       {
 	int year, month, day;
@@ -318,7 +325,7 @@ namespace cubmethod
       case DB_TYPE_NUMERIC:
       {
 	char str_buf[NUMERIC_MAX_STRING_SIZE];
-	numeric_db_value_print (value, str_buf);
+	numeric_db_value_print (&v, str_buf);
 	size += serializator.get_packed_int_size (size); /* dummy length */
 	size += serializator.get_packed_c_string_size (str_buf, strlen (str_buf), size);
       }
@@ -329,7 +336,7 @@ namespace cubmethod
       {
 	size += serializator.get_packed_int_size (size); /* codeset */
 	size += serializator.get_packed_int_size (size); /* dummy size */
-	size += serializator.get_packed_c_string_size (db_get_string (value), db_get_string_size (value), size);
+	size += serializator.get_packed_c_string_size (db_get_string (&v), db_get_string_size (&v), size);
       }
       break;
 
@@ -337,6 +344,13 @@ namespace cubmethod
       case DB_TYPE_VARBIT:
 	// NOTE: This type was not implemented at the previous version
 	assert (false);
+	break;
+
+      case DB_TYPE_BLOB:
+      case DB_TYPE_CLOB:
+      case DB_TYPE_BFILE:
+      case DB_TYPE_CFILE:
+	// only the type, see pack_value_internal ()
 	break;
 
       case DB_TYPE_OID:

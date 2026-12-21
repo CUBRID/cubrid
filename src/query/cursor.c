@@ -58,6 +58,7 @@ static void cursor_reset_current_slot (CURSOR_ID * cursor_id_p);
 static bool cursor_has_set_vobjs (DB_SET * set);
 static int cursor_fixup_set_vobjs (DB_VALUE * value);
 static int cursor_fixup_vobjs (DB_VALUE * val);
+static int cursor_refresh_object_class (const DB_VALUE * value);
 static int cursor_get_tuple_value_to_dbvalue (QFILE_TUPLE_RECORD * slot, int index, TP_DOMAIN * dom,
 					      DB_VALUE * db_value, bool copy);
 static int cursor_get_tuple_value_from_list (CURSOR_ID * c_id, int index, DB_VALUE * value, char *tuple);
@@ -354,6 +355,22 @@ cursor_copy_vobj_to_dbvalue (struct or_buf *buffer_p, DB_VALUE * value_p)
 }
 
 /*
+ * cursor_refresh_object_class () - check the class that the object of a tuple value has in the workspace
+ *   return: NO_ERROR on all ok, ER status otherwise
+ *   value(in): a db_value of the current tuple
+ */
+static int
+cursor_refresh_object_class (const DB_VALUE * value_p)
+{
+  if (DB_VALUE_DOMAIN_TYPE (value_p) != DB_TYPE_OBJECT || DB_IS_NULL (value_p))
+    {
+      return NO_ERROR;
+    }
+
+  return locator_refresh_class_of_instance (db_get_object (value_p));
+}
+
+/*
  * cursor_get_tuple_value_to_dbvalue () - decode column index of the slot's tuple into db_value
  *   return: NO_ERROR on all ok, ER status( or ER_FAILED) otherwise
  *    slot(in)         : tuple slot bound to the list's layout
@@ -369,6 +386,7 @@ cursor_get_tuple_value_to_dbvalue (QFILE_TUPLE_RECORD * slot, int index, TP_DOMA
   const PR_TYPE *pr_type;
   DB_TYPE type;
   bool is_null;
+  int rc;
 
   pr_type = domain_p->type;
   if (pr_type == NULL)
@@ -392,7 +410,8 @@ cursor_get_tuple_value_to_dbvalue (QFILE_TUPLE_RECORD * slot, int index, TP_DOMA
 	  return NO_ERROR;
 	}
       or_init (&buffer, (char *) body, length);
-      return cursor_copy_vobj_to_dbvalue (&buffer, value_p);
+      rc = cursor_copy_vobj_to_dbvalue (&buffer, value_p);
+      return (rc == NO_ERROR) ? cursor_refresh_object_class (value_p) : rc;
     }
 
   /* for all other types, the shared accessor decodes with the prim routines */
@@ -410,8 +429,8 @@ cursor_get_tuple_value_to_dbvalue (QFILE_TUPLE_RECORD * slot, int index, TP_DOMA
    * OIDs must be turned into objects.
    * VOBJs must be turned into vmops.
    */
-  return cursor_fixup_vobjs (value_p);
-
+  rc = cursor_fixup_vobjs (value_p);
+  return (rc == NO_ERROR) ? cursor_refresh_object_class (value_p) : rc;
 }
 
 /*
@@ -554,6 +573,10 @@ cursor_get_list_file_page (CURSOR_ID * cursor_id_p, VPID * vpid_p)
 					  cursor_id_p->buffer_area, &cursor_id_p->buffer_filled_size);
       if (ret_val != NO_ERROR)
 	{
+	  /* the server answers an error with an empty page, now at the head of the buffer area: forget the pages
+	   * the area held, so that header_vpid does not find the empty page */
+	  cursor_id_p->buffer_filled_size = 0;
+	  VPID_SET_NULL (&cursor_id_p->header_vpid);
 	  return ret_val;
 	}
 
@@ -668,6 +691,10 @@ cursor_construct_tuple_from_overflow_pages (CURSOR_ID * cursor_id_p, VPID * vpid
   tuple_p = cursor_id_p->tuple_record.tpl;
   offset = 0;
 
+  /* cursor_get_list_file_page () keeps buffer when it is asked for current_vpid, so current_vpid must name the page in
+   * buffer, the head page: it may still name the overflow page read last by a construction whose page request failed */
+  QFILE_COPY_VPID (&cursor_id_p->current_vpid, vpid_p);
+
   do
     {
       buffer_p = cursor_id_p->buffer;
@@ -738,8 +765,13 @@ cursor_fetch_oids (CURSOR_ID * cursor_id_p, int oid_index, DB_FETCH_MODE instant
     {
       OR_GET_OID (&cursor_id_p->oid_set[i], &tmp_oid);
       cursor_id_p->mop_set[i] = ws_mop (&tmp_oid, (MOP) NULL);
-    }
 
+      /* before the fetch: it locks the class that the mop remembers, and a locked class counts as checked */
+      if (locator_refresh_class_of_instance (cursor_id_p->mop_set[i]) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
 
   if (oid_index == 1)
     {
@@ -903,7 +935,6 @@ cursor_point_current_tuple (CURSOR_ID * cursor_id_p, int position, int offset)
     }
 
   cursor_id_p->buffer_tuple_count = QFILE_GET_TUPLE_COUNT (cursor_id_p->buffer);
-  cursor_id_p->current_tuple_length = QFILE_GET_TUPLE_LENGTH ((cursor_id_p->buffer + QFILE_PAGE_HEADER_SIZE));
 
   if (position == LAST_TPL)
     {
@@ -924,6 +955,9 @@ cursor_point_current_tuple (CURSOR_ID * cursor_id_p, int position, int offset)
     {
       return ER_FAILED;
     }
+
+  /* the length of the tuple pointed at, not of the first one in the page: cursor_next_tuple () steps by it */
+  cursor_id_p->current_tuple_length = QFILE_GET_TUPLE_LENGTH (cursor_id_p->buffer + cursor_id_p->current_tuple_offset);
 
   return NO_ERROR;
 }
@@ -985,7 +1019,8 @@ cursor_fetch_page_having_tuple (CURSOR_ID * cursor_id_p, VPID * vpid_p, int posi
 
   cursor_reset_current_slot (cursor_id_p);
 
-  if (!VPID_EQ (&(cursor_id_p->current_vpid), vpid_p))
+  /* a failed page request has dropped the buffer of the current page too, so get it again */
+  if (!VPID_EQ (&(cursor_id_p->current_vpid), vpid_p) || cursor_id_p->buffer == NULL)
     {
       if (cursor_buffer_last_page (cursor_id_p, vpid_p) != NO_ERROR)
 	{
@@ -1506,6 +1541,16 @@ cursor_next_tuple (CURSOR_ID * cursor_id_p)
     {
       VPID next_vpid;
 
+      if (cursor_id_p->buffer == NULL)
+	{
+	  /* The cursor's page buffer has been released due to a previous fetch failure.
+	   * Page data referenced by tuple members is no longer valid;
+	   * neither the page header nor tuple pointers must be used.
+	   */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_CRSPOS, 0);
+	  return DB_CURSOR_ERROR;
+	}
+
       if (cursor_id_p->current_tuple_no < cursor_id_p->buffer_tuple_count - 1)
 	{
 	  cursor_id_p->tuple_no++;
@@ -1572,6 +1617,16 @@ cursor_prev_tuple (CURSOR_ID * cursor_id_p)
   else if (cursor_id_p->position == C_ON)
     {
       VPID prev_vpid;
+
+      if (cursor_id_p->buffer == NULL)
+	{
+	  /* The cursor's page buffer has been released due to a previous fetch failure.
+	   * Page data referenced by tuple members is no longer valid;
+	   * neither the page header nor tuple pointers must be used.
+	   */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_CRSPOS, 0);
+	  return DB_CURSOR_ERROR;
+	}
 
       if (cursor_id_p->current_tuple_no > 0)
 	{

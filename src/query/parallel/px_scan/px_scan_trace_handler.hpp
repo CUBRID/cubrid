@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,6 +24,7 @@
 
 #include "system.h"
 #include <atomic>
+#include <string>
 #include <vector>
 #include "thread_entry.hpp"
 #include "scan_manager.h"
@@ -39,18 +39,25 @@ namespace parallel_scan
     UINT64 fetches;
     UINT64 ioreads;
     UINT64 fetch_time;
+    OOS_READ_STATS oos_reads;
     UINT64 read_rows;
     UINT64 qualified_rows;
     struct timeval elapsed_time;
 
     /* index scan only */
     UINT64 read_keys;
+    UINT64 read_ahead_pages;
     UINT64 qualified_keys;
     UINT64 key_qualified_rows;
     UINT64 data_qualified_rows;
     struct timeval elapsed_lookup;
     bool covered_index;
     bool multi_range_opt;
+    int bitmap_heap;
+    struct timeval bitmap_time;	/* the heap step of a scan through a bitmap */
+    UINT64 bitmap_fetches;
+    UINT64 bitmap_ioreads;
+    UINT64 bitmap_pages;
     bool index_skip_scan;
     bool loose_index_scan;
     bool need_count_only;
@@ -73,15 +80,18 @@ namespace parallel_scan
   {
     public:
       trace_handler() = default;
-      ~trace_handler() = default;
+      ~trace_handler();
 
-      void add_trace (UINT64 fetches, UINT64 ioreads, UINT64 fetch_time, SCAN_ID *scan_id,
-		      struct timeval elapsed_time);
-      /* Stored-procedure (regu call) evaluation counters a worker accumulated. They are folded
-       * into the leader's own perfmon by merge_stats (), which is what feeds xasl->func_stats and
-       * the trace's FUNC line; a worker's copy is otherwise discarded with its px_stats array.
-       * Kept apart from child_stats because the FUNC line is one aggregate, not per worker. */
-      void add_sp_stats (UINT64 calls, UINT64 time, UINT64 fetches, UINT64 ioreads);
+      void add_trace (UINT64 fetches, UINT64 ioreads, UINT64 fetch_time, const OOS_READ_STATS &oos_reads,
+		      SCAN_ID *scan_id, struct timeval elapsed_time);
+      /* the EXPR_COMPILE listing of a worker's XASL clone (expr_compile.h).  The compiled
+       * programs live and die with the worker clones, so the coordinator's XASL -- the one
+       * the SQL trace dumps -- never has any; the first worker to report keeps its listing
+       * here and the scan's trace prints it (every worker compiles the same clone the same way). */
+      void add_expr_compile_dump (xasl_node *xasl, SCAN_ID *scan_id);
+      /* a worker hands over everything it counted when it ends; merge_stats () merges the sum into the leader */
+      void add_px_stats (const UINT64 *worker_stats);
+      /* once per scan (re)open, however the scan ends: the end path and the close path may both call it */
       void merge_stats (THREAD_ENTRY *thread_p, SCAN_STATS *scan_stats);
       void clear();
       void set_topnsort_used()
@@ -95,11 +105,10 @@ namespace parallel_scan
       std::vector<child_stats> m_stats;
       std::mutex m_stats_mutex;
       /* guarded by m_stats_mutex */
-      UINT64 m_sp_calls = 0;
-      UINT64 m_sp_time = 0;
-      UINT64 m_sp_fetches = 0;
-      UINT64 m_sp_ioreads = 0;
+      UINT64 *m_px_stats = nullptr;	/* the workers' statistics, summed */
+      bool m_merged = false;
       trace_storage_for_sibling_xasl m_trace_storage_for_sibling_xasl;
+      std::string m_expr_compile_dump;	/* guarded by m_stats_mutex */
     private:
       std::atomic<bool> m_topnsort_used {false};
   };
@@ -116,15 +125,17 @@ namespace parallel_scan
 
       void add_stats (trace_handler &trace_handler);
       void dump_stats_text (FILE *fp, int indent, char *class_name);
+      void dump_bitmap_heap_stats_text (FILE *fp, int indent);
       void dump_stats_json (trace_json_t *scan, char *class_name);
       void set_last_partition_stats (SCAN_STATS *partition_stats);
     private:
       std::vector<child_stats> m_stats;
-      child_stats m_stats_last;
+      child_stats m_stats_last = {};
       RESULT_TYPE m_result_type;
       SCAN_TYPE m_scan_type;
       bool m_is_initialized;
       bool m_topnsort_used = false;
+      std::string m_expr_compile_dump;	/* one worker's EXPR_COMPILE listing, see trace_handler */
   };
 }
 

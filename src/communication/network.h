@@ -289,7 +289,55 @@
   /* server-side full-scan reservoir histogram build */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_HISTOGRAM_BUILD_BY_RESERVOIR) \
   \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_COMPACT_OVERFLOW)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_COMPACT_OVERFLOW) \
+  \
+  /* bind-value plan variants of a cached query */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_QM_BIND_VARIANT) \
+  \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_QM_QUERY_DROP_CLONES) \
+  \
+  /* cdc channel authentication - appended at the end so no existing request number moves */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_CDC_AUTH_CHALLENGE) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_CDC_AUTH_RESPONSE) \
+  \
+  /* progress of UPDATE STATISTICS ON ALL CLASSES, written to the event log */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_LOG_STATS_PROGRESS) \
+  \
+  /* shared byte-stream transport, both directions */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_INIT) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_SEND_DATA) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_END) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_ABORT) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_READ_OPEN) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_READ) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_RELEASE) \
+  \
+  /* the transitional internal LOB upload-token protocol */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_UPLOAD_RELEASE) \
+  /* END of an internal LOB DML stream, whose statement may call back to the client */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_DML_END) \
+  /* the internal LOB locators a session's client was given, kept in the session when a CAS lets the client go */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_ISSUED) \
+  \
+  /* what the cached XASL of an XASL_ID writes, for a stored procedure inside a SQL statement */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_QM_QUERY_GET_STMT_INFO) \
+  \
+  /* password proof for a client login or user switch, appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_CHALLENGE) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE) \
+  \
+  /* one MVCC snapshot for the connections of a client process (unloaddb --fetcher-count), appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT) \
+  /* distributed (2PC) transaction information for tranlist --global, appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_GETPACK_GLOBAL_TRAN) \
+  \
+  /* the smallest or largest key of an index, for the optimizer's estimate past a stale histogram */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY) \
+  \
+  /* cubrid killtran on a distributed (2PC) transaction, and the check of the CAS for a heuristic decision */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_RESOLVE) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC)
 
 enum net_server_request
 {
@@ -331,6 +379,7 @@ extern int net_server_start (const char *name);
 /* Misc */
 extern const char *get_capability_string (int cap, int cap_type);
 extern const char *get_net_request_name (int request);
+extern bool net_request_is_no_reply (int request);
 
 typedef enum
 {

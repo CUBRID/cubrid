@@ -26,6 +26,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <assert.h>
 #if !defined(WINDOWS)
 #include <langinfo.h>
@@ -50,6 +51,7 @@
 #include "db.h"
 #endif /* !defined (SERVER_MODE) */
 #include "dbtype.h"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -295,11 +297,26 @@ static int lang_split_key_w_exp (const LANG_COLLATION * lang_coll, const bool is
 static int lang_split_key_euckr (const LANG_COLLATION * lang_coll, const bool is_desc, const unsigned char *str1,
 				 const int size1, const unsigned char *str2, const int size2, const unsigned char **key,
 				 int *byte_size, bool ignore_trailing_space);
-static unsigned int lang_mht2str_byte (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
-static unsigned int lang_mht2str_default (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
-static unsigned int lang_mht2str_utf8 (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
-static unsigned int lang_mht2str_utf8_exp (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
-static unsigned int lang_mht2str_ko (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+STATIC_INLINE unsigned int lang_cp_to_weight_utf8 (const unsigned int cp, const unsigned int *weights,
+						   const int w_count) __attribute__ ((ALWAYS_INLINE));
+static UINT64 lang_mht2str_utf8 (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+static UINT64 lang_mht2str_utf8_w_contr (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+STATIC_INLINE void lang_hash_weight (UINT64 * hash_key, int *zeros, const unsigned int weight,
+				     const bool hold_zero) __attribute__ ((ALWAYS_INLINE));
+static UINT64 lang_mht2str_utf8_exp (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+static UINT64 lang_mht2str_byte (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+static UINT64 lang_mht2str_byte_en_cs (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+STATIC_INLINE UINT64 lang_hash_bytes (const unsigned char *str, int size, bool nul_as_space, bool to_upper)
+  __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 lang_hash_u64_add (UINT64 hash_key, UINT64 chunk, bool nul_as_space, bool to_upper)
+  __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 lang_hash_u64_nul_as_space (UINT64 chunk) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 lang_hash_u64_upper (UINT64 chunk) __attribute__ ((ALWAYS_INLINE));
+#if !defined (NDEBUG)
+static void lang_verify_mht2str_weights (const LANG_COLLATION * lang_coll);
+#endif
+static UINT64 lang_mht2str_ko (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+static UINT64 lang_mht2str_binary (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
 static void lang_init_coll_en_ci (LANG_COLLATION * lang_coll);
 static void lang_init_coll_en_cs (LANG_COLLATION * lang_coll);
 static void lang_init_coll_Utf8_tr_cs (LANG_COLLATION * lang_coll);
@@ -330,6 +347,43 @@ static void lang_initloc_en_iso88591 (LANG_LOCALE_DATA * ld);
 
 static void lang_initloc_en_binary (LANG_LOCALE_DATA * ld);
 
+/*
+ * The hash of a string key is its collation's mht2str, mixed by mht_valhash (): strings the collation's fastcmp finds
+ * equal hash alike.
+ *
+ *   collation            SQL name        fastcmp                   mht2str                    hashes
+ *   -------------------  --------------  ------------------------  -------------------------  ------------------------
+ *   coll_Iso_binary      iso88591_bin    lang_fastcmp_byte         lang_mht2str_byte_en_cs    8 bytes at a time
+ *   coll_Utf8_binary     utf8_bin        lang_fastcmp_byte         lang_mht2str_byte_en_cs    8 bytes at a time
+ *   coll_Iso88591_en_cs  iso88591_en_cs  lang_fastcmp_byte         lang_mht2str_byte_en_cs    8 bytes at a time
+ *   coll_Iso88591_en_ci  iso88591_en_ci  lang_fastcmp_byte         lang_mht2str_byte          8 bytes at a time, upper
+ *   coll_Utf8_en_cs      utf8_en_cs      lang_fastcmp_byte         lang_mht2str_byte_en_cs    8 bytes at a time
+ *   coll_Utf8_en_ci      utf8_en_ci      lang_fastcmp_byte         lang_mht2str_byte          8 bytes at a time, upper
+ *   coll_Utf8_tr_cs      utf8_tr_cs      lang_strcmp_utf8          lang_mht2str_utf8          code point weights
+ *   coll_Utf8_ko_cs      utf8_ko_cs      lang_strcmp_utf8          lang_mht2str_utf8          code point weights
+ *   coll_Euckr_bin       euckr_bin       lang_fastcmp_ko           lang_mht2str_ko            EUC-KR character weights
+ *   coll_Binary          binary          lang_fastcmp_binary       lang_mht2str_binary        8 bytes at a time
+ *   loaded               expansions      lang_strcmp_utf8_uca      lang_mht2str_utf8_exp      weights per level
+ *   loaded               contractions    lang_strcmp_utf8_w_contr  lang_mht2str_utf8_w_contr  contraction weights
+ *   loaded               neither         lang_strcmp_utf8          lang_mht2str_utf8          code point weights
+ *
+ * 8 bytes at a time: coll_Binary leaves out the trailing NULs; the others hash a NUL as a space and leave out the
+ *   trailing spaces and NULs, which lang_fastcmp_byte () weighs 0.
+ * upper: 'a' to 'z' hash as 'A' to 'Z'.
+ * contraction weights: a contraction weighs as one unit, other code points one by one.
+ * weights per level: each level the collation compares, hashed on its own.
+ * loaded: a collation of a locale library (cubrid genlocale), with expansions (uca_exp_num > 1), with contractions and
+ *   no expansions (count_contr > 0) or with neither.
+ *
+ * The code point and EUC-KR collations do not hash 8 bytes at a time:
+ *   - a loaded collation gives one weight to different code points that compare equal (uca_support.c)
+ *   - intl_utf8_to_cp () reads some different bytes of an invalid UTF-8 string as the same code point
+ *   - an EUC space (0xA1 0xA1) weighs 0 only at a character's start
+ *
+ * Strings fastcmp tells apart may hash alike too: with ignore_trailing_space off, 'a' and 'a ' compare apart but hash
+ * alike, a collision the comparison after the hash resolves.
+ */
+
 static LANG_COLLATION coll_Utf8_en_cs = {
   INTL_CODESET_UTF8, 1, 1, DEFAULT_COLL_OPTIONS, NULL,
   /* collation data */
@@ -345,8 +399,9 @@ static LANG_COLLATION coll_Utf8_en_cs = {
   lang_strmatch_utf8,
   lang_next_coll_char_utf8,
   lang_split_key_utf8,
-  lang_mht2str_byte,
-  lang_init_coll_en_cs
+  lang_mht2str_byte_en_cs,
+  lang_init_coll_en_cs,
+  LANG_LOCKSTEP_NONE
 };
 
 static void lang_initloc_en_utf8 (LANG_LOCALE_DATA * ld);
@@ -376,8 +431,9 @@ static LANG_COLLATION coll_Iso88591_en_cs = {
   lang_strmatch_byte,
   lang_next_alpha_char_iso88591,
   lang_split_key_iso,
-  lang_mht2str_default,
-  NULL
+  lang_mht2str_byte_en_cs,
+  NULL,
+  LANG_LOCKSTEP_NONE
 };
 
 /* locale data */
@@ -550,7 +606,8 @@ static LANG_COLLATION coll_Utf8_ko_cs = {
   lang_next_coll_char_utf8,
   lang_split_key_utf8,
   lang_mht2str_utf8,
-  lang_init_coll_en_cs
+  lang_init_coll_en_cs,
+  LANG_LOCKSTEP_NONE
 };
 
 /* built-in support of Korean in UTF-8 : date-time conversions as in English
@@ -610,7 +667,8 @@ static LANG_COLLATION coll_Euckr_bin = {
   lang_next_alpha_char_ko,
   lang_split_key_euckr,
   lang_mht2str_ko,
-  lang_init_coll_en_cs
+  lang_init_coll_en_cs,
+  LANG_LOCKSTEP_NONE
 };
 
 /* built-in support of Korean in EUC-KR : date-time conversions as in English
@@ -667,8 +725,9 @@ static LANG_COLLATION coll_Binary = {
   lang_strmatch_binary,
   lang_next_alpha_char_iso88591,
   lang_split_key_binary,
-  lang_mht2str_default,
-  NULL
+  lang_mht2str_binary,
+  NULL,
+  LANG_LOCKSTEP_NONE
 };
 
 static LANG_LOCALE_DATA lc_English_binary = {
@@ -709,8 +768,9 @@ static LANG_COLLATION coll_Iso_binary = {
   lang_strmatch_byte,
   lang_next_alpha_char_iso88591,
   lang_split_key_iso,
-  lang_mht2str_default,
-  NULL
+  lang_mht2str_byte_en_cs,
+  NULL,
+  LANG_LOCKSTEP_NONE
 };
 
 static LANG_COLLATION coll_Utf8_binary = {
@@ -730,8 +790,9 @@ static LANG_COLLATION coll_Utf8_binary = {
   /* 'next' and 'split_point' functions must handle UTF-8 chars */
   lang_next_coll_char_utf8,
   lang_split_key_utf8,
-  lang_mht2str_byte,
-  NULL
+  lang_mht2str_byte_en_cs,
+  NULL,
+  LANG_LOCKSTEP_NONE
 };
 
 static LANG_COLLATION coll_Iso88591_en_ci = {
@@ -750,7 +811,8 @@ static LANG_COLLATION coll_Iso88591_en_ci = {
   lang_next_coll_byte,
   lang_split_key_byte,
   lang_mht2str_byte,
-  lang_init_coll_en_ci
+  lang_init_coll_en_ci,
+  LANG_LOCKSTEP_NONE
 };
 
 static LANG_COLLATION coll_Utf8_en_ci = {
@@ -769,7 +831,8 @@ static LANG_COLLATION coll_Utf8_en_ci = {
   lang_next_coll_char_utf8,
   lang_split_key_utf8,
   lang_mht2str_byte,
-  lang_init_coll_en_ci
+  lang_init_coll_en_ci,
+  LANG_LOCKSTEP_NONE
 };
 
 static LANG_COLLATION coll_Utf8_tr_cs = {
@@ -788,7 +851,8 @@ static LANG_COLLATION coll_Utf8_tr_cs = {
   lang_next_coll_char_utf8,
   lang_split_key_utf8,
   lang_mht2str_utf8,
-  lang_init_coll_Utf8_tr_cs
+  lang_init_coll_Utf8_tr_cs,
+  LANG_LOCKSTEP_NONE
 };
 
 static LANG_LOCALE_DATA lc_Turkish_utf8 = {
@@ -877,6 +941,11 @@ lang_init_builtin (void)
   for (i = 0; i < (int) (sizeof (built_In_collations) / sizeof (built_In_collations[0])); i++)
     {
       lang_set_byte_lockstep_like (built_In_collations[i]);
+
+#if !defined (NDEBUG)
+      /* assert what the hash functions assume of the weights the init functions write */
+      lang_verify_mht2str_weights (built_In_collations[i]);
+#endif
     }
 
   /* register all built-in locales allowed in current charset Support for multiple locales is required for switching
@@ -1755,7 +1824,7 @@ lang_get_collation_by_name (const char *coll_name)
 
   for (i = 0; i < LANG_MAX_COLLATIONS; i++)
     {
-      if (strcmp (coll_name, lang_Collations[i]->coll.coll_name) == 0)
+      if (strcasecmp (coll_name, lang_Collations[i]->coll.coll_name) == 0)
 	{
 	  return lang_Collations[i];
 	}
@@ -2938,37 +3007,8 @@ lang_strmatch_utf8 (const LANG_COLLATION * lang_coll, bool is_match, const unsig
 	    }
 	}
 
-      if (cp1 < (unsigned int) alpha_cnt)
-	{
-	  if (cp1 == SPACE)
-	    {
-	      w_cp1 = ZERO;
-	    }
-	  else
-	    {
-	      w_cp1 = weight_ptr[cp1];
-	    }
-	}
-      else
-	{
-	  w_cp1 = cp1;
-	}
-
-      if (cp2 < (unsigned int) alpha_cnt)
-	{
-	  if (cp2 == SPACE)
-	    {
-	      w_cp2 = ZERO;
-	    }
-	  else
-	    {
-	      w_cp2 = weight_ptr[cp2];
-	    }
-	}
-      else
-	{
-	  w_cp2 = cp2;
-	}
+      w_cp1 = lang_cp_to_weight_utf8 (cp1, weight_ptr, alpha_cnt);
+      w_cp2 = lang_cp_to_weight_utf8 (cp2, weight_ptr, alpha_cnt);
 
       if (w_cp1 != w_cp2)
 	{
@@ -3227,75 +3267,157 @@ lang_strmatch_utf8_w_contr (const LANG_COLLATION * lang_coll, bool is_match, con
   return 0;
 }
 
-#define ADD_TO_HASH(pseudo_key, w)	    \
-  do {					    \
-    unsigned int i;			    \
-    pseudo_key = (pseudo_key << 4) + w;	    \
-    i = pseudo_key & 0xf0000000;	    \
-    if (i != 0)				    \
-      {					    \
-	pseudo_key ^= i >> 24;		    \
-	pseudo_key ^= i;		    \
-      }					    \
-  } while (0)
+/*
+ * lang_cp_to_weight_utf8 () - the weight of a code point, which lang_strmatch_utf8 () compares and lang_mht2str_utf8 ()
+ *   hashes
+ *   return: weight
+ *   cp(in): code point
+ *   weights(in): weight table of the collation
+ *   w_count(in): code points the table weighs
+ *
+ * Behavior:
+ *   A space weighs 0 whatever the table holds, and a code point past the table weighs itself.
+ */
+STATIC_INLINE unsigned int
+lang_cp_to_weight_utf8 (const unsigned int cp, const unsigned int *weights, const int w_count)
+{
+  if (cp >= (unsigned int) w_count)
+    {
+      return cp;
+    }
+  return (cp == SPACE) ? ZERO : weights[cp];
+}
 
 /*
- * lang_mht2str_utf8() - computes hash 2 style for a UTF-8 string having
- *			 collation without expansions
- *
+ * lang_mht2str_utf8 () - hash a UTF-8 string as lang_strcmp_utf8 () compares it
  *   return: hash value
- *   lang_coll(in) : collation data
+ *   lang_coll(in): collation without contractions and expansions
  *   str(in):
  *   size(in):
+ *
+ * Behavior:
+ *   - A code point weighs as the compare function weighs it (lang_cp_to_weight_utf8 ()):
+ *       + a built-in collation by weights_ti: weights differs from weights_ti only in the space, which
+ *         lang_cp_to_weight_utf8 () weighs 0 (lang_verify_mht2str_weights ())
+ *       + a loaded collation by weights
+ *   - Trailing weights 0 are not hashed, so strings that differ only in them hash alike.
+ *
+ * Steps:
+ *   Step 1: leave out the trailing spaces (a CHAR's pad) without decoding them, but the first
+ *           INTL_UTF8_MAX_CHAR_SIZE - 1 of them.
+ *   Step 2: read the weight of the next code point.
+ *   Step 3: hash the weight, holding a weight 0 back.
  */
-static unsigned int
+static UINT64
 lang_mht2str_utf8 (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
 {
-  const unsigned char *str_end;
+  const COLL_DATA *coll_data = &(lang_coll->coll);
+  const unsigned int *weights = (lang_coll->built_in) ? coll_data->weights_ti : coll_data->weights;
+  const unsigned char *str_end = str + size;
   unsigned char *str_next;
-  unsigned int cp, w;
-  const COLL_DATA *coll = &(lang_coll->coll);
-  const int alpha_cnt = coll->w_count;
-  const unsigned int *weight_ptr = lang_coll->coll.weights;
-  unsigned int pseudo_key = 0;
+  UINT64 hash_key = MHT_FNV_OFFSET_64;
+  int zeros = 0;		/* weights 0 not hashed yet */
+  unsigned int cp, weight;
 
-  str_end = str + size;
-
-  for (; str < str_end;)
+  /* Step 1: leave out the trailing spaces; a UTF-8 byte 0x20 is a space, which weighs 0 */
+  while (str_end > str && str_end[-1] == ASCII_SPACE)
     {
-      assert (str_end - str > 0);
-
-      cp = intl_utf8_to_cp (str, CAST_BUFLEN (str_end - str), &str_next);
-
-      if (cp < (unsigned int) alpha_cnt)
-	{
-	  COLL_CONTRACTION *contr = NULL;
-
-	  if (coll->count_contr > 0 && str_end - str >= coll->contr_min_size && cp >= coll->cp_first_contr_offset
-	      && cp < (coll->cp_first_contr_offset + coll->cp_first_contr_count)
-	      && ((contr = lang_get_contr_for_string (coll, str, CAST_BUFLEN (str_end - str), cp)) != NULL))
-	    {
-	      assert (contr != NULL);
-
-	      w = contr->wv;
-	      str_next = (unsigned char *) str + contr->size;
-	    }
-	  else
-	    {
-	      w = weight_ptr[cp];
-	    }
-	}
-      else
-	{
-	  w = cp;
-	}
-
-      ADD_TO_HASH (pseudo_key, w);
-
-      str = str_next;
+      str_end--;
     }
 
-  return pseudo_key;
+  /* keep the first INTL_UTF8_MAX_CHAR_SIZE - 1 of them: a malformed lead byte before them reads them as its next bytes
+   * (intl_utf8_to_cp () does not check them), as the compare function does; a space read alone weighs 0 */
+  str_end += MIN (INTL_UTF8_MAX_CHAR_SIZE - 1, (str + size) - str_end);
+
+  while (str < str_end)
+    {
+      /* Step 2: read the weight of the next code point */
+      cp = intl_utf8_to_cp (str, CAST_BUFLEN (str_end - str), &str_next);
+      str = str_next;
+      weight = lang_cp_to_weight_utf8 (cp, weights, coll_data->w_count);
+
+      /* Step 3: hash the weight, holding a weight 0 back */
+      lang_hash_weight (&hash_key, &zeros, weight, true);
+    }
+
+  return hash_key;
+}
+
+/*
+ * lang_mht2str_utf8_w_contr () - hash a UTF-8 string as lang_strcmp_utf8_w_contr () compares it
+ *   return: hash value
+ *   lang_coll(in): collation with contractions
+ *   str(in):
+ *   size(in):
+ *
+ * Behavior:
+ *   - A contraction weighs as one unit. Any other code point weighs as lang_strmatch_utf8_w_contr () weighs it: by
+ *     weights, a space included, and itself past the table.
+ *   - Trailing weights 0 are not hashed, so strings that differ only in them hash alike.
+ *   - The compare function reads the trailing weights without contractions (lang_str_utf8_trail_zero_weights ()). The
+ *     two readings agree because it assumes that no contraction starts at a code point of weight 0.
+ *
+ * Steps:
+ *   Step 1: read the weight of the next contraction or code point.
+ *   Step 2: hash the weight, holding a weight 0 back.
+ */
+static UINT64
+lang_mht2str_utf8_w_contr (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
+{
+  const COLL_DATA *coll_data = &(lang_coll->coll);
+  const unsigned char *str_end = str + size;
+  unsigned char *str_next;
+  UINT64 hash_key = MHT_FNV_OFFSET_64;
+  int zeros = 0;		/* weights 0 not hashed yet */
+  unsigned int weight;
+
+  while (str < str_end)
+    {
+      /* Step 1: read the weight of the next contraction or code point */
+      weight = lang_get_w_first_el (coll_data, str, CAST_BUFLEN (str_end - str), &str_next, false);
+      str = str_next;
+
+      /* Step 2: hash the weight, holding a weight 0 back */
+      lang_hash_weight (&hash_key, &zeros, weight, true);
+    }
+
+  return hash_key;
+}
+
+/*
+ * lang_hash_weight () - add a weight to the hash
+ *   hash_key(in/out): the hash
+ *   zeros(in/out): the weights 0 not hashed yet
+ *   weight(in): the weight
+ *   hold_zero(in): true to hold a weight 0 back, false to skip it
+ *
+ * Behavior:
+ *   - A weight 0 held back is hashed only when a nonzero weight follows it, so strings that differ only in trailing
+ *     weights 0 hash alike: a compare function that leaves them out finds the strings equal, and one that counts them
+ *     finds them apart, a collision.
+ *   - lang_mht2str_utf8_exp () passes false for a character other than a space, whose weights 0 the UCA compare
+ *     functions skip.
+ *
+ * Method:
+ *   A weight is one FNV-1a step, taken whole, not byte by byte; a weight 0 held back is the step (hash ^ 0) * prime.
+ */
+STATIC_INLINE void
+lang_hash_weight (UINT64 * hash_key, int *zeros, const unsigned int weight, const bool hold_zero)
+{
+  if (weight == 0)
+    {
+      if (hold_zero)
+	{
+	  (*zeros)++;
+	}
+      return;
+    }
+
+  for (; *zeros > 0; (*zeros)--)
+    {
+      *hash_key *= MHT_FNV_PRIME_64;
+    }
+  *hash_key = (*hash_key ^ weight) * MHT_FNV_PRIME_64;
 }
 
 /*
@@ -3339,7 +3461,13 @@ lang_get_w_first_el (const COLL_DATA * coll, const unsigned char *str, const int
 	}
       else
 	{
-	  if (cp == ASCII_SPACE && ignore_trailing_space)
+	  /* a space weighs zero whatever ignore_trailing_space is, as in the comparison of a collation without
+	   * contractions (lang_strmatch_utf8 ()): the prefix key of an index page split has to follow the order of the
+	   * keys it gives.  With the weight of the table, a key that begins with a space, which sorts before one that
+	   * begins with a control character, looked like the larger of the two to lang_split_key_utf8 () (CBRD-28775).
+	   * The comparison of a collation with contractions (lang_strmatch_utf8_w_contr ()) takes the weight of the
+	   * table for a space, and so does this. */
+	  if (cp == ASCII_SPACE && coll->count_contr == 0)
 	    {
 	      return 0;
 	    }
@@ -3746,6 +3874,9 @@ lang_strmatch_utf8_uca_w_level (const COLL_DATA * coll_data, const int level, bo
 	      if (!(has_last_escape && str2 + c_size >= str2_end))
 		{
 		  str2 += c_size;
+
+		  /* cmp_offset counts str1 bytes, which no longer line up with str2 */
+		  compute_offset = false;
 		}
 	    }
 
@@ -3990,125 +4121,6 @@ exit:
 }
 
 /*
- * lang_mht2str_utf8_exp() -
- *
- *   return: negative if str1 < str2, positive if str1 > str2, zero otherwise
- *   coll_data(in) : collation data
- *   level(in) : current UCA level to compare
- *   is_match(in) : true if match, otherwise is compare
- *   str1(in):
- *   size1(in):
- *   str2(in): this is the pattern string in case of match
- *   size2(in):
- *   escape(in): pointer to escape character (multi-byte allowed)
- *		 (used in context of LIKE)
- *   has_last_escape(in): true if it should check if last character is the
- *			  escape character
- *   offset_next_level(in/out) : offset in bytes from which to start the
- *				 compare; used to avoid compare between
- *				 binary identical part in consecutive compare
- *				 levels
- *   str1_match_size(out): size from str1 which is matched with str2
- */
-static unsigned int
-lang_mht2str_utf8_exp (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
-{
-  const unsigned char *str_end;
-  unsigned char *str_next;
-  const COLL_DATA *coll_data = &(lang_coll->coll);
-  UCA_L13_W *uca_w_l13 = NULL;
-  UCA_L4_W *uca_w_l4 = NULL;
-  int num_ce = 0;
-  int ce_index = 0;
-  unsigned int w, cp;
-  const int alpha_cnt = coll_data->w_count;
-  const int exp_num = coll_data->uca_exp_num;
-  unsigned int pseudo_key = 0;
-  unsigned int level;
-  int str_size;
-
-  str_end = str + size;
-
-  str_next = (unsigned char *) str;
-
-  for (;;)
-    {
-      if (num_ce == 0)
-	{
-	  str = str_next;
-	  if (str >= str_end)
-	    {
-	      break;
-	    }
-
-	  str_size = CAST_BUFLEN (str_end - str);
-	  cp = intl_utf8_to_cp (str, str_size, &str_next);
-
-	  if (cp < (unsigned int) alpha_cnt)
-	    {
-	      COLL_CONTRACTION *contr = NULL;
-
-	      if (coll_data->count_contr > 0 && str_size >= coll_data->contr_min_size
-		  && cp >= coll_data->cp_first_contr_offset
-		  && cp < (coll_data->cp_first_contr_offset + coll_data->cp_first_contr_count)
-		  && ((contr = lang_get_contr_for_string (coll_data, str, str_size, cp)) != NULL))
-		{
-		  assert (contr != NULL);
-		  uca_w_l13 = contr->uca_w_l13;
-		  if (coll_data->uca_opt.sett_strength >= TAILOR_QUATERNARY)
-		    {
-		      uca_w_l4 = contr->uca_w_l4;
-		    }
-		  num_ce = contr->uca_num;
-		  str_next = (unsigned char *) str + contr->size;
-		}
-	      else
-		{
-		  uca_w_l13 = &(coll_data->uca_w_l13[cp * exp_num]);
-		  if (coll_data->uca_opt.sett_strength >= TAILOR_QUATERNARY)
-		    {
-		      uca_w_l4 = &(coll_data->uca_w_l4[cp * exp_num]);
-		    }
-		  num_ce = coll_data->uca_num[cp];
-		  /* leave next pointer to the value returned by 'intl_utf8_to_cp' */
-		}
-	    }
-	  else
-	    {
-	      uca_w_l13 = &uca_l13_max_weight;
-	      if (coll_data->uca_opt.sett_strength >= TAILOR_QUATERNARY)
-		{
-		  uca_w_l4 = &uca_l4_max_weight;
-		}
-	      num_ce = 1;
-	      /* leave next pointer to the value returned by 'intl_utf8_to_cp' */
-	    }
-
-	  assert (num_ce > 0);
-
-	  ce_index = 0;
-	}
-
-      if (num_ce == 0 && str >= str_end)
-	{
-	  break;
-	}
-
-      for (level = 0; level < (unsigned int) coll_data->uca_opt.sett_strength; level++)
-	{
-	  w = GET_UCA_WEIGHT (level, ce_index, uca_w_l13, uca_w_l4);
-	  ADD_TO_HASH (pseudo_key, w);
-	}
-
-      ce_index++;
-      num_ce--;
-    }
-
-  return pseudo_key;
-}
-
-
-/*
  * lang_back_strmatch_utf8_uca_w_level() - string match or compare for UTF8
  *	collation employing full UCA weights (expansions and contractions)
  *
@@ -4156,12 +4168,12 @@ lang_back_strmatch_utf8_uca_w_level (const COLL_DATA * coll_data, bool is_match,
   str1_start = str1;
   str2_start = str2;
 
-  while (*str1_last == ASCII_SPACE)
+  while (str1_last >= str1_start && *str1_last == ASCII_SPACE)
     {
       str1_last--;
     }
 
-  while (*str2_last == ASCII_SPACE)
+  while (str2_last >= str2_start && *str2_last == ASCII_SPACE)
     {
       str2_last--;
     }
@@ -4203,11 +4215,16 @@ lang_back_strmatch_utf8_uca_w_level (const COLL_DATA * coll_data, bool is_match,
 	    {
 	      unsigned char *str2_prev_prev;
 
-	      (void) intl_back_utf8_to_cp (str2, str2_start, &str2_prev_prev);
+	      (void) intl_back_utf8_to_cp (str2_start, str2, &str2_prev_prev);
 
 	      if (intl_cmp_char (str2_prev_prev + 1, escape, INTL_CODESET_UTF8, &c_size) == 0)
 		{
+		  /* the escape escapes the character read before it: skip it */
 		  str2 = str2_prev_prev;
+		  if (str2 < str2_start)
+		    {
+		      goto compare;
+		    }
 		}
 	    }
 
@@ -4544,6 +4561,426 @@ lang_strmatch_utf8_uca_w_coll_data (const COLL_DATA * coll_data, bool is_match, 
 }
 
 /*
+ * lang_mht2str_utf8_exp () - hash a UTF-8 string as lang_strcmp_utf8_uca () compares it
+ *   return: hash value
+ *   lang_coll(in): collation with expansions
+ *   str(in):
+ *   size(in):
+ *
+ * Behavior:
+ *   - A weight 0 is skipped unless its character is a space, as the compare functions skip it.
+ *   - Trailing weights 0 are not hashed, so strings that differ only in them hash alike.
+ *   - An empty string is not returned early: it must hash as the strings of weights 0 only that equal it, whose levels'
+ *     hashes stay at the offset into Step 3. Step 1 reads nothing of it, and only Step 2, which starts at the last
+ *     character, leaves it out.
+ *
+ * Method:
+ *   Each level lang_strmatch_utf8_uca_w_coll_data () compares is hashed on its own, in the order the compare functions
+ *   read it: a backwards level 2 from the end, without the trailing spaces (lang_back_strmatch_utf8_uca_w_level ()).
+ *
+ * Steps:
+ *   Step 1: hash levels 1, 3 and 4, and a forward level 2, from the start.
+ *   Step 2: hash a backwards level 2 from the end.
+ *   Step 3: combine the levels' hashes.
+ */
+static UINT64
+lang_mht2str_utf8_exp (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
+{
+  const COLL_DATA *coll_data = &(lang_coll->coll);
+  const unsigned char *str_end = str + size;
+  unsigned char *str_next;
+  UINT64 hash_key[4] = { MHT_FNV_OFFSET_64, MHT_FNV_OFFSET_64, MHT_FNV_OFFSET_64, MHT_FNV_OFFSET_64 };	/* per level */
+  int zeros[4] = { 0, 0, 0, 0 };	/* weights 0 of spaces not hashed yet */
+  bool is_space;		/* the character is a space: its weights 0 are held, not skipped */
+
+  /*
+   * The collation elements (CE) of a character: a CE is one set of weights, one per level. Most characters have one CE
+   * and an expansion has more. num_ce counts them and ce_index is the one read.
+   */
+  UCA_L13_W *uca_w_l13 = NULL;
+  UCA_L4_W *uca_w_l4 = NULL;
+  unsigned int cp_contr;
+  int num_ce, num_ce_l4, ce_index;
+
+  /* a backwards level 2 reads from the string's end */
+  const unsigned char *str_start = str;
+
+  /* the levels compared: level 3 for a primary strength only with the case level */
+  const UCA_OPTIONS *opt = &(coll_data->uca_opt);
+  const bool l2 = (opt->sett_strength >= TAILOR_SECONDARY);
+  const bool l3 = (opt->sett_strength >= TAILOR_TERTIARY || (opt->sett_strength == TAILOR_PRIMARY
+							     && opt->sett_caseLevel));
+  const bool l4 = (opt->sett_strength >= TAILOR_QUATERNARY);
+  const bool l2_forward = l2 && !opt->sett_backwards;
+
+  /*
+   * Step 1: hash levels 1, 3 and 4, and a forward level 2, from the start
+   *
+   * Each character:
+   *   1. look up its num_ce collation elements, more than one for an expansion
+   *   2. hash each element's weights, each level into its own hash:
+   *
+   *      level  weight of element ce_index            hash         hashed if
+   *      1      UCA_GET_L1_W (uca_w_l13[ce_index])    hash_key[0]  always
+   *      2      UCA_GET_L2_W (uca_w_l13[ce_index])    hash_key[1]  l2_forward, a backwards one in Step 2
+   *      3      UCA_GET_L3_W (uca_w_l13[ce_index])    hash_key[2]  l3
+   *      4      uca_w_l4[ce_index]                    hash_key[3]  l4
+   */
+  while (str < str_end)
+    {
+      /* (1) the character's collation elements */
+      lang_get_uca_w_l13 (coll_data, true, str, CAST_BUFLEN (str_end - str), &uca_w_l13, &num_ce, &str_next, &cp_contr);
+      if (l4)
+	{
+	  lang_get_uca_w_l4 (coll_data, true, str, CAST_BUFLEN (str_end - str), &uca_w_l4, &num_ce_l4, &str_next,
+			     &cp_contr);
+	  assert (num_ce_l4 == num_ce);
+	}
+
+      /* (2) each element's weights, each level into its own hash */
+      is_space = (*str == ASCII_SPACE);
+      for (ce_index = 0; ce_index < num_ce; ce_index++)
+	{
+	  lang_hash_weight (&hash_key[0], &zeros[0], UCA_GET_L1_W (uca_w_l13[ce_index]), is_space);
+	  if (l2_forward)
+	    {
+	      lang_hash_weight (&hash_key[1], &zeros[1], UCA_GET_L2_W (uca_w_l13[ce_index]), is_space);
+	    }
+	  if (l3)
+	    {
+	      lang_hash_weight (&hash_key[2], &zeros[2], UCA_GET_L3_W (uca_w_l13[ce_index]), is_space);
+	    }
+	  if (l4)
+	    {
+	      lang_hash_weight (&hash_key[3], &zeros[3], uca_w_l4[ce_index], is_space);
+	    }
+	}
+
+      str = str_next;
+    }
+
+  /*
+   * Step 2: hash a backwards level 2 from the end
+   *
+   * Leave out the trailing spaces, then read the characters from the last one, str at the character's last byte:
+   *   - look up its num_ce collation elements, more than one for an expansion
+   *   - hash each element's weights from the last element, level 2 only:
+   *
+   *   level  weight of element ce_index            hash         hashed if
+   *   2      UCA_GET_L2_W (uca_w_l13[ce_index])    hash_key[1]  l2 and sett_backwards, a nonempty string
+   */
+  if (l2 && opt->sett_backwards)
+    {
+      /* leave out the trailing spaces: the compare function skips them before reading from the end */
+      while (str_end > str_start && str_end[-1] == ASCII_SPACE)
+	{
+	  str_end--;
+	}
+      if (str_end > str_start)
+	{
+	  for (str = str_end - 1; str >= str_start; str = str_next)
+	    {
+	      lang_get_uca_back_weight_l13 (coll_data, true, str_start, str, &uca_w_l13, &num_ce, &str_next, &cp_contr);
+	      is_space = (*str == ASCII_SPACE);
+	      for (ce_index = num_ce - 1; ce_index >= 0; ce_index--)
+		{
+		  lang_hash_weight (&hash_key[1], &zeros[1], UCA_GET_L2_W (uca_w_l13[ce_index]), is_space);
+		}
+	    }
+	}
+    }
+
+  /* Step 3: combine the levels' hashes */
+  return ((((hash_key[0] ^ hash_key[1]) * MHT_FNV_PRIME_64 ^ hash_key[2]) * MHT_FNV_PRIME_64) ^ hash_key[3]) *
+    MHT_FNV_PRIME_64;
+}
+
+/*
+ * lang_uca_weight_key() - the collation weights the UCA compare (lang_strmatch_utf8_uca_w_level) looks at
+ *			   for one string, in the order it looks at them
+ *   return: NO_ERROR, or an error code
+ *   lang_coll(in): collation
+ *   str(in): string
+ *   size(in): string size in bytes
+ *   ignore_trailing_space(in): the ignore_trailing_space the compare is called with
+ *   key_out(out): a malloc'ed byte sequence the caller frees, or NULL when the collation does not compare by
+ *		   full UCA weights (expansions)
+ *   key_size_out(out): size of that sequence
+ *
+ * Note: Two strings this collation compares as equal get the same sequence, and only those. The compare walks
+ *	 the collation elements of both strings level by level, up to the collation strength, and skips a zero
+ *	 weight (unless its character is a space) that a non-zero weight follows; zero weights left at the end
+ *	 of a string (a space's among them) are skipped only with ignore_trailing_space, otherwise the string
+ *	 that still has them is the greater one. So the sequence holds, per level, every weight the compare does
+ *	 not skip, each as 0x01 and two bytes, then one 0x02 for each other zero weight left at the end unless
+ *	 ignore_trailing_space, then 0x00. The collation pseudo key (lang_mht2str_utf8_exp) is not fit for this: it folds every zero weight
+ *	 in, so 'ae' and 'æ' (one expansion) get different pseudo keys.
+ */
+int
+lang_uca_weight_key (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size,
+		     const bool ignore_trailing_space, unsigned char **key_out, int *key_size_out)
+{
+  const COLL_DATA *coll_data = &(lang_coll->coll);
+  const unsigned char *str_end = str + size;
+  unsigned char *key;
+  size_t key_capacity;
+  int out = 0;
+  int level;
+
+  assert (key_out != NULL && key_size_out != NULL);
+  *key_out = NULL;
+  *key_size_out = 0;
+
+  if (lang_coll->fastcmp != lang_strcmp_utf8_uca)
+    {
+      return NO_ERROR;
+    }
+
+  /* every byte can start a character of at most uca_exp_num elements, three bytes each, per level; the sizes
+   * are multiplied as size_t, and a sequence an int cannot measure is refused rather than allocated short */
+  key_capacity = (size_t) coll_data->uca_opt.sett_strength * ((size_t) size * (size_t) coll_data->uca_exp_num * 3 + 1);
+  if (size < 0 || key_capacity > (size_t) INT_MAX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, key_capacity);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  key = (unsigned char *) malloc (key_capacity);
+  if (key == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, key_capacity);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  for (level = 0; level < (int) coll_data->uca_opt.sett_strength; level++)
+    {
+      const unsigned char *cur = str;
+      unsigned char *next = (unsigned char *) str;
+      UCA_L13_W *uca_w_l13 = NULL;
+      UCA_L4_W *uca_w_l4 = NULL;
+      unsigned int cp_contr = 0;
+      int num_ce = 0;
+      int ce_index = 0;
+      int trailing_zero = 0;
+      int last_weight_end = out;
+
+      for (;;)
+	{
+	  unsigned int w;
+
+	  if (num_ce == 0)
+	    {
+	      cur = next;
+	      if (cur >= str_end)
+		{
+		  break;
+		}
+
+	      if (level == 3)
+		{
+		  lang_get_uca_w_l4 (coll_data, true, cur, CAST_BUFLEN (str_end - cur), &uca_w_l4, &num_ce, &next,
+				     &cp_contr);
+		}
+	      else
+		{
+		  lang_get_uca_w_l13 (coll_data, true, cur, CAST_BUFLEN (str_end - cur), &uca_w_l13, &num_ce, &next,
+				      &cp_contr);
+		}
+	      assert (num_ce > 0);
+	      ce_index = 0;
+	    }
+
+	  w = GET_UCA_WEIGHT (level, ce_index, uca_w_l13, uca_w_l4);
+	  ce_index++;
+	  num_ce--;
+
+	  /* the compare ignores zero weights (unless character is space) that a weight follows */
+	  if (w == 0 && *cur != ASCII_SPACE)
+	    {
+	      trailing_zero++;
+	      continue;
+	    }
+	  trailing_zero = 0;
+
+	  if ((size_t) out + 3 > key_capacity)
+	    {
+	      assert (false);
+	      free_and_init (key);
+	      return ER_FAILED;
+	    }
+	  key[out++] = 0x01;
+	  key[out++] = (unsigned char) ((w >> 8) & 0xff);
+	  key[out++] = (unsigned char) (w & 0xff);
+	  if (w != 0)
+	    {
+	      last_weight_end = out;
+	    }
+	}
+
+      /* zero weights at the end of the string, a space's among them: skipped when trailing spaces are ignored,
+       * otherwise the string that has them is the greater one */
+      if (ignore_trailing_space)
+	{
+	  out = last_weight_end;
+	}
+      else
+	{
+	  if ((size_t) out + (size_t) trailing_zero > key_capacity)
+	    {
+	      assert (false);
+	      free_and_init (key);
+	      return ER_FAILED;
+	    }
+	  while (trailing_zero-- > 0)
+	    {
+	      key[out++] = 0x02;
+	    }
+	}
+
+      if ((size_t) out + 1 > key_capacity)
+	{
+	  assert (false);
+	  free_and_init (key);
+	  return ER_FAILED;
+	}
+      key[out++] = 0x00;
+    }
+
+  *key_out = key;
+  *key_size_out = out;
+
+  return NO_ERROR;
+}
+
+/*
+ * lang_uca_weight_key_fnv1a() - the 32-bit FNV-1a hash of the sequence lang_uca_weight_key gives for a string,
+ *				 computed as the weights are read, without building the sequence
+ *   return: true, or false when the collation does not compare by full UCA weights (lang_uca_weight_key gives no
+ *	     sequence then) and *hash_out is not set
+ *   lang_coll(in): collation
+ *   str(in): string
+ *   size(in): string size in bytes
+ *   ignore_trailing_space(in): the ignore_trailing_space the compare is called with
+ *   hash_out(out): FNV-1a (offset basis 2166136261, prime 16777619) over the bytes of that sequence, in order
+ *
+ * Note: lang_uca_weight_key writes a space's zero weight and takes it back at the end of a level when only zero
+ *	 weights follow it and trailing spaces are ignored; a hash cannot take bytes back. So a space's zero weight
+ *	 is only counted here, and its bytes are hashed when a non-zero weight follows it, or at the end of the
+ *	 level unless trailing spaces are ignored. Every byte lang_uca_weight_key writes after the last non-zero
+ *	 weight of a level is such a zero weight or a 0x02 after them, so the bytes hashed are the bytes of its
+ *	 sequence in the same order, and the hash is the one of that sequence (checked by the writeset unit tests).
+ */
+bool
+lang_uca_weight_key_fnv1a (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size,
+			   const bool ignore_trailing_space, unsigned int *hash_out)
+{
+#define LANG_FNV1A_BYTE(h, b) ((h) = ((h) ^ (unsigned char) (b)) * 16777619u)
+  const COLL_DATA *coll_data = &(lang_coll->coll);
+  const unsigned char *str_end = str + size;
+  unsigned int hash = 2166136261u;
+  int level;
+
+  assert (hash_out != NULL);
+  assert (size >= 0);
+
+  if (lang_coll->fastcmp != lang_strcmp_utf8_uca)
+    {
+      return false;
+    }
+
+  for (level = 0; level < (int) coll_data->uca_opt.sett_strength; level++)
+    {
+      const unsigned char *cur = str;
+      unsigned char *next = (unsigned char *) str;
+      UCA_L13_W *uca_w_l13 = NULL;
+      UCA_L4_W *uca_w_l4 = NULL;
+      unsigned int cp_contr = 0;
+      int num_ce = 0;
+      int ce_index = 0;
+      int trailing_zero = 0;
+      int pending_space = 0;
+
+      for (;;)
+	{
+	  unsigned int w;
+
+	  if (num_ce == 0)
+	    {
+	      cur = next;
+	      if (cur >= str_end)
+		{
+		  break;
+		}
+
+	      if (level == 3)
+		{
+		  lang_get_uca_w_l4 (coll_data, true, cur, CAST_BUFLEN (str_end - cur), &uca_w_l4, &num_ce, &next,
+				     &cp_contr);
+		}
+	      else
+		{
+		  lang_get_uca_w_l13 (coll_data, true, cur, CAST_BUFLEN (str_end - cur), &uca_w_l13, &num_ce, &next,
+				      &cp_contr);
+		}
+	      assert (num_ce > 0);
+	      ce_index = 0;
+	    }
+
+	  w = GET_UCA_WEIGHT (level, ce_index, uca_w_l13, uca_w_l4);
+	  ce_index++;
+	  num_ce--;
+
+	  /* the compare ignores zero weights (unless character is space) that a weight follows */
+	  if (w == 0 && *cur != ASCII_SPACE)
+	    {
+	      trailing_zero++;
+	      continue;
+	    }
+	  trailing_zero = 0;
+
+	  if (w == 0)
+	    {
+	      /* a space's zero weight: kept only if a non-zero weight follows or trailing spaces count */
+	      pending_space++;
+	      continue;
+	    }
+
+	  for (; pending_space > 0; pending_space--)
+	    {
+	      LANG_FNV1A_BYTE (hash, 0x01);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	    }
+	  LANG_FNV1A_BYTE (hash, 0x01);
+	  LANG_FNV1A_BYTE (hash, (w >> 8) & 0xff);
+	  LANG_FNV1A_BYTE (hash, w & 0xff);
+	}
+
+      /* zero weights at the end of the string, a space's among them: skipped when trailing spaces are ignored,
+       * otherwise the string that has them is the greater one */
+      if (!ignore_trailing_space)
+	{
+	  for (; pending_space > 0; pending_space--)
+	    {
+	      LANG_FNV1A_BYTE (hash, 0x01);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	    }
+	  for (; trailing_zero > 0; trailing_zero--)
+	    {
+	      LANG_FNV1A_BYTE (hash, 0x02);
+	    }
+	}
+
+      LANG_FNV1A_BYTE (hash, 0x00);
+    }
+
+  *hash_out = hash;
+
+  return true;
+#undef LANG_FNV1A_BYTE
+}
+
+/*
  * lang_str_utf8_trail_zero_weights() - cheks if remaining characters of an
  *					UTF-8 string have all zero weights
  *
@@ -4768,73 +5205,10 @@ lang_split_key_iso (const LANG_COLLATION * lang_coll, const bool is_desc, const 
 		    const unsigned char *str2, const int size2, const unsigned char **key, int *byte_size,
 		    bool ignore_trailing_space)
 {
-  const unsigned char *str1_end, *str2_end;
-  const unsigned char *str1_begin, *str2_begin;
-  int key_size;
-  const unsigned int *weight = (ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
-
-  assert (key != NULL);
-  assert (byte_size != NULL);
-
-  str1_end = str1 + size1;
-  str2_end = str2 + size2;
-  str1_begin = str1;
-  str2_begin = str2;
-
-  for (; str1 < str1_end && str2 < str2_end; str1++, str2++)
-    {
-      if (*str1 != *str2)
-	{
-	  assert ((!is_desc && *str1 < *str2) || (is_desc && *str1 > *str2));
-	  break;
-	}
-    }
-
-  if (!is_desc)
-    {				/* normal index */
-      *key = (unsigned char *) str2_begin;
-
-      /* common part plus a character with non-zero weight */
-      while (str2 < str2_end)
-	{
-	  if (weight[*str2++] != ZERO)
-	    {
-	      break;
-	    }
-	}
-      assert (str2 <= str2_end);
-      key_size = CAST_BUFLEN (str2 - str2_begin);
-    }
-  else
-    {				/* reverse index */
-      assert (is_desc);
-
-      /* common part plus a character with non-zero weight from str1 */
-      while (str1 < str1_end)
-	{
-	  if (weight[*str1++] != ZERO)
-	    {
-	      break;
-	    }
-	}
-
-      if (str1 >= str1_end)
-	{
-	  /* str1 exhaused or at last char, we use str2 as key */
-	  *key = (unsigned char *) str2_begin;
-	  key_size = CAST_BUFLEN (str2_end - str2_begin);
-	}
-      else
-	{
-	  assert (str1 < str1_end);
-	  *key = (unsigned char *) str1_begin;
-	  key_size = CAST_BUFLEN (str1 - str1_begin);
-	}
-    }
-
-  *byte_size = key_size;
-
-  return NO_ERROR;
+  /* the keys of an ISO-8859-1 collation are compared as those of a byte collation (lang_fastcmp_byte ()): a space and
+   * a NUL both weigh zero, and the order of two keys that differ in such bytes is decided further on.  Stopping at the
+   * first different byte gave a NUL against a space a prefix that sorts below the lower key (CBRD-28775) */
+  return lang_split_key_byte (lang_coll, is_desc, str1, size1, str2, size2, key, byte_size, ignore_trailing_space);
 }
 
 /*
@@ -4875,8 +5249,9 @@ lang_split_key_byte (const LANG_COLLATION * lang_coll, const bool is_desc, const
 
   for (; str1 < str1_end && str2 < str2_end; str1++, str2++)
     {
-      w1 = weight[*str1];
-      w2 = weight[*str2];
+      /* a space weighs zero, as in the comparison of these collations (lang_fastcmp_byte ()) */
+      w1 = (*str1 == ASCII_SPACE) ? ZERO : weight[*str1];
+      w2 = (*str2 == ASCII_SPACE) ? ZERO : weight[*str2];
 
       if (w1 != w2)
 	{
@@ -5531,7 +5906,16 @@ lang_fastcmp_byte (const LANG_COLLATION * lang_coll, const unsigned char *string
 
 
   n = size1 < size2 ? size1 : size2;
-  for (i = 0, cmp = 0; i < n && cmp == 0; i++)
+
+  /* the same bytes weigh the same: step over them without looking up the weights */
+  while (n > 0 && *string1 == *string2)
+    {
+      string1++;
+      string2++;
+      n--;
+    }
+
+  for (; n > 0; n--)
     {
       c1 = *string1++;
       if (c1 == SPACE)
@@ -5554,18 +5938,23 @@ lang_fastcmp_byte (const LANG_COLLATION * lang_coll, const unsigned char *string
 	}
 
       cmp = c1 - c2;
+      if (cmp != 0)
+	{
+	  return cmp;
+	}
     }
 
-  if (cmp || size1 == size2)
+  if (size1 == size2)
     {
-      return cmp;
+      return 0;
     }
 
-  if (!ignore_trailing_space && size1 != size2)
+  if (!ignore_trailing_space)
     {
       return size1 - size2;
     }
 
+  cmp = 0;
   c1 = c2 = ZERO;
   if (size1 < size2)
     {
@@ -5718,42 +6107,259 @@ lang_strmatch_byte (const LANG_COLLATION * lang_coll, bool is_match, const unsig
 }
 
 /*
- * lang_mht2str_default () -
- *   return:
- *   lang_coll(in):
+ * lang_mht2str_byte () - hash a string as lang_fastcmp_byte () compares it by the case insensitive English weights
+ *   return: hash value
+ *   lang_coll(in): collation
  *   str(in):
  *   size(in):
  *
+ * Behavior:
+ *   - A byte weighs itself, but 'a' to 'z' weigh as 'A' to 'Z', and a space and NUL weigh 0.
+ *   - Trailing weights 0 are not hashed, so strings that differ only in them hash alike.
  */
-static unsigned int
-lang_mht2str_default (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
+static UINT64
+lang_mht2str_byte (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
 {
-  return mht_2str_pseudo_key (str, size);
+  return lang_hash_bytes (str, size, true, true);
 }
 
 /*
- * lang_mht2str_byte () -
- *   return:
- *   lang_coll(in):
+ * lang_mht2str_byte_en_cs () - hash a string as lang_fastcmp_byte () compares it by the case sensitive English weights
+ *   return: hash value
+ *   lang_coll(in): collation
  *   str(in):
  *   size(in):
  *
+ * Behavior:
+ *   - A byte weighs itself, but a space and NUL weigh 0.
+ *   - Trailing weights 0 are not hashed, so strings that differ only in them hash alike.
  */
-static unsigned int
-lang_mht2str_byte (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
+static UINT64
+lang_mht2str_byte_en_cs (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
 {
-  const unsigned char *str_end = str + size;
-  unsigned int pseudo_key = 0;
-  unsigned int w;
+  return lang_hash_bytes (str, size, true, false);
+}
 
-  for (; str < str_end; str++)
+/*
+ * lang_hash_bytes () - hash the bytes of a string, 8 bytes at a time
+ *   return: hash value
+ *   str(in):
+ *   size(in): size in bytes
+ *   nul_as_space(in): a NUL hashes as a space, both weighing 0, and the trailing spaces are left out too
+ *   to_upper(in): 'a' to 'z' hash as 'A' to 'Z'
+ *
+ * Steps:
+ *   Step 1: leave out the trailing NULs, and the trailing spaces with nul_as_space. The hash starts from the size left.
+ *   Step 2: hash each 8 bytes (lang_hash_u64_add ()).
+ *   Step 3: hash the bytes left, padded with NULs to 8 bytes; equal strings have the same size left, so the same
+ *           padding.
+ */
+STATIC_INLINE UINT64
+lang_hash_bytes (const unsigned char *str, int size, bool nul_as_space, bool to_upper)
+{
+  UINT64 hash_key;
+  UINT64 chunk;
+  int offset;
+
+  /* Step 1: leave out the trailing NULs, and the trailing spaces with nul_as_space */
+  while (size > 0 && (str[size - 1] == 0 || (nul_as_space && str[size - 1] == ASCII_SPACE)))
     {
-      w = lang_coll->coll.weights[*str];
-      ADD_TO_HASH (pseudo_key, w);
+      size--;
+    }
+  hash_key = (UINT64) size;
+
+  /* Step 2: hash each 8 bytes */
+  for (offset = 0; offset + 8 <= size; offset += 8)
+    {
+      memcpy (&chunk, str + offset, sizeof (chunk));
+      hash_key = lang_hash_u64_add (hash_key, chunk, nul_as_space, to_upper);
     }
 
-  return pseudo_key;
+  /* Step 3: hash the bytes left, padded with NULs to 8 bytes */
+  if (offset < size)
+    {
+      chunk = 0;
+      memcpy (&chunk, str + offset, size - offset);
+      hash_key = lang_hash_u64_add (hash_key, chunk, nul_as_space, to_upper);
+    }
+
+  return hash_key;
 }
+
+/*
+ * lang_hash_u64_add () - add 8 bytes of a string to the hash by a folded multiply
+ *   return: hash value
+ *   hash_key(in): the hash of the bytes before
+ *   chunk(in): 8 bytes of a string
+ *   nul_as_space(in): as lang_hash_bytes () takes it
+ *   to_upper(in): as lang_hash_bytes () takes it
+ *
+ * Method:
+ *   The high half of the product, XORed into the low half, brings the high bits of a step down to where the next chunk
+ *   lands.
+ *
+ * Reason:
+ *   FxHasher's step, (rotl (hash, 5) ^ chunk) * K with the same K, is not used:
+ *     - its 64-bit multiply drops the high half of the product, and an input bit changes only the bits from it up
+ *     - it brings back only the top 5 bits: of the numbers 0 to 999999 zero-padded to 9 to 12, 17 to 21 or 25 to 28
+ *       bytes, 2.5 to 4% share a hash with another (the folded multiply: 0.01%, as a random hash does)
+ */
+STATIC_INLINE UINT64
+lang_hash_u64_add (UINT64 hash_key, UINT64 chunk, bool nul_as_space, bool to_upper)
+{
+  unsigned __int128 product;
+
+  if (nul_as_space)
+    {
+      chunk = lang_hash_u64_nul_as_space (chunk);
+    }
+  if (to_upper)
+    {
+      chunk = lang_hash_u64_upper (chunk);
+    }
+
+  product = (unsigned __int128) (hash_key ^ chunk) * MHT_FX_MULTIPLIER;
+  return (UINT64) product ^ (UINT64) (product >> 64);
+}
+
+/*
+ * lang_hash_u64_nul_as_space () - make each NUL byte of a chunk a space, 8 bytes at once
+ *   return: the chunk made
+ *   chunk(in): 8 bytes of a string
+ *
+ * Method:
+ *   In each byte b:
+ *     1. (b & 0x7f) + 0x7f sets bit 7 unless the low 7 bits are 0
+ *     2. OR-ing b sets bit 7 from 0x80
+ *     3. nul keeps 0x80 where neither step 1 nor step 2 sets it: only in a NUL byte
+ *     4. (nul >> 7) * ' ' puts 0x20 there
+ *
+ * Reason:
+ *   No sum passes 0xff (0x7f + 0x7f = 0xfe), so no byte carries into the next one.
+ *
+ * Note: nul is the test of "Determine if a word has a zero byte" in Bit Twiddling Hacks (Sean Eron Anderson).
+ */
+STATIC_INLINE UINT64
+lang_hash_u64_nul_as_space (UINT64 chunk)
+{
+  const UINT64 low7 = 0x7f7f7f7f7f7f7f7fULL;
+  /* 0x80 in exactly the bytes that are 0 */
+  const UINT64 nul = ~(((chunk & low7) + low7) | chunk | low7);
+
+  return chunk | ((nul >> 7) * ASCII_SPACE);
+}
+
+/*
+ * lang_hash_u64_upper () - make each byte 'a' to 'z' of a chunk 'A' to 'Z', 8 bytes at once
+ *   return: the chunk made
+ *   chunk(in): 8 bytes of a string
+ *
+ * Method:
+ *   In each byte, with b its low 7 bits:
+ *     1. bit 7 of b + add_from_a (0x80 - 'a' = 0x1f) is set from 'a' on
+ *     2. bit 7 of b + add_past_z (0x80 - 'z' - 1 = 0x05) is set past 'z'
+ *     3. lower keeps 0x80 where the bit of step 1 is set and that of step 2 is not, if bit 7 of the byte itself is
+ *        clear
+ *     4. chunk ^ (lower >> 2) clears 0x20 there: 'a' (0x61) to 'A' (0x41)
+ *
+ * Reason:
+ *   No sum passes 0xff (0x7f + 0x1f = 0x9e), so no byte carries into the next one. Bytes from 0x80 stay as they are.
+ *
+ * Note: lower is hasbetween () of "Determine if a word has a byte between m and n" in Bit Twiddling Hacks (Sean Eron
+ *       Anderson), its upper bound tested by an addition instead of a subtraction.
+ */
+STATIC_INLINE UINT64
+lang_hash_u64_upper (UINT64 chunk)
+{
+  const UINT64 low7 = 0x7f7f7f7f7f7f7f7fULL;
+  const UINT64 bit7 = 0x8080808080808080ULL;
+  const UINT64 add_from_a = 0x1f1f1f1f1f1f1f1fULL;
+  const UINT64 add_past_z = 0x0505050505050505ULL;
+  const UINT64 chunk_low7 = chunk & low7;
+  /* 0x80 in exactly the bytes from 'a' to 'z' */
+  const UINT64 lower = (chunk_low7 + add_from_a) & ~(chunk_low7 + add_past_z) & ~chunk & bit7;
+
+  return chunk ^ (lower >> 2);
+}
+
+#if !defined (NDEBUG)
+/*
+ * lang_verify_mht2str_weights () - assert that the hash function of a built-in collation hashes alike the strings its
+ *   weights and weights_ti compare equal
+ *   return: void
+ *   lang_coll(in): built-in collation with its weights filled
+ *
+ * Reason:
+ *   Two hash functions assume what the init function writes in the weights:
+ *     - lang_mht2str_utf8 () hashes by weights_ti only, so weights may differ from weights_ti only in the space, which
+ *       lang_cp_to_weight_utf8 () weighs 0
+ *     - lang_hash_bytes () hashes a NUL as a space, and for lang_mht2str_byte () 'a' to 'z' as 'A' to 'Z', so the bytes
+ *       of one weight must hash as one byte, and the bytes of weight 0, which it leaves out at the end, as a space
+ *
+ * Steps:
+ *   Step 1: assert that weights and weights_ti differ only in the space, for lang_mht2str_utf8 ().
+ *   Step 2: assert that the bytes of each weight hash as one byte, for lang_hash_bytes ().
+ */
+static void
+lang_verify_mht2str_weights (const LANG_COLLATION * lang_coll)
+{
+  const COLL_DATA *coll_data = &(lang_coll->coll);
+  const unsigned int *weight_tables[] = { coll_data->weights, coll_data->weights_ti };
+  int byte_of_weight[LANG_CHAR_COUNT_EN];	/* the byte the bytes of a weight hash as; -1 before the first */
+  bool to_upper;
+  unsigned int byte, weight, hashed_byte;
+  int cp, i;
+
+  /* Step 1: assert that weights and weights_ti differ only in the space */
+  if (lang_coll->mht2str == lang_mht2str_utf8)
+    {
+      for (cp = 0; cp < coll_data->w_count; cp++)
+	{
+	  assert (lang_cp_to_weight_utf8 (cp, coll_data->weights, coll_data->w_count)
+		  == lang_cp_to_weight_utf8 (cp, coll_data->weights_ti, coll_data->w_count));
+	}
+      return;
+    }
+
+  if (lang_coll->mht2str != lang_mht2str_byte && lang_coll->mht2str != lang_mht2str_byte_en_cs)
+    {
+      return;
+    }
+
+  /* Step 2: assert that the bytes of each weight hash as one byte; lang_fastcmp_byte () weighs every byte */
+  assert (coll_data->w_count >= LANG_CHAR_COUNT_EN);
+  to_upper = (lang_coll->mht2str == lang_mht2str_byte);
+  for (i = 0; i < (int) DIM (weight_tables); i++)
+    {
+      for (weight = 0; weight < LANG_CHAR_COUNT_EN; weight++)
+	{
+	  byte_of_weight[weight] = -1;
+	}
+      byte_of_weight[ZERO] = SPACE;
+
+      for (byte = 0; byte < LANG_CHAR_COUNT_EN; byte++)
+	{
+	  weight = lang_cp_to_weight_utf8 (byte, weight_tables[i], coll_data->w_count);
+	  hashed_byte = byte;
+	  if (byte == 0)
+	    {
+	      hashed_byte = SPACE;
+	    }
+	  else if (to_upper && byte >= 'a' && byte <= 'z')
+	    {
+	      hashed_byte = byte - ('a' - 'A');
+	    }
+
+	  assert (weight < LANG_CHAR_COUNT_EN);
+	  if (byte_of_weight[weight] == -1)
+	    {
+	      byte_of_weight[weight] = (int) hashed_byte;
+	    }
+	  assert (byte_of_weight[weight] == (int) hashed_byte);
+	}
+    }
+}
+#endif
 
 /*
  * lang_next_alpha_char_iso88591() - computes the next alphabetical char
@@ -6109,6 +6715,38 @@ lang_initloc_ko_euc (LANG_LOCALE_DATA * ld)
 }
 
 /*
+ * lang_tail_weight_ko () - the first nonzero weight in the rest of the longer EUC-KR string, as lang_fastcmp_ko ()
+ *   weighs it once the shorter one ends
+ *   return: weight; 0 if none
+ *   str(in): the rest of the string
+ *   str_end(in):
+ *   trail(in): the current character's trail bytes not read yet
+ *   weight(in): the collation's weights, for the weight of a space
+ *
+ * Behavior:
+ *   An ASCII or EUC space at a character's start weighs as the collation weighs a space (0 when trailing spaces are
+ *   ignored).
+ */
+static int
+lang_tail_weight_ko (const unsigned char *str, const unsigned char *str_end, int trail, const unsigned int *weight)
+{
+  unsigned int w = ZERO;
+
+  while (str < str_end && w == ZERO)
+    {
+      const unsigned char byte = *str;
+
+      w = lang_next_byte_weight_ko (&str, str_end, &trail);
+      if (w == ZERO && (byte == ASCII_SPACE || byte == EUC_SPACE))
+	{
+	  w = weight[SPACE];
+	}
+    }
+
+  return (int) w;
+}
+
+/*
  * lang_fastcmp_ko () - compare two EUC-KR character strings
  *
  * Arguments:
@@ -6133,6 +6771,7 @@ lang_fastcmp_ko (const LANG_COLLATION * lang_coll, const unsigned char *string1,
   const unsigned char *str1_end;
   const unsigned char *str2_end;
   const unsigned int *weight = (ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
+  int str1_trail = 0, str2_trail = 0;	/* the current characters' trail bytes not read yet */
 
   assert (size1 >= 0 && size2 >= 0);
 
@@ -6141,27 +6780,8 @@ lang_fastcmp_ko (const LANG_COLLATION * lang_coll, const unsigned char *string1,
 
   for (cmp = 0; string1 < str1_end && string2 < str2_end && cmp == 0;)
     {
-      c1 = *string1++;
-      if (c1 == ASCII_SPACE)
-	{
-	  c1 = ZERO;
-	}
-      else if (c1 == EUC_SPACE && string1 < str1_end && *string1 == EUC_SPACE)
-	{
-	  c1 = ZERO;
-	  string1++;
-	}
-
-      c2 = *string2++;
-      if (c2 == ASCII_SPACE)
-	{
-	  c2 = ZERO;
-	}
-      else if (c2 == EUC_SPACE && string2 < str2_end && *string2 == EUC_SPACE)
-	{
-	  c2 = ZERO;
-	  string2++;
-	}
+      c1 = lang_next_byte_weight_ko (&string1, str1_end, &str1_trail);
+      c2 = lang_next_byte_weight_ko (&string2, str2_end, &str2_trail);
       cmp = c1 - c2;
     }
 
@@ -6180,104 +6800,12 @@ lang_fastcmp_ko (const LANG_COLLATION * lang_coll, const unsigned char *string1,
       return cmp;
     }
 
-  c1 = c2 = ZERO;
   if (size1 < size2)
     {
-      assert (size1 == 0 && size2 > 0);
-
-      for (; string2 < str2_end && c2 == ZERO;)
-	{
-	  c2 = *string2++;
-	  if (c2 == ASCII_SPACE)
-	    {
-	      c2 = weight[SPACE];
-	    }
-	  else if (c2 == EUC_SPACE && string2 < str2_end && *string2 == EUC_SPACE)
-	    {
-	      c2 = weight[SPACE];
-	      string2++;
-	    }
-	}
+      return -lang_tail_weight_ko (string2, str2_end, str2_trail, weight);
     }
-  else
-    {
-      assert (size1 > 0 && size2 == 0);
-
-      for (; string1 < str1_end && c1 == ZERO;)
-	{
-	  c1 = *string1++;
-	  if (c1 == ASCII_SPACE)
-	    {
-	      c1 = weight[SPACE];
-	    }
-	  else if (c1 == EUC_SPACE && string1 < str1_end && *string1 == EUC_SPACE)
-	    {
-	      c1 = weight[SPACE];
-	      string1++;
-	    }
-	}
-    }
-  return c1 - c2;
+  return lang_tail_weight_ko (string1, str1_end, str1_trail, weight);
 }
-
-/*
- * lang_mht2str_ko () -
- *
- * Arguments:
- *    lang_coll: collation data
- *      str: character string
- *        size: size of string
- *
- *
- */
-static unsigned int
-lang_mht2str_ko (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
-{
-  const unsigned char *str_end;
-  unsigned int pseudo_key = 0;
-  unsigned int w;
-
-  assert (size >= 0);
-
-  str_end = str + size;
-
-  /* the caller of hash function eliminated only trailing ASCII spaces */
-  /* eliminate the remaining both trailing EUC and ASCII spaces */
-  while (str_end > str)
-    {
-      if (*(str_end - 1) == ASCII_SPACE)
-	{
-	  str_end--;
-	  continue;
-	}
-      else if (str_end > str + 1 && *(str_end - 1) == EUC_SPACE && *(str_end - 2) == EUC_SPACE)
-	{
-	  str_end--;
-	  str_end--;
-	  continue;
-	}
-      break;
-    }
-
-  for (; str < str_end;)
-    {
-      w = *str++;
-      if (w == EUC_SPACE && str < str_end && *str == EUC_SPACE)
-	{
-	  w = ZERO;
-	  str++;
-	}
-      else if (w == ASCII_SPACE)
-	{
-	  w = ZERO;
-	}
-
-      ADD_TO_HASH (pseudo_key, w);
-    }
-
-  return pseudo_key;
-}
-
 
 /*
  * lang_strmatch_ko () - compare two EUC-KR character strings
@@ -6439,6 +6967,42 @@ lang_strmatch_ko (const LANG_COLLATION * lang_coll, bool is_match, const unsigne
 }
 
 /*
+ * lang_mht2str_ko () - hash an EUC-KR string as lang_fastcmp_ko () compares it
+ *   return: hash value
+ *   lang_coll(in): collation
+ *   str(in):
+ *   size(in):
+ *
+ * Behavior:
+ *   - A byte weighs as the compare function weighs it (lang_next_byte_weight_ko ()).
+ *   - Trailing weights 0 are not hashed, so strings that differ only in them hash alike.
+ *
+ * Steps:
+ *   Step 1: read the weight of the next byte.
+ *   Step 2: hash the weight, holding a weight 0 back.
+ */
+static UINT64
+lang_mht2str_ko (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
+{
+  const unsigned char *str_end = str + size;
+  UINT64 hash_key = MHT_FNV_OFFSET_64;
+  int zeros = 0;		/* weights 0 not hashed yet */
+  unsigned int weight;
+  int trail = 0;		/* the current character's trail bytes not read yet */
+
+  while (str < str_end)
+    {
+      /* Step 1: read the weight of the next byte */
+      weight = lang_next_byte_weight_ko (&str, str_end, &trail);
+
+      /* Step 2: hash the weight, holding a weight 0 back */
+      lang_hash_weight (&hash_key, &zeros, weight, true);
+    }
+
+  return hash_key;
+}
+
+/*
  * lang_next_alpha_char_ko() - computes the next alphabetical char
  *   return: size in bytes of the next alphabetical char
  *   lang_coll(in): collation data
@@ -6532,6 +7096,321 @@ lang_fastcmp_binary (const LANG_COLLATION * lang_coll, const unsigned char *stri
 }
 
 /*
+ * Order-preserving sort keys of strings
+ *
+ * lang_sort_key_put () writes a byte string for a string of a collation such that memcmp of two of them, the shorter
+ * one first when one is a prefix of the other, orders them as the collation's fastcmp does, and they are equal
+ * exactly when fastcmp finds the strings equal. The sort module compares such keys instead of calling fastcmp
+ * (CBRD-28357). Each character becomes the code of its weight, as fastcmp weighs it; the string ends with a mark
+ * that is lower than any code, so a string sorts before every longer string it is a prefix of. When fastcmp ignores
+ * the trailing characters of zero weight, those are left out.
+ */
+
+/* the end mark of a string in the LANG_SORT_KEY_BYTE_UNIT code: 0x00 0x00 (a zero weight is 0x00 0x01) */
+#define LANG_SORT_KEY_PUT(dest, pos, cap, byte) \
+  do \
+    { \
+      if ((pos) < (cap)) \
+	{ \
+	  (dest)[(pos)] = (unsigned char) (byte); \
+	} \
+      (pos)++; \
+    } \
+  while (0)
+
+/*
+ * lang_sort_key_put_unit () - the code of a weight of at most 0xFF: the weight byte, or 0x00 0x01 for weight 0
+ */
+static inline int
+lang_sort_key_put_unit (unsigned int w, unsigned char *dest, int pos, int cap)
+{
+  assert (w <= 0xFF);
+  if (w == 0)
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x01);
+    }
+  else
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, w);
+    }
+  return pos;
+}
+
+/*
+ * lang_sort_key_put_varint () - the code of any weight: 1 byte up to 0x7E, then longer codes whose first byte is higher
+ *   for every longer class (0x80.., 0xC0.., 0xE0.., 0xF0), so the codes order as the weights; no code starts with 0x00
+ */
+static inline int
+lang_sort_key_put_varint (unsigned int w, unsigned char *dest, int pos, int cap)
+{
+  unsigned int v;
+
+  if (w < 0x7F)
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, w + 1);
+      return pos;
+    }
+  v = w - 0x7F;
+  if (v < 0x4000)
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x80 | (v >> 8));
+      LANG_SORT_KEY_PUT (dest, pos, cap, v & 0xFF);
+      return pos;
+    }
+  v -= 0x4000;
+  if (v < 0x200000)
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0xC0 | (v >> 16));
+      LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 8) & 0xFF);
+      LANG_SORT_KEY_PUT (dest, pos, cap, v & 0xFF);
+      return pos;
+    }
+  v -= 0x200000;
+  if (v < 0x10000000)
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0xE0 | (v >> 24));
+      LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 16) & 0xFF);
+      LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 8) & 0xFF);
+      LANG_SORT_KEY_PUT (dest, pos, cap, v & 0xFF);
+      return pos;
+    }
+  v -= 0x10000000;
+  LANG_SORT_KEY_PUT (dest, pos, cap, 0xF0);
+  LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 24) & 0xFF);
+  LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 16) & 0xFF);
+  LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 8) & 0xFF);
+  LANG_SORT_KEY_PUT (dest, pos, cap, v & 0xFF);
+  return pos;
+}
+
+/*
+ * lang_sort_key_kind () - how lang_sort_key_put () encodes the strings of a collation, or LANG_SORT_KEY_NONE when
+ *   it cannot (contractions, expansions and multi-level weights of the UCA collations, the EUC-KR space rules)
+ *   return: LANG_SORT_KEY_KIND
+ *   lang_coll(in): collation
+ *   ignore_trailing_space(in): the flag the comparator passes to fastcmp
+ */
+LANG_SORT_KEY_KIND
+lang_sort_key_kind (const LANG_COLLATION * lang_coll, bool ignore_trailing_space)
+{
+  const unsigned int *weight;
+  int c;
+
+  if (lang_coll == NULL)
+    {
+      return LANG_SORT_KEY_NONE;
+    }
+
+  if (lang_coll->fastcmp == lang_fastcmp_binary)
+    {
+      return LANG_SORT_KEY_BINARY;
+    }
+
+  if (lang_coll->fastcmp == lang_strcmp_utf8)
+    {
+      return LANG_SORT_KEY_UTF8;
+    }
+
+  if (lang_coll->fastcmp == lang_fastcmp_byte)
+    {
+      /* fastcmp_byte weighs every byte value through the table */
+      weight = (ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
+      if (weight == NULL || lang_coll->coll.w_count < 256)
+	{
+	  return LANG_SORT_KEY_NONE;
+	}
+      for (c = 0; c < 256; c++)
+	{
+	  if (c != SPACE && weight[c] > 0xFF)
+	    {
+	      return LANG_SORT_KEY_BYTE_VARINT;
+	    }
+	}
+      return LANG_SORT_KEY_BYTE_UNIT;
+    }
+
+  return LANG_SORT_KEY_NONE;
+}
+
+/*
+ * lang_sort_key_put () - write the sort key of a string (see above)
+ *   return: the length of the whole key, or at least limit; only its first cap bytes are written
+ *   lang_coll(in): collation
+ *   kind(in): lang_sort_key_kind () of the collation and of ignore_trailing_space
+ *   ignore_trailing_space(in): the flag the comparator passes to fastcmp
+ *   str(in), size(in): the string
+ *   dest(out), cap(in): where to write
+ *   limit(in): stop once the key reaches this length (the caller keeps only its first bytes); the return value is then
+ *              at least limit
+ *   resume_src(out), resume_len(out): if not NULL, where the key can go on from, as far into it as cap allows: its first
+ *              *resume_len bytes are those of the first *resume_src bytes of str, and the rest of it is the key of the
+ *              rest of str (0 and 0 when no char fits); the caller sets them before the call
+ */
+#if defined(__GNUC__)
+#define LANG_SORT_KEY_INLINE    inline __attribute__ ((always_inline))
+#else
+#define LANG_SORT_KEY_INLINE    inline
+#endif
+
+/* lang_sort_key_put (): each of its two callers has resume_src NULL, or not, as a constant */
+static LANG_SORT_KEY_INLINE int
+lang_sort_key_put_internal (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bool ignore_trailing_space,
+			    const unsigned char *str, int size, unsigned char *dest, int cap, int limit,
+			    int *resume_src, int *resume_len)
+{
+  const unsigned char *start = str;
+  int pv_src = 0, pv_len = 0, at_src = 0, at_len = 0;
+  const unsigned int *weight;
+  const unsigned int *tail_weight;
+  const unsigned char *end, *next;
+  unsigned char *str_next;
+  unsigned int cp, w;
+  int pos = 0, i, zeros;
+
+  switch (kind)
+    {
+    case LANG_SORT_KEY_BINARY:
+      /* lang_fastcmp_binary: bytes as they are, trailing 0x00 bytes ignored whatever ignore_trailing_space says */
+      while (size > 0 && str[size - 1] == 0)
+	{
+	  size--;
+	}
+      for (i = 0; i < size && pos < limit; i++)
+	{
+	  pv_src = i;
+	  pv_len = pos;
+	  pos = lang_sort_key_put_unit (str[i], dest, pos, cap);
+	}
+      at_src = i;
+      at_len = pos;
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+      break;
+
+    case LANG_SORT_KEY_BYTE_UNIT:
+    case LANG_SORT_KEY_BYTE_VARINT:
+      /* lang_fastcmp_byte: a space weighs ZERO, any other byte its table weight; past the shorter string, the longer
+       * one is greater, unless trailing spaces are ignored: then a tail of table weight zero (a space included) is */
+      weight = (ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
+      if (ignore_trailing_space)
+	{
+	  while (size > 0 && weight[str[size - 1]] == 0)
+	    {
+	      size--;
+	    }
+	}
+      for (i = 0; i < size && pos < limit; i++)
+	{
+	  pv_src = i;
+	  pv_len = pos;
+	  w = (str[i] == SPACE) ? ZERO : weight[str[i]];
+	  if (kind == LANG_SORT_KEY_BYTE_UNIT)
+	    {
+	      pos = lang_sort_key_put_unit (w, dest, pos, cap);
+	    }
+	  else
+	    {
+	      pos = lang_sort_key_put_varint (w, dest, pos, cap);
+	    }
+	}
+      at_src = i;
+      at_len = pos;
+      if (kind == LANG_SORT_KEY_BYTE_UNIT)
+	{
+	  LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+	  LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+	}
+      else
+	{
+	  LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+	}
+      break;
+
+    case LANG_SORT_KEY_UTF8:
+      /* lang_strmatch_utf8 (compare): a code point below w_count weighs its table weight (a space ZERO), any other one
+       * itself; trailing code points of zero tail weight (lang_str_utf8_trail_zero_weights) are ignored when trailing
+       * spaces are. Such a code point also weighs zero in the main loop, so the zeros are held until a code point of
+       * nonzero tail weight follows them. */
+      weight = (lang_coll->built_in && ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
+      tail_weight = (lang_coll->built_in) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
+      end = str + size;
+      zeros = 0;
+      while (str < end && pos < limit)
+	{
+	  cp = intl_utf8_to_cp (str, CAST_BUFLEN (end - str), &str_next);
+	  next = str_next;
+	  if (cp < (unsigned int) lang_coll->coll.w_count)
+	    {
+	      w = (cp == SPACE) ? ZERO : weight[cp];
+	    }
+	  else
+	    {
+	      w = cp;
+	    }
+
+	  if (ignore_trailing_space && cp < (unsigned int) lang_coll->coll.w_count && tail_weight[cp] == 0)
+	    {
+	      assert (w == 0);
+	      zeros++;
+	    }
+	  else
+	    {
+	      /* (the places to go on from are not past held zeros: the key of the rest of str would leave them out at
+	       * its end) */
+	      pv_src = at_src;
+	      pv_len = at_len;
+	      for (; zeros > 0 && pos < limit; zeros--)
+		{
+		  pos = lang_sort_key_put_varint (0, dest, pos, cap);
+		}
+	      pos = lang_sort_key_put_varint (w, dest, pos, cap);
+	      at_src = (int) (next - start);
+	      at_len = pos;
+	    }
+	  str = next;
+	}
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+      break;
+
+    default:
+      assert (false);
+      return -1;
+    }
+
+  if (resume_src != NULL)
+    {
+      /* the last place where a char ended within cap: where the encoding stopped, or the char before */
+      if (at_len <= cap)
+	{
+	  *resume_src = at_src;
+	  *resume_len = at_len;
+	}
+      else if (pv_len <= cap)
+	{
+	  *resume_src = pv_src;
+	  *resume_len = pv_len;
+	}
+    }
+  return pos;
+}
+
+int
+lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bool ignore_trailing_space,
+		   const unsigned char *str, int size, unsigned char *dest, int cap, int limit, int *resume_src,
+		   int *resume_len)
+{
+  if (resume_src == NULL)
+    {
+      /* (the places to go on from are not kept) */
+      return lang_sort_key_put_internal (lang_coll, kind, ignore_trailing_space, str, size, dest, cap, limit, NULL,
+					 NULL);
+    }
+  return lang_sort_key_put_internal (lang_coll, kind, ignore_trailing_space, str, size, dest, cap, limit, resume_src,
+				     resume_len);
+}
+
+/*
  * lang_strmatch_binary () - match or compare two character strings of
  *			     Binary (Raw-byte) codeset
  *
@@ -6571,9 +7450,11 @@ lang_strmatch_binary (const LANG_COLLATION * lang_coll, bool is_match, const uns
 
       if (is_match && escape != NULL && c2 == *escape)
 	{
-	  str2++;
+	  /* a trailing escape is a normal character: step over the escape only when a character follows it,
+	   * otherwise the loop increment would move str2 past str2_end */
 	  if (!(has_last_escape && str2 + 1 >= str2_end))
 	    {
+	      str2++;
 	      c2 = *str2;
 	    }
 	}
@@ -6632,6 +7513,23 @@ lang_strmatch_binary (const LANG_COLLATION * lang_coll, bool is_match, const uns
 	}
     }
   return 0;
+}
+
+/*
+ * lang_mht2str_binary () - hash a string as lang_fastcmp_binary () compares it
+ *   return: hash value
+ *   lang_coll(in): collation
+ *   str(in):
+ *   size(in):
+ *
+ * Behavior:
+ *   - A byte weighs itself, so only a NUL weighs 0.
+ *   - Trailing weights 0 are not hashed, so strings that differ only in them hash alike.
+ */
+static UINT64
+lang_mht2str_binary (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
+{
+  return lang_hash_bytes (str, size, false, false);
 }
 
 /*
@@ -7051,7 +7949,7 @@ lang_locale_data_load_from_lib (LANG_LOCALE_DATA * lld, void *lib_handle, const 
 	  lang_coll->strmatch = lang_strmatch_utf8_w_contr;
 	  lang_coll->next_coll_seq = lang_next_coll_seq_utf8_w_contr;
 	  lang_coll->split_key = lang_split_key_utf8;
-	  lang_coll->mht2str = lang_mht2str_utf8;
+	  lang_coll->mht2str = lang_mht2str_utf8_w_contr;
 	}
       else
 	{

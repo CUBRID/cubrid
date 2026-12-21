@@ -139,6 +139,7 @@ namespace cubpl
 
       /* thread */
       bool is_thread_involved (thread_id_t id);
+      bool is_callback_thread (cubthread::entry *thread_p);
 
       /* getter */
       SESSION_ID get_id ();
@@ -148,11 +149,18 @@ namespace cubpl
       int get_interrupt_id ();
       std::string get_interrupt_msg ();
       void clear_interrupt ();
+      /* only the interrupt, while the running CALL keeps its deadline */
+      void clear_interrupt_reason ();
 
       void wait_until_pl_session_done ();
       void set_local_error_for_interrupt (); // set interrupt on thread local error manager
 
       bool is_sp_running ();
+
+      /* deadline (msec, log_get_clock_msec ()) of the client query timeout over the running CALL, 0 if none */
+      INT64 get_call_deadline ();
+      void set_call_deadline (INT64 deadline);
+      bool is_call_deadline_passed ();
 
       inline METHOD_REQ_ID get_and_increment_request_id ()
       {
@@ -216,6 +224,9 @@ namespace cubpl
       // interrupt
       int m_interrupt_id;
       std::string m_interrupt_msg;
+
+      /* a nested CALL sets and restores it on another worker thread */
+      std::atomic <INT64> m_call_deadline;
 
       SESSION_ID m_id;
   };

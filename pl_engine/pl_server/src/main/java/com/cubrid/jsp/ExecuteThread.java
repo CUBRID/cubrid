@@ -159,7 +159,7 @@ public class ExecuteThread extends Thread {
         /* main routine handling stored procedure */
         Header header = null;
         try {
-            while (!Thread.interrupted()) {
+            while (true) {
                 try {
                     header = listenCommand();
                     switch (header.code) {
@@ -294,6 +294,9 @@ public class ExecuteThread extends Thread {
         serverSideSqlForbidden = false;
 
         ByteBuffer inputBuffer = receiveBuffer();
+
+        /* an earlier routine, or a thread it started, may have set the interrupt status */
+        Thread.interrupted();
 
         unpacker.setBuffer(inputBuffer);
 
@@ -432,10 +435,15 @@ public class ExecuteThread extends Thread {
         String inSource = request.code;
         String owner = request.owner;
 
+        // a check with correlation names is not translated, so it has nothing to compile with javac
+        boolean checkOnly = !request.correlationNames.isEmpty();
+
         CompileInfo info = null;
         try {
-            info = PlcsqlCompilerMain.compilePLCSQL(inSource, owner, verbose);
-            if (info.errCode == 0) {
+            info =
+                    PlcsqlCompilerMain.compilePLCSQL(
+                            inSource, owner, verbose, request.lineOffset, request.correlationNames);
+            if (info.errCode == 0 && !checkOnly) {
                 MemoryJavaCompiler compiler = new MemoryJavaCompiler();
                 SourceCode sCode = new SourceCode(info.className, info.translated);
 
@@ -566,7 +574,7 @@ public class ExecuteThread extends Thread {
 
     public static final String SERVER_SIDE_SQL_REFUSED_MSG =
             "cannot execute SQL on the server-side connection: the stored procedure is declared"
-                    + " PARALLEL_ENABLE";
+                    + " PARALLEL_ENABLE or is running in a parallel query worker";
 
     private void sendError(String exception) throws IOException {
         resultBuffer.clear();

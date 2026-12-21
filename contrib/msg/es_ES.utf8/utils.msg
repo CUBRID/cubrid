@@ -326,12 +326,12 @@ opciones validas:\n\
       --server-name=HOST          nombre de HOST del servidor; estandar: nombre de host actual\n\
   -F, --file-path=PATH            RUTA de directorio para volumenes de base de datos; estandar: directorio actual\n\
   -L, --log-path=PATH             RUTA de directorio para volumenes de registro; estandar: la misma que la ruta de archivo\n\
-  -B, --lob-base-path=PATH        RUTA de directorio de base para datos LOB externos; estandar: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    RUTA de directorio de base para datos LOB externos; estandar: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH RUTA de directorio para volumenes de informacion extendidos; estandar: la misma ruta que los volumenes de base de datos o la ruta dada en el archivo de control\n\
   -i, --control-file=FILE         copiar volumenes sobre varias ubicaciones escritas en el archivo de control; estandar: ninguno\n\
   -r, --replace                   sustituir una base de datos existente; estandar: no sustituir\n\
   -d, --delete-source             eliminar una base de datos de origen; estandar: no eliminar\n\
-      --copy-lob-path             copiar ruta de almacenamiento externa para datos LOB de la base de datos de origen. no puede ser utilizado con la opcion -B; estandar: no copiar\n
+      --copy-lobfile-path         copiar ruta de almacenamiento externa para datos LOB de la base de datos de origen. no puede ser utilizado con la opcion -B; estandar: no copiar\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -360,7 +360,7 @@ opciones validas:\n\
       --comment=COMMENT               COMENTARIO para una base de datos; estandar: ninguno\n\
   -F, --file-path=PATH                RUTA de directorio para volumenes de base de datos; estandar: directorio actual\n\
   -L, --log-path=PATH                 RUTA de directorio para volumenes de registro; estandar: la misma que la ruta de archivo\n\
-  -B, --lob-base-path=PATH            RUTA de directorio de base para datos LOB externos; estandar: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        RUTA de directorio de base para datos LOB externos; estandar: <file-path>/lobfile\n\
       --server-name=HOST              nombre HOST del servidor; estandar: nombre de host actual\n\
   -r, --replace                       sustituir una base de datos existente; estandar: no sustituir\n\
       --more-volume-file=FILE         ARCHIVO contiene especificaciones para la creacion de volumenes adicionales; estandar: ninguna\n\
@@ -559,7 +559,6 @@ opciones validas:\n\
   -C, --CS-mode               modo de ejecucion cliente-servidor\n\
       --datafile-per-class    crear un archivo de objeto para cada clase; estandar: inhabilitado\n\
       --split-schema-files    dividir la información del esquema por objeto y generar cada archivo; Predeterminado: generar un archivo de esquema con todos los objetos\n\
-      --skip-index-detail     No imprima las opciones de la cláusula WITH especificadas al crear el índice; predeterminado: deshabilitado\n\
       --as-dba                Si el usuario de inicio de sesión es miembro del grupo DBA, extraiga el mismo archivo de esquema que el DBA.\n
 
 

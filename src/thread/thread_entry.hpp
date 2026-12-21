@@ -28,16 +28,21 @@
 #endif // not SERVER_MODE and not SA_MODE
 
 #include "error_context.hpp"
+#include "lock_deferred_wake.hpp"
 #include "lockfree_transaction_def.hpp"
+#include "log_lsa.hpp"      // for LOG_LSA (oos_published_ref)
 #include "porting.h"        // for pthread_mutex_t, drand48_data
 #include "system.h"         // for UINTPTR, INT64, HL_HEAPID
 
 #include <memory>
 #include <atomic>
+#include <cstdint>
 #include <thread>
 
 #include <cassert>
 
+#include <vector>
+#include "oid.h"
 // forward definitions
 
 // from concurrency_slot.hpp
@@ -55,12 +60,16 @@ struct fi_test_item;
 class log_system_tdes;
 // from log_compress.h
 struct log_zip;
+// from transaction_exec_token.hpp
+class tx_exec_token;
 // from vacuum.h
 struct vacuum_worker;
 // from xasl_unpack_info.hpp
 struct xasl_unpack_info;
 // from page_buffer.h
 struct pgbuf_holder_anchor;
+
+struct serial_repl_apply;
 
 // forward resource trackers
 namespace cubbase
@@ -126,6 +135,17 @@ struct event_stat
   int trace_log_flush_time;
 };
 
+/* What OOS value reads (oos_read, oos_read_many) cost: their page fixes, the reads those fixes made and the time
+ * spent in them.  A thread counts its own while it traces; a scan's trace takes the difference across its own
+ * window, so a scan's figures are a part of its fetch, ioread and time. */
+typedef struct oos_read_stats OOS_READ_STATS;
+struct oos_read_stats
+{
+  struct timeval elapsed;
+  UINT64 fetches;
+  UINT64 ioreads;
+};
+
 typedef std::thread::id thread_id_t;
 
 // FIXME - move these enum to cubthread::entry
@@ -144,6 +164,9 @@ enum thread_type
   TT_NONE
 };
 
+// a new value must also be classified in thread_is_resumed_status () and thread_resume_status_to_string ()
+// (thread_entry.cpp), in the client interrupt switch of network_sr.c and in the status table of the thread wakeup
+// unit test
 enum thread_resume_suspend_status
 {
   THREAD_RESUME_NONE = 0,
@@ -231,6 +254,9 @@ namespace cubthread
 				 * (this thread); the periodic LRU-quota consumer sums across entries for a coarse ratio. */
       int pgbuf_pg_unfix_cnt;	/* per-thread page-unfix count; pgbuf monitor shard (see above) */
       thread_type type;		/* thread type */
+      UINT64 pgbuf_io_read_cnt;	/* per-thread count of page-buffer misses on permanent volumes; single-writer
+				 * (this thread) in pgbuf_claim_bcb_for_fix (), read by this thread to detect
+				 * heap page misses during an inner index lookup */
       thread_id_t emulate_tid;	/* emulated thread id; applies to non-worker threads, when works on behalf of a worker
 				   * thread */
       int client_id;		/* client id whom this thread is responding */
@@ -263,9 +289,11 @@ namespace cubthread
       bool interrupted;		/* is this request/transaction interrupted ? */
       std::atomic_bool shutdown;		/* is server going down? */
       bool check_interrupt;		/* check_interrupt == false, during fl_alloc* function call. */
-      bool force_latch_wait;	/* while true, page latches ignore the transaction's no-wait setting. set only
-				 * around the disk manager's volume header and sector table fixes; see
-				 * pgbuf_set_force_latch_wait () for why this lives here and not in LOG_TDES. */
+      int wait_msecs_override;	/* lock and page latch waiting time of this thread alone, or LK_WAIT_NOT_OVERRIDDEN
+				 * to wait as its transaction does. a task changes it through
+				 * logtb_set_thread_wait_msecs () and restores it before it ends; the constructor and
+				 * entry_manager (recycle_context, retire_context) reset it. see
+				 * logtb_set_thread_wait_msecs () for why this lives here and not in LOG_TDES. */
       bool wait_for_latch_promote;	/* this thread is waiting for latch promotion */
       entry *next_wait_thrd;
 
@@ -273,6 +301,7 @@ namespace cubthread
       INT64 lockwait_stime;		/* time in milliseconds */
       int lockwait_msecs;		/* time in milliseconds */
       int lockwait_state;
+      lk_thread_deferred_wake deferred_wake;
       void *query_entry;
       entry *tran_next_wait;
       entry *worker_thrd_list;	/* worker thread on job queue */
@@ -286,6 +315,7 @@ namespace cubthread
       bool no_logging;
 
       int net_request_index;	/* request index of net server functions */
+      tx_exec_token *exec_token;	/* the execution token this request took (logtb_exec_begin ()) */
 
       struct vacuum_worker *vacuum_worker;	/* Vacuum worker info */
 
@@ -297,6 +327,8 @@ namespace cubthread
       int trace_format;
       bool on_trace;
       bool clear_trace;
+      OOS_READ_STATS oos_read_stats;	/* only while on_trace; never reset, read as differences */
+      bool trace_plan_detail;	/* XASL_TRACE_PLAN_DETAIL: the trace shows the compiled expression programs */
 
       /* for lock free structures */
       lf_tran_entry *tran_entries[THREAD_TS_COUNT];
@@ -304,6 +336,8 @@ namespace cubthread
       /* for supplemental log */
       bool no_supplemental_log;
       bool trigger_involved;
+      bool serial_restart;	/* the object being forced restarts a serial; see LC_FLAG_SERIAL_RESTART */
+      struct serial_repl_apply *serial_repl_apply;	/* the log applier's _db_serial row image being forced, or NULL */
       bool is_cdc_daemon;
 
       /* support multi-process unloaddb
@@ -329,6 +363,66 @@ namespace cubthread
       UINT64 *m_px_stats;
       entry *m_px_orig_thread_entry;
       bool m_uses_px_stats;
+
+      /* OOS value chains published by the current logical heap-record insert, in insert order: head
+       * OOS OID plus the identity stamp the chain was created with (CBRD-26950). The HA applier's
+       * stub fixup rewrites both fields of each OOS inline stub from these pairs, so the slave's
+       * stubs carry the stamps the slave itself issued and never depend on reading OOS storage. A
+       * NULL OID with a NULL stamp is the multi-chunk replication boundary marker. A reused entry names
+       * no chain: an UPDATE reused that column's stub, and the replica takes the stub of its own previous
+       * version (CBRD-27230). The layout mirrors oos_chain_ref (oos_file.hpp) but is kept separate so
+       * this header does not depend on storage headers. */
+      struct oos_published_ref
+      {
+	OID oid;
+	LOG_LSA identity_stamp;
+	bool reused = false;
+	LOG_LSA log_lsa = NULL_LSA;	/* RVOOS_INSERT of the chain's head chunk, for the supplemental log */
+      };
+      std::vector<oos_published_ref> oos_oids;
+      /* paired 1:1 with oos_oids for replication: each OID's attribute id and whether it is an internal LOB node */
+      std::vector<int> oos_attrids;
+      std::vector<bool> oos_is_internal_lob;
+
+      void clear_oos_tracking ()
+      {
+	oos_oids.clear ();
+	oos_attrids.clear ();
+	oos_is_internal_lob.clear ();
+      }
+      /* pair the not yet paired oos_oids entries below end with attrid and kind */
+      void pair_oos_oids (size_t end, int attrid, bool is_internal_lob)
+      {
+	oos_attrids.resize (end, attrid);
+	oos_is_internal_lob.resize (end, is_internal_lob);
+      }
+      bool oos_tracking_is_paired () const
+      {
+	return oos_attrids.size () == oos_oids.size () && oos_is_internal_lob.size () == oos_oids.size ();
+      }
+
+      /* Standalone loaddb assigns already-stored Internal LOB locators through the workspace, which drops their
+       * transport marker; while set, locator force re-reads such records so the heap sink turns the locator
+       * back into a stub. */
+      bool internal_lob_adopts_locators;
+
+      /* OOS value chains of the row version the current UPDATE or DELETE replaces, and the row they belong to.
+       * The supplemental log of that DML copies their values (LOG_SUPPLEMENT_OOS_COPY). */
+      std::vector<oos_published_ref> supp_oos_old_refs;
+      OID supp_oos_old_owner = OID_INITIALIZER;
+
+      /* Reusable per-thread scratch buffers leased by a single scoped heap_pending_record on server
+       * INSERT/UPDATE paths. Nested callers (e.g., FK cascade) see in_use == true and fall back cleanly. */
+      struct pending_record_scratch
+      {
+	char *record_buf = nullptr;
+	std::size_t record_cap = 0;
+	char *payload_buf = nullptr;
+	std::size_t payload_cap = 0;
+	bool in_use = false;
+      };
+      pending_record_scratch m_pending_record_scratch;
+
 
       bool m_is_private_lru_enabled;
       struct pgbuf_holder_anchor *m_holder_anchor;
@@ -396,9 +490,15 @@ namespace cubthread
       lockfree::tran::index get_lf_tran_index ();
 
 #if defined (SERVER_MODE)
-      void start_waiting ();
+      void start_waiting (bool steal_on_demand = false);
       void stop_waiting ();
 #endif
+
+      // the clock of the current suspension, shown by SHOW THREADS as Wait_elapsed_msecs. the owner thread starts
+      // it when it enters a wait and stops it before it resumes; other threads only read it.
+      void start_wait_clock (void);
+      void stop_wait_clock (void);
+      std::int64_t get_wait_elapsed_msecs (void) const;	// -1 when no wait clock is running
 
     private:
       void clear_resources (void);
@@ -418,6 +518,8 @@ namespace cubthread
       log_system_tdes *m_systdes;
 
       lockfree::tran::index m_lf_tran_index;
+
+      std::atomic<std::int64_t> m_wait_start_nsecs;	// steady clock time the current wait started, 0 if none
   };
 
 } // namespace cubthread
@@ -544,6 +646,13 @@ thread_get_main_thread (cubthread::entry *thread_p)
   return thread_p;
 }
 
+/* a parallel query pool thread running a task for another thread; a leader marks itself, which is not one */
+inline bool
+thread_is_px_worker (const cubthread::entry *thread_p)
+{
+  return thread_p->m_px_orig_thread_entry != nullptr && thread_p->m_px_orig_thread_entry != thread_p;
+}
+
 inline void
 thread_lock_entry (cubthread::entry *thread_p)
 {
@@ -565,6 +674,10 @@ void thread_check_suspend_reason_and_wakeup (cubthread::entry *thread_p, thread_
 void thread_wakeup_already_had_mutex (cubthread::entry *p, thread_resume_suspend_status resume_reason);
 int thread_suspend_with_other_mutex (cubthread::entry *p, pthread_mutex_t *mutexp, int timeout, struct timespec *to,
 				     thread_resume_suspend_status suspended_reason);
+void thread_slot_wait_begin (cubthread::entry *p, cubthread::entry::status &status, void *&holder);
+void thread_slot_wait_end (cubthread::entry *p, cubthread::entry::status status, void *holder);
+void thread_slot_remote_wait_begin (cubthread::entry *p, void *&holder);
+void thread_slot_remote_wait_end (cubthread::entry *p, void *holder);
 
 const char *thread_type_to_string (thread_type type);
 const char *thread_status_to_string (cubthread::entry::status status);

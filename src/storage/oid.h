@@ -31,6 +31,7 @@
 #ifdef __cplusplus
 #include <functional>
 #endif
+#include "db_multi_threads_connections.h"
 
 #define ROOTCLASS_NAME "Rootclass"	/* Name of Rootclass */
 
@@ -202,6 +203,10 @@ enum
   OID_CACHE_SYNONYM_CLASS_ID,
   OID_CACHE_STORED_PROC_CODE_CLASS_ID,
   OID_CACHE_HISTOGRAM_CLASS_ID,
+  OID_CACHE_SENSITIVITY_LABEL_CLASS_ID,
+  OID_CACHE_SENSITIVITY_LABEL_GRADE_CLASS_ID,
+  OID_CACHE_SENSITIVITY_LABEL_INFO_TYPE_CLASS_ID,
+  OID_CACHE_SENSITIVITY_LABEL_SOURCE_CLASS_ID,
 
   OID_CACHE_SIZE
 };
@@ -212,7 +217,7 @@ extern OID *oid_Serial_class_oid;
 extern OID *oid_User_class_oid;
 extern OID *oid_Sp_code_class_oid;
 
-extern PAGEID oid_Next_tempid;
+extern CUB_THREAD_LOCAL PAGEID oid_Next_tempid;
 
 extern void oid_set_root (const OID * oid);
 extern bool oid_is_root (const OID * oid);

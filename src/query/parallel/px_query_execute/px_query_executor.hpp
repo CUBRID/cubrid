@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -49,20 +48,28 @@ namespace parallel_query_execute
       ~query_executor();
       bool add_job (THREAD_ENTRY *thread_p, xasl_node *xasl, xasl_state *xasl_state);
       int run_jobs (THREAD_ENTRY *thread_p);
-      inline int get_parallelism() const
+      /* the threads that could run this executor's jobs: its own alone when it ran after the root's workers stopped */
+      inline int get_executed_parallelism() const
       {
-	return m_parallelism;
+	return m_ran_after_workers ? 1 : m_parallelism + 1;
       }
       inline query_executor_stats get_stats() const
       {
 	return m_stats;
+      }
+      inline bool is_root_executor () const
+      {
+	return m_is_root_executor;
       }
     private:
       /* from parent */
       THREAD_ENTRY *m_root_thread_p;
       worker_manager *m_worker_manager_p;
       queue *m_job_execution_queue;
+      wake_event *m_wake_event_p;
       bool *m_is_task_running_p;
+      interrupt *m_interrupt_p;
+      err_messages_with_lock *m_error_messages_p;
       int m_parallelism;
     public:
       xasl_state *m_xasl_state;
@@ -70,13 +77,13 @@ namespace parallel_query_execute
       /* child's own */
       query_executor_stats m_stats;
       join_context m_join_context;
-      interrupt m_interrupt;
-      err_messages_with_lock m_error_messages;
       trace_context m_trace_context;
       bool m_is_root_executor;
       job m_job;
       bool m_has_job;
       bool m_on_trace;
+      bool m_ran_after_workers;
+      bool m_cleared_px_error_interrupt;
   };
 
 }
@@ -84,6 +91,7 @@ namespace parallel_query_execute
 extern "C" {
   bool make_parallel_query_executor_recursively (THREAD_ENTRY *thread_p, xasl_node *xasl,
       parallel_query::worker_manager *worker_manager_p, int parallelism, xasl_state *xasl_state);
+  void delete_parallel_query_executors (xasl_node *xasl);
 }
 
 #endif /* _PX_QUERY_EXECUTOR_HPP_ */

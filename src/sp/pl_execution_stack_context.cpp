@@ -63,10 +63,10 @@ namespace cubpl
     /* Answer the callback ourselves with METHOD_RESPONSE_ERROR instead of going out to CAS. Java
      * is waiting for a reply to this very request, so replying keeps the protocol in sync and the
      * SP sees a plain SQLException; what it does with that exception is its own business. */
-    cubmem::block blk = std::move (pack_data_block (METHOD_RESPONSE_ERROR, ER_SP_PARALLEL_ENABLE_NO_SQL,
-				   std::string ("cannot execute SQL on the server-side connection: the stored procedure is"
-				       " declared PARALLEL_ENABLE"),
-				   ARG_FILE_LINE));
+    cubmem::block blk = pack_data_block (METHOD_RESPONSE_ERROR, ER_SP_PARALLEL_ENABLE_NO_SQL,
+					 std::string ("cannot execute SQL on the server-side connection: the stored procedure is"
+					     " declared PARALLEL_ENABLE or is running in a parallel query worker"),
+					 ARG_FILE_LINE);
     int error = send_data_to_java (blk);
     blk.freemem ();
 
@@ -123,7 +123,7 @@ namespace cubpl
 
     set_cs_command (METHOD_REQUEST_END);
     std::vector<int> handler_vec (m_stack_handler_id.begin (), m_stack_handler_id.end ());
-    int error = send_data_to_client (handler_vec);
+    int error = send_request_end (handler_vec);
     m_stack_handler_id.clear ();
 
     // restore to callback mode
@@ -282,11 +282,31 @@ namespace cubpl
   }
 
   int
+  execution_stack::check_interrupt ()
+  {
+    LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (m_thread_p);
+    INT64 now;
+    session *sess = get_session ();
+    if (sess == nullptr || (!sess->is_call_deadline_passed () && !sess->is_interrupted ()
+			    && (tdes == nullptr || !logtb_is_query_deadline_passed (tdes, &now))))
+      {
+	return NO_ERROR;
+      }
+
+    return interrupt_handler ();
+  }
+
+  int
   execution_stack::interrupt_handler ()
   {
     bool dummy_continue;
     bool interrupted = logtb_is_interrupted (m_thread_p, true, &dummy_continue);
     session *sess = get_session ();
+
+    if (sess != nullptr && sess->is_call_deadline_passed ())
+      {
+	sess->set_interrupt (ER_INTERRUPTED);
+      }
 
     /* The tran flag is one-shot and px workers consume it (logtb_is_interrupted_tran with clear),
      * so an SP blocked on the PL server could miss a cancel delivered while parallel jobs were

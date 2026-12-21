@@ -44,6 +44,10 @@
 
 #include "authenticate.h"
 #include "client_support.h"
+#include "authenticate_password.hpp"
+#include "crypt_opfunc.h"
+#include "connection_cl.h"
+#include "connection_list_cl.h"
 #include "cubrid_log.h"
 #include "error_code.h"
 #include "log_lsa.hpp"
@@ -57,6 +61,8 @@
 #include "wintcp.h"
 #endif
 
+void cubrid_log_tracelog (const char *filename, const int line_no, const char *function, bool is_error, int error,
+			  const char *fmt, ...) __attribute__ ((format (printf, 6, 7)));
 #define CUBRID_LOG_WRITE_TRACELOG(msg, ...) \
   do\
     {\
@@ -116,6 +122,9 @@ int g_extraction_user_count = 0;
 
 char g_dbname[CUBRID_LOG_MAX_DBNAME_LEN + 1] = "";
 
+/* Authenticated db user, sent so the server can enforce DBA on the identity-less CDC channel. */
+char g_db_user[DB_MAX_USER_LENGTH + 1] = "";
+
 FILE *g_trace_log = NULL;
 char g_trace_log_base[PATH_MAX + 1] = ".";
 char g_trace_log_path[PATH_MAX + 1] = "";
@@ -131,6 +140,22 @@ int g_log_infos_size = 0;
 
 CUBRID_LOG_ITEM *g_log_items = NULL;
 int g_log_items_count = 0;
+
+/* extra time to wait for the server's answer to an extraction request beyond the server's own wait */
+#define CUBRID_LOG_EXTRACTION_REPLY_MARGIN_MSEC 1000
+
+/* how long to wait for the answer to NET_SERVER_CDC_GET_LOGINFO_METADATA: the server sleeps at least one second and
+ * then up to g_extraction_timeout seconds before it answers ER_CDC_EXTRACTION_TIMEOUT */
+static int
+cubrid_log_extraction_reply_wait_msec (void)
+{
+  if (g_extraction_timeout < 0)
+    {
+      return -1;		/* no limit */
+    }
+
+  return (g_extraction_timeout > 1 ? g_extraction_timeout : 1) * 1000 + CUBRID_LOG_EXTRACTION_REPLY_MARGIN_MSEC;
+}
 
 const char *
 data_item_type_to_string (int data_item_type)
@@ -378,8 +403,11 @@ cubrid_log_tracelog (const char *filename, const int line_no, const char *functi
     }
   else
     {
+      size_t len;
+
       gettimeofday (&tv, NULL);
-      snprintf (curr_time + strftime (curr_time, 128, "%m/%d/%y %H:%M:%S", er_tm_p), 255, ".%03ld", tv.tv_usec / 1000);
+      len = strftime (curr_time, sizeof (curr_time), "%m/%d/%y %H:%M:%S", er_tm_p);
+      snprintf (curr_time + len, sizeof (curr_time) - len, ".%03ld", tv.tv_usec / 1000);
     }
 
   if (!is_error)
@@ -646,8 +674,9 @@ cubrid_log_connect_server_internal (char *host, int port, char *dbname)
   if (recv_data == NULL || recv_data_size != sizeof (int))
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
-				 "Failed to receive data from server. recv_data is %s, recv_data_size : %d (should be %d)\n",
-				 recv_data ? "not null" : "null", recv_data_size, sizeof (int));
+				 "Failed to receive data from server. recv_data is %s, "
+				 "recv_data_size : %d (should be %llu)\n",
+				 recv_data ? "not null" : "null", recv_data_size, (unsigned long long) sizeof (int));
     }
 
   reason = ntohl (*(int *) recv_data);
@@ -743,6 +772,7 @@ cubrid_log_send_configurations (void)
   int err_code;
 
   request_size = OR_INT_SIZE * 5;
+  request_size += or_packed_string_length (g_db_user, NULL);
 
   for (i = 0; i < g_extraction_user_count; i++)
     {
@@ -754,13 +784,14 @@ cubrid_log_send_configurations (void)
   a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
   if (a_request == NULL)
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %d)\n",
-				 request_size + MAX_ALIGNMENT);
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %llu)\n",
+				 (unsigned long long) (request_size + MAX_ALIGNMENT));
     }
 
   request = PTR_ALIGN (a_request, MAX_ALIGNMENT);
 
-  ptr = or_pack_int (request, g_max_log_item);
+  ptr = or_pack_string (request, g_db_user);
+  ptr = or_pack_int (ptr, g_max_log_item);
   ptr = or_pack_int (ptr, g_extraction_timeout);
   ptr = or_pack_int (ptr, g_all_in_cond);
   ptr = or_pack_int (ptr, g_extraction_user_count);
@@ -797,8 +828,9 @@ cubrid_log_send_configurations (void)
 
   if (recv_data == NULL || recv_data_size != sizeof (int))
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT, "recv_data is %s, receive data size : %d (should be %d)\n",
-				 recv_data ? "not null" : "null", recv_data_size, sizeof (int));
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
+				 "recv_data is %s, receive data size : %d (should be %llu)\n",
+				 recv_data ? "not null" : "null", recv_data_size, (unsigned long long) sizeof (int));
     }
 
   or_unpack_int (recv_data, &reply_code);
@@ -906,6 +938,11 @@ cubrid_log_db_login (char *hostname, char *dbname, char *username, char *passwor
       goto error;
     }
 
+  /* remember the account so cubrid_log_authenticate () can prove it to the server
+   * once the CDC channel is open */
+  strncpy (g_db_user, username, DB_MAX_USER_LENGTH);
+  g_db_user[DB_MAX_USER_LENGTH] = '\0';
+
   db_shutdown ();
 
   return CUBRID_LOG_SUCCESS;
@@ -915,6 +952,351 @@ error:
   db_shutdown ();
 
   return CUBRID_LOG_FAILED_LOGIN;
+}
+
+/* what the server sent for a challenge; returned as is with the answer */
+typedef struct cubrid_log_challenge CUBRID_LOG_CHALLENGE;
+struct cubrid_log_challenge
+{
+  int scheme;			/* form the stored password is kept in */
+  char nonce[CSS_CDC_AUTH_NONCE_SIZE];
+  INT64 issued_at;
+  char tag[CSS_CDC_AUTH_RESPONSE_SIZE];	/* the server's signature over the challenge */
+};
+
+/*
+ * cubrid_log_copy_reply_string () - copy one length-prefixed string out of a
+ *   server reply, checking the prefix against the received size first so a
+ *   short or corrupt reply cannot be read past its end.
+ *   return: the position after the string, or NULL if it is malformed
+ *   out_len (in): exact length the string must have
+ */
+static char *
+cubrid_log_copy_reply_string (char *ptr, char *recv_data, int recv_data_size, char *out, int out_len)
+{
+  int declared_len;
+  char *after_len, *str = NULL;
+
+  if (recv_data_size - (int) (ptr - recv_data) < OR_INT_SIZE)
+    {
+      return NULL;
+    }
+
+  after_len = or_unpack_int (ptr, &declared_len);
+  if (declared_len < 0 || declared_len > (recv_data_size - (int) (after_len - recv_data))
+      || memchr (after_len, '\0', declared_len) == NULL)
+    {
+      return NULL;
+    }
+
+  ptr = or_unpack_string_nocopy (ptr, &str);
+  if (str == NULL || (int) strlen (str) != out_len)
+    {
+      return NULL;
+    }
+
+  memcpy (out, str, out_len + 1);
+  return ptr;
+}
+
+/*
+ * cubrid_log_request_challenge () - ask the server for a one-time challenge.
+ *   return: CUBRID_LOG_SUCCESS, or a CUBRID_LOG_* error code.
+ *   timeout(in)    : how long to wait for the reply, in milliseconds
+ *   challenge(out) : scheme, nonce, issue time and the server's tag
+ */
+static int
+cubrid_log_request_challenge (int timeout, CUBRID_LOG_CHALLENGE * challenge)
+{
+  unsigned short rid = 0;
+
+  char *a_request = NULL;
+  char *request, *ptr;
+  int request_size;
+
+  OR_ALIGNED_BUF (OR_INT_SIZE * 4 + OR_BIGINT_SIZE + CSS_CDC_AUTH_NONCE_SIZE + CSS_CDC_AUTH_RESPONSE_SIZE +
+		  2 * MAX_ALIGNMENT) a_challenge_reply;
+  char *challenge_reply = OR_ALIGNED_BUF_START (a_challenge_reply);
+
+  char *recv_data = NULL;
+  int recv_data_size;
+  int reply_code;
+
+  int err_code;
+
+  request_size = or_packed_string_length (g_db_user, NULL);
+
+  a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
+  if (a_request == NULL)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %llu)\n",
+				 (unsigned long long) (request_size + MAX_ALIGNMENT));
+    }
+
+  request = PTR_ALIGN (a_request, MAX_ALIGNMENT);
+  ptr = or_pack_string (request, g_db_user);
+  request_size = (int) (ptr - request);
+
+  if (__gv_cvar.css_send_request_with_data_buffer_with_padding
+      (g_conn_entry, NET_SERVER_CDC_AUTH_CHALLENGE, &rid, request, request_size, challenge_reply,
+       OR_ALIGNED_BUF_SIZE (a_challenge_reply)) != NO_ERRORS)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
+				 "Request(NET_SERVER_CDC_AUTH_CHALLENGE) failed. request size (%d)\n", request_size);
+    }
+
+  if (__gv_cvar.css_receive_data (g_conn_entry, rid, &recv_data, &recv_data_size, timeout) != NO_ERRORS)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_LOGIN,
+				 "receive data from the request(NET_SERVER_CDC_AUTH_CHALLENGE) failed. The server may "
+				 "predate CDC channel authentication. (timeout : %d sec)\n", timeout / 1000);
+    }
+
+  if (recv_data == NULL || recv_data_size < OR_INT_SIZE * 3)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_LOGIN, "recv_data is %s, receive data size : %d\n",
+				 recv_data ? "not null" : "null", recv_data_size);
+    }
+
+  ptr = or_unpack_int (recv_data, &reply_code);
+  if (reply_code != NO_ERROR)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_LOGIN, "reply code from server is %d\n", reply_code);
+    }
+
+  /* reply: code | scheme | nonce | issued_at | tag */
+  ptr = or_unpack_int (ptr, &challenge->scheme);
+  ptr = cubrid_log_copy_reply_string (ptr, recv_data, recv_data_size, challenge->nonce, CSS_CDC_AUTH_NONCE_SIZE - 1);
+  if (ptr == NULL || recv_data_size - (int) (PTR_ALIGN (ptr, MAX_ALIGNMENT) - recv_data) < OR_BIGINT_SIZE)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_LOGIN, "Server sent a malformed authentication challenge\n");
+    }
+  ptr = or_unpack_int64 (ptr, &challenge->issued_at);
+  if (cubrid_log_copy_reply_string (ptr, recv_data, recv_data_size, challenge->tag, CSS_CDC_AUTH_RESPONSE_SIZE - 1)
+      == NULL)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_LOGIN, "Server sent a malformed authentication challenge\n");
+    }
+
+  /* css_receive_data () hands back the caller's own buffer when the reply fits in it */
+  if (recv_data != challenge_reply)
+    {
+      free_and_init (recv_data);
+    }
+
+  free_and_init (a_request);
+
+  return CUBRID_LOG_SUCCESS;
+
+cubrid_log_error:
+
+  if (recv_data != NULL && recv_data != challenge_reply)
+    {
+      free_and_init (recv_data);
+    }
+
+  __gv_cvar.css_queue_find_and_remove_header_entry_ptr (g_conn_entry, rid);
+
+  if (a_request != NULL)
+    {
+      free_and_init (a_request);
+    }
+
+  return err_code;
+}
+
+/*
+ * cubrid_log_make_auth_digest () - compute the answer to a challenge.
+ *   return: CUBRID_LOG_SUCCESS, or a CUBRID_LOG_* error code.
+ *   password(in): the password the caller supplied, in plain text
+ *   scheme(in)  : the form the stored password is kept in
+ *   nonce(in)   : the challenge the server sent
+ *   digest(out) : the answer, released by the caller with db_private_free_and_init ()
+ *
+ * The password is first put into the same form the server has stored, so the
+ * digest matches the one the server computes without the password being sent.
+ */
+static int
+cubrid_log_make_auth_digest (char *password, int scheme, const char *nonce, char **digest)
+{
+  char encrypted[AU_MAX_PASSWORD_BUF + 4] = { '\0' };
+  char plain_buffer[CSS_CDC_AUTH_NONCE_SIZE + AU_MAX_PASSWORD_BUF + 4];
+  int digest_len;
+  int err_code;
+
+  switch (scheme)
+    {
+    case ENCODE_PREFIX_DES:
+      encrypt_password (password, 1, encrypted);
+      break;
+    case ENCODE_PREFIX_SHA1:
+      encrypt_password_sha1 (password, 1, encrypted);
+      break;
+    case ENCODE_PREFIX_SHA2_512:
+      encrypt_password_sha2_512 (password, encrypted);
+      break;
+    default:
+      /* stored unencrypted, or the account has no password at all */
+      strncpy (encrypted, password, sizeof (encrypted) - 1);
+      break;
+    }
+
+  snprintf (plain_buffer, sizeof (plain_buffer), "%s%s", nonce, encrypted);
+
+  if (crypt_sha_two (NULL, plain_buffer, (int) strlen (plain_buffer), 256, digest, &digest_len, false) != NO_ERROR
+      || *digest == NULL)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_LOGIN, "Failed to compute the authentication response\n");
+    }
+
+  return CUBRID_LOG_SUCCESS;
+
+cubrid_log_error:
+
+  return err_code;
+}
+
+/*
+ * cubrid_log_send_auth_response () - answer the challenge and read the verdict.
+ *   return: CUBRID_LOG_SUCCESS, or a CUBRID_LOG_* error code.
+ *   challenge(in): what the server sent, returned as is
+ *   digest(in)   : the answer computed for it
+ *   timeout(in)  : how long to wait for the reply, in milliseconds
+ */
+static int
+cubrid_log_send_auth_response (const CUBRID_LOG_CHALLENGE * challenge, const char *digest, int timeout)
+{
+  unsigned short rid = 0;
+
+  char *a_request = NULL;
+  char *request, *ptr;
+  int request_size;
+
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  char *recv_data = NULL;
+  int recv_data_size;
+  int reply_code;
+
+  int err_code;
+
+  /* request: user | nonce | issued_at | tag | answer */
+  request_size = or_packed_string_length (g_db_user, NULL) + or_packed_string_length (challenge->nonce, NULL)
+    + MAX_ALIGNMENT + OR_BIGINT_SIZE + or_packed_string_length (challenge->tag, NULL)
+    + or_packed_string_length (digest, NULL);
+
+  a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
+  if (a_request == NULL)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %llu)\n",
+				 (unsigned long long) (request_size + MAX_ALIGNMENT));
+    }
+
+  request = PTR_ALIGN (a_request, MAX_ALIGNMENT);
+  ptr = or_pack_string (request, g_db_user);
+  ptr = or_pack_string (ptr, challenge->nonce);
+  ptr = or_pack_int64 (ptr, challenge->issued_at);
+  ptr = or_pack_string (ptr, challenge->tag);
+  ptr = or_pack_string (ptr, digest);
+  request_size = (int) (ptr - request);
+
+  if (__gv_cvar.css_send_request_with_data_buffer_with_padding
+      (g_conn_entry, NET_SERVER_CDC_AUTH_RESPONSE, &rid, request, request_size, reply,
+       OR_ALIGNED_BUF_SIZE (a_reply)) != NO_ERRORS)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
+				 "Request(NET_SERVER_CDC_AUTH_RESPONSE) failed. request size (%d)\n", request_size);
+    }
+
+  if (__gv_cvar.css_receive_data (g_conn_entry, rid, &recv_data, &recv_data_size, timeout) != NO_ERRORS)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_LOGIN,
+				 "receive data from the request(NET_SERVER_CDC_AUTH_RESPONSE) failed. "
+				 "(timeout : %d sec)\n", timeout / 1000);
+    }
+
+  if (recv_data == NULL || recv_data_size != OR_INT_SIZE)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_LOGIN, "recv_data is %s, receive data size : %d (should be %d)\n",
+				 recv_data ? "not null" : "null", recv_data_size, OR_INT_SIZE);
+    }
+
+  or_unpack_int (recv_data, &reply_code);
+  if (reply_code != NO_ERROR)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_LOGIN,
+				 "The server did not accept %s on the CDC channel. reply code is %d\n", g_db_user,
+				 reply_code);
+    }
+
+  if (recv_data != reply)
+    {
+      free_and_init (recv_data);
+    }
+
+  free_and_init (a_request);
+
+  return CUBRID_LOG_SUCCESS;
+
+cubrid_log_error:
+
+  if (recv_data != NULL && recv_data != reply)
+    {
+      free_and_init (recv_data);
+    }
+
+  __gv_cvar.css_queue_find_and_remove_header_entry_ptr (g_conn_entry, rid);
+
+  if (a_request != NULL)
+    {
+      free_and_init (a_request);
+    }
+
+  return err_code;
+}
+
+/*
+ * cubrid_log_authenticate () - prove to the server which account this channel runs as.
+ *   return: CUBRID_LOG_SUCCESS, or a CUBRID_LOG_* error code.
+ *   password(in): the password the caller supplied, in plain text
+ *
+ * The CDC channel is opened after db_shutdown(), so the server sees no registered
+ * client on it and cannot tell who is asking. Two exchanges settle that: the
+ * server sends a signed one-time challenge together with the scheme its stored
+ * password uses, and this returns the challenge with a digest over it and the
+ * password in that same stored form. The password itself is never sent.
+ */
+static int
+cubrid_log_authenticate (char *password)
+{
+  CUBRID_LOG_CHALLENGE challenge;
+  char *digest = NULL;
+  int err_code;
+
+  /* A server that predates these requests answers with an error packet, which
+   * css_receive_data () does not recognise and simply keeps waiting through. The
+   * handshake is two small round trips on an already-open connection, so cap the
+   * wait well below the connect timeout to turn that into a prompt failure. */
+  int timeout = ((g_connection_timeout < 30) ? g_connection_timeout : 30) * 1000;
+
+  err_code = cubrid_log_request_challenge (timeout, &challenge);
+  if (err_code != CUBRID_LOG_SUCCESS)
+    {
+      return err_code;
+    }
+
+  err_code = cubrid_log_make_auth_digest (password, challenge.scheme, challenge.nonce, &digest);
+  if (err_code != CUBRID_LOG_SUCCESS)
+    {
+      return err_code;
+    }
+
+  err_code = cubrid_log_send_auth_response (&challenge, digest, timeout);
+
+  db_private_free_and_init (NULL, digest);
+
+  return err_code;
 }
 
 /*
@@ -989,6 +1371,12 @@ cubrid_log_connect_server (char *host, int port, char *dbname, char *user, char 
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT, NULL);
     }
 
+  err_code = cubrid_log_authenticate (password);
+  if (err_code != CUBRID_LOG_SUCCESS)
+    {
+      CUBRID_LOG_ERROR_HANDLING (err_code, NULL);
+    }
+
   if (cubrid_log_send_configurations () != CUBRID_LOG_SUCCESS)
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT, NULL);
@@ -999,6 +1387,15 @@ cubrid_log_connect_server (char *host, int port, char *dbname, char *user, char 
   return CUBRID_LOG_SUCCESS;
 
 cubrid_log_error:
+
+  /* a connection made above but refused later (authentication, configuration)
+   * is closed here: the stage stays CONFIGURATION, where cubrid_log_finalize ()
+   * is not callable, so nothing else could release it */
+  if (g_conn_entry != NULL)
+    {
+      __gv_cvar.css_free_conn (g_conn_entry);
+      g_conn_entry = NULL;
+    }
 
   return err_code;
 }
@@ -1023,7 +1420,7 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] timestamp (%lld)\n", *timestamp);
+      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] timestamp (%lld)\n", (long long) *timestamp);
     }
 
   or_pack_int64 (request, (INT64) (*timestamp));
@@ -1080,12 +1477,14 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
     }
   else
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_LSA_NOT_FOUND, "LOG LSA is not found at the time %lld\n", *timestamp);
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_LSA_NOT_FOUND, "LOG LSA is not found at the time %lld\n",
+				 (long long) *timestamp);
     }
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] timestamp (%lld), lsa (%lld | %d)\n", *timestamp, lsa->pageid, lsa->offset);
+      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] timestamp (%lld), lsa (%lld | %d)\n", (long long) *timestamp,
+				 LSA_AS_ARGS (lsa));
     }
 
 cubrid_log_error:
@@ -1148,7 +1547,8 @@ cubrid_log_find_lsa (time_t * timestamp, uint64_t * lsa)
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] timestamp (%lld), lsa (%lld)\n", *timestamp, g_next_lsa);
+      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] timestamp (%lld), lsa (%lld|%d)\n", (long long) *timestamp,
+				 LSA_AS_ARGS (&g_next_lsa));
     }
 
   return CUBRID_LOG_SUCCESS;
@@ -1179,7 +1579,7 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] lsa (%lld | %d)\n", next_lsa->pageid, next_lsa->offset);
+      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] lsa (%lld | %d)\n", LSA_AS_ARGS (next_lsa));
     }
 
   or_pack_log_lsa (request, next_lsa);
@@ -1193,9 +1593,12 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 				 request_size, reply_size);
     }
 
-  /* extraction timeout will be modified when it is defined */
-  if (__gv_cvar.css_receive_data (g_conn_entry, rid, &recv_data, &recv_data_size, g_extraction_timeout * 1000) !=
-      NO_ERRORS)
+  /* The server holds this request until a log item is ready, and answers ER_CDC_EXTRACTION_TIMEOUT only after it has
+   * waited g_extraction_timeout seconds itself (cdc_make_loginfo). Its wait starts after ours, so a deadline of the
+   * same length expires before that answer arrives and an idle extraction would be reported as a lost connection.
+   * Wait longer than the server does. */
+  if (__gv_cvar.css_receive_data (g_conn_entry, rid, &recv_data, &recv_data_size,
+				  cubrid_log_extraction_reply_wait_msec ()) != NO_ERRORS)
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
 				 "receive data from the request(NET_SERVER_CDC_GET_LOGINFO_METADATA) failed. (timeout : %d sec)\n",
@@ -1220,8 +1623,8 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 	}
       else if (reply_code == ER_CDC_INVALID_LOG_LSA)
 	{
-	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_INVALID_LSA, "Input lsa is not valid (%lld|%d)\n", next_lsa->pageid,
-				     next_lsa->offset);
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_INVALID_LSA,
+				     "Input lsa is not valid (%lld|%d)\n", LSA_AS_ARGS (next_lsa));
 	}
       else
 	{
@@ -1256,7 +1659,7 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
   if (g_trace_log_level == 1)
     {
       CUBRID_LOG_WRITE_TRACELOG ("[MID] extract infos are next_lsa (%lld | %d), num_infos (%d), total_length (%d)\n",
-				 next_lsa->pageid, next_lsa->offset, *num_infos, *total_length);
+				 LSA_AS_ARGS (next_lsa), *num_infos, *total_length);
     }
 
   if (g_log_infos_size < *total_length)
@@ -1267,8 +1670,8 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
       if (tmp_log_infos == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for storing temporary log infos (size : %d)\n",
-				     *total_length + MAX_ALIGNMENT);
+				     "Malloc failed for storing temporary log infos (size : %llu)\n",
+				     (unsigned long long) (*total_length + MAX_ALIGNMENT));
 	}
       else
 	{
@@ -1298,6 +1701,15 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
 				     "receive data from the request(NET_SERVER_CDC_GET_LOGINFO) failed. (timeout : %d sec)\n",
 				     g_extraction_timeout);
+	}
+
+      /* CBRD-27436: the server rejects a caller that does not own the CDC
+       * session with an empty buffer, and reports why in the packet header
+       * (this reply has no error-code framing of its own). */
+      if (g_conn_entry->db_error == ER_AU_DBA_ONLY)
+	{
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_LOGIN,
+				     "this connection does not own the CDC session (DBA authorization required)\n");
 	}
 
       if (recv_data == NULL || recv_data_size != *total_length)
@@ -1378,8 +1790,8 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       if (dml->changed_column_index == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->changed_column_index (size : %d)\n",
-				     sizeof (int) * dml->num_changed_column);
+				     "Malloc failed for dml->changed_column_index (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_changed_column));
 	}
 
       for (i = 0; i < dml->num_changed_column; i++)
@@ -1391,16 +1803,16 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       if (dml->changed_column_data == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->changed_column_data (size : %d)\n",
-				     sizeof (char *) * dml->num_changed_column);
+				     "Malloc failed for dml->changed_column_data (size : %llu)\n",
+				     (unsigned long long) (sizeof (char *) * dml->num_changed_column));
 	}
 
       dml->changed_column_data_len = (int *) malloc (sizeof (int) * dml->num_changed_column);
       if (dml->changed_column_data_len == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->changed_column_data_len (size : %d)\n",
-				     sizeof (int) * dml->num_changed_column);
+				     "Malloc failed for dml->changed_column_data_len (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_changed_column));
 	}
 
       for (i = 0; i < dml->num_changed_column; i++)
@@ -1482,8 +1894,9 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       dml->cond_column_index = (int *) malloc (sizeof (int) * dml->num_cond_column);
       if (dml->cond_column_index == NULL)
 	{
-	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Malloc failed for dml->cond_column_index (size : %d)\n",
-				     sizeof (int) * dml->num_cond_column);
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
+				     "Malloc failed for dml->cond_column_index (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_cond_column));
 	}
 
       for (i = 0; i < dml->num_cond_column; i++)
@@ -1494,16 +1907,17 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       dml->cond_column_data = (char **) malloc (sizeof (char *) * dml->num_cond_column);
       if (dml->cond_column_data == NULL)
 	{
-	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Malloc failed for dml->cond_column_data (size : %d)\n",
-				     sizeof (char *) * dml->num_cond_column);
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
+				     "Malloc failed for dml->cond_column_data (size : %llu)\n",
+				     (unsigned long long) (sizeof (char *) * dml->num_cond_column));
 	}
 
       dml->cond_column_data_len = (int *) malloc (sizeof (int) * dml->num_cond_column);
       if (dml->cond_column_data_len == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->cond_column_data_len (size : %d)\n",
-				     sizeof (int) * dml->num_cond_column);
+				     "Malloc failed for dml->cond_column_data_len (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_cond_column));
 	}
 
       for (i = 0; i < dml->num_cond_column; i++)
@@ -1748,8 +2162,8 @@ cubrid_log_make_log_item_list (int num_infos, int total_length, CUBRID_LOG_ITEM 
       if (tmp_log_items == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for storing temporary log items (size : %d)\n",
-				     sizeof (CUBRID_LOG_ITEM) * num_infos);
+				     "Malloc failed for storing temporary log items (size : %llu)\n",
+				     (unsigned long long) (sizeof (CUBRID_LOG_ITEM) * num_infos));
 	}
       else
 	{
@@ -1829,7 +2243,7 @@ cubrid_log_extract (uint64_t * lsa, CUBRID_LOG_ITEM ** log_item_list, int *list_
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] current stage (%d), lsa (%lld)\n", g_stage, *lsa);
+      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] current stage (%d), lsa (%lld)\n", g_stage, (long long) *lsa);
     }
 
   memcpy (&g_next_lsa, lsa, sizeof (LOG_LSA));
@@ -1858,7 +2272,7 @@ cubrid_log_extract (uint64_t * lsa, CUBRID_LOG_ITEM ** log_item_list, int *list_
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] lsa (%lld), list_size (%d)\n", *lsa, *list_size);
+      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] lsa (%lld), list_size (%d)\n", (long long) *lsa, *list_size);
     }
 
   return CUBRID_LOG_SUCCESS;

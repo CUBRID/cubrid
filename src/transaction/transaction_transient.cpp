@@ -18,6 +18,7 @@
 
 #include "transaction_transient.hpp"
 
+#include "chartype.h"
 #include "es.h"
 #include "heap_file.h"
 #include "lob_locator.hpp"
@@ -165,6 +166,8 @@ struct lob_locator_entry
 };
 
 static void lob_locator_put_meta (const char *locator, std::string &meta_name);  // copy meta from locator
+static bool lob_locator_key_is_system_generated (const char *key);
+static void lob_locator_set_tree_key (lob_locator_entry &entry, const char *locator);
 static void lob_locator_free (lob_locator_entry *&entry);
 static int lob_locator_cmp (const lob_locator_entry *e1, const lob_locator_entry *e2);
 /* RB_PROTOTYPE_STATIC declares red-black tree functions. see base/rb_tree.h */
@@ -178,7 +181,11 @@ xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATO
   lob_locator_entry *entry = NULL;
   lob_savepoint_entry *savept = NULL;
 
-  assert (lob_locator_is_valid (locator));
+  if (lob_locator_key (locator) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -192,8 +199,7 @@ xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATO
   savept = new lob_savepoint_entry ();
 
   entry->top = savept;
-  entry->m_key = lob_locator_key (locator);
-  entry->key_hash = (int) mht_5strhash (entry->m_key.c_str (), INT_MAX);
+  lob_locator_set_tree_key (*entry, locator);
 
   savept->state = state;
   savept->savept_lsa = LSA_LT (&tdes->savept_lsa, &tdes->topop_lsa) ? tdes->topop_lsa : tdes->savept_lsa;
@@ -212,8 +218,14 @@ xtx_find_lob_locator (cubthread::entry *thread_p, const char *locator, char *rea
   int tran_index;
   LOG_TDES *tdes;
 
-  assert (lob_locator_is_valid (locator));
   assert (real_locator != NULL);
+
+  if (lob_locator_key (locator) == NULL)
+    {
+      /* a locator without a key can never have been added; it comes from user data (e.g. loaddb) */
+      strlcpy (real_locator, locator, sizeof (ES_URI));
+      return LOB_NOT_FOUND;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -222,8 +234,7 @@ xtx_find_lob_locator (cubthread::entry *thread_p, const char *locator, char *rea
     {
       lob_locator_entry *entry, find;
 
-      find.m_key = lob_locator_key (locator);
-      find.key_hash = (int) mht_5strhash (find.m_key.c_str (), INT_MAX);
+      lob_locator_set_tree_key (find, locator);
       /* Find entry from red-black tree (see base/rb_tree.h) */
       entry = RB_FIND (lob_rb_root, &tdes->lob_locator_root, &find);
       if (entry != NULL)
@@ -249,7 +260,11 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
   LOG_TDES *tdes;
   lob_locator_entry *entry, find;
 
-  assert (lob_locator_is_valid (locator));
+  if (lob_locator_key (locator) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -259,8 +274,7 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
       return ER_LOG_UNKNOWN_TRANINDEX;
     }
 
-  find.m_key = lob_locator_key (locator);
-  find.key_hash = (int) mht_5strhash (find.m_key.c_str (), INT_MAX);
+  lob_locator_set_tree_key (find, locator);
   entry = RB_FIND (lob_rb_root, &tdes->lob_locator_root, &find);
 
   if (entry != NULL)
@@ -311,7 +325,11 @@ xtx_drop_lob_locator (cubthread::entry *thread_p, const char *locator)
   LOG_TDES *tdes;
   lob_locator_entry *entry, find;
 
-  assert (lob_locator_is_valid (locator));
+  if (lob_locator_key (locator) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -321,8 +339,7 @@ xtx_drop_lob_locator (cubthread::entry *thread_p, const char *locator)
       return ER_LOG_UNKNOWN_TRANINDEX;
     }
 
-  find.m_key = lob_locator_key (locator);
-  find.key_hash = (int) mht_5strhash (find.m_key.c_str (), INT_MAX);
+  lob_locator_set_tree_key (find, locator);
   /* Remove entry that matches 'find' entry from the red-black tree. see base/rb_tree.h for more information */
   entry = RB_FIND (lob_rb_root, &tdes->lob_locator_root, &find);
   if (entry != NULL)
@@ -343,7 +360,7 @@ lob_locator_put_meta (const char *locator, std::string &meta_name)
   const char *keyp = lob_locator_key (locator);
   const char *metap = lob_locator_meta (locator);
 
-  if (keyp - 1 <= metap)
+  if (keyp == NULL || metap == NULL || keyp - 1 <= metap)
     {
       assert (false);
       return;
@@ -352,6 +369,70 @@ lob_locator_put_meta (const char *locator, std::string &meta_name)
 
   meta_name.append (metap, diff);
   meta_name[diff] = '\0';
+}
+
+/*
+ * lob_locator_key_is_system_generated () - whether the key of a locator has the format of the part that external
+ *                                          storage generates for a name
+ *
+ * return: true if key is "<20 digits>_<4 digits>"
+ *
+ *   key(in): the key of a locator (lob_locator_key ())
+ *
+ * NOTE: external storage names a file "<meta>.%020llu_%04d" (es_get_unique_name () of es_posix.c and
+ *       es_make_unique_name () of es_owfs.c). Keep this function in step with them.
+ */
+static bool
+lob_locator_key_is_system_generated (const char *key)
+{
+  constexpr int NUM_DIGITS = 20;
+  constexpr int RAND_DIGITS = 4;
+  int i;
+
+  for (i = 0; i < NUM_DIGITS; i++)
+    {
+      if (!char_isdigit (key[i]))
+	{
+	  return false;
+	}
+    }
+  if (key[i++] != '_')
+    {
+      return false;
+    }
+  for (int j = 0; j < RAND_DIGITS; j++, i++)
+    {
+      if (!char_isdigit (key[i]))
+	{
+	  return false;
+	}
+    }
+
+  return key[i] == '\0';
+}
+
+/*
+ * lob_locator_set_tree_key () - set the key of a locator in the locator tree of a transaction, and its hash
+ *
+ *   entry(out): the entry to set the key of
+ *   locator(in): a locator that has a key (lob_locator_key () is not NULL)
+ *
+ * NOTE: when the part after the last '.' has the format that external storage generates, that part is the key: it is
+ *       unique, and es_rename_file () keeps it when it replaces the meta of the name, so that the entry of a file is
+ *       still found by its new locator after the file is renamed.
+ *       A locator without that format, such as one loaded by loaddb, may share that part with another
+ *       locator: "jpg" of "file:/a/p.jpg" and "file:/b/q.jpg", or "0/blob" of "file:/d1.0/blob" and
+ *       "file:/d2.0/blob". Its key is the whole locator, so that the two locators do not share an entry.
+ */
+static void
+lob_locator_set_tree_key (lob_locator_entry &entry, const char *locator)
+{
+  const char *key = lob_locator_key (locator);
+
+  assert (key != NULL);
+
+  entry.m_key = lob_locator_key_is_system_generated (key) ? key : locator;
+  entry.key_hash = (int) mht_5strhash (entry.m_key.c_str (), INT_MAX);
 }
 
 static void

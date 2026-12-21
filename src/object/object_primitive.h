@@ -32,7 +32,9 @@
 #ident "$Id$"
 
 #include "dbtype_def.h"
+#include "numeric_opfunc.h"
 #include "object_domain.h"
+#include "db_multi_threads_connections.h"
 #include "porting_inline.hpp"
 
 #include <cassert>
@@ -205,6 +207,8 @@ extern const PR_TYPE tp_Date;
 extern const PR_TYPE tp_Datetime;
 extern const PR_TYPE tp_Monetary;
 extern const PR_TYPE tp_Elo;
+extern const PR_TYPE tp_Bfile;
+extern const PR_TYPE tp_Cfile;
 extern const PR_TYPE tp_Blob;
 extern const PR_TYPE tp_Clob;
 extern const PR_TYPE tp_Variable;
@@ -247,6 +251,8 @@ extern const PR_TYPE *tp_Type_utime;
 extern const PR_TYPE *tp_Type_date;
 extern const PR_TYPE *tp_Type_monetary;
 extern const PR_TYPE *tp_Type_elo;
+extern const PR_TYPE *tp_Type_bfile;
+extern const PR_TYPE *tp_Type_cfile;
 extern const PR_TYPE *tp_Type_blob;
 extern const PR_TYPE *tp_Type_clob;
 extern const PR_TYPE *tp_Type_variable;
@@ -297,6 +303,7 @@ extern DB_VALUE *pr_make_value (void);
 extern DB_VALUE *pr_copy_value (DB_VALUE * var);
 extern int pr_clone_value (const DB_VALUE * src, DB_VALUE * dest);
 extern int pr_clear_value (DB_VALUE * var);
+extern void pr_clear_value_array (DB_VALUE * values, int count);
 /* *INDENT-OFF* */
 void pr_clear_value_vector (std::vector<DB_VALUE> &value_vector);
 /* *INDENT-ON* */
@@ -310,24 +317,37 @@ extern int pr_free_ext_value (DB_VALUE * value);
 extern DB_VALUE_COMPARE_RESULT pr_midxkey_compare (DB_MIDXKEY * mul1, DB_MIDXKEY * mul2, int do_coercion,
 						   int total_order, int num_index_term, int *start_colp,
 						   int *diff_column, bool * dom_is_desc, int *result_size);
+/* The comparison of two midxkey elements whose domains differ, when the caller decided it: an index scan's
+ * comparisons of its search key bounds (CBRD-27583), with the caller's context (its column comparisons). */
+typedef DB_VALUE_COMPARE_RESULT (*PR_MIDXKEY_ELEMENT_COMPARE) (const void *context, int column, DB_VALUE * value1,
+							       DB_VALUE * value2, int do_coercion, int total_order,
+							       bool * can_compare);
+extern DB_VALUE_COMPARE_RESULT pr_midxkey_compare_resolved (DB_MIDXKEY * mul1, DB_MIDXKEY * mul2, int do_coercion,
+							    int total_order, int num_index_term, int *start_colp,
+							    int *diff_column, bool * dom_is_desc, int *result_size,
+							    PR_MIDXKEY_ELEMENT_COMPARE element_compare,
+							    const void *element_context);
 STATIC_INLINE int pr_midxkey_element_disk_size (char *mem, DB_DOMAIN * domain) __attribute__ ((ALWAYS_INLINE));
 extern int pr_midxkey_get_element_nocopy (const DB_MIDXKEY * midxkey, int index, DB_VALUE * value, int *prev_indexp,
 					  char **prev_ptrp);
 extern int pr_midxkey_add_elements (DB_VALUE * keyval, DB_VALUE * dbvals, int num_dbvals,
 				    struct tp_domain *dbvals_domain_list);
-extern int pr_midxkey_add_elements_with_null (DB_VALUE * keyval, DB_VALUE * dbvals, int num_dbvals,
-					      struct tp_domain *dbvals_domain_list, int tail_null_cnt);
 
 extern int pr_index_writeval_disk_size (DB_VALUE * value);
 extern int pr_data_writeval_disk_size (DB_VALUE * value);
 extern void pr_data_writeval (struct or_buf *buf, DB_VALUE * value);
+extern int pr_numeric_declared_size (const struct tp_domain *domain);
+extern int pr_numeric_writeval_sized (struct or_buf *buf, DB_VALUE * value, int disk_size);
+extern int pr_numeric_mem_to_declared_size (void *memptr, struct tp_domain *domain);
 extern int pr_midxkey_unique_prefix (const DB_VALUE * db_midxkey1, const DB_VALUE * db_midxkey2, DB_VALUE * db_result);
 extern int pr_midxkey_get_element_offset (const DB_MIDXKEY * midxkey, int index);
 extern int pr_midxkey_add_prefix (DB_VALUE * result, DB_VALUE * prefix, DB_VALUE * postfix, int n_prefix);
 extern int pr_midxkey_remove_prefix (DB_VALUE * key, int prefix);
 extern int pr_midxkey_common_prefix (DB_VALUE * key1, DB_VALUE * key2);
 
-extern int pr_Inhibit_oid_promotion;
+#if !defined (SERVER_MODE)
+extern CUB_THREAD_LOCAL int pr_Inhibit_oid_promotion;
+#endif
 
 /* Helper function for DB_VALUE printing; caller must free_and_init result. */
 extern char *pr_valstring (const DB_VALUE *);
@@ -348,6 +368,8 @@ extern int pr_data_compress_string (const char *string, int str_length, char *co
 
 extern int pr_clear_compressed_string (DB_VALUE * value);
 extern int pr_do_db_value_string_compression (DB_VALUE * value);
+
+extern bool pr_lob_mem_is_upload (const void *memptr);
 
 #define PRIM_TEMPORARY_DISK_SIZE 256
 #define PRIM_COMPRESSION_LENGTH_OFFSET 4

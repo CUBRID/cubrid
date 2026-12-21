@@ -36,6 +36,7 @@
 // forward declarations
 struct log_tdes;
 struct mvcc_info;
+struct mvcc_snapshot;
 
 struct mvcc_trans_status
 {
@@ -73,10 +74,17 @@ class mvcctable
     void finalize ();
 
     void alloc_transaction_lowest_active ();
+    int reserve_long_transactions (size_t count);
+    size_t get_long_tran_capacity () const;
     void reset_transaction_lowest_active (int tran_index);
+    bool share_lowest_visible (int dest_tran_index, int src_tran_index);
+    void reset_transaction_lowest_active (int tran_index, const mvcc_snapshot &snapshot);
+    void lock_snapshot_share ();
+    void unlock_snapshot_share ();
 
     // mvcc_snapshot/mvcc_info functions
     void build_mvcc_info (log_tdes &tdes);
+    bool build_snapshot (int tran_index, mvcc_snapshot &snapshot, bool load_tran_stats);
     void complete_mvcc (int tran_index, MVCCID mvccid, bool committed);
     void complete_sub_mvcc (MVCCID mvccid);
     MVCCID get_new_mvccid ();
@@ -118,6 +126,10 @@ class mvcctable
 
     std::atomic<MVCCID> m_oldest_visible;
     std::atomic<size_t> m_ov_lock_count;
+
+    /* a snapshot handed to another transaction (xlogtb_import_mvcc_snapshot ()) against the end of the one that hands
+     * it, and against the computation of the oldest visible MVCCID; see share_lowest_visible () */
+    std::mutex m_snapshot_share_mutex;
 
     mvcc_trans_status &next_trans_status_start (mvcc_trans_status::version_type &next_version, size_t &next_index);
     void next_tran_status_finish (mvcc_trans_status &next_trans_status, size_t next_index);

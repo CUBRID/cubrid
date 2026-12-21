@@ -262,6 +262,7 @@ struct hb_cluster
 
   HB_PING_HOST_ENTRY *ping_hosts;
   int num_ping_hosts;
+  bool is_tcp_ping;		/* ping_hosts were loaded from ha_tcp_ping_hosts: ha_ping_hosts gave no host */
   int ping_timeout;		/* TCP ping only */
 
   HB_UI_NODE_ENTRY *ui_nodes;
@@ -377,6 +378,7 @@ struct hb_job
   HB_JOB_FUNC *job_funcs;
 
   bool shutdown;
+  int num_workers;		/* the number of worker threads of this queue that have not exited yet */
 };
 
 extern HB_CLUSTER *hb_Cluster;
@@ -394,6 +396,7 @@ extern void hb_cleanup_conn_and_start_process (CSS_CONN_ENTRY * conn, SOCKET sfd
 
 extern void hb_get_node_info_string (char **str, bool verbose_yn);
 extern void hb_get_process_info_string (char **str, bool verbose_yn);
+extern bool hb_is_tcp_ping (void);
 extern void hb_get_ping_host_info_string (char **str);
 extern void hb_get_tcp_ping_host_info_string (char **str);
 extern void hb_get_admin_info_string (char **str);
@@ -422,7 +425,7 @@ extern void hb_finish_deactivate_server_info (void);
 extern int hb_start_util_process (char *args);
 
 extern void hb_enable_er_log (void);
-extern void hb_disable_er_log (int reason, const char *msg_fmt, ...);
+extern void hb_disable_er_log (int reason, const char *msg_fmt, ...) __attribute__ ((format (printf, 2, 3)));
 
 extern int hb_return_proc_state_by_fd (int sfd);
 extern bool hb_is_hang_process (int sfd);

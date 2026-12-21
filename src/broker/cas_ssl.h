@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,6 +22,10 @@
 
 #ifndef _CAS_SSL_H_
 #define _CAS_SSL_H_
+
+/* under $CUBRID/conf */
+#define CAS_SSL_CERT_FILE	"cas_ssl_cert.crt"
+#define CAS_SSL_KEY_FILE	"cas_ssl_cert.key"
 
 extern bool ssl_client;
 

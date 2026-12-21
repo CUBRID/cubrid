@@ -74,6 +74,7 @@ extern "C"
     CURSOR_ID cursor_id;	/* Cursor on the query result */
     CACHE_TIME cache_time;	/* query cache time */
     bool holdable;		/* true if this result is holdable */
+    bool query_ends_with_tran;	/* the server ends the query with the transaction even if the result is holdable */
   } DB_SELECT_RESULT;		/* Select query result structure */
 
   typedef struct db_call_result
@@ -102,6 +103,7 @@ extern "C"
     VPID vpid;			/* Real page identifier containing tuple */
     int tpl_no;			/* Tuple number inside the page */
     int tpl_off;		/* Tuple offset inside the page */
+    int tuple_no;		/* Tuple position number in the list file */
   } DB_QUERY_TPLPOS;		/* Tuple position structure */
 
   typedef enum
@@ -155,11 +157,19 @@ extern "C"
     DB_QUERY_TYPE *columns;	/* columns */
     CUBRID_STMT_TYPE stmt_type;	/* statement type */
     DB_VALUE_ARRAY host_variables;	/* statement host variables */
-    TP_DOMAIN **host_var_expected_domains;
+    TP_DOMAIN **host_var_expected_domains;	/* the user positions' and (CBRD-27583) the derived positions' */
+    int *host_var_derived_from;	/* CBRD-27583: [host_variables.size] a derived position's user position, else -1 */
+    bool *host_var_derived_pads;	/* CBRD-27583: [host_variables.size] true at a derived position
+					 * that reads its user position's value padded to the CHAR column it
+					 * is compared with */
+    int host_var_derived_count;	/* CBRD-27583: how many of auto_param_count are derived positions */
+    int *host_var_format_classes;	/* CBRD-27583: [user positions] each one's PT_HOST_VAR_CLASS */
     int auto_param_count;	/* number of auto parametrized values */
     int recompile;		/* statement should be recompiled */
     int do_cache;		/* statement uses result cache */
     int oids_included;
+    int is_click_counter;	/* INCR/DECR (click counter) */
+    int is_method_on_target;	/* method call with a target (ON or the first argument) */
     char **into_list;		/* names of the "into" variables */
     int into_count;		/* count of elements from the into array */
 
@@ -168,6 +178,7 @@ extern "C"
   };
 
   extern SM_DOMAIN *db_query_format_src_domain (DB_QUERY_TYPE * query_type);
+  extern DB_ATTRIBUTE *db_query_format_attribute (DB_QUERY_TYPE * query_type);
 
   extern int db_execute_with_values (const char *CSQL_query, DB_QUERY_RESULT ** result, DB_QUERY_ERROR * query_error,
 				     int arg_count, DB_VALUE * vals);
@@ -235,6 +246,9 @@ extern "C"
   extern int db_query_end_internal (DB_QUERY_RESULT * result, bool notify_server);
 
   extern void db_clear_client_query_result (int notify_server, bool end_holdable);
+#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+  extern void db_final_client_query_result (void);
+#endif
   extern void db_init_prepare_info (DB_PREPARE_INFO * info);
   extern int db_pack_prepare_info (const DB_PREPARE_INFO * info, char **buffer);
   extern int db_unpack_prepare_info (DB_PREPARE_INFO * info, char *buffer);

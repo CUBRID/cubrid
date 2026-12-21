@@ -42,6 +42,7 @@
 #include "language_support.h"
 #include "intl_support.h"
 #include "memory_alloc.h"
+#include "numeric_opfunc.h"
 
 #define DB_CURRENCY_DEFAULT db_get_currency_default()
 
@@ -81,10 +82,12 @@
 #define DB_NEED_CLEAR(v) \
       ((!DB_IS_NULL(v) \
 	&& ((v)->need_clear == true \
-	    || (TP_IS_CHAR_TYPE(DB_VALUE_DOMAIN_TYPE(v)) && (v)->data.ch.info.compressed_need_clear != 0))))
+	    || ((TP_IS_CHAR_TYPE(DB_VALUE_DOMAIN_TYPE(v)) || DB_VALUE_DOMAIN_TYPE(v) == DB_TYPE_CLOB) \
+		&& (v)->data.ch.info.compressed_need_clear != 0))))
 
 #define DB_GET_COMPRESSED_STRING(v) \
-      (!TP_IS_CHAR_TYPE(DB_VALUE_DOMAIN_TYPE(v)) ? NULL : (v)->data.ch.medium.compressed_buf)
+      ((!TP_IS_CHAR_TYPE(DB_VALUE_DOMAIN_TYPE(v)) && DB_VALUE_DOMAIN_TYPE(v) != DB_TYPE_CLOB) \
+	? NULL : (v)->data.ch.medium.compressed_buf)
 
 #define DB_GET_ENUMERATION(v) \
       ((v)->data.enumeration)
@@ -124,12 +127,12 @@
 #define DB_VALUE_NUMERIC_HEADER_SCALE(value)           ((value)->data.num.header.scale)
 #define DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE(value)      ((value)->domain.numeric_info.is_value_negative)
 
-#define DB_GET_NUMERIC_PRECISION(value, is_float_numeric) \
-  db_get_numeric_precision(value, is_float_numeric)
+#define DB_GET_NUMERIC_PRECISION(value, digits, is_float_numeric) \
+  db_get_numeric_precision(value, digits, is_float_numeric)
 #define DB_GET_NUMERIC_SCALE(value, is_float_numeric) \
   db_get_numeric_scale(value, is_float_numeric)
-#define DB_GET_NUMERIC_PRECISION_AND_SCALE(value, precision, scale, is_float_numeric) \
-  db_get_numeric_precision_and_scale(value, precision, scale, is_float_numeric)
+#define DB_GET_NUMERIC_PRECISION_AND_SCALE(value, precision, scale, digits, is_float_numeric) \
+  db_get_numeric_precision_and_scale(value, precision, scale, digits, is_float_numeric)
 
 #define DB_GET_STRING_PRECISION(v) \
     ((v)->domain.char_info.length)
@@ -203,6 +206,10 @@ extern "C"
   extern char *db_get_json_raw_body (const DB_VALUE * value);
 
   extern bool db_value_is_corrupted (const DB_VALUE * value);
+  extern bool db_get_internal_lob_marker_text (const DB_VALUE * value, int marker, DB_TYPE * type, const char **data,
+					       int *size);
+  extern int db_make_internal_lob_marker_value (DB_VALUE * value, DB_TYPE type, const char *text, int text_len,
+						int marker);
 
   extern int db_json_val_from_str (const char *raw_str, const int str_size, DB_VALUE * json_val);
 
@@ -233,7 +240,9 @@ extern "C"
 
     DB_TYPE type = db_value_domain_type (src);
 
-    if (TP_IS_CHAR_TYPE (type))
+    /* CHAR is compressed too (mr_readval_char_internal / mr_lengthval_char_internal), so it must hand over
+     * ownership of compressed_buf like VARCHAR and CLOB do. */
+    if (TP_IS_CHAR_TYPE (type) || type == DB_TYPE_CLOB)
       {
 	dst->data.ch.info.compressed_need_clear = false;
       }

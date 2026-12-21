@@ -27,10 +27,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fstream>
+#include <new>
+#include <string>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 #if defined (WINDOWS)
 #include <io.h>
 #else
@@ -46,8 +52,10 @@
 #include "elo.h"
 #include "environment_variable.h"
 #include "execute_schema.h"
+#include "heap_file.h"
 #include "intl_support.h"
 #include "language_support.h"
+#include "load_class_registry.hpp"
 #include "load_db_value_converter.hpp"
 #include "load_driver.hpp"
 #include "load_error_handler.hpp"
@@ -73,13 +81,48 @@
 #include "work_space.h"
 #include "schema_system_catalog_constants.h"
 
+#include <algorithm>
+#include <string>
+
+#if !defined(SA_MODE)
+#error Does not belong to SA_MODE
+#endif
+
 using namespace cubload;
 
 const std::size_t LDR_MAX_ARGS = 32;
 
+static bool ldr_internal_lob_sidecar_loaded = false;
+static bool ldr_internal_lob_sidecar_available = false;
+static internal_lob_sidecar_map ldr_internal_lob_sidecar;
+
 /* filter out ignorable errid */
 #define FILTER_OUT_ERR_INTERNAL(err, expr)                              \
   ( err = ((expr) == NO_ERROR ? NO_ERROR : er_filter_errid(false)) )
+
+/*
+ * ENSURE_ERR_SET - make a bare error code speak
+ *
+ * A converter that returns a code without er_set () leaves er_errid () empty, and the
+ * filter reads er_errid (), not the code it was handed: er_filter_errid () answers
+ * NO_ERROR for an empty one, so the failure is taken for an error the control file
+ * ignores - the row is skipped, nothing is written against it and nothing counts it,
+ * and the load ends a success. Say something instead, so a converter that forgets
+ * fails loudly rather than silently.
+ *
+ * Use this where a converter has just returned and nothing has filtered yet. It does
+ * not belong in CHECK_ERR (): er_filter_errid () clears the errid of an error it does
+ * ignore, so a code that has already passed one filter - ldr_convert_value () runs its
+ * own - arrives bare for a good reason, and asking again there would call an ignored
+ * error an unreported one.
+ */
+#define ENSURE_ERR_SET(inner_err)                                       \
+  do {                                                                  \
+    if ((inner_err) != NO_ERROR && er_errid () == NO_ERROR) {           \
+      assert (false);                                                   \
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);   \
+    }                                                                   \
+  } while (0)
 
 #define CHECK_ERR(err, expr)                                            \
   do {                                                                  \
@@ -94,15 +137,56 @@ const std::size_t LDR_MAX_ARGS = 32;
   } while (0)
 
 /*
- * CHECK_PARSE_ERR is used by the element setters to output more information
- * about the source token and destination attribute being processed, if
- * an error occurs.
+ * CHECK_ERR_QUIET is CHECK_ERR without the message. A value that cannot be converted
+ * passes through several layers on its way out, and each CHECK_ERR () on that way
+ * prints the same sentence again - the engine's message carries no layer of its own,
+ * so the repeats are byte for byte identical and tell the reader nothing. The layer
+ * that answers for a row - ldr_act_attr (), ldr_act_meth () - says it once; the ones
+ * in between hand the error up with this.
+ */
+#define CHECK_ERR_QUIET(err, expr)                                      \
+  do {                                                                  \
+    int inner_err = (expr);                                             \
+    if (FILTER_OUT_ERR_INTERNAL(err, inner_err) != NO_ERROR) {          \
+      goto error_exit;                                                  \
+    }                                                                   \
+    if (inner_err != NO_ERROR && err == NO_ERROR ) {                    \
+      skip_current_instance = true;                                     \
+    }                                                                   \
+  } while (0)
+
+/*
+ * CHECK_PARSE_ERR names the token and the attribute it was going into - which the
+ * engine's own message does not - and then says that message too. It is for a caller
+ * that answers for the row, where nothing above will print it.
  */
 #define CHECK_PARSE_ERR(err, expr, cont, type, str)                     \
   do {                                                                  \
     int inner_err = (expr);                                             \
+    ENSURE_ERR_SET (inner_err);                                         \
     if (FILTER_OUT_ERR_INTERNAL(err, inner_err) != NO_ERROR) {          \
+      parse_error(cont, type, str);                                     \
       display_error(0);                                                 \
+      goto error_exit;                                                  \
+    }                                                                   \
+    if (inner_err != NO_ERROR && err == NO_ERROR) {                     \
+      skip_current_instance = true;                                     \
+    }                                                                   \
+  } while (0)
+
+/*
+ * CHECK_PARSE_ERR_QUIET leaves the engine's message out, for the reason CHECK_ERR_QUIET
+ * does: the element converters are an inner layer, and the layer that answers for the
+ * row - ldr_act_elem (), ldr_act_meth (), ldr_act_class_attr () - wraps them in
+ * CHECK_ERR () and says it there. Naming the token is this layer's own contribution
+ * and stays, so a refused element reads as one informative line and then the engine's,
+ * the way an attribute's conversion already does.
+ */
+#define CHECK_PARSE_ERR_QUIET(err, expr, cont, type, str)               \
+  do {                                                                  \
+    int inner_err = (expr);                                             \
+    ENSURE_ERR_SET (inner_err);                                         \
+    if (FILTER_OUT_ERR_INTERNAL(err, inner_err) != NO_ERROR) {          \
       parse_error(cont, type, str);                                     \
       goto error_exit;                                                  \
     }                                                                   \
@@ -148,12 +232,21 @@ const std::size_t LDR_MAX_ARGS = 32;
     if (context->validation_only) goto error_exit;                      \
   } while (0)
 
-#define GET_DOMAIN(context, domain)                                      \
-	    do {                                                         \
-	      if (context->collection == NULL && context->valid)         \
-	        domain = context->attrs[context->next_attr].att->domain; \
-	      else                                                       \
-	        domain = context->set_domain;                            \
+/*
+ * The slot next_attr points at has no attribute descriptor when it is a
+ * CONSTRUCTOR argument - ldr_act_add_attr () leaves att NULL there, because an
+ * argument carries no domain of its own. Answer NULL rather than reading through
+ * it; every caller reachable from an argument already handles a NULL domain,
+ * which is also what "no domain was specified" has always meant here.
+ */
+#define GET_DOMAIN(context, domain)                                       \
+	    do {                                                          \
+	      if (context->collection == NULL && context->valid)          \
+	        domain = (context->attrs[context->next_attr].att != NULL) \
+	                 ? context->attrs[context->next_attr].att->domain \
+	                 : NULL;                                          \
+	      else                                                        \
+	        domain = context->set_domain;                             \
 	     } while (0)
 
 #define  CHECK_SKIP()                        \
@@ -175,17 +268,57 @@ typedef struct ldr_context LDR_CONTEXT;
 typedef void (*LDR_POST_COMMIT_HANDLER) (int64_t);
 typedef void (*LDR_POST_INTERRUPT_HANDLER) (int64_t);
 
-typedef int (*LDR_SETTER) (LDR_CONTEXT *, const char *, size_t, SM_ATTRIBUTE *);
+/*
+ * LDR_ACT_MODE
+ *    What the values of the current line are being loaded into.
+ *    This is decided once per line, before any value arrives,
+ *    and does not change while the line is being read.
+ */
+typedef enum
+{
+  LDR_ACT_ATTR,			/* instance attribute */
+  LDR_ACT_CLASS_ATTR,		/* class, shared or default attribute */
+  LDR_ACT_METH			/* constructor argument */
+} LDR_ACT_MODE;
+
+struct LDR_ATTDESC;
+
+typedef int (*LDR_SETTER) (LDR_CONTEXT *, const char *, size_t, struct LDR_ATTDESC *);
 typedef int (*LDR_ELEM) (LDR_CONTEXT *, const char *, size_t, DB_VALUE *);
+
+/*
+ * LDR_STORE_SPEC
+ *    What to do with a token of one parser type, for one attribute.
+ *
+ *    A token that is not a value to convert - a collection, an object
+ *    reference, a system reference, NULL - keeps a handler instead, because
+ *    "convert, then store" does not describe it. So does a slot the class does
+ *    not accept, which holds ldr_mismatch ().
+ *
+ *    A converting slot either parses the token as the attribute's own type or
+ *    casts it from another; name_attr says which, because only the first can
+ *    report what failed to parse and where it was going.
+ */
+typedef struct LDR_STORE_SPEC
+{
+  LDR_SETTER handler;		/* NULL means convert the token, then store */
+
+  bool name_attr;		/* a conversion that fails here names the token and the
+				 * attribute. False where a quoted string merely stands in
+				 * for another type: nothing was parsed as the attribute's
+				 * type, so the domain conflict is the whole story. */
+  bool direct;			/* the instance image can take the value as it is */
+  bool bound_bit;		/* ... and the attribute carries a bound bit */
+} LDR_STORE_SPEC;
 
 /*
  * LDR_ATTDESC
  *    Loader attribute description structure.
- *    This contains the description, attribute, and fast setter function
- *    for the attribute.
- *    parser_* holds the parser token information and is used when parsing
- *    the constructor syntax, to simulate the parse phase when creating a
- *    constructor object.
+ *    This contains the description, the attribute, and what to do with each
+ *    kind of token the parser can hand to it.
+ *    ctor_val holds the value of this slot on a %constructor line. The
+ *    instance does not exist yet when such a token is parsed, so the value is
+ *    converted then and written once the constructor has returned an object.
  */
 
 typedef struct LDR_ATTDESC
@@ -193,19 +326,52 @@ typedef struct LDR_ATTDESC
 
   DB_ATTDESC *attdesc;		/* Attribute descriptor */
   SM_ATTRIBUTE *att;		/* Attribute */
-  LDR_SETTER setter[NUM_LDR_TYPES];	/* Setter functions indexed by type */
+  cubload::attribute *conv_att;	/* att as the shared converters see it. SM_ATTRIBUTE does not exist
+				 * on the server side, so the converters take this instead. Rebuilt
+				 * whenever att changes, by ldr_refresh_conv_att (). */
+  LDR_STORE_SPEC store[NUM_LDR_TYPES];	/* What to do with a token, indexed by its parser type */
 
-  char *parser_str;		/* used as a holder to hold the parser strings when parsing method arguments. */
-  size_t parser_str_len;		/* Length of parser token string */
-  size_t parser_buf_len;		/* Length of parser token buffer */
-  data_type parser_type;	/* Used when parsing method arguments, to store */
-  /* the type information. */
+  DB_VALUE ctor_val;		/* Converted value of this slot on a %constructor line. Arguments take
+				 * their natural type and db_send_argarray () coerces them to the
+				 * method signature; attributes take the attribute domain. */
 
   DB_OBJECT *ref_class;		/* Class referenced by object reference */
   int instance_id;		/* Instance id of instance referenced by ref_class object ref */
   TP_DOMAIN *collection_domain;	/* Best domain for collection */
 
 } LDR_ATTDESC;
+
+/*
+ * ldr_refresh_conv_att - keep attdesc->conv_att in step with attdesc->att
+ *    return: NO_ERROR or ER_LDR_MEMORY_ERROR
+ *    attdesc(in/out): attribute descriptor whose att has just been (re)fetched
+ * Note:
+ *    The shared converters describe an attribute with cubload::attribute, which
+ *    carries only the domain, the not null flag and the representation id. The
+ *    descriptor is reallocated as attributes are added, so this is held by
+ *    pointer and rebuilt here rather than stored by value.
+ */
+static int
+ldr_refresh_conv_att (LDR_ATTDESC *attdesc)
+{
+  delete attdesc->conv_att;
+  attdesc->conv_att = NULL;
+
+  if (attdesc->att == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  attdesc->conv_att = new (std::nothrow) cubload::attribute (attdesc->att->header.name, 0, attdesc->att->domain,
+      (attdesc->att->flags & SM_ATTFLAG_NON_NULL) != 0, attdesc->att->id);
+  if (attdesc->conv_att == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_MEMORY_ERROR, 0);
+      return ER_LDR_MEMORY_ERROR;
+    }
+
+  return NO_ERROR;
+}
 
 /*
  * LDR_MOP_TEMPOID_MAP
@@ -276,6 +442,7 @@ struct ldr_context
 
   int64_t inst_count;		/* Instance count for this class */
   int64_t inst_total;		/* Total instance count */
+  int64_t flush_ignored;	/* Instances of this class counted in inst_total that the server did not store */
   int inst_num;			/* Instance id of current instance */
 
   int flush_total;		/* Total number of flushes performed */
@@ -306,6 +473,8 @@ struct ldr_context
   attribute_type attr_type;	/* type of attribute if class */
   /* attribute, shared, default */
 
+  LDR_ACT_MODE act_mode;
+
   int status_count;		/* Count used to indicate number of */
   /* instances committed for internal */
   /* debugging use only */
@@ -316,6 +485,19 @@ struct ldr_context
 
 static bool skip_current_class = false;
 static bool skip_current_instance = false;
+
+/* Internal LOB chains of rows not flushed yet: a dropped row or an ignored flush failure must delete them. */
+static std::vector<INTERNAL_LOB_LOCATOR> ldr_Lob_pending;
+static size_t ldr_Lob_row_start = 0;
+/*
+ * What the syntax-checking walk counts. A row of a valid class answers for its own errors
+ * and counts once. A class that cannot take rows - unknown, or none given - refuses every
+ * row of it but says so once, so it counts once: on its %class line when that line says
+ * it (ldr_count_invalid_class ()), or else on the first row that finds the context
+ * invalid. The rest of the class does not count.
+ */
+static bool ldr_row_started_valid = false;
+static bool ldr_invalid_class_counted = false;
 
 extern bool locator_Dont_check_foreign_key;	/* from locator_sr.h */
 
@@ -362,6 +544,22 @@ static int64_t Total_objects = 0;
 static int64_t Last_committed_line = 0;
 static int Total_fails = 0;
 static int64_t Total_objects_loaded = 0;	/* The number of objects inserted if an interrupted occurred. */
+static int64_t Last_committed_objects = 0;	/* The number of objects stored by the last periodic commit */
+
+/*
+ * Flush_ignored_objects
+ *    Objects counted in Total_objects that the server did not store because their flush error was on the
+ *    --error-control-file list. Total_objects counts an object when it is created in the workspace, before the
+ *    flush, so this is subtracted from it.
+ */
+static int64_t Flush_ignored_objects = 0;
+
+/*
+ * ldr_Reserved_mops
+ *    Objects a forward reference created whose line has not been read yet. They are not counted in Total_objects,
+ *    so the flush of one whose error is ignored is not subtracted either.
+ */
+static std::unordered_set<MOP> ldr_Reserved_mops;
 
 /*
  * ldr_post_commit_handler
@@ -426,11 +624,8 @@ static DB_OBJLIST *internal_classes = NULL;
  *  this code will probably need to change, too.
  */
 
-static DB_VALUE ldr_short_tmpl;
 static DB_VALUE ldr_int_tmpl;
 static DB_VALUE ldr_bigint_tmpl;
-static DB_VALUE ldr_char_tmpl;
-static DB_VALUE ldr_varchar_tmpl;
 static DB_VALUE ldr_float_tmpl;
 static DB_VALUE ldr_double_tmpl;
 static DB_VALUE ldr_date_tmpl;
@@ -441,8 +636,8 @@ static DB_VALUE ldr_timestamptz_tmpl;
 static DB_VALUE ldr_datetime_tmpl;
 static DB_VALUE ldr_datetimeltz_tmpl;
 static DB_VALUE ldr_datetimetz_tmpl;
-static DB_VALUE ldr_blob_tmpl;
-static DB_VALUE ldr_clob_tmpl;
+static DB_VALUE ldr_bfile_tmpl;
+static DB_VALUE ldr_cfile_tmpl;
 static DB_VALUE ldr_bit_tmpl;
 static DB_VALUE ldr_json_tmpl;
 
@@ -478,6 +673,8 @@ static int ldr_destroy (LDR_CONTEXT *context, int err);
 static int ldr_init (load_args *args);
 static void ldr_init_driver ();
 static int ldr_final (void);
+static int ldr_internal_lob_sidecar_load (const std::string &object_file);
+static void ldr_internal_lob_sidecar_clear ();
 
 /* Statistics updating/retrieving functions */
 static void ldr_stats (int *errors, int64_t *objects, int *defaults, int64_t *lastcommit, int *fails);
@@ -529,6 +726,10 @@ static void idmap_final (void);
 static int idmap_grow (int size);
 static int ldr_assign_class_id (DB_OBJECT *class_, int id);
 static DB_OBJECT *ldr_find_class (const char *class_name);
+static DB_OBJECT *ldr_find_class_by_name (const char *class_name);
+static DB_OBJECT *ldr_find_partitioned_table (DB_OBJECT *class_);
+static bool ldr_is_repartition_target (DB_OBJECT *table, const std::string &partition_name);
+static DB_OBJECT *ldr_lock_class (DB_OBJECT *class_);
 static int ldr_find_class_by_query (const char *name, char *buf, int buf_size);
 static DB_OBJECT *ldr_get_class_from_id (int id);
 static void ldr_clear_context (LDR_CONTEXT *context);
@@ -543,96 +744,134 @@ static void clist_final (void);
 static int is_internal_class (DB_OBJECT *class_);
 static void ldr_act_elem (LDR_CONTEXT *context, const char *str, size_t len, data_type type);
 static void ldr_act_attr (LDR_CONTEXT *context, const char *str, size_t len, data_type type);
+static void ldr_act_binary_value (LDR_CONTEXT *context, cubload::binary_row_reader &reader,
+				  const cubload::binary_column &col);
+static void ldr_report_binary_error (LDR_CONTEXT *context, int error);
+static const LDR_STORE_SPEC *ldr_binary_store_slot (LDR_ATTDESC *attdesc, const DB_VALUE *val);
 static void ldr_act_meth (LDR_CONTEXT *context, const char *str, size_t len, data_type type);
-static int ldr_mismatch (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_ignore (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
+static int ldr_mismatch (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
+static int ldr_ignore (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_generic (LDR_CONTEXT *context, DB_VALUE *value);
+static int ldr_convert_elem_value (LDR_CONTEXT *context, const char *str, size_t len, data_type type,
+				   LDR_ATTDESC *attdesc, DB_VALUE *val);
+static int ldr_store_value (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc,
+			    data_type type);
+static int ldr_convert_value (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc,
+			      data_type type, bool name_attr, DB_VALUE *val);
 static int ldr_null_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_null_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_class_attr_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att,
-				      DB_VALUE *val);
+static int ldr_null_db_generic (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
+static int ldr_null_instance_attr (LDR_CONTEXT *context, SM_ATTRIBUTE *att);
+static int ldr_sink_class_object (LDR_CONTEXT *context, SM_ATTRIBUTE *att, DB_VALUE *val);
+static int ldr_sink_instance (LDR_CONTEXT *context, LDR_ATTDESC *attdesc, DB_VALUE *val, bool direct, bool bound_bit);
 static void ldr_act_class_attr (LDR_CONTEXT *context, const char *str, size_t len, data_type type);
-static int ldr_sys_user_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_sys_class_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
+static int ldr_sys_user_db_generic (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
+static int ldr_sys_class_db_generic (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_int_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_int_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_int_db_bigint (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_int_db_int (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_int_db_short (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static int ldr_str_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_str_db_char (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_str_db_varchar (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_str_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
+static int ldr_str_db_clob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
+static int ldr_internal_lob_ref_db_lob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_bstr_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_bstr_db_varbit (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
+static int ldr_bstr_db_blob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_xstr_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_xstr_db_varbit (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
+static int ldr_xstr_db_blob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 
 static int ldr_numeric_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_numeric_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static int ldr_double_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
 static int ldr_float_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_real_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_real_db_float (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_real_db_double (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static int ldr_date_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_date_db_date (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static int ldr_time_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_time_db_time (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static int ldr_timestamp_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_timestamp_db_timestamp (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static int ldr_timestamptz_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
 static int ldr_timestampltz_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_timestamptz_db_timestamptz (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_timestampltz_db_timestampltz (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static int ldr_datetime_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_datetime_db_datetime (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static int ldr_datetimetz_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
 static int ldr_datetimeltz_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_datetimetz_db_datetimetz (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
-static int ldr_datetimeltz_db_datetimeltz (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static void ldr_date_time_conversion_error (const char *token, DB_TYPE type);
 static int ldr_check_date_time_conversion (const char *str, data_type type);
 static int ldr_elo_int_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_elo_int_db_elo (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
+static int ldr_elo_int_db_elo (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_elo_ext_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_elo_ext_db_elo (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static int ldr_mop_tempoid_maps_init (void);
 static void ldr_mop_tempoid_maps_final (void);
 static int ldr_add_mop_tempoid_map (MOP mop, CLASS_TABLE *table, int id);
 static int ldr_assign_all_perm_oids (void);
 static int find_instance (LDR_CONTEXT *context, DB_OBJECT *class_, OID *oid, int id);
 static int ldr_class_oid_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_class_oid_db_object (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
+static int ldr_class_oid_db_object (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_oid_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_oid_db_object (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
+static int ldr_oid_db_object (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_monetary_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_monetary_db_monetary (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 static int ldr_collection_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_collection_db_collection (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
+static int ldr_collection_db_collection (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
+static bool ldr_attr_is_listed (LDR_CONTEXT *context, SM_ATTRIBUTE *att);
+static int ldr_null_unlisted_attrs (LDR_CONTEXT *context);
 static int ldr_reset_context (LDR_CONTEXT *context);
 static void ldr_flush (LDR_CONTEXT *context);
+static int64_t ldr_stored_objects (void);
+static void ldr_flush_ignored_handler (MOP mop);
 static int check_commit (LDR_CONTEXT *context);
 static void ldr_restore_pin_and_drop_obj (LDR_CONTEXT *context, bool drop_obj);
+static void ldr_clear_ctor_values (LDR_CONTEXT *context);
+static int ldr_delete_pending_internal_lobs (LDR_CONTEXT *context, size_t from);
 static int ldr_finish_context (LDR_CONTEXT *context);
 static int ldr_refresh_attrs (LDR_CONTEXT *context);
 static int update_default_count (CLASS_TABLE *table, OID *oid);
 static int update_default_instances_stats (LDR_CONTEXT *context);
 static int insert_instance (LDR_CONTEXT *context);
-static MOP construct_instance (LDR_CONTEXT *context);
+static int construct_instance (LDR_CONTEXT *context, MOP *obj_ptr);
 static int insert_meth_instance (LDR_CONTEXT *context);
 static int add_element (void ***elements, int *count, int *max, int grow);
 static int add_argument (LDR_CONTEXT *context);
 static void invalid_class_id_error (LDR_CONTEXT *context, int id);
 static int ldr_init_loader (LDR_CONTEXT *context);
 static void ldr_abort (void);
-static void ldr_process_object_ref (object_ref_type *ref, int type);
+static void ldr_count_invalid_class (LDR_CONTEXT *context);
+static void ldr_process_object_ref (object_ref_type *ref, int type, bool is_element);
 static int ldr_act_add_class_all_attrs (const char *class_name);
 static int ldr_json_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
-static int ldr_json_db_json (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att);
 
-/* default action */
-void (*ldr_act) (LDR_CONTEXT *context, const char *str, size_t len, data_type type) = ldr_act_attr;
+/*
+ * LDR_IS_COLLECTION_OPEN_BRACE - is this value the leading brace of a collection
+ *    str(in): token text. NULL marks the trailing brace
+ *    type(in): parser type of the token
+ * Note:
+ *    A collection is one attribute however many elements it holds, so the leading brace
+ *    must not advance next_attr - only the trailing brace does. The token alone decides
+ *    it, with no state to consult.
+ *    When type is LDR_COLLECTION, str is either "{" or NULL. Refer to process_values()
+ */
+#define LDR_IS_COLLECTION_OPEN_BRACE(str, type) ((type) == LDR_COLLECTION && (str) != NULL)
+
+/*
+ * ldr_act_value - hand one value to whatever is reading this line
+ *    context(in):
+ *    str(in), len(in): the token
+ *    type(in): parser type of the token
+ *    is_element(in): true when the value is a collection element
+ */
+static void
+ldr_act_value (LDR_CONTEXT *context, const char *str, size_t len, data_type type, bool is_element)
+{
+  if (is_element)
+    {
+      ldr_act_elem (context, str, len, type);
+      return;
+    }
+
+  switch (context->act_mode)
+    {
+    case LDR_ACT_CLASS_ATTR:
+      ldr_act_class_attr (context, str, len, type);
+      break;
+    case LDR_ACT_METH:
+      ldr_act_meth (context, str, len, type);
+      break;
+    case LDR_ACT_ATTR:
+    default:
+      ldr_act_attr (context, str, len, type);
+      break;
+    }
+}
 
 namespace cubload
 {
@@ -791,8 +1030,12 @@ error_exit:
   {
     // moved from grammar file;
     skip_current_instance = false;
+    ldr_Lob_row_start = ldr_Lob_pending.size ();
+
+    ldr_clear_ctor_values (ldr_Current_context);
 
     CHECK_SKIP ();
+    ldr_row_started_valid = ldr_Current_context->valid;
     if (ldr_Current_context->valid)
       {
 
@@ -832,14 +1075,92 @@ error_exit:
 	return;
       }
 
+    process_values (cons, false);
+  }
+
+  /*
+   * sa_object_loader::process_binary_line - load one row of a binary section
+   *    row(in): the row, as the scanner took it out of the object file
+   * Note:
+   *    The counterpart of process_line (). A row that does not follow the layout of a binary
+   *    section stops where the layout was lost, nothing behind that point can be read.
+   */
+  void
+  sa_object_loader::process_binary_line (const string_type *row)
+  {
+    cubload::binary_row_reader reader (row->val, row->size, ldr_Driver->get_scanner ().get_format_version ());
+
+    CHECK_SKIP ();
+
+    if (er_errid () != NO_ERROR)
+      {
+	display_error (0);
+	CHECK_CONTEXT_VALIDITY (ldr_Current_context, true);
+	ldr_abort ();
+	return;
+      }
+
+    if (reader.has_more () && ldr_Current_context->num_attrs == 0)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_NO_CLASS_OR_NO_ATTRIBUTE, 0);
+	if (ldr_Current_context->valid)
+	  {
+	    display_error (0);
+	  }
+	CHECK_CONTEXT_VALIDITY (ldr_Current_context, true);
+	ldr_abort ();
+	return;
+      }
+
+    if (ldr_Current_context->act_mode == LDR_ACT_METH)
+      {
+	/* unloaddb never writes a binary section for a %class line with a constructor */
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INVALID_STATE, 0);
+	display_error (0);
+	CHECK_CONTEXT_VALIDITY (ldr_Current_context, true);
+	ldr_abort ();
+	return;
+      }
+
+    /* a column that breaks the layout ends the row, ldr_act_binary_value () reports one inside a collection */
+    while (reader.has_more () && ldr_Current_context->valid)
+      {
+	cubload::binary_column col;
+
+	if (reader.next (col) != NO_ERROR)
+	  {
+	    ldr_report_binary_error (ldr_Current_context, ER_LDR_CORRUPTED_BINARY_RECORD);
+	    break;
+	  }
+
+	ldr_act_binary_value (ldr_Current_context, reader, col);
+      }
+
+    if (reader.is_corrupted ())
+      {
+	/*
+	 * The row was reported where its layout was lost, and what is left of it cannot be read.
+	 * Do not let finish_line () report the attributes it never reached as missing on top of
+	 * that: the row is one failure, and with --error-control-file ignoring it, that second
+	 * error would still fail the load.
+	 */
+	ldr_Current_context->next_attr = ldr_Current_context->num_attrs;
+      }
+  }
+
+  /*
+   * sa_object_loader::process_values - walk a value list
+   *    cons(in): first value
+   *    is_element(in): true when the list is a collection's elements
+   */
+  void
+  sa_object_loader::process_values (constant_type *cons, bool is_element)
+  {
     for (constant_type *c = cons; c != NULL; c = c->next)
       {
 	switch (c->type)
 	  {
 	  case LDR_NULL:
-	    (*ldr_act) (ldr_Current_context, NULL, 0, LDR_NULL);
-	    break;
-
 	  case LDR_INT:
 	  case LDR_FLOAT:
 	  case LDR_DOUBLE:
@@ -853,63 +1174,46 @@ error_exit:
 	  case LDR_DATETIMELTZ:
 	  case LDR_DATETIMETZ:
 	  case LDR_STR:
-	  {
-	    string_type *str = (string_type *) c->val;
-
-	    (*ldr_act) (ldr_Current_context, str->val, str->size, c->type);
-	  }
-	  break;
-
 	  case LDR_MONETARY:
-	  {
-	    monetary_type *mon = (monetary_type *) c->val;
-	    string_type *str = (string_type *) mon->amount;
-	    /* buffer size for monetary : numeric size + grammar currency symbol + string terminator */
-	    char full_mon_str[NUM_BUF_SIZE + 3 + 1];
-	    char *full_mon_str_p = full_mon_str;
-	    /* In Loader grammar always print symbol before value (position of currency symbol is not localized) */
-	    char *curr_str = intl_get_money_esc_ISO_symbol ((DB_CURRENCY) mon->currency_type);
-	    size_t full_mon_str_len = (str->size + strlen (curr_str));
-
-	    if (full_mon_str_len >= sizeof (full_mon_str))
-	      {
-		full_mon_str_p = new char[full_mon_str_len + 1];
-	      }
-
-	    strcpy (full_mon_str_p, curr_str);
-	    strcat (full_mon_str_p, str->val);
-
-	    (*ldr_act) (ldr_Current_context, full_mon_str_p, strlen (full_mon_str_p), c->type);
-	    if (full_mon_str_p != full_mon_str)
-	      {
-		delete [] full_mon_str_p;
-	      }
-
-	    delete mon;
-	  }
-	  break;
-
 	  case LDR_BSTR:
 	  case LDR_XSTR:
 	  case LDR_ELO_INT:
 	  case LDR_ELO_EXT:
+	  case LDR_INTERNAL_LOB_REF:
 	  case LDR_SYS_USER:
 	  case LDR_SYS_CLASS:
 	  {
-	    string_type *str = (string_type *) c->val;
+	    text_token tok (c);
 
-	    (*ldr_act) (ldr_Current_context, str->val, str->size, c->type);
+	    ldr_act_value (ldr_Current_context, tok.text (), tok.size (), c->type, is_element);
 	  }
 	  break;
 
 	  case LDR_OID:
 	  case LDR_CLASS_OID:
-	    ldr_process_object_ref ((object_ref_type *) c->val, c->type);
+	    ldr_process_object_ref ((object_ref_type *) c->val, c->type, is_element);
 	    break;
 
 	  case LDR_COLLECTION:
-	    (*ldr_act) (ldr_Current_context, "{", 1, LDR_COLLECTION);
-	    process_line ((constant_type *) c->val);
+	    ldr_act_value (ldr_Current_context, "{", 1, LDR_COLLECTION, is_element);
+	    if (is_element)
+	      {
+		/* A nested set: ldr_act_elem () has refused it, and that is all of it. Its trailing
+		 * brace must not reach ldr_act_attr (), which would take it for the end of the
+		 * enclosing collection and leave the collection state inverted for the lines after,
+		 * when --error-control-file lets the line go on. The server side stops here too. */
+		break;
+	      }
+	    process_values ((constant_type *) c->val, true);
+	    if (ldr_Current_context->act_mode == LDR_ACT_METH)
+	      {
+		/* A %constructor line: ldr_act_meth () refused the leading brace and spent the
+		 * slot on it, so the collection is accounted for. The trailing brace would take a
+		 * second slot, and the rest of the line would read into the wrong descriptors. */
+		break;
+	      }
+	    /* The collection is finished and stored through the attribute path, for a class
+	     * attribute as well: both keep the slot for the leading brace and spend it here. */
 	    ldr_act_attr (ldr_Current_context, NULL, 0, LDR_COLLECTION);
 	    break;
 
@@ -954,8 +1258,16 @@ error_exit:
 	  }
       }
 
-    ldr_restore_pin_and_drop_obj (ldr_Current_context, ((ldr_Current_context->err_count != 0) || (err != NO_ERROR))
-				  || skip_current_instance);
+    {
+      bool drop_obj = (ldr_Current_context->err_count != 0) || (err != NO_ERROR) || skip_current_instance;
+
+      ldr_restore_pin_and_drop_obj (ldr_Current_context, drop_obj);
+      if (drop_obj && ldr_delete_pending_internal_lobs (ldr_Current_context, ldr_Lob_row_start) != NO_ERROR
+	  && err == NO_ERROR)
+	{
+	  err = er_errid ();
+	}
+    }
     CHECK_ERR (err, err);
 
     if (ldr_Current_context->valid && !ldr_Current_context->err_count && !skip_current_instance)
@@ -991,6 +1303,8 @@ error_exit:
 				ws_decache_all_instances (ldr_Current_context->cls);
 			      }
 			  }
+			/* flushed rows own their chains; the server deleted those of rows it refused */
+			ldr_Lob_pending.clear ();
 			CHECK_ERR (err, er_errid ());
 		      }
 		  }
@@ -1009,6 +1323,31 @@ error_exit:
 error_exit:
     if (ldr_Current_context->err_count || (err != NO_ERROR))
       {
+	if (ldr_Current_context->validation_only)
+	  {
+	    /*
+	     * The syntax-checking walk does not stop at a refused row: ldr_abort () has no jump
+	     * buffer to leave the parse through until the loading walk registers one. Count the
+	     * row, so ldr_sa_load () does not go on to load a file it has just refused, and clear
+	     * the error the row has already reported. Left set, process_line () takes it for an
+	     * error raised outside the rows, prints it again for every row after this one and
+	     * checks none of them.
+	     *
+	     * The count is per row, not per message: a row with two bad values prints both
+	     * and counts 1. The rows of a class that cannot take rows count once between
+	     * them, as the error is said once; see ldr_invalid_class_counted. What else goes
+	     * into the count is listed at ldr_increment_err_total ().
+	     */
+	    if (ldr_row_started_valid || !ldr_invalid_class_counted)
+	      {
+		ldr_increment_err_total ();
+	      }
+	    if (!ldr_Current_context->valid)
+	      {
+		ldr_invalid_class_counted = true;
+	      }
+	    er_clear ();
+	  }
 	ldr_abort ();
       }
     ldr_Current_context->instance_started = 0;
@@ -1017,9 +1356,17 @@ error_exit:
 } // namespace cubload
 
 /*
- * ldr_increment_err_total - increment err_total count of the given context
+ * ldr_increment_err_total - increment err_total count of the current context
  *    return: void
- *    context(out): context
+ * Note:
+ *    err_total is the N of "N errors detected." It counts what was refused, not the
+ *    messages printed for it:
+ *      - a row the syntax-checking walk refused counts 1, however many of its values
+ *        were wrong and however many lines were printed for them;
+ *      - a class that cannot take rows counts 1 on its %class line, and its rows do
+ *        not count again (ldr_count_invalid_class, ldr_invalid_class_counted);
+ *      - a syntax error of the data file counts 1 (error_handler::log_error_message).
+ *    An error ignored through --error-control-file is not counted.
  */
 void
 ldr_increment_err_total ()
@@ -1101,9 +1448,15 @@ ldr_class_name (LDR_CONTEXT *context)
 	{
 	  name = db_get_class_name (context->cls);
 	}
+      else
+	{
+	  /* A validation run resolves no class object; the cached name is all it has. */
+	  name = context->class_name;
+	}
     }
 
-  return name;
+  /* Never NULL: every caller hands this straight to er_set () or fprintf () as a %s. */
+  return (name != NULL) ? name : "";
 }
 
 /*
@@ -1117,27 +1470,22 @@ ldr_class_name (LDR_CONTEXT *context)
 static const char *
 ldr_attr_name (LDR_CONTEXT *context)
 {
-  const char *name = NULL;
+  const char *name = "";
 
-  if (context && context->attrs && context->valid)
+  /*
+   * next_attr walks the attributes and then the %constructor arguments, so it
+   * reaches num_attrs and goes past it. Only 0 .. num_attrs-1 name an attribute;
+   * at num_attrs and beyond the slot is an argument, and ldr_act_add_attr ()
+   * leaves att NULL on it because an argument has no attribute descriptor. Reading
+   * the name there dereferences NULL.
+   *
+   * Return the empty string rather than NULL: every caller hands this straight to
+   * er_set () or fprintf () as a %s.
+   */
+  if (context && context->attrs && context->valid
+      && context->next_attr < context->num_attrs && context->attrs[context->next_attr].att != NULL)
     {
-      if (context->num_attrs >= context->next_attr)
-	{
-	  if (context->num_attrs)
-	    {
-	      name = context->attrs[context->next_attr].att->header.name;
-	    }
-	  else
-	    {
-	      /* haven't processed an attribute yet */
-	      name = "";
-	    }
-	}
-      else
-	{
-	  /* should return some kind of string representation for the current method argument */
-	  name = "";
-	}
+      name = context->attrs[context->next_attr].att->header.name;
     }
 
   return name;
@@ -1415,8 +1763,185 @@ ldr_assign_class_id (DB_OBJECT *class_, int id)
  *   This uses the ldr_Hint* arrays global arrays. The lock that we require
  *   is setup once in ldr_init_loader().
  */
+/*
+ * ldr_find_class - find the class that the rows of a class name of the object file are loaded into
+ *    return: the class, NULL when there is none
+ *    class_name(in): a class name of the object file
+ *
+ * Note: Without --repartitioning, it is the class of the name. With it, when the class is a partition, or when the
+ *       name is missing and is the name of a partition (<table>__p__<partition>) of a table that exists, the rows are
+ *       loaded into that table instead, as in server_class_installer::locate_class (). A partitioned table routes
+ *       them to its partitions; a row of no partition fails. --repartitioning=LIST limits this to the tables of LIST
+ *       and to the partition names of LIST.
+ *       Unlike the server, the loader does not check a row against the partition of its name first: the server
+ *       searches all partitions for the row of a partition as well (partition_prune_insert ()).
+ */
 static DB_OBJECT *
 ldr_find_class (const char *class_name)
+{
+  static const char partition_infix[] = "__p__";
+  DB_OBJECT *class_ = NULL;
+  DB_OBJECT *target = NULL;
+  const char *found_name = NULL;
+
+  if (ldr_Current_context == NULL || ldr_Current_context->args == NULL || !ldr_Current_context->args->repartitioning)
+    {
+      return ldr_find_class_by_name (class_name);
+    }
+
+  class_ = ldr_find_class_by_name (class_name);
+  if (class_ != NULL)
+    {
+      target = ldr_find_partitioned_table (class_);
+      found_name = sm_get_ch_name (class_);
+      if (target != NULL && found_name != NULL && ldr_is_repartition_target (target, found_name))
+	{
+	  return ldr_lock_class (target);
+	}
+      return class_;
+    }
+
+  if (class_name == NULL || class_name[0] == '\0')
+    {
+      return NULL;
+    }
+
+  /* a missing name: the longest part before a "__p__" that names a class, since a table name may hold "__p__";
+   * searched in lower case, as the server searches the names it lowers */
+  std::vector<char> lower_buf (intl_identifier_lower_string_size (class_name) + 1);
+  intl_identifier_lower (class_name, lower_buf.data ());
+  const std::string name (lower_buf.data ());
+  const std::size_t dot = name.find ('.');
+  const std::size_t name_offset = (dot != std::string::npos) ? dot + 1 : 0;
+
+  for (std::size_t pos = name.rfind (partition_infix); pos != std::string::npos && pos > name_offset;
+       pos = name.rfind (partition_infix, pos - 1))
+    {
+      const std::string table_name = name.substr (0, pos);
+
+      er_clear ();
+      DB_OBJECT *table = ldr_find_class_by_name (table_name.c_str ());
+      if (table == NULL)
+	{
+	  continue;
+	}
+
+      found_name = sm_get_ch_name (table);
+      if (found_name == NULL)
+	{
+	  break;
+	}
+
+      /* the name --repartitioning=LIST gives the partition (see ldr_resolve_repartition_tables) */
+      const std::string partition_name = std::string (found_name) + name.substr (pos);
+
+      target = ldr_find_partitioned_table (table);
+      if (target == NULL)
+	{
+	  int partition_type = DB_NOT_PARTITIONED_CLASS;
+	  if (sm_partitioned_class_type (table, &partition_type, NULL, NULL) == NO_ERROR)
+	    {
+	      target = table;
+	    }
+	}
+
+      if (target != NULL && ldr_is_repartition_target (target, partition_name))
+	{
+	  /* the table itself was locked when it was found */
+	  return (target == table) ? table : ldr_lock_class (target);
+	}
+      break;
+    }
+
+  /* nothing to load the rows into: find the name again for the error of the name itself */
+  er_clear ();
+  return ldr_find_class_by_name (class_name);
+}
+
+/*
+ * ldr_find_partitioned_table - give the partitioned table of a partition
+ *    return: the partitioned table of class_, NULL when class_ is not a partition
+ *    class_(in): a class
+ */
+static DB_OBJECT *
+ldr_find_partitioned_table (DB_OBJECT *class_)
+{
+  int partition_type = DB_NOT_PARTITIONED_CLASS;
+  DB_OBJLIST *supers = NULL;
+
+  if (sm_partitioned_class_type (class_, &partition_type, NULL, NULL) != NO_ERROR
+      || partition_type != DB_PARTITION_CLASS)
+    {
+      return NULL;
+    }
+
+  supers = db_get_superclasses (class_);
+  if (supers == NULL || supers->op == NULL)
+    {
+      return NULL;
+    }
+
+  return supers->op;
+}
+
+/*
+ * ldr_is_repartition_target - tell whether --repartitioning applies to the rows of a class name of the object file
+ *    return: true when --repartitioning has no list, or lists the table or the partition name
+ *    table(in): the table that the rows would be loaded into
+ *    partition_name(in): the partition name of the class name, as --repartitioning=LIST names a partition
+ */
+static bool
+ldr_is_repartition_target (DB_OBJECT *table, const std::string &partition_name)
+{
+  const std::vector<std::string> &tables = ldr_Current_context->args->repartition_tables;
+  const std::vector<std::string> &partitions = ldr_Current_context->args->repartition_partitions;
+
+  if (tables.empty () && partitions.empty ())
+    {
+      return true;
+    }
+
+  /* load_db.c replaced the names of the list with the names of their classes */
+  if (std::find (partitions.begin (), partitions.end (), partition_name) != partitions.end ())
+    {
+      return true;
+    }
+
+  const char *table_name = sm_get_ch_name (table);
+  return table_name != NULL && std::find (tables.begin (), tables.end (), table_name) != tables.end ();
+}
+
+/*
+ * ldr_lock_class - take the lock of the loader on a class, as ldr_find_class_by_name () does on the class it finds
+ *    return: class_, NULL when it cannot be locked
+ *    class_(in): a class
+ */
+static DB_OBJECT *
+ldr_lock_class (DB_OBJECT *class_)
+{
+  const char *class_name = sm_get_ch_name (class_);
+  LC_FIND_CLASSNAME found = LC_CLASSNAME_ERROR;
+
+  if (class_name == NULL)
+    {
+      return NULL;
+    }
+
+  ldr_Hint_class_names[0] = class_name;
+  found = locator_lockhint_classes (1, ldr_Hint_class_names, ldr_Hint_locks, ldr_Hint_subclasses, ldr_Hint_flags, 1,
+				    NULL_LOCK);
+  ldr_Hint_class_names[0] = NULL;
+
+  return (found == LC_CLASSNAME_EXIST) ? class_ : NULL;
+}
+
+/*
+ * ldr_find_class_by_name - find and lock the class of a class name of the object file
+ *    return: the class, NULL when there is none
+ *    class_name(in): a class name
+ */
+static DB_OBJECT *
+ldr_find_class_by_name (const char *class_name)
 {
   DB_OBJECT *class_ = NULL;
   LC_FIND_CLASSNAME found = LC_CLASSNAME_EXIST;
@@ -1635,6 +2160,7 @@ ldr_clear_context (LDR_CONTEXT *context)
 
   context->inst_count = 0;
   context->inst_total = 0;
+  context->flush_ignored = 0;
   context->inst_num = -1;
 
   // not sure the param helps, however I don't like to change the existing behavior.
@@ -1664,8 +2190,43 @@ ldr_clear_context (LDR_CONTEXT *context)
 }
 
 /*
- * ldr_clear_and_free_context - Frees up the space allocated for the
- * constructor strings, attribute descriptors and args array.
+ * ldr_clear_ctor_values - let go of what the line before left in the slots
+ *    context(in/out): current context
+ * Note:
+ *    A %constructor line converts its tokens as they arrive and construct_instance ()
+ *    reads them once the method has returned an object. A converted string does not own
+ *    its characters - to_db_string () points the value at the parser's token and leaves
+ *    need_clear false - so once the line is done the slot holds a pointer into memory
+ *    that is gone.
+ *
+ *    A slot the next line does not fill must not hand that on, so empty them all here.
+ *    finish_line () refuses a line short of a value today, but that is a count check,
+ *    not a statement about lifetimes.
+ *
+ *    db_value_clear () alone does not empty one: pr_clear_value () returns without
+ *    touching a value whose need_clear is false, which is exactly the borrowed one, so
+ *    say null after it.
+ */
+static void
+ldr_clear_ctor_values (LDR_CONTEXT *context)
+{
+  int i;
+
+  if (context == NULL || context->attrs == NULL || context->constructor == NULL)
+    {
+      return;
+    }
+
+  for (i = 0; i < (context->num_attrs + context->arg_count); i += 1)
+    {
+      db_value_clear (&context->attrs[i].ctor_val);
+      db_make_null (&context->attrs[i].ctor_val);
+    }
+}
+
+/*
+ * ldr_clear_and_free_context - Frees up the space allocated for the attribute
+ * descriptors, the argument array and the class name.
  *    return: void
  *    context(in/out): current context
  * Note:
@@ -1681,15 +2242,14 @@ ldr_clear_and_free_context (LDR_CONTEXT *context)
     {
       for (i = 0; i < (context->num_attrs + context->arg_count); i += 1)
 	{
-	  if (context->attrs[i].parser_str)
-	    {
-	      free_and_init (context->attrs[i].parser_str);
-	    }
+	  db_value_clear (&context->attrs[i].ctor_val);
 	  if (context->attrs[i].attdesc)
 	    {
 	      db_free_attribute_descriptor (context->attrs[i].attdesc);
 	    }
 	  context->attrs[i].attdesc = NULL;
+	  delete context->attrs[i].conv_att;
+	  context->attrs[i].conv_att = NULL;
 	}
       free_and_init (context->attrs);
     }
@@ -1829,7 +2389,7 @@ parse_error (LDR_CONTEXT *context, DB_TYPE token_type, const char *token)
 
   /*
    * This is called when we experience an error when performing a string to
-   * DB_TYPE conversion. Called via CHECK_PARSE_ERR() macro.
+   * DB_TYPE conversion. Called via the CHECK_PARSE_ERR() macros.
    */
   fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_PARSE_ERROR), token,
 	   db_get_type_name (token_type), ldr_attr_name (context), ldr_class_name (context));
@@ -1909,6 +2469,61 @@ is_internal_class (DB_OBJECT *class_)
   return (ml_find (internal_classes, class_));
 }
 
+static void
+ldr_internal_lob_sidecar_clear ()
+{
+  ldr_internal_lob_sidecar.clear ();
+  ldr_internal_lob_sidecar_loaded = false;
+  ldr_internal_lob_sidecar_available = false;
+}
+
+static int
+ldr_internal_lob_sidecar_load (const std::string &object_file)
+{
+  int error;
+
+  ldr_internal_lob_sidecar_clear ();
+  ldr_internal_lob_sidecar_loaded = true;
+
+  error = load_internal_lob_sidecar (object_file, ldr_internal_lob_sidecar, ldr_internal_lob_sidecar_available);
+  if (error != NO_ERROR)
+    {
+      /* The value-level handler only reports the offending token, which says nothing about why the
+       * sidecar was rejected (a charset mismatch, for instance). Surface the real message. */
+      display_error (0);
+    }
+  return error;
+}
+
+struct ldr_internal_lob_sidecar_stream_context
+{
+  const internal_lob_sidecar_entry *entry = NULL;
+  DB_BIGINT offset = 0;              /* bytes consumed from the sidecar payload */
+};
+
+/* Pass the sidecar payload to the LOB writer as is: a charset mismatch was rejected earlier, so no transcoding. */
+static int
+ldr_internal_lob_sidecar_stream_reader (void *ctx, DB_BIGINT offset, char *buf, int size)
+{
+  ldr_internal_lob_sidecar_stream_context *stream_ctx = (ldr_internal_lob_sidecar_stream_context *) ctx;
+  int nread = 0;
+  int error;
+
+  if (stream_ctx == NULL || stream_ctx->entry == NULL || buf == NULL || size <= 0 || offset < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  error = internal_lob_sidecar_read_raw_chunk (*stream_ctx->entry, offset, buf, size, &nread);
+  if (error == NO_ERROR && nread != size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      return ER_LDR_INTERNAL_LOB_SIDECAR;
+    }
+  return error;
+}
+
 /*
  *                         LEXER ACTION ROUTINES
  *
@@ -1941,11 +2556,24 @@ ldr_act_attr (LDR_CONTEXT *context, const char *str, size_t len, data_type type)
 
   RETURN_IF_NOT_VALID (context);
 
+  /*
+   * A value past the last attribute. Say it for the first such value of the row only - the
+   * ones after it, and the trailing brace of a collection that overflowed, are the same
+   * overflow - and leave the context valid. Marking the context invalid here ignored the
+   * rest of the class, not the rest of the row: start_line () does not reset an invalid
+   * context, so a validation walk reported nothing for the rows after this one, and a row
+   * skipped through --error-control-file took every row after it in the class along.
+   * finish_line () refuses the row; nothing below reads attrs[next_attr] for it, and the
+   * instance reference setters, which run before this for an @class|id value, check
+   * ldr_ref_slot_exists () because next_attr may by then be past the last descriptor.
+   */
   if (context->next_attr >= context->num_attrs)
     {
-      context->valid = false;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_VALUE_OVERFLOW, 1, context->num_attrs);
-      CHECK_ERR (err, ER_LDR_VALUE_OVERFLOW);
+      if (context->next_attr == context->num_attrs && (type != LDR_COLLECTION || str != NULL))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_VALUE_OVERFLOW, 1, context->num_attrs);
+	  CHECK_ERR (err, ER_LDR_VALUE_OVERFLOW);
+	}
       goto error_exit;
     }
 
@@ -1961,12 +2589,10 @@ ldr_act_attr (LDR_CONTEXT *context, const char *str, size_t len, data_type type)
 	  /* ending brace of collection */
 	  if (str == NULL)
 	    {
-	      ldr_act = ldr_act_attr;
 	      goto error_exit;
 	    }
 	  else
 	    {
-	      ldr_act = ldr_act_elem;
 	      return;
 	    }
 	/* Check validity of date/time/timestamp string during validation */
@@ -1987,11 +2613,42 @@ ldr_act_attr (LDR_CONTEXT *context, const char *str, size_t len, data_type type)
   else
     {
       attdesc = &context->attrs[context->next_attr];
-      CHECK_ERR (err, (* (attdesc->setter[type])) (context, str, len, attdesc->att));
+
+      /*
+       * A collection the attribute does not take. The leading brace was refused and
+       * said so, ldr_act_elem () dropped the elements behind it because no collection
+       * was opened, and the trailing brace would say the same thing a second time. The
+       * test is the one ldr_act_elem () uses, and it is still true here: the trailing
+       * brace clears context->collection inside ldr_collection_db_collection (), so an
+       * attribute that does take a collection still has one at this point.
+       */
+      if (type == LDR_COLLECTION && !LDR_IS_COLLECTION_OPEN_BRACE (str, type) && context->collection == NULL)
+	{
+	  goto error_exit;
+	}
+
+      /* ^u and ^c are refused outright rather than through the setter table, so the
+       * table is about conversion and nothing else. The server side's table has no
+       * entry for them either. */
+      if (type == LDR_SYS_USER)
+	{
+	  CHECK_ERR (err, ldr_sys_user_db_generic (context, str, len, attdesc));
+	}
+      else if (type == LDR_SYS_CLASS)
+	{
+	  CHECK_ERR (err, ldr_sys_class_db_generic (context, str, len, attdesc));
+	}
+      else
+	{
+	  CHECK_ERR (err, ldr_store_value (context, str, len, attdesc, type));
+	}
     }
 
 error_exit:
-  context->next_attr += 1;
+  if (!LDR_IS_COLLECTION_OPEN_BRACE (str, type))
+    {
+      context->next_attr += 1;
+    }
   ldr_increment_err_count (context, (err != NO_ERROR));
 }
 
@@ -2022,6 +2679,27 @@ ldr_act_elem (LDR_CONTEXT *context, const char *str, size_t len, data_type type)
 
   RETURN_IF_NOT_VALID (context);
 
+  db_make_null (&tempval);
+
+  /*
+   * An element of a collection that came past the last attribute. ldr_act_attr () said
+   * so for the leading brace and left the context valid, so the elements behind it get
+   * here on both walks. The loading walk drops them below, having no slot to put them
+   * in; the validation walk must drop them too, before checking them. Otherwise it says
+   * more about a row that is refused anyway, and counts what the loading walk never
+   * sees: with the overflow ignored through --error-control-file, a bad date or a
+   * nested set inside it refused the whole file instead of skipping the row.
+   *
+   * LDR_ACT_ATTR only, which is every line of the validation walk but a %constructor
+   * one: ldr_act_restrict_attributes () sets LDR_ACT_CLASS_ATTR on the loading walk
+   * only. A %constructor line is bounded by num_attrs + arg_count, and on the loading
+   * walk a class attribute line's elements are dropped by the test below.
+   */
+  if (context->act_mode == LDR_ACT_ATTR && context->next_attr >= context->num_attrs)
+    {
+      goto error_exit;
+    }
+
   if (context->validation_only)
     {
       switch (type)
@@ -2031,9 +2709,13 @@ ldr_act_elem (LDR_CONTEXT *context, const char *str, size_t len, data_type type)
 	 * to the element setter
 	 */
 	case LDR_COLLECTION:
-	  err = ER_LDR_NESTED_SET;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
-	  display_error (0);
+	  /*
+	   * Through the filter, as the loading walk refuses it. finish_line () counts a refused
+	   * row of this walk, and a count stops the load, so an error --error-control-file
+	   * ignores must not be counted here: the loading walk skips only this row for it.
+	   */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_NESTED_SET, 0);
+	  CHECK_ERR (err, ER_LDR_NESTED_SET);
 	  break;
 	/* Check validity of date/time/timestamp string during validation */
 	case LDR_TIME:
@@ -2052,7 +2734,45 @@ ldr_act_elem (LDR_CONTEXT *context, const char *str, size_t len, data_type type)
     }
   else
     {
-      CHECK_ERR (err, (* (elem_converter[type])) (context, str, len, &tempval));
+      /*
+       * An element only means something inside a collection that was accepted, held
+       * by the attribute next_attr names. A %constructor line is the way to get here
+       * without either: ldr_act_meth () refuses the leading brace, reports it and
+       * steps over the slot, and the elements still arrive here behind it - with
+       * next_attr moved on, possibly past the last descriptor. The brace reported the
+       * error; drop the element without adding another.
+       *
+       * Both halves are tested. The slot bound does not follow from the open
+       * collection on its own, so do not make attrs[next_attr] depend on it.
+       */
+      if (context->collection == NULL || context->next_attr >= context->num_attrs)
+	{
+	  goto error_exit;
+	}
+
+      switch (type)
+	{
+	case LDR_COLLECTION:
+	case LDR_OID:
+	case LDR_CLASS_OID:
+	case LDR_SYS_USER:
+	case LDR_SYS_CLASS:
+	  /* Nested sets, object references and the system object references are the
+	   * standalone loader's own business; the shared element table has no entry for
+	   * them. ^u and ^c keep landing on ldr_null_elem () here, as they always have. */
+	  CHECK_ERR (err, (* (elem_converter[type])) (context, str, len, &tempval));
+	  break;
+	default:
+	  CHECK_ERR (err, ldr_convert_elem_value (context, str, len, type, &context->attrs[context->next_attr],
+						  &tempval));
+	  /*
+	   * Do not use GET_DOMAIN (): this only ever runs on a collection element,
+	   * and the macro's other branch reads attrs[next_attr].att->domain.
+	   * On a %constructor line's argument that att is NULL.
+	   */
+	  cubload::cast_elem_to_set_domain (context->set_domain, &tempval);
+	  break;
+	}
       if ((err = set_add_element (context->collection, &tempval)) == ER_SET_DOMAIN_CONFLICT)
 	{
 	  display_error_line (0);
@@ -2067,6 +2787,247 @@ ldr_act_elem (LDR_CONTEXT *context, const char *str, size_t len, data_type type)
     }
 
 error_exit:
+  /* The element was cloned into the collection, so release whatever the conversion and the cast allocated. */
+  db_value_clear (&tempval);
+  ldr_increment_err_count (context, (err != NO_ERROR));
+}
+
+/*
+ * ldr_skip_binary_elements - step over the elements of a collection column
+ *    return: NO_ERROR, or ER_LDR_CORRUPTED_BINARY_RECORD
+ *    reader(in/out): the row, positioned after col
+ *    col(in): the column, nothing is done unless it is a collection
+ * Note:
+ *    The elements of a collection follow it as columns of their own, so a collection that is not
+ *    converted still has to be read through to reach the next attribute.
+ */
+static int
+ldr_skip_binary_elements (cubload::binary_row_reader &reader, const cubload::binary_column &col)
+{
+  int count = 0;
+  cubload::binary_column elem;
+
+  if (!TP_IS_SET_TYPE (col.type))
+    {
+      return NO_ERROR;
+    }
+
+  /* how many element columns follow is not known, so the row cannot be read any further */
+  if (col.size != sizeof (count))
+    {
+      return reader.set_corrupted_at (col.offset);
+    }
+
+  memcpy (&count, col.data, sizeof (count));
+  if (count < 0)
+    {
+      return reader.set_corrupted_at (col.offset);
+    }
+
+  for (int i = 0; i < count; i++)
+    {
+      if (reader.next (elem) != NO_ERROR)
+	{
+	  return ER_LDR_CORRUPTED_BINARY_RECORD;
+	}
+
+      /* unloaddb does not write nested collections, and the elements of this one would be left unread */
+      if (TP_IS_SET_TYPE (elem.type))
+	{
+	  return reader.set_corrupted_at (elem.offset);
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * ldr_report_binary_error - report an error of a binary section row that belongs to no attribute
+ *    return: void
+ *    context(in/out): current context
+ *    error(in): the error, already set
+ */
+static void
+ldr_report_binary_error (LDR_CONTEXT *context, int error)
+{
+  int err = NO_ERROR;
+
+  CHECK_ERR (err, error);
+
+error_exit:
+  ldr_increment_err_count (context, (err != NO_ERROR));
+}
+
+/*
+ * ldr_binary_store_slot - the store slot a value of a binary section row is written through
+ *    return: the slot, or NULL to store the value through the object template
+ *    attdesc(in): descriptor of the attribute being set
+ *    val(in): the value, already in the attribute's domain (binary_to_db_value ())
+ * Note:
+ *    A value of the text form is written the way ldr_act_add_attr () set up the slot of its token:
+ *    straight into the instance image (setmem) for the token that names the attribute's own type,
+ *    through the object template (obj_desc_set ()) otherwise. A binary value carries no token, but
+ *    it reaches the attribute in the attribute's domain, which is what the token of that domain
+ *    makes of it. So it takes the slot of that token and is written the same way. A domain no
+ *    token names directly, NUMERIC or BIT for instance, keeps the template, as it does in the text
+ *    form.
+ */
+static const LDR_STORE_SPEC *
+ldr_binary_store_slot (LDR_ATTDESC *attdesc, const DB_VALUE *val)
+{
+  DB_TYPE dom_type = TP_DOMAIN_TYPE (attdesc->att->domain);
+  data_type token;
+
+  if (db_value_type (val) != dom_type)
+    {
+      return NULL;
+    }
+
+  switch (dom_type)
+    {
+    case DB_TYPE_SHORT:
+    case DB_TYPE_INTEGER:
+    case DB_TYPE_BIGINT:
+      token = LDR_INT;
+      break;
+    case DB_TYPE_FLOAT:
+      token = LDR_FLOAT;
+      break;
+    case DB_TYPE_DOUBLE:
+      token = LDR_DOUBLE;
+      break;
+    case DB_TYPE_DATE:
+      token = LDR_DATE;
+      break;
+    case DB_TYPE_TIME:
+      token = LDR_TIME;
+      break;
+    case DB_TYPE_TIMESTAMP:
+      token = LDR_TIMESTAMP;
+      break;
+    case DB_TYPE_TIMESTAMPLTZ:
+      token = LDR_TIMESTAMPLTZ;
+      break;
+    case DB_TYPE_TIMESTAMPTZ:
+      token = LDR_TIMESTAMPTZ;
+      break;
+    case DB_TYPE_DATETIME:
+      token = LDR_DATETIME;
+      break;
+    case DB_TYPE_DATETIMELTZ:
+      token = LDR_DATETIMELTZ;
+      break;
+    case DB_TYPE_DATETIMETZ:
+      token = LDR_DATETIMETZ;
+      break;
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+      token = LDR_STR;
+      break;
+    case DB_TYPE_MONETARY:
+      token = LDR_MONETARY;
+      break;
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
+      token = LDR_ELO_EXT;
+      break;
+    default:
+      return NULL;
+    }
+
+  const LDR_STORE_SPEC *slot = &attdesc->store[token];
+  if (slot->handler != NULL || !slot->direct)
+    {
+      return NULL;
+    }
+
+  return slot;
+}
+
+/*
+ * ldr_act_binary_value - store one column of a binary section row
+ *    return: void
+ *    context(in/out): current context
+ *    reader(in/out): the row, positioned after col. A collection reads its elements from it
+ *    col(in): the column
+ * Note:
+ *    The counterpart of ldr_act_attr () for a row unloaddb --data-format wrote. The value is
+ *    built by binary_to_db_value (), which the server side uses as well, and handed to the sink
+ *    a collection goes to on a text line, see ldr_collection_db_collection ().
+ */
+static void
+ldr_act_binary_value (LDR_CONTEXT *context, cubload::binary_row_reader &reader, const cubload::binary_column &col)
+{
+  LDR_ATTDESC *attdesc;
+  DB_VALUE val;
+  int err = NO_ERROR;
+  int conv_err;
+
+  db_make_null (&val);
+
+  if (context->next_attr >= context->num_attrs)
+    {
+      context->valid = false;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_VALUE_OVERFLOW, 1, context->num_attrs);
+      CHECK_ERR (err, ER_LDR_VALUE_OVERFLOW);
+      goto error_exit;
+    }
+
+  if (context->validation_only)
+    {
+      /* there are no attribute descriptors to convert with, see ldr_act_add_attr () */
+      CHECK_ERR (err, ldr_skip_binary_elements (reader, col));
+      goto error_exit;
+    }
+
+  attdesc = &context->attrs[context->next_attr];
+
+  conv_err = cubload::binary_to_db_value (reader, col, attdesc->conv_att, attdesc->collection_domain, &val);
+  if (conv_err == ER_OBJ_ATTRIBUTE_CANT_BE_NULL)
+    {
+      /* name the class as well, see ldr_convert_value () */
+      char class_attr[DB_MAX_IDENTIFIER_LENGTH * 2];
+
+      snprintf (class_attr, DB_MAX_IDENTIFIER_LENGTH * 2, "%s.%s", context->class_name, attdesc->att->header.name);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, conv_err, 1, class_attr);
+    }
+
+  ENSURE_ERR_SET (conv_err);
+  CHECK_ERR (err, conv_err);
+
+  if (conv_err != NO_ERROR)
+    {
+      /* --error-control-file ignores the error and the instance is skipped, there is no value to store */
+      goto error_exit;
+    }
+
+  if (context->attr_type != LDR_ATTRIBUTE_ANY)
+    {
+      CHECK_ERR (err, ldr_sink_class_object (context, attdesc->att, &val));
+    }
+  else if (DB_IS_NULL (&val))
+    {
+      /* what a NULL token of the text form does, see ldr_act_add_attr () */
+      CHECK_ERR (err, ldr_null_db_generic (context, NULL, 0, attdesc));
+    }
+  else
+    {
+      const LDR_STORE_SPEC *slot = ldr_binary_store_slot (attdesc, &val);
+
+      if (slot != NULL)
+	{
+	  CHECK_ERR (err, ldr_sink_instance (context, attdesc, &val, slot->direct, slot->bound_bit));
+	}
+      else
+	{
+	  CHECK_ERR (err, ldr_generic (context, &val));
+	}
+    }
+
+error_exit:
+  /* a collection is not freed by this, it was handed to the object, see ldr_collection_db_collection () */
+  db_value_clear (&val);
+  context->next_attr += 1;
   ldr_increment_err_count (context, (err != NO_ERROR));
 }
 
@@ -2095,45 +3056,112 @@ ldr_act_meth (LDR_CONTEXT *context, const char *str, size_t len, data_type type)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_UNEXPECTED_ARGUMENT, 1, context->arg_count);
       CHECK_ERR (err, ER_LDR_UNEXPECTED_ARGUMENT);
+      /*
+       * Leave even when the error stands no longer. context->attrs holds one
+       * descriptor per attribute and per argument, and next_attr has run past the
+       * last one, so there is nothing below to convert into. CHECK_ERR only jumps
+       * for an error that is still an error; when --error-control-file ignores
+       * this one it marks the line to be skipped and falls through, and falling
+       * through here reads off the end of the array.
+       */
+      goto error_exit;
     }
+
+  /*
+   * A collection on a %constructor line is refused here, and said so. Its braces and
+   * elements do not line up with the slots the way an attribute's do.
+   *
+   * The slot taken at error_exit below is the whole cost of it: process_values () drops
+   * the trailing brace in this mode and ldr_act_elem () drops the elements, so the
+   * collection takes exactly what any other value takes. Refuse it here rather than
+   * leaving it to the count check at the end of the line.
+   *
+   * Refuse it before the validation-only bail-out below, because this is the shape of
+   * the line rather than the value in it, and --data-file-check-only answers "will
+   * this file load".
+   *
+   * Only a run whose whole job is to check says it there. An ordinary load walks the
+   * file twice - once to check the syntax, once to load - and the second walk names
+   * the attribute and its domain, which a validation walk cannot: it resolves no
+   * class, so it builds no attribute descriptors. Saying it on both walks would
+   * print the same refusal twice, the first time without the names.
+   */
+  if (type == LDR_COLLECTION)
+    {
+      if (!context->validation_only || (context->args != NULL && context->args->syntax_check))
+	{
+	  TP_DOMAIN *att_domain = NULL;
+
+	  if (!context->validation_only && context->attrs != NULL
+	      && context->attrs[context->next_attr].att != NULL)
+	    {
+	      att_domain = context->attrs[context->next_attr].att->domain;
+	    }
+
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_UNEXPECTED_SET, 3, ldr_attr_name (context),
+		  ldr_class_name (context), (att_domain != NULL) ? att_domain->type->name : "");
+	  CHECK_ERR (err, ER_LDR_UNEXPECTED_SET);
+	}
+
+      goto error_exit;
+    }
+
   CHECK_VALIDATION_ONLY (context);
 
   attdesc = &context->attrs[context->next_attr];
 
   /*
-   * Save the parser buffer and type information, this will be
-   * used later to feed to the fast setters to populate the
-   * constructor generated instance
-   * Attempt to reuse the strings buffers.
+   * Convert the token now and keep the value. The instance the constructor
+   * returns does not exist yet, so the setters cannot run here - they write
+   * into its memory image. construct_instance () writes these values once the
+   * object is back.
    */
-  if (attdesc->parser_buf_len == 0)
+  db_value_clear (&attdesc->ctor_val);
+
+  if (context->next_attr >= context->arg_index)
     {
-      attdesc->parser_str = (char *) (malloc (len + 1));
-      if (attdesc->parser_str == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_MEMORY_ERROR, 0);
-	}
-      CHECK_PTR (err, attdesc->parser_str);
-      attdesc->parser_buf_len = len;
+      /*
+       * A constructor argument. Arguments carry no domain of their own, so
+       * they take their natural type and db_send_argarray () coerces them
+       * positionally against the method signature.
+       *
+       * TODO CBRD-21654 send this through ldr_convert_elem_value () as well. It is the
+       * last caller that hands every type to elem_converter [], and it is what keeps the
+       * standalone copies of the date, time, bit string, float, double and integer
+       * conversions alive. The slot's conv_att is already NULL, which the shared table
+       * takes - ldr_str_elem () passes NULL to it today. Measure first: ldr_float_elem ()
+       * and ldr_bstr_elem () read GET_DOMAIN () to name a type and to pick a cast target,
+       * and ldr_int_elem () has its own path for a digit string too long for a BIGINT, so
+       * the message or the code a bad argument reports can move.
+       */
+      int conv_err = (* (elem_converter[type])) (context, str, len, &attdesc->ctor_val);
+
+      ENSURE_ERR_SET (conv_err);
+      CHECK_ERR (err, conv_err);
     }
-  else if (len > attdesc->parser_buf_len)
+  else if (type == LDR_OID || type == LDR_CLASS_OID)
     {
-      char *parser_str_old;
-      parser_str_old = attdesc->parser_str;
-      /* Prevent leak from realloc call failure */
-      attdesc->parser_str = (char *) realloc (attdesc->parser_str, len + 1);
-      if (attdesc->parser_str == NULL)
-	{
-	  /* Prevent leakage if realloc fails */
-	  free_and_init (parser_str_old);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_MEMORY_ERROR, 0);
-	}
-      CHECK_PTR (err, attdesc->parser_str);
-      attdesc->parser_buf_len = len;
+      /*
+       * An object reference. It is the standalone loader's own business and the
+       * shared table has no entry for it, so it would come back a domain conflict
+       * from ldr_convert_value (). An ordinary attribute reaches the reference
+       * through store[type].handler in ldr_store_value (); a %constructor line
+       * does not go through that, so name the element converter here the way
+       * ldr_act_class_attr () does. obj_desc_set () coerces the value against the
+       * attribute domain once construct_instance () applies it.
+       */
+      int conv_err = (* (elem_converter[type])) (context, str, len, &attdesc->ctor_val);
+
+      ENSURE_ERR_SET (conv_err);
+      CHECK_ERR (err, conv_err);
     }
-  memcpy (attdesc->parser_str, str, len + 1);
-  attdesc->parser_type = type;
-  attdesc->parser_str_len = len;
+  else
+    {
+      /* An attribute of the instance, so the attribute domain applies. */
+      CHECK_ERR (err,
+		 ldr_convert_value (context, str, len, attdesc, type, attdesc->store[type].name_attr,
+				    &attdesc->ctor_val));
+    }
 
 error_exit:
   context->next_attr += 1;
@@ -2149,12 +3177,13 @@ error_exit:
  *    att(in): attribute
  */
 static int
-ldr_mismatch (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_mismatch (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
+  SM_ATTRIBUTE *att = attdesc->att;
   int err;
 
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, att->header.name);
-  CHECK_ERR (err, ER_OBJ_DOMAIN_CONFLICT);
+  CHECK_ERR_QUIET (err, ER_OBJ_DOMAIN_CONFLICT);
 error_exit:
   return err;
 }
@@ -2168,7 +3197,7 @@ error_exit:
  *    att(in): not used
  */
 static int
-ldr_ignore (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_ignore (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
   /*
    * No need to set an error here, we've already issued a message when we were
@@ -2190,8 +3219,282 @@ ldr_generic (LDR_CONTEXT *context, DB_VALUE *value)
 {
   int err;
 
-  CHECK_ERR (err, obj_desc_set (context->obj, context->attrs[context->next_attr].attdesc, value));
+  CHECK_ERR_QUIET (err, obj_desc_set (context->obj, context->attrs[context->next_attr].attdesc, value));
 error_exit:
+  return err;
+}
+
+/*
+ * ldr_fetch_att - refresh attdesc->att from the class descriptor, and with it the
+ *                 mode neutral copy the converters read
+ *    return: NO_ERROR or an error code
+ *    context(in): loader context, for the class
+ *    attdesc(in/out): descriptor to refresh
+ * Note:
+ *    These two must not be done separately. conv_att is derived from att, so a
+ *    caller that re-fetches one without the other leaves the converters looking
+ *    at the attribute from before the re-fetch, with no error to show for it.
+ */
+static int
+ldr_fetch_att (LDR_CONTEXT *context, LDR_ATTDESC *attdesc)
+{
+  SM_CLASS *class_ = NULL;
+  SM_COMPONENT **comp_ptr = (SM_COMPONENT **) (&attdesc->att);
+  const SM_ATTRIBUTE *att_before = attdesc->att;
+  int err = sm_get_descriptor_component (context->cls, attdesc->attdesc, 1 /* for update */, &class_, comp_ptr);
+
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  if (attdesc->att == att_before && attdesc->conv_att != NULL)
+    {
+      /*
+       * The same attribute came back, so the copy still describes it. Worth asking:
+       * construct_instance () calls this for every attribute of every %constructor
+       * row, and rebuilding means a delete and a new each time.
+       */
+      return NO_ERROR;
+    }
+
+  return ldr_refresh_conv_att (attdesc);
+}
+
+/*
+ * ldr_convert_elem_value - turn a collection element token into a DB_VALUE
+ *    return: NO_ERROR or an error code
+ *    context(in):
+ *    str(in): token text
+ *    len(in): token length
+ *    type(in): parser type of the token
+ *    attdesc(in): descriptor the token belongs to. For a collection element this is
+ *                 the collection attribute
+ *    val(out): converted value
+ * Note:
+ *    Uses the shared element table, which the server side uses as well. The
+ *    attribute is passed for error messages only - the element converters build the
+ *    literal's natural type and never look at a target domain.
+ *    It is taken as an argument rather than read from context->next_attr because the constructor
+ *    argument path has no attribute descriptor of its own and cannot use this.
+ */
+static int
+ldr_convert_elem_value (LDR_CONTEXT *context, const char *str, size_t len, data_type type, LDR_ATTDESC *attdesc,
+			DB_VALUE *val)
+{
+  int err = NO_ERROR;
+
+  db_make_null (val);
+  CHECK_PARSE_ERR_QUIET (err, cubload::get_elem_conv_func (type) (str, len, attdesc->conv_att, val), context,
+			 get_token_db_type (type), str);
+
+error_exit:
+  return err;
+}
+
+/*
+ * ldr_convert_value - turn the token into a DB_VALUE with the shared converter
+ *    return: NO_ERROR or an error code
+ *    context(in):
+ *    str(in): token text
+ *    len(in): token length
+ *    attdesc(in): descriptor of the attribute being set
+ *    type(in): parser type of the token
+ *    name_attr(in): a failure names the token and the attribute (see LDR_STORE_SPEC)
+ *    val(out): converted value
+ * Note:
+ *    This replaces the ldr_*_elem () calls that used to sit in front of every
+ *    setter. The conversion is the one the server side already uses, so the two
+ *    modes cannot drift apart any more.
+ *
+ *    The failure is reported here and the error is still returned, because the
+ *    caller's CHECK_ERR says only what went wrong, not what it was reading or
+ *    where it was putting it. The type named is the attribute's, which is what
+ *    the ldr_*_elem () functions this replaced passed in all but two places.
+ */
+static int
+ldr_convert_value (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc, data_type type,
+		   bool name_attr, DB_VALUE *val)
+{
+  DB_TYPE dom_type = TP_DOMAIN_TYPE (attdesc->att->domain);
+
+  int err;
+
+  db_make_null (val);
+
+  err = cubload::get_conv_func (type, dom_type) (str, len, attdesc->conv_att, val);
+  if (err == NO_ERROR)
+    {
+      /*
+       * A conversion that succeeded can still have built a null, and a NOT NULL column
+       * cannot take it. Ask here rather than inside the conversion: only the pairs that
+       * fall back to the engine's cast went through check_not_null () before, so a
+       * CHAR or VARCHAR column - which has a converter of its own - took the empty
+       * string as a null and stored it.
+       */
+      err = cubload::check_not_null (attdesc->conv_att, val);
+      if (err == NO_ERROR)
+	{
+	  return NO_ERROR;
+	}
+    }
+
+  ENSURE_ERR_SET (err);
+
+  if (err == ER_OBJ_ATTRIBUTE_CANT_BE_NULL)
+    {
+      /*
+       * Qualify the attribute, the way the rest of the loader names it. The shared
+       * converter has the attribute but not the class it belongs to - cubload::attribute
+       * carries no class name - so it says the bare name. ldr_null_db_generic () spells
+       * out class.attribute for a NULL token and the server loader does the same in
+       * process_generic_constant (); this path was the only one left saying it another
+       * way, and it is reached by a %constructor line's NULL and by an empty string the
+       * cast turns into one under oracle_style_empty_string.
+       *
+       * Say it again rather than earlier: the converter has to report something of its
+       * own, or er_filter_errid () below reads the silence as success.
+       */
+      char class_attr[DB_MAX_IDENTIFIER_LENGTH * 2];
+
+      snprintf (class_attr, DB_MAX_IDENTIFIER_LENGTH * 2, "%s.%s", context->class_name, attdesc->att->header.name);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, class_attr);
+    }
+
+  if (er_filter_errid (false) == NO_ERROR)
+    {
+      return err;
+    }
+
+  if (name_attr && err != ER_OBJ_ATTRIBUTE_CANT_BE_NULL)
+    {
+      /*
+       * Name the token and the attribute. The engine's own message is left to the
+       * caller, which prints it once for the row; saying it here as well would only
+       * repeat it, since nothing between here and there adds to it.
+       *
+       * Not for a null the column refuses. The token parsed; it is the constraint that
+       * turned it down, and "Error parsing '' as a 'character' value" would say the
+       * opposite. The caller's message names the attribute anyway.
+       */
+      parse_error (context, dom_type, str);
+    }
+
+  return err;
+}
+
+/*
+ * Value sinks
+ *
+ *    A converted value has three destinations, one function each: the workspace
+ *    instance being built (ldr_sink_instance ()), the class object that holds class
+ *    and shared attributes (ldr_sink_class_object ()), and, on the server side in
+ *    load_server_loader.cpp, the heap attribute info (server_object_loader::
+ *    sink_heap ()).
+ *
+ *    Whoever converts a value hands it to a sink and stops there, so it needs to know
+ *    nothing about where the value lands.
+ */
+
+/*
+ * ldr_sink_instance - the instance being built takes the value
+ *    return: NO_ERROR or an error code
+ *    context(in):
+ *    attdesc(in): descriptor of the attribute being set
+ *    val(in): the converted value
+ *    direct(in): write the attribute's memory image directly, rather than
+ *                going through the object template
+ *    bound_bit(in): for a direct write, whether the attribute carries a bound
+ *                   bit. Variable length attributes do not.
+ * Note:
+ *    ldr_act_add_attr () sets direct per (attribute domain, token type), and it is not
+ *    "the token type that names the attribute's type". It keeps the write each pair
+ *    already had: the ldr_*_db_* functions that called setmem () are the direct slots,
+ *    and the ones that went through ldr_generic () are the rest.
+ *
+ *    So a FLOAT or DOUBLE column takes LDR_INT, LDR_NUMERIC, LDR_DOUBLE and LDR_FLOAT
+ *    alike, because ldr_real_db_float () and ldr_real_db_double () served all four and
+ *    wrote the image. A NUMERIC column takes none of them, and BIT and VARBIT take
+ *    neither of their own literals, because those went through the template.
+ */
+static int
+ldr_sink_instance (LDR_CONTEXT *context, LDR_ATTDESC *attdesc, DB_VALUE *val, bool direct, bool bound_bit)
+{
+  SM_ATTRIBUTE *att = attdesc->att;
+  char *mem;
+  int err;
+
+  if (!direct)
+    {
+      return ldr_generic (context, val);
+    }
+
+  mem = context->mobj + att->offset;
+  err = att->domain->type->setmem (mem, att->domain, val);
+  if (err == NO_ERROR && bound_bit)
+    {
+      OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
+    }
+
+  return err;
+}
+
+/*
+ * ldr_store_value - convert the token and put it where the slot says
+ *    return: NO_ERROR or an error code
+ *    context(in):
+ *    str(in): token text
+ *    len(in): token length
+ *    attdesc(in): descriptor of the attribute being set
+ *    type(in): parser type of the token
+ * Note:
+ *    The one place a token turns into a stored value. What used to be spread
+ *    over the ldr_*_db_* wrappers is now read out of the slot: which
+ *    conversion, and which of the instance sink's two writes.
+ */
+static int
+ldr_store_value (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc, data_type type)
+{
+  const LDR_STORE_SPEC *slot = &attdesc->store[type];
+  DB_VALUE val;
+  int err;
+  int conv_err;
+
+  if (slot->handler != NULL)
+    {
+      return (* (slot->handler)) (context, str, len, attdesc);
+    }
+
+  conv_err = ldr_convert_value (context, str, len, attdesc, type, slot->name_attr, &val);
+
+  CHECK_ERR_QUIET (err, conv_err);
+
+  if (conv_err != NO_ERROR)
+    {
+      /*
+       * The conversion failed and the user asked for that error to be ignored, so
+       * CHECK_ERR_QUIET above cleared err and marked the instance to be skipped.
+       * There is still no value to store.
+       * Going on to the sink would write the null that
+       * ldr_convert_value () left behind, and a NOT NULL column answers that with
+       * ER_OBJ_ATTRIBUTE_CANT_BE_NULL - an error the user never asked to ignore, which
+       * ends the whole load.
+       * Stop here and let the row be skipped.
+       */
+      goto error_exit;
+    }
+
+  CHECK_ERR_QUIET (err, ldr_sink_instance (context, attdesc, &val, slot->direct, slot->bound_bit));
+
+error_exit:
+  /*
+   * Clear either way. A direct store does not hand the value's memory to the
+   * instance image - setmem () copies, and mr_setmem_elo () deep copies the
+   * locator and the meta data into a DB_ELO of its own - so whatever the
+   * converter allocated is still ours to free.
+   */
+  db_value_clear (&val);
+
   return err;
 }
 
@@ -2219,7 +3522,19 @@ ldr_null_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
  *    att(att): memory representation of attribute
  */
 static int
-ldr_null_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_null_db_generic (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
+{
+  return ldr_null_instance_attr (context, attdesc->att);
+}
+
+/*
+ * ldr_null_instance_attr - set an instance attribute to NULL
+ *    return: NO_ERROR if successful, error code otherwise
+ *    context(in/out): context
+ *    att(in): attribute of the current class
+ */
+static int
+ldr_null_instance_attr (LDR_CONTEXT *context, SM_ATTRIBUTE *att)
 {
   int err = NO_ERROR;
   char *mem;
@@ -2230,12 +3545,12 @@ ldr_null_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRI
 
       snprintf (class_attr, DB_MAX_IDENTIFIER_LENGTH * 2, "%s.%s", context->class_name, att->header.name);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_ATTRIBUTE_CANT_BE_NULL, 1, class_attr);
-      CHECK_ERR (err, ER_OBJ_ATTRIBUTE_CANT_BE_NULL);
+      CHECK_ERR_QUIET (err, ER_OBJ_ATTRIBUTE_CANT_BE_NULL);
     }
   else
     {
       mem = context->mobj + att->offset;
-      CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, NULL));
+      CHECK_ERR_QUIET (err, att->domain->type->setmem (mem, att->domain, NULL));
       if (!att->domain->type->variable_p)
 	{
 	  OBJ_CLEAR_BOUND_BIT (context->mobj, att->storage_order);
@@ -2247,33 +3562,32 @@ error_exit:
 }
 
 /*
- * ldr_class_attr_db_generic - set attribute of a class
+ * ldr_sink_class_object - the class object takes the value
  *    return: NO_ERROR if successful, error code otherwise
  *    context(in/out): context
- *    str(in): not used
- *    len(in): not used
  *    att(in): memory representation of attribute
  *    val(in): value to set
  * Note:
- *    This is a special setter, and is not called via the same process as the
- *    other setters. i.e., ldr_act(). This is called by ldr_act_class_attr().
+ *    Class and shared attributes live on the class, not on an instance,
+ *    so they go through obj_set () and obj_set_shared () rather than the instance image,
+ *    and a DEFAULT clause changes the attribute's default instead.
  */
 static int
-ldr_class_attr_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att, DB_VALUE *val)
+ldr_sink_class_object (LDR_CONTEXT *context, SM_ATTRIBUTE *att, DB_VALUE *val)
 {
   int err = NO_ERROR;
 
   if (att->header.name_space == ID_SHARED_ATTRIBUTE)
     {
-      CHECK_ERR (err, obj_set_shared (context->cls, att->header.name, val));
+      CHECK_ERR_QUIET (err, obj_set_shared (context->cls, att->header.name, val));
     }
   else if (att->header.name_space == ID_CLASS_ATTRIBUTE)
     {
-      CHECK_ERR (err, obj_set (context->cls, att->header.name, val));
+      CHECK_ERR_QUIET (err, obj_set (context->cls, att->header.name, val));
     }
   else if (context->attr_type == LDR_ATTRIBUTE_DEFAULT)
     {
-      CHECK_ERR (err, db_change_default (context->cls, att->header.name, val));
+      CHECK_ERR_QUIET (err, db_change_default (context->cls, att->header.name, val));
     }
 
 error_exit:
@@ -2299,29 +3613,56 @@ ldr_act_class_attr (LDR_CONTEXT *context, const char *str, size_t len, data_type
 
   RETURN_IF_NOT_VALID (context);
 
+  db_make_null (&src_val);
+  db_make_null (&dest_val);
+
   CHECK_VALIDATION_ONLY (context);
 
+  /*
+   * A value past the last attribute, said once per line and leaving the context valid, as
+   * ldr_act_attr () does and for the same reason: an invalid context is not reset by
+   * start_line (), so with the overflow ignored through --error-control-file every
+   * following line of the block was dropped without a word. Only the loading walk gets
+   * here; the validation walk reads a class attribute line through ldr_act_attr (), see
+   * ldr_act_restrict_attributes (). No descriptor is left to read; ldr_act_meth () explains.
+   */
   if (context->next_attr >= context->num_attrs)
     {
-      context->valid = false;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_VALUE_OVERFLOW, 1, context->num_attrs);
-      CHECK_ERR (err, ER_LDR_VALUE_OVERFLOW);
+      if (context->next_attr == context->num_attrs && (type != LDR_COLLECTION || str != NULL))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_VALUE_OVERFLOW, 1, context->num_attrs);
+	  CHECK_ERR (err, ER_LDR_VALUE_OVERFLOW);
+	}
+      goto error_exit;
     }
 
   if (type == LDR_COLLECTION)
     {
       if (context->attrs[context->next_attr].collection_domain == NULL)
 	{
+	  /*
+	   * Name the attribute before the context is marked invalid. ldr_attr_name ()
+	   * answers the empty string once context->valid is false, and this message is
+	   * the only place the user is told which attribute refused the collection.
+	   */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
 	  CHECK_CONTEXT_VALIDITY (context, true);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1,
-		  context->attrs[context->next_attr].att->header.name);
 	  CHECK_ERR (err, ER_OBJ_DOMAIN_CONFLICT);
 	}
-      CHECK_ERR (err, ldr_collection_db_collection (context, str, len, context->attrs[context->next_attr].att));
+      CHECK_ERR (err, ldr_collection_db_collection (context, str, len, &context->attrs[context->next_attr]));
     }
   else
     {
-      CHECK_ERR (err, (* (elem_converter[type])) (context, str, len, &src_val));
+      if (type == LDR_OID || type == LDR_CLASS_OID || type == LDR_SYS_USER || type == LDR_SYS_CLASS)
+	{
+	  /* Object references are the SA loader's own; the shared table has none. */
+	  CHECK_ERR (err, (* (elem_converter[type])) (context, str, len, &src_val));
+	}
+      else
+	{
+	  CHECK_ERR (err, ldr_convert_elem_value (context, str, len, type,
+						  &context->attrs[context->next_attr], &src_val));
+	}
       GET_DOMAIN (context, domain);
       CHECK_ERR (err, db_value_domain_init (&dest_val, TP_DOMAIN_TYPE (domain), domain->precision, domain->scale));
 
@@ -2335,22 +3676,27 @@ ldr_act_class_attr (LDR_CONTEXT *context, const char *str, size_t len, data_type
 	    }
 	  else
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1,
-		      context->attrs[context->next_attr].att->header.name);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
 	      CHECK_ERR (err, ER_OBJ_DOMAIN_CONFLICT);
 	    }
 	}
       else if (tp_value_cast (&src_val, &dest_val, domain, false))
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1,
-		  context->attrs[context->next_attr].att->header.name);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+	  /* The row level, so this one says the engine's message itself. */
 	  CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, TP_DOMAIN_TYPE (domain), str);
 	}
-      CHECK_ERR (err, ldr_class_attr_db_generic (context, str, len, context->attrs[context->next_attr].att, val));
+      CHECK_ERR (err, ldr_sink_class_object (context, context->attrs[context->next_attr].att, val));
     }
 
 error_exit:
-  context->next_attr += 1;
+  /* The class object keeps its own copy, so release whatever the conversion and the cast allocated. */
+  db_value_clear (&src_val);
+  db_value_clear (&dest_val);
+  if (!LDR_IS_COLLECTION_OPEN_BRACE (str, type))
+    {
+      context->next_attr += 1;
+    }
   ldr_increment_err_count (context, (err != NO_ERROR));
 }
 
@@ -2363,7 +3709,7 @@ error_exit:
  *    att():
  */
 static int
-ldr_sys_user_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_sys_user_db_generic (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
   display_error_line (0);
   fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_UNAUTHORIZED_CLASS),
@@ -2382,7 +3728,7 @@ ldr_sys_user_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_A
  *    att():
  */
 static int
-ldr_sys_class_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_sys_class_db_generic (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
   display_error_line (0);
   fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_UNAUTHORIZED_CLASS),
@@ -2396,15 +3742,15 @@ ldr_sys_class_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_
 /*
  *  INT SETTERS
  *
- *  These functions (ldr_int_db_*) are called when int constants are
- *  processed by the lexer.  They probably only make sense for int, float,
- *  double, and numeric types.  An "int" string is known to consist only of
- *  digits with an optional preceding sign character.
+ *  These are reached when the lexer hands an int constant to LDR_INT.  They
+ *  probably only make sense for int, float, double, and numeric types.  An
+ *  "int" string is known to consist only of digits with an optional preceding
+ *  sign character.
  *
  *  Right now we don't have a special handler for DB_TYPE_SHORT attributes.
  *  We may want to build one if they turn out to be prevalent.  That handler
  *  would have to be on the lookout for overflow situations.  (For that
- *  matter, ldr_int_db_int maybe ought to look out for it too.)
+ *  matter, the int conversion maybe ought to look out for it too.)
  */
 
 /*
@@ -2435,7 +3781,7 @@ ldr_int_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
       if (result != 0)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_INTEGER));
-	  CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_INTEGER, str);
+	  CHECK_PARSE_ERR_QUIET (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_INTEGER, str);
 	}
     }
   else if (len < MAX_DIGITS_FOR_BIGINT || (len == MAX_DIGITS_FOR_BIGINT && str[0] != '9'))
@@ -2445,7 +3791,7 @@ ldr_int_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
       if (result != 0)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_BIGINT));
-	  CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_BIGINT, str);
+	  CHECK_PARSE_ERR_QUIET (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_BIGINT, str);
 	}
     }
   else
@@ -2463,8 +3809,8 @@ ldr_int_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 	      precision = DB_MAX_NUMERIC_PRECISION;
 	    }
 
-	  CHECK_PARSE_ERR (err, db_value_domain_init (val, DB_TYPE_NUMERIC, precision, 0), context, DB_TYPE_BIGINT, str);
-	  CHECK_PARSE_ERR (err, db_value_put (val, DB_TYPE_C_CHAR, (char *) str, (int) len), context, DB_TYPE_BIGINT, str);
+	  CHECK_PARSE_ERR_QUIET (err, db_value_domain_init (val, DB_TYPE_NUMERIC, precision, 0), context, DB_TYPE_BIGINT, str);
+	  CHECK_PARSE_ERR_QUIET (err, db_value_put (val, DB_TYPE_C_CHAR, (char *) str, (int) len), context, DB_TYPE_BIGINT, str);
 	}
       else
 	{
@@ -2472,196 +3818,6 @@ ldr_int_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 	  val->data.bigint = tmp_bigint;
 	}
     }
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_int_db_generic -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_int_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_int_elem (context, str, len, &val));
-  CHECK_ERR (err, ldr_generic (context, &val));
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_int_db_bigint -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_int_db_bigint (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  char *mem;
-  int err;
-  int result = 0;
-  DB_VALUE val;
-
-  val.domain = ldr_bigint_tmpl.domain;
-
-  /* Let try take the fastest path here, if we know that number we are getting fits into a long, use strtol, else we
-   * need to convert it to a double and coerce it, checking for overflow. Note if integers with leading zeros are
-   * entered this can take the slower route. */
-  if (len < MAX_DIGITS_FOR_BIGINT || (len == MAX_DIGITS_FOR_BIGINT && str[0] != '9'))
-    {
-      result = parse_bigint (&val.data.bigint, str, 10);
-      if (result != 0)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_BIGINT));
-	  CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_BIGINT, str);
-	}
-    }
-  else
-    {
-      DB_NUMERIC num;
-      DB_BIGINT tmp_bigint;
-      bool is_value_negative = false;
-
-      numeric_coerce_dec_str_to_num (str, num.d.buf, &is_value_negative);
-      if (numeric_coerce_num_to_bigint (num.d.buf, 0, &tmp_bigint, is_value_negative) != NO_ERROR)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_BIGINT));
-	  CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_BIGINT, str);
-	}
-      else
-	{
-	  val.data.bigint = tmp_bigint;
-	}
-    }
-
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_int_db_int -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_int_db_int (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  char *mem;
-  int err;
-  int result = 0;
-  DB_VALUE val;
-  char *str_ptr;
-
-  val.domain = ldr_int_tmpl.domain;
-
-  /* Let try take the fastest path here, if we know that number we are getting fits into a long, use strtol, else we
-   * need to convert it to a double and coerce it, checking for overflow. Note if integers with leading zeros are
-   * entered this can take the slower route. */
-  if (len < MAX_DIGITS_FOR_INT || (len == MAX_DIGITS_FOR_INT && (str[0] == '0' || str[0] == '1')))
-    {
-      result = parse_int (&val.data.i, str, 10);
-      if (result != 0)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_INTEGER));
-	  CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_INTEGER, str);
-	}
-    }
-  else
-    {
-      double d;
-      d = strtod (str, &str_ptr);
-
-      if (str_ptr == str || OR_CHECK_INT_OVERFLOW (d))
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_INTEGER));
-	  CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_INTEGER, str);
-	}
-      else
-	{
-	  val.data.i = ROUND (d);
-	}
-    }
-
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_int_db_short -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_int_db_short (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  char *mem;
-  int err;
-  int result = 0;
-  DB_VALUE val;
-  char *str_ptr;
-
-  val.domain = ldr_short_tmpl.domain;
-
-  /* Let try take the fastest path here, if we know that number we are getting fits into a long, use strtol, else we
-   * need to convert it to a double and coerce it, checking for overflow. Note if integers with leading zeros are
-   * entered this can take the slower route. */
-  if (len > MAX_DIGITS_FOR_SHORT)
-    {
-      double d;
-      d = strtod (str, &str_ptr);
-
-      if (str_ptr == str || OR_CHECK_SHORT_OVERFLOW (d))
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_SHORT));
-	  CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_SHORT, str);
-	}
-      else
-	{
-	  val.data.sh = ROUND (d);
-	}
-    }
-  else
-    {
-      int i_val;
-      result = parse_int (&i_val, str, 10);
-
-      if (result != 0)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_SHORT));
-	  CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_SHORT, str);
-	}
-      val.data.sh = (short) i_val;
-    }
-
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
 
 error_exit:
   return err;
@@ -2693,13 +3849,25 @@ error_exit:
 static int
 ldr_str_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 {
-  /* todo: switch this to db_make_string_copy and avoid any possible leaks */
-  db_make_string (val, str);
-  return NO_ERROR;
+  int err = NO_ERROR;
+
+  // same with to_db_string (), which reads no attribute - a %constructor
+  // argument slot has none (att and conv_att are both NULL on it)
+  //
+  // This copy called db_make_string (), which measures the token with strlen ().
+  // A NUL inside the token cut the value short without a word, so '2.25\0junk'
+  // reached the engine as "2.25" where INSERT refuses the string whole. The loader
+  // knows the real length, so say it. Ownership is unchanged - both build the
+  // value with db_make_db_char (), which points at the token and leaves
+  // need_clear false.
+  CHECK_PARSE_ERR_QUIET (err, cubload::get_elem_conv_func (LDR_STR) (str, len, NULL, val), context, DB_TYPE_VARCHAR, str);
+
+error_exit:
+  return err;
 }
 
 /*
- * ldr_str_db_char -
+ * ldr_str_db_clob -
  *    return:
  *    context():
  *    str():
@@ -2707,170 +3875,144 @@ ldr_str_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
  *    att():
  */
 static int
-ldr_str_db_char (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_str_db_clob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
-  char *mem;
-  int precision;
   int err = NO_ERROR;
+  int char_count = 0;
   DB_VALUE val;
 
   db_make_null (&val);
 
-  precision = att->domain->precision;
-
-  /* char_count <= byte_count in every codeset, so byte_size <= precision guarantees no truncation */
-  if ((int) len > precision)
-    {
-      int char_count = 0;
-      intl_char_count ((unsigned char *) str, (int) len, (INTL_CODESET) att->domain->codeset, &char_count);
-      if (char_count > precision)
-	{
-	  /*
-	   * May be a violation, but first we have to check for trailing pad
-	   * characters that might allow us to successfully truncate the
-	   * thing.
-	   */
-	  int safe;
-	  const char *p;
-	  int truncate_size;
-
-	  intl_char_size ((unsigned char *) str, precision, (INTL_CODESET) att->domain->codeset, &truncate_size);
-
-	  for (p = &str[truncate_size], safe = 1; p < &str[len]; p++)
-	    {
-	      if (*p != ' ')
-		{
-		  safe = 0;
-		  break;
-		}
-	    }
-	  if (safe)
-	    {
-	      len = truncate_size;
-	    }
-	  else
-	    {
-	      /*
-	       * It's a genuine violation; raise an error.
-	       */
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_CHAR));
-	      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_CHAR, str);
-	    }
-	}
-    }
-
-  val.domain = ldr_char_tmpl.domain;
-  val.domain.char_info.length = precision;
-  val.data.ch.info.style = MEDIUM_STRING;
-  val.data.ch.info.codeset = att->domain->codeset;
-  val.data.ch.info.is_max_string = false;
-  val.data.ch.info.compressed_need_clear = false;
-  val.data.ch.medium.size = (int) len;
-  val.data.ch.medium.buf = (char *) str;
-  val.data.ch.medium.compressed_buf = NULL;
-  val.data.ch.medium.compressed_size = DB_NOT_YET_COMPRESSED;
-  val.data.ch.medium.length = -1;
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-
-error_exit:
-  pr_clear_value (&val);
-  return err;
-}
-
-/*
- * ldr_str_db_varchar -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_str_db_varchar (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  char *mem;
-  int precision;
-  int err;
-  DB_VALUE val;
-
-  precision = att->domain->precision;
-  /* char_count <= byte_count in every codeset, so byte_size <= precision guarantees no truncation */
-  if ((int) len > precision)
-    {
-      int char_count = 0;
-      intl_char_count ((unsigned char *) str, (int) len, (INTL_CODESET) att->domain->codeset, &char_count);
-      if (char_count > precision)
-	{
-	  /*
-	   * May be a violation, but first we have to check for trailing pad
-	   * characters that might allow us to successfully truncate the
-	   * thing.
-	   */
-	  int safe;
-	  const char *p;
-	  int truncate_size;
-
-	  intl_char_size ((unsigned char *) str, precision, (INTL_CODESET) att->domain->codeset, &truncate_size);
-	  for (p = &str[truncate_size], safe = 1; p < &str[len]; p++)
-	    {
-	      if (*p != ' ')
-		{
-		  safe = 0;
-		  break;
-		}
-	    }
-	  if (safe)
-	    {
-	      len = truncate_size;
-	    }
-	  else
-	    {
-	      /*
-	       * It's a genuine violation; raise an error.
-	       */
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_VARCHAR));
-	      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_VARCHAR, str);
-	    }
-	}
-    }
-
-  val.domain = ldr_varchar_tmpl.domain;
-  val.domain.char_info.length = precision;
-  val.data.ch.medium.size = (int) len;
-  val.data.ch.medium.buf = (char *) str;
-  val.data.ch.info.style = MEDIUM_STRING;
-  val.data.ch.info.is_max_string = false;
-  val.data.ch.info.compressed_need_clear = false;
-  val.data.ch.medium.compressed_buf = NULL;
-  val.data.ch.medium.compressed_size = DB_NOT_YET_COMPRESSED;
-
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
   /*
-   * No bound bit to be set for a variable length attribute.
+   * Internal CLOB is stored inline like a character string, but it is not a
+   * fixed-precision type: the trailing-pad truncation that ldr_str_db_varchar
+   * performs for CHAR/VARCHAR is meaningless here. A CLOB only has the single
+   * absolute LOB size limit (attdesc->att->domain->precision == DB_MAX_LOB_PRECISION),
+   * so apply a plain bound check.
    */
+  intl_char_count ((unsigned char *) str, (int) len, (INTL_CODESET) attdesc->att->domain->codeset, &char_count);
+  if (char_count > attdesc->att->domain->precision)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_CLOB));
+      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_CLOB, str);
+    }
+
+  CHECK_ERR (err, db_make_clob (&val, attdesc->att->domain->precision, str, (int) len));
+  CHECK_ERR (err, ldr_generic (context, &val));
+
+error_exit:
+  db_value_clear (&val);
+  return err;
+}
+
+static int
+ldr_internal_lob_ref_make_value (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att,
+				 DB_TYPE expected_type, DB_VALUE *val)
+{
+  int err = NO_ERROR;
+  char token_type;
+  char expected_token_type;
+  std::string key;
+  auto found = ldr_internal_lob_sidecar.end ();
+  INTERNAL_LOB_LOCATOR locator;
+  OID *class_oid = NULL;
+  ldr_internal_lob_sidecar_stream_context stream_ctx;
+  DB_BIGINT bit_length = -1;
+
+  db_make_null (val);
+  OID_SET_NULL (&locator.oid);
+  locator.length = 0;
+
+  if (str == NULL || len < 3 || str[1] != '|')
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      CHECK_PARSE_ERR (err, ER_LDR_INTERNAL_LOB_SIDECAR, context, expected_type, str);
+    }
+
+  token_type = str[0];
+  expected_token_type = (expected_type == DB_TYPE_BLOB) ? 'B' : 'C';
+  if (token_type != expected_token_type)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+      CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, expected_type, str);
+    }
+
+  if (!ldr_internal_lob_sidecar_loaded)
+    {
+      CHECK_PARSE_ERR (err, ldr_internal_lob_sidecar_load (context->args->object_file), context,
+		       expected_type, str);
+    }
+
+  if (!ldr_internal_lob_sidecar_available)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      CHECK_PARSE_ERR (err, ER_LDR_INTERNAL_LOB_SIDECAR, context, expected_type, str);
+    }
+
+  key.assign (str + 2, len - 2);
+  found = ldr_internal_lob_sidecar.find (key);
+  if (found == ldr_internal_lob_sidecar.end () || found->second.type != token_type)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      CHECK_PARSE_ERR (err, ER_LDR_INTERNAL_LOB_SIDECAR, context, expected_type, str);
+    }
+
+  /* The payload is streamed into the Internal LOB file, never materialized in a DB_VALUE, so the bound is the
+   * storage limit on its byte length -- the check the client/server loader applies too -- not the DB_VALUE LOB
+   * precision, which would refuse a BLOB above 128 MiB that loaddb -C accepts. */
+  if (found->second.data_length > DB_MAX_INTERNAL_LOB_LENGTH)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (expected_type));
+      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, expected_type, str);
+    }
+
+  if (expected_type == DB_TYPE_BLOB)
+    {
+      bit_length = found->second.bit_length;
+    }
+
+  class_oid = WS_OID (context->cls);
+  if (class_oid == NULL || OID_ISNULL (class_oid) || OID_ISTEMP (class_oid))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      CHECK_PARSE_ERR (err, ER_GENERIC_ERROR, context, expected_type, str);
+    }
+
+  /* The resolved locator is assigned through the workspace, whose memory representation drops the
+   * value marker; tell locator force to re-read such records so the heap sink writes a stub. */
+  /* never reset: stays on for the rest of this SA loaddb process */
+  thread_get_thread_entry_info ()->internal_lob_adopts_locators = true;
+
+  stream_ctx.entry = &found->second;
+  stream_ctx.offset = 0;
+  /* Only text payloads are transcoded; BLOB bytes are the value itself. */
+  CHECK_ERR (err,
+	     heap_internal_lob_insert_stream (thread_get_thread_entry_info (), class_oid,
+		 ldr_internal_lob_sidecar_stream_reader, &stream_ctx, found->second.data_length, bit_length,
+		 &locator));
+  ldr_Lob_pending.push_back (locator);
+  /* name the class whose LOB file holds the chain: a row the server routes to a partition moves it there */
+  COPY_OID (&locator.class_oid, class_oid);
+  CHECK_ERR (err, internal_lob_make_adopt_locator_db_value (val, expected_type, locator));
 
 error_exit:
   return err;
 }
 
-/*
- * ldr_str_db_generic -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
+/* the LDR_INTERNAL_LOB_REF setter of BLOB and CLOB attributes */
 static int
-ldr_str_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_internal_lob_ref_db_lob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
+  int err = NO_ERROR;
   DB_VALUE val;
 
-  /* todo: switch this to db_make_string_copy and avoid any possible leaks */
-  db_make_string (&val, str);
-  return ldr_generic (context, &val);
+  CHECK_ERR (err, ldr_internal_lob_ref_make_value (context, str, len, attdesc->att,
+	     TP_DOMAIN_TYPE (attdesc->att->domain), &val));
+  CHECK_ERR (err, ldr_generic (context, &val));
+
+error_exit:
+  db_value_clear (&val);
+  return err;
 }
 
 /*
@@ -2897,9 +4039,8 @@ ldr_bstr_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 
   if (qstr_bit_to_bin (bstring, dest_size, (char *) str, (int) len) != (int) len)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1,
-	      context->attrs[context->next_attr].att->header.name);
-      CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BIT, str);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+      CHECK_PARSE_ERR_QUIET (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BIT, str);
     }
 
   db_make_varbit (&temp, TP_FLOATING_PRECISION_VALUE, bstring, (int) len);
@@ -2909,20 +4050,19 @@ ldr_bstr_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 
   if (domain == NULL)
     {
-      CHECK_PARSE_ERR (err, db_value_domain_init (val, DB_TYPE_BIT, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE), context,
-		       DB_TYPE_BIT, str);
+      CHECK_PARSE_ERR_QUIET (err, db_value_domain_init (val, DB_TYPE_BIT, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE), context,
+			     DB_TYPE_BIT, str);
     }
   else
     {
-      CHECK_PARSE_ERR (err, db_value_domain_init (val, TP_DOMAIN_TYPE (domain), domain->precision, domain->scale),
-		       context, DB_TYPE_BIT, str);
+      CHECK_PARSE_ERR_QUIET (err, db_value_domain_init (val, TP_DOMAIN_TYPE (domain), domain->precision, domain->scale),
+			     context, DB_TYPE_BIT, str);
     }
   domain_ptr = tp_domain_resolve_value (val, &temp_domain);
   if (tp_value_cast (&temp, val, domain_ptr, false))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1,
-	      context->attrs[context->next_attr].att->header.name);
-      CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BIT, str);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+      CHECK_PARSE_ERR_QUIET (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BIT, str);
     }
 
 error_exit:
@@ -2932,23 +4072,59 @@ error_exit:
 }
 
 /*
- * ldr_bstr_db_varbit -
+ * ldr_bstr_db_blob -
  *    return:
  *    context():
  *    str():
  *    len():
  *    att():
+ * Note:
+ *    Internal BLOB is stored inline like a bit string, but it must be built with
+ *    the BLOB primitive (db_make_blob), not by borrowing the VARBIT loader path.
+ *    The identical on-disk layout today is incidental; routing BLOB through the
+ *    VARBIT functions couples the two types and would break if the BLOB storage
+ *    diverges later. The bit literal is parsed into a raw buffer and handed to
+ *    db_make_blob directly.
  */
 static int
-ldr_bstr_db_varbit (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_bstr_db_blob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
-  int err;
+  int err = NO_ERROR;
+  size_t dest_size;
+  char *bstring = NULL;
   DB_VALUE val;
 
-  CHECK_ERR (err, ldr_bstr_elem (context, str, len, &val));
+  db_make_null (&val);
+
+  /* A literal is materialized in a DB_VALUE, whose bit length is an int bounded by the LOB precision. */
+  if (len > (size_t) DB_MAX_LOB_PRECISION)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_BLOB));
+      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_BLOB, str);
+    }
+
+  dest_size = (len + 7) / 8;
+  CHECK_PTR (err, bstring = (char *) db_private_alloc (NULL, dest_size + 1));
+
+  if (qstr_bit_to_bin (bstring, (int) dest_size, (char *) str, (int) len) != (int) len)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+      CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BLOB, str);
+    }
+
+  CHECK_ERR (err, db_make_blob (&val, DB_MAX_LOB_PRECISION, bstring, (int) len));
+
+  /* val takes ownership of this piece of memory */
+  val.need_clear = true;
+  bstring = NULL;
+
   CHECK_ERR (err, ldr_generic (context, &val));
 
 error_exit:
+  if (bstring != NULL)
+    {
+      db_private_free_and_init (NULL, bstring);
+    }
   db_value_clear (&val);
   return err;
 }
@@ -2980,7 +4156,7 @@ ldr_xstr_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
   if (qstr_hex_to_bin (bstring, dest_size, (char *) str, (int) len) != (int) len)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
-      CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BIT, str);
+      CHECK_PARSE_ERR_QUIET (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BIT, str);
     }
 
   db_make_varbit (&temp, TP_FLOATING_PRECISION_VALUE, bstring, (int) len * 4);
@@ -2997,15 +4173,14 @@ ldr_xstr_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
     }
   else
     {
-      CHECK_PARSE_ERR (err, db_value_domain_init (val, TP_DOMAIN_TYPE (domain), domain->precision, domain->scale),
-		       context, DB_TYPE_BIT, str);
+      CHECK_PARSE_ERR_QUIET (err, db_value_domain_init (val, TP_DOMAIN_TYPE (domain), domain->precision, domain->scale),
+			     context, DB_TYPE_BIT, str);
     }
   domain_ptr = tp_domain_resolve_value (val, &temp_domain);
   if (tp_value_cast (&temp, val, domain_ptr, false))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1,
-	      context->attrs[context->next_attr].att->header.name);
-      CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BIT, str);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+      CHECK_PARSE_ERR_QUIET (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BIT, str);
     }
 
 error_exit:
@@ -3020,23 +4195,59 @@ error_exit:
 }
 
 /*
- * ldr_xstr_db_varbit -
+ * ldr_xstr_db_blob -
  *    return:
  *    context():
  *    str():
  *    len():
  *    att():
+ * Note:
+ *    Internal BLOB is stored inline like a bit string, but it must be built with
+ *    the BLOB primitive (db_make_blob), not by borrowing the VARBIT loader path.
+ *    The identical on-disk layout today is incidental; routing BLOB through the
+ *    VARBIT functions couples the two types and would break if the BLOB storage
+ *    diverges later. The hex literal is parsed into a raw buffer and handed to
+ *    db_make_blob directly.
  */
 static int
-ldr_xstr_db_varbit (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_xstr_db_blob (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
-  int err;
+  int err = NO_ERROR;
+  size_t dest_size;
+  char *bstring = NULL;
   DB_VALUE val;
 
-  CHECK_ERR (err, ldr_xstr_elem (context, str, len, &val));
+  db_make_null (&val);
+
+  /* Four bits per hex digit: the bit length len * 4 must stay within the int LOB precision. */
+  if (len > (size_t) DB_MAX_LOB_PRECISION / 4)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_BLOB));
+      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_BLOB, str);
+    }
+
+  dest_size = (len + 1) / 2;
+  CHECK_PTR (err, bstring = (char *) db_private_alloc (NULL, dest_size + 1));
+
+  if (qstr_hex_to_bin (bstring, (int) dest_size, (char *) str, (int) len) != (int) len)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+      CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, DB_TYPE_BLOB, str);
+    }
+
+  CHECK_ERR (err, db_make_blob (&val, DB_MAX_LOB_PRECISION, bstring, (int) len * 4));
+
+  /* val takes ownership of this piece of memory */
+  val.need_clear = true;
+  bstring = NULL;
+
   CHECK_ERR (err, ldr_generic (context, &val));
 
 error_exit:
+  if (bstring != NULL)
+    {
+      db_private_free_and_init (NULL, bstring);
+    }
   db_value_clear (&val);
   return err;
 }
@@ -3062,45 +4273,20 @@ error_exit:
 static int
 ldr_numeric_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 {
-  int precision, scale;
   int err = NO_ERROR;
 
-  precision = (int) len - 1 - (str[0] == '+' || str[0] == '-');
-  scale = (int) len - (int) strcspn (str, ".") - 1;
-
-  if (precision > DB_MAX_NUMERIC_PRECISION)
-    {
-      scale = (scale == 0) ? (DB_MAX_NUMERIC_PRECISION - precision) : scale;
-      precision = DB_MAX_NUMERIC_PRECISION;
-    }
-
-  CHECK_PARSE_ERR (err, db_value_domain_init (val, DB_TYPE_NUMERIC, precision, scale), context, DB_TYPE_NUMERIC, str);
-  if (precision > DB_MAX_FIXED_NUMERIC_PRECISION)
-    {
-      FIXED_TO_FLOAT_NUMERIC (val);
-    }
-  CHECK_PARSE_ERR (err, db_value_put (val, DB_TYPE_C_CHAR, (char *) str, (int) len), context, DB_TYPE_NUMERIC, str);
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_numeric_db_generic -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_numeric_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_numeric_elem (context, str, len, &val));
-  CHECK_ERR (err, ldr_generic (context, &val));
+  // same with to_db_numeric (), which reads no attribute - a %constructor
+  // argument slot has none (att and conv_att are both NULL on it)
+  //
+  // This copy measured the token as if it always had a decimal point: it took one
+  // off the precision for the point and read the scale as len - strcspn (str, ".")
+  // - 1, which is -1 when strcspn () reports no point and returns len. A plain
+  // integer then became NUMERIC(digits - 1, -1) and the last digit was rounded
+  // away - 12345678901234567891 came back 12345678901234567890. INSERT keeps it.
+  // Only a %constructor argument reaches here, and only since integer literals
+  // past BIGINT started arriving as LDR_NUMERIC.
+  CHECK_PARSE_ERR_QUIET (err, cubload::get_elem_conv_func (LDR_NUMERIC) (str, len, NULL, val), context,
+			 DB_TYPE_NUMERIC, str);
 
 error_exit:
   return err;
@@ -3129,11 +4315,15 @@ ldr_double_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *va
   if (str_ptr == str || OR_CHECK_DOUBLE_OVERFLOW (d))
     {
       TP_DOMAIN *domain;
+      DB_TYPE dom_type;
 
       GET_DOMAIN (context, domain);
 
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (TP_DOMAIN_TYPE (domain)));
-      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, TP_DOMAIN_TYPE (domain), str);
+      /* A constructor argument has no domain, so name the literal's own type. */
+      dom_type = (domain != NULL) ? TP_DOMAIN_TYPE (domain) : DB_TYPE_DOUBLE;
+
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (dom_type));
+      CHECK_PARSE_ERR_QUIET (err, ER_IT_DATA_OVERFLOW, context, dom_type, str);
     }
   else
     {
@@ -3155,137 +4345,34 @@ error_exit:
 static int
 ldr_float_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 {
-  double d;
+  float f;
   char *str_ptr;
   int err = NO_ERROR;
 
   val->domain = ldr_float_tmpl.domain;
-  d = strtod (str, &str_ptr);
+
+  /* a FLOAT is read by strtof (): rounding the double that strtod () reads to a float would round twice */
+  f = strtof (str, &str_ptr);
 
   /* The ascii representation should be ok, check for overflow */
 
-  if (str_ptr == str || OR_CHECK_FLOAT_OVERFLOW (d))
+  if (str_ptr == str || OR_CHECK_FLOAT_OVERFLOW (f))
     {
       TP_DOMAIN *domain;
+      DB_TYPE dom_type;
 
       GET_DOMAIN (context, domain);
 
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (TP_DOMAIN_TYPE (domain)));
-      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, TP_DOMAIN_TYPE (domain), str);
+      /* A constructor argument has no domain, so name the literal's own type. */
+      dom_type = (domain != NULL) ? TP_DOMAIN_TYPE (domain) : DB_TYPE_FLOAT;
+
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (dom_type));
+      CHECK_PARSE_ERR_QUIET (err, ER_IT_DATA_OVERFLOW, context, dom_type, str);
     }
   else
     {
-      val->data.f = (float) d;
+      val->data.f = f;
     }
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_real_db_generic -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_real_db_generic (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_double_elem (context, str, len, &val));
-  CHECK_ERR (err, ldr_generic (context, &val));
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_real_db_float -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_real_db_float (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  char *mem;
-  int err;
-  DB_VALUE val;
-  double d;
-  char *str_ptr;
-
-  val.domain = ldr_float_tmpl.domain;
-  d = strtod (str, &str_ptr);
-
-  /* The ascii representation should be ok, check for overflow */
-
-  if (str_ptr == str || OR_CHECK_FLOAT_OVERFLOW (d))
-    {
-      TP_DOMAIN *domain;
-
-      GET_DOMAIN (context, domain);
-
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (TP_DOMAIN_TYPE (domain)));
-      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, TP_DOMAIN_TYPE (domain), str);
-    }
-  else
-    {
-      val.data.f = (float) d;
-    }
-
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_real_db_double -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_real_db_double (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  char *mem;
-  int err;
-  DB_VALUE val;
-  double d;
-  char *str_ptr;
-
-  val.domain = ldr_double_tmpl.domain;
-  d = strtod (str, &str_ptr);
-
-  /* The ascii representation should be ok, check for overflow */
-
-  if (str_ptr == str || OR_CHECK_DOUBLE_OVERFLOW (d))
-    {
-      TP_DOMAIN *domain;
-
-      GET_DOMAIN (context, domain);
-
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (TP_DOMAIN_TYPE (domain)));
-      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, TP_DOMAIN_TYPE (domain), str);
-    }
-  else
-    {
-      val.data.d = d;
-    }
-
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
 
 error_exit:
   return err;
@@ -3313,31 +4400,7 @@ ldr_date_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
   int err = NO_ERROR;
 
   val->domain = ldr_date_tmpl.domain;
-  CHECK_PARSE_ERR (err, db_string_to_date (str, &val->data.date), context, DB_TYPE_DATE, str);
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_date_db_date -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_date_db_date (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  char *mem;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_date_elem (context, str, len, &val));
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
+  CHECK_PARSE_ERR_QUIET (err, db_string_to_date (str, &val->data.date), context, DB_TYPE_DATE, str);
 
 error_exit:
   return err;
@@ -3357,31 +4420,7 @@ ldr_time_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
   int err = NO_ERROR;
 
   val->domain = ldr_time_tmpl.domain;
-  CHECK_PARSE_ERR (err, db_string_to_time (str, &val->data.time), context, DB_TYPE_TIME, str);
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_time_db_time -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_time_db_time (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  char *mem;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_time_elem (context, str, len, &val));
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
+  CHECK_PARSE_ERR_QUIET (err, db_string_to_time (str, &val->data.time), context, DB_TYPE_TIME, str);
 
 error_exit:
   return err;
@@ -3401,31 +4440,7 @@ ldr_timestamp_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE 
   int err = NO_ERROR;
 
   val->domain = ldr_timestamp_tmpl.domain;
-  CHECK_PARSE_ERR (err, db_string_to_timestamp (str, &val->data.utime), context, DB_TYPE_TIMESTAMP, str);
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_timestamp_db_timestamp -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_timestamp_db_timestamp (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  char *mem;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_timestamp_elem (context, str, len, &val));
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
+  CHECK_PARSE_ERR_QUIET (err, db_string_to_timestamp (str, &val->data.utime), context, DB_TYPE_TIMESTAMP, str);
 
 error_exit:
   return err;
@@ -3446,8 +4461,8 @@ ldr_timestamptz_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALU
   bool has_zone;
 
   val->domain = ldr_timestamptz_tmpl.domain;
-  CHECK_PARSE_ERR (err, db_string_to_timestamptz (str, &val->data.timestamptz, &has_zone), context, DB_TYPE_TIMESTAMPTZ,
-		   str);
+  CHECK_PARSE_ERR_QUIET (err, db_string_to_timestamptz (str, &val->data.timestamptz, &has_zone), context,
+			 DB_TYPE_TIMESTAMPTZ, str);
   /* if no zone text, than it is assumed session timezone */
 
 error_exit:
@@ -3468,56 +4483,8 @@ ldr_timestampltz_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VAL
   int err = NO_ERROR;
 
   val->domain = ldr_timestampltz_tmpl.domain;
-  CHECK_PARSE_ERR (err, db_string_to_timestampltz (str, &val->data.utime), context, DB_TYPE_TIMESTAMPLTZ, str);
+  CHECK_PARSE_ERR_QUIET (err, db_string_to_timestampltz (str, &val->data.utime), context, DB_TYPE_TIMESTAMPLTZ, str);
   /* if no zone text, than it is assumed session timezone */
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_timestamptz_db_timestamptz -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_timestamptz_db_timestamptz (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  char *mem;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_timestamptz_elem (context, str, len, &val));
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_timestampltz_db_timestampltz -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_timestampltz_db_timestampltz (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  char *mem;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_timestampltz_elem (context, str, len, &val));
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
 
 error_exit:
   return err;
@@ -3537,31 +4504,7 @@ ldr_datetime_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *
   int err = NO_ERROR;
 
   val->domain = ldr_datetime_tmpl.domain;
-  CHECK_PARSE_ERR (err, db_string_to_datetime (str, &val->data.datetime), context, DB_TYPE_DATETIME, str);
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_datetime_db_datetime -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_datetime_db_datetime (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  char *mem;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_datetime_elem (context, str, len, &val));
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
+  CHECK_PARSE_ERR_QUIET (err, db_string_to_datetime (str, &val->data.datetime), context, DB_TYPE_DATETIME, str);
 
 error_exit:
   return err;
@@ -3582,8 +4525,8 @@ ldr_datetimetz_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE
   bool has_zone;
 
   val->domain = ldr_datetimetz_tmpl.domain;
-  CHECK_PARSE_ERR (err, db_string_to_datetimetz (str, &val->data.datetimetz, &has_zone), context, DB_TYPE_DATETIMETZ,
-		   str);
+  CHECK_PARSE_ERR_QUIET (err, db_string_to_datetimetz (str, &val->data.datetimetz, &has_zone), context,
+			 DB_TYPE_DATETIMETZ, str);
   /* if no zone text, than it is assumed session timezone */
 
 error_exit:
@@ -3604,56 +4547,8 @@ ldr_datetimeltz_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALU
   int err = NO_ERROR;
 
   val->domain = ldr_datetimeltz_tmpl.domain;
-  CHECK_PARSE_ERR (err, db_string_to_datetimeltz (str, &val->data.datetime), context, DB_TYPE_DATETIMELTZ, str);
+  CHECK_PARSE_ERR_QUIET (err, db_string_to_datetimeltz (str, &val->data.datetime), context, DB_TYPE_DATETIMELTZ, str);
   /* if no zone text, than it is assumed session timezone */
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_datetimetz_db_datetimetz -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_datetimetz_db_datetimetz (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  char *mem;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_datetimetz_elem (context, str, len, &val));
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
-
-error_exit:
-  return err;
-}
-
-/*
- * ldr_datetimeltz_db_datetimeltz -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_datetimeltz_db_datetimeltz (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  char *mem;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_datetimeltz_elem (context, str, len, &val));
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
 
 error_exit:
   return err;
@@ -3742,11 +4637,8 @@ ldr_check_date_time_conversion (const char *str, data_type type)
     {
       if (err == ER_DATE_CONVERSION)
 	{
+	  /* Name the token and the type. The caller prints the engine's message. */
 	  ldr_date_time_conversion_error (str, current_type);
-	}
-      else
-	{
-	  display_error (0);
 	}
     }
 
@@ -3778,7 +4670,7 @@ ldr_elo_int_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *v
  *    att():
  */
 static int
-ldr_elo_int_db_elo (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_elo_int_db_elo (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
   /* not implemented. should not be called */
   assert (0);
@@ -3828,13 +4720,13 @@ ldr_elo_ext_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *v
       assert (str[0] == 'B' || str[0] == 'C');
       if (str[0] == 'B')
 	{
-	  type = DB_TYPE_BLOB;
-	  val->domain = ldr_blob_tmpl.domain;
+	  type = DB_TYPE_BFILE;
+	  val->domain = ldr_bfile_tmpl.domain;
 	}
       else
 	{
-	  type = DB_TYPE_CLOB;
-	  val->domain = ldr_clob_tmpl.domain;
+	  type = DB_TYPE_CFILE;
+	  val->domain = ldr_cfile_tmpl.domain;
 	}
 
       /* size */
@@ -3925,62 +4817,6 @@ error_exit:
     {
       display_error (0);
     }
-
-  return err;
-}
-
-/*
- * ldr_elo_ext_db_elo -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_elo_ext_db_elo (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err = NO_ERROR;
-  char *mem;
-  DB_VALUE val;
-  char name_buf[8196];
-  char *name = NULL;
-  size_t new_len;
-
-  db_make_null (&val);
-
-  PARSE_ELO_STR (str, new_len);
-  if (new_len >= 8196)
-    {
-      name = (char *) malloc (new_len);
-
-      if (name == NULL)
-	{
-	  err = ER_LDR_MEMORY_ERROR;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
-	  CHECK_CONTEXT_VALIDITY (context, true);
-	  ldr_abort ();
-	  goto error_exit;
-	}
-    }
-  else
-    {
-      name = &name_buf[0];
-    }
-
-  strncpy (name, str, new_len);
-  name[new_len] = '\0';
-  CHECK_ERR (err, ldr_elo_ext_elem (context, name, new_len, &val));
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  /* No bound bit to be set for a variable length attribute. */
-
-error_exit:
-  if (name != NULL && name != &name_buf[0])
-    {
-      free (name);
-    }
-  db_value_clear (&val);
 
   return err;
 }
@@ -4253,11 +5089,16 @@ find_instance (LDR_CONTEXT *context, DB_OBJECT *class_, OID *oid, int id)
       else
 	{
 	  /* Forward reference */
-	  if ((class_ == context->cls) && (context->inst_num == id))
+	  if ((class_ == context->cls) && (context->inst_num == id) && context->obj != NULL)
 	    {
 	      /*
 	       * We have a reference to the current object being processed.
 	       * Simply use the oid of the object.
+	       *
+	       * context->obj has to be there. On a CONSTRUCTOR line the instance is
+	       * not built until construct_instance () runs at the end of the line, so
+	       * a value converted before that - an argument, say - finds it still NULL
+	       * and the reference has to be left forward like any other.
 	       */
 	      COPY_OID (oid, WS_REAL_OID (context->obj));
 	    }
@@ -4300,6 +5141,17 @@ find_instance (LDR_CONTEXT *context, DB_OBJECT *class_, OID *oid, int id)
 		   * for
 		   */
 		  CHECK_ERR (err, ldr_add_mop_tempoid_map (mop, table, id));
+
+		  /* not counted until its line is read: see ldr_flush_ignored_handler () */
+		  try
+		    {
+		      ldr_Reserved_mops.insert (mop);
+		    }
+		  catch (const std::bad_alloc &)
+		    {
+		      err = ER_OUT_OF_VIRTUAL_MEMORY;
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, sizeof (MOP));
+		    }
 		}
 	    }
 	}
@@ -4343,8 +5195,9 @@ error_exit:
  *    att():
  */
 static int
-ldr_class_oid_db_object (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_class_oid_db_object (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
+  SM_ATTRIBUTE *att = attdesc->att;
   int err = NO_ERROR;
   DB_VALUE val;
   char *mem;
@@ -4357,7 +5210,12 @@ ldr_class_oid_db_object (LDR_CONTEXT *context, const char *str, size_t len, SM_A
    */
   if (att->header.name_space == ID_SHARED_ATTRIBUTE)
     {
-      ldr_generic (context, &val);
+      /*
+       * Take the error. ldr_generic () says nothing of its own now, so dropping what
+       * it returns would lose the failure altogether: err would stay NO_ERROR and
+       * ldr_increment_err_count () below would not count the row either.
+       */
+      CHECK_ERR_QUIET (err, ldr_generic (context, &val));
     }
   else
     {
@@ -4429,8 +5287,9 @@ error_exit:
  *    att():
  */
 static int
-ldr_oid_db_object (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_oid_db_object (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
+  SM_ATTRIBUTE *att = attdesc->att;
   int err = NO_ERROR;
   DB_VALUE val;
   char *mem;
@@ -4457,61 +5316,12 @@ error_exit:
 static int
 ldr_monetary_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 {
-  const unsigned char *p = (const unsigned char *) str;
-  const unsigned char *token = (const unsigned char *) str;
-  char *str_ptr;
-  double amt;
   int err = NO_ERROR;
-  int symbol_size = 0;
-  DB_CURRENCY currency_type = DB_CURRENCY_NULL;
 
-  if (len >= 2
-      && intl_is_currency_symbol ((const char *) p, &currency_type, &symbol_size,
-				  (CURRENCY_CHECK_MODE) (CURRENCY_CHECK_MODE_ESC_ISO | CURRENCY_CHECK_MODE_GRAMMAR)))
-    {
-      token += symbol_size;
-    }
-
-  if (currency_type == DB_CURRENCY_NULL)
-    {
-      currency_type = DB_CURRENCY_DOLLAR;
-    }
-
-  amt = strtod ((const char *) token, &str_ptr);
-
-  if (str == str_ptr || OR_CHECK_DOUBLE_OVERFLOW (amt))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, db_get_type_name (DB_TYPE_MONETARY));
-      CHECK_PARSE_ERR (err, ER_IT_DATA_OVERFLOW, context, DB_TYPE_MONETARY, str);
-    }
-  else
-    {
-      db_make_monetary (val, currency_type, amt);
-    }
-
-error_exit:
-  return (err);
-}
-
-/*
- * ldr_monetary_db_monetary -
- *    return:
- *    context():
- *    str():
- *    len():
- *    att():
- */
-static int
-ldr_monetary_db_monetary (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err;
-  char *mem;
-  DB_VALUE val;
-
-  CHECK_ERR (err, ldr_monetary_elem (context, str, len, &val));
-  mem = context->mobj + att->offset;
-  CHECK_ERR (err, att->domain->type->setmem (mem, att->domain, &val));
-  OBJ_SET_BOUND_BIT (context->mobj, att->storage_order);
+  // same with to_db_monetary(), which reads no attribute - a %constructor
+  // argument slot has none (att and conv_att are both NULL on it)
+  CHECK_PARSE_ERR_QUIET (err, cubload::get_elem_conv_func (LDR_MONETARY) (str, len, NULL, val), context,
+			 DB_TYPE_MONETARY, str);
 
 error_exit:
   return err;
@@ -4544,32 +5354,24 @@ ldr_collection_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE
  *    att():
  */
 static int
-ldr_collection_db_collection (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
+ldr_collection_db_collection (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
+  SM_ATTRIBUTE *att = attdesc->att;
   int err = NO_ERROR;
-  LDR_ATTDESC *attdesc;
 
-  attdesc = &context->attrs[context->next_attr];
-
-  /* Set the approriate action function to deal with collection elements */
-
-  ldr_act = ldr_act_elem;
-
-  if (context->collection == NULL)
+  /*
+   * Which brace this is comes from the token, not from whether a collection happens to
+   * be open: the two are not the same thing, and only the token is always right.
+   * LDR_IS_COLLECTION_OPEN_BRACE () says which it is.
+   */
+  if (LDR_IS_COLLECTION_OPEN_BRACE (str, LDR_COLLECTION))
     {
-      /*
-       * This kind of bites:  we need to avoid advancing the next_attr
-       * counter until we actually hit the closing brace.  Since ldr_act_attr
-       * (which has called this function) will increment the counter
-       * unconditionally, we decrement it here to compensate.  I with there
-       * were a better way of dealing with this.
-       */
-      context->next_attr -= 1;
-
       /*
        * We've just seen the leading brace of a collection, and we need to
        * create the "holding" collection.
        */
+      assert (context->collection == NULL);
+
       context->collection = db_col_create (TP_DOMAIN_TYPE (att->domain), 0, attdesc->collection_domain);
 
       if (context->collection == NULL)
@@ -4590,23 +5392,79 @@ ldr_collection_db_collection (LDR_CONTEXT *context, const char *str, size_t len,
        */
       DB_VALUE tmp;
 
+      if (context->collection == NULL)
+	{
+	  /* Nothing was opened, so there is nothing to assign. */
+	  return NO_ERROR;
+	}
+
       db_make_collection (&tmp, context->collection);
 
       context->collection = NULL;
       context->set_domain = NULL;
 
-      /* We finished dealing with elements of a collection, set the action function to deal with normal attributes. */
+      /* We finished dealing with elements of a collection. */
       if (context->attr_type == LDR_ATTRIBUTE_ANY)
 	{
-	  ldr_act = ldr_act_attr;
 	  err = ldr_generic (context, &tmp);
 	}
       else
 	{
-	  ldr_act = ldr_act_class_attr;
-	  err = ldr_class_attr_db_generic (context, str, len, context->attrs[context->next_attr].att, &tmp);
+	  err = ldr_sink_class_object (context, context->attrs[context->next_attr].att, &tmp);
 	}
     }
+  return err;
+}
+
+/*
+ * ldr_attr_is_listed - check whether the class line lists an attribute
+ *    return: true if listed
+ *    context(in): current context
+ *    att(in): attribute of the current class
+ */
+static bool
+ldr_attr_is_listed (LDR_CONTEXT *context, SM_ATTRIBUTE *att)
+{
+  DB_ATTDESC *db_attdesc;
+  int i;
+
+  for (i = 0; i < context->num_attrs; i++)
+    {
+      db_attdesc = context->attrs[i].attdesc;
+      if (db_attdesc->name_space == att->header.name_space
+	  && intl_identifier_casecmp (db_attdesc->name, att->header.name) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * ldr_null_unlisted_attrs - set every instance attribute the class line does
+ *                           not list to NULL
+ *    return: NO_ERROR if successful, error code otherwise
+ *    context(in/out): context
+ */
+static int
+ldr_null_unlisted_attrs (LDR_CONTEXT *context)
+{
+  int err = NO_ERROR;
+  SM_CLASS *class_;
+  SM_ATTRIBUTE *att;
+
+  CHECK_ERR (err, au_fetch_class (context->cls, &class_, AU_FETCH_READ, AU_SELECT));
+
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (!ldr_attr_is_listed (context, att))
+	{
+	  CHECK_ERR (err, ldr_null_instance_attr (context, att));
+	}
+    }
+
+error_exit:
   return err;
 }
 
@@ -4620,6 +5478,7 @@ ldr_reset_context (LDR_CONTEXT *context)
 {
   int err = NO_ERROR;
   INST_INFO *inst = NULL;
+  bool is_reserved = false;
 
   /*
    * Check that we are not dealing with class attributes, use attribute_type
@@ -4632,9 +5491,10 @@ ldr_reset_context (LDR_CONTEXT *context)
       if (context->table && context->inst_num > -1)
 	{
 	  inst = otable_find (context->table, context->inst_num);
+	  is_reserved = (inst != NULL && (inst->flags & INST_FLAG_RESERVED));
 	}
 
-      if (inst && (inst->flags & INST_FLAG_RESERVED))
+      if (is_reserved)
 	{
 	  /*
 	   * This instance was already referenced and a workspace MOP created.
@@ -4657,7 +5517,8 @@ ldr_reset_context (LDR_CONTEXT *context)
 	}
       else
 	{
-	  context->obj = db_create_internal (context->cls);
+	  /* an object lists the columns it carries; the rest are stored as NULL, not defaulted */
+	  context->obj = db_create_without_defaults (context->cls);
 	  if (context->obj == NULL)
 	    {
 	      err = er_filter_errid (false);
@@ -4676,6 +5537,11 @@ ldr_reset_context (LDR_CONTEXT *context)
 	}
       CHECK_ERR (err,
 		 au_fetch_instance (context->obj, &context->mobj, AU_FETCH_UPDATE, LC_FETCH_MVCC_VERSION, AU_UPDATE));
+      if (is_reserved)
+	{
+	  /* the forward reference created it with defaults */
+	  CHECK_ERR (err, ldr_null_unlisted_attrs (context));
+	}
       ws_pin_instance_and_class (context->obj, &context->obj_pin, &context->class_pin);
       ws_class_has_object_dependencies (context->cls);
     }
@@ -4704,6 +5570,44 @@ ldr_flush (LDR_CONTEXT *context)
 }
 
 /*
+ * ldr_stored_objects - the number of objects created so far less those the server did not store because their
+ *                      flush error was ignored
+ *    return: object count
+ * Note:
+ *    An ignored object is known only after it is flushed, so the count is exact only for objects flushed so far.
+ */
+static int64_t
+ldr_stored_objects (void)
+{
+  return Total_objects - Flush_ignored_objects;
+}
+
+/*
+ * ldr_flush_ignored_handler - called by the flush for each object the server did not store because its error was
+ *                             on the --error-control-file list
+ *    return: void
+ *    mop(in): the object, or NULL when the workspace does not have it any longer
+ * Note:
+ *    A commit flushes every dirty object, also those a forward reference created before their line is read. Those
+ *    are not counted yet, so they are left out. Any other object is one insert_instance () counted, and only the
+ *    instances of the current class are flushed without their class being finished.
+ */
+static void
+ldr_flush_ignored_handler (MOP mop)
+{
+  if (mop != NULL && ldr_Reserved_mops.find (mop) != ldr_Reserved_mops.end ())
+    {
+      return;
+    }
+
+  Flush_ignored_objects++;
+  if (ldr_Current_context != NULL)
+    {
+      ldr_Current_context->flush_ignored++;
+    }
+}
+
+/*
  * check_commit - check interrupt and commit w.r.t. commit period
  *    return: NO_ERROR if successful, error code otherwise
  *    context(in): context
@@ -4729,14 +5633,7 @@ check_commit (LDR_CONTEXT *context)
 	  CHECK_ERR (err, db_abort_transaction ());
 	  display_error_line (-1);
 	  fprintf (stderr, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INTERRUPTED_ABORT));
-	  if (context->args->periodic_commit && Total_objects >= context->args->periodic_commit)
-	    {
-	      committed_instances = Total_objects - (context->args->periodic_commit - context->commit_counter);
-	    }
-	  else
-	    {
-	      committed_instances = 0;
-	    }
+	  committed_instances = Last_committed_objects;
 	}
       else
 	{
@@ -4744,8 +5641,10 @@ check_commit (LDR_CONTEXT *context)
 	    {
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
 	      CHECK_ERR (err, db_commit_transaction ());
+	      ldr_Lob_pending.clear ();
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
-	      committed_instances = Total_objects + 1;
+	      /* The current object is committed but not yet counted */
+	      committed_instances = ldr_stored_objects () + 1;
 	      display_error_line (-1);
 	      fprintf (stderr,
 		       "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INTERRUPTED_COMMIT));
@@ -4775,17 +5674,20 @@ check_commit (LDR_CONTEXT *context)
 	{
 	  if (context->cls != NULL)
 	    {
-	      print_log_msg (context->args->verbose,
+	      print_log_msg (context->args->verbose, "%s",
 			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
 	      CHECK_ERR (err, db_commit_transaction ());
+	      ldr_Lob_pending.clear ();
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
 	      context->commit_counter = context->args->periodic_commit;
+	      /* The current object is committed but not yet counted. Count after the commit flushed the objects. */
+	      Last_committed_objects = ldr_stored_objects () + 1;
 
 	      /* Invoke post commit callback function */
 	      if (ldr_post_commit_handler != NULL)
 		{
-		  (*ldr_post_commit_handler) ((Total_objects + 1));
+		  (*ldr_post_commit_handler) (Last_committed_objects);
 		}
 
 	      /* After a commit we need to ensure that our attributes and attribute descriptors are updated. The commit
@@ -4814,6 +5716,34 @@ error_exit:
  *    context(in/out):
  *    drop_obj(in): if set, delete object also
  */
+/*
+ * ldr_delete_pending_internal_lobs - delete the chains written for rows the load will not store
+ *    context(in): current class context
+ *    from(in): first pending entry to delete; the entries before it stay pending
+ */
+static int
+ldr_delete_pending_internal_lobs (LDR_CONTEXT *context, size_t from)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  OID *class_oid = (context->cls != NULL) ? WS_OID (context->cls) : NULL;
+  VFID lob_vfid = VFID_INITIALIZER;
+  int err = NO_ERROR;
+
+  if (from < ldr_Lob_pending.size () && class_oid != NULL && !OID_ISNULL (class_oid))
+    {
+      err = heap_internal_lob_get_class_vfid (thread_p, class_oid, &lob_vfid);
+      for (size_t i = from; err == NO_ERROR && i < ldr_Lob_pending.size (); i++)
+	{
+	  err = internal_lob_delete (thread_p, lob_vfid, ldr_Lob_pending[i], true);
+	}
+    }
+  if (from < ldr_Lob_pending.size ())
+    {
+      ldr_Lob_pending.resize (from);
+    }
+  return err;
+}
+
 static void
 ldr_restore_pin_and_drop_obj (LDR_CONTEXT *context, bool drop_obj)
 {
@@ -4868,19 +5798,37 @@ ldr_finish_context (LDR_CONTEXT *context)
 	{
 	  if (!context->validation_only)
 	    {
+	      int flush_err;
+
 	      ldr_flush (context);
-	      CHECK_ERR (err, er_errid ());
+	      flush_err = er_errid ();
+	      CHECK_ERR (err, flush_err);
+	      if (flush_err != NO_ERROR)
+		{
+		  /* an ignored flush error drops the rows, as the periodic flush does; a retry would find no chain */
+		  ws_decache_all_instances (context->cls);
+		}
+	      /* All objects of the class are flushed now: leave out those the server did not store */
+	      context->inst_total -= context->flush_ignored;
 	    }
+	  ldr_Lob_pending.clear ();
 	  if (context->args->verbose)
 	    {
+	      /*
+	       * Without the class name on a validation walk. The name is known there now -
+	       * ldr_act_init_context () keeps it so a message can say which class refused a
+	       * line - but this counting line has always come out bare on that walk, and
+	       * callers filter it by that shape.
+	       */
 	      fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INSTANCE_COUNT),
-		       (context->class_name ? context->class_name : ""), context->inst_total);
+		       (!context->validation_only && context->class_name != NULL) ? context->class_name : "",
+		       context->inst_total);
 	    }
 	}
     }
 
-  /* Reset the action function to deal with attributes */
-  ldr_act = ldr_act_attr;
+  /* Reset the mode to deal with attributes */
+  context->act_mode = LDR_ACT_ATTR;
 
 #if defined(CUBRID_DEBUG) || defined(CUBRID_DEBUG_TEST)
   if (err == NO_ERROR)
@@ -4911,6 +5859,29 @@ error_exit:
 }
 
 /*
+ * ldr_count_invalid_class - count a class that cannot take rows, where it is reported
+ *    return: void
+ *    context(in): current context
+ * Note:
+ *    The syntax-checking walk only. The class is said to be wrong once, on its %class
+ *    line, so it counts once there, and its rows do not count again; see
+ *    ldr_invalid_class_counted. The error the lookup left is cleared too: it has been
+ *    said, and left set, process_line () says it a second time on the first row.
+ */
+static void
+ldr_count_invalid_class (LDR_CONTEXT *context)
+{
+  if (!context->validation_only)
+    {
+      return;
+    }
+
+  ldr_increment_err_total ();
+  ldr_invalid_class_counted = true;
+  er_clear ();
+}
+
+/*
  * ldr_act_init_context -
  *    return:
  *    context():
@@ -4927,6 +5898,9 @@ ldr_act_init_context (LDR_CONTEXT *context, const char *class_name, size_t len)
 
   er_clear ();
 
+  /* A new class: its rows have not been counted yet. */
+  ldr_invalid_class_counted = false;
+
   err = ldr_finish_context (context);
   if (err != NO_ERROR)
     {
@@ -4939,7 +5913,6 @@ ldr_act_init_context (LDR_CONTEXT *context, const char *class_name, size_t len)
       int len = 0, sub_len = 0;
 
       len = STATIC_CAST (int, strlen (class_name));
-      sub_len = len;
 
       dot = strchr (class_name, '.');
       if (dot)
@@ -4959,14 +5932,14 @@ ldr_act_init_context (LDR_CONTEXT *context, const char *class_name, size_t len)
 						     LOADDB_MSG_EXCEED_MAX_USER_LEN),
 				     DB_MAX_USER_LENGTH - 1);
 	      CHECK_CONTEXT_VALIDITY (context, true);
+	      ldr_count_invalid_class (context);
 	      ldr_abort ();
 	      goto error_exit;
 	    }
-
-	  /* class name of user specified name */
-	  sub_len = STATIC_CAST (int, strlen (dot + 1));
 	}
 
+      /* class name, without the user name: it is stored in lower case, which can be longer than the name as typed */
+      sub_len = intl_identifier_lower_string_size (dot != NULL ? dot + 1 : class_name);
       if (sub_len >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH)
 	{
 	  display_error_line (0);
@@ -4974,6 +5947,7 @@ ldr_act_init_context (LDR_CONTEXT *context, const char *class_name, size_t len)
 						 LOADDB_MSG_EXCEED_MAX_LEN),
 				 DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH - 1);
 	  CHECK_CONTEXT_VALIDITY (context, true);
+	  ldr_count_invalid_class (context);
 	  ldr_abort ();
 	  goto error_exit;
 	}
@@ -4984,30 +5958,40 @@ ldr_act_init_context (LDR_CONTEXT *context, const char *class_name, size_t len)
 	  display_error_line (0);
 	  fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_UNKNOWN_CLASS),
 		   class_name);
+	  if (context->validation_only && er_errid () != NO_ERROR && er_errid () != ER_LC_UNKNOWN_CLASSNAME)
+	    {
+	      /* The lookup failed for a reason of its own; the message above does not say it. */
+	      display_error (0);
+	    }
+	  CHECK_CONTEXT_VALIDITY (context, true);
+	  ldr_count_invalid_class (context);
+	  ldr_abort ();
+	  goto error_exit;
+	}
+      /*
+       * Cache the class name. This will be used if we have a periodic
+       * commit and need to refresh the class
+       * This is a temporary fix, we will have to cache all the class
+       * names that we deal with, and refetch the classes and locks
+       * after a periodic commit.
+       *
+       * A validation run keeps it too. It resolves no class object, so this is the
+       * only name it has to put in a message.
+       */
+      context->class_name = (char *) malloc (len + 1);
+      if (context->class_name == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_MEMORY_ERROR, 0);
 	  CHECK_CONTEXT_VALIDITY (context, true);
 	  ldr_abort ();
 	  goto error_exit;
 	}
+      memcpy (context->class_name, class_name, len);
+      context->class_name[len] = '\0';
+
       if (!context->validation_only)
 	{
 	  context->cls = class_mop;
-	  /*
-	   * Cache the class name. This will be used if we have a periodic
-	   * commit and need to refresh the class
-	   * This is a temporary fix, we will have to cache all the class
-	   * names that we deal with, and refetch the classes and locks
-	   * after a periodic commit.
-	   */
-	  context->class_name = (char *) malloc (len + 1);
-	  if (context->class_name == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_MEMORY_ERROR, 0);
-	      CHECK_CONTEXT_VALIDITY (context, true);
-	      ldr_abort ();
-	      goto error_exit;
-	    }
-	  memcpy (context->class_name, class_name, len);
-	  context->class_name[len] = '\0';
 
 	  if (is_internal_class (context->cls))
 	    {
@@ -5065,8 +6049,6 @@ static int
 ldr_act_check_missing_non_null_attrs (LDR_CONTEXT *context)
 {
   int err = NO_ERROR;
-  int i;
-  DB_ATTDESC *db_attdesc;
   SM_CLASS *class_;
   SM_ATTRIBUTE *att;
 
@@ -5107,27 +6089,13 @@ ldr_act_check_missing_non_null_attrs (LDR_CONTEXT *context)
 
   for (; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
     {
-      if (att->flags & SM_ATTFLAG_NON_NULL)
+      if ((att->flags & SM_ATTFLAG_NON_NULL) && !ldr_attr_is_listed (context, att))
 	{
-	  for (i = 0; i < context->num_attrs; i++)
-	    {
-	      db_attdesc = context->attrs[i].attdesc;
-	      if (db_attdesc->name_space == att->header.name_space
-		  && intl_identifier_casecmp (db_attdesc->name, att->header.name) == 0)
-		{
-		  break;
-		}
-	    }
+	  char class_attr[DB_MAX_IDENTIFIER_LENGTH * 2];
 
-	  /* not found */
-	  if (i >= context->num_attrs)
-	    {
-	      char class_attr[DB_MAX_IDENTIFIER_LENGTH * 2];
-
-	      snprintf (class_attr, DB_MAX_IDENTIFIER_LENGTH * 2, "%s.%s", context->class_name, att->header.name);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_ATTRIBUTE_CANT_BE_NULL, 1, class_attr);
-	      CHECK_ERR (err, ER_OBJ_ATTRIBUTE_CANT_BE_NULL);
-	    }
+	  snprintf (class_attr, DB_MAX_IDENTIFIER_LENGTH * 2, "%s.%s", context->class_name, att->header.name);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_ATTRIBUTE_CANT_BE_NULL, 1, class_attr);
+	  CHECK_ERR (err, ER_OBJ_ATTRIBUTE_CANT_BE_NULL);
 	}
     }
 
@@ -5138,6 +6106,69 @@ error_exit:
       ldr_abort ();
     }
   return err;
+}
+
+/*
+ * ldr_store_convert - this slot converts the token and names it when that fails
+ *    attdesc(out): descriptor being built
+ *    slot(in): the parser type this applies to
+ *    direct(in): the instance image can take the value as it is
+ *    bound_bit(in): for a direct store, whether the attribute carries a bound bit
+ * Note:
+ *    The conversion is whatever the shared table holds for this slot and the
+ *    attribute's domain: a parse as the attribute's own type where the two agree -
+ *    LDR_DATE on a DATE column - and a parse into the literal's natural type followed
+ *    by the engine's cast everywhere else.
+ *
+ *    What this says, and ldr_store_cast () does not, is that a failure names the value
+ *    and the attribute. The file said "this is a time" and the attribute is a time, so
+ *    the token is worth naming.
+ */
+static void
+ldr_store_convert (LDR_ATTDESC *attdesc, data_type slot, bool direct, bool bound_bit)
+{
+  attdesc->store[slot].handler = NULL;
+  attdesc->store[slot].name_attr = true;
+  attdesc->store[slot].direct = direct;
+  attdesc->store[slot].bound_bit = bound_bit;
+}
+
+/*
+ * ldr_store_cast - this slot casts the token from another type, then stores
+ *    attdesc(out): descriptor being built
+ *    slot(in): the parser type this applies to
+ *    direct(in): the instance image can take the value as it is
+ *    bound_bit(in): for a direct store, whether the attribute carries a bound bit
+ * Note:
+ *    Same conversion, different failure. The token is a literal of one type
+ *    standing in for another - a quoted string in a date column, say - which
+ *    loaddb accepts the way INSERT does. When it does not fit, nothing was
+ *    parsed as the attribute's type, so there is nothing to name beyond the
+ *    domain conflict the caller already reports.
+ */
+static void
+ldr_store_cast (LDR_ATTDESC *attdesc, data_type slot, bool direct, bool bound_bit)
+{
+  ldr_store_convert (attdesc, slot, direct, bound_bit);
+  attdesc->store[slot].name_attr = false;
+}
+
+/*
+ * ldr_store_handler - this slot is not "convert, then store"
+ *    attdesc(out): descriptor being built
+ *    slot(in): the parser type this applies to
+ *    handler(in): what to call instead
+ * Note:
+ *    name_attr is cleared. A %constructor line converts by the slot's own type without
+ *    going through the handler, and this slot holds one because the token is not a value
+ *    of the attribute's type - a collection, a reference, or a type the class refuses. A
+ *    failure there has nothing to name beyond the domain conflict the caller reports.
+ */
+static void
+ldr_store_handler (LDR_ATTDESC *attdesc, data_type slot, LDR_SETTER handler)
+{
+  attdesc->store[slot].handler = handler;
+  attdesc->store[slot].name_attr = false;
 }
 
 /*
@@ -5156,8 +6187,6 @@ ldr_act_add_attr (LDR_CONTEXT *context, const char *attr_name, size_t len)
   int err = NO_ERROR;
   int i, n;
   LDR_ATTDESC *attdesc, *attrs_old;
-  SM_CLASS *class_;
-  SM_COMPONENT **comp_ptr = NULL;
 
   CHECK_SKIP ();
   RETURN_IF_NOT_VALID (context);
@@ -5183,9 +6212,8 @@ ldr_act_add_attr (LDR_CONTEXT *context, const char *attr_name, size_t len)
 
   attdesc->attdesc = NULL;
   attdesc->att = NULL;
-  attdesc->parser_str_len = 0;
-  attdesc->parser_buf_len = 0;
-  attdesc->parser_str = NULL;
+  attdesc->conv_att = NULL;
+  db_make_null (&attdesc->ctor_val);
   attdesc->ref_class = NULL;
   attdesc->collection_domain = NULL;
 
@@ -5195,7 +6223,7 @@ ldr_act_add_attr (LDR_CONTEXT *context, const char *attr_name, size_t len)
    */
   for (i = 0; i < NUM_LDR_TYPES; i++)
     {
-      attdesc->setter[i] = &ldr_ignore;
+      ldr_store_handler (attdesc, (data_type) i, &ldr_ignore);
     }
 
   if (context->constructor)
@@ -5220,9 +6248,7 @@ ldr_act_add_attr (LDR_CONTEXT *context, const char *attr_name, size_t len)
   CHECK_ERR (err,
 	     db_get_attribute_descriptor (context->cls, attr_name, context->attr_type == LDR_ATTRIBUTE_CLASS, true,
 					  &attdesc->attdesc));
-  comp_ptr = (SM_COMPONENT **) (&attdesc->att);
-  CHECK_ERR (err, sm_get_descriptor_component (context->cls, attdesc->attdesc, 1,	/* for update */
-	     &class_, comp_ptr));
+  CHECK_ERR (err, ldr_fetch_att (context, attdesc));
 
   context->num_attrs += 1;
 
@@ -5239,7 +6265,7 @@ ldr_act_add_attr (LDR_CONTEXT *context, const char *attr_name, size_t len)
        */
       if (TP_IS_SET_TYPE (TP_DOMAIN_TYPE (attdesc->att->domain)))
 	{
-	  attdesc->setter[LDR_COLLECTION] = &ldr_collection_db_collection;
+	  ldr_store_handler (attdesc, LDR_COLLECTION, &ldr_collection_db_collection);
 	  CHECK_ERR (err, select_set_domain (context, attdesc->att->domain, & (attdesc->collection_domain)));
 	}
       if (context->attr_type == LDR_ATTRIBUTE_SHARED)
@@ -5272,136 +6298,147 @@ ldr_act_add_attr (LDR_CONTEXT *context, const char *attr_name, size_t len)
    */
   for (i = 0; i < NUM_LDR_TYPES; i++)
     {
-      attdesc->setter[i] = &ldr_mismatch;
+      ldr_store_handler (attdesc, (data_type) i, &ldr_mismatch);
     }
 
-  attdesc->setter[LDR_NULL] = &ldr_null_db_generic;
-  attdesc->setter[LDR_INT] = &ldr_int_db_generic;
-  attdesc->setter[LDR_NUMERIC] = &ldr_numeric_db_generic;
-  attdesc->setter[LDR_DOUBLE] = &ldr_real_db_generic;
-  attdesc->setter[LDR_FLOAT] = &ldr_real_db_generic;
+  /*
+   * Allow loaddb to support the typecasts implicitly permitted by INSERT, ensuring
+   * identical results between INSERT and loaddb.
+   * These literal kinds are converted to their natural type and cast to the column's by
+   * fallback_convert (), through the engine's own tp_value_cast () and in the coercion
+   * mode check_att_domain () picks. The object template is handed a value already in
+   * the attribute's domain, so it has nothing left to coerce.
+   */
+  ldr_store_handler (attdesc, LDR_NULL, &ldr_null_db_generic);
+  ldr_store_convert (attdesc, LDR_INT, false, false);
+  ldr_store_convert (attdesc, LDR_NUMERIC, false, false);
+  ldr_store_convert (attdesc, LDR_DOUBLE, false, false);
+  ldr_store_convert (attdesc, LDR_FLOAT, false, false);
 
   /*
-   * These two system object setters are setup to return an
-   * appropriate error message to the user.
+   * A typed literal standing in for another domain is a cast, not a parse, so it is
+   * quiet the way LDR_STR below is. The domain cases further down overwrite the slot
+   * that really does parse the token - LDR_DATE on a DATE column, and so on - and those
+   * keep naming the value and the attribute when they fail.
    */
+  ldr_store_cast (attdesc, LDR_DATE, false, false);
+  ldr_store_cast (attdesc, LDR_TIME, false, false);
+  ldr_store_cast (attdesc, LDR_TIMESTAMP, false, false);
+  ldr_store_cast (attdesc, LDR_TIMESTAMPLTZ, false, false);
+  ldr_store_cast (attdesc, LDR_TIMESTAMPTZ, false, false);
+  ldr_store_cast (attdesc, LDR_DATETIME, false, false);
+  ldr_store_cast (attdesc, LDR_DATETIMELTZ, false, false);
+  ldr_store_cast (attdesc, LDR_DATETIMETZ, false, false);
+  ldr_store_cast (attdesc, LDR_BSTR, false, false);
+  ldr_store_cast (attdesc, LDR_XSTR, false, false);
+  ldr_store_cast (attdesc, LDR_MONETARY, false, false);
 
-  attdesc->setter[LDR_SYS_USER] = &ldr_sys_user_db_generic;
-  attdesc->setter[LDR_SYS_CLASS] = &ldr_sys_class_db_generic;
+  /* To behave identically to CS mode, let an unspecified domain take a string as a cast, not a mismatch */
+  ldr_store_cast (attdesc, LDR_STR, false, false);
 
   switch (TP_DOMAIN_TYPE (attdesc->att->domain))
     {
     case DB_TYPE_CHAR:
-      attdesc->setter[LDR_STR] = &ldr_str_db_char;
-      break;
-
     case DB_TYPE_VARCHAR:
-      attdesc->setter[LDR_STR] = &ldr_str_db_varchar;
+      ldr_store_convert (attdesc, LDR_STR, true, false);
       break;
 
     case DB_TYPE_BIGINT:
-      attdesc->setter[LDR_INT] = &ldr_int_db_bigint;
-      break;
-
     case DB_TYPE_INTEGER:
-      attdesc->setter[LDR_INT] = &ldr_int_db_int;
-      break;
-
     case DB_TYPE_SHORT:
-      attdesc->setter[LDR_INT] = &ldr_int_db_short;
+      ldr_store_convert (attdesc, LDR_INT, true, true);
       break;
 
     case DB_TYPE_FLOAT:
-      attdesc->setter[LDR_INT] = &ldr_real_db_float;
-      attdesc->setter[LDR_NUMERIC] = &ldr_real_db_float;
-      attdesc->setter[LDR_DOUBLE] = &ldr_real_db_float;
-      attdesc->setter[LDR_FLOAT] = &ldr_real_db_float;
-      break;
-
     case DB_TYPE_DOUBLE:
-      attdesc->setter[LDR_INT] = &ldr_real_db_double;
-      attdesc->setter[LDR_NUMERIC] = &ldr_real_db_double;
-      attdesc->setter[LDR_DOUBLE] = &ldr_real_db_double;
-      attdesc->setter[LDR_FLOAT] = &ldr_real_db_double;
+      ldr_store_convert (attdesc, LDR_INT, true, true);
+      ldr_store_convert (attdesc, LDR_NUMERIC, true, true);
+      ldr_store_convert (attdesc, LDR_DOUBLE, true, true);
+      ldr_store_convert (attdesc, LDR_FLOAT, true, true);
       break;
 
     case DB_TYPE_NUMERIC:
-      attdesc->setter[LDR_INT] = &ldr_int_db_generic;
-      attdesc->setter[LDR_NUMERIC] = &ldr_numeric_db_generic;
-      attdesc->setter[LDR_DOUBLE] = &ldr_real_db_generic;
-      attdesc->setter[LDR_FLOAT] = &ldr_real_db_generic;
+      ldr_store_convert (attdesc, LDR_INT, false, false);
+      ldr_store_convert (attdesc, LDR_NUMERIC, false, false);
+      ldr_store_convert (attdesc, LDR_DOUBLE, false, false);
+      ldr_store_convert (attdesc, LDR_FLOAT, false, false);
       break;
 
     case DB_TYPE_DATE:
-      attdesc->setter[LDR_STR] = &ldr_str_db_generic;
-      attdesc->setter[LDR_DATE] = &ldr_date_db_date;
+      ldr_store_convert (attdesc, LDR_DATE, true, true);
       break;
 
     case DB_TYPE_TIME:
-      attdesc->setter[LDR_STR] = &ldr_str_db_generic;
-      attdesc->setter[LDR_TIME] = &ldr_time_db_time;
+      ldr_store_convert (attdesc, LDR_TIME, true, true);
       break;
 
     case DB_TYPE_TIMESTAMP:
-      attdesc->setter[LDR_STR] = &ldr_str_db_generic;
-      attdesc->setter[LDR_TIMESTAMP] = &ldr_timestamp_db_timestamp;
+      ldr_store_convert (attdesc, LDR_TIMESTAMP, true, true);
       break;
 
     case DB_TYPE_TIMESTAMPLTZ:
-      attdesc->setter[LDR_STR] = &ldr_str_db_generic;
-      attdesc->setter[LDR_TIMESTAMPLTZ] = &ldr_timestampltz_db_timestampltz;
+      ldr_store_convert (attdesc, LDR_TIMESTAMPLTZ, true, true);
       break;
 
     case DB_TYPE_TIMESTAMPTZ:
-      attdesc->setter[LDR_STR] = &ldr_str_db_generic;
-      attdesc->setter[LDR_TIMESTAMPTZ] = &ldr_timestamptz_db_timestamptz;
+      ldr_store_convert (attdesc, LDR_TIMESTAMPTZ, true, true);
       break;
 
     case DB_TYPE_DATETIME:
-      attdesc->setter[LDR_STR] = &ldr_str_db_generic;
-      attdesc->setter[LDR_DATETIME] = &ldr_datetime_db_datetime;
+      ldr_store_convert (attdesc, LDR_DATETIME, true, true);
       break;
 
     case DB_TYPE_DATETIMELTZ:
-      attdesc->setter[LDR_STR] = &ldr_str_db_generic;
-      attdesc->setter[LDR_DATETIMELTZ] = &ldr_datetimeltz_db_datetimeltz;
+      ldr_store_convert (attdesc, LDR_DATETIMELTZ, true, true);
       break;
 
     case DB_TYPE_DATETIMETZ:
-      attdesc->setter[LDR_STR] = &ldr_str_db_generic;
-      attdesc->setter[LDR_DATETIMETZ] = &ldr_datetimetz_db_datetimetz;
+      ldr_store_convert (attdesc, LDR_DATETIMETZ, true, true);
       break;
 
     case DB_TYPE_SET:
     case DB_TYPE_MULTISET:
     case DB_TYPE_SEQUENCE:
-      attdesc->setter[LDR_COLLECTION] = &ldr_collection_db_collection;
+      ldr_store_handler (attdesc, LDR_COLLECTION, &ldr_collection_db_collection);
       CHECK_ERR (err, select_set_domain (context, attdesc->att->domain, & (attdesc->collection_domain)));
       break;
 
     case DB_TYPE_OBJECT:
     case DB_TYPE_VOBJ:
-      attdesc->setter[LDR_CLASS_OID] = &ldr_class_oid_db_object;
-      attdesc->setter[LDR_OID] = &ldr_oid_db_object;
+      ldr_store_handler (attdesc, LDR_CLASS_OID, &ldr_class_oid_db_object);
+      ldr_store_handler (attdesc, LDR_OID, &ldr_oid_db_object);
       break;
 
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
-      attdesc->setter[LDR_BSTR] = &ldr_bstr_db_varbit;
-      attdesc->setter[LDR_XSTR] = &ldr_xstr_db_varbit;
+      ldr_store_convert (attdesc, LDR_BSTR, false, false);
+      ldr_store_convert (attdesc, LDR_XSTR, false, false);
       break;
 
     case DB_TYPE_BLOB:
+      ldr_store_handler (attdesc, LDR_BSTR, &ldr_bstr_db_blob);
+      ldr_store_handler (attdesc, LDR_XSTR, &ldr_xstr_db_blob);
+      ldr_store_handler (attdesc, LDR_INTERNAL_LOB_REF, &ldr_internal_lob_ref_db_lob);
+      break;
+
     case DB_TYPE_CLOB:
-      attdesc->setter[LDR_ELO_EXT] = &ldr_elo_ext_db_elo;
-      attdesc->setter[LDR_ELO_INT] = &ldr_elo_int_db_elo;
+      ldr_store_handler (attdesc, LDR_STR, &ldr_str_db_clob);
+      ldr_store_handler (attdesc, LDR_INTERNAL_LOB_REF, &ldr_internal_lob_ref_db_lob);
+      break;
+
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
+      ldr_store_cast (attdesc, LDR_ELO_EXT, true, false);
+      ldr_store_handler (attdesc, LDR_ELO_INT, &ldr_elo_int_db_elo);
       break;
 
     case DB_TYPE_MONETARY:
-      attdesc->setter[LDR_MONETARY] = &ldr_monetary_db_monetary;
+      ldr_store_convert (attdesc, LDR_MONETARY, true, true);
       break;
+
     case DB_TYPE_JSON:
-      attdesc->setter[LDR_STR] = &ldr_json_db_json;
+      // Should be ldr_store_cast (attdesc, LDR_STR, false, false);
+      // However, since it is already the default, we leave this trace as a comment.
       break;
 
     default:
@@ -5436,8 +6473,6 @@ ldr_refresh_attrs (LDR_CONTEXT *context)
   DB_ATTDESC *db_attdesc;
   LDR_ATTDESC *attdesc;
   int i;
-  SM_CLASS *class_;
-  SM_COMPONENT **comp_ptr = NULL;
 
   context->cls = ldr_find_class (context->class_name);
   if (context->cls == NULL)
@@ -5456,9 +6491,7 @@ ldr_refresh_attrs (LDR_CONTEXT *context)
       db_free_attribute_descriptor (attdesc->attdesc);
       attdesc->attdesc = db_attdesc;
       /* Get refreshed attribute */
-      comp_ptr = (SM_COMPONENT **) & attdesc->att;
-      CHECK_ERR (err, sm_get_descriptor_component (context->cls, attdesc->attdesc, 1,	/* for update */
-		 &class_, comp_ptr));
+      CHECK_ERR (err, ldr_fetch_att (context, attdesc));
     }
 
 error_exit:
@@ -5484,8 +6517,8 @@ ldr_act_restrict_attributes (LDR_CONTEXT *context, attribute_type type)
 
   if (!context->validation_only)
     {
-      /* Set the appropriate functions to handle class attributes */
-      ldr_act = ldr_act_class_attr;
+      /* Set the appropriate mode to handle class attributes */
+      context->act_mode = LDR_ACT_CLASS_ATTR;
     }
 }
 
@@ -5600,6 +6633,11 @@ insert_instance (LDR_CONTEXT *context)
 	    }
 	  if (!err)
 	    {
+	      if (!ldr_Reserved_mops.empty ())
+		{
+		  /* a forward reference created this object: it is counted from now on */
+		  ldr_Reserved_mops.erase (context->obj);
+		}
 	      context->obj = NULL;
 	      context->table->total_inserts++;
 	      err = check_commit (context);
@@ -5638,30 +6676,30 @@ error_exit:
 /*
  * construct_instance - called to insert an instance using the current
  * constructor method.
- *    return: object pointer
+ *    return: NO_ERROR if successful, error code otherwise
  *    context(in/out):
+ *    obj_ptr(out): the constructed instance, NULL on failure
  * Note:
- *    This simulates the token parsing here.
+ *    Nothing is parsed here. ldr_act_meth () converted every token on the line as it
+ *    arrived and left the values in the slots; this hands the argument slots to the
+ *    method and writes the attribute slots into the object it returns.
  */
-static MOP
-construct_instance (LDR_CONTEXT *context)
+static int
+construct_instance (LDR_CONTEXT *context, MOP *obj_ptr)
 {
   DB_VALUE *meth_args[LDR_MAX_ARGS + 1];
   DB_VALUE retval;
   int err = NO_ERROR;
   MOP obj = NULL;
-  DB_VALUE vals[LDR_MAX_ARGS];
   int i, a;
   LDR_ATTDESC *attdesc;
-  SM_CLASS *class_;
-  SM_COMPONENT **comp_ptr = NULL;
 
-  for (i = 0, a = context->arg_index; i < context->arg_count && err == NO_ERROR && i < (int) LDR_MAX_ARGS; i++, a++)
+  *obj_ptr = NULL;
+
+  /* ldr_act_meth () already converted every token on this line. */
+  for (i = 0, a = context->arg_index; i < context->arg_count && i < (int) LDR_MAX_ARGS; i++, a++)
     {
-      err =
-	      (* (elem_converter[context->attrs[a].parser_type])) (context, context->attrs[a].parser_str,
-		  context->attrs[a].parser_str_len, &vals[i]);
-      meth_args[i] = & (vals[i]);
+      meth_args[i] = &context->attrs[a].ctor_val;
     }
 
   meth_args[i] = NULL;
@@ -5680,18 +6718,15 @@ construct_instance (LDR_CONTEXT *context)
 	}
 
       /* now we have to initialize the instance with the supplied values */
-      for (context->next_attr = 0; context->next_attr < context->arg_index && !err; context->next_attr++)
+      for (context->next_attr = 0; context->next_attr < context->arg_index && err == NO_ERROR; context->next_attr++)
 	{
 	  attdesc = &context->attrs[context->next_attr];
 
-	  comp_ptr = (SM_COMPONENT **) & attdesc->att;
-	  err = sm_get_descriptor_component (context->cls, attdesc->attdesc, 1, &class_, comp_ptr);
+	  err = ldr_fetch_att (context, attdesc);
 
-	  if (!err)
+	  if (err == NO_ERROR)
 	    {
-	      err =
-		      (* (attdesc->setter[attdesc->parser_type])) (context, attdesc->parser_str, attdesc->parser_str_len,
-			  attdesc->att);
+	      err = ldr_generic (context, &attdesc->ctor_val);
 	    }
 	}
     }
@@ -5702,7 +6737,9 @@ construct_instance (LDR_CONTEXT *context)
     }
 
 error_exit:
-  return context->obj;
+  *obj_ptr = (err == NO_ERROR) ? context->obj : NULL;
+
+  return err;
 }
 
 /*
@@ -5722,27 +6759,82 @@ insert_meth_instance (LDR_CONTEXT *context)
     {
       if (context->constructor != NULL)
 	{
-	  CHECK_PTR (err, real_obj = construct_instance (context));
-	  if (real_obj == NULL)
+	  /*
+	   * A forward reference has already made an object for this instance number, and a
+	   * constructor cannot fill an object it did not make. Find that out before the
+	   * constructor runs: when --error-control-file ignores the error, the line is to be
+	   * skipped, and the constructor would have made an object nobody asked for.
+	   */
+	  if (context->inst_num >= 0)
 	    {
-	      CHECK_ERR (err, er_errid ());
-	    }
-	  else
-	    {
-	      ws_release_instance (real_obj);
 	      inst = otable_find (context->table, context->inst_num);
-	      if (inst == NULL || ! (inst->flags & INST_FLAG_RESERVED))
-		{
-		  CHECK_ERR (err, otable_insert (context->table, WS_OID (real_obj), context->inst_num));
-		  CHECK_PTR (err, inst = otable_find (context->table, context->inst_num));
-		  CHECK_ERR (err, ldr_add_mop_tempoid_map (real_obj, context->table, context->inst_num));
-		}
-	      else
+	      if (inst != NULL && (inst->flags & INST_FLAG_RESERVED))
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_FORWARD_CONSTRUCTOR, 0);
 		  CHECK_ERR (err, ER_LDR_FORWARD_CONSTRUCTOR);
 		}
 	    }
+
+	  if (!skip_current_instance)
+	    {
+	      CHECK_ERR (err, construct_instance (context, &real_obj));
+	    }
+
+	  if (skip_current_instance)
+	    {
+	      /* An error --error-control-file ignores: drop whatever the constructor made, and count nothing. */
+	      ldr_restore_pin_and_drop_obj (context, true);
+	      goto error_exit;
+	    }
+
+	  CHECK_PTR (err, real_obj);
+
+	  /*
+	   * construct_instance () pinned the instance, but finish_line () had
+	   * already restored the pin for this line before calling us. Restore it
+	   * here so the instance can be flushed and culled like any other.
+	   */
+	  ws_restore_pin (real_obj, context->obj_pin, context->class_pin);
+	  ws_release_instance (real_obj);
+
+	  /*
+	   * Note : instances without ids are not inserted in the object table as
+	   * there can not be referenced from the load file.
+	   */
+	  if (context->inst_num >= 0)
+	    {
+	      /*
+	       * The object table and the tempoid map are the loader's own bookkeeping, and
+	       * neither has a way to take an entry back out. Do not put these through the
+	       * error filter: an --error-control-file naming the memory error they can fail
+	       * with would drop the object while its entries stayed, and the next forward
+	       * reference to this instance number would find one that is gone. A failure
+	       * here ends the load, as the otable_find () between them already does.
+	       *
+	       * The line's own errors are all behind us - the forward reference above and
+	       * whatever construct_instance () reported - and both were answered before the
+	       * object reached the table.
+	       */
+	      err = otable_insert (context->table, WS_OID (real_obj), context->inst_num);
+	      if (err != NO_ERROR)
+		{
+		  display_error (0);
+		  goto error_exit;
+		}
+
+	      CHECK_PTR (err, inst = otable_find (context->table, context->inst_num));
+
+	      err = ldr_add_mop_tempoid_map (real_obj, context->table, context->inst_num);
+	      if (err != NO_ERROR)
+		{
+		  display_error (0);
+		  goto error_exit;
+		}
+	    }
+
+	  context->obj = NULL;
+	  context->table->total_inserts++;
+	  err = check_commit (context);
 	}
       else
 	{
@@ -5750,7 +6842,7 @@ insert_meth_instance (LDR_CONTEXT *context)
 	}
     }
 
-  if (err)
+  if (err != NO_ERROR)
     {
       ldr_internal_error (context);
     }
@@ -5800,9 +6892,9 @@ ldr_act_set_constructor (LDR_CONTEXT *context, const char *name)
     {
       context->arg_index = context->num_attrs;
 
-      /* setup the appropriate constructor handling functions */
+      /* setup the appropriate constructor handling mode */
 
-      ldr_act = ldr_act_meth;
+      context->act_mode = LDR_ACT_METH;
       goto error_exit;
     }
 
@@ -5821,9 +6913,9 @@ ldr_act_set_constructor (LDR_CONTEXT *context, const char *name)
 	  context->constructor = meth;
 	  context->arg_index = context->num_attrs;
 
-	  /* setup the appropriate constructor handling functions */
+	  /* setup the appropriate constructor handling mode */
 
-	  ldr_act = ldr_act_meth;
+	  context->act_mode = LDR_ACT_METH;
 	}
     }
 
@@ -5991,6 +7083,24 @@ invalid_class_id_error (LDR_CONTEXT *context, int id)
 }
 
 /*
+ * ldr_ref_slot_exists - Whether attrs[next_attr] is there for an instance reference.
+ *    return: true if next_attr names an allocated descriptor
+ *    context(in): context
+ * Note:
+ *    attrs holds exactly num_attrs + arg_count descriptors. A reference that comes
+ *    after the last one belongs to a row with too many values: next_attr has run past
+ *    the end, and keeps running for each further value because an overflow no longer
+ *    invalidates the context. The reference is resolved before ldr_act_attr () sees the
+ *    value, so the setters below must not reach for the slot. ldr_act_attr () reports
+ *    the overflow and finish_line () refuses the row.
+ */
+static bool
+ldr_ref_slot_exists (const LDR_CONTEXT *context)
+{
+  return context->next_attr < context->num_attrs + context->arg_count;
+}
+
+/*
  * ldr_act_set_ref_class - Find the class that is about to be used in an
  * instance reference.
  *    return: void
@@ -6005,7 +7115,7 @@ ldr_act_set_ref_class (LDR_CONTEXT *context, char *name)
   CHECK_SKIP ();
   RETURN_IF_NOT_VALID (context);
 
-  if (!context->validation_only)
+  if (!context->validation_only && ldr_ref_slot_exists (context))
     {
       mop = db_find_class (name);
       if (mop != NULL)
@@ -6032,7 +7142,7 @@ ldr_act_set_instance_id (LDR_CONTEXT *context, int id)
   CHECK_SKIP ();
   RETURN_IF_NOT_VALID (context);
 
-  if (!context->validation_only)
+  if (!context->validation_only && ldr_ref_slot_exists (context))
     {
       if (context->attrs[context->next_attr].ref_class != NULL)
 	{
@@ -6063,7 +7173,7 @@ ldr_act_set_ref_class_id (LDR_CONTEXT *context, int id)
   CHECK_SKIP ();
   RETURN_IF_NOT_VALID (context);
 
-  if (!context->validation_only)
+  if (!context->validation_only && ldr_ref_slot_exists (context))
     {
       class_ = ldr_get_class_from_id (id);
       if (class_ != NULL)
@@ -6082,7 +7192,7 @@ ldr_act_get_ref_class (LDR_CONTEXT *context)
 {
   RETURN_IF_NOT_VALID_WITH (context, NULL);
 
-  if (!context->validation_only)
+  if (!context->validation_only && ldr_ref_slot_exists (context))
     {
       return context->attrs[context->next_attr].ref_class;
     }
@@ -6113,19 +7223,16 @@ ldr_init_loader (LDR_CONTEXT *context)
    */
   tm_Use_OID_preflush = false;
 
-  /* Set the appropriate action function for normal attribute values */
+  /* Set the appropriate mode for normal attribute values */
 
-  ldr_act = ldr_act_attr;
+  ldr_Current_context->act_mode = LDR_ACT_ATTR;
 
   /*
    * Optimization to avoid calling db_value_domain_init all of the time
    * during loading; we can simply copy these templates much more cheaply.
    */
-  db_make_short (&ldr_short_tmpl, 0);
   db_make_int (&ldr_int_tmpl, 0);
   db_make_bigint (&ldr_bigint_tmpl, 0);
-  db_make_char (&ldr_char_tmpl, 1, "a", 1, LANG_SYS_CODESET, LANG_SYS_COLLATION);
-  db_make_varchar (&ldr_varchar_tmpl, 1, "a", 1, LANG_SYS_CODESET, LANG_SYS_COLLATION);
   db_make_float (&ldr_float_tmpl, (float) 0.0);
   db_make_double (&ldr_double_tmpl, (double) 0.0);
   db_make_date (&ldr_date_tmpl, 1, 1, 1996);
@@ -6141,8 +7248,8 @@ ldr_init_loader (LDR_CONTEXT *context)
   datetimetz.tz_id = 0;
   db_make_datetimeltz (&ldr_datetimeltz_tmpl, & (datetimetz.datetime));
   db_make_datetimetz (&ldr_datetimetz_tmpl, &datetimetz);
-  db_make_elo (&ldr_blob_tmpl, DB_TYPE_BLOB, null_elo);
-  db_make_elo (&ldr_clob_tmpl, DB_TYPE_CLOB, null_elo);
+  db_make_elo (&ldr_bfile_tmpl, DB_TYPE_BFILE, null_elo);
+  db_make_elo (&ldr_cfile_tmpl, DB_TYPE_CFILE, null_elo);
   db_make_bit (&ldr_bit_tmpl, 1, "0", 1);
   db_make_json (&ldr_json_tmpl, NULL, false);
 
@@ -6188,6 +7295,9 @@ ldr_init_loader (LDR_CONTEXT *context)
 
   Total_objects = 0;
   Total_fails = 0;
+  Last_committed_objects = 0;
+  Flush_ignored_objects = 0;
+  ldr_Reserved_mops.clear ();
   ldr_clear_context (context);
   ldr_act_init_context (context, NULL, 0);
   ldr_Current_context = context;
@@ -6221,6 +7331,12 @@ ldr_init (load_args *args)
   context->args = args;
 
   if (ldr_init_loader (ldr_Current_context))
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  if (ldr_internal_lob_sidecar_load (args->object_file) != NO_ERROR)
     {
       assert (er_errid () != NO_ERROR);
       return er_errid ();
@@ -6302,6 +7418,9 @@ ldr_start ()
   /* make sure we reset this to get accurate statistics */
   Total_objects = 0;
   Total_fails = 0;
+  Last_committed_objects = 0;
+  Flush_ignored_objects = 0;
+  ldr_Reserved_mops.clear ();
   return NO_ERROR;
 }
 
@@ -6330,6 +7449,7 @@ ldr_final (void)
   idmap_final ();
   otable_final ();
   ldr_mop_tempoid_maps_final ();
+  ldr_internal_lob_sidecar_clear ();
 
   return shutdown_error;
 }
@@ -6365,13 +7485,21 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
   int ldr_init_ret = NO_ERROR;
   int client_type = DB_CLIENT_TYPE_LOADDB_UTILITY;
 
-  std::ifstream object_file (args->object_file);
+  /*
+   * Opened in binary mode, as the insert pass below and split () in load_common.cpp open it. A binary
+   * section holds raw bytes, which a text mode stream on Windows changes ("\r\n" into "\n", and 0x1A
+   * taken as the end of the file), and the scanner reads "\r\n" as a new line by itself.
+   */
+  std::ifstream object_file (args->object_file, std::fstream::in | std::fstream::binary);
 
   ldr_init_driver ();
 
   locator_Dont_check_foreign_key = true;
+  locator_set_flush_ignored_handler (ldr_flush_ignored_handler);
   if (ldr_init (args) != NO_ERROR)
     {
+      /* nothing was loaded (a rejected LOB sidecar, for one): fail as a refused row does */
+      *status = 3;
       goto exit;
     }
 
@@ -6407,7 +7535,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
   if (!args->load_only)
     {
       print_log_msg ((int) args->verbose,
-		     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CHECKING));
+		     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CHECKING));
       if (!args->table_name.empty ())
 	{
 	  ldr_init_ret = ldr_Driver->get_class_installer ().install_class (args->table_name.c_str ());
@@ -6445,8 +7573,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 		    {
 		      print_log_msg (1, "\n");
 		      print_log_msg (1,
-				     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-						     LOADDB_MSG_COMPAT_UNDER_11_4));
+				     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+							   LOADDB_MSG_COMPAT_UNDER_11_4));
 		    }
 		}
 	      else
@@ -6456,7 +7584,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 	    }
 
 	  print_log_msg ((int) args->verbose,
-			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INSERTING));
+			 "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INSERTING));
 
 	  /* make sure signals are caught */
 	  util_arm_signal_handlers (ldr_signal_handler, ldr_signal_handler);
@@ -6528,7 +7656,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 				     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
 						     LOADDB_MSG_DEFAULT_COUNT), defaults);
 		    }
-		  print_log_msg ((int) args->verbose,
+		  print_log_msg ((int) args->verbose, "%s",
 				 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 
 		  /* commit the transaction and then update statistics */
@@ -6539,8 +7667,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 			  if (args->verbose)
 			    {
 			      print_log_msg (1,
-					     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-							     LOADDB_MSG_UPDATING_STATISTICS));
+					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+								   LOADDB_MSG_UPDATING_STATISTICS));
 			    }
 			  if (!ldr_update_statistics ())
 			    {
@@ -6550,8 +7678,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 			       * single commit ?
 			       */
 			      print_log_msg ((int) args->verbose,
-					     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-							     LOADDB_MSG_COMMITTING));
+					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+								   LOADDB_MSG_COMMITTING));
 			      (void) db_commit_transaction ();
 			    }
 			}
@@ -6569,6 +7697,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 exit:
 
   ldr_final ();
+  locator_set_flush_ignored_handler (NULL);
+  ldr_Reserved_mops.clear ();
 
   if (ldr_Driver != NULL)
     {
@@ -6624,7 +7754,7 @@ ldr_stats (int *errors, int64_t *objects, int *defaults, int64_t *lastcommit, in
 
   if (objects != NULL)
     {
-      *objects = Total_objects;
+      *objects = ldr_stored_objects ();
     }
 
   if (defaults != NULL)
@@ -6733,7 +7863,7 @@ ldr_is_ignore_class (const char *class_name, size_t size)
 }
 
 static void
-ldr_process_object_ref (object_ref_type *ref, int type)
+ldr_process_object_ref (object_ref_type *ref, int type, bool is_element)
 {
   bool ignore_class = false;
   const char *class_name;
@@ -6766,22 +7896,22 @@ ldr_process_object_ref (object_ref_type *ref, int type)
 
   if (type == LDR_OID)
     {
-      (*ldr_act) (ldr_Current_context, ref->instance_number->val,
-		  ((ref->instance_number->val == NULL) ? 0 : ref->instance_number->size),
-		  (ignore_class) ? LDR_NULL : LDR_OID);
+      ldr_act_value (ldr_Current_context, ref->instance_number->val,
+		     ((ref->instance_number->val == NULL) ? 0 : ref->instance_number->size),
+		     (ignore_class) ? LDR_NULL : LDR_OID, is_element);
     }
   else
     {
       /* right ?? */
       if (ref->class_name)
 	{
-	  (*ldr_act) (ldr_Current_context, ref->class_name->val, ref->class_name->size,
-		      (ignore_class) ? LDR_NULL : LDR_CLASS_OID);
+	  ldr_act_value (ldr_Current_context, ref->class_name->val, ref->class_name->size,
+			 (ignore_class) ? LDR_NULL : LDR_CLASS_OID, is_element);
 	}
       else
 	{
-	  (*ldr_act) (ldr_Current_context, ref->class_id->val, ((ref->class_id->val == NULL) ? 0 : ref->class_id->size),
-		      (ignore_class) ? LDR_NULL : LDR_CLASS_OID);
+	  ldr_act_value (ldr_Current_context, ref->class_id->val, ((ref->class_id->val == NULL) ? 0 : ref->class_id->size),
+			 (ignore_class) ? LDR_NULL : LDR_CLASS_OID, is_element);
 	}
     }
 
@@ -6852,21 +7982,6 @@ ldr_json_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
   return NO_ERROR;
 }
 
-static int
-ldr_json_db_json (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att)
-{
-  int err = NO_ERROR;
-  DB_VALUE val;
-
-  db_make_null (&val);
-  CHECK_ERR (err, ldr_json_elem (context, str, len, &val));
-  CHECK_ERR (err, ldr_generic (context, &val));
-
-error_exit:
-  db_value_clear (&val);
-  return err;
-}
-
 /*
  * ldr_signal_handler - signal handler registered via util_arm_signal_handlers
  *    return: void
@@ -6875,7 +7990,7 @@ static void
 ldr_signal_handler (void)
 {
   ldr_Load_interrupted = ldr_Interrupt_type;
-  print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
+  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
 }
 
 /*

@@ -29,6 +29,7 @@
 #include <string.h>
 #include <assert.h>
 #include <errno.h>
+#include <atomic>
 
 #if !defined (WINDOWS)
 #include <sys/types.h>
@@ -95,7 +96,8 @@ struct disk_volume_header
   INT64 vol_creation;		/* Volume creation time */
   LOG_LSA chkpt_lsa;		/* Lowest log sequence address to start the recovery process of this volume */
   HFID boot_hfid;		/* System Heap file for booting purposes and multi volumes */
-  INT32 reserved0;		/* reserved area */
+  INT32 storage_format;		/* DISK_STORAGE_FORMAT_REVISION of the build that formatted the volume. Volumes
+				 * formatted before the stamp existed hold 0 here, which was the reserved area. */
   INT32 reserved1;		/* reserved area */
   INT32 reserved2;		/* reserved area */
   INT32 reserved3;		/* reserved area */
@@ -109,6 +111,10 @@ struct disk_volume_header
 				 * var_fields */
 
 };
+
+/* unit_tests/oos/scripts/test_storage_format_guard.sh rewrites the stamp at this file offset of volume 0 */
+static_assert (offsetof (FILEIO_PAGE, page) + offsetof (DISK_VOLUME_HEADER, storage_format) == 140,
+	       "storage_format moved in the volume header page");
 
 typedef struct disk_recv_link_perm_volume DISK_RECV_LINK_PERM_VOLUME;
 struct disk_recv_link_perm_volume
@@ -150,6 +156,8 @@ struct disk_check_vol_info
 /************************************************************************/
 /* Disk cache section                                                   */
 /************************************************************************/
+
+typedef struct disk_stab_snapshot DISK_STAB_SNAPSHOT;
 
 typedef struct disk_cache_volinfo DISK_CACHE_VOLINFO;
 struct disk_cache_volinfo
@@ -204,6 +212,12 @@ struct disk_cache
 #if !defined (NDEBUG)
   volatile int owner_extend;
 #endif				/* !NDEBUG */
+
+  DISK_STAB_SNAPSHOT *stab_retired;
+  pthread_mutex_t mutex_stab_retire;
+/* *INDENT-OFF* */
+  std::atomic<DISK_STAB_SNAPSHOT *> stab_snapshots[LOG_MAX_DBVOLID + 1];
+/* *INDENT-ON* */
 };
 
 static DISK_CACHE *disk_Cache = NULL;
@@ -223,6 +237,21 @@ static DKNSECTS disk_Temp_max_sects = -2;
  */
 typedef UINT64 DISK_STAB_UNIT;
 #define DISK_STAB_UNIT_SIZE_OF sizeof (DISK_STAB_UNIT)
+
+/* *INDENT-OFF* */
+struct disk_stab_snapshot
+{
+  PAGEID sys_lastpage;
+  DKNSECTS nsect_max;
+  int n_units;
+  std::atomic<DKNSECTS> nsect_total;
+  std::atomic<DISK_STAB_UNIT> *units;
+  DISK_STAB_SNAPSHOT *retired_next;
+};
+/* *INDENT-ON* */
+
+/* Size of the variable length area of the volume header (vol_fullname + next_vol_fullname + remarks). */
+#define DISK_VHDR_VAR_FIELDS_SIZE ((int) (DB_PAGESIZE - offsetof (DISK_VOLUME_HEADER, var_fields)))
 
 /* Disk allocation table cursor. Used to iterate through table bits. */
 typedef struct disk_stab_cursor DISK_STAB_CURSOR;
@@ -299,6 +328,11 @@ struct disk_reserve_context
 /* minimum volume sectors for create/expand... at least one allocation table unit */
 #define DISK_MIN_VOLUME_SECTS DISK_STAB_UNIT_BIT_COUNT
 
+/* DISK_MIN_FIRST_VOLUME_SECTS (disk_manager.h) must stay a whole number of allocation table units, so that
+ * disk_sectors_to_extend_npages leaves it as it is */
+static_assert (DISK_MIN_FIRST_VOLUME_SECTS % DISK_STAB_UNIT_BIT_COUNT == 0,
+	       "DISK_MIN_FIRST_VOLUME_SECTS must be a multiple of the allocation table unit");
+
 /* when allocating remaining disk space, leave out 64MB for safety */
 #define DISK_SAFE_OSDISK_FREE_SPACE (64 * 1024 * 1024)
 #define DISK_SAFE_OSDISK_FREE_SECTS (DISK_SAFE_OSDISK_FREE_SPACE / IO_SECTORSIZE)
@@ -359,12 +393,30 @@ STATIC_INLINE char *disk_vhdr_get_vol_fullname (const DISK_VOLUME_HEADER * vhdr)
 STATIC_INLINE char *disk_vhdr_get_next_vol_fullname (const DISK_VOLUME_HEADER * vhdr) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE char *disk_vhdr_get_vol_remarks (const DISK_VOLUME_HEADER * vhdr) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int disk_vhdr_get_vol_header_size (const DISK_VOLUME_HEADER * vhdr) __attribute__ ((ALWAYS_INLINE));
+static int disk_vhdr_check_vol_names_size (const DISK_VOLUME_HEADER * vhdr, const char *vol_fullname,
+					   const char *next_vol_fullname);
 static int disk_vhdr_set_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *vol_fullname);
 static int disk_vhdr_set_next_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *next_vol_fullname);
 static int disk_vhdr_set_vol_remarks (DISK_VOLUME_HEADER * vhdr, const char *vol_remarks);
+static int disk_vhdr_trim_vol_remarks (DISK_VOLUME_HEADER * vhdr, int remarks_length, int trim_size);
 
 static bool disk_cache_load_all_volumes (THREAD_ENTRY * thread_p);
 static bool disk_cache_load_volume (THREAD_ENTRY * thread_p, INT16 volid, void *ignore);
+static void disk_stab_cache_final (void);
+static void disk_stab_cache_invalidate_vol (VOLID volid);
+static void disk_stab_cache_init_vol (VOLID volid, PAGEID sys_lastpage, DKNSECTS nsect_total, DKNSECTS nsect_max,
+				      DKNSECTS nsects_sys);
+static int disk_stab_cache_load_volume_with_header (THREAD_ENTRY * thread_p, VOLID volid,
+						    const DISK_VOLUME_HEADER * volheader);
+static int disk_stab_cache_load_volume (THREAD_ENTRY * thread_p, VOLID volid);
+static bool disk_stab_cache_load_mounted_volume (THREAD_ENTRY * thread_p, INT16 volid, void *arg);
+/* *INDENT-OFF* */
+STATIC_INLINE void disk_stab_cache_store_unit (VOLID volid, PAGEID stab_pageid, int unit_offset,
+					       DISK_STAB_UNIT value) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE void disk_stab_cache_set_nsect_total (VOLID volid, DKNSECTS nsect_total) __attribute__ ((ALWAYS_INLINE));
+/* *INDENT-ON* */
+static DISK_ISVALID disk_stab_cache_check_volume (THREAD_ENTRY * thread_p, VOLID volid,
+						  const DISK_VOLUME_HEADER * volheader, bool repair);
 
 static const char *disk_purpose_to_string (DISK_VOLPURPOSE purpose);
 static const char *disk_type_to_string (DB_VOLTYPE voltype);
@@ -431,6 +483,8 @@ STATIC_INLINE void disk_cache_update_vol_free (VOLID volid, DKNSECTS delta_free)
 /************************************************************************/
 
 static int disk_reserve_sectors_in_volume (THREAD_ENTRY * thread_p, int vol_index, DISK_RESERVE_CONTEXT * context);
+static DISK_ISVALID disk_is_page_sector_reserved_uncached (THREAD_ENTRY * thread_p, VOLID volid, PAGEID pageid,
+							   bool debug_crash);
 static DISK_ISVALID disk_is_sector_reserved (THREAD_ENTRY * thread_p, const DISK_VOLUME_HEADER * volheader,
 					     SECTID sectid, bool debug_crash);
 static int disk_reserve_from_cache (THREAD_ENTRY * thread_p, DISK_RESERVE_CONTEXT * context, bool * did_extend);
@@ -530,6 +584,7 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   DISK_VOLPURPOSE vol_purpose = ext_info->purpose;
   DKNPAGES extend_npages = DISK_SECTS_NPAGES (ext_info->nsect_total);
   INT16 prev_volid;
+  bool is_vhdr_logged = false;
   int error_code = NO_ERROR;
 
   assert ((int) sizeof (DISK_VOLUME_HEADER) <= DB_PAGESIZE);
@@ -567,8 +622,11 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
     }
   fault_inject_random_crash ();
 
-  /* this log must be flushed. */
-  logpb_force_flush_pages (thread_p);
+  if (ext_info->voltype == DB_PERMANENT_VOLTYPE)
+    {
+      /* this log must be flushed. a temporary volume has nothing to flush: it is not logged and removed on restart */
+      logpb_force_flush_pages (thread_p);
+    }
   fault_inject_random_crash ();
 
   /* create and initialize the volume. recovery information is initialized in every page. */
@@ -609,7 +667,8 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   vhdr->db_charset = lang_charset ();
   vhdr->hint_allocsect = NULL_SECTID;
   vhdr->dummy1 = vhdr->dummy2 = 0;	/* alignment. You may use it. */
-  vhdr->reserved0 = vhdr->reserved1 = vhdr->reserved2 = vhdr->reserved3 = 0;	/* for future extension */
+  vhdr->storage_format = DISK_STORAGE_FORMAT_REVISION;
+  vhdr->reserved1 = vhdr->reserved2 = vhdr->reserved3 = 0;	/* for future extension */
 
   /* set sector table info in volume header */
   disk_volume_header_set_stab (vol_purpose, vhdr);
@@ -683,6 +742,7 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
        */
       addr.offset = -1;		/* First call is marked with offset -1. */
       log_append_redo_data (thread_p, RVDK_FORMAT, &addr, disk_vhdr_get_vol_header_size (vhdr), vhdr);
+      is_vhdr_logged = true;
 
       fault_inject_random_crash ();
     }
@@ -769,6 +829,12 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
 
   (void) disk_verify_volume_header (thread_p, addr.pgptr);
 
+  if (ext_info->voltype == DB_PERMANENT_VOLTYPE)
+    {
+      disk_stab_cache_init_vol (volid, vhdr->sys_lastpage, vhdr->nsect_total, vhdr->nsect_max,
+				SECTOR_FROM_PAGEID (vhdr->sys_lastpage) + 1);
+    }
+
   *nsect_free_out = vhdr->nsect_total - SECTOR_FROM_PAGEID (vhdr->sys_lastpage) - 1;
   pgbuf_set_dirty_and_free (thread_p, addr.pgptr);
 
@@ -789,11 +855,24 @@ exit:
 
   if (addr.pgptr != NULL)
     {
-      pgbuf_unfix (thread_p, addr.pgptr);
+      if (is_vhdr_logged)
+	{
+	  /* the header change is logged (RVDK_FORMAT); a logged page must be released dirty */
+	  pgbuf_set_dirty_and_free (thread_p, addr.pgptr);
+	}
+      else
+	{
+	  pgbuf_unfix (thread_p, addr.pgptr);
+	}
     }
 
   if (error_code != NO_ERROR)
     {
+      if (ext_info->voltype == DB_PERMANENT_VOLTYPE)
+	{
+	  disk_stab_cache_invalidate_vol (volid);
+	}
+
       /* volume is going to be removed, so we should invalidate all its pages in page buffer */
       (void) pgbuf_invalidate_all (thread_p, volid);
 
@@ -827,6 +906,7 @@ disk_unformat (THREAD_ENTRY * thread_p, const char *vol_fullname)
   volid = fileio_find_volume_id_with_label (thread_p, vol_fullname);
   if (volid != NULL_VOLID)
     {
+      disk_stab_cache_invalidate_vol (volid);
       (void) pgbuf_flush_all (thread_p, volid);
       (void) pgbuf_invalidate_all (thread_p, volid);
     }
@@ -870,6 +950,13 @@ disk_set_creation (THREAD_ENTRY * thread_p, INT16 volid, const char *new_vol_ful
     {
       ASSERT_ERROR ();
       return error_code;
+    }
+
+  /* check before logging; the header must not be changed after the change is logged */
+  error_code = disk_vhdr_check_vol_names_size (vhdr, new_vol_fullname, NULL);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
     }
 
   /* Do I need to log anything ? */
@@ -965,7 +1052,7 @@ error:
 
   pgbuf_unfix_and_init (thread_p, addr.pgptr);
 
-  return ER_FAILED;
+  return (error_code != NO_ERROR) ? error_code : ER_FAILED;
 }
 
 /*
@@ -1005,6 +1092,13 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
 
   vpid.volid = volid;
   vpid.pageid = DISK_VOLHEADER_PAGE;
+
+  /* check before logging; the header must not be changed after the change is logged */
+  error_code = disk_vhdr_check_vol_names_size (vhdr, NULL, next_volext_fullname);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
 
   /* Do I need to log anything ? */
   if (logchange == true)
@@ -1088,7 +1182,7 @@ error:
 
   pgbuf_unfix_and_init (thread_p, addr.pgptr);
 
-  return ER_FAILED;
+  return (error_code != NO_ERROR) ? error_code : ER_FAILED;
 }
 
 /*
@@ -1237,6 +1331,8 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   VOLID volid = (VOLID) rcv->offset;
   int ret = NO_ERROR;
 
+  disk_stab_cache_invalidate_vol (volid);
+
   /* we need to undo volume create. this is logged at the start of disk_format, so we may be in one of next situations:
    *   1. not recovery, an error must have occurred during disk_add_volume execution. it was not yet added to cache,
    *      so all this has to do is unformat (the number of volumes will be decremented by disk_add_volume).
@@ -1346,6 +1442,7 @@ disk_rv_redo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   DKNSECTS nsect_diff;
 
   rcv->offset = 0;
+  disk_stab_cache_invalidate_vol (pgbuf_get_volume_id (rcv->pgptr));
   (void) pgbuf_set_page_ptype (thread_p, rcv->pgptr, PAGE_VOLHEADER);
   error_code = log_rv_copy_char (thread_p, rcv);
   assert (error_code == NO_ERROR);
@@ -1436,6 +1533,7 @@ disk_rv_redo_init_map (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   DKNSECTS nsects;
   DISK_STAB_UNIT *stab_unit;
 
+  disk_stab_cache_invalidate_vol (pgbuf_get_volume_id (rcv->pgptr));
   (void) pgbuf_set_page_ptype (thread_p, rcv->pgptr, PAGE_VOLBITMAP);
 
   nsects = *(DKNSECTS *) rcv->data;
@@ -1738,7 +1836,11 @@ disk_extend (THREAD_ENTRY * thread_p, DISK_EXTEND_INFO * extend_info, DISK_RESER
 			       extend_info->voltype, "volume extension started");
 #endif
 
-      log_sysop_start (thread_p);
+      /* a temporary volume is not logged and is removed on restart; a system operation protects nothing there */
+      if (voltype == DB_PERMANENT_VOLTYPE)
+	{
+	  log_sysop_start (thread_p);
+	}
 
       (void) logtb_set_check_interrupt (thread_p, false);
       error_code = disk_volume_expand (thread_p, extend_info->volid_extend, voltype, to_expand, &nsect_free_new);
@@ -1746,11 +1848,17 @@ disk_extend (THREAD_ENTRY * thread_p, DISK_EXTEND_INFO * extend_info, DISK_RESER
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
-	  log_sysop_abort (thread_p);
+	  if (voltype == DB_PERMANENT_VOLTYPE)
+	    {
+	      log_sysop_abort (thread_p);
+	    }
 	  return error_code;
 	}
 
-      log_sysop_commit (thread_p);
+      if (voltype == DB_PERMANENT_VOLTYPE)
+	{
+	  log_sysop_commit (thread_p);
+	}
       assert (nsect_free_new >= to_expand);
 
       if (extend_info->nsect_total == extend_info->nsect_max)
@@ -1924,6 +2032,7 @@ disk_volume_expand (THREAD_ENTRY * thread_p, VOLID volid, DB_VOLTYPE voltype, DK
    * 5. flush log! without this last step, it is still possible to expand the volume without recovery
    * 6. now it is safe to expand volume.
    *
+   * steps 1 to 5 are only for a permanent volume. a temporary volume is not logged and is removed on restart.
    */
 
   /* round up */
@@ -1941,11 +2050,15 @@ disk_volume_expand (THREAD_ENTRY * thread_p, VOLID volid, DB_VOLTYPE voltype, DK
   assert (volheader->type == voltype);
   do_logging = (volheader->type == DB_PERMANENT_VOLTYPE);
 
-  /* we need system op here */
-  log_sysop_start (thread_p);
+  if (do_logging)
+    {
+      /* we need system op here */
+      log_sysop_start (thread_p);
+    }
 
   /* update sector total number */
   volheader->nsect_total += nsect_extend;
+  disk_stab_cache_set_nsect_total (volid, volheader->nsect_total);
   disk_verify_volume_header (thread_p, page_volheader);
   if (do_logging)
     {
@@ -1982,13 +2095,16 @@ disk_volume_expand (THREAD_ENTRY * thread_p, VOLID volid, DB_VOLTYPE voltype, DK
 
   FI_TEST (thread_p, FI_TEST_DISK_MANAGER_VOLUME_EXPAND, 0);
 
-  /* we can now end system op. */
-  log_sysop_commit (thread_p);
+  if (do_logging)
+    {
+      /* we can now end system op. */
+      log_sysop_commit (thread_p);
 
-  FI_TEST (thread_p, FI_TEST_DISK_MANAGER_VOLUME_EXPAND, 0);
+      FI_TEST (thread_p, FI_TEST_DISK_MANAGER_VOLUME_EXPAND, 0);
 
-  /* to be sure expansion really happens on recovery too, we must flush log! */
-  logpb_force_flush_pages (thread_p);
+      /* to be sure expansion really happens on recovery too, we must flush log! */
+      logpb_force_flush_pages (thread_p);
+    }
 
   FI_TEST (thread_p, FI_TEST_DISK_MANAGER_VOLUME_EXPAND, 0);
 
@@ -2034,6 +2150,7 @@ disk_rv_volhead_extend_redo (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   disk_verify_volume_header (thread_p, rcv->pgptr);
   volheader->nsect_total += nsect_extend;
+  disk_stab_cache_set_nsect_total (volheader->volid, volheader->nsect_total);
   disk_verify_volume_header (thread_p, rcv->pgptr);
 
   /* we may think that all these are new sectors, free to reserve, but that may not always be true:
@@ -2089,6 +2206,7 @@ disk_rv_volhead_extend_undo (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   disk_verify_volume_header (thread_p, rcv->pgptr);
   volheader->nsect_total -= nsect_extend;
+  disk_stab_cache_set_nsect_total (volheader->volid, volheader->nsect_total);
   disk_verify_volume_header (thread_p, rcv->pgptr);
 
   /* disk cache is updated, but no sector could be reserved.
@@ -2232,7 +2350,11 @@ disk_add_volume (THREAD_ENTRY * thread_p, DBDEF_VOL_EXT_INFO * extinfo, VOLID * 
 	}
     }
 
-  log_sysop_start (thread_p);
+  /* a temporary volume is not logged and is removed on restart; a system operation protects nothing there */
+  if (extinfo->voltype == DB_PERMANENT_VOLTYPE)
+    {
+      log_sysop_start (thread_p);
+    }
 
   /* with disk_format, we start fixing pages. page fixing may depend on */
   if (extinfo->voltype == DB_PERMANENT_VOLTYPE)
@@ -2283,11 +2405,17 @@ disk_add_volume (THREAD_ENTRY * thread_p, DBDEF_VOL_EXT_INFO * extinfo, VOLID * 
 exit:
   if (error_code == NO_ERROR)
     {
-      log_sysop_commit (thread_p);
+      if (extinfo->voltype == DB_PERMANENT_VOLTYPE)
+	{
+	  log_sysop_commit (thread_p);
+	}
     }
   else
     {
-      log_sysop_abort (thread_p);
+      if (extinfo->voltype == DB_PERMANENT_VOLTYPE)
+	{
+	  log_sysop_abort (thread_p);
+	}
 
       /* undo incrementing volume count. rollback won't do it. */
       if (extinfo->voltype == DB_TEMPORARY_VOLTYPE)
@@ -2673,10 +2801,16 @@ disk_cache_init (void)
   disk_Cache->owner_extend = -1;
 #endif /* !NDEBUG */
 
+  disk_Cache->stab_retired = NULL;
+  pthread_mutex_init (&disk_Cache->mutex_stab_retire, NULL);
+
   for (i = 0; i <= LOG_MAX_DBVOLID; i++)
     {
       disk_Cache->vols[i].purpose = DISK_UNKNOWN_PURPOSE;
       disk_Cache->vols[i].nsect_free = 0;
+/* *INDENT-OFF* */
+      placement_new (&disk_Cache->stab_snapshots[i], (DISK_STAB_SNAPSHOT *) NULL);
+/* *INDENT-ON* */
     }
   return NO_ERROR;
 }
@@ -2697,12 +2831,392 @@ disk_cache_final (void)
   assert (disk_Cache->temp_purpose_info.extend_info.owner_reserve == -1);
   assert (disk_Cache->owner_extend == -1);
 
+  disk_stab_cache_final ();
+
   pthread_mutex_destroy (&disk_Cache->perm_purpose_info.extend_info.mutex_reserve);
   pthread_mutex_destroy (&disk_Cache->temp_purpose_info.extend_info.mutex_reserve);
   pthread_mutex_destroy (&disk_Cache->mutex_extend);
 
   free_and_init (disk_Cache);
 }
+
+/* *INDENT-OFF* */
+/*
+ * disk_stab_cache_final () - free active and retired sector-allocation snapshots on shutdown.
+ */
+static void
+disk_stab_cache_final (void)
+{
+  auto free_snapshot = [] (DISK_STAB_SNAPSHOT * snap)
+  {
+    if (snap->units != NULL)
+      {
+	free_and_init (snap->units);
+      }
+    free_and_init (snap);
+  };
+
+  for (int i = 0; i <= LOG_MAX_DBVOLID; i++)
+    {
+      DISK_STAB_SNAPSHOT *snap = disk_Cache->stab_snapshots[i].exchange (NULL, std::memory_order_relaxed);
+      if (snap != NULL)
+	{
+	  free_snapshot (snap);
+	}
+    }
+
+  DISK_STAB_SNAPSHOT *retired = disk_Cache->stab_retired;
+  while (retired != NULL)
+    {
+      DISK_STAB_SNAPSHOT *next = retired->retired_next;
+      free_snapshot (retired);
+      retired = next;
+    }
+  disk_Cache->stab_retired = NULL;
+  pthread_mutex_destroy (&disk_Cache->mutex_stab_retire);
+}
+
+/*
+ * disk_stab_cache_retire_snapshot () - push a superseded snapshot onto stab_retired without freeing it,
+ *   so concurrent lock-free readers can finish safely until disk_cache_final ().
+ */
+static void
+disk_stab_cache_retire_snapshot (DISK_STAB_SNAPSHOT * old_snap)
+{
+  if (old_snap == NULL)
+    {
+      return;
+    }
+
+  pthread_mutex_lock (&disk_Cache->mutex_stab_retire);
+  old_snap->retired_next = disk_Cache->stab_retired;
+  disk_Cache->stab_retired = old_snap;
+  pthread_mutex_unlock (&disk_Cache->mutex_stab_retire);
+}
+
+/*
+ * disk_stab_cache_swap_snapshot () - atomically publish new_snap (or NULL) and retire any prior snapshot.
+ */
+static void
+disk_stab_cache_swap_snapshot (VOLID volid, DISK_STAB_SNAPSHOT * new_snap)
+{
+  DISK_STAB_SNAPSHOT *old_snap = disk_Cache->stab_snapshots[volid].exchange (new_snap, std::memory_order_acq_rel);
+  disk_stab_cache_retire_snapshot (old_snap);
+}
+
+/*
+ * disk_stab_cache_invalidate_vol () - clear a volume's sector-allocation snapshot (falls back to page-buffer reads).
+ */
+static void
+disk_stab_cache_invalidate_vol (VOLID volid)
+{
+  if (disk_Cache == NULL || volid < 0 || volid > LOG_MAX_DBVOLID)
+    {
+      return;
+    }
+  disk_stab_cache_swap_snapshot (volid, NULL);
+}
+
+/*
+ * disk_stab_cache_init_vol () - populate a newly formatted volume's in-memory sector-allocation snapshot.
+ */
+static void
+disk_stab_cache_init_vol (VOLID volid, PAGEID sys_lastpage, DKNSECTS nsect_total, DKNSECTS nsect_max,
+			  DKNSECTS nsects_sys)
+{
+  DISK_STAB_SNAPSHOT *snap;
+  int n_units;
+  std::atomic<DISK_STAB_UNIT> *units;
+  DKNSECTS rem;
+  int u;
+
+  if (disk_Cache == NULL || volid < 0 || volid > LOG_MAX_DBVOLID || nsect_max <= 0)
+    {
+      return;
+    }
+
+  n_units = CEIL_PTVDIV (nsect_max, DISK_STAB_UNIT_BIT_COUNT);
+  snap = (DISK_STAB_SNAPSHOT *) malloc (sizeof (DISK_STAB_SNAPSHOT));
+  units = (std::atomic<DISK_STAB_UNIT> *) malloc ((size_t) n_units * sizeof (std::atomic<DISK_STAB_UNIT>));
+  if (snap == NULL || units == NULL)
+    {
+      if (units != NULL)
+	{
+	  free_and_init (units);
+	}
+      if (snap != NULL)
+	{
+	  free_and_init (snap);
+	}
+      disk_stab_cache_invalidate_vol (volid);
+      return;
+    }
+
+  snap->sys_lastpage = sys_lastpage;
+  snap->nsect_max = nsect_max;
+  snap->n_units = n_units;
+  placement_new (&snap->nsect_total, nsect_total);
+  snap->units = units;
+  snap->retired_next = NULL;
+
+  rem = nsects_sys;
+  for (u = 0; u < n_units; u++)
+    {
+      DISK_STAB_UNIT val = 0;
+      if (rem >= DISK_STAB_UNIT_BIT_COUNT)
+	{
+	  val = BIT64_FULL;
+	  rem -= DISK_STAB_UNIT_BIT_COUNT;
+	}
+      else if (rem > 0)
+	{
+	  val = bit64_set_trailing_bits (0, rem);
+	  rem = 0;
+	}
+      placement_new (&units[u], val);
+    }
+
+  disk_stab_cache_swap_snapshot (volid, snap);
+}
+
+/*
+ * disk_stab_cache_load_volume_with_header () - load a volume's sector-allocation bitmap given a fixed volheader.
+ */
+static int
+disk_stab_cache_load_volume_with_header (THREAD_ENTRY * thread_p, VOLID volid, const DISK_VOLUME_HEADER * volheader)
+{
+  int n_units;
+  DISK_STAB_SNAPSHOT *snap = NULL;
+  std::atomic<DISK_STAB_UNIT> *units = NULL;
+  int unit_idx = 0;
+  PAGEID stab_pageid;
+  int error_code = NO_ERROR;
+
+  if (disk_Cache == NULL || volid < 0 || volid > LOG_MAX_DBVOLID)
+    {
+      return NO_ERROR;
+    }
+
+  if (volheader->type != DB_PERMANENT_VOLTYPE)
+    {
+      return NO_ERROR;
+    }
+
+  if (volheader->nsect_max <= 0 || volheader->nsect_total < 0 || volheader->nsect_total > volheader->nsect_max
+      || volheader->stab_first_page != DISK_VOLHEADER_PAGE + 1 || volheader->stab_npages <= 0)
+    {
+      assert (false);
+      disk_stab_cache_invalidate_vol (volid);
+      return NO_ERROR;
+    }
+
+  n_units = CEIL_PTVDIV (volheader->nsect_max, DISK_STAB_UNIT_BIT_COUNT);
+  snap = (DISK_STAB_SNAPSHOT *) malloc (sizeof (DISK_STAB_SNAPSHOT));
+  units = (std::atomic<DISK_STAB_UNIT> *) malloc ((size_t) n_units * sizeof (std::atomic<DISK_STAB_UNIT>));
+  if (snap == NULL || units == NULL)
+    {
+      if (units != NULL)
+	{
+	  free_and_init (units);
+	}
+      if (snap != NULL)
+	{
+	  free_and_init (snap);
+	}
+      disk_stab_cache_invalidate_vol (volid);
+      return NO_ERROR;
+    }
+
+  for (stab_pageid = volheader->stab_first_page;
+       stab_pageid - volheader->stab_first_page < volheader->stab_npages && unit_idx < n_units;
+       stab_pageid++)
+    {
+      VPID vpid_stab;
+      PAGE_PTR page_stab;
+      const DISK_STAB_UNIT *page_units;
+      int k;
+
+      vpid_stab.volid = volid;
+      vpid_stab.pageid = stab_pageid;
+      page_stab = pgbuf_fix (thread_p, &vpid_stab, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+      if (page_stab == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  free_and_init (units);
+	  free_and_init (snap);
+	  disk_stab_cache_invalidate_vol (volid);
+	  return error_code;
+	}
+
+      page_units = (const DISK_STAB_UNIT *) page_stab;
+      for (k = 0; k < DISK_STAB_PAGE_UNITS_COUNT && unit_idx < n_units; k++, unit_idx++)
+	{
+	  placement_new (&units[unit_idx], page_units[k]);
+	}
+      pgbuf_unfix (thread_p, page_stab);
+    }
+
+  if (unit_idx != n_units)
+    {
+      assert (false);
+      free_and_init (units);
+      free_and_init (snap);
+      disk_stab_cache_invalidate_vol (volid);
+      return NO_ERROR;
+    }
+
+  snap->sys_lastpage = volheader->sys_lastpage;
+  snap->nsect_max = volheader->nsect_max;
+  snap->n_units = n_units;
+  placement_new (&snap->nsect_total, volheader->nsect_total);
+  snap->units = units;
+  snap->retired_next = NULL;
+
+  disk_stab_cache_swap_snapshot (volid, snap);
+  return NO_ERROR;
+}
+
+/*
+ * disk_stab_cache_load_volume () - load one mounted volume's sector-allocation bitmap into disk_Cache.
+ */
+static int
+disk_stab_cache_load_volume (THREAD_ENTRY * thread_p, VOLID volid)
+{
+  PAGE_PTR page_volheader = NULL;
+  DISK_VOLUME_HEADER *volheader = NULL;
+  int error_code = NO_ERROR;
+
+  if (disk_Cache == NULL || volid < 0 || volid > LOG_MAX_DBVOLID)
+    {
+      return NO_ERROR;
+    }
+
+  error_code = disk_get_volheader (thread_p, volid, PGBUF_LATCH_READ, &page_volheader, &volheader);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  error_code = disk_stab_cache_load_volume_with_header (thread_p, volid, volheader);
+  pgbuf_unfix (thread_p, page_volheader);
+  return error_code;
+}
+
+/*
+ * disk_stab_cache_load_mounted_volume () - fileio_map_mounted callback to populate one mounted volume's snapshot.
+ */
+static bool
+disk_stab_cache_load_mounted_volume (THREAD_ENTRY * thread_p, INT16 volid, void *arg)
+{
+  int *error_code_p = (int *) arg;
+  int error_code;
+
+  if (volid < 0 || volid > LOG_MAX_DBVOLID)
+    {
+      return true;
+    }
+
+  error_code = disk_stab_cache_load_volume (thread_p, volid);
+  if (error_code != NO_ERROR)
+    {
+      if (error_code_p != NULL)
+	{
+	  *error_code_p = error_code;
+	}
+      return false;
+    }
+  return true;
+}
+
+/*
+ * disk_stab_cache_load_all_volumes () - populate in-memory sector-allocation caches for all mounted permanent volumes
+ *   after restart recovery completes.
+ */
+int
+disk_stab_cache_load_all_volumes (THREAD_ENTRY * thread_p)
+{
+  int error_code = NO_ERROR;
+
+  if (disk_Cache == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  if (!fileio_map_mounted (thread_p, disk_stab_cache_load_mounted_volume, &error_code))
+    {
+      return error_code != NO_ERROR ? error_code : ER_FAILED;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * disk_stab_cache_store_unit () - mirror one updated sector-allocation unit into disk_Cache while the caller
+ *   holds PGBUF_LATCH_WRITE on the sector table page.
+ */
+STATIC_INLINE void
+disk_stab_cache_store_unit (VOLID volid, PAGEID stab_pageid, int unit_offset, DISK_STAB_UNIT value)
+{
+  DISK_STAB_SNAPSHOT *snap;
+  INT64 unit_index;
+
+  if (disk_Cache == NULL || volid < 0 || volid > LOG_MAX_DBVOLID)
+    {
+      return;
+    }
+
+  snap = disk_Cache->stab_snapshots[volid].load (std::memory_order_acquire);
+  if (snap == NULL)
+    {
+      return;
+    }
+
+  if (stab_pageid <= DISK_VOLHEADER_PAGE || unit_offset < 0 || unit_offset >= DISK_STAB_PAGE_UNITS_COUNT)
+    {
+      assert (false);
+      disk_stab_cache_invalidate_vol (volid);
+      return;
+    }
+
+  unit_index = (INT64) (stab_pageid - (DISK_VOLHEADER_PAGE + 1)) * (INT64) DISK_STAB_PAGE_UNITS_COUNT + unit_offset;
+  if (unit_index < 0 || unit_index >= (INT64) snap->n_units)
+    {
+      assert (false);
+      disk_stab_cache_invalidate_vol (volid);
+      return;
+    }
+  snap->units[unit_index].store (value, std::memory_order_release);
+}
+
+/*
+ * disk_stab_cache_set_nsect_total () - mirror updated volheader->nsect_total into disk_Cache while the caller
+ *   holds PGBUF_LATCH_WRITE on the volume header page.
+ */
+STATIC_INLINE void
+disk_stab_cache_set_nsect_total (VOLID volid, DKNSECTS nsect_total)
+{
+  DISK_STAB_SNAPSHOT *snap;
+
+  if (disk_Cache == NULL || volid < 0 || volid > LOG_MAX_DBVOLID)
+    {
+      return;
+    }
+
+  snap = disk_Cache->stab_snapshots[volid].load (std::memory_order_acquire);
+  if (snap == NULL)
+    {
+      return;
+    }
+
+  if (nsect_total < 0 || nsect_total > snap->nsect_max)
+    {
+      assert (false);
+      disk_stab_cache_invalidate_vol (volid);
+      return;
+    }
+  snap->nsect_total.store (nsect_total, std::memory_order_release);
+}
+/* *INDENT-ON* */
 
 /*
  * disk_cache_load_all_volumes () - load all disk volumes and save info to disk cache
@@ -3012,7 +3526,8 @@ disk_volume_header_next_scan (THREAD_ENTRY * thread_p, int cursor, DB_VALUE ** o
       goto exit;
     }
 
-  db_make_int (out_values[idx], vhdr->iopagesize);
+  /* CBRD-27583: in the column's declared type (show_meta.c, short), which the output keeps as it comes */
+  db_make_short (out_values[idx], vhdr->iopagesize);
   idx++;
 
   db_make_string (out_values[idx], disk_purpose_to_string (vhdr->purpose));
@@ -3154,6 +3669,7 @@ disk_vhdr_dump (FILE * fp, const DISK_VOLUME_HEADER * vhdr)
   (void) fprintf (fp, "Boot_hfid: volid %d, fileid %d header_pageid %d\n", vhdr->boot_hfid.vfid.volid,
 		  vhdr->boot_hfid.vfid.fileid, vhdr->boot_hfid.hpgid);
   (void) fprintf (fp, " db_charset = %d\n", vhdr->db_charset);
+  (void) fprintf (fp, " storage_format = %d\n", vhdr->storage_format);
 }
 
 /*
@@ -3224,7 +3740,7 @@ disk_get_volheader_internal (THREAD_ENTRY * thread_p, VOLID volid, PGBUF_LATCH_M
   )
 {
   VPID vpid_volheader;
-  bool save_force_latch_wait;
+  int old_wait_msecs;
   int error_code = NO_ERROR;
 
   vpid_volheader.volid = volid;
@@ -3232,9 +3748,9 @@ disk_get_volheader_internal (THREAD_ENTRY * thread_p, VOLID volid, PGBUF_LATCH_M
 
   /* this fix has no conditional variant and the caller cannot act on a refusal; a no-wait
    * transaction must still wait for the volume header */
-  save_force_latch_wait = pgbuf_set_force_latch_wait (thread_p, true);
+  old_wait_msecs = pgbuf_force_latch_wait (thread_p);
   *page_volheader_out = pgbuf_fix (thread_p, &vpid_volheader, OLD_PAGE, latch_mode, PGBUF_UNCONDITIONAL_LATCH);
-  (void) pgbuf_set_force_latch_wait (thread_p, save_force_latch_wait);
+  (void) logtb_set_thread_wait_msecs (thread_p, old_wait_msecs);
   if (*page_volheader_out == NULL)
     {
       ASSERT_ERROR_AND_SET (error_code);
@@ -3498,7 +4014,7 @@ STATIC_INLINE int
 disk_stab_cursor_fix (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor, PGBUF_LATCH_MODE latch_mode)
 {
   VPID vpid = VPID_INITIALIZER;
-  bool save_force_latch_wait;
+  int old_wait_msecs;
   int error_code = NO_ERROR;
 
   assert (cursor->page == NULL);
@@ -3510,9 +4026,9 @@ disk_stab_cursor_fix (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor, PGBUF_
   vpid.pageid = cursor->pageid;
   /* same as the volume header: a no-wait transaction must still wait for the sector allocation
    * table page */
-  save_force_latch_wait = pgbuf_set_force_latch_wait (thread_p, true);
+  old_wait_msecs = pgbuf_force_latch_wait (thread_p);
   cursor->page = pgbuf_fix (thread_p, &vpid, OLD_PAGE, latch_mode, PGBUF_UNCONDITIONAL_LATCH);
-  (void) pgbuf_set_force_latch_wait (thread_p, save_force_latch_wait);
+  (void) logtb_set_thread_wait_msecs (thread_p, old_wait_msecs);
   if (cursor->page == NULL)
     {
       ASSERT_ERROR_AND_SET (error_code);
@@ -3640,6 +4156,7 @@ disk_stab_unit_reserve (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor, bool
   assert (log_unit != 0);
   /* safe guard: all bits in log_unit must be set */
   assert ((log_unit & *cursor->unit) == log_unit);
+  disk_stab_cache_store_unit (cursor->volheader->volid, cursor->pageid, cursor->offset_to_unit, *cursor->unit);
   if (context->purpose == DB_PERMANENT_DATA_PURPOSE)
     {
       /* log changes */
@@ -3961,6 +4478,12 @@ disk_rv_reserve_sectors (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   assert (((*stab_unit) & rv_unit) == 0);
   *stab_unit |= rv_unit;
 
+  {
+    VPID vpid;
+    pgbuf_get_vpid (rcv->pgptr, &vpid);
+    disk_stab_cache_store_unit (vpid.volid, vpid.pageid, rcv->offset, *stab_unit);
+  }
+
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
   /* update cache */
@@ -3975,10 +4498,46 @@ disk_rv_reserve_sectors (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   disk_log ("disk_rv_reserve_sectors", "reserved %d sectors in " PGBUF_PAGE_STATE_MSG ("sector table page")
 	    "\n\tstab_unit = " BIT64_HEXA_PRINT_FORMAT "\n\trv_unit = " BIT64_HEXA_PRINT_FORMAT,
-	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), *stab_unit, rv_unit);
+	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), (unsigned long long) *stab_unit, (unsigned long long) rv_unit);
 
   csect_exit (thread_p, CSECT_DISK_CHECK);
   return NO_ERROR;
+}
+
+/*
+ * disk_rv_note_unreserved_sectors () - tell the page buffer which sectors a sector unreserve record frees, while crash
+ *                                      recovery replays it (see pgbuf_rv_discard_unreserved_pages).
+ *
+ * return             : void
+ * stab_vpid (in)     : sector table page of the record
+ * unit_offset (in)   : offset of the unit in the sector table page (the record offset)
+ * data (in)          : record data (the unreserved bits of the unit)
+ * unreserve_lsa (in) : LSA of the record
+ */
+void
+disk_rv_note_unreserved_sectors (const VPID * stab_vpid, int unit_offset, const char *data,
+				 const LOG_LSA * unreserve_lsa)
+{
+  DISK_STAB_UNIT unit_bits;
+  VSID vsid;
+  int bit;
+
+  assert (stab_vpid != NULL && data != NULL && unreserve_lsa != NULL);
+  assert (unit_offset >= 0 && unit_offset < DISK_STAB_PAGE_UNITS_COUNT);
+  /* the sector table starts right after the volume header (see disk_stab_cursor_set_at_sectid) */
+  assert (stab_vpid->pageid > DISK_VOLHEADER_PAGE);
+
+  memcpy (&unit_bits, data, sizeof (unit_bits));
+  vsid.volid = stab_vpid->volid;
+  for (bit = 0; bit < DISK_STAB_UNIT_BIT_COUNT; bit++)
+    {
+      if (bit64_is_set (unit_bits, bit))
+	{
+	  vsid.sectid = ((stab_vpid->pageid - (DISK_VOLHEADER_PAGE + 1)) * DISK_STAB_PAGE_BIT_COUNT
+			 + unit_offset * DISK_STAB_UNIT_BIT_COUNT + bit);
+	  pgbuf_rv_add_unreserved_sector (&vsid, unreserve_lsa);
+	}
+    }
 }
 
 /*
@@ -4044,6 +4603,12 @@ disk_rv_unreserve_sectors (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   assert (((*stab_unit) & rv_unit) == rv_unit);
   *stab_unit &= ~rv_unit;
 
+  {
+    VPID vpid;
+    pgbuf_get_vpid (rcv->pgptr, &vpid);
+    disk_stab_cache_store_unit (vpid.volid, vpid.pageid, rcv->offset, *stab_unit);
+  }
+
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
   /* update cache */
@@ -4058,7 +4623,7 @@ disk_rv_unreserve_sectors (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   disk_log ("disk_rv_unreserve_sectors", "unreserved %d sectors in " PGBUF_PAGE_STATE_MSG ("sector table page")
 	    "\n\tstab_unit = " BIT64_HEXA_PRINT_FORMAT "\n\trv_unit = " BIT64_HEXA_PRINT_FORMAT,
-	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), *stab_unit, rv_unit);
+	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), (unsigned long long) *stab_unit, (unsigned long long) rv_unit);
 
   csect_exit (thread_p, CSECT_DISK_CHECK);
   return NO_ERROR;
@@ -4199,6 +4764,55 @@ disk_is_page_sector_reserved (THREAD_ENTRY * thread_p, VOLID volid, PAGEID pagei
 DISK_ISVALID
 disk_is_page_sector_reserved_with_debug_crash (THREAD_ENTRY * thread_p, VOLID volid, PAGEID pageid, bool debug_crash)
 {
+  if (pageid < 0)
+    {
+      assert (!debug_crash);
+      return DISK_INVALID;
+    }
+
+/* *INDENT-OFF* */
+  if (disk_Cache != NULL && volid >= 0 && volid <= LOG_MAX_DBVOLID)
+    {
+      const DISK_STAB_SNAPSHOT *snap = disk_Cache->stab_snapshots[volid].load (std::memory_order_acquire);
+      if (snap != NULL)
+	{
+	  if (pageid == DISK_VOLHEADER_PAGE || pageid <= snap->sys_lastpage)
+	    {
+	      return DISK_VALID;
+	    }
+
+	  const DKNSECTS nsect_total = snap->nsect_total.load (std::memory_order_acquire);
+	  const SECTID sectid = SECTOR_FROM_PAGEID (pageid);
+	  if (sectid >= nsect_total)
+	    {
+	      assert (!debug_crash);
+	      return DISK_INVALID;
+	    }
+
+	  const int unit_index = sectid / DISK_STAB_UNIT_BIT_COUNT;
+	  const int bit_offset = sectid % DISK_STAB_UNIT_BIT_COUNT;
+	  assert (unit_index >= 0 && unit_index < snap->n_units);
+	  const DISK_STAB_UNIT unit = snap->units[unit_index].load (std::memory_order_acquire);
+	  if (bit64_is_set (unit, bit_offset))
+	    {
+	      return DISK_VALID;
+	    }
+
+	  assert (!debug_crash);
+	  return DISK_INVALID;
+	}
+    }
+/* *INDENT-ON* */
+
+  return disk_is_page_sector_reserved_uncached (thread_p, volid, pageid, debug_crash);
+}
+
+/*
+ * disk_is_page_sector_reserved_uncached () - Is sector of page reserved (page-buffer fallback)?
+ */
+static DISK_ISVALID
+disk_is_page_sector_reserved_uncached (THREAD_ENTRY * thread_p, VOLID volid, PAGEID pageid, bool debug_crash)
+{
   PAGE_PTR page_volheader = NULL;
   DISK_VOLUME_HEADER *volheader;
   DISK_ISVALID isvalid = DISK_VALID;
@@ -4207,7 +4821,7 @@ disk_is_page_sector_reserved_with_debug_crash (THREAD_ENTRY * thread_p, VOLID vo
   int old_wait_msecs;
 
   old_check_interrupt = logtb_set_check_interrupt (thread_p, false);
-  old_wait_msecs = xlogtb_reset_wait_msecs (thread_p, LK_INFINITE_WAIT);
+  old_wait_msecs = logtb_set_thread_wait_msecs (thread_p, LK_INFINITE_WAIT);
 
   if (fileio_get_volume_descriptor (volid) == NULL_VOLDES || pageid < 0)
     {
@@ -4247,7 +4861,7 @@ disk_is_page_sector_reserved_with_debug_crash (THREAD_ENTRY * thread_p, VOLID vo
   isvalid = disk_is_sector_reserved (thread_p, volheader, sectid, debug_crash);
 
 exit:
-  xlogtb_reset_wait_msecs (thread_p, old_wait_msecs);
+  logtb_set_thread_wait_msecs (thread_p, old_wait_msecs);
   (void) logtb_set_check_interrupt (thread_p, old_check_interrupt);
 
   if (page_volheader)
@@ -4311,6 +4925,7 @@ disk_reserve_sectors (THREAD_ENTRY * thread_p, DB_VOLPURPOSE purpose, VOLID voli
   int nreserved;
   bool retried = false;
   bool did_extend = false;
+  bool is_sysop_started = false;
   int error_code = NO_ERROR;
 
   assert (purpose == DB_PERMANENT_DATA_PURPOSE || purpose == DB_TEMPORARY_DATA_PURPOSE);
@@ -4332,14 +4947,25 @@ disk_reserve_sectors (THREAD_ENTRY * thread_p, DB_VOLPURPOSE purpose, VOLID voli
 retry:
   disk_log ("disk_reserve_sectors", "reserve %d sectors for %s.", n_sectors, disk_purpose_to_string (purpose));
 
-  log_sysop_start (thread_p);
+  /* Temporary purpose reservations are not logged (disk_stab_unit_reserve), and the error path below reverts them
+   * by itself. A system operation would protect nothing, but it would hold the transaction's rmutex_topop until
+   * the reservation ends. Parallel query workers share the transaction, so they would wait for each other here, or
+   * forever for a main thread that waits for them inside its own system operation. */
+  if (purpose != DB_TEMPORARY_DATA_PURPOSE)
+    {
+      log_sysop_start (thread_p);
+      is_sysop_started = true;
+    }
 
   /* we don't want to conflict with disk check */
   error_code = csect_enter_as_reader (thread_p, CSECT_DISK_CHECK, INF_WAIT);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
-      log_sysop_abort (thread_p);
+      if (is_sysop_started)
+	{
+	  log_sysop_abort (thread_p);
+	}
       return error_code;
     }
 
@@ -4371,8 +4997,11 @@ retry:
   assert ((context.vsidp - reserved_sectors) == n_sectors);
 
   csect_exit (thread_p, CSECT_DISK_CHECK);
-  /* attach sys op to outer */
-  log_sysop_attach_to_outer (thread_p);
+  if (is_sysop_started)
+    {
+      /* attach sys op to outer */
+      log_sysop_attach_to_outer (thread_p);
+    }
 
 #if !defined (NDEBUG)
   if (did_extend)
@@ -4426,15 +5055,20 @@ error:
 
   csect_exit (thread_p, CSECT_DISK_CHECK);
 
-  /* abort any changes */
-  log_sysop_abort (thread_p);
+  if (is_sysop_started)
+    {
+      /* abort any changes */
+      log_sysop_abort (thread_p);
+    }
 
   /* The IO entries cover the volume extension half of this function; the latch entry covers the page fix half
    * (disk_get_volheader (), disk_stab_cursor_fix ()). What is left is a logic failure - see
    * disk_reserve_sectors_in_volume (), which returns ER_FAILED when the cache promised sectors the sector table
    * does not have. That is the case disk_check () below can actually repair. */
   if (error_code == ER_INTERRUPTED	/* interrupted error */
+      || error_code == ER_BO_MAXTEMP_SPACE_HAS_BEEN_EXCEEDED	/* temp_file_max_size_in_pages reached */
       || PGBUF_IS_LATCH_REFUSED_ERROR (error_code)	/* a page fix was refused, or its wait timed out */
+      || error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG	/* a new volume name does not fit in a volume header */
       || error_code == ER_IO_MOUNT_FAIL || error_code == ER_IO_FORMAT_OUT_OF_SPACE || error_code == ER_IO_WRITE
       || error_code == ER_BO_CANNOT_CREATE_VOL /* IO errors */ )
     {
@@ -4519,7 +5153,6 @@ disk_reserve_from_cache (THREAD_ENTRY * thread_p, DISK_RESERVE_CONTEXT * context
       if (extend_info->nsect_total - extend_info->nsect_free + context->n_cache_reserve_remaining > disk_Temp_max_sects)
 	{
 	  /* too much temporary space */
-	  assert (false);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_MAXTEMP_SPACE_HAS_BEEN_EXCEEDED, 1,
 		  disk_Temp_max_sects * DISK_SECTOR_NPAGES);
 	  disk_cache_unlock_reserve_for_purpose (context->purpose);
@@ -4900,6 +5533,7 @@ disk_stab_unit_unreserve (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor, bo
 	{
 	  /* remove immediately */
 	  (*cursor->unit) &= ~unreserve_bits;
+	  disk_stab_cache_store_unit (cursor->volheader->volid, cursor->pageid, cursor->offset_to_unit, *cursor->unit);
 	  pgbuf_set_dirty (thread_p, cursor->page, DONT_FREE);
 
 	  assert (context->purpose == DB_TEMPORARY_DATA_PURPOSE);
@@ -5319,6 +5953,85 @@ disk_type_to_string (DB_VOLTYPE voltype)
 }
 
 /*
+ * disk_vhdr_check_vol_names_size () - check that the volume names fit in the volume header page
+ *   return: NO_ERROR or ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG
+ *   vhdr(in): volume header
+ *   vol_fullname(in): new volume full name, or NULL to keep the current one
+ *   next_vol_fullname(in): new next volume full name, or NULL to keep the current one
+ *
+ * Note: The volume names are not trimmed to fit the page. They and the terminating null of the remarks must fit in
+ *       the page. Only the remarks are trimmed when the header grows.
+ */
+static int
+disk_vhdr_check_vol_names_size (const DISK_VOLUME_HEADER * vhdr, const char *vol_fullname,
+				const char *next_vol_fullname)
+{
+  int vol_fullname_size = vhdr->offset_to_next_vol_fullname - vhdr->offset_to_vol_fullname;
+  int next_vol_fullname_size = vhdr->offset_to_vol_remarks - vhdr->offset_to_next_vol_fullname;
+  int names_size;
+  const char *name;		/* the name being changed */
+  const char *other_name;	/* the name kept as it is */
+
+  if (vol_fullname != NULL)
+    {
+      vol_fullname_size = (int) strlen (vol_fullname) + 1;
+    }
+  if (next_vol_fullname != NULL)
+    {
+      next_vol_fullname_size = MIN ((int) strlen (next_vol_fullname) + 1, PATH_MAX);
+    }
+
+  names_size = vhdr->offset_to_vol_fullname + vol_fullname_size + next_vol_fullname_size;
+  if (names_size + 1 > DISK_VHDR_VAR_FIELDS_SIZE)
+    {
+      if (next_vol_fullname != NULL)
+	{
+	  name = next_vol_fullname;
+	  other_name = vol_fullname != NULL ? vol_fullname : vhdr->var_fields + vhdr->offset_to_vol_fullname;
+	}
+      else
+	{
+	  name = vol_fullname != NULL ? vol_fullname : "";
+	  other_name = vhdr->var_fields + vhdr->offset_to_next_vol_fullname;
+	}
+
+      /* The message shows the two names and their combined length. Each name and the remarks need a terminating
+       * null, so the combined length must be less than the area size minus 2. */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG, 4, other_name, name,
+	      vol_fullname_size + next_vol_fullname_size - 2,
+	      DISK_VHDR_VAR_FIELDS_SIZE - vhdr->offset_to_vol_fullname - 2);
+      return ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * disk_vhdr_trim_vol_remarks () - trim the end of the remarks so that a longer volume name fits in the header page
+ *
+ * return: the new remarks length
+ * vhdr(in/out): volume header
+ * remarks_length(in): current remarks length
+ * trim_size(in): number of bytes to cut from the end of the remarks
+ *
+ * Note: The trimmed part is not logged, so it cannot be restored. Record the trimming in the error log, as nothing
+ *       else tells the user that the remarks were cut.
+ */
+static int
+disk_vhdr_trim_vol_remarks (DISK_VOLUME_HEADER * vhdr, int remarks_length, int trim_size)
+{
+  int new_length = remarks_length - trim_size;
+
+  assert (trim_size > 0 && new_length >= 0);
+
+  disk_vhdr_get_vol_remarks (vhdr)[new_length] = '\0';
+  _er_log_debug (ARG_FILE_LINE, "the remarks of volume %d were trimmed from %d to %d bytes to fit a longer volume name "
+		 "in the header page\n", vhdr->volid, remarks_length, new_length);
+
+  return new_length;
+}
+
+/*
  * disk_vhdr_set_vol_fullname () -
  *   return: NO_ERROR
  *   vhdr(in):
@@ -5329,16 +6042,33 @@ disk_vhdr_set_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *vol_fullname)
 {
   int length_diff;
   int length_to_move;
+  int vol_fullname_size;
+  int next_vol_fullname_size;
+  int remarks_length;
+  int trim_size;
   int ret = NO_ERROR;
 
-  length_diff = vhdr->offset_to_vol_remarks;
+  ret = disk_vhdr_check_vol_names_size (vhdr, vol_fullname, NULL);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
 
-  length_to_move = (length_diff + (int) strlen (vhdr->var_fields + length_diff) + 1
-		    - vhdr->offset_to_next_vol_fullname);
+  vol_fullname_size = (int) strlen (vol_fullname) + 1;
+  next_vol_fullname_size = vhdr->offset_to_vol_remarks - vhdr->offset_to_next_vol_fullname;
+  remarks_length = (int) strlen (disk_vhdr_get_vol_remarks (vhdr));
 
   /* Difference in length between new name and old name */
-  length_diff = (((int) strlen (vol_fullname) + 1)
-		 - (vhdr->offset_to_next_vol_fullname - vhdr->offset_to_vol_fullname));
+  length_diff = vol_fullname_size - (vhdr->offset_to_next_vol_fullname - vhdr->offset_to_vol_fullname);
+
+  /* Trim the end of the remarks that would be pushed out of the page. */
+  trim_size = vhdr->offset_to_vol_remarks + remarks_length + 1 + length_diff - DISK_VHDR_VAR_FIELDS_SIZE;
+  if (trim_size > 0)
+    {
+      remarks_length = disk_vhdr_trim_vol_remarks (vhdr, remarks_length, trim_size);
+    }
+
+  length_to_move = next_vol_fullname_size + remarks_length + 1;
 
   if (length_diff != 0)
     {
@@ -5367,6 +6097,8 @@ disk_vhdr_set_next_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *next_vol
   int length_to_move;
   int ret = NO_ERROR;
   int next_vol_fullname_size;
+  int remarks_length;
+  int trim_size;
 
   if (next_vol_fullname == NULL)
     {
@@ -5382,12 +6114,25 @@ disk_vhdr_set_next_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *next_vol
 	}
     }
 
-  length_diff = vhdr->offset_to_vol_remarks;
+  ret = disk_vhdr_check_vol_names_size (vhdr, NULL, next_vol_fullname);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
 
-  length_to_move = (int) strlen (vhdr->var_fields + length_diff) + 1;
+  remarks_length = (int) strlen (disk_vhdr_get_vol_remarks (vhdr));
 
   /* Difference in length between new name and old name */
   length_diff = (next_vol_fullname_size - (vhdr->offset_to_vol_remarks - vhdr->offset_to_next_vol_fullname));
+
+  /* Trim the end of the remarks that would be pushed out of the page. */
+  trim_size = vhdr->offset_to_vol_remarks + remarks_length + 1 + length_diff - DISK_VHDR_VAR_FIELDS_SIZE;
+  if (trim_size > 0)
+    {
+      remarks_length = disk_vhdr_trim_vol_remarks (vhdr, remarks_length, trim_size);
+    }
+
+  length_to_move = remarks_length + 1;
 
   if (length_diff != 0)
     {
@@ -5415,13 +6160,15 @@ disk_vhdr_set_vol_remarks (DISK_VOLUME_HEADER * vhdr, const char *vol_remarks)
 
   if (vol_remarks != NULL)
     {
-      maxsize = (DB_PAGESIZE - offsetof (DISK_VOLUME_HEADER, var_fields) - vhdr->offset_to_vol_remarks);
+      /* room for the remarks including its terminating null */
+      maxsize = DISK_VHDR_VAR_FIELDS_SIZE - vhdr->offset_to_vol_remarks;
+      assert (maxsize > 0);
 
-      if ((int) strlen (vol_remarks) > maxsize)
+      if ((int) strlen (vol_remarks) >= maxsize)
 	{
 	  /* Does not fit.. Truncate the comment */
 	  (void) strncpy (disk_vhdr_get_vol_remarks (vhdr), vol_remarks, maxsize - 1);
-	  vhdr->var_fields[maxsize] = '\0';
+	  vhdr->var_fields[vhdr->offset_to_vol_remarks + maxsize - 1] = '\0';
 	}
       else
 	{
@@ -5921,6 +6668,44 @@ disk_get_boot_db_charset (THREAD_ENTRY * thread_p, INT16 volid, INTL_CODESET * d
   *db_charset = (INTL_CODESET) vhdr->db_charset;
 
   pgbuf_unfix_and_init (thread_p, pgptr);
+
+  return NO_ERROR;
+}
+
+/*
+ * disk_check_storage_format () - Reject a volume formatted with another storage format
+ *   return: NO_ERROR or ER_BO_INCOMPATIBLE_STORAGE_FORMAT
+ *   volid(in): Permanent volume identifier
+ *
+ * Note: Unreleased builds of one disk compatibility level can still change the storage format. Their databases
+ *       must be recreated, and this check makes boot refuse them before any other page is read or recovered.
+ */
+int
+disk_check_storage_format (THREAD_ENTRY * thread_p, INT16 volid)
+{
+  DISK_VOLUME_HEADER *vhdr;
+  PAGE_PTR pgptr = NULL;
+  INT32 storage_format;
+
+  int error_code = NO_ERROR;
+
+  error_code = disk_get_volheader (thread_p, volid, PGBUF_LATCH_READ, &pgptr, &vhdr);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  storage_format = vhdr->storage_format;
+
+  pgbuf_unfix_and_init (thread_p, pgptr);
+
+  if (storage_format != DISK_STORAGE_FORMAT_REVISION)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_INCOMPATIBLE_STORAGE_FORMAT, 2, storage_format,
+	      DISK_STORAGE_FORMAT_REVISION);
+      return ER_BO_INCOMPATIBLE_STORAGE_FORMAT;
+    }
 
   return NO_ERROR;
 }
@@ -6440,6 +7225,13 @@ disk_check_volume (THREAD_ENTRY * thread_p, INT16 volid, bool repair)
       valid = DISK_INVALID;
     }
 
+/* *INDENT-OFF* */
+  if (valid == DISK_VALID && volheader->type == DB_PERMANENT_VOLTYPE)
+    {
+      valid = disk_stab_cache_check_volume (thread_p, volid, volheader, repair);
+    }
+/* *INDENT-ON* */
+
 exit:
   if (page_volheader != NULL)
     {
@@ -6863,6 +7655,119 @@ disk_sectors_to_extend_npages (const int num_pages)
 {
   return DISK_SECTS_ROUND_UP (DISK_PAGES_TO_SECTS (num_pages));
 }
+
+/* *INDENT-OFF* */
+/*
+ * disk_stab_cache_check_volume () - verify (or repair) the in-memory sector-allocation snapshot against disk.
+ */
+static DISK_ISVALID
+disk_stab_cache_check_volume (THREAD_ENTRY * thread_p, VOLID volid, const DISK_VOLUME_HEADER * volheader, bool repair)
+{
+  DISK_STAB_SNAPSHOT *snap = disk_Cache->stab_snapshots[volid].load (std::memory_order_acquire);
+  if (snap == NULL)
+    {
+      return DISK_VALID;
+    }
+
+  bool header_mismatch = (snap->sys_lastpage != volheader->sys_lastpage
+			  || snap->nsect_total.load (std::memory_order_acquire) != volheader->nsect_total
+			  || snap->nsect_max != volheader->nsect_max);
+  if (header_mismatch)
+    {
+      assert (false);
+      if (!repair)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DISK_INCONSISTENT_VOL_HEADER, 1,
+		  fileio_get_volume_label (volid, PEEK));
+	  return DISK_INVALID;
+	}
+      if (snap->sys_lastpage != volheader->sys_lastpage || snap->nsect_max != volheader->nsect_max)
+	{
+	  int error_code = disk_stab_cache_load_volume_with_header (thread_p, volid, volheader);
+	  if (error_code != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return DISK_ERROR;
+	    }
+	  snap = disk_Cache->stab_snapshots[volid].load (std::memory_order_acquire);
+	  if (snap == NULL)
+	    {
+	      return DISK_VALID;
+	    }
+	}
+      else
+	{
+	  snap->nsect_total.store (volheader->nsect_total, std::memory_order_release);
+	}
+    }
+
+  struct stab_cache_check_ctx
+  {
+    DISK_STAB_SNAPSHOT *snap;
+    bool repair;
+    bool mismatch;
+  } ctx = { snap, repair, false };
+
+  auto verify_unit = [] (THREAD_ENTRY * /* thread_p */, DISK_STAB_CURSOR * cursor, bool * stop, void *args)
+  {
+    stab_cache_check_ctx *c = (stab_cache_check_ctx *) args;
+    int unit_index = (cursor->pageid - cursor->volheader->stab_first_page) * DISK_STAB_PAGE_UNITS_COUNT
+		     + cursor->offset_to_unit;
+    if (unit_index < 0 || unit_index >= c->snap->n_units)
+      {
+	c->mismatch = true;
+	*stop = true;
+	return NO_ERROR;
+      }
+    if (c->snap->units[unit_index].load (std::memory_order_acquire) != *cursor->unit)
+      {
+	assert (false);
+	if (c->repair)
+	  {
+	    c->snap->units[unit_index].store (*cursor->unit, std::memory_order_release);
+	  }
+	else
+	  {
+	    c->mismatch = true;
+	    *stop = true;
+	  }
+      }
+    return NO_ERROR;
+  };
+
+  int error_code = disk_stab_iterate_units_all (thread_p, volheader, PGBUF_LATCH_READ, verify_unit, &ctx);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return DISK_ERROR;
+    }
+  if (ctx.mismatch)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DISK_INCONSISTENT_VOL_HEADER, 1,
+	      fileio_get_volume_label (volid, PEEK));
+      return DISK_INVALID;
+    }
+  return DISK_VALID;
+}
+/* *INDENT-ON* */
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+bool
+bridge_disk_stab_cache_is_ready (VOLID volid)
+{
+  if (disk_Cache == NULL || volid < 0 || volid > LOG_MAX_DBVOLID)
+    {
+      return false;
+    }
+  return disk_Cache->stab_snapshots[volid].load (std::memory_order_acquire) != NULL;
+}
+
+DISK_ISVALID
+bridge_disk_is_page_sector_reserved_uncached (THREAD_ENTRY * thread_p, VOLID volid, PAGEID pageid)
+{
+  return disk_is_page_sector_reserved_uncached (thread_p, volid, pageid, false);
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 /************************************************************************/
 /* End of file                                                          */

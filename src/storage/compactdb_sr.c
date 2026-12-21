@@ -37,6 +37,8 @@
 #include "dbtype.h"
 #include "boot_sr.h"
 #include "locator_sr.h"
+#include "log_manager.h"
+#include "heap_oos.hpp"
 #include "set_object.h"
 #include "xserver_interface.h"
 #include "server_interface.h"
@@ -47,6 +49,7 @@ static bool compact_started = false;
 static int last_tran_index = -1;
 
 static bool is_class (OID * obj_oid, OID * class_oid);
+static bool is_decache_notice (const LC_COPYAREA_ONEOBJ * obj);
 static int process_set (THREAD_ENTRY * thread_p, DB_SET * set);
 static int process_value (THREAD_ENTRY * thread_p, DB_VALUE * value);
 static int process_object (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CACHE_ATTRINFO * attr_info,
@@ -76,6 +79,16 @@ is_class (OID * obj_oid, OID * class_oid)
 }
 
 /*
+ * is_decache_notice () - an entry that lock_notify_isolation_incons () appends to a copy area: it has no record and
+ *			  may name an object of another class; a fetched row it flags keeps its record
+ */
+static bool
+is_decache_notice (const LC_COPYAREA_ONEOBJ * obj)
+{
+  return obj->operation == LC_FETCH_DECACHE_LOCK && obj->offset < 0;
+}
+
+/*
  * process_value () - process a value
  *
  * return : error status
@@ -93,10 +106,13 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
     case DB_TYPE_OID:
       {
 	OID *ref_oid;
-	OID ref_class_oid;
+	OID ref_class_oid = OID_INITIALIZER;
 	HEAP_SCANCACHE scan_cache;
+	MVCC_SNAPSHOT dirty_snapshot;
 
 	ref_oid = db_get_oid (value);
+	/* heap_get_visible_version fills the class only when it is NULL */
+	OID_SET_NULL (&ref_class_oid);
 
 	if (OID_ISNULL (ref_oid))
 	  {
@@ -104,8 +120,13 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 	  }
 
 	heap_scancache_quick_start (&scan_cache);
-	scan_cache.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
-	scan_code = heap_get_visible_version (thread_p, ref_oid, &ref_class_oid, NULL, &scan_cache, PEEK, NULL_CHN);
+	/* the value is from the last version: check that the object exists now, not in the transaction snapshot */
+	dirty_snapshot.snapshot_fnc = mvcc_satisfies_dirty;
+	scan_cache.mvcc_snapshot = &dirty_snapshot;
+	/* existence/class probe: recdes is NULL, so no record body is consumed (CBRD-26847) */
+	scan_code =
+	  heap_get_visible_version (thread_p, ref_oid, &ref_class_oid, NULL, &scan_cache, PEEK, NULL_CHN,
+				    HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 	heap_scancache_end (thread_p, &scan_cache);
 
 	if (scan_code == S_ERROR)
@@ -115,6 +136,9 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 	  }
 	else if (scan_code != S_SUCCESS)
 	  {
+	    /* The referenced object does not exist. Clear the error that the read sets for a deleted object. */
+	    er_clear ();
+
 	    OID_SET_NULL (ref_oid);
 	    return_value = 1;
 	    break;
@@ -186,9 +210,9 @@ process_set (THREAD_ENTRY * thread_p, DB_SET * set)
  * process_object - process an object
  *    return: 1 - object has changed
  *	      0 - object has not changed
- *	     -1 - object failed
+ *	     -1 or an error code - object failed
  *    upd_scancache(in):
- *    attr_info(in):
+ *    attr_info(in/out):
  *    oid(in): the oid of the object to process
  */
 static int
@@ -211,7 +235,8 @@ process_object (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CA
 
   /* get object with X_LOCK */
   scan_code = locator_lock_and_get_object (thread_p, oid, &upd_scancache->node.class_oid, &copy_recdes, upd_scancache,
-					   X_LOCK, COPY, NULL_CHN, LOG_WARNING_IF_DELETED);
+					   X_LOCK, COPY, NULL_CHN, LOG_WARNING_IF_DELETED, false, false,
+					   HEAP_RECDES_DONT_CONSUME_RAW_BYTES, NULL);
   if (scan_code != S_SUCCESS)
     {
       if (er_errid () == ER_HEAP_UNKNOWN_OBJECT)
@@ -225,6 +250,12 @@ process_object (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CA
 	  return 0;
 	}
 
+      return -1;
+    }
+
+  /* rewrite the locked last version: the snapshot version in the copy area misses updates committed since */
+  if (desc_disk_to_attr_info (thread_p, oid, &copy_recdes, attr_info) != NO_ERROR)
+    {
       return -1;
     }
 
@@ -259,7 +290,7 @@ process_object (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CA
 	locator_attribute_info_force (thread_p, &upd_scancache->node.hfid, oid, attr_info, atts_id, updated_n_attrs_id,
 				      LC_FLUSH_UPDATE, SINGLE_ROW_UPDATE, upd_scancache, &force_count, false,
 				      REPL_INFO_TYPE_RBR_NORMAL, DB_NOT_PARTITIONED_CLASS, NULL, NULL, NULL,
-				      UPDATE_INPLACE_NONE, &copy_recdes, false);
+				      UPDATE_INPLACE_NONE, &copy_recdes, LOCATOR_LOCK_AT_SELECT);
       if (error_code != NO_ERROR)
 	{
 	  if (error_code == ER_MVCC_NOT_SATISFIED_REEVALUATION)
@@ -342,7 +373,6 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
   LC_COPYAREA *fetch_area = NULL;	/* Area where objects are received */
   struct lc_copyarea_manyobjs *mobjs;	/* Describe multiple objects in area */
   struct lc_copyarea_oneobj *obj;	/* Describe on object in area */
-  RECDES recdes;
   HEAP_CACHE_ATTRINFO attr_info;
   HEAP_SCANCACHE upd_scancache;
   int ret = NO_ERROR, object_processed;
@@ -404,6 +434,12 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 
 	      for (i = 0; i < mobjs->num_objs; i++)
 		{
+		  if (is_decache_notice (obj))
+		    {
+		      obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
+		      continue;
+		    }
+
 		  if (obj->length > *space_to_process)
 		    {
 		      if (*space_to_process == max_space_to_process)
@@ -419,7 +455,10 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 
 			  for (j = i; j < mobjs->num_objs; j++)
 			    {
-			      lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
+			      if (!is_decache_notice (obj))
+				{
+				  lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
+				}
 			      obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
 			    }
 
@@ -435,29 +474,22 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 		      *space_to_process -= obj->length;
 
 		      (*total_objects)++;
-		      LC_RECDES_TO_GET_ONEOBJ (fetch_area, obj, &recdes);
+		      object_processed = process_object (thread_p, &upd_scancache, &attr_info, &obj->oid);
 
-		      if (desc_disk_to_attr_info (thread_p, &obj->oid, &recdes, &attr_info) == NO_ERROR)
+		      if (object_processed != 1)
 			{
-			  object_processed = process_object (thread_p, &upd_scancache, &attr_info, &obj->oid);
+			  lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
 
-			  if (object_processed != 1)
+			  if (object_processed < 0)
 			    {
-			      lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
-
-			      if (object_processed == -1)
-				{
-				  (*failed_objects)++;
-				}
-			    }
-			  else
-			    {
-			      (*modified_objects)++;
+			      /* the object is not updated; clear the error, or the next objects fail on it */
+			      (*failed_objects)++;
+			      er_clear ();
 			    }
 			}
 		      else
 			{
-			  (*failed_objects)++;
+			  (*modified_objects)++;
 			}
 		    }
 
@@ -494,6 +526,182 @@ end:
 }
 
 
+#if defined (SA_MODE)
+/*
+ * compact_rewrite_needed () - whether the standalone compactdb must rewrite a row
+ *    return: true when a reference was set to NULL or the row is not in the last representation
+ *    attr_info(in): the values of the row
+ *    n_atts_id(in): the number of attributes whose reference was set to NULL
+ *
+ * Note: The same rule as process_object () of the client-server compactdb.
+ */
+static bool
+compact_rewrite_needed (const HEAP_CACHE_ATTRINFO * attr_info, int n_atts_id)
+{
+  return (n_atts_id > 0
+	  || (attr_info->read_classrepr != NULL && attr_info->last_classrepr != NULL
+	      && attr_info->read_classrepr->id != attr_info->last_classrepr->id));
+}
+
+/*
+ * compact_force_row () - write a row of the standalone compactdb in one system operation
+ *    return: NO_ERROR or error code
+ *
+ * Note: When the write fails, the system operation is aborted, so the row, its OOS chains and its index entries stay
+ *       as they were. When it succeeds, the operation is attached to the transaction, and its postpones run at commit.
+ */
+static int
+compact_force_row (THREAD_ENTRY * thread_p, const HFID * hfid, OID * oid, HEAP_CACHE_ATTRINFO * attr_info,
+		   ATTR_ID * atts_id, int n_atts_id, HEAP_SCANCACHE * upd_scancache, RECDES * copy_recdes)
+{
+  int force_count = 0;
+  int error_code;
+#if !defined (NDEBUG)
+  int sysop_level;
+#endif
+
+  log_sysop_start (thread_p);
+#if !defined (NDEBUG)
+  sysop_level = log_get_system_op_level (thread_p);
+#endif
+  /* Foreign keys are not checked: the rewrite changes no key value, and a reference that it sets to NULL cannot
+   * violate a foreign key. The standalone loaddb loads rows without the check, so such a row can have no parent. */
+  error_code =
+    locator_attribute_info_force (thread_p, hfid, oid, attr_info, atts_id, n_atts_id, LC_FLUSH_UPDATE,
+				  SINGLE_ROW_UPDATE, upd_scancache, &force_count, true, REPL_INFO_TYPE_RBR_NORMAL,
+				  DB_NOT_PARTITIONED_CLASS, NULL, NULL, NULL, UPDATE_INPLACE_CURRENT_MVCCID,
+				  copy_recdes, LOCATOR_LOCK_AT_SELECT);
+  /* the update ends every system operation it starts, so the one of this row is still the innermost */
+  assert (log_get_system_op_level (thread_p) == sysop_level);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      /* drop the OOS insert state of the failed row, as the other callers do */
+      (void) heap_oos_begin_insert_publication (thread_p);
+      log_sysop_abort (thread_p);
+    }
+  else
+    {
+      log_sysop_attach_to_outer (thread_p);
+    }
+
+  return error_code;
+}
+
+/*
+ * xboot_compact_rewrite_instance () - rewrite an instance in the last representation of its class, for the standalone
+ *				       compactdb
+ *    return: NO_ERROR or error code
+ *    hfid(in): the heap of the class
+ *    class_oid(in): the class of the instance
+ *    oid(in): the instance
+ *
+ * Note: The attribute layer lays out the row, as it does for an UPDATE and for the client-server compactdb, so a
+ *       large variable value moves to OOS and a non-system-class row that would need REC_BIGONE is rejected with
+ *       ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE before anything is written (CBRD-27924). A reference to an object that no
+ *       longer exists is set to NULL. The row is updated in place; the chains its old version referenced and the new
+ *       one does not are reclaimed when the transaction commits.
+ *
+ *       A row that has no reference to clear and is already in the last representation is not written. The writes
+ *       of a row are in one system operation (compact_force_row), so a failed row stays as it was.
+ *
+ *       The client reaches this function through boot_compact_rewrite_instance (), which enters the server, so the
+ *       attribute layer reads every reference, also one in a collection, as an OID.
+ */
+int
+xboot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * oid)
+{
+  HEAP_SCANCACHE upd_scancache;
+  HEAP_CACHE_ATTRINFO attr_info;
+  HEAP_GET_CONTEXT context;
+  HEAP_ATTRVALUE *value;
+  RECDES copy_recdes;
+  SCAN_CODE scan_code;
+  ATTR_ID *atts_id = NULL;
+  int n_atts_id = 0, i;
+  int error_code = NO_ERROR;
+  bool attr_info_started = false;
+
+  assert (hfid != NULL && class_oid != NULL && oid != NULL);
+
+  error_code = heap_scancache_start_modify (thread_p, &upd_scancache, hfid, class_oid, SINGLE_ROW_UPDATE, NULL);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  error_code = heap_attrinfo_start (thread_p, class_oid, -1, NULL, &attr_info);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto end;
+    }
+  attr_info_started = true;
+
+  /* the stored record, with its OOS stubs: the attribute layer reads their values, and the update compares them
+   * with the new record to reclaim the chains it drops */
+  copy_recdes.data = NULL;
+  heap_init_get_context (thread_p, &context, oid, class_oid, &copy_recdes, &upd_scancache, COPY, NULL_CHN,
+			 HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  scan_code = heap_get_last_version (thread_p, &context);
+  heap_clean_get_context (thread_p, &context);
+  if (scan_code != S_SUCCESS)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      goto end;
+    }
+
+  error_code = heap_attrinfo_read_dbvalues (thread_p, oid, &copy_recdes, &attr_info);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto end;
+    }
+
+  atts_id = (ATTR_ID *) db_private_alloc (thread_p, MAX (attr_info.num_values, 1) * sizeof (ATTR_ID));
+  if (atts_id == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      goto end;
+    }
+
+  for (i = 0, value = attr_info.values; i < attr_info.num_values; i++, value++)
+    {
+      int changed = process_value (thread_p, &value->dbvalue);
+      if (changed > 0)
+	{
+	  value->state = HEAP_WRITTEN_ATTRVALUE;
+	  atts_id[n_atts_id++] = value->attrid;
+	}
+      else if (changed != NO_ERROR)
+	{
+	  error_code = changed;
+	  goto end;
+	}
+    }
+
+  if (compact_rewrite_needed (&attr_info, n_atts_id))
+    {
+      error_code =
+	compact_force_row (thread_p, hfid, oid, &attr_info, atts_id, n_atts_id, &upd_scancache, &copy_recdes);
+    }
+
+end:
+  if (atts_id != NULL)
+    {
+      db_private_free_and_init (thread_p, atts_id);
+    }
+  if (attr_info_started)
+    {
+      heap_attrinfo_end (thread_p, &attr_info);
+    }
+  heap_scancache_end_modify (thread_p, &upd_scancache);
+
+  return error_code;
+}
+#endif /* SA_MODE */
+
  /*
   * boot_compact_db - compact specified classes
   * HEAP_CACHE_ATTRINFO structure
@@ -512,7 +720,10 @@ end:
   *    modified_objects(out): count modified objects for each class
   *    big_objects(out): count big objects for each class
   *    initial_last_repr_id(in, out): the list of initial last class
-  * representation
+  * representation; COMPACTDB_REPR_KEEP for a class that an earlier call left with an object it did not convert
+  *
+  * Note: a class may take several calls, and each call counts its objects from zero. The old representations are
+  *   dropped only when no call of the class failed an object or skipped a big object, which still needs them.
   */
 int
 boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int space_to_process,
@@ -620,7 +831,9 @@ boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int s
 	  break;
 	}
 
-      if (delete_old_repr && OID_ISNULL (last_processed_oid) && failed_objects[i] == 0
+      /* initial_last_repr_id[i] is COMPACTDB_REPR_KEEP, never a representation id, after an earlier call of the class
+       * failed or skipped an object */
+      if (delete_old_repr && OID_ISNULL (last_processed_oid) && failed_objects[i] == 0 && big_objects[i] == 0
 	  && heap_get_class_repr_id (thread_p, class_oids + i) == initial_last_repr_id[i])
 	{
 	  lock_ret =
@@ -647,6 +860,13 @@ boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int s
 
 	      break;
 	    }
+	}
+
+      if (!OID_ISNULL (last_processed_oid) && (failed_objects[i] > 0 || big_objects[i] > 0))
+	{
+	  /* the class goes on in the next call, which counts from zero: an object that this call did not convert still
+	   * needs the old representations */
+	  initial_last_repr_id[i] = COMPACTDB_REPR_KEEP;
 	}
 
       if (space_to_process == 0)

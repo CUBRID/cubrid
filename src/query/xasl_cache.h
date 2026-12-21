@@ -30,6 +30,7 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include "xasl.h"
+#include "bind_variant.h"
 
 // forward definitions
 struct compile_context;
@@ -44,7 +45,8 @@ struct xcache_related_object
 {
   OID oid;
   LOCK lock;
-  int tcard;
+  int tcard;			/* heap pages of the class when the plan was compiled; < 0 = not checked */
+  INT64 nrows;			/* ... and its rows */
 };
 
 enum xcache_cleanup_reason
@@ -127,6 +129,13 @@ struct xasl_cache_ent
   /* RT check */
   INT64 time_last_rt_check;
 
+  /* bind-value plan variants of this query (bind_variant.h); NULL until a client asks. Guarded by
+   * cache_clones_mutex: a mutex of its own would grow every cache entry, variants or not. */
+  struct xcache_bind_dir *bind_dir;
+  /* a recompiled base entry that has not yet taken its predecessor's bind_dir over: a client
+   * must not start a directory of its own on it meanwhile */
+  bool bind_dir_pending;
+
   bool initialized;
 
   // *INDENT-OFF*
@@ -160,6 +169,7 @@ extern int xcache_find_sha1 (THREAD_ENTRY * thread_p, const SHA1Hash * sha1, con
 			     XASL_CACHE_ENTRY ** xcache_entry, xasl_cache_rt_check_result * rt_check);
 extern int xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid,
 					    XASL_CACHE_ENTRY ** xcache_entry, XASL_CLONE * xclone);
+extern int xcache_clone_fixed_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL_CLONE * xclone);
 extern void xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
 extern int xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_STREAM * stream,
 			  int n_oid, const OID * class_oids, const int *class_locks,
@@ -167,6 +177,7 @@ extern int xcache_insert (THREAD_ENTRY * thread_p, const compile_context * conte
 extern void xcache_remove_by_oid (THREAD_ENTRY * thread_p, const OID * oid);
 extern void xcache_remove_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1);
 extern void xcache_drop_all (THREAD_ENTRY * thread_p);
+extern int xcache_drop_clones (THREAD_ENTRY * thread_p, const char *sha1);
 extern void xcache_dump (THREAD_ENTRY * thread_p, FILE * fp);
 
 extern bool xcache_can_entry_cache_list (XASL_CACHE_ENTRY * xcache_entry);
@@ -176,5 +187,7 @@ extern int xcache_get_entry_count (void);
 extern bool xcache_uses_clones (void);
 
 extern int xcache_invalidate_qcaches (THREAD_ENTRY * thread_p, const OID * oid);
+
+extern int xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, BIND_VARIANT_REPLY * reply);
 
 #endif /* _XASL_CACHE_H_ */

@@ -42,6 +42,23 @@
          || (client_type) == DB_CLIENT_TYPE_RO_BROKER_REPLICA_ONLY \
          || (client_type) == DB_CLIENT_TYPE_LOADDB_UTILITY)
 
+/* the client types a client may register as */
+#define BOOT_IS_DEFINED_CLIENT_TYPE(client_type) \
+        ((client_type) >= DB_CLIENT_TYPE_DEFAULT \
+         && (client_type) < DB_CLIENT_TYPE_MAX \
+         && (client_type) != DB_CLIENT_TYPE_OBSOLETE_ADMIN_CSQL_REBUILD_CATALOG)
+
+/* client types the server lets in without the declared user's password proof, but only from this
+ * host or from an HA node */
+#define BOOT_PROOF_EXEMPT_CLIENT_TYPE(client_type) \
+        (BOOT_ADMIN_CLIENT_TYPE (client_type) \
+         || BOOT_LOG_REPLICATOR_TYPE (client_type))
+
+/* client types that must prove the declared user's password wherever they connect from; any
+ * client type added later is one of them */
+#define BOOT_PASSWORD_PROOF_CLIENT_TYPE(client_type) \
+        (!BOOT_PROOF_EXEMPT_CLIENT_TYPE (client_type))
+
 #define BOOT_READ_ONLY_CLIENT_TYPE(client_type) \
         ((client_type) == DB_CLIENT_TYPE_READ_ONLY_CSQL \
          || (client_type) == DB_CLIENT_TYPE_READ_ONLY_BROKER \
@@ -124,7 +141,7 @@ struct boot_db_path_info
   char *db_path;
   char *vol_path;
   char *log_path;
-  char *lob_path;
+  char *lobfile_path;
   char *db_host;
   char *db_comments;
 };
@@ -157,7 +174,7 @@ struct boot_server_credential
 {
   char *db_full_name;		/* PATH_MAX */
   char *host_name;		/* CUB_MAXHOSTNAMELEN */
-  char *lob_path;		/* PATH_MAX + LOB_PATH_PREFIX_MAX */
+  char *lobfile_path;		/* PATH_MAX + LOBFILE_PATH_PREFIX_MAX */
   int process_id;
   OID root_class_oid;
   HFID root_class_hfid;
@@ -172,8 +189,8 @@ struct boot_server_credential
 
 extern char boot_Host_name[CUB_MAXHOSTNAMELEN];
 
-#define LOB_PATH_PREFIX_MAX     ES_URI_PREFIX_MAX
-#define LOB_PATH_DEFAULT_PREFIX ES_POSIX_PATH_PREFIX
+#define LOBFILE_PATH_PREFIX_MAX     ES_URI_PREFIX_MAX
+#define LOBFILE_PATH_DEFAULT_PREFIX ES_POSIX_PATH_PREFIX
 
 /* Compose the full name of a database */
 

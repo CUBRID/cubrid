@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -145,7 +144,7 @@ namespace hist
   }
 
   char *HistogramBuilder::build (THREAD_ENTRY *thread_p, DB_TYPE type, std::int64_t total_rows,
-				 double null_frequency, int *histogram_total_length)
+				 double null_frequency, int column_precision, int *histogram_total_length)
   {
     /* ---- precompute record sizes  ---- */
     const std::uint32_t mcv_area_size    = hist::MCV_RECORD_SIZE * static_cast<std::uint32_t> (mcvs_.size());
@@ -273,9 +272,21 @@ namespace hist
     OR_PUT_INT (buffer + hist::HV2_STR_SIZE, static_cast<int> (cur_str_off_));
     OR_PUT_INT (buffer + hist::HV2_TYPE, static_cast<int> (type));
     OR_PUT_INT (buffer + hist::HV2_TOTAL_SIZE, static_cast<int> (total_size));
-    OR_PUT_INT (buffer + hist::HV2_RESERVED, 0);
+    /* the column's declared width, so the planner can re-pad stored CHAR values the way the
+     * executor sees them; 0 means "no width" and disables re-padding (CBRD-27251) */
+    OR_PUT_INT (buffer + hist::HV2_PRECISION, column_precision);
     OR_PUT_INT64 (buffer + hist::HV2_TOTAL_ROWS, &total_rows);
     OR_PUT_DOUBLE (buffer + hist::HV2_NULL_FREQ, null_frequency);
+    std::int64_t nonmcv_ndv_raw = nonmcv_ndv_raw_;
+    if (nonmcv_ndv_raw < 0)
+      {
+	nonmcv_ndv_raw = 0;
+	for (const Bucket &b : buckets_)
+	  {
+	    nonmcv_ndv_raw += b.approx_ndv;
+	  }
+      }
+    OR_PUT_INT64 (buffer + hist::HV2_NONMCV_NDV_RAW, &nonmcv_ndv_raw);
 
     *histogram_total_length = static_cast<int> (total_size);
     return buffer;

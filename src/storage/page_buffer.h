@@ -175,7 +175,8 @@ typedef enum
 				 * disk. Must pass validation test and must be fixed from disk if it doesn't exist in
 				 * buffer. */
   NEW_PAGE,			/* Fetch newly allocated page. Must pass validation test but it can be created directly
-				 * in buffer without fixing from disk. */
+				 * in buffer without fixing from disk. The page comes back empty (body zeroed, no tde
+				 * bits); a permanent page then starts its life with pgbuf_init_new_page. */
   OLD_PAGE_IF_IN_BUFFER,	/* Fetch existing page only if is valid and if it exists in page buffer. Page may be
 				 * deallocated or flushed and invalidated from buffer, in which case fixing page is not
 				 * necessary. */
@@ -273,11 +274,21 @@ extern PAGE_PTR pgbuf_fix_with_retry (THREAD_ENTRY * thread_p, const VPID * vpid
 				      PGBUF_LATCH_MODE request_mode, int retry);
 extern void pgbuf_flush (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, bool free_page);
 
-/* simple fix is used only for reading temporary files */
-PAGE_PTR pgbuf_simple_fix (THREAD_ENTRY * thread_p, const VPID * vpid, bool need_fix);
+/* simple fix only finds temporary file pages already in the buffer, to drop them when a temporary file's pages are
+ * released (file destroy, temp cache put, temp truncate; only file destroy also returns the sectors) */
+PAGE_PTR pgbuf_simple_fix (THREAD_ENTRY * thread_p, const VPID * vpid);
 void pgbuf_simple_unfix (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 int pgbuf_dealloc_temp_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, bool need_free);
 
+/* discard the buffered pages of a destroyed file's sectors without flushing or logging */
+extern void pgbuf_discard_pages_of_sectors (THREAD_ENTRY * thread_p, const VSID * vsids, int nsects);
+/* keep a checkpoint redo point out of the log ranges that discarded dirty pages miss on disk */
+extern void pgbuf_discard_redo_bound_apply (LOG_LSA * redo_lsa, const LOG_LSA * prev_redo_lsa);
+/* crash recovery: drop the pages that redo re-created for files destroyed later in the log */
+extern void pgbuf_rv_add_unreserved_sector (const VSID * vsid, const LOG_LSA * unreserve_lsa);
+extern void pgbuf_rv_discard_unreserved_pages (THREAD_ENTRY * thread_p);
+
+/* pgbuf_fix: a thread holding the page READ-latched must not request WRITE; use pgbuf_promote_read_latch (). */
 #if !defined(NDEBUG)
 
 #define pgbuf_fix(thread_p, vpid, fetch_mode, requestmode, condition) \
@@ -367,6 +378,11 @@ extern int pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_r
 extern int pgbuf_flush_checkpoint (THREAD_ENTRY * thread_p, const LOG_LSA * flush_upto_lsa,
 				   const LOG_LSA * prev_chkpt_redo_lsa, LOG_LSA * smallest_lsa, int *flushed_page_cnt);
 extern int pgbuf_flush_all (THREAD_ENTRY * thread_p, VOLID volid);
+extern int pgbuf_flush_all_and_wait_ongoing_writes (THREAD_ENTRY * thread_p, VOLID volid);
+#if !defined (NDEBUG)
+extern void pgbuf_fi_arm_write_hold (const VPID * vpid);
+extern bool pgbuf_fi_is_write_held (void);
+#endif /* !NDEBUG */
 extern int pgbuf_flush_all_unfixed (THREAD_ENTRY * thread_p, VOLID volid);
 extern int pgbuf_flush_all_unfixed_and_set_lsa_as_null (THREAD_ENTRY * thread_p, VOLID volid);
 
@@ -381,6 +397,7 @@ extern void pgbuf_replace_watcher (THREAD_ENTRY * thread_p, PGBUF_WATCHER * old_
 #endif /* NDEBUG */
 extern void *pgbuf_copy_to_area (THREAD_ENTRY * thread_p, const VPID * vpid, int start_offset, int length, void *area,
 				 bool do_fetch);
+extern void *pgbuf_copy_temp_page_to_area_and_discard (THREAD_ENTRY * thread_p, const VPID * vpid, void *area);
 extern void *pgbuf_copy_from_area (THREAD_ENTRY * thread_p, const VPID * vpid, int start_offset, int length, void *area,
 				   bool do_fetch, TDE_ALGORITHM tde_algo);
 
@@ -416,8 +433,10 @@ extern VOLID pgbuf_get_volume_id (PAGE_PTR pgptr);
 extern const char *pgbuf_get_volume_label (PAGE_PTR pgptr);
 extern void pgbuf_force_to_check_for_interrupts (void);
 extern bool pgbuf_is_log_check_for_interrupts (THREAD_ENTRY * thread_p);
-extern bool pgbuf_set_force_latch_wait (THREAD_ENTRY * thread_p, bool force);
+extern int pgbuf_force_latch_wait (THREAD_ENTRY * thread_p);
 extern void pgbuf_unfix_all (THREAD_ENTRY * thread_p);
+extern int pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count);
+extern bool pgbuf_has_unbuffered_page (const VPID * vpids, int count);
 extern void pgbuf_set_lsa_as_temporary (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 extern void pgbuf_set_page_ptype (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PAGE_TYPE ptype);
 extern bool pgbuf_is_lsa_temporary (PAGE_PTR pgptr);
@@ -468,6 +487,9 @@ extern void pgbuf_rv_flush_page_dump (FILE * fp, int length, void *data);
 
 extern int pgbuf_get_fix_count (PAGE_PTR pgptr);
 extern int pgbuf_get_hold_count (THREAD_ENTRY * thread_p);
+#if !defined (NDEBUG)
+extern bool pgbuf_holds_heap_or_btree_page (THREAD_ENTRY * thread_p);
+#endif
 
 extern PERF_PAGE_TYPE pgbuf_get_page_type_for_stat (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 
@@ -475,7 +497,19 @@ extern void pgbuf_log_new_page (THREAD_ENTRY * thread_p, PAGE_PTR page_new, int 
 extern void pgbuf_log_redo_new_page (THREAD_ENTRY * thread_p, PAGE_PTR page_new, int data_size, PAGE_TYPE ptype_new);
 extern int pgbuf_rv_new_page_redo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int pgbuf_rv_new_page_undo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
-extern void pgbuf_dealloc_page (THREAD_ENTRY * thread_p, PAGE_PTR page_dealloc);
+extern void pgbuf_init_new_page (THREAD_ENTRY * thread_p, PAGE_PTR page_new, TDE_ALGORITHM tde_algo, bool is_temp);
+extern int pgbuf_rv_init_new_page_redo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
+extern int pgbuf_rv_init_new_page_undo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
+
+/* what pgbuf_dealloc_page does with the contents; also the offset of its RVPGBUF_DEALLOC record */
+#define PGBUF_DEALLOC_KEEP_CONTENTS	0	/* the page may come back to life with its contents. no caller passes it
+						 * now: it stays because it is what offset 0 means in the records that older
+						 * servers logged */
+#define PGBUF_DEALLOC_CLEAR_CONTENTS	1	/* the deallocation is final: clear the body and the tde bits */
+#define PGBUF_DEALLOC_SAVE_CONTENTS	2	/* the same system operation may reuse the page: log the body, so that the
+						 * page comes back to life with it */
+
+extern void pgbuf_dealloc_page (THREAD_ENTRY * thread_p, PAGE_PTR page_dealloc, int contents);
 extern int pgbuf_rv_dealloc_redo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int pgbuf_rv_dealloc_undo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int pgbuf_rv_dealloc_undo_compensate (THREAD_ENTRY * thread_p, LOG_RCV * rcv);

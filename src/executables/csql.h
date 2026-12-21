@@ -299,6 +299,7 @@ extern "C"
 #endif				/* CSQL_NO_LONGGING */
     bool midxkey_print;
     bool noprint_entrymsg;
+    bool echo_on;
   } CSQL_ARGUMENT;
 
   typedef struct
@@ -359,7 +360,12 @@ extern "C"
 
   extern char *csql_edit_contents_get (void);
   extern int csql_edit_contents_append (const char *str, bool flag_append_new_line);
+  extern void csql_edit_contents_set_start_line (int line_no);
+  extern int csql_edit_contents_get_start_line (void);
+  extern void csql_edit_contents_skip_input_line (void);
+  extern int csql_edit_contents_get_input_line (int line_no);
   extern bool csql_walk_statement (const char *str);
+  extern bool csql_edit_contents_walk_line (void);
   extern bool csql_is_statement_complete (void);
   extern bool csql_is_statement_in_block (void);
   extern void csql_edit_contents_clear (void);
@@ -376,6 +382,9 @@ extern "C"
   extern void csql_killtran (const char *argument);
 
   extern char *csql_db_value_as_string (DB_VALUE * value, int *length, const CSQL_ARGUMENT * csql_arg);
+  extern bool csql_db_value_is_internal_lob_stream_marker (DB_VALUE * value, char *lob_type, const char **locator,
+							   int *locator_len, DB_BIGINT * data_len,
+							   DB_BIGINT * bit_length);
 
   extern char *csql_string_to_plain_string (const char *string_value, int length, int *result_length);
 

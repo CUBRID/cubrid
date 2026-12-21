@@ -34,6 +34,7 @@
 #include "transaction_cl.h"
 #include "virtual_object.h"
 #include "schema_system_catalog.hpp" /* sm_is_system_class () */
+#include "sp_context_rules.hpp"
 
 #define UNIQUE_SAVEPOINT_CHANGE_OWNER_WITH_RENAME "cHANGEoWNERwITHrENAME"
 #define IS_CATALOG_CLASS(name) sm_is_system_class (std::string_view (name))
@@ -78,6 +79,8 @@ au_change_class_owner_including_partitions (MOP class_mop, MOP owner_mop)
   const char *classname_only = NULL;
   char downcase_owner_name[DB_MAX_USER_LENGTH] = { '\0' };
   bool has_savepoint = true;
+  bool need_free_old_name = false;
+  bool need_free_new_name = false;
   int save = 0, alloc_sz;
   int error = NO_ERROR;
 
@@ -167,6 +170,7 @@ au_change_class_owner_including_partitions (MOP class_mop, MOP owner_mop)
       error = ER_OUT_OF_VIRTUAL_MEMORY;
       goto end;
     }
+  need_free_new_name = true;
   sprintf (class_new_name, "%s.%s", downcase_owner_name, classname_only);
 
   obj = locator_prepare_rename_class (class_mop, class_old_name, class_new_name);
@@ -177,6 +181,10 @@ au_change_class_owner_including_partitions (MOP class_mop, MOP owner_mop)
     }
 
   class_->header.ch_name = class_new_name;
+
+  /* The class owns the new name from here, and nothing refers to the old name any more. */
+  need_free_old_name = true;
+  need_free_new_name = false;
 
   if (class_->class_type == SM_CLASS_CT && class_->constraints != NULL)
     {
@@ -269,7 +277,8 @@ au_change_class_owner_including_partitions (MOP class_mop, MOP owner_mop)
 	{
 	  error = sm_add_constraint (class_mop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				     saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				     saved->func_index_info, saved->comment, saved->index_status);
+				     saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				     &saved->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
@@ -285,17 +294,15 @@ au_change_class_owner_including_partitions (MOP class_mop, MOP owner_mop)
       goto end;
     }
 
-  if (class_old_name)
+end:
+  AU_RESTORE (save);
+
+  if (need_free_old_name && class_old_name != NULL)
     {
       db_private_free_and_init (NULL, class_old_name);
     }
 
-  class_new_name = NULL;
-
-end:
-  AU_RESTORE (save);
-
-  if (class_new_name)
+  if (need_free_new_name && class_new_name != NULL)
     {
       db_private_free_and_init (NULL, class_new_name);
     }
@@ -375,6 +382,15 @@ fetch_class (MOP op, MOP *return_mop, SM_CLASS **return_class, AU_FETCHMODE fetc
   if (op == NULL)
     {
       return ER_FAILED;
+    }
+
+  if ((fetchmode == AU_FETCH_WRITE || fetchmode == AU_FETCH_UPDATE) && sp_In_sql_depth > 0)
+    {
+      error = sp_check_object_write (op);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   classmop = NULL;
@@ -788,6 +804,15 @@ fetch_instance (MOP op, MOBJ *obj_ptr, AU_FETCHMODE fetchmode, LC_FETCH_VERSION_
       return error;
     }
 
+  if ((fetchmode == AU_FETCH_WRITE || fetchmode == AU_FETCH_UPDATE) && sp_In_sql_depth > 0)
+    {
+      error = sp_check_object_write (op);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
   /* DO NOT PUT ANY RETURNS FROM HERE UNTIL THE AU_RESTORE */
   AU_SAVE_AND_DISABLE (save);
 
@@ -968,6 +993,16 @@ is_protected_class (MOP classmop, SM_CLASS *sm_class, DB_AUTH auth)
       illegal = auth & (AU_ALTER);
     }
   return illegal;
+}
+
+/*
+ * au_authorization_cache_version () - changes whenever the authorization caches are reset (at the end of every
+ *   transaction): a privilege checked under an older version may since have been revoked by another client
+ */
+unsigned int
+au_authorization_cache_version (void)
+{
+  return Au_cache.get_reset_version ();
 }
 
 /*

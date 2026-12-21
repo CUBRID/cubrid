@@ -308,7 +308,8 @@ typedef enum
   SM_CLASSFLAG_WITHCHECKOPTION = 2,	/* a view with check option */
   SM_CLASSFLAG_LOCALCHECKOPTION = 4,	/* view w/local check option */
   SM_CLASSFLAG_REUSE_OID = 8,	/* the class can reuse OIDs */
-  SM_CLASSFLAG_SUPPLEMENTAL_LOG = 16	/* reserved flag for supplemental log. */
+  SM_CLASSFLAG_SUPPLEMENTAL_LOG = 16,	/* reserved flag for supplemental log. */
+  SM_CLASSFLAG_DATA_REPLICATION_OFF = 32	/* disables replication of class data (schema still replicated) */
 } SM_CLASS_FLAG;
 
 /*
@@ -539,7 +540,7 @@ typedef enum
  * - property_name: SM_CONSTRAINT_TYPE (ex. "*U", "*I", ...)
  * - constraint: { name, info }
  *   - name: constraint name
- *   - info: { BTID, [att_name|id, asc_desc]..., optional_info?, status, index_type, options, comment }
+ *   - info: { BTID, [att_name|id, asc_desc]..., optional_info?, status, index_type, options, comment, created_time, updated_time }
  *     - BTID: volid|pageid|fileid
  *     - [att_name|id, asc_desc] can repeat for multiple attributes
  *     - optional_info appears only when applicable:
@@ -567,18 +568,10 @@ struct sm_class_constraint
   SM_CONSTRAINT_EXTRA_FLAG extra_status;
   SM_INDEX_STATUS index_status;
   SM_INDEX_TYPE index_type;
-  int options;			/* bits 0-3: deduplicate level (0-14), rest reserved */
+  int options;			/* reserved */
+  DB_DATETIME created_time;
+  DB_DATETIME updated_time;
 };
-
-/* options macros */
-#define OPTION_DEDUPLICATE_MASK   0x0F
-#define OPTION_DEDUPLICATE_SHIFT  0
-#define SET_OPTION_DEDUPLICATE(opt, level) \
-  do { \
-    (opt) = ((opt) & ~OPTION_DEDUPLICATE_MASK) | ((level) & OPTION_DEDUPLICATE_MASK); \
-  } while (0)
-#define GET_OPTION_DEDUPLICATE(opt) \
-  (((opt) >> OPTION_DEDUPLICATE_SHIFT) & OPTION_DEDUPLICATE_MASK)
 
 
 /*
@@ -805,6 +798,9 @@ struct sm_class
 
   int tde_algorithm;
 
+  DB_DATETIME created_time;
+  DB_DATETIME updated_time;
+
   unsigned methods_loaded:1;	/* set when dynamic linking was performed */
   unsigned post_load_cleanup:1;	/* set if post load cleanup has occurred */
 
@@ -998,6 +994,7 @@ extern int classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CON
 extern int classobj_get_cached_constraint (SM_CONSTRAINT * constraints, SM_CONSTRAINT_TYPE type, BTID * id);
 extern bool classobj_has_class_unique_constraint (SM_CLASS_CONSTRAINT * constraints);
 extern bool classobj_has_unique_constraint (SM_CONSTRAINT * constraints);
+extern bool classobj_has_class_repl_key_constraint (SM_CLASS_CONSTRAINT * constraints);
 extern bool classobj_has_function_constraint (SM_CONSTRAINT * constraints);
 extern int classobj_btid_from_property_value (DB_VALUE * value, BTID * btid, char **shared_cons_name);
 extern int classobj_oid_from_property_value (DB_VALUE * value, OID * oid);
@@ -1024,7 +1021,6 @@ extern SM_CLASS_CONSTRAINT *classobj_find_constraint_by_attrs (SM_CLASS_CONSTRAI
 							       const int *asc_desc,
 							       const SM_PREDICATE_INFO * filter_predicate,
 							       const SM_FUNCTION_INFO * func_index_info);
-extern TP_DOMAIN *classobj_find_cons_index2_col_type_list (SM_CLASS_CONSTRAINT * cons, OID * root_oid);
 extern void classobj_remove_class_constraint_node (SM_CLASS_CONSTRAINT ** constraints, SM_CLASS_CONSTRAINT * node);
 
 extern int classobj_populate_class_properties (DB_SET ** properties, SM_CLASS_CONSTRAINT * constraints,
@@ -1120,9 +1116,6 @@ extern SM_DESCRIPTOR_LIST *classobj_make_desclist (MOP class_mop, SM_CLASS * cla
 extern void classobj_free_desclist (SM_DESCRIPTOR_LIST * dl);
 extern void classobj_free_descriptor (SM_DESCRIPTOR * desc);
 
-extern bool classobj_check_attr_in_unique_constraint (SM_CLASS_CONSTRAINT * cons_list, char **att_names,
-						      SM_FUNCTION_INFO * func_index_info);
-
 /* Debug */
 #if defined (CUBRID_DEBUG)
 extern void classobj_print (SM_CLASS * class_);
@@ -1135,6 +1128,7 @@ extern int classobj_count_cons_attributes (SM_CLASS_CONSTRAINT * cons);
 #endif
 
 extern SM_CLASS_CONSTRAINT *classobj_find_cons_primary_key (SM_CLASS_CONSTRAINT * cons_list);
+extern SM_CLASS_CONSTRAINT *classobj_find_cons_replication_key (SM_CLASS_CONSTRAINT * cons_list);
 
 extern const char *classobj_map_constraint_to_property (SM_CONSTRAINT_TYPE constraint);
 extern char *classobj_describe_foreign_key_action (SM_FOREIGN_KEY_ACTION action);

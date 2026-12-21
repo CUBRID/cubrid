@@ -326,12 +326,12 @@ opzioni valide:\n\
       --server-name=HOST          nome HOST di server; predefinito: nome host corrente\n\
   -F, --file-path=PATH            directory PATH per i volumi di database; predefinito: directory corrente\n\
   -L, --log-path=PATH             directory PATH per volumi di log; predefinito: stesso file-path\n\
-  -B, --lob-base-path=PATH        Base directory per i dati LOB esterni; predefinito: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    Base directory per i dati LOB esterni; predefinito: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH PATH di directory per i volumi di informazioni estese; predefinito: nello stesso percorso dei volumi del database o il percorso specificato nel control-file\n\
   -i, --control-file=FILE         copia di diversi volumi di log scritti nel control-file; predefinito: nessuno\n\
   -r, --replace                   sostituire un database esistente; predefinito: no\n\
   -d, --delete-source             eliminare un database di origine; predefinito: no\n\
-      --copy-lob-path             copiare PATH di archiviazione esterna per i dati LOB dal database di origine. non può essere utilizzato con l'opzione -B; predefinito: no\n
+      --copy-lobfile-path         copiare PATH di archiviazione esterna per i dati LOB dal database di origine. non può essere utilizzato con l'opzione -B; predefinito: no\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -360,7 +360,7 @@ opzioni valide:\n\
       --comment=COMMENT               COMMENT per un database; predefinito: nessuno\n\
   -F, --file-path=PATH                directory PATH per i volumi dei database; predefinito: current directory\n\
   -L, --log-path=PATH                 directory PATH per volumi di log; predefinito: same as file-path\n\
-  -B, --lob-base-path=PATH            base directory PATH per esterno LOB data; predefinito: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        base directory PATH per esterno LOB data; predefinito: <file-path>/lobfile\n\
       --server-name=HOST              server's HOST name; predefinito: il nome host corrente\n\
   -r, --replace                       sostituire un database esistente; predefinito: don't replace\n\
       --more-volume-file=FILE         FILE contengono specifiche per la creazione di volumi supplementari; predefinito: nessuno\n\
@@ -559,7 +559,6 @@ opzioni valide:\n\
   -C, --CS-mode               modalità di esecuzione client-server\n\
       --datafile-per-class    creare un file oggetto per ogni classe; predefinito: non attivo\n\
       --split-schema-files    dividere le informazioni sullo schema per oggetto e generare ciascun file; Predefinito: genera un file schema con tutti gli oggetti\n\
-      --skip-index-detail     Non stampare le opzioni della clausola WITH specificate durante la creazione dell'indice; predefinito: disabilitato\n\
       --as-dba                Se l'utente di accesso è un membro del gruppo DBA, estrai lo stesso file di schema del DBA.\n
 
 

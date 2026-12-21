@@ -37,6 +37,7 @@
 #include "list_file.h"
 
 #include "subquery_cache.h"
+#include "domain_rules.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -57,11 +58,11 @@ static int sq_rem_func (const void *key, void *data, void *args);
 
 /*
  * sq_make_key () - Creates a key for the scalar subquery cache.
- *   return: Pointer to a newly allocated SQ_KEY structure, or NULL if no constant predicate is present.
+ *   return: Pointer to a newly allocated SQ_KEY structure, or NULL when an allocation fails.
  *   xasl(in): The XASL node of the scalar subquery.
  *
- * This function generates a key for caching the results of a scalar subquery. It checks the provided XASL node
- * for predicates (where_key, where_pred, where_range) and creates a DB_VALUE array to represent the key.
+ * Behavior:
+ *   The key holds copies of the values the subquery's cache key points to (SQ_CACHE_KEY_STRUCT (xasl)->dbv_array).
  */
 SQ_KEY *
 sq_make_key (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
@@ -215,27 +216,38 @@ sq_unpack_val (SQ_VAL * v, REGU_VARIABLE * retp)
 }
 
 /*
+ * sq_key_hash () - Hash of a scalar subquery cache key.
+ *   return: The hash value.
+ *   key(in): The key to be hashed.
+ *
+ * Method:
+ *   The 64-bit hashes of the key's values are combined in order (mht_combinehash64 ()), and the result is folded
+ *   into 32 bits (mht_foldhash64_to_32 ()).
+ */
+unsigned int
+sq_key_hash (const SQ_KEY * key)
+{
+  int i;
+  UINT64 h = 0;
+
+  /* each value's 64-bit hash, combined by rotation: a shift would push the earlier values' bits out */
+  for (i = 0; i < key->n_elements; i++)
+    {
+      h = mht_combinehash64 (h, mht_valhash64 (key->dbv_array[i]));
+    }
+  return mht_foldhash64_to_32 (h);
+}
+
+/*
  * sq_hash_func () - Hash function for the scalar subquery cache keys.
  *   return: The hash value.
  *   key(in): The key to be hashed.
  *   ht_size(in): The size of the hash table.
- *   
- * Generates a hash value for the given key by hashing the elements of the DB_VALUE array within the SQ_KEY structure.
- * The hash value is then modulated by the size of the hash table to ensure it falls within valid bounds.
  */
 unsigned int
 sq_hash_func (const void *key, unsigned int ht_size)
 {
-  SQ_KEY *k = (SQ_KEY *) key;
-  int i;
-  unsigned int h = 0;
-
-  for (i = 0; i < k->n_elements; i++)
-    {
-      h = ROTL32 (h, 13);
-      h ^= mht_get_hash_number (ht_size, k->dbv_array[i]);
-    }
-  return h % ht_size;
+  return sq_key_hash ((const SQ_KEY *) key) % ht_size;
 }
 
 /*
@@ -244,8 +256,8 @@ sq_hash_func (const void *key, unsigned int ht_size)
  *   key1(in): The first key to compare.
  *   key2(in): The second key to compare.
  *
- * Compares two SQ_KEY structures to determine if they are equal. The comparison is based on the elements
- * of the DB_VALUE array within each key. The function returns 1 if the keys are considered equal, otherwise 0.
+ * Behavior:
+ *   Two keys are equal when their values are identical position by position.
  */
 int
 sq_cmp_func (const void *key1, const void *key2)
@@ -258,9 +270,11 @@ sq_cmp_func (const void *key1, const void *key2)
   sz2 = k2->n_elements;
   assert (sz1 == sz2);
 
+  /* CBRD-28060: values a comparison finds equal can give different results ('A' and 'a', 1.0 and 1.00), so a cached
+   * result serves only identical values (domain_key_values_identical ()) */
   for (i = 0; i < sz1; i++)
     {
-      if (!mht_compare_dbvalues_are_equal (k1->dbv_array[i], k2->dbv_array[i]))
+      if (!domain_key_values_identical (k1->dbv_array[i], k2->dbv_array[i]))
 	{
 	  return 0;
 	}

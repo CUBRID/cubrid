@@ -19,9 +19,21 @@
 #include "test_cqueue_functional.hpp"
 #include "test_freelist_functional.hpp"
 #include "test_hashmap.hpp"
+#include "test_adversarial_functional.hpp"
+#include "test_adversarial_performance.hpp"
 
+#include <cstdio>
 #include <string>
 #include <vector>
+
+static int
+usage (const char *prog)
+{
+  /* an unknown argument must not run nothing and pass */
+  fprintf (stderr, "usage: %s [all | cqueue | freelist | hashmap [functional | performance | short] | adv_func "
+	   "| adv_perf]\n", prog);
+  return 2;
+}
 
 int
 main (int argc, char **argv)
@@ -32,16 +44,24 @@ main (int argc, char **argv)
     "all",
     "cqueue",
     "freelist",
-    "hashmap"
+    "hashmap",
+    // opt-in only: deliberately absent from "all" so the existing suite is unchanged
+    "adv_func",
+    "adv_perf"
   };
   if (argc >= 2)
     {
+      opt = option_map.size ();
       for (size_t i = 0; i < option_map.size (); i++)
 	{
 	  if (option_map[i] == argv[1])
 	    {
 	      opt = i;
 	    }
+	}
+      if (opt == option_map.size ())
+	{
+	  return usage (argv[0]);
 	}
     }
   int err = 0;
@@ -79,6 +99,10 @@ main (int argc, char **argv)
 	      do_functional = true;
 	      short_functional_version = true;
 	    }
+	  else
+	    {
+	      return usage (argv[0]);
+	    }
 	}
       if (do_functional)
 	{
@@ -90,5 +114,14 @@ main (int argc, char **argv)
 	}
     }
 
-  return err;
+  if (opt == 4)
+    {
+      err = err | test_lockfree::test_adversarial_functional ();
+    }
+  if (opt == 5)
+    {
+      err = err | test_lockfree::test_adversarial_performance ();
+    }
+
+  return err != 0;
 }

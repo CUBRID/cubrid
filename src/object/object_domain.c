@@ -35,14 +35,19 @@
 #include <assert.h>
 
 #include "area_alloc.h"
-#include "deduplicate_key.h"
 #include "object_domain.h"
+#include "object_domain_convert.h"
+#include "db_date_status.h"
+#include <atomic>
+#include <utility>
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "numeric_opfunc.h"
+#include "arithmetic.h"
 #include "tz_support.h"
 #include "db_date.h"
 #include "mprec.h"
+#include "memory_hash.h"
 #include "porting_inline.hpp"
 #include "set_object.h"
 #include "string_opfunc.h"
@@ -60,15 +65,14 @@
 #include "object_template.h"
 #include "dbi.h"
 #endif /* !defined (SERVER_MODE) */
+#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+#include "boot_cl.h"
+#endif
 
 #include "dbtype.h"
 #include "error_manager.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
-
-#if defined (SUPPRESS_STRLEN_WARNING)
-#define strlen(s1)  ((int) strlen(s1))
-#endif /* defined (SUPPRESS_STRLEN_WARNING) */
 
 /*
  * used by versant_driver to avoid doing foolish things
@@ -79,7 +83,6 @@
 #define ARE_COMPARABLE(typ1, typ2)                        \
     ((typ1 == typ2) || (QSTR_IS_CHAR(typ1) && QSTR_IS_CHAR(typ2)))
 
-#define DBL_MAX_DIGITS    ((int)ceil(DBL_MAX_EXP * log10((double) FLT_RADIX)))
 
 #define TP_NEAR_MATCH(t1, t2)                                           \
           (((t1) == (t2)) ||                                            \
@@ -91,8 +94,8 @@
 
 
 #define TP_NUM_MIDXKEY_DOMAIN_LIST      (10)
+#define TP_NUM_PRECISION_DOMAIN_LIST    (251)	/* a prime: lengths are often multiples of 8 or of a power of 2 */
 
-#define DB_DATETIMETZ_INITIALIZER { {0, 0}, 0 }
 
 typedef enum tp_coersion_mode
 {
@@ -143,6 +146,8 @@ static const DB_TYPE db_type_rank[] = { DB_TYPE_NULL,
   DB_TYPE_BIT,
   DB_TYPE_VARBIT,
   DB_TYPE_ELO,
+  DB_TYPE_BFILE,
+  DB_TYPE_CFILE,
   DB_TYPE_BLOB,
   DB_TYPE_CLOB,
   DB_TYPE_VARIABLE,
@@ -154,7 +159,7 @@ static const DB_TYPE db_type_rank[] = { DB_TYPE_NULL,
 };
 static int db_type_rank_order[DB_TYPE_LAST + 1] = { 0, };
 
-AREA *tp_Domain_area = NULL;
+static AREA *tp_Domain_area = NULL;
 static bool tp_Initialized = false;
 
 extern unsigned int db_on_server;
@@ -273,8 +278,16 @@ TP_DOMAIN tp_Midxkey_domain_list_heads[TP_NUM_MIDXKEY_DOMAIN_LIST] = {
   {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3}
 };
 TP_DOMAIN tp_Elo_domain = { NULL, NULL, &tp_Elo, DOMAIN_INIT };	/* todo: remove me */
-TP_DOMAIN tp_Blob_domain = { NULL, NULL, &tp_Blob, DOMAIN_INIT };
-TP_DOMAIN tp_Clob_domain = { NULL, NULL, &tp_Clob, DOMAIN_INIT };
+TP_DOMAIN tp_Bfile_domain = { NULL, NULL, &tp_Bfile, DOMAIN_INIT };
+TP_DOMAIN tp_Cfile_domain = { NULL, NULL, &tp_Cfile, DOMAIN_INIT };
+
+/* BLOB / CLOB are inline storage capped at DB_MAX_LOB_PRECISION (1 GiB).
+ * codeset / collation slots stay 0 — mirrors BFILE / CFILE (no user-facing
+ * codeset or collation); server uses LANG_SYS_CODESET (createdb codeset)
+ * for any byte→char view at runtime. */
+TP_DOMAIN tp_Blob_domain = { NULL, NULL, &tp_Blob, DOMAIN_INIT4 (DB_MAX_LOB_PRECISION, 0) };
+TP_DOMAIN tp_Clob_domain = { NULL, NULL, &tp_Clob, DOMAIN_INIT4 (DB_MAX_LOB_PRECISION, 0) };
+
 TP_DOMAIN tp_Time_domain = { NULL, NULL, &tp_Time, DOMAIN_INIT4 (DB_TIME_PRECISION, 0) };
 TP_DOMAIN tp_Utime_domain = { NULL, NULL, &tp_Utime, DOMAIN_INIT4 (DB_TIMESTAMP_PRECISION, 0) };
 TP_DOMAIN tp_Timestamptz_domain = { NULL, NULL, &tp_Timestamptz, DOMAIN_INIT4 (DB_TIMESTAMPTZ_PRECISION, 0) };
@@ -381,6 +394,8 @@ static TP_DOMAIN *tp_Domains[] = {
   &tp_Datetimetz_domain,
   &tp_Datetimeltz_domain,
   &tp_Json_domain,
+  &tp_Bfile_domain,
+  &tp_Cfile_domain,
   &tp_Null_domain,
   &tp_Null_domain,
   &tp_Null_domain,
@@ -395,6 +410,9 @@ static TP_DOMAIN *tp_Domains[] = {
   /* end of built-in domain marker */
   NULL
 };
+
+/* tp_Domains[type] for every DB_TYPE comes before the NULL marker */
+static_assert (sizeof (tp_Domains) / sizeof (tp_Domains[0]) > DB_TYPE_LAST + 1, "tp_Domains is indexed by DB_TYPE");
 
 /*
  * Lists for MIDXKEY domain cache.
@@ -418,6 +436,12 @@ static TP_DOMAIN *tp_Midxkey_domains[TP_NUM_MIDXKEY_DOMAIN_LIST + 1] = {
   /* end of built-in domain marker */
   NULL
 };
+
+/*
+ * Lists for the domains that do not have the precision (and scale, if NUMERIC) of the built-in domain of their type.
+ * They are hashed by it, because there are as many of them as column lengths. The head is not a built-in domain.
+ */
+static TP_DOMAIN *tp_Precision_domains[DB_TYPE_LAST + 1][TP_NUM_PRECISION_DOMAIN_LIST];
 
 static TP_DOMAIN *tp_Bigint_conv[] = {
   &tp_Bigint_domain, &tp_Integer_domain, &tp_Short_domain, &tp_Float_domain,
@@ -495,6 +519,10 @@ static TP_DOMAIN *tp_Sequence_conv[] = {
   &tp_Sequence_domain, &tp_Multiset_domain, NULL
 };
 
+static TP_DOMAIN *tp_Lob_conv[] = {
+  &tp_Blob_domain, &tp_Clob_domain, NULL
+};
+
 /*
  * tp_Domain_conversion_matrix
  *    This is the matrix of conversion rules.  It is used primarily
@@ -542,23 +570,48 @@ TP_DOMAIN **tp_Domain_conversion_matrix[] = {
   NULL,				/* DB_TYPE_TABLE */
   tp_Bigint_conv,		/* DB_TYPE_BIGINT */
   NULL,				/* DB_TYPE_DATETIME */
-  NULL,				/* DB_TYPE_BLOB */
-  NULL,				/* DB_TYPE_CLOB */
+  tp_Lob_conv,			/* DB_TYPE_BLOB */
+  tp_Lob_conv,			/* DB_TYPE_CLOB */
   NULL,				/* DB_TYPE_ENUMERATION */
   NULL,				/* DB_TYPE_TIMESTAMPTZ */
   NULL,				/* DB_TYPE_TIMESTAMPLTZ */
   NULL,				/* DB_TYPE_DATETIMETZ */
   NULL,				/* DB_TYPE_DATETIMELTZ */
-  NULL				/* DB_TYPE_JSON */
+  NULL,				/* DB_TYPE_JSON */
+  NULL,				/* DB_TYPE_BFILE */
+  NULL				/* DB_TYPE_CFILE */
 };
 
-#if defined (SERVER_MODE)
+static_assert (sizeof (tp_Domain_conversion_matrix) / sizeof (tp_Domain_conversion_matrix[0]) == DB_TYPE_LAST + 1,
+	       "tp_Domain_conversion_matrix is indexed by DB_TYPE");
+
+#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
 /* lock for domain list cache */
 static pthread_mutex_t tp_domain_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif /* SERVER_MODE */
 
+#if !defined (CS_MODE)
+/* A packed domain and the cached domain it unpacks to. Entries are only added, and tp_final () frees them with the
+ * cached domains, so they are read without a lock. */
+typedef struct tp_packed_domain_entry TP_PACKED_DOMAIN_ENTRY;
+struct tp_packed_domain_entry
+{
+  TP_PACKED_DOMAIN_ENTRY *next;
+  UINT64 hash;
+  TP_DOMAIN *domain;
+  int size;
+  char packed[1];		/* really size bytes */
+};
 
-#ifdef __cplusplus
+#define TP_PACKED_DOMAIN_BUCKETS 1024
+
+/* *INDENT-OFF* */
+static std::atomic<TP_PACKED_DOMAIN_ENTRY *> tp_Packed_domains[TP_PACKED_DOMAIN_BUCKETS];
+/* *INDENT-ON* */
+#endif /* !CS_MODE */
+
+
+/* *INDENT-OFF* */
 /* Notice)
  * The constructor of this class is used solely to initialize global variable(db_type_rank_order).
  */
@@ -575,18 +628,7 @@ public:
   }
 };
 static volatile class type_rank_order_initializer tro_instance;
-#else
-__attribute__ ((constructor))
-     static void tp_init_db_type_rank_order (void)
-{
-  memset (db_type_rank_order, 0x00, sizeof (db_type_rank_order));
-  for (int i = 0; db_type_rank[i] < (DB_TYPE_LAST + 1); i++)
-    {
-      db_type_rank_order[db_type_rank[i]] = i;
-    }
-}
-#endif
-
+/* *INDENT-ON* */
 
 static int tp_domain_size_internal (const TP_DOMAIN * domain);
 static void tp_value_slam_domain (DB_VALUE * value, const DB_DOMAIN * domain);
@@ -599,33 +641,38 @@ static const TP_DOMAIN *tp_domain_find_compatible (const TP_DOMAIN * src, const 
 #if defined(ENABLE_UNUSED_FUNCTION)
 static int tp_null_terminate (const DB_VALUE * src, char **strp, int str_len, bool * do_alloc);
 #endif
-static int tp_atotime (const DB_VALUE * src, DB_TIME * temp);
-static int tp_atodate (const DB_VALUE * src, DB_DATE * temp);
-static int tp_atoutime (const DB_VALUE * src, DB_UTIME * temp);
-static int tp_atotimestamptz (const DB_VALUE * src, DB_TIMESTAMPTZ * temp);
-static int tp_atoudatetime (const DB_VALUE * src, DB_DATETIME * temp);
-static int tp_atodatetimetz (const DB_VALUE * src, DB_DATETIMETZ * temp);
 static int tp_atonumeric (const DB_VALUE * src, DB_VALUE * temp);
-static int tp_atof (const DB_VALUE * src, double *num_value, DB_DATA_STATUS * data_stat);
-static int tp_atobi (const DB_VALUE * src, DB_BIGINT * num_value, DB_DATA_STATUS * data_stat);
 #if defined(ENABLE_UNUSED_FUNCTION)
 static char *tp_itoa (int value, char *string, int radix);
 #endif
-static char *tp_ltoa (DB_BIGINT value, char *string, int radix);
-static void format_floating_point (char *new_string, char *rve, int ndigits, int decpt, int sign);
-static void tp_ftoa (DB_VALUE const *src, DB_VALUE * result);
-static void tp_dtoa (DB_VALUE const *src, DB_VALUE * result);
-static int bfmt_print (int bfmt, const DB_VALUE * the_db_bit, char *string, int max_size);
+
+
+/* A converter a plan found before any row for the casts of values of one type into one domain, in ASSIGN mode: a cast
+ * takes it in place of its lookup when the value it converts has that type and it converts into that domain. */
+struct tp_cast_converter
+{
+  DB_TYPE src_type;
+  const TP_DOMAIN *domain;
+  TP_VALUE_CONVERTER converter;
+};
+
 static TP_DOMAIN_STATUS tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain,
 						TP_COERCION_MODE coercion_mode, bool do_domain_select,
-						bool preserve_domain);
+						bool preserve_domain, const tp_cast_converter * found = NULL);
 static DB_VALUE_COMPARE_RESULT oidcmp (OID * oid1, OID * oid2);
 static int tp_domain_match_internal (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2, TP_MATCH exact, bool match_order);
 #if defined(CUBRID_DEBUG)
 static void fprint_domain (FILE * fp, TP_DOMAIN * domain);
 #endif
-static INLINE TP_DOMAIN **tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain) __attribute__ ((ALWAYS_INLINE));
-static INLINE TP_DOMAIN *tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain) __attribute__ ((ALWAYS_INLINE));
+static INLINE TP_DOMAIN **tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scale)
+  __attribute__ ((ALWAYS_INLINE));
+static INLINE TP_DOMAIN *tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scale)
+  __attribute__ ((ALWAYS_INLINE));
+#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+static bool tp_domain_list_has_class_mop (const TP_DOMAIN * domain_list);
+static TP_DOMAIN **tp_sub_client_domain_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain);
+static TP_DOMAIN *tp_domain_cache_for_sub_client (TP_DOMAIN * transient);
+#endif
 
 static int tp_enumeration_match (const DB_ENUMERATION * db_enum1, const DB_ENUMERATION * db_enum2);
 static int tp_digit_number_str_to_bi (const char *start, const char *end, INTL_CODESET codeset, bool is_negative,
@@ -702,8 +749,6 @@ tp_init (void)
 
   tp_Initialized = true;
 
-  dk_deduplicate_key_attribute_initialized ();
-
   return NO_ERROR;
 }
 
@@ -742,13 +787,28 @@ void
 tp_final (void)
 {
   TP_DOMAIN *dlist, *d, *next, *prev;
-  int i;
+  int i, k;
 
   if (!tp_Initialized)
     {
       assert (tp_Domain_area == NULL);
       return;
     }
+
+#if !defined (CS_MODE)
+  for (i = 0; i < TP_PACKED_DOMAIN_BUCKETS; i++)
+    {
+      TP_PACKED_DOMAIN_ENTRY *entry = tp_Packed_domains[i].exchange (NULL);
+
+      while (entry != NULL)
+	{
+	  TP_PACKED_DOMAIN_ENTRY *next_entry = entry->next;
+
+	  free_and_init (entry);
+	  entry = next_entry;
+	}
+    }
+#endif /* !CS_MODE */
 
   /*
    * Make sure the next pointer on all the built-in domains is clear.
@@ -780,6 +840,20 @@ tp_final (void)
 	      d->is_cached = 0;
 	      tp_domain_free (d);
 	    }
+	}
+    }
+
+  for (i = 0; i <= DB_TYPE_LAST; i++)
+    {
+      for (k = 0; k < TP_NUM_PRECISION_DOMAIN_LIST; k++)
+	{
+	  for (d = tp_Precision_domains[i][k]; d != NULL; d = next)
+	    {
+	      next = d->next_list;
+	      d->is_cached = 0;
+	      tp_domain_free (d);
+	    }
+	  tp_Precision_domains[i][k] = NULL;
 	}
     }
 
@@ -1042,10 +1116,16 @@ tp_domain_init (TP_DOMAIN * domain, DB_TYPE type_id)
 	  domain->enumeration.collation_id = LANG_SYS_COLLATION;
 	}
     }
-  else if (TP_IS_BIT_TYPE (type_id))
+  // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+  else if (TP_IS_BIT_TYPE (type_id) || type_id == DB_TYPE_BLOB)
     {
       domain->codeset = INTL_CODESET_RAW_BITS;
       domain->collation_id = 0;
+    }
+  else if (type_id == DB_TYPE_CLOB)
+    {
+      domain->codeset = LANG_SYS_CODESET;
+      domain->collation_id = LANG_SYS_COLLATION;
     }
   else
     {
@@ -1564,8 +1644,8 @@ tp_domain_match_internal (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2, TP_MAT
     case DB_TYPE_BIGINT:
     case DB_TYPE_FLOAT:
     case DB_TYPE_DOUBLE:
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
     case DB_TYPE_TIME:
     case DB_TYPE_TIMESTAMP:
     case DB_TYPE_TIMESTAMPTZ:
@@ -1823,6 +1903,41 @@ tp_domain_match_internal (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2, TP_MAT
 	}
       break;
 
+    case DB_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      if (dom1->collation_id != dom2->collation_id)
+	{
+	  match = 0;
+	  break;
+	}
+      [[fallthrough]];
+    case DB_TYPE_BLOB:
+      if (exact == TP_EXACT_MATCH || exact == TP_SET_MATCH)
+	{
+	  match = dom1->precision == dom2->precision;
+	}
+      else if (exact == TP_STR_MATCH)
+	{
+	  /*
+	   * Allow the match if the precisions would allow us to reuse the
+	   * string without modification.
+	   */
+	  match = (dom1->precision >= dom2->precision);
+	}
+      else
+	{
+	  /*
+	   * Allow matches regardless of precision, let the actual length of the
+	   * value determine if it can be assigned.  This is important for
+	   * literal strings as their precision will be the maximum but they
+	   * can still be assigned to domains with a smaller precision
+	   * provided the actual value is within the destination domain
+	   * tolerance.
+	   */
+	  match = 1;
+	}
+      break;
+
     case DB_TYPE_NUMERIC:
       /*
        * note that we never allow inexact matches here because the
@@ -1872,22 +1987,48 @@ tp_domain_match_internal (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2, TP_MAT
  *    return: pointer of the head of the list
  *    type(in): type of value
  *    setdomain(in): used to find appropriate list of MIDXKEY
+ *    precision(in): used to find appropriate list of a type with a precision
+ *    scale(in): the same, for NUMERIC only
  */
 STATIC_INLINE TP_DOMAIN **
-tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain)
+tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scale)
 {
-  int list_index;
+  const TP_DOMAIN *built_in = tp_Domains[type];
+  unsigned int list_index;
 
-  if (type == DB_TYPE_MIDXKEY)
+  switch (type)
     {
+    case DB_TYPE_MIDXKEY:
       list_index = tp_domain_size (setdomain);
       list_index %= TP_NUM_MIDXKEY_DOMAIN_LIST;
       return &(tp_Midxkey_domains[list_index]);
+
+    case DB_TYPE_NUMERIC:
+      if (precision == built_in->precision && scale == built_in->scale)
+	{
+	  break;
+	}
+      list_index = precision;
+      list_index = list_index * (DB_MAX_NUMERIC_PRECISION + 1) + scale;
+      return &(tp_Precision_domains[type][list_index % TP_NUM_PRECISION_DOMAIN_LIST]);
+
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+    case DB_TYPE_BIT:
+    case DB_TYPE_VARBIT:
+    case DB_TYPE_BLOB:
+    case DB_TYPE_CLOB:
+      if (precision == built_in->precision)
+	{
+	  break;
+	}
+      return &(tp_Precision_domains[type][(unsigned int) precision % TP_NUM_PRECISION_DOMAIN_LIST]);
+
+    default:
+      break;
     }
-  else
-    {
-      return &(tp_Domains[type]);
-    }
+
+  return &(tp_Domains[type]);
 }
 
 /*
@@ -1895,14 +2036,208 @@ tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain)
  *    return: the head of the list
  *    type(in): type of value
  *    setdomain(in): used to find appropriate list of MIDXKEY
+ *    precision(in): used to find appropriate list of a type with a precision
+ *    scale(in): the same, for NUMERIC only
  */
 STATIC_INLINE TP_DOMAIN *
-tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain)
+tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scale)
 {
   TP_DOMAIN **dlist;
 
-  dlist = tp_domain_get_list_ptr (type, setdomain);
+  dlist = tp_domain_get_list_ptr (type, setdomain, precision, scale);
   return *dlist;
+}
+
+#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+/*
+ * Domain lists of a sub-client.
+ *
+ * Note: A domain referring to a class (object domain, or a set/midxkey domain containing one) has the MOP of the
+ *       workspace of the thread which cached it, and the MOPs of a sub-client are freed when it is shut down.
+ *       Such domains of a sub-client are cached in these thread-local lists instead of tp_Domains/tp_Midxkey_domains
+ *       shared by all threads, and they are freed by tp_free_sub_client_domains () when the sub-client is shut down.
+ *       The shared lists are searched without a lock, so their entries cannot be freed while the process runs.
+ */
+static CUB_THREAD_LOCAL TP_DOMAIN *tp_Sub_client_domains[DB_TYPE_LAST + 1];
+static CUB_THREAD_LOCAL TP_DOMAIN *tp_Sub_client_midxkey_domains[TP_NUM_MIDXKEY_DOMAIN_LIST];
+
+/*
+ * tp_domain_list_has_class_mop - whether a domain list refers to a class MOP
+ *    return: true if any domain in the list (including its sub-domains) has a class MOP
+ *    domain_list(in): domain list linked by next
+ */
+static bool
+tp_domain_list_has_class_mop (const TP_DOMAIN * domain_list)
+{
+  const TP_DOMAIN *d;
+  DB_TYPE type;
+
+  for (d = domain_list; d != NULL; d = d->next)
+    {
+      type = TP_DOMAIN_TYPE (d);
+      if ((type == DB_TYPE_OBJECT || type == DB_TYPE_OID || type == DB_TYPE_VOBJ) && d->class_mop != NULL)
+	{
+	  return true;
+	}
+      if (d->setdomain != NULL && tp_domain_list_has_class_mop (d->setdomain))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * tp_sub_client_domain_list_ptr - get the pointer of the head of the domain list of the sub-client of this thread
+ *    return: pointer of the head of the list
+ *    type(in): type of value
+ *    setdomain(in): used to find appropriate list of MIDXKEY
+ */
+static TP_DOMAIN **
+tp_sub_client_domain_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain)
+{
+  if (type == DB_TYPE_MIDXKEY)
+    {
+      return &(tp_Sub_client_midxkey_domains[tp_domain_size (setdomain) % TP_NUM_MIDXKEY_DOMAIN_LIST]);
+    }
+
+  assert (type <= DB_TYPE_LAST);
+  return &(tp_Sub_client_domains[type]);
+}
+
+/*
+ * tp_sub_client_domain_order - the key by which tp_is_domain_cached () assumes a domain list is sorted
+ *    return: number of the elements of a set/midxkey domain, or 0 for the other domains
+ *    domain(in): domain
+ */
+static int
+tp_sub_client_domain_order (const TP_DOMAIN * domain)
+{
+  switch (TP_DOMAIN_TYPE (domain))
+    {
+    case DB_TYPE_VARIABLE:
+    case DB_TYPE_SET:
+    case DB_TYPE_MULTISET:
+    case DB_TYPE_SEQUENCE:
+      return tp_domain_size (domain->setdomain);
+    case DB_TYPE_MIDXKEY:
+      return tp_setdomain_size (domain);
+    default:
+      return 0;
+    }
+}
+
+/*
+ * tp_domain_cache_for_sub_client - cache a transient domain referring to a class MOP of the sub-client of this thread
+ *    return: cached domain
+ *    transient(in/out): transient domain, may be freed
+ *
+ * Note: Same as tp_domain_cache (), but with the thread-local lists, so no lock is needed.
+ */
+static TP_DOMAIN *
+tp_domain_cache_for_sub_client (TP_DOMAIN * transient)
+{
+  TP_DOMAIN **dlist, **pos, *domain, *ins_pos = NULL;
+  int order;
+
+  dlist = tp_sub_client_domain_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain);
+  if (*dlist != NULL)
+    {
+      domain = tp_is_domain_cached (*dlist, transient, TP_EXACT_MATCH, &ins_pos);
+      if (domain != NULL)
+	{
+	  tp_domain_free (transient);
+	  return domain;
+	}
+    }
+
+  /*
+   * Unlike the shared lists, a list of a sub-client has no built-in domain at the head, so the transient domain may
+   * have to precede the head. Insert it keeping the order assumed by tp_is_domain_cached (), otherwise the search
+   * stops before the domain and the same domain is cached again and again.
+   */
+  order = tp_sub_client_domain_order (transient);
+  for (pos = dlist; *pos != NULL && tp_sub_client_domain_order (*pos) <= order; pos = &((*pos)->next_list))
+    {
+      ;
+    }
+
+  transient->is_cached = 1;
+  transient->next_list = *pos;
+  *pos = transient;
+
+  return transient;
+}
+
+/*
+ * tp_free_sub_client_domains - free the domains cached by the sub-client of this thread
+ *    return: none
+ *
+ * Note: It must be called after the workspace of the sub-client is finalized, when nothing refers to the domains.
+ */
+void
+tp_free_sub_client_domains (void)
+{
+  TP_DOMAIN **lists[] = { tp_Sub_client_domains, tp_Sub_client_midxkey_domains };
+  size_t counts[] = { DIM (tp_Sub_client_domains), DIM (tp_Sub_client_midxkey_domains) };
+  TP_DOMAIN *dom, *next;
+  size_t i, k;
+
+  for (k = 0; k < DIM (lists); k++)
+    {
+      for (i = 0; i < counts[k]; i++)
+	{
+	  for (dom = lists[k][i]; dom != NULL; dom = next)
+	    {
+	      next = dom->next_list;
+	      dom->next_list = NULL;
+	      dom->is_cached = 0;
+	      tp_domain_free (dom);
+	    }
+	  lists[k][i] = NULL;
+	}
+    }
+}
+#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
+
+/*
+ * tp_domain_coll_flags_match - CBRD-28066: whether two domains a match found alike also carry the same collation
+ *   flags, in themselves and in their element domains, nested included: a flag left to the values (ENFORCE, LEAVE)
+ *   is part of what a domain means, and a cached collection domain must not hand one plan's undecided elements to
+ *   another's decided ones, or the other way round
+ *    return: true when the flags match
+ *    dom1(in): a domain
+ *    dom2(in): a domain alike
+ * Note: element domains are paired in list order; a pair of another type is no match, so elements of an unordered
+ *   collection alike in another order only miss the cache entry, and are never taken for a domain whose flags differ.
+ */
+static bool
+tp_domain_coll_flags_match (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2)
+{
+  const TP_DOMAIN *d1, *d2;
+
+  if (dom1 == dom2)
+    {
+      return true;
+    }
+  if (dom1 == NULL || dom2 == NULL)
+    {
+      return false;
+    }
+  if (TP_DOMAIN_TYPE (dom1) != TP_DOMAIN_TYPE (dom2)
+      || (TP_TYPE_HAS_COLLATION (TP_DOMAIN_TYPE (dom1)) && dom1->collation_flag != dom2->collation_flag))
+    {
+      return false;
+    }
+  for (d1 = dom1->setdomain, d2 = dom2->setdomain; d1 != NULL && d2 != NULL; d1 = d1->next, d2 = d2->next)
+    {
+      if (!tp_domain_coll_flags_match (d1, d2))
+	{
+	  return false;
+	}
+    }
+  return d1 == NULL && d2 == NULL;
 }
 
 /*
@@ -1913,8 +2248,7 @@ tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain)
  *    exact(in): matching level
  *    ins_pos(out): domain found
  * Note:
- * DB_TYPE_VARCHAR, DB_TYPE_VARBIT, DB_TYPE_VARNCHAR : precision's desc order
- *                                             others: precision's asc order
+ *    The lists of collections and MIDXKEY are in ascending order of the number of element domains.
  */
 static TP_DOMAIN *
 tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, TP_DOMAIN ** ins_pos)
@@ -1951,8 +2285,8 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
     case DB_TYPE_BIGINT:
     case DB_TYPE_FLOAT:
     case DB_TYPE_DOUBLE:
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
     case DB_TYPE_TIME:
     case DB_TYPE_TIMESTAMP:
     case DB_TYPE_TIMESTAMPLTZ:
@@ -2076,8 +2410,7 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 			match = tp_domain_match (domain->setdomain, transient->setdomain, exact);
 
 			if (match && TP_IS_SET_TYPE (TP_DOMAIN_TYPE (transient))
-			    && TP_TYPE_HAS_COLLATION (TP_DOMAIN_TYPE (transient->setdomain))
-			    && domain->setdomain->collation_flag != transient->setdomain->collation_flag)
+			    && !tp_domain_coll_flags_match (domain->setdomain, transient->setdomain))
 			  {
 			    match = 0;
 			  }
@@ -2092,8 +2425,7 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 			  {
 			    if (!tp_domain_match (d1, d2, exact)
 				|| (TP_IS_SET_TYPE (TP_DOMAIN_TYPE (transient))
-				    && TP_TYPE_HAS_COLLATION (TP_DOMAIN_TYPE (d2))
-				    && d1->collation_flag != d2->collation_flag))
+				    && !tp_domain_coll_flags_match (d1, d2)))
 			      {
 				match = 0;
 				break;	/* immediately exit for loop */
@@ -2247,12 +2579,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	{
 	  if (exact == TP_EXACT_MATCH || exact == TP_SET_MATCH)
 	    {
-	      /* check for descending order */
-	      if (domain->precision < transient->precision)
-		{
-		  break;
-		}
-
 	      match = ((domain->precision == transient->precision) && (domain->collation_id == transient->collation_id)
 		       && (domain->codeset == transient->codeset)
 		       && (domain->is_desc == transient->is_desc)
@@ -2300,12 +2626,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	{
 	  if (exact == TP_EXACT_MATCH || exact == TP_SET_MATCH)
 	    {
-	      /* check for descending order */
-	      if (domain->precision < transient->precision)
-		{
-		  break;
-		}
-
 	      match = ((domain->precision == transient->precision) && (domain->is_desc == transient->is_desc));
 	    }
 	  else if (exact == TP_STR_MATCH)
@@ -2349,11 +2669,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	   */
 	  if (exact == TP_EXACT_MATCH || exact == TP_STR_MATCH || exact == TP_SET_MATCH)
 	    {
-	      if (domain->precision > transient->precision)
-		{
-		  break;
-		}
-
 	      match = ((domain->precision == transient->precision) && (domain->is_desc == transient->is_desc));
 	    }
 	  else
@@ -2387,11 +2702,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	{
 	  if (exact == TP_EXACT_MATCH || exact == TP_STR_MATCH || exact == TP_SET_MATCH)
 	    {
-	      if (domain->precision > transient->precision)
-		{
-		  break;
-		}
-
 	      match = ((domain->precision == transient->precision) && (domain->collation_id == transient->collation_id)
 		       && (domain->codeset == transient->codeset)
 		       && (domain->is_desc == transient->is_desc)
@@ -2423,31 +2733,96 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 
       break;
 
-    case DB_TYPE_NUMERIC:
-      /*
-       * The first domain is a default domain for numeric type,
-       * actually NUMERIC(43,0). We try to match it first.
-       */
-      if (transient->precision == domain->precision && transient->scale == domain->scale
-	  && transient->is_desc == domain->is_desc)
-	{
-	  match = 1;
-	  break;
-	}
-
-      domain = domain->next_list;
+    case DB_TYPE_BLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
       while (domain)
 	{
-	  /*
-	   * The other domains for numeric values are sorted
-	   * by descending order of precision and scale.
-	   */
-	  if ((domain->precision < transient->precision)
-	      || ((domain->precision == transient->precision) && (domain->scale < transient->scale)))
+	  if (exact == TP_EXACT_MATCH || exact == TP_SET_MATCH)
+	    {
+	      match = ((domain->precision == transient->precision) && (domain->is_desc == transient->is_desc));
+	    }
+	  else if (exact == TP_STR_MATCH)
+	    {
+	      /*
+	       * Allow the match if the precisions would allow us to reuse the
+	       * string without modification.
+	       */
+	      match = ((domain->precision >= transient->precision) && (domain->is_desc == transient->is_desc));
+	    }
+	  else
+	    {
+	      /*
+	       * Allow matches regardless of precision, let the actual length
+	       * of the value determine if it can be assigned.  This is
+	       * important for literal strings as their precision will be the
+	       * maximum but they can still be assigned to domains with a
+	       * smaller precision provided the actual value is within the
+	       * destination domain tolerance.
+	       */
+	      match = (domain->is_desc == transient->is_desc);
+	    }
+
+	  if (match)
 	    {
 	      break;
 	    }
 
+	  *ins_pos = domain;
+	  domain = domain->next_list;
+	}
+      break;
+
+    case DB_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      while (domain)
+	{
+	  if (exact == TP_EXACT_MATCH || exact == TP_SET_MATCH)
+	    {
+	      match = ((domain->precision == transient->precision) && (domain->collation_id == transient->collation_id)
+		       && (domain->codeset == transient->codeset)
+		       && (domain->is_desc == transient->is_desc)
+		       && (domain->collation_flag == transient->collation_flag));
+	    }
+	  else if (exact == TP_STR_MATCH)
+	    {
+	      /*
+	       * Allow the match if the precisions would allow us to reuse the
+	       * string without modification.
+	       */
+	      match = ((domain->precision >= transient->precision) && (domain->collation_id == transient->collation_id)
+		       && (domain->codeset == transient->codeset)
+		       && (domain->is_desc == transient->is_desc)
+		       && (domain->collation_flag == transient->collation_flag));
+	    }
+	  else
+	    {
+	      /*
+	       * Allow matches regardless of precision, let the actual length
+	       * of the value determine if it can be assigned.  This is
+	       * important for literal strings as their precision will be the
+	       * maximum but they can still be assigned to domains with a
+	       * smaller precision provided the actual value is within the
+	       * destination domain tolerance.
+	       */
+	      match = ((domain->collation_id == transient->collation_id) && (domain->is_desc == transient->is_desc)
+		       && (domain->codeset == transient->codeset)
+		       && (domain->collation_flag == transient->collation_flag));
+	    }
+
+	  if (match)
+	    {
+	      assert (domain->codeset == transient->codeset);
+	      break;
+	    }
+
+	  *ins_pos = domain;
+	  domain = domain->next_list;
+	}
+      break;
+
+    case DB_TYPE_NUMERIC:
+      while (domain)
+	{
 	  /*
 	   * note that we never allow inexact matches here because
 	   * the mr_setmem_numeric function is not currently able
@@ -2563,11 +2938,11 @@ tp_domain_find_noparam (DB_TYPE type, bool is_desc)
   TP_DOMAIN *dom;
 
   /* tp_domain_find_with_no_param */
-  /* type : DB_TYPE_NULL DB_TYPE_INTEGER DB_TYPE_FLOAT DB_TYPE_DOUBLE DB_TYPE_ELO DB_TYPE_TIME DB_TYPE_BLOB
-   * DB_TYPE_CLOB DB_TYPE_TIMESTAMP DB_TYPE_DATE DB_TYPE_DATETIME DB_TYPE_MONETARY DB_TYPE_SHORT DB_TYPE_BIGINT
+  /* type : DB_TYPE_NULL DB_TYPE_INTEGER DB_TYPE_FLOAT DB_TYPE_DOUBLE DB_TYPE_ELO DB_TYPE_TIME DB_TYPE_BFILE
+   * DB_TYPE_CFILE DB_TYPE_TIMESTAMP DB_TYPE_DATE DB_TYPE_DATETIME DB_TYPE_MONETARY DB_TYPE_SHORT DB_TYPE_BIGINT
    * DB_TYPE_TIMESTAMPTZ DB_TYPE_TIMESTAMPLTZ DB_TYPE_DATETIMETZ DB_TYPE_DATETIMELTZ */
 
-  for (dom = tp_domain_get_list (type, NULL); dom != NULL; dom = dom->next_list)
+  for (dom = tp_domain_get_list (type, NULL, 0, 0); dom != NULL; dom = dom->next_list)
     {
       if (dom->is_desc == is_desc)
 	{
@@ -2595,24 +2970,9 @@ tp_domain_find_numeric (DB_TYPE type, int precision, int scale, bool is_desc)
   /* type : DB_TYPE_NUMERIC */
   assert (type == DB_TYPE_NUMERIC);
 
-  /*
-   * The first domain is a default domain for numeric type,
-   * actually NUMERIC(15,0). We try to match it first.
-   */
-  dom = tp_domain_get_list (type, NULL);
-  if (precision == dom->precision && scale == dom->scale && is_desc == dom->is_desc)
-    {
-      return dom;
-    }
-
   /* search the list for a domain that matches */
-  for (dom = dom->next_list; dom != NULL; dom = dom->next_list)
+  for (dom = tp_domain_get_list (type, NULL, precision, scale); dom != NULL; dom = dom->next_list)
     {
-      if ((precision > dom->precision) || ((precision == dom->precision) && (scale > dom->scale)))
-	{
-	  return NULL;		/* not exist */
-	}
-
       /* we MUST perform exact matches here */
       if (dom->precision == precision && dom->scale == scale && dom->is_desc == is_desc)
 	{
@@ -2643,61 +3003,29 @@ tp_domain_find_charbit (DB_TYPE type, int codeset, int collation_id, unsigned ch
    * type : DB_TYPE_CHAR    DB_TYPE_VARCHAR
    * DB_TYPE_BIT     DB_TYPE_VARBIT
    */
-  assert (type == DB_TYPE_CHAR || type == DB_TYPE_VARCHAR || type == DB_TYPE_BIT || type == DB_TYPE_VARBIT);
+  assert (type == DB_TYPE_CHAR || type == DB_TYPE_VARCHAR || type == DB_TYPE_BIT || type == DB_TYPE_VARBIT
+	  || type == DB_TYPE_CLOB || type == DB_TYPE_BLOB);
 
-  if (type == DB_TYPE_VARCHAR || type == DB_TYPE_VARBIT)
+  /* search the list for a domain that matches */
+  for (dom = tp_domain_get_list (type, NULL, precision, 0); dom != NULL; dom = dom->next_list)
     {
-      /* search the list for a domain that matches */
-      for (dom = tp_domain_get_list (type, NULL); dom != NULL; dom = dom->next_list)
+      /* we MUST perform exact matches here */
+      if (dom->precision != precision || dom->is_desc != is_desc)
 	{
-	  /* Variable character/bit is sorted in descending order of precision. */
-	  if (precision > dom->precision)
-	    {
-	      return NULL;	/* not exist */
-	    }
-
-	  /* we MUST perform exact matches here */
-	  if (dom->precision == precision && dom->is_desc == is_desc)
-	    {
-	      if (type == DB_TYPE_VARBIT)
-		{
-		  break;	/* found */
-		}
-	      else if (dom->collation_id == collation_id && dom->collation_flag == collation_flag
-		       && dom->codeset == codeset)
-		{
-		  /* codeset should be the same if collations are equal */
-		  assert (dom->codeset == codeset);
-		  break;
-		}
-	    }
+	  continue;
 	}
-    }
-  else
-    {
-      /* search the list for a domain that matches */
-      for (dom = tp_domain_get_list (type, NULL); dom != NULL; dom = dom->next_list)
-	{
-	  /* Fixed character/bit is sorted in ascending order of precision. */
-	  if (precision < dom->precision)
-	    {
-	      return NULL;	/* not exist */
-	    }
 
-	  /* we MUST perform exact matches here */
-	  if (dom->precision == precision && dom->is_desc == is_desc)
-	    {
-	      if (type == DB_TYPE_BIT)
-		{
-		  break;	/* found */
-		}
-	      else if (dom->collation_id == collation_id && dom->collation_flag == collation_flag)
-		{
-		  /* codeset should be the same if collations are equal */
-		  assert (dom->codeset == codeset);
-		  break;
-		}
-	    }
+      if (type != DB_TYPE_CHAR && type != DB_TYPE_VARCHAR)
+	{
+	  break;		/* found */
+	}
+
+      if (dom->collation_id == collation_id && dom->collation_flag == collation_flag
+	  && (type == DB_TYPE_CHAR || dom->codeset == codeset))
+	{
+	  /* codeset should be the same if collations are equal */
+	  assert (dom->codeset == codeset);
+	  break;
 	}
     }
 
@@ -2719,8 +3047,17 @@ tp_domain_find_object (DB_TYPE type, OID * class_oid, struct db_object * class_m
 
   /* tp_domain_find_with_classinfo */
 
+  dom = tp_domain_get_list (type, NULL, 0, 0);
+#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+  if (class_mop != NULL && boot_is_sub_client ())
+    {
+      /* the domain refers to a class MOP of this sub-client; see tp_Sub_client_domains */
+      dom = *tp_sub_client_domain_list_ptr (type, NULL);
+    }
+#endif
+
   /* search the list for a domain that matches */
-  for (dom = tp_domain_get_list (type, NULL); dom != NULL; dom = dom->next_list)
+  for (; dom != NULL; dom = dom->next_list)
     {
       /* we MUST perform exact matches here */
 
@@ -2786,8 +3123,17 @@ tp_domain_find_set (DB_TYPE type, TP_DOMAIN * setdomain, bool is_desc)
 
   src_dsize = tp_domain_size (setdomain);
 
+  dom = tp_domain_get_list (type, setdomain, 0, 0);
+#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+  if (boot_is_sub_client () && tp_domain_list_has_class_mop (setdomain))
+    {
+      /* the domain refers to a class MOP of this sub-client; see tp_Sub_client_domains */
+      dom = *tp_sub_client_domain_list_ptr (type, setdomain);
+    }
+#endif
+
   /* search the list for a domain that matches */
-  for (dom = tp_domain_get_list (type, setdomain); dom != NULL; dom = dom->next_list)
+  for (; dom != NULL; dom = dom->next_list)
     {
       /* we MUST perform exact matches here */
       if (dom->setdomain == setdomain)
@@ -2804,7 +3150,9 @@ tp_domain_find_set (DB_TYPE type, TP_DOMAIN * setdomain, bool is_desc)
 	      /* handle the simple single domain case quickly */
 	      if (dsize == 1)
 		{
-		  if (tp_domain_match (dom->setdomain, setdomain, TP_EXACT_MATCH))
+		  /* CBRD-28066: the element's collation flag too, as tp_is_domain_cached () */
+		  if (tp_domain_match (dom->setdomain, setdomain, TP_EXACT_MATCH)
+		      && (!TP_IS_SET_TYPE (type) || tp_domain_coll_flags_match (dom->setdomain, setdomain)))
 		    {
 		      break;
 		    }
@@ -2824,7 +3172,8 @@ tp_domain_find_set (DB_TYPE type, TP_DOMAIN * setdomain, bool is_desc)
 
 			  for (i = 0; i < dsize; i++)
 			    {
-			      match = tp_domain_match (d1, d2, TP_EXACT_MATCH);
+			      match = tp_domain_match (d1, d2, TP_EXACT_MATCH)
+				&& (!TP_IS_SET_TYPE (type) || tp_domain_coll_flags_match (d1, d2));
 			      if (match == 0)
 				{
 				  break;
@@ -2851,7 +3200,8 @@ tp_domain_find_set (DB_TYPE type, TP_DOMAIN * setdomain, bool is_desc)
 			{
 			  for (d2 = setdomain; d2 != NULL; d2 = d2->next)
 			    {
-			      if (!d2->is_visited && tp_domain_match (d1, d2, TP_EXACT_MATCH))
+			      if (!d2->is_visited && tp_domain_match (d1, d2, TP_EXACT_MATCH)
+				  && tp_domain_coll_flags_match (d1, d2))
 				{
 				  break;
 				}
@@ -2891,7 +3241,7 @@ tp_domain_find_enumeration (const DB_ENUMERATION * enumeration, bool is_desc)
   TP_DOMAIN *dom = NULL;
 
   /* search the list for a domain that matches */
-  for (dom = tp_domain_get_list (DB_TYPE_ENUMERATION, NULL); dom != NULL; dom = dom->next_list)
+  for (dom = tp_domain_get_list (DB_TYPE_ENUMERATION, NULL, 0, 0); dom != NULL; dom = dom->next_list)
     {
       if (dom->is_desc == is_desc && tp_enumeration_match (&DOM_GET_ENUMERATION (dom), enumeration))
 	{
@@ -2921,7 +3271,7 @@ tp_domain_cache (TP_DOMAIN * transient)
 {
   TP_DOMAIN *domain, **dlist;
   TP_DOMAIN *ins_pos = NULL;
-#if defined (SERVER_MODE)
+#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
   int rv;
 #endif /* SERVER_MODE */
 
@@ -2942,11 +3292,20 @@ tp_domain_cache (TP_DOMAIN * transient)
   tp_swizzle_oid (transient);
 #endif /* !SERVER_MODE */
 
+#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+  if (boot_is_sub_client () && tp_domain_list_has_class_mop (transient))
+    {
+      /* the domain refers to a class MOP of this sub-client; see tp_Sub_client_domains */
+      return tp_domain_cache_for_sub_client (transient);
+    }
+#endif
+
   /*
    * first search stage: NO LOCK
    */
   /* locate the root of the cache list for domains of this type */
-  dlist = tp_domain_get_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain);
+  dlist =
+    tp_domain_get_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain, transient->precision, transient->scale);
 
   /* search the list for a domain that matches */
   if (*dlist != NULL)
@@ -2967,11 +3326,12 @@ tp_domain_cache (TP_DOMAIN * transient)
   /*
    * second search stage: LOCK
    */
-#if defined (SERVER_MODE)
+#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
   rv = pthread_mutex_lock (&tp_domain_cache_lock);	/* LOCK */
 
   /* locate the root of the cache list for domains of this type */
-  dlist = tp_domain_get_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain);
+  dlist =
+    tp_domain_get_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain, transient->precision, transient->scale);
 
   /* search the list for a domain that matches */
   if (*dlist != NULL)
@@ -3003,11 +3363,9 @@ tp_domain_cache (TP_DOMAIN * transient)
     {
       if (ins_pos)
 	{
-	  TP_DOMAIN *tmp;
-
-	  tmp = ins_pos->next_list;
+	  /* in this order, so that a search without the lock does not lose the domains behind the new one */
+	  transient->next_list = ins_pos->next_list;
 	  ins_pos->next_list = transient;
-	  transient->next_list = tmp;
 	}
     }
   else
@@ -3017,11 +3375,137 @@ tp_domain_cache (TP_DOMAIN * transient)
 
   domain = transient;
 
-#if defined (SERVER_MODE)
+#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
   pthread_mutex_unlock (&tp_domain_cache_lock);
 #endif /* SERVER_MODE */
 
   return domain;
+}
+
+#if !defined (CS_MODE)
+/*
+ * tp_hash_packed_domain - hash the words of a packed domain
+ *    return: hash value
+ *    packed(in): packed domain
+ *    size(in): its length; bytes after the last whole word are not hashed, only compared
+ */
+static UINT64
+tp_hash_packed_domain (const char *packed, int size)
+{
+  UINT64 hash = MHT_FNV_OFFSET_64;
+  int i;
+
+  for (i = 0; i + OR_INT_SIZE <= size; i += OR_INT_SIZE)
+    {
+      unsigned int word;
+
+      memcpy (&word, packed + i, OR_INT_SIZE);
+      hash = (hash ^ word) * MHT_FNV_PRIME_64;
+    }
+
+  return mht_mixhash64 (hash);
+}
+
+/*
+ * tp_domain_from_packed - the cached domain of a packed domain
+ *    return: cached domain or NULL for error
+ *    packed(in): packed domain (or_put_domain ())
+ *    size(in): its length
+ * Note:
+ *    Returns what or_get_domain () does, without unpacking a packed domain that is in the table.
+ */
+TP_DOMAIN *
+tp_domain_from_packed (const char *packed, int size)
+{
+  TP_PACKED_DOMAIN_ENTRY *entry;
+  TP_DOMAIN *domain;
+  UINT64 hash;
+  OR_BUF buf;
+
+  assert (size >= OR_INT_SIZE);
+
+  hash = tp_hash_packed_domain (packed, size);
+
+  /* *INDENT-OFF* */
+  std::atomic<TP_PACKED_DOMAIN_ENTRY *> &bucket = tp_Packed_domains[hash % TP_PACKED_DOMAIN_BUCKETS];
+  /* *INDENT-ON* */
+
+  for (entry = bucket.load (std::memory_order_acquire); entry != NULL; entry = entry->next)
+    {
+      if (entry->hash == hash && entry->size == size && memcmp (entry->packed, packed, size) == 0)
+	{
+#if !defined (NDEBUG)
+	  /* not the pointers: threads that unpack an object domain together can each cache one */
+	  or_init (&buf, CONST_CAST (char *, packed), size);
+	  assert (tp_domain_match (or_get_domain (&buf, NULL, NULL), entry->domain, TP_EXACT_MATCH));
+#endif /* !NDEBUG */
+	  return entry->domain;
+	}
+    }
+
+  or_init (&buf, CONST_CAST (char *, packed), size);
+  domain = or_get_domain (&buf, NULL, NULL);
+  if (domain == NULL)
+    {
+      return NULL;
+    }
+  assert (buf.ptr == packed + size);
+
+  entry = (TP_PACKED_DOMAIN_ENTRY *) malloc (offsetof (TP_PACKED_DOMAIN_ENTRY, packed) + size);
+  if (entry == NULL)
+    {
+      /* not an error: the next call unpacks it again */
+      return domain;
+    }
+  entry->hash = hash;
+  entry->domain = domain;
+  entry->size = size;
+  memcpy (entry->packed, packed, size);
+
+  /* threads that miss together may each add an entry; the entries are equal */
+  entry->next = bucket.load (std::memory_order_relaxed);
+  while (!bucket.compare_exchange_weak (entry->next, entry, std::memory_order_release, std::memory_order_relaxed))
+    {
+      ;
+    }
+
+  return domain;
+}
+#endif /* !CS_MODE */
+
+/*
+ * tp_domain_cache_copy - the cached domain that equals a domain of the caller
+ *    return: cached domain or NULL for error
+ *    domain(in): domain, usually on the stack. Its setdomain, if any, is taken over.
+ * Note:
+ *    The area of domains is shared by all threads, so a domain is allocated only when it is not cached yet. One with
+ *    a setdomain or a class is always allocated: tp_domain_cache () frees the setdomain and looks up the class.
+ */
+static TP_DOMAIN *
+tp_domain_cache_copy (TP_DOMAIN * domain)
+{
+  TP_DOMAIN *copy;
+
+  if (domain->setdomain == NULL && domain->class_mop == NULL)
+    {
+      TP_DOMAIN *dlist, *cached, *ins_pos = NULL;
+
+      dlist = tp_domain_get_list (TP_DOMAIN_TYPE (domain), NULL, domain->precision, domain->scale);
+      cached = dlist != NULL ? tp_is_domain_cached (dlist, domain, TP_EXACT_MATCH, &ins_pos) : NULL;
+      if (cached != NULL)
+	{
+	  return cached;
+	}
+    }
+
+  copy = tp_domain_new (TP_DOMAIN_TYPE (domain));
+  if (copy == NULL)
+    {
+      return NULL;
+    }
+  *copy = *domain;
+
+  return tp_domain_cache (copy);
 }
 
 /*
@@ -3034,35 +3518,25 @@ tp_domain_cache (TP_DOMAIN * transient)
  *    scale(in): The class of the domain
  *    setdomain(in): The setdomain of the domain
  *    collation(in): The collation of domain
- * Note:
- *    Current implementation just creates a new one then returns it.
  */
 TP_DOMAIN *
 tp_domain_resolve (DB_TYPE domain_type, DB_OBJECT * class_obj, int precision, int scale, TP_DOMAIN * setdomain,
 		   int collation)
 {
-  TP_DOMAIN *d;
+  TP_DOMAIN d;
 
-  d = tp_domain_new (domain_type);
-  if (d != NULL)
+  tp_domain_init (&d, domain_type);
+  d.precision = precision;
+  d.scale = scale;
+  d.class_mop = class_obj;
+  d.setdomain = setdomain;
+  if (TP_TYPE_HAS_COLLATION (domain_type))
     {
-      d->precision = precision;
-      d->scale = scale;
-      d->class_mop = class_obj;
-      d->setdomain = setdomain;
-      if (TP_TYPE_HAS_COLLATION (domain_type))
-	{
-	  LANG_COLLATION *lc;
-	  d->collation_id = collation;
-
-	  lc = lang_get_collation (collation);
-	  d->codeset = lc->codeset;
-	}
-
-      d = tp_domain_cache (d);
+      d.collation_id = collation;
+      d.codeset = lang_get_collation (collation)->codeset;
     }
 
-  return d;
+  return tp_domain_cache_copy (&d);
 }
 
 /*
@@ -3147,6 +3621,7 @@ TP_DOMAIN *
 tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 {
   TP_DOMAIN *domain;
+  TP_DOMAIN value_domain;
   DB_TYPE value_type;
 
   domain = NULL;
@@ -3220,8 +3695,8 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 	case DB_TYPE_BIGINT:
 	case DB_TYPE_FLOAT:
 	case DB_TYPE_DOUBLE:
-	case DB_TYPE_BLOB:
-	case DB_TYPE_CLOB:
+	case DB_TYPE_BFILE:
+	case DB_TYPE_CFILE:
 	case DB_TYPE_TIME:
 	case DB_TYPE_TIMESTAMP:
 	case DB_TYPE_TIMESTAMPTZ:
@@ -3271,19 +3746,8 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 	case DB_TYPE_BIT:
 	case DB_TYPE_VARBIT:
 	  /* must find one with a matching precision */
-	  if (dbuf == NULL)
-	    {
-	      domain = tp_domain_new (value_type);
-	      if (domain == NULL)
-		{
-		  return NULL;
-		}
-	    }
-	  else
-	    {
-	      domain = dbuf;
-	      tp_domain_init (domain, value_type);
-	    }
+	  domain = dbuf != NULL ? dbuf : &value_domain;
+	  tp_domain_init (domain, value_type);
 	  domain->codeset = db_get_string_codeset (val);
 	  domain->collation_id = db_get_string_collation (val);
 	  domain->precision = db_value_precision (val);
@@ -3314,18 +3778,14 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 
 	  if (dbuf == NULL)
 	    {
-	      domain = tp_domain_cache (domain);
+	      domain = tp_domain_cache_copy (domain);
 	    }
 	  break;
-	case DB_TYPE_ENUMERATION:
-	  /*
-	   * We have no choice but to return the default enumeration domain
-	   * because we cannot construct the domain from a DB_VALUE
-	   */
-	  domain = tp_domain_resolve_default (value_type);
-	  break;
-	case DB_TYPE_NUMERIC:
-	  /* must find one with a matching precision and scale */
+
+	case DB_TYPE_BLOB:
+	case DB_TYPE_CLOB:
+	  /* BLOB / CLOB carry no codeset/collation slot — mirrors BFILE/CFILE.
+	   * Server uses LANG_SYS_CODESET (createdb codeset) for byte->char views. */
 	  if (dbuf == NULL)
 	    {
 	      domain = tp_domain_new (value_type);
@@ -3337,8 +3797,32 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 	  else
 	    {
 	      domain = dbuf;
-	      tp_domain_init (dbuf, value_type);
+	      tp_domain_init (domain, value_type);
 	    }
+	  domain->precision = db_value_precision (val);
+	  if (domain->precision == 0 || domain->precision == TP_FLOATING_PRECISION_VALUE
+	      || domain->precision > DB_MAX_LOB_PRECISION)
+	    {
+	      domain->precision = DB_MAX_LOB_PRECISION;
+	    }
+
+	  if (dbuf == NULL)
+	    {
+	      domain = tp_domain_cache (domain);
+	    }
+	  break;
+
+	case DB_TYPE_ENUMERATION:
+	  /*
+	   * We have no choice but to return the default enumeration domain
+	   * because we cannot construct the domain from a DB_VALUE
+	   */
+	  domain = tp_domain_resolve_default (value_type);
+	  break;
+	case DB_TYPE_NUMERIC:
+	  /* must find one with a matching precision and scale */
+	  domain = dbuf != NULL ? dbuf : &value_domain;
+	  tp_domain_init (domain, value_type);
 	  domain->precision = db_value_precision (val);
 	  domain->scale = db_value_scale (val);
 
@@ -3359,7 +3843,7 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 
 	  if (dbuf == NULL)
 	    {
-	      domain = tp_domain_cache (domain);
+	      domain = tp_domain_cache_copy (domain);
 	    }
 	  break;
 
@@ -3541,6 +4025,8 @@ tp_domain_add (TP_DOMAIN ** dlist, TP_DOMAIN * domain)
 	    case DB_TYPE_BIGINT:
 	    case DB_TYPE_FLOAT:
 	    case DB_TYPE_DOUBLE:
+	    case DB_TYPE_BFILE:
+	    case DB_TYPE_CFILE:
 	    case DB_TYPE_BLOB:
 	    case DB_TYPE_CLOB:
 	    case DB_TYPE_TIME:
@@ -3683,6 +4169,8 @@ tp_domain_drop (TP_DOMAIN ** dlist, TP_DOMAIN * domain)
 	    case DB_TYPE_BIGINT:
 	    case DB_TYPE_FLOAT:
 	    case DB_TYPE_DOUBLE:
+	    case DB_TYPE_BFILE:
+	    case DB_TYPE_CFILE:
 	    case DB_TYPE_BLOB:
 	    case DB_TYPE_CLOB:
 	    case DB_TYPE_TIME:
@@ -4656,153 +5144,6 @@ tp_null_terminate (const DB_VALUE * src, char **strp, int str_len, bool * do_all
 #endif /* ENABLE_UNUSED_FUNCTION */
 
 /*
- * tp_atotime - coerce a string to a time
- *    return: NO_ERROR or error code
- *    src(in): string DB_VALUE
- *    temp(out): time container
- * Note:
- *    Accepts strings that are not null terminated. Don't call this unless
- *    src is a string db_value.
- */
-static int
-tp_atotime (const DB_VALUE * src, DB_TIME * temp)
-{
-  int milisec;
-  const char *strp = db_get_string (src);
-  int str_len = db_get_string_size (src);
-  int status = NO_ERROR;
-
-  if (db_date_parse_time (strp, str_len, temp, &milisec) != NO_ERROR)
-    {
-      status = ER_FAILED;
-    }
-
-  return status;
-}
-
-/*
- * tp_atodate - coerce a string to a date
- *    return: NO_ERROR or error code
- *    src(in): string DB_VALUE
- *    temp(out): date container
- * Note:
- *    Accepts strings that are not null terminated. Don't call this unless
- *    src is a string db_value.
- */
-static int
-tp_atodate (const DB_VALUE * src, DB_DATE * temp)
-{
-  const char *strp = db_get_string (src);
-  int str_len = db_get_string_size (src);
-  int status = NO_ERROR;
-
-  if (db_date_parse_date (strp, str_len, temp) != NO_ERROR)
-    {
-      status = ER_FAILED;
-    }
-
-  return status;
-}
-
-/*
- * tp_atoutime - coerce a string to a utime.
- *    return: NO_ERROR or error code
- *    src(in): string DB_VALUE
- *    temp(out): utime container
- * Note:
- *    Accepts strings that are not null terminated. Don't call this unless
- *    src is a string db_value.
- */
-static int
-tp_atoutime (const DB_VALUE * src, DB_UTIME * temp)
-{
-  const char *strp = db_get_string (src);
-  int str_len = db_get_string_size (src);
-  int status = NO_ERROR;
-
-  if (db_date_parse_utime (strp, str_len, temp) != NO_ERROR)
-    {
-      status = ER_FAILED;
-    }
-
-  return status;
-}
-
-/*
- * tp_atotimestamptz - coerce a string to a timestamp with time zone.
- *    return: NO_ERROR or error code
- *    src(in): string DB_VALUE
- *    temp(out): timestamp with TZ info container
- * Note:
- *    Accepts strings that are not null terminated. Don't call this unless
- *    src is a string db_value.
- */
-static int
-tp_atotimestamptz (const DB_VALUE * src, DB_TIMESTAMPTZ * temp)
-{
-  const char *strp = db_get_string (src);
-  int str_len = db_get_string_size (src);
-  int status = NO_ERROR;
-  bool dummy_has_zone;
-
-  if (db_string_to_timestamptz_ex (strp, str_len, temp, &dummy_has_zone, true) != NO_ERROR)
-    {
-      status = ER_FAILED;
-    }
-
-  return status;
-}
-
-/*
- * tp_atoudatetime - coerce a string to a datetime.
- *    return: NO_ERROR or error code
- *    src(in): string DB_VALUE
- *    temp(out): datetime container
- * Note:
- *    Accepts strings that are not null terminated. Don't call this unless
- *    src is a string db_value.
- */
-static int
-tp_atoudatetime (const DB_VALUE * src, DB_DATETIME * temp)
-{
-  const char *strp = db_get_string (src);
-  int str_len = db_get_string_size (src);
-  int status = NO_ERROR;
-
-  if (db_date_parse_datetime (strp, str_len, temp) != NO_ERROR)
-    {
-      status = ER_FAILED;
-    }
-
-  return status;
-}
-
-/*
- * tp_atoudatetimetz - coerce a string to a datetime with time zone.
- *    return: NO_ERROR or error code
- *    src(in): string DB_VALUE
- *    temp(out): datetime with time zone container
- * Note:
- *    Accepts strings that are not null terminated. Don't call this unless
- *    src is a string db_value.
- */
-static int
-tp_atodatetimetz (const DB_VALUE * src, DB_DATETIMETZ * temp)
-{
-  const char *strp = db_get_string (src);
-  int str_len = db_get_string_size (src);
-  int status = NO_ERROR;
-  bool dummy_has_zone;
-
-  if (db_string_to_datetimetz_ex (strp, str_len, temp, &dummy_has_zone) != NO_ERROR)
-    {
-      status = ER_FAILED;
-    }
-
-  return status;
-}
-
-/*
  * tp_atonumeric - Coerce a string to a numeric.
  *    return: NO_ERROR or error code
  *    src(in): string DB_VALUE
@@ -4835,56 +5176,201 @@ tp_atonumeric (const DB_VALUE * src, DB_VALUE * temp)
 }
 
 /*
- * tp_atof - Coerce a string to a double.
+ * tp_json_scalar_to_number - read a JSON scalar as the number it equals
+ *   return: true when the scalar is a number: an integer, a DOUBLE or a string that converts to one
+ *   scalar(in): a JSON scalar's SQL value (db_convert_json_into_scalar ())
+ *   number(out): the number, when true is returned: a BIGINT when it is an integer in the BIGINT range, else a DOUBLE
+ *
+ * Behavior:
+ *   - A string of a discrete number (' -007 ') reads as the BIGINT (tp_string_is_discrete_number ()). Any other string
+ *     reads as the DOUBLE tp_value_coerce () makes of it, whole and without overflow ('1.5', '1e0' = 1, '0x10' = 16).
+ *   - A DOUBLE that equals an integer in the BIGINT range reads as the BIGINT, so equal numbers have one form.
+ *
+ * Reason:
+ *   mr_cmpval_json_number () compares two numbers in this form, and mht_hash_json () hashes a number in it, so two
+ *   values that compare equal hash alike. Through a DOUBLE, an integer above 2^53 would round (2^62 + 1 = 2^62.0).
+ */
+bool
+tp_json_scalar_to_number (const DB_VALUE * scalar, DB_VALUE * number)
+{
+  DB_BIGINT bigint;
+  double real;
+  DB_DATA_STATUS data_status;
+
+  switch (DB_VALUE_TYPE (scalar))
+    {
+    case DB_TYPE_INTEGER:
+      db_make_bigint (number, db_get_int (scalar));
+      return true;
+
+    case DB_TYPE_BIGINT:
+      db_make_bigint (number, db_get_bigint (scalar));
+      return true;
+
+    case DB_TYPE_DOUBLE:
+      real = db_get_double (scalar);
+      break;
+
+    default:
+      if (!TP_IS_CHAR_TYPE (DB_VALUE_TYPE (scalar)))
+	{
+	  return false;
+	}
+
+      if (tp_string_is_discrete_number (scalar, &bigint))
+	{
+	  db_make_bigint (number, bigint);
+	  return true;
+	}
+
+      /* tp_string_to_real () sets an error only when out of memory,
+       * so a string that does not convert leaves no error */
+      if (tp_string_to_real (scalar, &real, &data_status) != NO_ERROR || data_status != DATA_STATUS_OK)
+	{
+	  return false;
+	}
+      break;
+    }
+
+  /* -2^63 <= real < 2^63 converts to a BIGINT exactly */
+  if (real == trunc (real) && !OR_CHECK_BIGINT_OVERFLOW_FROM_FP (real))
+    {
+      db_make_bigint (number, (DB_BIGINT) real);
+    }
+  else
+    {
+      db_make_double (number, real);
+    }
+  return true;
+}
+
+/*
+ * tp_string_is_discrete_number - Check that a string is a discrete number, and read it.
+ *    return: true when the string is a sign (optional) and decimal digits in the BIGINT range
+ *    src(in): string DB_VALUE
+ *    num_value(out): bigint container, set when true is returned
+ *
+ * Behavior:
+ *   Accepts strings that are not null terminated. Don't call this unless src is a string db_value. ASCII spaces
+ *   (char_isspace ()) around the number are trimmed (' -007 ' = -7).
+ *
+ * Reason:
+ *   - A discrete number is a value of a type TP_IS_DISCRETE_NUMBER_TYPE () names (SMALLINT, INTEGER, BIGINT), so the
+ *     string must fall in the BIGINT range, the widest of them. "Integer" would read as the INTEGER type.
+ *   - tp_atobi () reads such a string exactly, and any other string it reads as the nearest integer: it rounds '1.5'
+ *     to 2 and reads '0x10' and '1e3'. So it reads the string only after the check.
+ */
+bool
+tp_string_is_discrete_number (const DB_VALUE * src, DB_BIGINT * num_value)
+{
+  const char *p = db_get_string (src);
+  const char *end;
+  const char *digits;
+  DB_DATA_STATUS data_status;
+
+  if (p == NULL)
+    {
+      return false;
+    }
+  end = p + db_get_string_size (src);
+
+  while (p < end && char_isspace (*p))
+    {
+      p++;
+    }
+
+  if (p < end && (*p == '-' || *p == '+'))
+    {
+      p++;
+    }
+
+  digits = p;
+  while (p < end && char_isdigit (*p))
+    {
+      p++;
+    }
+  if (p == digits)
+    {
+      return false;
+    }
+
+  /* only spaces may follow the digits */
+  while (p < end && char_isspace (*p))
+    {
+      p++;
+    }
+  if (p != end)
+    {
+      return false;
+    }
+
+  /* past the BIGINT range tp_atobi () reports DATA_STATUS_TRUNCATED */
+  return tp_atobi (src, num_value, &data_status) == NO_ERROR && data_status == DATA_STATUS_OK;
+}
+
+/*
+ * tp_string_to_real - Coerce a string to a double or a float.
  *    return: NO_ERROR or error code.
  *    src(in): string DB_VALUE
- *    num_value(out): float container
+ *    num_value(out): double or float container
  *    data_stat(out): if overflow is detected, this is set to
  *		      DATA_STATUS_TRUNCATED. If there exists some characters
  *		      that are not numeric codes or spaces then it is set to
  *		      DATA_STATUS_NOT_CONSUMED.
- * Note:
- *    Accepts strings that are not null terminated. Don't call this unless
- *    src is a string db_value.
+ *
+ * Behavior:
+ *   Accepts strings that are not null terminated. Don't call this unless src is a string db_value.
+ *
+ * Method:
+ *   A FLOAT is read by strtof (): rounding the double that strtod () reads to a float would round twice
+ *   ('1.0000000596046447753906250001' to 1.0, not to 1 + 2^-23).
  */
-static int
-tp_atof (const DB_VALUE * src, double *num_value, DB_DATA_STATUS * data_stat)
+/* *INDENT-OFF* */
+template <typename T>
+int
+tp_string_to_real (const DB_VALUE *src, T *num_value, DB_DATA_STATUS *data_stat)
 {
   char str[NUM_BUF_SIZE];
-  const char *strp = NULL;
+  const char *num_str = NULL;
   bool do_alloc = false;
-  double d;
-  const char *p, *end;
+  T d;
+  const char *start, *end;
   int status = NO_ERROR;
   unsigned int size;
   INTL_CODESET codeset;
 
   *data_stat = DATA_STATUS_OK;
 
-  p = db_get_string (src);
+  start = db_get_string (src);
   size = db_get_string_size (src);
   codeset = db_get_string_codeset (src);
-  end = p + size - 1;
+  end = (size > 0) ? start + size - 1 : start;
 
-  if (size > 0 && *end)
+  if (size == 0)
     {
-      while (p <= end && char_isspace (*p))
+      /* An empty string is 0. Its bytes need not be followed by a NUL: a key value read from a multi-column index is
+       * followed by the next key column, so the string must not be read past its size. */
+      num_str = "";
+    }
+  else if (*end)
+    {
+      while (start <= end && char_isspace (*start))
 	{
-	  p++;
+	  start++;
 	}
 
-      while (p < end && char_isspace (*end))
+      while (start < end && char_isspace (*end))
 	{
 	  end--;
 	}
 
-      char *strp_tmp = NULL;
-      size = CAST_BUFLEN (end - p) + 1;
+      char *trimmed = NULL;
+      size = CAST_BUFLEN (end - start) + 1;
 
       if (size > sizeof (str) - 1)
 	{
-	  strp_tmp = (char *) malloc (size + 1);
-	  if (strp_tmp == NULL)
+	  trimmed = (char *) malloc (size + 1);
+	  if (trimmed == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (size + 1));
 	      return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -4893,35 +5379,40 @@ tp_atof (const DB_VALUE * src, double *num_value, DB_DATA_STATUS * data_stat)
 	}
       else
 	{
-	  strp_tmp = str;
+	  trimmed = str;
 	}
 
       if (size)
 	{
-	  memcpy (strp_tmp, p, size);
+	  memcpy (trimmed, start, size);
 	}
-      strp_tmp[size] = '\0';
+      trimmed[size] = '\0';
 
-      strp = strp_tmp;
+      num_str = trimmed;
     }
   else
     {
-      strp = p;
+      num_str = start;
     }
 
   /* don't use atof() which cannot detect the error. */
   errno = 0;
   char *end_ptr = NULL;
-  d = string_to_double (strp, &end_ptr);
-
-  if (errno == ERANGE)
+  if constexpr (std::is_same<T, double>::value)
     {
-      if (d != 0)
-	{
-	  /* overflow */
-	  *data_stat = DATA_STATUS_TRUNCATED;
-	}
-      /* d == 0 is underflow, we don't have an error for this */
+      d = strtod (num_str, &end_ptr);
+    }
+  else
+    {
+      static_assert (std::is_same<T, float>::value, "T is a double or a float");
+      d = strtof (num_str, &end_ptr);
+    }
+
+  /* ERANGE is overflow (an infinity) or underflow (a zero or a subnormal), and only overflow is an error. strtod ()
+   * and strtof () set it by the range of their own type, and std::isinf takes either, so one check covers both */
+  if (errno == ERANGE && std::isinf (d))
+    {
+      *data_stat = DATA_STATUS_TRUNCATED;
     }
 
   /* ignore trailing spaces */
@@ -4934,11 +5425,15 @@ tp_atof (const DB_VALUE * src, double *num_value, DB_DATA_STATUS * data_stat)
 
   if (do_alloc)
     {
-      free_and_init (strp);
+      free_and_init (num_str);
     }
 
   return status;
 }
+
+template int tp_string_to_real<double> (const DB_VALUE *, double *, DB_DATA_STATUS *);
+template int tp_string_to_real<float> (const DB_VALUE *, float *, DB_DATA_STATUS *);
+/* *INDENT-ON* */
 
 /*
  * tp_atobi - Coerce a string to a bigint.
@@ -4953,7 +5448,7 @@ tp_atof (const DB_VALUE * src, double *num_value, DB_DATA_STATUS * data_stat)
  *    If string contains decimal part, performs rounding.
  *
  */
-static int
+int
 tp_atobi (const DB_VALUE * src, DB_BIGINT * num_value, DB_DATA_STATUS * data_stat)
 {
   const char *strp = db_get_string (src);
@@ -5008,8 +5503,10 @@ tp_atobi (const DB_VALUE * src, DB_BIGINT * num_value, DB_DATA_STATUS * data_sta
     }
 
   /* See CBRD-24780.
-   * For backwards compatibility, casting from empty string to bigint is allowed. */
-  if (!is_hex && *strp != '\0')
+   * For backwards compatibility, casting from empty string to bigint is allowed.
+   * The string ends at stre: a key value read from a multi-column index is followed by the next key column, not by a
+   * NUL, so stop there before reading a byte. */
+  if (!is_hex && strp != stre && *strp != '\0')
     {
       /* check whether is scientific format */
       p = strp;
@@ -5172,7 +5669,7 @@ tp_itoa (int value, char *string, int radix)
  *    string(in/out): dest buffer or NULL
  *    radix(in): int value between 2 and 36
  */
-static char *
+char *
 tp_ltoa (DB_BIGINT value, char *string, int radix)
 {
   char tmp[33];
@@ -5253,7 +5750,7 @@ tp_ltoa (DB_BIGINT value, char *string, int radix)
  *			(similar to the exponent)
  *  sign(in):		sign of the floating-point number
  */
-static void
+void
 format_floating_point (char *new_string, char *rve, int ndigits, int decpt, int sign)
 {
   assert (new_string && rve);
@@ -5386,128 +5883,6 @@ format_floating_point (char *new_string, char *rve, int ndigits, int decpt, int 
 }
 
 /*
- * tp_ftoa() - convert a float DB_VALUE to a string DB_VALUE.
- *	       Only the decimal representation is preserved by
- *	       by the conversion, in order to avoid printing
- *	       inexact digits. This means that if the number is
- *	       read back from string into a float, the binary
- *	       representation for the float might be different
- *	       than the original, but the printed number shall
- *             always be the same.
- *
- * return:
- * src(in):	    float DB_VALUE to be converted to string
- * result(in/out):  string DB_VALUE of the desired [VAR][N]CHAR
- *		    domain type and null value, that receives
- *		    the string resulting from conversion.
- */
-void
-tp_ftoa (DB_VALUE const *src, DB_VALUE * result)
-{
-  /* dtoa() appears to ignore the requested number of digits... */
-  const int ndigits = TP_FLOAT_MANTISA_DECIMAL_PRECISION;
-  char *str_float, *rve;
-  int decpt, sign;
-
-  assert (DB_VALUE_TYPE (src) == DB_TYPE_FLOAT);
-  assert (DB_VALUE_TYPE (result) == DB_TYPE_NULL);
-
-  rve = str_float = (char *) db_private_alloc (NULL, TP_FLOAT_AS_CHAR_LENGTH + 1);
-  if (str_float == NULL)
-    {
-      db_make_null (result);
-      return;
-    }
-
-  /* _dtoa just returns the digits sequence and the exponent as for a number in the form 0.4321344e+14 */
-  _dtoa (db_get_float (src), 0, ndigits, &decpt, &sign, &rve, str_float, 1);
-
-  /* rounding should also be performed here */
-  str_float[ndigits] = '\0';	/* _dtoa() disregards ndigits */
-
-  format_floating_point (str_float, str_float + strlen (str_float), ndigits, decpt, sign);
-
-  switch (DB_VALUE_DOMAIN_TYPE (result))
-    {
-    case DB_TYPE_CHAR:
-      db_make_char (result, DB_VALUE_PRECISION (result), str_float, strlen (str_float), db_get_string_codeset (result),
-		    db_get_string_collation (result));
-      result->need_clear = true;
-      break;
-
-    case DB_TYPE_VARCHAR:
-      db_make_varchar (result, DB_VALUE_PRECISION (result), str_float, strlen (str_float),
-		       db_get_string_codeset (result), db_get_string_collation (result));
-      result->need_clear = true;
-      break;
-
-    default:
-      db_private_free_and_init (NULL, str_float);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TP_CANT_COERCE, 2, pr_type_name (DB_VALUE_DOMAIN_TYPE (src)),
-	      pr_type_name (DB_VALUE_DOMAIN_TYPE (result)));
-      db_make_null (result);
-      break;
-    }
-}
-
-/*
- *  tp_dtoa():	    converts a double DB_VALUE to a string DB_VALUE.
- *		    Only as many digits as can be computed exactly are
- *		    written in the resulting string.
- *
- * return:
- * src(in):	    double DB_VALUE to be converted to string
- * result(in/out):  string DB_VALUE of the desired [VAR][N]CHAR domain
- *		    type and null value, to receive the converted float
- */
-void
-tp_dtoa (DB_VALUE const *src, DB_VALUE * result)
-{
-  /* dtoa() appears to ignore the requested number of digits... */
-  const int ndigits = TP_DOUBLE_MANTISA_DECIMAL_PRECISION;
-  char *str_double, *rve;
-  int decpt, sign;
-
-  assert (DB_VALUE_TYPE (src) == DB_TYPE_DOUBLE);
-  assert (DB_VALUE_TYPE (result) == DB_TYPE_NULL);
-
-  rve = str_double = (char *) db_private_alloc (NULL, TP_DOUBLE_AS_CHAR_LENGTH + 1);
-  if (str_double == NULL)
-    {
-      db_make_null (result);
-      return;
-    }
-
-  _dtoa (db_get_double (src), 0, ndigits, &decpt, &sign, &rve, str_double, 0);
-  /* rounding should also be performed here */
-  str_double[ndigits] = '\0';	/* _dtoa() disregards ndigits */
-
-  format_floating_point (str_double, str_double + strlen (str_double), ndigits, decpt, sign);
-
-  switch (DB_VALUE_DOMAIN_TYPE (result))
-    {
-    case DB_TYPE_CHAR:
-      db_make_char (result, DB_VALUE_PRECISION (result), str_double, strlen (str_double),
-		    db_get_string_codeset (result), db_get_string_collation (result));
-      result->need_clear = true;
-      break;
-
-    case DB_TYPE_VARCHAR:
-      db_make_varchar (result, DB_VALUE_PRECISION (result), str_double, strlen (str_double),
-		       db_get_string_codeset (result), db_get_string_collation (result));
-      result->need_clear = true;
-      break;
-
-    default:
-      db_private_free_and_init (NULL, str_double);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TP_CANT_COERCE, 2, pr_type_name (DB_VALUE_DOMAIN_TYPE (src)),
-	      pr_type_name (DB_VALUE_DOMAIN_TYPE (result)));
-      db_make_null (result);
-      break;
-    }
-}
-
-/*
  * tp_enumeration_to_varchar  - Get the value of an enumeration as a varchar.
  *    return: error code or NO_ERROR
  *    src(in): enumeration
@@ -5556,7 +5931,7 @@ tp_enumeration_to_varchar (const DB_VALUE * src, DB_VALUE * result)
  *    string(out): output buffer
  *    max_size(in): size of output buffer
  */
-static int
+int
 bfmt_print (int bfmt, const DB_VALUE * the_db_bit, char *string, int max_size)
 {
   int length = 0;
@@ -5626,24 +6001,9 @@ bfmt_print (int bfmt, const DB_VALUE * the_db_bit, char *string, int max_size)
 }
 
 
-#define ROUND(x)		  ((x) > 0 ? ((x) + .5) : ((x) - .5))
-#define SECONDS_IN_A_DAY	  (long)(86400)	/* 24L * 60L * 60L */
-#define TP_IS_CHAR_STRING(db_val_type)					\
-    (db_val_type == DB_TYPE_CHAR || db_val_type == DB_TYPE_VARCHAR)
 
-#define TP_IS_LOB(db_val_type)                                          \
-    (db_val_type == DB_TYPE_BLOB || db_val_type == DB_TYPE_CLOB)
 
-#define TP_IS_DATETIME_TYPE(db_val_type) TP_IS_DATE_OR_TIME_TYPE (db_val_type)
 
-#define TP_IMPLICIT_COERCION_NOT_ALLOWED(src_type, dest_type)		\
-   ((TP_IS_CHAR_STRING(src_type) && !(TP_IS_CHAR_STRING(dest_type) ||	\
-				      TP_IS_DATETIME_TYPE(dest_type) || \
-				      TP_IS_NUMERIC_TYPE(dest_type) ||	\
-				      dest_type == DB_TYPE_ENUMERATION)) ||\
-    (!TP_IS_CHAR_STRING(src_type) && src_type != DB_TYPE_ENUMERATION &&	\
-     TP_IS_CHAR_STRING(dest_type)) ||					\
-    (TP_IS_LOB(src_type) || TP_IS_LOB(dest_type)))
 
 /*
  * tp_value_string_to_double - Coerce a string to a double.
@@ -5661,13 +6021,13 @@ tp_value_string_to_double (const DB_VALUE * value, DB_VALUE * result)
   int ret;
   DB_TYPE type = DB_VALUE_TYPE (value);
 
-  if (!TP_IS_CHAR_STRING (type))
+  if (!(TP_IS_CHAR_TYPE (type) || TP_IS_LOB_TYPE (type)))
     {
       db_make_double (result, 0);
       return ER_FAILED;
     }
 
-  ret = tp_atof (value, &dbl, &data_stat);
+  ret = tp_string_to_real (value, &dbl, &data_stat);
   if (ret != NO_ERROR)
     {
       db_make_double (result, 0);
@@ -5680,43 +6040,7 @@ tp_value_string_to_double (const DB_VALUE * value, DB_VALUE * result)
   return ret;
 }
 
-static void
-make_desired_string_db_value (DB_TYPE desired_type, const TP_DOMAIN * desired_domain, const char *new_string,
-			      DB_VALUE * target, TP_DOMAIN_STATUS * status, DB_DATA_STATUS * data_stat)
-{
-  DB_VALUE temp;
 
-  assert (desired_domain->collation_flag == TP_DOMAIN_COLL_NORMAL
-	  || desired_domain->collation_flag == TP_DOMAIN_COLL_LEAVE);
-
-  *status = DOMAIN_COMPATIBLE;
-  switch (desired_type)
-    {
-    case DB_TYPE_CHAR:
-      db_make_char (&temp, desired_domain->precision, new_string, strlen (new_string),
-		    TP_DOMAIN_CODESET (desired_domain), TP_DOMAIN_COLLATION (desired_domain));
-      break;
-
-    case DB_TYPE_VARCHAR:
-      db_make_varchar (&temp, desired_domain->precision, new_string, strlen (new_string),
-		       TP_DOMAIN_CODESET (desired_domain), TP_DOMAIN_COLLATION (desired_domain));
-      break;
-
-    default:			/* Can't get here.  This just quiets the compiler */
-      break;
-    }
-
-  temp.need_clear = true;
-  if (db_char_string_coerce (&temp, target, data_stat) != NO_ERROR)
-    {
-      *status = DOMAIN_INCOMPATIBLE;
-    }
-  else
-    {
-      *status = DOMAIN_COMPATIBLE;
-    }
-  pr_clear_value (&temp);
-}
 
 /*
  * tp_value_coerce - Coerce a value into one of another domain.
@@ -5732,6 +6056,97 @@ tp_value_coerce (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desire
 }
 
 /*
+ * tp_row_bound_of_bigint () - a value coerced into BIGINT, saturated by its sign
+ *    return: DOMAIN_COMPATIBLE, or the coercion's failure (DOMAIN_OVERFLOW when the value is neither above nor
+ *            below 0, as NaN is)
+ *    value(in): the value
+ *    source_type(in), converter(in): as tp_value_to_row_bound ()
+ *    row_bound(out): the coerced value, or DB_BIGINT_MAX or -1 beyond BIGINT
+ *    saturated(out): true when the value was beyond BIGINT
+ */
+static TP_DOMAIN_STATUS
+tp_row_bound_of_bigint (const DB_VALUE * value, DB_TYPE source_type, TP_VALUE_CONVERTER converter,
+			DB_BIGINT * row_bound, bool * saturated)
+{
+  DB_VALUE bigint_value, zero_value;
+  TP_DOMAIN_STATUS coerce_status;
+  DB_VALUE_COMPARE_RESULT compare_result;
+
+  *saturated = false;
+  db_make_null (&bigint_value);
+  coerce_status = tp_value_coerce_with_converter (value, &bigint_value, &tp_Bigint_domain, source_type, converter);
+  if (coerce_status == DOMAIN_COMPATIBLE && !DB_IS_NULL (&bigint_value))
+    {
+      *row_bound = db_get_bigint (&bigint_value);
+      pr_clear_value (&bigint_value);
+      return DOMAIN_COMPATIBLE;
+    }
+
+  pr_clear_value (&bigint_value);
+  if (coerce_status != DOMAIN_OVERFLOW)
+    {
+      return (coerce_status != DOMAIN_COMPATIBLE) ? coerce_status : DOMAIN_INCOMPATIBLE;
+    }
+
+  db_make_int (&zero_value, 0);
+  compare_result = tp_value_compare (value, &zero_value, 1, 0);
+  if (compare_result != DB_GT && compare_result != DB_LT)
+    {
+      return DOMAIN_OVERFLOW;
+    }
+
+  *row_bound = (compare_result == DB_GT) ? DB_BIGINT_MAX : -1;
+  *saturated = true;
+  return DOMAIN_COMPATIBLE;
+}
+
+/*
+ * tp_value_to_row_bound () - the last row number that a comparison of a row number with value keeps
+ *    return: DOMAIN_COMPATIBLE, DOMAIN_OVERFLOW when value is a number neither above nor below 0 (NaN), or a
+ *            failure status (the coercion's, or DOMAIN_INCOMPATIBLE) when value is not a number
+ *    value(in): value compared with a row number (ROWNUM, INST_NUM, ORDERBY_NUM, GROUPBY_NUM), not NULL
+ *    exclusive(in): the comparison has no equal (rownum < value, rownum >= value)
+ *    source_type(in): the type of value the plan compiled, DB_TYPE_NULL when the caller has none
+ *    converter(in): the converter of source_type into BIGINT the unpack found, or NULL
+ *    row_bound(out): the integer bound
+ *
+ * Note: The coercion into BIGINT rounds, so the rounded value is compared with value and stepped down once when
+ *       the comparison does not keep it. The bound keeps the rows the comparison keeps:
+ *         exclusive false (rownum <= value, rownum > value) : floor (value)      2.4 -> 2, 2.5 -> 2, 2 -> 2
+ *         exclusive true  (rownum < value, rownum >= value) : ceil (value) - 1   2.4 -> 2, 2.5 -> 2, 2 -> 1
+ *       Beyond BIGINT the bound is DB_BIGINT_MAX or -1 by the sign.
+ */
+TP_DOMAIN_STATUS
+tp_value_to_row_bound (const DB_VALUE * value, bool exclusive, DB_TYPE source_type, TP_VALUE_CONVERTER converter,
+		       DB_BIGINT * row_bound)
+{
+  DB_VALUE rounded_value;
+  TP_DOMAIN_STATUS status;
+  DB_VALUE_COMPARE_RESULT compare_result;
+  bool saturated;
+
+  assert (value != NULL && !DB_IS_NULL (value) && row_bound != NULL);
+
+  status = tp_row_bound_of_bigint (value, source_type, converter, row_bound, &saturated);
+  if (status != DOMAIN_COMPATIBLE || saturated)
+    {
+      return status;
+    }
+
+  db_make_bigint (&rounded_value, *row_bound);
+  compare_result = tp_value_compare (&rounded_value, (DB_VALUE *) value, 1, 0);
+  if (compare_result == DB_UNK)
+    {
+      return DOMAIN_INCOMPATIBLE;
+    }
+  if ((compare_result == DB_GT || (exclusive && compare_result == DB_EQ)) && *row_bound > DB_BIGINT_MIN)
+    {
+      (*row_bound)--;
+    }
+  return DOMAIN_COMPATIBLE;
+}
+
+/*
  * tp_value_coerce_strict () - convert a value to desired domain without loss
  *			       of precision
  * return : error code or NO_ERROR
@@ -5742,6 +6157,7 @@ tp_value_coerce (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desire
 int
 tp_value_coerce_strict (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain)
 {
+  date_conversion_error conversion_error;
   DB_TYPE desired_type, original_type;
   int err = NO_ERROR;
   DB_VALUE temp, *target;
@@ -5796,1183 +6212,23 @@ tp_value_coerce_strict (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
    */
   db_value_domain_init (target, desired_type, desired_domain->precision, desired_domain->scale);
 
-  switch (desired_type)
+  /* a strict coercion converts no ENUM or JSON value; a comparison's converters do, as tp_value_compare's coercion
+   * does */
+  if (original_type == DB_TYPE_ENUMERATION || original_type == DB_TYPE_JSON)
     {
-    case DB_TYPE_SHORT:
-      switch (original_type)
-	{
-	case DB_TYPE_MONETARY:
-	  {
-	    double i = 0;
-	    const double val = db_get_monetary (src)->amount;
-	    if (OR_CHECK_SHORT_OVERFLOW (val))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modf (val, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_short (target, (short) i);
-	    break;
-	  }
-	case DB_TYPE_INTEGER:
-	  if (OR_CHECK_SHORT_OVERFLOW (db_get_int (src)))
-	    {
-	      err = ER_FAILED;
-	      break;
-	    }
-	  db_make_short (target, (short) db_get_int (src));
-	  break;
-	case DB_TYPE_BIGINT:
-	  if (OR_CHECK_SHORT_OVERFLOW (db_get_bigint (src)))
-	    {
-	      err = ER_FAILED;
-	      break;
-	    }
-	  db_make_short (target, (short) db_get_bigint (src));
-	  break;
-	case DB_TYPE_FLOAT:
-	  {
-	    float i = 0;
-	    const float val = db_get_float (src);
-	    if (OR_CHECK_SHORT_OVERFLOW (val))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modff (val, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_short (target, (short) i);
-	    break;
-	  }
-	case DB_TYPE_DOUBLE:
-	  {
-	    double i = 0;
-	    const double val = db_get_double (src);
-	    if (OR_CHECK_SHORT_OVERFLOW (val))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modf (val, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_short (target, (short) i);
-	    break;
-	  }
-	case DB_TYPE_NUMERIC:
-	  err = numeric_db_value_coerce_from_num_strict ((DB_VALUE *) src, target);
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    double num_value = 0.0, i = 0.0;
-	    DB_DATA_STATUS data_stat = DATA_STATUS_OK;
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (data_stat != DATA_STATUS_OK || OR_CHECK_SHORT_OVERFLOW (num_value))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modf (num_value, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_short (target, (short) i);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_INTEGER:
-      switch (original_type)
-	{
-	case DB_TYPE_SHORT:
-	  db_make_int (target, (int) db_get_short (src));
-	  err = NO_ERROR;
-	  break;
-	case DB_TYPE_MONETARY:
-	  {
-	    double i = 0;
-	    const double val = db_get_monetary (src)->amount;
-	    if (OR_CHECK_INT_OVERFLOW (val))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modf (val, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_int (target, (int) i);
-	    break;
-	  }
-	case DB_TYPE_BIGINT:
-	  if (OR_CHECK_INT_OVERFLOW (db_get_bigint (src)))
-	    {
-	      err = ER_FAILED;
-	      break;
-	    }
-	  db_make_int (target, (int) db_get_bigint (src));
-	  break;
-	case DB_TYPE_FLOAT:
-	  {
-	    float i = 0;
-	    const float val = db_get_float (src);
-	    if (OR_CHECK_INT_OVERFLOW (val))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modff (val, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_int (target, (int) i);
-	    break;
-	  }
-	case DB_TYPE_DOUBLE:
-	  {
-	    double i = 0;
-	    const double val = db_get_double (src);
-	    if (OR_CHECK_INT_OVERFLOW (val))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modf (val, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_int (target, (int) i);
-	    break;
-	  }
-	case DB_TYPE_NUMERIC:
-	  err = numeric_db_value_coerce_from_num_strict ((DB_VALUE *) src, target);
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    double num_value = 0.0, i = 0.0;
-	    DB_DATA_STATUS data_stat = DATA_STATUS_OK;
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (data_stat != DATA_STATUS_OK || OR_CHECK_INT_OVERFLOW (num_value))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modf (num_value, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_int (target, (int) i);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_BIGINT:
-      switch (original_type)
-	{
-	case DB_TYPE_SHORT:
-	  db_make_bigint (target, db_get_short (src));
-	  break;
-	case DB_TYPE_INTEGER:
-	  db_make_bigint (target, db_get_int (src));
-	  break;
-	case DB_TYPE_MONETARY:
-	  {
-	    double i = 0;
-	    const double val = db_get_monetary (src)->amount;
-	    if (OR_CHECK_BIGINT_OVERFLOW (val))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modf (val, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_bigint (target, (DB_BIGINT) i);
-	    break;
-	  }
-	  break;
-	case DB_TYPE_FLOAT:
-	  {
-	    float i = 0;
-	    const float val = db_get_float (src);
-	    if (OR_CHECK_BIGINT_OVERFLOW (val))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modff (val, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_bigint (target, (DB_BIGINT) i);
-	    break;
-	  }
-	case DB_TYPE_DOUBLE:
-	  {
-	    double i = 0;
-	    const double val = db_get_double (src);
-	    if (OR_CHECK_BIGINT_OVERFLOW (val))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modf (val, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_bigint (target, (DB_BIGINT) i);
-	    break;
-	  }
-	case DB_TYPE_NUMERIC:
-	  err = numeric_db_value_coerce_from_num_strict ((DB_VALUE *) src, target);
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    double num_value = 0.0, i = 0.0;
-	    DB_DATA_STATUS data_stat = DATA_STATUS_OK;
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (data_stat != DATA_STATUS_OK || OR_CHECK_BIGINT_OVERFLOW (num_value))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (modf (num_value, &i) != 0)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_bigint (target, (DB_BIGINT) i);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_FLOAT:
-      switch (original_type)
-	{
-	case DB_TYPE_SHORT:
-	  db_make_float (target, (float) db_get_short (src));
-	  break;
-	case DB_TYPE_INTEGER:
-	  db_make_float (target, (float) db_get_int (src));
-	  break;
-	case DB_TYPE_BIGINT:
-	  db_make_float (target, (float) db_get_bigint (src));
-	  break;
-	case DB_TYPE_NUMERIC:
-	  err = numeric_db_value_coerce_from_num_strict ((DB_VALUE *) src, target);
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    double num_value = 0.0;
-	    DB_DATA_STATUS data_stat = DATA_STATUS_OK;
-
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-
-	    if (data_stat != DATA_STATUS_OK || OR_CHECK_FLOAT_OVERFLOW (num_value))
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_float (target, (float) num_value);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_DOUBLE:
-      switch (original_type)
-	{
-	case DB_TYPE_SHORT:
-	  db_make_double (target, (double) db_get_short (src));
-	  break;
-	case DB_TYPE_INTEGER:
-	  db_make_double (target, (double) db_get_int (src));
-	  break;
-	case DB_TYPE_BIGINT:
-	  db_make_double (target, (double) db_get_bigint (src));
-	  break;
-	case DB_TYPE_FLOAT:
-	  db_make_double (target, (double) db_get_float (src));
-	  break;
-	case DB_TYPE_MONETARY:
-	  db_make_double (target, db_get_monetary (src)->amount);
-	  break;
-	case DB_TYPE_NUMERIC:
-	  err = numeric_db_value_coerce_from_num_strict ((DB_VALUE *) src, target);
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    DB_DATA_STATUS data_stat = DATA_STATUS_OK;
-	    double num_value = 0.0;
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (data_stat != DATA_STATUS_OK)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_double (target, num_value);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_NUMERIC:
-      switch (original_type)
-	{
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    DB_VALUE temp;
-
-	    if (tp_atonumeric (src, &temp) != NO_ERROR)
-	      {
-		if (er_errid () != NO_ERROR)
-		  {
-		    err = DOMAIN_ERROR;
-		  }
-		else
-		  {
-		    err = DOMAIN_INCOMPATIBLE;
-		  }
-	      }
-	    else
-	      {
-		err = tp_value_coerce (&temp, target, desired_domain);
-	      }
-	    break;
-	  }
-	case DB_TYPE_SHORT:
-	case DB_TYPE_INTEGER:
-	case DB_TYPE_BIGINT:
-	case DB_TYPE_NUMERIC:
-	  {
-	    DB_DATA_STATUS data_stat = DATA_STATUS_OK;
-	    err = numeric_db_value_coerce_to_num ((DB_VALUE *) src, target, &data_stat);
-	    if (data_stat != DATA_STATUS_OK)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_MONETARY:
-      switch (original_type)
-	{
-	case DB_TYPE_SHORT:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, (double) db_get_short (src));
-	  break;
-	case DB_TYPE_INTEGER:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, (double) db_get_int (src));
-	  break;
-	case DB_TYPE_BIGINT:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, (double) db_get_bigint (src));
-	  break;
-	case DB_TYPE_FLOAT:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, (double) db_get_float (src));
-	  break;
-	case DB_TYPE_DOUBLE:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, db_get_double (src));
-	  break;
-	case DB_TYPE_NUMERIC:
-	  err = numeric_db_value_coerce_from_num_strict ((DB_VALUE *) src, target);
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    double num_value = 0.0;
-	    DB_DATA_STATUS data_stat = DATA_STATUS_OK;
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    if (data_stat == DATA_STATUS_TRUNCATED || data_stat == DATA_STATUS_NOT_CONSUMED)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_monetary (target, DB_CURRENCY_DEFAULT, num_value);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_TIME:
-      switch (original_type)
-	{
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    DB_TIME time = 0;
-	    if (tp_atotime (src, &time) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_value_put_encoded_time (target, &time);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_DATE:
-      switch (original_type)
-	{
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    DB_DATE date = 0;
-
-	    if (tp_atodate (src, &date) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_value_put_encoded_date (target, &date);
-	    break;
-	  }
-	case DB_TYPE_DATETIME:
-	  {
-	    DB_DATETIME *src_dt = NULL;
-
-	    src_dt = db_get_datetime (src);
-	    if (src_dt->time != 0)
-	      {
-		/* only "downcast" if time is 0 */
-		err = ER_FAILED;
-		break;
-	      }
-	    db_value_put_encoded_date (target, (DB_DATE *) (&src_dt->date));
-	    break;
-	  }
-	case DB_TYPE_DATETIMELTZ:
-	case DB_TYPE_DATETIMETZ:
-	  {
-	    DB_DATETIME *utc_dt_p;
-	    DB_DATETIMETZ *dt_tz_p;
-	    DB_DATETIME local_dt;
-	    TZ_ID tz_id;
-
-	    /* DATETIMELTZ and DATETIMETZ store in UTC, convert to session */
-	    if (original_type == DB_TYPE_DATETIMELTZ)
-	      {
-		utc_dt_p = db_get_datetime (src);
-		if (tz_create_session_tzid_for_datetime (utc_dt_p, true, &tz_id) != NO_ERROR)
-		  {
-		    err = ER_FAILED;
-		    break;
-		  }
-	      }
-	    else
-	      {
-		dt_tz_p = db_get_datetimetz (src);
-		utc_dt_p = &dt_tz_p->datetime;
-		tz_id = dt_tz_p->tz_id;
-	      }
-
-	    if (tz_utc_datetimetz_to_local (utc_dt_p, &tz_id, &local_dt) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-
-	    if (local_dt.time != 0)
-	      {
-		/* only "downcast" if time is 0 */
-		err = ER_FAILED;
-		break;
-	      }
-
-	    db_value_put_encoded_date (target, (DB_DATE *) (&local_dt.date));
-	    break;
-	  }
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  {
-	    DB_DATE date = 0;
-	    DB_TIME time = 0;
-	    DB_TIMESTAMP *ts = NULL;
-
-	    ts = db_get_timestamp (src);
-	    (void) db_timestamp_decode_ses (ts, &date, &time);
-	    if (time != 0)
-	      {
-		/* only "downcast" if time is 0 */
-		err = ER_FAILED;
-		break;
-	      }
-	    db_value_put_encoded_date (target, &date);
-	    break;
-	  }
-	case DB_TYPE_TIMESTAMPTZ:
-	  {
-	    DB_DATE date = 0;
-	    DB_TIME time = 0;
-	    DB_TIMESTAMPTZ *ts_tz = NULL;
-
-	    ts_tz = db_get_timestamptz (src);
-	    err = db_timestamp_decode_w_tz_id (&ts_tz->timestamp, &ts_tz->tz_id, &date, &time);
-	    if (err != NO_ERROR || time != 0)
-	      {
-		/* only "downcast" if time is 0 */
-		err = ER_FAILED;
-		break;
-	      }
-	    db_value_put_encoded_date (target, &date);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_DATETIME:
-      switch (original_type)
-	{
-	case DB_TYPE_DATE:
-	  {
-	    DB_DATETIME datetime = { 0, 0 };
-	    datetime.date = *db_get_date (src);
-	    datetime.time = 0;
-	    db_make_datetime (target, &datetime);
-	    break;
-	  }
-	case DB_TYPE_DATETIMETZ:
-	  {
-	    DB_DATETIMETZ *dt_tz = db_get_datetimetz (src);
-	    db_make_datetime (target, &dt_tz->datetime);
-	    break;
-	  }
-	case DB_TYPE_DATETIMELTZ:
-	  {
-	    DB_DATETIME *dt = db_get_datetime (src);
-	    db_make_datetime (target, dt);
-	    break;
-	  }
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  {
-	    DB_DATETIME datetime = { 0, 0 };
-	    if (tp_atoudatetime (src, &datetime) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_datetime (target, &datetime);
-	    break;
-	  }
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  {
-	    DB_DATETIME datetime = { 0, 0 };
-	    DB_TIMESTAMP *utime = db_get_timestamp (src);
-	    DB_DATE date;
-	    DB_TIME time;
-
-	    if (db_timestamp_decode_ses (utime, &date, &time) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    datetime.time = time * 1000;
-	    datetime.date = date;
-	    db_make_datetime (target, &datetime);
-	    break;
-	  }
-	case DB_TYPE_TIMESTAMPTZ:
-	  {
-	    DB_DATETIME datetime = { 0, 0 };
-	    DB_DATE date;
-	    DB_TIME time;
-	    DB_TIMESTAMPTZ *ts_tz = db_get_timestamptz (src);
-
-	    if (db_timestamp_decode_w_tz_id (&ts_tz->timestamp, &ts_tz->tz_id, &date, &time) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-
-	    datetime.time = time * 1000;
-	    datetime.date = date;
-	    db_make_datetime (target, &datetime);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_DATETIMETZ:
-      switch (original_type)
-	{
-	case DB_TYPE_DATE:
-	case DB_TYPE_DATETIME:
-	  {
-	    DB_DATETIMETZ dt_tz = DB_DATETIMETZ_INITIALIZER;
-
-	    if (original_type == DB_TYPE_DATE)
-	      {
-		dt_tz.datetime.date = *db_get_date (src);
-		dt_tz.datetime.time = 0;
-	      }
-	    else
-	      {
-		dt_tz.datetime = *db_get_datetime (src);
-	      }
-
-	    err = tz_create_datetimetz_from_ses (&(dt_tz.datetime), &dt_tz);
-	    if (err == NO_ERROR)
-	      {
-		db_make_datetimetz (target, &dt_tz);
-	      }
-	    break;
-	  }
-
-	case DB_TYPE_DATETIMELTZ:
-	  {
-	    DB_DATETIMETZ dt_tz = DB_DATETIMETZ_INITIALIZER;
-	    DB_DATETIME *dt = db_get_datetime (src);
-
-	    dt_tz.datetime = *dt;
-	    err = tz_create_session_tzid_for_datetime (dt, false, &dt_tz.tz_id);
-	    if (err == NO_ERROR)
-	      {
-		db_make_datetimetz (target, &dt_tz);
-	      }
-	    break;
-	  }
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  {
-	    DB_DATETIMETZ dt_tz = DB_DATETIMETZ_INITIALIZER;
-
-	    if (tp_atodatetimetz (src, &dt_tz) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-
-	    db_make_datetimetz (target, &dt_tz);
-	  }
-	  break;
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  {
-	    DB_DATETIMETZ dt_tz = DB_DATETIMETZ_INITIALIZER;
-	    DB_TIMESTAMP *utime = db_get_timestamp (src);
-	    DB_DATE date;
-	    DB_TIME time;
-
-	    /* convert DT to TS in UTC reference */
-	    db_timestamp_decode_utc (utime, &date, &time);
-	    dt_tz.datetime.date = date;
-	    dt_tz.datetime.time = time * 1000;
-	    err = tz_create_session_tzid_for_datetime (&dt_tz.datetime, true, &(dt_tz.tz_id));
-	    if (err == NO_ERROR)
-	      {
-		db_make_datetimetz (target, &dt_tz);
-	      }
-	    break;
-	  }
-	case DB_TYPE_TIMESTAMPTZ:
-	  {
-	    DB_DATETIMETZ dt_tz = DB_DATETIMETZ_INITIALIZER;
-	    DB_TIMESTAMPTZ *ts_tz = db_get_timestamptz (src);
-	    DB_DATE date;
-	    DB_TIME time;
-
-	    (void) db_timestamp_decode_utc (&ts_tz->timestamp, &date, &time);
-	    dt_tz.datetime.time = time * 1000;
-	    dt_tz.datetime.date = date;
-	    dt_tz.tz_id = ts_tz->tz_id;
-	    db_make_datetimetz (target, &dt_tz);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_DATETIMELTZ:
-      switch (original_type)
-	{
-	case DB_TYPE_DATE:
-	case DB_TYPE_DATETIME:
-	  {
-	    DB_DATETIME datetime;
-	    DB_DATETIMETZ dt_tz;
-
-	    if (original_type == DB_TYPE_DATE)
-	      {
-		datetime.date = *db_get_date (src);
-		datetime.time = 0;
-	      }
-	    else
-	      {
-		datetime = *db_get_datetime (src);
-	      }
-
-	    err = tz_create_datetimetz_from_ses (&datetime, &dt_tz);
-	    if (err != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-
-	    db_make_datetimeltz (target, &dt_tz.datetime);
-	    break;
-	  }
-	case DB_TYPE_DATETIMETZ:
-	  {
-	    DB_DATETIMETZ *dt_tz = db_get_datetimetz (src);
-
-	    /* copy datetime (UTC) */
-	    db_make_datetimeltz (target, &dt_tz->datetime);
-	    break;
-	  }
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  {
-	    DB_DATETIMETZ dt_tz = DB_DATETIMETZ_INITIALIZER;
-
-	    if (tp_atodatetimetz (src, &dt_tz) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_datetimeltz (target, &dt_tz.datetime);
-	    break;
-	  }
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  {
-	    DB_DATETIME datetime = { 0, 0 };
-	    DB_TIMESTAMP *utime = db_get_timestamp (src);
-	    DB_DATE date;
-	    DB_TIME time;
-
-	    (void) db_timestamp_decode_utc (utime, &date, &time);
-	    datetime.time = time * 1000;
-	    datetime.date = date;
-	    db_make_datetimeltz (target, &datetime);
-	    break;
-	  }
-	case DB_TYPE_TIMESTAMPTZ:
-	  {
-	    DB_DATETIME datetime = { 0, 0 };
-	    DB_TIMESTAMPTZ *ts_tz = db_get_timestamptz (src);
-	    DB_DATE date;
-	    DB_TIME time;
-
-	    (void) db_timestamp_decode_utc (&ts_tz->timestamp, &date, &time);
-	    datetime.time = time * 1000;
-	    datetime.date = date;
-	    db_make_datetimeltz (target, &datetime);
-	    break;
-	  }
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_TIMESTAMP:
-      switch (original_type)
-	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  {
-	    DB_TIMESTAMP ts = 0;
-
-	    if (tp_atoutime (src, &ts) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestamp (target, ts);
-	    break;
-	  }
-	case DB_TYPE_DATETIME:
-	  {
-	    DB_DATETIME dt = *db_get_datetime (src);
-	    DB_DATE date = dt.date;
-	    DB_TIME time = dt.time / 1000;
-	    DB_TIMESTAMP ts = 0;
-
-	    if (db_timestamp_encode_ses (&date, &time, &ts, NULL) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestamp (target, ts);
-	    break;
-	  }
-	case DB_TYPE_DATETIMELTZ:
-	  {
-	    DB_DATETIME dt = *db_get_datetime (src);
-	    DB_DATE date = dt.date;
-	    DB_TIME time = dt.time / 1000;
-	    DB_TIMESTAMP ts = 0;
-
-	    if (db_timestamp_encode_utc (&date, &time, &ts) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestamp (target, ts);
-	    break;
-	  }
-
-	case DB_TYPE_DATETIMETZ:
-	  {
-	    DB_DATETIMETZ *dt_tz = db_get_datetimetz (src);
-	    DB_DATE date = dt_tz->datetime.date;
-	    DB_TIME time = dt_tz->datetime.time / 1000;
-	    DB_TIMESTAMP ts = 0;
-
-	    if (db_timestamp_encode_utc (&date, &time, &ts) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestamp (target, ts);
-	    break;
-	  }
-
-	case DB_TYPE_DATE:
-	  {
-	    DB_TIME tm = 0;
-	    DB_DATE date = *db_get_date (src);
-	    DB_TIMESTAMP ts = 0;
-
-	    db_time_encode (&tm, 0, 0, 0);
-	    if (db_timestamp_encode_ses (&date, &tm, &ts, NULL) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestamp (target, ts);
-	    break;
-	  }
-
-	case DB_TYPE_TIMESTAMPTZ:
-	  {
-	    DB_TIMESTAMPTZ *ts_tz = db_get_timestamptz (src);
-
-	    /* copy timestamp value (UTC) */
-	    db_make_timestamp (target, ts_tz->timestamp);
-	    break;
-	  }
-
-	case DB_TYPE_TIMESTAMPLTZ:
-	  {
-	    DB_TIMESTAMP *ts = db_get_timestamp (src);
-
-	    /* copy timestamp value (UTC) */
-	    db_make_timestamp (target, *ts);
-	    break;
-	  }
-
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_TIMESTAMPLTZ:
-      switch (original_type)
-	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  {
-	    DB_TIMESTAMPTZ ts_tz = { 0, 0 };
-
-	    if (tp_atotimestamptz (src, &ts_tz) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestampltz (target, ts_tz.timestamp);
-	    break;
-	  }
-	case DB_TYPE_DATETIME:
-	  {
-	    DB_DATETIME dt = *db_get_datetime (src);
-	    DB_DATE date = dt.date;
-	    DB_TIME time = dt.time / 1000;
-	    DB_TIMESTAMP ts = 0;
-
-	    if (db_timestamp_encode_ses (&date, &time, &ts, NULL) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestampltz (target, ts);
-	    break;
-	  }
-	case DB_TYPE_DATETIMELTZ:
-	  {
-	    DB_DATETIME dt = *db_get_datetime (src);
-	    DB_DATE date = dt.date;
-	    DB_TIME time = dt.time / 1000;
-	    DB_TIMESTAMP ts = 0;
-
-	    if (db_timestamp_encode_utc (&date, &time, &ts) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestampltz (target, ts);
-	    break;
-	  }
-
-	case DB_TYPE_DATETIMETZ:
-	  {
-	    DB_DATETIMETZ *dt_tz = db_get_datetimetz (src);
-	    DB_DATE date = dt_tz->datetime.date;
-	    DB_TIME time = dt_tz->datetime.time / 1000;
-	    DB_TIMESTAMP ts = 0;
-
-	    if (db_timestamp_encode_utc (&date, &time, &ts) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestampltz (target, ts);
-	    break;
-	  }
-
-	case DB_TYPE_DATE:
-	  {
-	    DB_TIME tm = 0;
-	    DB_DATE date = *db_get_date (src);
-	    DB_TIMESTAMP ts = 0;
-
-	    db_time_encode (&tm, 0, 0, 0);
-	    if (db_timestamp_encode_ses (&date, &tm, &ts, NULL) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestampltz (target, ts);
-	    break;
-	  }
-
-	case DB_TYPE_TIMESTAMP:
-	  {
-	    DB_TIMESTAMP *ts = db_get_timestamp (src);
-
-	    /* copy val timestamp value (UTC) */
-	    db_make_timestampltz (target, *ts);
-	    break;
-	  }
-
-	case DB_TYPE_TIMESTAMPTZ:
-	  {
-	    DB_TIMESTAMPTZ *ts_tz = db_get_timestamptz (src);
-
-	    /* copy val timestamp value (UTC) */
-	    db_make_timestampltz (target, ts_tz->timestamp);
-	    break;
-	  }
-
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_TIMESTAMPTZ:
-      switch (original_type)
-	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  {
-	    DB_TIMESTAMPTZ ts_tz = { 0, 0 };
-
-	    if (tp_atotimestamptz (src, &ts_tz) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestamptz (target, &ts_tz);
-	    break;
-	  }
-	case DB_TYPE_DATETIME:
-	  {
-	    DB_TIMESTAMPTZ ts_tz = { 0, 0 };
-	    DB_DATETIME dt = *db_get_datetime (src);
-	    DB_DATE date = dt.date;
-	    DB_TIME time = dt.time / 1000;
-
-	    if (db_timestamp_encode_ses (&date, &time, &ts_tz.timestamp, &ts_tz.tz_id) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestamptz (target, &ts_tz);
-	    break;
-	  }
-
-	case DB_TYPE_DATETIMELTZ:
-	  {
-	    DB_TIMESTAMPTZ ts_tz = { 0, 0 };
-	    DB_DATETIME dt = *db_get_datetime (src);
-	    DB_DATE date = dt.date;
-	    DB_TIME time = dt.time / 1000;
-
-	    if (db_timestamp_encode_utc (&date, &time, &ts_tz.timestamp) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    ts_tz.tz_id = *tz_get_utc_tz_id ();
-	    db_make_timestamptz (target, &ts_tz);
-	    break;
-	  }
-
-	case DB_TYPE_DATETIMETZ:
-	  {
-	    DB_TIMESTAMPTZ ts_tz = { 0, 0 };
-	    DB_DATETIMETZ *dt_tz = db_get_datetimetz (src);
-	    DB_DATE date = dt_tz->datetime.date;
-	    DB_TIME time = dt_tz->datetime.time / 1000;
-
-	    if (db_timestamp_encode_utc (&date, &time, &ts_tz.timestamp) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    ts_tz.tz_id = dt_tz->tz_id;
-	    db_make_timestamptz (target, &ts_tz);
-	    break;
-	  }
-
-	case DB_TYPE_DATE:
-	  {
-	    DB_TIMESTAMPTZ ts_tz = { 0, 0 };
-	    DB_TIME tm = 0;
-	    DB_DATE date = *db_get_date (src);
-
-	    db_time_encode (&tm, 0, 0, 0);
-	    if (db_timestamp_encode_ses (&date, &tm, &ts_tz.timestamp, &ts_tz.tz_id) != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestamptz (target, &ts_tz);
-	    break;
-	  }
-
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  {
-	    DB_TIMESTAMPTZ ts_tz = { 0, 0 };
-
-	    ts_tz.timestamp = *db_get_timestamp (src);
-
-	    err = tz_create_session_tzid_for_timestamp (&(ts_tz.timestamp), &(ts_tz.tz_id));
-
-	    if (err != NO_ERROR)
-	      {
-		err = ER_FAILED;
-		break;
-	      }
-	    db_make_timestamptz (target, &ts_tz);
-	    break;
-	  }
-
-	default:
-	  err = ER_FAILED;
-	  break;
-	}
-      break;
-    default:
       err = ER_FAILED;
-      break;
+    }
+  else
+    {
+      TP_VALUE_CONVERTER converter = tp_value_find_converter (original_type, desired_domain, DOMAIN_CONVERT_COMPARE);
+
+      /* the same type with nothing to convert reaches here for src == dest, and is refused */
+      if (converter == NULL || converter (src, target, desired_domain, &conversion_error) != DOMAIN_COMPATIBLE)
+	{
+	  err = ER_FAILED;
+	}
     }
 
-  if (err == ER_FAILED)
-    {
-      /* the above code might have set an error message but we don't want to propagate it in this context */
-      er_clear ();
-    }
 
   return err;
 }
@@ -6990,28 +6246,21 @@ tp_value_coerce_strict (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
  */
 static TP_DOMAIN_STATUS
 tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain,
-			const TP_COERCION_MODE coercion_mode, bool do_domain_select, bool preserve_domain)
+			const TP_COERCION_MODE coercion_mode, bool do_domain_select, bool preserve_domain,
+			const tp_cast_converter * found)
 {
+  date_conversion_error conversion_error;
   DB_TYPE desired_type, original_type;
   int err;
   TP_DOMAIN_STATUS status;
   TP_DOMAIN *best, *p_tmp_desired_domain;
   TP_DOMAIN tmp_desired_domain;
-  const DB_MONETARY *v_money;
-  DB_UTIME v_utime;
-  DB_TIMESTAMPTZ v_timestamptz;
-  DB_DATETIME v_datetime;
-  DB_DATETIMETZ v_datetimetz;
-  DB_TIME v_time;
-  DB_DATE v_date;
   DB_DATA_STATUS data_stat;
   DB_VALUE temp, *target;
-  int hour, minute, second, millisecond;
-  int year, month, day;
-  TZ_ID ses_tz_id;
 
-  bool ti = true;
-  static bool ignore_trailing_space = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
+  /* the first cast of the process takes the IGNORE_TRAILING_SPACE snapshot the casts and the converters keep
+   * (tp_conversion_ignore_trailing_space), whether or not it reads it */
+  (void) tp_conversion_ignore_trailing_space ();
 
   DB_VALUE src_replacement;
 
@@ -7060,41 +6309,10 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
       /* TODO this is very hackish,
        * we really need to split this function up
        */
-      DB_JSON_TYPE json_type = db_json_get_type (db_get_json_document (src));
-      JSON_DOC *src_doc = db_get_json_document (src);
-      bool use_replacement = true;
-
-      switch (json_type)
-	{
-	case DB_JSON_DOUBLE:
-	  db_make_double (&src_replacement, db_json_get_double_from_document (src_doc));
-	  break;
-	case DB_JSON_INT:
-	  db_make_int (&src_replacement, db_json_get_int_from_document (src_doc));
-	  break;
-	case DB_JSON_BIGINT:
-	  db_make_bigint (&src_replacement, db_json_get_bigint_from_document (src_doc));
-	  break;
-	case DB_JSON_BOOL:
-	  switch (desired_type)
-	    {
-	    case DB_TYPE_CHAR:
-	    case DB_TYPE_VARCHAR:
-	      db_make_string (&src_replacement, db_json_get_bool_as_str_from_document (src_doc));
-	      src_replacement.need_clear = true;
-	      break;
-	    default:
-	      db_make_int (&src_replacement, db_json_get_bool_from_document (src_doc) ? 1 : 0);
-	    }
-	  break;
-	case DB_JSON_STRING:
-	  db_make_string_copy (&src_replacement, db_json_get_string_from_document (src_doc));
-	  break;
-	default:
-	  use_replacement = false;
-	  /* do nothing */
-	  break;
-	}
+      bool use_replacement = tp_json_unwrap_scalar (src,
+						    desired_type == DB_TYPE_CHAR
+						    || desired_type == DB_TYPE_VARCHAR
+						    || desired_type == DB_TYPE_CLOB, &src_replacement);
 
       if (use_replacement)
 	{
@@ -7108,7 +6326,8 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 	  src = &src_replacement;
 	}
     }
-  else if (original_type == DB_TYPE_MIDXKEY && (desired_type == DB_TYPE_CHAR || desired_type == DB_TYPE_VARCHAR))
+  else if (original_type == DB_TYPE_MIDXKEY
+	   && (desired_type == DB_TYPE_CHAR || desired_type == DB_TYPE_VARCHAR || desired_type == DB_TYPE_CLOB))
     {
       string_buffer sb;
 
@@ -7165,19 +6384,14 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 		}
 	      return (status);
 	    case DB_TYPE_JSON:
-	      if (desired_domain->json_validator != NULL
-		  && db_json_validate_doc (desired_domain->json_validator, src->data.json.document) != NO_ERROR)
-		{
-		  pr_clear_value (&src_replacement);
-		  ASSERT_ERROR ();
-		  return DOMAIN_ERROR;
-		}
-	      if (src != dest)
-		{
-		  pr_clone_value (src, dest);
-		}
+	      /* into a JSON domain with a schema: the plan's converter, else the one the types give */
+	      status = (found != NULL && found->src_type == DB_TYPE_JSON && found->domain == desired_domain
+			? found->converter : tp_value_find_converter (DB_TYPE_JSON, desired_domain,
+								      DOMAIN_CONVERT_ASSIGN)) (src, dest,
+											       desired_domain,
+											       &conversion_error);
 	      pr_clear_value (&src_replacement);
-	      return (status);
+	      return status;
 	    default:
 	      /* pr_is_string_type(desired_type) - NEED MORE CONSIDERATION */
 	      break;
@@ -7270,7 +6484,7 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 		  new_elem_dom = tp_domain_copy (elem_dom, false);
 		  elem_dom->next = save_elem_dom_next;
 
-		  if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (elem_dom)))
+		  if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (elem_dom)) || TP_DOMAIN_TYPE (elem_dom) == DB_TYPE_CLOB)
 		    {
 		      /* for string domains overwrite collation */
 		      new_elem_dom->collation_id = TP_DOMAIN_COLLATION (desired_domain);
@@ -7312,2722 +6526,131 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 	}
     }
 
-  switch (desired_type)
+
+  if (src == dest)
     {
-    case DB_TYPE_SHORT:
-      switch (original_type)
+      bool string_path = (TP_IS_CHAR_TYPE (original_type) && TP_IS_CHAR_TYPE (desired_type));
+      bool bit_path = ((desired_type == DB_TYPE_BIT || desired_type == DB_TYPE_VARBIT)
+		       && original_type != DB_TYPE_CHAR && original_type != DB_TYPE_VARCHAR
+		       && original_type != DB_TYPE_ENUMERATION && original_type != DB_TYPE_BLOB);
+      if ((string_path || bit_path) && tp_can_steal_string (src, desired_domain))
 	{
-	case DB_TYPE_MONETARY:
-	  v_money = db_get_monetary (src);
-	  if (OR_CHECK_SHORT_OVERFLOW (v_money->amount))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  else
-	    {
-	      db_make_short (target, (short) ROUND (v_money->amount));
-	    }
-	  break;
-	case DB_TYPE_INTEGER:
-	  if (OR_CHECK_SHORT_OVERFLOW (db_get_int (src)))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  else
-	    {
-	      db_make_short (target, db_get_int (src));
-	    }
-	  break;
-	case DB_TYPE_BIGINT:
-	  if (OR_CHECK_SHORT_OVERFLOW (db_get_bigint (src)))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  else
-	    {
-	      db_make_short (target, (short) db_get_bigint (src));
-	    }
-	  break;
-	case DB_TYPE_FLOAT:
-	  if (OR_CHECK_SHORT_OVERFLOW (db_get_float (src)))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  else
-	    {
-	      db_make_short (target, (short) ROUND (db_get_float (src)));
-	    }
-	  break;
-	case DB_TYPE_DOUBLE:
-	  if (OR_CHECK_SHORT_OVERFLOW (db_get_double (src)))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  else
-	    {
-	      db_make_short (target, (short) ROUND (db_get_double (src)));
-	    }
-	  break;
-	case DB_TYPE_NUMERIC:
-	  status = (TP_DOMAIN_STATUS) numeric_db_value_coerce_from_num ((DB_VALUE *) src, target, &data_stat);
-	  if (status != NO_ERROR)
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    double num_value = 0.0;
-
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR || data_stat == DATA_STATUS_NOT_CONSUMED)
-	      {
-		if (er_errid () != NO_ERROR)	/* i.e, malloc failure */
-		  {
-		    status = DOMAIN_ERROR;
-		  }
-		else
-		  {
-		    status = DOMAIN_INCOMPATIBLE;	/* conversion error */
-		  }
-		break;
-	      }
-
-	    if (data_stat == DATA_STATUS_TRUNCATED || OR_CHECK_SHORT_OVERFLOW (num_value))
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		db_make_short (target, (short) ROUND (num_value));
-	      }
-	    break;
-	  }
-	case DB_TYPE_ENUMERATION:
-	  db_make_short (target, db_get_enum_short (src));
-	  break;
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
+	  tp_value_slam_domain (dest, desired_domain);
+	  pr_clear_value (&src_replacement);
+	  return DOMAIN_COMPATIBLE;
 	}
-      break;
-
-    case DB_TYPE_INTEGER:
-      switch (original_type)
+      if (TP_IS_SET_TYPE (original_type) && TP_IS_SET_TYPE (desired_type))
 	{
-	case DB_TYPE_SHORT:
-	  db_make_int (target, db_get_short (src));
-	  break;
-	case DB_TYPE_BIGINT:
-	  if (OR_CHECK_INT_OVERFLOW (db_get_bigint (src)))
+	  SETREF *setref = db_get_set (src);
+	  if (setref && tp_domain_compatible (setobj_domain (setref->set), desired_domain))
 	    {
-	      status = DOMAIN_OVERFLOW;
+	      setobj_put_domain (setref->set, (TP_DOMAIN *) desired_domain);
+	      pr_clear_value (&src_replacement);
+	      return DOMAIN_COMPATIBLE;
 	    }
-	  else
-	    {
-	      db_make_int (target, (int) db_get_bigint (src));
-	    }
-	  break;
-	case DB_TYPE_MONETARY:
-	  v_money = db_get_monetary (src);
-	  if (OR_CHECK_INT_OVERFLOW (v_money->amount))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  else
-	    {
-	      db_make_int (target, (int) ROUND (v_money->amount));
-	    }
-	  break;
-	case DB_TYPE_FLOAT:
-	  {
-	    int tmp_int;
-	    float tmp_float;
-
-	    if (OR_CHECK_INT_OVERFLOW (db_get_float (src)))
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		tmp_float = db_get_float (src);
-		tmp_int = (int) ROUND (tmp_float);
-
-#if defined(AIX)
-		/* in AIX, float/double to int will not overflow, make it the same as linux. */
-		if (tmp_float == (float) DB_INT32_MAX)
-		  {
-		    tmp_int = DB_INT32_MIN;
-		  }
-#endif
-
-		if (OR_CHECK_ASSIGN_OVERFLOW (tmp_int, tmp_float))
-		  {
-		    status = DOMAIN_OVERFLOW;
-		  }
-		else
-		  {
-		    db_make_int (target, tmp_int);
-		  }
-	      }
-	  }
-	  break;
-	case DB_TYPE_DOUBLE:
-	  if (OR_CHECK_INT_OVERFLOW (db_get_double (src)))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  else
-	    {
-	      db_make_int (target, (int) ROUND (db_get_double (src)));
-	    }
-	  break;
-	case DB_TYPE_NUMERIC:
-	  status = (TP_DOMAIN_STATUS) numeric_db_value_coerce_from_num ((DB_VALUE *) src, target, &data_stat);
-	  if (status != NO_ERROR)
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    double num_value = 0.0;
-
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR || data_stat == DATA_STATUS_NOT_CONSUMED)
-	      {
-		if (er_errid () != NO_ERROR)	/* i.e, malloc failure */
-		  {
-		    status = DOMAIN_ERROR;
-		  }
-		else
-		  {
-		    status = DOMAIN_INCOMPATIBLE;	/* conversion error */
-		  }
-		break;
-	      }
-
-	    if (data_stat == DATA_STATUS_TRUNCATED || OR_CHECK_INT_OVERFLOW (num_value))
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		db_make_int (target, (int) ROUND (num_value));
-	      }
-	    break;
-	  }
-	case DB_TYPE_ENUMERATION:
-	  db_make_int (target, db_get_enum_short (src));
-	  break;
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
 	}
-      break;
-
-    case DB_TYPE_BIGINT:
-      switch (original_type)
+      if (original_type == DB_TYPE_VOBJ && desired_type == DB_TYPE_VOBJ)
 	{
-	case DB_TYPE_SHORT:
-	  db_make_bigint (target, db_get_short (src));
-	  break;
-	case DB_TYPE_INTEGER:
-	  db_make_bigint (target, db_get_int (src));
-	  break;
-	case DB_TYPE_MONETARY:
-	  {
-	    DB_BIGINT tmp_bi;
-
-	    v_money = db_get_monetary (src);
-	    if (OR_CHECK_BIGINT_OVERFLOW (v_money->amount))
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		tmp_bi = (DB_BIGINT) ROUND (v_money->amount);
-		if (OR_CHECK_ASSIGN_OVERFLOW (tmp_bi, v_money->amount))
-		  {
-		    status = DOMAIN_OVERFLOW;
-		  }
-		else
-		  {
-		    db_make_bigint (target, tmp_bi);
-		  }
-	      }
-	  }
-	  break;
-	case DB_TYPE_FLOAT:
-	  {
-	    float tmp_float;
-	    DB_BIGINT tmp_bi;
-
-	    if (OR_CHECK_BIGINT_OVERFLOW (db_get_float (src)))
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		tmp_float = db_get_float (src);
-		tmp_bi = (DB_BIGINT) ROUND (tmp_float);
-
-#if defined(AIX)
-		/* in AIX, float/double to int64 will not overflow, make it the same as linux. */
-		if (tmp_float == (float) DB_BIGINT_MAX)
-		  {
-		    tmp_bi = DB_BIGINT_MIN;
-		  }
-#endif
-		if (OR_CHECK_ASSIGN_OVERFLOW (tmp_bi, tmp_float))
-		  {
-		    status = DOMAIN_OVERFLOW;
-		  }
-		else
-		  {
-		    db_make_bigint (target, tmp_bi);
-		  }
-	      }
-	  }
-	  break;
-	case DB_TYPE_DOUBLE:
-	  {
-	    double tmp_double;
-	    DB_BIGINT tmp_bi;
-
-	    if (OR_CHECK_BIGINT_OVERFLOW (db_get_double (src)))
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		tmp_double = db_get_double (src);
-		tmp_bi = (DB_BIGINT) ROUND (tmp_double);
-
-#if defined(AIX)
-		/* in AIX, float/double to int64 will not overflow, make it the same as linux. */
-		if (tmp_double == (double) DB_BIGINT_MAX)
-		  {
-		    tmp_bi = DB_BIGINT_MIN;
-		  }
-#endif
-		if (OR_CHECK_ASSIGN_OVERFLOW (tmp_bi, tmp_double))
-		  {
-		    status = DOMAIN_OVERFLOW;
-		  }
-		else
-		  {
-		    db_make_bigint (target, tmp_bi);
-		  }
-	      }
-	  }
-	  break;
-	case DB_TYPE_NUMERIC:
-	  status = (TP_DOMAIN_STATUS) numeric_db_value_coerce_from_num ((DB_VALUE *) src, target, &data_stat);
-	  if (status != NO_ERROR)
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    DB_BIGINT num_value = 0;
-
-	    if (tp_atobi (src, &num_value, &data_stat) != NO_ERROR)
-	      {
-		if (er_errid () != NO_ERROR)	/* i.e, malloc failure */
-		  {
-		    status = DOMAIN_ERROR;
-		  }
-		else
-		  {
-		    status = DOMAIN_INCOMPATIBLE;	/* conversion error */
-		  }
-		break;
-	      }
-
-	    if (data_stat == DATA_STATUS_TRUNCATED)
-	      {
-		status = DOMAIN_OVERFLOW;
-		break;
-	      }
-	    db_make_bigint (target, num_value);
-	    break;
-	  }
-	case DB_TYPE_ENUMERATION:
-	  db_make_bigint (target, db_get_enum_short (src));
-	  break;
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_FLOAT:
-      switch (original_type)
-	{
-	case DB_TYPE_SHORT:
-	  db_make_float (target, (float) db_get_short (src));
-	  break;
-	case DB_TYPE_INTEGER:
-	  db_make_float (target, (float) db_get_int (src));
-	  break;
-	case DB_TYPE_BIGINT:
-	  db_make_float (target, (float) db_get_bigint (src));
-	  break;
-	case DB_TYPE_DOUBLE:
-	  if (OR_CHECK_FLOAT_OVERFLOW (db_get_double (src)))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  else
-	    {
-	      db_make_float (target, (float) db_get_double (src));
-	    }
-	  break;
-	case DB_TYPE_MONETARY:
-	  v_money = db_get_monetary (src);
-	  if (OR_CHECK_FLOAT_OVERFLOW (v_money->amount))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  else
-	    {
-	      db_make_float (target, (float) v_money->amount);
-	    }
-	  break;
-	case DB_TYPE_NUMERIC:
-	  status = (TP_DOMAIN_STATUS) numeric_db_value_coerce_from_num ((DB_VALUE *) src, target, &data_stat);
-	  if (status != NO_ERROR)
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    double num_value = 0.0;
-
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR || data_stat == DATA_STATUS_NOT_CONSUMED)
-	      {
-		if (er_errid () != NO_ERROR)	/* i.e, malloc failure */
-		  {
-		    status = DOMAIN_ERROR;
-		  }
-		else
-		  {
-		    status = DOMAIN_INCOMPATIBLE;	/* conversion error */
-		  }
-		break;
-	      }
-
-	    if (data_stat == DATA_STATUS_TRUNCATED || OR_CHECK_FLOAT_OVERFLOW (num_value))
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		db_make_float (target, (float) num_value);
-	      }
-	    break;
-	  }
-	case DB_TYPE_ENUMERATION:
-	  db_make_float (target, (float) db_get_enum_short (src));
-	  break;
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_DOUBLE:
-      switch (original_type)
-	{
-	case DB_TYPE_SHORT:
-	  db_make_double (target, (double) db_get_short (src));
-	  break;
-	case DB_TYPE_INTEGER:
-	  db_make_double (target, (double) db_get_int (src));
-	  break;
-	case DB_TYPE_BIGINT:
-	  db_make_double (target, (double) db_get_bigint (src));
-	  break;
-	case DB_TYPE_FLOAT:
-	  db_make_double (target, (double) db_get_float (src));
-	  break;
-	case DB_TYPE_MONETARY:
-	  v_money = db_get_monetary (src);
-	  db_make_double (target, (double) v_money->amount);
-	  break;
-	case DB_TYPE_NUMERIC:
-	  status = (TP_DOMAIN_STATUS) numeric_db_value_coerce_from_num ((DB_VALUE *) src, target, &data_stat);
-	  if (status != NO_ERROR)
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    double num_value = 0.0;
-
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR || data_stat == DATA_STATUS_NOT_CONSUMED)
-	      {
-		if (er_errid () != NO_ERROR)	/* i.e, malloc failure */
-		  {
-		    status = DOMAIN_ERROR;
-		  }
-		else
-		  {
-		    status = DOMAIN_INCOMPATIBLE;	/* conversion error */
-		  }
-		break;
-	      }
-
-	    if (data_stat == DATA_STATUS_TRUNCATED)
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		db_make_double (target, num_value);
-	      }
-
-	    break;
-	  }
-	case DB_TYPE_ENUMERATION:
-	  db_make_double (target, (double) db_get_enum_short (src));
-	  break;
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_NUMERIC:
-      /*
-       * Numeric-to-numeric coercion will be handled in the nm_ module.
-       * The desired precision & scale is communicated through the destination
-       * value.
-       */
-      switch (original_type)
-	{
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    DB_VALUE temp;
-
-	    if (tp_atonumeric (src, &temp) != NO_ERROR)
-	      {
-		if (er_errid () != NO_ERROR)
-		  {
-		    status = DOMAIN_ERROR;
-		  }
-		else
-		  {
-		    status = DOMAIN_INCOMPATIBLE;
-		  }
-	      }
-	    else
-	      {
-		status = tp_value_coerce (&temp, target, desired_domain);
-	      }
-	    break;
-	  }
-	default:
-	  {
-	    int error_code = numeric_db_value_coerce_to_num ((DB_VALUE *) src, target, &data_stat);
-
-	    if (error_code == ER_IT_DATA_OVERFLOW || data_stat == DATA_STATUS_TRUNCATED)
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else if (error_code != NO_ERROR)
-	      {
-		status = DOMAIN_INCOMPATIBLE;
-	      }
-	    else
-	      {
-		status = DOMAIN_COMPATIBLE;
-	      }
-	  }
-	  break;
-	}
-      break;
-
-    case DB_TYPE_MONETARY:
-      switch (original_type)
-	{
-	case DB_TYPE_SHORT:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, (double) db_get_short (src));
-	  break;
-	case DB_TYPE_INTEGER:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, (double) db_get_int (src));
-	  break;
-	case DB_TYPE_BIGINT:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, (double) db_get_bigint (src));
-	  break;
-	case DB_TYPE_FLOAT:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, (double) db_get_float (src));
-	  break;
-	case DB_TYPE_DOUBLE:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, db_get_double (src));
-	  break;
-	case DB_TYPE_NUMERIC:
-	  status = (TP_DOMAIN_STATUS) numeric_db_value_coerce_from_num ((DB_VALUE *) src, target, &data_stat);
-	  if (status != NO_ERROR)
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  {
-	    double num_value = 0.0;
-
-	    if (tp_atof (src, &num_value, &data_stat) != NO_ERROR || data_stat == DATA_STATUS_NOT_CONSUMED)
-	      {
-		if (er_errid () != NO_ERROR)	/* i.e, malloc failure */
-		  {
-		    status = DOMAIN_ERROR;
-		  }
-		else
-		  {
-		    status = DOMAIN_INCOMPATIBLE;	/* conversion error */
-		  }
-		break;
-	      }
-
-	    if (data_stat == DATA_STATUS_TRUNCATED)
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		db_make_monetary (target, DB_CURRENCY_DEFAULT, num_value);
-	      }
-	    break;
-	  }
-	case DB_TYPE_ENUMERATION:
-	  db_make_monetary (target, DB_CURRENCY_DEFAULT, db_get_enum_short (src));
-	  break;
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_TIMESTAMP:
-      switch (original_type)
-	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  if (tp_atoutime (src, &v_utime) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	    }
-	  else
-	    {
-	      db_make_timestamp (target, v_utime);
-	    }
-	  break;
-
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	    break;
-	  }
-
-	case DB_TYPE_DATETIME:
-	case DB_TYPE_DATE:
-	  {
-	    if (original_type == DB_TYPE_DATE)
-	      {
-		v_date = *db_get_date (src);
-		db_time_encode (&v_time, 0, 0, 0);
-	      }
-	    else
-	      {
-		v_datetime = *db_get_datetime (src);
-		v_date = v_datetime.date;
-		v_time = v_datetime.time / 1000;
-	      }
-
-	    if (db_timestamp_encode_ses (&v_date, &v_time, &v_utime, NULL) == NO_ERROR)
-	      {
-		db_make_timestamp (target, v_utime);
-	      }
-	    else
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    break;
-	  }
-
-	case DB_TYPE_DATETIMELTZ:
-	  v_datetime = *db_get_datetime (src);
-	  v_date = v_datetime.date;
-	  v_time = v_datetime.time / 1000;
-
-	  if (db_timestamp_encode_utc (&v_date, &v_time, &v_utime) == NO_ERROR)
-	    {
-	      db_make_timestamp (target, v_utime);
-	    }
-	  else
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  break;
-
-	case DB_TYPE_DATETIMETZ:
-	  v_datetimetz = *db_get_datetimetz (src);
-	  v_date = v_datetimetz.datetime.date;
-	  v_time = v_datetimetz.datetime.time / 1000;
-
-	  if (db_timestamp_encode_utc (&v_date, &v_time, &v_utime) == NO_ERROR)
-	    {
-	      db_make_timestamp (target, v_utime);
-	    }
-	  else
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  break;
-
-	case DB_TYPE_TIMESTAMPLTZ:
-	  /* copy timestamp (UTC) */
-	  db_make_timestamp (target, *db_get_timestamp (src));
-	  break;
-
-	case DB_TYPE_TIMESTAMPTZ:
-	  v_timestamptz = *db_get_timestamptz (src);
-	  /* copy timestamp (UTC) */
-	  db_make_timestamp (target, v_timestamptz.timestamp);
-	  break;
-
-	default:
-	  status = tp_value_coerce ((DB_VALUE *) src, target, &tp_Integer_domain);
-	  if (status == DOMAIN_COMPATIBLE)
-	    {
-	      int tmpint;
-	      tmpint = db_get_int (target);
-	      if (tmpint >= 0)
-		{
-		  db_make_timestamp (target, (DB_UTIME) tmpint);
-		}
-	      else
-		{
-		  status = DOMAIN_INCOMPATIBLE;
-		}
-	    }
-	  break;
-	}
-      break;
-
-    case DB_TYPE_TIMESTAMPTZ:
-      switch (original_type)
-	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  if (tp_atotimestamptz (src, &v_timestamptz) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	    }
-	  else
-	    {
-	      db_make_timestamptz (target, &v_timestamptz);
-	    }
-	  break;
-
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	    break;
-	  }
-
-	case DB_TYPE_DATETIME:
-	case DB_TYPE_DATE:
-	  /* convert from session to UTC */
-	  if (original_type == DB_TYPE_DATETIME)
-	    {
-	      v_datetime = *db_get_datetime (src);
-	      v_date = v_datetime.date;
-	      v_time = v_datetime.time / 1000;
-	    }
-	  else
-	    {
-	      assert (original_type == DB_TYPE_DATE);
-	      v_date = *db_get_date (src);
-	      v_time = 0;
-	    }
-
-	  if (db_timestamp_encode_ses (&v_date, &v_time, &v_timestamptz.timestamp, &v_timestamptz.tz_id) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	    }
-	  else
-	    {
-	      db_make_timestamptz (target, &v_timestamptz);
-	    }
-	  break;
-
-	case DB_TYPE_DATETIMELTZ:
-	  v_datetime = *db_get_datetime (src);
-	  v_date = v_datetime.date;
-	  v_time = v_datetime.time / 1000;
-
-	  /* encode DT as UTC and the TZ of session */
-	  if (db_timestamp_encode_utc (&v_date, &v_time, &v_timestamptz.timestamp) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  if (tz_create_session_tzid_for_datetime (&v_datetime, true, &(v_timestamptz.tz_id)) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	    }
-	  else
-	    {
-	      db_make_timestamptz (target, &v_timestamptz);
-	    }
-	  break;
-
-	case DB_TYPE_DATETIMETZ:
-	  v_datetimetz = *db_get_datetimetz (src);
-	  v_date = v_datetimetz.datetime.date;
-	  v_time = v_datetimetz.datetime.time / 1000;
-
-	  /* encode TS to DT (UTC) and copy TZ from DT_TZ */
-	  if (db_timestamp_encode_utc (&v_date, &v_time, &v_timestamptz.timestamp) == NO_ERROR)
-	    {
-	      v_timestamptz.tz_id = v_datetimetz.tz_id;
-	      db_make_timestamptz (target, &v_timestamptz);
-	    }
-	  else
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  break;
-
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  /* copy TS value and create TZ_ID for system TZ */
-	  v_timestamptz.timestamp = *db_get_timestamp (src);
-
-	  if (tz_create_session_tzid_for_timestamp (&v_timestamptz.timestamp, &(v_timestamptz.tz_id)) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-
-	  db_make_timestamptz (target, &v_timestamptz);
-	  break;
-
-	default:
-	  status = tp_value_coerce ((DB_VALUE *) src, target, &tp_Integer_domain);
-	  if (status == DOMAIN_COMPATIBLE)
-	    {
-	      int tmpint;
-
-	      tmpint = db_get_int (target);
-	      if (tmpint < 0)
-		{
-		  status = DOMAIN_INCOMPATIBLE;
-		  break;
-		}
-	      v_timestamptz.timestamp = (DB_UTIME) tmpint;
-
-	      if (tz_create_session_tzid_for_timestamp (&v_timestamptz.timestamp, &v_timestamptz.tz_id) != NO_ERROR)
-		{
-		  status = DOMAIN_INCOMPATIBLE;
-		  break;
-		}
-
-	      db_make_timestamptz (target, &v_timestamptz);
-	    }
-	  break;
-	}
-      break;
-
-    case DB_TYPE_TIMESTAMPLTZ:
-      switch (original_type)
-	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  /* read as DATETIMETZ */
-	  if (tp_atotimestamptz (src, &v_timestamptz) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  else
-	    {
-	      db_make_timestampltz (target, v_timestamptz.timestamp);
-	    }
-	  break;
-
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	    break;
-	  }
-
-	case DB_TYPE_DATETIME:
-	case DB_TYPE_DATE:
-	  {
-	    if (original_type == DB_TYPE_DATETIME)
-	      {
-		v_datetime = *db_get_datetime (src);
-		v_date = v_datetime.date;
-		v_time = v_datetime.time / 1000;
-	      }
-	    else
-	      {
-		assert (original_type == DB_TYPE_DATE);
-		v_date = *db_get_date (src);
-		v_time = 0;
-	      }
-
-	    if (db_timestamp_encode_ses (&v_date, &v_time, &v_utime, NULL) != NO_ERROR)
-	      {
-		status = DOMAIN_OVERFLOW;
-		break;
-	      }
-
-	    db_make_timestampltz (target, v_utime);
-	  }
-	  break;
-
-	case DB_TYPE_DATETIMELTZ:
-	case DB_TYPE_DATETIMETZ:
-	  if (original_type == DB_TYPE_DATETIMELTZ)
-	    {
-	      v_datetime = *db_get_datetime (src);
-	      v_date = v_datetime.date;
-	      v_time = v_datetime.time / 1000;
-	    }
-	  else
-	    {
-	      assert (original_type == DB_TYPE_DATETIMETZ);
-	      v_datetimetz = *db_get_datetimetz (src);
-	      v_date = v_datetimetz.datetime.date;
-	      v_time = v_datetimetz.datetime.time / 1000;
-	    }
-
-	  /* both values are in UTC */
-	  if (db_timestamp_encode_utc (&v_date, &v_time, &v_utime) == NO_ERROR)
-	    {
-	      db_make_timestampltz (target, v_utime);
-	    }
-	  else
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  break;
-
-	case DB_TYPE_TIMESTAMP:
-	  /* original value stored in UTC, copy it */
-	  db_make_timestampltz (target, *db_get_timestamp (src));
-	  break;
-
-	case DB_TYPE_TIMESTAMPTZ:
-	  v_timestamptz = *db_get_timestamptz (src);
-	  /* original value stored in UTC, copy it */
-	  db_make_timestampltz (target, v_timestamptz.timestamp);
-	  break;
-
-	default:
-	  status = tp_value_coerce ((DB_VALUE *) src, target, &tp_Integer_domain);
-	  if (status == DOMAIN_COMPATIBLE)
-	    {
-	      int tmpint;
-	      tmpint = db_get_int (target);
-	      if (tmpint >= 0)
-		{
-		  db_make_timestampltz (target, (DB_UTIME) tmpint);
-		}
-	      else
-		{
-		  status = DOMAIN_INCOMPATIBLE;
-		}
-	    }
-	  break;
-	}
-      break;
-
-    case DB_TYPE_DATETIME:
-      switch (original_type)
-	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  if (tp_atoudatetime (src, &v_datetime) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	    }
-	  else
-	    {
-	      db_make_datetime (target, &v_datetime);
-	    }
-	  break;
-
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	    break;
-	  }
-
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  v_utime = *db_get_timestamp (src);
-	  if (db_timestamp_decode_ses (&v_utime, &v_date, &v_time) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  v_datetime.date = v_date;
-	  v_datetime.time = v_time * 1000;
-	  db_make_datetime (target, &v_datetime);
-	  break;
-
-	case DB_TYPE_TIMESTAMPTZ:
-	  v_timestamptz = *db_get_timestamptz (src);
-	  if (db_timestamp_decode_w_tz_id (&v_timestamptz.timestamp, &v_timestamptz.tz_id, &v_date, &v_time) !=
-	      NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  v_datetime.date = v_date;
-	  v_datetime.time = v_time * 1000;
-	  db_make_datetime (target, &v_datetime);
-	  break;
-
-	case DB_TYPE_DATE:
-	  v_datetime.date = *db_get_date (src);
-	  v_datetime.time = 0;
-	  db_make_datetime (target, &v_datetime);
-	  break;
-
-	case DB_TYPE_DATETIMELTZ:
-	  {
-	    DB_DATETIME utc_dt;
-
-	    /* DATETIMELTZ store in UTC, DATETIME in session TZ */
-	    utc_dt = *db_get_datetime (src);
-	    if (tz_datetimeltz_to_local (&utc_dt, &v_datetime) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    db_make_datetime (target, &v_datetime);
-	  }
-	  break;
-
-	case DB_TYPE_DATETIMETZ:
-	  /* DATETIMETZ store in UTC, DATETIME in session TZ */
-	  v_datetimetz = *db_get_datetimetz (src);
-	  if (tz_utc_datetimetz_to_local (&v_datetimetz.datetime, &v_datetimetz.tz_id, &v_datetime) == NO_ERROR)
-	    {
-	      db_make_datetime (target, &v_datetime);
-	    }
-	  else
-	    {
-	      status = DOMAIN_ERROR;
-	    }
-	  break;
-
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_DATETIMELTZ:
-      switch (original_type)
-	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  if (tp_atodatetimetz (src, &v_datetimetz) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	    }
-	  else
-	    {
-	      db_make_datetimeltz (target, &v_datetimetz.datetime);
-	    }
-	  break;
-
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	    break;
-	  }
-
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  v_utime = *db_get_timestamp (src);
-
-	  (void) db_timestamp_decode_utc (&v_utime, &v_date, &v_time);
-	  v_datetime.time = v_time * 1000;
-	  v_datetime.date = v_date;
-	  db_make_datetimeltz (target, &v_datetime);
-	  break;
-
-	case DB_TYPE_TIMESTAMPTZ:
-	  v_timestamptz = *db_get_timestamptz (src);
-	  (void) db_timestamp_decode_utc (&v_timestamptz.timestamp, &v_date, &v_time);
-	  v_datetime.time = v_time * 1000;
-	  v_datetime.date = v_date;
-	  db_make_datetimeltz (target, &v_datetime);
-	  break;
-
-	case DB_TYPE_DATE:
-	case DB_TYPE_DATETIME:
-	  if (original_type == DB_TYPE_DATE)
-	    {
-	      v_datetime.date = *db_get_date (src);
-	      v_datetime.time = 0;
-	    }
-	  else
-	    {
-	      v_datetime = *db_get_datetime (src);
-	    }
-
-	  if (tz_create_datetimetz_from_ses (&v_datetime, &v_datetimetz) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  db_make_datetimeltz (target, &v_datetimetz.datetime);
-	  break;
-
-	case DB_TYPE_DATETIMETZ:
-	  /* copy (UTC) */
-	  v_datetimetz = *db_get_datetimetz (src);
-	  db_make_datetimeltz (target, &v_datetimetz.datetime);
-	  break;
-
-	case DB_TYPE_TIME:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_DATETIMETZ:
-      switch (original_type)
-	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  {
-	    if (tp_atodatetimetz (src, &v_datetimetz) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    db_make_datetimetz (target, &v_datetimetz);
-	  }
-
-	  break;
-
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	    break;
-	  }
-
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  {
-	    v_utime = *db_get_timestamp (src);
-	    db_timestamp_decode_utc (&v_utime, &v_date, &v_time);
-	    v_datetimetz.datetime.time = v_time * 1000;
-	    v_datetimetz.datetime.date = v_date;
-
-	    if (tz_create_session_tzid_for_datetime (&v_datetimetz.datetime, true, &v_datetimetz.tz_id) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    db_make_datetimetz (target, &v_datetimetz);
-	  }
-	  break;
-
-	case DB_TYPE_TIMESTAMPTZ:
-	  v_timestamptz = *db_get_timestamptz (src);
-	  (void) db_timestamp_decode_utc (&v_timestamptz.timestamp, &v_date, &v_time);
-	  v_datetimetz.datetime.time = v_time * 1000;
-	  v_datetimetz.datetime.date = v_date;
-	  v_datetimetz.tz_id = v_timestamptz.tz_id;
-	  db_make_datetimetz (target, &v_datetimetz);
-	  break;
-
-	case DB_TYPE_DATE:
-	  v_datetime.date = *db_get_date (src);
-	  v_datetime.time = 0;
-
-	  if (tz_create_datetimetz_from_ses (&v_datetime, &v_datetimetz) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  db_make_datetimetz (target, &v_datetimetz);
-	  break;
-
-	case DB_TYPE_DATETIME:
-	  if (tz_create_datetimetz_from_ses (db_get_datetime (src), &v_datetimetz) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  db_make_datetimetz (target, &v_datetimetz);
-	  break;
-
-	case DB_TYPE_DATETIMELTZ:
-	  v_datetimetz.datetime = *db_get_datetime (src);
-	  if (tz_create_session_tzid_for_datetime (&v_datetimetz.datetime, true, &v_datetimetz.tz_id) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  db_make_datetimetz (target, &v_datetimetz);
-	  break;
-
-	case DB_TYPE_TIME:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_DATE:
-      switch (original_type)
-	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  if (tp_atodate (src, &v_date) == NO_ERROR)
-	    {
-	      db_date_decode (&v_date, &month, &day, &year);
-	    }
-	  else
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-
-	  if (db_make_date (target, month, day, year) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	    }
-	  break;
-
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	    break;
-	  }
-
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  (void) db_timestamp_decode_ses (db_get_timestamp (src), &v_date, NULL);
-	  db_date_decode (&v_date, &month, &day, &year);
-	  db_make_date (target, month, day, year);
-	  break;
-
-	case DB_TYPE_TIMESTAMPTZ:
-	  v_timestamptz = *db_get_timestamptz (src);
-	  if (db_timestamp_decode_w_tz_id (&v_timestamptz.timestamp, &v_timestamptz.tz_id, &v_date, NULL) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  db_date_decode (&v_date, &month, &day, &year);
-	  db_make_date (target, month, day, year);
-	  break;
-
-	case DB_TYPE_DATETIME:
-	  db_datetime_decode ((DB_DATETIME *) db_get_datetime (src), &month, &day, &year, &hour, &minute, &second,
-			      &millisecond);
-	  db_make_date (target, month, day, year);
-	  break;
-
-	case DB_TYPE_DATETIMELTZ:
-	case DB_TYPE_DATETIMETZ:
-	  {
-	    DB_DATETIME *utc_dt_p;
-	    DB_DATETIMETZ *dt_tz_p;
-	    TZ_ID tz_id;
-
-	    /* DATETIMELTZ and DATETIMETZ store in UTC, convert to session */
-	    if (original_type == DB_TYPE_DATETIMELTZ)
-	      {
-		utc_dt_p = db_get_datetime (src);
-		if (tz_create_session_tzid_for_datetime (utc_dt_p, true, &tz_id) != NO_ERROR)
-		  {
-		    status = DOMAIN_ERROR;
-		    break;
-		  }
-	      }
-	    else
-	      {
-		dt_tz_p = db_get_datetimetz (src);
-		utc_dt_p = &dt_tz_p->datetime;
-		tz_id = dt_tz_p->tz_id;
-	      }
-
-	    if (tz_utc_datetimetz_to_local (utc_dt_p, &tz_id, &v_datetime) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    db_datetime_decode (&v_datetime, &month, &day, &year, &hour, &minute, &second, &millisecond);
-
-	    db_make_date (target, month, day, year);
-	    break;
-	  }
-
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-	}
-      break;
-
-    case DB_TYPE_TIME:
-      switch (original_type)
-	{
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPLTZ:
-	  if (db_timestamp_decode_ses (db_get_timestamp (src), NULL, &v_time) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  db_value_put_encoded_time (target, &v_time);
-	  break;
-
-	case DB_TYPE_TIMESTAMPTZ:
-	  /* convert TS from UTC to value TZ */
-	  v_timestamptz = *db_get_timestamptz (src);
-	  if (db_timestamp_decode_w_tz_id (&v_timestamptz.timestamp, &v_timestamptz.tz_id, NULL, &v_time) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-	  db_value_put_encoded_time (target, &v_time);
-	  break;
-	case DB_TYPE_DATETIME:
-	  db_datetime_decode ((DB_DATETIME *) db_get_datetime (src), &month, &day, &year, &hour, &minute, &second,
-			      &millisecond);
-	  db_make_time (target, hour, minute, second);
-	  break;
-	case DB_TYPE_DATETIMELTZ:
-	  {
-	    DB_DATETIME dt_local;
-
-	    v_datetime = *db_get_datetime (src);
-
-	    if (tz_datetimeltz_to_local (&v_datetime, &dt_local) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    db_datetime_decode (&dt_local, &month, &day, &year, &hour, &minute, &second, &millisecond);
-	    db_make_time (target, hour, minute, second);
-	    break;
-	  }
-	case DB_TYPE_DATETIMETZ:
-	  {
-	    DB_DATETIME dt_local;
-
-	    v_datetimetz = *db_get_datetimetz (src);
-	    if (tz_utc_datetimetz_to_local (&v_datetimetz.datetime, &v_datetimetz.tz_id, &dt_local) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    db_datetime_decode (&dt_local, &month, &day, &year, &hour, &minute, &second, &millisecond);
-	    db_make_time (target, hour, minute, second);
-	    break;
-	  }
-	case DB_TYPE_SHORT:
-	  v_time = db_get_short (src) % SECONDS_IN_A_DAY;
-	  db_time_decode (&v_time, &hour, &minute, &second);
-	  db_make_time (target, hour, minute, second);
-	  break;
-	case DB_TYPE_INTEGER:
-	  v_time = db_get_int (src) % SECONDS_IN_A_DAY;
-	  db_time_decode (&v_time, &hour, &minute, &second);
-	  db_make_time (target, hour, minute, second);
-	  break;
-	case DB_TYPE_BIGINT:
-	  v_time = db_get_bigint (src) % SECONDS_IN_A_DAY;
-	  db_time_decode (&v_time, &hour, &minute, &second);
-	  db_make_time (target, hour, minute, second);
-	  break;
-	case DB_TYPE_MONETARY:
-	  v_money = db_get_monetary (src);
-	  if (OR_CHECK_INT_OVERFLOW (v_money->amount))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	    }
-	  else
-	    {
-	      v_time = (int) ROUND (v_money->amount) % SECONDS_IN_A_DAY;
-	      db_time_decode (&v_time, &hour, &minute, &second);
-	      db_make_time (target, hour, minute, second);
-	    }
-	  break;
-	case DB_TYPE_FLOAT:
-	  {
-	    float ftmp = db_get_float (src);
-	    if (OR_CHECK_INT_OVERFLOW (ftmp))
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		v_time = ((int) ROUND (ftmp)) % SECONDS_IN_A_DAY;
-		db_time_decode (&v_time, &hour, &minute, &second);
-		db_make_time (target, hour, minute, second);
-	      }
-	    break;
-	  }
-	case DB_TYPE_DOUBLE:
-	  {
-	    double dtmp = db_get_double (src);
-	    if (OR_CHECK_INT_OVERFLOW (dtmp))
-	      {
-		status = DOMAIN_OVERFLOW;
-	      }
-	    else
-	      {
-		v_time = ((int) ROUND (dtmp)) % SECONDS_IN_A_DAY;
-		db_time_decode (&v_time, &hour, &minute, &second);
-		db_make_time (target, hour, minute, second);
-	      }
-	    break;
-	  }
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  if (tp_atotime (src, &v_time) == NO_ERROR)
-	    {
-	      db_time_decode (&v_time, &hour, &minute, &second);
-	    }
-	  else
-	    {
-	      status = DOMAIN_ERROR;
-	      break;
-	    }
-
-	  if (db_make_time (target, hour, minute, second) != NO_ERROR)
-	    {
-	      status = DOMAIN_ERROR;
-	    }
-	  break;
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	    break;
-	  }
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
-	}
-      break;
-
-#if !defined (SERVER_MODE)
-    case DB_TYPE_OBJECT:
-      {
-	DB_OBJECT *v_obj = NULL;
-	int is_vclass = 0;
-
-	/* Make sure the domains are compatible.  Coerce view objects to real objects. */
-	switch (original_type)
-	  {
-	  case DB_TYPE_OBJECT:
-	    if (!sm_coerce_object_domain ((TP_DOMAIN *) desired_domain, db_get_object (src), &v_obj))
-	      {
-		status = DOMAIN_INCOMPATIBLE;
-	      }
-	    break;
-	  case DB_TYPE_POINTER:
-	    if (!sm_check_class_domain ((TP_DOMAIN *) desired_domain, ((DB_OTMPL *) db_get_pointer (src))->classobj))
-	      {
-		status = DOMAIN_INCOMPATIBLE;
-		break;
-	      }
-	    db_make_pointer (target, db_get_pointer (src));
-	    break;
-	  case DB_TYPE_OID:
-	    vid_oid_to_object (src, &v_obj);
-	    break;
-
-	  case DB_TYPE_VOBJ:
-	    vid_vobj_to_object (src, &v_obj);
-	    is_vclass = db_is_vclass (desired_domain->class_mop);
-	    if (is_vclass < 0)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    if (!is_vclass)
-	      {
-		v_obj = db_real_instance (v_obj);
-	      }
-	    break;
-
-	  default:
-	    status = DOMAIN_INCOMPATIBLE;
-	  }
-	if (original_type != DB_TYPE_POINTER)
-	  {
-	    /* check we got an object in a proper class */
-	    if (v_obj && desired_domain->class_mop)
-	      {
-		DB_OBJECT *obj_class;
-
-		obj_class = db_get_class (v_obj);
-		if (obj_class == desired_domain->class_mop)
-		  {
-		    /* everything is fine */
-		  }
-		else if (db_is_subclass (obj_class, desired_domain->class_mop) > 0)
-		  {
-		    /* everything is also ok */
-		  }
-		else
-		  {
-		    is_vclass = db_is_vclass (desired_domain->class_mop);
-		    if (is_vclass < 0)
-		      {
-			status = DOMAIN_ERROR;
-			break;
-		      }
-		    if (is_vclass)
-		      {
-			/*
-			 * This should still be an error, and the above
-			 * code should have constructed a virtual mop.
-			 * I'm not sure the rest of the code is consistent
-			 * in this regard.
-			 */
-		      }
-		    else
-		      {
-			status = DOMAIN_INCOMPATIBLE;
-		      }
-		  }
-	      }
-	    db_make_object (target, v_obj);
-	  }
-      }
-      break;
-#endif /* !SERVER_MODE */
-
-    case DB_TYPE_SET:
-    case DB_TYPE_MULTISET:
-    case DB_TYPE_SEQUENCE:
-      if (!TP_IS_SET_TYPE (original_type))
-	{
-	  status = DOMAIN_INCOMPATIBLE;
-	}
-      else
-	{
-	  SETREF *setref;
-
-	  setref = db_get_set (src);
+	  SETREF *setref = db_get_set (src);
 	  if (setref)
 	    {
-	      TP_DOMAIN *set_domain;
-
-	      set_domain = setobj_domain (setref->set);
-	      if (src == dest && tp_domain_compatible (set_domain, desired_domain))
-		{
-		  /*
-		   * We know that this is a "coerce-in-place" operation, and
-		   * we know that no coercion is necessary, so do nothing: we
-		   * can use the exact same set without any conversion.
-		   * Setting "src" to NULL prevents the wrapup code from
-		   * clearing the set; that's important since we haven't made
-		   * a copy.
-		   */
-		  setobj_put_domain (setref->set, (TP_DOMAIN *) desired_domain);
-		  src = NULL;
-		}
-	      else
-		{
-		  if (tp_domain_compatible (set_domain, desired_domain))
-		    {
-		      /*
-		       * Well, we can't use the exact same set, but we don't
-		       * have to do the whole hairy coerce thing either: we
-		       * can just make a copy and then take the more general
-		       * domain.  setobj_put_domain() guards against null
-		       * pointers, there's no need to check first.
-		       */
-		      setref = set_copy (setref);
-		      if (setref)
-			{
-			  setobj_put_domain (setref->set, (TP_DOMAIN *) desired_domain);
-			}
-		    }
-		  else
-		    {
-		      /*
-		       * Well, now we have to use the whole hairy coercion
-		       * thing.  Too bad...
-		       *
-		       * This case will crop up when someone tries to cast a
-		       * "set of int" as a "set of float", for example.
-		       */
-		      setref =
-			set_coerce (setref, (TP_DOMAIN *) desired_domain, (coercion_mode == TP_IMPLICIT_COERCION));
-		    }
-
-		  if (setref == NULL)
-		    {
-		      assert (er_errid () != NO_ERROR);
-		      err = er_errid ();
-		    }
-		  else if (desired_type == DB_TYPE_SET)
-		    {
-		      err = db_make_set (target, setref);
-		    }
-		  else if (desired_type == DB_TYPE_MULTISET)
-		    {
-		      err = db_make_multiset (target, setref);
-		    }
-		  else
-		    {
-		      err = db_make_sequence (target, setref);
-		    }
-		}
-	      if (!setref || err < 0)
-		{
-		  status = DOMAIN_INCOMPATIBLE;
-		}
-	    }
-	}
-      break;
-
-    case DB_TYPE_VOBJ:
-      if (original_type == DB_TYPE_VOBJ)
-	{
-	  SETREF *setref;
-	  /*
-	   * We should try and convert the view of the src to match
-	   * the view of the desired_domain. However, the desired
-	   * domain generally does not contain this information.
-	   * We will detect domain incompatibly later on assignment,
-	   * so we treat casting any DB_TYPE_VOBJ to DB_TYPE_VOBJ
-	   * as success.
-	   */
-	  status = DOMAIN_COMPATIBLE;
-	  setref = db_get_set (src);
-	  if (src != dest || !setref)
-	    {
-	      pr_clone_value ((DB_VALUE *) src, target);
-	    }
-	  else
-	    {
-	      /*
-	       * this is a "coerce-in-place", and no coercion is necessary,
-	       * so do nothing: use the same vobj without any conversion. set
-	       * "src" to NULL to prevent the wrapup code from clearing dest.
-	       */
 	      setobj_put_domain (setref->set, (TP_DOMAIN *) desired_domain);
-	      src = NULL;
+	      pr_clear_value (&src_replacement);
+	      return DOMAIN_COMPATIBLE;
 	    }
 	}
-      else
-#if !defined (SERVER_MODE)
-      if (original_type == DB_TYPE_OBJECT)
+    }
+
+  if ((original_type == DB_TYPE_CHAR || original_type == DB_TYPE_VARCHAR || original_type == DB_TYPE_CLOB)
+      && desired_type == DB_TYPE_NUMERIC)
+    {
+      /* The cast parses the string itself, so that a parse overflow sets its error and is DOMAIN_ERROR (the converter
+       * returns DOMAIN_OVERFLOW). The NUMERIC it parsed fits the target through the converter. */
+      DB_VALUE number;
+
+      if (tp_atonumeric (src, &number) != NO_ERROR)
 	{
-	  if (vid_object_to_vobj (db_get_object (src), target) < 0)
-	    {
-	      status = DOMAIN_INCOMPATIBLE;
-	    }
-	  else
-	    {
-	      status = DOMAIN_COMPATIBLE;
-	    }
-	  break;
+	  status = er_errid () != NO_ERROR ? DOMAIN_ERROR : DOMAIN_INCOMPATIBLE;
 	}
       else
-#endif /* !SERVER_MODE */
-      if (original_type == DB_TYPE_OID || original_type == DB_TYPE_OBJECT)
 	{
-	  DB_VALUE view_oid;
-	  DB_VALUE class_oid;
-	  DB_VALUE keys;
-	  OID nulloid;
-	  DB_SEQ *seq;
-
-	  OID_SET_NULL (&nulloid);
-	  db_make_oid (&class_oid, &nulloid);
-	  db_make_oid (&view_oid, &nulloid);
-	  seq = db_seq_create (NULL, NULL, 3);
-	  keys = *src;
-
-	  /*
-	   * if we are on the server, and get a DB_TYPE_OBJECT,
-	   * then its only possible representation is a DB_TYPE_OID,
-	   * and it may be treated that way. However, this should
-	   * not really be a case that can happen. It may still
-	   * for historical reasons, so is not falgged as an error.
-	   * On the client, a worskapce based scheme must be used,
-	   * which is just above in a conditional compiled section.
-	   */
-
-	  if ((db_seq_put (seq, 0, &view_oid) != NO_ERROR) || (db_seq_put (seq, 1, &class_oid) != NO_ERROR)
-	      || (db_seq_put (seq, 2, &keys) != NO_ERROR))
-	    {
-	      status = DOMAIN_INCOMPATIBLE;
-	    }
-	  else
-	    {
-	      db_make_sequence (target, seq);
-	      db_value_alter_type (target, DB_TYPE_VOBJ);
-	      status = DOMAIN_COMPATIBLE;
-	    }
+	  status = tp_value_numeric_fit_converter ()(&number, target, desired_domain, &conversion_error);
+	}
+    }
+  else
+    {
+      const DOMAIN_CONVERT_MODE mode = coercion_mode == TP_IMPLICIT_COERCION
+	? DOMAIN_CONVERT_IMPLICIT : DOMAIN_CONVERT_ASSIGN;
+      TP_VALUE_CONVERTER converter;
+      /* the plan found a converter before any row for the type of the caller's operand and the caller's domain
+       * (tp_value_cast_with_converter, tp_value_coerce_with_converter): a value of another type, or a domain this
+       * function selected from a domain list or made for an ENFORCE collation above, looks its converter up */
+      if (found != NULL && found->src_type == original_type && found->domain == desired_domain)
+	{
+	  converter = found->converter;
 	}
       else
+	{
+	  converter = tp_value_find_converter (original_type, desired_domain, mode);
+	}
+
+      /* a type whose domains are not parameterized returned above when it is the desired type: the same type reaches
+       * here only for a parameterized domain, and those convert */
+      assert (converter != NULL);
+      if (converter == NULL)
 	{
 	  status = DOMAIN_INCOMPATIBLE;
 	}
-      break;
-
-    case DB_TYPE_BIT:
-    case DB_TYPE_VARBIT:
-      switch (original_type)
+      else if ((original_type == DB_TYPE_CLOB || original_type == DB_TYPE_CFILE)
+	       && (desired_type == DB_TYPE_CHAR || desired_type == DB_TYPE_VARCHAR) && src == dest)
 	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  {
-	    DB_VALUE temp;
-	    char *bit_char_string;
-	    int src_size = db_get_string_size (src);
-	    int dst_size = (src_size + 1) / 2;
+	  /* The legacy nested CLOB cast wrote dest, then its outer alias
+	   * handling replaced it with the untouched typed NULL temporary.
+	   * A truncation is still accepted or refused below. */
+	  DB_VALUE target_domain = *target;
 
-	    bit_char_string = (char *) db_private_alloc (NULL, dst_size + 1);
-	    if (bit_char_string)
-	      {
-		if (qstr_hex_to_bin (bit_char_string, dst_size, db_get_string (src), src_size) != src_size)
-		  {
-		    status = DOMAIN_ERROR;
-		    db_private_free_and_init (NULL, bit_char_string);
-		  }
-		else
-		  {
-		    db_make_bit (&temp, TP_FLOATING_PRECISION_VALUE, bit_char_string, src_size * 4);
-		    temp.need_clear = true;
-		    if (db_bit_string_coerce (&temp, target, &data_stat) != NO_ERROR)
-		      {
-			status = DOMAIN_INCOMPATIBLE;
-		      }
-		    else if (data_stat == DATA_STATUS_TRUNCATED && coercion_mode != TP_FORCE_COERCION &&
-			     (prm_get_bool_value (PRM_ID_ALLOW_TRUNCATED_STRING) == false
-			      || coercion_mode == TP_IMPLICIT_COERCION))
-		      {
-			status = DOMAIN_OVERFLOW;
-			pr_clear_value (target);
-		      }
-		    else
-		      {
-			status = DOMAIN_COMPATIBLE;
-		      }
-		    pr_clear_value (&temp);
-		  }
-	      }
-	    else
-	      {
-		/* Couldn't allocate space for bit_char_string */
-		status = DOMAIN_INCOMPATIBLE;
-	      }
-	  }
-	  break;
-
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	  }
-	  break;
-
-	case DB_TYPE_BLOB:
-	  {
-	    DB_VALUE tmpval;
-
-	    db_make_null (&tmpval);
-
-	    err = db_blob_to_bit (src, NULL, &tmpval);
-	    if (err == NO_ERROR)
-	      {
-		err = tp_value_cast_internal (&tmpval, target, desired_domain, coercion_mode, do_domain_select, false);
-	      }
-	    (void) pr_clear_value (&tmpval);
-	  }
-	  break;
-
-	default:
-	  if (src == dest && tp_can_steal_string (src, desired_domain))
+	  status = converter (src, target, desired_domain, &conversion_error);
+	  if (status == DOMAIN_COMPATIBLE || status == DOMAIN_TRUNCATED)
 	    {
-	      tp_value_slam_domain (dest, desired_domain);
-	      /*
-	       * Set "src" to NULL to prevent the wrapup code from undoing
-	       * our work; since we haven't actually made a copy, we don't
-	       * want to clear the original.
-	       */
-	      src = NULL;
-	    }
-	  else if (db_bit_string_coerce (src, target, &data_stat) != NO_ERROR)
-	    {
-	      status = DOMAIN_INCOMPATIBLE;
-	    }
-	  else if (data_stat == DATA_STATUS_TRUNCATED && coercion_mode != TP_FORCE_COERCION &&
-		   (prm_get_bool_value (PRM_ID_ALLOW_TRUNCATED_STRING) == false
-		    || coercion_mode == TP_IMPLICIT_COERCION))
-	    {
-	      status = DOMAIN_OVERFLOW;
 	      pr_clear_value (target);
+	      *target = target_domain;
 	    }
-	  else
-	    {
-	      status = DOMAIN_COMPATIBLE;
-	    }
-	  break;
 	}
-      break;
-
-    case DB_TYPE_VARCHAR:
-    case DB_TYPE_CHAR:
-      switch (original_type)
+      else
 	{
-	case DB_TYPE_VARCHAR:
-	case DB_TYPE_CHAR:
-	  if (src == dest && tp_can_steal_string (src, desired_domain))
-	    {
-	      tp_value_slam_domain (dest, desired_domain);
-	      /*
-	       * Set "src" to NULL to prevent the wrapup code from undoing
-	       * our work; since we haven't actually made a copy, we don't
-	       * want to clear the original.
-	       */
-	      src = NULL;
-	    }
-	  else if (db_char_string_coerce (src, target, &data_stat) != NO_ERROR)
-	    {
-	      status = DOMAIN_INCOMPATIBLE;
-	    }
-	  else if (data_stat == DATA_STATUS_TRUNCATED && coercion_mode != TP_FORCE_COERCION &&
-		   (prm_get_bool_value (PRM_ID_ALLOW_TRUNCATED_STRING) == false
-		    || coercion_mode == TP_IMPLICIT_COERCION))
-	    {
-	      status = DOMAIN_OVERFLOW;
-	      pr_clear_value (target);
-	    }
-	  else if (desired_domain->collation_flag != TP_DOMAIN_COLL_LEAVE)
-	    {
-	      db_string_put_cs_and_collation (target, TP_DOMAIN_CODESET (desired_domain),
-					      TP_DOMAIN_COLLATION (desired_domain));
-	      status = DOMAIN_COMPATIBLE;
-	    }
-	  break;
-
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-	      }
-	    else
-	      {
-		status =
-		  tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	      }
-	  }
-	  break;
-
-	case DB_TYPE_BIGINT:
-	case DB_TYPE_INTEGER:
-	case DB_TYPE_SMALLINT:
-	  {
-	    int max_size = TP_BIGINT_PRECISION + 2 + 1;
-	    char *new_string;
-	    DB_BIGINT num;
-
-	    new_string = (char *) db_private_alloc (NULL, max_size);
-	    if (!new_string)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    if (original_type == DB_TYPE_BIGINT)
-	      {
-		num = db_get_bigint (src);
-	      }
-	    else if (original_type == DB_TYPE_INTEGER)
-	      {
-		num = (DB_BIGINT) db_get_int (src);
-	      }
-	    else		/* DB_TYPE_SHORT */
-	      {
-		num = (DB_BIGINT) db_get_short (src);
-	      }
-
-	    if (tp_ltoa (num, new_string, 10))
-	      {
-		if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE
-		    && db_value_precision (target) < (int) strlen (new_string))
-		  {
-		    status = DOMAIN_OVERFLOW;
-		    db_private_free_and_init (NULL, new_string);
-		  }
-		else
-		  {
-		    make_desired_string_db_value (desired_type, desired_domain, new_string, target, &status,
-						  &data_stat);
-		  }
-	      }
-	    else
-	      {
-		status = DOMAIN_ERROR;
-		db_private_free_and_init (NULL, new_string);
-	      }
-	  }
-	  break;
-
-	case DB_TYPE_DOUBLE:
-	case DB_TYPE_FLOAT:
-	  {
-	    if (original_type == DB_TYPE_FLOAT)
-	      {
-		tp_ftoa (src, target);
-	      }
-	    else
-	      {
-		tp_dtoa (src, target);
-	      }
-
-	    if (DB_IS_NULL (target))
-	      {
-		if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
-		  {
-		    /* no way to report "out of memory" from tp_value_cast_internal() ?? */
-		    status = DOMAIN_ERROR;
-		  }
-		else
-		  {
-		    status = DOMAIN_INCOMPATIBLE;
-		  }
-	      }
-	    else if (DB_VALUE_PRECISION (target) != TP_FLOATING_PRECISION_VALUE
-		     && (db_get_string_length (target) > DB_VALUE_PRECISION (target)))
-	      {
-		status = DOMAIN_OVERFLOW;
-		pr_clear_value (target);
-	      }
-	  }
-	  break;
-
-	case DB_TYPE_NUMERIC:
-	  {
-	    char str_buf[NUMERIC_MAX_STRING_SIZE];
-	    char *new_string;
-	    int max_size;
-
-	    numeric_db_value_print (src, str_buf);
-
-	    max_size = strlen (str_buf) + 1;
-	    new_string = (char *) db_private_alloc (NULL, max_size);
-	    if (new_string == NULL)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    strcpy (new_string, str_buf);
-
-	    if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE
-		&& db_value_precision (target) < max_size - 1)
-	      {
-		status = DOMAIN_OVERFLOW;
-		db_private_free_and_init (NULL, new_string);
-	      }
-	    else
-	      {
-		make_desired_string_db_value (desired_type, desired_domain, new_string, target, &status, &data_stat);
-	      }
-	  }
-	  break;
-
-	case DB_TYPE_MONETARY:
-	  {
-	    /* monetary symbol = 3 sign = 1 dot = 1 fraction digits = 2 NUL terminator = 1 */
-	    int max_size = DBL_MAX_DIGITS + 3 + 1 + 1 + 2 + 1;
-	    char *new_string;
-	    char *p;
-
-	    new_string = (char *) db_private_alloc (NULL, max_size);
-	    if (!new_string)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    snprintf (new_string, max_size - 1, "%s%.*f", lang_currency_symbol (db_get_monetary (src)->type), 2,
-		      db_get_monetary (src)->amount);
-	    new_string[max_size - 1] = '\0';
-
-	    p = new_string + strlen (new_string);
-	    for (--p; p >= new_string && *p == '0'; p--)
-	      {			/* remove trailing zeros */
-		*p = '\0';
-	      }
-	    if (*p == '.')	/* remove point */
-	      {
-		*p = '\0';
-	      }
-
-	    if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE
-		&& db_value_precision (target) < (int) strlen (new_string))
-	      {
-		status = DOMAIN_OVERFLOW;
-		db_private_free_and_init (NULL, new_string);
-	      }
-	    else
-	      {
-		make_desired_string_db_value (desired_type, desired_domain, new_string, target, &status, &data_stat);
-	      }
-	  }
-	  break;
-
-	case DB_TYPE_DATE:
-	case DB_TYPE_TIME:
-	case DB_TYPE_TIMESTAMP:
-	case DB_TYPE_TIMESTAMPTZ:
-	case DB_TYPE_TIMESTAMPLTZ:
-	case DB_TYPE_DATETIME:
-	case DB_TYPE_DATETIMETZ:
-	case DB_TYPE_DATETIMELTZ:
-	  {
-	    int max_size = DATETIMETZ_BUF_SIZE;
-	    char *new_string;
-
-	    new_string = (char *) db_private_alloc (NULL, max_size);
-	    if (!new_string)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    err = NO_ERROR;
-
-	    switch (original_type)
-	      {
-	      case DB_TYPE_DATE:
-		db_date_to_string (new_string, max_size, (DB_DATE *) db_get_date (src));
-		break;
-	      case DB_TYPE_TIME:
-		db_time_to_string (new_string, max_size, (DB_TIME *) db_get_time (src));
-		break;
-	      case DB_TYPE_TIMESTAMP:
-		db_timestamp_to_string (new_string, max_size, (DB_TIMESTAMP *) db_get_timestamp (src));
-		break;
-	      case DB_TYPE_TIMESTAMPLTZ:
-		v_utime = *db_get_timestamp (src);
-		err = tz_create_session_tzid_for_timestamp (&v_utime, &ses_tz_id);
-		if (err != NO_ERROR)
-		  {
-		    break;
-		  }
-		db_timestamptz_to_string (new_string, max_size, &v_utime, &ses_tz_id);
-		break;
-	      case DB_TYPE_TIMESTAMPTZ:
-		v_timestamptz = *db_get_timestamptz (src);
-		db_timestamptz_to_string (new_string, max_size, &v_timestamptz.timestamp, &v_timestamptz.tz_id);
-		break;
-	      case DB_TYPE_DATETIMELTZ:
-		v_datetime = *db_get_datetime (src);
-		err = tz_create_session_tzid_for_datetime (&v_datetime, true, &ses_tz_id);
-		if (err != NO_ERROR)
-		  {
-		    break;
-		  }
-		db_datetimetz_to_string (new_string, max_size, &v_datetime, &ses_tz_id);
-		break;
-	      case DB_TYPE_DATETIMETZ:
-		v_datetimetz = *db_get_datetimetz (src);
-		db_datetimetz_to_string (new_string, max_size, &v_datetimetz.datetime, &v_datetimetz.tz_id);
-		break;
-	      case DB_TYPE_DATETIME:
-	      default:
-		db_datetime_to_string (new_string, max_size, (DB_DATETIME *) db_get_datetime (src));
-		break;
-	      }
-
-	    if (err != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE
-		&& db_value_precision (target) < (int) strlen (new_string))
-	      {
-		status = DOMAIN_OVERFLOW;
-		db_private_free_and_init (NULL, new_string);
-	      }
-	    else
-	      {
-		make_desired_string_db_value (desired_type, desired_domain, new_string, target, &status, &data_stat);
-	      }
-	  }
-	  break;
-
-	case DB_TYPE_BIT:
-	case DB_TYPE_VARBIT:
-	  {
-	    int max_size;
-	    char *new_string;
-	    int convert_error;
-
-	    max_size = ((db_get_string_length (src) + 3) / 4) + 1;
-	    new_string = (char *) db_private_alloc (NULL, max_size);
-	    if (!new_string)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-
-	    convert_error = bfmt_print (1 /* BIT_STRING_HEX */ , src,
-					new_string, max_size);
-
-	    if (convert_error == NO_ERROR)
-	      {
-		if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE
-		    && (db_value_precision (target) < (int) strlen (new_string)))
-		  {
-		    status = DOMAIN_OVERFLOW;
-		    db_private_free_and_init (NULL, new_string);
-		  }
-		else
-		  {
-		    make_desired_string_db_value (desired_type, desired_domain, new_string, target, &status,
-						  &data_stat);
-		  }
-	      }
-	    else if (convert_error == -1)
-	      {
-		status = DOMAIN_OVERFLOW;
-		db_private_free_and_init (NULL, new_string);
-	      }
-	    else
-	      {
-		status = DOMAIN_ERROR;
-		db_private_free_and_init (NULL, new_string);
-	      }
-	  }
-	  break;
-
-	case DB_TYPE_CLOB:
-	  {
-	    DB_VALUE tmpval;
-	    DB_VALUE cs;
-
-	    db_make_null (&tmpval);
-	    /* convert directly from CLOB into charset of desired domain string */
-	    db_make_int (&cs, desired_domain->codeset);
-	    err = db_clob_to_char (src, &cs, &tmpval);
-	    if (err == NO_ERROR)
-	      {
-		err = tp_value_cast_internal (&tmpval, dest, desired_domain, coercion_mode, do_domain_select, false);
-	      }
-
-	    pr_clear_value (&tmpval);
-	  }
-	  break;
-
-	case DB_TYPE_JSON:
-	  {
-	    char *json_str;
-	    int len;
-
-	    json_str = db_json_get_raw_json_body_from_document (db_get_json_document (src));
-	    len = strlen (json_str);
-
-	    if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE && db_value_precision (target) < len)
-	      {
-		status = DOMAIN_OVERFLOW;
-		db_private_free_and_init (NULL, json_str);
-	      }
-	    else
-	      {
-		make_desired_string_db_value (desired_type, desired_domain, json_str, target, &status, &data_stat);
-		target->need_clear = true;
-	      }
-	  }
-	  break;
-
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
+	  status = converter (src, target, desired_domain, &conversion_error);
 	}
-      break;
 
-    case DB_TYPE_BLOB:
-      switch (original_type)
+      if ((desired_type == DB_TYPE_BIT || desired_type == DB_TYPE_VARBIT) && original_type != DB_TYPE_CHAR
+	  && original_type != DB_TYPE_VARCHAR && original_type != DB_TYPE_ENUMERATION && original_type != DB_TYPE_BIT
+	  && original_type != DB_TYPE_VARBIT && original_type != DB_TYPE_BLOB && original_type != DB_TYPE_BFILE)
 	{
-	case DB_TYPE_BLOB:
-	  err = db_value_clone ((DB_VALUE *) src, target);
-	  break;
-	case DB_TYPE_BIT:
-	case DB_TYPE_VARBIT:
-	  err = db_bit_to_blob (src, target);
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  err = db_char_to_blob (src, target);
-	  break;
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	  }
-	  break;
-	default:
+	  /* any other source is coerced as a bit string for the error that coercion sets */
+	  (void) db_bit_string_coerce (src, target, &data_stat);
 	  status = DOMAIN_INCOMPATIBLE;
-	  break;
 	}
-      break;
+    }
 
-    case DB_TYPE_CLOB:
-      switch (original_type)
+  conversion_error.publish ();
+  if (status == DOMAIN_TRUNCATED)
+    {
+      if (coercion_mode == TP_FORCE_COERCION
+	  || (coercion_mode != TP_IMPLICIT_COERCION && prm_get_bool_value (PRM_ID_ALLOW_TRUNCATED_STRING)))
 	{
-	case DB_TYPE_CLOB:
-	  err = db_value_clone ((DB_VALUE *) src, target);
-	  break;
-	case DB_TYPE_CHAR:
-	case DB_TYPE_VARCHAR:
-	  err = db_char_to_clob (src, target);
-	  break;
-	case DB_TYPE_ENUMERATION:
-	  {
-	    DB_VALUE varchar_val;
-	    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-	      {
-		status = DOMAIN_ERROR;
-		break;
-	      }
-	    status =
-	      tp_value_cast_internal (&varchar_val, target, desired_domain, coercion_mode, do_domain_select, false);
-	    break;
-	  }
-	default:
-	  status = DOMAIN_INCOMPATIBLE;
-	  break;
+	  status = DOMAIN_COMPATIBLE;
 	}
-      break;
-
-    case DB_TYPE_ENUMERATION:
-      {
-	unsigned short val_idx = 0;
-	int val_str_size = 0;
-	const char *val_str = NULL;
-	bool exit = false, alloc_string = true;
-	DB_VALUE conv_val;
-
-	db_make_null (&conv_val);
-
-	if (src->domain.general_info.is_null)
-	  {
-	    db_make_null (target);
-	    break;
-	  }
-
-	switch (original_type)
-	  {
-	  case DB_TYPE_SHORT:
-	    val_idx = (unsigned short) db_get_short (src);
-	    break;
-	  case DB_TYPE_INTEGER:
-	    if (OR_CHECK_USHRT_OVERFLOW (db_get_int (src)))
-	      {
-		status = DOMAIN_INCOMPATIBLE;
-	      }
-	    else
-	      {
-		val_idx = (unsigned short) db_get_int (src);
-	      }
-	    break;
-	  case DB_TYPE_BIGINT:
-	    if (OR_CHECK_USHRT_OVERFLOW (db_get_bigint (src)))
-	      {
-		status = DOMAIN_INCOMPATIBLE;
-	      }
-	    else
-	      {
-		val_idx = (unsigned short) db_get_bigint (src);
-	      }
-	    break;
-	  case DB_TYPE_FLOAT:
-	    if (OR_CHECK_USHRT_OVERFLOW (floor (db_get_float (src))))
-	      {
-		status = DOMAIN_INCOMPATIBLE;
-	      }
-	    else
-	      {
-		val_idx = (unsigned short) floor (db_get_float (src));
-	      }
-	    break;
-	  case DB_TYPE_DOUBLE:
-	    if (OR_CHECK_USHRT_OVERFLOW (floor (db_get_double (src))))
-	      {
-		status = DOMAIN_INCOMPATIBLE;
-	      }
-	    else
-	      {
-		val_idx = (unsigned short) floor (db_get_double (src));
-	      }
-	    break;
-	  case DB_TYPE_NUMERIC:
-	    {
-	      DB_VALUE val;
-	      DB_DATA_STATUS stat = DATA_STATUS_OK;
-
-	      db_make_double (&val, 0);
-	      err = numeric_db_value_coerce_from_num ((DB_VALUE *) src, &val, &stat);
-	      if (err != NO_ERROR)
-		{
-		  status = DOMAIN_ERROR;
-		}
-	      else
-		{
-		  if (OR_CHECK_USHRT_OVERFLOW (floor (db_get_double (&val))))
-		    {
-		      status = DOMAIN_INCOMPATIBLE;
-		    }
-		  else
-		    {
-		      val_idx = (unsigned short) floor (db_get_double (&val));
-		    }
-		}
-	      break;
-	    }
-	  case DB_TYPE_MONETARY:
-	    v_money = db_get_monetary (src);
-	    if (OR_CHECK_USHRT_OVERFLOW (floor (v_money->amount)))
-	      {
-		status = DOMAIN_INCOMPATIBLE;
-	      }
-	    else
-	      {
-		val_idx = (unsigned short) floor (v_money->amount);
-	      }
-	    break;
-	  case DB_TYPE_TIMESTAMP:
-	  case DB_TYPE_TIMESTAMPLTZ:
-	  case DB_TYPE_TIMESTAMPTZ:
-	  case DB_TYPE_DATETIME:
-	  case DB_TYPE_DATETIMETZ:
-	  case DB_TYPE_DATETIMELTZ:
-	  case DB_TYPE_DATE:
-	  case DB_TYPE_TIME:
-	  case DB_TYPE_BIT:
-	  case DB_TYPE_VARBIT:
-	  case DB_TYPE_BLOB:
-	  case DB_TYPE_CLOB:
-	    {
-	      status =
-		tp_value_cast_internal (src, &conv_val, tp_domain_resolve_default (DB_TYPE_STRING), coercion_mode,
-					do_domain_select, false);
-	      if (status == DOMAIN_COMPATIBLE)
-		{
-		  val_str = db_get_string (&conv_val);
-		  val_str_size = db_get_string_size (&conv_val);
-		}
-	    }
-	    break;
-	  case DB_TYPE_CHAR:
-	  case DB_TYPE_VARCHAR:
-	    if (db_get_string_codeset (src) != TP_DOMAIN_CODESET (desired_domain))
-	      {
-		DB_DATA_STATUS data_status = DATA_STATUS_OK;
-
-		if (TP_DOMAIN_CODESET (desired_domain) == INTL_CODESET_RAW_BYTES)
-		  {
-		    /* avoid data truncation when converting to binary charset */
-		    db_value_domain_init (&conv_val, DB_VALUE_TYPE (src), db_get_string_size (src), 0);
-		  }
-		else
-		  {
-		    db_value_domain_init (&conv_val, DB_VALUE_TYPE (src), DB_VALUE_PRECISION (src), 0);
-		  }
-
-		db_string_put_cs_and_collation (&conv_val, TP_DOMAIN_CODESET (desired_domain),
-						TP_DOMAIN_COLLATION (desired_domain));
-
-		if (db_char_string_coerce (src, &conv_val, &data_status) != NO_ERROR || data_status != DATA_STATUS_OK)
-		  {
-		    status = DOMAIN_ERROR;
-		    pr_clear_value (&conv_val);
-		  }
-		else
-		  {
-		    val_str = db_get_string (&conv_val);
-		    val_str_size = db_get_string_size (&conv_val);
-		  }
-	      }
-	    else
-	      {
-		val_str = db_get_string (src);
-		val_str_size = db_get_string_size (src);
-	      }
-	    break;
-	  case DB_TYPE_ENUMERATION:
-	    if (DOM_GET_ENUM_ELEMS_COUNT (desired_domain) == 0)
-	      {
-		pr_clone_value (src, target);
-		exit = true;
-		break;
-	      }
-	    val_str = db_get_enum_string (src);
-	    val_str_size = db_get_enum_string_size (src);
-	    if (val_str == NULL)
-	      {
-		/* src has a short value or a string value or both. We prefer to use the string value when matching
-		 * against the desired domain but, if this is not set, we will use the value index */
-		val_idx = db_get_enum_short (src);
-	      }
-	    else
-	      {
-		if (db_get_enum_codeset (src) != TP_DOMAIN_CODESET (desired_domain))
-		  {
-		    /* first convert charset of the original value to charset of destination domain */
-		    DB_VALUE tmp;
-		    DB_DATA_STATUS data_status = DATA_STATUS_OK;
-
-		    /* charset conversion can handle only CHAR/VARCHAR DB_VALUEs, create a STRING value with max
-		     * precision (so that no truncation occurs) from the ENUM source string */
-		    db_make_varchar (&tmp, DB_MAX_STRING_LENGTH, val_str, val_str_size, db_get_enum_codeset (src),
-				     db_get_enum_collation (src));
-
-		    /* initialize destination value of conversion */
-		    db_value_domain_init (&conv_val, DB_TYPE_STRING, DB_MAX_STRING_LENGTH, 0);
-		    db_string_put_cs_and_collation (&conv_val, TP_DOMAIN_CODESET (desired_domain),
-						    TP_DOMAIN_COLLATION (desired_domain));
-
-		    if (db_char_string_coerce (&tmp, &conv_val, &data_status) != NO_ERROR
-			|| data_status != DATA_STATUS_OK)
-		      {
-			status = DOMAIN_ERROR;
-			pr_clear_value (&conv_val);
-			val_str = NULL;
-			val_idx = 0;
-		      }
-		    else
-		      {
-			val_str = db_get_string (&conv_val);
-			val_str_size = db_get_string_size (&conv_val);
-		      }
-		    pr_clear_value (&tmp);
-		  }
-	      }
-	    break;
-	  default:
-	    status = DOMAIN_INCOMPATIBLE;
-	    break;
-	  }
-
-	if (exit)
-	  {
-	    break;
-	  }
-
-	if (status == DOMAIN_COMPATIBLE)
-	  {
-	    if (val_str != NULL)
-	      {
-		/* We have to search through the elements of the desired domain to find the index for val_str. */
-		int i, size;
-		DB_ENUM_ELEMENT *db_enum = NULL;
-		int elem_count = DOM_GET_ENUM_ELEMS_COUNT (desired_domain);
-
-		for (i = 1; i <= elem_count; i++)
-		  {
-		    db_enum = &DOM_GET_ENUM_ELEM (desired_domain, i);
-		    size = DB_GET_ENUM_ELEM_STRING_SIZE (db_enum);
-
-		    if (!ignore_trailing_space)
-		      {
-			ti = (desired_domain->type->id == DB_TYPE_CHAR);
-		      }
-
-		    /* use collation from the PT_TYPE_ENUMERATION */
-		    if (QSTR_COMPARE (desired_domain->collation_id, (const unsigned char *) val_str, val_str_size,
-				      (const unsigned char *) DB_GET_ENUM_ELEM_STRING (db_enum), size, ti) == 0)
-		      {
-			break;
-		      }
-		  }
-
-		val_idx = i;
-		if (i > elem_count)
-		  {
-		    if (val_str[0] == 0)
-		      {
-			/* The source value is string with length 0 and can be matched with enum "special error value"
-			 * if it's not a valid ENUM value */
-			db_make_enumeration (target, 0, NULL, 0, TP_DOMAIN_CODESET (desired_domain),
-					     TP_DOMAIN_COLLATION (desired_domain));
-			break;
-		      }
-		    else
-		      {
-			status = DOMAIN_INCOMPATIBLE;
-		      }
-		  }
-	      }
-	    else
-	      {
-		/* We have the index, we need to get the actual string value from the desired domain */
-		if (val_idx > DOM_GET_ENUM_ELEMS_COUNT (desired_domain))
-		  {
-		    status = DOMAIN_INCOMPATIBLE;
-		  }
-		else if (val_idx == 0)
-		  {
-		    /* ENUM Special error value */
-		    db_make_enumeration (target, 0, NULL, 0, TP_DOMAIN_CODESET (desired_domain),
-					 TP_DOMAIN_COLLATION (desired_domain));
-		    break;
-		  }
-		else
-		  {
-		    val_str_size = DB_GET_ENUM_ELEM_STRING_SIZE (&DOM_GET_ENUM_ELEM (desired_domain, val_idx));
-		    val_str = DB_GET_ENUM_ELEM_STRING (&DOM_GET_ENUM_ELEM (desired_domain, val_idx));
-		  }
-	      }
-
-	    if (status == DOMAIN_COMPATIBLE)
-	      {
-		const char *enum_str;
-
-		assert (val_str != NULL);
-
-		if (!DB_IS_NULL (&conv_val))
-		  {
-		    /* if charset conversion, than use the converted value buffer to avoid an additional copy */
-		    alloc_string = false;
-		    conv_val.need_clear = false;
-		  }
-
-		if (alloc_string)
-		  {
-		    char *enum_str_tmp = (char *) db_private_alloc (NULL, val_str_size + 1);
-		    if (enum_str_tmp == NULL)
-		      {
-			status = DOMAIN_ERROR;
-			pr_clear_value (&conv_val);
-			break;
-		      }
-		    else
-		      {
-			memcpy (enum_str_tmp, val_str, val_str_size);
-			enum_str_tmp[val_str_size] = 0;
-		      }
-
-		    enum_str = enum_str_tmp;
-		  }
-		else
-		  {
-		    enum_str = val_str;
-		  }
-
-		db_make_enumeration (target, val_idx, enum_str, val_str_size, TP_DOMAIN_CODESET (desired_domain),
-				     TP_DOMAIN_COLLATION (desired_domain));
-		target->need_clear = true;
-	      }
-	  }
-	pr_clear_value (&conv_val);
-      }
-      break;
-    case DB_TYPE_JSON:
-      {
-	JSON_DOC *doc = NULL;
-
-	switch (original_type)
-	  {
-	  case DB_TYPE_CHAR:
-	  case DB_TYPE_VARCHAR:
-	    {
-	      DB_VALUE utf8_str;
-	      const DB_VALUE *json_str_val = &utf8_str;
-	      int error_code = db_json_copy_and_convert_to_utf8 (src, &utf8_str, &json_str_val);
-	      if (error_code != NO_ERROR)
-		{
-		  ASSERT_ERROR ();
-		  status = DOMAIN_ERROR;
-		  break;
-		}
-
-	      unsigned int str_size = db_get_string_size (json_str_val);
-	      const char *original_str = db_get_string (json_str_val);
-
-	      error_code = db_json_get_json_from_str (original_str, doc, str_size);
-	      if (error_code != NO_ERROR)
-		{
-		  pr_clear_value (&utf8_str);
-		  assert (doc == NULL);
-		  status = DOMAIN_ERROR;
-		  break;
-		}
-
-	      if (desired_domain->json_validator
-		  && db_json_validate_doc (desired_domain->json_validator, doc) != NO_ERROR)
-		{
-		  ASSERT_ERROR ();
-		  pr_clear_value (&utf8_str);
-		  db_json_delete_doc (doc);
-		  status = DOMAIN_ERROR;
-		  break;
-		}
-	      pr_clear_value (&utf8_str);
-	    }
-	    break;
-	  case DB_TYPE_SHORT:
-	    doc = db_json_allocate_doc ();
-	    db_json_set_int_to_doc (doc, db_get_short (src));
-	    break;
-	  case DB_TYPE_INTEGER:
-	    doc = db_json_allocate_doc ();
-	    db_json_set_int_to_doc (doc, db_get_int (src));
-	    break;
-	  case DB_TYPE_BIGINT:
-	    doc = db_json_allocate_doc ();
-	    db_json_set_bigint_to_doc (doc, db_get_bigint (src));
-	    break;
-	  case DB_TYPE_DOUBLE:
-	    doc = db_json_allocate_doc ();
-	    db_json_set_double_to_doc (doc, db_get_double (src));
-	    break;
-	  case DB_TYPE_FLOAT:
-	  case DB_TYPE_NUMERIC:
-	    {
-	      DB_VALUE double_value;
-
-	      doc = db_json_allocate_doc ();
-	      db_value_coerce (src, &double_value, db_type_to_db_domain (DB_TYPE_DOUBLE));
-	      db_json_set_double_to_doc (doc, db_get_double (&double_value));
-	      pr_clear_value (&double_value);
-	    }
-	    break;
-	  default:
-	    status = DOMAIN_INCOMPATIBLE;
-	    break;
-	  }
-
-	if (status == DOMAIN_COMPATIBLE)
-	  {
-	    db_make_json (target, doc, true);
-	  }
-	else
-	  {
-	    if (doc != NULL)
-	      {
-		db_json_delete_doc (doc);
-	      }
-	  }
-      }
-      break;
-    default:
-      status = DOMAIN_INCOMPATIBLE;
-      break;
+      else
+	{
+	  /* Legacy BLOB casts discarded the inner rejection status after
+	   * clearing the result. Keep that observable NULL-success behavior.
+	   * A CLOB cast reports its inner rejection as DOMAIN_INCOMPATIBLE. */
+	  bool blob_nested = (original_type == DB_TYPE_BLOB
+			      && (desired_type == DB_TYPE_BIT || desired_type == DB_TYPE_VARBIT));
+	  bool clob_nested = (original_type == DB_TYPE_CLOB
+			      && (desired_type == DB_TYPE_CHAR || desired_type == DB_TYPE_VARCHAR));
+	  status = blob_nested ? DOMAIN_COMPATIBLE : (clob_nested ? DOMAIN_INCOMPATIBLE : DOMAIN_OVERFLOW);
+	  pr_clear_value (target);
+	}
     }
 
   if (err < 0)
@@ -10093,6 +6716,36 @@ tp_value_cast_force (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * de
 
   mode = TP_FORCE_COERCION;
   return tp_value_cast_internal (src, dest, desired_domain, mode, true, false);
+}
+
+/*
+ * tp_value_cast_with_converter () - tp_value_cast (force: tp_value_cast_force) with the converter a plan found before
+ *   any row for values of type src_type into desired_domain: the cast skips its lookup for such a value
+ *   return: as tp_value_cast
+ *   converter(in): tp_value_find_converter (src_type, desired_domain, DOMAIN_CONVERT_ASSIGN); NULL: none found
+ */
+TP_DOMAIN_STATUS
+tp_value_cast_with_converter (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain, bool force,
+			      DB_TYPE src_type, TP_VALUE_CONVERTER converter)
+{
+  const tp_cast_converter found = { src_type, desired_domain, converter };
+  return tp_value_cast_internal (src, dest, desired_domain, force ? TP_FORCE_COERCION : TP_EXPLICIT_COERCION, true,
+				 false, converter != NULL ? &found : NULL);
+}
+
+/*
+ * tp_value_coerce_with_converter () - tp_value_coerce with the converter a plan found before any row for values of
+ *   type src_type into desired_domain: the coercion skips its lookup for such a value
+ *   return: as tp_value_coerce
+ *   converter(in): tp_value_find_converter (src_type, desired_domain, DOMAIN_CONVERT_IMPLICIT); NULL: none found
+ */
+TP_DOMAIN_STATUS
+tp_value_coerce_with_converter (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain,
+				DB_TYPE src_type, TP_VALUE_CONVERTER converter)
+{
+  const tp_cast_converter found = { src_type, desired_domain, converter };
+  return tp_value_cast_internal (src, dest, desired_domain, TP_IMPLICIT_COERCION, true, false,
+				 converter != NULL ? &found : NULL);
 }
 
 /*
@@ -10242,6 +6895,41 @@ tp_more_general_type (const DB_TYPE type1, const DB_TYPE type2)
     }
 
   return db_type_rank_order[type1] - db_type_rank_order[type2];
+}
+
+/*
+ * tp_value_compare_common_domain - which operand a comparison of two values of the given types coerces
+ *    return: coercion direction; TP_COMPARE_COERCE_NONE when the types compare as they are
+ *    type1(in): type of the first value
+ *    type2(in): type of the second value
+ * Note:
+ *    Pure rule shared by tp_value_compare_with_error and the server domain resolver.
+ */
+TP_COMPARE_COERCION
+tp_value_compare_common_domain (const DB_TYPE type1, const DB_TYPE type2)
+{
+  if (ARE_COMPARABLE (type1, type2))
+    {
+      return TP_COMPARE_COERCE_NONE;
+    }
+  if ((TP_IS_CHAR_TYPE (type1) && TP_IS_NUMERIC_TYPE (type2))
+      || (TP_IS_NUMERIC_TYPE (type1) && TP_IS_CHAR_TYPE (type2)))
+    {
+      return TP_COMPARE_COERCE_TO_DOUBLE;
+    }
+  if (TP_IS_CHAR_TYPE (type1) && TP_IS_DATE_OR_TIME_TYPE (type2))
+    {
+      return TP_COMPARE_COERCE_FIRST_TO_DATE;
+    }
+  if (TP_IS_DATE_OR_TIME_TYPE (type1) && TP_IS_CHAR_TYPE (type2))
+    {
+      return TP_COMPARE_COERCE_SECOND_TO_DATE;
+    }
+  if (tp_more_general_type (type1, type2) > 0)
+    {
+      return TP_COMPARE_COERCE_SECOND_TO_FIRST;
+    }
+  return TP_COMPARE_COERCE_FIRST_TO_SECOND;
 }
 
 /*
@@ -10431,6 +7119,7 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
   bool use_collation_of_v2 = false;
   DB_VALUE_COMPARE_RESULT result = DB_UNK;
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
+  TP_COMPARE_COERCION coercion_kind;
 
   coercion = 0;
   char_conv = 0;
@@ -10523,13 +7212,14 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 	   * May need to be using the domain returned by
 	   * tp_domain_resolve_value here ?
 	   */
-	  if (do_coercion && !ARE_COMPARABLE (vtype1, vtype2))
+	  coercion_kind = tp_value_compare_common_domain (vtype1, vtype2);
+	  if (do_coercion && coercion_kind != TP_COMPARE_COERCE_NONE)
 	    {
 	      db_make_null (&temp1);
 	      db_make_null (&temp2);
 	      coercion = 1;
 
-	      if (TP_IS_CHAR_TYPE (vtype1) && TP_IS_NUMERIC_TYPE (vtype2))
+	      if (coercion_kind == TP_COMPARE_COERCE_TO_DOUBLE && TP_IS_CHAR_TYPE (vtype1))
 		{
 		  /* coerce v1 to double */
 		  status = tp_value_coerce (v1, &temp1, tp_domain_resolve_default (DB_TYPE_DOUBLE));
@@ -10550,7 +7240,7 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 			}
 		    }
 		}
-	      else if (TP_IS_NUMERIC_TYPE (vtype1) && TP_IS_CHAR_TYPE (vtype2))
+	      else if (coercion_kind == TP_COMPARE_COERCE_TO_DOUBLE)
 		{
 		  /* coerce v2 to double */
 		  status = tp_value_coerce (v2, &temp2, tp_domain_resolve_default (DB_TYPE_DOUBLE));
@@ -10571,7 +7261,7 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 			}
 		    }
 		}
-	      else if (TP_IS_CHAR_TYPE (vtype1) && TP_IS_DATE_OR_TIME_TYPE (vtype2))
+	      else if (coercion_kind == TP_COMPARE_COERCE_FIRST_TO_DATE)
 		{
 		  /* vtype2 is the date or time type, coerce value 1 */
 		  TP_DOMAIN *d2 = tp_domain_resolve_default (vtype2);
@@ -10582,7 +7272,7 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 		      vtype1 = DB_VALUE_TYPE (v1);
 		    }
 		}
-	      else if (TP_IS_DATE_OR_TIME_TYPE (vtype1) && TP_IS_CHAR_TYPE (vtype2))
+	      else if (coercion_kind == TP_COMPARE_COERCE_SECOND_TO_DATE)
 		{
 		  /* vtype1 is the date or time type, coerce value 2 */
 		  TP_DOMAIN *d1 = tp_domain_resolve_default (vtype1);
@@ -10593,7 +7283,7 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 		      vtype2 = DB_VALUE_TYPE (v2);
 		    }
 		}
-	      else if (tp_more_general_type (vtype1, vtype2) > 0)
+	      else if (coercion_kind == TP_COMPARE_COERCE_SECOND_TO_FIRST)
 		{
 		  /* vtype1 is more general, coerce value 2 */
 		  TP_DOMAIN *d1 = tp_domain_resolve_default (vtype1);
@@ -11026,6 +7716,8 @@ tp_check_value_size (TP_DOMAIN * domain, DB_VALUE * value)
 
 	case DB_TYPE_VARCHAR:
 	case DB_TYPE_VARBIT:
+	case DB_TYPE_BLOB:
+	case DB_TYPE_CLOB:
 	  /*
 	   * The compatibility of the value is always determined by the
 	   * actual length of the value, not the destination precision.
@@ -11308,6 +8000,20 @@ tp_domain_references_objects (const TP_DOMAIN * dom)
 TP_DOMAIN_STATUS
 tp_value_auto_cast_with_precision_check (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain)
 {
+  return tp_value_auto_cast_with_precision_check_converter (src, dest, desired_domain, DB_VALUE_TYPE (src), NULL);
+}
+
+/*
+ * tp_value_auto_cast_with_precision_check_converter () - tp_value_auto_cast_with_precision_check with the converter a
+ *   plan found before any row for values of type src_type into desired_domain (tp_value_cast_with_converter)
+ *   return: TP_DOMAIN_STATUS
+ *   converter(in): tp_value_find_converter (src_type, desired_domain, DOMAIN_CONVERT_ASSIGN); NULL: none found
+ */
+TP_DOMAIN_STATUS
+tp_value_auto_cast_with_precision_check_converter (const DB_VALUE * src, DB_VALUE * dest,
+						   const TP_DOMAIN * desired_domain, DB_TYPE src_type,
+						   TP_VALUE_CONVERTER converter)
+{
   TP_DOMAIN_STATUS dom_status = DOMAIN_COMPATIBLE;
   static const INT64 max_value[DB_BIGINT_PRECISION] = {
     1LL,
@@ -11343,10 +8049,14 @@ tp_value_auto_cast_with_precision_check (const DB_VALUE * src, DB_VALUE * dest, 
     }
 #endif
 
-  if (TP_IS_DISCRETE_NUMBER_TYPE (src->domain.general_info.type))
+  if (TP_IS_DISCRETE_NUMBER_TYPE (src->domain.general_info.type) && desired_domain->type->id == DB_TYPE_NUMERIC
+      && desired_domain->precision != DB_DEFAULT_NUMERIC_PRECISION)
     {
-      /* if the numeric's precision is 19 or more, then it can get the bigint enough */
-      if (desired_domain->type->id == DB_TYPE_NUMERIC && desired_domain->precision < DB_BIGINT_PRECISION)
+      /* the integer digits of NUMERIC(p, s) are p - s, a scale above the precision leaves only 0 */
+      const int int_digits = MAX (desired_domain->precision - desired_domain->scale, 0);
+
+      /* if the numeric's integer digits are 19 or more, then it can get the bigint enough */
+      if (int_digits < DB_BIGINT_PRECISION)
 	{
 	  INT64 bigint;
 
@@ -11370,8 +8080,8 @@ tp_value_auto_cast_with_precision_check (const DB_VALUE * src, DB_VALUE * dest, 
 	      break;
 	    }
 
-	  if ((bigint > 0 && (bigint >= max_value[desired_domain->precision]))
-	      || ((bigint < 0) && ((-bigint) >= max_value[desired_domain->precision])))
+	  if ((bigint > 0 && (bigint >= max_value[int_digits]))
+	      || ((bigint < 0) && ((-bigint) >= max_value[int_digits])))
 	    {
 	      /* can not coerce for overflow */
 	      dom_status = DOMAIN_OVERFLOW;
@@ -11381,7 +8091,15 @@ tp_value_auto_cast_with_precision_check (const DB_VALUE * src, DB_VALUE * dest, 
 
   if (dom_status != DOMAIN_OVERFLOW)
     {
-      dom_status = tp_value_auto_cast (src, dest, desired_domain);
+      /* tp_value_auto_cast with the converter */
+      dom_status = tp_value_cast_with_converter (src, dest, desired_domain, false, src_type, converter);
+      if (dom_status != DOMAIN_COMPATIBLE && prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+	{
+	  dom_status = DOMAIN_COMPATIBLE;
+	  pr_clear_value (dest);
+	  db_make_null (dest);
+	  er_clear ();
+	}
     }
 
   return dom_status;
@@ -11403,9 +8121,22 @@ tp_value_auto_cast_with_precision_check (const DB_VALUE * src, DB_VALUE * dest, 
 TP_DOMAIN_STATUS
 tp_value_auto_cast (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain)
 {
+  return tp_value_auto_cast_with_converter (src, dest, desired_domain, DB_TYPE_NULL, NULL);
+}
+
+/*
+ * tp_value_auto_cast_with_converter () - tp_value_auto_cast with the converter a plan found before any row for values
+ *   of type src_type into desired_domain (tp_value_cast_with_converter)
+ *   return: TP_DOMAIN_STATUS
+ *   converter(in): tp_value_find_converter (src_type, desired_domain, DOMAIN_CONVERT_ASSIGN); NULL: none found
+ */
+TP_DOMAIN_STATUS
+tp_value_auto_cast_with_converter (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain,
+				   DB_TYPE src_type, TP_VALUE_CONVERTER converter)
+{
   TP_DOMAIN_STATUS status;
 
-  status = tp_value_cast (src, dest, desired_domain, false);
+  status = tp_value_cast_with_converter (src, dest, desired_domain, false, src_type, converter);
   if (status != DOMAIN_COMPATIBLE)
     {
       if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS) == true)
@@ -11588,6 +8319,13 @@ tp_domain_status_er_set (TP_DOMAIN_STATUS status, const char *file_name, const i
 	  return error;
 	}
 
+      if (TP_IS_LOBFILE_TYPE (TP_DOMAIN_TYPE (domain)) && ER_IS_ES_ERROR (error))
+	{
+	  /* converting to BFILE/CFILE makes a LOB file (db_create_fbo ()); keep the external storage error that tells
+	   * why it could not be made (e.g. the LOB directory is missing) instead of a type conflict */
+	  return error;
+	}
+
       if (error == ER_IT_DATA_OVERFLOW)
 	{
 	  status = DOMAIN_OVERFLOW;
@@ -11609,6 +8347,7 @@ tp_domain_status_er_set (TP_DOMAIN_STATUS status, const char *file_name, const i
       break;
 
     case DOMAIN_OVERFLOW:
+    case DOMAIN_TRUNCATED:	/* a converter's truncation that no cast accepted: refused as the cast refuses it */
       error = ER_IT_DATA_OVERFLOW;
       er_set (ER_ERROR_SEVERITY, file_name, line_no, error, 1, pr_type_name (TP_DOMAIN_TYPE (domain)));
       break;
