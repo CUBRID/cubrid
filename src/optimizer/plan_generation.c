@@ -2617,7 +2617,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 			left = pt_eq_right_part (pt_expr);
 		      }
 
-		    if (!pt_is_name_node (left))
+		    if (!pt_is_name_node (pt_get_end_path_node (left)))
 		      {
 			/* append to the expr list */
 			left_elist = parser_append_node (pt_point (parser, left), left_elist);
@@ -2629,7 +2629,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 			bitset_union (&plan_segs, &(QO_TERM_SEGS (term)));
 		      }
 
-		    if (!pt_is_name_node (rght))
+		    if (!pt_is_name_node (pt_get_end_path_node (rght)))
 		      {
 			/* append to the expr list */
 			rght_elist = parser_append_node (pt_point (parser, rght), rght_elist);
@@ -4331,10 +4331,16 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
   index_infop->nterms = nterms;
   index_infop->term_exprs = (PT_NODE **) malloc (nterms * sizeof (PT_NODE *));
   index_infop->multi_col_pos = (int *) malloc (nterms * sizeof (int));
-  if (index_infop->term_exprs == NULL)
+  if (index_infop->term_exprs == NULL || index_infop->multi_col_pos == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nterms * sizeof (PT_NODE *));
       goto error;
+    }
+
+  for (i = 0; i < nterms; i++)
+    {
+      index_infop->term_exprs[i] = NULL;
+      index_infop->multi_col_pos[i] = -1;
     }
 
   if (qo_is_index_iss_scan (plan))
@@ -4426,6 +4432,13 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
 	    }
 	}
     }
+
+#if !defined (NDEBUG)
+  for (i = qo_is_index_iss_scan (plan) ? 1 : 0; i < nterms; i++)
+    {
+      assert (index_infop->term_exprs[i] != NULL);
+    }
+#endif
 
   bitset_delset (&multi_col_segs);
   bitset_delset (&multi_col_range_segs);
