@@ -99,6 +99,10 @@ struct dblink_conn_info
    * entries rebuilt from _db_global_tran during recovery lose this flag and
    * are guarded by the permanent-failure error-code check instead */
   bool xa_unsupported;
+  /* the _db_global_tran row of this participant (CCI_XA): set when the row is inserted, or read back from it.
+   * Its update and delete find the row by it: (gtrid, conn_handle) does not name one row, since the row of an
+   * earlier transaction with the same gtrid and connection handle number can still wait for its decision */
+  OID global_tran_oid;
 };
 
 /*

@@ -274,7 +274,9 @@ static PT_NODE *pt_set_qprior_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * n
 static void pt_fix_pseudocolumns_pos_regu_list (PARSER_CONTEXT * parser, PT_NODE * node_list,
 						REGU_VARIABLE_LIST regu_list);
 static XASL_NODE *pt_find_oid_scan_block (XASL_NODE * xasl, OID * oid);
-static PT_NODE *pt_numbering_set_continue_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *pt_numbering_set_continue_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *pt_find_numbering_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static bool pt_has_numbering (PARSER_CONTEXT * parser, PT_NODE * tree);
 static int pt_fix_first_term_expr_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
 					   PT_NODE ** term_exprs);
 static int pt_fix_first_term_func_index_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
@@ -511,7 +513,6 @@ static int pt_add_subinsert_class_oids (const OID * class_oids, int count);
 static PT_NODE *pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl);
 static int pt_move_subinsert_class_oids (XASL_NODE * xasl);
-static int pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl);
 static int pt_add_for_update_class_oids (XASL_NODE * xasl, PT_NODE * select);
 static bool pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static bool pt_gby_output_reads_order (PARSER_CONTEXT * parser, PT_NODE * select_node);
@@ -2311,7 +2312,7 @@ pt_to_pred_expr_with_arg (PARSER_CONTEXT * parser, PT_NODE * node_list, int *arg
 	  *argp |= PT_PRED_ARG_INSTNUM_CONTINUE;
 	  *argp |= PT_PRED_ARG_GRBYNUM_CONTINUE;
 	  *argp |= PT_PRED_ARG_ORDBYNUM_CONTINUE;
-	  parser_walk_tree (parser, cnf_node, NULL, NULL, pt_numbering_set_continue_post, argp);
+	  parser_walk_tree (parser, cnf_node, pt_numbering_set_continue_pre, argp, NULL, NULL);
 	  cnf_pred = (cnf_pred) ? pt_make_pred_expr_pred (dnf_pred, cnf_pred, B_AND) : dnf_pred;
 	  if (cnf_pred == NULL)
 	    {
@@ -2346,7 +2347,7 @@ pt_to_pred_expr_with_arg (PARSER_CONTEXT * parser, PT_NODE * node_list, int *arg
 	    }
 
 	  /* set PT_PRED_ARG_INSTNUM_CONTINUE flag for numbering in each node of the predicate */
-	  parser_walk_tree (parser, dnf_node, NULL, NULL, pt_numbering_set_continue_post, argp);
+	  parser_walk_tree (parser, dnf_node, pt_numbering_set_continue_pre, argp, NULL, NULL);
 
 	  dnf_pred = (dnf_pred) ? pt_make_pred_expr_pred (temp, dnf_pred, B_OR) : temp;
 
@@ -10545,49 +10546,6 @@ pt_move_subinsert_class_oids (XASL_NODE * xasl)
   pt_reset_subinsert_class_oids ();
 
   return error;
-}
-
-/*
- * pt_add_click_counter_class_oids () - add the classes the click counters of a query write to the classes its top XASL
- *					writes, except a partitioned class, which pt_Click_counter_class_oids holds
- *   return: NO_ERROR or ER_FAILED
- *   top_xasl(in/out): the top XASL of the query
- *   xasl(in): the XASL whose click counters are added, the operands of a set operation included
- */
-static int
-pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl)
-{
-  int error;
-
-  if (xasl == NULL)
-    {
-      return NO_ERROR;
-    }
-
-  for (SELUPD_LIST * selupd = xasl->selected_upd_list; selupd != NULL; selupd = selupd->next)
-    {
-      if (!OID_ISNULL (&selupd->class_oid))
-	{
-	  error = pt_add_write_class_oids (top_xasl, &selupd->class_oid, 1);
-	  if (error != NO_ERROR)
-	    {
-	      return error;
-	    }
-	}
-      top_xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
-    }
-
-  if (xasl->type == UNION_PROC || xasl->type == DIFFERENCE_PROC || xasl->type == INTERSECTION_PROC)
-    {
-      error = pt_add_click_counter_class_oids (top_xasl, xasl->proc.union_.left);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-      return pt_add_click_counter_class_oids (top_xasl, xasl->proc.union_.right);
-    }
-
-  return NO_ERROR;
 }
 
 /*
@@ -19449,17 +19407,17 @@ pt_link_regu_to_selupd_list (PARSER_CONTEXT * parser, REGU_VARIABLE_LIST regulis
 	{
 	  return NULL;
 	}
+      /* collected here, not from the selupd lists, because a rewrite can leave this XASL below a wrapper */
+      if (pt_append_class_oids (&pt_Click_counter_class_oids, &pt_Num_click_counter_class_oids, oid_ptr, 1) != NO_ERROR)
+	{
+	  return NULL;
+	}
       if (is_partition != DB_NOT_PARTITIONED_CLASS)
 	{
 	  /* if target class is a partitioned class, the class to access will be determimed at execution time. so do
 	   * not set class oid and hfid */
 	  OID_SET_NULL (&node->class_oid);
 	  HFID_SET_NULL (&node->class_hfid);
-	  if (pt_append_class_oids (&pt_Click_counter_class_oids, &pt_Num_click_counter_class_oids, oid_ptr, 1) !=
-	      NO_ERROR)
-	    {
-	      return NULL;
-	    }
 	}
       else
 	{
@@ -22628,6 +22586,10 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	      buildlist->g_order_free |= XASL_G_ORDER_FREE_ORDERBY;
 	    }
 	}
+      if (PT_SELECT_INFO_IS_FLAGED (select_node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY))
+	{
+	  buildlist->g_order_free |= XASL_G_ORDER_ASKED;
+	}
 
       /* this one will be altered further on and it's the actual output of the initial scan; will contain group key and
        * aggregate expressions */
@@ -23650,7 +23612,7 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
   /* restore old parent xasl */
   parser->parent_proc_xasl = save_parent_proc_xasl;
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, false);
 
   return xasl;
 
@@ -23946,7 +23908,7 @@ pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
   /* restore old parent xasl */
   parser->parent_proc_xasl = save_parent_proc_xasl;
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, false);
 
   return xasl;
 
@@ -25756,7 +25718,7 @@ pt_make_aptr_parent_node (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE typ
 	}
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
   check_parallel_subquery_possible (xasl);
 
   if (pt_has_error (parser))
@@ -26655,18 +26617,20 @@ pt_dblink_dml_key_cast_type (PARSER_CONTEXT * parser, PT_NODE * key, PT_NODE * v
 /*
  * pt_dblink_dml_xasl_where () - Translate a sink's WHERE predicate into the three pieces the remote
  *   statement needs: the key column, the comparison operator as SQL text, and the local subquery whose
- *   values the sink binds one at a time. The DELETE and UPDATE sink builders ask this of the same shape,
- *   so they ask it here; stmt is the statement word the messages carry.
+ *   values the sink binds one at a time. It also tells whether the operator limits that subquery to one row.
+ *   The DELETE and UPDATE sink builders ask this of the same shape, so they ask it here; stmt is the
+ *   statement word the messages carry.
  *   return: true on success, false with the error set
  *   cond(in)     : the WHERE predicate the parser gate admitted
  *   key_col(out) : remote target column on the left-hand side
  *   op_sql(out)  : the operator the remote statement gets
  *   key_cast(out): the type the value is cast to on the remote, NULL to send it bare
  *   subq(out)    : the local subquery feeding the values
+ *   single_row(out): true when the operator is a scalar comparison, so the subquery may return one row at most
  */
 static bool
 pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *stmt, const char **key_col,
-			  const char **op_sql, const char **key_cast, PT_NODE ** subq)
+			  const char **op_sql, const char **key_cast, PT_NODE ** subq, bool * single_row)
 {
   PT_NODE *arg1, *arg2, *key = NULL;
   char errmsg[256];
@@ -26677,6 +26641,7 @@ pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *s
   *op_sql = NULL;
   *key_cast = NULL;
   *subq = NULL;
+  *single_row = false;
 
   /* Only the first predicate is translated below, so a second would be dropped without a diagnostic. The
    * gate admits one, but rewrites between there and here can append (LIMIT becomes inst_num() <= n). Reject
@@ -26720,6 +26685,24 @@ pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *s
       snprintf (errmsg, sizeof (errmsg), "remote %s subquery: unexpected operator", stmt);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, errmsg);
       return false;
+    }
+
+  /* IN and the ANY forms take many values. Every other operator is a scalar comparison and takes one.
+   * An operator added to the switch above gets the single-row check unless it is listed here. */
+  switch (cond->info.expr.op)
+    {
+    case PT_IS_IN:
+    case PT_EQ_SOME:
+    case PT_NE_SOME:
+    case PT_LT_SOME:
+    case PT_GT_SOME:
+    case PT_LE_SOME:
+    case PT_GE_SOME:
+      *single_row = false;
+      break;
+    default:
+      *single_row = true;
+      break;
     }
 
   /* single-column WHERE left-hand side. The semantic check (pt_dblink_dml_check_sink) refuses row
@@ -26788,13 +26771,14 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *cond;
   const char *op_sql = NULL;
   const char *key_col = NULL, *key_cast = NULL;
+  bool single_row = false;
 
   assert (parser != NULL && statement != NULL);
 
   from = statement->info.delete_.spec;
   cond = statement->info.delete_.search_cond;
 
-  if (!pt_dblink_dml_xasl_where (parser, cond, "DELETE", &key_col, &op_sql, &key_cast, &aptr_statement))
+  if (!pt_dblink_dml_xasl_where (parser, cond, "DELETE", &key_col, &op_sql, &key_cast, &aptr_statement, &single_row))
     {
       return NULL;
     }
@@ -26807,6 +26791,14 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (xasl == NULL || pt_has_error (parser))
     {
       return NULL;
+    }
+
+  /* The parser marks the subquery of a scalar comparison single-tuple, but folding a UNION drops the mark
+   * (pt_fold_union). Set the flag on the plan again. An unfolded subquery gets the flag only, without a
+   * single_tuple list, and so does this one. */
+  if (single_row && xasl->aptr_list != NULL)
+    {
+      xasl->aptr_list->is_single_tuple = true;
     }
 
   if (!pt_remote_dml_set_cached_subq (xasl->aptr_list, aptr_statement))
@@ -26874,6 +26866,7 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   char *set_text = NULL, *piece = NULL;
   unsigned int save_custom_print;
   int num_set_binds = 0;
+  bool single_row = false;
 
   assert (parser != NULL && statement != NULL);
 
@@ -26881,7 +26874,8 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   cond = statement->info.update.search_cond;
 
   /* the WHERE, when the statement has one: its key column, operator and driving subquery */
-  if (cond != NULL && !pt_dblink_dml_xasl_where (parser, cond, "UPDATE", &key_col, &op_sql, &key_cast, &driving_subq))
+  if (cond != NULL
+      && !pt_dblink_dml_xasl_where (parser, cond, "UPDATE", &key_col, &op_sql, &key_cast, &driving_subq, &single_row))
     {
       return NULL;
     }
@@ -26905,6 +26899,12 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (xasl == NULL || pt_has_error (parser))
     {
       return NULL;
+    }
+
+  /* Folding a UNION drops the parser's single-tuple mark. Set the flag again, as the remote DELETE builder does. */
+  if (single_row && xasl->aptr_list != NULL)
+    {
+      xasl->aptr_list->is_single_tuple = true;
     }
 
   if (driving_subq != NULL && !pt_remote_dml_set_cached_subq (xasl->aptr_list, driving_subq))
@@ -31780,7 +31780,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
   check_parallel_subquery_possible (xasl);
 
   /* fill in XASL cache related information */
@@ -31849,8 +31849,11 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
 	}
-      if (pt_add_click_counter_class_oids (xasl, xasl) != NO_ERROR
-	  || pt_add_write_class_oids (xasl, pt_Click_counter_class_oids, pt_Num_click_counter_class_oids) != NO_ERROR
+      if (pt_Num_click_counter_class_oids > 0)
+	{
+	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
+	}
+      if (pt_add_write_class_oids (xasl, pt_Click_counter_class_oids, pt_Num_click_counter_class_oids) != NO_ERROR
 	  || (node->node_type == PT_SELECT && PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_FOR_UPDATE)
 	      && pt_add_for_update_class_oids (xasl, node) != NO_ERROR)
 	  || pt_add_read_class_oids (parser, node, xasl) != NO_ERROR)
@@ -33746,7 +33749,7 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
 }
 
 /*
- * pt_numbering_set_continue_post () - set PT_PRED_ARG_INSTNUM_CONTINUE,
+ * pt_numbering_set_continue_pre () - set PT_PRED_ARG_INSTNUM_CONTINUE,
  * PT_PRED_ARG_GRBYNUM_CONTINUE and PT_PRED_ARG_ORDBYNUM_CONTINUE flag
  * for numbering node
  *   return:
@@ -33754,56 +33757,146 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
  *   node(in):
  *   arg(in/out):
  *   continue_walk(in/out):
+ *
+ * Note: the operands of a node are searched once. When they have no numbering, the walk does not go into them, as no
+ *	 node in them can have one, so a deep expression is walked in a time linear in its size.
  */
-PT_NODE *
-pt_numbering_set_continue_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+static PT_NODE *
+pt_numbering_set_continue_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_NODE *child = NULL;
+  const int continue_flags =
+    (PT_PRED_ARG_INSTNUM_CONTINUE | PT_PRED_ARG_GRBYNUM_CONTINUE | PT_PRED_ARG_ORDBYNUM_CONTINUE);
   int *flagp = (int *) arg;
-  PT_NODE *children[3];
+  PT_NODE *operands[3];
+  bool has_numbering = false;
   int i;
 
-  if (!node)
+  if ((*flagp & continue_flags) == continue_flags)
     {
-      return NULL;
+      /* already set: no need to look into the other nodes */
+      *continue_walk = PT_STOP_WALK;
+      return node;
     }
 
-  if (node->node_type == PT_EXPR && node->type_enum != PT_TYPE_LOGICAL)
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
     {
-      children[0] = node->info.expr.arg1;
-      children[1] = node->info.expr.arg2;
-      children[2] = node->info.expr.arg3;
+      /* a numbering function in a subquery numbers the rows of the subquery, whose own predicate sets its flag */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
 
-      for (i = 0; i < 3; i++)
+  /* A value computed from a numbering function is not monotonic in the number, as mod (ROWNUM, 2) = 1 for every odd
+   * row, so we set the continue flag to ensure we treat all values in the pred evaluation. A comparison of the number
+   * itself, as ROWNUM <= 3, is a logical operator and keeps the scan stop. The number may be below the operand, not
+   * only the operand itself (CBRD-28830): in a condition of CASE, DECODE or IF under a logical operator, as in
+   * CASE WHEN ROWNUM IN (1, 3, 5) THEN ... END, or in an argument of a function, as in ELT (ROWNUM, ...). */
+  if (node->node_type == PT_EXPR && node->type_enum == PT_TYPE_LOGICAL)
+    {
+      /* The value of a logical operand is not monotonic in the number either, as (ROWNUM IN (1, 3, 5)) IS TRUE or
+       * ROWNUM = 1 XOR ROWNUM = 3, and the operand predicate is made without the flag. The other operands are walked
+       * for the nodes in them, as a + 1 in a + 1 > 0. */
+      operands[0] = node->info.expr.arg1;
+      operands[1] = node->info.expr.arg2;
+      operands[2] = node->info.expr.arg3;
+
+      for (i = 0; i < 3 && !has_numbering; i++)
 	{
-	  child = children[i];
-	  if (child
-	      && ((child->node_type == PT_FUNCTION && child->info.function.function_type == PT_GROUPBY_NUM)
-		  || (child->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (child->info.expr.op))))
+	  if (operands[i] == NULL)
 	    {
-	      /* we have a subexpression with numbering functions and we don't have a logical operator therefore we set
-	       * the continue flag to ensure we treat all values in the pred evaluation */
-	      *flagp |= PT_PRED_ARG_INSTNUM_CONTINUE;
-	      *flagp |= PT_PRED_ARG_GRBYNUM_CONTINUE;
-	      *flagp |= PT_PRED_ARG_ORDBYNUM_CONTINUE;
+	      continue;
+	    }
+
+	  if (operands[i]->type_enum == PT_TYPE_LOGICAL)
+	    {
+	      has_numbering = pt_has_numbering (parser, operands[i]);
+	    }
+	  else
+	    {
+	      (void) parser_walk_tree (parser, operands[i], pt_numbering_set_continue_pre, arg, NULL, NULL);
+	      has_numbering = ((*flagp & continue_flags) == continue_flags);
 	    }
 	}
+    }
+  else if (node->node_type == PT_EXPR)
+    {
+      has_numbering = (pt_has_numbering (parser, node->info.expr.arg1)
+		       || pt_has_numbering (parser, node->info.expr.arg2)
+		       || pt_has_numbering (parser, node->info.expr.arg3));
+    }
+  else if (node->node_type == PT_FUNCTION)
+    {
+      has_numbering = pt_has_numbering (parser, node->info.function.arg_list);
     }
   else if (PT_IS_SP (node))
     {
-      /* CBRD-25824: a stored routine of a numbering function is not monotonic in the number either, as in
-       * sp (ROWNUM) = 1 for every odd row */
-      for (child = node->info.method_call.arg_list; child != NULL; child = child->next)
-	{
-	  if ((child->node_type == PT_FUNCTION && child->info.function.function_type == PT_GROUPBY_NUM)
-	      || (child->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (child->info.expr.op)))
-	    {
-	      *flagp |= (PT_PRED_ARG_INSTNUM_CONTINUE | PT_PRED_ARG_GRBYNUM_CONTINUE | PT_PRED_ARG_ORDBYNUM_CONTINUE);
-	    }
-	}
+      /* CBRD-25824: a stored routine of a numbering function, as sp (ROWNUM) = 1 for every odd row */
+      has_numbering = pt_has_numbering (parser, node->info.method_call.arg_list);
+    }
+  else
+    {
+      return node;
+    }
+
+  if (has_numbering)
+    {
+      *flagp |= continue_flags;
+      *continue_walk = PT_STOP_WALK;
+    }
+  else
+    {
+      /* the operands are searched (or walked) already */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
+}
+
+/*
+ * pt_find_numbering_pre () - find a numbering function: INST_NUM (), ROWNUM, ORDERBY_NUM () or GROUPBY_NUM (),
+ *			      but not in a subquery, whose number is of its own rows
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): bool, set to true when found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_numbering_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      /* not in the subquery, but in the nodes after it */
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if ((node->node_type == PT_FUNCTION && node->info.function.function_type == PT_GROUPBY_NUM)
+	   || (node->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (node->info.expr.op)))
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_has_numbering () - whether a tree, with the nodes after it, has a numbering function out of a subquery
+ *   return:
+ *   parser(in):
+ *   tree(in):
+ */
+static bool
+pt_has_numbering (PARSER_CONTEXT * parser, PT_NODE * tree)
+{
+  bool found = false;
+
+  if (tree != NULL)
+    {
+      (void) parser_walk_tree (parser, tree, pt_find_numbering_pre, &found, NULL, NULL);
+    }
+
+  return found;
 }
 
 /*
@@ -36133,7 +36226,7 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
       return NULL;
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
 
   return xasl;
 }

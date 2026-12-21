@@ -6958,13 +6958,12 @@ xheap_destroy (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid
  *   return: NO_ERROR
  *   hfid(in): Object heap file identifier.
  *   class_oid(in): class OID
- *   force (in): destroy the heap forcefully, not just marking delete  even if it is DONT_REUSE_OID
  *
  * Note: Destroy the heap file associated with the given heap
  * identifier if it is a newly created heap file.
  */
 int
-xheap_destroy_newly_created (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid, const bool force)
+xheap_destroy_newly_created (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid)
 {
   VFID vfid;
   FILE_TYPE file_type;
@@ -6977,7 +6976,7 @@ xheap_destroy_newly_created (THREAD_ENTRY * thread_p, const HFID * hfid, const O
       ASSERT_ERROR ();
       return ret;
     }
-  if (file_type == FILE_HEAP_REUSE_SLOTS || force)
+  if (file_type == FILE_HEAP_REUSE_SLOTS)
     {
       ret = xheap_destroy (thread_p, hfid, class_oid);
       return ret;
@@ -12579,6 +12578,48 @@ exit_on_error:
 }
 
 /*
+ * heap_attrinfo_cache_record_repr () - Cache the representation of a record before its values are read
+ *   return: NO_ERROR or error code
+ *   recdes(in): The instance record descriptor
+ *   attr_info(in/out): The attribute information structure
+ *
+ * Note: heap_attrinfo_read_dbvalues () caches it too when needed. Fetching a representation that attr_info does not
+ *       hold may read the class record, and the ordered fix of its page (pgbuf_ordered_fix ()) may let go of the heap
+ *       pages this thread holds and fix them again, maybe in other frames: it sets page_was_unfixed of their watchers.
+ *       A caller that peeked the record calls this first and reads the record again if its page was let go.
+ */
+int
+heap_attrinfo_cache_record_repr (THREAD_ENTRY * thread_p, RECDES * recdes, HEAP_CACHE_ATTRINFO * attr_info)
+{
+  REPR_ID reprid;
+
+  if (attr_info->num_values == -1 || recdes->data == NULL || recdes->length < OR_REP_OFFSET + OR_INT_SIZE)
+    {
+      /* heap_attrinfo_read_dbvalues () reads nothing or reports the short record */
+      return NO_ERROR;
+    }
+
+  reprid = OR_GET_MVCC_REPID (recdes->data);
+  if (attr_info->read_classrepr != NULL && attr_info->read_classrepr->id == reprid)
+    {
+      return NO_ERROR;
+    }
+  return heap_attrinfo_recache (thread_p, reprid, attr_info);
+}
+
+#if !defined (NDEBUG)
+/*
+ * heap_attrinfo_recache_hold () - pgbuf_ordered_callback () function: hold while the heap pages are let go
+ *   return: NO_ERROR
+ */
+static int
+heap_attrinfo_recache_hold (THREAD_ENTRY * thread_p, void *args)
+{
+  return FI_TEST_ARG (thread_p, FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD, args, FI_INIT_STATE);
+}
+#endif /* !NDEBUG */
+
+/*
  * heap_attrinfo_recache () - Recache attribute information for given attrinfo
  *   return: NO_ERROR
  *   reprid(in): Cache this class representation
@@ -12657,6 +12698,19 @@ heap_attrinfo_recache (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACHE_ATTRI
 	  value->rd_attrepr = NULL;	/* see the short-cut path above */
 	}
     }
+#if !defined (NDEBUG)
+  if (FI_INSERTED (FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD))
+    {
+      /* what the ordered fix of a busy class record page does to the heap pages this thread holds */
+      int hold_seconds = 5;
+
+      ret = pgbuf_ordered_callback (thread_p, heap_attrinfo_recache_hold, &hold_seconds);
+      if (ret != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
+    }
+#endif /* !NDEBUG */
   attr_info->read_classrepr =
     heap_classrepr_get (thread_p, &attr_info->class_oid, NULL, reprid, &attr_info->read_cacheindex);
   if (attr_info->read_classrepr == NULL)
@@ -35965,6 +36019,7 @@ heap_mvcc_log_redistribute (THREAD_ENTRY * thread_p, RECDES * p_recdes, LOG_DATA
   int n_redo_crumbs = 0, data_copy_offset = 0;
   LOG_CRUMB redo_crumbs[HEAP_LOG_MVCC_REDISTRIBUTE_MAX_REDO_CRUMBS];
   MVCCID delid;
+  char packed_delid[OR_MVCCID_SIZE];
   MVCC_REC_HEADER mvcc_rec_header;
   HEAP_PAGE_VACUUM_STATUS vacuum_status;
 
@@ -35995,8 +36050,11 @@ heap_mvcc_log_redistribute (THREAD_ENTRY * thread_p, RECDES * p_recdes, LOG_DATA
       redo_crumbs[n_redo_crumbs].length = OR_INT_SIZE;
       redo_crumbs[n_redo_crumbs++].data = p_recdes->data;
 
+      /* Add the delete MVCCID in disk byte order; heap_rv_mvcc_redo_redistribute reads it with OR_GET_MVCCID. */
+      delid = MVCC_GET_DELID (&mvcc_rec_header);
+      OR_PUT_MVCCID (packed_delid, &delid);
       redo_crumbs[n_redo_crumbs].length = OR_MVCCID_SIZE;
-      redo_crumbs[n_redo_crumbs++].data = &delid;
+      redo_crumbs[n_redo_crumbs++].data = packed_delid;
 
       /* Set data copy offset after the record header */
       data_copy_offset = OR_HEADER_SIZE (p_recdes->data);
@@ -36027,9 +36085,12 @@ heap_rv_mvcc_redo_redistribute (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   RECDES recdes;
   int sp_success;
   MVCCID delid;
-  MVCC_REC_HEADER mvcc_rec_header;
+  /* The log does not carry the CHN; leave it as NULL_CHN instead of stack garbage. */
+  MVCC_REC_HEADER mvcc_rec_header = MVCC_REC_HEADER_INITIALIZER;
   INT16 record_type;
   bool vacuum_status_change = false;
+  /* recdes may point into this buffer until spage_insert_for_recovery, so it must live in the function scope. */
+  char data_buffer[IO_DEFAULT_PAGE_SIZE + OR_MVCC_MAX_HEADER_SIZE + MAX_ALIGNMENT];
 
   assert (rcv->pgptr != NULL);
 
@@ -36050,7 +36111,6 @@ heap_rv_mvcc_redo_redistribute (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
     }
   else
     {
-      char data_buffer[IO_DEFAULT_PAGE_SIZE + OR_MVCC_MAX_HEADER_SIZE + MAX_ALIGNMENT];
       int repid_and_flags, offset, record_flags, offset_size;
 
       offset = sizeof (record_type);
@@ -36062,6 +36122,8 @@ heap_rv_mvcc_redo_redistribute (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
       offset += OR_MVCCID_SIZE;
 
       record_flags = (char) ((repid_and_flags >> OR_RECORD_FLAG_SHIFT_BITS) & OR_RECORD_FLAG_MASK);
+
+      assert (record_flags & OR_MVCC_FLAG_VALID_DELID);
 
       if ((repid_and_flags & OR_OFFSET_SIZE_FLAG) == OR_OFFSET_SIZE_1BYTE)
 	{

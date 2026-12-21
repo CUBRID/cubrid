@@ -22055,6 +22055,12 @@ pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest
       PT_ERRORmf2 (parser, src, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO,
 		   pt_short_print (parser, src), pt_show_type_enum (desired_type));
     }
+  else if (err < 0 && PT_IS_LOBFILE_TYPE (desired_type) && ER_IS_ES_ERROR (err) && er_errid () == err)
+    {
+      /* the LOB file of the value could not be made (e.g. the LOB directory is missing): say why, not that the
+       * value cannot be coerced (CBRD-28899) */
+      PT_ERRORc (parser, src, er_msg ());
+    }
   else if (err < 0)
     {
       PT_ERRORmf2 (parser, src, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
