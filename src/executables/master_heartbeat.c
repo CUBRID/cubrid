@@ -91,6 +91,7 @@ struct hb_ping_targets
   int num_checked;		/* hosts[0] to hosts[num_checked - 1] have been checked */
   bool is_tcp_ping;
   int ping_timeout;
+  unsigned int config_version;	/* hb_Cluster->config_version when the hosts were copied */
 };
 
 /* the node and ping host lists of hb_Cluster, kept aside while a reload pings the new ping hosts */
@@ -1073,6 +1074,7 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
   int error, rv, i;
   int ping_try_count = 0;
   bool ping_success = false;
+  bool is_ping_copied = true;
   unsigned int failover_wait_time;
   HB_CLUSTER_JOB_ARG *clst_arg = (arg) ? &(arg->cluster_job_arg) : NULL;
   HB_PING_TARGETS targets;
@@ -1093,7 +1095,14 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
     }
   else
     {
-      if (hb_ping_targets_copy (&targets) == NO_ERROR)
+      if (hb_ping_targets_copy (&targets) != NO_ERROR)
+	{
+	  /* no host can be pinged, and this try tells nothing about the network: cancel the failover or the failback.
+	   * The score job starts the check again. */
+	  is_ping_copied = false;
+	  goto ping_check_cancel;
+	}
+      else
 	{
 	  /* a ping can take seconds: ping without the lock, so that this node keeps answering heartbeats */
 	  pthread_mutex_unlock (&hb_Cluster->lock);
@@ -1102,7 +1111,7 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 
 	  if (hb_ping_targets_store (&targets) == false)
 	    {
-	      /* a reload replaced the ping hosts while they were pinged: check the new ones, and do not count this try */
+	      /* a reload replaced the lists while the hosts were pinged: check the new ones, and do not count this try */
 	      hb_ping_targets_free (&targets);
 	      pthread_mutex_unlock (&hb_Cluster->lock);
 
@@ -1194,7 +1203,17 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 ping_check_cancel:
 /* if this node is a master, then failback is cancelled */
 
-  if (hb_Cluster->state == HB_NSTATE_MASTER)
+  if (is_ping_copied == false)
+    {
+      snprintf (hb_info_str, HB_INFO_STR_MAX, "%s Ping check could not copy the hosts registered in ha_ping_hosts",
+		(hb_Cluster->state == HB_NSTATE_MASTER) ? HA_FAILBACK_CANCEL_STRING : HA_FAILOVER_CANCEL_STRING);
+      MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+      if (hb_Cluster->state != HB_NSTATE_MASTER)
+	{
+	  hb_Cluster->state = HB_NSTATE_SLAVE;
+	}
+    }
+  else if (hb_Cluster->state == HB_NSTATE_MASTER)
     {
       if (ping_try_count == 0)
 	{
@@ -1559,6 +1578,7 @@ hb_ping_targets_copy (HB_PING_TARGETS * targets)
   memset (targets, 0, sizeof (*targets));
   targets->is_tcp_ping = hb_Cluster->is_tcp_ping;
   targets->ping_timeout = hb_Cluster->ping_timeout;
+  targets->config_version = hb_Cluster->config_version;
 
   if (hb_Cluster->num_ping_hosts <= 0 || hb_Cluster->ping_hosts == NULL)
     {
@@ -1651,11 +1671,13 @@ hb_ping_targets_check (HB_PING_TARGETS * targets, bool stop_at_success)
 
 /*
  * hb_ping_targets_store() - store the results of the checked hosts in the ping hosts of hb_Cluster
- *   return: false if the ping hosts of hb_Cluster are not the copied ones any more, and nothing was stored
+ *   return: false if the lists of hb_Cluster are not the ones the hosts were copied from, and nothing was stored
  *
  *   targets(in):
  *
- * NOTE: the caller holds hb_Cluster->lock. A reload may have replaced the ping hosts while they were pinged.
+ * NOTE: the caller holds hb_Cluster->lock. A reload may have replaced the lists while the hosts were pinged. The
+ *       results then belong to the old lists even when the new ping hosts have the same names: the old node list
+ *       marked other hosts useless, and the old timeout applied.
  */
 static bool
 hb_ping_targets_store (const HB_PING_TARGETS * targets)
@@ -1663,7 +1685,7 @@ hb_ping_targets_store (const HB_PING_TARGETS * targets)
   HB_PING_HOST_ENTRY *ping_host;
   int i;
 
-  if (hb_Cluster->is_tcp_ping != targets->is_tcp_ping)
+  if (hb_Cluster->config_version != targets->config_version || hb_Cluster->is_tcp_ping != targets->is_tcp_ping)
     {
       return false;
     }
@@ -1740,8 +1762,8 @@ hb_cluster_check_valid_ping_server (void)
  * hb_cluster_refresh_ping_hosts() - ping the ping hosts again for the ping host info of heartbeat status
  *   return: whether the PING check would be enabled by the results
  *
- * NOTE: the caller holds hb_Cluster->lock, which this releases while it pings and holds again on return. If the ping
- *       hosts were replaced or removed in between, it stores nothing and returns the current state of the check.
+ * NOTE: the caller holds hb_Cluster->lock, which this releases while it pings and holds again on return. If the lists
+ *       were replaced or removed in between, it stores nothing and returns the current state of the check.
  */
 static bool
 hb_cluster_refresh_ping_hosts (void)
@@ -1807,7 +1829,7 @@ hb_cluster_job_check_valid_ping_server (HB_JOB_ARG * arg)
 
   if (hb_ping_targets_store (&targets) == false)
     {
-      /* a reload replaced the ping hosts while they were pinged, and could not move this job forward: check the new
+      /* a reload replaced the lists while the hosts were pinged, and could not move this job forward: check the new
        * ones now */
       hb_ping_targets_free (&targets);
       check_interval = HB_JOB_TIMER_IMMEDIATELY;
@@ -5308,6 +5330,7 @@ hb_cluster_initialize (const char *nodes, const char *replicas)
   hb_Cluster->nodes = NULL;
 
   hb_Cluster->ping_hosts = NULL;
+  hb_Cluster->config_version = 0;
   hb_Cluster->ui_nodes = NULL;
   hb_Cluster->num_ui_nodes = 0;
 
@@ -6016,6 +6039,10 @@ hb_reload_config (void)
 	}
     }
 
+  /* a check that copied the replaced lists stores nothing, and checks again. The results of this reload were taken
+   * from the new lists */
+  hb_Cluster->config_version++;
+  targets.config_version = hb_Cluster->config_version;
   (void) hb_ping_targets_store (&targets);
 
   hb_cluster_job_set_expire_and_reorder (HB_CJOB_CHECK_VALID_PING_SERVER, HB_JOB_TIMER_IMMEDIATELY);
