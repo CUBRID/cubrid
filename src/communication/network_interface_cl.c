@@ -1576,7 +1576,11 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
       free_and_init (request);
     }
 
-  tm_Tran_rep_read_lock = lock_rr_tran;
+  /* the server fails the whole hint when it cannot take the repeatable read lock */
+  if (lock_rr_tran != NULL_LOCK && allfind == LC_CLASSNAME_EXIST)
+    {
+      tm_Tran_rep_read_lock = lock_rr_tran;
+    }
 
   return allfind;
 #else /* CS_MODE */
@@ -11928,6 +11932,11 @@ tran_lock_rep_read (LOCK lock_rr_tran)
   char *request, *reply, *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
 
+  if (lock_rr_tran == NULL_LOCK)
+    {
+      return NO_ERROR;
+    }
+
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -11940,6 +11949,11 @@ tran_lock_rep_read (LOCK lock_rr_tran)
   if (!req_error)
     {
       ptr = or_unpack_int (reply, &req_error);
+      if (req_error != NO_ERROR && er_errid () == ER_LK_UNILATERALLY_ABORTED)
+	{
+	  /* the server has rolled back the deadlock victim */
+	  (void) tran_abort_only_client (false);
+	}
     }
 
   if (req_error == NO_ERROR)

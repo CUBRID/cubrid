@@ -165,6 +165,7 @@ tran_cache_tran_settings (int tran_index, int lock_timeout, TRAN_ISOLATION tran_
   tm_Tran_isolation = tran_isolation;
   /* a new connection, or none: no transaction is left */
   tm_Tran_rollback_required_by = NO_ERROR;
+  tm_Tran_rep_read_lock = NULL_LOCK;
 
   /* This is a dirty, but quick, method by which we can flag that the database connection has been terminated. This
    * flag is used by the C API calls to determine if a database connection exists. */

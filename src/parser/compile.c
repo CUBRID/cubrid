@@ -469,7 +469,9 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
       break;
     default:
-      if (TM_TRAN_ISOLATION () >= TRAN_REPEATABLE_READ)
+      /* a transaction end or a savepoint reads nothing, so it must not wait for an ALTER that holds the lock */
+      if (TM_TRAN_ISOLATION () >= TRAN_REPEATABLE_READ && statement->node_type != PT_COMMIT_WORK
+	  && statement->node_type != PT_ROLLBACK_WORK && statement->node_type != PT_SAVEPOINT)
 	{
 	  if (TM_TRAN_REP_READ_LOCK () == NULL_LOCK)
 	    {
@@ -488,6 +490,7 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  if (tran_lock_rep_read (lock_rr_tran) != NO_ERROR)
 	    {
+	      PT_ERRORc (parser, statement, er_msg ());
 	      return NULL;
 	    }
 	}
