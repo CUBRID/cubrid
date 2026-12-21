@@ -3262,12 +3262,17 @@ db_use_bind_signature_plan (DB_SESSION * session, int count, DB_VALUE * values)
 static bool
 db_take_signature_plan (DB_SESSION * session, int count, const DB_VALUE * values, bool current_environment)
 {
-  for (DB_SESSION ** link = &session->signature_plans; *link != NULL; link = &(*link)->next)
+  DB_SESSION **link = &session->signature_plans;
+  while (*link != NULL)
     {
       DB_SESSION *plan = *link;
       if (current_environment && plan->compile_env_version != compile_env_version)
 	{
-	  /* compiled before a statement that may change how it compiles: the signature is compiled again */
+	  /* compiled before a statement that may change how it compiles: the signature is compiled again, and the
+	   * version only grows, so no later execution takes this one */
+	  *link = plan->next;
+	  plan->next = NULL;
+	  db_close_session_local (plan);
 	  continue;
 	}
       if (pt_host_vars_match_signature (plan->parser, count, values))
@@ -3286,6 +3291,7 @@ db_take_signature_plan (DB_SESSION * session, int count, const DB_VALUE * values
 	    }
 	  return true;
 	}
+      link = &plan->next;
     }
   return false;
 }
