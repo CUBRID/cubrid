@@ -60,6 +60,7 @@
 #include <iterator>
 #include <mutex>
 #include <set>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -69,6 +70,7 @@
 #include "object_representation_sr.h"
 #include "scope_exit.hpp"
 #include "vacuum.h"
+#include "vacuum_oos.hpp"
 #include "xserver_interface.h"
 
 #include "test_oos_server_common.hpp"
@@ -507,6 +509,33 @@ class OosRealVacuum : public ::testing::Test
       er_clear ();
       return err != NO_ERROR;
     }
+
+    /* Waits with an unconditional latch, so a busy page is not taken for an empty one. */
+    bool chunk_present (const OID &oid)
+    {
+      bool exists = false;
+      const int error = oos_chunk_exists (thread_p, oid, &exists);
+      er_clear ();
+      return error != NO_ERROR || exists;
+    }
+
+    /* Takes the free space of the header page, which also stores rows, so that a relocated row moves elsewhere. */
+    void fill_header_page ()
+    {
+      VPID header_vpid = { hfid.hpgid, hfid.vfid.volid };
+      PGBUF_WATCHER header_watcher;
+      PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &hfid);
+      ASSERT_EQ (pgbuf_ordered_fix (thread_p, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher), NO_ERROR);
+      RECDES filler_rec {};
+      ASSERT_EQ (build_plain_heap_recdes (DB_ALIGN (spage_get_free_space (thread_p, header_watcher.pgptr) - 256,
+					  INT_ALIGNMENT), filler_rec), NO_ERROR);
+      test_oos_utils::auto_freed_recdes_ptr defer_filler (&filler_rec, recdes_free_data_area);
+      HEAP_OPERATION_CONTEXT ctx;
+      heap_create_insert_context (&ctx, &hfid, &class_oid, &filler_rec, &scan_cache);
+      ASSERT_EQ (heap_insert_logical (thread_p, &ctx, &header_watcher), NO_ERROR);
+      ASSERT_EQ (ctx.res_oid.pageid, hfid.hpgid);
+      commit_current_tran ();
+    }
 };
 
 // ============================================================================
@@ -924,7 +953,7 @@ TEST_F (OosRealVacuum, PreDropTransactionUpdateInNewHeapIsReclaimed)
   HFID dropped_hfid;
   ASSERT_EQ (xheap_create (thread_p, &dropped_hfid, &class_oid, false), NO_ERROR);
   commit_current_tran ();
-  ASSERT_EQ (xheap_destroy_newly_created (thread_p, &dropped_hfid, &class_oid, false), NO_ERROR);
+  ASSERT_EQ (xheap_destroy_newly_created (thread_p, &dropped_hfid, &class_oid), NO_ERROR);
   commit_current_tran ();
 
   bool t_records_skipped = false;
@@ -1208,6 +1237,9 @@ insert_id_vacuumed (const OID &oid)
 // until the vacuum worker queues on it, then checks that the last page is free and that the real
 // allocator finishes.
 // ============================================================================
+static int slot_record_type (const OID &oid);
+static bool row_removed (int record_type);
+
 TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
 {
   RECDES oos_rec {};
@@ -1227,13 +1259,29 @@ TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
   HEAP_OPERATION_CONTEXT insert_ctx;
   heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &heap_rec, &scan_cache);
   ASSERT_EQ (heap_insert_logical (thread_p, &insert_ctx, &last_watcher), NO_ERROR);
-  const OID heap_oid = insert_ctx.res_oid;
+  OID heap_oid = insert_ctx.res_oid;
   ASSERT_EQ (heap_oid.pageid, last_vpid.pageid);
   ASSERT_EQ (heap_oid.volid, last_vpid.volid);
-  VACUUM_LOG_BLOCKID insert_block = current_log_blockid ();
+
+  /* Keep a second live row on last_vpid so deleting heap_oid does not deallocate the page. */
+  PGBUF_WATCHER anchor_watcher;
+  PGBUF_INIT_WATCHER (&anchor_watcher, PGBUF_ORDERED_HEAP_NORMAL, &hfid);
+  ASSERT_EQ (pgbuf_ordered_fix (thread_p, &last_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &anchor_watcher), NO_ERROR);
+  RECDES anchor_rec {};
+  ASSERT_EQ (build_plain_heap_recdes (64, anchor_rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_anchor (&anchor_rec, recdes_free_data_area);
+  HEAP_OPERATION_CONTEXT anchor_ctx;
+  heap_create_insert_context (&anchor_ctx, &hfid, &class_oid, &anchor_rec, &scan_cache);
+  ASSERT_EQ (heap_insert_logical (thread_p, &anchor_ctx, &anchor_watcher), NO_ERROR);
+  ASSERT_EQ (anchor_ctx.res_oid.pageid, last_vpid.pageid);
   commit_current_tran ();
 
-  /* Take the header before the insert's log block closes, so vacuum cannot reach the row first. */
+  /* Delete the OOS row so vacuum reaches VACUUM_RECORD_REMOVE and needs the OOS VFID from the heap header. */
+  ASSERT_EQ (heap_delete_mvcc (hfid, class_oid, scan_cache, heap_oid), NO_ERROR);
+  VACUUM_LOG_BLOCKID delete_block = current_log_blockid ();
+  commit_current_tran ();
+
+  /* Take the header before the delete's log block closes, so vacuum cannot reach the row first. */
   VPID header_vpid;
   header_vpid.volid = hfid.vfid.volid;
   header_vpid.pageid = hfid.hpgid;
@@ -1241,11 +1289,11 @@ TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
   PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &hfid);
   ASSERT_EQ (pgbuf_ordered_fix (thread_p, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher), NO_ERROR);
 
-  /* Ending a transaction requires that it hold no pages, so close the insert's log block with OOS
+  /* Ending a transaction requires that it hold no pages, so close the delete's log block with OOS
    * inserts, which are not MVCC operations, and with the log flush a commit would do. Vacuum skips
    * blocks near the end of the flushed log. */
   bool log_advanced = true;
-  for (int guard = 0; log_advanced && current_log_blockid () <= insert_block + 1; guard++)
+  for (int guard = 0; log_advanced && current_log_blockid () <= delete_block + 1; guard++)
     {
       OID filler_oid = OID_INITIALIZER;
       log_advanced = guard < 20000
@@ -1282,16 +1330,17 @@ TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
   pgbuf_ordered_unfix (thread_p, &header_watcher);
   commit_current_tran ();
 
-  ASSERT_TRUE (log_advanced) << "OOS filler failed to close the insert's log block";
+  ASSERT_TRUE (log_advanced) << "OOS filler failed to close the delete's log block";
   ASSERT_TRUE (vacuum_waits_for_header) << "vacuum never queued on the heap header";
   EXPECT_TRUE (last_page_free)
       << "vacuum held the last heap page while it waited for the heap header; an allocator holding the header "
       "would wait for that page until the latch timeout";
   EXPECT_TRUE (!last_page_free || allocation_finished) << "heap_alloc_new_pages failed while vacuum waited";
 
-  EXPECT_TRUE (wait_for_vacuum ([&heap_oid] { return insert_id_vacuumed (heap_oid); }, 60))
-      << "vacuum did not finish the row after the header was released";
-  EXPECT_FALSE (oos_unreadable (oos_oid)) << "vacuum of a live row lost its OOS value";
+  EXPECT_TRUE (wait_for_vacuum ([&heap_oid] { return row_removed (slot_record_type (heap_oid)); }, 60))
+      << "vacuum did not remove the deleted row after the header was released";
+  EXPECT_TRUE (wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 60))
+      << "vacuum did not reclaim the deleted row's OOS value after the header was released";
 }
 
 /* Record type in the row's slot. REC_UNKNOWN means the slot is gone, and -1 means the page cannot be fixed. */
@@ -1312,9 +1361,9 @@ slot_record_type (const OID &oid)
   return type;
 }
 
-/* Page of the forward record a REC_RELOCATION slot points to, or NULL_PAGEID. */
-static PAGEID
-forward_page_of (const OID &oid)
+/* OID of the forward record a REC_RELOCATION slot points to, or the null OID. */
+static OID
+forward_oid_of (const OID &oid)
 {
   VPID vpid;
   VPID_GET_FROM_OID (&vpid, &oid);
@@ -1322,7 +1371,7 @@ forward_page_of (const OID &oid)
   if (page == NULL)
     {
       er_clear ();
-      return NULL_PAGEID;
+      return oid_Null_oid;
     }
   OID forward_oid = OID_INITIALIZER;
   RECDES forward_recdes;
@@ -1330,7 +1379,14 @@ forward_page_of (const OID &oid)
   forward_recdes.area_size = sizeof (forward_oid);
   const bool copied = spage_get_record (thread_p, page, oid.slotid, &forward_recdes, COPY) == S_SUCCESS;
   pgbuf_unfix_and_init (thread_p, page);
-  return copied ? forward_oid.pageid : NULL_PAGEID;
+  return copied ? forward_oid : oid_Null_oid;
+}
+
+/* Page of the forward record a REC_RELOCATION slot points to, or NULL_PAGEID. */
+static PAGEID
+forward_page_of (const OID &oid)
+{
+  return forward_oid_of (oid).pageid;
 }
 
 static bool
@@ -1657,24 +1713,6 @@ class OosRealVacuumHeaderHeld : public OosRealVacuum
       heap_create_insert_context (&anchor_ctx, &hfid, &class_oid, &anchor_rec, &scan_cache);
       ASSERT_EQ (heap_insert_logical (thread_p, &anchor_ctx, &anchor_watcher), NO_ERROR);
       ASSERT_EQ (anchor_ctx.res_oid.pageid, home_vpid.pageid);
-      commit_current_tran ();
-    }
-
-    /* Takes the free space of the header page, which also stores rows, so that a relocated row moves elsewhere. */
-    void fill_header_page ()
-    {
-      VPID header_vpid = { hfid.hpgid, hfid.vfid.volid };
-      PGBUF_WATCHER header_watcher;
-      PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &hfid);
-      ASSERT_EQ (pgbuf_ordered_fix (thread_p, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher), NO_ERROR);
-      RECDES filler_rec {};
-      ASSERT_EQ (build_plain_heap_recdes (DB_ALIGN (spage_get_free_space (thread_p, header_watcher.pgptr) - 256,
-					  INT_ALIGNMENT), filler_rec), NO_ERROR);
-      test_oos_utils::auto_freed_recdes_ptr defer_filler (&filler_rec, recdes_free_data_area);
-      HEAP_OPERATION_CONTEXT ctx;
-      heap_create_insert_context (&ctx, &hfid, &class_oid, &filler_rec, &scan_cache);
-      ASSERT_EQ (heap_insert_logical (thread_p, &ctx, &header_watcher), NO_ERROR);
-      ASSERT_EQ (ctx.res_oid.pageid, hfid.hpgid);
       commit_current_tran ();
     }
 
@@ -2555,15 +2593,6 @@ class OosRealVacuumReclaimFault : public OosRealVacuumUpdateNotify
       return oids;
     }
 
-    /* Waits with an unconditional latch, so a busy page is not taken for an empty one. */
-    bool chunk_present (const OID &oid)
-    {
-      bool exists = false;
-      const int error = oos_chunk_exists (thread_p, oid, &exists);
-      er_clear ();
-      return error != NO_ERROR || exists;
-    }
-
     bool all_chunks_gone (const std::vector<OID> &chunks)
     {
       for (const OID &oid : chunks)
@@ -2638,6 +2667,30 @@ TEST_F (OosRealVacuumReclaimFault, PageLatchTimeoutDefersTheBlockAndTheRerunFini
   EXPECT_TRUE (reclaimed) << "the rerun did not finish the dropped chain";
   expect_value (new_oos_oid, 2 * bridge_oos_get_max_chunk_size_within_page () + 101,
 		"the new version's chain must survive");
+}
+
+TEST_F (OosRealVacuumHeaderHeld, LiveOosRowInsidVacuumDoesNotWaitForHeldHeapHeader)
+{
+  OID oos_oid = OID_INITIALIZER;
+  OID heap_oid = OID_INITIALIZER;
+  insert_row_on_new_page (false, heap_oid, oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+  ASSERT_NE (heap_oid.pageid, hfid.hpgid);
+  const VACUUM_LOG_BLOCKID insert_block = current_log_blockid ();
+
+  const int deferrals_before = deferrals ();
+  PGBUF_WATCHER header_watcher;
+  ASSERT_TRUE (hold_header_and_close_blocks (header_watcher, insert_block));
+
+  /* Live OOS row only needs VACUUM_RECORD_DELETE_INSID_PREV_VER; vacuum must not look up OOS VFID
+   * on the held heap header or defer the block. */
+  const bool vacuumed = wait_for_vacuum ([&heap_oid] { return insert_id_vacuumed (heap_oid); }, 60);
+  const int deferrals_while_held = deferrals () - deferrals_before;
+  release_header (header_watcher);
+
+  EXPECT_TRUE (vacuumed) << "live OOS row insert-id vacuum was blocked by the held heap header";
+  EXPECT_EQ (deferrals_while_held, 0) << "vacuum tried to look up the OOS file for INSID_PREV_VER";
+  EXPECT_FALSE (oos_unreadable (oos_oid));
 }
 
 TEST_F (OosRealVacuumReclaimFault, OtherReclaimFailureStillStopsTheServer)
@@ -3002,6 +3055,283 @@ TEST_F (OosRealVacuumReclaimHoldReusable, HomePageRemovedWhileTheReclaimRunsEnds
   (void) heap_scancache_end (thread_p, &filler_cache);
   (void) xheap_destroy (thread_p, &filler_hfid, &class_oid);
   commit_current_tran ();
+}
+
+// ============================================================================
+// TC-R18: A failure to log the reclaim intent of a relocated row rolls vacuum's removal back without losing a row
+//
+// Vacuum removes REC_NEWHOME, then logs the row's OOS chains as a reclaim intent. When the intent cannot be logged,
+// the sysop aborts and puts REC_NEWHOME back into its slot. Until CBRD-27858 vacuum had released the forward page by
+// then, so an INSERT could take the vacuumed slot and the abort met an occupied slot. A unit-test hook holds the
+// vacuum worker before it logs the intent, and fault injection 800002 (FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL) fails
+// it, while the test thread inserts a row into the forward page.
+// ============================================================================
+class OosRealVacuumIntentFail : public OosRealVacuum
+{
+  protected:
+    /* How far the INSERT of the test thread got. The vacuum worker reads it in the hook. */
+    enum insert_progress
+    {
+      INSERT_NOT_STARTED,
+      INSERT_FIXING_PAGE,
+      INSERT_DONE
+    };
+
+    static OID target_oid;		/* the row whose removal the hook holds; set before the hook is armed */
+    static THREAD_ENTRY *insert_thread;
+    static std::atomic<int> progress;
+    static std::atomic<int> intent_calls;	/* for target_oid, each run of its log block makes one */
+    static std::atomic<bool> hold_ended;
+    static std::atomic<bool> insert_waited;
+    static std::atomic<bool> cancelled;
+
+    HFID filler_hfid;			/* rows that move the log forward; they must not fill the forward page */
+    HEAP_SCANCACHE filler_cache;
+
+    /* Holds the first removal of target_oid until the INSERT waits for the forward page or is done, at most 20
+     * seconds so that a failed case still ends within the ctest timeout. */
+    static void hold_intent (THREAD_ENTRY *worker_thread_p, const OID *owner_oid)
+    {
+      if (!OID_EQ (owner_oid, &target_oid) || ++intent_calls > 1)
+	{
+	  return;
+	}
+      /* A log block that another case left behind may have used up the failure of this worker. */
+      FI_RESET (worker_thread_p, FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL);
+
+      const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (20);
+      while (std::chrono::steady_clock::now () < deadline && !cancelled && progress != INSERT_DONE)
+	{
+	  /* The INSERT thread changes resume_status under its entry lock. */
+	  thread_lock_entry (insert_thread);
+	  const bool waiting = insert_thread->resume_status == THREAD_PGBUF_SUSPENDED;
+	  thread_unlock_entry (insert_thread);
+	  if (progress == INSERT_FIXING_PAGE && waiting)
+	    {
+	      insert_waited = true;
+	      break;
+	    }
+	  std::this_thread::sleep_for (std::chrono::milliseconds (5));
+	}
+      hold_ended = true;
+    }
+
+    void SetUp () override
+    {
+      HFID_SET_NULL (&filler_hfid);
+#if defined (NDEBUG)
+      HFID_SET_NULL (&hfid);
+      GTEST_SKIP () << "release builds have no fault injection";
+#else
+      OosRealVacuum::SetUp ();
+      ASSERT_FALSE (HasFatalFailure ());
+      ASSERT_TRUE (FI_INSERTED (FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL))
+	  << "set CUBRID_FAULT_INJECTION_IDS=" << FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL;
+      ASSERT_EQ (xheap_create (thread_p, &filler_hfid, &class_oid, false), NO_ERROR);
+      commit_current_tran ();
+      start_heap_scan_cache (filler_hfid, class_oid, filler_cache);
+
+      insert_thread = thread_p;
+      progress = INSERT_NOT_STARTED;
+      intent_calls = 0;
+      hold_ended = false;
+      insert_waited = false;
+      cancelled = false;
+#endif
+    }
+
+    void TearDown () override
+    {
+#if !defined (NDEBUG)
+      cancelled = true;
+      vacuum_oos_test_set_reclaim_intent_hook (NULL);
+      if (!HFID_IS_NULL (&filler_hfid))
+	{
+	  (void) heap_scancache_end (thread_p, &filler_cache);
+	  (void) xheap_destroy (thread_p, &filler_hfid, &class_oid);
+	  (void) xtran_server_commit (thread_p, false);
+	}
+      OosRealVacuum::TearDown ();
+#endif
+    }
+
+    /* Grows the row past the free space of its page, which moves it to a forward page, and gives it a new OOS value.
+     * Returns once vacuum has finished the UPDATE, so the only reclaim left is the one of a later DELETE. */
+    void relocate_row (OID &heap_oid, const OID &old_oos_oid, const std::string &payload, OID &oos_oid_out,
+		       OID &forward_oid_out)
+    {
+      RECDES oos_rec {};
+      ASSERT_EQ (test_oos_utils::from_string_into_recdes (payload, oos_rec), NO_ERROR);
+      test_oos_utils::auto_freed_recdes_ptr defer_oos (&oos_rec, recdes_free_data_area);
+      ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, oos_rec, oos_oid_out), NO_ERROR);
+      RECDES grown_rec {};
+      ASSERT_EQ (build_heap_recdes_with_oos ({oos_oid_out}, { (INT64) oos_rec.length}, grown_rec, 2048), NO_ERROR);
+      test_oos_utils::auto_freed_recdes_ptr defer_grown (&grown_rec, recdes_free_data_area);
+      ASSERT_EQ (heap_update_mvcc (hfid, class_oid, scan_cache, heap_oid, grown_rec), NO_ERROR);
+      const VACUUM_LOG_BLOCKID update_block = current_log_blockid ();
+      commit_current_tran ();
+
+      ASSERT_EQ (slot_record_type (heap_oid), (int) REC_RELOCATION);
+      forward_oid_out = forward_oid_of (heap_oid);
+      ASSERT_FALSE (OID_ISNULL (&forward_oid_out));
+      ASSERT_NE (forward_oid_out.pageid, heap_oid.pageid);
+
+      close_log_block_containing (filler_hfid, class_oid, filler_cache, update_block);
+      ASSERT_TRUE (wait_for_vacuum ([this, &old_oos_oid, &forward_oid_out]
+      {
+	return oos_unreadable (old_oos_oid) && insert_id_vacuumed (forward_oid_out);
+      }, 30)) << "vacuum did not finish the UPDATE that relocated the row";
+    }
+
+    /* Type and bytes of the record in the slot. */
+    static std::pair<int, std::string> slot_contents (PAGE_PTR page, PGSLOTID slotid)
+    {
+      RECDES rec {};
+      SPAGE_SLOT *slot = spage_get_slot (page, slotid);
+      const int type = slot != NULL ? (int) slot->record_type : (int) REC_UNKNOWN;
+      if (row_removed (type) || spage_get_record (thread_p, page, slotid, &rec, PEEK) != S_SUCCESS)
+	{
+	  return { type, std::string () };
+	}
+      return { type, std::string (rec.data, rec.length) };
+    }
+
+    /* The same for a page the caller does not hold. With conditional set it does not wait for the page, so a caller
+     * that holds another page cannot deadlock; it retries for 2 seconds. Type -1 means the page stayed busy. */
+    static std::pair<int, std::string> slot_contents (const OID &oid, bool conditional)
+    {
+      VPID vpid;
+      VPID_GET_FROM_OID (&vpid, &oid);
+      const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (2);
+      do
+	{
+	  PAGE_PTR page = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_READ,
+				     conditional ? PGBUF_CONDITIONAL_LATCH : PGBUF_UNCONDITIONAL_LATCH);
+	  if (page != NULL)
+	    {
+	      std::pair<int, std::string> contents = slot_contents (page, oid.slotid);
+	      pgbuf_unfix_and_init (thread_p, page);
+	      return contents;
+	    }
+	  er_clear ();
+	  std::this_thread::sleep_for (std::chrono::milliseconds (5));
+	}
+      while (std::chrono::steady_clock::now () < deadline);
+      return { -1, std::string () };
+    }
+
+    bool oos_value_is (const OID &oos_oid, const std::string &payload)
+    {
+      RECDES expected {}, out {};
+      if (test_oos_utils::from_string_into_recdes (payload, expected) != NO_ERROR)
+	{
+	  return false;
+	}
+      const bool same = test_oos_utils::oos_read_with_alloc (thread_p, oos_oid, out) == NO_ERROR
+			&& out.length == expected.length && std::memcmp (out.data, expected.data, out.length) == 0;
+      recdes_free_data_area (&expected);
+      if (out.data != nullptr)
+	{
+	  recdes_free_data_area (&out);
+	}
+      er_clear ();
+      return same;
+    }
+};
+
+OID OosRealVacuumIntentFail::target_oid = OID_INITIALIZER;
+THREAD_ENTRY *OosRealVacuumIntentFail::insert_thread = NULL;
+std::atomic<int> OosRealVacuumIntentFail::progress { OosRealVacuumIntentFail::INSERT_NOT_STARTED };
+std::atomic<int> OosRealVacuumIntentFail::intent_calls { 0 };
+std::atomic<bool> OosRealVacuumIntentFail::hold_ended { false };
+std::atomic<bool> OosRealVacuumIntentFail::insert_waited { false };
+std::atomic<bool> OosRealVacuumIntentFail::cancelled { false };
+
+TEST_F (OosRealVacuumIntentFail, InsertWaitsForTheAbortAndBothRowsSurviveIt)
+{
+  const std::string payload = test_oos_utils::make_repeated_pattern_string (
+				      3 * bridge_oos_get_max_chunk_size_within_page ());
+  OID heap_oid = OID_INITIALIZER, old_oos_oid = OID_INITIALIZER;
+  insert_row_with_oos (test_oos_utils::make_repeated_pattern_string (4096), heap_oid, old_oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+  ASSERT_EQ (heap_oid.pageid, hfid.hpgid);
+  fill_header_page ();
+  ASSERT_FALSE (HasFatalFailure ());
+  OID oos_oid = OID_INITIALIZER, forward_oid = OID_INITIALIZER;
+  relocate_row (heap_oid, old_oos_oid, payload, oos_oid, forward_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+
+  target_oid = heap_oid;
+  vacuum_oos_test_set_reclaim_intent_hook (hold_intent);
+  ASSERT_EQ (heap_delete_mvcc (hfid, class_oid, scan_cache, heap_oid), NO_ERROR);
+  const VACUUM_LOG_BLOCKID delete_block = current_log_blockid ();
+  commit_current_tran ();
+  /* vacuum cannot reach the row before its log block closes */
+  const auto deleted_home = slot_contents (heap_oid, false);
+  const auto deleted_forward = slot_contents (forward_oid, false);
+  ASSERT_EQ (deleted_home.first, (int) REC_RELOCATION);
+  ASSERT_EQ (deleted_forward.first, (int) REC_NEWHOME);
+  close_log_block_containing (filler_hfid, class_oid, filler_cache, delete_block);
+  ASSERT_FALSE (HasFatalFailure ());
+  ASSERT_TRUE (wait_for_vacuum ([] { return intent_calls > 0; }, 30))
+      << "vacuum never reached the reclaim intent of the deleted row";
+
+  /* An INSERT into the forward page. No expectation may end the case while it holds the page. */
+  RECDES new_rec {};
+  ASSERT_EQ (build_plain_heap_recdes (256, new_rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_new (&new_rec, recdes_free_data_area);
+  VPID forward_vpid;
+  VPID_GET_FROM_OID (&forward_vpid, &forward_oid);
+  PGBUF_WATCHER forward_watcher;
+  PGBUF_INIT_WATCHER (&forward_watcher, PGBUF_ORDERED_HEAP_NORMAL, &hfid);
+  progress = INSERT_FIXING_PAGE;
+  ASSERT_EQ (pgbuf_ordered_fix (thread_p, &forward_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &forward_watcher), NO_ERROR);
+
+  /* The latch also keeps the rerun of the log block from removing the row. The rerun starts 1 second after the abort
+   * and holds the home page while it waits for this latch. If this thread stalled that long, the home record cannot be
+   * read here, so the case goes on without that check. */
+  EXPECT_TRUE (hold_ended) << "the forward page was free while the removal of the row could still be rolled back";
+  EXPECT_EQ (slot_contents (forward_watcher.pgptr, forward_oid.slotid), deleted_forward)
+      << "the abort did not restore the forward record";
+  const auto restored_home = slot_contents (heap_oid, true);
+  if (restored_home.first != -1)
+    {
+      EXPECT_EQ (restored_home, deleted_home) << "the abort did not restore the home record";
+    }
+  else
+    {
+      std::cout << "the home page stayed busy: its restored record is not checked in this run" << std::endl;
+    }
+  EXPECT_TRUE (oos_value_is (oos_oid, payload)) << "the aborted removal lost the row's OOS value";
+
+  HEAP_OPERATION_CONTEXT insert_ctx;
+  heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &new_rec, &scan_cache);
+  const int insert_error = heap_insert_logical (thread_p, &insert_ctx, &forward_watcher);
+  const OID new_oid = insert_ctx.res_oid;
+  if (forward_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &forward_watcher);
+    }
+  commit_current_tran ();
+  EXPECT_EQ (insert_error, NO_ERROR);
+  EXPECT_EQ (new_oid.pageid, forward_oid.pageid) << "the INSERT did not use the forward page";
+  EXPECT_NE (new_oid.slotid, forward_oid.slotid) << "the INSERT took the slot that the abort restores";
+  const auto new_row = slot_contents (new_oid, false);
+  EXPECT_EQ (new_row.first, (int) REC_HOME);
+  /* Last, because a vacuum that released the page early aborts into the INSERT's slot now, which stops a debug
+   * server. */
+  progress = INSERT_DONE;
+
+  /* The reclaim deletes the head chunk last, so the whole chain is gone once the head is. */
+  EXPECT_TRUE (wait_for_vacuum ([this, &oos_oid, &heap_oid]
+  {
+    return !chunk_present (oos_oid) && row_removed (slot_record_type (heap_oid));
+  }, 30)) << "the rerun of the log block did not remove the row";
+  EXPECT_TRUE (insert_waited) << "the INSERT never waited for the forward page";
+  EXPECT_GE (intent_calls, 2) << "the first run logged the intent, so nothing was rolled back";
+  EXPECT_TRUE (row_removed (slot_record_type (forward_oid))) << "the rerun left the forward record";
+  EXPECT_EQ (oos_live_recs (), 0) << "the rerun left chunks of the chain";
+  EXPECT_EQ (slot_contents (new_oid, false), new_row) << "the rerun changed the inserted row";
 }
 
 // ============================================================================

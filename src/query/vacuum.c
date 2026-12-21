@@ -733,7 +733,7 @@ static int vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID 
 static void vacuum_heap_hold_error (int error_code, int *held_error);
 static bool vacuum_heap_skip_failed_page (THREAD_ENTRY * thread_p, int error_code, int *held_error);
 static int vacuum_heap_pop_held_error (int error_code, int held_error);
-static int vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
+static int vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, MVCCID threshold_mvccid);
 static int vacuum_heap_prepare_oos_vfid (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, bool * pages_released);
 static int vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
 static int vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
@@ -1927,7 +1927,7 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
       helper.crt_slotid = heap_objects[obj_index].oid.slotid;
 
       /* Prepare record for vacuum (get all required pages, info and MVCC header). */
-      error_code = vacuum_heap_prepare_record (thread_p, &helper);
+      error_code = vacuum_heap_prepare_record (thread_p, &helper, threshold_mvccid);
       if (error_code != NO_ERROR)
 	{
 	  vacuum_er_log_error (VACUUM_ER_LOG_HEAP,
@@ -1953,8 +1953,7 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 	case REC_HOME:
 	case REC_BIGONE:
 
-	  /* Check if record can be vacuumed. */
-	  helper.can_vacuum = mvcc_satisfies_vacuum (thread_p, &helper.mvcc_header, threshold_mvccid);
+	  /* can_vacuum was evaluated during prepare_record (before any OOS VFID lookup). */
 	  if (helper.can_vacuum == VACUUM_RECORD_REMOVE)
 	    {
 	      /* Record has been deleted and it can be removed. */
@@ -2166,7 +2165,7 @@ end:
  * helper (in)	 : Vacuum heap helper.
  */
 static int
-vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper)
+vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, MVCCID threshold_mvccid)
 {
   SPAGE_SLOT *slotp;		/* Slot at helper->crt_slotid or NULL. */
   VPID forward_vpid;		/* Forward page VPID. */
@@ -2183,6 +2182,8 @@ vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper
   assert (helper->crt_slotid > 0);
 
 retry_prepare:
+
+  helper->can_vacuum = VACUUM_RECORD_CANNOT_VACUUM;
 
   /* Get slot. */
   slotp = spage_get_slot (helper->home_page, helper->crt_slotid);
@@ -2300,7 +2301,9 @@ retry_prepare:
 	  return error_code;
 	}
 
-      if (!oos_header_waited)
+      /* Check whether the record needs REMOVE before looking up the OOS file. */
+      helper->can_vacuum = mvcc_satisfies_vacuum (thread_p, &helper->mvcc_header, threshold_mvccid);
+      if (helper->can_vacuum == VACUUM_RECORD_REMOVE && !oos_header_waited)
 	{
 	  error_code = vacuum_heap_prepare_oos_vfid (thread_p, helper, &oos_header_waited);
 	  if (error_code != NO_ERROR)
@@ -2393,6 +2396,7 @@ retry_prepare:
 			       "Failed to get MVCC header from overflow page %d|%d.", VPID_AS_ARGS (&forward_vpid));
 	  return error_code;
 	}
+      helper->can_vacuum = mvcc_satisfies_vacuum (thread_p, &helper->mvcc_header, threshold_mvccid);
       break;
 
     case REC_HOME:
@@ -2422,7 +2426,9 @@ retry_prepare:
 	  return ER_FAILED;
 	}
 
-      if (!oos_header_waited)
+      /* Check whether the record needs REMOVE before looking up the OOS file. */
+      helper->can_vacuum = mvcc_satisfies_vacuum (thread_p, &helper->mvcc_header, threshold_mvccid);
+      if (helper->can_vacuum == VACUUM_RECORD_REMOVE && !oos_header_waited)
 	{
 	  error_code = vacuum_heap_prepare_oos_vfid (thread_p, helper, &oos_header_waited);
 	  if (error_code != NO_ERROR)
