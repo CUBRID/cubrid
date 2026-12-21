@@ -4106,6 +4106,31 @@ qo_is_index_iss_scan (QO_PLAN * plan)
 }
 
 /*
+ * qo_iss_hint_direction () - the scan direction an INDEX_SS_ASC or INDEX_SS_DESC hint gives an index skip scan
+ *   return: PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC or PT_HINT_NONE
+ *   plan(in): QO_PLAN
+ */
+PT_HINT_ENUM
+qo_iss_hint_direction (QO_PLAN * plan)
+{
+  PT_HINT_ENUM direction;
+
+  if (plan == NULL || plan->plan_type != QO_PLANTYPE_SCAN || !qo_is_index_iss_scan (plan))
+    {
+      return PT_HINT_NONE;
+    }
+
+  direction = QO_NODE_HINT (plan->plan_un.scan.node) & (PT_HINT_INDEX_SS_ASC | PT_HINT_INDEX_SS_DESC);
+  if (direction != PT_HINT_INDEX_SS_ASC && direction != PT_HINT_INDEX_SS_DESC)
+    {
+      /* both or neither */
+      return PT_HINT_NONE;
+    }
+
+  return direction;
+}
+
+/*
  * qo_is_index_loose_scan () - check the plan info for loose index scan
  *   return: true/false
  *   plan(in): QO_PLAN

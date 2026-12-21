@@ -70,6 +70,7 @@ namespace parallel_scan
 	cs.bitmap_fetches = scan_id->scan_stats.bitmap_heap_fetches;
 	cs.bitmap_ioreads = scan_id->scan_stats.bitmap_heap_ioreads;
 	cs.bitmap_pages = scan_id->scan_stats.bitmap_heap_pages;
+	cs.iss_skips = scan_id->scan_stats.iss_skips;
 	cs.index_skip_scan = scan_id->scan_stats.index_skip_scan;
 	cs.loose_index_scan = scan_id->scan_stats.loose_index_scan;
 	cs.need_count_only = scan_id->s.isid.need_count_only;
@@ -145,6 +146,7 @@ namespace parallel_scan
 	  {
 	    bitmap_time = stat.bitmap_time;
 	  }
+	scan_stats->iss_skips += stat.iss_skips;
 	scan_stats->index_skip_scan = scan_stats->index_skip_scan || stat.index_skip_scan;
 	scan_stats->loose_index_scan = scan_stats->loose_index_scan || stat.loose_index_scan;
       }
@@ -255,6 +257,7 @@ namespace parallel_scan
 	      {
 		bitmap_time = trace_handler.m_stats[i].bitmap_time;
 	      }
+	    m_stats_last.iss_skips += trace_handler.m_stats[i].iss_skips;
 	    m_stats_last.index_skip_scan = m_stats_last.index_skip_scan || trace_handler.m_stats[i].index_skip_scan;
 	    m_stats_last.loose_index_scan = m_stats_last.loose_index_scan || trace_handler.m_stats[i].loose_index_scan;
 	    m_stats_last.need_count_only = m_stats_last.need_count_only || trace_handler.m_stats[i].need_count_only;
@@ -295,6 +298,7 @@ namespace parallel_scan
 	    m_stats[i].bitmap_fetches += trace_handler.m_stats[i].bitmap_fetches;
 	    m_stats[i].bitmap_ioreads += trace_handler.m_stats[i].bitmap_ioreads;
 	    m_stats[i].bitmap_pages += trace_handler.m_stats[i].bitmap_pages;
+	    m_stats[i].iss_skips += trace_handler.m_stats[i].iss_skips;
 	    m_stats[i].index_skip_scan = m_stats[i].index_skip_scan || trace_handler.m_stats[i].index_skip_scan;
 	    m_stats[i].loose_index_scan = m_stats[i].loose_index_scan || trace_handler.m_stats[i].loose_index_scan;
 	    m_stats[i].need_count_only = m_stats[i].need_count_only || trace_handler.m_stats[i].need_count_only;
@@ -317,6 +321,7 @@ namespace parallel_scan
 	      {
 		bitmap_time = trace_handler.m_stats[i].bitmap_time;
 	      }
+	    m_stats_last.iss_skips += trace_handler.m_stats[i].iss_skips;
 	    m_stats_last.index_skip_scan = m_stats_last.index_skip_scan || trace_handler.m_stats[i].index_skip_scan;
 	    m_stats_last.loose_index_scan = m_stats_last.loose_index_scan || trace_handler.m_stats[i].loose_index_scan;
 	    m_stats_last.need_count_only = m_stats_last.need_count_only || trace_handler.m_stats[i].need_count_only;
@@ -352,6 +357,7 @@ namespace parallel_scan
 	partition_stats->bitmap_heap_ioreads += m_stats_last.bitmap_ioreads;
 	partition_stats->bitmap_heap_pages += m_stats_last.bitmap_pages;
 	partition_stats->multi_range_opt = partition_stats->multi_range_opt || m_stats_last.multi_range_opt;
+	partition_stats->iss_skips += m_stats_last.iss_skips;
 	partition_stats->index_skip_scan = partition_stats->index_skip_scan || m_stats_last.index_skip_scan;
 	partition_stats->loose_index_scan = partition_stats->loose_index_scan || m_stats_last.loose_index_scan;
       }

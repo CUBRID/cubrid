@@ -58,6 +58,7 @@ namespace parallel_scan
     UINT64 bitmap_fetches;
     UINT64 bitmap_ioreads;
     UINT64 bitmap_pages;
+    UINT64 iss_skips;
     bool index_skip_scan;
     bool loose_index_scan;
     bool need_count_only;

@@ -2115,6 +2115,8 @@ mq_substitute_spec_in_method_and_hints (PARSER_CONTEXT * parser, PT_NODE * node,
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.use_nl, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.use_idx, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ss, info);
+      MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ss_asc, info);
+      MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ss_desc, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ls, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.use_merge, info);
       break;
@@ -8702,6 +8704,12 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
 
   derived->info.query.q.select.index_ss = agg_sel->info.query.q.select.index_ss;
   agg_sel->info.query.q.select.index_ss = NULL;
+
+  derived->info.query.q.select.index_ss_asc = agg_sel->info.query.q.select.index_ss_asc;
+  agg_sel->info.query.q.select.index_ss_asc = NULL;
+
+  derived->info.query.q.select.index_ss_desc = agg_sel->info.query.q.select.index_ss_desc;
+  agg_sel->info.query.q.select.index_ss_desc = NULL;
 
   derived->info.query.q.select.index_ls = agg_sel->info.query.q.select.index_ls;
   agg_sel->info.query.q.select.index_ls = NULL;
@@ -19037,12 +19045,14 @@ mq_copy_view_error_msgs (PARSER_CONTEXT * parser, PARSER_CONTEXT * query_cache)
 static void
 mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_NODE * src_query)
 {
-  bool is_index_ss, is_index_ls, is_use_hash, is_no_use_hash;
+  bool is_index_ss, is_index_ss_asc, is_index_ss_desc, is_index_ls, is_use_hash, is_no_use_hash;
   PT_HINT_ENUM src_hint;
 
   if (dest_query->node_type == PT_SELECT)
     {
       is_index_ss = dest_query->info.query.q.select.hint & PT_HINT_INDEX_SS;
+      is_index_ss_asc = dest_query->info.query.q.select.hint & PT_HINT_INDEX_SS_ASC;
+      is_index_ss_desc = dest_query->info.query.q.select.hint & PT_HINT_INDEX_SS_DESC;
       is_index_ls = dest_query->info.query.q.select.hint & PT_HINT_INDEX_LS;
 
       /* src_query can be the cached definition of a view, which later uses of the view read again. Hints are dropped
@@ -19084,6 +19094,20 @@ mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_NODE * src_q
 	  dest_query->info.query.q.select.index_ss =
 	    parser_append_node (parser_copy_tree_list (parser, src_query->info.query.q.select.index_ss),
 				dest_query->info.query.q.select.index_ss);
+	}
+
+      if (!is_index_ss_asc || dest_query->info.query.q.select.index_ss_asc != NULL)
+	{
+	  dest_query->info.query.q.select.index_ss_asc =
+	    parser_append_node (parser_copy_tree_list (parser, src_query->info.query.q.select.index_ss_asc),
+				dest_query->info.query.q.select.index_ss_asc);
+	}
+
+      if (!is_index_ss_desc || dest_query->info.query.q.select.index_ss_desc != NULL)
+	{
+	  dest_query->info.query.q.select.index_ss_desc =
+	    parser_append_node (parser_copy_tree_list (parser, src_query->info.query.q.select.index_ss_desc),
+				dest_query->info.query.q.select.index_ss_desc);
 	}
 
       if (!is_index_ls || dest_query->info.query.q.select.index_ls != NULL)

@@ -676,6 +676,7 @@ struct scan_stats
   UINT64 bitmap_heap_ioreads;
   UINT64 bitmap_heap_pages;	/* recorded pages it read */
   UINT64 read_ahead_pages;	/* heap pages named to the OS ahead of their lookups, by the scan or the batched join */
+  UINT64 iss_skips;		/* index skip scan: the first column values it went to, one descent each */
   bool multi_range_opt;
   bool index_skip_scan;
   bool loose_index_scan;

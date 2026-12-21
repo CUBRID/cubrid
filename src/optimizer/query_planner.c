@@ -518,6 +518,8 @@ static bool qo_groupby_skip_runs_parallel (QO_PLAN * scan);
 static PT_NODE *qo_check_order_bound_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static bool qo_query_reads_list_in_order (QO_ENV * env);
 static bool qo_check_orderby_skip_descending (QO_PLAN * plan);
+static PT_HINT_ENUM qo_plan_order_iss_direction (QO_PLAN * plan);
+static int qo_set_iss_hint_direction (QO_PLAN * plan, void *arg);
 static bool qo_check_skip_term (QO_ENV * env, BITSET visited_segs, QO_TERM * term, BITSET * visited_terms,
 				BITSET * cur_visited_terms);
 static bool qo_check_groupby_skip_descending (QO_PLAN * plan, PT_NODE * list);
@@ -2524,7 +2526,8 @@ qo_top_plan_new (QO_PLAN * plan)
 		}
 	      else
 		{
-		  groupby_skip = pt_sort_spec_cover_groupby (parser, group_sort_list, group_by, tree);
+		  groupby_skip = (qo_plan_order_iss_direction (plan) != PT_HINT_INDEX_SS_DESC
+				  && pt_sort_spec_cover_groupby (parser, group_sort_list, group_by, tree));
 
 		  /* if index plan and can't skip group by, we search that maybe a descending scan can be used. */
 		  if (qo_is_interesting_order_scan (plan) && !groupby_skip)
@@ -2638,7 +2641,8 @@ qo_top_plan_new (QO_PLAN * plan)
 		      else if (!is_index_w_prefix && !tree->info.query.q.select.connect_by
 			       && !pt_has_analytic (parser, tree))
 			{
-			  orderby_skip = pt_sort_spec_cover (plan->iscan_sort_list, order_by);
+			  orderby_skip = (qo_plan_order_iss_direction (plan) != PT_HINT_INDEX_SS_DESC
+					  && pt_sort_spec_cover (plan->iscan_sort_list, order_by));
 
 			  /* try using a reverse scan; not under a merge join that reads an index scan in ascending order */
 			  if (!orderby_skip && !qo_plan_has_sorted_mjoin_input (plan))
@@ -3662,7 +3666,8 @@ qo_iscan_sort_segs (QO_PLAN * plan, int *seg_idxs, int max)
 
   if (!qo_index_keeps_asc_key_order (env, node, index_entryp) || qo_is_index_loose_scan (plan)
       || plan->multi_range_opt_use == PLAN_MULTI_RANGE_OPT_USE
-      || !bitset_is_empty (&(plan->plan_un.scan.multi_col_range_segs)))
+      || !bitset_is_empty (&(plan->plan_un.scan.multi_col_range_segs))
+      || qo_iss_hint_direction (plan) == PT_HINT_INDEX_SS_DESC)
     {
       return 0;
     }
@@ -7522,7 +7527,7 @@ qo_plan_is_groupby_skip_candidate (QO_PLAN * plan)
     }
 
   /* ascending only: qo_top_plan_new () tries a descending scan for a plan that is a scan itself, not for a join */
-  if (!is_index_w_prefix)
+  if (!is_index_w_prefix && qo_plan_order_iss_direction (plan) != PT_HINT_INDEX_SS_DESC)
     {
       groupby_skip = pt_sort_spec_cover_groupby (parser, group_sort_list, group_by, tree);
     }
@@ -16929,6 +16934,7 @@ qo_finalize_best_plan (QO_PLANNER * planner, QO_PLAN * plan)
       qo_set_use_desc (plan);
     }
   qo_set_sort_limit_use_desc (plan);
+  (void) qo_walk_plan_tree (plan, qo_set_iss_hint_direction, NULL);
 
   tree = QO_ENV_PT_TREE (planner->env);
   assert (tree != NULL);
@@ -20822,6 +20828,63 @@ qo_order_by_skip_plans_cmp (QO_PLAN * a, QO_PLAN * b)
 }
 
 /*
+ * qo_plan_order_iss_direction () - the direction an INDEX_SS_ASC or INDEX_SS_DESC hint fixes for the scan whose key
+ *				    order the plan returns its rows in
+ *   return: PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC or PT_HINT_NONE
+ *   plan(in): a plan
+ *
+ * Note: follows the plan down to its scan as qo_plan_compute_iscan_sort_list () does. A skip of the ORDER BY or the
+ *	 GROUP BY must not need the other direction.
+ */
+static PT_HINT_ENUM
+qo_plan_order_iss_direction (QO_PLAN * plan)
+{
+  while (plan != NULL && plan->plan_type != QO_PLANTYPE_SCAN)
+    {
+      switch (plan->plan_type)
+	{
+	case QO_PLANTYPE_FOLLOW:
+	  plan = plan->plan_un.follow.head;
+	  break;
+
+	case QO_PLANTYPE_JOIN:
+	  plan = (plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN) ? NULL : plan->plan_un.join.outer;
+	  break;
+
+	case QO_PLANTYPE_SORT:
+	  plan = plan->plan_un.sort.subplan;
+	  break;
+
+	default:
+	  plan = NULL;
+	  break;
+	}
+    }
+
+  return qo_iss_hint_direction (plan);
+}
+
+/*
+ * qo_set_iss_hint_direction () - qo_walk_plan_tree () function that turns an index skip scan the way its
+ *				  INDEX_SS_ASC or INDEX_SS_DESC hint asks
+ *   return: NO_ERROR
+ *   plan(in): a scan of the chosen plan
+ *   arg(in): not used
+ */
+static int
+qo_set_iss_hint_direction (QO_PLAN * plan, void *arg)
+{
+  PT_HINT_ENUM direction = qo_iss_hint_direction (plan);
+
+  if (direction != PT_HINT_NONE)
+    {
+      plan->plan_un.scan.index->head->use_descending = (direction == PT_HINT_INDEX_SS_DESC);
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * qo_check_orderby_skip_descending - checks whether an index plan will
  *	    skip order by if its columns changes their direction.
  *   return:  true or false
@@ -20858,7 +20921,8 @@ qo_check_orderby_skip_descending (QO_PLAN * plan)
       return false;
     }
 
-  if (tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC)
+  if ((tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC)
+      || qo_plan_order_iss_direction (plan) == PT_HINT_INDEX_SS_ASC)
     {
       return false;
     }
@@ -21035,7 +21099,8 @@ qo_check_groupby_skip_descending (QO_PLAN * plan, PT_NODE * list)
       return false;
     }
 
-  if (tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC)
+  if ((tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC)
+      || qo_plan_order_iss_direction (plan) == PT_HINT_INDEX_SS_ASC)
     {
       return false;
     }
@@ -21479,7 +21544,8 @@ qo_plan_is_orderby_skip_candidate (QO_PLAN * plan)
       goto cleanup;
     }
 
-  is_orderby_skip = pt_sort_spec_cover (plan->iscan_sort_list, order_by);
+  is_orderby_skip = (qo_plan_order_iss_direction (plan) != PT_HINT_INDEX_SS_DESC
+		     && pt_sort_spec_cover (plan->iscan_sort_list, order_by));
   if (!is_orderby_skip)
     {
       /* verify descending */
@@ -21723,6 +21789,11 @@ qo_plan_scan_print_json (QO_PLAN * plan)
       if (!natural_desc_index && (QO_ENV_PT_TREE (plan->info->env)->info.query.q.select.hint & PT_HINT_USE_IDX_DESC))
 	{
 	  trace_json_object_set_new (scan, "desc_index forced", trace_json_true ());
+	}
+
+      if (qo_is_index_iss_scan (plan))
+	{
+	  trace_json_object_set_new (scan, "iss", trace_json_true ());
 	}
 
       if (qo_is_index_loose_scan (plan))
@@ -22086,6 +22157,12 @@ qo_plan_scan_print_text (FILE * fp, QO_PLAN * plan, int indent)
       if (!natural_desc_index && (QO_ENV_PT_TREE (plan->info->env)->info.query.q.select.hint & PT_HINT_USE_IDX_DESC))
 	{
 	  fprintf (fp, "%sdesc_index forced: true", first ? "" : ", ");
+	  first = false;
+	}
+
+      if (qo_is_index_iss_scan (plan))
+	{
+	  fprintf (fp, "%siss: true", first ? "" : ", ");
 	  first = false;
 	}
 

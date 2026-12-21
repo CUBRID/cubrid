@@ -5669,6 +5669,18 @@ add_hint (QO_ENV * env, PT_NODE * tree)
     {
       add_hint_args (env, tree->info.query.q.select.index_ss, PT_HINT_INDEX_SS);
     }
+  /* USE_DESC_IDX and NO_DESC_IDX turn every index scan of the block (pt_gen_optimized_plan ()): with either of them
+   * the direction hints only make the tables skip scan candidates */
+  if (hint & PT_HINT_INDEX_SS_ASC)
+    {
+      add_hint_args (env, tree->info.query.q.select.index_ss_asc,
+		     (hint & (PT_HINT_USE_IDX_DESC | PT_HINT_NO_IDX_DESC)) ? PT_HINT_INDEX_SS : PT_HINT_INDEX_SS_ASC);
+    }
+  if (hint & PT_HINT_INDEX_SS_DESC)
+    {
+      add_hint_args (env, tree->info.query.q.select.index_ss_desc,
+		     (hint & (PT_HINT_USE_IDX_DESC | PT_HINT_NO_IDX_DESC)) ? PT_HINT_INDEX_SS : PT_HINT_INDEX_SS_DESC);
+    }
   if (hint & PT_HINT_INDEX_LS)
     {
       add_hint_args (env, tree->info.query.q.select.index_ls, PT_HINT_INDEX_LS);
@@ -9476,7 +9488,7 @@ qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
 
   /* check hint */
   if ((tree->info.query.q.select.hint & PT_HINT_NO_INDEX_SS)
-      || !(tree->info.query.q.select.hint & PT_HINT_INDEX_SS) || !(QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS))
+      || !(tree->info.query.q.select.hint & PT_HINT_INDEX_SS_ANY) || !(QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS_ANY))
     {
       return false;
     }

@@ -1381,6 +1381,9 @@ typedef UINT64 PT_HINT_ENUM;
 								 * even with row_snapshot_max_rows=0 (CBRD-27478) */
 #define  PT_HINT_NO_ROW_SNAPSHOT		(1ULL << 49)	/* do not read them (CBRD-27478) */
 #define  PT_HINT_NO_PUSH_GROUP_BY		(1ULL << 50)	/* do not group tables before the join (CBRD-28183) */
+#define  PT_HINT_INDEX_SS_ASC			(1ULL << 51)	/* enable index skip scan, ascending */
+#define  PT_HINT_INDEX_SS_DESC			(1ULL << 52)	/* enable index skip scan, descending */
+#define  PT_HINT_INDEX_SS_ANY			(PT_HINT_INDEX_SS | PT_HINT_INDEX_SS_ASC | PT_HINT_INDEX_SS_DESC)
 
 /* Codes for error messages */
 typedef enum
@@ -2381,6 +2384,9 @@ struct pt_delete_info
   PT_NODE *use_merge_hint;	/* USE_MERGE hint's arguments (PT_NAME list) */
   PT_NODE *no_use_hash_hint;	/* NO_USE_HASH hint's arguments (PT_NAME list) */
   PT_NODE *use_hash_hint;	/* USE_HASH hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_hint;	/* INDEX_SS hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_asc_hint;	/* INDEX_SS_ASC hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_desc_hint;	/* INDEX_SS_DESC hint's arguments (PT_NAME list) */
   PT_NODE *limit;		/* PT_VALUE limit clause parameter */
   PT_NODE *del_stmt_list;	/* list of DELETE statements after split */
   BIND_WATCH_STATE *bind_watch;	/* bind-value watch state (see pt_query_info.bind_watch) */
@@ -3136,6 +3142,8 @@ struct pt_select_info
   PT_NODE *use_nl;		/* PT_NAME (list) */
   PT_NODE *use_idx;		/* PT_NAME (list) */
   PT_NODE *index_ss;		/* PT_NAME (list) */
+  PT_NODE *index_ss_asc;	/* PT_NAME (list) */
+  PT_NODE *index_ss_desc;	/* PT_NAME (list) */
   PT_NODE *index_ls;		/* PT_NAME (list) */
   PT_NODE *use_merge;		/* PT_NAME (list) */
   PT_NODE *no_use_hash;		/* PT_NAME (list) */
@@ -3362,6 +3370,9 @@ struct pt_update_info
   PT_NODE *use_merge_hint;	/* USE_MERGE hint's arguments (PT_NAME list) */
   PT_NODE *no_use_hash_hint;	/* NO_USE_HASH hint's arguments (PT_NAME list) */
   PT_NODE *use_hash_hint;	/* USE_HASH hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_hint;	/* INDEX_SS hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_asc_hint;	/* INDEX_SS_ASC hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_desc_hint;	/* INDEX_SS_DESC hint's arguments (PT_NAME list) */
   PT_NODE *limit;		/* PT_VALUE limit clause parameter */
   PT_NODE *order_by;		/* PT_EXPR (list) */
   PT_NODE *orderby_for;		/* PT_EXPR */

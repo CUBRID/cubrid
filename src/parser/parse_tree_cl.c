@@ -379,6 +379,8 @@ static PARSER_VARCHAR *pt_print_create_user (PARSER_CONTEXT * parser, PT_NODE * 
 static PARSER_VARCHAR *pt_print_data_default (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_datatype (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_delete (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_append_index_ss_hints (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_HINT_ENUM hint,
+						 PT_NODE * ss_list, PT_NODE * asc_list, PT_NODE * desc_list);
 static PARSER_VARCHAR *pt_print_difference (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_dot (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_drop_index (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -9539,6 +9541,9 @@ pt_apply_delete (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.delete_.use_merge_hint, arg);
   PT_APPLY_WALK (parser, p->info.delete_.no_use_hash_hint, arg);
   PT_APPLY_WALK (parser, p->info.delete_.use_hash_hint, arg);
+  PT_APPLY_WALK (parser, p->info.delete_.index_ss_hint, arg);
+  PT_APPLY_WALK (parser, p->info.delete_.index_ss_asc_hint, arg);
+  PT_APPLY_WALK (parser, p->info.delete_.index_ss_desc_hint, arg);
   PT_APPLY_WALK (parser, p->info.delete_.limit, arg);
 
   return p;
@@ -9554,6 +9559,53 @@ pt_init_delete (PT_NODE * p)
 {
   p->info.delete_.hint = PT_HINT_NONE;
   return p;
+}
+
+/*
+ * pt_append_index_ss_hints () - print the index skip scan hints of a statement
+ *   return: q with the hints appended
+ *   parser(in): parser context
+ *   q(in/out): the hint string printed so far
+ *   hint(in): hint flags of the statement
+ *   ss_list(in): tables of INDEX_SS
+ *   asc_list(in): tables of INDEX_SS_ASC
+ *   desc_list(in): tables of INDEX_SS_DESC
+ */
+static PARSER_VARCHAR *
+pt_append_index_ss_hints (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_HINT_ENUM hint, PT_NODE * ss_list,
+			  PT_NODE * asc_list, PT_NODE * desc_list)
+{
+  const PT_HINT_ENUM ss_hints[] = { PT_HINT_INDEX_SS, PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC };
+  const char *ss_names[] = { "INDEX_SS", "INDEX_SS_ASC", "INDEX_SS_DESC" };
+  PT_NODE *ss_lists[] = { ss_list, asc_list, desc_list };
+  int i;
+
+  if (hint & PT_HINT_NO_INDEX_SS)
+    {
+      return pt_append_nulstring (parser, q, "NO_INDEX_SS ");
+    }
+
+  for (i = 0; i < 3; i++)
+    {
+      if (!(hint & ss_hints[i]))
+	{
+	  continue;
+	}
+
+      q = pt_append_nulstring (parser, q, ss_names[i]);
+      if (ss_lists[i] != NULL)
+	{
+	  q = pt_append_nulstring (parser, q, "(");
+	  q = pt_append_varchar (parser, q, pt_print_bytes_l (parser, ss_lists[i]));
+	  q = pt_append_nulstring (parser, q, ") ");
+	}
+      else
+	{
+	  q = pt_append_nulstring (parser, q, " ");
+	}
+    }
+
+  return q;
 }
 
 /*
@@ -9711,6 +9763,9 @@ pt_print_delete (PARSER_CONTEXT * parser, PT_NODE * p)
 	      q = pt_append_nulstring (parser, q, " ");
 	    }
 	}
+
+      q = pt_append_index_ss_hints (parser, q, p->info.delete_.hint, p->info.delete_.index_ss_hint,
+				    p->info.delete_.index_ss_asc_hint, p->info.delete_.index_ss_desc_hint);
 
       if (p->info.delete_.hint & PT_HINT_USE_IDX_DESC)
 	{
@@ -15861,6 +15916,8 @@ pt_apply_select (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.query.q.select.use_nl, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.use_idx, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.index_ss, arg);
+  PT_APPLY_WALK (parser, p->info.query.q.select.index_ss_asc, arg);
+  PT_APPLY_WALK (parser, p->info.query.q.select.index_ss_desc, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.index_ls, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.use_merge, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.no_use_hash, arg);
@@ -16084,25 +16141,8 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 		}
 	    }
 
-	  if (p->info.query.q.select.hint & PT_HINT_NO_INDEX_SS)
-	    {
-	      q = pt_append_nulstring (parser, q, "NO_INDEX_SS ");
-	    }
-	  else if (p->info.query.q.select.hint & PT_HINT_INDEX_SS)
-	    {
-	      q = pt_append_nulstring (parser, q, "INDEX_SS");
-	      if (p->info.query.q.select.index_ss)
-		{
-		  r1 = pt_print_bytes_l (parser, p->info.query.q.select.index_ss);
-		  q = pt_append_nulstring (parser, q, "(");
-		  q = pt_append_varchar (parser, q, r1);
-		  q = pt_append_nulstring (parser, q, ") ");
-		}
-	      else
-		{
-		  q = pt_append_nulstring (parser, q, " ");
-		}
-	    }
+	  q = pt_append_index_ss_hints (parser, q, p->info.query.q.select.hint, p->info.query.q.select.index_ss,
+					p->info.query.q.select.index_ss_asc, p->info.query.q.select.index_ss_desc);
 
 #if 0
 	  if (p->info.query.q.select.hint & PT_HINT_Y)
@@ -16312,7 +16352,7 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 	  else if (p->info.query.q.select.hint & PT_HINT_INDEX_LS)
 	    {
 	      if ((p->info.query.q.select.hint & PT_HINT_NO_INDEX_SS)
-		  || !(p->info.query.q.select.hint & PT_HINT_INDEX_SS))
+		  || !(p->info.query.q.select.hint & PT_HINT_INDEX_SS_ANY))
 		{		/* skip scan is disabled */
 		  q = pt_append_nulstring (parser, q, "INDEX_LS");
 		  if (p->info.query.q.select.index_ls)
@@ -17441,6 +17481,9 @@ pt_apply_update (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.update.use_merge_hint, arg);
   PT_APPLY_WALK (parser, p->info.update.no_use_hash_hint, arg);
   PT_APPLY_WALK (parser, p->info.update.use_hash_hint, arg);
+  PT_APPLY_WALK (parser, p->info.update.index_ss_hint, arg);
+  PT_APPLY_WALK (parser, p->info.update.index_ss_asc_hint, arg);
+  PT_APPLY_WALK (parser, p->info.update.index_ss_desc_hint, arg);
   PT_APPLY_WALK (parser, p->info.update.limit, arg);
 
   return p;
@@ -17647,6 +17690,9 @@ pt_print_update (PARSER_CONTEXT * parser, PT_NODE * p)
 	      b = pt_append_nulstring (parser, b, " ");
 	    }
 	}
+
+      b = pt_append_index_ss_hints (parser, b, p->info.update.hint, p->info.update.index_ss_hint,
+				    p->info.update.index_ss_asc_hint, p->info.update.index_ss_desc_hint);
 
       if (p->info.update.hint & PT_HINT_USE_IDX_DESC)
 	{
