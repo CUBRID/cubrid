@@ -473,6 +473,13 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
 	    {
 	      return false;
 	    }
+
+	  /* the item guard tests the item on rows the subquery WHERE and its joins have yet to drop: IS NULL on a column
+	   * cannot fail there, an expression could (a conversion error the subquery never raises) */
+	  if (info->item_nullable && item->node_type != PT_NAME)
+	    {
+	      return false;
+	    }
 	}
 
       new_expr = parser_new_node (parser, PT_EXPR);
