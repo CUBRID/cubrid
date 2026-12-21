@@ -286,7 +286,10 @@
   \
   /* password proof for a client login or user switch, appended likewise */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_CHALLENGE) \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE) \
+  \
+  /* what the cached XASL of an XASL_ID writes, for a stored procedure inside a SQL statement, appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_QM_QUERY_GET_STMT_INFO)
 
 enum net_server_request
 {

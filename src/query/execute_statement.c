@@ -91,6 +91,7 @@
 #include "dbtype.h"
 #include "crypt_opfunc.h"
 #include "method_callback.hpp"
+#include "sp_context_rules.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -206,7 +207,9 @@ static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, P
 			       const char **savepoint_name, int *row_count_ptr);
 static void init_compile_context (PARSER_CONTEXT * parser);
 
-static int do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd);
+static int do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd,
+			       const PT_NODE * write_stmt);
+static const PT_NODE *do_get_select_write_spec (const PT_NODE * write_stmt, bool * write_cascades);
 
 static int get_dblink_password_encrypt (const char *passwd, DB_VALUE * encrypt_val, bool is_external);
 static int get_dblink_password_decrypt (const char *passwd_cipher, DB_VALUE * decrypt_val);
@@ -3082,6 +3085,8 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   RESERVED_CLASS_INFO_LIST reserved_cls_info = { NULL, 0 };
   OID *reserved_oid = NULL;
+  sp_frame_guard dblink_dml_frame (statement != NULL && statement->flag.has_sp_call
+				   && PT_IS_DBLINK_DML_QUERY (statement), parser, statement);
 
   /* save old read fetch instance version */
   read_fetch_instance_version = TM_TRAN_READ_FETCH_VERSION ();
@@ -3334,7 +3339,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	case PT_DIFFERENCE:
 	case PT_INTERSECTION:
 	case PT_SELECT:
-	  error = do_select (parser, statement);
+	  error = do_select (parser, statement, NULL);
 	  break;
 
 	case PT_TRUNCATE:
@@ -3789,6 +3794,8 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   RESERVED_CLASS_INFO_LIST reserved_cls_info = { NULL, 0 };
   OID *reserved_oid = NULL;
+  sp_frame_guard dblink_dml_frame (statement->flag.has_sp_call && PT_IS_DBLINK_DML_QUERY (statement), parser,
+				   statement);
 
   assert (parser->query_id == NULL_QUERY_ID);
   /* save old read fetch instance version */
@@ -7370,7 +7377,7 @@ get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * co
 	  AU_ENABLE (parser->au_save);
 
 	  assert (parser->query_id == NULL_QUERY_ID);
-	  if (do_select_for_ins_upd (parser, statement) < NO_ERROR)
+	  if (do_select_for_ins_upd (parser, statement, NULL) < NO_ERROR)
 	    {
 	      /* query failed, an error has already been set */
 	      statement = NULL;
@@ -7662,6 +7669,8 @@ update_object_by_oid (PARSER_CONTEXT * parser, PT_NODE * statement, UPDATE_TYPE 
       PT_INTERNAL_ERROR (parser, "update");
       return ER_GENERIC_ERROR;
     }
+
+  sp_frame_guard frame_guard (statement->flag.has_sp_call, parser, statement);
 
   /* fetch classes that will be updated */
   node = statement->info.update.spec;
@@ -8190,6 +8199,8 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
   bool has_delete, should_delete = false;
   bool client_check_serializable_conflict = false;
 
+  sp_frame_guard frame_guard (statement != NULL && statement->flag.has_sp_call, parser, statement);
+
   if (list_id == NULL || statement == NULL)
     {
       er_set (ER_ERROR_SEVERITY, __FILE__, __LINE__, ER_REGU_SYSTEM, 0);
@@ -8415,6 +8426,7 @@ update_class_attributes (PARSER_CONTEXT * parser, PT_NODE * statement)
   CLIENT_UPDATE_INFO *assigns = NULL, *assign = NULL;
   CLIENT_UPDATE_CLASS_INFO *cls_info = NULL, *cls = NULL;
   DB_VALUE *dbvals = NULL;
+  sp_frame_guard frame_guard (statement->flag.has_sp_call, parser, statement);
 
   assignments =
     statement->node_type == PT_MERGE ? statement->info.merge.update.assignment : statement->info.update.assignment;
@@ -8458,6 +8470,11 @@ update_class_attributes (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  cls = &cls_info[idx];
 
 	  otemplate = dbt_edit_object (cls->spec->info.spec.flat_entity_list->info.name.db_object);
+	  if (otemplate == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      break;
+	    }
 	  for (assign = cls->first_assign; assign != NULL && error == NO_ERROR; assign = assign->next)
 	    {
 	      error = dbt_put_internal (otemplate, assign->upd_col_name->info.name.original, assign->db_val);
@@ -9918,7 +9935,7 @@ select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE 
 	  AU_ENABLE (parser->au_save);
 
 	  assert (parser->query_id == NULL_QUERY_ID);
-	  if (do_select (parser, statement) < NO_ERROR)
+	  if (do_select (parser, statement, NULL) < NO_ERROR)
 	    {
 	      /* query failed, an error has already been set */
 	      statement = NULL;
@@ -10048,6 +10065,8 @@ delete_list_by_oids (PARSER_CONTEXT * parser, PT_NODE * statement, QFILE_LIST_ID
       return NO_ERROR;
     }
 
+  sp_frame_guard frame_guard (statement->flag.has_sp_call, parser, statement);
+
   assert (parser->query_id != NULL_QUERY_ID);
   assert (parser->query_id == list_id->query_id);
 
@@ -10110,6 +10129,7 @@ delete_list_by_oids (PARSER_CONTEXT * parser, PT_NODE * statement, QFILE_LIST_ID
     }
 
   cursor_id.query_id = parser->query_id;
+
   cursor_status = cursor_next_tuple (&cursor_id);
 
   while ((error >= NO_ERROR) && cursor_status == DB_CURSOR_SUCCESS)
@@ -12113,6 +12133,7 @@ do_create_odku_stmt (PARSER_CONTEXT * parser, PT_NODE * insert)
     }
   update->info.update.assignment = insert->info.insert.odku_assignments;
   update->info.update.spec = insert->info.insert.spec;
+  update->flag.has_sp_call = insert->flag.has_sp_call;
 
   if (insert->info.insert.where != NULL)
     {
@@ -12641,6 +12662,8 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 	    }
 	}
 
+      sp_frame_guard frame_guard (statement->flag.has_sp_call, parser, statement);
+
       error = do_evaluate_insert_values (parser, statement);
       if (error != NO_ERROR)
 	{
@@ -13103,6 +13126,8 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	}
     }
 
+  sp_frame_guard frame_guard (statement->node_type == PT_INSERT && statement->flag.has_sp_call, parser, statement);
+
   switch (qry->node_type)
     {
     default:			/* preconditions not met */
@@ -13146,7 +13171,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	  /* execute the subquery */
 	  query_id_self = parser->query_id;
 	  parser->query_id = NULL_QUERY_ID;
-	  error = do_select (parser, qry);
+	  error = do_select (parser, qry, statement);
 	  if (error < NO_ERROR || qry->etc == NULL)
 	    {
 	      parser->query_id = query_id_self;
@@ -14294,14 +14319,15 @@ do_call_method (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   return: Error code
  *   parser(in/out): Parser context
  *   statement(in/out): A statement to do
+ *   write_stmt(in): the INSERT or MERGE that writes the results, or NULL
  *
  * Note: Side effects can exist at returned result through application extern
  */
 
 int
-do_select (PARSER_CONTEXT * parser, PT_NODE * statement)
+do_select (PARSER_CONTEXT * parser, PT_NODE * statement, const PT_NODE * write_stmt)
 {
-  return do_select_internal (parser, statement, false);
+  return do_select_internal (parser, statement, false, write_stmt);
 }
 
 /*
@@ -14309,13 +14335,43 @@ do_select (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   return: Error code
  *   parser(in/out): Parser context
  *   statement(in/out): A statement to do
+ *   write_stmt(in): the INSERT or MERGE that writes the results, or NULL
  *
  * Note: Side effects can exist at returned result through application extern
  */
 int
-do_select_for_ins_upd (PARSER_CONTEXT * parser, PT_NODE * statement)
+do_select_for_ins_upd (PARSER_CONTEXT * parser, PT_NODE * statement, const PT_NODE * write_stmt)
 {
-  return do_select_internal (parser, statement, true);
+  return do_select_internal (parser, statement, true, write_stmt);
+}
+
+/*
+ * do_get_select_write_spec () - the class an INSERT or MERGE writes with the results of its SELECT
+ *   return: the spec of the class, or NULL
+ *   write_stmt(in): the INSERT or MERGE, or NULL
+ *   write_cascades(out): whether the write updates or deletes rows
+ */
+static const PT_NODE *
+do_get_select_write_spec (const PT_NODE * write_stmt, bool * write_cascades)
+{
+  *write_cascades = false;
+
+  if (write_stmt == NULL)
+    {
+      return NULL;
+    }
+
+  *write_cascades = sp_stmt_may_cascade (write_stmt);
+  switch (write_stmt->node_type)
+    {
+    case PT_INSERT:
+      return write_stmt->info.insert.spec;
+    case PT_MERGE:
+      return write_stmt->info.merge.into;
+    default:
+      assert (false);
+      return NULL;
+    }
 }
 
 /*
@@ -14324,12 +14380,15 @@ do_select_for_ins_upd (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   parser(in/out): Parser context
  *   statement(in/out): A statement to do
  *   for_inst_upd: check insert/update statement
+ *   write_stmt(in): the INSERT or MERGE that writes the results, or NULL
  *
  * Note: Side effects can exist at returned result through application extern
  */
 static int
-do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd)
+do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd, const PT_NODE * write_stmt)
 {
+  bool write_cascades = false;
+  const PT_NODE *write_spec = do_get_select_write_spec (write_stmt, &write_cascades);
   int error;
   XASL_NODE *xasl = NULL;
   QFILE_LIST_ID *list_id = NULL;
@@ -14387,6 +14446,24 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 
   if (xasl && !pt_has_error (parser))
     {
+      if (write_spec != NULL)
+	{
+	  for (PT_NODE * name = write_spec->info.spec.flat_entity_list; name != NULL; name = name->next)
+	    {
+	      OID *class_oid = (name->info.name.db_object != NULL) ? ws_identifier (name->info.name.db_object) : NULL;
+
+	      if (class_oid != NULL && pt_add_write_class_oids (xasl, class_oid, 1) != NO_ERROR)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  break;
+		}
+	    }
+	  if (write_cascades)
+	    {
+	      xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
+	    }
+	}
+
       if (for_ins_upd)
 	{
 	  if (xasl->outptr_list)
@@ -16578,7 +16655,15 @@ do_scope (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      error = do_statement (parser, stmt->info.trigger_action.expression);
 	    }
 #else
-	  error = do_statement (parser, stmt->info.trigger_action.expression);
+	  {
+	    const bool in_trigger = (sp_In_trigger_depth > 0);
+	    sp_frame_guard frame_guard (statement->flag.has_sp_call
+					|| stmt->info.trigger_action.expression->flag.has_sp_call, parser,
+					statement, in_trigger);
+	    sp_trigger_call_guard call_guard (in_trigger && PT_IS_SP (stmt->info.trigger_action.expression));
+
+	    error = do_statement (parser, stmt->info.trigger_action.expression);
+	  }
 #endif
 	  /* Do not reset do_Trigger_involved here. This is intention. */
 	  break;
@@ -17033,6 +17118,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   int result = 0;
   bool insert_only = false;
   PT_NODE *copy_assigns, *save_assigns;
+  sp_frame_guard merge_frame (statement->flag.has_sp_call, parser, statement);
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -17204,7 +17290,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  query_id_self = parser->query_id;
 	  parser->query_id = NULL_QUERY_ID;
-	  err = do_select_for_ins_upd (parser, ins_select_stmt);
+	  err = do_select_for_ins_upd (parser, ins_select_stmt, statement);
 	  ins_query_id = parser->query_id;
 	  parser->query_id = query_id_self;
 
@@ -17260,7 +17346,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  query_id_self = parser->query_id;
 	  parser->query_id = NULL_QUERY_ID;
-	  err = do_select_for_ins_upd (parser, upd_select_stmt);
+	  err = do_select_for_ins_upd (parser, upd_select_stmt, NULL);
 	  upd_query_id = parser->query_id;
 	  parser->query_id = query_id_self;
 
@@ -18085,7 +18171,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  query_id_self = parser->query_id;
 	  parser->query_id = NULL_QUERY_ID;
-	  err = do_select (parser, ins_select_stmt);
+	  err = do_select (parser, ins_select_stmt, statement);
 	  ins_query_id = parser->query_id;
 	  parser->query_id = query_id_self;
 

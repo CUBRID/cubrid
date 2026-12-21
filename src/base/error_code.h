@@ -1763,7 +1763,12 @@
 #define ER_SES_SESSION_NOT_ATTACHED                 -1373
 #define ER_CSS_TRAN_INDEX_NOT_OWNED                 -1374
 
-#define ER_LAST_ERROR                               -1375
+#define ER_SP_TCL_DDL_IN_QUERY                      -1375
+#define ER_SP_TCL_DDL_IN_TRIGGER                    -1376
+#define ER_SP_DML_IN_QUERY                          -1377
+#define ER_SP_TABLE_REFERENCED                      -1378
+
+#define ER_LAST_ERROR                               -1379
 
 
 /*

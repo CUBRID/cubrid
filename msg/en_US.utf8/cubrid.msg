@@ -1473,7 +1473,12 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1373 Cannot end or keep session %1$u because it is not attached to this connection.
 1374 A connection used transaction index %1$d, but the server assigned it index %2$d. The assigned index was used instead.
 
-1375 Last Error
+1375 Cannot perform %1$s inside a query or DML statement.
+1376 Cannot perform %1$s in a trigger.
+1377 Cannot perform a DML operation inside a query.
+1378 The stored procedure cannot modify table "%1$s" because the statement references it.
+
+1379 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
