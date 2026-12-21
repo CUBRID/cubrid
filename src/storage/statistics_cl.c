@@ -188,6 +188,9 @@ stats_client_unpack_statistics (char *buf_p)
 	  OR_GET_INT64 (buf_p, &btree_stats_p->keys);
 	  buf_p += OR_INT64_SIZE;
 
+	  OR_GET_DOUBLE (buf_p, &btree_stats_p->clustering);
+	  buf_p += OR_DOUBLE_SIZE;
+
 	  buf_p = or_unpack_domain (buf_p, &btree_stats_p->key_type, 0);
 
 	  if (TP_DOMAIN_TYPE (btree_stats_p->key_type) == DB_TYPE_MIDXKEY)

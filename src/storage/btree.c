@@ -337,6 +337,13 @@ struct btree_stats_env
   bool leaf_first_key;		/* the next key starts a sampled leaf: no pair with the key before */
   INT64 leaf_pairs;
   INT64 leaf_transitions[BTREE_STATS_PKEYS_NUM];
+
+  /* (CBRD-27283) objects next to each other in the order an index scan reads them, and how many of these pairs
+   * change heap page: their ratio is the clustering */
+  VPID heap_prev_vpid;		/* heap page of the object read last; NULL when the next object starts a run */
+  INT64 heap_pairs;
+  INT64 heap_page_changes;
+  bool key_record_read;		/* btree_get_stats_key () read the record of the current key and its object offset */
 };
 
 typedef struct show_index_scan_ctx SHOW_INDEX_SCAN_CTX;
@@ -1246,6 +1253,10 @@ static int btree_get_stats_leaf_boundary_pair (THREAD_ENTRY * thread_p, BTREE_ST
 static INT64 btree_get_stats_transition_estimate (BTREE_STATS_ENV * env, int level);
 static int btree_get_stats_prefix_skip_scan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
 static int btree_get_stats_with_fullscan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
+static int btree_get_stats_clustering_object (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * record,
+					      char *object_ptr, OID * oid, OID * class_oid,
+					      BTREE_MVCC_INFO * mvcc_info, bool * stop, void *args);
+static int btree_get_stats_clustering (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
 static DISK_ISVALID btree_check_page_key (THREAD_ENTRY * thread_p, const OID * class_oid_p, BTID_INT * btid,
 					  const char *btname, PAGE_PTR page_ptr, VPID * page_vpid);
 static DISK_ISVALID btree_check_pages (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pg_ptr, VPID * pg_vpid);
@@ -7269,6 +7280,7 @@ btree_get_stats_key (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, MVCC_SNAPSH
 
   BTS = &(env->btree_scan);
   btree_clear_key_value (&BTS->clear_cur_key, &BTS->cur_key);
+  env->key_record_read = false;
 
   if (mvcc_snapshot != NULL)
     {
@@ -7298,6 +7310,7 @@ btree_get_stats_key (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, MVCC_SNAPSH
 	{
 	  goto exit_on_error;
 	}
+      env->key_record_read = true;
 
       /* Is there any visible objects? */
       max_visible_oids = 1;
@@ -7391,6 +7404,7 @@ count_keys:
 	{
 	  goto exit_on_error;
 	}
+      env->key_record_read = true;
 
       /* get pkeys info */
       ret = btree_get_stats_midxkey (thread_p, env, db_get_midxkey (&BTS->cur_key));
@@ -7920,6 +7934,107 @@ btree_get_stats_prefix_skip_scan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 }
 
 /*
+ * btree_get_stats_clustering_object () - count one object of a key for the clustering
+ *   return: NO_ERROR
+ *   args(in/out): BTREE_STATS_ENV
+ *
+ * Note: BTREE_PROCESS_OBJECT_FUNCTION. Pairs the object with the one read before it.
+ */
+static int
+btree_get_stats_clustering_object (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * record, char *object_ptr,
+				   OID * oid, OID * class_oid, BTREE_MVCC_INFO * mvcc_info, bool * stop, void *args)
+{
+  BTREE_STATS_ENV *env = (BTREE_STATS_ENV *) args;
+
+  if (!VPID_ISNULL (&env->heap_prev_vpid))
+    {
+      env->heap_pairs++;
+      if (env->heap_prev_vpid.volid != oid->volid || env->heap_prev_vpid.pageid != oid->pageid)
+	{
+	  env->heap_page_changes++;
+	}
+    }
+  env->heap_prev_vpid.volid = oid->volid;
+  env->heap_prev_vpid.pageid = oid->pageid;
+
+  return NO_ERROR;
+}
+
+/*
+ * btree_get_stats_clustering () - count the objects of the key the scan stands on for the clustering
+ *   return: NO_ERROR
+ *   env(in/out): Structure to store and return the statistical information
+ *
+ * Note: (CBRD-27283) reads the objects of the key's leaf record in the order an index scan does. A key with overflow
+ *	 OIDs is not counted and ends the run: its objects are kept in OID order, so how often they change page tells how
+ *	 many of them a heap page holds, not whether the heap follows the key -- the rows of a key on every page of a
+ *	 heap unrelated to it change page as seldom as those of a key whose heap is in key order. Counted, such keys made
+ *	 an index of a few keys look clustered, and a probe of its rarer keys, whose rows lie each on its own page, cost
+ *	 a fraction of a page a row. An index whose keys all have overflow OIDs is left with no pair, and its probes are
+ *	 priced as before. A fence record holds no object.
+ */
+static int
+btree_get_stats_clustering (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env)
+{
+  BTREE_SCAN *BTS = &(env->btree_scan);
+  RECDES record;
+  LEAF_REC leaf_info;
+  DB_VALUE key;
+  bool clear_key = false;
+  bool stop = false;
+  int offset = 0;
+  int ret = NO_ERROR;
+
+  if (env->key_record_read)
+    {
+      /* btree_get_stats_key () has read the record and the offset of its objects: not a fence */
+      if (btree_leaf_is_flaged (&BTS->key_record, BTREE_LEAF_RECORD_OVERFLOW_OIDS))
+	{
+	  VPID_SET_NULL (&env->heap_prev_vpid);
+	  return NO_ERROR;
+	}
+
+      return btree_record_process_objects (thread_p, &BTS->btid_int, BTREE_LEAF_NODE, &BTS->key_record, BTS->offset,
+					   &stop, btree_get_stats_clustering_object, env);
+    }
+
+  if (BTS->C_page == NULL || BTS->slot_id <= 0)
+    {
+      return NO_ERROR;
+    }
+
+  if (spage_get_record (thread_p, BTS->C_page, BTS->slot_id, &record, PEEK) != S_SUCCESS)
+    {
+      assert_release (false);
+      return ER_FAILED;
+    }
+
+  if (btree_leaf_is_flaged (&record, BTREE_LEAF_RECORD_FENCE))
+    {
+      return NO_ERROR;
+    }
+
+  if (btree_leaf_is_flaged (&record, BTREE_LEAF_RECORD_OVERFLOW_OIDS))
+    {
+      VPID_SET_NULL (&env->heap_prev_vpid);
+      return NO_ERROR;
+    }
+
+  db_make_null (&key);
+  ret = btree_read_record (thread_p, &BTS->btid_int, BTS->C_page, &record, &key, (void *) &leaf_info,
+			   BTREE_LEAF_NODE, &clear_key, &offset, PEEK_KEY_VALUE, NULL);
+  btree_clear_key_value (&clear_key, &key);
+  if (ret != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return ret;
+    }
+
+  return btree_record_process_objects (thread_p, &BTS->btid_int, BTREE_LEAF_NODE, &record, offset, &stop,
+				       btree_get_stats_clustering_object, env);
+}
+
+/*
  * btree_get_stats_with_AR_sampling () - Do Acceptance/Rejection Sampling
  *   return: NO_ERROR
  *   env(in/out): Structure to store and return the statistical information
@@ -7978,6 +8093,7 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 	  /* the AR descent draws leaves with replacement: a revisited leaf is one more draw, its
 	   * pairs count again like any other leaf's */
 	  env->leaf_first_key = true;
+	  VPID_SET_NULL (&env->heap_prev_vpid);
 	  leaf_vpid = BTS->C_vpid;
 
 	  BTS->slot_id = 1;
@@ -8002,6 +8118,12 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 	  for (i = 0; i < num_keys; i++)
 	    {
 	      ret = btree_get_stats_key (thread_p, env, NULL);
+	      if (ret != NO_ERROR)
+		{
+		  goto exit_on_error;
+		}
+
+	      ret = btree_get_stats_clustering (thread_p, env);
 	      if (ret != NO_ERROR)
 		{
 		  goto exit_on_error;
@@ -8150,6 +8272,13 @@ btree_get_stats_with_fullscan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env)
 	  goto exit_on_error;
 	}
 
+      ret = btree_get_stats_clustering (thread_p, env);
+      if (ret != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit_on_error;
+	}
+
       /* get the next index record */
       ret = btree_find_next_index_record (thread_p, BTS);
       if (ret != NO_ERROR)
@@ -8279,6 +8408,11 @@ btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_f
       env->leaf_transitions[i] = 0;
     }
 
+  VPID_SET_NULL (&env->heap_prev_vpid);
+  env->key_record_read = false;
+  env->heap_pairs = 0;
+  env->heap_page_changes = 0;
+
   root_vpid.pageid = env->stat_info->btid.root_pageid;	/* read root page */
   root_vpid.volid = env->stat_info->btid.vfid.volid;
 
@@ -8341,6 +8475,7 @@ btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_f
   env->stat_info->leafs = 0;
   env->stat_info->height = 0;
   env->stat_info->keys = 0;
+  env->stat_info->clustering = 0.0;
 
   /* clear old stats */
   memset (env->stat_info->pkeys, 0x00, env->pkeys_val_num * sizeof (env->stat_info->pkeys[0]));
@@ -8403,6 +8538,14 @@ btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_f
 	}
       assert_release (npages >= 1);
       assert_release (npages >= env->stat_info->height);
+    }
+
+  /* (CBRD-27283) the first object of the scan reads a page too: one change more over one pair more keeps the ratio
+   * above zero, which tells a gathered clustering from none, and leaves it 1 on an index of a single object */
+  if (env->heap_pairs > 0 || env->heap_page_changes > 0 || env->stat_info->keys > 0)
+    {
+      env->stat_info->clustering = (double) (env->heap_page_changes + 1) / (double) (env->heap_pairs + 1);
+      env->stat_info->clustering = MIN (1.0, env->stat_info->clustering);
     }
 
   /* check for leaf pages */

@@ -347,6 +347,8 @@ static QO_PLAN *qo_groupby_skip_driving_scan (QO_PLAN * plan);
 static bool qo_plan_is_groupby_skip_candidate (QO_PLAN * plan);
 static bool qo_plan_is_groupby_limit_join (QO_PLAN * plan, double *rows_per_group);
 static double qo_mackert_lohman_pages (double T, double N);
+static double qo_iscan_heap_pages (QO_NODE_INDEX_ENTRY * ni_entryp, double T, double range_rows, double heap_rows);
+static QO_NODE_INDEX_ENTRY *qo_iscan_clustered_index (QO_PLAN * planp);
 static void qo_follow_cost (QO_PLAN *);
 static void qo_worst_cost (QO_PLAN *);
 static void qo_zero_cost (QO_PLAN *);
@@ -3917,7 +3919,7 @@ static void
 qo_iscan_cost (QO_PLAN * planp)
 {
   QO_NODE *nodep;
-  QO_NODE_INDEX_ENTRY *ni_entryp;
+  QO_NODE_INDEX_ENTRY *ni_entryp, *clu_entryp;
   QO_ATTR_CUM_STATS *cum_statsp;
   QO_INDEX_ENTRY *index_entryp;
   double sel, sel_limit, height, leaves, opages, filter_sel, leaf_access, heap_access, heap_rows;
@@ -3933,6 +3935,7 @@ qo_iscan_cost (QO_PLAN * planp)
   ni_entryp = planp->plan_un.scan.index;
   index_entryp = (ni_entryp)->head;
   cum_statsp = &(ni_entryp)->cum_stats;
+  clu_entryp = qo_iscan_clustered_index (planp);
 
   if (index_entryp->force < 0)
     {
@@ -4128,7 +4131,8 @@ qo_iscan_cost (QO_PLAN * planp)
 	{
 	  heap_rows = (double) QO_NODE_NCARD (nodep) * heap_sel;
 	  planp->iscan_uncover_io =
-	    MAX (1.0, qo_mackert_lohman_pages ((double) opages, heap_rows)) * QO_COST_RANDOM_PAGE;
+	    MAX (1.0, qo_iscan_heap_pages (clu_entryp, (double) opages, (double) QO_NODE_NCARD (nodep) * sel,
+					   heap_rows)) * QO_COST_RANDOM_PAGE;
 	  planp->iscan_uncover_cpu = heap_rows * (double) ISCAN_OID_ACCESS_OVERHEAD;
 	  planp->iscan_uncover_cpu *= (double) QO_CPU_WEIGHT;
 	}
@@ -4142,7 +4146,7 @@ qo_iscan_cost (QO_PLAN * planp)
        * exact formula to within 5%; the previous MIN (heap_rows, opages) overestimated by up to
        * 58% near k ~= T.  Unique/pk probes (heap_rows <= 1) give ML ~= 1.0, which meets the
        * MAX (1.0, ...) floor below and keeps their cost unchanged. */
-      object_IO = qo_mackert_lohman_pages ((double) opages, heap_rows);
+      object_IO = qo_iscan_heap_pages (clu_entryp, (double) opages, (double) QO_NODE_NCARD (nodep) * sel, heap_rows);
       heap_access = heap_rows * (double) ISCAN_OID_ACCESS_OVERHEAD;
 
       /* index-condition-only rows per probe (before non-index filters): the heap pages of these
@@ -4230,7 +4234,10 @@ qo_iscan_cost (QO_PLAN * planp)
 	  if (!qo_is_index_covering_scan (planp))
 	    {
 	      heap_rows = (double) QO_NODE_NCARD (nodep) * heap_sel * planp->limit_scan_fraction;
-	      object_IO += MAX (1.0, qo_mackert_lohman_pages ((double) opages, heap_rows));
+	      object_IO +=
+		MAX (1.0, qo_iscan_heap_pages (clu_entryp, (double) opages,
+					       (double) QO_NODE_NCARD (nodep) * sel * planp->limit_scan_fraction,
+					       heap_rows));
 	    }
 	  planp->variable_cpu_cost *= planp->limit_scan_fraction;
 	  planp->variable_io_cost = MIN (planp->variable_io_cost, object_IO * QO_COST_RANDOM_PAGE);
@@ -4605,10 +4612,11 @@ static double
 qo_bitmap_heap_gain (QO_PLAN * planp)
 {
   QO_NODE *nodep;
+  QO_NODE_INDEX_ENTRY *clu_entryp;
   QO_INDEX_ENTRY *index_entryp;
   PT_NODE *spec;
   BITSET_ITERATOR iter;
-  double heap_rows, opages, pages, tables, lookup_cost, bitmap_cost;
+  double range_rows, heap_rows, opages, pages, tables, lookup_cost, bitmap_cost;
   size_t memory, buckets;
   int t;
 
@@ -4638,22 +4646,29 @@ qo_bitmap_heap_gain (QO_PLAN * planp)
       heap_rows *= QO_TERM_SELECTIVITY (QO_ENV_TERM (QO_NODE_ENV (nodep), t));
     }
   heap_rows = MIN (heap_rows, (double) QO_NODE_NCARD (nodep));
+  range_rows = MAX (1.0, heap_rows);
   for (t = bitset_iterate (&(planp->plan_un.scan.kf_terms), &iter); t != -1; t = bitset_next_member (&iter))
     {
       heap_rows *= QO_TERM_SELECTIVITY (QO_ENV_TERM (QO_NODE_ENV (nodep), t));
     }
   heap_rows = MAX (1.0, heap_rows);
   opages = MAX (1.0, (double) QO_NODE_TCARD (nodep));
-  /* the distinct pages heap_rows rows lie on (Mackert and Lohman's estimate without a cache) */
+  /* the distinct pages heap_rows rows lie on (Mackert and Lohman's estimate without a cache), or fewer when the
+   * clustering of the index says they lie together (qo_iscan_heap_pages ()) */
   pages = MIN (opages, (2.0 * opages * heap_rows) / (2.0 * opages + heap_rows));
+  clu_entryp = qo_iscan_clustered_index (planp);
+  if (clu_entryp != NULL && clu_entryp->cum_stats.clustering > 0.0)
+    {
+      pages = MIN (pages, MAX (1.0, range_rows * clu_entryp->cum_stats.clustering));
+    }
   /* page entries the table holds, as the scan sizes it from the server's index scan key buffer */
   memory = (size_t) MAX (prm_get_integer_value (PRM_ID_INDEX_SCAN_KEY_BUFFER_PAGES), 1) * DB_PAGESIZE;
   BITMAP_HEAP_TABLE_BUCKETS (buckets, memory);
   tables = (double) BITMAP_HEAP_TABLE_ENTRIES (memory, buckets);
 
   /* the lookup in key order as qo_iscan_cost () prices it: the pages its rows touch, each a random read, and a row */
-  lookup_cost = MAX (1.0, qo_mackert_lohman_pages (opages, heap_rows)) * QO_COST_RANDOM_PAGE
-    + heap_rows * (double) ISCAN_OID_ACCESS_OVERHEAD *(double) QO_CPU_WEIGHT;
+  lookup_cost = MAX (1.0, qo_iscan_heap_pages (clu_entryp, opages, range_rows, heap_rows))
+    * QO_COST_RANDOM_PAGE + heap_rows * (double) ISCAN_OID_ACCESS_OVERHEAD *(double) QO_CPU_WEIGHT;
   bitmap_cost = pages * (QO_COST_RANDOM_PAGE - (QO_COST_RANDOM_PAGE - QO_COST_SEQ_PAGE) * sqrt (pages / opages));
   bitmap_cost += (heap_rows * (BITMAP_HEAP_MARK_OVERHEAD + BITMAP_HEAP_LOOKUP_OVERHEAD)
 		  + (pages > tables ? heap_rows * BITMAP_HEAP_RECORD_OVERHEAD : 0.0)
@@ -7600,6 +7615,61 @@ qo_mackert_lohman_pages (double T, double N)
 	}
     }
   return pages_fetched;
+}
+
+/*
+ * qo_iscan_clustered_index () - the index whose clustering prices the heap pages of an index scan
+ *   return: the index, or NULL when its clustering does not apply
+ *   planp(in): the index scan
+ *
+ * Note: (CBRD-27283) the clustering tells how the rows of one key range lie in the heap, read in index order. A scan
+ *	 whose key range takes a value from another node (the inner of an idx-join) reads a range per outer row, in
+ *	 the order the outer rows come, which tells nothing of the heap: its pages are taken at random, as before.
+ */
+static QO_NODE_INDEX_ENTRY *
+qo_iscan_clustered_index (QO_PLAN * planp)
+{
+  QO_NODE *nodep = planp->plan_un.scan.node;
+  BITSET_ITERATOR iter;
+  int t;
+
+  for (t = bitset_iterate (&(planp->plan_un.scan.terms), &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      if (bitset_cardinality (&(QO_TERM_NODES (QO_ENV_TERM (QO_NODE_ENV (nodep), t)))) > 1)
+	{
+	  return NULL;
+	}
+    }
+
+  return planp->plan_un.scan.index;
+}
+
+/*
+ * qo_iscan_heap_pages () - the heap pages an index scan reads
+ *   return: pages
+ *   ni_entryp(in): the index
+ *   T(in): the heap pages of the table
+ *   range_rows(in): the rows in the key range the scan reads, in index order
+ *   heap_rows(in): those of them the key filter leaves, whose heap rows the scan fetches
+ *
+ * Note: (CBRD-27283) the pages heap_rows rows fetched at random touch (Mackert-Lohman), at most. The scan reads them
+ *	 in index order, though, and goes to another heap page for a share of them, the clustering of the index: about
+ *	 one row a page holds when the heap is in key order, every row when the two are unrelated. The rows a key filter
+ *	 rejects are counted with those it keeps, since a page that holds a kept row is read whatever else it holds.
+ *	 Without a clustering (statistics of an older version) the rows are taken at random, as before.
+ */
+static double
+qo_iscan_heap_pages (QO_NODE_INDEX_ENTRY * ni_entryp, double T, double range_rows, double heap_rows)
+{
+  double pages = qo_mackert_lohman_pages (T, heap_rows);
+  double clustering = (ni_entryp != NULL) ? ni_entryp->cum_stats.clustering : 0.0;
+
+  if (clustering > 0.0)
+    {
+      pages = MIN (pages, MAX (1.0, MAX (range_rows, heap_rows) * clustering));
+    }
+
+  return pages;
 }
 
 /*
