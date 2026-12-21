@@ -122,6 +122,8 @@
 #define NET_DEFER_END_QUERIES_MAX 5
 static CUB_THREAD_LOCAL QUERY_ID net_Deferred_end_queries[NET_DEFER_END_QUERIES_MAX];
 static CUB_THREAD_LOCAL int net_Deferred_end_queries_count = 0;
+/* see qmgr_hold_closed_queries () */
+static CUB_THREAD_LOCAL bool net_Deferred_end_queries_held = false;
 #endif /* CS_MODE */
 
 /*
@@ -4054,6 +4056,9 @@ boot_register_client (BOOT_CLIENT_CREDENTIAL * client_credential, int client_loc
   int clisol_toint = (int) client_isolation;
   packer.set_buffer_and_pack_all (ext_blk, *client_credential, client_lock_wait, clisol_toint);
 
+  /* queries of an earlier connection; their ids may be given to queries of this one */
+  net_Deferred_end_queries_count = 0;
+
   req_error =
     net_client_request2 (NET_SERVER_BO_REGISTER_CLIENT, ext_blk.get_ptr (),
 			 (int) packer.get_current_size (), reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL,
@@ -7941,7 +7946,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   OR_ALIGNED_BUF (OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE
 		  + OR_PTR_SIZE * NET_DEFER_END_QUERIES_MAX + EXECUTE_QUERY_MAX_ARGUMENT_DATA_SIZE) a_request;
   OR_ALIGNED_BUF (OR_INT_SIZE * 7 + OR_PTR_ALIGNED_SIZE + OR_CACHE_TIME_SIZE) a_reply;
-  int i, request_len;
+  int i, request_len, n_end_queries;
   const DB_VALUE *dbval;
   CACHE_TIME local_srv_cache_time;
   int should_conn_reset, end_query_result, tran_state;
@@ -8004,17 +8009,25 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   OR_PACK_CACHE_TIME (ptr, clt_cache_time);
   ptr = or_pack_int (ptr, query_timeout);
 
-  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 4 + OR_CACHE_TIME_SIZE;
-  if (IS_QUERY_EXECUTE_WITH_COMMIT (flag))
+  /* the execute carries the closed queries, so that they need no request of their own. While a statement holds them,
+   * only an execute that commits does, as a closed holdable result must end at the commit. */
+  assert (net_Deferred_end_queries_count <= NET_DEFER_END_QUERIES_MAX);
+  n_end_queries = (net_Deferred_end_queries_held && !IS_QUERY_EXECUTE_WITH_COMMIT (flag))
+    ? 0 : net_Deferred_end_queries_count;
+  ptr = or_pack_int (ptr, n_end_queries);
+  for (i = 0; i < n_end_queries; i++)
     {
-      assert (net_Deferred_end_queries_count <= NET_DEFER_END_QUERIES_MAX);
-      ptr = or_pack_int (ptr, net_Deferred_end_queries_count);
-      for (i = 0; i < net_Deferred_end_queries_count; i++)
-	{
-	  ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
-	}
-
-      request_len += OR_INT_SIZE + OR_PTR_SIZE * net_Deferred_end_queries_count;
+      ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
+    }
+  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_PTR_SIZE * n_end_queries;
+  /* emptied before the request, because a stored procedure it calls closes queries of its own meanwhile.
+   * The queries stay for a request that will not run: one of a statement that has to fail is not sent
+   * (net_client_check_stmt_fail ()), and the server refuses one of a prepared transaction
+   * (net_server_request_is_refused_when_prepared ()). */
+  if (n_end_queries > 0 && !IS_QUERY_EXECUTE_WITH_COMMIT (flag) && !er_stmt_fail_blocks_request ()
+      && !tran_is_2pc_prepared ())
+    {
+      net_Deferred_end_queries_count = 0;
     }
 
   /* Add message in log in case of autocommit transactions. It helps to trace query execution. */
@@ -8313,8 +8326,8 @@ qmgr_end_query (QUERY_ID query_id)
   net_Deferred_end_queries[net_Deferred_end_queries_count++] = query_id;
   if (net_Deferred_end_queries_count < NET_DEFER_END_QUERIES_MAX)
     {
-      /* Do not create a request for now. Defer it until NET_DEFER_END_QUERIES_MAX requests are collected or until
-       * commit/abort. */
+      /* Do not create a request for now. The next qmgr_execute_query () or commit takes the queries along. They need a
+       * request only when NET_DEFER_END_QUERIES_MAX of them are collected before that. */
       return NO_ERROR;
     }
   assert (net_Deferred_end_queries_count == NET_DEFER_END_QUERIES_MAX);
@@ -8354,6 +8367,36 @@ qmgr_end_query (QUERY_ID query_id)
 
   return success;
 #endif /* !CS_MODE */
+}
+
+/*
+ * qmgr_hold_closed_queries () - hold the closed queries off the execute requests that do not commit, or stop
+ *   hold(in): whether to hold them
+ *
+ * The query of a cached subquery keeps its cache entry in use, and a full cache may delete the entry once the query
+ * ends. The statement reads the entry after the subquery, maybe after other requests of its own (a MERGE that the
+ * client runs in parts), so its subqueries hold the closed queries until the statement has run.
+ */
+void
+qmgr_hold_closed_queries (bool hold)
+{
+#if defined (CS_MODE)
+  net_Deferred_end_queries_held = hold;
+#endif /* CS_MODE */
+}
+
+/*
+ * qmgr_closed_queries_held () - whether the closed queries are held (qmgr_hold_closed_queries ())
+ *   return: true while they are held
+ */
+bool
+qmgr_closed_queries_held (void)
+{
+#if defined (CS_MODE)
+  return net_Deferred_end_queries_held;
+#else /* CS_MODE */
+  return false;
+#endif /* CS_MODE */
 }
 
 /*

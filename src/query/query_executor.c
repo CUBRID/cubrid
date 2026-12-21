@@ -25369,6 +25369,9 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
       heap_attrinfo_end (thread_p, odku_assignments->attr_info);
     }
 
+  /* the list of the generated keys keeps its last page fixed until it is closed */
+  qfile_close_list (thread_p, xasl->list_id);
+
   return NO_ERROR;
 
 exit_on_error:
@@ -25414,6 +25417,7 @@ exit_on_error:
   if ((XASL_IS_FLAGED (xasl, XASL_LINK_TO_REGU_VARIABLE) || XASL_IS_FLAGED (xasl, XASL_RETURN_GENERATED_KEYS))
       && xasl->list_id != NULL)
     {
+      qfile_close_list (thread_p, xasl->list_id);
       qfile_clear_list_id (xasl->list_id);
     }
 
