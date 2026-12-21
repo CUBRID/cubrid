@@ -23638,9 +23638,10 @@ exit_on_error:
  * carries the column (mq_rewrite_aggregate_as_derived ()).  A SELECT of aggregates without GROUP BY carries them so.
  * The page batch (qexec_batch_eligible ()) accumulates the aggregates without fetching any row into the slots: such a
  * block is marked XASL_OUTPUT_READS_SCAN and the page batch leaves it to the row loop, which copies the columns of each
- * row it aggregates for the output list (qexec_keep_last_row ()).  A block that ends without the row loop, an
- * aggregate answered from the index or the statistics or the buildvalue gather of a parallel scan, leaves the columns
- * NULL (qexec_restore_last_row ()), as before the page batch.
+ * row it aggregates for the output list (qexec_keep_last_row ()); a parallel scan does not gather such a block's
+ * aggregates on its workers either (px_scan_checker.cpp), so its leader runs that loop.  A block that ends without the
+ * row loop, an aggregate answered from the index or the statistics, leaves the columns NULL
+ * (qexec_restore_last_row ()), as before the page batch.
  */
 static bool
 pt_buildvalue_output_reads_scan (XASL_NODE * xasl)
@@ -23880,7 +23881,15 @@ pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
 
   if (pt_buildvalue_output_reads_scan (xasl))
     {
+      AGGREGATE_TYPE *agg;
+
       XASL_SET_FLAG (xasl, XASL_OUTPUT_READS_SCAN);
+      /* the output list needs the row loop: an aggregate answered from the index or the statistics ends without it
+       * and leaves the scanned columns NULL */
+      for (agg = aggregate; agg != NULL; agg = agg->next)
+	{
+	  agg->flag.agg_optimized = false;
+	}
     }
 
   /* set CONNECT BY xasl */
