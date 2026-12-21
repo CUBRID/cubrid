@@ -38832,7 +38832,9 @@ pt_check_analytic_limit_optimization (XASL_NODE * xasl, ANALYTIC_EVAL_TYPE * eva
       return NO_ERROR;
     }
 
-  if (eval_list == NULL)
+  /* the scan evaluates the first eval list only (qexec_analytic_eval_in_processing ()); the others are evaluated
+   * while they are sorted, which the limit optimization skips */
+  if (eval_list == NULL || eval_list->next != NULL)
     {
       return NO_ERROR;
     }
