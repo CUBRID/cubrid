@@ -43154,7 +43154,18 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
        * without the cache would. Failing with ER_QPROC_RESULT_CACHE_INVALID made the client compile the statement
        * again without the subquery cache, and that plan took the place of this one in the XASL cache for every
        * session, after the older transaction ended too */
-      return qexec_execute_mainblock (thread_p, xasl, xasl_state, NULL);
+      int error = qexec_execute_mainblock (thread_p, xasl, xasl_state, NULL);
+      if (error == NO_ERROR && xasl->single_tuple != NULL)
+	{
+	  /* leave single_tuple as a cache hit does: the callers that read it fill it from xasl->list_id, and a value
+	   * that qexec_execute_mainblock () copied there would be overwritten without being freed */
+	  QPROC_DB_VALUE_LIST value_list = xasl->single_tuple->valp;
+	  for (int k = 0; k < xasl->single_tuple->val_cnt && value_list != NULL; k++, value_list = value_list->next)
+	    {
+	      pr_clear_value (value_list->val);
+	    }
+	}
+      return error;
     }
 
   if (list_id == NULL)
