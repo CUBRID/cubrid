@@ -674,11 +674,28 @@ rtmem_side_table_set_range (void *base, size_t size, rtmem_extent_meta_t * meta)
 
 static_assert (sizeof (rtmem_query_account_t) <= 64, "rtmem_query_account_t must fit in one cache line");
 
+#define RTMEM_TRAN_MASK     0x000FFFFFU
+#define RTMEM_TRAN_GEN_INC  0x00100000U
+
+static inline uint32_t
+rtmem_encode_tran (int tran_index, uint32_t gen_bits)
+{
+  uint32_t low = (tran_index >= 0 && tran_index < (int) RTMEM_TRAN_MASK) ? (uint32_t) (tran_index + 1) : 0U;
+  return (gen_bits & ~RTMEM_TRAN_MASK) | low;
+}
+
+static inline int
+rtmem_decode_tran (uint32_t tag)
+{
+  uint32_t low = tag & RTMEM_TRAN_MASK;
+  return (low == 0U) ? -1 : (int) (low - 1U);
+}
+
 static void
 rtmem_account_init_ex (rtmem_query_account_t * acc, int tran_index, uint32_t session_id, uint32_t flags, size_t stripe)
 {
   memset (acc, 0, sizeof (rtmem_query_account_t));
-  acc->tran_index = tran_index;
+  acc->tran_tag = rtmem_encode_tran (tran_index, 0U);
   acc->session_id = session_id;
   __atomic_store_n (&acc->flags, flags, __ATOMIC_RELAXED);
   /* Encode active registration as (stripe + 1) so 0 means unregistered and destroy unlocks the exact bucket. */
@@ -710,12 +727,38 @@ rtmem_session_account_create (int tran_index, uint32_t session_id)
   return acc;
 }
 
+uint32_t
+rtmem_session_account_get_tran_tag (const rtmem_query_account_t * acc)
+{
+  return (acc != NULL) ? __atomic_load_n (&acc->tran_tag, __ATOMIC_ACQUIRE) : 0U;
+}
+
 void
 rtmem_session_account_set_tran (rtmem_query_account_t * acc, int tran_index)
 {
+  if (acc == NULL)
+    {
+      return;
+    }
+  uint32_t cur = __atomic_load_n (&acc->tran_tag, __ATOMIC_ACQUIRE);
+  for (;;)
+    {
+      /* Always bump generation so re-attaching with the same tran_index defeats ABA. */
+      uint32_t next = rtmem_encode_tran (tran_index, cur + RTMEM_TRAN_GEN_INC);
+      if (__atomic_compare_exchange_n (&acc->tran_tag, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+	{
+	  break;
+	}
+    }
+}
+
+void
+rtmem_session_account_clear_tran_if (rtmem_query_account_t * acc, uint32_t expected_tag)
+{
   if (acc != NULL)
     {
-      __atomic_store_n (&acc->tran_index, tran_index, __ATOMIC_RELEASE);
+      uint32_t next = rtmem_encode_tran (-1, expected_tag + RTMEM_TRAN_GEN_INC);
+      (void) __atomic_compare_exchange_n (&acc->tran_tag, &expected_tag, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
 }
 
@@ -1043,8 +1086,14 @@ rtmem_enqueue_pending_kill (const rtmem_pending_kill_t * item)
   return false;
 }
 
-size_t
-rtmem_drain_pending_kills (rtmem_pending_kill_t * out_items, size_t max_items)
+bool
+rtmem_is_limit_enabled (void)
+{
+  return __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE) > 0ULL;
+}
+
+static size_t
+rtmem_drain_pending_kills_raw (rtmem_pending_kill_t * out_items, size_t max_items)
 {
   if (out_items == NULL || max_items == 0U)
     {
@@ -1070,6 +1119,30 @@ rtmem_drain_pending_kills (rtmem_pending_kill_t * out_items, size_t max_items)
       __atomic_fetch_sub (&g_rtmem_kill_queue.count, (uint64_t) drained, __ATOMIC_RELEASE);
     }
   return drained;
+}
+
+static void
+rtmem_discard_pending_kills (void)
+{
+  rtmem_pending_kill_t tmp[RTMEM_KILL_QUEUE_CAP];
+  while (rtmem_drain_pending_kills_raw (tmp, RTMEM_KILL_QUEUE_CAP) > 0U)
+    {
+    }
+}
+
+size_t
+rtmem_drain_pending_kills (rtmem_pending_kill_t * out_items, size_t max_items)
+{
+  if (out_items == NULL || max_items == 0U)
+    {
+      return 0U;
+    }
+  if (__atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE) == 0ULL)
+    {
+      rtmem_discard_pending_kills ();
+      return 0U;
+    }
+  return rtmem_drain_pending_kills_raw (out_items, max_items);
 }
 
 static uint32_t
@@ -1259,10 +1332,15 @@ void
 rtmem_set_limit_bytes (size_t limit_bytes, rtmem_pressure_cb_t on_pressure_cb)
 {
   __atomic_store_n (&g_rtmem_pressure_cb, on_pressure_cb, __ATOMIC_RELEASE);
-  __atomic_store_n (&g_rtmem_limit_bytes.v, (uint64_t) limit_bytes, __ATOMIC_RELEASE);
+  /* SEQ_CST pairs with Stage 1's SEQ_CST re-read after setting g_rtmem_pressure=1. */
+  __atomic_store_n (&g_rtmem_limit_bytes.v, (uint64_t) limit_bytes, __ATOMIC_SEQ_CST);
   if (limit_bytes > 0)
     {
       rtmem_check_pressure_hook ();
+    }
+  else
+    {
+      rtmem_recheck_cancel_aborts_if_below_limit ();
     }
 }
 
@@ -1312,7 +1390,7 @@ typedef struct rtmem_scan_action
 } rtmem_scan_action_t;
 
 static void
-rtmem_cancel_all_aborts_locked (void)
+rtmem_cancel_all_aborts_locked (bool clear_killed)
 {
   for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
     {
@@ -1321,6 +1399,11 @@ rtmem_cancel_all_aborts_locked (void)
 	  if (__atomic_load_n (&acc->abort_req, __ATOMIC_RELAXED) != RTMEM_ABORT_NONE)
 	    {
 	      rtmem_account_clear_abort_req (acc);
+	    }
+	  if (clear_killed)
+	    {
+	      /* Discarding queued kills on limit=0 must also clear KILLED so re-enabling can target the session. */
+	      __atomic_fetch_and (&acc->flags, ~RTMEM_ACC_FLAG_KILLED, __ATOMIC_RELEASE);
 	    }
 	  acc->abort_since_sec = 0U;
 	}
@@ -1374,10 +1457,15 @@ rtmem_recheck_cancel_aborts_if_below_limit (void)
   int64_t total = active + ((f > 0) ? f : 0);
   if (limit == 0 || active <= (int64_t) limit)
     {
-      rtmem_cancel_all_aborts_locked ();
+      rtmem_cancel_all_aborts_locked (limit == 0);
       if (limit == 0 || total <= (int64_t) limit)
 	{
 	  __atomic_store_n (&g_rtmem_pressure.v, 0ULL, __ATOMIC_SEQ_CST);
+	}
+      if (limit == 0)
+	{
+	  /* Bucket locks exclude Stage 2 enqueue so all in-flight slots are drained here. */
+	  rtmem_discard_pending_kills ();
 	}
     }
   for (size_t s = RTMEM_STAT_STRIPES; s > 0; s--)
@@ -1416,10 +1504,14 @@ rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
   int64_t total = active + ((f > 0) ? f : 0);
   if (limit == 0 || active <= (int64_t) limit)
     {
-      rtmem_cancel_all_aborts_locked ();
+      rtmem_cancel_all_aborts_locked (limit == 0);
       if (limit == 0 || total <= (int64_t) limit)
 	{
 	  __atomic_store_n (&g_rtmem_pressure.v, 0ULL, __ATOMIC_SEQ_CST);
+	}
+      if (limit == 0)
+	{
+	  rtmem_discard_pending_kills ();
 	}
       for (size_t s = RTMEM_STAT_STRIPES; s > 0; s--)
 	{
@@ -1442,7 +1534,7 @@ rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
 	      /* Parked in a thread's spare_acc: empty and unowned. */
 	      continue;
 	    }
-	  int ti = __atomic_load_n (&acc->tran_index, __ATOMIC_ACQUIRE);
+	  int ti = rtmem_decode_tran (__atomic_load_n (&acc->tran_tag, __ATOMIC_ACQUIRE));
 	  int64_t au = __atomic_load_n (&acc->untunable_bytes, __ATOMIC_RELAXED);
 	  int64_t at = __atomic_load_n (&acc->tunable_bytes, __ATOMIC_RELAXED);
 	  if (au < 0)
@@ -1631,7 +1723,7 @@ rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
 	    {
 	      continue;
 	    }
-	  int ti = __atomic_load_n (&acc->tran_index, __ATOMIC_ACQUIRE);
+	  int ti = rtmem_decode_tran (__atomic_load_n (&acc->tran_tag, __ATOMIC_ACQUIRE));
 	  uint8_t kkind = 0U;
 	  uint64_t key = 0ULL;
 	  rtmem_account_key (acc, ti, &kkind, &key);
@@ -1759,6 +1851,11 @@ rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc)
   if (freeable > 0 && !rtmem_under_pressure_fast ())
     {
       rtmem_set_pressure_mode (true);
+      if (__atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_SEQ_CST) == 0ULL)
+	{
+	  rtmem_recheck_cancel_aborts_if_below_limit ();
+	  return;
+	}
       __atomic_fetch_add (&g_rtmem_reclaim_epoch.v, 1ULL, __ATOMIC_ACQ_REL);
       rtmem_pressure_cb_t cb = __atomic_load_n (&g_rtmem_pressure_cb, __ATOMIC_ACQUIRE);
       if (cb != NULL)
@@ -1791,6 +1888,16 @@ rtmem_check_pressure_hook (void)
 void
 rtmem_periodic_check (void)
 {
+  if (!rtmem_is_limit_enabled ())
+    {
+      if (rtmem_under_pressure_fast () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_ACQUIRE) > 0
+	  || __atomic_load_n (&g_rtmem_marked_accounts.v, __ATOMIC_ACQUIRE) > 0
+	  || __atomic_load_n (&g_rtmem_kill_queue.count, __ATOMIC_ACQUIRE) > 0ULL)
+	{
+	  rtmem_recheck_cancel_aborts_if_below_limit ();
+	}
+      return;
+    }
   rtmem_check_pressure_hook ();
 }
 
@@ -2796,7 +2903,7 @@ rtmem_account_alloc_and_init (rtmem_heap_t * cur_heap, int tran_index, uint32_t 
       assert (__atomic_load_n (&acc->untunable_bytes, __ATOMIC_RELAXED) == 0
 	      && __atomic_load_n (&acc->tunable_bytes, __ATOMIC_RELAXED) == 0);
       assert (__atomic_load_n (&acc->abort_req, __ATOMIC_RELAXED) == 0U);
-      acc->tran_index = tran_index;
+      acc->tran_tag = rtmem_encode_tran (tran_index, 0U);
       acc->session_id = session_id;
       acc->abort_since_sec = 0U;
       __atomic_store_n (&acc->flags, 0U, __ATOMIC_RELAXED);

@@ -72,7 +72,7 @@ typedef struct rtmem_query_account
   uint32_t active;		/* atomic: (stripe + 1) while registered */
   struct rtmem_query_account *prev;
   struct rtmem_query_account *next;
-  int tran_index;		/* atomic: owning transaction index, or -1 if detached */
+  uint32_t tran_tag;		/* atomic: high 12b gen, low 20b (tran_index + 1, 0 = detached) */
   uint32_t session_id;		/* owning SESSION_ID, or 0 if none/SA */
   uint32_t abort_since_sec;	/* monotonic sec when Stage 2 first marked this account (under bucket locks) */
   uint32_t flags;		/* atomic: low 4b RTMEM_ACC_FLAG_*, high 28b aborted KiB */
@@ -118,6 +118,7 @@ extern void rtmem_set_limit_bytes (size_t limit_bytes, rtmem_pressure_cb_t on_pr
 extern void rtmem_set_untunable_cb (rtmem_untunable_cb_t on_untunable_cb);
 extern void rtmem_set_session_callbacks (rtmem_tran_eligible_cb_t eligible_cb, bool enable_session_kill);
 extern size_t rtmem_drain_pending_kills (rtmem_pending_kill_t * out_items, size_t max_items);
+extern bool rtmem_is_limit_enabled (void);
 extern void rtmem_set_pressure_mode (bool under_pressure);
 extern bool rtmem_is_under_pressure (void);
 extern void rtmem_check_pressure_hook (void);
@@ -133,6 +134,8 @@ extern void rtmem_account_add_external_untunable (rtmem_query_account_t * acc, i
 /* Query and session account lifecycle (owned here to keep dependency work_memory -> runtime_memory one-way) */
 extern rtmem_query_account_t *rtmem_session_account_create (int tran_index, uint32_t session_id);
 extern void rtmem_session_account_set_tran (rtmem_query_account_t * acc, int tran_index);
+extern uint32_t rtmem_session_account_get_tran_tag (const rtmem_query_account_t * acc);
+extern void rtmem_session_account_clear_tran_if (rtmem_query_account_t * acc, uint32_t expected_tag);
 extern void rtmem_session_account_destroy (rtmem_query_account_t * acc);
 extern size_t rtmem_account_get_used_bytes (const rtmem_query_account_t * acc);
 extern void rtmem_account_ref (rtmem_query_account_t * acc);

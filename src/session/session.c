@@ -694,7 +694,11 @@ session_kill_for_rtmem_limit (THREAD_ENTRY * thread_p, const rtmem_pending_kill_
 {
   int tran_index = pk->tran_index;
   uint32_t session_id = pk->session_id;
-  int killed_ti = -1;
+
+  if (!rtmem_is_limit_enabled ())
+    {
+      return;
+    }
 
   if (session_id != DB_EMPTY_SESSION && sessions.is_initialized)
     {
@@ -702,6 +706,11 @@ session_kill_for_rtmem_limit (THREAD_ENTRY * thread_p, const rtmem_pending_kill_
       SESSION_STATE *session_p = sessions.states_hashmap.find (thread_p, key_id);
       if (session_p != NULL)
 	{
+	  if (!rtmem_is_limit_enabled ())
+	    {
+	      pthread_mutex_unlock (&session_p->mutex);
+	      return;
+	    }
 	  if (!session_p->force_destroy)
 	    {
 	      session_p->force_destroy = true;
@@ -710,12 +719,10 @@ session_kill_for_rtmem_limit (THREAD_ENTRY * thread_p, const rtmem_pending_kill_
 	  bool was_attached = (ATOMIC_INC_32 (&session_p->ref_count, 0) > 0);
 	  pthread_mutex_unlock (&session_p->mutex);
 
-	  /* Match only the connection still attached to this session_id so a reused tran_index is never hit. */
-	  if (was_attached
-	      && css_shutdown_conn_for_rtmem_limit (session_id, -1, LOGTB_SLAM_NO_WAIT, &killed_ti) == NO_ERROR
-	      && killed_ti > 0 && killed_ti != LOG_SYSTEM_TRAN_INDEX)
+	  /* Match only the connection still attached to this session_id; interrupt happens inside the conn lock. */
+	  if (was_attached)
 	    {
-	      logtb_set_tran_index_interrupt (thread_p, killed_ti, true);
+	      (void) css_shutdown_conn_for_rtmem_limit (thread_p, session_id, -1, LOGTB_SLAM_NO_WAIT);
 	    }
 	}
       return;
@@ -723,11 +730,7 @@ session_kill_for_rtmem_limit (THREAD_ENTRY * thread_p, const rtmem_pending_kill_
 
   if (session_id == DB_EMPTY_SESSION && tran_index > 0 && tran_index != LOG_SYSTEM_TRAN_INDEX)
     {
-      if (css_shutdown_conn_for_rtmem_limit (DB_EMPTY_SESSION, tran_index, LOGTB_SLAM_NO_WAIT, &killed_ti) == NO_ERROR
-	  && killed_ti > 0 && killed_ti != LOG_SYSTEM_TRAN_INDEX)
-	{
-	  logtb_set_tran_index_interrupt (thread_p, killed_ti, true);
-	}
+      (void) css_shutdown_conn_for_rtmem_limit (thread_p, DB_EMPTY_SESSION, tran_index, LOGTB_SLAM_NO_WAIT);
     }
 }
 
@@ -741,6 +744,10 @@ session_drain_rtmem_kills (THREAD_ENTRY * thread_p)
     {
       for (size_t i = 0; i < n; i++)
 	{
+	  if (!rtmem_is_limit_enabled ())
+	    {
+	      return;
+	    }
 	  session_kill_for_rtmem_limit (thread_p, &pending[i]);
 	}
     }
@@ -3550,11 +3557,13 @@ session_state_decrease_ref_count (THREAD_ENTRY * thread_p, SESSION_STATE * state
       return ER_FAILED;
     }
 
-  /* Pin account across decrement so concurrent session_state_uninit cannot free it before tran_index clears. */
+  /* Pin account across decrement so concurrent session_state_uninit cannot free it before tran_tag clears. */
   rtmem_query_account_t *acc = __atomic_load_n (&state_p->rtmem_account, __ATOMIC_ACQUIRE);
+  uint32_t prev_tran_tag = 0U;
   if (acc != NULL)
     {
       rtmem_account_ref (acc);
+      prev_tran_tag = rtmem_session_account_get_tran_tag (acc);
     }
 
   int new_ref = ATOMIC_INC_32 (&state_p->ref_count, -1);
@@ -3568,7 +3577,7 @@ session_state_decrease_ref_count (THREAD_ENTRY * thread_p, SESSION_STATE * state
 	}
       if (acc != NULL && ATOMIC_INC_32 (&state_p->ref_count, 0) == 0)
 	{
-	  rtmem_session_account_set_tran (acc, -1);
+	  rtmem_session_account_clear_tran_if (acc, prev_tran_tag);
 	}
     }
 

@@ -8165,6 +8165,7 @@ prm_check_environment (void)
     }
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 static SYSPRM_ERR
 sysprm_validate_runtime_memory_parameters (const SYSPRM_ASSIGN_VALUE * assignment_list)
 {
@@ -8195,6 +8196,7 @@ sysprm_validate_runtime_memory_parameters (const SYSPRM_ASSIGN_VALUE * assignmen
 
   return PRM_ERR_NO_ERROR;
 }
+#endif /* SERVER_MODE || SA_MODE */
 
 #if !defined (SERVER_MODE)
 /*
@@ -8374,10 +8376,12 @@ sysprm_validate_change_parameters (const char *data, bool check, SYSPRM_ASSIGN_V
       err = sysprm_validate_escape_char_parameters (assignments);
     }
 
+#if defined (SA_MODE)
   if (err == PRM_ERR_NO_ERROR)
     {
       err = sysprm_validate_runtime_memory_parameters (assignments);
     }
+#endif /* SA_MODE */
 
   if (err == PRM_ERR_NO_ERROR)
     {

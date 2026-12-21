@@ -1385,17 +1385,11 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
  *                                       (or to a sessionless tran_index fallback) under the active conn lock
  */
 int
-css_shutdown_conn_for_rtmem_limit (SESSION_ID session_id, int fallback_tran_index, int wait_time,
-				   int *killed_tran_index_out)
+css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index, int wait_time)
 {
   CSS_CONN_ENTRY *conn = NULL;
   int error = ER_FAILED;
   int r;
-
-  if (killed_tran_index_out != NULL)
-    {
-      *killed_tran_index_out = -1;
-    }
 
   if (session_id == DB_EMPTY_SESSION && fallback_tran_index <= 0)
     {
@@ -1415,9 +1409,11 @@ css_shutdown_conn_for_rtmem_limit (SESSION_ID session_id, int fallback_tran_inde
 	    {
 	      if (conn->status == CONN_OPEN)
 		{
-		  if (killed_tran_index_out != NULL)
+		  /* Interrupt before shutdown while holding the conn anchor lock so a reused tran_index is never hit. */
+		  int ti = conn->get_tran_index ();
+		  if (ti > 0 && ti != LOG_SYSTEM_TRAN_INDEX)
 		    {
-		      *killed_tran_index_out = conn->get_tran_index ();
+		      logtb_set_tran_index_interrupt (thread_p, ti, true);
 		    }
 		  conn->status = CONN_CLOSING;
 
