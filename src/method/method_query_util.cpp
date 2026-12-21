@@ -529,42 +529,6 @@ namespace cubmethod
 	      }
 	  }
       }
-    else if (stmt_status == SINGLE_QUOTED_STRING)
-      {
-	for (; index < sql_len; index++)
-	  {
-	    if (sql[index] == '\'' && sql[index + 1] == '\'')
-	      {
-		index++;
-	      }
-	    else if (/* cas_default_no_backslash_escapes == false && */ sql[index] == '\\')
-	      {
-		index++;
-	      }
-	    else if (sql[index] == '\'')
-	      {
-		break;
-	      }
-	  }
-      }
-    else if (stmt_status == DOUBLE_QUOTED_STRING)
-      {
-	for (; index < sql_len; index++)
-	  {
-	    if (sql[index] == '\"' && sql[index + 1] == '\"')
-	      {
-		index++;
-	      }
-	    else if (/* cas_default_no_backslash_escapes == false && */ sql[index] == '\\')
-	      {
-		index++;
-	      }
-	    else if (sql[index] == '\"')
-	      {
-		break;
-	      }
-	  }
-      }
 
     return index;
   }

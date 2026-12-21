@@ -37,9 +37,7 @@ namespace cubmethod
     NONE_TOKENS,
     SQL_STYLE_COMMENT,
     C_STYLE_COMMENT,
-    CPP_STYLE_COMMENT,
-    SINGLE_QUOTED_STRING,
-    DOUBLE_QUOTED_STRING
+    CPP_STYLE_COMMENT
   } STATEMENT_STATUS;
 
   int consume_tokens (const std::string &sql, int index, STATEMENT_STATUS stmt_status);
