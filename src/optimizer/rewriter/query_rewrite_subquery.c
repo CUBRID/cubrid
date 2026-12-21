@@ -474,9 +474,10 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
 	      return false;
 	    }
 
-	  /* the item guard tests the item on rows the subquery WHERE and its joins have yet to drop: IS NULL on a column
-	   * cannot fail there, an expression could (a conversion error the subquery never raises) */
-	  if (info->item_nullable && item->node_type != PT_NAME)
+	  /* a guard computes its operand where NOT IN would not: the item on rows the subquery WHERE and its joins have yet
+	   * to drop, the lhs on every outer row even when the subquery is empty.  IS NULL on a column cannot fail there, an
+	   * expression could (a conversion error NOT IN never raises) */
+	  if ((info->item_nullable && item->node_type != PT_NAME) || (info->lhs_nullable && lhs->node_type != PT_NAME))
 	    {
 	      return false;
 	    }
