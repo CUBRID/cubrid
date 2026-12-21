@@ -25133,8 +25133,7 @@ heap_bestspace_checkpoint (THREAD_ENTRY * thread_p, bool * busy)
   if (!LOG_ISRESTARTED () && log_Gl.rcv_phase == LOG_RECOVERY_ANALYSIS_PHASE)
     {
       /* log_final () at a shutdown with 2PC loose ends: the shutdown wrote the maps before it, as for any shutdown,
-       * and the system transactions are gone, so nothing can be logged now. Nor may this fail: logpb_checkpoint ()
-       * would then release the log critical section that log_final () holds */
+       * and the system transactions are gone, so nothing can be logged now */
       return NO_ERROR;
     }
   if (!LOG_ISRESTARTED ())
