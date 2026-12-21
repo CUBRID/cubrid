@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -1057,8 +1056,7 @@ domain_coercion_of_plan (const DOMAIN_COERCION_PLAN * plan, DOMAIN_OPERAND_COERC
 }
 
 /* The cached domain tp_domain_resolve (type, NULL, precision, 0, NULL, collation_id) gives a string (the collation's
- * codeset) or a bit string, found without the transient domain tp_domain_resolve makes and frees; a domain not
- * cached yet, and one of another type, are tp_domain_resolve's. */
+ * codeset) or a bit string; a domain not cached yet, and one of another type, are tp_domain_resolve's. */
 static const TP_DOMAIN *
 domain_character_domain (DB_TYPE type, int precision, int collation_id)
 {

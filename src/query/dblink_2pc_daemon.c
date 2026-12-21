@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -348,6 +347,7 @@ dblink_2pc_recovery_callback (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg
   /* Build participant info from row data */
   memset (&participant, 0, sizeof (participant));
   participant.conn_handle = row_data->bqual;
+  participant.global_tran_oid = row_data->oid;
   snprintf (participant.conn_url, sizeof (participant.conn_url), "%s", row_data->conn_url);
   snprintf (participant.user_name, sizeof (participant.user_name), "%s", row_data->user_name);
   snprintf (participant.password, sizeof (participant.password), "%s", row_data->password);
@@ -476,7 +476,8 @@ dblink_2pc_daemon_execute (cubthread::entry & thread_ref)
 						TRAN_LOCK_INFINITE_WAIT, TRAN_READ_COMMITTED);
       if (tran_index != NULL_TRAN_INDEX)
 	{
-	  int del_error = dblink_global_tran_delete_row (thread_p, e.gtrid, e.participant.conn_handle);
+	  int del_error = dblink_global_tran_delete_row (thread_p, &e.participant.global_tran_oid, e.gtrid,
+							 e.participant.conn_handle);
 	  if (del_error == NO_ERROR)
 	    {
 	      xtran_server_commit (thread_p, false);
@@ -687,6 +688,141 @@ dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p)
   assert (n == count);
   *pending_p = pending;
   *count_p = n;
+
+  return NO_ERROR;
+}
+
+/*
+ * dblink_2pc_daemon_forget - Stop delivering a decision: take it off the queue and delete its _db_global_tran row
+ *
+ * return: NO_ERROR, ER_LOG_2PC_DECISION_IN_FLIGHT, ER_LOG_2PC_FORGET_NOT_FOUND or the error of the delete
+ *
+ *   thread_p(in): the thread of a client request
+ *   gtrid(in), bqual(in): the decision for the participant bqual of the global transaction gtrid
+ *
+ * Note: cubrid killtran --forget --xid <gtrid>:<bqual>, for a participant that is gone for good or whose branch the DBA
+ *       ended by hand. The decision being delivered right now is not taken. A row without a queue entry (one whose
+ *       retry could not be queued again) is deleted all the same, so that the next restart does not replay it.
+ *       When the delete fails, the entry goes back on the queue.
+ *       (gtrid, bqual) may name more than one transaction (dblink_global_tran_delete_row ()): the entry taken is the
+ *       first one queued, and its own row is deleted. A row without an entry is deleted only when no other live row
+ *       has the pair (ER_LOG_2PC_FORGET_AMBIGUOUS otherwise).
+ *       The delete is a sub-transaction of the request that commits by itself, as the entry it pairs with leaves
+ *       the queue for good here: the client that asked for it may end its transaction either way, or disconnect.
+ */
+int
+dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
+{
+  GLOBAL_TRAN_QUEUE_ENTRY removed;
+  LOG_TDES *tdes;
+  bool in_queue = false, row_not_found = false;
+  char what[MAX_LEN_CONNECTION_URL + 128];
+  int i, j, error;
+
+  memset (&removed, 0, sizeof (removed));
+
+  pthread_mutex_lock (&global_tran_queue_mutex);
+
+  if (global_tran_queue != NULL)
+    {
+      if (global_tran_in_flight_valid && global_tran_in_flight.gtrid == gtrid
+	  && global_tran_in_flight.participant.conn_handle == bqual)
+	{
+	  char state = global_tran_in_flight.state;
+
+	  pthread_mutex_unlock (&global_tran_queue_mutex);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_DECISION_IN_FLIGHT, 3,
+		  (state == DBLINK_2PC_STATE_COMMIT) ? "commit" : "abort", gtrid, bqual);
+	  return ER_LOG_2PC_DECISION_IN_FLIGHT;
+	}
+
+      for (i = 0; i < global_tran_queue_count; i++)
+	{
+	  int nth = (global_tran_queue_head + i) % global_tran_queue_size;
+
+	  if (global_tran_queue[nth].gtrid != gtrid || global_tran_queue[nth].participant.conn_handle != bqual)
+	    {
+	      continue;
+	    }
+
+	  removed = global_tran_queue[nth];
+	  in_queue = true;
+
+	  /* close the gap: the entries after it move one place towards the head */
+	  for (j = i; j < global_tran_queue_count - 1; j++)
+	    {
+	      global_tran_queue[(global_tran_queue_head + j) % global_tran_queue_size] =
+		global_tran_queue[(global_tran_queue_head + j + 1) % global_tran_queue_size];
+	    }
+	  global_tran_queue_tail = (global_tran_queue_tail - 1 + global_tran_queue_size) % global_tran_queue_size;
+	  global_tran_queue_count--;
+	  memset (&global_tran_queue[global_tran_queue_tail], 0, sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+	  break;
+	}
+    }
+
+  pthread_mutex_unlock (&global_tran_queue_mutex);
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  assert (tdes != NULL);
+
+  log_sysop_start (thread_p);
+  logtb_get_new_subtransaction_mvccid (thread_p, &tdes->mvccinfo);
+  /* the row of the entry taken, by its OID: another transaction may have a row with the same (gtrid, bqual)
+   * (dblink_global_tran_delete_row ()). Without an entry, the only live row of the pair */
+  error =
+    dblink_global_tran_delete_row_ex (thread_p, in_queue ? &removed.participant.global_tran_oid : NULL, gtrid, bqual,
+				      &row_not_found);
+  if (error == NO_ERROR)
+    {
+      log_sysop_commit (thread_p);
+      /* nothing else asks for a flush (cubrid killtran ends without a commit): a crash would bring the row back, and
+       * recovery would deliver the decision the DBA gave up. Flush up to the commit as the insert of the row does. */
+      logpb_flush_log_for_wal (thread_p, &tdes->tail_lsa);
+    }
+  else
+    {
+      log_sysop_abort (thread_p);
+    }
+  logtb_complete_sub_mvcc (thread_p, tdes);
+
+  if (error != NO_ERROR && !row_not_found)
+    {
+      if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
+      error = er_errid ();
+
+      /* keep delivering it; its row is still there */
+      if (in_queue && global_tran_queue_push (&removed, false) != NO_ERROR)
+	{
+	  dblink_2pc_completion_settle (removed.completion);
+	}
+      return error;
+    }
+
+  if (!in_queue && row_not_found)
+    {
+      snprintf (what, sizeof (what), "GTRID %d, BQUAL %d", gtrid, bqual);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGET_NOT_FOUND, 1, what);
+      return ER_LOG_2PC_FORGET_NOT_FOUND;
+    }
+
+  if (in_queue)
+    {
+      /* nobody delivers it any more: a commit path still waiting for it stops waiting */
+      dblink_2pc_completion_settle (removed.completion);
+      snprintf (what, sizeof (what), "the undelivered %s decision for GTRID %d, BQUAL %d to %s",
+		(removed.state == DBLINK_2PC_STATE_COMMIT) ? "commit" : "abort", gtrid, bqual,
+		removed.participant.conn_url);
+    }
+  else
+    {
+      snprintf (what, sizeof (what), "the undelivered decision for GTRID %d, BQUAL %d", gtrid, bqual);
+    }
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGOTTEN, 1, what);
+  er_clear ();
 
   return NO_ERROR;
 }
