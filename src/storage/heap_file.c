@@ -13214,11 +13214,13 @@ heap_recdes_get_oos_inline_stub (const RECDES * recdes, int location, char **stu
       return ER_FAILED;
     }
 
-  /* The field must start past the table entries just read, be exactly one stub wide and end inside the record. */
+  /* The field must start past the table entries just read, be exactly one stub wide and end inside the record.
+   * The start is bounded by the bytes left in the record before the end is derived from it, so corrupted
+   * 4-byte offsets cannot overflow any of these expressions into a passing check (CBRD-29074). */
   this_offset = OR_GET_VAR_OFFSET (this_entry);
   next_offset = OR_GET_VAR_OFFSET (next_entry);
-  if (this_offset < (location + 2) * offset_size || next_offset - this_offset != OR_OOS_INLINE_SIZE
-      || header_size + next_offset > recdes->length)
+  if (this_offset < (location + 2) * offset_size || this_offset > recdes->length - header_size - OR_OOS_INLINE_SIZE
+      || next_offset != this_offset + OR_OOS_INLINE_SIZE)
     {
       return ER_FAILED;
     }
