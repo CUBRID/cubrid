@@ -192,7 +192,8 @@
    && ((xasl)->aptr_list == NULL) && ((xasl)->scan_ptr == NULL))
 
 /* Give back the row lock of an object the predicate rejected.  A request the scan counted as the statement's
- * gives its count back too, or the statement's release would undo a request nobody holds. */
+ * gives its count back too, or the statement's release would undo a request nobody holds.  The NULL row of an
+ * outer join locked nothing, and an index scan still points at the last row it read. */
 #define QEXEC_UNLOCK_UNQUALIFIED_OID(thread_p, xasl) \
   do \
     { \
@@ -200,6 +201,10 @@
       SCAN_ID *scan_id = &xasl->curr_spec->s_id; \
       const OID *unlock_oid = NULL; \
       const OID *unlock_class_oid = NULL; \
+      if (scan_id->null_fetched) \
+	{ \
+	  break; \
+	} \
       if (scan_id->type == S_HEAP_SCAN) \
 	{ \
 	  unlock_oid = &scan_id->s.hsid.curr_oid; \
