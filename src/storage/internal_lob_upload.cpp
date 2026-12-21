@@ -135,7 +135,8 @@ static const size_t INTERNAL_LOB_UPLOAD_MAX_PENDING = 65536;
 static const DB_BIGINT INTERNAL_LOB_UPLOAD_MAX_STAGED_BYTES = 4 * DB_MAX_INTERNAL_LOB_LENGTH;
 
 int
-internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT logical_length, INT64 &token)
+internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT logical_length, INT64 &token,
+				  INT64 owner)
 {
   payload_map::iterator entry;
   char error_message[192];
@@ -159,8 +160,9 @@ internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT
     }
 
   std::lock_guard<std::mutex> guard (m_mutex);
-  if (m_payloads.size () >= INTERNAL_LOB_UPLOAD_MAX_PENDING
-      || (data_length > 0 && m_staged_bytes > INTERNAL_LOB_UPLOAD_MAX_STAGED_BYTES - data_length))
+  /* the query that owns a payload drops it when it ends (abort_owner), so only client uploads are limited */
+  if (owner == 0 && (m_payloads.size () >= INTERNAL_LOB_UPLOAD_MAX_PENDING
+		     || (data_length > 0 && m_staged_bytes > INTERNAL_LOB_UPLOAD_MAX_STAGED_BYTES - data_length)))
     {
       return stream_session_set_error ("too many LOB uploads pending in this session; execute or close them");
     }
@@ -189,6 +191,7 @@ internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   entry->second.type = type;
+  entry->second.owner = owner;
   entry->second.data_length = data_length;
   entry->second.logical_length = logical_length;
   if (shared)
@@ -219,7 +222,8 @@ internal_lob_upload_store::append (INT64 token, const char *data, int data_size)
     }
   /* only an upload of unknown length grows to a sector in a shared spool; it is copied out first */
   move = found->second.in_shared && found->second.received + data_size >= DB_SECTORSIZE;
-  if (m_staged_bytes > INTERNAL_LOB_UPLOAD_MAX_STAGED_BYTES - data_size - (move ? found->second.received : 0))
+  if (found->second.owner == 0
+      && m_staged_bytes > INTERNAL_LOB_UPLOAD_MAX_STAGED_BYTES - data_size - (move ? found->second.received : 0))
     {
       return stream_session_set_error ("too many LOB uploads pending in this session; execute or close them");
     }
@@ -353,6 +357,32 @@ internal_lob_upload_store::consume (THREAD_ENTRY *thread_p, INT64 token, const O
   }
 
   return error;
+}
+
+/*
+ * abort_owner () - The query that staged payloads for its own rows ends: drop every one of them, consumed or not.
+ */
+void
+internal_lob_upload_store::abort_owner (INT64 owner)
+{
+  std::lock_guard<std::mutex> guard (m_mutex);
+
+  for (auto it = m_payloads.begin (); it != m_payloads.end ();)
+    {
+      if (owner == 0 || it->second.owner != owner)
+	{
+	  ++it;
+	}
+      else if (it->second.use_count > 0)
+	{
+	  it->second.pending_erase = true;
+	  ++it;
+	}
+      else
+	{
+	  it = erase (it);
+	}
+    }
 }
 
 /*

@@ -118,11 +118,12 @@ extern bool session_has_internal_lob_dml_stream (THREAD_ENTRY * thread_p);
 extern int session_internal_lob_dml_consume (THREAD_ENTRY * thread_p, int slot, const OID * class_oid,
 					     DB_TYPE expected_type, INTERNAL_LOB_LOCATOR * locator);
 extern int session_internal_lob_upload_begin (THREAD_ENTRY * thread_p, DB_TYPE type, DB_BIGINT data_length,
-					      DB_BIGINT logical_length, INT64 * token);
+					      DB_BIGINT logical_length, INT64 owner, INT64 * token);
 extern int session_internal_lob_upload_append (THREAD_ENTRY * thread_p, INT64 token, const char *data, int data_size);
 extern int session_internal_lob_upload_end (THREAD_ENTRY * thread_p, INT64 token);
 extern int session_internal_lob_upload_abort (THREAD_ENTRY * thread_p, INT64 token);
 extern int session_internal_lob_upload_release (THREAD_ENTRY * thread_p, INT64 token);
+extern void session_internal_lob_upload_abort_owner (THREAD_ENTRY * thread_p, INT64 owner);
 extern int session_internal_lob_upload_consume (THREAD_ENTRY * thread_p, INT64 token, const OID * class_oid,
 						DB_TYPE expected_type, INTERNAL_LOB_LOCATOR * locator);
 extern int session_internal_lob_load_consume (THREAD_ENTRY * thread_p, INT64 slot, const OID * class_oid,

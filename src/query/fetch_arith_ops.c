@@ -56,6 +56,7 @@
 #include "subquery_cache.h"
 #include "pl_executor.hpp"
 #include "dbtype.h"
+#include "internal_lob_marker.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -2927,16 +2928,106 @@ fetch_op_clob_to_char (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 }
 
 
+/*
+ * fetch_stage_lob_upload () - Stage the bytes of a CHAR_TO_CLOB or BIT_TO_BLOB that an INSERT ... SELECT stores as it
+ *   is in a temp file of the session, so that the row carries only the upload's token instead of the whole value
+ *   return: NO_ERROR, or error code
+ *   staged(out): false for a value under a sector, which the caller converts in memory
+ *
+ * The query owns the upload: qexec_execute_insert () drops it when the statement ends.
+ */
+static int
+fetch_stage_lob_upload (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a, DB_TYPE lob_type, bool * staged)
+{
+  const DB_VALUE *src = a->peek_left;
+  const DB_TYPE src_type = DB_VALUE_DOMAIN_TYPE (src);
+  const char *data = NULL;
+  int data_size = 0;
+  DB_BIGINT logical_length;
+  INT64 owner;
+  INT64 token = 0;
+  char text[128];
+  int text_len;
+  int error;
+
+  *staged = false;
+  if (a->vd == NULL || a->vd->xasl_state == NULL)
+    {
+      return NO_ERROR;
+    }
+  owner = (INT64) a->vd->xasl_state->query_id;
+
+  if (lob_type == DB_TYPE_BLOB && (src_type == DB_TYPE_BIT || src_type == DB_TYPE_VARBIT))
+    {
+      int bit_length = 0;
+
+      data = (const char *) db_get_bit (src, &bit_length);
+      data_size = QSTR_NUM_BYTES (bit_length);
+      logical_length = bit_length;
+    }
+  else if (QSTR_IS_ANY_CHAR (src_type))
+    {
+      data = db_get_string (src);
+      data_size = db_get_string_size (src);
+      logical_length = (lob_type == DB_TYPE_BLOB) ? 8 * (DB_BIGINT) data_size : data_size;
+    }
+
+  /* a small value costs less in memory than in a temp file; another type gets its error from the conversion */
+  if (data == NULL || data_size < DB_SECTORSIZE || owner <= 0)
+    {
+      return NO_ERROR;
+    }
+
+  error = session_internal_lob_upload_begin (thread_p, lob_type, data_size, logical_length, owner, &token);
+  if (error == NO_ERROR)
+    {
+      error = session_internal_lob_upload_append (thread_p, token, data, data_size);
+    }
+  if (error == NO_ERROR)
+    {
+      error = session_internal_lob_upload_end (thread_p, token);
+    }
+  if (error == NO_ERROR)
+    {
+      text_len = snprintf (text, sizeof (text), INTERNAL_LOB_UPLOAD_PREFIX "%c:%lld:%lld:%lld",
+			   lob_type == DB_TYPE_BLOB ? 'B' : 'C', (long long) token, (long long) data_size,
+			   (long long) logical_length);
+      error = db_make_internal_lob_marker_value (a->arithptr->value, lob_type, text, text_len,
+						 DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD);
+    }
+  if (error != NO_ERROR)
+    {
+      /* a failed append has dropped the payload already; release () does not mind */
+      (void) session_internal_lob_upload_release (thread_p, token);
+      return error;
+    }
+
+  *staged = true;
+  return NO_ERROR;
+}
+
+
 /* T_BIT_TO_BLOB */
 static int
 fetch_op_bit_to_blob (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 {
   ARITH_TYPE *arithptr = a->arithptr;
   DB_VALUE *peek_left = a->peek_left;
+  bool is_staged = false;
 
   if (DB_IS_NULL (peek_left))
     {
       PRIM_SET_NULL (arithptr->value);
+    }
+  /* a value an INSERT ... SELECT stores as it is */
+  else if (REGU_VARIABLE_IS_FLAGED (a->regu_var, REGU_VARIABLE_INTERNAL_LOB_STREAM)
+	   && fetch_stage_lob_upload (thread_p, a, DB_TYPE_BLOB, &is_staged) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  else if (is_staged)
+    {
+      return NO_ERROR;
     }
   else if (DB_VALUE_DOMAIN_TYPE (peek_left) == DB_TYPE_BIT || DB_VALUE_DOMAIN_TYPE (peek_left) == DB_TYPE_VARBIT)
     {
@@ -2963,12 +3054,19 @@ fetch_op_char_to_clob (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 {
   ARITH_TYPE *arithptr = a->arithptr;
   DB_VALUE *peek_left = a->peek_left;
+  bool is_staged = false;
 
   if (DB_IS_NULL (peek_left))
     {
       PRIM_SET_NULL (arithptr->value);
     }
-  else if (db_char_to_clob (peek_left, arithptr->value) != NO_ERROR)
+  /* a value an INSERT ... SELECT stores as it is */
+  else if (REGU_VARIABLE_IS_FLAGED (a->regu_var, REGU_VARIABLE_INTERNAL_LOB_STREAM)
+	   && fetch_stage_lob_upload (thread_p, a, DB_TYPE_CLOB, &is_staged) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  else if (!is_staged && db_char_to_clob (peek_left, arithptr->value) != NO_ERROR)
     {
       return ER_FAILED;
     }

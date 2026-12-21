@@ -803,7 +803,7 @@ static int qexec_remote_merge_key_text (THREAD_ENTRY * thread_p, const MERGE_PRO
 static int qexec_check_remote_merge_duplicate_keys (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_remote_merge_source (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, bool skip_aptr);
-static void qexec_set_internal_lob_pending_insert (XASL_NODE * xasl);
+static bool qexec_set_internal_lob_pending_insert (XASL_NODE * xasl);
 static int qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PROC_NODE * insert,
 					     HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state);
 static int qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
@@ -24478,6 +24478,7 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   int satisfies_constraints;
   HEAP_SCANCACHE scan_cache;
   bool scan_cache_inited = false;
+  bool stages_lob_uploads = false;
   int scan_cache_op_type = 0;
   int force_count = 0;
   int num_default_expr = 0;
@@ -24507,7 +24508,7 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 
   if (!skip_aptr && aptr)
     {
-      qexec_set_internal_lob_pending_insert (xasl);
+      stages_lob_uploads = qexec_set_internal_lob_pending_insert (xasl);
       if (QEXEC_IS_SUBQUERY_CACHE (aptr))
 	{
 	  if (qexec_execute_subquery_for_result_cache (thread_p, aptr, xasl_state) != NO_ERROR)
@@ -24519,6 +24520,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
       else if (qexec_execute_mainblock (thread_p, aptr, xasl_state, NULL) != NO_ERROR)
 	{
 	  qexec_failure_line (__LINE__, xasl_state);
+	  if (stages_lob_uploads)
+	    {
+	      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+	    }
 	  return ER_FAILED;
 	}
     }
@@ -25375,9 +25380,19 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   /* the list of the generated keys keeps its last page fixed until it is closed */
   qfile_close_list (thread_p, xasl->list_id);
 
+  /* the uploads the select staged for its CHAR_TO_CLOB/BIT_TO_BLOB columns, consumed or not */
+  if (stages_lob_uploads)
+    {
+      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+    }
+
   return NO_ERROR;
 
 exit_on_error:
+  if (stages_lob_uploads)
+    {
+      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+    }
   (void) session_reset_cur_insert_id (thread_p);
   for (k = 0; k < num_default_expr; k++)
     {
@@ -29387,17 +29402,20 @@ qexec_set_internal_lob_stream_output (xasl_node * xasl, bool to_client)
 /*
  * qexec_set_internal_lob_pending_insert () - Mark the BFILE_TO_BLOB/CFILE_TO_CLOB columns of an INSERT ... SELECT
  *   that go as they are into a BLOB/CLOB attribute: each hands the insert a pending marker naming its external file,
- *   which the heap streams into the chain, instead of a value bounded by the DB_VALUE length
+ *   which the heap streams into the chain, instead of a value bounded by the DB_VALUE length. A CHAR_TO_CLOB or
+ *   BIT_TO_BLOB column hands it the token of an upload it staged (fetch_stage_lob_upload) instead of the whole value.
+ *   return: true when a CHAR_TO_CLOB or BIT_TO_BLOB column is marked: the insert drops its uploads when it ends
  *   xasl(in): the INSERT_PROC whose aptr is about to run
  *
  * As qexec_set_internal_lob_stream_output (): a column the select still compares keeps its value, and so does one
  * whose list the subquery cache shares or a remote sink or ON DUPLICATE KEY UPDATE reads. The clone is reused by
  * later executions, so the mark is cleared as well as set.
  */
-static void
+static bool
 qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
 {
   INSERT_PROC_NODE *insert = &xasl->proc.insert;
+  bool stages_uploads = false;
   XASL_NODE *aptr = xasl->aptr_list;
   REGU_VARIABLE_LIST valp;
   SORT_LIST *sort;
@@ -29406,7 +29424,7 @@ qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
 
   if (aptr == NULL || aptr->outptr_list == NULL)
     {
-      return;
+      return false;
     }
 
   allowed = (xasl->spec_list != NULL && aptr->type == BUILDLIST_PROC && !QEXEC_IS_SUBQUERY_CACHE (aptr)
@@ -29425,9 +29443,10 @@ qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
       if (mark)
 	{
 	  OPERATOR_TYPE opcode = regu->value.arithptr->opcode;
-	  DB_TYPE lob_type = (opcode == T_BFILE_TO_BLOB) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
+	  DB_TYPE lob_type = (opcode == T_BFILE_TO_BLOB || opcode == T_BIT_TO_BLOB) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
 
-	  mark = ((opcode == T_BFILE_TO_BLOB || opcode == T_CFILE_TO_CLOB) && insert->value_types[k] == lob_type
+	  mark = ((opcode == T_BFILE_TO_BLOB || opcode == T_CFILE_TO_CLOB || opcode == T_BIT_TO_BLOB
+		   || opcode == T_CHAR_TO_CLOB) && insert->value_types[k] == lob_type
 		  && TP_DOMAIN_TYPE (insert->att_domains[k]) == lob_type);
 	}
 
@@ -29442,12 +29461,16 @@ qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
       if (mark)
 	{
 	  REGU_VARIABLE_SET_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	  stages_uploads = (stages_uploads || regu->value.arithptr->opcode == T_BIT_TO_BLOB
+			    || regu->value.arithptr->opcode == T_CHAR_TO_CLOB);
 	}
       else
 	{
 	  REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
 	}
     }
+
+  return stages_uploads;
 }
 
 /*
