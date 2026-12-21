@@ -374,7 +374,7 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 
 	      /* construct BTID_INT structure */
 	      btid_int.sys_btid = &bt_statsp->btid;
-	      if (btree_glean_root_header_info (thread_p, root_header, &btid_int, true) != NO_ERROR)
+	      if (btree_glean_root_header_info (thread_p, root, root_header, &btid_int, true) != NO_ERROR)
 		{
 		  pgbuf_unfix_and_init (thread_p, root);
 		  goto error;
@@ -401,9 +401,10 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 	      bt_statsp->pkeys = (INT64 *) malloc (bt_statsp->pkeys_size * sizeof (INT64));
 	      if (bt_statsp->pkeys == NULL)
 		{
-		  bt_statsp->pkeys_size = 0;
+		  /* report the size asked for, before it is reset */
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 			  bt_statsp->pkeys_size * sizeof (INT64));
+		  bt_statsp->pkeys_size = 0;
 		  goto error;
 		}
 
@@ -2351,7 +2352,7 @@ or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_INDEX) * n_btids);
 	  return;
 	}
-      /* all zero is also the "not computed" value of repl_key_digest, a lock-free atomic word */
+      /* all zero is also the "not computed" value of repl_key_digest and midxkey_domain, lock-free atomic words */
       memset ((void *) rep->indexes, 0, sizeof (OR_INDEX) * n_btids);
     }
 

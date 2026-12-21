@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -97,7 +96,7 @@ enum eb_etype
   EB_F64,			/* FLOAT, DOUBLE */
   EB_NUM,			/* NUMERIC: an int128 coefficient */
   EB_N64,			/* NUMERIC column of at most 18 digits: an int64 coefficient */
-  EB_STR			/* VARCHAR, CHAR: pointed only, read by string leaves from the record */
+  EB_STR			/* VARCHAR, CHAR: pointed only, read from the record by string leaves and MIN/MAX */
 };
 
 #define EB_IS_NUM(etype) ((etype) == EB_NUM || (etype) == EB_N64)
@@ -252,6 +251,9 @@ struct eb_col
 				 * scratch; 0 for a column the batch reads in the short format only */
   char *scratch;		/* cap slots of max_bytes bytes: the chunk's decompressed values (expr_batch_init ()) */
   unsigned char *scratch_set;	/* per row of the chunk: 1 once its slot holds the row's value (eb_cell_str_long ()) */
+  unsigned char agg_read;	/* a MIN/MAX operand: its cells read before the consumer runs (eb_load_agg_strs ()) */
+  const char **agg_str;		/* per row of the chunk: its value, NULL for NULL */
+  int *agg_len;
 };
 
 /* a GROUP BY key column: its type and domain (where its bytes sit in a record is the representation's, EB_REPR) */
@@ -282,6 +284,11 @@ struct eb_step
 /* an integer IN list this long or longer is searched by bisection (eb_load_in_list ()): below it the row's walk
  * over the list costs less than the search */
 #define EB_IN_SORTED_MIN 16
+/* the most values an IN leaf holds; an OR of equalities is collected up to as many (expr_pred_eq_list ()) */
+#define EB_IN_LIST_MAX 1024
+#if EXPR_EQ_LIST_MAX > EB_IN_LIST_MAX
+#error "an equality list longer than an IN leaf holds"
+#endif
 
 /* a raw filter term "column op constant"; the constant's source is in EB_LEAF_SRC */
 typedef struct eb_leaf EB_LEAF;
@@ -507,7 +514,7 @@ struct eb_build
   int *cell_vec;		/* program cell -> vector, or -1 */
   int n_cell_vec;
   bool *step_needed;		/* the program steps to translate (NULL: all) */
-  bool allow_str;		/* a VARCHAR or CHAR column may be placed (a string leaf asks; nothing else reads one) */
+  bool allow_str;		/* a VARCHAR or CHAR column may be placed (a string leaf, a hash build or a MIN/MAX asks) */
   int pending_pop[EB_MASK_DEPTH];	/* step index at which a pushed mask pops */
   int n_pending;
 };
@@ -515,7 +522,8 @@ struct eb_build
 static int eb_elem_size (int etype);
 struct expr_raw_leaf_info;
 static int eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out);
-static int eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out);
+static int eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * const *values,
+			   int n_values, int *out);
 static inline int eb_leaf_side (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int vec, int col, int r,
 				int64_t * i, double *d);
 static int eb_grow (THREAD_ENTRY * thread_p, void **arr, int *cap, int n, size_t elem);
@@ -1110,6 +1118,9 @@ eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid)
   col->max_bytes = max_bytes;
   col->scratch = NULL;
   col->scratch_set = NULL;
+  col->agg_read = 0;
+  col->agg_str = NULL;
+  col->agg_len = NULL;
   plan->vsrc[vec].precision = loc.precision;
   plan->vsrc[vec].scale = (short) loc.scale;
   return vec;
@@ -1313,7 +1324,7 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
     }
   if (info->k_set != NULL)
     {
-      return eb_add_in_leaf (b, info, out);
+      return eb_add_in_leaf (b, info, NULL, 0, out);
     }
   if (info->fast_type == DB_TYPE_VARCHAR || info->fast_type == DB_TYPE_CHAR)
     {
@@ -1547,10 +1558,67 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   return NO_ERROR;
 }
 
+/* whether a string comparison with the constant k ignores trailing spaces, as mr_cmpval_char () and
+ * mr_cmpval_string () decide: always between two fixed-length strings (a CHAR column and a CHAR literal), else by
+ * the system parameter */
+static unsigned char
+eb_str_ti_of (DB_TYPE k_type, const DB_VALUE * k)
+{
+  static const bool ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
+
+  return (ti || (k_type == DB_TYPE_CHAR && DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_CHAR)) ? 1 : 0;
+}
+
+/* whether eb_load_in_list () takes every value of an OR of equalities: the values are fixed for the execution
+ * (expr_raw_info_is_col_eq_const ()), so this is known at build.  A list it would refuse at the first chunk sends
+ * the whole scan to the row path (consts_why), where the OR's own disjuncts (eb_add_or_leaf ()) are each taken or
+ * left by themselves -- a mix of CHAR and VARCHAR constants each with its own trailing-space rule, a constant of
+ * another codeset or collation compared by the row path alone */
+static bool
+eb_eq_list_loadable (const EB_COL * col, int etype, DB_TYPE k_type, const DB_VALUE * const *values, int n)
+{
+  int i, ti = -1;
+
+  for (i = 0; i < n; i++)
+    {
+      const DB_VALUE *k = values[i];
+      DB_TYPE t;
+
+      if (k == NULL)
+	{
+	  return false;
+	}
+      if (DB_IS_NULL (k))
+	{
+	  continue;
+	}
+      t = DB_VALUE_DOMAIN_TYPE (k);
+      if (etype == EB_STR)
+	{
+	  if ((t != DB_TYPE_VARCHAR && t != DB_TYPE_CHAR) || db_get_string_codeset (k) != col->codeset
+	      || db_get_string_collation (k) != col->collation)
+	    {
+	      return false;
+	    }
+	  if (ti >= 0 && eb_str_ti_of (k_type, k) != ti)
+	    {
+	      return false;
+	    }
+	  ti = eb_str_ti_of (k_type, k);
+	}
+      else if (k_type == DB_TYPE_DATE ? (t != DB_TYPE_DATE)
+	       : (t != DB_TYPE_INTEGER && t != DB_TYPE_SHORT && t != DB_TYPE_BIGINT))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
 /* an IN leaf (expr_pred_term_in_info ()): the column, and the list's values for this execution; -1 when the term
  * stays with the row path */
 static int
-eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
+eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * const *values, int n_values, int *out)
 {
   EXPR_BATCH_PLAN *plan = b->plan;
   REGU_VARIABLE_LIST op;
@@ -1578,15 +1646,29 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
     {
       return NO_ERROR;
     }
-  if (info->k_set->type == TYPE_DBVAL)
+  if (values != NULL
+      && !eb_eq_list_loadable (&plan->cols[eb_col_of_vec (plan, vec)], etype, info->fast_type, values, n_values))
+    {
+      return NO_ERROR;
+    }
+  if (values != NULL)
+    {
+      /* "col = c1 OR ... OR col = cn" over one column -- what "col IN (c1, ..., cn)" arrives as when no index
+       * serves the column (expr_pred_eq_list ()): the constants themselves.  One leaf that looks the row's
+       * value up in the list, where the OR's disjuncts (eb_add_or_leaf ()) are each compared for every row and
+       * are taken only up to PRED_OR_RAW_MAX_DISJUNCTS of them */
+      n = n_values;
+    }
+  else if (info->k_set->type == TYPE_DBVAL)
     {
       n = set_size (db_get_set (&info->k_set->value.dbval));
     }
-  for (op = (info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL; op != NULL; op = op->next)
+  for (op = (values == NULL && info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL;
+       op != NULL; op = op->next)
     {
       n++;
     }
-  if (n <= 0 || n > 1024)
+  if (n <= 0 || n > EB_IN_LIST_MAX)
     {
       return NO_ERROR;
     }
@@ -1607,7 +1689,16 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
     {
       return ER_FAILED;
     }
-  if (info->k_set->type == TYPE_DBVAL)
+  if (values != NULL)
+    {
+      int e;
+
+      for (e = 0; e < n; e++)
+	{
+	  leaf->k_list[e] = values[e];
+	}
+    }
+  else if (info->k_set->type == TYPE_DBVAL)
     {
       /* a set literal: its elements peeked into the plan's arena, the set living as long as the plan */
       DB_COLLECTION *coll = db_get_set (&info->k_set->value.dbval);
@@ -1629,14 +1720,17 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
 	  leaf->k_list[e] = &elems[e];
 	}
     }
-  n = 0;
-  for (op = (info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL; op != NULL; op = op->next)
+  if (values == NULL)
     {
-      leaf->k_list[n++] = expr_raw_const_value (&op->value, b->in->vd);
-    }
-  if (info->k_set->type == TYPE_DBVAL)
-    {
-      n = set_size (db_get_set (&info->k_set->value.dbval));
+      n = 0;
+      for (op = (info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL; op != NULL; op = op->next)
+	{
+	  leaf->k_list[n++] = expr_raw_const_value (&op->value, b->in->vd);
+	}
+      if (info->k_set->type == TYPE_DBVAL)
+	{
+	  n = set_size (db_get_set (&info->k_set->value.dbval));
+	}
     }
   leaf->k_n = n;
   leaf->sub_start_v = info->sub_start;
@@ -1658,14 +1752,11 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   return NO_ERROR;
 }
 
-/* whether a string leaf's comparison ignores trailing spaces, as mr_cmpval_char () and mr_cmpval_string () decide:
- * always between two fixed-length strings (a CHAR column and a CHAR literal), else by the system parameter */
+/* whether a string leaf's comparison ignores trailing spaces (eb_str_ti_of ()) */
 static unsigned char
 eb_str_ti (const EB_LEAF * leaf, const DB_VALUE * k)
 {
-  static const bool ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
-
-  return (ti || (leaf->k_type == DB_TYPE_CHAR && DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_CHAR)) ? 1 : 0;
+  return eb_str_ti_of ((DB_TYPE) leaf->k_type, k);
 }
 
 /* The equality kernels of a string leaf ("=", "<>", IN): what the collation's comparison (QSTR_COMPARE ()) returns
@@ -2240,16 +2331,28 @@ eb_build_filter_interpreted (EB_BUILD * b)
       if (info[i].or_src != NULL)
 	{
 	  EXPR_RAW_LEAF_INFO sub[PRED_OR_RAW_MAX_LEAVES];
+	  EXPR_RAW_LEAF_INFO first;
+	  const DB_VALUE *eq_values[EXPR_EQ_LIST_MAX];	/* the constants of an OR of equalities */
 	  int len[PRED_OR_RAW_MAX_DISJUNCTS], nd;
 
-	  nd = expr_pred_or_raw_leaves (info[i].or_src, b->in->vd, sub, (int) DIM (sub), len, (int) DIM (len));
-	  if (nd < 0)
-	    {
-	      return eb_decline (b, "the data filter is interpreted");
-	    }
-	  if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+	  /* a list of values one column equals is an IN leaf, any other OR its disjuncts */
+	  leaf = -1;
+	  nd = expr_pred_eq_list (info[i].or_src, b->in->vd, &first, eq_values, EXPR_EQ_LIST_MAX);
+	  if (nd >= 2 && eb_add_in_leaf (b, &first, eq_values, nd, &leaf) != NO_ERROR)
 	    {
 	      return ER_FAILED;
+	    }
+	  if (leaf < 0)
+	    {
+	      nd = expr_pred_or_raw_leaves (info[i].or_src, b->in->vd, sub, (int) DIM (sub), len, (int) DIM (len));
+	      if (nd < 0)
+		{
+		  return eb_decline (b, "the data filter is interpreted");
+		}
+	      if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+		{
+		  return ER_FAILED;
+		}
 	    }
 	}
       else if (eb_add_raw_leaf (b, &info[i], &leaf) != NO_ERROR)
@@ -2307,13 +2410,25 @@ eb_build_filter (EB_BUILD * b)
       else
 	{
 	  EXPR_RAW_LEAF_INFO sub[PRED_OR_RAW_MAX_LEAVES];
+	  EXPR_RAW_LEAF_INFO first;
+	  const DB_VALUE *eq_values[EXPR_EQ_LIST_MAX];	/* the constants of an OR of equalities */
 	  int len[PRED_OR_RAW_MAX_DISJUNCTS], nd;
 
-	  nd = expr_scan_pred_kid_or_leaves (b->in->scan_pred_compiled, i, b->in->vd, sub, (int) DIM (sub), len,
-					     (int) DIM (len));
-	  if (nd > 0 && eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+	  /* a list of values one column equals is an IN leaf, any other OR its disjuncts */
+	  nd = expr_scan_pred_kid_eq_list (b->in->scan_pred_compiled, i, b->in->vd, &first, eq_values,
+					   EXPR_EQ_LIST_MAX);
+	  if (nd >= 2 && eb_add_in_leaf (b, &first, eq_values, nd, &leaf) != NO_ERROR)
 	    {
 	      return ER_FAILED;
+	    }
+	  if (leaf < 0)
+	    {
+	      nd = expr_scan_pred_kid_or_leaves (b->in->scan_pred_compiled, i, b->in->vd, sub, (int) DIM (sub), len,
+						 (int) DIM (len));
+	      if (nd > 0 && eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+		{
+		  return ER_FAILED;
+		}
 	    }
 	}
       plan->kid_leaf[i] = (leaf >= 0) ? leaf : -1;
@@ -3566,6 +3681,60 @@ eb_fused_tree (EB_BUILD * b, const REGU_VARIABLE * regu, int group, int *out_vec
 /* ---------------------------------------------------------------------------------------- */
 /* the aggregates */
 
+/*
+ * eb_minmax_operand_ok () - whether the batch picks a MIN/MAX's extreme from this operand vector
+ *   return: NO_ERROR, or EXPR_BATCH_FALLBACK (eb_decline ())
+ *   b(in): the build
+ *   agg(in): the MIN or MAX
+ *   vec(in): its operand vector
+ *   list_dom(in): a hash GROUP BY's list column domain of the operand, or NULL
+ */
+static int
+eb_minmax_operand_ok (EB_BUILD * b, const AGGREGATE_TYPE * agg, int vec, const TP_DOMAIN * list_dom)
+{
+  EXPR_BATCH_PLAN *plan = b->plan;
+  const EB_VEC *v = &plan->vecs[vec];
+  const TP_DOMAIN *acc_dom = agg->accumulator_domain.value_dom;
+  EB_COL *col;
+
+  switch (v->dbtype)
+    {
+    case DB_TYPE_SHORT:
+    case DB_TYPE_INTEGER:
+    case DB_TYPE_BIGINT:
+    case DB_TYPE_DATE:
+      return NO_ERROR;
+    case DB_TYPE_NUMERIC:
+      /* a literal packs as a floating NUMERIC, not in the domain the row path's value carries */
+      if (EB_IS_NUM (v->etype) && v->kind != EB_VK_SCALAR && acc_dom != NULL
+	  && TP_DOMAIN_TYPE (acc_dom) == DB_TYPE_NUMERIC)
+	{
+	  return NO_ERROR;
+	}
+      break;
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+      if (v->etype != EB_STR || v->kind != EB_VK_PTR || acc_dom == NULL || agg->accumulator_domain.first_conv != NULL)
+	{
+	  break;
+	}
+      col = &plan->cols[v->col];
+      if (TP_DOMAIN_TYPE (acc_dom) == (DB_TYPE) col->type && acc_dom->collation_id == col->collation
+	  && TP_DOMAIN_CODESET (acc_dom) == col->codeset
+	  && (list_dom == NULL || (list_dom->collation_id == col->collation
+				   && TP_DOMAIN_CODESET (list_dom) == col->codeset))
+	  && eb_str_eq_kind (col) != EB_STR_EQ_COLL)
+	{
+	  col->agg_read = 1;
+	  return NO_ERROR;
+	}
+      break;
+    default:
+      break;
+    }
+  return eb_decline (b, "a MIN/MAX operand type the batch does not order");
+}
+
 static int
 eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 {
@@ -3665,7 +3834,9 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 	    {
 	      return eb_decline (b, "an operand that is not a column of this scan");
 	    }
+	  b->allow_str = (agg->function == PT_MIN || agg->function == PT_MAX);
 	  vec = eb_new_col_vec (b, attr_cache, attrid);
+	  b->allow_str = false;
 	  if (vec < 0)
 	    {
 	      return EXPR_BATCH_FALLBACK;
@@ -3734,15 +3905,9 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 	  break;
 	case PT_MIN:
 	case PT_MAX:
-	  switch (plan->vecs[vec].dbtype)
+	  if (eb_minmax_operand_ok (b, agg, vec, NULL) != NO_ERROR)
 	    {
-	    case DB_TYPE_SHORT:
-	    case DB_TYPE_INTEGER:
-	    case DB_TYPE_BIGINT:
-	    case DB_TYPE_DATE:
-	      break;
-	    default:
-	      return eb_decline (b, "a MIN/MAX operand type the batch does not order");
+	      return EXPR_BATCH_FALLBACK;
 	    }
 	  break;
 	default:
@@ -3952,7 +4117,9 @@ eb_build_gby (EB_BUILD * b)
 	    {
 	      return eb_decline (b, "an aggregate column that is not a column of this scan");
 	    }
+	  b->allow_str = (agg->function == PT_MIN || agg->function == PT_MAX);
 	  vec = eb_new_col_vec (b, attr_cache, attrid);
+	  b->allow_str = false;
 	}
       if (vec < 0 || plan->vecs[vec].dbtype == DB_TYPE_UNKNOWN || dom == NULL)
 	{
@@ -4001,15 +4168,9 @@ eb_build_gby (EB_BUILD * b)
 	  break;
 	case PT_MIN:
 	case PT_MAX:
-	  switch (plan->vecs[vec].dbtype)
+	  if (eb_minmax_operand_ok (b, agg, vec, dom) != NO_ERROR)
 	    {
-	    case DB_TYPE_SHORT:
-	    case DB_TYPE_INTEGER:
-	    case DB_TYPE_BIGINT:
-	    case DB_TYPE_DATE:
-	      break;
-	    default:
-	      return eb_decline (b, "a MIN/MAX operand type the batch does not order");
+	      return EXPR_BATCH_FALLBACK;
 	    }
 	  break;
 	default:
@@ -4279,6 +4440,10 @@ expr_batch_init (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
 	    + ((v->kind == EB_VK_SHARED && EB_IS_NUM (v->etype)) ? 3 : 0);
 	}
     }
+  for (i = 0; i < plan->n_cols; i++)
+    {
+      per_row += plan->cols[i].agg_read ? sizeof (const char *) + sizeof (int) : 0;
+    }
   cap = eb_cap_of (per_row);
   for (i = 0; i < plan->n_cols; i++)
     {
@@ -4374,6 +4539,15 @@ expr_batch_init (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
 	  col->scratch = (char *) eb_arena_alloc (plan, (size_t) cap * (size_t) col->max_bytes);
 	  col->scratch_set = (unsigned char *) eb_arena_alloc (plan, (size_t) cap);
 	  if (col->scratch == NULL || col->scratch_set == NULL)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	}
+      if (col->agg_read)
+	{
+	  col->agg_str = (const char **) eb_arena_alloc (plan, sizeof (const char *) * (size_t) cap);
+	  col->agg_len = (int *) eb_arena_alloc (plan, sizeof (int) * (size_t) cap);
+	  if (col->agg_str == NULL || col->agg_len == NULL)
 	    {
 	      return ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
@@ -6261,6 +6435,46 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
   return NO_ERROR;
 }
 
+/*
+ * eb_load_agg_strs () - read the cells of the MIN/MAX string operands for the rows the filter kept
+ *   return: NO_ERROR, or EXPR_BATCH_FALLBACK for a cell the batch does not read
+ *   plan(in), batch(in): the chunk
+ *
+ * The consumer accumulates into the accumulators and must not fail after the first: a cell that would send the chunk
+ * to the row path does so here, before any accumulator changes.
+ */
+static int
+eb_load_agg_strs (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
+{
+  int c, j;
+
+  for (c = 0; c < plan->n_cols; c++)
+    {
+      EB_COL *col = &plan->cols[c];
+
+      if (!col->agg_read)
+	{
+	  continue;
+	}
+      for (j = 0; j < batch->n_sel; j++)
+	{
+	  int r = batch->sel[j];
+	  const char *str = NULL;
+	  int len = 0;
+	  int got = eb_cell_str (col, r, eb_col_loc (plan, batch, c, r), &batch->layout[r], &str, &len);
+
+	  if (got < 0)
+	    {
+	      return eb_fallback (plan, (got == -2) ? "a string the batch does not decompress"
+				  : "a string the batch does not read from the record");
+	    }
+	  col->agg_str[r] = (got > 0) ? str : NULL;
+	  col->agg_len[r] = len;
+	}
+    }
+  return NO_ERROR;
+}
+
 /* expr_batch_run () over the chunk: the filter, then the operand steps over the rows it kept */
 static int
 eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, struct val_descr *vd)
@@ -6348,7 +6562,12 @@ eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_
     {
       return rc;
     }
-  return eb_run_steps (plan, batch);
+  rc = eb_run_steps (plan, batch);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  return eb_load_agg_strs (plan, batch);
 }
 
 int
@@ -7023,6 +7242,135 @@ expr_batch_agg_type (const EXPR_BATCH_PLAN * plan, int node_ord)
   return (a->vec >= 0) ? (DB_TYPE) plan->vecs[a->vec].dbtype : DB_TYPE_NULL;
 }
 
+/* a NUMERIC coefficient raised by 10^d: false, *c untouched, where it no longer fits, so its magnitude passes any
+ * coefficient */
+static inline bool
+eb_num_raise (__int128 * c, int d)
+{
+  __int128 z;
+
+  if (*c == 0)
+    {
+      return true;
+    }
+  if (d > NUMERIC_POW10_U128_MAX || __builtin_mul_overflow (*c, eb_pow10_i128 (d), &z))
+    {
+      return false;
+    }
+  *c = z;
+  return true;
+}
+
+/* the order of two NUMERIC elements as numeric_db_value_compare () gives it: their values, whatever their scales */
+static inline int
+eb_num_order (__int128 x, int xs, __int128 y, int ys)
+{
+  if (xs < ys && !eb_num_raise (&x, ys - xs))
+    {
+      return (x > 0) ? 1 : -1;
+    }
+  if (ys < xs && !eb_num_raise (&y, xs - ys))
+    {
+      return (y > 0) ? -1 : 1;
+    }
+  return (x > y) - (x < y);
+}
+
+/* the chunk's extreme row of a NUMERIC vector, -1 when every value is NULL */
+static int
+eb_extremum_num (const EB_VEC * v, const EXPR_BATCH * batch, bool is_min, int *cnt)
+{
+  int j, best = -1, best_s = 0, s, n = 0;
+  __int128 best_c = 0, c;
+
+  for (j = 0; j < batch->n_sel; j++)
+    {
+      int r = batch->sel[j];
+      int o;
+
+      if (EB_NULL_AT (v, r))
+	{
+	  continue;
+	}
+      n++;
+      c = eb_num_signed (v, EB_IDX (v, r), &s);
+      if (best < 0)
+	{
+	  best = r;
+	  best_c = c;
+	  best_s = s;
+	  continue;
+	}
+      o = (v->scales == NULL) ? (c > best_c) - (c < best_c) : eb_num_order (c, s, best_c, best_s);
+      if (is_min ? (o < 0) : (o > 0))
+	{
+	  best = r;
+	  best_c = c;
+	  best_s = s;
+	}
+    }
+  *cnt = n;
+  return best;
+}
+
+/* row r's string cell of a MIN/MAX operand (eb_load_agg_strs () read it), pointing into the record */
+static void
+eb_pack_agg_str (const EXPR_BATCH_PLAN * plan, int vec, int r, DB_VALUE * out)
+{
+  const EB_COL *col = &plan->cols[plan->vecs[vec].col];
+  const EB_VEC_SRC *vs = &plan->vsrc[vec];
+
+  if (col->type == DB_TYPE_CHAR)
+    {
+      db_make_char (out, vs->precision, col->agg_str[r], col->agg_len[r], col->codeset, col->collation);
+    }
+  else
+    {
+      db_make_varchar (out, vs->precision, col->agg_str[r], col->agg_len[r], col->codeset, col->collation);
+    }
+}
+
+/* the chunk's extreme row of a string column (eb_load_agg_strs () read its cells), compared as the row path's
+ * cmpval () does (QSTR_COMPARE ()): trailing spaces ignored between two CHARs or by the parameter */
+static int
+eb_extremum_str (const EB_COL * col, const EXPR_BATCH * batch, bool is_min, int *cnt)
+{
+  static const bool ti_param = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
+  const bool ti = ti_param || col->type == DB_TYPE_CHAR;
+  const LANG_COLLATION *lc = lang_get_collation (col->collation);
+  const char *best_str = NULL;
+  int j, o, best = -1, best_len = 0, n = 0;
+
+  for (j = 0; j < batch->n_sel; j++)
+    {
+      int r = batch->sel[j];
+      const char *str = col->agg_str[r];
+
+      if (str == NULL)
+	{
+	  continue;
+	}
+      n++;
+      if (best < 0)
+	{
+	  best = r;
+	  best_str = str;
+	  best_len = col->agg_len[r];
+	  continue;
+	}
+      o =
+	lc->fastcmp (lc, (const unsigned char *) str, col->agg_len[r], (const unsigned char *) best_str, best_len, ti);
+      if (is_min ? (o < 0) : (o > 0))
+	{
+	  best = r;
+	  best_str = str;
+	  best_len = col->agg_len[r];
+	}
+    }
+  *cnt = n;
+  return best;
+}
+
 int
 expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, bool is_min,
 			 DB_VALUE * out)
@@ -7032,6 +7380,25 @@ expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch,
   int j, best = -1, cnt = 0;
   int64_t best_val = 0;
 
+  /* a strict comparison keeps the first of equal values, as the row path's cmpval () > 0 / < 0 does */
+  if (v->etype == EB_STR)
+    {
+      best = eb_extremum_str (&plan->cols[v->col], batch, is_min, &cnt);
+      if (best >= 0)
+	{
+	  eb_pack_agg_str (plan, a->vec, best, out);
+	}
+      return cnt;
+    }
+  if (EB_IS_NUM (v->etype) && !(v->etype == EB_N64 && v->scales == NULL))
+    {
+      best = eb_extremum_num (v, batch, is_min, &cnt);
+      if (best >= 0)
+	{
+	  eb_pack_dbv (plan, v, best, out);
+	}
+      return cnt;
+    }
   for (j = 0; j < batch->n_sel; j++)
     {
       int r = batch->sel[j];
@@ -7041,8 +7408,8 @@ expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch,
 	{
 	  continue;
 	}
+      /* an EB_N64 column's coefficients, one scale for all, order as its values */
       x = EB_I64_AT (v, r);
-      /* a strict comparison keeps the first of equal values, as the row path's cmpval () > 0 / < 0 does */
       if (best < 0 || (is_min ? (x < best_val) : (x > best_val)))
 	{
 	  best = r;
@@ -7055,6 +7422,155 @@ expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch,
       eb_pack_dbv (plan, v, best, out);
     }
   return cnt;
+}
+
+/*
+ * expr_batch_agg_value_at () - row r's operand value of an aggregate node, as the row path would pass it
+ *   return: false when the value is NULL (out untouched)
+ *   plan(in), batch(in): the chunk, run
+ *   node_ord(in): the aggregate's position in its list
+ *   r(in): the row
+ *   out(out): the value (a string points into the record)
+ */
+bool
+expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int r, DB_VALUE * out)
+{
+  const EB_AGG *a = &plan->aggs[node_ord];
+  const EB_VEC *v = &plan->vecs[a->vec];
+
+  if (v->etype == EB_STR)
+    {
+      if (plan->cols[v->col].agg_str[r] == NULL)
+	{
+	  return false;
+	}
+      eb_pack_agg_str (plan, a->vec, r, out);
+      return true;
+    }
+  if (EB_NULL_AT (v, r))
+    {
+      return false;
+    }
+  eb_pack_dbv (plan, v, r, out);
+  return true;
+}
+
+/*
+ * expr_batch_agg_scatter () - accumulate rows of many groups into their own groups' accumulators
+ *   return: NO_ERROR, or the overflow the row path's add raises
+ *   plan(in), batch(in): the chunk, run
+ *   node_ord(in): the aggregate's position in its list
+ *   function(in): its FUNC_CODE: COUNT(*), COUNT, SUM or AVG
+ *   rows(in): the rows, in row order
+ *   accs(in): accs[t] is the accumulator array of row t's group
+ *   n(in): the rows
+ *   pos(in/out): the first row to take; on return n, or the SUM/AVG row whose accumulator the caller must open
+ *   grown(out): grown[t] set when row t changed its accumulator's DB_VALUE size
+ */
+int
+expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int function,
+			const int *rows, cubxasl::aggregate_accumulator * const *accs, int n, int *pos,
+			unsigned char *grown)
+{
+  const EB_AGG *a = &plan->aggs[node_ord];
+  const EB_VEC *v = (a->vec >= 0) ? &plan->vecs[a->vec] : NULL;
+  DB_TYPE want;
+  int t = *pos;
+
+  if (function == PT_COUNT_STAR)
+    {
+      for (; t < n; t++)
+	{
+	  cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
+
+	  acc->curr_cnt += (acc->shared_from == 0) ? 1 : 0;
+	}
+      *pos = n;
+      return NO_ERROR;
+    }
+  if (function == PT_COUNT)
+    {
+      for (; t < n; t++)
+	{
+	  cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
+
+	  if (acc->shared_from > 0 || EB_NULL_AT (v, rows[t]))
+	    {
+	      continue;
+	    }
+	  if (acc->curr_cnt < 1)
+	    {
+	      db_make_bigint (acc->value, 1);
+	      grown[t] = 1;
+	    }
+	  else
+	    {
+	      db_make_bigint (acc->value, db_get_bigint (acc->value) + 1);
+	    }
+	  acc->curr_cnt++;
+	}
+      *pos = n;
+      return NO_ERROR;
+    }
+
+  /* SUM/AVG: the adds of expr_batch_agg_sum_rest (), a value at a time into its row's group */
+  assert (function == PT_SUM || function == PT_AVG);
+  want = sum_acc_agg_sum_type_for ((DB_TYPE) v->dbtype);
+  for (; t < n; t++)
+    {
+      int r = rows[t];
+      cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
+      SUM_ACC *sum = &acc->sum_acc;
+      bool over;
+
+      if (acc->shared_from > 0 || EB_NULL_AT (v, r))
+	{
+	  continue;
+	}
+      if (!sum->is_active || sum->sum_type != want)
+	{
+	  *pos = t;
+	  return NO_ERROR;
+	}
+      switch (v->dbtype)
+	{
+	case DB_TYPE_SHORT:
+	  sum->v.int_sum += EB_I64_AT (v, r);
+	  over = OR_CHECK_SHORT_OVERFLOW (sum->v.int_sum);
+	  break;
+	case DB_TYPE_INTEGER:
+	  sum->v.int_sum += EB_I64_AT (v, r);
+	  over = OR_CHECK_INT_OVERFLOW (sum->v.int_sum);
+	  break;
+	case DB_TYPE_BIGINT:
+	  over = __builtin_add_overflow (sum->v.int_sum, EB_I64_AT (v, r), &sum->v.int_sum);
+	  break;
+	case DB_TYPE_FLOAT:
+	case DB_TYPE_DOUBLE:
+	  sum->v.dbl_sum += EB_F64_AT (v, r);
+	  over = OR_CHECK_DOUBLE_OVERFLOW (sum->v.dbl_sum);
+	  break;
+	case DB_TYPE_NUMERIC:
+	  if (eb_agg_sum_numeric_one (v, r, sum) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
+	  over = false;
+	  break;
+	default:
+	  assert (false);
+	  return ER_FAILED;
+	}
+      if (over)
+	{
+	  sum->is_active = false;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_OVERFLOW_ADDITION, 0);
+	  return ER_QPROC_OVERFLOW_ADDITION;
+	}
+      acc->curr_cnt++;
+    }
+  *pos = n;
+  return NO_ERROR;
 }
 
 /* ---------------------------------------------------------------------------------------- */

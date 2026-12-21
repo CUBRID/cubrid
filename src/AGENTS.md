@@ -33,7 +33,7 @@ When adding a new source file under `src/`:
 1. Search top-level `CMakeLists.txt` files for sibling files in the same module to identify every target that must compile it.
 2. Add the file (and tracked headers where listed) to each owning target's `CMakeLists.txt`, ensuring `PROPERTIES LANGUAGE CXX` is set in every owning directory for C++-compiled `.c` files.
 3. If the file is listed in `cubrid/CMakeLists.txt`, satisfy the `memory_wrapper.hpp` include check below.
-4. If its extension is one the license check covers, give it an accepted Apache 2.0 license header ([docs/pull-requests.md](../docs/pull-requests.md#pr-title-license-headers-and-cla)). A third-party file keeps its own license: add its repository-relative path to `.github/workflows/license_headers/license_check_ignore_files.txt`, or the `license` job fails.
+4. Give it the license header for a new file ([docs/pull-requests.md](../docs/pull-requests.md#pr-title-license-headers-and-cla)): `Copyright 2016 CUBRID Corporation` on the line right after the comment opener, with no `Copyright 2008 Search Solution Corporation` line. A file made by moving code out of an existing file keeps the copyright lines of that file instead. A third-party file keeps its own license: add its repository-relative path to `.github/workflows/license_headers/license_check_ignore_files.txt`, or the `license` job fails.
 5. Build every affected target (`libcubrid`/`cub_server`, `libcubridsa`, `libcubridcs`, utilities, broker, or unit tests).
 
 ## Resource, Memory, and Error Handling
@@ -71,6 +71,7 @@ When adding a new source file under `src/`:
   - Keep `memory_wrapper.hpp` out of header files (`.h`/`.hpp`); use `src/base/memory_cwrapper.h` in headers when allocation wrappers are needed.
 - **Third-party allocator**: leave `src/heaplayers/lea_heap.c` untouched unless the task requires it (`src/heaplayers/` is excluded from `cppcheck` in `.github/workflows/check.yml`).
 - **Conventions & static analysis**: new `.c` files include `"config.h"` first; new headers use the guard style of their neighboring headers (`#ifndef _FILENAME_H_` / `_FILENAME_HPP_`, or `#pragma once`). Do not retrofit untouched legacy files. Avoid inline `cppcheck` suppressions without justification in the PR.
+- **printf-style variadic functions**: declare them (logging wrappers included) with `__attribute__ ((format (printf, fmt_idx, first_arg_idx)))` so `-Wformat` checks callers; every build fails on `-Wformat-security` and `release` builds treat all format warnings as errors.
 
 ## Cross-Module Impact Checks
 

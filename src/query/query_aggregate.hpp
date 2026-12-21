@@ -56,11 +56,13 @@ namespace cubquery
   struct aggregate_hash_value
   {
     int curr_size;		/* last computed size of structure */
-    int tuple_count;		/* # of tuples aggregated in structure */
+    INT64 tuple_count;		/* # of tuples aggregated in structure (a partial result spilled to a list carries it as a BIGINT) */
     int func_count;		/* # of functions (i.e. accumulators) */
+    int batch_mark;		/* the page batch GROUP BY node's flush numbers its groups through this; valid only when
+				 * the flush's own array points back at the group (qexec_batch_gby_flush ()) */
     struct agg_group_slab *slab;	/* the slab block this group lives in (key and value in one), or NULL */
-    int batch_slot;		/* the page batch GROUP BY node's cache slot that named this group last, or -1; a hint
-				 * only, checked against the slot's own value pointer (qexec_batch_gby_consume ()) */
+    int batch_slot;		/* the page batch GROUP BY node's index slot that named this group last, or -1; a hint
+				 * only, checked against the slot's own table entry (qexec_batch_gby_consume ()) */
     cubxasl::aggregate_accumulator *accumulators;	/* function accumulators */
     qfile_tuple_record first_tuple;	/* first aggregated tuple */
   };
@@ -100,7 +102,7 @@ namespace cubquery
     int group_count;		/* groups processed in hash table */
     int tuple_count;		/* tuples processed in hash table */
     unsigned int evictions;	/* groups the table freed so far (an LRU eviction at its budget, or the dump of an
-				 * abandon): a generation the page batch's key cache compares to its own */
+				 * abandon): a generation the page batch's key index compares to its own */
 
     /* partial list file stuff */
     SCAN_CODE part_scan_code;	/* scan status of partial list file */
@@ -162,6 +164,9 @@ expr_prog *qdata_agg_operand_prog_ensure (cubthread::entry *thread_p, cubxasl::a
 int qdata_evaluate_aggregate_batch (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list_p,
 				    val_descr *val_desc_p, expr_batch_plan *plan, const expr_batch *batch,
 				    bool skip_optimized, cubxasl::aggregate_accumulator *alt_acc_list);
+int qdata_evaluate_aggregate_scatter (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list_p,
+				      expr_batch_plan *plan, const expr_batch *batch, const int *rows,
+				      cubxasl::aggregate_accumulator *const *accs, int n, unsigned char *grown);
 /* the aggregate as the blocking node at the end of a chunk chain (expr_batch.h): its state is
  * a QDATA_AGG_CHUNK_STATE */
 typedef struct qdata_agg_chunk_state QDATA_AGG_CHUNK_STATE;

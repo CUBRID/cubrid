@@ -125,6 +125,10 @@ struct hist_stats
   DB_VALUE **histogram;		/* column histogram , null if not exists */
   double *null_frequency;	/* column null frequency , 0 if not exists */
   unsigned int class_stats_time_stamp;	/* STATS_CLASS_TIME_STAMP () of the class statistics it was read with */
+  bool from_catalog;		/* true if it may stay while the time stamp stays: read from the catalog
+				 * (stats_get_histogram ()) and, under the time stamp 0, found no entry; false
+				 * for the empty cache CREATE TABLE leaves and for a cache that found entries
+				 * under the time stamp 0, which are read again with the statistics */
 };
 
 #define STATS_CLASS_TIME_STAMP(stats) ((stats) != NULL ? (stats)->time_stamp : 0)
