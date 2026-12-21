@@ -1282,14 +1282,14 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
       if (lock_result != LK_GRANTED)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);
-	  xcache_unfix (thread_p, *xcache_entry);
-	  *xcache_entry = NULL;
 	  xcache_log ("could not get cache entry because lock on oid failed: \n"
 		      XCACHE_LOG_ENTRY_TEXT ("entry")
 		      XCACHE_LOG_ENTRY_OBJECT_TEXT ("object that could not be locked")
 		      XCACHE_LOG_TRAN_TEXT,
 		      XCACHE_LOG_ENTRY_ARGS (*xcache_entry),
 		      XCACHE_LOG_ENTRY_OBJECT_ARGS (*xcache_entry, oid_index), XCACHE_LOG_TRAN_ARGS (thread_p));
+	  xcache_unfix (thread_p, *xcache_entry);
+	  *xcache_entry = NULL;
 
 	  goto error;
 	}

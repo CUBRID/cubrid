@@ -274,7 +274,9 @@ static PT_NODE *pt_set_qprior_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * n
 static void pt_fix_pseudocolumns_pos_regu_list (PARSER_CONTEXT * parser, PT_NODE * node_list,
 						REGU_VARIABLE_LIST regu_list);
 static XASL_NODE *pt_find_oid_scan_block (XASL_NODE * xasl, OID * oid);
-static PT_NODE *pt_numbering_set_continue_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *pt_numbering_set_continue_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *pt_find_numbering_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static bool pt_has_numbering (PARSER_CONTEXT * parser, PT_NODE * tree);
 static int pt_fix_first_term_expr_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
 					   PT_NODE ** term_exprs);
 static int pt_fix_first_term_func_index_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
@@ -2310,7 +2312,7 @@ pt_to_pred_expr_with_arg (PARSER_CONTEXT * parser, PT_NODE * node_list, int *arg
 	  *argp |= PT_PRED_ARG_INSTNUM_CONTINUE;
 	  *argp |= PT_PRED_ARG_GRBYNUM_CONTINUE;
 	  *argp |= PT_PRED_ARG_ORDBYNUM_CONTINUE;
-	  parser_walk_tree (parser, cnf_node, NULL, NULL, pt_numbering_set_continue_post, argp);
+	  parser_walk_tree (parser, cnf_node, pt_numbering_set_continue_pre, argp, NULL, NULL);
 	  cnf_pred = (cnf_pred) ? pt_make_pred_expr_pred (dnf_pred, cnf_pred, B_AND) : dnf_pred;
 	  if (cnf_pred == NULL)
 	    {
@@ -2345,7 +2347,7 @@ pt_to_pred_expr_with_arg (PARSER_CONTEXT * parser, PT_NODE * node_list, int *arg
 	    }
 
 	  /* set PT_PRED_ARG_INSTNUM_CONTINUE flag for numbering in each node of the predicate */
-	  parser_walk_tree (parser, dnf_node, NULL, NULL, pt_numbering_set_continue_post, argp);
+	  parser_walk_tree (parser, dnf_node, pt_numbering_set_continue_pre, argp, NULL, NULL);
 
 	  dnf_pred = (dnf_pred) ? pt_make_pred_expr_pred (temp, dnf_pred, B_OR) : temp;
 
@@ -22584,6 +22586,10 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	      buildlist->g_order_free |= XASL_G_ORDER_FREE_ORDERBY;
 	    }
 	}
+      if (PT_SELECT_INFO_IS_FLAGED (select_node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY))
+	{
+	  buildlist->g_order_free |= XASL_G_ORDER_ASKED;
+	}
 
       /* this one will be altered further on and it's the actual output of the initial scan; will contain group key and
        * aggregate expressions */
@@ -23606,7 +23612,7 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
   /* restore old parent xasl */
   parser->parent_proc_xasl = save_parent_proc_xasl;
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, false);
 
   return xasl;
 
@@ -23902,7 +23908,7 @@ pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
   /* restore old parent xasl */
   parser->parent_proc_xasl = save_parent_proc_xasl;
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, false);
 
   return xasl;
 
@@ -25712,7 +25718,7 @@ pt_make_aptr_parent_node (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE typ
 	}
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
   check_parallel_subquery_possible (xasl);
 
   if (pt_has_error (parser))
@@ -31774,7 +31780,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
   check_parallel_subquery_possible (xasl);
 
   /* fill in XASL cache related information */
@@ -33743,7 +33749,7 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
 }
 
 /*
- * pt_numbering_set_continue_post () - set PT_PRED_ARG_INSTNUM_CONTINUE,
+ * pt_numbering_set_continue_pre () - set PT_PRED_ARG_INSTNUM_CONTINUE,
  * PT_PRED_ARG_GRBYNUM_CONTINUE and PT_PRED_ARG_ORDBYNUM_CONTINUE flag
  * for numbering node
  *   return:
@@ -33751,56 +33757,146 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
  *   node(in):
  *   arg(in/out):
  *   continue_walk(in/out):
+ *
+ * Note: the operands of a node are searched once. When they have no numbering, the walk does not go into them, as no
+ *	 node in them can have one, so a deep expression is walked in a time linear in its size.
  */
-PT_NODE *
-pt_numbering_set_continue_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+static PT_NODE *
+pt_numbering_set_continue_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_NODE *child = NULL;
+  const int continue_flags =
+    (PT_PRED_ARG_INSTNUM_CONTINUE | PT_PRED_ARG_GRBYNUM_CONTINUE | PT_PRED_ARG_ORDBYNUM_CONTINUE);
   int *flagp = (int *) arg;
-  PT_NODE *children[3];
+  PT_NODE *operands[3];
+  bool has_numbering = false;
   int i;
 
-  if (!node)
+  if ((*flagp & continue_flags) == continue_flags)
     {
-      return NULL;
+      /* already set: no need to look into the other nodes */
+      *continue_walk = PT_STOP_WALK;
+      return node;
     }
 
-  if (node->node_type == PT_EXPR && node->type_enum != PT_TYPE_LOGICAL)
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
     {
-      children[0] = node->info.expr.arg1;
-      children[1] = node->info.expr.arg2;
-      children[2] = node->info.expr.arg3;
+      /* a numbering function in a subquery numbers the rows of the subquery, whose own predicate sets its flag */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
 
-      for (i = 0; i < 3; i++)
+  /* A value computed from a numbering function is not monotonic in the number, as mod (ROWNUM, 2) = 1 for every odd
+   * row, so we set the continue flag to ensure we treat all values in the pred evaluation. A comparison of the number
+   * itself, as ROWNUM <= 3, is a logical operator and keeps the scan stop. The number may be below the operand, not
+   * only the operand itself (CBRD-28830): in a condition of CASE, DECODE or IF under a logical operator, as in
+   * CASE WHEN ROWNUM IN (1, 3, 5) THEN ... END, or in an argument of a function, as in ELT (ROWNUM, ...). */
+  if (node->node_type == PT_EXPR && node->type_enum == PT_TYPE_LOGICAL)
+    {
+      /* The value of a logical operand is not monotonic in the number either, as (ROWNUM IN (1, 3, 5)) IS TRUE or
+       * ROWNUM = 1 XOR ROWNUM = 3, and the operand predicate is made without the flag. The other operands are walked
+       * for the nodes in them, as a + 1 in a + 1 > 0. */
+      operands[0] = node->info.expr.arg1;
+      operands[1] = node->info.expr.arg2;
+      operands[2] = node->info.expr.arg3;
+
+      for (i = 0; i < 3 && !has_numbering; i++)
 	{
-	  child = children[i];
-	  if (child
-	      && ((child->node_type == PT_FUNCTION && child->info.function.function_type == PT_GROUPBY_NUM)
-		  || (child->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (child->info.expr.op))))
+	  if (operands[i] == NULL)
 	    {
-	      /* we have a subexpression with numbering functions and we don't have a logical operator therefore we set
-	       * the continue flag to ensure we treat all values in the pred evaluation */
-	      *flagp |= PT_PRED_ARG_INSTNUM_CONTINUE;
-	      *flagp |= PT_PRED_ARG_GRBYNUM_CONTINUE;
-	      *flagp |= PT_PRED_ARG_ORDBYNUM_CONTINUE;
+	      continue;
+	    }
+
+	  if (operands[i]->type_enum == PT_TYPE_LOGICAL)
+	    {
+	      has_numbering = pt_has_numbering (parser, operands[i]);
+	    }
+	  else
+	    {
+	      (void) parser_walk_tree (parser, operands[i], pt_numbering_set_continue_pre, arg, NULL, NULL);
+	      has_numbering = ((*flagp & continue_flags) == continue_flags);
 	    }
 	}
+    }
+  else if (node->node_type == PT_EXPR)
+    {
+      has_numbering = (pt_has_numbering (parser, node->info.expr.arg1)
+		       || pt_has_numbering (parser, node->info.expr.arg2)
+		       || pt_has_numbering (parser, node->info.expr.arg3));
+    }
+  else if (node->node_type == PT_FUNCTION)
+    {
+      has_numbering = pt_has_numbering (parser, node->info.function.arg_list);
     }
   else if (PT_IS_SP (node))
     {
-      /* CBRD-25824: a stored routine of a numbering function is not monotonic in the number either, as in
-       * sp (ROWNUM) = 1 for every odd row */
-      for (child = node->info.method_call.arg_list; child != NULL; child = child->next)
-	{
-	  if ((child->node_type == PT_FUNCTION && child->info.function.function_type == PT_GROUPBY_NUM)
-	      || (child->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (child->info.expr.op)))
-	    {
-	      *flagp |= (PT_PRED_ARG_INSTNUM_CONTINUE | PT_PRED_ARG_GRBYNUM_CONTINUE | PT_PRED_ARG_ORDBYNUM_CONTINUE);
-	    }
-	}
+      /* CBRD-25824: a stored routine of a numbering function, as sp (ROWNUM) = 1 for every odd row */
+      has_numbering = pt_has_numbering (parser, node->info.method_call.arg_list);
+    }
+  else
+    {
+      return node;
+    }
+
+  if (has_numbering)
+    {
+      *flagp |= continue_flags;
+      *continue_walk = PT_STOP_WALK;
+    }
+  else
+    {
+      /* the operands are searched (or walked) already */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
+}
+
+/*
+ * pt_find_numbering_pre () - find a numbering function: INST_NUM (), ROWNUM, ORDERBY_NUM () or GROUPBY_NUM (),
+ *			      but not in a subquery, whose number is of its own rows
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): bool, set to true when found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_numbering_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      /* not in the subquery, but in the nodes after it */
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if ((node->node_type == PT_FUNCTION && node->info.function.function_type == PT_GROUPBY_NUM)
+	   || (node->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (node->info.expr.op)))
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_has_numbering () - whether a tree, with the nodes after it, has a numbering function out of a subquery
+ *   return:
+ *   parser(in):
+ *   tree(in):
+ */
+static bool
+pt_has_numbering (PARSER_CONTEXT * parser, PT_NODE * tree)
+{
+  bool found = false;
+
+  if (tree != NULL)
+    {
+      (void) parser_walk_tree (parser, tree, pt_find_numbering_pre, &found, NULL, NULL);
+    }
+
+  return found;
 }
 
 /*
@@ -36130,7 +36226,7 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
       return NULL;
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
 
   return xasl;
 }

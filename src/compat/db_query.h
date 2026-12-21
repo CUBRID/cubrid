@@ -74,6 +74,7 @@ extern "C"
     CURSOR_ID cursor_id;	/* Cursor on the query result */
     CACHE_TIME cache_time;	/* query cache time */
     bool holdable;		/* true if this result is holdable */
+    bool query_ends_with_tran;	/* the server ends the query with the transaction even if the result is holdable */
   } DB_SELECT_RESULT;		/* Select query result structure */
 
   typedef struct db_call_result
@@ -177,6 +178,7 @@ extern "C"
   };
 
   extern SM_DOMAIN *db_query_format_src_domain (DB_QUERY_TYPE * query_type);
+  extern DB_ATTRIBUTE *db_query_format_attribute (DB_QUERY_TYPE * query_type);
 
   extern int db_execute_with_values (const char *CSQL_query, DB_QUERY_RESULT ** result, DB_QUERY_ERROR * query_error,
 				     int arg_count, DB_VALUE * vals);

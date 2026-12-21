@@ -7341,6 +7341,23 @@ eb_extremum_num (const EB_VEC * v, const EXPR_BATCH * batch, bool is_min, int *c
   return best;
 }
 
+/* row r's string cell of a MIN/MAX operand (eb_load_agg_strs () read it), pointing into the record */
+static void
+eb_pack_agg_str (const EXPR_BATCH_PLAN * plan, int vec, int r, DB_VALUE * out)
+{
+  const EB_COL *col = &plan->cols[plan->vecs[vec].col];
+  const EB_VEC_SRC *vs = &plan->vsrc[vec];
+
+  if (col->type == DB_TYPE_CHAR)
+    {
+      db_make_char (out, vs->precision, col->agg_str[r], col->agg_len[r], col->codeset, col->collation);
+    }
+  else
+    {
+      db_make_varchar (out, vs->precision, col->agg_str[r], col->agg_len[r], col->codeset, col->collation);
+    }
+}
+
 /* the chunk's extreme row of a string column (eb_load_agg_strs () read its cells), compared as the row path's
  * cmpval () does (QSTR_COMPARE ()): trailing spaces ignored between two CHARs or by the parameter */
 static int
@@ -7394,21 +7411,10 @@ expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch,
   /* a strict comparison keeps the first of equal values, as the row path's cmpval () > 0 / < 0 does */
   if (v->etype == EB_STR)
     {
-      const EB_COL *col = &plan->cols[v->col];
-      const EB_VEC_SRC *vs = &plan->vsrc[a->vec];
-
-      best = eb_extremum_str (col, batch, is_min, &cnt);
-      if (best < 0)
+      best = eb_extremum_str (&plan->cols[v->col], batch, is_min, &cnt);
+      if (best >= 0)
 	{
-	  return cnt;
-	}
-      if (col->type == DB_TYPE_CHAR)
-	{
-	  db_make_char (out, vs->precision, col->agg_str[best], col->agg_len[best], col->codeset, col->collation);
-	}
-      else
-	{
-	  db_make_varchar (out, vs->precision, col->agg_str[best], col->agg_len[best], col->codeset, col->collation);
+	  eb_pack_agg_str (plan, a->vec, best, out);
 	}
       return cnt;
     }
@@ -7444,6 +7450,155 @@ expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch,
       eb_pack_dbv (plan, v, best, out);
     }
   return cnt;
+}
+
+/*
+ * expr_batch_agg_value_at () - row r's operand value of an aggregate node, as the row path would pass it
+ *   return: false when the value is NULL (out untouched)
+ *   plan(in), batch(in): the chunk, run
+ *   node_ord(in): the aggregate's position in its list
+ *   r(in): the row
+ *   out(out): the value (a string points into the record)
+ */
+bool
+expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int r, DB_VALUE * out)
+{
+  const EB_AGG *a = &plan->aggs[node_ord];
+  const EB_VEC *v = &plan->vecs[a->vec];
+
+  if (v->etype == EB_STR)
+    {
+      if (plan->cols[v->col].agg_str[r] == NULL)
+	{
+	  return false;
+	}
+      eb_pack_agg_str (plan, a->vec, r, out);
+      return true;
+    }
+  if (EB_NULL_AT (v, r))
+    {
+      return false;
+    }
+  eb_pack_dbv (plan, v, r, out);
+  return true;
+}
+
+/*
+ * expr_batch_agg_scatter () - accumulate rows of many groups into their own groups' accumulators
+ *   return: NO_ERROR, or the overflow the row path's add raises
+ *   plan(in), batch(in): the chunk, run
+ *   node_ord(in): the aggregate's position in its list
+ *   function(in): its FUNC_CODE: COUNT(*), COUNT, SUM or AVG
+ *   rows(in): the rows, in row order
+ *   accs(in): accs[t] is the accumulator array of row t's group
+ *   n(in): the rows
+ *   pos(in/out): the first row to take; on return n, or the SUM/AVG row whose accumulator the caller must open
+ *   grown(out): grown[t] set when row t changed its accumulator's DB_VALUE size
+ */
+int
+expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int function,
+			const int *rows, cubxasl::aggregate_accumulator * const *accs, int n, int *pos,
+			unsigned char *grown)
+{
+  const EB_AGG *a = &plan->aggs[node_ord];
+  const EB_VEC *v = (a->vec >= 0) ? &plan->vecs[a->vec] : NULL;
+  DB_TYPE want;
+  int t = *pos;
+
+  if (function == PT_COUNT_STAR)
+    {
+      for (; t < n; t++)
+	{
+	  cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
+
+	  acc->curr_cnt += (acc->shared_from == 0) ? 1 : 0;
+	}
+      *pos = n;
+      return NO_ERROR;
+    }
+  if (function == PT_COUNT)
+    {
+      for (; t < n; t++)
+	{
+	  cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
+
+	  if (acc->shared_from > 0 || EB_NULL_AT (v, rows[t]))
+	    {
+	      continue;
+	    }
+	  if (acc->curr_cnt < 1)
+	    {
+	      db_make_bigint (acc->value, 1);
+	      grown[t] = 1;
+	    }
+	  else
+	    {
+	      db_make_bigint (acc->value, db_get_bigint (acc->value) + 1);
+	    }
+	  acc->curr_cnt++;
+	}
+      *pos = n;
+      return NO_ERROR;
+    }
+
+  /* SUM/AVG: the adds of expr_batch_agg_sum_rest (), a value at a time into its row's group */
+  assert (function == PT_SUM || function == PT_AVG);
+  want = sum_acc_agg_sum_type_for ((DB_TYPE) v->dbtype);
+  for (; t < n; t++)
+    {
+      int r = rows[t];
+      cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
+      SUM_ACC *sum = &acc->sum_acc;
+      bool over;
+
+      if (acc->shared_from > 0 || EB_NULL_AT (v, r))
+	{
+	  continue;
+	}
+      if (!sum->is_active || sum->sum_type != want)
+	{
+	  *pos = t;
+	  return NO_ERROR;
+	}
+      switch (v->dbtype)
+	{
+	case DB_TYPE_SHORT:
+	  sum->v.int_sum += EB_I64_AT (v, r);
+	  over = OR_CHECK_SHORT_OVERFLOW (sum->v.int_sum);
+	  break;
+	case DB_TYPE_INTEGER:
+	  sum->v.int_sum += EB_I64_AT (v, r);
+	  over = OR_CHECK_INT_OVERFLOW (sum->v.int_sum);
+	  break;
+	case DB_TYPE_BIGINT:
+	  over = __builtin_add_overflow (sum->v.int_sum, EB_I64_AT (v, r), &sum->v.int_sum);
+	  break;
+	case DB_TYPE_FLOAT:
+	case DB_TYPE_DOUBLE:
+	  sum->v.dbl_sum += EB_F64_AT (v, r);
+	  over = OR_CHECK_DOUBLE_OVERFLOW (sum->v.dbl_sum);
+	  break;
+	case DB_TYPE_NUMERIC:
+	  if (eb_agg_sum_numeric_one (v, r, sum) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
+	  over = false;
+	  break;
+	default:
+	  assert (false);
+	  return ER_FAILED;
+	}
+      if (over)
+	{
+	  sum->is_active = false;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_OVERFLOW_ADDITION, 0);
+	  return ER_QPROC_OVERFLOW_ADDITION;
+	}
+      acc->curr_cnt++;
+    }
+  *pos = n;
+  return NO_ERROR;
 }
 
 /* ---------------------------------------------------------------------------------------- */

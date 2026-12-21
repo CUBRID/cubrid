@@ -8758,6 +8758,14 @@ pt_fold_constants_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
       return node;
     }
 
+  if (node->node_type != PT_EXPR && node->node_type != PT_FUNCTION)
+    {
+      return node;
+    }
+
+  /* a function may succeed and leave an error, and ROUND () returns an error that was left before it */
+  er_stack_push ();
+
   switch (node->node_type)
     {
     case PT_EXPR:
@@ -8776,6 +8784,15 @@ pt_fold_constants_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
       break;
     default:
       break;
+    }
+
+  if (pt_has_error (parser))
+    {
+      er_stack_pop_and_keep_error ();
+    }
+  else
+    {
+      er_stack_pop ();
     }
 
   if (node == NULL)
@@ -21574,8 +21591,16 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
   if (!parser->flag.is_parsing_static_sql)
     {
       PT_NODE *spec_list = NULL;
+      PT_NODE *top_node = sc_info_ptr->top_node;
+
+      if (PT_IS_QUERY (*tree))
+	{
+	  /* pt_fold_union () may have freed the set operation that the top node is or refers to */
+	  sc_info_ptr->top_node = *tree;
+	}
       /* do constant folding */
       result = parser_walk_tree (parser, *tree, pt_fold_constants_pre, &spec_list, pt_fold_constants_post, sc_info_ptr);
+      sc_info_ptr->top_node = top_node;
       /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them, and a recompilation
        * (a BIND_SENSITIVE replan of UPDATE or DELETE) would add them to the parser memory again */
       parser_free_tree (parser, spec_list);

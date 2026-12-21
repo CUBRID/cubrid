@@ -210,7 +210,7 @@ extern int heap_create (HFID * hfid, const OID * class_oid, bool reuse_oid);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern int heap_destroy (const HFID * hfid);
 #endif
-extern int heap_destroy_newly_created (const HFID * hfid, const OID * class_oid, const bool force = false);
+extern int heap_destroy_newly_created (const HFID * hfid, const OID * class_oid);
 extern int heap_get_class_num_objects_pages (HFID * hfid, int approximation, int *nobjs, int *npages);
 extern int heap_has_instance (HFID * hfid, OID * class_oid, int has_visible_instance);
 extern int heap_reclaim_addresses (const HFID * hfid);
@@ -364,6 +364,8 @@ extern QFILE_LIST_ID *qmgr_prepare_and_execute_query (char *xasl_stream, int xas
 						      int dbval_cnt, DB_VALUE * dbval_ptr, QUERY_FLAG flag,
 						      int query_timeout);
 extern int qmgr_end_query (QUERY_ID query_id);
+extern void qmgr_hold_closed_queries (bool hold);
+extern bool qmgr_closed_queries_held (void);
 extern int qmgr_drop_all_query_plans (void);
 extern int qmgr_bind_variant (const BIND_VARIANT_REQUEST * req, BIND_VARIANT_REPLY * reply);
 extern int qmgr_drop_query_plans_by_sha1 (const char *sha1);

@@ -58,6 +58,7 @@
 #include "replication_key.h"
 #include "oid.h"
 #include "oos_file.hpp"
+#include "internal_lob_unit.hpp"
 #include "db_value_printer.hpp"
 #include "db.h"
 #include "boot_cl.h"
@@ -567,6 +568,9 @@ static thread_local unsigned long la_Flush_uncounted_deletes = 0;
  * template: sl_write_insert_sql () / sl_write_update_sql () write them from the cached chunks. */
 /* *INDENT-OFF* */
 static thread_local std::vector<SL_LOB> la_sql_log_lobs;
+/* the stored and the plain bytes of the internal LOB unit decoded last (la_decode_sql_log_lob_unit) */
+static thread_local std::vector<char> la_sql_log_lob_stored;
+static thread_local std::vector<char> la_sql_log_lob_plain;
 /* *INDENT-ON* */
 
 static bool la_applier_need_shutdown = false;
@@ -825,7 +829,7 @@ static void la_skip_failed_item (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * it
 static void la_end_item_of_row (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LA_ITEM * item, LA_STATS * stats);
 static int la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att,
 					     DB_VALUE * value);
-static const char *la_read_sql_log_lob_chunk (const void **chunk, int *length);
+static const char *la_read_sql_log_lob_unit (const void **chunk, int *length);
 static int la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att);
 static int la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag, DB_OTMPL * def, DB_VALUE * key,
 			   int offset_size);
@@ -7161,12 +7165,121 @@ la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM
   return error;
 }
 
+/* where a read is in the cached chunks of a chain */
+typedef struct la_lob_cursor LA_LOB_CURSOR;
+struct la_lob_cursor
+{
+  const LA_OOS_CACHE_ENTRY *chunk;	/* NULL past the last chunk */
+  int used;			/* bytes of chunk already taken */
+};
+
 /*
- * la_read_sql_log_lob_chunk () - SL_LOB_READ_FUNC over a chain la_add_sql_log_lob () checked: the payload of
- *   *chunk, moving *chunk to the next chunk of the chain (NULL after the last one)
+ * la_lob_pull () - copy the next n payload bytes of a cached chain into dest, or pass over them when dest is NULL
+ *   return: false when the chain ends first
+ */
+static bool
+la_lob_pull (LA_LOB_CURSOR * cursor, char *dest, int n)
+{
+  while (n > 0)
+    {
+      int piece;
+
+      if (cursor->chunk == NULL)
+	{
+	  return false;
+	}
+      if (cursor->used == cursor->chunk->length)
+	{
+	  cursor->chunk = OID_ISNULL (&cursor->chunk->next_chunk_oid) ? NULL
+	    : la_lookup_oos_value (&cursor->chunk->next_chunk_oid);
+	  cursor->used = 0;
+	  continue;
+	}
+      piece = MIN (cursor->chunk->length - cursor->used, n);
+      if (dest != NULL)
+	{
+	  memcpy (dest, cursor->chunk->data + cursor->used, piece);
+	  dest += piece;
+	}
+      cursor->used += piece;
+      n -= piece;
+    }
+  return true;
+}
+
+/*
+ * la_decode_sql_log_lob_unit () - decode the unit (internal_lob_unit.hpp) that starts at *chunk into
+ *   la_sql_log_lob_plain, and move *chunk to the chunk the next unit starts at (NULL after the last unit)
+ *   return: NO_ERROR, or an error when the chunks do not hold a unit
+ *   max_plain(in): the most plain bytes the unit may hold
+ *   plain_length(out): the plain bytes it holds
+ *
+ * A unit takes whole chunks, its last one holding only what is left of it, so the next one always starts at a chunk
+ * and the position in the chain is a chunk alone.
+ */
+static int
+la_decode_sql_log_lob_unit (const LA_OOS_CACHE_ENTRY ** chunk, DB_BIGINT max_plain, int *plain_length)
+{
+  LA_LOB_CURSOR cursor = { *chunk, 0 };
+  char header_bytes[INTERNAL_LOB_UNIT_HEADER_SIZE];
+  internal_lob_unit_header header;
+
+  /* no unit is larger than its chunks, so a damaged header cannot ask for more memory than that */
+  max_plain = MIN (max_plain, (DB_BIGINT) INTERNAL_LOB_UNIT_CHUNKS * IO_MAX_PAGE_SIZE);
+  if (!la_lob_pull (&cursor, header_bytes, INTERNAL_LOB_UNIT_HEADER_SIZE)
+      || !internal_lob_unit_get_header (header_bytes, max_plain, header))
+    {
+      return ER_FAILED;
+    }
+
+  /* *INDENT-OFF* */
+  try
+    {
+      if (la_sql_log_lob_plain.size () < (size_t) header.plain_length)
+	{
+	  la_sql_log_lob_plain.resize ((size_t) header.plain_length);
+	}
+      if (header.compressed && la_sql_log_lob_stored.size () < (size_t) header.stored_length)
+	{
+	  la_sql_log_lob_stored.resize ((size_t) header.stored_length);
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) header.plain_length + (size_t) header.stored_length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
+
+  if (header.compressed)
+    {
+      if (!la_lob_pull (&cursor, la_sql_log_lob_stored.data (), header.stored_length)
+	  || internal_lob_unit_decode (header, la_sql_log_lob_stored.data (), la_sql_log_lob_plain.data ()) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+  else if (!la_lob_pull (&cursor, la_sql_log_lob_plain.data (), header.stored_length))
+    {
+      return ER_FAILED;
+    }
+  if (cursor.used != cursor.chunk->length)
+    {
+      return ER_FAILED;
+    }
+
+  *chunk = OID_ISNULL (&cursor.chunk->next_chunk_oid) ? NULL : la_lookup_oos_value (&cursor.chunk->next_chunk_oid);
+  *plain_length = header.plain_length;
+  return NO_ERROR;
+}
+
+/*
+ * la_read_sql_log_lob_unit () - SL_LOB_READ_FUNC over a chain la_add_sql_log_lob () checked: the plain bytes of the
+ *   unit that starts at *chunk, moving *chunk to the next unit (NULL after the last one)
  */
 static const char *
-la_read_sql_log_lob_chunk (const void **chunk, int *length)
+la_read_sql_log_lob_unit (const void **chunk, int *length)
 {
   const LA_OOS_CACHE_ENTRY *entry = (const LA_OOS_CACHE_ENTRY *) *chunk;
 
@@ -7174,10 +7287,15 @@ la_read_sql_log_lob_chunk (const void **chunk, int *length)
     {
       return NULL;
     }
-
-  *length = entry->length;
-  *chunk = OID_ISNULL (&entry->next_chunk_oid) ? NULL : la_lookup_oos_value (&entry->next_chunk_oid);
-  return entry->data;
+  if (la_decode_sql_log_lob_unit (&entry, DB_BIGINT_MAX, length) != NO_ERROR)
+    {
+      /* la_add_sql_log_lob () decoded every unit of the chain, and the cache has not changed since */
+      assert (false);
+      *chunk = NULL;
+      return NULL;
+    }
+  *chunk = entry;
+  return la_sql_log_lob_plain.data ();
 }
 
 /*
@@ -7190,10 +7308,12 @@ static int
 la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att)
 {
   LA_OOS_CACHE_ENTRY *entry, *chunk;
+  const LA_OOS_CACHE_ENTRY *unit;
   /* an internal LOB stub keeps its kind in the top bits of the length, and a BLOB's length in bits */
   int kind = OR_OOS_KIND_OF (oos_length);
   DB_BIGINT length = oos_length & OR_OOS_LENGTH_MASK;
   DB_BIGINT size, offset;
+  int plain_length;
   SL_LOB lob;
 
   assert (OR_OOS_IS_LOB_KIND (kind));
@@ -7217,17 +7337,17 @@ la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * a
       return ER_FAILED;
     }
 
-  /* an internal LOB chain holds the plain value, not a disk image, and a streamed chain is applied (and cached)
-   * chunk by chunk: check that the chain from the head holds the whole value */
+  /* an internal LOB chain holds the value's units (internal_lob_unit.hpp), not a disk image, and a streamed chain is
+   * applied (and cached) chunk by chunk: check that the units from the head decode to the whole value. Every unit
+   * holds at least a byte, so a chain that loops ends at the size. */
   size = (kind == OR_OOS_KIND_BLOB) ? (length + 7) / 8 : length;
   offset = 0;
-  chunk = entry;
-  while (chunk != NULL && (DB_BIGINT) chunk->length <= size - offset)
+  unit = entry;
+  while (unit != NULL && offset < size && la_decode_sql_log_lob_unit (&unit, size - offset, &plain_length) == NO_ERROR)
     {
-      offset += chunk->length;
-      chunk = OID_ISNULL (&chunk->next_chunk_oid) ? NULL : la_lookup_oos_value (&chunk->next_chunk_oid);
+      offset += plain_length;
     }
-  if (chunk != NULL || offset != size)
+  if (unit != NULL || offset != size)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
 	      "OOS cached value length mismatches inline length");
@@ -7240,7 +7360,7 @@ la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * a
   lob.codeset = TP_DOMAIN_CODESET (att->domain);
   lob.length = length;
   lob.head = entry;
-  lob.read = la_read_sql_log_lob_chunk;
+  lob.read = la_read_sql_log_lob_unit;
 
   /* *INDENT-OFF* */
   try
@@ -7270,6 +7390,43 @@ bridge_la_oos_cache_store (const OID * oid, const char *data, int length)
 {
   return la_cache_oos_value (oid, &oid_Null_oid, data, length);
 }
+
+int
+bridge_la_oos_cache_store_chunk (const OID * oid, const OID * next_chunk_oid, const char *data, int length)
+{
+  return la_cache_oos_value (oid, next_chunk_oid, data, length);
+}
+
+/* *INDENT-OFF* */
+/* the bytes the SQL log reads for an internal LOB column whose stub holds packed_length */
+int
+bridge_la_sql_log_lob_bytes (const OID *oid, DB_BIGINT packed_length, TP_DOMAIN *domain, std::vector<char> &bytes)
+{
+  SM_ATTRIBUTE att;
+  int error;
+
+  memset (&att, 0, sizeof (att));
+  att.header.name = "lob";
+  att.domain = domain;
+  att.type = domain->type;
+  la_sql_log_lobs.clear ();
+  error = la_add_sql_log_lob (oid, packed_length, &att);
+  if (error == NO_ERROR)
+    {
+      const SL_LOB &lob = la_sql_log_lobs[0];
+      const void *chunk = lob.head;
+      const char *data;
+      int length;
+
+      while ((data = lob.read (&chunk, &length)) != NULL)
+	{
+	  bytes.insert (bytes.end (), data, data + length);
+	}
+    }
+  la_sql_log_lobs.clear ();
+  return error;
+}
+/* *INDENT-ON* */
 
 int
 bridge_la_oos_cache_resolve (const OID * oid, int length, TP_DOMAIN * domain, DB_VALUE * value)
