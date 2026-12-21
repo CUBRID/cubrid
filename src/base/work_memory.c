@@ -182,31 +182,49 @@ void
 workmem_refresh_config (void)
 {
   size_t avail = workmem_detect_available_ram ();
-  INT64 cfg_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
-  INT64 cfg_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
+  UINT64 cfg_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
+  UINT64 cfg_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
   int cfg_policy = prm_get_integer_value (PRM_ID_WORK_MEMORY_POLICY);
+  bool limit_is_auto = prm_is_default_val_used (PRM_ID_RUNTIME_MEMORY_LIMIT)
+    || (cfg_limit == PRM_RUNTIME_MEMORY_LIMIT_AUTO);
 
-  size_t target = (cfg_target > 0) ? (size_t) cfg_target : (avail / 2U);
-  if (cfg_target <= 0 && target < WORKMEM_MIN_TARGET_BYTES)
+  size_t target = 0;
+  if (cfg_target > 0ULL)
     {
-      target = WORKMEM_MIN_TARGET_BYTES;
-    }
-
-  size_t limit = 0;
-  if (cfg_limit > 0)
-    {
-      limit = (size_t) cfg_limit;
+      target = (size_t) cfg_target;
     }
   else
     {
-      /* Default 0 = max(2 GiB, 80% available RAM), floored at target so lowering
-       * runtime_memory_target does not prematurely abort large untunable values. */
+      target = avail / 2U;
+      if (!limit_is_auto && cfg_limit > 0ULL && target > (size_t) cfg_limit)
+	{
+	  target = (size_t) cfg_limit;
+	}
+      if (target < WORKMEM_MIN_TARGET_BYTES)
+	{
+	  target = WORKMEM_MIN_TARGET_BYTES;
+	}
+    }
+
+  size_t limit = 0;
+  if (limit_is_auto)
+    {
+      /* Unset/default = max(2 GiB, 80% available RAM), floored at target. */
       size_t cap80 = (avail / 5U) * 4U;
       limit = (cap80 > WORKMEM_DEFAULT_LIMIT_FLOOR) ? cap80 : WORKMEM_DEFAULT_LIMIT_FLOOR;
+      if (limit < target)
+	{
+	  limit = target;
+	}
     }
-  if (limit < target)
+  else if (cfg_limit == 0ULL)
     {
-      limit = target;
+      /* Explicit 0 disables Stage 2 hard-limit enforcement. */
+      limit = 0;
+    }
+  else
+    {
+      limit = (size_t) cfg_limit;
     }
 
   int max_threads = prm_get_integer_value (PRM_ID_CSS_MAX_CLIENTS);

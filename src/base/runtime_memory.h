@@ -81,11 +81,17 @@ typedef struct rtmem_query_account
 /* Compatibility alias so operator headers need not rename the account pointer type. */
 typedef rtmem_query_account_t workmem_query_account_t;
 
+#define RTMEM_KILL_QUEUE_CAP         64U
+
+typedef struct rtmem_pending_kill
+{
+  int tran_index;
+  uint32_t session_id;
+} rtmem_pending_kill_t;
+
 typedef void (*rtmem_pressure_cb_t) (void);
 typedef void (*rtmem_untunable_cb_t) (void);
 typedef bool (*rtmem_tran_eligible_cb_t) (int tran_index, uint32_t session_id);
-typedef void (*rtmem_kill_session_cb_t) (int tran_index, uint32_t session_id, int64_t untunable_bytes,
-					 int64_t total_bytes, size_t limit_bytes);
 
 /* Inline helpers for heap ID classification */
 static inline bool
@@ -110,7 +116,8 @@ rtmem_heap_id_to_qctx (UINTPTR heap_id)
 extern void rtmem_set_retain_cap (size_t cap_bytes);
 extern void rtmem_set_limit_bytes (size_t limit_bytes, rtmem_pressure_cb_t on_pressure_cb);
 extern void rtmem_set_untunable_cb (rtmem_untunable_cb_t on_untunable_cb);
-extern void rtmem_set_session_callbacks (rtmem_tran_eligible_cb_t eligible_cb, rtmem_kill_session_cb_t kill_cb);
+extern void rtmem_set_session_callbacks (rtmem_tran_eligible_cb_t eligible_cb, bool enable_session_kill);
+extern size_t rtmem_drain_pending_kills (rtmem_pending_kill_t * out_items, size_t max_items);
 extern void rtmem_set_pressure_mode (bool under_pressure);
 extern bool rtmem_is_under_pressure (void);
 extern void rtmem_check_pressure_hook (void);

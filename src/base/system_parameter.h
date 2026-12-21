@@ -29,6 +29,7 @@
 #include "config.h"
 
 #include <stdio.h>
+#include <stdint.h>
 
 #include "error_manager.h"
 #include "error_code.h"
@@ -682,6 +683,10 @@ typedef enum
 #define SYSPRM_LOAD_IS_IGNORE_HA(flags) ((flags) & SYSPRM_IGNORE_HA)
 #define SYSPRM_LOAD_IS_IGNORE_INTL(flags) ((flags) & SYSPRM_IGNORE_INTL_PARAMS)
 
+#define PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES ((UINT64) 10ULL * 1024ULL * 1024ULL)
+#define PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES  ((UINT64) 2ULL * 1024ULL * 1024ULL * 1024ULL)
+#define PRM_RUNTIME_MEMORY_LIMIT_AUTO       UINT64_MAX
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -872,6 +877,7 @@ extern "C"
   extern int sysprm_set_force (PARAM_ID param_id, const char *pvalue);
   extern int sysprm_set_to_default (PARAM_ID param_id, bool set_to_force);
   extern int sysprm_check_range (PARAM_ID param_id, void *value);
+  extern bool prm_is_default_val_used (PARAM_ID prm_id);
   extern int sysprm_get_range (PARAM_ID id, void *min, void *max);
   extern int prm_get_master_port_id (void);
   extern bool prm_get_commit_on_shutdown (void);

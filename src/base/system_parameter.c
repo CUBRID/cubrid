@@ -6063,7 +6063,7 @@ SYSPRM_PARAM prm_Def[] = {
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.bi = 0}},
    {false, {.bi = 0}},
-   NULL_SYSPRM_PARAM_VALUE, {false, {.bi = 0}},
+   {false, {.bi = (UINT64) INT64_MAX}}, {false, {.bi = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -6072,9 +6072,9 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER | PRM_SIZE_UNIT),
    PRM_BIGINT,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.bi = 0}},
-   {false, {.bi = 0}},
-   NULL_SYSPRM_PARAM_VALUE, {false, {.bi = 0}},
+   {false, {.bi = PRM_RUNTIME_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = PRM_RUNTIME_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = (UINT64) INT64_MAX}}, {false, {.bi = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -7011,6 +7011,15 @@ sysprm_load_and_init_internal (const char *db_name, const char *conf_file, bool 
    * Perform system parameter check and tuning.
    */
   prm_check_environment ();
+  {
+    UINT64 rt_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
+    UINT64 rt_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
+    if (rt_limit != 0ULL && rt_limit != PRM_RUNTIME_MEMORY_LIMIT_AUTO && rt_target > 0ULL && rt_limit < rt_target)
+      {
+	prm_report_bad_entry (PRM_NAME_RUNTIME_MEMORY_LIMIT, 0, PRM_ERR_BAD_RANGE, file_path_ptr);
+	return ER_FAILED;
+      }
+  }
   prm_tune_parameters ();
 #if defined(_ENABLE_SYSTEM_PARAMS_CHECK_)
   if (prm_check_parameters () != NO_ERROR)
@@ -8156,6 +8165,37 @@ prm_check_environment (void)
     }
 }
 
+static SYSPRM_ERR
+sysprm_validate_runtime_memory_parameters (const SYSPRM_ASSIGN_VALUE * assignment_list)
+{
+  const SYSPRM_ASSIGN_VALUE *assignment = NULL;
+  UINT64 eff_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
+  UINT64 eff_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
+  bool touched = false;
+
+  for (assignment = assignment_list; assignment != NULL; assignment = assignment->next)
+    {
+      if (assignment->prm_id == PRM_ID_RUNTIME_MEMORY_TARGET)
+	{
+	  eff_target = assignment->value.bi;
+	  touched = true;
+	}
+      else if (assignment->prm_id == PRM_ID_RUNTIME_MEMORY_LIMIT)
+	{
+	  eff_limit = assignment->value.bi;
+	  touched = true;
+	}
+    }
+
+  if (touched && eff_limit != 0ULL && eff_limit != PRM_RUNTIME_MEMORY_LIMIT_AUTO && eff_target > 0ULL
+      && eff_limit < eff_target)
+    {
+      return PRM_ERR_BAD_RANGE;
+    }
+
+  return PRM_ERR_NO_ERROR;
+}
+
 #if !defined (SERVER_MODE)
 /*
  * sysprm_validate_escape_char_parameters () - validate escape char setting
@@ -8332,6 +8372,11 @@ sysprm_validate_change_parameters (const char *data, bool check, SYSPRM_ASSIGN_V
   if (err == PRM_ERR_NO_ERROR)
     {
       err = sysprm_validate_escape_char_parameters (assignments);
+    }
+
+  if (err == PRM_ERR_NO_ERROR)
+    {
+      err = sysprm_validate_runtime_memory_parameters (assignments);
     }
 
   if (err == PRM_ERR_NO_ERROR)
@@ -8707,8 +8752,15 @@ prm_print (const SYSPRM_PARAM * prm, char *buf, size_t len, PRM_PRINT_MODE print
 
       if (PRM_HAS_SIZE_UNIT (prm))
 	{
-	  (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
-	  n = snprintf (buf, len, "%s", left_side);
+	  if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	    {
+	      n = snprintf (buf, len, "%s%s", left_side, PRM_VALUE_DEFAULT);
+	    }
+	  else
+	    {
+	      (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
+	      n = snprintf (buf, len, "%s", left_side);
+	    }
 	}
       else
 	{
@@ -8931,8 +8983,15 @@ sysprm_print_sysprm_value (PARAM_ID prm_id, SYSPRM_VALUE value, char *buf, size_
 
       if (PRM_HAS_SIZE_UNIT (prm))
 	{
-	  (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
-	  n = snprintf (buf, len, "%s", left_side);
+	  if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	    {
+	      n = snprintf (buf, len, "%s%s", left_side, PRM_VALUE_DEFAULT);
+	    }
+	  else
+	    {
+	      (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
+	      n = snprintf (buf, len, "%s", left_side);
+	    }
 	}
       else
 	{
@@ -9622,6 +9681,14 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET && val != 0ULL && val < PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES)
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val != 0ULL && val < PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES)
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
     }
   else
     {
@@ -9686,8 +9753,22 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
     }
   else if (PRM_IS_BIGINT (prm))
     {
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value->bi == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	{
+	  return PRM_ERR_NO_ERROR;
+	}
       if ((prm->upper_limit.is_null == false && PRM_GET_BIGINT (prm->upper_limit) < value->bi)
 	  || (prm->lower_limit.is_null == false && PRM_GET_BIGINT (prm->lower_limit) > value->bi))
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET && value->bi != 0ULL
+	  && value->bi < PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES)
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value->bi != 0ULL
+	  && value->bi < PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
@@ -9720,6 +9801,7 @@ sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool *
 {
   const SYSPRM_PARAM *prm = NULL;
   SYSPRM_ERR rc = PRM_ERR_NO_ERROR;
+  const SYSPRM_ASSIGN_VALUE *first_assign = assignments;
 
   assert (need_dba != NULL);
   *need_dba = false;
@@ -9760,7 +9842,7 @@ sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool *
 	}
     }
 
-  return PRM_ERR_NO_ERROR;
+  return sysprm_validate_runtime_memory_parameters (first_assign);
 }
 #endif /* SERVER_MODE */
 
@@ -10539,10 +10621,26 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
 
   if (set_flag)
     {
-      PRM_SET_BIT (PRM_SET, prm->dynamic_flag);
-      /* Indicate that the default value was not used */
-      PRM_CLEAR_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value.bi == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	{
+	  PRM_CLEAR_BIT (PRM_SET, prm->dynamic_flag);
+	  PRM_SET_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
+	}
+      else
+	{
+	  PRM_SET_BIT (PRM_SET, prm->dynamic_flag);
+	  /* Indicate that the default value was not used */
+	  PRM_CLEAR_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
+	}
     }
+
+#if !defined (CS_MODE)
+  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
+      || prm->id == PRM_ID_WORK_MEMORY_POLICY)
+    {
+      workmem_refresh_config ();
+    }
+#endif /* !CS_MODE */
 
   return PRM_ERR_NO_ERROR;
 }
@@ -10660,14 +10758,6 @@ sysprm_set_system_parameter_value (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool 
       assert_release (0);
       break;
     }
-
-#if !defined (CS_MODE)
-  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
-      || prm->id == PRM_ID_WORK_MEMORY_POLICY)
-    {
-      workmem_refresh_config ();
-    }
-#endif /* !CS_MODE */
 }
 
 /*
@@ -11533,6 +11623,13 @@ int
 prm_get_master_port_id (void)
 {
   return prm_get_integer_value (PRM_ID_TCP_PORT_ID);
+}
+
+bool
+prm_is_default_val_used (PARAM_ID prm_id)
+{
+  assert (prm_id <= PRM_LAST_ID);
+  return PRM_DEFAULT_VAL_USED (GET_PRM (prm_id)) != 0;
 }
 
 bool

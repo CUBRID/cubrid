@@ -683,20 +683,18 @@ session_is_tran_eligible_for_rtmem_limit (int tran_index, uint32_t session_id)
       int client_type = logtb_find_client_type (tran_index);
       if (client_type >= 0)
 	{
-	  return BOOT_NORMAL_CLIENT_TYPE (client_type);
+	  return BOOT_NORMAL_CLIENT_TYPE (client_type) && !BOOT_IS_LOADDB_CLIENT_TYPE (client_type);
 	}
     }
   return (session_id != DB_EMPTY_SESSION);
 }
 
 static void
-session_kill_for_rtmem_limit (int tran_index, uint32_t session_id, int64_t untunable_bytes, int64_t total_bytes,
-			      size_t limit_bytes)
+session_kill_for_rtmem_limit (THREAD_ENTRY * thread_p, const rtmem_pending_kill_t * pk)
 {
-  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
-  (void) untunable_bytes;
-  (void) total_bytes;
-  (void) limit_bytes;
+  int tran_index = pk->tran_index;
+  uint32_t session_id = pk->session_id;
+  int killed_ti = -1;
 
   if (session_id != DB_EMPTY_SESSION && sessions.is_initialized)
     {
@@ -709,27 +707,42 @@ session_kill_for_rtmem_limit (int tran_index, uint32_t session_id, int64_t untun
 	      session_p->force_destroy = true;
 	      __atomic_fetch_add (&g_session_force_destroy_pending, 1U, __ATOMIC_RELEASE);
 	    }
-	  if (session_p->ref_count == 0)
+	  bool was_attached = (ATOMIC_INC_32 (&session_p->ref_count, 0) > 0);
+	  pthread_mutex_unlock (&session_p->mutex);
+
+	  /* Match only the connection still attached to this session_id so a reused tran_index is never hit. */
+	  if (was_attached
+	      && css_shutdown_conn_for_rtmem_limit (session_id, -1, LOGTB_SLAM_NO_WAIT, &killed_ti) == NO_ERROR
+	      && killed_ti > 0 && killed_ti != LOG_SYSTEM_TRAN_INDEX)
 	    {
-	      /* Already detached: reclaim session variables and holdable temp files right away. */
-	      (void) session_state_uninit (session_p);
-	      if (!sessions.states_hashmap.erase_locked (thread_p, key_id, session_p))
-		{
-		  pthread_mutex_unlock (&session_p->mutex);
-		  assert_release (false);
-		}
-	    }
-	  else
-	    {
-	      pthread_mutex_unlock (&session_p->mutex);
+	      logtb_set_tran_index_interrupt (thread_p, killed_ti, true);
 	    }
 	}
+      return;
     }
 
-  if (tran_index > 0 && tran_index != LOG_SYSTEM_TRAN_INDEX)
+  if (session_id == DB_EMPTY_SESSION && tran_index > 0 && tran_index != LOG_SYSTEM_TRAN_INDEX)
     {
-      logtb_set_tran_index_interrupt (thread_p, tran_index, true);
-      (void) css_shutdown_conn_by_tran_index (tran_index, LOGTB_SLAM_NO_WAIT);
+      if (css_shutdown_conn_for_rtmem_limit (DB_EMPTY_SESSION, tran_index, LOGTB_SLAM_NO_WAIT, &killed_ti) == NO_ERROR
+	  && killed_ti > 0 && killed_ti != LOG_SYSTEM_TRAN_INDEX)
+	{
+	  logtb_set_tran_index_interrupt (thread_p, killed_ti, true);
+	}
+    }
+}
+
+static void
+session_drain_rtmem_kills (THREAD_ENTRY * thread_p)
+{
+  rtmem_pending_kill_t pending[RTMEM_KILL_QUEUE_CAP];
+  size_t n;
+
+  while ((n = rtmem_drain_pending_kills (pending, RTMEM_KILL_QUEUE_CAP)) > 0U)
+    {
+      for (size_t i = 0; i < n; i++)
+	{
+	  session_kill_for_rtmem_limit (thread_p, &pending[i]);
+	}
     }
 }
 
@@ -744,7 +757,9 @@ session_control_daemon_execute (cubthread::entry & thread_ref)
       return;
     }
 
+  session_drain_rtmem_kills (&thread_ref);
   rtmem_periodic_check ();
+  session_drain_rtmem_kills (&thread_ref);
 
   bool need_expire = (++expire_ticks >= 60U);
   if (need_expire)
@@ -817,7 +832,7 @@ session_states_init (THREAD_ENTRY * thread_p)
   sessions.is_initialized = true;
 
 #if defined (SERVER_MODE)
-  rtmem_set_session_callbacks (session_is_tran_eligible_for_rtmem_limit, session_kill_for_rtmem_limit);
+  rtmem_set_session_callbacks (session_is_tran_eligible_for_rtmem_limit, true);
   session_control_daemon_init ();
 #endif /* SERVER_MODE */
   return NO_ERROR;
@@ -835,7 +850,7 @@ void
 session_states_finalize (THREAD_ENTRY * thread_p)
 {
 #if defined (SERVER_MODE)
-  rtmem_set_session_callbacks (NULL, NULL);
+  rtmem_set_session_callbacks (NULL, false);
   session_control_daemon_destroy ();
 #endif /* SERVER_MODE */
 
@@ -3535,12 +3550,31 @@ session_state_decrease_ref_count (THREAD_ENTRY * thread_p, SESSION_STATE * state
       return ER_FAILED;
     }
 
-  ATOMIC_INC_32 (&state_p->ref_count, -1);
-
-  if (state_p->ref_count < 0)
+  /* Pin account across decrement so concurrent session_state_uninit cannot free it before tran_index clears. */
+  rtmem_query_account_t *acc = __atomic_load_n (&state_p->rtmem_account, __ATOMIC_ACQUIRE);
+  if (acc != NULL)
     {
-      assert (state_p->ref_count >= 0);
-      ATOMIC_TAS_32 (&state_p->ref_count, 0);
+      rtmem_account_ref (acc);
+    }
+
+  int new_ref = ATOMIC_INC_32 (&state_p->ref_count, -1);
+
+  if (new_ref <= 0)
+    {
+      if (new_ref < 0)
+	{
+	  assert (new_ref >= 0);
+	  ATOMIC_TAS_32 (&state_p->ref_count, 0);
+	}
+      if (acc != NULL && ATOMIC_INC_32 (&state_p->ref_count, 0) == 0)
+	{
+	  rtmem_session_account_set_tran (acc, -1);
+	}
+    }
+
+  if (acc != NULL)
+    {
+      rtmem_account_unref (acc);
     }
 
   /* a connection leaves the session, also when it is cut off (CAS killed or crashed) without ending or keeping the
