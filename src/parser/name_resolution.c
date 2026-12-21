@@ -217,7 +217,7 @@ static PT_NODE *pt_resolve_natural_join (PARSER_CONTEXT * parser, PT_NODE * node
 
 static void pt_resolve_natural_join_internal (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs);
 
-static PT_NODE *pt_natural_join_rhs_spec (PT_NODE * join_lhs);
+static PT_NODE *pt_find_natural_join_rhs (PT_NODE * join_lhs);
 
 static bool pt_natural_join_attrs_have_name (NATURAL_JOIN_ATTR_INFO * attrs, const char *attr_name);
 
@@ -8723,8 +8723,7 @@ pt_resolve_star (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * attr)
 	}
       else if (spec->info.spec.join_type == PT_JOIN_SEMI || spec->info.spec.join_type == PT_JOIN_ANTI)
 	{
-	  /* SELECT * : SEMI / ANTI inner columns are not part of the output (right columns are not referenceable).
-	   * prev_spec is kept: a natural join after the inner joins the spec before it. */
+	  /* SELECT * : SEMI / ANTI inner columns are not part of the output (right columns are not referenceable) */
 	  spec = spec->next;
 	  continue;
 	}
@@ -10695,14 +10694,14 @@ pt_natural_join_merge_star_columns (PARSER_CONTEXT * parser, PT_NODE * from, PT_
 }
 
 /*
- * pt_natural_join_rhs_spec () - Find the natural join spec whose left operand is join_lhs.
+ * pt_find_natural_join_rhs () - Find the natural join spec whose left operand is join_lhs.
  *     The columns of a SEMI / ANTI JOIN inner are not in the join result, so a natural join
  *     right after the inner joins the spec before it.
  *   return: the natural join spec, or NULL if there is none
  *   join_lhs(in):
  */
 static PT_NODE *
-pt_natural_join_rhs_spec (PT_NODE * join_lhs)
+pt_find_natural_join_rhs (PT_NODE * join_lhs)
 {
   PT_NODE *spec;
 
@@ -10751,7 +10750,7 @@ pt_resolve_natural_join (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_pare
     }
 
   join_lhs = node;
-  join_rhs = pt_natural_join_rhs_spec (node);
+  join_rhs = pt_find_natural_join_rhs (node);
 
   /* there is a natural join */
   if (join_rhs != NULL)
@@ -14346,8 +14345,8 @@ pt_gather_dblink_colums (PARSER_CONTEXT * parser, PT_NODE * query_stmt)
 	      /* pt_resolve_natural_join () runs after this and derives the join columns from
 	       * the spec's column list, so a natural-join participant needs every visible
 	       * column (star), not only the ones the statement references.  The flag is on
-	       * the right-hand spec; pt_natural_join_rhs_spec () finds it for the left-hand side. */
-	      if (spec->info.spec.natural || pt_natural_join_rhs_spec (spec) != NULL)
+	       * the right-hand spec. */
+	      if (spec->info.spec.natural || pt_find_natural_join_rhs (spec) != NULL)
 		{
 		  check_for_already_exists (parser, &lkcol, lkcol.tbl_name_node->info.name.original, NULL);
 		}
