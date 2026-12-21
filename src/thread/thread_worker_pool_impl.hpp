@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -901,7 +900,7 @@ namespace cubthread
 	    ss << statset[index] << std::endl;
 	  }
 
-	_er_log_debug (ARG_FILE_LINE, ss.str ().c_str ());
+	_er_log_debug (ARG_FILE_LINE, "%s", ss.str ().c_str ());
       }
   }
 
@@ -1861,9 +1860,10 @@ namespace cubthread
     // execute task
     m_wrapped_task->execute (*m_context_p);
 
-    after_task_execution ();
-
+    // first, since the slot daemon reads the slot of a published context, which the next call takes away
     unpublish_running_context ();
+
+    after_task_execution ();
 
     // stats: execute task
     stats::time_and_increment (m_stats, stats::id::execute_task);

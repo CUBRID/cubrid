@@ -60,6 +60,7 @@
 #include "lz4.h"
 
 #include <algorithm>
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -339,10 +340,6 @@ static int qfile_compare_tran_id (const void *t1, const void *t2);
 #endif /* SERVER_MODE */
 static unsigned int qfile_hash_db_value_array (const void *key, unsigned int htsize);
 static int qfile_compare_equal_db_value_array (const void *key1, const void *key2);
-static bool qfile_list_cache_values_equal (const DOMAIN_COMPARE * compares, int i, const DB_VALUE * val1,
-					   const DB_VALUE * val2);
-static bool qfile_list_cache_key_of (const XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params,
-				     QFILE_LIST_CACHE_KEY * key);
 
 /* for list cache */
 static int qfile_assign_list_cache (void);
@@ -6959,22 +6956,21 @@ qfile_compare_tran_id (const void *t1, const void *t2)
 static unsigned int
 qfile_hash_db_value_array (const void *key, unsigned int htsize)
 {
-  unsigned int hash = 0;
+  UINT64 hash = 0;
   int i;
-  const QFILE_LIST_CACHE_KEY *array = (const QFILE_LIST_CACHE_KEY *) key;
+  const DB_VALUE_ARRAY *array = (const DB_VALUE_ARRAY *) key;
   const DB_VALUE *val;
 
   if (key != NULL && array->size > 0)
     {
+      /* each value's 64-bit hash, combined by rotation: a shift would push the earlier values' bits out */
       for (i = 0, val = array->vals; i < array->size; i++, val++)
 	{
-	  hash |= mht_valhash (val, htsize);
-	  hash <<= 8;
+	  hash = mht_combinehash64 (hash, mht_valhash64 (val));
 	}
-      hash |= array->size;
     }
 
-  return (hash % htsize);
+  return (mht_foldhash64_to_32 (hash) % htsize);
 }
 
 /*
@@ -6988,8 +6984,8 @@ static int
 qfile_compare_equal_db_value_array (const void *key1, const void *key2)
 {
   int i;
-  const QFILE_LIST_CACHE_KEY *array1 = (const QFILE_LIST_CACHE_KEY *) key1;
-  const QFILE_LIST_CACHE_KEY *array2 = (const QFILE_LIST_CACHE_KEY *) key2;
+  const DB_VALUE_ARRAY *array1 = (const DB_VALUE_ARRAY *) key1;
+  const DB_VALUE_ARRAY *array2 = (const DB_VALUE_ARRAY *) key2;
   const DB_VALUE *val1, *val2;
 
   if (key1 == key2 || (array1->size == 0 && array2->size == 0))
@@ -7002,12 +6998,11 @@ qfile_compare_equal_db_value_array (const void *key1, const void *key2)
       return false;
     }
 
-  /* CBRD-27583: the keys of one hash table are bound to one XASL cache entry: its signature's comparisons */
-  const DOMAIN_COMPARE *compares = array1->compares != NULL ? array1->compares : array2->compares;
-
+  /* CBRD-28060: values a comparison finds equal can give different results ('A' and 'a', 1.0 and 1.00), so a cached
+   * result serves only identical values (domain_key_values_identical ()) */
   for (i = 0, val1 = array1->vals, val2 = array2->vals; i < array1->size; i += 3, val1 += 3, val2 += 3)
     {
-      if (qfile_list_cache_values_equal (compares, i, val1, val2) == false)
+      if (!domain_key_values_identical (val1, val2))
 	{
 	  return false;
 	}
@@ -7015,7 +7010,7 @@ qfile_compare_equal_db_value_array (const void *key1, const void *key2)
 
   for (i = 1, val1 = array1->vals + 1, val2 = array2->vals + 1; i < array1->size; i += 3, val1 += 3, val2 += 3)
     {
-      if (qfile_list_cache_values_equal (compares, i, val1, val2) == false)
+      if (!domain_key_values_identical (val1, val2))
 	{
 	  return false;
 	}
@@ -7023,45 +7018,12 @@ qfile_compare_equal_db_value_array (const void *key1, const void *key2)
 
   for (i = 2, val1 = array1->vals + 2, val2 = array2->vals + 2; i < array1->size; i += 3, val1 += 3, val2 += 3)
     {
-      if (qfile_list_cache_values_equal (compares, i, val1, val2) == false)
+      if (!domain_key_values_identical (val1, val2))
 	{
 	  return false;
 	}
     }
 
-  return true;
-}
-
-/*
- * qfile_list_cache_values_equal () - CBRD-27583: whether two values bound to position i of cached results are
- *   equal: by the position's comparison, NULLs equal (total order)
- */
-static bool
-qfile_list_cache_values_equal (const DOMAIN_COMPARE * compares, int i, const DB_VALUE * val1, const DB_VALUE * val2)
-{
-  /* a key with values has its entry's comparisons (qfile_list_cache_key_of) */
-  assert (compares != NULL);
-  return val1 == val2
-    || eval_compare_values_resolved (thread_get_thread_entry_info (), &compares[i], NULL, val1, val2, 1, NULL) == DB_EQ;
-}
-
-/*
- * qfile_list_cache_key_of () - CBRD-27583: the key the parameter values of an execution of the XASL cache
- *   entry look its cached results up and store them under
- *   return: false when the entry's cache key text did not name each value's type: its results are not cached
- */
-static bool
-qfile_list_cache_key_of (const XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params, QFILE_LIST_CACHE_KEY * key)
-{
-  /* the client sends one value per position the text names (;bind_var_cnt=); -1 is a text whose tokens disagree */
-  assert (xasl->n_param_compares < 0 || xasl->n_param_compares == params->size);
-  if (xasl->n_param_compares != params->size)
-    {
-      return false;
-    }
-  key->size = params->size;
-  key->vals = params->vals;
-  key->compares = params->size > 0 ? xasl->param_compares : NULL;
   return true;
 }
 
@@ -7249,46 +7211,40 @@ qfile_reassign_list_cache_entry_owner (THREAD_ENTRY * thread_p, void *data, void
 
   lent->xcache_entry = new_owner;
   lent->query_string = new_owner->sql_info.sql_hash_text;
-  /* the same text: the same signature's comparisons, in the new owner's buffer */
-  assert (new_owner->n_param_compares == lent->param_values.size);
-  lent->param_values.compares = new_owner->param_compares;
 
   return NO_ERROR;
 }
 
 /*
- * qfile_reassign_list_cache_owner () - re-point every entry of a list cache hash table at a
- *   new owning XASL cache entry. Used when a recompile hands its result cache over to the
- *   replacing XASL cache entry: the entries' back-pointers (xcache_entry, query_string) were
- *   set at creation and would otherwise dangle once the old entry is freed.
- *   return: NO_ERROR or ER_FAILED
- *   list_ht_no(in): hash table id being handed over
- *   new_owner(in): the XASL cache entry that now owns the hash table
+ * qfile_move_list_cache () - Hand the result cache of an XASL cache entry over to the entry that replaces it.
+ *   return:
+ *   from(in/out) : the entry that is recompiled
+ *   to(in/out)   : the entry that replaces it
+ *
+ * Note: The back-pointers of the results (xcache_entry, query_string) are set at creation and would dangle once the old
+ *       entry is freed, so they are moved too. It is all done in CSECT_QPROC_LIST_CACHE: one who removes the entries of
+ *       the query meanwhile (xcache_invalidate_entries) clears the result cache of both, and would free the hash table
+ *       the new entry is about to have.
+ *       If nothing is moved, the results go with the last user of the old entry (xcache_unfix).
  */
-int
-qfile_reassign_list_cache_owner (THREAD_ENTRY * thread_p, int list_ht_no, XASL_CACHE_ENTRY * new_owner)
+void
+qfile_move_list_cache (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * from, XASL_CACHE_ENTRY * to)
 {
-  if (QFILE_IS_LIST_CACHE_DISABLED)
+  if (QFILE_IS_LIST_CACHE_DISABLED || csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
     {
-      return NO_ERROR;
-    }
-  if (list_ht_no < 0 || (unsigned int) list_ht_no >= qfile_List_cache.n_hts || new_owner == NULL)
-    {
-      assert (false);
-      return ER_FAILED;
+      return;
     }
 
-  if (csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
+  /* the new entry is in the cache already, and one who runs it may have given it a result cache */
+  if (from->list_ht_no >= 0 && to->list_ht_no < 0)
     {
-      return ER_FAILED;
+      to->list_ht_no = from->list_ht_no;
+      from->list_ht_no = -1;
+      (void) mht_map_no_key (thread_p, qfile_List_cache.list_hts[to->list_ht_no],
+			     qfile_reassign_list_cache_entry_owner, to);
     }
-
-  (void) mht_map_no_key (thread_p, qfile_List_cache.list_hts[list_ht_no], qfile_reassign_list_cache_entry_owner,
-			 new_owner);
 
   csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
-
-  return NO_ERROR;
 }
 
 /*
@@ -7718,7 +7674,11 @@ qfile_delete_list_cache_entry (THREAD_ENTRY * thread_p, void *data)
       /* this hash table has no entries and invalidated
        * it needs to free
        */
-      lent->xcache_entry->list_ht_no = -1;
+      if (lent->xcache_entry->list_ht_no == ht_no)
+	{
+	  /* otherwise the owner left the cache while the result was in use, and its memory may be another entry now */
+	  lent->xcache_entry->list_ht_no = -1;
+	}
       qcache_free_ht_no (thread_p, ht_no);
     }
 
@@ -7748,6 +7708,10 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
       lent->invalidate = *((bool *) args);
     }
 
+  /* the call below drops this transaction from the users of the entry and may delete the entry; the query entries
+   * of this transaction must not end the use of it again */
+  qmgr_forget_list_cache_entry (thread_p, lent);
+
   return qfile_end_use_of_list_cache_entry (thread_p, lent, true);
 }
 
@@ -7755,18 +7719,21 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
  * qfile_lookup_list_cache_entry () - Lookup the list cache with the parameter
  * values (DB_VALUE array) bound to the query
  *   return:
- *   list_ht_no(in)     :
+ *   xasl(in/out) :
  *   params(in) :
+ *   result_cached(out) : true if a cached result was found
+ *   holders(in/out)    : if not NULL and this lookup adds the transaction to the users of the entry, the entry is
+ *                        pushed here; the caller ends those uses with qfile_end_use_of_list_cache_holders ()
  *
- * Note: Look up the hash table to get the cached result with the parameter
- *       values as the key.
+ * Behavior:
+ *   - Look up the hash table to get the cached result with the parameter values as the key.
+ *   - As a side effect, xasl->list_ht_no gets a new hash table number if it was -1.
  */
 QFILE_LIST_CACHE_ENTRY *
 qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params,
-			       bool * result_cached)
+			       bool * result_cached, QFILE_LIST_CACHE_HOLDER ** holders)
 {
   QFILE_LIST_CACHE_ENTRY *lent = NULL;
-  QFILE_LIST_CACHE_KEY key;
 #if defined(SERVER_MODE)
   int tran_index;
   TRAN_ISOLATION tran_isolation;
@@ -7783,6 +7750,8 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 
 
 
+  QFILE_LIST_CACHE_HOLDER *holder = NULL;
+
   *result_cached = false;
 
   if (QFILE_IS_LIST_CACHE_DISABLED)
@@ -7795,13 +7764,25 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
       return NULL;
     }
 
-  if (!qfile_list_cache_key_of (xasl, params, &key))
+#if defined(SERVER_MODE)
+  if (holders != NULL)
     {
-      return NULL;
+      /* allocated before the critical section; without it the use could not be ended, so it is a miss */
+      holder = (QFILE_LIST_CACHE_HOLDER *) malloc (sizeof (QFILE_LIST_CACHE_HOLDER));
+      if (holder == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_CACHE_HOLDER));
+	  return NULL;
+	}
     }
+#endif /* SERVER_MODE */
 
   if (csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
     {
+      if (holder != NULL)
+	{
+	  free_and_init (holder);
+	}
       return NULL;
     }
 
@@ -7819,7 +7800,7 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
     LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 
   /* look up the hash table with the key */
-  lent = (QFILE_LIST_CACHE_ENTRY *) mht_get (qfile_List_cache.list_hts[xasl->list_ht_no], &key);
+  lent = (QFILE_LIST_CACHE_ENTRY *) mht_get (qfile_List_cache.list_hts[xasl->list_ht_no], params);
   qfile_List_cache.lookup_counter++;	/* counter */
 
   if (lent)
@@ -7862,6 +7843,14 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 	      num_elements = (int) lent->last_ta_idx;
 	      (void) lsearch (&tran_index, lent->tran_index_array, &num_elements, sizeof (int), qfile_compare_tran_id);
 	      lent->last_ta_idx = num_elements;
+	      if (holder != NULL)
+		{
+		  /* pushed in the critical section: threads of one statement may share the list */
+		  holder->lent = lent;
+		  holder->next = *holders;
+		  *holders = holder;
+		  holder = NULL;
+		}
 	    }
 #if !defined (NDEBUG)
 	  for (i_idx = 0, num_active_users = 0; i_idx < lent->last_ta_idx; i_idx++)
@@ -7893,12 +7882,40 @@ end:
 
   csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
 
+  if (holder != NULL)
+    {
+      /* not used: a miss, or the transaction was already a user of the entry */
+      free_and_init (holder);
+    }
+
   if (*result_cached)
     {
       return lent;
     }
 
   return NULL;
+}
+
+/*
+ * qfile_end_use_of_list_cache_holders () - End the uses that qfile_lookup_list_cache_entry () pushed to holders
+ *   return:
+ *   holders(in/out) : the list; empty on return
+ *
+ * Note: called once the statement no longer reads the cached list files, after every thread of it has finished.
+ */
+void
+qfile_end_use_of_list_cache_holders (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_HOLDER ** holders)
+{
+  QFILE_LIST_CACHE_HOLDER *holder, *next;
+
+  for (holder = *holders; holder != NULL; holder = next)
+    {
+      next = holder->next;
+      (void) qfile_end_use_of_list_cache_entry (thread_p, holder->lent, false);
+      free_and_init (holder);
+    }
+
+  *holders = NULL;
 }
 
 static bool
@@ -7918,23 +7935,21 @@ qfile_is_early_time (struct timeval *a, struct timeval *b)
  * qfile_update_list_cache_entry () - Update list cache entry if exist or create new
  *                               one
  *   return:
- *   list_ht_no_ptr(in/out) :
  *   params(in) :
- *   list_id(in)        :
- *   query_string(in)   :
+ *   list_id(in) :
+ *   xasl(in) :
  *
- * Note: Put the query result into the proper hash table with the key of
- *       the parameter values (DB_VALUE array) and the data of LIST ID.
- *       If there already exists the entry with the same key, update its data.
- *       As a side effect, the given 'list_hash_no' will be change if it was -1.
+ * Behavior:
+ *   - Put the query result into the proper hash table with the key of the parameter values (DB_VALUE array) and the
+ *     data of LIST ID.
+ *   - If an entry with the same key is already there, return it and keep its result.
  */
 QFILE_LIST_CACHE_ENTRY *
-qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB_VALUE_ARRAY * params,
-			       const QFILE_LIST_ID * list_id, XASL_CACHE_ENTRY * xasl)
+qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * params, const QFILE_LIST_ID * list_id,
+			       XASL_CACHE_ENTRY * xasl)
 {
   QFILE_LIST_CACHE_ENTRY *lent;
   MHT_TABLE *ht;
-  QFILE_LIST_CACHE_KEY key;
 
 #if defined(SERVER_MODE)
   int tran_index;
@@ -7951,17 +7966,13 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
   HL_HEAPID old_pri_heap_id;
   int i;
   int alloc_size;
+  int list_ht_no;
 
   if (QFILE_IS_LIST_CACHE_DISABLED)
     {
       return NULL;
     }
   if (qfile_List_cache.n_hts == 0)
-    {
-      return NULL;
-    }
-
-  if (!qfile_list_cache_key_of (xasl, params, &key))
     {
       return NULL;
     }
@@ -7986,26 +7997,38 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
    * If fail to delete, leave the cache without touch.
    */
 
+  list_ht_no = xasl->list_ht_no;
+  if (list_ht_no < 0)
+    {
+      /* the entry was removed from the cache, or handed its result cache over to its replacement, while it ran */
+      lent = NULL;
+      goto end;
+    }
+
   ht = qfile_List_cache.list_hts[list_ht_no];
   do
     {
       /* check again whether the entry is in the cache */
-      lent = (QFILE_LIST_CACHE_ENTRY *) mht_get (ht, &key);
+      lent = (QFILE_LIST_CACHE_ENTRY *) mht_get (ht, params);
       if (lent == NULL)
 	{
 	  break;
 	}
 
-#if defined(SERVER_MODE)
-      /* check in-use by other transaction */
-      if (lent->last_ta_idx > 0)
+      /* an entry marked to be deleted (its query was invalidated while it was in use) must not be handed out again:
+       * its last user deletes it, so do not cache my result. It is not deleted here: deleting the last entry of an
+       * invalidated query also frees the hash table (qcache_free_ht_no) */
+      if (lent->deletion_marker)
 	{
-	  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
-	  return lent;
+	  lent = NULL;
+	  goto end;
 	}
 
+#if defined(SERVER_MODE)
       /* the entry that is in the cache is same with mine; do not duplicate the cache entry */
-      /* record my transaction id into the entry and adjust timestamp and reference counter */
+      /* record my transaction id into the entry and adjust timestamp and reference counter, also when other
+       * transactions use it: the caller keeps the entry (query_p->list_ent) and ends that use with
+       * qfile_end_use_of_list_cache_entry (), so the other users must not delete the entry before that */
       if (lent->last_ta_idx < (size_t) MAX_NTRANS)
 	{
 	  num_elements = (int) lent->last_ta_idx;
@@ -8070,7 +8093,6 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
 #endif /* SERVER_MODE */
   lent->param_values.size = params->size;
   lent->param_values.vals = qfile_get_list_cache_entry_param_values (lent);
-  lent->param_values.compares = key.compares;
 
   /*
    * Copy parameter values. (DB_VALUE containers)

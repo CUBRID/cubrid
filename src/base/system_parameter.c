@@ -849,6 +849,9 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_STATISTICS_SAMPLE_PAGES "statistics_sample_pages"
 
 #define PRM_NAME_PLAN_CACHE_BIND_SENSITIVITY "plan_cache_bind_sensitivity"
+#define PRM_NAME_HA_WRITESET_MAX_KEYS "ha_writeset_max_keys"
+#define PRM_NAME_HA_WRITESET_TRACE_LEVEL "ha_writeset_trace_level"
+#define PRM_NAME_HA_APPLY_WORKER_COUNT "ha_apply_worker_count"
 
 #define PRM_NAME_COST_SEQ_PAGE "cost_seq_page"
 #define PRM_NAME_COST_RANDOM_PAGE "cost_random_page"
@@ -873,6 +876,12 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_HA_ENABLE_REPLICATION_OPTION "ha_enable_replication_option"
 
 #define PRM_NAME_MAX_PREPARED_TRANSACTIONS "max_prepared_transactions"
+#define PRM_NAME_LOG_COMMIT_BATCHING "log_commit_batching"
+#define PRM_NAME_LOG_COMMIT_BATCHING_MAX_WAIT_USECS "log_commit_batching_max_wait_in_usecs"
+
+#define PRM_NAME_MALLOC_TRIM_INTERVAL_IN_SECS "malloc_trim_interval_in_secs"
+
+#define PRM_NAME_MALLOC_ARENA_MAX "malloc_arena_max"
 
 // #endregion
 
@@ -5950,6 +5959,97 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
+  /* commit batching window of the log flush daemon; read every cycle, so a change applies from the next one */
+  {PRM_ID_LOG_COMMIT_BATCHING,
+   PRM_NAME_LOG_COMMIT_BATCHING,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   PRM_BOOLEAN,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.b = true}},
+   {false, {.b = true}},
+   NULL_SYSPRM_PARAM_VALUE,
+   NULL_SYSPRM_PARAM_VALUE,
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
+   PRM_NAME_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 1000}},
+   {false, {.i = 1000}},
+   {false, {.i = 10000}},
+   {false, {.i = 50}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* CBRD-28844: how often the server hands the free pages malloc keeps back to the system (0: never), when its
+   * resident size has grown enough since the last time; a change takes effect without a restart */
+  {PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS,
+   PRM_NAME_MALLOC_TRIM_INTERVAL_IN_SECS,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 60}},
+   {false, {.i = 60}},
+   {false, {.i = 60 * 60 * 24}},
+   {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* CBRD-28844: the most malloc arenas of the server (0: the C library's default) */
+  {PRM_ID_MALLOC_ARENA_MAX,
+   PRM_NAME_MALLOC_ARENA_MAX,
+   (PRM_FOR_SERVER | PRM_HIDDEN),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = 1024}},
+   {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* one value for two limits: the writeset keys of one transaction (past it, the transaction is applied in commit
+   * order) and the keys the master writeset history holds (wset_config_get_key_limit). The coupling is intended: a
+   * transaction never publishes more keys than the history can hold. A transaction near the limit can empty the
+   * history when it publishes, and then every transaction after it waits for it on the slave. A larger value also
+   * lets the history grow larger in memory. Separating the history capacity is left for the history redesign after
+   * the develop merge. */
+  {PRM_ID_HA_WRITESET_MAX_KEYS,
+   PRM_NAME_HA_WRITESET_MAX_KEYS,
+   (PRM_FOR_SERVER | PRM_FOR_HA),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 1000000}},
+   {false, {.i = 1000000}},
+   {false, {.i = 10000000}}, {false, {.i = 1}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_HA_WRITESET_TRACE_LEVEL,
+   PRM_NAME_HA_WRITESET_TRACE_LEVEL,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_FOR_HA | PRM_HIDDEN),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = 3}}, {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_HA_APPLY_WORKER_COUNT,
+   PRM_NAME_HA_APPLY_WORKER_COUNT,
+   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
+   {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
+   {false, {.i = HB_MAX_APPLY_WORKER_COUNT}}, {false, {.i = 1}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
 };
 
 /* The PL server (cub_pl) is a separate Java process that hard-codes the ordinals of the
@@ -8611,7 +8711,10 @@ prm_print (const SYSPRM_PARAM * prm, char *buf, size_t len, PRM_PRINT_MODE print
 	}
       else
 	{
-	  n = snprintf (buf, len, "%s%f", left_side, val);
+	  /* by id, the text is a key (the XASL cache's of a query string, sysprm_print_parameters_for_qry_string ()):
+	   * %f keeps 6 decimals, so two costs apart by less than 1e-6 shared one key and its plan; 9 significant digits
+	   * give a float back exactly (CBRD-28746) */
+	  n = snprintf (buf, len, (print_mode == PRM_PRINT_ID) ? "%s%.9g" : "%s%f", left_side, val);
 	}
     }
   else if (PRM_IS_STRING (prm))
@@ -8832,7 +8935,10 @@ sysprm_print_sysprm_value (PARAM_ID prm_id, SYSPRM_VALUE value, char *buf, size_
 	}
       else
 	{
-	  n = snprintf (buf, len, "%s%f", left_side, val);
+	  /* by id, the text is a key (the XASL cache's of a query string, sysprm_print_parameters_for_qry_string ()):
+	   * %f keeps 6 decimals, so two costs apart by less than 1e-6 shared one key and its plan; 9 significant digits
+	   * give a float back exactly (CBRD-28746) */
+	  n = snprintf (buf, len, (print_mode == PRM_PRINT_ID) ? "%s%.9g" : "%s%f", left_side, val);
 	}
     }
   else if (PRM_IS_STRING (prm))
@@ -9860,7 +9966,6 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	/* convert string to UINT64 */
 	int result;
 	UINT64 val;
-	char *end_p;
 
 	if (set_default)
 	  {
@@ -9877,7 +9982,8 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	  }
 	else
 	  {
-	    result = str_to_uint64 (&val, &end_p, value, 10);
+	    /* a minus sign ("-1" would be UINT64 max) and characters after the number (".5", "abc") are refused */
+	    result = parse_ubigint (&val, value, 10);
 	    if (result != 0)
 	      {
 		return PRM_ERR_BAD_VALUE;
@@ -10963,6 +11069,9 @@ prm_tune_parameters (void)
   SYSPRM_PARAM *call_stack_dump_activation_prm;
   SYSPRM_PARAM *test_mode_prm;
   SYSPRM_PARAM *tz_leap_second_support_prm;
+#if defined (WINDOWS)
+  SYSPRM_PARAM *log_commit_batching_prm;
+#endif /* WINDOWS */
 #if defined (SERVER_MODE)
   SYSPRM_PARAM *max_request_worker_prm;
   SYSPRM_PARAM *max_request_concurrency_prm;
@@ -11240,6 +11349,15 @@ prm_tune_parameters (void)
     {
       tz_leap_second_support_prm->static_flag |= PRM_FOR_QRY_STRING;
     }
+
+#if defined (WINDOWS)
+  /* the commit batching window is not built on Windows (log_commit_batch.hpp) */
+  log_commit_batching_prm = GET_PRM (PRM_ID_LOG_COMMIT_BATCHING);
+  if (PRM_DEFAULT_VAL_USED (log_commit_batching_prm))
+    {
+      (void) prm_set (log_commit_batching_prm, "no", false);
+    }
+#endif /* WINDOWS */
 
   return;
 }
