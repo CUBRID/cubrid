@@ -94,6 +94,7 @@
 
 
 #define TP_NUM_MIDXKEY_DOMAIN_LIST      (10)
+#define TP_NUM_PRECISION_DOMAIN_LIST    (251)	/* a prime: lengths are often multiples of 8 or of a power of 2 */
 
 
 typedef enum tp_coersion_mode
@@ -436,6 +437,12 @@ static TP_DOMAIN *tp_Midxkey_domains[TP_NUM_MIDXKEY_DOMAIN_LIST + 1] = {
   NULL
 };
 
+/*
+ * Lists for the domains that do not have the precision (and scale, if NUMERIC) of the built-in domain of their type.
+ * They are hashed by it, because there are as many of them as column lengths. The head is not a built-in domain.
+ */
+static TP_DOMAIN *tp_Precision_domains[DB_TYPE_LAST + 1][TP_NUM_PRECISION_DOMAIN_LIST];
+
 static TP_DOMAIN *tp_Bigint_conv[] = {
   &tp_Bigint_domain, &tp_Integer_domain, &tp_Short_domain, &tp_Float_domain,
   &tp_Double_domain, &tp_Numeric_domain, &tp_Monetary_domain, &tp_Time_domain,
@@ -657,8 +664,10 @@ static int tp_domain_match_internal (const TP_DOMAIN * dom1, const TP_DOMAIN * d
 #if defined(CUBRID_DEBUG)
 static void fprint_domain (FILE * fp, TP_DOMAIN * domain);
 #endif
-static INLINE TP_DOMAIN **tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain) __attribute__ ((ALWAYS_INLINE));
-static INLINE TP_DOMAIN *tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain) __attribute__ ((ALWAYS_INLINE));
+static INLINE TP_DOMAIN **tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scale)
+  __attribute__ ((ALWAYS_INLINE));
+static INLINE TP_DOMAIN *tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scale)
+  __attribute__ ((ALWAYS_INLINE));
 #if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
 static bool tp_domain_list_has_class_mop (const TP_DOMAIN * domain_list);
 static TP_DOMAIN **tp_sub_client_domain_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain);
@@ -778,7 +787,7 @@ void
 tp_final (void)
 {
   TP_DOMAIN *dlist, *d, *next, *prev;
-  int i;
+  int i, k;
 
   if (!tp_Initialized)
     {
@@ -831,6 +840,20 @@ tp_final (void)
 	      d->is_cached = 0;
 	      tp_domain_free (d);
 	    }
+	}
+    }
+
+  for (i = 0; i <= DB_TYPE_LAST; i++)
+    {
+      for (k = 0; k < TP_NUM_PRECISION_DOMAIN_LIST; k++)
+	{
+	  for (d = tp_Precision_domains[i][k]; d != NULL; d = next)
+	    {
+	      next = d->next_list;
+	      d->is_cached = 0;
+	      tp_domain_free (d);
+	    }
+	  tp_Precision_domains[i][k] = NULL;
 	}
     }
 
@@ -1964,22 +1987,48 @@ tp_domain_match_internal (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2, TP_MAT
  *    return: pointer of the head of the list
  *    type(in): type of value
  *    setdomain(in): used to find appropriate list of MIDXKEY
+ *    precision(in): used to find appropriate list of a type with a precision
+ *    scale(in): the same, for NUMERIC only
  */
 STATIC_INLINE TP_DOMAIN **
-tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain)
+tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scale)
 {
-  int list_index;
+  const TP_DOMAIN *built_in = tp_Domains[type];
+  unsigned int list_index;
 
-  if (type == DB_TYPE_MIDXKEY)
+  switch (type)
     {
+    case DB_TYPE_MIDXKEY:
       list_index = tp_domain_size (setdomain);
       list_index %= TP_NUM_MIDXKEY_DOMAIN_LIST;
       return &(tp_Midxkey_domains[list_index]);
+
+    case DB_TYPE_NUMERIC:
+      if (precision == built_in->precision && scale == built_in->scale)
+	{
+	  break;
+	}
+      list_index = precision;
+      list_index = list_index * (DB_MAX_NUMERIC_PRECISION + 1) + scale;
+      return &(tp_Precision_domains[type][list_index % TP_NUM_PRECISION_DOMAIN_LIST]);
+
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+    case DB_TYPE_BIT:
+    case DB_TYPE_VARBIT:
+    case DB_TYPE_BLOB:
+    case DB_TYPE_CLOB:
+      if (precision == built_in->precision)
+	{
+	  break;
+	}
+      return &(tp_Precision_domains[type][(unsigned int) precision % TP_NUM_PRECISION_DOMAIN_LIST]);
+
+    default:
+      break;
     }
-  else
-    {
-      return &(tp_Domains[type]);
-    }
+
+  return &(tp_Domains[type]);
 }
 
 /*
@@ -1987,13 +2036,15 @@ tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain)
  *    return: the head of the list
  *    type(in): type of value
  *    setdomain(in): used to find appropriate list of MIDXKEY
+ *    precision(in): used to find appropriate list of a type with a precision
+ *    scale(in): the same, for NUMERIC only
  */
 STATIC_INLINE TP_DOMAIN *
-tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain)
+tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scale)
 {
   TP_DOMAIN **dlist;
 
-  dlist = tp_domain_get_list_ptr (type, setdomain);
+  dlist = tp_domain_get_list_ptr (type, setdomain, precision, scale);
   return *dlist;
 }
 
@@ -2197,8 +2248,7 @@ tp_domain_coll_flags_match (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2)
  *    exact(in): matching level
  *    ins_pos(out): domain found
  * Note:
- * DB_TYPE_VARCHAR, DB_TYPE_VARBIT, DB_TYPE_VARNCHAR : precision's desc order
- *                                             others: precision's asc order
+ *    The lists of collections and MIDXKEY are in ascending order of the number of element domains.
  */
 static TP_DOMAIN *
 tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, TP_DOMAIN ** ins_pos)
@@ -2529,12 +2579,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	{
 	  if (exact == TP_EXACT_MATCH || exact == TP_SET_MATCH)
 	    {
-	      /* check for descending order */
-	      if (domain->precision < transient->precision)
-		{
-		  break;
-		}
-
 	      match = ((domain->precision == transient->precision) && (domain->collation_id == transient->collation_id)
 		       && (domain->codeset == transient->codeset)
 		       && (domain->is_desc == transient->is_desc)
@@ -2582,12 +2626,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	{
 	  if (exact == TP_EXACT_MATCH || exact == TP_SET_MATCH)
 	    {
-	      /* check for descending order */
-	      if (domain->precision < transient->precision)
-		{
-		  break;
-		}
-
 	      match = ((domain->precision == transient->precision) && (domain->is_desc == transient->is_desc));
 	    }
 	  else if (exact == TP_STR_MATCH)
@@ -2631,11 +2669,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	   */
 	  if (exact == TP_EXACT_MATCH || exact == TP_STR_MATCH || exact == TP_SET_MATCH)
 	    {
-	      if (domain->precision > transient->precision)
-		{
-		  break;
-		}
-
 	      match = ((domain->precision == transient->precision) && (domain->is_desc == transient->is_desc));
 	    }
 	  else
@@ -2669,11 +2702,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	{
 	  if (exact == TP_EXACT_MATCH || exact == TP_STR_MATCH || exact == TP_SET_MATCH)
 	    {
-	      if (domain->precision > transient->precision)
-		{
-		  break;
-		}
-
 	      match = ((domain->precision == transient->precision) && (domain->collation_id == transient->collation_id)
 		       && (domain->codeset == transient->codeset)
 		       && (domain->is_desc == transient->is_desc)
@@ -2711,12 +2739,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	{
 	  if (exact == TP_EXACT_MATCH || exact == TP_SET_MATCH)
 	    {
-	      /* check for descending order */
-	      if (domain->precision < transient->precision)
-		{
-		  break;
-		}
-
 	      match = ((domain->precision == transient->precision) && (domain->is_desc == transient->is_desc));
 	    }
 	  else if (exact == TP_STR_MATCH)
@@ -2756,12 +2778,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 	{
 	  if (exact == TP_EXACT_MATCH || exact == TP_SET_MATCH)
 	    {
-	      /* check for descending order */
-	      if (domain->precision < transient->precision)
-		{
-		  break;
-		}
-
 	      match = ((domain->precision == transient->precision) && (domain->collation_id == transient->collation_id)
 		       && (domain->codeset == transient->codeset)
 		       && (domain->is_desc == transient->is_desc)
@@ -2805,30 +2821,8 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
       break;
 
     case DB_TYPE_NUMERIC:
-      /*
-       * The first domain is a default domain for numeric type,
-       * actually NUMERIC(43,0). We try to match it first.
-       */
-      if (transient->precision == domain->precision && transient->scale == domain->scale
-	  && transient->is_desc == domain->is_desc)
-	{
-	  match = 1;
-	  break;
-	}
-
-      domain = domain->next_list;
       while (domain)
 	{
-	  /*
-	   * The other domains for numeric values are sorted
-	   * by descending order of precision and scale.
-	   */
-	  if ((domain->precision < transient->precision)
-	      || ((domain->precision == transient->precision) && (domain->scale < transient->scale)))
-	    {
-	      break;
-	    }
-
 	  /*
 	   * note that we never allow inexact matches here because
 	   * the mr_setmem_numeric function is not currently able
@@ -2948,7 +2942,7 @@ tp_domain_find_noparam (DB_TYPE type, bool is_desc)
    * DB_TYPE_CFILE DB_TYPE_TIMESTAMP DB_TYPE_DATE DB_TYPE_DATETIME DB_TYPE_MONETARY DB_TYPE_SHORT DB_TYPE_BIGINT
    * DB_TYPE_TIMESTAMPTZ DB_TYPE_TIMESTAMPLTZ DB_TYPE_DATETIMETZ DB_TYPE_DATETIMELTZ */
 
-  for (dom = tp_domain_get_list (type, NULL); dom != NULL; dom = dom->next_list)
+  for (dom = tp_domain_get_list (type, NULL, 0, 0); dom != NULL; dom = dom->next_list)
     {
       if (dom->is_desc == is_desc)
 	{
@@ -2976,24 +2970,9 @@ tp_domain_find_numeric (DB_TYPE type, int precision, int scale, bool is_desc)
   /* type : DB_TYPE_NUMERIC */
   assert (type == DB_TYPE_NUMERIC);
 
-  /*
-   * The first domain is a default domain for numeric type,
-   * actually NUMERIC(15,0). We try to match it first.
-   */
-  dom = tp_domain_get_list (type, NULL);
-  if (precision == dom->precision && scale == dom->scale && is_desc == dom->is_desc)
-    {
-      return dom;
-    }
-
   /* search the list for a domain that matches */
-  for (dom = dom->next_list; dom != NULL; dom = dom->next_list)
+  for (dom = tp_domain_get_list (type, NULL, precision, scale); dom != NULL; dom = dom->next_list)
     {
-      if ((precision > dom->precision) || ((precision == dom->precision) && (scale > dom->scale)))
-	{
-	  return NULL;		/* not exist */
-	}
-
       /* we MUST perform exact matches here */
       if (dom->precision == precision && dom->scale == scale && dom->is_desc == is_desc)
 	{
@@ -3027,59 +3006,26 @@ tp_domain_find_charbit (DB_TYPE type, int codeset, int collation_id, unsigned ch
   assert (type == DB_TYPE_CHAR || type == DB_TYPE_VARCHAR || type == DB_TYPE_BIT || type == DB_TYPE_VARBIT
 	  || type == DB_TYPE_CLOB || type == DB_TYPE_BLOB);
 
-  if (type == DB_TYPE_VARCHAR || type == DB_TYPE_VARBIT || type == DB_TYPE_CLOB || type == DB_TYPE_BLOB)
+  /* search the list for a domain that matches */
+  for (dom = tp_domain_get_list (type, NULL, precision, 0); dom != NULL; dom = dom->next_list)
     {
-      /* search the list for a domain that matches */
-      for (dom = tp_domain_get_list (type, NULL); dom != NULL; dom = dom->next_list)
+      /* we MUST perform exact matches here */
+      if (dom->precision != precision || dom->is_desc != is_desc)
 	{
-	  /* Variable character/bit is sorted in descending order of precision. */
-	  if (precision > dom->precision)
-	    {
-	      return NULL;	/* not exist */
-	    }
-
-	  /* we MUST perform exact matches here */
-	  if (dom->precision == precision && dom->is_desc == is_desc)
-	    {
-	      if (type == DB_TYPE_VARBIT || type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
-		{
-		  break;	/* found */
-		}
-	      else if (dom->collation_id == collation_id && dom->collation_flag == collation_flag
-		       && dom->codeset == codeset)
-		{
-		  /* codeset should be the same if collations are equal */
-		  assert (dom->codeset == codeset);
-		  break;
-		}
-	    }
+	  continue;
 	}
-    }
-  else
-    {
-      /* search the list for a domain that matches */
-      for (dom = tp_domain_get_list (type, NULL); dom != NULL; dom = dom->next_list)
-	{
-	  /* Fixed character/bit is sorted in ascending order of precision. */
-	  if (precision < dom->precision)
-	    {
-	      return NULL;	/* not exist */
-	    }
 
-	  /* we MUST perform exact matches here */
-	  if (dom->precision == precision && dom->is_desc == is_desc)
-	    {
-	      if (type == DB_TYPE_BIT)
-		{
-		  break;	/* found */
-		}
-	      else if (dom->collation_id == collation_id && dom->collation_flag == collation_flag)
-		{
-		  /* codeset should be the same if collations are equal */
-		  assert (dom->codeset == codeset);
-		  break;
-		}
-	    }
+      if (type != DB_TYPE_CHAR && type != DB_TYPE_VARCHAR)
+	{
+	  break;		/* found */
+	}
+
+      if (dom->collation_id == collation_id && dom->collation_flag == collation_flag
+	  && (type == DB_TYPE_CHAR || dom->codeset == codeset))
+	{
+	  /* codeset should be the same if collations are equal */
+	  assert (dom->codeset == codeset);
+	  break;
 	}
     }
 
@@ -3101,7 +3047,7 @@ tp_domain_find_object (DB_TYPE type, OID * class_oid, struct db_object * class_m
 
   /* tp_domain_find_with_classinfo */
 
-  dom = tp_domain_get_list (type, NULL);
+  dom = tp_domain_get_list (type, NULL, 0, 0);
 #if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
   if (class_mop != NULL && boot_is_sub_client ())
     {
@@ -3177,7 +3123,7 @@ tp_domain_find_set (DB_TYPE type, TP_DOMAIN * setdomain, bool is_desc)
 
   src_dsize = tp_domain_size (setdomain);
 
-  dom = tp_domain_get_list (type, setdomain);
+  dom = tp_domain_get_list (type, setdomain, 0, 0);
 #if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
   if (boot_is_sub_client () && tp_domain_list_has_class_mop (setdomain))
     {
@@ -3295,7 +3241,7 @@ tp_domain_find_enumeration (const DB_ENUMERATION * enumeration, bool is_desc)
   TP_DOMAIN *dom = NULL;
 
   /* search the list for a domain that matches */
-  for (dom = tp_domain_get_list (DB_TYPE_ENUMERATION, NULL); dom != NULL; dom = dom->next_list)
+  for (dom = tp_domain_get_list (DB_TYPE_ENUMERATION, NULL, 0, 0); dom != NULL; dom = dom->next_list)
     {
       if (dom->is_desc == is_desc && tp_enumeration_match (&DOM_GET_ENUMERATION (dom), enumeration))
 	{
@@ -3358,7 +3304,8 @@ tp_domain_cache (TP_DOMAIN * transient)
    * first search stage: NO LOCK
    */
   /* locate the root of the cache list for domains of this type */
-  dlist = tp_domain_get_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain);
+  dlist =
+    tp_domain_get_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain, transient->precision, transient->scale);
 
   /* search the list for a domain that matches */
   if (*dlist != NULL)
@@ -3383,7 +3330,8 @@ tp_domain_cache (TP_DOMAIN * transient)
   rv = pthread_mutex_lock (&tp_domain_cache_lock);	/* LOCK */
 
   /* locate the root of the cache list for domains of this type */
-  dlist = tp_domain_get_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain);
+  dlist =
+    tp_domain_get_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain, transient->precision, transient->scale);
 
   /* search the list for a domain that matches */
   if (*dlist != NULL)
@@ -3415,11 +3363,9 @@ tp_domain_cache (TP_DOMAIN * transient)
     {
       if (ins_pos)
 	{
-	  TP_DOMAIN *tmp;
-
-	  tmp = ins_pos->next_list;
+	  /* in this order, so that a search without the lock does not lose the domains behind the new one */
+	  transient->next_list = ins_pos->next_list;
 	  ins_pos->next_list = transient;
-	  transient->next_list = tmp;
 	}
     }
   else
@@ -3528,6 +3474,41 @@ tp_domain_from_packed (const char *packed, int size)
 #endif /* !CS_MODE */
 
 /*
+ * tp_domain_cache_copy - the cached domain that equals a domain of the caller
+ *    return: cached domain or NULL for error
+ *    domain(in): domain, usually on the stack. Its setdomain, if any, is taken over.
+ * Note:
+ *    The area of domains is shared by all threads, so a domain is allocated only when it is not cached yet. One with
+ *    a setdomain or a class is always allocated: tp_domain_cache () frees the setdomain and looks up the class.
+ */
+static TP_DOMAIN *
+tp_domain_cache_copy (TP_DOMAIN * domain)
+{
+  TP_DOMAIN *copy;
+
+  if (domain->setdomain == NULL && domain->class_mop == NULL)
+    {
+      TP_DOMAIN *dlist, *cached, *ins_pos = NULL;
+
+      dlist = tp_domain_get_list (TP_DOMAIN_TYPE (domain), NULL, domain->precision, domain->scale);
+      cached = dlist != NULL ? tp_is_domain_cached (dlist, domain, TP_EXACT_MATCH, &ins_pos) : NULL;
+      if (cached != NULL)
+	{
+	  return cached;
+	}
+    }
+
+  copy = tp_domain_new (TP_DOMAIN_TYPE (domain));
+  if (copy == NULL)
+    {
+      return NULL;
+    }
+  *copy = *domain;
+
+  return tp_domain_cache (copy);
+}
+
+/*
  * tp_domain_resolve - Find a domain object that matches the type, class,
  * precision, scale and setdomain.
  *    return: domain found
@@ -3537,35 +3518,25 @@ tp_domain_from_packed (const char *packed, int size)
  *    scale(in): The class of the domain
  *    setdomain(in): The setdomain of the domain
  *    collation(in): The collation of domain
- * Note:
- *    Current implementation just creates a new one then returns it.
  */
 TP_DOMAIN *
 tp_domain_resolve (DB_TYPE domain_type, DB_OBJECT * class_obj, int precision, int scale, TP_DOMAIN * setdomain,
 		   int collation)
 {
-  TP_DOMAIN *d;
+  TP_DOMAIN d;
 
-  d = tp_domain_new (domain_type);
-  if (d != NULL)
+  tp_domain_init (&d, domain_type);
+  d.precision = precision;
+  d.scale = scale;
+  d.class_mop = class_obj;
+  d.setdomain = setdomain;
+  if (TP_TYPE_HAS_COLLATION (domain_type))
     {
-      d->precision = precision;
-      d->scale = scale;
-      d->class_mop = class_obj;
-      d->setdomain = setdomain;
-      if (TP_TYPE_HAS_COLLATION (domain_type))
-	{
-	  LANG_COLLATION *lc;
-	  d->collation_id = collation;
-
-	  lc = lang_get_collation (collation);
-	  d->codeset = lc->codeset;
-	}
-
-      d = tp_domain_cache (d);
+      d.collation_id = collation;
+      d.codeset = lang_get_collation (collation)->codeset;
     }
 
-  return d;
+  return tp_domain_cache_copy (&d);
 }
 
 /*
@@ -3650,6 +3621,7 @@ TP_DOMAIN *
 tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 {
   TP_DOMAIN *domain;
+  TP_DOMAIN value_domain;
   DB_TYPE value_type;
 
   domain = NULL;
@@ -3774,19 +3746,8 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 	case DB_TYPE_BIT:
 	case DB_TYPE_VARBIT:
 	  /* must find one with a matching precision */
-	  if (dbuf == NULL)
-	    {
-	      domain = tp_domain_new (value_type);
-	      if (domain == NULL)
-		{
-		  return NULL;
-		}
-	    }
-	  else
-	    {
-	      domain = dbuf;
-	      tp_domain_init (domain, value_type);
-	    }
+	  domain = dbuf != NULL ? dbuf : &value_domain;
+	  tp_domain_init (domain, value_type);
 	  domain->codeset = db_get_string_codeset (val);
 	  domain->collation_id = db_get_string_collation (val);
 	  domain->precision = db_value_precision (val);
@@ -3817,7 +3778,7 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 
 	  if (dbuf == NULL)
 	    {
-	      domain = tp_domain_cache (domain);
+	      domain = tp_domain_cache_copy (domain);
 	    }
 	  break;
 
@@ -3860,19 +3821,8 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 	  break;
 	case DB_TYPE_NUMERIC:
 	  /* must find one with a matching precision and scale */
-	  if (dbuf == NULL)
-	    {
-	      domain = tp_domain_new (value_type);
-	      if (domain == NULL)
-		{
-		  return NULL;
-		}
-	    }
-	  else
-	    {
-	      domain = dbuf;
-	      tp_domain_init (dbuf, value_type);
-	    }
+	  domain = dbuf != NULL ? dbuf : &value_domain;
+	  tp_domain_init (domain, value_type);
 	  domain->precision = db_value_precision (val);
 	  domain->scale = db_value_scale (val);
 
@@ -3893,7 +3843,7 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 
 	  if (dbuf == NULL)
 	    {
-	      domain = tp_domain_cache (domain);
+	      domain = tp_domain_cache_copy (domain);
 	    }
 	  break;
 
@@ -8366,6 +8316,13 @@ tp_domain_status_er_set (TP_DOMAIN_STATUS status, const char *file_name, const i
       if (error == ER_JSON_INVALID_JSON)
 	{
 	  // We keep invalid json errors that happend during cast since they are more descriptive
+	  return error;
+	}
+
+      if (TP_IS_LOBFILE_TYPE (TP_DOMAIN_TYPE (domain)) && ER_IS_ES_ERROR (error))
+	{
+	  /* converting to BFILE/CFILE makes a LOB file (db_create_fbo ()); keep the external storage error that tells
+	   * why it could not be made (e.g. the LOB directory is missing) instead of a type conflict */
 	  return error;
 	}
 

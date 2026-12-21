@@ -229,6 +229,32 @@ typedef enum
   N_TEXT
 } NUMBER_FORMAT;
 
+/* the integer digits a NUMERIC can have */
+#define TO_NUMBER_MAX_INTEGER_DIGITS (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE)
+/* the fraction digits a NUMERIC can have and the one the conversion rounds on */
+#define TO_NUMBER_MAX_FRACTION_DIGITS (DB_MAX_NUMERIC_SCALE + 1)
+/* the significant digits a NUMERIC can have and the one the conversion rounds on */
+#define TO_NUMBER_SIGNIFICANT_DIGITS (DB_MAX_NUMERIC_PRECISION + 1)
+#define TO_NUMBER_RESULT_SIZE (NUMERIC_MAX_STRING_SIZE + 2)
+/* an exponent this large makes any mantissa overflow or round to zero */
+#define TO_NUMBER_MAX_EXPONENT (1000000000)
+
+/* the number make_number reads from the source */
+typedef struct to_number_digits TO_NUMBER_DIGITS;
+struct to_number_digits
+{
+  bool is_negative;
+  bool has_digit;
+  bool has_point;
+  int integer_count;		/* integer digits after the leading zeros */
+  int fraction_count;		/* every fraction digit */
+  int leading_fraction_zeros;	/* fraction zeros before the first significant digit */
+  int significant_count;	/* digits from the first significant digit */
+  char integer_digits[TO_NUMBER_MAX_INTEGER_DIGITS];
+  char fraction_digits[TO_NUMBER_MAX_FRACTION_DIGITS];
+  char significant_digits[TO_NUMBER_SIGNIFICANT_DIGITS];
+};
+
 typedef enum
 {
   SDT_DAY = 0,
@@ -351,7 +377,6 @@ static void left_nshift (const unsigned char *bit_string, int bit_string_size, i
 			 int r_size);
 static int qstr_ffs (int v);
 static int hextoi (char hex_char);
-static int adjust_precision (char *data, int precision, int scale);
 static int date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_VALUE * date_lang,
 			 DB_VALUE * result_str, const TP_DOMAIN * domain);
 static int number_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_VALUE * number_lang,
@@ -375,8 +400,14 @@ static int make_scientific_notation (char *src_string, int cipher);
 static int roundoff (const INTL_LANG lang, char *src_string, int flag, int *cipher, char *format);
 static int scientific_to_decimal_string (const INTL_LANG lang, char *src_string, char **scientific_str);
 static int to_number_next_state (const int previous_state, const int input_char, const INTL_LANG number_lang_id);
+static bool to_number_add_minus (TO_NUMBER_DIGITS * digits);
+static void to_number_add_digit (TO_NUMBER_DIGITS * digits, const char digit, const bool is_fraction);
+static bool to_number_put_char (char *buf, int *length, const char c);
+static bool to_number_put_zeros (char *buf, int *length, int count);
+static int to_number_write_plain (const TO_NUMBER_DIGITS * digits, int pad_scale, char *buf, int *length);
+static int to_number_write_scientific (const TO_NUMBER_DIGITS * digits, const int exponent, char *buf, int *length);
 static int make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *token_length, DB_VALUE * r,
-			const int precision, const int scale, const INTL_LANG number_lang_id);
+			const int scale, const bool is_scientific_format, const INTL_LANG number_lang_id);
 static int get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_position, char **next_fsp,
 			     INTL_CODESET codeset);
 static TIMESTAMP_FORMAT get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type,
@@ -16452,156 +16483,252 @@ exit:
 
 
 /*
- * adjust_precision () - Change representation of 'data' as of
- *    'precision' and 'scale'.
- *                       When data has invalid format, just return
- * return : DOMAIN_INCOMPATIBLE, DOMAIN_OVERFLOW, NO_ERROR
+ * to_number_add_minus () - take a minus sign that make_number reads from the source
+ * return : false if the number already has one
+ */
+static bool
+to_number_add_minus (TO_NUMBER_DIGITS * digits)
+{
+  if (digits->is_negative)
+    {
+      return false;
+    }
+  digits->is_negative = true;
+  return true;
+}
+
+/*
+ * to_number_add_digit () - take a digit that make_number reads from the source
  *
- *  Note : This function is not localized in relation to fractional and digit
- *	   grouping symbols. It assumes the default symbols ('.' for fraction
- *	   symbol and ',' for digit grouping symbol)
+ *  Note : The integer part keeps no leading zero. The digits past the arrays are only counted. An integer part longer
+ *	   than the arrays overflows, and a fraction digit past them does not change the value the conversion rounds.
+ *	   The significant digits are kept for the scientific notation.
+ */
+static void
+to_number_add_digit (TO_NUMBER_DIGITS * digits, const char digit, const bool is_fraction)
+{
+  digits->has_digit = true;
+
+  if (is_fraction)
+    {
+      if (digits->fraction_count < TO_NUMBER_MAX_FRACTION_DIGITS)
+	{
+	  digits->fraction_digits[digits->fraction_count] = digit;
+	}
+      digits->fraction_count++;
+
+      if (digits->significant_count == 0 && digit == '0')
+	{
+	  digits->leading_fraction_zeros++;
+	  return;
+	}
+    }
+  else
+    {
+      if (digits->integer_count == 0 && digit == '0')
+	{
+	  return;
+	}
+      if (digits->integer_count < TO_NUMBER_MAX_INTEGER_DIGITS)
+	{
+	  digits->integer_digits[digits->integer_count] = digit;
+	}
+      digits->integer_count++;
+    }
+
+  if (digits->significant_count < TO_NUMBER_SIGNIFICANT_DIGITS)
+    {
+      digits->significant_digits[digits->significant_count] = digit;
+    }
+  digits->significant_count++;
+}
+
+/*
+ * to_number_put_char () - append a character to the string make_number gives to the conversion
+ * return : false if the buffer is full
+ */
+static bool
+to_number_put_char (char *buf, int *length, const char c)
+{
+  if (*length >= TO_NUMBER_RESULT_SIZE - 1)
+    {
+      assert (false);
+      return false;
+    }
+  buf[(*length)++] = c;
+  buf[*length] = '\0';
+  return true;
+}
+
+/*
+ * to_number_put_zeros () - append zeros to the string make_number gives to the conversion
+ * return : false if the buffer is full
+ */
+static bool
+to_number_put_zeros (char *buf, int *length, int count)
+{
+  for (; count > 0; count--)
+    {
+      if (!to_number_put_char (buf, length, '0'))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * to_number_write_plain () - write the digits as a decimal string
+ * return : NO_ERROR, ER_IT_DATA_OVERFLOW or ER_QSTR_MISMATCHING_ARGUMENTS
+ *   pad_scale(in) : fill the fraction with zeros up to this many digits
+ *
+ *  Note : A number with no digit does not match the format, as in the cast of a string to NUMERIC.
  */
 static int
-adjust_precision (char *data, int precision, int scale)
+to_number_write_plain (const TO_NUMBER_DIGITS * digits, int pad_scale, char *buf, int *length)
 {
-  char tmp_data[NUMERIC_MAX_STRING_SIZE];
-  int scale_counter = 0;
-  int i = 0;
-  int before_dec_point = 0;
-  int after_dec_point = 0;
-  int space_started = false;
-  int max_precision = (scale == 0) ? DB_MAX_NUMERIC_PRECISION : DB_MAX_FIXED_NUMERIC_PRECISION;
+  int i;
+  int fraction_kept = MIN (digits->fraction_count, TO_NUMBER_MAX_FRACTION_DIGITS);
 
-  if (data == NULL || precision < 0 ||
-      precision > (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE) ||
-      scale < DB_MIN_NUMERIC_SCALE || scale > DB_MAX_NUMERIC_SCALE)
+  if (!digits->has_digit)
     {
-      return DOMAIN_INCOMPATIBLE;
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+  if (digits->integer_count > TO_NUMBER_MAX_INTEGER_DIGITS)
+    {
+      return ER_IT_DATA_OVERFLOW;
     }
 
-  if (*data == '-')
+  if (digits->is_negative && !to_number_put_char (buf, length, '-'))
     {
-      tmp_data[0] = '-';
-      i++;
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
     }
-  else if (*data == '+')
+  if (digits->integer_count == 0 && !to_number_put_char (buf, length, '0'))
     {
-      i++;
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
     }
-
-  for (; i < max_precision && *(data + i) != '\0' && *(data + i) != '.'; i++)
+  for (i = 0; i < digits->integer_count; i++)
     {
-      if (char_isdigit (*(data + i)))
+      if (!to_number_put_char (buf, length, digits->integer_digits[i]))
 	{
-	  tmp_data[i] = *(data + i);
-	  before_dec_point++;
-	}
-      else if (char_isspace (*(data + i)))
-	{
-	  space_started = true;
-	  break;
-	}
-      else
-	{
-	  return DOMAIN_INCOMPATIBLE;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
     }
 
-  if (space_started != 0)
+  pad_scale = MIN (pad_scale, DB_MAX_NUMERIC_SCALE);
+  if (!digits->has_point && pad_scale == 0)
     {
-      int j = i;
-      while (char_isspace (*(data + j)))
+      return NO_ERROR;
+    }
+  if (!to_number_put_char (buf, length, '.'))
+    {
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+  for (i = 0; i < fraction_kept; i++)
+    {
+      if (!to_number_put_char (buf, length, digits->fraction_digits[i]))
 	{
-	  j++;
-	}
-
-      if (*(data + j) != '\0')
-	{
-	  return DOMAIN_INCOMPATIBLE;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
     }
-
-  if (*(data + i) == '.')
+  if (!to_number_put_zeros (buf, length, pad_scale - fraction_kept))
     {
-      tmp_data[i] = '.';
-      i++;
-      while (*(data + i) != '\0' && scale_counter < scale)
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * to_number_write_scientific () - write the mantissa times 10^exponent as a decimal string
+ * return : NO_ERROR, ER_IT_DATA_OVERFLOW or ER_QSTR_MISMATCHING_ARGUMENTS
+ *
+ *  Note : The string is the exact value up to the first TO_NUMBER_SIGNIFICANT_DIGITS significant digits, and a
+ *	   fraction of at most TO_NUMBER_MAX_FRACTION_DIGITS digits. The conversion rounds to fewer digits than either,
+ *	   so the value is the one of the whole expansion.
+ */
+static int
+to_number_write_scientific (const TO_NUMBER_DIGITS * digits, const int exponent, char *buf, int *length)
+{
+  int first_place;		/* the power of 10 of the first significant digit */
+  int scale = digits->fraction_count - exponent;
+  int kept = MIN (digits->significant_count, TO_NUMBER_SIGNIFICANT_DIGITS);
+  int fraction_written;
+  int i;
+
+  if (digits->significant_count == 0)
+    {
+      /* zero, with the fraction digits it has after the exponent */
+      if (!to_number_put_char (buf, length, '0') || !to_number_put_char (buf, length, '.')
+	  || !to_number_put_zeros (buf, length, MAX (0, MIN (scale, DB_MAX_NUMERIC_SCALE))))
 	{
-	  if (char_isdigit (*(data + i)))
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
+	}
+      return NO_ERROR;
+    }
+
+  first_place = (digits->integer_count > 0) ? digits->integer_count - 1 : -(digits->leading_fraction_zeros + 1);
+  first_place += exponent;
+
+  if (first_place >= TO_NUMBER_MAX_INTEGER_DIGITS)
+    {
+      return ER_IT_DATA_OVERFLOW;
+    }
+
+  if (first_place < -TO_NUMBER_MAX_FRACTION_DIGITS)
+    {
+      /* the first significant digit is below the digit the conversion rounds on, so the value is zero */
+      if (!to_number_put_char (buf, length, '0') || !to_number_put_char (buf, length, '.')
+	  || !to_number_put_zeros (buf, length, MIN (scale, DB_MAX_NUMERIC_SCALE)))
+	{
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
+	}
+      return NO_ERROR;
+    }
+
+  if (digits->is_negative && !to_number_put_char (buf, length, '-'))
+    {
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+
+  if (first_place >= 0)
+    {
+      /* the integer part, with zeros past the kept digits */
+      for (i = 0; i <= first_place; i++)
+	{
+	  if (!to_number_put_char (buf, length, (i < kept) ? digits->significant_digits[i] : '0'))
 	    {
-	      tmp_data[i] = *(data + i);
-	      after_dec_point++;
+	      return ER_QSTR_MISMATCHING_ARGUMENTS;
 	    }
-	  else if (char_isspace (*(data + i)))
-	    {
-	      space_started = true;
-	      break;
-	    }
-	  else
-	    {
-	      return DOMAIN_INCOMPATIBLE;
-	    }
-	  scale_counter++;
-	  i++;
 	}
-
-      if (space_started != 0)
+      if (kept <= first_place + 1)
 	{
-	  int j = i;
-	  while (char_isspace (*(data + j)))
-	    {
-	      j++;
-	    }
-
-	  if (*(data + j) != '\0')
-	    {
-	      return DOMAIN_INCOMPATIBLE;
-	    }
+	  return NO_ERROR;
 	}
-
-      while (scale_counter < scale)
+      if (!to_number_put_char (buf, length, '.'))
 	{
-	  tmp_data[i] = '0';
-	  scale_counter++;
-	  i++;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
-
-    }
-  else if (*(data + i) == '\0')
-    {
-      tmp_data[i] = '.';
-      i++;
-      while (scale_counter < scale)
-	{
-	  tmp_data[i] = '0';
-	  scale_counter++;
-	  i++;
-	}
-
+      fraction_written = 0;
+      i = first_place + 1;
     }
   else
     {
-      return DOMAIN_COMPATIBLE;
+      fraction_written = -first_place - 1;
+      if (!to_number_put_char (buf, length, '0') || !to_number_put_char (buf, length, '.')
+	  || !to_number_put_zeros (buf, length, fraction_written))
+	{
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
+	}
+      i = 0;
     }
 
-  if (after_dec_point == 0)
+  for (; i < kept && fraction_written < TO_NUMBER_MAX_FRACTION_DIGITS; i++, fraction_written++)
     {
-      if (before_dec_point > (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE))
+      if (!to_number_put_char (buf, length, digits->significant_digits[i]))
 	{
-	  return DOMAIN_OVERFLOW;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
     }
-  else
-    {
-      if (before_dec_point + after_dec_point > DB_MAX_FIXED_NUMERIC_PRECISION ||
-	  after_dec_point > DB_DEFAULT_NUMERIC_SCALE_FOR_TO_NUMBER || before_dec_point > precision - scale)
-	{
-	  return DOMAIN_OVERFLOW;
-	}
-    }
-
-  tmp_data[i] = '\0';
-  strcpy (data, tmp_data);
   return NO_ERROR;
 }
 
@@ -16631,17 +16758,19 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
   int count_format = 0;
   int cur_format;
 
-  int precision = 0;		/* retain precision of format_str */
-  int scale = 0;
-  int loopvar, met_decptr = 0;
-  int use_default_precision = 0;
+  int integer_digit_count;	/* 9 and 0 of the number token before its fraction symbol */
+  int scale;			/* 9 and 0 of the number token after it */
+  bool is_scientific_format;
+  bool met_fraction_symbol;
+  char *token_end;
+  char *format_char;
+  char *end_before_spaces;
 
   char *first_cs_for_error, *first_format_str_for_error;
 
   char stack_buf_str[64], stack_buf_format[64];
   char *initial_buf_str = NULL, *initial_buf_format = NULL;
   bool do_free_buf_str = false, do_free_buf_format = false;
-  char digit_grouping_symbol;
   char fraction_symbol;
   bool has_user_format;
   bool dummy;
@@ -16683,7 +16812,6 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
 
   assert (DB_VALUE_TYPE (number_lang) == DB_TYPE_INTEGER);
   number_lang_id = lang_get_lang_id_from_flag (db_get_int (number_lang), &has_user_format, &dummy);
-  digit_grouping_symbol = lang_digit_grouping_symbol (number_lang_id);
   fraction_symbol = lang_digit_fractional_symbol (number_lang_id);
 
   error_status =
@@ -16750,8 +16878,13 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
 	}
     }
 
-  last_cs = (char *) intl_backskip_spaces (cs, last_cs - 1, db_get_string_codeset (src_str));
-  last_cs = last_cs + 1;
+  /* intl_backskip_spaces () can give the end itself for a source that ends with spaces. Keep the end inside the
+   * string, so that the skipping below does not take the terminating null for a space. */
+  end_before_spaces = (char *) intl_backskip_spaces (cs, last_cs - 1, db_get_string_codeset (src_str)) + 1;
+  if (end_before_spaces < last_cs)
+    {
+      last_cs = end_before_spaces;
+    }
 
   /* Skip space, tab, CR */
   while (cs < last_cs && strchr (WHITE_CHARS, *cs))
@@ -16764,59 +16897,6 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
     }
   first_cs_for_error = cs;
   first_format_str_for_error = format_str_ptr;
-
-  /* get precision and scale of format_str */
-  for (loopvar = 0; format_str_ptr + loopvar < last_format; loopvar++)
-    {
-      switch (*(format_str_ptr + loopvar))
-	{
-	case '9':
-	case '0':
-	  precision++;
-	  if (met_decptr > 0)
-	    {
-	      scale++;
-	    }
-	  break;
-
-	case 'c':
-	case 'C':
-	case 's':
-	case 'S':
-	  break;
-
-	default:
-	  if (*(format_str_ptr + loopvar) == digit_grouping_symbol)
-	    {
-	      break;
-	    }
-	  else if (*(format_str_ptr + loopvar) == fraction_symbol)
-	    {
-	      met_decptr++;
-	      break;
-	    }
-	  precision = 0;
-	  scale = 0;
-	  use_default_precision = 1;
-	}
-
-      if ((scale == 0 && precision > (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE)) ||
-	  (scale != 0 && precision + scale > DB_MAX_FIXED_NUMERIC_PRECISION))
-	{
-	  domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (TP_DOMAIN_TYPE (domain)));
-	  error_status = ER_IT_DATA_OVERFLOW;
-	  goto exit;
-	}
-
-      if (use_default_precision == 1)
-	{
-	  /* scientific notation */
-	  precision = DB_MAX_FIXED_NUMERIC_PRECISION;
-	  scale = DB_DEFAULT_NUMERIC_SCALE_FOR_TO_NUMBER;
-	  break;
-	}
-    }
 
   /* Skip space, tab, CR */
   while (cs < last_cs)
@@ -16833,9 +16913,42 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
 	      goto exit;
 	    }
 
+	  /* the digits of the number token, counted with the symbols of the number language */
+	  integer_digit_count = 0;
+	  scale = 0;
+	  met_fraction_symbol = false;
+	  token_end = format_str_ptr + token_length;
+	  for (format_char = format_str_ptr; format_char < token_end; format_char++)
+	    {
+	      if (*format_char == '9' || *format_char == '0')
+		{
+		  if (met_fraction_symbol)
+		    {
+		      scale++;
+		    }
+		  else
+		    {
+		      integer_digit_count++;
+		    }
+		}
+	      else if (*format_char == fraction_symbol)
+		{
+		  met_fraction_symbol = true;
+		}
+	    }
+	  is_scientific_format = (token_length >= 4 && strncasecmp (token_end - 4, "eeee", 4) == 0);
+
+	  if (integer_digit_count > TO_NUMBER_MAX_INTEGER_DIGITS)
+	    {
+	      domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (TP_DOMAIN_TYPE (domain)));
+	      error_status = ER_IT_DATA_OVERFLOW;
+	      goto exit;
+	    }
+
 	  error_status =
 	    make_number (cs, last_cs, db_get_string_codeset (src_str), format_str_ptr, &token_length, result_num,
-			 precision, scale, number_lang_id);
+			 scale, is_scientific_format, number_lang_id);
 	  if (error_status == NO_ERROR)
 	    {
 	      count_format++;
@@ -16913,23 +17026,6 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
       goto format_mismatch;
     }
 
-  if (precision > DB_MAX_NUMERIC_PRECISION)
-    {
-      scale -= (precision - DB_MAX_NUMERIC_PRECISION);
-      precision = DB_MAX_NUMERIC_PRECISION;
-    }
-
-  if (result_num->domain.numeric_info.precision == DB_DEFAULT_NUMERIC_PRECISION)
-    {
-      result_num->data.num.header.precision = numeric_get_precision_digits (db_locate_numeric (result_num));
-      result_num->data.num.header.scale = scale;
-    }
-  else
-    {
-      result_num->domain.numeric_info.precision = precision;
-      result_num->domain.numeric_info.scale = scale;
-    }
-
   if (do_free_buf_str)
     {
       assert (initial_buf_str != NULL);
@@ -16944,7 +17040,7 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
   return error_status;
 
 format_mismatch:
-  while (strchr (WHITE_CHARS, *(last_cs - 1)))
+  while (last_cs > first_cs_for_error && strchr (WHITE_CHARS, *(last_cs - 1)))
     {
       last_cs--;
     }
@@ -19691,26 +19787,29 @@ to_number_next_state (const int previous_state, const int input_char, const INTL
 }
 
 /*
- * to_number_next_state () -
- * Note: assume precision and scale are correct
- *	 This function is localized in relation to fractional and digit
- *	 grouping symbols.
+ * make_number () - read the number of a format token from the source and convert it
+ * return : NO_ERROR, ER_IT_DATA_OVERFLOW or ER_QSTR_MISMATCHING_ARGUMENTS
+ *   scale(in) : the fraction digits of the token, which a number that is not in scientific notation is filled to
+ *   is_scientific_format(in) : the token ends with eeee
+ *
+ *  Note : The value is the one a string to NUMERIC cast gives for the decimal string of the number.
+ *	   This function is localized in relation to fractional and digit grouping symbols.
  */
 static int
 make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *token_length, DB_VALUE * r,
-	     const int precision, const int scale, const INTL_LANG number_lang_id)
+	     const int scale, const bool is_scientific_format, const INTL_LANG number_lang_id)
 {
   int error_status = NO_ERROR;
   int state = 1;
   int i, j, k;
-  char result_str[NUMERIC_MAX_STRING_SIZE + 2];
-  char *res_ptr;
+  TO_NUMBER_DIGITS digits;
+  char result_str[TO_NUMBER_RESULT_SIZE];
+  int result_length = 0;
   const char fraction_symbol = lang_digit_fractional_symbol (number_lang_id);
   const char digit_grouping_symbol = lang_digit_grouping_symbol (number_lang_id);
 
+  memset (&digits, 0, sizeof (digits));
   result_str[0] = '\0';
-  result_str[NUMERIC_MAX_STRING_SIZE] = '\0';
-  result_str[NUMERIC_MAX_STRING_SIZE + 1] = '\0';
   *token_length = 0;
 
   while (state != 7 && src < last_src)
@@ -19722,7 +19821,10 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	case 2:
 	  if (*src == '-')
 	    {
-	      strncat (result_str, src, 1);
+	      if (!to_number_add_minus (&digits))
+		{
+		  return ER_QSTR_MISMATCHING_ARGUMENTS;
+		}
 	      src++;
 	      (*token_length)++;
 	      token++;
@@ -19761,7 +19863,10 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	case 5:
 	  if (*src == '-')
 	    {
-	      strncat (result_str, src, 1);
+	      if (!to_number_add_minus (&digits))
+		{
+		  return ER_QSTR_MISMATCHING_ARGUMENTS;
+		}
 	      src++;
 	      (*token_length)++;
 	    }
@@ -19810,7 +19915,7 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	    {
 	      if (*src != digit_grouping_symbol)
 		{
-		  strncat (result_str, src, 1);
+		  to_number_add_digit (&digits, *src, false);
 		}
 	      (*token_length)++;
 	      src++;
@@ -19822,14 +19927,18 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	  token++;
 	  if (*src == fraction_symbol)
 	    {
-	      strncat (result_str, src, 1);
+	      if (digits.has_point)
+		{
+		  return ER_QSTR_MISMATCHING_ARGUMENTS;
+		}
+	      digits.has_point = true;
 	      src++;
 	      (*token_length)++;
 	      while (src < last_src && char_isdigit (*src))
 		{
 		  if (*token == '0' || *token == '9')
 		    {
-		      strncat (result_str, src, 1);
+		      to_number_add_digit (&digits, *src, true);
 		      token++;
 		      src++;
 		      (*token_length)++;
@@ -19855,76 +19964,62 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
     }				/* while */
 
   /* For Scientific notation */
-  if (strlen (token) >= 4 && strncasecmp (token, "eeee", 4) == 0 && char_tolower (*src) == 'e'
+  if (src < last_src && strlen (token) >= 4 && strncasecmp (token, "eeee", 4) == 0 && char_tolower (*src) == 'e'
       && (*(src + 1) == '+' || *(src + 1) == '-'))
     {
-      strncat (result_str, src, 2);
+      bool is_negative_exponent = (*(src + 1) == '-');
+      int exponent = 0;
+      char *exponent_start;
+
       src += 2;
       (*token_length) += 2;
+      exponent_start = src;
 
+      /* the exponent saturates far past the digits a source can have, so the arithmetic below cannot overflow */
       while (src < last_src && char_isdigit (*src))
 	{
-	  strncat (result_str, src, 1);
+	  if (exponent > (TO_NUMBER_MAX_EXPONENT - (*src - '0')) / 10)
+	    {
+	      exponent = TO_NUMBER_MAX_EXPONENT;
+	    }
+	  else
+	    {
+	      exponent = exponent * 10 + (*src - '0');
+	    }
 	  src += 1;
 	  (*token_length) += 1;
 	}
 
-      if (scientific_to_decimal_string (number_lang_id, result_str, &res_ptr) != NO_ERROR)
+      /* the exponent has a digit, and the mantissa has a digit, one integer digit at most and a fraction symbol */
+      if (src == exponent_start || !digits.has_digit || digits.integer_count > 1 || !digits.has_point)
 	{
 	  return ER_QSTR_MISMATCHING_ARGUMENTS;
-	  /* This line needs to be modified to reflect appropriate error */
 	}
 
-      /*
-       * modify result_str to contain correct string value with respect to
-       * the given precision and scale.
-       */
-      strncpy (result_str, res_ptr, sizeof (result_str) - 1);
-      db_private_free_and_init (NULL, res_ptr);
-
-      if (number_lang_id != INTL_LANG_ENGLISH)
-	{
-	  convert_locale_number (result_str, strlen (result_str), number_lang_id, INTL_LANG_ENGLISH);
-	}
-
-      error_status = adjust_precision (result_str, precision, scale);
-      if (error_status == DOMAIN_OVERFLOW)
-	{
-	  return ER_IT_DATA_OVERFLOW;
-	}
-
-      if (error_status != NO_ERROR
-	  || numeric_coerce_string_to_num (result_str, strlen (result_str), codeset, r) != NO_ERROR)
-	{
-	  /* patch for to_number('-1.23e+03','9.99eeee') */
-	  return ER_QSTR_MISMATCHING_ARGUMENTS;
-	}
-      /* old comment db_make_numeric(r,num,precision,scale); */
+      error_status =
+	to_number_write_scientific (&digits, is_negative_exponent ? -exponent : exponent, result_str, &result_length);
     }
   else
     {
-      if (number_lang_id != INTL_LANG_ENGLISH)
-	{
-	  convert_locale_number (result_str, strlen (result_str), number_lang_id, INTL_LANG_ENGLISH);
-	}
-      /*
-       * modify result_str to contain correct string value with respect to
-       * the given precision and scale.
-       */
-      error_status = adjust_precision (result_str, precision, scale);
-      if (error_status == DOMAIN_OVERFLOW)
-	{
-	  return ER_IT_DATA_OVERFLOW;
-	}
-
-      if (error_status != NO_ERROR
-	  || numeric_coerce_string_to_num (result_str, strlen (result_str), codeset, r) != NO_ERROR)
-	{
-	  return ER_QSTR_MISMATCHING_ARGUMENTS;
-	}
+      error_status = to_number_write_plain (&digits, is_scientific_format ? 0 : scale, result_str, &result_length);
     }
 
-  return error_status;
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  error_status = numeric_coerce_string_to_num_status (result_str, result_length, codeset, r);
+  if (error_status == ER_IT_DATA_OVERFLOW)
+    {
+      return ER_IT_DATA_OVERFLOW;
+    }
+  if (error_status != NO_ERROR)
+    {
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+
+  return NO_ERROR;
 }
 
 /*

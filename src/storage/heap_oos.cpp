@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -1745,9 +1744,6 @@ heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *ol
  * because the chain the reference described is gone. Here the old record was the chain's only
  * reference, so a skip is unexpected: the intent asks the reclaim to report skips once, as a
  * notification that leaves the error stack clean (heap_oos_diagnose_skipped_cleanup).
- *
- * Empty-page reclaim (oos_reclaim_empty_pages) is not wired here; the pages the commit empties enter
- * the file's emptied-page set, and the next growth returns them.
  *
  * No page is fixed here. The callers hold the home page, and the forward page of a relocated record,
  * while heap_alloc_new_pages and heap_remove_page_on_vacuum hold the heap header and then fix a heap
