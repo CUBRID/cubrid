@@ -110,9 +110,9 @@ static T_PROXY_CLIENT_FUNC proxy_client_fn_table[] = {
   fn_proxy_client_check_cas,	/* fn_check_cas */
   fn_proxy_client_not_supported,	/* fn_make_out_rs */
   fn_proxy_client_not_supported,	/* fn_get_generated_keys */
-  fn_proxy_client_not_supported,	/* fn_lob_new */
-  fn_proxy_client_not_supported,	/* fn_lob_write */
-  fn_proxy_client_not_supported,	/* fn_lob_read */
+  fn_proxy_client_not_supported,	/* fn_lobfile_new */
+  fn_proxy_client_not_supported,	/* fn_lobfile_write */
+  fn_proxy_client_not_supported,	/* fn_lobfile_read */
   fn_proxy_client_not_supported,	/* fn_end_session */
   fn_proxy_client_not_supported,	/* fn_get_row_count */
   fn_proxy_client_not_supported,	/* fn_get_last_insert_id */
@@ -126,7 +126,9 @@ static T_PROXY_CLIENT_FUNC proxy_client_fn_table[] = {
   fn_proxy_client_not_supported,	/* fn_stream_abort */
   fn_proxy_client_not_supported,	/* fn_stream_read_open */
   fn_proxy_client_not_supported,	/* fn_stream_read */
-  fn_proxy_client_not_supported	/* fn_stream_release */
+  fn_proxy_client_not_supported,	/* fn_stream_release */
+  fn_proxy_client_not_supported,	/* fn_stream_upload_release */
+  fn_proxy_client_not_supported	/* fn_stream_upload_hold */
 };
 
 
@@ -165,9 +167,9 @@ static T_PROXY_CAS_FUNC proxy_cas_fn_table[] = {
   fn_proxy_cas_check_cas,	/* fn_check_cas */
   fn_proxy_cas_relay_only,	/* fn_make_out_rs */
   fn_proxy_cas_relay_only,	/* fn_get_generated_keys */
-  fn_proxy_cas_relay_only,	/* fn_lob_new */
-  fn_proxy_cas_relay_only,	/* fn_lob_write */
-  fn_proxy_cas_relay_only,	/* fn_lob_read */
+  fn_proxy_cas_relay_only,	/* fn_lobfile_new */
+  fn_proxy_cas_relay_only,	/* fn_lobfile_write */
+  fn_proxy_cas_relay_only,	/* fn_lobfile_read */
   fn_proxy_cas_relay_only,	/* fn_end_session */
   fn_proxy_cas_relay_only,	/* fn_get_row_count */
   fn_proxy_cas_relay_only,	/* fn_get_last_insert_id */
@@ -181,7 +183,9 @@ static T_PROXY_CAS_FUNC proxy_cas_fn_table[] = {
   fn_proxy_cas_relay_only,	/* fn_stream_abort */
   fn_proxy_cas_relay_only,	/* fn_stream_read_open */
   fn_proxy_cas_relay_only,	/* fn_stream_read */
-  fn_proxy_cas_relay_only	/* fn_stream_release */
+  fn_proxy_cas_relay_only,	/* fn_stream_release */
+  fn_proxy_cas_relay_only,	/* fn_stream_upload_release */
+  fn_proxy_cas_relay_only	/* fn_stream_upload_hold */
 };
 
 
@@ -430,7 +434,7 @@ proxy_handler_process_cas_response (T_PROXY_EVENT * event_p)
       error = proxy_handler_process_cas_error (event_p);
       if (error)
 	{
-	  proxy_event_free (event_p);
+	  /* proxy_handler_process_cas_error () has freed the event */
 	  event_p = NULL;
 	  goto end;
 	}
@@ -516,7 +520,7 @@ proxy_handler_process_cas_error (T_PROXY_EVENT * event_p)
   ctx_p->wait_timeout = proxy_info_p->wait_timeout;
   if (ctx_p->is_in_tran)
     {
-      if (ctx_p->func_code)
+      if (ctx_p->func_code != PROXY_INVALID_FUNC_CODE)
 	{
 	  /*
 	   * we should relay error event to the client

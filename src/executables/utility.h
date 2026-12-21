@@ -264,7 +264,7 @@ typedef enum
 {
   SPACEDB_OUTPUT_TITLE = 10,
   SPACEDB_MSG_BAD_OUTPUT = 11,
-  SPACEDB_OUTPUT_TITLE_LOB = 12,
+  SPACEDB_OUTPUT_TITLE_LOBFILE = 12,
 
   SPACEDB_MSG_ALL_HEADER_PAGES = 20,
   SPACEDB_MSG_ALL_HEADER_SIZE = 21,
@@ -382,7 +382,11 @@ typedef enum
   TRANLIST_MSG_GLOBAL_PENDING_HEADER = 70,
   TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE = 71,
   TRANLIST_MSG_GLOBAL_PENDING_ENTRY = 72,
-  TRANLIST_MSG_GLOBAL_NONE = 73
+  TRANLIST_MSG_GLOBAL_NONE = 73,
+  TRANLIST_MSG_GLOBAL_HEURISTIC_TITLE = 74,
+  TRANLIST_MSG_GLOBAL_HEURISTIC_HEADER = 75,
+  TRANLIST_MSG_GLOBAL_HEURISTIC_UNDERSCORE = 76,
+  TRANLIST_MSG_GLOBAL_HEURISTIC_ENTRY = 77
 } MSGCAT_TRANLIST_MSG;
 
 /* Message id in the set MSGCAT_UTIL_SET_KILLTRAN */
@@ -397,6 +401,17 @@ typedef enum
   KILLTRAN_MSG_KILL_FAILED = 30,
   KILLTRAN_MSG_KILL_TIMEOUT = 31,
   KILLTRAN_MSG_INVALID_TRANINDEX = 32,
+  KILLTRAN_MSG_2PC_MANY_ACTIONS = 33,
+  KILLTRAN_MSG_2PC_BAD_TARGET = 34,
+  KILLTRAN_MSG_2PC_INVALID_XID = 35,
+  KILLTRAN_MSG_2PC_READY_COMMIT = 36,
+  KILLTRAN_MSG_2PC_READY_ROLLBACK = 37,
+  KILLTRAN_MSG_2PC_READY_FORGET = 38,
+  KILLTRAN_MSG_2PC_COMMITTED = 39,
+  KILLTRAN_MSG_2PC_ROLLED_BACK = 40,
+  KILLTRAN_MSG_2PC_FORGOT = 41,
+  KILLTRAN_MSG_2PC_FAILED = 42,
+  KILLTRAN_MSG_2PC_CANCELED = 43,
   KILLTRAN_MSG_NOT_IN_STANDALONE = 59,
   KILLTRAN_MSG_USAGE = 60
 } MSGCAT_KILLTRAN_MSG;
@@ -427,7 +442,6 @@ typedef enum
   COMPACTDB_MSG_INSTANCES = 16,
   COMPACTDB_MSG_UPDATING = 17,
   COMPACTDB_MSG_REFOID = 18,
-  COMPACTDB_MSG_CANT_TRANSFORM = 19,
   COMPACTDB_MSG_NO_HEAP = 20,
   COMPACTDB_MSG_CANT_UPDATE = 21,
   COMPACTDB_MSG_FAILED = 22,
@@ -1110,8 +1124,9 @@ typedef struct _ha_config
 #define CREATE_FILE_PATH_L                      "file-path"
 #define CREATE_LOG_PATH_S                       'L'
 #define CREATE_LOG_PATH_L                       "log-path"
-#define CREATE_LOB_PATH_S                       'B'
-#define CREATE_LOB_PATH_L                       "lob-base-path"
+#define CREATE_LOBFILE_PATH_S                       'B'
+#define CREATE_LOBFILE_PATH_L                       "lobfile-base-path"
+#define CREATE_LOB_PATH_L                           "lob-base-path"	/* the old name of CREATE_LOBFILE_PATH_L */
 #define CREATE_SERVER_NAME_S                    10105
 #define CREATE_SERVER_NAME_L                    "server-name"
 #define CREATE_REPLACE_S                        'r'
@@ -1164,10 +1179,12 @@ typedef struct _ha_config
 #define COPY_REPLACE_L                          "replace"
 #define COPY_DELETE_SOURCE_S                    'd'
 #define COPY_DELETE_SOURCE_L                    "delete-source"
-#define COPY_LOB_PATH_S				'B'
-#define COPY_LOB_PATH_L				"lob-base-path"
-#define COPY_COPY_LOB_PATH_S			10308
-#define COPY_COPY_LOB_PATH_L			"copy-lob-path"
+#define COPY_LOBFILE_PATH_S				'B'
+#define COPY_LOBFILE_PATH_L				"lobfile-base-path"
+#define COPY_COPY_LOBFILE_PATH_S			10308
+#define COPY_COPY_LOBFILE_PATH_L			"copy-lobfile-path"
+#define COPY_LOB_PATH_L					"lob-base-path"	/* the old names of the two above */
+#define COPY_COPY_LOB_PATH_L				"copy-lob-path"
 
 /* deletedb option list */
 #define DELETE_OUTPUT_FILE_S                    'o'
@@ -1424,6 +1441,14 @@ typedef struct _ha_config
 #define KILLTRAN_DISPLAY_QUERY_INFO_L           "query-exec-info"
 #define KILLTRAN_FORCE_S                        'f'
 #define KILLTRAN_FORCE_L                        "force"
+#define KILLTRAN_COMMIT_PREPARED_S              11705
+#define KILLTRAN_COMMIT_PREPARED_L              "commit-prepared"
+#define KILLTRAN_ROLLBACK_PREPARED_S            11706
+#define KILLTRAN_ROLLBACK_PREPARED_L            "rollback-prepared"
+#define KILLTRAN_FORGET_S                       11707
+#define KILLTRAN_FORGET_L                       "forget"
+#define KILLTRAN_XID_S                          11708
+#define KILLTRAN_XID_L                          "xid"
 
 /* loaddb option list */
 #define LOAD_USER_S                             'u'
@@ -1744,6 +1769,8 @@ typedef struct _ha_config
 #define APPLYINFO_INTERVAL_L                    "interval"
 #define APPLYINFO_DBA_PASSWORD_S                12500
 #define APPLYINFO_DBA_PASSWORD_L                "dba-password"
+#define APPLYINFO_PARALLEL_S                    12501
+#define APPLYINFO_PARALLEL_L                    "parallel"
 
 /* genlocale option list */
 #define GENLOCALE_INPUT_PATH_S			'i'

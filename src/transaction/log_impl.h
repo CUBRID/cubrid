@@ -61,7 +61,9 @@
 #include "transaction_exec_token.hpp"
 #include "transaction_transient.hpp"
 #include "lockfree_circular_queue.hpp"
+#include "writeset_types.hpp"
 
+#include <vector>
 #include <unordered_set>
 #include <unordered_map>
 #include <utility>
@@ -367,6 +369,13 @@ struct log_topops_addresses
 				 * system action */
   LOG_LSA posp_lsa;		/* The first address of a postpone log record for top system operation. We add this
 				 * since it is reset during recovery to the last reference postpone address. */
+  size_t wset_mark;		/* first writeset entry of this operation; independent replication units publish or
+				 * discard their range at SYSOP_END, while attached operations keep it for outer COMMIT */
+  bool repl_flushed;		/* replication records were appended to the log while this was the innermost open
+				 * system operation, so its SYSOP_END is where the slave must apply them */
+  bool repl_unit;		/* the operation flush-marked its replication records (serial update, INCR/DECR,
+				 * checksumdb): it commits on its own and is applied on the slave at its SYSOP_END */
+  int repl_unit_begin;		/* first replication record of the operation when repl_unit is set */
 };
 
 typedef struct log_topops_stack LOG_TOPOPS_STACK;
@@ -482,6 +491,20 @@ struct log_rcv_tdes
   LOG_LSA analysis_last_aborted_sysop_start_lsa;	/* to recover logical redo operation. */
 };
 
+typedef struct oos_repl_lob_chain OOS_REPL_LOB_CHAIN;
+struct oos_repl_lob_chain
+{
+  /* HA apply only: one internal LOB chunk chain this slave is rebuilding, per target attribute.
+   * Chunks arrive tail-first with the master's link OIDs, so each is relinked to the previous chunk applied for
+   * the attribute; the last one (chunk_index 0) is the head the heap record points at. Kept on the transaction
+   * because one value's chunks span several xlocator_repl_force () calls. */
+  int attrid;			/* target attribute of the chain */
+  INT64 total_data_length;	/* the chain's own length - tells one chain from the next */
+  int last_chunk_index;		/* chunk_index applied most recently; the next one must be lower */
+  OID last_chunk_oid;		/* the OID this slave gave that chunk = the link the next one needs */
+  LOG_LSA last_chunk_identity_stamp;	/* that chunk's identity stamp; the head's goes into the stub */
+};
+
 /* the prepared slots of log_2pc_prepare_global_tran (), see NUM_PREPARED_TRANS */
 enum log_2pc_prepared_slot_kind
 {
@@ -543,6 +566,8 @@ struct log_tdes
 				 * prepared, or when restart restored it in doubt. 0 if it is not prepared. Shown by
 				 * tranlist --global. */
   bool prepare_restored;	/* The prepared state was restored from the log at restart (not prepared in this run) */
+  char heuristic_decision;	/* 'C' or 'A' while cubrid killtran --commit-prepared or --rollback-prepared ends this
+				 * prepared branch (log_2pc_heuristic_end ()), 0 otherwise. Shown by tranlist --global. */
   /* The prepared slot this transaction holds (LOG_2PC_PREPARED_SLOT_KIND) and the global transaction of the XID in
    * gtrinfo. log_2pc_prepare_global_tran () sets them under TR_TABLE_CS and compares those of other transactions:
    * gtrinfo cannot be read there, logtb_clear_tdes () frees it without TR_TABLE_CS. logtb_clear_tdes () clears them. */
@@ -580,9 +605,23 @@ struct log_tdes
   LOG_LSA repl_update_lsa;	/* in-place update target lsa */
   LOG_LSA_QUEUE oos_insert_lsa_queue;	/* for oos replication log */
   bool oos_suppress_insert_lsa_queueing;	/* skip auto queueing of chunk LSAs during multi-chunk OOS logging */
+  // *INDENT-OFF*
+  /* HA apply only: the internal LOB chunk chains being rebuilt by this transaction, one per target
+   * attribute.  See OOS_REPL_LOB_CHAIN. */
+  std::vector<OOS_REPL_LOB_CHAIN> oos_repl_lob_chains;
+  // *INDENT-ON*
   void *first_save_entry;	/* first save entry for the transaction */
 
   int suppress_replication;	/* suppress writing replication logs when flag is set */
+
+    std::vector < LOG_WSET_ENTRY > wset_entries;	/* writeset keys collected this transaction */
+  bool wset_fallback;		/* transaction-wide commit-order fallback; collected keys are discarded and
+				 * collection stops. Key limits, statement replication, NaN or unavailable key index
+				 * information set this flag, and so does a key that cannot be collected for want of memory
+				 * or a key image (locator_wset_fall_back_on_key_error). */
+  WSET_FALLBACK_REASON wset_fallback_reason;	/* first fallback cause, counted at commit; statistics only */
+  LOG_LSA wset_dependency_lsa;	/* dependency carried by LOG_DUMMY_WSET_LABEL before COMMIT or independent SYSOP_END */
+  LOG_LSA wset_gap_lsa;		/* gap-free part of the dependency (LOG_REC_WSET_LABEL.gap_lsa) */
 
   struct lob_rb_root lob_locator_root;	/* all LOB locators to be created or delete during a transaction */
 
@@ -1281,6 +1320,7 @@ extern TRAN_ISOLATION logtb_find_current_isolation (THREAD_ENTRY * thread_p);
 extern bool logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool set);
 extern bool logtb_set_suppress_repl_on_transaction (THREAD_ENTRY * thread_p, int tran_index, int set);
 extern bool logtb_is_interrupted (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking);
+extern bool logtb_is_query_deadline_passed (const LOG_TDES * tdes, INT64 * now);
 extern bool logtb_is_interrupted_tran (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking, int tran_index);
 extern bool logtb_is_active (THREAD_ENTRY * thread_p, TRANID trid);
 extern bool logtb_is_current_active (THREAD_ENTRY * thread_p);

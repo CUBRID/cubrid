@@ -47,6 +47,9 @@
 
 #include "dbtran_def.h"
 #include "log_impl.h"
+#if defined (SERVER_MODE) || defined (SA_MODE)
+#include "writeset_history.hpp"
+#endif /* SERVER_MODE || SA_MODE */
 #include "log_lsa.hpp"
 #include "log_manager.h"
 #include "log_system_tran.hpp"
@@ -192,6 +195,9 @@ logtb_realloc_topops_stack (LOG_TDES * tdes, int num_elms)
   if (newptr != NULL)
     {
       tdes->topops.stack = (LOG_TOPOPS_ADDRESSES *) newptr;
+      /* recovery analysis fills slots directly without log_sysop_start, so the new slots must not hold garbage
+       * that log_sysop_commit_internal could read (repl_flushed, wset_mark) */
+      memset (&tdes->topops.stack[tdes->topops.max], 0, (size_t) num_elms * sizeof (*tdes->topops.stack));
       if (tdes->topops.max == 0)
 	{
 	  tdes->topops.last = -1;
@@ -601,6 +607,11 @@ logtb_define_trantable_log_latch (THREAD_ENTRY * thread_p, int num_expected_tran
 	  goto error;
 	}
     }
+
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  wset_history_initialize ();
+#endif /* SERVER_MODE || SA_MODE */
+
   return error_code;
 
 error:
@@ -690,6 +701,12 @@ logtb_undefine_trantable (THREAD_ENTRY * thread_p)
     {
       log_Gl.mvcc_table.finalize ();
       lock_finalize ();
+#if defined (SERVER_MODE) || defined (SA_MODE)
+      /* Same lifetime as the lock manager: both are created by logtb_define_trantable_log_latch and
+       * only transactions on this table probe or publish the history. The reuse cycles during recovery
+       * skip this block, so the history survives them as its initialize guard expects. */
+      wset_history_finalize ();
+#endif /* SERVER_MODE || SA_MODE */
       pgbuf_finalize ();
       file_manager_final ();
     }
@@ -1752,6 +1769,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->xa_gtrid_length = 0;
   tdes->prepare_time = 0;
   tdes->prepare_restored = false;
+  tdes->heuristic_decision = 0;
   /* tranlist --global reads gtrinfo of other transactions under this lock. Only this transaction sets it, so
    * the common case - nothing to free - is told without the lock. */
   if (tdes->gtrinfo.info_data != NULL)
@@ -1818,6 +1836,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
   tdes->oos_insert_lsa_queue.clear ();
+  tdes->oos_repl_lob_chains.clear ();
   tdes->oos_suppress_insert_lsa_queueing = false;
   tdes->first_save_entry = NULL;
   tdes->query_timeout = 0;
@@ -1832,6 +1851,11 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 #endif /* SERVER_MODE */
   tdes->num_exec_queries = 0;
   tdes->suppress_replication = 0;
+  tdes->wset_fallback = false;
+  tdes->wset_fallback_reason = WSET_FALLBACK_TRANSACTION_LIMIT;
+  std::vector < LOG_WSET_ENTRY > ().swap (tdes->wset_entries);
+  LSA_SET_NULL (&tdes->wset_dependency_lsa);
+  LSA_SET_NULL (&tdes->wset_gap_lsa);
   tdes->m_log_postpone_cache.reset ();
   tdes->has_supplemental_log = false;
   LSA_SET_NULL (&tdes->last_supp_item_lsa);
@@ -1911,6 +1935,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->gtrinfo.info_data = NULL;
   tdes->prepare_time = 0;
   tdes->prepare_restored = false;
+  tdes->heuristic_decision = 0;
   tdes->interrupt = false;
   tdes->wait_msecs = TRAN_LOCK_INFINITE_WAIT;
   tdes->isolation = TRAN_SERIALIZABLE;
@@ -1941,9 +1966,15 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
   tdes->oos_insert_lsa_queue.clear ();
+  tdes->oos_repl_lob_chains.clear ();
   tdes->oos_suppress_insert_lsa_queueing = false;
   tdes->first_save_entry = NULL;
   tdes->suppress_replication = 0;
+  tdes->wset_fallback = false;
+  tdes->wset_fallback_reason = WSET_FALLBACK_TRANSACTION_LIMIT;
+  std::vector < LOG_WSET_ENTRY > ().swap (tdes->wset_entries);
+  LSA_SET_NULL (&tdes->wset_dependency_lsa);
+  LSA_SET_NULL (&tdes->wset_gap_lsa);
   tdes->lob_locator_root.init ();
   tdes->query_timeout = 0;
   tdes->last_query_deadline = 0;
@@ -3308,6 +3339,38 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 }
 
 /*
+ * logtb_is_query_deadline_passed - find if the query of the transaction passed its deadline
+ *
+ * return: true if the query has a deadline and it passed
+ *
+ *   tdes(in):
+ *   now(out): the current time in milliseconds, set when the query has a deadline
+ */
+bool
+logtb_is_query_deadline_passed (const LOG_TDES * tdes, INT64 * now)
+{
+#if !defined(SERVER_MODE)
+  struct timeval tv;
+#endif /* !SERVER_MODE */
+
+  if (tdes->query_timeout <= 0)
+    {
+      return false;
+    }
+
+  /* In order to prevent performance degradation, we use log_Clock_msec set by thread_log_clock_thread instead of
+   * calling gettimeofday here if the system supports atomic built-ins. */
+#if defined(SERVER_MODE)
+  *now = log_get_clock_msec ();
+#else /* SERVER_MODE */
+  gettimeofday (&tv, NULL);
+  *now = (tv.tv_sec * 1000LL) + (tv.tv_usec / 1000LL);
+#endif /* !SERVER_MODE */
+
+  return tdes->query_timeout < *now;
+}
+
+/*
  * logtb_is_interrupted_tdes -
  *
  * return:
@@ -3323,10 +3386,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 {
   bool interrupt;
   INT64 now;
-#if !defined(SERVER_MODE)
-  struct timeval tv;
-
-#else /* SERVER_MODE */
+#if defined(SERVER_MODE)
   /* vacuum threads should not be interruptible (unless this is still recovery). */
   assert (!BO_IS_SERVER_RESTARTED () || !VACUUM_IS_THREAD_VACUUM (thread_p));
 #endif /* SERVER_MODE */
@@ -3377,31 +3437,20 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	  session->set_interrupt (ER_INTERRUPTED);
 	}
     }
-  else if (interrupt == false && tdes->query_timeout > 0)
+  else if (interrupt == false && logtb_is_query_deadline_passed (tdes, &now))
     {
-      /* In order to prevent performance degradation, we use log_Clock_msec set by thread_log_clock_thread instead of
-       * calling gettimeofday here if the system supports atomic built-ins. */
-#if defined(SERVER_MODE)
-      now = log_get_clock_msec ();
-#else /* SERVER_MODE */
-      gettimeofday (&tv, NULL);
-      now = (tv.tv_sec * 1000LL) + (tv.tv_usec / 1000LL);
-#endif /* !SERVER_MODE */
-      if (tdes->query_timeout < now)
-	{
-	  er_log_debug (ARG_FILE_LINE,
-			"logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
-			(long long) (now - tdes->query_timeout), (long long) tdes->query_timeout, (long long) now);
-	  interrupt = true;
+      er_log_debug (ARG_FILE_LINE,
+		    "logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
+		    (long long) (now - tdes->query_timeout), (long long) tdes->query_timeout, (long long) now);
+      interrupt = true;
 
-	  /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
-	  if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+      /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
+      if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+	{
+	  cubpl::session * session = cubpl::get_session ();
+	  if (session && session->is_sp_running ())
 	    {
-	      cubpl::session * session = cubpl::get_session ();
-	      if (session && session->is_sp_running ())
-		{
-		  session->set_interrupt (ER_INTERRUPTED);
-		}
+	      session->set_interrupt (ER_INTERRUPTED);
 	    }
 	}
     }
@@ -4914,11 +4963,12 @@ logtb_acquire_mvccid_self_lock (THREAD_ENTRY * thread_p, MVCC_INFO * curr_mvcc_i
     }
 
   LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-  if (!BO_IS_SERVER_RESTARTED () || tdes == NULL || !tdes->is_active_worker_transaction ())
+  if (!BO_IS_SERVER_RESTARTED () || tdes == NULL || !tdes->is_active_worker_transaction ()
+      || thread_p->type == TT_LOADDB)
     {
-      /* No self-lock during boot/recovery or for system/vacuum transactions: they never run lock_unlock_all, so
-       * the entry would leak and block later waiters keyed on this MVCCID; and no concurrent waiter exists there
-       * to serialize with. Shared by both entry points (the choke-point wrapper and the heap-site ensure). */
+      /* No self-lock during boot/recovery, for system/vacuum transactions, or on a loaddb worker: they never run
+       * lock_unlock_all, so the entry would leak and block later waiters on this MVCCID. A loaddb worker must also
+       * never enter the lock manager (see the TT_LOADDB assertion in lock_internal_perform_lock_object). */
       return NO_ERROR;
     }
 
@@ -7622,6 +7672,7 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, gtrinfo);
   REPLACE_COPY_2_DEST (dest, prepare_time);
   REPLACE_COPY_2_DEST (dest, prepare_restored);
+  REPLACE_COPY_2_DEST (dest, heuristic_decision);
   REPLACE_COPY_2_DEST (dest, coord);
   REPLACE_COPY_2_DEST (dest, num_unique_btrees);
   REPLACE_COPY_2_DEST (dest, max_unique_btrees);
@@ -7638,6 +7689,13 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, repl_records);
   REPLACE_COPY_2_DEST (dest, repl_insert_lsa);
   REPLACE_COPY_2_DEST (dest, repl_update_lsa);
+  /* the writeset keys travel with the replication records they describe, so the commit written later from the
+   * new descriptor still finds its dependency and publishes its keys */
+  REPLACE_COPY_2_DEST (dest, wset_entries);
+  REPLACE_COPY_2_DEST (dest, wset_fallback);
+  REPLACE_COPY_2_DEST (dest, wset_fallback_reason);
+  REPLACE_COPY_2_DEST (dest, wset_dependency_lsa);
+  REPLACE_COPY_2_DEST (dest, wset_gap_lsa);
   REPLACE_COPY_2_DEST (dest, first_save_entry);
   REPLACE_COPY_2_DEST (dest, suppress_replication);
   REPLACE_COPY_2_DEST (dest, lob_locator_root);

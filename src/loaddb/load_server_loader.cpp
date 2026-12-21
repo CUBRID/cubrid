@@ -894,6 +894,8 @@ namespace cubload
     , m_pcontext ()
     , m_pcontext_loaded (false)
     , m_is_partitioned_class (false)
+    , m_routes_internal_lobs (false)
+    , m_has_internal_lobs (false)
     , m_first_partition_pos (-1)
     , m_buckets ()
     , m_bucket_slots (0)
@@ -958,9 +960,19 @@ namespace cubload
 
     start_scancache (class_oid);
     start_attrinfo (class_oid);
+    for (int i = 0; m_attrinfo_started && i < m_attrinfo.num_values; i++)
+      {
+	DB_TYPE type = m_attrinfo.values[i].last_attrepr->type;
+	if (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
+	  {
+	    m_has_internal_lobs = true;
+	    break;
+	  }
+      }
     if (m_is_partitioned_class)
       {
 	start_buckets ();
+	m_routes_internal_lobs = m_has_internal_lobs;
       }
 
     // lock class when batch starts, check that the transaction has BU lock
@@ -985,6 +997,8 @@ namespace cubload
 	m_pcontext_loaded = false;
       }
     m_is_partitioned_class = false;
+    m_routes_internal_lobs = false;
+    m_has_internal_lobs = false;
     m_first_partition_pos = -1;
 
     m_clsid = NULL_CLASS_ID;
@@ -1177,14 +1191,23 @@ namespace cubload
     if (!m_session.get_args ().syntax_check)
       {
 	bool is_record_valid = true;
+	bool is_rejected_after_prepare = false;
 	heap_pending_record record;
 	int partition_pos = -1;
+
+	// a column the object file does not list is stored as NULL, not as its DEFAULT
+	heap_attrinfo_bind_unset_to_null (&m_attrinfo);
 
 	if (m_error_handler.current_line_has_error ())
 	  {
 	    is_record_valid = false;
 	  }
-	else if (heap_attrinfo_prepare_record (m_thread_ref, &m_attrinfo, nullptr, &record, false) != S_SUCCESS)
+	else if (m_routes_internal_lobs && choose_internal_lob_partition (record, partition_pos) != NO_ERROR)
+	  {
+	    m_error_handler.on_failure ();
+	    is_record_valid = false;
+	  }
+	else if (prepare_record (record) != NO_ERROR)
 	  {
 	    m_error_handler.on_failure ();
 	    is_record_valid = false;
@@ -1195,11 +1218,22 @@ namespace cubload
 	    // row of no partition fails with ER_PARTITION_NOT_EXIST, as an INSERT does. The partition key may be one of
 	    // the record's out-of-row values, so it is read from the pending record.
 	    RECDES recdes = record.get_recdes ();
-	    if (partition_find_partition_for_load (&m_pcontext, &recdes, &record, m_first_partition_pos,
+	    const int lob_partition_pos = partition_pos;
+	    if (partition_find_partition_for_load (&m_pcontext, &recdes, &record,
+						   lob_partition_pos >= 0 ? lob_partition_pos : m_first_partition_pos,
 						   &partition_pos) != NO_ERROR)
 	      {
 		m_error_handler.on_failure ();
 		is_record_valid = false;
+		is_rejected_after_prepare = true;
+	      }
+	    else if (lob_partition_pos >= 0 && partition_pos != lob_partition_pos)
+	      {
+		// the record's LOB values were stored in the file of another partition
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
+		m_error_handler.on_failure ();
+		is_record_valid = false;
+		is_rejected_after_prepare = true;
 	      }
 	  }
 	else if (m_pcontext_loaded)
@@ -1212,6 +1246,7 @@ namespace cubload
 	      {
 		m_error_handler.on_failure ();
 		is_record_valid = false;
+		is_rejected_after_prepare = true;
 	      }
 	  }
 
@@ -1225,6 +1260,14 @@ namespace cubload
 	if (!is_record_valid)
 	  {
 	    m_error_handler.set_error_on_current_line (false);
+	    // prepare_record () adopted the row's LOB slots; hand them back so the batch deletes the chains.
+	    if (is_rejected_after_prepare
+		&& m_session.internal_lob_release_record_slots (*m_thread_ref, &record.get_recdes ()) != NO_ERROR)
+	      {
+		m_error_handler.on_failure ();
+		clear_db_values ();
+		return;
+	      }
 	  }
 	else
 	  {
@@ -1249,11 +1292,18 @@ namespace cubload
 	      {
 		m_bucket_slots += queue.capacity () - capacity_before;
 	      }
+	    /* Under HA a row's Internal LOB chains are published when the row is prepared, and the next row's
+	     * preparation clears them. A row with OOS values finalized before it would log them as its own, so each
+	     * row of a class with a BLOB or CLOB attribute is inserted alone, right after it is prepared. */
+	    if (!HA_DISABLED () && m_has_internal_lobs)
+	      {
+		flush_records ();
+	      }
 	    // Bound the queue by both compact records and out-of-row payloads. The rows of a partitioned class are
 	    // spread over the buckets of its partitions, so the slots of all their arrays are counted.
 	    // A single large input may exceed the limit and is flushed immediately.
 	    constexpr std::size_t retained_limit = 8 * 1024 * 1024;
-	    const std::size_t queued = m_is_partitioned_class ? m_bucket_slots : m_recdes_collected.capacity ();
+	    const std::size_t queued = m_is_partitioned_class ? m_bucket_slots : m_recdes_collected.size ();
 	    if (m_retained_bytes + queued * sizeof (heap_pending_record) >= retained_limit)
 	      {
 		flush_records ();
@@ -1263,6 +1313,43 @@ namespace cubload
     int64_t lineno = m_thread_ref->m_loaddb_driver->get_scanner ().lineno () + 1;
     m_session.stats_update_current_line (lineno);
     clear_db_values ();
+  }
+
+  /*
+   * prepare_record - build the line's record; Internal LOB values are written while it is built
+   *    return: NO_ERROR or the error
+   * Note: the LOB values go to the LOB file of m_attrinfo's class, or of the partition choose_internal_lob_partition ()
+   *       has set on the record.
+   */
+  int
+  server_object_loader::prepare_record (heap_pending_record &record)
+  {
+    SCAN_CODE scan = heap_attrinfo_prepare_record (m_thread_ref, &m_attrinfo, nullptr, &record, false);
+
+    return scan == S_SUCCESS ? NO_ERROR : ER_FAILED;
+  }
+
+  /*
+   * choose_internal_lob_partition - choose the partition of the line's row before its record is built
+   *    return: NO_ERROR or the error
+   *    record(in/out): its Internal LOB values are to be stored in the LOB file of that partition
+   *    partition_pos(out): position of the partition in m_pcontext
+   * Note: in the LOB file of the partitioned class, they would go with a DROP of that class, e.g. after PROMOTE.
+   */
+  int
+  server_object_loader::choose_internal_lob_partition (heap_pending_record &record, int &partition_pos)
+  {
+    // the record is built with the default of an attribute the line leaves out, the partition key too
+    int error_code = heap_attrinfo_set_uninitialized_global (m_thread_ref, &m_attrinfo.inst_oid, NULL, &m_attrinfo);
+    if (error_code == NO_ERROR)
+      {
+	error_code = partition_find_partition_for_load_attr_info (&m_pcontext, &m_attrinfo, &partition_pos);
+      }
+    if (error_code == NO_ERROR)
+      {
+	record.set_internal_lob_class (m_pcontext.partitions[partition_pos + 1].class_oid);
+      }
+    return error_code;
   }
 
   void
@@ -1401,6 +1488,11 @@ namespace cubload
 
 		// Error was filtered so we can continue.
 		m_error_handler.set_error_on_current_line (false);
+		if (m_session.internal_lob_release_record_slots (*m_thread_ref, &local_record) != NO_ERROR)
+		  {
+		    m_error_handler.on_failure ();
+		    return;
+		  }
 		continue;
 	      }
 
@@ -1522,6 +1614,10 @@ namespace cubload
 	error_code = process_generic_constant (cons, attr, false);
 	break;
 
+      case LDR_INTERNAL_LOB_REF:
+	error_code = process_internal_lob_constant (cons, attr);
+	break;
+
       case LDR_COLLECTION:
 	error_code = process_collection_constant (reinterpret_cast<constant_type *> (cons->val), attr);
 	break;
@@ -1635,6 +1731,44 @@ namespace cubload
       }
 
     return error_code;
+  }
+
+  int
+  server_object_loader::process_internal_lob_constant (constant_type *cons, const attribute &attr)
+  {
+    string_type *str = reinterpret_cast<string_type *> (cons->val);
+    const tp_domain &domain = attr.get_domain ();
+    DB_TYPE expected_type = domain.type->get_id ();
+    char token_type;
+    char expected_token_type;
+    DB_BIGINT max_length = domain.precision;
+    db_value &db_val = get_attribute_db_value (attr.get_index ());
+
+    if (str == NULL || str->val == NULL || str->size < 3 || str->val[1] != '|'
+	|| (expected_type != DB_TYPE_BLOB && expected_type != DB_TYPE_CLOB))
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_DOMAIN_MISMATCH, 4, attr.get_name (),
+		m_class_entry->get_class_name (), "BLOB/CLOB", domain.type->get_name ());
+	return ER_LDR_DOMAIN_MISMATCH;
+      }
+
+    token_type = str->val[0];
+    expected_token_type = (expected_type == DB_TYPE_BLOB) ? 'B' : 'C';
+    if (token_type != expected_token_type)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, attr.get_name ());
+	return ER_OBJ_DOMAIN_CONFLICT;
+      }
+
+    if (m_session.get_args ().syntax_check)
+      {
+	/* the check-only client sends no payload (split ()): the reference carries its sidecar key, not a slot */
+	db_make_null (&db_val);
+	return NO_ERROR;
+      }
+
+    return m_session.internal_lob_payload_make_value (*m_thread_ref, m_clsid, str->val + 2, str->size - 2,
+	   expected_type, max_length, &db_val);
   }
 
   int

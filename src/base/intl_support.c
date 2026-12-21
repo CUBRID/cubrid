@@ -94,10 +94,12 @@ static int intl_tolower_utf8 (const ALPHABET_DATA * a, const unsigned char *s, u
 static int intl_toupper_utf8 (const ALPHABET_DATA * a, const unsigned char *s, unsigned char *d, int length_in_chars,
 			      int *d_size);
 static int intl_count_utf8_bytes (const unsigned char *s, int length_in_chars);
-static int intl_char_tolower_utf8 (const ALPHABET_DATA * a, const unsigned char *s, const int size, unsigned char *d,
-				   unsigned char **next);
-static int intl_char_toupper_utf8 (const ALPHABET_DATA * a, const unsigned char *s, const int size, unsigned char *d,
-				   unsigned char **next);
+STATIC_INLINE bool intl_ascii_case_cp (const ALPHABET_DATA * alphabet, const unsigned int *case_cp, int case_multiplier,
+				       unsigned char byte, unsigned int *cp);
+STATIC_INLINE int intl_char_tolower_utf8 (const ALPHABET_DATA * a, const unsigned char *s, const int size,
+					  unsigned char *d, unsigned char **next);
+STATIC_INLINE int intl_char_toupper_utf8 (const ALPHABET_DATA * a, const unsigned char *s, const int size,
+					  unsigned char *d, unsigned char **next);
 static int intl_strcasecmp_utf8_one_cp (const ALPHABET_DATA * alphabet, unsigned char *str1, unsigned char *str2,
 					const int size_str1, const int size_str2, unsigned int cp1, unsigned int cp2,
 					int *skip_size1, int *skip_size2);
@@ -2279,6 +2281,41 @@ slow_path:
 }
 
 /*
+ * intl_ascii_case_cp() - convert an ASCII byte through a case table without decoding it
+ *   return: true if *cp is set, false if the caller has to decode the character
+ *   alphabet(in): alphabet that owns the table
+ *   case_cp(in): lower_cp or upper_cp of the alphabet
+ *   case_multiplier(in): multiplier of case_cp
+ *   byte(in): first byte of the character
+ *   cp(out): converted code point
+ *
+ * Behavior:
+ *   - false, with *cp unset, for a byte of 0x80 or more and for a case_multiplier other than 1
+ *
+ * Reason:
+ *   - an ASCII byte is a whole character and its own code point
+ *   - a multiplier other than 1 expands a code point into several, which needs the general path
+ */
+STATIC_INLINE bool
+intl_ascii_case_cp (const ALPHABET_DATA * alphabet, const unsigned int *case_cp, int case_multiplier,
+		    unsigned char byte, unsigned int *cp)
+{
+  assert (alphabet != NULL);
+  assert (case_cp != NULL);
+  assert (case_multiplier >= 1);
+  assert (cp != NULL);
+
+  if (byte >= 0x80 || case_multiplier != 1)
+    {
+      return false;
+    }
+
+  *cp = (byte < (unsigned int) alphabet->l_count) ? case_cp[byte] : byte;
+
+  return true;
+}
+
+/*
  * intl_char_tolower_utf8() - convert uppercase character to lowercase
  *   return: size of UTF-8 lowercase character corresponding to the argument
  *   alphabet(in): alphabet to use
@@ -2287,16 +2324,27 @@ slow_path:
  *   d (out): output buffer
  *   next (out): pointer to next character
  *
- *  Note : allocated size of 'd' is assumed to be large enough to fit any
- *	   UTF-8 character
+ * Behavior:
+ *   - 'd' must fit any UTF-8 character
+ *
+ * Method:
+ *   - a byte that intl_ascii_case_cp accepts is not decoded; any other character is decoded first
  */
-static int
+STATIC_INLINE int
 intl_char_tolower_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, const int size, unsigned char *d,
 			unsigned char **next)
 {
-  unsigned int cp = intl_utf8_to_cp (s, size, next);
+  unsigned int cp;
 
   assert (alphabet != NULL);
+
+  if (intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *s, &cp))
+    {
+      *next = (unsigned char *) s + 1;
+      return intl_cp_to_utf8 (cp, d);
+    }
+
+  cp = intl_utf8_to_cp (s, size, next);
 
   if (cp < (unsigned int) (alphabet->l_count))
     {
@@ -2349,16 +2397,27 @@ intl_char_tolower_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, 
  *   d (out): output buffer
  *   next (out): pointer to next character
  *
- *  Note : allocated size of 'd' is assumed to be large enough to fit any
- *	   UTF-8 character
+ * Behavior:
+ *   - 'd' must fit any UTF-8 character
+ *
+ * Method:
+ *   - a byte that intl_ascii_case_cp accepts is not decoded; any other character is decoded first
  */
-static int
+STATIC_INLINE int
 intl_char_toupper_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, const int size, unsigned char *d,
 			unsigned char **next)
 {
-  unsigned int cp = intl_utf8_to_cp (s, size, next);
+  unsigned int cp;
 
   assert (alphabet != NULL);
+
+  if (intl_ascii_case_cp (alphabet, alphabet->upper_cp, alphabet->upper_multiplier, *s, &cp))
+    {
+      *next = (unsigned char *) s + 1;
+      return intl_cp_to_utf8 (cp, d);
+    }
+
+  cp = intl_utf8_to_cp (s, size, next);
 
   if (cp < (unsigned int) (alphabet->l_count))
     {
@@ -2402,13 +2461,13 @@ intl_char_toupper_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, 
 }
 
 /*
- * intl_identifier_casecmp_w_size()
- *   return:  0 if strings are equal, -1 if str1 < str2 , 1 if str1 > str2
- *   str1(in):
- *   str2(in):
+ * intl_identifier_casecmp_w_size() - compare two identifiers ignoring case
+ *   return: 0 if strings are equal, -1 if str1 < str2, 1 if str1 > str2
+ *   lang_id(in): language whose identifier alphabet is used for UTF-8
+ *   str1(in): first identifier
+ *   str2(in): second identifier
  *   size_str1(in): size in bytes of str1
  *   size_str2(in): size in bytes of str2
- *
  */
 int
 intl_identifier_casecmp_w_size (const INTL_LANG lang_id, unsigned char *str1, unsigned char *str2, const int size_str1,
@@ -2437,6 +2496,25 @@ intl_identifier_casecmp_w_size (const INTL_LANG lang_id, unsigned char *str1, un
 
 	str1_end = str1 + size_str1;
 	str2_end = str2 + size_str2;
+
+	/*
+	 * With both multipliers 1, intl_strcasecmp_utf8_one_cp compares lower_cp; do the same for the ASCII prefix
+	 * without decoding. The loop below starts at the first non-ASCII character.
+	 */
+	if (alphabet->upper_multiplier == 1)
+	  {
+	    while (str1 < str1_end && str2 < str2_end
+		   && intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *str1, &cp1)
+		   && intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *str2, &cp2))
+	      {
+		if (cp1 != cp2)
+		  {
+		    return (cp1 < cp2) ? -1 : 1;
+		  }
+		str1++;
+		str2++;
+	      }
+	  }
 
 	for (; str1 < str1_end && str2 < str2_end;)
 	  {
@@ -2968,6 +3046,15 @@ intl_identifier_lower_string_size (const char *src)
 	for (s = usrc; s < usrc + src_size;)
 	  {
 	    assert (s_size > 0);
+	    assert (*s != '\0');	/* strlen-bounded; the ASCII shortcut counts NUL as one byte, the general path as none */
+
+	    if (intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *s, &cp))
+	      {
+		src_lower_size += intl_cp_to_utf8 (cp, lower);
+		s++;
+		s_size--;
+		continue;
+	      }
 
 	    cp = intl_utf8_to_cp (s, s_size, &next);
 
@@ -3072,7 +3159,7 @@ intl_identifier_lower (const char *src, char *dst)
  * intl_identifier_upper_string_size() - determine the size required for holding
  *					 upper case of the input string
  *   return: required size
- *   src(in): string to lowercase
+ *   src(in): string to uppercase
  */
 int
 intl_identifier_upper_string_size (const char *src)
@@ -3102,6 +3189,15 @@ intl_identifier_upper_string_size (const char *src)
 	for (s = usrc; s < usrc + src_size;)
 	  {
 	    assert (s_size > 0);
+	    assert (*s != '\0');	/* strlen-bounded; the ASCII shortcut counts NUL as one byte, the general path as none */
+
+	    if (intl_ascii_case_cp (alphabet, alphabet->upper_cp, alphabet->upper_multiplier, *s, &cp))
+	      {
+		src_upper_size += intl_cp_to_utf8 (cp, upper);
+		s++;
+		s_size--;
+		continue;
+	      }
 
 	    cp = intl_utf8_to_cp (s, s_size, &next);
 
@@ -3313,12 +3409,13 @@ check_truncation:
 }
 
 /*
- * intl_identifier_mht_1strhash - hash a identifier key (in lowercase)
+ * intl_identifier_mht_1strlowerhash - hash an identifier key (in lowercase)
  *   return: hash value
  *   key(in): key to hash
  *   ht_size(in): size of hash table
  *
- * Note: Charset dependent version of 'mht_1strlowerhashTaken' function
+ * Note:
+ *   - charset-dependent version of mht_1strlowerhash
  */
 unsigned int
 intl_identifier_mht_1strlowerhash (const void *key, const unsigned int ht_size)
@@ -3340,11 +3437,20 @@ intl_identifier_mht_1strlowerhash (const void *key, const unsigned int ht_size)
 
 	for (hash = 0; key_size > 0;)
 	  {
-	    ch = intl_utf8_to_cp (byte_p, key_size, &next);
-	    if (ch < (unsigned int) (alphabet->l_count))
+	    assert (*byte_p != '\0');	/* strlen-bounded */
+
+	    if (intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *byte_p, &ch))
 	      {
-		assert (alphabet->lower_multiplier == 1);
-		ch = alphabet->lower_cp[ch];
+		next = (unsigned char *) byte_p + 1;
+	      }
+	    else
+	      {
+		ch = intl_utf8_to_cp (byte_p, key_size, &next);
+		if (ch < (unsigned int) (alphabet->l_count))
+		  {
+		    assert (alphabet->lower_multiplier == 1);
+		    ch = alphabet->lower_cp[ch];
+		  }
 	      }
 
 	    key_size -= CAST_STRLEN (next - byte_p);

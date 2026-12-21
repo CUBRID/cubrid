@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -1861,7 +1860,7 @@ namespace cubthread
     // execute task
     m_wrapped_task->execute (*m_context_p);
 
-    // first, since the slot daemon reads the slot of a published context, which the next call gives back
+    // first, since the slot daemon reads the slot of a published context, which the next call takes away
     unpublish_running_context ();
 
     after_task_execution ();
