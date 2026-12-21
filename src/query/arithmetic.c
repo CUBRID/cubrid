@@ -24,7 +24,6 @@
 
 #include "arithmetic.h"
 
-
 #include "config.h"
 #include "crypt_opfunc.h"
 #include "db_date.h"

@@ -19604,10 +19604,13 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 
 	  agg_ptr = buildvalue->agg_list;
 	  /* check only one count(*) function. A hierarchical query is excluded: its scan feeds the START WITH list
-	   * and the hierarchy expansion is what gets counted, not the index keys (CBRD-27461).
+	   * and the hierarchy expansion is what gets counted, not the index keys (CBRD-27461).  So is a block whose output
+	   * reads a column of its scan (XASL_OUTPUT_READS_SCAN): counting the keys fetches no row, and the column would
+	   * stay NULL as with the other shortcuts pt_buildvalue_output_reads_scan () turns off.
 	   * TO_DO : this routine can be moved to XASL generator */
 	  if (!xasl->fptr_list	/* no path expressions */
 	      && !xasl->instnum_pred	/* no instnum predicate */
+	      && !XASL_IS_FLAGED (xasl, XASL_OUTPUT_READS_SCAN)	/* output reads no scan column */
 	      && agg_ptr->next == NULL	/* no other aggregate functions */
 	      && agg_ptr->function == PT_COUNT_STAR && !XASL_IS_FLAGED (xasl, XASL_HAS_CONNECT_BY))
 	    {

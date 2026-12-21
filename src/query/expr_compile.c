@@ -349,7 +349,6 @@ struct expr_build_ctx
   bool cell_shared[EXPR_MAX_STEPS];	/* the cell reads a filter slot: computed, though no step here */
   int n_shared;
 
-
   EXPR_COMPILE_ENV env;		/* who compiles, and the plan's host variables */
   EXPR_NEST_MEMO own_memo;	/* env.nest_memo of the compile this context opens (expr_build_ctx_begin ()) */
 };
