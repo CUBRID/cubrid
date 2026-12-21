@@ -1984,9 +1984,13 @@ struct view_cache_info
   int n_default_srcs;
   char **expressions;
   int number_of_attrs;
-  DB_AUTH authorization;
+  DB_AUTH authorization;	/* authorization of the view owner on every class the view reads */
+  DB_AUTH *column_authorization;	/* authorization for each view column, NULL when the view has no column mapping */
+  DB_AUTH executing_user_authorization;
+  DB_OBJECT *executing_user;
   NESTED_VIEW_VERSION_INFO *nested_views;
   bool has_reuse_oid_table;
+  bool compiled_without_auth;
 };
 
 struct parser_hint
@@ -4207,6 +4211,8 @@ struct parser_node
 				 * checks read */
     unsigned auto_param_cast_arg:1;	/* a CAST of a literal whose literal qo_auto_parameterize () turns into a
 					 * host variable, as it does a bare literal */
+    unsigned semi_anti_do_not_fold:1;	/* CBRD-28792: do_not_fold is set by pt_check_semi_anti_join () to print the
+					 * ON condition as written, and a trigger clears both after printing it */
   } flag;
   PT_STATEMENT_INFO info;	/* depends on 'node_type' field */
 };

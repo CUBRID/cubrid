@@ -85,6 +85,7 @@ static int pt_in_lck_array (PT_CLASS_LOCKS * lcks, const char *str, LC_PREFETCH_
 
 static void remove_appended_trigger_info (char *msg, int with_evaluate);
 static char *change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int with_evaluate);
+static PT_NODE *pt_clear_semi_anti_do_not_fold (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 static PT_NODE *pt_set_trigger_obj_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_trigger_obj_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -1390,6 +1391,27 @@ change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int w
 }
 
 /*
+ * pt_clear_semi_anti_do_not_fold () - clear the do_not_fold flags that pt_check_semi_anti_join () set to print
+ *				       the ON condition of a SEMI/ANTI JOIN as written
+ *   return:
+ *   parser(in):
+ *   node(in/out):
+ *   arg(in):
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_clear_semi_anti_do_not_fold (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (node->flag.semi_anti_do_not_fold)
+    {
+      node->flag.do_not_fold = 0;
+      node->flag.semi_anti_do_not_fold = 0;
+    }
+
+  return node;
+}
+
+/*
  * pt_compile_trigger_stmt () - Compiles the trigger_stmt so that it can be
  * 	executed by pt_exec_trigger_stmt
  *   return:
@@ -1593,6 +1615,9 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
 	}
       else
 	{
+	  /* the text is printed: let mq_translate () fold the ON conditions that pt_check_semi_anti_join () kept as
+	   * written */
+	  (void) parser_walk_tree (parser, expression, pt_clear_semi_anti_do_not_fold, NULL, NULL, NULL);
 	  statement->info.scope.stmt->info.trigger_action.expression = mq_translate (parser, expression);
 
 	  /* name resolution marked only the INSERT that fills the class, which may be nested or behind a view */
