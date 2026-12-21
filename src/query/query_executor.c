@@ -20047,6 +20047,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 				    {
 				      return S_ERROR;
 				    }
+				  scan_ptr_qualified = true;
 				}
 			      else
 				{
@@ -20120,10 +20121,8 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 
 			  if (xs_scan == S_END)
 			    {
-			      if (!scan_ptr_qualified)
-				{
-				  qualified = false;
-				}
+			      /* the row qualifies when any of its joined rows did; ROWNUM may have rejected the last one */
+			      qualified = scan_ptr_qualified;
 			    }
 			  else	/* an error happened */
 			    {
