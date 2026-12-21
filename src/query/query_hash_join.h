@@ -218,6 +218,7 @@ extern int hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE *
 extern void hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl);
 extern bool hjoin_chain_has_hash_probe (const XASL_NODE * root_xasl);
 extern bool hjoin_chain_defers_rows (const XASL_NODE * xasl);
+extern bool hjoin_chain_build_spilled (const XASL_NODE * xasl);
 extern void hjoin_build_stats_reset (HASHBUILD_STATS * stats);
 
 /* Multi-stage Blocked Bloom RTF runtime helpers */

@@ -349,8 +349,9 @@ namespace parallel_scan
   }
 
   /* the list keeps the order its ORDER BY (or the GROUP BY that covers it) or index scan gave it, and so does the
-   * list of a block that only forwards it, whose own scan of it stays serial. A hierarchical query gives its rows in
-   * the order of the hierarchy, and UNION ALL appends its operands as they are. */
+   * list of a block that only forwards it, whose own scan of it keeps that order (serial, or in parallel with
+   * ACCESS_SPEC_FLAG_KEEP_LIST_ORDER). A hierarchical query gives its rows in the order of the hierarchy, and UNION ALL
+   * appends its operands as they are. */
   static bool
   is_ordered_list_source (XASL_NODE *src)
   {
@@ -1633,9 +1634,16 @@ namespace parallel_scan
 				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT)
 				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT);
     const bool block_list_spec = has_instnum;
-    /* the workers' lists are concatenated in no fixed order, so an ordered list is read serially unless the block's
-     * result ignores the order; ROWNUM numbers the rows in that order even under a block that does */
+    /* a block that reads an ordered list in order reads it serially, unless its workers may read the list in ranges of
+     * pages whose lists are connected in range order (scan_open_parallel_list_scan ()): a block that writes its rows
+     * as it reads them, the rows of its joins included, or computes its analytic functions over the gathered rows.
+     * ROWNUM numbers the rows in that order even under a block that ignores it */
     const bool block_ordered_list = !ignores_input_order || has_instnum;
+    const bool keeps_order_in_parallel = !has_instnum && arg->type == BUILDLIST_PROC
+					 && arg->proc.buildlist.groupby_list == nullptr
+					 && arg->proc.buildlist.g_agg_list == nullptr && arg->option != Q_DISTINCT
+					 && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT)
+					 && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT);
 
     /* a groupby skip that runs in parallel keeps the group order its ORDER BY skipped: the leader merges in key order;
      * otherwise the list keeps the scan order when ORDER BY was skipped or its sort is skipped at run time */
@@ -1644,6 +1652,12 @@ namespace parallel_scan
 
     /* the check of the block alone, before its statement is checked, takes its rows as read in no order */
     XASL_CLEAR_FLAG (arg, XASL_HASH_PROBE_EXCHANGE_ELIGIBLE);
+
+    /* each check judges the order again: the last one, of the statement, knows who reads every block */
+    for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
+      {
+	ACCESS_SPEC_UNSET_FLAG (specp, ACCESS_SPEC_FLAG_KEEP_LIST_ORDER);
+      }
 
     if (is_flag_set (result, CANNOT_PARALLEL_SCAN) || block_all_specs)
       {
@@ -1660,11 +1674,19 @@ namespace parallel_scan
 	      {
 		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
 	      }
-	    if (specp->type == TARGET_LIST
-		&& (block_list_spec
-		    || (block_ordered_list && !sorts_own_output && is_ordered_list_source (specp->s.list_node.xasl_node))))
+	    if (specp->type != TARGET_LIST)
+	      {
+		continue;
+	      }
+	    const bool reads_in_order = block_ordered_list && !sorts_own_output
+					&& is_ordered_list_source (specp->s.list_node.xasl_node);
+	    if (block_list_spec || (reads_in_order && ! (keeps_order_in_parallel && specp == arg->spec_list)))
 	      {
 		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+	      }
+	    else if (reads_in_order)
+	      {
+		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_KEEP_LIST_ORDER);
 	      }
 	  }
 
@@ -1841,8 +1863,9 @@ namespace parallel_scan
  * parallel, and it cannot call this check (it runs on the XASL, after the plan is chosen): the
  * conditions that serialize a whole block -- the XASL types, the regu and operator kinds rejected in
  * check () -- are repeated on the parse tree in qo_query_serial_level () (query_planner.c), and the
- * block side of the serial scan of an ordered list in qo_query_reads_list_in_order (). Change
- * both together. */
+ * block side of the serial scan of an ordered list (block_ordered_list without keeps_order_in_parallel)
+ * in qo_query_reads_list_in_order (). Change both together. A list whose pages are not in file order
+ * is read serially at run time (qfile_list_sectors_follow_chain ()); the cost does not know it. */
 extern int
 scan_check_parallel_scan_possible (XASL_NODE *xasl, bool is_statement)
 {

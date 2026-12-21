@@ -102,6 +102,15 @@ namespace parallel_scan
       {
 	return m_topnsort_used.load (std::memory_order_relaxed);
       }
+      /* the scan gave the rows in the order of its list */
+      void set_keeps_order ()
+      {
+	m_keeps_order = true;
+      }
+      bool keeps_order () const
+      {
+	return m_keeps_order;
+      }
       std::vector<child_stats> m_stats;
       std::mutex m_stats_mutex;
       /* guarded by m_stats_mutex */
@@ -111,6 +120,7 @@ namespace parallel_scan
       std::string m_expr_compile_dump;	/* guarded by m_stats_mutex */
     private:
       std::atomic<bool> m_topnsort_used {false};
+      bool m_keeps_order = false;
   };
 
   class accumulative_trace_storage
@@ -135,6 +145,7 @@ namespace parallel_scan
       SCAN_TYPE m_scan_type;
       bool m_is_initialized;
       bool m_topnsort_used = false;
+      bool m_keeps_order = false;
       std::string m_expr_compile_dump;	/* one worker's EXPR_COMPILE listing, see trace_handler */
   };
 }

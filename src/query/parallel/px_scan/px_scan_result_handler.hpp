@@ -80,6 +80,10 @@ namespace parallel_scan
       /* the workers add rows to a hash build that already holds the rows of its first scan */
       void set_hashbuild_append ();
       void set_instnum_seed (INT64 already_emitted);
+      /* the workers' lists go to slots by range number and are connected in that order */
+      void set_ordered_slots (int slot_count);
+      /* this worker's slot, before write_initialize () */
+      void set_worker_slot (int slot);
 
     private:
       void get_valid_read_spec ();
@@ -122,6 +126,7 @@ namespace parallel_scan
       bool hashbuild_append = false;	/* is_hashbuild, and the build already holds rows */
       void *worker_manager_p = nullptr;
       std::vector<struct hjoin_px_build_worker *> build_workers;
+      bool ordered_slots = false;
   };
 
   class xasl_snapshot_variables
@@ -160,6 +165,7 @@ namespace parallel_scan
       /* once this worker has seen the atomic-draw quota exhausted, stop touching the shared counter. */
       bool instnum_quota_done = false;
       struct hjoin_px_build_worker *build_worker = nullptr;
+      int slot = -1;
   };
 
   class xasl_snapshot_tls

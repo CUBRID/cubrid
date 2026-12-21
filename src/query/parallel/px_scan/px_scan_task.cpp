@@ -304,6 +304,10 @@ namespace parallel_scan
     else if constexpr (ST == SCAN_TYPE::LIST)
       {
 	m_input_handler->initialize (&thread_ref, nullptr, m_scan_id);
+	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+	  {
+	    m_result_handler->set_worker_slot (m_input_handler->get_worker_range ());
+	  }
       }
     else
       {

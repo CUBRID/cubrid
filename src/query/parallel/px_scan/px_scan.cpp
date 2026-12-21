@@ -878,6 +878,47 @@ extern "C"
       }
   }
 
+  /*
+   * list_scan_can_keep_order () - can workers read the list in ranges whose results, connected in range order, keep
+   *   the order of the list
+   *   return: error code; an error other than an interrupt is cleared and the scan runs serially
+   *   follows_chain (out): true when they can
+   */
+  static int
+  list_scan_can_keep_order (THREAD_ENTRY *thread_p, ACCESS_SPEC_TYPE *spec, QFILE_LIST_ID *list_id, XASL_NODE *xasl,
+			    bool *follows_chain)
+  {
+    *follows_chain = false;
+
+    /* a spilled hash partition is joined after the scan ends, and these blocks number, group or sort their rows */
+    if (!ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST) || xasl->type != BUILDLIST_PROC
+	|| xasl->proc.buildlist.groupby_list != nullptr || xasl->instnum_pred != nullptr || xasl->instnum_val != nullptr
+	|| xasl->topn_items != nullptr || hjoin_chain_build_spilled (xasl))
+      {
+	return NO_ERROR;
+      }
+
+    QFILE_LIST_SECTOR_INFO sector_info;
+    int error = qfile_collect_list_sector_info (thread_p, list_id, &sector_info);
+    if (error == NO_ERROR)
+      {
+	error = qfile_list_sectors_follow_chain (thread_p, list_id, &sector_info, follows_chain);
+      }
+    qfile_free_list_sector_info (thread_p, &sector_info);
+
+    if (error != NO_ERROR)
+      {
+	*follows_chain = false;
+	if (error == ER_INTERRUPTED || er_errid () == ER_INTERRUPTED)
+	  {
+	    ASSERT_ERROR ();
+	    return er_errid ();
+	  }
+	er_clear ();
+      }
+    return NO_ERROR;
+  }
+
   int
   scan_open_parallel_list_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id,
 				VAL_DESCR *vd, ACCESS_SPEC_TYPE *spec, QFILE_LIST_ID *list_id,
@@ -950,6 +991,20 @@ extern "C"
 	return NO_ERROR;
       }
 
+    const bool keep_order = ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_KEEP_LIST_ORDER);
+    if (keep_order)
+      {
+	bool follows_chain = false;
+
+	error = list_scan_can_keep_order (thread_p, spec, list_id, xasl, &follows_chain);
+	if (error != NO_ERROR || !follows_chain)
+	  {
+	    /* read it serially, in its order */
+	    assert (scan_id->type == S_LIST_SCAN);
+	    return error;
+	  }
+      }
+
     worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
     if (worker_manager_p == nullptr)
       {
@@ -1005,6 +1060,7 @@ extern "C"
 				       num_parallel_threads, null_hfid, null_oid, vd,
 				       false, false, false, worker_manager_p, list_id);
 	assert (local_manager != nullptr);
+	((manager_type *) local_manager)->set_keep_order (keep_order);
 
 	error = ((manager_type *) local_manager)->open ();
 	if (error != NO_ERROR)
@@ -1787,7 +1843,8 @@ namespace parallel_scan
       int init_err;
       if constexpr (ST == SCAN_TYPE::LIST)
 	{
-	  init_err = m_input_handler->init_on_main (m_thread_p, m_list_id, m_parallelism);
+	  init_err = m_input_handler->init_on_main (m_thread_p, m_list_id, m_parallelism,
+		     m_keep_order && result_type == RESULT_TYPE::MERGEABLE_LIST);
 	}
       else if constexpr (ST == SCAN_TYPE::INDEX)
 	{
@@ -1829,6 +1886,15 @@ namespace parallel_scan
 	m_result_handler->set_trace_handler (&m_trace_handler);
 	m_result_handler->set_orig_vd (m_orig_vd);
 	m_result_handler->set_worker_manager (m_worker_manager);
+	if constexpr (ST == SCAN_TYPE::LIST)
+	  {
+	    if (m_input_handler->keeps_order ())
+	      {
+		assert (m_input_handler->get_range_count () == m_parallelism);
+		m_result_handler->set_ordered_slots (m_parallelism);
+		m_trace_handler.set_keeps_order ();
+	      }
+	  }
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
@@ -1995,6 +2061,16 @@ namespace parallel_scan
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
 	scan_code = m_result_handler->read (m_thread_p, m_xasl->list_id);
+	if constexpr (ST == SCAN_TYPE::LIST)
+	  {
+	    if (scan_code != S_ERROR && m_input_handler->keeps_order ()
+		&& m_input_handler->get_claimed_range_count () != m_input_handler->get_range_count ())
+	      {
+		assert_release (false);
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+		scan_code = S_ERROR;
+	      }
+	  }
 	if (scan_code == S_ERROR)
 	  {
 	    if (m_interrupt.get_code() == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)

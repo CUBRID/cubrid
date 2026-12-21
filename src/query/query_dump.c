@@ -509,6 +509,10 @@ qdump_print_access_spec (ACCESS_SPEC_TYPE * spec_list_p)
     {
       fprintf (foutput, ",bitmap_heap_scan");
     }
+  if (spec_list_p->flags & ACCESS_SPEC_FLAG_KEEP_LIST_ORDER)
+    {
+      fprintf (foutput, ",keep_list_order");
+    }
 
   if (IS_ANY_INDEX_ACCESS (spec_list_p->access))
     {

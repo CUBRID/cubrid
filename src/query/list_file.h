@@ -306,6 +306,8 @@ extern void qfile_free_list_sector_info (THREAD_ENTRY * thread_p, QFILE_LIST_SEC
 extern int qfile_open_list_sector_scan (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id,
 					QFILE_LIST_SECTOR_SCAN_INFO * sector_scan);
 extern void qfile_close_list_sector_scan (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_SCAN_INFO * sector_scan);
+extern int qfile_list_sectors_follow_chain (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id,
+					    const QFILE_LIST_SECTOR_INFO * sector_info, bool * follows);
 
 #ifdef __cplusplus
 /* ctz on bitmap_inout: lowest set bit -> VPID; clears that bit. false = sector drained. */

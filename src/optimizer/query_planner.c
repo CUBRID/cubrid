@@ -8192,8 +8192,8 @@ qo_check_order_bound_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, in
  * Note: computed once per environment. Mirrors, at the parse tree, the block side of what keeps the scan of an ordered
  *	 list serial in px_scan_checker.cpp: the block ignores the order of its input when it only aggregates with
  *	 is_input_order_free () aggregates, when its own ORDER BY sorts its output (sorts_own_output), or when it is
- *	 DISTINCT, and has no ROWNUM. A block that only forwards the rows to a reader that ignores their order is
- *	 taken as reading in order: who reads the block is not known here. Keep the two in sync.
+ *	 DISTINCT, and has no ROWNUM; and a block with neither aggregate, GROUP BY nor DISTINCT reads the list in
+ *	 parallel in its order (keeps_order_in_parallel), analytic functions or not. Keep the two in sync.
  */
 static bool
 qo_query_reads_list_in_order (QO_ENV * env)
@@ -8213,11 +8213,15 @@ qo_query_reads_list_in_order (QO_ENV * env)
       && !pt_has_inst_num (parser, tree->info.query.q.select.where)
       && (tree->info.query.limit == NULL || tree->info.query.order_by != NULL))
     {
+      const bool has_agg = PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_HAS_AGG);
+      const bool has_analytic = pt_has_analytic (parser, tree);
+      const bool is_distinct = (tree->info.query.all_distinct == PT_DISTINCT);
+
       if (tree->info.query.order_by != NULL)
 	{
-	  in_order = pt_has_analytic (parser, tree);
+	  in_order = has_analytic && (has_agg || is_distinct);
 	}
-      else if (PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_HAS_AGG) && !pt_has_analytic (parser, tree))
+      else if (has_agg && !has_analytic)
 	{
 	  (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_skip_subquery, NULL,
 				   qo_check_order_bound_agg, &found);
@@ -8228,9 +8232,9 @@ qo_query_reads_list_in_order (QO_ENV * env)
 	    }
 	  in_order = found;
 	}
-      else if (tree->info.query.all_distinct == PT_DISTINCT && !pt_has_analytic (parser, tree))
+      else
 	{
-	  in_order = false;
+	  in_order = has_agg || (is_distinct && has_analytic);
 	}
     }
 

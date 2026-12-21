@@ -216,6 +216,7 @@ namespace parallel_scan
     m_expr_compile_dump.clear();
     m_merged = false;
     m_topnsort_used.store (false, std::memory_order_relaxed);   // per-reopen reset, matches m_stats.clear()
+    m_keeps_order = false;
   }
 
   void accumulative_trace_storage::add_stats (trace_handler &trace_handler)
@@ -225,6 +226,7 @@ namespace parallel_scan
 
     // accumulative m_topnsort_used: no in-place reset; storage freed+realloc'd per top-level exec in qexec_clear_access_spec_list. worker per-reopen reset = trace_handler::clear().
     m_topnsort_used = m_topnsort_used || trace_handler.is_topnsort_used();
+    m_keeps_order = m_keeps_order || trace_handler.keeps_order ();
     if (m_expr_compile_dump.empty ())
       {
 	m_expr_compile_dump = trace_handler.m_expr_compile_dump;
@@ -385,7 +387,8 @@ namespace parallel_scan
   void accumulative_trace_storage::dump_stats_text (FILE *fp, int indent, char *class_name)
   {
     int parallel_workers = m_stats.size();
-    const char *result_type_str = m_result_type == RESULT_TYPE::MERGEABLE_LIST ? "mergeable list" :
+    const char *result_type_str = m_result_type == RESULT_TYPE::MERGEABLE_LIST
+				  ? (m_keeps_order ? "ordered list" : "mergeable list") :
 				  m_result_type == RESULT_TYPE::XASL_SNAPSHOT ? "row by row" :
 				  m_result_type == RESULT_TYPE::BUILDVALUE_OPT ? "buildvalue" : "unknown";
     const char *scan_type_str = m_scan_type == SCAN_TYPE::INDEX ? "index" :
@@ -524,7 +527,8 @@ namespace parallel_scan
   void accumulative_trace_storage::dump_stats_json (trace_json_t *scan, char *class_name)
   {
     int parallel_workers = m_stats.size();
-    const char *result_type_str = m_result_type == RESULT_TYPE::MERGEABLE_LIST ? "mergeable list" :
+    const char *result_type_str = m_result_type == RESULT_TYPE::MERGEABLE_LIST
+				  ? (m_keeps_order ? "ordered list" : "mergeable list") :
 				  m_result_type == RESULT_TYPE::XASL_SNAPSHOT ? "row by row" :
 				  m_result_type == RESULT_TYPE::BUILDVALUE_OPT ? "buildvalue" : "unknown";
     const char *scan_type_label = m_scan_type == SCAN_TYPE::INDEX ? "parallel index" :

@@ -2283,6 +2283,32 @@ hjoin_chain_defers_rows (const XASL_NODE * xasl)
 }
 
 /*
+ * hjoin_chain_build_spilled () - has a hash build that a probe stage after the scan joins with spilled
+ *   return: true or false
+ *   xasl(in): the block of the scan
+ *
+ * Note: the builds run before the block opens its scans. The rows of a spilled partition are joined after the scan
+ *	 ends, out of the order of the rows of the scan.
+ */
+bool
+hjoin_chain_build_spilled (const XASL_NODE * xasl)
+{
+  for (const XASL_NODE * x = xasl->scan_ptr; x != NULL; x = x->scan_ptr)
+    {
+      if (x->spec_list != NULL && x->spec_list->type == TARGET_HASH_PROBE)
+	{
+	  const XASL_NODE *bx = ACCESS_SPEC_HASH_PROBE_SPEC (x->spec_list).build_xasl;
+
+	  if (bx == NULL || bx->proc.hashbuild.build_state == NULL || bx->proc.hashbuild.build_state->spilled)
+	    {
+	      return true;
+	    }
+	}
+    }
+  return false;
+}
+
+/*
  * hjoin_build_stats_reset () - clear the trace counters of a hash build
  *   return: none
  *   stats(out): the counters to clear

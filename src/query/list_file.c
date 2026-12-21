@@ -3111,6 +3111,27 @@ qfile_close_and_free_list_file (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id
 }
 
 /*
+ * qfile_union_can_connect () - should the pages of a list be connected after the pages of another as they are
+ *   return: true or false
+ *   base(in): closed list to append to
+ *   tail(in): closed list to append
+ *
+ * Note: only where the base already has lists connected to it: rows copied into it go to its first file, after
+ *	 those lists, and its pages would no longer be in file order (qfile_list_sectors_follow_chain ()).
+ */
+static bool
+qfile_union_can_connect (const QFILE_LIST_ID * base, const QFILE_LIST_ID * tail)
+{
+  /* a result cache file is not a temp file to chain; the pages of a membuf are not in a file at all */
+  return (base->dependent_list_id != NULL && base->tfile_vfid != NULL && tail->tfile_vfid != NULL
+	  && tail->tfile_vfid->membuf == NULL && base->tfile_vfid->temp_file_type != FILE_QUERY_AREA
+	  && tail->tfile_vfid->temp_file_type != FILE_QUERY_AREA && base->last_pgptr == NULL && tail->last_pgptr == NULL
+	  && !VPID_ISNULL (&base->last_vpid) && !VPID_ISNULL (&tail->first_vpid)
+	  && base->type_list.type_cnt == tail->type_list.type_cnt
+	  && base->type_list.hdr_size == tail->type_list.hdr_size);
+}
+
+/*
  * qfile_union_list () -
  * 	 return: IST_ID *, or NULL
  *   list_id1(in): First list file identifier
@@ -3119,12 +3140,13 @@ qfile_close_and_free_list_file (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id
  *
  * Note: This routine takes the union of two list files by getting the
  *              tuples of the both list files and generates a new list file.
- *              The source list files are not affected.
+ *              The first list file is moved into the result, and so is the
+ *              second one when its pages are connected to it.
  */
 static QFILE_LIST_ID *
 qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1_p, QFILE_LIST_ID * list_id2_p, int flag)
 {
-  QFILE_LIST_ID *result_list_id_p, *base, *tail;
+  QFILE_LIST_ID *result_list_id_p, *base, *tail, *tail_clone;
 
   if (list_id1_p->tuple_cnt == 0)
     {
@@ -3148,7 +3170,28 @@ qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1_p, QFILE_LIS
       return NULL;
     }
 
-  if (tail != NULL)
+  if (tail != NULL && qfile_union_can_connect (result_list_id_p, tail))
+    {
+      if (qfile_unify_types (result_list_id_p, tail) != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      tail_clone = qfile_clone_list_id (tail, false, QFILE_MOVE_DEPENDENT);
+      if (tail_clone == NULL)
+	{
+	  goto error;
+	}
+      if (qfile_connect_list (thread_p, result_list_id_p, tail_clone) != NO_ERROR)
+	{
+	  tail->dependent_list_id = tail_clone->dependent_list_id;
+	  tail_clone->dependent_list_id = NULL;
+	  QFILE_FREE_AND_INIT_LIST_ID (tail_clone);
+	  goto error;
+	}
+      qfile_clear_list_id (tail);
+    }
+  else if (tail != NULL)
     {
       if (qfile_reopen_list_as_append_mode (thread_p, result_list_id_p) != NO_ERROR)
 	{
@@ -8876,4 +8919,216 @@ qfile_close_list_sector_scan (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_SCAN_IN
   assert (sector_scan != NULL);
 
   qfile_free_list_sector_info (thread_p, &sector_scan->sector_info);
+}
+
+/*
+ * qfile_sector_last_chain_page () - the next link of the last chain page among the given pages
+ *   return: error code
+ *   thread_p(in): thread entry
+ *   tfile(in): temp file of the pages
+ *   vpids(in): the pages, in allocation order
+ *   npages(in): number of pages
+ *   found(out): whether a page that is not an overflow continuation is among them
+ *   next_vpid(out): the next link of the last such page
+ *
+ * Note: an overflow continuation is allocated after the page that starts its tuple and is not in the next chain.
+ */
+static int
+qfile_sector_last_chain_page (THREAD_ENTRY * thread_p, QMGR_TEMP_FILE * tfile, VPID * vpids, int npages,
+			      bool * found, VPID * next_vpid)
+{
+  *found = false;
+  VPID_SET_NULL (next_vpid);
+
+  for (int i = npages - 1; i >= 0 && !*found; i--)
+    {
+      PAGE_PTR page_p = qmgr_get_old_page_read_only (thread_p, &vpids[i], tfile);
+      if (page_p == NULL)
+	{
+	  assert_release_error (er_errid () != NO_ERROR);
+	  return er_errid ();
+	}
+
+      if (QFILE_GET_TUPLE_COUNT (page_p) != QFILE_OVERFLOW_TUPLE_COUNT_FLAG)
+	{
+	  *found = true;
+	  QFILE_GET_NEXT_VPID (next_vpid, page_p);
+	}
+      qmgr_free_old_page (thread_p, page_p, tfile);
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * qfile_sector_first_vpid () - the first page of a sector in allocation order
+ *   return: the page, or NULL VPID past the last sector
+ *   sector_info(in): sectors of a list
+ *   sidx(in): sector index
+ */
+static VPID
+qfile_sector_first_vpid (const QFILE_LIST_SECTOR_INFO * sector_info, int sidx)
+{
+  VPID vpid;
+
+  VPID_SET_NULL (&vpid);
+  if (sidx < sector_info->sector_cnt)
+    {
+      UINT64 bitmap = sector_info->sectors[sidx].page_bitmap;
+
+      (void) qfile_sector_bitmap_next_vpid (&sector_info->sectors[sidx].vsid, &bitmap, &vpid);
+    }
+  return vpid;
+}
+
+#if !defined (NDEBUG)
+/*
+ * qfile_debug_check_sector_order () - walk the whole page chain against the sector enumeration
+ *   thread_p(in): thread entry
+ *   list_id(in): the list
+ *   sector_info(in): its sectors
+ */
+static void
+qfile_debug_check_sector_order (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id,
+				const QFILE_LIST_SECTOR_INFO * sector_info)
+{
+  int membuf_next = 0;
+  int sidx = 0;
+  UINT64 bitmap = (sector_info->sector_cnt > 0) ? sector_info->sectors[0].page_bitmap : 0;
+  VPID chain_vpid = list_id->first_vpid;
+  VPID enum_vpid;
+  QMGR_TEMP_FILE *enum_tfile;
+  PAGE_PTR page_p;
+
+  while (true)
+    {
+      if (sector_info->membuf_tfile != NULL && membuf_next <= sector_info->membuf_tfile->membuf_last)
+	{
+	  enum_vpid.volid = NULL_VOLID;
+	  enum_vpid.pageid = membuf_next++;
+	  enum_tfile = sector_info->membuf_tfile;
+	}
+      else
+	{
+	  while (bitmap == 0 && sidx + 1 < sector_info->sector_cnt)
+	    {
+	      bitmap = sector_info->sectors[++sidx].page_bitmap;
+	    }
+	  if (bitmap == 0)
+	    {
+	      break;
+	    }
+	  (void) qfile_sector_bitmap_next_vpid (&sector_info->sectors[sidx].vsid, &bitmap, &enum_vpid);
+	  enum_tfile = (QMGR_TEMP_FILE *) sector_info->tfiles[sidx];
+	}
+
+      page_p = qmgr_get_old_page_read_only (thread_p, &enum_vpid, enum_tfile);
+      if (page_p == NULL)
+	{
+	  return;
+	}
+      if (QFILE_GET_TUPLE_COUNT (page_p) != QFILE_OVERFLOW_TUPLE_COUNT_FLAG)
+	{
+	  assert (VPID_EQ (&enum_vpid, &chain_vpid));
+	  QFILE_GET_NEXT_VPID (&chain_vpid, page_p);
+	}
+      qmgr_free_old_page (thread_p, page_p, enum_tfile);
+    }
+
+  assert (VPID_ISNULL (&chain_vpid));
+}
+#endif /* !NDEBUG */
+
+/*
+ * qfile_list_sectors_follow_chain () - do the pages of a list come in the order of its page chain when they are read
+ *   membuf first and then sector by sector, as qfile_collect_list_sector_info () collected them
+ *   return: error code
+ *   thread_p(in): thread entry
+ *   list_id(in): the list
+ *   sector_info(in): its sectors
+ *   follows(out): true when they do
+ *
+ * Note: one chain writes each temp file in page allocation order, so only the file boundaries are checked: the last
+ *	 chain page of a file links to the first page of the next file. Rows added to a list after another list was
+ *	 connected to it go to its first file and break this (qfile_reopen_list_as_append_mode ()).
+ */
+int
+qfile_list_sectors_follow_chain (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id,
+				 const QFILE_LIST_SECTOR_INFO * sector_info, bool * follows)
+{
+  VPID vpids[DISK_SECTOR_NPAGES];
+  VPID first_vpid, next_vpid;
+  bool found = false;
+  int error;
+
+  assert (thread_p != NULL && list_id != NULL && sector_info != NULL && follows != NULL);
+
+  *follows = false;
+  VPID_SET_NULL (&next_vpid);
+
+  first_vpid = qfile_sector_first_vpid (sector_info, 0);
+  if (sector_info->membuf_tfile != NULL)
+    {
+      if (list_id->first_vpid.volid != NULL_VOLID || list_id->first_vpid.pageid != 0)
+	{
+	  return NO_ERROR;
+	}
+      for (int pageid = sector_info->membuf_tfile->membuf_last; pageid >= 0 && !found; pageid--)
+	{
+	  vpids[0].volid = NULL_VOLID;
+	  vpids[0].pageid = pageid;
+	  error = qfile_sector_last_chain_page (thread_p, sector_info->membuf_tfile, vpids, 1, &found, &next_vpid);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+      if (!found || !VPID_EQ (&next_vpid, &first_vpid))
+	{
+	  return NO_ERROR;
+	}
+    }
+  else if (!VPID_EQ (&list_id->first_vpid, &first_vpid))
+    {
+      return NO_ERROR;
+    }
+
+  for (int begin = 0, end; begin < sector_info->sector_cnt; begin = end)
+    {
+      QMGR_TEMP_FILE *tfile = (QMGR_TEMP_FILE *) sector_info->tfiles[begin];
+
+      for (end = begin + 1; end < sector_info->sector_cnt && sector_info->tfiles[end] == tfile; end++)
+	{
+	  ;
+	}
+
+      found = false;
+      for (int sidx = end - 1; sidx >= begin && !found; sidx--)
+	{
+	  UINT64 bitmap = sector_info->sectors[sidx].page_bitmap;
+	  int npages = 0;
+
+	  while (qfile_sector_bitmap_next_vpid (&sector_info->sectors[sidx].vsid, &bitmap, &vpids[npages]))
+	    {
+	      npages++;
+	    }
+	  error = qfile_sector_last_chain_page (thread_p, tfile, vpids, npages, &found, &next_vpid);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+
+      first_vpid = qfile_sector_first_vpid (sector_info, end);
+      if (!found || !VPID_EQ (&next_vpid, &first_vpid))
+	{
+	  return NO_ERROR;
+	}
+    }
+
+  *follows = true;
+#if !defined (NDEBUG)
+  qfile_debug_check_sector_order (thread_p, list_id, sector_info);
+#endif /* !NDEBUG */
+  return NO_ERROR;
 }

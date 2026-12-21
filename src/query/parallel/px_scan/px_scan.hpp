@@ -74,13 +74,19 @@ namespace parallel_scan
 	  m_uses_xasl_clone (false),
 	  m_list_id (list_id),
 	  m_indx_info (indx_info),
-	  m_page_list (nullptr)
+	  m_page_list (nullptr),
+	  m_keep_order (false)
       {}
       ~manager();
       /* SCAN_TYPE::HEAP: the page bitmap of the scan's open; the access spec keeps it past this manager */
       void set_page_list (const FILE_FTAB_COLLECTOR *page_list)
       {
 	m_page_list = page_list;
+      }
+      /* SCAN_TYPE::LIST: give the rows in the order of the list */
+      void set_keep_order (bool keep_order)
+      {
+	m_keep_order = keep_order;
       }
       int open();
       int start_tasks();
@@ -127,6 +133,7 @@ namespace parallel_scan
       QFILE_LIST_ID *m_list_id;
       INDX_INFO *m_indx_info;
       const FILE_FTAB_COLLECTOR *m_page_list;	/* SCAN_TYPE::HEAP: every open () and reset () splits it among the workers */
+      bool m_keep_order;
   };
 }
 

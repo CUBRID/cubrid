@@ -194,6 +194,26 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
+  void result_handler<result_type>::set_ordered_slots (int slot_count)
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	assert (!m_.is_hashbuild && m_.writer_results.empty ());
+	m_.ordered_slots = true;
+	m_.writer_results.assign (slot_count, nullptr);
+      }
+  }
+
+  template <RESULT_TYPE result_type>
+  void result_handler<result_type>::set_worker_slot (int slot)
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	tl.slot = slot;
+      }
+  }
+
+  template <RESULT_TYPE result_type>
   void result_handler<result_type>::read_initialize (THREAD_ENTRY *thread_p)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
@@ -342,7 +362,23 @@ namespace parallel_scan
 	      m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 	      return;
 	    }
-	  m_.writer_results.push_back (list_id);
+	  if (m_.ordered_slots)
+	    {
+	      assert (0 <= tl.slot && tl.slot < (int) m_.writer_results.size () && m_.writer_results[tl.slot] == nullptr);
+	      if (0 <= tl.slot && tl.slot < (int) m_.writer_results.size ())
+		{
+		  m_.writer_results[tl.slot] = list_id;
+		}
+	      else
+		{
+		  /* the read finds the slot of a range empty and fails the scan */
+		  m_.writer_results.push_back (list_id);
+		}
+	    }
+	  else
+	    {
+	      m_.writer_results.push_back (list_id);
+	    }
 	  tl.writer_result_p = list_id;
 	  if (type_list.domp != nullptr)
 	    {
@@ -772,7 +808,11 @@ namespace parallel_scan
     int error = NO_ERROR;
     for (QFILE_LIST_ID *list_id : lists)
       {
-	assert (list_id != nullptr);
+	if (list_id == nullptr)
+	  {
+	    /* the slot of a worker that failed before it opened its list */
+	    continue;
+	  }
 	assert (list_id->last_pgptr == nullptr);
 	if (error == NO_ERROR && list_id->tuple_cnt > 0)
 	  {
@@ -942,6 +982,20 @@ namespace parallel_scan
 		m_err_messages_p->move_top_error_message_to_this ();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		return S_ERROR;
+	      }
+	  }
+
+	if (m_.ordered_slots)
+	  {
+	    for (QFILE_LIST_ID *list_id : m_.writer_results)
+	      {
+		if (list_id == nullptr)
+		  {
+		    /* a range no worker read: its rows would be missing */
+		    assert_release (false);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+		    return S_ERROR;
+		  }
 	      }
 	  }
 
