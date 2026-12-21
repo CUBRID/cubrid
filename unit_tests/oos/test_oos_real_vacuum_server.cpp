@@ -1464,6 +1464,17 @@ class OosRealVacuumHeaderHeld : public OosRealVacuum
       return count_occurrences (server_log (), "Processing log block " + std::to_string (block) + " is interrupted");
     }
 
+    /* Seconds to wait for the next run of block: the master waits 1 second after its first interrupted run and twice as
+     * long after each further one, up to 5 minutes (CBRD-28276), so a fixed window misses a rerun that comes after a
+     * few interrupted runs. A run that is ending may not have logged its line yet, so the window covers the wait after
+     * one more interrupted run. Call it when the cause of the interruption is removed. */
+    int next_rerun_window_sec (VACUUM_LOG_BLOCKID block, int slack_sec)
+    {
+      const int shift = std::min (interrupted_runs (block), 9);
+      const long long wait_sec = std::min (1LL << shift, 300LL);
+      return (int) wait_sec + slack_sec;
+    }
+
     /* Reads the server log every 5 ms and returns when each "interrupted" line of block appeared, in milliseconds
      * after the first. Waits at most first_within for the first line, and then window. The log's Time: stamps are not
      * used: they take the seconds from time () and the milliseconds from gettimeofday (), so a stamp can be one
@@ -2360,9 +2371,10 @@ TEST_F (OosRealVacuumHeaderHeld, DeferredHeapRerunSkipsUnrelatedHeapAndBtree)
   }, 6);
   const std::string delta_log = server_log ().substr (log_before);
   const std::size_t tracked_while_held = bridge_vacuum_oos_retry_filter_tracked_count ();
+  const int rerun_window = next_rerun_window_sec (block, 4);
   release_header (header_watcher);
 
-  const bool oos_reclaimed = wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 8);
+  const bool oos_reclaimed = wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, rerun_window);
   const bool heap_removed = wait_for_vacuum ([&heap_oid] { return row_removed (slot_record_type (heap_oid)); }, 4);
   const bool filter_cleared = wait_for_vacuum ([] { return bridge_vacuum_oos_retry_filter_tracked_count () == 0U; }, 4);
 
@@ -2484,9 +2496,11 @@ TEST_F (OosRealVacuumHeaderHeld, DeferredNotificationRerunSkipsUnrelatedHeapAndB
   const bool old_kept = !oos_unreadable (old_oos_oid);
   const std::string delta_log = server_log ().substr (log_before);
   const std::size_t tracked_while_held = bridge_vacuum_oos_retry_filter_tracked_count ();
+  const int rerun_window = next_rerun_window_sec (block, 6);
   release_header (header_watcher);
 
-  const bool reclaimed = wait_for_vacuum ([this, &old_oos_oid] { return oos_unreadable (old_oos_oid); }, 10);
+  const bool reclaimed = wait_for_vacuum ([this, &old_oos_oid] { return oos_unreadable (old_oos_oid); },
+					  rerun_window);
   const bool filter_cleared = wait_for_vacuum ([] { return bridge_vacuum_oos_retry_filter_tracked_count () == 0U; }, 6);
 
   const std::string btree_tag = "vacuum from b-tree: btidp(" + std::to_string (btid.root_pageid) + ", "
@@ -2617,22 +2631,24 @@ TEST_F (OosRealVacuumHeaderHeld, TwoDeferredHeapsNarrowToRemainingHeapThenFinish
 
   /* Release only the first heap header while keeping h2 held. */
   er_clear ();
+  const int h1_window = next_rerun_window_sec (block, 4);
   pgbuf_ordered_unfix (thread_p, &w1);
   const bool h1_reclaimed = ran_two && wait_for_vacuum ([this, &h1_oos_oid]
   {
     return oos_unreadable (h1_oos_oid);
-  }, 8);
+  }, h1_window);
   const std::string rerun_one_tag = "rerun block " + std::to_string (block) + " for 1 deferred heap(s).";
   const bool ran_one = h1_reclaimed && wait_for_vacuum ([this, log_before, &rerun_one_tag]
   {
     return count_occurrences (server_log ().substr (log_before), rerun_one_tag) >= 1;
-  }, 8);
+  }, next_rerun_window_sec (block, 4));
   const bool h2_kept = !oos_unreadable (h2_oos_oid);
   const std::string delta_log = server_log ().substr (log_before);
 
   /* Release the second heap header and let the block finish cleanly. */
+  const int h2_window = next_rerun_window_sec (block, 4);
   release_header (w2);
-  const bool h2_reclaimed = wait_for_vacuum ([this, &h2_oos_oid] { return oos_unreadable (h2_oos_oid); }, 7);
+  const bool h2_reclaimed = wait_for_vacuum ([this, &h2_oos_oid] { return oos_unreadable (h2_oos_oid); }, h2_window);
   const bool filter_cleared = wait_for_vacuum ([] { return bridge_vacuum_oos_retry_filter_tracked_count () == 0U; }, 5);
 
   ASSERT_TRUE (ran_two);
