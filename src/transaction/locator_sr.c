@@ -8638,11 +8638,20 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	  if (!HEAP_IS_UPDATE_INPLACE (force_in_place) && !(has_index & LC_FLAG_HAS_UNIQUE_INDEX))
 	    {
 	      MVCC_REC_HEADER old_rec_header;
+	      OID row_class_oid = *class_oid;
+
+	      /* class_oid may be the root of a partitioned table, while the row is locked in its partition */
+	      if (pruning_type != DB_NOT_PARTITIONED_CLASS
+		  && heap_get_class_oid (thread_p, oid, &row_class_oid) != S_SUCCESS)
+		{
+		  ASSERT_ERROR_AND_SET (error_code);
+		  goto error;
+		}
 
 	      or_mvcc_get_header (oldrecdes, &old_rec_header);
 	      /* If not inserted by me, I must have lock. */
 	      assert (logtb_find_current_mvccid (thread_p) == old_rec_header.mvcc_ins_id
-		      || lock_has_lock_on_object (oid, class_oid, X_LOCK) > 0);
+		      || lock_has_lock_on_object (oid, &row_class_oid, X_LOCK) > 0);
 	    }
 #endif /* SERVER_MODE && !NDEBUG */
 	  if (force_in_place == UPDATE_INPLACE_OLD_MVCCID)
