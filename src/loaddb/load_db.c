@@ -24,12 +24,14 @@
 
 #include "chartype.h"
 #include "db.h"
+#include "db_session.h"
 #include "intl_support.h"
 #include "load_object.h"
 #if defined (SA_MODE)
 #include "load_sa_loader.hpp"
 #endif // SA_MODE
 #include "network_interface_cl.h"
+#include "parser.h"
 #include "porting.h"
 #include "schema_manager.h"
 #include "schema_system_catalog_constants.h"
@@ -73,7 +75,10 @@ static void ldr_compat_call_target (DB_SESSION * session);
 static FILE *ldr_check_file (std::string & file_name, int &error_code);
 static int loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode);
 static void ldr_exec_query_interrupt_handler (void);
-static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args);
+static bool ldr_skip_failed_trigger (int *skipped_trigger_cnt, int stmt_type, int error, bool had_changes);
+static bool ldr_report_skipped_triggers (int skipped_trigger_cnt);
+static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
+				     int *skipped_trigger_cnt);
 static int ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * attribute);
 static int ldr_compare_storage_order (FILE * schema_file);
 static void get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args);
@@ -91,7 +96,7 @@ static void print_er_msg ();
 
 static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (std::string & file_name, int &num_files, int &error_code);
 static void ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num);
-static int ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args);
+static int ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args, bool * trigger_skipped);
 static void ldr_print_error_msg (int line, int base_line, const char *file_name);
 static int ldr_resolve_repartition_tables (load_args & args);
 
@@ -545,6 +550,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   char *passwd;
   int status = 0;
+  bool trigger_skipped = false;	/* a schema file has a trigger that was not created */
 #if defined (SA_MODE)
   /* to avoid compiler warning (clobbered by longjump) */
   volatile bool interrupted = false;
@@ -787,7 +793,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
 	  if (schema_file_list[i]->schema_fp != NULL)
 	    {
-	      status = ldr_load_schema_file (schema_file_list[i]->schema_fp, start_line, args);
+	      status = ldr_load_schema_file (schema_file_list[i]->schema_fp, start_line, args, &trigger_skipped);
 
 	      if (status != 0)
 		{
@@ -804,7 +810,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
     {
       print_log_msg (1, "\nStart schema loading.\n");
 
-      status = ldr_load_schema_file (schema_file, schema_file_start_line, args);
+      status = ldr_load_schema_file (schema_file, schema_file_start_line, args, &trigger_skipped);
 
       if (status != 0)
 	{
@@ -851,7 +857,8 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       print_log_msg (1, "\nStart index loading.\n");
       logddl_set_loaddb_file_type (LOADDB_FILE_TYPE_INDEX);
       logddl_set_load_filename (args.index_file.c_str ());
-      if (ldr_exec_query_from_file (args.index_file.c_str (), index_file, &index_file_start_line, &args) != NO_ERROR)
+      if (ldr_exec_query_from_file (args.index_file.c_str (), index_file, &index_file_start_line, &args, NULL)
+	  != NO_ERROR)
 	{
 	  print_log_msg (1, "\nError occurred during index loading." "\nAborting current transaction...");
 	  msg_format = "Error occurred during index loading." "Aborting current transaction...\n";
@@ -880,11 +887,13 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   if (trigger_file != NULL)
     {
+      int skipped_trigger_cnt = 0;
+
       print_log_msg (1, "\nStart trigger loading.\n");
       logddl_set_loaddb_file_type (LOADDB_FILE_TYPE_TRIGGER);
       logddl_set_load_filename (args.trigger_file.c_str ());
-      if (ldr_exec_query_from_file (args.trigger_file.c_str (), trigger_file, &trigger_file_start_line, &args) !=
-	  NO_ERROR)
+      if (ldr_exec_query_from_file (args.trigger_file.c_str (), trigger_file, &trigger_file_start_line, &args,
+				    &skipped_trigger_cnt) != NO_ERROR)
 	{
 	  print_log_msg (1, "\nError occurred during trigger loading." "\nAborting current transaction...");
 	  msg_format = "Error occurred during trigger loading." "Aborting current transaction...\n";
@@ -902,12 +911,23 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       AU_RESTORE (au_save);
 
       print_log_msg (1, "Trigger loading from %s finished.\n", args.trigger_file.c_str ());
+      if (ldr_report_skipped_triggers (skipped_trigger_cnt))
+	{
+	  trigger_skipped = true;
+	}
       db_commit_transaction ();
 
       fclose_and_init (trigger_file);
 
       logddl_set_err_code (error);
       logddl_write_end ();
+    }
+
+  if (trigger_skipped)
+    {
+      /* the other triggers are kept; the exit status tells that some are missing. Set here, as the stages after
+       * the schema overwrite the status */
+      status = 3;
     }
 
   print_log_msg ((int) args.verbose, "%s",
@@ -1045,15 +1065,75 @@ ldr_exec_query_interrupt_handler (void)
 }
 
 /*
+ * ldr_skip_failed_trigger - count a CREATE TRIGGER that failed when loading can go on after it
+ *    return: true if only that trigger is lost
+ *    skipped_trigger_cnt(in/out): the count of the triggers skipped, or NULL when none is to be skipped
+ *    stmt_type(in): the type of the statement
+ *    error(in): the error of the statement, as it was before the error messages were printed
+ *    had_changes(in): the transaction had changes to commit before the statement
+ *
+ * Note: a deadlock or a lost server aborts the transaction with the changes made in it.
+ *       The error does not always tell it: a class that cannot be locked is reported as unknown.
+ *       A transaction that had changes to commit and has none after the failure tells it too.
+ */
+static bool
+ldr_skip_failed_trigger (int *skipped_trigger_cnt, int stmt_type, int error, bool had_changes)
+{
+  if (skipped_trigger_cnt == NULL || stmt_type != CUBRID_STMT_CREATE_TRIGGER)
+    {
+      return false;
+    }
+
+  if (error == NO_ERROR || ER_IS_ABORTED_DUE_TO_DEADLOCK (error) || error == ER_INTERRUPTED)
+    {
+      return false;
+    }
+
+  if (db_Connect_status != DB_CONNECTION_STATUS_CONNECTED)
+    {
+      return false;
+    }
+
+  if (had_changes && !db_commit_is_needed ())
+    {
+      return false;
+    }
+
+  (*skipped_trigger_cnt)++;
+  return true;
+}
+
+/*
+ * ldr_report_skipped_triggers - report the triggers that were skipped
+ *    return: true if any was skipped
+ *    skipped_trigger_cnt(in):
+ */
+static bool
+ldr_report_skipped_triggers (int skipped_trigger_cnt)
+{
+  if (skipped_trigger_cnt <= 0)
+    {
+      return false;
+    }
+
+  print_log_msg (1, "%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
+  util_log_write_errstr ("%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
+  return true;
+}
+
+/*
  * ldr_exec_query_from_file - execute queries from file
  *    return: 0 if successful, non-zero otherwise
  *    file_name(in): file path
  *    file(in): FILE *
  *    start_line(in): start line
  *    commit_period(in): commit period
+ *    skipped_trigger_cnt(out): when not NULL, a CREATE TRIGGER that fails is counted here and skipped,
+ *                              unless the transaction was aborted
  */
 static int
-ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args)
+ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
+			  int *skipped_trigger_cnt)
 {
   DB_SESSION *session = NULL;
   DB_QUERY_RESULT *res = NULL;
@@ -1064,6 +1144,7 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
   int base_line = *start_line - 1;
   int client_type;
   int save_client_type = DB_CLIENT_TYPE_LOADDB_UTILITY;	/* prevents compat check in 'end' on early goto */
+  bool had_changes = false;	/* before the CREATE TRIGGER being executed */
 
   if ((*start_line) > 1)
     {
@@ -1116,12 +1197,14 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 
       client_type = db_get_client_type ();
 
+      CUBRID_STMT_TYPE statement_type = CUBRID_STMT_NONE;
+
       stmt_cnt = db_parse_one_statement (session);
       if (stmt_cnt > 0)
 	{
 	  assert (stmt_cnt == 1);
 
-	  CUBRID_STMT_TYPE statement_type = (CUBRID_STMT_TYPE) db_get_statement_type (session, stmt_cnt);
+	  statement_type = (CUBRID_STMT_TYPE) db_get_statement_type (session, stmt_cnt);
 	  if (client_type == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2
 	      || client_type == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_4)
 	    {
@@ -1153,6 +1236,11 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	      ldr_compat_call_target (session);
 	    }
 
+	  if (skipped_trigger_cnt != NULL && statement_type == CUBRID_STMT_CREATE_TRIGGER)
+	    {
+	      had_changes = db_commit_is_needed ();
+	    }
+
 	  stmt_id = db_compile_statement (session);
 	  last_statement_line_no = db_get_line_of_statement (session, stmt_id);
 	}
@@ -1182,6 +1270,15 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 		}
 	      while (session_error);
 	    }
+	  /* stmt_id keeps the compile error: each printed message sets ER_PT_ERROR */
+	  if (ldr_skip_failed_trigger (skipped_trigger_cnt, statement_type, stmt_id, had_changes))
+	    {
+	      /* a trigger that does not compile, such as one whose remote server is dropped, is skipped as well.
+	       * The errors are forgotten, or the next statement is not parsed. */
+	      pt_reset_error (session->parser);
+	      error = NO_ERROR;
+	      continue;
+	    }
 	  db_close_session (session);
 	  break;
 	}
@@ -1206,6 +1303,12 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	    }
 
 	  ldr_print_error_msg (line, base_line, file_name);
+	  if (ldr_skip_failed_trigger (skipped_trigger_cnt, stmt_type, error, had_changes))
+	    {
+	      /* a trigger that is not created leaves nothing behind: go on with the next one */
+	      error = NO_ERROR;
+	      continue;
+	    }
 	  db_close_session (session);
 	  logddl_set_file_line (line + base_line);
 	  break;
@@ -1921,11 +2024,12 @@ ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num)
 }
 
 static int
-ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args)
+ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args, bool * trigger_skipped)
 {
   const char *msg_format = NULL;
   int status = 0;
   int au_save = 0;
+  int skipped_trigger_cnt = 0;
 
   logddl_set_loaddb_file_type (LOADDB_FILE_TYPE_SCHEMA);
   logddl_set_load_filename (args.schema_file.c_str ());
@@ -1939,7 +2043,9 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
       AU_SAVE_AND_DISABLE (au_save);
     }
 
-  if (ldr_exec_query_from_file (args.schema_file.c_str (), schema_fp, &schema_file_start_line, &args) != NO_ERROR)
+  /* a trigger file can be loaded as a schema file as well: its triggers are skipped the same way */
+  if (ldr_exec_query_from_file (args.schema_file.c_str (), schema_fp, &schema_file_start_line, &args,
+				&skipped_trigger_cnt) != NO_ERROR)
     {
       print_log_msg (1, "\nError occurred during schema loading." "\nAborting current transaction...");
       msg_format = "Error occurred during schema loading." "Aborting current transaction...\n";
@@ -1961,6 +2067,10 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
     }
 
   print_log_msg (1, "Schema loading from %s finished.\n", args.schema_file.c_str ());
+  if (ldr_report_skipped_triggers (skipped_trigger_cnt))
+    {
+      *trigger_skipped = true;
+    }
 
   /* update catalog statistics */
   AU_SAVE_AND_DISABLE (au_save);
