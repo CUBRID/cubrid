@@ -43146,6 +43146,17 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
       xcache_unfix (thread_p, ent);
     }
 
+  if (list_id == NULL && ent != NULL)
+    {
+      /* CBRD-29020: no result for this snapshot: the store of the client's run was refused, or the lookup is, while
+       * a transaction older than a commit to a class of the subquery is active (qfile_is_list_cache_older_than_change
+       * ()), or a commit removed the entry since. This XASL holds the whole subquery, so run it here, as the plan
+       * without the cache would. Failing with ER_QPROC_RESULT_CACHE_INVALID made the client compile the statement
+       * again without the subquery cache, and that plan took the place of this one in the XASL cache for every
+       * session, after the older transaction ended too */
+      return qexec_execute_mainblock (thread_p, xasl, xasl_state, NULL);
+    }
+
   if (list_id == NULL)
     {
       xasl->status = XASL_FAILURE;
