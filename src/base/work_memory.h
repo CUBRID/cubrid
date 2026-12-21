@@ -43,6 +43,7 @@ typedef struct workmem_area
   bool registered;
   bool counted_in_auto;		/* true if acquire incremented active_workareas / granted_bytes */
   bool backed_by_heap;		/* true if operator allocates from db_private_alloc / query_ctx (already in untunable) */
+  bool fixed_grant;		/* true if grant backs a non-shrinkable buffer (e.g. sort internal_memory) */
   size_t floor_bytes;
   size_t op_max_bytes;
   size_t grant_bytes;		/* atomic: updated via CAS so shared workareas can check concurrently */

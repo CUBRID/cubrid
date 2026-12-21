@@ -4166,7 +4166,9 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
   }
 
   sort_param->internal_memory_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
+  er_stack_push ();
   sort_param->internal_memory = (char *) workmem_buf_alloc (&sort_param->wm_area, sort_param->internal_memory_bytes);
+  er_stack_pop ();
   if (sort_param->internal_memory == NULL)
     {
       sort_param->tot_buffers = 4;

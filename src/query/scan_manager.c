@@ -4001,11 +4001,8 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 	    }
 	  if (llsidp->hlsid.wm_area.registered)
 	    {
-	      size_t est_bytes = (size_t) llsidp->list_id->page_cnt * (size_t) DB_PAGESIZE;
-	      if (est_bytes == 0)
-		{
-		  est_bytes = (size_t) llsidp->list_id->tuple_cnt * 64;
-		}
+	      size_t est_bytes =
+		(size_t) qdata_hash_scan_heap_bytes (llsidp->list_id, llsidp->hlsid.hash_list_scan_type);
 	      (void) workmem_area_set_used (&llsidp->hlsid.wm_area, est_bytes);
 	    }
 	}
@@ -7677,8 +7674,8 @@ scan_bitmap_table::~scan_bitmap_table ()
     }
   else
     {
-      db_private_free_and_init (NULL, e);
-      db_private_free_and_init (NULL, b);
+      free_and_init (e);
+      free_and_init (b);
     }
 }
 
@@ -7695,11 +7692,12 @@ scan_bitmap_table::init (int entries, int buckets, struct rtmem_query_ctx *qctx_
     }
   else
     {
-      e = (scan_bitmap_entry *) db_private_alloc (NULL, e_bytes);
-      b = (std::uint16_t *) db_private_alloc (NULL, b_bytes);
+      e = (scan_bitmap_entry *) malloc (e_bytes);
+      b = (std::uint16_t *) malloc (b_bytes);
     }
   if (e == nullptr || b == nullptr)
     {
+      destroy ();
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, e_bytes);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
@@ -12541,11 +12539,7 @@ check_hash_list_scan (THREAD_ENTRY * thread_p, LLIST_SCAN_ID * llsidp, int *val_
   {
     workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
     size_t grant_bytes = workmem_area_acquire (&llsidp->hlsid.wm_area, true, 0, (size_t) mem_limit, acc);
-    if (grant_bytes == 0)
-      {
-	workmem_area_release (&llsidp->hlsid.wm_area);
-	return HASH_METH_NOT_USE;
-      }
+    /* With grant_bytes == 0, qdata_hash_scan_method selects HASH_METH_HASH_FILE (no work memory needed). */
     method = qdata_hash_scan_method (llsidp->list_id, (UINT64) grant_bytes);
     if (method == HASH_METH_NOT_USE || method == HASH_METH_HASH_FILE)
       {

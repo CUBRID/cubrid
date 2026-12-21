@@ -333,7 +333,7 @@ workmem_area_check_grant (workmem_area_t * area)
       return 0;
     }
   size_t cur = __atomic_load_n (&area->grant_bytes, __ATOMIC_RELAXED);
-  if (!area->counted_in_auto || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE)
+  if (!area->counted_in_auto || area->fixed_grant || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE)
       || workmem_get_policy () == WORKMEM_POLICY_MANUAL)
     {
       return cur;
@@ -506,6 +506,7 @@ workmem_area_release (workmem_area_t * area)
   area->account = NULL;
   area->counted_in_auto = false;
   area->backed_by_heap = false;
+  area->fixed_grant = false;
   area->registered = false;
   rtmem_account_unref (old_account);
   if (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)
@@ -536,6 +537,11 @@ workmem_buf_alloc (workmem_area_t * area, size_t size)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
       return NULL;
+    }
+  if (area != NULL && area->registered)
+    {
+      /* Fixed-size buffers cannot shrink after allocation, so lock grant_bytes against check_grant. */
+      area->fixed_grant = true;
     }
   (void) workmem_area_add_used (area, (int64_t) size);
   return ptr;

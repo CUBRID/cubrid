@@ -9354,7 +9354,9 @@ fold:
    * time (the scan's tables each had it as well).  A sub-partition of the second split is folded up to
    * QEXEC_GBY_MERGE_SORT_FACTOR budgets before it goes to the sort, so one table may reach that many, and with
    * workers merging each may at once: QEXEC_GBY_MERGE_SORT_FACTOR x workers x the budget at the worst */
-  budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
+  budget = (ctx != NULL && ctx->wm_area.registered)
+    ? (UINT64) MAX (workmem_area_check_grant (&ctx->wm_area), (size_t) 1)
+    : (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
   /* a group's memory: its first tuple, its key, its accumulators, the table's slots */
   bytes = (UINT64) (groups * (row_bytes + (double) qexec_gby_mtable_group_bytes (xasl->proc.buildlist.g_hkey_size,
 										 xasl->proc.buildlist.g_func_count)));
@@ -37169,15 +37171,16 @@ qexec_analytic_can_stream (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_st
 
   analytic_state->stream_waits = (group_keys != -1);
 
-  /* the waiting rows are intermediate aggregation state, which hash GROUP BY bounds with max_agg_hash_size before it
-   * goes to list files as well */
-  {
-    size_t op_max = (size_t) MIN (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) INT_MAX);
-    size_t floor_b = MIN (op_max, (size_t) DB_PAGESIZE);
-    workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-    size_t grant_b = workmem_area_acquire (&analytic_state->stream.wm_area, true, floor_b, op_max, acc);
-    analytic_state->stream.area_max = (int) MIN (grant_b, (size_t) INT_MAX);
-  }
+  if (analytic_state->stream_waits)
+    {
+      /* the waiting rows are intermediate aggregation state, which hash GROUP BY bounds with max_agg_hash_size before
+       * it goes to list files as well */
+      size_t op_max = (size_t) MIN (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) INT_MAX);
+      size_t floor_b = MIN (op_max, (size_t) DB_PAGESIZE);
+      workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+      size_t grant_b = workmem_area_acquire (&analytic_state->stream.wm_area, true, floor_b, op_max, acc);
+      analytic_state->stream.area_max = (int) MIN (grant_b, (size_t) INT_MAX);
+    }
 
   for (i = 0; i < analytic_state->func_count; i++)
     {
@@ -37190,6 +37193,7 @@ qexec_analytic_can_stream (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_st
   if (analytic_state->row_vals == NULL)
     {
       /* the existing path does not need it */
+      workmem_area_release (&analytic_state->stream.wm_area);
       analytic_state->stream_waits = false;
       return false;
     }
@@ -43258,7 +43262,8 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
       {
 	size_t floor_b = MIN (op_max, (size_t) (256 * 1024));
 	workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-	(void) workmem_area_acquire (&proc->agg_hash_context->wm_area, true, floor_b, op_max, acc);
+	/* Groups live in the slab's fixed heap (malloc), not rtmem untunable. */
+	(void) workmem_area_acquire (&proc->agg_hash_context->wm_area, false, floor_b, op_max, acc);
       }
   }
 

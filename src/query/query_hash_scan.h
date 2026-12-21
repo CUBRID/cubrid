@@ -133,6 +133,7 @@ struct hash_list_scan
   workmem_area_t wm_area;	/* tunable work memory reservation for hash list scan */
 };
 
+UINT64 qdata_hash_scan_heap_bytes (const QFILE_LIST_ID * list_id, HASH_METHOD method);
 HASH_METHOD qdata_hash_scan_method (const QFILE_LIST_ID * list_id, const UINT64 mem_limit);
 
 HASH_SCAN_KEY *qdata_alloc_hscan_key (THREAD_ENTRY * thread_p, int val_cnt, bool alloc_vals);

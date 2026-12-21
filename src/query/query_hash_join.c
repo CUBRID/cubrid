@@ -1293,12 +1293,14 @@ hjoin_s2_bloom_create (rtmem_query_ctx_t * qctx, int num_parts, UINT64 mem_limit
   HJOIN_S2_BLOOM *s2 = (HJOIN_S2_BLOOM *) hjoin_qctx_calloc (qctx, 1, sizeof (HJOIN_S2_BLOOM));
   if (s2 == NULL)
     {
+      er_clear ();
       return NULL;
     }
   s2->qctx = qctx;
   s2->words = (UINT64 *) hjoin_qctx_calloc (qctx, total_words, sizeof (UINT64));
   if (s2->words == NULL)
     {
+      er_clear ();
       hjoin_qctx_free (qctx, s2);
       return NULL;
     }
@@ -3405,6 +3407,41 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
   return err;
 }
 
+/* Current workarea grant: global_bound may have dropped since hjoin_build_start(). */
+static UINT64
+hjoin_cur_limit (HJOIN_BUILD_STATE * bs)
+{
+  if (bs->mem_limit == 0 || !bs->wm_area.registered)
+    {
+      return bs->mem_limit;
+    }
+  size_t g = workmem_area_check_grant (&bs->wm_area);
+  return (g > 0 && (UINT64) g < bs->mem_limit) ? (UINT64) g : bs->mem_limit;
+}
+
+static inline void
+hjoin_lane_check_wm_grant (HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane)
+{
+  if ((lane->retain_rows & 255ULL) == 0 && bs->wm_area.registered)
+    {
+      if (lane->retain_bytes != lane->wm_reported_bytes)
+	{
+	  int64_t delta = (int64_t) lane->retain_bytes - (int64_t) lane->wm_reported_bytes;
+	  lane->wm_reported_bytes = lane->retain_bytes;
+	  workmem_area_add_used_concurrent (&bs->wm_area, delta);
+	}
+      size_t cur_grant = workmem_area_check_grant (&bs->wm_area);
+      if (cur_grant > 0 && (UINT64) cur_grant < bs->mem_limit)
+	{
+	  UINT64 lane_lim = (UINT64) cur_grant / (UINT64) MAX (bs->num_lanes, 1);
+	  if (lane_lim < lane->lane_mem_limit)
+	    {
+	      lane->lane_mem_limit = lane_lim;
+	    }
+	}
+    }
+}
+
 static int
 hjoin_build_lane_ingest_rec (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane, UINT32 h32,
 			     UINT64 h64, const char *tpl, UINT32 tpl_size, bool is_serial, bool in_filter)
@@ -3425,24 +3462,7 @@ hjoin_build_lane_ingest_rec (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, hj
   size_t rec_len = hjoin_rec_total_bytes (tpl_size);
   if (lane->in_retain && lane->lane_mem_limit > 0)
     {
-      if ((lane->retain_rows & 255ULL) == 0 && bs->wm_area.registered)
-	{
-	  if (lane->retain_bytes != lane->wm_reported_bytes)
-	    {
-	      int64_t delta = (int64_t) lane->retain_bytes - (int64_t) lane->wm_reported_bytes;
-	      lane->wm_reported_bytes = lane->retain_bytes;
-	      workmem_area_add_used_concurrent (&bs->wm_area, delta);
-	    }
-	  size_t cur_grant = workmem_area_check_grant (&bs->wm_area);
-	  if (cur_grant > 0 && (UINT64) cur_grant < bs->mem_limit)
-	    {
-	      UINT64 lane_lim = (UINT64) cur_grant / (UINT64) MAX (bs->num_lanes, 1);
-	      if (lane_lim < lane->lane_mem_limit)
-		{
-		  lane->lane_mem_limit = lane_lim;
-		}
-	    }
-	}
+      hjoin_lane_check_wm_grant (bs, lane);
       size_t ht_est = (lane->dedup_ht != NULL) ? lane->dedup_ht->resident_bytes : ((lane->retain_rows + 1ULL) * 16ULL);
       if ((UINT64) lane->retain_bytes + (UINT64) rec_len + (UINT64) ht_est > lane->lane_mem_limit)
 	{
@@ -4064,6 +4084,7 @@ hjoin_build_link_ht0 (HJOIN_BUILD_STATE * bs, HJOIN_HT * ht, bool from_retain, s
 	  void *mem = hjoin_qctx_alloc (bs->qctx, sizeof (hjoin_ht0_build_task));
 	  if (mem == NULL)
 	    {
+	      er_clear ();
 	      break;
 	    }
 	  hjoin_ht0_build_task *task = placement_new (static_cast < hjoin_ht0_build_task * >(mem), &ctx, wm);
@@ -4180,7 +4201,8 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
     sizeof (HJOIN_HT) + nb * sizeof (uintptr_t) + (total_retain_rows / 4ULL) * sizeof (HJOIN_COLL_NODE);
 
   /* Case 1: Pure Retain Fast-Path (0 spills, 0 partition slot overhead, 0 tuple copy). */
-  if (!any_spilled && (bs->mem_limit == 0 || (UINT64) total_retain_bytes + (UINT64) est_ht_bytes <= bs->mem_limit))
+  UINT64 cur_lim = hjoin_cur_limit (bs);
+  if (!any_spilled && (cur_lim == 0 || (UINT64) total_retain_bytes + (UINT64) est_ht_bytes <= cur_lim))
     {
       if (bs->num_lanes == 1 && bs->lanes[0].dedup_ht != NULL)
 	{
@@ -4344,7 +4366,7 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
 /* *INDENT-ON* */
 
   UINT64 s2_bytes = (bs->s2_bloom != NULL) ? (UINT64) bs->s2_bloom->total_bytes : 0ULL;
-  UINT64 usable_m = (bs->mem_limit > s2_bytes) ? (bs->mem_limit - s2_bytes) : bs->mem_limit;
+  UINT64 usable_m = (cur_lim > s2_bytes) ? (cur_lim - s2_bytes) : cur_lim;
   UINT64 slot_alloc_sz = (UINT64) hjoin_slot_alloc_bytes (bs->bps);
   int probe_bps = bs->bps;
   while (probe_bps > 1 && (UINT64) total_non_empty * (UINT64) hjoin_slot_alloc_bytes (probe_bps) > usable_m / 2ULL)
@@ -4615,6 +4637,7 @@ typedef struct hjoin_px_build_worker HJOIN_PX_BUILD_WORKER;
 struct hjoin_px_build_worker
 {
   HJOIN_BUILD_STATE *shared;
+  rtmem_query_ctx_t *qctx;
   QUERY_ID query_id;
   int key_cnt;
   int col_cnt;
@@ -4826,6 +4849,7 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
     }
 
   w->shared = bs;
+  w->qctx = bs->qctx;
   w->query_id = query_id;
   w->key_cnt = bs->key_cnt;
   w->col_cnt = bs->col_cnt;
@@ -5587,6 +5611,10 @@ hjoin_batch_build_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR
 	    }
 
 	  size_t rec_len = hjoin_rec_total_bytes ((UINT32) tpl_size);
+	  if (is_serial && lane0->in_retain && lane0->lane_mem_limit > 0)
+	    {
+	      hjoin_lane_check_wm_grant (bs, lane0);
+	    }
 	  if (is_serial && !bs->dedup_keys && lane0->in_retain
 	      && (lane0->lane_mem_limit == 0
 		  || (UINT64) lane0->retain_bytes + (UINT64) rec_len + (lane0->retain_rows + 1ULL) * 16ULL
@@ -5784,6 +5812,7 @@ hjoin_px_build_workers_destroy (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER *
 	{
 	  continue;
 	}
+      rtmem_query_ctx_t *qctx = w->qctx;
       if (w->scatter != NULL)
 	{
 	  for (int l = 0; l < w->num_lanes; l++)
@@ -5791,12 +5820,12 @@ hjoin_px_build_workers_destroy (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER *
 	      hjoin_exch_batch_free (w->scatter[l]);
 	      w->scatter[l] = NULL;
 	    }
-	  hjoin_qctx_free (w->shared->qctx, w->scatter);
+	  hjoin_qctx_free (qctx, w->scatter);
 	  w->scatter = NULL;
 	}
       hjoin_rtf_destroy (w->w_rtf);
       w->w_rtf = NULL;
-      hjoin_qctx_free (w->shared->qctx, w->spill_tpl_buf);
+      hjoin_qctx_free (qctx, w->spill_tpl_buf);
       w->spill_tpl_buf = NULL;
       if (w->key_conv_buf != NULL)
 	{
@@ -5804,10 +5833,10 @@ hjoin_px_build_workers_destroy (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER *
 	    {
 	      pr_clear_value (&w->key_conv_buf[k]);
 	    }
-	  hjoin_qctx_free (w->shared->qctx, w->key_conv_buf);
+	  hjoin_qctx_free (qctx, w->key_conv_buf);
 	  w->key_conv_buf = NULL;
 	}
-      hjoin_qctx_free (w->shared->qctx, w);
+      hjoin_qctx_free (qctx, w);
       workers[i] = NULL;
     }
 }
@@ -8693,7 +8722,8 @@ private:
 	  }
 
 	const hjoin_p2_part & part = parts[idx];
-	UINT64 part_budget = (bs->mem_limit > 0) ? (bs->mem_limit / (UINT64) MAX (m_ctx->num_workers, 1)) : 0ULL;
+	UINT64 cur_lim = hjoin_cur_limit (bs);
+	UINT64 part_budget = (cur_lim > 0) ? (cur_lim / (UINT64) MAX (m_ctx->num_workers, 1)) : 0ULL;
 
 	if (part.build_part.total_tuples == 0)
 	  {
@@ -8753,6 +8783,11 @@ private:
 		stop = true;
 		break;
 	      }
+	    size_t local_ht_bytes = local_ht->resident_bytes;
+	    if (bs->wm_area.registered && local_ht_bytes > 0)
+	      {
+		workmem_area_add_used_concurrent (&bs->wm_area, (int64_t) local_ht_bytes);
+	      }
 	    rem_tuples = (rem_tuples >= local_ht->n_entries) ? (rem_tuples - local_ht->n_entries) : 0ULL;
 
 	    /* Allocate matched bitmap lazily only when actual HT memory exceeds part_budget and spills to >1 chunk. */
@@ -8765,6 +8800,10 @@ private:
 		  }
 		catch (const std::bad_alloc &)
 		  {
+		    if (bs->wm_area.registered && local_ht_bytes > 0)
+		      {
+			workmem_area_add_used_concurrent (&bs->wm_area, -((int64_t) local_ht_bytes));
+		      }
 		    hjoin_ht_destroy (local_ht);
 		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 			    (size_t) outer_data->total_tuples);
@@ -8779,6 +8818,10 @@ private:
 					 matched_bm.size (), inner_eof))
 	      {
 		stop = true;
+	      }
+	    if (bs->wm_area.registered && local_ht_bytes > 0)
+	      {
+		workmem_area_add_used_concurrent (&bs->wm_area, -((int64_t) local_ht_bytes));
 	      }
 	    hjoin_ht_destroy (local_ht);
 	  }
@@ -10227,11 +10270,16 @@ hjoin_p2_exec_chunked (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 
       HJOIN_HT *ht_p = NULL;
       bool track_matched = (part.reversed && ps->join_type != JOIN_INNER);
-      err = hjoin_p2_load_ht_chunk (thread_p, bs->qctx, &inner_scan, &lookahead, &inner_eof, rem_tuples, bs->mem_limit,
-				    track_matched, &ht_p);
+      err = hjoin_p2_load_ht_chunk (thread_p, bs->qctx, &inner_scan, &lookahead, &inner_eof, rem_tuples,
+				    hjoin_cur_limit (bs), track_matched, &ht_p);
       if (err != NO_ERROR)
 	{
 	  break;
+	}
+      size_t ht_bytes = ht_p->resident_bytes;
+      if (bs->wm_area.registered && ht_bytes > 0)
+	{
+	  workmem_area_add_used_concurrent (&bs->wm_area, (int64_t) ht_bytes);
 	}
       if (rem_tuples >= ht_p->n_entries)
 	{
@@ -10258,6 +10306,10 @@ hjoin_p2_exec_chunked (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 		    }
 		  catch (const std::bad_alloc &)
 		    {
+		      if (bs->wm_area.registered && ht_bytes > 0)
+			{
+			  workmem_area_add_used_concurrent (&bs->wm_area, -((int64_t) ht_bytes));
+			}
 		      hjoin_ht_destroy (ht_p);
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 			      p2_ctx->pages.size () * sizeof (std::vector<uint8_t>));
@@ -10277,6 +10329,10 @@ hjoin_p2_exec_chunked (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 		    }
 		  if (p2_matched == NULL)
 		    {
+		      if (bs->wm_area.registered && ht_bytes > 0)
+			{
+			  workmem_area_add_used_concurrent (&bs->wm_area, -((int64_t) ht_bytes));
+			}
 		      hjoin_ht_destroy (ht_p);
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bm_bytes);
 		      err = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -10314,6 +10370,10 @@ hjoin_p2_exec_chunked (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 	    }
 	}
 
+      if (bs->wm_area.registered && ht_bytes > 0)
+	{
+	  workmem_area_add_used_concurrent (&bs->wm_area, -((int64_t) ht_bytes));
+	}
       hjoin_ht_destroy (ht_p);
     }
 
@@ -10373,7 +10433,7 @@ hjoin_p2_repartition_and_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, 
   int f2 = 0;
   int bps2 = 1;
   size_t max_slots2 = 0;
-  hjoin_compute_fanout_and_bps (bs->mem_limit, eff_build->total_bytes, 1, &f2, &bps2, &max_slots2);
+  hjoin_compute_fanout_and_bps (hjoin_cur_limit (bs), eff_build->total_bytes, 1, &f2, &bps2, &max_slots2);
 
   HJOIN_SPILL_STORE d2_build;
   HJOIN_SPILL_STORE d2_probe;
@@ -10611,6 +10671,10 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
   bs->ht0 = NULL;
   hjoin_s2_bloom_destroy (bs->s2_bloom);
   bs->s2_bloom = NULL;
+  if (bs->wm_area.registered)
+    {
+      (void) workmem_area_set_used (&bs->wm_area, 0);
+    }
 
   /* Sweep any remaining probe exchange inboxes and flush all in-memory probe spill slots to disk. */
   if (ps->probe_exch != NULL)

@@ -330,7 +330,8 @@ sq_cache_initialize (XASL_NODE * xasl)
       return ER_FAILED;
     }
 
-  grant_bytes = workmem_area_acquire (&xasl->sq_cache->wm_area, true, 0, (size_t) max_subquery_cache_size, acc);
+  /* mht_create() allocates table/entry storage via malloc, not rtmem untunable. */
+  grant_bytes = workmem_area_acquire (&xasl->sq_cache->wm_area, false, 0, (size_t) max_subquery_cache_size, acc);
   sq_hm_entries = (int) (grant_bytes / SQ_CACHE_EXPECTED_ENTRY_SIZE);
   if (sq_hm_entries < 1)
     {
