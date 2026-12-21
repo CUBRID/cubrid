@@ -6466,8 +6466,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 
   if ((log_Gl.hdr.nxarv_num - (log_Gl.hdr.last_deleted_arv_num + 1)) > num_remove_arv_num)
     {
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_MAX_ARCHIVES_HAS_BEEN_EXCEEDED, 1, num_remove_arv_num);
-
       /* Remove the log archives at this point */
       first_arv_num_to_delete = log_Gl.hdr.last_deleted_arv_num + 1;
       last_arv_num_to_delete = log_Gl.hdr.nxarv_num - num_remove_arv_num;
@@ -6586,6 +6584,11 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
       last_arv_num_to_delete--;
       if (last_arv_num_to_delete >= first_arv_num_to_delete)
 	{
+	  /* only when archives go: the daemon also runs every remove_log_archive_interval_in_secs seconds, while a
+	   * protection may keep the archives over the limit for long */
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_MAX_ARCHIVES_HAS_BEEN_EXCEEDED, 1,
+		  num_remove_arv_num);
+
 	  log_Gl.hdr.last_deleted_arv_num = last_arv_num_to_delete;
 
 #if defined (SA_MODE)

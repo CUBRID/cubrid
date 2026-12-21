@@ -11252,7 +11252,8 @@ log_wakeup_remove_log_archive_daemon ()
 {
   if (log_Remove_log_archive_daemon)
     {
-      /* the daemon drops a wakeup that comes while it runs: the flag makes it run again */
+      /* the daemon drops a wakeup that comes while it runs: the flag makes it run again. with the interval 0 the flag
+       * also tells this wakeup from the timed one that only reads the parameter again */
       log_Remove_log_archive_has_been_requested = true;
       log_Remove_log_archive_daemon->wakeup ();
     }
@@ -11354,59 +11355,19 @@ log_checkpoint_execute (cubthread::entry & thread_ref)
 class log_remove_log_archive_daemon_task : public cubthread::entry_task
 {
   private:
-    using clock = std::chrono::system_clock;
+    // with the interval 0 the daemon wakes this often only to read the parameter again, so that a value changed
+    // while no archive is made takes effect
+    static constexpr int PARAM_RECHECK_SEC = 60;
 
-    bool m_is_timed_wait;
-    cubthread::delta_time m_period;
-    std::chrono::milliseconds m_param_period;
-    clock::time_point m_log_deleted_time;
-
-    void compute_period ()
+  public:
+    void get_remove_log_archives_interval (bool & is_timed_wait, cubthread::delta_time & period)
     {
-      // fetch remove log archives interval
       int remove_log_archives_interval_sec = prm_get_integer_value (PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL);
       assert (remove_log_archives_interval_sec >= 0);
 
-      // cache interval for later use
-      m_param_period = std::chrono::milliseconds (remove_log_archives_interval_sec * 1000);
-
-      if (m_param_period > std::chrono::milliseconds (0))
-	{
-	  m_is_timed_wait = true;
-	  clock::time_point now = clock::now ();
-
-	  // now - m_log_deleted_time: represents time elapsed since last log archive deletion
-	  if ((now - m_log_deleted_time) > m_param_period)
-	    {
-	      m_period = m_param_period;
-	    }
-	  else
-	    {
-	      m_period = m_param_period - (now - m_log_deleted_time);
-	    }
-	}
-      else
-	{
-	  // infinite wait
-	  m_is_timed_wait = false;
-	}
-    }
-
-  public:
-    log_remove_log_archive_daemon_task ()
-      : m_is_timed_wait (true)
-      , m_period (0)
-      , m_param_period (0)
-      , m_log_deleted_time ()
-    {
-      // initialize period
-      compute_period ();
-    }
-
-    void get_remove_log_archives_interval (bool & is_timed_wait, cubthread::delta_time & period)
-    {
-      period = m_period;
-      is_timed_wait = m_is_timed_wait;
+      is_timed_wait = true;
+      period = std::chrono::seconds (remove_log_archives_interval_sec > 0 ? remove_log_archives_interval_sec :
+				      PARAM_RECHECK_SEC);
     }
 
     void execute (cubthread::entry & thread_ref) override
@@ -11417,33 +11378,21 @@ class log_remove_log_archive_daemon_task : public cubthread::entry_task
 	  return;
 	}
 
-      // compute wait period based on configured interval
-      compute_period ();
+      if (prm_get_integer_value (PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL) == 0 && !log_Remove_log_archive_has_been_requested)
+	{
+	  // with the interval 0 archives are removed only when the daemon is woken: a new archive is made, or a
+	  // checkpoint releases archives
+	  return;
+	}
 
-      if (m_is_timed_wait)
+      // remove all unnecessary logs. a wakeup that came while this ran was dropped, and what it was for (a new
+      // archive, or archives that a checkpoint released) may come after the run read the log header: run again
+      do
 	{
-	  if (m_period != m_param_period)
-	    {
-	      // do not delete logs. wait more time
-	      return;
-	    }
-	  if (logpb_remove_archive_logs_exceed_limit (&thread_ref, 1) > 0)
-	    {
-	      // a log was deleted
-	      m_log_deleted_time = clock::now ();
-	    }
+	  log_Remove_log_archive_has_been_requested = false;
+	  logpb_remove_archive_logs_exceed_limit (&thread_ref, 0);
 	}
-      else
-	{
-	  // remove all unnecessary logs. a wakeup that came while this ran was dropped, and what it was for (a new
-	  // archive, or archives that a checkpoint released) may come after the run read the log header: run again
-	  do
-	    {
-	      log_Remove_log_archive_has_been_requested = false;
-	      logpb_remove_archive_logs_exceed_limit (&thread_ref, 0);
-	    }
-	  while (log_Remove_log_archive_has_been_requested);
-	}
+      while (log_Remove_log_archive_has_been_requested);
     }
 };
 #endif /* SERVER_MODE */
