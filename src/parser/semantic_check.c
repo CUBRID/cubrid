@@ -14759,6 +14759,11 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 
     case PT_TRUNCATE:
       pt_check_truncate (parser, node);
+      if (parser->flag.is_parsing_static_sql && !pt_has_error (parser))
+	{
+	  /* the text of a static SQL is kept as written (see pt_collect_static_sql_edits ()) */
+	  pt_collect_static_sql_edits (parser, node);
+	}
       break;
 
     case PT_KILL_STMT:
