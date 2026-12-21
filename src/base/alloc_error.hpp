@@ -31,8 +31,8 @@
  *   cubmem::catch_alloc_error (f)  calls f () and turns the allocation exceptions it throws into
  *                                  ER_OUT_OF_VIRTUAL_MEMORY. Use it around a throwing call in a function that returns
  *                                  an error code, and release what the function holds on the error path.
- *   cubmem::new_nothrow<T> (...)   creates T and returns NULL (with ER_OUT_OF_VIRTUAL_MEMORY set) instead of throwing
- *                                  or returning an unchecked NULL. Release the object with delete.
+ *   cubmem::new_nothrow<T> (ARG_FILE_LINE, ...) creates T and returns NULL (with ER_OUT_OF_VIRTUAL_MEMORY set) instead
+ *                                  of throwing or returning an unchecked NULL. Release the object with delete.
  *
  * Do not call a throwing operation while a page latch, a lock, a critical section or a mutex is held and rely on a
  * catch further up: C-style frames do not release those resources when an exception passes through them. Allocate
@@ -122,6 +122,8 @@ namespace cubmem
    * new_nothrow () - create an object without throwing an allocation failure
    *
    *   return    : the new object, or NULL with ER_OUT_OF_VIRTUAL_MEMORY set
+   *   file (in) : caller's source file name (pass ARG_FILE_LINE)
+   *   line (in) : caller's source line number
    *   args (in) : constructor arguments
    *
    * Uses the no-throw operator new, and catches an allocation failure that T's constructor throws (for example from a
@@ -129,7 +131,7 @@ namespace cubmem
    */
   template <typename T, typename... Args>
   T *
-  new_nothrow (Args &&... args)
+  new_nothrow (const char *file, int line, Args &&... args)
   {
     T *ptr = NULL;
 
@@ -149,7 +151,7 @@ namespace cubmem
 
     if (ptr == NULL)
       {
-	set_out_of_memory_error (sizeof (T), ARG_FILE_LINE);
+	set_out_of_memory_error (sizeof (T), file, line);
       }
     return ptr;
   }

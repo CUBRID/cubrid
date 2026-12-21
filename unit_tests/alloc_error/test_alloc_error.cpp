@@ -30,6 +30,7 @@
  * new_nothrow ():
  * - forwards the constructor arguments
  * - returns NULL with ER_OUT_OF_VIRTUAL_MEMORY when operator new fails or the constructor throws an allocation failure
+ * - reports the caller's location, not the header's
  * - lets other constructor exceptions through
  */
 
@@ -185,7 +186,7 @@ TEST_CASE ("catch_alloc_error reports the size that bad_block_alloc carries", "[
 TEST_CASE ("catch_alloc_error turns std::length_error into ER_OUT_OF_VIRTUAL_MEMORY", "[catch_alloc_error]")
 {
   reset_er_set ();
-  std::vector<char> v;
+  std::vector<int> v;
 
   int error = cubmem::catch_alloc_error ([&] { v.reserve (v.max_size () + 1); });
 
@@ -245,7 +246,7 @@ TEST_CASE ("new_nothrow forwards the constructor arguments", "[new_nothrow]")
   reset_er_set ();
   std::string s = "text";
 
-  constructed *obj = cubmem::new_nothrow<constructed> (7, std::move (s));
+  constructed *obj = cubmem::new_nothrow<constructed> (ARG_FILE_LINE, 7, std::move (s));
 
   REQUIRE (obj != NULL);
   REQUIRE (obj->a == 7);
@@ -258,7 +259,7 @@ TEST_CASE ("new_nothrow returns NULL with ER_OUT_OF_VIRTUAL_MEMORY when operator
 {
   reset_er_set ();
 
-  unallocatable *obj = cubmem::new_nothrow<unallocatable> ();
+  unallocatable *obj = cubmem::new_nothrow<unallocatable> (ARG_FILE_LINE);
 
   REQUIRE (obj == NULL);
   REQUIRE (last_er_set.count == 1);
@@ -270,20 +271,38 @@ TEST_CASE ("new_nothrow returns NULL when the constructor throws an allocation f
 {
   reset_er_set ();
 
-  REQUIRE (cubmem::new_nothrow<throwing_ctor> (0) == NULL);
+  REQUIRE (cubmem::new_nothrow<throwing_ctor> (ARG_FILE_LINE, 0) == NULL);
   REQUIRE (last_er_set.count == 1);
   REQUIRE (last_er_set.err_id == ER_OUT_OF_VIRTUAL_MEMORY);
   REQUIRE (last_er_set.size == sizeof (throwing_ctor));
 
   reset_er_set ();
-  REQUIRE (cubmem::new_nothrow<throwing_ctor> (1) == NULL);
+  REQUIRE (cubmem::new_nothrow<throwing_ctor> (ARG_FILE_LINE, 1) == NULL);
   REQUIRE (last_er_set.count == 1);
+}
+
+TEST_CASE ("new_nothrow reports the caller's location", "[new_nothrow]")
+{
+  reset_er_set ();
+
+  int line = __LINE__ + 1;
+  (void) cubmem::new_nothrow<unallocatable> (ARG_FILE_LINE);
+
+  REQUIRE (reported_from_this_file ());
+  REQUIRE (last_er_set.line == line);
+
+  reset_er_set ();
+  line = __LINE__ + 1;
+  (void) cubmem::new_nothrow<throwing_ctor> (ARG_FILE_LINE, 0);
+
+  REQUIRE (reported_from_this_file ());
+  REQUIRE (last_er_set.line == line);
 }
 
 TEST_CASE ("new_nothrow lets other constructor exceptions through", "[new_nothrow]")
 {
   reset_er_set ();
 
-  REQUIRE_THROWS_AS (cubmem::new_nothrow<throwing_ctor> (2), std::runtime_error);
+  REQUIRE_THROWS_AS (cubmem::new_nothrow<throwing_ctor> (ARG_FILE_LINE, 2), std::runtime_error);
   REQUIRE (last_er_set.count == 0);
 }

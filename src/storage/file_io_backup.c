@@ -2097,7 +2097,8 @@ fileio_start_backup_thread (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
       else
 	{
 	  // *INDENT-OFF*
-	  read_tasks[i] = cubmem::new_nothrow<cubthread::entry_callable_task> ([session_p] (cubthread::entry &thread_ref)
+	  read_tasks[i] = cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE,
+	    [session_p] (cubthread::entry &thread_ref)
 	    {
 	      fileio_read_backup_volume (&thread_ref, session_p);
 	    });
