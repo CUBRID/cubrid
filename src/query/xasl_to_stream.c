@@ -62,6 +62,11 @@ struct xts_visited_ptr
 };
 
 /* linear byte stream to store the given XASL tree */
+#if !defined(NDEBUG)
+/* CBRD-29142: the byte that fills a debug stream buffer where nothing was written */
+#define XTS_STREAM_POISON 0xDB
+#endif /* !NDEBUG */
+
 static char *xts_Stream_buffer = NULL;	/* pointer to the stream */
 static int xts_Stream_size = 0;	/* # of bytes allocated */
 static int xts_Free_offset_in_stream = 0;
@@ -9318,7 +9323,32 @@ xts_reserve_location_in_stream (int size)
 	  grow = xts_Stream_size / 2;
 	}
 
+      int old_size = xts_Stream_size;
+
       xts_Stream_size += grow;
+
+#if !defined(NDEBUG)
+      /* CBRD-29142: in a debug build the buffer always moves when it grows. The old buffer is poisoned before it is
+       * freed and the bytes not used yet are poisoned, so a pointer kept into the buffer across a growth, or a
+       * location reserved and never written, gives the same wrong stream on every run instead of only when realloc ()
+       * happens to move the buffer. */
+      char *new_buffer = (char *) malloc (xts_Stream_size);
+      if (new_buffer == NULL)
+	{
+	  /* the old buffer is kept and freed by the caller */
+	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
+	  return ER_FAILED;
+	}
+      if (xts_Stream_buffer != NULL)
+	{
+	  memcpy (new_buffer, xts_Stream_buffer, xts_Free_offset_in_stream);
+	  memset (xts_Stream_buffer, XTS_STREAM_POISON, old_size);
+	  free_and_init (xts_Stream_buffer);
+	}
+      memset (new_buffer + xts_Free_offset_in_stream, XTS_STREAM_POISON, xts_Stream_size - xts_Free_offset_in_stream);
+      xts_Stream_buffer = new_buffer;
+#else /* NDEBUG */
+      (void) old_size;
 
       if (xts_Stream_buffer == NULL)
 	{
@@ -9334,6 +9364,7 @@ xts_reserve_location_in_stream (int size)
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return ER_FAILED;
 	}
+#endif /* NDEBUG */
     }
 
 #if !defined(NDEBUG)
