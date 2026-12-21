@@ -171,14 +171,17 @@ env:
         echo "::warning::no node mirror at $2; fetching the whole history"
       fi
     }
-    # The build image's git predates merge-tree, so every job takes the merge job's commit from its bundle.
-    apply_merge() {
+    fetch_commit() {
       local i
       for i in 1 2 3 4 5; do
-        git -C "$1" fetch -q --no-tags "$6" "$3" && break
-        [ "$i" -lt 5 ] || { echo "::error::could not fetch $3 from $6"; return 1; }
+        git -C "$1" fetch -q --no-tags "$2" "$3" && return 0
+        [ "$i" -lt 5 ] || { echo "::error::could not fetch $3 from $2"; return 1; }
         sleep $((i * 10))
       done
+    }
+    # The build image's git predates merge-tree, so every job takes the merge job's commit from its bundle.
+    apply_merge() {
+      fetch_commit "$1" "$6" "$3" || return 1
       git -C "$1" fetch -q --no-tags "$5" refs/gha-ci/merge || { echo "::error::could not read $5"; return 1; }
       [ "$(git -C "$1" rev-parse FETCH_HEAD)" = "$4" ] || {
         echo "::error::$5 holds $(git -C "$1" rev-parse FETCH_HEAD), not $4"; return 1; }
@@ -1407,7 +1410,8 @@ jobs:
             fi
 
             rc=0
-            ENGINE_COMMIT="$engine" TC_BRANCH="$tc_branch" BRANCH_TESTCASES="$want" BRANCH_TESTTOOLS="$ctp_want" \
+            # develop's prepare_tc, as in the merge job: a testtools= branch can predate prepare_tc.
+            ENGINE_COMMIT="$engine" TC_BRANCH="$tc_branch" BRANCH_TESTCASES="$want" BRANCH_TESTTOOLS=develop \
               /entrypoint.sh checkout "$suite" | tee /tmp/checkout.out || rc=$?
             if [ "$rc" -eq 75 ]; then
               echo "::error::the $BASE TC pin table has no row for $ENGINE. A commit from before the table, or the table is stopped; see the TC pin workflow"
@@ -1429,8 +1433,13 @@ jobs:
             done_repos="$done_repos $repo"
           done
 
-          # After the testcases: each of their checkouts resets CTP to ctp_want.
+          # After the testcases: each of their checkouts resets CTP to develop.
           ctp="$WORKDIR/cubrid-testtools"
+          if [ "$ctp_want" != develop ]; then
+            fetch_commit "$ctp" "$CTP_REPO" "$ctp_want" || exit 1
+            git -C "$ctp" reset -q --hard FETCH_HEAD
+            git -C "$ctp" clean -q -df
+          fi
           if [ -n "$ctp_line" ]; then
             ck_parse "$ctp_line"
             if [ -n "$ck_ours" ]; then
