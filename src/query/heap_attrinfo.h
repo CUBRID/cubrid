@@ -113,8 +113,9 @@ struct heap_cache_attrinfo
   INT64 lazy_deferred;		/* slots marked HEAP_LAZY_ATTRVALUE (reads lazy could have skipped) */
   INT64 lazy_decoded;		/* those actually read on demand (reads it did not skip) */
   bool lazy_disabled;		/* true: read predicate columns eagerly - nothing to defer, or not worth it */
-  RECDES fetch_copy;		/* a peeked record copied before its representation was fetched; the values read with
-				 * it point into it until the next such copy (heap_attrinfo_recache_record ()) */
+  RECDES fetch_copy;		/* a peeked record copied before its representation was read from the class record (a
+				 * cache miss); the values read with it point into it until the next such copy
+				 * (heap_attrinfo_recache_record ()) */
 };
 
 extern DB_VALUE *heap_attrvalue_peek_lazy (HEAP_ATTRVALUE * slot, HEAP_CACHE_ATTRINFO * attr_info);

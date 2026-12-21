@@ -229,8 +229,11 @@ struct eb_repr
   int fixed_length;
   EB_LOC *cols;			/* the plan's columns, in their order */
   EB_LOC *keys;			/* the plan's keys, in their order */
-  OR_CLASSREP *rep;		/* a learned representation, held in the representation cache until the plan is freed,
-				 * so reading a record of it never fetches it (NULL for entry 0, the attribute caches' last) */
+  /* a learned representation, held in the representation cache until the plan is freed (NULL for entry 0, the
+   * attribute caches' last).  The class's cache entry keeps every representation it read while the attribute caches'
+   * last_classrepr fixes it; the hold matters when that one got no entry (the cache was full as the scan started), so
+   * that the entry is not given to another class between reads and reading a collected row never fetches */
+  OR_CLASSREP *rep;
   int idx_incache;
 };
 
