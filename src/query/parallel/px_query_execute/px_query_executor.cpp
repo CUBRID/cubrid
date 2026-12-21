@@ -40,6 +40,7 @@ namespace parallel_query_execute
   query_executor::query_executor (THREAD_ENTRY *root_thread_p, worker_manager *worker_manager_p, int parallelism,
 				  int estimated_jobs, bool on_trace, xasl_state *xasl_state)
     :m_root_thread_p (root_thread_p),
+     m_rtmem_account (rtmem_heap_get_account (root_thread_p->private_heap_id)),
      m_worker_manager_p (worker_manager_p),
      m_job_execution_queue (new queue (estimated_jobs)),
      m_wake_event_p (new wake_event ()),
@@ -64,6 +65,7 @@ namespace parallel_query_execute
 
   query_executor::query_executor (query_executor *parent_executor_p)
     :m_root_thread_p (parent_executor_p->m_root_thread_p),
+     m_rtmem_account (parent_executor_p->m_rtmem_account),
      m_worker_manager_p (parent_executor_p->m_worker_manager_p),
      m_job_execution_queue (parent_executor_p->m_job_execution_queue),
      m_wake_event_p (parent_executor_p->m_wake_event_p),
@@ -168,8 +170,8 @@ namespace parallel_query_execute
     /* 2. if no task is running, create a new task */
     if (!*m_is_task_running_p)
       {
-	task *new_task = new task (m_root_thread_p, m_job_execution_queue, m_wake_event_p, m_error_messages_p,
-				   m_interrupt_p, m_worker_manager_p);
+	task *new_task = new task (m_root_thread_p, m_rtmem_account, m_job_execution_queue, m_wake_event_p,
+				   m_error_messages_p, m_interrupt_p, m_worker_manager_p);
 	*m_is_task_running_p = true;
 	m_worker_manager_p->push_task (new_task);
       }
@@ -181,8 +183,8 @@ namespace parallel_query_execute
 	 * queue and run this stale job concurrently on the calling thread */
 	m_has_job = false;
 	m_job = job ();
-	err_code = execute_job_internal (thread_p, m_root_thread_p, j.m_xasl, j.m_xasl_state, m_error_messages_p,
-					 m_interrupt_p, j.m_join_context, j.m_trace_context);
+	err_code = execute_job_internal (thread_p, m_root_thread_p, m_rtmem_account, j.m_xasl, j.m_xasl_state,
+					 m_error_messages_p, m_interrupt_p, j.m_join_context, j.m_trace_context);
       }
 
     /* 4. until every job of this executor ended, run any queued job of the statement; when the queue is
@@ -192,8 +194,8 @@ namespace parallel_query_execute
       {
 	if (m_job_execution_queue->try_pop (j))
 	  {
-	    err_code = execute_job_internal (thread_p, m_root_thread_p, j.m_xasl, j.m_xasl_state, m_error_messages_p,
-					     m_interrupt_p, j.m_join_context, j.m_trace_context);
+	    err_code = execute_job_internal (thread_p, m_root_thread_p, m_rtmem_account, j.m_xasl, j.m_xasl_state,
+					     m_error_messages_p, m_interrupt_p, j.m_join_context, j.m_trace_context);
 	    continue;
 	  }
 	std::uint64_t seen_epoch = m_wake_event_p->get_epoch();

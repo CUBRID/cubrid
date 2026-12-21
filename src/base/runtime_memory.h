@@ -174,6 +174,9 @@ extern void *rtmem_alloc (UINTPTR heap_id, size_t size);
 extern void *rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size);
 /* Returns true if ptr was freed from a thread-local heap (for optdebug rc_track), false otherwise. */
 extern bool rtmem_free (UINTPTR heap_id, void *ptr);
+#if !defined (NDEBUG)
+extern bool rtmem_ptr_is_thread_local (UINTPTR heap_id, const void *ptr);
+#endif
 
 /* Bump-allocated subheap backed by the caller thread's runtime heap (for arena-style obstack callers). */
 extern rtmem_subheap_t *rtmem_subheap_create (size_t chunk_size);

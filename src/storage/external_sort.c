@@ -204,6 +204,7 @@ struct sort_param
   PX_STATUS px_status;
   int px_result_file_idx;
   THREAD_ENTRY *px_orig_thread_p;
+  rtmem_query_account_t *px_rtmem_account;
   SORT_PARALLEL_TYPE px_type;
   SORT_PARAM *ori_sort_param;
   int px_parallel_num;
@@ -4347,8 +4348,8 @@ sort_listfile_execute (cubthread::entry & thread_ref, SORT_PARAM * sort_param)
   THREAD_ENTRY *thread_p = &thread_ref;
   bool is_worker = (&thread_ref != sort_param->px_orig_thread_p);
   rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				is_worker ? rtmem_heap_get_account (sort_param->px_orig_thread_p->private_heap_id)
-				: nullptr, nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
+				is_worker ? sort_param->px_rtmem_account : nullptr,
+				nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   PX_STATUS px_status;
 
   thread_p->push_resource_tracks ();
@@ -7800,6 +7801,7 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
       /* Copy the parent's thread_p. */
       px_sort_param[i].px_orig_thread_p =
 	thread_p->m_px_orig_thread_entry ? thread_p->m_px_orig_thread_entry : thread_p;
+      px_sort_param[i].px_rtmem_account = rtmem_heap_get_account (thread_p->private_heap_id);
       px_sort_param[i].ori_sort_param = sort_param;
       px_sort_param[i].main_error_context = &cuberr::context::get_thread_local_context ();
     }
@@ -8114,7 +8116,7 @@ sort_merge_nruns_queue_cb (cubthread::entry & thread_ref, SORT_PARAM * ctx, SORT
 
   bool is_worker = (&thread_ref != ctx->px_orig_thread_p);
   rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				is_worker ? rtmem_heap_get_account (ctx->px_orig_thread_p->private_heap_id) : nullptr,
+				is_worker ? ctx->px_rtmem_account : nullptr,
 				nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   thread_ref.tran_index = ctx->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = ctx->px_orig_thread_p;
@@ -8463,8 +8465,8 @@ sort_put_result_for_parallel (cubthread::entry & thread_ref, SORT_PARAM * sort_p
 
   bool is_worker = (&thread_ref != sort_param->px_orig_thread_p);
   rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				is_worker ? rtmem_heap_get_account (sort_param->px_orig_thread_p->private_heap_id)
-				: nullptr, nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
+				is_worker ? sort_param->px_rtmem_account : nullptr,
+				nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
   thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;

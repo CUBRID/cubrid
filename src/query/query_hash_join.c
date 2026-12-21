@@ -63,6 +63,7 @@
 
 #if defined (SERVER_MODE)
 #include "partition_sr.h"
+#include "thread_manager.hpp"
 #include "px_interrupt.hpp"
 #include "px_parallel.hpp"
 #include "px_scan_pre_execution_info.hpp"
@@ -7882,6 +7883,11 @@ class hjoin_p2_worker_task : public cubthread::entry_task
 public:
   hjoin_p2_worker_task (THREAD_ENTRY * parent_thread_p, hjoin_p2_px_ctx * ctx)
     : m_parent_thread_p (parent_thread_p),
+      m_rtmem_account ((ctx->query_entry != nullptr && ctx->query_entry->qctx != nullptr)
+		       ? rtmem_qctx_get_account (ctx->query_entry->qctx)
+		       : rtmem_heap_get_account ((thread_get_thread_entry_info () != nullptr)
+						 ? thread_get_thread_entry_info ()->private_heap_id
+						 : parent_thread_p->private_heap_id)),
       m_ctx (ctx),
       m_xasl_tree (nullptr),
       m_xasl (nullptr),
@@ -7934,7 +7940,7 @@ public:
     bool is_worker = (&thread_ref != m_parent_thread_p);
     rtmem_query_ctx_t *qctx = (m_ctx->query_entry != nullptr) ? m_ctx->query_entry->qctx : nullptr;
     rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				  is_worker ? rtmem_heap_get_account (m_parent_thread_p->private_heap_id) : nullptr,
+				  is_worker ? m_rtmem_account : nullptr,
 				  is_worker ? qctx : nullptr,
 				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
 
@@ -9161,6 +9167,7 @@ private:
   }
 
   THREAD_ENTRY *m_parent_thread_p;
+  rtmem_query_account_t *m_rtmem_account;
   hjoin_p2_px_ctx *m_ctx;
   XASL_NODE *m_xasl_tree;
   XASL_NODE *m_xasl;
@@ -11042,7 +11049,13 @@ class hjoin_exch_worker_task : public cubthread::entry_task
 {
 public:
   hjoin_exch_worker_task (THREAD_ENTRY * parent_thread_p, hjoin_px_exchange * exch)
-    : m_parent_thread_p (parent_thread_p), m_exch (exch), m_xasl_tree (nullptr), m_xasl (nullptr),
+    : m_parent_thread_p (parent_thread_p),
+      m_rtmem_account ((exch->query_entry != nullptr && exch->query_entry->qctx != nullptr)
+		       ? rtmem_qctx_get_account (exch->query_entry->qctx)
+		       : rtmem_heap_get_account ((thread_get_thread_entry_info () != nullptr)
+						 ? thread_get_thread_entry_info ()->private_heap_id
+						 : parent_thread_p->private_heap_id)),
+      m_exch (exch), m_xasl_tree (nullptr), m_xasl (nullptr),
       m_dist_xasl (nullptr), m_xasl_unpack_info (nullptr), m_xasl_cache_entry (nullptr), m_xasl_clone ({}),
       m_xasl_state (nullptr), m_vd (nullptr), m_scan_func_ptr (nullptr), m_handlers_initialized (false)
   {
@@ -11061,7 +11074,7 @@ public:
     bool is_worker = (&thread_ref != m_parent_thread_p);
     rtmem_query_ctx_t *qctx = (m_exch->query_entry != nullptr) ? m_exch->query_entry->qctx : nullptr;
     rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				  is_worker ? rtmem_heap_get_account (m_parent_thread_p->private_heap_id) : nullptr,
+				  is_worker ? m_rtmem_account : nullptr,
 				  is_worker ? qctx : nullptr,
 				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
 
@@ -11465,6 +11478,7 @@ private:
   }
 
   THREAD_ENTRY *m_parent_thread_p;
+  rtmem_query_account_t *m_rtmem_account;
   hjoin_px_exchange *m_exch;
   XASL_NODE *m_xasl_tree;
   XASL_NODE *m_xasl;

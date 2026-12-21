@@ -49,6 +49,11 @@ namespace parallel_query
 	return m_main_thread_ref;
       }
 
+      inline rtmem_query_account_t *get_rtmem_account () const noexcept
+      {
+	return m_rtmem_account;
+      }
+
       void push_task (cubthread::entry_task *task);
       void end_task ();
       void join ();
@@ -69,6 +74,7 @@ namespace parallel_query
 
       cubthread::entry &m_main_thread_ref;
       cuberr::context &m_main_error_context;
+      rtmem_query_account_t *m_rtmem_account;
 
       std::condition_variable m_all_tasks_done_cv;
       std::mutex m_active_tasks_mutex;
@@ -89,7 +95,7 @@ namespace parallel_query
 	, m_prev_orig_thread_entry (thread_ref.m_px_orig_thread_entry)
 	, m_mem_guard ((&thread_ref != &task_manager.get_main_thread_ref ()) ? thread_ref.private_heap_id : 0,
 		       (&thread_ref != &task_manager.get_main_thread_ref ())
-		       ? rtmem_heap_get_account (task_manager.get_main_thread_ref ().private_heap_id)
+		       ? task_manager.get_rtmem_account ()
 		       : nullptr,
 		       nullptr,
 		       (&thread_ref != &task_manager.get_main_thread_ref ())

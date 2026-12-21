@@ -36,9 +36,11 @@
 
 namespace parallel_query_execute
 {
-  task::task (THREAD_ENTRY *parent_thread_p, queue *job_execution_queue_p, wake_event *wake_event_p,
-	      err_messages_with_lock *error_messages_p, interrupt *interrupt_p, worker_manager *worker_manager_p)
-    :m_args (parent_thread_p, job_execution_queue_p, wake_event_p, error_messages_p, interrupt_p, worker_manager_p)
+  task::task (THREAD_ENTRY *parent_thread_p, rtmem_query_account_t *rtmem_account, queue *job_execution_queue_p,
+	      wake_event *wake_event_p, err_messages_with_lock *error_messages_p, interrupt *interrupt_p,
+	      worker_manager *worker_manager_p)
+    :m_args (parent_thread_p, rtmem_account, job_execution_queue_p, wake_event_p, error_messages_p, interrupt_p,
+	     worker_manager_p)
   {
   }
   task::~task()
@@ -88,7 +90,8 @@ namespace parallel_query_execute
   int task::execute_job (cubthread::entry &thread_ref, job &job)
   {
     int err_code = NO_ERROR;
-    err_code = parallel_query_execute::execute_job_internal (&thread_ref, m_args.m_parent_thread_p, job.m_xasl,
+    err_code = parallel_query_execute::execute_job_internal (&thread_ref, m_args.m_parent_thread_p,
+	       m_args.m_rtmem_account, job.m_xasl,
 	       job.m_xasl_state,
 	       m_args.m_error_messages_p, m_args.m_interrupt_p, job.m_join_context, job.m_trace_context);
     return err_code;
@@ -98,7 +101,8 @@ namespace parallel_query_execute
   {
   }
 
-  int execute_job_internal (THREAD_ENTRY *cur_thread_p, THREAD_ENTRY *parent_thread_p, XASL_NODE *xasl,
+  int execute_job_internal (THREAD_ENTRY *cur_thread_p, THREAD_ENTRY *parent_thread_p,
+			    rtmem_query_account_t *rtmem_account, XASL_NODE *xasl,
 			    XASL_STATE *xasl_state, err_messages_with_lock *error_messages_p,
 			    interrupt *interrupt_p, join_context *join_context_p, trace_context *trace_context_p)
   {
@@ -136,8 +140,7 @@ namespace parallel_query_execute
     is_on_root_thread = cur_thread_p == parent_thread_p;
     is_outer_worker = !is_on_root_thread && px_orig_thread_entry == nullptr;
     rtmem_worker_guard mem_guard ((!is_on_root_thread) ? cur_thread_p->private_heap_id : 0,
-				  (!is_on_root_thread) ? rtmem_heap_get_account (parent_thread_p->private_heap_id)
-				  : nullptr,
+				  (!is_on_root_thread) ? rtmem_account : nullptr,
 				  nullptr, is_outer_worker);
     new_xasl_state = qexec_deep_copy_xasl_state (cur_thread_p, xasl_state);
     if (new_xasl_state == nullptr && er_errid () == NO_ERROR)

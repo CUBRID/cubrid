@@ -61,7 +61,7 @@ namespace parallel_scan
     bool is_worker = (&thread_ref != m_parent_thread_p);
     rtmem_query_ctx_t *qctx = (m_query_entry != nullptr) ? m_query_entry->qctx : nullptr;
     rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				  is_worker ? rtmem_heap_get_account (m_parent_thread_p->private_heap_id) : nullptr,
+				  is_worker ? m_rtmem_account : nullptr,
 				  is_worker ? qctx : nullptr,
 				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
     err_code = initialize (thread_ref);

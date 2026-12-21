@@ -312,6 +312,23 @@ rtmem_sys_qctx_remove_ptr (void *ptr)
   pthread_mutex_unlock (&g_sys_qctx_lock);
   return NULL;
 }
+
+static bool
+rtmem_sys_qctx_contains_ptr (const void *ptr)
+{
+  size_t b = rtmem_sys_hash (ptr);
+  pthread_mutex_lock (&g_sys_qctx_lock);
+  for (rtmem_sys_node_t * n = g_sys_qctx_buckets[b]; n != NULL; n = n->next)
+    {
+      if (n->ptr == ptr)
+	{
+	  pthread_mutex_unlock (&g_sys_qctx_lock);
+	  return true;
+	}
+    }
+  pthread_mutex_unlock (&g_sys_qctx_lock);
+  return false;
+}
 #endif /* !NDEBUG */
 
 struct alignas (64) rtmem_query_ctx
@@ -3058,9 +3075,13 @@ rtmem_heap_bind_account (UINTPTR heap_id, rtmem_query_account_t * account)
 rtmem_query_account_t *
 rtmem_heap_get_account (UINTPTR heap_id)
 {
-  if (heap_id <= RTMEM_SYS_MALLOC_ID || rtmem_is_qctx_heap_id (heap_id))
+  if (heap_id <= RTMEM_SYS_MALLOC_ID)
     {
       return NULL;
+    }
+  if (rtmem_is_qctx_heap_id (heap_id))
+    {
+      return rtmem_heap_id_to_qctx (heap_id)->account;
     }
   return ((rtmem_heap_t *) heap_id)->account;
 }
@@ -4271,6 +4292,24 @@ rtmem_free (UINTPTR heap_id, void *ptr)
   return rtmem_free_slow (heap_id, ptr);
 }
 
+#if !defined (NDEBUG)
+bool
+rtmem_ptr_is_thread_local (UINTPTR heap_id, const void *ptr)
+{
+  if (ptr == NULL || heap_id == 0)
+    {
+      return false;
+    }
+  if (heap_id == RTMEM_SYS_MALLOC_ID
+      || (rtmem_is_qctx_heap_id (heap_id) && rtmem_heap_id_to_qctx (heap_id)->use_sys_malloc))
+    {
+      return !rtmem_sys_qctx_contains_ptr (ptr);
+    }
+  rtmem_extent_meta_t *meta = rtmem_side_table_lookup (ptr);
+  return (meta != NULL && meta->qctx_shard == NULL);
+}
+#endif /* !NDEBUG */
+
 void *
 rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
 {
@@ -4357,7 +4396,16 @@ rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
 	}
     }
 
-  void *new_ptr = rtmem_alloc (heap_id, new_size);
+  void *new_ptr;
+  if (meta->qctx_shard != NULL)
+    {
+      new_ptr = rtmem_qctx_alloc (meta->qctx_shard->qctx, new_size);
+    }
+  else
+    {
+      UINTPTR origin_heap_id = (meta->owner_heap != NULL) ? (UINTPTR) meta->owner_heap : heap_id;
+      new_ptr = rtmem_alloc (origin_heap_id, new_size);
+    }
   if (new_ptr == NULL)
     {
       return NULL;

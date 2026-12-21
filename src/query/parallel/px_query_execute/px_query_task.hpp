@@ -25,6 +25,7 @@
 #include "thread_entry_task.hpp"
 #include "px_query_executor.hpp"
 #include "px_worker_manager.hpp"
+#include "runtime_memory.h"
 
 struct xasl_state;
 
@@ -38,14 +39,17 @@ namespace parallel_query_execute
       using err_messages_with_lock = parallel_query::err_messages_with_lock;
     public:
       THREAD_ENTRY *m_parent_thread_p;
+      rtmem_query_account_t *m_rtmem_account;
       queue *m_job_execution_queue_p;
       wake_event *m_wake_event_p;
       err_messages_with_lock *m_error_messages_p;
       interrupt *m_interrupt_p;
       worker_manager *m_worker_manager_p;
-      task_args (THREAD_ENTRY *parent_thread_p, queue *job_execution_queue_p, wake_event *wake_event_p,
-		 err_messages_with_lock *error_messages_p, interrupt *interrupt_p, worker_manager *worker_manager_p)
+      task_args (THREAD_ENTRY *parent_thread_p, rtmem_query_account_t *rtmem_account, queue *job_execution_queue_p,
+		 wake_event *wake_event_p, err_messages_with_lock *error_messages_p, interrupt *interrupt_p,
+		 worker_manager *worker_manager_p)
 	:m_parent_thread_p (parent_thread_p),
+	 m_rtmem_account (rtmem_account),
 	 m_job_execution_queue_p (job_execution_queue_p),
 	 m_wake_event_p (wake_event_p),
 	 m_error_messages_p (error_messages_p),
@@ -64,8 +68,9 @@ namespace parallel_query_execute
       using worker_manager = parallel_query::worker_manager;
       using err_messages_with_lock = parallel_query::err_messages_with_lock;
     public:
-      task (THREAD_ENTRY *parent_thread_p, queue *job_execution_queue_p, wake_event *wake_event_p,
-	    err_messages_with_lock *error_messages_p, interrupt *interrupt_p, worker_manager *worker_manager_p);
+      task (THREAD_ENTRY *parent_thread_p, rtmem_query_account_t *rtmem_account, queue *job_execution_queue_p,
+	    wake_event *wake_event_p, err_messages_with_lock *error_messages_p, interrupt *interrupt_p,
+	    worker_manager *worker_manager_p);
       ~task();
       virtual void execute (cubthread::entry &thread_ref) override;
       virtual void retire () override;
@@ -80,7 +85,8 @@ namespace parallel_query_execute
   using interrupt = parallel_query::interrupt;
   using err_messages_with_lock = parallel_query::err_messages_with_lock;
 
-  int execute_job_internal (THREAD_ENTRY *cur_thread_p, THREAD_ENTRY *parent_thread_p, XASL_NODE *xasl,
+  int execute_job_internal (THREAD_ENTRY *cur_thread_p, THREAD_ENTRY *parent_thread_p,
+			    rtmem_query_account_t *rtmem_account, XASL_NODE *xasl,
 			    XASL_STATE *xasl_state, err_messages_with_lock *error_messages_p, interrupt *interrupt_p, join_context *join_context_p,
 			    trace_context *trace_context_p);
 }

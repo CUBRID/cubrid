@@ -631,6 +631,14 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 
   heap_id = db_private_get_heapid_from_thread (thrd);
 
+#if !defined (NDEBUG)
+  bool tracked = false;
+  if (rc_track && heap_id != 0)
+    {
+      tracked = (ptr != NULL) ? rtmem_ptr_is_thread_local (heap_id, ptr) : !rtmem_is_qctx_heap_id (heap_id);
+    }
+#endif /* !NDEBUG */
+
   if (heap_id)
     {
       new_ptr = rtmem_realloc (heap_id, ptr, size);
@@ -645,7 +653,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
     }
 
 #if !defined (NDEBUG)
-  if (rc_track && heap_id != 0 && !rtmem_is_qctx_heap_id (heap_id) && new_ptr != ptr)
+  if (tracked && new_ptr != NULL && new_ptr != ptr)
     {
       /* remove old pointer from track meter */
       if (ptr != NULL)
@@ -653,10 +661,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 	  thread_get_thread_entry_info ()->get_alloc_tracker ().decrement (ptr);
 	}
       /* add new pointer to track meter */
-      if (new_ptr != NULL)
-	{
-	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (caller_file, caller_line, new_ptr);
-	}
+      thread_get_thread_entry_info ()->get_alloc_tracker ().increment (caller_file, caller_line, new_ptr);
     }
 #endif /* !NDEBUG */
 
