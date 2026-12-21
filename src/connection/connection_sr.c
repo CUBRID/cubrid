@@ -1385,7 +1385,8 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
  *                                       (or to a sessionless tran_index fallback) under the active conn lock
  */
 int
-css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index, int wait_time)
+css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index,
+				   int wait_time)
 {
   CSS_CONN_ENTRY *conn = NULL;
   int error = ER_FAILED;
