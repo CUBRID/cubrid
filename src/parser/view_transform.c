@@ -32,6 +32,7 @@
 #include "semantic_check.h"
 #include "optimizer.h"
 #include "execute_schema.h"
+#include "jsp_cl.h"
 
 #include "dbi.h"
 #include "object_accessor.h"
@@ -156,6 +157,14 @@ typedef struct mq_subquery_count
   int all;			/* subqueries found */
   int correlated;		/* those with a correlation level */
 } MQ_SUBQUERY_COUNT;
+
+typedef struct mq_cte_ref_info
+{
+  PT_NODE *cte;			/* CTE to look for */
+  PT_NODE *specs;		/* pointers to the specs referring to the CTE */
+  PT_NODE *referenced_attrs;	/* attributes of the CTE that are referenced */
+  bool is_removable;		/* cleared when the select list of the CTE cannot be removed */
+} MQ_CTE_REF_INFO;
 
 static unsigned int top_cycle = 0;
 static DB_OBJECT *cycle_buffer[MAX_CYCLE];
@@ -537,6 +546,10 @@ static PT_NODE *mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void
 static PT_NODE *mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static void mq_check_cte_inline_or_materialize (PARSER_CONTEXT * parser, PT_NODE * node);
+static PT_NODE *mq_check_removable_expr_for_cte (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
+						 int *continue_walk);
+static PT_NODE *mq_get_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static void mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * cte);
 /*
  * mq_is_outer_join_spec () - determine if a spec is outer joined in a spec list
  *  returns: boolean
@@ -7939,6 +7952,7 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 {
   PT_NODE **with_clause = NULL;
   PT_NODE *cte_definition_list, *curr, *next;
+  int i;
 
   switch (node->node_type)
     {
@@ -7982,7 +7996,7 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
   curr = cte_definition_list;
   while (curr)
     {
-      if (curr->info.cte.recursive_part == NULL && !(curr->info.cte.is_materialized))
+      if (!(curr->info.cte.is_materialized))
 	{
 	  next = curr->next;
 	  cte_definition_list = pt_remove_from_list (parser, curr, cte_definition_list);
@@ -7995,6 +8009,18 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
   if (cte_definition_list != NULL)
     {
       (*with_clause)->info.with_clause.cte_definition_list = cte_definition_list;
+
+      /* remove unnecessary select list of the CTEs. A CTE is referenced by the CTEs after it, so the last one first. */
+      for (i = pt_length_of_list (cte_definition_list) - 1; i >= 0; i--)
+	{
+	  curr = pt_get_node_from_list (cte_definition_list, i);
+	  mq_remove_select_list_for_cte (parser, node, curr);
+	  if (!(curr->info.cte.is_materialized))
+	    {
+	      cte_definition_list = pt_remove_from_list (parser, curr, cte_definition_list);
+	      (*with_clause)->info.with_clause.cte_definition_list = cte_definition_list;
+	    }
+	}
     }
   else
     {
@@ -8023,15 +8049,9 @@ mq_check_cte_inline_or_materialize (PARSER_CONTEXT * parser, PT_NODE * node)
 
   for (cte = node->info.with_clause.cte_definition_list; cte; cte = cte->next)
     {
-      if (node->info.with_clause.recursive != 0)
+      if (node->info.with_clause.recursive != 0 || cte->info.cte.recursive_part != NULL)
 	{
-	  /* if WITH RECURSIVE clause is used, CTE is always materialized */
-	  cte->info.cte.is_materialized = true;
-	  continue;
-	}
-      else if (cte->info.cte.recursive_part != NULL)
-	{
-	  /* recursive CTE is always materialized when referenced at least once */
+	  /* CTE of WITH RECURSIVE clause or recursive CTE is always materialized when referenced at least once */
 	  cte->info.cte.is_materialized = (cte->info.cte.referenced_count >= 1);
 	  continue;
 	}
@@ -8065,7 +8085,8 @@ mq_check_cte_inline_or_materialize (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else
 	{
-	  cte->info.cte.is_materialized = true;
+	  /* materialize CTE if it is referenced at least once. */
+	  cte->info.cte.is_materialized = (cte->info.cte.referenced_count >= 1);
 	}
     }
 }
@@ -8101,6 +8122,12 @@ mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
 	  assert (node_pointer->node_type == PT_CTE);
 
+	  if (node_pointer == (PT_NODE *) arg)
+	    {
+	      /* a recursive CTE referring to itself */
+	      break;
+	    }
+
 	  // count the references of indirectly referenced cte to prevent them from being removed or rewritten as inline views.
 	  // cte with reference count less than 2 are rewritten as inline views or removed, so we need to count indirect references.
 	  // e.g.
@@ -8109,8 +8136,14 @@ mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  //   cte2 as (select c1, c2 from cte1)                       : directly = 1, indirectly = 0
 	  // select /*+ recompile */ c1, c2 from cte2;
 	  //
-	  (void) parser_walk_tree (parser, node_pointer->info.cte.non_recursive_part, mq_count_cte_references, NULL,
-				   pt_continue_walk, NULL);
+	  /* a recursive CTE is run once, so the CTEs it refers to are counted only when it is referenced first. */
+	  if (node_pointer->info.cte.recursive_part == NULL || node_pointer->info.cte.referenced_count == 0)
+	    {
+	      (void) parser_walk_tree (parser, node_pointer->info.cte.non_recursive_part, mq_count_cte_references,
+				       node_pointer, pt_continue_walk, NULL);
+	      (void) parser_walk_tree (parser, node_pointer->info.cte.recursive_part, mq_count_cte_references,
+				       node_pointer, pt_continue_walk, NULL);
+	    }
 
 	  node_pointer->info.cte.referenced_count++;
 	}
@@ -8150,6 +8183,62 @@ mq_has_click_counter (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
       break;
     default:
       break;
+    }
+
+  return node;
+}
+
+/*
+ * mq_check_removable_expr_for_cte () - check for expression that changes something other than the result when it
+ *                                      is evaluated, so it is evaluated even if no query reads its value
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(out): cleared if found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_check_removable_expr_for_cte (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *is_removable_expr = (bool *) arg;
+
+  switch (node->node_type)
+    {
+    case PT_EXPR:
+      switch (node->info.expr.op)
+	{
+	case PT_NEXT_VALUE:
+	case PT_DEFINE_VARIABLE:
+	case PT_SLEEP:
+	  *is_removable_expr = false;
+	  break;
+	default:
+	  break;
+	}
+      break;
+
+    case PT_METHOD_CALL:
+      /* method and non-deterministic stored function */
+      if (PT_IS_METHOD (node) || !jsp_is_sp_deterministic (parser, node))
+	{
+	  *is_removable_expr = false;
+	}
+      break;
+
+    case PT_FUNCTION:
+      if (node->info.function.function_type == F_BENCHMARK)
+	{
+	  *is_removable_expr = false;
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  if (!*is_removable_expr)
+    {
+      *continue_walk = PT_STOP_WALK;
     }
 
   return node;
@@ -8222,6 +8311,350 @@ mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *cont
     }
 
   return node;
+}
+
+/*
+ * mq_get_cte_references () - gets the specs referring to a CTE and the attributes of the CTE they reference
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): MQ_CTE_REF_INFO
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_get_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  MQ_CTE_REF_INFO *info = (MQ_CTE_REF_INFO *) arg;
+  PT_NODE *statement_spec = NULL, *spec, *cte, *pointer, *references, *attr, *cte_attr;
+
+  /* get statement spec */
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+      statement_spec = node->info.query.q.select.from;
+      break;
+
+    case PT_UPDATE:
+      statement_spec = node->info.update.spec;
+      break;
+
+    case PT_DELETE:
+      statement_spec = node->info.delete_.spec;
+      break;
+
+    case PT_CTE:
+      if (node == info->cte)
+	{
+	  /* skip the specs in the CTE itself */
+	  *continue_walk = PT_LIST_WALK;
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  for (spec = statement_spec; spec; spec = spec->next)
+    {
+      if (!PT_SPEC_IS_CTE (spec))
+	{
+	  continue;
+	}
+
+      cte = PT_SPEC_CTE_POINTER (spec);
+      CAST_POINTER_TO_NODE (cte);
+      if (cte != info->cte)
+	{
+	  continue;
+	}
+
+      /* check the referring query as the main query of mq_is_removable_select_list () */
+      if (!PT_IS_SELECT (node) || node->info.query.q.select.connect_by
+	  || PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_IS_MERGE_QUERY | PT_SELECT_INFO_IS_UPD_DEL_QUERY
+				       | PT_SELECT_INFO_COLS_SCHEMA | PT_SELECT_FULL_INFO_COLS_SCHEMA))
+	{
+	  info->is_removable = false;
+	  break;
+	}
+
+      pointer = pt_point (parser, spec);
+      if (pointer == NULL)
+	{
+	  info->is_removable = false;
+	  break;
+	}
+      info->specs = parser_append_node (pointer, info->specs);
+
+      references = mq_get_references (parser, node, spec);
+      for (attr = spec->info.spec.as_attr_list, cte_attr = cte->info.cte.as_attr_list; attr && cte_attr;
+	   attr = attr->next, cte_attr = cte_attr->next)
+	{
+	  if (mq_lookup_symbol (parser, references, attr) != NULL)
+	    {
+	      mq_insert_symbol (parser, &info->referenced_attrs, cte_attr);
+	    }
+	}
+      parser_free_tree (parser, references);
+
+      if (attr || cte_attr)
+	{
+	  info->is_removable = false;
+	  break;
+	}
+    }
+
+  if (!info->is_removable)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * mq_remove_select_list_for_cte () - remove unnecessary select list of a materialized CTE
+ *   return: none
+ *   parser(in): parser context
+ *   statement(in): statement that has the WITH clause
+ *   cte(in/out): CTE whose select list will be removed
+ *
+ * Note: A spec referring to the CTE reads the list of the CTE by the position of its attribute. So the select list,
+ *       the attributes of the CTE and the attributes of the specs are removed at the same position.
+ */
+static void
+mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * cte)
+{
+  MQ_CTE_REF_INFO info;
+  PT_NODE *non_recursive_part = cte->info.cte.non_recursive_part;
+  PT_NODE *recursive_part = cte->info.cte.recursive_part;
+  PT_NODE *cte_parts[2] = { non_recursive_part, recursive_part };
+  PT_NODE *sort_lists[2], *cte_part, *col, *attr, *sort, *expr, *pointer, *spec, *save_next;
+  PT_NODE *old_list = NULL;
+  bool is_removable_expr = true, has_analytic;
+  int i, j, pos, num_attrs;
+
+  /* static SQL does not remove the select list when compiled (see mq_is_removable_select_list ()) */
+  if (parser->flag.is_parsing_static_sql)
+    {
+      return;
+    }
+
+  info.cte = cte;
+  info.specs = NULL;
+  info.referenced_attrs = NULL;
+  info.is_removable = true;
+
+  (void) parser_walk_tree (parser, statement, mq_get_cte_references, &info, NULL, NULL);
+  if (info.is_removable && info.specs == NULL)
+    {
+      /* the select lists removed from the CTEs after it were the only ones referring to the CTE */
+      (void) parser_walk_tree (parser, non_recursive_part, mq_check_removable_expr_for_cte, &is_removable_expr, NULL,
+			       NULL);
+      (void) parser_walk_tree (parser, recursive_part, mq_check_removable_expr_for_cte, &is_removable_expr, NULL, NULL);
+      if (is_removable_expr)
+	{
+	  cte->info.cte.is_materialized = false;
+	  return;
+	}
+    }
+
+  /* the specs in the recursive part refer to the CTE itself */
+  (void) parser_walk_tree (parser, recursive_part, mq_get_cte_references, &info, NULL, NULL);
+
+  for (i = 0; i < 2 && cte_parts[i] != NULL && info.is_removable; i++)
+    {
+      cte_part = cte_parts[i];
+
+      /* check for select query */
+      if (!PT_IS_SELECT (cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* NO_MERGE and QUERY_CACHE hint check */
+      if (cte_part->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* check for value query */
+      if (PT_IS_VALUE_QUERY (cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* check for DISTINCT */
+      if (pt_is_distinct (cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* check for CONNECT BY */
+      if (cte_part->info.query.q.select.connect_by)
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* check for aggregate without GROUP BY. Without its aggregates, it is printed as a query that is not aggregate. */
+      if (cte_part->info.query.q.select.group_by == NULL && pt_has_aggregate (parser, cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* a sort key of an analytic function may be added as a hidden column, but only to one part */
+      if (recursive_part != NULL && pt_has_analytic (parser, cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* the select list is the columns of the attributes followed by the hidden columns */
+      for (col = cte_part->info.query.q.select.list, attr = cte->info.cte.as_attr_list; col && attr;
+	   col = col->next, attr = attr->next)
+	{
+	  if (col->flag.is_hidden_column)
+	    {
+	      break;
+	    }
+	}
+      while (col && col->flag.is_hidden_column)
+	{
+	  col = col->next;
+	}
+      if (col || attr)
+	{
+	  info.is_removable = false;
+	}
+    }
+
+  if (info.is_removable)
+    {
+      /* the columns ORDER BY and GROUP BY refer to by position are not removed */
+      for (i = 0; i < 2 && cte_parts[i] != NULL; i++)
+	{
+	  sort_lists[0] = cte_parts[i]->info.query.order_by;
+	  sort_lists[1] = cte_parts[i]->info.query.q.select.group_by;
+	  for (j = 0; j < 2; j++)
+	    {
+	      for (sort = sort_lists[j]; sort; sort = sort->next)
+		{
+		  attr = pt_get_node_from_list (cte->info.cte.as_attr_list, sort->info.sort_spec.pos_descr.pos_no - 1);
+		  if (attr != NULL)
+		    {
+		      mq_insert_symbol (parser, &info.referenced_attrs, attr);
+		    }
+		}
+	    }
+	}
+
+      /* the columns that have an expression which is not removable are not removed */
+      for (i = 0; i < 2 && cte_parts[i] != NULL; i++)
+	{
+	  for (col = cte_parts[i]->info.query.q.select.list, attr = cte->info.cte.as_attr_list; col && attr;
+	       col = col->next, attr = attr->next)
+	    {
+	      save_next = col->next;
+	      col->next = NULL;
+	      is_removable_expr = true;
+	      (void) parser_walk_tree (parser, col, mq_check_removable_expr_for_cte, &is_removable_expr, NULL, NULL);
+	      col->next = save_next;
+
+	      if (!is_removable_expr)
+		{
+		  mq_insert_symbol (parser, &info.referenced_attrs, attr);
+		}
+	    }
+	}
+
+      has_analytic = pt_has_analytic (parser, non_recursive_part);
+      num_attrs = pt_length_of_list (cte->info.cte.as_attr_list);
+
+      /* at least one column is left */
+      for (pos = num_attrs - 1; pos >= 0 && num_attrs > 1; pos--)
+	{
+	  attr = pt_get_node_from_list (cte->info.cte.as_attr_list, pos);
+	  if (mq_lookup_symbol (parser, info.referenced_attrs, attr) != NULL)
+	    {
+	      continue;
+	    }
+
+	  if (has_analytic && old_list == NULL)
+	    {
+	      old_list = parser_copy_tree_list (parser, non_recursive_part->info.query.q.select.list);
+	      if (old_list == NULL)
+		{
+		  break;
+		}
+	    }
+
+	  for (i = 0; i < 2 && cte_parts[i] != NULL; i++)
+	    {
+	      cte_part = cte_parts[i];
+	      col = pt_get_node_from_list (cte_part->info.query.q.select.list, pos);
+	      cte_part->info.query.q.select.list =
+		pt_remove_from_list (parser, col, cte_part->info.query.q.select.list);
+
+	      /* adjust ORDER BY and GROUP BY nodes */
+	      sort_lists[0] = cte_part->info.query.order_by;
+	      sort_lists[1] = cte_part->info.query.q.select.group_by;
+	      for (j = 0; j < 2; j++)
+		{
+		  for (sort = sort_lists[j]; sort; sort = sort->next)
+		    {
+		      if (sort->info.sort_spec.pos_descr.pos_no <= pos + 1)
+			{
+			  continue;
+			}
+
+		      sort->info.sort_spec.pos_descr.pos_no--;
+
+		      /* the expression of an ORDER BY node is the position */
+		      expr = sort->info.sort_spec.expr;
+		      if (j == 0 && expr != NULL && expr->node_type == PT_VALUE && expr->type_enum == PT_TYPE_INTEGER)
+			{
+			  expr->info.value.data_value.i--;
+			  db_make_int (&expr->info.value.db_value, expr->info.value.data_value.i);
+			}
+		    }
+		}
+	    }
+
+	  cte->info.cte.as_attr_list = pt_remove_from_list (parser, attr, cte->info.cte.as_attr_list);
+
+	  for (pointer = info.specs; pointer; pointer = pointer->next)
+	    {
+	      spec = pointer->info.pointer.node;
+	      attr = pt_get_node_from_list (spec->info.spec.as_attr_list, pos);
+	      spec->info.spec.as_attr_list = pt_remove_from_list (parser, attr, spec->info.spec.as_attr_list);
+	    }
+
+	  num_attrs--;
+	}
+
+      if (old_list != NULL)
+	{
+	  /* If analytic functions are removed from the select list, PT_SELECT_INFO_HAS_ANALYTIC should be cleared
+	   * (see mq_remove_select_list_for_inline_view ()). */
+	  PT_SELECT_INFO_CLEAR_FLAG (non_recursive_part, PT_SELECT_INFO_HAS_ANALYTIC);
+	  if (pt_has_analytic (parser, non_recursive_part))
+	    {
+	      PT_SELECT_INFO_SET_FLAG (non_recursive_part, PT_SELECT_INFO_HAS_ANALYTIC);
+	      (void) mq_update_analytic_pos (parser, non_recursive_part->info.query.q.select.list,
+					     non_recursive_part->info.query.q.select.list, old_list, false);
+	    }
+
+	  parser_free_tree (parser, old_list);
+	}
+    }
+
+  parser_free_tree (parser, info.specs);
+  parser_free_tree (parser, info.referenced_attrs);
 }
 
 /*
