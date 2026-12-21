@@ -61,6 +61,7 @@
 #include "network_interface_cl.h"
 #include "dbtype.h"
 #include "xasl.h"
+#include "px_scan_checker.hpp"
 
 /* figure out how many bytes a QO_USING_INDEX struct with n entries requires */
 #define SIZEOF_USING_INDEX(n) \
@@ -1505,6 +1506,7 @@ qo_add_node (PT_NODE * entity, QO_ENV * env)
   QO_NODE_NAME (node) = entity->info.spec.range_var->info.name.original;
   QO_NODE_IDX (node) = env->nnodes;
   QO_NODE_SORT_LIMIT_CANDIDATE (node) = false;
+  QO_NODE_ORDERED_LIST (node) = false;
   QO_NODE_SNAPSHOT_CARD (node) = -1;
 
   env->nnodes++;
@@ -1571,6 +1573,8 @@ qo_add_node (PT_NODE * entity, QO_ENV * env)
 		    {
 		      QO_NODE_TCARD (node) = 1;
 		    }
+
+		  QO_NODE_ORDERED_LIST (node) = scan_is_ordered_list_source (xasl);
 		}
 	      break;
 	    case PT_DBLINK_TABLE:
@@ -7141,6 +7145,7 @@ qo_env_new (PARSER_CONTEXT * parser, PT_NODE * query)
   env->alt_planner = NULL;
   env->dump_enable = prm_get_bool_value (PRM_ID_QO_DUMP);
   env->serial_level = -1;
+  env->reads_list_in_order = -1;
   bitset_init (&(env->fake_terms), env);
   bitset_init (&QO_ENV_SORT_LIMIT_NODES (env), env);
   db_make_null (&QO_ENV_LIMIT_VALUE (env));
@@ -11265,6 +11270,7 @@ qo_node_clear (QO_ENV * env, int idx)
   QO_NODE_INFO (node) = NULL;
   QO_NODE_NCARD (node) = 0;
   QO_NODE_TCARD (node) = 0;
+  QO_NODE_ORDERED_LIST (node) = false;
   QO_NODE_NAME (node) = NULL;
   QO_NODE_INDEXES (node) = NULL;
   QO_NODE_USING_INDEX (node) = NULL;

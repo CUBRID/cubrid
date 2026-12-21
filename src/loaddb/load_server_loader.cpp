@@ -1195,6 +1195,9 @@ namespace cubload
 	heap_pending_record record;
 	int partition_pos = -1;
 
+	// a column the object file does not list is stored as NULL, not as its DEFAULT
+	heap_attrinfo_bind_unset_to_null (&m_attrinfo);
+
 	if (m_error_handler.current_line_has_error ())
 	  {
 	    is_record_valid = false;

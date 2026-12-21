@@ -325,7 +325,7 @@ static char *xts_process_regu_variable_list (char *ptr, const REGU_VARIABLE_LIST
 int
 xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
 {
-  int offset, org_offset;
+  int offset;
   int header_size, body_size;
   char *p;
   int i;
@@ -354,21 +354,12 @@ xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
     + header_size		/* [header data] */
     + sizeof (int);		/* [size of body data] */
 
-  org_offset = offset;
   offset = xasl_stream_make_align (offset);
 
   xts_reserve_location_in_stream (offset);
 
   xts_id_serial = 0;
   xts_Has_sp_call = false;
-
-#if !defined(NDEBUG)
-  /* suppress valgrind UMW error */
-  if (offset > org_offset)
-    {
-      memset (xts_Stream_buffer + org_offset, 0, offset - org_offset);
-    }
-#endif
 
   /* save XASL tree into body data of the stream buffer */
   if (xts_save_xasl_node (xasl_tree) == ER_FAILED)
@@ -614,6 +605,9 @@ xts_save_aggregate_type (const AGGREGATE_TYPE * aggregate)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_aggregate_type (buf_p, aggregate);
   if (buf == NULL)
     {
@@ -681,6 +675,9 @@ xts_save_sp_type (const SP_TYPE * sp)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_sp_type (buf_p, sp);
   if (buf == NULL)
@@ -750,6 +747,9 @@ xts_save_function_type (const FUNCTION_TYPE * function)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_function_type (buf_p, function);
   if (buf == NULL)
     {
@@ -818,6 +818,9 @@ xts_save_analytic_type (const ANALYTIC_TYPE * analytic)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   if (xts_process_analytic_type (buf_p, analytic) == NULL)
     {
       offset = ER_FAILED;
@@ -884,6 +887,9 @@ xts_save_analytic_eval_type (const ANALYTIC_EVAL_TYPE * analytic_eval)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   if (xts_process_analytic_eval_type (buf_p, analytic_eval) == NULL)
     {
       offset = ER_FAILED;
@@ -949,6 +955,9 @@ xts_save_srlist_id (const QFILE_SORTED_LIST_ID * sort_list_id)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_srlist_id (buf_p, sort_list_id);
   if (buf == NULL)
@@ -1018,6 +1027,9 @@ xts_save_list_id (const QFILE_LIST_ID * list_id)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_list_id (buf_p, list_id);
   if (buf == NULL)
     {
@@ -1086,6 +1098,9 @@ xts_save_arith_type (const ARITH_TYPE * arithmetic)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_arith_type (buf_p, arithmetic);
   if (buf == NULL)
     {
@@ -1093,11 +1108,6 @@ xts_save_arith_type (const ARITH_TYPE * arithmetic)
       goto end;
     }
   assert (buf <= buf_p + size);
-
-  /* xts_sizeof_arith_type reserves space for next, but xts_process_arith_type
-   * does not write it, leaving an unwritten tail. Zero only that tail to avoid
-   * copying uninitialized bytes. */
-  memset (buf, 0, size - (buf - buf_p));
 
   memcpy (&xts_Stream_buffer[offset], buf_p, size);
 
@@ -1158,6 +1168,9 @@ xts_save_indx_info (const INDX_INFO * indx_info)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_indx_info (buf_p, indx_info);
   if (buf == NULL)
@@ -1227,6 +1240,9 @@ xts_save_outptr_list (const OUTPTR_LIST * outptr_list)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_outptr_list (buf_p, outptr_list);
   if (buf == NULL)
     {
@@ -1294,6 +1310,9 @@ xts_save_selupd_list (const SELUPD_LIST * selupd_list)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_selupd_list (buf_p, selupd_list);
   if (buf == NULL)
@@ -1363,6 +1382,9 @@ xts_save_pred_expr (const PRED_EXPR * pred_expr)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_pred_expr (buf_p, pred_expr);
   if (buf == NULL)
     {
@@ -1431,6 +1453,9 @@ xts_save_regu_variable (const REGU_VARIABLE * regu_var)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_regu_variable (buf_p, regu_var);
   if (buf == NULL)
     {
@@ -1438,22 +1463,6 @@ xts_save_regu_variable (const REGU_VARIABLE * regu_var)
       goto end;
     }
   assert (buf <= buf_p + size);
-
-  /*
-   * OR_VALUE_ALIGNED_SIZE may reserve more bytes
-   * suppress valgrind UMW (uninitialized memory write)
-   */
-#if !defined(NDEBUG)
-  do
-    {
-      int margin = size - CAST_BUFLEN (buf - buf_p);
-      if (margin > 0)
-	{
-	  memset (buf, 0, margin);
-	}
-    }
-  while (0);
-#endif
 
   memcpy (&xts_Stream_buffer[offset], buf_p, size);
 
@@ -1514,6 +1523,9 @@ xts_save_sort_list (const SORT_LIST * sort_list)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_sort_list (buf_p, sort_list);
   if (buf == NULL)
@@ -1582,6 +1594,9 @@ xts_save_val_list (const VAL_LIST * val_list)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_val_list (buf_p, val_list);
   if (buf == NULL)
@@ -1667,6 +1682,9 @@ xts_save_sub_xasl_id (const XASL_ID * sub_xasl_id)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_sub_xasl_id (buf_p, sub_xasl_id);
   if (buf == NULL)
     {
@@ -1738,6 +1756,9 @@ xts_save_db_value (const DB_VALUE * value)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_db_value (buf_p, value);
   if (buf == NULL)
     {
@@ -1807,6 +1828,9 @@ xts_save_xasl_node (const XASL_NODE * xasl)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_xasl_node (buf_p, xasl);
   if (buf == NULL)
     {
@@ -1815,22 +1839,6 @@ xts_save_xasl_node (const XASL_NODE * xasl)
     }
 
   assert (buf <= buf_p + size);
-
-  /*
-   * OR_DOUBLE_ALIGNED_SIZE may reserve more bytes
-   * suppress valgrind UMW (uninitialized memory write)
-   */
-#if !defined(NDEBUG)
-  do
-    {
-      int margin = size - CAST_BUFLEN (buf - buf_p);
-      if (margin > 0)
-	{
-	  memset (buf, 0, margin);
-	}
-    }
-  while (0);
-#endif
 
   memcpy (&xts_Stream_buffer[offset], buf_p, size);
 
@@ -1891,6 +1899,9 @@ xts_save_filter_pred_node (const PRED_EXPR_WITH_CONTEXT * pred)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_filter_pred_node (buf_p, pred);
   if (buf == NULL)
@@ -1960,6 +1971,9 @@ xts_save_func_pred (const FUNC_PRED * func_pred)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_func_pred (buf_p, func_pred);
   if (buf == NULL)
     {
@@ -2027,6 +2041,9 @@ xts_save_cache_attrinfo (const HEAP_CACHE_ATTRINFO * attrinfo)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_cache_attrinfo (buf_p);
   if (buf == NULL)
@@ -2102,6 +2119,9 @@ xts_save_merge_list_info (const MERGELIST_PROC_NODE * mergelist_proc)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   if (xts_process_merge_list_info (buf_p, mergelist_proc) == NULL)
     {
       offset = ER_FAILED;
@@ -2167,6 +2187,9 @@ xts_save_ls_merge_info (const QFILE_LIST_MERGE_INFO * list_merge_info)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   if (xts_process_ls_merge_info (buf_p, list_merge_info) == NULL)
     {
@@ -2234,6 +2257,9 @@ xts_save_update_info (const UPDATE_PROC_NODE * update_proc)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   if (xts_process_update_info (buf_p, update_proc) == NULL)
     {
       offset = ER_FAILED;
@@ -2300,6 +2326,9 @@ xts_save_delete_info (const DELETE_PROC_NODE * delete_proc)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   if (xts_process_delete_info (buf_p, delete_proc) == NULL)
     {
       offset = ER_FAILED;
@@ -2365,6 +2394,9 @@ xts_save_insert_info (const INSERT_PROC_NODE * insert_proc)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   if (xts_process_insert_info (buf_p, insert_proc) == NULL)
     {
@@ -5366,11 +5398,8 @@ xts_process_indx_info (char *ptr, const INDX_INFO * indx_info)
     }
   else
     {
-#if !defined(NDEBUG)
-      /* suppress valgrind UMW error */
       ptr = or_pack_int (ptr, 0);	/* dummy indx_info->iss_range.range */
-      ptr = or_pack_int (ptr, 0);	/* dummp offset of iss_range.key1 */
-#endif
+      ptr = or_pack_int (ptr, 0);	/* dummy offset of iss_range.key1 */
     }
 
   return ptr;
@@ -9304,7 +9333,6 @@ xts_reserve_location_in_stream (int size)
 {
   int needed;
   int grow;
-  int org_size = size;
 
   size = xasl_stream_make_align (size);
   needed = size - (xts_Stream_size - xts_Free_offset_in_stream);
@@ -9367,13 +9395,9 @@ xts_reserve_location_in_stream (int size)
 #endif /* NDEBUG */
     }
 
-#if !defined(NDEBUG)
-  /* suppress valgrind UMW error */
-  if (size > org_size)
-    {
-      memset (xts_Stream_buffer + xts_Free_offset_in_stream + org_size, 0, size - org_size);
-    }
-#endif
+  /* clear the reserved bytes. A stream can be stored, as the stream of a partition expression is, and the bytes that
+   * no packer writes, such as the alignment padding, must not keep what malloc or realloc left in the buffer. */
+  memset (xts_Stream_buffer + xts_Free_offset_in_stream, 0, size);
 
   xts_Free_offset_in_stream += size;
   assert ((xts_Free_offset_in_stream - size) % MAX_ALIGNMENT == 0);
