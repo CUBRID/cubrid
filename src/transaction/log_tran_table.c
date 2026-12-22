@@ -1769,6 +1769,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->xa_gtrid_length = 0;
   tdes->prepare_time = 0;
   tdes->prepare_restored = false;
+  tdes->heuristic_decision = 0;
   /* tranlist --global reads gtrinfo of other transactions under this lock. Only this transaction sets it, so
    * the common case - nothing to free - is told without the lock. */
   if (tdes->gtrinfo.info_data != NULL)
@@ -1925,6 +1926,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->gtrinfo.info_data = NULL;
   tdes->prepare_time = 0;
   tdes->prepare_restored = false;
+  tdes->heuristic_decision = 0;
   tdes->interrupt = false;
   tdes->wait_msecs = TRAN_LOCK_INFINITE_WAIT;
   tdes->isolation = TRAN_SERIALIZABLE;
@@ -7657,6 +7659,7 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, gtrinfo);
   REPLACE_COPY_2_DEST (dest, prepare_time);
   REPLACE_COPY_2_DEST (dest, prepare_restored);
+  REPLACE_COPY_2_DEST (dest, heuristic_decision);
   REPLACE_COPY_2_DEST (dest, coord);
   REPLACE_COPY_2_DEST (dest, num_unique_btrees);
   REPLACE_COPY_2_DEST (dest, max_unique_btrees);

@@ -30,8 +30,10 @@
 
 struct oos_record_header
 {
-  INT64 total_data_length;	/* total length of user data across all chunks (excluding OOS headers) */
-  int chunk_index;		/* 0-based index of this chunk in the chain */
+  INT64 total_data_length;	/* total length of user data across all chunks (excluding OOS headers); for an internal
+				 * LOB chain, the value's length before compression, not the bytes its chunks hold */
+  int chunk_index;		/* 0 at the head, one more at each chunk toward the tail; an internal LOB chain
+				 * skips the indexes its compressed units leave unused */
   OID next_chunk_oid;		/* OID of next chunk, or NULL OID if this is the last */
   LOG_LSA next_chunk_stamp;	/* identity stamp the next chunk carries, or NULL_LSA if this is the last.
 				 * Chains are written tail first, so it is known when this link is written.
@@ -222,9 +224,10 @@ extern int oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbas
 
 /* ---- Incremental chain writer ----------------------------------------------------------------
  *
- * Builds the same chunk chain as oos_insert () without the whole value in memory.  Chunks come TAIL-FIRST, so
- * each header is stamped with the already-written next chunk's OID and the last one inserted is the head.  Each
- * is published for replication as a standalone record; the chunk count must be known up front.
+ * Builds the same chunk chain as oos_insert () without the whole value in memory, except that
+ * oos_chain_insert_skip_to () can leave chunk indexes unused, as an internal LOB chain does.  Chunks come TAIL-FIRST,
+ * so each header is stamped with the already-written next chunk's OID and the last one inserted is the head.  Each
+ * is published for replication as a standalone record; the chunk indexes must be known up front.
  */
 struct oos_chain_writer
 {
@@ -238,9 +241,12 @@ using OOS_CHAIN_WRITER = struct oos_chain_writer;
 
 /* Usable payload bytes in one chunk (the chain header is already excluded). */
 extern int oos_chain_max_chunk_payload (void);
-/* total_chunks: how many chunks the value will be split into (>= 1). */
-extern void oos_chain_insert_begin (const VFID &oos_vfid, INT64 total_data_length, int total_chunks,
+/* index_count: the chunk indexes of the chain are below it (>= 1); the first chunk inserted takes the highest. */
+extern void oos_chain_insert_begin (const VFID &oos_vfid, INT64 total_data_length, int index_count,
 				    OOS_CHAIN_WRITER &writer);
+/* The next chunk inserted takes chunk_index, which may not be above the next index; the indexes skipped stay unused
+ * (an internal LOB unit that compression shortened). */
+extern int oos_chain_insert_skip_to (OOS_CHAIN_WRITER &writer, int chunk_index);
 /* Inserts the next chunk (tail-first order) and returns its OID; identity_stamp_out (optional) receives the
  * chunk's identity stamp, and the head chunk's is the one the OOS inline stub must carry. */
 extern int oos_chain_insert_next (THREAD_ENTRY *thread_p, OOS_CHAIN_WRITER &writer, oos_buffer chunk, OID &oid,
@@ -322,7 +328,8 @@ struct oos_reader
   OID prev;			/* the chunk before `current`, which must still link to it */
   LOG_LSA prev_identity_stamp;
   int chunk_consumed;		/* bytes already returned from current chunk's payload */
-  int next_index;		/* expected chunk_index of `current` (0 at head) */
+  int prev_index;		/* chunk_index of `prev`, -1 while `current` is the head: `current` must carry a
+				 * higher one, not always the next (an internal LOB chain skips indexes) */
 };
 using OOS_READER = struct oos_reader;
 
@@ -448,7 +455,7 @@ struct oos_debug_counters
   unsigned long long read_many_grouped_head_pages;
   unsigned long long read_values_per_fixed_page;
   unsigned long long reclaim_growth_examined_pages;
-  unsigned long long reclaim_growth_laps;
+  unsigned long long reclaim_growth_laps;	/* growths that ran a step of a lap */
   unsigned long long reclaim_growth_reused_pages;	/* empty pages a growth took instead of allocating */
   unsigned long long reclaim_growth_reinit_pages;	/* of those, pages reinitialized for want of room */
   unsigned long long bestspace_busy_candidates;
@@ -468,7 +475,8 @@ extern void oos_test_reclaim_release_sweep (const VFID &oos_vfid);
 extern int oos_test_reclaim_claim_growth (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
 extern int oos_test_reclaim_waiter_count ();
 extern void oos_test_fail_next_reclaim_write_fix ();
-extern void oos_test_fail_next_reclaim_read_fix ();
+/* NO_ERROR stands for a latched page; ER_INTERRUPTED makes the fix fail with that error. */
+extern void oos_test_fail_next_reclaim_read_fix (int error = NO_ERROR);
 /* Makes a header fix of oos_find_best_page fail with error (ER_INTERRUPTED, ER_PAGE_LATCH_TIMEDOUT
  * or ER_GENERIC_ERROR) instead of fixing the page. The first fixes_to_skip fixes still succeed; 1
  * fails the re-fix after the bestspace sync scan. NO_ERROR disarms the hook. */
@@ -477,9 +485,15 @@ extern void oos_test_fail_next_find_best_page_header_fix (int error, int fixes_t
 extern void oos_test_bestspace_set_busy_page (const VPID *vpid);
 /* The free space the bestspace hash records for vpid, or -1 when it holds no hint for the page. */
 extern int oos_test_bestspace_hint_freespace (const VPID &vpid);
+/* Makes the next n_pushes error-level pushes before a free-space hint update throw std::bad_alloc (0 disarms);
+ * returns how many of the previous arming were left unused. */
+extern int oos_test_fail_hint_error_level_pushes (int n_pushes);
 /* Sets how many pages a file's emptied-page set holds before it marks the file unknown; 0 restores
  * the default. */
 extern void oos_test_reclaim_set_emptied_limit (std::size_t limit);
+/* Sets how many pages one growth checks in the lap of an unknown file, 2 or more; 0 restores the default. Call it
+ * while no growth runs. */
+extern void oos_test_reclaim_set_lap_budget (int n_pages);
 extern std::size_t oos_test_reclaim_emptied_count (const VFID &oos_vfid);
 /* Reclaim intents (ADR-0008): the payload RVOOS_RECLAIM_POSTPONE and RVOOS_NOTIFY_VACUUM carry; a one-shot
  * failure of the reclaimer after it performed n_deletes more chunk deletes (0 fails before the next one, -1

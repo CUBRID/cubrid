@@ -61,6 +61,7 @@
 #include "dbtype.h"
 #include "parser_allocator.hpp"
 #include "execute_schema.h"
+#include "jsp_cl.h"
 #include "internal_lob_marker.h"
 #include "string_opfunc.h"
 
@@ -14648,7 +14649,7 @@ pt_convert_dblink_merge_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_N
       remote_target = true;
     }
 
-  if (remote_target)
+  if (remote_target && !snl->defer_remote_target)
     {
       parser_walk_tree (parser, source, pt_get_server_name_list, snl, NULL, NULL);
       /* A source that reads no local table reads remote tables only, or no table at all, e.g.
@@ -14721,6 +14722,60 @@ pt_dblink_find_remote_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
   if (node->node_type == PT_SPEC && node->info.spec.remote_server_name != NULL)
     {
       *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_dblink_find_remote_table () - walk pre: set *arg when a spec names a table of a remote server, as
+ *   <table>@<server> or by a synonym of one. A synonym is still a local name here: the rewrite turns it into
+ *   the remote table.
+ */
+static PT_NODE *
+pt_dblink_find_remote_table (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+  PT_NODE *name;
+  MOP synonym_mop;
+
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (node->node_type != PT_SPEC)
+    {
+      return node;
+    }
+
+  name = node->info.spec.entity_name;
+  if (node->info.spec.remote_server_name != NULL)
+    {
+      *found = true;
+    }
+  /* a class locked by the transaction is not a synonym, as pt_convert_dblink_synonym () takes it */
+  else if (name != NULL && name->node_type == PT_NAME && name->info.name.original != NULL
+	   && name->info.name.original[0] != '\0' && !(node->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM)
+	   && (name->info.name.resolved != NULL || !pt_is_locked_class_name (name->info.name.original)))
+    {
+      char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+
+      synonym_mop = db_find_synonym (name->info.name.original);
+      if (synonym_mop == NULL)
+	{
+	  if (er_errid () == ER_SYNONYM_NOT_EXIST)
+	    {
+	      er_clear ();
+	    }
+	}
+      else if (db_get_synonym_target_name (synonym_mop, target_name, DB_MAX_IDENTIFIER_LENGTH) != NULL
+	       && strchr (target_name, '@') != NULL)
+	{
+	  *found = true;
+	}
+    }
+
+  if (*found)
+    {
       *continue_walk = PT_STOP_WALK;
     }
 
@@ -15165,6 +15220,15 @@ pt_convert_dblink_delete_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 
 	  if (a_name)
 	    {
+	      /* A synonym of a remote table named with its owner in one name, [<owner>.<synonym>]: the alias
+	       * pt_convert_dblink_synonym () gave the table is the synonym without the owner. */
+	      if (t_name && spec->info.spec.remote_server_name && strchr (t_name, '.') != NULL
+		  && intl_identifier_casecmp (a_name, pt_get_name_with_qualifier_removed (t_name)) == 0)
+		{
+		  target->info.name.original = a_name;
+		  t_name = a_name;
+		}
+
 	      /* checking alias for remote/local table */
 	      if ((t_name && strcmp (a_name, t_name) == 0) || ((r_name && strcmp (a_name, r_name) == 0)))
 		{
@@ -15405,6 +15469,14 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
   PT_NODE *into_spec = NULL, *upd_spec = NULL, *server;
 
   PARSER_VARCHAR *comment = NULL, *dml;
+
+  /* A trigger action that changes a remote table is rewritten when it runs: the statement the remote server
+   * gets holds the values of the correlation names. One that also changes a local table goes on to its
+   * rejection below. */
+  if (snl->defer_remote_target && remote_upd > 0 && local_upd == 0)
+    {
+      return;
+    }
 
   switch (node->node_type)
     {
@@ -15837,6 +15909,7 @@ void
 pt_rewrite_for_dblink (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
   SERVER_NAME_LIST snl;
+  bool has_remote_spec = false;
 
   memset (&snl, 0x00, sizeof (SERVER_NAME_LIST));
   parser->flag.dblink_skip_implicit_serial_qualifier = 0;
@@ -15846,13 +15919,55 @@ pt_rewrite_for_dblink (PARSER_CONTEXT * parser, PT_NODE * stmt)
   switch (stmt->node_type)
     {
     case PT_SCOPE:
-      /* for trigger action */
+      /* A trigger action, compiled from its stored text. A remote table it reads is rewritten as for a
+       * statement. A remote table it changes is left as written, for the XASL generation to rewrite. */
+      if (stmt->info.scope.stmt == NULL || stmt->info.scope.stmt->node_type != PT_TRIGGER_ACTION)
+	{
+	  return;
+	}
+
       stmt = stmt->info.scope.stmt->info.trigger_action.expression;
       if (stmt == NULL)
 	{
 	  return;
 	}
-      [[fallthrough]];
+
+      parser_walk_tree (parser, stmt, pt_dblink_find_remote_table, &has_remote_spec, NULL, NULL);
+      if (!has_remote_spec)
+	{
+	  return;
+	}
+
+      snl.defer_remote_target = true;
+      parser_walk_tree (parser, stmt, NULL, NULL, pt_convert_dml, &snl);
+      if (pt_has_error (parser))
+	{
+	  return;
+	}
+
+      if (stmt->node_type != PT_INSERT && stmt->node_type != PT_DELETE && stmt->node_type != PT_UPDATE
+	  && stmt->node_type != PT_MERGE)
+	{
+	  /* a condition, or an expression to evaluate: its queries are rewritten as a query statement is */
+	  parser_walk_tree (parser, stmt, NULL, NULL, pt_convert_select, &snl);
+	  if (pt_has_error (parser))
+	    {
+	      return;
+	    }
+	}
+
+      pt_gather_dblink_cols_in_dml (parser, stmt);
+      if (pt_has_error (parser))
+	{
+	  return;
+	}
+
+      if (snl.has_dblink_query || snl.distinct_cnt > 0)
+	{
+	  parser->flag.dblink_skip_implicit_serial_qualifier = 1;
+	}
+
+      return;
     case PT_INSERT:
     case PT_DELETE:
     case PT_UPDATE:
@@ -16898,6 +17013,44 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
       return;
     }
 
+  /* a PL/CSQL variable can be removed from the tree before this (e.g. the ORDER BY of an IN subquery in a derived
+   * table, removed by the type check of the derived table during name resolution): its position was recorded by
+   * pt_parameterize_for_static_sql (), so it is replaced there. the statement compiled again at runtime removes it
+   * again, and the caller binds it by its label */
+  if (parser->static_sql_host_vars != NULL)
+    {
+      for (i = 0; i < parser->host_var_count && !list.failed; i++)
+	{
+	  const PT_STATIC_SQL_HOST_VAR *pl_var = &parser->static_sql_host_vars[i];
+	  int start;
+	  char *hv;
+
+	  for (j = 0; j < list.count; j++)
+	    {
+	      if (list.edits[j].host_var_index == i)
+		{
+		  break;
+		}
+	    }
+	  if (j < list.count || pl_var->label == NULL || pl_var->end <= 0)
+	    {
+	      continue;
+	    }
+
+	  start = pt_static_sql_path_start (&list, pl_var->end, pl_var->label);
+	  if (start < 0 || (hv = (char *) parser_alloc (parser, 16)) == NULL)
+	    {
+	      return;
+	    }
+	  sprintf (hv, "?:%d", i);
+	  pt_static_sql_add_edit (parser, &list, start, pl_var->end, hv, i);
+	}
+      if (list.failed)
+	{
+	  return;
+	}
+    }
+
   if (list.count > 1)
     {
       qsort (list.edits, list.count, sizeof (PT_STATIC_SQL_EDIT), pt_static_sql_compare_edits);
@@ -16961,6 +17114,681 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
   parser->static_sql_edits = list.edits;
   parser->static_sql_edit_count = list.count;
   parser->static_sql_edit_status = 1;
+}
+
+/*
+ * A trigger keeps the text of its condition and of its action, and compiles the text when it is used.
+ * The text is kept as it is written. Only a name that has an owner is written again as [<owner>.<name>],
+ * the one form the compiler of the text reads as that name whoever compiles it later.
+ * The text printed from the tree is kept instead when this can not be done (see pt_trigger_text_as_written ()).
+ */
+
+typedef struct pt_trigger_text_info PT_TRIGGER_TEXT_INFO;
+struct pt_trigger_text_info
+{
+  PT_STATIC_SQL_EDIT_LIST list;
+  int base;			/* position of the text in the parse buffer */
+  bool resolved;		/* the names are resolved, and the owner of a table is that of the class found */
+  struct pt_trigger_text_remote *remote_names;	/* where the text names a table of a remote server */
+};
+
+struct pt_trigger_text_remote
+{
+  int buffer_pos;		/* end of the name in the parse buffer */
+  struct pt_trigger_text_remote *next;
+};
+
+/*
+ * pt_trigger_text_qualify () - write the name that ends at the position as [<owner>.<name>], unless it is so
+ *   buffer_pos(in): end of the name in the parse buffer
+ *   owner(in): owner of the name
+ *   owner_len(in):
+ *   name(in): the name without the owner
+ */
+static void
+pt_trigger_text_qualify (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO * info, int buffer_pos, const char *owner,
+			 int owner_len, const char *name)
+{
+  PT_STATIC_SQL_EDIT_LIST *list = &info->list;
+  const PT_STATIC_SQL_TOKEN *token;
+  char *full_name, *text;
+  int i, start, written_start, written_len;
+
+  if (buffer_pos < 0)
+    {
+      /* not a name of the text. Before the names are resolved, every name that has an owner is */
+      if (!info->resolved)
+	{
+	  list->failed = true;
+	}
+      return;
+    }
+
+  i = pt_static_sql_token_ending_at (list, buffer_pos - info->base);
+  if (i < 0 || list->tokens[i].kind == PT_SS_TOKEN_PUNCT)
+    {
+      list->failed = true;
+      return;
+    }
+  token = &list->tokens[i];
+  start = token->start;
+
+  full_name = (char *) parser_alloc (parser, owner_len + (int) strlen (name) + 2);
+  if (full_name == NULL)
+    {
+      list->failed = true;
+      return;
+    }
+  sprintf (full_name, "%.*s.%s", owner_len, owner, name);
+  if (pt_static_sql_token_equals (list->text, token->start, token->end, full_name))
+    {
+      /* [<owner>.<name>] */
+      return;
+    }
+
+  if (pt_static_sql_token_is (list, i - 1, '.'))
+    {
+      if (info->resolved)
+	{
+	  /* left as the compiler read it */
+	  return;
+	}
+
+      /* <owner>.<name> */
+      if (i < 2 || list->tokens[i - 2].kind == PT_SS_TOKEN_PUNCT
+	  || !pt_static_sql_token_equals_n (list->text, list->tokens[i - 2].start, list->tokens[i - 2].end, owner,
+					    owner_len))
+	{
+	  list->failed = true;
+	  return;
+	}
+      start = list->tokens[i - 2].start;
+    }
+
+  written_start = token->start;
+  written_len = token->end - token->start;
+  if (token->kind == PT_SS_TOKEN_QUOTED)
+    {
+      written_start++;
+      written_len -= 2;
+    }
+  if (written_len <= 0)
+    {
+      list->failed = true;
+      return;
+    }
+
+  if (!pt_static_sql_token_equals (list->text, token->start, token->end, name))
+    {
+      /* a partition is the class found for <table> PARTITION (<partition>) */
+      if (!info->resolved || (int) strlen (name) <= written_len
+	  || !pt_static_sql_token_equals_n (list->text, token->start, token->end, name, written_len)
+	  || strncmp (name + written_len, PARTITIONED_SUB_CLASS_TAG, PARTITIONED_SUB_CLASS_TAG_LEN) != 0)
+	{
+	  list->failed = true;
+	  return;
+	}
+    }
+
+  text = (char *) parser_alloc (parser, owner_len + written_len + 4);
+  if (text == NULL)
+    {
+      list->failed = true;
+      return;
+    }
+  sprintf (text, "[%.*s.%.*s]", owner_len, owner, written_len, list->text + written_start);
+
+  pt_static_sql_add_edit (parser, list, start, token->end, text, -1);
+}
+
+/*
+ * pt_trigger_text_qualify_name () - pt_trigger_text_qualify () of <owner>.<name>
+ */
+static void
+pt_trigger_text_qualify_name (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO * info, int buffer_pos,
+			      const char *full_name)
+{
+  const char *dot = strchr (full_name, '.');
+
+  /* a name without an owner is that of a system class */
+  if (dot != NULL && dot != full_name && dot[1] != '\0')
+    {
+      pt_trigger_text_qualify (parser, info, buffer_pos, full_name, (int) (dot - full_name), dot + 1);
+    }
+}
+
+/*
+ * pt_trigger_text_qualify_function () - write the name of a stored function called without its owner
+ *   function(in): a call of a function that is not a built-in one
+ */
+static void
+pt_trigger_text_qualify_function (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO * info, PT_NODE * function)
+{
+  PT_STATIC_SQL_EDIT_LIST *list = &info->list;
+  const char *name = function->info.function.generic_name;
+  char owner[DB_MAX_USER_LENGTH + 1], downcase_owner[DB_MAX_USER_LENGTH + 1];
+  int i, depth;
+
+  if (name == NULL || name[0] == '\0' || strchr (name, '.') != NULL)
+    {
+      return;
+    }
+  if (!jsp_is_exist_stored_procedure (name))
+    {
+      /* a lookup that failed leaves its error and does not tell the function is not a stored one */
+      if (er_errid () != NO_ERROR)
+	{
+	  list->failed = true;
+	}
+      return;
+    }
+
+  owner[0] = '\0';
+  if (jsp_get_owner_name (name, owner, DB_MAX_USER_LENGTH) == NULL || owner[0] == '\0')
+    {
+      er_clear ();
+      list->failed = true;
+      return;
+    }
+
+  /* the call ends at its closing parenthesis, and the name is before the opening one */
+  i = (function->buffer_pos < 0) ? -1 : pt_static_sql_token_ending_at (list, function->buffer_pos - info->base);
+  if (!pt_static_sql_token_is (list, i, ')'))
+    {
+      list->failed = true;
+      return;
+    }
+  for (depth = 0; i >= 0; i--)
+    {
+      if (pt_static_sql_token_is (list, i, ')'))
+	{
+	  depth++;
+	}
+      else if (pt_static_sql_token_is (list, i, '(') && --depth == 0)
+	{
+	  break;
+	}
+    }
+  if (i < 1)
+    {
+      list->failed = true;
+      return;
+    }
+  if (pt_static_sql_token_is (list, i - 2, '.'))
+    {
+      /* written with the owner */
+      return;
+    }
+
+  sm_downcase_name (owner, downcase_owner, DB_MAX_USER_LENGTH);
+  pt_trigger_text_qualify (parser, info, info->base + list->tokens[i - 1].end, downcase_owner,
+			   (int) strlen (downcase_owner), name);
+}
+
+/*
+ * pt_trigger_text_remote_name () - the name of the table of a remote server the node is of, or NULL
+ *   node(in): a spec of <table>@<server>, or the DBLINK table a query that reads one is rewritten into
+ */
+static PT_NODE *
+pt_trigger_text_remote_name (PT_NODE * node)
+{
+  PT_NODE *name = NULL;
+
+  if (node->node_type == PT_SPEC && node->info.spec.remote_server_name != NULL)
+    {
+      name = node->info.spec.entity_name;
+    }
+  else if (node->node_type == PT_DBLINK_TABLE && node->info.dblink_table.is_name)
+    {
+      name = node->info.dblink_table.qstr;
+    }
+
+  return (name != NULL && name->node_type == PT_NAME) ? name : NULL;
+}
+
+static PT_NODE *
+pt_trigger_text_remote_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_TRIGGER_TEXT_INFO *info = (PT_TRIGGER_TEXT_INFO *) arg;
+  PT_NODE *name = pt_trigger_text_remote_name (node);
+
+  if (name != NULL && name->buffer_pos >= 0)
+    {
+      struct pt_trigger_text_remote *remote =
+	(struct pt_trigger_text_remote *) parser_alloc (parser, sizeof (struct pt_trigger_text_remote));
+
+      if (remote == NULL)
+	{
+	  info->list.failed = true;
+	  *continue_walk = PT_STOP_WALK;
+	}
+      else
+	{
+	  remote->buffer_pos = name->buffer_pos;
+	  remote->next = info->remote_names;
+	  info->remote_names = remote;
+	}
+    }
+
+  return node;
+}
+
+/*
+ * pt_trigger_text_is_remote_name () - check if the name that ends at the position is that of a table of a
+ *                                     remote server, or of a synonym of one
+ */
+static bool
+pt_trigger_text_is_remote_name (const PT_TRIGGER_TEXT_INFO * info, int buffer_pos)
+{
+  const struct pt_trigger_text_remote *remote;
+
+  for (remote = info->remote_names; remote != NULL; remote = remote->next)
+    {
+      if (remote->buffer_pos == buffer_pos)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_trigger_text_qualify_remote_synonym () - write the synonym a table of a remote server is named by
+ *                                             as [<owner>.<synonym>]
+ *   buffer_pos(in): end of the name in the parse buffer
+ *
+ * Note: the rewrite for DBLink puts the table in the place of the synonym, so the tree no longer has the
+ *       name the text has. The text names the table itself when '@' follows the name.
+ */
+static void
+pt_trigger_text_qualify_remote_synonym (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO * info, int buffer_pos)
+{
+  PT_STATIC_SQL_EDIT_LIST *list = &info->list;
+  const PT_STATIC_SQL_TOKEN *token;
+  char written[DB_MAX_IDENTIFIER_LENGTH], unique_name[DB_MAX_IDENTIFIER_LENGTH];
+  int i, k, first, start, end, len;
+
+  i = (buffer_pos < 0) ? -1 : pt_static_sql_token_ending_at (list, buffer_pos - info->base);
+  if (i < 0 || list->tokens[i].kind == PT_SS_TOKEN_PUNCT)
+    {
+      list->failed = true;
+      return;
+    }
+
+  if (pt_static_sql_token_is (list, i + 1, '@'))
+    {
+      /* <table>@<server> */
+      return;
+    }
+
+  /* <synonym>, <owner>.<synonym> or [<owner>.<synonym>] */
+  first = (pt_static_sql_token_is (list, i - 1, '.') && i >= 2
+	   && list->tokens[i - 2].kind != PT_SS_TOKEN_PUNCT) ? i - 2 : i;
+  len = 0;
+  for (k = first; k <= i; k += 2)
+    {
+      token = &list->tokens[k];
+      start = token->start;
+      end = token->end;
+      if (token->kind == PT_SS_TOKEN_QUOTED)
+	{
+	  start++;
+	  end--;
+	}
+      if (end <= start || len + (end - start) + 2 > (int) sizeof (written))
+	{
+	  list->failed = true;
+	  return;
+	}
+      if (k > first)
+	{
+	  written[len++] = '.';
+	}
+      memcpy (written + len, list->text + start, end - start);
+      len += end - start;
+    }
+  written[len] = '\0';
+
+  if (strchr (written, '.') != strrchr (written, '.')
+      || sm_user_specified_name (written, unique_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+    {
+      er_clear ();
+      list->failed = true;
+      return;
+    }
+
+  if (db_find_synonym (unique_name) == NULL)
+    {
+      /* not what the text names */
+      er_clear ();
+      list->failed = true;
+      return;
+    }
+
+  pt_trigger_text_qualify_name (parser, info, buffer_pos, unique_name);
+}
+
+static PT_NODE *
+pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_TRIGGER_TEXT_INFO *info = (PT_TRIGGER_TEXT_INFO *) arg;
+  PT_NODE *name;
+
+  if (info->list.failed)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_DBLINK_TABLE:
+    case PT_DBLINK_TABLE_DML:
+      /* the names of a remote server */
+      name = pt_trigger_text_remote_name (node);
+      if (name != NULL && !info->resolved)
+	{
+	  pt_trigger_text_qualify_remote_synonym (parser, info, name->buffer_pos);
+	}
+      *continue_walk = PT_LIST_WALK;
+      break;
+
+    case PT_SPEC:
+      name = node->info.spec.entity_name;
+      if (name == NULL || name->node_type != PT_NAME)
+	{
+	  break;
+	}
+      if (node->info.spec.remote_server_name != NULL)
+	{
+	  if (!info->resolved)
+	    {
+	      pt_trigger_text_qualify_remote_synonym (parser, info, name->buffer_pos);
+	    }
+	}
+      else if (info->resolved && node->info.spec.flat_entity_list != NULL
+	       && node->info.spec.flat_entity_list->node_type == PT_NAME
+	       && node->info.spec.flat_entity_list->info.name.original != NULL)
+	{
+	  pt_trigger_text_qualify_name (parser, info, name->buffer_pos,
+					node->info.spec.flat_entity_list->info.name.original);
+	}
+      break;
+
+    case PT_NAME:
+      /* the names pt_set_user_specified_name () gives an owner */
+      if (!info->resolved && !pt_trigger_text_is_remote_name (info, node->buffer_pos)
+	  && node->info.name.original != NULL
+	  && (PT_NAME_INFO_IS_FLAGED (node, PT_NAME_INFO_USER_SPECIFIED)
+	      || node->info.name.meta_class == PT_META_CLASS))
+	{
+	  pt_trigger_text_qualify_name (parser, info, node->buffer_pos, node->info.name.original);
+	}
+      break;
+
+    case PT_CTE:
+      /* the compiler of the text does not find a common table expression, and reads its name as a table */
+      info->list.failed = true;
+      break;
+
+    case PT_FUNCTION:
+      if (!info->resolved && node->info.function.function_type == PT_GENERIC)
+	{
+	  pt_trigger_text_qualify_function (parser, info, node);
+	}
+      break;
+
+    case PT_METHOD_CALL:
+      /* a stored procedure the text calls without its owner is not found in the text once the names are resolved */
+      name = node->info.method_call.method_name;
+      if (info->resolved && name != NULL && name->node_type == PT_NAME && name->info.name.original != NULL
+	  && strchr (name->info.name.original, '.') == NULL
+	  && (jsp_is_exist_stored_procedure (name->info.name.original) || er_errid () != NO_ERROR))
+	{
+	  info->list.failed = true;
+	}
+      break;
+
+    case PT_EXPR:
+      if (node->info.expr.op == PT_WEEKF && node->info.expr.arg2 != NULL
+	  && node->info.expr.arg2->node_type == PT_VALUE && node->info.expr.arg2->buffer_pos < 0)
+	{
+	  /* the mode of WEEK () not written is taken from default_week_format by the parser */
+	  info->list.failed = true;
+	}
+      else if (!info->resolved && PT_IS_SERIAL (node->info.expr.op))
+	{
+	  name = node->info.expr.arg1;
+	  if (name != NULL && name->node_type == PT_NAME && name->info.name.original != NULL)
+	    {
+	      pt_trigger_text_qualify_name (parser, info, name->buffer_pos, name->info.name.original);
+	    }
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  return node;
+}
+
+/*
+ * pt_trigger_text_depends_on_parameters () - check if the text is lexed differently by the parameters of the session
+ *					       that compiles it later
+ *   return: true if so
+ *   list(in): text and its tokens
+ *
+ * Note: the text is lexed again by each session that compiles the trigger, while the tree was lexed with the
+ *	 parameters of the creator:
+ *	 - a backslash in a string literal is an escape or not by no_backslash_escapes (a session parameter)
+ *	 - "..." is a delimited identifier or a string literal by ansi_quotes (a client parameter)
+ */
+static bool
+pt_trigger_text_depends_on_parameters (const PT_STATIC_SQL_EDIT_LIST * list)
+{
+  int i;
+
+  for (i = 0; i < list->token_count; i++)
+    {
+      const PT_STATIC_SQL_TOKEN *token = &list->tokens[i];
+
+      if (token->kind != PT_SS_TOKEN_QUOTED)
+	{
+	  continue;
+	}
+      if (list->text[token->start] == '"')
+	{
+	  return true;
+	}
+      if (list->text[token->start] == '\''
+	  && memchr (list->text + token->start, '\\', token->end - token->start) != NULL)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_trigger_text_as_written () - the text of a trigger condition or action as it is written,
+ *                                 with each name that has an owner as [<owner>.<name>]
+ *   return: the text, or NULL when the text printed from the tree is to be kept instead
+ *   parser(in):
+ *   tree(in): the condition or the action parsed from the text
+ *   buffer(in): the parse buffer, from buffer_base on
+ *   buffer_base(in): position of the first character of buffer
+ *   start(in): position of the text in the parse buffer
+ *   end(in): end of the text in the parse buffer
+ *   resolved(in): the names are resolved
+ *
+ * Note: the text is not kept when it is lexed differently by the parameters of the session that compiles it later
+ *       (see pt_trigger_text_depends_on_parameters ()), when it has a common table expression or a string literal
+ *       read in a charset or a collation other than those of the system, when a name is not found in the text,
+ *       or when loaddb --no-user-specified-name may find a table of another owner than the one the name gets.
+ */
+char *
+pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char *buffer, int buffer_base, int start,
+			    int end, bool resolved)
+{
+  PT_TRIGGER_TEXT_INFO info;
+  char *text, *result, *p;
+  int i, length, copied;
+
+  if (tree == NULL || buffer == NULL || buffer_base < 0 || start <= 0 || start < buffer_base || end <= start
+      || (int) strnlen (buffer, end - buffer_base) < end - buffer_base || pt_has_error (parser))
+    {
+      return NULL;
+    }
+
+  /* loaddb --no-user-specified-name finds a table of another owner by its name; the printed text has that owner */
+  if (db_get_client_type () == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2)
+    {
+      return NULL;
+    }
+
+  buffer -= buffer_base;
+  for (; start < end && PT_SS_IS_SPACE (buffer[start]); start++);
+  for (; end > start && PT_SS_IS_SPACE (buffer[end - 1]); end--);
+  if (end <= start)
+    {
+      return NULL;
+    }
+
+  text = (char *) parser_alloc (parser, end - start + 1);
+  if (text == NULL)
+    {
+      return NULL;
+    }
+  memcpy (text, buffer + start, end - start);
+  text[end - start] = '\0';
+
+  memset (&info, 0, sizeof (info));
+  info.list.text = text;
+  info.list.text_len = end - start;
+  info.list.backslash_escapes = !prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES)
+    && !parser->flag.strings_have_no_escapes;
+  info.list.ansi_quotes = prm_get_bool_value (PRM_ID_ANSI_QUOTES);
+  info.base = start;
+  info.resolved = resolved;
+
+  if (!pt_static_sql_tokenize (parser, &info.list) || info.list.token_count == 0
+      || pt_trigger_text_depends_on_parameters (&info.list))
+    {
+      return NULL;
+    }
+
+  /* CREATE TRIGGER reads a string literal in the charset and the collation of the client, and the compiler of the
+   * text in those of the system. The printed text has the charset introducer and the collation. */
+  if (!resolved
+      && (lang_get_client_charset () != LANG_SYS_CODESET || lang_get_client_collation () != LANG_SYS_COLLATION))
+    {
+      for (i = 0; i < info.list.token_count; i++)
+	{
+	  if (info.list.tokens[i].kind == PT_SS_TOKEN_QUOTED && text[info.list.tokens[i].start] == '\'')
+	    {
+	      return NULL;
+	    }
+	}
+    }
+
+  /* "||" read as OR is written as OR: the compiler of the text reads "||" by pipes_as_concat of its own session */
+  if (!prm_get_bool_value (PRM_ID_PIPES_AS_CONCAT))
+    {
+      for (i = 0; i + 1 < info.list.token_count; i++)
+	{
+	  if (pt_static_sql_token_is (&info.list, i, '|') && pt_static_sql_token_is (&info.list, i + 1, '|')
+	      && info.list.tokens[i].end == info.list.tokens[i + 1].start)
+	    {
+	      pt_static_sql_add_edit (parser, &info.list, info.list.tokens[i].start, info.list.tokens[i + 1].end,
+				      " or ", -1);
+	      i++;
+	    }
+	}
+    }
+
+  if (!resolved)
+    {
+      /* a name the rewrite for DBLink copied is found in the text once, as the remote table it names */
+      (void) parser_walk_tree (parser, tree, pt_trigger_text_remote_names_pre, &info, NULL, NULL);
+    }
+  (void) parser_walk_tree (parser, tree, pt_trigger_text_names_pre, &info, NULL, NULL);
+
+  if (info.list.failed)
+    {
+      return NULL;
+    }
+
+  length = info.list.text_len + 1;
+  if (info.list.count > 0)
+    {
+      qsort (info.list.edits, info.list.count, sizeof (PT_STATIC_SQL_EDIT), pt_static_sql_compare_edits);
+      for (i = 0; i < info.list.count; i++)
+	{
+	  length += (int) strlen (info.list.edits[i].text);
+	}
+    }
+
+  result = (char *) parser_alloc (parser, length);
+  if (result == NULL)
+    {
+      return NULL;
+    }
+
+  p = result;
+  copied = 0;
+  for (i = 0; i < info.list.count; i++)
+    {
+      const PT_STATIC_SQL_EDIT *edit = &info.list.edits[i];
+
+      /* a name is found once for each node copied from it */
+      if (i > 0 && edit->start == info.list.edits[i - 1].start)
+	{
+	  continue;
+	}
+      memcpy (p, text + copied, edit->start - copied);
+      p += edit->start - copied;
+      copied = edit->end;
+      strcpy (p, edit->text);
+      p += strlen (edit->text);
+    }
+  strcpy (p, text + copied);
+
+  return result;
+}
+
+/*
+ * pt_trigger_text_is_update_object () - check if the text of a trigger action is an UPDATE OBJECT statement
+ *   return: true if the first two words are UPDATE and OBJECT
+ *   text(in): the stored text of the action
+ *
+ * Note: the text is kept as it is written, so blanks and comments may be found before and between the words.
+ */
+bool
+pt_trigger_text_is_update_object (const char *text)
+{
+  PT_STATIC_SQL_EDIT_LIST list;
+  int start, end;
+
+  if (text == NULL)
+    {
+      return false;
+    }
+
+  memset (&list, 0, sizeof (list));
+  list.text = text;
+  list.text_len = (int) strlen (text);
+
+  if (pt_static_sql_next_token (&list, 0, &start, &end) != PT_SS_TOKEN_IDENT
+      || !pt_static_sql_token_equals (text, start, end, "update"))
+    {
+      return false;
+    }
+
+  return (pt_static_sql_next_token (&list, end, &start, &end) == PT_SS_TOKEN_IDENT
+	  && pt_static_sql_token_equals (text, start, end, "object"));
 }
 
 /*

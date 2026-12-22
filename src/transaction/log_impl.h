@@ -499,7 +499,7 @@ struct oos_repl_lob_chain
    * because one value's chunks span several xlocator_repl_force () calls. */
   int attrid;			/* target attribute of the chain */
   INT64 total_data_length;	/* the chain's own length - tells one chain from the next */
-  int last_chunk_index;		/* chunk_index applied most recently; must count down by one */
+  int last_chunk_index;		/* chunk_index applied most recently; the next one must be lower */
   OID last_chunk_oid;		/* the OID this slave gave that chunk = the link the next one needs */
   LOG_LSA last_chunk_identity_stamp;	/* that chunk's identity stamp; the head's goes into the stub */
 };
@@ -560,6 +560,8 @@ struct log_tdes
 				 * prepared, or when restart restored it in doubt. 0 if it is not prepared. Shown by
 				 * tranlist --global. */
   bool prepare_restored;	/* The prepared state was restored from the log at restart (not prepared in this run) */
+  char heuristic_decision;	/* 'C' or 'A' while cubrid killtran --commit-prepared or --rollback-prepared ends this
+				 * prepared branch (log_2pc_heuristic_end ()), 0 otherwise. Shown by tranlist --global. */
   /* The prepared slot this transaction holds (LOG_2PC_PREPARED_SLOT_KIND) and the global transaction of the XID in
    * gtrinfo. log_2pc_prepare_global_tran () sets them under TR_TABLE_CS and compares those of other transactions:
    * gtrinfo cannot be read there, logtb_clear_tdes () frees it without TR_TABLE_CS. logtb_clear_tdes () clears them. */
