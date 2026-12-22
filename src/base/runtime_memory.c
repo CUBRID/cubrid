@@ -1914,6 +1914,26 @@ rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc)
   rtmem_stage2_enforce (caller_acc);
 }
 
+/* Whether Stage 2 holds the session of this account for reclaim now; the memory it asks for next must be refused. */
+bool
+rtmem_session_account_is_chosen (rtmem_query_account_t * acc)
+{
+  if (acc == NULL || !rtmem_is_limit_enabled ())
+    {
+      return false;
+    }
+  rtmem_check_pressure_hook_account (acc);
+  if (__atomic_load_n (&g_rtmem_marked_accounts.v, __ATOMIC_ACQUIRE) == 0ULL)
+    {
+      return false;
+    }
+  rtmem_accounts_line *bucket = &g_rtmem_accounts[acc->active - 1U];
+  pthread_mutex_lock (&bucket->lock);
+  bool chosen = (acc->abort_since_sec != 0U);
+  pthread_mutex_unlock (&bucket->lock);
+  return chosen;
+}
+
 void
 rtmem_check_pressure_hook (void)
 {

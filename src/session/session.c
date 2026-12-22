@@ -85,6 +85,10 @@ static int rv;
 
 #define SESSIONS_HASH_SIZE 1000
 #define MAX_SESSION_VARIABLES_COUNT 20
+
+/* Values up to this size are not checked against runtime_memory_limit: all variables of a session together stay below
+ * the 4 MiB a session must hold to be chosen. */
+#define SESSION_VARIABLE_UNCHECKED_BYTES ((size_t) (64 * 1024))
 #define MAX_PREPARED_STATEMENTS_COUNT 20
 
 typedef struct session_info SESSION_INFO;
@@ -250,7 +254,7 @@ static int session_drop_variable (SESSION_STATE * state_p, const DB_VALUE * name
 
 static void free_session_variable (SESSION_VARIABLE * var, rtmem_query_account_t * acc);
 
-static void update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value, rtmem_query_account_t * acc);
+static int update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value, rtmem_query_account_t * acc);
 
 static DB_VALUE *db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, rtmem_query_account_t * acc);
 
@@ -1528,8 +1532,7 @@ session_add_variable (THREAD_ENTRY * thread_p, SESSION_STATE * state_p, const DB
       if (intl_identifier_casecmp (name_str, current->name) == 0)
 	{
 	  /* if it already exists, just update the value */
-	  update_session_variable (current, value, acc);
-	  return NO_ERROR;
+	  return update_session_variable (current, value, acc);
 	}
 
       /* the variable of the broker must not take one of the variables the user may define */
@@ -1588,7 +1591,7 @@ error:
  * db_value_alloc_and_copy () - create a DB_VALUE on the heap
  * return   : DB_VALUE or NULL
  * src (in) : value to copy
- * accounted_bytes (out) : bytes accounted into acc
+ * accounted_bytes (in/out) : in, the bytes of the value this one replaces; out, bytes accounted into acc
  * acc (in) : owning session runtime memory account, or NULL
  */
 static DB_VALUE *
@@ -1601,9 +1604,11 @@ db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, rtmem_q
   size_t alloc_bytes = 0;
   char *str = NULL;
   const char *src_str;
+  size_t replaced_bytes = 0;
 
   if (accounted_bytes != NULL)
     {
+      replaced_bytes = *accounted_bytes;
       *accounted_bytes = 0;
     }
 
@@ -1644,6 +1649,10 @@ db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, rtmem_q
 
       src_dbtype = DB_TYPE_VARCHAR;
       free_and_init (dest);
+      if (accounted_bytes != NULL)
+	{
+	  *accounted_bytes = replaced_bytes;
+	}
       dest = db_value_alloc_and_copy (&conv, accounted_bytes, acc);
       pr_clear_value (&conv);
 
@@ -1653,6 +1662,13 @@ db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, rtmem_q
   length = db_get_string_size (src);
   scale = 0;
   alloc_bytes = (size_t) length + 1U;
+  /* SET runs no query on the server, so no abort of a query would stop a session chosen by Stage 2 from growing. */
+  if (alloc_bytes > MAX (replaced_bytes, SESSION_VARIABLE_UNCHECKED_BYTES) && rtmem_session_account_is_chosen (acc))
+    {
+      free_and_init (dest);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, alloc_bytes);
+      return NULL;
+    }
   str = (char *) malloc (alloc_bytes);
   if (str == NULL)
     {
@@ -1706,18 +1722,23 @@ db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, rtmem_q
 
 /*
  * update_session_variable () - update the value of a session variable
- * return : void
+ * return : error code or NO_ERROR
  * var (in/out)	  : the variable to update
  * new_value (in) : the new value
  * acc (in)       : owning session runtime memory account, or NULL
  */
-static void
+static int
 update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value, rtmem_query_account_t * acc)
 {
-  size_t new_accounted = 0;
+  size_t new_accounted = var->accounted_bytes;
   DB_VALUE *value = db_value_alloc_and_copy (new_value, &new_accounted, acc);
+  if (value == NULL)
+    {
+      /* the variable keeps its value */
+      return ER_FAILED;
+    }
   const DB_TYPE type = var->value != NULL ? DB_VALUE_DOMAIN_TYPE (var->value) : DB_TYPE_NULL;
-  if (value != NULL && DB_IS_NULL (value) && type != DB_TYPE_NULL)
+  if (DB_IS_NULL (value) && type != DB_TYPE_NULL)
     {
       /* CBRD-27583: a session variable's type is its value's domain; assigning NULL keeps that type, as a NULL of it */
       db_value_domain_init (value, type, db_value_precision (var->value), db_value_scale (var->value));
@@ -1749,6 +1770,8 @@ update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value, rtm
 
   var->value = value;
   var->accounted_bytes = new_accounted;
+
+  return NO_ERROR;
 }
 
 /*
