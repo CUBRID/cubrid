@@ -324,7 +324,7 @@ static void ux_note_executed (int stmt_type);
 
 static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values);
 static int check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_statements);
-static void log_unexecuted_statements (unsigned int seq_num, const char *func_name, int num_statements);
+static void log_skipped_statements (unsigned int seq_num, const char *func_name, int num_statements);
 static bool stmt_cache_is_on (void);
 static bool stmt_cache_serves (int flag, int replace_rule_idx);
 static int stmt_cache_variant (char flag, char auto_commit_mode);
@@ -1712,6 +1712,7 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 	  err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
 	  goto prepare_error;
 	}
+      srv_handle->num_statements = db_statement_count (session);
 
       stmt_id = db_compile_statement (session);
       // This is reached when calling an SP function or method using CallableStatement.       
@@ -2824,6 +2825,19 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
   hm_qresult_end (srv_handle, FALSE);
   srv_handle->is_from_current_transaction = true;
   session = (DB_SESSION *) srv_handle->session;
+
+  srv_handle->unexecuted_statements = 0;
+  if (srv_handle->num_statements > 1)
+    {
+      /* only the CALL runs here, with CCI_EXEC_QUERY_ALL too */
+      err_code = check_unexecuted_statements (srv_handle, 0, srv_handle->num_statements);
+      if (err_code != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  goto execute_error;
+	}
+    }
+
   num_bind = srv_handle->num_markers;
 
   if (num_bind > 0)
@@ -3151,15 +3165,6 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       res_count = db_execute_statement (session, stmt_id, &result);
       SQL_LOG2_EXEC_END (as_info->cur_sql_log2, stmt_id, res_count);
 
-      if (num_statements > 1)
-	{
-	  /* MULTI_STATEMENT_UNEXECUTED=IGNORE: the first statement ran, failed or not */
-	  char batch_name[32];
-
-	  snprintf (batch_name, sizeof (batch_name), "batch %d", query_index + 1);
-	  log_unexecuted_statements (0, batch_name, num_statements);
-	}
-
       update_query_execution_count (as_info, stmt_type);
 
       if (er_stmt_fail_get () != NO_ERROR)
@@ -3183,6 +3188,15 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	{
 	  db_query_end (result);
 	  goto batch_error;
+	}
+
+      if (num_statements > 1)
+	{
+	  /* MULTI_STATEMENT_UNEXECUTED=IGNORE: the first statement ran */
+	  char batch_name[32];
+
+	  snprintf (batch_name, sizeof (batch_name), "batch %d", query_index + 1);
+	  log_skipped_statements (0, batch_name, num_statements);
 	}
 
       /* success; peek the values in tuples */
@@ -12403,29 +12417,29 @@ report_abnormal_host_status (int err_code)
 
 /*
  * check_unexecuted_statements () - CBRD-27763: an execution that runs only the first statement of a text of several
- *   statements (execute without CCI_EXEC_QUERY_ALL, execute_array, execute_batch) refuses the text when
+ *   statements (execute without CCI_EXEC_QUERY_ALL, execute_call, execute_array, execute_batch) refuses the text when
  *   MULTI_STATEMENT_UNEXECUTED is ERROR, and runs its first statement only when IGNORE
  *
  *   return: NO_ERROR, or ER_IT_MULTIPLE_STATEMENT (set)
- *   srv_handle(in/out): the handle of execute or execute_array; NULL for a query of execute_batch
+ *   srv_handle(in/out): the handle of the execution; NULL for a query of execute_batch
  *   batch_no(in): the query of execute_batch, from 1; 0 for the others
  *   num_statements(in): the statements of the text
  *
- *   note: IGNORE notes the skipped statements in the SQL log once the execution has run, after the line of its result
- *   (ux_log_unexecuted_statements (), or execute_batch itself for its query), so that a line reading "execute" stays
- *   the line that starts or ends an execution for the SQL log tools (broker_log_top, broker_log_converter, ...).
- *   ERROR logs nothing here for execute and execute_array, whose result line carries the error; a query of
- *   execute_batch has no result line, so its error is logged here.
+ *   note: the SQL log notes it after the line of the result (ux_log_unexecuted_statements ()), so that a line reading
+ *   "execute" stays the line that starts or ends an execution for the SQL log tools (broker_log_top,
+ *   broker_log_converter, ...).  a query of execute_batch has no result line: its error is logged here, and
+ *   execute_batch notes the statements IGNORE skipped.
  */
 static int
 check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_statements)
 {
+  if (srv_handle != NULL)
+    {
+      srv_handle->unexecuted_statements = num_statements;
+    }
+
   if (shm_appl->multi_stmt_unexecuted == MULTI_STMT_UNEXECUTED_IGNORE)
     {
-      if (srv_handle != NULL)
-	{
-	  srv_handle->unexecuted_statements = num_statements;
-	}
       return NO_ERROR;
     }
 
@@ -12440,16 +12454,16 @@ check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_st
 }
 
 /*
- * log_unexecuted_statements () - CBRD-27763: note in the SQL log the statements an execution under
+ * log_skipped_statements () - CBRD-27763: note in the SQL log the statements an execution under
  *   MULTI_STATEMENT_UNEXECUTED=IGNORE skipped
  *
  *   return: none
  *   seq_num(in): the query sequence number of the SQL log
- *   func_name(in): the execution: "execute", "execute_array" or "batch <n>"
+ *   func_name(in): the execution: "execute", "execute_call", "execute_array" or "batch <n>"
  *   num_statements(in): the statements of the text
  */
 static void
-log_unexecuted_statements (unsigned int seq_num, const char *func_name, int num_statements)
+log_skipped_statements (unsigned int seq_num, const char *func_name, int num_statements)
 {
   const char *per_row = (strcmp (func_name, "execute_array") == 0) ? " for each row" : "";
 
@@ -12459,23 +12473,38 @@ log_unexecuted_statements (unsigned int seq_num, const char *func_name, int num_
 }
 
 /*
- * ux_log_unexecuted_statements () - CBRD-27763: after the result line of execute or execute_array, note the
- *   statements it skipped under MULTI_STATEMENT_UNEXECUTED=IGNORE (check_unexecuted_statements ())
+ * ux_log_unexecuted_statements () - CBRD-27763: after the result line of an execution, note in the SQL log that
+ *   MULTI_STATEMENT_UNEXECUTED refused its text (ERROR), or the statements it skipped (IGNORE)
  *
  *   return: none
  *   srv_handle(in/out):
- *   func_name(in): "execute" or "execute_array"
+ *   func_name(in): "execute", "execute_call" or "execute_array"
+ *   ret_code(in): the result of the execution; a first statement that failed under IGNORE has its error in the result
+ *                 line, and nothing is noted
  */
 void
-ux_log_unexecuted_statements (T_SRV_HANDLE * srv_handle, const char *func_name)
+ux_log_unexecuted_statements (T_SRV_HANDLE * srv_handle, const char *func_name, int ret_code)
 {
+  int num_statements;
+
   if (srv_handle == NULL || srv_handle->unexecuted_statements <= 1)
     {
       return;
     }
 
-  log_unexecuted_statements (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), func_name, srv_handle->unexecuted_statements);
+  num_statements = srv_handle->unexecuted_statements;
   srv_handle->unexecuted_statements = 0;
+
+  if (shm_appl->multi_stmt_unexecuted != MULTI_STMT_UNEXECUTED_IGNORE)
+    {
+      cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false,
+		     "error: %s: the text has %d statements, so none of them ran (MULTI_STATEMENT_UNEXECUTED=ERROR)",
+		     func_name, num_statements);
+    }
+  else if (ret_code >= 0)
+    {
+      log_skipped_statements (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), func_name, num_statements);
+    }
 }
 
 /*

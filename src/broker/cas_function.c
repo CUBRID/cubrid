@@ -893,7 +893,7 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 		 elapsed_msec, (client_cache_reusable == TRUE) ? " (CC)" : "",
 		 (srv_handle->use_query_cache == true) ? " (QC)" : "", eid_string);
   /* CBRD-27763: after the result line, so that the SQL log tools still pair the lines of the execution */
-  ux_log_unexecuted_statements (srv_handle, exec_func_name);
+  ux_log_unexecuted_statements (srv_handle, exec_func_name, ret_code);
 
   plan = db_get_execution_plan ();
 
@@ -1991,7 +1991,7 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
 		 (ret_code < 0) ? "error:" : "", err_info.err_number, get_tuple_count (srv_handle), elapsed_sec,
 		 elapsed_msec, "", (srv_handle->use_query_cache == true) ? " (QC)" : "", eid_string);
   /* CBRD-27763: after the result line, as in fn_execute_internal () */
-  ux_log_unexecuted_statements (srv_handle, "execute_array");
+  ux_log_unexecuted_statements (srv_handle, "execute_array", ret_code);
 
 
   query_timeout =

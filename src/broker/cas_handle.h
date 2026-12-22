@@ -141,13 +141,14 @@ struct t_srv_handle
   char replace_fallback;	/* 1 = handle was self-healed to the original query after a
 				 * replacement-query execute failure; the next successful recompile
 				 * adopts the compiled statement as prepared (is_prepared -> TRUE) */
-  int num_statements;		/* CBRD-27763: statements of the text ux_prepare () parsed (0: not parsed there) */
+  int num_statements;		/* CBRD-27763: statements of the text ux_prepare () parsed (0: a kept compilation of the
+				 * statement cache, which is of one statement) */
   char compiles_with_values;	/* CBRD-27763: a text of several statements with host or session variables: every
 				 * execution compiles each statement at its turn with its values
 				 * (db_driver_compiles_with_values ()), so the handle stays unprepared */
-  int unexecuted_statements;	/* CBRD-27763: MULTI_STATEMENT_UNEXECUTED=IGNORE: the statements of the text the
-				 * last execute or execute_array ran only the first of, for the SQL log after its
-				 * result line (ux_log_unexecuted_statements ()) */
+  int unexecuted_statements;	/* CBRD-27763: the statements of the text the last execute, execute_call or
+				 * execute_array refused, or ran only the first of (MULTI_STATEMENT_UNEXECUTED),
+				 * for the SQL log after its result line (ux_log_unexecuted_statements ()) */
   char qr_demote_pending;	/* 1 = ux_execute_array demoted the rule and the handle still has to
 				 * be swapped back to the original query; fn_execute_array applies it
 				 * after all logging so the logs describe the query that really ran */
