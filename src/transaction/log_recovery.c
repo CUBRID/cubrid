@@ -2747,7 +2747,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
   int start_record_block, end_record_block;
   char null_buffer[block_size + MAX_ALIGNMENT], *null_block;
   int max_num_blocks = LOG_PAGESIZE / block_size;
-  int last_checked_page_id = NULL_PAGEID;
+  LOG_PAGEID last_checked_page_id = NULL_PAGEID;
   bool is_log_page_broken;
 
   aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
@@ -4325,7 +4325,8 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 
 		if (rec_info_redo.m_logrec.data.rcvindex == RVVAC_COMPLETE)
 		  {
-		    /* Reset log header MVCC info */
+		    /* Reset log header MVCC info here, in log order, before later MVCC op records set it again. The redo
+		     * of this record does not reset it: in server mode it may run on a parallel redo worker later. */
 		    logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
 		    /* MVCC op records before this one are vacuumed: the search for lost blocks must not go past it */
 		    vacuum_set_recovery_lsa (&rcv_lsa);
@@ -6012,7 +6013,7 @@ log_recovery_notpartof_volumes (THREAD_ENTRY * thread_p)
       free_and_init (alloc_extpath);
     }
 
-  (void) logpb_recreate_volume_info (thread_p);
+  (void) logpb_recreate_volume_info (thread_p, false);
 
 }
 
@@ -6192,7 +6193,8 @@ log_recovery_resetlog (THREAD_ENTRY * thread_p, const LOG_LSA * new_append_lsa, 
   LOG_RESET_PREV_LSA (new_prev_lsa);
 
   log_Gl.hdr.mvcc_op_log_lsa.set_null ();
-  log_Gl.hdr.vacuum_last_blockid = 0;
+  /* no block is known to be vacuumed, not even block 0 */
+  log_Gl.hdr.vacuum_last_blockid = VACUUM_NULL_LOG_BLOCKID;
 
   // set a flag that active log was reset; some operations may be affected
   log_Gl.hdr.was_active_log_reset = true;

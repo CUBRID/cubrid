@@ -432,6 +432,8 @@ db_init_prepare_info (DB_PREPARE_INFO * info)
   info->host_var_format_classes = NULL;
   info->auto_param_count = 0;
   info->recompile = 0;
+  /* filled only for a SELECT (do_process_prepare_statement ()); any other statement packs it as is */
+  info->do_cache = 0;
   info->oids_included = 0;
   info->is_click_counter = 0;
   info->is_method_on_target = 0;
@@ -1245,6 +1247,7 @@ db_init_query_result (DB_QUERY_RESULT * r, DB_RESULT_TYPE r_type)
 	r->res.s.query_id = -1;
 	r->res.s.stmt_id = -1;
 	r->res.s.stmt_type = (CUBRID_STMT_TYPE) 0;
+	r->res.s.query_ends_with_tran = false;
 	CACHE_TIME_RESET (&r->res.s.cache_time);
       }
       break;
@@ -1439,6 +1442,11 @@ db_clear_client_query_result (int notify_server, bool end_holdable)
 	{
 	  /* if end_holdable is false, only end queries that are not holdable */
 	  db_query_end_internal (*qres_ptr, notify_server);
+	}
+      else if ((*qres_ptr)->type == T_SELECT && (*qres_ptr)->res.s.query_ends_with_tran)
+	{
+	  /* the result stays, but its query has ended and the id may go to a later query */
+	  (*qres_ptr)->res.s.query_id = NULL_QUERY_ID;
 	}
     }
 }
