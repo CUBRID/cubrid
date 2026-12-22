@@ -1843,6 +1843,41 @@ db_set_host_var_compiled_domains (PARSER_CONTEXT * parser)
 }
 
 /*
+ * db_forget_host_var_positions () - CBRD-27763: before the next statement of a text of several statements compiles, drop
+ *   the positions the statement before it gave the host variables: the auto-parameterized literals, the derived
+ *   positions and the domains. That statement has run already (the CAS compiles each one just before it executes it),
+ *   and the first translation of a statement makes its positions only when there are none
+ *   (pt_assign_host_var_positions ()). The values of the user's positions stay.
+ */
+static void
+db_forget_host_var_positions (PARSER_CONTEXT * parser)
+{
+  for (int i = parser->host_var_count; i < parser->host_var_count + parser->auto_param_count; i++)
+    {
+      db_value_clear (&parser->host_variables[i]);
+    }
+  parser->auto_param_count = 0;
+  parser->host_var_derived_count = 0;
+  free_and_init (parser->host_var_derived_from);
+  if (parser->host_var_derived_pads != NULL)
+    {
+      free_and_init (parser->host_var_derived_pads);
+    }
+  for (int i = 0; i < parser->host_var_count; i++)
+    {
+      parser->host_var_expected_domains[i] = tp_domain_resolve_default (DB_TYPE_UNKNOWN);
+      if (parser->host_var_compiled_domains != NULL)
+	{
+	  parser->host_var_compiled_domains[i] = NULL;
+	}
+      if (parser->host_var_bind_domains != NULL)
+	{
+	  parser->host_var_bind_domains[i] = NULL;
+	}
+    }
+}
+
+/*
  * db_has_untyped_host_var () - CBRD-27583: whether a value-typed position has no compiled domain yet, or a STR_TO_DATE
  *   format position no format class: the statement was compiled without values and has no plan until an execution
  *   compiles the plan of its signature
@@ -1991,6 +2026,11 @@ db_compile_statement_local_internal (DB_SESSION * session)
 
   /* forget about any previous parsing errors, if any */
   pt_reset_error (parser);
+
+  if (session->dimension > 1 && parser->host_var_derived_from != NULL)
+    {
+      db_forget_host_var_positions (parser);
+    }
 
   /* CBRD-27583: the session's host variables are this statement's only when it has markers of its own: an EXECUTE
    * leaves the prepared statement's values in the session's parser */
