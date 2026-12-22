@@ -136,7 +136,6 @@ static PARSER_VARCHAR *chksum_print_lower_bound_string (PARSER_CONTEXT * parser,
 							int pk_col_cnt);
 static PARSER_VARCHAR *chksum_get_quote_escaped_lower_bound (PARSER_CONTEXT * parser,
 							     PARSER_VARCHAR * orig_lower_bound);
-static void chksum_build_name_expr (const char *src, char *dst, size_t dst_size);
 static void chksum_escape_quotes (const char *src, char *dst, size_t dst_size);
 static PARSER_VARCHAR *chksum_print_attribute_list (PARSER_CONTEXT * parser, DB_ATTRIBUTE * attributes);
 static PARSER_VARCHAR *chksum_get_next_lower_bound (PARSER_CONTEXT * parser, const char *table_name,
@@ -1114,7 +1113,7 @@ chksum_print_checksum_query (PARSER_CONTEXT * parser, const char *table_name, DB
   PARSER_VARCHAR *escaped_lower_bound = NULL;
   char chunk_id_str[15];
   char chunk_size_str[15];
-  char name_expr[11 * DB_MAX_IDENTIFIER_LENGTH + 16];	/* margin for CHR(92) concatenation */
+  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping */
 
   assert (parser != NULL);
 
@@ -1124,7 +1123,7 @@ chksum_print_checksum_query (PARSER_CONTEXT * parser, const char *table_name, DB
 
   att_list = chksum_print_attribute_list (parser, attributes);
   escaped_lower_bound = chksum_get_quote_escaped_lower_bound (parser, lower_bound);
-  chksum_build_name_expr (table_name, name_expr, sizeof (name_expr));
+  chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
 
   /* query for calculating checksum */
   buffer = pt_append_nulstring (parser, buffer, "REPLACE INTO ");
@@ -1133,9 +1132,9 @@ chksum_print_checksum_query (PARSER_CONTEXT * parser, const char *table_name, DB
     pt_append_nulstring (parser, buffer,
 			 "(" CHKSUM_TABLE_CLASS_NAME_COL ", " CHKSUM_TABLE_CHUNK_ID_COL ", "
 			 CHKSUM_TABLE_LOWER_BOUND_COL ", " CHKSUM_TABLE_COUNT_COL ", " CHKSUM_TABLE_CHUNK_CHECKSUM_COL
-			 ", " CHKSUM_TABLE_BEGINS_AT_COL ") " "SELECT ");
-  buffer = pt_append_nulstring (parser, buffer, name_expr);
-  buffer = pt_append_nulstring (parser, buffer, ", ");
+			 ", " CHKSUM_TABLE_BEGINS_AT_COL ") " "SELECT '");
+  buffer = pt_append_nulstring (parser, buffer, escaped_table_name);
+  buffer = pt_append_nulstring (parser, buffer, "', ");
   buffer = pt_append_nulstring (parser, buffer, chunk_id_str);
   buffer = pt_append_nulstring (parser, buffer, ", '");
   buffer = pt_append_varchar (parser, buffer, escaped_lower_bound);
@@ -1159,9 +1158,9 @@ chksum_print_checksum_query (PARSER_CONTEXT * parser, const char *table_name, DB
   buffer =
     pt_append_nulstring (parser, buffer,
 			 CHKSUM_TABLE_ELAPSED_TIME_COL " = SYS_DATETIME - " CHKSUM_TABLE_BEGINS_AT_COL " WHERE "
-			 CHKSUM_TABLE_CLASS_NAME_COL " = ");
-  buffer = pt_append_nulstring (parser, buffer, name_expr);
-  buffer = pt_append_nulstring (parser, buffer, " AND " CHKSUM_TABLE_CHUNK_ID_COL " = ");
+			 CHKSUM_TABLE_CLASS_NAME_COL " = '");
+  buffer = pt_append_nulstring (parser, buffer, escaped_table_name);
+  buffer = pt_append_nulstring (parser, buffer, "' AND " CHKSUM_TABLE_CHUNK_ID_COL " = ");
   buffer = pt_append_nulstring (parser, buffer, chunk_id_str);
   buffer = pt_append_nulstring (parser, buffer, ";");
 
@@ -1332,97 +1331,6 @@ chksum_get_quote_escaped_lower_bound (PARSER_CONTEXT * parser, PARSER_VARCHAR * 
 }
 
 /*
- * chksum_build_name_expr () - build a value expression that reads back as src regardless of the
- *   no_backslash_escapes setting active when it is read
- *   return:
- *   src(in): nul-terminated identifier to embed in the generated SQL
- *   dst(out): buffer to receive the nul-terminated expression, e.g. "'a'" or "CONCAT('a', CHR(92), 'b')"
- *   dst_size(in): size of dst
- *
- * Note:
- *   - whether a backslash inside a '...' literal is itself an escape character depends on
- *     no_backslash_escapes, and a replicated statement can be read back with a different setting
- *     than the one active when it was built; CHR(92) always yields one backslash byte regardless
- *     of that setting, so src is split into literal runs at each backslash and joined with CHR(92)
- *     instead of embedding the backslash byte itself.
- *   - the runs are joined with CONCAT () rather than ||, which is a logical OR when
- *     pipes_as_concat is off.
- *   - table_name is bounded by DB_MAX_IDENTIFIER_LENGTH, so callers size dst at
- *     11 * DB_MAX_IDENTIFIER_LENGTH + 16; this worst case is asserted, not re-checked per byte.
- */
-static void
-chksum_build_name_expr (const char *src, char *dst, size_t dst_size)
-{
-  size_t i, j = 0, start;
-  bool in_literal = false;
-  bool is_backslash;
-  bool has_backslash = (strchr (src, '\\') != NULL);
-
-  /* e.g.
-   *   src = "a'b" -> dst = "'a''b'"
-   *   src = "a\b" -> dst = "CONCAT('a', CHR(92), 'b')"
-   *   src = ""    -> dst = "''" */
-  if (has_backslash)
-    {
-      memcpy (dst, "CONCAT(", 7);
-      j = 7;
-    }
-  start = j;
-
-  for (i = 0; src[i] != '\0'; i++)
-    {
-      is_backslash = (src[i] == '\\');
-
-      if (in_literal && is_backslash)
-	{
-	  dst[j++] = '\'';
-	  in_literal = false;
-	}
-
-      if (!in_literal)
-	{
-	  if (j > start)
-	    {
-	      memcpy (dst + j, ", ", 2);
-	      j += 2;
-	    }
-	  if (is_backslash)
-	    {
-	      memcpy (dst + j, "CHR(92)", 7);
-	      j += 7;
-	      continue;
-	    }
-	  dst[j++] = '\'';
-	  in_literal = true;
-	}
-
-      if (src[i] == '\'')
-	{
-	  dst[j++] = '\'';	/* extra copy for escaping */
-	}
-      dst[j++] = src[i];
-    }
-
-  if (in_literal)
-    {
-      dst[j++] = '\'';
-    }
-  else if (j == 0)
-    {
-      dst[j++] = '\'';
-      dst[j++] = '\'';
-    }
-
-  if (has_backslash)
-    {
-      dst[j++] = ')';
-    }
-
-  assert (j < dst_size);
-  dst[j] = '\0';
-}
-
-/*
  * chksum_escape_quotes () - double every single quote in src for use inside a '...' literal
  *   return:
  *   src(in): nul-terminated string to escape
@@ -1434,12 +1342,6 @@ chksum_build_name_expr (const char *src, char *dst, size_t dst_size)
  *     DB_MAX_IDENTIFIER_LENGTH, so callers size dst at 2 * DB_MAX_IDENTIFIER_LENGTH + 1.
  *   - with no_backslash_escapes off, a backslash is also an escape character inside '...', so a lone
  *     backslash right before the doubled quote would consume one of the two quotes; double it too.
- *   - unlike chksum_build_name_expr (), this produces the content of a '...' literal, not a whole
- *     expression; SCHEMA_DEF () requires a literal argument (csql_grammar.y, PT_IS_VALUE_NODE), so its
- *     two callers below use this instead and keep the backslash-doubling's setting dependency.
- *   - a bit-string literal (X'..', B'..') is not an alternative: SCHEMA_DEF ()'s argument domain is
- *     PT_GENERIC_TYPE_STRING, so type-checking coerces a bit value to CHAR via its hex-digit text
- *     (qstr_bit_to_hex_coerce ()), not its raw bytes.
  */
 static void
 chksum_escape_quotes (const char *src, char *dst, size_t dst_size)
@@ -1602,16 +1504,16 @@ chksum_print_select_master_checksum (PARSER_CONTEXT * parser, const char *table_
 {
   PARSER_VARCHAR *buffer = NULL;
   char chunk_id_str[15];
-  char name_expr[11 * DB_MAX_IDENTIFIER_LENGTH + 16];	/* margin for CHR(92) concatenation */
+  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping */
 
   snprintf (chunk_id_str, sizeof (chunk_id_str), "%d", chunk_id);
-  chksum_build_name_expr (table_name, name_expr, sizeof (name_expr));
+  chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
 
   buffer = pt_append_nulstring (parser, buffer, "SELECT chunk_checksum FROM ");
   buffer = pt_append_nulstring (parser, buffer, chksum_result_Table_name_delimited);
-  buffer = pt_append_nulstring (parser, buffer, " WHERE class_name = ");
-  buffer = pt_append_nulstring (parser, buffer, name_expr);
-  buffer = pt_append_nulstring (parser, buffer, " AND chunk_id = ");
+  buffer = pt_append_nulstring (parser, buffer, " WHERE class_name = '");
+  buffer = pt_append_nulstring (parser, buffer, escaped_table_name);
+  buffer = pt_append_nulstring (parser, buffer, "' AND chunk_id = ");
   buffer = pt_append_nulstring (parser, buffer, chunk_id_str);
 
   return buffer;
@@ -1630,19 +1532,19 @@ chksum_print_update_master_checksum (PARSER_CONTEXT * parser, const char *table_
   PARSER_VARCHAR *buffer = NULL;
   char chunk_id_str[15];
   char master_checksum_str[15];
-  char name_expr[11 * DB_MAX_IDENTIFIER_LENGTH + 16];	/* margin for CHR(92) concatenation */
+  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping */
 
   snprintf (chunk_id_str, sizeof (chunk_id_str), "%d", chunk_id);
   snprintf (master_checksum_str, sizeof (master_checksum_str), "%d", master_checksum);
-  chksum_build_name_expr (table_name, name_expr, sizeof (name_expr));
+  chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
 
   buffer = pt_append_nulstring (parser, buffer, "UPDATE /*+ USE_SBR */ ");
   buffer = pt_append_nulstring (parser, buffer, chksum_result_Table_name_delimited);
   buffer = pt_append_nulstring (parser, buffer, " SET " CHKSUM_TABLE_MASTER_CHEKSUM_COL " = ");
   buffer = pt_append_nulstring (parser, buffer, master_checksum_str);
-  buffer = pt_append_nulstring (parser, buffer, " WHERE " CHKSUM_TABLE_CLASS_NAME_COL " = ");
-  buffer = pt_append_nulstring (parser, buffer, name_expr);
-  buffer = pt_append_nulstring (parser, buffer, " AND " CHKSUM_TABLE_CHUNK_ID_COL " = ");
+  buffer = pt_append_nulstring (parser, buffer, " WHERE " CHKSUM_TABLE_CLASS_NAME_COL " = '");
+  buffer = pt_append_nulstring (parser, buffer, escaped_table_name);
+  buffer = pt_append_nulstring (parser, buffer, "' AND " CHKSUM_TABLE_CHUNK_ID_COL " = ");
   buffer = pt_append_nulstring (parser, buffer, chunk_id_str);
 
   return buffer;
@@ -1768,24 +1670,22 @@ chksum_set_repl_info_and_demote_table_lock (const char *table_name, const char *
 static int
 chksum_update_current_schema_definition (const char *table_name, int repid)
 {
-#define QUERY_BUF_SIZE		8192
+#define QUERY_BUF_SIZE		2048
   DB_QUERY_RESULT *query_result = NULL;
   DB_QUERY_ERROR query_error;
   int res, error = NO_ERROR;
   char query_buf[QUERY_BUF_SIZE];
-  char name_expr[11 * DB_MAX_IDENTIFIER_LENGTH + 16];	/* margin for CHR(92) concatenation */
-  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping; SCHEMA_DEF needs a literal */
+  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping */
 
-  chksum_build_name_expr (table_name, name_expr, sizeof (name_expr));
   chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
 
   snprintf (query_buf, sizeof (query_buf), "UPDATE /*+ USE_SBR */ %s "	/* 1 */
 	    "SET " CHKSUM_TABLE_SCHEMA_COL " = SCHEMA_DEF ('%s'), "	/* 2 */
 	    CHKSUM_TABLE_SCHEMA_TIME_COL " = SYS_DATETIME "	/* collected time */
-	    "WHERE " CHKSUM_TABLE_CLASS_NAME_COL " = %s "	/* 3 */
+	    "WHERE " CHKSUM_TABLE_CLASS_NAME_COL " = '%s' "	/* 3 */
 	    "AND " CHKSUM_TABLE_SCHEMA_REPID_COL " = %d;",	/* 4 */
 	    chksum_schema_Table_name_delimited,	/* 1 */
-	    escaped_table_name, name_expr, repid);	/* 2, 3, 4 */
+	    escaped_table_name, escaped_table_name, repid);	/* 2, 3, 4 */
 
   res = db_execute (query_buf, &query_result, &query_error);
   if (res >= 0)
@@ -1819,7 +1719,7 @@ chksum_insert_schema_definition (const char *table_name, int repid)
   DB_QUERY_ERROR query_error;
   int res, error = NO_ERROR;
   char query_buf[QUERY_BUF_SIZE];
-  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping; row-based replication, not SBR */
+  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping */
 
   chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
 
