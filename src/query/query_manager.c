@@ -1717,6 +1717,15 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
       if (do_not_cache == false)
 	{
+	  if (logtb_find_current_isolation (thread_p) >= TRAN_REP_READ)
+	    {
+	      /* CBRD-29020: the snapshot a repeatable read transaction keeps is the one its first statement takes, and a
+	       * hit does not run the query that would take it: take it before the lookup, which checks the entry
+	       * against it. Otherwise the transaction read the cached result, and its next statement a snapshot taken
+	       * after a commit to the classes of the query */
+	      (void) logtb_get_mvcc_snapshot (thread_p);
+	    }
+
 	  /* lookup the list cache with the parameter values (DB_VALUE array) */
 	  list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result,
 							      NULL);

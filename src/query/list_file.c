@@ -7745,7 +7745,10 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
  *       it may hide a commit with a smaller MVCCID that ended after the one recorded (commits do not come in MVCCID
  *       order), so it counts as missed. A snapshot taken now sees every recorded change whose transaction has
  *       finished committing, so without a snapshot a lookup is not older than any change: an entry is only stored
- *       by a snapshot that sees every recorded change (or before the change, then the commit removes it).
+ *       by a snapshot that sees every recorded change (or before the change, then the commit removes it). Only the
+ *       lookup of a read committed statement comes without a snapshot: a statement that reads a cached subquery,
+ *       or a repeatable read transaction, takes its snapshot before the lookup, as the statement reads its
+ *       classes with it.
  */
 static bool
 qfile_is_list_cache_older_than_change (THREAD_ENTRY * thread_p, const XASL_CACHE_ENTRY * xasl,

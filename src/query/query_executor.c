@@ -43154,6 +43154,11 @@ qexec_run_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, 
       params.size = host_var_count;
       params.vals = dbval_p;
 
+      /* CBRD-29020: the lookup checks the entry against the snapshot of the statement, so take it now. Without one,
+       * a hit was not checked, and the statement could take its snapshot later, after a commit to the classes of the
+       * subquery: its own result, stored with that snapshot, then held the subquery's result from before the commit */
+      (void) logtb_get_mvcc_snapshot (thread_p);
+
       /* the lookup makes this transaction a user of the entry, which keeps the entry and its list file while the
        * statement reads them. No query entry records the entry, so neither xqmgr_end_query () nor
        * qmgr_clear_trans_wakeup () ends that use: the lookup records it in xasl_state, and qexec_execute_query () ends
