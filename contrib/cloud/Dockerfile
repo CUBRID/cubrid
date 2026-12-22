@@ -17,6 +17,7 @@ RUN set -x \
     && yum -y install ncurses-libs &> /dev/null \
     && yum -y install ncurses-static &> /dev/null \
     && yum -y install ncurses-term &> /dev/null \
+    && yum -y install ninja-build &> /dev/null \
     && yum -y install sysstat &> /dev/null \
     && yum -y install systemtap-sdt-devel &> /dev/null
 
@@ -39,11 +40,12 @@ RUN set -x && git checkout $GIT_REVISION
 # build cubrid from sources
 WORKDIR $CUBRID_BUILD_DIR
 RUN set -x \
-    && cmake -DCMAKE_INSTALL_PREFIX=$CUBRID \
+    && cmake -G Ninja \
+             -DCMAKE_INSTALL_PREFIX=$CUBRID \
              -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
              -DWITH_SOURCES=$INSTALL_SOURCES \
              -DUNIT_TESTS=OFF .. &> /dev/null \
-    && make install &> /dev/null
+    && cmake --build . --target install -- $MAKEFLAGS &> /dev/null
 
 # start a new stage, for more details check https://docs.docker.com/develop/develop-images/multistage-build
 FROM centos:latest

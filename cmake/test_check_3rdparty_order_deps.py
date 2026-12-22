@@ -29,7 +29,7 @@ cmake_ninja_workdir = /b/
 rule CXX_COMPILER__x
   command = c++ -c $in -o $out
 
-build 3rdparty/Stamp/re2/re2-build: CUSTOM_COMMAND 3rdparty/Stamp/re2/re2-download
+build 3rdparty/Stamp/re2/re2-build 3rdparty/Source/re2/obj/libre2.a: CUSTOM_COMMAND 3rdparty/Stamp/re2/re2-download
 build 3rdparty/Stamp/libodbc/libodbc-build: CUSTOM_COMMAND
 build 3rdparty/Stamp/libodbc/libodbc-done: CUSTOM_COMMAND 3rdparty/Stamp/libodbc/libodbc-build
 build 3rdparty/re2: phony 3rdparty/Stamp/re2/re2-build
@@ -165,7 +165,7 @@ class CheckTest(unittest.TestCase):
             # "app" waits for the library, and "engine" waits for "app"
             return run_check({}, BUILD_NINJA.replace("|| 3rdparty/re2-download", f"|| {name}"))
 
-        for whole in ("3rdparty/re2", "3rdparty/Stamp/re2/re2-build"):
+        for whole in ("3rdparty/re2", "3rdparty/Stamp/re2/re2-build", "3rdparty/Source/re2/obj/libre2.a"):
             report = waiting_for(whole)
             self.assertEqual(report.exit_code, 1)
             self.assertEqual([(b.target, b.library) for b in report.barriers], [("app", "re2"), ("engine", "re2")])
@@ -173,6 +173,26 @@ class CheckTest(unittest.TestCase):
         report = waiting_for("3rdparty/libodbc")
         self.assertEqual([(b.target, b.library) for b in report.barriers], [("app", "libodbc"), ("engine", "libodbc")])
         self.assertEqual(waiting_for("3rdparty/re2-download").barriers, [])
+
+    def test_waiters_may_wait_for_their_library_only(self):
+        def barriers(target, library):
+            whole = f"3rdparty/{library}"
+            return run_check(
+                {},
+                f"""\
+build 3rdparty/Stamp/{library}/{library}-build: CUSTOM_COMMAND
+build {whole}: phony 3rdparty/Stamp/{library}/{library}-build
+build cmake_object_order_depends_target_{target}: phony || {whole}
+build app/a.cc.o: CXX_COMPILER__x /src/a.cc || cmake_object_order_depends_target_{target}
+""",
+            ).barriers
+
+        for target in ("cm_admin", "cub_manager", "cubrid_timezones"):
+            self.assertEqual(barriers(target, "libopenssl"), [])
+        self.assertEqual(barriers("cubrid_timezones", "re2"), [])
+        self.assertEqual(len(barriers("cub_manager", "re2")), 1)
+        self.assertEqual(len(barriers("cubrid_timezones", "libodbc")), 1)
+        self.assertEqual(len(barriers("cubrid", "libopenssl")), 1)
 
     def test_library_without_a_build_step_is_an_error(self):
         renamed = BUILD_NINJA.replace("re2-build", "re2-compile")

@@ -152,7 +152,8 @@ function build_clean ()
     fi
 
     if [ $build_dir -ef $source_dir ]; then
-      [ -f "$build_dir/build.ninja" ] && cmake --build $build_dir --target clean
+      # the clean target of an in-source build would remove tracked files under msg/
+      print_info "$build_dir is the source directory, so it is not cleaned"
     else
       print_info "All files in $build_dir is removing"
       rm -rf $build_dir/*
