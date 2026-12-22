@@ -36451,13 +36451,12 @@ qdata_setup_analytic_eval_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_
 
 	  a_func_list->group_list_id =
 	    qfile_open_list (thread_p, &group_type_list, NULL, xasl_state->query_id, QFILE_FLAG_BACKWARD, NULL);
+	  db_private_free_and_init (thread_p, group_type_list.domp);
 	  if (a_func_list->group_list_id == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) DB_PAGESIZE);
 	      return ER_FAILED;
 	    }
-
-	  db_private_free_and_init (thread_p, group_type_list.domp);
 
 	  /* initialize group value listfile */
 	  value_type_list.type_cnt = 2;
@@ -36471,12 +36470,11 @@ qdata_setup_analytic_eval_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_
 
 	  a_func_list->order_list_id =
 	    qfile_open_list (thread_p, &value_type_list, NULL, xasl_state->query_id, QFILE_FLAG_BACKWARD, NULL);
+	  db_private_free_and_init (thread_p, value_type_list.domp);
 	  if (a_func_list->order_list_id == NULL)
 	    {
 	      return ER_FAILED;
 	    }
-
-	  db_private_free_and_init (thread_p, value_type_list.domp);
 	}
     }
 

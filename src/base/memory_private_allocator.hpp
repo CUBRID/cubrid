@@ -172,6 +172,40 @@ namespace cubmem
 
   extern const block_allocator PRIVATE_BLOCK_ALLOCATOR;
 
+  // no_refusal - while it lives, an allocation of size bytes by this thread is not refused for runtime_memory_limit
+  //
+  //  For callers that cannot report a failure and would use a NULL: C++ containers, rapidjson, the heap scan area. The
+  //  statement stops at its next interrupt check instead.
+  //
+  class no_refusal
+  {
+    public:
+      explicit no_refusal (size_t size)
+	: m_is_set (size > NEVER_REFUSED)
+	, m_save_check_interrupt (m_is_set ? set_check_interrupt (false) : true)
+      {
+      }
+      ~no_refusal ()
+      {
+	if (m_is_set)
+	  {
+	    (void) set_check_interrupt (m_save_check_interrupt);
+	  }
+      }
+
+      no_refusal (const no_refusal &) = delete;
+      no_refusal &operator= (const no_refusal &) = delete;
+
+    private:
+      // a block is refused from about 1 MB up (rtmem_heap_alloc_slow ()); a smaller one needs no look at the thread
+      static const size_t NEVER_REFUSED = 512 * 1024;
+
+      static bool set_check_interrupt (bool flag);
+
+      const bool m_is_set;
+      const bool m_save_check_interrupt;
+  };
+
   // Calls func with the global heap set for allocating memory
   template <typename Func, typename ...Args>
   inline void switch_to_global_allocator_and_call (Func &&func, Args &&... args);

@@ -94,6 +94,7 @@
 #include "internal_lob_file.hpp"
 #include "session.h"
 #include "log_append.hpp"
+#include "memory_private_allocator.hpp"
 #include "string_buffer.hpp"
 #include "tde.h"
 
@@ -37727,6 +37728,7 @@ heap_scancache_block_allocate (cubmem::block &b, size_t size)
       return;
     }
 
+  cubmem::no_refusal scope (size);
   if (b.ptr == NULL)
     {
       b.ptr = (char *) db_private_alloc (NULL, size);

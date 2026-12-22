@@ -15761,6 +15761,8 @@ pr_do_db_value_string_compression (DB_VALUE * value)
   compressed_string = (char *) db_private_alloc (NULL, compressed_size);
   if (compressed_string == NULL)
     {
+      /* a second try could succeed, and the value would be written in another size than the one it was given */
+      db_set_compressed_string (value, NULL, DB_UNCOMPRESSABLE, false);
       rc = ER_OUT_OF_VIRTUAL_MEMORY;
       return rc;
     }

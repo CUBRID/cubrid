@@ -20,6 +20,7 @@
 
 #include "error_manager.h"
 #include "memory_alloc.h"
+#include "memory_private_allocator.hpp"
 #include "system_parameter.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -29,6 +30,7 @@ JSON_PRIVATE_ALLOCATOR::Malloc (size_t size)
 {
   if (size)			//  behavior of malloc(0) is implementation defined.
     {
+      cubmem::no_refusal scope (size);
       char *p = (char *) db_private_alloc (NULL, size);
       if (prm_get_bool_value (PRM_ID_JSON_LOG_ALLOCATIONS))
 	{
@@ -52,6 +54,7 @@ JSON_PRIVATE_ALLOCATOR::Realloc (void *originalPtr, size_t originalSize, size_t 
       db_private_free (NULL, originalPtr);
       return NULL;
     }
+  cubmem::no_refusal scope (newSize);
   p = (char *) db_private_realloc (NULL, originalPtr, newSize);
   if (prm_get_bool_value (PRM_ID_JSON_LOG_ALLOCATIONS))
     {

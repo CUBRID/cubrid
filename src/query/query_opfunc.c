@@ -740,19 +740,15 @@ qdata_copy_values_to_tuple (THREAD_ENTRY * thread_p, DB_VALUE ** vals, int n, qf
       /* grow in page multiples so a stream of BIG tuples does not realloc every row */
       int tpl_size = CEIL_PTVDIV (size, DB_PAGESIZE) * DB_PAGESIZE;
 
-      if (tuple_record_p->size == 0)
+      char *tpl = (char *) ((tuple_record_p->size == 0) ? db_private_alloc (thread_p, tpl_size)
+			    : db_private_realloc (thread_p, tuple_record_p->tpl, tpl_size));
+      if (tpl == NULL)
 	{
-	  tuple_record_p->tpl = (char *) db_private_alloc (thread_p, tpl_size);
-	}
-      else
-	{
-	  tuple_record_p->tpl = (char *) db_private_realloc (thread_p, tuple_record_p->tpl, tpl_size);
-	}
-      if (tuple_record_p->tpl == NULL)
-	{
+	  /* the caller frees the old tuple */
 	  error = ER_FAILED;
 	  goto end;
 	}
+      tuple_record_p->tpl = tpl;
       tuple_record_p->size = tpl_size;
     }
 

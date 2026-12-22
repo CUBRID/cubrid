@@ -1392,13 +1392,14 @@ eval_sub_sort_list_to_multi_set (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_i
       tpl_len = QFILE_GET_TUPLE_LENGTH (tplrec.tpl);
       if (p_tplrec.size < tpl_len)
 	{
-	  p_tplrec.size = tpl_len;
-	  p_tplrec.tpl = (QFILE_TUPLE) db_private_realloc (thread_p, p_tplrec.tpl, tpl_len);
-	  if (p_tplrec.tpl == NULL)
+	  QFILE_TUPLE tpl = (QFILE_TUPLE) db_private_realloc (thread_p, p_tplrec.tpl, tpl_len);
+	  if (tpl == NULL)
 	    {
 	      res = V_ERROR;
 	      goto end;
 	    }
+	  p_tplrec.tpl = tpl;
+	  p_tplrec.size = tpl_len;
 	}
       memcpy (p_tplrec.tpl, tplrec.tpl, tpl_len);
       list_on = true;
@@ -1570,13 +1571,14 @@ eval_sub_sort_list_to_sort_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_i
       tpl_len = QFILE_GET_TUPLE_LENGTH (tplrec.tpl);
       if (p_tplrec.size < tpl_len)
 	{
-	  p_tplrec.size = tpl_len;
-	  p_tplrec.tpl = (QFILE_TUPLE) db_private_realloc (thread_p, p_tplrec.tpl, tpl_len);
-	  if (p_tplrec.tpl == NULL)
+	  QFILE_TUPLE tpl = (QFILE_TUPLE) db_private_realloc (thread_p, p_tplrec.tpl, tpl_len);
+	  if (tpl == NULL)
 	    {
 	      res = V_ERROR;
 	      goto end;
 	    }
+	  p_tplrec.tpl = tpl;
+	  p_tplrec.size = tpl_len;
 	}
       memcpy (p_tplrec.tpl, tplrec.tpl, tpl_len);
       list_on = true;

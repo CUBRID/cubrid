@@ -645,18 +645,15 @@ col_expand_array (COL * col, long blockindex)
       return NO_ERROR;
     }
 
-  if (col->array)
-    {
-      col->array = (DB_VALUE **) db_private_realloc (NULL, col->array, EXPAND (blockindex) * sizeof (DB_VALUE *));
-    }
-  else
-    {
-      col->array = (DB_VALUE **) db_private_alloc (NULL, EXPAND (blockindex) * sizeof (DB_VALUE *));
-    }
-  if (!col->array)
+  /* on a failure the collection keeps its blocks, which setobj_free () reads through col->array */
+  const size_t size = EXPAND (blockindex) * sizeof (DB_VALUE *);
+  DB_VALUE **array = (DB_VALUE **) ((col->array != NULL) ? db_private_realloc (NULL, col->array, size)
+				    : db_private_alloc (NULL, size));
+  if (array == NULL)
     {
       return ER_GENERIC_ERROR;	/* error set by memory system */
     }
+  col->array = array;
   for (i = col->topblock + 1; i < EXPAND (blockindex); i++)
     {
       col->array[i] = NULL;

@@ -23,6 +23,7 @@
 #include "memory_private_allocator.hpp"
 
 #if defined (SERVER_MODE)
+#include "log_impl.h"
 #include "thread_manager.hpp"
 #endif // SERVER_MODE
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -30,9 +31,22 @@
 
 namespace cubmem
 {
+  bool
+  no_refusal::set_check_interrupt (bool flag)
+  {
+#if defined (SERVER_MODE)
+    return logtb_set_check_interrupt (NULL, flag);
+#else // not SERVER_MODE
+    (void) flag;    // not used; nothing is refused
+    return true;
+#endif // not SERVER_MODE
+  }
+
   void
   private_block_allocate (block &b, size_t size)
   {
+    no_refusal scope (2 * size);
+
     if (b.ptr == NULL || b.dim == 0)
       {
 	b.ptr = (char *) db_private_alloc (NULL, (int) size);
@@ -96,6 +110,8 @@ namespace cubmem
   void *
   private_heap_allocate (cubthread::entry *thread_p, HL_HEAPID heapid, size_t size)
   {
+    no_refusal scope (size);
+
 #if defined (SERVER_MODE)
     if (heapid != thread_p->private_heap_id)
       {

@@ -7013,14 +7013,15 @@ qstr_replace (const unsigned char *src_buf, int src_len, int src_size, INTL_CODE
 	  if (repl_pos_array_cnt >= repl_pos_array_size)
 	    {
 	      repl_pos_array_size += REPL_POS_ARRAY_EXTENT;
-	      repl_pos_array =
+	      int *new_array =
 		(int *) db_private_realloc (NULL, repl_pos_array, 2 * sizeof (int) * repl_pos_array_size);
-	      if (repl_pos_array == NULL)
+	      if (new_array == NULL)
 		{
 		  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 1, 2 * sizeof (int) * repl_pos_array_size);
 		  goto exit;
 		}
+	      repl_pos_array = new_array;
 	    }
 	  repl_pos_array[repl_pos_array_cnt * 2] = CAST_BUFLEN (src_ptr - src_buf);
 	  repl_pos_array[repl_pos_array_cnt * 2 + 1] = matched_size;
