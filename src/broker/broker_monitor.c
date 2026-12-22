@@ -1101,12 +1101,9 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
        * when it disconnects from the database, and that of the driver version when a client connects, before it
        * writes the new value, and the broker clears the database name and host when it restarts the CAS.
        * print copies, as for log_msg below. */
-      strncpy (database_name, as_info_p->database_name, sizeof (database_name) - 1);
-      database_name[sizeof (database_name) - 1] = '\0';
-      strncpy (database_host, as_info_p->database_host, sizeof (database_host) - 1);
-      database_host[sizeof (database_host) - 1] = '\0';
-      strncpy (driver_version, as_info_p->driver_version, sizeof (driver_version) - 1);
-      driver_version[sizeof (driver_version) - 1] = '\0';
+      strncpy_bufsize (database_name, as_info_p->database_name);
+      strncpy_bufsize (database_host, as_info_p->database_host);
+      strncpy_bufsize (driver_version, as_info_p->driver_version);
 
       print_value (FIELD_LAST_ACCESS_TIME, &(as_info_p->last_access_time), FIELD_T_TIME);
       if (database_name[0] != '\0')
@@ -1188,8 +1185,7 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
       /* the CAS rewrites log_msg while this prints it: it clears log_msg[0] when a request ends.
        * printf measures the string before it copies it, so a byte cleared in between would reach the
        * output as a NUL byte, and grep would read the whole status as binary data.  print a copy. */
-      strncpy (log_msg, as_info_p->log_msg, sizeof (log_msg) - 1);
-      log_msg[sizeof (log_msg) - 1] = '\0';
+      strncpy_bufsize (log_msg, as_info_p->log_msg);
       str_out ("SQL: %s", log_msg);
       print_newline ();
     }
