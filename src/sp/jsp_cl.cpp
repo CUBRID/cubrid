@@ -5305,33 +5305,6 @@ error_exit:
 }
 
 /*
- * jsp_is_function - is the routine a function?
- *   return: true if it is a function, false if it is a procedure or its type cannot be read. The error of a
- *           read that failed (see jsp_is_lookup_failure ()) is left set.
- *   sp_mop(in): a routine
- */
-static bool
-jsp_is_function (MOP sp_mop)
-{
-  DB_VALUE sp_type_val;
-  int save;
-  bool is_function = false;
-
-  AU_SAVE_AND_DISABLE (save);
-  if (db_get (sp_mop, SP_ATTR_SP_TYPE, &sp_type_val) == NO_ERROR)
-    {
-      is_function = (db_get_int (&sp_type_val) == SP_TYPE_FUNCTION);
-    }
-  else if (!jsp_is_lookup_failure (er_errid ()))
-    {
-      er_clear ();
-    }
-  AU_RESTORE (save);
-
-  return is_function;
-}
-
-/*
  * jsp_find_package_routine_of_current_user - find the routine b of the package a of the current user for a name
  *                                            <a>.<b>
  *   return: error code. Finding no routine is not an error
@@ -5387,91 +5360,37 @@ jsp_find_package_routine_of_current_user (const char *name, MOP *sp_mop_p)
  * jsp_resolve_routine - find the routine that a name written by the user refers to
  *   return: error code
  *   name(in): the routine name as given: <routine>, <a>.<b>, or <user>.<package>.<routine>
- *   functions_only(in): count functions only. A routine called in an expression must be a function
  *   sp_mop_p(out): the routine found
  *
- * Note: <a>.<b> reads as <user>.<routine> or as <package>.<routine> of the current user, the two
- *       readings that get_user_defined_routine_info () in method_callback.cpp tries too. A name
- *       matching both is ambiguous. The routines are counted whether or not the current user may
- *       execute them, so that the name refers to the same routine for every user.
- *
- *       With functions_only, a procedure is not counted. If no function is found but a procedure
- *       is, the procedure is returned so that the caller can report that a procedure cannot be
- *       called in an expression.
+ * Note: <a>.<b> is the routine b of the package a of the current user when there is one, as in Oracle.
+ *       Only otherwise it is the routine b of the user a. get_user_defined_routine_info () in
+ *       method_callback.cpp reads it in the same order. Whether the current user may execute the routine
+ *       found is checked by the caller.
  *
  *       If no routine is found, the error of looking the name up as <user>.<routine> is set.
  */
 int
-jsp_resolve_routine (const char *name, bool functions_only, MOP *sp_mop_p)
+jsp_resolve_routine (const char *name, MOP *sp_mop_p)
 {
-  MOP sp_mop, pkg_routine_mop;
   int err;
 
   *sp_mop_p = NULL;
 
   // <package>.<routine> of the current user
-  err = jsp_find_package_routine_of_current_user (name, &pkg_routine_mop);
-  if (err != NO_ERROR)
+  err = jsp_find_package_routine_of_current_user (name, sp_mop_p);
+  if (err != NO_ERROR || *sp_mop_p != NULL)
     {
       return err;
     }
 
   // <routine>, <user>.<routine>, or <user>.<package>.<routine>
-  sp_mop = jsp_find_stored_procedure (name);
-  if (sp_mop == NULL)
+  *sp_mop_p = jsp_find_stored_procedure (name);
+  if (*sp_mop_p == NULL)
     {
-      if (er_errid () != ER_SP_NOT_EXIST || pkg_routine_mop == NULL)
-	{
-	  ASSERT_ERROR_AND_SET (err);
-	  return err;
-	}
-      er_clear ();
-    }
-
-  if (sp_mop == pkg_routine_mop)
-    {
-      // both readings are the same routine: dbms_output.<routine> of the user public
-      pkg_routine_mop = NULL;
-    }
-
-  if (sp_mop != NULL && pkg_routine_mop != NULL && functions_only)
-    {
-      bool is_function = jsp_is_function (sp_mop);
-      bool is_pkg_function = jsp_is_function (pkg_routine_mop);
-
-      err = er_errid ();
-      if (jsp_is_lookup_failure (err))
-	{
-	  return err;
-	}
-
-      if (is_function != is_pkg_function)
-	{
-	  // only one of them is a function
-	  if (is_pkg_function)
-	    {
-	      sp_mop = NULL;
-	    }
-	  else
-	    {
-	      pkg_routine_mop = NULL;
-	    }
-	}
-      else if (!is_function)
-	{
-	  // two procedures: report the one read as <user>.<routine>, which cannot be called here either
-	  pkg_routine_mop = NULL;
-	}
-    }
-
-  if (sp_mop != NULL && pkg_routine_mop != NULL)
-    {
-      err = ER_SP_AMBIGUOUS_NAME;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, name);
+      ASSERT_ERROR_AND_SET (err);
       return err;
     }
 
-  *sp_mop_p = (sp_mop != NULL) ? sp_mop : pkg_routine_mop;
   return NO_ERROR;
 }
 
@@ -5483,9 +5402,9 @@ jsp_resolve_routine (const char *name, bool functions_only, MOP *sp_mop_p)
  *   op_name(in): the operation, for the error message
  *   sp_mop_p(out): the routine found
  *
- * Note: the name is read as jsp_resolve_routine () reads it, but a package routine cannot be altered or
- *       granted on its own, so <a>.<b> is the routine b of the user a when there is one. Only otherwise it is
- *       read as <package>.<routine> of the current user, so that a package routine it names is reported as such.
+ * Note: unlike jsp_resolve_routine (), <a>.<b> is the routine b of the user a when there is one, because a
+ *       package routine cannot be altered or granted on its own. Only otherwise it is read as
+ *       <package>.<routine> of the current user, so that a package routine it names is reported as such.
  */
 int
 jsp_find_standalone_routine (const char *name, const char *op_name, MOP *sp_mop_p)

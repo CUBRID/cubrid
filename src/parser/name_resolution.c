@@ -3532,16 +3532,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
       sp_mop = NULL;
       if (!node->info.method_call.on_call_target)
 	{
-	  /* only a CALL statement can call a procedure */
-	  bool functions_only = (node->info.method_call.call_or_expr != PT_IS_CALL_STMT);
-
-	  if (jsp_resolve_routine (method_name, functions_only, &sp_mop) == ER_SP_AMBIGUOUS_NAME)
-	    {
-	      PT_ERRORc (parser, node, er_msg ());
-	      er_clear ();
-	      *continue_walk = PT_STOP_WALK;
-	      break;
-	    }
+	  (void) jsp_resolve_routine (method_name, &sp_mop);
 	  if (!jsp_is_lookup_failure (er_errid ()))
 	    {
 	      er_clear ();
@@ -3743,14 +3734,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	    generic_name = pt_append_string (parser, generic_name, routine_name);
 
 	    sp_mop = NULL;
-	    if (jsp_resolve_routine (generic_name, true, &sp_mop) == ER_SP_AMBIGUOUS_NAME)
-	      {
-		/* before the names are joined below, so that the statement in the error message is printed as written */
-		PT_ERRORc (parser, node, er_msg ());
-		er_clear ();
-		*continue_walk = PT_STOP_WALK;
-		return node;
-	      }
+	    (void) jsp_resolve_routine (generic_name, &sp_mop);
 	    if (!jsp_is_lookup_failure (er_errid ()))
 	      {
 		er_clear ();
@@ -3797,7 +3781,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	    generic_name = pt_append_string (parser, generic_name, routine_name);
 
 	    sp_mop = NULL;
-	    (void) jsp_resolve_routine (generic_name, true, &sp_mop);
+	    (void) jsp_resolve_routine (generic_name, &sp_mop);
 	    if (!jsp_is_lookup_failure (er_errid ()))
 	      {
 		er_clear ();
@@ -3894,13 +3878,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	       * translate it into a method_call.
 	       */
 	      sp_mop = NULL;
-	      if (jsp_resolve_routine (node->info.function.generic_name, true, &sp_mop) == ER_SP_AMBIGUOUS_NAME)
-		{
-		  PT_ERRORc (parser, node, er_msg ());
-		  er_clear ();
-		  *continue_walk = PT_STOP_WALK;
-		  return node;
-		}
+	      (void) jsp_resolve_routine (node->info.function.generic_name, &sp_mop);
 
 	      if (sp_mop != NULL)
 		{

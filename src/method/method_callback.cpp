@@ -1297,7 +1297,7 @@ send:
   static int
   get_user_defined_routine_info (global_semantics_question &question, global_semantics_response_udpf &res)
   {
-    int err = NO_ERROR, match_cnt = 0;
+    int err = NO_ERROR;
     int save;
     char uniq_name[DB_MAX_IDENTIFIER_LENGTH];
     char uniq_name_1[DB_MAX_USER_LENGTH + 1 + DB_MAX_IDENTIFIER_LENGTH];  // <user> + '.' + name
@@ -1323,71 +1323,46 @@ send:
 	sm_downcase_name (name.c_str(), uniq_name, sizeof (uniq_name));
 	break;
 
-      case 1: // case <user>.<name> or <pkg>.<name>. decide a single case
-
-	// first, try <user>.<name> case: search a routine with the name intact
+      case 1: // case <pkg>.<name> or <user>.<name>
       {
-	MOP routine_mop1 = NULL;
+	// <pkg>.<name> of the current user first, as jsp_resolve_routine () reads it: the name prefixed with the
+	// current user name. Only if there is no such routine, <user>.<name>: the name intact.
+	// find_routine_of_type () below reports a routine of the other type.
 	sm_downcase_name (name.c_str(), uniq_name, sizeof (uniq_name));
 
-	err = find_routine_of_type (uniq_name, wants_function, routine_mop1, false);
-	if (err == NO_ERROR)
+	if (prepend_user_name (name, uniq_name_1, sizeof (uniq_name_1)))
 	  {
-	    if (routine_mop1)
+	    if (jsp_find_stored_procedure (uniq_name_1) != NULL)
 	      {
-		routine_mop = routine_mop1;
-		match_cnt++;
+		strcpy (uniq_name, uniq_name_1);
+		break;
 	      }
+	    if (jsp_is_lookup_failure (er_errid ()))
+	      {
+		res.err_id = err = er_errid ();
+		res.err_msg = er_msg();
+		return err;
+	      }
+	    er_clear ();
 	  }
-	else
+
+	if (jsp_find_stored_procedure (uniq_name) == NULL)
 	  {
-	    res.err_id = err;
+	    if (jsp_is_lookup_failure (er_errid ()))
+	      {
+		res.err_id = err = er_errid ();
+		res.err_msg = er_msg();
+		return err;
+	      }
+	    er_clear ();
+
+	    res.err_id = err = ER_SP_NOT_EXIST_2;
+	    const char *kind = wants_function ? "function" : "procedure";
+	    er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, err, 4, kind, uniq_name, kind, uniq_name_1);
 	    res.err_msg = er_msg();
 	    return err;
 	  }
       }
-
-	// second, try <pkg>.<name> case: search a routine with the name prefixed with the current owner
-      {
-	MOP routine_mop2 = NULL;
-	if (prepend_user_name (name, uniq_name_1, sizeof (uniq_name_1)))
-	  {
-	    err = find_routine_of_type (uniq_name_1, wants_function, routine_mop2, false);
-	    if (err == NO_ERROR)
-	      {
-		if (routine_mop2)
-		  {
-		    routine_mop = routine_mop2;
-		    match_cnt++;
-		  }
-	      }
-	    else
-	      {
-		res.err_id = err;
-		res.err_msg = er_msg();
-		return err;
-	      }
-	  }
-      }
-
-      if (match_cnt == 0)
-	{
-	  res.err_id = err = ER_SP_NOT_EXIST_2;
-	  const char *kind = wants_function ? "function" : "procedure";
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, err, 4, kind, uniq_name, kind, uniq_name_1);
-	  res.err_msg = er_msg();
-	  return err;
-	}
-      else if (match_cnt == 2)
-	{
-	  res.err_id = err = ER_SP_AMBIGUOUS_NAME;
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, err, 1, name.c_str());
-	  res.err_msg = er_msg();
-	  return err;
-	}
-
-	// NOTE: at this point of execution, routine_mop is non-null with a single match.
-
       break;
 
       default:
@@ -1396,22 +1371,16 @@ send:
 	return ER_FAILED;
       }
 
-    if (!routine_mop)
+    err = find_routine_of_type (uniq_name, wants_function, routine_mop, true);
+    if (err == NO_ERROR)
       {
-
-	// after the above case 0 and 2
-
-	err = find_routine_of_type (uniq_name, wants_function, routine_mop, true);
-	if (err == NO_ERROR)
-	  {
-	    assert (routine_mop);
-	  }
-	else
-	  {
-	    res.err_id = err;
-	    res.err_msg = er_msg ();
-	    return err;
-	  }
+	assert (routine_mop);
+      }
+    else
+      {
+	res.err_id = err;
+	res.err_msg = er_msg ();
+	return err;
       }
 
     // Now, the routine is found
