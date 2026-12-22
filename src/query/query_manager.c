@@ -49,7 +49,6 @@
 #include "xasl_stream.hpp"
 #include "xasl_unpack_info.hpp"
 #include "dblink_scan.h"
-#include "fault_injection.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1705,16 +1704,6 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
       /* check once more to ensure that the related XASL entry is still valid */
       if (xcache_can_entry_cache_list (xasl_cache_entry_p))
 	{
-#if !defined (NDEBUG)
-	  if (FI_INSERTED (FI_TEST_QUERY_MANAGER_LIST_CACHE_ADD_HOLD))
-	    {
-	      /* widens the window in which a recompile of the statement can hand the result cache of this entry over
-	       * to the replacing entry (xcache_insert ()), so that a test can run it in between */
-	      int hold_seconds = 3;
-
-	      (void) FI_TEST_ARG (thread_p, FI_TEST_QUERY_MANAGER_LIST_CACHE_ADD_HOLD, &hold_seconds, FI_INIT_STATE);
-	    }
-#endif /* !NDEBUG */
 	  if (list_id_p == NULL)
 	    {
 	      goto end;
@@ -1760,12 +1749,20 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
 	    }
 
 	  /* update the cache entry for the result associated with the used parameter values (DB_VALUE array) if there
-	   * is, or make new one. The hash table number of the XASL cache entry is read again in the list cache
-	   * critical section, not here: a recompile can hand the result cache of this entry over to the replacing
-	   * entry since the check above (qfile_reassign_list_cache_owner ()), and then the result is not cached, unless
-	   * a later lookup on this entry gave it a table of its own (qfile_lookup_list_cache_entry ()), which takes it.
+	   * is, or make new one
+	   * in case list_ht_no is less than 0,
+	   *     the cache is not found and should be newly added (surely list_cache_entry_p is null)
+	   * in case list_ht_no is not less than 0 and list_cache_entry_p is null
+	   *     the cache entry is found but the entry is used by other transaction
 	   */
-	  list_cache_entry_p = qfile_update_list_cache_entry (thread_p, &params, list_id_p, xasl_cache_entry_p);
+	  if (list_cache_entry_p && xasl_cache_entry_p->list_ht_no < 0)
+	    {
+	      assert (false);
+	    }
+
+	  list_cache_entry_p =
+	    qfile_update_list_cache_entry (thread_p, xasl_cache_entry_p->list_ht_no, &params, list_id_p,
+					   xasl_cache_entry_p);
 
 	  if (list_cache_entry_p == NULL)
 	    {

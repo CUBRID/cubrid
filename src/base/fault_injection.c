@@ -104,7 +104,6 @@ FI_TEST_ITEM fi_Test_array[] = {
 #endif /* SERVER_MODE || SA_MODE */
   {FI_TEST_HEAP_PREV_VERSION_WALK_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT, fi_handler_buffer_wait_timeout, FI_INIT_STATE},
-  {FI_TEST_QUERY_MANAGER_LIST_CACHE_ADD_HOLD, fi_handler_hold, FI_INIT_STATE},
 };
 
 const FI_TEST_CODE fi_Group_none[] = {

@@ -7216,33 +7216,22 @@ qfile_reassign_list_cache_entry_owner (THREAD_ENTRY * thread_p, void *data, void
 }
 
 /*
- * qfile_reassign_list_cache_owner () - hand the result cache of an XASL cache entry over to the
- *   entry replacing it. Used when a recompile replaces an entry: the hash table moves to the new
- *   entry, and every entry of it is re-pointed at the new owner, since their back-pointers
- *   (xcache_entry, query_string) were set at creation and would otherwise dangle once the old
- *   entry is freed.
- *   return: NO_ERROR or ER_FAILED (nothing moved)
- *   old_owner(in/out): the entry being replaced; it no longer owns a hash table afterwards
- *   new_owner(in/out): the replacing entry, which owns no hash table yet
- *
- * Note: Executions that fixed the old entry keep running on it while it is replaced, and they read
- *       its list_ht_no to look up and add results (qfile_lookup_list_cache_entry (),
- *       qfile_update_list_cache_entry ()). The move and the re-pointing are therefore done inside
- *       CSECT_QPROC_LIST_CACHE, where those readers read the number too: a reader sees either the
- *       old entry owning the table or the move finished, never the old entry with -1 between its
- *       check and its use of the number. On failure nothing moves, and the old entry clears its
- *       results at its last unfix (xcache_unfix ()), as an entry that was not recompiled does.
+ * qfile_reassign_list_cache_owner () - re-point every entry of a list cache hash table at a
+ *   new owning XASL cache entry. Used when a recompile hands its result cache over to the
+ *   replacing XASL cache entry: the entries' back-pointers (xcache_entry, query_string) were
+ *   set at creation and would otherwise dangle once the old entry is freed.
+ *   return: NO_ERROR or ER_FAILED
+ *   list_ht_no(in): hash table id being handed over
+ *   new_owner(in): the XASL cache entry that now owns the hash table
  */
 int
-qfile_reassign_list_cache_owner (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * old_owner, XASL_CACHE_ENTRY * new_owner)
+qfile_reassign_list_cache_owner (THREAD_ENTRY * thread_p, int list_ht_no, XASL_CACHE_ENTRY * new_owner)
 {
-  int list_ht_no;
-
   if (QFILE_IS_LIST_CACHE_DISABLED)
     {
       return NO_ERROR;
     }
-  if (old_owner == NULL || new_owner == NULL)
+  if (list_ht_no < 0 || (unsigned int) list_ht_no >= qfile_List_cache.n_hts || new_owner == NULL)
     {
       assert (false);
       return ER_FAILED;
@@ -7253,22 +7242,8 @@ qfile_reassign_list_cache_owner (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * old
       return ER_FAILED;
     }
 
-  list_ht_no = old_owner->list_ht_no;
-  if (list_ht_no >= 0 && (unsigned int) list_ht_no < qfile_List_cache.n_hts)
-    {
-      assert (new_owner->list_ht_no == -1);
-      new_owner->list_ht_no = list_ht_no;
-      old_owner->list_ht_no = -1;
-
-      /* the callback does not fail */
-      (void) mht_map_no_key (thread_p, qfile_List_cache.list_hts[list_ht_no], qfile_reassign_list_cache_entry_owner,
-			     new_owner);
-    }
-  else
-    {
-      /* no results to hand over */
-      assert (list_ht_no < 0);
-    }
+  (void) mht_map_no_key (thread_p, qfile_List_cache.list_hts[list_ht_no], qfile_reassign_list_cache_entry_owner,
+			 new_owner);
 
   csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
 
@@ -7959,9 +7934,10 @@ qfile_is_early_time (struct timeval *a, struct timeval *b)
  * qfile_update_list_cache_entry () - Update list cache entry if exist or create new
  *                               one
  *   return:
+ *   list_ht_no(in) :
  *   params(in) :
  *   list_id(in) :
- *   xasl(in) : the XASL cache entry whose hash table (list_ht_no) takes the result
+ *   xasl(in) :
  *
  * Behavior:
  *   - Put the query result into the proper hash table with the key of the parameter values (DB_VALUE array) and the
@@ -7969,12 +7945,11 @@ qfile_is_early_time (struct timeval *a, struct timeval *b)
  *   - If an entry with the same key is already there, return it and keep its result.
  */
 QFILE_LIST_CACHE_ENTRY *
-qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * params, const QFILE_LIST_ID * list_id,
-			       XASL_CACHE_ENTRY * xasl)
+qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB_VALUE_ARRAY * params,
+			       const QFILE_LIST_ID * list_id, XASL_CACHE_ENTRY * xasl)
 {
   QFILE_LIST_CACHE_ENTRY *lent;
   MHT_TABLE *ht;
-  int list_ht_no;
 
 #if defined(SERVER_MODE)
   int tran_index;
@@ -8020,17 +7995,6 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * p
    * Then, try to delete the previous one and insert new one.
    * If fail to delete, leave the cache without touch.
    */
-
-  /* read the hash table number here, not before the critical section: a recompile can hand the result cache of
-   * this entry over to the replacing entry meanwhile (qfile_reassign_list_cache_owner ()), and then this entry
-   * owns no table (-1) -- the result is not cached. A table it was given again by a later lookup is its own, and
-   * the result goes there with this entry as its owner. */
-  list_ht_no = xasl->list_ht_no;
-  if (list_ht_no < 0 || (unsigned int) list_ht_no >= qfile_List_cache.n_hts)
-    {
-      lent = NULL;
-      goto end;
-    }
 
   ht = qfile_List_cache.list_hts[list_ht_no];
   do

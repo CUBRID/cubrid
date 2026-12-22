@@ -1915,17 +1915,29 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	      /* Hand the result cache over to the new entry. Cached results are keyed by parameter
 	       * values and stay valid across a replan: the same statement text with the same
 	       * parameters yields the same rows whichever plan runs. Move instead of copy -
-	       * the last xcache_unfix () of an entry clears the list cache of an entry that still
-	       * owns a hash table, so the old entry has to let go of it.
-	       *
-	       * The cached results' back-pointers (xcache_entry, query_string) still reference
-	       * the entry being recompiled; they are set only at creation and the old entry is
-	       * about to be freed, so they are re-pointed at the new entry too. Executions that
-	       * fixed the old entry read its list_ht_no meanwhile, so the move and the
-	       * re-pointing happen in the list cache critical section where they read it.
-	       * If that fails nothing moves, and the old entry clears its results at its last unfix.
+	       * xcache_entry_free clears the list cache of every entry that still owns a hash
+	       * table, so the old entry has to let go of it.
 	       */
-	      (void) qfile_reassign_list_cache_owner (thread_p, to_be_recompiled, *xcache_entry);
+	      if (to_be_recompiled->list_ht_no >= 0)
+		{
+		  assert ((*xcache_entry)->list_ht_no == -1);
+		  (*xcache_entry)->list_ht_no = to_be_recompiled->list_ht_no;
+		  to_be_recompiled->list_ht_no = -1;
+
+		  /* The cached results' back-pointers (xcache_entry, query_string) still
+		   * reference the entry being recompiled; they are set only at creation
+		   * (qfile_add_list_cache_entry) and the old entry is about to be freed --
+		   * without the reassignment every one of them dangles, and the eviction
+		   * path would write through them into recycled memory. */
+		  if (qfile_reassign_list_cache_owner (thread_p, (*xcache_entry)->list_ht_no, *xcache_entry)
+		      != NO_ERROR)
+		    {
+		      /* could not re-point the results: drop them instead of leaving
+		       * dangling owners */
+		      (void) qfile_clear_list_cache (thread_p, *xcache_entry, true);
+		      (*xcache_entry)->list_ht_no = -1;
+		    }
+		}
 	      /* Hand the plan variants over too (bind_variant.h). The new entry inherits the old one's
 	       * time_stored, so it is the same generation: the variant keys and numbers clients hold
 	       * still name it, and an empty directory would hand those numbers out again for plans

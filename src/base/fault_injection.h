@@ -130,11 +130,6 @@ typedef enum
 							 * notification consumer defers its block, and a reclaim
 							 * postpone stops the server */
 
-  /* QUERY MANAGER */
-  FI_TEST_QUERY_MANAGER_LIST_CACHE_ADD_HOLD = 1100000,	/* hold an execution between its check that the XASL cache
-							 * entry can cache results and the addition of its result
-							 * to the result cache */
-
   /* etc .... */
 
 } FI_TEST_CODE;
