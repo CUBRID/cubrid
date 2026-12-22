@@ -216,6 +216,9 @@ namespace cubload
 	      }
 
 	    driver->clear ();
+
+	    // like the other batches, report done only after the previous batch, so that m_last_batch_id moves in order
+	    m_session.wait_for_previous_batch (m_batch_id);
 	    notify_done ();
 	    return;
 	  }
