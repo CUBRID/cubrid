@@ -503,6 +503,20 @@ rtmem_next_extent_step (size_t cur)
   return (next > RTMEM_MAX_EXTENT_BYTES) ? RTMEM_MAX_EXTENT_BYTES : next;
 }
 
+/*
+ * rtmem_extent_bytes_for () - the size of the extent to take when a chunk of req bytes finds no room
+ *   next_bytes(in): the size the next extent of the heap would have
+ *
+ * A large chunk takes an extent that holds a whole number of its size, or what is left of every extent would be lost to a
+ * heap that asks for one size only.
+ */
+static inline size_t
+rtmem_extent_bytes_for (size_t req, size_t next_bytes)
+{
+  size_t n = (next_bytes - sizeof (rtmem_chunk_hdr_t)) / req;
+  return rtmem_align_up (((n > 0U) ? n : 1U) * req + sizeof (rtmem_chunk_hdr_t), RTMEM_GRANULE_SIZE);
+}
+
 static inline size_t
 rtmem_next_seg_step (size_t cur)
 {
@@ -3322,12 +3336,7 @@ rtmem_heap_alloc_slow (rtmem_heap_t * heap, size_t size, size_t req_chunk)
       return meta->base;
     }
 
-  size_t ext_sz = heap->next_extent_bytes;
-  size_t min_need = rtmem_align_up (req_chunk + sizeof (rtmem_chunk_hdr_t), RTMEM_GRANULE_SIZE);
-  if (ext_sz < min_need)
-    {
-      ext_sz = min_need;
-    }
+  size_t ext_sz = rtmem_extent_bytes_for (req_chunk, heap->next_extent_bytes);
   rtmem_extent_meta_t *meta =
     rtmem_carve_extent (ext_sz, &heap->segments_head, &heap->next_seg_bytes, &heap->freeable_bytes,
 			&heap->untunable_bytes, heap->account, heap, RTMEM_KIND_THREAD_LOCAL);
@@ -3336,7 +3345,7 @@ rtmem_heap_alloc_slow (rtmem_heap_t * heap, size_t size, size_t req_chunk)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
       return NULL;
     }
-  heap->next_extent_bytes = rtmem_next_extent_step (ext_sz);
+  heap->next_extent_bytes = rtmem_next_extent_step (MAX (ext_sz, heap->next_extent_bytes));
 #if !defined (NDEBUG)
   meta->owner_tid = heap->owner_tid;
 #endif
@@ -4122,12 +4131,7 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
   rtmem_chunk_hdr_t *hdr = rtmem_fl_alloc (&shard->fl, req_chunk, &taken);
   if (__builtin_expect (hdr == NULL, 0))
     {
-      size_t ext_sz = shard->next_extent_bytes;
-      size_t min_need = rtmem_align_up (req_chunk + sizeof (rtmem_chunk_hdr_t), RTMEM_GRANULE_SIZE);
-      if (ext_sz < min_need)
-	{
-	  ext_sz = min_need;
-	}
+      size_t ext_sz = rtmem_extent_bytes_for (req_chunk, shard->next_extent_bytes);
       rtmem_extent_meta_t *meta =
 	rtmem_carve_extent (ext_sz, &shard->segments_head, &shard->next_seg_bytes, &shard->freeable_bytes,
 			    &shard->mapped_bytes, qctx->account, cur_heap, RTMEM_KIND_QUERY_CTX);
@@ -4136,7 +4140,7 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 	  return NULL;
 	}
-      shard->next_extent_bytes = rtmem_next_extent_step (ext_sz);
+      shard->next_extent_bytes = rtmem_next_extent_step (MAX (ext_sz, shard->next_extent_bytes));
       meta->qctx_shard = shard;
 
       meta->prev = NULL;
