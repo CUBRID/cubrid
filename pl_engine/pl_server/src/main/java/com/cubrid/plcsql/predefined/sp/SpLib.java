@@ -2015,12 +2015,20 @@ public class SpLib {
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Float o, Float lower, Float upper) {
-        return opAnd(opGe(o, lower), opLe(o, upper));
+        // compare the primitive values, as SQL does, not with compareTo () as opGe and opLe do,
+        // so that -0.0 BETWEEN 0.0 AND 1.0 is TRUE
+        Boolean ge = (o == null || lower == null) ? null : Boolean.valueOf(o >= lower);
+        Boolean le = (o == null || upper == null) ? null : Boolean.valueOf(o <= upper);
+        return opAnd(ge, le);
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Double o, Double lower, Double upper) {
-        return opAnd(opGe(o, lower), opLe(o, upper));
+        // compare the primitive values, as SQL does, not with compareTo () as opGe and opLe do,
+        // so that -0.0 BETWEEN 0.0 AND 1.0 is TRUE
+        Boolean ge = (o == null || lower == null) ? null : Boolean.valueOf(o >= lower);
+        Boolean le = (o == null || upper == null) ? null : Boolean.valueOf(o <= upper);
+        return opAnd(ge, le);
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
