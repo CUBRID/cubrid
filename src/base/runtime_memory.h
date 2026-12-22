@@ -66,7 +66,7 @@ typedef struct rtmem_qctx_shard rtmem_qctx_shard_t;
 typedef struct rtmem_query_account
 {
   int64_t untunable_bytes;	/* atomic */
-  int64_t tunable_bytes;	/* atomic: sum of active workareas in this query */
+  int64_t tunable_bytes;	/* atomic: used bytes of the workareas whose memory is not in untunable_bytes */
   uint64_t ref_and_bound;	/* atomic: low 32b = refcount, high 32b = bound_threads */
   uint32_t abort_req;		/* atomic: set by Stage 2 hard-limit enforcement */
   uint32_t active;		/* atomic: (stripe + 1) while registered */

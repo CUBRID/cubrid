@@ -375,7 +375,6 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
 			|| (new_used_bytes == 0 && old_reported != 0) || new_used_bytes > cur_grant, 0))
     {
       __atomic_store_n (&area->reported_used_bytes, new_used_bytes, __ATOMIC_RELAXED);
-      rtmem_account_add_tunable (area->account, delta);
       if (area->backed_by_heap)
 	{
 	  int64_t prev_hb = __atomic_fetch_add (&g_wm_grant.heap_backed_used_bytes, delta, __ATOMIC_RELAXED);
@@ -386,6 +385,7 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
 	}
       else
 	{
+	  rtmem_account_add_tunable (area->account, delta);
 	  rtmem_account_tunable_delta (delta);
 	  if (delta > 0
 	      || (delta < 0
@@ -427,7 +427,6 @@ workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
 	  break;
 	}
     }
-  rtmem_account_add_tunable (area->account, actual_delta);
   if (area->backed_by_heap)
     {
       int64_t prev_hb = __atomic_fetch_add (&g_wm_grant.heap_backed_used_bytes, actual_delta, __ATOMIC_RELAXED);
@@ -438,6 +437,7 @@ workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
     }
   else
     {
+      rtmem_account_add_tunable (area->account, actual_delta);
       rtmem_account_tunable_delta (actual_delta);
       if (actual_delta > 0
 	  || (actual_delta < 0
@@ -474,13 +474,13 @@ workmem_area_release (workmem_area_t * area)
   if (rep > 0)
     {
       int64_t sub = -((int64_t) rep);
-      rtmem_account_add_tunable (area->account, sub);
       if (area->backed_by_heap)
 	{
 	  __atomic_fetch_add (&g_wm_grant.heap_backed_used_bytes, sub, __ATOMIC_RELAXED);
 	}
       else
 	{
+	  rtmem_account_add_tunable (area->account, sub);
 	  rtmem_account_tunable_delta (sub);
 	}
       __atomic_store_n (&area->reported_used_bytes, 0, __ATOMIC_RELEASE);
