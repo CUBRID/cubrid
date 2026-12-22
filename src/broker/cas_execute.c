@@ -2307,8 +2307,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
     {
       srv_handle->q_result->stmt_id = stmt_id;
       srv_handle->q_result->stmt_type = stmt_type;
-      /* CBRD-27763: a text that compiles with values stays unprepared */
-      srv_handle->is_prepared = srv_handle->compiles_with_values ? FALSE : TRUE;
+      srv_handle->is_prepared = TRUE;
       srv_handle->replace_fallback = 0;
     }
 
@@ -2688,11 +2687,10 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
   /* query replace self-healing: adopt the recompiled original as prepared (see
    * ux_execute).  q_result->stmt_id/stmt_type were already set above for the
-   * is_prepared == FALSE path, so only the handle flag needs flipping.
-   * CBRD-27763: a text that compiles with values stays unprepared. */
+   * is_prepared == FALSE path, so only the handle flag needs flipping. */
   if (srv_handle->replace_fallback)
     {
-      srv_handle->is_prepared = srv_handle->compiles_with_values ? FALSE : TRUE;
+      srv_handle->is_prepared = TRUE;
       srv_handle->replace_fallback = 0;
     }
 
