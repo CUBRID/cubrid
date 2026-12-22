@@ -50,6 +50,7 @@
 #include "system_parameter.h"
 #include "tz_support.h"
 #include "util_func.h"
+#include "xa_xid.h"
 #if !defined(WINDOWS)
 #include "tcp.h"
 #else /* WINDOWS */
@@ -446,10 +447,14 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOG_2PC_RESOLVE];
   req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = slog_2pc_resolve;
+  /* op, tran_index, has_xid, gtrid, bqual and the XID (net_unpack_2pc_xid ()) */
+  req_p->min_request_size = OR_INT_SIZE * 8 + XIDDATASIZE;
 
   /* the CAS of any user delivers a decision of a coordinator; it changes nothing but the record of the decision */
   req_p = &net_Requests[NET_SERVER_LOG_2PC_CHECK_HEURISTIC];
   req_p->processing_function = slog_2pc_check_heuristic;
+  /* commit and the XID (net_unpack_2pc_xid ()) */
+  req_p->min_request_size = OR_INT_SIZE * 4 + XIDDATASIZE;
 
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_TRANTB];
   req_p->processing_function = slogtb_dump_trantable;

@@ -8913,12 +8913,6 @@ slog_2pc_resolve (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 8 + XIDDATASIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
-
   ptr = or_unpack_int (request, &op);
   ptr = or_unpack_int (ptr, &tran_index);
   ptr = or_unpack_int (ptr, &has_xid);
@@ -8977,12 +8971,6 @@ slog_2pc_check_heuristic (THREAD_ENTRY *thread_p, unsigned int rid, char *reques
   char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 4 + XIDDATASIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = or_unpack_int (request, &commit);
   ptr = net_unpack_2pc_xid (ptr, &xid);
