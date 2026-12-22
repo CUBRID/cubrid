@@ -3116,28 +3116,36 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       /* Set intention to cleanup the entry. */
       candidate.xid.cache_flag = XCACHE_ENTRY_CLEANUP;
 
-      /* clear list cache entries first */
-      if (candidate.xcache->list_ht_no >= 0)
+      /* The candidate may have been deleted since it was collected, and another entry may have its key now. Take the
+       * entry the key finds: the lookup marks it as deleted by us if nobody uses it. */
+      xcache_entry = xcache_Hashmap.find (thread_p, candidate.xid);
+      if (xcache_entry != NULL)
 	{
-	  (void) qfile_clear_list_cache (thread_p, candidate.xcache, true);
-	}
+	  xcache_Hashmap.end_tran (thread_p);
 
-      /* Try delete. if successed decache the clones here */
-      if (xcache_Hashmap.erase (thread_p, candidate.xid))
-	{
+	  xcache_stat_entry_deleted (thread_p, true);
+	  xcache_entry_sub_mem_size (xcache_entry);
+	  (void) pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
+	  while (xcache_entry->n_cache_clones > 0)
+	    {
+	      xcache_clone_decache (thread_p, &xcache_entry->cache_clones[--xcache_entry->n_cache_clones],
+				    xcache_entry);
+	    }
+	  (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+
+	  /* need to clear list-cache first */
+	  if (xcache_entry->list_ht_no >= 0)
+	    {
+	      (void) qfile_clear_list_cache (thread_p, xcache_entry, true);
+	    }
+	  if (!xcache_Hashmap.erase (thread_p, xcache_entry->xasl_id))
+	    {
+	      /* Failure is not expected. */
+	      assert (false);
+	    }
 	  xcache_log ("cleanup: candidate was removed from hash"
 		      XCACHE_LOG_XASL_ID_TEXT ("xasl id") XCACHE_LOG_TRAN_TEXT,
 		      XCACHE_LOG_XASL_ID_ARGS (&candidate.xid), XCACHE_LOG_TRAN_ARGS (thread_p));
-
-	  xcache_stat_entry_deleted (thread_p, true);
-	  xcache_entry_sub_mem_size (candidate.xcache);
-	  (void) pthread_mutex_lock (&candidate.xcache->cache_clones_mutex);
-	  while (candidate.xcache->n_cache_clones > 0)
-	    {
-	      xcache_clone_decache (thread_p, &candidate.xcache->cache_clones[--candidate.xcache->n_cache_clones],
-				    candidate.xcache);
-	    }
-	  (void) pthread_mutex_unlock (&candidate.xcache->cache_clones_mutex);
 	}
       else
 	{
