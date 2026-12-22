@@ -135,8 +135,12 @@ typedef enum
 
   /* HEAP MANAGER */
   FI_TEST_HEAP_PREV_VERSION_WALK_HOLD = 900000,	/* hold a version walk under a non-transaction snapshot */
-  FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD = 900001,	/* let go of the thread's heap pages, hold, and fix them again when
-							 * the read of a record fetches an old representation */
+  FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD = 900001,	/* a representation the cache misses: the class record's
+							 * ordered fix finds its page busy, lets go of the thread's
+							 * heap pages, holds and fixes them again */
+  FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE = 900002,	/* as 900001, and the buffer replaces the pages let go
+							 * meanwhile: they come back in other frames, their LSAs
+							 * unchanged */
 
   /* OOS */
   FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT = 1000000,	/* the OOS reclaimer's fix of a chain head for its delete fails as

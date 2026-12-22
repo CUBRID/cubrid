@@ -6013,7 +6013,7 @@ log_recovery_notpartof_volumes (THREAD_ENTRY * thread_p)
       free_and_init (alloc_extpath);
     }
 
-  (void) logpb_recreate_volume_info (thread_p);
+  (void) logpb_recreate_volume_info (thread_p, false);
 
 }
 
