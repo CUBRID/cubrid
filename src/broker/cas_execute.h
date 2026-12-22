@@ -70,6 +70,7 @@ extern int ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_siz
 extern int ux_execute_array (T_SRV_HANDLE * srv_h_id, int argc, void **argv, T_NET_BUF * net_buf,
 			     T_REQ_INFO * req_info);
 extern int ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info, char auto_commit_mode);
+extern void ux_log_unexecuted_statements (T_SRV_HANDLE * srv_handle, const char *func_name);
 extern int ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **argv, T_NET_BUF * net_buf);
 extern void ux_cursor_close (T_SRV_HANDLE * srv_handle);
 extern int ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf);

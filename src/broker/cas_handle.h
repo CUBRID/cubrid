@@ -145,6 +145,9 @@ struct t_srv_handle
   char compiles_with_values;	/* CBRD-27763: a text of several statements with host or session variables: every
 				 * execution compiles each statement at its turn with its values
 				 * (db_driver_compiles_with_values ()), so the handle stays unprepared */
+  int unexecuted_statements;	/* CBRD-27763: MULTI_STATEMENT_UNEXECUTED=IGNORE: the statements of the text the
+				 * last execute or execute_array ran only the first of, for the SQL log after its
+				 * result line (ux_log_unexecuted_statements ()) */
   char qr_demote_pending;	/* 1 = ux_execute_array demoted the rule and the handle still has to
 				 * be swapped back to the original query; fn_execute_array applies it
 				 * after all logging so the logs describe the query that really ran */
