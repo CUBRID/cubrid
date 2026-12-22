@@ -186,7 +186,8 @@ static PT_NODE *pt_find_hierarchical_op (PARSER_CONTEXT * parser, PT_NODE * tree
 static void pt_check_attribute_domain (PARSER_CONTEXT * parser, PT_NODE * attr_defs, PT_MISC_TYPE class_type,
 				       const char *self, const bool reuse_oid, PT_NODE * stmt);
 static void pt_check_mutable_attributes (PARSER_CONTEXT * parser, DB_OBJECT * cls, PT_NODE * attr_defs);
-static void pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter);
+static bool pt_ddl_has_host_var (PARSER_CONTEXT * parser, PT_NODE * stmt);
+static void pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter, bool has_host_var);
 static const char *attribute_name (PARSER_CONTEXT * parser, PT_NODE * att);
 static int is_shared_attribute (PARSER_CONTEXT * parser, PT_NODE * att);
 static int pt_find_partition_column_count_func (PT_NODE * func, PT_NODE ** name_node);
@@ -195,12 +196,12 @@ static int pt_value_links_add (PARSER_CONTEXT * parser, PT_NODE * val, PT_NODE *
 
 static int pt_check_partition_values (PARSER_CONTEXT * parser, PT_TYPE_ENUM desired_type, PT_NODE * data_type,
 				      PT_VALUE_LINKS * ptl, PT_NODE * parts);
-static void pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj);
+static void pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bool has_host_var);
 static int partition_range_min_max (DB_VALUE ** dest, DB_VALUE * inval, int min_max);
 static int db_value_list_add (DB_VALUE_PLIST ** ptail, DB_VALUE * val);
 static int db_value_list_find (const DB_VALUE_PLIST * phead, const DB_VALUE * val);
 static int db_value_list_finddel (DB_VALUE_PLIST ** phead, DB_VALUE * val);
-static void pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj);
+static void pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bool has_host_var);
 static bool pt_attr_refers_to_self (PARSER_CONTEXT * parser, PT_NODE * attr, const char *self);
 static bool pt_is_compatible_type (const PT_TYPE_ENUM arg1_type, const PT_TYPE_ENUM arg2_type);
 static PT_UNION_COMPATIBLE pt_check_vclass_attr_qspec_compatible (PARSER_CONTEXT * parser, PT_NODE * attr,
@@ -5232,13 +5233,33 @@ pt_check_mutable_attributes (PARSER_CONTEXT * parser, DB_OBJECT * cls, PT_NODE *
 }
 
 /*
+ * pt_ddl_has_host_var () - CBRD-27763: whether a DDL statement has a host variable itself: parser->host_var_count counts
+ *   those of every statement of the text
+ *   return: true if the statement has a host variable
+ *   parser(in): parser context used to derive the statement
+ *   stmt(in): a DDL statement, before any check that may put the value of a host variable in it
+ */
+static bool
+pt_ddl_has_host_var (PARSER_CONTEXT * parser, PT_NODE * stmt)
+{
+  int num_markers = 0;
+
+  if (parser->host_var_count > 0)
+    {
+      (void) parser_walk_tree (parser, stmt, pt_count_input_markers, &num_markers, NULL, NULL);
+    }
+  return num_markers > 0;
+}
+
+/*
  * pt_check_alter () -  semantic check an alter statement
  *   return:  none
  *   parser(in): the parser context used to derive the statement
  *   alter(in): an alter statement
+ *   has_host_var(in): the statement has a host variable (pt_ddl_has_host_var)
  */
 static void
-pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
+pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter, bool has_host_var)
 {
   DB_OBJECT *db, *super;
   PT_ALTER_CODE code;
@@ -5559,7 +5580,7 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	    }
 	  if (alter->info.alter.alter_clause.partition.info)
 	    {
-	      pt_check_partitions (parser, alter, db);
+	      pt_check_partitions (parser, alter, db, has_host_var);
 	    }
 	}
       else
@@ -5572,7 +5593,7 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	    }
 	  if (code != PT_REMOVE_PARTITION)
 	    {
-	      pt_check_alter_partition (parser, alter, db);
+	      pt_check_alter_partition (parser, alter, db, has_host_var);
 	    }
 	}
       break;
@@ -6394,6 +6415,7 @@ pt_check_partition_values (PARSER_CONTEXT * parser, PT_TYPE_ENUM desired_type, P
  *   parser(in): the parser context used to derive the statement
  *   stmt(in): a create class or alter class statement
  *   dbobj(in):
+ *   has_host_var(in): the statement has a host variable (pt_ddl_has_host_var)
  *
  * Note :
  * check that
@@ -6405,7 +6427,7 @@ pt_check_partition_values (PARSER_CONTEXT * parser, PT_TYPE_ENUM desired_type, P
  */
 
 static void
-pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj)
+pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bool has_host_var)
 {
   PT_NODE *pinfo, *pcol, *attr, *pattr, *parts;
   int name_count, valchk, parts_cnt;
@@ -6441,7 +6463,7 @@ pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj)
       return;
     }
 
-  if (0 < parser->host_var_count)
+  if (has_host_var)
     {
       PT_ERRORm (parser, pinfo, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_HOSTVAR_IN_DDL);
       return;
@@ -6979,6 +7001,7 @@ db_value_list_finddel (DB_VALUE_PLIST ** phead, DB_VALUE * val)
  *   parser(in): the parser context used to derive the statement
  *   stmt(in): a alter class statement
  *   dbobj(in):
+ *   has_host_var(in): the statement has a host variable (pt_ddl_has_host_var)
  *
  * Note :
  * check that
@@ -6987,7 +7010,7 @@ db_value_list_finddel (DB_VALUE_PLIST ** phead, DB_VALUE * val)
  */
 
 static void
-pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj)
+pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bool has_host_var)
 {
   PT_NODE *name_list, *part_list;
   PT_NODE *names, *parts, *val, *next_parts;
@@ -7035,7 +7058,7 @@ pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj)
       name_list = NULL;
     }
 
-  if (0 < parser->host_var_count)
+  if (has_host_var)
     {
       PT_ERRORm (parser, stmt, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_HOSTVAR_IN_DDL);
       return;
@@ -8694,6 +8717,8 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   bool found_tbl_encrypt = false;
   bool found_tbl_replication = false;
   int error = NO_ERROR;
+  /* before the checks below put the values of its host variables in the statement */
+  const bool has_host_var = pt_ddl_has_host_var (parser, node);
 
   entity_type = node->info.create_entity.entity_type;
 
@@ -9124,7 +9149,7 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       if (!pt_has_error (parser) && node->info.create_entity.partition_info)
 	{
-	  pt_check_partitions (parser, node, NULL);
+	  pt_check_partitions (parser, node, NULL, has_host_var);
 	}
     }
   else				/* must be a CREATE VCLASS statement */
@@ -14392,6 +14417,7 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
    * taken before name resolution. It is set only on the statement's first check, so the steps it
    * guards run once. */
   PT_NODE *merge_src_from = NULL;
+  bool ddl_has_host_var = false;
 
   assert (parser != NULL);
 
@@ -14649,7 +14675,7 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
     case PT_CREATE_INDEX:
     case PT_ALTER_INDEX:
     case PT_DROP_INDEX:
-      if (parser->host_var_count)
+      if (pt_ddl_has_host_var (parser, node))
 	{
 	  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_HOSTVAR_IN_DDL);
 	}
@@ -14796,11 +14822,12 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
       break;
 
     case PT_ALTER:
-      pt_check_alter (parser, node);
+      ddl_has_host_var = pt_ddl_has_host_var (parser, node);
+      pt_check_alter (parser, node, ddl_has_host_var);
 
       if (node->info.alter.code == PT_ADD_ATTR_MTHD || node->info.alter.code == PT_ADD_INDEX_CLAUSE)
 	{
-	  if (parser->host_var_count)
+	  if (ddl_has_host_var)
 	    {
 	      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_HOSTVAR_IN_DDL);
 	      break;
