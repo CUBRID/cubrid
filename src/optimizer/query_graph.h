@@ -163,6 +163,9 @@ struct qo_index_entry
   /* the leading columns an index skip scan of the WHERE terms skips, 0 if the terms do not fit one */
   int iss_skip_cols;
 
+  /* ... and the range term on the first column it keeps its searches in, -1 if none */
+  int iss_lead_term;
+
   /* index loose scan prefix length or -1 if ILS is not used */
   int ils_prefix_len;
 

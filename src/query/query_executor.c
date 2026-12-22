@@ -2649,6 +2649,10 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 			qexec_clear_regu_var (thread_p, xasl_p, indx_info->key_info.key_limit_u, is_final,
 					      for_parallel_aptr);
 		    }
+		  pg_cnt +=
+		    qexec_clear_regu_var (thread_p, xasl_p, indx_info->iss_bound.key1, is_final, for_parallel_aptr);
+		  pg_cnt +=
+		    qexec_clear_regu_var (thread_p, xasl_p, indx_info->iss_bound.key2, is_final, for_parallel_aptr);
 		}
 	    }
 	  break;

@@ -430,6 +430,7 @@ static int qo_generate_join_index_scan (QO_INFO *, JOIN_TYPE, QO_PLAN *, QO_INFO
 static void qo_generate_seq_scan (QO_INFO *, QO_NODE *);
 static bool qo_node_using_index_forced (QO_NODE *);
 static int qo_generate_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *, int, int);
+static double qo_iss_lead_sel (QO_PLAN * plan);
 static int qo_index_terms_first_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * terms);
 static bool qo_terms_may_wait (QO_ENV * env, BITSET * terms);
 static int qo_iss_join_start_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * indexable_terms);
@@ -3106,6 +3107,7 @@ qo_scan_new (QO_INFO * info, QO_NODE * node, QO_SCANMETHOD scan_method)
   plan->plan_un.scan.index_cover = false;
   plan->plan_un.scan.index_iss = false;
   plan->plan_un.scan.iss_ncols = 0;
+  plan->plan_un.scan.iss_lead_term = -1;
   plan->plan_un.scan.index_loose = false;
   plan->plan_un.scan.bitmap_heap = false;
   plan->plan_un.scan.index = NULL;
@@ -3576,6 +3578,7 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
   /* check for index skip scan */
   plan->plan_un.scan.index_iss = false;	/* init */
   plan->plan_un.scan.iss_ncols = 0;
+  plan->plan_un.scan.iss_lead_term = -1;
   if (index_entryp->iss_eligible && !bitset_is_empty (&(plan->plan_un.scan.terms)))
     {
       assert (!(index_entryp->ils_prefix_len > 0));
@@ -3586,6 +3589,11 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
 	{
 	  plan->plan_un.scan.iss_ncols = t;
 	  plan->plan_un.scan.index_iss = true;
+	  if (index_entryp->iss_lead_term >= 0
+	      && BITSET_MEMBER (plan->plan_un.scan.kf_terms, index_entryp->iss_lead_term))
+	    {
+	      plan->plan_un.scan.iss_lead_term = index_entryp->iss_lead_term;
+	    }
 	  if (!index_entryp->iss_by_hint && !qo_iss_auto_allowed (plan))
 	    {
 	      qo_plan_release (plan);
@@ -4082,6 +4090,22 @@ qo_scan_key_list_len (QO_PLAN * plan, bool * known)
 }
 
 /*
+ * qo_iss_lead_sel () - the share of the index an index skip scan reads, by the range of its skipped column
+ *   return: the selectivity of that range term, 1 if it has none
+ *   plan(in): index scan plan
+ */
+static double
+qo_iss_lead_sel (QO_PLAN * plan)
+{
+  if (!qo_is_index_iss_scan (plan) || plan->plan_un.scan.iss_lead_term < 0)
+    {
+      return 1.0;
+    }
+
+  return QO_TERM_SELECTIVITY (QO_ENV_TERM (QO_NODE_ENV (plan->plan_un.scan.node), plan->plan_un.scan.iss_lead_term));
+}
+
+/*
  * qo_iss_auto_allowed () - whether optimizer_auto_index_skip_scan may make an index skip scan plan
  *   return: true if the statistics are there and the groups of the skipped columns are large
  *   plan(in): index skip scan
@@ -4095,7 +4119,7 @@ qo_iss_auto_allowed (QO_PLAN * plan)
 {
   QO_ATTR_CUM_STATS *stats = &(plan->plan_un.scan.index->cum_stats);
   int k = plan->plan_un.scan.iss_ncols;
-  double list_len, groups;
+  double list_len, groups, lead_sel;
   bool known;
 
   if (k < 1 || stats->pkeys == NULL || stats->pkeys_size < k || stats->pkeys[k - 1] < 1 || stats->leafs < 1
@@ -4110,10 +4134,11 @@ qo_iss_auto_allowed (QO_PLAN * plan)
       return false;
     }
 
-  groups = (double) stats->pkeys[k - 1] * (list_len + 1.0) / 2.0;
+  lead_sel = qo_iss_lead_sel (plan);
+  groups = MAX (1.0, (double) stats->pkeys[k - 1] * lead_sel) * (list_len + 1.0) / 2.0;
 
   return groups * (double) prm_get_integer_value (PRM_ID_OPTIMIZER_AUTO_INDEX_SKIP_SCAN_LEAF_RATIO)
-    <= (double) stats->leafs;
+    <= (double) stats->leafs * lead_sel;
 }
 
 /*
@@ -4129,7 +4154,7 @@ qo_iscan_cost (QO_PLAN * planp)
   QO_ATTR_CUM_STATS *cum_statsp;
   QO_INDEX_ENTRY *index_entryp;
   double sel, sel_limit, height, leaves, opages, filter_sel, leaf_access, heap_access, heap_rows;
-  double iss_leaves = 0.0, first_leaf = 0.0;
+  double iss_leaves = 0.0, first_leaf = 0.0, lead_sel;
   double descent_cpu;
   double object_IO, index_IO;
   double heap_sel;
@@ -4278,8 +4303,11 @@ qo_iscan_cost (QO_PLAN * planp)
    * product each of the two lands in, together they charge the constraint once */
   heap_sel = sel * filter_sel;
 
+  /* an index skip scan reads the keys of the values in its first column's range */
+  lead_sel = qo_iss_lead_sel (planp);
+
   /* number of leaf to be selected */
-  leaf_access = sel * (double) QO_NODE_NCARD (nodep);
+  leaf_access = sel * lead_sel * (double) QO_NODE_NCARD (nodep);
   /* height of the B+tree */
   height = (double) cum_statsp->height - 1;
   if (height < 0)
@@ -4287,7 +4315,7 @@ qo_iscan_cost (QO_PLAN * planp)
       height = 0;
     }
   /* number of leaf pages to be accessed */
-  leaves = ceil (sel * (double) cum_statsp->leafs);
+  leaves = ceil (sel * lead_sel * (double) cum_statsp->leafs);
   /* the landing leaves the descent lands on (fixed, cached across probes): one per class the
    * index spans -- (ni_entryp)->n classes, matching the n * height descent below. cum_stats.leafs
    * is summed over those classes, so `leaves` already includes these n landing pages; the rest is
@@ -4315,7 +4343,8 @@ qo_iscan_cost (QO_PLAN * planp)
 	  int k = MIN (qo_plan_iss_ncols (planp), pkeys_num);
 
 	  /* a list searches the next value once and reads each of its keys there: half a leaf page more each */
-	  iss_leaves = cum_statsp->pkeys[k - 1] * (qo_scan_key_list_len (planp, &known) + 1.0) / 2.0;
+	  iss_leaves =
+	    MAX (1.0, cum_statsp->pkeys[k - 1] * lead_sel) * (qo_scan_key_list_len (planp, &known) + 1.0) / 2.0;
 	}
     }
 

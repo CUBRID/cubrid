@@ -4123,6 +4123,22 @@ qo_plan_iss_ncols (QO_PLAN * plan)
 }
 
 /*
+ * qo_plan_iss_lead_expr () - the range term on the skipped column an index skip scan plan keeps its searches in
+ *   return: the term's expression, NULL if there is none
+ *   plan(in): QO_PLAN
+ */
+PT_NODE *
+qo_plan_iss_lead_expr (QO_PLAN * plan)
+{
+  if (qo_plan_iss_ncols (plan) != 1 || plan->plan_un.scan.iss_lead_term < 0)
+    {
+      return NULL;
+    }
+
+  return QO_TERM_PT_EXPR (QO_ENV_TERM (QO_NODE_ENV (plan->plan_un.scan.node), plan->plan_un.scan.iss_lead_term));
+}
+
+/*
  * qo_iss_hint_direction () - the scan direction an INDEX_SS_ASC or INDEX_SS_DESC hint gives an index skip scan
  *   return: PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC or PT_HINT_NONE
  *   plan(in): QO_PLAN

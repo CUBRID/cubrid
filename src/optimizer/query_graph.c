@@ -291,7 +291,8 @@ struct qo_ils_agg_check
 };
 static bool qo_iss_index_eligible (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
 static bool qo_iss_seg_has_terms (QO_INDEX_ENTRY * index_entry, int col);
-static int qo_iss_sarg_skip_cols (QO_INDEX_ENTRY * index_entry);
+static int qo_iss_sarg_skip_cols (QO_ENV * env, QO_INDEX_ENTRY * index_entry);
+static int qo_iss_lead_range_term (QO_ENV * env, QO_INDEX_ENTRY * index_entry);
 static void qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * nodep, BITSET * order_nodes, BITSET * dep_nodes);
 static bool qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node);
 static QO_TERM *qo_find_equi_join_term (QO_ENV * env, QO_SEGMENT * seg1, QO_SEGMENT * seg2);
@@ -5862,6 +5863,7 @@ qo_alloc_index (QO_ENV * env, int n)
       entryp->iss_eligible = false;
       entryp->iss_by_hint = false;
       entryp->iss_skip_cols = 0;
+      entryp->iss_lead_term = -1;
       entryp->first_sort_column = -1;
       entryp->orderby_skip = false;
       entryp->groupby_skip = false;
@@ -9557,12 +9559,85 @@ qo_iss_skip_cols_ok (QO_INDEX_ENTRY * index_entry, int k)
 }
 
 /*
+ * qo_iss_lead_range_term () - the range term on the first index column that an index skip scan of the next column
+ *			       may keep its searches for the next values in
+ *   return: the term's index, -1 if there is none
+ *   env(in): The environment
+ *   index_entry(in): The index entry
+ *
+ * Note: the term is the only one on the first column: a comparison, BETWEEN or single RANGE of the column with
+ *	 constants. It stays in the key filter, which the bounds of the searches only narrow the keys for.
+ */
+static int
+qo_iss_lead_range_term (QO_ENV * env, QO_INDEX_ENTRY * index_entry)
+{
+  QO_TERM *term;
+  PT_NODE *expr, *bound;
+  int t;
+
+  if (index_entry->seg_idxs[0] == -1 || !bitset_is_empty (&(index_entry->seg_equal_terms[0]))
+      || bitset_cardinality (&(index_entry->seg_other_terms[0])) != 1 || qo_is_prefix_index (index_entry)
+      || index_entry->constraints->func_index_info != NULL)
+    {
+      return -1;
+    }
+
+  t = bitset_first_member (&(index_entry->seg_other_terms[0]));
+  term = QO_ENV_TERM (env, t);
+  expr = QO_TERM_PT_EXPR (term);
+  if (QO_TERM_CLASS (term) != QO_TC_SARG || (QO_TERM_FLAG (term) & (QO_TERM_RANGELIST | QO_TERM_MULTI_COLL_PRED))
+      || expr == NULL || expr->node_type != PT_EXPR || expr->or_next != NULL || expr->info.expr.arg1 == NULL
+      || expr->info.expr.arg1->node_type != PT_NAME)
+    {
+      return -1;
+    }
+
+  switch (expr->info.expr.op)
+    {
+    case PT_GT:
+    case PT_GE:
+    case PT_LT:
+    case PT_LE:
+      return PT_IS_CONST (expr->info.expr.arg2) ? t : -1;
+    case PT_BETWEEN:
+    case PT_RANGE:
+      bound = expr->info.expr.arg2;
+      if (bound == NULL || bound->node_type != PT_EXPR || bound->or_next != NULL
+	  || (bound->info.expr.arg1 != NULL && !PT_IS_CONST (bound->info.expr.arg1))
+	  || (bound->info.expr.arg2 != NULL && !PT_IS_CONST (bound->info.expr.arg2)))
+	{
+	  return -1;
+	}
+      switch (bound->info.expr.op)
+	{
+	case PT_BETWEEN_AND:
+	  return expr->info.expr.op == PT_BETWEEN ? t : -1;
+	case PT_BETWEEN_GE_LE:
+	case PT_BETWEEN_GE_LT:
+	case PT_BETWEEN_GT_LE:
+	case PT_BETWEEN_GT_LT:
+	case PT_BETWEEN_GE_INF:
+	case PT_BETWEEN_GT_INF:
+	case PT_BETWEEN_INF_LE:
+	case PT_BETWEEN_INF_LT:
+	  return expr->info.expr.op == PT_RANGE ? t : -1;
+	default:
+	  return -1;
+	}
+    default:
+      return -1;
+    }
+}
+
+/*
  * qo_iss_sarg_skip_cols () - the leading index columns an index skip scan of the WHERE terms skips
- *   return: k when no term bounds the first k columns and a term bounds column k, 0 otherwise
+ *   return: k when no term bounds the first k columns and a term bounds column k, 0 otherwise; 1 also when the only
+ *	     term on the first column is a range an index skip scan keeps its searches in (iss_lead_term)
+ *   env(in): The environment
  *   index_entry(in): The index entry
  */
 static int
-qo_iss_sarg_skip_cols (QO_INDEX_ENTRY * index_entry)
+qo_iss_sarg_skip_cols (QO_ENV * env, QO_INDEX_ENTRY * index_entry)
 {
   int k;
 
@@ -9572,6 +9647,12 @@ qo_iss_sarg_skip_cols (QO_INDEX_ENTRY * index_entry)
 	{
 	  break;
 	}
+    }
+
+  if (k == 0 && qo_iss_skip_cols_ok (index_entry, 1) && qo_iss_seg_has_terms (index_entry, 1))
+    {
+      index_entry->iss_lead_term = qo_iss_lead_range_term (env, index_entry);
+      return index_entry->iss_lead_term >= 0 ? 1 : 0;
     }
 
   return qo_iss_skip_cols_ok (index_entry, k) ? k : 0;
@@ -9907,10 +9988,11 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
 	      index_entryp->iss_eligible = false;
 	      index_entryp->iss_by_hint = false;
 	      index_entryp->iss_skip_cols = 0;
+	      index_entryp->iss_lead_term = -1;
 	      if (index_entryp->ils_prefix_len <= 0 && qo_iss_index_eligible (env, nodep, index_entryp))
 		{
 		  index_entryp->iss_eligible = true;
-		  index_entryp->iss_skip_cols = qo_iss_sarg_skip_cols (index_entryp);
+		  index_entryp->iss_skip_cols = qo_iss_sarg_skip_cols (env, index_entryp);
 		}
 	      index_entryp->is_iss_candidate = index_entryp->iss_skip_cols > 0;
 

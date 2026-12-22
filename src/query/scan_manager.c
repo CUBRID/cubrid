@@ -251,6 +251,7 @@ static bool scan_iss_ranges_empty (INDX_SCAN_ID * isidp);
 static void scan_iss_turn_sequential (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, bool descending_scan);
 static void scan_clear_iss_key_value (REGU_VARIABLE * key, int iss_ncols);
 static TP_DOMAIN *scan_iss_last_skip_domain (const INDX_SCAN_ID * isidp);
+static void scan_iss_next_range (const INDX_INFO * indx_infop, bool descending_scan, KEY_RANGE * range);
 static RANGE_TYPE scan_index_range_type (const INDX_SCAN_ID * isidp);
 static void scan_index_key_ranges (INDX_SCAN_ID * isidp, KEY_RANGE * seq_range, int *key_cnt, KEY_RANGE ** key_ranges,
 				   RANGE_TYPE * range_type);
@@ -554,6 +555,55 @@ scan_iss_turn_sequential (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, bool de
 }
 
 /*
+ * scan_iss_next_range () - the range an index skip scan reads on in after the last values of its skipped columns:
+ *			    past them in the scan's direction, within the bound of the skipped column
+ *   return: none
+ *   indx_infop(in): index skip scan information
+ *   descending_scan(in): the scan goes to smaller values of the skipped columns
+ *   range(out): the range; each key keeps the domain it is written with and its comparisons
+ */
+static void
+scan_iss_next_range (const INDX_INFO * indx_infop, bool descending_scan, KEY_RANGE * range)
+{
+  const KEY_RANGE *skip = &indx_infop->iss_range;
+  const KEY_RANGE *bound = &indx_infop->iss_bound;
+  RANGE part = bound->range;
+  bool eq = part == EQ_NA;
+
+  *range = *bound;
+  if (!descending_scan)
+    {
+      range->key1 = skip->key1;
+      range->key1_domain = skip->key1_domain;
+      range->key1_bound = skip->key1_bound;
+      if (eq)
+	{
+	  range->key2 = bound->key1;
+	  range->key2_domain = bound->key1_domain;
+	  range->key2_bound = bound->key1_bound;
+	}
+      range->range = (eq || part == GE_LE || part == GT_LE || part == INF_LE) ? GT_LE
+	: (part == GE_LT || part == GT_LT || part == INF_LT) ? GT_LT : GT_INF;
+      if (range->range == GT_INF)
+	{
+	  range->key2 = NULL;
+	}
+    }
+  else
+    {
+      range->key2 = skip->key1;
+      range->key2_domain = skip->key1_domain;
+      range->key2_bound = skip->key1_bound;
+      range->range = (eq || part == GE_LE || part == GE_LT || part == GE_INF) ? GE_LT
+	: (part == GT_LE || part == GT_LT || part == GT_INF) ? GT_LT : INF_LT;
+      if (range->range == INF_LT)
+	{
+	  range->key1 = NULL;
+	}
+    }
+}
+
+/*
  * scan_index_range_type () - the kind of the key ranges an index scan reads
  *   return: R_RANGE for an index skip scan that turned to reading in key order, else its key ranges' kind
  *   isidp(in): index scan
@@ -589,19 +639,7 @@ scan_index_key_ranges (INDX_SCAN_ID * isidp, KEY_RANGE * seq_range, int *key_cnt
 
   if (isidp->iss.use && isidp->iss.current_op == ISS_OP_SEQUENTIAL)
     {
-      *seq_range = indx_infop->iss_range;
-      if (isidp->iss.seq_desc)
-	{
-	  seq_range->key1 = NULL;
-	  seq_range->key2 = indx_infop->iss_range.key1;
-	  seq_range->range = INF_LT;
-	}
-      else
-	{
-	  seq_range->key2 = NULL;
-	  seq_range->range = GT_INF;
-	}
-
+      scan_iss_next_range (indx_infop, isidp->iss.seq_desc, seq_range);
       *key_cnt = 1;
       *key_ranges = seq_range;
       *range_type = scan_index_range_type (isidp);
@@ -646,6 +684,7 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
   INDEX_SKIP_SCAN *iss = NULL;
   DB_VALUE *last_key = NULL;
   ISS_RANGE_DETAILS scan_range_det, fetch_range_det;
+  KEY_RANGE fetch_range;
   bool descending_skip_key = false;
   bool descending_scan = false;
   int iss_ncols;
@@ -700,10 +739,16 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
 
   if (iss->current_op == ISS_OP_NONE)
     {
-      /* first iteration of index skip scan; set up range for fetching first value. key1 might be set but will be
-       * ignored for INF_INF range. */
+      /* first iteration of index skip scan: the first key within the bound of the skipped column */
       iss->current_op = ISS_OP_GET_FIRST_KEY;
-      iss->skipped_range->range = INF_INF;
+      fetch_range = isidp->indx_info->iss_bound;
+      if (fetch_range.range == EQ_NA)
+	{
+	  fetch_range.range = GE_LE;
+	  fetch_range.key2 = fetch_range.key1;
+	  fetch_range.key2_domain = fetch_range.key1_domain;
+	  fetch_range.key2_bound = fetch_range.key1_bound;
+	}
     }
   else if (iss->current_op == ISS_OP_DO_RANGE_SEARCH)
     {
@@ -734,16 +779,9 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
 	  return S_SUCCESS;
 	}
 
-      if (descending_scan)
-	{
-	  /* set the upper bound to last used key value and lower bound to NULL (i.e. infinity) */
-	  iss->skipped_range->key2 = iss->skipped_range->key1;
-	  iss->skipped_range->key1 = NULL;
-	}
-
       /* set up ISS state for searching next distinct key */
       iss->current_op = ISS_OP_SEARCH_NEXT_DISTINCT_KEY;
-      iss->skipped_range->range = (descending_scan ? INF_LT : GT_INF);
+      scan_iss_next_range (isidp->indx_info, descending_scan, &fetch_range);
     }
   else if (iss->current_op == ISS_OP_SEQUENTIAL)
     {
@@ -761,7 +799,7 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
 
   /* populate details structure for the fetch range so we can load it */
   fetch_range_det.key_cnt = 1;
-  fetch_range_det.key_ranges = iss->skipped_range;
+  fetch_range_det.key_ranges = &fetch_range;
   fetch_range_det.key_pred.pred_expr = NULL;
   fetch_range_det.key_pred.pr_eval_fnc = NULL;
   fetch_range_det.key_pred.regu_list = NULL;
@@ -771,12 +809,6 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
   /* save current range details */
   if (scan_save_range_details (isidp, &scan_range_det) != NO_ERROR)
     {
-      if (descending_scan)
-	{
-	  /* return range to initial state before exit */
-	  iss->skipped_range->key1 = iss->skipped_range->key2;
-	  iss->skipped_range->key2 = NULL;
-	}
       return S_ERROR;
     }
 
@@ -789,21 +821,8 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
    * fetch range (i.e. in last_key) */
   if (scan_get_index_oidset (thread_p, scan_id, NULL, NULL) != NO_ERROR)
     {
-      if (descending_scan)
-	{
-	  /* return range to initial state before exit */
-	  iss->skipped_range->key1 = iss->skipped_range->key2;
-	  iss->skipped_range->key2 = NULL;
-	}
       scan_restore_range_details (&scan_range_det, isidp);
       return S_ERROR;
-    }
-
-  /* undo bounds swapping if scan is descending */
-  if (descending_scan)
-    {
-      iss->skipped_range->key1 = iss->skipped_range->key2;
-      iss->skipped_range->key2 = NULL;
     }
 
   /* as soon as the scan returned, convert the midxkey dbvalue to real db value (if necessary) */

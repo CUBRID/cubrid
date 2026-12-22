@@ -435,7 +435,8 @@ static const TP_DOMAIN *pt_key_element_domain (const REGU_VARIABLE * regu);
 static bool pt_convert_key_element (PARSER_CONTEXT * parser, REGU_VARIABLE * regu, const TP_DOMAIN * column);
 static int pt_decide_key_element (PARSER_CONTEXT * parser, REGU_VARIABLE * regu, const TP_DOMAIN * column,
 				  bool midxkey, const TP_DOMAIN ** written, bool * kept);
-static int pt_decide_key_bound (PARSER_CONTEXT * parser, INDX_INFO * indx_infop, REGU_VARIABLE * bound,
+static int pt_decide_range_keys (PARSER_CONTEXT * parser, INDX_INFO * indx_infop, int skip_cols, KEY_RANGE * range);
+static int pt_decide_key_bound (PARSER_CONTEXT * parser, INDX_INFO * indx_infop, int skip_cols, REGU_VARIABLE * bound,
 				TP_DOMAIN ** written_domain);
 static int pt_decide_index_keys (PARSER_CONTEXT * parser, INDX_INFO * indx_infop);
 static int pt_decide_key_compare (const TP_DOMAIN * lhs, const TP_DOMAIN * rhs, DOMAIN_COMPARE * decided);
@@ -16471,10 +16472,11 @@ pt_decide_key_element (PARSER_CONTEXT * parser, REGU_VARIABLE * regu, const TP_D
  * pt_decide_key_bound () - CBRD-27583: each column of a search key bound; a multi-column bound with a kept
  *   column gets the domain it is written with: each column's in its index column's direction - a kept or as-is
  *   column's value domain, the index's for a converted column, the skip value and every column after the elements
+ *   skip_cols(in): the leading columns that hold the skip values of an index skip scan
  *   written_domain(out): that domain; NULL for a key written with the index's
  */
 static int
-pt_decide_key_bound (PARSER_CONTEXT * parser, INDX_INFO * indx_infop, REGU_VARIABLE * bound,
+pt_decide_key_bound (PARSER_CONTEXT * parser, INDX_INFO * indx_infop, int skip_cols, REGU_VARIABLE * bound,
 		     TP_DOMAIN ** written_domain)
 {
   const TP_DOMAIN *key_type = indx_infop->key_type;
@@ -16504,7 +16506,7 @@ pt_decide_key_bound (PARSER_CONTEXT * parser, INDX_INFO * indx_infop, REGU_VARIA
       if (operand != NULL)
 	{
 	  /* an index skip scan's first columns are the skip values, read from the index */
-	  if (position >= indx_infop->use_iss)
+	  if (position >= skip_cols)
 	    {
 	      error = pt_decide_key_element (parser, &operand->value, column, true, &written, &kept);
 	      mixed = mixed || kept;
@@ -16551,6 +16553,29 @@ pt_decide_key_bound (PARSER_CONTEXT * parser, INDX_INFO * indx_infop, REGU_VARIA
 }
 
 /*
+ * pt_decide_range_keys () - how the two bounds of a key range take their values (pt_decide_key_bound)
+ *   return: NO_ERROR or ER_FAILED
+ *   parser(in):
+ *   indx_infop(in):
+ *   skip_cols(in): the leading columns that hold the skip values of an index skip scan
+ *   range(in/out): the key range, which gets the domains its keys are written with
+ */
+static int
+pt_decide_range_keys (PARSER_CONTEXT * parser, INDX_INFO * indx_infop, int skip_cols, KEY_RANGE * range)
+{
+  if (pt_decide_key_bound (parser, indx_infop, skip_cols, range->key1, &range->key1_domain) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  if (range->key2 == range->key1)
+    {
+      range->key2_domain = range->key1_domain;
+      return NO_ERROR;
+    }
+  return pt_decide_key_bound (parser, indx_infop, skip_cols, range->key2, &range->key2_domain);
+}
+
+/*
  * pt_decide_index_keys () - CBRD-27583: how every search key bound of an index scan takes its values; the index
  *   skip scan's fetch range is the skip value alone, written with the index's domain
  */
@@ -16560,19 +16585,15 @@ pt_decide_index_keys (PARSER_CONTEXT * parser, INDX_INFO * indx_infop)
   KEY_INFO *key_infop = &indx_infop->key_info;
   for (int i = 0; i < key_infop->key_cnt; i++)
     {
-      KEY_RANGE *range = &key_infop->key_ranges[i];
-      if (pt_decide_key_bound (parser, indx_infop, range->key1, &range->key1_domain) != NO_ERROR)
+      if (pt_decide_range_keys (parser, indx_infop, indx_infop->use_iss, &key_infop->key_ranges[i]) != NO_ERROR)
 	{
 	  return ER_FAILED;
 	}
-      if (range->key2 == range->key1)
-	{
-	  range->key2_domain = range->key1_domain;
-	}
-      else if (pt_decide_key_bound (parser, indx_infop, range->key2, &range->key2_domain) != NO_ERROR)
-	{
-	  return ER_FAILED;
-	}
+    }
+  /* the bound of the skipped column holds no skip value */
+  if (indx_infop->use_iss && pt_decide_range_keys (parser, indx_infop, 0, &indx_infop->iss_bound) != NO_ERROR)
+    {
+      return ER_FAILED;
     }
   return pt_decide_key_compares (indx_infop);
 }
@@ -16675,8 +16696,9 @@ pt_decide_key_compares (INDX_INFO * indx_infop)
   const TP_DOMAIN *key_type = indx_infop->key_type;
   const int n_columns = TP_DOMAIN_TYPE (key_type) == DB_TYPE_MIDXKEY ? key_type->precision : 1;
   const int n_ranges = indx_infop->key_info.key_ranges != NULL ? indx_infop->key_info.key_cnt : 0;
-  /* bound b is key1 (b even) or key2 of range b / 2, the index skip scan's fetch range after the key ranges */
-  const int n_bounds = 2 * n_ranges + (indx_infop->use_iss ? 2 : 0);
+  /* bound b is key1 (b even) or key2 of range b / 2; after the key ranges, the index skip scan's fetch range and the
+   * bound of its skipped column */
+  const int n_bounds = 2 * n_ranges + (indx_infop->use_iss ? 4 : 0);
   /* per column, the classes' first domains (n_bounds each); per bound, its columns' classes */
   const TP_DOMAIN **classes = NULL;
   unsigned char *bound_classes = NULL;
@@ -16697,7 +16719,8 @@ pt_decide_key_compares (INDX_INFO * indx_infop)
   /* *INDENT-OFF* */
   auto range_of = [&] (int b) -> KEY_RANGE *
   {
-    return b / 2 < n_ranges ? &indx_infop->key_info.key_ranges[b / 2] : &indx_infop->iss_range;
+    return b / 2 < n_ranges ? &indx_infop->key_info.key_ranges[b / 2]
+      : b / 2 == n_ranges ? &indx_infop->iss_range : &indx_infop->iss_bound;
   };
   auto regu_of = [&] (int b) -> const REGU_VARIABLE *
   {
@@ -17267,6 +17290,24 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
 	      key_infop->key_ranges[i].range = GE_LE;
 	    }
 	}
+    }
+
+  if (indx_infop->use_iss && qo_plan_iss_lead_expr (plan) != NULL)
+    {
+      PT_NODE *lead_expr = qo_plan_iss_lead_expr (plan);
+      KEY_INFO bound_info;
+      int lead_pos = -1;
+
+      /* the term stays in the key filter: the bound only narrows the keys the searches go through */
+      rc = (lead_expr->info.expr.op == PT_RANGE
+	    ? pt_to_rangelist_key (parser, &lead_expr, 1, true, &bound_info, 0, &lead_pos)
+	    : pt_to_range_key (parser, &lead_expr, 1, true, &bound_info));
+      if (rc != 0 || bound_info.key_cnt != 1)
+	{
+	  PT_INTERNAL_ERROR (parser, "index plan generation - index skip scan bound");
+	  return NULL;
+	}
+      indx_infop->iss_bound = bound_info.key_ranges[0];
     }
 
 end:
