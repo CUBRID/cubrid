@@ -41,6 +41,7 @@
 #include "perf_monitor.h"
 #include "porting_inline.hpp"
 #include "bit.h"
+#include "fault_injection.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -2363,6 +2364,21 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
 
   ATOMIC_TAS_32 (&block->count_flush_volumes_info, 0);
   block->all_pages_written = false;
+
+#if !defined (NDEBUG)
+  {
+    static volatile int fi_write_failed = 0;
+
+    /* fail this write once, as a failed write of the double write volume would */
+    if (FI_INSERTED (FI_TEST_DWB_FLUSH_BLOCK_WRITE_FAIL) && ATOMIC_CAS_32 (&fi_write_failed, 0, 1))
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 2, (int) (block->block_no * DWB_BLOCK_NUM_PAGES),
+		dwb_Volume_name);
+	error_code = ER_FAILED;
+	goto end;
+      }
+  }
+#endif /* !NDEBUG */
 
   /* First, write and flush the double write file buffer. */
   if (fileio_write_pages (thread_p, dwb_Global.vdes, block->write_buffer, 0, block->count_wb_pages,
