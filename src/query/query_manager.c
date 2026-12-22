@@ -1563,6 +1563,7 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   bool xasl_trace;
   bool is_xasl_pinned_reference;
   bool do_not_cache = false;
+  bool skip_pre_execution = false;
 
   static int qmgr_max_query_entry_per_tran = prm_get_integer_value (PRM_ID_QMGR_MAX_QUERY_PER_TRAN);
 
@@ -1716,12 +1717,13 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
       if (do_not_cache == false)
 	{
-	  if (logtb_find_current_isolation (thread_p) >= TRAN_REP_READ)
+	  if (logtb_find_current_isolation (thread_p) >= TRAN_REP_READ || (*flag_p & SUBQUERY_CACHE_PRE_EXECUTION))
 	    {
 	      /* CBRD-29020: the snapshot a repeatable read transaction keeps is the one its first statement takes, and a
 	       * hit does not run the query that would take it: take it before the lookup, which checks the entry
 	       * against it. Otherwise the transaction read the cached result, and its next statement a snapshot taken
-	       * after a commit to the classes of the query */
+	       * after a commit to the classes of the query. The run of a cached subquery before its statement takes
+	       * the statement's snapshot (only its first request renews it) to see below whether it may store */
 	      (void) logtb_get_mvcc_snapshot (thread_p);
 	    }
 
@@ -1738,6 +1740,15 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 		  CACHE_TIME_MAKE (server_cache_time_p, &list_cache_entry_p->time_created);
 		}
 	    }
+	}
+
+      if ((*flag_p & SUBQUERY_CACHE_PRE_EXECUTION) && !cached_result
+	  && (do_not_cache || qfile_is_list_cache_store_refused (thread_p, xasl_cache_entry_p)))
+	{
+	  /* CBRD-29020: the client runs this cached subquery only to store its result, and the result would not be
+	   * stored: the statement runs the subquery itself (qexec_execute_subquery_for_result_cache ()), so do not run
+	   * it twice. Answer with an empty result, which the client drops */
+	  skip_pre_execution = true;
 	}
     }
 
@@ -1827,6 +1838,31 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
       qmgr_mark_query_as_completed (query_p);
 
       goto end;			/* OK */
+    }
+
+  if (skip_pre_execution)
+    {
+      /* an empty result, as that of a statement that returns no rows (no page, no file) */
+      QFILE_LIST_ID empty_list_id;
+
+      memset (&empty_list_id, 0, sizeof (empty_list_id));
+      QFILE_CLEAR_LIST_ID (&empty_list_id);
+      query_p->list_id = qfile_clone_list_id (&empty_list_id, false, QFILE_PROHIBIT_DEPENDENT);
+      if (query_p->list_id == NULL)
+	{
+	  goto exit_on_error;
+	}
+      query_p->list_id->query_id = query_p->query_id;
+
+      list_id_p = qfile_clone_list_id (query_p->list_id, false, QFILE_PROHIBIT_DEPENDENT);
+      if (list_id_p == NULL)
+	{
+	  goto exit_on_error;
+	}
+
+      qmgr_mark_query_as_completed (query_p);
+
+      goto end;
     }
 
   /* If the result didn't come from the cache, build the execution plan (XASL tree) from the cached(stored) XASL

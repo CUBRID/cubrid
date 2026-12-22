@@ -7854,6 +7854,37 @@ qfile_record_list_cache_changes (THREAD_ENTRY * thread_p, MVCCID mvccid, const O
 }
 
 /*
+ * qfile_is_list_cache_store_refused () - whether a result of the query made with the snapshot of the transaction would
+ *					  be refused by qfile_update_list_cache_entry ()
+ *   return: true if it would
+ *   xasl(in) : the XASL cache entry of the query
+ *
+ * Note: tells the run of a cached subquery that the client makes only to store its result that it need not run
+ *       (SUBQUERY_CACHE_PRE_EXECUTION): the statement runs the subquery itself then. A commit after the check may
+ *       refuse the store all the same.
+ */
+bool
+qfile_is_list_cache_store_refused (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl)
+{
+#if defined (SERVER_MODE)
+  bool refused;
+
+  if (QFILE_IS_LIST_CACHE_DISABLED || csect_enter_as_reader (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
+    {
+      return false;
+    }
+
+  refused = qfile_is_list_cache_older_than_change (thread_p, xasl, true);
+
+  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
+
+  return refused;
+#else /* SERVER_MODE */
+  return false;
+#endif /* SERVER_MODE */
+}
+
+/*
  * qfile_lookup_list_cache_entry () - Lookup the list cache with the parameter
  * values (DB_VALUE array) bound to the query
  *   return:
