@@ -39391,6 +39391,43 @@ qexec_set_class_locks (THREAD_ENTRY * thread_p, XASL_NODE * aptr_list, UPDDEL_CL
 }
 
 /*
+ * qexec_take_constants () - set aside the constants of an output list that an execution writes its results over
+ *   return: the constants for qexec_restore_constants (), NULL on error
+ *
+ * Note: The tree may be a cached clone: its constants must read the same in the next execution, and the results, which
+ *       are in the private heap of this thread, must not stay in it.
+ */
+static DB_VALUE *
+qexec_take_constants (THREAD_ENTRY * thread_p, DB_VALUE ** values, int n_values)
+{
+  DB_VALUE *saved = (DB_VALUE *) db_private_alloc (thread_p, MAX (n_values, 1) * sizeof (DB_VALUE));
+
+  if (saved != NULL)
+    {
+      for (int i = 0; i < n_values; i++)
+	{
+	  saved[i] = *values[i];
+	  db_make_null (values[i]);
+	}
+    }
+  return saved;
+}
+
+/*
+ * qexec_restore_constants () - drop the results and put the constants back
+ */
+static void
+qexec_restore_constants (THREAD_ENTRY * thread_p, DB_VALUE ** values, int n_values, DB_VALUE * saved)
+{
+  for (int i = 0; i < n_values; i++)
+    {
+      pr_clear_value (values[i]);
+      *values[i] = saved[i];
+    }
+  db_private_free (thread_p, saved);
+}
+
+/*
  * qexec_execute_build_indexes () - Execution function for BUILD SCHEMA proc
  *   return: NO_ERROR, or ER_code
  *   xasl(in): XASL tree
@@ -39409,6 +39446,7 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   char *attr_name = NULL, *string = NULL;
   OR_ATTRIBUTE *attrepr = NULL;
   DB_VALUE **out_values = NULL;
+  DB_VALUE *saved_values = NULL;	/* the constants the results are written over */
   REGU_VARIABLE_LIST regu_var_p;
   char **attr_names = NULL;
   int *attr_ids = NULL;
@@ -39429,19 +39467,10 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   int num_idx_att = 0;
   char *comment = NULL;
   int alloced_string = 0;
-  HL_HEAPID save_heapid = 0;
   CATALOG_ACCESS_INFO catalog_access_info = CATALOG_ACCESS_INFO_INITIALIZER;
 
   assert (xasl != NULL && xasl_state != NULL);
 
-  for (regu_var_p = xasl->outptr_list->valptrp, i = 0; regu_var_p; regu_var_p = regu_var_p->next, i++)
-    {
-      if (REGU_VARIABLE_IS_FLAGED (&regu_var_p->value, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE))
-	{
-	  save_heapid = db_change_private_heap (thread_p, 0);
-	  break;
-	}
-    }
   if (qexec_start_mainblock_iterations (thread_p, xasl, xasl_state) != NO_ERROR)
     {
       GOTO_EXIT_ON_ERROR;
@@ -39511,7 +39540,12 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   for (regu_var_p = xasl->outptr_list->valptrp, i = 0; regu_var_p; regu_var_p = regu_var_p->next, i++)
     {
       out_values[i] = &(regu_var_p->value.value.dbval);
-      pr_clear_value (out_values[i]);
+    }
+  saved_values = qexec_take_constants (thread_p, out_values, size_values);
+  if (saved_values == NULL)
+    {
+      db_private_free_and_init (thread_p, out_values);
+      GOTO_EXIT_ON_ERROR;
     }
 
   attr_names = (char **) db_private_alloc (thread_p, MAX (rep->n_attributes, 1) * sizeof (char *));
@@ -39754,6 +39788,7 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 	}
     }
 
+  qexec_restore_constants (thread_p, out_values, size_values, saved_values);
   db_private_free_and_init (thread_p, out_values);
   db_private_free_and_init (thread_p, attr_ids);
   db_private_free_and_init (thread_p, attr_names);
@@ -39789,23 +39824,13 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
       db_private_free_and_init (thread_p, tplrec.tpl);
     }
 
-  if (save_heapid != 0)
-    {
-      (void) db_change_private_heap (thread_p, save_heapid);
-      save_heapid = 0;
-    }
-
   return NO_ERROR;
 
 exit_on_error:
 
   if (out_values)
     {
-      for (i = 0; i < size_values; i++)
-	{
-	  pr_clear_value (out_values[i]);
-	}
-
+      qexec_restore_constants (thread_p, out_values, size_values, saved_values);
       db_private_free_and_init (thread_p, out_values);
     }
   if (attr_ids)
@@ -39853,12 +39878,6 @@ exit_on_error:
   if (tplrec.tpl)
     {
       db_private_free_and_init (thread_p, tplrec.tpl);
-    }
-
-  if (save_heapid != 0)
-    {
-      (void) db_change_private_heap (thread_p, save_heapid);
-      save_heapid = 0;
     }
 
   xasl->status = XASL_FAILURE;
@@ -40383,6 +40402,7 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   char *attr_comment = NULL;
   OR_ATTRIBUTE *volatile attrepr = NULL;
   DB_VALUE **out_values = NULL;
+  DB_VALUE *saved_values = NULL;	/* the constants the results are written over */
   REGU_VARIABLE_LIST regu_var_p;
   HEAP_SCANCACHE scan;
   bool scancache_inited = false;
@@ -40400,20 +40420,10 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   bool full_columns = false;
   char *string = NULL;
   int alloced_string = 0;
-  HL_HEAPID save_heapid = 0;
 
   if (xasl == NULL || xasl_state == NULL)
     {
       return ER_FAILED;
-    }
-
-  for (regu_var_p = xasl->outptr_list->valptrp, i = 0; regu_var_p; regu_var_p = regu_var_p->next, i++)
-    {
-      if (REGU_VARIABLE_IS_FLAGED (&regu_var_p->value, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE))
-	{
-	  save_heapid = db_change_private_heap (thread_p, 0);
-	  break;
-	}
     }
 
   if (qexec_start_mainblock_iterations (thread_p, xasl, xasl_state) != NO_ERROR)
@@ -40448,7 +40458,12 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   for (regu_var_p = xasl->outptr_list->valptrp, i = 0; regu_var_p; regu_var_p = regu_var_p->next, i++)
     {
       out_values[i] = &(regu_var_p->value.value.dbval);
-      pr_clear_value (out_values[i]);
+    }
+  saved_values = qexec_take_constants (thread_p, out_values, size_values);
+  if (saved_values == NULL)
+    {
+      db_private_free_and_init (thread_p, out_values);
+      GOTO_EXIT_ON_ERROR;
     }
 
   all_class_attr[0] = rep->attributes;
@@ -40720,7 +40735,7 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 	      if (error != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
-		  return error;
+		  GOTO_EXIT_ON_ERROR;
 		}
 
 	      attr_comment = string;
@@ -40742,6 +40757,7 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
       pr_clear_value (out_values[0]);
     }
 
+  qexec_restore_constants (thread_p, out_values, size_values, saved_values);
   db_private_free_and_init (thread_p, out_values);
 
   heap_classrepr_free_and_init (rep, &idx_incache);
@@ -40761,23 +40777,13 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
       db_private_free_and_init (thread_p, tplrec.tpl);
     }
 
-  if (save_heapid != 0)
-    {
-      (void) db_change_private_heap (thread_p, save_heapid);
-      save_heapid = 0;
-    }
-
   return NO_ERROR;
 
 exit_on_error:
 
   if (out_values)
     {
-      for (i = 0; i < size_values; i++)
-	{
-	  pr_clear_value (out_values[i]);
-	}
-
+      qexec_restore_constants (thread_p, out_values, size_values, saved_values);
       db_private_free_and_init (thread_p, out_values);
     }
 
@@ -40804,12 +40810,6 @@ exit_on_error:
   if (tplrec.tpl)
     {
       db_private_free_and_init (thread_p, tplrec.tpl);
-    }
-
-  if (save_heapid != 0)
-    {
-      (void) db_change_private_heap (thread_p, save_heapid);
-      save_heapid = 0;
     }
 
   xasl->status = XASL_FAILURE;
