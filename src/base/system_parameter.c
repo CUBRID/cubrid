@@ -3132,8 +3132,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.i = 0}},
-   {false, {.i = 0}},
+   {false, {.i = 60}},
+   {false, {.i = 60}},
    NULL_SYSPRM_PARAM_VALUE, {false, {.i = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -5442,13 +5442,13 @@ SYSPRM_PARAM prm_Def[] = {
 #if defined (SERVER_MODE)
    {false, {.i = prm_default_max_connection_worker ()}},
    {false, {.i = prm_default_max_connection_worker ()}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    /* TODO: unused - the connection pool is server-only; to be removed */
    {false, {.i = 2}},
    {false, {.i = 2}},
-   NULL_SYSPRM_PARAM_VALUE,
 #endif
+   /* no upper limit: prm_tune_parameters () lowers a value above the core count to the core count */
+   NULL_SYSPRM_PARAM_VALUE,
    {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
