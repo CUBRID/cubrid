@@ -20875,10 +20875,15 @@ static int
 qo_set_iss_hint_direction (QO_PLAN * plan, void *arg)
 {
   PT_HINT_ENUM direction = qo_iss_hint_direction (plan);
+  QO_INDEX_ENTRY *index_entryp;
 
   if (direction != PT_HINT_NONE)
     {
-      plan->plan_un.scan.index->head->use_descending = (direction == PT_HINT_INDEX_SS_DESC);
+      /* a class hierarchy scan has an entry for each class, and every class must scan the same way */
+      for (index_entryp = plan->plan_un.scan.index->head; index_entryp != NULL; index_entryp = index_entryp->next)
+	{
+	  index_entryp->use_descending = (direction == PT_HINT_INDEX_SS_DESC);
+	}
     }
 
   return NO_ERROR;

@@ -28394,10 +28394,7 @@ pt_translate_dml_query_unbound (PARSER_CONTEXT * parser, PT_NODE * query)
  *	       copied to the select statement.
  *   select_stmt(in): select statement that will receive hints.
  *
- * Note :
- * The hints that are copied from delete/update statement to SELECT statement
- * are: ORDERED, USE_DESC_IDX, NO_COVERING_INDEX, NO_DESC_IDX, USE_NL, USE_IDX,
- *	USE_MERGE, NO_MULTI_RANGE_OPT, RECOMPILE, LEADING.
+ * Note : copies the hints in hint_flags and their table arguments.
  */
 int
 pt_copy_upddel_hints_to_select (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * select_stmt)
