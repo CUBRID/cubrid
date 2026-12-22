@@ -229,6 +229,12 @@ struct eb_repr
   int fixed_length;
   EB_LOC *cols;			/* the plan's columns, in their order */
   EB_LOC *keys;			/* the plan's keys, in their order */
+  /* a learned representation, held in the representation cache until the plan is freed (NULL for entry 0, the
+   * attribute caches' last).  The class's cache entry keeps every representation it read while the attribute caches'
+   * last_classrepr fixes it; the hold matters when that one got no entry (the cache was full as the scan started), so
+   * that the entry is not given to another class between reads and reading a collected row never fetches */
+  OR_CLASSREP *rep;
+  int idx_incache;
 };
 
 #define EB_MAX_REPRS (8)
@@ -4365,6 +4371,24 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
       plan->repids[0] = plan->repid;
       plan->n_reprs = 1;
     }
+  else if (rc == NO_ERROR)
+    {
+      /* no column or key to decode, yet the scan's attribute caches may read the rows (a projection): collected only
+       * from the representation they hold and those learned, so that reading a row fetches none (the fetch may let
+       * the page the rows point into go, CBRD-29127) */
+      const HEAP_CACHE_ATTRINFO *ac = (in->pred_attr_cache != NULL && in->pred_attr_cache->num_values != -1)
+	? in->pred_attr_cache : in->rest_attr_cache;
+
+      if (ac != NULL && ac->num_values != -1 && ac->last_classrepr != NULL)
+	{
+	  plan->reprs[0].repid = ac->last_classrepr->id;
+	  plan->reprs[0].n_variable = ac->last_classrepr->n_variable;
+	  plan->reprs[0].fixed_length = ac->last_classrepr->fixed_length;
+	  plan->repids[0] = ac->last_classrepr->id;
+	  plan->n_reprs = 1;
+	  COPY_OID (&plan->class_oid, &ac->class_oid);
+	}
+    }
   db_private_free_and_init (thread_p, b.slots);
   db_private_free_and_init (thread_p, b.cell_vec);
   db_private_free_and_init (thread_p, b.col_loc);
@@ -4397,6 +4421,10 @@ expr_batch_plan_free (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan)
     {
       db_private_free_and_init (thread_p, plan->reprs[i].cols);
       db_private_free_and_init (thread_p, plan->reprs[i].keys);
+      if (plan->reprs[i].rep != NULL)
+	{
+	  heap_classrepr_free_and_init (plan->reprs[i].rep, &plan->reprs[i].idx_incache);
+	}
     }
   db_private_free_and_init (thread_p, plan->vecs);
   db_private_free_and_init (thread_p, plan->vsrc);
@@ -4909,13 +4937,13 @@ eb_num_leaf_constant (EB_LEAF * leaf, const DB_VALUE * k, int col_scale)
  * id, looked up among the ones the plan decodes (reprs[]); a record of one the plan has not learned
  * sends the chunk to the row path, which decodes it (the page collector ends a chunk before such a
  * record instead, so this is a guard).  A plan that reads no column and no key has no
- * representation to check: the layouts stay unread. */
+ * layout to compute: the layouts stay unread. */
 static int
 eb_layout_rows (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
 {
   int r;
 
-  if (plan->n_reprs == 0)
+  if (!plan->repid_set)
     {
       memset (batch->repr_ix, 0, (size_t) batch->n_rows);
       return NO_ERROR;
@@ -7313,6 +7341,23 @@ eb_extremum_num (const EB_VEC * v, const EXPR_BATCH * batch, bool is_min, int *c
   return best;
 }
 
+/* row r's string cell of a MIN/MAX operand (eb_load_agg_strs () read it), pointing into the record */
+static void
+eb_pack_agg_str (const EXPR_BATCH_PLAN * plan, int vec, int r, DB_VALUE * out)
+{
+  const EB_COL *col = &plan->cols[plan->vecs[vec].col];
+  const EB_VEC_SRC *vs = &plan->vsrc[vec];
+
+  if (col->type == DB_TYPE_CHAR)
+    {
+      db_make_char (out, vs->precision, col->agg_str[r], col->agg_len[r], col->codeset, col->collation);
+    }
+  else
+    {
+      db_make_varchar (out, vs->precision, col->agg_str[r], col->agg_len[r], col->codeset, col->collation);
+    }
+}
+
 /* the chunk's extreme row of a string column (eb_load_agg_strs () read its cells), compared as the row path's
  * cmpval () does (QSTR_COMPARE ()): trailing spaces ignored between two CHARs or by the parameter */
 static int
@@ -7366,21 +7411,10 @@ expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch,
   /* a strict comparison keeps the first of equal values, as the row path's cmpval () > 0 / < 0 does */
   if (v->etype == EB_STR)
     {
-      const EB_COL *col = &plan->cols[v->col];
-      const EB_VEC_SRC *vs = &plan->vsrc[a->vec];
-
-      best = eb_extremum_str (col, batch, is_min, &cnt);
-      if (best < 0)
+      best = eb_extremum_str (&plan->cols[v->col], batch, is_min, &cnt);
+      if (best >= 0)
 	{
-	  return cnt;
-	}
-      if (col->type == DB_TYPE_CHAR)
-	{
-	  db_make_char (out, vs->precision, col->agg_str[best], col->agg_len[best], col->codeset, col->collation);
-	}
-      else
-	{
-	  db_make_varchar (out, vs->precision, col->agg_str[best], col->agg_len[best], col->codeset, col->collation);
+	  eb_pack_agg_str (plan, a->vec, best, out);
 	}
       return cnt;
     }
@@ -7416,6 +7450,155 @@ expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch,
       eb_pack_dbv (plan, v, best, out);
     }
   return cnt;
+}
+
+/*
+ * expr_batch_agg_value_at () - row r's operand value of an aggregate node, as the row path would pass it
+ *   return: false when the value is NULL (out untouched)
+ *   plan(in), batch(in): the chunk, run
+ *   node_ord(in): the aggregate's position in its list
+ *   r(in): the row
+ *   out(out): the value (a string points into the record)
+ */
+bool
+expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int r, DB_VALUE * out)
+{
+  const EB_AGG *a = &plan->aggs[node_ord];
+  const EB_VEC *v = &plan->vecs[a->vec];
+
+  if (v->etype == EB_STR)
+    {
+      if (plan->cols[v->col].agg_str[r] == NULL)
+	{
+	  return false;
+	}
+      eb_pack_agg_str (plan, a->vec, r, out);
+      return true;
+    }
+  if (EB_NULL_AT (v, r))
+    {
+      return false;
+    }
+  eb_pack_dbv (plan, v, r, out);
+  return true;
+}
+
+/*
+ * expr_batch_agg_scatter () - accumulate rows of many groups into their own groups' accumulators
+ *   return: NO_ERROR, or the overflow the row path's add raises
+ *   plan(in), batch(in): the chunk, run
+ *   node_ord(in): the aggregate's position in its list
+ *   function(in): its FUNC_CODE: COUNT(*), COUNT, SUM or AVG
+ *   rows(in): the rows, in row order
+ *   accs(in): accs[t] is the accumulator array of row t's group
+ *   n(in): the rows
+ *   pos(in/out): the first row to take; on return n, or the SUM/AVG row whose accumulator the caller must open
+ *   grown(out): grown[t] set when row t changed its accumulator's DB_VALUE size
+ */
+int
+expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int function,
+			const int *rows, cubxasl::aggregate_accumulator * const *accs, int n, int *pos,
+			unsigned char *grown)
+{
+  const EB_AGG *a = &plan->aggs[node_ord];
+  const EB_VEC *v = (a->vec >= 0) ? &plan->vecs[a->vec] : NULL;
+  DB_TYPE want;
+  int t = *pos;
+
+  if (function == PT_COUNT_STAR)
+    {
+      for (; t < n; t++)
+	{
+	  cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
+
+	  acc->curr_cnt += (acc->shared_from == 0) ? 1 : 0;
+	}
+      *pos = n;
+      return NO_ERROR;
+    }
+  if (function == PT_COUNT)
+    {
+      for (; t < n; t++)
+	{
+	  cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
+
+	  if (acc->shared_from > 0 || EB_NULL_AT (v, rows[t]))
+	    {
+	      continue;
+	    }
+	  if (acc->curr_cnt < 1)
+	    {
+	      db_make_bigint (acc->value, 1);
+	      grown[t] = 1;
+	    }
+	  else
+	    {
+	      db_make_bigint (acc->value, db_get_bigint (acc->value) + 1);
+	    }
+	  acc->curr_cnt++;
+	}
+      *pos = n;
+      return NO_ERROR;
+    }
+
+  /* SUM/AVG: the adds of expr_batch_agg_sum_rest (), a value at a time into its row's group */
+  assert (function == PT_SUM || function == PT_AVG);
+  want = sum_acc_agg_sum_type_for ((DB_TYPE) v->dbtype);
+  for (; t < n; t++)
+    {
+      int r = rows[t];
+      cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
+      SUM_ACC *sum = &acc->sum_acc;
+      bool over;
+
+      if (acc->shared_from > 0 || EB_NULL_AT (v, r))
+	{
+	  continue;
+	}
+      if (!sum->is_active || sum->sum_type != want)
+	{
+	  *pos = t;
+	  return NO_ERROR;
+	}
+      switch (v->dbtype)
+	{
+	case DB_TYPE_SHORT:
+	  sum->v.int_sum += EB_I64_AT (v, r);
+	  over = OR_CHECK_SHORT_OVERFLOW (sum->v.int_sum);
+	  break;
+	case DB_TYPE_INTEGER:
+	  sum->v.int_sum += EB_I64_AT (v, r);
+	  over = OR_CHECK_INT_OVERFLOW (sum->v.int_sum);
+	  break;
+	case DB_TYPE_BIGINT:
+	  over = __builtin_add_overflow (sum->v.int_sum, EB_I64_AT (v, r), &sum->v.int_sum);
+	  break;
+	case DB_TYPE_FLOAT:
+	case DB_TYPE_DOUBLE:
+	  sum->v.dbl_sum += EB_F64_AT (v, r);
+	  over = OR_CHECK_DOUBLE_OVERFLOW (sum->v.dbl_sum);
+	  break;
+	case DB_TYPE_NUMERIC:
+	  if (eb_agg_sum_numeric_one (v, r, sum) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
+	  over = false;
+	  break;
+	default:
+	  assert (false);
+	  return ER_FAILED;
+	}
+      if (over)
+	{
+	  sum->is_active = false;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_OVERFLOW_ADDITION, 0);
+	  return ER_QPROC_OVERFLOW_ADDITION;
+	}
+      acc->curr_cnt++;
+    }
+  *pos = n;
+  return NO_ERROR;
 }
 
 /* ---------------------------------------------------------------------------------------- */
@@ -7594,8 +7777,9 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
       goto done;
     }
   rep = heap_classrepr_get (thread_p, &plan->class_oid, NULL, repid, &idx_incache);
-  if (rep == NULL)
+  if (rep == NULL || idx_incache < 0)
     {
+      /* one the cache does not hold (it is full) would be fetched again by every read of its rows */
       ok = false;
       goto done;
     }
@@ -7667,8 +7851,11 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
       e->fixed_length = rep->fixed_length;
       e->cols = cols;
       e->keys = keys;
+      e->rep = rep;
+      e->idx_incache = idx_incache;
       cols = NULL;
       keys = NULL;
+      rep = NULL;
       plan->repids[plan->n_reprs] = repid;
       plan->n_reprs++;
     }
@@ -7676,7 +7863,7 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
 done:
   if (rep != NULL)
     {
-      /* cached or not (idx_incache -1: the representation was read for this call alone and is freed here) */
+      /* not learned (idx_incache -1: the representation was read for this call alone and is freed here) */
       heap_classrepr_free (rep, &idx_incache);
     }
   db_private_free_and_init (thread_p, cols);

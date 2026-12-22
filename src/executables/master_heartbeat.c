@@ -82,6 +82,33 @@ struct hb_deactivate_info
   bool info_started;
 };
 
+/* ping hosts copied under hb_Cluster->lock, so that they can be pinged without the lock */
+typedef struct hb_ping_targets HB_PING_TARGETS;
+struct hb_ping_targets
+{
+  HB_PING_HOST_ENTRY *hosts;	/* an array; next and prev are not used */
+  int num_hosts;
+  int num_checked;		/* hosts[0] to hosts[num_checked - 1] have been checked */
+  bool is_tcp_ping;
+  int ping_timeout;
+  unsigned int config_version;	/* hb_Cluster->config_version when the hosts were copied */
+};
+
+/* the node and ping host lists of hb_Cluster, kept aside while a reload pings the new ping hosts */
+typedef struct hb_cluster_config HB_CLUSTER_CONFIG;
+struct hb_cluster_config
+{
+  HB_NODE_ENTRY *nodes;
+  HB_NODE_ENTRY *myself;
+  HB_NODE_ENTRY *master;
+  int num_nodes;
+  char group_id[HB_MAX_GROUP_ID_LEN];
+  HB_PING_HOST_ENTRY *ping_hosts;
+  int num_ping_hosts;
+  bool is_tcp_ping;
+  int ping_timeout;
+};
+
 /* list */
 static void hb_list_add (HB_LIST ** p, HB_LIST * n);
 static void hb_list_remove (HB_LIST * n);
@@ -120,6 +147,11 @@ static void hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr
 static bool hb_cluster_is_isolated (void);
 static bool hb_cluster_is_received_heartbeat_from_all (void);
 static bool hb_cluster_check_valid_ping_server (void);
+static int hb_ping_targets_copy (HB_PING_TARGETS * targets);
+static bool hb_ping_targets_check (HB_PING_TARGETS * targets, bool stop_at_success);
+static bool hb_ping_targets_store (const HB_PING_TARGETS * targets);
+static void hb_ping_targets_free (HB_PING_TARGETS * targets);
+static bool hb_cluster_refresh_ping_hosts (void);
 
 static int hb_cluster_calc_score (void);
 
@@ -236,6 +268,9 @@ static const char *hb_process_state_string (unsigned char ptype, int pstate);
 static const char *hb_ping_result_string (int ping_result);
 
 static int hb_reload_config (void);
+static void hb_cluster_take_config (HB_CLUSTER_CONFIG * config);
+static void hb_cluster_put_config (HB_CLUSTER_CONFIG * config);
+static void hb_cluster_free_config (HB_CLUSTER_CONFIG * config);
 
 static int hb_help_sprint_processes_info (char *buffer, int max_length);
 static int hb_help_sprint_nodes_info (char *buffer, int max_length);
@@ -1036,13 +1071,13 @@ calc_end:
 static void
 hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error, rv, i;
   int ping_try_count = 0;
   bool ping_success = false;
-  int ping_result;
+  bool is_ping_copied = true;
   unsigned int failover_wait_time;
   HB_CLUSTER_JOB_ARG *clst_arg = (arg) ? &(arg->cluster_job_arg) : NULL;
-  HB_PING_HOST_ENTRY *ping_host;
+  HB_PING_TARGETS targets;
   char hb_info_str[HB_INFO_STR_MAX];
 
   ENTER_FUNC ();
@@ -1060,28 +1095,44 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
     }
   else
     {
-      for (ping_host = hb_Cluster->ping_hosts; ping_host; ping_host = ping_host->next)
+      if (hb_ping_targets_copy (&targets) != NO_ERROR)
 	{
-	  if (!hb_Cluster->is_tcp_ping)
-	    {
-	      ping_result = hb_check_ping (ping_host->host_name);
-	    }
-	  else
-	    {
-	      ping_result = hb_check_tcp_ping (ping_host->host_name, ping_host->port, hb_Cluster->ping_timeout);
-	    }
+	  /* no host can be pinged, and this try tells nothing about the network: cancel the failover or the failback.
+	   * The score job starts the check again. */
+	  is_ping_copied = false;
+	  goto ping_check_cancel;
+	}
+      else
+	{
+	  /* a ping can take seconds: ping without the lock, so that this node keeps answering heartbeats */
+	  pthread_mutex_unlock (&hb_Cluster->lock);
+	  (void) hb_ping_targets_check (&targets, true);
+	  rv = pthread_mutex_lock (&hb_Cluster->lock);
 
-	  ping_host->ping_result = ping_result;
-	  if (ping_result == HB_PING_SUCCESS)
+	  if (hb_ping_targets_store (&targets) == false)
 	    {
-	      ping_try_count++;
-	      ping_success = true;
-	      break;
+	      /* a reload replaced the lists while the hosts were pinged: check the new ones, and do not count this try */
+	      hb_ping_targets_free (&targets);
+	      pthread_mutex_unlock (&hb_Cluster->lock);
+
+	      error = hb_cluster_job_queue (HB_CJOB_CHECK_PING, arg, HB_JOB_TIMER_IMMEDIATELY);
+	      assert (error == NO_ERROR);
+
+	      return;
 	    }
-	  else if (ping_result == HB_PING_FAILURE)
+	  for (i = 0; i < targets.num_checked; i++)
 	    {
-	      ping_try_count++;
+	      if (targets.hosts[i].ping_result == HB_PING_SUCCESS)
+		{
+		  ping_try_count++;
+		  ping_success = true;
+		}
+	      else if (targets.hosts[i].ping_result == HB_PING_FAILURE)
+		{
+		  ping_try_count++;
+		}
 	    }
+	  hb_ping_targets_free (&targets);
 	}
 
       if (hb_Cluster->state == HB_NSTATE_MASTER)
@@ -1152,7 +1203,17 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 ping_check_cancel:
 /* if this node is a master, then failback is cancelled */
 
-  if (hb_Cluster->state == HB_NSTATE_MASTER)
+  if (is_ping_copied == false)
+    {
+      snprintf (hb_info_str, HB_INFO_STR_MAX, "%s Ping check could not copy the hosts registered in ha_ping_hosts",
+		(hb_Cluster->state == HB_NSTATE_MASTER) ? HA_FAILBACK_CANCEL_STRING : HA_FAILOVER_CANCEL_STRING);
+      MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+      if (hb_Cluster->state != HB_NSTATE_MASTER)
+	{
+	  hb_Cluster->state = HB_NSTATE_SLAVE;
+	}
+    }
+  else if (hb_Cluster->state == HB_NSTATE_MASTER)
     {
       if (ping_try_count == 0)
 	{
@@ -1499,40 +1560,238 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
 }
 
 /*
+ * hb_ping_targets_copy() - copy the ping hosts of hb_Cluster, so that they can be pinged without hb_Cluster->lock
+ *   return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ *
+ *   targets(out): the copy; hb_ping_targets_free () frees it
+ *
+ * NOTE: the caller holds hb_Cluster->lock. A host of the cluster tells nothing about the network: it is marked
+ *       HB_PING_USELESS_HOST here, and hb_ping_targets_check () does not ping it.
+ */
+static int
+hb_ping_targets_copy (HB_PING_TARGETS * targets)
+{
+  HB_PING_HOST_ENTRY *ping_host, *target;
+  HB_NODE_ENTRY *node;
+  size_t size;
+
+  memset (targets, 0, sizeof (*targets));
+  targets->is_tcp_ping = hb_Cluster->is_tcp_ping;
+  targets->ping_timeout = hb_Cluster->ping_timeout;
+  targets->config_version = hb_Cluster->config_version;
+
+  if (hb_Cluster->num_ping_hosts <= 0 || hb_Cluster->ping_hosts == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  size = sizeof (HB_PING_HOST_ENTRY) * hb_Cluster->num_ping_hosts;
+  targets->hosts = (HB_PING_HOST_ENTRY *) malloc (size);
+  if (targets->hosts == NULL)
+    {
+      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  for (ping_host = hb_Cluster->ping_hosts; ping_host && targets->num_hosts < hb_Cluster->num_ping_hosts;
+       ping_host = ping_host->next)
+    {
+      target = &targets->hosts[targets->num_hosts++];
+      strncpy_bufsize (target->host_name, ping_host->host_name);
+      target->port = ping_host->port;
+      target->ping_result = HB_PING_UNKNOWN;
+      target->next = NULL;
+      target->prev = NULL;
+
+      for (node = hb_Cluster->nodes; node; node = node->next)
+	{
+	  if (are_hostnames_equal (target->host_name, node->host_name))
+	    {
+	      target->ping_result = HB_PING_USELESS_HOST;
+	      break;
+	    }
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * hb_ping_targets_check() - ping the copied ping hosts in their order
+ *   return: whether a host answered
+ *
+ *   targets(in/out): sets the result of each host it checks, and num_checked
+ *   stop_at_success(in): stop at the first host that answers
+ *
+ * NOTE: it does not need hb_Cluster->lock, and its callers release the lock, since a ping can take seconds.
+ */
+static bool
+hb_ping_targets_check (HB_PING_TARGETS * targets, bool stop_at_success)
+{
+  HB_PING_HOST_ENTRY *target;
+  char buf[CUB_MAXHOSTNAMELEN + 64];
+  bool success = false;
+  int i;
+
+  for (i = 0; i < targets->num_hosts; i++)
+    {
+      target = &targets->hosts[i];
+      if (target->ping_result == HB_PING_USELESS_HOST)
+	{
+	  /* PING Host is same as cluster's host name */
+	  snprintf (buf, sizeof (buf), "Useless %sPING host name %s", targets->is_tcp_ping ? "TCP " : "",
+		    target->host_name);
+	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, buf);
+	}
+      else
+	{
+	  if (!targets->is_tcp_ping)
+	    {
+	      target->ping_result = hb_check_ping (target->host_name);
+	    }
+	  else
+	    {
+	      target->ping_result = hb_check_tcp_ping (target->host_name, target->port, targets->ping_timeout);
+	    }
+	}
+      targets->num_checked = i + 1;
+
+      if (target->ping_result == HB_PING_SUCCESS)
+	{
+	  success = true;
+	  if (stop_at_success)
+	    {
+	      break;
+	    }
+	}
+    }
+
+  return success;
+}
+
+/*
+ * hb_ping_targets_store() - store the results of the checked hosts in the ping hosts of hb_Cluster
+ *   return: false if the lists of hb_Cluster are not the ones the hosts were copied from, and nothing was stored
+ *
+ *   targets(in):
+ *
+ * NOTE: the caller holds hb_Cluster->lock. A reload may have replaced the lists while the hosts were pinged. The
+ *       results then belong to the old lists even when the new ping hosts have the same names: the old node list
+ *       marked other hosts useless, and the old timeout applied.
+ */
+static bool
+hb_ping_targets_store (const HB_PING_TARGETS * targets)
+{
+  HB_PING_HOST_ENTRY *ping_host;
+  int i;
+
+  if (hb_Cluster->config_version != targets->config_version || hb_Cluster->is_tcp_ping != targets->is_tcp_ping)
+    {
+      return false;
+    }
+
+  for (ping_host = hb_Cluster->ping_hosts, i = 0; ping_host && i < targets->num_hosts; ping_host = ping_host->next, i++)
+    {
+      if (strcmp (ping_host->host_name, targets->hosts[i].host_name) != 0 || ping_host->port != targets->hosts[i].port)
+	{
+	  return false;
+	}
+    }
+  if (ping_host != NULL || i != targets->num_hosts)
+    {
+      return false;
+    }
+
+  for (ping_host = hb_Cluster->ping_hosts, i = 0; i < targets->num_checked; ping_host = ping_host->next, i++)
+    {
+      ping_host->ping_result = targets->hosts[i].ping_result;
+    }
+
+  return true;
+}
+
+/*
+ * hb_ping_targets_free() -
+ *   return: none
+ *
+ *   targets(in/out):
+ */
+static void
+hb_ping_targets_free (HB_PING_TARGETS * targets)
+{
+  if (targets->hosts != NULL)
+    {
+      free_and_init (targets->hosts);
+    }
+  targets->num_hosts = 0;
+  targets->num_checked = 0;
+}
+
+/*
  * hb_cluster_check_valid_ping_server() -
  *   return: whether a valid ping host exists or not
  *
  * NOTE: it returns true when no ping host is specified.
+ * NOTE: it pings while the caller holds hb_Cluster->lock, which stops the heartbeat. Only the start of heartbeat
+ *       uses it, before the heartbeat threads run; the others ping copies of the hosts without the lock.
  */
 static bool
 hb_cluster_check_valid_ping_server (void)
 {
-  HB_PING_HOST_ENTRY *ping_host;
-  bool valid_ping_host_exists = false;
+  HB_PING_TARGETS targets;
+  bool valid_ping_host_exists;
 
   if (hb_Cluster->num_ping_hosts == 0)
     {
       return true;
     }
 
-  for (ping_host = hb_Cluster->ping_hosts; ping_host; ping_host = ping_host->next)
+  if (hb_ping_targets_copy (&targets) != NO_ERROR)
     {
-      if (!hb_Cluster->is_tcp_ping)
-	{
-	  ping_host->ping_result = hb_check_ping (ping_host->host_name);
-	}
-      else
-	{
-	  ping_host->ping_result = hb_check_tcp_ping (ping_host->host_name, ping_host->port, hb_Cluster->ping_timeout);
-	}
-
-      if (ping_host->ping_result == HB_PING_SUCCESS)
-	{
-	  valid_ping_host_exists = true;
-	}
+      return false;
     }
 
+  valid_ping_host_exists = hb_ping_targets_check (&targets, false);
+  (void) hb_ping_targets_store (&targets);
+  hb_ping_targets_free (&targets);
+
   return valid_ping_host_exists;
+}
+
+/*
+ * hb_cluster_refresh_ping_hosts() - ping the ping hosts again for the ping host info of heartbeat status
+ *   return: whether the PING check would be enabled by the results
+ *
+ * NOTE: the caller holds hb_Cluster->lock, which this releases while it pings and holds again on return. If the lists
+ *       were replaced or removed in between, it stores nothing and returns the current state of the check.
+ */
+static bool
+hb_cluster_refresh_ping_hosts (void)
+{
+  HB_PING_TARGETS targets;
+  bool valid_ping_host_exists;
+  bool is_ping_check_enabled = true;
+
+  if (hb_ping_targets_copy (&targets) != NO_ERROR)
+    {
+      return hb_Cluster->is_ping_check_enabled;
+    }
+
+  pthread_mutex_unlock (&hb_Cluster->lock);
+  valid_ping_host_exists = hb_ping_targets_check (&targets, false);
+  pthread_mutex_lock (&hb_Cluster->lock);
+
+  if (hb_ping_targets_store (&targets) == false)
+    {
+      is_ping_check_enabled = hb_Cluster->is_ping_check_enabled;
+    }
+  else if (valid_ping_host_exists == false && hb_cluster_is_isolated () == false)
+    {
+      is_ping_check_enabled = false;
+    }
+  hb_ping_targets_free (&targets);
+
+  return is_ping_check_enabled;
 }
 
 /*
@@ -1548,6 +1807,7 @@ hb_cluster_job_check_valid_ping_server (HB_JOB_ARG * arg)
   bool valid_ping_host_exists;
   char buf[LINE_MAX];
   int check_interval = HB_DEFAULT_CHECK_VALID_PING_SERVER_INTERVAL_IN_MSECS;
+  HB_PING_TARGETS targets;
 
   rv = pthread_mutex_lock (&hb_Cluster->lock);
 
@@ -1556,7 +1816,27 @@ hb_cluster_job_check_valid_ping_server (HB_JOB_ARG * arg)
       goto check_end;
     }
 
-  valid_ping_host_exists = hb_cluster_check_valid_ping_server ();
+  if (hb_ping_targets_copy (&targets) != NO_ERROR)
+    {
+      check_interval = HB_TEMP_CHECK_VALID_PING_SERVER_INTERVAL_IN_MSECS;
+      goto check_end;
+    }
+
+  /* a ping can take seconds: ping without the lock, so that this node keeps answering heartbeats */
+  pthread_mutex_unlock (&hb_Cluster->lock);
+  valid_ping_host_exists = hb_ping_targets_check (&targets, false);
+  rv = pthread_mutex_lock (&hb_Cluster->lock);
+
+  if (hb_ping_targets_store (&targets) == false)
+    {
+      /* a reload replaced the lists while the hosts were pinged, and could not move this job forward: check the new
+       * ones now */
+      hb_ping_targets_free (&targets);
+      check_interval = HB_JOB_TIMER_IMMEDIATELY;
+      goto check_end;
+    }
+  hb_ping_targets_free (&targets);
+
   if (valid_ping_host_exists == false && hb_cluster_is_isolated () == false)
     {
       check_interval = HB_TEMP_CHECK_VALID_PING_SERVER_INTERVAL_IN_MSECS;
@@ -5050,6 +5330,7 @@ hb_cluster_initialize (const char *nodes, const char *replicas)
   hb_Cluster->nodes = NULL;
 
   hb_Cluster->ping_hosts = NULL;
+  hb_Cluster->config_version = 0;
   hb_Cluster->ui_nodes = NULL;
   hb_Cluster->num_ui_nodes = 0;
 
@@ -5640,12 +5921,11 @@ hb_ping_result_string (int ping_result)
 static int
 hb_reload_config (void)
 {
-  int rv, old_num_nodes, old_num_ping_hosts, old_ping_timeout, error;
-  HB_NODE_ENTRY *old_nodes;
-  HB_NODE_ENTRY *old_node, *old_myself, *old_master, *new_node;
-  HB_PING_HOST_ENTRY *old_ping_hosts;
-  char old_group_id[HB_MAX_GROUP_ID_LEN];
-  bool old_is_tcp_ping;
+  int rv, error = NO_ERROR;
+  HB_CLUSTER_CONFIG current_config, new_config;
+  HB_NODE_ENTRY *current_node, *new_node;
+  HB_PING_TARGETS targets;
+  bool valid_ping_host_exists;
 
   if (hb_Cluster == NULL)
     {
@@ -5664,25 +5944,14 @@ hb_reload_config (void)
       return ER_FAILED;
     }
 
+  memset (&current_config, 0, sizeof (current_config));
+  memset (&new_config, 0, sizeof (new_config));
+  memset (&targets, 0, sizeof (targets));
+
   rv = pthread_mutex_lock (&hb_Cluster->lock);
 
-  /* backup old ping hosts */
-  hb_list_move ((HB_LIST **) (&old_ping_hosts), (HB_LIST **) (&hb_Cluster->ping_hosts));
-  old_num_ping_hosts = hb_Cluster->num_ping_hosts;
-  old_ping_timeout = hb_Cluster->ping_timeout;
-  old_is_tcp_ping = hb_Cluster->is_tcp_ping;
-
-  hb_Cluster->ping_hosts = NULL;
-
-  /* backup old node list */
-  hb_list_move ((HB_LIST **) (&old_nodes), (HB_LIST **) (&hb_Cluster->nodes));
-  old_myself = hb_Cluster->myself;
-  old_master = hb_Cluster->master;
-  old_num_nodes = hb_Cluster->num_nodes;
-  /* hb_cluster_load_group_and_node_list () overwrites the group id */
-  strncpy_bufsize (old_group_id, hb_Cluster->group_id);
-
-  hb_Cluster->nodes = NULL;
+  /* the loaders below fill hb_Cluster: keep the current lists aside meanwhile */
+  hb_cluster_take_config (&current_config);
 
   /* reload node list first, so that the ping hosts are checked against the new node list as in hb_cluster_initialize */
   hb_Cluster->num_nodes =
@@ -5690,21 +5959,15 @@ hb_reload_config (void)
 					 (char *) prm_get_string_value (PRM_ID_HA_REPLICA_LIST));
 
   if (hb_Cluster->num_nodes < 1
-      || (hb_Cluster->master && hb_return_node_by_name (hb_Cluster->master->host_name) == NULL))
+      || (current_config.master && hb_return_node_by_name (current_config.master->host_name) == NULL))
     {
       error = ER_PRM_BAD_VALUE;
       goto reconfig_error;
     }
 
-  /* reload ping hosts. how they are checked follows the reloaded list, and goes back with it on failure */
+  /* reload ping hosts. how they are checked follows the reloaded list */
   hb_Cluster->is_tcp_ping = false;
   hb_Cluster->num_ping_hosts = hb_cluster_load_ping_host_list (prm_get_string_value (PRM_ID_HA_PING_HOSTS));
-
-  if (hb_cluster_check_valid_ping_server () == false)
-    {
-      error = ER_FAILED;
-      goto reconfig_error;
-    }
 
   /* reload tcp ping hosts */
   if (hb_Cluster->num_ping_hosts == 0)
@@ -5713,12 +5976,41 @@ hb_reload_config (void)
       hb_Cluster->is_tcp_ping = true;
       hb_Cluster->num_ping_hosts = hb_cluster_load_tcp_ping_host_list (prm_get_string_value (PRM_ID_HA_TCP_PING_HOSTS));
       hb_Cluster->ping_timeout = prm_get_integer_value (PRM_ID_HA_PING_TIMEOUT) * 1000;	/* change to msecs */
+    }
 
-      if (hb_cluster_check_valid_ping_server () == false)
-	{
-	  error = ER_FAILED;
-	  goto reconfig_error;
-	}
+  error = hb_ping_targets_copy (&targets);
+  if (error != NO_ERROR)
+    {
+      goto reconfig_error;
+    }
+
+  /* A ping can take seconds. Put the current lists back and ping the new ping hosts without the lock, so that this
+   * node keeps answering heartbeats; the new lists replace the current ones only if a new ping host answers. */
+  hb_cluster_take_config (&new_config);
+  hb_cluster_put_config (&current_config);
+  pthread_mutex_unlock (&hb_Cluster->lock);
+
+  valid_ping_host_exists = (new_config.num_ping_hosts == 0) ? true : hb_ping_targets_check (&targets, false);
+
+  rv = pthread_mutex_lock (&hb_Cluster->lock);
+
+  if (valid_ping_host_exists == false || hb_Cluster->shutdown)
+    {
+      error = ER_FAILED;
+      goto new_config_error;
+    }
+
+  /* the score and failover jobs and the heartbeat reader may have changed the master and the node states while the
+   * lock was released */
+  hb_cluster_take_config (&current_config);
+  hb_cluster_put_config (&new_config);
+
+  if (current_config.master && hb_return_node_by_name (current_config.master->host_name) == NULL)
+    {
+      hb_cluster_take_config (&new_config);
+      hb_cluster_put_config (&current_config);
+      error = ER_PRM_BAD_VALUE;
+      goto new_config_error;
     }
 
   for (new_node = hb_Cluster->nodes; new_node; new_node = new_node->next)
@@ -5726,69 +6018,145 @@ hb_reload_config (void)
 #if defined (HB_VERBOSE_DEBUG)
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "reloaded nodes list. (nodes:{%s}).\n", new_node->host_name);
 #endif
-      for (old_node = old_nodes; old_node; old_node = old_node->next)
+      for (current_node = current_config.nodes; current_node; current_node = current_node->next)
 	{
-	  if (!are_hostnames_equal (new_node->host_name, old_node->host_name))
+	  if (!are_hostnames_equal (new_node->host_name, current_node->host_name))
 	    {
 	      continue;
 	    }
-	  if (old_master && are_hostnames_equal (new_node->host_name, old_master->host_name))
+	  if (current_config.master && are_hostnames_equal (new_node->host_name, current_config.master->host_name))
 	    {
 	      hb_Cluster->master = new_node;
 	    }
-	  new_node->state = old_node->state;
-	  new_node->score = old_node->score;
-	  new_node->heartbeat_gap = old_node->heartbeat_gap;
-	  new_node->last_recv_hbtime.tv_sec = old_node->last_recv_hbtime.tv_sec;
-	  new_node->last_recv_hbtime.tv_usec = old_node->last_recv_hbtime.tv_usec;
+	  new_node->state = current_node->state;
+	  new_node->score = current_node->score;
+	  new_node->heartbeat_gap = current_node->heartbeat_gap;
+	  new_node->last_recv_hbtime.tv_sec = current_node->last_recv_hbtime.tv_sec;
+	  new_node->last_recv_hbtime.tv_usec = current_node->last_recv_hbtime.tv_usec;
 
 	  /* mark node wouldn't deregister */
-	  old_node->host_name[0] = '\0';
+	  current_node->host_name[0] = '\0';
 	}
     }
 
+  /* a check that copied the replaced lists stores nothing, and checks again. The results of this reload were taken
+   * from the new lists */
+  hb_Cluster->config_version++;
+  targets.config_version = hb_Cluster->config_version;
+  (void) hb_ping_targets_store (&targets);
+
   hb_cluster_job_set_expire_and_reorder (HB_CJOB_CHECK_VALID_PING_SERVER, HB_JOB_TIMER_IMMEDIATELY);
 
-  /* clean up ping host backup */
-  if (old_ping_hosts != NULL)
-    {
-      hb_cluster_remove_all_ping_hosts (old_ping_hosts);
-    }
-
-  /* clean up node list backup */
-  if (old_nodes)
-    {
-      hb_cluster_remove_all_nodes (old_nodes);
-    }
+  /* clean up the lists that were replaced */
+  hb_cluster_free_config (&current_config);
   pthread_mutex_unlock (&hb_Cluster->lock);
+
+  hb_ping_targets_free (&targets);
 
   return NO_ERROR;
 
 reconfig_error:
   MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "reconfigure heartebat failed. " "(num_nodes:%d, master:{%s}).\n",
-		       hb_Cluster->num_nodes, (hb_Cluster->master) ? hb_Cluster->master->host_name : "-");
+		       hb_Cluster->num_nodes, (current_config.master) ? current_config.master->host_name : "-");
 
-/* restore ping hosts */
-  hb_Cluster->num_ping_hosts = old_num_ping_hosts;
-  hb_Cluster->ping_timeout = old_ping_timeout;
-  hb_Cluster->is_tcp_ping = old_is_tcp_ping;
+  /* restore the current lists */
+  hb_cluster_take_config (&new_config);
+  hb_cluster_put_config (&current_config);
 
-  hb_cluster_remove_all_ping_hosts (hb_Cluster->ping_hosts);
-
-  hb_list_move ((HB_LIST **) (&hb_Cluster->ping_hosts), (HB_LIST **) (&old_ping_hosts));
-
-  /* restore node list */
-  hb_cluster_remove_all_nodes (hb_Cluster->nodes);
-  hb_Cluster->myself = old_myself;
-  hb_Cluster->master = old_master;
-  hb_Cluster->num_nodes = old_num_nodes;
-  strncpy_bufsize (hb_Cluster->group_id, old_group_id);
-
-  hb_list_move ((HB_LIST **) (&hb_Cluster->nodes), (HB_LIST **) (&old_nodes));
-
+new_config_error:
+  hb_cluster_free_config (&new_config);
   pthread_mutex_unlock (&hb_Cluster->lock);
 
+  hb_ping_targets_free (&targets);
+
   return error;
+}
+
+/*
+ * hb_cluster_take_config() - move the node and ping host lists of hb_Cluster to config
+ *   return: none
+ *
+ *   config(out): an empty config; it must not move in memory while it holds lists
+ *
+ * NOTE: the caller holds hb_Cluster->lock. hb_Cluster is left without nodes and ping hosts.
+ */
+static void
+hb_cluster_take_config (HB_CLUSTER_CONFIG * config)
+{
+  assert (config->nodes == NULL && config->ping_hosts == NULL);
+
+  hb_list_move ((HB_LIST **) (&config->nodes), (HB_LIST **) (&hb_Cluster->nodes));
+  config->myself = hb_Cluster->myself;
+  config->master = hb_Cluster->master;
+  config->num_nodes = hb_Cluster->num_nodes;
+  strncpy_bufsize (config->group_id, hb_Cluster->group_id);
+
+  hb_list_move ((HB_LIST **) (&config->ping_hosts), (HB_LIST **) (&hb_Cluster->ping_hosts));
+  config->num_ping_hosts = hb_Cluster->num_ping_hosts;
+  config->is_tcp_ping = hb_Cluster->is_tcp_ping;
+  config->ping_timeout = hb_Cluster->ping_timeout;
+
+  hb_Cluster->myself = NULL;
+  hb_Cluster->master = NULL;
+  hb_Cluster->num_nodes = 0;
+  hb_Cluster->num_ping_hosts = 0;
+}
+
+/*
+ * hb_cluster_put_config() - move the node and ping host lists of config to hb_Cluster
+ *   return: none
+ *
+ *   config(in/out): left empty
+ *
+ * NOTE: the caller holds hb_Cluster->lock, and hb_Cluster has no nodes and no ping hosts.
+ */
+static void
+hb_cluster_put_config (HB_CLUSTER_CONFIG * config)
+{
+  assert (hb_Cluster->nodes == NULL && hb_Cluster->ping_hosts == NULL);
+
+  hb_list_move ((HB_LIST **) (&hb_Cluster->nodes), (HB_LIST **) (&config->nodes));
+  hb_Cluster->myself = config->myself;
+  hb_Cluster->master = config->master;
+  hb_Cluster->num_nodes = config->num_nodes;
+  strncpy_bufsize (hb_Cluster->group_id, config->group_id);
+
+  hb_list_move ((HB_LIST **) (&hb_Cluster->ping_hosts), (HB_LIST **) (&config->ping_hosts));
+  hb_Cluster->num_ping_hosts = config->num_ping_hosts;
+  hb_Cluster->is_tcp_ping = config->is_tcp_ping;
+  hb_Cluster->ping_timeout = config->ping_timeout;
+
+  config->myself = NULL;
+  config->master = NULL;
+  config->num_nodes = 0;
+  config->num_ping_hosts = 0;
+}
+
+/*
+ * hb_cluster_free_config() - free the node and ping host lists of config
+ *   return: none
+ *
+ *   config(in/out):
+ */
+static void
+hb_cluster_free_config (HB_CLUSTER_CONFIG * config)
+{
+  if (config->ping_hosts != NULL)
+    {
+      hb_cluster_remove_all_ping_hosts (config->ping_hosts);
+      config->ping_hosts = NULL;
+    }
+
+  if (config->nodes != NULL)
+    {
+      hb_cluster_remove_all_nodes (config->nodes);
+      config->nodes = NULL;
+    }
+
+  config->myself = NULL;
+  config->master = NULL;
+  config->num_nodes = 0;
+  config->num_ping_hosts = 0;
 }
 
 #if defined (ENABLE_UNUSED_FUNCTION)
@@ -5930,8 +6298,7 @@ hb_get_ping_host_info_string (char **str)
 {
   int rv, buf_size = 0, required_size = 0;
   char *p, *last;
-  bool valid_ping_host_exists;
-  bool is_ping_check_enabled = true;
+  bool is_ping_check_enabled;
   HB_PING_HOST_ENTRY *ping_host;
 
   if (hb_Cluster == NULL)
@@ -5953,12 +6320,14 @@ hb_get_ping_host_info_string (char **str)
       return;
     }
 
-  /* refresh ping host info */
-  valid_ping_host_exists = hb_cluster_check_valid_ping_server ();
+  /* refresh ping host info; the lock is released while the hosts are pinged */
+  is_ping_check_enabled = hb_cluster_refresh_ping_hosts ();
 
-  if (valid_ping_host_exists == false && hb_cluster_is_isolated () == false)
+  if (hb_Cluster->num_ping_hosts == 0)
     {
-      is_ping_check_enabled = false;
+      /* the ping hosts were removed while they were pinged */
+      pthread_mutex_unlock (&hb_Cluster->lock);
+      return;
     }
 
   if (is_ping_check_enabled != hb_Cluster->is_ping_check_enabled)
@@ -6016,8 +6385,7 @@ hb_get_tcp_ping_host_info_string (char **str)
 {
   int rv, buf_size = 0, required_size = 0;
   char *p, *last;
-  bool valid_ping_host_exists;
-  bool is_ping_check_enabled = true;
+  bool is_ping_check_enabled;
   HB_PING_HOST_ENTRY *ping_host;
 
   if (hb_Cluster == NULL)
@@ -6039,12 +6407,14 @@ hb_get_tcp_ping_host_info_string (char **str)
       return;
     }
 
-  /* refresh ping host info */
-  valid_ping_host_exists = hb_cluster_check_valid_ping_server ();
+  /* refresh ping host info; the lock is released while the hosts are pinged */
+  is_ping_check_enabled = hb_cluster_refresh_ping_hosts ();
 
-  if (valid_ping_host_exists == false && hb_cluster_is_isolated () == false)
+  if (hb_Cluster->num_ping_hosts == 0)
     {
-      is_ping_check_enabled = false;
+      /* the ping hosts were removed while they were pinged */
+      pthread_mutex_unlock (&hb_Cluster->lock);
+      return;
     }
 
   if (is_ping_check_enabled != hb_Cluster->is_ping_check_enabled)
@@ -6887,6 +7257,8 @@ hb_disable_er_log (int reason, const char *msg_fmt, ...)
  * hb_check_ping -
  *   return : int
  *
+ * NOTE: it does not need hb_Cluster->lock. hb_ping_targets_copy () has marked the hosts of the cluster, which are not
+ *       pinged.
  */
 static int
 hb_check_ping (const char *host)
@@ -6895,25 +7267,12 @@ hb_check_ping (const char *host)
 "ping -w 1 -c 1 %s >/dev/null 2>&1; " \
 "echo $?"
 
-  char ping_command[256], result_str[16];
-  char buf[128];
+  char ping_command[CUB_MAXHOSTNAMELEN + sizeof (PING_COMMAND_FORMAT)], result_str[16];
+  char buf[CUB_MAXHOSTNAMELEN + 64];
   char *end_p;
   int result = 0;
   int ping_result;
   FILE *fp;
-  HB_NODE_ENTRY *node;
-
-  /* If host is in the cluster node, then skip to check */
-  for (node = hb_Cluster->nodes; node; node = node->next)
-    {
-      if (are_hostnames_equal (host, node->host_name))
-	{
-	  /* PING Host is same as cluster's host name */
-	  snprintf (buf, sizeof (buf), "Useless PING host name %s", host);
-	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, buf);
-	  return HB_PING_USELESS_HOST;
-	}
-    }
 
   snprintf (ping_command, sizeof (ping_command), PING_COMMAND_FORMAT, host);
   fp = popen (ping_command, "r");
@@ -6952,25 +7311,14 @@ hb_check_ping (const char *host)
  * hb_check_tcp_ping -
  *   return : int
  *
+ * NOTE: it does not need hb_Cluster->lock. hb_ping_targets_copy () has marked the hosts of the cluster, which are not
+ *       pinged.
  */
 static int
 hb_check_tcp_ping (const char *host, int port, int timeout)
 {
-  char buf[128];
-  HB_NODE_ENTRY *node;
+  char buf[CUB_MAXHOSTNAMELEN + 128];
   SOCKET sfd = INVALID_SOCKET;
-
-  /* If host is in the cluster node, then skip to check */
-  for (node = hb_Cluster->nodes; node; node = node->next)
-    {
-      if (are_hostnames_equal (host, node->host_name))
-	{
-	  /* PING Host is same as cluster's host name */
-	  snprintf (buf, sizeof (buf), "Useless TCP PING host name %s", host);
-	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, buf);
-	  return HB_PING_USELESS_HOST;
-	}
-    }
 
   sfd = css_tcp_client_open_with_timeout (host, port, timeout);
 
