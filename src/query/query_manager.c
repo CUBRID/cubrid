@@ -504,7 +504,7 @@ qmgr_deallocate_dblink_entries (DBLINK_CONN_ENTRY * dblink_p)
     {
       p = dblink_p;
       dblink_p = dblink_p->next;
-      free (p);
+      dblink_free_conn_entry (p);
     }
 }
 
@@ -2559,12 +2559,32 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
   bool sink_aborted = tran_entry_p->is_dblink_sink_aborted;
   tran_entry_p->is_dblink_sink_aborted = false;
 
-  if (!is_abort && sink_aborted)
+  if (!is_abort && (sink_aborted || qmgr_dblink_is_partial_abort_kept (thread_p)))
     {
       /* A sink statement failed on a connection that could not be rolled back statement by statement,
        * so that connection's remote transaction - including what earlier statements wrote - is already
        * gone. Committing here would report success for work that no longer exists, so refuse it and
-       * roll the remaining connections back as well, leaving local and remote both aborted. */
+       * roll the remaining connections back as well, leaving local and remote both aborted.
+       * A partial abort that could not undo its remote DML is refused the same way. Committing would
+       * keep remote rows whose local work was undone. */
+      const char *partial_abort_msg =
+	"a statement or savepoint rollback could not undo its remote DML, so the transaction was rolled back";
+      char reason[1024];
+      DBLINK_CONN_ENTRY *dblink;
+
+      /* The sink reason comes first. Its remote work is already gone. */
+      strncpy_bufsize (reason, sink_aborted ? "a remote DML statement failed and its remote transaction was rolled back"
+		       : partial_abort_msg);
+      /* why the remote could not be rolled back, taken before the entries are freed */
+      for (dblink = tran_entry_p->dblink_entry; !sink_aborted && dblink != NULL; dblink = dblink->next)
+	{
+	  if (dblink->is_partial_abort_kept && dblink->unmirrored_cause[0] != '\0')
+	    {
+	      snprintf (reason, sizeof (reason), "%s (%s)", partial_abort_msg, dblink->unmirrored_cause);
+	      break;
+	    }
+	}
+
       if (tran_entry_p->dblink_entry != NULL)
 	{
 	  (void) dblink_end_tran (tran_entry_p->dblink_entry, true);
@@ -2572,8 +2592,7 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 	}
 
       tran_entry_p->is_dblink_autocommit = true;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1,
-	      "a remote DML statement failed and its remote transaction was rolled back");
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1, reason);
 
       return QMGR_TRAN_DBLINK_ABORTED;
     }
@@ -4255,6 +4274,12 @@ qmgr_dblink_add_conn_handle (THREAD_ENTRY * thread_p, int conn_handle, char *con
   OID_SET_NULL (&dblink_conn_entry->conn_info.global_tran_oid);
   dblink_conn_entry->is_2pc_participant = set_participant;
   dblink_conn_entry->has_uncommitted_dml = false;
+  dblink_conn_entry->stmt_sp = NULL;
+  dblink_conn_entry->stmt_sp_count = 0;
+  dblink_conn_entry->stmt_sp_capacity = 0;
+  LSA_SET_NULL (&dblink_conn_entry->unmirrored_lsa);
+  dblink_conn_entry->unmirrored_cause[0] = '\0';
+  dblink_conn_entry->is_partial_abort_kept = false;
 
   snprintf (dblink_conn_entry->conn_info.conn_url, sizeof (dblink_conn_entry->conn_info.conn_url), "%s", conn_url);
   snprintf (dblink_conn_entry->conn_info.user_name, sizeof (dblink_conn_entry->conn_info.user_name), "%s", user_name);
@@ -4334,7 +4359,7 @@ qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle)
 	    {
 	      prev->next = dblink->next;
 	    }
-	  free_and_init (dblink);
+	  dblink_free_conn_entry (dblink);
 
 	  tran_entry_p->is_dblink_autocommit = true;
 	  for (dblink = tran_entry_p->dblink_entry; dblink != NULL; dblink = dblink->next)
@@ -4363,7 +4388,9 @@ qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle)
  *   conn_handle(in): connection the DML ran on
  *   has_dml(in): true once a remote DML statement of this transaction has changed rows on it. The
  *                mark is not lowered again: an undo that leaves the connection clean tears it down
- *                and drops its entry (dblink_dml_stmt_abort), so there is nothing left to clear
+ *                and drops its entry (dblink_dml_stmt_abort), so there is nothing left to clear.
+ *                A partial abort keeps the connection, so dblink_rollback_to_stmt_savepoint ()
+ *                puts the mark back to its value at the remote savepoint
  *
  * Note: While the flag is set, rolling that connection's remote transaction back would discard work the
  *       transaction still expects to commit.
@@ -4446,4 +4473,51 @@ qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p)
   int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 
   return qmgr_Query_table.tran_entries_p[tran_index].is_dblink_sink_aborted;
+}
+
+/*
+ * qmgr_dblink_partial_abort () - undo the remote DML run after a savepoint
+ *   return: void
+ *   thread_p(in):
+ *   savept_lsa(in): LSA of the savepoint the transaction went back to
+ *
+ * Note: log_abort_partial () undoes local work only. Remote DML run at or after the savepoint is
+ *       undone here, with the remote savepoints dblink_take_stmt_savepoint () took.
+ *       Where that is not possible, the remote DML would be committed with the transaction. The
+ *       connection is then marked, and qmgr_check_dblink_trans () refuses that commit.
+ */
+void
+qmgr_dblink_partial_abort (THREAD_ENTRY * thread_p, const LOG_LSA * savept_lsa)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  DBLINK_CONN_ENTRY *dblink;
+
+  for (dblink = qmgr_Query_table.tran_entries_p[tran_index].dblink_entry; dblink != NULL; dblink = dblink->next)
+    {
+      dblink_rollback_to_stmt_savepoint (dblink, savept_lsa);
+    }
+}
+
+/*
+ * qmgr_dblink_is_partial_abort_kept () - has a partial abort left remote DML it could not undo?
+ *   return: true when a connection of the current transaction is marked (is_partial_abort_kept)
+ *   thread_p(in):
+ *
+ * Note: Only reads the marks. The commit and a 2PC prepare ask before they go on.
+ */
+bool
+qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  DBLINK_CONN_ENTRY *dblink;
+
+  for (dblink = qmgr_Query_table.tran_entries_p[tran_index].dblink_entry; dblink != NULL; dblink = dblink->next)
+    {
+      if (dblink->is_partial_abort_kept)
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }

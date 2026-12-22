@@ -1159,9 +1159,11 @@ extern void logpb_remove_append (LOG_TDES * tdes);
 extern void logpb_create_log_info (const char *logname_info, const char *db_fullname);
 extern bool logpb_find_volume_info_exist (void);
 extern int logpb_create_volume_info (const char *db_fullname);
-extern int logpb_recreate_volume_info (THREAD_ENTRY * thread_p);
+extern int logpb_recreate_volume_info (THREAD_ENTRY * thread_p, bool keep_unopened);
 extern VOLID logpb_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
 			       DISK_VOLPURPOSE new_volpurpose);
+extern void logpb_try_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
+				  DISK_VOLPURPOSE new_volpurpose, bool * is_volinfo_written);
 extern int logpb_scan_volume_info (THREAD_ENTRY * thread_p, const char *db_fullname, VOLID ignore_volid,
 				   VOLID start_volid, int (*fun) (THREAD_ENTRY * thread_p, VOLID xvolid,
 								  const char *vlabel, void *args), void *args);

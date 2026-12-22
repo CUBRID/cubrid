@@ -17492,7 +17492,11 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 		  free_and_init (stream.xasl_id);
 		}
 	    }
-	  if (stream.xasl_header->xasl_flag & HV_PRED_PLAN_UNPEEKED)
+	  /* the marks below describe the cached plan, and only while it is kept: a LIKE or LIMIT recompile above
+	   * dropped it, and the plan compiled below in its place sets them from its own header. Left set, the
+	   * mark of a dropped plan chosen with unbound markers would replan once more at the first execution a
+	   * plan the values were bound for. */
+	  if (stream.xasl_id != NULL && (stream.xasl_header->xasl_flag & HV_PRED_PLAN_UNPEEKED))
 	    {
 	      /* the cached plan was chosen with unbound host-variable predicate markers; record it so
 	       * the first execution replans under the real values. The SQL-level PREPARE/EXECUTE
@@ -17501,7 +17505,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      statement->flag.hv_pred_plan_unpeeked = 1;
 	      statement->flag.limit_guess_unpeeked = (stream.xasl_header->xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 	    }
-	  if (stream.xasl_header->xasl_flag & BIND_WATCH_CANDIDATE)
+	  if (stream.xasl_id != NULL && (stream.xasl_header->xasl_flag & BIND_WATCH_CANDIDATE))
 	    {
 	      /* the cached plan passed target selection for bind-value plan variants; record it so
 	       * the driver-neutral path chooses among the variants too */
