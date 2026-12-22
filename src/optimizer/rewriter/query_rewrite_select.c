@@ -8174,3 +8174,230 @@ qo_rewrite_group_by_placement (PARSER_CONTEXT * parser, PT_NODE * query)
 	}
     }
 }
+
+/*
+ * qo_find_row_order_dependent_call () - find a call whose result or side effect follows the order rows arrive in:
+ *					 a serial, a click counter, a method or stored function, BENCHMARK
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(out): set to true when found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_find_row_order_dependent_call (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if ((node->node_type == PT_EXPR
+       && (node->info.expr.op == PT_NEXT_VALUE || node->info.expr.op == PT_CURRENT_VALUE
+	   || node->info.expr.op == PT_INCR || node->info.expr.op == PT_DECR))
+      || node->node_type == PT_METHOD_CALL
+      || (node->node_type == PT_FUNCTION && node->info.function.function_type == F_BENCHMARK))
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_find_ungrouped_name () - find a name that is neither a GROUP BY key nor inside an aggregate function
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): PT_NON_GROUPBY_COL_INFO
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_find_ungrouped_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (pt_is_aggregate_function (parser, node))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  return pt_has_non_groupby_column_node (parser, node, arg, continue_walk);
+}
+
+/*
+ * qo_select_ignores_input_order () - whether the result of a SELECT is the same whatever order its derived tables
+ *				       hand their rows over in
+ *   return: true if the order of the rows read cannot reach the result
+ *   parser(in):
+ *   select(in): a SELECT
+ *   writes_rows(in): the statement is an INSERT, REPLACE or MERGE, whose stored rows follow the order of its source
+ */
+static bool
+qo_select_ignores_input_order (PARSER_CONTEXT * parser, PT_NODE * select, bool writes_rows)
+{
+  PT_NON_GROUPBY_COL_INFO col_info;
+  PT_NODE *spec;
+  bool found = false;
+
+  assert (select->node_type == PT_SELECT);
+
+  if (select->info.query.q.select.connect_by != NULL)
+    {
+      return false;
+    }
+
+  /* an ORDER BY alone keeps the rows that tie on its keys in the order they arrive */
+  if (!pt_is_distinct (select) && !pt_has_aggregate (parser, select)
+      && (select->info.query.order_by == NULL || writes_rows))
+    {
+      return false;
+    }
+
+  if (pt_has_analytic (parser, select) || pt_has_order_sensitive_agg (parser, select)
+      || pt_has_define_vars (parser, select) || pt_has_inst_in_where_and_select_list (parser, select)
+      || select->info.query.limit != NULL)
+    {
+      return false;
+    }
+
+  (void) parser_walk_tree (parser, select->info.query.q.select.list, qo_find_row_order_dependent_call, &found, NULL,
+			   NULL);
+  (void) parser_walk_tree (parser, select->info.query.q.select.where, qo_find_row_order_dependent_call, &found, NULL,
+			   NULL);
+  (void) parser_walk_tree (parser, select->info.query.q.select.group_by, qo_find_row_order_dependent_call, &found,
+			   NULL, NULL);
+  (void) parser_walk_tree (parser, select->info.query.q.select.having, qo_find_row_order_dependent_call, &found, NULL,
+			   NULL);
+  (void) parser_walk_tree (parser, select->info.query.order_by, qo_find_row_order_dependent_call, &found, NULL, NULL);
+  for (spec = select->info.query.q.select.from; spec != NULL && !found; spec = spec->next)
+    {
+      (void) parser_walk_tree (parser, spec->info.spec.on_cond, qo_find_row_order_dependent_call, &found, NULL, NULL);
+    }
+  if (found)
+    {
+      return false;
+    }
+
+  /* without only_full_group_by, a column outside the GROUP BY reads the first row of its group */
+  if (select->info.query.q.select.group_by != NULL)
+    {
+      col_info.groupby = select->info.query.q.select.group_by;
+      col_info.has_non_groupby_col = false;
+      (void) parser_walk_tree (parser, select->info.query.q.select.list, qo_find_ungrouped_name, &col_info, NULL, NULL);
+      if (!col_info.has_non_groupby_col)
+	{
+	  (void) parser_walk_tree (parser, select->info.query.q.select.having, qo_find_ungrouped_name, &col_info, NULL,
+				   NULL);
+	}
+      if (col_info.has_non_groupby_col)
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
+ * qo_has_hidden_column_not_for_order_by () - whether a hidden column of a query is not a key of its ORDER BY
+ *   return: true if a hidden column serves something else, such as an analytic function
+ *   parser(in):
+ *   query(in):
+ */
+static bool
+qo_has_hidden_column_not_for_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *col, *order;
+  int pos;
+
+  for (col = pt_get_select_list (parser, query), pos = 1; col != NULL; col = col->next, pos++)
+    {
+      if (!col->flag.is_hidden_column)
+	{
+	  continue;
+	}
+      for (order = query->info.query.order_by; order != NULL; order = order->next)
+	{
+	  if (order->node_type == PT_SORT_SPEC && order->info.sort_spec.pos_descr.pos_no == pos)
+	    {
+	      break;
+	    }
+	}
+      if (order == NULL)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_remove_unobservable_derived_order_by () - remove the ORDER BY of the derived tables of a SELECT whose result
+ *						 does not depend on the order of the rows they hand over
+ *   return: void
+ *   parser(in):
+ *   select(in/out): a SELECT
+ *   writes_rows(in): the statement is an INSERT, REPLACE or MERGE
+ *
+ * Note: a view that is not merged, such as a UNION view, keeps its ORDER BY as a derived table.
+ */
+void
+qo_remove_unobservable_derived_order_by (PARSER_CONTEXT * parser, PT_NODE * select, bool writes_rows)
+{
+  PT_NODE *spec, *derived, *attr;
+  int col_cnt, i;
+
+  for (spec = select->info.query.q.select.from; spec != NULL; spec = spec->next)
+    {
+      derived = spec->info.spec.derived_table;
+      if (derived != NULL && spec->info.spec.derived_table_type == PT_IS_SUBQUERY && PT_IS_QUERY (derived)
+	  && derived->info.query.order_by != NULL)
+	{
+	  break;
+	}
+    }
+  if (spec == NULL || !qo_select_ignores_input_order (parser, select, writes_rows))
+    {
+      return;
+    }
+
+  for (; spec != NULL; spec = spec->next)
+    {
+      derived = spec->info.spec.derived_table;
+      if (derived == NULL || spec->info.spec.derived_table_type != PT_IS_SUBQUERY || !PT_IS_QUERY (derived)
+	  || derived->info.query.order_by == NULL)
+	{
+	  continue;
+	}
+
+      /* NO_MERGE and QUERY_CACHE keep the derived table as it is written, its ORDER BY shaping the plan */
+      if ((pt_get_hint_from_query (parser, derived) & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+	  || (derived->node_type == PT_SELECT && derived->info.query.q.select.connect_by != NULL))
+	{
+	  continue;
+	}
+
+      /* pt_try_remove_order_by () drops every hidden column, and an analytic function reads its own by position */
+      if (pt_has_analytic (parser, derived) || qo_has_hidden_column_not_for_order_by (parser, derived))
+	{
+	  continue;
+	}
+
+      pt_try_remove_order_by (parser, derived);
+      if (derived->info.query.order_by != NULL)
+	{
+	  continue;
+	}
+
+      /* the semantic check named the hidden columns of the ORDER BY in as_attr_list too */
+      col_cnt = pt_length_of_select_list (pt_get_select_list (parser, derived), INCLUDE_HIDDEN_COLUMNS);
+      for (attr = spec->info.spec.as_attr_list, i = 1; attr != NULL && i < col_cnt; attr = attr->next, i++)
+	{
+	  ;
+	}
+      if (attr != NULL && attr->next != NULL)
+	{
+	  parser_free_tree (parser, attr->next);
+	  attr->next = NULL;
+	}
+    }
+}

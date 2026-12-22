@@ -32,7 +32,7 @@
  *   return: PT_NODE *
  *   parser(in): parser environment
  *   node(in): possible query
- *   arg(in):
+ *   arg(in): bool, true if the statement is an INSERT, REPLACE or MERGE
  *   continue_walk(in):
  *   
  *   Steps:
@@ -120,7 +120,7 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
       orderby_for_p = &node->info.query.orderby_for;
 
       qo_rewrite_index_hints (parser, node);
-
+      qo_remove_unobservable_derived_order_by (parser, node, arg != NULL && *(bool *) arg);
 
       break;
 
@@ -750,5 +750,7 @@ qo_rewrite_queries_post (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int
 PT_NODE *
 mq_rewrite (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  return parser_walk_tree (parser, statement, qo_rewrite_queries, NULL, qo_rewrite_queries_post, NULL);
+  bool writes_rows = (statement != NULL && (statement->node_type == PT_INSERT || statement->node_type == PT_MERGE));
+
+  return parser_walk_tree (parser, statement, qo_rewrite_queries, &writes_rows, qo_rewrite_queries_post, NULL);
 }
