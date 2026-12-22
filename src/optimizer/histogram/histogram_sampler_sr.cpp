@@ -120,6 +120,39 @@ namespace
     return heap_attrinfo_access (attrid, attr_info);
   }
 
+  /*
+   * cache_repr_of_read_row () - cache the representation of a row the scan read, before its values are read
+   *   return: error code
+   *   recdes(in): the row's record, which may point into the page scan_cache holds
+   *   scan_cache(in/out): the scan's cache
+   *   attr_info(in/out): caches the representation
+   *   read_again(out): true if the page was let go meanwhile: recdes is not valid, read the row again
+   *
+   * Note: a row stored before an ALTER has an older representation. Fetching it may let go of the page and fix it
+   *       again in another frame (CBRD-29097). attr_info keeps the representation, so the row read again does not
+   *       fetch it again.
+   */
+  int
+  cache_repr_of_read_row (THREAD_ENTRY *thread_p, RECDES *recdes, HEAP_SCANCACHE *scan_cache,
+			  HEAP_CACHE_ATTRINFO *attr_info, bool *read_again)
+  {
+    int error;
+
+    *read_again = false;
+    if (recdes->data != NULL && recdes->length >= OR_REP_OFFSET + OR_INT_SIZE && attr_info->read_classrepr != NULL
+	&& attr_info->read_classrepr->id == OR_GET_MVCC_REPID (recdes->data))
+      {
+	/* the usual row: the representation of the row before */
+	return NO_ERROR;
+      }
+    scan_cache->page_watcher.page_was_unfixed = false;
+    error = heap_attrinfo_cache_record_repr (thread_p, recdes, attr_info);
+    /* a copy in the area of scan_cache does not depend on the page */
+    *read_again = (error == NO_ERROR && scan_cache->page_watcher.page_was_unfixed
+		   && !scan_cache->is_recdes_assigned_to_area (*recdes));
+    return error;
+  }
+
   /* value category derived from the attribute domain type */
   enum class value_category
   {
@@ -175,7 +208,10 @@ namespace
       }
   }
 
-  /* group a sorted-able sample into distinct (value, count) pairs */
+  /* group a sorted-able sample into distinct (value, count) pairs.
+   * The sample is consumed: the first value of each group is moved into the result and `samples` is left empty.
+   * A sampled string keeps its full length, so a copy of the values would double the memory of a wide string
+   * column (CBRD-29129). */
   template <typename T>
   std::vector<std::pair<T, std::int64_t>>
 				       group_counts (std::vector<T> &samples)
@@ -186,22 +222,18 @@ namespace
 	return vc;
       }
     std::sort (samples.begin (), samples.end ());
-    T cur = samples[0];
-    std::int64_t cnt = 0;
-    for (const T &v : samples)
+    const std::size_t n = samples.size ();
+    for (std::size_t first = 0, next; first < n; first = next)
       {
-	if (v == cur)
+	/* find the end of the group before its first value is moved out */
+	next = first + 1;
+	while (next < n && samples[next] == samples[first])
 	  {
-	    cnt++;
+	    next++;
 	  }
-	else
-	  {
-	    vc.emplace_back (cur, cnt);
-	    cur = v;
-	    cnt = 1;
-	  }
+	vc.emplace_back (std::move (samples[first]), (std::int64_t) (next - first));
       }
-    vc.emplace_back (cur, cnt);
+    std::vector<T> ().swap (samples);
     return vc;
   }
 
@@ -230,7 +262,7 @@ namespace
   }
 
   /* group a typed sample and estimate its population NDV (non-null). n_nn = exact population
-   * non-null rows. Shared by the histogram blob build and the NDV-only collection path. */
+   * non-null rows. Used by the NDV-only collection path. Consumes the sample (see group_counts ()). */
   template <typename T>
   static INT64
   estimate_ndv_from_samples (std::vector<T> &samples, std::int64_t n_nn)
@@ -252,7 +284,8 @@ namespace
    *   n_total : population rows incl nulls
    *   n_nn    : population non-null rows (exact, from the full reservoir scan)
    * MCVs are selected by the analyze_mcv_list criterion and stored in their own blob
-   * section with population frequencies; the remaining values form the equi-depth buckets. */
+   * section with population frequencies; the remaining values form the equi-depth buckets.
+   * Consumes the sample (see group_counts ()): the values are moved from one list to the next, never copied. */
   template <typename T>
   char *
   build_blob (THREAD_ENTRY *thread_p, std::vector<T> &samples, DB_TYPE attr_type, int attr_precision,
@@ -350,7 +383,7 @@ namespace
     mcvs.reserve (num_mcv);
     for (int i = 0; i < num_mcv; i++)
       {
-	mcvs.push_back (vc[order[i]]);
+	mcvs.push_back (std::move (vc[order[i]]));
       }
     std::sort (mcvs.begin (), mcvs.end (),
 	       [] (const std::pair<T, std::int64_t> &a, const std::pair<T, std::int64_t> &b)
@@ -365,10 +398,10 @@ namespace
       {
 	if (!is_mcv[i])
 	  {
-	    nonmcv.push_back (vc[i]);
+	    nonmcv.push_back (std::move (vc[i]));
 	  }
       }
-    std::vector<hist::sample_bucket<T>> buckets = hist::bucketize_sample<T> (nonmcv, max_buckets);
+    std::vector<hist::sample_bucket<T>> buckets = hist::bucketize_sample<T> (std::move (nonmcv), max_buckets);
 
     /* scaling sample -> population */
     const double scale_nn = (total_sample > 0) ? (double) n_nn / (double) total_sample : 1.0;
@@ -1363,6 +1396,9 @@ namespace
 	OID_SET_NULL (&cur_oid);
 	while (true)
 	  {
+	    OID prev_oid = cur_oid;
+	    bool read_again;
+
 	    /* reset recdes before every fetch (mirrors the executor's heap scan): a stale PEEK
 	     * pointer left by the previous row makes heap_get_visible_version_from_log () treat
 	     * recdes as a caller-supplied buffer and fail with S_DOESNT_FIT when a concurrently
@@ -1372,6 +1408,17 @@ namespace
 	    if (sc != S_SUCCESS)
 	      {
 		break;
+	      }
+	    error = cache_repr_of_read_row (thread_p, &recdes, &scan_cache, &attr_info, &read_again);
+	    if (error != NO_ERROR)
+	      {
+		ASSERT_ERROR ();
+		goto cleanup;
+	      }
+	    if (read_again)
+	      {
+		cur_oid = prev_oid;
+		continue;
 	      }
 	    (*total_rows)++;
 	    error = heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info);
@@ -2658,6 +2705,9 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 
   while (true)
     {
+      OID prev_oid = inst_oid;
+      bool read_again;
+
       /* reset recdes before every fetch (mirrors the executor's heap scan): a stale PEEK
        * pointer left by the previous row makes heap_get_visible_version_from_log () treat
        * recdes as a caller-supplied buffer and fail with S_DOESNT_FIT when a concurrently
@@ -2682,6 +2732,17 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 	      error = ER_INTERRUPTED;
 	      goto cleanup;
 	    }
+	}
+      error = cache_repr_of_read_row (thread_p, &recdes, &scan_cache, &attr_info, &read_again);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto cleanup;
+	}
+      if (read_again)
+	{
+	  inst_oid = prev_oid;
+	  continue;
 	}
       (*out_total_rows)++;
 

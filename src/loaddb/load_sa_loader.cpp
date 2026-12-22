@@ -760,6 +760,7 @@ static int ldr_convert_value (LDR_CONTEXT *context, const char *str, size_t len,
 			      data_type type, bool name_attr, DB_VALUE *val);
 static int ldr_null_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
 static int ldr_null_db_generic (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
+static int ldr_null_instance_attr (LDR_CONTEXT *context, SM_ATTRIBUTE *att);
 static int ldr_sink_class_object (LDR_CONTEXT *context, SM_ATTRIBUTE *att, DB_VALUE *val);
 static int ldr_sink_instance (LDR_CONTEXT *context, LDR_ATTDESC *attdesc, DB_VALUE *val, bool direct, bool bound_bit);
 static void ldr_act_class_attr (LDR_CONTEXT *context, const char *str, size_t len, data_type type);
@@ -802,6 +803,8 @@ static int ldr_oid_db_object (LDR_CONTEXT *context, const char *str, size_t len,
 static int ldr_monetary_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
 static int ldr_collection_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val);
 static int ldr_collection_db_collection (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
+static bool ldr_attr_is_listed (LDR_CONTEXT *context, SM_ATTRIBUTE *att);
+static int ldr_null_unlisted_attrs (LDR_CONTEXT *context);
 static int ldr_reset_context (LDR_CONTEXT *context);
 static void ldr_flush (LDR_CONTEXT *context);
 static int64_t ldr_stored_objects (void);
@@ -3521,7 +3524,18 @@ ldr_null_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 static int
 ldr_null_db_generic (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc)
 {
-  SM_ATTRIBUTE *att = attdesc->att;
+  return ldr_null_instance_attr (context, attdesc->att);
+}
+
+/*
+ * ldr_null_instance_attr - set an instance attribute to NULL
+ *    return: NO_ERROR if successful, error code otherwise
+ *    context(in/out): context
+ *    att(in): attribute of the current class
+ */
+static int
+ldr_null_instance_attr (LDR_CONTEXT *context, SM_ATTRIBUTE *att)
+{
   int err = NO_ERROR;
   char *mem;
 
@@ -5403,6 +5417,58 @@ ldr_collection_db_collection (LDR_CONTEXT *context, const char *str, size_t len,
 }
 
 /*
+ * ldr_attr_is_listed - check whether the class line lists an attribute
+ *    return: true if listed
+ *    context(in): current context
+ *    att(in): attribute of the current class
+ */
+static bool
+ldr_attr_is_listed (LDR_CONTEXT *context, SM_ATTRIBUTE *att)
+{
+  DB_ATTDESC *db_attdesc;
+  int i;
+
+  for (i = 0; i < context->num_attrs; i++)
+    {
+      db_attdesc = context->attrs[i].attdesc;
+      if (db_attdesc->name_space == att->header.name_space
+	  && intl_identifier_casecmp (db_attdesc->name, att->header.name) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * ldr_null_unlisted_attrs - set every instance attribute the class line does
+ *                           not list to NULL
+ *    return: NO_ERROR if successful, error code otherwise
+ *    context(in/out): context
+ */
+static int
+ldr_null_unlisted_attrs (LDR_CONTEXT *context)
+{
+  int err = NO_ERROR;
+  SM_CLASS *class_;
+  SM_ATTRIBUTE *att;
+
+  CHECK_ERR (err, au_fetch_class (context->cls, &class_, AU_FETCH_READ, AU_SELECT));
+
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (!ldr_attr_is_listed (context, att))
+	{
+	  CHECK_ERR (err, ldr_null_instance_attr (context, att));
+	}
+    }
+
+error_exit:
+  return err;
+}
+
+/*
  * ldr_reset_context -
  *    return:
  *    context():
@@ -5412,6 +5478,7 @@ ldr_reset_context (LDR_CONTEXT *context)
 {
   int err = NO_ERROR;
   INST_INFO *inst = NULL;
+  bool is_reserved = false;
 
   /*
    * Check that we are not dealing with class attributes, use attribute_type
@@ -5424,9 +5491,10 @@ ldr_reset_context (LDR_CONTEXT *context)
       if (context->table && context->inst_num > -1)
 	{
 	  inst = otable_find (context->table, context->inst_num);
+	  is_reserved = (inst != NULL && (inst->flags & INST_FLAG_RESERVED));
 	}
 
-      if (inst && (inst->flags & INST_FLAG_RESERVED))
+      if (is_reserved)
 	{
 	  /*
 	   * This instance was already referenced and a workspace MOP created.
@@ -5449,7 +5517,8 @@ ldr_reset_context (LDR_CONTEXT *context)
 	}
       else
 	{
-	  context->obj = db_create_internal (context->cls);
+	  /* an object lists the columns it carries; the rest are stored as NULL, not defaulted */
+	  context->obj = db_create_without_defaults (context->cls);
 	  if (context->obj == NULL)
 	    {
 	      err = er_filter_errid (false);
@@ -5468,6 +5537,11 @@ ldr_reset_context (LDR_CONTEXT *context)
 	}
       CHECK_ERR (err,
 		 au_fetch_instance (context->obj, &context->mobj, AU_FETCH_UPDATE, LC_FETCH_MVCC_VERSION, AU_UPDATE));
+      if (is_reserved)
+	{
+	  /* the forward reference created it with defaults */
+	  CHECK_ERR (err, ldr_null_unlisted_attrs (context));
+	}
       ws_pin_instance_and_class (context->obj, &context->obj_pin, &context->class_pin);
       ws_class_has_object_dependencies (context->cls);
     }
@@ -5975,8 +6049,6 @@ static int
 ldr_act_check_missing_non_null_attrs (LDR_CONTEXT *context)
 {
   int err = NO_ERROR;
-  int i;
-  DB_ATTDESC *db_attdesc;
   SM_CLASS *class_;
   SM_ATTRIBUTE *att;
 
@@ -6017,27 +6089,13 @@ ldr_act_check_missing_non_null_attrs (LDR_CONTEXT *context)
 
   for (; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
     {
-      if (att->flags & SM_ATTFLAG_NON_NULL)
+      if ((att->flags & SM_ATTFLAG_NON_NULL) && !ldr_attr_is_listed (context, att))
 	{
-	  for (i = 0; i < context->num_attrs; i++)
-	    {
-	      db_attdesc = context->attrs[i].attdesc;
-	      if (db_attdesc->name_space == att->header.name_space
-		  && intl_identifier_casecmp (db_attdesc->name, att->header.name) == 0)
-		{
-		  break;
-		}
-	    }
+	  char class_attr[DB_MAX_IDENTIFIER_LENGTH * 2];
 
-	  /* not found */
-	  if (i >= context->num_attrs)
-	    {
-	      char class_attr[DB_MAX_IDENTIFIER_LENGTH * 2];
-
-	      snprintf (class_attr, DB_MAX_IDENTIFIER_LENGTH * 2, "%s.%s", context->class_name, att->header.name);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_ATTRIBUTE_CANT_BE_NULL, 1, class_attr);
-	      CHECK_ERR (err, ER_OBJ_ATTRIBUTE_CANT_BE_NULL);
-	    }
+	  snprintf (class_attr, DB_MAX_IDENTIFIER_LENGTH * 2, "%s.%s", context->class_name, att->header.name);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_ATTRIBUTE_CANT_BE_NULL, 1, class_attr);
+	  CHECK_ERR (err, ER_OBJ_ATTRIBUTE_CANT_BE_NULL);
 	}
     }
 

@@ -164,6 +164,7 @@ struct bind_watch_state
   CACHE_TIME base_time;
   int state;			/* BIND_VARIANT_STATE */
   int cur_variant;		/* the variant the statement's XASL_ID belongs to; -1 = the base entry */
+  bool variant_missed;		/* the variant was not in the cache and had to be compiled again */
   int polls;			/* times the query was found done learning with a compile still in flight */
   int checks;			/* sets of new values fingerprinted while learning (BIND_VARIANT_SETTLE_CHECKS) */
   int plans;			/* distinct plans of the query, as last heard from the server */
@@ -171,7 +172,7 @@ struct bind_watch_state
   BIND_VARIANT_RECORD records[BIND_VARIANT_MAX_COMPILES];
   /* the XASL_ID each variant was last prepared to, so moving between variants needs no prepare
    * round trip; a stale one fails the execution with ER_QPROC_INVALID_XASLNODE, whose retry
-   * prepares the variant again and refreshes the slot */
+   * chooses again from the query's base entry (db_bind_variant_restart) */
   bool id_known[BIND_VARIANT_MAX_COMPILES];
   XASL_ID variant_id[BIND_VARIANT_MAX_COMPILES];
   /* the hash-text key of each variant of the generation, built once: a statement that moves
