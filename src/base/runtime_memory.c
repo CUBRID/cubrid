@@ -5207,7 +5207,9 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
 
 	  if (__builtin_expect (ext_empty, 0))
 	    {
-	      if (rtmem_under_pressure_fast ())
+	      /* The thread allocates from its last shard only: an empty extent of one it adopted would wait for the end. */
+	      if (rtmem_under_pressure_fast ()
+		  || (cur_heap != NULL && cur_heap->last_qctx == qctx && cur_heap->last_shard != shard))
 		{
 		  rtmem_return_extent (meta, &shard->extents_head, &shard->segments_head, &shard->freeable_bytes,
 				       &shard->mapped_bytes, qctx->account, RTMEM_RETAIN_CAP, true, NULL);

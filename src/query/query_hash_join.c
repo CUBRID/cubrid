@@ -4297,6 +4297,11 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
 
   /* Case 2: Spill Mode + FitInMemory. */
   bs->spilled = true;
+  if (bs->num_lanes > 1)
+    {
+      /* The workers ended and this thread frees their chunks below: as the owner, or the memory would not come back. */
+      rtmem_qctx_adopt_detached_shards (bs->qctx);
+    }
   for (int l = 0; l < bs->num_lanes; l++)
     {
       if (bs->lanes[l].in_retain)

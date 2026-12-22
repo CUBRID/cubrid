@@ -36874,8 +36874,11 @@ qexec_analytic_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *a
 	  /* first input record, initialize everything */
 	  for (i = 0; i < analytic_state->func_count; i++)
 	    {
-	      qexec_analytic_start_group (thread_p, analytic_state->xasl_state, &analytic_state->func_state_list[i],
-					  recdes, true);
+	      if (qexec_analytic_start_group
+		  (thread_p, analytic_state->xasl_state, &analytic_state->func_state_list[i], recdes, true) != NO_ERROR)
+		{
+		  goto exit_on_error;
+		}
 	    }
 	}
       else
@@ -36951,7 +36954,11 @@ qexec_analytic_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *a
 		      group_ended = true;
 		    }
 		  pr_clear_value (func_state->func_p->value);
-		  qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, true);
+		  if (qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, true) !=
+		      NO_ERROR)
+		    {
+		      goto exit_on_error;
+		    }
 		}
 	      else if (analytic_state->is_streaming && QEXEC_ANALYTIC_IS_FINAL_AT_ROW (func_state->func_p))
 		{
@@ -36966,7 +36973,11 @@ qexec_analytic_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *a
 		  /* the rows wait for the partition; only the sort key group's start is counted (NTILE has none) */
 		  if (func_state->func_p->function != PT_NTILE)
 		    {
-		      qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, false);
+		      if (qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, false)
+			  != NO_ERROR)
+			{
+			  goto exit_on_error;
+			}
 		    }
 		}
 	      else if (func_state->func_p->function != PT_NTILE
@@ -36988,7 +36999,11 @@ qexec_analytic_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *a
 			}
 		      group_ended = true;
 		    }
-		  qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, false);
+		  if (qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, false) !=
+		      NO_ERROR)
+		    {
+		      goto exit_on_error;
+		    }
 		}
 	    }
 	}
