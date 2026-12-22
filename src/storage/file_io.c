@@ -5612,7 +5612,7 @@ fileio_cache (VOLID vol_id, const char *vol_label_p, int vol_fd, FILEIO_LOCKF_TY
       vol_info_p->volid = vol_id;
       vol_info_p->vdes = vol_fd;
       vol_info_p->lockf_type = lockf_type;
-      strncpy (vol_info_p->vlabel, vol_label_p, PATH_MAX);
+      strncpy_bufsize (vol_info_p->vlabel, vol_label_p);
       /* modify next volume id */
       rv = pthread_mutex_lock (&fileio_Vol_info_header.mutex);
       if (is_permanent_volume)

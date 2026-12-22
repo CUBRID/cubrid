@@ -34401,7 +34401,6 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
 {
   bool is_mvcc_op;
   int rc = NO_ERROR;
-  PERF_UTIME_TRACKER time_track;
   bool is_mvcc_class;
 
   LOG_TDES *tdes = NULL;
@@ -34431,7 +34430,7 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
 #endif
   /* *INDENT-ON* */
 
-  context->time_track = &time_track;
+  context->time_track = &context->time_track_buf;
   HEAP_PERF_START (thread_p, context);
 
   /* check scancache */
@@ -34669,7 +34668,6 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 {
   bool is_mvcc_op;
   int rc = NO_ERROR;
-  PERF_UTIME_TRACKER time_track;
   bool do_supplemental_log = false;
 
   /*
@@ -34682,7 +34680,7 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 
   logtb_mark_auth_modified (thread_p, &context->class_oid);
 
-  context->time_track = &time_track;
+  context->time_track = &context->time_track_buf;
   HEAP_PERF_START (thread_p, context);
 
   /* check input OID validity */
@@ -34894,7 +34892,6 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 {
   bool is_mvcc_op;
   int rc = NO_ERROR;
-  PERF_UTIME_TRACKER time_track;
   bool is_mvcc_class;
   SERIAL_ROW_WRITE serial_write;
   record_descriptor serial_merged;
@@ -34920,7 +34917,7 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
       return rc;
     }
 
-  context->time_track = &time_track;
+  context->time_track = &context->time_track_buf;
   HEAP_PERF_START (thread_p, context);
 
   /* check scancache */

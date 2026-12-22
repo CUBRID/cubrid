@@ -989,7 +989,7 @@ parser_create_parser (void)
 #endif /* SERVER_MODE */
   struct drand48_data rand_buf;
 
-  parser = (PARSER_CONTEXT *) calloc (sizeof (PARSER_CONTEXT), 1);
+  parser = (PARSER_CONTEXT *) calloc (1, sizeof (PARSER_CONTEXT));
   if (parser == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PARSER_CONTEXT));
