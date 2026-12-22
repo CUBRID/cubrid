@@ -1336,7 +1336,7 @@ chksum_get_quote_escaped_lower_bound (PARSER_CONTEXT * parser, PARSER_VARCHAR * 
  *   no_backslash_escapes setting active when it is read
  *   return:
  *   src(in): nul-terminated identifier to embed in the generated SQL
- *   dst(out): buffer to receive the nul-terminated expression, e.g. "'a'" or "'a' || CHR(92) || 'b'"
+ *   dst(out): buffer to receive the nul-terminated expression, e.g. "'a'" or "CONCAT('a', CHR(92), 'b')"
  *   dst_size(in): size of dst
  *
  * Note:
@@ -1345,20 +1345,30 @@ chksum_get_quote_escaped_lower_bound (PARSER_CONTEXT * parser, PARSER_VARCHAR * 
  *     than the one active when it was built; CHR(92) always yields one backslash byte regardless
  *     of that setting, so src is split into literal runs at each backslash and joined with CHR(92)
  *     instead of embedding the backslash byte itself.
+ *   - the runs are joined with CONCAT () rather than ||, which is a logical OR when
+ *     pipes_as_concat is off.
  *   - table_name is bounded by DB_MAX_IDENTIFIER_LENGTH, so callers size dst at
  *     11 * DB_MAX_IDENTIFIER_LENGTH + 16; this worst case is asserted, not re-checked per byte.
  */
 static void
 chksum_build_name_expr (const char *src, char *dst, size_t dst_size)
 {
-  size_t i, j = 0;
+  size_t i, j = 0, start;
   bool in_literal = false;
   bool is_backslash;
+  bool has_backslash = (strchr (src, '\\') != NULL);
 
   /* e.g.
    *   src = "a'b" -> dst = "'a''b'"
-   *   src = "a\b" -> dst = "'a' || CHR(92) || 'b'"
+   *   src = "a\b" -> dst = "CONCAT('a', CHR(92), 'b')"
    *   src = ""    -> dst = "''" */
+  if (has_backslash)
+    {
+      memcpy (dst, "CONCAT(", 7);
+      j = 7;
+    }
+  start = j;
+
   for (i = 0; src[i] != '\0'; i++)
     {
       is_backslash = (src[i] == '\\');
@@ -1371,10 +1381,10 @@ chksum_build_name_expr (const char *src, char *dst, size_t dst_size)
 
       if (!in_literal)
 	{
-	  if (j > 0)
+	  if (j > start)
 	    {
-	      memcpy (dst + j, " || ", 4);
-	      j += 4;
+	      memcpy (dst + j, ", ", 2);
+	      j += 2;
 	    }
 	  if (is_backslash)
 	    {
@@ -1401,6 +1411,11 @@ chksum_build_name_expr (const char *src, char *dst, size_t dst_size)
     {
       dst[j++] = '\'';
       dst[j++] = '\'';
+    }
+
+  if (has_backslash)
+    {
+      dst[j++] = ')';
     }
 
   assert (j < dst_size);
