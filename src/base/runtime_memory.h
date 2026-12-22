@@ -18,7 +18,7 @@
 
 /*
  * runtime_memory.h - Server runtime memory allocator (thread-local heaps,
- *                    bump subheaps, query-lifetime contexts, query accounts,
+ *                    query-lifetime contexts, query accounts,
  *                    and two-stage hard-limit enforcement)
  */
 
@@ -45,7 +45,6 @@
 
 /* Forward declarations */
 typedef struct rtmem_heap rtmem_heap_t;
-typedef struct rtmem_subheap rtmem_subheap_t;
 typedef struct rtmem_query_ctx rtmem_query_ctx_t;
 typedef struct rtmem_qctx_shard rtmem_qctx_shard_t;
 
@@ -180,11 +179,6 @@ extern bool rtmem_free (UINTPTR heap_id, void *ptr);
 #if !defined (NDEBUG)
 extern bool rtmem_ptr_is_thread_local (UINTPTR heap_id, const void *ptr);
 #endif
-
-/* Bump-allocated subheap backed by the caller thread's runtime heap (for arena-style obstack callers). */
-extern rtmem_subheap_t *rtmem_subheap_create (size_t chunk_size);
-extern void *rtmem_subheap_alloc (rtmem_subheap_t * sh, size_t size);
-extern void rtmem_subheap_destroy (rtmem_subheap_t * sh);
 
 /* Query-lifetime context (query_ctx) API: per-thread shards, O(1) shard adopt, MPSC remote_free */
 extern rtmem_query_ctx_t *rtmem_qctx_create_with_account (int tran_index);

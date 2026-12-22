@@ -54,9 +54,25 @@
 #endif // SERVER_MODE
 
 #define DEFAULT_OBSTACK_CHUNK_SIZE      32768	/* 1024 x 32 */
-#if !defined (CS_MODE)
-#define RTMEM_SUBHEAP_TAG_BIT           ((UINTPTR) 2)
-#endif /* !CS_MODE */
+#define OSTK_MIN_CHUNK_SIZE             4096
+#define OSTK_ALIGNMENT                  16
+
+/* An obstack heap: requests are bumped out of chunks taken from one heap, and all chunks go back at destroy. */
+typedef struct ostk_chunk OSTK_CHUNK;
+struct ostk_chunk
+{
+  OSTK_CHUNK *prev;
+  char *next_pos;
+  char *end;
+};
+
+typedef struct ostk_heap OSTK_HEAP;
+struct ostk_heap
+{
+  HL_HEAPID parent_heap_id;	/* where the chunks come from; 0 for malloc */
+  size_t chunk_size;
+  OSTK_CHUNK *top;
+};
 
 #if defined (SA_MODE)
 extern unsigned int db_on_server;
@@ -239,23 +255,87 @@ db_align_to (int n, int alignment)
 }
 
 /*
- * db_create_ostk_heap () - create an obstack heap
+ * ostk_parent_alloc () - allocate from the heap an obstack heap takes its chunks from
+ *   return: allocated memory pointer, or NULL with the error set
+ *   parent_heap_id(in): 0 for malloc
+ *   size(in):
+ */
+static void *
+ostk_parent_alloc (HL_HEAPID parent_heap_id, size_t size)
+{
+#if defined (CS_MODE)
+  void *ptr = malloc (size);
+  if (ptr == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+    }
+  return ptr;
+#else /* CS_MODE */
+  return rtmem_alloc (parent_heap_id, size);
+#endif /* !CS_MODE */
+}
+
+/*
+ * ostk_parent_free () - free what ostk_parent_alloc () returned
+ *   return:
+ *   parent_heap_id(in):
+ *   ptr(in):
+ */
+static void
+ostk_parent_free (HL_HEAPID parent_heap_id, void *ptr)
+{
+#if defined (CS_MODE)
+  free (ptr);
+#else /* CS_MODE */
+  (void) rtmem_free (parent_heap_id, ptr);
+#endif /* !CS_MODE */
+}
+
+/*
+ * ostk_create () - create an obstack heap on a heap
+ *   return: memory heap identifier, or 0 with the error set
+ *   parent_heap_id(in): 0 for malloc
+ *   chunk_size(in):
+ */
+static HL_HEAPID
+ostk_create (HL_HEAPID parent_heap_id, int chunk_size)
+{
+  OSTK_HEAP *heap = (OSTK_HEAP *) ostk_parent_alloc (parent_heap_id, sizeof (OSTK_HEAP));
+  if (heap == NULL)
+    {
+      return 0;
+    }
+  heap->parent_heap_id = parent_heap_id;
+  heap->chunk_size = (chunk_size > 0) ? MAX (chunk_size, OSTK_MIN_CHUNK_SIZE) : DEFAULT_OBSTACK_CHUNK_SIZE;
+  heap->top = NULL;
+  return (HL_HEAPID) heap;
+}
+
+/*
+ * db_create_ostk_heap () - create an obstack heap on the private heap of the caller
  *   return: memory heap identifier
  *   chunk_size(in):
+ *
+ * Note: Only the calling thread may use it, and not after its private heap is cleared. Without a private heap the
+ *       chunks come from malloc; so they do under a query context, whose lifetime the caller does not follow.
  */
 HL_HEAPID
 db_create_ostk_heap (int chunk_size)
 {
-#if !defined (CS_MODE)
-  size_t csz = (chunk_size > 0) ? (size_t) chunk_size : (size_t) DEFAULT_OBSTACK_CHUNK_SIZE;
-  rtmem_subheap_t *sh = rtmem_subheap_create (csz);
-  if (sh != NULL)
+  HL_HEAPID parent_heap_id = 0;
+
+#if defined (SERVER_MODE)
+  THREAD_ENTRY *thread_p = NULL;
+
+  parent_heap_id = db_private_get_heapid_from_thread (thread_p);
+  if (rtmem_is_qctx_heap_id (parent_heap_id))
     {
-      assert ((((UINTPTR) sh) & RTMEM_SUBHEAP_TAG_BIT) == 0);
-      return (HL_HEAPID) (((UINTPTR) sh) | RTMEM_SUBHEAP_TAG_BIT);
+      parent_heap_id = 0;
     }
-#endif /* !CS_MODE */
-  return hl_register_ostk_heap (chunk_size);
+#elif defined (SA_MODE)
+  parent_heap_id = db_on_server ? private_heap_id : 0;
+#endif /* SA_MODE */
+  return ostk_create (parent_heap_id, chunk_size);
 }
 
 /*
@@ -266,55 +346,66 @@ db_create_ostk_heap (int chunk_size)
 void
 db_destroy_ostk_heap (HL_HEAPID heap_id)
 {
-#if !defined (CS_MODE)
-  if ((((UINTPTR) heap_id) & RTMEM_SUBHEAP_TAG_BIT) != 0)
+  OSTK_HEAP *heap = (OSTK_HEAP *) heap_id;
+  OSTK_CHUNK *chunk, *prev;
+
+  if (heap == NULL)
     {
-      rtmem_subheap_destroy ((rtmem_subheap_t *) (((UINTPTR) heap_id) & ~RTMEM_SUBHEAP_TAG_BIT));
       return;
     }
-#endif /* !CS_MODE */
-  hl_unregister_ostk_heap (heap_id);
+  for (chunk = heap->top; chunk != NULL; chunk = prev)
+    {
+      prev = chunk->prev;
+      ostk_parent_free (heap->parent_heap_id, chunk);
+    }
+  ostk_parent_free (heap->parent_heap_id, heap);
 }
 
 /*
  * db_ostk_alloc () - call allocation function for the obstack heap
- *   return: allocated memory pointer
+ *   return: allocated memory pointer, or NULL with the error set
  *   heap_id(in): memory heap identifier
  *   size(in): size to allocate
  */
 void *
 db_ostk_alloc (HL_HEAPID heap_id, size_t size)
 {
-  void *ptr = NULL;
-  if (heap_id && size > 0)
+  const size_t header_size = DB_ALIGN (sizeof (OSTK_CHUNK), OSTK_ALIGNMENT);
+  OSTK_HEAP *heap = (OSTK_HEAP *) heap_id;
+  OSTK_CHUNK *chunk;
+  size_t aligned_size, data_size;
+  char *ptr;
+
+  if (heap == NULL || size == 0)
     {
-#if !defined (CS_MODE)
-      if ((((UINTPTR) heap_id) & RTMEM_SUBHEAP_TAG_BIT) != 0)
-	{
-	  return rtmem_subheap_alloc ((rtmem_subheap_t *) (((UINTPTR) heap_id) & ~RTMEM_SUBHEAP_TAG_BIT), size);
-	}
-#endif /* !CS_MODE */
-      ptr = hl_ostk_alloc (heap_id, size);
+      return NULL;
     }
+
+  aligned_size = DB_ALIGN (size, OSTK_ALIGNMENT);
+  chunk = heap->top;
+  if (chunk == NULL || (size_t) (chunk->end - chunk->next_pos) < aligned_size)
+    {
+      data_size = MAX (aligned_size, heap->chunk_size);
+      if (aligned_size < size || data_size > SIZE_MAX - header_size)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  return NULL;
+	}
+      chunk = (OSTK_CHUNK *) ostk_parent_alloc (heap->parent_heap_id, header_size + data_size);
+      if (chunk == NULL)
+	{
+	  return NULL;
+	}
+      chunk->prev = heap->top;
+      chunk->next_pos = (char *) chunk + header_size;
+      chunk->end = chunk->next_pos + data_size;
+      heap->top = chunk;
+    }
+
+  ptr = chunk->next_pos;
+  chunk->next_pos += aligned_size;
   return ptr;
 }
-
-#if defined (ENABLE_UNUSED_FUNCTION)
-/*
- * db_ostk_free () - call free function for the ostk heap
- *   return:
- *   heap_id(in): memory heap identifier
- *   ptr(in): memory pointer to free
- */
-void
-db_ostk_free (HL_HEAPID heap_id, void *ptr)
-{
-  if (heap_id && ptr)
-    {
-      hl_ostk_free (heap_id, ptr);
-    }
-}
-#endif /* ENABLE_UNUSED_FUNCTION */
 
 #if !defined (CS_MODE)
 /*

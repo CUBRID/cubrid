@@ -6895,9 +6895,9 @@ qexec_gby_merge_free_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** list)
  * what a value holds outside the arena -- a key or an accumulator that copied a string -- is cleared one by one.
  *
  * The arena is the engine's obstack heap (db_create_ostk_heap (), memory_alloc.c): QEXEC_GBY_ARENA_BLOCK-byte
- * chunks bumped through, MAX_ALIGNMENT-aligned, all returned at destroy.  Its public API has no rewind
- * (db_ostk_free () is compiled out), so a rewind destroys the heap and the next allocation makes a new one: one
- * free and one chunk malloc per partition where an arena of its own kept its first block (CBRD-27361 review). */
+ * chunks bumped through, MAX_ALIGNMENT-aligned, all returned at destroy.  Its public API has no rewind, so a
+ * rewind destroys the heap and the next allocation makes a new one: one free and one chunk allocation per
+ * partition where an arena of its own kept its first block (CBRD-27361 review). */
 #define QEXEC_GBY_ARENA_BLOCK (1024 * 1024)
 
 typedef struct qexec_gby_arena QEXEC_GBY_ARENA;

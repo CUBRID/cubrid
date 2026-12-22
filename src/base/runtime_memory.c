@@ -18,8 +18,7 @@
 
 /*
  * runtime_memory.c - Server runtime memory allocator (extent/segment allocator,
- *                    bump subheaps, query-lifetime contexts with per-thread
- *                    shards, O(1) shard adopt, MPSC remote_free, query accounts,
+ *                    query-lifetime contexts with per-thread shards, O(1) shard adopt, MPSC remote_free, query accounts,
  *                    and two-stage hard-limit enforcement)
  */
 
@@ -169,21 +168,6 @@ struct rtmem_extent_meta
   rtmem_segment_t *segment;
   rtmem_extent_meta_t *prev;
   rtmem_extent_meta_t *next;
-};
-
-typedef struct rtmem_subheap_slab
-{
-  struct rtmem_subheap_slab *prev;
-  size_t cap;
-  size_t used;
-  char data[1];
-} rtmem_subheap_slab_t;
-
-struct rtmem_subheap
-{
-  UINTPTR owner_heap_id;
-  size_t chunk_size;
-  rtmem_subheap_slab_t *top;
 };
 
 struct alignas (64) rtmem_heap
@@ -3306,81 +3290,6 @@ rtmem_heap_alloc_internal (rtmem_heap_t * heap, size_t size)
   heap->live_chunks++;
   heap->live_bytes += taken;
   return (void *) (hdr + 1);
-}
-
-/* ==========================================================================
- * Bump-Allocated Subheap (backs obstack arenas on the caller's runtime heap)
- * ========================================================================== */
-
-rtmem_subheap_t *
-rtmem_subheap_create (size_t chunk_size)
-{
-  rtmem_heap_t *heap = rtmem_current_thread_heap ();
-  if (heap == NULL)
-    {
-      return NULL;
-    }
-  rtmem_subheap_t *sh = (rtmem_subheap_t *) rtmem_heap_alloc_internal (heap, sizeof (rtmem_subheap_t));
-  if (sh == NULL)
-    {
-      return NULL;
-    }
-  sh->owner_heap_id = (UINTPTR) heap;
-  sh->chunk_size = (chunk_size >= 4096U) ? chunk_size : 4096U;
-  sh->top = NULL;
-  return sh;
-}
-
-void *
-rtmem_subheap_alloc (rtmem_subheap_t * sh, size_t size)
-{
-  if (sh == NULL || size == 0)
-    {
-      return NULL;
-    }
-  if (__builtin_expect (size > RTMEM_MAX_ALLOC_SIZE, 0))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-      return NULL;
-    }
-  size_t aligned = rtmem_align_up (size, RTMEM_ALIGN);
-  rtmem_subheap_slab_t *top = sh->top;
-  if (__builtin_expect (top != NULL && aligned <= top->cap - top->used, 1))
-    {
-      void *p = top->data + top->used;
-      top->used += aligned;
-      return p;
-    }
-  size_t hdr_sz = rtmem_align_up (offsetof (rtmem_subheap_slab_t, data), RTMEM_ALIGN);
-  size_t cap = (aligned > sh->chunk_size) ? aligned : sh->chunk_size;
-  rtmem_subheap_slab_t *slab = (rtmem_subheap_slab_t *) rtmem_alloc (sh->owner_heap_id, hdr_sz + cap);
-  if (slab == NULL)
-    {
-      return NULL;
-    }
-  slab->prev = top;
-  slab->cap = cap;
-  slab->used = aligned;
-  sh->top = slab;
-  return slab->data;
-}
-
-void
-rtmem_subheap_destroy (rtmem_subheap_t * sh)
-{
-  if (sh == NULL)
-    {
-      return;
-    }
-  UINTPTR hid = sh->owner_heap_id;
-  rtmem_subheap_slab_t *s = sh->top;
-  while (s != NULL)
-    {
-      rtmem_subheap_slab_t *prev = s->prev;
-      (void) rtmem_free (hid, s);
-      s = prev;
-    }
-  (void) rtmem_free (hid, sh);
 }
 
 /* ==========================================================================
