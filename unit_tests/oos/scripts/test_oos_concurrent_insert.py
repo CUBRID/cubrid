@@ -42,10 +42,13 @@ def command(argv, name, output_dir, deadline, source=None):
     err_path = output_dir / (name + '.err')
     result = {'name': name, 'returncode': None, 'timed_out': False,
               'stdout': str(out_path), 'stderr': str(err_path), 'first_error': None}
+    env = os.environ.copy()
+    env['CUBRID_MSG_LANG'] = 'en_US.utf8'
     try:
         with out_path.open('wb') as out, err_path.open('wb') as err:
             process = subprocess.Popen(argv, stdin=source or subprocess.DEVNULL,
-                                       stdout=out, stderr=err, start_new_session=True)
+                                       stdout=out, stderr=err, env=env,
+                                       start_new_session=True)
             try:
                 result['returncode'] = process.wait(timeout=max(0.01, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
@@ -75,11 +78,13 @@ def field(output, name):
     return int(values[0])
 
 
-MASTER_NOT_RUNNING_RE = re.compile(
-    r'^\s*\+\+\s+cubrid\s+master\s+(?:is not running\.|\(이\)가 수행되고 있지 않습니다\.)',
+MASTER_CLEANUP_TIMEOUT = 10
+MASTER_NOT_RUNNING_RE = re.compile(r'^\s*\+\+\s+cubrid\s+master\b', re.M)
+SERVER_ENTRY_RE = re.compile(r'^\s*(?:HA-)?Server\s+(\S+)\s+\(rel\s+[^\n]*?,\s*pid\s+(\d+)\)', re.M)
+MASTER_PROCESS_ENTRY_RE = re.compile(
+    r'^\s*(?:(?:HA-)?Server|HA-copylogdb|HA-applylogdb)\s+(.+?)\s+\(rel\s+[^\n]*?,\s*pid\s+(\d+)\)',
     re.M,
 )
-SERVER_ENTRY_RE = re.compile(r'^\s*(?:HA-)?Server\s+(\S+)\s+\(rel\s+[^\n]*?,\s*pid\s+(\d+)\)', re.M)
 
 
 def master_not_running(output):
@@ -88,6 +93,10 @@ def master_not_running(output):
 
 def running_servers(output):
     return [(name, int(pid)) for name, pid in SERVER_ENTRY_RE.findall(output)]
+
+
+def running_master_processes(output):
+    return [(name, int(pid)) for name, pid in MASTER_PROCESS_ENTRY_RE.findall(output)]
 
 
 def server_pid(output, database):
@@ -307,18 +316,26 @@ def main():
             except Exception as exc:
                 failure('cleanup', str(exc), 'server absent')
             if not master_was_running:
+                master_deadline = max(cleanup_deadline, time.monotonic() + MASTER_CLEANUP_TIMEOUT)
                 try:
                     if not stopped_output:
-                        _, stopped_output = status_with_output('status-stopped-master', cleanup_deadline)
+                        _, stopped_output = status_with_output('status-stopped-master', master_deadline)
                     if not master_not_running(stopped_output) and not running_servers(stopped_output):
-                        result, _ = command(['cub_commdb', '-A'], 'stop-master', output_dir, cleanup_deadline)
-                        if failed(result):
-                            failure('cleanup', result, 'successful master stop')
-                        _, after_master_output = status_with_output('status-master-stopped', cleanup_deadline)
-                        if not master_not_running(after_master_output):
-                            failure('cleanup', after_master_output.strip(), 'master absent')
-                        else:
-                            summary['master_stopped'] = True
+                        all_result, all_output = command(
+                            ['cub_commdb', '-O'], 'status-master-processes', output_dir, master_deadline)
+                        if failed(all_result):
+                            _, recheck_output = status_with_output('status-master-recheck', master_deadline)
+                            if not master_not_running(recheck_output):
+                                failure('cleanup', all_result, 'successful master process status')
+                        elif not running_master_processes(all_output) and not all_output.strip():
+                            result, _ = command(['cub_commdb', '-A'], 'stop-master', output_dir, master_deadline)
+                            if failed(result):
+                                failure('cleanup', result, 'successful master stop')
+                            _, after_master_output = status_with_output('status-master-stopped', master_deadline)
+                            if not master_not_running(after_master_output):
+                                failure('cleanup', after_master_output.strip(), 'master absent')
+                            else:
+                                summary['master_stopped'] = True
                 except Exception as exc:
                     failure('cleanup', str(exc), 'master absent')
         try:
