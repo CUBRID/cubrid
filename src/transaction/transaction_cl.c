@@ -70,7 +70,7 @@ CUB_THREAD_LOCAL int tm_Tran_wait_msecs = TRAN_LOCK_INFINITE_WAIT;
 CUB_THREAD_LOCAL bool tm_Tran_check_interrupt = true;
 CUB_THREAD_LOCAL int tm_Tran_ID = -1;
 CUB_THREAD_LOCAL int tm_Tran_invalidate_snapshot = 1;
-CUB_THREAD_LOCAL LOCK tm_Tran_rep_read_lock = NULL_LOCK;	/* used in RR transaction locking to not lock twice. */
+CUB_THREAD_LOCAL LOCK tm_Tran_rep_read_lock = NULL_LOCK;	/* the repeatable read lock the server granted */
 /* the authorization epoch that the server last reported for this transaction's view; 0 while it has reported none */
 CUB_THREAD_LOCAL INT64 tm_Tran_auth_epoch = 0;
 /* whether this transaction changed an authorization catalog, as the server reported */
@@ -165,6 +165,7 @@ tran_cache_tran_settings (int tran_index, int lock_timeout, TRAN_ISOLATION tran_
   tm_Tran_isolation = tran_isolation;
   /* a new connection, or none: no transaction is left */
   tm_Tran_rollback_required_by = NO_ERROR;
+  tm_Tran_rep_read_lock = NULL_LOCK;
 
   /* This is a dirty, but quick, method by which we can flag that the database connection has been terminated. This
    * flag is used by the C API calls to determine if a database connection exists. */
@@ -479,13 +480,18 @@ tran_commit (bool retain_lock)
       er_stack_clearall ();
     }
 
+  /* a commit that retains its locks keeps the repeatable read lock on the server */
+  if (!retain_lock || error_code != NO_ERROR)
+    {
+      tm_Tran_rep_read_lock = NULL_LOCK;
+    }
+
   /* allow triggers AFTER the commit */
   if (error_code == NO_ERROR)
     {
       error_code = tr_check_commit_triggers (TR_TIME_AFTER);
     }
 
-  tm_Tran_rep_read_lock = NULL_LOCK;
   tm_Tran_2pc_prepared = false;
 
   tran_reset_latest_query_status ();
@@ -966,6 +972,8 @@ tran_2pc_prepare (void)
 
   /* forward the prepare to the transaction manager in the server */
   state = tran_server_2pc_prepare ();
+  /* the prepare releases the shared locks, the repeatable read lock among them */
+  tm_Tran_rep_read_lock = NULL_LOCK;
   switch (state)
     {
     case TRAN_ACTIVE:
@@ -1088,11 +1096,38 @@ tran_2pc_attach_global_tran (int gtrid)
   tm_Tran_index = new_tran_index;
   /* the server aborted the local transaction before attaching; what it must not commit went with it */
   tm_Tran_rollback_required_by = NO_ERROR;
+  tm_Tran_rep_read_lock = NULL_LOCK;
   /* the commit of the prepared transaction runs no commit trigger: they ran before its prepare */
   tr_set_commit_triggers_prepared ();
   tm_Tran_2pc_prepared = true;
 
   return NO_ERROR;
+}
+
+/*
+ * tran_2pc_resolve - cubrid killtran on a distributed (2PC) transaction
+ *
+ * return: NO_ERROR if all OK, ER_ status otherwise
+ *
+ *   op(in): LOG_2PC_RESOLVE_OP
+ *   tran_index(in), xid(in), gtrid(in), bqual(in): the target, as log_2pc_resolve () takes it
+ *
+ * NOTE: A commit or rollback of a prepared branch moves the client to the transaction index of the branch, as an
+ *       attach does (tran_2pc_attach_global_tran ()).
+ */
+int
+tran_2pc_resolve (int op, int tran_index, const struct xid_t *xid, int gtrid, int bqual)
+{
+  int new_tran_index = NULL_TRAN_INDEX;
+  int error;
+
+  error = log_2pc_resolve (op, tran_index, xid, gtrid, bqual, &new_tran_index);
+  if (new_tran_index != NULL_TRAN_INDEX)
+    {
+      tm_Tran_index = new_tran_index;
+    }
+
+  return error;
 }
 
 /*
@@ -1144,6 +1179,8 @@ tran_2pc_prepare_global_tran (int gtrid)
 
   /* Forward the prepare to commit to the transaction manager in the server */
   state = tran_server_2pc_prepare_global_tran (gtrid);
+  /* see tran_2pc_prepare () */
+  tm_Tran_rep_read_lock = NULL_LOCK;
   switch (state)
     {
     case TRAN_ACTIVE:
