@@ -432,6 +432,7 @@ static bool qo_node_using_index_forced (QO_NODE *);
 static int qo_generate_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *, int, int);
 static int qo_index_terms_first_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * terms);
 static bool qo_terms_may_wait (QO_ENV * env, BITSET * terms);
+static int qo_index_seg_terms (QO_INDEX_ENTRY * index_entry, int start_column, BITSET * seg_terms);
 static int qo_generate_loose_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *);
 static int qo_generate_sort_limit_plan (QO_ENV *, QO_INFO *, QO_PLAN *);
 static void qo_plan_add_to_free_list (QO_PLAN *, void *ignore);
@@ -768,6 +769,7 @@ qo_plan_malloc (QO_ENV * env)
   plan->use_iscan_descending = false;
   plan->need_final_sort = false;
   plan->groupby_skip_join = false;
+  plan->groupby_skip_scan = false;
   plan->limit_nljoin_guessed_card = 0.0;
   plan->limit_scan_fraction = 1.0;
   plan->limit_whole_cpu_cost = 0.0;
@@ -2579,6 +2581,7 @@ qo_top_plan_new (QO_PLAN * plan)
 	      else if (driving == plan && plan->plan_un.scan.index)
 		{
 		  plan->plan_un.scan.index->head->groupby_skip = true;
+		  plan->groupby_skip_scan = true;
 		}
 	      else if (driving != plan && driving->plan_un.scan.index)
 		{
@@ -16312,6 +16315,37 @@ qo_generate_limit_drive_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_EN
 }
 
 /*
+ * qo_index_seg_terms () - the WHERE terms a key range of the index may take, from a column on
+ *   return: the column after the last one they reach
+ *   index_entry(in):
+ *   start_column(in): the first column of the key range
+ *   seg_terms(out): the terms; they stop at the first column with no equal term, which they include
+ */
+static int
+qo_index_seg_terms (QO_INDEX_ENTRY * index_entry, int start_column, BITSET * seg_terms)
+{
+  int nsegs;
+
+  BITSET_CLEAR (*seg_terms);
+  for (nsegs = start_column; nsegs < index_entry->nsegs; nsegs++)
+    {
+      bitset_union (seg_terms, &(index_entry->seg_equal_terms[nsegs]));
+      bitset_union (seg_terms, &(index_entry->seg_other_terms[nsegs]));
+
+      if (bitset_is_empty (&(index_entry->seg_equal_terms[nsegs])))
+	{
+	  if (!bitset_is_empty (&(index_entry->seg_other_terms[nsegs])))
+	    {
+	      nsegs++;		/* include this term */
+	    }
+	  break;
+	}
+    }
+
+  return nsegs;
+}
+
+/*
  * qo_generate_index_scan () - With index information, generates index scan plan
  *   return: num of index scan plans
  *   infop(in): pointer to QO_INFO (environment info node which holds plans)
@@ -16743,30 +16777,24 @@ qo_search_planner (QO_PLANNER * planner)
 		  continue;	/* is disabled index; skip and go ahead */
 		}
 
-	      /* If the index is a candidate for index skip scan, then it will not have any terms for seg_equal or
-	       * seg_other[0], so we should skip that first column from initial checks. Set the start column to 1.
-	       */
-	      start_column = index_entry->iss_skip_cols;
+	      /* an index skip scan of the WHERE terms is one more plan on the index, made before the others so that it
+	       * keeps a tie */
+	      if (index_entry->is_iss_candidate)
+		{
+		  start_column = index_entry->iss_skip_cols;
+		  nsegs = qo_index_seg_terms (index_entry, start_column, &seg_terms);
+		  bitset_intersect (&seg_terms, &(QO_NODE_SARGS (node)));
+		  if (!bitset_is_empty (&seg_terms))
+		    {
+		      normal_index_plan_n += qo_generate_index_scan (info, node, ni_entry, start_column, nsegs);
+		    }
+		}
 
 	      /* seg_terms will contain all the indexable terms that refer segments from this node; stops at the first
 	       * one that has no equals or other terms
 	       */
-	      BITSET_CLEAR (seg_terms);
-	      for (nsegs = start_column; nsegs < index_entry->nsegs; nsegs++)
-		{
-		  bitset_union (&seg_terms, &(index_entry->seg_equal_terms[nsegs]));
-		  bitset_union (&seg_terms, &(index_entry->seg_other_terms[nsegs]));
-
-		  if (bitset_is_empty (&(index_entry->seg_equal_terms[nsegs])))
-		    {
-		      if (!bitset_is_empty (&(index_entry->seg_other_terms[nsegs])))
-			{
-			  nsegs++;	/* include this term */
-			}
-		      break;
-		    }
-		}
-
+	      start_column = 0;
+	      nsegs = qo_index_seg_terms (index_entry, start_column, &seg_terms);
 	      bitset_intersect (&seg_terms, &(QO_NODE_SARGS (node)));
 
 	      n = 0;		/* init */
@@ -16993,6 +17021,19 @@ qo_finalize_best_plan (QO_PLANNER * planner, QO_PLAN * plan)
 
       assert (driving != NULL && driving->plan_un.scan.index != NULL);
       driving->plan_un.scan.index->head->groupby_skip = true;
+    }
+  else
+    {
+      while (groupby_plan->plan_type == QO_PLANTYPE_SORT)
+	{
+	  groupby_plan = groupby_plan->plan_un.sort.subplan;
+	}
+      if (groupby_plan->plan_type == QO_PLANTYPE_SCAN && groupby_plan->plan_un.scan.index != NULL
+	  && groupby_plan->plan_un.scan.index->head->iss_eligible)
+	{
+	  /* the index skip scan and the other plans of the index share the entry, and they may read it the other way */
+	  groupby_plan->plan_un.scan.index->head->groupby_skip = groupby_plan->groupby_skip_scan;
+	}
     }
 
   if (plan->use_iscan_descending == true && qo_plan_multi_range_opt (plan) == false)
@@ -20476,8 +20517,7 @@ qo_is_full_iscan_candidate (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY * 
       return false;
     }
 
-  if (index_entryp->constraints->filter_predicate != NULL || index_entryp->constraints->func_index_info != NULL
-      || index_entryp->is_iss_candidate)
+  if (index_entryp->constraints->filter_predicate != NULL || index_entryp->constraints->func_index_info != NULL)
     {
       return false;
     }
