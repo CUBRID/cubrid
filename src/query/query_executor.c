@@ -3229,9 +3229,10 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 		  pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.non_recursive_part, is_final, false);
 		}
 	    }
-	  else if (xasl->proc.cte.non_recursive_part->status != XASL_INITIALIZED)
+	  else
 	    {
-	      /* non_recursive_part not cleared yet. Set flag to clear the values allocated at unpacking. */
+	      /* whatever its status: a subquery job leaves the part XASL_INITIALIZED with its pruned partitions and trace,
+	       * and a parallel scan worker adds the trace of its clone to a part that never ran here */
 	      pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.non_recursive_part, is_final, false);
 	    }
 	}
@@ -3251,9 +3252,8 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 		  pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.recursive_part, is_final, false);
 		}
 	    }
-	  else if (xasl->proc.cte.recursive_part->status != XASL_INITIALIZED)
+	  else
 	    {
-	      /* recursive_part not cleared yet. Set flag to clear the values allocated at unpacking. */
 	      pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.recursive_part, is_final, false);
 	    }
 	}
