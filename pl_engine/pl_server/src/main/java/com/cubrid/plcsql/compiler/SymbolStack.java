@@ -791,6 +791,11 @@ public class SymbolStack {
         }
     }
 
+    // whether the name is declared in the scope of the level, and not hidden
+    boolean isDeclaredAt(String name, int targetScopeLevel) {
+        return getDecl(name, targetScopeLevel) != null;
+    }
+
     // the declaration put to the current symbol table in the previsit, whether it is hidden or not
     Decl getPrevisitedDecl(String name) {
         return currSymbolTable.decls.get(name);

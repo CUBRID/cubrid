@@ -1262,9 +1262,12 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
             if (qualifiedId.qualSingle != null) {
 
                 String qual = Misc.getNormalizedText(qualifiedId.qualSingle);
-                if (qual.equals(unitName)) {
+                if (qual.equals(unitName)
+                        && symbolStack.isDeclaredAt(name, SymbolStack.LEVEL_MAIN + 1)) {
 
-                    // OK: this is a call to a procedure/function in the package being defined
+                    // OK: this is a call to a procedure/function in the package being defined.
+                    // If the package has no member of the name, the name is the routine of the user
+                    // named so, as in SQL (see jsp_resolve_routine () of the server)
                     return SymbolStack.LEVEL_MAIN + 1;
                 }
             } else if (qualifiedId.qualLeft != null) {

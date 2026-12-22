@@ -1149,8 +1149,8 @@ au_change_sp_owner_method (MOP obj, DB_VALUE *returnval, DB_VALUE *sp, DB_VALUE 
     {
       if (owner != NULL && DB_IS_STRING (owner) && !DB_IS_NULL (owner) && db_get_string (owner) != NULL)
 	{
-	  // the same name resolution as ALTER PROCEDURE: an ambiguous name or a package routine (whose
-	  // owner is that of its package) is refused
+	  // the same name resolution as ALTER PROCEDURE: a package routine (whose owner is that of its
+	  // package) is refused
 	  if (jsp_find_standalone_routine (db_get_string (sp), "change_sp_owner", &sp_mop) == NO_ERROR)
 	    {
 	      if ((user = au_find_user (db_get_string (owner))) != NULL
