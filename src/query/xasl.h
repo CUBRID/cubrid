@@ -1627,4 +1627,34 @@ typedef struct pred_expr_with_context PRED_EXPR_WITH_CONTEXT;
 #define XASL_CLASS_NO_TCARD -1
 #define XASL_SERIAL_OID_TCARD -2
 
+/*
+ * xasl_expr_share_spec () - the scan whose data filter the node's projection and aggregate operands may read the
+ *			     computed values of (expr_compile.h), or NULL
+ *
+ * The node's single class scan with a data filter and no scan_ptr chain: a row the projection or the aggregates see
+ * has then just passed that filter on the same thread.  Not a sequential scan that may run in parallel and hand its
+ * rows over one by one (no MERGEABLE_LIST or BUILDVALUE_OPT, px_scan_checker.cpp): its workers run the filter, and
+ * the leader that projects the rows would read slots its own filter never wrote for them.  The XASL generation, which
+ * writes the programs' images (xts_save_xasl_node ()), and the server, which binds them (qexec_set_expr_share_spec ()),
+ * both ask here, over flags set when the XASL was generated.
+ */
+static inline ACCESS_SPEC_TYPE *
+xasl_expr_share_spec (const XASL_NODE * xasl)
+{
+  ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+
+  if (spec == NULL || spec->next != NULL || xasl->scan_ptr != NULL || spec->type != TARGET_CLASS
+      || spec->where_pred == NULL)
+    {
+      return NULL;
+    }
+  if (spec->access == ACCESS_METHOD_SEQUENTIAL && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
+      && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST)
+      && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT))
+    {
+      return NULL;
+    }
+  return spec;
+}
+
 #endif /* _XASL_H_ */
