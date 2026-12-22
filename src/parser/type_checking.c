@@ -276,6 +276,8 @@ static PT_TYPE_ENUM pt_get_common_datetime_type (PARSER_CONTEXT * parser, PT_TYP
 						 PT_TYPE_ENUM arg1_type, PT_TYPE_ENUM arg2_type, PT_NODE * arg1,
 						 PT_NODE * arg2);
 static int pt_character_length_for_node (PT_NODE * node, const PT_TYPE_ENUM coerce_type);
+static int pt_evaluate_length_as_varchar (PARSER_CONTEXT * parser, PT_OP_TYPE op, DB_VALUE * arg,
+					  PT_NODE * arg_node, DB_VALUE * result);
 static PT_NODE *pt_wrap_expr_w_exp_dom_cast (PARSER_CONTEXT * parser, PT_NODE * expr);
 static bool pt_is_op_with_forced_common_type (PT_OP_TYPE op);
 static bool pt_check_const_fold_op_w_args (PT_OP_TYPE op, DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE * arg3,
@@ -14294,6 +14296,41 @@ pt_evaluate_seeded_rand (PARSER_CONTEXT * parser, PT_NODE * expr, int seed, bool
 }
 
 /*
+ * pt_evaluate_length_as_varchar () - OCTET_LENGTH or BIT_LENGTH of a late-bind argument value that is not a string
+ *   return: 1 if evaluated, 0 on error
+ *   parser(in): parser context
+ *   op(in): PT_OCTET_LENGTH or PT_BIT_LENGTH
+ *   arg(in): the argument value (a session or host variable whose node is PT_TYPE_MAYBE)
+ *   arg_node(in): the argument node, for the error message
+ *   result(out): the length
+ *
+ *  Note: the server casts such a value (a number, for example) to VARCHAR and measures the string.
+ */
+static int
+pt_evaluate_length_as_varchar (PARSER_CONTEXT * parser, PT_OP_TYPE op, DB_VALUE * arg, PT_NODE * arg_node,
+			       DB_VALUE * result)
+{
+  DB_VALUE str_val;
+  int size;
+
+  assert (op == PT_OCTET_LENGTH || op == PT_BIT_LENGTH);
+
+  db_make_null (&str_val);
+  if (tp_value_cast (arg, &str_val, tp_domain_resolve_default (DB_TYPE_VARCHAR), false) != DOMAIN_COMPATIBLE)
+    {
+      PT_ERRORmf2 (parser, arg_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
+		   pt_short_print (parser, arg_node), pt_show_type_enum (PT_TYPE_VARCHAR));
+      pr_clear_value (&str_val);
+      return 0;
+    }
+
+  size = db_get_string_size (&str_val);
+  db_make_int (result, (op == PT_BIT_LENGTH) ? 8 * size : size);
+  pr_clear_value (&str_val);
+  return 1;
+}
+
+/*
  * pt_evaluate_db_value_expr () - apply op to db_value opds & place it in result
  *   return: 1 if evaluation succeeded, 0 otherwise
  *   parser(in): handle to the parser context
@@ -14318,6 +14355,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
   DB_TYPE typ;
   DB_TYPE typ1, typ2;
   PT_TYPE_ENUM rTyp;
+  PT_TYPE_ENUM arg1_type;
   int cmp;
   DB_VALUE_COMPARE_RESULT cmp_result;
   DB_VALUE_COMPARE_RESULT cmp_result2;
@@ -17342,39 +17380,71 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_LEAST:
-      error = db_least_or_greatest (arg1, arg2, result, true);
-      if (error != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  PT_ERRORc (parser, o1, er_msg ());
-	  return 0;
-	}
-
-      if (tp_value_cast (result, result, domain, true) != DOMAIN_COMPATIBLE)
-	{
-	  PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-		       pt_short_print (parser, o2), pt_show_type_enum (rTyp));
-	  return 0;
-	}
-
-      return 1;
-
     case PT_GREATEST:
-      error = db_least_or_greatest (arg1, arg2, result, false);
-      if (error != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  PT_ERRORc (parser, o1, er_msg ());
-	  return 0;
-	}
+      {
+	TP_DOMAIN *target_domain = domain;
+	DB_VALUE cast_arg1, cast_arg2;
+	DB_VALUE *cmp_arg1 = arg1, *cmp_arg2 = arg2;
 
-      if (tp_value_cast (result, result, domain, true) != DOMAIN_COMPATIBLE)
-	{
-	  PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-		       pt_short_print (parser, o2), pt_show_type_enum (rTyp));
-	  return 0;
-	}
+	db_make_null (&cast_arg1);
+	db_make_null (&cast_arg2);
 
+	if (typ == DB_TYPE_VARIABLE)
+	  {
+	    /* LEAST and GREATEST are late-bind operators: with a session or host variable argument, type checking
+	     * leaves the result type to the values. As the server does (domain_resolve_common_value ()), cast both
+	     * values to their common domain, then compare them. */
+	    TP_DOMAIN *arg1_domain, *arg2_domain;
+	    TP_DOMAIN tmp_arg1_domain, tmp_arg2_domain;
+
+	    arg1_domain = tp_domain_resolve_value (arg1, &tmp_arg1_domain);
+	    arg2_domain = tp_domain_resolve_value (arg2, &tmp_arg2_domain);
+	    if (arg1_domain == NULL || arg2_domain == NULL)
+	      {
+		return 0;
+	      }
+
+	    target_domain = tp_infer_common_domain (arg1_domain, arg2_domain);
+	    rTyp = pt_db_to_type_enum (TP_DOMAIN_TYPE (target_domain));
+
+	    if (tp_value_cast (arg1, &cast_arg1, target_domain, false) != DOMAIN_COMPATIBLE)
+	      {
+		PT_ERRORmf2 (parser, o1, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
+			     pt_short_print (parser, o1), pt_show_type_enum (rTyp));
+		pr_clear_value (&cast_arg1);
+		return 0;
+	      }
+
+	    if (tp_value_cast (arg2, &cast_arg2, target_domain, false) != DOMAIN_COMPATIBLE)
+	      {
+		PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
+			     pt_short_print (parser, o2), pt_show_type_enum (rTyp));
+		pr_clear_value (&cast_arg1);
+		pr_clear_value (&cast_arg2);
+		return 0;
+	      }
+
+	    cmp_arg1 = &cast_arg1;
+	    cmp_arg2 = &cast_arg2;
+	  }
+
+	error = db_least_or_greatest (cmp_arg1, cmp_arg2, result, op == PT_LEAST);
+	pr_clear_value (&cast_arg1);
+	pr_clear_value (&cast_arg2);
+	if (error != NO_ERROR)
+	  {
+	    ASSERT_ERROR ();
+	    PT_ERRORc (parser, o1, er_msg ());
+	    return 0;
+	  }
+
+	if (tp_value_cast (result, result, target_domain, true) != DOMAIN_COMPATIBLE)
+	  {
+	    PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
+			 pt_short_print (parser, o2), pt_show_type_enum (rTyp));
+	    return 0;
+	  }
+      }
       return 1;
 
     case PT_POSITION:
@@ -17492,15 +17562,26 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_OCTET_LENGTH:
-      if (o1->type_enum == PT_TYPE_NA || o1->type_enum == PT_TYPE_NULL)
+      /* a late-bind operator: with a session or host variable argument, the argument node is PT_TYPE_MAYBE, so take
+       * the type of the argument value; the server measures a value that is not a string as VARCHAR */
+      arg1_type = o1->type_enum;
+      if (arg1_type == PT_TYPE_MAYBE)
+	{
+	  arg1_type = (typ1 == DB_TYPE_NULL) ? PT_TYPE_NULL : pt_db_to_type_enum (typ1);
+	  if (arg1_type != PT_TYPE_NULL && !PT_IS_STRING_TYPE (arg1_type))
+	    {
+	      return pt_evaluate_length_as_varchar (parser, op, arg1, o1, result);
+	    }
+	}
+      if (arg1_type == PT_TYPE_NA || arg1_type == PT_TYPE_NULL)
 	{
 	  db_make_null (result);
 	  return 1;
 	}
 
-      if (!PT_IS_STRING_TYPE (o1->type_enum))
+      if (!PT_IS_STRING_TYPE (arg1_type))
 	{
-	  if (o1->type_enum == PT_TYPE_BFILE)
+	  if (arg1_type == PT_TYPE_BFILE)
 	    {
 	      DB_VALUE tval;
 
@@ -17525,15 +17606,24 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
       return 1;
 
     case PT_BIT_LENGTH:
-      if (o1->type_enum == PT_TYPE_NA || o1->type_enum == PT_TYPE_NULL)
+      arg1_type = o1->type_enum;
+      if (arg1_type == PT_TYPE_MAYBE)
+	{
+	  arg1_type = (typ1 == DB_TYPE_NULL) ? PT_TYPE_NULL : pt_db_to_type_enum (typ1);
+	  if (arg1_type != PT_TYPE_NULL && !PT_IS_STRING_TYPE (arg1_type))
+	    {
+	      return pt_evaluate_length_as_varchar (parser, op, arg1, o1, result);
+	    }
+	}
+      if (arg1_type == PT_TYPE_NA || arg1_type == PT_TYPE_NULL)
 	{
 	  db_make_null (result);
 	  return 1;
 	}
 
-      if (!PT_IS_STRING_TYPE (o1->type_enum))
+      if (!PT_IS_STRING_TYPE (arg1_type))
 	{
-	  if (o1->type_enum == PT_TYPE_BFILE)
+	  if (arg1_type == PT_TYPE_BFILE)
 	    {
 	      DB_VALUE tval;
 	      int len = 0;
@@ -17557,7 +17647,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  return 0;
 	}
 
-      if (PT_IS_CHAR_STRING_TYPE (o1->type_enum))
+      if (PT_IS_CHAR_STRING_TYPE (arg1_type))
 	{
 	  db_make_int (result, 8 * db_get_string_size (arg1));
 	}
