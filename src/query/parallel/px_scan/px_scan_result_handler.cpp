@@ -1700,14 +1700,15 @@ namespace parallel_scan
 		    return false;
 		  }
 		type_list.domp[0] = qdata_aggregate_list_domain (tl_vd, agg_node);
-		agg_node->list_id = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
+		QFILE_LIST_ID *opened = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
 		db_private_free_and_init (thread_p, type_list.domp);
-		if (agg_node->list_id == nullptr)
+		if (opened == nullptr)
 		  {
 		    m_err_messages_p->move_top_error_message_to_this ();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		    return false;
 		  }
+		agg_node->list_id = opened;
 		return true;
 	      }
 	  }
@@ -1726,14 +1727,15 @@ namespace parallel_scan
 	      }
 	    /* the list domain the setup chose */
 	    type_list.domp[0] = qdata_aggregate_list_domain (tl_vd, agg_node);
-	    agg_node->list_id = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
+	    QFILE_LIST_ID *opened = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
 	    db_private_free_and_init (thread_p, type_list.domp);
-	    if (agg_node->list_id == nullptr)
+	    if (opened == nullptr)
 	      {
 		m_err_messages_p->move_top_error_message_to_this ();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		return false;
 	      }
+	    agg_node->list_id = opened;
 	    return true;
 	  }
 	else if constexpr (F == PT_GROUP_CONCAT)
@@ -1752,14 +1754,15 @@ namespace parallel_scan
 		    return false;
 		  }
 		type_list.domp[0] = agg_node->operands->value.domain;
-		agg_node->list_id = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
+		QFILE_LIST_ID *opened = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
 		db_private_free_and_init (thread_p, type_list.domp);
-		if (agg_node->list_id == nullptr)
+		if (opened == nullptr)
 		  {
 		    m_err_messages_p->move_top_error_message_to_this ();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		    return false;
 		  }
+		agg_node->list_id = opened;
 		return true;
 	      }
 	    agg_node->accumulator.curr_cnt = 0;

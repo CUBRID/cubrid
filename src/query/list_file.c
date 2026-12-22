@@ -1114,6 +1114,7 @@ qfile_finalize (void)
  *	 'sort_list_p' input argument (if not null), or created if the
  *	 QFILE_FLAG_DISTINCT flag is specified; if neither QFILE_FLAG_DISTINCT
  *	 or 'sort_list_p' are supplied, no SORT_LIST is associated.
+ *	 NULL is returned on failure; 'existing_list_id' is then left empty and stays the caller's.
  *
  */
 QFILE_LIST_ID *
@@ -1163,11 +1164,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 
   if (list_id_p->tfile_vfid == NULL)
     {
-      if (existing_list_id == NULL)
-	{
-	  free_and_init (list_id_p);
-	}
-      return NULL;
+      goto exit_on_error;
     }
 
   VFID_COPY (&(list_id_p->temp_vfid), &(list_id_p->tfile_vfid->temp_vfid));
@@ -1177,11 +1174,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 			     QFILE_IS_FLAG_SET (flag, QFILE_FLAG_BACKWARD) ? QFILE_TUPLE_HDR_SIZE_BACKWARD
 			     : QFILE_TUPLE_HDR_SIZE_FORWARD) != NO_ERROR)
     {
-      if (existing_list_id == NULL)
-	{
-	  free_and_init (list_id_p);
-	}
-      return NULL;
+      goto exit_on_error;
     }
 
   if (list_id_p->type_list.type_cnt != 0)
@@ -1200,11 +1193,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 	  if (dest_sort_list_p == NULL)
 	    {
 	      free_and_init (list_id_p->type_list.domp);
-	      if (existing_list_id == NULL)
-		{
-		  free_and_init (list_id_p);
-		}
-	      return NULL;
+	      goto exit_on_error;
 	    }
 
 	  for (i = 0, list_id_p->sort_list = dest_sort_list_p; i < len; i++, dest_sort_list_p = dest_sort_list_p->next)
@@ -1225,11 +1214,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 	  if (dest_sort_list_p == NULL)
 	    {
 	      free_and_init (list_id_p->type_list.domp);
-	      if (existing_list_id == NULL)
-		{
-		  free_and_init (list_id_p);
-		}
-	      return NULL;
+	      goto exit_on_error;
 	    }
 
 	  for (src_sort_list_p = sort_list_p, list_id_p->sort_list = dest_sort_list_p; src_sort_list_p;
@@ -1251,6 +1236,18 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
   qfile_update_qlist_count (thread_p, list_id_p, 1);
 
   return list_id_p;
+
+exit_on_error:
+  if (existing_list_id == NULL)
+    {
+      free (list_id_p);
+    }
+  else
+    {
+      /* the caller keeps it, and the next execution of the same plan opens it again */
+      QFILE_CLEAR_LIST_ID (existing_list_id);
+    }
+  return NULL;
 }
 
 /*

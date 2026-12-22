@@ -26648,8 +26648,7 @@ qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xas
 
 	    QFILE_SET_FLAG (ls_flag, QFILE_FLAG_ALL);
 	    QFILE_SET_FLAG (ls_flag, XASL_LIST_BACKWARD_FLAG (xasl));
-	    xasl->list_id = qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, ls_flag, xasl->list_id);
-	    if (xasl->list_id == NULL)
+	    if (qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, ls_flag, xasl->list_id) == NULL)
 	      {
 		if (type_list.domp)
 		  {
@@ -26710,10 +26709,8 @@ qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xas
 		QFILE_SET_FLAG (ls_flag, QFILE_FLAG_RESULT_FILE);
 	      }
 
-	    xasl->list_id =
-	      qfile_open_list (thread_p, &type_list, xasl->after_iscan_list, xasl_state->query_id, ls_flag,
-			       xasl->list_id);
-	    if (xasl->list_id == NULL)
+	    if (qfile_open_list (thread_p, &type_list, xasl->after_iscan_list, xasl_state->query_id, ls_flag,
+				 xasl->list_id) == NULL)
 	      {
 		if (type_list.domp)
 		  {
@@ -26752,8 +26749,7 @@ qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xas
 
 	    QFILE_SET_FLAG (ls_flag, QFILE_FLAG_ALL);
 	    QFILE_SET_FLAG (ls_flag, XASL_LIST_BACKWARD_FLAG (xasl));
-	    xasl->list_id = qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, ls_flag, xasl->list_id);
-	    if (xasl->list_id == NULL)
+	    if (qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, ls_flag, xasl->list_id) == NULL)
 	      {
 		if (type_list.domp)
 		  {
@@ -30278,10 +30274,8 @@ qexec_execute_connect_by (THREAD_ENTRY * thread_p, XASL_NODE * xasl, bool fixed,
 	  /* close current list and start a new one */
 	  qfile_close_scan (thread_p, isidp->indx_cov.lsid);
 	  qfile_destroy_list (thread_p, isidp->indx_cov.list_id);
-	  isidp->indx_cov.list_id =
-	    qfile_open_list (thread_p, isidp->indx_cov.type_list, NULL, isidp->indx_cov.query_id, 0,
-			     isidp->indx_cov.list_id);
-	  if (isidp->indx_cov.list_id == NULL)
+	  if (qfile_open_list (thread_p, isidp->indx_cov.type_list, NULL, isidp->indx_cov.query_id, 0,
+			       isidp->indx_cov.list_id) == NULL)
 	    {
 	      GOTO_EXIT_ON_ERROR;
 	    }
@@ -36511,6 +36505,10 @@ qexec_initialize_analytic_function_state (THREAD_ENTRY * thread_p, ANALYTIC_FUNC
 	qfile_open_list (thread_p, &group_type_list, NULL, xasl_state->query_id, QFILE_FLAG_BACKWARD, NULL);
 
       db_private_free_and_init (thread_p, group_type_list.domp);
+      if (func_state->group_list_id == NULL)
+	{
+	  return ER_FAILED;
+	}
 
       /* initialize group value listfile */
       value_type_list.type_cnt = 2;
@@ -36527,6 +36525,10 @@ qexec_initialize_analytic_function_state (THREAD_ENTRY * thread_p, ANALYTIC_FUNC
 	qfile_open_list (thread_p, &value_type_list, NULL, xasl_state->query_id, QFILE_FLAG_BACKWARD, NULL);
 
       db_private_free_and_init (thread_p, value_type_list.domp);
+      if (func_state->value_list_id == NULL)
+	{
+	  return ER_FAILED;
+	}
 
       func_state->group_list_id->tpl_descr.f_cnt = 2;
       if (qfile_tpl_descr_alloc_values (&func_state->group_list_id->tpl_descr, 2) != NO_ERROR)
@@ -37881,6 +37883,12 @@ qexec_clear_analytic_function_state (THREAD_ENTRY * thread_p, ANALYTIC_FUNCTION_
 {
   assert (func_state != NULL);
 
+  if (func_state->func_p == NULL)
+    {
+      /* a function before this one failed to initialize */
+      return;
+    }
+
   /* clear db_values */
   pr_clear_value (func_state->func_p->value);
   pr_clear_value (&func_state->stream_value);
@@ -37900,10 +37908,8 @@ qexec_clear_analytic_function_state (THREAD_ENTRY * thread_p, ANALYTIC_FUNCTION_
   qfile_close_list (thread_p, func_state->value_list_id);
   qfile_destroy_list (thread_p, func_state->group_list_id);
   qfile_destroy_list (thread_p, func_state->value_list_id);
-  qfile_free_list_id (func_state->group_list_id);
-  qfile_free_list_id (func_state->value_list_id);
-  func_state->group_list_id = NULL;
-  func_state->value_list_id = NULL;
+  QFILE_FREE_AND_INIT_LIST_ID (func_state->group_list_id);
+  QFILE_FREE_AND_INIT_LIST_ID (func_state->value_list_id);
 }
 
 /*
@@ -43224,11 +43230,19 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   /* create sort key (the real keys are set by qexec_initialize_groupby_state) */
   qfile_init_empty_sort_key_info (&proc->agg_hash_context->sort_key);
 
+  /* initialize scan; this way we can call qfile_close_scan on an unopened scan without repercussions */
+  proc->agg_hash_context->part_scan_id.status = S_CLOSED;
+
   /* create list files */
   proc->agg_hash_context->part_list_id =
     qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, open_list_flag, NULL);
   proc->agg_hash_context->sorted_part_list_id =
     qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, 0, NULL);
+  db_private_free (thread_p, type_list.domp);
+  if (proc->agg_hash_context->part_list_id == NULL || proc->agg_hash_context->sorted_part_list_id == NULL)
+    {
+      goto exit_on_error;
+    }
 
   /* create tuple descriptor (f_valp / f_len) for partial list files */
   proc->agg_hash_context->part_list_id->tpl_descr.f_cnt = type_list.type_cnt;
@@ -43243,11 +43257,6 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
     {
       goto exit_on_error;
     }
-  /* initialize scan; this way we can call qfile_close_scan on an unopened scan without repercussions */
-  proc->agg_hash_context->part_scan_id.status = S_CLOSED;
-
-  /* free memory */
-  db_private_free (thread_p, type_list.domp);
 
   /*
    * create hash table

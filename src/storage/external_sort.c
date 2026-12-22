@@ -8506,7 +8506,8 @@ sort_put_result_for_parallel (cubthread::entry & thread_ref, SORT_PARAM * sort_p
     }
 
   /* write last temp file */
-  if (sort_put_result_from_tmpfile (thread_p, sort_param, sort_param->file_contents[0].start_index) != NO_ERROR)
+  if ((sort_info_p != NULL && sort_info_p->output_file == NULL)
+      || sort_put_result_from_tmpfile (thread_p, sort_param, sort_param->file_contents[0].start_index) != NO_ERROR)
     {
       px_status = PX_ERR_FAILED;
     }
