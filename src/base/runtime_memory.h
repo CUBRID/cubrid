@@ -85,7 +85,7 @@ typedef rtmem_query_account_t workmem_query_account_t;
 
 typedef struct rtmem_pending_kill
 {
-  int tran_index;
+  int tran_index;		/* < 0: no connection held the session when it was chosen */
   uint32_t session_id;
 } rtmem_pending_kill_t;
 
@@ -182,6 +182,7 @@ extern rtmem_query_account_t *rtmem_session_account_create (int tran_index, uint
 extern void rtmem_session_account_set_tran (rtmem_query_account_t * acc, int tran_index);
 extern uint32_t rtmem_session_account_get_tran_tag (const rtmem_query_account_t * acc);
 extern void rtmem_session_account_clear_tran_if (rtmem_query_account_t * acc, uint32_t expected_tag);
+extern void rtmem_session_account_cancel_kill (rtmem_query_account_t * acc);
 extern void rtmem_session_account_destroy (rtmem_query_account_t * acc);
 extern size_t rtmem_account_get_used_bytes (const rtmem_query_account_t * acc);
 extern void rtmem_account_ref (rtmem_query_account_t * acc);

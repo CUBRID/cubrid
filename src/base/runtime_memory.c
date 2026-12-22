@@ -744,6 +744,20 @@ rtmem_session_account_clear_tran_if (rtmem_query_account_t * acc, uint32_t expec
     }
 }
 
+/* Take back a queued kill: the session is ranked as a connected one from the next scan, with a new grace period. */
+void
+rtmem_session_account_cancel_kill (rtmem_query_account_t * acc)
+{
+  if (acc != NULL)
+    {
+      rtmem_accounts_line *bucket = &g_rtmem_accounts[acc->active - 1U];
+      pthread_mutex_lock (&bucket->lock);
+      __atomic_fetch_and (&acc->flags, ~RTMEM_ACC_FLAG_KILLED, __ATOMIC_RELEASE);
+      acc->abort_since_sec = 0U;
+      pthread_mutex_unlock (&bucket->lock);
+    }
+}
+
 static inline void
 rtmem_account_bind_ref (rtmem_query_account_t * acc)
 {
@@ -1389,6 +1403,7 @@ typedef struct rtmem_scan_session
   uint8_t caller_match;
   uint8_t already_killed;
   uint8_t eligible;
+  uint8_t detached;
   uint8_t selected;
   uint8_t ineligible_top;
 } rtmem_scan_session_t;
@@ -1447,6 +1462,10 @@ rtmem_account_key (const rtmem_query_account_t * acc, int tran_index, uint8_t * 
 static bool
 rtmem_session_beats (const rtmem_scan_session_t * a, const rtmem_scan_session_t * b)
 {
+  if (a->detached != b->detached)
+    {
+      return a->detached != 0U;
+    }
   if (a->untunable != b->untunable)
     {
       return a->untunable > b->untunable;
@@ -1645,6 +1664,8 @@ rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
       bool elig = (eligible_cb != NULL) ? eligible_cb (sess[i].tran_index, sess[i].session_id)
 	: (sess[i].tran_index != 0);
       sess[i].eligible = elig ? 1U : 0U;
+      /* The last detach clears tran_tag; ref_count is not read, the caller may hold the session mutex. */
+      sess[i].detached = (sess[i].key_kind == 0U && sess[i].tran_index < 0 && sess[i].call_bytes == 0) ? 1U : 0U;
       /* Include ineligible top holders in ranking so they shield smaller normal sessions. */
       if (sess[i].untunable > 0 && (sess[i].untunable + sess[i].tunable) > RTMEM_MIN_REQ_BYTES)
 	{
@@ -1665,8 +1686,9 @@ rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
       for (size_t c = 0; c < num_candidates && covered <= remaining_excess; c++)
 	{
 	  rtmem_scan_session_t *sv = &sess[order[c]];
-	  /* Active query bytes reclaim directly; idle session memory is discounted to 1/8. */
-	  covered += sv->call_bytes + (sv->idle_bytes >> 3);
+	  /* Active query bytes reclaim directly, and so does a session no connection holds; the idle memory of a connected
+	   * session is discounted to 1/8. */
+	  covered += sv->call_bytes + (sv->detached ? sv->idle_bytes : (sv->idle_bytes >> 3));
 	  if (sv->eligible)
 	    {
 	      sv->selected = 1U;

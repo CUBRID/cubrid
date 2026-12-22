@@ -711,12 +711,19 @@ session_kill_for_rtmem_limit (THREAD_ENTRY * thread_p, const rtmem_pending_kill_
 	      pthread_mutex_unlock (&session_p->mutex);
 	      return;
 	    }
+	  bool was_attached = (ATOMIC_INC_32 (&session_p->ref_count, 0) > 0);
+	  if (was_attached && tran_index < 0)
+	    {
+	      /* Chosen because no connection held it, but its client came back in the meantime. */
+	      rtmem_session_account_cancel_kill (session_p->rtmem_account);
+	      pthread_mutex_unlock (&session_p->mutex);
+	      return;
+	    }
 	  if (!session_p->force_destroy)
 	    {
 	      session_p->force_destroy = true;
 	      __atomic_fetch_add (&g_session_force_destroy_pending, 1U, __ATOMIC_RELEASE);
 	    }
-	  bool was_attached = (ATOMIC_INC_32 (&session_p->ref_count, 0) > 0);
 	  pthread_mutex_unlock (&session_p->mutex);
 
 	  /* Match only the connection still attached to this session_id; interrupt happens inside the conn lock. */
