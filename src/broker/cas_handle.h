@@ -173,6 +173,7 @@ struct t_srv_handle
 
   /* CGW fields */
   void *cgw_hstmt;
+  void *cgw_bind_list;		/* values bound to cgw_hstmt (ODBC_BIND_INFO array, num_markers entries), malloc'd */
   void *cgw_col_binding;
   void *cgw_col_binding_buff;
   void *cgw_schema_info;	/* gateway schema_info rows (T_CGW_SCHEMA_ATTR array), malloc'd */
