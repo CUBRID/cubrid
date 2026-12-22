@@ -205,12 +205,26 @@ server_monitor::revive_server (const std::string &server_name, int pid)
 
       if (quick_revive_count < SERVER_MONITOR_MAX_QUICK_REVIVE_FAILURES)
 	{
-	  out_pid = try_revive_server (entry->second.get_exec_path(), entry->second.get_argv());
+	  bool exec_failed = false;
+	  out_pid = try_revive_server (entry->second.get_exec_path (), entry->second.get_argv (), exec_failed);
 	  if (out_pid == -1)
 	    {
-	      er_log_debug (ARG_FILE_LINE,
-			    "[Server Monitor] [%s] Failed to fork server process. Server monitor try to revive server again.",
-			    entry->first.c_str());
+	      if (exec_failed)
+		{
+		  /* A child process was forked and failed execv synchronously; count it as a quick failure
+		   * just like a forked child that exited before registering. */
+		  entry->second.set_last_revived_time (std::chrono::steady_clock::now ());
+		  entry->second.set_quick_revive_count (quick_revive_count);
+		  er_log_debug (ARG_FILE_LINE,
+				"[Server Monitor] [%s] Failed to exec server process. Server monitor try to revive server again.",
+				entry->first.c_str ());
+		}
+	      else
+		{
+		  er_log_debug (ARG_FILE_LINE,
+				"[Server Monitor] [%s] Failed to fork server process. Server monitor try to revive server again.",
+				entry->first.c_str ());
+		}
 	      // Exec/setup failures are now reported synchronously. Pace them
 	      // like registration checks instead of spinning through relays.
 	      std::this_thread::sleep_for (std::chrono::seconds (SERVER_MONITOR_CONFIRM_REVIVE_INTERVAL_IN_SECS));
@@ -303,14 +317,16 @@ server_monitor::check_server_revived (const std::string &server_name, int pid)
 }
 
 int
-server_monitor::try_revive_server (const std::string &exec_path, char *const *argv)
+server_monitor::try_revive_server (const std::string &exec_path, char *const *argv, bool &exec_failed)
 {
+  exec_failed = false;
   char relay[PATH_MAX], console[PATH_MAX];
   envvar_bindir_file (relay, sizeof (relay), "cub_console");
   envvar_logdir_file (console, sizeof (console), "server-console.log");
   background_process process;
   if (background_process_start (exec_path.c_str (), argv, relay, console, process) != 0)
     {
+      exec_failed = process.exec_failed;
       return -1;
     }
   // There is no CLI collector for automatic recovery. End the attempt channel
