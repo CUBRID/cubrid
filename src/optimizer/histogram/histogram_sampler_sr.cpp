@@ -29,10 +29,15 @@
 #include "histogram_sampler_sr.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+#if !defined (WINDOWS)
+#include <sys/mman.h>
+#endif /* !WINDOWS */
 
 #include "dbtype.h"
 #include "error_manager.h"
@@ -73,8 +78,7 @@
 #define HISTOGRAM_MAX_SAMPLE_ROWS 300000
 #define HISTOGRAM_COLLECT_MEM_BUDGET (256LL * 1024 * 1024)	/* cap for HLLs + reservoirs across all workers */
 #define HISTOGRAM_SAMPLE_ELEM_BYTES 32	/* reservoir bytes per kept numeric value (8B payload + bookkeeping) */
-/* A kept string value costs the std::string object itself (32B on libstdc++) plus a heap
- * allocation for anything beyond SSO; budgeting strings at the numeric rate understated a
+/* A kept string value costs its view (16B) plus its bytes; budgeting strings at the numeric rate understated a
  * 200B varchar column by 6x+ and let wide varchar tables blow through the memory budget. */
 #define HISTOGRAM_SAMPLE_STR_ELEM_BYTES 160
 
@@ -554,10 +558,147 @@ namespace
     return true;
   }
 
+  /* The reservoir of one column; the values of a string column are views of bytes kept here.
+   *
+   * The scan workers keep the values and another thread frees them. Allocated one by one they would stay in the malloc
+   * arenas of the workers after every collection, so the bytes come in blocks mapped from the system, which are unmapped
+   * with the sample. They do not count toward runtime_memory_limit: the sample of a wide table can be larger than the
+   * limit, and UPDATE STATISTICS must not fail for it. */
+  template <typename T>
+  class sample_reservoir : public cubsampling::reservoir_sampler<T>
+  {
+    public:
+      using cubsampling::reservoir_sampler<T>::reservoir_sampler;
+
+      void take_bytes (sample_reservoir &)
+      {
+      }
+  };
+
+  template <>
+  class sample_reservoir<std::string_view> : public cubsampling::reservoir_sampler<std::string_view>
+  {
+    public:
+      using cubsampling::reservoir_sampler<std::string_view>::reservoir_sampler;
+
+      sample_reservoir (const sample_reservoir &) = delete;
+      sample_reservoir &operator= (const sample_reservoir &) = delete;
+
+      ~sample_reservoir ()
+      {
+	unmap_blocks (m_blocks);
+      }
+
+      /* copy the value and write it to the slot returned by consider () */
+      void store (int slot, std::string_view value)
+      {
+	if (static_cast<std::size_t> (slot) < size ())
+	  {
+	    m_live_bytes -= samples ()[slot].size ();
+	    samples ()[slot] = std::string_view ();
+	    if (m_kept_bytes > 2 * m_live_bytes + BLOCK_SIZE)
+	      {
+		drop_replaced ();
+	      }
+	  }
+	reservoir_sampler::store (slot, keep (value));
+	m_live_bytes += value.size ();
+      }
+
+      /* take over the bytes behind the values of another reservoir of the column */
+      void take_bytes (sample_reservoir &other)
+      {
+	m_blocks.insert (m_blocks.end (), other.m_blocks.begin (), other.m_blocks.end ());
+	other.m_blocks.clear ();
+	other.m_free_bytes = 0;
+	m_free_bytes = 0;	/* the last block is no longer the one being filled */
+      }
+
+    private:
+      static constexpr std::size_t BLOCK_SIZE = 256 * 1024;
+
+      std::vector<std::pair<char *, std::size_t>> m_blocks;	/* address, size */
+      char *m_free = NULL;		/* unused rest of the last block */
+      std::size_t m_free_bytes = 0;
+      std::size_t m_kept_bytes = 0;	/* bytes copied into the blocks */
+      std::size_t m_live_bytes = 0;	/* bytes of the values still in the sample */
+
+      static void unmap_blocks (std::vector<std::pair<char *, std::size_t>> &blocks)
+      {
+	for (const auto &block : blocks)
+	  {
+#if !defined (WINDOWS)
+	    (void) munmap (block.first, block.second);
+#else
+	    free (block.first);
+#endif
+	  }
+	blocks.clear ();
+      }
+
+      std::string_view keep (std::string_view value)
+      {
+	if (value.size () > m_free_bytes)
+	  {
+	    const std::size_t size = std::max (value.size (), BLOCK_SIZE);
+	    m_blocks.emplace_back ((char *) NULL, size);	/* first, so that no block is lost when the list cannot grow */
+#if !defined (WINDOWS)
+	    void *block = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	    if (block == MAP_FAILED)
+	      {
+		m_blocks.pop_back ();
+		throw std::bad_alloc ();
+	      }
+#else
+	    void *block = malloc (size);
+	    if (block == NULL)
+	      {
+		m_blocks.pop_back ();
+		throw std::bad_alloc ();
+	      }
+#endif
+	    m_free = m_blocks.back ().first = (char *) block;
+	    m_free_bytes = size;
+	  }
+	if (value.empty ())
+	  {
+	    return std::string_view ();
+	  }
+	std::memcpy (m_free, value.data (), value.size ());
+	const std::string_view kept (m_free, value.size ());
+	m_free += value.size ();
+	m_free_bytes -= value.size ();
+	m_kept_bytes += value.size ();
+	return kept;
+      }
+
+      /* copy the values still in the sample to new blocks: a value replaced in the sample leaves its bytes behind */
+      void drop_replaced ()
+      {
+	std::vector<std::pair<char *, std::size_t>> old_blocks;
+	old_blocks.swap (m_blocks);
+	m_free_bytes = 0;
+	m_kept_bytes = 0;
+	try
+	  {
+	    for (std::string_view &value : samples ())
+	      {
+		value = keep (value);
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    unmap_blocks (old_blocks);	/* the caller gives the sample up */
+	    throw;
+	  }
+	unmap_blocks (old_blocks);
+      }
+  };
+
   /* Offer the target attribute's value to the matching reservoir. Returns false when the value
    * is not samplable (NULL / wrong type) so the caller counts it as null. Uses decide-then-extract:
    * the reservoir decides keep/drop from the running count alone (no value needed), so the value is
-   * only materialized when it is actually kept -- this skips a per-row std::string allocation for
+   * only materialized when it is actually kept -- this skips a per-row string copy for
    * the values dropped once the reservoir is full (the vast majority). When `hll` is given, every
    * non-null value is hashed into it (frequency-blind NDV; cheap, no allocation).
    *
@@ -566,11 +707,11 @@ namespace
    * stats_update_partitioned_statistics (), so the same value must set the same HLL register
    * regardless of which path scanned the partition. */
   template <typename T>
-  bool extract (const DB_VALUE *v, cubsampling::reservoir_sampler<T> &rs, cubsampling::hyperloglog *hll = nullptr);
+  bool extract (const DB_VALUE *v, sample_reservoir<T> &rs, cubsampling::hyperloglog *hll = nullptr);
 
   template <>
   bool
-  extract<std::int64_t> (const DB_VALUE *v, cubsampling::reservoir_sampler<std::int64_t> &rs,
+  extract<std::int64_t> (const DB_VALUE *v, sample_reservoir<std::int64_t> &rs,
 			 cubsampling::hyperloglog *hll)
   {
     std::int64_t out;
@@ -605,7 +746,7 @@ namespace
 
   template <>
   bool
-  extract<double> (const DB_VALUE *v, cubsampling::reservoir_sampler<double> &rs, cubsampling::hyperloglog *hll)
+  extract<double> (const DB_VALUE *v, sample_reservoir<double> &rs, cubsampling::hyperloglog *hll)
   {
     double d;
     bool is_numeric = false;
@@ -656,8 +797,8 @@ namespace
 
   template <>
   bool
-  extract<std::string> (const DB_VALUE *v, cubsampling::reservoir_sampler<std::string> &rs,
-			cubsampling::hyperloglog *hll)
+  extract<std::string_view> (const DB_VALUE *v, sample_reservoir<std::string_view> &rs,
+			     cubsampling::hyperloglog *hll)
   {
     const char *s;
     int len;
@@ -694,8 +835,8 @@ namespace
     int slot = rs.consider ();
     if (slot != cubsampling::reservoir_selector::NOT_SELECTED)
       {
-	/* build the std::string only when the value is actually kept */
-	rs.store (slot, std::string (s, static_cast<std::size_t> (len)));
+	/* copied only when the value is actually kept */
+	rs.store (slot, std::string_view (s, static_cast<std::size_t> (len)));
       }
     return true;
   }
@@ -703,7 +844,7 @@ namespace
   /* date/time family sampled as u64, matching the client histogram key (histogram_cl.cpp) */
   template <>
   bool
-  extract<std::uint64_t> (const DB_VALUE *v, cubsampling::reservoir_sampler<std::uint64_t> &rs,
+  extract<std::uint64_t> (const DB_VALUE *v, sample_reservoir<std::uint64_t> &rs,
 			  cubsampling::hyperloglog *hll)
   {
     std::uint64_t out;
@@ -1151,7 +1292,7 @@ namespace
   class col_collector_t : public col_collector
   {
     public:
-      cubsampling::reservoir_sampler<T> rs;
+      sample_reservoir<T> rs;
       std::vector<T> m_merged;
       bool m_has_merged;
       std::uint64_t m_sample_seed;
@@ -1192,6 +1333,7 @@ namespace
 	  {
 	    col_collector_t<T> *pt = static_cast<col_collector_t<T> *> (p);
 	    parts.push_back (std::move (pt->rs.samples ()));
+	    rs.take_bytes (pt->rs);
 	    seens.push_back (pt->rs.seen ());
 	    m_hll.merge (pt->m_hll);	/* register-wise max == one sketch over all partitions */
 	  }
@@ -1244,7 +1386,7 @@ namespace
 	  case value_category::real:
 	    return new col_collector_t<double> (id, t, value_category::real, cap, sample_seed);
 	  case value_category::string:
-	    return new col_collector_t<std::string> (id, t, value_category::string, cap, sample_seed);
+	    return new col_collector_t<std::string_view> (id, t, value_category::string, cap, sample_seed);
 	  case value_category::datetime:
 	    return new col_collector_t<std::uint64_t> (id, t, value_category::datetime, cap, sample_seed);
 	  default:
@@ -2505,12 +2647,12 @@ namespace
 	  {
 	    if (!TP_IS_CHAR_TYPE (t))
 	      {
-		/* as extract<std::string> (): not a string value, whatever the request says */
+		/* as extract<std::string_view> (): not a string value, whatever the request says */
 		assert (false);
 		return false;
 	      }
 	    s = db_get_string (v);
-	    /* must hash exactly the bytes extract<std::string> () keys on: same helper */
+	    /* must hash exactly the bytes extract<std::string_view> () keys on: same helper */
 	    len = hist::string_key_size_for_column (t, s, db_get_string_size (v));
 	  }
 	if (s == NULL || len < 0)
