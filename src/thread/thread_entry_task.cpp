@@ -123,6 +123,14 @@ namespace cubthread
   }
 
   void
+  entry_manager::trim_idle_context (entry &context)
+  {
+#if defined (SERVER_MODE)
+    rtmem_heap_trim_idle (context.private_heap_id);
+#endif // SERVER_MODE
+  }
+
+  void
   entry_manager::stop_execution (entry &context)
   {
     context.shutdown = true;

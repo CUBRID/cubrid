@@ -2143,23 +2143,11 @@ namespace cubthread
 	    && !m_retire_requested.load (std::memory_order_acquire))
 	  {
 	    // wait for a task, a stop request, or idle timeout
-	    if (this->m_persistent)
-	      {
-		condvar_wait (this->m_task_cv, ulock, cubthread::wait_seconds (), [this] () -> bool
-		{
-		  return (this->m_wrapped_task.has_value () && m_slot) || this->m_stop
-		  || m_retire_requested.load (std::memory_order_acquire);
-		});
-	      }
-	    else
-	      {
-		condvar_wait (this->m_task_cv, ulock, this->m_parent_core->get_parent_pool ()->get_idle_timeout (),
-			      [this] () -> bool
-		{
-		  return (this->m_wrapped_task.has_value () && m_slot) || this->m_stop
-		  || m_retire_requested.load (std::memory_order_acquire);
-		});
-	      }
+	    this->wait_while_idle (ulock, [this] () -> bool
+	    {
+	      return (this->m_wrapped_task.has_value () && m_slot) || this->m_stop
+	      || m_retire_requested.load (std::memory_order_acquire);
+	    });
 	  }
 	else
 	  {
