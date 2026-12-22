@@ -43124,6 +43124,8 @@ qexec_run_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, 
   QFILE_LIST_CACHE_ENTRY *list_cache_entry_p;
 
   *ran_in_place = false;
+  /* a hit sets it: the trace then shows the cached result in place of the scans (a clone keeps it from its last run) */
+  xasl->sub_cache_ref_count = 0;
 
   xcache_find_sha1 (thread_p, &xasl->sub_xasl_id->sha1, XASL_CACHE_SEARCH_GENERIC, &ent, NULL);
   if (ent)
@@ -43187,11 +43189,7 @@ qexec_run_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, 
 	{
 	  /* leave single_tuple as a cache hit does: the callers that read it fill it from xasl->list_id, and a value
 	   * that qexec_execute_mainblock () copied there would be overwritten without being freed */
-	  QPROC_DB_VALUE_LIST value_list = xasl->single_tuple->valp;
-	  for (int k = 0; k < xasl->single_tuple->val_cnt && value_list != NULL; k++, value_list = value_list->next)
-	    {
-	      pr_clear_value (value_list->val);
-	    }
+	  qexec_clear_db_val_list (xasl->single_tuple->valp);
 	}
       return error;
     }
