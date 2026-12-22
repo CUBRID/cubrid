@@ -1826,6 +1826,9 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
       prev_account = rtmem_heap_get_account (thread_p->private_heap_id);
       rtmem_heap_bind_account (thread_p->private_heap_id, rtmem_qctx_get_account (exec_qctx));
     }
+#if defined (SERVER_MODE)
+  xcache_charge_clone (thread_p, &xclone);
+#endif /* SERVER_MODE */
 
   /* to return query id */
   *query_id_p = query_p->query_id;

@@ -154,6 +154,7 @@ struct xcache
   int max_plan_size;
   INT32 memory_usage_cache;
   INT32 memory_usage_clone;
+  INT64 charged_bytes;		/* what the running clones count in the accounts of their queries */
   XCACHE_STATS stats;		/* counted by threads that have no slot, and the counts of freed slots */
   XCACHE_STATS_SLOT *stats_slots;	/* one per thread entry index (SERVER_MODE only) */
   int n_stats_slots;		/* 0 counts everything in stats */
@@ -176,6 +177,7 @@ struct xcache
     , max_plan_size (0)
     , memory_usage_cache (0)
     , memory_usage_clone (0)
+    , charged_bytes (0)
     , stats XCACHE_STATS_INITIALIZER
     , stats_slots (NULL)
     , n_stats_slots (0)
@@ -194,6 +196,7 @@ XCACHE xcache_Global;
 #define xcache_Max_plan_size xcache_Global.max_plan_size
 #define xcache_Memory_usage_cache xcache_Global.memory_usage_cache
 #define xcache_Memory_usage_clone xcache_Global.memory_usage_clone
+#define xcache_Charged_bytes xcache_Global.charged_bytes
 #define xcache_Time_threshold xcache_Global.time_threshold
 #define xcache_Last_cleaned_time xcache_Global.last_cleaned_time
 #define xcache_Hashmap xcache_Global.hashmap
@@ -1575,6 +1578,73 @@ xcache_get_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
+/*
+ * xcache_charge_clone () - Count a running clone as memory of its query, as far as the pool of the plans is over the
+ *			    limit of the plan cache.
+ *
+ * thread_p (in) : Thread entry; the account of the query is bound to its private heap.
+ * xclone (in)	 : The clone the thread is going to execute.
+ *
+ * Note: The room set aside for the plan cache covers the pool up to that limit. Running clones are not part of the plan
+ *	 cache's own limit, and one of a long IN list takes tens of MB, so many of them can pass it. A query is never
+ *	 charged more than its clone holds. xcache_retire_clone () takes the charge back.
+ */
+void
+xcache_charge_clone (THREAD_ENTRY * thread_p, XASL_CLONE * xclone)
+{
+  XASL_UNPACK_INFO *info = xclone->xasl_buf;
+  size_t free_bytes;
+  INT64 over, bytes;
+
+  if (info == NULL || info->clone_arena == NULL)
+    {
+      /* not a cached clone: it is in the private heap, which is counted */
+      return;
+    }
+  assert (info->charged_bytes == 0 && info->charged_account == NULL);
+
+  over = (INT64) rtmem_get_pool_bytes (&free_bytes) - xcache_Hard_limit;
+  if (over <= 0)
+    {
+      return;
+    }
+  bytes =
+    MIN (over - __atomic_load_n (&xcache_Charged_bytes, __ATOMIC_RELAXED),
+	 (INT64) rtmem_arena_get_held_bytes (info->clone_arena));
+  if (bytes <= 0)
+    {
+      return;
+    }
+  (void) ATOMIC_INC_64 (&xcache_Charged_bytes, bytes);
+  info->charged_bytes = (int) bytes;
+  info->charged_account = rtmem_heap_get_account (thread_p->private_heap_id);
+  rtmem_account_ref (info->charged_account);
+  rtmem_account_add_external_untunable (info->charged_account, bytes);
+}
+
+/*
+ * xcache_uncharge_clone () - Take back what xcache_charge_clone () counted.
+ *
+ * xclone (in) : The clone, which no query executes any more.
+ */
+static void
+xcache_uncharge_clone (XASL_CLONE * xclone)
+{
+  XASL_UNPACK_INFO *info = xclone->xasl_buf;
+
+  if (info->charged_bytes == 0)
+    {
+      return;
+    }
+  (void) ATOMIC_INC_64 (&xcache_Charged_bytes, -(INT64) info->charged_bytes);
+  rtmem_account_add_external_untunable (info->charged_account, -(int64_t) info->charged_bytes);
+  rtmem_account_unref (info->charged_account);
+  info->charged_account = NULL;
+  info->charged_bytes = 0;
+}
+#endif /* SERVER_MODE */
+
 /*
  * xcache_clone_fixed_entry () - Fix again the XASL cache entry a query is executing and get a clone of it, for a
  *				 parallel worker of that query.
@@ -1622,6 +1692,9 @@ xcache_clone_fixed_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_ent
       xcache_unfix (thread_p, xcache_entry);
       return error_code;
     }
+#if defined (SERVER_MODE)
+  xcache_charge_clone (thread_p, xclone);
+#endif /* SERVER_MODE */
 
   return NO_ERROR;
 }
@@ -3022,6 +3095,9 @@ xcache_retire_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, X
   assert (IS_XASL_INITIAL_STATUS (xclone->xasl->status));
   if (xcache_uses_clones ())
     {
+#if defined (SERVER_MODE)
+      xcache_uncharge_clone (xclone);
+#endif /* SERVER_MODE */
       INT32 clone_size = xcache_get_clone_size (xcache_entry, xclone);
 
       pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
