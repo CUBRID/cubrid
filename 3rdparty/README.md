@@ -64,4 +64,5 @@ or if an object was not checked because it is not built. `ctest` runs it as `tes
 
 The archives stay in the build tree of each library (`<build dir>/3rdparty/Build` or `Source`). If you delete
 only `libexpat.a` or `libedit.a`, `ninja` does not make it again, because the `.la` file of libtool is still
-there. Use `ninja clean`.
+there. Run `ninja -C <build dir> -t clean 3rdparty/libexpat` (or `3rdparty/libedit`) and build
+again.
