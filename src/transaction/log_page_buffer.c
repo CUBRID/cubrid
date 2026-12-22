@@ -8843,7 +8843,7 @@ loop:
    * wait for the next second. Every error inside exits LOG_CS before it jumps to the error label.
    */
 
-  /* at here, diable multi-thread usage for fast Log copy */
+  /* this thread alone copies what is copied under LOG_CS */
   session.read_thread_info.num_threads = 1;
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_BACKUP_CS_ENTER, 1, log_Name_active);
@@ -9016,6 +9016,9 @@ loop:
       /* Once per backup: the only trace of a phase that ER_LOG_BACKUP_CS_ENTER and _EXIT no longer bracket. */
       _er_log_debug (ARG_FILE_LINE, "Backup of log archives %d to %d started outside the log critical section",
 		     first_arv_needed, last_arv_needed);
+
+      /* an archive never changes and no LOG_CS is held here, so all threads work on it as on a data volume */
+      session.read_thread_info.num_threads = (int) read_thread_count + 1;
 
       /* Clears the pin as it goes; the error path clears it too. */
       error_code = logpb_backup_needed_archive_logs (thread_p, &session, first_arv_needed, last_arv_needed);
