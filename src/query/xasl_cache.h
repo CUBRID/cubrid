@@ -124,6 +124,7 @@ struct xasl_cache_ent
   XASL_CLONE one_clone;
   int n_cache_clones;
   int cache_clones_capacity;
+  INT32 last_clone_size;	/* memory of the clone built last, 0 before the first */
   pthread_mutex_t cache_clones_mutex;
 
   /* RT check */

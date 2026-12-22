@@ -317,7 +317,7 @@ ostk_create (HL_HEAPID parent_heap_id, int chunk_size)
  *   chunk_size(in):
  *
  * Note: Only the calling thread may use it, and not after its private heap is cleared. Without a private heap the
- *       chunks come from malloc; so they do under a query context, whose lifetime the caller does not follow.
+ *       chunks come from malloc; so they do under a query context or an arena, whose lifetime the caller does not follow.
  */
 HL_HEAPID
 db_create_ostk_heap (int chunk_size)
@@ -328,7 +328,7 @@ db_create_ostk_heap (int chunk_size)
   THREAD_ENTRY *thread_p = NULL;
 
   parent_heap_id = db_private_get_heapid_from_thread (thread_p);
-  if (rtmem_is_qctx_heap_id (parent_heap_id))
+  if (rtmem_is_qctx_heap_id (parent_heap_id) || rtmem_is_arena_heap_id (parent_heap_id))
     {
       parent_heap_id = 0;
     }
@@ -575,7 +575,7 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
     }
 
 #if !defined (NDEBUG)
-  if (rc_track && heap_id != 0 && !rtmem_is_qctx_heap_id (heap_id))
+  if (rc_track && heap_id != 0 && !rtmem_is_qctx_heap_id (heap_id) && !rtmem_is_arena_heap_id (heap_id))
     {
       if (ptr != NULL)
 	{
@@ -697,7 +697,8 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
   bool tracked = false;
   if (rc_track && heap_id != 0)
     {
-      tracked = (ptr != NULL) ? rtmem_ptr_is_thread_local (heap_id, ptr) : !rtmem_is_qctx_heap_id (heap_id);
+      tracked = (ptr != NULL) ? rtmem_ptr_is_thread_local (heap_id, ptr)
+	: (!rtmem_is_qctx_heap_id (heap_id) && !rtmem_is_arena_heap_id (heap_id));
     }
 #endif /* !NDEBUG */
 

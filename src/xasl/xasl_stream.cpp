@@ -63,6 +63,15 @@ stx_set_xasl_errcode (THREAD_ENTRY *thread_p, int errcode)
 #endif /* SERVER_MODE */
 }
 
+#if defined (SERVER_MODE)
+/* The arena the tree is unpacked into, a clone of the plan cache; NULL when the tree goes to another heap. */
+static rtmem_arena_t *
+stx_get_arena (THREAD_ENTRY *thread_p)
+{
+  return rtmem_heap_id_to_arena (thread_p->private_heap_id);
+}
+#endif /* SERVER_MODE */
+
 /*
  * stx_init_xasl_unpack_info () -
  *   return:
@@ -80,8 +89,14 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
 
   head_offset = sizeof (XASL_UNPACK_INFO);
   head_offset = xasl_stream_make_align (head_offset);
-  body_offset = xasl_stream_size * UNPACK_SCALE;
-  body_offset = xasl_stream_make_align (body_offset);
+  int body_size = xasl_stream_size * UNPACK_SCALE;
+#if defined (SERVER_MODE)
+  if (stx_get_arena (thread_p) != NULL)
+    {
+      body_size = 0;		/* an arena gives the structs one by one: no buffer */
+    }
+#endif /* SERVER_MODE */
+  body_offset = xasl_stream_make_align (body_size);
   unpack_info = (XASL_UNPACK_INFO *) db_private_alloc (thread_p, head_offset + body_offset);
   set_xasl_unpack_info_ptr (thread_p, unpack_info);
   if (unpack_info == NULL)
@@ -95,9 +110,10 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
   memset (unpack_info->ptr_lwm, 0x00, sizeof (unpack_info->ptr_lwm));
   memset (unpack_info->ptr_max, 0x00, sizeof (unpack_info->ptr_max));
 
-  unpack_info->alloc_size = xasl_stream_size * UNPACK_SCALE;
+  unpack_info->alloc_size = body_size;
   unpack_info->alloc_buf = (char *) unpack_info + head_offset;
   unpack_info->additional_buffers = NULL;
+  unpack_info->clone_arena = NULL;
   unpack_info->track_allocated_bufers = 0;
   unpack_info->index_stream = false;
   unpack_info->n_undecided = 0;
@@ -133,14 +149,14 @@ stx_mark_struct_visited (THREAD_ENTRY *thread_p, const void *ptr, void *str)
     {
       xasl_unpack_info->ptr_max[block_no] = START_PTR_PER_BLOCK;
       xasl_unpack_info->ptr_blocks[block_no] =
-	      (STX_VISITED_PTR *) db_private_alloc (thread_p, sizeof (STX_VISITED_PTR) * xasl_unpack_info->ptr_max[block_no]);
+	      (STX_VISITED_PTR *) malloc (sizeof (STX_VISITED_PTR) * xasl_unpack_info->ptr_max[block_no]);
     }
   else if (xasl_unpack_info->ptr_max[block_no] <= new_lwm)
     {
       xasl_unpack_info->ptr_max[block_no] *= 2;
       xasl_unpack_info->ptr_blocks[block_no] =
-	      (STX_VISITED_PTR *) db_private_realloc (thread_p, xasl_unpack_info->ptr_blocks[block_no],
-		  sizeof (STX_VISITED_PTR) * xasl_unpack_info->ptr_max[block_no]);
+	      (STX_VISITED_PTR *) realloc (xasl_unpack_info->ptr_blocks[block_no],
+					   sizeof (STX_VISITED_PTR) * xasl_unpack_info->ptr_max[block_no]);
     }
 
   if (xasl_unpack_info->ptr_blocks[block_no] == (STX_VISITED_PTR *) NULL)
@@ -207,7 +223,7 @@ stx_free_visited_ptrs (THREAD_ENTRY *thread_p)
     {
       if (xasl_unpack_info->ptr_blocks[i])
 	{
-	  db_private_free_and_init (thread_p, xasl_unpack_info->ptr_blocks[i]);
+	  free_and_init (xasl_unpack_info->ptr_blocks[i]);
 	}
     }
   memset (xasl_unpack_info->ptr_lwm, 0x00, sizeof (xasl_unpack_info->ptr_lwm));
@@ -233,6 +249,13 @@ stx_alloc_struct (THREAD_ENTRY *thread_p, int size)
     }
 
   size = xasl_stream_make_align (size);	/* alignment */
+#if defined (SERVER_MODE)
+  rtmem_arena_t *arena = stx_get_arena (thread_p);
+  if (arena != NULL)
+    {
+      return (char *) rtmem_arena_alloc (arena, size, MAX_ALIGNMENT);
+    }
+#endif /* SERVER_MODE */
   if (size > xasl_unpack_info->alloc_size)
     {
       /* need to alloc */

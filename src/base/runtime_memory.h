@@ -42,6 +42,7 @@
  */
 #define RTMEM_SYS_MALLOC_ID   ((UINTPTR) 1)
 #define RTMEM_QCTX_TAG_BIT    ((UINTPTR) 1)
+#define RTMEM_ARENA_TAG_BITS  ((UINTPTR) 3)	/* the tag bit too, so the fast paths leave it to the slow ones */
 
 /* Forward declarations */
 typedef struct rtmem_heap rtmem_heap_t;
@@ -96,7 +97,7 @@ typedef bool (*rtmem_tran_eligible_cb_t) (int tran_index, uint32_t session_id);
 static inline bool
 rtmem_is_qctx_heap_id (UINTPTR heap_id)
 {
-  return (heap_id > RTMEM_SYS_MALLOC_ID) && ((heap_id & RTMEM_QCTX_TAG_BIT) != 0);
+  return (heap_id > RTMEM_SYS_MALLOC_ID) && ((heap_id & RTMEM_ARENA_TAG_BITS) == RTMEM_QCTX_TAG_BIT);
 }
 
 static inline UINTPTR
@@ -109,6 +110,36 @@ static inline rtmem_query_ctx_t *
 rtmem_heap_id_to_qctx (UINTPTR heap_id)
 {
   return rtmem_is_qctx_heap_id (heap_id) ? (rtmem_query_ctx_t *) (heap_id & ~RTMEM_QCTX_TAG_BIT) : NULL;
+}
+
+/*
+ * Arena: the memory of a cached object that is built once, only read afterwards and dropped whole, by any thread. It
+ * takes small extents from a pool that all arenas share. A free of its memory does nothing.
+ */
+typedef struct rtmem_arena rtmem_arena_t;
+extern void rtmem_set_pool_limit (size_t limit_bytes);
+extern rtmem_arena_t *rtmem_arena_create (size_t expected_bytes);
+extern void *rtmem_arena_alloc (rtmem_arena_t * arena, size_t size, size_t align);
+extern void rtmem_arena_close (rtmem_arena_t * arena);
+extern void rtmem_arena_destroy (rtmem_arena_t * arena);
+extern size_t rtmem_arena_get_held_bytes (const rtmem_arena_t * arena);
+
+static inline bool
+rtmem_is_arena_heap_id (UINTPTR heap_id)
+{
+  return (heap_id & RTMEM_ARENA_TAG_BITS) == RTMEM_ARENA_TAG_BITS;
+}
+
+static inline UINTPTR
+rtmem_arena_to_heap_id (rtmem_arena_t * arena)
+{
+  return ((UINTPTR) arena) | RTMEM_ARENA_TAG_BITS;
+}
+
+static inline rtmem_arena_t *
+rtmem_heap_id_to_arena (UINTPTR heap_id)
+{
+  return rtmem_is_arena_heap_id (heap_id) ? (rtmem_arena_t *) (heap_id & ~RTMEM_ARENA_TAG_BITS) : NULL;
 }
 
 /* Global configuration & hard-limit pressure control (configured by work_memory) */

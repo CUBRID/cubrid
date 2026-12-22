@@ -100,6 +100,7 @@ extern UINTPTR private_heap_id;
 #define RTMEM_KIND_QUERY_CTX      2U
 #define RTMEM_KIND_DIRECT_MMAP    3U
 #define RTMEM_KIND_WORKBUF        4U
+#define RTMEM_KIND_ARENA          5U
 
 #define RTMEM_L1_SIZE             (1U << 16)
 #define RTMEM_L2_SIZE             (1U << 16)
@@ -468,7 +469,7 @@ rtmem_current_thread_heap (void)
 #else
   UINTPTR hid = db_on_server ? private_heap_id : 0;
 #endif
-  if (hid <= RTMEM_SYS_MALLOC_ID || rtmem_is_qctx_heap_id (hid))
+  if (hid <= RTMEM_SYS_MALLOC_ID || (hid & RTMEM_QCTX_TAG_BIT) != 0)
     {
       return NULL;
     }
@@ -1146,7 +1147,7 @@ rtmem_monotonic_sec (void)
 bool
 rtmem_heap_is_aborted_slow (UINTPTR heap_id)
 {
-  if (heap_id <= RTMEM_SYS_MALLOC_ID || rtmem_is_qctx_heap_id (heap_id))
+  if (heap_id <= RTMEM_SYS_MALLOC_ID || (heap_id & RTMEM_QCTX_TAG_BIT) != 0)
     {
       return false;
     }
@@ -3105,7 +3106,7 @@ rtmem_heap_clear (UINTPTR heap_id)
 void
 rtmem_heap_trim_idle (UINTPTR heap_id)
 {
-  if (heap_id <= RTMEM_SYS_MALLOC_ID || rtmem_is_qctx_heap_id (heap_id))
+  if (heap_id <= RTMEM_SYS_MALLOC_ID || (heap_id & RTMEM_QCTX_TAG_BIT) != 0)
     {
       return;
     }
@@ -3122,7 +3123,7 @@ rtmem_heap_trim_idle (UINTPTR heap_id)
 void
 rtmem_heap_destroy (UINTPTR heap_id)
 {
-  if (heap_id <= RTMEM_SYS_MALLOC_ID || rtmem_is_qctx_heap_id (heap_id))
+  if (heap_id <= RTMEM_SYS_MALLOC_ID || (heap_id & RTMEM_QCTX_TAG_BIT) != 0)
     {
       return;
     }
@@ -3145,7 +3146,7 @@ rtmem_heap_destroy (UINTPTR heap_id)
 void
 rtmem_heap_bind_account (UINTPTR heap_id, rtmem_query_account_t * account)
 {
-  if (heap_id <= RTMEM_SYS_MALLOC_ID || rtmem_is_qctx_heap_id (heap_id))
+  if (heap_id <= RTMEM_SYS_MALLOC_ID || (heap_id & RTMEM_QCTX_TAG_BIT) != 0)
     {
       return;
     }
@@ -3168,7 +3169,7 @@ rtmem_heap_bind_account (UINTPTR heap_id, rtmem_query_account_t * account)
 rtmem_query_account_t *
 rtmem_heap_get_account (UINTPTR heap_id)
 {
-  if (heap_id <= RTMEM_SYS_MALLOC_ID)
+  if (heap_id <= RTMEM_SYS_MALLOC_ID || rtmem_is_arena_heap_id (heap_id))
     {
       return NULL;
     }
@@ -4053,6 +4054,645 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
 }
 
 /* ==========================================================================
+ * Arenas: Cached Objects Built Once and Dropped Whole
+ * ========================================================================== */
+
+#define RTMEM_POOL_UNIT_BYTES	((size_t) 8U * 1024U)
+#define RTMEM_POOL_SEG_UNITS	64U	/* one bit each */
+#define RTMEM_POOL_SEG_BYTES	(RTMEM_POOL_UNIT_BYTES * RTMEM_POOL_SEG_UNITS)
+#define RTMEM_POOL_MAX_SEGS	8192U	/* 4 GiB: over twice the largest plan cache */
+#define RTMEM_POOL_RUNS_AT_ONCE	32
+
+/* Units of the pool that follow each other, or (n_units == 0) a block over a segment with a mapping of its own. */
+typedef struct rtmem_run rtmem_run_t;
+struct alignas (16) rtmem_run
+{
+  rtmem_run_t *next;
+  uint32_t seg;
+  uint16_t first;
+  uint16_t n_units;
+};
+
+typedef struct rtmem_own_map
+{
+  void *raw_base;
+  size_t raw_size;
+} rtmem_own_map_t;
+
+typedef struct rtmem_pool_seg
+{
+  uint64_t free_mask;
+  char *base;			/* NULL: the slot has no segment */
+  void *raw_base;
+  size_t raw_size;
+} rtmem_pool_seg_t;
+
+struct alignas (16) rtmem_arena
+{
+  rtmem_run_t *runs;		/* in use; the first one is being filled */
+  rtmem_run_t *spare;		/* taken ahead of their use */
+  char *pos;			/* room left in the first run */
+  char *end;
+  char *left_pos;		/* the largest room left in the runs before it */
+  char *left_end;
+  uint32_t n_units;
+  size_t own_bytes;		/* mappings of their own */
+  size_t held;
+  bool closed;
+#if !defined (NDEBUG)
+  void **sys_blocks;		/* use_system_malloc: every block is a malloc of its own */
+  size_t n_sys_blocks;
+#endif
+};
+
+/*
+ * The pool all arenas share. What its mutex covers is bounded whatever the number of segments: a segment is found by
+ * summary bitmaps, one for each length of a run of free units (1, 2, 4, ... 64 at least), two levels deep. Units are given
+ * from the lowest segment on, so that the last ones become empty.
+ */
+#define RTMEM_POOL_CLASSES	7
+#define RTMEM_POOL_TRIES	8	/* segments looked into for a length between two classes */
+
+typedef struct rtmem_pool_index
+{
+  uint64_t top[RTMEM_POOL_MAX_SEGS / 64 / 64];
+  uint64_t word[RTMEM_POOL_MAX_SEGS / 64];
+} rtmem_pool_index_t;
+
+/* *INDENT-OFF* */
+static struct alignas (64) rtmem_pool
+{
+  pthread_mutex_t mutex;
+  uint32_t n_slots;		/* slots used so far, holes included */
+  uint32_t n_segs;
+  uint32_t n_free;		/* free units */
+  size_t keep_bytes;		/* an empty segment goes back to the system only when the pool is larger */
+} g_pool = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0 };	/* *INDENT-ON* */
+
+static rtmem_pool_seg_t g_pool_segs[RTMEM_POOL_MAX_SEGS];
+static rtmem_pool_index_t g_pool_index[RTMEM_POOL_CLASSES];
+static rtmem_pool_index_t g_pool_holes;	/* slots below n_slots without a segment */
+static rtmem_extent_meta_t g_arena_meta;	/* what the side table shows for the memory of every arena */
+
+static inline void
+rtmem_pool_index_set (rtmem_pool_index_t * index, uint32_t slot, bool on)
+{
+  uint64_t *word = &index->word[slot / 64];
+  if (on)
+    {
+      *word |= (uint64_t) 1 << (slot % 64);
+      index->top[slot / 64 / 64] |= (uint64_t) 1 << (slot / 64 % 64);
+    }
+  else
+    {
+      *word &= ~((uint64_t) 1 << (slot % 64));
+      if (*word == 0)
+	{
+	  index->top[slot / 64 / 64] &= ~((uint64_t) 1 << (slot / 64 % 64));
+	}
+    }
+}
+
+/* The lowest slot of the index from slot on, -1 when there is none. */
+static inline int
+rtmem_pool_index_next (const rtmem_pool_index_t * index, uint32_t slot)
+{
+  uint32_t w = slot / 64;
+  if (slot >= RTMEM_POOL_MAX_SEGS)
+    {
+      return -1;
+    }
+  uint64_t bits = index->word[w] & (~(uint64_t) 0 << (slot % 64));
+  if (bits != 0)
+    {
+      return (int) (w * 64 + __builtin_ctzll (bits));
+    }
+  w++;
+  for (uint32_t t = w / 64; t < RTMEM_POOL_MAX_SEGS / 64 / 64; t++)
+    {
+      bits = index->top[t] & ((t == w / 64) ? (~(uint64_t) 0 << (w % 64)) : ~(uint64_t) 0);
+      if (bits != 0)
+	{
+	  w = t * 64 + __builtin_ctzll (bits);
+	  return (int) (w * 64 + __builtin_ctzll (index->word[w]));
+	}
+    }
+  return -1;
+}
+
+/* Bit c is set when mask has 2^c free units that follow each other. */
+static inline uint32_t
+rtmem_pool_run_classes (uint64_t mask)
+{
+  uint32_t classes = (mask != 0);
+  for (uint32_t c = 1; c < RTMEM_POOL_CLASSES; c++)
+    {
+      mask &= mask >> (1U << (c - 1));
+      classes |= (uint32_t) (mask != 0) << c;
+    }
+  return classes;
+}
+
+static void
+rtmem_pool_set_mask (uint32_t slot, uint64_t mask)
+{
+  uint32_t classes = rtmem_pool_run_classes (mask);
+  uint32_t changed = classes ^ rtmem_pool_run_classes (g_pool_segs[slot].free_mask);
+
+  g_pool_segs[slot].free_mask = mask;
+  while (changed != 0)
+    {
+      uint32_t c = (uint32_t) __builtin_ctz (changed);
+      rtmem_pool_index_set (&g_pool_index[c], slot, (classes >> c) & 1);
+      changed &= changed - 1;
+    }
+}
+
+static char *
+rtmem_arena_map (size_t size, void **raw_base, size_t * raw_size)
+{
+  char *base = (char *) rtmem_os_mmap_aligned (size, raw_base, raw_size);
+  if (base == NULL)
+    {
+      return NULL;
+    }
+  __atomic_store_n (&g_arena_meta.heap_kind, (uint8_t) RTMEM_KIND_ARENA, __ATOMIC_RELAXED);
+  if (!rtmem_side_table_set_range (base, size, &g_arena_meta))
+    {
+      rtmem_os_munmap (*raw_base, *raw_size);
+      return NULL;
+    }
+  return base;
+}
+
+static void
+rtmem_arena_unmap (void *base, size_t size, void *raw_base, size_t raw_size)
+{
+  rtmem_side_table_clear_range (base, size);
+  rtmem_os_munmap (raw_base, raw_size);
+}
+
+static inline uint64_t
+rtmem_unit_mask (uint32_t first, uint32_t n)
+{
+  return ((n == RTMEM_POOL_SEG_UNITS) ? ~(uint64_t) 0 : (((uint64_t) 1 << n) - 1)) << first;
+}
+
+/* The first run of at least n free units, extended up to want; its length, 0 when there is none. */
+static inline uint32_t
+rtmem_pool_find_run (uint64_t mask, uint32_t n, uint32_t want, uint32_t * first)
+{
+  uint64_t starts = mask;
+  uint32_t have = 1;
+
+  while (have < n && starts != 0)
+    {
+      uint32_t step = MIN (have, n - have);
+      starts &= starts >> step;
+      have += step;
+    }
+  if (starts == 0)
+    {
+      return 0;
+    }
+  *first = (uint32_t) __builtin_ctzll (starts);
+  uint64_t taken = ~(mask >> *first);
+  uint32_t len = (taken == 0) ? RTMEM_POOL_SEG_UNITS : (uint32_t) __builtin_ctzll (taken);
+  return MIN (len, want);
+}
+
+/* The lowest segment with n free units that follow each other; one between two classes may be missed; -1: none. */
+static int
+rtmem_pool_find_seg (uint32_t n)
+{
+  uint32_t c = (n <= 1) ? 0 : 32 - (uint32_t) __builtin_clz (n - 1);
+  int slot = rtmem_pool_index_next (&g_pool_index[c], 0);
+
+  if (slot < 0 && n > 1 && (n & (n - 1)) != 0)
+    {
+      uint32_t first;
+      slot = -1;
+      for (int i = 0; i < RTMEM_POOL_TRIES; i++)
+	{
+	  slot = rtmem_pool_index_next (&g_pool_index[c - 1], (uint32_t) (slot + 1));
+	  if (slot < 0 || rtmem_pool_find_run (g_pool_segs[slot].free_mask, n, n, &first) != 0)
+	    {
+	      return slot;
+	    }
+	}
+      return -1;
+    }
+  return slot;
+}
+
+/*
+ * rtmem_pool_take () - units for an arena, into its spare runs
+ *   n_min(in): the first run must have this many units that follow each other
+ *   want(in): units in all; less is given when the pool has no more and n_min is served
+ */
+static bool
+rtmem_pool_take (rtmem_arena_t * arena, uint32_t n_min, uint32_t want)
+{
+  struct
+  {
+    char *at;
+    uint32_t seg;
+    uint16_t first;
+    uint16_t n;
+  } got[RTMEM_POOL_RUNS_AT_ONCE];
+  rtmem_pool_seg_t mapped = { 0, NULL, NULL, 0 };
+  uint32_t need = n_min;
+
+  while (true)
+    {
+      int n_got = 0;
+
+      pthread_mutex_lock (&g_pool.mutex);
+      if (mapped.base != NULL)
+	{
+	  int slot = rtmem_pool_index_next (&g_pool_holes, 0);
+	  if (slot >= 0)
+	    {
+	      rtmem_pool_index_set (&g_pool_holes, (uint32_t) slot, false);
+	    }
+	  else if (g_pool.n_slots < RTMEM_POOL_MAX_SEGS)
+	    {
+	      slot = (int) g_pool.n_slots++;
+	    }
+	  if (slot >= 0)
+	    {
+	      g_pool_segs[slot] = mapped;
+	      rtmem_pool_set_mask ((uint32_t) slot, ~(uint64_t) 0);
+	      mapped.base = NULL;
+	      g_pool.n_segs++;
+	      g_pool.n_free += RTMEM_POOL_SEG_UNITS;
+	    }
+	}
+      while (want > 0 && n_got < RTMEM_POOL_RUNS_AT_ONCE)
+	{
+	  /* all in one run, or else the longest runs there are */
+	  uint32_t least = MAX (need, MIN (want, RTMEM_POOL_SEG_UNITS));
+	  int slot = rtmem_pool_find_seg (least);
+	  if (slot < 0 && need > 1)
+	    {
+	      least = need;
+	      slot = rtmem_pool_find_seg (least);
+	    }
+	  for (int c = RTMEM_POOL_CLASSES - 1; slot < 0 && need == 1 && c >= 0; c--)
+	    {
+	      least = 1U << c;
+	      slot = rtmem_pool_index_next (&g_pool_index[c], 0);
+	    }
+	  if (slot < 0)
+	    {
+	      break;
+	    }
+	  uint32_t first = 0;
+	  uint32_t n = rtmem_pool_find_run (g_pool_segs[slot].free_mask, least, MAX (want, need), &first);
+	  assert (n >= need);
+	  rtmem_pool_set_mask ((uint32_t) slot, g_pool_segs[slot].free_mask & ~rtmem_unit_mask (first, n));
+	  g_pool.n_free -= n;
+	  got[n_got].at = g_pool_segs[slot].base + first * RTMEM_POOL_UNIT_BYTES;
+	  got[n_got].seg = (uint32_t) slot;
+	  got[n_got].first = (uint16_t) first;
+	  got[n_got].n = (uint16_t) n;
+	  n_got++;
+	  want -= MIN (want, n);
+	  need = 1;
+	}
+      pthread_mutex_unlock (&g_pool.mutex);
+
+      /* the pages are touched after the mutex is released; the run found first is used first */
+      for (int k = n_got - 1; k >= 0; k--)
+	{
+	  rtmem_run_t *run = (rtmem_run_t *) got[k].at;
+	  run->seg = got[k].seg;
+	  run->first = got[k].first;
+	  run->n_units = got[k].n;
+	  run->next = arena->spare;
+	  arena->spare = run;
+	}
+      if (mapped.base != NULL)
+	{
+	  rtmem_arena_unmap (mapped.base, RTMEM_POOL_SEG_BYTES, mapped.raw_base, mapped.raw_size);
+	  return n_got > 0;	/* no slot for a segment */
+	}
+      if (want == 0 || (n_got > 0 && n_got < RTMEM_POOL_RUNS_AT_ONCE && arena->n_units > 0))
+	{
+	  return true;
+	}
+      if (n_got == RTMEM_POOL_RUNS_AT_ONCE)
+	{
+	  continue;
+	}
+      mapped.base = rtmem_arena_map (RTMEM_POOL_SEG_BYTES, &mapped.raw_base, &mapped.raw_size);
+      if (mapped.base == NULL)
+	{
+	  return need == 1 && n_got > 0;
+	}
+    }
+}
+
+/*
+ * rtmem_pool_put () - runs go back; a segment that becomes empty is returned to the system only above the limit
+ */
+static void
+rtmem_pool_put (const rtmem_run_t * runs, int n_runs)
+{
+  rtmem_pool_seg_t gone[RTMEM_POOL_RUNS_AT_ONCE];
+  int n_gone = 0;
+
+  assert (n_runs <= RTMEM_POOL_RUNS_AT_ONCE);
+  pthread_mutex_lock (&g_pool.mutex);
+  for (int k = 0; k < n_runs; k++)
+    {
+      rtmem_pool_seg_t *seg = &g_pool_segs[runs[k].seg];
+      uint64_t mask = rtmem_unit_mask (runs[k].first, runs[k].n_units);
+
+      assert ((seg->free_mask & mask) == 0);
+      mask |= seg->free_mask;
+      g_pool.n_free += runs[k].n_units;
+      if (mask == ~(uint64_t) 0 && g_pool.n_segs * RTMEM_POOL_SEG_BYTES > g_pool.keep_bytes)
+	{
+	  gone[n_gone++] = *seg;
+	  mask = 0;
+	  g_pool.n_segs--;
+	  g_pool.n_free -= RTMEM_POOL_SEG_UNITS;
+	  rtmem_pool_index_set (&g_pool_holes, runs[k].seg, true);
+	}
+      rtmem_pool_set_mask (runs[k].seg, mask);
+    }
+  pthread_mutex_unlock (&g_pool.mutex);
+
+  for (int k = 0; k < n_gone; k++)
+    {
+      rtmem_arena_unmap (gone[k].base, RTMEM_POOL_SEG_BYTES, gone[k].raw_base, gone[k].raw_size);
+    }
+}
+
+/*
+ * rtmem_set_pool_limit () - how much the pool may hold in empty segments and segments in use before it returns memory
+ */
+void
+rtmem_set_pool_limit (size_t limit_bytes)
+{
+  pthread_mutex_lock (&g_pool.mutex);
+  g_pool.keep_bytes = limit_bytes;
+  pthread_mutex_unlock (&g_pool.mutex);
+}
+
+static inline uint32_t
+rtmem_arena_units (size_t bytes)
+{
+  return (uint32_t) ((bytes + sizeof (rtmem_run_t) + RTMEM_POOL_UNIT_BYTES - 1) / RTMEM_POOL_UNIT_BYTES);
+}
+
+/*
+ * rtmem_arena_create () -
+ *   expected_bytes(in): what the object is expected to need; its units are taken from the pool at once
+ */
+rtmem_arena_t *
+rtmem_arena_create (size_t expected_bytes)
+{
+  rtmem_arena_t *arena = (rtmem_arena_t *) calloc (1, sizeof (rtmem_arena_t));
+  if (arena == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (rtmem_arena_t));
+      return NULL;
+    }
+#if !defined (NDEBUG)
+  if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
+    {
+      return arena;
+    }
+#endif
+  (void) rtmem_pool_take (arena, 1,
+			  (uint32_t) ((MAX (expected_bytes, 1) + RTMEM_POOL_UNIT_BYTES - 1) / RTMEM_POOL_UNIT_BYTES));
+  return arena;
+}
+
+/* A block over a segment. */
+static void *
+rtmem_arena_alloc_own (rtmem_arena_t * arena, size_t size)
+{
+  void *raw_base;
+  size_t raw_size;
+  size_t map = rtmem_align_up (size + sizeof (rtmem_run_t) + sizeof (rtmem_own_map_t), RTMEM_GRANULE_SIZE);
+  char *base = rtmem_arena_map (map, &raw_base, &raw_size);
+
+  if (base == NULL)
+    {
+      return NULL;
+    }
+  rtmem_run_t *run = (rtmem_run_t *) base;
+  rtmem_own_map_t *own = (rtmem_own_map_t *) (base + map - sizeof (rtmem_own_map_t));
+  own->raw_base = raw_base;
+  own->raw_size = raw_size;
+  run->n_units = 0;
+  run->seg = (uint32_t) (map >> RTMEM_GRANULE_SHIFT);
+  if (arena->runs == NULL)
+    {
+      run->next = NULL;
+      arena->runs = run;
+    }
+  else
+    {
+      run->next = arena->runs->next;	/* the first run stays the one being filled */
+      arena->runs->next = run;
+    }
+  arena->own_bytes += map;
+  return run + 1;
+}
+
+/*
+ * rtmem_arena_alloc () -
+ *   align(in): 8 or 16
+ */
+void *
+rtmem_arena_alloc (rtmem_arena_t * arena, size_t size, size_t align)
+{
+  assert (!arena->closed);	/* what is added after the build would pile up with every execution */
+#if !defined (NDEBUG)
+  if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
+    {
+      void **blocks = (void **) realloc (arena->sys_blocks, (arena->n_sys_blocks + 1) * sizeof (void *));
+      void *p = (blocks != NULL) ? malloc (size) : NULL;
+      if (blocks != NULL)
+	{
+	  arena->sys_blocks = blocks;
+	}
+      if (p == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  return NULL;
+	}
+      arena->sys_blocks[arena->n_sys_blocks++] = p;
+      arena->held += size;
+      return p;
+    }
+#endif
+  size = rtmem_align_up (size, 8);
+
+  char *p = (char *) rtmem_align_up ((size_t) arena->pos, align);
+  if (__builtin_expect (arena->end - p >= (ptrdiff_t) size && arena->pos != NULL, 1))
+    {
+      arena->pos = p + size;
+      return p;
+    }
+  p = (char *) rtmem_align_up ((size_t) arena->left_pos, align);
+  if (arena->left_pos != NULL && arena->left_end - p >= (ptrdiff_t) size)
+    {
+      arena->left_pos = p + size;
+      return p;
+    }
+  if (rtmem_arena_units (size) > RTMEM_POOL_SEG_UNITS)
+    {
+      p = (char *) rtmem_arena_alloc_own (arena, size);
+      if (p == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	}
+      return p;
+    }
+
+  /* the next run: one taken ahead that the block fits, or a new one */
+  rtmem_run_t **link = &arena->spare;
+  while (*link != NULL && (*link)->n_units * RTMEM_POOL_UNIT_BYTES < size + sizeof (rtmem_run_t))
+    {
+      link = &(*link)->next;
+    }
+  if (*link == NULL)
+    {
+      uint32_t n = rtmem_arena_units (size);
+      rtmem_run_t *before = arena->spare;
+      arena->spare = NULL;
+      bool ok = rtmem_pool_take (arena, n, MAX (n, arena->n_units / 4 + 1));
+      link = &arena->spare;
+      while (*link != NULL && (*link)->n_units < n)
+	{
+	  link = &(*link)->next;
+	}
+      rtmem_run_t **last = &arena->spare;
+      while (*last != NULL)
+	{
+	  last = &(*last)->next;
+	}
+      *last = before;
+      if (!ok || *link == NULL || (*link)->n_units < n)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  return NULL;
+	}
+    }
+  rtmem_run_t *run = *link;
+  *link = run->next;
+  if (arena->end - arena->pos > arena->left_end - arena->left_pos)
+    {
+      arena->left_pos = arena->pos;
+      arena->left_end = arena->end;
+    }
+  run->next = arena->runs;
+  arena->runs = run;
+  arena->n_units += run->n_units;
+  p = (char *) (run + 1);
+  arena->pos = p + size;
+  arena->end = (char *) run + run->n_units * RTMEM_POOL_UNIT_BYTES;
+  return p;
+}
+
+/* Gives back the pool's runs of a chain and unmaps the others. */
+static void
+rtmem_arena_put_chain (rtmem_run_t * chain)
+{
+  rtmem_run_t batch[RTMEM_POOL_RUNS_AT_ONCE];
+  int n = 0;
+
+  while (chain != NULL)
+    {
+      rtmem_run_t *next = chain->next;
+      if (chain->n_units == 0)
+	{
+	  size_t map = (size_t) chain->seg << RTMEM_GRANULE_SHIFT;
+	  rtmem_own_map_t own = *(rtmem_own_map_t *) ((char *) chain + map - sizeof (rtmem_own_map_t));
+	  rtmem_arena_unmap (chain, map, own.raw_base, own.raw_size);
+	}
+      else
+	{
+	  batch[n++] = *chain;
+	}
+      if (n == RTMEM_POOL_RUNS_AT_ONCE || (next == NULL && n > 0))
+	{
+	  rtmem_pool_put (batch, n);
+	  n = 0;
+	}
+      chain = next;
+    }
+}
+
+/*
+ * rtmem_arena_close () - the object is built and is only read from here on; units that were not used go back
+ */
+void
+rtmem_arena_close (rtmem_arena_t * arena)
+{
+  assert (!arena->closed);
+  arena->closed = true;
+  if (arena->pos != NULL)
+    {
+      rtmem_run_t *run = arena->runs;
+      uint32_t used = (uint32_t) (((size_t) (arena->pos - (char *) run) + RTMEM_POOL_UNIT_BYTES - 1)
+				  / RTMEM_POOL_UNIT_BYTES);
+      if (used < run->n_units)
+	{
+	  rtmem_run_t *rest = (rtmem_run_t *) ((char *) run + used * RTMEM_POOL_UNIT_BYTES);
+	  rest->seg = run->seg;
+	  rest->first = (uint16_t) (run->first + used);
+	  rest->n_units = (uint16_t) (run->n_units - used);
+	  rest->next = arena->spare;
+	  arena->spare = rest;
+	  arena->n_units -= rest->n_units;
+	  run->n_units = (uint16_t) used;
+	}
+    }
+  rtmem_arena_put_chain (arena->spare);
+  arena->spare = NULL;
+  arena->held += arena->n_units * RTMEM_POOL_UNIT_BYTES + arena->own_bytes;
+  rtmem_add_untunable (NULL, (int64_t) arena->held, 0);
+}
+
+/* What the arena took: whole units and mappings, their unused ends included. */
+size_t
+rtmem_arena_get_held_bytes (const rtmem_arena_t * arena)
+{
+  return arena->held;
+}
+
+void
+rtmem_arena_destroy (rtmem_arena_t * arena)
+{
+  if (!arena->closed)
+    {
+      rtmem_arena_close (arena);	/* the build failed */
+    }
+#if !defined (NDEBUG)
+  for (size_t i = 0; i < arena->n_sys_blocks; i++)
+    {
+      free (arena->sys_blocks[i]);
+    }
+  free (arena->sys_blocks);
+  for (rtmem_run_t * run = arena->runs; run != NULL; run = run->next)
+    {
+      memset ((void *) (run + 1), RTMEM_POISON_BYTE,
+	      (run->n_units == 0 ? ((size_t) run->seg << RTMEM_GRANULE_SHIFT) - sizeof (rtmem_own_map_t)
+	       : run->n_units * RTMEM_POOL_UNIT_BYTES) - sizeof (rtmem_run_t));
+    }
+#endif
+  rtmem_arena_put_chain (arena->runs);
+  rtmem_add_untunable (NULL, -((int64_t) arena->held), 0);
+  free (arena);
+}
+
+/* ==========================================================================
  * Unified Entry Points: rtmem_alloc / rtmem_realloc / rtmem_free
  * ========================================================================== */
 
@@ -4088,6 +4728,10 @@ rtmem_alloc_slow (UINTPTR heap_id, size_t size)
       return p;
     }
 #endif
+  if (rtmem_is_arena_heap_id (heap_id))
+    {
+      return rtmem_arena_alloc (rtmem_heap_id_to_arena (heap_id), size, RTMEM_ALIGN);
+    }
   return rtmem_qctx_alloc (rtmem_heap_id_to_qctx (heap_id), size);
 }
 
@@ -4184,6 +4828,14 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
 
   rtmem_extent_meta_t *meta = rtmem_side_table_lookup (ptr);
 
+  if (rtmem_is_arena_heap_id (heap_id))
+    {
+      /* the memory goes with the arena */
+      assert (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC)
+	      || (meta != NULL && meta->heap_kind != RTMEM_KIND_THREAD_LOCAL));
+      return false;
+    }
+
   if (__builtin_expect (meta == NULL, 0))
     {
 #if !defined (NDEBUG)
@@ -4215,7 +4867,7 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
       assert ((hdr->size_and_flags & RTMEM_FLAG_IN_USE) != 0);
 
       rtmem_heap_t *cur_heap =
-	(heap_id > RTMEM_SYS_MALLOC_ID && !rtmem_is_qctx_heap_id (heap_id)) ? (rtmem_heap_t *) heap_id
+	(heap_id > RTMEM_SYS_MALLOC_ID && (heap_id & RTMEM_QCTX_TAG_BIT) == 0) ? (rtmem_heap_t *) heap_id
 	: rtmem_current_thread_heap ();
       uint64_t self = rtmem_tid_from_heap (cur_heap);
       if (__builtin_expect (__atomic_load_n (&shard->owner_tid, __ATOMIC_ACQUIRE) == self, 1))
@@ -4254,6 +4906,11 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
       return false;
     }
 
+  if (meta->heap_kind == RTMEM_KIND_ARENA)
+    {
+      return false;
+    }
+
   /* RTMEM_KIND_DIRECT_MMAP */
   assert (meta->heap_kind == RTMEM_KIND_DIRECT_MMAP);
   if (meta->qctx_shard != NULL)
@@ -4261,7 +4918,7 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
       rtmem_qctx_shard_t *shard = meta->qctx_shard;
       rtmem_query_ctx_t *qctx = shard->qctx;
       rtmem_heap_t *cur_heap =
-	(heap_id > RTMEM_SYS_MALLOC_ID && !rtmem_is_qctx_heap_id (heap_id)) ? (rtmem_heap_t *) heap_id
+	(heap_id > RTMEM_SYS_MALLOC_ID && (heap_id & RTMEM_QCTX_TAG_BIT) == 0) ? (rtmem_heap_t *) heap_id
 	: rtmem_current_thread_heap ();
       uint64_t self = rtmem_tid_from_heap (cur_heap);
       if (__builtin_expect (__atomic_load_n (&shard->owner_tid, __ATOMIC_ACQUIRE) == self, 1))
@@ -4355,7 +5012,7 @@ rtmem_ptr_is_thread_local (UINTPTR heap_id, const void *ptr)
       return !rtmem_sys_qctx_contains_ptr (ptr);
     }
   rtmem_extent_meta_t *meta = rtmem_side_table_lookup (ptr);
-  return (meta != NULL && meta->qctx_shard == NULL);
+  return (meta != NULL && meta->qctx_shard == NULL && meta->heap_kind != RTMEM_KIND_ARENA);
 }
 #endif /* !NDEBUG */
 
@@ -4426,6 +5083,7 @@ rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
       return np;
     }
 
+  assert (meta->heap_kind != RTMEM_KIND_ARENA);	/* an arena does not know the size of a block */
   size_t old_payload = 0;
   if (meta->heap_kind == RTMEM_KIND_DIRECT_MMAP)
     {
