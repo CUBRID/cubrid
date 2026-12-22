@@ -260,11 +260,11 @@ jobs:
           }
 
           pin_branch() {
-            local b=$1 x p v f pf pr i sq stop tips=() was=() frozen=()
+            local b=$1 x p v f pf pr prs at parents who age i sq stop tips=() was=() frozen=()
             local -A landed=()
             git -C "$eng" fetch -q --filter=tree:0 --no-tags origin "+refs/heads/$b:refs/heads/$b"
             for i in "${!tcs[@]}"; do tips[i]=$(tc_tip "${tcs[i]}" "$b"); done
-            for f in "$pin/$b"/*.tsv; do [ -f "$f" ] && was+=("$(top "$f")"); done
+            for f in "$pin/$b"/*.tsv; do [ -f "$f" ] && [ -n "$(top "$f")" ] && was+=("$(top "$f")"); done
             git -C "$eng" rev-list --first-parent -n 1000 "$b" > "$RUNNER_TEMP/fp"
             # Engine commits after the newest line.
             if ! awk 'NR == FNR {t[$1]; next} $1 in t {f = 1; exit} {print} END {exit !f}' \
@@ -276,10 +276,37 @@ jobs:
               p=$(git -C "$eng" rev-parse "$x^")
               v=$(git -C "$eng" show "$x:VERSION")
               f=$pin/$b/$v.tsv
-              # A branch made from develop starts at a develop PR's commit: that PR's TC PR belongs to develop.
-              # The branch name reaches jq through the environment, because git allows a quote in it.
-              pr=$(B=$b X=$x gh api "repos/$ENGINE/commits/$x/pulls" \
-                --jq '[.[] | select(.merge_commit_sha == env.X and .base.ref == env.B) | .number][0] // "-"')
+              # The schedule reads only the branches that have a table: without this file it would not come back to a commit
+              # that the table stops before.
+              mkdir -p "${f%/*}"
+              [ -f "$f" ] || printf 'engine\tpr\tbuild\tmerged\t%s\t%s\t%s\tstate\n' "${tcs[@]}" > "$f"
+              # Just after a merge, GitHub can answer without the PR. A "-" would then stay in the table and the TC PR would
+              # never merge, so a commit shaped like a squash (by GitHub, one parent) gets no line until its PR shows.
+              # On feature/** an edit on the web has that shape and no PR, so "-" is written after an hour there.
+              IFS='|' read -r at parents who <<< "$(git -C "$eng" show -s --format='%ct|%P|%cn' "$x")"
+              while :; do
+                prs=$(gh api "repos/$ENGINE/commits/$x/pulls" \
+                  --jq '[.[] | {number, state, merged_at, merge_commit_sha, base: .base.ref}]')
+                # A branch made from develop starts at a develop PR's commit: that PR's TC PR belongs to develop.
+                # The branch name reaches jq through the environment, because git allows a quote in it.
+                pr=$(B=$b X=$x jq -r '[.[] | select(.merge_commit_sha == env.X)]
+                  | if . == [] then "" else [.[] | select(.base == env.B) | .number][0] // "-" end' <<< "$prs")
+                if [ -n "$pr" ]; then break; fi
+                if [ "$who" != GitHub ] || [[ $parents == *' '* ]]; then pr=-; break; fi
+                age=$(($(date +%s) - at))
+                echo "$b: no PR for $x ${age}s after its commit. GitHub answered: $prs"
+                if [ "$age" -ge 300 ]; then break; fi
+                sleep 30
+              done
+              if [ -z "$pr" ]; then
+                if [ "$b" = develop ] || [ "$age" -lt 3600 ]; then
+                  echo "::error::$b: the table stops before $x: GitHub does not show its PR yet. The next run asks again."
+                  failed=1
+                  return 0
+                fi
+                echo "::warning::$b: GitHub shows no PR for $x more than an hour after its commit, so its line says it has none"
+                pr=-
+              fi
               stop=0
               if [ "$pr" != - ]; then land "$b" "$pr" "$x"; fi
               if [ "$stop" = 1 ]; then
@@ -303,8 +330,6 @@ jobs:
                 set_top "$pf" final "${frozen[@]}"
               done
               landed=()
-              mkdir -p "${f%/*}"
-              [ -f "$f" ] || printf 'engine\tpr\tbuild\tmerged\t%s\t%s\t%s\tstate\n' "${tcs[@]}" > "$f"
               {
                 head -1 "$f"
                 printf '%s\t%s\t%s.%04d\t%s\t%s\t%s\t%s\tfollow\n' "$x" "$pr" "$v" \
