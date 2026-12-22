@@ -3675,6 +3675,8 @@ expr_run_once_region (EXPR_PROG * prog, int start, int end, EXPR_EVAL_CTX * ctx)
   EXPR_STEP *last = &prog->steps[end - 1];
   int rc;
 
+  /* a step that has computed nothing has the mark 0 (EXPR_STEP.once_exec), which must not pass for this execution's */
+  assert (prog->n_executions > 0);
   if (likely (last->once_exec == prog->n_executions))
     {
       return NO_ERROR;
@@ -4729,7 +4731,7 @@ expr_raw_pos_value (const REGU_VARIABLE * k, const val_descr * vd)
   return &vd->dbval_ptr[k->value.val_pos];
 }
 
-/* the types a NUMERIC leaf's constant may be of (expr_numeric_cmp_const_ok () also bounds a BIGINT's value) */
+/* the types a NUMERIC leaf's constant may be of */
 static bool
 expr_numeric_cmp_type_ok (DB_TYPE type)
 {
@@ -5338,20 +5340,9 @@ expr_scan_pred_kid_eq_list (const void *compiled, int kid, const val_descr * vd,
 bool
 expr_numeric_cmp_const_ok (const DB_VALUE * k)
 {
-  switch (DB_VALUE_DOMAIN_TYPE (k))
-    {
-    case DB_TYPE_SHORT:
-    case DB_TYPE_INTEGER:
-    case DB_TYPE_NUMERIC:
-      return true;
-    case DB_TYPE_BIGINT:
-      /* the interpreter coerces the constant to tp_domain_resolve_default (DB_TYPE_NUMERIC) -- the precision-40
-       * float numeric, which takes any BIGINT exactly; the batch keeps a narrower window so the coefficient at the
-       * column's scale stays well inside the 10^38 bound eb_num_leaf_constant () reasons with */
-      return db_get_bigint (k) < 1000000000000000LL && db_get_bigint (k) > -1000000000000000LL;
-    default:
-      return false;
-    }
+  /* any value of an integer type: its magnitude takes 19 digits, and a leaf's constant that leaves the 38 digits of the
+   * column at the column's scale has one result for every row (eb_num_leaf_constant ()) */
+  return expr_numeric_cmp_type_ok (DB_VALUE_DOMAIN_TYPE (k));
 }
 
 int
