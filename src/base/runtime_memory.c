@@ -77,9 +77,7 @@ extern UINTPTR private_heap_id;
 #define RTMEM_MAX_ALLOC_SIZE      (SIZE_MAX - (RTMEM_GRANULE_SIZE * 2U))
 
 #define RTMEM_DECOMMIT_MIN_GRAN   4U	/* 256 KiB minimum OS decommit batch */
-#define RTMEM_MIN_RETAIN_CAP      ((size_t) 1U * 1024U * 1024U)	/* 1 MiB */
-#define RTMEM_MAX_RETAIN_CAP      ((size_t) 5U * 1024U * 1024U)	/* 5 MiB */
-#define RTMEM_DEFAULT_RETAIN_CAP  RTMEM_MIN_RETAIN_CAP
+#define RTMEM_RETAIN_CAP          ((size_t) 1U * 1024U * 1024U)	/* 1 MiB of free memory stays in a heap */
 #define RTMEM_IDLE_RETAIN_CAP     ((size_t) 64U * 1024U)	/* 64 KiB on worker-pool idle return */
 #define RTMEM_REQ_LEAK_WARN_BYTES ((size_t) 1U * 1024U * 1024U)	/* optdebug warn threshold */
 
@@ -363,7 +361,6 @@ static rtmem_padded_i64_t g_rtmem_tunable = { 0 };
 static rtmem_padded_u64_t g_rtmem_reclaim_epoch = { 0 };
 static rtmem_padded_u64_t g_rtmem_pressure = { 0 };
 static rtmem_padded_u64_t g_rtmem_marked_accounts = { 0 };
-static rtmem_padded_u64_t g_rtmem_retain_cap = { RTMEM_DEFAULT_RETAIN_CAP };
 static rtmem_padded_u64_t g_rtmem_limit_bytes = { 0 };
 
 /* Exported on its own 64B cache line for rtmem_heap_is_aborted_fast. */
@@ -429,12 +426,6 @@ static inline uint64_t
 rtmem_get_reclaim_epoch (void)
 {
   return __atomic_load_n (&g_rtmem_reclaim_epoch.v, __ATOMIC_RELAXED);
-}
-
-static inline size_t
-rtmem_get_retain_cap (void)
-{
-  return (size_t) __atomic_load_n (&g_rtmem_retain_cap.v, __ATOMIC_RELAXED);
 }
 
 static inline bool
@@ -1299,20 +1290,6 @@ rtmem_get_untunable_bytes (void)
 {
   int64_t v = rtmem_sum_untunable ();
   return (v > 0) ? v : 0;
-}
-
-void
-rtmem_set_retain_cap (size_t cap_bytes)
-{
-  if (cap_bytes < RTMEM_MIN_RETAIN_CAP)
-    {
-      cap_bytes = RTMEM_MIN_RETAIN_CAP;
-    }
-  else if (cap_bytes > RTMEM_MAX_RETAIN_CAP)
-    {
-      cap_bytes = RTMEM_MAX_RETAIN_CAP;
-    }
-  __atomic_store_n (&g_rtmem_retain_cap.v, (uint64_t) cap_bytes, __ATOMIC_RELEASE);
 }
 
 void
@@ -2260,7 +2237,7 @@ rtmem_heap_try_park_seg (rtmem_heap_t * heap, rtmem_segment_t * seg, rtmem_segme
 			 size_t * freeable_bytes_p)
 {
   if (heap == NULL || seg == NULL || seg->used_granules != 0 || seg->size != RTMEM_MIN_SEG_BYTES
-      || heap->spare_seg != NULL || rtmem_under_pressure_fast () || rtmem_get_retain_cap () < RTMEM_MIN_SEG_BYTES)
+      || heap->spare_seg != NULL || rtmem_under_pressure_fast ())
     {
       return false;
     }
@@ -2772,7 +2749,7 @@ rtmem_workbuf_free (void *ptr, size_t size)
       assert (heap != NULL && meta->owner_tid == rtmem_self_tid ());
       bool pressure = rtmem_under_pressure_fast () || (heap->seen_reclaim_epoch != rtmem_get_reclaim_epoch ());
       rtmem_return_extent (meta, &heap->workbufs_head, &heap->segments_head, &heap->freeable_bytes,
-			   NULL, NULL, rtmem_get_retain_cap (), pressure, heap);
+			   NULL, NULL, RTMEM_RETAIN_CAP, pressure, heap);
       return;
     }
 
@@ -3049,8 +3026,7 @@ rtmem_heap_clear (UINTPTR heap_id)
   bool pressure = rtmem_under_pressure_fast () || (heap->seen_reclaim_epoch != rtmem_get_reclaim_epoch ());
   if (__builtin_expect (!pressure, 1))
     {
-      size_t cap = rtmem_get_retain_cap ();
-      if (__builtin_expect (heap->warm_extent != 0 && cap >= RTMEM_MIN_EXTENT_BYTES && heap->freeable_bytes <= cap, 1))
+      if (__builtin_expect (heap->warm_extent != 0 && heap->freeable_bytes <= RTMEM_RETAIN_CAP, 1))
 	{
 	  assert (heap->live_chunks == 0 && heap->direct_head == NULL && heap->extents_head != NULL
 		  && heap->extents_head->next == NULL && heap->extents_head->size == RTMEM_MIN_EXTENT_BYTES);
@@ -3065,13 +3041,13 @@ rtmem_heap_clear (UINTPTR heap_id)
 #endif
 	  return;
 	}
-      if (__builtin_expect (heap->live_chunks == 0 && heap->direct_head == NULL && cap >= RTMEM_MIN_EXTENT_BYTES
+      if (__builtin_expect (heap->live_chunks == 0 && heap->direct_head == NULL
 			    && heap->first_ext_span == RTMEM_MIN_EXTENT_BYTES - 2 * sizeof (rtmem_chunk_hdr_t)
 			    && heap->extents_head != NULL && heap->extents_head->next == NULL
 			    && heap->fl.nonempty_mask == 0
 			    && heap->fl.dv == (rtmem_chunk_hdr_t *) ((char *) heap->first_ext_lo
 								     - sizeof (rtmem_chunk_hdr_t))
-			    && heap->freeable_bytes <= cap, 1))
+			    && heap->freeable_bytes <= RTMEM_RETAIN_CAP, 1))
 	{
 	  /* Sole 64 KiB extent is already coalesced into dv; transition to warm without calling cold clear path. */
 #if !defined (NDEBUG)
@@ -3094,7 +3070,7 @@ rtmem_heap_clear (UINTPTR heap_id)
 	    }
 	  return;
 	}
-      rtmem_heap_clear_internal (heap, cap, false, cap >= RTMEM_MIN_EXTENT_BYTES);
+      rtmem_heap_clear_internal (heap, RTMEM_RETAIN_CAP, false, true);
       return;
     }
   rtmem_heap_drop_spare_seg (heap);
@@ -3351,7 +3327,7 @@ rtmem_shard_drain_remote (rtmem_qctx_shard_t * shard)
 	  if (rtmem_under_pressure_fast ())
 	    {
 	      rtmem_return_extent (meta, &shard->extents_head, &shard->segments_head, &shard->freeable_bytes,
-				   &shard->mapped_bytes, qctx->account, rtmem_get_retain_cap (), true, NULL);
+				   &shard->mapped_bytes, qctx->account, RTMEM_RETAIN_CAP, true, NULL);
 	    }
 	  else
 	    {
@@ -3609,8 +3585,7 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 	  rtmem_free_direct_extent (shard->direct_head, &shard->direct_head, &shard->mapped_bytes, qctx->account,
 				    rtmem_heap_stripe (cur_heap));
 	}
-      bool can_park = (cur_heap != NULL && cur_heap->spare_seg == NULL && !rtmem_under_pressure_fast ()
-		       && rtmem_get_retain_cap () >= RTMEM_MIN_SEG_BYTES);
+      bool can_park = (cur_heap != NULL && cur_heap->spare_seg == NULL && !rtmem_under_pressure_fast ());
       if (can_park && shard->is_inline && cur_heap->spare_qctx == NULL && shard->direct_head == NULL
 	  && shard->segments_head != NULL && shard->segments_head->next == NULL
 	  && shard->segments_head->size == RTMEM_MIN_SEG_BYTES && shard->extents_head != NULL
@@ -4814,7 +4789,7 @@ static RTMEM_NOINLINE_COLD void
 rtmem_free_tl_empty_pressure_slow (rtmem_heap_t * heap, rtmem_extent_meta_t * meta)
 {
   rtmem_return_extent (meta, &heap->extents_head, &heap->segments_head, &heap->freeable_bytes,
-		       &heap->untunable_bytes, heap->account, rtmem_get_retain_cap (), true, NULL);
+		       &heap->untunable_bytes, heap->account, RTMEM_RETAIN_CAP, true, NULL);
   rtmem_heap_sync_first_ext (heap);
 }
 
@@ -4948,7 +4923,7 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
 	      if (rtmem_under_pressure_fast ())
 		{
 		  rtmem_return_extent (meta, &shard->extents_head, &shard->segments_head, &shard->freeable_bytes,
-				       &shard->mapped_bytes, qctx->account, rtmem_get_retain_cap (), true, NULL);
+				       &shard->mapped_bytes, qctx->account, RTMEM_RETAIN_CAP, true, NULL);
 		}
 	      else
 		{

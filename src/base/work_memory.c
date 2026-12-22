@@ -227,12 +227,6 @@ workmem_refresh_config (void)
       limit = (size_t) cfg_limit;
     }
 
-  int max_threads = prm_get_integer_value (PRM_ID_CSS_MAX_CLIENTS);
-  if (max_threads < 16)
-    {
-      max_threads = 16;
-    }
-  rtmem_set_retain_cap (target / (4U * (size_t) max_threads));
   rtmem_set_limit_bytes (limit, workmem_on_pressure);
   rtmem_set_untunable_cb (workmem_on_untunable_drift);
 
