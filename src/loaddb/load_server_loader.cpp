@@ -1303,7 +1303,7 @@ namespace cubload
 	    // spread over the buckets of its partitions, so the slots of all their arrays are counted.
 	    // A single large input may exceed the limit and is flushed immediately.
 	    constexpr std::size_t retained_limit = 8 * 1024 * 1024;
-	    const std::size_t queued = m_is_partitioned_class ? m_bucket_slots : m_recdes_collected.capacity ();
+	    const std::size_t queued = m_is_partitioned_class ? m_bucket_slots : m_recdes_collected.size ();
 	    if (m_retained_bytes + queued * sizeof (heap_pending_record) >= retained_limit)
 	      {
 		flush_records ();
