@@ -6366,23 +6366,23 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 	      TP_DOMAIN *curr_set_dom;
 	      TP_DOMAIN *elem_dom;
 	      TP_DOMAIN *new_elem_dom;
-	      TP_DOMAIN *save_elem_dom_next;
+	      TP_DOMAIN one;
 
-	      /* source value already exists, we expect that a collection domain already exists and is cached */
+	      /* source value already exists, we expect that a collection domain already exists and is cached. Other threads
+	       * read it, so it and its element domains are unlinked on the stack, not in place */
 	      curr_set_dom = tp_domain_resolve_value ((DB_VALUE *) src, NULL);
-	      elem_dom = curr_set_dom->setdomain;
-	      curr_set_dom->setdomain = NULL;
 
 	      /* copy only parent collection domain */
-	      p_tmp_desired_domain = tp_domain_copy (curr_set_dom, false);
-	      curr_set_dom->setdomain = elem_dom;
-	      while (elem_dom != NULL)
+	      one = *curr_set_dom;
+	      one.next = NULL;
+	      one.setdomain = NULL;
+	      p_tmp_desired_domain = tp_domain_copy (&one, false);
+	      for (elem_dom = curr_set_dom->setdomain; elem_dom != NULL; elem_dom = elem_dom->next)
 		{
 		  /* create a new domain from this */
-		  save_elem_dom_next = elem_dom->next;
-		  elem_dom->next = NULL;
-		  new_elem_dom = tp_domain_copy (elem_dom, false);
-		  elem_dom->next = save_elem_dom_next;
+		  one = *elem_dom;
+		  one.next = NULL;
+		  new_elem_dom = tp_domain_copy (&one, false);
 
 		  if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (elem_dom)) || TP_DOMAIN_TYPE (elem_dom) == DB_TYPE_CLOB)
 		    {
@@ -6392,7 +6392,6 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 		    }
 
 		  tp_domain_add (&(p_tmp_desired_domain->setdomain), new_elem_dom);
-		  elem_dom = elem_dom->next;
 		}
 
 	      desired_domain = p_tmp_desired_domain;
