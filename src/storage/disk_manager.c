@@ -845,6 +845,19 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   (void) pgbuf_flush_all (thread_p, volid);
   (void) dwb_synchronize (thread_p, vdes, vol_fullname);
 
+  if (ext_info->voltype == DB_PERMANENT_VOLTYPE && volid != LOG_DBFIRST_VOLID)
+    {
+      /* disk_set_link only wrote the link in the previous volume. It must be on disk before the caller counts the new
+       * volume in boot_Db_parm (see dwb_synchronize). */
+      int prev_vdes = fileio_get_volume_descriptor (prev_volid);
+
+      if (dwb_synchronize (thread_p, prev_vdes, fileio_get_volume_label (prev_volid, PEEK)) != prev_vdes)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto exit;
+	}
+    }
+
   fault_inject_random_crash ();
 
   /* todo: temporary is not logged because code should avoid it. this complicated system that uses page buffer should

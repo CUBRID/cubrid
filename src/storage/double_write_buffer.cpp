@@ -2849,6 +2849,14 @@ dwb_add_page (THREAD_ENTRY *thread_p, FILEIO_PAGE *io_page_p, VPID *vpid, bool e
  *
  * NOTE: try to sync the DWB and the volume, but sync only
  *	 the volume if failed to sync the DWB.
+ *
+ *	 Without DWB, only the given volume is synchronized. A caller that depends on the order in which the pages of
+ *	 several volumes reach the disk must call this function for each of them. The volume links and boot_Db_parm
+ *	 depend on it: restart refuses the database when it finds, through the links, fewer permanent volumes than
+ *	 boot_Db_parm counts, or a link to a file that does not exist. Therefore:
+ *	   - to add a volume, synchronize the link to it before boot_Db_parm is written.
+ *	   - to remove a volume, synchronize boot_Db_parm before the link is cut, and the cut link before the file is
+ *	     removed. The rollback of an addition removes a volume, too.
  */
 int dwb_synchronize (THREAD_ENTRY *thread_p, int vol_fd, const char *vlabel)
 {
@@ -3530,6 +3538,10 @@ start:
  * return   : Error code.
  * thread_p (in): The thread entry.
  * all_sync (out): True, if DWB synchronized all permanent volumes.
+ *
+ * NOTE: When all_sync is true, every page that was written through DWB before the call is synchronized in its volume,
+ *	 in SERVER_MODE and in SA_MODE, and the callers do not synchronize any volume again. It is false when DWB is not
+ *	 created: the caller must then synchronize each volume that it needs.
  */
 int
 dwb_flush_force (THREAD_ENTRY *thread_p, bool *all_sync)

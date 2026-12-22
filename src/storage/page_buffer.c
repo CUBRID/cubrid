@@ -16341,8 +16341,8 @@ pgbuf_flush_control_from_dirty_ratio (void)
 }
 
 /*
- * pgbuf_rv_flush_page () - Flush page during recovery. Some changes must be flushed immediately to provide
- *			    consistency, in case server crashes again during recovery.
+ * pgbuf_rv_flush_page () - Flush page during recovery and synchronize its volume. Some changes must be on disk before
+ *			    the next one to provide consistency, in case the system crashes again during recovery.
  *
  * return	 : Error code.
  * thread_p (in) : Thread entry.
@@ -16354,6 +16354,8 @@ pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   PAGE_PTR page_to_flush = NULL;
   VPID vpid_to_flush = VPID_INITIALIZER;
   LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  int vol_fd;
+  int error_code = NO_ERROR;
 
   assert (rcv->pgptr == NULL);
   assert (rcv->length == sizeof (VPID));
@@ -16374,7 +16376,15 @@ pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   pgbuf_flush (thread_p, page_to_flush, DONT_FREE);
   pgbuf_unfix (thread_p, page_to_flush);
 
-  return NO_ERROR;
+  /* The rollback of a volume addition restores boot_Db_parm, then the link in the previous volume, and then removes the
+   * file. Each of them must be on disk before the next one (see dwb_synchronize). */
+  vol_fd = fileio_get_volume_descriptor (vpid_to_flush.volid);
+  if (dwb_synchronize (thread_p, vol_fd, fileio_get_volume_label (vpid_to_flush.volid, PEEK)) != vol_fd)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+    }
+
+  return error_code;
 }
 
 /*
