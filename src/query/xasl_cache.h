@@ -164,6 +164,7 @@ enum xasl_cache_rt_check_result
 };
 
 extern int xcache_initialize (THREAD_ENTRY * thread_p);
+extern size_t xcache_get_max_memory_size (void);
 extern void xcache_finalize (THREAD_ENTRY * thread_p);
 
 extern int xcache_find_sha1 (THREAD_ENTRY * thread_p, const SHA1Hash * sha1, const XASL_CACHE_SEARCH_MODE search_mode,

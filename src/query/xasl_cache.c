@@ -361,6 +361,20 @@ static bool xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, co
 static XCACHE_CLEANUP_REASON xcache_need_cleanup (void);
 
 /*
+ * xcache_get_max_memory_size () - the memory the plan cache may keep in bytes, 0 when it is disabled
+ *
+ * Note: Computed from the parameter, which does not change while the server runs, so it is the same before
+ *	 xcache_initialize ().
+ */
+size_t
+xcache_get_max_memory_size (void)
+{
+  size_t max_entries = (size_t) MAX (prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_ENTRIES), 0);
+
+  return max_entries * XCACHE_ENTRY_MEMORY_SIZE;
+}
+
+/*
  * xcache_initialize () - Initialize XASL cache.
  *
  * return	 : Error Code.
@@ -379,7 +393,7 @@ xcache_initialize (THREAD_ENTRY * thread_p)
   xcache_Soft_capacity = prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_ENTRIES);
   xcache_Time_threshold = prm_get_integer_value (PRM_ID_XASL_CACHE_TIME_THRESHOLD_IN_MINUTES) * 60;
 
-  xcache_Hard_limit = xcache_Soft_capacity * XCACHE_ENTRY_MEMORY_SIZE;
+  xcache_Hard_limit = (INT32) xcache_get_max_memory_size ();
   xcache_Soft_limit = xcache_Hard_limit * 0.8;
 
   xcache_Memory_usage_cache = 0;
@@ -393,7 +407,7 @@ xcache_initialize (THREAD_ENTRY * thread_p)
     }
 
 #if defined (SERVER_MODE)
-  rtmem_set_pool_limit (MAX ((size_t) xcache_Hard_limit, RTMEM_POOL_MIN_KEEP_BYTES));
+  rtmem_set_pool_limit (xcache_Hard_limit);
 #endif /* SERVER_MODE */
 
   xcache_Max_clones = prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_CLONES);
@@ -734,6 +748,18 @@ xcache_alloc_block (size_t size)
 {
 #if defined (SERVER_MODE)
   size_t block_size = size + sizeof (xcache_block_head);
+  if (!xcache_Enabled)
+    {
+      /* it goes with the request */
+      xcache_block_head *head = (xcache_block_head *) malloc (block_size);
+      if (head == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, block_size);
+	  return NULL;
+	}
+      head->arena = NULL;
+      return (char *) (head + 1);
+    }
   /* a block over an extent of the pool gets a mapping of its own */
   rtmem_arena_t *arena =
     rtmem_arena_create ((block_size <= RTMEM_ARENA_MAX_POOL_BLOCK) ? RTMEM_ARENA_HEAD_BYTES + block_size : 0);
@@ -764,9 +790,18 @@ void
 xcache_free_block (char *block)
 {
 #if defined (SERVER_MODE)
-  if (block != NULL)
+  if (block == NULL)
     {
-      rtmem_arena_destroy (((xcache_block_head *) block - 1)->arena);
+      return;
+    }
+  xcache_block_head *head = (xcache_block_head *) block - 1;
+  if (head->arena != NULL)
+    {
+      rtmem_arena_destroy (head->arena);
+    }
+  else
+    {
+      free (head);
     }
 #else /* !SERVER_MODE */
   free (block);
@@ -1778,6 +1813,26 @@ xcache_entry_mark_deleted (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_en
 }
 
 /*
+ * xcache_get_memory_usage () - what counts toward the limits: the entries and the kept clones; once the pool they live
+ *				in is larger than the limit, its free units too, so that room no plan fits in cannot make
+ *				the pool grow on
+ */
+static INT64
+xcache_get_memory_usage (void)
+{
+  INT64 usage = (INT64) xcache_Memory_usage_cache + xcache_Memory_usage_clone;
+#if defined (SERVER_MODE)
+  size_t free_bytes;
+
+  if (rtmem_get_pool_bytes (&free_bytes) > (size_t) xcache_Hard_limit)
+    {
+      usage += free_bytes;
+    }
+#endif /* SERVER_MODE */
+  return usage;
+}
+
+/*
  * xcache_entry_set_request_recompile_flag () - Mark XASL cache entry as "request recompile".
  *
  * return	     : True if the flag was successfully set (or cleared).
@@ -1861,7 +1916,7 @@ static XCACHE_CLEANUP_REASON
 xcache_need_cleanup (void)
 {
   struct timeval current_time;
-  if (xcache_Soft_limit < xcache_Memory_usage_cache + xcache_Memory_usage_clone)
+  if (xcache_Soft_limit < xcache_get_memory_usage ())
     {
       return XCACHE_CLEANUP_FULL_MEMORY;
     }
@@ -2971,11 +3026,10 @@ xcache_retire_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, X
 
       pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
       /* Add the clone before reading the cache usage, so concurrent retirements and inserts cannot miss each other. */
-      INT32 memory_usage = ATOMIC_INC_32 (&xcache_Memory_usage_clone, clone_size);
-      memory_usage += xcache_Memory_usage_cache;
+      (void) ATOMIC_INC_32 (&xcache_Memory_usage_clone, clone_size);
       /* The clones kept for one plan may take up to xcache_Max_plan_size. */
       if (!(xcache_entry->xasl_id.cache_flag & XCACHE_ENTRY_MARK_DELETED)
-	  && memory_usage < xcache_Soft_limit
+	  && xcache_get_memory_usage () < xcache_Soft_limit
 	  && xcache_entry->n_cache_clones < xcache_Max_clones
 	  && ((INT64) (xcache_entry->n_cache_clones + 1) * clone_size) <= xcache_Max_plan_size)
 	{
@@ -3104,8 +3158,8 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       /* TODO :: erase soft capacity */
       int cleanup_count = 0;
       cleanup_memory =
-	(int) (XCACHE_CLEANUP_RATIO * xcache_Soft_limit) + (xcache_Memory_usage_cache + xcache_Memory_usage_clone -
-							    xcache_Soft_limit);
+	(int) MIN (XCACHE_CLEANUP_RATIO * xcache_Soft_limit + (xcache_get_memory_usage () - xcache_Soft_limit),
+		   INT_MAX);
 
       /* Start cleanup. */
       perfmon_inc_stat (thread_p, PSTAT_PC_NUM_FULL);

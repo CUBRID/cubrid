@@ -119,8 +119,8 @@ rtmem_heap_id_to_qctx (UINTPTR heap_id)
 typedef struct rtmem_arena rtmem_arena_t;
 #define RTMEM_ARENA_MAX_POOL_BLOCK ((size_t) 500U * 1024U)	/* a larger one gets a mapping of its own */
 #define RTMEM_ARENA_HEAD_BYTES 192	/* at most, of its first extent */
-#define RTMEM_POOL_MIN_KEEP_BYTES ((size_t) 4U * 1024U * 1024U)	/* also without a plan cache: streams come and go */
 extern void rtmem_set_pool_limit (size_t limit_bytes);
+extern size_t rtmem_get_pool_bytes (size_t * free_bytes);
 extern rtmem_arena_t *rtmem_arena_create (size_t expected_bytes);
 extern void *rtmem_arena_alloc (rtmem_arena_t * arena, size_t size, size_t align);
 extern void rtmem_arena_close (rtmem_arena_t * arena);

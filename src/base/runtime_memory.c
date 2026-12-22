@@ -4130,7 +4130,8 @@ static struct alignas (64) rtmem_pool
   uint32_t n_segs;
   uint32_t n_free;		/* free units */
   size_t keep_bytes;		/* an empty segment goes back to the system only when the pool is larger */
-} g_pool = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, RTMEM_POOL_MIN_KEEP_BYTES };	/* *INDENT-ON* */
+  size_t own_bytes;		/* blocks with a mapping of their own; atomic, not under the mutex */
+} g_pool = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0, 0 };	/* *INDENT-ON* */
 
 static rtmem_pool_seg_t g_pool_segs[RTMEM_POOL_MAX_SEGS];
 static rtmem_pool_index_t g_pool_index[RTMEM_POOL_CLASSES];
@@ -4415,7 +4416,9 @@ rtmem_pool_put (const rtmem_run_t * runs, int n_runs)
       assert ((seg->free_mask & mask) == 0);
       mask |= seg->free_mask;
       g_pool.n_free += runs[k].n_units;
-      if (mask == ~(uint64_t) 0 && g_pool.n_segs * RTMEM_POOL_SEG_BYTES > g_pool.keep_bytes)
+      if (mask == ~(uint64_t) 0
+	  && (g_pool.n_segs * RTMEM_POOL_SEG_BYTES + __atomic_load_n (&g_pool.own_bytes, __ATOMIC_RELAXED)
+	      > g_pool.keep_bytes))
 	{
 	  gone[n_gone++] = *seg;
 	  mask = 0;
@@ -4442,6 +4445,20 @@ rtmem_set_pool_limit (size_t limit_bytes)
   pthread_mutex_lock (&g_pool.mutex);
   g_pool.keep_bytes = limit_bytes;
   pthread_mutex_unlock (&g_pool.mutex);
+}
+
+/*
+ * rtmem_get_pool_bytes () - what the pool holds, free units included
+ *   free_bytes(out): the free units; read without the mutex, so the two may be of different moments
+ *
+ * Note: the pool is a shared cache with a limit of its own: it is not part of the runtime memory that is limited.
+ */
+size_t
+rtmem_get_pool_bytes (size_t * free_bytes)
+{
+  *free_bytes = __atomic_load_n (&g_pool.n_free, __ATOMIC_RELAXED) * RTMEM_POOL_UNIT_BYTES;
+  return __atomic_load_n (&g_pool.n_segs, __ATOMIC_RELAXED) * RTMEM_POOL_SEG_BYTES
+    + __atomic_load_n (&g_pool.own_bytes, __ATOMIC_RELAXED);
 }
 
 static inline uint32_t
@@ -4480,6 +4497,7 @@ rtmem_arena_alloc_own (rtmem_arena_t * arena, size_t size)
       arena->runs->next = run;
     }
   arena->own_bytes += map;
+  __atomic_fetch_add (&g_pool.own_bytes, map, __ATOMIC_RELAXED);
   return run + 1;
 }
 
@@ -4597,15 +4615,10 @@ rtmem_arena_extend (rtmem_arena_t * arena, size_t size)
 {
   assert (arena->closed);
   pthread_mutex_lock (&arena->mutex);
-  size_t held = arena->held;
   size_t before = arena->n_units * RTMEM_POOL_UNIT_BYTES + arena->own_bytes;
   void *p = rtmem_arena_get (arena, size, RTMEM_ALIGN);
   rtmem_arena_return_unused (arena);
   arena->held += arena->n_units * RTMEM_POOL_UNIT_BYTES + arena->own_bytes - before;
-  if (arena->held != held)
-    {
-      rtmem_add_untunable (NULL, (int64_t) (arena->held - held), 0);
-    }
   pthread_mutex_unlock (&arena->mutex);
   return p;
 }
@@ -4625,6 +4638,7 @@ rtmem_arena_put_chain (rtmem_run_t * chain)
 	  size_t map = (size_t) chain->seg << RTMEM_GRANULE_SHIFT;
 	  rtmem_own_map_t own = *(rtmem_own_map_t *) ((char *) chain + map - sizeof (rtmem_own_map_t));
 	  rtmem_arena_unmap (chain, map, own.raw_base, own.raw_size);
+	  __atomic_fetch_sub (&g_pool.own_bytes, map, __ATOMIC_RELAXED);
 	}
       else
 	{
@@ -4706,7 +4720,6 @@ rtmem_arena_close (rtmem_arena_t * arena)
   arena->closed = true;
   rtmem_arena_return_unused (arena);
   arena->held += arena->n_units * RTMEM_POOL_UNIT_BYTES + arena->own_bytes;
-  rtmem_add_untunable (NULL, (int64_t) arena->held, 0);
 }
 
 /* What the arena took: whole units and mappings, their unused ends included. */
@@ -4724,7 +4737,6 @@ rtmem_arena_destroy (rtmem_arena_t * arena)
       rtmem_arena_close (arena);	/* the build failed */
     }
   pthread_mutex_destroy (&arena->mutex);
-  rtmem_add_untunable (NULL, -((int64_t) arena->held), 0);
 
   rtmem_run_t *runs = arena->runs;	/* the arena goes with its first run */
 #if !defined (NDEBUG)
