@@ -277,11 +277,11 @@ static XASL_NODE *pt_find_oid_scan_block (XASL_NODE * xasl, OID * oid);
 static PT_NODE *pt_numbering_set_continue_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_find_numbering_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static bool pt_has_numbering (PARSER_CONTEXT * parser, PT_NODE * tree);
-static int pt_fix_first_term_expr_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
+static int pt_fix_first_term_expr_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp, int iss_ncols,
 					   PT_NODE ** term_exprs);
 static int pt_fix_first_term_func_index_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
 						 PT_NODE ** term_exprs);
-static int pt_create_iss_range (INDX_INFO * indx_infop, TP_DOMAIN * domain);
+static int pt_create_iss_range (INDX_INFO * indx_infop, TP_DOMAIN * domain, SM_ATTRIBUTE ** attributes);
 static PT_NODE *pt_iss_seq_filter_terms (PARSER_CONTEXT * parser, QO_PLAN * plan, QO_XASL_INDEX_INFO * index_pred,
 					 PT_NODE * where_key_part);
 static int pt_init_pred_expr_context (PARSER_CONTEXT * parser, PT_NODE * predicate, PT_NODE * spec,
@@ -14803,10 +14803,12 @@ pt_iss_seq_filter_terms (PARSER_CONTEXT * parser, QO_PLAN * plan, QO_XASL_INDEX_
  * but we must create the basic regu var scaffolding here.
  */
 static int
-pt_create_iss_range (INDX_INFO * indx_infop, TP_DOMAIN * domain)
+pt_create_iss_range (INDX_INFO * indx_infop, TP_DOMAIN * domain, SM_ATTRIBUTE ** attributes)
 {
   KEY_RANGE *kr = NULL;
   REGU_VARIABLE *key1 = NULL, *v1 = NULL;
+  REGU_VARIABLE_LIST *operand_p;
+  int col;
 
   if (indx_infop == NULL)
     {
@@ -14847,23 +14849,30 @@ pt_create_iss_range (INDX_INFO * indx_infop, TP_DOMAIN * domain)
 
   key1->value.funcp->ftype = F_MIDXKEY;
 
-  regu_alloc (key1->value.funcp->operand);
-  if (key1->value.funcp->operand == NULL)
+  /* a value for each skipped column */
+  operand_p = &key1->value.funcp->operand;
+  for (col = 0; col < indx_infop->use_iss; col++)
     {
-      return ER_FAILED;
+      regu_alloc (*operand_p);
+      if (*operand_p == NULL)
+	{
+	  return ER_FAILED;
+	}
+
+      (*operand_p)->next = NULL;
+
+      v1 = &((*operand_p)->value);
+
+      v1->type = TYPE_DBVAL;
+
+      v1->domain = (col == 0) ? domain : attributes[col]->domain;
+      v1->flags = 0;
+      db_make_null (&v1->value.dbval);
+
+      v1->vfetch_to = NULL;
+
+      operand_p = &(*operand_p)->next;
     }
-
-  key1->value.funcp->operand->next = NULL;
-
-  v1 = &(key1->value.funcp->operand->value);
-
-  v1->type = TYPE_DBVAL;
-
-  v1->domain = domain;
-  v1->flags = 0;
-  db_make_null (&v1->value.dbval);
-
-  v1->vfetch_to = NULL;
 
   /* upper bound is not needed */
   kr->key2 = NULL;
@@ -16102,11 +16111,12 @@ exit_on_error:
 
 
 /*
- * pt_fix_first_term_expr_for_iss () - allocates needed first term for the
+ * pt_fix_first_term_expr_for_iss () - allocates needed first terms for the
  *                                  index skip scan optimization (ISS)
  *   return:
  *   parser(in):
  *   index_entryp(in):
+ *   iss_ncols(in): the leading columns the scan skips, a term [Ci=?] for each
  *   term_exprs(in):
  *
  * Notes:
@@ -16127,7 +16137,8 @@ exit_on_error:
  * the tree etc).
  */
 static int
-pt_fix_first_term_expr_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp, PT_NODE ** term_exprs)
+pt_fix_first_term_expr_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp, int iss_ncols,
+				PT_NODE ** term_exprs)
 {
   PT_NODE *expr = NULL;
   PT_NODE *arg = NULL;
@@ -16136,62 +16147,67 @@ pt_fix_first_term_expr_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_
   QO_SEGMENT *seg;
   QO_NODE *head;
   DB_VALUE temp_null;
+  int col;
 
-  /* better than leaving it uninitialized */
-  term_exprs[0] = NULL;
-
-  if (index_entryp->nsegs <= 1 || index_entryp->seg_idxs[1] == -1)
+  for (col = 0; col < iss_ncols; col++)
     {
-      assert (index_entryp->nsegs > 1 && index_entryp->seg_idxs[1] != -1);
-      goto exit_error;
+      /* better than leaving it uninitialized */
+      term_exprs[col] = NULL;
+    }
+
+  if (iss_ncols < 1 || index_entryp->nsegs <= iss_ncols || index_entryp->seg_idxs[iss_ncols] == -1)
+    {
+      assert (iss_ncols >= 1 && index_entryp->nsegs > iss_ncols && index_entryp->seg_idxs[iss_ncols] != -1);
+      return ER_FAILED;
     }
 
   if (index_entryp->constraints->func_index_info && index_entryp->constraints->func_index_info->col_id == 0)
     {
-      if (pt_fix_first_term_func_index_for_iss (parser, index_entryp, term_exprs) != NO_ERROR)
-	{
-	  goto exit_error;
-	}
-      return NO_ERROR;
+      assert (iss_ncols == 1);
+      return pt_fix_first_term_func_index_for_iss (parser, index_entryp, term_exprs);
     }
 
-  arg = pt_name (parser, index_entryp->constraints->attributes[0]->header.name);
-  if (arg == NULL)
-    {
-      goto exit_error;
-    }
-
-  /* SEG IDXS [1] is the SECOND column of the index */
-  seg = QO_ENV_SEG (index_entryp->terms.env, index_entryp->seg_idxs[1]);
+  /* the column the terms start at is one of this node's */
+  seg = QO_ENV_SEG (index_entryp->terms.env, index_entryp->seg_idxs[iss_ncols]);
   head = QO_SEG_HEAD (seg);
   spec = head->entity_spec;
 
-  arg->info.name.spec_id = spec->info.spec.id;
-  arg->info.name.meta_class = PT_NORMAL;
-  arg->info.name.resolved = spec->info.spec.range_var->info.name.original;
-
-  arg->data_type = pt_domain_to_data_type (parser, index_entryp->constraints->attributes[0]->domain);
-  if (arg->data_type == NULL)
+  for (col = 0; col < iss_ncols; col++)
     {
-      goto exit_error;
+      arg = pt_name (parser, index_entryp->constraints->attributes[col]->header.name);
+      if (arg == NULL)
+	{
+	  goto exit_error;
+	}
+
+      arg->info.name.spec_id = spec->info.spec.id;
+      arg->info.name.meta_class = PT_NORMAL;
+      arg->info.name.resolved = spec->info.spec.range_var->info.name.original;
+
+      arg->data_type = pt_domain_to_data_type (parser, index_entryp->constraints->attributes[col]->domain);
+      if (arg->data_type == NULL)
+	{
+	  goto exit_error;
+	}
+
+      arg->type_enum = arg->data_type->type_enum;
+
+      db_make_null (&temp_null);
+      val = pt_dbval_to_value (parser, &temp_null);
+      if (val == NULL)
+	{
+	  goto exit_error;
+	}
+
+      expr = pt_expression_2 (parser, PT_EQ, arg, val);
+      if (expr == NULL)
+	{
+	  goto exit_error;
+	}
+
+      term_exprs[col] = expr;
+      arg = val = expr = NULL;
     }
-
-  arg->type_enum = arg->data_type->type_enum;
-
-  db_make_null (&temp_null);
-  val = pt_dbval_to_value (parser, &temp_null);
-  if (val == NULL)
-    {
-      goto exit_error;
-    }
-
-  expr = pt_expression_2 (parser, PT_EQ, arg, val);
-  if (expr == NULL)
-    {
-      goto exit_error;
-    }
-
-  term_exprs[0] = expr;
 
   return NO_ERROR;
 
@@ -16477,22 +16493,24 @@ pt_decide_key_bound (PARSER_CONTEXT * parser, INDX_INFO * indx_infop, REGU_VARIA
     }
 
   assert (bound->type == TYPE_FUNC && bound->value.funcp->ftype == F_MIDXKEY);
-  REGU_VARIABLE_LIST first = bound->value.funcp->operand, operand = first;
+  REGU_VARIABLE_LIST operand = bound->value.funcp->operand;
   TP_DOMAIN *columns = NULL, *last = NULL;
   bool mixed = false;
   int error = NO_ERROR;
+  int position = 0;
   for (const TP_DOMAIN * column = key_type->setdomain; column != NULL; column = column->next)
     {
       written = column;
       if (operand != NULL)
 	{
-	  /* an index skip scan's first column is the skip value, read from the index */
-	  if (!(indx_infop->use_iss && operand == first))
+	  /* an index skip scan's first columns are the skip values, read from the index */
+	  if (position >= indx_infop->use_iss)
 	    {
 	      error = pt_decide_key_element (parser, &operand->value, column, true, &written, &kept);
 	      mixed = mixed || kept;
 	    }
 	  operand = operand->next;
+	  position++;
 	}
       TP_DOMAIN *copy = error == NO_ERROR ? domain_copy_one (written) : NULL;
       if (copy == NULL)
@@ -16982,7 +17000,7 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
     {
       assert (index_entryp->iss_eligible);
 
-      rc = pt_fix_first_term_expr_for_iss (parser, index_entryp, term_exprs);
+      rc = pt_fix_first_term_expr_for_iss (parser, index_entryp, qo_plan_iss_ncols (plan), term_exprs);
       if (rc != NO_ERROR)
 	{
 	  PT_INTERNAL_ERROR (parser, "index plan generation - invalid expr for iss");
@@ -17130,13 +17148,15 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
       rc =
 	pt_create_iss_range (indx_infop,
 			     tp_domain_resolve (fi_info->fi_domain->type->id, class_, fi_info->fi_domain->precision,
-						fi_info->fi_domain->scale, NULL, fi_info->fi_domain->collation_id));
+						fi_info->fi_domain->scale, NULL, fi_info->fi_domain->collation_id),
+			     index_entryp->constraints->attributes);
     }
   else
     {
       indx_infop->func_idx_col_id = -1;
 
-      rc = pt_create_iss_range (indx_infop, index_entryp->constraints->attributes[0]->domain);
+      rc = pt_create_iss_range (indx_infop, index_entryp->constraints->attributes[0]->domain,
+				index_entryp->constraints->attributes);
     }
   if (rc != NO_ERROR)
     {

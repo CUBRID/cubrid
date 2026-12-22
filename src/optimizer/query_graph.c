@@ -9535,19 +9535,46 @@ qo_iss_seg_has_terms (QO_INDEX_ENTRY * index_entry, int col)
 }
 
 /*
+ * qo_iss_skip_cols_ok () - whether an index skip scan may skip the first k columns of an index
+ *   return: true if it may
+ *   index_entry(in): The index entry
+ *   k(in): the leading columns to skip
+ *
+ * Note: the statistics have up to BTREE_STATS_PKEYS_NUM key prefixes. A function index's expression is not among the
+ *       attributes, which give the skipped columns' domains, unless it is the only column skipped.
+ */
+bool
+qo_iss_skip_cols_ok (QO_INDEX_ENTRY * index_entry, int k)
+{
+  const SM_FUNCTION_INFO *fi_info = index_entry->constraints->func_index_info;
+
+  if (k <= 0 || k >= index_entry->nsegs || k > BTREE_STATS_PKEYS_NUM)
+    {
+      return false;
+    }
+
+  return fi_info == NULL || (fi_info->col_id == 0 ? k == 1 : fi_info->col_id >= k);
+}
+
+/*
  * qo_iss_sarg_skip_cols () - the leading index columns an index skip scan of the WHERE terms skips
- *   return: 1 when no term bounds the first column and a term bounds the second, 0 otherwise
+ *   return: k when no term bounds the first k columns and a term bounds column k, 0 otherwise
  *   index_entry(in): The index entry
  */
 static int
 qo_iss_sarg_skip_cols (QO_INDEX_ENTRY * index_entry)
 {
-  if (qo_iss_seg_has_terms (index_entry, 0) || !qo_iss_seg_has_terms (index_entry, 1))
+  int k;
+
+  for (k = 0; k < index_entry->nsegs; k++)
     {
-      return 0;
+      if (qo_iss_seg_has_terms (index_entry, k))
+	{
+	  break;
+	}
     }
 
-  return 1;
+  return qo_iss_skip_cols_ok (index_entry, k) ? k : 0;
 }
 
 static bool

@@ -187,7 +187,7 @@ static int check_key_vals (KEY_VAL_RANGE * key_vals, int key_cnt, QPROC_KEY_VAL_
 			   const DOMAIN_KEY_RANGES * ranges);
 static int scan_dbvals_to_midxkey (THREAD_ENTRY * thread_p, DB_VALUE * retval, bool * indexal,
 				   TP_DOMAIN * btree_domainp, int num_term, REGU_VARIABLE * func, VAL_DESCR * vd,
-				   int key_minmax, bool is_iss, TP_DOMAIN * key_domain);
+				   int key_minmax, int iss_ncols, TP_DOMAIN * key_domain);
 /* scan_regu_key_to_index_key is declared in scan_manager.h (used by parallel index scan) */
 static int scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_limit_upper,
 				  DB_BIGINT * key_limit_lower);
@@ -249,6 +249,8 @@ static int scan_save_range_details (INDX_SCAN_ID * isidp_src, ISS_RANGE_DETAILS 
 static void scan_iss_note_next_value (INDX_SCAN_ID * isidp);
 static bool scan_iss_ranges_empty (INDX_SCAN_ID * isidp);
 static void scan_iss_turn_sequential (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, bool descending_scan);
+static void scan_clear_iss_key_value (REGU_VARIABLE * key, int iss_ncols);
+static TP_DOMAIN *scan_iss_last_skip_domain (const INDX_SCAN_ID * isidp);
 static RANGE_TYPE scan_index_range_type (const INDX_SCAN_ID * isidp);
 static void scan_index_key_ranges (INDX_SCAN_ID * isidp, KEY_RANGE * seq_range, int *key_cnt, KEY_RANGE ** key_ranges,
 				   RANGE_TYPE * range_type);
@@ -273,7 +275,6 @@ static HASH_METHOD check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, i
 int
 scan_init_iss (INDX_SCAN_ID * isidp)
 {
-  DB_VALUE *last_key = NULL;
   INDEX_SKIP_SCAN *iss = NULL;
 
   if (isidp == NULL)
@@ -338,14 +339,8 @@ scan_init_iss (INDX_SCAN_ID * isidp)
       return ER_FAILED;
     }
 
-  /* reset key value */
-  last_key = &iss->skipped_range->key1->value.funcp->operand->value.value.dbval;
-
-  if (!DB_IS_NULL (last_key))
-    {
-      pr_clear_value (last_key);
-      db_make_null (last_key);
-    }
+  /* reset key values */
+  scan_clear_iss_key_value (iss->skipped_range->key1, isidp->indx_info->use_iss);
 
   return NO_ERROR;
 }
@@ -508,6 +503,25 @@ scan_iss_ranges_empty (INDX_SCAN_ID * isidp)
 }
 
 /*
+ * scan_iss_last_skip_domain () - the domain of the last column an index skip scan skips
+ *   return: the domain, whose direction is the one the search for the next values goes in
+ *   isidp(in): index skip scan
+ */
+static TP_DOMAIN *
+scan_iss_last_skip_domain (const INDX_SCAN_ID * isidp)
+{
+  TP_DOMAIN *dom = isidp->bt_scan.btid_int.key_type->setdomain;
+  int col;
+
+  for (col = 1; col < isidp->indx_info->use_iss && dom->next != NULL; col++)
+    {
+      dom = dom->next;
+    }
+
+  return dom;
+}
+
+/*
  * scan_iss_turn_sequential () - make an index skip scan read the rest of the index in one range, its key range terms
  *				 evaluated with the key filter
  *   return: none
@@ -531,7 +545,7 @@ scan_iss_turn_sequential (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, bool de
 
   isidp->key_pred.pred_expr = isidp->indx_info->iss_seq_filter;
   isidp->key_pred.pr_eval_fnc = eval_fnc (thread_p, isidp->indx_info->iss_seq_filter, &single_node_type);
-  isidp->bt_scan.btid_int.part_key_desc = isidp->bt_scan.btid_int.key_type->setdomain->is_desc;
+  isidp->bt_scan.btid_int.part_key_desc = scan_iss_last_skip_domain (isidp)->is_desc;
 
   iss->seq_desc = descending_scan;
   iss->current_op = ISS_OP_SEQUENTIAL;
@@ -634,7 +648,9 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
   ISS_RANGE_DETAILS scan_range_det, fetch_range_det;
   bool descending_skip_key = false;
   bool descending_scan = false;
-  int i;
+  int iss_ncols;
+  DB_VALUE skip_values[BTREE_STATS_PKEYS_NUM];
+  int i, col;
 
   if (isidp == NULL)
     {
@@ -677,8 +693,9 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
     }
 
   /* populate local variables iss and last_key */
-  descending_skip_key = isidp->bt_scan.btid_int.key_type->setdomain->is_desc;
+  descending_skip_key = scan_iss_last_skip_domain (isidp)->is_desc;
   iss = &isidp->iss;
+  iss_ncols = isidp->indx_info->use_iss;
   last_key = &iss->skipped_range->key1->value.funcp->operand->value.value.dbval;
 
   if (iss->current_op == ISS_OP_NONE)
@@ -697,10 +714,10 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
 	  descending_scan = !descending_scan;
 	}
 
-      if (descending_scan)
+      if (descending_scan && iss_ncols == 1)
 	{
 	  /* if we're doing a descending scan, we can stop before searching for first_column < NULL since it won't
-	   * produce any results */
+	   * produce any results; with more skipped columns, (v1, NULL) is followed by other values of v1 */
 	  if (DB_IS_NULL (last_key))
 	    {
 	      pr_clear_value (last_key);
@@ -799,76 +816,73 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
 
   else if (DB_VALUE_DOMAIN_TYPE (last_key) == DB_TYPE_MIDXKEY)
     {
-      /* scan_get_index_oidset() returned a midxkey */
-      DB_VALUE first_midxkey_val;
-      DB_VALUE tmp;
-      int ret;
+      /* scan_get_index_oidset() returned the key it found, whose first columns are the next values of the skipped
+       * ones; they go into the fetch range's operands, the first holding the key until then */
+      REGU_VARIABLE_LIST operand;
+      DB_VALUE element;
+      int ret = NO_ERROR;
 
-      /* initialize temporary variables */
-      db_make_null (&first_midxkey_val);
-      db_make_null (&tmp);
-
-      /* put pointer to first value of midxkey into first_midxkey_val */
-      ret = pr_midxkey_get_element_nocopy (&last_key->data.midxkey, 0, &first_midxkey_val, NULL, NULL);
+      for (col = 0; col < iss_ncols; col++)
+	{
+	  db_make_null (&skip_values[col]);
+	}
+      for (col = 0; col < iss_ncols && ret == NO_ERROR; col++)
+	{
+	  db_make_null (&element);
+	  ret = pr_midxkey_get_element_nocopy (&last_key->data.midxkey, col, &element, NULL, NULL);
+	  if (ret == NO_ERROR)
+	    {
+	      ret = pr_clone_value (&element, &skip_values[col]);
+	    }
+	  pr_clear_value (&element);
+	}
       if (ret != NO_ERROR)
 	{
+	  for (col = 0; col < iss_ncols; col++)
+	    {
+	      pr_clear_value (&skip_values[col]);
+	    }
 	  scan_restore_range_details (&scan_range_det, isidp);
 	  return S_ERROR;
 	}
 
-      /* first_midxkey_val may hold pointer to first value from last_key, which we actually want to place in last_key.
-       * steps: 1. clone first_midxkey_val to a temp variable so we have a DB_VALUE independent of last_key 2. clear
-       * last_key (no longer holds important data) 3. clone temp variable to last_key (for later use) 4. clear tmp (we
-       * no longer need it) */
-      pr_clone_value (&first_midxkey_val, &tmp);
-      pr_clear_value (last_key);
-      pr_clone_value (&tmp, last_key);
-      pr_clear_value (&tmp);
-      pr_clear_value (&first_midxkey_val);
+      for (operand = iss->skipped_range->key1->value.funcp->operand, col = 0; operand != NULL && col < iss_ncols;
+	   operand = operand->next, col++)
+	{
+	  pr_clear_value (&operand->value.value.dbval);
+	  pr_clone_value (&skip_values[col], &operand->value.value.dbval);
+	  pr_clear_value (&skip_values[col]);
+	}
     }
 
   scan_iss_note_next_value (isidp);
 
-  /* use last_key in scan_range */
+  /* use the skipped columns' values in scan_range */
   for (i = 0; i < scan_range_det.key_cnt; i++)
     {
       KEY_RANGE *kr = &(scan_range_det.key_ranges[i]);
+      REGU_VARIABLE *bounds[2] = { kr->key1, kr->key2 };
+      int b;
 
-      if (kr == NULL)
+      for (b = 0; b < 2; b++)
 	{
-	  continue;
-	}
+	  REGU_VARIABLE_LIST from, to;
 
-      if (kr->key1 != NULL)
-	{
-	  assert_release (kr->key1->type == TYPE_FUNC && TP_DOMAIN_TYPE (kr->key1->domain) == DB_TYPE_MIDXKEY);
-	  assert_release (kr->key1->value.funcp->operand);
-
-	  if (kr->key1->value.funcp->operand != NULL)
+	  if (bounds[b] == NULL)
 	    {
-	      REGU_VARIABLE *regu = &kr->key1->value.funcp->operand->value;
-
-	      /* the skip value is the first index column's: the key writes it under that column's domain */
-	      regu->type = TYPE_DBVAL;
-
-	      pr_clear_value (&regu->value.dbval);
-	      pr_clone_value (last_key, &regu->value.dbval);
+	      continue;
 	    }
-	}
 
-      if (kr->key2 != NULL)
-	{
-	  assert_release (kr->key2->type == TYPE_FUNC && TP_DOMAIN_TYPE (kr->key2->domain) == DB_TYPE_MIDXKEY);
-	  assert_release (kr->key2->value.funcp->operand);
+	  assert_release (bounds[b]->type == TYPE_FUNC && TP_DOMAIN_TYPE (bounds[b]->domain) == DB_TYPE_MIDXKEY);
+	  assert_release (bounds[b]->value.funcp->operand);
 
-	  if (kr->key2->value.funcp->operand != NULL)
+	  /* the skip values are the first index columns': the key writes them under those columns' domains */
+	  for (from = iss->skipped_range->key1->value.funcp->operand, to = bounds[b]->value.funcp->operand, col = 0;
+	       from != NULL && to != NULL && col < iss_ncols; from = from->next, to = to->next, col++)
 	    {
-	      REGU_VARIABLE *regu = &kr->key2->value.funcp->operand->value;
-
-	      regu->type = TYPE_DBVAL;
-
-	      pr_clear_value (&regu->value.dbval);
-	      pr_clone_value (last_key, &regu->value.dbval);
+	      to->value.type = TYPE_DBVAL;
+	      pr_clear_value (&to->value.value.dbval);
+	      pr_clone_value (&from->value.value.dbval, &to->value.value.dbval);
 	    }
 	}
     }
@@ -1762,7 +1776,7 @@ scan_dedup_or_merge_key_ranges (RANGE_TYPE range_type, KEY_VAL_RANGE * key_vals,
  *   func (in): the bound's F_MIDXKEY
  *   vd (in):
  *   key_minmax (in):
- *   is_iss (in)
+ *   iss_ncols (in): the leading columns an index skip scan skips, whose values may be NULL
  *   key_domain (in): the domain the key is written with: the index's, or the one XASL generation made for a bound
  *		      with a column that keeps its value's own domain (KEY_RANGE.key1_domain / key2_domain)
  *
@@ -1773,7 +1787,7 @@ scan_dedup_or_merge_key_ranges (RANGE_TYPE range_type, KEY_VAL_RANGE * key_vals,
  */
 static int
 scan_dbvals_to_midxkey (THREAD_ENTRY * thread_p, DB_VALUE * retval, bool * indexable, TP_DOMAIN * btree_domainp,
-			int num_term, REGU_VARIABLE * func, VAL_DESCR * vd, int key_minmax, bool is_iss,
+			int num_term, REGU_VARIABLE * func, VAL_DESCR * vd, int key_minmax, int iss_ncols,
 			TP_DOMAIN * key_domain)
 {
   int ret = NO_ERROR;
@@ -1832,9 +1846,9 @@ scan_dbvals_to_midxkey (THREAD_ENTRY * thread_p, DB_VALUE * retval, bool * index
 
       if (DB_IS_NULL (val))
 	{
-	  if (is_iss && written == 0)
+	  if (written < iss_ncols)
 	    {
-	      /* If this is INDEX SKIP SCAN we allow the first column to be NULL; it is not written */
+	      /* an index skip scan's skipped columns may be NULL; it is not written */
 	      values[written++] = val;
 	      continue;
 	    }
@@ -1903,9 +1917,9 @@ scan_dbvals_to_midxkey (THREAD_ENTRY * thread_p, DB_VALUE * retval, bool * index
 
       if (DB_IS_NULL (val))
 	{
-	  /* There is nothing to write for NULL (an index skip scan's first column). Just make sure the bit is not
+	  /* There is nothing to write for NULL (an index skip scan's skipped column). Just make sure the bit is not
 	   * set */
-	  assert (is_iss && i == 0);
+	  assert (i < iss_ncols);
 	  assert (or_multi_is_null (nullmap_ptr, i));
 	  continue;
 	}
@@ -2048,7 +2062,8 @@ scan_regu_key_to_index_key (THREAD_ENTRY * thread_p, KEY_RANGE * key_ranges, KEY
 
 	  ret =
 	    scan_dbvals_to_midxkey (thread_p, &key_val_range->key1, &indexable, btree_domainp,
-				    key_val_range->num_index_term, key_ranges->key1, vd, key_minmax, iscan_id->iss.use,
+				    key_val_range->num_index_term, key_ranges->key1, vd, key_minmax,
+				    iscan_id->iss.use ? iscan_id->indx_info->use_iss : 0,
 				    key_ranges->key1_domain != NULL ? key_ranges->key1_domain : btree_domainp);
 	}
       else
@@ -2104,7 +2119,8 @@ scan_regu_key_to_index_key (THREAD_ENTRY * thread_p, KEY_RANGE * key_ranges, KEY
 
 	  ret =
 	    scan_dbvals_to_midxkey (thread_p, &key_val_range->key2, &indexable, btree_domainp,
-				    key_val_range->num_index_term, key_ranges->key2, vd, key_minmax, iscan_id->iss.use,
+				    key_val_range->num_index_term, key_ranges->key2, vd, key_minmax,
+				    iscan_id->iss.use ? iscan_id->indx_info->use_iss : 0,
 				    key_ranges->key2_domain != NULL ? key_ranges->key2_domain : btree_domainp);
 	}
       else
@@ -5263,25 +5279,29 @@ scan_next_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
 }
 
 /*
- * scan_clear_iss_key_value () - release the value that index skip scan wrote into the first operand of a key
- *				 range bound and put back the NULL of the term XASL generation made up for it
+ * scan_clear_iss_key_value () - release the values that index skip scan wrote into the first operands of a key
+ *				 range bound and put back the NULLs of the terms XASL generation made up for them
  *   key(in/out): key1 or key2 of a key range (may be NULL)
+ *   iss_ncols(in): the leading columns the scan skips
  */
 static void
-scan_clear_iss_key_value (REGU_VARIABLE * key)
+scan_clear_iss_key_value (REGU_VARIABLE * key, int iss_ncols)
 {
-  REGU_VARIABLE *first;
+  regu_variable_list_node *operand;
+  int col;
 
-  if (key == NULL || key->type != TYPE_FUNC || key->value.funcp == NULL || key->value.funcp->operand == NULL)
+  if (key == NULL || key->type != TYPE_FUNC || key->value.funcp == NULL)
     {
       return;
     }
 
-  first = &key->value.funcp->operand->value;
-  if (first->type == TYPE_DBVAL)
+  for (operand = key->value.funcp->operand, col = 0; operand != NULL && col < iss_ncols; operand = operand->next, col++)
     {
-      pr_clear_value (&first->value.dbval);
-      db_make_null (&first->value.dbval);
+      if (operand->value.type == TYPE_DBVAL)
+	{
+	  pr_clear_value (&operand->value.value.dbval);
+	  db_make_null (&operand->value.value.dbval);
+	}
     }
 }
 
@@ -5405,8 +5425,8 @@ scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
 	  for (i = 0; i < key_info->key_cnt; i++)
 	    {
-	      scan_clear_iss_key_value (key_info->key_ranges[i].key1);
-	      scan_clear_iss_key_value (key_info->key_ranges[i].key2);
+	      scan_clear_iss_key_value (key_info->key_ranges[i].key1, isidp->indx_info->use_iss);
+	      scan_clear_iss_key_value (key_info->key_ranges[i].key2, isidp->indx_info->use_iss);
 	    }
 	}
       /* clear last_key */

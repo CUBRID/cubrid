@@ -3339,7 +3339,7 @@ qo_iss_join_start_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * inde
   first_col = qo_index_terms_first_col (env, index_entry, &terms);
   bitset_delset (&terms);
 
-  return (first_col == 1 && first_col < index_entry->nsegs) ? first_col : 0;
+  return qo_iss_skip_cols_ok (index_entry, first_col) ? first_col : 0;
 }
 
 /*
@@ -3582,7 +3582,7 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
       assert (!qo_is_filter_index (index_entryp));
 
       t = qo_index_terms_first_col (env, index_entryp, &(plan->plan_un.scan.terms));
-      if (t > 0 && t < index_entryp->nsegs)
+      if (qo_iss_skip_cols_ok (index_entryp, t))
 	{
 	  plan->plan_un.scan.iss_ncols = t;
 	  plan->plan_un.scan.index_iss = true;
@@ -4211,7 +4211,8 @@ qo_iscan_cost (QO_PLAN * planp)
   /* set selectivity limit */
   if (qo_is_index_iss_scan (planp))
     {
-      index = i;
+      /* the key prefix holds the skipped columns too */
+      index = i + qo_plan_iss_ncols (planp) - 1;
     }
   else
     {
@@ -4311,8 +4312,10 @@ qo_iscan_cost (QO_PLAN * planp)
 
 	  bool known;
 
+	  int k = MIN (qo_plan_iss_ncols (planp), pkeys_num);
+
 	  /* a list searches the next value once and reads each of its keys there: half a leaf page more each */
-	  iss_leaves = cum_statsp->pkeys[0] * (qo_scan_key_list_len (planp, &known) + 1.0) / 2.0;
+	  iss_leaves = cum_statsp->pkeys[k - 1] * (qo_scan_key_list_len (planp, &known) + 1.0) / 2.0;
 	}
     }
 

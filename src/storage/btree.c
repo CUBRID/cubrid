@@ -21841,6 +21841,12 @@ btree_apply_key_range_and_filter (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, boo
 		   * be NULL since ISS has to return the results for which the first column of the index is NULL. */
 		  allow_null_in_midxkey = true;
 		}
+	      else if (is_iss && bts->index_scan_idp->iss.current_op != ISS_OP_DO_RANGE_SEARCH)
+		{
+		  /* the search for the next values of the skipped columns, or the reading in key order after them, bounds
+		   * only skipped columns: a group whose last one is NULL, as (2, NULL), has keys to return too */
+		  allow_null_in_midxkey = true;
+		}
 	      if (!allow_null_in_midxkey)
 		{
 		  *is_key_filter_satisfied = false;
