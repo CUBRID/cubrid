@@ -2095,6 +2095,9 @@ rtmem_periodic_check (void)
  * Segregated Freelist (Sentinel Circular Bins + Designated Remainder Slot)
  * ========================================================================== */
 
+/* The first bin of more than one size: its chunks are larger than 272 bytes. */
+#define RTMEM_DV_BIN			16U
+
 static inline uint32_t
 rtmem_size_to_bin (size_t chunk_size)
 {
@@ -2168,6 +2171,42 @@ rtmem_fl_remove (rtmem_chunk_hdr_t * hdr)
   fn->next->prev = fn->prev;
 }
 
+#if !defined (NDEBUG)
+/*
+ * rtmem_fl_verify () - every bin with a chunk is marked in nonempty_mask, and every chunk lies in the bin of its size
+ *
+ * Note: The mark of an empty bin may stay; one that is missing would hide the chunks of the bin.
+ */
+static void
+rtmem_fl_verify (const rtmem_freelist_t * fl)
+{
+  for (uint32_t b = 0; b < RTMEM_NUM_BINS; b++)
+    {
+      const rtmem_free_node_t *head = &fl->bins[b];
+      assert (head->next == head || (fl->nonempty_mask & (1U << b)) != 0);
+      for (const rtmem_free_node_t * fn = head->next; fn != head; fn = fn->next)
+	{
+	  const rtmem_chunk_hdr_t *hdr = ((const rtmem_chunk_hdr_t *) fn) - 1;
+	  size_t sz = (size_t) (hdr->size_and_flags & RTMEM_SIZE_MASK);
+	  assert (hdr != fl->dv && (hdr->size_and_flags & RTMEM_FLAG_IN_USE) == 0 && rtmem_size_to_bin (sz) == b);
+	  assert (((const rtmem_chunk_hdr_t *) ((const char *) hdr + sz))->prev_size == sz && fn->next->prev == fn);
+	}
+    }
+}
+
+#define RTMEM_FL_VERIFY(fl)		rtmem_fl_verify (fl)
+#else
+#define RTMEM_FL_VERIFY(fl)
+#endif
+
+/*
+ * rtmem_fl_pop_fit () - take a free chunk of at least req_chunk_size bytes out of the bins, NULL when there is none
+ *
+ * Note: The caller keeps what is left of the chunk as dv, which the next requests are cut from and their frees merge with.
+ *       So a chunk of RTMEM_DV_BIN or more goes first: what is left of a smaller one is used up by the next request, and
+ *       the requests after it would search the bins again and again. A higher bin would break the chunks that larger
+ *       requests need.
+ */
 static inline rtmem_chunk_hdr_t *
 rtmem_fl_pop_fit (rtmem_freelist_t * fl, size_t req_chunk_size)
 {
@@ -2175,10 +2214,14 @@ rtmem_fl_pop_fit (rtmem_freelist_t * fl, size_t req_chunk_size)
   bool first = true;
   for (;;)
     {
-      uint32_t avail = fl->nonempty_mask & (~0U << bin);
+      uint32_t avail = fl->nonempty_mask & (~0U << MAX (bin, RTMEM_DV_BIN));
       if (avail == 0)
 	{
-	  return NULL;
+	  avail = fl->nonempty_mask & (~0U << bin);
+	  if (avail == 0)
+	    {
+	      return NULL;
+	    }
 	}
       uint32_t b = (uint32_t) __builtin_ctz (avail);
       rtmem_free_node_t *head = &fl->bins[b];
@@ -3180,6 +3223,7 @@ rtmem_heap_clear_internal (rtmem_heap_t * heap, size_t retain_cap, bool force_os
 				(size_t) heap->stripe);
     }
 
+  RTMEM_FL_VERIFY (&heap->fl);
   bool kept_warm = false;
   if (heap->extents_head != NULL)
     {
@@ -3469,6 +3513,7 @@ rtmem_heap_alloc_slow (rtmem_heap_t * heap, size_t size, size_t req_chunk)
       return meta->base;
     }
 
+  RTMEM_FL_VERIFY (&heap->fl);
   size_t ext_sz = rtmem_extent_bytes_for (req_chunk, heap->next_extent_bytes);
   rtmem_extent_meta_t *meta =
     rtmem_carve_extent (ext_sz, &heap->segments_head, &heap->next_seg_bytes, &heap->freeable_bytes,
@@ -4278,6 +4323,7 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
   rtmem_chunk_hdr_t *hdr = rtmem_fl_alloc (&shard->fl, req_chunk, &taken);
   if (__builtin_expect (hdr == NULL, 0))
     {
+      RTMEM_FL_VERIFY (&shard->fl);
       size_t ext_sz = rtmem_extent_bytes_for (req_chunk, shard->next_extent_bytes);
       rtmem_extent_meta_t *meta =
 	rtmem_carve_extent (ext_sz, &shard->segments_head, &shard->next_seg_bytes, &shard->freeable_bytes,
