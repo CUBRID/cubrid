@@ -4796,9 +4796,18 @@ jsp_drop_package (PARSER_CONTEXT *parser, PT_NODE *statement)
 	{
 	  if (!statement->info.pkg.for_body && !statement->info.pkg.if_exists)    // if it is dropping the spec
 	    {
-	      err = ER_PKG_NOT_EXIST;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
-	      goto error_exit;
+	      // a package with only its body is dropped with the body
+	      if (jsp_find_pkg_code (unique_name) == NULL)
+		{
+		  if (er_errid () != NO_ERROR)
+		    {
+		      err = er_errid ();
+		      goto error_exit;
+		    }
+		  err = ER_PKG_NOT_EXIST;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
+		  goto error_exit;
+		}
 	    }
 	}
     }
@@ -4839,10 +4848,19 @@ jsp_drop_package (PARSER_CONTEXT *parser, PT_NODE *statement)
 	  pkg_mop = jsp_find_pkg (unique_name);
 	  if (pkg_mop == NULL)
 	    {
-	      assert (statement->info.pkg.if_exists);   // see the validation above
-	      continue;
+	      // a package with only its body, or with neither under IF EXISTS (see the validation above)
+	      err = jsp_drop_pkg_body (parser, unique_name, owner_name, owner_mop);
+	      if (err == ER_PKG_BODY_NOT_EXIST && statement->info.pkg.if_exists)
+		{
+		  er_clear ();
+		  err = NO_ERROR;
+		  continue;
+		}
 	    }
-	  err = jsp_drop_pkg (unique_name, pkg_mop, owner_mop);
+	  else
+	    {
+	      err = jsp_drop_pkg (unique_name, pkg_mop, owner_mop);
+	    }
 	}
 
       if (err != NO_ERROR)
