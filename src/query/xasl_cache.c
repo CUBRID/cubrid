@@ -264,6 +264,9 @@ static LF_ENTRY_DESCRIPTOR xcache_Entry_descriptor = {
 /* Cleanup */
 /* what the limits allow for a plan with one clone; max_plan_cache_entries, at most 10,000, times it is within INT32 */
 #define XCACHE_ENTRY_MEMORY_SIZE (176 * 1024)
+/* The pool of the plans grows by segments of 512 KB, and a few plans can hold several of them. A limit of a few plans is
+ * less than that: the pool would always be over it, however many plans the cleanup removes. */
+#define XCACHE_MIN_POOL_LIMIT (4 * 1024 * 1024)
 #define XCACHE_CLEANUP_RATIO 0.2
 #define XCACHE_CLEANUP_MIN_NUM_ENTRIES 20
 #define XCACHE_CLEANUP_NUM_ENTRIES(capacity) \
@@ -1897,7 +1900,7 @@ xcache_get_memory_usage (void)
 #if defined (SERVER_MODE)
   size_t free_bytes;
 
-  if (rtmem_get_pool_bytes (&free_bytes) > (size_t) xcache_Hard_limit)
+  if (rtmem_get_pool_bytes (&free_bytes) > (size_t) MAX (xcache_Hard_limit, XCACHE_MIN_POOL_LIMIT))
     {
       usage += free_bytes;
     }
