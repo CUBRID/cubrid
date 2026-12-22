@@ -106,7 +106,6 @@ jobs:
           }
           eurl=$(url "$GH_TOKEN" "$ENGINE")
           eng=$RUNNER_TEMP/engine pin=$RUNNER_TEMP/pin
-          failed=0
 
           # stopped <repo> <engine branch> <engine PR> <TC PR url> <TC base> <head sha> <conflict, base or error> [error]:
           # tells the engine PR's author once per head and kind.
@@ -295,7 +294,8 @@ jobs:
                 if [ "$who" != GitHub ] || [[ $parents == *' '* ]]; then pr=-; break; fi
                 age=$(($(date +%s) - at))
                 echo "$b: no PR for $x ${age}s after its commit. GitHub answered: $prs"
-                if [ "$age" -ge 300 ]; then break; fi
+                # The schedule run covers every branch, so it does not wait: that would hold up the others.
+                if [ -z "$BRANCH" ] || [ "$age" -ge 300 ]; then break; fi
                 sleep 30
               done
               if [ -z "$pr" ]; then
@@ -348,6 +348,7 @@ jobs:
           git clone -q --bare --filter=tree:0 --no-tags --single-branch -b develop "$eurl" "$eng"
           # Another run may push tc-pin first: then read everything again and redo, which finds what that run wrote.
           for try in 1 2 3 4 5; do
+            failed=0
             heads "$eurl" engine
             for r in "${tcs[@]}"; do heads "$(url "$TC_TOKEN" "CUBRID/$r")" "$r"; done
             rm -rf "$pin"
