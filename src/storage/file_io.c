@@ -194,6 +194,9 @@
 
 #define FILEIO_VOLINFO_INCREMENT        32
 
+/* number of bytes that fileio_initialize_pages writes directly to a volume between two synchronizations */
+#define FILEIO_DIRECT_SYNC_SIZE         (16 * 1024 * 1024)
+
 #if !defined(SERVER_MODE)
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
@@ -1801,10 +1804,13 @@ fileio_unlock (const char *vol_label_p, int vol_fd, FILEIO_LOCKF_TYPE lockf_type
  *   npages(in): Number of pages to initialize
  *   ensure_metadata(in): Include metadata when syncing.
  *   kbytes_to_be_written_per_sec : size to add volume per sec
+ *   direct_volid(in): NULL_VOLID to write the pages through DWB when it is created. Otherwise, the identifier of the
+ *                     volume, whose pages are then written directly; the caller must synchronize the volume.
  */
 void *
 fileio_initialize_pages (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_page_p, DKNPAGES start_pageid,
-			 DKNPAGES npages, size_t page_size, bool ensure_metadata, int kbytes_to_be_written_per_sec)
+			 DKNPAGES npages, size_t page_size, bool ensure_metadata, int kbytes_to_be_written_per_sec,
+			 VOLID direct_volid)
 {
   PAGEID page_id;
   bool skip_flush = false;
@@ -1860,7 +1866,24 @@ fileio_initialize_pages (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_p
 	}
 #endif
 
-      if (fileio_write_or_add_to_dwb (thread_p, vol_fd, io_page_p, page_id, page_size, ensure_metadata) == NULL)
+      if (direct_volid != NULL_VOLID)
+	{
+	  /* the same contents as fileio_write_or_add_to_dwb writes */
+	  io_page_p->prv.volid = direct_volid;
+	  io_page_p->prv.pageid = page_id;
+	  if (fileio_write (thread_p, vol_fd, io_page_p, page_id, page_size, FILEIO_WRITE_NO_COMPENSATE_WRITE) == NULL)
+	    {
+	      return NULL;
+	    }
+
+	  /* one synchronization of a large volume at the end would delay the commits of the other transactions */
+	  if ((page_id + 1) % (FILEIO_DIRECT_SYNC_SIZE / page_size) == 0
+	      && fileio_synchronize (thread_p, vol_fd, fileio_get_volume_label_by_fd (vol_fd, PEEK), false) != vol_fd)
+	    {
+	      return NULL;
+	    }
+	}
+      else if (fileio_write_or_add_to_dwb (thread_p, vol_fd, io_page_p, page_id, page_size, ensure_metadata) == NULL)
 	{
 	  return NULL;
 	}
@@ -2185,6 +2208,7 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
   DKNPAGES max_npages;
   struct stat buf;
   bool is_raw_device = false;
+  VOLID direct_volid = NULL_VOLID;
 
   /* Check for bad number of pages...and overflow */
   if (npages <= 0)
@@ -2264,6 +2288,26 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
   memset ((char *) malloc_io_page_p, 0, page_size);
   (void) fileio_initialize_res (thread_p, malloc_io_page_p, (PGLENGTH) page_size);
 
+#if !defined (CS_MODE)
+  if (is_sweep_clean && dwb_is_created ())
+    {
+      bool all_sync;
+
+      /* Sweep the new volume without DWB, which would synchronize it for every block. Torn pages do not matter here:
+       * nothing refers to the volume until this function has synchronized it, and a crash before that removes the volume
+       * or formats it again.
+       *
+       * The identifier may have belonged to a volume that was removed. Flush DWB while no volume is mounted with it, or
+       * the pages of the removed volume that are still in DWB would overwrite the new volume. */
+      if (dwb_flush_force (thread_p, &all_sync) != NO_ERROR)
+	{
+	  free_and_init (malloc_io_page_p);
+	  return NULL_VOLDES;
+	}
+      direct_volid = vol_id;
+    }
+#endif /* !CS_MODE */
+
   vol_fd = fileio_create (thread_p, db_full_name_p, vol_label_p, vol_id, is_do_lock, is_do_sync);
   FI_TEST (thread_p, FI_TEST_FILE_IO_FORMAT, 0);
   if (vol_fd != NULL_VOLDES)
@@ -2304,8 +2348,8 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
       if (!((fileio_write_or_add_to_dwb (thread_p, vol_fd, malloc_io_page_p, npages - 1, page_size, true) ==
 	     malloc_io_page_p) && (is_sweep_clean == false
 				   || fileio_initialize_pages (thread_p, vol_fd, malloc_io_page_p, 0, npages, page_size,
-							       false,
-							       kbytes_to_be_written_per_sec) == malloc_io_page_p)))
+							       false, kbytes_to_be_written_per_sec,
+							       direct_volid) == malloc_io_page_p)))
 #endif /* !HPUX */
 	{
 	  /* It is likely that we run of space. The partition where the volume was created has been used since we
@@ -2319,6 +2363,15 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
 		      (offset / 1024), max_npages, (long long) ((page_size / 1024) * max_npages));
 	    }
 
+	  fileio_dismount (thread_p, vol_fd);
+	  fileio_unformat (thread_p, vol_label_p);
+	  free_and_init (malloc_io_page_p);
+	  return NULL_VOLDES;
+	}
+
+      /* DWB synchronizes only the volumes of the pages that it wrote */
+      if (direct_volid != NULL_VOLID && fileio_synchronize (thread_p, vol_fd, vol_label_p, true) != vol_fd)
+	{
 	  fileio_dismount (thread_p, vol_fd);
 	  fileio_unformat (thread_p, vol_label_p);
 	  free_and_init (malloc_io_page_p);
@@ -2498,7 +2551,7 @@ fileio_expand_to (THREAD_ENTRY * thread_p, VOLID vol_id, DKNPAGES size_npages, D
       assert_release (voltype == DB_PERMANENT_VOLTYPE);
 
       if (fileio_initialize_pages (thread_p, vol_fd, io_page_p, start_pageid, last_pageid - start_pageid + 1,
-				   IO_PAGESIZE, true, -1) == NULL)
+				   IO_PAGESIZE, true, -1, NULL_VOLID) == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);
 	}
