@@ -1835,7 +1835,9 @@ cubrid_log_finish_lob_value (CUBRID_LOG_LOB_VALUE * value)
 {
   if (value->bit_length >= 0)
     {
-      const uint64_t digits = ((uint64_t) value->bit_length + 3) / 4;
+      /* a binary literal holds a bit a character, a hexadecimal one 4 (cubrid_log_make_lob_value) */
+      const uint64_t digits =
+	(value->bit_length % 4 != 0) ? (uint64_t) value->bit_length : ((uint64_t) value->bit_length + 3) / 4;
 
       value->data[2 + digits] = '\'';
       value->data[3 + digits] = '\0';
@@ -1887,9 +1889,12 @@ cubrid_log_make_lob_value (char **data_info, char **data, int *data_len)
 
   if (is_blob)
     {
+      /* as the server writes a BLOB (cdc_put_blob_to_loginfo): X'...', or B'...' when the bit count is not a multiple
+       * of 4, which a hexadecimal literal cannot hold */
       value.bit_length = logical_length;
       value.plain_length = ((uint64_t) logical_length + 7) / 8;
-      value.length = 2 + ((uint64_t) logical_length + 3) / 4 + 1;
+      value.length = 2 + ((logical_length % 4 != 0) ? (uint64_t) logical_length : ((uint64_t) logical_length + 3) / 4)
+	+ 1;
     }
   else
     {
@@ -1909,7 +1914,7 @@ cubrid_log_make_lob_value (char **data_info, char **data, int *data_len)
     }
   if (is_blob)
     {
-      value.data[0] = 'X';
+      value.data[0] = (logical_length % 4 != 0) ? 'B' : 'X';
       value.data[1] = '\'';
     }
   if (value.plain_length == 0)
@@ -1946,7 +1951,23 @@ cubrid_log_put_lob_bytes (CUBRID_LOG_LOB_VALUE * value, const char *plain, int l
 				 (unsigned long long) value->plain_length);
     }
 
-  if (value->bit_length >= 0)
+  if (value->bit_length >= 0 && value->bit_length % 4 != 0)
+    {
+      /* B'...': the bits of each byte, most significant first, up to the bit count */
+      uint64_t bit = value->plain_received * 8;
+      char *out = value->data + 2;
+
+      for (i = 0; i < length; i++)
+	{
+	  int j;
+
+	  for (j = 7; j >= 0 && bit < (uint64_t) value->bit_length; j--, bit++)
+	    {
+	      out[bit] = (((unsigned char) plain[i]) >> j) & 1 ? '1' : '0';
+	    }
+	}
+    }
+  else if (value->bit_length >= 0)
     {
       char *out = value->data + 2 + value->plain_received * 2;
 

@@ -506,7 +506,8 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
 	}
       else if (type == DB_TYPE_BLOB)
 	{
-	  /* an internal BLOB comes as its content in a bit string literal (X'...') */
+	  /* an internal BLOB comes as its content in a bit string literal: X'...', or B'...' for a bit count that is not a
+	   * multiple of 4 */
 	  error = flashback_check_and_resize_sql_memory (sql, sql_length + strlen (s_data) + 14, max_sql_size);
 	  if (error != NO_ERROR)
 	    {
@@ -547,94 +548,34 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
 }
 
 /*
- * flashback_skip_column_data () - Move past the packed value of one column without printing it
- */
-static void
-flashback_skip_column_data (char **data)
-{
-  char *ptr = *data;
-  FLASHBACK_PACK_FUNC_TYPE func_type;
-  int i_data;
-  INT64 b_data;
-  float f_data;
-  double d_data;
-  short sh_data;
-  char *s_data;
-
-  ptr = or_unpack_int (ptr, (int *) &func_type);
-
-  switch (func_type)
-    {
-    case PACK_INT:
-      ptr = or_unpack_int (ptr, &i_data);
-      break;
-    case PACK_INT64:
-      ptr = or_unpack_int64 (ptr, &b_data);
-      break;
-    case PACK_FLOAT:
-      ptr = or_unpack_float (ptr, &f_data);
-      break;
-    case PACK_DOUBLE:
-      ptr = or_unpack_double (ptr, &d_data);
-      break;
-    case PACK_SHORT:
-      ptr = or_unpack_short (ptr, &sh_data);
-      break;
-    case PACK_STRING:
-      ptr = or_unpack_string_nocopy (ptr, &s_data);
-      break;
-    default:
-      break;
-    }
-
-  *data = ptr;
-}
-
-/* '=' is not defined on an internal LOB, so a condition leaves it out */
-#define IS_CONDITION_EXCLUDED_TYPE(type) ((type) == DB_TYPE_BLOB || (type) == DB_TYPE_CLOB)
-
-/*
- * flashback_condition_excludes_lob () - Whether the condition over the first num_col attributes leaves its internal
- *   LOB columns out: only when another column is left to name the row, or the statement would match any row. With
- *   no other column, the LOB columns stay and the statement fails to run.
- */
-static bool
-flashback_condition_excludes_lob (SM_ATTRIBUTE * attr, int num_col)
-{
-  int i;
-
-  for (i = 0; i < num_col && attr != NULL; i++, attr = attr->order_link)
-    {
-      if (!IS_CONDITION_EXCLUDED_TYPE (attr->type->id))
-	{
-	  return true;
-	}
-    }
-
-  return false;
-}
-
-/*
  * flashback_append_condition_column () - Append "[name] = value" of one condition column to sql, after " and " unless
- *   it is the first, or only move past its value when the condition leaves it out
- *   exclude_lob(in): flashback_condition_excludes_lob () for this condition
+ *   it is the first. An internal LOB has no '=' operator: it is compared as the string or bit string it converts to,
+ *   so that a row is not taken for another one that differs only in it.
  *   is_first(in/out): true until a column is appended
  */
 static int
-flashback_append_condition_column (char **data, char **sql, int *max_sql_size, SM_ATTRIBUTE * attr, bool exclude_lob,
-				   bool * is_first)
+flashback_append_condition_column (char **data, char **sql, int *max_sql_size, SM_ATTRIBUTE * attr, bool * is_first)
 {
+  const DB_TYPE type = attr->type->id;
+  const char *format = "[%s] = ";
+  DB_TYPE value_type = type;
   int error;
 
-  if (exclude_lob && IS_CONDITION_EXCLUDED_TYPE (attr->type->id))
+  if (type == DB_TYPE_CLOB)
     {
-      flashback_skip_column_data (data);
-      return NO_ERROR;
+      format = "CLOB_TO_CHAR ([%s]) = ";
+      value_type = DB_TYPE_STRING;
+    }
+  else if (type == DB_TYPE_BLOB)
+    {
+      format = "BLOB_TO_BIT ([%s]) = ";
+      value_type = DB_TYPE_VARBIT;
     }
 
   /* check SQL length
-   * sql + " and " + column name + length of "[] = " */
-  error = flashback_check_and_resize_sql_memory (sql, strlen (*sql) + strlen (attr->header.name) + 11, max_sql_size);
+   * sql + " and " + column name + format */
+  error = flashback_check_and_resize_sql_memory (sql, strlen (*sql) + strlen (attr->header.name) + strlen (format) + 6,
+						 max_sql_size);
   if (error != NO_ERROR)
     {
       return error;
@@ -645,9 +586,9 @@ flashback_append_condition_column (char **data, char **sql, int *max_sql_size, S
       strcat (*sql, " and ");
     }
   *is_first = false;
-  sprintf (*sql + strlen (*sql), "[%s] = ", attr->header.name);
+  sprintf (*sql + strlen (*sql), format, attr->header.name);
 
-  return flashback_process_column_data (data, sql, max_sql_size, attr->type->id, true);
+  return flashback_process_column_data (data, sql, max_sql_size, value_type, true);
 }
 
 /*
@@ -681,7 +622,6 @@ flashback_print_update (char **loginfo, int trid, char *user, const char *classn
   MOP classop;
   SM_CLASS *class_;
   SM_ATTRIBUTE *attr;
-  bool exclude_lob;
   bool is_first;
 
   int error = NO_ERROR;
@@ -741,11 +681,10 @@ flashback_print_update (char **loginfo, int trid, char *user, const char *classn
     }
 
   attr = class_->ordered_attributes;
-  exclude_lob = flashback_condition_excludes_lob (attr, num_change_col);
   is_first = true;
   for (i = 0; i < num_change_col; i++)
     {
-      error = flashback_append_condition_column (&ptr, &cond_sql, &max_cond_sql_size, attr, exclude_lob, &is_first);
+      error = flashback_append_condition_column (&ptr, &cond_sql, &max_cond_sql_size, attr, &is_first);
       if (error != NO_ERROR)
 	{
 	  goto error;
@@ -858,12 +797,10 @@ flashback_print_update (char **loginfo, int trid, char *user, const char *classn
 	}
 
       attr = class_->ordered_attributes;
-      exclude_lob = flashback_condition_excludes_lob (attr, num_cond_col);
       is_first = true;
       for (i = 0; i < num_cond_col; i++)
 	{
-	  error = flashback_append_condition_column (&ptr, &original_sql, &max_original_size, attr, exclude_lob,
-						     &is_first);
+	  error = flashback_append_condition_column (&ptr, &original_sql, &max_original_size, attr, &is_first);
 	  if (error != NO_ERROR)
 	    {
 	      goto error;
@@ -924,7 +861,6 @@ flashback_print_delete (char **loginfo, int trid, char *user, const char *classn
   MOP classop;
   SM_CLASS *class_;
   SM_ATTRIBUTE *attr;
-  bool exclude_lob;
   bool is_first;
 
   int error = NO_ERROR;
@@ -1017,12 +953,10 @@ flashback_print_delete (char **loginfo, int trid, char *user, const char *classn
 	}
 
       attr = class_->ordered_attributes;
-      exclude_lob = flashback_condition_excludes_lob (attr, num_cond_col);
       is_first = true;
       for (i = 0; i < num_cond_col; i++)
 	{
-	  error = flashback_append_condition_column (&ptr, &original_sql, &max_original_size, attr, exclude_lob,
-						     &is_first);
+	  error = flashback_append_condition_column (&ptr, &original_sql, &max_original_size, attr, &is_first);
 	  if (error != NO_ERROR)
 	    {
 	      goto error;
@@ -1076,7 +1010,6 @@ flashback_print_insert (char **loginfo, int trid, char *user, const char *classn
   MOP classop;
   SM_CLASS *class_;
   SM_ATTRIBUTE *attr;
-  bool exclude_lob;
   bool is_first;
 
   int error = NO_ERROR;
@@ -1122,11 +1055,10 @@ flashback_print_insert (char **loginfo, int trid, char *user, const char *classn
     }
 
   attr = class_->ordered_attributes;
-  exclude_lob = flashback_condition_excludes_lob (attr, num_change_col);
   is_first = true;
   for (i = 0; i < num_change_col; i++)
     {
-      error = flashback_append_condition_column (&ptr, &sql, &max_sql_size, attr, exclude_lob, &is_first);
+      error = flashback_append_condition_column (&ptr, &sql, &max_sql_size, attr, &is_first);
       if (error != NO_ERROR)
 	{
 	  goto error;

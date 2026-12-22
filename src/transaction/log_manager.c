@@ -409,6 +409,7 @@ static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOG
 static int cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA lsa, int trid, char **user);
 static int cdc_compare_undoredo_dbvalue (const db_value * new_value, const db_value * old_value);
 static int cdc_put_value_to_loginfo (db_value * new_value, char **ptr);
+static int cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr);
 static bool cdc_is_lob_file (THREAD_ENTRY * thread_p, const VFID * vfid);
 /* Whether a file the producer met in an RVOOS_INSERT is an Internal LOB file, by its volid and fileid. Only the producer
  * uses it. */
@@ -14206,8 +14207,10 @@ cdc_get_attribute_size (DB_VALUE * value)
 	break;
       }
     case DB_TYPE_BLOB:
-      /* the content of an internal BLOB (cdc_expand_oos_record), packed like a bit string */
-      size = ((db_get_string_length (value) + 3) / 4) + 3;
+      /* the content of an internal BLOB (cdc_expand_oos_record), packed like a bit string, in binary when its bit count
+       * is not a multiple of 4 (cdc_put_blob_to_loginfo) */
+      size = (db_get_string_length (value) % 4 != 0) ? db_get_string_length (value) + 3
+	: ((db_get_string_length (value) + 3) / 4) + 3;
       break;
     case DB_TYPE_CHAR:
     case DB_TYPE_VARCHAR:
@@ -16817,6 +16820,55 @@ cdc_put_bit_string_to_loginfo (db_value * new_value, char **data_ptr)
   return NO_ERROR;
 }
 
+/*
+ * cdc_put_blob_to_loginfo - pack the content of an internal BLOB into CDC log info
+ *
+ * return: NO_ERROR or error code
+ *
+ *    new_value(in): DB_VALUE of type BLOB
+ *    data_ptr(in/out): where to pack, moved past it
+ *
+ * NOTE: A hexadecimal literal holds a multiple of 4 bits, so a BLOB of another bit count is packed as a binary literal
+ *       (B'...'), which keeps its length. The CDC client library writes a value it puts together the same way.
+ */
+static int
+cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr)
+{
+  const int bit_length = db_get_string_length (new_value);
+  char *result;
+  char *ptr = *data_ptr;
+
+  if (bit_length % 4 == 0)
+    {
+      return cdc_put_bit_string_to_loginfo (new_value, data_ptr);
+    }
+
+  /* B' + the bits + ' + NUL */
+  result = (char *) malloc (bit_length + 4);
+  if (result == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bit_length + 4);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  result[0] = 'B';
+  result[1] = '\'';
+  if (db_bit_string (new_value, "%B", result + 2, bit_length + 1) != NO_ERROR)
+    {
+      free_and_init (result);
+      return ER_FAILED;
+    }
+  result[bit_length + 2] = '\'';
+  result[bit_length + 3] = '\0';
+
+  ptr = or_pack_int (ptr, 7);
+  ptr = or_pack_string (ptr, result);
+  free_and_init (result);
+
+  *data_ptr = ptr;
+  return NO_ERROR;
+}
+
 static int
 cdc_put_value_to_loginfo (db_value * new_value, char **data_ptr)
 {
@@ -16903,8 +16955,8 @@ cdc_put_value_to_loginfo (db_value * new_value, char **data_ptr)
 	}
       break;
     case DB_TYPE_BLOB:
-      /* the content of an internal BLOB (cdc_expand_oos_record), packed like a bit string */
-      error_status = cdc_put_bit_string_to_loginfo (new_value, &ptr);
+      /* the content of an internal BLOB (cdc_expand_oos_record) */
+      error_status = cdc_put_blob_to_loginfo (new_value, &ptr);
       if (error_status != NO_ERROR)
 	{
 	  return error_status;
