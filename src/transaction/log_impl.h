@@ -65,6 +65,7 @@
 
 #include <vector>
 #include <unordered_set>
+#include <deque>
 #include <unordered_map>
 #include <queue>
 #include <vector>
@@ -978,6 +979,16 @@ typedef struct cdc_producer
   /* For each running transaction, its first RVOOS_INSERT into an Internal LOB file: a later DML of it may name a value
    * whose chain it wrote before its previous DML, such as an Internal LOB a driver sent ahead of the row. */
   std::unordered_map<TRANID, LOG_LSA> oos_insert_lsa;
+  /* The changes to tran_user and tran_ignore, with the log that made them, oldest first: producing again from a position
+   * (cdc_restart_call) takes back those of the logs after it. A user taken out of tran_user is kept here. */
+  struct tran_change
+  {
+    LOG_LSA lsa;
+    TRANID trid;
+    int kind;
+    char *user;
+  };
+  std::deque<tran_change> tran_changes;
   /* *INDENT-ON* */
   /* When the producer restarts at pending_rebuild_to_lsa, it re-reads the log from pending_rebuild_from_lsa to fill
    * dml_pending_lsa again. NULL when what was pending there is not known. */
