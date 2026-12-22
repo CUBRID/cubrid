@@ -123,6 +123,7 @@ extern "C" {
     dst->read_keys += src->read_keys;
     dst->read_ahead_pages += src->read_ahead_pages;
     dst->iss_skips += src->iss_skips;
+    dst->iss_sequential = dst->iss_sequential || src->iss_sequential;
     dst->qualified_keys += src->qualified_keys;
     dst->key_qualified_rows += src->key_qualified_rows;
     dst->data_qualified_rows += src->data_qualified_rows;
@@ -248,6 +249,8 @@ extern "C" {
 	  dst_node->spec_list->s_id.scan_stats.data_qualified_rows += src_node->spec_list->s_id.scan_stats.data_qualified_rows;
 	  dst_node->spec_list->s_id.scan_stats.read_ahead_pages += src_node->spec_list->s_id.scan_stats.read_ahead_pages;
 	  dst_node->spec_list->s_id.scan_stats.iss_skips += src_node->spec_list->s_id.scan_stats.iss_skips;
+	  dst_node->spec_list->s_id.scan_stats.iss_sequential = dst_node->spec_list->s_id.scan_stats.iss_sequential
+	      || src_node->spec_list->s_id.scan_stats.iss_sequential;
 	  xasl_merge_bitmap_heap_stats (&dst_node->spec_list->s_id.scan_stats, &src_node->spec_list->s_id.scan_stats);
 	  dst_node->spec_list->s_id.scan_stats.index_skip_scan = dst_node->spec_list->s_id.scan_stats.index_skip_scan ? true :
 	      src_node->spec_list->s_id.scan_stats.index_skip_scan;

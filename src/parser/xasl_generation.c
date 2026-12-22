@@ -282,6 +282,8 @@ static int pt_fix_first_term_expr_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENT
 static int pt_fix_first_term_func_index_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
 						 PT_NODE ** term_exprs);
 static int pt_create_iss_range (INDX_INFO * indx_infop, TP_DOMAIN * domain);
+static PT_NODE *pt_iss_seq_filter_terms (PARSER_CONTEXT * parser, QO_PLAN * plan, QO_XASL_INDEX_INFO * index_pred,
+					 PT_NODE * where_key_part);
 static int pt_init_pred_expr_context (PARSER_CONTEXT * parser, PT_NODE * predicate, PT_NODE * spec,
 				      PRED_EXPR_WITH_CONTEXT * pred_expr);
 static bool validate_regu_key_function_index (REGU_VARIABLE * regu_var);
@@ -14735,6 +14737,55 @@ op_type_to_range (const PT_OP_TYPE op_type, const int nterms)
 }
 
 /*
+ * pt_iss_seq_filter_terms () - the terms an index skip scan evaluates as its key filter when it turns to reading
+ *				the rest of the index in key order
+ *   return: copies of the key range terms and of the key filter terms, or NULL if the scan may not turn
+ *   parser(in):
+ *   plan(in): the scan
+ *   index_pred(in): its key range terms
+ *   where_key_part(in): its key filter terms
+ *
+ * Note: a range term on several columns or on a prefix of a column is not a key filter of the whole key. A term that
+ *	 evaluates an operator that may wait makes no index skip scan (qo_index_scan_new ()).
+ */
+static PT_NODE *
+pt_iss_seq_filter_terms (PARSER_CONTEXT * parser, QO_PLAN * plan, QO_XASL_INDEX_INFO * index_pred,
+			 PT_NODE * where_key_part)
+{
+  PT_NODE **term_exprs;
+  PT_NODE *terms = NULL, *term;
+  int nterms, i;
+
+  if (!prm_get_bool_value (PRM_ID_OPTIMIZER_INDEX_SKIP_SCAN_SEQ_SWITCH) || !qo_is_index_iss_scan (plan)
+      || index_pred == NULL || index_pred->ni_entry == NULL || qo_is_prefix_index (index_pred->ni_entry->head)
+      || index_pred->need_copy_multi_range_term != -1)
+    {
+      return NULL;
+    }
+
+  nterms = qo_xasl_get_num_terms (index_pred);
+  term_exprs = qo_xasl_get_terms (index_pred);
+  for (i = qo_plan_iss_ncols (plan); i < nterms; i++)
+    {
+      term = term_exprs[i];
+      CAST_POINTER_TO_NODE (term);
+      if (term == NULL || index_pred->multi_col_pos[i] != -1)
+	{
+	  parser_free_tree (parser, terms);
+	  return NULL;
+	}
+      terms = parser_append_node (parser_copy_tree (parser, term), terms);
+    }
+
+  if (terms != NULL && where_key_part != NULL)
+    {
+      terms = parser_append_node (parser_copy_tree_list (parser, where_key_part), terms);
+    }
+
+  return terms;
+}
+
+/*
  * pt_create_iss_range () - Create a range to be used by Index Skip Scan
  *   return:             NO_ERROR or error code
  *   indx_infop(in,out): the index info structure that holds the special
@@ -17722,6 +17773,8 @@ pt_to_class_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where_
 	      /* for index with prefix length */
 	      PT_NODE *where_part_save = NULL, *where_key_part_save = NULL;
 	      PT_NODE *ipl_where_part = NULL;
+	      PT_NODE *iss_seq_terms = NULL;
+	      PRED_EXPR *iss_seq_filter = NULL;
 	      PT_FUNC_INDEX_COVER *fi_cover = pt_make_func_index_cover (parser, plan);
 
 	      if (index_pred->ni_entry && index_pred->ni_entry->head && qo_is_prefix_index (index_pred->ni_entry->head))
@@ -17741,8 +17794,15 @@ pt_to_class_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where_
 		    }
 		}
 
-	      if (!pt_to_index_attrs (parser, table_info, index_pred, where_key_part, &key_attrs, &key_offsets))
+	      if (ipl_where_part == NULL && fi_cover == NULL)
 		{
+		  iss_seq_terms = pt_iss_seq_filter_terms (parser, plan, index_pred, where_key_part);
+		}
+
+	      if (!pt_to_index_attrs (parser, table_info, index_pred,
+				      iss_seq_terms != NULL ? iss_seq_terms : where_key_part, &key_attrs, &key_offsets))
+		{
+		  parser_free_tree (parser, iss_seq_terms);
 		  if (ipl_where_part)
 		    {
 		      parser_free_tree (parser, where_part);
@@ -17833,6 +17893,12 @@ pt_to_class_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where_
 		symbols->func_idx_cover_list = fi_cover;
 
 		where_key = pt_to_pred_expr (parser, where_key_part);
+		if (iss_seq_terms != NULL)
+		  {
+		    iss_seq_filter = pt_to_pred_expr (parser, iss_seq_terms);
+		    parser_free_tree (parser, iss_seq_terms);
+		    iss_seq_terms = NULL;
+		  }
 
 		regu_attributes_key =
 		  pt_to_regu_variable_list (parser, key_attrs, UNBOX_AS_VALUE, table_info->value_list, key_offsets);
@@ -17886,6 +17952,10 @@ pt_to_class_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where_
 		}
 
 	      assert (index_info != NULL);
+	      if (index_info->use_iss)
+		{
+		  index_info->iss_seq_filter = iss_seq_filter;
+		}
 	      access =
 		pt_make_class_access_spec (parser, flat, class_->info.name.db_object, TARGET_CLASS, ACCESS_METHOD_INDEX,
 					   index_info, where_key, where, where_range, regu_attributes_key,

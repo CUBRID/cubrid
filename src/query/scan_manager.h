@@ -355,7 +355,8 @@ typedef enum
   ISS_OP_NONE,
   ISS_OP_GET_FIRST_KEY,
   ISS_OP_DO_RANGE_SEARCH,
-  ISS_OP_SEARCH_NEXT_DISTINCT_KEY
+  ISS_OP_SEARCH_NEXT_DISTINCT_KEY,
+  ISS_OP_SEQUENTIAL		/* reads the rest of the index in one range, the key range terms as key filter */
 }
 ISS_OP_TYPE;
 
@@ -365,6 +366,16 @@ struct index_skip_scan
   bool use;
   ISS_OP_TYPE current_op;	/* one of the ISS_OP_ flags */
   key_range *skipped_range;	/* range used for iterating the distinct values on the first index column */
+  bool seq_desc;		/* ISS_OP_SEQUENTIAL reads the index downward */
+  VPID found_vpid;		/* the leaf page and slot of the key the last search for a next value found */
+  int found_slot;
+  VPID prev_vpid;		/* ... and of the one before it */
+  int prev_slot;
+  int small_groups;		/* values in a row whose keys were few */
+  int leaf_moves;		/* values in a row found on another leaf page */
+  PRED_EXPR *skip_key_filter;	/* the key filter of the skip scan, while ISS_OP_SEQUENTIAL replaces it */
+  PR_EVAL_FNC skip_eval_fnc;
+  int skip_part_key_desc;
 };
 
 /* GROUP BY skip aggregated during the scan (CBRD-27664): the executor's state as the index scan sees it */
@@ -677,6 +688,7 @@ struct scan_stats
   UINT64 bitmap_heap_pages;	/* recorded pages it read */
   UINT64 read_ahead_pages;	/* heap pages named to the OS ahead of their lookups, by the scan or the batched join */
   UINT64 iss_skips;		/* index skip scan: the first column values it went to, one descent each */
+  bool iss_sequential;		/* index skip scan: it turned to reading the rest of the index in key order */
   bool multi_range_opt;
   bool index_skip_scan;
   bool loose_index_scan;
