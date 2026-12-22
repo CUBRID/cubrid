@@ -597,6 +597,7 @@ struct cte_proc_node
 #define XASL_G_ORDER_FREE_ORDERBY   0x2	/* the ORDER BY has every GROUP BY key: it orders the groups whole */
 #define XASL_G_ORDER_KEPT           0x4	/* an output expression reads the groups in their order (a serial, a
 					 * stored routine, ...): the order reaches the result anyway */
+#define XASL_G_ORDER_ASKED          0x8	/* the query asked the groups in key order by an ORDER BY the GROUP BY covers */
 
 #define XASL_G_GRBYNUM_FLAG_SCAN_CONTINUE   0x01
 #define XASL_G_GRBYNUM_FLAG_SCAN_CHECK      0x02
@@ -1456,6 +1457,15 @@ struct xasl_node
 						 * unpack from its domain; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
   int ordbynum_flag;		/* stop or continue ordering? */
+  /* CBRD-28839: an ORDER BY block with a row limit that keeps the output items holding a correlated subquery away
+   * from its sort. outptr_list, what the scan writes and the sort reads, then holds a NULL in the place of each
+   * such item and, after the block's own columns, the columns those items read. Once the sort and the limit are
+   * done, each row left is read back by ordby_post_regu_list (into the slots the items and their subqueries read
+   * and into those of the columns kept as they are) and ordby_post_outptr_list writes the block's list, whose
+   * columns are the ones the block would have written without this (qexec_orderby_post_output ()). Both are NULL
+   * for a block that evaluates all its output at the row. */
+  OUTPTR_LIST *ordby_post_outptr_list;
+  REGU_VARIABLE_LIST ordby_post_regu_list;
 
   VAL_LIST *single_tuple;	/* single tuple result */
 
@@ -1611,5 +1621,35 @@ typedef struct pred_expr_with_context PRED_EXPR_WITH_CONTEXT;
  * belong to serials. */
 #define XASL_CLASS_NO_TCARD -1
 #define XASL_SERIAL_OID_TCARD -2
+
+/*
+ * xasl_expr_share_spec () - the scan whose data filter the node's projection and aggregate operands may read the
+ *			     computed values of (expr_compile.h), or NULL
+ *
+ * The node's single class scan with a data filter and no scan_ptr chain: a row the projection or the aggregates see
+ * has then just passed that filter on the same thread.  Not a sequential scan that may run in parallel and hand its
+ * rows over one by one (no MERGEABLE_LIST or BUILDVALUE_OPT, px_scan_checker.cpp): its workers run the filter, and
+ * the leader that projects the rows would read slots its own filter never wrote for them.  The XASL generation, which
+ * writes the programs' images (xts_save_xasl_node ()), and the server, which binds them (qexec_set_expr_share_spec ()),
+ * both ask here, over flags set when the XASL was generated.
+ */
+static inline ACCESS_SPEC_TYPE *
+xasl_expr_share_spec (const XASL_NODE * xasl)
+{
+  ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+
+  if (spec == NULL || spec->next != NULL || xasl->scan_ptr != NULL || spec->type != TARGET_CLASS
+      || spec->where_pred == NULL)
+    {
+      return NULL;
+    }
+  if (spec->access == ACCESS_METHOD_SEQUENTIAL && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
+      && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST)
+      && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT))
+    {
+      return NULL;
+    }
+  return spec;
+}
 
 #endif /* _XASL_H_ */

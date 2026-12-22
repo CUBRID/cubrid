@@ -76,7 +76,7 @@ target_include_directories(test_oos_sql_log_cache PRIVATE ${TEST_INCLUDES})
 add_test(NAME test_oos_sql_log_cache COMMAND test_oos_sql_log_cache)
 set_tests_properties(test_oos_sql_log_cache PROPERTIES TIMEOUT 30)
 
-# applylogdb OOS row state on retry and skip (CBRD-28560); no database is connected.
+# applylogdb OOS row state on retry and skip (CBRD-28560), on an apply worker; no database is connected.
 add_executable(test_oos_repl_retry test_oos_repl_retry.cpp)
 target_link_libraries(test_oos_repl_retry PRIVATE ${EP_LIBS} cubridcs GTest::gtest)
 target_compile_definitions(test_oos_repl_retry PRIVATE ${COMMON_DEFS} CS_MODE)
@@ -506,7 +506,8 @@ string(CONCAT oos_real_vacuum_latch_timeout_filter
   "OosRealVacuumHeaderHeld.HomeRowOosReclaimedAfterHeaderLookupFailure:"
   "OosRealVacuumHeaderHeld.RelocatedRowOosReclaimedAfterHeaderLookupFailure:"
   "OosRealVacuumHeaderHeld.UnrelatedHeapVacuumedWhileHeaderLookupKeepsFailing:"
-  "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHeaderLookupKeepsFailing"
+  "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHeaderLookupKeepsFailing:"
+  "OosRealVacuumHeaderHeld.LiveOosRowInsidVacuumDoesNotWaitForHeldHeapHeader"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout
   COMMAND test_oos_real_vacuum_server "--gtest_filter=${oos_real_vacuum_latch_timeout_filter}"
@@ -570,6 +571,19 @@ add_test(NAME test_oos_real_vacuum_reclaim_hold
 )
 set_tests_properties(test_oos_real_vacuum_reclaim_hold
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# When vacuum cannot log the OOS reclaim intent of a relocated row, the abort restores the row's forward record, and no
+# INSERT may have taken its slot (CBRD-28820, CBRD-27858). Fault injection 800002
+# (FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL) fails the intent once per vacuum worker, so the case uses one worker.
+add_test(NAME test_oos_real_vacuum_intent_fail
+  COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumIntentFail.*
+)
+# A release build has no fault injection and skips the case. ctest then reports it as skipped, not passed.
+set_tests_properties(test_oos_real_vacuum_intent_fail
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_FAULT_INJECTION_IDS=800002;CUBRID_VACUUM_WORKER_COUNT=1"
+    SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]"
 )
 
 # test_oos_update_reuse_server updates rows of user tables, which a SERVER_MODE binary booted without a client cannot
