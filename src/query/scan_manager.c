@@ -243,6 +243,7 @@ static int scan_dump_key_into_tuple (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isc
 				     QFILE_TUPLE_RECORD * tplrec);
 static int scan_save_range_details (INDX_SCAN_ID * isidp_src, ISS_RANGE_DETAILS * rdp_dest);
 static void scan_iss_note_next_value (INDX_SCAN_ID * isidp);
+static bool scan_iss_ranges_empty (INDX_SCAN_ID * isidp);
 static void scan_iss_turn_sequential (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, bool descending_scan);
 static RANGE_TYPE scan_index_range_type (const INDX_SCAN_ID * isidp);
 static void scan_index_key_ranges (INDX_SCAN_ID * isidp, KEY_RANGE * seq_range, int *key_cnt, KEY_RANGE ** key_ranges,
@@ -475,6 +476,31 @@ scan_iss_note_next_value (INDX_SCAN_ID * isidp)
 
   iss->prev_vpid = iss->found_vpid;
   iss->prev_slot = iss->found_slot;
+}
+
+/*
+ * scan_iss_ranges_empty () - whether the key ranges of an index skip scan hold no key whatever the value of the skipped
+ *			      column
+ *   return: true if they hold none
+ *   isidp(in): index skip scan, after the range search of a value of the skipped column
+ *
+ * Note: a range is empty for a null value of a column after the skipped one, from a constant or an outer row, or for
+ *	 bounds that cross: the skipped column's value decides neither.
+ */
+static bool
+scan_iss_ranges_empty (INDX_SCAN_ID * isidp)
+{
+  int i;
+
+  for (i = 0; i < isidp->key_cnt; i++)
+    {
+      if (isidp->key_vals[i].range != NA_NA)
+	{
+	  return false;
+	}
+    }
+
+  return true;
 }
 
 /*
@@ -5750,6 +5776,10 @@ call_get_next_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCA
 	{
 	  if (isidp->iss.use)
 	    {
+	      if (isidp->iss.current_op == ISS_OP_DO_RANGE_SEARCH && scan_iss_ranges_empty (isidp))
+		{
+		  return S_END;
+		}
 	      should_go_to_next_value = true;
 	      continue;
 	    }

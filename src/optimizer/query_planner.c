@@ -432,6 +432,7 @@ static bool qo_node_using_index_forced (QO_NODE *);
 static int qo_generate_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *, int, int);
 static int qo_index_terms_first_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * terms);
 static bool qo_terms_may_wait (QO_ENV * env, BITSET * terms);
+static int qo_iss_join_start_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * indexable_terms);
 static int qo_index_seg_terms (QO_INDEX_ENTRY * index_entry, int start_column, BITSET * seg_terms);
 static int qo_generate_loose_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *);
 static int qo_generate_sort_limit_plan (QO_ENV *, QO_INFO *, QO_PLAN *);
@@ -3303,6 +3304,40 @@ qo_terms_may_wait (QO_ENV * env, BITSET * terms)
     }
 
   return false;
+}
+
+/*
+ * qo_iss_join_start_col () - the first index column the key range of an index skip scan inner of an index join starts
+ *			       at
+ *   return: the column, 0 if the scan is no index skip scan
+ *   env(in):
+ *   index_entry(in):
+ *   indexable_terms(in): the terms the key range may use, the join terms among them
+ */
+static int
+qo_iss_join_start_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * indexable_terms)
+{
+  BITSET terms;
+  BITSET_ITERATOR iter;
+  int t, first_col;
+
+  if (!index_entry->iss_eligible)
+    {
+      return 0;
+    }
+
+  bitset_init (&terms, env);
+  for (t = bitset_iterate (indexable_terms, &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      if (QO_TERM_CLASS (QO_ENV_TERM (env, t)) != QO_TC_DUMMY_JOIN)
+	{
+	  bitset_add (&terms, t);
+	}
+    }
+  first_col = qo_index_terms_first_col (env, index_entry, &terms);
+  bitset_delset (&terms);
+
+  return (first_col == 1 && first_col < index_entry->nsegs) ? first_col : 0;
 }
 
 /*
@@ -12513,7 +12548,8 @@ qo_lenient_join_hint (QO_ENV * env)
 
 /*
  * qo_node_idx_join_possible () - whether any join order could make an idx-join of the node
- *   return: false when no usable index of the node has a term on its first key column
+ *   return: false when no usable index of the node has a term on its first key column, nor may be read by an index
+ *	     skip scan
  *   node(in):
  *
  * Note: an over-approximation of qo_generate_join_index_scan (): an index scan needs a term on the first key column.
@@ -12533,6 +12569,12 @@ qo_node_idx_join_possible (QO_NODE * node)
       if (index_entry->force < 0 || index_entry->nsegs <= 0)
 	{
 	  continue;
+	}
+
+      if (index_entry->iss_eligible && index_entry->nsegs > 1)
+	{
+	  /* the key range of an index skip scan inner starts after the first column (qo_iss_join_start_col ()) */
+	  return true;
 	}
 
       for (t = bitset_iterate (&(index_entry->seg_equal_terms[0]), &iter); t != -1; t = bitset_next_member (&iter))
@@ -16046,7 +16088,7 @@ qo_generate_join_index_scan (QO_INFO * infop, JOIN_TYPE join_type, QO_PLAN * out
 
   found_rangelist = false;
   rangelist_term_idx = -1;
-  for (i = 0; i < index_entryp->nsegs; i++)
+  for (i = qo_iss_join_start_col (env, index_entryp, indexable_terms); i < index_entryp->nsegs; i++)
     {
       seg = index_entryp->seg_idxs[i];
       if (seg == -1)
