@@ -1168,7 +1168,14 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
   print_newline ();
   if (as_info_p->uts_status == UTS_STATUS_BUSY)
     {
-      str_out ("SQL: %s", as_info_p->log_msg);
+      char log_msg[SHM_LOG_MSG_SIZE];
+
+      /* the CAS rewrites log_msg while this prints it: it clears log_msg[0] when a request ends.
+       * printf measures the string before it copies it, so a byte cleared in between would reach the
+       * output as a NUL byte, and grep would read the whole status as binary data.  print a copy. */
+      strncpy (log_msg, as_info_p->log_msg, sizeof (log_msg) - 1);
+      log_msg[sizeof (log_msg) - 1] = '\0';
+      str_out ("SQL: %s", log_msg);
       print_newline ();
     }
 }
