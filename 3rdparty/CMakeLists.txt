@@ -177,21 +177,34 @@ set(3RDPARTY_MAKE make -j${3RDPARTY_NPROC} AUTOCONF=: AUTOHEADER=: AUTOMAKE=: AC
 #    build step file-by-file, without waiting at compile time.
 #  - Libraries whose sources hold private headers next to the public ones (expat,
 #    libedit, OpenSSL) get a "headers" step that copies the public headers alone into
-#    ${3RDPARTY_LIBS_DIR}/include; exposing their source directories would let a
-#    private header such as libedit's search.h shadow a system one. An object reads
-#    only headers of steps it waited for, so the shared directory is safe.
-#  - unixODBC headers include a configure-generated unixodbc.h, so only the gateway
-#    targets that use them depend on the whole libodbc target (see
-#    broker/CMakeLists.txt).
-set(3RDPARTY_INCLUDE_DIR ${3RDPARTY_LIBS_DIR}/include)
+#    ${3RDPARTY_INCLUDE_DIR}; exposing their source directories would let a private
+#    header such as libedit's search.h shadow a system one. An object reads only
+#    headers of steps it waited for, so the shared directory is safe. It is not
+#    ${3RDPARTY_LIBS_DIR}/include, where a build directory configured before this
+#    scheme still holds installed headers, oneTBB's among them, that would be found
+#    ahead of the current sources.
+#  - unixODBC's install step puts libodbc.so and the ODBC headers into
+#    ${3RDPARTY_LIBS_DIR}, so only the gateway targets, which use them, depend on the
+#    whole libodbc target (see broker/CMakeLists.txt).
+set(3RDPARTY_INCLUDE_DIR ${3RDPARTY_LIBS_DIR}/headers)
 # A missing dependency on these steps passes incremental builds and fails clean builds
 # only now and then. After a build, "ninja check_3rdparty_order_deps" proves that every
-# object that read a 3rdparty header waited for the step that provides it.
-add_custom_target(check_3rdparty_order_deps
-  COMMAND python3 ${CMAKE_SOURCE_DIR}/cmake/check_3rdparty_order_deps.py ${CMAKE_BINARY_DIR}
-  COMMENT "Checking that objects wait for the 3rdparty headers they include"
-  USES_TERMINAL
-  )
+# object that read a 3rdparty header waited for the step that provides it, and that no
+# object waits for a whole library again. See README.md.
+if(UNIX)
+  find_package(Python3 3.7 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    # The ninja of this build: another version can discard the .ninja_deps it reads.
+    add_custom_target(check_3rdparty_order_deps
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/cmake/check_3rdparty_order_deps.py
+              --ninja ${CMAKE_MAKE_PROGRAM} ${CMAKE_BINARY_DIR}
+      COMMENT "Checking how objects wait for the 3rdparty libraries"
+      USES_TERMINAL
+      )
+  else()
+    message(STATUS "No check_3rdparty_order_deps target: it needs Python 3.7 or newer")
+  endif()
+endif(UNIX)
 
 # For Windows
 if(WIN32)
@@ -305,6 +318,7 @@ if(WITH_LIBEXPAT STREQUAL "EXTERNAL")
       COMMAND   ${CMAKE_COMMAND} -E copy_if_different <SOURCE_DIR>/lib/expat.h <SOURCE_DIR>/lib/expat_external.h ${3RDPARTY_INCLUDE_DIR}
       DEPENDEES download
       )
+    list(APPEND EP_TARGETS ${LIBEXPAT_TARGET}-headers)
   elseif(WIN32)
     set(LIBEXPAT_LIBS ${WINDOWS_EXTERNAL_LIB_DIR}/libexpat.lib)
     set(LIBEXPAT_INCLUDES ${WINDOWS_EXTERNAL_INCLUDE_DIR})
@@ -312,6 +326,7 @@ if(WITH_LIBEXPAT STREQUAL "EXTERNAL")
       COMMAND ${CMAKE_COMMAND} -E echo "  copying ${WINDOWS_EXTERNAL_DLL_DIR}/libexpat64.dll to ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${CMAKE_BUILD_TYPE}/libexpat.dll"
       COMMAND ${CMAKE_COMMAND} -E copy ${WINDOWS_EXTERNAL_DLL_DIR}/libexpat64.dll ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${CMAKE_BUILD_TYPE}/libexpat.dll
     )
+    list(APPEND EP_TARGETS ${LIBEXPAT_TARGET})
   endif(UNIX)
 elseif(WITH_LIBEXPAT STREQUAL "SYSTEM")
   if(UNIX)
@@ -322,7 +337,6 @@ elseif(WITH_LIBEXPAT STREQUAL "SYSTEM")
     message(STATUS "Found expat headers: ${LIBEXPAT_INCLUDES}")
   endif(UNIX)
 endif()
-list(APPEND EP_TARGETS ${LIBEXPAT_TARGET}-headers)
 list(APPEND EP_INCLUDES ${LIBEXPAT_INCLUDES})
 list(APPEND EP_LIBS ${LIBEXPAT_LIBS})
 
@@ -388,6 +402,7 @@ if(WIN32) # msvc-built lz4 v1.9.2 libraries
     COMMAND ${CMAKE_COMMAND} -E echo "  copying ${LZ4_DLL} to ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${CMAKE_BUILD_TYPE}/liblz4.dll"
     COMMAND ${CMAKE_COMMAND} -E copy ${LZ4_DLL} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${CMAKE_BUILD_TYPE}/liblz4.dll
   )
+  list(APPEND EP_TARGETS ${LZ4_TARGET})
 else()
   set(LZ4_INCLUDES ${3RDPARTY_LIBS_DIR}/Source/lz4/lib)
   set(LZ4_LIBS ${3RDPARTY_LIBS_DIR}/Source/lz4/lib/liblz4.a)
@@ -420,8 +435,8 @@ else()
     INSTALL_COMMAND       ""                  # suppress install
     "${LZ4_BYPRODUCTS}"
   )
+  list(APPEND EP_TARGETS ${LZ4_TARGET}-download)
 endif()
-list(APPEND EP_TARGETS ${LZ4_TARGET}-download)
 list(APPEND EP_LIBS ${LZ4_LIBS})
 list(APPEND EP_INCLUDES ${LZ4_INCLUDES})
 
@@ -544,7 +559,7 @@ if(WITH_LIBUNIXODBC STREQUAL "EXTERNAL")
             COMMAND        ${3RDPARTY_MAKE} -C lst
             COMMAND        ${3RDPARTY_MAKE} -C ini
             COMMAND        ${3RDPARTY_MAKE} -C libltdl
-            COMMAND        ${3RDPARTY_MAKE} -C odbcinst
+            COMMAND        ${3RDPARTY_MAKE} -C odbcinst libodbcinstlc.la
             COMMAND        ${3RDPARTY_MAKE} -C DriverManager
       INSTALL_COMMAND      ${3RDPARTY_MAKE} -C DriverManager install
             COMMAND        ${3RDPARTY_MAKE} -C include install
@@ -605,6 +620,7 @@ if(WITH_RE2 STREQUAL "EXTERNAL")
       STEP_TARGETS download
       "${RE2_BYPRODUCTS}"
     )
+    list(APPEND EP_TARGETS ${RE2_TARGET}-download)
   else(UNIX)
     set(RE2_INCLUDES ${WINDOWS_EXTERNAL_DIR}/RE2/include)
     set(RE2_LIBS ${WINDOWS_EXTERNAL_DIR}/RE2/lib/re2.lib)
@@ -613,12 +629,11 @@ if(WITH_RE2 STREQUAL "EXTERNAL")
       COMMAND ${CMAKE_COMMAND} -E echo "  copying ${RE2_TARGET} to ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${CMAKE_BUILD_TYPE}/re2.dll"
       COMMAND ${CMAKE_COMMAND} -E copy ${RE2_DLL} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${CMAKE_BUILD_TYPE}/re2.dll
     )
+    list(APPEND EP_TARGETS ${RE2_TARGET})
   endif(UNIX)
 else(WITH_RE2 STREQUAL "EXTERNAL")
   message(FATAL_ERROR "Invalid WITH_RE2 option value ${WITH_RE2}")
 endif()
-# add to external project targets
-list(APPEND EP_TARGETS ${RE2_TARGET}-download)
 list(APPEND EP_LIBS ${RE2_LIBS})
 list(APPEND EP_INCLUDES ${RE2_INCLUDES})
 

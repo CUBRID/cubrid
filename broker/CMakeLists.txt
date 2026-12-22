@@ -307,8 +307,8 @@ target_include_directories(cas_cgw_lib PRIVATE ${EP_INCLUDES} ${LIBUNIXODBC_INCL
 target_link_libraries(cas_cgw_lib PRIVATE cas_common_lib cubridcs)
 
 if(UNIX)
-  # unixODBC headers include its configure-generated unixodbc.h, so wait for the whole
-  # library here; no other target waits for it (see 3rdparty/CMakeLists.txt).
+  # The ODBC headers and libodbc.so exist only after unixODBC's install step, so wait for
+  # the whole library here; no other target waits for it (see 3rdparty/CMakeLists.txt).
   add_dependencies(cas_cgw_lib ${LIBUNIXODBC_TARGET})
   target_link_libraries(cas_cgw_lib LINK_PRIVATE rt ${LIBUNIXODBC_LIBS})
 else(UNIX)
