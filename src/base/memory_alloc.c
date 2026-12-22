@@ -58,10 +58,10 @@
 #define RTMEM_SUBHEAP_TAG_BIT           ((UINTPTR) 2)
 #endif /* !CS_MODE */
 
-#if !defined (SERVER_MODE)
+#if defined (SA_MODE)
 extern unsigned int db_on_server;
 HL_HEAPID private_heap_id = 0;
-#endif /* SERVER_MODE */
+#endif /* SA_MODE */
 
 #if defined (SERVER_MODE)
 static HL_HEAPID db_private_get_heapid_from_thread (REFPTR (THREAD_ENTRY, thread_p));
@@ -316,6 +316,7 @@ db_ostk_free (HL_HEAPID heap_id, void *ptr)
 }
 #endif /* ENABLE_UNUSED_FUNCTION */
 
+#if !defined (CS_MODE)
 /*
  * db_create_private_heap () - create a thread specific heap
  *   return: memory heap identifier
@@ -323,21 +324,13 @@ db_ostk_free (HL_HEAPID heap_id, void *ptr)
 HL_HEAPID
 db_create_private_heap (void)
 {
-  HL_HEAPID heap_id = 0;
-#if defined (SERVER_MODE)
-  heap_id = rtmem_heap_create ();
-#elif !defined (CS_MODE)
-  if (db_on_server)
+#if defined (SA_MODE)
+  if (!db_on_server)
     {
-      heap_id = rtmem_heap_create ();
+      return 0;
     }
-#else /* CS_MODE */
-  if (db_on_server)
-    {
-      heap_id = hl_register_lea_heap ();
-    }
-#endif /* SERVER_MODE */
-  return heap_id;
+#endif /* SA_MODE */
+  return rtmem_heap_create ();
 }
 
 /*
@@ -359,11 +352,7 @@ db_clear_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id)
 
   if (heap_id)
     {
-#if !defined (CS_MODE)
       rtmem_heap_clear (heap_id);
-#else /* CS_MODE */
-      hl_clear_lea_heap (heap_id);
-#endif /* !CS_MODE */
     }
 }
 
@@ -390,35 +379,6 @@ db_change_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id)
 }
 
 /*
- * db_replace_private_heap () - replace a thread specific heap
- *   return: old memory heap identifier
- *
- */
-HL_HEAPID
-db_replace_private_heap (THREAD_ENTRY * thread_p)
-{
-  HL_HEAPID old_heap_id, heap_id;
-
-#if defined (SERVER_MODE)
-  old_heap_id = db_private_get_heapid_from_thread (thread_p);
-#else /* SERVER_MODE */
-  old_heap_id = private_heap_id;
-#endif /* SERVER_MODE */
-
-#if defined (SERVER_MODE)
-  heap_id = db_create_private_heap ();
-  db_private_set_heapid_to_thread (thread_p, heap_id);
-#else /* SERVER_MODE */
-  if (db_on_server)
-    {
-      heap_id = db_create_private_heap ();
-      private_heap_id = heap_id;
-    }
-#endif /* SERVER_MODE */
-  return old_heap_id;
-}
-
-/*
  * db_destroy_private_heap () - destroy a thread specific heap
  *   return:
  *   heap_id(in): memory heap identifier to destroy
@@ -437,13 +397,10 @@ db_destroy_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id)
 
   if (heap_id)
     {
-#if !defined (CS_MODE)
       rtmem_heap_destroy (heap_id);
-#else /* CS_MODE */
-      hl_unregister_lea_heap (heap_id);
-#endif /* !CS_MODE */
     }
 }
+#endif /* !CS_MODE */
 
 /*
  * db_private_alloc () - call allocation function for current private heap

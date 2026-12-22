@@ -169,7 +169,9 @@ extern int ansisql_strcasecmp (const char *s, const char *t);
 
 #if !defined (SERVER_MODE)
 
+#if defined (SA_MODE)
 extern HL_HEAPID private_heap_id;
+#endif /* SA_MODE */
 
 #define os_malloc(size) (malloc (size))
 #define os_free(ptr) (free (ptr))
@@ -227,7 +229,6 @@ extern void db_ostk_free (HL_HEAPID heap_id, void *ptr);
 extern HL_HEAPID db_create_private_heap (void);
 extern void db_clear_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
 extern HL_HEAPID db_change_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
-extern HL_HEAPID db_replace_private_heap (THREAD_ENTRY * thread_p);
 extern void db_destroy_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
 
 #if !defined(NDEBUG)
