@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -279,8 +278,9 @@ extern EXPR_PROG *expr_agg_prog_settle (cubthread::entry * thread_p, cubxasl::ag
 extern int expr_agg_prog_image_at_generation (const cubxasl::aggregate_list_node * agg_list, bool buildvalue,
 					      const void *share_spec, char **image_out, int *size_out);
 
-/* does the arithmetic subtree under regu contain an operator with a side effect (a serial, RAND, a session
- * variable, INCR)?  For a list that compiles only some of its expressions (the aggregate operand program) */
+/* does evaluating regu run a node with a side effect (a serial, RAND, a session variable, INCR, a stored procedure)
+ * anywhere in its tree?  For a list that compiles only some of its expressions (the projection, the aggregate
+ * operands) */
 extern bool expr_regu_has_side_effect (const REGU_VARIABLE * regu);
 extern bool expr_xasl_node_runs_query (const xasl_node * xasl, const xasl_node * block);
 extern bool expr_xasl_node_output_runs_query (const xasl_node * xasl, const xasl_node * block);

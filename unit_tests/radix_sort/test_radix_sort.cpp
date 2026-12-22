@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -83,7 +82,7 @@ namespace
   };
 
   /* the index-build sort record, as bt_load_put_buf_to_record () lays it out:
-   *   [BTSORT_REC_HEADER][instance OID (+ class OID when unique)][0, 1 or 2 MVCCIDs][key]
+   *   [BTSORT_REC_HEADER][instance OID (+ class OID when unique and not the top class)][0, 1 or 2 MVCCIDs][key]
    * the MVCCID count varies per record, so the key offset does too: header.key_off says where each key starts */
   const int MVCC_WORD_MODES = 3;
 
@@ -400,7 +399,8 @@ namespace
 	header->is_bigone = 0;
 	header->has_null = samples[i].has_null ? 1 : 0;
 	header->key_off = (UINT8) key_offset (unique, mvcc_words);
-	header->flags = (UINT8) ((mvcc_words >= 1 ? BTSORT_REC_HAS_INSID : 0)
+	header->flags = (UINT8) ((unique ? BTSORT_REC_HAS_CLASS_OID : 0)
+				 | (mvcc_words >= 1 ? BTSORT_REC_HAS_INSID : 0)
 				 | (mvcc_words >= 2 ? BTSORT_REC_HAS_DELID : 0));
 	put_oid ((unsigned char *) BTSORT_REC_BODY (rec), samples[i].oid_rank);
 	memcpy (BTSORT_REC_KEY (rec), samples[i].key_bytes.data(), samples[i].key_bytes.size());
@@ -487,7 +487,8 @@ namespace
   /* record counts either side of the MSD small-bucket cutoff and of a full 256-way split, plus a few that recurse */
   const int TEST_SIZES[] = { 0, 1, 2, 3, 23, 24, 25, 63, 64, 65, 129, 255, 256, 257, 1000, 4096 };
 
-  /* an index build packs a second OID into the record when it is unique, which moves the key */
+  /* an index build packs a second OID into the record when it is unique and the row is not of the top class,
+   * which moves the key; a top class row lays out as a non-unique one */
   const bool UNIQUE_MODES[] = { false, true };
 
   /* a single column index is declared ASC or DESC, and the key turns round while the instance OID does not */
@@ -1377,8 +1378,11 @@ namespace
     sample one;
 
     numeric_coerce_dec_str_to_num (digits.c_str (), num, &spelt_negative);
-    if (db_make_numeric (&value, num, precision, scale, DB_NUMERIC_BUF_SIZE, negative,
-			 is_float ? precision : numeric_get_precision_digits (num), is_float) != NO_ERROR)
+    /* a float value's precision is the digits of its coefficient, zero has one, not the length of the spelt
+     * string, which may lead with zeros */
+    const int coefficient_digits = std::max (numeric_get_precision_digits (num), 1);
+    if (db_make_numeric (&value, num, is_float ? coefficient_digits : precision, scale, DB_NUMERIC_BUF_SIZE,
+			 negative, coefficient_digits, is_float) != NO_ERROR)
       {
 	FAIL ("db_make_numeric: " << digits);
       }

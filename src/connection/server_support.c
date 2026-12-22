@@ -82,6 +82,10 @@
 #include "xserver_interface.h"
 #include "utility.h"
 #include "vacuum.h"
+#include "heap_file.h"
+#ifdef CCI_XA
+#include "dblink_2pc_daemon.h"
+#endif /* CCI_XA */
 #if !defined(WINDOWS)
 #include "heartbeat.h"
 #endif
@@ -723,6 +727,15 @@ shutdown:
 
   // stop load sessions
   cubload::worker_manager_stop_all ();
+
+  /* Stop the daemons that log as a system worker or a user transaction. From the flush below until the log writers
+   * stop, nothing but the system transaction may log (the assert below), so that the log writers ship what was
+   * logged before they stop. A new daemon that logs stops here as well. The boot shutdown calls these again, and
+   * the calls then do nothing. */
+  heap_bestspace_daemon_destroy ();
+#ifdef CCI_XA
+  dblink_2pc_daemon_stop ();
+#endif /* CCI_XA */
 
   /* Write the serial cache blocks' unissued tails back while the log writer can still ship them:
    * nothing issues serial values past this point. */
@@ -2209,7 +2222,7 @@ css_set_thread_info (THREAD_ENTRY * thread_p, int client_id, int rid, int tran_i
   lock_reset_request_state (thread_p);
   thread_p->query_entry = NULL;
   thread_p->tran_next_wait = NULL;
-  thread_p->oos_oids.clear ();
+  thread_p->clear_oos_tracking ();
 
   thread_p->end_resource_tracks ();
   thread_clear_recursion_depth (thread_p);
@@ -2967,6 +2980,6 @@ css_start_all_threads (void)
                 "\tstarting transaction workers: %s\n"
                 "\telapsed time: %lld microseconds",
                 start_workers ? "true" : "false",
-                std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
+                (long long) std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
 }
 // *INDENT-ON*

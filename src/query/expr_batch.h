@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -75,6 +74,7 @@ struct valptr_list_node;
 namespace cubxasl
 {
   struct aggregate_list_node;
+  struct aggregate_accumulator;
 }
 
 /* one row the page yielded (HEAP_PAGE_ROW, heap_file.h): its identity and the record bytes
@@ -227,6 +227,16 @@ extern int expr_batch_agg_sum_rest (const EXPR_BATCH_PLAN * plan, const EXPR_BAT
 /* MIN/MAX: the page's extreme value and how many values were not NULL (0: out is untouched) */
 extern int expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord,
 				    bool is_min, DB_VALUE * out);
+/* row r's operand value, packed as expr_batch_agg_next_value () packs it; false when it is NULL */
+extern bool expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int r,
+				     DB_VALUE * out);
+/* COUNT(*), COUNT, SUM, AVG (function, a FUNC_CODE) over rows[*pos .. n), each into its own group's accumulators (accs[t][node_ord]), in
+ * order.  *pos stops at a SUM/AVG row whose accumulator is not open in the vector's type (the caller seeds it as
+ * the row path does and goes on from the next row), or reaches n.  grown[t]: the accumulator's DB_VALUE changed
+ * size.  NO_ERROR, or the overflow the row path's add raises. */
+extern int expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord,
+				   int function, const int *rows, cubxasl::aggregate_accumulator * const *accs, int n,
+				   int *pos, unsigned char *grown);
 /* A GROUP BY key of row r of the chunk as its record's bytes (the key columns' bytes and NULL marks, in key
  * order): equal bytes are equal keys.  The length, or -1 when the key does not fit cap bytes. */
 extern int expr_batch_key_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, unsigned char *buf,
