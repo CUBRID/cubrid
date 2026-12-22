@@ -4853,8 +4853,16 @@ vacuum_data_load_and_recover (THREAD_ENTRY * thread_p)
 	  /* Get the maximum between what is currently stored in vacuum and the value stored
 	   * in the log_Gl header. After a long session in SA_MODE, the vacuum_Data.last_page->data->blockid will
 	   * be outdated. Instead, SA_MODE updates log_Gl.hdr.vacuum_last_blockid before removing old archives.
+	   * Both are null while no block of the log was vacuumed, after copydb or after emergency_patchlog -r created
+	   * the log again; a session with vacuum disabled may still have moved the log past block 0. Then the last
+	   * blockid stays null, as for a log that has not passed block 0, and block 0 is vacuumed too.
 	   */
-	  vacuum_Data.set_last_blockid (MAX (log_Gl.hdr.vacuum_last_blockid, vacuum_Data.last_page->data->blockid));
+	  const VACUUM_LOG_BLOCKID last_blockid =
+	    MAX (log_Gl.hdr.vacuum_last_blockid, vacuum_Data.last_page->data->blockid);
+	  if (last_blockid != VACUUM_NULL_LOG_BLOCKID)
+	    {
+	      vacuum_Data.set_last_blockid (last_blockid);
+	    }
 
 	  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
 			 "vacuum_data_load_and_recover: set last_blockid = %lld to MAX("

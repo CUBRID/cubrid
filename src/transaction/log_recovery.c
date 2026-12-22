@@ -6192,7 +6192,8 @@ log_recovery_resetlog (THREAD_ENTRY * thread_p, const LOG_LSA * new_append_lsa, 
   LOG_RESET_PREV_LSA (new_prev_lsa);
 
   log_Gl.hdr.mvcc_op_log_lsa.set_null ();
-  log_Gl.hdr.vacuum_last_blockid = 0;
+  /* no block is known to be vacuumed, not even block 0 */
+  log_Gl.hdr.vacuum_last_blockid = VACUUM_NULL_LOG_BLOCKID;
 
   // set a flag that active log was reset; some operations may be affected
   log_Gl.hdr.was_active_log_reset = true;
