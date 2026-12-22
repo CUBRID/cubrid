@@ -176,6 +176,10 @@ static int eliminate_duplicated_keys (KEY_VAL_RANGE * key_vals, int key_cnt, con
 static int merge_key_ranges (KEY_VAL_RANGE * key_vals, int key_cnt, const DOMAIN_KEY_RANGES * ranges);
 static int reverse_key_list (KEY_VAL_RANGE * key_vals, int key_cnt, const DOMAIN_KEY_RANGES * ranges);
 static void scan_sort_keys_in_analytic_order (KEY_VAL_RANGE * key_vals, int key_cnt, const INDX_INFO * indx_info);
+static void scan_sort_keys_in_scan_order (KEY_VAL_RANGE * key_vals, int key_cnt, const INDX_INFO * indx_info,
+					  TP_DOMAIN * key_type);
+static void scan_sort_key_vals (KEY_VAL_RANGE * key_vals, int key_cnt, const DOMAIN_KEY_RANGES * ranges, int sort_cols,
+				int desc_cols);
 static int scan_key_compare_column (DB_VALUE * val1, const DOMAIN_KEY_BOUND * bound1, DB_VALUE * val2,
 				    const DOMAIN_KEY_BOUND * bound2, int num_index_term,
 				    const DOMAIN_KEY_RANGES * ranges, int *diff_column);
@@ -2407,9 +2411,15 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
 
       /* if is order by skip and first column is descending, the order will be reversed so reverse the key ranges to be
        * desc. */
-      if ((range_type == R_KEYLIST || range_type == R_RANGELIST)
-	  && ((indx_infop->orderby_desc && indx_infop->orderby_skip)
-	      || (indx_infop->groupby_desc && indx_infop->groupby_skip) || iscan_id->min_max_only_desc_pass))
+      if ((range_type == R_KEYLIST || range_type == R_RANGELIST) && indx_infop->use_iss && key_cnt > 1
+	  && (indx_infop->orderby_skip || indx_infop->groupby_skip))
+	{
+	  /* the keys are on a column after the skipped ones, which the first ORDER BY or GROUP BY column is not */
+	  scan_sort_keys_in_scan_order (key_vals, key_cnt, indx_infop, bts->btid_int.key_type);
+	}
+      else if ((range_type == R_KEYLIST || range_type == R_RANGELIST)
+	       && ((indx_infop->orderby_desc && indx_infop->orderby_skip)
+		   || (indx_infop->groupby_desc && indx_infop->groupby_skip) || iscan_id->min_max_only_desc_pass))
 	{
 	  /* reverse the key lists if we have a reverse order by or group by which is skipped, or a pass of a min/max only
 	   * scan that takes MAX */
@@ -11691,19 +11701,66 @@ reverse_key_list (KEY_VAL_RANGE * key_vals, int key_cnt, const DOMAIN_KEY_RANGES
  *   key_vals(in/out): the keys, sorted ascending (check_key_vals)
  *   key_cnt(in): number of the keys
  *   indx_info(in): analytic_sort_cols and analytic_desc_cols tell the order
+ */
+static void
+scan_sort_keys_in_analytic_order (KEY_VAL_RANGE * key_vals, int key_cnt, const INDX_INFO * indx_info)
+{
+  scan_sort_key_vals (key_vals, key_cnt, indx_info->key_ranges_compares, indx_info->analytic_sort_cols,
+		      indx_info->analytic_desc_cols);
+}
+
+/*
+ * scan_sort_keys_in_scan_order () - put the keys of a key list in the order the scan reads the index in
+ *   return:
+ *   key_vals(in/out): the keys, sorted ascending (check_key_vals)
+ *   key_cnt(in): number of the keys
+ *   indx_info(in): use_desc_index tells the direction of the scan
+ *   key_type(in): the domain of the index keys, which tells the direction of each column
+ */
+static void
+scan_sort_keys_in_scan_order (KEY_VAL_RANGE * key_vals, int key_cnt, const INDX_INFO * indx_info, TP_DOMAIN * key_type)
+{
+  TP_DOMAIN *dom;
+  int column = 0, desc_cols = 0;
+
+  if (TP_DOMAIN_TYPE (key_type) == DB_TYPE_MIDXKEY)
+    {
+      dom = key_type->setdomain;
+    }
+  else
+    {
+      dom = key_type;
+    }
+
+  for (; dom != NULL && column < (int) (sizeof (desc_cols) * 8 - 1); dom = dom->next, column++)
+    {
+      if ((dom->is_desc != 0) != (indx_info->use_desc_index != 0))
+	{
+	  desc_cols |= 1 << column;
+	}
+    }
+
+  scan_sort_key_vals (key_vals, key_cnt, indx_info->key_ranges_compares, column, desc_cols);
+}
+
+/*
+ * scan_sort_key_vals () - sort the keys of a key list by the given direction of each column
+ *   return:
+ *   key_vals(in/out): the keys, sorted ascending (check_key_vals)
+ *   key_cnt(in): number of the keys
+ *   ranges(in): the compares of the key ranges
+ *   sort_cols(in): the columns the directions are given for
+ *   desc_cols(in): bit i is set if column i is descending
  *
- * NOTE: Two keys are ordered by the first column they differ at, in the direction the sort has on it. A column all
+ * NOTE: Two keys are ordered by the first column they differ at, in the direction given on it. A column all
  * the keys have the same value at, as one an equality or a single range gives, does not order them, whatever its
  * direction; so the order follows the values the keys have, which only execution knows (a multi-column IN). The
  * keys of a key list do not overlap, so their lower bounds order them.
  */
 static void
-scan_sort_keys_in_analytic_order (KEY_VAL_RANGE * key_vals, int key_cnt, const INDX_INFO * indx_info)
+scan_sort_key_vals (KEY_VAL_RANGE * key_vals, int key_cnt, const DOMAIN_KEY_RANGES * ranges, int sort_cols,
+		    int desc_cols)
 {
-  const DOMAIN_KEY_RANGES *ranges = indx_info->key_ranges_compares;
-  const int sort_cols = indx_info->analytic_sort_cols;
-  const int desc_cols = indx_info->analytic_desc_cols;
-
   /* *INDENT-OFF* */
   std::stable_sort (key_vals, key_vals + key_cnt,
 		    [ranges, sort_cols, desc_cols] (const KEY_VAL_RANGE & a, const KEY_VAL_RANGE & b)
