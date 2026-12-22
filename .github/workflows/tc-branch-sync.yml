@@ -207,8 +207,6 @@ jobs:
           TOP="Engine PR: ${ENGINE_REPO}#${PR_NUMBER}"
           [ -z "${KEY}" ] || TOP="${JIRA_LINK}
           ${TOP}"
-          KIND=shell
-          [ "${TC_REPO}" != cubrid-testcases ] || KIND=sql
 
           # A draft until its author marks it ready for review; tc-pin.yml marks it ready before it merges it.
           # tc-pin.yml takes "(What the engine change does", "`path`:" or "CBRD-XXXXX" in the form for a form not filled in.
@@ -227,7 +225,7 @@ jobs:
           To write the body, take the form out of its comment and fill it in, before the engine PR merges. Delete what does not
           apply: while a placeholder such as (What ...), \`path\` or CBRD-XXXXX is left, the bot ignores the text there.
           The title of this PR is the title of the squash commit. Change it to say what the TC adds or changes, such as
-          [${KEY:-CBRD-XXXXX}] Add ${KIND} testcase for ... or [${KEY:-CBRD-XXXXX}] Revise testcase for ...
+          [${KEY:-CBRD-XXXXX}] Add testcase for ... or [${KEY:-CBRD-XXXXX}] Revise testcase for ...
           Put the rest, such as the builds you ran the TC on, below the squash-message lines.
           -->
           <!-- squash-message -->

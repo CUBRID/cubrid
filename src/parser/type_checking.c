@@ -5127,6 +5127,17 @@ pt_type_null_signature_binds (PARSER_CONTEXT * parser, PT_NODE * node)
 static void
 pt_type_signature_binds_by_value (PARSER_CONTEXT * parser, PT_NODE * node)
 {
+  PT_NODE *number = node->info.expr.arg1;
+
+  if (node->info.expr.op == PT_FORMAT && number != NULL && number->node_type == PT_HOST_VAR
+      && number->info.host_var.var_type == PT_HOST_IN && parser->host_variables != NULL
+      && number->info.host_var.index < parser->host_var_count
+      && DB_VALUE_DOMAIN_TYPE (&parser->host_variables[number->info.host_var.index]) == DB_TYPE_NULL)
+    {
+      /* a NULL formats to NULL in any type, so it keeps the type of the PREPARE. Typed NULL, the result would be a
+       * string of another domain than the PREPARE gave */
+      return;
+    }
   (void) pt_type_host_var_by_value (parser, node->info.expr.arg1);
   if (node->info.expr.op == PT_FIELD)
     {
@@ -18557,6 +18568,26 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
       return 1;
 
     case PT_TO_CHAR:
+      /* TO_CHAR is late bound, so over a session variable or a host variable it has no data type and gets the
+       * variable domain. Use the VARCHAR domain the server gives it in pt_to_regu_variable, which keeps the collation
+       * of a string argument. */
+      if (TP_DOMAIN_TYPE (domain) == DB_TYPE_VARIABLE)
+	{
+	  PT_NODE *to_char_type = pt_make_prim_data_type (parser, PT_TYPE_VARCHAR);
+
+	  if (to_char_type == NULL)
+	    {
+	      return 0;
+	    }
+	  to_char_type->info.data_type.collation_flag = TP_DOMAIN_COLL_LEAVE;
+	  domain = tp_domain_cache (pt_data_type_to_db_domain (parser, to_char_type, NULL));
+	  parser_free_tree (parser, to_char_type);
+	  if (domain == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "make the domain of TO_CHAR");
+	      return 0;
+	    }
+	}
       error = db_to_char (arg1, arg2, arg3, result, domain);
       if (error < 0)
 	{
