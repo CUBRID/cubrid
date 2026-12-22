@@ -2863,7 +2863,7 @@ find_idle_cas (void)
       h_proc = OpenProcess (SYNCHRONIZE, FALSE, shm_appl->as_info[idle_cas_id].pid);
       if (h_proc == NULL)
 	{
-	  shm_appl->as_info[i].uts_status = UTS_STATUS_RESTART;
+	  shm_appl->as_info[idle_cas_id].uts_status = UTS_STATUS_RESTART;
 	  idle_cas_id = -1;
 	}
       else
