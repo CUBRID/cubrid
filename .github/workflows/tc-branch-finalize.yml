@@ -90,10 +90,18 @@ jobs:
           fi
           echo "tc_pr_left=false" >> "${GITHUB_OUTPUT}"
 
-          # When the engine PR merges, TC Pin closes the same TC PR and deletes its branch at the same time.
+          # When the engine PR merges, TC Pin closes the same TC PR and deletes its branch at the same time. If GitHub
+          # refuses this close because of that, wait until the TC PR shows as closed.
           close_tc_pr() {
-            gh pr close "${TC_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --comment "$1" ||
-              [ "$(gh pr view "${TC_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --json state --jq .state)" = CLOSED ]
+            local wait
+            if gh pr close "${TC_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --comment "$1"; then return 0; fi
+            for wait in 0 2 4; do
+              sleep "${wait}"
+              if [ "$(gh pr view "${TC_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --json state --jq .state)" = CLOSED ]; then
+                return 0
+              fi
+            done
+            return 1
           }
 
           if [ -n "${TC_PR_NUMBER}" ]; then
