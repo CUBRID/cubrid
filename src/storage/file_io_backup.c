@@ -74,6 +74,7 @@
 #endif /* !defined (CS_MODE) */
 
 #include "intl_support.h"
+#include "fault_injection.h"
 
 #if defined (SERVER_MODE)
 #include "thread_worker_pool_impl.hpp"	// for system_core_count
@@ -2240,6 +2241,13 @@ fileio_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p
       goto error;
     }
 
+  if (from_vol_id == LOG_DBTDE_KEYS_VOLID
+      && FI_TEST (thread_p, FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL, 0) != NO_ERROR)
+    {
+      /* the fault only logs a notification, so set the error that a failed read of the first page leaves */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, 0, session_p->dbfile.vlabel);
+      goto error;
+    }
 
 #if defined(CUBRID_DEBUG)
   /* How about adding a backup verbose option ... to print this sort of information as the backup is progressing? A DBA
