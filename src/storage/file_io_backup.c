@@ -256,7 +256,8 @@ static int fileio_create_backup_volume (THREAD_ENTRY * thread_p, const char *db_
 					VOLID volid, bool dolock, bool dosync, int atleast_pages);
 
 static int fileio_flush_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session);
-static ssize_t fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session, int pageid);
+static ssize_t fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session, int pageid,
+				   FILEIO_BACKUP_PAGE * area);
 static int fileio_write_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session, ssize_t towrite_nbytes);
 static int fileio_write_backup_header (FILEIO_BACKUP_SESSION * session);
 
@@ -1700,7 +1701,6 @@ fileio_read_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * sess
   int rv;
   bool need_unlock = false;
   FILEIO_BACKUP_HEADER *backup_header_p;
-  FILEIO_BACKUP_PAGE *save_area_p;
 
   if (thread_p == NULL)
     {
@@ -1783,12 +1783,9 @@ fileio_read_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * sess
 
       /* read one page from Disk sequentially */
 
-      save_area_p = session_p->dbfile.area;	/* save link */
-      session_p->dbfile.area = node_p->area;
       node_p->pageid = thread_info_p->pageid;
       node_p->writeable = false;	/* init */
-      node_p->nread = fileio_read_backup (thread_p, session_p, node_p->pageid);
-      session_p->dbfile.area = save_area_p;	/* restore link */
+      node_p->nread = fileio_read_backup (thread_p, session_p, node_p->pageid, node_p->area);
       if (node_p->nread == -1)
 	{
 	  thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
@@ -2306,11 +2303,8 @@ fileio_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p
 	    }
 
 	  /* read one page sequentially */
-	  save_area_p = session_p->dbfile.area;	/* save link */
-	  session_p->dbfile.area = node_p->area;
 	  node_p->pageid = page_id;
-	  node_p->nread = fileio_read_backup (thread_p, session_p, node_p->pageid);
-	  session_p->dbfile.area = save_area_p;	/* restore link */
+	  node_p->nread = fileio_read_backup (thread_p, session_p, node_p->pageid, node_p->area);
 	  if (node_p->nread == -1)
 	    {
 	      goto error;
@@ -2632,6 +2626,7 @@ fileio_flush_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p)
  *   return:
  *   session(in/out): The session array
  *   pageid(in): The page from which we are reading
+ *   area(out): Where the page is read into
  *
  * Note: If we run into an end of file, we filled the page with nulls. This is
  *       needed since we write full pages to back up destination. Without this,
@@ -2639,7 +2634,8 @@ fileio_flush_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p)
  *       the whole volume/file is backed up.
  */
 static ssize_t
-fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, int page_id)
+fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, int page_id,
+		    FILEIO_BACKUP_PAGE * area_p)
 {
   int io_page_size = session_p->bkup.bkuphdr->bkpagesize;
 #if defined(WINDOWS)
@@ -2651,15 +2647,14 @@ fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, 
 
   /* Read until you acumulate io_pagesize or the EOF mark is reached. */
   nread = 0;
-  FILEIO_SET_BACKUP_PAGE_ID (session_p->dbfile.area, page_id, io_page_size);
+  FILEIO_SET_BACKUP_PAGE_ID (area_p, page_id, io_page_size);
 
 #if defined(CUBRID_DEBUG)
-  fprintf (stdout, "fileio_read_backup: %d\t%d,\t%d\n", ((FILEIO_BACKUP_PAGE *) (session_p->dbfile.area))->iopageid,
-	   *(PAGEID *) (((char *) (session_p->dbfile.area)) + offsetof (FILEIO_BACKUP_PAGE, iopage) + io_page_size),
-	   io_page_size);
+  fprintf (stdout, "fileio_read_backup: %d\t%d,\t%d\n", area_p->iopageid,
+	   *(PAGEID *) (((char *) area_p) + offsetof (FILEIO_BACKUP_PAGE, iopage) + io_page_size), io_page_size);
 #endif
 
-  buffer_p = (char *) &session_p->dbfile.area->iopage;
+  buffer_p = (char *) &area_p->iopage;
   while (nread < io_page_size)
     {
       /* Read the desired amount of bytes */
@@ -2677,7 +2672,7 @@ fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, 
 	  if (errno != EINTR)
 	    {
 	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2,
-				   FILEIO_GET_BACKUP_PAGE_ID (session_p->dbfile.area), session_p->dbfile.vlabel);
+				   FILEIO_GET_BACKUP_PAGE_ID (area_p), session_p->dbfile.vlabel);
 	      return -1;
 	    }
 	}
@@ -2710,7 +2705,7 @@ fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, 
        * session attached to it, not to whatever is restored from this backup, so it is taken out of the copy.
        * The log on disk is not touched. Only a server or a stand-alone utility takes a backup, and only those
        * link the log module. */
-      logpb_strip_cdc_arv_num_from_header_page (&session_p->dbfile.area->iopage);
+      logpb_strip_cdc_arv_num_from_header_page (&area_p->iopage);
     }
 #endif /* !defined (CS_MODE) */
 
