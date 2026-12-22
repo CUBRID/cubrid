@@ -2876,7 +2876,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
   qexec_nl_batch_free (thread_p, xasl);
 
   /* before qexec_clear_xasl_head () clears the list the hash is over: the table must not outlive the list */
-  hash_lookup_destroy (thread_p, xasl);
+  hash_lookup_destroy (xasl);
 
   if (xasl->type == HASHBUILD_PROC)
     {
@@ -3453,7 +3453,7 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
     }
 
   /* before qexec_clear_xasl_head () clears the list the hash is over, as qexec_clear_xasl () does */
-  hash_lookup_destroy (thread_p, xasl);
+  hash_lookup_destroy (xasl);
 
   hjoin_px_exchange_destroy (thread_p, xasl);
   hjoin_rtf_free_list (thread_p, xasl);

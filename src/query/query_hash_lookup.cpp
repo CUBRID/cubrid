@@ -41,7 +41,6 @@
 #include "dbtype.h"
 #include "domain_rules.h"
 #include "error_manager.h"
-#include "language_support.h"
 #include "list_file.h"
 #include "memory_alloc.h"
 #include "memory_hash.h"
@@ -84,27 +83,33 @@ static void hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table);
  *   return: true for such a type
  *   type(in): the type a comparison compares in
  *
+ * Behavior:
+ *   The types of one hash type (domain_hash_type ()) that domain_hashable () takes whatever their domains: numbers,
+ *   bit strings, dates and times, strings (hash_lookup_key () checks the collation).
+ *
  * Reason:
- *   The list is its own, beside domain_hashable_resolve (): a comparison here gives the type it compares in, not the
- *   two sides' domains.
+ *   The domains of the comparison's two sides are not known here, so domain_hashable_resolve () is not asked; a
+ *   comparison here gives the type it compares in. The types left out (JSON, OBJECT, ENUM, collections) are those whose
+ *   hash follows their comparison only between some domains or that a list does not hold.
  */
 static bool
 hash_lookup_type (DB_TYPE type)
 {
-  switch (type)
+  switch (domain_hash_type (type))
     {
-    case DB_TYPE_SMALLINT:
-    case DB_TYPE_INTEGER:
-    case DB_TYPE_BIGINT:
     case DB_TYPE_NUMERIC:
-    case DB_TYPE_FLOAT:
     case DB_TYPE_DOUBLE:
-    case DB_TYPE_CHAR:
     case DB_TYPE_VARCHAR:
+    case DB_TYPE_BIT:
+    case DB_TYPE_VARBIT:
     case DB_TYPE_DATE:
     case DB_TYPE_TIME:
     case DB_TYPE_TIMESTAMP:
+    case DB_TYPE_TIMESTAMPTZ:
+    case DB_TYPE_TIMESTAMPLTZ:
     case DB_TYPE_DATETIME:
+    case DB_TYPE_DATETIMETZ:
+    case DB_TYPE_DATETIMELTZ:
       return true;
     default:
       return false;
@@ -175,7 +180,12 @@ hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value,
     {
       if (tp_value_convert (compare->conv[side], compare->target[side], value, &converted) != DOMAIN_COMPATIBLE)
 	{
+	  /* the caller reads the list, whose comparison reports the conversion error as the list scan does */
 	  pr_clear_value (&converted);
+	  if (er_errid () != ER_INTERRUPTED)
+	    {
+	      er_clear ();
+	    }
 	  return false;
 	}
       compared = &converted;
@@ -189,7 +199,9 @@ hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value,
     }
   else
     {
-      in_compare_type = (type == compare->cmp->id);
+      /* a number is hashed by its value in any of its types (domain_hash_type ()): an INTEGER value of a NUMERIC
+       * comparison, which compares both sides as they are, hashes as the NUMERIC it equals */
+      in_compare_type = (domain_hash_type (type) == domain_hash_type (compare->cmp->id));
     }
 
   /* Step 3: the hash key */
@@ -265,14 +277,19 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
     {
       if (on_trace)
 	{
-	  hash_lookup_trace_start (&start_tick);
+	  tsc_getticks (&start_tick);
 	}
 
       error = hash_lookup_build (thread_p, table, list_id, compare, mem_limit);
 
       if (on_trace)
 	{
-	  hash_lookup_trace_end (&info->stats.build_time, start_tick);
+	  TSC_TICKS end_tick;
+	  TSCTIMEVAL tv_diff;
+
+	  tsc_getticks (&end_tick);
+	  tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
+	  TSC_ADD_TIMEVAL (info->stats.build_time, tv_diff);
 	}
     }
 
@@ -296,7 +313,6 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
       info->stats.hash_method = HASH_METH_IN_MEM;
     }
 
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
   return NO_ERROR;
 }
 
@@ -437,21 +453,13 @@ hash_lookup_prepare (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID 
 {
   HASH_LOOKUP_INFO *info;
 
-  if (subquery == NULL || list_id == NULL || compare == NULL)
-    {
-      assert_release_error (false);
-      return er_errid ();
-    }
+  assert (subquery != NULL && list_id != NULL && compare != NULL);
 
+  /* the unpack makes it with the subquery's term (stx_register_hash_lookup ()) */
   info = subquery->hash_lookup_info;
-  if (info == NULL)
-    {
-      /* the unpack makes one with the subquery's term (stx_register_hash_lookup ()) */
-      assert (false);
-      return NO_ERROR;
-    }
+  assert (info != NULL);
 
-  if (info->table == NULL)
+  if (info->table == NULL && info->lent == NULL)
     {
       return hash_lookup_create_table (thread_p, info, list_id, compare);
     }
@@ -468,6 +476,7 @@ hash_lookup_prepare (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID 
 void
 hash_lookup_get (xasl_node *subquery, QFILE_LIST_ID *list_id, HASH_LOOKUP_CURSOR *cursor)
 {
+  const HASH_LOOKUP_INFO *info;
   const struct hash_lookup_table *table;
 
   assert (subquery != NULL && subquery->hash_lookup_info != NULL);
@@ -476,7 +485,8 @@ hash_lookup_get (xasl_node *subquery, QFILE_LIST_ID *list_id, HASH_LOOKUP_CURSOR
   /* no table, and a NULL value */
   memset (cursor, 0, sizeof (HASH_LOOKUP_CURSOR));
 
-  table = subquery->hash_lookup_info->table;
+  info = subquery->hash_lookup_info;
+  table = (info->lent != NULL) ? info->lent : info->table;
   if (table == NULL || table->hash_table == NULL)
     {
       return;
@@ -499,13 +509,8 @@ hash_lookup_get (xasl_node *subquery, QFILE_LIST_ID *list_id, HASH_LOOKUP_CURSOR
 bool
 hash_lookup_start (HASH_LOOKUP_CURSOR *cursor, const DOMAIN_COMPARE *compare, const DB_VALUE *item, bool *has_null_key)
 {
-  if (cursor == NULL || cursor->table == NULL || cursor->table->hash_table == NULL || compare == NULL || item == NULL
-      || has_null_key == NULL)
-    {
-      /* the caller reads the list */
-      assert (false);
-      return false;
-    }
+  assert (cursor != NULL && cursor->table != NULL && cursor->table->hash_table != NULL);
+  assert (compare != NULL && item != NULL && has_null_key != NULL);
 
   if (!hash_lookup_key (compare, 0, item, &cursor->hash_key))
     {
@@ -521,12 +526,11 @@ hash_lookup_start (HASH_LOOKUP_CURSOR *cursor, const DOMAIN_COMPARE *compare, co
 /*
  * hash_lookup_next () - get the next list value of the item's hash
  *   return: S_SUCCESS, S_END or S_ERROR
- *   thread_p(in): thread entry
  *   cursor(in/out): the lookup's walk of the table
  *   value(out): the list value, read in place; it holds until the next call
  */
 SCAN_CODE
-hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP_CURSOR *cursor, DB_VALUE **value)
+hash_lookup_next (HASH_LOOKUP_CURSOR *cursor, DB_VALUE **value)
 {
   QFILE_TUPLE tpl;
   bool is_null;
@@ -564,20 +568,15 @@ hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP_CURSOR *cursor, DB_VALUE *
 
 /*
  * hash_lookup_end () - end the list values of an item
- *   thread_p(in): thread entry
  *   cursor(in/out): the lookup's walk of the table
  *
  * Reason:
  *   A compressed string is decompressed into the value's own buffer, which the item's last value holds.
  */
 void
-hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP_CURSOR *cursor)
+hash_lookup_end (HASH_LOOKUP_CURSOR *cursor)
 {
-  if (cursor == NULL)
-    {
-      assert (false);
-      return;
-    }
+  assert (cursor != NULL);
 
   pr_clear_value (&cursor->value);
 }
@@ -585,7 +584,6 @@ hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP_CURSOR *cursor)
 /*
  * hash_lookup_bind_clone () - lend the leader's table to a PX scan worker's clone of the subquery
  *   return: error code
- *   thread_p(in): thread entry
  *   clone(in/out): the clone, whose term reads the leader's list
  *   leader(in): the leader's node, which built the hash as it executed the subquery (eval_hash_lookup_prepare ())
  *
@@ -595,7 +593,7 @@ hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP_CURSOR *cursor)
  *     and the clone's term is the same term.
  */
 int
-hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_node *leader)
+hash_lookup_bind_clone (xasl_node *clone, const xasl_node *leader)
 {
   HASH_LOOKUP_INFO *clone_info;
   HASH_LOOKUP_TABLE *leader_table;
@@ -620,18 +618,16 @@ hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_nod
       return er_errid ();
     }
 
-  assert (clone_info->table == NULL);
-  clone_info->table = leader_table;
+  assert (clone_info->table == NULL && clone_info->lent == NULL);
+  clone_info->lent = leader_table;
 
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
   return NO_ERROR;
 }
 
 /*
- * hash_lookup_unbind_clone () - drop the leader's table a clone borrowed and free the clone's own
- *   thread_p(in): thread entry
+ * hash_lookup_unbind_clone () - give back the leader's table a clone borrowed and free the clone's own
  *   clone(in/out): the clone, which has no table after
- *   leader(in): the leader's node the clone was bound from (hash_lookup_bind_clone ()), or NULL
  *
  * Reason:
  *   - A clone the leader lent no table may have built its own.
@@ -639,23 +635,18 @@ hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_nod
  *     on the cached clone for its next execution.
  */
 void
-hash_lookup_unbind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_node *leader)
+hash_lookup_unbind_clone (xasl_node *clone)
 {
-  HASH_LOOKUP_INFO *clone_info, *leader_info;
-
-  clone_info = (clone != NULL) ? clone->hash_lookup_info : NULL;
-  leader_info = (leader != NULL) ? leader->hash_lookup_info : NULL;
-  if (clone_info != NULL && leader_info != NULL && clone_info->table == leader_info->table)
+  if (clone != NULL && clone->hash_lookup_info != NULL)
     {
-      clone_info->table = NULL;
+      clone->hash_lookup_info->lent = NULL;
     }
 
-  hash_lookup_destroy (thread_p, clone);
+  hash_lookup_destroy (clone);
 }
 
 /*
  * hash_lookup_destroy () - free the subquery node's table
- *   thread_p(in): thread entry
  *   subquery(in/out): the subquery node, which has no table after; NULL, or one with none, is left as it is
  *
  * Reason:
@@ -663,7 +654,7 @@ hash_lookup_unbind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_n
  *   the table must not outlive the list, which a later execution fills again.
  */
 void
-hash_lookup_destroy (THREAD_ENTRY *thread_p, xasl_node *subquery)
+hash_lookup_destroy (xasl_node *subquery)
 {
   if (subquery == NULL || subquery->hash_lookup_info == NULL || subquery->hash_lookup_info->table == NULL)
     {
@@ -672,36 +663,6 @@ hash_lookup_destroy (THREAD_ENTRY *thread_p, xasl_node *subquery)
 
   hash_lookup_destroy_table (subquery->hash_lookup_info->table);
   subquery->hash_lookup_info->table = NULL;
-}
-
-/*
- * hash_lookup_trace_start () - start timing a build or a lookup for the trace
- *   start_tick(out): the start
- */
-void
-hash_lookup_trace_start (TSC_TICKS *start_tick)
-{
-  assert (start_tick != NULL);
-
-  tsc_getticks (start_tick);
-}
-
-/*
- * hash_lookup_trace_end () - add the time since hash_lookup_trace_start () to a stat
- *   time(in/out): the stat
- *   start_tick(in): the start hash_lookup_trace_start () took
- */
-void
-hash_lookup_trace_end (TSCTIMEVAL *time, TSC_TICKS start_tick)
-{
-  TSC_TICKS end_tick;
-  TSCTIMEVAL tv_diff;
-
-  assert (time != NULL);
-
-  tsc_getticks (&end_tick);
-  tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
-  TSC_ADD_TIMEVAL (*time, tv_diff);
 }
 
 /*
@@ -715,11 +676,7 @@ hash_lookup_merge_stats (xasl_node *leader, const xasl_node *clone)
   const HASH_LOOKUP_STATS *clone_stats;
   HASH_LOOKUP_STATS *leader_stats;
 
-  if (leader == NULL || clone == NULL)
-    {
-      assert (false);
-      return;
-    }
+  assert (leader != NULL && clone != NULL);
 
   if (clone->hash_lookup_info == NULL)
     {
@@ -732,12 +689,8 @@ hash_lookup_merge_stats (xasl_node *leader, const xasl_node *clone)
       return;
     }
 
-  if (leader->hash_lookup_info == NULL)
-    {
-      /* the leader's unpack made it with the same term as the clone's (stx_register_hash_lookup ()) */
-      assert (false);
-      return;
-    }
+  /* the leader's unpack made it with the same term as the clone's (stx_register_hash_lookup ()) */
+  assert (leader->hash_lookup_info != NULL);
 
   leader_stats = &leader->hash_lookup_info->stats;
 

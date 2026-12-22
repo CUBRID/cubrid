@@ -166,8 +166,9 @@ namespace parallel_scan
       void bitmap_heap_step (cubthread::entry &thread_ref, bool &stop);
 
       /* the clone's list subqueries of IN or NOT IN terms: the leader's hashes, lent and given back */
-      int bind_lookup_lists (cubthread::entry &thread_ref);
-      void unbind_lookup_lists (cubthread::entry &thread_ref);
+      template <typename Fn> int for_each_lookup_subquery (Fn fn);
+      int bind_lookup_lists ();
+      void unbind_lookup_lists ();
       void merge_lookup_stats ();
       xasl_node *find_leader_subquery (const xasl_node *clone_subquery) const;
   };

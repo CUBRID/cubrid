@@ -75,7 +75,9 @@ struct hash_lookup_stat
 struct hash_lookup_info
 {
   struct hash_lookup_table *table;	/* the subquery's hash, made as the subquery's execution ends
-					 * (query_hash_lookup.cpp); NULL: none yet */
+					 * (query_hash_lookup.cpp); NULL: none yet. This node owns it */
+  const struct hash_lookup_table *lent;	/* a PX scan worker's clone: the leader's hash, which the leader owns; NULL:
+					 * none lent. A lookup reads it in place of table */
   ALSM_EVAL_TERM *term;		/* the ALL/SOME term that reads the subquery's list, set as the term is unpacked: the
 				 * hash is built for its comparison (eval_hash_lookup_prepare ()) */
 
@@ -100,21 +102,19 @@ extern void hash_lookup_get (xasl_node *subquery, qfile_list_id *list_id, HASH_L
 /* the list values of one item, through the hash */
 extern bool hash_lookup_start (HASH_LOOKUP_CURSOR *cursor, const DOMAIN_COMPARE *compare, const DB_VALUE *item,
 			       bool *has_null_key);
-extern SCAN_CODE hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP_CURSOR *cursor, DB_VALUE **value);
-extern void hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP_CURSOR *cursor);
+extern SCAN_CODE hash_lookup_next (HASH_LOOKUP_CURSOR *cursor, DB_VALUE **value);
+extern void hash_lookup_end (HASH_LOOKUP_CURSOR *cursor);
 
 /* a PX scan: the term whose hash the leader built, and a worker's clone of the subquery: the leader's table, lent and
  * given back */
 STATIC_INLINE ALSM_EVAL_TERM *hash_lookup_get_term (const xasl_node *subquery) __attribute__ ((ALWAYS_INLINE));
-extern int hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_node *leader);
-extern void hash_lookup_unbind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_node *leader);
+extern int hash_lookup_bind_clone (xasl_node *clone, const xasl_node *leader);
+extern void hash_lookup_unbind_clone (xasl_node *clone);
 
 /* the hash's lifetime: the subquery's execution creates it (hash_lookup_prepare ()), the clear of its XASL frees it */
-extern void hash_lookup_destroy (THREAD_ENTRY *thread_p, xasl_node *subquery);
+extern void hash_lookup_destroy (xasl_node *subquery);
 
-/* the trace: a build's or a lookup's time, a PX scan worker's stats, and their reset for the next execution */
-extern void hash_lookup_trace_start (TSC_TICKS *start_tick);
-extern void hash_lookup_trace_end (TSCTIMEVAL *time, TSC_TICKS start_tick);
+/* the trace: a PX scan worker's stats, and their reset for the next execution */
 extern void hash_lookup_merge_stats (xasl_node *leader, const xasl_node *clone);
 STATIC_INLINE void hash_lookup_clear_stats (xasl_node *xasl) __attribute__ ((ALWAYS_INLINE));
 
