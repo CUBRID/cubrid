@@ -2699,6 +2699,11 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
       srv_handle->is_prepared = TRUE;
       srv_handle->replace_fallback = 0;
     }
+  else if (db_statement_count (session) > 1 && !srv_handle->compiles_with_values)
+    {
+      /* CBRD-27763: prepared again after an execution that failed (execute_all_error) */
+      srv_handle->is_prepared = TRUE;
+    }
 
   if (do_commit_after_execute (*srv_handle))
     {
@@ -2773,6 +2778,13 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
 execute_all_error:
   NET_BUF_ERR_SET (net_buf);
+
+  if (session != NULL && db_statement_count (session) > 1)
+    {
+      /* CBRD-27763: the session stays at the statement that failed, and the next execution would go on after it: that
+       * one opens the text again and starts from the first statement */
+      srv_handle->is_prepared = FALSE;
+    }
 
   ux_stream_give_up_after_error ();
   keep_internal_lob_uploads_for_retry (srv_handle);
