@@ -293,6 +293,7 @@ static PT_NODE *pt_coerce_node_collection_of_collection (PARSER_CONTEXT * parser
 							 bool use_collate_modifier, PT_TYPE_ENUM wrap_type_for_maybe,
 							 PT_TYPE_ENUM wrap_type_collection);
 static int pt_check_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node);
+static bool pt_is_collation_cast_of_maybe (const PT_NODE * node);
 static int pt_check_recursive_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node);
 static PT_NODE *pt_node_to_enumeration_expr (PARSER_CONTEXT * parser, PT_NODE * data_type, PT_NODE * node);
 static PT_NODE *pt_select_list_to_enumeration_expr (PARSER_CONTEXT * parser, PT_NODE * data_type, PT_NODE * node);
@@ -10371,6 +10372,21 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       if (arg1_type == PT_TYPE_MAYBE || arg2_type == PT_TYPE_MAYBE)
 	{
+	  node->type_enum = PT_TYPE_MAYBE;
+	  goto cannot_use_signature;
+	}
+      if (prm_get_bool_value (PRM_ID_PLUS_AS_CONCAT) && !prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING)
+	  && ((pt_is_collation_cast_of_maybe (arg1) && PT_IS_CHAR_STRING_TYPE (arg2_type))
+	      || (pt_is_collation_cast_of_maybe (arg2) && PT_IS_CHAR_STRING_TYPE (arg1_type))))
+	{
+	  /* CBRD-28928: the collation cast pt_check_expr_collation () wrapped around an operand it could not type
+	   * declares a string, but passes a value of another type as it is; with a string on the other side the
+	   * signature would fix the node to a concatenation when type checking runs again (mq_translate), and a
+	   * number bound to the operand would then be added and fail to convert into that string. The node stays
+	   * late bound as it was on the first pass, as for a bare host variable.  Not with
+	   * oracle_style_empty_string: there a NULL bound to the operand concatenates as an empty string, which only the
+	   * concatenation the signature fixes does (fetch_op_add (), qdata_strcat_dbval ()) -- a late bound plus has no
+	   * string domain and a NULL makes it NULL. */
 	  node->type_enum = PT_TYPE_MAYBE;
 	  goto cannot_use_signature;
 	}
@@ -24727,6 +24743,23 @@ error:
   return ER_FAILED;
 
 #undef MORE_COERCIBLE
+}
+
+/*
+ * pt_is_collation_cast_of_maybe () - CBRD-28928: whether node is the cast pt_coerce_node_collation () wraps around
+ *   an operand whose type is not decided (MAYBE) to enforce a collation on it: the cast declares a string but leaves a
+ *   value of any other type as it is (domain_character_cast ())
+ *
+ *   return: true for such a cast
+ *   node(in): a parse tree node
+ */
+static bool
+pt_is_collation_cast_of_maybe (const PT_NODE * node)
+{
+  return node != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_CAST
+    && node->info.expr.cast_type != NULL
+    && node->info.expr.cast_type->info.data_type.collation_flag == TP_DOMAIN_COLL_ENFORCE
+    && node->info.expr.arg1 != NULL && node->info.expr.arg1->type_enum == PT_TYPE_MAYBE;
 }
 
 /*
