@@ -2859,6 +2859,7 @@ scan_open_heap_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   hsidp->batch_started = false;
   hsidp->batch_rowmode = false;
   hsidp->batch_why_not = NULL;
+  memset (&hsidp->batch_shape, 0, sizeof (hsidp->batch_shape));
   hsidp->batch_iter = false;
   hsidp->batch_page_more = false;
   hsidp->batch_off_page = false;
@@ -6186,6 +6187,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   UPDDEL_MVCC_COND_REEVAL upd_reev;
   OID retry_oid;
   LOG_LSA ref_lsa;
+  PAGE_PTR ref_pgptr;
   bool is_peeking;
   OBJECT_GET_STATUS object_get_status;
   regu_variable_list_node *p;
@@ -6314,9 +6316,10 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	  return (sp_scan == S_END) ? S_END : S_ERROR;
 	}
 
-      if (hsidp->scan_cache.page_watcher.pgptr != NULL)
+      ref_pgptr = hsidp->scan_cache.page_watcher.pgptr;
+      if (ref_pgptr != NULL)
 	{
-	  LSA_COPY (&ref_lsa, pgbuf_get_lsa (hsidp->scan_cache.page_watcher.pgptr));
+	  LSA_COPY (&ref_lsa, pgbuf_get_lsa (ref_pgptr));
 	}
 
       /* evaluate the predicates to see if the object qualifies */
@@ -6329,7 +6332,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	}
 
       if (is_peeking == PEEK && hsidp->scan_cache.page_watcher.pgptr != NULL
-	  && PGBUF_IS_PAGE_CHANGED (hsidp->scan_cache.page_watcher.pgptr, &ref_lsa))
+	  && PGBUF_IS_PAGE_MOVED (hsidp->scan_cache.page_watcher.pgptr, ref_pgptr, &ref_lsa))
 	{
 	  is_peeking = COPY;
 	  COPY_OID (&hsidp->curr_oid, &retry_oid);
@@ -6513,7 +6516,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
 	      if (object_get_status == OBJ_REPEAT_GET_WITH_LOCK
 		  || (hsidp->scan_cache.page_watcher.pgptr != NULL
-		      && PGBUF_IS_PAGE_CHANGED (hsidp->scan_cache.page_watcher.pgptr, &ref_lsa)))
+		      && PGBUF_IS_PAGE_MOVED (hsidp->scan_cache.page_watcher.pgptr, ref_pgptr, &ref_lsa)))
 		{
 		  is_peeking = COPY;
 		  COPY_OID (&hsidp->curr_oid, &retry_oid);
@@ -6534,7 +6537,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	    }
 
 	  if (is_peeking == PEEK && hsidp->scan_cache.page_watcher.pgptr != NULL
-	      && PGBUF_IS_PAGE_CHANGED (hsidp->scan_cache.page_watcher.pgptr, &ref_lsa))
+	      && PGBUF_IS_PAGE_MOVED (hsidp->scan_cache.page_watcher.pgptr, ref_pgptr, &ref_lsa))
 	    {
 	      is_peeking = COPY;
 	      COPY_OID (&hsidp->curr_oid, &retry_oid);
@@ -6551,7 +6554,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 		}
 
 	      if (is_peeking != 0 && hsidp->scan_cache.page_watcher.pgptr != NULL
-		  && PGBUF_IS_PAGE_CHANGED (hsidp->scan_cache.page_watcher.pgptr, &ref_lsa))
+		  && PGBUF_IS_PAGE_MOVED (hsidp->scan_cache.page_watcher.pgptr, ref_pgptr, &ref_lsa))
 		{
 		  is_peeking = COPY;
 		  COPY_OID (&hsidp->curr_oid, &retry_oid);
@@ -6572,7 +6575,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 		}
 
 	      if (is_peeking == PEEK && hsidp->scan_cache.page_watcher.pgptr != NULL
-		  && PGBUF_IS_PAGE_CHANGED (hsidp->scan_cache.page_watcher.pgptr, &ref_lsa))
+		  && PGBUF_IS_PAGE_MOVED (hsidp->scan_cache.page_watcher.pgptr, ref_pgptr, &ref_lsa))
 		{
 		  is_peeking = COPY;
 		  COPY_OID (&hsidp->curr_oid, &retry_oid);
@@ -10037,28 +10040,28 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
   if (scan_id->type != S_HEAP_SCAN || scan_id->grouped || scan_id->direction != S_FORWARD
       || hsidp->recordinfo_regu_list != NULL)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (grouped, backward or record info)";
+      hsidp->batch_why_not = "grouped, backward or record-info scan";
       return hsidp->batch_state;
     }
   if (!hsidp->scancache_inited)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (not started)";
+      hsidp->batch_why_not = "scan not started";
       return hsidp->batch_state;
     }
   /* a class without MVCC has no snapshot to judge its rows by: heap_page_collect_visible () relies on this refusal */
   if (scan_id->mvcc_select_lock_needed || scan_id->scan_op_type != S_SELECT || hsidp->scan_cache.mvcc_disabled_class)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (it locks, or not a SELECT)";
+      hsidp->batch_why_not = "locking or non-SELECT scan";
       return hsidp->batch_state;
     }
   if (scan_id->single_fetch != QPROC_NO_SINGLE_INNER)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (single fetch)";
+      hsidp->batch_why_not = "single-fetch scan";
       return hsidp->batch_state;
     }
   if (scan_id->qualification != QPROC_QUALIFIED)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (qualification)";
+      hsidp->batch_why_not = "non-qualifying scan";
       return hsidp->batch_state;
     }
   /* A consumer (an aggregate, a projection, a hash GROUP BY, a hash join's build) reads the chunk's rows where the
@@ -10074,7 +10077,7 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
   reads_copy = HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache);
   if (!cached_ok && !scan_id->fixed && !reads_copy)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (it lets its page go between rows)";
+      hsidp->batch_why_not = "scan lets its page go between rows";
       return hsidp->batch_state;
     }
 
@@ -10318,6 +10321,12 @@ scan_batch_park (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp)
 {
   SCAN_BATCH_KEEP *keep = (hsidp->batch_spec != NULL) ? hsidp->batch_spec->batch_keep : NULL;
 
+  if (hsidp->batch_plan != NULL && thread_is_on_trace (thread_p))
+    {
+      /* the trace is written after the scan ends, when the plan is parked or freed: its shape stays on the scan for
+       * the plan section (qdump_print_plan_detail_text ()) */
+      expr_batch_plan_shape (hsidp->batch_plan, &hsidp->batch_shape);
+    }
   if (keep != NULL && hsidp->batch_plan != NULL)
     {
       assert (keep->plan == NULL);
@@ -10458,7 +10467,7 @@ scan_batch_collect_chunk (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, const VPID
 	}
       if (rc != NO_ERROR)
 	{
-	  hsidp->batch_why_not = "a record of a representation the batch does not decode";
+	  hsidp->batch_why_not = "unsupported record representation";
 	  return code;
 	}
       /* learned with nothing collected yet: the walk goes on from that record, now a row */
@@ -11724,6 +11733,33 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
 	      free (agl_index);
 	    }
 
+	  if (scan_id->type == S_HEAP_SCAN
+	      && (scan_id->scan_stats.batch_pages > 0 || scan_id->scan_stats.batch_pages_rowpath > 0
+		  || scan_id->s.hsid.batch_why_not != NULL))
+	    {
+	      /* the page batch, as the text trace shows it (scan_print_stats_text ()) */
+	      if (scan_id->scan_stats.batch_pages > 0 || scan_id->scan_stats.batch_pages_rowpath > 0)
+		{
+		  trace_json_object_set_new (scan, "batch_pages", trace_json_integer (scan_id->scan_stats.batch_pages));
+		  trace_json_object_set_new (scan, "batch_pages_rowpath",
+					     trace_json_integer (scan_id->scan_stats.batch_pages_rowpath));
+		  if (scan_id->scan_stats.batch_pages_offpage > 0)
+		    {
+		      trace_json_object_set_new (scan, "batch_pages_offpage",
+						 trace_json_integer (scan_id->scan_stats.batch_pages_offpage));
+		    }
+		  if (scan_id->s.hsid.batch_why_not != NULL && scan_id->scan_stats.batch_pages_rowpath > 0)
+		    {
+		      trace_json_object_set_new (scan, "batch_rowpath_last",
+						 trace_json_string (scan_id->s.hsid.batch_why_not));
+		    }
+		}
+	      else
+		{
+		  trace_json_object_set_new (scan, "batch_why_not", trace_json_string (scan_id->s.hsid.batch_why_not));
+		}
+	    }
+
 	  if (scan_id->scan_stats.noscan)
 	    {
 	      trace_json_object_set_new (scan_stats, "noscan", scan);
@@ -11955,14 +11991,16 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
 	    }
 	}
       fprintf (fp, ")");
-      if (thread_get_thread_entry_info ()->trace_plan_detail && scan_id->type == S_HEAP_SCAN
+      if (scan_id->type == S_HEAP_SCAN
 	  && (scan_id->scan_stats.batch_pages > 0 || scan_id->scan_stats.batch_pages_rowpath > 0
 	      || scan_id->s.hsid.batch_why_not != NULL))
 	{
-	  /* the page batch (expr_batch.h): shown with the plan details only, like the compiler's sections, in a group
-	   * of its own after the scan's -- the scan's own figures end the line as they do without it.  A parallel
-	   * scan's workers show theirs in their own dump (px_scan_trace_handler: expr_batch_dump ()); the parent's
-	   * counters stay 0 */
+	  /* the page batch (expr_batch.h): the pages it took and handed back are counted as the scan runs, so they are
+	   * in the default trace, in a group of their own after the scan's -- the scan's own figures end the line as
+	   * they do without it.  A parallel scan's workers count theirs on their own line, per worker
+	   * (accumulative_trace_storage::dump_stats_text ()); the parent's counters stay 0.  The cause of the row path
+	   * (last:, batch skipped:) is printed by default too, as a runtime diagnosis of the scan: so a trace-carrying
+	   * answer changes when the batch's coverage changes, which a coverage commit re-blesses (CBRD-28184) */
 	  if (scan_id->scan_stats.batch_pages > 0 || scan_id->scan_stats.batch_pages_rowpath > 0)
 	    {
 	      /* the last chunk's cause for the row path, kept on the scan (the plan is gone by now) */
@@ -11982,7 +12020,7 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
 	    }
 	  else
 	    {
-	      fprintf (fp, " (batch: no (%s))", scan_id->s.hsid.batch_why_not);
+	      fprintf (fp, " (batch skipped: %s)", scan_id->s.hsid.batch_why_not);
 	    }
 	}
       break;
