@@ -989,8 +989,8 @@ fileio_is_exiting_process (int pid)
   fp = fopen (path, "r");
   if (fp == NULL)
     {
-      /* the process has ended after kill (pid, 0) */
-      return errno == ENOENT || errno == ESRCH;
+      /* the process has ended after kill (pid, 0), unless /proc is not there at all */
+      return (errno == ENOENT || errno == ESRCH) && kill (pid, 0) == -1 && errno == ESRCH;
     }
 
   while (fgets (line, sizeof (line), fp) != NULL)
@@ -1169,6 +1169,11 @@ again:
 	  (void) fclose (fp);
 	  usleep (FILEIO_EXITING_HOLDER_POLL_MSECS * 1000);
 	  unreadable_wait_msecs += FILEIO_EXITING_HOLDER_POLL_MSECS;
+	  if (dowait != false)
+	    {
+	      /* as in the wait for a lock below, so that a lockby file gone again gets one more look */
+	      num_loops = 0;
+	    }
 	  retry = true;
 	  goto again;
 	}
@@ -1206,6 +1211,10 @@ again:
 		   */
 		  usleep (FILEIO_EXITING_HOLDER_POLL_MSECS * 1000);
 		  exiting_wait_msecs += FILEIO_EXITING_HOLDER_POLL_MSECS;
+		  if (dowait != false)
+		    {
+		      num_loops = 0;
+		    }
 		  retry = true;
 		  goto again;
 		}
@@ -1256,6 +1265,10 @@ again:
 	       */
 	      usleep (FILEIO_EXITING_HOLDER_POLL_MSECS * 1000);
 	      exiting_wait_msecs += FILEIO_EXITING_HOLDER_POLL_MSECS;
+	      if (dowait != false)
+		{
+		  num_loops = 0;
+		}
 	      retry = true;
 	      goto again;
 	    }
