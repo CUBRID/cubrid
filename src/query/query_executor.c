@@ -194,7 +194,8 @@
    && ((xasl)->aptr_list == NULL) && ((xasl)->scan_ptr == NULL))
 
 /* Give back the row lock of an object the predicate rejected.  A request the scan counted as the statement's
- * gives its count back too, or the statement's release would undo a request nobody holds. */
+ * gives its count back too, or the statement's release would undo a request nobody holds.  The NULL row of an
+ * outer join locked nothing, and an index scan still points at the last row it read. */
 #define QEXEC_UNLOCK_UNQUALIFIED_OID(thread_p, xasl) \
   do \
     { \
@@ -202,6 +203,10 @@
       SCAN_ID *scan_id = &xasl->curr_spec->s_id; \
       const OID *unlock_oid = NULL; \
       const OID *unlock_class_oid = NULL; \
+      if (scan_id->null_fetched) \
+	{ \
+	  break; \
+	} \
       if (scan_id->type == S_HEAP_SCAN) \
 	{ \
 	  unlock_oid = &scan_id->s.hsid.curr_oid; \
@@ -5308,7 +5313,7 @@ qexec_hash_gby_agg_tuple_public (THREAD_ENTRY * thread_p, xasl_node * xasl, XASL
 				   output_tuple);
 }
 
-static bool qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, int group_count, int tuple_count);
+static bool qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, INT64 group_count, INT64 tuple_count);
 
 /* ---------------------------------------------------------------------------------------- */
 /* the leftovers of a hash GROUP BY by partition
@@ -5689,7 +5694,7 @@ qexec_hash_gby_mem_limit (void)
  *       across the whole range.
  */
 static float
-qexec_hash_gby_abandon_cutoff (int tuple_count)
+qexec_hash_gby_abandon_cutoff (INT64 tuple_count)
 {
   if (tuple_count <= HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD)
     {
@@ -6150,7 +6155,7 @@ qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
  * asks the same question at the same tuples.
  */
 static bool
-qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, int group_count, int tuple_count)
+qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, INT64 group_count, INT64 tuple_count)
 {
   return (state == HS_ACCEPT_ALL && tuple_count >= HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD
 	  && tuple_count % HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD == 0
@@ -12091,20 +12096,25 @@ qexec_is_cached_scan_eligible (ACCESS_SPEC_TYPE * specp, SCAN_OPERATION_TYPE sca
  *   xasl(in): the node being scanned (may be NULL)
  *   spec(in): the access spec being opened
  *
- * Only when spec is the node's single heap scan and the node has no scan_ptr chain: every
- * row the projection or the aggregates see has then just passed this spec's data filter,
- * and an expression the filter computed for the row is current.  A BUILDVALUE output list
- * is evaluated after the scan, not per row, so only its aggregate operands take part.
+ * Only for the spec xasl_expr_share_spec () names, as the XASL generation did when it wrote the
+ * programs' images (xts_save_xasl_node ()): every row the projection or the aggregates see has
+ * then just passed this spec's data filter on this thread, and an expression the filter computed
+ * for the row is current.  A BUILDVALUE output list is evaluated after the scan, not per row, so
+ * only its aggregate operands take part.
+ *
+ * The node types here must be the ones XASL generation compiles the program image with this
+ * spec for (xts_process_xasl_node ()): the server binds that image and does not compile the
+ * list itself, so a node the image was written without a spec for (a HASHBUILD_PROC) gets
+ * no spec here either.
  */
 void
 qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
 {
-  if (xasl == NULL || spec == NULL || xasl->spec_list != spec || spec->next != NULL || xasl->scan_ptr != NULL
-      || spec->type != TARGET_CLASS || spec->where_pred == NULL)
+  if (xasl == NULL || spec == NULL || xasl_expr_share_spec (xasl) != spec)
     {
       return;
     }
-  if ((xasl->type == BUILDLIST_PROC || xasl->type == HASHBUILD_PROC) && xasl->outptr_list != NULL)
+  if (xasl->type == BUILDLIST_PROC && xasl->outptr_list != NULL)
     {
       xasl->outptr_list->eval_prog_share_spec = spec;
     }
@@ -18975,7 +18985,8 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
       QEXEC_GBY_ENTRY *e = (len >= 0) ? qexec_gby_index_find (st, key, len, h) : NULL;
       HENTRY_PTR note_he[QEXEC_GBY_EVICT_NOTE];
       int note_slot[QEXEC_GBY_EVICT_NOTE];
-      int n_note, groups_before, tuples_before, evicted;
+      int n_note, evicted;
+      INT64 groups_before, tuples_before;
       unsigned int before;
       bool new_group;
 
@@ -19622,10 +19633,13 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 
 	  agg_ptr = buildvalue->agg_list;
 	  /* check only one count(*) function. A hierarchical query is excluded: its scan feeds the START WITH list
-	   * and the hierarchy expansion is what gets counted, not the index keys (CBRD-27461).
+	   * and the hierarchy expansion is what gets counted, not the index keys (CBRD-27461).  So is a block whose output
+	   * reads a column of its scan (XASL_OUTPUT_READS_SCAN): counting the keys fetches no row, and the column would
+	   * stay NULL as with the other shortcuts pt_buildvalue_output_reads_scan () turns off.
 	   * TO_DO : this routine can be moved to XASL generator */
 	  if (!xasl->fptr_list	/* no path expressions */
 	      && !xasl->instnum_pred	/* no instnum predicate */
+	      && !XASL_IS_FLAGED (xasl, XASL_OUTPUT_READS_SCAN)	/* output reads no scan column */
 	      && agg_ptr->next == NULL	/* no other aggregate functions */
 	      && agg_ptr->function == PT_COUNT_STAR && !XASL_IS_FLAGED (xasl, XASL_HAS_CONNECT_BY))
 	    {
@@ -20061,6 +20075,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 				    {
 				      return S_ERROR;
 				    }
+				  scan_ptr_qualified = true;
 				}
 			      else
 				{
@@ -20134,10 +20149,8 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 
 			  if (xs_scan == S_END)
 			    {
-			      if (!scan_ptr_qualified)
-				{
-				  qualified = false;
-				}
+			      /* the row qualifies when any of its joined rows did; ROWNUM may have rejected the last one */
+			      qualified = scan_ptr_qualified;
 			    }
 			  else	/* an error happened */
 			    {
@@ -26896,7 +26909,7 @@ qexec_keep_last_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
  *
  * The value lists take the copies over (qexec_clear_xasl () frees them, as the next row a slot takes would).  When no
  * row passed the filters, or the block ended without the row loop (an aggregate answered from the index or the
- * statistics, the buildvalue gather of a parallel scan), the columns are NULL.
+ * statistics), the columns are NULL.
  */
 static void
 qexec_restore_last_row (XASL_NODE * xasl)

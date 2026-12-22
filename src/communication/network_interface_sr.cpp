@@ -8439,8 +8439,8 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
       /* lock the object common for RR transactions. This is used in ALTER TABLE ADD COLUMN NOT NULL scenarios */
       if (xtran_lock_rep_read (thread_p, (LOCK) lock_rr_tran) != NO_ERROR)
 	{
+	  /* the client takes LC_CLASSNAME_EXIST to mean that it holds this lock */
 	  allfind = LC_CLASSNAME_ERROR;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  (void) return_error_to_client (thread_p, rid);
 	}
     }

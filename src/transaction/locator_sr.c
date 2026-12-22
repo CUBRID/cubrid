@@ -7198,13 +7198,14 @@ error3:
 static int
 locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES **record,
                             bool from_copyarea, bool from_workspace, heap_pending_record *pending,
-                            heap_pending_record *received, RECDES *converted)
+                            heap_pending_record *received, RECDES *converted,
+                            HEAP_SCANCACHE *scan_cache = nullptr)
 {
-  if ((from_copyarea || from_workspace) && catcls_Enable && !OID_IS_ROOTOID (class_oid)
-      && !oid_is_system_class (class_oid) && (*record)->length > 0)
+  if ((from_copyarea || from_workspace) && catcls_Enable && !oid_is_oos_excluded_class (class_oid)
+      && (*record)->length > 0)
     {
       bool needs_preparation;
-      int error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation);
+      int error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation, scan_cache);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -7433,7 +7434,7 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       received.emplace (thread_p);
     }
   error_code = locator_finalize_oos_record (thread_p, &real_class_oid, &recdes, from_copyarea, from_workspace,
-					    pending, received ? &*received : nullptr, &converted);
+					    pending, received ? &*received : nullptr, &converted, local_scan_cache);
   /* *INDENT-ON* */
   if (error_code != NO_ERROR)
     {
@@ -8533,6 +8534,10 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       if (!OID_IS_ROOTOID (oid))
 	{
 	  fpcache_remove_by_class (thread_p, oid);
+	  if (scan_cache != NULL)
+	    {
+	      scan_cache->reset_oos_prep ();
+	    }
 	}
     }
   else
@@ -8638,11 +8643,20 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	  if (!HEAP_IS_UPDATE_INPLACE (force_in_place) && !(has_index & LC_FLAG_HAS_UNIQUE_INDEX))
 	    {
 	      MVCC_REC_HEADER old_rec_header;
+	      OID row_class_oid = *class_oid;
+
+	      /* class_oid may be the root of a partitioned table, while the row is locked in its partition */
+	      if (pruning_type != DB_NOT_PARTITIONED_CLASS
+		  && heap_get_class_oid (thread_p, oid, &row_class_oid) != S_SUCCESS)
+		{
+		  ASSERT_ERROR_AND_SET (error_code);
+		  goto error;
+		}
 
 	      or_mvcc_get_header (oldrecdes, &old_rec_header);
 	      /* If not inserted by me, I must have lock. */
 	      assert (logtb_find_current_mvccid (thread_p) == old_rec_header.mvcc_ins_id
-		      || lock_has_lock_on_object (oid, class_oid, X_LOCK) > 0);
+		      || lock_has_lock_on_object (oid, &row_class_oid, X_LOCK) > 0);
 	    }
 #endif /* SERVER_MODE && !NDEBUG */
 	  if (force_in_place == UPDATE_INPLACE_OLD_MVCCID)
@@ -8861,7 +8875,8 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
           received.emplace (thread_p);
         }
       error_code = locator_finalize_oos_record (thread_p, class_oid, &recdes, from_copyarea, from_workspace,
-                                               pending, received ? &*received : nullptr, &converted);
+                                               pending, received ? &*received : nullptr, &converted,
+                                               local_scan_cache);
       /* *INDENT-ON* */
       if (error_code != NO_ERROR)
 	{
@@ -9393,6 +9408,10 @@ locator_delete_force_internal (THREAD_ENTRY * thread_p, HFID * hfid, OID * oid, 
       if (!OID_IS_ROOTOID (oid))
 	{
 	  fpcache_remove_by_class (thread_p, oid);
+	  if (scan_cache != NULL)
+	    {
+	      scan_cache->reset_oos_prep ();
+	    }
 	}
     }
   else
@@ -11077,8 +11096,7 @@ xlocator_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, int num_ignor
 	  (void) or_replace_rep_id (&recdes, source_rep_id);
 	}
 
-      if (error_code != NO_ERROR && catcls_Enable
-	  && !OID_IS_ROOTOID (&obj->class_oid) && !oid_is_system_class (&obj->class_oid))
+      if (error_code != NO_ERROR && catcls_Enable && !oid_is_oos_excluded_class (&obj->class_oid))
 	{
 	  (void) heap_oos_begin_insert_publication (thread_p);
 	}
