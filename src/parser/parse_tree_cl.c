@@ -1043,6 +1043,7 @@ static bool
 pt_copy_members_of_other_parser (PARSER_CONTEXT * parser, PT_NODE * new_node)
 {
   PT_NODE *list;
+  PT_TYPE_ENUM value_type;
 
   if (!pt_copy_string_member (parser, &new_node->alias_print)
       || !pt_copy_varchar_member (parser, &new_node->expr_before_const_folding))
@@ -1061,7 +1062,14 @@ pt_copy_members_of_other_parser (PARSER_CONTEXT * parser, PT_NODE * new_node)
 	{
 	  return false;
 	}
-      switch (new_node->type_enum)
+      /* a constant folded from an expression takes the type of the expression, while data_value is of the type of the
+       * value (pt_fold_const_expr ()) */
+      value_type = new_node->type_enum;
+      if (new_node->info.value.db_value_is_initialized && !DB_IS_NULL (&new_node->info.value.db_value))
+	{
+	  value_type = pt_db_to_type_enum (DB_VALUE_DOMAIN_TYPE (&new_node->info.value.db_value));
+	}
+      switch (value_type)
 	{
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_CHAR:
