@@ -93,8 +93,7 @@
           )
 
 
-#define TP_NUM_MIDXKEY_DOMAIN_LIST      (10)
-#define TP_NUM_PRECISION_DOMAIN_LIST    (251)	/* a prime: lengths are often multiples of 8 or of a power of 2 */
+#define TP_NUM_HASHED_DOMAIN_LIST       (251)	/* a prime: lengths are often multiples of 8 or of a power of 2 */
 
 
 typedef enum tp_coersion_mode
@@ -265,18 +264,7 @@ TP_DOMAIN tp_Multiset_domain = { NULL, NULL, &tp_Multiset, DOMAIN_INIT3 };
 
 TP_DOMAIN tp_Sequence_domain = { NULL, NULL, &tp_Sequence, DOMAIN_INIT3 };
 
-TP_DOMAIN tp_Midxkey_domain_list_heads[TP_NUM_MIDXKEY_DOMAIN_LIST] = {
-  {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3},
-  {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3},
-  {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3},
-  {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3},
-  {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3},
-  {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3},
-  {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3},
-  {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3},
-  {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3},
-  {NULL, NULL, &tp_Midxkey, DOMAIN_INIT3}
-};
+TP_DOMAIN tp_Midxkey_domain = { NULL, NULL, &tp_Midxkey, DOMAIN_INIT3 };
 TP_DOMAIN tp_Elo_domain = { NULL, NULL, &tp_Elo, DOMAIN_INIT };	/* todo: remove me */
 TP_DOMAIN tp_Bfile_domain = { NULL, NULL, &tp_Bfile, DOMAIN_INIT };
 TP_DOMAIN tp_Cfile_domain = { NULL, NULL, &tp_Cfile, DOMAIN_INIT };
@@ -379,7 +367,7 @@ static TP_DOMAIN *tp_Domains[] = {
   &tp_VarNChar_domain,
 
   &tp_Resultset_domain,		/* result set */
-  &tp_Midxkey_domain_list_heads[0],
+  &tp_Midxkey_domain,
   &tp_Null_domain,
   &tp_Bigint_domain,
   &tp_Datetime_domain,
@@ -415,33 +403,12 @@ static TP_DOMAIN *tp_Domains[] = {
 static_assert (sizeof (tp_Domains) / sizeof (tp_Domains[0]) > DB_TYPE_LAST + 1, "tp_Domains is indexed by DB_TYPE");
 
 /*
- * Lists for MIDXKEY domain cache.
- * They are hashed by the length of setdomain to decrease congestion on
- * the list (See the function tp_domain_get_list). tp_Midxkey_domain should
- * be located on the head of tp_Midxkey_domains[0] because it is one of
- * built-in domains and is used to make XASL.
+ * Lists for the domains that do not have the precision (and scale, if NUMERIC) of the built-in domain of their type,
+ * and for the collection and MIDXKEY domains that have element domains. They are hashed by the precision or by the
+ * element domains (See the function tp_domain_get_list_ptr), because there are as many of them as column lengths or as
+ * kinds of keys. The head is not a built-in domain.
  */
-static TP_DOMAIN *tp_Midxkey_domains[TP_NUM_MIDXKEY_DOMAIN_LIST + 1] = {
-  &tp_Midxkey_domain_list_heads[0],
-  &tp_Midxkey_domain_list_heads[1],
-  &tp_Midxkey_domain_list_heads[2],
-  &tp_Midxkey_domain_list_heads[3],
-  &tp_Midxkey_domain_list_heads[4],
-  &tp_Midxkey_domain_list_heads[5],
-  &tp_Midxkey_domain_list_heads[6],
-  &tp_Midxkey_domain_list_heads[7],
-  &tp_Midxkey_domain_list_heads[8],
-  &tp_Midxkey_domain_list_heads[9],
-
-  /* end of built-in domain marker */
-  NULL
-};
-
-/*
- * Lists for the domains that do not have the precision (and scale, if NUMERIC) of the built-in domain of their type.
- * They are hashed by it, because there are as many of them as column lengths. The head is not a built-in domain.
- */
-static TP_DOMAIN *tp_Precision_domains[DB_TYPE_LAST + 1][TP_NUM_PRECISION_DOMAIN_LIST];
+static TP_DOMAIN *tp_Hashed_domains[DB_TYPE_LAST + 1][TP_NUM_HASHED_DOMAIN_LIST];
 
 static TP_DOMAIN *tp_Bigint_conv[] = {
   &tp_Bigint_domain, &tp_Integer_domain, &tp_Short_domain, &tp_Float_domain,
@@ -670,7 +637,6 @@ static INLINE TP_DOMAIN *tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain
   __attribute__ ((ALWAYS_INLINE));
 #if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
 static bool tp_domain_list_has_class_mop (const TP_DOMAIN * domain_list);
-static TP_DOMAIN **tp_sub_client_domain_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain);
 static TP_DOMAIN *tp_domain_cache_for_sub_client (TP_DOMAIN * transient);
 #endif
 
@@ -730,21 +696,6 @@ tp_init (void)
       d->is_desc = false;
 
       /* ! need to be adding this to the corresponding list */
-    }
-
-  /* tp_Midxkey_domains[0] was already initialized by the above codes. */
-  for (i = 1; tp_Midxkey_domains[i] != NULL; i++)
-    {
-      d = tp_Midxkey_domains[i];
-      d->next_list = NULL;
-      d->class_mop = NULL;
-      d->self_ref = 0;
-      d->setdomain = NULL;
-      DOM_SET_ENUM (d, NULL, 0);
-      d->class_oid.volid = d->class_oid.pageid = d->class_oid.slotid = -1;
-      d->is_cached = 1;
-      d->built_in_index = tp_Midxkey_domains[0]->built_in_index;
-      d->is_desc = false;
     }
 
   tp_Initialized = true;
@@ -845,41 +796,15 @@ tp_final (void)
 
   for (i = 0; i <= DB_TYPE_LAST; i++)
     {
-      for (k = 0; k < TP_NUM_PRECISION_DOMAIN_LIST; k++)
+      for (k = 0; k < TP_NUM_HASHED_DOMAIN_LIST; k++)
 	{
-	  for (d = tp_Precision_domains[i][k]; d != NULL; d = next)
+	  for (d = tp_Hashed_domains[i][k]; d != NULL; d = next)
 	    {
 	      next = d->next_list;
 	      d->is_cached = 0;
 	      tp_domain_free (d);
 	    }
-	  tp_Precision_domains[i][k] = NULL;
-	}
-    }
-
-  /*
-   * tp_Midxkey_domains[0] was cleared by the above for-loop.
-   * It holds a pointer of tp_Midxkey_domain_list_heads[0] on its head.
-   * The pointer is also stored on tp_Domains[DB_TYPE_MIDXKEY].
-   */
-  for (i = 1; tp_Midxkey_domains[i] != NULL; i++)
-    {
-      dlist = tp_Midxkey_domains[i];
-
-      for (d = dlist->next_list, prev = dlist, next = NULL; d != NULL; d = next)
-	{
-	  next = d->next_list;
-	  if (d->built_in_index)
-	    {
-	      prev = d;
-	    }
-	  else
-	    {
-	      prev->next_list = next;
-
-	      d->is_cached = 0;
-	      tp_domain_free (d);
-	    }
+	  tp_Hashed_domains[i][k] = NULL;
 	}
     }
 
@@ -1983,10 +1908,50 @@ tp_domain_match_internal (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2, TP_MAT
 }
 
 /*
+ * tp_domain_hash_elements - hash the element domains of a collection or MIDXKEY domain
+ *    return: hash value
+ *    type(in): type of the collection or MIDXKEY
+ *    setdomain(in): element domains
+ * Note:
+ *    Hashes only what tp_domain_match () compares, so that equal domains are in one list. An element of a type that is
+ *    not in the switch, such as an ENUM, is hashed by its type alone.
+ */
+static unsigned int
+tp_domain_hash_elements (DB_TYPE type, const TP_DOMAIN * setdomain)
+{
+  /* tp_domain_find_set () finds a SET or MULTISET in any order of its element domains */
+  const unsigned int multiplier = type == DB_TYPE_SET || type == DB_TYPE_MULTISET ? 1 : 31;
+  unsigned int hash = 0;
+
+  for (const TP_DOMAIN * element = setdomain; element != NULL; element = element->next)
+    {
+      unsigned int element_hash = TP_DOMAIN_TYPE (element);
+
+      switch (TP_DOMAIN_TYPE (element))
+	{
+	case DB_TYPE_NUMERIC:
+	  element_hash = element_hash * 31 + element->scale;
+	  [[fallthrough]];
+	case DB_TYPE_CHAR:
+	case DB_TYPE_VARCHAR:
+	case DB_TYPE_BIT:
+	case DB_TYPE_VARBIT:
+	  element_hash = element_hash * 31 + element->precision;
+	  break;
+	default:
+	  break;
+	}
+      hash = hash * multiplier + element_hash;
+    }
+
+  return hash;
+}
+
+/*
  * tp_domain_get_list_ptr - get the pointer of the head of domain list
  *    return: pointer of the head of the list
  *    type(in): type of value
- *    setdomain(in): used to find appropriate list of MIDXKEY
+ *    setdomain(in): used to find appropriate list of a collection type or MIDXKEY
  *    precision(in): used to find appropriate list of a type with a precision
  *    scale(in): the same, for NUMERIC only
  */
@@ -1998,10 +1963,15 @@ tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int 
 
   switch (type)
     {
+    case DB_TYPE_SET:
+    case DB_TYPE_MULTISET:
+    case DB_TYPE_SEQUENCE:
     case DB_TYPE_MIDXKEY:
-      list_index = tp_domain_size (setdomain);
-      list_index %= TP_NUM_MIDXKEY_DOMAIN_LIST;
-      return &(tp_Midxkey_domains[list_index]);
+      if (setdomain == NULL)
+	{
+	  break;
+	}
+      return &(tp_Hashed_domains[type][tp_domain_hash_elements (type, setdomain) % TP_NUM_HASHED_DOMAIN_LIST]);
 
     case DB_TYPE_NUMERIC:
       if (precision == built_in->precision && scale == built_in->scale)
@@ -2010,7 +1980,7 @@ tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int 
 	}
       list_index = precision;
       list_index = list_index * (DB_MAX_NUMERIC_PRECISION + 1) + scale;
-      return &(tp_Precision_domains[type][list_index % TP_NUM_PRECISION_DOMAIN_LIST]);
+      return &(tp_Hashed_domains[type][list_index % TP_NUM_HASHED_DOMAIN_LIST]);
 
     case DB_TYPE_CHAR:
     case DB_TYPE_VARCHAR:
@@ -2022,7 +1992,7 @@ tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int 
 	{
 	  break;
 	}
-      return &(tp_Precision_domains[type][(unsigned int) precision % TP_NUM_PRECISION_DOMAIN_LIST]);
+      return &(tp_Hashed_domains[type][(unsigned int) precision % TP_NUM_HASHED_DOMAIN_LIST]);
 
     default:
       break;
@@ -2035,7 +2005,7 @@ tp_domain_get_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int 
  * tp_domain_get_list - get the head of domain list
  *    return: the head of the list
  *    type(in): type of value
- *    setdomain(in): used to find appropriate list of MIDXKEY
+ *    setdomain(in): used to find appropriate list of a collection type or MIDXKEY
  *    precision(in): used to find appropriate list of a type with a precision
  *    scale(in): the same, for NUMERIC only
  */
@@ -2054,12 +2024,11 @@ tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain, int precision, int scal
  *
  * Note: A domain referring to a class (object domain, or a set/midxkey domain containing one) has the MOP of the
  *       workspace of the thread which cached it, and the MOPs of a sub-client are freed when it is shut down.
- *       Such domains of a sub-client are cached in these thread-local lists instead of tp_Domains/tp_Midxkey_domains
+ *       Such domains of a sub-client are cached in these thread-local lists instead of tp_Domains/tp_Hashed_domains
  *       shared by all threads, and they are freed by tp_free_sub_client_domains () when the sub-client is shut down.
  *       The shared lists are searched without a lock, so their entries cannot be freed while the process runs.
  */
 static CUB_THREAD_LOCAL TP_DOMAIN *tp_Sub_client_domains[DB_TYPE_LAST + 1];
-static CUB_THREAD_LOCAL TP_DOMAIN *tp_Sub_client_midxkey_domains[TP_NUM_MIDXKEY_DOMAIN_LIST];
 
 /*
  * tp_domain_list_has_class_mop - whether a domain list refers to a class MOP
@@ -2089,46 +2058,6 @@ tp_domain_list_has_class_mop (const TP_DOMAIN * domain_list)
 }
 
 /*
- * tp_sub_client_domain_list_ptr - get the pointer of the head of the domain list of the sub-client of this thread
- *    return: pointer of the head of the list
- *    type(in): type of value
- *    setdomain(in): used to find appropriate list of MIDXKEY
- */
-static TP_DOMAIN **
-tp_sub_client_domain_list_ptr (DB_TYPE type, TP_DOMAIN * setdomain)
-{
-  if (type == DB_TYPE_MIDXKEY)
-    {
-      return &(tp_Sub_client_midxkey_domains[tp_domain_size (setdomain) % TP_NUM_MIDXKEY_DOMAIN_LIST]);
-    }
-
-  assert (type <= DB_TYPE_LAST);
-  return &(tp_Sub_client_domains[type]);
-}
-
-/*
- * tp_sub_client_domain_order - the key by which tp_is_domain_cached () assumes a domain list is sorted
- *    return: number of the elements of a set/midxkey domain, or 0 for the other domains
- *    domain(in): domain
- */
-static int
-tp_sub_client_domain_order (const TP_DOMAIN * domain)
-{
-  switch (TP_DOMAIN_TYPE (domain))
-    {
-    case DB_TYPE_VARIABLE:
-    case DB_TYPE_SET:
-    case DB_TYPE_MULTISET:
-    case DB_TYPE_SEQUENCE:
-      return tp_domain_size (domain->setdomain);
-    case DB_TYPE_MIDXKEY:
-      return tp_setdomain_size (domain);
-    default:
-      return 0;
-    }
-}
-
-/*
  * tp_domain_cache_for_sub_client - cache a transient domain referring to a class MOP of the sub-client of this thread
  *    return: cached domain
  *    transient(in/out): transient domain, may be freed
@@ -2138,10 +2067,9 @@ tp_sub_client_domain_order (const TP_DOMAIN * domain)
 static TP_DOMAIN *
 tp_domain_cache_for_sub_client (TP_DOMAIN * transient)
 {
-  TP_DOMAIN **dlist, **pos, *domain, *ins_pos = NULL;
-  int order;
+  TP_DOMAIN **dlist, *domain, *ins_pos = NULL;
 
-  dlist = tp_sub_client_domain_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain);
+  dlist = &tp_Sub_client_domains[TP_DOMAIN_TYPE (transient)];
   if (*dlist != NULL)
     {
       domain = tp_is_domain_cached (*dlist, transient, TP_EXACT_MATCH, &ins_pos);
@@ -2152,20 +2080,9 @@ tp_domain_cache_for_sub_client (TP_DOMAIN * transient)
 	}
     }
 
-  /*
-   * Unlike the shared lists, a list of a sub-client has no built-in domain at the head, so the transient domain may
-   * have to precede the head. Insert it keeping the order assumed by tp_is_domain_cached (), otherwise the search
-   * stops before the domain and the same domain is cached again and again.
-   */
-  order = tp_sub_client_domain_order (transient);
-  for (pos = dlist; *pos != NULL && tp_sub_client_domain_order (*pos) <= order; pos = &((*pos)->next_list))
-    {
-      ;
-    }
-
   transient->is_cached = 1;
-  transient->next_list = *pos;
-  *pos = transient;
+  transient->next_list = *dlist;
+  *dlist = transient;
 
   return transient;
 }
@@ -2179,24 +2096,19 @@ tp_domain_cache_for_sub_client (TP_DOMAIN * transient)
 void
 tp_free_sub_client_domains (void)
 {
-  TP_DOMAIN **lists[] = { tp_Sub_client_domains, tp_Sub_client_midxkey_domains };
-  size_t counts[] = { DIM (tp_Sub_client_domains), DIM (tp_Sub_client_midxkey_domains) };
   TP_DOMAIN *dom, *next;
-  size_t i, k;
+  size_t i;
 
-  for (k = 0; k < DIM (lists); k++)
+  for (i = 0; i < DIM (tp_Sub_client_domains); i++)
     {
-      for (i = 0; i < counts[k]; i++)
+      for (dom = tp_Sub_client_domains[i]; dom != NULL; dom = next)
 	{
-	  for (dom = lists[k][i]; dom != NULL; dom = next)
-	    {
-	      next = dom->next_list;
-	      dom->next_list = NULL;
-	      dom->is_cached = 0;
-	      tp_domain_free (dom);
-	    }
-	  lists[k][i] = NULL;
+	  next = dom->next_list;
+	  dom->next_list = NULL;
+	  dom->is_cached = 0;
+	  tp_domain_free (dom);
 	}
+      tp_Sub_client_domains[i] = NULL;
     }
 }
 #endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
@@ -2247,8 +2159,6 @@ tp_domain_coll_flags_match (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2)
  *    transient(in): transient domain
  *    exact(in): matching level
  *    ins_pos(out): domain found
- * Note:
- *    The lists of collections and MIDXKEY are in ascending order of the number of element domains.
  */
 static TP_DOMAIN *
 tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, TP_DOMAIN ** ins_pos)
@@ -2396,11 +2306,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 		 * same
 		 */
 		dsize1 = tp_domain_size (domain->setdomain);
-		if (dsize1 > dsize2)
-		  {
-		    break;
-		  }
-
 		if (dsize1 == dsize2)
 		  {
 
@@ -2525,11 +2430,6 @@ tp_is_domain_cached (TP_DOMAIN * dlist, TP_DOMAIN * transient, TP_MATCH exact, T
 		TP_DOMAIN *element_dom2;
 
 		dsize1 = tp_setdomain_size (domain);
-		if (dsize1 > dsize2)
-		  {
-		    break;
-		  }
-
 		if (dsize1 == dsize2)
 		  {
 		    match = 1;
@@ -3052,7 +2952,7 @@ tp_domain_find_object (DB_TYPE type, OID * class_oid, struct db_object * class_m
   if (class_mop != NULL && boot_is_sub_client ())
     {
       /* the domain refers to a class MOP of this sub-client; see tp_Sub_client_domains */
-      dom = *tp_sub_client_domain_list_ptr (type, NULL);
+      dom = tp_Sub_client_domains[type];
     }
 #endif
 
@@ -3128,7 +3028,7 @@ tp_domain_find_set (DB_TYPE type, TP_DOMAIN * setdomain, bool is_desc)
   if (boot_is_sub_client () && tp_domain_list_has_class_mop (setdomain))
     {
       /* the domain refers to a class MOP of this sub-client; see tp_Sub_client_domains */
-      dom = *tp_sub_client_domain_list_ptr (type, setdomain);
+      dom = tp_Sub_client_domains[type];
     }
 #endif
 
