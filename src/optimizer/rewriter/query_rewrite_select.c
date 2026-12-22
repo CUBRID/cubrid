@@ -1849,7 +1849,8 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   int i, j;
   int const_order_count, order_move_count;
   bool need_merge_check;
-  bool has_orderbynum_with_groupby;
+  bool keep_one_order;
+  bool having_groupby_num;
   bool is_const_col;
   bool with_rollup;
 
@@ -1862,7 +1863,26 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   /* init */
   const_order_count = order_move_count = 0;
   need_merge_check = false;
-  has_orderbynum_with_groupby = false;
+
+  /* rows numbered after DISTINCT can be moved to neither inst_num () nor groupby_num (), and rows numbered after a
+   * HAVING with groupby_num () cannot be moved to groupby_num (): both bounds would read one counter */
+  keep_one_order = false;
+  having_groupby_num = false;
+  if (node->info.query.order_by != NULL && node->info.query.all_distinct != PT_DISTINCT
+      && node->info.query.q.select.group_by != NULL)
+    {
+      (void) parser_walk_tree (parser, node->info.query.q.select.having, pt_check_groupbynum_pre, NULL,
+			       pt_check_groupbynum_post, &having_groupby_num);
+    }
+  if (node->info.query.order_by != NULL && (node->info.query.all_distinct == PT_DISTINCT || having_groupby_num))
+    {
+      keep_one_order = node->info.query.orderby_for != NULL;
+      if (!keep_one_order)
+	{
+	  (void) parser_walk_tree (parser, node->info.query.q.select.list, pt_check_orderbynum_pre, NULL,
+				   pt_check_orderbynum_post, &keep_one_order);
+	}
+    }
 
   with_rollup = node->info.query.q.select.group_by != NULL && node->info.query.q.select.group_by->flag.with_rollup;
 
@@ -1892,11 +1912,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	  (void) parser_walk_tree (parser, node->info.query.q.select.list, pt_check_orderbynum_pre, NULL,
 				   pt_check_orderbynum_post, &ordbynum_flag);
 
-	  if (ordbynum_flag)
-	    {			/* found orderby_num() in the select list */
-	      has_orderbynum_with_groupby = true;	/* give up */
-	    }
-	  else
+	  if (!ordbynum_flag)
 	    {
 	      need_merge_check = true;	/* mark to checking */
 	    }
@@ -1918,6 +1934,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	      /* clear unnecessary node info */
 	      parser_free_tree (parser, node->info.query.order_by);
 	      node->info.query.order_by = NULL;
+	      PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY);
 	    }
 
 	  need_merge_check = false;	/* clear */
@@ -1968,6 +1985,11 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
       else
 	{
 	  is_const_col = qo_is_constant_order_expr (parser, node->info.query.q.select.where, col);
+	}
+
+      if (is_const_col && keep_one_order && order_prev == NULL && order_next == NULL)
+	{
+	  is_const_col = false;
 	}
 
       if (is_const_col)
@@ -2059,7 +2081,8 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
       /* the second phase, do check with reduced order by */
       if (need_merge_check)
 	{
-	  if (pt_sort_spec_cover (node->info.query.q.select.group_by, node->info.query.order_by))
+	  if (node->info.query.order_by == NULL
+	      || pt_sort_spec_cover (node->info.query.q.select.group_by, node->info.query.order_by))
 	    {
 	      if (qo_reduce_order_by_for (parser, node) != NO_ERROR)
 		{
@@ -2071,6 +2094,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 		  /* clear unnecessary node info */
 		  parser_free_tree (parser, node->info.query.order_by);
 		  node->info.query.order_by = NULL;
+		  PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY);
 		}
 
 	      need_merge_check = false;	/* clear */
@@ -2080,9 +2104,21 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  if (node->info.query.order_by == NULL)
 	    {
-	      /* move orderby_num() to inst_num() */
-	      if (node->info.query.orderby_for)
+	      bool to_groupby_num;
+
+	      to_groupby_num = (node->info.query.q.select.group_by != NULL
+				&& node->info.query.all_distinct != PT_DISTINCT);
+
+	      if (node->info.query.orderby_for && to_groupby_num)
 		{
+		  if (qo_reduce_order_by_for (parser, node) != NO_ERROR)
+		    {
+		      goto exit_on_error;
+		    }
+		}
+	      else if (node->info.query.orderby_for)
+		{
+		  /* move orderby_num() to inst_num() */
 		  PT_NODE *ord_num, *ins_num;
 
 		  ord_num = NULL;
@@ -2128,7 +2164,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 		  parser_free_tree (parser, ord_num);
 		  parser_free_tree (parser, ins_num);
 		}
-	      else if (has_orderbynum_with_groupby == true)
+	      else if (to_groupby_num)
 		{
 		  PT_NODE *ord_num, *grp_num;
 

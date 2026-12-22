@@ -24,11 +24,14 @@
 
 #include "chartype.h"
 #include "db.h"
+#include "db_session.h"
+#include "intl_support.h"
 #include "load_object.h"
 #if defined (SA_MODE)
 #include "load_sa_loader.hpp"
 #endif // SA_MODE
 #include "network_interface_cl.h"
+#include "parser.h"
 #include "porting.h"
 #include "schema_manager.h"
 #include "schema_system_catalog_constants.h"
@@ -72,7 +75,10 @@ static void ldr_compat_call_target (DB_SESSION * session);
 static FILE *ldr_check_file (std::string & file_name, int &error_code);
 static int loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode);
 static void ldr_exec_query_interrupt_handler (void);
-static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args);
+static bool ldr_skip_failed_trigger (int *skipped_trigger_cnt, int stmt_type, int error, bool had_changes);
+static bool ldr_report_skipped_triggers (int skipped_trigger_cnt);
+static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
+				     int *skipped_trigger_cnt);
 static int ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * attribute);
 static int ldr_compare_storage_order (FILE * schema_file);
 static void get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args);
@@ -90,8 +96,9 @@ static void print_er_msg ();
 
 static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (std::string & file_name, int &num_files, int &error_code);
 static void ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num);
-static int ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args);
+static int ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args, bool * trigger_skipped);
 static void ldr_print_error_msg (int line, int base_line, const char *file_name);
+static int ldr_resolve_repartition_tables (load_args & args);
 
 /*
  * print_log_msg - print log message
@@ -134,7 +141,7 @@ print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *
     {
       if (!stat.log_message.empty ())
 	{
-	  print_log_msg (args.verbose, stat.log_message.c_str ());
+	  print_log_msg (args.verbose, "%s", stat.log_message.c_str ());
 	}
 
       if (!stat.error_message.empty ())
@@ -504,7 +511,10 @@ ldr_compare_storage_order (FILE * schema_file)
 	      error = ER_FAILED;
 	      goto compare_end;
 	    }
-	  p = comma + 1;
+	  if (comma)
+	    {
+	      p = comma + 1;
+	    }
 	}
 
       if (attribute || comma)
@@ -540,6 +550,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   char *passwd;
   int status = 0;
+  bool trigger_skipped = false;	/* a schema file has a trigger that was not created */
 #if defined (SA_MODE)
   /* to avoid compiler warning (clobbered by longjump) */
   volatile bool interrupted = false;
@@ -765,7 +776,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       if (args.verbose)
 	{
 	  print_log_msg (1, "\n");
-	  print_log_msg (1,
+	  print_log_msg (1, "%s",
 			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_UNDER_11_2));
 	}
     }
@@ -782,7 +793,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
 	  if (schema_file_list[i]->schema_fp != NULL)
 	    {
-	      status = ldr_load_schema_file (schema_file_list[i]->schema_fp, start_line, args);
+	      status = ldr_load_schema_file (schema_file_list[i]->schema_fp, start_line, args, &trigger_skipped);
 
 	      if (status != 0)
 		{
@@ -799,7 +810,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
     {
       print_log_msg (1, "\nStart schema loading.\n");
 
-      status = ldr_load_schema_file (schema_file, schema_file_start_line, args);
+      status = ldr_load_schema_file (schema_file, schema_file_start_line, args, &trigger_skipped);
 
       if (status != 0)
 	{
@@ -811,6 +822,13 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   if (!args.object_file.empty ())
     {
+      /* after the schema file, which may create the tables */
+      if (ldr_resolve_repartition_tables (args) != NO_ERROR)
+	{
+	  status = 2;
+	  goto error_return;
+	}
+
       if (args.syntax_check)
 	{
 	  print_log_msg (1, "\nStart object syntax checking.\n");
@@ -842,11 +860,12 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       /* The flag is only a request; the server ignores it unless the client is a loaddb type.
        * In SA mode the option is ignored and the ordinary logging build is used. */
       btree_set_no_logging_index (args.no_logging_index);
-      if (ldr_exec_query_from_file (args.index_file.c_str (), index_file, &index_file_start_line, &args) != NO_ERROR)
+      if (ldr_exec_query_from_file (args.index_file.c_str (), index_file, &index_file_start_line, &args, NULL)
+	  != NO_ERROR)
 	{
 	  print_log_msg (1, "\nError occurred during index loading." "\nAborting current transaction...");
 	  msg_format = "Error occurred during index loading." "Aborting current transaction...\n";
-	  util_log_write_errstr (msg_format);
+	  util_log_write_errstr ("%s", msg_format);
 	  status = 3;
 	  print_log_msg (1, " done.\n\nRestart loaddb with '-%c %s:%d' option\n", LOAD_INDEX_FILE_S,
 			 args.index_file.c_str (), index_file_start_line);
@@ -872,15 +891,17 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   if (trigger_file != NULL)
     {
+      int skipped_trigger_cnt = 0;
+
       print_log_msg (1, "\nStart trigger loading.\n");
       logddl_set_loaddb_file_type (LOADDB_FILE_TYPE_TRIGGER);
       logddl_set_load_filename (args.trigger_file.c_str ());
-      if (ldr_exec_query_from_file (args.trigger_file.c_str (), trigger_file, &trigger_file_start_line, &args) !=
-	  NO_ERROR)
+      if (ldr_exec_query_from_file (args.trigger_file.c_str (), trigger_file, &trigger_file_start_line, &args,
+				    &skipped_trigger_cnt) != NO_ERROR)
 	{
 	  print_log_msg (1, "\nError occurred during trigger loading." "\nAborting current transaction...");
 	  msg_format = "Error occurred during trigger loading." "Aborting current transaction...\n";
-	  util_log_write_errstr (msg_format);
+	  util_log_write_errstr ("%s", msg_format);
 	  status = 3;
 	  print_log_msg (1, " done.\n\nRestart loaddb with '--%s %s:%d' option\n", LOAD_TRIGGER_FILE_L,
 			 args.trigger_file.c_str (), trigger_file_start_line);
@@ -894,6 +915,10 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       AU_RESTORE (au_save);
 
       print_log_msg (1, "Trigger loading from %s finished.\n", args.trigger_file.c_str ());
+      if (ldr_report_skipped_triggers (skipped_trigger_cnt))
+	{
+	  trigger_skipped = true;
+	}
       db_commit_transaction ();
 
       fclose_and_init (trigger_file);
@@ -902,7 +927,15 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       logddl_write_end ();
     }
 
-  print_log_msg ((int) args.verbose, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CLOSING));
+  if (trigger_skipped)
+    {
+      /* the other triggers are kept; the exit status tells that some are missing. Set here, as the stages after
+       * the schema overwrite the status */
+      status = 3;
+    }
+
+  print_log_msg ((int) args.verbose, "%s",
+		 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CLOSING));
   (void) db_shutdown ();
 
   fclose_and_init (loaddb_log_file);
@@ -1040,15 +1073,75 @@ ldr_exec_query_interrupt_handler (void)
 }
 
 /*
+ * ldr_skip_failed_trigger - count a CREATE TRIGGER that failed when loading can go on after it
+ *    return: true if only that trigger is lost
+ *    skipped_trigger_cnt(in/out): the count of the triggers skipped, or NULL when none is to be skipped
+ *    stmt_type(in): the type of the statement
+ *    error(in): the error of the statement, as it was before the error messages were printed
+ *    had_changes(in): the transaction had changes to commit before the statement
+ *
+ * Note: a deadlock or a lost server aborts the transaction with the changes made in it.
+ *       The error does not always tell it: a class that cannot be locked is reported as unknown.
+ *       A transaction that had changes to commit and has none after the failure tells it too.
+ */
+static bool
+ldr_skip_failed_trigger (int *skipped_trigger_cnt, int stmt_type, int error, bool had_changes)
+{
+  if (skipped_trigger_cnt == NULL || stmt_type != CUBRID_STMT_CREATE_TRIGGER)
+    {
+      return false;
+    }
+
+  if (error == NO_ERROR || ER_IS_ABORTED_DUE_TO_DEADLOCK (error) || error == ER_INTERRUPTED)
+    {
+      return false;
+    }
+
+  if (db_Connect_status != DB_CONNECTION_STATUS_CONNECTED)
+    {
+      return false;
+    }
+
+  if (had_changes && !db_commit_is_needed ())
+    {
+      return false;
+    }
+
+  (*skipped_trigger_cnt)++;
+  return true;
+}
+
+/*
+ * ldr_report_skipped_triggers - report the triggers that were skipped
+ *    return: true if any was skipped
+ *    skipped_trigger_cnt(in):
+ */
+static bool
+ldr_report_skipped_triggers (int skipped_trigger_cnt)
+{
+  if (skipped_trigger_cnt <= 0)
+    {
+      return false;
+    }
+
+  print_log_msg (1, "%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
+  util_log_write_errstr ("%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
+  return true;
+}
+
+/*
  * ldr_exec_query_from_file - execute queries from file
  *    return: 0 if successful, non-zero otherwise
  *    file_name(in): file path
  *    file(in): FILE *
  *    start_line(in): start line
  *    commit_period(in): commit period
+ *    skipped_trigger_cnt(out): when not NULL, a CREATE TRIGGER that fails is counted here and skipped,
+ *                              unless the transaction was aborted
  */
 static int
-ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args)
+ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
+			  int *skipped_trigger_cnt)
 {
   DB_SESSION *session = NULL;
   DB_QUERY_RESULT *res = NULL;
@@ -1059,6 +1152,7 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
   int base_line = *start_line - 1;
   int client_type;
   int save_client_type = DB_CLIENT_TYPE_LOADDB_UTILITY;	/* prevents compat check in 'end' on early goto */
+  bool had_changes = false;	/* before the CREATE TRIGGER being executed */
 
   if ((*start_line) > 1)
     {
@@ -1111,12 +1205,14 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 
       client_type = db_get_client_type ();
 
+      CUBRID_STMT_TYPE statement_type = CUBRID_STMT_NONE;
+
       stmt_cnt = db_parse_one_statement (session);
       if (stmt_cnt > 0)
 	{
 	  assert (stmt_cnt == 1);
 
-	  CUBRID_STMT_TYPE statement_type = (CUBRID_STMT_TYPE) db_get_statement_type (session, stmt_cnt);
+	  statement_type = (CUBRID_STMT_TYPE) db_get_statement_type (session, stmt_cnt);
 	  if (client_type == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2
 	      || client_type == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_4)
 	    {
@@ -1148,6 +1244,11 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	      ldr_compat_call_target (session);
 	    }
 
+	  if (skipped_trigger_cnt != NULL && statement_type == CUBRID_STMT_CREATE_TRIGGER)
+	    {
+	      had_changes = db_commit_is_needed ();
+	    }
+
 	  stmt_id = db_compile_statement (session);
 	  last_statement_line_no = db_get_line_of_statement (session, stmt_id);
 	}
@@ -1177,6 +1278,15 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 		}
 	      while (session_error);
 	    }
+	  /* stmt_id keeps the compile error: each printed message sets ER_PT_ERROR */
+	  if (ldr_skip_failed_trigger (skipped_trigger_cnt, statement_type, stmt_id, had_changes))
+	    {
+	      /* a trigger that does not compile, such as one whose remote server is dropped, is skipped as well.
+	       * The errors are forgotten, or the next statement is not parsed. */
+	      pt_reset_error (session->parser);
+	      error = NO_ERROR;
+	      continue;
+	    }
 	  db_close_session (session);
 	  break;
 	}
@@ -1201,6 +1311,12 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	    }
 
 	  ldr_print_error_msg (line, base_line, file_name);
+	  if (ldr_skip_failed_trigger (skipped_trigger_cnt, stmt_type, error, had_changes))
+	    {
+	      /* a trigger that is not created leaves nothing behind: go on with the next one */
+	      error = NO_ERROR;
+	      continue;
+	    }
 	  db_close_session (session);
 	  logddl_set_file_line (line + base_line);
 	  break;
@@ -1270,8 +1386,8 @@ end:
 	    {
 	      print_log_msg (1, "\n");
 	      print_log_msg (1,
-			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-					     LOADDB_MSG_COMPAT_UNDER_11_4));
+			     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+						   LOADDB_MSG_COMPAT_UNDER_11_4));
 	      if (error == NO_ERROR)
 		{
 		  print_log_msg (1, "\n");
@@ -1284,7 +1400,8 @@ end:
 	  if (args->verbose)
 	    {
 	      print_log_msg (1, "\n");
-	      print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_OFF));
+	      print_log_msg (1, "%s",
+			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_OFF));
 	      if (error == NO_ERROR)
 		{
 		  print_log_msg (1, "\n");
@@ -1317,6 +1434,7 @@ get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
   char *table_name = utility_get_option_string_value (arg_map, LOAD_TABLE_NAME_S, 0);
   char *ignore_class_file = utility_get_option_string_value (arg_map, LOAD_IGNORE_CLASS_S, 0);
   char *schema_file_list = utility_get_option_string_value (arg_map, LOAD_SCHEMA_FILE_LIST_S, 0);
+  char *repartitioning = utility_get_option_string_value (arg_map, LOAD_REPARTITIONING_S, 0);
 
   args->volume = volume ? volume : empty;
   args->input_file = input_file ? input_file : empty;
@@ -1351,6 +1469,137 @@ get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
   args->no_user_specified_name = utility_get_option_bool_value (arg_map, LOAD_NO_USER_SPECIFIED_NAME_S);
   args->schema_file_list = schema_file_list ? schema_file_list : empty;
   args->no_logging_index = utility_get_option_bool_value (arg_map, LOAD_NO_LOGGING_INDEX_S);
+
+  /* --repartitioning alone applies to all tables, --repartitioning=LIST to the comma separated tables of LIST */
+  args->repartitioning = (repartitioning != NULL);
+  args->repartition_tables.clear ();
+  if (repartitioning != NULL && repartitioning[0] != '\0')
+    {
+      const char *start = repartitioning;
+      while (true)
+	{
+	  const char *end = strchr (start, ',');
+	  const char *last = (end != NULL) ? end : start + strlen (start);
+	  while (start < last && char_isspace (*start))
+	    {
+	      start++;
+	    }
+	  while (last > start && char_isspace (last[-1]))
+	    {
+	      last--;
+	    }
+	  /* an empty name is kept so that ldr_resolve_repartition_tables () reports it */
+	  args->repartition_tables.emplace_back (start, last - start);
+	  if (end == NULL)
+	    {
+	      break;
+	    }
+	  start = end + 1;
+	}
+    }
+}
+
+/*
+ * ldr_resolve_repartition_tables - check the names of --repartitioning=LIST and name them as the database does
+ *    return: NO_ERROR, or ER_FAILED when a name is neither a table nor a partition name of a partitioned table
+ *    args(in/out): the names of LIST in repartition_tables, which keeps the tables and moves the partition names
+ *                  into repartition_partitions
+ *
+ * Note: A name of a table that is not a partition is a table: its rows are all loaded into it. Any other name is a
+ *       partition name of the object file (<table>__p__<partition>), whose rows alone are loaded into the partitioned
+ *       table it names: the name of a partition of the database, or a missing name whose longest part before a
+ *       "__p__" that names a class names a partitioned table or one of its partitions. That partition may have been
+ *       dropped or split, so it need not exist.
+ *       A name is found as any class name of the loader is, so a name without a user is a name of the user loading.
+ *       Both lists hold the names the loaders compute for the class names of the object file: the name of the class,
+ *       or for a missing name, the name of the class of its table part followed by the rest of it in lower case.
+ */
+static int
+ldr_resolve_repartition_tables (load_args & args)
+{
+  static const char partition_infix[] = "__p__";
+  std::size_t table_count = 0;
+
+  args.repartition_partitions.clear ();
+
+  /* the tables are kept in front of repartition_tables, the partition names are moved out of it */
+  for (std::size_t i = 0; i < args.repartition_tables.size (); i++)
+    {
+      const std::string name = args.repartition_tables[i];
+      DB_OBJECT *class_mop = NULL;
+      int partition_type = DB_NOT_PARTITIONED_CLASS;
+      const char *class_name = NULL;
+      bool is_resolved = false;
+
+      er_clear ();
+      if (!name.empty ())
+	{
+	  class_mop = db_find_class (name.c_str ());
+	}
+
+      if (class_mop != NULL)
+	{
+	  class_name = sm_get_ch_name (class_mop);
+	  if (class_name != NULL && sm_partitioned_class_type (class_mop, &partition_type, NULL, NULL) == NO_ERROR)
+	    {
+	      if (partition_type == DB_PARTITION_CLASS)
+		{
+		  args.repartition_partitions.emplace_back (class_name);
+		}
+	      else
+		{
+		  args.repartition_tables[table_count++] = class_name;
+		}
+	      is_resolved = true;
+	    }
+	}
+      else if (!name.empty ())
+	{
+	  /* a missing name: the longest part before a "__p__" that names a class, as the loaders find it in the
+	   * lower case names of the object file */
+	  std::string lower_name (intl_identifier_lower_string_size (name.c_str ()), '\0');
+	  intl_identifier_lower (name.c_str (), &lower_name[0]);
+	  lower_name.resize (strlen (lower_name.c_str ()));
+	  const std::size_t dot = lower_name.find ('.');
+	  const std::size_t name_offset = (dot != std::string::npos) ? dot + 1 : 0;
+
+	  for (std::size_t pos = lower_name.rfind (partition_infix); pos != std::string::npos && pos > name_offset;
+	       pos = lower_name.rfind (partition_infix, pos - 1))
+	    {
+	      er_clear ();
+	      class_mop = db_find_class (lower_name.substr (0, pos).c_str ());
+	      if (class_mop == NULL)
+		{
+		  continue;
+		}
+
+	      class_name = sm_get_ch_name (class_mop);
+	      if (class_name != NULL && sm_partitioned_class_type (class_mop, &partition_type, NULL, NULL) == NO_ERROR
+		  && partition_type != DB_NOT_PARTITIONED_CLASS)
+		{
+		  args.repartition_partitions.emplace_back (std::string (class_name) + lower_name.substr (pos));
+		  is_resolved = true;
+		}
+	      break;
+	    }
+	}
+
+      if (!is_resolved)
+	{
+	  /* report the error of the name itself, not of the last part of it that was found */
+	  er_clear ();
+	  if (!name.empty ())
+	    {
+	      (void) db_find_class (name.c_str ());
+	    }
+	  print_er_msg ();
+	  PRINT_AND_LOG_ERR_MSG ("invalid '--%s' option value: %s\n", LOAD_REPARTITIONING_L, name.c_str ());
+	  return ER_FAILED;
+	}
+    }
+  args.repartition_tables.resize (table_count);
+
+  return NO_ERROR;
 }
 
 static void
@@ -1417,7 +1666,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 
   if (load_interrupted)
     {
-      print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
+      print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
       fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_LINE),
 	       last_stat.current_line.load ());
       fprintf (stderr, "%s",
@@ -1449,8 +1698,8 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 	    {
 	      print_log_msg (1, "\n");
 	      print_log_msg (1,
-			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-					     LOADDB_MSG_COMPAT_UNDER_11_4));
+			     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+						   LOADDB_MSG_COMPAT_UNDER_11_4));
 	    }
 	}
       else
@@ -1465,7 +1714,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
       // Update class statistics
       if (args->verbose)
 	{
-	  print_log_msg (1,
+	  print_log_msg (1, "%s",
 			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_UPDATING_STATISTICS));
 	}
       error_code = loaddb_update_stats (args->verbose);
@@ -1615,7 +1864,7 @@ load_object_file (load_args * args, int *exit_status)
   /* *INDENT-ON* */
 
   // here we are sure that object_file exists since it was validated by loaddb_internal function
-  return split (args->periodic_commit, args->object_file, c_handler, b_handler);
+  return split (args->periodic_commit, args->object_file, c_handler, b_handler, args->syntax_check);
 }
 
 static T_SCHEMA_FILE_LIST_INFO **
@@ -1784,11 +2033,12 @@ ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num)
 }
 
 static int
-ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args)
+ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args, bool * trigger_skipped)
 {
   const char *msg_format = NULL;
   int status = 0;
   int au_save = 0;
+  int skipped_trigger_cnt = 0;
 
   logddl_set_loaddb_file_type (LOADDB_FILE_TYPE_SCHEMA);
   logddl_set_load_filename (args.schema_file.c_str ());
@@ -1802,11 +2052,13 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
       AU_SAVE_AND_DISABLE (au_save);
     }
 
-  if (ldr_exec_query_from_file (args.schema_file.c_str (), schema_fp, &schema_file_start_line, &args) != NO_ERROR)
+  /* a trigger file can be loaded as a schema file as well: its triggers are skipped the same way */
+  if (ldr_exec_query_from_file (args.schema_file.c_str (), schema_fp, &schema_file_start_line, &args,
+				&skipped_trigger_cnt) != NO_ERROR)
     {
       print_log_msg (1, "\nError occurred during schema loading." "\nAborting current transaction...");
       msg_format = "Error occurred during schema loading." "Aborting current transaction...\n";
-      util_log_write_errstr (msg_format);
+      util_log_write_errstr ("%s", msg_format);
       status = 3;
       print_log_msg (1, " done.\n\nRestart loaddb with '-%c %s:%d' option\n", LOAD_SCHEMA_FILE_S,
 		     args.schema_file.c_str (), schema_file_start_line);
@@ -1824,6 +2076,10 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
     }
 
   print_log_msg (1, "Schema loading from %s finished.\n", args.schema_file.c_str ());
+  if (ldr_report_skipped_triggers (skipped_trigger_cnt))
+    {
+      *trigger_skipped = true;
+    }
 
   /* update catalog statistics */
   AU_SAVE_AND_DISABLE (au_save);
