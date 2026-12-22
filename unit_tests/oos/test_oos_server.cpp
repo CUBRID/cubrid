@@ -1370,6 +1370,78 @@ TEST (OosServerTest, ReplicaRowWithOtherKeyIsRefusedWithItsOosItem)
   expect_oos_group_row_refused (0, "Replication key mismatch");
 }
 
+/* The internal LOB chunks before a refused row are attached to the outer top operation, so aborting the row leaves
+ * them: the refusal forgets their chain and reclaims it when the transaction commits (CBRD-28300). */
+TEST (OosServerTest, ReplicaRowInOtherLayoutDiscardsItsLobChain)
+{
+  const OID class_oid = find_db_serial_class_oid ();
+  std::string row_metadata = local_row_metadata (class_oid);
+  ASSERT_EQ (row_metadata.size (), (size_t) REPL_ROW_METADATA_SIZE);
+  row_metadata[REPL_KEY_DIGEST_SIZE] ^= 0x5a;
+  LOG_TDES *tdes = get_current_tdes ();
+  const int original_depth = tdes->topops.last;
+  scope_exit cleanup ([&] () noexcept
+  {
+    while (tdes->topops.last > original_depth)
+      {
+	log_sysop_abort (thread_p);
+      }
+    tdes->oos_repl_lob_chains.clear ();
+    clear_oos_insert_publication_state_for_test ();
+    er_clear ();
+  });
+
+  RECDES lob_recdes = RECDES_INITIALIZER;
+  ASSERT_EQ (build_oos_replication_recdes (make_filled_payload (3000, 'b'), lob_recdes), NO_ERROR);
+  RECDES heap_recdes = RECDES_INITIALIZER;
+  ASSERT_EQ (build_replicated_heap_recdes (class_oid, { make_test_oid (2, 765448, 48) }, heap_recdes), NO_ERROR);
+  scope_exit free_recdes ([&] () noexcept
+  {
+    recdes_free_data_area (&lob_recdes);
+    recdes_free_data_area (&heap_recdes);
+  });
+
+  LC_COPYAREA *area = locator_allocate_copy_area_by_length (lob_recdes.length + heap_recdes.length + 512
+		      + sizeof (LC_COPYAREA_MANYOBJS) + sizeof (LC_COPYAREA_ONEOBJ));
+  LC_COPYAREA *reply = locator_allocate_copy_area_by_length (DB_PAGESIZE);
+  ASSERT_NE (area, nullptr);
+  ASSERT_NE (reply, nullptr);
+  scope_exit free_areas ([&] () noexcept
+  {
+    locator_free_copy_area (area);
+    locator_free_copy_area (reply);
+  });
+  fill_oos_group_area (area, class_oid, lob_recdes, heap_recdes, row_metadata);
+  LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (area);
+  LC_COPYAREA_ONEOBJ *lob_obj = LC_START_ONEOBJ_PTR_IN_COPYAREA (many);
+  lob_obj->operation = LC_FLUSH_INSERT_INTERNAL_LOB;
+  lob_obj->oid.pageid = 1;	/* the target attribute id */
+
+  /* As when a long value spans calls: the chunk comes alone in the first call, its row in the second. */
+  log_sysop_start (thread_p);
+  many->num_objs = 1;
+  memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
+  ASSERT_EQ (xlocator_repl_force (thread_p, area, &reply), NO_ERROR) << er_msg ();
+  ASSERT_EQ (tdes->oos_repl_lob_chains.size (), 1u);
+  ASSERT_EQ (tdes->oos_repl_lob_chains[0].last_chunk_index, 0);
+  const OID chunk_oid = tdes->oos_repl_lob_chains[0].last_chunk_oid;
+
+  *lob_obj = *LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (lob_obj);
+  memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
+  EXPECT_EQ (xlocator_repl_force (thread_p, area, &reply), ER_LC_PARTIALLY_FAILED_TO_FLUSH);
+  EXPECT_NE (first_reply_error (reply).find ("Column layout mismatch"), std::string::npos)
+      << first_reply_error (reply);
+  EXPECT_TRUE (tdes->oos_repl_lob_chains.empty ());
+  er_clear ();
+
+  bool exists = false;
+  ASSERT_EQ (oos_chunk_exists (thread_p, chunk_oid, &exists), NO_ERROR);
+  EXPECT_TRUE (exists);		/* only the commit reclaims it */
+  log_sysop_commit (thread_p);
+  ASSERT_EQ (oos_chunk_exists (thread_p, chunk_oid, &exists), NO_ERROR);
+  EXPECT_FALSE (exists);
+}
+
 /* Packs one variable column of the given domain as a column layout and returns its bytes. */
 static std::string
 pack_one_column_layout (TP_DOMAIN *domain)

@@ -401,8 +401,10 @@ error:
  *   length(out): descriptor length in bytes
  * Note: A column is described by what reading the image depends on (fixed or variable, its location, its domain)
  *	 and by its name, so that two columns of the same domain swapped between the nodes still differ; a column id
- *	 is left out, as the slave never reads the image by id and ids may differ per node after a DDL failed on one
- *	 node. An OBJECT column is described by its type alone, as its class OID differs per node.
+ *	 is left out, as the image itself is never read by id and ids may differ per node after a DDL failed on one
+ *	 node. The OOS items before a row do name their column by id: where the ids differ, such a row passes this
+ *	 check and fails when its OOS items are mapped to columns (locator_fixup_oos_oids_in_recdes ()). An OBJECT column
+ *	 is described by its type alone, as its class OID differs per node.
  */
 int
 repl_layout_pack (int fixed_length, int n_variable, int count, const REPL_LAYOUT_COLUMN * columns, char **data,

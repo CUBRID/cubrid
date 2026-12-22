@@ -397,6 +397,8 @@ static int locator_copy_reused_oos_stub (THREAD_ENTRY * thread_p, const OID * cl
 					 const OR_ATTRIBUTE * attrepr, char *stub);
 static int locator_repl_publish_reused_oos (THREAD_ENTRY * thread_p, int attrid);
 /* *INDENT-OFF* */
+static int locator_repl_discard_lob_chains (THREAD_ENTRY * thread_p, const HFID * hfid,
+					    const std::vector<OOS_REPL_LOB_CHAIN> & chains);
 static LOG_RCVINDEX locator_oos_repl_rcvindex (const cubthread::entry::oos_published_ref & ref, bool is_internal_lob);
 /* *INDENT-ON* */
 
@@ -10529,6 +10531,52 @@ invalid:
 }
 
 /*
+ * locator_repl_discard_lob_chains () - Reclaim, when the transaction commits, the internal LOB chains applied for a
+ *				        heap row that was refused
+ *
+ * return	 : error code
+ * hfid (in)	 : heap the chunks were applied to
+ * chains (in)	 : chains that were waiting for the row
+ *
+ * Note: The chunks are not in the row's top operation, as they may have come in earlier force calls, so aborting it
+ *	 leaves them. The reclaim is a postpone: if the transaction aborts instead, its rollback removes the chunks. A
+ *	 chain whose head did not arrive is left alone, as a chain can only be reclaimed from its head.
+ */
+/* *INDENT-OFF* */
+static int
+locator_repl_discard_lob_chains (THREAD_ENTRY * thread_p, const HFID * hfid,
+				 const std::vector<OOS_REPL_LOB_CHAIN> & chains)
+{
+  VFID lob_vfid = VFID_INITIALIZER;
+
+  for (const OOS_REPL_LOB_CHAIN & chain : chains)
+    {
+      if (chain.last_chunk_index != 0)
+	{
+	  continue;
+	}
+      if (VFID_ISNULL (&lob_vfid) && !heap_internal_lob_find_vfid (thread_p, hfid, &lob_vfid, false))
+	{
+	  return locator_oos_repl_fail (ER_FAILED, "failed to find LOB file of a refused replicated row");
+	}
+
+      INTERNAL_LOB_LOCATOR locator;
+      COPY_OID (&locator.oid, &chain.last_chunk_oid);
+      locator.identity_stamp = chain.last_chunk_identity_stamp;
+      locator.length = chain.total_data_length;
+
+      int error_code = internal_lob_delete (thread_p, lob_vfid, locator, true);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
+
+  return NO_ERROR;
+}
+/* *INDENT-ON* */
+
+/*
  * xlocator_force () - Updates objects sent by log applier
  *
  * return: NO_ERROR if all OK, ER_ status otherwise
@@ -10566,6 +10614,10 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   bool row_topop_active = false;
   bool row_skipped;
   LOG_TDES *repl_tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  HFID row_hfid = HFID_INITIALIZER;
+  /* *INDENT-OFF* */
+  std::vector<OOS_REPL_LOB_CHAIN> row_lob_chains;
+  /* *INDENT-ON* */
 
   thread_p->clear_oos_tracking ();
 
@@ -10666,13 +10718,26 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	  /* a _db_serial write-back carries the value it replaced between the RK digest and the row image */
 	  error_code = locator_repl_get_prior_value (&prior_value, &recdes);
 	}
+      if (!LC_IS_FLUSH_OOS_ITEM (obj->operation))
+	{
+	  /* The chunks come before their row, so every chain held now is this row's. Keep them and the heap for a
+	   * refusal: the fixup takes the chains off the transaction, and an insert may turn obj->hfid into a
+	   * partition's. */
+	  row_lob_chains.clear ();
+	  if (repl_tdes != NULL)
+	    {
+	      row_lob_chains = repl_tdes->oos_repl_lob_chains;
+	    }
+	  HFID_COPY (&row_hfid, &obj->hfid);
+	}
       repr_id = NULL_REPRID;
       if (error_code == NO_ERROR && !LC_IS_FLUSH_OOS_ITEM (obj->operation))
 	{
 	  /* An OOS item is checked with the heap row that follows it: an error on an OOS item aborts the whole force
-	   * area (exit_on_error), while an error on the heap row aborts only the row's top operation, the OOS items
-	   * before it included. An OOS file the first OOS item of a heap created stays, empty, as it is created in a
-	   * system operation of its own. */
+	   * area (exit_on_error), while an error on the heap row aborts only the row's top operation, the ordinary OOS
+	   * items before it included; internal LOB chunks are attached to the outer one and are discarded below. An OOS
+	   * file the first OOS item of a heap created stays, empty, as it is created in a system operation of its
+	   * own. */
 	  error_code = locator_repl_check_metadata (thread_p, &obj->class_oid, &key_value, metadata, metadata_length,
 						    &rkey_btid, &repr_id);
 	}
@@ -10871,6 +10936,16 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 
 	  (void) xtran_server_end_topop (thread_p, LOG_RESULT_TOPOP_ABORT, &oneobj_lsa);
 	  row_topop_active = false;
+
+	  if (!row_lob_chains.empty ())
+	    {
+	      repl_tdes->oos_repl_lob_chains.clear ();
+	      error_code = locator_repl_discard_lob_chains (thread_p, &row_hfid, row_lob_chains);
+	      if (error_code != NO_ERROR)
+		{
+		  goto exit_on_error;
+		}
+	    }
 	}
       else if (obj->operation == LC_FLUSH_INSERT_INTERNAL_LOB || !LC_IS_FLUSH_OOS_ITEM (obj->operation))
 	{
