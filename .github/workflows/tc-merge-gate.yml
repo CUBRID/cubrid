@@ -28,7 +28,8 @@
 #   To drop a TC change, delete it from tc/pr-<N>.
 # - close the engine PR to start over. TC Branch Finalize then closes its TC PRs and deletes tc/pr-<N>, and a new
 #   engine PR starts without the TC changes. If you closed engine PR <N>, reopen it: TC Branch Sync then restores
-#   tc/pr-<N> and reopens its TC PRs. On a revert PR, it reverts the merged TC PRs of the reverted PR again instead.
+#   tc/pr-<N> from the closed TC PRs and reopens them. When the title of engine PR <N> starts with 'Revert "', TC
+#   Branch Sync reverts the merged TC PRs of the reverted PR again instead.
 # - edit this file in an engine PR to pass the gate. pull_request_target runs the file of the base branch.
 #
 # Why the sweep never writes a check run: one written through the Checks API lands under whichever workflow
