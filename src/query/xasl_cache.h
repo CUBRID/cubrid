@@ -172,8 +172,8 @@ extern int xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_
 					    XASL_CACHE_ENTRY ** xcache_entry, XASL_CLONE * xclone);
 extern int xcache_clone_fixed_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL_CLONE * xclone);
 extern void xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
-extern char *xcache_alloc_stream (int size);
-extern void xcache_free_stream (char *buffer);
+extern char *xcache_alloc_block (size_t size);
+extern void xcache_free_block (char *block);
 extern int xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_STREAM * stream,
 			  int n_oid, const OID * class_oids, const int *class_locks,
 			  const int *tcards, XASL_CACHE_ENTRY ** xcache_entry);

@@ -65,6 +65,7 @@ namespace lockfree
 
       T *freelist_claim (tran::index tran_index);
       void freelist_retire (tran::index tran_index, T *&entry);
+      void reclaim (tran::index tran_index);
 
       void start_tran (tran::index tran_index);
       void end_tran (tran::index tran_index);
@@ -624,6 +625,23 @@ namespace lockfree
   hashmap<Key, T>::freelist_retire (tran::index tran_index, T *&entry)
   {
     return freelist_retire (get_tran_descriptor (tran_index), entry);
+  }
+
+  template <class Key, class T>
+  void
+  hashmap<Key, T>::reclaim (tran::index tran_index)
+  {
+    tran::descriptor &tdes = get_tran_descriptor (tran_index);
+    if (tdes.is_tran_started ())
+      {
+	// the caller still reads the hash
+	return;
+      }
+    // publish an id over those of the retired entries first, then look for the oldest reader
+    tdes.start_tran_and_increment_id ();
+    tdes.get_table ()->refresh_min_active_tranid ();
+    tdes.reclaim_retired_list ();
+    tdes.end_tran ();
   }
 
   template <class Key, class T>

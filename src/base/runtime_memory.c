@@ -4106,6 +4106,8 @@ struct alignas (16) rtmem_arena
 #endif
 };
 
+static_assert (sizeof (rtmem_run_t) + sizeof (rtmem_arena_t) <= RTMEM_ARENA_HEAD_BYTES, "RTMEM_ARENA_HEAD_BYTES");
+
 /*
  * The pool all arenas share. What its mutex covers is bounded whatever the number of segments: a segment is found by
  * summary bitmaps, one for each length of a run of free units (1, 2, 4, ... 64 at least), two levels deep. Units are given
@@ -4448,31 +4450,6 @@ rtmem_arena_units (size_t bytes)
   return (uint32_t) ((bytes + sizeof (rtmem_run_t) + RTMEM_POOL_UNIT_BYTES - 1) / RTMEM_POOL_UNIT_BYTES);
 }
 
-/*
- * rtmem_arena_create () -
- *   expected_bytes(in): what the object is expected to need; its units are taken from the pool at once
- */
-rtmem_arena_t *
-rtmem_arena_create (size_t expected_bytes)
-{
-  rtmem_arena_t *arena = (rtmem_arena_t *) calloc (1, sizeof (rtmem_arena_t));
-  if (arena == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (rtmem_arena_t));
-      return NULL;
-    }
-  pthread_mutex_init (&arena->mutex, NULL);
-#if !defined (NDEBUG)
-  if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
-    {
-      return arena;
-    }
-#endif
-  (void) rtmem_pool_take (arena, 1,
-			  (uint32_t) ((MAX (expected_bytes, 1) + RTMEM_POOL_UNIT_BYTES - 1) / RTMEM_POOL_UNIT_BYTES));
-  return arena;
-}
-
 /* A block over a segment. */
 static void *
 rtmem_arena_alloc_own (rtmem_arena_t * arena, size_t size)
@@ -4689,6 +4666,37 @@ rtmem_arena_return_unused (rtmem_arena_t * arena)
 }
 
 /*
+ * rtmem_arena_create () -
+ *   expected_bytes(in): what the object is expected to need, RTMEM_ARENA_HEAD_BYTES included; its units are taken
+ *			 from the pool at once
+ */
+rtmem_arena_t *
+rtmem_arena_create (size_t expected_bytes)
+{
+  rtmem_arena_t building = { };	/* the arena is its own first block */
+
+#if !defined (NDEBUG)
+  if (!prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
+#endif
+    {
+      (void) rtmem_pool_take (&building, 1, (uint32_t) ((MAX (expected_bytes, 1) + RTMEM_POOL_UNIT_BYTES - 1)
+							/ RTMEM_POOL_UNIT_BYTES));
+    }
+  rtmem_arena_t *arena = (rtmem_arena_t *) rtmem_arena_get (&building, sizeof (rtmem_arena_t), RTMEM_ALIGN);
+  if (arena == NULL)
+    {
+      rtmem_arena_put_chain (building.spare);
+#if !defined (NDEBUG)
+      free (building.sys_blocks);
+#endif
+      return NULL;
+    }
+  *arena = building;
+  pthread_mutex_init (&arena->mutex, NULL);
+  return arena;
+}
+
+/*
  * rtmem_arena_close () - the object is built and is only read from here on; units that were not used go back
  */
 void
@@ -4699,15 +4707,6 @@ rtmem_arena_close (rtmem_arena_t * arena)
   rtmem_arena_return_unused (arena);
   arena->held += arena->n_units * RTMEM_POOL_UNIT_BYTES + arena->own_bytes;
   rtmem_add_untunable (NULL, (int64_t) arena->held, 0);
-}
-
-/* What an arena of one block of this size holds. */
-size_t
-rtmem_arena_get_block_bytes (size_t size)
-{
-  size = rtmem_align_up (size, 8);
-  return (rtmem_arena_units (size) <= RTMEM_POOL_SEG_UNITS) ? rtmem_arena_units (size) * RTMEM_POOL_UNIT_BYTES
-    : rtmem_align_up (size + sizeof (rtmem_run_t) + sizeof (rtmem_own_map_t), RTMEM_GRANULE_SIZE);
 }
 
 /* What the arena took: whole units and mappings, their unused ends included. */
@@ -4724,23 +4723,26 @@ rtmem_arena_destroy (rtmem_arena_t * arena)
     {
       rtmem_arena_close (arena);	/* the build failed */
     }
+  pthread_mutex_destroy (&arena->mutex);
+  rtmem_add_untunable (NULL, -((int64_t) arena->held), 0);
+
+  rtmem_run_t *runs = arena->runs;	/* the arena goes with its first run */
 #if !defined (NDEBUG)
-  for (size_t i = 0; i < arena->n_sys_blocks; i++)
+  void **sys_blocks = arena->sys_blocks;
+  size_t n_sys_blocks = arena->n_sys_blocks;
+  for (size_t i = 0; i < n_sys_blocks; i++)
     {
-      free (arena->sys_blocks[i]);
+      free (sys_blocks[i]);
     }
-  free (arena->sys_blocks);
-  for (rtmem_run_t * run = arena->runs; run != NULL; run = run->next)
+  free (sys_blocks);
+  for (rtmem_run_t * run = runs; run != NULL; run = run->next)
     {
       memset ((void *) (run + 1), RTMEM_POISON_BYTE,
 	      (run->n_units == 0 ? ((size_t) run->seg << RTMEM_GRANULE_SHIFT) - sizeof (rtmem_own_map_t)
 	       : run->n_units * RTMEM_POOL_UNIT_BYTES) - sizeof (rtmem_run_t));
     }
 #endif
-  rtmem_arena_put_chain (arena->runs);
-  rtmem_add_untunable (NULL, -((int64_t) arena->held), 0);
-  pthread_mutex_destroy (&arena->mutex);
-  free (arena);
+  rtmem_arena_put_chain (runs);
 }
 
 /* ==========================================================================

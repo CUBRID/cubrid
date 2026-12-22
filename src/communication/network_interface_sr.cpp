@@ -6205,7 +6205,7 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	    }
 	  return;
 	}
-      stream.buffer = xcache_alloc_stream (stream.buffer_size);
+      stream.buffer = xcache_alloc_block (stream.buffer_size);
       if (stream.buffer != NULL)
 	{
 	  memcpy (stream.buffer, buffer, stream.buffer_size);
@@ -6233,7 +6233,7 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   error = xqmgr_prepare_query (thread_p, &context, &stream);
   if (stream.buffer)
     {
-      xcache_free_stream (stream.buffer);
+      xcache_free_block (stream.buffer);
       stream.buffer = NULL;
     }
   if (error != NO_ERROR)

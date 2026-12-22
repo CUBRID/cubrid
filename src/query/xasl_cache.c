@@ -350,7 +350,6 @@ static INT32 xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry);
 static INT32 xcache_entry_get_clonesize (XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_entry_add_mem_size (XASL_CACHE_ENTRY * xcache_entry, INT32 size);
 static void xcache_free_deleted_stream (XASL_CACHE_ENTRY * xcache_entry);
-static INT32 xcache_get_stream_memory (const XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_entry_sub_mem_size (XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_stat_entry_deleted (THREAD_ENTRY * thread_p, bool at_cleanup);
 static void xcache_stats_slots_alloc (void);
@@ -720,26 +719,29 @@ xcache_entry_init (void *entry)
 }
 
 #if defined (SERVER_MODE)
-/* In front of a stream in the plan pool. */
-struct alignas (16) xcache_stream_head
+/* In front of a block in the plan pool. */
+struct alignas (16) xcache_block_head
 {
   rtmem_arena_t *arena;
 };
 #endif /* SERVER_MODE */
 
 /*
- * xcache_alloc_stream () - memory for an XASL stream that may stay in the cache: on the server it is of the plan pool
+ * xcache_alloc_block () - memory for what a cached plan keeps beside its clones: on the server it is of the plan pool
  */
 char *
-xcache_alloc_stream (int size)
+xcache_alloc_block (size_t size)
 {
 #if defined (SERVER_MODE)
-  rtmem_arena_t *arena = rtmem_arena_create (size + sizeof (xcache_stream_head));
+  size_t block_size = size + sizeof (xcache_block_head);
+  /* a block over an extent of the pool gets a mapping of its own */
+  rtmem_arena_t *arena =
+    rtmem_arena_create ((block_size <= RTMEM_ARENA_MAX_POOL_BLOCK) ? RTMEM_ARENA_HEAD_BYTES + block_size : 0);
   if (arena == NULL)
     {
       return NULL;
     }
-  xcache_stream_head *head = (xcache_stream_head *) rtmem_arena_alloc (arena, size + sizeof (xcache_stream_head), 16);
+  xcache_block_head *head = (xcache_block_head *) rtmem_arena_alloc (arena, block_size, 16);
   if (head == NULL)
     {
       rtmem_arena_destroy (arena);
@@ -749,25 +751,36 @@ xcache_alloc_stream (int size)
   head->arena = arena;
   return (char *) (head + 1);
 #else /* !SERVER_MODE */
-  char *buffer = (char *) malloc (size);
-  if (buffer == NULL)
+  char *block = (char *) malloc (size);
+  if (block == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
     }
-  return buffer;
+  return block;
 #endif /* !SERVER_MODE */
 }
 
 void
-xcache_free_stream (char *buffer)
+xcache_free_block (char *block)
 {
 #if defined (SERVER_MODE)
-  if (buffer != NULL)
+  if (block != NULL)
     {
-      rtmem_arena_destroy (((xcache_stream_head *) buffer - 1)->arena);
+      rtmem_arena_destroy (((xcache_block_head *) block - 1)->arena);
     }
 #else /* !SERVER_MODE */
-  free (buffer);
+  free (block);
+#endif /* !SERVER_MODE */
+}
+
+/* What a block took from the pool. */
+static INT32
+xcache_get_block_memory (const char *block, size_t size)
+{
+#if defined (SERVER_MODE)
+  return (INT32) rtmem_arena_get_held_bytes (((const xcache_block_head *) block - 1)->arena);
+#else /* !SERVER_MODE */
+  return (INT32) size;
 #endif /* !SERVER_MODE */
 }
 
@@ -784,7 +797,7 @@ xcache_free_deleted_stream (XASL_CACHE_ENTRY * xcache_entry)
   char *buffer = xcache_entry->stream.buffer;
 
   xcache_entry->stream.buffer = NULL;
-  xcache_free_stream (buffer);
+  xcache_free_block (buffer);
 }
 
 /*
@@ -869,15 +882,10 @@ xcache_entry_uninit (void *entry)
 		  XCACHE_LOG_ENTRY_TEXT ("xasl cache entry") XCACHE_LOG_TRAN_TEXT,
 		  XCACHE_LOG_ENTRY_ARGS (xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
 
-      if (xcache_entry->related_objects != NULL)
-	{
-	  free_and_init (xcache_entry->related_objects);
-	}
-
-      if (xcache_entry->sql_info.sql_hash_text != NULL)
-	{
-	  free_and_init (xcache_entry->sql_info.sql_hash_text);
-	}
+      /* the texts and the related objects are one block */
+      xcache_free_block (xcache_entry->sql_info.sql_hash_text);
+      xcache_entry->sql_info.sql_hash_text = NULL;
+      xcache_entry->related_objects = NULL;
 
       XASL_ID_SET_NULL (&xcache_entry->xasl_id);
 
@@ -901,7 +909,7 @@ xcache_entry_uninit (void *entry)
 	}
       if (xcache_entry->stream.buffer != NULL)
 	{
-	  xcache_free_stream (xcache_entry->stream.buffer);
+	  xcache_free_block (xcache_entry->stream.buffer);
 	  xcache_entry->stream.buffer = NULL;
 	}
     }
@@ -1690,6 +1698,7 @@ xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  return;
 	}
+      xcache_Hashmap.reclaim (thread_p);
     }
 }
 
@@ -1897,7 +1906,7 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
   char *sql_user_text = NULL;
   char *sql_plan_text = NULL;
   struct timeval time_stored;
-  size_t sql_hash_text_len = 0, sql_user_text_len = 0, sql_plan_text_len = 0;
+  size_t sql_hash_text_len = 0, sql_user_text_len = 0, sql_plan_text_len = 0, texts_len = 0;
   char *strbuf = NULL;
   assert (xcache_entry != NULL && *xcache_entry == NULL);
   assert (stream != NULL);
@@ -1915,18 +1924,45 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 
   XCACHE_STAT_INC (thread_p, inserts);
 
-  /* Allocate XASL cache entry data. */
+  /* Allocate XASL cache entry data: the texts, then the related objects. */
+  sql_hash_text_len = strlen (context->sql_hash_text) + 1;
+  if (context->sql_user_text != NULL)
+    {
+      sql_user_text_len = strlen (context->sql_user_text) + 1;
+    }
+  if (context->sql_plan_text != NULL)
+    {
+      sql_plan_text_len = strlen (context->sql_plan_text) + 1;
+    }
+  texts_len = DB_ALIGN (sql_hash_text_len + sql_user_text_len + sql_plan_text_len, MAX_ALIGNMENT);
+  strbuf = xcache_alloc_block (texts_len + n_oid * sizeof (XCACHE_RELATED_OBJECT));
+  if (strbuf == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      goto error;
+    }
+
+  memcpy (strbuf, context->sql_hash_text, sql_hash_text_len);
+  sql_hash_text = strbuf;
+  strbuf += sql_hash_text_len;
+
+  if (sql_user_text_len > 0)
+    {
+      memcpy (strbuf, context->sql_user_text, sql_user_text_len);
+      sql_user_text = strbuf;
+      strbuf += sql_user_text_len;
+    }
+
+  if (sql_plan_text_len > 0)
+    {
+      memcpy (strbuf, context->sql_plan_text, sql_plan_text_len);
+      sql_plan_text = strbuf;
+    }
+
   if (n_oid > 0)
     {
       int index;
-      related_objects = (XCACHE_RELATED_OBJECT *) malloc (n_oid * sizeof (XCACHE_RELATED_OBJECT));
-      if (related_objects == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  n_oid * sizeof (XCACHE_RELATED_OBJECT));
-	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto error;
-	}
+      related_objects = (XCACHE_RELATED_OBJECT *) (sql_hash_text + texts_len);
       for (index = 0; index < n_oid; index++)
 	{
 	  related_objects[index].oid = class_oids[index];
@@ -1946,41 +1982,6 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 		}
 	    }
 	}
-    }
-
-  sql_hash_text_len = strlen (context->sql_hash_text) + 1;
-  if (context->sql_user_text != NULL)
-    {
-      sql_user_text_len = strlen (context->sql_user_text) + 1;
-    }
-  if (context->sql_plan_text != NULL)
-    {
-      sql_plan_text_len = strlen (context->sql_plan_text) + 1;
-    }
-  strbuf = (char *) malloc (sql_hash_text_len + sql_user_text_len + sql_plan_text_len);
-  if (strbuf == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      sql_hash_text_len + sql_user_text_len + sql_plan_text_len);
-      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
-      goto error;
-    }
-
-  memcpy (strbuf, context->sql_hash_text, sql_hash_text_len);
-  sql_hash_text = strbuf;
-  strbuf += sql_hash_text_len;
-
-  if (sql_user_text_len > 0)
-    {
-      memcpy (strbuf, context->sql_user_text, sql_user_text_len);
-      sql_user_text = strbuf;
-      strbuf += sql_user_text_len;
-    }
-
-  if (sql_plan_text_len > 0)
-    {
-      memcpy (strbuf, context->sql_plan_text, sql_plan_text_len);
-      sql_plan_text = strbuf;
     }
 
   /* save stored time */
@@ -2196,15 +2197,8 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
   if (!inserted)
     {
       /* Free allocated resources. */
-      if (related_objects)
-	{
-	  free (related_objects);
-	}
-      if (sql_hash_text)
-	{
-	  free (sql_hash_text);
-	}
-      xcache_free_stream (stream->buffer);
+      xcache_free_block (sql_hash_text);
+      xcache_free_block (stream->buffer);
       stream->buffer = NULL;
     }
   else
@@ -2231,6 +2225,9 @@ error:
       (void) xcache_entry_mark_deleted (thread_p, *xcache_entry);
       xcache_unfix (thread_p, *xcache_entry);
       *xcache_entry = NULL;
+      /* its memory goes with it */
+      sql_hash_text = NULL;
+      stream->buffer = NULL;
     }
   if (to_be_recompiled)
     {
@@ -2243,14 +2240,7 @@ error:
       while (!XCACHE_ATOMIC_CAS_CACHE_FLAG (&to_be_recompiled->xasl_id, cache_flag, new_cache_flag));
       xcache_unfix (thread_p, to_be_recompiled);
     }
-  if (related_objects)
-    {
-      free (related_objects);
-    }
-  if (sql_hash_text)
-    {
-      free (sql_hash_text);
-    }
+  xcache_free_block (sql_hash_text);
   return error_code;
 }
 
@@ -2397,53 +2387,28 @@ xcache_invalidate_entries (THREAD_ENTRY * thread_p, bool (*invalidate_check) (XA
 	}
       n_delete_xids = 0;
     }
+  xcache_Hashmap.reclaim (thread_p);
 
 #undef XCACHE_DELETE_XIDS_SIZE
 }
 
-/* What the stream takes; computed from its size, for the stream of a deleted entry may be gone. */
-static INT32
-xcache_get_stream_memory (const XASL_CACHE_ENTRY * xcache_entry)
-{
-#if defined (SERVER_MODE)
-  return (INT32) rtmem_arena_get_block_bytes (xcache_entry->stream.buffer_size + sizeof (xcache_stream_head));
-#else /* !SERVER_MODE */
-  return xcache_entry->stream.buffer_size;
-#endif /* !SERVER_MODE */
-}
-
 /*
- * xcache_entry_get_entrysize () - Get the size of the XASL cache entry.
+ * xcache_entry_get_entrysize () - Get the size of an XASL cache entry that is being inserted, without its clones.
  *
- * return	     : Size of the XASL cache entry.
+ * return	     : Size of the XASL cache entry; from the insert on mem_size has it.
  * xcache_entry (in) : XASL cache entry.
  */
 static INT32
 xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry)
 {
-  INT32 entry_size = 0;
-  entry_size += sizeof (XASL_CACHE_ENTRY);
-  entry_size += sizeof (XCACHE_RELATED_OBJECT) * xcache_entry->n_related_objects;
-  /* clone size */
-  entry_size += sizeof (XASL_CLONE) * (xcache_entry->cache_clones_capacity);
-  /* xasl stream size */
-  entry_size += sizeof (XASL_ID);
-  entry_size += sizeof (XASL_NODE_HEADER);
-  entry_size += xcache_get_stream_memory (xcache_entry);
-  /* sql info size */
-  if (xcache_entry->sql_info.sql_hash_text)
-    {
-      entry_size += strlen (xcache_entry->sql_info.sql_hash_text) + 1;
-    }
-  if (xcache_entry->sql_info.sql_user_text)
-    {
-      entry_size += strlen (xcache_entry->sql_info.sql_user_text) + 1;
-    }
-  if (xcache_entry->sql_info.sql_plan_text)
-    {
-      entry_size += strlen (xcache_entry->sql_info.sql_plan_text) + 1;
-    }
-  return entry_size;
+  const EXECUTION_INFO *info = &xcache_entry->sql_info;
+  size_t texts_size = strlen (info->sql_hash_text) + (info->sql_user_text != NULL ? strlen (info->sql_user_text) : 0)
+    + (info->sql_plan_text != NULL ? strlen (info->sql_plan_text) : 0);
+
+  return (INT32) (sizeof (XASL_CACHE_ENTRY) + sizeof (XASL_CLONE) * xcache_entry->cache_clones_capacity)
+    + xcache_get_block_memory (xcache_entry->stream.buffer, xcache_entry->stream.buffer_size)
+    + xcache_get_block_memory (info->sql_hash_text,
+			       texts_size + sizeof (XCACHE_RELATED_OBJECT) * xcache_entry->n_related_objects);
 }
 
 /*
@@ -2878,7 +2843,7 @@ xcache_dump (THREAD_ENTRY * thread_p, FILE * fp)
 	       xcache_entry->xasl_id.time_stored.sec, xcache_entry->xasl_id.time_stored.usec);
       fprintf (fp, "            } \n");
       /* TODO :: Memory Usage */
-      entry_byte = xcache_entry_get_entrysize (xcache_entry);
+      entry_byte = xcache_entry->mem_size;
       entry_percent = (double) entry_byte / (xcache_Hard_limit) * 100.0;
       clone_byte = xcache_entry_get_clonesize (xcache_entry);
       clone_percent = (double) clone_byte / (xcache_Hard_limit) * 100.0;
@@ -3149,7 +3114,7 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       /* Collect candidates for cleanup. */
       while ((xcache_entry = iter.iterate ()) != NULL && memory_deleted < cleanup_memory)
 	{
-	  memory_deleted += xcache_entry_get_entrysize (xcache_entry) + xcache_entry_get_clonesize (xcache_entry);
+	  memory_deleted += xcache_entry->mem_size + xcache_entry_get_clonesize (xcache_entry);
 	  cleanup_count++;
 	}
       /* the first loop may stop early with the iterator transaction open */
@@ -3306,6 +3271,8 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
 	  xcache_Cleanup_bh->max_capacity = save_max_capacity;
 	}
     }
+
+  xcache_Hashmap.reclaim (thread_p);
 
   xcache_log ("cleanup finished: entries = %d, memory = %d \n"
 	      XCACHE_LOG_TRAN_TEXT, xcache_Entry_count, xcache_Memory_usage_cache, XCACHE_LOG_TRAN_ARGS (thread_p));
