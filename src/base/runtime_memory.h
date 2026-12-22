@@ -157,6 +157,9 @@ extern void rtmem_set_pressure_mode (bool under_pressure);
 extern bool rtmem_is_under_pressure (void);
 extern void rtmem_check_pressure_hook (void);
 extern void rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc);
+extern void rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes);
+extern bool rtmem_is_growth_slowed (int tran_index, uint32_t session_id);
+extern bool rtmem_must_refuse (const rtmem_query_account_t * acc);
 extern void rtmem_periodic_check (void);
 
 /* Bytes the allocator holds by use (memory monitor) */

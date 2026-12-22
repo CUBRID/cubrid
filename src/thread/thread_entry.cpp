@@ -114,6 +114,7 @@ namespace cubthread
     , shutdown (false)
     , check_interrupt (true)
     , wait_msecs_override (LK_WAIT_NOT_OVERRIDDEN)
+    , growth_debt_msecs (0)
     , wait_for_latch_promote (false)
     , next_wait_thrd (NULL)
     , lockwait (NULL)

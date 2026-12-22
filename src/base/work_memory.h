@@ -31,6 +31,9 @@
 #include <stdbool.h>
 
 #include "runtime_memory.h"
+#if defined (SERVER_MODE)
+#include "thread_entry.hpp"
+#endif
 
 typedef enum workmem_policy
 {
@@ -75,5 +78,16 @@ extern void workmem_area_release (workmem_area_t * area);
 /* Tunable buffer alloc/free backed by thread runtime segment pool (no double-count into untunable). */
 extern void *workmem_buf_alloc (workmem_area_t * area, size_t size);
 extern void workmem_buf_free (workmem_area_t * area, void *ptr, size_t size);
+
+#if defined (SERVER_MODE)
+extern void workmem_pay_growth_debt (THREAD_ENTRY * thread_p);
+/* For the places where a query has let its page go: the next page of a scan, a run or a partition written. */
+#define WORKMEM_HAS_GROWTH_DEBT(thread_p) ((thread_p) != NULL && (thread_p)->growth_debt_msecs > 0)
+#define WORKMEM_PAY_GROWTH_DEBT(thread_p) \
+  do { if (WORKMEM_HAS_GROWTH_DEBT (thread_p)) workmem_pay_growth_debt (thread_p); } while (0)
+#else
+#define WORKMEM_HAS_GROWTH_DEBT(thread_p) false
+#define WORKMEM_PAY_GROWTH_DEBT(thread_p)
+#endif
 
 #endif /* _WORK_MEMORY_H_ */

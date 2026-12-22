@@ -258,6 +258,19 @@ namespace cubsync
       }
   }
 
+  bool
+  critical_section_tracker::is_any_entered (void) const
+  {
+    for (int cs_index = 0; cs_index < CRITICAL_SECTION_COUNT; cs_index++)
+      {
+	if (m_cstrack_array[cs_index].m_enter_count > 0)
+	  {
+	    return true;
+	  }
+      }
+    return false;
+  }
+
   void
   critical_section_tracker::clear_all (void)
   {

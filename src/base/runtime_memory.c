@@ -43,6 +43,7 @@
 #if defined (SERVER_MODE)
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"	/* for thread_get_thread_entry_info */
+#include "log_impl.h"		/* for logtb_is_current_active */
 #else
 extern unsigned int db_on_server;
 extern UINTPTR private_heap_id;
@@ -447,6 +448,15 @@ rtmem_check_pressure_fast_account (rtmem_query_account_t * caller_acc)
       return;
     }
   rtmem_check_pressure_hook_account (caller_acc);
+}
+
+static inline void
+rtmem_check_growth_fast (rtmem_query_account_t * caller_acc, size_t grown_bytes)
+{
+  if (__builtin_expect (__atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_RELAXED) != 0, 0))
+    {
+      rtmem_check_growth (caller_acc, grown_bytes);
+    }
 }
 
 static inline void
@@ -1421,6 +1431,7 @@ typedef struct rtmem_scan_session
   uint32_t earliest_abort_since;
   uint8_t key_kind;		/* 0 = session_id, 1 = tran_index, 2 = acc ptr */
   uint8_t caller_match;
+  int64_t marked_bytes;		/* what the session held when it was marked */
   uint8_t already_killed;
   uint8_t eligible;
   uint8_t detached;
@@ -1657,6 +1668,11 @@ rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
 	    {
 	      sess[idx].caller_match = 1U;
 	    }
+	  if (acc->abort_since_sec != 0U)
+	    {
+	      sess[idx].marked_bytes =
+		MAX (sess[idx].marked_bytes, ((int64_t) (acc_flags >> RTMEM_ACC_ABORT_KIB_SHIFT)) * 1024);
+	    }
 	  if ((acc_flags & RTMEM_ACC_FLAG_KILLED) != 0U)
 	    {
 	      sess[idx].already_killed = 1U;
@@ -1742,7 +1758,8 @@ rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
       session_start[i] = newly_marked ? now_sec : sess[i].earliest_abort_since;
       uint32_t elapsed = newly_marked ? 0U : (now_sec - session_start[i]);
       bool self_over = (sess[i].untunable + sess[i].tunable) > (int64_t) limit;
-      bool alloc_while_marked = (sess[i].caller_match != 0U && !newly_marked);
+      bool alloc_while_marked = (sess[i].caller_match != 0U && !newly_marked
+				 && sess[i].untunable + sess[i].tunable >= sess[i].marked_bytes);
       if (!newly_marked && kill_enabled && elapsed >= RTMEM_KILL_GRACE_SECONDS)
 	{
 	  rtmem_pending_kill_t pk = { sess[i].tran_index, sess[i].session_id };
@@ -1814,7 +1831,10 @@ rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
 		}
 	      if ((rb >> 32) > 0ULL && (__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_SESSION) == 0U)
 		{
-		  rtmem_account_set_abort_bytes (acc, sess[idx].untunable + sess[idx].tunable);
+		  if (want_interrupt[idx] || sess[idx].marked_bytes == 0)
+		    {
+		      rtmem_account_set_abort_bytes (acc, sess[idx].untunable + sess[idx].tunable);
+		    }
 		  if (want_interrupt[idx])
 		    {
 		      uint32_t prev = __atomic_exchange_n (&acc->abort_req, RTMEM_ABORT_INTERRUPT, __ATOMIC_ACQ_REL);
@@ -1874,8 +1894,98 @@ rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
     }
 }
 
+/* From 3/4 of the limit a thread gives back the free memory it keeps; from 9/10 it is slowed when it grows. */
+#define RTMEM_GIVE_BACK_FROM(limit)	((limit) / 4 * 3)
+#define RTMEM_SLOW_FROM(limit)		((limit) / 10 * 9)
+#define RTMEM_GIVE_BACK_BYTES		((size_t) 1024U * 1024U)
+#define RTMEM_MAX_SLEEP_MSECS		1000
+
+static bool
+rtmem_is_near_limit (void)
+{
+  int64_t limit = (int64_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_RELAXED);
+  int64_t u, f;
+  if (limit == 0)
+    {
+      return false;
+    }
+  rtmem_sum_stats (&u, &f);
+  int64_t t = __atomic_load_n (&g_rtmem_tunable.v, __ATOMIC_RELAXED);
+  return MAX (u, 0) + MAX (t, 0) + MAX (f, 0) > RTMEM_GIVE_BACK_FROM (limit);
+}
+
+/*
+ * rtmem_note_growth () - write down how long the thread has to sleep for grown_bytes of new memory
+ *
+ * Between the mark on the largest statements and their end the others go on growing, and nothing would hold them back. The
+ * thread holds a page nearly always when it takes memory, so it does not sleep here but where it has let the page go:
+ * workmem_pay_growth_debt ().
+ */
+static void
+rtmem_note_growth (size_t grown_bytes, int64_t total, int64_t limit)
+{
+#if defined (SERVER_MODE)
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  if (thread_p == NULL)
+    {
+      return;
+    }
+  /* the bytes a thread may take in a second: 1%, 0.5%, 0.1%, 0.05%, 0.025% of the limit */
+  int64_t percent = total / MAX (limit / 100, 1);
+  int64_t part = (percent < 95) ? 100 : (percent < 100) ? 200 : (percent < 110) ? 1000 : (percent < 120) ? 2000 : 4000;
+  int64_t msecs = (int64_t) grown_bytes * 1000 / MAX (limit / part, 1);
+  thread_p->growth_debt_msecs = (int) MIN (msecs + thread_p->growth_debt_msecs, RTMEM_MAX_SLEEP_MSECS);
+#endif
+}
+
+/* Whether a session that may be stopped for the limit is slowed now when it grows. */
+bool
+rtmem_is_growth_slowed (int tran_index, uint32_t session_id)
+{
+  int64_t limit = (int64_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
+  if (limit == 0)
+    {
+      return false;
+    }
+  int64_t u, f;
+  rtmem_sum_stats (&u, &f);
+  int64_t t = __atomic_load_n (&g_rtmem_tunable.v, __ATOMIC_RELAXED);
+  if (MAX (u, 0) + MAX (t, 0) + MAX (f, 0) <= RTMEM_SLOW_FROM (limit))
+    {
+      return false;
+    }
+  rtmem_tran_eligible_cb_t eligible_cb = __atomic_load_n (&g_rtmem_eligible_cb, __ATOMIC_ACQUIRE);
+  return eligible_cb == NULL || eligible_cb (tran_index, session_id);
+}
+
+/* Whether the memory just taken for this account must go back and the statement end with an error here. A rollback and work
+ * that may not be interrupted get their memory. */
+bool
+rtmem_must_refuse (const rtmem_query_account_t * acc)
+{
+  if (__builtin_expect (!rtmem_account_is_aborted (acc), 1))
+    {
+      return false;
+    }
+#if defined (SERVER_MODE)
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  return thread_p != NULL && thread_p->check_interrupt && logtb_is_current_active (thread_p);
+#else
+  return false;
+#endif
+}
+
 void
 rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc)
+{
+  rtmem_check_growth (caller_acc, 0);
+}
+
+/*
+ * rtmem_check_growth () - look at the limit after caller_acc took grown_bytes of new memory (0: only look)
+ */
+void
+rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes)
 {
   size_t limit = (size_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
   if (__builtin_expect (limit == 0, 1))
@@ -1890,6 +2000,11 @@ rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc)
   int64_t active = ((u > 0) ? u : 0) + ((t > 0) ? t : 0);
   int64_t freeable = (f > 0) ? f : 0;
   int64_t total = active + freeable;
+
+  if (grown_bytes > 0 && caller_acc != NULL && total > RTMEM_SLOW_FROM ((int64_t) limit))
+    {
+      rtmem_note_growth (grown_bytes, total, (int64_t) limit);
+    }
 
   if (__builtin_expect (total <= (int64_t) limit, 1))
     {
@@ -2633,7 +2748,11 @@ rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next
       /* Reusing already-resident granules leaves total (untunable + tunable + freeable) unchanged. */
       if (reused_resident < need || rtmem_under_pressure_fast ())
 	{
-	  rtmem_check_pressure_fast_account (account);
+	  rtmem_check_growth_fast (account, (size_t) (need - reused_resident) << RTMEM_GRANULE_SHIFT);
+	}
+      if (*freeable_bytes_p > RTMEM_GIVE_BACK_BYTES && rtmem_is_near_limit ())
+	{
+	  rtmem_trim_segments (seg_head, freeable_bytes_p, 0, true, stripe);
 	}
     }
 
@@ -3281,6 +3400,13 @@ rtmem_heap_bind_account (UINTPTR heap_id, rtmem_query_account_t * account)
     }
   rtmem_account_bind_ref (account);
   heap->account = account;
+#if defined (SERVER_MODE)
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  if (thread_p != NULL)
+    {
+      thread_p->growth_debt_msecs = 0;	/* the next statement does not sleep for this one */
+    }
+#endif
   rtmem_account_unbind_unref (old);
 }
 
@@ -3330,9 +3456,16 @@ rtmem_heap_alloc_slow (rtmem_heap_t * heap, size_t size, size_t req_chunk)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 	  return NULL;
 	}
+      rtmem_check_growth_fast (heap->account, meta->size);
+      if (__builtin_expect (rtmem_must_refuse (heap->account), 0))
+	{
+	  rtmem_free_direct_extent (meta, &heap->direct_head, &heap->untunable_bytes, heap->account,
+				    (size_t) heap->stripe);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  return NULL;
+	}
       heap->live_chunks++;
       heap->live_bytes += meta->size;
-      rtmem_check_pressure_fast_account (heap->account);
       return meta->base;
     }
 
@@ -4100,9 +4233,16 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 	  return NULL;
 	}
+      rtmem_check_growth_fast (qctx->account, meta->size);
+      if (__builtin_expect (rtmem_must_refuse (qctx->account), 0))
+	{
+	  rtmem_free_direct_extent (meta, &shard->direct_head, &shard->mapped_bytes, qctx->account,
+				    rtmem_heap_stripe (cur_heap));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  return NULL;
+	}
       shard->local_live_chunks++;
       shard->local_live_bytes += meta->size;
-      rtmem_check_pressure_fast_account (qctx->account);
       return meta->base;
     }
 
@@ -4121,9 +4261,16 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 	  return NULL;
 	}
+      rtmem_check_growth_fast (qctx->account, meta->size);
+      if (__builtin_expect (rtmem_must_refuse (qctx->account), 0))
+	{
+	  rtmem_free_direct_extent (meta, &shard->direct_head, &shard->mapped_bytes, qctx->account,
+				    rtmem_heap_stripe (cur_heap));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  return NULL;
+	}
       shard->local_live_chunks++;
       shard->local_live_bytes += meta->size;
-      rtmem_check_pressure_fast_account (qctx->account);
       return meta->base;
     }
 
@@ -4150,6 +4297,13 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
 	  shard->extents_head->prev = meta;
 	}
       shard->extents_head = meta;
+      if (__builtin_expect (rtmem_must_refuse (qctx->account), 0))
+	{
+	  rtmem_return_extent (meta, &shard->extents_head, &shard->segments_head, &shard->freeable_bytes,
+			       &shard->mapped_bytes, qctx->account, 0, true, NULL);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  return NULL;
+	}
 
       rtmem_extent_init_chunks (&shard->fl, meta->base, meta->size);
       hdr = rtmem_fl_alloc (&shard->fl, req_chunk, &taken);

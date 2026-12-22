@@ -294,6 +294,8 @@ namespace cubthread
 				 * logtb_set_thread_wait_msecs () and restores it before it ends; the constructor and
 				 * entry_manager (recycle_context, retire_context) reset it. see
 				 * logtb_set_thread_wait_msecs () for why this lives here and not in LOG_TDES. */
+      int growth_debt_msecs;	/* how long the thread has to sleep for the memory it took near the runtime memory limit:
+				 * workmem_pay_growth_debt () */
       bool wait_for_latch_promote;	/* this thread is waiting for latch promotion */
       entry *next_wait_thrd;
 

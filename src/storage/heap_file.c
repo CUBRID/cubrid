@@ -85,6 +85,7 @@
 #include "dbtype.h"
 #include "internal_lob_marker.h"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
+#include "work_memory.h"
 #if defined (SERVER_MODE)
 #include "thread_daemon.hpp"
 #include "thread_looper.hpp"
@@ -3471,6 +3472,7 @@ heap_page_list_fix_next (THREAD_ENTRY * thread_p, const HFID * hfid, const FILE_
 	{
 	  pgbuf_ordered_unfix (thread_p, watcher);
 	}
+      WORKMEM_PAY_GROWTH_DEBT (thread_p);
 
       error_code = pgbuf_ordered_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, watcher);
       if (watcher->pgptr == NULL)

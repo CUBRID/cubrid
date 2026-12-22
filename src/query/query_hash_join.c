@@ -1519,6 +1519,7 @@ hjoin_spill_store_flush_slot (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, H
 
   if (flushed_tuples > 0)
     {
+      WORKMEM_PAY_GROWTH_DEBT (thread_p);
       err = hjoin_spill_store_ensure_tfile (thread_p, st);
       if (err == NO_ERROR)
 	{

@@ -38,6 +38,13 @@
 #include "storage_common.h"
 #include "error_manager.h"
 #include "xasl_cache.h"
+#if defined (SERVER_MODE)
+#include "connection_defs.h"
+#include "critical_section_tracker.hpp"
+#include "log_impl.h"
+#include "page_buffer.h"
+#include "thread_manager.hpp"	// for thread_sleep
+#endif
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -76,6 +83,10 @@ struct alignas (64) wm_bound_line
 };
 
 static wm_bound_line g_wm_bound = { 256ULL * 1024ULL * 1024ULL, 0, 0 };
+
+/* How often and how long threads slept for the memory they took near the limit. */
+static uint64_t g_wm_sleeps = 0;
+static uint64_t g_wm_slept_msecs = 0;
 
 static size_t
 workmem_detect_available_ram (void)
@@ -268,6 +279,11 @@ workmem_initialize (void)
 void
 workmem_finalize (void)
 {
+  if (g_wm_sleeps > 0 && er_is_initialized ())
+    {
+      _er_log_debug (ARG_FILE_LINE, "runtime memory was near its limit: growth slowed %llu times, %llu ms in all\n",
+		     (unsigned long long) g_wm_sleeps, (unsigned long long) g_wm_slept_msecs);
+    }
   __atomic_store_n (&g_wm_cfg.initialized, false, __ATOMIC_RELEASE);
   rtmem_set_pressure_mode (false);
   rtmem_set_untunable_cb (NULL);
@@ -288,6 +304,10 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
     {
       return op_max_bytes;
     }
+#if defined (SERVER_MODE)
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  WORKMEM_PAY_GROWTH_DEBT (thread_p);
+#endif
   memset (area, 0, sizeof (workmem_area_t));
   if (op_max_bytes < floor_bytes)
     {
@@ -420,7 +440,7 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
 	      || (delta < 0
 		  && (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)))
 	    {
-	      rtmem_check_pressure_hook_account ((delta > 0) ? area->account : NULL);
+	      rtmem_check_growth ((delta > 0) ? area->account : NULL, (delta > 0) ? (size_t) delta : 0);
 	    }
 	}
       cur_grant = workmem_area_check_grant (area);
@@ -472,7 +492,8 @@ workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
 	  || (actual_delta < 0
 	      && (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)))
 	{
-	  rtmem_check_pressure_hook_account ((actual_delta > 0) ? area->account : NULL);
+	  rtmem_check_growth ((actual_delta > 0) ? area->account : NULL,
+			      (actual_delta > 0) ? (size_t) actual_delta : 0);
 	}
     }
 }
@@ -567,6 +588,12 @@ workmem_buf_alloc (workmem_area_t * area, size_t size)
       area->fixed_grant = true;
     }
   (void) workmem_area_add_used (area, (int64_t) size);
+  if (area != NULL && area->registered && rtmem_must_refuse (area->account))
+    {
+      workmem_buf_free (area, ptr, size);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+      return NULL;
+    }
   return ptr;
 }
 
@@ -589,3 +616,45 @@ workmem_buf_free (workmem_area_t * area, void *ptr, size_t size)
       rtmem_workbuf_free (ptr, size);
     }
 }
+
+#if defined (SERVER_MODE)
+#define WORKMEM_MIN_SLEEP_MSECS		10
+
+/*
+ * workmem_pay_growth_debt () - sleep for the memory the thread took while the server was near its limit
+ *
+ * Called where a query holds no critical section and no mutex. If it holds a page another thread may wait for, the debt
+ * stays for the next place. The sleep is cut into short pieces, so that an interrupt or a kill ends it at once; it ends too
+ * when the memory of the server is no longer near the limit.
+ */
+void
+workmem_pay_growth_debt (THREAD_ENTRY * thread_p)
+{
+  if (thread_p->growth_debt_msecs < WORKMEM_MIN_SLEEP_MSECS || !pgbuf_has_only_own_new_pages (thread_p))
+    {
+      return;
+    }
+  assert (!thread_p->get_csect_tracker ().is_any_entered ());
+
+  int msecs = thread_p->growth_debt_msecs;
+  thread_p->growth_debt_msecs = 0;
+  if (!thread_p->check_interrupt || !logtb_is_current_active (thread_p))
+    {
+      return;
+    }
+  uint32_t session_id = (thread_p->conn_entry != NULL) ? thread_p->conn_entry->session_id : DB_EMPTY_SESSION;
+  int left = msecs;
+  bool dummy;
+  while (left > 0 && rtmem_is_growth_slowed (thread_p->tran_index, session_id)
+	 && !logtb_is_interrupted_tran (thread_p, false, &dummy, thread_p->tran_index))
+    {
+      thread_sleep (WORKMEM_MIN_SLEEP_MSECS);
+      left -= WORKMEM_MIN_SLEEP_MSECS;
+    }
+  if (left < msecs)
+    {
+      __atomic_fetch_add (&g_wm_sleeps, 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add (&g_wm_slept_msecs, (uint64_t) (msecs - left), __ATOMIC_RELAXED);
+    }
+}
+#endif

@@ -5092,6 +5092,8 @@ sort_run_flush (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, int out_file, 
       sort_param->ovc_tree = true;
     }
 
+  WORKMEM_PAY_GROWTH_DEBT (thread_p);
+
   /* Make sure the the temp file indexed by out_file has been created; if not, create it now. */
   if (sort_param->temp[out_file].volid == NULL_VOLID)
     {
