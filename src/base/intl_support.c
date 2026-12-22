@@ -2976,7 +2976,10 @@ intl_identifier_lower_string_size (const char *src)
 		int lower_cnt;
 		unsigned int *lower_cp = &(alphabet->lower_cp[cp * alphabet->lower_multiplier]);
 
-		for (lower_cnt = 0; lower_cnt < alphabet->lower_multiplier && *lower_cp != 0; lower_cnt++, lower_cp++)
+		/* intl_char_tolower_utf8 () always writes the first code point, even when it is 0 (an overlong
+		 * sequence such as C0 80 decodes to 0), so count it the same way: one byte at least */
+		for (lower_cnt = 0; lower_cnt < alphabet->lower_multiplier && (lower_cnt == 0 || *lower_cp != 0);
+		     lower_cnt++, lower_cp++)
 		  {
 		    src_lower_size += intl_cp_to_utf8 (*lower_cp, lower);
 		  }
@@ -3116,7 +3119,10 @@ intl_identifier_upper_string_size (const char *src)
 		int upper_cnt;
 		unsigned int *upper_cp = &(alphabet->upper_cp[cp * alphabet->upper_multiplier]);
 
-		for (upper_cnt = 0; upper_cnt < alphabet->upper_multiplier && *upper_cp != 0; upper_cnt++, upper_cp++)
+		/* intl_char_toupper_utf8 () always writes the first code point, even when it is 0 (an overlong
+		 * sequence such as C0 80 decodes to 0), so count it the same way: one byte at least */
+		for (upper_cnt = 0; upper_cnt < alphabet->upper_multiplier && (upper_cnt == 0 || *upper_cp != 0);
+		     upper_cnt++, upper_cp++)
 		  {
 		    src_upper_size += intl_cp_to_utf8 (*upper_cp, upper);
 		  }
