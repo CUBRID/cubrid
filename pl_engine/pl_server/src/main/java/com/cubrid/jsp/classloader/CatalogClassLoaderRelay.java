@@ -150,6 +150,20 @@ public class CatalogClassLoaderRelay extends ClassLoader {
         }
     }
 
+    // Called when the initialization of the class failed. Java does not initialize a class again
+    // once its initialization failed, so the class loader of the class is left out, and the next
+    // use of the class loads it again and initializes it again, as Oracle initializes a package
+    // again after its initialization failed. A class loader put since by another thread is kept.
+    public void discardClassOfFailedInit(Class<?> klass) {
+        if (!(klass.getClassLoader() instanceof CatalogClassLoader)) {
+            return;
+        }
+        String className = klass.getName();
+        synchronized (getClassLoadingLock(className)) {
+            unitClassLoaders.remove(getMainClassName(className), klass.getClassLoader());
+        }
+    }
+
     public void clear() {
         unitClassLoaders.clear();
     }

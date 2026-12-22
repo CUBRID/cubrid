@@ -141,7 +141,11 @@ public class SpLib {
                     getRoutineName(method.getDeclaringClass(), method.getName())
                             + ": illegal argument");
         } catch (ExceptionInInitializerError e) {
+            // the next call initializes the package again (see StoredProcedure.invoke)
             Server.log(e);
+            ContextManager.getContextofCurrentThread()
+                    .getCatalogClassLoaderRelay()
+                    .discardClassOfFailedInit(method.getDeclaringClass());
             String routine = getRoutineName(method.getDeclaringClass(), method.getName());
             Throwable cause = e.getCause();
             if (cause == null) {
@@ -155,9 +159,15 @@ public class SpLib {
                                 + cause.getMessage());
             }
         } catch (NoClassDefFoundError e) {
-            // a class whose initialization failed once is not initialized again,
-            // and the cause of the failure is not available any more
+            // a class whose initialization failed once is not initialized again, and the cause of
+            // the failure is not available any more. It comes when a call site took the class
+            // before its class loader was left out (an earlier call of the same activation of the
+            // caller, or another thread): a call site that takes the class again initializes it
+            // again.
             Server.log(e);
+            ContextManager.getContextofCurrentThread()
+                    .getCatalogClassLoaderRelay()
+                    .discardClassOfFailedInit(method.getDeclaringClass());
             throw new SQL_ERROR(
                     "Could not initialize the executable of "
                             + Unit.decodeClassName(method.getDeclaringClass().getName())

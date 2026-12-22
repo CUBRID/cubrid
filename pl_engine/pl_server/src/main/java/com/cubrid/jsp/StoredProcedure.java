@@ -351,8 +351,12 @@ public class StoredProcedure {
             if (lang != LANG_PLCSQL) {
                 throw e;
             }
-            // the first call of a package whose initialization fails (as SpLib.invokeMethod)
+            // the first call of a package whose initialization fails (as SpLib.invokeMethod): the
+            // next call initializes it again
             Server.log(e);
+            ContextManager.getContextofCurrentThread()
+                    .getCatalogClassLoaderRelay()
+                    .discardClassOfFailedInit(targetClass);
             String routine = getRoutineName(Signature.parse(signature));
             Throwable cause = e.getCause();
             if (cause == null) {
@@ -371,8 +375,13 @@ public class StoredProcedure {
                 throw e;
             }
             // a class whose initialization failed once is not initialized again (as
-            // SpLib.invokeMethod). The message of e has the name of the class.
+            // SpLib.invokeMethod). The message of e has the name of the class. It comes when
+            // another thread took the class before its class loader was left out: the next call
+            // initializes it again.
             Server.log(e);
+            ContextManager.getContextofCurrentThread()
+                    .getCatalogClassLoaderRelay()
+                    .discardClassOfFailedInit(targetClass);
             throw new ExecuteException(
                     "Could not initialize the executable of "
                             + Unit.decodeClassName(targetClass.getName())
