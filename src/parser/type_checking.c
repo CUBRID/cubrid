@@ -14188,9 +14188,10 @@ pt_fixed_in_statement_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   expr(in):
  *
  * Note: the seed of a seeded RAND, DRAND, RANDOM or DRANDOM call decides here, for the server (the call's third
- *       operand, pt_make_regu_rand ()) and for the client evaluator. The lists the optimizer and the caches keep, e.g.
- *       qo_is_unshareable_expr (), answer other questions (where an expression may be evaluated, whether one
- *       evaluation can be reused) and differ from this one.
+ *       operand, pt_make_regu_rand ()), for the client evaluator and for the parallel execution check of the
+ *       optimizer (qo_check_serial_block_expr ()). The other lists the optimizer and the caches keep answer other
+ *       questions (where an expression may be evaluated, whether one evaluation can be reused) and differ from
+ *       this one.
  */
 bool
 pt_is_fixed_in_statement (PARSER_CONTEXT * parser, PT_NODE * expr)
