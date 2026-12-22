@@ -351,8 +351,8 @@ struct eb_leaf_src
 {
   const DB_VALUE *value;	/* a value the leaf holds, or ... */
   DB_VALUE *const *cell;	/* ... a program cell (read after the filter's prologues ran) */
-  int step;			/* CBRD-28249: 0, or the cell is the slot of the filter's step step - 1, which the row loop
-				 * computes once per execution and eb_load_leaf_constants () computes first */
+  int step_start, step_end;	/* CBRD-28249: 0 and 0, or the filter's steps [step_start, step_end) compute the cell: the
+				 * row loop runs them once per execution, and eb_load_leaf_constants () runs them first */
   bool is_outer_const;		/* true when value points into an outer val_list slot (correlated/join outer) */
 };
 
@@ -1393,7 +1393,8 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   leaf->k_type = (unsigned char) info->fast_type;
   plan->lsrc[plan->n_leaves].value = info->k_value;
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
-  plan->lsrc[plan->n_leaves].step = info->k_cell_step;
+  plan->lsrc[plan->n_leaves].step_start = info->k_cell_start;
+  plan->lsrc[plan->n_leaves].step_end = info->k_cell_end;
   plan->lsrc[plan->n_leaves].is_outer_const = info->k_is_outer_const;
   leaf->rel_op = (unsigned char) eb_rel_op_column_left (info);
   plan->n_raw_kids++;
@@ -1551,7 +1552,8 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   leaf->negate = info->negate ? 1 : 0;
   plan->lsrc[plan->n_leaves].value = info->k_value;
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
-  plan->lsrc[plan->n_leaves].step = info->k_cell_step;
+  plan->lsrc[plan->n_leaves].step_start = info->k_cell_start;
+  plan->lsrc[plan->n_leaves].step_end = info->k_cell_end;
   plan->lsrc[plan->n_leaves].is_outer_const = info->k_is_outer_const;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
@@ -1745,7 +1747,8 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * 
   leaf->rel_op = R_EQ;
   plan->lsrc[plan->n_leaves].value = NULL;
   plan->lsrc[plan->n_leaves].cell = NULL;
-  plan->lsrc[plan->n_leaves].step = 0;
+  plan->lsrc[plan->n_leaves].step_start = 0;
+  plan->lsrc[plan->n_leaves].step_end = 0;
   plan->lsrc[plan->n_leaves].is_outer_const = false;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
@@ -2301,7 +2304,8 @@ eb_add_or_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const int *len, i
   leaf->or_leaf = or_leaf;
   plan->lsrc[plan->n_leaves].value = NULL;
   plan->lsrc[plan->n_leaves].cell = NULL;
-  plan->lsrc[plan->n_leaves].step = 0;
+  plan->lsrc[plan->n_leaves].step_start = 0;
+  plan->lsrc[plan->n_leaves].step_end = 0;
   plan->lsrc[plan->n_leaves].is_outer_const = false;
   *out = plan->n_leaves++;
   return NO_ERROR;
@@ -4674,8 +4678,9 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
       EB_LEAF *leaf = &plan->leaves[i];
       const DB_VALUE *k;
 
-      if (plan->lsrc[i].step > 0
-	  && expr_scan_pred_compute_step (plan->filter, plan->lsrc[i].step - 1, thread_p, vd) != NO_ERROR)
+      if (plan->lsrc[i].step_end > 0
+	  && expr_scan_pred_compute_steps (plan->filter, plan->lsrc[i].step_start, plan->lsrc[i].step_end, thread_p,
+					   vd) != NO_ERROR)
 	{
 	  /* CBRD-28249: the value the row loop computes once per execution failed here, its error discarded: the row
 	   * loop computes it again on the row the interpreter would, or on none, and raises the error there */
