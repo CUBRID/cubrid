@@ -16797,6 +16797,7 @@ qo_search_planner (QO_PLANNER * planner)
   int start_column = 0;
   PT_NODE *tree = NULL;
   bool special_index_scan = false;
+  bool iss_orderby_skip, iss_groupby_skip;
 
   bitset_init (&nodes, planner->env);
   bitset_init (&subqueries, planner->env);
@@ -16958,8 +16959,12 @@ qo_search_planner (QO_PLANNER * planner)
 
 	      /* an index skip scan of the WHERE terms is one more plan on the index, made before the others so that it
 	       * keeps a tie */
+	      iss_orderby_skip = iss_groupby_skip = false;
 	      if (index_entry->is_iss_candidate)
 		{
+		  bool orderby_skip = index_entry->orderby_skip;
+		  bool groupby_skip = index_entry->groupby_skip;
+
 		  start_column = index_entry->iss_skip_cols;
 		  nsegs = qo_index_seg_terms (index_entry, start_column, &seg_terms);
 		  bitset_intersect (&seg_terms, &(QO_NODE_SARGS (node)));
@@ -16967,6 +16972,13 @@ qo_search_planner (QO_PLANNER * planner)
 		    {
 		      normal_index_plan_n += qo_generate_index_scan (info, node, ni_entry, start_column, nsegs);
 		    }
+
+		  /* a skip scan that skips the sort must not keep the full scans of the index that skip it from being
+		   * made: they cost less when the skipped columns have many values */
+		  iss_orderby_skip = index_entry->orderby_skip;
+		  iss_groupby_skip = index_entry->groupby_skip;
+		  index_entry->orderby_skip = orderby_skip;
+		  index_entry->groupby_skip = groupby_skip;
 		}
 
 	      /* seg_terms will contain all the indexable terms that refer segments from this node; stops at the first
@@ -17080,6 +17092,9 @@ qo_search_planner (QO_PLANNER * planner)
 		   * the sequential scan below. */
 		  normal_index_plan_n += n;
 		}
+
+	      index_entry->orderby_skip = index_entry->orderby_skip || iss_orderby_skip;
+	      index_entry->groupby_skip = index_entry->groupby_skip || iss_groupby_skip;
 	    }
 
 	  bitset_delset (&seg_terms);
