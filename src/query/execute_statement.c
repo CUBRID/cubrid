@@ -171,7 +171,7 @@ static int drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_
 static int do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static int do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
-static int do_execute_subquery_once (PARSER_CONTEXT * parser, PT_NODE * stmt);
+static int do_execute_subquery_internal (PARSER_CONTEXT * parser, PT_NODE * stmt);
 #define MAX_SERIAL_INVARIANT	10
 typedef struct serial_invariant SERIAL_INVARIANT;
 
@@ -18044,7 +18044,7 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
 int
 do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
-  int err = do_execute_subquery_once (parser, stmt);
+  int err = do_execute_subquery_internal (parser, stmt);
 
   if (err == ER_QPROC_INVALID_XASLNODE)
     {
@@ -18055,7 +18055,7 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
       err = do_prepare_subquery (parser, stmt);
       if (err == NO_ERROR)
 	{
-	  err = do_execute_subquery_once (parser, stmt);
+	  err = do_execute_subquery_internal (parser, stmt);
 	}
     }
 
@@ -18063,7 +18063,7 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 }
 
 static int
-do_execute_subquery_once (PARSER_CONTEXT * parser, PT_NODE * stmt)
+do_execute_subquery_internal (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
   QUERY_ID query_id = NULL_QUERY_ID;
   QFILE_LIST_ID *list_id;
