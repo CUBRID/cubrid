@@ -431,6 +431,7 @@ static void qo_generate_seq_scan (QO_INFO *, QO_NODE *);
 static bool qo_node_using_index_forced (QO_NODE *);
 static int qo_generate_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *, int, int);
 static int qo_index_terms_first_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * terms);
+static bool qo_terms_may_wait (QO_ENV * env, BITSET * terms);
 static int qo_generate_loose_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *);
 static int qo_generate_sort_limit_plan (QO_ENV *, QO_INFO *, QO_PLAN *);
 static void qo_plan_add_to_free_list (QO_PLAN *, void *ignore);
@@ -3279,6 +3280,29 @@ qo_index_terms_first_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * t
 }
 
 /*
+ * qo_terms_may_wait () - whether a term evaluates an operator that may wait (QO_TERM_MAY_WAIT)
+ *   return: true if one does
+ *   env(in):
+ *   terms(in):
+ */
+static bool
+qo_terms_may_wait (QO_ENV * env, BITSET * terms)
+{
+  BITSET_ITERATOR iter;
+  int t;
+
+  for (t = bitset_iterate (terms, &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      if (QO_TERM_IS_FLAGED (QO_ENV_TERM (env, t), QO_TERM_MAY_WAIT))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * qo_index_scan_new () -
  *   return:
  *   info(in):
@@ -3311,6 +3335,16 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
 
   assert (scan_method != QO_SCANMETHOD_INDEX_SCAN || !(ni_entry->head->force < 0));
   assert (scan_method == QO_SCANMETHOD_INDEX_SCAN_INSPECT || range_terms != NULL);
+
+  if (ni_entry->head->iss_eligible && range_terms != NULL && !bitset_is_empty (range_terms))
+    {
+      t = qo_index_terms_first_col (env, ni_entry->head, range_terms);
+      if (t > 0 && t < ni_entry->head->nsegs && qo_terms_may_wait (env, range_terms))
+	{
+	  /* an index skip scan makes its key range again for each value of the columns it skips */
+	  return NULL;
+	}
+    }
 
   plan = qo_scan_new (info, node, scan_method);
   if (plan == NULL)
