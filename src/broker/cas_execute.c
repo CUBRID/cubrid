@@ -2224,6 +2224,10 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	{
 	  db_session_set_xasl_cache_pinned (session, true, recompile);
 	}
+      if (srv_handle->prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+	{
+	  db_session_set_include_invisible (session, true);
+	}
 
       stmt_id = db_compile_statement (session);
       if (stmt_id < 0 && srv_handle->replace_fallback && num_bind > 0 && db_statement_needs_bound_values (session))
@@ -2616,6 +2620,10 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	  if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
 	    {
 	      db_session_set_xasl_cache_pinned (session, true, false);
+	    }
+	  if (srv_handle->prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+	    {
+	      db_session_set_include_invisible (session, true);
 	    }
 
 	  query_index = session->stmt_ndx;
@@ -3590,6 +3598,10 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	  if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
 	    {
 	      db_session_set_xasl_cache_pinned (session, true, false);
+	    }
+	  if (srv_handle->prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+	    {
+	      db_session_set_include_invisible (session, true);
 	    }
 
 	  stmt_id = db_compile_statement (session);
@@ -12632,6 +12644,10 @@ compile_original_with_values (T_SRV_HANDLE * srv_handle, int num_bind, DB_VALUE 
     {
       db_session_set_xasl_cache_pinned (session, true, false);
     }
+  if (srv_handle->prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+    {
+      db_session_set_include_invisible (session, true);
+    }
   db_session_set_return_generated_keys (session, (flag & CCI_EXEC_RETURN_GENERATED_KEYS) != 0);
 
   stmt_id = set_host_variables (session, num_bind, value_list);
@@ -12916,6 +12932,10 @@ recompile_statement (T_SRV_HANDLE * srv_handle)
   if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
     {
       db_session_set_xasl_cache_pinned (session, true, false);
+    }
+  if (srv_handle->prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+    {
+      db_session_set_include_invisible (session, true);
     }
 
   stmt_id = db_compile_statement (session);
