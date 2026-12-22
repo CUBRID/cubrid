@@ -4325,7 +4325,8 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 
 		if (rec_info_redo.m_logrec.data.rcvindex == RVVAC_COMPLETE)
 		  {
-		    /* Reset log header MVCC info */
+		    /* Reset log header MVCC info here, in log order, before later MVCC op records set it again. The redo
+		     * of this record does not reset it: in server mode it may run on a parallel redo worker later. */
 		    logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
 		    /* MVCC op records before this one are vacuumed: the search for lost blocks must not go past it */
 		    vacuum_set_recovery_lsa (&rcv_lsa);

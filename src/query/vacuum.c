@@ -3708,6 +3708,11 @@ vacuum_master_task::decrease_outstanding_job (int count)
  * return	 : NO_ERROR.
  * thread_p (in) : Thread entry.
  * rcv (in)	 : Recovery data.
+ *
+ * NOTE: The redo loop (log_recovery_redo ()) resets the vacuum data that the log header caches when it reads this
+ *	 record, before it hands the record over for redo. This function must not reset it again: in server mode a
+ *	 parallel redo worker runs it, maybe after the redo loop has read later MVCC op log records and saved the last
+ *	 of them in the log header. Resetting the header then would lose the log block of those records for vacuum.
  */
 int
 vacuum_rv_redo_vacuum_complete (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
@@ -3720,9 +3725,6 @@ vacuum_rv_redo_vacuum_complete (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   /* All vacuum complete. */
   vacuum_Data.oldest_unvacuumed_mvccid = oldest_newest_mvccid;
-
-  /* Reset log header information saved for vacuum. */
-  logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
 
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
