@@ -3782,14 +3782,13 @@ stx_attach_agg_prog_image (THREAD_ENTRY * thread_p, int offset, AGGREGATE_TYPE *
   (void) or_unpack_int (&xasl_unpack_info->packed_xasl[offset], &size);
   if (size > 0)
     {
-      char *image = stx_alloc_struct (thread_p, size);
+      char *image = stx_copy_prog_image (thread_p, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
 
       if (image == NULL)
 	{
 	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
 	  return ER_FAILED;
 	}
-      memcpy (image, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
       agg_list->operand_prog_image = image;
     }
   else
@@ -5359,14 +5358,13 @@ stx_build_outptr_list (THREAD_ENTRY * thread_p, char *ptr, OUTPTR_LIST * outptr_
       (void) or_unpack_int (&xasl_unpack_info->packed_xasl[offset], &size);
       if (size > 0)
 	{
-	  char *image = stx_alloc_struct (thread_p, size);
+	  char *image = stx_copy_prog_image (thread_p, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
 
 	  if (image == NULL)
 	    {
 	      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
 	      return NULL;
 	    }
-	  memcpy (image, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
 	  outptr_list->eval_prog_image = image;
 	}
       else
@@ -6157,13 +6155,12 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
       (void) or_unpack_int (&xasl_unpack_info->packed_xasl[offset], &size);
       if (size > 0)
 	{
-	  char *image = stx_alloc_struct (thread_p, size);
+	  char *image = stx_copy_prog_image (thread_p, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
 
 	  if (image == NULL)
 	    {
 	      goto error;
 	    }
-	  memcpy (image, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
 	  access_spec->where_pred->scan_prog_image = image;
 	}
       else

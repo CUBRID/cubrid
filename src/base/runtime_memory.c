@@ -4099,6 +4099,7 @@ struct alignas (16) rtmem_arena
   size_t own_bytes;		/* mappings of their own */
   size_t held;
   bool closed;
+  pthread_mutex_t mutex;	/* rtmem_arena_extend () */
 #if !defined (NDEBUG)
   void **sys_blocks;		/* use_system_malloc: every block is a malloc of its own */
   size_t n_sys_blocks;
@@ -4460,6 +4461,7 @@ rtmem_arena_create (size_t expected_bytes)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (rtmem_arena_t));
       return NULL;
     }
+  pthread_mutex_init (&arena->mutex, NULL);
 #if !defined (NDEBUG)
   if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
     {
@@ -4504,14 +4506,11 @@ rtmem_arena_alloc_own (rtmem_arena_t * arena, size_t size)
   return run + 1;
 }
 
-/*
- * rtmem_arena_alloc () -
- *   align(in): 8 or 16
- */
-void *
-rtmem_arena_alloc (rtmem_arena_t * arena, size_t size, size_t align)
+static void rtmem_arena_return_unused (rtmem_arena_t * arena);
+
+static void *
+rtmem_arena_get (rtmem_arena_t * arena, size_t size, size_t align)
 {
-  assert (!arena->closed);	/* what is added after the build would pile up with every execution */
 #if !defined (NDEBUG)
   if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
     {
@@ -4600,6 +4599,40 @@ rtmem_arena_alloc (rtmem_arena_t * arena, size_t size, size_t align)
   return p;
 }
 
+/*
+ * rtmem_arena_alloc () -
+ *   align(in): 8 or 16
+ */
+void *
+rtmem_arena_alloc (rtmem_arena_t * arena, size_t size, size_t align)
+{
+  assert (!arena->closed);	/* what is added after the build would pile up with every execution */
+  return rtmem_arena_get (arena, size, align);
+}
+
+/*
+ * rtmem_arena_extend () - memory for a part of the object that is built later, once in the object's life
+ *
+ * Note: the threads of one execution may build different parts at the same time.
+ */
+void *
+rtmem_arena_extend (rtmem_arena_t * arena, size_t size)
+{
+  assert (arena->closed);
+  pthread_mutex_lock (&arena->mutex);
+  size_t held = arena->held;
+  size_t before = arena->n_units * RTMEM_POOL_UNIT_BYTES + arena->own_bytes;
+  void *p = rtmem_arena_get (arena, size, RTMEM_ALIGN);
+  rtmem_arena_return_unused (arena);
+  arena->held += arena->n_units * RTMEM_POOL_UNIT_BYTES + arena->own_bytes - before;
+  if (arena->held != held)
+    {
+      rtmem_add_untunable (NULL, (int64_t) (arena->held - held), 0);
+    }
+  pthread_mutex_unlock (&arena->mutex);
+  return p;
+}
+
 /* Gives back the pool's runs of a chain and unmaps the others. */
 static void
 rtmem_arena_put_chain (rtmem_run_t * chain)
@@ -4629,14 +4662,10 @@ rtmem_arena_put_chain (rtmem_run_t * chain)
     }
 }
 
-/*
- * rtmem_arena_close () - the object is built and is only read from here on; units that were not used go back
- */
-void
-rtmem_arena_close (rtmem_arena_t * arena)
+/* The units after the last block and those taken ahead go back. */
+static void
+rtmem_arena_return_unused (rtmem_arena_t * arena)
 {
-  assert (!arena->closed);
-  arena->closed = true;
   if (arena->pos != NULL)
     {
       rtmem_run_t *run = arena->runs;
@@ -4652,10 +4681,22 @@ rtmem_arena_close (rtmem_arena_t * arena)
 	  arena->spare = rest;
 	  arena->n_units -= rest->n_units;
 	  run->n_units = (uint16_t) used;
+	  arena->end = (char *) run + used * RTMEM_POOL_UNIT_BYTES;
 	}
     }
   rtmem_arena_put_chain (arena->spare);
   arena->spare = NULL;
+}
+
+/*
+ * rtmem_arena_close () - the object is built and is only read from here on; units that were not used go back
+ */
+void
+rtmem_arena_close (rtmem_arena_t * arena)
+{
+  assert (!arena->closed);
+  arena->closed = true;
+  rtmem_arena_return_unused (arena);
   arena->held += arena->n_units * RTMEM_POOL_UNIT_BYTES + arena->own_bytes;
   rtmem_add_untunable (NULL, (int64_t) arena->held, 0);
 }
@@ -4698,6 +4739,7 @@ rtmem_arena_destroy (rtmem_arena_t * arena)
 #endif
   rtmem_arena_put_chain (arena->runs);
   rtmem_add_untunable (NULL, -((int64_t) arena->held), 0);
+  pthread_mutex_destroy (&arena->mutex);
   free (arena);
 }
 

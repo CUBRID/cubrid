@@ -66,6 +66,7 @@ int stx_mark_struct_visited (THREAD_ENTRY *thread_p, const void *ptr, void *str)
 void *stx_get_struct_visited_ptr (THREAD_ENTRY *thread_p, const void *ptr);
 void stx_free_visited_ptrs (THREAD_ENTRY *thread_p);
 char *stx_alloc_struct (THREAD_ENTRY *thread_p, int size);
+char *stx_copy_prog_image (THREAD_ENTRY *thread_p, const char *image, int size);
 
 // all stx_build overloads
 char *stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::spec_node &jts);

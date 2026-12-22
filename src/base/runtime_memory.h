@@ -124,6 +124,7 @@ extern void *rtmem_arena_alloc (rtmem_arena_t * arena, size_t size, size_t align
 extern void rtmem_arena_close (rtmem_arena_t * arena);
 extern void rtmem_arena_destroy (rtmem_arena_t * arena);
 extern size_t rtmem_arena_get_held_bytes (const rtmem_arena_t * arena);
+extern void *rtmem_arena_extend (rtmem_arena_t * arena, size_t size);
 extern size_t rtmem_arena_get_block_bytes (size_t size);
 
 static inline bool

@@ -74,6 +74,14 @@ namespace cubxasl
 
 typedef struct expr_prog EXPR_PROG;
 
+/* in front of a program image in an XASL tree: the arena of the clone the tree is, NULL when the tree has none.  The
+ * program is read on its first evaluation, once for all copies of the node: the one who reads it takes the arena. */
+typedef struct expr_image_head EXPR_IMAGE_HEAD;
+struct expr_image_head
+{
+  struct rtmem_arena *arena;
+};
+
 /* where a cell's value comes from: what a program records so its addresses can be bound apart from the compiler */
 enum expr_cell_src
 {
@@ -183,6 +191,7 @@ struct expr_prog
   /* owners: the step (or the caller) that holds the program, and, while a compile runs, the compile's table of the
    * nested programs it has built (expr_compile.c, expr_nest_memo); expr_prog_free () frees at the last one */
   int refcount;
+  bool in_clone;		/* its memory is the clone's: nothing to free */
 
   /* first step a row executes once both prologues are settled; recomputed only when the
    * executing query changes (expr_prog_enter_execution ()) */

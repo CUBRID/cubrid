@@ -22,6 +22,8 @@
 
 #include "xasl_stream.hpp"
 
+#include "expr_compile.h"
+
 #include "memory_alloc.h"
 #include "object_domain_convert.h"
 #include "object_representation.h"
@@ -300,6 +302,26 @@ stx_alloc_struct (THREAD_ENTRY *thread_p, int size)
   xasl_unpack_info->alloc_buf += size;
 
   return ptr;
+}
+
+/*
+ * stx_copy_prog_image () - a compiled expression's image, with the memory for the program read from it in front
+ */
+char *
+stx_copy_prog_image (THREAD_ENTRY *thread_p, const char *image, int size)
+{
+  EXPR_IMAGE_HEAD *head = (EXPR_IMAGE_HEAD *) stx_alloc_struct (thread_p, (int) sizeof (EXPR_IMAGE_HEAD) + size);
+
+  if (head == NULL)
+    {
+      return NULL;
+    }
+  head->arena = NULL;
+#if defined (SERVER_MODE)
+  head->arena = stx_get_arena (thread_p);
+#endif /* SERVER_MODE */
+  memcpy (head + 1, image, size);
+  return (char *) (head + 1);
 }
 
 char *

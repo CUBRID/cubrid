@@ -46,6 +46,7 @@
 #include "query_executor.h"
 #endif /* SERVER_MODE || SA_MODE */
 #include "memory_alloc.h"
+#include "runtime_memory.h"
 #include "numeric_opfunc.h"
 #include "object_domain.h"
 #include "object_primitive.h"
@@ -119,6 +120,7 @@ typedef DB_LOGICAL (*EXPR_PRED_EVAL_FN) (const EXPR_PRED * pred);
 struct expr_pred
 {
   enum expr_pred_kind kind;
+  bool in_clone;		/* its memory is the clone's: nothing to free */
   EXPR_PRED_EVAL_FN eval;	/* EXPR_PRED_COMP only: the (type, op) leaf */
 
   EXPR_PRED *lhs;		/* and/or/not */
@@ -453,11 +455,18 @@ expr_pred_free (EXPR_PRED * pred)
 	{
 	  expr_pred_free (pred->kids[i]);
 	}
-      free_and_init (pred->kids);
     }
   if (pred->rhs_pinned)
     {
       pr_clear_value (&pred->pinned_rhs);
+    }
+  if (pred->in_clone)
+    {
+      return;
+    }
+  if (pred->kids != NULL)
+    {
+      free_and_init (pred->kids);
     }
   free_and_init (pred);
 }
@@ -3777,7 +3786,7 @@ expr_scan_pred_free (void *compiled)
       expr_prog_free (root->prog);
       root->prog = NULL;
     }
-  if (root->share != NULL)
+  if (root->share != NULL && !root->in_clone)
     {
       free_and_init (root->share);
     }
@@ -7456,33 +7465,48 @@ expr_cell_source_addr (const EXPR_PROG * prog, int i, const EXPR_PRED * share_pr
     }
 }
 
+/* memory of a program or a predicate tree: the clone's when there is an arena */
+static void *
+expr_mem_alloc (struct rtmem_arena *arena, size_t size)
+{
+#if defined (SERVER_MODE)
+  if (arena != NULL)
+    {
+      return rtmem_arena_extend (arena, size);
+    }
+#endif /* SERVER_MODE */
+  assert (arena == NULL);
+  return malloc (size);
+}
+
 /* A program's arrays for n_steps steps, n_cells cells, n_slots owned slots and n_roots roots: the steps zeroed, the
  * slots NULL.  NULL on allocation failure. */
 static EXPR_PROG *
-expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots)
+expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots, struct rtmem_arena *arena)
 {
   EXPR_PROG *prog;
   int i;
 
-  prog = (EXPR_PROG *) malloc (sizeof (EXPR_PROG));
+  prog = (EXPR_PROG *) expr_mem_alloc (arena, sizeof (EXPR_PROG));
   if (prog == NULL)
     {
       return NULL;
     }
   memset (prog, 0, sizeof (*prog));
   prog->refcount = 1;
+  prog->in_clone = (arena != NULL);
 
   prog->n_steps = n_steps;
   prog->n_cells = n_cells;
   prog->n_slots = n_slots;
   prog->n_roots = n_roots;
 
-  prog->steps = (EXPR_STEP *) malloc (sizeof (EXPR_STEP) * MAX (1, prog->n_steps));
-  prog->cells = (DB_VALUE **) malloc (sizeof (DB_VALUE *) * MAX (1, prog->n_cells));
-  prog->root_cells = (int *) malloc (sizeof (int) * MAX (1, prog->n_roots));
-  prog->cell_src = (unsigned char *) malloc (sizeof (unsigned char) * MAX (1, prog->n_cells));
-  prog->cell_regu = (REGU_VARIABLE **) malloc (sizeof (REGU_VARIABLE *) * MAX (1, prog->n_cells));
-  prog->cell_share = (short *) malloc (sizeof (short) * MAX (1, prog->n_cells));
+  prog->steps = (EXPR_STEP *) expr_mem_alloc (arena, sizeof (EXPR_STEP) * MAX (1, prog->n_steps));
+  prog->cells = (DB_VALUE **) expr_mem_alloc (arena, sizeof (DB_VALUE *) * MAX (1, prog->n_cells));
+  prog->root_cells = (int *) expr_mem_alloc (arena, sizeof (int) * MAX (1, prog->n_roots));
+  prog->cell_src = (unsigned char *) expr_mem_alloc (arena, sizeof (unsigned char) * MAX (1, prog->n_cells));
+  prog->cell_regu = (REGU_VARIABLE **) expr_mem_alloc (arena, sizeof (REGU_VARIABLE *) * MAX (1, prog->n_cells));
+  prog->cell_share = (short *) expr_mem_alloc (arena, sizeof (short) * MAX (1, prog->n_cells));
 
   /* A slot is exactly one cache line wide (asserted below) and every row writes both its
    * head (the domain word) and its tail (the need_clear byte), so a slot that straddles a
@@ -7494,8 +7518,17 @@ expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots)
    * metadata in SERVER_MODE, so the slots show up in "cubrid memmon" with everything else the
    * program owns.  free () accepts the result, so the teardown path is unchanged. */
   static_assert (sizeof (DB_VALUE) == EXPR_CACHE_LINE, "slot alignment assumes one DB_VALUE per cache line");
-  prog->slots =
-    (DB_VALUE *) cub_aligned_alloc (EXPR_CACHE_LINE, sizeof (DB_VALUE) * MAX (1, prog->n_slots), __FILE__, __LINE__);
+  if (arena == NULL)
+    {
+      prog->slots =
+	(DB_VALUE *) cub_aligned_alloc (EXPR_CACHE_LINE, sizeof (DB_VALUE) * MAX (1, prog->n_slots), __FILE__,
+					__LINE__);
+    }
+  else
+    {
+      char *area = (char *) expr_mem_alloc (arena, sizeof (DB_VALUE) * MAX (1, prog->n_slots) + EXPR_CACHE_LINE);
+      prog->slots = (area != NULL) ? (DB_VALUE *) PTR_ALIGN (area, EXPR_CACHE_LINE) : NULL;
+    }
   if (prog->steps == NULL || prog->cells == NULL || prog->slots == NULL || prog->root_cells == NULL
       || prog->cell_src == NULL || prog->cell_regu == NULL || prog->cell_share == NULL)
     {
@@ -7607,7 +7640,7 @@ expr_prog_finish (EXPR_BUILD_CTX * bctx, const int *root_cells, int n_roots, EXP
   int remap[EXPR_MAX_STEPS];
   int remap_boundary[EXPR_MAX_STEPS];
 
-  prog = expr_prog_alloc (bctx->n_steps, bctx->n_cells, bctx->n_slots, n_roots);
+  prog = expr_prog_alloc (bctx->n_steps, bctx->n_cells, bctx->n_slots, n_roots, NULL);
   if (prog == NULL)
     {
       expr_build_free_preds (bctx);
@@ -9003,7 +9036,6 @@ expr_prog_free (EXPR_PROG * prog)
 	{
 	  pr_clear_value (&prog->slots[i]);
 	}
-      free_and_init (prog->slots);
     }
   if (prog->steps != NULL)
     {
@@ -9015,6 +9047,17 @@ expr_prog_free (EXPR_PROG * prog)
 	      expr_prog_free ((EXPR_PROG *) prog->steps[i].fn);
 	    }
 	}
+    }
+  if (prog->in_clone)
+    {
+      return;
+    }
+  if (prog->slots != NULL)
+    {
+      free_and_init (prog->slots);
+    }
+  if (prog->steps != NULL)
+    {
       free_and_init (prog->steps);
     }
   if (prog->cells != NULL)
@@ -9636,8 +9679,18 @@ struct expr_image_reader
   const char *ptr;
   const char *end;
   EXPR_NODE_TABLE *nodes;
+  struct rtmem_arena *arena;	/* memory for what is read; NULL: malloc () */
   bool failed;
 };
+
+/* the arena in front of the image, for the first who asks */
+static struct rtmem_arena *
+expr_image_take_arena (const char *image)
+{
+  EXPR_IMAGE_HEAD *head = (EXPR_IMAGE_HEAD *) CONST_CAST (char *, image) - 1;
+
+  return ATOMIC_TAS_ADDR (&head->arena, (struct rtmem_arena *) NULL);
+}
 
 static int
 expr_image_get_int (EXPR_IMAGE_READER * r)
@@ -9729,13 +9782,14 @@ expr_image_get_pred (EXPR_IMAGE_READER * r, int n_cells, int n_steps, int depth)
       r->failed = true;
       return NULL;
     }
-  pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+  pred = (EXPR_PRED *) expr_mem_alloc (r->arena, sizeof (EXPR_PRED));
   if (pred == NULL)
     {
       r->failed = true;
       return NULL;
     }
   memset (pred, 0, sizeof (*pred));
+  pred->in_clone = (r->arena != NULL);
   pred->kind = (enum expr_pred_kind) expr_image_get_range (r, EXPR_PRED_COMP, EXPR_PRED_INTERP_COMP0);
   pred->rel_op = (REL_OP) expr_image_get_int (r);
   pred->fast_type = (DB_TYPE) expr_image_get_int (r);
@@ -9797,7 +9851,7 @@ expr_image_get_pred (EXPR_IMAGE_READER * r, int n_cells, int n_steps, int depth)
   n_kids = expr_image_get_range (r, -1, EXPR_MAX_STEPS);
   if (n_kids >= 0 && !r->failed)
     {
-      pred->kids = (EXPR_PRED **) malloc (sizeof (EXPR_PRED *) * MAX (1, n_kids));
+      pred->kids = (EXPR_PRED **) expr_mem_alloc (r->arena, sizeof (EXPR_PRED *) * MAX (1, n_kids));
       if (pred->kids == NULL)
 	{
 	  r->failed = true;
@@ -9831,7 +9885,7 @@ expr_image_get_prog (EXPR_IMAGE_READER * r)
     {
       return NULL;
     }
-  prog = expr_prog_alloc (n_steps, n_cells, n_slots, n_roots);
+  prog = expr_prog_alloc (n_steps, n_cells, n_slots, n_roots, r->arena);
   if (prog == NULL)
     {
       r->failed = true;
@@ -9965,6 +10019,7 @@ expr_prog_image_unpack (const char *image, int size, REGU_VARIABLE ** roots, int
   r.ptr = image;
   r.end = image + size;
   r.nodes = &nodes;
+  r.arena = expr_image_take_arena (image);
   r.failed = nodes.failed;
   (void) expr_image_get_range (&r, EXPR_IMAGE_VERSION, EXPR_IMAGE_VERSION);
   n_map = expr_image_get_range (&r, -1, n_roots);
@@ -10029,6 +10084,7 @@ expr_scan_pred_image_unpack (const char *image, int size, const PRED_EXPR * pr)
   r.ptr = image;
   r.end = image + size;
   r.nodes = &nodes;
+  r.arena = expr_image_take_arena (image);
   r.failed = nodes.failed;
   (void) expr_image_get_range (&r, EXPR_IMAGE_VERSION, EXPR_IMAGE_VERSION);
   if (expr_image_get_range (&r, 0, 1) == 1)
@@ -10049,7 +10105,7 @@ expr_scan_pred_image_unpack (const char *image, int size, const PRED_EXPR * pr)
   n_share = expr_image_get_range (&r, 0, prog != NULL ? EXPR_MAX_STEPS : 0);
   if (root != NULL && n_share > 0 && !r.failed)
     {
-      root->share = (struct expr_share *) malloc (sizeof (struct expr_share) * n_share);
+      root->share = (struct expr_share *) expr_mem_alloc (r.arena, sizeof (struct expr_share) * n_share);
       if (root->share == NULL)
 	{
 	  r.failed = true;
