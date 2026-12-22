@@ -17,7 +17,7 @@ RUN set -x \
     && yum -y install ncurses-libs &> /dev/null \
     && yum -y install ncurses-static &> /dev/null \
     && yum -y install ncurses-term &> /dev/null \
-    && yum -y install ninja-build &> /dev/null \
+    && yum -y --enablerepo=powertools install ninja-build &> /dev/null \
     && yum -y install sysstat &> /dev/null \
     && yum -y install systemtap-sdt-devel &> /dev/null
 

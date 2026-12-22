@@ -314,7 +314,7 @@ function build_install ()
 {
   print_check "Installing"
 
-  cmake -E chdir $build_dir ninja install
+  cmake --build $build_dir --target install
 
   [ $? -eq 0 ] && print_result "OK" || print_fatal "Installation failed"
 }
@@ -509,7 +509,7 @@ function show_usage ()
   echo ""
   echo " TARGET"
   echo "  all        clean build dist; clean build for coverage and profile (default)"
-  echo "  clean      Remove the contents of the build path and the prefix path"
+  echo "  clean      Remove the contents of the build path (unless it is the source path) and the prefix path"
   echo "  build      configure compile install"
   echo "  dist       Create packages (-z); skipped for coverage"
   echo "  configure, compile, install"
