@@ -4418,6 +4418,37 @@ pt_spec_lists_dblink_cols (const PT_NODE * spec)
 }
 
 /*
+ * pt_dblink_spec_holds_col_spelled () - whether a reference written ["x"] or [`x`] may bind to a column of a
+ *   spec that lists the columns of table@server (pt_spec_lists_dblink_cols ())
+ *   return: false when the remote tells columns apart by case and holds none spelled exactly x
+ *   spec(in): the spec
+ *   inner(in): x
+ *
+ * Note: the spec lists a column by the name a reference gave it, which may be x but for case
+ *   (pt_check_column_list ()), so the remote's own list is asked (pt_dblink_find_remote_col ()).
+ */
+static bool
+pt_dblink_spec_holds_col_spelled (const PT_NODE * spec, const char *inner)
+{
+  const PT_NODE *table = spec->info.spec.derived_table;
+  S_REMOTE_TBL_COLS *rmt_cols;
+
+  if (table != NULL && table->node_type == PT_SELECT)
+    {
+      /* the derived table around the remote source of a DML statement: "SELECT * FROM table@server" */
+      spec = table->info.query.q.select.from;
+      table = (spec != NULL) ? spec->info.spec.derived_table : NULL;
+    }
+  if (table == NULL || table->node_type != PT_DBLINK_TABLE)
+    {
+      return true;
+    }
+
+  rmt_cols = (S_REMOTE_TBL_COLS *) table->info.dblink_table.remote_col_list;
+  return (rmt_cols == NULL || !rmt_cols->is_fold_upper () || rmt_cols->find_col_exact (inner) >= 0);
+}
+
+/*
  * pt_dblink_unquoted_name () - of a reference written ["x"] or [`x`], x: the name the remote holds
  *   return: inner, or NULL for a reference written any other way or already respelled
  *   name(in): the reference
@@ -4583,6 +4614,11 @@ pt_find_name_in_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name)
 	  name->info.name.original = inner;
 	  col = pt_is_on_list (parser, name, spec->info.spec.as_attr_list);
 	  name->info.name.original = written;
+	  if (col != NULL && !pt_dblink_spec_holds_col_spelled (spec, inner))
+	    {
+	      /* the list holds the name but for case, which is another name to this remote */
+	      col = NULL;
+	    }
 	}
       else
 	{
@@ -5709,21 +5745,24 @@ pt_dblink_table_fill_attr_def (PARSER_CONTEXT * parser, PT_NODE * attr_def_node,
  *   rmt_cols(in): the remote column list
  *   name(in): the reference
  *
- * Note: a name tells no columns apart by case, however it was written: it names the column the remote reads
+ * Note: a name written x, [x], "x" or `x` tells no columns apart by case: it names the column the remote reads
  *   a name without a delimiter as (Oracle: the name in upper case), else the one column named so but for
- *   case.  A remote may hold two columns alike but for case; only then does the spelling matter, and a name
- *   as the remote holds it (["x"], [`x`], or one respelled from the list) names the column spelled exactly
- *   so first.
+ *   case.  A name as the remote holds it (["x"], [`x`], or one respelled from the list) names the column
+ *   spelled exactly so first.  On a remote that tells columns apart by case (one that folds a name to upper
+ *   case, Oracle) it names no other: there ["x"] is what "x" is to that remote, as it is in a remote table
+ *   name and in a remote DML statement.  Elsewhere a remote reads a column name but for case, and so does this.
  */
 static int
 pt_dblink_find_remote_col (S_REMOTE_TBL_COLS * rmt_cols, const PT_NODE * name)
 {
-  int found;
-
-  if (PT_NAME_INFO_IS_FLAGED (name, PT_NAME_INFO_REMOTE_STORED)
-      && (found = rmt_cols->find_col_exact (name->info.name.original)) >= 0)
+  if (PT_NAME_INFO_IS_FLAGED (name, PT_NAME_INFO_REMOTE_STORED))
     {
-      return found;
+      int found = rmt_cols->find_col_exact (name->info.name.original);
+
+      if (found >= 0 || rmt_cols->is_fold_upper ())
+	{
+	  return found;
+	}
     }
   return rmt_cols->find_col_folded (name->info.name.original);
 }
