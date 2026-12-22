@@ -662,7 +662,10 @@ jobs:
                 echo "  $TEST_IMAGE bash -lc '/entrypoint.sh checkout $SUITE &&"
                 echo "    BRANCH_TESTCASES=${ck_ours:-$ck_sha} TC_BRANCH=$tc_branch /entrypoint.sh checkout $SUITE &&"
                 [ -z "$ck_theirs" ] || merge_again "$repo" "$ck_theirs"
-                echo "    git -C $WORKDIR/cubrid-testtools fetch -q --depth 1 https://github.com/CUBRID/cubrid-testtools.git $ctp_want &&"
+                # The image checks CTP out at depth 1, and merge_again needs the history down to the merge base.
+                ctp_fetch='--depth 1'
+                [ -z "$ctp_theirs" ] || ctp_fetch=--unshallow
+                echo "    git -C $WORKDIR/cubrid-testtools fetch -q $ctp_fetch https://github.com/CUBRID/cubrid-testtools.git $ctp_want &&"
                 echo "    git -C $WORKDIR/cubrid-testtools reset -q --hard FETCH_HEAD &&"
                 [ -z "$ctp_theirs" ] || merge_again cubrid-testtools "$ctp_theirs"
                 echo "    /entrypoint.sh keep $1 $WORKDIR/$tc_root /repro/$1.list && /entrypoint.sh test $SUITE'"
