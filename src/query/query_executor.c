@@ -43128,7 +43128,13 @@ qexec_run_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, 
   xasl->sub_cache_ref_count = 0;
 
   xcache_find_sha1 (thread_p, &xasl->sub_xasl_id->sha1, XASL_CACHE_SEARCH_GENERIC, &ent, NULL);
-  if (ent)
+  if (ent != NULL && qmgr_is_related_class_modified (thread_p, ent, LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
+    {
+      /* this transaction changed a class of the subquery: a cached result does not have the changes (a query that
+       * does is not looked up either, qmgr_execute_query_internal ()), so it is run below */
+      xcache_unfix (thread_p, ent);
+    }
+  else if (ent)
     {
       DB_VALUE_ARRAY params;
       bool cached_result;
@@ -43184,7 +43190,8 @@ qexec_run_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, 
     {
       /* CBRD-29020: no result for this snapshot: the store of the client's run was refused, or the lookup is, while
        * a transaction older than a commit to a class of the subquery is active (qfile_is_list_cache_older_than_change
-       * ()), or a commit removed the entry since. This XASL holds the whole subquery, so run it here, as the plan
+       * ()), or a commit removed the entry since, or this transaction changed a class of the subquery (the client
+       * neither stores nor reads a result then). This XASL holds the whole subquery, so run it here, as the plan
        * without the cache would. Failing with ER_QPROC_RESULT_CACHE_INVALID made the client compile the statement
        * again without the subquery cache, and that plan took the place of this one in the XASL cache for every
        * session, after the older transaction ended too */

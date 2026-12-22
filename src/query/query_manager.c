@@ -181,7 +181,6 @@ static void qmgr_free_tran_entries (void);
 
 static bool qmgr_record_modified_classes (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_ENTRY * tran_entry_p);
 static void qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p);
-static bool qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index);
 static OID_BLOCK_LIST *qmgr_allocate_oid_block (THREAD_ENTRY * thread_p);
 static void qmgr_free_oid_block (THREAD_ENTRY * thread_p, OID_BLOCK_LIST * oid_block);
 static int qmgr_init_external_file_page (THREAD_ENTRY * thread_p, PAGE_PTR page, void *args);
@@ -2561,7 +2560,14 @@ qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tr
     }
 }
 
-static bool
+/*
+ * qmgr_is_related_class_modified () - whether the transaction changed a class the query reads (its result in the
+ *				       cache does not have the changes)
+ *   return: true if it did
+ *   xasl_cache(in) : the XASL cache entry of the query
+ *   tran_index(in) : the transaction index
+ */
+bool
 qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index)
 {
   QMGR_TRAN_ENTRY *tran_entry_p;
