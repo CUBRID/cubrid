@@ -12185,11 +12185,18 @@ pt_has_non_groupby_column_node (PARSER_CONTEXT * parser, PT_NODE * node, void *a
  * precision are the same domain, but or_put_domain encodes them differently
  * (or_get_domain always restores the maximum-precision built-in).  Pack the
  * read-back canonical form so serialize(rehydrate(stream)) is byte-identical.
+ * A BLOB or CLOB domain uses neither its codeset nor its collation and does not read back with them: pack the
+ * default domain of the type.
  */
 static TP_DOMAIN *
 pt_cdt_canonical_domain (TP_DOMAIN * domain)
 {
   int max_precision;
+
+  if (domain != NULL && (TP_DOMAIN_TYPE (domain) == DB_TYPE_BLOB || TP_DOMAIN_TYPE (domain) == DB_TYPE_CLOB))
+    {
+      return tp_domain_resolve_default (TP_DOMAIN_TYPE (domain));
+    }
 
   if (domain == NULL || domain->precision != TP_FLOATING_PRECISION_VALUE)
     {
@@ -12491,6 +12498,31 @@ static_assert (PT_CFILE_TO_CLOB == 700, "PT_OP_TYPE order changed: add a new cod
 static_assert (PT_PERCENTILE_DISC == 976, "FUNC_CODE order changed: add a new code right before PT_LAST_FUNC_CODE");
 static_assert (PT_PLCSQL_BLOCK == 3144, "PT_MISC_TYPE order changed: add a new value at the end");
 
+/*
+ * pt_cdt_data_type_from_domain () - the data type node of a restored node's result domain
+ *   return: data type node, or NULL
+ *   domain(in): the stored result domain
+ *
+ * A BLOB or CLOB domain holds a precision, a codeset and a collation as VARBIT and VARCHAR do, but
+ * pt_domain_to_data_type keeps none of them for it: take them from the domain, so the restored node has the
+ * domain that was stored.
+ */
+static PT_NODE *
+pt_cdt_data_type_from_domain (PARSER_CONTEXT * parser, TP_DOMAIN * domain)
+{
+  PT_NODE *data_type = pt_domain_to_data_type (parser, domain);
+
+  if (data_type != NULL && (TP_DOMAIN_TYPE (domain) == DB_TYPE_BLOB || TP_DOMAIN_TYPE (domain) == DB_TYPE_CLOB))
+    {
+      data_type->info.data_type.precision = db_domain_precision (domain);
+      data_type->info.data_type.units = db_domain_codeset (domain);
+      data_type->info.data_type.collation_id = db_domain_collation_id (domain);
+      data_type->info.data_type.collation_flag = domain->collation_flag;
+    }
+
+  return data_type;
+}
+
 static PT_NODE *
 pt_cdt_get_node (PARSER_CONTEXT * parser, OR_BUF * buf)
 {
@@ -12647,14 +12679,14 @@ pt_cdt_get_node (PARSER_CONTEXT * parser, OR_BUF * buf)
   if (domain != NULL)
     {
       node->type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
-      node->data_type = pt_domain_to_data_type (parser, domain);
+      node->data_type = pt_cdt_data_type_from_domain (parser, domain);
 
       /* PT_CAST keeps its target type in cast_type, which is not serialized on its own; for a cast the
        * result domain IS the target, so restore cast_type from it (type checking rejects a cast_type-less
        * PT_CAST: "'cast' operator is not defined on ...") */
       if (node->node_type == PT_EXPR && node->info.expr.op == PT_CAST)
 	{
-	  node->info.expr.cast_type = pt_domain_to_data_type (parser, domain);
+	  node->info.expr.cast_type = pt_cdt_data_type_from_domain (parser, domain);
 	}
     }
 
