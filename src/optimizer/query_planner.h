@@ -190,6 +190,7 @@ struct qo_plan
       bool index_equi;
       bool index_cover;		/* covered index scan flag */
       bool index_iss;		/* index skip scan flag */
+      int iss_ncols;		/* leading index columns an index skip scan skips */
       bool index_loose;		/* loose index scan flag */
       bool bitmap_heap;		/* the heap rows are read in file order, through a bitmap of the rows the index found */
       QO_NODE_INDEX_ENTRY *index;

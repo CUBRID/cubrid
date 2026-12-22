@@ -429,7 +429,8 @@ static int qo_generate_join_index_scan (QO_INFO *, JOIN_TYPE, QO_PLAN *, QO_INFO
 					BITSET *, BITSET *, BITSET *, BITSET *, int *);
 static void qo_generate_seq_scan (QO_INFO *, QO_NODE *);
 static bool qo_node_using_index_forced (QO_NODE *);
-static int qo_generate_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *, int);
+static int qo_generate_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *, int, int);
+static int qo_index_terms_first_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * terms);
 static int qo_generate_loose_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *);
 static int qo_generate_sort_limit_plan (QO_ENV *, QO_INFO *, QO_PLAN *);
 static void qo_plan_add_to_free_list (QO_PLAN *, void *ignore);
@@ -3097,6 +3098,7 @@ qo_scan_new (QO_INFO * info, QO_NODE * node, QO_SCANMETHOD scan_method)
   plan->plan_un.scan.index_equi = false;
   plan->plan_un.scan.index_cover = false;
   plan->plan_un.scan.index_iss = false;
+  plan->plan_un.scan.iss_ncols = 0;
   plan->plan_un.scan.index_loose = false;
   plan->plan_un.scan.bitmap_heap = false;
   plan->plan_un.scan.index = NULL;
@@ -3244,6 +3246,39 @@ qo_index_forbids_key_filter (QO_ENV * env, QO_NODE * node, QO_INDEX_ENTRY * inde
 }
 
 /*
+ * qo_index_terms_first_col () - the first index column the terms bound
+ *   return: position of the column in the index, or nsegs if they bound none
+ *   env(in):
+ *   index_entry(in):
+ *   terms(in): key range terms of a scan of the index
+ *
+ * Note: every term counts, a term on several columns by the first of them: a plan that leaves out the first
+ *	 columns is an index skip scan whatever order its terms come in.
+ */
+static int
+qo_index_terms_first_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * terms)
+{
+  BITSET_ITERATOR iter;
+  QO_TERM *term;
+  int t, col, first_col = index_entry->nsegs;
+
+  for (t = bitset_iterate (terms, &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      term = QO_ENV_TERM (env, t);
+      for (col = 0; col < first_col; col++)
+	{
+	  if (index_entry->seg_idxs[col] != -1 && BITSET_MEMBER (QO_TERM_SEGS (term), index_entry->seg_idxs[col]))
+	    {
+	      first_col = col;
+	      break;
+	    }
+	}
+    }
+
+  return first_col;
+}
+
+/*
  * qo_index_scan_new () -
  *   return:
  *   info(in):
@@ -3266,8 +3301,6 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
   BITSET index_segs;
   BITSET term_segs;
   BITSET remaining_terms;
-  int first_seg;
-  bool first_col_present = false;
 
   assert (ni_entry != NULL);
   assert (ni_entry->head != NULL);
@@ -3312,7 +3345,6 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
   plan->plan_un.scan.index = ni_entry;
 
   index_entryp = (plan->plan_un.scan.index)->head;
-  first_seg = index_entryp->seg_idxs[0];
 
   if (range_terms != NULL)
     {
@@ -3322,11 +3354,6 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
       for (t = bitset_iterate (range_terms, &iter); t != -1; t = bitset_next_member (&iter))
 	{
 	  term = QO_ENV_TERM (env, t);
-
-	  if (first_seg != -1 && BITSET_MEMBER (QO_TERM_SEGS (term), first_seg))
-	    {
-	      first_col_present = true;
-	    }
 
 	  if (!QO_TERM_IS_FLAGED (term, QO_TERM_EQUAL_OP))
 	    {
@@ -3474,14 +3501,16 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
 
   /* check for index skip scan */
   plan->plan_un.scan.index_iss = false;	/* init */
-  if (index_entryp->is_iss_candidate)
+  plan->plan_un.scan.iss_ncols = 0;
+  if (index_entryp->iss_eligible && !bitset_is_empty (&(plan->plan_un.scan.terms)))
     {
-      assert (!bitset_is_empty (&(plan->plan_un.scan.terms)));
-      assert (index_entryp->ils_prefix_len == 0);
+      assert (!(index_entryp->ils_prefix_len > 0));
       assert (!qo_is_filter_index (index_entryp));
 
-      if (first_col_present == false)
+      t = qo_index_terms_first_col (env, index_entryp, &(plan->plan_un.scan.terms));
+      if (t > 0 && t < index_entryp->nsegs)
 	{
+	  plan->plan_un.scan.iss_ncols = t;
 	  plan->plan_un.scan.index_iss = true;
 	}
     }
@@ -4505,7 +4534,7 @@ qo_index_holds_minmax_column (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET
   PT_NODE *tree = QO_ENV_PT_TREE (env);
   PT_NODE *column = NULL;
   BITSET_ITERATOR iter;
-  int nterms, equi_nterms, t, pos;
+  int nterms, equi_nterms, iss_ncols, t, pos;
 
   if (tree == NULL || !PT_IS_SELECT (tree) || !PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_MINMAX_NULL_FILTERED))
     {
@@ -4526,6 +4555,11 @@ qo_index_holds_minmax_column (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET
 
   nterms = (range_terms != NULL) ? bitset_cardinality (range_terms) : 0;
   equi_nterms = nterms;
+  iss_ncols = (index_entry->iss_eligible && nterms > 0) ? qo_index_terms_first_col (env, index_entry, range_terms) : 0;
+  if (iss_ncols >= index_entry->nsegs)
+    {
+      iss_ncols = 0;
+    }
   if (nterms > 0)
     {
       for (t = bitset_iterate (range_terms, &iter); t != -1; t = bitset_next_member (&iter))
@@ -4544,7 +4578,7 @@ qo_index_holds_minmax_column (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET
 
   for (pos = 0; pos < index_entry->nsegs; pos++)
     {
-      if (pos != equi_nterms && !(pos == 0 && index_entry->is_iss_candidate))
+      if (pos != equi_nterms && pos >= iss_ncols)
 	{
 	  continue;
 	}
@@ -16249,10 +16283,11 @@ qo_generate_limit_drive_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_EN
  *   infop(in): pointer to QO_INFO (environment info node which holds plans)
  *   nodep(in): pointer to QO_NODE (node in the join graph)
  *   ni_entryp(in): pointer to QO_NODE_INDEX_ENTRY (node index entry)
+ *   start_column(in): the first index column of the key range; an index skip scan skips the columns before it
  *   nsegs(in):
  */
 static int
-qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * ni_entryp, int nsegs)
+qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * ni_entryp, int start_column, int nsegs)
 {
   QO_INDEX_ENTRY *index_entryp;
   BITSET_ITERATOR iter;
@@ -16260,7 +16295,6 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
   QO_PLAN *planp;
   BITSET range_terms;
   BITSET seg_other_terms;
-  int start_column = 0;
 
   bitset_init (&range_terms, infop->env);
   bitset_init (&seg_other_terms, infop->env);
@@ -16285,8 +16319,6 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
       assert (index_entryp->is_iss_candidate == 0);
       assert (!(index_entryp->ils_prefix_len > 0));
     }
-
-  start_column = index_entryp->is_iss_candidate ? 1 : 0;
 
   for (i = start_column; i < nsegs - 1; i++)
     {
@@ -16680,7 +16712,7 @@ qo_search_planner (QO_PLANNER * planner)
 	      /* If the index is a candidate for index skip scan, then it will not have any terms for seg_equal or
 	       * seg_other[0], so we should skip that first column from initial checks. Set the start column to 1.
 	       */
-	      start_column = index_entry->is_iss_candidate ? 1 : 0;
+	      start_column = index_entry->iss_skip_cols;
 
 	      /* seg_terms will contain all the indexable terms that refer segments from this node; stops at the first
 	       * one that has no equals or other terms
@@ -16709,7 +16741,7 @@ qo_search_planner (QO_PLANNER * planner)
 		{
 		  assert (nsegs > 0);
 
-		  n = qo_generate_index_scan (info, node, ni_entry, nsegs);
+		  n = qo_generate_index_scan (info, node, ni_entry, start_column, nsegs);
 		  normal_index_plan_n += n;
 		}
 	      else if (index_entry->constraints->filter_predicate && index_entry->force > 0)

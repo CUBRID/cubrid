@@ -154,6 +154,12 @@ struct qo_index_entry
   /* true if the index can be used as covering index */
   bool is_iss_candidate;
 
+  /* an index skip scan plan may be made on the index: its kind and the hints or the policy allow it */
+  bool iss_eligible;
+
+  /* the leading columns an index skip scan of the WHERE terms skips, 0 if the terms do not fit one */
+  int iss_skip_cols;
+
   /* index loose scan prefix length or -1 if ILS is not used */
   int ils_prefix_len;
 

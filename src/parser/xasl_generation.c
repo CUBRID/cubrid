@@ -16895,6 +16895,7 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
     {
       assert (qo_is_prefix_index (index_entryp) == qo_is_prefix_index (head_idxp));
       assert (index_entryp->is_iss_candidate == head_idxp->is_iss_candidate);
+      assert (index_entryp->iss_eligible == head_idxp->iss_eligible);
       assert (index_entryp->cover_segments == head_idxp->cover_segments);
       assert (index_entryp->use_descending == head_idxp->use_descending);
       assert (index_entryp->orderby_skip == head_idxp->orderby_skip);
@@ -16928,7 +16929,7 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
   /* fabricate the first term_expr, to complete the proper range search expression */
   if (qo_is_index_iss_scan (plan))
     {
-      assert (index_entryp->is_iss_candidate);
+      assert (index_entryp->iss_eligible);
 
       rc = pt_fix_first_term_expr_for_iss (parser, index_entryp, term_exprs);
       if (rc != NO_ERROR)
@@ -16940,7 +16941,7 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
 
   if (nterms > 0)
     {
-      int start_column = qo_is_index_iss_scan (plan) ? 1 : 0;
+      int start_column = qo_plan_iss_ncols (plan);
       rangelist_idx = -1;	/* init */
       for (i = start_column; i < nterms; i++)
 	{
@@ -17050,7 +17051,7 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
       assert (!qo_plan_multi_range_opt (plan));
       assert (!qo_is_filter_index (index_entryp));
 
-      indx_infop->use_iss = 1;
+      indx_infop->use_iss = qo_plan_iss_ncols (plan);
     }
 
   /* check for loose index scan */
