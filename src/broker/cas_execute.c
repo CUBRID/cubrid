@@ -2494,13 +2494,13 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
   q_res_idx = 0;
   db_rewind_statement (session);
-  if (!srv_handle->auto_commit_mode && db_statement_count (session) > 1)
+  if (db_statement_count (session) > 1)
     {
+      /* CBRD-27763: in auto-commit too, for the retry of CAS_ER_STMT_POOLING below */
       static unsigned long long savepoint_count = 0;
 
       snprintf (savepoint, BROKER_PATH_MAX, "__MSS$%20lld__", savepoint_count++);
-      db_savepoint_transaction (savepoint);
-      is_savepoint = TRUE;
+      is_savepoint = (db_savepoint_transaction (savepoint) == NO_ERROR) ? TRUE : FALSE;
     }
 
   while (1)
@@ -2575,17 +2575,23 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
       if (n < 0)
 	{
-	  /* CBRD-27763: the driver runs the whole text again after CAS_ER_STMT_POOLING, and the auto-commit is not
-	   * rolled back for it: once an earlier statement of the text has run in auto-commit, the error is returned
-	   * as it is and the transaction is rolled back */
-	  if (srv_handle->is_pooled && (n == ER_QPROC_INVALID_XASLNODE || n == ER_HEAP_UNKNOWN_OBJECT)
-	      && (is_first_stmt == TRUE || !srv_handle->auto_commit_mode))
-	    {
-	      err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
-	      goto execute_all_error;
-	    }
-
 	  err_code = ERROR_INFO_SET (n, DBMS_ERROR_INDICATOR);
+
+	  if (srv_handle->is_pooled && (n == ER_QPROC_INVALID_XASLNODE || n == ER_HEAP_UNKNOWN_OBJECT))
+	    {
+	      /* CBRD-27763: the driver prepares and runs the whole text again after CAS_ER_STMT_POOLING, and the
+	       * auto-commit is not rolled back for it, so the statements that already ran are undone first.  if they
+	       * cannot be, the error is returned as it is. */
+	      if (is_first_stmt == TRUE)
+		{
+		  err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
+		}
+	      else if (is_savepoint && db_abort_to_savepoint (savepoint) == NO_ERROR)
+		{
+		  is_savepoint = FALSE;
+		  err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
+		}
+	    }
 	  goto execute_all_error;
 	}
       else if (clt_cache_time && db_is_client_cache_reusable (result))
