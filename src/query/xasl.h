@@ -175,6 +175,7 @@ typedef struct groupby_stat GROUPBY_STATS;
 typedef struct orderby_stat ORDERBY_STATS;
 typedef struct xasl_stat XASL_STATS;
 typedef struct func_stat FUNC_STATS;
+typedef struct memoize_stat MEMOIZE_STATS;
 
 typedef struct topn_tuple TOPN_TUPLE;
 typedef struct topn_tuples TOPN_TUPLES;
@@ -1355,6 +1356,15 @@ struct func_stat
   UINT64 calls;
 };
 
+struct memoize_stat
+{
+  struct timeval elapsed_time;
+  UINT64 hit;
+  UINT64 miss;
+  UINT64 size;			/* bytes */
+  bool disabled;
+};
+
 /* top-n sorting object */
 struct topn_tuples
 {
@@ -1577,6 +1587,7 @@ struct xasl_node
   ANALYTIC_STATS *analytic_stats;
   XASL_STATS xasl_stats;
   FUNC_STATS func_stats;
+  MEMOIZE_STATS memoize_stats;	/* one run of a block that only parallel workers ran (xasl_merge_stats ()) */
 
   TOPN_TUPLES *topn_items;	/* top-n tuples for orderby limit */
 

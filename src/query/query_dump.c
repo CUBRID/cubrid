@@ -3780,6 +3780,7 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
   xasl_node *xptr;
   trace_json_t *sq_cache;
   trace_json_t *memoize;
+  MEMOIZE_STATS memoize_stats;
 
   if (xasl_p == NULL || parent == NULL)
     {
@@ -3942,17 +3943,19 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
       scan = qdump_print_access_spec_stats_json (xasl_p->merge_spec);
     }
 
-  if (xasl_p->memoize_storage && xasl_p->memoize_storage->hit > 0)
+  memoize_stats = xasl_p->memoize_stats;
+  if (xasl_p->memoize_storage)
+    {
+      memoize_get_stats (xasl_p->memoize_storage, &memoize_stats);
+    }
+  if (memoize_stats.hit > 0)
     {
       memoize = trace_json_object ();
-      trace_json_object_set_new (memoize, "time",
-				 trace_json_integer (TO_MSEC (xasl_p->memoize_storage->m_elapsed_time)));
-      trace_json_object_set_new (memoize, "hit", trace_json_integer (xasl_p->memoize_storage->hit));
-      trace_json_object_set_new (memoize, "miss", trace_json_integer (xasl_p->memoize_storage->miss));
-      trace_json_object_set_new (memoize, "size",
-				 trace_json_integer (xasl_p->memoize_storage->get_current_size () / 1024));
-      trace_json_object_set_new (memoize, "enabled",
-				 trace_json_boolean (xasl_p->memoize_storage->is_disabled ()? false : true));
+      trace_json_object_set_new (memoize, "time", trace_json_integer (TO_MSEC (memoize_stats.elapsed_time)));
+      trace_json_object_set_new (memoize, "hit", trace_json_integer (memoize_stats.hit));
+      trace_json_object_set_new (memoize, "miss", trace_json_integer (memoize_stats.miss));
+      trace_json_object_set_new (memoize, "size", trace_json_integer (memoize_stats.size / 1024));
+      trace_json_object_set_new (memoize, "enabled", trace_json_boolean (memoize_stats.disabled ? false : true));
       trace_json_object_set_new (proc, "MEMOIZE", memoize);
     }
 
@@ -4644,6 +4647,7 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
   GROUPBY_STATS *gstats;
   ANALYTIC_STATS *astats;
   xasl_node *xptr;
+  MEMOIZE_STATS memoize_stats;
 
   if (xasl_p == NULL)
     {
@@ -4796,13 +4800,17 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
       qdump_print_access_spec_stats_text (fp, xasl_p->merge_spec, indent);
     }
 
-  if (xasl_p->memoize_storage && xasl_p->memoize_storage->hit > 0)
+  memoize_stats = xasl_p->memoize_stats;
+  if (xasl_p->memoize_storage)
+    {
+      memoize_get_stats (xasl_p->memoize_storage, &memoize_stats);
+    }
+  if (memoize_stats.hit > 0)
     {
       fprintf (fp, "%*c", indent, ' ');
       fprintf (fp, "MEMOIZE (time: %d, hit: %lu, miss: %lu, size: %luKB, enabled: %s)\n",
-	       TO_MSEC (xasl_p->memoize_storage->m_elapsed_time), xasl_p->memoize_storage->hit,
-	       xasl_p->memoize_storage->miss, xasl_p->memoize_storage->get_current_size () / 1024,
-	       xasl_p->memoize_storage->is_disabled ()? "false" : "true");
+	       TO_MSEC (memoize_stats.elapsed_time), memoize_stats.hit, memoize_stats.miss, memoize_stats.size / 1024,
+	       memoize_stats.disabled ? "false" : "true");
     }
 
   qdump_print_stats_text (fp, xasl_p->scan_ptr, indent);

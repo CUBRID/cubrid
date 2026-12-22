@@ -3398,6 +3398,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
       memset (&xasl->groupby_stats, 0, sizeof (GROUPBY_STATS));
       memset (&xasl->xasl_stats, 0, sizeof (XASL_STATS));
       memset (&xasl->func_stats, 0, sizeof (FUNC_STATS));
+      memset (&xasl->memoize_stats, 0, sizeof (MEMOIZE_STATS));
       if (xasl->type == HASHBUILD_PROC)
 	{
 	  hjoin_build_stats_reset (&xasl->proc.hashbuild.stats);
