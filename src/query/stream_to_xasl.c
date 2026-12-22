@@ -6267,6 +6267,7 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
   HFID_SET_NULL (&access_spec->page_list_keep_hfid);
   access_spec->page_list_keep_snapshot = 0;
   access_spec->page_list_keep_npages = 0;
+  access_spec->px_expr_compile_dump = NULL;
   access_spec->parts = NULL;
   access_spec->curent = NULL;
   access_spec->row_pruning = NULL;

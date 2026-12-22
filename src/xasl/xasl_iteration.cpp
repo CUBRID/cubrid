@@ -21,6 +21,9 @@
 #include "error_manager.h"
 #include "tsc_timer.h"
 #include "memoize.hpp"
+#include "porting.h"
+#include "query_dump.h"
+#include "thread_manager.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -108,6 +111,20 @@ extern "C" {
     dst->bitmap_heap_pages += src->bitmap_heap_pages;
   }
 
+  /* the page batch of a heap scan a clone ran, into the main thread's scan or partition: the pages added, and the reason
+   * the trace shows, which is that of a clone that handed a page back when one did */
+  static void xasl_merge_batch_stats (SCAN_STATS *dst, const char *&dst_why_not, const SCAN_STATS *src,
+				      const char *src_why_not)
+  {
+    if (src_why_not != nullptr && (dst_why_not == nullptr || src->batch_pages_rowpath > 0))
+      {
+	dst_why_not = src_why_not;
+      }
+    dst->batch_pages += src->batch_pages;
+    dst->batch_pages_rowpath += src->batch_pages_rowpath;
+    dst->batch_pages_offpage += src->batch_pages_offpage;
+  }
+
   /* the statistics of one partition of a clone's scan into the main thread's (xasl_merge_stats ()) */
   static void xasl_merge_partition_stats (SCAN_STATS *dst, const SCAN_STATS *src)
   {
@@ -175,7 +192,11 @@ extern "C" {
 	  {
 	    COPY_OID (&dst_part->oid, &src_part->oid);
 	    HFID_COPY (&dst_part->hfid, &src_part->hfid);
-	    BTID_COPY (&dst_part->btid, &src_part->btid);
+	    if (IS_ANY_INDEX_ACCESS (src->access))
+	      {
+		/* a heap scan's list has no index: pruningset_to_spec_list () leaves its btid unset */
+		BTID_COPY (&dst_part->btid, &src_part->btid);
+	      }
 	    dst_part->pos = src_part->pos;
 	    dst_part->scan_stats = src_part->scan_stats;
 	    dst_part->scan_stats.agl = nullptr;
@@ -195,6 +216,8 @@ extern "C" {
 	if (dst_part != nullptr && src_part->scan_stats.num_fetches > 0 && OID_EQ (&src_part->oid, &dst_part->oid))
 	  {
 	    xasl_merge_partition_stats (&dst_part->scan_stats, &src_part->scan_stats);
+	    xasl_merge_batch_stats (&dst_part->scan_stats, dst_part->batch_why_not, &src_part->scan_stats,
+				    src_part->batch_why_not);
 	  }
       }
   }
@@ -269,9 +292,11 @@ extern "C" {
   }
 
   /* The rows and pages of a GROUP BY and an ORDER BY are those of the block's last run, so the clones' do not add up:
-   * like the serial trace, show one run, the largest, with the longest time. */
+   * like the serial trace, show one run, the largest, with the longest time. The page batch counts over the runs, so its
+   * rows add up. */
   static void xasl_merge_groupby_stats (GROUPBY_STATS *dst, const GROUPBY_STATS *src)
   {
+    const GROUPBY_STATS before = *dst;
     struct timeval longest = dst->groupby_time;
     /* HS_NONE < HS_ACCEPT_ALL < HS_REJECT_ALL: one clone that gave up hashing keeps the GROUP BY partial */
     AGGREGATE_HASH_STATE hash_state = MAX (dst->groupby_hash, src->groupby_hash);
@@ -283,6 +308,13 @@ extern "C" {
       }
     dst->groupby_time = longest;
     dst->groupby_hash = hash_state;
+    dst->batch_rows = before.batch_rows + src->batch_rows;
+    dst->batch_rows_rowpath = before.batch_rows_rowpath + src->batch_rows_rowpath;
+    dst->batch_groups_cached = before.batch_groups_cached + src->batch_groups_cached;
+    dst->batch_flushes = before.batch_flushes + src->batch_flushes;
+    dst->batch_clears = before.batch_clears + src->batch_clears;
+    dst->batch_time = before.batch_time;
+    merge_longest (dst->batch_time, src->batch_time);
   }
 
   static void xasl_merge_orderby_stats (ORDERBY_STATS *dst, const ORDERBY_STATS *src)
@@ -348,6 +380,39 @@ extern "C" {
       }
   }
 
+  /* The compiled programs of a clone die with it: under ;plan detail the main thread keeps the lines of one clone for the
+   * trace's plan section (qdump_print_plan_detail_text ()), of one that took a page into the batch when one did. Called
+   * before the clone's pages are added. */
+  static void xasl_keep_expr_compile_dump (XASL_NODE *dst_node, XASL_NODE *src_node)
+  {
+#if defined (SERVER_MODE)
+    ACCESS_SPEC_TYPE *dst = dst_node->spec_list;
+    char *buf = nullptr;
+    size_t len = 0;
+    FILE *fp;
+
+    if (!thread_get_thread_entry_info ()->trace_plan_detail
+	|| (dst->px_expr_compile_dump != nullptr
+	    && (dst->s_id.scan_stats.batch_pages > 0 || src_node->spec_list->s_id.scan_stats.batch_pages == 0)))
+      {
+	return;
+      }
+    fp = port_open_memstream (&buf, &len);
+    if (fp == nullptr)
+      {
+	return;
+      }
+    /* with the indent of trace_handler::add_expr_compile_dump (), which the plan section takes off */
+    qdump_print_expr_compile_text (fp, src_node, 2, " [px worker]");
+    port_close_memstream (fp, &buf, &len);
+    if (buf != nullptr && buf[0] != '\0')
+      {
+	std::swap (dst->px_expr_compile_dump, buf);
+      }
+    free (buf);
+#endif /* SERVER_MODE */
+  }
+
   void xasl_merge_stats (XASL_NODE *src, XASL_NODE *dst)
   {
     std::function<bool (XASL_NODE *)> merge_stats = [dst] (XASL_NODE* src_node) -> bool
@@ -378,6 +443,7 @@ extern "C" {
       /* set operation and hash join nodes have no spec_list */
       if (src_node->spec_list != nullptr && dst_node->spec_list != nullptr)
 	{
+	  xasl_keep_expr_compile_dump (dst_node, src_node);
 	  if (timercmp (&src_node->spec_list->s_id.scan_stats.elapsed_scan, &dst_node->spec_list->s_id.scan_stats.elapsed_scan,
 			>))
 	    {
@@ -413,6 +479,11 @@ extern "C" {
 	      src_node->spec_list->s_id.scan_stats.covered_index;
 	  dst_node->spec_list->s_id.scan_stats.multi_range_opt = dst_node->spec_list->s_id.scan_stats.multi_range_opt ? true :
 	      src_node->spec_list->s_id.scan_stats.multi_range_opt;
+	  if (src_node->spec_list->s_id.type == S_HEAP_SCAN && dst_node->spec_list->s_id.type == S_HEAP_SCAN)
+	    {
+	      xasl_merge_batch_stats (&dst_node->spec_list->s_id.scan_stats, dst_node->spec_list->s_id.s.hsid.batch_why_not,
+				      &src_node->spec_list->s_id.scan_stats, src_node->spec_list->s_id.s.hsid.batch_why_not);
+	    }
 	  if (src_node->spec_list->type == TARGET_HASH_PROBE && dst_node->spec_list->type == TARGET_HASH_PROBE)
 	    {
 	      xasl_merge_hash_join_stats (dst_node->spec_list, src_node->spec_list);

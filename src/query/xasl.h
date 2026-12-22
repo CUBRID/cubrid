@@ -1438,6 +1438,8 @@ struct access_spec_node
   bool cached_scan;		/* runtime-only cached-scan activation; not serialized */
   bool pruned;			/* true if partition pruning has been performed */
   bool clear_value_at_clone_decache;	/* true, if need to clear s_dbval at clone decache */
+  char *px_expr_compile_dump;	/* ;plan detail: the EXPR_COMPILE lines of a parallel worker that ran this scan's node, or
+				 * NULL (xasl_merge_stats ()) */
 #endif				/* #if defined (SERVER_MODE) || defined (SA_MODE) */
 };
 // *INDENT-OFF*

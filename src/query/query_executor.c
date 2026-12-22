@@ -2350,6 +2350,15 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 		}
 	    }
 	  memset (&p->s_id.scan_stats, 0, sizeof (SCAN_STATS));
+	  if (p->s_id.type == S_HEAP_SCAN)
+	    {
+	      /* opening the scan resets it too, but a scan that only parallel workers ran is not opened here */
+	      p->s_id.s.hsid.batch_why_not = NULL;
+	    }
+	  if (p->px_expr_compile_dump != NULL)
+	    {
+	      free_and_init (p->px_expr_compile_dump);
+	    }
 
 	  /* partition_stats points into parts, which is freed here or was freed on an open error; a cached
 	   * XASL clone keeps the spec, and the next trace-on scan would write through the stale pointer */

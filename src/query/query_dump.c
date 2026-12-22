@@ -4817,6 +4817,12 @@ qdump_print_plan_detail_spec_text (FILE * fp, ACCESS_SPEC_TYPE * spec, int inden
 	px_dump = storage->get_expr_compile_dump ().c_str ();
 	px_len = storage->get_expr_compile_dump ().size ();
       }
+    else if (spec->px_expr_compile_dump != NULL)
+      {
+	/* the workers of an outer scan ran this node */
+	px_dump = spec->px_expr_compile_dump;
+	px_len = strlen (px_dump);
+      }
   }
 #endif
   if (!has_filter && px_dump == NULL)
