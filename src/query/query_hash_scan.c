@@ -199,13 +199,6 @@ static int fhs_get_pseudo_key (THREAD_ENTRY * thread_p, RECDES * recdes_p, FHS_H
 /****************************************************************************/
 
 /*
- * qdata_hash_scan_method () - the method a hash table over a list's tuples takes within mem_limit
- *   returns: HASH_METH_IN_MEM (the tuples in memory), HASH_METH_HYBRID (their positions in memory),
- *	     HASH_METH_HASH_FILE (a hash file) or HASH_METH_NOT_USE (no list or no tuples)
- *   list_id(in): the list the table is built over, or NULL
- *   mem_limit(in): the bytes the table may take in memory
- */
-/*
  * qdata_hash_scan_heap_bytes () - heap bytes held by an IN_MEM or HYBRID hash list scan table (excluding slots)
  */
 UINT64
@@ -230,6 +223,13 @@ qdata_hash_scan_heap_bytes (const QFILE_LIST_ID * list_id, HASH_METHOD method)
   return 0;
 }
 
+/*
+ * qdata_hash_scan_method () - the method a hash table over a list's tuples takes within mem_limit
+ *   returns: HASH_METH_IN_MEM (the tuples in memory), HASH_METH_HYBRID (their positions in memory),
+ *	     HASH_METH_HASH_FILE (a hash file) or HASH_METH_NOT_USE (no list or no tuples)
+ *   list_id(in): the list the table is built over, or NULL
+ *   mem_limit(in): the bytes the table may take in memory
+ */
 HASH_METHOD
 qdata_hash_scan_method (const QFILE_LIST_ID * list_id, const UINT64 mem_limit)
 {
