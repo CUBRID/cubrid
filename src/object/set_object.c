@@ -6301,10 +6301,15 @@ setobj_release (COL * set)
  *  col(in): input collection
  *  set_domain(in/out): set domain to be build, requires an already created
  *			domain
+ * Note:
+ *    The server caches the result until it stops, so elements of one domain add it once, whatever their number is.
+ *    The domains keep the order in which their first elements come: a search for the first domain that takes a value
+ *    finds the same one as with the duplicates.
  */
 int
 setobj_build_domain_from_col (COL * col, TP_DOMAIN ** set_domain)
 {
+  TP_DOMAIN value_domain;
   int i;
   int error_status = NO_ERROR;
 
@@ -6313,11 +6318,32 @@ setobj_build_domain_from_col (COL * col, TP_DOMAIN ** set_domain)
       for (i = 0; i < col->size; i++)
 	{
 	  DB_VALUE *curr_value = INDEX (col, i);
+	  /* a JSON domain owns its validator, so it is not built on the stack */
+	  TP_DOMAIN *dbuf = DB_VALUE_DOMAIN_TYPE (curr_value) == DB_TYPE_JSON ? NULL : &value_domain;
+	  TP_DOMAIN *domain = tp_domain_resolve_value (curr_value, dbuf);
+	  TP_DOMAIN *curr_domain;
+
+	  for (curr_domain = *set_domain; curr_domain != NULL; curr_domain = curr_domain->next)
+	    {
+	      if (tp_domain_match (curr_domain, domain, TP_EXACT_MATCH))
+		{
+		  break;
+		}
+	    }
+	  if (curr_domain != NULL)
+	    {
+	      continue;
+	    }
+
 	  /* force copy of component set domains: domains are chained by next in the set domain, so cached/primary
 	   * domain should not be included in this chain; component domain is not cached - it should be freed when
 	   * collection domain is freed */
-	  TP_DOMAIN *curr_domain = tp_domain_copy (tp_domain_resolve_value (curr_value, NULL),
-						   false);
+	  curr_domain = domain != NULL ? tp_domain_copy (domain, false) : NULL;
+	  if (curr_domain == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error_status);
+	      return error_status;
+	    }
 
 	  error_status = tp_domain_add (set_domain, curr_domain);
 	  if (error_status != NO_ERROR)
