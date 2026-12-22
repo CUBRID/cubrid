@@ -573,8 +573,9 @@ namespace memoize
     , m_entry_heap_id (entry_heap_id)
     , m_must_clear (false)
     , m_key_value_map (0, key_hash_function {key_cnt}, key_equal_function {key_cnt},
-		       node_allocator<std::pair<DB_VALUE *const, DB_VALUE *>> (m_heap_id, m_entry_heap_id))
-    , m_current_value_list (heap_allocator<DB_VALUE *> (m_heap_id))
+		       node_allocator<std::pair<DB_VALUE *const, row *>> (m_heap_id, m_entry_heap_id))
+    , m_last_row (nullptr)
+    , m_next_row (nullptr)
     , disabled (false)
     , insert_stopped (false)
     , has_range (false)
@@ -583,7 +584,7 @@ namespace memoize
     , m_null_ends (nullptr)
     , m_null_ended (false)
   {
-    db_make_null (&m_matched);
+    m_matched.next = nullptr;
     m_elapsed_time = {0, 0};
     m_start_tick.tv = {0, 0};
     m_start_tick.tc = 0;
@@ -607,10 +608,7 @@ namespace memoize
 	for (auto &entry : m_key_value_map)
 	  {
 	    clear_values (entry.first, m_key_cnt);
-	    if (entry.second != nullptr && entry.second != &m_matched)
-	      {
-		clear_values (entry.second, m_value_cnt);
-	      }
+	    (void) clear_rows (entry.second);
 	  }
       }
 
@@ -636,7 +634,6 @@ namespace memoize
 
   void storage::init (std::vector<DB_VALUE *> &arg_key_ptr_src)
   {
-    m_current_value_list.reserve (m_value_cnt);
     m_lookup_key.resize (m_key_cnt);
     for (auto &dbval : arg_key_ptr_src)
       {
@@ -666,7 +663,7 @@ namespace memoize
     {
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
     });
-    DB_VALUE *v;
+    row *r;
     if (disabled)
       {
 	return result_code::FULL;
@@ -674,7 +671,6 @@ namespace memoize
 
     if (key_changed)
       {
-	m_current_value_list.clear();
 	key_changed = false;
 	/* a new key starts with no replay range. Without this a caller that stops after one
 	 * SUCCESS (an ANTI inner drops the outer on a cached match and is not re-entered) leaves
@@ -682,56 +678,40 @@ namespace memoize
 	 * once on the re-entry below, and the outer is emitted twice (CBRD-27465). */
 	has_range = false;
 
-	auto range = m_key_value_map.equal_range (lookup_key ());
+	auto it = m_key_value_map.find (lookup_key ());
 
-	if (range.first == range.second)
+	if (it == m_key_value_map.end ())
 	  {
-	    has_range = false;
 	    miss++;
 	    return result_code::NOT_FOUND;
 	  }
 
-	try
+	hit++;
+	r = it->second;
+	if (r == nullptr)
 	  {
-	    for (auto it = range.first; it != range.second; it++)
-	      {
-		m_current_value_list.push_back (it->second);
-	      }
-	  }
-	catch (const std::bad_alloc &e)
-	  {
-	    m_current_value_list.clear ();
-	    return result_code::ERROR;
-	  }
-
-	v = m_current_value_list.back();
-	m_current_value_list.pop_back();
-
-	if (v == nullptr)
-	  {
-	    hit++;
 	    return result_code::ENDED;
 	  }
 
-	hit++;
 	has_range = true;
+	m_next_row = r->next;
 	db_change_private_heap (thread_get_thread_entry_info(), heap_id);
 	restore_heap_id.release();
-	return set_value (v);
+	return set_value (r);
       }
 
     if (has_range)
       {
-	if (m_current_value_list.empty())
+	r = m_next_row;
+	if (r == nullptr)
 	  {
 	    has_range = false;
 	    return result_code::ENDED;
 	  }
-	v = m_current_value_list.back();
-	m_current_value_list.pop_back();
+	m_next_row = r->next;
 	db_change_private_heap (thread_get_thread_entry_info(), heap_id);
 	restore_heap_id.release();
-	return set_value (v);
+	return set_value (r);
       }
     else
       {
@@ -779,7 +759,6 @@ namespace memoize
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
     });
 
-    m_current_value_list.clear();
     key_changed = false;
     has_range = false;
     current_key_joined = false;
@@ -799,8 +778,23 @@ namespace memoize
 	return disabled ? result_code::FULL : result_code::SUCCESS;
       }
 
-    current_key_joined = true;
-    return add_entry (true);
+    row *r = m_match_only ? &m_matched : new_row ();
+    if (r == nullptr)
+      {
+	return result_code::ERROR;
+      }
+    if (!current_key_joined)
+      {
+	return store_key (r);
+      }
+
+    /* one more row of the key being filled */
+    if (!m_match_only)
+      {
+	m_last_row->next = r;
+	m_last_row = r;
+      }
+    return result_code::SUCCESS;
   }
 
   result_code storage::put_nullptr()
@@ -820,53 +814,95 @@ namespace memoize
 	return disabled ? result_code::FULL : result_code::SUCCESS;
       }
 
-    return add_entry (false);
+    return store_key (nullptr);
   }
 
-  /* stores the current outer row's key, with the inner row or with none; an error leaves nothing in the hash table */
-  result_code storage::add_entry (bool has_values)
+  /* Copies the current outer row's key or the inner row; a copy that finds no memory leaves nothing to clear. */
+  bool storage::clone_values (DB_VALUE *values, int cnt, bool is_key)
   {
-    const int value_cnt = has_values && !m_match_only ? m_value_cnt : 0;
-    /* an empty key takes room too: nullptr is no memory */
-    DB_VALUE *k = (DB_VALUE *) db_ostk_alloc (m_entry_heap_id, std::max (m_key_cnt + value_cnt, 1) * sizeof (DB_VALUE));
-    int cnt = 0;
+    QPROC_DB_VALUE_LIST it = m_val_list->valp;
+    int i;
 
-    if (k == nullptr)
+    for (i = 0; i < cnt; i++)
       {
-	return result_code::ERROR;
-      }
+	const DB_VALUE *src = is_key ? m_keyptr_src[i] : it->val;
 
-    while (cnt < m_key_cnt && qdata_clone_db_value (m_keyptr_src[cnt], &k[cnt], &m_must_clear))
-      {
-	cnt++;
-      }
-    if (cnt == m_key_cnt && value_cnt > 0)
-      {
-	for (QPROC_DB_VALUE_LIST it = m_val_list->valp;
-	     it != nullptr && qdata_clone_db_value (it->val, &k[cnt], &m_must_clear); it = it->next)
+	if (!qdata_clone_db_value (src, &values[i], &m_must_clear))
 	  {
-	    cnt++;
+	    clear_values (values, i);
+	    return false;
+	  }
+	if (!is_key)
+	  {
+	    it = it->next;
 	  }
       }
+    return true;
+  }
 
-    if (cnt == m_key_cnt + value_cnt)
+  row *storage::new_row ()
+  {
+    row *r = (row *) db_ostk_alloc (m_entry_heap_id, sizeof (row) + m_value_cnt * sizeof (DB_VALUE));
+
+    if (r == nullptr || !clone_values (r->values (), m_value_cnt, false))
       {
+	return nullptr;
+      }
+    r->next = nullptr;
+    m_value_sz += sizeof (row) + get_size (r->values (), m_value_cnt);
+    return r;
+  }
+
+  /* Stores the current outer row's key with its first row, or with none. */
+  result_code storage::store_key (row *r)
+  {
+    auto it = m_key_value_map.find (lookup_key ());
+
+    if (it == m_key_value_map.end ())
+      {
+	/* an empty key takes room too: nullptr is no memory */
+	DB_VALUE *k = (DB_VALUE *) db_ostk_alloc (m_entry_heap_id, std::max (m_key_cnt, 1) * sizeof (DB_VALUE));
+
+	if (k == nullptr || !clone_values (k, m_key_cnt, true))
+	  {
+	    (void) clear_rows (r);
+	    return result_code::ERROR;
+	  }
 	try
 	  {
-	    m_key_value_map.insert ({k, !has_values ? nullptr : m_match_only ? &m_matched : &k[m_key_cnt]});
-	    m_key_sz += get_size (k, m_key_cnt);
-	    m_value_sz += get_size (&k[m_key_cnt], value_cnt);
-	    m_hash_sz += hash_entry_sz;
-	    return result_code::SUCCESS;
+	    m_key_value_map.insert ({k, r});
 	  }
 	catch (const std::bad_alloc &e)
 	  {
-	    /* the values are cleared below, the room goes with the blocks */
+	    clear_values (k, m_key_cnt);
+	    (void) clear_rows (r);
+	    return result_code::ERROR;
 	  }
+	m_key_sz += get_size (k, m_key_cnt);
+	m_hash_sz += hash_entry_sz;
+      }
+    else if (it->second == nullptr)
+      {
+	it->second = r;
+      }
+    else if (r != nullptr && r != &m_matched)
+      {
+	/* the rows the key got before begin_key () stay in front */
+	row *last = it->second;
+
+	while (last->next != nullptr)
+	  {
+	    last = last->next;
+	  }
+	last->next = r;
       }
 
-    clear_values (k, cnt);
-    return result_code::ERROR;
+    if (r != nullptr)
+      {
+	m_last_row = r;
+	current_key_joined = true;
+      }
+    return result_code::SUCCESS;
   }
 
   /* Whether put () and put_nullptr () may add an entry; false either because the storage was disabled just now
@@ -913,30 +949,24 @@ namespace memoize
 
   /* The budget is used up: keep answering from what is stored instead of dropping it all (CBRD-27487);
    * can_insert () goes on judging the hit ratio on every miss and releases the storage below the threshold.
-   * put () stores one entry per inner row, so the current key holds only part of its result; a later hit
-   * would replay just that part, so its entries are taken out; their room goes with the blocks. */
+   * put () stores one inner row at a time, so the current key holds only part of its result; a later hit
+   * would replay just that part, so the key is taken out; its room goes with the blocks. */
   void storage::stop_insert ()
   {
     if (current_key_joined)
       {
-	auto range = m_key_value_map.equal_range (lookup_key ());
+	auto it = m_key_value_map.find (lookup_key ());
 
-	assert (range.first != range.second);
-	for (auto it = range.first; it != range.second;)
+	assert (it != m_key_value_map.end ());
+	if (it != m_key_value_map.end ())
 	  {
 	    DB_VALUE *k = it->first;
-	    DB_VALUE *v = it->second;
 
+	    m_value_sz -= clear_rows (it->second);
 	    m_key_sz -= get_size (k, m_key_cnt);
 	    m_hash_sz -= hash_entry_sz;
-	    it = m_key_value_map.erase (it);
-
+	    m_key_value_map.erase (it);
 	    clear_values (k, m_key_cnt);
-	    if (v != nullptr && v != &m_matched)
-	      {
-		m_value_sz -= get_size (v, m_value_cnt);
-		clear_values (v, m_value_cnt);
-	      }
 	  }
       }
 
@@ -949,6 +979,23 @@ namespace memoize
       {
 	pr_clear_value (&values[i]);
       }
+  }
+
+  /* clears the rows of a key; returns the size they were counted with */
+  size_t storage::clear_rows (row *r)
+  {
+    size_t size = 0;
+
+    if (r == &m_matched)
+      {
+	return 0;
+      }
+    for (; r != nullptr; r = r->next)
+      {
+	size += sizeof (row) + get_size (r->values (), m_value_cnt);
+	clear_values (r->values (), m_value_cnt);
+      }
+    return size;
   }
 
   size_t storage::get_size (const DB_VALUE *values, int cnt)
@@ -971,17 +1018,17 @@ namespace memoize
     return m_lookup_key.data ();
   }
 
-  result_code storage::set_value (const DB_VALUE *v)
+  result_code storage::set_value (row *r)
   {
     int i=0;
-    if (v == &m_matched)
+    if (r == &m_matched)
       {
 	return result_code::SUCCESS;
       }
     for (QPROC_DB_VALUE_LIST it = m_val_list->valp; it!=nullptr; it=it->next, i++)
       {
 	pr_clear_value (it->val);
-	pr_clone_value (&v[i], it->val);
+	pr_clone_value (&r->values ()[i], it->val);
       }
     return result_code::SUCCESS;
   }

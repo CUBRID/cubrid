@@ -140,9 +140,19 @@ namespace memoize
     ERROR = 4,
   };
 
-  /* An entry is an array of DB_VALUEs, the key first and the values of one inner row behind it. All entries of a storage
-   * have the same counts, live in the same blocks and go together, so counts, heap and blocks are the storage's: a
-   * storage can hold millions of entries. */
+  /* A key is an array of DB_VALUEs, and so are the values of an inner row, behind the link to the next row of the key. All
+   * keys of a storage have the same count, and all rows, and they live in the same blocks and go together: counts, heap
+   * and blocks are the storage's, since a storage can hold millions of rows. */
+  struct row
+  {
+    row *next;
+
+    DB_VALUE *values ()
+    {
+      return reinterpret_cast<DB_VALUE *> (this + 1);
+    }
+  };
+
   struct key_hash_function
   {
     int m_cnt;
@@ -156,8 +166,8 @@ namespace memoize
     bool operator() (const DB_VALUE *key1, const DB_VALUE *key2) const;
   };
 
-  /* a node of the hash table: the link, the pointers to the entry, the hash */
-  constexpr size_t hash_entry_sz = sizeof (std::pair<DB_VALUE *const, DB_VALUE *>) + sizeof (void *) * 2;
+  /* a node of the hash table: the link, the pointers to the key and to its first row, the hash */
+  constexpr size_t hash_entry_sz = sizeof (std::pair<DB_VALUE *const, row *>) + sizeof (void *) * 2;
 
   class storage
   {
@@ -229,10 +239,13 @@ namespace memoize
 
       /* the current outer row's key, for a lookup: the values stay the row's own */
       DB_VALUE *lookup_key ();
-      result_code add_entry (bool has_values);
+      bool clone_values (DB_VALUE *values, int cnt, bool is_key);
+      result_code store_key (row *r);
+      row *new_row ();
       void clear_values (DB_VALUE *values, int cnt);
+      size_t clear_rows (row *r);
       static size_t get_size (const DB_VALUE *values, int cnt);
-      result_code set_value (const DB_VALUE *v);
+      result_code set_value (row *r);
       bool can_insert ();
       void stop_insert ();
 
@@ -244,7 +257,7 @@ namespace memoize
        * &m_matched instead of cloning val_list, get() replays it without touching val_list; nullptr still
        * means "no match". The storage does not know the join type; the executor interprets the two. */
       const bool m_match_only;
-      DB_VALUE m_matched;
+      row m_matched;
       THREAD_ENTRY *m_thread_p;
       VAL_LIST *m_val_list;
 
@@ -257,9 +270,13 @@ namespace memoize
       const HL_HEAPID m_entry_heap_id;
       /* a stored value has memory of its own */
       bool m_must_clear;
-      std::unordered_multimap<DB_VALUE *, DB_VALUE *, key_hash_function, key_equal_function,
-	  node_allocator<std::pair<DB_VALUE *const, DB_VALUE *>>> m_key_value_map;
-      heap_vector<DB_VALUE *> m_current_value_list;
+      /* a key and its first row, nullptr when the inner has none for it; its rows are linked in the order they came */
+      std::unordered_map<DB_VALUE *, row *, key_hash_function, key_equal_function,
+	  node_allocator<std::pair<DB_VALUE *const, row *>>> m_key_value_map;
+      /* the last row of the key being filled, while current_key_joined */
+      row *m_last_row;
+      /* the row get () returns next, while has_range */
+      row *m_next_row;
       bool disabled;
       /* the budget is used up: lookups go on, nothing more is inserted */
       bool insert_stopped;
