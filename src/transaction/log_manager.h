@@ -82,6 +82,7 @@ extern int log_update_compatibility_and_release (THREAD_ENTRY * thread_p, float 
 extern void log_abort_all_active_transaction (THREAD_ENTRY * thread_p);
 extern void log_final (THREAD_ENTRY * thread_p);
 extern void log_stop_ha_delay_registration ();
+extern void log_stop_checkpoint_daemon ();
 extern void log_restart_emergency (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 				   const char *prefix_logname);
 extern void log_append_undoredo_data (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,
@@ -176,6 +177,11 @@ extern void log_append_run_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvin
 				     const VPID * rcv_vpid, int length, const void *data, const LOG_LSA * ref_lsa);
 extern int log_get_next_nested_top (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postpone_lsa,
 				    LOG_TOPOP_RANGE ** out_nxtop_range_stack);
+extern void log_append_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
+				  int data_size, const char *data);
+extern void log_append_repl_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
+				       int data_size, const char *data, bool by_keys, size_t key_begin,
+				       LOG_LSA * sysop_end_lsa_out);
 extern void log_append_repl_info (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
 
 extern void log_append_supplemental_info (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
@@ -244,6 +250,7 @@ extern INT64 log_get_clock_msec (void);
 extern void log_wakeup_remove_log_archive_daemon ();
 extern void log_wakeup_checkpoint_daemon ();
 extern void log_wakeup_log_flush_daemon ();
+extern void log_wakeup_log_flush_daemon_for_full_prior_list (THREAD_ENTRY * thread_p, const LOG_LSA * lsa);
 
 extern bool log_is_log_flush_daemon_available ();
 #if defined (SERVER_MODE)

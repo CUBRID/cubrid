@@ -170,6 +170,178 @@ qo_rewrite_select_queries (PARSER_CONTEXT * parser, PT_NODE ** nodep, PT_NODE **
 }
 
 /*
+ * qo_is_rownum_bound () - check if node can bound a ROWNUM comparison copied into another query
+ *   return: true for a numeric literal or a host variable
+ *   node(in):
+ */
+static bool
+qo_is_rownum_bound (const PT_NODE * node)
+{
+  return (PT_IS_HOSTVAR (node) || (PT_IS_VALUE_NODE (node) && PT_IS_NUMERIC_TYPE (node->type_enum)));
+}
+
+/*
+ * qo_has_rownum_in_select () - check if a SELECT of query numbers the rows it reads in its WHERE or select list
+ *   return: true if a SELECT of query, or of its set operation, has ROWNUM or INST_NUM () there
+ *   parser(in):
+ *   query(in):
+ */
+static bool
+qo_has_rownum_in_select (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  switch (query->node_type)
+    {
+    case PT_SELECT:
+      return (pt_has_inst_num (parser, query->info.query.q.select.where)
+	      || pt_has_inst_num (parser, query->info.query.q.select.list));
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      return (qo_has_rownum_in_select (parser, query->info.query.q.union_.arg1)
+	      || qo_has_rownum_in_select (parser, query->info.query.q.union_.arg2));
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_push_rownum_bound_to_derived () - copy an upper bound of a ROWNUM-only WHERE into the ordered derived table it
+ *                                      reads, as its FOR ORDERBY_NUM () term
+ *   return: void
+ *   parser(in):
+ *   query(in/out): SELECT node
+ *
+ * Note: when the query reads only this derived table and its WHERE has only ROWNUM terms, its k-th row is the k-th
+ *       row of the derived table, so the derived table may stop after n rows for an upper bound n, e.g. at an index
+ *       scan which skips its ORDER BY. The terms of the query are kept and only the upper bound is copied, since the
+ *       query numbers the rows again. The derived table has no LIMIT, FOR ORDERBY_NUM () or ROWNUM of its own.
+ *
+ *       select max (v.x) from (select x from t order by x) v where rownum = 1
+ *         => select max (v.x) from (select x from t order by x for orderby_num () <= 1) v where rownum = 1
+ *
+ *       qo_push_limit_to_union () copies the LIMIT of a UNION into its SELECTs in the same way.
+ */
+void
+qo_push_rownum_bound_to_derived (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *spec, *subquery, *term, *arg1, *arg2, *bound = NULL;
+  PT_OP_TYPE op;
+
+  if (!PT_IS_SELECT (query) || query->info.query.q.select.where == NULL)
+    {
+      return;
+    }
+
+  /* NO_PUSH_PRED as in the copy-push of WHERE terms (mq_copypush_sargable_terms_helper ()), and the SELECT of an
+   * UPDATE or DELETE or one with an analytic function, which reads all the rows before ROWNUM, as in the view merge
+   * check (mq_is_pushable_subquery ()) */
+  if ((query->info.query.q.select.hint & PT_HINT_NO_PUSH_PRED) || query->info.query.scan_op_type == S_DELETE
+      || query->info.query.scan_op_type == S_UPDATE || pt_has_analytic (parser, query))
+    {
+      return;
+    }
+
+  /* only one derived table, numbered in the order it is read */
+  spec = query->info.query.q.select.from;
+  if (spec == NULL || spec->next != NULL || spec->info.spec.derived_table_type != PT_IS_SUBQUERY)
+    {
+      return;
+    }
+
+  /* not a subquery folded to a value */
+  subquery = spec->info.spec.derived_table;
+  if (!PT_IS_QUERY (subquery))
+    {
+      return;
+    }
+
+  /* FOR ORDERBY_NUM () needs an ORDER BY; ORDER SIBLINGS BY is not handled, and the QUERY_CACHE hint as in
+   * mq_copypush_sargable_terms_helper (); a LIMIT or FOR ORDERBY_NUM () of its own is kept as qo_add_limit_clause ()
+   * does */
+  if (subquery->info.query.order_by == NULL || subquery->info.query.flag.order_siblings
+      || subquery->info.query.limit != NULL || subquery->info.query.orderby_for != NULL
+      || (PT_IS_SELECT (subquery) && (subquery->info.query.q.select.hint & PT_HINT_QUERY_CACHE)))
+    {
+      return;
+    }
+
+  /* ROWNUM of the derived table numbers its rows in the order they are read, which the bound may change as it may
+   * change the plan; the view merge gives up on it too (mq_is_rownum_only_predicate ()) */
+  if (qo_has_rownum_in_select (parser, subquery))
+    {
+      return;
+    }
+
+  for (term = query->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if (!PT_IS_EXPR_NODE (term) || term->or_next != NULL)
+	{
+	  return;
+	}
+
+      op = term->info.expr.op;
+      arg1 = term->info.expr.arg1;
+      arg2 = term->info.expr.arg2;
+
+      switch (op)
+	{
+	case PT_BETWEEN:
+	  /* ROWNUM BETWEEN low AND high: only high */
+	  if (!PT_IS_INSTNUM (arg1) || !PT_IS_EXPR_NODE_WITH_OPERATOR (arg2, PT_BETWEEN_AND)
+	      || !qo_is_rownum_bound (arg2->info.expr.arg1) || !qo_is_rownum_bound (arg2->info.expr.arg2))
+	    {
+	      return;
+	    }
+	  if (bound == NULL)
+	    {
+	      bound = arg2->info.expr.arg2;
+	    }
+	  break;
+
+	case PT_EQ:
+	case PT_LE:
+	case PT_LT:
+	case PT_GE:
+	case PT_GT:
+	  if (PT_IS_INSTNUM (arg2))
+	    {
+	      /* n > ROWNUM is ROWNUM < n */
+	      op = pt_converse_op (op);
+	      arg2 = arg1;
+	      arg1 = term->info.expr.arg2;
+	    }
+	  if (!PT_IS_INSTNUM (arg1) || !qo_is_rownum_bound (arg2))
+	    {
+	      return;
+	    }
+	  /* ROWNUM < n, = n or <= n stops at n at the latest */
+	  if (bound == NULL && (op == PT_EQ || op == PT_LE || op == PT_LT))
+	    {
+	      bound = arg2;
+	    }
+	  break;
+
+	default:
+	  return;
+	}
+    }
+
+  if (bound == NULL)
+    {
+      return;
+    }
+
+  /* as the LIMIT of an ordered query (pt_eval_type_pre ()); on NULL the query is left as is (qo_rewrite_queries ()) */
+  term = pt_limit_to_numbering_expr (parser, bound, PT_ORDERBY_NUM, false);
+  if (term != NULL)
+    {
+      subquery->info.query.orderby_for = term;
+    }
+}
+
+/*
  * qo_rewrite_index_hints () - Rewrite index hint list, removing useless hints
  *   return: PT_NODE *
  *   parser(in):
@@ -1677,7 +1849,8 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   int i, j;
   int const_order_count, order_move_count;
   bool need_merge_check;
-  bool has_orderbynum_with_groupby;
+  bool keep_one_order;
+  bool having_groupby_num;
   bool is_const_col;
   bool with_rollup;
 
@@ -1690,7 +1863,26 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   /* init */
   const_order_count = order_move_count = 0;
   need_merge_check = false;
-  has_orderbynum_with_groupby = false;
+
+  /* rows numbered after DISTINCT can be moved to neither inst_num () nor groupby_num (), and rows numbered after a
+   * HAVING with groupby_num () cannot be moved to groupby_num (): both bounds would read one counter */
+  keep_one_order = false;
+  having_groupby_num = false;
+  if (node->info.query.order_by != NULL && node->info.query.all_distinct != PT_DISTINCT
+      && node->info.query.q.select.group_by != NULL)
+    {
+      (void) parser_walk_tree (parser, node->info.query.q.select.having, pt_check_groupbynum_pre, NULL,
+			       pt_check_groupbynum_post, &having_groupby_num);
+    }
+  if (node->info.query.order_by != NULL && (node->info.query.all_distinct == PT_DISTINCT || having_groupby_num))
+    {
+      keep_one_order = node->info.query.orderby_for != NULL;
+      if (!keep_one_order)
+	{
+	  (void) parser_walk_tree (parser, node->info.query.q.select.list, pt_check_orderbynum_pre, NULL,
+				   pt_check_orderbynum_post, &keep_one_order);
+	}
+    }
 
   with_rollup = node->info.query.q.select.group_by != NULL && node->info.query.q.select.group_by->flag.with_rollup;
 
@@ -1720,11 +1912,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	  (void) parser_walk_tree (parser, node->info.query.q.select.list, pt_check_orderbynum_pre, NULL,
 				   pt_check_orderbynum_post, &ordbynum_flag);
 
-	  if (ordbynum_flag)
-	    {			/* found orderby_num() in the select list */
-	      has_orderbynum_with_groupby = true;	/* give up */
-	    }
-	  else
+	  if (!ordbynum_flag)
 	    {
 	      need_merge_check = true;	/* mark to checking */
 	    }
@@ -1746,6 +1934,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	      /* clear unnecessary node info */
 	      parser_free_tree (parser, node->info.query.order_by);
 	      node->info.query.order_by = NULL;
+	      PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY);
 	    }
 
 	  need_merge_check = false;	/* clear */
@@ -1796,6 +1985,11 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
       else
 	{
 	  is_const_col = qo_is_constant_order_expr (parser, node->info.query.q.select.where, col);
+	}
+
+      if (is_const_col && keep_one_order && order_prev == NULL && order_next == NULL)
+	{
+	  is_const_col = false;
 	}
 
       if (is_const_col)
@@ -1887,7 +2081,8 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
       /* the second phase, do check with reduced order by */
       if (need_merge_check)
 	{
-	  if (pt_sort_spec_cover (node->info.query.q.select.group_by, node->info.query.order_by))
+	  if (node->info.query.order_by == NULL
+	      || pt_sort_spec_cover (node->info.query.q.select.group_by, node->info.query.order_by))
 	    {
 	      if (qo_reduce_order_by_for (parser, node) != NO_ERROR)
 		{
@@ -1899,6 +2094,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 		  /* clear unnecessary node info */
 		  parser_free_tree (parser, node->info.query.order_by);
 		  node->info.query.order_by = NULL;
+		  PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY);
 		}
 
 	      need_merge_check = false;	/* clear */
@@ -1908,9 +2104,21 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  if (node->info.query.order_by == NULL)
 	    {
-	      /* move orderby_num() to inst_num() */
-	      if (node->info.query.orderby_for)
+	      bool to_groupby_num;
+
+	      to_groupby_num = (node->info.query.q.select.group_by != NULL
+				&& node->info.query.all_distinct != PT_DISTINCT);
+
+	      if (node->info.query.orderby_for && to_groupby_num)
 		{
+		  if (qo_reduce_order_by_for (parser, node) != NO_ERROR)
+		    {
+		      goto exit_on_error;
+		    }
+		}
+	      else if (node->info.query.orderby_for)
+		{
+		  /* move orderby_num() to inst_num() */
 		  PT_NODE *ord_num, *ins_num;
 
 		  ord_num = NULL;
@@ -1956,7 +2164,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 		  parser_free_tree (parser, ord_num);
 		  parser_free_tree (parser, ins_num);
 		}
-	      else if (has_orderbynum_with_groupby == true)
+	      else if (to_groupby_num)
 		{
 		  PT_NODE *ord_num, *grp_num;
 
@@ -3758,7 +3966,7 @@ qo_check_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * qu
 
 	      parser->custom_print = save_custom;	/* restore */
 
-	      if (pt_str_compare (parent_pred_const_str, child_pred_const_str, CASE_INSENSITIVE) == 0)
+	      if (pt_str_compare_print (parent_pred_const_str, child_pred_const_str) == 0)
 		{
 		  break;
 		}
@@ -4537,6 +4745,13 @@ qo_reset_location (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *cont
 {
   RESET_LOCATION_INFO *infop = (RESET_LOCATION_INFO *) arg;
 
+  if (PT_IS_QUERY (node))
+    {
+      /* a location in a subquery refers to a spec of its own FROM */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
   if (node->node_type == PT_EXPR && node->info.expr.location >= infop->start && node->info.expr.location <= infop->end)
     {
       node->info.expr.location = 0;
@@ -4984,9 +5199,17 @@ qo_hq_index_serves_child_lookup (PARSER_CONTEXT * parser, PT_NODE * pred, PT_NOD
 }
 
 /*
- * qo_hq_cast_walker () - detects a cast that can fail on a value it cannot
- *   convert: any cast written in the query, or a cast the compiler wrapped
- *   from a string to another type (its other wrapped casts only widen)
+ * qo_hq_cast_walker () - detects a cast that can fail on a value it cannot convert
+ *
+ * Behavior:
+ *   The casts detected:
+ *     - any cast written in the query
+ *     - a cast the compiler wrapped from a string to another type
+ *     - a cast the compiler wrapped from an ENUM to a type neither a string nor a number, which reads its label as a
+ *       string
+ *
+ * Reason:
+ *   The compiler's other wrapped casts only widen.
  */
 static PT_NODE *
 qo_hq_cast_walker (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -4997,126 +5220,45 @@ qo_hq_cast_walker (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *cont
     {
       *continue_walk = PT_LIST_WALK;
     }
-  else if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_CAST)
-	   && (!PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_CAST_WRAP)
-	       || (node->info.expr.arg1 != NULL && PT_IS_CHAR_STRING_TYPE (node->info.expr.arg1->type_enum)
-		   && !PT_IS_CHAR_STRING_TYPE (node->type_enum))))
+  else if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_CAST))
     {
-      *found = true;
-      *continue_walk = PT_STOP_WALK;
+      if (!PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_CAST_WRAP))
+	{
+	  /* a cast written in the query */
+	  *found = true;
+	  *continue_walk = PT_STOP_WALK;
+	}
+      else
+	{
+	  const PT_NODE *arg = node->info.expr.arg1;
+	  const PT_TYPE_ENUM to = node->type_enum;
+	  assert (arg != NULL);
+
+	  /* a wrapped cast from a string to another type, or from an ENUM to a type neither a string nor a number (a
+	   * number takes the ENUM's index) */
+	  if ((PT_IS_CHAR_STRING_TYPE (arg->type_enum) && !PT_IS_CHAR_STRING_TYPE (to))
+	      || (arg->type_enum == PT_TYPE_ENUMERATION && !PT_IS_CHAR_STRING_TYPE (to) && !PT_IS_NUMERIC_TYPE (to)))
+	    {
+	      *found = true;
+	      *continue_walk = PT_STOP_WALK;
+	    }
+	}
     }
 
   return node;
 }
 
 /*
- * qo_hq_fixed_numeric_key () - the precision and scale of a fixed NUMERIC key
- *   side
- *   return: false for a float NUMERIC or a side without a data type
- *   arg(in): a NUMERIC key side
- *   precision(out), scale(out): its precision and scale
- */
-static bool
-qo_hq_fixed_numeric_key (PT_NODE * arg, int *precision, int *scale)
-{
-  /* PRIOR is typed float NUMERIC, but its values keep the form of its operand */
-  if ((PT_IS_EXPR_NODE_WITH_OPERATOR (arg, PT_PRIOR) || PT_IS_EXPR_NODE_WITH_OPERATOR (arg, PT_QPRIOR))
-      && arg->info.expr.arg1 != NULL)
-    {
-      arg = arg->info.expr.arg1;
-    }
-  if (arg->data_type == NULL)
-    {
-      return false;
-    }
-  *precision = arg->data_type->info.data_type.precision;
-  *scale = arg->data_type->info.data_type.dec_precision;
-
-  return *precision > 0 && *precision <= DB_MAX_FIXED_NUMERIC_PRECISION;
-}
-
-/*
- * qo_hq_is_inexact_numeric_pair () - checks whether the hash list scan hashes
- *   a pair whose common type is NUMERIC through a DOUBLE that can round equal
- *   values of the two sides apart, or does not hash it at all
- *   return: true for such a pair
- *   prior(in): the side of a PT_EQ conjunct with PRIOR
- *   build(in): the other side
- * Note: the PRIOR key is typed float NUMERIC, so a pair with a NUMERIC PRIOR
- *       side hashes as DOUBLE; equal values of one fixed scale convert alike.
- *       A NUMERIC converts its coefficient with one rounding and then divides
- *       it by 10^scale, which rounds again unless the coefficient is below
- *       2^53 (15 digits); a negative scale or a float NUMERIC rounds as well.
- *       An integer PRIOR side and a fixed NUMERIC column hash in their common
- *       NUMERIC, or not at all beyond 38 digits.
- */
-static bool
-qo_hq_is_inexact_numeric_pair (PT_NODE * prior, PT_NODE * build)
-{
-  PT_NODE *arg[2] = { prior, build };
-  bool fixed[2] = { false, false };
-  int precision[2] = { 0, 0 };
-  int scale[2] = { 0, 0 };
-  int i;
-
-  if (prior->type_enum != PT_TYPE_NUMERIC && build->type_enum != PT_TYPE_NUMERIC)
-    {
-      return false;
-    }
-
-  for (i = 0; i < 2; i++)
-    {
-      switch (arg[i]->type_enum)
-	{
-	case PT_TYPE_NUMERIC:
-	  fixed[i] = qo_hq_fixed_numeric_key (arg[i], &precision[i], &scale[i]);
-	  break;
-	case PT_TYPE_SMALLINT:
-	  precision[i] = DB_SMALLINT_PRECISION;
-	  break;
-	case PT_TYPE_INTEGER:
-	  precision[i] = DB_INTEGER_PRECISION;
-	  break;
-	case PT_TYPE_BIGINT:
-	  precision[i] = DB_BIGINT_PRECISION;
-	  break;
-	case PT_TYPE_MAYBE:
-	  break;
-	default:
-	  /* the common type is not NUMERIC */
-	  return false;
-	}
-    }
-
-  if (precision[0] > 0 && prior->type_enum != PT_TYPE_NUMERIC && fixed[1] && PT_IS_NAME_NODE (build))
-    {
-      return MAX (precision[0], precision[1] - scale[1]) + MAX (scale[1], 0) > DB_MAX_FIXED_NUMERIC_PRECISION;
-    }
-
-  if (fixed[0] && fixed[1] && scale[0] == scale[1])
-    {
-      return false;
-    }
-
-  for (i = 0; i < 2; i++)
-    {
-      if (arg[i]->type_enum == PT_TYPE_NUMERIC && (!fixed[i] || scale[i] < 0 || (scale[i] > 0 && precision[i] > 15)))
-	{
-	  return true;
-	}
-    }
-
-  return false;
-}
-
-/*
  * qo_hq_is_unsafe_hash_key () - checks whether one PT_EQ conjunct, as a key of
  *   the hash list scan, can give a result other than the single-table plan
- * Note: a JSON key is hashed by its text, so JSON values that compare equal
- *       ('1.0' and '"1"' against '1') can hash apart. The build key is
- *       evaluated on every row, even one no parent reaches, so a cast there
- *       can fail where the single-table plan never evaluates it. A NUMERIC
- *       PRIOR key is hashed as DOUBLE (see qo_hq_is_inexact_numeric_pair).
+ *
+ * Behavior:
+ *   A conjunct is unsafe when its build side, or its column side paired with a constant, has a cast that can fail
+ *   (qo_hq_cast_walker ()).
+ *
+ * Reason:
+ *   The build key is evaluated on every row, even one no parent reaches, so a cast there can fail where the
+ *   single-table plan never evaluates it.
  */
 static bool
 qo_hq_is_unsafe_hash_key (PARSER_CONTEXT * parser, PT_NODE * term)
@@ -5132,11 +5274,6 @@ qo_hq_is_unsafe_hash_key (PARSER_CONTEXT * parser, PT_NODE * term)
       return false;
     }
 
-  if (arg1->type_enum == PT_TYPE_JSON || arg2->type_enum == PT_TYPE_JSON)
-    {
-      return true;
-    }
-
   (void) parser_walk_tree (parser, arg1, qo_hq_classify_arg_walker, &c1, NULL, NULL);
   (void) parser_walk_tree (parser, arg2, qo_hq_classify_arg_walker, &c2, NULL, NULL);
   if (c1.has_prior == c2.has_prior)
@@ -5150,12 +5287,6 @@ qo_hq_is_unsafe_hash_key (PARSER_CONTEXT * parser, PT_NODE * term)
       (void) parser_walk_tree (parser, c1.has_name ? arg1 : arg2, qo_hq_cast_walker, &found, NULL, NULL);
 
       return found;
-    }
-
-  /* TODO: a NUMERIC PRIOR key hashes as DOUBLE; drop the DOUBLE cases once it hashes exactly */
-  if (c1.has_prior ? qo_hq_is_inexact_numeric_pair (arg1, arg2) : qo_hq_is_inexact_numeric_pair (arg2, arg1))
-    {
-      return true;
     }
 
   (void) parser_walk_tree (parser, c1.has_prior ? arg2 : arg1, qo_hq_cast_walker, &found, NULL, NULL);
@@ -5197,18 +5328,17 @@ qo_hq_has_unsafe_hash_key (PARSER_CONTEXT * parser, PT_NODE * pred)
  *   generic path, whose hash list scan finds children in O(N+E) instead of
  *   rescanning the table for every parent row
  *   return: true to use the generic (materialize + hash list scan) path
- * Note: the single-table plan is kept only when the leading columns of an
- *       index are all fixed by equalities of the CONNECT BY predicate (to a
- *       constant, a host variable or a PRIOR expression, or to one of several
- *       such values by IN or OR) and one of them is the bare build-side column
- *       of a hashable equality, since only such an index finds the children of
- *       a parent by a key range: (pid) or (grp, pid) for PRIOR id = pid AND
- *       grp = 7 or grp IN (7, 8). An expression over the column
- *       (PRIOR id = pid + 0) cannot use any index. It is also kept when an
- *       equality conjunct is unsafe as a hash key (see
- *       qo_hq_is_unsafe_hash_key): a JSON side, a build side with a cast
- *       that can fail, or a NUMERIC pair whose DOUBLE hash can round equal
- *       values apart.
+ *
+ * Behavior:
+ *   - The single-table plan is kept only when the leading columns of an index are all fixed by equalities of the
+ *     CONNECT BY predicate, and one of them is the bare build-side column of a hashable equality:
+ *       + an equality fixes a column to a constant, a host variable or a PRIOR expression, or to one of several such
+ *         values by IN or OR
+ *       + only such an index finds the children of a parent by a key range: (pid) or (grp, pid) for PRIOR id = pid AND
+ *         grp = 7 or grp IN (7, 8)
+ *       + an expression over the column (PRIOR id = pid + 0) cannot use any index
+ *   - The single-table plan is also kept when an equality conjunct is unsafe as a hash key
+ *     (qo_hq_is_unsafe_hash_key ()): a build side with a cast that can fail.
  */
 static bool
 qo_hq_prefer_hash_over_single_table (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * spec)

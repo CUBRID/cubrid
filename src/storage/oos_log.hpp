@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -95,6 +94,7 @@ namespace oos_log
     return s_fp;
   }
 
+  __attribute__ ((format (printf, 5, 6)))
   inline void oos_log_debug_internal (OosLogLevel level,
 				      const char *file,
 				      int line,
@@ -132,6 +132,7 @@ namespace oos_log
       }
   }
 
+  __attribute__ ((format (printf, 5, 6)))
   inline void oos_log_server_internal (OosLogLevel level,
 				       const char *file,
 				       int line,
