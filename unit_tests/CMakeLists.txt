@@ -56,6 +56,7 @@ option (UNIT_TEST_CONNECTION "Unit testing: connection placement")
 option (UNIT_TEST_WORKER_POOL_ELASTIC "Unit testing: elastic worker pool capacity policy")
 option (UNIT_TEST_SYSTEM_PARAMETER "Unit testing: server check of a system parameter change request")
 option (UNIT_TEST_SYSTEM_CATALOG "Unit testing: catalog file records")
+option (UNIT_TEST_3RDPARTY_ORDER_DEPS "Unit testing: how objects wait for the 3rdparty libraries")
 option (UNIT_TEST_HISTOGRAM "Unit testing: histogram blob and join selectivity")
 
 message("  unit_tests/...")
@@ -200,6 +201,22 @@ if (UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
   message("    system_catalog")
   add_subdirectory(system_catalog)
 endif(UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
+
+if (UNIX AND (UNIT_TESTS OR UNIT_TEST_3RDPARTY_ORDER_DEPS))
+  # tests of the build itself: there is no module directory and nothing to compile
+  message("    3rdparty_order_deps")
+  find_package(Python3 3.7 COMPONENTS Interpreter)
+  if (Python3_Interpreter_FOUND)
+    add_test(NAME test_3rdparty_order_deps
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/cmake/check_3rdparty_order_deps.py
+              --ninja ${CMAKE_MAKE_PROGRAM} ${CMAKE_BINARY_DIR})
+    add_test(NAME test_3rdparty_order_deps_checker
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/cmake/test_check_3rdparty_order_deps.py)
+    set_tests_properties(test_3rdparty_order_deps test_3rdparty_order_deps_checker PROPERTIES TIMEOUT 60)
+  else ()
+    message(WARNING "The 3rdparty_order_deps tests are not registered: they need Python 3.7 or newer")
+  endif ()
+endif (UNIX AND (UNIT_TESTS OR UNIT_TEST_3RDPARTY_ORDER_DEPS))
 
 if (UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
   message("    histogram")
