@@ -441,7 +441,10 @@ static void log_abort_task_execute (cubthread::entry &thread_ref, LOG_TDES &tdes
 // *INDENT-OFF*
 static cubthread::daemon *log_Clock_daemon = NULL;
 static cubthread::daemon *log_Checkpoint_daemon = NULL;
+/* the checkpoint daemon's first run checkpoints only when one is due; that run and a checkpoint request clear it */
+static std::atomic_bool log_Checkpoint_skip_first_run = {false};
 static cubthread::daemon *log_Remove_log_archive_daemon = NULL;
+static std::atomic_bool log_Remove_log_archive_has_been_requested = {false};
 static cubthread::daemon *log_Check_ha_delay_info_daemon = NULL;
 
 static cubthread::daemon *log_Flush_daemon = NULL;
@@ -11270,6 +11273,10 @@ log_wakeup_remove_log_archive_daemon ()
 {
   if (log_Remove_log_archive_daemon)
     {
+      /* the daemon drops a wakeup that comes while it runs: the flag keeps the request. the daemon runs again when the
+       * flag is set during its run, or at its next timed wake when the flag is set after its last check. with the
+       * interval 0 the flag also tells this wakeup from the timed one that only reads the parameter again */
+      log_Remove_log_archive_has_been_requested = true;
       log_Remove_log_archive_daemon->wakeup ();
     }
 }
@@ -11284,6 +11291,8 @@ log_wakeup_checkpoint_daemon ()
 {
   if (log_Checkpoint_daemon)
     {
+      // the first run serves a request made before it: the wakeup is lost while the daemon is not waiting
+      log_Checkpoint_skip_first_run = false;
       log_Checkpoint_daemon->wakeup ();
     }
 }
@@ -11354,6 +11363,17 @@ log_checkpoint_execute (cubthread::entry & thread_ref)
   if (!BO_IS_SERVER_RESTARTED ())
     {
       // wait for boot to finish
+      log_Checkpoint_skip_first_run = false;
+      return;
+    }
+
+  // the daemon runs the task once before its first wait, and that run may come after the boot. The boot needs no
+  // checkpoint (after a clean shutdown nothing is left to redo; restart recovery ends with one, or the boot retries
+  // it), so the first run checkpoints only when one was requested or is due by log size (as after a failed retry);
+  // otherwise checkpoint_interval or checkpoint_every_size decides. A request after this test and before the wait is
+  // lost, as after any run.
+  if (log_Checkpoint_skip_first_run.exchange (false) && !LOG_ISCHECKPOINT_TIME ())
+    {
       return;
     }
 
@@ -11370,59 +11390,19 @@ log_checkpoint_execute (cubthread::entry & thread_ref)
 class log_remove_log_archive_daemon_task : public cubthread::entry_task
 {
   private:
-    using clock = std::chrono::system_clock;
+    // with the interval 0 the daemon wakes this often only to read the parameter again, so that a value changed
+    // while no archive is made takes effect
+    static constexpr int PARAM_RECHECK_SEC = 60;
 
-    bool m_is_timed_wait;
-    cubthread::delta_time m_period;
-    std::chrono::milliseconds m_param_period;
-    clock::time_point m_log_deleted_time;
-
-    void compute_period ()
+  public:
+    void get_remove_log_archives_interval (bool & is_timed_wait, cubthread::delta_time & period)
     {
-      // fetch remove log archives interval
       int remove_log_archives_interval_sec = prm_get_integer_value (PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL);
       assert (remove_log_archives_interval_sec >= 0);
 
-      // cache interval for later use
-      m_param_period = std::chrono::milliseconds (remove_log_archives_interval_sec * 1000);
-
-      if (m_param_period > std::chrono::milliseconds (0))
-	{
-	  m_is_timed_wait = true;
-	  clock::time_point now = clock::now ();
-
-	  // now - m_log_deleted_time: represents time elapsed since last log archive deletion
-	  if ((now - m_log_deleted_time) > m_param_period)
-	    {
-	      m_period = m_param_period;
-	    }
-	  else
-	    {
-	      m_period = m_param_period - (now - m_log_deleted_time);
-	    }
-	}
-      else
-	{
-	  // infinite wait
-	  m_is_timed_wait = false;
-	}
-    }
-
-  public:
-    log_remove_log_archive_daemon_task ()
-      : m_is_timed_wait (true)
-      , m_period (0)
-      , m_param_period (0)
-      , m_log_deleted_time ()
-    {
-      // initialize period
-      compute_period ();
-    }
-
-    void get_remove_log_archives_interval (bool & is_timed_wait, cubthread::delta_time & period)
-    {
-      period = m_period;
-      is_timed_wait = m_is_timed_wait;
+      is_timed_wait = true;
+      period = std::chrono::seconds (remove_log_archives_interval_sec > 0 ? remove_log_archives_interval_sec :
+				      PARAM_RECHECK_SEC);
     }
 
     void execute (cubthread::entry & thread_ref) override
@@ -11433,27 +11413,21 @@ class log_remove_log_archive_daemon_task : public cubthread::entry_task
 	  return;
 	}
 
-      // compute wait period based on configured interval
-      compute_period ();
-
-      if (m_is_timed_wait)
+      if (prm_get_integer_value (PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL) == 0 && !log_Remove_log_archive_has_been_requested)
 	{
-	  if (m_period != m_param_period)
-	    {
-	      // do not delete logs. wait more time
-	      return;
-	    }
-	  if (logpb_remove_archive_logs_exceed_limit (&thread_ref, 1) > 0)
-	    {
-	      // a log was deleted
-	      m_log_deleted_time = clock::now ();
-	    }
+	  // with the interval 0 archives are removed only when the daemon is woken: a new archive is made, or a
+	  // checkpoint releases archives
+	  return;
 	}
-      else
+
+      // remove all unnecessary logs. a wakeup that came while this ran was dropped, and what it was for (a new
+      // archive, or archives that a checkpoint released) may come after the run read the log header: run again
+      do
 	{
-	  // remove all unnecessary logs
+	  log_Remove_log_archive_has_been_requested = false;
 	  logpb_remove_archive_logs_exceed_limit (&thread_ref, 0);
 	}
+      while (log_Remove_log_archive_has_been_requested);
     }
 };
 #endif /* SERVER_MODE */
@@ -11618,6 +11592,8 @@ void
 log_checkpoint_daemon_init ()
 {
   assert (log_Checkpoint_daemon == NULL);
+
+  log_Checkpoint_skip_first_run = true;
 
   cubthread::looper looper = cubthread::looper (log_get_checkpoint_interval);
   cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (log_checkpoint_execute);

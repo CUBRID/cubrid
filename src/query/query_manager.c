@@ -4250,6 +4250,9 @@ qmgr_dblink_add_conn_handle (THREAD_ENTRY * thread_p, int conn_handle, char *con
 
   dblink_conn_entry->conn_info.conn_handle = conn_handle;
   dblink_conn_entry->conn_info.xa_unsupported = false;
+  /* filled by the first phase insert or by a scan of _db_global_tran: until then NULL, so a use before that is
+   * caught by the OID_ISNULL guard of find_row () */
+  OID_SET_NULL (&dblink_conn_entry->conn_info.global_tran_oid);
   dblink_conn_entry->is_2pc_participant = set_participant;
   dblink_conn_entry->has_uncommitted_dml = false;
 
