@@ -192,7 +192,8 @@
    && ((xasl)->aptr_list == NULL) && ((xasl)->scan_ptr == NULL))
 
 /* Give back the row lock of an object the predicate rejected.  A request the scan counted as the statement's
- * gives its count back too, or the statement's release would undo a request nobody holds. */
+ * gives its count back too, or the statement's release would undo a request nobody holds.  The NULL row of an
+ * outer join locked nothing, and an index scan still points at the last row it read. */
 #define QEXEC_UNLOCK_UNQUALIFIED_OID(thread_p, xasl) \
   do \
     { \
@@ -200,6 +201,10 @@
       SCAN_ID *scan_id = &xasl->curr_spec->s_id; \
       const OID *unlock_oid = NULL; \
       const OID *unlock_class_oid = NULL; \
+      if (scan_id->null_fetched) \
+	{ \
+	  break; \
+	} \
       if (scan_id->type == S_HEAP_SCAN) \
 	{ \
 	  unlock_oid = &scan_id->s.hsid.curr_oid; \
@@ -12081,6 +12086,11 @@ qexec_is_cached_scan_eligible (ACCESS_SPEC_TYPE * specp, SCAN_OPERATION_TYPE sca
  * then just passed this spec's data filter on this thread, and an expression the filter computed
  * for the row is current.  A BUILDVALUE output list is evaluated after the scan, not per row, so
  * only its aggregate operands take part.
+ *
+ * The node types here must be the ones XASL generation compiles the program image with this
+ * spec for (xts_process_xasl_node ()): the server binds that image and does not compile the
+ * list itself, so a node the image was written without a spec for (a HASHBUILD_PROC) gets
+ * no spec here either.
  */
 void
 qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
@@ -12089,7 +12099,7 @@ qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
     {
       return;
     }
-  if ((xasl->type == BUILDLIST_PROC || xasl->type == HASHBUILD_PROC) && xasl->outptr_list != NULL)
+  if (xasl->type == BUILDLIST_PROC && xasl->outptr_list != NULL)
     {
       xasl->outptr_list->eval_prog_share_spec = spec;
     }
@@ -20046,6 +20056,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 				    {
 				      return S_ERROR;
 				    }
+				  scan_ptr_qualified = true;
 				}
 			      else
 				{
@@ -20119,10 +20130,8 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 
 			  if (xs_scan == S_END)
 			    {
-			      if (!scan_ptr_qualified)
-				{
-				  qualified = false;
-				}
+			      /* the row qualifies when any of its joined rows did; ROWNUM may have rejected the last one */
+			      qualified = scan_ptr_qualified;
 			    }
 			  else	/* an error happened */
 			    {
