@@ -7739,16 +7739,16 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
  *   xasl(in) : the XASL cache entry of the query
  *   no_snapshot_is_older(in) : the result when the transaction has no snapshot and a change is recorded
  *
- * Note: called within CSECT_QPROC_LIST_CACHE. Every commit a snapshot does not see has an MVCCID at or above the
- *       lowest active MVCCID of the snapshot, and the slot keeps the highest MVCCID of the commits of its classes.
- *       So a slot below that bound means the snapshot sees every recorded commit of the classes; a slot at or above
- *       it may hide a commit with a smaller MVCCID that ended after the one recorded (commits do not come in MVCCID
- *       order), so it counts as missed. A snapshot taken now sees every recorded change whose transaction has
- *       finished committing, so without a snapshot a lookup is not older than any change: an entry is only stored
- *       by a snapshot that sees every recorded change (or before the change, then the commit removes it). Only the
- *       lookup of a read committed statement comes without a snapshot: a statement that reads a cached subquery,
- *       or a repeatable read transaction, takes its snapshot before the lookup, as the statement reads its
- *       classes with it.
+ * Note: called within CSECT_QPROC_LIST_CACHE. Every commit a snapshot does not see has an MVCCID at or above the lowest
+ *       active MVCCID of the snapshot (computed from its active list), and the slot keeps the highest MVCCID of the
+ *       commits of its classes. So a slot below that bound means the snapshot sees every recorded commit of the
+ *       classes; a slot at or above it may hide a commit with a smaller MVCCID that ended after the one recorded
+ *       (commits do not come in MVCCID order), so it counts as missed. A snapshot taken now sees every recorded change
+ *       whose transaction has finished committing, so without a snapshot a lookup is not older than any change: an
+ *       entry is only stored by a snapshot that sees every recorded change (or before the change, then the commit
+ *       removes it). Only the lookup of a read committed statement comes without a snapshot: a statement that reads a
+ *       cached subquery, or a repeatable read transaction, takes its snapshot before the lookup, as the statement reads
+ *       its classes with it.
  */
 static bool
 qfile_is_list_cache_older_than_change (THREAD_ENTRY * thread_p, const XASL_CACHE_ENTRY * xasl,
@@ -7757,6 +7757,7 @@ qfile_is_list_cache_older_than_change (THREAD_ENTRY * thread_p, const XASL_CACHE
   LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
   MVCC_SNAPSHOT *snapshot;
   MVCCID change_mvccid;
+  MVCCID lowest_unseen = MVCCID_NULL;
   int i;
 
   snapshot = (tdes != NULL && tdes->mvccinfo.snapshot.valid) ? &tdes->mvccinfo.snapshot : NULL;
@@ -7778,9 +7779,22 @@ qfile_is_list_cache_older_than_change (THREAD_ENTRY * thread_p, const XASL_CACHE
 	  continue;
 	}
 
-      if (!MVCC_ID_PRECEDES (change_mvccid, snapshot->lowest_active_mvccid))
+      if (lowest_unseen == MVCCID_NULL)
 	{
-	  /* a commit at or above the lowest active MVCCID of the snapshot may be one the snapshot does not see */
+	  /* the lowest MVCCID the snapshot may not see, from its own active list: snapshot->lowest_active_mvccid copies
+	   * the global lowest active MVCCID, which may lag (mvcctable::complete_mvcc () does not always advance it)
+	   * and then refused every store until it moved again. The snapshot sees every MVCCID below that copy, so the
+	   * bound is the higher of the two */
+	  lowest_unseen = snapshot->m_active_mvccs.compute_lowest_active_mvccid ();
+	  if (MVCC_ID_PRECEDES (lowest_unseen, snapshot->lowest_active_mvccid))
+	    {
+	      lowest_unseen = snapshot->lowest_active_mvccid;
+	    }
+	}
+
+      if (!MVCC_ID_PRECEDES (change_mvccid, lowest_unseen))
+	{
+	  /* a commit at or above the lowest MVCCID the snapshot may not see may be one it does not see */
 	  return true;
 	}
     }
