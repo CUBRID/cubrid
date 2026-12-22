@@ -107,6 +107,8 @@ static int db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_
 static int db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
 static int db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
 static void db_drop_auto_params (PARSER_CONTEXT * parser, int count_before);
+static int db_keep_text_values (DB_SESSION * session, int count, const DB_VALUE * values);
+static void db_forget_text_values (DB_SESSION * session);
 static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
 static int is_vclass_object (MOBJ class_);
 static char *get_reasonable_predicate (DB_ATTRIBUTE * att, char *predicate, int predicate_buf_sz);
@@ -1202,6 +1204,8 @@ db_open_local (void)
   session->column_check = DB_COLUMNS_NOT_CHECKED;
   session->compile_env_version = compile_env_version;
   session->compiled_before_execution = false;
+  session->text_values = NULL;
+  session->text_value_count = 0;
 
   return session;
 }
@@ -1844,15 +1848,65 @@ db_set_host_var_compiled_domains (PARSER_CONTEXT * parser)
 }
 
 /*
- * db_forget_host_var_positions () - CBRD-27763: before the next statement of a text of several statements compiles, drop
- *   the positions the statement before it gave the host variables: the auto-parameterized literals, the derived
- *   positions and the domains. That statement has run already (the CAS compiles each one just before it executes it),
- *   and the first translation of a statement makes its positions only when there are none
- *   (pt_assign_host_var_positions ()). The values of the user's positions stay.
+ * db_keep_text_values () - CBRD-27763: keep a copy of the values bound to a text of several statements
+ * return : NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY (set)
+ * session(in/out) : the session of the text
+ * count(in) : the values
+ * values(in) : the values bound
+ */
+static int
+db_keep_text_values (DB_SESSION * session, int count, const DB_VALUE * values)
+{
+  db_forget_text_values (session);
+  if (count <= 0 || values == NULL)
+    {
+      return NO_ERROR;
+    }
+  session->text_values = (DB_VALUE *) malloc (count * sizeof (DB_VALUE));
+  if (session->text_values == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (count * sizeof (DB_VALUE)));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  for (int i = 0; i < count; i++)
+    {
+      pr_clone_value (&values[i], &session->text_values[i]);
+    }
+  session->text_value_count = count;
+  return NO_ERROR;
+}
+
+/*
+ * db_forget_text_values () - CBRD-27763: free the copy db_keep_text_values () made
+ * session(in/out) : the session of the text
  */
 static void
-db_forget_host_var_positions (PARSER_CONTEXT * parser)
+db_forget_text_values (DB_SESSION * session)
 {
+  if (session->text_values != NULL)
+    {
+      for (int i = 0; i < session->text_value_count; i++)
+	{
+	  pr_clear_value (&session->text_values[i]);
+	}
+      free_and_init (session->text_values);
+    }
+  session->text_value_count = 0;
+}
+
+/*
+ * db_forget_host_var_positions () - CBRD-27763: before the next statement of a text of several statements compiles, drop
+ *   what the statement before it made of the host variables: the auto-parameterized literals, the derived positions,
+ *   the domains and the classes of the positions, and the values its classes changed (an operand of IS NULL only
+ *   becomes NULL or 1, pt_classify_host_var_positions ()). That statement has run already (the CAS compiles each one
+ *   just before it executes it), and the first translation of a statement makes its positions and classes only when
+ *   there are none (pt_assign_host_var_positions ()). Each statement starts from the values the driver bound.
+ */
+static void
+db_forget_host_var_positions (DB_SESSION * session)
+{
+  PARSER_CONTEXT *parser = session->parser;
+
   for (int i = parser->host_var_count; i < parser->host_var_count + parser->auto_param_count; i++)
     {
       db_value_clear (&parser->host_variables[i]);
@@ -1875,6 +1929,19 @@ db_forget_host_var_positions (PARSER_CONTEXT * parser)
 	{
 	  parser->host_var_bind_domains[i] = NULL;
 	}
+      if (i < session->text_value_count)
+	{
+	  pr_clear_value (&parser->host_variables[i]);
+	  pr_clone_value (&session->text_values[i], &parser->host_variables[i]);
+	}
+    }
+  if (parser->host_var_format_classes != NULL)
+    {
+      free_and_init (parser->host_var_format_classes);
+    }
+  if (parser->host_var_elt_indexes != NULL)
+    {
+      free_and_init (parser->host_var_elt_indexes);
     }
 }
 
@@ -2028,9 +2095,10 @@ db_compile_statement_local_internal (DB_SESSION * session)
   /* forget about any previous parsing errors, if any */
   pt_reset_error (parser);
 
-  if (session->dimension > 1 && parser->host_var_derived_from != NULL)
+  if (session->dimension > 1
+      && (parser->host_var_derived_from != NULL || (stmt_ndx > 0 && session->text_values != NULL)))
     {
-      db_forget_host_var_positions (parser);
+      db_forget_host_var_positions (session);
     }
 
   /* CBRD-27583: the session's host variables are this statement's only when it has markers of its own: an EXECUTE
@@ -3197,6 +3265,13 @@ db_push_values (DB_SESSION * session, int count, DB_VALUE * in_values)
       if (parser)
 	{
 	  pt_set_host_variables (parser, count, in_values);
+	  /* CBRD-27763: the driver binds a text of several statements before any of them compiles; an EXECUTE in a
+	   * text binds its own values later */
+	  if (session->dimension > 1 && session->stmt_ndx == 0
+	      && db_keep_text_values (session, count, in_values) != NO_ERROR)
+	    {
+	      return er_errid ();
+	    }
 
 	  if (parser->host_var_count > 0 && parser->flag.set_host_var == 0)
 	    {
@@ -6802,6 +6877,7 @@ db_close_session_local (DB_SESSION * session)
       plan->next = NULL;
       db_close_session_local (plan);
     }
+  db_forget_text_values (session);
   prepared = session->next;
   while (prepared)
     {
