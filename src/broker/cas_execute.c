@@ -1786,6 +1786,13 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
   num_markers = get_num_markers_from_parser (session);
   srv_handle->num_statements = db_statement_count (session);
   srv_handle->compiles_with_values = db_driver_compiles_with_values (session);
+  if (db_driver_text_executes_prepared (session))
+    {
+      /* CBRD-27763: the EXECUTE would replace the bound values of the statements after it */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_MULTIPLE_STATEMENT, 0);
+      err_code = ERROR_INFO_SET (ER_IT_MULTIPLE_STATEMENT, DBMS_ERROR_INDICATOR);
+      goto prepare_error;
+    }
 
   updatable_flag = flag & CCI_PREPARE_UPDATABLE;
   if (updatable_flag)

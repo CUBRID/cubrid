@@ -7289,6 +7289,31 @@ db_driver_compiles_with_values (DB_SESSION * session)
   return false;
 }
 
+/*
+ * db_driver_text_executes_prepared () - CBRD-27763: whether a text of several statements with host variables has an
+ *   EXECUTE. The EXECUTE puts the values of its prepared statement into the host variables of the session, where the
+ *   statements after it would find them in place of the values the driver bound, so the CAS refuses such a text.
+ * return : true for such a text
+ * session(in) : the parsed statements
+ */
+bool
+db_driver_text_executes_prepared (DB_SESSION * session)
+{
+  if (session->dimension < 2 || session->parser->host_var_count <= 0)
+    {
+      return false;
+    }
+
+  for (int i = 0; i < session->dimension; i++)
+    {
+      if (session->statements[i] != NULL && session->statements[i]->node_type == PT_EXECUTE_PREPARE)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
 #if !defined (SERVER_MODE)
 /*
  * db_get_parser() - This function returns session's parser
