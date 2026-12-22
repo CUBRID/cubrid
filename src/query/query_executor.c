@@ -12086,6 +12086,11 @@ qexec_is_cached_scan_eligible (ACCESS_SPEC_TYPE * specp, SCAN_OPERATION_TYPE sca
  * then just passed this spec's data filter on this thread, and an expression the filter computed
  * for the row is current.  A BUILDVALUE output list is evaluated after the scan, not per row, so
  * only its aggregate operands take part.
+ *
+ * The node types here must be the ones XASL generation compiles the program image with this
+ * spec for (xts_process_xasl_node ()): the server binds that image and does not compile the
+ * list itself, so a node the image was written without a spec for (a HASHBUILD_PROC) gets
+ * no spec here either.
  */
 void
 qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
@@ -12094,7 +12099,7 @@ qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
     {
       return;
     }
-  if ((xasl->type == BUILDLIST_PROC || xasl->type == HASHBUILD_PROC) && xasl->outptr_list != NULL)
+  if (xasl->type == BUILDLIST_PROC && xasl->outptr_list != NULL)
     {
       xasl->outptr_list->eval_prog_share_spec = spec;
     }
