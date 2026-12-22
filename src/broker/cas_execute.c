@@ -303,6 +303,7 @@ static void sch_append_name_condition (char **sql_p, int *avail_size, const char
 static short constraint_dbtype_to_castype (int db_const_type);
 
 static T_PREPARE_CALL_INFO *make_prepare_call_info (int num_args, int is_first_out);
+static int get_num_markers_from_parser (DB_SESSION * session);
 static void prepare_call_info_dbval_clear (T_PREPARE_CALL_INFO * call_info);
 static int fetch_call (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 #define check_class_chn(s) 0
@@ -1718,6 +1719,9 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 	  goto prepare_error;
 	}
 
+      /* "? =" of the return value was cut off before parsing: add it back */
+      num_markers = get_num_markers_from_parser (session) + is_first_out;
+
       stmt_id = db_compile_statement (session);
       // This is reached when calling an SP function or method using CallableStatement.       
       if (session->statements && session->statements[0])
@@ -1732,7 +1736,6 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 	  goto prepare_error;
 	}
 
-      num_markers = get_num_markers (sql_stmt);
       stmt_type = CUBRID_STMT_CALL_SP;
       srv_handle->is_prepared = TRUE;
 
@@ -1762,6 +1765,7 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 	{
 	  /* what the steps below set up, a kept session has: one statement (stmt_cache::store::make_record ()), and
 	   * neither OIDs nor a pinned XASL (stmt_cache_serves ()) */
+	  num_markers = get_num_markers_from_parser (session);
 	  stmt_id = 1;
 	  goto prepare_compiled;
 	}
@@ -1775,6 +1779,8 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
       goto prepare_error;
     }
+  /* take the marker count from the parse, before compiling (see get_num_markers_from_parser) */
+  num_markers = get_num_markers_from_parser (session);
   err_code = db_check_driver_multiple_statements (session);
   if (err_code != NO_ERROR)
     {
@@ -1823,7 +1829,6 @@ prepare_compiled:
 	  session = NULL;
 	  /* PT_* node types map 1:1 to CUBRID_STMT_*; REPLACE is parsed as PT_INSERT */
 	  stmt_type = (char) ntype;
-	  num_markers = get_num_markers (sql_stmt);
 	}
       else
 	{
@@ -1834,7 +1839,6 @@ prepare_compiled:
     }
   else
     {
-      num_markers = get_num_markers (sql_stmt);
       stmt_type = db_get_statement_type (session, stmt_id);
       srv_handle->is_prepared = TRUE;
     }
@@ -1843,10 +1847,12 @@ prepare_result_set:
   srv_handle->prepare_flag = flag;
 
   /* query replace: the replacement (NEW) query was prepared above, so num_markers
-   * is the authoritative K_replace.  obtain K_orig from the original query, validate
-   * the BIND_MAP, and record both counts on the handle.  on an invalid mapping
+   * is the authoritative K_replace.  obtain K_orig by parsing the original query
+   * (qr_count_orig_markers, same parser basis as K_replace), validate the BIND_MAP,
+   * and record both counts on the handle.  on an unparsable ORIG or an invalid mapping
    * the rule is unusable: fail the prepare so fn_prepare_internal falls back to
-   * the original query.  (replace_rule_idx is always -1 for CCI_PREPARE_CALL.) */
+   * the original query.  running out of memory there fails with a CAS error, which
+   * keeps the rule (qr_exec_error_tier ()).  (replace_rule_idx is always -1 for CCI_PREPARE_CALL.) */
   if (replace_rule_idx >= 0)
     {
       /* marker counts and BIND_MAP validity depend only on the rule's immutable
@@ -1857,7 +1863,12 @@ prepare_result_set:
 
       if (k_orig < 0)
 	{
-	  k_orig = get_num_markers ((char *) qr_get_orig_query (replace_rule_idx));
+	  if (qr_count_orig_markers (replace_rule_idx, &k_orig) != NO_ERROR)
+	    {
+	      /* out of memory: not a defect of the rule, so this request falls back and the rule is kept */
+	      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+	      goto prepare_error;
+	    }
 
 	  if (!qr_validate_markers (replace_rule_idx, k_orig, num_markers))
 	    {
@@ -11295,6 +11306,28 @@ constraint_dbtype_to_castype (int db_const_type)
     }
 
   return CCI_CONSTRAINT_TYPE_INDEX;
+}
+
+/*
+ * get_num_markers_from_parser () - number of input markers ('?', '?:n') the parser found
+ *   return: host variable count of the parsed buffer, 0 if none was parsed
+ *   session(in): a session from db_open_buffer () before it is compiled, or one the statement cache kept
+ *
+ * NOTE: compiling an EXECUTE statement replaces parser->host_var_count with the host variables of the
+ *       statement it runs, so a new session is read before db_compile_statement (). A kept session holds
+ *       one SELECT or DML statement (stmt_cache::store::make_record ()), whose compilation leaves it as parsed.
+ *       The lexer takes the count, so a '?' or a quote in a string, a quoted identifier or a PL/CSQL body
+ *       is not miscounted.
+ */
+static int
+get_num_markers_from_parser (DB_SESSION * session)
+{
+  if (session == NULL || session->parser == NULL || session->statements == NULL)
+    {
+      return 0;
+    }
+
+  return session->parser->host_var_count;
 }
 
 static T_PREPARE_CALL_INFO *

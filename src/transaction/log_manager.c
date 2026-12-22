@@ -247,7 +247,8 @@ std::atomic<std::int64_t> log_Clock_msec = {0};
 
 static bool log_verify_dbcreation (THREAD_ENTRY * thread_p, VOLID volid, const INT64 * log_dbcreation);
 static int log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
-				const char *prefix_logname, DKNPAGES npages, INT64 * db_creation);
+				const char *prefix_logname, DKNPAGES npages, INT64 * db_creation,
+				bool * is_volinfo_written);
 static int log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 				    const char *prefix_logname, bool ismedia_crash, BO_RESTART_ARG * r_args,
 				    bool init_emergency);
@@ -425,6 +426,7 @@ static cubthread::daemon *log_Checkpoint_daemon = NULL;
 /* the checkpoint daemon's first run checkpoints only when one is due; that run and a checkpoint request clear it */
 static std::atomic_bool log_Checkpoint_skip_first_run = {false};
 static cubthread::daemon *log_Remove_log_archive_daemon = NULL;
+static std::atomic_bool log_Remove_log_archive_has_been_requested = {false};
 static cubthread::daemon *log_Check_ha_delay_info_daemon = NULL;
 
 static cubthread::daemon *log_Flush_daemon = NULL;
@@ -885,7 +887,7 @@ log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpat
       return error_code;
     }
 
-  error_code = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, npages, &db_creation);
+  error_code = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, npages, &db_creation, NULL);
   if (error_code != NO_ERROR)
     {
       return error_code;
@@ -904,12 +906,14 @@ log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpat
  *   prefix_logname(in):
  *   npages(in):
  *   db_creation(in):
+ *   is_volinfo_written(out): NULL to fail when the volume information cannot be written, as the creation of a database
+ *                            does. Otherwise go on, and set whether every entry is written.
  *
  * NOTE:
  */
 static int
 log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath, const char *prefix_logname,
-		     DKNPAGES npages, INT64 * db_creation)
+		     DKNPAGES npages, INT64 * db_creation, bool * is_volinfo_written)
 {
   LOG_PAGE *loghdr_pgptr;	/* Pointer to log header */
   const char *catmsg;
@@ -1024,10 +1028,20 @@ log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const cha
 
   fileio_dismount (thread_p, log_Gl.append.vdes);
 
-  error_code = logpb_create_volume_info (NULL);
-  if (error_code != NO_ERROR)
+  if (is_volinfo_written != NULL)
     {
-      goto error;
+      /* The failure is logged but not kept: see logpb_try_add_volume () */
+      er_stack_push ();
+      *is_volinfo_written = (logpb_create_volume_info (NULL) == NO_ERROR);
+      er_stack_pop ();
+    }
+  else
+    {
+      error_code = logpb_create_volume_info (NULL);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
   /* Create the information file to append log info stuff to the DBA */
@@ -1039,7 +1053,13 @@ log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const cha
       catmsg = "ACTIVE: %s %d pages\n";
     }
   error_code = log_dump_log_info (log_Name_info, false, catmsg, log_Name_active, npages);
-  if (error_code == NO_ERROR || error_code == ER_LOG_MOUNT_FAIL)
+  if (is_volinfo_written != NULL)
+    {
+      logpb_try_add_volume (NULL, LOG_DBLOG_BKUPINFO_VOLID, log_Name_bkupinfo, DISK_UNKNOWN_PURPOSE,
+			    is_volinfo_written);
+      logpb_try_add_volume (NULL, LOG_DBLOG_ACTIVE_VOLID, log_Name_active, DISK_UNKNOWN_PURPOSE, is_volinfo_written);
+    }
+  else if (error_code == NO_ERROR || error_code == ER_LOG_MOUNT_FAIL)
     {
       volid1 = logpb_add_volume (NULL, LOG_DBLOG_BKUPINFO_VOLID, log_Name_bkupinfo, DISK_UNKNOWN_PURPOSE);
       if (volid1 == LOG_DBLOG_BKUPINFO_VOLID)
@@ -9709,6 +9729,7 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
   VOLID volid;
   int vdes;
   LOG_LSA init_nontemp_lsa;
+  bool is_volinfo_written = true;
   int ret = NO_ERROR;
 
   ret = disk_get_db_creation (thread_p, LOG_DBFIRST_VOLID, &db_creation);
@@ -9717,7 +9738,11 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
       return ret;
     }
 
-  ret = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, log_npages, &db_creation);
+  /* Once the new log is on disk, this function must go on to the reset of the LSAs of the data pages: they are of the old
+   * log, and recovery would skip the redo of a page whose LSA is ahead of the new log. It cannot run again either, since
+   * the new log is sane. So a failure to write the volume information does not stop it. */
+  ret =
+    log_create_internal (thread_p, db_fullname, logpath, prefix_logname, log_npages, &db_creation, &is_volinfo_written);
   if (ret != NO_ERROR)
     {
       return ret;
@@ -9783,13 +9808,19 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
        * add volume info to vinf
        */
       xdisk_get_fullname (thread_p, volid, vol_fullname);
-      logpb_add_volume (NULL, volid, vol_fullname, vol_purpose);
+      logpb_try_add_volume (NULL, volid, vol_fullname, vol_purpose, &is_volinfo_written);
 
       if (out_fp != NULL)
 	{
 	  fprintf (out_fp, "%s... done\n", vol_fullname);
 	  fflush (out_fp);
 	}
+    }
+
+  if (!is_volinfo_written)
+    {
+      /* Remove the partial volume information, so that restart recreates it from the volume links */
+      fileio_unformat (thread_p, log_Name_volinfo);
     }
 
   (void) pgbuf_flush_all (thread_p, NULL_VOLID);
@@ -11253,6 +11284,10 @@ log_wakeup_remove_log_archive_daemon ()
 {
   if (log_Remove_log_archive_daemon)
     {
+      /* the daemon drops a wakeup that comes while it runs: the flag keeps the request. the daemon runs again when the
+       * flag is set during its run, or at its next timed wake when the flag is set after its last check. with the
+       * interval 0 the flag also tells this wakeup from the timed one that only reads the parameter again */
+      log_Remove_log_archive_has_been_requested = true;
       log_Remove_log_archive_daemon->wakeup ();
     }
 }
@@ -11366,59 +11401,19 @@ log_checkpoint_execute (cubthread::entry & thread_ref)
 class log_remove_log_archive_daemon_task : public cubthread::entry_task
 {
   private:
-    using clock = std::chrono::system_clock;
+    // with the interval 0 the daemon wakes this often only to read the parameter again, so that a value changed
+    // while no archive is made takes effect
+    static constexpr int PARAM_RECHECK_SEC = 60;
 
-    bool m_is_timed_wait;
-    cubthread::delta_time m_period;
-    std::chrono::milliseconds m_param_period;
-    clock::time_point m_log_deleted_time;
-
-    void compute_period ()
+  public:
+    void get_remove_log_archives_interval (bool & is_timed_wait, cubthread::delta_time & period)
     {
-      // fetch remove log archives interval
       int remove_log_archives_interval_sec = prm_get_integer_value (PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL);
       assert (remove_log_archives_interval_sec >= 0);
 
-      // cache interval for later use
-      m_param_period = std::chrono::milliseconds (remove_log_archives_interval_sec * 1000);
-
-      if (m_param_period > std::chrono::milliseconds (0))
-	{
-	  m_is_timed_wait = true;
-	  clock::time_point now = clock::now ();
-
-	  // now - m_log_deleted_time: represents time elapsed since last log archive deletion
-	  if ((now - m_log_deleted_time) > m_param_period)
-	    {
-	      m_period = m_param_period;
-	    }
-	  else
-	    {
-	      m_period = m_param_period - (now - m_log_deleted_time);
-	    }
-	}
-      else
-	{
-	  // infinite wait
-	  m_is_timed_wait = false;
-	}
-    }
-
-  public:
-    log_remove_log_archive_daemon_task ()
-      : m_is_timed_wait (true)
-      , m_period (0)
-      , m_param_period (0)
-      , m_log_deleted_time ()
-    {
-      // initialize period
-      compute_period ();
-    }
-
-    void get_remove_log_archives_interval (bool & is_timed_wait, cubthread::delta_time & period)
-    {
-      period = m_period;
-      is_timed_wait = m_is_timed_wait;
+      is_timed_wait = true;
+      period = std::chrono::seconds (remove_log_archives_interval_sec > 0 ? remove_log_archives_interval_sec :
+				      PARAM_RECHECK_SEC);
     }
 
     void execute (cubthread::entry & thread_ref) override
@@ -11429,27 +11424,21 @@ class log_remove_log_archive_daemon_task : public cubthread::entry_task
 	  return;
 	}
 
-      // compute wait period based on configured interval
-      compute_period ();
-
-      if (m_is_timed_wait)
+      if (prm_get_integer_value (PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL) == 0 && !log_Remove_log_archive_has_been_requested)
 	{
-	  if (m_period != m_param_period)
-	    {
-	      // do not delete logs. wait more time
-	      return;
-	    }
-	  if (logpb_remove_archive_logs_exceed_limit (&thread_ref, 1) > 0)
-	    {
-	      // a log was deleted
-	      m_log_deleted_time = clock::now ();
-	    }
+	  // with the interval 0 archives are removed only when the daemon is woken: a new archive is made, or a
+	  // checkpoint releases archives
+	  return;
 	}
-      else
+
+      // remove all unnecessary logs. a wakeup that came while this ran was dropped, and what it was for (a new
+      // archive, or archives that a checkpoint released) may come after the run read the log header: run again
+      do
 	{
-	  // remove all unnecessary logs
+	  log_Remove_log_archive_has_been_requested = false;
 	  logpb_remove_archive_logs_exceed_limit (&thread_ref, 0);
 	}
+      while (log_Remove_log_archive_has_been_requested);
     }
 };
 #endif /* SERVER_MODE */

@@ -14377,16 +14377,13 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      last_nxarv_num = la_Info.act_log.log_hdr->nxarv_num;
 	    }
 
-	  if (remove_arv_interval_in_secs == 0)
+	  /* remove all that can go when a new archive is copied and, with the interval not 0, every interval: the
+	   * applied position may release archives after the last one is copied */
+	  if (last_nxarv_num != la_Info.act_log.log_hdr->nxarv_num
+	      || (remove_arv_interval_in_secs > 0
+		  && time (NULL) - la_Info.last_time_archive_deleted > remove_arv_interval_in_secs))
 	    {
-	      if (last_nxarv_num != la_Info.act_log.log_hdr->nxarv_num)
-		{
-		  max_arv_count_to_delete = INT_MAX;
-		}
-	    }
-	  else if (time (NULL) - la_Info.last_time_archive_deleted > remove_arv_interval_in_secs)
-	    {
-	      max_arv_count_to_delete = 1;
+	      max_arv_count_to_delete = INT_MAX;
 	    }
 
 	  if (max_arv_count_to_delete > 0)

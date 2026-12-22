@@ -293,6 +293,7 @@ static PT_NODE *pt_coerce_node_collection_of_collection (PARSER_CONTEXT * parser
 							 bool use_collate_modifier, PT_TYPE_ENUM wrap_type_for_maybe,
 							 PT_TYPE_ENUM wrap_type_collection);
 static int pt_check_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node);
+static bool pt_is_collation_cast_of_maybe (const PT_NODE * node);
 static int pt_check_recursive_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node);
 static PT_NODE *pt_node_to_enumeration_expr (PARSER_CONTEXT * parser, PT_NODE * data_type, PT_NODE * node);
 static PT_NODE *pt_select_list_to_enumeration_expr (PARSER_CONTEXT * parser, PT_NODE * data_type, PT_NODE * node);
@@ -5339,7 +5340,7 @@ pt_coerce_expression_argument (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE 
 		  return NO_ERROR;
 		}
 	    }
-	  new_node = pt_wrap_collection_with_cast_op (parser, node, def_type, data_type, false);
+	  new_node = pt_wrap_collection_with_cast_op (parser, node, def_type, data_type, false, false);
 	}
       else
 	{
@@ -5525,7 +5526,8 @@ pt_infer_common_type (const PT_OP_TYPE op, PT_TYPE_ENUM * arg1, PT_TYPE_ENUM * a
  *  collection's elements.
  *
  *  Note: The PT_TYPE_MAYBE is ignored and all numeric types
- *  are counted as one.
+ *  are counted as one. A NULL element is left out: it is a value of
+ *  any type, so it gives the collection no type and needs no cast.
  */
 static PT_TYPE_ENUM
 pt_get_common_collection_type (const PT_NODE * set, bool * is_multitype)
@@ -5546,12 +5548,20 @@ pt_get_common_collection_type (const PT_NODE * set, bool * is_multitype)
       data_type = set->data_type;
     }
 
-  if (data_type)
+  for (; data_type != NULL; data_type = data_type->next)
     {
-      common_type = data_type->type_enum;
-      for (data_type = data_type->next; data_type; data_type = data_type->next)
+      temp_type = data_type->type_enum;
+      if (temp_type == PT_TYPE_NULL)
 	{
-	  temp_type = data_type->type_enum;
+	  /* a NULL gives the list no type (see the note above): a cast taken from NULLs alone has no precision */
+	  continue;
+	}
+      if (common_type == PT_TYPE_NONE)
+	{
+	  common_type = temp_type;
+	}
+      else
+	{
 	  if (common_type != temp_type && temp_type != PT_TYPE_MAYBE
 	      && (!PT_IS_NUMERIC_TYPE (temp_type) || !PT_IS_NUMERIC_TYPE (common_type)))
 	    {
@@ -5990,7 +6000,7 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 	  data_type->info.data_type.collation_id = collation_id;
 	}
 
-      arg2 = pt_wrap_collection_with_cast_op (parser, arg2, sig.arg2_type.val.type, data_type, false);
+      arg2 = pt_wrap_collection_with_cast_op (parser, arg2, sig.arg2_type.val.type, data_type, false, true);
       if (!arg2)
 	{
 	  return NULL;
@@ -9036,6 +9046,11 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
 	  dt = parser_new_node (parser, PT_DATA_TYPE);
 	  if (dt)
 	    {
+	      if (node->data_type)
+		{
+		  parser_free_tree (parser, node->data_type);
+		}
+
 	      dt->type_enum = PT_TYPE_OBJECT;
 	      node->data_type = dt;
 	      dt->info.data_type.entity = parser_copy_tree (parser, node->info.insert.spec->info.spec.flat_entity_list);
@@ -9492,11 +9507,13 @@ pt_wrap_select_list_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * query, PT_T
  *   data_type(in): the type of the elements of the collection
  *   p(in)	  : the precision of the collection elements
  *   s(in)	  : the scale of the collection elements
+ *   from_members(in): set_data was made from the typed members of arg, as for the list of an IN, not given by a
+ *		       declared type
  */
 
 PT_NODE *
 pt_wrap_collection_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE_ENUM set_type, PT_NODE * set_data,
-				 bool for_collation)
+				 bool for_collation, bool from_members)
 {
   PT_NODE *new_att, *set_dt, *next_att;
 
@@ -9516,6 +9533,17 @@ pt_wrap_collection_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE
 	    while (arg_list)
 	      {
 		next_att = arg_list->next;
+
+		/* the precision and scale of a numeric type made from the members come from the members typed at
+		 * compile time only: a cast to them would cut the digits of a member typed at execution (a host
+		 * variable or an expression over one), which compares as a number as it is, and a NULL needs no cast */
+		if (from_members && is_numeric
+		    && (arg_list->type_enum == PT_TYPE_MAYBE || arg_list->type_enum == PT_TYPE_NULL))
+		  {
+		    prev = arg_list;
+		    arg_list = next_att;
+		    continue;
+		  }
 
 		if ((set_data->type_enum != arg_list->type_enum
 		     && (!is_numeric || !PT_IS_NUMERIC_TYPE (arg_list->type_enum)))
@@ -10371,6 +10399,21 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       if (arg1_type == PT_TYPE_MAYBE || arg2_type == PT_TYPE_MAYBE)
 	{
+	  node->type_enum = PT_TYPE_MAYBE;
+	  goto cannot_use_signature;
+	}
+      if (prm_get_bool_value (PRM_ID_PLUS_AS_CONCAT) && !prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING)
+	  && ((pt_is_collation_cast_of_maybe (arg1) && PT_IS_CHAR_STRING_TYPE (arg2_type))
+	      || (pt_is_collation_cast_of_maybe (arg2) && PT_IS_CHAR_STRING_TYPE (arg1_type))))
+	{
+	  /* CBRD-28928: the collation cast pt_check_expr_collation () wrapped around an operand it could not type
+	   * declares a string, but passes a value of another type as it is; with a string on the other side the
+	   * signature would fix the node to a concatenation when type checking runs again (mq_translate), and a
+	   * number bound to the operand would then be added and fail to convert into that string. The node stays
+	   * late bound as it was on the first pass, as for a bare host variable.  Not with
+	   * oracle_style_empty_string: there a NULL bound to the operand concatenates as an empty string, which only the
+	   * concatenation the signature fixes does (fetch_op_add (), qdata_strcat_dbval ()) -- a late bound plus has no
+	   * string domain and a NULL makes it NULL. */
 	  node->type_enum = PT_TYPE_MAYBE;
 	  goto cannot_use_signature;
 	}
@@ -11380,6 +11423,11 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
 
     case PT_ASSIGN:
+      /* CBRD-27976: an assignment typed again, as in a copy of an UPDATE made for one execution, had one */
+      if (node->data_type != NULL)
+	{
+	  parser_free_tree (parser, node->data_type);
+	}
       node->data_type = parser_copy_tree_list (parser, arg1->data_type);
       node->type_enum = arg1_type;
 
@@ -14188,9 +14236,10 @@ pt_fixed_in_statement_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   expr(in):
  *
  * Note: the seed of a seeded RAND, DRAND, RANDOM or DRANDOM call decides here, for the server (the call's third
- *       operand, pt_make_regu_rand ()) and for the client evaluator. The lists the optimizer and the caches keep, e.g.
- *       qo_is_unshareable_expr (), answer other questions (where an expression may be evaluated, whether one
- *       evaluation can be reused) and differ from this one.
+ *       operand, pt_make_regu_rand ()), for the client evaluator and for the parallel execution check of the
+ *       optimizer (qo_check_serial_block_expr ()). The other lists the optimizer and the caches keep answer other
+ *       questions (where an expression may be evaluated, whether one evaluation can be reused) and differ from
+ *       this one.
  */
 bool
 pt_is_fixed_in_statement (PARSER_CONTEXT * parser, PT_NODE * expr)
@@ -18568,6 +18617,26 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
       return 1;
 
     case PT_TO_CHAR:
+      /* TO_CHAR is late bound, so over a session variable or a host variable it has no data type and gets the
+       * variable domain. Use the VARCHAR domain the server gives it in pt_to_regu_variable, which keeps the collation
+       * of a string argument. */
+      if (TP_DOMAIN_TYPE (domain) == DB_TYPE_VARIABLE)
+	{
+	  PT_NODE *to_char_type = pt_make_prim_data_type (parser, PT_TYPE_VARCHAR);
+
+	  if (to_char_type == NULL)
+	    {
+	      return 0;
+	    }
+	  to_char_type->info.data_type.collation_flag = TP_DOMAIN_COLL_LEAVE;
+	  domain = tp_domain_cache (pt_data_type_to_db_domain (parser, to_char_type, NULL));
+	  parser_free_tree (parser, to_char_type);
+	  if (domain == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "make the domain of TO_CHAR");
+	      return 0;
+	    }
+	}
       error = db_to_char (arg1, arg2, arg3, result, domain);
       if (error < 0)
 	{
@@ -21519,8 +21588,8 @@ pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANT
     {
       result = parser_walk_tree (parser, *tree, pt_fold_constants_outside_query_pre, &spec_list,
 				 pt_fold_constants_outside_query_post, sc_info_ptr);
-      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them */
-      parser_free_tree (parser, spec_list);
+      /* the specs pt_fold_constants_pre () copied (see pt_semantic_type_in_place ()) */
+      parser_free_tree_with_specs (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -21613,9 +21682,9 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
       /* do constant folding */
       result = parser_walk_tree (parser, *tree, pt_fold_constants_pre, &spec_list, pt_fold_constants_post, sc_info_ptr);
       sc_info_ptr->top_node = top_node;
-      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them, and a recompilation
-       * (a BIND_SENSITIVE replan of UPDATE or DELETE) would add them to the parser memory again */
-      parser_free_tree (parser, spec_list);
+      /* CBRD-27976: the walk copied the entity specs it met, for the NOT NULL check of a LIKE pattern. A copy keeps the
+       * id of its spec, so no name holds the address of the copy as its id, and the copy goes back whole */
+      parser_free_tree_with_specs (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -24110,7 +24179,7 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 
 	  if (apply_wrap_cast)
 	    {
-	      node = pt_wrap_collection_with_cast_op (parser, node, node->type_enum, dt, true);
+	      node = pt_wrap_collection_with_cast_op (parser, node, node->type_enum, dt, true, false);
 	      /* flag PT_EXPR_INFO_CAST_COLL_MODIFIER is not set here; COLLATE modifier is not supported for this
 	       * context */
 	    }
@@ -24706,6 +24775,23 @@ error:
   return ER_FAILED;
 
 #undef MORE_COERCIBLE
+}
+
+/*
+ * pt_is_collation_cast_of_maybe () - CBRD-28928: whether node is the cast pt_coerce_node_collation () wraps around
+ *   an operand whose type is not decided (MAYBE) to enforce a collation on it: the cast declares a string but leaves a
+ *   value of any other type as it is (domain_character_cast ())
+ *
+ *   return: true for such a cast
+ *   node(in): a parse tree node
+ */
+static bool
+pt_is_collation_cast_of_maybe (const PT_NODE * node)
+{
+  return node != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_CAST
+    && node->info.expr.cast_type != NULL
+    && node->info.expr.cast_type->info.data_type.collation_flag == TP_DOMAIN_COLL_ENFORCE
+    && node->info.expr.arg1 != NULL && node->info.expr.arg1->type_enum == PT_TYPE_MAYBE;
 }
 
 /*
