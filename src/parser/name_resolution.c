@@ -199,6 +199,8 @@ static PT_NODE *pt_make_flat_list_from_data_types (PARSER_CONTEXT * parser, PT_N
 static PT_NODE *pt_undef_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_undef_names_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static void fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * const node);
+static bool pt_class_defaults_read_statement_clock (DB_OBJECT * class_obj);
+static PT_NODE *pt_find_insert_default_clock (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 static PT_NODE *pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int pt_function_name_is_spec_attr (PARSER_CONTEXT * parser, PT_NODE * name, PT_BIND_NAMES_ARG * bind_arg,
@@ -1947,6 +1949,105 @@ pt_set_fill_default_in_path_expression (PT_NODE * node)
 }
 
 /*
+ * pt_class_defaults_read_statement_clock () - whether a DEFAULT of a class reads the statement clock
+ *   return: true if server time synchronization is needed
+ *   class_obj(in): the class an INSERT or MERGE fills
+ */
+static bool
+pt_class_defaults_read_statement_clock (DB_OBJECT * class_obj)
+{
+  SM_CLASS *smclass = NULL;
+  SM_ATTRIBUTE *attr;
+
+  if (class_obj == NULL)
+    {
+      return false;
+    }
+
+  au_fetch_class_force (class_obj, &smclass, AU_FETCH_READ);
+  if (smclass == NULL)
+    {
+      return false;
+    }
+
+  /* a view also gives the DEFAULTs of the classes under it, which are not among its attributes */
+  if (sm_get_class_type (smclass) == SM_VCLASS_CT)
+    {
+      return true;
+    }
+
+  for (attr = smclass->attributes; attr != NULL; attr = (SM_ATTRIBUTE *) attr->header.next)
+    {
+      if (DB_IS_DEFAULT_DATETIME_EXPR (attr->default_value.default_expr.default_expr_type)
+	  || DB_IS_DEFAULT_UUID_TIMEBASE_EXPR (attr->default_value.default_expr.default_expr_type))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_find_insert_default_clock () - parser_walk_tree pre-function of pt_mark_translated_default_clock
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): bool, set when an INSERT or MERGE fills a class whose DEFAULT reads the clock
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_insert_default_clock (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *reads_clock = (bool *) arg;
+  PT_NODE *spec = NULL;
+
+  if (node->node_type == PT_INSERT)
+    {
+      spec = node->info.insert.spec;
+    }
+  else if (node->node_type == PT_MERGE)
+    {
+      spec = node->info.merge.into;
+    }
+
+  if (spec != NULL && spec->node_type == PT_SPEC && spec->info.spec.entity_name != NULL
+      && spec->info.spec.entity_name->node_type == PT_NAME
+      && pt_class_defaults_read_statement_clock (spec->info.spec.entity_name->info.name.db_object))
+    {
+      *reads_clock = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_mark_translated_default_clock () - mark a translated statement for the statement clock when an INSERT or
+ *	MERGE in it fills a class whose DEFAULT reads the clock.  Name resolution marks only that INSERT or MERGE, and
+ *	it may be nested, or reached only through a view; the clock is fetched by the mark of the top node.
+ *   return: none
+ *   parser(in):
+ *   statement(in/out): the translated statement, or the translated condition or action of a trigger
+ */
+void
+pt_mark_translated_default_clock (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  bool reads_clock = false;
+
+  if (statement == NULL || statement->flag.si_datetime)
+    {
+      return;
+    }
+
+  (void) parser_walk_tree (parser, statement, pt_find_insert_default_clock, &reads_clock, NULL, NULL);
+  if (reads_clock)
+    {
+      statement->flag.si_datetime = 1;
+    }
+}
+
+/*
  * fill_in_insert_default_function_arguments () - Fills in the argument of the
  *                                                DEFAULT function when used
  *                                                for INSERT, MERGE INSERT
@@ -1963,8 +2064,6 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
   PT_NODE *crt_attr = NULL;
   PT_NODE *crt_value = NULL;
   PT_NODE *crt_list = NULL;
-  SM_CLASS *smclass = NULL;
-  SM_ATTRIBUTE *attr = NULL;
   PT_NODE *cls_name = NULL;
   PT_NODE *values_list = NULL;
   PT_NODE *attrs_list = NULL;
@@ -1992,24 +2091,11 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
       return;
     }
 
-  au_fetch_class_force (cls_name->info.name.db_object, &smclass, AU_FETCH_READ);
-  if (smclass)
+  if (pt_class_defaults_read_statement_clock (cls_name->info.name.db_object))
     {
-      /* a view also gives the DEFAULTs of the classes under it, which are not among its attributes */
-      bool need_datetime = (sm_get_class_type (smclass) == SM_VCLASS_CT);
-
-      for (attr = smclass->attributes; attr != NULL && !need_datetime; attr = (SM_ATTRIBUTE *) attr->header.next)
-	{
-	  need_datetime = (DB_IS_DEFAULT_DATETIME_EXPR (attr->default_value.default_expr.default_expr_type)
-			   || DB_IS_DEFAULT_UUID_TIMEBASE_EXPR (attr->default_value.default_expr.default_expr_type));
-	}
-
-      if (need_datetime)
-	{
-	  node->flag.si_datetime = true;
-	  db_make_null (&parser->sys_datetime);
-	  db_make_null (&parser->sys_epochtime);
-	}
+      node->flag.si_datetime = true;
+      db_make_null (&parser->sys_datetime);
+      db_make_null (&parser->sys_epochtime);
     }
 
   for (crt_list = values_list; crt_list != NULL; crt_list = crt_list->next)
@@ -13828,29 +13914,11 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
    * (see pt_find_static_sql_host_var ()).
    * without them the text could still be printed from the tree, but the copies would get their own index and lose
    * their bind positions, so it is an error as for the host variables */
-  {
-    PT_STATIC_SQL_HOST_VAR *larger_static_sql_host_vars =
-      (PT_STATIC_SQL_HOST_VAR *) realloc (parser->static_sql_host_vars,
-					  count_to_realloc * sizeof (PT_STATIC_SQL_HOST_VAR));
-
-    if (larger_static_sql_host_vars == NULL)
-      {
-	PT_ERRORm (parser, name_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-	return -1;
-      }
-    if (parser->static_sql_host_vars == NULL)
-      {
-	/* host variables written in the text ("?") come before */
-	for (int i = 0; i < parser->host_var_count; i++)
-	  {
-	    larger_static_sql_host_vars[i].end = -1;
-	    larger_static_sql_host_vars[i].label = NULL;
-	  }
-      }
-    parser->static_sql_host_vars = larger_static_sql_host_vars;
-    parser->static_sql_host_vars[parser->host_var_count].end = name_node->buffer_pos;
-    parser->static_sql_host_vars[parser->host_var_count].label = label;
-  }
+  if (pt_record_static_sql_host_var (parser, parser->host_var_count, name_node->buffer_pos, label) != NO_ERROR)
+    {
+      PT_ERRORm (parser, name_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return -1;
+    }
 
   db_make_null (&parser->host_variables[parser->host_var_count]);
   parser->host_var_expected_domains[parser->host_var_count] = pt_type_enum_to_db_domain (PT_TYPE_NONE);
@@ -13858,6 +13926,48 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
   index = parser->host_var_count++;
 
   return index;
+}
+
+/*
+ * pt_record_static_sql_host_var () - keep the end and the label in the text of the PL/CSQL variable that a host
+ *				       variable of a static SQL replaces
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
+ *   parser(in):
+ *   index(in): index of the host variable
+ *   end(in): end of the name or the path expression in the original text, -1 if unknown
+ *   label(in): the name or the path expression, NULL if unknown
+ *
+ * Note: called by pt_add_static_sql_host_var () for a name replaced during name resolution, by the grammar for an
+ *	 identifier of the LIMIT clause, which is replaced there, and with -1 and NULL at the end of parsing for the
+ *	 host variables written in the text ("?"), so that the entries cover host_var_count
+ */
+int
+pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, const char *label)
+{
+  if (index >= parser->static_sql_host_var_count)
+    {
+      size_t size = (index + 1) * sizeof (PT_STATIC_SQL_HOST_VAR);
+      PT_STATIC_SQL_HOST_VAR *larger = (PT_STATIC_SQL_HOST_VAR *) realloc (parser->static_sql_host_vars, size);
+      if (larger == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      for (int i = parser->static_sql_host_var_count; i <= index; i++)
+	{
+	  larger[i].end = -1;
+	  larger[i].label = NULL;
+	}
+      parser->static_sql_host_vars = larger;
+      parser->static_sql_host_var_count = index + 1;
+    }
+
+  if (end >= 0 || label != NULL)
+    {
+      parser->static_sql_host_vars[index].end = end;
+      parser->static_sql_host_vars[index].label = label;
+    }
+
+  return NO_ERROR;
 }
 
 static PT_NODE *
