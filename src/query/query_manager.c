@@ -2044,7 +2044,9 @@ exit_on_error:
 
   if (exec_qctx != NULL)
     {
-      if (er_errid () == ER_INTERRUPTED && rtmem_account_was_aborted (rtmem_qctx_get_account (exec_qctx)))
+      /* an error that came after a refusal, such as the one of a NULL in a NOT NULL column, is not the cause */
+      if ((er_errid () == ER_INTERRUPTED && rtmem_account_was_aborted (rtmem_qctx_get_account (exec_qctx)))
+	  || (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY && rtmem_account_must_fail (rtmem_qctx_get_account (exec_qctx))))
 	{
 	  size_t used = rtmem_account_get_abort_bytes (rtmem_qctx_get_account (exec_qctx));
 	  er_clear ();
@@ -2378,7 +2380,9 @@ exit_on_error:
    */
   if (exec_qctx != NULL)
     {
-      if (er_errid () == ER_INTERRUPTED && rtmem_account_was_aborted (rtmem_qctx_get_account (exec_qctx)))
+      /* an error that came after a refusal, such as the one of a NULL in a NOT NULL column, is not the cause */
+      if ((er_errid () == ER_INTERRUPTED && rtmem_account_was_aborted (rtmem_qctx_get_account (exec_qctx)))
+	  || (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY && rtmem_account_must_fail (rtmem_qctx_get_account (exec_qctx))))
 	{
 	  size_t used = rtmem_account_get_abort_bytes (rtmem_qctx_get_account (exec_qctx));
 	  er_clear ();
@@ -3945,7 +3949,7 @@ qmgr_is_query_interrupted (THREAD_ENTRY * thread_p, QUERY_ID query_id)
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
-  if (rtmem_heap_is_aborted_fast (thread_p->private_heap_id))
+  if (rtmem_heap_is_aborted_fast (thread_p->private_heap_id, true) || rtmem_heap_must_fail (thread_p->private_heap_id))
     {
       return true;
     }

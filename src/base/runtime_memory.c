@@ -1040,6 +1040,25 @@ rtmem_account_was_aborted (const rtmem_query_account_t * acc)
     || ((__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_ABORTED_SEEN) != 0U);
 }
 
+/*
+ * rtmem_account_must_fail () - whether a thread of the statement was refused memory or told to stop for the limit
+ *
+ * Many callers go on after a copy that failed, and its value is NULL then. The abort itself is taken back as soon as the
+ * use is below the limit again, which the refused block may do by going back; this mark stays, so such a statement ends
+ * with an error and never with that NULL in its result.
+ */
+bool
+rtmem_account_must_fail (const rtmem_query_account_t * acc)
+{
+  return acc != NULL && (__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_MUST_FAIL) != 0U;
+}
+
+bool
+rtmem_heap_must_fail (UINTPTR heap_id)
+{
+  return rtmem_account_must_fail (rtmem_heap_get_account (heap_id));
+}
+
 size_t
 rtmem_account_get_abort_bytes (const rtmem_query_account_t * acc)
 {
@@ -1178,7 +1197,7 @@ rtmem_monotonic_sec (void)
 }
 
 bool
-rtmem_heap_is_aborted_slow (UINTPTR heap_id)
+rtmem_heap_is_aborted_slow (UINTPTR heap_id, bool is_told)
 {
   if (heap_id <= RTMEM_SYS_MALLOC_ID || (heap_id & RTMEM_QCTX_TAG_BIT) != 0)
     {
@@ -1188,6 +1207,7 @@ rtmem_heap_is_aborted_slow (UINTPTR heap_id)
     {
       return false;
     }
+  const uint32_t seen = RTMEM_ACC_FLAG_ABORTED_SEEN | (is_told ? RTMEM_ACC_FLAG_MUST_FAIL : 0U);
   rtmem_query_account_t *acc = ((rtmem_heap_t *) heap_id)->account;
   if (!rtmem_account_is_aborted (acc))
     {
@@ -1199,7 +1219,7 @@ rtmem_heap_is_aborted_slow (UINTPTR heap_id)
       rtmem_recheck_cancel_aborts_if_below_limit ();
       if (rtmem_account_is_aborted (acc))
 	{
-	  __atomic_fetch_or (&acc->flags, RTMEM_ACC_FLAG_ABORTED_SEEN, __ATOMIC_RELEASE);
+	  __atomic_fetch_or (&acc->flags, seen, __ATOMIC_RELEASE);
 	  return true;
 	}
       return false;
@@ -1212,12 +1232,12 @@ rtmem_heap_is_aborted_slow (UINTPTR heap_id)
       rtmem_recheck_cancel_aborts_if_below_limit ();
       if (rtmem_account_is_aborted (acc))
 	{
-	  __atomic_fetch_or (&acc->flags, RTMEM_ACC_FLAG_ABORTED_SEEN, __ATOMIC_RELEASE);
+	  __atomic_fetch_or (&acc->flags, seen, __ATOMIC_RELEASE);
 	  return true;
 	}
       return false;
     }
-  __atomic_fetch_or (&acc->flags, RTMEM_ACC_FLAG_ABORTED_SEEN, __ATOMIC_RELEASE);
+  __atomic_fetch_or (&acc->flags, seen, __ATOMIC_RELEASE);
   return true;
 }
 
@@ -1961,7 +1981,7 @@ rtmem_is_growth_slowed (int tran_index, uint32_t session_id)
 /* Whether the memory just taken for this account must go back and the statement end with an error here. A rollback and work
  * that may not be interrupted get their memory. */
 bool
-rtmem_must_refuse (const rtmem_query_account_t * acc)
+rtmem_must_refuse (rtmem_query_account_t * acc)
 {
   if (__builtin_expect (!rtmem_account_is_aborted (acc), 1))
     {
@@ -1969,7 +1989,12 @@ rtmem_must_refuse (const rtmem_query_account_t * acc)
     }
 #if defined (SERVER_MODE)
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
-  return thread_p != NULL && thread_p->check_interrupt && logtb_is_current_active (thread_p);
+  if (thread_p == NULL || !thread_p->check_interrupt || !logtb_is_current_active (thread_p))
+    {
+      return false;
+    }
+  __atomic_fetch_or (&acc->flags, RTMEM_ACC_FLAG_MUST_FAIL, __ATOMIC_RELEASE);
+  return true;
 #else
   return false;
 #endif

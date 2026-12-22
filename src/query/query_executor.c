@@ -125,6 +125,22 @@
     } \
   while (0)
 
+/* whether the statement was refused memory or told to stop for the limit (rtmem_account_must_fail ()); sets the error */
+static inline bool
+qexec_must_fail (THREAD_ENTRY * thread_p)
+{
+  if (__builtin_expect (!rtmem_heap_must_fail (thread_p->private_heap_id), 1))
+    {
+      return false;
+    }
+  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      rtmem_account_get_abort_bytes (rtmem_heap_get_account (thread_p->private_heap_id)));
+    }
+  return true;
+}
+
 /* Page buffer int keep free ratios: for the cases of
  * client/server - minimal page buffer pool
  * client/server - large page buffer pool
@@ -21498,6 +21514,12 @@ scan_targets:
 	}
     }
 
+  /* no row of a statement that was refused memory stays: a NULL may stand for the value it could not copy */
+  if (qexec_must_fail (thread_p))
+    {
+      GOTO_EXIT_ON_ERROR;
+    }
+
   assert (settle.next == settle.rows.size ());
 
   /* Later writers wait on our MVCCID self-lock, so the row locks can end here, under a savepoint too: a rollback to
@@ -22242,6 +22264,12 @@ scan_targets:
 	{
 	  GOTO_EXIT_ON_ERROR;
 	}
+    }
+
+  /* as in qexec_execute_update () */
+  if (qexec_must_fail (thread_p))
+    {
+      GOTO_EXIT_ON_ERROR;
     }
 
   assert (settle.next == settle.rows.size ());
@@ -25368,6 +25396,12 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	    }
         }
       // *INDENT-ON*
+    }
+
+  /* as in qexec_execute_update () */
+  if (qexec_must_fail (thread_p))
+    {
+      GOTO_EXIT_ON_ERROR;
     }
 
   if (func_indx_preds)
@@ -29195,6 +29229,12 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	}
     }
 
+
+  /* a block that was refused memory has no result: a NULL in it may stand for a value that could not be copied */
+  if (qexec_must_fail (thread_p))
+    {
+      GOTO_EXIT_ON_ERROR;
+    }
 
   /*
    * Cleanup and Exit processing

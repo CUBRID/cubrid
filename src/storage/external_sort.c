@@ -3653,7 +3653,8 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
     {
       if (qfile_sort_rec_same_keys (key_info_p, base[i - 1], base[i]))
 	{
-	  assert ((*ctx.cmp_fn) (&base[i - 1], &base[i], ctx.cmp_arg) == 0);
+	  assert ((*ctx.cmp_fn) (&base[i - 1], &base[i], ctx.cmp_arg) == 0
+		  || rtmem_heap_must_fail (thread_p->private_heap_id));
 	  ents[i].flags = SORT_NK_EQ_PREV;
 	}
     }
@@ -3875,7 +3876,9 @@ sort_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, char **base, lo
 		 * caller reports the error) */
 		for (i = 1; i < *srun_limit; i++)
 		  {
-		    assert ((*sort_param->cmp_fn) (&result[i - 1], &result[i], sort_param->cmp_arg) < 0);
+		    /* a comparison that was refused memory has no answer; the statement ends with that error */
+		    assert ((*sort_param->cmp_fn) (&result[i - 1], &result[i], sort_param->cmp_arg) < 0
+			    || rtmem_heap_must_fail (thread_p->private_heap_id));
 		  }
 	      }
 #endif
@@ -5400,7 +5403,8 @@ sort_mt_play (SORT_MERGE_TREE * t, int a, int b)
       bool equal_unknown = (MIN (ra, rb) == SORT_OVC_EQUAL && (MAX (ra, rb) & SORT_OVC_UNKNOWN_BIT) && !t->dedup);
 
       assert ((key_info != NULL && key_info->error != NO_ERROR)
-	      || ((k == 0) ? (long_rec || equal_unknown) : ((k < 0) == (ra < rb))));
+	      || ((k == 0) ? (long_rec || equal_unknown) : ((k < 0) == (ra < rb)))
+	      || rtmem_heap_must_fail (t->thread_p->private_heap_id));
     }
 #endif
   if (ra < rb)

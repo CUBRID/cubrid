@@ -52,6 +52,7 @@ typedef struct rtmem_qctx_shard rtmem_qctx_shard_t;
 #define RTMEM_ACC_FLAG_SESSION       0x1U
 #define RTMEM_ACC_FLAG_KILLED        0x2U
 #define RTMEM_ACC_FLAG_ABORTED_SEEN  0x4U
+#define RTMEM_ACC_FLAG_MUST_FAIL     0x8U	/* never cleared before the account ends */
 #define RTMEM_ACC_FLAG_MASK          0xFU
 #define RTMEM_ACC_ABORT_KIB_SHIFT    4U
 #define RTMEM_ACC_ABORT_KIB_MAX      0x0FFFFFFFU
@@ -159,7 +160,7 @@ extern void rtmem_check_pressure_hook (void);
 extern void rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc);
 extern void rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes);
 extern bool rtmem_is_growth_slowed (int tran_index, uint32_t session_id);
-extern bool rtmem_must_refuse (const rtmem_query_account_t * acc);
+extern bool rtmem_must_refuse (rtmem_query_account_t * acc);
 extern void rtmem_periodic_check (void);
 
 /* Bytes the allocator holds by use (memory monitor) */
@@ -195,13 +196,16 @@ extern void rtmem_account_unref (rtmem_query_account_t * acc);
 extern void rtmem_account_add_tunable (rtmem_query_account_t * acc, int64_t delta_bytes);
 extern bool rtmem_account_is_aborted (const rtmem_query_account_t * acc);
 extern bool rtmem_account_was_aborted (const rtmem_query_account_t * acc);
+extern bool rtmem_account_must_fail (const rtmem_query_account_t * acc);
+extern bool rtmem_heap_must_fail (UINTPTR heap_id);
 extern size_t rtmem_account_get_abort_bytes (const rtmem_query_account_t * acc);
 /* Exact count of registered accounts with abort_req != 0; 0 avoids out-of-line checks on every interrupt poll. */
 extern uint64_t g_rtmem_pending_aborts;
-extern bool rtmem_heap_is_aborted_slow (UINTPTR heap_id);
+extern bool rtmem_heap_is_aborted_slow (UINTPTR heap_id, bool is_told);
 
+/* is_told: the caller ends the statement for a true answer, it does not only look */
 static inline bool
-rtmem_heap_is_aborted_fast (UINTPTR heap_id)
+rtmem_heap_is_aborted_fast (UINTPTR heap_id, bool is_told)
 {
 #if defined (__GNUC__) || defined (__clang__)
   if (__builtin_expect (__atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) == 0, 1))
@@ -209,7 +213,7 @@ rtmem_heap_is_aborted_fast (UINTPTR heap_id)
       return false;
     }
 #endif
-  return rtmem_heap_is_aborted_slow (heap_id);
+  return rtmem_heap_is_aborted_slow (heap_id, is_told);
 }
 
 /* Tunable buffer allocation backed by the caller thread's runtime segment pool (not counted as untunable). */

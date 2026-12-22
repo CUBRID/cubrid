@@ -3393,7 +3393,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	  *continue_checking = false;
 	}
     }
-  else if (interrupt == false && thread_p != NULL && rtmem_heap_is_aborted_fast (thread_p->private_heap_id))
+  else if (interrupt == false && thread_p != NULL && rtmem_heap_is_aborted_fast (thread_p->private_heap_id, clear))
     {
       interrupt = true;
     }
