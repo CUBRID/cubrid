@@ -434,6 +434,7 @@ static int qo_index_terms_first_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry,
 static bool qo_terms_may_wait (QO_ENV * env, BITSET * terms);
 static int qo_iss_join_start_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * indexable_terms);
 static double qo_scan_key_list_len (QO_PLAN * plan, bool * known);
+static bool qo_iss_auto_allowed (QO_PLAN * plan);
 static int qo_index_seg_terms (QO_INDEX_ENTRY * index_entry, int start_column, BITSET * seg_terms);
 static int qo_generate_loose_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *);
 static int qo_generate_sort_limit_plan (QO_ENV *, QO_INFO *, QO_PLAN *);
@@ -3585,6 +3586,11 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
 	{
 	  plan->plan_un.scan.iss_ncols = t;
 	  plan->plan_un.scan.index_iss = true;
+	  if (!index_entryp->iss_by_hint && !qo_iss_auto_allowed (plan))
+	    {
+	      qo_plan_release (plan);
+	      return NULL;
+	    }
 	}
     }
 
@@ -4073,6 +4079,41 @@ qo_scan_key_list_len (QO_PLAN * plan, bool * known)
     }
 
   return 1.0;
+}
+
+/*
+ * qo_iss_auto_allowed () - whether optimizer_auto_index_skip_scan may make an index skip scan plan
+ *   return: true if the statistics are there and the groups of the skipped columns are large
+ *   plan(in): index skip scan
+ *
+ * Note: a group, read through for each key of the key list, must take optimizer_auto_index_skip_scan_leaf_ratio leaf
+ *	 pages on average: skipping fewer pages than that is no faster than reading the index or the heap in order, in
+ *	 parallel too. A key list of unknown length, from a subquery, makes none.
+ */
+static bool
+qo_iss_auto_allowed (QO_PLAN * plan)
+{
+  QO_ATTR_CUM_STATS *stats = &(plan->plan_un.scan.index->cum_stats);
+  int k = plan->plan_un.scan.iss_ncols;
+  double list_len, groups;
+  bool known;
+
+  if (k < 1 || stats->pkeys == NULL || stats->pkeys_size < k || stats->pkeys[k - 1] < 1 || stats->leafs < 1
+      || QO_NODE_NCARD (plan->plan_un.scan.node) <= 0)
+    {
+      return false;
+    }
+
+  list_len = qo_scan_key_list_len (plan, &known);
+  if (!known)
+    {
+      return false;
+    }
+
+  groups = (double) stats->pkeys[k - 1] * (list_len + 1.0) / 2.0;
+
+  return groups * (double) prm_get_integer_value (PRM_ID_OPTIMIZER_AUTO_INDEX_SKIP_SCAN_LEAF_RATIO)
+    <= (double) stats->leafs;
 }
 
 /*

@@ -5860,6 +5860,7 @@ qo_alloc_index (QO_ENV * env, int n)
       entryp->cover_segments = false;
       entryp->is_iss_candidate = false;
       entryp->iss_eligible = false;
+      entryp->iss_by_hint = false;
       entryp->iss_skip_cols = 0;
       entryp->first_sort_column = -1;
       entryp->orderby_skip = false;
@@ -9440,10 +9441,11 @@ qo_ils_agg_arg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 
 /*
  * qo_iss_index_eligible () - whether an index skip scan plan may be made on the index
- *   return: true if the kind of the index and of the query allow one, and a hint asks for it
+ *   return: true if the kind of the index and of the query allow one, and a hint asks for it or
+ *	     optimizer_auto_index_skip_scan is on and NO_INDEX_SS is not given
  *   env(in): The environment
  *   nodep(in): The node
- *   index_entry(in): The index entry
+ *   index_entry(in/out): The index entry; iss_by_hint is set
  *
  *   Notes: The terms of the query are not looked at: qo_iss_sarg_skip_cols () does that for the WHERE terms, and
  *	    each plan skips the leading columns its key range terms leave out (qo_index_scan_new ()).
@@ -9480,9 +9482,13 @@ qo_iss_index_eligible (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_ent
       return false;
     }
 
-  /* check hint */
-  if ((tree->info.query.q.select.hint & PT_HINT_NO_INDEX_SS)
-      || !(tree->info.query.q.select.hint & PT_HINT_INDEX_SS_ANY) || !(QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS_ANY))
+  if (tree->info.query.q.select.hint & PT_HINT_NO_INDEX_SS)
+    {
+      return false;
+    }
+  index_entry->iss_by_hint = ((tree->info.query.q.select.hint & PT_HINT_INDEX_SS_ANY)
+			      && (QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS_ANY));
+  if (!index_entry->iss_by_hint && !prm_get_bool_value (PRM_ID_OPTIMIZER_AUTO_INDEX_SKIP_SCAN))
     {
       return false;
     }
@@ -9872,6 +9878,7 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
 
 	      /* disable skip scan if loose scan is possible */
 	      index_entryp->iss_eligible = false;
+	      index_entryp->iss_by_hint = false;
 	      index_entryp->iss_skip_cols = 0;
 	      if (index_entryp->ils_prefix_len <= 0 && qo_iss_index_eligible (env, nodep, index_entryp))
 		{
