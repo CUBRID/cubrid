@@ -3059,11 +3059,8 @@ expr_scan_side_compile (EXPR_BUILD_CTX * bctx, EXPR_PRED * pred, REGU_VARIABLE *
    * of NVL/IFNULL/COALESCE or of an arithmetic whose left side may be NULL) or inside a CASE
    * branch runs on the rows that take that path only, so an accepted row may have skipped it
    * and its slot still holds the previous row's value.  The side's root and its eager
-   * sub-nodes carry this side's guard (an eager right side is re-tagged by expr_rhs_end ()).
-   * A side that keeps one value for the execution publishes none, as a generic step does not
-   * (expr_scan_pred_share_build ()): a consumer computes it once on its own, and the page batch, which
-   * takes the term as a leaf, has no row evaluation of it to read a shared value after. */
-  for (i = node_mark; shareable && !once && i < bctx->n_node_cells; i++)
+   * sub-nodes carry this side's guard (an eager right side is re-tagged by expr_rhs_end ()). */
+  for (i = node_mark; shareable && i < bctx->n_node_cells; i++)
     {
       if (bctx->node_cells[i].guard == guard && !bctx->node_cells[i].in_branch)
 	{
@@ -3971,10 +3968,16 @@ expr_scan_pred_share_info (const void *compiled, int i, EXPR_SHARE_INFO * out)
 	{
 	  continue;
 	}
-      if ((pred->lhs_compiled && step >= pred->lhs_start && step < pred->lhs_start + pred->lhs_n)
-	  || (pred->rhs_compiled && step >= pred->rhs_start && step < pred->rhs_start + pred->rhs_n))
+      if (pred->lhs_compiled && step >= pred->lhs_start && step < pred->lhs_start + pred->lhs_n)
 	{
 	  out->kid = k;
+	  out->once = pred->lhs_once;
+	  break;
+	}
+      if (pred->rhs_compiled && step >= pred->rhs_start && step < pred->rhs_start + pred->rhs_n)
+	{
+	  out->kid = k;
+	  out->once = pred->rhs_once;
 	  break;
 	}
     }

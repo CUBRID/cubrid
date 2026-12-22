@@ -368,15 +368,15 @@ struct eb_agg
  * expr_scan_pred_share_info ()).  A node a filter term computes per row has a vector: eb_filter () reads the slot
  * into it right after that term accepted the row, a program of the chunk reads the vector where its cell is wired
  * to the slot, and expr_batch_row_restore_shared () writes the row's element back into the slot for a row the row
- * path takes.  A node the prologues compute holds one value for the execution: its scalar is made when a program
- * asks for it. */
+ * path takes.  A node the prologues compute, or eb_load_leaf_constants () for a leaf's constant, holds one value for
+ * the execution: its scalar is made when a program asks for it. */
 typedef struct eb_share EB_SHARE;
 struct eb_share
 {
   DB_VALUE *slot;		/* the filter's result slot */
   int vec;			/* its vector (EB_VK_SHARED), or its scalar, or -1 until a program asks */
   int kid;			/* the filter term whose per-row evaluation writes the slot, or -1 for a prologue node */
-  unsigned char in_prologue;
+  unsigned char in_prologue;	/* one value for the execution, there before the chunk's rows */
 };
 
 /* one output column of a projecting block (EXPR_BATCH_INPUTS.proj): the vector that computes it and the DB_VALUE
@@ -2712,6 +2712,14 @@ eb_build_shared (EB_BUILD * b)
       if (info.in_prologue)
 	{
 	  continue;		/* one value for the execution: a program that reads it takes it as a scalar */
+	}
+      if (info.once && info.kid >= 0 && info.kid < plan->n_kids && plan->kid_leaf[info.kid] >= 0
+	  && plan->lsrc[plan->kid_leaf[info.kid]].step_end > 0)
+	{
+	  /* CBRD-29195: the constant of a leaf, or a part of it, that the filter computes once per execution: it is
+	   * computed before the rows (eb_load_leaf_constants ()), so a program reads it as it reads a prologue's */
+	  sh->in_prologue = 1;
+	  continue;
 	}
       if (info.kid < 0 || info.kid >= plan->n_kids || plan->kid_leaf[info.kid] != -1)
 	{
