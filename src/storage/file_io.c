@@ -134,6 +134,10 @@
 
 #define FILEIO_MAX_WAIT_DBTXT              300
 
+/* how long and how often to wait for a killed process that still holds a volume lock */
+#define FILEIO_MAX_WAIT_EXITING_HOLDER_MSECS 60000
+#define FILEIO_EXITING_HOLDER_POLL_MSECS     100
+
 #define FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE(rtn) \
   do { \
     if (fileio_Vol_info_header.volinfo == NULL \
@@ -333,6 +337,9 @@ static bool fileio_is_volume_label_equal (THREAD_ENTRY * thread_p, FILEIO_VOLUME
 static int fileio_expand_permanent_volume_info (FILEIO_VOLUME_HEADER * header, int volid);
 static int fileio_expand_temporary_volume_info (FILEIO_VOLUME_HEADER * header, int volid);
 static bool fileio_is_terminated_process (int pid);
+#if !defined(WINDOWS)
+static bool fileio_is_exiting_process (int pid);
+#endif /* !WINDOWS */
 
 static ssize_t fileio_os_read (THREAD_ENTRY * thread_p, int vol_fd, void *io_page_p, size_t count, off_t offset);
 static ssize_t fileio_os_write (THREAD_ENTRY * thread_p, int vol_fd, void *io_page_p, size_t count, off_t offset);
@@ -906,6 +913,64 @@ fileio_is_terminated_process (int pid)
 
 #if !defined(WINDOWS)
 /*
+ * fileio_is_exiting_process () - whether a process has been killed and has not ended yet
+ *   return: true if the process is a zombie or has a SIGKILL pending
+ *   pid(in): process id
+ *
+ * note: A process keeps its file locks until its last thread ends. After a kill -9, its main thread is
+ *       a zombie while the other threads end, so kill (pid, 0) still finds it. Only Linux tells this.
+ */
+static bool
+fileio_is_exiting_process (int pid)
+{
+#if defined(LINUX)
+  char path[64];
+  char line[256];
+  FILE *fp;
+  bool is_exiting = false;
+
+  snprintf (path, sizeof (path), "/proc/%d/status", pid);
+  fp = fopen (path, "r");
+  if (fp == NULL)
+    {
+      return false;
+    }
+
+  while (fgets (line, sizeof (line), fp) != NULL)
+    {
+      if (strncmp (line, "State:", 6) == 0)
+	{
+	  const char *state = line + 6;
+
+	  while (*state == ' ' || *state == '\t')
+	    {
+	      state++;
+	    }
+	  if (*state == 'Z' || *state == 'X')
+	    {
+	      is_exiting = true;
+	      break;
+	    }
+	}
+      else if (strncmp (line, "ShdPnd:", 7) == 0)
+	{
+	  unsigned long long pending = strtoull (line + 7, NULL, 16);
+
+	  is_exiting = (pending & (1ULL << (SIGKILL - 1))) != 0;
+	  break;
+	}
+    }
+
+  fclose (fp);
+  return is_exiting;
+#else /* LINUX */
+  return false;
+#endif /* LINUX */
+}
+#endif /* !WINDOWS */
+
+#if !defined(WINDOWS)
+/*
  * fileio_lock () - LOCKF A DATABASE VOLUME
  *   return:
  *   db_fullname(in): Name of the database where the volume belongs
@@ -932,6 +997,7 @@ fileio_lock (const char *db_full_name_p, const char *vol_label_p, int vol_fd, bo
   int total_num_loops = 0;
   int num_loops = 0;
   int max_num_loops;
+  int exiting_wait_msecs = 0;
   char io_timeval[CTIME_MAX], format_string[32];
 
   if (prm_get_bool_value (PRM_ID_IO_LOCKF_ENABLE) != true)
@@ -1042,6 +1108,19 @@ again:
 	      (strcmp (user, login_name) == 0 && GETHOSTNAME (host2, CUB_MAXHOSTNAMELEN) == 0
 	       && strcmp (host, host2) == 0 && fileio_is_terminated_process (pid) != 0 && errno == ESRCH))
 	    {
+	      if (strcmp (user, login_name) == 0 && strcmp (host, host2) == 0
+		  && exiting_wait_msecs < FILEIO_MAX_WAIT_EXITING_HOLDER_MSECS && fileio_is_exiting_process (pid))
+		{
+		  /*
+		   * The holder was killed but has not ended yet, as right after a kill -9 of a server.
+		   * Its lock goes away when its last thread ends, so wait for that instead of failing.
+		   */
+		  usleep (FILEIO_EXITING_HOLDER_POLL_MSECS * 1000);
+		  exiting_wait_msecs += FILEIO_EXITING_HOLDER_POLL_MSECS;
+		  retry = true;
+		  goto again;
+		}
+
 	      if (dowait != false)
 		{
 		  /*
