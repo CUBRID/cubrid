@@ -7858,23 +7858,32 @@ qfile_record_list_cache_changes (THREAD_ENTRY * thread_p, MVCCID mvccid, const O
  *					  be refused by qfile_update_list_cache_entry ()
  *   return: true if it would
  *   xasl(in) : the XASL cache entry of the query
+ *   params(in) : the parameter values (the key of the result)
  *
  * Note: tells the run of a cached subquery that the client makes only to store its result that it need not run
  *       (SUBQUERY_CACHE_PRE_EXECUTION): the statement runs the subquery itself then. A commit after the check may
- *       refuse the store all the same.
+ *       refuse the store all the same, and the end of the last use of a marked entry may let it pass.
  */
 bool
-qfile_is_list_cache_store_refused (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl)
+qfile_is_list_cache_store_refused (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params)
 {
 #if defined (SERVER_MODE)
   bool refused;
 
-  if (QFILE_IS_LIST_CACHE_DISABLED || csect_enter_as_reader (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
+  /* not as a reader: mht_get () moves the entry in the LRU list of the hash table */
+  if (QFILE_IS_LIST_CACHE_DISABLED || csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
     {
       return false;
     }
 
   refused = qfile_is_list_cache_older_than_change (thread_p, xasl, true);
+  if (!refused && xasl->list_ht_no >= 0)
+    {
+      /* an entry of the key marked to be deleted while a transaction still uses it refuses the store as well */
+      const QFILE_LIST_CACHE_ENTRY *lent =
+	(QFILE_LIST_CACHE_ENTRY *) mht_get (qfile_List_cache.list_hts[xasl->list_ht_no], params);
+      refused = (lent != NULL && lent->deletion_marker);
+    }
 
   csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
 

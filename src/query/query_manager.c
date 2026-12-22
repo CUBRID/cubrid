@@ -1743,7 +1743,7 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 	}
 
       if ((*flag_p & SUBQUERY_CACHE_PRE_EXECUTION) && !cached_result
-	  && (do_not_cache || qfile_is_list_cache_store_refused (thread_p, xasl_cache_entry_p)))
+	  && (do_not_cache || qfile_is_list_cache_store_refused (thread_p, xasl_cache_entry_p, &params)))
 	{
 	  /* CBRD-29020: the client runs this cached subquery only to store its result, and the result would not be
 	   * stored: the statement runs the subquery itself (qexec_execute_subquery_for_result_cache ()), so do not run
