@@ -246,7 +246,7 @@ namespace parallel_scan
       }
 
     /* a SEMI / ANTI inner memoizes only whether the key matched (match-only), as the serial path does */
-    err_code = new_memoize_storage (thread_p, xptr, XASL_IS_NL_SEMI_OR_ANTI (xptr));
+    err_code = new_memoize_storage (thread_p, xptr, query_id, XASL_IS_NL_SEMI_OR_ANTI (xptr));
     if (err_code != NO_ERROR)
       {
 	return err_code;

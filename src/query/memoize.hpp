@@ -19,20 +19,63 @@
 #define _MEMOIZE_HPP_
 
 #include "thread_compat.hpp"
-#include "memory_private_allocator.hpp"
+#include "runtime_memory.h"
 #include "xasl.h"
 #include "xasl_predicate.hpp"
 #include "tsc_timer.h"
 #include "work_memory.h"
 #include <unordered_map>
-#include "fixed_size_allocator.hpp"
+#include <new>
+#include <vector>
 
 namespace memoize
 {
   constexpr double MEMOIZE_HIT_RATIO_THRESHOLD = 0.5;
 
+  /* the containers of a storage use the heap the storage lives in, whichever thread's heap is current */
   template <typename T>
-  using fixed_allocator = cubmem::fixed_size_alloc::allocator<T, false>;
+  class heap_allocator
+  {
+    public:
+      typedef T value_type;
+
+      explicit heap_allocator (HL_HEAPID heap_id)
+	: m_heap_id (heap_id)
+      {
+      }
+      template <typename U>
+      heap_allocator (const heap_allocator<U> &other)
+	: m_heap_id (other.m_heap_id)
+      {
+      }
+      T *allocate (size_t n)
+      {
+	T *p = (T *) rtmem_alloc (m_heap_id, n * sizeof (T));
+	if (p == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
+	return p;
+      }
+      void deallocate (T *p, size_t)
+      {
+	(void) rtmem_free (m_heap_id, p);
+      }
+      template <typename U>
+      bool operator== (const heap_allocator<U> &other) const
+      {
+	return m_heap_id == other.m_heap_id;
+      }
+      template <typename U>
+      bool operator!= (const heap_allocator<U> &other) const
+      {
+	return m_heap_id != other.m_heap_id;
+      }
+
+      HL_HEAPID m_heap_id;
+  };
+  template <typename T>
+  using heap_vector = std::vector<T, heap_allocator<T>>;
 
   enum class result_code
   {
@@ -46,10 +89,10 @@ namespace memoize
   class key
   {
     public:
-      key ();
+      explicit key (HL_HEAPID heap_id);
       ~key ();
 
-      std::vector<DB_VALUE> m_values;
+      heap_vector<DB_VALUE> m_values;
       size_t m_size;
       size_t get_size ();
 
@@ -66,12 +109,12 @@ namespace memoize
   struct value
   {
     public:
-      value ();
+      explicit value (HL_HEAPID heap_id);
       ~value ();
 
       size_t get_size ();
 
-      std::vector<DB_VALUE> m_values;
+      heap_vector<DB_VALUE> m_values;
       size_t m_size;
   };
 
@@ -80,10 +123,16 @@ namespace memoize
   class storage
   {
     public:
-      storage (THREAD_ENTRY *thread_p, size_t max_storage_size, int key_cnt, int value_cnt, VAL_LIST *val_list,
-	       bool match_only);
+      storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, rtmem_query_ctx_t *qctx, size_t max_storage_size, int key_cnt,
+	       int value_cnt, VAL_LIST *val_list, bool match_only);
       ~storage();
-      static storage *new_storage (THREAD_ENTRY *thread_p, size_t max_storage_size, xasl_node *xasl, bool match_only);
+      static storage *new_storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, size_t max_storage_size, xasl_node *xasl,
+				   bool match_only);
+      static void delete_storage (storage *storage_p);
+      QUERY_ID get_query_id () const
+      {
+	return m_query_id;
+      }
       void init (std::vector<DB_VALUE *> &key_ptr_src);
       result_code get ();
       /* is the key of the current outer row stored? Nothing is replayed and no hit or miss is counted */
@@ -132,8 +181,16 @@ namespace memoize
       size_t miss;
       struct timeval m_elapsed_time;
     private:
+      /* the context of the query, held until the storage goes: the storage and all it stores live there, and a worker
+       * or the main thread may free what another thread stored. nullptr: malloc */
+      rtmem_query_ctx_t *m_qctx;
+      const HL_HEAPID m_heap_id;
+      const QUERY_ID m_query_id;
+
       key *get_key();
       value *get_value();
+      void free_key (key *k);
+      void free_value (value *v);
       result_code set_value (value *value);
       bool can_insert ();
       void stop_insert ();
@@ -150,14 +207,14 @@ namespace memoize
       THREAD_ENTRY *m_thread_p;
       VAL_LIST *m_val_list;
 
-      fixed_allocator<key> m_key_fixed_allocator;
       size_t m_key_sz;
       size_t m_value_sz;
       size_t m_hash_sz;
       key *m_last_key;
-      std::vector<DB_VALUE *> m_keyptr_src;
-      std::unordered_multimap<key *, value *, key::hash, key::equal> m_key_value_map;
-      std::vector<value *> m_current_value_list;
+      heap_vector<DB_VALUE *> m_keyptr_src;
+      std::unordered_multimap<key *, value *, key::hash, key::equal, heap_allocator<std::pair<key *const, value *>>>
+      m_key_value_map;
+      heap_vector<value *> m_current_value_list;
       bool disabled;
       /* the budget is used up: lookups go on, nothing more is inserted */
       bool insert_stopped;
@@ -175,7 +232,7 @@ namespace memoize
 
 extern "C"
 {
-  int new_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl, bool match_only);
+  int new_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl, QUERY_ID query_id, bool match_only);
 #if !defined (NDEBUG)
   void memoize_check_key (xasl_node *head, xasl_node *inner);
 #endif

@@ -25,6 +25,7 @@
 #include "work_memory.h"
 #include "object_primitive.h"
 #include "query_evaluator.h"
+#include "query_manager.h"
 #include "regu_var.hpp"
 #include "system.h"
 #include "system_parameter.h"
@@ -401,8 +402,9 @@ namespace memoize
   };
 #endif /* !NDEBUG */
 
-  key::key ()
-    : m_size (0)
+  key::key (HL_HEAPID heap_id)
+    : m_values (heap_allocator<DB_VALUE> (heap_id))
+    , m_size (0)
   {
   }
 
@@ -432,8 +434,9 @@ namespace memoize
     return m_size;
   }
 
-  value::value ()
-    : m_size (0)
+  value::value (HL_HEAPID heap_id)
+    : m_values (heap_allocator<DB_VALUE> (heap_id))
+    , m_size (0)
   {
   }
 
@@ -533,7 +536,8 @@ namespace memoize
     return (regu->type == TYPE_CONSTANT && regu->xasl == nullptr) ? regu->value.dbvalptr : nullptr;
   }
 
-  storage *storage::new_storage (THREAD_ENTRY *thread_p, size_t max_storage_size, xasl_node *xasl, bool match_only)
+  storage *storage::new_storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, size_t max_storage_size, xasl_node *xasl,
+				 bool match_only)
   {
     VAL_LIST *val_list = xasl->val_list;
     const SQ_KEY *memoize_key = xasl->memoize_key;
@@ -559,38 +563,53 @@ namespace memoize
 	return nullptr;
       }
 
-    storage *storage_p = (storage *) malloc (sizeof (storage));
+    rtmem_query_ctx_t *qctx = qmgr_get_query_ctx (thread_p, query_id);
+    rtmem_qctx_attach (qctx);
+    storage *storage_p = (storage *) rtmem_alloc (rtmem_qctx_to_heap_id (qctx), sizeof (storage));
 
     if (storage_p == NULL)
       {
+	rtmem_qctx_detach (qctx);
 	return NULL;
       }
-    storage_p = placement_new (storage_p, thread_p, max_storage_size, key_cnt, value_cnt, val_list, match_only);
+    storage_p = placement_new (storage_p, thread_p, query_id, qctx, max_storage_size, key_cnt, value_cnt, val_list,
+			       match_only);
     storage_p->init (key_ptr_src);
     storage_p->m_null_ends = null_ends_scan (xasl);
 
     return storage_p;
   }
 
-  storage::storage (THREAD_ENTRY *thread_p, size_t max_storage_size, int key_cnt, int value_cnt, VAL_LIST *val_list,
-		    bool match_only)
+  void storage::delete_storage (storage *storage_p)
+  {
+    rtmem_query_ctx_t *qctx = storage_p->m_qctx;
+
+    storage_p->~storage ();
+    (void) rtmem_free (rtmem_qctx_to_heap_id (qctx), storage_p);
+    rtmem_qctx_detach (qctx);
+  }
+
+  storage::storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, rtmem_query_ctx_t *qctx, size_t max_storage_size,
+		    int key_cnt, int value_cnt, VAL_LIST *val_list, bool match_only)
     : hit (0)
     , miss (0)
+    , m_qctx (qctx)
+    , m_heap_id (rtmem_qctx_to_heap_id (qctx))
+    , m_query_id (query_id)
     , m_max_storage_size (max_storage_size)
     , m_key_cnt (key_cnt)
     , m_value_cnt (value_cnt)
     , m_match_only (match_only)
-    , m_matched ()
+    , m_matched (m_heap_id)
     , m_thread_p (thread_p)
     , m_val_list (val_list)
-    , m_key_fixed_allocator ()
     , m_key_sz (0)
     , m_value_sz (0)
     , m_hash_sz (0)
     , m_last_key (nullptr)
-    , m_keyptr_src ()
-    , m_key_value_map (0, key::hash (), key::equal ())
-    , m_current_value_list ()
+    , m_keyptr_src (heap_allocator<DB_VALUE *> (m_heap_id))
+    , m_key_value_map (0, key::hash (), key::equal (), heap_allocator<std::pair<key *const, value *>> (m_heap_id))
+    , m_current_value_list (heap_allocator<value *> (m_heap_id))
     , disabled (false)
     , insert_stopped (false)
     , has_range (false)
@@ -607,7 +626,7 @@ namespace memoize
     if (m_max_storage_size > 0)
       {
 	workmem_query_account_t *acc = (thread_p != nullptr) ? rtmem_heap_get_account (thread_p->private_heap_id) : nullptr;
-	m_max_storage_size = workmem_area_acquire (&m_wm_area, false, 0, m_max_storage_size, acc);
+	m_max_storage_size = workmem_area_acquire (&m_wm_area, m_qctx != nullptr, 0, m_max_storage_size, acc);
 	if (m_max_storage_size == 0)
 	  {
 	    disabled = true;
@@ -617,23 +636,20 @@ namespace memoize
 
   storage::~storage()
   {
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), m_heap_id);
     if (m_last_key != nullptr)
       {
-	m_last_key->~key();
-	m_key_fixed_allocator.deallocate (m_last_key);
+	free_key (m_last_key);
 	m_last_key = nullptr;
       }
 
     for (auto it = m_key_value_map.begin(); it != m_key_value_map.end(); it++)
       {
-	it->first->~key();
+	free_key (it->first);
 	if (it->second != nullptr && it->second != &m_matched)
 	  {
-	    it->second->~value();
-	    free (it->second);
+	    free_value (it->second);
 	  }
-	m_key_fixed_allocator.deallocate (it->first);
       }
 
     m_keyptr_src.clear();
@@ -682,7 +698,7 @@ namespace memoize
 	m_null_ended = true;
       }
 
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), m_heap_id);
     scope_exit restore_heap_id ([heap_id, this]()
     {
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
@@ -697,8 +713,7 @@ namespace memoize
       {
 	if (m_last_key != nullptr)
 	  {
-	    m_last_key->~key();
-	    m_key_fixed_allocator.deallocate (m_last_key);
+	    free_key (m_last_key);
 	    m_current_value_list.clear();
 	  }
 
@@ -776,7 +791,7 @@ namespace memoize
 	return true;
       }
 
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), m_heap_id);
     scope_exit restore_heap_id ([heap_id]()
     {
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
@@ -787,8 +802,7 @@ namespace memoize
     if (k != nullptr)
       {
 	found = m_key_value_map.find (k) != m_key_value_map.end ();
-	k->~key();
-	m_key_fixed_allocator.deallocate (k);
+	free_key (k);
       }
 
     return found;
@@ -796,7 +810,7 @@ namespace memoize
 
   size_t storage::key_hash ()
   {
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), m_heap_id);
     scope_exit restore_heap_id ([heap_id]()
     {
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
@@ -807,8 +821,7 @@ namespace memoize
     if (k != nullptr)
       {
 	h = key::hash () (k);
-	k->~key();
-	m_key_fixed_allocator.deallocate (k);
+	free_key (k);
       }
 
     return h;
@@ -816,7 +829,7 @@ namespace memoize
 
   bool storage::begin_key ()
   {
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), m_heap_id);
     scope_exit restore_heap_id ([heap_id]()
     {
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
@@ -825,8 +838,7 @@ namespace memoize
 
     if (m_last_key != nullptr)
       {
-	m_last_key->~key();
-	m_key_fixed_allocator.deallocate (m_last_key);
+	free_key (m_last_key);
 	m_current_value_list.clear();
       }
     m_last_key = get_key();
@@ -843,7 +855,7 @@ namespace memoize
 
   result_code storage::put()
   {
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), m_heap_id);
     scope_exit restore_heap_id ([heap_id, this]()
     {
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
@@ -881,7 +893,7 @@ namespace memoize
 
   result_code storage::put_nullptr()
   {
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), m_heap_id);
     scope_exit restore_heap_id ([heap_id, this]()
     {
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
@@ -974,13 +986,11 @@ namespace memoize
 	    m_hash_sz -= hash_entry_sz;
 	    it = m_key_value_map.erase (it);
 
-	    k->~key ();
-	    m_key_fixed_allocator.deallocate (k);
+	    free_key (k);
 	    if (v != nullptr && v != &m_matched)
 	      {
 		m_value_sz -= v->get_size ();
-		v->~value ();
-		free (v);
+		free_value (v);
 	      }
 	  }
       }
@@ -988,16 +998,28 @@ namespace memoize
     insert_stopped = true;
   }
 
+  void storage::free_key (key *k)
+  {
+    k->~key ();
+    (void) rtmem_free (m_heap_id, k);
+  }
+
+  void storage::free_value (value *v)
+  {
+    v->~value ();
+    (void) rtmem_free (m_heap_id, v);
+  }
+
   key *storage::get_key()
   {
-    key *k = reinterpret_cast<key *> (m_key_fixed_allocator.allocate());
+    key *k = (key *) rtmem_alloc (m_heap_id, sizeof (key));
 
     if (k==nullptr)
       {
 	return nullptr;
       }
 
-    k = placement_new (k);
+    k = placement_new (k, m_heap_id);
     k->m_values.reserve (m_key_cnt);
 
     for (auto dbvalp : m_keyptr_src)
@@ -1012,14 +1034,14 @@ namespace memoize
 
   value *storage::get_value()
   {
-    value *v = (value *)malloc (sizeof (value));
+    value *v = (value *) rtmem_alloc (m_heap_id, sizeof (value));
 
     if (v==nullptr)
       {
 	return nullptr;
       }
 
-    v = placement_new (v);
+    v = placement_new (v, m_heap_id);
     v->m_values.reserve (m_value_cnt);
 
     for (QPROC_DB_VALUE_LIST it = m_val_list->valp; it!=nullptr; it=it->next)
@@ -1107,7 +1129,7 @@ extern "C"
   }
 #endif /* !NDEBUG */
 
-  int new_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl, bool match_only)
+  int new_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl, QUERY_ID query_id, bool match_only)
   {
     UINT64 storage_size = prm_get_bigint_value (PRM_ID_MEMOIZE_MEMORY_LIMIT);
 
@@ -1127,7 +1149,7 @@ extern "C"
 	clear_memoize_storage (thread_p, xasl);
       }
 
-    xasl->memoize_storage = storage::new_storage (thread_p, (size_t)storage_size, xasl, match_only);
+    xasl->memoize_storage = storage::new_storage (thread_p, query_id, (size_t)storage_size, xasl, match_only);
 
     return NO_ERROR;
   }
@@ -1136,8 +1158,7 @@ extern "C"
   {
     if (xasl->memoize_storage)
       {
-	xasl->memoize_storage->storage::~storage();
-	free (xasl->memoize_storage);
+	storage::delete_storage (xasl->memoize_storage);
 	xasl->memoize_storage = nullptr;
       }
   }

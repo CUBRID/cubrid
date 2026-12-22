@@ -13073,8 +13073,10 @@ qexec_next_scan_block_renew_memoize (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   if (sb_scan == S_SUCCESS && xasl->memoize_storage && xasl->spec_list != NULL && xasl->spec_list->parts != NULL
       && !XASL_IS_PER_OUTER_ROW (xasl))
     {
+      QUERY_ID query_id = xasl->memoize_storage->get_query_id ();
+
       clear_memoize_storage (thread_p, xasl);
-      if (new_memoize_storage (thread_p, xasl, false) != NO_ERROR)
+      if (new_memoize_storage (thread_p, xasl, query_id, false) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
@@ -28632,7 +28634,8 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 			{
 			  /* a SEMI / ANTI inner memoizes only whether the key matched (match-only): the
 			     executor turns a hit into first-match (semi) or drop / survive (anti) itself */
-			  if (new_memoize_storage (thread_p, xptr, XASL_IS_NL_SEMI_OR_ANTI (xptr)) != NO_ERROR)
+			  if (new_memoize_storage (thread_p, xptr, xasl_state->query_id, XASL_IS_NL_SEMI_OR_ANTI (xptr))
+			      != NO_ERROR)
 			    {
 			      qexec_clear_mainblock_iterations (thread_p, xasl);
 			      GOTO_EXIT_ON_ERROR;
