@@ -1331,17 +1331,20 @@ chksum_get_quote_escaped_lower_bound (PARSER_CONTEXT * parser, PARSER_VARCHAR * 
 }
 
 /*
- * chksum_escape_quotes () - double every single quote in src for use inside a '...' literal
+ * chksum_escape_quotes () - escape src for use inside a '...' literal
  *   return:
  *   src(in): nul-terminated string to escape
  *   dst(out): buffer to receive the escaped, nul-terminated copy
  *   dst_size(in): size of dst
  *
- * Note:
- *   - dst is truncated, still nul-terminated, if too small; table_name is bounded by
+ * Behavior:
+ *   - doubles every single quote, and every backslash when no_backslash_escapes is off.
+ *   - truncates dst, still nul-terminated, if it is too small. src is a table name bounded by
  *     DB_MAX_IDENTIFIER_LENGTH, so callers size dst at 2 * DB_MAX_IDENTIFIER_LENGTH + 1.
- *   - with no_backslash_escapes off, a backslash is also an escape character inside '...', so a lone
- *     backslash right before the doubled quote would consume one of the two quotes; double it too.
+ *
+ * Reason:
+ *   - with no_backslash_escapes off, a backslash escapes the next character inside '...', so a backslash
+ *     right before a doubled quote would consume one of the two quotes.
  */
 static void
 chksum_escape_quotes (const char *src, char *dst, size_t dst_size)
@@ -1661,7 +1664,7 @@ chksum_set_repl_info_and_demote_table_lock (const char *table_name, const char *
 }
 
 /*
- * chksum_update_my_schema_definition - update schema definition of
+ * chksum_update_current_schema_definition - update schema definition of
  * 					a given table using SBR
  * return: error code
  *
@@ -1703,7 +1706,7 @@ chksum_update_current_schema_definition (const char *table_name, int repid)
 }
 
 /*
- * chksum_update_my_schema_definition - insert schema definition of
+ * chksum_insert_schema_definition - insert schema definition of
  * 					a given table and replicate it
  * 					through row-based replication
  * return: error code
@@ -2210,6 +2213,7 @@ checksumdb (UTIL_FUNCTION_ARG * arg)
   char *incl_class_file = NULL;
   char *excl_class_file = NULL;
   char *checksum_table = NULL;
+  const char *table_only = NULL;
   bool report_only = false;
   HA_SERVER_STATE ha_state = HA_SERVER_STATE_NA;
   int error = NO_ERROR;
@@ -2291,14 +2295,13 @@ checksumdb (UTIL_FUNCTION_ARG * arg)
 	}
     }
 
-  /* both names are always "<owner>.<table>" (validated or set to CHKSUM_DEFAULT_TABLE_OWNER_NAME above); only the
-   * part after the owner can hold a character the identifier grammar allows but SQL needs delimited. */
-  assert (strncasecmp (chksum_result_Table_name, "dba.", 4) == 0);
-  assert (strncasecmp (chksum_schema_Table_name, "dba.", 4) == 0);
-  snprintf (chksum_result_Table_name_delimited, sizeof (chksum_result_Table_name_delimited), "%.4s[%s]",
-	    chksum_result_Table_name, chksum_result_Table_name + 4);
-  snprintf (chksum_schema_Table_name_delimited, sizeof (chksum_schema_Table_name_delimited), "%.4s[%s]",
-	    chksum_schema_Table_name, chksum_schema_Table_name + 4);
+  /* the owner is dba (checked above), so only the table part can hold a character that needs delimiting */
+  table_only = sm_remove_qualifier_name (chksum_result_Table_name);
+  snprintf (chksum_result_Table_name_delimited, sizeof (chksum_result_Table_name_delimited), "%.*s[%s]",
+	    (int) (table_only - chksum_result_Table_name), chksum_result_Table_name, table_only);
+  table_only = sm_remove_qualifier_name (chksum_schema_Table_name);
+  snprintf (chksum_schema_Table_name_delimited, sizeof (chksum_schema_Table_name_delimited), "%.*s[%s]",
+	    (int) (table_only - chksum_schema_Table_name), chksum_schema_Table_name, table_only);
 
   report_only = utility_get_option_bool_value (arg_map, CHECKSUM_REPORT_ONLY_S);
   if (report_only == true)
