@@ -17383,17 +17383,14 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
     case PT_GREATEST:
       {
 	TP_DOMAIN *target_domain = domain;
-	DB_VALUE cast_arg1, cast_arg2;
-	DB_VALUE *cmp_arg1 = arg1, *cmp_arg2 = arg2;
-
-	db_make_null (&cast_arg1);
-	db_make_null (&cast_arg2);
+	bool implicit_coercion = true;
 
 	if (typ == DB_TYPE_VARIABLE)
 	  {
 	    /* LEAST and GREATEST are late-bind operators: with a session or host variable argument, type checking
-	     * leaves the result type to the values. As the server does (domain_resolve_common_value ()), cast both
-	     * values to their common domain, then compare them. */
+	     * leaves the result type to the values. As the server does (fetch_op_least (), fetch_op_greatest ()),
+	     * compare the values as they are, then cast the one picked to the common domain of the two values
+	     * (domain_resolve_common_value ()), a number to a string included. */
 	    TP_DOMAIN *arg1_domain, *arg2_domain;
 	    TP_DOMAIN tmp_arg1_domain, tmp_arg2_domain;
 
@@ -17401,36 +17398,16 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	    arg2_domain = tp_domain_resolve_value (arg2, &tmp_arg2_domain);
 	    if (arg1_domain == NULL || arg2_domain == NULL)
 	      {
+		PT_ERRORc (parser, (arg1_domain == NULL) ? o1 : o2, er_msg ());
 		return 0;
 	      }
 
 	    target_domain = tp_infer_common_domain (arg1_domain, arg2_domain);
 	    rTyp = pt_db_to_type_enum (TP_DOMAIN_TYPE (target_domain));
-
-	    if (tp_value_cast (arg1, &cast_arg1, target_domain, false) != DOMAIN_COMPATIBLE)
-	      {
-		PT_ERRORmf2 (parser, o1, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			     pt_short_print (parser, o1), pt_show_type_enum (rTyp));
-		pr_clear_value (&cast_arg1);
-		return 0;
-	      }
-
-	    if (tp_value_cast (arg2, &cast_arg2, target_domain, false) != DOMAIN_COMPATIBLE)
-	      {
-		PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			     pt_short_print (parser, o2), pt_show_type_enum (rTyp));
-		pr_clear_value (&cast_arg1);
-		pr_clear_value (&cast_arg2);
-		return 0;
-	      }
-
-	    cmp_arg1 = &cast_arg1;
-	    cmp_arg2 = &cast_arg2;
+	    implicit_coercion = false;
 	  }
 
-	error = db_least_or_greatest (cmp_arg1, cmp_arg2, result, op == PT_LEAST);
-	pr_clear_value (&cast_arg1);
-	pr_clear_value (&cast_arg2);
+	error = db_least_or_greatest (arg1, arg2, result, op == PT_LEAST);
 	if (error != NO_ERROR)
 	  {
 	    ASSERT_ERROR ();
@@ -17438,7 +17415,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	    return 0;
 	  }
 
-	if (tp_value_cast (result, result, target_domain, true) != DOMAIN_COMPATIBLE)
+	if (tp_value_cast (result, result, target_domain, implicit_coercion) != DOMAIN_COMPATIBLE)
 	  {
 	    PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
 			 pt_short_print (parser, o2), pt_show_type_enum (rTyp));
