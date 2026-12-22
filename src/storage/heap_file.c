@@ -1380,15 +1380,16 @@ heap_is_big_length (int length)
  *   return: true/false
  *   context(in): operation context
  *
- * Note: Only a system-class record, or one of a heap without a class (TDE keys), may be REC_BIGONE. A user-class row
- *       is laid out by heap_attrinfo_transform_to_disk_internal, which rejects one that would need REC_BIGONE
- *       (CBRD-27259). The heap layer itself does not check, so this catches a writer that skips that layout
- *       (CBRD-27924). A delete is not checked: a record stored before the rule may grow into REC_BIGONE.
+ * Note: Only a class object, or a record of a heap without a class (TDE keys), may be REC_BIGONE. A row of any other
+ *       class puts a variable column that does not fit in OOS (CBRD-28567), and
+ *       heap_attrinfo_transform_to_disk_internal rejects one that would still need REC_BIGONE (CBRD-27259). The heap
+ *       layer itself does not check, so this catches a writer that skips that layout (CBRD-27924). A delete is not
+ *       checked: a record stored before the rule may grow into REC_BIGONE.
  */
 static bool
 heap_may_write_bigone (const HEAP_OPERATION_CONTEXT * context)
 {
-  return OID_ISNULL (&context->class_oid) || oid_is_system_class (&context->class_oid);
+  return OID_ISNULL (&context->class_oid) || OID_IS_ROOTOID (&context->class_oid);
 }
 #endif /* !NDEBUG */
 
@@ -17686,6 +17687,12 @@ heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES
         {
           RECDES target = record->get_recdes ();
           header.repid = attr_info.last_classrepr->id;
+          if (mvcc_is_mvcc_disabled_class (source_class))
+            {
+              /* heap_attrinfo_prepare_record lays out a row of an MVCC-disabled class (_db_ha_apply_info,
+               * _db_collation) with the non-MVCC header, so the MVCC flags of the received row must not resize it */
+              header.mvcc_flag &= ~OR_RECORD_MVCC_FLAG_MASK;
+            }
           header.mvcc_flag = (header.mvcc_flag & ~OR_RECORD_FLAG_HAS_OOS)
                              | (heap_recdes_contains_oos (&target) ? OR_RECORD_FLAG_HAS_OOS : 0);
           error = or_mvcc_set_header (&target, &header);
@@ -18312,12 +18319,12 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
       inline_size_after_oos += OR_MVCC_MAX_HEADER_SIZE - OR_MVCC_INSERT_HEADER_SIZE;
     }
 
-  /* Reject a non-system-class row that would need REC_BIGONE. heap_attrinfo_determine_disk_layout already demoted
-   * every OOS-eligible variable column, so the check runs before any OOS record is written. The size includes the
-   * full MVCC header, so a later header change cannot turn an accepted row into REC_BIGONE. Only writers that lay
-   * out rows here are covered; the heap layer does not check, and system classes keep REC_BIGONE for catalog rows. */
+  /* Reject a row that would need REC_BIGONE unless its class is kept out of OOS (oid_is_oos_excluded_class).
+   * heap_attrinfo_determine_disk_layout already demoted every OOS-eligible variable column, so the check runs before
+   * any OOS record is written. The size includes the full MVCC header, so a later header change cannot turn an
+   * accepted row into REC_BIGONE. Only writers that lay out rows here are covered; the heap layer does not check. */
   if (unlikely (heap_is_big_length ((int) inline_size_after_oos)
-		&& (has_oos || !oid_is_system_class (&attr_info->class_oid))))
+		&& (has_oos || !oid_is_oos_excluded_class (&attr_info->class_oid))))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE, 2, (int) inline_size_after_oos,
 	      heap_Maxslotted_reclength);
