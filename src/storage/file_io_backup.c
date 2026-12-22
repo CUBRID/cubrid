@@ -154,6 +154,9 @@
 /* the bytes of the pages that a backup holds between the read and the write */
 #define FILEIO_BACKUP_QUEUE_BYTES                 (16 * 1024 * 1024)
 
+/* the thread count when the user gives none: only one thread reads and one writes, so more than this bring no speed */
+#define FILEIO_BACKUP_MAX_AUTO_THREADS            8
+
 #define FILEIO_BACKUP_FILE_HEADER_PAGE_SIZE  \
   (sizeof(FILEIO_BACKUP_FILE_HEADER) + offsetof(FILEIO_BACKUP_PAGE, iopage))
 
@@ -537,7 +540,7 @@ fileio_initialize_backup_thread (FILEIO_BACKUP_SESSION * session_p, int num_thre
   /* check for the upper bound of threads */
   if (num_threads == FILEIO_BACKUP_NUM_THREADS_AUTO)
     {
-      thread_info_p->num_threads = num_cpus;
+      thread_info_p->num_threads = MIN (num_cpus, FILEIO_BACKUP_MAX_AUTO_THREADS);
     }
   else
     {
