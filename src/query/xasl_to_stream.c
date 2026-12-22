@@ -3189,11 +3189,11 @@ xts_process_xasl_node (char *ptr, const XASL_NODE * xasl)
 
   ptr = or_pack_int (ptr, xasl->option);
 
-  /* the node's single heap scan, whose data filter the list's program may read (qexec_set_expr_share_spec ()) */
-  if (xasl->type == BUILDLIST_PROC && xasl->spec_list != NULL && xasl->spec_list->next == NULL
-      && xasl->scan_ptr == NULL && xasl->spec_list->type == TARGET_CLASS && xasl->spec_list->where_pred != NULL)
+  /* the node's scan whose data filter the list's program may read, as the server decides it
+   * (qexec_set_expr_share_spec ()) */
+  if (xasl->type == BUILDLIST_PROC)
     {
-      xts_Outptr_share_spec = xasl->spec_list;
+      xts_Outptr_share_spec = xasl_expr_share_spec (xasl);
     }
   offset = xts_save_outptr_list (xasl->outptr_list);
   xts_Outptr_share_spec = NULL;
@@ -3432,12 +3432,9 @@ xts_process_xasl_node (char *ptr, const XASL_NODE * xasl)
       break;
 
     case BUILDVALUE_PROC:
-      /* the node's single heap scan, whose data filter the operand program may read (qexec_set_expr_share_spec ()) */
-      if (xasl->spec_list != NULL && xasl->spec_list->next == NULL && xasl->scan_ptr == NULL
-	  && xasl->spec_list->type == TARGET_CLASS && xasl->spec_list->where_pred != NULL)
-	{
-	  xts_Agg_share_spec = xasl->spec_list;
-	}
+      /* the node's scan whose data filter the operand program may read, as the server decides it
+       * (qexec_set_expr_share_spec ()) */
+      xts_Agg_share_spec = xasl_expr_share_spec (xasl);
       ptr = xts_process_buildvalue_proc (ptr, &xasl->proc.buildvalue);
       xts_Agg_share_spec = NULL;
       break;

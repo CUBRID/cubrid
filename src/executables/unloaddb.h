@@ -40,6 +40,8 @@ extern int g_read_ahead_sectors;
 /* the most fetchers of -t a class takes, and the upper bound of --fetcher-count */
 #define UNLOAD_MAX_FETCHERS (8)
 extern int g_fetcher_count;
+/* -t was not given, so unloaddb set it from the CPUs */
+extern bool g_thread_count_auto;
 extern int g_data_format;
 extern int page_size;
 extern int cached_pages;
