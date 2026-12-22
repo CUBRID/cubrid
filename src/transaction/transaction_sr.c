@@ -34,6 +34,7 @@
 #include "log_manager.h"
 #if defined(SERVER_MODE)
 #endif
+#include "serial.h"
 #include "xserver_interface.h"
 #if defined(ENABLE_SYSTEMTAP)
 #include "probes.h"
@@ -47,6 +48,7 @@
 
 static bool xtran_end_is_refused_or_aborted (THREAD_ENTRY * thread_p, int tran_index, const char *stmt_name,
 					     TRAN_STATE * state);
+static bool xtran_2pc_prepare_is_refused_by_dblink (THREAD_ENTRY * thread_p, int tran_index, TRAN_STATE * state);
 #if defined (SERVER_MODE)
 static bool tran_defer_abort_to_pl_caller (THREAD_ENTRY * thread_p, int tran_index);
 #endif /* SERVER_MODE */
@@ -83,6 +85,40 @@ xtran_end_is_refused_or_aborted (THREAD_ENTRY * thread_p, int tran_index, const 
       return true;
     }
   return false;
+}
+
+/*
+ * xtran_2pc_prepare_is_refused_by_dblink () - refuse a 2PC prepare of a transaction whose DBLink remote work is
+ *					       already lost, and abort the transaction
+ *   return: true with *state the request's result (the transaction aborted)
+ *   tran_index(in): the transaction
+ *
+ * Note: A remote DML sink statement that could not be undone on its own rolled its whole remote transaction back,
+ *	 earlier statements' work included (qmgr_dblink_set_sink_aborted ()), so xtran_server_commit () would refuse
+ *	 the commit and abort. A prepared participant must be able to carry out a commit decision, so it may not vote
+ *	 to commit: refuse the prepare the way the commit is refused, and the coordinator rolls the global transaction
+ *	 back instead of hearing about the abort only after it decided to commit.
+ */
+static bool
+xtran_2pc_prepare_is_refused_by_dblink (THREAD_ENTRY * thread_p, int tran_index, TRAN_STATE * state)
+{
+  if (!qmgr_dblink_is_sink_aborted (thread_p))
+    {
+      return false;
+    }
+
+  /* while the transaction is still there for a stream to roll back and a source to close in */
+  session_end_tran_streams (thread_p, tran_index);
+
+  /* refused as at commit: rolls the remaining remote connections back, sets ER_DBLINK_TRAN and clears the mark */
+  (void) qmgr_check_dblink_trans (thread_p, false);
+
+  *state = log_abort (thread_p, tran_index);
+#if defined(ENABLE_SYSTEMTAP)
+  CUBRID_TRAN_ABORT (tran_index, *state);
+#endif /* ENABLE_SYSTEMTAP */
+
+  return true;
 }
 
 /*
@@ -399,6 +435,7 @@ xtran_server_end_topop (THREAD_ENTRY * thread_p, LOG_RESULT_TOPOP result, LOG_LS
       if (result == LOG_RESULT_TOPOP_ABORT)
 	{
 	  tx_lob_locator_clear (thread_p, tdes, false, topop_lsa);
+	  serial_decache_rolled_back (thread_p, tdes, topop_lsa);
 	}
       break;
 
@@ -583,6 +620,11 @@ xtran_server_2pc_prepare (THREAD_ENTRY * thread_p)
       return state;
     }
 
+  if (xtran_2pc_prepare_is_refused_by_dblink (thread_p, LOG_FIND_THREAD_TRAN_INDEX (thread_p), &state))
+    {
+      return state;
+    }
+
   /* Make the transient classname entries permanent; If transaction aborted after this point, these operations will
    * also be undone, just like previous operations of the transaction.  */
   (void) locator_drop_transient_class_name_entries (thread_p, NULL);
@@ -660,6 +702,11 @@ xtran_server_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int global_tranid
   TRAN_STATE state;
 
   if (xtran_end_is_refused_or_aborted (thread_p, LOG_FIND_THREAD_TRAN_INDEX (thread_p), "PREPARE TO COMMIT", &state))
+    {
+      return state;
+    }
+
+  if (xtran_2pc_prepare_is_refused_by_dblink (thread_p, LOG_FIND_THREAD_TRAN_INDEX (thread_p), &state))
     {
       return state;
     }
@@ -897,3 +944,26 @@ xtran_should_connection_reset (THREAD_ENTRY * thread_p, bool has_updated)
   return should_conn_reset;
 }
 #endif
+
+/*
+ * xtran_refuse_in_prepared_tran () - refuse a request that runs statements or changes the database when the transaction
+ *				       is prepared to commit (PREPARE TO COMMIT, xa_prepare)
+ *   return: NO_ERROR, or ER_LOG_2PC_PREPARED_ONLY_END when the transaction is prepared
+ *   thread_p(in): this thread handle
+ *
+ * Note: net_server_request () refuses such requests of a client of the server
+ *	 (net_server_request_is_refused_when_prepared ()); standalone mode calls the server functions directly, so its
+ *	 client calls this before running a statement, a savepoint or a change.
+ */
+int
+xtran_refuse_in_prepared_tran (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes != NULL && LOG_ISTRAN_2PC_PREPARE (tdes))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_PREPARED_ONLY_END, 0);
+      return ER_LOG_2PC_PREPARED_ONLY_END;
+    }
+  return NO_ERROR;
+}

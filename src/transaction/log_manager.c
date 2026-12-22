@@ -65,19 +65,26 @@
 #endif /* SERVER_MODE */
 #include "log_append.hpp"
 #include "log_archives.hpp"
+#include "log_commit_batch.hpp"
 #include "log_compress.h"
 #include "log_prior_inflight.hpp"
 #include "log_record.hpp"
 #include "log_recovery.h"
+#include "writeset.hpp"
+#include "writeset_order.hpp"
+#include "writeset_trace.hpp"
 #include "log_system_tran.hpp"
 #include "log_volids.hpp"
 #include "log_writer.h"
 #include "partition_sr.h"
 #include "filter_pred_cache.h"
 #include "heap_file.h"
+#include "heap_oos.hpp"
+#include "oos_file.hpp"
 #include "slotted_page.h"
 #include "object_primitive.h"
 #include "object_representation.h"
+#include "schema_system_catalog_constants.h"
 #include "set_object.h"
 #include "tz_support.h"
 #include "db_date.h"
@@ -99,6 +106,7 @@
 #include "transaction_transient.hpp"
 #include "vacuum.h"
 #include "xasl_cache.h"
+#include "serial.h"
 #include "overflow_file.h"
 #include "dbtype.h"
 #include "cnv.h"
@@ -259,17 +267,18 @@ static void log_append_commit_postpone_obsolete (THREAD_ENTRY * thread_p, LOG_TD
 static void log_append_sysop_start_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 					     LOG_REC_SYSOP_START_POSTPONE * sysop_start_postpone, int data_size,
 					     const char *data);
-static void log_append_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
-				  int data_size, const char *data);
+static LOG_PRIOR_NODE *log_prepare_sysop_end_node (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * sysop_end,
+						   int data_size, const char *data);
 static void log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit, int with_lock);
 static void log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
 						   const void *data, TDE_ALGORITHM tde_algo);
 static void log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
 static void log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
+static void log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * eot_lsa,
 					  LOG_RECTYPE iscommitted, enum LOG_PRIOR_LSA_LOCK with_lock);
 static void log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted,
-					  LOG_LSA * lsa);
+					  LOG_LSA * lsa, bool holds_locks);
 static void log_append_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
 static void log_append_commit_log_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
 static void log_append_abort_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * abort_lsa);
@@ -324,13 +333,15 @@ static LOG_PAGE *log_dump_record_2pc_acknowledgement (THREAD_ENTRY * thread_p, F
 						      LOG_PAGE * log_page_p);
 static LOG_PAGE *log_dump_record_ha_server_state (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_LSA * log_lsa,
 						  LOG_PAGE * log_page_p);
+static LOG_PAGE *log_dump_record_wset_label (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_LSA * log_lsa,
+					     LOG_PAGE * log_page_p);
 static LOG_PAGE *log_dump_record_supplemental_info (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_LSA * log_lsa,
 						    LOG_PAGE * log_page_p);
 static LOG_PAGE *log_dump_record (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_RECTYPE record_type, LOG_LSA * lsa_p,
 				  LOG_PAGE * log_page_p, LOG_ZIP * log_zip_p);
 static void log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p,
 				 LOG_RCVINDEX rcvindex, VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes,
-				 LOG_ZIP * log_unzip_ptr);
+				 LOG_ZIP * log_unzip_ptr, HEAP_BSMAP_ROLLBACK_CACHE * bsmap_cache);
 static int log_undo_rec_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RCV * rcv);
 static void log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa_ptr);
 static int log_run_postpone_op (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_pgptr);
@@ -370,6 +381,7 @@ STATIC_INLINE void log_sysop_release_now (THREAD_ENTRY * thread_p, LOG_SYSOP_REL
 STATIC_INLINE void log_sysop_get_tran_index_and_tdes (THREAD_ENTRY * thread_p, int *tran_index_out,
 						      LOG_TDES ** tdes_out) __attribute__ ((ALWAYS_INLINE));
 
+static void log_publish_commit (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_tran_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_sysop_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
 				   int data_size, const char *data, LOG_SYSOP_RELEASE * release);
@@ -378,6 +390,7 @@ static int logtb_tran_update_stats_online_index_rb (THREAD_ENTRY * thread_p, voi
 static void log_build_full_path (const char *input_path, char *full_path);
 /*for CDC */
 static int cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENTRY * log_info_entry);
+static int cdc_rebuild_pending_dml_logs (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa);
 static int cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES * recdes,
 				    LOG_LSA lsa, LOG_RCVINDEX rcvindex, bool is_redo);
 static int cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * process_lsa, int *length,
@@ -409,7 +422,10 @@ static void log_abort_task_execute (cubthread::entry &thread_ref, LOG_TDES &tdes
 // *INDENT-OFF*
 static cubthread::daemon *log_Clock_daemon = NULL;
 static cubthread::daemon *log_Checkpoint_daemon = NULL;
+/* the checkpoint daemon's first run checkpoints only when one is due; that run and a checkpoint request clear it */
+static std::atomic_bool log_Checkpoint_skip_first_run = {false};
 static cubthread::daemon *log_Remove_log_archive_daemon = NULL;
+static std::atomic_bool log_Remove_log_archive_has_been_requested = {false};
 static cubthread::daemon *log_Check_ha_delay_info_daemon = NULL;
 
 static cubthread::daemon *log_Flush_daemon = NULL;
@@ -540,6 +556,8 @@ log_to_string (LOG_RECTYPE type)
 
     case LOG_DUMMY_HA_SERVER_STATE:
       return "LOG_DUMMY_HA_SERVER_STATE";
+    case LOG_DUMMY_WSET_LABEL:
+      return "LOG_DUMMY_WSET_LABEL";
     case LOG_DUMMY_OVF_RECORD:
       return "LOG_DUMMY_OVF_RECORD";
     case LOG_DUMMY_OOS_RECORD:
@@ -1263,6 +1281,10 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
    * Zero is a valid pageid, so archive removal would take it for a position cdc still needs, hold on to the volume
    * that contains it and write that volume into the log header, where it outlives the utility. */
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_start_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_keep_lsa);
 
   log_Gl.loghdr_pgptr = (LOG_PAGE *) malloc (LOG_PAGESIZE);
   if (log_Gl.loghdr_pgptr == NULL)
@@ -1633,6 +1655,20 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
       log_Gl.prior_info.prior_lsa.store (log_Gl.hdr.append_lsa.load ());
     }
 
+#if defined (SERVER_MODE)
+  /* Restart boundary for the writeset history. The history lives in process memory and is empty
+   * now, so a transaction committed after this restart cannot find the earlier transactions it
+   * conflicts with. Every label floors at history_start, so raising it to the end of the recovered
+   * log makes every later replicated commit wait on the slave until everything written before the
+   * restart has been applied (the gate waits for the gap-free frontier to reach the label). Nothing
+   * is written to the log for this; the labels of the first commits after the restart carry it. */
+  {
+    const LOG_LSA restart_lsa = log_Gl.hdr.append_lsa;
+
+    wset_order_advance_barrier (&restart_lsa, "RESTART");
+  }
+#endif /* SERVER_MODE */
+
   /*
    *
    * Don't checkpoint to sizes smaller than the number of log buffers
@@ -1694,7 +1730,7 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
     const LOG_LSA append_lsa = log_Gl.hdr.append_lsa;
 
     er_log_debug (ARG_FILE_LINE, "log_initialize_internal: end of log initializaton, append_lsa = (%lld|%d) \n",
-		  (long long int) append_lsa.pageid, append_lsa.offset);
+		  LSA_AS_ARGS (&append_lsa));
   }
 
   return error_code;
@@ -2067,6 +2103,26 @@ log_stop_ha_delay_registration ()
 #if defined (SERVER_MODE)
   cubthread::get_manager ()->destroy_daemon (log_Check_ha_delay_info_daemon);
 #endif // SERVER_MODE
+}
+
+/*
+ * log_stop_checkpoint_daemon () - stop the checkpoint daemon at shutdown; a checkpoint in progress finishes first
+ *
+ * A checkpoint appends log records, so it must end before the vacuum master stops: after that, a record that starts
+ * a new log block finds no vacuum block data buffer, and the block that holds the last MVCC records is lost for
+ * vacuum. A checkpoint also clears the system transaction descriptor, which the shutdown uses for its own system
+ * operations. The daemon is only stopped here; log_final () destroys it. Until then, log_wakeup_checkpoint_daemon ()
+ * may still wake it, which does nothing.
+ */
+void
+log_stop_checkpoint_daemon ()
+{
+#if defined (SERVER_MODE)
+  if (log_Checkpoint_daemon != NULL)
+    {
+      log_Checkpoint_daemon->stop_execution ();
+    }
+#endif /* SERVER_MODE */
 }
 
 /*
@@ -3499,6 +3555,10 @@ log_append_ha_server_state (THREAD_ENTRY * thread_p, int state)
 
   start_lsa = prior_lsa_next_record (thread_p, node, tdes);
 
+#if defined (SERVER_MODE)
+  /* the callers hold CSECT_HA_SERVER_STATE over this flush: it cannot wait for the commit batching window */
+  cublog::commit_batch.on_urgent_request (thread_p, start_lsa, cublog::commit_batch_urgent_source::HA_SERVER_STATE);
+#endif /* SERVER_MODE */
   logpb_flush_pages (thread_p, &start_lsa);
 }
 
@@ -3947,6 +4007,12 @@ log_sysop_start (THREAD_ENTRY * thread_p)
 
   LSA_SET_NULL (&tdes->topops.stack[tdes->topops.last].posp_lsa);
 
+  /* Remember this operation's key range. Replication publishes or discards it when the operation ends. */
+  tdes->topops.stack[tdes->topops.last].wset_mark = tdes->wset_entries.size ();
+  tdes->topops.stack[tdes->topops.last].repl_flushed = false;
+  tdes->topops.stack[tdes->topops.last].repl_unit = false;
+  tdes->topops.stack[tdes->topops.last].repl_unit_begin = 0;
+
   perfmon_inc_stat (thread_p, PSTAT_TRAN_NUM_START_TOPOPS);
 }
 
@@ -4131,6 +4197,8 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
 {
   int tran_index;
   LOG_TDES *tdes = NULL;
+  bool append_end = false;
+  REPL_SYSOP_INFO repl_info = { 0, 0, false, "none" };
 
   assert (log_record != NULL);
   assert (log_record->type != LOG_SYSOP_END_ABORT);
@@ -4188,13 +4256,7 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
 		  && (tdes->state != TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE || is_rv_finish_postpone));
 	}
 
-      if (!LOG_CHECK_LOG_APPLIER (thread_p) && tdes->is_active_worker_transaction ()
-	  && log_does_allow_replication () == true)
-	{
-	  /* for the replication agent guarantee the order of transaction */
-	  /* for CC(Click Counter) : at here */
-	  log_append_repl_info (thread_p, tdes, false);
-	}
+      repl_prepare_sysop (thread_p, tdes, &repl_info);
 
       log_record->lastparent_lsa = *LOG_TDES_LAST_SYSOP_PARENT_LSA (tdes);
       log_record->prv_topresult_lsa = tdes->tail_topresult_lsa;
@@ -4202,12 +4264,10 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
       /* do postpone */
       log_sysop_do_postpone (thread_p, tdes, log_record, data_size, data, release);
 
-      /* log system operation end */
-      log_append_sysop_end (thread_p, tdes, log_record, data_size, data);
-
-      /* Remember last partial result */
-      LSA_COPY (&tdes->tail_topresult_lsa, &tdes->tail_lsa);
+      append_end = true;
     }
+
+  repl_finish_sysop (thread_p, tdes, log_record, data_size, data, append_end, &repl_info);
 
   /* a system operation without postpones becomes final here */
   log_sysop_release_now (thread_p, release);
@@ -4427,6 +4487,7 @@ log_sysop_abort (THREAD_ENTRY * thread_p)
 	  && log_does_allow_replication () == true)
 	{
 	  repl_log_abort_after_lsa (tdes, LOG_TDES_LAST_SYSOP_PARENT_LSA (tdes));
+	  wset_discard_keys_after_lsa (tdes, LOG_TDES_LAST_SYSOP_PARENT_LSA (tdes));
 	}
 
       /* Abort changes in system op. */
@@ -4859,37 +4920,31 @@ log_append_sysop_start_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 }
 
 /*
- * log_append_sysop_end () - append sys op end log record
- *
- * return         : void
- * thread_p (in)  : thread entry
- * tdes (in)      : transaction descriptor
- * sysop_end (in) : sys op end log record
- * data_size (in) : data size
- * data (in)      : recovery data
+ * log_prepare_sysop_end_node () - allocate, copy and set encryption before taking the log mutex
+ *   return: the prepared node, or NULL on failure; the append takes ownership on success
+ *   thread_p(in): thread entry
+ *   sysop_end(in): system operation end record
+ *   data_size(in): recovery data size
+ *   data(in): recovery data
  */
-static void
-log_append_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end, int data_size,
-		      const char *data)
+static LOG_PRIOR_NODE *
+log_prepare_sysop_end_node (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * sysop_end, int data_size, const char *data)
 {
   LOG_PRIOR_NODE *node = NULL;
 
-  assert (tdes != NULL);
   assert (sysop_end != NULL);
   assert (data_size == 0 || data != NULL);
 
   node = prior_lsa_alloc_and_copy_data (thread_p, LOG_SYSOP_END, RV_NOT_DEFINED, NULL, data_size, data, 0, NULL);
   if (node == NULL)
     {
-      /* Is this possible? */
-      assert (false);
+      return NULL;
     }
   else
     {
       LOG_RCVINDEX rcvindex = RV_NOT_DEFINED;
       /* Save data head. */
       /* First save lastparent_lsa and prv_topresult_lsa. */
-      LOG_LSA start_lsa = LSA_INITIALIZER;
 
       memcpy (node->data_header, sysop_end, node->data_header_length);
 
@@ -4918,13 +4973,142 @@ log_append_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_EN
 	      if (prior_set_tde_encrypted (node, rcvindex) != NO_ERROR)
 		{
 		  assert (false);
-		  return;
+		  logpb_free_prior_node (node);
+		  return NULL;
 		}
 	    }
 	}
 
-      start_lsa = prior_lsa_next_record (thread_p, node, tdes);
-      assert (!LSA_ISNULL (&start_lsa));
+    }
+
+  return node;
+}
+
+/*
+ * log_append_sysop_end () - prepare and append an ordinary system operation end
+ *   thread_p(in): thread entry
+ *   tdes(in/out): transaction descriptor
+ *   sysop_end(in): system operation end record
+ *   data_size(in): recovery data size
+ *   data(in): recovery data
+ */
+void
+log_append_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end, int data_size,
+		      const char *data)
+{
+  assert (tdes != NULL);
+
+  LOG_PRIOR_NODE *node = log_prepare_sysop_end_node (thread_p, sysop_end, data_size, data);
+  if (node == NULL)
+    {
+      assert (false);
+      return;
+    }
+
+  LOG_LSA start_lsa = prior_lsa_next_record (thread_p, node, tdes);
+  assert (!LSA_ISNULL (&start_lsa));
+
+  if (sysop_end->type == LOG_SYSOP_END_ABORT && wset_trace_is_enabled (1))
+    {
+      int pending_item_count = 0;
+      for (int item_index = 0; item_index < tdes->cur_repl_record; item_index++)
+	{
+	  LOG_REPL_RECORD *repl_record = &tdes->repl_records[item_index];
+	  if ((repl_record->repl_type == LOG_REPLICATION_DATA
+	       || repl_record->repl_type == LOG_REPLICATION_STATEMENT)
+	      && repl_record->must_flush == LOG_REPL_NEED_FLUSH)
+	    {
+	      pending_item_count++;
+	    }
+	}
+
+      WSET_TRACE (1, "SYSOP master trid=%d type=%s appended=1 sysop_lsa=%lld|%d repl_items=%d "
+		  "flushed_items=0 buffered_items=%d append_index=%d\n",
+		  tdes->trid, log_sysop_end_type_string (sysop_end->type), LSA_AS_ARGS (&start_lsa),
+		  pending_item_count, tdes->cur_repl_record, tdes->append_repl_recidx);
+    }
+}
+
+/*
+ * log_append_repl_sysop_end - append the writeset dependency label and the SYSOP_END atomically
+ *
+ *   tdes(in): transaction carrying the operation's selected dependency
+ *   by_keys(in): order the operation by its keys (from key_begin) instead of commit order
+ *   key_begin(in): index in wset_entries where the operation's keys start
+ *   sysop_end_lsa_out(out): LSA of the appended SYSOP_END record
+ *
+ * NOTE: The label and the SYSOP_END are written inside one prior_lsa_mutex region so no other
+ *       transaction's label or commit record can fall between them. The applier binds a label to the
+ *       SYSOP_END of the same trid that immediately follows it, so this adjacency must be preserved.
+ *       Key candidates are probed before the mutex; the final label is resolved and the commit-order state
+ *       updated in the same region, as in log_append_repl_info_and_commit_log. In commit order the history floor
+ *       is raised to the SYSOP_END, so the operation is a barrier on the slave. By keys the label comes from the
+ *       keys like a commit's, and the commit-order baseline (prev_commit_lsa) moves to the SYSOP_END: without it
+ *       a later label lowered to the baseline, or a later commit-order label, could fall below this operation.
+ *       The keys are published after the mutex is released, as a commit's are, so a history clear does not stop
+ *       every log append. The caller still holds the row lock or serial page latch, so a later operation on the
+ *       same key collects and resolves its keys only after they are published.
+ */
+void
+log_append_repl_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
+			   int data_size, const char *data, bool by_keys, size_t key_begin, LOG_LSA * sysop_end_lsa_out)
+{
+  wset_dependency_candidate candidate;
+
+  assert (tdes != NULL && sysop_end_lsa_out != NULL);
+  LSA_SET_NULL (sysop_end_lsa_out);
+
+  if (by_keys)
+    {
+      wset_order_probe_keys (tdes, key_begin, &candidate);
+    }
+
+  /* Both records must be ready before either is appended. Preparation can allocate and fix a TDE header page. */
+  LOG_PRIOR_NODE *end_node = log_prepare_sysop_end_node (thread_p, sysop_end, data_size, data);
+  if (end_node == NULL)
+    {
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "cannot prepare replicated system operation end");
+      return;
+    }
+  LOG_PRIOR_NODE *label_node =
+    prior_lsa_alloc_and_copy_data (thread_p, LOG_DUMMY_WSET_LABEL, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
+  if (label_node == NULL)
+    {
+      logpb_free_prior_node (end_node);
+      /* This void SYSOP-end API cannot report a failed commit to its caller. Never complete it without a label. */
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "cannot prepare system operation replication label");
+      return;
+    }
+
+  log_Gl.prior_info.prior_lsa_mutex.lock ();
+  if (by_keys)
+    {
+      wset_order_resolve_dependency (tdes, &candidate, &tdes->wset_dependency_lsa);
+    }
+  else
+    {
+      wset_order_find_sysop_dependency (tdes, &tdes->wset_dependency_lsa);
+    }
+  LOG_REC_WSET_LABEL *label = (LOG_REC_WSET_LABEL *) label_node->data_header;
+  LSA_COPY (&label->dependency_lsa, &tdes->wset_dependency_lsa);
+  LSA_COPY (&label->gap_lsa, &tdes->wset_gap_lsa);
+  (void) prior_lsa_next_record_with_lock (thread_p, label_node, tdes);
+  *sysop_end_lsa_out = prior_lsa_next_record_with_lock (thread_p, end_node, tdes);
+  assert (!LSA_ISNULL (sysop_end_lsa_out));
+  if (by_keys)
+    {
+      wset_order_record_sysop (sysop_end_lsa_out);
+    }
+  else
+    {
+      wset_order_advance_barrier (sysop_end_lsa_out, "SYSOP_COMMIT_ORDER");
+    }
+
+  log_Gl.prior_info.prior_lsa_mutex.unlock ();
+
+  if (by_keys)
+    {
+      wset_order_publish_sysop_keys (tdes, key_begin, sysop_end_lsa_out);
     }
 }
 
@@ -5009,6 +5193,13 @@ log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is
 	    }
 
 	  repl_rec->must_flush = LOG_REPL_DONT_NEED_FLUSH;
+
+	  /* Appended before the transaction commits, so it is applied on the slave at the SYSOP_END of the system
+	   * operation open here; log_sysop_commit_internal labels that SYSOP_END. */
+	  if (!is_commit && tdes->topops.last >= 0)
+	    {
+	      tdes->topops.stack[tdes->topops.last].repl_flushed = true;
+	    }
 	}
 
       tdes->append_repl_recidx++;
@@ -5035,8 +5226,8 @@ log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool i
  *   tdes(in):
  *   commit_lsa(out): LSA of commit log
  *
- * NOTE: Atomic write of replication log and commit log is crucial for replication consistencies.
- *       When a commit log of others is written in the middle of one's replication and commit log,
+ * NOTE: Atomic write of replication log, WSET_LABEL, and commit log is crucial for replication consistencies.
+ *       When a commit log of others is written in the middle of one's replication log, WSET_LABEL, and commit log,
  *       a restart of replication will break consistencies of slaves/replicas.
  */
 static void
@@ -5051,12 +5242,51 @@ log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, L
     }
 
 
+  /* Postpone actions are finished and the writeset is stable. Both local and 2PC commits probe here, before
+   * acquiring the log mutex and before releasing the row/MVCCID locks that serialize conflicting writers. */
+  wset_dependency_candidate candidate;
+  wset_order_probe_keys (tdes, 0, &candidate);
+
   log_Gl.prior_info.prior_lsa_mutex.lock ();
 
   log_append_repl_info_with_lock (thread_p, tdes, true);
+  /* Re-read the boundaries in log order: clear or a barrier may have raised the history floor since probing.
+   * Only constant-time correction remains here; label, commit and baseline still change atomically. */
+  wset_order_resolve_dependency (tdes, &candidate, &tdes->wset_dependency_lsa);
+  log_append_wset_label_with_lock (thread_p, tdes);
   log_append_commit_log_with_lock (thread_p, tdes, commit_lsa);
+  wset_order_record_commit (tdes, commit_lsa);
 
   log_Gl.prior_info.prior_lsa_mutex.unlock ();
+}
+
+/*
+ * log_append_wset_label_with_lock - append the writeset dependency label record
+ *
+ *   tdes(in): transaction whose selected writeset dependency is carried
+ *
+ * NOTE: Appended inside prior_lsa_mutex, immediately before the transaction's commit record.
+ *       No-op for crash recovery; read by the replication applier to set the apply task's
+ *       dependency_lsa.
+ */
+static void
+log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  LOG_REC_WSET_LABEL *wset_label;
+  LOG_PRIOR_NODE *node;
+
+  node = prior_lsa_alloc_and_copy_data (thread_p, LOG_DUMMY_WSET_LABEL, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
+  if (node == NULL)
+    {
+      /* FIXME */
+      return;
+    }
+
+  wset_label = (LOG_REC_WSET_LABEL *) node->data_header;
+  LSA_COPY (&wset_label->dependency_lsa, &tdes->wset_dependency_lsa);
+  LSA_COPY (&wset_label->gap_lsa, &tdes->wset_gap_lsa);
+
+  (void) prior_lsa_next_record_with_lock (thread_p, node, tdes);
 }
 
 /*
@@ -5112,10 +5342,12 @@ log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA 
  *   tdes(in/out): State structure of transaction being committed/aborted.
  *   iscommitted(in): Is transaction been finished as committed ?
  *   lsa(in): commit lsa to flush logs
+ *   holds_locks(in): the locks are released after the flush, which then cannot wait for the commit batching window
  *
  */
 static void
-log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted, LOG_LSA * lsa)
+log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted, LOG_LSA * lsa,
+			      bool holds_locks)
 {
   if (iscommitted == LOG_COMMIT)
     {
@@ -5123,6 +5355,12 @@ log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECT
 
       log_Stat.commit_count++;
 
+#if defined (SERVER_MODE)
+      if (holds_locks)
+	{
+	  cublog::commit_batch.on_urgent_request (thread_p, *lsa, cublog::commit_batch_urgent_source::TWO_PC);
+	}
+#endif /* SERVER_MODE */
       logpb_flush_pages (thread_p, lsa);
     }
   else
@@ -5142,6 +5380,10 @@ log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECT
 	   * at recovery, the current transaction must be aborted. But, some of its log records are in
 	   * the archive that was previously removed => crash. Fixed, by forcing log flush before ending.
 	   */
+	  if (holds_locks)
+	    {
+	      cublog::commit_batch.on_urgent_request (thread_p, *lsa, cublog::commit_batch_urgent_source::TWO_PC);
+	    }
 	  logpb_flush_pages (thread_p, lsa);
 	}
 #endif
@@ -5401,6 +5643,21 @@ log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recd
   return NO_ERROR;
 }
 
+/*
+ * log_append_supplemental_oos_copy - append a piece of an OOS value as a LOG_SUPPLEMENT_OOS_COPY record
+ *
+ * return: nothing
+ *
+ *   length (in) : length of data
+ *   data (in) : the piece, with its header
+ *   tde_algo (in) : TDE algorithm of the table the value belongs to
+ */
+void
+log_append_supplemental_oos_copy (THREAD_ENTRY * thread_p, int length, const void *data, TDE_ALGORITHM tde_algo)
+{
+  log_append_supplemental_info_internal (thread_p, LOG_SUPPLEMENT_OOS_COPY, length, data, tde_algo);
+}
+
 int
 log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name, int cached_num, OID * classoid,
 				const OID * serial_oid)
@@ -5573,6 +5830,17 @@ log_cleanup_modified_class_list (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_L
 }
 
 /*
+ * log_publish_commit () - make the commit visible to new snapshots. The authorization epoch moves after that, as a
+ *			   snapshot that reads the new epoch must see the commit.
+ */
+static void
+log_publish_commit (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  logtb_complete_mvcc (thread_p, tdes, true);
+  logtb_move_auth_epoch_on_commit (tdes);
+}
+
+/*
  * log_commit_local - Perform the local commit operations of a transaction
  *
  * return: state of commit operation
@@ -5593,7 +5861,7 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 {
   qmgr_clear_trans_wakeup (thread_p, tdes->tran_index, false, false);
 
-  /* tx_lob_locator_clear and logtb_complete_mvcc operations must be done before entering unactive state because
+  /* tx_lob_locator_clear and the unique statistics update must be done before entering unactive state because
    * they do some logging. We must NOT log (or do other regular changes to the database) after the transaction enters
    * the unactive state because of the following scenario: 1. enter TRAN_UNACTIVE_WILL_COMMIT state 2. a checkpoint
    * occurs and finishes. All active transactions are saved in log including their state. Our transaction will be saved
@@ -5603,12 +5871,12 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
    * made by the transaction we will not reflect the changes. They will be definitely lost. */
   tx_lob_locator_clear (thread_p, tdes, true, NULL);
 
-  /* clear mvccid before releasing the locks. This operation must be done before do_postpone because it stores unique
-   * statistics for all B-trees and if an error occurs those operations and all operations of current transaction must
-   * be rolled back. */
-  logtb_complete_mvcc (thread_p, tdes, true);
-  /* after the commit is visible to new snapshots */
-  logtb_move_auth_epoch_on_commit (tdes);
+  /* This operation must be done before do_postpone because it stores unique statistics for all B-trees and if an
+   * error occurs those operations and all operations of current transaction must be rolled back. */
+  if (logtb_tran_update_all_global_unique_stats (thread_p) != NO_ERROR)
+    {
+      assert (false);
+    }
 
   tdes->state = TRAN_UNACTIVE_WILL_COMMIT;
   /* undo_nxlsa is no longer required here and must be reset, in case checkpoint takes a snapshot of this transaction
@@ -5625,9 +5893,11 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
        * Transaction updated data.
        */
 
-      log_tran_do_postpone (thread_p, tdes);
+      /* Others see the commit only after the log record restart recovery commits it from: LOG_COMMIT_WITH_POSTPONE
+       * when there are postpone actions, or else LOG_COMMIT or the 2PC decision. */
+      bool has_postpone = !LSA_ISNULL (&tdes->posp_nxlsa);
 
-      log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
+      log_tran_do_postpone (thread_p, tdes);
 
       if (is_local_tran)
 	{
@@ -5642,11 +5912,20 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	    {
 	      /* for the replication agent guarantee the order of transaction */
 	      log_append_repl_info_and_commit_log (thread_p, tdes, &commit_lsa);
+	      assert_release (LSA_ISNULL (&tdes->wset_dependency_lsa)
+			      || LSA_LE (&tdes->wset_dependency_lsa, &commit_lsa));
+	      wset_order_publish_commit_keys (tdes, &commit_lsa);
 	    }
 	  else
 	    {
 	      log_append_commit_log (thread_p, tdes, &commit_lsa);
 	    }
+
+	  if (!has_postpone)
+	    {
+	      log_publish_commit (thread_p, tdes);
+	    }
+	  log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
 
 	  /* Release the space saved for undo only after the commit log is appended. A log that reuses the space after
 	   * this point has a larger LSA than the commit log, so it cannot reach the disk without the commit log, and
@@ -5664,14 +5943,25 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	  else
 	    {
 	      lock_deferred_wake_clear (thread_p, tdes->tran_index);
+#if defined (SERVER_MODE)
+	      cublog::commit_batch.on_urgent_request (thread_p, commit_lsa,
+						      cublog::commit_batch_urgent_source::RETAINED_LOCKS);
+#endif /* SERVER_MODE */
 	    }
 
 	  /* Flush commit log and change the transaction state. */
-	  log_change_tran_as_completed (thread_p, tdes, LOG_COMMIT, &commit_lsa);
+	  log_change_tran_as_completed (thread_p, tdes, LOG_COMMIT, &commit_lsa, false);
 	}
       else
 	{
-	  /* Postpone appending replication and commit log and releasing locks to log_complete_for_2pc.
+	  if (!has_postpone)
+	    {
+	      log_publish_commit (thread_p, tdes);
+	    }
+	  log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
+
+	  /* Postpone appending replication and commit log, the writeset dependency and publish, and releasing locks
+	   * to log_complete_for_2pc.
 	   * The commit decision is already in the log: log_2pc_append_decision appended it, or restart recovery read it
 	   * from the log (and then there is no saved space). A log that reuses the space after this point has a larger
 	   * LSA than the decision, so it cannot reach the disk without the decision even when log_async_commit does not
@@ -5697,6 +5987,10 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	  spage_free_saved_spaces (thread_p, tdes->first_save_entry);
 	  tdes->first_save_entry = NULL;
 	}
+
+      log_publish_commit (thread_p, tdes);
+      /* no LOG_COMMIT follows to clear the lowest visible MVCCID that complete_mvcc () kept */
+      log_Gl.mvcc_table.reset_transaction_lowest_active (tdes->tran_index);
 
       if (retain_lock != true)
 	{
@@ -5747,6 +6041,7 @@ log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
       log_update_global_btid_online_index_stats (thread_p);
 
       log_cleanup_modified_class_list (thread_p, tdes, NULL, true, true);
+      serial_decache_rolled_back (thread_p, tdes, NULL);
 
       if (tdes->first_save_entry != NULL)
 	{
@@ -5871,7 +6166,16 @@ log_commit (THREAD_ENTRY * thread_p, int tran_index, bool retain_lock)
       /*
        * This is a local transaction or is a participant of a distributed transaction
        */
+#if defined (CCI_XA)
+      /* a prepared transaction may have prepared DBLink participants of its own */
+      LOG_2PC_DBLINK_PREPARED dblink_prepared;
+
+      log_2pc_dblink_collect_prepared (thread_p, tdes, &dblink_prepared);
+#endif
       state = log_commit_local (thread_p, tdes, retain_lock, true);
+#if defined (CCI_XA)
+      log_2pc_dblink_end_prepared (thread_p, tdes, &dblink_prepared, state);
+#endif
       state = log_complete (thread_p, tdes, LOG_COMMIT, LOG_NEED_NEWTRID, LOG_ALREADY_WROTE_EOT_LOG);
     }
 
@@ -5984,8 +6288,18 @@ log_abort (THREAD_ENTRY * thread_p, int tran_index)
        * This is a local transaction or is a participant of a distributed transaction.
        * Perform the server rollback first.
        */
+#if defined (CCI_XA)
+      /* a prepared transaction may have prepared DBLink participants of its own */
+      LOG_2PC_DBLINK_PREPARED dblink_prepared;
+
+      log_2pc_dblink_collect_prepared (thread_p, tdes, &dblink_prepared);
+#endif
       state = log_abort_local (thread_p, tdes, true);
       state = log_complete (thread_p, tdes, LOG_ABORT, LOG_NEED_NEWTRID, LOG_NEED_TO_WRITE_EOT_LOG);
+#if defined (CCI_XA)
+      /* after the abort record: the participants roll back only once the abort is durable */
+      log_2pc_dblink_end_prepared (thread_p, tdes, &dblink_prepared, state);
+#endif
     }
 
   perfmon_inc_stat (thread_p, PSTAT_TRAN_NUM_ROLLBACKS);
@@ -6078,6 +6392,7 @@ log_abort_partial (THREAD_ENTRY * thread_p, const char *savepoint_name, LOG_LSA 
   log_sysop_abort (thread_p);
 
   log_cleanup_modified_class_list (thread_p, tdes, savept_lsa, false, true);
+  serial_decache_rolled_back (thread_p, tdes, savept_lsa);
 
   tx_lob_locator_clear (thread_p, tdes, false, savept_lsa);
 
@@ -6156,14 +6471,14 @@ log_complete (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted,
 	      LOG_LSA commit_lsa;
 
 	      log_append_commit_log (thread_p, tdes, &commit_lsa);
-	      log_change_tran_as_completed (thread_p, tdes, LOG_COMMIT, &commit_lsa);
+	      log_change_tran_as_completed (thread_p, tdes, LOG_COMMIT, &commit_lsa, false);
 	    }
 	  else
 	    {
 	      LOG_LSA abort_lsa;
 
 	      log_append_abort_log (thread_p, tdes, &abort_lsa);
-	      log_change_tran_as_completed (thread_p, tdes, LOG_ABORT, &abort_lsa);
+	      log_change_tran_as_completed (thread_p, tdes, LOG_ABORT, &abort_lsa, false);
 	    }
 
 	  state = tdes->state;
@@ -6438,21 +6753,27 @@ log_complete_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE isco
 	   * committed. */
 	  if (!LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true)
 	    {
+	      /* Like a local commit, probe stable keys before the log mutex, resolve the dependency in log order,
+	       * then publish before releasing row and MVCCID locks. */
 	      log_append_repl_info_and_commit_log (thread_p, tdes, &commit_lsa);
+	      assert_release (LSA_ISNULL (&tdes->wset_dependency_lsa)
+			      || LSA_LE (&tdes->wset_dependency_lsa, &commit_lsa));
+	      wset_order_publish_commit_keys (tdes, &commit_lsa);
 	    }
 	  else
 	    {
 	      log_append_commit_log (thread_p, tdes, &commit_lsa);
 	    }
 
-	  log_change_tran_as_completed (thread_p, tdes, LOG_COMMIT, &commit_lsa);
+	  /* the locks are still held, and the flush wait cannot tell: it sees COMMITTED or ABORTED, not a 2PC state */
+	  log_change_tran_as_completed (thread_p, tdes, LOG_COMMIT, &commit_lsa, true);
 	}
       else
 	{
 	  LOG_LSA abort_lsa;
 
 	  log_append_abort_log (thread_p, tdes, &abort_lsa);
-	  log_change_tran_as_completed (thread_p, tdes, LOG_ABORT, &abort_lsa);
+	  log_change_tran_as_completed (thread_p, tdes, LOG_ABORT, &abort_lsa, true);
 	}
 
       state = tdes->state;
@@ -7088,6 +7409,10 @@ log_dump_record_replication (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_LSA * l
       type = "RVREPL_OOS_INSERT";
       dump_function = log_repl_data_dump;
       break;
+    case RVREPL_INTERNAL_LOB_INSERT:
+      type = "RVREPL_INTERNAL_LOB_INSERT";
+      dump_function = log_repl_data_dump;
+      break;
     case RVREPL_DUMMY_OOS_RECORD:
       type = "RVREPL_DUMMY_OOS_RECORD";
       dump_function = log_repl_data_dump;
@@ -7397,6 +7722,20 @@ log_dump_record_ha_server_state (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_LSA
 }
 
 static LOG_PAGE *
+log_dump_record_wset_label (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_LSA * log_lsa, LOG_PAGE * log_page_p)
+{
+  LOG_REC_WSET_LABEL *wset_label;
+
+  /* Get the DATA HEADER */
+  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (*wset_label), log_lsa, log_page_p);
+  wset_label = ((LOG_REC_WSET_LABEL *) ((char *) log_page_p->area + log_lsa->offset));
+  fprintf (out_fp, "  dependency_lsa = %lld|%d, gap_lsa = %lld|%d\n", LSA_AS_ARGS (&wset_label->dependency_lsa),
+	   LSA_AS_ARGS (&wset_label->gap_lsa));
+
+  return log_page_p;
+}
+
+static LOG_PAGE *
 log_dump_record_supplemental_info (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_LSA * log_lsa, LOG_PAGE * log_page_p)
 {
   LOG_REC_SUPPLEMENT *supplement;
@@ -7503,6 +7842,10 @@ log_dump_record (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_RECTYPE record_type
 
     case LOG_DUMMY_HA_SERVER_STATE:
       log_page_p = log_dump_record_ha_server_state (thread_p, out_fp, log_lsa, log_page_p);
+      break;
+
+    case LOG_DUMMY_WSET_LABEL:
+      log_page_p = log_dump_record_wset_label (thread_p, out_fp, log_lsa, log_page_p);
       break;
 
     case LOG_SUPPLEMENTAL_INFO:
@@ -7809,6 +8152,7 @@ xlog_dump (THREAD_ENTRY * thread_p, FILE * out_fp, int isforward, LOG_PAGEID sta
  *   rcv(in/out): Recovery structure for recovery function
  *   tdes(in/out): State structure of transaction undoing data
  *   log_unzip_ptr(in):
+ *   bsmap_cache(in/out): what the bestspace feedback of the earlier records of this rollback looked up
  *
  * NOTE: Execute an undo log record during normal rollbacks (i.e.,
  *              other than restart recovery). A compensating log record for
@@ -7827,7 +8171,8 @@ xlog_dump (THREAD_ENTRY * thread_p, FILE * out_fp, int isforward, LOG_PAGEID sta
  */
 static void
 log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p, LOG_RCVINDEX rcvindex,
-		     VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes, LOG_ZIP * log_unzip_ptr)
+		     VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes, LOG_ZIP * log_unzip_ptr,
+		     HEAP_BSMAP_ROLLBACK_CACHE * bsmap_cache)
 {
   char *area = NULL;
   TRAN_STATE save_state;	/* The current state of the transaction. Must be returned to this state */
@@ -7956,8 +8301,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_rollback_record: SYSTEM ERROR... Transaction %d, "
 			    "Log record %lld|%d, rcvindex = %s, was not undone due to error (%d)\n",
-			    tdes->tran_index, (long long int) log_lsa->pageid, log_lsa->offset,
-			    rv_rcvindex_string (rcvindex), rv_err);
+			    tdes->tran_index, LSA_AS_ARGS (log_lsa), rv_rcvindex_string (rcvindex), rv_err);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_MAYNEED_MEDIA_RECOVERY, 1,
 		      fileio_get_volume_label (rcv_vpid->volid, PEEK));
 	      assert (false);
@@ -7982,8 +8326,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_rollback_record: SYSTEM ERROR... Transaction %d, "
 			    "Log record %lld|%d, rcvindex = %s, was not undone due to error (%d)\n",
-			    tdes->tran_index, (long long int) log_lsa->pageid, log_lsa->offset,
-			    rv_rcvindex_string (rcvindex), rv_err);
+			    tdes->tran_index, LSA_AS_ARGS (log_lsa), rv_rcvindex_string (rcvindex), rv_err);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_MAYNEED_MEDIA_RECOVERY, 1,
 		      fileio_get_volume_label (rcv_vpid->volid, PEEK));
 	      assert (false);
@@ -8032,8 +8375,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_rollback_record: SYSTEM ERROR... Transaction %d, "
 			    "Log record %lld|%d, rcvindex = %s, was not undone due to error (%d)\n",
-			    tdes->tran_index, (long long int) log_lsa->pageid, log_lsa->offset,
-			    rv_rcvindex_string (rcvindex), rv_err);
+			    tdes->tran_index, LSA_AS_ARGS (log_lsa), rv_rcvindex_string (rcvindex), rv_err);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_MAYNEED_MEDIA_RECOVERY, 1,
 		      fileio_get_volume_label (rcv_vpid->volid, PEEK));
 	      assert (false);
@@ -8063,7 +8405,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
   /* an undone heap change frees or takes space: tell the bestspace map while the page is still latched */
   if (rcv->pgptr != NULL && heap_bestspace_is_heap_rcvindex (rcvindex))
     {
-      heap_bestspace_feedback (thread_p, NULL, rcv->pgptr);
+      heap_bestspace_rollback_feedback (thread_p, bsmap_cache, rcv->pgptr);
     }
 
   if (rcv->pgptr != NULL)
@@ -8169,8 +8511,10 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
   LOG_ZIP *log_unzip_ptr = NULL;
   int data_header_size = 0;
   bool is_mvcc_op = false;
+  HEAP_BSMAP_ROLLBACK_CACHE bsmap_cache;
 
   aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
+  heap_bestspace_rollback_init (&bsmap_cache);
 
   /*
    * Execute every single undo log record upto the given upto_lsa_ptr since it
@@ -8308,7 +8652,8 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 
 	      LOG_READ_ADD_ALIGN (thread_p, data_header_size, &log_lsa, log_pgptr);
 
-	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr);
+	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
+				   &bsmap_cache);
 	      break;
 
 	    case LOG_MVCC_UNDO_DATA:
@@ -8346,7 +8691,8 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 
 	      LOG_READ_ADD_ALIGN (thread_p, data_header_size, &log_lsa, log_pgptr);
 
-	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr);
+	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
+				   &bsmap_cache);
 	      break;
 
 	    case LOG_COMPENSATE:
@@ -8386,7 +8732,8 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 		  LSA_COPY (&tdes->undo_nxlsa, &sysop_end->lastparent_lsa);
 
 		  LOG_READ_ADD_ALIGN (thread_p, sizeof (*sysop_end), &log_lsa, log_pgptr);
-		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr);
+		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
+				       &bsmap_cache);
 		}
 	      else if (sysop_end->type == LOG_SYSOP_END_LOGICAL_MVCC_UNDO)
 		{
@@ -8402,7 +8749,8 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 		  LSA_COPY (&tdes->undo_nxlsa, &sysop_end->lastparent_lsa);
 
 		  LOG_READ_ADD_ALIGN (thread_p, sizeof (*sysop_end), &log_lsa, log_pgptr);
-		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr);
+		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
+				       &bsmap_cache);
 		}
 	      else if (sysop_end->type == LOG_SYSOP_END_LOGICAL_COMPENSATE)
 		{
@@ -8439,6 +8787,7 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 	    case LOG_REPLICATION_STATEMENT:
 	    case LOG_SYSOP_ATOMIC_START:
 	    case LOG_DUMMY_HA_SERVER_STATE:
+	    case LOG_DUMMY_WSET_LABEL:
 	    case LOG_DUMMY_OVF_RECORD:
 	    case LOG_DUMMY_OOS_RECORD:
 	    case LOG_DUMMY_GENERIC:
@@ -8469,7 +8818,7 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 
 		er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, log_lsa.pageid);
 		log_dump_record_header_to_string (log_rec, msg, LINE_MAX);
-		logpb_fatal_error (thread_p, true, ARG_FILE_LINE, msg);
+		logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "%s", msg);
 		break;
 	      }
 	    }			/* switch */
@@ -8633,7 +8982,7 @@ log_get_next_nested_top (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * sta
 }
 
 /*
- * log_tran_do_postpone () - do postpone for transaction.
+ * log_tran_do_postpone () - declare the transaction committed with postpone, publish its commit, and do postpone.
  *
  * return        : void
  * thread_p (in) : thread entry
@@ -8651,6 +9000,8 @@ log_tran_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   assert (tdes->topops.last < 0);
 
   log_append_commit_postpone (thread_p, tdes, &tdes->posp_nxlsa);
+  /* restart recovery commits the transaction from the record above */
+  log_publish_commit (thread_p, tdes);
 
   if (tdes->m_log_postpone_cache.do_postpone (*thread_p, tdes->posp_nxlsa))
     {
@@ -8885,6 +9236,7 @@ log_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postp
 		    case LOG_REPLICATION_STATEMENT:
 		    case LOG_SYSOP_ATOMIC_START:
 		    case LOG_DUMMY_HA_SERVER_STATE:
+		    case LOG_DUMMY_WSET_LABEL:
 		    case LOG_DUMMY_OVF_RECORD:
 		    case LOG_DUMMY_OOS_RECORD:
 		    case LOG_DUMMY_GENERIC:
@@ -10911,6 +11263,10 @@ log_wakeup_remove_log_archive_daemon ()
 {
   if (log_Remove_log_archive_daemon)
     {
+      /* the daemon drops a wakeup that comes while it runs: the flag keeps the request. the daemon runs again when the
+       * flag is set during its run, or at its next timed wake when the flag is set after its last check. with the
+       * interval 0 the flag also tells this wakeup from the timed one that only reads the parameter again */
+      log_Remove_log_archive_has_been_requested = true;
       log_Remove_log_archive_daemon->wakeup ();
     }
 }
@@ -10925,6 +11281,8 @@ log_wakeup_checkpoint_daemon ()
 {
   if (log_Checkpoint_daemon)
     {
+      // the first run serves a request made before it: the wakeup is lost while the daemon is not waiting
+      log_Checkpoint_skip_first_run = false;
       log_Checkpoint_daemon->wakeup ();
     }
 }
@@ -10943,6 +11301,21 @@ log_wakeup_log_flush_daemon ()
       log_Flush_daemon->wakeup ();
 #endif /* SERVER_MODE */
     }
+}
+
+/*
+ * log_wakeup_log_flush_daemon_for_full_prior_list () - wakeup log flush daemon when the prior list is full; the flush
+ *                                                      cannot wait for the commit batching window
+ *
+ *   lsa(in): the last record appended
+ */
+void
+log_wakeup_log_flush_daemon_for_full_prior_list (THREAD_ENTRY * thread_p, const LOG_LSA * lsa)
+{
+#if defined (SERVER_MODE)
+  cublog::commit_batch.on_urgent_request (thread_p, *lsa, cublog::commit_batch_urgent_source::PRIOR_LIST);
+#endif /* SERVER_MODE */
+  log_wakeup_log_flush_daemon ();
 }
 
 /*
@@ -10980,6 +11353,17 @@ log_checkpoint_execute (cubthread::entry & thread_ref)
   if (!BO_IS_SERVER_RESTARTED ())
     {
       // wait for boot to finish
+      log_Checkpoint_skip_first_run = false;
+      return;
+    }
+
+  // the daemon runs the task once before its first wait, and that run may come after the boot. The boot needs no
+  // checkpoint (after a clean shutdown nothing is left to redo; restart recovery ends with one, or the boot retries
+  // it), so the first run checkpoints only when one was requested or is due by log size (as after a failed retry);
+  // otherwise checkpoint_interval or checkpoint_every_size decides. A request after this test and before the wait is
+  // lost, as after any run.
+  if (log_Checkpoint_skip_first_run.exchange (false) && !LOG_ISCHECKPOINT_TIME ())
+    {
       return;
     }
 
@@ -10996,59 +11380,19 @@ log_checkpoint_execute (cubthread::entry & thread_ref)
 class log_remove_log_archive_daemon_task : public cubthread::entry_task
 {
   private:
-    using clock = std::chrono::system_clock;
+    // with the interval 0 the daemon wakes this often only to read the parameter again, so that a value changed
+    // while no archive is made takes effect
+    static constexpr int PARAM_RECHECK_SEC = 60;
 
-    bool m_is_timed_wait;
-    cubthread::delta_time m_period;
-    std::chrono::milliseconds m_param_period;
-    clock::time_point m_log_deleted_time;
-
-    void compute_period ()
+  public:
+    void get_remove_log_archives_interval (bool & is_timed_wait, cubthread::delta_time & period)
     {
-      // fetch remove log archives interval
       int remove_log_archives_interval_sec = prm_get_integer_value (PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL);
       assert (remove_log_archives_interval_sec >= 0);
 
-      // cache interval for later use
-      m_param_period = std::chrono::milliseconds (remove_log_archives_interval_sec * 1000);
-
-      if (m_param_period > std::chrono::milliseconds (0))
-	{
-	  m_is_timed_wait = true;
-	  clock::time_point now = clock::now ();
-
-	  // now - m_log_deleted_time: represents time elapsed since last log archive deletion
-	  if ((now - m_log_deleted_time) > m_param_period)
-	    {
-	      m_period = m_param_period;
-	    }
-	  else
-	    {
-	      m_period = m_param_period - (now - m_log_deleted_time);
-	    }
-	}
-      else
-	{
-	  // infinite wait
-	  m_is_timed_wait = false;
-	}
-    }
-
-  public:
-    log_remove_log_archive_daemon_task ()
-      : m_is_timed_wait (true)
-      , m_period (0)
-      , m_param_period (0)
-      , m_log_deleted_time ()
-    {
-      // initialize period
-      compute_period ();
-    }
-
-    void get_remove_log_archives_interval (bool & is_timed_wait, cubthread::delta_time & period)
-    {
-      period = m_period;
-      is_timed_wait = m_is_timed_wait;
+      is_timed_wait = true;
+      period = std::chrono::seconds (remove_log_archives_interval_sec > 0 ? remove_log_archives_interval_sec :
+				      PARAM_RECHECK_SEC);
     }
 
     void execute (cubthread::entry & thread_ref) override
@@ -11059,27 +11403,21 @@ class log_remove_log_archive_daemon_task : public cubthread::entry_task
 	  return;
 	}
 
-      // compute wait period based on configured interval
-      compute_period ();
-
-      if (m_is_timed_wait)
+      if (prm_get_integer_value (PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL) == 0 && !log_Remove_log_archive_has_been_requested)
 	{
-	  if (m_period != m_param_period)
-	    {
-	      // do not delete logs. wait more time
-	      return;
-	    }
-	  if (logpb_remove_archive_logs_exceed_limit (&thread_ref, 1) > 0)
-	    {
-	      // a log was deleted
-	      m_log_deleted_time = clock::now ();
-	    }
+	  // with the interval 0 archives are removed only when the daemon is woken: a new archive is made, or a
+	  // checkpoint releases archives
+	  return;
 	}
-      else
+
+      // remove all unnecessary logs. a wakeup that came while this ran was dropped, and what it was for (a new
+      // archive, or archives that a checkpoint released) may come after the run read the log header: run again
+      do
 	{
-	  // remove all unnecessary logs
+	  log_Remove_log_archive_has_been_requested = false;
 	  logpb_remove_archive_logs_exceed_limit (&thread_ref, 0);
 	}
+      while (log_Remove_log_archive_has_been_requested);
     }
 };
 #endif /* SERVER_MODE */
@@ -11184,9 +11522,30 @@ log_check_ha_delay_info_execute (cubthread::entry &thread_ref)
 #endif /* SERVER_MODE */
 
 #if defined(SERVER_MODE)
+/*
+ * log_release_commit_waiters () - wake the waiters of logpb_flush_pages () after a flush of the log flush daemon
+ *
+ *   synced(in): the flush synced the log volume
+ *
+ * NOTE: The only broadcast of gc_cond. The commit batching window moves its epoch in the same hold of gc_mutex,
+ *       where the woken waiters read it.
+ */
+static void
+log_release_commit_waiters (bool synced)
+{
+  pthread_mutex_lock (&log_Gl.group_commit_info.gc_mutex);
+  cublog::commit_batch.on_broadcast (synced);
+  pthread_cond_broadcast (&log_Gl.group_commit_info.gc_cond);
+  log_Flush_has_been_requested = false;
+  pthread_mutex_unlock (&log_Gl.group_commit_info.gc_mutex);
+}
+
 static void
 log_flush_execute (cubthread::entry & thread_ref)
 {
+  unsigned long sync_count;
+  bool synced;
+
   if (!BO_IS_SERVER_RESTARTED () || !log_Flush_has_been_requested)
     {
       return;
@@ -11195,16 +11554,21 @@ log_flush_execute (cubthread::entry & thread_ref)
   // refresh log trace flush time
   thread_ref.event_stats.trace_log_flush_time = prm_get_integer_value (PRM_ID_LOG_TRACE_FLUSH_TIME_MSECS);
 
+  /* before LOG_CS: waiting with it held would block every thread that flushes the log itself */
+  cublog::commit_batch.refresh ();
+  cublog::commit_batch.wait_before_drain ();
+
   LOG_CS_ENTER (&thread_ref);
+  cublog::commit_batch.on_drain ();
+  sync_count = log_Stat.total_sync_count;
   logpb_flush_pages_direct (&thread_ref);
+  /* read under LOG_CS: no other flush can sync in between */
+  synced = log_Stat.total_sync_count != sync_count;
   LOG_CS_EXIT (&thread_ref);
 
   log_Stat.gc_flush_count++;
 
-  pthread_mutex_lock (&log_Gl.group_commit_info.gc_mutex);
-  pthread_cond_broadcast (&log_Gl.group_commit_info.gc_cond);
-  log_Flush_has_been_requested = false;
-  pthread_mutex_unlock (&log_Gl.group_commit_info.gc_mutex);
+  log_release_commit_waiters (synced);
 }
 #endif /* SERVER_MODE */
 
@@ -11218,6 +11582,8 @@ void
 log_checkpoint_daemon_init ()
 {
   assert (log_Checkpoint_daemon == NULL);
+
+  log_Checkpoint_skip_first_run = true;
 
   cubthread::looper looper = cubthread::looper (log_get_checkpoint_interval);
   cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (log_checkpoint_execute);
@@ -11334,11 +11700,13 @@ log_daemons_init ()
 static void
 log_daemons_destroy ()
 {
-  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
+  /* a daemon is destroyed only after every daemon that wakes it: the checkpoint and the log flush daemon both may
+   * archive the active log, which wakes the remove log archive daemon */
   cubthread::get_manager ()->destroy_daemon (log_Checkpoint_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Check_ha_delay_info_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Clock_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Flush_daemon);
+  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
 }
 #endif /* SERVER_MODE */
 // *INDENT-ON*
@@ -11465,6 +11833,29 @@ log_build_full_path (const char *input_path, char *full_path)
     }
 }
 
+/*
+ * cdc_ends_pending_logs - Whether a supplemental record closes a DML or DDL. Everything cdc reads for a DML - its heap
+ *                         record, the OOS values it logged and the supplemental records of their values - lies after
+ *                         the previous such record of the same transaction.
+ */
+static bool
+cdc_ends_pending_logs (SUPPLEMENT_REC_TYPE rec_type)
+{
+  switch (rec_type)
+    {
+    case LOG_SUPPLEMENT_INSERT:
+    case LOG_SUPPLEMENT_TRIGGER_INSERT:
+    case LOG_SUPPLEMENT_UPDATE:
+    case LOG_SUPPLEMENT_TRIGGER_UPDATE:
+    case LOG_SUPPLEMENT_DELETE:
+    case LOG_SUPPLEMENT_TRIGGER_DELETE:
+    case LOG_SUPPLEMENT_DDL:
+      return true;
+    default:
+      return false;
+    }
+}
+
 static int
 cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENTRY * log_info_entry)
 {
@@ -11517,6 +11908,24 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
   LSA_COPY (&next_log_rec_lsa, &log_rec_header->forw_lsa);
 
+  /* The first log of a transaction since its last DML or DDL supplemental record is the oldest one its next DML may
+   * be read from (cdc_ends_pending_logs). A resume after this record has to keep it. */
+  if (trid > LOG_SYSTEM_TRANID)
+    {
+      /* *INDENT-OFF* */
+      try
+        {
+          cdc_Gl.producer.dml_pending_lsa.emplace (trid, cur_log_rec_lsa);
+        }
+      catch (const std::bad_alloc &)
+        {
+          er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_LSA));
+          error = ER_OUT_OF_VIRTUAL_MEMORY;
+          goto error;
+        }
+      /* *INDENT-ON* */
+    }
+
   LOG_READ_ADD_ALIGN (thread_p, sizeof (*log_rec_header), process_lsa, log_page_p);
 
   switch (log_type)
@@ -11528,6 +11937,8 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
       LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (*donetime), process_lsa, log_page_p);
 
       CDC_CHECK_TEMP_LOGPAGE (process_lsa, &tmpbuf_index, log_page_p);
+
+      cdc_Gl.producer.dml_pending_lsa.erase (trid);
 
       if (cdc_Gl.producer.tran_ignore.count (trid) != 0)
 	{
@@ -11600,14 +12011,25 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
 	CDC_CHECK_TEMP_LOGPAGE (process_lsa, &tmpbuf_index, log_page_p);
 
+	supplement = (LOG_REC_SUPPLEMENT *) (log_page_p->area + process_lsa->offset);
+	if (cdc_ends_pending_logs (supplement->rec_type))
+	  {
+	    cdc_Gl.producer.dml_pending_lsa.erase (trid);
+	  }
+
 	if (cdc_Gl.producer.tran_ignore.count (trid) != 0)
 	  {
 	    goto end;
 	  }
 
-	supplement = (LOG_REC_SUPPLEMENT *) (log_page_p->area + process_lsa->offset);
 	supplement_length = supplement->length;
 	rec_type = supplement->rec_type;
+
+	if (rec_type == LOG_SUPPLEMENT_OOS_REF || rec_type == LOG_SUPPLEMENT_OOS_COPY)
+	  {
+	    /* read with the DML they belong to (cdc_collect_supplemental_oos_values) */
+	    goto end;
+	  }
 
 	LOG_READ_ADD_ALIGN (thread_p, sizeof (*supplement), process_lsa, log_page_p);
 
@@ -11712,7 +12134,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	    error =
 	      cdc_make_dml_loginfo (thread_p, trid, tran_user,
 				    rec_type == LOG_SUPPLEMENT_INSERT ? CDC_INSERT : CDC_TRIGGER_INSERT, classoid, NULL,
-				    &redo_recdes, log_info_entry, false);
+				    &redo_recdes, log_info_entry, false, &cur_log_rec_lsa);
 
 	    if (error != ER_CDC_LOGINFO_ENTRY_GENERATED)
 	      {
@@ -11753,14 +12175,14 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
 		error =
 		  cdc_make_dml_loginfo (thread_p, trid, tran_user, CDC_TRIGGER_INSERT, classoid, NULL, &redo_recdes,
-					log_info_entry, false);
+					log_info_entry, false, &cur_log_rec_lsa);
 	      }
 	    else
 	      {
 		error =
 		  cdc_make_dml_loginfo (thread_p, trid, tran_user,
 					rec_type == LOG_SUPPLEMENT_UPDATE ? CDC_UPDATE : CDC_TRIGGER_UPDATE, classoid,
-					&undo_recdes, &redo_recdes, log_info_entry, false);
+					&undo_recdes, &redo_recdes, log_info_entry, false, &cur_log_rec_lsa);
 	      }
 
 	    if (error == ER_CDC_IGNORE_LOG_INFO || error == ER_CDC_IGNORE_LOG_INFO_INTERNAL)
@@ -11796,7 +12218,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	    error =
 	      cdc_make_dml_loginfo (thread_p, trid, tran_user,
 				    rec_type == LOG_SUPPLEMENT_DELETE ? CDC_DELETE : CDC_TRIGGER_DELETE, classoid,
-				    &undo_recdes, NULL, log_info_entry, false);
+				    &undo_recdes, NULL, log_info_entry, false, &cur_log_rec_lsa);
 
 	    if (error != ER_CDC_LOGINFO_ENTRY_GENERATED)
 	      {
@@ -11880,6 +12302,7 @@ static void
 cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 {
   LOG_LSA cur_log_rec_lsa = LSA_INITIALIZER;
+  LOG_LSA rebuild_from_lsa = LSA_INITIALIZER;
   LOG_LSA process_lsa = LSA_INITIALIZER;
   LOG_LSA nxio_lsa = LSA_INITIALIZER;
 
@@ -11964,9 +12387,15 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
        * then copy that stale local position back into next_extraction_lsa and
        * resume ahead of the requested LSA, skipping log records.  Reset it to
        * NULL so the block below adopts next_extraction_lsa instead. */
+      LSA_SET_NULL (&rebuild_from_lsa);
       if (cdc_Gl.producer.is_reset_process_lsa)
 	{
 	  LSA_SET_NULL (&process_lsa);
+	  cdc_Gl.producer.dml_pending_lsa.clear ();
+	  if (LSA_EQ (&cdc_Gl.producer.pending_rebuild_to_lsa, &cdc_Gl.producer.next_extraction_lsa))
+	    {
+	      rebuild_from_lsa = cdc_Gl.producer.pending_rebuild_from_lsa;
+	    }
 	  cdc_Gl.producer.is_reset_process_lsa = false;
 	}
 
@@ -11984,6 +12413,34 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
       pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
+      if (!LSA_ISNULL (&rebuild_from_lsa))
+	{
+	  error = cdc_rebuild_pending_dml_logs (thread_p, &rebuild_from_lsa, &process_lsa);
+	  if (error != NO_ERROR)
+	    {
+	      /* A transaction found before the failure may have ended in the part not read; left in the map, it would
+	       * hold every later keep_lsa back. One still running ends after process_lsa, where the producer sees its
+	       * end, and a later DML of it may still read its logs found here: keep only those. */
+              /* *INDENT-OFF* */
+	      for (auto it = cdc_Gl.producer.dml_pending_lsa.begin (); it != cdc_Gl.producer.dml_pending_lsa.end ();)
+		{
+		  if (logtb_is_active (thread_p, it->first))
+		    {
+		      ++it;
+		    }
+		  else
+		    {
+		      it = cdc_Gl.producer.dml_pending_lsa.erase (it);
+		    }
+		}
+              /* *INDENT-ON* */
+	      er_clear ();
+	      cdc_log ("cdc_loginfo_producer_execute : could not re-read the logs pending at (%lld | %d) "
+		       "from (%lld | %d), error %d; %d running transactions kept", LSA_AS_ARGS (&process_lsa),
+		       LSA_AS_ARGS (&rebuild_from_lsa), error, (int) cdc_Gl.producer.dml_pending_lsa.size ());
+	    }
+	}
+
       error = cdc_log_extract (thread_p, &process_lsa, &log_info_entry);
       if (!(error == NO_ERROR || error == ER_CDC_LOGINFO_ENTRY_GENERATED))
 	{
@@ -11993,6 +12450,11 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
 	  if (!CDC_IS_IGNORE_LOGINFO_ERROR (error))
 	    {
+	      if (error == ER_CDC_OOS_VALUE_NOT_IN_LOG || error == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  /* neither changes from one try to the next: do not spin on the same record */
+		  thread_sleep (1000);
+		}
 	      continue;
 	    }
 	}
@@ -12020,6 +12482,16 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  tmp->length = log_info_entry.length;
 	  tmp->log_info = log_info_entry.log_info;
 	  LSA_COPY (&tmp->next_lsa, &process_lsa);
+	  LSA_COPY (&tmp->keep_lsa, &process_lsa);
+          /* *INDENT-OFF* */
+	  for (const auto &pending : cdc_Gl.producer.dml_pending_lsa)
+	    {
+	      if (LSA_LT (&pending.second, &tmp->keep_lsa))
+		{
+		  LSA_COPY (&tmp->keep_lsa, &pending.second);
+		}
+	    }
+          /* *INDENT-ON* */
 
           /* *INDENT-OFF* */
 	  cdc_Gl.loginfo_queue->produce (tmp);
@@ -12637,7 +13109,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		if (is_diff)
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
-		    (void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		    if (!log_diff (rcvindex, undo_length, undo_data, redo_length, redo_data))
+		      {
+			/* the writer does not make such a diff: the log is corrupted */
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
+			error_code = ER_IO_LZ4_DECOMPRESS_FAIL;
+			goto error;
+		      }
 		  }
 
 		redo_recdes->type = *(INT16 *) redo_data;
@@ -12867,7 +13346,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
 
-		    (void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		    if (!log_diff (rcvindex, undo_length, undo_data, redo_length, redo_data))
+		      {
+			/* the writer does not make such a diff: the log is corrupted */
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
+			error_code = ER_IO_LZ4_DECOMPRESS_FAIL;
+			goto error;
+		      }
 		  }
 
 
@@ -13585,8 +14071,16 @@ cdc_get_attribute_size (DB_VALUE * value)
 	size = ((db_get_string_length (value) + 3) / 4) + 3;
 	break;
       }
+    case DB_TYPE_BLOB:
+      /* internal BLOB is stored inline like a bit string; see cdc_put_bit_string_to_loginfo */
+      size = ((db_get_string_length (value) + 3) / 4) + 3;
+      break;
     case DB_TYPE_CHAR:
     case DB_TYPE_VARCHAR:
+      size = db_get_string_size (value);
+      break;
+    case DB_TYPE_CLOB:
+      /* internal CLOB is stored inline like a character string; see cdc_put_value_to_loginfo */
       size = db_get_string_size (value);
       break;
     case DB_TYPE_TIME:
@@ -13642,8 +14136,8 @@ cdc_get_attribute_size (DB_VALUE * value)
 	    }
 	}
       break;
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
       {
 	DB_ELO *elo;
 	elo = db_get_elo (value);
@@ -13675,11 +14169,617 @@ cdc_get_attribute_size (DB_VALUE * value)
 
 }
 
+/* *INDENT-OFF* */
+/*
+ * cdc_log_cursor - Reads log records for cdc and flashback the way LOG_READ_* do, but returns an error instead of
+ *                  stopping the server when a page cannot be read.
+ */
+class cdc_log_cursor
+{
+  public:
+    explicit cdc_log_cursor (THREAD_ENTRY *thread_p)
+      : m_thread_p (thread_p), m_lsa (NULL_LSA), m_loaded_pageid (NULL_PAGEID)
+    {
+      m_page = (LOG_PAGE *) PTR_ALIGN (m_page_buffer, MAX_ALIGNMENT);
+    }
+
+    /* position at the start of the log record at lsa and read its header */
+    int read_record_header (const LOG_LSA &lsa, LOG_RECORD_HEADER &header)
+    {
+      m_lsa = lsa;
+      int error_code = fetch ();
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      memcpy (&header, m_page->area + m_lsa.offset, sizeof (header));
+      return add_align (sizeof (header));
+    }
+
+    template <typename T>
+    int read_struct (T &out)
+    {
+      if (m_lsa.offset + (int) sizeof (T) >= (int) LOGAREA_SIZE)
+	{
+	  m_lsa.pageid++;
+	  m_lsa.offset = 0;
+	}
+      int error_code = fetch ();
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      memcpy (&out, m_page->area + m_lsa.offset, sizeof (T));
+      return add_align (sizeof (T));
+    }
+
+    /* read length bytes of record data, which may span pages, into dest (NULL skips them), then align */
+    int read_data (char *dest, int length)
+    {
+      while (length > 0)
+	{
+	  if (m_lsa.offset >= (int) LOGAREA_SIZE)
+	    {
+	      m_lsa.pageid++;
+	      m_lsa.offset = 0;
+	    }
+	  int error_code = fetch ();
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  const int piece = MIN (length, (int) LOGAREA_SIZE - (int) m_lsa.offset);
+	  if (dest != NULL)
+	    {
+	      memcpy (dest, m_page->area + m_lsa.offset, piece);
+	      dest += piece;
+	    }
+	  m_lsa.offset += piece;
+	  length -= piece;
+	}
+      return align ();
+    }
+
+  private:
+    int fetch ()
+    {
+      if (m_loaded_pageid == m_lsa.pageid)
+	{
+	  return NO_ERROR;
+	}
+      if (logpb_is_page_in_archive (m_lsa.pageid))
+	{
+	  /* Not through logpb_fetch_page (), which stops the server when the archive holding the page is gone. */
+	  LOG_CS_ENTER_READ_MODE (m_thread_p);
+	  LOG_PAGE *page = logpb_fetch_from_archive (m_thread_p, m_lsa.pageid, m_page, NULL, NULL, false);
+	  LOG_CS_EXIT (m_thread_p);
+	  if (page == NULL)
+	    {
+	      m_loaded_pageid = NULL_PAGEID;
+	      er_clear ();
+	      return ER_CDC_OOS_VALUE_NOT_IN_LOG;
+	    }
+	  m_loaded_pageid = m_lsa.pageid;
+	  return NO_ERROR;
+	}
+      if (logpb_fetch_page (m_thread_p, &m_lsa, LOG_CS_SAFE_READER, m_page) != NO_ERROR)
+	{
+	  m_loaded_pageid = NULL_PAGEID;
+	  return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+	}
+      m_loaded_pageid = m_lsa.pageid;
+      return NO_ERROR;
+    }
+
+    int align ()
+    {
+      m_lsa.offset = DB_ALIGN (m_lsa.offset, DOUBLE_ALIGNMENT);
+      while (m_lsa.offset >= (int) LOGAREA_SIZE)
+	{
+	  m_lsa.pageid++;
+	  m_lsa.offset -= LOGAREA_SIZE;
+	  m_lsa.offset = DB_ALIGN (m_lsa.offset, DOUBLE_ALIGNMENT);
+	}
+      return fetch ();
+    }
+
+    int add_align (int size)
+    {
+      m_lsa.offset += size;
+      return align ();
+    }
+
+    THREAD_ENTRY *m_thread_p;
+    LOG_LSA m_lsa;
+    LOG_PAGEID m_loaded_pageid;
+    char m_page_buffer[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+    LOG_PAGE *m_page;
+};
+
+/*
+ * cdc_rebuild_pending_dml_logs - Fill cdc_Gl.producer.dml_pending_lsa for a producer that restarts at to_lsa
+ *
+ * return: error code
+ *
+ *   from_lsa(in): the keep_lsa of to_lsa: no transaction had a log pending at to_lsa that is older than it
+ *   to_lsa(in): where the producer restarts
+ *
+ * NOTE: Replays over [from_lsa, to_lsa) what cdc_log_extract () does to dml_pending_lsa, without producing anything.
+ */
+static int
+cdc_rebuild_pending_dml_logs (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa)
+{
+  cdc_log_cursor cursor (thread_p);
+  LOG_RECORD_HEADER header;
+  LOG_LSA lsa = *from_lsa;
+  int error_code;
+
+  while (!LSA_ISNULL (&lsa) && LSA_LT (&lsa, to_lsa))
+    {
+      error_code = cursor.read_record_header (lsa, header);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+
+      if (header.trid > LOG_SYSTEM_TRANID)
+	{
+	  try
+	    {
+	      cdc_Gl.producer.dml_pending_lsa.emplace (header.trid, lsa);
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_LSA));
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	}
+
+      if (header.type == LOG_SUPPLEMENTAL_INFO)
+	{
+	  LOG_REC_SUPPLEMENT supplement;
+
+	  error_code = cursor.read_struct (supplement);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  if (cdc_ends_pending_logs (supplement.rec_type))
+	    {
+	      cdc_Gl.producer.dml_pending_lsa.erase (header.trid);
+	    }
+	}
+      else if (header.type == LOG_COMMIT || header.type == LOG_ABORT)
+	{
+	  cdc_Gl.producer.dml_pending_lsa.erase (header.trid);
+	}
+
+      lsa = header.forw_lsa;
+    }
+
+  cdc_log ("cdc_rebuild_pending_dml_logs : %d transactions have logs pending at (%lld | %d) from (%lld | %d)",
+	   (int) cdc_Gl.producer.dml_pending_lsa.size (), LSA_AS_ARGS (to_lsa), LSA_AS_ARGS (from_lsa));
+
+  return NO_ERROR;
+}
+
+/* An OOS value the supplemental log of one DML recorded (LOG_SUPPLEMENT_OOS_REF/COPY), by chain. */
+struct cdc_oos_value
+{
+  OID head_oid;
+  LOG_LSA identity_stamp;
+  LOG_LSA head_log_lsa;		/* OOS_REF: the RVOOS_INSERT of the head chunk */
+  INT64 total_length;		/* OOS_COPY: the value's length, and the bytes copied so far */
+  INT64 copied_length;
+  std::vector<char> bytes;
+};
+/* *INDENT-ON* */
+
+/*
+ * cdc_read_log_data - Read the data of a log record, unzipping it when the length says it is zipped
+ */
+static int
+cdc_read_log_data (cdc_log_cursor & cursor, int length, std::vector < char >&out)
+{
+  const bool is_zip = ZIP_CHECK (length);
+  const int stored_length = is_zip ? (int) GET_ZIP_LEN (length) : length;
+  std::vector < char >stored;
+
+  stored.resize (stored_length);
+  int error_code = cursor.read_data (stored.data (), stored_length);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  if (!is_zip)
+    {
+      out.swap (stored);
+      return NO_ERROR;
+    }
+
+  LOG_ZIP *unzip = log_zip_alloc (IO_MAX_PAGE_SIZE);
+  if (unzip == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_MAX_PAGE_SIZE);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  if (!log_unzip (unzip, stored_length, stored.data ()))
+    {
+      log_zip_free (unzip);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+  /* *INDENT-OFF* */
+  try
+    {
+      out.assign (unzip->log_data, unzip->log_data + unzip->data_length);
+    }
+  catch (...)
+    {
+      /* freed on the way out; the caller turns the exception into an error */
+      log_zip_free (unzip);
+      throw;
+    }
+  /* *INDENT-ON* */
+  log_zip_free (unzip);
+  return NO_ERROR;
+}
+
+/*
+ * cdc_find_oos_value - The recorded value of the chain (head OID + identity stamp), or NULL
+ */
+static cdc_oos_value *
+cdc_find_oos_value (std::vector < cdc_oos_value > &values, const OID & head_oid, const LOG_LSA & identity_stamp)
+{
+  for (std::size_t i = 0; i < values.size (); i++)
+    {
+      if (OID_EQ (&values[i].head_oid, &head_oid) && LSA_EQ (&values[i].identity_stamp, &identity_stamp))
+	{
+	  return &values[i];
+	}
+    }
+  return NULL;
+}
+
+/*
+ * cdc_collect_supplemental_oos_values - Collect the LOG_SUPPLEMENT_OOS_REF/COPY records that the DML whose
+ *   supplemental record is at dml_lsa logged right before it in the same transaction.
+ *
+ * return: NO_ERROR or error code
+ *
+ *   dml_lsa(in): the LOG_SUPPLEMENTAL_INFO record of the INSERT, UPDATE or DELETE
+ *   values(out): the recorded values, by chain
+ */
+static int
+cdc_collect_supplemental_oos_values (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa,
+				     std::vector < cdc_oos_value > &values)
+{
+  cdc_log_cursor cursor (thread_p);
+  LOG_RECORD_HEADER header;
+  LOG_REC_SUPPLEMENT supplement;
+  std::vector < char >data;
+  LOG_LSA lsa;
+
+  int error_code = cursor.read_record_header (*dml_lsa, header);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  for (lsa = header.prev_tranlsa; !LSA_ISNULL (&lsa); lsa = header.prev_tranlsa)
+    {
+      error_code = cursor.read_record_header (lsa, header);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      if (header.type != LOG_SUPPLEMENTAL_INFO)
+	{
+	  break;
+	}
+
+      error_code = cursor.read_struct (supplement);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      if (supplement.rec_type != LOG_SUPPLEMENT_OOS_REF && supplement.rec_type != LOG_SUPPLEMENT_OOS_COPY)
+	{
+	  break;
+	}
+
+      error_code = cdc_read_log_data (cursor, supplement.length, data);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+
+      if (supplement.rec_type == LOG_SUPPLEMENT_OOS_REF)
+	{
+	  const std::size_t entry_size = sizeof (OID) + sizeof (LOG_LSA) + sizeof (LOG_LSA);
+	  int count = 0;
+
+	  if (data.size () < sizeof (int))
+	    {
+	      break;
+	    }
+	  memcpy (&count, data.data (), sizeof (int));
+	  if (count < 0 || data.size () != sizeof (int) + (std::size_t) count * entry_size)
+	    {
+	      break;
+	    }
+	  for (int i = 0; i < count; i++)
+	    {
+	      const char *entry = data.data () + sizeof (int) + i * entry_size;
+	      cdc_oos_value value = { };
+
+	      memcpy (&value.head_oid, entry, sizeof (OID));
+	      memcpy (&value.identity_stamp, entry + sizeof (OID), sizeof (LOG_LSA));
+	      memcpy (&value.head_log_lsa, entry + sizeof (OID) + sizeof (LOG_LSA), sizeof (LOG_LSA));
+	      if (cdc_find_oos_value (values, value.head_oid, value.identity_stamp) == NULL)
+		{
+		  values.push_back (std::move (value));
+		}
+	    }
+	}
+      else
+	{
+	  const std::size_t header_size = sizeof (OID) + sizeof (LOG_LSA) + sizeof (INT64) + sizeof (INT64);
+	  OID head_oid;
+	  LOG_LSA identity_stamp;
+	  INT64 total_length, offset;
+
+	  if (data.size () < header_size)
+	    {
+	      break;
+	    }
+	  memcpy (&head_oid, data.data (), sizeof (OID));
+	  memcpy (&identity_stamp, data.data () + sizeof (OID), sizeof (LOG_LSA));
+	  memcpy (&total_length, data.data () + sizeof (OID) + sizeof (LOG_LSA), sizeof (INT64));
+	  memcpy (&offset, data.data () + sizeof (OID) + sizeof (LOG_LSA) + sizeof (INT64), sizeof (INT64));
+
+	  const INT64 piece_length = (INT64) (data.size () - header_size);
+	  if (total_length <= 0 || offset < 0 || offset + piece_length > total_length)
+	    {
+	      break;
+	    }
+
+	  cdc_oos_value *value = cdc_find_oos_value (values, head_oid, identity_stamp);
+	  if (value == NULL)
+	    {
+	      cdc_oos_value new_value = { };
+
+	      new_value.head_oid = head_oid;
+	      new_value.identity_stamp = identity_stamp;
+	      new_value.head_log_lsa = NULL_LSA;
+	      new_value.total_length = total_length;
+	      new_value.bytes.resize ((std::size_t) total_length);
+	      values.push_back (std::move (new_value));
+	      value = &values.back ();
+	    }
+	  if (!LSA_ISNULL (&value->head_log_lsa) || value->total_length != total_length)
+	    {
+	      break;
+	    }
+	  memcpy (value->bytes.data () + offset, data.data () + header_size, (std::size_t) piece_length);
+	  value->copied_length += piece_length;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * cdc_read_oos_value_from_log - Rebuild an OOS value from the RVOOS_INSERT records of the transaction that inserted it
+ *
+ * return: NO_ERROR or error code
+ *
+ *   head_log_lsa(in): the RVOOS_INSERT of the head chunk; the other chunks were logged before it (tail first)
+ *   ref(in): the chain (head OID + identity stamp)
+ *   length(in): the value's full length
+ *   value(out): the value
+ */
+static int
+cdc_read_oos_value_from_log (THREAD_ENTRY * thread_p, const LOG_LSA & head_log_lsa, const oos_chain_ref & ref,
+			     DB_BIGINT length, std::vector < char >&value)
+{
+  cdc_log_cursor cursor (thread_p);
+  LOG_RECORD_HEADER header;
+  LOG_REC_UNDOREDO undoredo;
+  std::vector < char >redo;
+  OID chunk_oid = ref.head_oid;
+  LOG_LSA chunk_stamp = ref.identity_stamp;
+  LOG_LSA lsa = head_log_lsa;
+  int chunk_index = 0;
+  DB_BIGINT filled = 0;
+  int error_code = NO_ERROR;
+
+  value.resize ((std::size_t) length);
+
+  while (true)
+    {
+      bool found = false;
+
+      /* the chunk's RVOOS_INSERT, at lsa or earlier in the transaction */
+      while (!LSA_ISNULL (&lsa))
+	{
+	  error_code = cursor.read_record_header (lsa, header);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  if (header.type == LOG_UNDOREDO_DATA)
+	    {
+	      error_code = cursor.read_struct (undoredo);
+	      if (error_code != NO_ERROR)
+		{
+		  return error_code;
+		}
+	      if (undoredo.data.rcvindex == RVOOS_INSERT && undoredo.data.volid == chunk_oid.volid
+		  && undoredo.data.pageid == chunk_oid.pageid && undoredo.data.offset == chunk_oid.slotid)
+		{
+		  found = true;
+		  break;
+		}
+	    }
+	  lsa = header.prev_tranlsa;
+	}
+      if (!found)
+	{
+	  return ER_CDC_OOS_VALUE_NOT_IN_LOG;
+	}
+
+      /* the undo image names the OOS file; the redo image is the record type and the chunk */
+      error_code = cursor.read_data (NULL, ZIP_CHECK (undoredo.ulength) ? (int) GET_ZIP_LEN (undoredo.ulength)
+				     : undoredo.ulength);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      error_code = cdc_read_log_data (cursor, undoredo.rlength, redo);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+
+      OOS_RECORD_HEADER chunk_header;
+      const std::size_t prefix = sizeof (INT16) + OOS_RECORD_HEADER_SIZE;
+      if (redo.size () < prefix)
+	{
+	  return ER_CDC_OOS_VALUE_NOT_IN_LOG;
+	}
+      memcpy (&chunk_header, redo.data () + sizeof (INT16), OOS_RECORD_HEADER_SIZE);
+
+      const DB_BIGINT body_length = (DB_BIGINT) (redo.size () - prefix);
+      if (chunk_header.chunk_index != chunk_index || !LSA_EQ (&chunk_header.identity_stamp, &chunk_stamp)
+	  || chunk_header.total_data_length != length || filled + body_length > length)
+	{
+	  return ER_CDC_OOS_VALUE_NOT_IN_LOG;
+	}
+      memcpy (value.data () + filled, redo.data () + prefix, (std::size_t) body_length);
+      filled += body_length;
+
+      if (OID_ISNULL (&chunk_header.next_chunk_oid))
+	{
+	  break;
+	}
+      chunk_oid = chunk_header.next_chunk_oid;
+      chunk_stamp = chunk_header.next_chunk_stamp;
+      chunk_index++;
+      lsa = header.prev_tranlsa;
+    }
+
+  return filled == length ? NO_ERROR : ER_CDC_OOS_VALUE_NOT_IN_LOG;
+}
+
+/*
+ * cdc_expand_oos_record - Replace the OOS stubs of a row image with the values the supplemental log of its DML
+ *   recorded, so that the image is read without the OOS file
+ *
+ * return: NO_ERROR or error code
+ *
+ *   dml_lsa(in): the LOG_SUPPLEMENTAL_INFO record of the DML
+ *   values(in/out): the recorded values; collected on the first call
+ *   recdes(in/out): the row image; on success it points at expanded
+ *   expanded(out): the expanded row image
+ */
+static int
+cdc_expand_oos_record (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa, std::vector < cdc_oos_value > &values,
+		       bool & values_collected, RECDES ** recdes, RECDES * expanded_recdes,
+		       std::vector < char >&expanded)
+{
+  const LOG_LSA where = (dml_lsa != NULL) ? *dml_lsa : NULL_LSA;
+  int error_code;
+
+  if (*recdes == NULL || !heap_recdes_contains_oos (*recdes))
+    {
+      return NO_ERROR;
+    }
+
+  /* *INDENT-OFF* */
+  try
+    {
+      if (!values_collected)
+        {
+          error_code = LSA_ISNULL (&where) ? ER_CDC_OOS_VALUE_NOT_IN_LOG
+                                           : cdc_collect_supplemental_oos_values (thread_p, &where, values);
+          if (error_code == ER_CDC_OOS_VALUE_NOT_IN_LOG)
+            {
+              /* the records are gone with their archive: every value is taken from the OOS file below */
+              values.clear ();
+              er_clear ();
+            }
+          else if (error_code != NO_ERROR)
+            {
+              return error_code;
+            }
+          values_collected = true;
+        }
+
+      const heap_oos_value_fetch fetch = [&] (const oos_chain_ref &ref, DB_BIGINT length, std::vector<char> &value)
+      {
+        int fetch_error = ER_CDC_OOS_VALUE_NOT_IN_LOG;
+        cdc_oos_value *recorded = cdc_find_oos_value (values, ref.head_oid, ref.identity_stamp);
+
+        if (recorded != NULL && !LSA_ISNULL (&recorded->head_log_lsa))
+          {
+            fetch_error = cdc_read_oos_value_from_log (thread_p, recorded->head_log_lsa, ref, length, value);
+          }
+        else if (recorded != NULL && recorded->total_length == length && recorded->copied_length == length)
+          {
+            value = recorded->bytes;
+            fetch_error = NO_ERROR;
+          }
+
+        if (fetch_error == ER_CDC_OOS_VALUE_NOT_IN_LOG)
+          {
+            /* Not in the log any more, when extraction resumes from a position whose logs were not all kept. Take
+             * it from the OOS file as before, which has it unless vacuum or a rollback reclaimed the chain; the
+             * identity stamp keeps a chain that took its place over from being read instead. */
+            er_clear ();
+            value.resize ((std::size_t) length);
+            if (oos_read (thread_p, ref, oos_buffer (value.data (), value.size ())) == NO_ERROR)
+              {
+                return NO_ERROR;
+              }
+            er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_OOS_VALUE_NOT_IN_LOG, 5, OID_AS_ARGS (&ref.head_oid),
+                    LSA_AS_ARGS (&where));
+          }
+        return fetch_error;
+      };
+
+      error_code = heap_oos_expand_record_with (*recdes, fetch, expanded);
+      if (error_code != NO_ERROR)
+        {
+          return error_code;
+        }
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (*recdes)->length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
+
+  expanded_recdes->area_size = expanded_recdes->length = (int) expanded.size ();
+  expanded_recdes->type = (*recdes)->type;
+  expanded_recdes->data = expanded.data ();
+  *recdes = expanded_recdes;
+  return NO_ERROR;
+}
+
 int
 cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYPE dml_type,
 		      OID classoid, RECDES * undo_recdes, RECDES * redo_recdes, CDC_LOGINFO_ENTRY * dml_entry,
-		      bool is_flashback)
+		      bool is_flashback, const LOG_LSA * dml_lsa)
 {
+  /* the OOS values of the row images, which are read from the log and never from the OOS file */
+  std::vector < cdc_oos_value > oos_values;
+  bool oos_values_collected = false;
+  std::vector < char >expanded_undo, expanded_redo;
+  RECDES expanded_undo_recdes, expanded_redo_recdes;
+
   /*this is for constructing dml data item */
   int has_pk = 0;
   int *pk_attr_index = NULL;	/*not attr_id, def_order array */
@@ -13767,18 +14867,35 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
       attrinfo_inited = true;
     }
 
+  /* Before the OOS values are looked for: a row of an older representation gives an error item and no values, even
+   * when its OOS values are no longer in the log or the OOS file. The check reads only the representation id in the
+   * record header, which the expansion keeps. */
+  if ((undo_recdes != NULL && cdc_check_if_schema_changed (undo_recdes, &attr_info))
+      || (redo_recdes != NULL && cdc_check_if_schema_changed (redo_recdes, &attr_info)))
+    {
+      FLASHBACK_ERROR_HANDLING (is_flashback, ER_FLASHBACK_SCHEMA_CHANGED, classoid, classname);
+
+      error_code = cdc_make_error_loginfo (trid, user, dml_type, classoid, dml_entry);
+      cdc_log ("cdc_make_dml_loginfo : failed to find class old representation ");
+
+      goto exit;
+    }
+
+  error_code = cdc_expand_oos_record (thread_p, dml_lsa, oos_values, oos_values_collected, &undo_recdes,
+				      &expanded_undo_recdes, expanded_undo);
+  if (error_code != NO_ERROR)
+    {
+      goto exit;
+    }
+  error_code = cdc_expand_oos_record (thread_p, dml_lsa, oos_values, oos_values_collected, &redo_recdes,
+				      &expanded_redo_recdes, expanded_redo);
+  if (error_code != NO_ERROR)
+    {
+      goto exit;
+    }
+
   if (undo_recdes != NULL)
     {
-      if (cdc_check_if_schema_changed (undo_recdes, &attr_info))
-	{
-	  FLASHBACK_ERROR_HANDLING (is_flashback, ER_FLASHBACK_SCHEMA_CHANGED, classoid, classname);
-
-	  error_code = cdc_make_error_loginfo (trid, user, dml_type, classoid, dml_entry);
-	  cdc_log ("cdc_make_dml_loginfo : failed to find class old representation ");
-
-	  goto exit;
-	}
-
       if ((error_code = heap_attrinfo_read_dbvalues (thread_p, &classoid, undo_recdes, &attr_info)) != NO_ERROR)
 	{
 	  goto exit;
@@ -13830,16 +14947,6 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
 
   if (redo_recdes != NULL)
     {
-      if (cdc_check_if_schema_changed (redo_recdes, &attr_info))
-	{
-	  FLASHBACK_ERROR_HANDLING (is_flashback, ER_FLASHBACK_SCHEMA_CHANGED, classoid, classname);
-
-	  error_code = cdc_make_error_loginfo (trid, user, dml_type, classoid, dml_entry);
-	  cdc_log ("cdc_make_dml_loginfo : failed to find class old representation ");
-
-	  goto exit;
-	}
-
       if ((error_code = heap_attrinfo_read_dbvalues (thread_p, &classoid, redo_recdes, &attr_info)) != NO_ERROR)
 	{
 	  goto exit;
@@ -14509,6 +15616,69 @@ cdc_compare_undoredo_dbvalue (const db_value * new_value, const db_value * old_v
     }
 }
 
+/*
+ * cdc_put_bit_string_to_loginfo - pack a bit-string DB_VALUE into CDC log info
+ *    return: NO_ERROR if successful, error code otherwise
+ *    new_value(in): DB_VALUE of type BIT/VARBIT/BLOB
+ *    data_ptr(in/out): CDC log info write pointer, advanced on success
+ * Note:
+ *    Internal BLOB is stored inline like a bit string and shares this packing
+ *    routine. It is invoked from dedicated BIT/VARBIT and BLOB switch cases so
+ *    that BLOB-specific handling can diverge without touching the BIT path.
+ */
+static int
+cdc_put_bit_string_to_loginfo (db_value * new_value, char **data_ptr)
+{
+  char temp[1024];
+  char *result = NULL;
+  int length;
+  int func_type = 7;
+  char *ptr = *data_ptr;
+
+  length = ((db_get_string_length (new_value) + 3) / 4) + 4;
+
+  if (length <= 1024)
+    {
+      result = temp;
+    }
+  else
+    {
+      result = (char *) malloc (length);
+      if (result == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+    }
+
+  snprintf (result, 3, "X'");
+
+  if (db_bit_string (new_value, "%X", result + 2, length - 2) != NO_ERROR)
+    {
+      if (result != temp)
+	{
+	  free_and_init (result);
+	}
+
+      return ER_FAILED;
+    }
+
+  snprintf (result + length - 2, 2, "'");
+
+  assert ((int) strlen (result) == (length - 1));
+
+  ptr = or_pack_int (ptr, func_type);
+  ptr = or_pack_string (ptr, result);
+
+  if (result != temp)
+    {
+      free_and_init (result);
+    }
+
+  *data_ptr = ptr;
+  return NO_ERROR;
+}
+
 static int
 cdc_put_value_to_loginfo (db_value * new_value, char **data_ptr)
 {
@@ -14588,55 +15758,20 @@ cdc_put_value_to_loginfo (db_value * new_value, char **data_ptr)
       break;
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
-      {
-	char temp[1024];
-	char *result = NULL;
-	int length, n, count;
-	char *bitstring = NULL;
-	func_type = 7;
-
-	length = ((db_get_string_length (new_value) + 3) / 4) + 4;
-
-	if (length <= 1024)
-	  {
-	    result = temp;
-	  }
-	else
-	  {
-	    result = (char *) malloc (length);
-	    if (result == NULL)
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
-		return ER_OUT_OF_VIRTUAL_MEMORY;
-	      }
-	  }
-
-	snprintf (result, 3, "X'");
-
-	if (db_bit_string (new_value, "%X", result + 2, length - 2) != NO_ERROR)
-	  {
-	    if (result != temp)
-	      {
-		free_and_init (result);
-	      }
-
-	    return ER_FAILED;
-	  }
-
-	snprintf (result + length - 2, 2, "'");
-
-	assert ((int) strlen (result) == (length - 1));
-
-	ptr = or_pack_int (ptr, func_type);
-	ptr = or_pack_string (ptr, result);
-
-	if (result != temp)
-	  {
-	    free_and_init (result);
-	  }
-
-	break;
-      }
+      error_status = cdc_put_bit_string_to_loginfo (new_value, &ptr);
+      if (error_status != NO_ERROR)
+	{
+	  return error_status;
+	}
+      break;
+    case DB_TYPE_BLOB:
+      /* internal BLOB is stored inline like a bit string */
+      error_status = cdc_put_bit_string_to_loginfo (new_value, &ptr);
+      if (error_status != NO_ERROR)
+	{
+	  return error_status;
+	}
+      break;
     case DB_TYPE_CHAR:
       func_type = 7;
 
@@ -14644,6 +15779,12 @@ cdc_put_value_to_loginfo (db_value * new_value, char **data_ptr)
       ptr = or_pack_string_with_length (ptr, db_get_string (new_value), db_get_string_size (new_value) - 1);
       break;
     case DB_TYPE_VARCHAR:
+      func_type = 7;
+      ptr = or_pack_int (ptr, func_type);
+      ptr = or_pack_string (ptr, db_get_string (new_value));
+      break;
+    case DB_TYPE_CLOB:
+      /* internal CLOB is stored inline like a character string */
       func_type = 7;
       ptr = or_pack_int (ptr, func_type);
       ptr = or_pack_string (ptr, db_get_string (new_value));
@@ -14852,8 +15993,8 @@ cdc_put_value_to_loginfo (db_value * new_value, char **data_ptr)
 	    }
 	}
       break;
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
       {
 	DB_ELO *elo;
 	func_type = 7;
@@ -14919,6 +16060,31 @@ cdc_min_log_pageid_to_keep ()
 }
 
 /*
+ * cdc_keep_lsa_of - The oldest log that extraction from a position may read
+ *
+ * return: that log's LSA
+ *
+ *   lsa(in): a position a client extracts from
+ *
+ * NOTE: Extraction from a position may read logs of a DML in progress there, logged before it
+ *       (cdc_ends_pending_logs). That history is known for the end of the last bundle handed out and for its start,
+ *       which a client asks for again when it did not store the end. Anywhere else it is not known.
+ */
+static LOG_LSA
+cdc_keep_lsa_of (const LOG_LSA * lsa)
+{
+  if (LSA_EQ (lsa, &cdc_Gl.resume_lsa) && LSA_LT (&cdc_Gl.resume_keep_lsa, lsa))
+    {
+      return cdc_Gl.resume_keep_lsa;
+    }
+  if (LSA_EQ (lsa, &cdc_Gl.last_bundle_start_lsa) && LSA_LT (&cdc_Gl.last_bundle_keep_lsa, lsa))
+    {
+      return cdc_Gl.last_bundle_keep_lsa;
+    }
+  return *lsa;
+}
+
+/*
  * cdc_update_arv_num_to_keep - Remember the archive volume that holds the start of the bundle handed to a client
  *
  * return: nothing
@@ -14932,11 +16098,15 @@ void
 cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_start_lsa)
 {
   int arv_num;
+  LOG_LSA keep_lsa;
 
   if (LSA_ISNULL (bundle_start_lsa))
     {
       return;
     }
+
+  keep_lsa = cdc_keep_lsa_of (bundle_start_lsa);
+  bundle_start_lsa = &keep_lsa;
 
   /* A session that is keeping up changes nothing here: the position is still in the active log and the header
    * already names the volume it will land in. Settle that in read mode so that the log flush daemon, which
@@ -15043,6 +16213,10 @@ cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p)
   LOG_CS_ENTER (thread_p);
 
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_start_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_keep_lsa);
 
   if (LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr))
     {
@@ -15091,6 +16265,8 @@ cdc_loginfo_producer_daemon_init ()
   pthread_cond_init (&cdc_Gl.producer.wait_cond, NULL);
 
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_to_lsa);
 
   cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_TO_WAIT;
 
@@ -16240,18 +17416,28 @@ end:
 
   if (is_found)
     {
-      cdc_log ("cdc_find_lsa : find LOG_LSA (%lld | %d) from time (%lld)", LSA_AS_ARGS (start_lsa), *extraction_time);
+      cdc_log ("cdc_find_lsa : find LOG_LSA (%lld | %d) from time (%lld)", LSA_AS_ARGS (start_lsa),
+	       (long long) *extraction_time);
     }
   else
     {
-      cdc_log ("cdc_find_lsa : failed to find LOG_LSA from time (%lld)", *extraction_time);
+      cdc_log ("cdc_find_lsa : failed to find LOG_LSA from time (%lld)", (long long) *extraction_time);
     }
 
   return error;
 }
 
+/*
+ * cdc_check_lsa_range () - check that lsa lies in [first lsa of the log volumes, nxio_lsa]
+ *
+ * return       : NO_ERROR if lsa is in the range, ER_CDC_INVALID_LOG_LSA otherwise
+ * lsa (in)     : start lsa requested by a CDC client
+ * at_end (out) : true if lsa equals nxio_lsa. nxio_lsa is always append_lsa or the start of the record being
+ *                appended, so it is a record boundary and a valid position to resume from. No complete record
+ *                starting there is on disk yet.
+ */
 static int
-cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
+cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
 {
   LOG_PAGE *hdr_pgptr = NULL;
   LOG_PAGE *log_pgptr = NULL;
@@ -16260,20 +17446,31 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
   char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT], *aligned_log_pgbuf;
   int vdes = NULL_VOLDES;
 
-  int begin = log_Gl.hdr.last_deleted_arv_num + 1;
-  int end = log_Gl.hdr.nxarv_num;
+  int begin = 0;
+  int end = 0;
   char arv_name[PATH_MAX] = "\0";
   LOG_ARV_HEADER *arv_hdr = NULL;
-  int num_arvs = end - begin;
+  int num_arvs = 0;
 
   int error_code = NO_ERROR;
 
   LOG_LSA first_lsa = LSA_INITIALIZER;
-  LOG_LSA nxio_lsa = log_Gl.append.get_nxio_lsa ();
+  LOG_LSA nxio_lsa = LSA_INITIALIZER;
+
+  *at_end = false;
 
   aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
   log_pgptr = (LOG_PAGE *) aligned_log_pgbuf;
   LOG_CS_ENTER_READ_MODE (thread_p);
+
+  /* Read the log state under LOG_CS so that it matches the log checked below; the archive numbers change only under
+   * LOG_CS in write mode. nxio_lsa is atomic and only moves forward, and in HA mode a flush sets it while it holds
+   * LOG_CS in read mode, so it may grow after it is read here. A flush queued behind a long backup may advance
+   * nxio_lsa before this thread gets LOG_CS. */
+  nxio_lsa = log_Gl.append.get_nxio_lsa ();
+  begin = log_Gl.hdr.last_deleted_arv_num + 1;
+  end = log_Gl.hdr.nxarv_num;
+  num_arvs = end - begin;
 
   if (num_arvs == 0)
     {
@@ -16289,7 +17486,16 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
 
       fileio_make_log_archive_name (arv_name, log_Archive_path, log_Prefix, begin);
 
-      if (fileio_is_volume_exist (arv_name) == true)
+      if (log_Gl.archive.vdes != NULL_VOLDES && log_Gl.archive.hdr.arv_num == begin)
+	{
+	  /* Mounting it again would hand back the descriptor log_Gl.archive owns, and dismounting that would leave
+	   * log_Gl.archive.vdes closed under the next archive read. */
+	  first_lsa.pageid = log_Gl.archive.hdr.fpageid;
+	  first_lsa.offset = 0;
+
+	  LOG_ARCHIVE_CS_EXIT (thread_p);
+	}
+      else if (fileio_is_volume_exist (arv_name) == true)
 	{
 	  vdes = fileio_mount (thread_p, log_Db_fullname, arv_name, LOG_DBLOG_ARCHIVE_VOLID, false, false);
 	  if (vdes != NULL_VOLDES)
@@ -16339,8 +17545,10 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
   cdc_log ("%s : first log lsa from log volume is (%lld|%d) and last lsa is (%lld|%d). input lsa is (%lld|%d)",
 	   __func__, LSA_AS_ARGS (&first_lsa), LSA_AS_ARGS (&nxio_lsa), LSA_AS_ARGS (lsa));
 
-  if (LSA_GE (lsa, &first_lsa) && LSA_LT (lsa, &nxio_lsa))
+  if (LSA_GE (lsa, &first_lsa) && LSA_LE (lsa, &nxio_lsa))
     {
+      /* A client that has consumed every log record resumes from nxio_lsa. */
+      *at_end = LSA_EQ (lsa, &nxio_lsa);
       return NO_ERROR;
     }
   else
@@ -16365,6 +17573,7 @@ cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
   log_page_p->hdr.offset = NULL_OFFSET;
 
   int error = NO_ERROR;
+  bool at_end = false;
 
   if (LSA_ISNULL (lsa))
     {
@@ -16378,9 +17587,17 @@ cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
       return ER_CDC_INVALID_LOG_LSA;
     }
 
-  if (cdc_check_lsa_range (thread_p, lsa) != NO_ERROR)
+  if (cdc_check_lsa_range (thread_p, lsa, &at_end) != NO_ERROR)
     {
       return ER_CDC_INVALID_LOG_LSA;
+    }
+
+  if (at_end)
+    {
+      /* nxio_lsa is a record boundary, so there is no record to search for. cdc_loginfo_producer_execute () does not
+       * read a record at next_extraction_lsa while LSA_GE (next_extraction_lsa, nxio_lsa) holds. */
+      cdc_log ("cdc_validate_lsa : LOG_LSA (%lld | %d) validation success at the end of the log", LSA_AS_ARGS (lsa));
+      return NO_ERROR;
     }
 
   cdc_log ("cdc_validate_lsa : fetch page from LOG_LSA (%lld | %d) to validate ", LSA_AS_ARGS (lsa));
@@ -16412,11 +17629,137 @@ cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
   return ER_CDC_INVALID_LOG_LSA;
 }
 
-int
-cdc_set_extraction_lsa (LOG_LSA * lsa)
+/*
+ * cdc_first_lsa_of_archive - The first log record that starts in archive volume arv_num
+ *
+ * return: NO_ERROR, or ER_FAILED when the volume cannot be read
+ *
+ *   arv_num(in): archive volume number; the one to be created next (nxarv_num) is read from the active log
+ *   first_lsa(out): LSA of that record
+ */
+static int
+cdc_first_lsa_of_archive (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * first_lsa)
 {
+  char hdr_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  LOG_PAGE *hdr_pgptr = (LOG_PAGE *) PTR_ALIGN (hdr_pgbuf, MAX_ALIGNMENT);
+  LOG_PAGE *log_pgptr = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
+  char arv_name[PATH_MAX];
+  LOG_PAGEID fpageid = NULL_PAGEID;
+  LOG_PAGEID pageid;
+  int npages = 0;
+  int vdes;
+
+  LSA_SET_NULL (first_lsa);
+
+  LOG_CS_ENTER_READ_MODE (thread_p);
+  if (arv_num == log_Gl.hdr.nxarv_num)
+    {
+      /* A session that kept up leaves the header naming the volume not created yet: its pages are still in the
+       * active log, from nxarv_pageid on. */
+      LOG_LSA page_lsa (log_Gl.hdr.nxarv_pageid, 0);
+      const LOG_PAGEID last_pageid = log_Gl.hdr.append_lsa.load ().pageid;
+
+      /* not under LOG_CS, which logpb_fetch_page () may take */
+      LOG_CS_EXIT (thread_p);
+      for (; page_lsa.pageid <= last_pageid; page_lsa.pageid++)
+	{
+	  if (logpb_fetch_page (thread_p, &page_lsa, LOG_CS_SAFE_READER, log_pgptr) != NO_ERROR)
+	    {
+	      break;
+	    }
+	  if (log_pgptr->hdr.offset != NULL_OFFSET)
+	    {
+	      first_lsa->pageid = page_lsa.pageid;
+	      first_lsa->offset = log_pgptr->hdr.offset;
+	      break;
+	    }
+	}
+
+      er_clear ();
+      return LSA_ISNULL (first_lsa) ? ER_FAILED : NO_ERROR;
+    }
+
+  LOG_ARCHIVE_CS_ENTER (thread_p);
+  if (log_Gl.archive.vdes != NULL_VOLDES && log_Gl.archive.hdr.arv_num == arv_num)
+    {
+      fpageid = log_Gl.archive.hdr.fpageid;
+      npages = log_Gl.archive.hdr.npages;
+    }
+  else
+    {
+      fileio_make_log_archive_name (arv_name, log_Archive_path, log_Prefix, arv_num);
+      /* a descriptor someone else mounted would be closed under them by the dismount below */
+      if (fileio_is_volume_exist (arv_name) && fileio_find_volume_descriptor_with_label (arv_name) == NULL_VOLDES)
+	{
+	  vdes = fileio_mount (thread_p, log_Db_fullname, arv_name, LOG_DBLOG_ARCHIVE_VOLID, false, false);
+	  if (vdes != NULL_VOLDES)
+	    {
+	      if (fileio_read (thread_p, vdes, hdr_pgptr, 0, LOG_PAGESIZE) != NULL)
+		{
+		  fpageid = ((LOG_ARV_HEADER *) hdr_pgptr->area)->fpageid;
+		  npages = ((LOG_ARV_HEADER *) hdr_pgptr->area)->npages;
+		}
+	      fileio_dismount (thread_p, vdes);
+	    }
+	}
+    }
+  LOG_ARCHIVE_CS_EXIT (thread_p);
+
+  /* the first pages may only carry the end of a record that began in the previous volume */
+  for (pageid = fpageid; pageid != NULL_PAGEID && pageid < fpageid + npages; pageid++)
+    {
+      if (logpb_fetch_from_archive (thread_p, pageid, log_pgptr, NULL, NULL, false) == NULL)
+	{
+	  break;
+	}
+      if (log_pgptr->hdr.offset != NULL_OFFSET)
+	{
+	  first_lsa->pageid = pageid;
+	  first_lsa->offset = log_pgptr->hdr.offset;
+	  break;
+	}
+    }
+  LOG_CS_EXIT (thread_p);
+
+  er_clear ();
+  return LSA_ISNULL (first_lsa) ? ER_FAILED : NO_ERROR;
+}
+
+int
+cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
+{
+  LOG_LSA kept_from = LSA_INITIALIZER;
+
+  /* After a restart nothing tells what was pending at lsa, but the active log header still names the archive the
+   * last session kept, which holds every log pending there. Read the logs again from the start of that archive and
+   * keep it until they are known. Only a client resuming from a position it stored comes back to that history; a
+   * position found by time has no history kept for it, so it moves the kept archive like any new start. A DML just
+   * after such a position may still refer to an RVOOS_INSERT logged before it, whose value then comes from the OOS
+   * file if that log is gone. */
+  if (resumes && LSA_ISNULL (&cdc_Gl.resume_lsa) && LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr)
+      && cdc_first_lsa_of_archive (thread_get_thread_entry_info (), LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr),
+				   &kept_from) == NO_ERROR && LSA_LT (&kept_from, lsa))
+    {
+      LSA_COPY (&cdc_Gl.resume_lsa, lsa);
+      LSA_COPY (&cdc_Gl.resume_keep_lsa, &kept_from);
+    }
+
+  /* Resuming from the end or the start of the last bundle handed out, the producer can learn again which logs before
+   * lsa a later DML may be read from: they all lie after the keep_lsa of that position. */
+  const LOG_LSA keep_lsa = cdc_keep_lsa_of (lsa);
+
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_COPY (&cdc_Gl.producer.next_extraction_lsa, lsa);
+  LSA_COPY (&cdc_Gl.producer.pending_rebuild_to_lsa, lsa);
+  if (LSA_LT (&keep_lsa, lsa))
+    {
+      LSA_COPY (&cdc_Gl.producer.pending_rebuild_from_lsa, &keep_lsa);
+    }
+  else
+    {
+      LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
+    }
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
   LSA_COPY (&cdc_Gl.consumer.next_lsa, lsa);
@@ -16874,6 +18217,10 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   cdc_update_arv_num_to_keep (thread_p, start_lsa);	/* also advances cdc_Gl.arv_keep_lsa */
 
+  /* taken before resume_lsa moves to the end of this bundle */
+  cdc_Gl.last_bundle_keep_lsa = cdc_keep_lsa_of (start_lsa);
+  LSA_COPY (&cdc_Gl.last_bundle_start_lsa, start_lsa);
+
   LSA_COPY (&cdc_Gl.consumer.start_lsa, start_lsa);	/* stores start lsa to consume */
   log_infos = cdc_Gl.consumer.log_info;
   memset (log_infos, 0, cdc_Gl.consumer.log_info_size);
@@ -16913,6 +18260,8 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
 	  LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &consume->next_lsa);
 	  LSA_COPY (start_lsa, &consume->next_lsa);
+	  LSA_COPY (&cdc_Gl.resume_lsa, &consume->next_lsa);
+	  LSA_COPY (&cdc_Gl.resume_keep_lsa, &consume->keep_lsa);
 
 	  cdc_Gl.consumer.consumed_queue_size += consume->length;
 
@@ -16930,8 +18279,8 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
       end = (int) time (NULL);
       if ((end - begin) >= cdc_Gl.consumer.extraction_timeout)
 	{
-	  cdc_log ("cdc_make_loginfo : finished extraction due to extraction timeout (%lld / %lld)", end - begin,
-		   cdc_Gl.consumer.extraction_timeout);
+	  cdc_log ("cdc_make_loginfo : finished extraction due to extraction timeout (%lld / %d)",
+		   (long long) (end - begin), cdc_Gl.consumer.extraction_timeout);
 	  goto end;
 	}
     }
@@ -16985,6 +18334,10 @@ cdc_initialize ()
   LSA_SET_NULL (&cdc_Gl.first_loginfo_queue_lsa);
   LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_start_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_keep_lsa);
 
   cdc_Gl.producer.temp_logbuf[0].log_page_p =
     (LOG_PAGE *) PTR_ALIGN (cdc_Gl.producer.temp_logbuf[0].log_page, MAX_ALIGNMENT);
@@ -17084,6 +18437,8 @@ cdc_cleanup (THREAD_ENTRY * thread_p)
 
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_to_lsa);
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
   /*communication buffer from server to client initialization */
@@ -17158,6 +18513,8 @@ cdc_finalize ()
 
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_to_lsa);
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
   LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);

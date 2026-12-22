@@ -82,6 +82,9 @@ extern "C"
     SHARD_U_TYPE_USHORT = 26,
     SHARD_U_TYPE_UINT = 27,
     SHARD_U_TYPE_UBIGINT = 28,
+    /* after JSON, as in broker_cas_cci.h */
+    SHARD_U_TYPE_BFILE = 35,
+    SHARD_U_TYPE_CFILE = 36,
 
     SHARD_U_TYPE_LAST = SHARD_U_TYPE_UBIGINT
   } T_SHARD_U_TYPE;
