@@ -989,8 +989,6 @@ static const char *qexec_schema_get_type_name_from_id (DB_TYPE id);
 static int qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result);
 static int qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_cte (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
-static int qexec_run_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
-						bool * ran_in_place);
 
 #if defined(SERVER_MODE)
 #if defined (ENABLE_UNUSED_FUNCTION)
@@ -30784,19 +30782,22 @@ qexec_execute_cte (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_
   /* first the non recursive part from the CTE shall be executed */
   if (IS_XASL_INITIAL_STATUS (non_recursive_part->status))
     {
-      bool ran_in_place = false;
+      int error;
 
-      if (non_recursive_part->sub_xasl_id == NULL
-	  || (qexec_run_subquery_for_result_cache (thread_p, non_recursive_part, xasl_state, &ran_in_place)
-	      != NO_ERROR))
+      /* without a cached result for this snapshot, the result cache function runs the part itself (CBRD-29020) */
+      if (non_recursive_part->sub_xasl_id != NULL)
 	{
-	  /* run it here when the cache gave nothing, but not again after a run in place failed: the rows that run
-	   * wrote stay in the list file (CBRD-29020) */
-	  if (ran_in_place || qexec_execute_mainblock (thread_p, non_recursive_part, xasl_state, NULL) != NO_ERROR)
-	    {
-	      qexec_failure_line (__LINE__, xasl_state);
-	      GOTO_EXIT_ON_ERROR;
-	    }
+	  error = qexec_execute_subquery_for_result_cache (thread_p, non_recursive_part, xasl_state);
+	}
+      else
+	{
+	  error = qexec_execute_mainblock (thread_p, non_recursive_part, xasl_state, NULL);
+	}
+
+      if (error != NO_ERROR)
+	{
+	  qexec_failure_line (__LINE__, xasl_state);
+	  GOTO_EXIT_ON_ERROR;
 	}
     }
   else
@@ -43090,26 +43091,15 @@ qexec_locate_agg_hentry_in_list (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstat
   return (context->part_scan_code == S_ERROR ? ER_FAILED : NO_ERROR);
 }
 
-int
-qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
-{
-  bool ran_in_place;
-
-  return qexec_run_subquery_for_result_cache (thread_p, xasl, xasl_state, &ran_in_place);
-}
-
 /*
- * qexec_run_subquery_for_result_cache () - read the cached result of a subquery, or run it here when the cache has
- *					    no result for this snapshot
+ * qexec_execute_subquery_for_result_cache () - read the cached result of a subquery, or run it here when the cache
+ *						has no result for this snapshot
  *   return: NO_ERROR or an error code
  *   xasl(in) : the subquery (with sub_xasl_id)
  *   xasl_state(in) : XASL state
- *   ran_in_place(out) : true when the subquery was run here: on an error, the rows it wrote may be in its list file,
- *			 so the caller must not run it again
  */
-static int
-qexec_run_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
-				     bool * ran_in_place)
+int
+qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
   assert (xasl != NULL);
   assert (xasl->sub_xasl_id != NULL);
@@ -43123,7 +43113,6 @@ qexec_run_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, 
   XASL_CACHE_ENTRY *ent = NULL;	/* xasl for cached query */
   QFILE_LIST_CACHE_ENTRY *list_cache_entry_p;
 
-  *ran_in_place = false;
   /* a hit sets it: the trace then shows the cached result in place of the scans (a clone keeps it from its last run) */
   xasl->sub_cache_ref_count = 0;
 
@@ -43186,16 +43175,15 @@ qexec_run_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, 
       xcache_unfix (thread_p, ent);
     }
 
-  if (list_id == NULL && ent != NULL)
+  if (list_id == NULL)
     {
       /* CBRD-29020: no result for this snapshot: the store of the client's run was refused, or the lookup is, while
        * a transaction older than a commit to a class of the subquery is active (qfile_is_list_cache_older_than_change
        * ()), or a commit removed the entry since, or this transaction changed a class of the subquery (the client
-       * neither stores nor reads a result then). This XASL holds the whole subquery, so run it here, as the plan
-       * without the cache would. Failing with ER_QPROC_RESULT_CACHE_INVALID made the client compile the statement
-       * again without the subquery cache, and that plan took the place of this one in the XASL cache for every
-       * session, after the older transaction ended too */
-      *ran_in_place = true;
+       * neither stores nor reads a result then), or the XASL cache entry of the subquery is gone. This XASL holds the
+       * whole subquery and does not need that entry, so run it here, as the plan without the cache would. Failing
+       * with ER_QPROC_RESULT_CACHE_INVALID made the client compile the statement again without the subquery cache,
+       * and that plan took the place of this one in the XASL cache for every session */
       int error = qexec_execute_mainblock (thread_p, xasl, xasl_state, NULL);
       if (error == NO_ERROR && xasl->single_tuple != NULL)
 	{
@@ -43204,14 +43192,6 @@ qexec_run_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, 
 	  qexec_clear_db_val_list (xasl->single_tuple->valp);
 	}
       return error;
-    }
-
-  if (list_id == NULL)
-    {
-      xasl->status = XASL_FAILURE;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_RESULT_CACHE_INVALID, 0);
-
-      return ER_FAILED;
     }
 
   if (qfile_copy_list_id (xasl->list_id, list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)

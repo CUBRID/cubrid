@@ -3961,16 +3961,14 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
       /* a session the statement cache handed out runs as a new compilation would: its XASL may have left the cache
        * since its last execution. So may that of a statement executed before: the recompile threshold removes all
        * entries of a query that has plan variants (bind_variant.h), and a driver that does not pool statements would
-       * report the error. The entry the retry prepares may be removed as well before it runs, hence the loop.
-       * The XASL of its cached subquery may have left the cache too (ER_QPROC_RESULT_CACHE_INVALID): the statement is
-       * compiled again without the subquery cache. The error comes before the statement changes any row (a cached
-       * result refused for the snapshot is no error: the server runs the subquery itself, CBRD-29020).
-       * A statement reaches here prepared (compiled above when it was not) or executed before, so the stage needs no
-       * check */
+       * report the error. The entry the retry prepares may be removed as well before it runs, hence the loop */
       for (int retries = 0;
 	   retries < MAX_XASL_RETRIES
-	   && (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
-	       || err == ER_QPROC_RESULT_CACHE_INVALID); retries++)
+	   && (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
+		 || err == ER_QPROC_RESULT_CACHE_INVALID)
+		&& (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
+	       || ((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE)
+		   && session->stage[stmt_ndx] == StatementExecutedStage)); retries++)
 	{
 	  /* the result-cache retry forces this one compile only (see below) */
 	  unsigned int save_recompile = statement->flag.recompile;
