@@ -3958,7 +3958,7 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
     }
 
   memoize_stats = xasl_p->memoize_stats;
-  if (xasl_p->memoize_storage)
+  if (xasl_p->memoize_storage && xasl_p->memoize_storage->hit > memoize_stats.hit)
     {
       memoize_get_stats (xasl_p->memoize_storage, &memoize_stats);
     }
@@ -5168,7 +5168,7 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
     }
 
   memoize_stats = xasl_p->memoize_stats;
-  if (xasl_p->memoize_storage)
+  if (xasl_p->memoize_storage && xasl_p->memoize_storage->hit > memoize_stats.hit)
     {
       memoize_get_stats (xasl_p->memoize_storage, &memoize_stats);
     }

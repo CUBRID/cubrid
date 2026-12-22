@@ -166,7 +166,9 @@ extern "C" {
   /* Each partition a clone scanned goes to the main thread's partition of the same class; both lists are in the order of
    * pos. A block that only the workers ran (a correlated derived table) has no list in the main thread: it gets a copy,
    * never the clone's list, which the worker frees. The copy is a pruned list like any other: from malloc (), freed with
-   * the main thread's spec (qexec_clear_access_spec_list ()), and scanned if the main thread runs the block later. */
+   * the main thread's spec (qexec_clear_access_spec_list ()), and scanned if the main thread runs the block later. So only
+   * with trace on that run skips qexec_prune_spec (). It may: the list depends on no outer row value, and the worker
+   * locked the partitions for the same transaction. */
   static void xasl_merge_partitions (ACCESS_SPEC_TYPE *dst, const ACCESS_SPEC_TYPE *src)
   {
     const PARTITION_SPEC_TYPE *src_part;
@@ -507,9 +509,9 @@ extern "C" {
       if (dst_node->spec_list != nullptr && dst_node->spec_list->s_id.status == S_CLOSED)
 	{
 	  /* An inner of a block that runs once per outer row, which the main thread is not in: each run has a storage of
-	   * its own, so show one run, the one with the most hits. A clone without a storage may not have run the block. */
-	  if (dst_node->memoize_storage == nullptr && src_node->memoize_storage != nullptr
-	      && src_node->memoize_storage->hit > dst_node->memoize_stats.hit)
+	   * its own, so show one run, the one with the most hits. The main thread's own last run is still in its storage,
+	   * and the trace compares the two. A clone without a storage may not have run the block. */
+	  if (src_node->memoize_storage != nullptr && src_node->memoize_storage->hit > dst_node->memoize_stats.hit)
 	    {
 	      memoize_get_stats (src_node->memoize_storage, &dst_node->memoize_stats);
 	    }

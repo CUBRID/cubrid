@@ -1594,7 +1594,7 @@ struct xasl_node
   ANALYTIC_STATS *analytic_stats;
   XASL_STATS xasl_stats;
   FUNC_STATS func_stats;
-  MEMOIZE_STATS memoize_stats;	/* one run of a block that only parallel workers ran (xasl_merge_stats ()) */
+  MEMOIZE_STATS memoize_stats;	/* the parallel workers' run with the most hits (xasl_merge_stats ()) */
 
   TOPN_TUPLES *topn_items;	/* top-n tuples for orderby limit */
 
