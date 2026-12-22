@@ -516,8 +516,8 @@ net_server_init (void)
   req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_SHA1_PLANS];
+  /* not DBA only: a client drops its own one-shot plan with it; the function checks the user */
   req_p->processing_function = sqmgr_drop_query_plans_by_sha1;
-  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_GET_STMT_INFO];
   req_p->action_attribute = IN_TRANSACTION;

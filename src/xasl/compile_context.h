@@ -51,4 +51,9 @@ struct compile_context
   bool recompile_xasl;
   SHA1Hash sha1;
 };
+
+/* start of the hash text of a plan cached for one execution (query_set_one_shot_plan_key ()), with the transaction
+ * index of its client: the server lets a user other than DBA drop only such a plan of the same index */
+#define LOB_ONE_SHOT_PLAN_KEY_FORMAT "LOB one-shot DML %d "
+
 #endif // _COMPILE_CONTEXT_H_

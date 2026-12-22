@@ -13820,6 +13820,19 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
       return ER_GENERIC_ERROR;
     }
 
+#if defined(CS_MODE)
+  if (statement->info.insert.spec->info.spec.remote_server_name == NULL)
+    {
+      /* a statement that was not prepared still has its LOB file sources: stream them from this client, as a prepared
+       * one does. Left in the XASL, the server would open the path on its own host. */
+      error = do_prepare_internal_lob_insert_values (parser, statement, true);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+#endif /* CS_MODE */
+
   /* mark the beginning of another level of xasl packing */
   pt_enter_packing_buf ();
 

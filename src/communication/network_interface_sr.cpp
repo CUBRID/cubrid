@@ -7629,7 +7629,19 @@ sqmgr_drop_query_plans_by_sha1 (THREAD_ENTRY *thread_p, unsigned int rid, char *
   or_unpack_string_nocopy (request, &sha1);
 
   /* call the server routine of query drop plan */
-  status = xqmgr_drop_query_plans_by_sha1 (thread_p, sha1);
+  if (logtb_am_i_dba_client (thread_p))
+    {
+      status = xqmgr_drop_query_plans_by_sha1 (thread_p, sha1);
+    }
+  else
+    {
+      /* a user other than DBA drops only the plan its own client cached for one execution */
+      if (sha1 != NULL)
+	{
+	  xcache_remove_one_shot_by_sha1 (thread_p, sha1);
+	}
+      status = NO_ERROR;
+    }
   if (status != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);

@@ -355,6 +355,15 @@ static INT64 xcache_stat_get (size_t offset);
 static INT32 xcache_entry_get_one_clonesize (XASL_CACHE_ENTRY * xcache_entry);
 static bool xcache_entry_is_related_to_oid (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
 static bool xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
+
+/* argument of xcache_entry_is_one_shot_of_client () */
+typedef struct xcache_one_shot_plan XCACHE_ONE_SHOT_PLAN;
+struct xcache_one_shot_plan
+{
+  const char *key_head;		/* start of the hash text of the one-shot plans of the client */
+  const char *sha1;		/* sha1 string of the plan */
+};
+static bool xcache_entry_is_one_shot_of_client (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
 static XCACHE_CLEANUP_REASON xcache_need_cleanup (void);
 
 /*
@@ -2553,6 +2562,41 @@ xcache_remove_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1)
 
   /* without such an entry, the sha1 may still be that of a base entry that left the cache before its variants */
   xcache_invalidate_entries (thread_p, xcache_entry_is_of_query_sha1, found ? sha1_query : sha1);
+}
+
+/*
+ * xcache_entry_is_one_shot_of_client () - Is XASL cache entry the one-shot plan with the sha1 that this client cached.
+ *
+ * return	     : True if it is, false otherwise.
+ * xcache_entry (in) : XASL cache entry.
+ * arg (in)	     : XCACHE_ONE_SHOT_PLAN.
+ */
+static bool
+xcache_entry_is_one_shot_of_client (XASL_CACHE_ENTRY * xcache_entry, const void *arg)
+{
+  const XCACHE_ONE_SHOT_PLAN *plan = (const XCACHE_ONE_SHOT_PLAN *) arg;
+
+  return xcache_entry->sql_info.sql_hash_text != NULL
+    && strncmp (xcache_entry->sql_info.sql_hash_text, plan->key_head, strlen (plan->key_head)) == 0
+    && xcache_entry_is_related_to_sha1 (xcache_entry, plan->sha1);
+}
+
+/*
+ * xcache_remove_one_shot_by_sha1 () - Remove the plan with the sha1 if it is a one-shot plan of the transaction index
+ *   of this client (query_set_one_shot_plan_key ()); any other plan stays.
+ *
+ * return	 : Void.
+ * thread_p (in) : Thread entry.
+ * sha1 (in)	 : sha1 string of the plan.
+ */
+void
+xcache_remove_one_shot_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1)
+{
+  char key_head[64];
+  XCACHE_ONE_SHOT_PLAN plan = { key_head, sha1 };
+
+  snprintf (key_head, sizeof (key_head), LOB_ONE_SHOT_PLAN_KEY_FORMAT, thread_p->tran_index);
+  xcache_invalidate_entries (thread_p, xcache_entry_is_one_shot_of_client, &plan);
 }
 
 /*
