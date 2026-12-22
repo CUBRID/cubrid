@@ -1591,7 +1591,27 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1444 Writeset key construction failed: %1$s.
 
-1445 Last Error
+1445 No prepared transaction branch matches %1$s.
+
+1446 %1$d prepared transaction branches match XID %2$s. Specify the branch with its transaction index (-i).
+
+1447 Heuristic %1$s of the prepared transaction branch XID %2$s (transaction index %3$d), decided by the DBA.
+
+1448 The %1$s decision for the transaction branch XID %2$s conflicts with the heuristic %3$s decided on this database. Check the data of the global transaction, then remove the heuristic record with cubrid killtran --forget.
+
+1449 Nothing to forget matches %1$s.
+
+1450 The %1$s decision for GTRID %2$d, BQUAL %3$d is being delivered now. Try again.
+
+1451 Forgot %1$s, as the DBA requested.
+
+1452 The prepared transaction branch %1$s (transaction index %2$d) is in use by a client. Try again after the client disconnects, or disconnect it with cubrid killtran -i and that transaction index.
+
+1453 %1$d undelivered decisions match %2$s, and none of them is queued. Restart the server so that recovery queues them, then forget them again.
+
+1454 Cannot define class %1$s because its fixed-length columns alone make every record at least %2$d bytes, which exceeds the maximum record size (%3$d bytes). A record must fit in one page, and fixed-length columns take their full size even when NULL and cannot move to out-of-row storage (OOS). Reduce the size or number of fixed-length columns.
+
+1455 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

@@ -107,6 +107,7 @@ static void regu_ptr_list_free (REGU_PTR_LIST list);
 static REGU_PTR_LIST regu_ptr_list_add_regu (REGU_VARIABLE * var_p, REGU_PTR_LIST list);
 
 static bool qo_check_seg_belongs_to_range_term (QO_PLAN * subplan, QO_ENV * env, int seg_idx);
+static bool qo_is_index_null_ordering (PT_NODE * sort_spec);
 static int qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orderby_sort_list,
 						    QO_PLAN * plan, bool * is_valid, int *first_col_idx_pos,
 						    bool * reverse);
@@ -2617,7 +2618,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 			left = pt_eq_right_part (pt_expr);
 		      }
 
-		    if (!pt_is_name_node (left))
+		    if (!pt_is_name_node (pt_get_end_path_node (left)))
 		      {
 			/* append to the expr list */
 			left_elist = parser_append_node (pt_point (parser, left), left_elist);
@@ -2629,7 +2630,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 			bitset_union (&plan_segs, &(QO_TERM_SEGS (term)));
 		      }
 
-		    if (!pt_is_name_node (rght))
+		    if (!pt_is_name_node (pt_get_end_path_node (rght)))
 		      {
 			/* append to the expr list */
 			rght_elist = parser_append_node (pt_point (parser, rght), rght_elist);
@@ -4331,10 +4332,16 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
   index_infop->nterms = nterms;
   index_infop->term_exprs = (PT_NODE **) malloc (nterms * sizeof (PT_NODE *));
   index_infop->multi_col_pos = (int *) malloc (nterms * sizeof (int));
-  if (index_infop->term_exprs == NULL)
+  if (index_infop->term_exprs == NULL || index_infop->multi_col_pos == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nterms * sizeof (PT_NODE *));
       goto error;
+    }
+
+  for (i = 0; i < nterms; i++)
+    {
+      index_infop->term_exprs[i] = NULL;
+      index_infop->multi_col_pos[i] = -1;
     }
 
   if (qo_is_index_iss_scan (plan))
@@ -4426,6 +4433,13 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
 	    }
 	}
     }
+
+#if !defined (NDEBUG)
+  for (i = qo_is_index_iss_scan (plan) ? 1 : 0; i < nterms; i++)
+    {
+      assert (index_infop->term_exprs[i] != NULL);
+    }
+#endif
 
   bitset_delset (&multi_col_segs);
   bitset_delset (&multi_col_range_segs);
@@ -5255,7 +5269,29 @@ exit:
  *	   clause).
  *	 - column ordering should either match in both order by clause and
  *	   index, or should all be reversed.
+ *	 - NULL ordering of every order by column should be the one the index
+ *	   run gives (NULLs first for ASC, NULLs last for DESC).
  */
+/*
+ * qo_is_index_null_ordering () - check that a sort column wants its NULLs where an index run in its direction puts them
+ *
+ * return    : true if the NULL ordering of sort_spec is the one an index run in its direction gives
+ * sort_spec (in) : PT_SORT_SPEC of an ORDER BY column
+ *
+ * NOTE: An ascending index run returns NULLs first and a descending run returns them last, so ASC NULLS LAST and
+ *	 DESC NULLS FIRST cannot be read in order from the index.
+ */
+static bool
+qo_is_index_null_ordering (PT_NODE * sort_spec)
+{
+  if (sort_spec->info.sort_spec.asc_or_desc == PT_DESC)
+    {
+      return pt_to_null_ordering (sort_spec) == S_NULLS_LAST;
+    }
+
+  return pt_to_null_ordering (sort_spec) == S_NULLS_FIRST;
+}
+
 static int
 qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orderby_sort_list, QO_PLAN * plan,
 					 bool * is_valid, int *first_col_idx_pos, bool * reverse)
@@ -5330,6 +5366,10 @@ qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orde
 	      /* order in index does not match order in order by clause, but reversed index may work */
 	      *reverse = true;
 	    }
+	  if (!qo_is_index_null_ordering (orderby_sort_column))
+	    {
+	      return NO_ERROR;
+	    }
 	  break;
 	}
     }
@@ -5374,6 +5414,10 @@ qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orde
 	{
 	  /* normally, key_type->is_desc must match sort order == PT_DESC, if reversed, !key_type->is_desc must match
 	   * instead. */
+	  return NO_ERROR;
+	}
+      if (!qo_is_index_null_ordering (orderby_sort_column))
+	{
 	  return NO_ERROR;
 	}
       orderby_node = save_next;
