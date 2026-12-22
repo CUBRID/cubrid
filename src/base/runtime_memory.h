@@ -117,12 +117,14 @@ rtmem_heap_id_to_qctx (UINTPTR heap_id)
  * takes small extents from a pool that all arenas share. A free of its memory does nothing.
  */
 typedef struct rtmem_arena rtmem_arena_t;
+#define RTMEM_POOL_MIN_KEEP_BYTES ((size_t) 4U * 1024U * 1024U)	/* also without a plan cache: streams come and go */
 extern void rtmem_set_pool_limit (size_t limit_bytes);
 extern rtmem_arena_t *rtmem_arena_create (size_t expected_bytes);
 extern void *rtmem_arena_alloc (rtmem_arena_t * arena, size_t size, size_t align);
 extern void rtmem_arena_close (rtmem_arena_t * arena);
 extern void rtmem_arena_destroy (rtmem_arena_t * arena);
 extern size_t rtmem_arena_get_held_bytes (const rtmem_arena_t * arena);
+extern size_t rtmem_arena_get_block_bytes (size_t size);
 
 static inline bool
 rtmem_is_arena_heap_id (UINTPTR heap_id)

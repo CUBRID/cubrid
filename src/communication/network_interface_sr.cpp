@@ -6205,10 +6205,17 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	    }
 	  return;
 	}
-      stream.buffer = (char *) malloc (stream.buffer_size);
-      memcpy (stream.buffer, buffer, stream.buffer_size);
-
+      stream.buffer = xcache_alloc_stream (stream.buffer_size);
+      if (stream.buffer != NULL)
+	{
+	  memcpy (stream.buffer, buffer, stream.buffer_size);
+	}
       thread_p->release_packet (buffer);
+      if (stream.buffer == NULL)
+	{
+	  css_send_abort_to_client (thread_p->conn_entry, rid);
+	  return;
+	}
     }
 
   /* call the server routine of query prepare */
@@ -6226,7 +6233,8 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   error = xqmgr_prepare_query (thread_p, &context, &stream);
   if (stream.buffer)
     {
-      free_and_init (stream.buffer);
+      xcache_free_stream (stream.buffer);
+      stream.buffer = NULL;
     }
   if (error != NO_ERROR)
     {

@@ -4127,7 +4127,7 @@ static struct alignas (64) rtmem_pool
   uint32_t n_segs;
   uint32_t n_free;		/* free units */
   size_t keep_bytes;		/* an empty segment goes back to the system only when the pool is larger */
-} g_pool = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0 };	/* *INDENT-ON* */
+} g_pool = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, RTMEM_POOL_MIN_KEEP_BYTES };	/* *INDENT-ON* */
 
 static rtmem_pool_seg_t g_pool_segs[RTMEM_POOL_MAX_SEGS];
 static rtmem_pool_index_t g_pool_index[RTMEM_POOL_CLASSES];
@@ -4658,6 +4658,15 @@ rtmem_arena_close (rtmem_arena_t * arena)
   arena->spare = NULL;
   arena->held += arena->n_units * RTMEM_POOL_UNIT_BYTES + arena->own_bytes;
   rtmem_add_untunable (NULL, (int64_t) arena->held, 0);
+}
+
+/* What an arena of one block of this size holds. */
+size_t
+rtmem_arena_get_block_bytes (size_t size)
+{
+  size = rtmem_align_up (size, 8);
+  return (rtmem_arena_units (size) <= RTMEM_POOL_SEG_UNITS) ? rtmem_arena_units (size) * RTMEM_POOL_UNIT_BYTES
+    : rtmem_align_up (size + sizeof (rtmem_run_t) + sizeof (rtmem_own_map_t), RTMEM_GRANULE_SIZE);
 }
 
 /* What the arena took: whole units and mappings, their unused ends included. */

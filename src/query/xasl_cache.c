@@ -349,6 +349,8 @@ static void xcache_invalidate_entries (THREAD_ENTRY * thread_p,
 static INT32 xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry);
 static INT32 xcache_entry_get_clonesize (XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_entry_add_mem_size (XASL_CACHE_ENTRY * xcache_entry, INT32 size);
+static void xcache_free_deleted_stream (XASL_CACHE_ENTRY * xcache_entry);
+static INT32 xcache_get_stream_memory (const XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_entry_sub_mem_size (XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_stat_entry_deleted (THREAD_ENTRY * thread_p, bool at_cleanup);
 static void xcache_stats_slots_alloc (void);
@@ -384,15 +386,16 @@ xcache_initialize (THREAD_ENTRY * thread_p)
   xcache_Memory_usage_cache = 0;
   xcache_Memory_usage_clone = 0;
   xcache_Max_plan_size = xcache_Hard_limit / 4;
-#if defined (SERVER_MODE)
-  rtmem_set_pool_limit (xcache_Hard_limit > 0 ? xcache_Hard_limit : 0);
-#endif /* SERVER_MODE */
 
   if (xcache_Soft_capacity <= 0)
     {
       xcache_log ("disabled.\n");
       return NO_ERROR;
     }
+
+#if defined (SERVER_MODE)
+  rtmem_set_pool_limit (MAX ((size_t) xcache_Hard_limit, RTMEM_POOL_MIN_KEEP_BYTES));
+#endif /* SERVER_MODE */
 
   xcache_Max_clones = prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_CLONES);
   const int freelist_block_count = 2;
@@ -716,6 +719,74 @@ xcache_entry_init (void *entry)
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
+/* In front of a stream in the plan pool. */
+struct alignas (16) xcache_stream_head
+{
+  rtmem_arena_t *arena;
+};
+#endif /* SERVER_MODE */
+
+/*
+ * xcache_alloc_stream () - memory for an XASL stream that may stay in the cache: on the server it is of the plan pool
+ */
+char *
+xcache_alloc_stream (int size)
+{
+#if defined (SERVER_MODE)
+  rtmem_arena_t *arena = rtmem_arena_create (size + sizeof (xcache_stream_head));
+  if (arena == NULL)
+    {
+      return NULL;
+    }
+  xcache_stream_head *head = (xcache_stream_head *) rtmem_arena_alloc (arena, size + sizeof (xcache_stream_head), 16);
+  if (head == NULL)
+    {
+      rtmem_arena_destroy (arena);
+      return NULL;
+    }
+  rtmem_arena_close (arena);
+  head->arena = arena;
+  return (char *) (head + 1);
+#else /* !SERVER_MODE */
+  char *buffer = (char *) malloc (size);
+  if (buffer == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
+    }
+  return buffer;
+#endif /* !SERVER_MODE */
+}
+
+void
+xcache_free_stream (char *buffer)
+{
+#if defined (SERVER_MODE)
+  if (buffer != NULL)
+    {
+      rtmem_arena_destroy (((xcache_stream_head *) buffer - 1)->arena);
+    }
+#else /* !SERVER_MODE */
+  free (buffer);
+#endif /* !SERVER_MODE */
+}
+
+/*
+ * xcache_free_deleted_stream () - give back the stream of an entry only this thread can delete, before the entry leaves
+ *				   the hash: the hash frees what a thread deleted last at the thread's next delete
+ *
+ * Note: who has not fixed the entry may read its key, its texts and its related objects until the hash frees it, but
+ *	 never the stream.
+ */
+static void
+xcache_free_deleted_stream (XASL_CACHE_ENTRY * xcache_entry)
+{
+  char *buffer = xcache_entry->stream.buffer;
+
+  xcache_entry->stream.buffer = NULL;
+  xcache_free_stream (buffer);
+}
+
 /*
  * xcache_entry_add_mem_size () - Add bytes to this entry's memory size and to the global cache memory counter.
  *
@@ -830,7 +901,8 @@ xcache_entry_uninit (void *entry)
 	}
       if (xcache_entry->stream.buffer != NULL)
 	{
-	  free_and_init (xcache_entry->stream.buffer);
+	  xcache_free_stream (xcache_entry->stream.buffer);
+	  xcache_entry->stream.buffer = NULL;
 	}
     }
   else
@@ -1604,6 +1676,7 @@ xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
 	  xcache_clone_decache (thread_p, &xcache_entry->cache_clones[--xcache_entry->n_cache_clones], xcache_entry);
 	}
       (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+      xcache_free_deleted_stream (xcache_entry);
 
       /* need to clear list-cache first */
       if (xcache_entry->list_ht_no >= 0)
@@ -1687,7 +1760,12 @@ xcache_entry_mark_deleted (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_en
   (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
 
   /* The entry can be deleted if the only fixer is this transaction. */
-  return (new_cache_flag == XCACHE_ENTRY_DELETED_BY_ME);
+  if (new_cache_flag == XCACHE_ENTRY_DELETED_BY_ME)
+    {
+      xcache_free_deleted_stream (xcache_entry);
+      return true;
+    }
+  return false;
 }
 
 /*
@@ -2126,7 +2204,8 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	{
 	  free (sql_hash_text);
 	}
-      free_and_init (stream->buffer);
+      xcache_free_stream (stream->buffer);
+      stream->buffer = NULL;
     }
   else
     {
@@ -2322,6 +2401,17 @@ xcache_invalidate_entries (THREAD_ENTRY * thread_p, bool (*invalidate_check) (XA
 #undef XCACHE_DELETE_XIDS_SIZE
 }
 
+/* What the stream takes; computed from its size, for the stream of a deleted entry may be gone. */
+static INT32
+xcache_get_stream_memory (const XASL_CACHE_ENTRY * xcache_entry)
+{
+#if defined (SERVER_MODE)
+  return (INT32) rtmem_arena_get_block_bytes (xcache_entry->stream.buffer_size + sizeof (xcache_stream_head));
+#else /* !SERVER_MODE */
+  return xcache_entry->stream.buffer_size;
+#endif /* !SERVER_MODE */
+}
+
 /*
  * xcache_entry_get_entrysize () - Get the size of the XASL cache entry.
  *
@@ -2339,7 +2429,7 @@ xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry)
   /* xasl stream size */
   entry_size += sizeof (XASL_ID);
   entry_size += sizeof (XASL_NODE_HEADER);
-  entry_size += xcache_entry->stream.buffer_size;
+  entry_size += xcache_get_stream_memory (xcache_entry);
   /* sql info size */
   if (xcache_entry->sql_info.sql_hash_text)
     {
@@ -3177,6 +3267,7 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
 				    xcache_entry);
 	    }
 	  (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+	  xcache_free_deleted_stream (xcache_entry);
 
 	  /* need to clear list-cache first */
 	  if (xcache_entry->list_ht_no >= 0)
