@@ -351,8 +351,6 @@ static int logpb_remove_archive_logs_internal (THREAD_ENTRY * thread_p, int firs
 static void logpb_append_archives_removed_to_log_info (int first, int last, const char *info_reason);
 static int logpb_verify_length (const char *db_fullname, const char *log_path, const char *log_prefix);
 static bool logpb_write_volume_info_entry (FILE * volinfo_fp, VOLID volid, const char *vol_fullname);
-static void logpb_add_volume_to_renamed_info (const char *to_db_fullname, VOLID new_volid, const char *new_volfullname,
-					      DISK_VOLPURPOSE new_volpurpose, bool * is_volinfo_written);
 static int logpb_backup_for_volume (THREAD_ENTRY * thread_p, VOLID volid, LOG_LSA * chkpt_lsa,
 				    FILEIO_BACKUP_SESSION * session, bool only_updated);
 static int logpb_update_backup_volume_info (const char *bkupinfo_file_name);
@@ -5085,6 +5083,39 @@ logpb_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volf
     }
 
   return new_volid;
+}
+
+/*
+ * logpb_try_add_volume - Add a new volume entry to the volume information, for a caller that goes on after a failure
+ *
+ * return: nothing
+ *
+ *   db_fullname(in): Full name of the database; NULL for the current one
+ *   new_volid(in): New volume identifier
+ *   new_volfullname(in): New volume name
+ *   new_volpurpose(in): Purpose of new volume
+ *   is_volinfo_written(in/out): Whether every entry so far is written. It becomes false at the first failure, and the
+ *                               entries after it are skipped.
+ *
+ * NOTE: The rename of a database and the recreation of its log cannot be undone half way, so a failure here does not stop
+ *       them. Its error is logged but not kept. The caller removes the file at its end if an entry is not written, so
+ *       that restart recreates it from the volume links.
+ */
+void
+logpb_try_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
+		      DISK_VOLPURPOSE new_volpurpose, bool * is_volinfo_written)
+{
+  if (!*is_volinfo_written)
+    {
+      return;
+    }
+
+  er_stack_push ();
+  if (logpb_add_volume (db_fullname, new_volid, new_volfullname, new_volpurpose) != new_volid)
+    {
+      *is_volinfo_written = false;
+    }
+  er_stack_pop ();
 }
 
 /*
@@ -11452,39 +11483,6 @@ error:
 }
 
 /*
- * logpb_add_volume_to_renamed_info - Add an entry to the volume information of the database being renamed
- *
- * return: nothing
- *
- *   to_db_fullname(in): New full name of the database
- *   new_volid(in): Volume identifier of the entry
- *   new_volfullname(in): Volume name of the entry
- *   new_volpurpose(in): Purpose of the volume
- *   is_volinfo_written(in/out): Whether every entry so far is written. It becomes false at the first failure, and the
- *                               entries after it are skipped.
- *
- * NOTE: A failure does not stop the rename, which cannot be undone half way. Its error is logged but not kept, and
- *       logpb_rename_all_volumes_files () removes the file at its end, so that restart recreates it from the volume
- *       links, which name the renamed volumes.
- */
-static void
-logpb_add_volume_to_renamed_info (const char *to_db_fullname, VOLID new_volid, const char *new_volfullname,
-				  DISK_VOLPURPOSE new_volpurpose, bool * is_volinfo_written)
-{
-  if (!*is_volinfo_written)
-    {
-      return;
-    }
-
-  er_stack_push ();
-  if (logpb_add_volume (to_db_fullname, new_volid, new_volfullname, new_volpurpose) != new_volid)
-    {
-      *is_volinfo_written = false;
-    }
-  er_stack_pop ();
-}
-
-/*
  * logpb_rename_all_volumes_files - Rename all volumes/files of the database
  *
  * return: NO_ERROR if all OK, ER status otherwise
@@ -11722,7 +11720,7 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
   fileio_unformat (thread_p, log_Name_volinfo);
   fileio_unformat (thread_p, log_Name_info);
 
-  /* A failure to write the volume information does not stop the rename: see logpb_add_volume_to_renamed_info () */
+  /* A failure to write the volume information does not stop the rename: see logpb_try_add_volume () */
   er_stack_push ();
   is_volinfo_written = (logpb_create_volume_info (to_db_fullname) == NO_ERROR);
   er_stack_pop ();
@@ -11766,12 +11764,11 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
    * information
    */
   fileio_make_backup_volume_info_name (to_volname, to_logpath, to_prefix_logname);
-  logpb_add_volume_to_renamed_info (to_db_fullname, LOG_DBLOG_BKUPINFO_VOLID, to_volname, DISK_UNKNOWN_PURPOSE,
-				    &is_volinfo_written);
+  logpb_try_add_volume (to_db_fullname, LOG_DBLOG_BKUPINFO_VOLID, to_volname, DISK_UNKNOWN_PURPOSE,
+			&is_volinfo_written);
 
   fileio_make_log_active_name (to_volname, to_logpath, to_prefix_logname);
-  logpb_add_volume_to_renamed_info (to_db_fullname, LOG_DBLOG_ACTIVE_VOLID, to_volname, DISK_UNKNOWN_PURPOSE,
-				    &is_volinfo_written);
+  logpb_try_add_volume (to_db_fullname, LOG_DBLOG_ACTIVE_VOLID, to_volname, DISK_UNKNOWN_PURPOSE, &is_volinfo_written);
 
   /*
    * Start the RENAMING all DATA VOLUMES
@@ -11861,8 +11858,7 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
 	}
 
       /* Write information about this volume in the volume information file */
-      logpb_add_volume_to_renamed_info (to_db_fullname, volid, to_volname, DB_PERMANENT_DATA_PURPOSE,
-					&is_volinfo_written);
+      logpb_try_add_volume (to_db_fullname, volid, to_volname, DB_PERMANENT_DATA_PURPOSE, &is_volinfo_written);
     }
 
   if (fromfile_paths_fp != NULL)

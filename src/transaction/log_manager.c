@@ -247,7 +247,8 @@ std::atomic<std::int64_t> log_Clock_msec = {0};
 
 static bool log_verify_dbcreation (THREAD_ENTRY * thread_p, VOLID volid, const INT64 * log_dbcreation);
 static int log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
-				const char *prefix_logname, DKNPAGES npages, INT64 * db_creation);
+				const char *prefix_logname, DKNPAGES npages, INT64 * db_creation,
+				bool * is_volinfo_written);
 static int log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 				    const char *prefix_logname, bool ismedia_crash, BO_RESTART_ARG * r_args,
 				    bool init_emergency);
@@ -883,7 +884,7 @@ log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpat
       return error_code;
     }
 
-  error_code = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, npages, &db_creation);
+  error_code = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, npages, &db_creation, NULL);
   if (error_code != NO_ERROR)
     {
       return error_code;
@@ -902,12 +903,14 @@ log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpat
  *   prefix_logname(in):
  *   npages(in):
  *   db_creation(in):
+ *   is_volinfo_written(out): NULL to fail when the volume information cannot be written, as the creation of a database
+ *                            does. Otherwise go on, and set whether every entry is written.
  *
  * NOTE:
  */
 static int
 log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath, const char *prefix_logname,
-		     DKNPAGES npages, INT64 * db_creation)
+		     DKNPAGES npages, INT64 * db_creation, bool * is_volinfo_written)
 {
   LOG_PAGE *loghdr_pgptr;	/* Pointer to log header */
   const char *catmsg;
@@ -1022,10 +1025,20 @@ log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const cha
 
   fileio_dismount (thread_p, log_Gl.append.vdes);
 
-  error_code = logpb_create_volume_info (NULL);
-  if (error_code != NO_ERROR)
+  if (is_volinfo_written != NULL)
     {
-      goto error;
+      /* The failure is logged but not kept: see logpb_try_add_volume () */
+      er_stack_push ();
+      *is_volinfo_written = (logpb_create_volume_info (NULL) == NO_ERROR);
+      er_stack_pop ();
+    }
+  else
+    {
+      error_code = logpb_create_volume_info (NULL);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
   /* Create the information file to append log info stuff to the DBA */
@@ -1037,7 +1050,13 @@ log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const cha
       catmsg = "ACTIVE: %s %d pages\n";
     }
   error_code = log_dump_log_info (log_Name_info, false, catmsg, log_Name_active, npages);
-  if (error_code == NO_ERROR || error_code == ER_LOG_MOUNT_FAIL)
+  if (is_volinfo_written != NULL)
+    {
+      logpb_try_add_volume (NULL, LOG_DBLOG_BKUPINFO_VOLID, log_Name_bkupinfo, DISK_UNKNOWN_PURPOSE,
+			    is_volinfo_written);
+      logpb_try_add_volume (NULL, LOG_DBLOG_ACTIVE_VOLID, log_Name_active, DISK_UNKNOWN_PURPOSE, is_volinfo_written);
+    }
+  else if (error_code == NO_ERROR || error_code == ER_LOG_MOUNT_FAIL)
     {
       volid1 = logpb_add_volume (NULL, LOG_DBLOG_BKUPINFO_VOLID, log_Name_bkupinfo, DISK_UNKNOWN_PURPOSE);
       if (volid1 == LOG_DBLOG_BKUPINFO_VOLID)
@@ -9707,6 +9726,7 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
   VOLID volid;
   int vdes;
   LOG_LSA init_nontemp_lsa;
+  bool is_volinfo_written = true;
   int ret = NO_ERROR;
 
   ret = disk_get_db_creation (thread_p, LOG_DBFIRST_VOLID, &db_creation);
@@ -9715,7 +9735,11 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
       return ret;
     }
 
-  ret = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, log_npages, &db_creation);
+  /* Once the new log is on disk, this function must go on to the reset of the LSAs of the data pages: they are of the old
+   * log, and recovery would skip the redo of a page whose LSA is ahead of the new log. It cannot run again either, since
+   * the new log is sane. So a failure to write the volume information does not stop it. */
+  ret =
+    log_create_internal (thread_p, db_fullname, logpath, prefix_logname, log_npages, &db_creation, &is_volinfo_written);
   if (ret != NO_ERROR)
     {
       return ret;
@@ -9781,13 +9805,19 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
        * add volume info to vinf
        */
       xdisk_get_fullname (thread_p, volid, vol_fullname);
-      logpb_add_volume (NULL, volid, vol_fullname, vol_purpose);
+      logpb_try_add_volume (NULL, volid, vol_fullname, vol_purpose, &is_volinfo_written);
 
       if (out_fp != NULL)
 	{
 	  fprintf (out_fp, "%s... done\n", vol_fullname);
 	  fflush (out_fp);
 	}
+    }
+
+  if (!is_volinfo_written)
+    {
+      /* Remove the partial volume information, so that restart recreates it from the volume links */
+      fileio_unformat (thread_p, log_Name_volinfo);
     }
 
   (void) pgbuf_flush_all (thread_p, NULL_VOLID);
