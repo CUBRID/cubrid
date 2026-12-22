@@ -1818,21 +1818,15 @@ fetch_peek_dbval_slow (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_de
 	{
 	  if (!sq_get (thread_p, SQ_CACHE_KEY_STRUCT (xasl), xasl, regu_var))
 	    {
-	      SQ_KEY *key;
 	      /* execute linked query */
 	      EXECUTE_REGU_VARIABLE_XASL (thread_p, regu_var, vd);
 	      if (CHECK_REGU_VARIABLE_XASL_STATUS (regu_var) != XASL_SUCCESS)
 		{
 		  goto exit_on_error;
 		}
-	      if ((key = sq_make_key (thread_p, xasl)) == NULL)
+	      if (sq_put (thread_p, xasl, regu_var) != NO_ERROR)
 		{
-		  XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
 		  goto exit_on_error;
-		}
-	      if (sq_put (thread_p, key, xasl, regu_var) == ER_FAILED)
-		{
-		  sq_free_key (thread_p, key);
 		}
 	    }
 	  else

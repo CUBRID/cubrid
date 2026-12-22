@@ -35,11 +35,9 @@ typedef struct sq_val SQ_VAL;
 typedef struct sq_cache SQ_CACHE;
 
 extern int sq_cache_initialize (xasl_node * xasl);
-extern int sq_put (THREAD_ENTRY * thread_p, SQ_KEY * key, xasl_node * xasl, REGU_VARIABLE * result);
+extern int sq_put (THREAD_ENTRY * thread_p, xasl_node * xasl, REGU_VARIABLE * result);
 extern bool sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, xasl_node * xasl, REGU_VARIABLE * regu_var);
 extern void sq_cache_destroy (THREAD_ENTRY * thread_p, SQ_CACHE * sq_cache);
-extern SQ_KEY *sq_make_key (THREAD_ENTRY * thread_p, xasl_node * xasl);
-extern void sq_free_key (THREAD_ENTRY * thread_p, SQ_KEY * key);
 extern unsigned int sq_key_hash (const SQ_KEY * key);
 
 #define SQ_CACHE_MIN_HIT_RATIO 9	/* it means 90% */
@@ -67,6 +65,8 @@ struct sq_cache
     int miss;
   } stats;
   workmem_area_t wm_area;
+  HL_HEAPID entry_heap;		/* the blocks the entries are carved from, freed at once with the cache */
+  bool must_clear;		/* a cached value has memory of its own */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

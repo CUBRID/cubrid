@@ -2235,7 +2235,6 @@ eval_pred (THREAD_ENTRY * thread_p, const PRED_EXPR * pr, val_descr * vd, OID * 
 		    {
 		      if (!sq_get (thread_p, SQ_CACHE_KEY_STRUCT (xasl), xasl, regu_var))
 			{
-			  SQ_KEY *key;
 			  /* execute linked query */
 			  EXECUTE_REGU_VARIABLE_XASL (thread_p, regu_var, vd);
 			  if (CHECK_REGU_VARIABLE_XASL_STATUS (regu_var) != XASL_SUCCESS)
@@ -2243,15 +2242,10 @@ eval_pred (THREAD_ENTRY * thread_p, const PRED_EXPR * pr, val_descr * vd, OID * 
 			      result = V_ERROR;
 			      goto exit;
 			    }
-			  if ((key = sq_make_key (thread_p, xasl)) == NULL)
+			  if (sq_put (thread_p, xasl, regu_var) != NO_ERROR)
 			    {
-			      XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
 			      result = V_ERROR;
 			      goto exit;
-			    }
-			  if (sq_put (thread_p, key, xasl, regu_var) == ER_FAILED)
-			    {
-			      sq_free_key (thread_p, key);
 			    }
 			}
 		      else
