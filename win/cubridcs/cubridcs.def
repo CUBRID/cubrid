@@ -846,6 +846,7 @@ EXPORTS
     db_statement_count
     db_statement_needs_bound_values
     db_driver_compiles_with_values
+    db_driver_text_executes_prepared
     db_strftime
     db_string_to_date
     db_string_to_time
