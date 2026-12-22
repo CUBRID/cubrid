@@ -2402,6 +2402,11 @@ disk_add_volume (THREAD_ENTRY * thread_p, DBDEF_VOL_EXT_INFO * extinfo, VOLID * 
       goto exit;
     }
 
+  if (extinfo->voltype == DB_PERMANENT_VOLTYPE)
+    {
+      (void) FI_TEST (thread_p, FI_TEST_DISK_MANAGER_VOLUME_ADD_EXIT_BEFORE_COMMIT, 0);
+    }
+
   assert (error_code == NO_ERROR);
   *volid_out = volid;
 
