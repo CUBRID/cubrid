@@ -274,7 +274,7 @@ extern "C"
   extern PT_NODE *pt_wrap_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE_ENUM new_type, int p, int s,
 					PT_NODE * desired_dt);
   extern PT_NODE *pt_wrap_collection_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE_ENUM set_type,
-						   PT_NODE * set_data, bool for_collation);
+						   PT_NODE * set_data, bool for_collation, bool from_members);
   extern int pt_wrap_select_list_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * query, PT_TYPE_ENUM new_type, int p,
 					       int s, PT_NODE * data_type, bool force_wrap);
 
