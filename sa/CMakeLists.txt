@@ -72,7 +72,6 @@ set(BASE_SOURCES
   ${BASE_DIR}/dynamic_array.c
   ${BASE_DIR}/porting.c
   ${BASE_DIR}/area_alloc.c
-  ${BASE_DIR}/fixed_alloc.c
   ${BASE_DIR}/filesys_temp.cpp
   ${BASE_DIR}/mem_block.cpp
   ${BASE_DIR}/memory_private_allocator.cpp

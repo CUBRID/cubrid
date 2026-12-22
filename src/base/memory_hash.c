@@ -1277,8 +1277,8 @@ mht_create (const char *name, int est_size, unsigned int (*hash_func) (const voi
       return NULL;
     }
 
-  /* Initialize the chunky memory manager */
-  ht->heap_id = db_create_fixed_heap (DB_SIZEOF (HENTRY), MAX (2, ht_estsize / 2 + 1));
+  /* Entries are bumped out of chunks and reused through prealloc_entries; the chunks are freed with the table */
+  ht->heap_id = db_create_global_ostk_heap ((int) DB_SIZEOF (HENTRY) * MAX (2, ht_estsize / 2 + 1));
   if (ht->heap_id == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, DB_SIZEOF (HENTRY));
@@ -1294,7 +1294,7 @@ mht_create (const char *name, int est_size, unsigned int (*hash_func) (const voi
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 
-      db_destroy_fixed_heap (ht->heap_id);
+      db_destroy_ostk_heap (ht->heap_id);
       free_and_init (ht);
       return NULL;
     }
@@ -1485,7 +1485,7 @@ mht_destroy (MHT_TABLE * ht)
   free_and_init (ht->table);
 
   /* release hash table entry storage */
-  db_destroy_fixed_heap (ht->heap_id);
+  db_destroy_ostk_heap (ht->heap_id);
 
   free_and_init (ht);
 }
@@ -1988,7 +1988,7 @@ mht_put_internal (MHT_TABLE * ht, const void *key, void *data, MHT_PUT_OPT opt)
     }
   else
     {
-      hentry = (HENTRY_PTR) db_fixed_alloc (ht->heap_id, DB_SIZEOF (HENTRY));
+      hentry = (HENTRY_PTR) db_ostk_alloc (ht->heap_id, DB_SIZEOF (HENTRY));
       if (hentry == NULL)
 	{
 	  return NULL;
@@ -2180,7 +2180,7 @@ mht_put2_internal (MHT_TABLE * ht, const void *key, void *data, MHT_PUT_OPT opt)
     }
   else
     {
-      hentry = (HENTRY_PTR) db_fixed_alloc (ht->heap_id, DB_SIZEOF (HENTRY));
+      hentry = (HENTRY_PTR) db_ostk_alloc (ht->heap_id, DB_SIZEOF (HENTRY));
       if (hentry == NULL)
 	{
 	  return NULL;

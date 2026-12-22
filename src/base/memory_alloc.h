@@ -219,6 +219,7 @@ extern int db_alignment (int);
 extern int db_align_to (int n, int alignment);
 
 extern HL_HEAPID db_create_ostk_heap (int chunk_size);
+extern HL_HEAPID db_create_global_ostk_heap (int chunk_size);
 extern void db_destroy_ostk_heap (HL_HEAPID heap_id);
 
 extern void *db_ostk_alloc (HL_HEAPID heap_id, size_t size);
@@ -289,11 +290,6 @@ extern void *db_private_realloc_external (THREAD_ENTRY * thrd, void *ptr, size_t
 #if defined (SERVER_MODE)
 extern HL_HEAPID db_private_set_heapid_to_thread (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
 #endif // SERVER_MODE
-
-extern HL_HEAPID db_create_fixed_heap (int req_size, int recs_per_chunk);
-extern void db_destroy_fixed_heap (HL_HEAPID heap_id);
-extern void *db_fixed_alloc (HL_HEAPID heap_id, size_t size);
-extern void db_fixed_free (HL_HEAPID heap_id, void *ptr);
 
 #if defined(SA_MODE)
 typedef struct private_malloc_header_s PRIVATE_MALLOC_HEADER;

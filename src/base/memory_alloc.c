@@ -339,6 +339,20 @@ db_create_ostk_heap (int chunk_size)
 }
 
 /*
+ * db_create_global_ostk_heap () - create an obstack heap whose chunks come from malloc
+ *   return: memory heap identifier
+ *   chunk_size(in):
+ *
+ * Note: For what outlives the request or passes between threads. The heap has no lock; the owner of the structure
+ *       it serves serializes the calls.
+ */
+HL_HEAPID
+db_create_global_ostk_heap (int chunk_size)
+{
+  return ostk_create (0, chunk_size);
+}
+
+/*
  * db_destroy_ostk_heap () - destroy an obstack heap
  *   return:
  *   heap_id(in): memory heap identifier to destroy

@@ -4010,7 +4010,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
     }
 
   /* Use a chunky memory manager, for fewer mallocs of small stuff */
-  heap_id = db_create_fixed_heap (sizeof (struct ht_obj_info), LOCATOR_GUESS_HT_SIZE);
+  heap_id = db_create_ostk_heap (sizeof (struct ht_obj_info) * LOCATOR_GUESS_HT_SIZE);
   if (heap_id == HL_NULL_HEAPID)
     {
       goto error;
@@ -4257,7 +4257,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
 		}
 
 	      /* Put object in the hash table */
-	      ht_obj = (struct ht_obj_info *) db_fixed_alloc (heap_id, sizeof (*ht_obj));
+	      ht_obj = (struct ht_obj_info *) db_ostk_alloc (heap_id, sizeof (*ht_obj));
 	      if (ht_obj == NULL)
 		{
 		  if (quit_on_errors == false)
@@ -4304,7 +4304,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
     }
   free_and_init (stack);
   (void) heap_scancache_end (thread_p, &scan_cache);
-  db_destroy_fixed_heap (heap_id);
+  db_destroy_ostk_heap (heap_id);
   mht_destroy (lc_ht_permoids);
 
   /*
@@ -4363,7 +4363,7 @@ error:
     }
   if (heap_id != HL_NULL_HEAPID)
     {
-      db_destroy_fixed_heap (heap_id);
+      db_destroy_ostk_heap (heap_id);
     }
 
   return NULL;

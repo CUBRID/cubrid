@@ -3453,13 +3453,18 @@ qdata_get_agg_hvalue_size (aggregate_hash_value *value, bool ret_delta)
 /* ---------------------------------------------------------------------------------------- */
 /* the groups' slab (query_aggregate.hpp) */
 
-/* The blocks come from the engine's fixed-size record heap (db_create_fixed_heap (), fixed_alloc.c): a
- * FreelistHeap over a ZoneHeap -- block_size records bumped out of QDATA_SLAB_CHUNK-byte arenas, a freed
- * block's first word linking the free list (heaplayers freesllist.h), everything returned at destroy.  That
- * is what a slab of its own did (CBRD-27361 review); the free-list link still overwrites the key header at the
- * block's start, so a key is released before its value (qdata_slab_release ()).  The heap takes a SpinLock
- * per alloc and free: once per group, not per row. */
+/* block_size records are bumped out of QDATA_SLAB_CHUNK-byte work buffers (workmem_buf_alloc ()), a freed block's
+ * first word links the free list, and the buffers go back at destroy.  The buffers are tunable memory, as the
+ * context's work area counts its groups.  The free-list link overwrites the key header at the block's start, so a
+ * key is released before its value (qdata_slab_release ()).  One thread makes, uses and destroys a slab. */
 #define QDATA_SLAB_CHUNK (256 * 1024)
+
+/* the head of a work buffer; the blocks follow */
+struct agg_slab_chunk
+{
+  agg_slab_chunk *prev;
+};
+#define QDATA_SLAB_CHUNK_HEADER DB_ALIGN (sizeof (agg_slab_chunk), MAX_ALIGNMENT)
 
 struct agg_group_slab
 {
@@ -3468,7 +3473,11 @@ struct agg_group_slab
   int n_funcs;
   int inline_cap;
   size_t off_keyptrs, off_keyvals, off_value, off_accs, off_accvals, off_tuple;
-  HL_HEAPID heap;		/* the blocks (db_fixed_alloc ()) */
+  size_t chunk_size;
+  agg_slab_chunk *chunks;	/* the work buffers, newest first */
+  char *next_block;		/* the unused rest of the newest one */
+  char *chunk_end;
+  char *free_blocks;		/* freed blocks, linked by their first word */
 };
 
 agg_group_slab *
@@ -3499,13 +3508,7 @@ qdata_slab_create (cubthread::entry *thread_p, int n_keys, int n_funcs, int inli
   slab->off_tuple = off;
   off += slab->inline_cap;
   slab->block_size = DB_ALIGN (off, MAX_ALIGNMENT);
-  slab->heap = db_create_fixed_heap ((int) slab->block_size, MAX (1, (int) (QDATA_SLAB_CHUNK / slab->block_size)));
-  if (slab->heap == 0)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) QDATA_SLAB_CHUNK);
-      db_private_free_and_init (thread_p, slab);
-      return NULL;
-    }
+  slab->chunk_size = MAX (QDATA_SLAB_CHUNK, QDATA_SLAB_CHUNK_HEADER + slab->block_size);
   return slab;
 }
 
@@ -3516,21 +3519,48 @@ qdata_slab_destroy (cubthread::entry *thread_p, agg_group_slab *slab)
     {
       return;
     }
-  db_destroy_fixed_heap (slab->heap);
+  for (agg_slab_chunk *chunk = slab->chunks, *prev; chunk != NULL; chunk = prev)
+    {
+      prev = chunk->prev;
+      workmem_buf_free (NULL, chunk, slab->chunk_size);
+    }
   db_private_free_and_init (thread_p, slab);
 }
 
+/* a block, or NULL with the error set */
 static char *
 qdata_slab_block (agg_group_slab *slab)
 {
-  char *p = (char *) db_fixed_alloc (slab->heap, slab->block_size);
+  char *p = slab->free_blocks;
 
-  if (p == NULL)
+  if (p != NULL)
     {
-      /* the heap sets no error of its own */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, slab->block_size);
+      slab->free_blocks = * (char **) p;
+      return p;
     }
+  if (slab->chunks == NULL || (size_t) (slab->chunk_end - slab->next_block) < slab->block_size)
+    {
+      /* no area: the caller reports the bytes of its groups to the work area itself */
+      agg_slab_chunk *chunk = (agg_slab_chunk *) workmem_buf_alloc (NULL, slab->chunk_size);
+      if (chunk == NULL)
+	{
+	  return NULL;
+	}
+      chunk->prev = slab->chunks;
+      slab->chunks = chunk;
+      slab->next_block = (char *) chunk + QDATA_SLAB_CHUNK_HEADER;
+      slab->chunk_end = (char *) chunk + slab->chunk_size;
+    }
+  p = slab->next_block;
+  slab->next_block += slab->block_size;
   return p;
+}
+
+static void
+qdata_slab_block_free (agg_group_slab *slab, char *block)
+{
+  * (char **) block = slab->free_blocks;
+  slab->free_blocks = block;
 }
 
 /*
@@ -3575,7 +3605,7 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, aggregat
 	    {
 	      pr_clear_value (&kv[i--]);
 	    }
-	  db_fixed_free (slab->heap, b);
+	  qdata_slab_block_free (slab, b);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
     }
@@ -3621,7 +3651,7 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, aggregat
       if (tpl == NULL)
 	{
 	  qdata_free_agg_hkey (thread_p, k);
-	  db_fixed_free (slab->heap, b);
+	  qdata_slab_block_free (slab, b);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, tuple_size);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
@@ -3636,10 +3666,10 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, aggregat
 /* a group's block back to its slab: what its values hold of their own freed (the key's values were cleared by
  * qdata_free_agg_hkey () before), a first tuple allocated alone freed.
  *
- * The order is a contract: the key first (qdata_free_agg_hkey ()), then the value (here).  The heap's free list
+ * The order is a contract: the key first (qdata_free_agg_hkey ()), then the value (here).  The free list
  * writes its link into the block's first word, which is the key's header (val_count, free_values, in_slab): a
  * value given back before its key leaves qdata_free_agg_hkey () reading the link bytes as the header -- in_slab
- * false -- and taking the block's own memory to db_private_free (), a pointer inside the heap.  Every pair goes
+ * false -- and taking the block's own memory to db_private_free (), a pointer inside a work buffer.  Every pair goes
  * through qdata_free_agg_hentry () or releases in that order. */
 static void
 qdata_slab_release (cubthread::entry *thread_p, aggregate_hash_value *value)
@@ -3648,8 +3678,7 @@ qdata_slab_release (cubthread::entry *thread_p, aggregate_hash_value *value)
   char *b = (char *) value - slab->off_value;
   int i;
 
-  /* the heap does not show its free list; the header the link overwrites stands in for it: a block already given
-   * back reads the link where a live block reads its key count and in_slab */
+  /* a block already given back reads the free-list link where a live block reads its key count and in_slab */
   assert (((aggregate_hash_key *) b)->in_slab && ((aggregate_hash_key *) b)->val_count == slab->n_keys);
   for (i = 0; i < value->func_count; i++)
     {
@@ -3662,7 +3691,7 @@ qdata_slab_release (cubthread::entry *thread_p, aggregate_hash_value *value)
     }
   value->first_tuple.tpl = NULL;
   value->first_tuple.size = 0;
-  db_fixed_free (slab->heap, b);
+  qdata_slab_block_free (slab, b);
 }
 
 /*

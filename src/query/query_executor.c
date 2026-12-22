@@ -43261,7 +43261,7 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
       {
 	size_t floor_b = MIN (op_max, (size_t) (256 * 1024));
 	workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-	/* Groups live in the slab's fixed heap (malloc), not rtmem untunable. */
+	/* Groups live in the slab's work buffers (tunable) and the table in malloc, not rtmem untunable. */
 	(void) workmem_area_acquire (&proc->agg_hash_context->wm_area, false, floor_b, op_max, acc);
       }
   }
