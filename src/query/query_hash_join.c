@@ -959,7 +959,9 @@ hjoin_arena_alloc_align (rtmem_query_ctx_t * qctx, HJOIN_ARENA_CHUNK ** head, si
 
   if (c == NULL || c->cap - c->used < aligned)
     {
-      size_t cap = *next_cap;
+      /* next_cap covers the headers too, so that four of the largest chunks fill a 1 MiB extent of the query context;
+       * with the headers on top only three fit and a quarter of the extent is lost. */
+      size_t cap = *next_cap - sizeof (HJOIN_ARENA_CHUNK) - 32;
       if (cap < aligned)
 	{
 	  cap = DB_ALIGN (aligned, 4096);
@@ -3362,8 +3364,10 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
     }
   lane->store_inited = true;
 
-  for (HJOIN_ARENA_CHUNK * c = lane->retain_chunks; c != NULL && err == NO_ERROR; c = c->next)
+  /* A chunk is freed as soon as its rows are in the slots: the chunks and the slots may each take the whole grant. */
+  while (lane->retain_chunks != NULL && err == NO_ERROR)
     {
+      HJOIN_ARENA_CHUNK *c = lane->retain_chunks;
       size_t off = 0;
       char *base = hjoin_chunk_data (c);
       while (off < c->used)
@@ -3392,6 +3396,9 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
 	      break;
 	    }
 	}
+      lane->retain_chunks = c->next;
+      c->next = NULL;
+      hjoin_free_chunks (bs->qctx, c);
     }
 
   hjoin_free_chunks (bs->qctx, lane->retain_chunks);
