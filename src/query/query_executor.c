@@ -812,8 +812,8 @@ static int qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PRO
 					     HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state);
 static int qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
-static int qexec_execute_increment (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid,
-				    const HFID * class_hfid, ATTR_ID attrid, int n_increment, int pruning_type);
+static int qexec_execute_increment (THREAD_ENTRY * thread_p, OID * oid, OID * class_oid, HFID * class_hfid,
+				    ATTR_ID attrid, int n_increment, int pruning_type);
 static int qexec_execute_selupd_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 				      bool * release_locks);
 static int qexec_execute_selupd_list_find_class (THREAD_ENTRY * thread_p, XASL_NODE * xasl, VAL_DESCR * vd, OID * oid,
@@ -12181,8 +12181,10 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
     }
 
   /* Whether these row locks are the statement's (a DML target or a click counter's scan), not SELECT ... FOR UPDATE's.
-   * The fact sits on the top node only, so the caller passes it in; the opener decides per class whether they end. */
-  upddel_target_scan = (mvcc_select_lock_needed && stmt_scoped_locks);
+   * The fact sits on the top node only, so the caller passes it in; the opener decides per class whether they end.
+   * A click counter (force_select_lock) locks every spec, and those FOR UPDATE names stay locked to commit. */
+  upddel_target_scan = (mvcc_select_lock_needed && stmt_scoped_locks
+			&& !(force_select_lock && ACCESS_SPEC_IS_FLAGED (curr_spec, ACCESS_SPEC_FLAG_FOR_UPDATE)));
 
   /* Finalize cached-scan activation once per open, before dispatching on access method. The
    * driving-scan gate is assigned next to fixed_scan in qexec_execute_mainblock_internal ();
@@ -25920,17 +25922,16 @@ exit_on_error:
 /*
  * qexec_execute_increment () -
  *   return:
- *   oid(in)    :
- *   class_oid(in)      :
- *   class_hfid(in)     :
+ *   oid(in/out)    : the row; where it is now, when the increment moved it to another partition
+ *   class_oid(in/out)  : its class
+ *   class_hfid(in/out) :
  *   attrid(in) :
  *   n_increment(in)    :
  *   pruning_type(in)	:
- *   lock_policy(in)	: where the row lock is taken and how long it is kept
  */
 static int
-qexec_execute_increment (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid, const HFID * class_hfid,
-			 ATTR_ID attrid, int n_increment, int pruning_type)
+qexec_execute_increment (THREAD_ENTRY * thread_p, OID * oid, OID * class_oid, HFID * class_hfid, ATTR_ID attrid,
+			 int n_increment, int pruning_type)
 {
   HEAP_CACHE_ATTRINFO attr_info;
   int attr_info_inited = 0;
@@ -25997,6 +25998,21 @@ qexec_execute_increment (THREAD_ENTRY * thread_p, const OID * oid, const OID * c
 	{
 	  error = ER_FAILED;
 	  goto wrapup;
+	}
+      else if (!OID_EQ (&copy_oid, oid))
+	{
+	  /* The row moved to another partition.  A lock held to commit (FOR UPDATE) follows it before the increment
+	   * commits on its own: nothing else keeps other writers off the new row. */
+	  bool keep_lock = lock_row_lock_outlives_statement (thread_p, oid, class_oid);
+
+	  COPY_OID (oid, &copy_oid);
+	  if (heap_get_class_oid (thread_p, oid, class_oid) != S_SUCCESS
+	      || heap_get_class_hfid (thread_p, class_oid, class_hfid, NULL) != NO_ERROR
+	      || (keep_lock && lock_object (thread_p, oid, class_oid, X_LOCK, LK_UNCOND_LOCK) != LK_GRANTED))
+	    {
+	      error = ER_FAILED;
+	      goto wrapup;
+	    }
 	}
     }
 
@@ -26408,12 +26424,26 @@ qexec_execute_selupd_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE
 	      // skip this increment
 	      continue;
 	    }
-	  const incr_info & crt_incr_info = all_incr_info[incr_info_index++];
+	  incr_info & crt_incr_info = all_incr_info[incr_info_index++];
+	  const OID old_oid = crt_incr_info.m_oid;
 	  if (qexec_execute_increment (thread_p, &crt_incr_info.m_oid, &crt_incr_info.m_class_oid,
 				       &crt_incr_info.m_class_hfid, crt_incr_info.m_attrid, crt_incr_info.m_n_increment,
 				       crt_incr_info.m_ptype) != NO_ERROR)
 	    {
 	      goto exit_on_error;
+	    }
+	  if (!OID_EQ (&old_oid, &crt_incr_info.m_oid))
+	    {
+	      /* the row's other increments follow it: one on the deleted old version would bring that back to life */
+	      for (size_t i = incr_info_index; i < all_incr_info.size (); i++)
+		{
+		  if (OID_EQ (&all_incr_info[i].m_oid, &old_oid))
+		    {
+		      COPY_OID (&all_incr_info[i].m_oid, &crt_incr_info.m_oid);
+		      COPY_OID (&all_incr_info[i].m_class_oid, &crt_incr_info.m_class_oid);
+		      HFID_COPY (&all_incr_info[i].m_class_hfid, &crt_incr_info.m_class_hfid);
+		    }
+		}
 	    }
 	}
     }
