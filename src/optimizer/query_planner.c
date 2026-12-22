@@ -433,6 +433,7 @@ static int qo_generate_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *, 
 static int qo_index_terms_first_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * terms);
 static bool qo_terms_may_wait (QO_ENV * env, BITSET * terms);
 static int qo_iss_join_start_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * indexable_terms);
+static double qo_scan_key_list_len (QO_PLAN * plan, bool * known);
 static int qo_index_seg_terms (QO_INDEX_ENTRY * index_entry, int start_column, BITSET * seg_terms);
 static int qo_generate_loose_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *);
 static int qo_generate_sort_limit_plan (QO_ENV *, QO_INFO *, QO_PLAN *);
@@ -4015,6 +4016,66 @@ qo_plan_list_input_cost (QO_PLAN * plan)
 }
 
 /*
+ * qo_scan_key_list_len () - the number of keys or ranges in the key list of an index scan
+ *   return: the number, 1 for a scan without a list
+ *   plan(in): index scan
+ *   known(out): false for a list a subquery makes, whose length is an estimate
+ */
+static double
+qo_scan_key_list_len (QO_PLAN * plan, bool * known)
+{
+  QO_ENV *env = plan->info->env;
+  BITSET_ITERATOR iter;
+  QO_TERM *term;
+  PT_NODE *expr, *arg2;
+  int t;
+
+  *known = true;
+  for (t = bitset_iterate (&(plan->plan_un.scan.terms), &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      term = QO_ENV_TERM (env, t);
+      expr = QO_TERM_PT_EXPR (term);
+      if (!QO_TERM_IS_FLAGED (term, QO_TERM_RANGELIST) || expr == NULL || expr->node_type != PT_EXPR)
+	{
+	  continue;
+	}
+
+      arg2 = expr->info.expr.arg2;
+      if (arg2 == NULL)
+	{
+	  continue;
+	}
+      if (expr->info.expr.op == PT_RANGE)
+	{
+	  int len = 0;
+
+	  for (; arg2 != NULL; arg2 = arg2->or_next)
+	    {
+	      len++;
+	    }
+	  return (double) len;
+	}
+      if (pt_is_function (arg2))
+	{
+	  return (double) pt_length_of_list (arg2->info.function.arg_list);
+	}
+      if (arg2->node_type == PT_VALUE && PT_IS_COLLECTION_TYPE (arg2->type_enum))
+	{
+	  return (double) pt_length_of_list (arg2->info.value.data_value.set);
+	}
+
+      *known = false;
+      if (PT_IS_QUERY_NODE_TYPE (arg2->node_type) && arg2->info.query.xasl != NULL)
+	{
+	  return MAX (1.0, ((XASL_NODE *) arg2->info.query.xasl)->cardinality);
+	}
+      return 1.0;
+    }
+
+  return 1.0;
+}
+
+/*
  * qo_iscan_cost () -
  *   return:
  *   planp(in):
@@ -4207,7 +4268,10 @@ qo_iscan_cost (QO_PLAN * planp)
 	  assert (cum_statsp->pkeys != NULL);
 	  assert (cum_statsp->pkeys_size != 0);
 
-	  iss_leaves = cum_statsp->pkeys[0];
+	  bool known;
+
+	  /* a list searches the next value once and reads each of its keys there: half a leaf page more each */
+	  iss_leaves = cum_statsp->pkeys[0] * (qo_scan_key_list_len (planp, &known) + 1.0) / 2.0;
 	}
     }
 
