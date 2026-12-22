@@ -37113,8 +37113,8 @@ qexec_analytic_can_stream (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_st
 
   if (analytic_state->is_last_run && analytic_state->xasl->instnum_pred != NULL)
     {
-      /* an inst_num () predicate keeps a row out of the intermediate file only, so qexec_analytic_update_group_result ()
-       * gives the kept rows the values of the result files in turn; that pairing stays on the existing path */
+      /* qexec_analytic_update_group_result () gives the rows of the intermediate file the values of the result files
+       * in turn and drops the rows that fail inst_num () from the output; that pairing stays on the existing path */
       return false;
     }
 
