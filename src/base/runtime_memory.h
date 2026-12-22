@@ -148,6 +148,7 @@ rtmem_heap_id_to_arena (UINTPTR heap_id)
 
 /* Global configuration & hard-limit pressure control (configured by work_memory) */
 extern void rtmem_set_limit_bytes (size_t limit_bytes, rtmem_pressure_cb_t on_pressure_cb);
+extern size_t rtmem_get_limit_bytes (void);
 extern void rtmem_set_untunable_cb (rtmem_untunable_cb_t on_untunable_cb);
 extern void rtmem_set_session_callbacks (rtmem_tran_eligible_cb_t eligible_cb, bool enable_session_kill);
 extern size_t rtmem_drain_pending_kills (rtmem_pending_kill_t * out_items, size_t max_items);

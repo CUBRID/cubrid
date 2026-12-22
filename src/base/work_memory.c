@@ -284,17 +284,25 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
   area->account = account;
   area->registered = true;
 
-  if (!__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE) || workmem_get_policy () == WORKMEM_POLICY_MANUAL)
+  /* MANUAL gives the configured size while the hard limit has room for it, then what is left, so that the operator spills
+   * instead of taking the server over the limit. 1/8 of the limit is left for memory that cannot spill. */
+  bool manual = (workmem_get_policy () == WORKMEM_POLICY_MANUAL);
+  size_t target = __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
+  if (manual)
+    {
+      size_t limit = rtmem_get_limit_bytes ();
+      target = limit - limit / 8U;
+    }
+  if (!__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE) || target == 0)
     {
       __atomic_store_n (&area->grant_bytes, op_max_bytes, __ATOMIC_RELEASE);
       return op_max_bytes;
     }
 
   int64_t n_new = __atomic_fetch_add (&g_wm_grant.active_workareas, 1, __ATOMIC_RELAXED) + 1;
-  size_t target = __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
   int64_t untunable = workmem_get_non_workarea_untunable_bytes ();
   size_t auto_target = (untunable >= 0 && target > (size_t) untunable) ? (target - (size_t) untunable) : 0;
-  size_t b = (auto_target > 0) ? (auto_target / (size_t) n_new) : floor_bytes;
+  size_t b = manual ? op_max_bytes : (auto_target > 0) ? (auto_target / (size_t) n_new) : floor_bytes;
   if (b < floor_bytes)
     {
       b = floor_bytes;
@@ -319,7 +327,7 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
   workmem_maybe_recompute_bound (n_new, untunable, false);
 
   __atomic_store_n (&area->grant_bytes, grant, __ATOMIC_RELEASE);
-  area->counted_in_auto = true;
+  area->counted = true;
   return grant;
 }
 
@@ -331,7 +339,7 @@ workmem_area_check_grant (workmem_area_t * area)
       return 0;
     }
   size_t cur = __atomic_load_n (&area->grant_bytes, __ATOMIC_RELAXED);
-  if (!area->counted_in_auto || area->fixed_grant || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE)
+  if (!area->counted || area->fixed_grant || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE)
       || workmem_get_policy () == WORKMEM_POLICY_MANUAL)
     {
       return cur;
@@ -491,7 +499,7 @@ workmem_area_release (workmem_area_t * area)
     }
   area->used_bytes = 0;
 
-  if (area->counted_in_auto)
+  if (area->counted)
     {
       size_t final_grant = __atomic_load_n (&area->grant_bytes, __ATOMIC_ACQUIRE);
       int64_t n_after = __atomic_fetch_sub (&g_wm_grant.active_workareas, 1, __ATOMIC_RELAXED) - 1;
@@ -502,7 +510,7 @@ workmem_area_release (workmem_area_t * area)
   rtmem_query_account_t *old_account = area->account;
   __atomic_store_n (&area->grant_bytes, 0, __ATOMIC_RELEASE);
   area->account = NULL;
-  area->counted_in_auto = false;
+  area->counted = false;
   area->backed_by_heap = false;
   area->fixed_grant = false;
   area->registered = false;

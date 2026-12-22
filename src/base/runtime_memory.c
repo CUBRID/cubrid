@@ -1371,6 +1371,12 @@ rtmem_set_limit_bytes (size_t limit_bytes, rtmem_pressure_cb_t on_pressure_cb)
     }
 }
 
+size_t
+rtmem_get_limit_bytes (void)
+{
+  return (size_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_RELAXED);
+}
+
 void
 rtmem_set_pressure_mode (bool under_pressure)
 {
