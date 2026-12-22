@@ -359,6 +359,29 @@ qdata_copy_db_value (DB_VALUE * dest_p, const DB_VALUE * src_p)
 }
 
 /*
+ * qdata_clone_db_value () - pr_clone_value () for the entry of a cache whose memory is freed as a whole
+ *   return: false when the value found no memory
+ *   src(in):
+ *   dest(out): need not be initialized
+ *   must_clear(in/out): set when dest has memory of its own, which pr_clear_value () must free
+ */
+bool
+qdata_clone_db_value (const DB_VALUE * src, DB_VALUE * dest, bool * must_clear)
+{
+  DB_TYPE type;
+
+  /* it reports no error: a value that found no memory comes out null */
+  pr_clone_value (src, dest);
+
+  type = DB_VALUE_DOMAIN_TYPE (dest);
+  if (dest->need_clear || TP_IS_SET_TYPE (type) || type == DB_TYPE_VOBJ)
+    {
+      *must_clear = true;
+    }
+  return !DB_IS_NULL (dest) || DB_IS_NULL (src);
+}
+
+/*
  * qdata_valptr_prog_compile () - lazily settle a value pointer list's expressions into
  *				  one program (expr_compile.h)
  *

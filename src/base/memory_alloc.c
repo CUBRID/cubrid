@@ -70,7 +70,8 @@ typedef struct ostk_heap OSTK_HEAP;
 struct ostk_heap
 {
   HL_HEAPID parent_heap_id;	/* where the chunks come from; 0 for malloc */
-  size_t chunk_size;
+  size_t chunk_size;		/* of the next chunk; doubles up to max_chunk_size */
+  size_t max_chunk_size;
   OSTK_CHUNK *top;
 };
 
@@ -295,10 +296,11 @@ ostk_parent_free (HL_HEAPID parent_heap_id, void *ptr)
  * ostk_create () - create an obstack heap on a heap
  *   return: memory heap identifier, or 0 with the error set
  *   parent_heap_id(in): 0 for malloc
- *   chunk_size(in):
+ *   chunk_size(in): of the first chunk
+ *   max_chunk_size(in): the chunks grow up to it
  */
 static HL_HEAPID
-ostk_create (HL_HEAPID parent_heap_id, int chunk_size)
+ostk_create (HL_HEAPID parent_heap_id, int chunk_size, int max_chunk_size)
 {
   OSTK_HEAP *heap = (OSTK_HEAP *) ostk_parent_alloc (parent_heap_id, sizeof (OSTK_HEAP));
   if (heap == NULL)
@@ -307,6 +309,7 @@ ostk_create (HL_HEAPID parent_heap_id, int chunk_size)
     }
   heap->parent_heap_id = parent_heap_id;
   heap->chunk_size = (chunk_size > 0) ? MAX (chunk_size, OSTK_MIN_CHUNK_SIZE) : DEFAULT_OBSTACK_CHUNK_SIZE;
+  heap->max_chunk_size = MAX (heap->chunk_size, (size_t) max_chunk_size);
   heap->top = NULL;
   return (HL_HEAPID) heap;
 }
@@ -335,8 +338,26 @@ db_create_ostk_heap (int chunk_size)
 #elif defined (SA_MODE)
   parent_heap_id = db_on_server ? private_heap_id : 0;
 #endif /* SA_MODE */
-  return ostk_create (parent_heap_id, chunk_size);
+  return ostk_create (parent_heap_id, chunk_size, 0);
 }
+
+#if !defined (CS_MODE)
+/*
+ * db_create_child_ostk_heap () - create an obstack heap on a given heap, with chunks that grow
+ *   return: memory heap identifier
+ *   parent_heap_id(in): 0 for malloc
+ *   chunk_size(in): of the first chunk
+ *   max_chunk_size(in):
+ *
+ * Note: The heap must be destroyed before its parent. It has no lock; any thread may destroy it when the parent allows
+ *       a free by any thread, as a query context does.
+ */
+HL_HEAPID
+db_create_child_ostk_heap (HL_HEAPID parent_heap_id, int chunk_size, int max_chunk_size)
+{
+  return ostk_create (parent_heap_id, chunk_size, max_chunk_size);
+}
+#endif /* !CS_MODE */
 
 /*
  * db_create_global_ostk_heap () - create an obstack heap whose chunks come from malloc
@@ -349,7 +370,7 @@ db_create_ostk_heap (int chunk_size)
 HL_HEAPID
 db_create_global_ostk_heap (int chunk_size)
 {
-  return ostk_create (0, chunk_size);
+  return ostk_create (0, chunk_size, 0);
 }
 
 /*
@@ -414,6 +435,7 @@ db_ostk_alloc (HL_HEAPID heap_id, size_t size)
       chunk->next_pos = (char *) chunk + header_size;
       chunk->end = chunk->next_pos + data_size;
       heap->top = chunk;
+      heap->chunk_size = MIN (heap->chunk_size * 2, heap->max_chunk_size);
     }
 
   ptr = chunk->next_pos;
