@@ -24094,6 +24094,19 @@ pt_plan_set_query (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE proc_type)
        * again under the values, as pt_plan_query () marks a SELECT */
       xasl->header.xasl_flag |= (HV_PRED_PLAN_UNPEEKED | LIMIT_GUESS_UNPEEKED);
     }
+  else if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0)
+    {
+      /* Only the header of the top XASL goes to the server, so the marks pt_plan_query () put on the members, a
+       * member planned with unbound host-variable predicate markers, would be lost and the statement would never
+       * be planned under the values. The statement takes them from its members (a nested set operation took them
+       * from its own), so that its first execution plans it again, as for a SELECT. */
+      const XASL_NODE *left = xasl->proc.union_.left;
+      const XASL_NODE *right = xasl->proc.union_.right;
+      int member_flags =
+	((left != NULL) ? left->header.xasl_flag : 0) | ((right != NULL) ? right->header.xasl_flag : 0);
+
+      xasl->header.xasl_flag |= (member_flags & (HV_PRED_PLAN_UNPEEKED | LIMIT_GUESS_UNPEEKED));
+    }
 
   return xasl;
 }
