@@ -12,6 +12,7 @@ See [install_build_requirements.md](install_build_requirements.md) and `CMakeLis
 - Pass an explicit build target, e.g. `./build.sh -m <mode> build`, or use `cmake --preset <preset> && cmake --build --preset <preset>` (presets are in `CMakePresets.json`).
 - Without a target, `build.sh` runs `all` (`clean build dist` for `release`/`debug`/`optdebug`). `clean` deletes everything inside the `-b` build directory (default `build_x86_64_<mode>`) and the `-p` prefix (default `<build directory>/_install/CUBRID`). Point neither at a directory you want to keep, such as a live `$CUBRID` or another build tree.
 - `./build.sh -h` lists the options and targets. Options must come before targets. Before it creates a directory or runs a target, `build.sh` checks the source path (`-s`, which must have `src`), the target machine (`-t`), the mode (`-m`), the generator (`-g`), the compiler (`-C`), `-x`, the package names (`-z`) and the targets, so a typo in them fails before `clean` runs. The paths of `-b`, `-p`, `-o` and `-j` and the options of `-c` are not checked then. CCI_XA is on by default; turn it off with `-x off`.
+- Ninja is the only generator on Linux (`-g make` is an error): the bundled 3rdparty build uses it to start engine compilation before the libraries are complete. See [3rdparty/README.md](../3rdparty/README.md#how-the-engine-waits-for-these-libraries).
 
 ## Scratch Install
 

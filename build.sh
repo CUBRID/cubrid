@@ -152,7 +152,7 @@ function build_clean ()
     fi
 
     if [ $build_dir -ef $source_dir ]; then
-      [ -f "$build_dir/Makefile" ] && cmake --build $build_dir --target clean
+      [ -f "$build_dir/build.ninja" ] && cmake --build $build_dir --target clean
     else
       print_info "All files in $build_dir is removing"
       rm -rf $build_dir/*
@@ -288,12 +288,7 @@ function build_configure ()
     configure_dir="$source_dir"
   fi
 
-  generate_opt=""
-  if [ "$build_generator" = "ninja" ]; then
-    generate_opt="-G Ninja"
-  fi
-	
-  cmake -E chdir $build_dir cmake $configure_prefix -DSUPPORT_XA=$support_xa $configure_options $source_dir $generate_opt
+  cmake -E chdir $build_dir cmake $configure_prefix -DSUPPORT_XA=$support_xa $configure_options $source_dir -G Ninja
 
   [ $? -eq 0 ] && print_result "OK" || print_fatal "Configuring failed"
 }
@@ -316,15 +311,9 @@ function build_compile ()
 
 function build_install ()
 {
-  # make install
   print_check "Installing"
 
-  chdir_command="cmake -E chdir $build_dir"
-  if [ "$build_generator" = "ninja" ]; then
-    $chdir_command ninja install
-	else
-    $chdir_command make install
-  fi
+  cmake -E chdir $build_dir ninja install
 
   [ $? -eq 0 ] && print_result "OK" || print_fatal "Installation failed"
 }
@@ -497,7 +486,7 @@ function show_usage ()
   echo " OPTIONS (must come before TARGET)"
   echo "  -t arg  Set target machine (64(x86_64) only; 32-bit builds are not supported); [default: 64]"
   echo "  -m arg  Set build mode(release, debug, optdebug, coverage or profile); [default: release]"
-  echo "  -g arg  Specifies the generator for a build (make, ninja); [default: ninja]"
+  echo "  -g arg  Specifies the generator for a build (ninja only); [default: ninja]"
   echo "  -c opts Set configure options; [default: NONE]"
   echo "  -C arg  Specify compiler (gcc, clang or clang<N>; clang<N> or clang-<N> uses clang-<N>/clang++-<N>);"
   echo "          [default: none, uses the system default compiler or \$CC/\$CXX]"
@@ -605,7 +594,8 @@ function get_options ()
   esac
 
   case $build_generator in
-    make|ninja);;
+    ninja);;
+    make) show_usage; print_fatal "Generator [make] is not supported; the 3rdparty build needs Ninja" ;;
     *) show_usage; print_fatal "Generator [$build_generator] is not a valid generator" ;;
   esac
 
