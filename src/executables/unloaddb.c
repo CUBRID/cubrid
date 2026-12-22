@@ -229,7 +229,8 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
       enhanced_estimates = utility_get_option_bool_value (arg_map, UNLOAD_ENHANCED_ESTIMATES_S);
     }
 
-  if (!do_schema)
+  /* the options of the objects unload, read whenever the objects are unloaded below: -s -d unloads both */
+  if (do_objects || !do_schema)
     {
       sampling_records = utility_get_option_int_value (arg_map, UNLOAD_SAMPLING_TEST_S);
       if (sampling_records < -1)
