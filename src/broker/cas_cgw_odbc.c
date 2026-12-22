@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -292,6 +291,15 @@ cgw_execute (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, SQLLEN * row_count)
   if (srv_handle == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CGW_INVALID_HANDLE, 0);
+      goto ODBC_ERROR;
+    }
+
+  /* The values of the last execute are gone when it failed while it bound them (cgw_make_bind_value). A FETCH that goes
+   * back to the first row would run the statement here, and a driver may still read the addresses it was given:
+   * Oracle ODBC does not forget them on SQL_RESET_PARAMS. */
+  if (srv_handle->num_markers > 0 && srv_handle->cgw_bind_list == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CGW_NUM_BIND, 0);
       goto ODBC_ERROR;
     }
 
@@ -1263,6 +1271,8 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NO_MORE_MEMORY, 0);
 	    return ER_INTERFACE_NO_MORE_MEMORY;
 	  }
+	/* held by the list at once, so that cgw_free_bind_value () frees it also when the conversion fails */
+	value_list->wchar_val = out_string;
 
 	err_code = cgw_utf8_to_unicode (value, out_string, out_length);
 
@@ -1272,7 +1282,6 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    goto ODBC_ERROR;
 	  }
 
-	value_list->wchar_val = out_string;
 	value_list->cbValue = SQL_NTS;
 
 	SQL_CHK_ERR (srv_handle->cgw_hstmt,
@@ -1299,7 +1308,6 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	sql_bind_type = SQL_WVARCHAR;
 
 	value_list->cbValue = SQL_NULL_DATA;
-	value_list->string_val = value;
 
 	SQL_CHK_ERR (srv_handle->cgw_hstmt,
 		     SQL_HANDLE_STMT,
@@ -1307,8 +1315,7 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 						  bind_num,
 						  SQL_PARAM_INPUT,
 						  c_data_type,
-						  sql_bind_type, val_size + 1, 0, value_list->string_val, 0,
-						  &value_list->cbValue));
+						  sql_bind_type, val_size + 1, 0, NULL, 0, &value_list->cbValue));
       }
       break;
 
@@ -1352,7 +1359,13 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    c_data_type = SQL_C_CHAR;
 	    sql_bind_type = SQL_CHAR;
 
-	    value_list->string_val = value;
+	    /* value points into the request message, which is freed when the execute request ends */
+	    ALLOC_COPY_STRLEN (value_list->string_val, value);
+	    if (value_list->string_val == NULL)
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NO_MORE_MEMORY, 0);
+		return ER_INTERFACE_NO_MORE_MEMORY;
+	      }
 	    value_list->cbValue = SQL_NTS;
 
 	    SQL_CHK_ERR (srv_handle->cgw_hstmt,
@@ -1596,7 +1609,10 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	c_data_type = SQL_C_CHAR;
 	sql_bind_type = SQL_TYPE_TIMESTAMP;
 
-	sprintf (value_list->time_stemp_str_val, "%d-%d-%d %d:%d:%d", yr, mon, day, hh, mm, ss);
+	/* ODBC reads a character timestamp as yyyy-mm-dd hh:mm:ss, so every field is written at full width. The Oracle
+	 * driver refuses a one-digit month, day, hour or minute (22007, Invalid datetime format) and reads a one-digit
+	 * second as 0. */
+	sprintf (value_list->time_stemp_str_val, "%04d-%02d-%02d %02d:%02d:%02d", yr, mon, day, hh, mm, ss);
 	value_list->cbValue = SQL_NTS;
 
 	SQL_CHK_ERR (srv_handle->cgw_hstmt,
@@ -1624,12 +1640,24 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    break;
 	  }
 
+	/* db_datetime_encode () checks only the date, and a client may send any time. Refuse what the TIMESTAMP branch
+	 * refuses with db_time_encode (), and a millisecond past 999: MySQL would store -1:04:06 as 01:04:06 and take
+	 * 5000 ms as .5000, half a second, and the Oracle nanoseconds would leave the range of the fraction or overflow. */
+	if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 || ms < 0 || ms > 999)
+	  {
+	    err_code = ER_TIME_CONVERSION;
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err_code, 0);
+	    break;
+	  }
+
 	if (curr_dbms_type == CAS_CGW_DBMS_MYSQL || curr_dbms_type == CAS_CGW_DBMS_MARIADB)
 	  {
 	    c_data_type = SQL_C_CHAR;
 	    sql_bind_type = SQL_TYPE_TIMESTAMP;
 
-	    sprintf (value_list->time_stemp_str_val, "%d-%d-%d %d:%d:%d.%d", yr, mon, day, hh, mm, ss, ms);
+	    /* The digits after the point are a fraction of a second, so 5 ms is .005: ".5" would be read as 500 ms. */
+	    sprintf (value_list->time_stemp_str_val, "%04d-%02d-%02d %02d:%02d:%02d.%03d", yr, mon, day, hh, mm, ss,
+		     ms);
 	    value_list->cbValue = SQL_NTS;
 
 	    SQL_CHK_ERR (srv_handle->cgw_hstmt,
@@ -1655,7 +1683,8 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    value_list->tss_val.hour = hh;
 	    value_list->tss_val.minute = mm;
 	    value_list->tss_val.second = ss;
-	    value_list->tss_val.fraction = ms;
+	    /* fraction counts billionths of a second */
+	    value_list->tss_val.fraction = ms * 1000000;
 	    value_list->cbValue = (SQLLEN) sizeof (value_list->tss_val);
 
 	    SQL_CHK_ERR (srv_handle->cgw_hstmt,
@@ -2334,15 +2363,23 @@ ODBC_ERROR:
   return ER_FAILED;
 }
 
+/*
+ * cgw_make_bind_value () - bind the values of an execute request to the statement of a handle
+ *   return: NO_ERROR or an error code
+ *   hdbc(in): connected ODBC handle
+ *   srv_handle(in/out): the handle keeps the values until the next execute or until it is freed
+ *   num_bind(in): number of parameter markers
+ *   argc(in), argv(in): type and value of each parameter
+ *
+ * Note: SQLBindParameter () takes the address of a value and SQLExecute () reads it. A fetch that goes back to the
+ *   first row executes the statement again (cgw_fetch_result), so the values must outlive the execute request.
+ */
 int
-cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int argc, void **argv,
-		     ODBC_BIND_INFO ** ret_val)
+cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int argc, void **argv)
 {
   int i, type_idx, val_idx;
   int err_code;
   ODBC_BIND_INFO *bind_value_list = NULL;
-
-  *ret_val = NULL;
 
   if (srv_handle == NULL)
     {
@@ -2356,6 +2393,8 @@ cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int 
       return ER_CGW_NUM_BIND;
     }
 
+  cgw_free_bind_value (srv_handle);
+
   bind_value_list = (ODBC_BIND_INFO *) MALLOC (sizeof (ODBC_BIND_INFO) * num_bind);
   if (bind_value_list == NULL)
     {
@@ -2364,6 +2403,7 @@ cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int 
     }
 
   memset (bind_value_list, 0, sizeof (ODBC_BIND_INFO) * num_bind);
+  srv_handle->cgw_bind_list = bind_value_list;
 
   for (i = 0; i < num_bind; i++)
     {
@@ -2372,21 +2412,42 @@ cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int 
       err_code = cgw_set_bindparam (hdbc, srv_handle, i + 1, argv[type_idx], argv[val_idx], &(bind_value_list[i]));
       if (err_code < 0)
 	{
-	  for (int j = 0; j < i; j++)
-	    {
-	      if (bind_value_list[j].wchar_val)
-		{
-		  FREE_MEM (bind_value_list[j].wchar_val);
-		}
-	    }
-	  FREE_MEM (bind_value_list);
+	  cgw_free_bind_value (srv_handle);
 	  return err_code;
 	}
     }
 
-  *ret_val = bind_value_list;
-
   return NO_ERROR;
+}
+
+/*
+ * cgw_free_bind_value () - free the values cgw_make_bind_value () left in a handle
+ *   srv_handle(in/out): handle whose statement is executed with new values, or freed, next
+ *
+ * Note: the statement forgets the addresses first, so that it never holds one of a freed value. Otherwise an execute
+ *   that fails before all its values are bound would leave the statement pointing at freed memory.
+ */
+void
+cgw_free_bind_value (T_SRV_HANDLE * srv_handle)
+{
+  ODBC_BIND_INFO *bind_value_list = (ODBC_BIND_INFO *) srv_handle->cgw_bind_list;
+
+  if (bind_value_list == NULL)
+    {
+      return;
+    }
+
+  if (srv_handle->cgw_hstmt != NULL)
+    {
+      (void) SQLFreeStmt (srv_handle->cgw_hstmt, SQL_RESET_PARAMS);
+    }
+
+  for (int i = 0; i < srv_handle->num_markers; i++)
+    {
+      FREE_MEM (bind_value_list[i].string_val);
+      FREE_MEM (bind_value_list[i].wchar_val);
+    }
+  FREE_MEM (srv_handle->cgw_bind_list);
 }
 
 int

@@ -1136,6 +1136,7 @@ parser_free_parser (PARSER_CONTEXT * parser)
     {
       free_and_init (parser->static_sql_host_vars);
     }
+  parser->static_sql_host_var_count = 0;
 
   /* INTO labels of a static SQL which have not been taken by the caller (e.g. on a compile error) */
   if (parser->external_into_label)

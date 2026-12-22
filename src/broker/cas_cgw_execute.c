@@ -330,7 +330,6 @@ ux_cgw_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
   int num_bind = 0;
   SQLLEN row_count = 0;
   T_BROKER_VERSION client_version = req_info->client_version;
-  ODBC_BIND_INFO *bind_data_list = NULL;
   T_CGW_HANDLE *cgw_handle = NULL;
 
   err_code = cgw_get_handle (&cgw_handle);
@@ -355,7 +354,7 @@ ux_cgw_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
   if (num_bind > 0)
     {
-      err_code = cgw_make_bind_value (cgw_handle->hdbc, srv_handle, num_bind, argc, argv, &bind_data_list);
+      err_code = cgw_make_bind_value (cgw_handle->hdbc, srv_handle, num_bind, argc, argv);
       if (err_code < 0)
 	{
 	  err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
@@ -388,7 +387,7 @@ ux_cgw_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
   /* A fresh execute opens a new result cursor at the beginning.  Reset the fetched-position
    * tracker so the prefetch that immediately follows does not mis-detect a mid-scan rewind
    * (cgw_fetch_result: cursor_pos == 1 && srv_handle->cursor_pos > 1) and close+re-execute the
-   * statement with the bind buffers this function frees just below. */
+   * statement for nothing. */
   srv_handle->cursor_pos = 0;
   if (srv_handle->stmt_type == CUBRID_STMT_SELECT)
     {
@@ -411,18 +410,6 @@ ux_cgw_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
   if (do_commit_after_execute (*srv_handle))
     {
       req_info->need_auto_commit = TRAN_AUTOCOMMIT;
-    }
-
-  if (bind_data_list)
-    {
-      for (int i = 0; i < num_bind; i++)
-	{
-	  if (bind_data_list[i].wchar_val)
-	    {
-	      FREE_MEM (bind_data_list[i].wchar_val);
-	    }
-	}
-      FREE_MEM (bind_data_list);
     }
 
   err_code = cgw_set_execute_info (srv_handle, net_buf, srv_handle->stmt_type);
@@ -481,10 +468,6 @@ execute_error:
 
   errors_in_transaction++;
 
-  if (bind_data_list)
-    {
-      FREE_MEM (bind_data_list);
-    }
   return err_code;
 }
 
@@ -947,6 +930,7 @@ ux_cgw_free_stmt (T_SRV_HANDLE * srv_handle)
 
   cgw_cleanup_col_bindings (srv_handle);
   cgw_free_stmt (srv_handle);
+  cgw_free_bind_value (srv_handle);
 }
 
 static char
