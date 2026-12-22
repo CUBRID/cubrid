@@ -55,7 +55,7 @@
 
 #define DEFAULT_OBSTACK_CHUNK_SIZE      32768	/* 1024 x 32 */
 #define OSTK_MIN_CHUNK_SIZE             4096
-#define OSTK_ALIGNMENT                  16
+#define OSTK_ALIGNMENT                  MAX_ALIGNMENT	/* a hash list scan keeps an entry per row: no padding to 16 */
 
 /* An obstack heap: requests are bumped out of chunks taken from one heap, and all chunks go back at destroy. */
 typedef struct ostk_chunk OSTK_CHUNK;
