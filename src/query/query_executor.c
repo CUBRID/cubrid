@@ -666,8 +666,7 @@ static int qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 static int qexec_gby_skip_open (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, bool partial);
 static bool qexec_covered_visit_allowed (XASL_NODE * xasl, AGGREGATE_TYPE * agg_list);
 static bool qexec_covered_scan_visitable (ACCESS_SPEC_TYPE * spec);
-static XASL_NODE *qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl,
-					    bool mvcc_select_lock_needed);
+static XASL_NODE *qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl);
 static int qexec_covered_visit (THREAD_ENTRY * thread_p, void *arg, bool key_start, bool * stop);
 static void qexec_gby_skip_attach (XASL_NODE * xasl);
 static bool qexec_gby_skip_can_visit (XASL_NODE * xasl);
@@ -28673,7 +28672,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	    {
 	      qexec_gby_skip_attach (xasl);
 	    }
-	  else if ((xptr = qexec_covered_visit_scan (xasl, fixed_scan_xasl, mvcc_select_lock_needed)) != NULL)
+	  else if ((xptr = qexec_covered_visit_scan (xasl, fixed_scan_xasl)) != NULL)
 	    {
 	      /* the innermost scan hands each selected key to the block; a scan opened again without the visit (the
 	       * next partition) delivers its rows as usual */
@@ -34897,7 +34896,6 @@ qexec_covered_scan_visitable (ACCESS_SPEC_TYPE * spec)
  *				 block where the B-tree selects it, under the leaf latch; NULL otherwise
  *   xasl(in): the block
  *   fixed_scan_xasl(in): the scan node the block lets keep its page (qexec_execute_mainblock_internal ()), or NULL
- *   mvcc_select_lock_needed(in): the block's scans take row locks
  *
  * Note: Whether a scan may keep its page is the block's one decision, shared with the sequential heap scan. Asked
  *       here is only what the visit does not reproduce, and such a scan copies its keys to the covering list as
@@ -34905,11 +34903,11 @@ qexec_covered_scan_visitable (ACCESS_SPEC_TYPE * spec)
  *       scanning.
  */
 static XASL_NODE *
-qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl, bool mvcc_select_lock_needed)
+qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl)
 {
   XASL_NODE *inner = fixed_scan_xasl, *xptr;
 
-  if (inner == NULL || inner->scan_ptr != NULL || mvcc_select_lock_needed
+  if (inner == NULL || inner->scan_ptr != NULL
       || (xasl->type != BUILDLIST_PROC && xasl->type != BUILDVALUE_PROC)
       || xasl->scan_op_type != S_SELECT || xasl->selected_upd_list != NULL
       || xasl->instnum_val != NULL || xasl->instnum_pred != NULL || xasl->max_iterations != -1
@@ -34923,6 +34921,11 @@ qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl, bool mv
     {
       if (xptr->merge_spec != NULL || xptr->spec_list == NULL || xptr->spec_list->next != NULL
 	  || xptr->spec_list->type != TARGET_CLASS)
+	{
+	  return NULL;
+	}
+      /* a scan gives back the lock of a row when the scans after it return none, and the visit returns none */
+      if (xptr->spec_list->s_id.mvcc_select_lock_needed)
 	{
 	  return NULL;
 	}
