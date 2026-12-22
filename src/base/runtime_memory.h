@@ -158,6 +158,19 @@ extern void rtmem_check_pressure_hook (void);
 extern void rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc);
 extern void rtmem_periodic_check (void);
 
+/* Bytes the allocator holds by use (memory monitor) */
+typedef struct rtmem_held_bytes RTMEM_HELD_BYTES;
+struct rtmem_held_bytes
+{
+  uint64_t thread_heap;		/* extents of the thread heaps */
+  uint64_t query_context;	/* extents of the query contexts */
+  uint64_t work_buffer;		/* sort, hash and other work buffers */
+  uint64_t kept_free;		/* empty extents kept for the next request */
+  uint64_t plan_cache;		/* units of the plan pool in use */
+  uint64_t plan_cache_free;	/* its free units */
+};
+extern void rtmem_get_held_bytes (RTMEM_HELD_BYTES * held);
+
 /* Global accounting queries and updates (used by work_memory and session states) */
 extern int64_t rtmem_get_untunable_bytes (void);
 extern void rtmem_account_tunable_delta (int64_t delta_bytes);

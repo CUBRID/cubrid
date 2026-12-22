@@ -26,6 +26,7 @@
 #include <algorithm>
 
 #include "memory_monitor_sr.hpp"
+#include "runtime_memory.h"
 #include "scope_exit.hpp"
 
 bool mmon_disabled = true;
@@ -294,6 +295,25 @@ retry:
     for (const auto &[stat_name, stat_id] : m_stat_name_map)
       {
 	server_info.stat_info.emplace_back (stat_name, get_stat_mem_usage (stat_id));
+      }
+
+    // the runtime memory allocator maps its memory itself, so no allocation call counts it
+    RTMEM_HELD_BYTES held;
+    rtmem_get_held_bytes (&held);
+    const std::pair<const char *, uint64_t> rtmem_stats[] =
+    {
+      {"base/runtime_memory.c:thread_heap", held.thread_heap},
+      {"base/runtime_memory.c:query_context", held.query_context},
+      {"base/runtime_memory.c:work_buffer", held.work_buffer},
+      {"base/runtime_memory.c:kept_free", held.kept_free},
+      {"base/runtime_memory.c:plan_cache", held.plan_cache},
+      {"base/runtime_memory.c:plan_cache_free", held.plan_cache_free}
+    };
+    for (const auto &[stat_name, bytes] : rtmem_stats)
+      {
+	server_info.stat_info.emplace_back (stat_name, bytes);
+	server_info.total_mem_usage += bytes;
+	server_info.num_stat++;
       }
 
     // This funciton is for sorting the vector in descending order by memory usage

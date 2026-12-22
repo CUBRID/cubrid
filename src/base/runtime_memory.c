@@ -355,8 +355,12 @@ typedef struct alignas (64) rtmem_stat_stripe
 {
   int64_t untunable;
   int64_t freeable;
+  int64_t qctx;			/* part of untunable: extents of query contexts */
+  int64_t workbuf;		/* extents and mappings of work buffers */
+  int64_t external;		/* part of untunable: memory counted here that others allocated with malloc */
 } rtmem_stat_stripe_t;
-static rtmem_stat_stripe_t g_rtmem_stats[RTMEM_STAT_STRIPES] = { {0, 0} };
+
+static rtmem_stat_stripe_t g_rtmem_stats[RTMEM_STAT_STRIPES];
 static rtmem_padded_i64_t g_rtmem_tunable = { 0 };
 static rtmem_padded_u64_t g_rtmem_reclaim_epoch = { 0 };
 static rtmem_padded_u64_t g_rtmem_pressure = { 0 };
@@ -1239,6 +1243,50 @@ rtmem_add_untunable (rtmem_query_account_t * account, int64_t delta, size_t stri
 }
 
 static inline void
+rtmem_add_qctx (int64_t delta, size_t stripe)
+{
+  __atomic_fetch_add (&g_rtmem_stats[stripe].qctx, delta, __ATOMIC_RELAXED);
+}
+
+static inline void
+rtmem_add_workbuf (int64_t delta, size_t stripe)
+{
+  __atomic_fetch_add (&g_rtmem_stats[stripe].workbuf, delta, __ATOMIC_RELAXED);
+}
+
+/*
+ * rtmem_get_held_bytes () - the memory the allocator holds, by its use, for the memory monitor
+ *
+ * Note: Counted where extents are taken and given back, so an allocation costs nothing for it. Address space that is
+ *       only reserved is not part of it.
+ */
+void
+rtmem_get_held_bytes (RTMEM_HELD_BYTES * held)
+{
+  int64_t untunable = 0, freeable = 0, qctx = 0, workbuf = 0, external = 0;
+
+  for (size_t i = 0; i < RTMEM_STAT_STRIPES; i++)
+    {
+      untunable += __atomic_load_n (&g_rtmem_stats[i].untunable, __ATOMIC_RELAXED);
+      freeable += __atomic_load_n (&g_rtmem_stats[i].freeable, __ATOMIC_RELAXED);
+      qctx += __atomic_load_n (&g_rtmem_stats[i].qctx, __ATOMIC_RELAXED);
+      workbuf += __atomic_load_n (&g_rtmem_stats[i].workbuf, __ATOMIC_RELAXED);
+      external += __atomic_load_n (&g_rtmem_stats[i].external, __ATOMIC_RELAXED);
+    }
+  /* the sums are read while others change them: a difference can pass below zero for a moment */
+  int64_t thread_heap = untunable - qctx - external;
+  held->thread_heap = (thread_heap > 0) ? (uint64_t) thread_heap : 0;
+  held->query_context = (qctx > 0) ? (uint64_t) qctx : 0;
+  held->work_buffer = (workbuf > 0) ? (uint64_t) workbuf : 0;
+  held->kept_free = (freeable > 0) ? (uint64_t) freeable : 0;
+
+  size_t pool_free;
+  size_t pool = rtmem_get_pool_bytes (&pool_free);
+  held->plan_cache = pool - MIN (pool, pool_free);
+  held->plan_cache_free = pool_free;
+}
+
+static inline void
 rtmem_add_freeable (int64_t delta, size_t stripe)
 {
   if (delta != 0)
@@ -1262,6 +1310,7 @@ rtmem_account_add_external_untunable (rtmem_query_account_t * acc, int64_t delta
   if (delta_bytes != 0)
     {
       /* External allocations have no runtime heap and may run during teardown without a thread entry; use stripe 0. */
+      __atomic_fetch_add (&g_rtmem_stats[0].external, delta_bytes, __ATOMIC_RELAXED);
       int64_t prev = __atomic_fetch_add (&g_rtmem_stats[0].untunable, delta_bytes, __ATOMIC_RELAXED);
       if (acc != NULL)
 	{
@@ -2419,7 +2468,7 @@ rtmem_trim_segments (rtmem_segment_t ** seg_head, size_t * freeable_bytes_p, siz
 static rtmem_extent_meta_t *
 rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next_seg_bytes_p,
 		    size_t * freeable_bytes_p, size_t * untunable_bytes_p, rtmem_query_account_t * account,
-		    rtmem_heap_t * cache_heap)
+		    rtmem_heap_t * cache_heap, uint32_t heap_kind)
 {
   ext_bytes = rtmem_align_up (ext_bytes, RTMEM_GRANULE_SIZE);
   uint32_t need = (uint32_t) (ext_bytes >> RTMEM_GRANULE_SHIFT);
@@ -2507,6 +2556,14 @@ rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next
       rtmem_add_freeable (-((int64_t) rbytes), stripe);
     }
 
+  if (heap_kind == RTMEM_KIND_QUERY_CTX)
+    {
+      rtmem_add_qctx ((int64_t) ext_bytes, stripe);
+    }
+  else if (heap_kind == RTMEM_KIND_WORKBUF)
+    {
+      rtmem_add_workbuf ((int64_t) ext_bytes, stripe);
+    }
   if (untunable_bytes_p != NULL)
     {
       *untunable_bytes_p += ext_bytes;
@@ -2518,6 +2575,7 @@ rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next
 	}
     }
 
+  meta->heap_kind = heap_kind;
   meta->base = ext_base;
   meta->size = ext_bytes;
   meta->segment = chosen_seg;
@@ -2550,9 +2608,18 @@ rtmem_return_extent (rtmem_extent_meta_t * meta, rtmem_extent_meta_t ** ext_head
   uint32_t off = meta->seg_granule_offset;
   size_t ext_bytes = meta->size;
   uint32_t cnt = (uint32_t) (ext_bytes >> RTMEM_GRANULE_SHIFT);
+  uint32_t heap_kind = meta->heap_kind;
   rtmem_meta_free (cache_heap, meta);
 
   size_t stripe = rtmem_heap_stripe (cache_heap);
+  if (heap_kind == RTMEM_KIND_QUERY_CTX)
+    {
+      rtmem_add_qctx (-((int64_t) ext_bytes), stripe);
+    }
+  else if (heap_kind == RTMEM_KIND_WORKBUF)
+    {
+      rtmem_add_workbuf (-((int64_t) ext_bytes), stripe);
+    }
   if (untunable_bytes_p != NULL)
     {
       assert (*untunable_bytes_p >= ext_bytes);
@@ -2645,6 +2712,10 @@ rtmem_alloc_direct_extent (size_t req_size, uint64_t owner_tid, rtmem_heap_t * o
   *direct_head = meta;
 
   *untunable_bytes_p += map_bytes;
+  if (shard != NULL)
+    {
+      rtmem_add_qctx ((int64_t) map_bytes, rtmem_heap_stripe (owner_heap));
+    }
   rtmem_add_untunable (account, (int64_t) map_bytes, rtmem_heap_stripe (owner_heap));
   return meta;
 }
@@ -2671,6 +2742,10 @@ rtmem_free_direct_extent (rtmem_extent_meta_t * meta, rtmem_extent_meta_t ** dir
   void *raw_base = meta->raw_base;
   size_t raw_size = meta->raw_size;
 
+  if (meta->qctx_shard != NULL)
+    {
+      rtmem_add_qctx (-((int64_t) map_bytes), stripe);
+    }
   rtmem_side_table_clear_range (base, map_bytes);
   rtmem_os_munmap (raw_base, raw_size);
   free (meta);
@@ -2707,12 +2782,11 @@ rtmem_workbuf_alloc (size_t size)
     {
       rtmem_extent_meta_t *meta =
 	rtmem_carve_extent (map_sz, &heap->segments_head, &heap->next_seg_bytes, &heap->freeable_bytes,
-			    NULL, NULL, heap);
+			    NULL, NULL, heap, RTMEM_KIND_WORKBUF);
       if (meta == NULL)
 	{
 	  return NULL;
 	}
-      meta->heap_kind = RTMEM_KIND_WORKBUF;
       meta->owner_heap = heap;
 #if !defined (NDEBUG)
       meta->owner_tid = (heap->owner_tid != 0) ? heap->owner_tid : rtmem_self_tid ();
@@ -2729,7 +2803,12 @@ rtmem_workbuf_alloc (size_t size)
 
 #if !defined (WINDOWS)
   void *p = mmap (NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  return (p == MAP_FAILED) ? NULL : p;
+  if (p == MAP_FAILED)
+    {
+      return NULL;
+    }
+  rtmem_add_workbuf ((int64_t) map_sz, rtmem_heap_stripe (heap));
+  return p;
 #else
   return malloc (size);
 #endif
@@ -2761,6 +2840,7 @@ rtmem_workbuf_free (void *ptr, size_t size)
     }
   size_t map_sz = rtmem_align_up (size, RTMEM_GRANULE_SIZE);
   (void) munmap (ptr, map_sz);
+  rtmem_add_workbuf (-((int64_t) map_sz), rtmem_heap_stripe (NULL));
 #else
   (void) size;
   free (ptr);
@@ -3202,14 +3282,13 @@ rtmem_heap_alloc_slow (rtmem_heap_t * heap, size_t size, size_t req_chunk)
     }
   rtmem_extent_meta_t *meta =
     rtmem_carve_extent (ext_sz, &heap->segments_head, &heap->next_seg_bytes, &heap->freeable_bytes,
-			&heap->untunable_bytes, heap->account, heap);
+			&heap->untunable_bytes, heap->account, heap, RTMEM_KIND_THREAD_LOCAL);
   if (meta == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
       return NULL;
     }
   heap->next_extent_bytes = rtmem_next_extent_step (ext_sz);
-  meta->heap_kind = RTMEM_KIND_THREAD_LOCAL;
 #if !defined (NDEBUG)
   meta->owner_tid = heap->owner_tid;
 #endif
@@ -3424,6 +3503,7 @@ rtmem_qctx_get_or_create_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_hea
 	  size_t ext_sz = shard->extents_head->size;
 	  size_t stripe = rtmem_heap_stripe (cur_heap);
 	  rtmem_add_freeable (-((int64_t) ext_sz), stripe);
+	  rtmem_add_qctx ((int64_t) ext_sz, stripe);
 	  rtmem_add_untunable_ex (qctx->account, (int64_t) ext_sz, stripe, false);
 	  shard->freeable_bytes -= ext_sz;
 	  shard->mapped_bytes = ext_sz;
@@ -3483,6 +3563,7 @@ rtmem_qctx_drop_warm_inline_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_
     {
       size_t ext_sz = shard->extents_head->size;
       rtmem_add_freeable (-((int64_t) ext_sz), stripe);
+      rtmem_add_qctx ((int64_t) ext_sz, stripe);
       rtmem_add_untunable_ex (NULL, (int64_t) ext_sz, stripe, false);
       shard->freeable_bytes -= ext_sz;
       shard->mapped_bytes = ext_sz;
@@ -3596,6 +3677,7 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 	  rtmem_extent_meta_t *ext = shard->extents_head;
 	  size_t ext_sz = ext->size;
 	  size_t stripe = (size_t) cur_heap->stripe;
+	  rtmem_add_qctx (-((int64_t) ext_sz), stripe);
 	  rtmem_add_untunable_ex (qctx->account, -((int64_t) ext_sz), stripe, false);
 	  rtmem_add_freeable ((int64_t) ext_sz, stripe);
 	  shard->mapped_bytes = 0;
@@ -4000,14 +4082,13 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
 	}
       rtmem_extent_meta_t *meta =
 	rtmem_carve_extent (ext_sz, &shard->segments_head, &shard->next_seg_bytes, &shard->freeable_bytes,
-			    &shard->mapped_bytes, qctx->account, cur_heap);
+			    &shard->mapped_bytes, qctx->account, cur_heap, RTMEM_KIND_QUERY_CTX);
       if (meta == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 	  return NULL;
 	}
       shard->next_extent_bytes = rtmem_next_extent_step (ext_sz);
-      meta->heap_kind = RTMEM_KIND_QUERY_CTX;
       meta->qctx_shard = shard;
 
       meta->prev = NULL;
