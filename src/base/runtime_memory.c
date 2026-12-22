@@ -56,8 +56,10 @@ extern UINTPTR private_heap_id;
  * ========================================================================== */
 
 #if defined (__GNUC__) || defined (__clang__)
+#define RTMEM_NOINLINE __attribute__ ((noinline))
 #define RTMEM_NOINLINE_COLD __attribute__ ((noinline, cold))
 #else
+#define RTMEM_NOINLINE
 #define RTMEM_NOINLINE_COLD
 #endif
 
@@ -4107,6 +4109,53 @@ rtmem_free_tl_empty_pressure_slow (rtmem_heap_t * heap, rtmem_extent_meta_t * me
   rtmem_heap_sync_first_ext (heap);
 }
 
+/*
+ * rtmem_heap_free_chunk () - give a chunk back to the thread heap that owns it, on the thread of that heap
+ *   return: true when its extent is empty now and in no free list: rtmem_heap_empty_extent () must follow
+ */
+static inline bool
+rtmem_heap_free_chunk (rtmem_heap_t * heap, void *ptr)
+{
+  rtmem_chunk_hdr_t *hdr = ((rtmem_chunk_hdr_t *) ptr) - 1;
+  size_t csz = (size_t) (hdr->size_and_flags & RTMEM_SIZE_MASK);
+  bool ext_empty = rtmem_chunk_release (&heap->fl, hdr);
+  assert (heap->live_chunks > 0 && heap->live_bytes >= csz);
+  heap->live_chunks--;
+  heap->live_bytes -= csz;
+  return ext_empty;
+}
+
+/*
+ * rtmem_heap_empty_extent () - keep an extent that just became empty for the next request, or return it under pressure
+ */
+static inline void
+rtmem_heap_empty_extent (rtmem_heap_t * heap, rtmem_extent_meta_t * meta)
+{
+  if (__builtin_expect (!rtmem_under_pressure_fast () && heap->seen_reclaim_epoch == rtmem_get_reclaim_epoch (), 1))
+    {
+      rtmem_fl_reinsert_extent (&heap->fl, meta->base);
+    }
+  else
+    {
+      rtmem_free_tl_empty_pressure_slow (heap, meta);
+    }
+}
+
+/*
+ * rtmem_free_thread_local () - free a chunk of a RTMEM_KIND_THREAD_LOCAL extent
+ */
+static inline void
+rtmem_free_thread_local (rtmem_extent_meta_t * meta, void *ptr)
+{
+  rtmem_heap_t *heap = meta->owner_heap;
+  assert (heap != NULL && meta->owner_tid == rtmem_self_tid () && heap->owner_tid == rtmem_self_tid ());
+
+  if (__builtin_expect (rtmem_heap_free_chunk (heap, ptr), 0))
+    {
+      rtmem_heap_empty_extent (heap, meta);
+    }
+}
+
 static RTMEM_NOINLINE_COLD bool
 rtmem_free_slow (UINTPTR heap_id, void *ptr)
 {
@@ -4151,28 +4200,7 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
 
   if (meta->heap_kind == RTMEM_KIND_THREAD_LOCAL)
     {
-      rtmem_heap_t *heap = meta->owner_heap;
-      assert (heap != NULL && meta->owner_tid == rtmem_self_tid () && heap->owner_tid == rtmem_self_tid ());
-
-      rtmem_chunk_hdr_t *hdr = ((rtmem_chunk_hdr_t *) ptr) - 1;
-      size_t csz = (size_t) (hdr->size_and_flags & RTMEM_SIZE_MASK);
-      bool ext_empty = rtmem_chunk_release (&heap->fl, hdr);
-      assert (heap->live_chunks > 0 && heap->live_bytes >= csz);
-      heap->live_chunks--;
-      heap->live_bytes -= csz;
-
-      if (__builtin_expect (ext_empty, 0))
-	{
-	  bool pressure = rtmem_under_pressure_fast () || (heap->seen_reclaim_epoch != rtmem_get_reclaim_epoch ());
-	  if (pressure)
-	    {
-	      rtmem_free_tl_empty_pressure_slow (heap, meta);
-	    }
-	  else
-	    {
-	      rtmem_fl_reinsert_extent (&heap->fl, meta->base);
-	    }
-	}
+      rtmem_free_thread_local (meta, ptr);
       return true;
     }
 
@@ -4268,6 +4296,24 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
   return true;
 }
 
+/*
+ * rtmem_free_older_extent () - free under a thread heap what is not in its newest extent
+ *
+ * Note: A heap that grew frees most of its chunks here, so it is not cold; it is not inlined either, for the registers
+ *       it needs would be saved by every free.
+ */
+static RTMEM_NOINLINE bool
+rtmem_free_older_extent (UINTPTR heap_id, void *ptr)
+{
+  rtmem_extent_meta_t *meta = rtmem_side_table_lookup (ptr);
+  if (__builtin_expect (meta != NULL && meta->heap_kind == RTMEM_KIND_THREAD_LOCAL, 1))
+    {
+      rtmem_free_thread_local (meta, ptr);
+      return true;
+    }
+  return rtmem_free_slow (heap_id, ptr);
+}
+
 bool
 rtmem_free (UINTPTR heap_id, void *ptr)
 {
@@ -4284,26 +4330,13 @@ rtmem_free (UINTPTR heap_id, void *ptr)
 		  && heap->extents_head->owner_heap == heap
 		  && (char *) heap->extents_head->base + sizeof (rtmem_chunk_hdr_t) == (char *) heap->first_ext_lo
 		  && heap->extents_head->owner_tid == rtmem_self_tid () && heap->owner_tid == rtmem_self_tid ());
-	  rtmem_chunk_hdr_t *hdr = ((rtmem_chunk_hdr_t *) ptr) - 1;
-	  size_t csz = (size_t) (hdr->size_and_flags & RTMEM_SIZE_MASK);
-	  bool ext_empty = rtmem_chunk_release (&heap->fl, hdr);
-	  assert (heap->live_chunks > 0 && heap->live_bytes >= csz);
-	  heap->live_chunks--;
-	  heap->live_bytes -= csz;
-	  if (__builtin_expect (ext_empty, 0))
+	  if (__builtin_expect (rtmem_heap_free_chunk (heap, ptr), 0))
 	    {
-	      if (__builtin_expect (!rtmem_under_pressure_fast ()
-				    && heap->seen_reclaim_epoch == rtmem_get_reclaim_epoch (), 1))
-		{
-		  rtmem_fl_reinsert_extent (&heap->fl, (char *) heap->first_ext_lo - sizeof (rtmem_chunk_hdr_t));
-		}
-	      else
-		{
-		  rtmem_free_tl_empty_pressure_slow (heap, heap->extents_head);
-		}
+	      rtmem_heap_empty_extent (heap, heap->extents_head);
 	    }
 	  return true;
 	}
+      return rtmem_free_older_extent (heap_id, ptr);
     }
   return rtmem_free_slow (heap_id, ptr);
 }
