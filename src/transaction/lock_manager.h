@@ -255,6 +255,8 @@ struct lk_res
 extern void lock_remove_all_inst_locks (THREAD_ENTRY * thread_p, int tran_index, const OID * class_oid, LOCK lock);
 #endif /* SERVER_MODE */
 extern int lock_initialize (void);
+extern int lock_expand_tran_lock_table (int total_indices);
+extern int lock_get_tran_index_capacity (void);
 extern void lock_finalize (void);
 extern int lock_hold_object_instant (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid, LOCK lock);
 extern int lock_object_wait_msecs (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid, LOCK lock,
@@ -291,6 +293,9 @@ extern void lock_unlock_object (THREAD_ENTRY * thread_p, const OID * oid, const 
 extern void lock_unlock_objects_lock_set (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset);
 extern void lock_unlock_classes_lock_hint (THREAD_ENTRY * thread_p, LC_LOCKHINT * lockhint);
 extern void lock_unlock_all (THREAD_ENTRY * thread_p);
+#if defined (SERVER_MODE)
+extern bool lock_is_tran_waited_for (int tran_index);
+#endif /* SERVER_MODE */
 extern LOCK lock_get_object_lock (const OID * oid, const OID * class_oid);
 extern bool lock_has_xlock (THREAD_ENTRY * thread_p);
 extern bool lock_is_deadlock_victim (const THREAD_ENTRY * thread_p);
@@ -305,6 +310,7 @@ extern int lock_reacquire_crash_locks (THREAD_ENTRY * thread_p, LK_ACQUIRED_LOCK
 extern void lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_LOCKS * acqlocks);
 extern void lock_dump_acquired (FILE * fp, LK_ACQUIRED_LOCKS * acqlocks);
 extern void lock_clear_deadlock_victim (int tran_index);
+extern void lock_set_never_victim (int tran_index, bool never_victim);
 extern unsigned int lock_get_number_object_locks (void);
 extern int lock_initialize_composite_lock (THREAD_ENTRY * thread_p, LK_COMPOSITE_LOCK * comp_lock);
 extern int lock_add_composite_lock (THREAD_ENTRY * thread_p, LK_COMPOSITE_LOCK * comp_lock, const OID * oid,
@@ -314,6 +320,7 @@ extern void lock_abort_composite_lock (LK_COMPOSITE_LOCK * comp_lock);
 extern int lock_get_lock_holder_tran_index (THREAD_ENTRY * thread_p, char **out_buf, int waiter_index, LK_RES * res);
 extern int lock_has_lock_on_object (const OID * oid, const OID * class_oid, LOCK lock);
 extern bool lock_is_held_only_by_writers (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid);
+extern bool lock_has_other_tran_on_object (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid);
 extern bool lock_class_has_other_writer (THREAD_ENTRY * thread_p, const OID * class_oid);
 extern bool lock_class_has_conflicting_holder (THREAD_ENTRY * thread_p, const OID * class_oid, LOCK lock);
 extern int lock_rep_read_tran (THREAD_ENTRY * thread_p, LOCK lock, int cond_flag);

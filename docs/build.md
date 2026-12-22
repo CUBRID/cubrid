@@ -11,7 +11,7 @@ See [install_build_requirements.md](install_build_requirements.md) and `CMakeLis
 
 - Pass an explicit build target, e.g. `./build.sh -m <mode> build`, or use `cmake --preset <preset> && cmake --build --preset <preset>` (presets are in `CMakePresets.json`).
 - Without a target, `build.sh` runs `all` (`clean build dist` for `release`/`debug`/`optdebug`). `clean` deletes everything inside the `-b` build directory (default `build_x86_64_<mode>`) and the `-p` prefix (default `<build directory>/_install/CUBRID`). Point neither at a directory you want to keep, such as a live `$CUBRID` or another build tree.
-- `./build.sh -h` lists the options, but `-i` and `-a` are not implemented (they print usage and exit 1), and its `-b` default text is out of date (CBRD-28411).
+- `./build.sh -h` lists the options and targets. Options must come before targets. Before it creates a directory or runs a target, `build.sh` checks the source path (`-s`, which must have `src`), the target machine (`-t`), the mode (`-m`), the generator (`-g`), the compiler (`-C`), `-x`, the package names (`-z`) and the targets, so a typo in them fails before `clean` runs. The paths of `-b`, `-p`, `-o` and `-j` and the options of `-c` are not checked then. CCI_XA is on by default; turn it off with `-x off`.
 
 ## Scratch Install
 
@@ -29,6 +29,6 @@ Before finalizing engine C/C++ changes, verify both `release` and one assert-ena
 
 Configure with `-DUNIT_TESTS=ON` or `-DUNIT_TEST_<MODULE>=ON` (see `unit_tests/CMakeLists.txt`) and build the test targets. Module-level steps are in [unit_tests/AGENTS.md](../unit_tests/AGENTS.md).
 
-- `ctest` runs only modules whose `CMakeLists.txt` calls `add_test`; run any other module's `test_<module>` binary directly (CBRD-28388 tracks the missing registrations).
+- Every enabled module registers its tests with `add_test`, so `ctest` runs them all; the table in [unit_tests/AGENTS.md](../unit_tests/AGENTS.md) lists the test names and the modes left out of `ctest`.
 - Use `ctest --no-tests=error`: plain `ctest` with no registered test prints "No tests were found" and exits 0.
 - No CI workflow configures `UNIT_TESTS` or runs `ctest`, so run the affected module's tests locally.

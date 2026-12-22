@@ -113,6 +113,14 @@ static int log_recovery_get_redo_parallel_count ();
 
 static void log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const LOG_LSA * end_redo_lsa);
 static void log_recovery_2pc_reactivate_mvccids (THREAD_ENTRY * thread_p);
+static void log_recovery_2pc_restore_unique_stats (THREAD_ENTRY * thread_p);
+static int log_recovery_2pc_restore_tran_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+static int log_recovery_2pc_read_redo_data (THREAD_ENTRY * thread_p, log_reader & reader, LOG_RCVINDEX rcvindex,
+					    LOG_ZIP * zip, bool * found);
+static int log_recovery_2pc_find_prepare (log_reader & reader, const LOG_TDES * tdes, LOG_LSA * prepare_lsa,
+					  LOG_LSA * before_prepare_lsa);
+static void log_recovery_2pc_restore_saved_spaces (THREAD_ENTRY * thread_p);
+static int log_recovery_2pc_restore_tran_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_recovery_2pc_restore_prev_versions (THREAD_ENTRY * thread_p);
 static void log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_TDES * tdes,
 							 LOG_PAGE * log_page);
@@ -460,7 +468,7 @@ log_rv_redo_record (THREAD_ENTRY * thread_p, log_reader & log_pgptr_reader,
   /* Note the the data page rcv->pgptr has been fetched by the caller */
 
   if (log_rv_get_unzip_and_diff_redo_log_data
-      (thread_p, log_pgptr_reader, rcv, undo_length, undo_data, redo_unzip) != NO_ERROR)
+      (thread_p, log_pgptr_reader, rcv, RV_NOT_DEFINED, undo_length, undo_data, redo_unzip) != NO_ERROR)
     {
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_redo_record");
       return;
@@ -714,6 +722,7 @@ log_rv_get_unzip_log_data (THREAD_ENTRY * thread_p, int length, log_reader & log
  *   length(in): log data size
  *   log_reader(in/out):
  *   rcv(in/out): Recovery structure for recovery function
+ *   rcvindex(in): recovery index of the log record; needed only with undo data
  *   undo_length(in): undo data length
  *   undo_data(in): undo data
  *   redo_unzip(out): extracted redo data; required to be passed by address because
@@ -726,7 +735,8 @@ log_rv_get_unzip_log_data (THREAD_ENTRY * thread_p, int length, log_reader & log
  */
 int
 log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & log_pgptr_reader,
-					 LOG_RCV * rcv, int undo_length, const char *undo_data, LOG_ZIP & redo_unzip)
+					 LOG_RCV * rcv, LOG_RCVINDEX rcvindex, int undo_length, const char *undo_data,
+					 LOG_ZIP & redo_unzip)
 {
   bool is_zip = false;
   LOG_ZIP *local_unzip_ptr = nullptr;
@@ -741,7 +751,13 @@ log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & l
     {
       if (undo_length > 0 && undo_data != nullptr)
 	{
-	  (void) log_diff (undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data);
+	  if (!log_diff (rcvindex, undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data))
+	    {
+	      /* the writer does not make such a diff: the log is corrupted */
+	      assert (false);
+	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_get_unzip_and_diff_redo_log_data");
+	      return ER_FAILED;
+	    }
 	}
     }
   // *INDENT-OFF*
@@ -809,7 +825,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
     }
 
   er_log_debug (ARG_FILE_LINE, "RECOVERY: start with %lld|%d and stop at %lld", LSA_AS_ARGS (&log_Gl.hdr.chkpt_lsa),
-		stopat != NULL ? *stopat : -1);
+		(long long) (stopat != NULL ? *stopat : -1));
 
   /* measure the heap pages that redo and undo change into an empty table (an SA mode process can restart again) */
   heap_bestspace_rv_start ();
@@ -841,11 +857,11 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
    * There are two possible cases here:
    * 1. recovery finds MVCC op log records after last checkpoint, so vacuum can start its recovery from last MVCC op
    *    log record.
-   * 2. no MVCC op log record is found, so vacuum has to start recovery from checkpoint LSA. It will go
-   *    backwards record by record until it either finds a MVCC op log record or until it reaches last block in
-   *    vacuum data.
+   * 2. no MVCC op log record is found, so vacuum has to start recovery from checkpoint LSA, or from the last vacuum
+   *    complete record that redo meets. It will go backwards record by record until it either finds a MVCC op log
+   *    record or until it reaches last block in vacuum data or a vacuum complete record.
    */
-  vacuum_notify_server_crashed (&rcv_lsa);
+  vacuum_set_recovery_lsa (&rcv_lsa);
 
   /*
    * First,  ANALYSIS the log to find the state of the transactions
@@ -897,7 +913,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 	  || vacuum_find_last_mvcc_op_log_lsa (thread_p, &start_redolsa, oldest_pageid - 1, LOG_CS_FORCE_USE,
 					       &log_Gl.hdr.mvcc_op_log_lsa) != NO_ERROR)
 	{
-	  /* left to the search vacuum does from the checkpoint when it boots, as the second case above says */
+	  /* left to the search vacuum does when it boots, as the second case above says */
 	  LSA_SET_NULL (&log_Gl.hdr.mvcc_op_log_lsa);
 	  er_clear ();
 	}
@@ -2004,6 +2020,19 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
       chkpt_trans = (LOG_INFO_CHKPT_TRANS *) area;
     }
 
+  /* Grow the table at once for the transactions of the checkpoint, rather than a quarter at a time as each is found:
+   * the in-doubt 2PC branches a restart restores can be many more than the indices the table starts with. */
+  if (logtb_rv_keep_free_indices (thread_p, chkpt.ntrans) != NO_ERROR)
+    {
+      if (area != NULL)
+	{
+	  free_and_init (area);
+	}
+
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
+      return ER_FAILED;
+    }
+
   /* Add the transactions to the transaction table */
   for (i = 0; i < chkpt.ntrans; i++)
     {
@@ -2588,6 +2617,7 @@ log_rv_analysis_record (THREAD_ENTRY * thread_p, LOG_RECTYPE log_type, int tran_
     case LOG_REPLICATION_DATA:
     case LOG_REPLICATION_STATEMENT:
     case LOG_DUMMY_HA_SERVER_STATE:
+    case LOG_DUMMY_WSET_LABEL:
     case LOG_DUMMY_OVF_RECORD:
     case LOG_DUMMY_OOS_RECORD:
     case LOG_DUMMY_GENERIC:
@@ -2717,7 +2747,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
   int start_record_block, end_record_block;
   char null_buffer[block_size + MAX_ALIGNMENT], *null_block;
   int max_num_blocks = LOG_PAGESIZE / block_size;
-  int last_checked_page_id = NULL_PAGEID;
+  LOG_PAGEID last_checked_page_id = NULL_PAGEID;
   bool is_log_page_broken;
 
   aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
@@ -2789,8 +2819,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 		      LSA_COPY (&last_log_tdes->tail_lsa, &log_rec->prev_tranlsa);
 		      LSA_COPY (&last_log_tdes->undo_nxlsa, &log_rec->prev_tranlsa);
 		      er_log_debug (ARG_FILE_LINE, "%s: trid = %d, tail_lsa=%lld|%d\n",
-				    __func__, log_rec->trid, last_log_tdes->tail_lsa.pageid,
-				    last_log_tdes->tail_lsa.offset);
+				    __func__, log_rec->trid, LSA_AS_ARGS (&last_log_tdes->tail_lsa));
 		    }
 		}
 	      assert (!prev_lsa.is_null ());
@@ -2812,7 +2841,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 		  /* TDE Moudle has to be loaded because there are some TDE-encrypted log pages */
 		  logpb_fatal_error (thread_p, true, ARG_FILE_LINE,
 				     "log_recovery_analysis: log page %lld has been encrypted (TDE) and cannot be decrypted",
-				     log_page_p->hdr.logical_pageid);
+				     (long long) log_page_p->hdr.logical_pageid);
 		}
 	      else
 		{
@@ -2853,7 +2882,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 	    {
 #if !defined(NDEBUG)
 	      er_log_debug (ARG_FILE_LINE, "%s: log page %lld, checksum %d\n",
-			    __func__, log_page_p->hdr.logical_pageid, log_page_p->hdr.checksum);
+			    __func__, (long long) log_page_p->hdr.logical_pageid, log_page_p->hdr.checksum);
 	      if (prm_get_bool_value (PRM_ID_LOGPB_LOGGING_DEBUG))
 		{
 		  fileio_page_hexa_dump ((const char *) log_page_p, LOG_PAGESIZE);
@@ -2905,8 +2934,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 		  LSA_COPY (end_redo_lsa, &lsa);
 		  LSA_COPY (&prev_lsa, end_redo_lsa);
 		  prev_prev_lsa = prev_lsa;
-		  er_log_debug (ARG_FILE_LINE, "%s: broken record at LSA=%lld|%d ",
-				__func__, log_lsa.pageid, log_lsa.offset);
+		  er_log_debug (ARG_FILE_LINE, "%s: broken record at LSA=%lld|%d ", __func__, LSA_AS_ARGS (&log_lsa));
 		  break;
 		}
 	    }
@@ -2925,8 +2953,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 		  er_log_debug (ARG_FILE_LINE,
 				"log_recovery_analysis: ** WARNING: An end of the log record was not found."
 				"Latest log record at lsa = %lld|%d, first_corrupted_lsa = %lld|%d\n",
-				log_lsa.pageid, log_lsa.offset, first_corrupted_rec_lsa.pageid,
-				first_corrupted_rec_lsa.offset);
+				LSA_AS_ARGS (&log_lsa), LSA_AS_ARGS (&first_corrupted_rec_lsa));
 		}
 	      else if (log_rec->forw_lsa.pageid == log_lsa.pageid)
 		{
@@ -2955,8 +2982,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 			  er_log_debug (ARG_FILE_LINE,
 					"log_recovery_analysis: ** WARNING: An end of the log record was not found."
 					"Latest log record at lsa = %lld|%d, first_corrupted_lsa = %lld|%d\n",
-					log_lsa.pageid, log_lsa.offset, first_corrupted_rec_lsa.pageid,
-					first_corrupted_rec_lsa.offset);
+					LSA_AS_ARGS (&log_lsa), LSA_AS_ARGS (&first_corrupted_rec_lsa));
 			}
 		    }
 		}
@@ -3004,7 +3030,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 			{
 			  _er_log_debug (ARG_FILE_LINE,
 					 "%s: Partial page flush - first corrupted log record LSA = (%lld, %d)\n",
-					 __func__, (long long int) log_lsa.pageid, log_lsa.offset);
+					 __func__, LSA_AS_ARGS (&log_lsa));
 			}
 		      LOG_RESET_APPEND_LSA (&log_lsa);
 		      LSA_SET_NULL (&lsa);
@@ -3051,8 +3077,8 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 	      /* It seems to be a system error. Maybe a loop in the log */
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_recovery_analysis: ** System error: It seems to be a loop in the log\n."
-			    " Current log_rec at %lld|%d. Next log_rec at %lld|%d\n", (long long int) log_lsa.pageid,
-			    log_lsa.offset, (long long int) lsa.pageid, lsa.offset);
+			    " Current log_rec at %lld|%d. Next log_rec at %lld|%d\n",
+			    LSA_AS_ARGS (&log_lsa), LSA_AS_ARGS (&lsa));
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
 	      LSA_SET_NULL (&lsa);
 	      break;
@@ -3086,8 +3112,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_recovery_analysis: ** WARNING: An end of the log record was not found."
-			    " Will Assume = %lld|%d and Next Trid = %d\n",
-			    (long long int) hdr_append_lsa.pageid, hdr_append_lsa.offset, tran_id);
+			    " Will Assume = %lld|%d and Next Trid = %d\n", LSA_AS_ARGS (&hdr_append_lsa), tran_id);
 	      log_Gl.hdr.next_trid = tran_id;
 	    }
 
@@ -3240,7 +3265,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
       const LOG_LSA hdr_append_lsa = log_Gl.hdr.append_lsa;
 
       _er_log_debug (ARG_FILE_LINE, "log_recovery_analysis: end of analysis phase, append_lsa = (%lld|%d) \n",
-		     (long long int) hdr_append_lsa.pageid, hdr_append_lsa.offset);
+		     LSA_AS_ARGS (&hdr_append_lsa));
     }
 
   return;
@@ -3575,6 +3600,305 @@ log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_
 }
 
 /*
+ * log_recovery_2pc_restore_unique_stats - give the in-doubt transactions back the unique statistics they collected
+ *
+ * Note: The statistics live only in memory, and the commit of an in-doubt transaction applies them to the indexes.
+ *       Its prepare logged them in the record just before the prepare record (logtb_tran_log_unique_stats_for_2pc).
+ *       A prepare logged without that record (older version) leaves the statistics empty, as before, and so do a
+ *       malformed record and a failure to allocate or build the statistics. A log page that cannot be read and a
+ *       failure to copy or unzip the data of the record stop the restart, as everywhere else in recovery.
+ */
+static void
+log_recovery_2pc_restore_unique_stats (THREAD_ENTRY * thread_p)
+{
+  int i;
+
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+    {
+      LOG_TDES *tdes = LOG_FIND_TDES (i);
+
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->state == TRAN_UNACTIVE_2PC_PREPARE)
+	{
+	  if (log_recovery_2pc_restore_tran_unique_stats (thread_p, tdes) != NO_ERROR)
+	    {
+	      /* The error is in the error log (a malformed record or a failed allocation; a failure to read the log is
+	       * fatal before it gets here). Go on with empty statistics for this transaction, as an older version does:
+	       * its commit then leaves the unique statistics of its indexes off by its changes, but the restart
+	       * completes. */
+	      er_log_debug (ARG_FILE_LINE, "log_recovery_2pc_restore_unique_stats: trid = %d, gtrid = %d goes on with"
+			    " empty unique statistics\n", tdes->trid, tdes->gtrid);
+	      logtb_rv_2pc_clear_unique_stats (thread_p, tdes);
+	      er_clear ();
+	    }
+	}
+    }
+}
+
+/*
+ * log_recovery_2pc_read_redo_data - read the data of a redo log record of the given recovery index
+ *
+ * return: error code
+ *
+ *   reader(in/out): positioned at the start of the record (its header)
+ *   rcvindex(in): recovery index wanted
+ *   zip(in/out): the data, when found
+ *   found(out): whether the record has the recovery index; the data of other records is not read
+ */
+static int
+log_recovery_2pc_read_redo_data (THREAD_ENTRY * thread_p, log_reader & reader, LOG_RCVINDEX rcvindex, LOG_ZIP * zip,
+				 bool * found)
+{
+  bool is_zip = false;
+
+  *found = false;
+
+  reader.add_align (sizeof (LOG_RECORD_HEADER));
+  reader.advance_when_does_not_fit (sizeof (LOG_REC_REDO));
+  // *INDENT-OFF*
+  const LOG_REC_REDO redo = reader.reinterpret_copy_and_add_align<LOG_REC_REDO> ();
+  // *INDENT-ON*
+
+  if (redo.data.rcvindex != rcvindex)
+    {
+      return NO_ERROR;
+    }
+  *found = true;
+  return log_rv_get_unzip_log_data (thread_p, redo.length, reader, zip, is_zip);
+}
+
+/*
+ * log_recovery_2pc_restore_tran_unique_stats - restore the unique statistics of one in-doubt transaction
+ *
+ * return: error code
+ *
+ * Note: The records after the prepare belong to a commit that was interrupted by the crash and that the coordinator
+ *       will resume. Redo applied each RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT among them already, so the resumed commit
+ *       must not add the statistics of those indexes again.
+ */
+static int
+log_recovery_2pc_restore_tran_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  // *INDENT-OFF*
+  log_reader reader (LOG_CS_FORCE_USE);
+  // *INDENT-ON*
+  LOG_RECORD_HEADER rec_header;
+  LOG_LSA lsa, prepare_lsa;
+  LOG_ZIP *zip;
+  BTID btid;
+  bool found;
+  int error_code;
+
+  error_code = log_recovery_2pc_find_prepare (reader, tdes, &prepare_lsa, &lsa);
+  if (error_code != NO_ERROR || LSA_ISNULL (&prepare_lsa) || LSA_ISNULL (&lsa))
+    {
+      return error_code;
+    }
+
+  zip = log_zip_alloc (IO_PAGESIZE);
+  if (zip == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  /* the record before the prepare */
+  if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
+    {
+      error_code = ER_FAILED;
+      goto end;
+    }
+  // *INDENT-OFF*
+  rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
+  // *INDENT-ON*
+  if (rec_header.type != LOG_REDO_DATA)
+    {
+      goto end;
+    }
+  error_code = log_recovery_2pc_read_redo_data (thread_p, reader, RVBT_2PC_UNIQUE_STATS, zip, &found);
+  if (error_code != NO_ERROR || !found)
+    {
+      goto end;
+    }
+  error_code = logtb_rv_2pc_restore_unique_stats (thread_p, tdes, zip->log_data, zip->data_length);
+  if (error_code != NO_ERROR)
+    {
+      goto end;
+    }
+
+  for (lsa = tdes->tail_lsa; LSA_GT (&lsa, &prepare_lsa); lsa = rec_header.prev_tranlsa)
+    {
+      if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
+	{
+	  error_code = ER_FAILED;
+	  goto end;
+	}
+      // *INDENT-OFF*
+      rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
+      // *INDENT-ON*
+      if (rec_header.type != LOG_REDO_DATA)
+	{
+	  continue;
+	}
+      error_code = log_recovery_2pc_read_redo_data (thread_p, reader, RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT, zip, &found);
+      if (error_code != NO_ERROR)
+	{
+	  goto end;
+	}
+      if (found)
+	{
+	  if (zip->data_length < OR_BTID_ALIGNED_SIZE)
+	    {
+	      assert (false);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	      error_code = ER_GENERIC_ERROR;
+	      goto end;
+	    }
+	  OR_GET_BTID (zip->log_data, &btid);
+	  logtb_rv_2pc_skip_applied_unique_stats (thread_p, tdes, &btid);
+	}
+    }
+
+end:
+  log_zip_free (zip);
+  return error_code;
+}
+
+/*
+ * log_recovery_2pc_find_prepare - find the prepare record of an in-doubt transaction
+ *
+ * return: error code
+ *
+ *   reader(in/out):
+ *   tdes(in): in-doubt transaction
+ *   prepare_lsa(out): LSA of its prepare record, null when it has none
+ *   before_prepare_lsa(out): LSA of the record it logged before the prepare record, null when none
+ */
+static int
+log_recovery_2pc_find_prepare (log_reader & reader, const LOG_TDES * tdes, LOG_LSA * prepare_lsa,
+			       LOG_LSA * before_prepare_lsa)
+{
+  LOG_RECORD_HEADER rec_header;
+  LOG_LSA lsa;
+
+  LSA_SET_NULL (prepare_lsa);
+  LSA_SET_NULL (before_prepare_lsa);
+
+  for (lsa = tdes->tail_lsa; !LSA_ISNULL (&lsa); lsa = rec_header.prev_tranlsa)
+    {
+      if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      // *INDENT-OFF*
+      rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
+      // *INDENT-ON*
+      if (rec_header.type == LOG_2PC_PREPARE)
+	{
+	  *prepare_lsa = lsa;
+	  *before_prepare_lsa = rec_header.prev_tranlsa;
+	  break;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * log_recovery_2pc_restore_saved_spaces - give the in-doubt transactions back the space they saved for their undo
+ *
+ * Note: Other transactions cannot take the space a transaction freed on a page until it ends, so that its rollback
+ *       can put the old records back. The saved space lives only in memory, and its prepare logged it
+ *       (log_2pc_log_saved_spaces). A prepare logged without that record (older version) saves no space after the
+ *       restart, as before. A malformed entry or a failure to allocate keeps the space restored before it; that space
+ *       is released with the transaction like the rest. A log page that cannot be read and a failure to copy or unzip
+ *       the data of the record stop the restart, as everywhere else in recovery.
+ */
+static void
+log_recovery_2pc_restore_saved_spaces (THREAD_ENTRY * thread_p)
+{
+  int i;
+
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+    {
+      LOG_TDES *tdes = LOG_FIND_TDES (i);
+
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->state == TRAN_UNACTIVE_2PC_PREPARE)
+	{
+	  if (log_recovery_2pc_restore_tran_saved_spaces (thread_p, tdes) != NO_ERROR)
+	    {
+	      /* The error is in the error log. The restart completes, but a rollback of this transaction may not find
+	       * room for its old records, as in an older version. */
+	      er_log_debug (ARG_FILE_LINE, "log_recovery_2pc_restore_saved_spaces: trid = %d, gtrid = %d goes on"
+			    " without all of its saved space\n", tdes->trid, tdes->gtrid);
+	      er_clear ();
+	    }
+	}
+    }
+}
+
+/*
+ * log_recovery_2pc_restore_tran_saved_spaces - restore the saved space of one in-doubt transaction
+ *
+ * return: error code
+ */
+static int
+log_recovery_2pc_restore_tran_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  // *INDENT-OFF*
+  log_reader reader (LOG_CS_FORCE_USE);
+  // *INDENT-ON*
+  LOG_RECORD_HEADER rec_header;
+  LOG_LSA lsa, prepare_lsa;
+  LOG_ZIP *zip;
+  bool found = false;
+  int i, error_code;
+
+  error_code = log_recovery_2pc_find_prepare (reader, tdes, &prepare_lsa, &lsa);
+  if (error_code != NO_ERROR || LSA_ISNULL (&prepare_lsa))
+    {
+      return error_code;
+    }
+
+  zip = log_zip_alloc (IO_PAGESIZE);
+  if (zip == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  /* The prepare logs the record right before the prepare record, or right before the unique statistics record that
+   * it logs right before the prepare record. */
+  for (i = 0; i < 2 && !found && !LSA_ISNULL (&lsa); i++)
+    {
+      if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
+	{
+	  error_code = ER_FAILED;
+	  break;
+	}
+      // *INDENT-OFF*
+      rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
+      // *INDENT-ON*
+      if (rec_header.type != LOG_REDO_DATA)
+	{
+	  break;
+	}
+      error_code = log_recovery_2pc_read_redo_data (thread_p, reader, RVSP_2PC_SAVED_SPACES, zip, &found);
+      if (error_code != NO_ERROR)
+	{
+	  break;
+	}
+      lsa = rec_header.prev_tranlsa;
+    }
+
+  if (error_code == NO_ERROR && found)
+    {
+      error_code = spage_rv_2pc_restore_saved_spaces (thread_p, tdes->trid, &tdes->first_save_entry, zip->log_data,
+						      zip->data_length);
+    }
+
+  log_zip_free (zip);
+  return error_code;
+}
+
+/*
  * log_recovery_refuse_no_logging_index_replay () - fail-stop a media recovery replay that reaches a record left
  *   by a no-logging index build (loaddb).  Its index pages were never WAL-logged, so replaying past it
  *   cannot reconstruct them.  A replay in which the index would survive always dispatches either the
@@ -3901,7 +4225,7 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 		er_log_debug (ARG_FILE_LINE,
 			      "log_recovery_redo: ** System error: It seems to be a loop in the log\n."
 			      " Current log_rec at %lld|%d. Next log_rec at %lld|%d\n",
-			      (long long int) log_lsa_pageid, log_lsa_offset, (long long int) lsa.pageid, lsa.offset);
+			      (long long int) log_lsa_pageid, log_lsa_offset, LSA_AS_ARGS (&lsa));
 		logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_redo");
 		LSA_SET_NULL (&lsa);
 		break;
@@ -4001,8 +4325,11 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 
 		if (rec_info_redo.m_logrec.data.rcvindex == RVVAC_COMPLETE)
 		  {
-		    /* Reset log header MVCC info */
+		    /* Reset log header MVCC info here, in log order, before later MVCC op records set it again. The redo
+		     * of this record does not reset it: in server mode it may run on a parallel redo worker later. */
 		    logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
+		    /* MVCC op records before this one are vacuumed: the search for lost blocks must not go past it */
+		    vacuum_set_recovery_lsa (&rcv_lsa);
 		  }
 
 		rcv_redo_perf_stat.time_and_increment (cublog::PERF_STAT_ID_READ_LOG);
@@ -4279,6 +4606,7 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 	    case LOG_REPLICATION_DATA:
 	    case LOG_REPLICATION_STATEMENT:
 	    case LOG_DUMMY_HA_SERVER_STATE:
+	    case LOG_DUMMY_WSET_LABEL:
 	    case LOG_DUMMY_OVF_RECORD:
 	    case LOG_DUMMY_OOS_RECORD:
 	    case LOG_DUMMY_GENERIC:
@@ -4349,11 +4677,11 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
     const auto duration_async_ms = std::chrono::duration_cast <std::chrono::milliseconds> (
           std::chrono::system_clock::now () - time_start_main);
     _er_log_debug (ARG_FILE_LINE,
-		   "log_recovery_redo_perf:  parallel_count=%2d  reusable_jobs_count=%6d  flush_back_count=%4d\n"
+		   "log_recovery_redo_perf:  parallel_count=%2d  reusable_jobs_count=%6llu  flush_back_count=%4llu\n"
 		   "log_recovery_redo_perf:  setting_up=%6lld  main=%6lld  async=%6lld (ms)\n",
 		   log_recovery_redo_parallel_count,
-		   cublog::PARALLEL_REDO_REUSABLE_JOBS_COUNT,
-		   cublog::PARALLEL_REDO_REUSABLE_JOBS_FLUSH_BACK_COUNT,
+		   (unsigned long long) cublog::PARALLEL_REDO_REUSABLE_JOBS_COUNT,
+		   (unsigned long long) cublog::PARALLEL_REDO_REUSABLE_JOBS_FLUSH_BACK_COUNT,
 		   (long long) duration_setting_up_ms.count (),
 		   (long long) duration_main_ms.count (),
 		   (long long) duration_async_ms.count ());
@@ -4368,6 +4696,8 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
    * skip the self-lock wait. */
   log_recovery_2pc_reactivate_mvccids (thread_p);
   log_recovery_2pc_restore_prev_versions (thread_p);
+  log_recovery_2pc_restore_unique_stats (thread_p);
+  log_recovery_2pc_restore_saved_spaces (thread_p);
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_PHASE_FINISHING_UP, 1, "REDO");
 
@@ -5068,7 +5398,7 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		{
 #if defined(CUBRID_DEBUG)
 		  er_log_debug (ARG_FILE_LINE, "log_recovery_undo: SYSTEM ERROR for log located at %lld|%d\n",
-				(long long int) log_lsa.pageid, log_lsa.offset);
+				LSA_AS_ARGS (&log_lsa));
 #endif /* CUBRID_DEBUG */
 		  logtb_free_tran_index_with_undo_lsa (thread_p, &max_undo_lsa);
 		}
@@ -5080,7 +5410,7 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		      /* This looks like a system error in the analysis phase */
 #if defined(CUBRID_DEBUG)
 		      er_log_debug (ARG_FILE_LINE, "log_recovery_undo: SYSTEM ERROR for log located at %lld|%d\n",
-				    (long long int) log_lsa.pageid, log_lsa.offset);
+				    LSA_AS_ARGS (&log_lsa));
 #endif /* CUBRID_DEBUG */
 		      logtb_free_tran_index_with_undo_lsa (thread_p, &max_undo_lsa);
 		    }
@@ -5226,6 +5556,7 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		case LOG_REPLICATION_DATA:
 		case LOG_REPLICATION_STATEMENT:
 		case LOG_DUMMY_HA_SERVER_STATE:
+		case LOG_DUMMY_WSET_LABEL:
 		case LOG_DUMMY_OVF_RECORD:
 		case LOG_DUMMY_OOS_RECORD:
 		case LOG_DUMMY_GENERIC:
@@ -5328,8 +5659,8 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 #if defined(CUBRID_DEBUG)
 		  er_log_debug (ARG_FILE_LINE,
 				"log_recovery_undo: SYSTEM ERROR for log located at %lld|%d,"
-				" Bad log_rectype = %d\n (%s).\n", (long long int) log_lsa.pageid, log_lsa.offset,
-				log_rtype, log_to_string (log_rtype));
+				" Bad log_rectype = %d\n (%s).\n", LSA_AS_ARGS (&log_lsa), log_rtype,
+				log_to_string (log_rtype));
 #endif /* CUBRID_DEBUG */
 		  /* Remove the transaction from the recovery process */
 		  assert (false);
@@ -5862,7 +6193,8 @@ log_recovery_resetlog (THREAD_ENTRY * thread_p, const LOG_LSA * new_append_lsa, 
   LOG_RESET_PREV_LSA (new_prev_lsa);
 
   log_Gl.hdr.mvcc_op_log_lsa.set_null ();
-  log_Gl.hdr.vacuum_last_blockid = 0;
+  /* no block is known to be vacuumed, not even block 0 */
+  log_Gl.hdr.vacuum_last_blockid = VACUUM_NULL_LOG_BLOCKID;
 
   // set a flag that active log was reset; some operations may be affected
   log_Gl.hdr.was_active_log_reset = true;
@@ -6246,6 +6578,11 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
     case LOG_DUMMY_HA_SERVER_STATE:
       LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_HA_SERVER_STATE), &log_lsa, log_pgptr);
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_HA_SERVER_STATE), &log_lsa, log_pgptr);
+      break;
+
+    case LOG_DUMMY_WSET_LABEL:
+      LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_WSET_LABEL), &log_lsa, log_pgptr);
+      LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_WSET_LABEL), &log_lsa, log_pgptr);
       break;
 
     case LOG_SMALLER_LOGREC_TYPE:
@@ -6774,7 +7111,7 @@ log_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is_u
 	{
 	  /* Unexpected. */
 	  assert_release (false);
-	  return error_code;
+	  return ER_FAILED;
 	}
       /* Success. */
     }

@@ -260,8 +260,8 @@ struct qo_plan
   /* Rows this NL join is expected to emit under LIMIT: the LIMIT itself, or fewer when the outer runs out
    * first. Used as the next join level's driving row count and for the plan dump. */
   double limit_nljoin_guessed_card;
-  double limit_scan_fraction;	/* the share of its rows an index scan that skips the ORDER BY or GROUP BY of a LIMIT
-				 * query was charged for (qo_scan_limit_fraction ()); 1 when charged whole */
+  double limit_scan_fraction;	/* the share of its rows an index scan that stops at the LIMIT of the query was charged
+				 * for (qo_scan_limit_fraction ()); 1 when charged whole */
   double limit_whole_cpu_cost;	/* the variable cost of such a scan read whole; set when limit_scan_fraction < 1 */
   double limit_whole_io_cost;
   double iscan_index_rows;	/* index-condition-only rows per probe (before non-index filters); set by
@@ -342,6 +342,12 @@ struct qo_info
    * of a nested loop or merge join, an ordered input) reads best_no_order and planvec as it did.
    */
   QO_PLANVEC best_bitmap;
+
+  /*
+   * The cheapest plan of a part of a join that drives it up to a LIMIT without ORDER BY, or NULL. It is kept apart
+   * as well: its cost holds only as the outer of a nested loop (qo_plan_drives_limit_only ()).
+   */
+  QO_PLAN *limit_drive_plan;
 
   /*
    * The set of nodes joined by the plans at this node.
@@ -508,6 +514,13 @@ struct qo_planner
   /* the share of its rows a scan in the ORDER BY order reads before the LIMIT (qo_orderby_limit_fraction ()), or 1 */
   double orderby_limit_fraction;
 
+  /* the share of its rows an index scan that drives the query reads before a LIMIT without ORDER BY
+   * (qo_unordered_limit_fraction ()), or 1 */
+  double unordered_limit_fraction;
+
+  /* the index scan being generated is charged for that share in a join (qo_generate_limit_drive_scan ()) */
+  bool limit_drive_costing;
+
   /* a SORT-LIMIT plan is pricing its scan as one of LIMIT rows (qo_sort_cost ()): no share on top */
   bool sort_limit_costing;
 };
@@ -519,8 +532,9 @@ struct qo_planner
 #define QO_PLAN_VARIABLE_IO_COST_WHOLE(plan) \
   ((plan)->limit_scan_fraction < 1.0 ? (plan)->limit_whole_io_cost : (plan)->variable_io_cost)
 
-extern QO_PLAN *qo_planner_search (QO_ENV *);
+extern QO_PLAN *qo_planner_search (QO_ENV * env, bool try_merged_partitions);
 extern void qo_planner_free (QO_PLANNER *);
+extern void qo_planner_discard_candidate (QO_PLAN * plan, QO_PLANNER * planner);
 extern void qo_plans_stats (FILE *);
 extern void qo_info_stats (FILE *);
 
@@ -539,6 +553,10 @@ extern PT_NODE *qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group
 						 bool for_min_max_optimize);
 
 extern PRED_CLASS qo_classify (PT_NODE * node);
+/* the value of a predicate operand -- a constant, a host variable, or a cast of a constant to the type of the column
+ * it is compared with -- for the selectivity estimates; shared with the bind-value plan watch (histogram_cl.cpp) */
+extern DB_VALUE *qo_operand_value (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * column, DB_VALUE * buf);
+extern bool qo_is_hashable_expr (PARSER_CONTEXT * parser, PT_NODE * expr);
 
 extern QO_PLAN_PARALLEL_OPT_USE qo_check_hjoin_for_parallel_opt (QO_PLAN * plan);
 extern PT_NODE *qo_check_method_call_parallel_eligibility (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
@@ -548,8 +566,9 @@ extern PT_JOIN_TYPE qo_plan_semi_anti_join_type (QO_PLAN * plan);
 extern bool qo_nl_inner_memoize_is_useless (QO_PLAN * outer, QO_PLAN * inner, BITSET * key_segs);
 extern void qo_collect_inner_scan_terms (QO_PLAN * plan, BITSET * terms);
 extern bool qo_nl_inner_partitions_walk_per_row (QO_NODE * node);
-extern bool qo_nl_inner_scans_per_class (QO_PLAN * inner);
 extern bool qo_nl_inner_prunes_per_row (QO_NODE * node, BITSET * outer_nodes, BITSET * terms);
+extern bool qo_index_holds_all_rows (QO_ENV * env, QO_INDEX_ENTRY * index_entryp);
+extern bool qo_index_forbids_key_filter (QO_ENV * env, QO_NODE * node, QO_INDEX_ENTRY * index_entryp);
 
 /* selectivity of one between-range operator straight from the column histogram, with no
  * QO_ENV around it. Shared with the bind-value plan watch (histogram_cl.cpp), which prices the

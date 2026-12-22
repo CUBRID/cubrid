@@ -217,7 +217,7 @@ extern char db_Program_name[];
 
 #if defined(SA_MODE)
 extern int db_init (const char *program, int print_version, const char *dbname, const char *db_path,
-		    const char *vol_path, const char *log_path, const char *lob_path,
+		    const char *vol_path, const char *log_path, const char *lobfile_path,
 		    const char *host_name, const bool overwrite, const char *comments, const char *addmore_vols_file,
 		    int npages, int desired_pagesize, int log_npages, int desired_log_page_size,
 		    const char *lang_charset);
@@ -240,6 +240,7 @@ extern void db_drop_all_statements (DB_SESSION * session);
 #if !defined (SERVER_MODE)
 extern PARSER_CONTEXT *db_get_parser (DB_SESSION * session);
 extern int db_ensure_server_info (PARSER_CONTEXT * parser, int server_info_bits);
+extern int db_get_statement_datetime (DB_VALUE * result_datetime);
 #endif /* !defined (SERVER_MODE) */
 extern DB_NODE *db_get_statement (DB_SESSION * session, int id);
 extern DB_SESSION *db_make_session_for_one_statement_execution (FILE * file);
@@ -256,6 +257,7 @@ extern int db_value_put_db_data (DB_VALUE * value, const DB_DATA * data);
 extern DB_DATA *db_value_get_db_data (DB_VALUE * value);
 
 extern DB_OBJECT *db_create_internal (DB_OBJECT * obj);
+extern DB_OBJECT *db_create_without_defaults (DB_OBJECT * obj);
 extern DB_OBJECT *db_create_by_name_internal (const char *name);
 extern int db_put_internal (DB_OBJECT * obj, const char *name, DB_VALUE * value);
 extern DB_OTMPL *dbt_create_object_internal (DB_OBJECT * classobj, bool is_read_only);
@@ -293,8 +295,7 @@ extern int db_col_optimize (DB_COLLECTION * col);
 extern int db_get_connect_status (void);
 extern void db_set_connect_status (int status);
 #endif
-extern int db_set_otmpl_timestamps (DB_OTMPL * otmpl);
-extern int db_update_otmpl_timestamp (DB_OTMPL * otmpl);
-extern int db_update_obj_timestamp (DB_OBJECT * obj);
+extern int db_put_otmpl_timestamps (DB_OTMPL * otmpl, bool is_new);
+extern int db_put_obj_timestamps (DB_OBJECT * obj, bool is_new);
 
 #endif /* _DB_H_ */

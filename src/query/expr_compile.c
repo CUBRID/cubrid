@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -193,6 +192,31 @@ struct expr_compile_env
   bool at_generation;		/* compiled by a client at XASL generation */
   const void *share_pred;	/* at generation: share_spec's data filter compiled there (EXPR_PRED *); the server
 				 * takes the one its scan compiled (expr_share_attach ()) */
+  struct expr_nest_memo *nest_memo;	/* the nested programs of the compile this one is a part of; NULL at its
+					 * entry, where the build context puts its own (expr_build_ctx_begin ()) */
+};
+
+/* The nested programs one compile has built, by the node each is the program of (CBRD-28631).
+ * A node whose tables run out is rewound and compiled again as a program of its own (expr_compile_node ()), and the
+ * rewind drops the nested programs made below it; the compile of that program walks the same subtree and makes them
+ * again.  Along a chain deep on the left whose operands take several steps each ("case ... end + case ... end + ...",
+ * 200 terms) every such level doubled the work of the levels below: 29,522 nested compiles for 200 nodes.  A nested
+ * program depends on its node and the environment only -- it reads no cell of the program around it -- so the first
+ * one made for a node serves every later request for that node within the compile, the dropped ones included.  The
+ * table holds a reference of its own on each (EXPR_PROG.refcount) until the compile that opened it ends; a node that
+ * could not be compiled is kept with a NULL program, so it is not tried again either. */
+typedef struct expr_nest_memo_ent EXPR_NEST_MEMO_ENT;
+struct expr_nest_memo_ent
+{
+  const REGU_VARIABLE *regu;
+  EXPR_PROG *prog;		/* NULL: the node does not compile */
+};
+
+typedef struct expr_nest_memo EXPR_NEST_MEMO;
+struct expr_nest_memo
+{
+  EXPR_NEST_MEMO_ENT *ents;
+  int n, cap;
 };
 
 /* the environment of a compile on the server, on a clone's first evaluation */
@@ -210,6 +234,7 @@ expr_server_env (cubthread::entry * thread_p, val_descr * vd)
 #endif
   env.at_generation = false;
   env.share_pred = NULL;
+  env.nest_memo = NULL;
   return env;
 }
 
@@ -324,12 +349,87 @@ struct expr_build_ctx
   bool cell_shared[EXPR_MAX_STEPS];	/* the cell reads a filter slot: computed, though no step here */
   int n_shared;
 
-  bool side_effect;		/* the root being compiled holds a node that draws a serial, bumps a counter, seeds a
-				 * random, or sets or reads a session variable: its evaluation order against such a
-				 * node in another column is observable (expr_arith_side_effect ()) */
-
   EXPR_COMPILE_ENV env;		/* who compiles, and the plan's host variables */
+  EXPR_NEST_MEMO own_memo;	/* env.nest_memo of the compile this context opens (expr_build_ctx_begin ()) */
 };
+
+/* the build context of a compile: zeroed, with the caller's environment.  The context of a compile that is not a part
+ * of another one (env->nest_memo is NULL) opens the table of nested programs its parts share */
+static void
+expr_build_ctx_begin (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * env)
+{
+  memset (bctx, 0, sizeof (*bctx));
+  bctx->env = *env;
+  if (bctx->env.nest_memo == NULL)
+    {
+      bctx->env.nest_memo = &bctx->own_memo;
+    }
+}
+
+/* the end of the context: the table it opened gives its references back -- a nested program no step of the finished
+ * program holds is freed here */
+static void
+expr_build_ctx_end (EXPR_BUILD_CTX * bctx)
+{
+  int i;
+
+  if (bctx->env.nest_memo != &bctx->own_memo)
+    {
+      return;
+    }
+  for (i = 0; i < bctx->own_memo.n; i++)
+    {
+      expr_prog_free (bctx->own_memo.ents[i].prog);
+    }
+  if (bctx->own_memo.ents != NULL)
+    {
+      free_and_init (bctx->own_memo.ents);
+    }
+  bctx->own_memo.n = bctx->own_memo.cap = 0;
+}
+
+/* the nested program the compile has for the node: true when it has an entry (*prog NULL: the node does not compile) */
+static bool
+expr_nest_memo_find (const EXPR_NEST_MEMO * memo, const REGU_VARIABLE * regu, EXPR_PROG ** prog)
+{
+  int i;
+
+  for (i = memo->n - 1; i >= 0; i--)
+    {
+      if (memo->ents[i].regu == regu)
+	{
+	  *prog = memo->ents[i].prog;
+	  return true;
+	}
+    }
+  return false;
+}
+
+/* keep the node's nested program (NULL: it does not compile) with a reference of the table's own; a table that cannot
+ * grow keeps nothing, and the node is compiled again when asked for */
+static void
+expr_nest_memo_add (EXPR_NEST_MEMO * memo, const REGU_VARIABLE * regu, EXPR_PROG * prog)
+{
+  if (memo->n >= memo->cap)
+    {
+      const int cap = (memo->cap > 0) ? memo->cap * 2 : 16;
+      EXPR_NEST_MEMO_ENT *ents = (EXPR_NEST_MEMO_ENT *) realloc (memo->ents, sizeof (EXPR_NEST_MEMO_ENT) * cap);
+
+      if (ents == NULL)
+	{
+	  return;
+	}
+      memo->ents = ents;
+      memo->cap = cap;
+    }
+  memo->ents[memo->n].regu = regu;
+  memo->ents[memo->n].prog = prog;
+  memo->n++;
+  if (prog != NULL)
+    {
+      prog->refcount++;
+    }
+}
 
 static void
 expr_pred_free (EXPR_PRED * pred)
@@ -394,7 +494,12 @@ expr_coerce_result_to_domain (DB_VALUE * result_p, TP_DOMAIN * domain_p, DB_TYPE
   const TP_DOMAIN_STATUS dom_status = tp_value_coerce_with_converter (result_p, result_p, domain_p, planned, conv);
   if (unlikely (dom_status != DOMAIN_COMPATIBLE))
     {
-      int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, result_p, domain_p);
+      /* CBRD-28928: as in qdata_coerce_result_to_domain (), the failed in-place coercion left result_p NULL; the
+       * error names the type the value had before it (tp_domain_status_er_set reads only the type of its source) */
+      DB_VALUE source;
+      db_make_null (&source);
+      db_value_domain_init (&source, planned, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
+      int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &source, domain_p);
       assert_release (error != NO_ERROR);
       return error;
     }
@@ -1621,6 +1726,11 @@ expr_k_generic (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
     }
   /* as fetch_peek_arith (), which this step replaces */
   assert (!regu_opcode_may_wait (a.arithptr->opcode) || !pgbuf_holds_heap_or_btree_page (ctx->thread_p));
+  /* a scalar stream marker is no operand (fetch_peek_arith () refuses it the same way) */
+  if (fetch_arith_reject_stream_operands (&a) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
   expr_frames_add (ctx, step->level);
   rc = ((FETCH_ARITH_OP) step->fn) (ctx->thread_p, &a);
   expr_frames_add (ctx, -step->level);
@@ -2090,8 +2200,8 @@ expr_new_step_with_cell (EXPR_BUILD_CTX * bctx, int kernel, int *cell_out)
 
 /* build-time position, taken before a node (or a root) is compiled so that everything the
  * attempt emitted can be dropped again when it is rejected */
-typedef struct expr_build_mark EXPR_BUILD_MARK;
-struct expr_build_mark
+typedef struct expr_build_mark_s EXPR_BUILD_MARK;
+struct expr_build_mark_s
 {
   int n_steps, n_cells, n_cse, n_slots, n_guards, n_node_cells, cur_guard, in_branch;
 };
@@ -2367,9 +2477,17 @@ expr_literal_same (const DB_VALUE * a, const DB_VALUE * b)
        * numeric_coerce_num_to_num (), which carries the sign as its own argument).
        * Comparing only the buffer made 1.5 and -1.5 the same literal, so "n * 1.5,
        * n * -1.5" shared one step and returned the first column's value twice. */
-      return DB_VALUE_PRECISION (a) == DB_VALUE_PRECISION (b) && DB_VALUE_SCALE (a) == DB_VALUE_SCALE (b)
-	&& (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (a) ? 1 : 0) == (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (b) ? 1 : 0)
-	&& memcmp (db_locate_numeric (a), db_locate_numeric (b), DB_NUMERIC_BUF_SIZE) == 0;
+      {
+	int precision_a, scale_a, precision_b, scale_b;
+	bool is_float_a, is_float_b;
+
+	/* a float NUMERIC keeps its digits and scale in the value header, not in the domain */
+	db_get_numeric_precision_and_scale (a, &precision_a, &scale_a, NULL, &is_float_a);
+	db_get_numeric_precision_and_scale (b, &precision_b, &scale_b, NULL, &is_float_b);
+	return is_float_a == is_float_b && precision_a == precision_b && scale_a == scale_b
+	  && (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (a) ? 1 : 0) == (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (b) ? 1 : 0)
+	  && memcmp (db_locate_numeric (a), db_locate_numeric (b), DB_NUMERIC_BUF_SIZE) == 0;
+      }
     case DB_TYPE_DATE:
       return *db_get_date (a) == *db_get_date (b);
     case DB_TYPE_TIME:
@@ -3253,14 +3371,14 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
     {
       return NULL;
     }
-  memset (bctx, 0, sizeof (*bctx));
-  bctx->env = *env;
+  expr_build_ctx_begin (bctx, env);
 
   /* a filter tree deeper than the limit stays interpreted (its own guard; the operand programs check theirs on the row) */
   pred = expr_scan_pred_build (bctx, pr, 0, prm_get_integer_value (PRM_ID_MAX_RECURSION_SQL_DEPTH), true);
   if (pred == NULL)
     {
       expr_build_free_preds (bctx);
+      expr_build_ctx_end (bctx);
       free_and_init (bctx);
       return NULL;
     }
@@ -3272,6 +3390,7 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
       /* nothing compiled (all-interp tree), or a single generic-compare leaf that would
        * make the same calls eval_pred_comp0 () makes: pure indirection, dropped */
       expr_pred_free (pred);
+      expr_build_ctx_end (bctx);
       free_and_init (bctx);
       return NULL;
     }
@@ -3283,12 +3402,14 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
 	  /* the step-owned predicate trees are gone with the failed finish; the tree's own
 	   * encoded indexes are meaningless without a program, so the filter stays interpreted */
 	  expr_pred_free (pred);
+	  expr_build_ctx_end (bctx);
 	  free_and_init (bctx);
 	  return NULL;
 	}
       expr_scan_pred_share_build (bctx, pred);
     }
   expr_pred_bind (pred);
+  expr_build_ctx_end (bctx);
   free_and_init (bctx);
   return pred;
 }
@@ -3313,6 +3434,7 @@ expr_scan_pred_compile_at_generation (const PRED_EXPR * pr)
   env.n_hostvars = 0;
   env.at_generation = true;
   env.share_pred = NULL;
+  env.nest_memo = NULL;
   return expr_scan_pred_compile_env (&env, pr);
 }
 
@@ -3875,6 +3997,11 @@ expr_scan_pred_kid_or_leaves (const void *compiled, int kid, const val_descr * v
   return pred->n_kids;
 }
 
+#endif /* SERVER_MODE || SA_MODE */
+
+/* The walkers below are built in every mode: a client that compiles a program at XASL generation asks the side-effect
+ * question of a list's columns too (expr_regu_has_side_effect ()). */
+
 /* The two questions a page batch asks of a filter term before it takes the term (expr_batch.c, eb_build_filter ()):
  * EXPR_RUNS_SIDE_EFFECT -- does a row's evaluation run a node with a side effect; EXPR_RUNS_QUERY -- does it run
  * another query.  The walkers below answer either one over the same nodes. */
@@ -3960,10 +4087,10 @@ expr_arith_takes_lock (OPERATOR_TYPE opcode)
 
 /* Does a row's evaluation of regu run, anywhere under its arithmetic, function and procedure-argument nodes:
  * EXPR_RUNS_SIDE_EFFECT -- a node with a side effect: a stored procedure call (TYPE_SP), or an operator
- * expr_arith_side_effect () names (a serial, INCR/DECR, a random number, a session variable).
- * expr_regu_has_side_effect () looks at the arithmetic subtree only, as its caller reorders arithmetic; a page
- * batch may evaluate a filter term on a row and then hand the row back to the row path, which evaluates it again,
- * so it must not take a term that runs such a node at all.
+ * expr_arith_side_effect () names (a serial, INCR/DECR, a random number, a session variable).  A program that
+ * computes some of a list's columns must not reorder such nodes against the others (expr_regu_has_side_effect ());
+ * a page batch may evaluate a filter term on a row and then hand the row back to the row path, which evaluates it
+ * again, so it must not take a term that runs such a node at all.
  * EXPR_RUNS_QUERY -- a node that runs another query: a regu with a linked XASL (a scalar subquery the fetch executes
  * before it reads the value), a list (TYPE_LIST_ID), a stored procedure call (TYPE_SP, which may run any query).
  * Such a node may open a scan whose ordered fix lets go of the page the batch holds and fixes it again, while the
@@ -4085,6 +4212,7 @@ expr_pred_runs (const PRED_EXPR * pr, const EXPR_RUNS_WHAT * what)
     }
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /* the same question of a node of the compiled filter: a fetched leaf's two operands (fetch_lhs/fetch_rhs are the
  * term's operands whether a side is compiled or fetched), an interpreted term's source, a connective's operands */
 static bool
@@ -4954,6 +5082,188 @@ expr_pred_or_raw_leaves (const void *or_src, const val_descr * vd, EXPR_RAW_LEAF
   return nd;
 }
 
+/* "integer column = integer constant" of an interpreted filter (a column of an exact integer type or DATE, a literal
+ * or host variable of a type that compares with it exactly), as a disjunct of an equality list
+ * (expr_pred_eq_list ()): by itself such a term is compiled, so expr_pred_term_raw_info () does not read it */
+static bool
+expr_pred_term_int_eq_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW_LEAF_INFO * out)
+{
+  const COMP_EVAL_TERM *et;
+  const REGU_VARIABLE *col, *k;
+  const DB_VALUE *kv;
+  DB_TYPE col_type, k_type;
+
+  memset (out, 0, sizeof (*out));
+  if (pr == NULL || pr->type != T_EVAL_TERM || pr->pe.m_eval_term.et_type != T_COMP_EVAL_TERM)
+    {
+      return false;
+    }
+  et = &pr->pe.m_eval_term.et.et_comp;
+  if (et->rel_op != R_EQ || et->lhs == NULL || et->rhs == NULL)
+    {
+      return false;
+    }
+  if (et->lhs->type == TYPE_ATTR_ID)
+    {
+      col = et->lhs;
+      k = et->rhs;
+    }
+  else if (et->rhs->type == TYPE_ATTR_ID)
+    {
+      col = et->rhs;
+      k = et->lhs;
+    }
+  else
+    {
+      return false;
+    }
+  if (col->domain == NULL || col->conv != NULL || k->conv != NULL)
+    {
+      return false;
+    }
+  kv = expr_raw_const_value (k, vd);
+  if (kv == NULL || DB_IS_NULL (kv))
+    {
+      return false;
+    }
+  col_type = TP_DOMAIN_TYPE (col->domain);
+  k_type = DB_VALUE_DOMAIN_TYPE (kv);
+  switch (col_type)
+    {
+    case DB_TYPE_SHORT:
+    case DB_TYPE_INTEGER:
+    case DB_TYPE_BIGINT:
+      if (k_type != DB_TYPE_SHORT && k_type != DB_TYPE_INTEGER && k_type != DB_TYPE_BIGINT)
+	{
+	  return false;
+	}
+      break;
+    case DB_TYPE_DATE:
+      if (k_type != DB_TYPE_DATE)
+	{
+	  return false;
+	}
+      break;
+    default:
+      return false;
+    }
+  out->col_regu = col;
+  out->col_is_lhs = (col == et->lhs);
+  out->fast_type = col_type;
+  out->rel_op = R_EQ;
+  out->k_value = kv;
+  return true;
+}
+
+/* a raw leaf that is "column = constant" and nothing more: a value fixed for the execution (not one a prologue
+ * computes, not an outer column reloaded when the scan is opened again), no LIKE, no NOT, no list */
+static bool
+expr_raw_info_is_col_eq_const (const EXPR_RAW_LEAF_INFO * info)
+{
+  return (info->col_regu != NULL && info->col_regu->type == TYPE_ATTR_ID && info->rel_op == R_EQ
+	  && info->k_value != NULL && info->k_cell == NULL && info->col2_regu == NULL && !info->k_is_outer_const
+	  && !info->like && !info->negate && info->k_set == NULL && info->sub_start == NULL && info->or_src == NULL);
+}
+
+/* one more disjunct of an equality list: the same column and type as the first */
+static bool
+expr_eq_list_add (const EXPR_RAW_LEAF_INFO * info, EXPR_RAW_LEAF_INFO * first, const DB_VALUE ** values, int n)
+{
+  if (!expr_raw_info_is_col_eq_const (info))
+    {
+      return false;
+    }
+  if (n == 0)
+    {
+      *first = *info;
+    }
+  else if (info->fast_type != first->fast_type
+	   || info->col_regu->value.attr_descr.id != first->col_regu->value.attr_descr.id
+	   || info->col_regu->value.attr_descr.cache_attrinfo != first->col_regu->value.attr_descr.cache_attrinfo)
+    {
+      return false;
+    }
+  values[n] = info->k_value;
+  return true;
+}
+
+/*
+ * expr_pred_eq_list () - an interpreted filter's OR term as a list of values one column equals
+ *   return: the number of values (2 or more), or -1 when the term is not such a list or is longer than cap
+ *   or_src(in): the OR term (a PRED_EXPR)
+ *   first(out): the first disjunct as a raw leaf: the column and the type of them all
+ *   values(out): the constants, in the order of the disjuncts
+ *
+ * "col IN (c1, ..., cn)" over a column no index serves arrives as "col = c1 OR ... OR col = cn".  A page batch
+ * takes an OR by its disjuncts only up to PRED_OR_RAW_MAX_DISJUNCTS (expr_pred_or_raw_leaves ()), each compared
+ * for every row; an OR of this shape, of any length up to cap, is the list of an IN leaf instead, which looks the
+ * row's value up once (bisecting the sorted values of a long integer list).
+ */
+int
+expr_pred_eq_list (const void *or_src, const val_descr * vd, EXPR_RAW_LEAF_INFO * first, const DB_VALUE ** values,
+		   int cap)
+{
+  const PRED_EXPR *disj[EXPR_EQ_LIST_MAX];
+  EXPR_RAW_LEAF_INFO info;
+  int nd, d;
+
+  if (or_src == NULL || ((const PRED_EXPR *) or_src)->type != T_PRED
+      || ((const PRED_EXPR *) or_src)->pe.m_pred.bool_op != B_OR)
+    {
+      return -1;
+    }
+  nd = expr_scan_pred_chain_collect ((const PRED_EXPR *) or_src, B_OR, disj, 0, MIN ((int) DIM (disj), cap));
+  if (nd < 2)
+    {
+      return -1;
+    }
+  for (d = 0; d < nd; d++)
+    {
+      if (!expr_pred_term_raw_info (disj[d], vd, &info) && !expr_pred_term_int_eq_info (disj[d], vd, &info))
+	{
+	  return -1;
+	}
+      if (!expr_eq_list_add (&info, first, values, d))
+	{
+	  return -1;
+	}
+    }
+  return nd;
+}
+
+/* the same of a compiled filter's term: an OR_N node of comparison leaves, or an OR the compiler left interpreted */
+int
+expr_scan_pred_kid_eq_list (const void *compiled, int kid, const val_descr * vd, EXPR_RAW_LEAF_INFO * first,
+			    const DB_VALUE ** values, int cap)
+{
+  const EXPR_PRED *root = (const EXPR_PRED *) compiled;
+  const EXPR_PRED *pred = (root != NULL) ? expr_scan_pred_kid ((EXPR_PRED *) root, kid) : NULL;
+  EXPR_RAW_LEAF_INFO info;
+  int d;
+
+  if (pred == NULL)
+    {
+      return -1;
+    }
+  if (pred->kind == EXPR_PRED_INTERP)
+    {
+      return expr_pred_eq_list (pred->fetch_src, vd, first, values, cap);
+    }
+  if (pred->kind != EXPR_PRED_OR_N || pred->n_kids < 2 || pred->n_kids > cap)
+    {
+      return -1;
+    }
+  for (d = 0; d < pred->n_kids; d++)
+    {
+      memset (&info, 0, sizeof (info));
+      if (!expr_scan_pred_node_raw_info (root, pred->kids[d], vd, &info) || !expr_eq_list_add (&info, first, values, d))
+	{
+	  return -1;
+	}
+    }
+  return pred->n_kids;
+}
+
 /* the constants a NUMERIC column compares with exactly, whichever of the two forms the term took */
 bool
 expr_numeric_cmp_const_ok (const DB_VALUE * k)
@@ -5191,7 +5501,7 @@ expr_compile_pred_impl (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, bool * comp
 	  {
 	    const LIKE_EVAL_TERM *et_like = &pr->pe.m_eval_term.et.et_like;
 	    DB_TYPE ts = expr_node_type (bctx, et_like->src);
-	    int c2, c3 = -1;
+	    int c3 = -1;
 
 	    /* string operands only, mirroring the interpreted path's support */
 	    if (ts != DB_TYPE_CHAR && ts != DB_TYPE_VARCHAR)
@@ -5715,6 +6025,8 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
       /* left, then right (when the node has one) for a non-NULL left (the LOB conversions) */
     case T_BLOB_TO_BIT:
     case T_CLOB_TO_CHAR:
+    case T_BFILE_TO_BIT:
+    case T_CFILE_TO_CHAR:
       return "L?r";
 
       /* the left operand */
@@ -5722,6 +6034,13 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
     case T_CHAR_TO_CLOB:
     case T_LOB_LENGTH:
     case T_CURRENT_VALUE_BY_OID:
+    case T_BIT_TO_BFILE:
+    case T_CHAR_TO_CFILE:
+    case T_LOBFILE_LENGTH:
+    case T_BFILE_TO_BLOB:
+    case T_BLOB_TO_BFILE:
+    case T_CFILE_TO_CLOB:
+    case T_CLOB_TO_CFILE:
       return "L";
 
       /* the right operand */
@@ -6002,10 +6321,23 @@ expr_compile_generic (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, TP_DOMAIN * e
 static int
 expr_compile_nested (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * compiled_something)
 {
-  EXPR_PROG *sub = expr_node_compile (&bctx->env, regu);
+  EXPR_PROG *sub = NULL;
   EXPR_STEP *step;
   int cell;
 
+  if (expr_nest_memo_find (bctx->env.nest_memo, regu, &sub))
+    {
+      /* made (or found not to compile) earlier in this compile, below a node that was rewound since */
+      if (sub != NULL)
+	{
+	  sub->refcount++;
+	}
+    }
+  else
+    {
+      sub = expr_node_compile (&bctx->env, regu);
+      expr_nest_memo_add (bctx->env.nest_memo, regu, sub);
+    }
   if (sub == NULL)
     {
       return -1;
@@ -6052,28 +6384,24 @@ expr_arith_side_effect (OPERATOR_TYPE opcode)
 }
 
 /*
- * expr_regu_has_side_effect () - does the arithmetic subtree under regu contain an operator with a side effect
- *				  (expr_arith_side_effect ())?  For a caller deciding whether compiling SOME of a
- *				  list's expressions would reorder such operators against the rest of the list (the
- *				  aggregate operand program, qdata_agg_operand_prog_compile ()).
+ * expr_regu_has_side_effect () - does evaluating regu run a node with a side effect anywhere in its tree: an operator
+ *				  expr_arith_side_effect () names or a stored procedure call, under arithmetic, the
+ *				  predicate of a CASE/DECODE/IF, function operands and procedure arguments
+ *				  (expr_regu_runs ())?
  *   return: true when it does
+ *
+ * For a caller deciding whether a program that computes SOME of a list's expressions would reorder such nodes
+ * against the rest of the list (the projection, expr_prog_compile_roots_impl (); the aggregate operands,
+ * expr_agg_roots ()).  It is a property of the tree, not of what a compile reached: a root the compiler gives up on
+ * before it meets its serial (a CASE whose condition has no kernel) still draws that serial when the consumer
+ * fetches it.
  */
 bool
 expr_regu_has_side_effect (const REGU_VARIABLE * regu)
 {
-  const ARITH_TYPE *arith;
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_SIDE_EFFECT, NULL };
 
-  if (regu == NULL || (regu->type != TYPE_INARITH && regu->type != TYPE_OUTARITH) || regu->value.arithptr == NULL)
-    {
-      return false;
-    }
-  arith = regu->value.arithptr;
-  if (expr_arith_side_effect (arith->opcode))
-    {
-      return true;
-    }
-  return expr_regu_has_side_effect (arith->leftptr) || expr_regu_has_side_effect (arith->rightptr)
-    || expr_regu_has_side_effect (arith->thirdptr);
+  return expr_regu_runs (regu, &what);
 }
 
 /* an arithmetic node, under the frame count of expr_compile_node () */
@@ -6094,11 +6422,6 @@ expr_compile_node_arith (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * com
       /* the offset + count of a LIMIT rewrite gives the maximum on an overflow, which only the interpreter does */
       return -1;
     }
-  if (expr_arith_side_effect (regu->value.arithptr->opcode))
-    {
-      bctx->side_effect = true;
-    }
-
   /* the scan's data filter may already compute this very expression for the row */
   if (bctx->share_pred != NULL)
     {
@@ -6256,8 +6579,15 @@ expr_compile_node_impl (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * comp
 	step->domain = NULL;
 	step->out = NULL;
 	step->arg1p = NULL;
-	/* stash the cell index in a parallel array via cse */
-	expr_cse_add (bctx, NULL, TYPE_POS_VALUE, vidx, -1, -1, cell, 0);
+	/* stash the cell index in a parallel array via cse -- only for a publish that runs once per execution.  Inside a
+	 * branch (a try operand, which keeps its CSE entries, or a CASE arm) the publish runs only when that range runs,
+	 * so it does not reach a use of the same position in another range: a WHERE distributed into
+	 * (a = 1 OR YEAR (CAST (? AS DATE)) > c) AND (b = 2 OR YEAR (CAST (? AS DATE)) > c) would read the cell of the
+	 * first copy in rows where only the second one runs (CBRD-28748).  Each such range publishes its own. */
+	if (bctx->in_branch == 0)
+	  {
+	    expr_cse_add (bctx, NULL, TYPE_POS_VALUE, vidx, -1, -1, cell, 0);
+	  }
 	/* the bound value array is fixed for a whole execution: publish once per
 	 * execution, not per row */
 	bctx->step_exec_prologue[step - bctx->steps] = (bctx->in_branch == 0);
@@ -6941,6 +7271,13 @@ expr_build_free_preds (EXPR_BUILD_CTX * bctx)
     {
       expr_pred_free ((EXPR_PRED *) bctx->steps[i].pred);
       bctx->steps[i].pred = NULL;
+      /* a nested-program step holds a reference of its own, apart from the nest memo's (expr_compile_nested ()):
+       * give it back as expr_build_rewind () does, or the program leaks on every abandoned compile (CBRD-28748) */
+      if (bctx->steps[i].kernel_id == EXPR_KID_nested_prog)
+	{
+	  expr_prog_free ((EXPR_PROG *) bctx->steps[i].fn);
+	  bctx->steps[i].fn = NULL;
+	}
     }
 }
 
@@ -7130,6 +7467,7 @@ expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots)
       return NULL;
     }
   memset (prog, 0, sizeof (*prog));
+  prog->refcount = 1;
 
   prog->n_steps = n_steps;
   prog->n_cells = n_cells;
@@ -7409,13 +7747,13 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
   int n_roots = 0, i;
   int root_cells[EXPR_MAX_STEPS];
 
+  /* before any return: the caller ends the context (expr_build_ctx_end ()) whatever comes back */
+  expr_build_ctx_begin (bctx, env);
   if (roots == NULL || in_roots <= 0 || in_roots > EXPR_MAX_STEPS)
     {
       return NULL;
     }
 
-  memset (bctx, 0, sizeof (*bctx));
-  bctx->env = *env;
   bctx->force_nest_depth = force_nest_depth;
   expr_share_attach (bctx, share_spec);
 
@@ -7425,8 +7763,26 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
       int cell;
 
       expr_build_mark (bctx, &mark);
-      bctx->side_effect = false;
       cell = expr_compile_node (bctx, roots[i], &compiled_something);
+      if (cell < 0 && bctx->full && bctx->env.nest_memo == &bctx->own_memo
+	  && roots[i] != NULL && (roots[i]->type == TYPE_INARITH || roots[i]->type == TYPE_OUTARITH))
+	{
+	  /* a table ran out at the root itself, where expr_compile_node () nests nothing (the root of a nested
+	   * program must not nest itself again: that would be the same compile).  The root of a list is not that
+	   * case, so an arithmetic root goes behind one step as a program of its own like any node below it (a
+	   * leaf that finds the tables full has nothing to move out of them).  A chain deep on the
+	   * left whose length is a multiple of the 64 levels a table takes ("(((a + 1) + 2) + ... + 64)") filled the
+	   * table exactly at its root and was left to the interpreter, while 63 and 65 levels compiled. */
+	  expr_build_rewind (bctx, &mark);
+	  bctx->full = false;
+	  /* the step takes the depth of the node it stands for (expr_step.level), and the row adds level - 1 frames
+	   * around the nested program, which counts its own root as one (expr_k_nested_prog ()): the root is at depth
+	   * 1, where expr_compile_node () compiled it, not at the 0 it has come back to */
+	  assert (bctx->depth == 0);
+	  bctx->depth = 1;
+	  cell = expr_compile_nested (bctx, roots[i], &compiled_something);
+	  bctx->depth = 0;
+	}
       bctx->full = false;	/* a root the nesting could not save falls back below */
 
       if (cell >= 0 && only_compute_roots)
@@ -7482,14 +7838,14 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
       if (cell < 0)
 	{
 	  /* the consumer fetches this column itself, after every column the program computes */
-	  side_effect_uncovered |= bctx->side_effect;
+	  side_effect_uncovered |= expr_regu_has_side_effect (roots[i]);
 	  if (root_idx_out != NULL)
 	    {
 	      root_idx_out[i] = -1;
 	    }
 	  continue;
 	}
-      side_effect_covered |= bctx->side_effect;
+      side_effect_covered |= expr_regu_has_side_effect (roots[i]);
       if (root_idx_out != NULL)
 	{
 	  root_idx_out[i] = n_roots;
@@ -7533,6 +7889,7 @@ expr_prog_compile_roots_ex (const EXPR_COMPILE_ENV * env, REGU_VARIABLE ** roots
     }
   prog = expr_prog_compile_roots_impl (bctx, env, roots, in_roots, allow_fallback_roots, allow_wired_only,
 				       only_compute_roots, root_idx_out, share_spec, force_nest_depth);
+  expr_build_ctx_end (bctx);
   free_and_init (bctx);
   return prog;
 }
@@ -7652,6 +8009,7 @@ expr_valptr_prog_image_at_generation (valptr_list_node * list, const void *share
   env.n_hostvars = 0;
   env.at_generation = true;
   env.share_pred = share_pred;
+  env.nest_memo = NULL;
   prog = expr_valptr_prog_keep (expr_prog_compile_roots_ex (&env, roots, n, false, false, true, idx, share_spec, 0),
 				idx, n);
   if (prog != NULL)
@@ -8041,6 +8399,7 @@ expr_agg_prog_image_at_generation (const cubxasl::aggregate_list_node * agg_list
   env.n_hostvars = 0;
   env.at_generation = true;
   env.share_pred = NULL;
+  env.nest_memo = NULL;
   n = expr_agg_roots (&env, agg_list, buildvalue, roots, bases);
   free_and_init (bases);
   if (n <= 0)
@@ -8627,6 +8986,11 @@ expr_prog_free (EXPR_PROG * prog)
 
   if (prog == NULL)
     {
+      return;
+    }
+  if (--prog->refcount > 0)
+    {
+      /* another step, or the table of the compile that made it, still holds the program */
       return;
     }
   if (prog->slots != NULL)

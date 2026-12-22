@@ -77,12 +77,15 @@
 #include "memory_alloc.h"
 #include "object_primitive.h"
 #include "db_session.h"
+#include "optimizer.h"
 #include "method_callback.hpp"
 #include "jsp_cl.h"
 #include "sp_catalog.hpp"
 #include "cas_optimization.h"
 #include "cas_db_inc.h"
 #include "cas_common_vars.h"
+#include "internal_lob_marker.h"
+#include "internal_lob_stream_kind.h"
 #include "query_replace.h"
 #include "network_interface_cl.h"
 #include "stream_client.h"
@@ -188,14 +191,17 @@ static DB_TYPE netval_null_type (char u_type);
 static DB_DOMAIN *column_domain (DB_QUERY_TYPE * col, const T_QUERY_RESULT * q_result, int col_idx,
 				 T_BROKER_VERSION client_version);
 static bool column_types_vary (const T_QUERY_RESULT * q_result, T_BROKER_VERSION client_version);
+static void note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, int count);
+static void keep_internal_lob_uploads_for_retry (T_SRV_HANDLE * srv_handle);
+static INT64 internal_lob_upload_token (DB_VALUE * value);
 static int cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitive_flag, DB_OBJECT * obj,
 		      T_NET_BUF * net_buf);
 static int dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_col_size,
 			     char column_type_flag);
 static void dbobj_to_casobj (DB_OBJECT * obj, T_OBJECT * cas_obj);
 static void casobj_to_dbobj (T_OBJECT * cas_obj, DB_OBJECT ** obj);
-static void dblob_to_caslob (DB_VALUE * lob, T_LOB_HANDLE * cas_lob);
-static void caslob_to_dblob (T_LOB_HANDLE * cas_lob, DB_VALUE * lob);
+static void dblobfile_to_caslobfile (DB_VALUE * lobfile, T_LOB_HANDLE * cas_lobfile);
+static void caslobfile_to_dblobfile (T_LOB_HANDLE * cas_lobfile, DB_VALUE * lobfile);
 static int get_attr_name (DB_OBJECT * obj, char ***ret_attr_name);
 static int get_attr_name_from_argv (int argc, void **argv, char ***ret_attr_name);
 static int oid_attr_info_set (T_NET_BUF * net_buf, DB_OBJECT * obj, int num_attr, char **attr_name);
@@ -203,7 +209,7 @@ static int oid_data_set (T_NET_BUF * net_buf, DB_OBJECT * obj, int attr_num, cha
 static int prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_RESULT * q_result,
 					 T_NET_BUF * net_buf, T_BROKER_VERSION client_version);
 static void set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
-			     const char *attr_name, const char *class_name, char is_non_null,
+			     const char *attr_name, const char *class_name, DB_ATTRIBUTE * attr,
 			     T_BROKER_VERSION client_version);
 
 /*
@@ -247,7 +253,8 @@ static void add_res_data_time (T_NET_BUF * net_buf, short hh, short mm, short ss
 static void add_res_data_date (T_NET_BUF * net_buf, short yr, short mon, short day, unsigned char ext_type,
 			       int *net_size);
 static void add_res_data_object (T_NET_BUF * net_buf, T_OBJECT * obj, unsigned char ext_type, int *net_size);
-static void add_res_data_lob_handle (T_NET_BUF * net_buf, T_LOB_HANDLE * lob, unsigned char ext_type, int *net_size);
+static void add_res_data_lobfile_handle (T_NET_BUF * net_buf, T_LOB_HANDLE * lobfile, unsigned char ext_type,
+					 int *net_size);
 static void trigger_event_str (DB_TRIGGER_EVENT trig_event, char *buf);
 static void trigger_status_str (DB_TRIGGER_STATUS trig_status, char *buf);
 static void trigger_time_str (DB_TRIGGER_TIME trig_time, char *buf);
@@ -296,6 +303,7 @@ static void sch_append_name_condition (char **sql_p, int *avail_size, const char
 static short constraint_dbtype_to_castype (int db_const_type);
 
 static T_PREPARE_CALL_INFO *make_prepare_call_info (int num_args, int is_first_out);
+static int get_num_markers_from_parser (DB_SESSION * session);
 static void prepare_call_info_dbval_clear (T_PREPARE_CALL_INFO * call_info);
 static int fetch_call (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 #define check_class_chn(s) 0
@@ -314,10 +322,21 @@ static char *get_backslash_escape_string (void);
 static bool need_reconnect_on_rctime (void);
 static void report_abnormal_host_status (int err_code);
 static void ux_database_shutdown_for_reconnect (void);
+static void ux_note_executed (int stmt_type);
 
 static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values);
+static int check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag, bool may_refuse);
+static int compile_and_check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag);
+static int compile_original_with_values (T_SRV_HANDLE * srv_handle, int num_bind, DB_VALUE * value_list, int num_skip,
+					 char flag);
 static bool stmt_cache_is_on (void);
 static bool stmt_cache_serves (int flag, int replace_rule_idx);
+static int stmt_cache_variant (char flag, char auto_commit_mode);
+static int stmt_cache_routine_variant (int flag);
+static bool stmt_cache_may_keep (DB_SESSION * session);
+static DB_SESSION *ux_routine_stmt_cache_take (const char *sql, int flag, int *error);
+static void ux_routine_stmt_cache_record (const char *sql, int flag, DB_SESSION * session);
+static void ux_routine_stmt_cache_keep (const char *sql, int flag, DB_SESSION * session);
 static unsigned char set_extended_cas_type (T_CCI_U_TYPE u_set_type, DB_TYPE db_type);
 static short encode_ext_type_to_short (T_BROKER_VERSION client_version, unsigned char cas_type);
 static int ux_get_generated_keys_server_insert (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf);
@@ -367,6 +386,7 @@ static char database_name[MAX_HA_DBINFO_LENGTH] = "";
 static char database_user[SRV_CON_DBUSER_SIZE] = "";
 static char database_passwd[SRV_CON_DBPASSWD_SIZE] = "";
 static char cas_db_sys_param[128] = "";
+static bool cas_qr_attach_tried = false;
 
 /*
  * What a client changed that is not kept by the session itself, kept in the session variable
@@ -427,7 +447,6 @@ static int cas_num_client_prms = 0;
 static int ux_prm_lock_timeout_to_msec (int lock_timeout);
 static void ux_get_prm_tran_setting (int *isolation_level, int *lock_timeout);
 static void ux_apply_tran_setting (int isolation_level, int lock_timeout);
-static void ux_reset_tran_setting_from_prm (void);
 static void ux_init_client_prms (void);
 static void ux_get_changed_client_prms (char *buf, int size, bool revert);
 static bool ux_restore_client_prms (const char *prms);
@@ -446,27 +465,9 @@ ux_check_connection (void)
       if (db_ping_server (0, NULL) < 0)
 	{
 	  cas_log_write_and_end (0, true, "SERVER DOWN");
-	  if (as_info->cur_statement_pooling)
-	    {
-	      return -1;
-	    }
-	  else
-	    {
-	      char dbname[MAX_HA_DBINFO_LENGTH];
-	      char dbuser[SRV_CON_DBUSER_SIZE];
-	      char dbpasswd[SRV_CON_DBPASSWD_SIZE];
-
-	      strncpy_bufsize (dbname, database_name);
-	      strncpy_bufsize (dbuser, database_user);
-	      strncpy_bufsize (dbpasswd, database_passwd);
-
-	      ux_database_shutdown (true);
-	      if (ux_database_connect (dbname, dbuser, dbpasswd, NULL) == 0)
-		{
-		  /* a new session, with the parameters of the conf */
-		  ux_reset_tran_setting_from_prm ();
-		}
-	    }
+	  /* whatever the statement pooling, the driver connects again with its session id, so that the client
+	   * keeps its session and its login user, and learns the id of a new session */
+	  return -1;
 	}
       return 0;
     }
@@ -502,6 +503,9 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
     {
       return ERROR_INFO_SET (-1, CAS_ERROR_INDICATOR);
     }
+
+  /* the locators the previous client was given are not this client's, however that client ended */
+  internal_lob_locator_forget_issued ();
 
   host_connected = db_get_host_connected ();
 
@@ -600,6 +604,16 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
 	  /* the conf has just been loaded again */
 	  ux_init_client_prms ();
 	}
+
+      if (!cas_qr_attach_tried)
+	{
+	  /* not at process start: qr_init reports through the CAS error log, whose file is bound
+	   * only when db_restart_ex loads the system parameters.  tried once per process, whatever
+	   * the result; the segment lives as long as the broker, and restarting the broker starts
+	   * new CAS processes. */
+	  cas_qr_attach_tried = true;
+	  qr_init (shm_appl);
+	}
     }
   else
     {
@@ -648,6 +662,46 @@ connect_error:
     }
 
   return ERROR_INFO_SET_WITH_MSG (err_code, DBMS_ERROR_INDICATOR, p);
+}
+
+/* a statement that may change the database (not a query) was executed in the current request; see
+ * ux_reset_executed () */
+static bool ux_Executed_may_write = false;
+
+/*
+ * ux_note_executed - remember that a statement was executed in the current request
+ *   return: none
+ *   stmt_type(in): CUBRID_STMT_TYPE of the statement, or a negative value if unknown
+ */
+static void
+ux_note_executed (int stmt_type)
+{
+  if (stmt_type != CUBRID_STMT_SELECT && stmt_type != CUBRID_STMT_SELECT_UPDATE)
+    {
+      ux_Executed_may_write = true;
+    }
+}
+
+/*
+ * ux_reset_executed - start a request without any statement executed
+ *   return: none
+ */
+void
+ux_reset_executed (void)
+{
+  ux_Executed_may_write = false;
+}
+
+/*
+ * ux_executed_may_write - did the current request execute a statement that may change the database
+ *   return: true or false
+ *
+ * Note: covers execute, execute_all and execute_call; batch and array execution decide per query.
+ */
+bool
+ux_executed_may_write (void)
+{
+  return ux_Executed_may_write;
 }
 
 int
@@ -740,19 +794,6 @@ ux_apply_tran_setting (int isolation_level, int lock_timeout)
     {
       ux_set_lock_timeout (lock_timeout);
     }
-}
-
-/*
- * ux_reset_tran_setting_from_prm () - set the isolation level and the lock timeout of the transaction to the
- *				       session parameters
- */
-static void
-ux_reset_tran_setting_from_prm (void)
-{
-  int isolation_level, lock_timeout;
-
-  ux_get_prm_tran_setting (&isolation_level, &lock_timeout);
-  ux_apply_tran_setting (isolation_level, lock_timeout);
 }
 
 /*
@@ -1466,6 +1507,28 @@ stmt_cache_serves (int flag, int replace_rule_idx)
 		 | CCI_PREPARE_XASL_CACHE_PINNED));
 }
 
+/* the PREPARE flag and the auto commit mode change the compilation or its reply */
+static int
+stmt_cache_variant (char flag, char auto_commit_mode)
+{
+  return ((unsigned char) flag << 8) | (unsigned char) auto_commit_mode;
+}
+
+/* the SQL a stored routine prepares, with the method callback's flags, under keys apart from the client's */
+static int
+stmt_cache_routine_variant (int flag)
+{
+  return 0x10000 | (flag & 0xff);
+}
+
+/* one new to the store grows the CAS toward a restart, and freeing those it holds would not shrink it */
+static bool
+stmt_cache_may_keep (DB_SESSION * session)
+{
+  /* a compilation of other result columns would refuse the handle that takes the session */
+  return (stmt_cache::was_kept (session) || !restart_is_near ()) && !db_has_different_columns (session);
+}
+
 /*
  * ux_stmt_cache_keep () - keep the compilation of a statement the client closes for a later PREPARE of the same text,
  *   unless its PREPARE reply left a result column untyped: a kept compilation describes it with the type of its last
@@ -1491,14 +1554,53 @@ ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
 	  return;
 	}
     }
-  /* one new to the store grows the CAS toward a restart, and freeing those it holds would not shrink it */
-  if (!stmt_cache::was_kept (session) && restart_is_near ())
+  if (!stmt_cache_may_keep (session))
     {
       return;
     }
 
-  hm_stmt_cache_keep (srv_handle->sql_stmt, srv_handle->prepare_flag, srv_handle->auto_commit_mode, session);
+  hm_stmt_cache_keep (srv_handle->sql_stmt, stmt_cache_variant (srv_handle->prepare_flag, srv_handle->auto_commit_mode),
+		      session);
   srv_handle->session = NULL;
+}
+
+/* the statement cache lent to the SQL the client's stored routines prepare: the client's store and conditions */
+static DB_SESSION *
+ux_routine_stmt_cache_take (const char *sql, int flag, int *error)
+{
+  *error = NO_ERROR;
+  return stmt_cache_is_on ()? (DB_SESSION *) hm_stmt_cache_take (sql, stmt_cache_routine_variant (flag), error) : NULL;
+}
+
+static void
+ux_routine_stmt_cache_record (const char *sql, int flag, DB_SESSION * session)
+{
+  if (stmt_cache_is_on ())
+    {
+      hm_stmt_cache_record (sql, stmt_cache_routine_variant (flag), session);
+    }
+}
+
+static void
+ux_routine_stmt_cache_keep (const char *sql, int flag, DB_SESSION * session)
+{
+  if (stmt_cache_is_on () && stmt_cache_may_keep (session))
+    {
+      hm_stmt_cache_keep (sql, stmt_cache_routine_variant (flag), session);
+    }
+  else
+    {
+      db_close_session (session);
+    }
+}
+
+void
+ux_stmt_cache_lend_to_routines (void)
+{
+  static const cubmethod::stmt_cache_ops ops =
+    { ux_routine_stmt_cache_take, ux_routine_stmt_cache_record, ux_routine_stmt_cache_keep };
+
+  cubmethod::set_stmt_cache_ops (&ops);
 }
 
 int
@@ -1519,6 +1621,7 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
   char *tmp;
   int result_cache_lifetime;
   PT_NODE *statement = NULL;
+  int i;
 
   if ((flag & CCI_PREPARE_UPDATABLE) && (flag & CCI_PREPARE_HOLDABLE))
     {
@@ -1616,6 +1719,9 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 	  goto prepare_error;
 	}
 
+      /* "? =" of the return value was cut off before parsing: add it back */
+      num_markers = get_num_markers_from_parser (session) + is_first_out;
+
       stmt_id = db_compile_statement (session);
       // This is reached when calling an SP function or method using CallableStatement.       
       if (session->statements && session->statements[0])
@@ -1630,7 +1736,6 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 	  goto prepare_error;
 	}
 
-      num_markers = get_num_markers (sql_stmt);
       stmt_type = CUBRID_STMT_CALL_SP;
       srv_handle->is_prepared = TRUE;
 
@@ -1649,7 +1754,8 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
     {
       int cache_error;
 
-      session = (DB_SESSION *) hm_stmt_cache_take (sql_stmt, (char) flag, auto_commit_mode, &cache_error);
+      session =
+	(DB_SESSION *) hm_stmt_cache_take (sql_stmt, stmt_cache_variant ((char) flag, auto_commit_mode), &cache_error);
       if (cache_error != NO_ERROR)
 	{
 	  err_code = ERROR_INFO_SET (cache_error, DBMS_ERROR_INDICATOR);
@@ -1659,6 +1765,7 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 	{
 	  /* what the steps below set up, a kept session has: one statement (stmt_cache::store::make_record ()), and
 	   * neither OIDs nor a pinned XASL (stmt_cache_serves ()) */
+	  num_markers = get_num_markers_from_parser (session);
 	  stmt_id = 1;
 	  goto prepare_compiled;
 	}
@@ -1672,6 +1779,8 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
       goto prepare_error;
     }
+  /* take the marker count from the parse, before compiling (see get_num_markers_from_parser) */
+  num_markers = get_num_markers_from_parser (session);
   err_code = db_check_driver_multiple_statements (session);
   if (err_code != NO_ERROR)
     {
@@ -1720,7 +1829,6 @@ prepare_compiled:
 	  session = NULL;
 	  /* PT_* node types map 1:1 to CUBRID_STMT_*; REPLACE is parsed as PT_INSERT */
 	  stmt_type = (char) ntype;
-	  num_markers = get_num_markers (sql_stmt);
 	}
       else
 	{
@@ -1731,7 +1839,6 @@ prepare_compiled:
     }
   else
     {
-      num_markers = get_num_markers (sql_stmt);
       stmt_type = db_get_statement_type (session, stmt_id);
       srv_handle->is_prepared = TRUE;
     }
@@ -1740,10 +1847,12 @@ prepare_result_set:
   srv_handle->prepare_flag = flag;
 
   /* query replace: the replacement (NEW) query was prepared above, so num_markers
-   * is the authoritative K_replace.  obtain K_orig from the original query, validate
-   * the BIND_MAP, and record both counts on the handle.  on an invalid mapping
+   * is the authoritative K_replace.  obtain K_orig by parsing the original query
+   * (qr_count_orig_markers, same parser basis as K_replace), validate the BIND_MAP,
+   * and record both counts on the handle.  on an unparsable ORIG or an invalid mapping
    * the rule is unusable: fail the prepare so fn_prepare_internal falls back to
-   * the original query.  (replace_rule_idx is always -1 for CCI_PREPARE_CALL.) */
+   * the original query.  running out of memory there fails with a CAS error, which
+   * keeps the rule (qr_exec_error_tier ()).  (replace_rule_idx is always -1 for CCI_PREPARE_CALL.) */
   if (replace_rule_idx >= 0)
     {
       /* marker counts and BIND_MAP validity depend only on the rule's immutable
@@ -1754,7 +1863,12 @@ prepare_result_set:
 
       if (k_orig < 0)
 	{
-	  k_orig = get_num_markers ((char *) qr_get_orig_query (replace_rule_idx));
+	  if (qr_count_orig_markers (replace_rule_idx, &k_orig) != NO_ERROR)
+	    {
+	      /* out of memory: not a defect of the rule, so this request falls back and the rule is kept */
+	      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+	      goto prepare_error;
+	    }
 
 	  if (!qr_validate_markers (replace_rule_idx, k_orig, num_markers))
 	    {
@@ -1800,6 +1914,31 @@ prepare_result_set:
   srv_handle->cur_result = NULL;
   srv_handle->cur_result_index = 0;
 
+  if (session != NULL && stmt_type == CUBRID_STMT_SELECT)
+    {
+      /* an execution that compiles the statement again compares its result columns with these */
+      srv_handle->has_column_signature = true;
+      for (i = 0; i < q_result->num_untyped_column; i++)
+	{
+	  if (q_result->untyped_column[i])
+	    {
+	      /* an execution sends the column info again (column_types_vary ()) */
+	      srv_handle->has_column_signature = false;
+	    }
+	}
+      if (srv_handle->has_column_signature)
+	{
+	  err_code = db_get_column_signature (session, stmt_id, NULL, 0, &srv_handle->column_signature);
+	  if (err_code != NO_ERROR)
+	    {
+	      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	      /* the handle frees it */
+	      session = NULL;
+	      goto prepare_error;
+	    }
+	}
+    }
+
   if (flag & CCI_PREPARE_HOLDABLE)
     {
       srv_handle->is_holdable = true;
@@ -1811,7 +1950,7 @@ prepare_result_set:
       && !stmt_cache::has_record (session))
     {
       /* recorded now, in the transaction the compilation checked its privileges in */
-      hm_stmt_cache_record (sql_stmt, (char) flag, auto_commit_mode, session);
+      hm_stmt_cache_record (sql_stmt, stmt_cache_variant ((char) flag, auto_commit_mode), session);
     }
 
   return srv_h_id;
@@ -1983,6 +2122,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
   DB_SESSION *session;
   T_BROKER_VERSION client_version = req_info->client_version;
   bool recompile = false;
+  bool compiled_with_values = false;
 
   char stmt_type;
 
@@ -2028,11 +2168,26 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	{
 	  goto execute_error;
 	}
+      note_internal_lob_upload_tokens (srv_handle, value_list, num_bind);
 
-      err_code = set_host_variables (session, num_bind, value_list);
+      /* a query replace fallback compiles the original without the values below, as a PREPARE does, because the
+       * handle keeps that compilation and a compilation made with the values would keep them */
+      if (srv_handle->is_prepared == TRUE || !srv_handle->replace_fallback)
+	{
+	  err_code = set_host_variables (session, num_bind, value_list);
+	  if (err_code != NO_ERROR)
+	    {
+	      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	      goto execute_error;
+	    }
+	}
+    }
+
+  if (srv_handle->is_prepared == TRUE)
+    {
+      err_code = compile_and_check_result_columns (srv_handle, session, flag);
       if (err_code != NO_ERROR)
 	{
-	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	  goto execute_error;
 	}
     }
@@ -2060,7 +2215,13 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	}
 
       stmt_id = db_compile_statement (session);
-      if (session->statements && session->statements[0])
+      if (stmt_id < 0 && srv_handle->replace_fallback && num_bind > 0 && db_statement_needs_bound_values (session))
+	{
+	  stmt_id = compile_original_with_values (srv_handle, num_bind, value_list, 0, flag);
+	  session = (DB_SESSION *) srv_handle->session;
+	  compiled_with_values = true;
+	}
+      if (session != NULL && session->statements && session->statements[0])
 	{
 	  int t_type = (stmt_id < 0) ? session->statements[0]->node_type : db_get_statement_type (session, stmt_id);
 	  logddl_check_and_set_query_text (session->statements[0], t_type, session->parser);
@@ -2070,6 +2231,16 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	{
 	  err_code = ERROR_INFO_SET (stmt_id, DBMS_ERROR_INDICATOR);
 	  goto execute_error;
+	}
+
+      if (srv_handle->replace_fallback && num_bind > 0 && !compiled_with_values)
+	{
+	  err_code = set_host_variables (session, num_bind, value_list);
+	  if (err_code != NO_ERROR)
+	    {
+	      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	      goto execute_error;
+	    }
 	}
     }
   else
@@ -2095,7 +2266,11 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       db_set_client_cache_time (session, stmt_id, clt_cache_time);
     }
 
-  err_code = db_set_statement_auto_commit (session, srv_handle->auto_commit_mode);
+  /* the column info of the reply is read after the execution, so a handle that sends it in every reply commits
+   * after the reply (ux_auto_commit) instead of at the end of the query, which would leave its locks behind */
+  err_code =
+    db_set_statement_auto_commit (session, srv_handle->auto_commit_mode
+				  && !srv_handle->columns_in_execute_reply && !srv_handle->replace_fallback);
   if (err_code != NO_ERROR)
     {
       err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
@@ -2108,6 +2283,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 
   stmt_type = db_get_statement_type (session, stmt_id);
   update_query_execution_count (as_info, stmt_type);
+  ux_note_executed (stmt_type);
 
   if (n < 0)
     {
@@ -2196,8 +2372,14 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
     {
       srv_handle->q_result->stmt_id = stmt_id;
       srv_handle->q_result->stmt_type = stmt_type;
-      srv_handle->is_prepared = TRUE;
+      /* a statement that compiles only with the values is compiled with them on every execution, as a PREPARE
+       * that deferred it */
+      srv_handle->is_prepared = compiled_with_values ? FALSE : TRUE;
       srv_handle->replace_fallback = 0;
+      /* the client holds the columns of the replacement query, so every execute reply sends the columns
+       * of the statement it executed instead of comparing them */
+      srv_handle->has_column_signature = false;
+      srv_handle->columns_in_execute_reply = true;
     }
 
   if (has_stmt_result_set (srv_handle->q_result->stmt_type) == true)
@@ -2251,7 +2433,8 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       int result_cache_lifetime;
       char include_column_info;
 
-      if (db_check_single_query (session) == NO_ERROR && !column_types_vary (srv_handle->q_result, client_version))
+      if (db_check_single_query (session) == NO_ERROR && !column_types_vary (srv_handle->q_result, client_version)
+	  && !srv_handle->columns_in_execute_reply)
 	{
 	  include_column_info = 0;
 	}
@@ -2291,6 +2474,7 @@ execute_error:
   NET_BUF_ERR_SET (net_buf);
 
   ux_stream_give_up_after_error ();
+  keep_internal_lob_uploads_for_retry (srv_handle);
 
   if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
     {
@@ -2335,6 +2519,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
   char savepoint[BROKER_PATH_MAX];
   char is_savepoint = FALSE;
   int query_index = 0;
+  bool compiled_with_values = false;
 
   srv_handle->query_info_flag = FALSE;
 
@@ -2370,11 +2555,25 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	{
 	  goto execute_all_error;
 	}
+      note_internal_lob_upload_tokens (srv_handle, value_list, num_bind);
 
-      err_code = set_host_variables (session, num_bind, value_list);
+      /* see ux_execute () */
+      if (is_prepared == TRUE || !srv_handle->replace_fallback)
+	{
+	  err_code = set_host_variables (session, num_bind, value_list);
+	  if (err_code != NO_ERROR)
+	    {
+	      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	      goto execute_all_error;
+	    }
+	}
+    }
+
+  if (is_prepared == TRUE)
+    {
+      err_code = compile_and_check_result_columns (srv_handle, session, flag);
       if (err_code != NO_ERROR)
 	{
-	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	  goto execute_all_error;
 	}
     }
@@ -2410,12 +2609,19 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
 	  query_index = session->stmt_ndx;
 	  stmt_id = db_compile_statement (session);
+	  if (stmt_id < 0 && srv_handle->replace_fallback && num_bind > 0 && !compiled_with_values
+	      && db_statement_needs_bound_values (session))
+	    {
+	      stmt_id = compile_original_with_values (srv_handle, num_bind, value_list, query_index, flag);
+	      session = (DB_SESSION *) srv_handle->session;
+	      compiled_with_values = true;
+	    }
 	  if (stmt_id == 0)
 	    {
 	      break;
 	    }
 
-	  if (session->statements && session->statements[query_index])
+	  if (session != NULL && session->statements && session->statements[query_index])
 	    {
 	      int t_type =
 		(stmt_id < 0) ? session->statements[query_index]->node_type : db_get_statement_type (session, stmt_id);
@@ -2434,6 +2640,16 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	      err_code = ERROR_INFO_SET (stmt_type, DBMS_ERROR_INDICATOR);
 	      goto execute_all_error;
 	    }
+
+	  if (srv_handle->replace_fallback && num_bind > 0 && !compiled_with_values)
+	    {
+	      err_code = set_host_variables (session, num_bind, value_list);
+	      if (err_code != NO_ERROR)
+		{
+		  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+		  goto execute_all_error;
+		}
+	    }
 	}
 
       db_session_set_holdable ((DB_SESSION *) srv_handle->session, srv_handle->is_holdable);
@@ -2444,7 +2660,10 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	  db_set_client_cache_time (session, stmt_id, clt_cache_time);
 	}
 
-      err_code = db_set_statement_auto_commit (session, srv_handle->auto_commit_mode);
+      /* see ux_execute () */
+      err_code =
+	db_set_statement_auto_commit (session, srv_handle->auto_commit_mode
+				      && !srv_handle->columns_in_execute_reply && !srv_handle->replace_fallback);
       if (err_code != NO_ERROR)
 	{
 	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
@@ -2458,6 +2677,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
       hm_set_current_srv_handle (-1);
 
       update_query_execution_count (as_info, stmt_type);
+      ux_note_executed (stmt_type);
 
       if (n < 0)
 	{
@@ -2572,8 +2792,11 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
    * is_prepared == FALSE path, so only the handle flag needs flipping. */
   if (srv_handle->replace_fallback)
     {
-      srv_handle->is_prepared = TRUE;
+      /* see ux_execute () */
+      srv_handle->is_prepared = compiled_with_values ? FALSE : TRUE;
       srv_handle->replace_fallback = 0;
+      srv_handle->has_column_signature = false;
+      srv_handle->columns_in_execute_reply = true;
     }
 
   if (do_commit_after_execute (*srv_handle))
@@ -2611,7 +2834,8 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
       int result_cache_lifetime;
       char include_column_info;
 
-      if (db_check_single_query (session) == NO_ERROR && !column_types_vary (&srv_handle->q_result[0], client_version))
+      if (db_check_single_query (session) == NO_ERROR && !column_types_vary (&srv_handle->q_result[0], client_version)
+	  && !srv_handle->columns_in_execute_reply)
 	{
 	  include_column_info = 0;
 	}
@@ -2651,6 +2875,7 @@ execute_all_error:
   NET_BUF_ERR_SET (net_buf);
 
   ux_stream_give_up_after_error ();
+  keep_internal_lob_uploads_for_retry (srv_handle);
 
   if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
     {
@@ -2713,6 +2938,7 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 	{
 	  goto execute_error;
 	}
+      note_internal_lob_upload_tokens (srv_handle, value_list, num_bind);
 
       if (call_info->is_first_out)
 	{
@@ -2740,6 +2966,7 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 
   stmt_type = db_get_statement_type (session, stmt_id);
   update_query_execution_count (as_info, stmt_type);
+  ux_note_executed (stmt_type);
 
 
   if (n < 0)
@@ -2853,6 +3080,7 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 
 execute_error:
   NET_BUF_ERR_SET (net_buf);
+  keep_internal_lob_uploads_for_retry (srv_handle);
   if (value_list)
     {
       for (i = 0; i < num_bind; i++)
@@ -2957,6 +3185,9 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       use_plan_cache = false;
       use_query_cache = false;
 
+      /* each query of the batch reports its own outcome */
+      er_stmt_fail_next ();
+
       net_arg_get_str (&sql_stmt, &sql_size, argv[query_index]);
       cas_log_write_nonl (0, false, "batch %d : ", query_index + 1);
       cas_log_compile_begin_write_query_string_nonl (sql_stmt, strlen (sql_stmt), NULL);
@@ -2966,7 +3197,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       if (!session)
 	{
 	  cas_log_compile_end_write_query_string_nonl (sql_stmt, strlen (sql_stmt), NULL);
-	  cas_log_write2 ("");
+	  cas_log_write2 ("%s", "");
 	  goto batch_error;
 	}
       else
@@ -2979,6 +3210,8 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 
       stmt_id = db_compile_statement (session);
 
+      stmt_id = er_stmt_fail_resolve (stmt_id);
+
       assert ((stmt_id < 0) || (stmt_id == 1));
       if (session->statements && session->statements[0])
 	{
@@ -2988,14 +3221,14 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 
       if (stmt_id < 0)
 	{
-	  cas_log_write2 ("");
+	  cas_log_write2 ("%s", "");
 	  goto batch_error;
 	}
 
       stmt_type = db_get_statement_type (session, stmt_id);
       if (stmt_type < 0)
 	{
-	  cas_log_write2 ("");
+	  cas_log_write2 ("%s", "");
 	  goto batch_error;
 	}
 
@@ -3005,7 +3238,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 
       if (db_set_statement_auto_commit (session, auto_commit_mode) != NO_ERROR)
 	{
-	  cas_log_write2 ("");
+	  cas_log_write2 ("%s", "");
 	  goto batch_error;
 	}
 
@@ -3013,6 +3246,18 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       SQL_LOG2_EXEC_END (as_info->cur_sql_log2, stmt_id, res_count);
 
       update_query_execution_count (as_info, stmt_type);
+
+      if (er_stmt_fail_get () != NO_ERROR)
+	{
+	  int resolved = tran_stmt_fail_resolve (res_count, stmt_type);
+
+	  if (res_count >= 0 && resolved < 0 && result != NULL)
+	    {
+	      db_query_end (result);
+	      result = NULL;
+	    }
+	  res_count = resolved;
+	}
 
       if (res_count < 0)
 	{
@@ -3293,12 +3538,16 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
     {
       goto execute_array_error;
     }
+  note_internal_lob_upload_tokens (srv_handle, value_list, num_bind);
 
   first_value = 0;
 
   while (input_stride > 0 && num_bind >= input_stride)
     {
       num_query++;
+
+      /* each row reports its own outcome */
+      er_stmt_fail_next ();
 
       if (is_prepared == FALSE)
 	{
@@ -3320,6 +3569,11 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	    }
 	}
 
+      if (is_prepared == TRUE && check_result_columns (srv_handle, session, 0, false) != NO_ERROR)
+	{
+	  goto exec_db_error;
+	}
+
       if (is_prepared == FALSE)
 	{
 	  if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
@@ -3328,6 +3582,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	    }
 
 	  stmt_id = db_compile_statement (session);
+	  stmt_id = er_stmt_fail_resolve (stmt_id);
 
 	  // TODO: It is not clear which route to take to reach here.
 	  if (session->statements && session->statements[0])
@@ -3357,6 +3612,18 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
       SQL_LOG2_EXEC_END (as_info->cur_sql_log2, stmt_id, res_count);
 
       hm_set_current_srv_handle (-1);
+
+      if (er_stmt_fail_get () != NO_ERROR)
+	{
+	  int resolved = tran_stmt_fail_resolve (res_count, db_get_statement_type (session, stmt_id));
+
+	  if (res_count >= 0 && resolved < 0 && result != NULL)
+	    {
+	      db_query_end (result);
+	      result = NULL;
+	    }
+	  res_count = resolved;
+	}
 
       if (stmt_type < 0)
 	{
@@ -3499,10 +3766,14 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	}
     }
 
+  /* the driver sends a batch once and then drops it: its uploads go now, not at the statement's next execute */
+  (void) hm_srv_handle_set_internal_lob_uploads (srv_handle, NULL, 0);
+
   /* query replace: decide whether this batch's failures should demote the rule.
    * demote = disable for future prepares + self-heal this handle to the original
    * (num_query>=2 && every row failed, or the per-rule N-strike streak; see
-   * qr_exec_error_tier).  the current batch's per-row errors are already in net_buf.
+   * qr_exec_error_tier).  a batch with a row that succeeded is a success.
+   * the current batch's per-row errors are already in net_buf.
    * NOTE: unlike single execute, a self-healed handle re-executed via executeArray
    * recompiles the original per call (no prepared-plan reuse in this path). */
   if (srv_handle->replace_rule_idx >= 0)
@@ -3512,15 +3783,18 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	  /* nothing executed (e.g. fewer bind values than one row's stride): neither a
 	   * success nor a failure, so leave the N-strike streak untouched. */
 	}
-      else if (failed_rows == 0)
+      else if (failed_rows < num_query)
 	{
+	  /* a row that ran shows the replacement plan works, so the other rows failed on their
+	   * values, not on the rule, whatever their error.  counting them toward the N-strike
+	   * streak would turn off a working rule for bad input. */
 	  qr_record_exec_result (srv_handle->replace_rule_idx, true, QR_ERR_DATA, false);
 	  as_info->num_query_replace_execute++;	/* counted once per batch */
 	}
       else
 	{
 	  QR_ERR_TIER tier = qr_exec_error_tier (qr_rep_err);
-	  bool all_rows = (num_query >= 2 && failed_rows == num_query);
+	  bool all_rows = (num_query >= 2);
 
 	  if (qr_record_exec_result (srv_handle->replace_rule_idx, false, tier, all_rows))
 	    {
@@ -3530,7 +3804,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 			     "[REPLACE-FAILED] execute_array %d/%d rows failed, disabled", failed_rows, num_query);
 	      snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=execute_array failed",
 			qr_get_rulepath (srv_handle->replace_rule_idx));
-	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, msg);
+	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, msg);
 
 	      qr_set_disabled (srv_handle->replace_rule_idx);
 	      as_info->num_query_replace_fallback++;
@@ -3538,10 +3812,6 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	      /* defer the handle swap to fn_execute_array, which applies it after all logging
 	       * so sql.log/slow-log still name the replacement query that really ran. */
 	      srv_handle->qr_demote_pending = 1;
-	    }
-	  else if (num_query - failed_rows > 0)
-	    {
-	      as_info->num_query_replace_execute++;
 	    }
 	}
     }
@@ -3839,6 +4109,7 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
 {
   int col_idx;
   int err_code;
+  INT64 upload_token;
   DB_VALUE *attr_val = NULL;
   DB_VALUE oid_val;
   T_QUERY_RESULT *q_result = NULL;
@@ -3902,6 +4173,17 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
 	    {
 	      cas_log_write (0, false, "cursor_update %s%d", "error:", err_info.err_number);
 	    }
+	  goto cursor_update_error;
+	}
+
+      upload_token = internal_lob_upload_token (attr_val);
+      if (upload_token > 0)
+	{
+	  /* as on develop: db_put writes through the object, which takes no internal LOB; drop the upload */
+	  hm_internal_lob_upload_release (upload_token);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_SESSION_ERROR, 1,
+		  "a LOB cannot be written through an updatable result set; use UPDATE");
+	  err_code = ERROR_INFO_SET (ER_STREAM_SESSION_ERROR, DBMS_ERROR_INDICATOR);
 	  goto cursor_update_error;
 	}
 
@@ -4289,6 +4571,75 @@ get_set_domain (DB_DOMAIN * set_domain, int *precision, short *scale, char *db_t
     }
 
   return (ux_db_type_to_cas_type (set_type));
+}
+
+/* The token an internal LOB upload marker names; 0 for any other value. */
+static INT64
+internal_lob_upload_token (DB_VALUE * value)
+{
+  int prefix_len = (int) strlen (INTERNAL_LOB_UPLOAD_PREFIX);
+  char text[160];
+  char type_char;
+  long long token;
+  int size;
+
+  if (db_value_get_internal_lob_marker (value) != DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD)
+    {
+      return 0;
+    }
+  size = db_get_string_size (value);
+  if (size <= prefix_len || size >= (int) sizeof (text))
+    {
+      return 0;
+    }
+  memcpy (text, db_get_string (value), size);
+  text[size] = '\0';
+  if (sscanf (text + prefix_len, "%c:%lld", &type_char, &token) != 2 || token <= 0)
+    {
+      return 0;
+    }
+  return (INT64) token;
+}
+
+/* Remember the uploads a statement binds, so closing the statement releases their staged payloads. */
+static void
+note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, int count)
+{
+  INT64 *tokens = NULL;
+  INT64 token;
+  int i, n_tokens = 0;
+
+  for (i = 0; i < count; i++)
+    {
+      token = internal_lob_upload_token (&values[i]);
+      if (token > 0)
+	{
+	  if (tokens == NULL)
+	    {
+	      tokens = (INT64 *) MALLOC (sizeof (INT64) * count);
+	      if (tokens == NULL)
+		{
+		  return;
+		}
+	    }
+	  tokens[n_tokens++] = token;
+	}
+    }
+  /* a re-bind releases what this statement bound before; the uploads it still binds stay for re-execution */
+  (void) hm_srv_handle_set_internal_lob_uploads (srv_handle, tokens, n_tokens);
+  FREE_MEM (tokens);
+}
+
+/* On CAS_ER_STMT_POOLING the driver closes this statement and runs the same bindings on a re-prepared one: the
+ * uploads go with the bindings, so closing this statement must not release them. */
+static void
+keep_internal_lob_uploads_for_retry (T_SRV_HANDLE * srv_handle)
+{
+  if (err_info.err_number == CAS_ER_STMT_POOLING)
+    {
+      FREE_MEM (srv_handle->internal_lob_upload_tokens);
+      srv_handle->internal_lob_upload_token_count = 0;
+    }
 }
 
 int
@@ -4927,12 +5278,34 @@ get_column_default_as_string (DB_ATTRIBUTE * attr, bool * alloc)
   return default_value_string;
 }
 
+/*
+ * set_column_info () - write the info of one result column into the reply
+ *   return: none
+ *   net_buf(out): reply buffer
+ *   ut(in): CCI type of the column
+ *   scale(in): scale of the column
+ *   prec(in): precision of the column
+ *   charset(in): charset of the column
+ *   col_name(in): name of the column, the alias when the column has one
+ *   attr_name(in): name of the attribute the column is selected from
+ *   class_name(in): name of the class that owns the attribute
+ *   attr(in): attribute the column is selected from, NULL for an expression
+ *   client_version(in): version of the client
+ *
+ * Behavior:
+ *   - the non-null flag is that of attr
+ *   - for a client of version 8.3.0 or later, attr also gives the auto_increment, unique key, primary key,
+ *     reverse index, reverse unique, foreign key and shared flags and the default value
+ *   - a NULL attr gives nullable, those flags off and no default value
+ *
+ * Reason:
+ *   - col_name is the alias when the column has one, so attr is not looked up here by it
+ *   - the caller finds attr once, from the class and attribute name
+ */
 static void
 set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
-		 const char *attr_name, const char *class_name, char is_non_null, T_BROKER_VERSION client_version)
+		 const char *attr_name, const char *class_name, DB_ATTRIBUTE * attr, T_BROKER_VERSION client_version)
 {
-  DB_OBJECT *class_obj;
-  DB_ATTRIBUTE *attr;
   char auto_increment = 0;
   char unique_key = 0;
   char primary_key = 0;
@@ -4940,14 +5313,12 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
   char reverse_unique = 0;
   char foreign_key = 0;
   char shared = 0;
+  char is_non_null = db_attribute_is_non_null (attr);
   const char *default_value_string = NULL;
   bool alloced_default_value_string = false;
 
   if (client_version >= CAS_MAKE_VER (8, 3, 0))
     {
-      class_obj = db_find_class (class_name);
-      attr = db_get_attribute (class_obj, col_name);
-
       auto_increment = db_attribute_is_auto_increment (attr);
       unique_key = db_attribute_is_unique (attr);
       primary_key = db_attribute_is_primary_key (attr);
@@ -5043,7 +5414,7 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	{
 	  db_string_put_cs_and_collation (&db_val, lang_get_client_charset (), lang_get_client_collation ());
 	}
-      coercion_flag = !(null_type == DB_TYPE_OBJECT || null_type == DB_TYPE_BLOB || null_type == DB_TYPE_CLOB);
+      coercion_flag = !(null_type == DB_TYPE_OBJECT || null_type == DB_TYPE_BFILE || null_type == DB_TYPE_CFILE);
       break;
     case CCI_U_TYPE_CHAR:
     case CCI_U_TYPE_STRING:
@@ -5112,6 +5483,34 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	      db_make_char (&db_val, -1, value, val_size, lang_get_client_charset (), lang_get_client_collation ());
 	    db_string_put_cs_and_collation (&db_val, lang_get_client_charset (), lang_get_client_collation ());
 	    db_val.need_clear = is_composed;
+	  }
+      }
+      break;
+    case CCI_U_TYPE_INTERNAL_BLOB_UPLOAD:
+    case CCI_U_TYPE_INTERNAL_CLOB_UPLOAD:
+      {
+	char *value;
+	int val_size;
+	DB_TYPE lob_type = (type == CCI_U_TYPE_INTERNAL_BLOB_UPLOAD) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
+
+	net_arg_get_str (&value, &val_size, net_value);
+	if (value == NULL || val_size <= (int) strlen (INTERNAL_LOB_UPLOAD_PREFIX)
+	    || memcmp (value, INTERNAL_LOB_UPLOAD_PREFIX, strlen (INTERNAL_LOB_UPLOAD_PREFIX)) != 0)
+	  {
+	    return ERROR_INFO_SET (CAS_ER_TYPE_CONVERSION, CAS_ERROR_INDICATOR);
+	  }
+	if (lob_type == DB_TYPE_BLOB)
+	  {
+	    err_code = db_make_blob (&db_val, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) value, val_size * 8);
+	  }
+	else
+	  {
+	    err_code = db_make_clob (&db_val, DB_MAX_LOB_PRECISION, value, val_size);
+	  }
+	if (err_code == NO_ERROR)
+	  {
+	    db_value_mark_internal_lob (&db_val, DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD);
+	    coercion_flag = FALSE;
 	  }
       }
       break;
@@ -5438,13 +5837,13 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
       coercion_flag = FALSE;
       break;
 
-    case CCI_U_TYPE_BLOB:
-    case CCI_U_TYPE_CLOB:
+    case CCI_U_TYPE_BFILE:
+    case CCI_U_TYPE_CFILE:
       {
-	T_LOB_HANDLE cas_lob;
+	T_LOB_HANDLE cas_lobfile;
 
-	net_arg_get_lob_handle (&cas_lob, net_value);
-	caslob_to_dblob (&cas_lob, &db_val);
+	net_arg_get_lobfile_handle (&cas_lobfile, net_value);
+	caslobfile_to_dblobfile (&cas_lobfile, &db_val);
 	coercion_flag = FALSE;
       }
       break;
@@ -5543,10 +5942,10 @@ netval_null_type (char u_type)
       return DB_TYPE_DATETIMETZ;
     case CCI_U_TYPE_OBJECT:
       return DB_TYPE_OBJECT;
-    case CCI_U_TYPE_BLOB:
-      return DB_TYPE_BLOB;
-    case CCI_U_TYPE_CLOB:
-      return DB_TYPE_CLOB;
+    case CCI_U_TYPE_BFILE:
+      return DB_TYPE_BFILE;
+    case CCI_U_TYPE_CFILE:
+      return DB_TYPE_CFILE;
     case CCI_U_TYPE_JSON:
       return DB_TYPE_JSON;
     default:
@@ -5593,12 +5992,206 @@ cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitive_flag, DB_
 	  return err_code;
 	}
 
-      data_size += dbval_to_net_buf (&val, net_buf, 1, max_col_size, null_type_column ? null_type_column[i] : 0);
+      err_code = dbval_to_net_buf (&val, net_buf, 1, max_col_size, null_type_column ? null_type_column[i] : 0);
       db_value_clear (&val);
+      if (err_code < 0)
+	{
+	  /* the value was not sent and the buffer holds the error reply: no further column or tuple may follow */
+	  return err_code;
+	}
+      data_size += err_code;
     }
 
   tuple_obj = NULL;
   return data_size;
+}
+
+/*
+ * dbval_is_internal_lob_locator () - Does this result value carry an internal LOB reference instead of content?
+ *
+ * Both the locator marker (column SELECT) and the stream marker (LOB-producing scalar functions) are references.
+ */
+static bool
+dbval_is_internal_lob_locator (DB_VALUE * val, const char **locator, int *locator_len, DB_BIGINT * byte_length)
+{
+  DB_TYPE type;
+  const char *data = NULL;
+  int size = 0;
+  DB_BIGINT parsed_length = 0;
+  int marker;
+
+  marker = db_value_get_internal_lob_marker (val);
+  if ((marker != DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR && marker != DB_VALUE_INTERNAL_LOB_MARKER_STREAM)
+      || !db_get_internal_lob_marker_text (val, marker, &type, &data, &size))
+    {
+      return false;
+    }
+
+  if (marker == DB_VALUE_INTERNAL_LOB_MARKER_STREAM)
+    {
+      /* "@internal_lob_stream:<B|C>:<locator>" - step over the wrapper to reach the locator itself */
+      if (!internal_lob_marker_parse_scalar_stream (data, size, NULL, &parsed_length, &data, &size))
+	{
+	  return false;
+	}
+    }
+  else if (!internal_lob_marker_parse_locator (data, size, &parsed_length))
+    {
+      return false;
+    }
+
+  /* a BLOB locator states the payload in bits */
+  if ((type == DB_TYPE_BLOB || type == DB_TYPE_VARBIT || type == DB_TYPE_BIT)
+      && !internal_lob_marker_split_length ('B', parsed_length, &parsed_length, NULL))
+    {
+      return false;
+    }
+
+  if (locator != NULL)
+    {
+      *locator = data;
+    }
+  if (locator_len != NULL)
+    {
+      *locator_len = size;
+    }
+  if (byte_length != NULL)
+    {
+      *byte_length = parsed_length;
+    }
+  return true;
+}
+
+/*
+ * add_res_data_internal_lob () - Put a BLOB/CLOB column on the wire for a driver that speaks PROTOCOL_V13.
+ *
+ * A leading discriminator byte tells, per value, whether it is a reference to stored content (pulled later with
+ * CAS_FC_STREAM_READ_*) or inline content with no storage behind it, such as a CHAR_TO_CLOB('x') result.
+ *
+ *   [INTERNAL_LOB_WIRE_REF]    INT64 byte length, then the locator
+ *   [INTERNAL_LOB_WIRE_INLINE] the content itself
+ */
+static void
+add_res_data_internal_lob (T_NET_BUF * net_buf, char wire_kind, const char *data, int data_len,
+			   DB_BIGINT byte_length, unsigned char ext_type, int *net_size)
+{
+  int payload_size = 1 + (wire_kind == INTERNAL_LOB_WIRE_REF ? NET_SIZE_BIGINT : 0) + data_len;
+
+  if (ext_type)
+    {
+      net_buf_cp_int (net_buf, NET_BUF_TYPE_SIZE (net_buf) + payload_size, NULL);
+      net_buf_cp_cas_type_and_charset (net_buf, ext_type, CAS_SCHEMA_DEFAULT_CHARSET);
+    }
+  else
+    {
+      net_buf_cp_int (net_buf, payload_size, NULL);
+    }
+
+  net_buf_cp_byte (net_buf, wire_kind);
+  if (wire_kind == INTERNAL_LOB_WIRE_REF)
+    {
+      net_buf_cp_bigint (net_buf, byte_length, NULL);
+    }
+  if (data_len > 0)
+    {
+      net_buf_cp_str (net_buf, data, data_len);
+    }
+
+  if (net_size)
+    {
+      *net_size = NET_SIZE_INT + (ext_type ? NET_BUF_TYPE_SIZE (net_buf) : 0) + payload_size;
+    }
+}
+
+/*
+ * dbval_read_lob_stream () - Read the content a CLOB_TO_CHAR ()/BLOB_TO_BIT () stream marker stands for
+ *
+ * The server hands its top-level output over unread; the driver gets it as the plain VARCHAR/VARBIT value it asked
+ * for, at most max_col_size bytes of it.  content points into *buf, which the caller frees.
+ */
+static int
+dbval_read_lob_stream (DB_VALUE * marker, const char *locator, int locator_len, DB_BIGINT byte_length,
+		       int max_col_size, DB_VALUE * content, char **buf)
+{
+  DB_BIGINT size = byte_length;
+  DB_BIGINT max_bytes = (db_value_type (marker) == DB_TYPE_VARCHAR) ? DB_MAX_VARCHAR_PRECISION
+    : DB_MAX_VARBIT_PRECISION / 8;
+  DB_BIGINT done = 0;
+  INT64 handle = 0;
+  int nread = 0;
+  int reply_flags = 0;
+  int err_code = NO_ERROR;
+
+  *buf = NULL;
+  /* JDBC setMaxFieldSize asks for at most max_col_size bytes: cut first, so only what is sent is read */
+  if (max_col_size > 0 && size > max_col_size)
+    {
+      size = max_col_size;
+    }
+  /* what is read must still fit one value; with no cut this is the whole value, as on the value path */
+  if (size > max_bytes)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2,
+	      (int) MIN (byte_length, (DB_BIGINT) INT_MAX), (int) max_bytes);
+      return ERROR_INFO_SET (ER_QPROC_STRING_SIZE_TOO_BIG, DBMS_ERROR_INDICATOR);
+    }
+
+  *buf = (char *) MALLOC (size > 0 ? size : 1);
+  if (*buf == NULL)
+    {
+      return ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+    }
+
+  while (err_code == NO_ERROR && done < size)
+    {
+      int want = (int) MIN (size - done, STREAM_READ_MAX_CHUNK);
+
+      /* the open brings the first piece; the server releases the handle at eof */
+      if (done == 0)
+	{
+	  err_code = internal_lob_read_from_open (locator, locator_len, 0, want, STREAM_FLAG_RELEASE_AT_EOF, &handle,
+						  *buf, &nread, &reply_flags);
+	}
+      else
+	{
+	  err_code = stream_from_read (handle, *buf + done, want, STREAM_FLAG_RELEASE_AT_EOF, &nread, &reply_flags);
+	}
+      if (reply_flags & STREAM_FLAG_RELEASED)
+	{
+	  handle = 0;
+	}
+      if (err_code == NO_ERROR && (nread <= 0 || ((reply_flags & STREAM_FLAG_EOF) && done + nread < size)))
+	{
+	  /* shorter than its marker says */
+	  err_code = ER_OBJ_INVALID_ARGUMENTS;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err_code, 0);
+	}
+      if (err_code == NO_ERROR)
+	{
+	  done += nread;
+	}
+    }
+  /* still open when max_col_size cut the value */
+  if (handle != 0)
+    {
+      (void) stream_from_release (handle);
+    }
+  if (err_code != NO_ERROR)
+    {
+      FREE_MEM (*buf);
+      return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+    }
+
+  if (db_value_type (marker) == DB_TYPE_VARCHAR)
+    {
+      db_make_varchar (content, DB_MAX_VARCHAR_PRECISION, *buf, (int) size, db_get_string_codeset (marker),
+		       db_get_string_collation (marker));
+    }
+  else
+    {
+      db_make_varbit (content, DB_MAX_VARBIT_PRECISION, *buf, (int) size * 8);
+    }
+  return 0;
 }
 
 static int
@@ -5629,6 +6222,79 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
       ext_col_type = 0;
     }
 
+  {
+    DB_TYPE lob_value_type = db_value_type (val);
+    const char *lob_locator = NULL;
+    int lob_locator_len = 0;
+    DB_BIGINT lob_byte_length = 0;
+    bool is_reference = dbval_is_internal_lob_locator (val, &lob_locator, &lob_locator_len, &lob_byte_length);
+
+    if (is_reference && (lob_value_type == DB_TYPE_VARCHAR || lob_value_type == DB_TYPE_VARBIT))
+      {
+	DB_VALUE content;
+	char *content_buf = NULL;
+	int read_error;
+
+	read_error = dbval_read_lob_stream (val, lob_locator, lob_locator_len, lob_byte_length, max_col_size, &content,
+					    &content_buf);
+	if (read_error < 0)
+	  {
+	    /* the buffer now holds the error reply; a negative return tells cur_tuple () to stop the batch */
+	    NET_BUF_ERR_SET (net_buf);
+	    return read_error;
+	  }
+	data_size = dbval_to_net_buf (&content, net_buf, fetch_flag, max_col_size, column_type_flag);
+	FREE_MEM (content_buf);
+	return data_size;
+      }
+
+    /* Only the BLOB/CLOB framing to a V13 driver can carry a reference. Anywhere else (older driver) the
+     * locator text is not the value, so fail rather than return it as content. */
+    if (is_reference
+	&& !(DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (net_buf->client_version, PROTOCOL_V13)
+	     && (lob_value_type == DB_TYPE_BLOB || lob_value_type == DB_TYPE_CLOB)))
+      {
+	int not_implemented = ERROR_INFO_SET (CAS_ER_NOT_IMPLEMENTED, CAS_ERROR_INDICATOR);
+
+	NET_BUF_ERR_SET (net_buf);
+	return not_implemented;
+      }
+
+    /* Every BLOB/CLOB going to a V13 driver is framed with the discriminator, reference or not - the driver
+     * reads the same shape for both and decides from the byte, not from the connection version. */
+    if ((lob_value_type == DB_TYPE_BLOB || lob_value_type == DB_TYPE_CLOB)
+	&& DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (net_buf->client_version, PROTOCOL_V13))
+      {
+	if (is_reference)
+	  {
+	    add_res_data_internal_lob (net_buf, INTERNAL_LOB_WIRE_REF, lob_locator, lob_locator_len,
+				       lob_byte_length, ext_col_type, &data_size);
+	  }
+	else
+	  {
+	    const char *inline_data;
+	    int inline_len = 0;
+
+	    if (lob_value_type == DB_TYPE_BLOB)
+	      {
+		int bit_length = 0;
+
+		inline_data = (const char *) db_get_bit (val, &bit_length);
+		inline_len = (bit_length + 7) / 8;
+	      }
+	    else
+	      {
+		inline_data = db_get_char (val);
+		inline_len = db_get_string_size (val);
+	      }
+	    /* whole, like a stored LOB sent as a reference: max_col_size (JDBC setMaxFieldSize) is not for LOBs */
+	    add_res_data_internal_lob (net_buf, INTERNAL_LOB_WIRE_INLINE, inline_data, inline_len, 0,
+				       ext_col_type, &data_size);
+	  }
+	return data_size;
+      }
+  }
+
   switch (db_value_type (val))
     {
     case DB_TYPE_OBJECT:
@@ -5643,6 +6309,7 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
       break;
     case DB_TYPE_VARBIT:
     case DB_TYPE_BIT:
+    case DB_TYPE_BLOB:
       {
 	int length = 0;
 
@@ -5658,6 +6325,7 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
       break;
     case DB_TYPE_VARCHAR:
     case DB_TYPE_CHAR:
+    case DB_TYPE_CLOB:
       {
 	DB_CONST_C_CHAR str;
 	int bytes_size = 0;
@@ -6129,13 +6797,13 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
       }
       break;
 
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
       {
-	T_LOB_HANDLE cas_lob;
+	T_LOB_HANDLE cas_lobfile;
 
-	dblob_to_caslob (val, &cas_lob);
-	add_res_data_lob_handle (net_buf, &cas_lob, ext_col_type, &data_size);
+	dblobfile_to_caslobfile (val, &cas_lobfile);
+	add_res_data_lobfile_handle (net_buf, &cas_lobfile, ext_col_type, &data_size);
       }
       break;
     case DB_TYPE_JSON:
@@ -6195,40 +6863,40 @@ casobj_to_dbobj (T_OBJECT * cas_obj, DB_OBJECT ** obj)
 }
 
 static void
-dblob_to_caslob (DB_VALUE * lob, T_LOB_HANDLE * cas_lob)
+dblobfile_to_caslobfile (DB_VALUE * lobfile, T_LOB_HANDLE * cas_lobfile)
 {
   DB_ELO *elo;
 
-  cas_lob->db_type = db_value_type (lob);
-  assert (cas_lob->db_type == DB_TYPE_BLOB || cas_lob->db_type == DB_TYPE_CLOB);
-  elo = db_get_elo (lob);
+  cas_lobfile->db_type = db_value_type (lobfile);
+  assert (cas_lobfile->db_type == DB_TYPE_BFILE || cas_lobfile->db_type == DB_TYPE_CFILE);
+  elo = db_get_elo (lobfile);
   if (elo == NULL)
     {
-      cas_lob->lob_size = -1;
-      cas_lob->locator_size = 0;
-      cas_lob->locator = NULL;
+      cas_lobfile->lob_size = -1;
+      cas_lobfile->locator_size = 0;
+      cas_lobfile->locator = NULL;
     }
   else
     {
-      cas_lob->lob_size = elo->size;
-      cas_lob->locator_size = elo->locator ? strlen (elo->locator) + 1 : 0;
+      cas_lobfile->lob_size = elo->size;
+      cas_lobfile->locator_size = elo->locator ? strlen (elo->locator) + 1 : 0;
       /* including null character */
-      cas_lob->locator = elo->locator;
+      cas_lobfile->locator = elo->locator;
     }
 }
 
 static void
-caslob_to_dblob (T_LOB_HANDLE * cas_lob, DB_VALUE * db_lob)
+caslobfile_to_dblobfile (T_LOB_HANDLE * cas_lobfile, DB_VALUE * db_lobfile)
 {
   DB_ELO elo;
 
-  assert (cas_lob->db_type == DB_TYPE_BLOB || cas_lob->db_type == DB_TYPE_CLOB);
+  assert (cas_lobfile->db_type == DB_TYPE_BFILE || cas_lobfile->db_type == DB_TYPE_CFILE);
   elo_init_structure (&elo);
-  elo.size = cas_lob->lob_size;
+  elo.size = cas_lobfile->lob_size;
   elo.type = ELO_FBO;
-  elo.locator = db_private_strdup (NULL, cas_lob->locator);
-  db_make_elo (db_lob, (DB_TYPE) (cas_lob->db_type), &elo);
-  db_lob->need_clear = true;
+  elo.locator = db_private_strdup (NULL, cas_lobfile->locator);
+  db_make_elo (db_lobfile, (DB_TYPE) (cas_lobfile->db_type), &elo);
+  db_lobfile->need_clear = true;
 }
 
 static int
@@ -6417,6 +7085,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
   T_QUERY_RESULT *q_result;
   char sensitive_flag = fetch_flag & CCI_FETCH_SENSITIVE;
   DB_OBJECT *db_obj;
+  bool need_seek;
   T_BROKER_VERSION client_version = req_info->client_version;
 
   if (result_set_idx <= 0)
@@ -6452,7 +7121,11 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
       return ERROR_INFO_SET (CAS_ER_NO_MORE_DATA, CAS_ERROR_INDICATOR);
     }
 
-  if (srv_handle->cursor_pos != cursor_pos)
+  need_seek = srv_handle->cursor_pos != cursor_pos;
+  /* a fetch that fails leaves the cursor on another row: unless this one succeeds, the next one must seek */
+  srv_handle->cursor_pos = 0;
+
+  if (need_seek)
     {
       if (cursor_pos == 1)
 	{
@@ -7933,24 +8606,24 @@ add_res_data_object (T_NET_BUF * net_buf, T_OBJECT * obj, unsigned char ext_type
 }
 
 static void
-add_res_data_lob_handle (T_NET_BUF * net_buf, T_LOB_HANDLE * lob, unsigned char ext_type, int *net_size)
+add_res_data_lobfile_handle (T_NET_BUF * net_buf, T_LOB_HANDLE * lobfile, unsigned char ext_type, int *net_size)
 {
-  int lob_handle_size = (NET_SIZE_INT + NET_SIZE_INT64 + NET_SIZE_INT + lob->locator_size);
+  int lobfile_handle_size = (NET_SIZE_INT + NET_SIZE_INT64 + NET_SIZE_INT + lobfile->locator_size);
 
-  /* db_type + lob_size + locator_size + locator including null character */
+  /* db_type + lobfile_size + locator_size + locator including null character */
   if (ext_type)
     {
-      net_buf_cp_int (net_buf, NET_BUF_TYPE_SIZE (net_buf) + lob_handle_size, NULL);
+      net_buf_cp_int (net_buf, NET_BUF_TYPE_SIZE (net_buf) + lobfile_handle_size, NULL);
       net_buf_cp_cas_type_and_charset (net_buf, ext_type, CAS_SCHEMA_DEFAULT_CHARSET);
     }
   else
     {
-      net_buf_cp_int (net_buf, lob_handle_size, NULL);
+      net_buf_cp_int (net_buf, lobfile_handle_size, NULL);
     }
-  net_buf_cp_lob_handle (net_buf, lob);
+  net_buf_cp_lobfile_handle (net_buf, lobfile);
   if (net_size)
     {
-      *net_size = NET_SIZE_INT + (ext_type ? NET_BUF_TYPE_SIZE (net_buf) : 0) + lob_handle_size;
+      *net_size = NET_SIZE_INT + (ext_type ? NET_BUF_TYPE_SIZE (net_buf) : 0) + lobfile_handle_size;
     }
 }
 
@@ -8215,7 +8888,7 @@ prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_R
 
 
 	  set_column_info (net_buf, cas_type, scale, precision, charset, col_name, attr_name, class_name,
-			   (char) db_query_format_is_non_null (col), client_version);
+			   db_query_format_attribute (col), client_version);
 
 	  num_cols++;
 	}
@@ -10379,13 +11052,19 @@ sch_imported_keys (T_NET_BUF * net_buf, char *fktable_name, void **result)
 	  goto exit_on_error;
 	}
 
+      /* Judge by the return value, not by the global error state. db_get_constraints () leaves
+       * ER_OBJ_NO_COMPONENTS as a warning for a class with no constraint, and a warning left by
+       * an earlier request on this connection must not be reported as the error of this one. */
       pktable_cons = db_get_constraints (pktable_obj);
-
-      error = db_error_code ();
-      if (error != NO_ERROR)
+      if (pktable_cons == NULL)
 	{
-	  error = ERROR_INFO_SET (error, DBMS_ERROR_INDICATOR);
-	  goto exit_on_error;
+	  error = db_error_code ();
+	  if (error != NO_ERROR && error != ER_OBJ_NO_COMPONENTS)
+	    {
+	      error = ERROR_INFO_SET (error, DBMS_ERROR_INDICATOR);
+	      goto exit_on_error;
+	    }
+	  error = NO_ERROR;
 	}
 
       pk = db_constraint_find_primary_key (pktable_cons);
@@ -10627,6 +11306,28 @@ constraint_dbtype_to_castype (int db_const_type)
     }
 
   return CCI_CONSTRAINT_TYPE_INDEX;
+}
+
+/*
+ * get_num_markers_from_parser () - number of input markers ('?', '?:n') the parser found
+ *   return: host variable count of the parsed buffer, 0 if none was parsed
+ *   session(in): a session from db_open_buffer () before it is compiled, or one the statement cache kept
+ *
+ * NOTE: compiling an EXECUTE statement replaces parser->host_var_count with the host variables of the
+ *       statement it runs, so a new session is read before db_compile_statement (). A kept session holds
+ *       one SELECT or DML statement (stmt_cache::store::make_record ()), whose compilation leaves it as parsed.
+ *       The lexer takes the count, so a '?' or a quote in a string, a quoted identifier or a PL/CSQL body
+ *       is not miscounted.
+ */
+static int
+get_num_markers_from_parser (DB_SESSION * session)
+{
+  if (session == NULL || session->parser == NULL || session->statements == NULL)
+    {
+      return 0;
+    }
+
+  return session->parser->host_var_count;
 }
 
 static T_PREPARE_CALL_INFO *
@@ -11349,7 +12050,7 @@ ux_make_out_rs (DB_BIGINT query_id, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 
 
       set_column_info (net_buf, cas_type, scale, precision, charset, col_name, attr_name, class_name,
-		       (char) db_query_format_is_non_null (col), client_version);
+		       db_query_format_attribute (col), client_version);
     }
 
   return 0;
@@ -11472,14 +12173,14 @@ get_tuple_count (T_SRV_HANDLE * srv_handle)
 }
 
 int
-ux_lob_new (int lob_type, T_NET_BUF * net_buf)
+ux_lobfile_new (int lobfile_type, T_NET_BUF * net_buf)
 {
-  DB_VALUE lob_dbval;
+  DB_VALUE lobfile_dbval;
   int err_code;
-  T_LOB_HANDLE cas_lob;
-  int lob_handle_size;
+  T_LOB_HANDLE cas_lobfile;
+  int lobfile_handle_size;
 
-  err_code = db_create_fbo (&lob_dbval, (lob_type == CCI_U_TYPE_BLOB) ? DB_TYPE_BLOB : DB_TYPE_CLOB);
+  err_code = db_create_fbo (&lobfile_dbval, (lobfile_type == CCI_U_TYPE_BFILE) ? DB_TYPE_BFILE : DB_TYPE_CFILE);
   if (err_code < 0)
     {
       errors_in_transaction++;
@@ -11489,23 +12190,23 @@ ux_lob_new (int lob_type, T_NET_BUF * net_buf)
     }
 
   /* set result */
-  dblob_to_caslob (&lob_dbval, &cas_lob);
-  lob_handle_size = NET_SIZE_INT + NET_SIZE_INT64 + NET_SIZE_INT + cas_lob.locator_size;
-  net_buf_cp_int (net_buf, lob_handle_size, NULL);
-  net_buf_cp_lob_handle (net_buf, &cas_lob);
+  dblobfile_to_caslobfile (&lobfile_dbval, &cas_lobfile);
+  lobfile_handle_size = NET_SIZE_INT + NET_SIZE_INT64 + NET_SIZE_INT + cas_lobfile.locator_size;
+  net_buf_cp_int (net_buf, lobfile_handle_size, NULL);
+  net_buf_cp_lobfile_handle (net_buf, &cas_lobfile);
 
-  db_value_clear (&lob_dbval);
+  db_value_clear (&lobfile_dbval);
   return 0;
 }
 
 int
-ux_lob_write (DB_VALUE * lob_dbval, INT64 offset, int size, char *data, T_NET_BUF * net_buf)
+ux_lobfile_write (DB_VALUE * lobfile_dbval, INT64 offset, int size, char *data, T_NET_BUF * net_buf)
 {
   DB_BIGINT size_written;
   int err_code;
   DB_ELO *elo_debug;
 
-  elo_debug = db_get_elo (lob_dbval);
+  elo_debug = db_get_elo (lobfile_dbval);
 
   err_code = db_elo_write (elo_debug, offset, data, size, &size_written);
   if (err_code < 0)
@@ -11523,14 +12224,14 @@ ux_lob_write (DB_VALUE * lob_dbval, INT64 offset, int size, char *data, T_NET_BU
 }
 
 int
-ux_lob_read (DB_VALUE * lob_dbval, INT64 offset, int size, T_NET_BUF * net_buf)
+ux_lobfile_read (DB_VALUE * lobfile_dbval, INT64 offset, int size, T_NET_BUF * net_buf)
 {
   DB_BIGINT size_read;
   int err_code;
   char *data = NET_BUF_CURR_PTR (net_buf) + NET_SIZE_INT;
   DB_ELO *elo_debug;
 
-  elo_debug = db_get_elo (lob_dbval);
+  elo_debug = db_get_elo (lobfile_dbval);
 
   if (size + NET_SIZE_INT > NET_BUF_FREE_SIZE (net_buf))
     {
@@ -11715,7 +12416,7 @@ report_abnormal_host_status (int err_code)
 	}
       snprintf (p, MAX (last - p, 0), ".");
 
-      cas_log_write_and_end (0, false, buf);
+      cas_log_write_and_end (0, false, "%s", buf);
     }
 
   if (db_get_host_list_with_given_status (hostlist, list_size, DB_HS_CONN_TIMEOUT) > 0)
@@ -11731,7 +12432,7 @@ report_abnormal_host_status (int err_code)
 	}
       snprintf (p, MAX (last - p, 0), " timed out.");
 
-      cas_log_write_and_end (0, false, buf);
+      cas_log_write_and_end (0, false, "%s", buf);
     }
 
   if (db_get_host_list_with_given_status (hostlist, list_size, DB_HS_UNUSABLE_DATABASES) > 0)
@@ -11747,7 +12448,7 @@ report_abnormal_host_status (int err_code)
 	}
       snprintf (p, MAX (last - p, 0), ".");
 
-      cas_log_write_and_end (0, false, buf);
+      cas_log_write_and_end (0, false, "%s", buf);
     }
 
   if (err_code == NO_ERROR && db_need_reconnect () == true)
@@ -11778,7 +12479,7 @@ report_abnormal_host_status (int err_code)
 	    }
 	  snprintf (p, MAX (last - p, 0), ".");
 
-	  cas_log_write_and_end (0, false, buf);
+	  cas_log_write_and_end (0, false, "%s", buf);
 	}
 
       if (db_does_connected_host_have_status (DB_HS_HA_DELAYED))
@@ -11846,6 +12547,117 @@ set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values)
     }
 
   return err_code;
+}
+
+/*
+ * check_result_columns () - when the execution request compiled the statement again, whether the result columns of the
+ *   compilation are the ones the PREPARE reply gave the client. The result stays with the compilation, and a kept one
+ *   brings its own back.
+ *   return: an error, ER_QPROC_INVALID_XASLNODE for an execution refused
+ *   may_refuse(in): refuse an execution of other result columns, as the server refuses a plan a DDL made invalid. A
+ *                   request that only shows the plan reads no row and is not refused.
+ */
+static int
+check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag, bool may_refuse)
+{
+  const bool compared = srv_handle->is_prepared == TRUE && srv_handle->has_column_signature;
+
+  if (session->column_check == DB_COLUMNS_NEW_COMPILE)
+    {
+      if (!compared)
+	{
+	  session->column_check = DB_COLUMNS_NOT_CHECKED;
+	  return NO_ERROR;
+	}
+      UINT64 signature;
+      int err_code = db_get_column_signature (session, srv_handle->q_result->stmt_id, NULL, 0, &signature);
+      if (err_code != NO_ERROR)
+	{
+	  /* compared again at the next execution */
+	  return err_code;
+	}
+      session->column_check = signature == srv_handle->column_signature ? DB_COLUMNS_SAME : DB_COLUMNS_DIFFERENT;
+    }
+
+  if (compared && may_refuse && session->column_check == DB_COLUMNS_DIFFERENT && !(flag & CCI_EXEC_ONLY_QUERY_PLAN)
+      && !qo_need_skip_execution ())
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+      return ER_QPROC_INVALID_XASLNODE;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * compile_original_with_values () - compile the original statement of a query replace fallback again with the values
+ *   bound first, for a statement that compiles only with them (db_statement_needs_bound_values ())
+ *   return: the statement id, or the error
+ *   num_skip(in): the statements before it, already executed, which are compiled only to reach it
+ */
+static int
+compile_original_with_values (T_SRV_HANDLE * srv_handle, int num_bind, DB_VALUE * value_list, int num_skip, char flag)
+{
+  DB_SESSION *session;
+  int i, stmt_id;
+
+  hm_session_free (srv_handle);
+
+  db_init_lexer_lineno ();
+  session = db_open_buffer (srv_handle->sql_stmt);
+  if (session == NULL)
+    {
+      return db_error_code ();
+    }
+  srv_handle->session = session;
+
+  if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
+    {
+      db_session_set_xasl_cache_pinned (session, true, false);
+    }
+  db_session_set_return_generated_keys (session, (flag & CCI_EXEC_RETURN_GENERATED_KEYS) != 0);
+
+  stmt_id = set_host_variables (session, num_bind, value_list);
+  if (stmt_id != NO_ERROR)
+    {
+      return stmt_id;
+    }
+
+  for (i = 0; i <= num_skip; i++)
+    {
+      stmt_id = db_compile_statement (session);
+      if (stmt_id < 0)
+	{
+	  return stmt_id;
+	}
+    }
+  return stmt_id;
+}
+
+/*
+ * compile_and_check_result_columns () - compile a session variable statement for this execution and check the result
+ *   columns of the compilation that executes (check_result_columns ())
+ *   return: the CAS error, CAS_ER_STMT_POOLING for a refused execution under statement pooling
+ */
+static int
+compile_and_check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag)
+{
+  int err_code = db_compile_before_execution (session);
+  if (err_code == NO_ERROR)
+    {
+      err_code = check_result_columns (srv_handle, session, flag, true);
+    }
+  if (err_code == NO_ERROR)
+    {
+      return NO_ERROR;
+    }
+
+  /* not executed: the next execution compiles again */
+  session->compiled_before_execution = false;
+  if (srv_handle->is_pooled && err_code == ER_QPROC_INVALID_XASLNODE)
+    {
+      return ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
+    }
+  return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 }
 
 /*
@@ -12251,6 +13063,9 @@ ux_stream_admits_request (int func_code)
     case CAS_FC_STREAM_READ_OPEN:
     case CAS_FC_STREAM_READ:
     case CAS_FC_STREAM_RELEASE:
+      /* uploads only dropped or marked; nothing runs */
+    case CAS_FC_STREAM_UPLOAD_RELEASE:
+    case CAS_FC_STREAM_UPLOAD_HOLD:
     case CAS_FC_END_TRAN:
     case CAS_FC_CHECK_CAS:
     case CAS_FC_END_SESSION:

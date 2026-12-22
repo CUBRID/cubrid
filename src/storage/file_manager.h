@@ -51,6 +51,7 @@ typedef enum
   FILE_QUERY_AREA,
   FILE_TEMP,
   FILE_OOS,
+  FILE_INTERNAL_LOB,
   FILE_UNKNOWN_TYPE,
   FILE_LAST = FILE_UNKNOWN_TYPE
 } FILE_TYPE;
@@ -240,6 +241,8 @@ struct file_find_nth_cursor
 #define FILE_FIND_NTH_CURSOR_INITIALIZER { VFID_INITIALIZER, VPID_INITIALIZER, 0 }
 
 extern int file_manager_init (void);
+extern int file_manager_expand_tran_entries (int total_indices);
+extern int file_manager_get_tran_index_capacity (void);
 extern void file_manager_final (void);
 
 extern int file_create (THREAD_ENTRY * thread_p, FILE_TYPE file_type, FILE_TABLESPACE * tablespace,
@@ -360,6 +363,8 @@ extern void file_rv_dump_extdata_remove (FILE * fp, int length, void *data);
 
 /* partial file scan stuff */
 extern int file_get_all_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_FTAB_COLLECTOR * collector_out);
+extern int file_get_all_data_sectors_full_first (THREAD_ENTRY * thread_p, const VFID * vfid,
+						 FILE_FTAB_COLLECTOR * collector_out);
 extern int file_get_num_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, int *n_sectors_out);
 extern int file_probe_heap_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * hdr_vpid,
 				    FILE_HEAP_SECTORS_STATE * state, int *n_sectors_out,

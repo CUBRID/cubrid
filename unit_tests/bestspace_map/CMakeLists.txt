@@ -1,5 +1,4 @@
 #
-#
 #  Copyright 2016 CUBRID Corporation
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
@@ -53,3 +52,6 @@ add_dependencies(test_bestspace_map
   ${CATCH2_TARGET}
   ${EP_TARGETS}
   )
+
+add_test(NAME test_bestspace_map COMMAND test_bestspace_map)
+set_tests_properties(test_bestspace_map PROPERTIES TIMEOUT 60)

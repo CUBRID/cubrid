@@ -36,6 +36,7 @@
 #include "memory_alloc.h"
 #include "system_parameter.h"
 #include "error_manager.h"
+#include "fault_injection.h"
 #include "file_io.h"
 #include "disk_manager.h"
 #include "lockfree_circular_queue.hpp"
@@ -858,6 +859,11 @@ struct pgbuf_buffer_pool
 
   PGBUF_DISCARD_REDO_BOUND discard_redo_bound;
   PGBUF_RV_UNRESERVED_SECTORS rv_unreserved_sectors;
+
+  /* true between pgbuf_initialize_mutexes and pgbuf_finalize_mutexes, which init and destroy the single
+   * (non-array) mutexes of the pool. pgbuf_finalize may run on a partially initialized pool and may run twice,
+   * so it destroys those mutexes only while this is true. Add a new single mutex only to these two functions. */
+  bool is_mutex_initialized;
 };
 
 /* victim candidate list */
@@ -873,6 +879,27 @@ struct pgbuf_victim_candidate_list
 
 static PGBUF_BUFFER_POOL pgbuf_Pool;	/* The buffer Pool */
 static PGBUF_BATCH_FLUSH_HELPER pgbuf_Flush_helper;
+
+#if !defined (NDEBUG)
+/* FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD: the page whose write a test holds, and the state of the hold */
+enum
+{
+  PGBUF_FI_WRITE_HOLD_NONE,
+  PGBUF_FI_WRITE_HOLD_ARMED,
+  PGBUF_FI_WRITE_HOLD_HELD
+};
+static VPID pgbuf_Fi_write_hold_vpid = VPID_INITIALIZER;
+/* *INDENT-OFF* */
+static std::atomic<int> pgbuf_Fi_write_hold_state (PGBUF_FI_WRITE_HOLD_NONE);
+
+#if !defined (NDEBUG)
+/* FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD: armed by pgbuf_fi_ordered_letgo (), the thread's next ordered fix takes the path
+ * of a requested page whose conditional latch failed */
+static thread_local bool pgbuf_Fi_ordered_letgo = false;
+static void pgbuf_fi_move_page (THREAD_ENTRY * thread_p, const VPID * req_vpid, PGBUF_HOLDER_INFO * info);
+#endif /* !NDEBUG */
+/* *INDENT-ON* */
+#endif /* !NDEBUG */
 
 HFID *pgbuf_ordered_null_hfid = NULL;
 
@@ -1128,6 +1155,8 @@ static int pgbuf_initialize_lock_table (void);
 static int pgbuf_initialize_lru_list (void);
 static int pgbuf_initialize_aout_list (void);
 static int pgbuf_initialize_invalid_list (void);
+static void pgbuf_initialize_mutexes (void);
+static void pgbuf_finalize_mutexes (void);
 static int pgbuf_initialize_page_quota_parameters (void);
 static int pgbuf_initialize_page_quota (void);
 static int pgbuf_initialize_page_monitor (void);
@@ -1157,6 +1186,16 @@ STATIC_INLINE PGBUF_BCB *pgbuf_search_hash_chain (THREAD_ENTRY * thread_p, PGBUF
 						  const VPID * vpid) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE PAGE_PTR pgbuf_lockfree_fix_ro (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode)
   __attribute__ ((ALWAYS_INLINE));
+#if !defined(NDEBUG)
+static PAGE_PTR pgbuf_fix_internal (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
+				    PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition,
+				    PGBUF_BCB ** avoid_dealloc_bcb, const char *caller_file, int caller_line,
+				    const char *caller_func);
+#else /* NDEBUG */
+static PAGE_PTR pgbuf_fix_internal (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
+				    PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition,
+				    PGBUF_BCB ** avoid_dealloc_bcb);
+#endif /* NDEBUG */
 STATIC_INLINE PGBUF_BCB *pgbuf_search_hash_chain_no_bcb_lock (THREAD_ENTRY * thread_p, PGBUF_BUFFER_HASH * hash_anchor,
 							      const VPID * vpid) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE bool pgbuf_lockfree_unfix_ro (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr)
@@ -1170,8 +1209,7 @@ static int pgbuf_unlock_page (THREAD_ENTRY * thread_p, PGBUF_BUFFER_HASH * hash_
 			      int need_hash_mutex);
 static PGBUF_BCB *pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid);
 static PGBUF_BCB *pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
-					   PGBUF_BUFFER_HASH * hash_anchor, PGBUF_FIX_PERF * perf, bool * try_again,
-					   bool already_locked);
+					   PGBUF_BUFFER_HASH * hash_anchor, PGBUF_FIX_PERF * perf, bool * try_again);
 static int pgbuf_victimize_bcb (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr);
 static int pgbuf_bcb_safe_flush_internal (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, bool synchronous, bool * locked);
 static int pgbuf_invalidate_bcb (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr);
@@ -1235,6 +1273,9 @@ static void pgbuf_move_bcb_to_bottom_lru (THREAD_ENTRY * thread_p, PGBUF_BCB * b
 
 STATIC_INLINE int pgbuf_bcb_flush_with_wal (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, bool is_page_flush_thread,
 					    bool * is_bcb_locked) __attribute__ ((ALWAYS_INLINE));
+#if !defined (NDEBUG)
+static void pgbuf_fi_hold_write (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr);
+#endif /* !NDEBUG */
 static void pgbuf_wake_flush_waiters (THREAD_ENTRY * thread_p, PGBUF_BCB * bcb);
 STATIC_INLINE bool pgbuf_is_exist_blocked_reader_writer (PGBUF_BCB * bufptr) __attribute__ ((ALWAYS_INLINE));
 static int pgbuf_flush_all_helper (THREAD_ENTRY * thread_p, VOLID volid, bool is_only_fixed, bool is_set_lsa_as_null);
@@ -1671,7 +1712,7 @@ pgbuf_initialize (void)
   memset (&pgbuf_Pool.show_status_snapshot, 0, sizeof (PGBUF_STATUS_SNAPSHOT));
 
 #if defined (SERVER_MODE)
-  memset (&pgbuf_Pool.direct_victims, 0, sizeof (PGBUF_VICTIM_CANDIDATE_LIST));
+  memset (&pgbuf_Pool.direct_victims, 0, sizeof (pgbuf_Pool.direct_victims));
 #endif
 
   /* Initialize monitor - C++ members need special handling */
@@ -1688,9 +1729,6 @@ pgbuf_initialize (void)
   pgbuf_Pool.thrd_holder_info = NULL;
   pgbuf_Pool.thrd_reserved_holder = NULL;
 
-#if defined(SERVER_MODE)
-  pgbuf_Pool.free_holder_set_mutex = PTHREAD_MUTEX_INITIALIZER;
-#endif
   pgbuf_Pool.free_holder_set = NULL;
   pgbuf_Pool.free_index = 0;
 
@@ -1706,9 +1744,9 @@ pgbuf_initialize (void)
   pgbuf_Pool.big_private_lrus_with_victims = NULL;
   pgbuf_Pool.shared_lrus_with_victims = NULL;
 
-#if defined (SERVER_MODE)
-  pgbuf_Pool.show_status_mutex = PTHREAD_MUTEX_INITIALIZER;
-#endif
+  /* after the memsets above, which clear the lists holding invalid_mutex and Aout_mutex, and before the first
+   * goto error, so that every error path of this function finds these mutexes initialized exactly once */
+  pgbuf_initialize_mutexes ();
 
   pgbuf_Pool.num_buffers = prm_get_integer_value (PRM_ID_PB_NBUFFERS);
   if (pgbuf_Pool.num_buffers < PGBUF_MINIMUM_BUFFERS)
@@ -1891,11 +1929,6 @@ pgbuf_initialize (void)
       goto error;
     }
 
-#if defined(SERVER_MODE)
-  pthread_mutex_init (&pgbuf_Pool.show_status_mutex, NULL);
-#endif
-
-  pthread_mutex_init (&pgbuf_Pool.discard_redo_bound.mutex, NULL);
   {
     int iv_idx;
 
@@ -1908,7 +1941,6 @@ pgbuf_initialize (void)
       }
   }
 
-  pthread_mutex_init (&pgbuf_Pool.rv_unreserved_sectors.mutex, NULL);
   pgbuf_Pool.rv_unreserved_sectors.sectors = NULL;
   pgbuf_Pool.rv_unreserved_sectors.count = 0;
   pgbuf_Pool.rv_unreserved_sectors.capacity = 0;
@@ -1927,6 +1959,9 @@ error:
  *
  * Note: Function invalidates any resident page, destroys the hash table used
  *       for lookup of pages in the page buffer pool.
+ *       It must be safe on a partially initialized pool and when called twice in a row: a failed pgbuf_initialize
+ *       calls it, and its caller calls it again (logtb_undefine_trantable). Free only what is still set and clear
+ *       it, as the code below does.
  */
 void
 pgbuf_finalize (void)
@@ -1984,9 +2019,6 @@ pgbuf_finalize (void)
       free_and_init (pgbuf_Pool.buf_LRU_list);
     }
 
-  /* final task for invalid BCB list */
-  pthread_mutex_destroy (&pgbuf_Pool.buf_invalid_list.invalid_mutex);
-
   /* final task for thrd_holder_info */
   if (pgbuf_Pool.thrd_holder_info != NULL)
     {
@@ -1999,7 +2031,6 @@ pgbuf_finalize (void)
     }
 
   /* final task for free holder set */
-  pthread_mutex_destroy (&pgbuf_Pool.free_holder_set_mutex);
   while (pgbuf_Pool.free_holder_set != NULL)
     {
       holder_set = pgbuf_Pool.free_holder_set;
@@ -2027,8 +2058,6 @@ pgbuf_finalize (void)
 
       pgbuf_Pool.buf_AOUT_list.num_hashes = 0;
     }
-
-  pthread_mutex_destroy (&pgbuf_Pool.buf_AOUT_list.Aout_mutex);
 
   pgbuf_Pool.buf_AOUT_list.aout_buf_ht = NULL;
   pgbuf_Pool.buf_AOUT_list.Aout_bottom = NULL;
@@ -2104,19 +2133,14 @@ pgbuf_finalize (void)
       pgbuf_Pool.shared_lrus_with_victims = NULL;
     }
 
-#if defined(SERVER_MODE)
-  pthread_mutex_destroy (&pgbuf_Pool.show_status_mutex);
-#endif
-
-  pthread_mutex_destroy (&pgbuf_Pool.discard_redo_bound.mutex);
-
   if (pgbuf_Pool.rv_unreserved_sectors.sectors != NULL)
     {
       free_and_init (pgbuf_Pool.rv_unreserved_sectors.sectors);
     }
   pgbuf_Pool.rv_unreserved_sectors.count = 0;
   pgbuf_Pool.rv_unreserved_sectors.capacity = 0;
-  pthread_mutex_destroy (&pgbuf_Pool.rv_unreserved_sectors.mutex);
+
+  pgbuf_finalize_mutexes ();
 
   thread_clear_all_holder_anchor ();
 }
@@ -2266,10 +2290,42 @@ pgbuf_monitor_sum_pg_unfix (bool reset)
 PAGE_PTR
 pgbuf_fix_debug (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode, PGBUF_LATCH_MODE request_mode,
 		 PGBUF_LATCH_CONDITION condition, const char *caller_file, int caller_line, const char *caller_func)
+{
+  return pgbuf_fix_internal (thread_p, vpid, fetch_mode, request_mode, condition, NULL, caller_file, caller_line,
+			     caller_func);
+}
 #else /* NDEBUG */
 PAGE_PTR
 pgbuf_fix_release (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
 		   PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition)
+{
+  return pgbuf_fix_internal (thread_p, vpid, fetch_mode, request_mode, condition, NULL);
+}
+#endif /* NDEBUG */
+
+/*
+ * pgbuf_fix_internal () - body of pgbuf_fix
+ *   return: Pointer to the page or NULL
+ *   vpid(in): Complete Page identifier
+ *   fetch_mode(in): Page fetch mode.
+ *   request_mode(in): Page latch mode.
+ *   condition(in): Page latch condition.
+ *   avoid_dealloc_bcb(out): if not NULL, receives the bcb on which this call leaves a dealloc protection registered
+ *                           for the caller to release, or NULL. not NULL only when a conditional latch of
+ *                           OLD_PAGE_PREVENT_DEALLOC failed on a page already in the buffer (also when a zero wait
+ *                           made the latch conditional); any other registration is released here. when not NULL,
+ *                           the caller must release the registration at every exit, on this bcb only and only while
+ *                           it still holds the page (the protection goes away with a victimized bcb).
+ */
+#if !defined(NDEBUG)
+static PAGE_PTR
+pgbuf_fix_internal (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
+		    PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition, PGBUF_BCB ** avoid_dealloc_bcb,
+		    const char *caller_file, int caller_line, const char *caller_func)
+#else /* NDEBUG */
+static PAGE_PTR
+pgbuf_fix_internal (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
+		    PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition, PGBUF_BCB ** avoid_dealloc_bcb)
 #endif				/* NDEBUG */
 {
   PGBUF_BUFFER_HASH *hash_anchor;
@@ -2290,6 +2346,12 @@ pgbuf_fix_release (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE f
   PGBUF_FIX_PERF perf;
   bool is_trace_only;
   bool maybe_deallocated;
+  bool avoid_dealloc_registered = false;
+
+  if (avoid_dealloc_bcb != NULL)
+    {
+      *avoid_dealloc_bcb = NULL;
+    }
 
   perf.perf_page_found = PERF_PAGE_MODE_OLD_IN_BUFFER;
 
@@ -2421,7 +2483,7 @@ try_again:
     }
   else
     {
-      bufptr = pgbuf_claim_bcb_for_fix (thread_p, vpid, fetch_mode, hash_anchor, &perf, &retry, false);
+      bufptr = pgbuf_claim_bcb_for_fix (thread_p, vpid, fetch_mode, hash_anchor, &perf, &retry);
       if (bufptr == NULL)
 	{
 	  if (retry)
@@ -2482,6 +2544,7 @@ try_again:
   if (fetch_mode == OLD_PAGE_PREVENT_DEALLOC)
     {
       pgbuf_bcb_register_avoid_deallocation (bufptr);
+      avoid_dealloc_registered = true;
     }
 
   /* At this place, the caller is holding bufptr->mutex */
@@ -2499,10 +2562,26 @@ try_again:
     {
       /* bufptr->mutex has been released, error was set in the function, */
 
+      if (avoid_dealloc_registered && !buf_lock_acquired && condition == PGBUF_CONDITIONAL_LATCH
+	  && avoid_dealloc_bcb != NULL)
+	{
+	  /* the caller (pgbuf_ordered_fix) keeps the registration while it reorders its pages and fixes this page
+	   * again, and releases it at its exit if it does not fix the page back (e.g. a zero wait made this latch
+	   * conditional, so the caller returns without fixing the page again). */
+	  *avoid_dealloc_bcb = bufptr;
+	  avoid_dealloc_registered = false;
+	}
+
       if (buf_lock_acquired)
 	{
 	  /* hold bufptr->mutex again */
 	  PGBUF_BCB_LOCK (bufptr);
+
+	  if (avoid_dealloc_registered)
+	    {
+	      /* nobody else can fix the page before it is unlocked */
+	      pgbuf_bcb_unregister_avoid_deallocation (bufptr);
+	    }
 
 	  /* bufptr->mutex will be released in the following function. */
 	  pgbuf_put_bcb_into_invalid_list (thread_p, bufptr);
@@ -2513,6 +2592,18 @@ try_again:
 	   * means hash_mutex must be held before unlocking page.
 	   */
 	  (void) pgbuf_unlock_page (thread_p, hash_anchor, vpid, true);
+	}
+      else if (avoid_dealloc_registered)
+	{
+	  /* the bcb mutex was released, so the bcb may have been victimized meanwhile. the vpid check skips a bcb
+	   * loaded with another page; a bcb loaded again with this page is not told apart, the same accepted risk as
+	   * at the release of a kept protection in pgbuf_ordered_fix (see pgbuf_bcb_unregister_avoid_deallocation). */
+	  PGBUF_BCB_LOCK (bufptr);
+	  if (VPID_EQ (&bufptr->vpid, vpid))
+	    {
+	      pgbuf_bcb_unregister_avoid_deallocation (bufptr);
+	    }
+	  PGBUF_BCB_UNLOCK (bufptr);
 	}
 
       PGBUF_BCB_CHECK_MUTEX_LEAKS ();
@@ -2576,9 +2667,10 @@ fast_path:
     }
 #endif
 
-  if (fetch_mode == OLD_PAGE_PREVENT_DEALLOC)
+  if (avoid_dealloc_registered)
     {
-      /* latch is obtained, no need for avoidance of dealloc */
+      /* latch is obtained, no need for avoidance of dealloc. release only what this call registered: a lock-free fix
+       * did not register anything, and the counter may hold the registration of another request. */
       pgbuf_bcb_unregister_avoid_deallocation (bufptr);
     }
 
@@ -2718,104 +2810,56 @@ fast_path:
 }
 
 /*
- * pgbuf_simple_fix () - Copy a portion of a page to the given area
- *   return: area or NULL
+ * pgbuf_simple_fix () - Fix a temporary file page without a latch, only if it is already in the buffer
+ *   return: page pointer, or NULL if the page is not in the buffer, its BCB is about to be victimized, or the BCB
+ *           mutex trylock fails with an error other than EBUSY (ER_CSS_PTHREAD_MUTEX_TRYLOCK is set); on EBUSY it
+ *           waits for the BCB mutex
  *   vpid(in): Complete Page identifier
  *
  * Note:
  *       Fetch accounting and fix-time measurement are intentionally omitted for performance.
- *       On a buffer miss, pgbuf_claim_bcb_for_fix() still increments ioreads without a matching fetch.
- *       Workloads that use this path heavily, such as large ORDER BY queries whose sort keys are a subset of the
- *       selected columns, can report Data_page_buffer_hit_ratio below the actual hit ratio, even 0.00.
- *       TODO: Review how to resolve this fetch/ioread accounting asymmetry.
+ *       This function never reads a page into the buffer. On a miss it releases the hash mutex and returns NULL,
+ *       so it neither creates nor removes the page lock (the hash anchor waiting record) of pgbuf_lock_page ().
  *
  *       WARNING:
- *       This is only for reading temporary file.
+ *       This is only for temporary file pages.
  *       if bcb is on buffer, only fcnt++. it is latchless and LRU mutexless.
  *       Even if it is a temporary file, it can be a problem if there is a write operation.
  *       Cannot be mixed with general FIX(LATCH).
  */
 PAGE_PTR
-pgbuf_simple_fix (THREAD_ENTRY * thread_p, const VPID * vpid, bool need_fix)
+pgbuf_simple_fix (THREAD_ENTRY * thread_p, const VPID * vpid)
 {
   PGBUF_BUFFER_HASH *hash_anchor;
   PGBUF_BCB *bufptr;
   PAGE_PTR pgptr;
-  bool retry;
-  int th_lru_idx;
 
   assert (pgbuf_is_temporary_volume (vpid->volid));
 
-retry:
   /* Is this a resident page ? */
   hash_anchor = &(pgbuf_Pool.buf_hash_table[PGBUF_HASH_VALUE (vpid)]);
   bufptr = pgbuf_search_hash_chain (thread_p, hash_anchor, vpid);
 
   if (bufptr == NULL)
     {
-      if (!need_fix || er_errid () == ER_CSS_PTHREAD_MUTEX_TRYLOCK)
-	{
-	  pthread_mutex_unlock (&hash_anchor->hash_mutex);
-	  return NULL;
-	}
-
-      if (pgbuf_lock_page (thread_p, hash_anchor, vpid) != PGBUF_LOCK_HOLDER)
-	{
-	  /* retry */
-	  goto retry;
-	}
-      bufptr = pgbuf_claim_bcb_for_fix (thread_p, vpid, OLD_PAGE, hash_anchor, NULL, &retry, true);
-      if (bufptr == NULL)
-	{
-	  (void) pgbuf_unlock_page (thread_p, hash_anchor, vpid, true);
-	  return NULL;
-	}
-      pgbuf_insert_into_hash_chain (thread_p, hash_anchor, bufptr);
-      (void) pgbuf_unlock_page (thread_p, hash_anchor, vpid, false);
-
-      add_fcnt (&bufptr->atomic_latch, 1);
-      CAST_BFPTR_TO_PGPTR (pgptr, bufptr);
-
-      /* add lru list. */
-      if (PGBUF_THREAD_HAS_PRIVATE_LRU (thread_p))
-	{
-	  th_lru_idx = PGBUF_LRU_INDEX_FROM_PRIVATE (PGBUF_PRIVATE_LRU_FROM_THREAD (thread_p));
-	  pgbuf_lru_add_new_bcb_to_top (thread_p, bufptr, th_lru_idx);
-	}
-      else
-	{
-	  pgbuf_lru_add_new_bcb_to_middle (thread_p, bufptr, pgbuf_get_shared_lru_index_for_add ());
-	}
-      PGBUF_BCB_UNLOCK (bufptr);
+      /* the caller is holding only hash_anchor->hash_mutex. */
+      pthread_mutex_unlock (&hash_anchor->hash_mutex);
+      return NULL;
     }
-  else
+
+  if (pgbuf_bcb_is_direct_victim (bufptr))
     {
-      if (need_fix)
-	{
-	  /* we need to notify the thread that is waiting for this bcb to victimize that it cannot use it. */
-	  if (pgbuf_bcb_is_direct_victim (bufptr))
-	    {
-	      pgbuf_bcb_update_flags (thread_p, bufptr, PGBUF_BCB_INVALIDATE_DIRECT_VICTIM_FLAG,
-				      PGBUF_BCB_VICTIM_DIRECT_FLAG);
-	    }
-	}
-      else
-	{
-	  if (pgbuf_bcb_is_direct_victim (bufptr))
-	    {
-	      /* This BCB will be soon victimized and removed from the hash table. so it is considered not found. */
-	      PGBUF_BCB_UNLOCK (bufptr);
-	      return NULL;
-	    }
-	}
-
-      /* the caller is holding only bufptr->mutex. */
-      CAST_BFPTR_TO_PGPTR (pgptr, bufptr);
-
-      add_fcnt (&bufptr->atomic_latch, 1);
-      /* release mutex */
+      /* This BCB will be soon victimized and removed from the hash table. so it is considered not found. */
       PGBUF_BCB_UNLOCK (bufptr);
+      return NULL;
     }
+
+  /* the caller is holding only bufptr->mutex. */
+  CAST_BFPTR_TO_PGPTR (pgptr, bufptr);
+
+  add_fcnt (&bufptr->atomic_latch, 1);
+  /* release mutex */
+  PGBUF_BCB_UNLOCK (bufptr);
 
   return pgptr;
 }
@@ -2825,7 +2869,7 @@ retry:
  *
  * Note:
  *       WARNING:
- *       This is only for reading temporary file.
+ *       This is only for temporary file pages.
  *       only fcnt--. it is latchless and LRU mutexless.
  *       Even if it is a temporary file, it can be a problem if there is a write operation.
  */
@@ -3019,6 +3063,9 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
       if (pgbuf_remove_thrd_holder (thread_p, holder) != NO_ERROR)
 	{
 	  /* We unfixed the page, but failed to remove holder entry; consider the page as unfixed */
+#if !defined (NDEBUG)
+	  thread_p->get_pgbuf_tracker ().decrement (*pgptr_p, fix_count);
+#endif /* !NDEBUG */
 	  *pgptr_p = NULL;
 
 	  /* shouldn't happen */
@@ -3035,6 +3082,10 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
       /* register as first blocker */
       if (pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_WRITE, fix_count, true) != NO_ERROR)
 	{
+	  /* the page was already unfixed above; release the fixes this thread recorded for it */
+#if !defined (NDEBUG)
+	  thread_p->get_pgbuf_tracker ().decrement (*pgptr_p, fix_count);
+#endif /* !NDEBUG */
 	  *pgptr_p = NULL;	/* we didn't get a new latch */
 	  thread_p->wait_for_latch_promote = false;
 	  return ER_FAILED;
@@ -3377,7 +3428,7 @@ pgbuf_unfix_all (THREAD_ENTRY * thread_p)
 	  consistent_str = "UNKNOWN";
 #endif /* CUBRID_DEBUG */
 	  er_log_debug (ARG_FILE_LINE,
-			"pgbuf_unfix_all: WARNING %4d %5d %6d %4d %9s %1d %1d %1d %11s %6d|%4d %10s %p %p-%p\n",
+			"pgbuf_unfix_all: WARNING %4d %5d %6d %4d %9s %1d %1d %1d %11s %6lld|%4d %10s %p %p-%p\n",
 			pgbuf_bcb_get_pool_index (bufptr), bufptr->vpid.volid, bufptr->vpid.pageid,
 			get_fcnt (&bufptr->atomic_latch), latch_mode_str, (int) pgbuf_bcb_is_dirty (bufptr),
 			(int) pgbuf_bcb_is_flushing (bufptr), (int) pgbuf_bcb_is_async_flush_request (bufptr), zone_str,
@@ -3656,8 +3707,8 @@ retry:
   if (pgbuf_bcb_is_flushing (bufptr))
     {
       /* flush in progress: its write must finish before the sector is unreserved. wait for the flusher (the
-       * safe_flush variants skip this bcb because the flusher already cleared the dirty flag). */
-      set_waiter_exists (&bufptr->atomic_latch, true);
+       * safe_flush variants skip this bcb because the flusher already cleared the dirty flag). a flush waiter does not
+       * set waiter_exists; the flag is only for latch waiters (see pgbuf_block_bcb). */
       if (pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false) != NO_ERROR)
 	{
 	  /* interrupted. not propagated: the destroy cannot be cancelled, so wait again. clear the error so that it does
@@ -4265,6 +4316,71 @@ pgbuf_flush_all (THREAD_ENTRY * thread_p, VOLID volid)
 }
 
 /*
+ * pgbuf_flush_all_and_wait_ongoing_writes () - Flush all dirty pages out to disk, and wait for the writes that other
+ *                                              threads have started
+ *   return: NO_ERROR, or ER_code
+ *   volid(in): Permanent Volume Identifier or NULL_VOLID
+ *
+ * Note: pgbuf_flush_all () skips a page that another thread is writing, because that thread clears the dirty flag when
+ *       it copies the page. Without the double write buffer, it writes the copy only after it releases the BCB mutex,
+ *       so the copy can still be on its way to the disk when pgbuf_flush_all () returns. This function waits until no
+ *       thread writes the page, also for a write that another thread starts meanwhile, and then writes the page if it
+ *       is dirty again. When it returns, every change made to a page before the call is written to its volume, or to
+ *       the double write buffer.
+ */
+int
+pgbuf_flush_all_and_wait_ongoing_writes (THREAD_ENTRY * thread_p, VOLID volid)
+{
+  PGBUF_BCB *bufptr;
+  int i, flags, error_code = NO_ERROR;
+
+  for (i = 0; i < pgbuf_Pool.num_buffers; i++)
+    {
+      bufptr = PGBUF_FIND_BCB_PTR (i);
+      /* read the flags once: a write that fails turns "flushing" into "dirty", and two reads could see neither */
+      flags = bufptr->flags;
+      if ((flags & (PGBUF_BCB_DIRTY_FLAG | PGBUF_BCB_FLUSHING_TO_DISK_FLAG)) == 0
+	  || (volid != NULL_VOLID && volid != bufptr->vpid.volid))
+	{
+	  continue;
+	}
+
+      PGBUF_BCB_LOCK (bufptr);
+#if defined (SERVER_MODE)
+      /* wait until no thread writes the page. another thread can start a new write of the page before we get the
+       * mutex back; it clears the dirty flag when it copies the page, so only the end of that write tells that the
+       * changes are written. */
+      while (pgbuf_bcb_is_flushing (bufptr))
+	{
+	  /* pgbuf_block_bcb () releases the mutex */
+	  error_code = pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  PGBUF_BCB_LOCK (bufptr);
+	}
+#endif /* SERVER_MODE */
+      if (volid != NULL_VOLID && volid != bufptr->vpid.volid)
+	{
+	  /* the BCB was given to a page of another volume while we waited */
+	  PGBUF_BCB_UNLOCK (bufptr);
+	  continue;
+	}
+
+      /* no thread writes the page while we hold the mutex: write it if it is dirty. if a thread holds its write latch,
+       * this waits until that thread writes it. */
+      error_code = pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, true);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * pgbuf_flush_all_unfixed () - Flush all unfixed dirty pages out to disk
  *   return: NO_ERROR, or ER_code
  *   volid(in): Permanent Volume Identifier or NULL_VOLID
@@ -4702,11 +4818,11 @@ end:
 		     "pgbuf_flush_victim_candidates: flush %d pages from lru lists.\n"
 		     "\tvictim_count = %d\n"
 		     "\tcheck_count_lru = %d\n"
-		     "\tnum_skipped_need_wal = %d\n"
-		     "\tnum_skipped_fixed_or_hot = %d\n"
-		     "\tnum_skipped_already_flushed = %d\n",
-		     total_flushed_count, victim_count, check_count_lru, num_skipped_need_wal, num_skipped_fixed_or_hot,
-		     num_skipped_already_flushed);
+		     "\tnum_skipped_need_wal = %llu\n"
+		     "\tnum_skipped_fixed_or_hot = %llu\n"
+		     "\tnum_skipped_already_flushed = %llu\n",
+		     total_flushed_count, victim_count, check_count_lru, (unsigned long long) num_skipped_need_wal,
+		     (unsigned long long) num_skipped_fixed_or_hot, (unsigned long long) num_skipped_already_flushed);
     }
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_FLUSH_VICTIM_FINISHED, 1, total_flushed_count);
 
@@ -4741,8 +4857,9 @@ pgbuf_flush_checkpoint (THREAD_ENTRY * thread_p, const LOG_LSA * flush_upto_lsa,
   int error = NO_ERROR;
   bool detailed_logging = prm_get_bool_value (PRM_ID_LOG_CHKPT_DETAILED);
 
-  detailed_er_log ("pgbuf_flush_checkpoint start : flush_upto_LSA:%d, prev_chkpt_redo_LSA:%d\n",
-		   flush_upto_lsa->pageid, (prev_chkpt_redo_lsa ? prev_chkpt_redo_lsa->pageid : -1));
+  detailed_er_log ("pgbuf_flush_checkpoint start : flush_upto_LSA:%lld, prev_chkpt_redo_LSA:%lld\n",
+		   (long long) flush_upto_lsa->pageid,
+		   (long long) (prev_chkpt_redo_lsa ? prev_chkpt_redo_lsa->pageid : -1));
 
   if (flushed_page_cnt != NULL)
     {
@@ -5050,11 +5167,12 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
   flush_per_interval = seq_flusher->flush_cnt;
 #endif /* SERVER_MODE */
 
-  detailed_er_log ("pgbuf_flush_seq_list (%s): start_idx:%d, flush_cnt:%d, LSA_flush:%d, "
+  detailed_er_log ("pgbuf_flush_seq_list (%s): start_idx:%d, flush_cnt:%d, LSA_flush:%lld, "
 		   "flush_rate:%.2f, control_flushed:%d, this_interval:%d, "
 		   "Est_tot_flush:%.2f, control_intervals:%d, %d Avail_time:%d\n", "chkpt",
-		   seq_flusher->flush_idx, seq_flusher->flush_cnt, seq_flusher->flush_upto_lsa.pageid,
-		   seq_flusher->flush_rate, seq_flusher->control_flushed, flush_per_interval, control_est_flush_total,
+		   seq_flusher->flush_idx, seq_flusher->flush_cnt,
+		   (long long) seq_flusher->flush_upto_lsa.pageid, seq_flusher->flush_rate,
+		   seq_flusher->control_flushed, flush_per_interval, control_est_flush_total,
 		   seq_flusher->control_intervals_cnt, control_total_cnt_intervals, avail_time_msec);
 
   /* Start to flush */
@@ -6501,8 +6619,6 @@ pgbuf_initialize_aout_list (void)
   list->bufarray = NULL;
   list->aout_buf_ht = NULL;
 
-  pthread_mutex_init (&list->Aout_mutex, NULL);
-
   if (aout_ratio <= 0)
     {
       /* not using Aout list */
@@ -6577,10 +6693,59 @@ error_return:
       free_and_init (list->aout_buf_ht);
     }
 
-  pthread_mutex_destroy (&list->Aout_mutex);
-
   return ER_FAILED;
 #undef PGBUF_LIMIT_AOUT_BUFFERS
+}
+
+/*
+ * pgbuf_initialize_mutexes () - Initialize the mutexes of the buffer pool that are not part of an allocated array
+ *   return: void
+ *
+ * Note: The mutexes of the hash table, BCB and LRU arrays are initialized right after each array is allocated and
+ *       are destroyed only for an allocated array, so they are not here.
+ */
+static void
+pgbuf_initialize_mutexes (void)
+{
+  assert (!pgbuf_Pool.is_mutex_initialized);
+
+#if defined(SERVER_MODE)
+  pthread_mutex_init (&pgbuf_Pool.buf_invalid_list.invalid_mutex, NULL);
+  pthread_mutex_init (&pgbuf_Pool.buf_AOUT_list.Aout_mutex, NULL);
+  pthread_mutex_init (&pgbuf_Pool.free_holder_set_mutex, NULL);
+  pthread_mutex_init (&pgbuf_Pool.show_status_mutex, NULL);
+#endif /* SERVER_MODE */
+  pthread_mutex_init (&pgbuf_Pool.discard_redo_bound.mutex, NULL);
+  pthread_mutex_init (&pgbuf_Pool.rv_unreserved_sectors.mutex, NULL);
+
+  pgbuf_Pool.is_mutex_initialized = true;
+}
+
+/*
+ * pgbuf_finalize_mutexes () - Destroy the mutexes initialized by pgbuf_initialize_mutexes
+ *   return: void
+ *
+ * Note: Does nothing if they are not initialized: pgbuf_finalize also runs when pgbuf_initialize was never called,
+ *       and runs again when the caller of a failed pgbuf_initialize finalizes the buffer pool.
+ */
+static void
+pgbuf_finalize_mutexes (void)
+{
+  if (!pgbuf_Pool.is_mutex_initialized)
+    {
+      return;
+    }
+
+#if defined(SERVER_MODE)
+  pthread_mutex_destroy (&pgbuf_Pool.buf_invalid_list.invalid_mutex);
+  pthread_mutex_destroy (&pgbuf_Pool.buf_AOUT_list.Aout_mutex);
+  pthread_mutex_destroy (&pgbuf_Pool.free_holder_set_mutex);
+  pthread_mutex_destroy (&pgbuf_Pool.show_status_mutex);
+#endif /* SERVER_MODE */
+  pthread_mutex_destroy (&pgbuf_Pool.discard_redo_bound.mutex);
+  pthread_mutex_destroy (&pgbuf_Pool.rv_unreserved_sectors.mutex);
+
+  pgbuf_Pool.is_mutex_initialized = false;
 }
 
 /*
@@ -6591,7 +6756,6 @@ static int
 pgbuf_initialize_invalid_list (void)
 {
   /* initialize the invalid BCB list */
-  pthread_mutex_init (&pgbuf_Pool.buf_invalid_list.invalid_mutex, NULL);
   pgbuf_Pool.buf_invalid_list.invalid_top = PGBUF_FIND_BCB_PTR (0);
   pgbuf_Pool.buf_invalid_list.invalid_cnt = pgbuf_Pool.num_buffers;
 
@@ -6669,7 +6833,6 @@ pgbuf_initialize_thrd_holder (void)
     }
 
   /* phase 3: initialize free BCB holder list shared by all threads */
-  pthread_mutex_init (&pgbuf_Pool.free_holder_set_mutex, NULL);
   pgbuf_Pool.free_holder_set = NULL;
   pgbuf_Pool.free_index = -1;	/* -1 means that there is no free holder entry */
 
@@ -9147,7 +9310,7 @@ end:
  */
 static PGBUF_BCB *
 pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
-			 PGBUF_BUFFER_HASH * hash_anchor, PGBUF_FIX_PERF * perf, bool * try_again, bool already_locked)
+			 PGBUF_BUFFER_HASH * hash_anchor, PGBUF_FIX_PERF * perf, bool * try_again)
 {
   PGBUF_BCB *bufptr = NULL;
   PAGE_PTR pgptr = NULL;
@@ -9172,8 +9335,12 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 
   /* In this case, the caller is holding only hash_anchor->hash_mutex. The hash_anchor->hash_mutex is to be
    * released in pgbuf_lock_page (). */
-  if (!already_locked && pgbuf_lock_page (thread_p, hash_anchor, vpid) != PGBUF_LOCK_HOLDER)
+  if (pgbuf_lock_page (thread_p, hash_anchor, vpid) != PGBUF_LOCK_HOLDER)
     {
+      if (fetch_mode != NEW_PAGE && thread_p != NULL && !pgbuf_is_temporary_volume (vpid->volid))
+	{
+	  thread_p->pgbuf_io_read_cnt++;
+	}
       if (perf)
 	{
 	  if (perf->is_perf_tracking)
@@ -9237,6 +9404,11 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 
   if (fetch_mode != NEW_PAGE)
     {
+      if (thread_p != NULL && !pgbuf_is_temporary_volume (vpid->volid))
+	{
+	  thread_p->pgbuf_io_read_cnt++;
+	}
+
       /* Record number of reads in statistics */
       perfmon_inc_stat_for_trace (thread_p, PSTAT_PB_NUM_IOREADS);
 
@@ -9379,7 +9551,65 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 #define PGBUF_READ_AHEAD_TOLD_MAX 64
 
 /*
+ * pgbuf_vpid_in_buffer_nolock () - lock-free check whether a permanent page is currently in the buffer hash table
+ *   return: true when the page is found or the bounded hash walk is cut short; false when not found
+ *   vpid(in): page identifier
+ *
+ * Note: No hash mutex: a chain changed meanwhile may give a wrong answer either way, which costs one synchronous
+ *       read or one needless hint/deferral. BCBs are never freed while the server runs, and the walk is bounded
+ *       because a BCB moved to another chain meanwhile leads the walk there.
+ */
+static inline bool
+pgbuf_vpid_in_buffer_nolock (const VPID * vpid)
+{
+  PGBUF_BUFFER_HASH *hash_anchor = &pgbuf_Pool.buf_hash_table[PGBUF_HASH_VALUE (vpid)];
+  PGBUF_BCB *bufptr;
+  int steps = 0;
+
+  for (bufptr = __atomic_load_n (&hash_anchor->hash_next, __ATOMIC_RELAXED); bufptr != NULL;
+       bufptr = __atomic_load_n (&bufptr->hash_next, __ATOMIC_RELAXED))
+    {
+      if (__atomic_load_n (&bufptr->vpid.pageid, __ATOMIC_RELAXED) == vpid->pageid
+	  && __atomic_load_n (&bufptr->vpid.volid, __ATOMIC_RELAXED) == vpid->volid)
+	{
+	  return true;
+	}
+      if (++steps >= PGBUF_READ_AHEAD_MAX_CHAIN_STEPS)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * pgbuf_has_unbuffered_page () - lock-free check whether any permanent page in vpids is absent from the buffer pool
+ *   return: true on the first permanent page not found in the buffer hash table; false when all are resident
+ *   vpids(in): pages to probe
+ *   count(in): number of pages
+ */
+bool
+pgbuf_has_unbuffered_page (const VPID * vpids, int count)
+{
+  int i;
+
+  for (i = 0; i < count; i++)
+    {
+      if (pgbuf_is_temporary_volume (vpids[i].volid))
+	{
+	  continue;
+	}
+      if (!pgbuf_vpid_in_buffer_nolock (&vpids[i]))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
  * pgbuf_read_ahead () - tell the OS which pages the caller is going to fix soon
+ *   return: the pages handed to the OS; 0 when the buffer holds them all
  *   vpids(in): pages of permanent volumes; consecutive pages in ascending order are handed over as one range
  *   count(in): number of pages
  *
@@ -9393,19 +9623,17 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 int
 pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count)
 {
-  PGBUF_BUFFER_HASH *hash_anchor;
-  PGBUF_BCB *bufptr;
+  bool in_buf;
   VPID run_vpid = VPID_INITIALIZER;
   int run_length = 0;
   VPID told[PGBUF_READ_AHEAD_TOLD_MAX];
   int told_count = 0;
   int hinted = 0;
-  int steps;
   int i, k;
 
   for (i = 0; i <= count; i++)
     {
-      bufptr = NULL;
+      in_buf = false;
       if (i < count && !pgbuf_is_temporary_volume (vpids[i].volid))
 	{
 	  /* a page told earlier in this call is not told again and does not end the run: OIDs that alternate between
@@ -9421,29 +9649,12 @@ pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count)
 	    {
 	      continue;
 	    }
-	  /* No hash mutex: a chain changed meanwhile may give a wrong answer either way, which costs one synchronous
-	   * read or one needless hint. BCBs are never freed while the server runs, and the walk is bounded because a
-	   * BCB moved to another chain meanwhile leads the walk there; a walk cut short counts as found. */
-	  hash_anchor = &pgbuf_Pool.buf_hash_table[PGBUF_HASH_VALUE (&vpids[i])];
-	  steps = 0;
-	  for (bufptr = __atomic_load_n (&hash_anchor->hash_next, __ATOMIC_RELAXED); bufptr != NULL;
-	       bufptr = __atomic_load_n (&bufptr->hash_next, __ATOMIC_RELAXED))
-	    {
-	      if (__atomic_load_n (&bufptr->vpid.pageid, __ATOMIC_RELAXED) == vpids[i].pageid
-		  && __atomic_load_n (&bufptr->vpid.volid, __ATOMIC_RELAXED) == vpids[i].volid)
-		{
-		  break;
-		}
-	      if (++steps >= PGBUF_READ_AHEAD_MAX_CHAIN_STEPS)
-		{
-		  break;
-		}
-	    }
-	  if (bufptr == NULL && told_count < PGBUF_READ_AHEAD_TOLD_MAX)
+	  in_buf = pgbuf_vpid_in_buffer_nolock (&vpids[i]);
+	  if (!in_buf && told_count < PGBUF_READ_AHEAD_TOLD_MAX)
 	    {
 	      told[told_count++] = vpids[i];
 	    }
-	  if (bufptr == NULL && run_length > 0 && vpids[i].volid == run_vpid.volid
+	  if (!in_buf && run_length > 0 && vpids[i].volid == run_vpid.volid
 	      && vpids[i].pageid == run_vpid.pageid + run_length)
 	    {
 	      run_length++;
@@ -9458,7 +9669,7 @@ pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count)
 	  hinted += run_length;
 	  run_length = 0;
 	}
-      if (i < count && bufptr == NULL && !pgbuf_is_temporary_volume (vpids[i].volid))
+      if (i < count && !in_buf && !pgbuf_is_temporary_volume (vpids[i].volid))
 	{
 	  run_vpid = vpids[i];
 	  run_length = 1;
@@ -11654,7 +11865,9 @@ pgbuf_remove_private_from_aout_list (const int lru_idx)
 /*
  * pgbuf_bcb_flush_with_wal () - write a buffer page to disk.
  *
- * return                    : error code
+ * return                    : error code. on an error after the bcb is marked as flushing, the bcb is locked, no longer
+ *                             flushing, dirty again if it was dirty and the threads waiting for the flush are woken up.
+ *                             on a page vpid check error, it returns before the bcb is changed.
  * thread_p (in)             : thread entry
  * bufptr (in)               : bcb
  * is_page_flush_thread (in) : true if caller is page flush thread. false otherwise.
@@ -11678,6 +11891,10 @@ pgbuf_bcb_flush_with_wal (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, bool is_p
   FILEIO_WRITE_MODE write_mode;
   bool is_temp = pgbuf_is_temporary_volume (bufptr->vpid.volid);
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
+
+  /* stays NULL until the first copy that sees a non-NULL oldest_unflush_lsa; that is the oldest change not yet on
+   * disk, and it is what an error path has to give back to the bcb. */
+  LSA_SET_NULL (&oldest_unflush_lsa);
 
   PGBUF_BCB_CHECK_OWN (bufptr);
 
@@ -11712,8 +11929,9 @@ pgbuf_bcb_flush_with_wal (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, bool is_p
    * caller should already have bcb locked. we don't do checks of opportunity or correctness here (that's up to the
    * caller).
    *
-   * we copy the page and save oldest_unflush_lsa and then we try to write the page to disk. if writing fails, we
-   * "revert" changes (restore dirty flag and oldest_unflush_lsa).
+   * we copy the page and save oldest_unflush_lsa and then we try to write the page to disk. if anything fails after the
+   * bcb is marked as flushing (encrypting the page, getting a double write slot or writing), we "revert" changes in
+   * error_locked (clear flushing, restore dirty flag and oldest_unflush_lsa, wake up threads waiting for flush).
    *
    * if successful, we choose one of the paths:
    * 1. send the page to post-flush to process it and assign it directly (if this is page flush thread and victimization
@@ -11741,7 +11959,7 @@ start_copy_page:
       if (error != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
-	  return error;
+	  goto error_locked;
 	}
     }
   else
@@ -11753,7 +11971,7 @@ start_copy_page:
       error = dwb_set_data_on_next_slot (thread_p, iopage, false, false, &dwb_slot);
       if (error != NO_ERROR)
 	{
-	  return error;
+	  goto error_locked;
 	}
       if (dwb_slot != NULL)
 	{
@@ -11764,7 +11982,11 @@ start_copy_page:
 
 copy_unflushed_lsa:
   LSA_COPY (&lsa, &(bufptr->iopage_buffer->iopage.prv.lsa));
-  LSA_COPY (&oldest_unflush_lsa, &bufptr->oldest_unflush_lsa);
+  if (LSA_ISNULL (&oldest_unflush_lsa))
+    {
+      /* keep the value of an earlier try: a retry must not lose the oldest change that is still not on disk. */
+      LSA_COPY (&oldest_unflush_lsa, &bufptr->oldest_unflush_lsa);
+    }
   LSA_SET_NULL (&bufptr->oldest_unflush_lsa);
 
   PGBUF_BCB_UNLOCK (bufptr);
@@ -11817,6 +12039,9 @@ copy_unflushed_lsa:
       /* Record number of writes in statistics */
       write_mode = (dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE);
 
+#if !defined (NDEBUG)
+      pgbuf_fi_hold_write (thread_p, bufptr);
+#endif /* !NDEBUG */
       perfmon_inc_stat (thread_p, PSTAT_PB_NUM_IOWRITES);
       if (fileio_write (thread_p, fileio_get_volume_descriptor (bufptr->vpid.volid), iopage, bufptr->vpid.pageid,
 			IO_PAGESIZE, write_mode) == NULL)
@@ -11834,19 +12059,10 @@ copy_unflushed_lsa:
 
   if (error != NO_ERROR)
     {
+      error = ER_FAILED;
       PGBUF_BCB_LOCK (bufptr);
       *is_bcb_locked = true;
-      pgbuf_bcb_mark_was_not_flushed (thread_p, bufptr, was_dirty);
-      LSA_COPY (&bufptr->oldest_unflush_lsa, &oldest_unflush_lsa);
-
-#if defined (SERVER_MODE)
-      if (bufptr->next_wait_thrd != NULL)
-	{
-	  pgbuf_wake_flush_waiters (thread_p, bufptr);
-	}
-#endif
-
-      return ER_FAILED;
+      goto error_locked;
     }
 
   assert (get_latch (&bufptr->atomic_latch) != PGBUF_LATCH_FLUSH);
@@ -11884,7 +12100,103 @@ copy_unflushed_lsa:
     }
 
   return NO_ERROR;
+
+error_locked:
+  /* the page was not flushed. clear flushing and give back the dirty flag and oldest_unflush_lsa. the async flush
+   * request cleared by pgbuf_bcb_mark_is_flushing is not restored; the page is dirty again, so it is flushed later. */
+  assert (*is_bcb_locked);
+  PGBUF_BCB_CHECK_OWN (bufptr);
+  assert (error != NO_ERROR);
+
+  pgbuf_bcb_mark_was_not_flushed (thread_p, bufptr, was_dirty);
+  if (!LSA_ISNULL (&oldest_unflush_lsa))
+    {
+      LSA_COPY (&bufptr->oldest_unflush_lsa, &oldest_unflush_lsa);
+    }
+
+#if defined (SERVER_MODE)
+  if (bufptr->next_wait_thrd != NULL)
+    {
+      pgbuf_wake_flush_waiters (thread_p, bufptr);
+    }
+#endif
+
+  return error;
 }
+
+#if !defined (NDEBUG)
+/*
+ * pgbuf_fi_arm_write_hold () - make the next write of a page without the double write buffer stop for a while, after
+ *                              the writer copied the page and before it writes the copy
+ *                              (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD)
+ *
+ * return    : void
+ * vpid (in) : the page, or NULL to disarm a hold that no write has taken
+ */
+void
+pgbuf_fi_arm_write_hold (const VPID * vpid)
+{
+  int armed = PGBUF_FI_WRITE_HOLD_ARMED;
+  PGBUF_BCB *bufptr;
+  int i;
+
+  if (vpid == NULL)
+    {
+      (void) pgbuf_Fi_write_hold_state.compare_exchange_strong (armed, PGBUF_FI_WRITE_HOLD_NONE);
+      return;
+    }
+  pgbuf_Fi_write_hold_vpid = *vpid;
+  pgbuf_Fi_write_hold_state.store (PGBUF_FI_WRITE_HOLD_ARMED);
+
+  /* the test needs the page dirty here; log its state */
+  for (i = 0; i < pgbuf_Pool.num_buffers; i++)
+    {
+      bufptr = PGBUF_FIND_BCB_PTR (i);
+      if (VPID_EQ (&bufptr->vpid, vpid))
+	{
+	  er_log_debug (ARG_FILE_LINE, "pgbuf_fi_arm_write_hold: page %d|%d, flags 0x%x, oldest unflushed LSA "
+			"%lld|%d\n", VPID_AS_ARGS (vpid), bufptr->flags, LSA_AS_ARGS (&bufptr->oldest_unflush_lsa));
+	}
+    }
+}
+
+/*
+ * pgbuf_fi_is_write_held () - is a writer in the hold that pgbuf_fi_arm_write_hold () armed?
+ *
+ * return : true/false
+ */
+bool
+pgbuf_fi_is_write_held (void)
+{
+  return pgbuf_Fi_write_hold_state.load () == PGBUF_FI_WRITE_HOLD_HELD;
+}
+
+/*
+ * pgbuf_fi_hold_write () - stop the write of the page that pgbuf_fi_arm_write_hold () armed, for 20 seconds
+ *
+ * return        : void
+ * thread_p (in) : thread entry
+ * bufptr (in)   : the BCB that the caller writes, flushing and unlocked
+ */
+static void
+pgbuf_fi_hold_write (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr)
+{
+  int armed = PGBUF_FI_WRITE_HOLD_ARMED;
+  int hold_seconds = 20;
+
+  if (pgbuf_Fi_write_hold_state.load () != PGBUF_FI_WRITE_HOLD_ARMED
+      || !VPID_EQ (&pgbuf_Fi_write_hold_vpid, &bufptr->vpid)
+      || !pgbuf_Fi_write_hold_state.compare_exchange_strong (armed, PGBUF_FI_WRITE_HOLD_HELD))
+    {
+      return;
+    }
+
+  er_log_debug (ARG_FILE_LINE, "pgbuf_bcb_flush_with_wal: hold the write of page %d|%d\n",
+		VPID_AS_ARGS (&bufptr->vpid));
+  (void) FI_TEST_ARG (thread_p, FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD, &hold_seconds, FI_INIT_STATE);
+  pgbuf_Fi_write_hold_state.store (PGBUF_FI_WRITE_HOLD_NONE);
+}
+#endif /* !NDEBUG */
 
 /*
  * pgbuf_wake_flush_waiters () - wake up all threads waiting for flush
@@ -13206,10 +13518,13 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
   bool req_page_has_group = false;
   int er_status_get_hfid = NO_ERROR;
   VPID req_page_groupid;
-  bool has_dealloc_prevent_flag = false;
+  PGBUF_BCB *req_avoid_dealloc_bcb = NULL;
   bool req_page_gone = false;
   PGBUF_LATCH_CONDITION latch_condition;
   PGBUF_BCB *bufptr = NULL;
+#if !defined (NDEBUG)
+  bool fi_letgo = false;
+#endif /* !NDEBUG */
 #if defined(PGBUF_ORDERED_DEBUG)
   static unsigned int global_ordered_fix_id = 0;
   unsigned int ordered_fix_id;
@@ -13270,12 +13585,35 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
     }
 
 #if !defined(NDEBUG)
+  if (pgbuf_Fi_ordered_letgo)
+    {
+      /* only a page this thread does not hold yet and may wait for: its conditional latch is the one that can fail
+       * and be waited for */
+      pgbuf_Fi_ordered_letgo = false;
+      fi_letgo = (latch_condition == PGBUF_CONDITIONAL_LATCH && pgbuf_find_current_wait_msecs (thread_p) != LK_ZERO_WAIT
+		  && pgbuf_find_current_wait_msecs (thread_p) != LK_FORCE_ZERO_WAIT);
+      for (holder = pgbuf_Pool.thrd_holder_info[thrd_idx].thrd_hold_list; holder != NULL && fi_letgo;
+	   holder = holder->thrd_link)
+	{
+	  fi_letgo = !VPID_EQ (req_vpid, &holder->bufptr->vpid);
+	}
+    }
   ret_pgptr =
-    pgbuf_fix_debug (thread_p, req_vpid, fetch_mode, request_mode, latch_condition, caller_file, caller_line,
-		     caller_func);
+    pgbuf_fix_internal (thread_p, req_vpid, fetch_mode, request_mode, latch_condition, &req_avoid_dealloc_bcb,
+			caller_file, caller_line, caller_func);
+  if (fi_letgo && ret_pgptr != NULL)
+    {
+      /* as if another thread held the page */
+      pgbuf_unfix_and_init (thread_p, ret_pgptr);
+    }
 #else
-  ret_pgptr = pgbuf_fix_release (thread_p, req_vpid, fetch_mode, request_mode, latch_condition);
+  ret_pgptr =
+    pgbuf_fix_internal (thread_p, req_vpid, fetch_mode, request_mode, latch_condition, &req_avoid_dealloc_bcb);
 #endif
+  /* the fix leaves its dealloc protection registered only when it says so (a failed conditional latch), and names the
+   * bcb it is registered on; from here on every exit releases it (see exit), and a successful refix of the requested
+   * page releases it earlier. the release touches that bcb only: if it was victimized meanwhile, the protection went
+   * away with it, and the requested page found in another bcb has a count that belongs to other fixes. */
 
   if (ret_pgptr != NULL && pgbuf_ordered_unfix_reused_page (thread_p, req_vpid, fetch_mode, &ret_pgptr))
     {
@@ -13291,6 +13629,16 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 
 	  if (VPID_EQ (req_vpid, &(holder->bufptr->vpid)))
 	    {
+	      if (req_page_has_group == false && holder->first_watcher == NULL
+		  && pgbuf_get_page_ptype (thread_p, ret_pgptr) != PAGE_HEAP)
+		{
+		  /* Without a group, only a heap page names its group (the heap). A VPID that no lock protects, such
+		   * as the one of an OID a client held, may name a page that another file owns now. */
+		  er_status = ER_PB_ORDERED_NO_HEAP;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, er_status, 2, req_vpid->volid, req_vpid->pageid);
+		  goto exit;
+		}
+
 	      assert (PGBUF_IS_ORDERED_PAGETYPE (holder->bufptr->iopage_buffer->iopage.prv.ptype));
 
 	      if (req_page_has_group == false && holder->first_watcher != NULL)
@@ -13379,7 +13727,6 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 
   if (fetch_mode == OLD_PAGE_PREVENT_DEALLOC)
     {
-      has_dealloc_prevent_flag = true;
       fetch_mode = OLD_PAGE;
     }
 
@@ -13658,6 +14005,26 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
       holder = next_holder;
     }
 
+#if !defined(NDEBUG)
+  if (fi_letgo)
+    {
+      /* the wait for the busy page, with the pages after it let go */
+      int hold_seconds = 5;
+      FI_TEST_CODE fi_code = FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD;
+
+      if (FI_INSERTED (FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE))
+	{
+	  /* the pages let go come back in other frames, their LSAs unchanged */
+	  fi_code = FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE;
+	  for (i = 0; i < saved_pages_cnt; i++)
+	    {
+	      pgbuf_fi_move_page (thread_p, req_vpid, &ordered_holders_info[i]);
+	    }
+	}
+      (void) FI_TEST_ARG (thread_p, fi_code, &hold_seconds, FI_INIT_STATE);
+    }
+#endif
+
   /* the following code assumes that if the class OID is deleted, after the requested page is unlatched, the HFID page
    * is not reassigned to an ordinary page; in such case, a page deadlock may occur in worst case. Example of scenario
    * when such situation may occur : We assume an existing latch on VPID1 (0, 90) 1. Fix requested page VPID2 (0, 100),
@@ -13684,12 +14051,10 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 #endif
       if (pgptr != NULL)
 	{
-	  if (has_dealloc_prevent_flag == true)
-	    {
-	      CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
-	      pgbuf_bcb_unregister_avoid_deallocation (bufptr);
-	      has_dealloc_prevent_flag = false;
-	    }
+	  /* keep the dealloc protection: this page is unfixed again below to read its group id and is not protected by
+	   * a fix while this thread waits to latch the pages it held. it is released when the page is fixed back, or
+	   * at exit. the protection lives on the bcb the first fix registered on; if that bcb was victimized before
+	   * this fix, the page is now in another bcb and has no protection while unfixed, as before. */
 	  if (pgbuf_ordered_unfix_reused_page (thread_p, req_vpid, fetch_mode, &pgptr))
 	    {
 	      er_status_get_hfid = ER_PB_BAD_PAGEID;
@@ -13703,6 +14068,14 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 		  er_status_get_hfid = er_status;
 		  /* continue (re-latch old pages) */
 		}
+	    }
+	  else
+	    {
+	      /* not a heap page: no group (see the first fix above) */
+	      pgbuf_unfix_and_init (thread_p, pgptr);
+	      er_status_get_hfid = ER_PB_ORDERED_NO_HEAP;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, er_status_get_hfid, 2, req_vpid->volid, req_vpid->pageid);
+	      /* continue (re-latch old pages) */
 	    }
 	}
       else
@@ -13849,11 +14222,16 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 	{
 	  ret_pgptr = pgptr;
 
-	  if (has_dealloc_prevent_flag == true)
+	  if (req_avoid_dealloc_bcb != NULL)
 	    {
 	      CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
-	      pgbuf_bcb_unregister_avoid_deallocation (bufptr);
-	      has_dealloc_prevent_flag = false;
+	      if (bufptr == req_avoid_dealloc_bcb)
+		{
+		  /* the fix holds the page in this bcb, so the bcb still has it. a bcb victimized and loaded again with
+		   * this very page in between is not told apart (see the release at exit). */
+		  pgbuf_bcb_unregister_avoid_deallocation (bufptr);
+		}
+	      req_avoid_dealloc_bcb = NULL;
 	    }
 
 	  if (req_watcher != NULL)
@@ -13979,6 +14357,21 @@ exit:
       req_watcher->curr_rank = PGBUF_ORDERED_HEAP_HDR;
     }
 
+  if (req_avoid_dealloc_bcb != NULL)
+    {
+      /* the requested page was not fixed back after the first fix kept its dealloc protection; release it on the bcb
+       * it was registered on, if that bcb still has the page. a bcb victimized meanwhile took the protection away and
+       * is skipped, unless it was loaded again with this very page, which is not told apart and is the risk accepted
+       * here. the release of the unfixed holders below is wider: it uses whichever bcb has the page now. */
+      PGBUF_BCB_LOCK (req_avoid_dealloc_bcb);
+      if (VPID_EQ (&req_avoid_dealloc_bcb->vpid, req_vpid))
+	{
+	  pgbuf_bcb_unregister_avoid_deallocation (req_avoid_dealloc_bcb);
+	}
+      PGBUF_BCB_UNLOCK (req_avoid_dealloc_bcb);
+      req_avoid_dealloc_bcb = NULL;
+    }
+
   for (i = 0; i < saved_pages_cnt; i++)
     {
       if (ordered_holders_info[i].prevent_dealloc)
@@ -14009,6 +14402,69 @@ exit:
 
   return er_status;
 }
+
+#if !defined (NDEBUG)
+/*
+ * pgbuf_fi_move_page () - FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE: the buffer replaces a page the ordered fix let go
+ *   req_vpid(in): the page the ordered fix waits for
+ *   info(in/out): the page let go
+ *
+ * Note: both pages leave the buffer, the page let go on top of the free frames; the requested page then takes its
+ *	 frame and the page let go comes back in another one, its LSA unchanged and its deallocation guard moved with
+ *	 it. A pointer still taken into the old frame reads the requested page.
+ */
+static void
+pgbuf_fi_move_page (THREAD_ENTRY * thread_p, const VPID * req_vpid, PGBUF_HOLDER_INFO * info)
+{
+  PAGE_PTR pgptr;
+  PGBUF_BCB *bufptr;
+
+  pgptr = pgbuf_fix (thread_p, req_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  if (pgptr != NULL)
+    {
+      (void) pgbuf_invalidate (thread_p, pgptr);
+    }
+  pgptr = pgbuf_fix (thread_p, &info->vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  if (pgptr == NULL)
+    {
+      return;
+    }
+  CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
+  if (info->prevent_dealloc)
+    {
+      pgbuf_bcb_unregister_avoid_deallocation (bufptr);
+    }
+  (void) pgbuf_invalidate (thread_p, pgptr);
+
+  pgptr = pgbuf_fix (thread_p, req_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  if (pgptr != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, pgptr);
+    }
+  pgptr = pgbuf_fix (thread_p, &info->vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  assert (pgptr != NULL);
+  if (pgptr != NULL)
+    {
+      CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
+      if (info->prevent_dealloc)
+	{
+	  pgbuf_bcb_register_avoid_deallocation (bufptr);
+	}
+      pgbuf_unfix_and_init (thread_p, pgptr);
+    }
+}
+
+/*
+ * pgbuf_fi_ordered_letgo () - arm or disarm FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD for the thread's next ordered fix
+ *   arm(in): true: the next pgbuf_ordered_fix () of this thread, when it holds other pages, takes the path of a busy
+ *	      requested page: it lets go of the ordered pages that sort after it, holds, and fixes them again
+ */
+void
+pgbuf_fi_ordered_letgo (bool arm)
+{
+  pgbuf_Fi_ordered_letgo = arm;
+}
+#endif /* !NDEBUG */
 
 /*
  * pgbuf_ordered_callback () - Temporarily unfix all ordered pages while executing a callback.
@@ -14987,14 +15443,20 @@ pgbuf_initialize_page_quota (void)
       goto exit;
     }
 
-  quota->private_lru_session_cnt =
-    (int *) malloc (PGBUF_PRIVATE_LRU_COUNT * sizeof (quota->private_lru_session_cnt[0]));
-  if (quota->private_lru_session_cnt == NULL)
+  /* no array without private lists (SA_MODE, or pb_num_private_chains = 0): every user checks the private count
+   * first, and malloc (0) may return NULL */
+  quota->private_lru_session_cnt = NULL;
+  if (PGBUF_PRIVATE_LRU_COUNT > 0)
     {
-      error_status = ER_OUT_OF_VIRTUAL_MEMORY;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY,
-	      1, (PGBUF_TOTAL_LRU_COUNT * sizeof (quota->private_lru_session_cnt[0])));
-      goto exit;
+      quota->private_lru_session_cnt =
+	(int *) malloc (PGBUF_PRIVATE_LRU_COUNT * sizeof (quota->private_lru_session_cnt[0]));
+      if (quota->private_lru_session_cnt == NULL)
+	{
+	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY,
+		  1, (PGBUF_PRIVATE_LRU_COUNT * sizeof (quota->private_lru_session_cnt[0])));
+	  goto exit;
+	}
     }
 
   /* initialize the quota data for each LRU */
@@ -16309,10 +16771,13 @@ pgbuf_rv_init_new_page_undo (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
  * return        : error code
  * thread_p (in) : thread entry
  * page (in)     : page to deallocate
- * contents (in) : PGBUF_DEALLOC_CLEAR_CONTENTS when the deallocation is final, PGBUF_DEALLOC_KEEP_CONTENTS when the
- *                 page may come back to life with its contents (see pgbuf_clear_page_contents),
- *                 PGBUF_DEALLOC_SAVE_CONTENTS when the same system operation reuses the page at once: the new contents
- *                 replace the old ones before the deallocation can be undone, so the old ones are logged with it
+ * contents (in) : PGBUF_DEALLOC_CLEAR_CONTENTS when the deallocation is final, PGBUF_DEALLOC_SAVE_CONTENTS when the
+ *                 same system operation may reuse the page: the new contents replace the old ones before the
+ *                 deallocation can be undone, so the old ones are logged with it.
+ *                 PGBUF_DEALLOC_KEEP_CONTENTS, for a page that may come back to life with its contents (see
+ *                 pgbuf_clear_page_contents), is not passed by any caller now. Do not use it again: a page that
+ *                 the same system operation reuses comes back with the new contents. It stays because it is what
+ *                 offset 0 means in the records that older servers logged, and their redo keeps the contents.
  */
 void
 pgbuf_dealloc_page (THREAD_ENTRY * thread_p, PAGE_PTR page_dealloc, int contents)
@@ -16543,9 +17008,9 @@ pgbuf_fix_if_not_deallocated_with_caller (THREAD_ENTRY * thread_p, const VPID * 
   assert (page != NULL);
   *page = NULL;
 
-  /* First, checks whether the file was destroyed. Such check may create performance issues.
-   * This function must be adapted. Thus, if the transaction has a lock on table, we can skip
-   * the code that checks whether the file was destroyed.
+  /* First, check whether the sector of the page is still reserved (file_destroy unreserves sectors).
+   * After restart recovery, disk_is_page_sector_reserved serves this check from its in-memory
+   * sector-allocation bitmap cache without fixing volume pages.
    */
   isvalid = disk_is_page_sector_reserved (thread_p, vpid->volid, vpid->pageid);
   if (isvalid == DISK_INVALID)

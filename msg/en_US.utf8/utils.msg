@@ -332,12 +332,12 @@ valid options:\n\
       --server-name=HOST          server's HOST name; default: current host name\n\
   -F, --file-path=PATH            directory PATH for database volumes; default: current directory\n\
   -L, --log-path=PATH             directory PATH for log volumes; default: same as file-path\n\
-  -B, --lob-base-path=PATH        base directory PATH for external LOB data; default: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    base directory PATH for external LOB data; default: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH directory PATH for extended information volumes; default: same path as the database volumes or the given path in control-file\n\
   -i, --control-file=FILE         copying volumes over several locations written in the control file; default: none\n\
   -r, --replace                   replace an existing database; default: don't replace\n\
   -d, --delete-source             delete a source database; default: don't delete\n\
-      --copy-lob-path             copy external storage PATH for LOB data from source database. cannot be used with -B option; default: don't copy\n
+      --copy-lobfile-path         copy external storage PATH for LOB data from source database. cannot be used with -B option; default: don't copy\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -366,7 +366,7 @@ valid options:\n\
       --comment=COMMENT               COMMENT for a database; default: none\n\
   -F, --file-path=PATH                directory PATH for database volumes; default: current directory\n\
   -L, --log-path=PATH                 directory PATH for log volumes; default: same as file-path\n\
-  -B, --lob-base-path=PATH            base directory PATH for external LOB data; default: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        base directory PATH for external LOB data; default: <file-path>/lobfile\n\
       --server-name=HOST              server's HOST name; default: current host name\n\
   -r, --replace                       replace an existing database; default: don't replace\n\
       --more-volume-file=FILE         FILE contain specifications for creation of additional volumes; default: none\n\
@@ -533,7 +533,11 @@ valid options:\n\
                                  This behavior may be conditionally disabled.\n\
       --schema-file-list=FILE    The content of this file is a list of schema file names to be used in loaddb.\n\
                                  loaddb is executed sequentially from the top.\n\
-                                 WARNING: Cannot be used with the -s option.\n
+                                 WARNING: Cannot be used with the -s option.\n\
+      --repartitioning[=LIST]    load the rows of a partition of the data file into its table of the database,\n\
+                                 which routes them to its own partitions; for all tables, or only for the\n\
+                                 comma separated tables and partition names (TABLE__p__PARTITION) of LIST,\n\
+                                 given as --repartitioning=LIST\n
 
 
 128 The object file was written in a binary format this build cannot read: format version %1$d, %2$d bit, byte order %3$d, while this build reads format version %4$d or %5$d, %6$d bit, byte order %7$d.\n
@@ -576,7 +580,9 @@ valid options:\n\
       --latest-image          when dumping objects, it dumps the latest image of objects in data volumes, not referring to log volumes (ignoring MVCC)\n\
                               It could include uncommitted data and deleted data which is not vacuummed; default: disabled\n\
       --data-format=NUMBER    0: text, 1: binary, 2: binary compressed with LZ4; default: 0\n\
-  -t, --thread-count=COUNT    Number of threads; default: 1 maximum: 127\n\
+      --read-ahead-sectors=NUMBER upper bound of the sectors (64 pages each) the server reads ahead while it reads a table; the server tunes the distance below it; 0: no read-ahead; default: 32 maximum: 32\n\
+      --fetcher-count=COUNT   upper bound of the connections of -t that fetch the rows of a table in parallel; only with -C; 0: no bound; default: 0 maximum: 8\n\
+  -t, --thread-count=COUNT    Number of threads that fetch and convert the rows, shared out for each table by its size and the data format; default: auto by the logical CPUs (1 to 16) maximum: 127\n\
       --enhanced-estimates    Obtaining the exact number of records in the table to unload; default: disabled\n\
   -v, --verbose               enable verbose status messages; default: disabled\n\
       --use-delimiter         use '"' where an identifier begins and ends; default: don't use\n\
@@ -852,6 +858,8 @@ $set 23 MSGCAT_UTIL_SET_MIGDB
 $set 24 MSGCAT_UTIL_SET_DIAGDB
 15 Couldn't open output file '%1$s'\n
 16 Unknown class "%1$s"\n
+17 \nThe input ended before all the answers were given.\n
+18 \nInvalid answer '%1$s'.\n
 60 \
 diagdb: Dump a database.\n\
 usage: %1$s diagdb [OPTION] database-name\n\
@@ -895,6 +903,17 @@ $set 26 MSGCAT_UTIL_SET_KILLTRAN
 30 Killing of the following transactions has failed\n\n
 31 The transaction does not finish yet, but it may be doing the rollback work.\n Please, wait a second and try it later if needed.\n
 32 Invalid tranindex(%1$s).\n
+33 Only one of --commit-prepared, --rollback-prepared and --forget can be given.\n
+34 --commit-prepared and --rollback-prepared need either --xid or -i with one transaction index; --forget needs --xid.\n
+35 Invalid XID (%1$s). Give <format id>:<gtrid>:<bqual> as tranlist --global shows it, or <gtrid>:<bqual> of an undelivered decision with --forget.\n
+36 Ready to commit the prepared transaction branch %1$s without the decision of its coordinator (heuristic commit).\nIf the coordinator decides to roll back, the data of the global transaction will disagree.\nIf you can, check the decision of the coordinator first: cubrid tranlist --global on the database of a DBLink coordinator, or the transaction manager of an XA application.\nThe server refuses an opposite decision of the coordinator only until it restarts.\n\n
+37 Ready to roll back the prepared transaction branch %1$s without the decision of its coordinator (heuristic rollback).\nIf the coordinator decides to commit, the data of the global transaction will disagree.\nIf you can, check the decision of the coordinator first: cubrid tranlist --global on the database of a DBLink coordinator, or the transaction manager of an XA application.\nThe server refuses an opposite decision of the coordinator only until it restarts.\n\n
+38 Ready to forget %1$s.\n\n
+39 The prepared transaction branch %1$s has been committed (heuristic commit).\n
+40 The prepared transaction branch %1$s has been rolled back (heuristic rollback).\n
+41 Forgot %1$s.\n
+42 Failed on %1$s: %2$s\n
+43 Canceled.\n
 59 killtran cannot run as standalone mode.\n
 60 \
 killtran: Manage transactions of the database.\n\
@@ -910,7 +929,15 @@ valid options:\n\
                                      (only work with -i or --kill options. Otherwise, gets error)\n\
   -d, --display-information          display information about active transactions\n\
   -q, --query-exec-info              display information about query execution information of active transactions\n\
-  -f, --force                        kill the transaction without a prompt for verification\n
+  -f, --force                        kill the transaction without a prompt for verification\n\
+      --commit-prepared              end a prepared distributed (2PC) transaction branch with a commit\n\
+      --rollback-prepared            end a prepared distributed (2PC) transaction branch with a rollback\n\
+                                     (give the branch with --xid, or with -i and its transaction index;\n\
+                                     the decision of its coordinator may differ: a heuristic decision)\n\
+      --forget                       forget the heuristic decision of a branch (--xid=FORMAT_ID:GTRID:BQUAL),\n\
+                                     or an undelivered decision of this database as a DBLink coordinator\n\
+                                     (--xid=GTRID:BQUAL)\n\
+      --xid=XID                      XID of the branch, as tranlist --global shows it\n
 
 
 $set 33 MSGCAT_UTIL_SET_ALTERDBHOST
@@ -1050,7 +1077,8 @@ valid options:\n\
   -p, --page=ID               page id; the -L option is required; default : 0\n\
   -v, --verbose               enable verbose status messages; default : disable\n\
   -i, --interval=S            print information every S secs\n\
-      --dba-password=PASS     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
+      --dba-password=PASS     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n\
+      --parallel              display the Parallel Apply Info section; the -a option is required\n
 
 $set 45 MSGCAT_UTIL_SET_ACLDB
 59 acldb cannot run as standalone mode.\n
@@ -1163,7 +1191,26 @@ valid options:\n\
   -s, --summary                print summarized information of transaction\n\
       --sort-key=COLUMN_NUMBER column number to be sorted\n\
       --reverse                reverse the sort result\n\
-      --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
+      --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n\
+  -g, --global                 print distributed (2PC) transaction information instead: prepared branches, and\n\
+                               the undelivered decisions of a DBLink coordinator\n
+61 Distributed transaction branches (participant):\n
+62 Tran index        State                 Conn       Format id  GTRID         BQUAL         Prepared at          Elapsed(s)  User name        Host name        Program name\n
+63 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n
+64 %1$4d%2$-12s  %3$-20s  %4$-9s  %5$9s  %6$-12s  %7$-12s  %8$-19s  %9$10s  %10$-15s  %11$-15s  %12$s\n
+65 Distributed transactions in 2PC (coordinator):\n
+66 Tran index        GTRID         BQUAL     User name        Connection URL\n
+67 -----------------------------------------------------------------------------------------------------------------\n
+68 %1$4d%2$-12s  %3$-12d  %4$-8d  %5$-15s  %6$s\n
+69 Undelivered 2PC decisions (coordinator):\n
+70 GTRID         BQUAL     Decision  Status   Queued at            Failures  Last failure at      User name        Connection URL                            Last error\n
+71 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n
+72 %1$-12d  %2$-8d  %3$-8s  %4$-7s  %5$-19s  %6$8d  %7$-19s  %8$-15s  %9$-40s  %10$s\n
+73 There are no distributed transactions\n
+74 Heuristic decisions (participant):\n
+75 Format id  GTRID         BQUAL         Status               Decided at           Tran index  Conflicts  Last conflict at\n
+76 --------------------------------------------------------------------------------------------------------------------------\n
+77 %1$9d  %2$-12s  %3$-12s  %4$-19s  %5$-19s  %6$10d  %7$9d  %8$s\n
 
 $set 51 MSGCAT_UTIL_SET_GEN_TZ
 59 Invalid generation mode supplied.\n
@@ -1216,6 +1263,7 @@ $set 53 MSGCAT_UTIL_SET_RESTORESLAVE
 21 Database restore has been completed. But failed to initialize applyinfo. (db_creation_time='%1$s', pageid=%2$lld, offset=%3$d)\n
 22 The database name or the host name was not configured for HA.\n
 23 Wrong value '%1$s' for state of backup source node.\n
+24 Warning: db_ha_apply_info has no row for the master '%1$s'. applylogdb will start from the end of the copied log, and the changes the master made between the backup and that point will not be applied.\n
 60 \
 restoreslave: Restore a slave database.\n\
 usage: %1$s restoreslave [OPTION] database-name\n\

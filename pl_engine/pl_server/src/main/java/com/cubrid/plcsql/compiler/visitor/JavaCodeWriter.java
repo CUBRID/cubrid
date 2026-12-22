@@ -53,6 +53,8 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
 
     private final InstanceStore iStore;
     private final Set<SqlUse> sqlUsesReachableFromLoop;
+    // lines before the code of the user. The markers are moved up by it when the class is loaded.
+    private final int lineOffset;
 
     private Set<String> javaTypesUsed = new HashSet<>();
 
@@ -65,9 +67,11 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
         return type.javaCode;
     }
 
-    public JavaCodeWriter(InstanceStore iStore, Set<SqlUse> sqlUsesInRecursiveCalls) {
+    public JavaCodeWriter(
+            InstanceStore iStore, Set<SqlUse> sqlUsesInRecursiveCalls, int lineOffset) {
         this.iStore = iStore;
         this.sqlUsesReachableFromLoop = sqlUsesInRecursiveCalls;
+        this.lineOffset = lineOffset;
     }
 
     public List<String> codeLines = new ArrayList<>(); // no LinkedList : frequent access by indexes
@@ -83,10 +87,15 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
         CodeToResolve ctr = visitUnit(unit);
         ctr.resolve(0, codeLines, codeRangeMarkers);
 
+        // Without an offset, the class calls the method with one argument, as before.
+        // So the class of a procedure of a user also loads on a PL server without the offset.
+        String offsetArg = (lineOffset == 0) ? "" : ", " + lineOffset;
         codeLines.add(
                 "  private static List<CodeRangeMarker> codeRangeMarkerList = buildCodeRangeMarkerList(\""
                         + codeRangeMarkers
-                        + "\");");
+                        + "\""
+                        + offsetArg
+                        + ");");
         codeLines.add("}");
 
         return String.join("\n", codeLines);
@@ -390,13 +399,14 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
 
         Type ty = node.typeSpec.type;
         String tyJava = getJavaCodeOfType(ty);
+        String name = Misc.getJavaName(node.name);
         if (node.val == null) {
 
             String code;
             if (ty instanceof TypeRecord) {
-                code = String.format("%1$s[] %2$s = new %1$s[] { new %1$s() };", tyJava, node.name);
+                code = String.format("%1$s[] %2$s = new %1$s[] { new %1$s() };", tyJava, name);
             } else {
-                code = String.format("%1$s[] %2$s = new %1$s[] { null };", tyJava, node.name);
+                code = String.format("%1$s[] %2$s = new %1$s[] { null };", tyJava, name);
             }
             return new CodeTemplate("DeclVar", Misc.UNKNOWN_LINE_COLUMN, code);
         } else {
@@ -407,7 +417,7 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
                     "%'TYPE'%",
                     tyJava,
                     "%'NAME'%",
-                    node.name,
+                    name,
                     "%'+VAL'%",
                     visit(node.val));
         }

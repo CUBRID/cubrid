@@ -445,6 +445,12 @@ struct indx_scan_id
   int nl_slice_ahead;		/* ... and how many of the first of them the join told the OS about */
   bool nl_keep_index;		/* the index stays where the collect of a held outer row stopped, in a key with more
 				 * OIDs than one buffer, while the rows held ahead of it are joined from their OIDs */
+  bool nl_defer_on_miss;	/* on S_BEFORE, check whether any heap page of the read OIDs is unbuffered; if so,
+				 * leave the OIDs in oid_list, set nl_deferred, and return S_END for the NL batch */
+  bool nl_defer_first_only;	/* with nl_defer_on_miss, check only the first OID's heap page */
+  bool nl_deferred;		/* set when scan_next_index_scan () deferred the current outer row to the NL batch */
+  void (*nl_miss_notify) (void *);	/* called on a heap page buffer miss, to wake a batched nested-loop join */
+  void *nl_miss_arg;		/* ... argument for nl_miss_notify */
   /* Parallel index scan pending state. Set in scan_open_parallel_index_scan when the spec is
    * parallel-eligible; consumed by scan_start_scan to attempt the promotion after
    * qexec_evaluate_aggregates_optimize has had a chance to set need_count_only. NULL means
@@ -513,6 +519,11 @@ struct parallel_index_scan_id
   OID *nl_slice;		/* mirror of INDX_SCAN_ID::nl_slice */
   int nl_slice_ahead;		/* mirror of INDX_SCAN_ID::nl_slice_ahead */
   bool nl_keep_index;		/* mirror of INDX_SCAN_ID::nl_keep_index */
+  bool nl_defer_on_miss;	/* mirror of INDX_SCAN_ID::nl_defer_on_miss */
+  bool nl_defer_first_only;	/* mirror of INDX_SCAN_ID::nl_defer_first_only */
+  bool nl_deferred;		/* mirror of INDX_SCAN_ID::nl_deferred */
+  void (*nl_miss_notify) (void *);	/* mirror of INDX_SCAN_ID::nl_miss_notify */
+  void *nl_miss_arg;		/* mirror of INDX_SCAN_ID::nl_miss_arg */
   void *parallel_pending;	/* mirror of INDX_SCAN_ID::parallel_pending */
   INDX_GBY_SKIP *gby_skip;	/* mirror of INDX_SCAN_ID::gby_skip */
   bool bitmap_planned;		/* mirror of INDX_SCAN_ID::bitmap_planned */
@@ -920,7 +931,8 @@ extern bool scan_index_nl_batch_keep (SCAN_ID * scan_id);
 extern bool scan_index_nl_batch_rewind (SCAN_ID * scan_id, bool last);
 extern void scan_index_nl_batch_unkeep (SCAN_ID * scan_id);
 extern SCAN_CODE scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID ** oids, int *alloc,
-					      int used, int cap, int *n_oids, bool * complete);
+					      int used, int cap, int *n_oids, bool * complete, bool only_on_miss,
+					      bool first_only);
 extern int scan_index_nl_batch_read_ahead (THREAD_ENTRY * thread_p, const OID * oids, int count, int *looked_up);
 extern SCAN_CODE scan_prev_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern void scan_save_scan_pos (SCAN_ID * s_id, SCAN_POS * scan_pos);
@@ -936,6 +948,7 @@ extern SCAN_CODE showstmt_next_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern int showstmt_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern int showstmt_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern void scan_add_oos_read_stats (OOS_READ_STATS * total, const OOS_READ_STATS * since, const OOS_READ_STATS * now);
+extern void scan_bound_oos_read_time (OOS_READ_STATS * oos_reads, const struct timeval *elapsed_scan);
 extern int scan_index_read_ahead (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, bool more);
 // *INDENT-OFF*
 /* bitmap heap scan: see scan_bitmap_marks */
@@ -1191,5 +1204,7 @@ extern void scan_print_bitmap_heap_stats_text (FILE * fp, SCAN_ID * scan_id);
 #endif /* SERVER_MODE */
 extern int scan_fix_bitmap_heap_page (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, const VPID * vpid,
 				      bool * is_fixed);
+extern RECDES *scan_bitmap_copy_home (THREAD_ENTRY * thread_p, PGBUF_COPY_BUFFER_HANDLE copy, PGSLOTID slotid,
+				      HEAP_SCANCACHE * scan_cache, RECDES * recdes);
 
 #endif /* _SCAN_MANAGER_H_ */

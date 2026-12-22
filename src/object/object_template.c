@@ -354,6 +354,14 @@ check_att_domain (SM_ATTRIBUTE * att, DB_VALUE * proposed_value)
 	  break;
 	case DOMAIN_INCOMPATIBLE:
 	default:
+	  /* checking an object domain fetches classes (sm_check_object_domain); a fetch that failed because the
+	   * transaction ended, the lock wait timed out or the request was interrupted is not a domain conflict */
+	  if (ER_IS_SERVER_DOWN_ERROR (er_errid ()) || ER_IS_LOCK_TIMEOUT_ERROR (er_errid ())
+	      || er_errid () == ER_LK_PAGE_TIMEOUT || er_errid () == ER_INTERRUPTED)
+	    {
+	      break;
+	    }
+
 	  /*
 	   * the default case shouldn't really be encountered, might want to
 	   * signal a different error.  The OVERFLOW case should only
@@ -905,6 +913,7 @@ make_template (MOP object, MOP classobj, bool is_read_only)
       template_ptr->force_check_not_null = 0;
       template_ptr->force_flush = 0;
       template_ptr->is_autoincrement_set = 0;
+      template_ptr->no_default_values = 0;
       template_ptr->pruning_type = DB_NOT_PARTITIONED_CLASS;
       /*
        * Don't do this until we've initialized the other stuff;
@@ -1287,13 +1296,22 @@ auto_increment_error:
 static int
 populate_defaults (OBJ_TEMPLATE * template_ptr)
 {
-  SM_ATTRIBUTE *att, *base_att;
+  SM_ATTRIBUTE *att, *base_att, *default_att;
+  SM_ATTRIBUTE *casts[MQ_MAX_DEFAULT_CASTS];
   OBJ_TEMPASSIGN *a, *exists;
   SM_CLASS *class_;
-  DB_VALUE base_value;
+  DB_VALUE base_value, null_value, *default_value, *converted;
   const char *base_name;
+  bool is_view_attr;
+  int error, n_casts, i;
+
+  if (template_ptr->no_default_values)
+    {
+      return NO_ERROR;
+    }
 
   db_make_null (&base_value);
+  db_make_null (&null_value);
 
   if (!template_ptr->is_class_update)
     {
@@ -1311,8 +1329,75 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 	      /* only update the attribute if it is updatable */
 	      if (mq_is_updatable_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj))
 		{
-		  if (mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
-					   &att->default_value.value, &base_value, &base_name, DB_AUTH_INSERT))
+		  default_att = att;
+		  n_casts = 0;
+		  if (DB_IS_NULL (&att->default_value.value))
+		    {
+		      /*
+		       * the attribute takes the default of the attribute it selects:
+		       * the base class gives its own below, unless it has to go in
+		       * as a value of an attribute on the way; a virtual class on
+		       * the way does not
+		       */
+		      default_att = mq_fetch_default_attribute (NULL, template_ptr->classobj, att, &is_view_attr, casts,
+								&n_casts);
+		      if (default_att == NULL
+			  || (!is_view_attr && (DB_IS_NULL (&default_att->default_value.value) || n_casts == 0)))
+			{
+			  continue;
+			}
+		    }
+
+		  default_value = &default_att->default_value.value;
+		  if (n_casts > 0)
+		    {
+		      /*
+		       * the default of the attribute below goes in as a value of
+		       * the attributes on the way, unless the attribute was given a value
+		       */
+		      error =
+			mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
+					     &null_value, &base_value, &base_name, DB_AUTH_INSERT);
+		      if (error != NO_ERROR)
+			{
+			  assert (er_errid () != NO_ERROR);
+			  return er_errid ();
+			}
+		      pr_clear_value (&base_value);
+
+		      if (obt_find_attribute (template_ptr, 1, base_name, &base_att))
+			{
+			  assert (er_errid () != NO_ERROR);
+			  return er_errid ();
+			}
+		      if (template_ptr->assignments[base_att->order] != NULL)
+			{
+			  continue;
+			}
+
+		      for (i = 0; i < n_casts; i++)
+			{
+			  converted = check_att_domain (casts[i], default_value);
+			  if (converted != default_value && default_value != &default_att->default_value.value)
+			    {
+			      pr_free_ext_value (default_value);
+			    }
+			  if (converted == NULL)
+			    {
+			      assert (er_errid () != NO_ERROR);
+			      return er_errid ();
+			    }
+			  default_value = converted;
+			}
+		    }
+
+		  error = mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
+					       default_value, &base_value, &base_name, DB_AUTH_INSERT);
+		  if (default_value != &default_att->default_value.value)
+		    {
+		      pr_free_ext_value (default_value);
+		    }
+		  if (error != NO_ERROR)
 		    {
 		      assert (er_errid () != NO_ERROR);
 		      return er_errid ();
@@ -1334,23 +1419,33 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 
 		  if (exists == NULL && (!DB_IS_NULL (&base_value) || !DB_IS_NULL (&base_att->default_value.value)))
 		    {
-		      /* who owns base_value ? */
+		      /* the translated value goes in as a value of the base attribute, as in obt_assign () */
+		      default_value = check_att_domain (base_att, &base_value);
+		      if (default_value == NULL)
+			{
+			  pr_clear_value (&base_value);
+			  assert (er_errid () != NO_ERROR);
+			  return er_errid ();
+			}
+
 		      a = obt_make_assignment (template_ptr, base_att);
-		      if (a == NULL)
+		      if (a != NULL)
 			{
-			  goto memory_error;
+			  a->is_default = 1;
+			  a->variable = pr_make_ext_value ();
 			}
-		      a->is_default = 1;
-		      a->variable = pr_make_ext_value ();
-		      if (a->variable == NULL)
+		      error = (a == NULL || a->variable == NULL || pr_clone_value (default_value, a->variable));
+		      if (default_value != &base_value)
 			{
-			  goto memory_error;
+			  pr_free_ext_value (default_value);
 			}
-		      if (pr_clone_value (&base_value, a->variable))
+		      if (error)
 			{
+			  pr_clear_value (&base_value);
 			  goto memory_error;
 			}
 		    }
+		  pr_clear_value (&base_value);
 		}
 	    }
 
@@ -2599,13 +2694,13 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 	}
 
       /*
-       * The following code block is for handling LOB type.
-       * If the client is the log applier, it doesn't care LOB type.
+       * The following code block is for handling LOBFILE type.
+       * If the client is the log applier, it doesn't care LOBFILE type.
        */
       if (db_get_client_type () != DB_CLIENT_TYPE_LOG_APPLIER)
 	{
 
-	  if (a->att->type->id == DB_TYPE_BLOB || a->att->type->id == DB_TYPE_CLOB)
+	  if (a->att->type->id == DB_TYPE_BFILE || a->att->type->id == DB_TYPE_CFILE)
 	    {
 	      DB_VALUE old;
 	      DB_TYPE value_type;
@@ -2617,7 +2712,7 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		  DB_ELO *elo;
 
 		  value_type = db_value_type (&old);
-		  assert (value_type == DB_TYPE_BLOB || value_type == DB_TYPE_CLOB);
+		  assert (value_type == DB_TYPE_BFILE || value_type == DB_TYPE_CFILE);
 		  elo = db_get_elo (&old);
 		  if (elo)
 		    {
@@ -2632,7 +2727,7 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		  char *save_meta_data;
 
 		  value_type = db_value_type (a->variable);
-		  assert (value_type == DB_TYPE_BLOB || value_type == DB_TYPE_CLOB);
+		  assert (value_type == DB_TYPE_BFILE || value_type == DB_TYPE_CFILE);
 		  elo_p = db_get_elo (a->variable);
 
 		  assert (sm_ch_name ((MOBJ) class_) != NULL);
@@ -2649,7 +2744,7 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		      (a->variable)->need_clear = true;
 		    }
 		}
-	    }			/* if (a->att->type->id == DB_TYPE_BLOB) || */
+	    }			/* if (a->att->type->id == DB_TYPE_BFILE) || */
 	}			/* if (db_get_client_type () != */
 
       if (error == NO_ERROR)

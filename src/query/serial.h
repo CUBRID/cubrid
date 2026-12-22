@@ -78,6 +78,8 @@ extern void serial_flush_cache_pool (THREAD_ENTRY * thread_p);
 extern void serial_finalize_cache_pool (void);
 extern int serial_initialize_cache_pool (THREAD_ENTRY * thread_p, bool load_attr_info);
 extern void xserial_decache (THREAD_ENTRY * thread_p, OID * oidp);
+extern int serial_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OID * oidp);
+extern void serial_decache_rolled_back (THREAD_ENTRY * thread_p, struct log_tdes *tdes, const LOG_LSA * savept_lsa);
 extern bool serial_repl_prepare (THREAD_ENTRY * thread_p, const OID * serial_oidp, const DB_VALUE * key,
 				 RECDES * image, DB_VALUE * prior_val, bool issue, record_descriptor * rebuilt,
 				 SERIAL_REPL_APPLY * apply);

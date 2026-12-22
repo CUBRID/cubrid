@@ -99,7 +99,8 @@ extern int xlocator_get_class (THREAD_ENTRY * thread_p, OID * class_oid, int cla
 			       int prefetching, LC_COPYAREA ** fetch_area);
 extern int xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock,
 			       LC_FETCH_VERSION_TYPE fetch_type, OID * class_oid, int *nobjects, int *nfetched,
-			       OID * last_oid, LC_COPYAREA ** fetch_area, int request_pages);
+			       OID * last_oid, LC_COPYAREA ** fetch_area, int request_pages, bool in_file_order,
+			       int read_ahead_sectors, bool keep_oos_locators);
 extern int xlocator_lock_and_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * instance_lock,
 					int *instance_lock_timeout, OID * class_oid, LOCK * class_lock, int *nobjects,
 					int *nfetched, int *nfailed_instance_locks, OID * last_oid,
@@ -133,8 +134,7 @@ extern int xrepl_set_info (THREAD_ENTRY * thread_p, REPL_INFO * repl_info);
 
 extern int xheap_create (THREAD_ENTRY * thread_p, HFID * hfid, const OID * class_oid, bool reuse_oid);
 extern int xheap_destroy (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid);
-extern int xheap_destroy_newly_created (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid,
-					const bool force = false);
+extern int xheap_destroy_newly_created (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid);
 
 extern int xfile_apply_tde_to_class_files (THREAD_ENTRY * thread_p, const OID * class_oid);
 
@@ -189,6 +189,7 @@ extern BTID *xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, con
 				       int func_col_id, int func_attr_index_start, int ib_thread_count);
 
 extern int xbtree_delete_index (THREAD_ENTRY * thread_p, BTID * btid);
+extern int xbtree_get_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key);
 extern BTREE_SEARCH xbtree_find_unique (THREAD_ENTRY * thread_p, BTID * btid, SCAN_OPERATION_TYPE scan_op_type,
 					DB_VALUE * key, OID * class_oid, OID * oid, bool is_all_class_srch);
 extern BTREE_SEARCH xbtree_find_unique_unlocked (THREAD_ENTRY * thread_p, BTID * btid, SCAN_OPERATION_TYPE scan_op_type,
@@ -257,11 +258,19 @@ extern void xlock_dump (THREAD_ENTRY * thread_p, FILE * outfp, int is_contention
 
 extern int xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_p,
 				       int include_query_exec_info);
+extern int xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, int *size_p);
+extern int xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const struct xid_t *xid, int gtrid,
+				   bool commit, int *new_tran_index);
+extern int xlog_2pc_check_heuristic (THREAD_ENTRY * thread_p, const struct xid_t *xid, bool commit);
+extern int xlog_2pc_forget (THREAD_ENTRY * thread_p, const struct xid_t *xid, int gtrid, int bqual);
 
 extern int xboot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int space_to_process,
 			     int instance_lock_timeout, int class_lock_timeout, bool delete_old_repr,
 			     OID * last_processed_class_oid, OID * last_processed_oid, int *total_objects,
 			     int *failed_objects, int *modified_objects, int *big_objects, int *initial_last_repr_id);
+#if defined (SA_MODE)
+extern int xboot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * oid);
+#endif /* SA_MODE */
 
 extern int xboot_heap_compact (THREAD_ENTRY * thread_p, OID * class_oid);
 

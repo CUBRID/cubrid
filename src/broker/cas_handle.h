@@ -164,9 +164,16 @@ struct t_srv_handle
   bool is_fetch_completed;
   bool is_holdable;
   bool is_from_current_transaction;
+  bool has_column_signature;	/* the PREPARE reply typed every result column of a SELECT */
+  UINT64 column_signature;	/* of the result columns of the PREPARE reply (db_get_column_signature ()) */
+  bool columns_in_execute_reply;	/* every execute reply carries the column info (adopted by a query replace fallback) */
+
+  INT64 *internal_lob_upload_tokens;	/* uploads bound to this statement; released with it */
+  int internal_lob_upload_token_count;
 
   /* CGW fields */
   void *cgw_hstmt;
+  void *cgw_bind_list;		/* values bound to cgw_hstmt (ODBC_BIND_INFO array, num_markers entries), malloc'd */
   void *cgw_col_binding;
   void *cgw_col_binding_buff;
   void *cgw_schema_info;	/* gateway schema_info rows (T_CGW_SCHEMA_ATTR array), malloc'd */
@@ -180,6 +187,10 @@ struct t_srv_handle
 extern int hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num);
 extern void hm_srv_handle_free (int h_id);
 extern void hm_srv_handle_free_all (bool free_holdable);
+extern int hm_srv_handle_set_internal_lob_uploads (T_SRV_HANDLE * srv_handle, const INT64 * tokens, int count);
+extern void hm_internal_lob_upload_release (INT64 token);
+extern void hm_srv_handle_release_uploads_for_free_all (bool free_holdable);
+extern int hm_srv_handle_hold_internal_lob_uploads (T_SRV_HANDLE * srv_handle, const INT64 * tokens, int count);
 extern void hm_srv_handle_qresult_end_all (bool end_holdable);
 extern bool hm_has_result_tied_to_tran (void);
 extern void hm_srv_handle_end_transaction_all (void);
@@ -187,10 +198,10 @@ extern T_SRV_HANDLE *hm_find_srv_handle (int h_id);
 extern void hm_qresult_clear (T_QUERY_RESULT * q_result);
 extern void hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag);
 extern void hm_session_free (T_SRV_HANDLE * srv_handle);
-extern void *hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *error);
-extern void hm_stmt_cache_keep (const char *sql, char flag, char auto_commit_mode, void *session);
+extern void *hm_stmt_cache_take (const char *sql, int variant, int *error);
+extern void hm_stmt_cache_keep (const char *sql, int variant, void *session);
 extern void hm_stmt_cache_clear (void);
-extern void hm_stmt_cache_record (const char *sql, char flag, char auto_commit_mode, void *session);
+extern void hm_stmt_cache_record (const char *sql, int variant, void *session);
 extern void hm_col_update_info_clear (T_COL_UPDATE_INFO * col_update_info);
 extern void hm_col_update_info_free (T_QUERY_RESULT * q_result);
 #if defined (ENABLE_UNUSED_FUNCTION)

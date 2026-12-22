@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -75,6 +74,7 @@ struct valptr_list_node;
 namespace cubxasl
 {
   struct aggregate_list_node;
+  struct aggregate_accumulator;
 }
 
 /* one row the page yielded (HEAP_PAGE_ROW, heap_file.h): its identity and the record bytes
@@ -227,6 +227,16 @@ extern int expr_batch_agg_sum_rest (const EXPR_BATCH_PLAN * plan, const EXPR_BAT
 /* MIN/MAX: the page's extreme value and how many values were not NULL (0: out is untouched) */
 extern int expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord,
 				    bool is_min, DB_VALUE * out);
+/* row r's operand value, packed as expr_batch_agg_next_value () packs it; false when it is NULL */
+extern bool expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int r,
+				     DB_VALUE * out);
+/* COUNT(*), COUNT, SUM, AVG (function, a FUNC_CODE) over rows[*pos .. n), each into its own group's accumulators (accs[t][node_ord]), in
+ * order.  *pos stops at a SUM/AVG row whose accumulator is not open in the vector's type (the caller seeds it as
+ * the row path does and goes on from the next row), or reaches n.  grown[t]: the accumulator's DB_VALUE changed
+ * size.  NO_ERROR, or the overflow the row path's add raises. */
+extern int expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord,
+				   int function, const int *rows, cubxasl::aggregate_accumulator * const *accs, int n,
+				   int *pos, unsigned char *grown);
 /* A GROUP BY key of row r of the chunk as its record's bytes (the key columns' bytes and NULL marks, in key
  * order): equal bytes are equal keys.  The length, or -1 when the key does not fit cap bytes. */
 extern int expr_batch_key_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, unsigned char *buf,
@@ -294,11 +304,13 @@ extern int expr_chunk_push (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXP
 extern int expr_chunk_eval_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR_BATCH_PLAN * plan,
 				    EXPR_BATCH * batch);
 
-/* The representations the plan decodes (their ids, *n of them; NULL and 0 when it decodes no column): a page's
- * visible record of another one ends the chunk before it (heap_page_collect_visible ()).  The first is the one the
- * plan was built from; the scan adds the ones it meets with expr_batch_plan_learn_repr (): NO_ERROR when the plan
- * decodes that representation (its columns and keys sit in it with the same type and domain), ER_FAILED when it
- * does not (no error set); the row path takes a page from a record of a representation it cannot learn. */
+/* The representations the plan decodes (their ids, *n of them; NULL and 0 when no attribute cache reads the rows): a
+ * page's visible record of another one ends the chunk before it (heap_page_collect_visible ()).  The first is the
+ * one the plan was built from (the attribute caches' last); the scan adds the ones it meets with
+ * expr_batch_plan_learn_repr (): NO_ERROR when the plan decodes that representation (its columns and keys sit in it
+ * with the same type and domain) and the representation cache holds it until the plan is freed, ER_FAILED when not
+ * (no error set); the row path takes a page from a record of a representation it cannot learn.  So reading a
+ * collected row never fetches a representation, whose class record fix may let the rows' page go (CBRD-29127). */
 extern const REPR_ID *expr_batch_plan_repids (const EXPR_BATCH_PLAN * plan, int *n);
 extern int expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REPR_ID repid);
 

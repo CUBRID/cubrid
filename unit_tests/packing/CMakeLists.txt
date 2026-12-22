@@ -58,3 +58,6 @@ elseif(WIN32)
 else()
   message( SEND_ERROR "Packing unit testing is for unix/windows")
 endif ()
+
+add_test(NAME test_packing COMMAND test_packing)
+set_tests_properties(test_packing PROPERTIES TIMEOUT 60)
