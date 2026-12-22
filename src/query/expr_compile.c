@@ -4516,16 +4516,16 @@ expr_scan_side_once_info (const EXPR_PRED * root, const EXPR_PRED * pred, bool i
   return true;
 }
 
-/* CBRD-28249: a string column of the scan compared with a value computed once per execution, the comparison generic
- * (the decided comparison of two strings -- expr_pred_generic_cmp ()): a string leaf whose constant is that value.
- * The batch computes it before the rows and checks that it reads as the column does, its codeset and its collation
- * (eb_load_leaf_constants ()) -- a value that does not hands every chunk to the row path, so a CAST whose domain already
- * tells another collation, or takes its operand's, stays a term the batch evaluates per row. */
+/* CBRD-28249: a string column of the scan compared with a value a generic step computes once per execution, the
+ * comparison generic (the decided comparison of two strings -- expr_pred_generic_cmp ()): a string leaf whose
+ * constant is that step's slot.  The batch computes the step before the rows and checks that the value reads as the
+ * column does, its codeset and its collation (eb_load_leaf_constants ()).  A side of any other shape, a CAST above all,
+ * stays a term the batch evaluates per row: the equality of a string leaf compares the bytes of well-formed strings
+ * (eb_str_eq_kind ()), and a stored string that is not well-formed UTF-8 can equal other bytes by its collation. */
 static bool
 expr_scan_pred_string_once_info (const EXPR_PRED * root, const EXPR_PRED * pred, EXPR_RAW_LEAF_INFO * out)
 {
   const REGU_VARIABLE *col;
-  const EXPR_STEP *last;
   EXPR_RAW_LEAF_INFO once;
   bool col_is_lhs;
 
@@ -4561,14 +4561,8 @@ expr_scan_pred_string_once_info (const EXPR_PRED * root, const EXPR_PRED * pred,
       return false;
     }
   memset (&once, 0, sizeof (once));
-  if (!expr_scan_side_once_info (root, pred, col_is_lhs, &once))
-    {
-      return false;
-    }
-  last = &root->prog->steps[once.k_cell_end - 1];
-  if (last->kernel_id != EXPR_KID_generic
-      && (last->domain == NULL || last->domain->collation_flag != TP_DOMAIN_COLL_NORMAL
-	  || TP_DOMAIN_COLLATION (last->domain) != TP_DOMAIN_COLLATION (col->domain)))
+  if (!expr_scan_side_once_info (root, pred, col_is_lhs, &once) || once.k_cell_end - once.k_cell_start != 1
+      || root->prog->steps[once.k_cell_start].kernel_id != EXPR_KID_generic)
     {
       return false;
     }
