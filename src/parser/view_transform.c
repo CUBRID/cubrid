@@ -2336,7 +2336,6 @@ mq_check_odku_source_refs (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   if (ref != NULL || item != NULL)
     {
-      assert (false);
       PT_INTERNAL_ERROR (parser, "the source lost the columns ON DUPLICATE KEY UPDATE reads");
     }
 }
