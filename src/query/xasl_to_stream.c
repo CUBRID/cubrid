@@ -3629,6 +3629,8 @@ xts_process_union_proc (char *ptr, const UNION_PROC_NODE * union_proc)
     }
   ptr = or_pack_int (ptr, offset);
 
+  ptr = or_pack_int (ptr, union_proc->flags);
+
   return ptr;
 }
 
@@ -7012,7 +7014,8 @@ xts_sizeof_union_proc (const UNION_PROC_NODE * union_proc)
   int size = 0;
 
   size += (PTR_SIZE		/* left */
-	   + PTR_SIZE);		/* right */
+	   + PTR_SIZE		/* right */
+	   + OR_INT_SIZE);	/* flags */
 
   return size;
 }

@@ -319,7 +319,13 @@ struct union_proc_node
 {
   XASL_NODE *left;		/* first subquery */
   XASL_NODE *right;		/* second subquery */
+  int flags;			/* UNION_PROC_LEFT_TAKEOVER, UNION_PROC_RIGHT_TAKEOVER */
 };
+
+/* the UNION ALL may take over the list file of the subquery instead of copying it: nothing reads that list file
+ * after the UNION ALL (pt_set_union_takeover ()) */
+#define UNION_PROC_LEFT_TAKEOVER	0x1
+#define UNION_PROC_RIGHT_TAKEOVER	0x2
 
 /* OBJFETCH_PROC */
 typedef struct fetch_proc_node FETCH_PROC_NODE;

@@ -3585,6 +3585,8 @@ stx_build_union_proc (THREAD_ENTRY * thread_p, char *ptr, UNION_PROC_NODE * unio
 	}
     }
 
+  ptr = or_unpack_int (ptr, &union_proc->flags);
+
   return ptr;
 }
 

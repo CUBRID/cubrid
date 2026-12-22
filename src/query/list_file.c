@@ -3143,42 +3143,64 @@ qfile_close_and_free_list_file (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id
  *
  * Note: This routine takes the union of two list files by getting the
  *              tuples of the both list files and generates a new list file.
- *              The source list files are not affected.
+ *              The first non-empty list file becomes the result when the flag lets this routine take it over
+ *              (QFILE_FLAG_LHS_TAKEOVER, QFILE_FLAG_RHS_TAKEOVER), and is then left empty; otherwise its tuples are
+ *              copied, because it is read again after this union (CBRD-29114).
  */
 static QFILE_LIST_ID *
 qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1_p, QFILE_LIST_ID * list_id2_p, int flag)
 {
   QFILE_LIST_ID *result_list_id_p, *base, *tail;
+  bool takeover;
 
   if (list_id1_p->tuple_cnt == 0)
     {
       base = list_id2_p;
       tail = NULL;
+      takeover = QFILE_IS_FLAG_SET (flag, QFILE_FLAG_RHS_TAKEOVER);
     }
   else if (list_id2_p->tuple_cnt == 0)
     {
       base = list_id1_p;
       tail = NULL;
+      takeover = QFILE_IS_FLAG_SET (flag, QFILE_FLAG_LHS_TAKEOVER);
     }
   else
     {
       base = list_id1_p;
       tail = list_id2_p;
+      takeover = QFILE_IS_FLAG_SET (flag, QFILE_FLAG_LHS_TAKEOVER);
     }
 
-  result_list_id_p = qfile_clone_list_id (base, false, QFILE_MOVE_DEPENDENT);
-  if (result_list_id_p == NULL)
+  if (takeover)
     {
-      return NULL;
+      result_list_id_p = qfile_clone_list_id (base, false, QFILE_MOVE_DEPENDENT);
+      if (result_list_id_p == NULL)
+	{
+	  return NULL;
+	}
+
+      if (tail != NULL && qfile_reopen_list_as_append_mode (thread_p, result_list_id_p) != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
+  else
+    {
+      result_list_id_p = qfile_open_list (thread_p, &base->type_list, NULL, base->query_id, flag, NULL);
+      if (result_list_id_p == NULL)
+	{
+	  return NULL;
+	}
+
+      if (qfile_copy_tuple (thread_p, result_list_id_p, base) != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
   if (tail != NULL)
     {
-      if (qfile_reopen_list_as_append_mode (thread_p, result_list_id_p) != NO_ERROR)
-	{
-	  goto error;
-	}
-
       if (qfile_unify_types (result_list_id_p, tail) != NO_ERROR)
 	{
 	  goto error;
@@ -3188,12 +3210,15 @@ qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1_p, QFILE_LIS
 	{
 	  goto error;
 	}
-
-      qfile_close_list (thread_p, result_list_id_p);
     }
 
-  /* clear base list_id to prevent double free of tfile_vfid */
-  qfile_clear_list_id (base);
+  qfile_close_list (thread_p, result_list_id_p);
+
+  if (takeover)
+    {
+      /* clear base list_id to prevent double free of tfile_vfid */
+      qfile_clear_list_id (base);
+    }
 
   return result_list_id_p;
 
