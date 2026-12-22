@@ -5173,15 +5173,20 @@ stats_option
                 }}
         | unsigned_integer BUCKETS
                 {{
-                        int bcnt = $1->info.value.data_value.i;
+                        /* the count travels shifted left by 8 in an int (stats_option_list), which bounds it at
+                         * 0x7FFFFF. A literal past INTEGER is a BIGINT or a NUMERIC whose data_value.i is not its
+                         * value, and a count out of range is the user's mistake: both are errors, not a quietly
+                         * different number of buckets. */
+                        int bcnt = 0;
 
-                        if (bcnt < 1)
+                        if ($1->type_enum != PT_TYPE_INTEGER || $1->info.value.data_value.i < 1
+                            || $1->info.value.data_value.i > 0x7FFFFF)
                           {
-                            bcnt = 1;
+                            PT_ERRORf (this_parser, $1, "The number of BUCKETS must be between 1 and %d.", 0x7FFFFF);
                           }
-                        else if (bcnt > 0x7FFFFF)
+                        else
                           {
-                            bcnt = 0x7FFFFF;
+                            bcnt = $1->info.value.data_value.i;
                           }
                         $$ = (bcnt << 8);
                 }}
