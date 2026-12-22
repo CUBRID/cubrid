@@ -223,6 +223,12 @@ workmem_refresh_config (void)
   else
     {
       limit = (size_t) cfg_limit;
+      if (limit > avail && er_is_initialized ())
+	{
+	  _er_log_debug (ARG_FILE_LINE,
+			 "WARNING: runtime_memory_limit (%zu bytes) is larger than the memory left beside the page and log "
+			 "buffers (%zu bytes)\n", limit, avail);
+	}
     }
 
   rtmem_set_limit_bytes (limit, workmem_on_pressure);
