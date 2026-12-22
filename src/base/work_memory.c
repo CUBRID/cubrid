@@ -43,7 +43,6 @@
 
 #define WORKMEM_MIN_AVAIL_RAM       ((size_t) 64U * 1024U * 1024U)	/* 64 MiB safe container floor */
 #define WORKMEM_MIN_TARGET_BYTES    ((size_t) 32U * 1024U * 1024U)	/* 32 MiB minimum target */
-#define WORKMEM_DEFAULT_LIMIT_FLOOR ((size_t) 2ULL * 1024ULL * 1024ULL * 1024ULL)	/* 2 GiB */
 #define WORKMEM_SET_USED_BATCH      ((int64_t) 4096)	/* flush delta to global/account atomics per 4 KiB */
 #define WORKMEM_BOUND_UNTUN_DRIFT   ((int64_t) 1U * 1024U * 1024U)	/* recompute bound on 1 MiB untunable drift */
 
@@ -209,9 +208,8 @@ workmem_refresh_config (void)
   size_t limit = 0;
   if (limit_is_auto)
     {
-      /* Unset/default = max(2 GiB, 80% available RAM), floored at target. */
-      size_t cap80 = (avail / 5U) * 4U;
-      limit = (cap80 > WORKMEM_DEFAULT_LIMIT_FLOOR) ? cap80 : WORKMEM_DEFAULT_LIMIT_FLOOR;
+      /* Unset/default = 80% of available RAM, floored at target; a fixed floor could exceed the memory there is. */
+      limit = (avail / 5U) * 4U;
       if (limit < target)
 	{
 	  limit = target;
