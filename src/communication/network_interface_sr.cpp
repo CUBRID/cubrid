@@ -13682,6 +13682,7 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   char *ptr;
   int error_code;
   int max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class;
+  int client_capabilities = 0;
   uint64_t *extraction_classoids = NULL;
   char **extraction_user = NULL;
 
@@ -13821,6 +13822,13 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	}
     }
 
+  /* A client library that puts Internal LOB values together from CDC_LOB_PIECE items says so last; an older one
+   * stops before, and gets each value whole in the DML item. */
+  if (reqlen - (int) (PTR_ALIGN (ptr, INT_ALIGNMENT) - request) >= OR_INT_SIZE)
+    {
+      ptr = or_unpack_int (ptr, &client_capabilities);
+    }
+
   cdc_log
   ("%s : max_log_item (%d), extraction_timeout (%d), all_in_cond (%d), num_extraction_user (%d), num_extraction_class (%d)",
    __func__, max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class);
@@ -13880,7 +13888,8 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   error_code =
 	  cdc_set_configuration (max_log_item, extraction_timeout, all_in_cond, extraction_user, num_extraction_user,
-				 extraction_classoids, num_extraction_class);
+				 extraction_classoids, num_extraction_class,
+				 (client_capabilities & CDC_CLIENT_LOB_IN_PIECES) != 0);
   if (error_code != NO_ERROR)
     {
       goto error;
@@ -14088,9 +14097,40 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 	  goto error;
 	}
     }
+  else if (lsa_match == LOG_EXTRACT_LSA_PREVIOUS && cdc_Gl.consumer.lob_failed
+	   && cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
+    {
+      /* the last bundle told that a LOB value could not be read: produce it again rather than send it again */
+      error_code = cdc_make_loginfo (thread_p, &start_lsa);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      error_code = cdc_get_loginfo_metadata (&next_lsa, &total_length, &num_log_info);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
   else if (lsa_match == LOG_EXTRACT_LSA_PREVIOUS)
     {
       /* Send again; only the case, where cdc client re-request loginfo metadata requested last time due to a problem like shutdown, will be dealt. */
+      error_code = cdc_get_loginfo_metadata (&next_lsa, &total_length, &num_log_info);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
+  else if (cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
+    {
+      /* the client failed in the middle of a LOB value and asks for its extraction call again */
+      error_code = cdc_make_loginfo (thread_p, &start_lsa);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
       error_code = cdc_get_loginfo_metadata (&next_lsa, &total_length, &num_log_info);
       if (error_code != NO_ERROR)
 	{
@@ -14104,6 +14144,7 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 		     LSA_AS_ARGS (&start_lsa), LSA_AS_ARGS (&cdc_Gl.consumer.start_lsa),
 		     LSA_AS_ARGS (&cdc_Gl.consumer.next_lsa));
 
+      er_clear ();
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, 1, LSA_AS_ARGS (&start_lsa));
       error_code = ER_CDC_INVALID_LOG_LSA;
       goto error;

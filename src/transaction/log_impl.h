@@ -933,6 +933,9 @@ typedef struct cdc_loginfo_entry
   LOG_LSA keep_lsa;
   int length;
   char *log_info;
+  bool is_lob_piece;		/* a CDC_LOB_PIECE item, which the client does not count as an item */
+  bool lob_open;		/* a LOB value the client is putting together is not complete after this entry */
+  bool lob_failed;		/* a CDC_LOB_PIECE item telling that a LOB value could not be read */
 } CDC_LOGINFO_ENTRY;
 
 typedef struct cdc_temp_logbuf
@@ -948,6 +951,7 @@ typedef struct cdc_producer
 
   /* configuration */
   int all_in_cond;
+  bool lob_in_pieces;		/* the client library puts Internal LOB values together from CDC_LOB_PIECE items */
 
   int num_extraction_user;
   char **extraction_user;
@@ -971,6 +975,9 @@ typedef struct cdc_producer
   /* For each transaction, its first log since its last DML or DDL supplemental record: the oldest log cdc may read
    * for the next DML of the transaction (its heap record, its OOS values and the supplemental copies of them). */
   std::unordered_map<TRANID, LOG_LSA> dml_pending_lsa;
+  /* For each running transaction, its first RVOOS_INSERT into an Internal LOB file: a later DML of it may name a value
+   * whose chain it wrote before its previous DML, such as an Internal LOB a driver sent ahead of the row. */
+  std::unordered_map<TRANID, LOG_LSA> oos_insert_lsa;
   /* *INDENT-ON* */
   /* When the producer restarts at pending_rebuild_to_lsa, it re-reads the log from pending_rebuild_from_lsa to fill
    * dml_pending_lsa again. NULL when what was pending there is not known. */
@@ -995,6 +1002,14 @@ typedef struct cdc_consumer
   LOG_LSA start_lsa;		/* first LSA of log info that should be sent */
   LOG_LSA next_lsa;		/* next LSA to be sent to client */
 
+  /* A client that puts LOB values together asks again while the last bundle ended inside one, and returns to its
+   * caller only after that: one extraction call. The call starts at call_start_lsa, where the client asks again when
+   * the call fails, and its items are counted against max_log_item. */
+  bool lob_open;		/* the last bundle ended inside a LOB value */
+  bool lob_failed;		/* the last bundle tells that a LOB value could not be read: sending it again would not do */
+  int call_items;
+  LOG_LSA call_start_lsa;
+  LOG_LSA call_start_keep_lsa;
 } CDC_CONSUMER;
 
 typedef struct cdc_global
@@ -1041,7 +1056,9 @@ typedef enum cdc_dataitem_type
   CDC_DDL = 0,
   CDC_DML,
   CDC_DCL,
-  CDC_TIMER
+  CDC_TIMER,
+  CDC_LOB_PIECE			/* bytes of an Internal LOB value the DML item before it names; the client library
+				 * puts the value together and never hands this item out */
 } CDC_DATAITEM_TYPE;
 
 typedef enum cdc_dcl_type

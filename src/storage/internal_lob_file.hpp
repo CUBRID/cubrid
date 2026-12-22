@@ -216,6 +216,8 @@ extern int internal_lob_make_locator_db_value (DB_VALUE *value, DB_TYPE lob_type
 extern int internal_lob_make_adopt_locator_db_value (DB_VALUE *value, DB_TYPE lob_type,
     const INTERNAL_LOB_LOCATOR &locator);
 extern bool internal_lob_fits_db_value (DB_BIGINT logical_length);
+/* stored byte count of a value of this logical length (bits for BLOB, bytes for CLOB) */
+extern int internal_lob_physical_bytes (DB_TYPE lob_type, DB_BIGINT logical_length, DB_BIGINT &payload_bytes);
 extern int internal_lob_read_db_value (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator, DB_TYPE lob_type,
 				       DB_VALUE *value, TP_DOMAIN *domain);
 
