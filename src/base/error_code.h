@@ -1831,6 +1831,7 @@
 #define ER_SENSITIVITY_LABEL_NOT_FOUND              -1415
 #define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
 
+#define ER_CSS_UNIX_SOCKET_PATH_TOO_LONG            -1417
 #define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
 #define ER_QUERY_REPLACE_NOTICE                     -1419
 
@@ -1850,7 +1851,6 @@
 #define ER_HA_FK_CONSTRAINT_VIOLATION                       -1430
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
-
 #define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
 #define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
@@ -1862,7 +1862,22 @@
 #define ER_LDR_INTERNAL_LOB_SIDECAR                  -1441
 #define ER_INTERNAL_LOB_VALUE_GONE                   -1442
 
-#define ER_LAST_ERROR                               -1443
+#define ER_LOG_2PC_PREPARED_ONLY_END                -1443
+
+#define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1444
+
+#define ER_LOG_2PC_BRANCH_NOT_FOUND                 -1445
+#define ER_LOG_2PC_BRANCH_AMBIGUOUS                 -1446
+#define ER_LOG_2PC_HEURISTIC_DECISION               -1447
+#define ER_LOG_2PC_HEURISTIC_MISMATCH               -1448
+#define ER_LOG_2PC_FORGET_NOT_FOUND                 -1449
+#define ER_LOG_2PC_DECISION_IN_FLIGHT               -1450
+#define ER_LOG_2PC_FORGOTTEN                        -1451
+#define ER_LOG_2PC_BRANCH_IN_USE                    -1452
+#define ER_LOG_2PC_FORGET_AMBIGUOUS                 -1453
+#define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1454
+
+#define ER_LAST_ERROR                               -1455
 
 /*
  * CAUTION!

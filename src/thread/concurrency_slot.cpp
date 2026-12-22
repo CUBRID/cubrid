@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -765,7 +764,6 @@ namespace cubthread
 
       void wakeup_workers (void *identifier, std::vector<concurrency_slot_subscriber *> &subs);
 
-      void tune_parameters (std::size_t &max_request_concurrency, std::size_t &max_request_worker);
       void check_and_propagate_parameters ();
 
       concurrency_slot_publisher *m_publisher;
@@ -1032,12 +1030,9 @@ namespace cubthread
   }
 
   void
-  concurrency_slot_daemon_task::tune_parameters (std::size_t &max_request_concurrency,
-      std::size_t &max_request_worker)
+  tune_request_parameters (std::size_t core_count, std::size_t max_client_count, std::size_t &max_request_concurrency,
+			   std::size_t &max_request_worker)
   {
-    std::size_t core_count = system_core_count ();
-    std::size_t max_client_count = CSS_MAX_CLIENT_COUNT;
-
     max_request_concurrency = std::min (std::max (max_request_concurrency, core_count), max_client_count);
     max_request_worker = std::min (std::max (max_request_worker, core_count), max_client_count);
     if (max_request_worker < max_request_concurrency)
@@ -1055,17 +1050,22 @@ namespace cubthread
     if (max_request_concurrency != m_max_request_concurrency ||
 	max_request_worker != m_max_request_worker)
       {
-	tune_parameters (max_request_concurrency, max_request_worker);
+	tune_request_parameters (system_core_count (), CSS_MAX_CLIENT_COUNT, max_request_concurrency,
+				 max_request_worker);
 
-	// propagate
-	css_set_max_concurrency_and_workers (max_request_concurrency, max_request_worker);
-
-	// set
+	// set: also when the tuned values are the applied ones, so that the parameters show them again
 	prm_set_integer_value (PRM_ID_MAX_REQUEST_CONCURRENCY, max_request_concurrency);
 	prm_set_integer_value (PRM_ID_MAX_REQUEST_WORKER, max_request_worker);
 
-	m_max_request_concurrency = max_request_concurrency;
-	m_max_request_worker = max_request_worker;
+	// propagate only a change: adjusting the pool resets its stall and queue expansion state
+	if (max_request_concurrency != m_max_request_concurrency ||
+	    max_request_worker != m_max_request_worker)
+	  {
+	    css_set_max_concurrency_and_workers (max_request_concurrency, max_request_worker);
+
+	    m_max_request_concurrency = max_request_concurrency;
+	    m_max_request_worker = max_request_worker;
+	  }
       }
   }
 

@@ -50,7 +50,7 @@ typedef struct dbvalue_buf
  * object descriptor:
  *   DESC_OOS_EXPANDED     server replaced the stub with the payload bytes; wrong for BLOB/CLOB (value is a locator)
  *   DESC_OOS_TEXT_LOCATOR unloaddb: Internal LOB stub -> text locator in the object file; payload goes to the sidecar
- *   DESC_OOS_KEEP_STUB    compactdb: stub bytes kept as stored and written back unchanged; payload never read
+ *   DESC_OOS_KEEP_STUB    compactdb: stub bytes kept as stored; payload never read (the server rewrites the row)
  */
 typedef enum
 {
@@ -68,7 +68,7 @@ typedef struct desc_obj
   SM_ATTRIBUTE **atts;
   DB_VALUE *values;
   DBVALUE_BUF *dbvalue_buf_ptr;	// Area for copying data of VARCHAR column
-  /* DESC_OOS_KEEP_STUB only: the stored inline stub of values[i], to be written back verbatim.
+  /* DESC_OOS_KEEP_STUB only: the stored inline stub of values[i].
    * oos_stubs holds count * OR_OOS_INLINE_SIZE bytes; entry i is meaningful when oos_stub_valid[i]. */
   bool *oos_stub_valid;
   char *oos_stubs;

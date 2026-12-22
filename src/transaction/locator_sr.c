@@ -58,6 +58,8 @@
 #include "list_file.h"
 #include "qfile_tuple_layout.h"
 #include "log_lsa.hpp"
+#include "writeset.hpp"
+#include "writeset_trace.hpp"
 #include "lock_manager.h"
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -268,6 +270,13 @@ static int locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES
 						 FUNC_PRED_UNPACK_INFO * func_preds,
 						 LOCATOR_INDEX_ACTION_FLAG idx_action_flag, bool has_BU_lock);
 static bool locator_index_has_attr (OR_INDEX * index, ATTR_ID * att_id, int n_att_id);
+static bool locator_update_may_change_index (OR_CLASSREP * classrep, ATTR_ID * att_id, int n_att_id);
+static int locator_find_replication_key_index (THREAD_ENTRY * thread_p, const OID * class_oid, OR_CLASSREP * classrep,
+					       const REPL_INFO * repl_info, int *rk_index);
+static int locator_repl_log_update (THREAD_ENTRY * thread_p, OID * class_oid, OID * oid, RECDES * old_recdes,
+				    RECDES * new_recdes, HEAP_CACHE_ATTRINFO * old_attrinfo,
+				    HEAP_CACHE_ATTRINFO * new_attrinfo, int rk_index, DB_VALUE * old_key,
+				    REPL_INFO * repl_info);
 static int locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID * inst_oid,
 				      RECDES * recdes, RECDES * new_recdes, bool * is_cached, LC_COPYAREA ** copyarea,
 				      ATTR_ID * att_id, int n_att_id);
@@ -2355,10 +2364,13 @@ end:
  *       check it here before they read the object.
  *       The class of a valid OID stays locked with SCH_S_LOCK until the transaction ends, so its heap stays for
  *       the read that follows.
- *       An OID whose page another heap file took looks like an OID of that heap and passes the check.
+ *       With no class from the client, an OID whose page another heap file took looks like an OID of that heap and
+ *       passes the check.
  *       With a class from the client, the heap of that class is checked first and the page is not read. A page of
  *       that heap that is not a heap page (a file table page) passes then, pgbuf_ordered_fix () reports it, and
  *       locator_fetch_object () answers that the object does not exist.
+ *       A page of another class is the error ER_HEAP_UNKNOWN_CLASS_OF_INSTANCE and not DISK_INVALID: the object may be
+ *       alive, and the client would skip it as deleted.
  */
 static DISK_ISVALID
 locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid_hint)
@@ -2385,7 +2397,6 @@ locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * 
 	{
 	  return valid;
 	}
-      /* the object may be of another class */
     }
 
   /* The sector check and the page read here only find the class. */
@@ -2394,10 +2405,16 @@ locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * 
     {
       return valid;
     }
-  if (class_oid_hint != NULL && OID_EQ (&class_oid, class_oid_hint))
+  if (class_oid_hint != NULL)
     {
-      /* checked above */
-      return DISK_INVALID;
+      if (OID_EQ (&class_oid, class_oid_hint))
+	{
+	  /* checked above */
+	  return DISK_INVALID;
+	}
+      /* the client would read and write the object of the other class as one of its class */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_CLASS_OF_INSTANCE, 3, OID_AS_ARGS (oid));
+      return DISK_ERROR;
     }
 
   return locator_check_page_of_class (thread_p, &vpid, &class_oid);
@@ -4592,6 +4609,27 @@ locator_index_has_attr (OR_INDEX * index, ATTR_ID * att_id, int n_att_id)
 	    {
 	      return true;
 	    }
+	}
+    }
+  return false;
+}
+
+/*
+ * locator_update_may_change_index () - may an UPDATE of the attributes change an index of the class?
+ *
+ * return: true when an index has one of them, or has a filter predicate, which may read any attribute
+ */
+static bool
+locator_update_may_change_index (OR_CLASSREP * classrep, ATTR_ID * att_id, int n_att_id)
+{
+  int i;
+
+  for (i = 0; i < classrep->n_indexes; i++)
+    {
+      if (classrep->indexes[i].filter_predicate != NULL
+	  || locator_index_has_attr (&classrep->indexes[i], att_id, n_att_id))
+	{
+	  return true;
 	}
     }
   return false;
@@ -7160,13 +7198,14 @@ error3:
 static int
 locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES **record,
                             bool from_copyarea, bool from_workspace, heap_pending_record *pending,
-                            heap_pending_record *received, RECDES *converted)
+                            heap_pending_record *received, RECDES *converted,
+                            HEAP_SCANCACHE *scan_cache = nullptr)
 {
-  if ((from_copyarea || from_workspace) && catcls_Enable && !OID_IS_ROOTOID (class_oid)
-      && !oid_is_system_class (class_oid) && (*record)->length > 0)
+  if ((from_copyarea || from_workspace) && catcls_Enable && !oid_is_oos_excluded_class (class_oid)
+      && (*record)->length > 0)
     {
       bool needs_preparation;
-      int error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation);
+      int error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation, scan_cache);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -7214,7 +7253,10 @@ locator_test_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, 
  *   oid(in/out): The new object identifier
  *   recdes(in): The object in disk format
  *   has_index(in): false if we now for sure that there is not any index on the
- *              instances of the class.
+ *              instances of the class, or if the record must get no index key;
+ *              false skips the whole locator_add_or_remove_index call (the index
+ *              insert, the unique statistics and the replication of the keys)
+ *              and the foreign key check.
  *   op_type(in):
  *   scan_cache(in/out): Scan cache used to estimate the best space pages
  *              between heap changes.
@@ -7392,7 +7434,7 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       received.emplace (thread_p);
     }
   error_code = locator_finalize_oos_record (thread_p, &real_class_oid, &recdes, from_copyarea, from_workspace,
-					    pending, received ? &*received : nullptr, &converted);
+					    pending, received ? &*received : nullptr, &converted, local_scan_cache);
   /* *INDENT-ON* */
   if (error_code != NO_ERROR)
     {
@@ -7760,10 +7802,11 @@ locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * rec
 
 	if (!OID_ISNULL (&master_header.next_chunk_oid))
 	  {
-	    /* Verify the position rather than trust the order: the followed chunk must be in the same chain, one
-	     * index further from the head; a wrong link corrupts the value silently until it is read. */
+	    /* Verify the position rather than trust the order: the followed chunk must be in the same chain, at a
+	     * higher index (not always the next one: a compressed unit leaves indexes unused); a wrong link corrupts
+	     * the value silently until it is read. */
 	    if (chain == NULL || chain->total_data_length != master_header.total_data_length
-		|| chain->last_chunk_index != master_header.chunk_index + 1)
+		|| master_header.chunk_index >= chain->last_chunk_index)
 	      {
 		return locator_oos_repl_reject ("replicated LOB chunk does not continue the chain applied so far");
 	      }
@@ -8491,6 +8534,10 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       if (!OID_IS_ROOTOID (oid))
 	{
 	  fpcache_remove_by_class (thread_p, oid);
+	  if (scan_cache != NULL)
+	    {
+	      scan_cache->reset_oos_prep ();
+	    }
 	}
     }
   else
@@ -8592,26 +8639,27 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		}
 	    }
 
-	  if (!HEAP_IS_UPDATE_INPLACE (force_in_place))
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+	  if (!HEAP_IS_UPDATE_INPLACE (force_in_place) && !(has_index & LC_FLAG_HAS_UNIQUE_INDEX))
 	    {
-	      LOG_TDES *tdes;
+	      MVCC_REC_HEADER old_rec_header;
+	      OID row_class_oid = *class_oid;
 
-	      tdes = LOG_FIND_CURRENT_TDES (thread_p);
-	      if (!(has_index & LC_FLAG_HAS_UNIQUE_INDEX))
+	      /* class_oid may be the root of a partitioned table, while the row is locked in its partition */
+	      if (pruning_type != DB_NOT_PARTITIONED_CLASS
+		  && heap_get_class_oid (thread_p, oid, &row_class_oid) != S_SUCCESS)
 		{
-		  MVCC_REC_HEADER old_rec_header;
-
-		  or_mvcc_get_header (oldrecdes, &old_rec_header);
-		  if (logtb_find_current_mvccid (thread_p) != old_rec_header.mvcc_ins_id)
-		    {
-#if defined (SERVER_MODE)
-		      /* If not inserted by me, I must have lock. */
-		      assert (lock_has_lock_on_object (oid, class_oid, X_LOCK) > 0);
-#endif /* SERVER_MODE */
-		    }
+		  ASSERT_ERROR_AND_SET (error_code);
+		  goto error;
 		}
+
+	      or_mvcc_get_header (oldrecdes, &old_rec_header);
+	      /* If not inserted by me, I must have lock. */
+	      assert (logtb_find_current_mvccid (thread_p) == old_rec_header.mvcc_ins_id
+		      || lock_has_lock_on_object (oid, &row_class_oid, X_LOCK) > 0);
 	    }
-	  else if (force_in_place == UPDATE_INPLACE_OLD_MVCCID)
+#endif /* SERVER_MODE && !NDEBUG */
+	  if (force_in_place == UPDATE_INPLACE_OLD_MVCCID)
 	    {
 	      MVCC_REC_HEADER old_rec_header, new_rec_header;
 
@@ -8827,7 +8875,8 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
           received.emplace (thread_p);
         }
       error_code = locator_finalize_oos_record (thread_p, class_oid, &recdes, from_copyarea, from_workspace,
-                                               pending, received ? &*received : nullptr, &converted);
+                                               pending, received ? &*received : nullptr, &converted,
+                                               local_scan_cache);
       /* *INDENT-ON* */
       if (error_code != NO_ERROR)
 	{
@@ -9359,6 +9408,10 @@ locator_delete_force_internal (THREAD_ENTRY * thread_p, HFID * hfid, OID * oid, 
       if (!OID_IS_ROOTOID (oid))
 	{
 	  fpcache_remove_by_class (thread_p, oid);
+	  if (scan_cache != NULL)
+	    {
+	      scan_cache->reset_oos_prep ();
+	    }
 	}
     }
   else
@@ -10439,6 +10492,7 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   HFID prev_hfid = HFID_INITIALIZER;
   int has_index;
   bool row_topop_active = false;
+  bool row_skipped;
   LOG_TDES *repl_tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
 
   thread_p->clear_oos_tracking ();
@@ -10523,6 +10577,7 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	  goto exit_on_error;
 	}
 
+      row_skipped = false;
       error_code = locator_repl_get_payload (force_area, obj, &key_bytes, &key_length, &metadata,
 					     &metadata_length, &recdes);
       if (error_code == NO_ERROR)
@@ -10555,6 +10610,7 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	  er_clear ();
 	  serial_repl_skip_missing_row (thread_p, &key_value, &prior_value);
 	  error_code = NO_ERROR;
+	  row_skipped = true;
 	}
       else if (error_code == NO_ERROR)
 	{
@@ -10643,6 +10699,7 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 					      has_prior_value ? &prior_value : NULL, LC_ONEOBJ_IS_SERIAL_ISSUE (obj),
 					      &rebuilt, &apply))
 		      {
+			row_skipped = true;
 			break;	/* not this node's to take; the object counts as applied */
 		      }
 		    if (apply.rebuilt)
@@ -10719,6 +10776,17 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	    }
 
 	  assert (er_errid () != NO_ERROR);
+
+	  /* A deadlock victim must give up its locks. Going on with the next object would make it wait
+	   * again with those locks still held, and the cycle it was chosen to break would never clear.
+	   * Fail the whole call instead so the client aborts the transaction. exit_on_error aborts the row topop,
+	   * then the outer one. */
+	  if (ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()))
+	    {
+	      error_code = er_errid ();
+	      goto exit_on_error;
+	    }
+
 	  locator_repl_add_error_to_copyarea (reply_area, &reply_recdes, obj, &key_value, er_errid (), er_msg ());
 
 	  error_code = NO_ERROR;
@@ -10729,8 +10797,11 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	}
       else if (obj->operation == LC_FLUSH_INSERT_INTERNAL_LOB || !LC_IS_FLUSH_OOS_ITEM (obj->operation))
 	{
-	  /* an internal LOB chunk is not held for the row: its chain may span force calls (OOS_REPL_LOB_CHAIN) */
-	  (void) xtran_server_end_topop (thread_p, LOG_RESULT_TOPOP_ATTACH_TO_OUTER, &oneobj_lsa);
+	  /* A serial row this node does not take counts as applied, but the OOS values sent ahead of it were inserted
+	   * in this row topop: abort it so that they do not stay behind unreferenced. Otherwise the topop is attached:
+	   * an internal LOB chunk is not held for the row, as its chain may span force calls (OOS_REPL_LOB_CHAIN). */
+	  (void) xtran_server_end_topop (thread_p, row_skipped ? LOG_RESULT_TOPOP_ABORT
+					 : LOG_RESULT_TOPOP_ATTACH_TO_OUTER, &oneobj_lsa);
 	  row_topop_active = false;
 	}
       pr_clear_value (&key_value);
@@ -11025,8 +11096,7 @@ xlocator_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, int num_ignor
 	  (void) or_replace_rep_id (&recdes, source_rep_id);
 	}
 
-      if (error_code != NO_ERROR && catcls_Enable
-	  && !OID_IS_ROOTOID (&obj->class_oid) && !oid_is_system_class (&obj->class_oid))
+      if (error_code != NO_ERROR && catcls_Enable && !oid_is_oos_excluded_class (&obj->class_oid))
 	{
 	  (void) heap_oos_begin_insert_publication (thread_p);
 	}
@@ -11594,6 +11664,489 @@ locator_add_or_remove_index_for_moving (THREAD_ENTRY * thread_p, RECDES * recdes
 }
 
 /*
+ * locator_wset_ensure_key_error () - preserve a lower-layer error or set a writeset key-build error
+ *
+ * return: error code
+ */
+static int
+locator_wset_ensure_key_error (const char *detail)
+{
+  int error_code = er_errid ();
+
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_WRITESET_KEY_BUILD_FAILED, 1, detail);
+
+  return ER_HA_WRITESET_KEY_BUILD_FAILED;
+}
+
+static void
+locator_wset_trace_key_source (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const char *operation,
+			       const char *image, LOG_WSET_KIND kind, const OID * table_oid,
+			       const OID * row_oid, const char *constraint_name, const OID * key_class_oid,
+			       const VFID * key_index_vfid)
+{
+  char *table_name = NULL;
+
+  if (!wset_trace_is_enabled (3) || tdes->wset_fallback || tdes->suppress_replication != 0)
+    {
+      return;
+    }
+
+  /* Trace-only metadata lookup must not replace an error already being handled by the DML path. */
+  er_stack_push ();
+  (void) heap_get_class_name (thread_p, table_oid, &table_name);
+  er_stack_pop ();
+
+  wset_trace_key_source (tdes, operation, image, kind, table_oid, row_oid, table_name, constraint_name,
+			 key_class_oid, key_index_vfid);
+  if (table_name != NULL)
+    {
+      free_and_init (table_name);
+    }
+}
+
+/*
+ * locator_wset_resolve_ref_partition () - point a writeset reference key at the partition that holds the key
+ *
+ *   key(in): the foreign-key value, without NULL elements
+ *   ref_oid(in/out): the referenced class on input, the partition that holds the key on output
+ *   ref_btid(in/out): the referenced primary key on input, that partition's primary key on output
+ *
+ * return: NO_ERROR, or an error code on failure
+ *
+ * Note: A foreign key names the partitioned class, but the rows of a partitioned parent are stored in its
+ *       partitions, each with its own primary key B-tree, and the parent's writer collects its write key with
+ *       the partition and that B-tree. The reference key is moved to the partition the key belongs to, the
+ *       same way the foreign key check finds the parent row, so that it meets the parent's write key.
+ *       A class that is not partitioned is left as it is.
+ */
+static int
+locator_wset_resolve_ref_partition (THREAD_ENTRY * thread_p, DB_VALUE * key, OID * ref_oid, BTID * ref_btid)
+{
+  OR_CLASSREP *classrepr;
+  int classrepr_cacheindex = -1;
+  PRUNING_CONTEXT pcontext;
+  HFID part_hfid;
+  int error_code = NO_ERROR;
+
+  classrepr = heap_classrepr_get (thread_p, ref_oid, NULL, NULL_REPRID, &classrepr_cacheindex);
+  if (classrepr == NULL)
+    {
+      return locator_wset_ensure_key_error ("failed to read referenced parent class");
+    }
+
+  if (classrepr->has_partition_info > 0)
+    {
+      partition_init_pruning_context (&pcontext);
+      error_code = partition_load_pruning_context (thread_p, ref_oid, DB_PARTITIONED_CLASS, &pcontext);
+      if (error_code == NO_ERROR && pcontext.partitions != NULL)
+	{
+	  error_code = partition_prune_unique_btid (&pcontext, key, ref_oid, &part_hfid, ref_btid);
+	}
+      partition_clear_pruning_context (&pcontext);
+    }
+
+  heap_classrepr_free_and_init (classrepr, &classrepr_cacheindex);
+
+  return error_code;
+}
+
+/*
+ * locator_wset_collect_fk_ref () - collect a writeset reference key for a foreign-key index
+ *
+ *   tdes(in/out): current transaction descriptor
+ *   index(in): the index being maintained (only BTREE_FOREIGN_KEY indexes are handled)
+ *   key(in/out): the row's foreign-key value, already read from the row for this index; a borrowed domain is
+ *                restored before returning
+ *   key_domain(in): domain to borrow when a composite key has none
+ *   inst_oid(in): the row's OID
+ *
+ * return: NO_ERROR, or an error code on failure
+ *
+ * Note: Orders this transaction behind the parent row that owns the referenced primary key by
+ *       reproducing the parent's write hash from the child's foreign-key value, packed in the parent
+ *       primary-key domain. A NULL foreign key has no parent reference and is skipped, and so is a key that no
+ *       partition of a partitioned parent can hold: no parent row can own it, and the foreign key check fails
+ *       the statement.
+ *       Every failure is returned to locator_collect_wset_key, which decides whether the DML fails or the
+ *       transaction is replicated in commit order; a key is never silently omitted.
+ */
+static int
+locator_wset_collect_fk_ref (THREAD_ENTRY * thread_p, LOG_TDES * tdes, OR_INDEX * index, DB_VALUE * key,
+			     TP_DOMAIN * key_domain, OID * inst_oid, const OID * table_oid, const char *operation,
+			     const char *image)
+{
+  TP_DOMAIN *parent_pk_domain;
+  OID ref_oid;
+  BTID ref_btid;
+  bool has_null;
+  bool lend_domain;
+  int error_code;
+
+  assert (index != NULL);
+  assert (index->fk != NULL);
+  assert (tdes != NULL);
+  assert (key != NULL);
+
+  if (tdes->wset_fallback || tdes->suppress_replication != 0)
+    {
+      return NO_ERROR;
+    }
+
+  parent_pk_domain = btree_read_key_type (thread_p, &index->fk->ref_class_pk_btid);
+  if (parent_pk_domain == NULL)
+    {
+      return locator_wset_ensure_key_error ("failed to read referenced parent key domain");
+    }
+
+  /* a composite key comes without a domain; reading its elements needs one */
+  lend_domain = DB_VALUE_DOMAIN_TYPE (key) == DB_TYPE_MIDXKEY && key->data.midxkey.domain == NULL;
+  if (lend_domain)
+    {
+      if (key_domain == NULL)
+	{
+	  return locator_wset_ensure_key_error ("failed to read composite foreign key domain");
+	}
+      key->data.midxkey.domain = key_domain;
+    }
+
+  COPY_OID (&ref_oid, &index->fk->ref_class_oid);
+  BTID_COPY (&ref_btid, &index->fk->ref_class_pk_btid);
+
+  /* a key with a NULL element references no parent row, and wset_add_ref_key skips it */
+  if (index->n_atts > 1)
+    {
+      has_null = btree_multicol_key_has_null (key);
+    }
+  else
+    {
+      has_null = DB_IS_NULL (key);
+    }
+
+  if (!has_null)
+    {
+      error_code = locator_wset_resolve_ref_partition (thread_p, key, &ref_oid, &ref_btid);
+      if (error_code != NO_ERROR)
+	{
+	  goto end;
+	}
+
+      /* no partition of the parent holds this key */
+      if (OID_ISNULL (&ref_oid))
+	{
+	  goto end;
+	}
+    }
+
+  locator_wset_trace_key_source (thread_p, tdes, operation, image, LOG_WSET_KIND_REF, table_oid, inst_oid,
+				 index->fk->fkname, &ref_oid, &ref_btid.vfid);
+  error_code = wset_add_ref_key (tdes, &ref_oid, &ref_btid.vfid, key, parent_pk_domain);
+
+end:
+  if (lend_domain)
+    {
+      key->data.midxkey.domain = NULL;
+    }
+
+  return error_code;
+}
+
+/*
+ * locator_should_collect_wset () - whether this DML needs writeset collection
+ *
+ * return: true for replicated DML originating outside the log applier
+ */
+static bool
+locator_should_collect_wset (THREAD_ENTRY * thread_p, bool need_replication)
+{
+  return need_replication && !LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication ();
+}
+
+/*
+ * locator_collect_wset_key_internal () - collect one row image's WRITE or foreign-key REF key
+ *
+ * return: NO_ERROR, or an error code on failure
+ *
+ *   tdes(in/out): transaction descriptor collecting the keys
+ *   attrinfo(in): attribute info identifying the class and its indexes
+ *   btid_index(in): index position in attrinfo's class representation
+ *   inst_oid(in): row identifier
+ *   key(in/out): the row image's key for this index, already extracted; a borrowed domain is restored before
+ *                returning
+ *   key_domain(in): domain to borrow when a composite key has none
+ *   operation(in): INSERT, DELETE or UPDATE, for tracing
+ *   image(in): OLD or NEW, for tracing
+ *
+ * Note: Foreign keys retain their parent-domain conversion and partition resolution in
+ *       locator_wset_collect_fk_ref. WRITE keys are hashed with their existing domain, or borrow key_domain
+ *       only for this call. Errors are returned to locator_collect_wset_key.
+ */
+static int
+locator_collect_wset_key_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, HEAP_CACHE_ATTRINFO * attrinfo,
+				   int btid_index, OID * inst_oid, DB_VALUE * key, TP_DOMAIN * key_domain,
+				   const char *operation, const char *image)
+{
+  OR_INDEX *index;
+  bool lend_domain;
+  int error_code;
+
+  assert (attrinfo != NULL);
+  assert (attrinfo->last_classrepr != NULL);
+  assert (btid_index >= 0 && btid_index < attrinfo->last_classrepr->n_indexes);
+
+  index = &attrinfo->last_classrepr->indexes[btid_index];
+  if (index->type != BTREE_PRIMARY_KEY && index->type != BTREE_UNIQUE
+      && index->type != BTREE_REVERSE_UNIQUE && index->type != BTREE_FOREIGN_KEY)
+    {
+      return NO_ERROR;
+    }
+
+  assert (key != NULL);
+  if (index->type == BTREE_FOREIGN_KEY)
+    {
+      return locator_wset_collect_fk_ref (thread_p, tdes, index, key, key_domain, inst_oid, &attrinfo->class_oid,
+					  operation, image);
+    }
+
+  /* A NULL unique key, or a composite one with every column NULL, is not stored in the B-tree and cannot conflict
+   * with another row (the same test as the unique check), so it orders nothing. A PRIMARY KEY is never NULL. */
+  if (db_value_is_null (key) || btree_multicol_key_is_null (key))
+    {
+      return NO_ERROR;
+    }
+
+  lend_domain = DB_VALUE_DOMAIN_TYPE (key) == DB_TYPE_MIDXKEY && key->data.midxkey.domain == NULL;
+  if (lend_domain)
+    {
+      if (key_domain == NULL)
+	{
+	  return locator_wset_ensure_key_error ("failed to read composite unique key domain");
+	}
+      key->data.midxkey.domain = key_domain;
+    }
+
+  locator_wset_trace_key_source (thread_p, tdes, operation, image, LOG_WSET_KIND_WRITE, &attrinfo->class_oid,
+				 inst_oid, index->btname, &attrinfo->class_oid, &index->btid.vfid);
+  error_code = wset_add_write_key (tdes, &attrinfo->class_oid, &index->btid.vfid, key);
+  if (lend_domain)
+    {
+      key->data.midxkey.domain = NULL;
+    }
+
+  return error_code;
+}
+
+/*
+ * locator_wset_fall_back_on_key_error () - replicate the transaction in commit order when a writeset key could not
+ *                                          be collected for want of memory or a key image
+ *
+ * return: NO_ERROR when the transaction falls back, otherwise error_code
+ *
+ *   tdes(in/out): the transaction collecting the key
+ *   error_code(in): the collection's result
+ *   operation(in), image(in): the DML and row image, for the log
+ *
+ * Note: The writeset only orders replication, so a key that is missing because memory ran out or its image could
+ *       not be built (ER_HA_WRITESET_KEY_BUILD_FAILED) does not fail the DML: the transaction drops its keys and is
+ *       replicated in commit order, as for a NaN key or the per-transaction key limit. Any other error (an
+ *       interrupt, a page that cannot be read, a lock or a timeout) also fails the statement on its own, so it is
+ *       returned.
+ */
+static int
+locator_wset_fall_back_on_key_error (LOG_TDES * tdes, int error_code, const char *operation, const char *image)
+{
+  if (error_code != ER_OUT_OF_VIRTUAL_MEMORY && error_code != ER_HA_WRITESET_KEY_BUILD_FAILED)
+    {
+      return error_code;
+    }
+
+  er_log_debug (ARG_FILE_LINE, "writeset key of %s (%s) not collected, error %d: commit order\n", operation, image,
+		error_code);
+  er_clear ();
+  wset_switch_to_commit_order (tdes, WSET_FALLBACK_KEY_UNAVAILABLE);
+
+  return NO_ERROR;
+}
+
+/*
+ * locator_collect_wset_key () - collect one row image's WRITE or foreign-key REF key
+ *
+ * return: NO_ERROR, or an error code on failure
+ *
+ *   need_replication(in): whether this DML needs replication (false for schema objects)
+ *   (other arguments as in locator_collect_wset_key_internal)
+ *
+ * Note: A key that cannot be collected for want of memory or a key image sends the transaction to commit order
+ *       instead of failing the DML (locator_wset_fall_back_on_key_error).
+ */
+static int
+locator_collect_wset_key (THREAD_ENTRY * thread_p, bool need_replication, HEAP_CACHE_ATTRINFO * attrinfo,
+			  int btid_index, OID * inst_oid, DB_VALUE * key, TP_DOMAIN * key_domain, const char *operation,
+			  const char *image)
+{
+  LOG_TDES *tdes;
+  int error_code;
+
+  if (!locator_should_collect_wset (thread_p, need_replication))
+    {
+      return NO_ERROR;
+    }
+
+  tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  assert (tdes != NULL);
+
+  error_code = locator_collect_wset_key_internal (thread_p, tdes, attrinfo, btid_index, inst_oid, key, key_domain,
+						  operation, image);
+  if (error_code == NO_ERROR)
+    {
+      return NO_ERROR;
+    }
+
+  return locator_wset_fall_back_on_key_error (tdes, error_code, operation, image);
+}
+
+/*
+ * locator_wset_same_key_image () - whether the old and the new key of an UPDATE are the same value, byte for byte
+ *
+ * return: true when they are; false when they differ or this cannot tell cheaply
+ *
+ *   old_key(in): the old row image's key for one index
+ *   new_key(in): the new row image's key for the same index
+ *
+ * Note: Not a collation compare: two strings the index takes as equal but stored with other bytes are not the
+ *       same image. A composite key is the same image when its buffer, domain and column count are; a string
+ *       when its type, codeset, collation, precision and bytes are; an integer when its value is. Any other
+ *       type answers false. A false answer only costs the hashing it would save, so the check stays cheap: the
+ *       sizes are compared before the bytes.
+ */
+static bool
+locator_wset_same_key_image (const DB_VALUE * old_key, const DB_VALUE * new_key)
+{
+  DB_TYPE type = DB_VALUE_DOMAIN_TYPE (old_key);
+
+  if (type != DB_VALUE_DOMAIN_TYPE (new_key) || DB_IS_NULL (old_key) || DB_IS_NULL (new_key))
+    {
+      return false;
+    }
+
+  switch (type)
+    {
+    case DB_TYPE_MIDXKEY:
+      {
+	const DB_MIDXKEY *old_midxkey = &old_key->data.midxkey;
+	const DB_MIDXKEY *new_midxkey = &new_key->data.midxkey;
+
+	return (old_midxkey->size == new_midxkey->size && old_midxkey->ncolumns == new_midxkey->ncolumns
+		&& old_midxkey->domain == new_midxkey->domain
+		&& old_midxkey->min_max_val.position == new_midxkey->min_max_val.position
+		&& old_midxkey->min_max_val.type == new_midxkey->min_max_val.type
+		&& old_midxkey->buf != NULL && new_midxkey->buf != NULL
+		&& memcmp (old_midxkey->buf, new_midxkey->buf, (size_t) old_midxkey->size) == 0);
+      }
+
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+      {
+	int size = db_get_string_size (old_key);
+	const char *old_str;
+	const char *new_str;
+
+	if (size != db_get_string_size (new_key) || db_get_string_codeset (old_key) != db_get_string_codeset (new_key)
+	    || db_get_string_collation (old_key) != db_get_string_collation (new_key)
+	    || db_value_precision (old_key) != db_value_precision (new_key))
+	  {
+	    return false;
+	  }
+	old_str = db_get_string (old_key);
+	new_str = db_get_string (new_key);
+
+	return (old_str != NULL && new_str != NULL && memcmp (old_str, new_str, (size_t) size) == 0);
+      }
+
+    case DB_TYPE_INTEGER:
+      return db_get_int (old_key) == db_get_int (new_key);
+
+    case DB_TYPE_SMALLINT:
+      return db_get_short (old_key) == db_get_short (new_key);
+
+    case DB_TYPE_BIGINT:
+      return db_get_bigint (old_key) == db_get_bigint (new_key);
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * locator_collect_wset_update_keys () - collect the writeset keys of an UPDATE's old and new row images for one
+ *                                      index
+ *
+ * return: NO_ERROR, or an error code on failure
+ *
+ *   need_replication(in): whether this DML needs replication (false for schema objects)
+ *   old_attrinfo(in): attribute info of the old row image
+ *   new_attrinfo(in): attribute info of the new row image
+ *   btid_index(in): index position in the class representation
+ *   inst_oid(in): row identifier
+ *   old_key(in/out): the old row image's key for this index
+ *   new_key(in/out): the new row image's key for this index
+ *   key_domain(in): domain to borrow when a composite key has none
+ *
+ * Note: Both images are collected even when the key did not change, as the dependency check expects. When the
+ *       two keys are the same bytes (locator_wset_same_key_image) and the index is the same, collecting the new
+ *       image would hash the same value of the same index again and append the same entries (WRITE, or the REF
+ *       of a foreign key, the same partition of the same parent), with nothing logged in between: the entries the
+ *       old image appended are appended again instead (wset_repeat_keys), which keeps the writeset as it was
+ *       without hashing the key twice. A writeset trace at level 2 or more, which prints each collected key and
+ *       its source, collects the new image as before.
+ */
+static int
+locator_collect_wset_update_keys (THREAD_ENTRY * thread_p, bool need_replication, HEAP_CACHE_ATTRINFO * old_attrinfo,
+				  HEAP_CACHE_ATTRINFO * new_attrinfo, int btid_index, OID * inst_oid,
+				  DB_VALUE * old_key, DB_VALUE * new_key, TP_DOMAIN * key_domain)
+{
+  LOG_TDES *tdes;
+  size_t key_begin;
+  int error_code;
+
+  if (!locator_should_collect_wset (thread_p, need_replication))
+    {
+      return NO_ERROR;
+    }
+
+  tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  assert (tdes != NULL);
+
+  key_begin = tdes->wset_entries.size ();
+  error_code = locator_collect_wset_key (thread_p, need_replication, old_attrinfo, btid_index, inst_oid, old_key,
+					 key_domain, "UPDATE", "OLD");
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  if (!tdes->wset_fallback && !wset_trace_is_enabled (2) && locator_wset_same_key_image (old_key, new_key)
+      && BTID_IS_EQUAL (&old_attrinfo->last_classrepr->indexes[btid_index].btid,
+			&new_attrinfo->last_classrepr->indexes[btid_index].btid))
+    {
+      error_code = wset_repeat_keys (tdes, key_begin);
+      if (error_code == NO_ERROR)
+	{
+	  return NO_ERROR;
+	}
+
+      return locator_wset_fall_back_on_key_error (tdes, error_code, "UPDATE", "NEW");
+    }
+
+  return locator_collect_wset_key (thread_p, need_replication, new_attrinfo, btid_index, inst_oid, new_key,
+				   key_domain, "UPDATE", "NEW");
+}
+
+/*
  * locator_add_or_remove_index_internal () - helper function for
  *                                     locator_add_or_remove_index () and
  *                                     locator_add_or_remove_index_for_moving ()
@@ -11629,6 +12182,8 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
   BTID btid;
   DB_VALUE *key_dbvalue, *key_ins_del = NULL;
   DB_VALUE dbvalue;
+  TP_DOMAIN *key_domain = NULL;
+  bool collect_wset;
   int unique_pk;
   btree_unique_stats *unique_stat_info;
   HEAP_IDX_ELEMENTS_INFO idx_info;
@@ -11739,9 +12294,11 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
        *  Generate a B-tree key contained in a DB_VALUE and return a
        *  pointer to it.
        */
+      collect_wset = locator_should_collect_wset (thread_p, datayn && need_replication);
+      key_domain = NULL;
       key_dbvalue =
 	heap_attrvalue_get_key (thread_p, i, &index_attrinfo, recdes, &btid, &dbvalue, aligned_buf,
-				(func_preds ? &func_preds[i] : NULL), NULL);
+				(func_preds ? &func_preds[i] : NULL), collect_wset ? &key_domain : NULL);
       if (key_dbvalue == NULL)
 	{
 	  error_code = ER_FAILED;
@@ -11780,6 +12337,16 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
 	  else if (index->type == BTREE_PRIMARY_KEY)
 	    {
 	      unique_pk = BTREE_CONSTRAINT_UNIQUE | BTREE_CONSTRAINT_PRIMARY_KEY;
+	    }
+
+	  /* recdes is the new row image for INSERT and the pre-delete row image for DELETE, so
+	   * key_dbvalue is already the corresponding new or old index key. */
+	  error_code = locator_collect_wset_key (thread_p, datayn && need_replication, &index_attrinfo, i,
+						 inst_oid, key_dbvalue, key_domain,
+						 is_insert ? "INSERT" : "DELETE", is_insert ? "NEW" : "OLD");
+	  if (error_code != NO_ERROR)
+	    {
+	      goto error;
 	    }
 
 	  if (is_insert)
@@ -12121,6 +12688,150 @@ end:
 }
 
 /*
+ * locator_find_replication_key_index () - find the index whose key identifies a row of the class in the replication log
+ *
+ * return: NO_ERROR or error code
+ *   rk_index(out): its position in the representation, or -1 when the change of the row is not replicated
+ */
+static int
+locator_find_replication_key_index (THREAD_ENTRY * thread_p, const OID * class_oid, OR_CLASSREP * classrep,
+				    const REPL_INFO * repl_info, int *rk_index)
+{
+  bool repl_on = false;
+  int i, error_code;
+
+  *rk_index = -1;
+  if (repl_info == NULL || !locator_should_collect_wset (thread_p, repl_info->need_replication))
+    {
+      return NO_ERROR;
+    }
+
+  for (i = 0; i < classrep->n_indexes; i++)
+    {
+      if (or_is_replication_candidate_key (&classrep->indexes[i]))
+	{
+	  /* A class-record fetch failure here can carry a real error such as ER_INTERRUPTED
+	   * (e.g. the transaction was killed); propagate it instead of dropping it. */
+	  error_code = heap_get_class_repl_on (thread_p, class_oid, &repl_on);
+	  if (error_code == NO_ERROR && repl_on)
+	    {
+	      *rk_index = i;
+	    }
+	  return error_code;
+	}
+    }
+  return NO_ERROR;
+}
+
+/*
+ * locator_repl_log_update () - write the replication records of an updated row
+ *
+ * return: NO_ERROR or error code
+ *   new_attrinfo(in): index values of the new row, or NULL when the UPDATE changes no key: the key of the old row is
+ *		       then the key of both rows, and old_attrinfo holds no values yet
+ *   rk_index(in): what locator_find_replication_key_index () found
+ *   old_key(in): replication key of the old row if the caller has it, or NULL
+ */
+static int
+locator_repl_log_update (THREAD_ENTRY * thread_p, OID * class_oid, OID * oid, RECDES * old_recdes, RECDES * new_recdes,
+			 HEAP_CACHE_ATTRINFO * old_attrinfo, HEAP_CACHE_ATTRINFO * new_attrinfo, int rk_index,
+			 DB_VALUE * old_key, REPL_INFO * repl_info)
+{
+  OR_INDEX *index;
+  DB_VALUE old_dbvalue, new_dbvalue, *new_key;
+  char oldbuf[DBVAL_BUFSIZE + MAX_ALIGNMENT], newbuf[DBVAL_BUFSIZE + MAX_ALIGNMENT];
+  TP_DOMAIN *key_domain = NULL;
+  BTID btid;
+  bool collect_old_key = (old_key == NULL);	/* the loop did not take the key, nor its writeset key */
+  int error_code = NO_ERROR;
+
+  if (rk_index == -1)
+    {
+      /* A foreign key action must not take the LSA of this update as the target of its own record. */
+      LSA_SET_NULL (&LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p))->repl_insert_lsa);
+      if (repl_info != NULL)
+	{
+	  repl_info->need_replication = false;
+	}
+      return NO_ERROR;
+    }
+
+  index = &old_attrinfo->last_classrepr->indexes[rk_index];
+  db_make_null (&old_dbvalue);
+  db_make_null (&new_dbvalue);
+
+  if (old_key == NULL)
+    {
+      /* a key of several columns is read from the record */
+      if (new_attrinfo == NULL && index->n_atts == 1)
+	{
+	  error_code = heap_attrinfo_read_dbvalues (thread_p, oid, old_recdes, old_attrinfo);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	}
+      old_key =
+	heap_attrvalue_get_key (thread_p, rk_index, old_attrinfo, old_recdes, &btid, &old_dbvalue,
+				PTR_ALIGN (oldbuf, MAX_ALIGNMENT), NULL, &key_domain);
+      if (old_key == NULL)
+	{
+	  return ER_FAILED;
+	}
+      if (DB_VALUE_DOMAIN_TYPE (old_key) == DB_TYPE_MIDXKEY)
+	{
+	  /* the asc/desc properties in a midxkey of the log applier may be inaccurate: give it the index's domain */
+	  old_key->data.midxkey.domain = key_domain;
+	}
+    }
+
+  if (heap_recdes_contains_oos (new_recdes))
+    {
+      new_key = old_key;
+      if (new_attrinfo != NULL)
+	{
+	  key_domain = NULL;
+	  new_key =
+	    heap_attrvalue_get_key (thread_p, rk_index, new_attrinfo, new_recdes, &btid, &new_dbvalue,
+				    PTR_ALIGN (newbuf, MAX_ALIGNMENT), NULL, &key_domain);
+	  if (new_key == NULL)
+	    {
+	      error_code = ER_FAILED;
+	      goto end;
+	    }
+	  if (DB_VALUE_DOMAIN_TYPE (new_key) == DB_TYPE_MIDXKEY)
+	    {
+	      /* without its domain, or_pack_mem_value () packs no key */
+	      new_key->data.midxkey.domain = key_domain;
+	    }
+	}
+      error_code = locator_repl_log_oos_inserts (thread_p, class_oid, new_key, index);
+      if (error_code != NO_ERROR)
+	{
+	  goto end;
+	}
+    }
+
+  error_code =
+    repl_log_insert (thread_p, class_oid, oid, LOG_REPLICATION_DATA, RVREPL_DATA_UPDATE, old_key, index,
+		     (REPL_INFO_TYPE) repl_info->repl_info_type);
+  if (error_code == NO_ERROR && collect_old_key)
+    {
+      /* The loop did not take the replication key: the UPDATE changes none of its columns, so the old key is the key
+       * of both rows. It also orders the other keys that the UPDATE leaves alone, since every change that gives them
+       * to the row or takes them from it collects this key too. */
+      error_code =
+	locator_collect_wset_key (thread_p, repl_info->need_replication, old_attrinfo, rk_index, oid, old_key,
+				  key_domain, "UPDATE", "OLD");
+    }
+
+end:
+  pr_clear_value (&new_dbvalue);
+  pr_clear_value (&old_dbvalue);
+  return error_code;
+}
+
+/*
  * locator_update_index () - Update index entries
  *
  * return: NO_ERROR if all OK, ER_ status otherwise
@@ -12155,8 +12866,8 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   bool new_isnull, old_isnull;
   const PR_TYPE *pr_type;
   OR_INDEX *index = NULL;
-  int i, j, k, num_btids, old_num_btids, unique_pk;
-  bool found_btid = true;
+  int i, num_btids, old_num_btids, unique_pk;
+  bool found_btid;
   btree_unique_stats *unique_stat_info;
   HEAP_IDX_ELEMENTS_INFO new_idx_info;
   HEAP_IDX_ELEMENTS_INFO old_idx_info;
@@ -12222,6 +12933,38 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
       return ER_FAILED;
     }
   new_attrinfo = &space_attrinfo[0];
+
+  if (new_num_found > 0)
+    {
+      bool may_change_index = locator_update_may_change_index (new_attrinfo->last_classrepr, att_id, n_att_id);
+
+      if (!may_change_index && !log_does_allow_replication ())
+	{
+	  if (repl_info != NULL)
+	    {
+	      repl_info->need_replication = false;
+	    }
+	  heap_attrinfo_end (thread_p, new_attrinfo);
+	  return NO_ERROR;
+	}
+
+      error_code =
+	locator_find_replication_key_index (thread_p, class_oid, new_attrinfo->last_classrepr, repl_info,
+					    &rk_btid_index);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+      if (!may_change_index)
+	{
+	  /* only the replication record needs a key, and the old row has it */
+	  error_code =
+	    locator_repl_log_update (thread_p, class_oid, oid, old_recdes, new_recdes, new_attrinfo, NULL,
+				     rk_btid_index, NULL, repl_info);
+	  heap_attrinfo_end (thread_p, new_attrinfo);
+	  return error_code;
+	}
+    }
 
   old_num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &space_attrinfo[1], &old_idx_info);
   old_num_btids = old_idx_info.num_btids;
@@ -12298,52 +13041,11 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   for (i = 0; i < num_btids; i++)
     {
       index = &(new_attrinfo->last_classrepr->indexes[i]);
-      /* the check below sets found_btid only for some indexes: start every index from true */
-      found_btid = true;
-      /* TODO: The replication condition is checked here inside the loop, but the actual
-       *       replication log is generated after the loop. This split is worth cleaning up
-       *       in a future refactoring. */
-      if (rk_btid_index == -1 && repl_info != NULL && repl_info->need_replication == true
-	  && !LOG_CHECK_LOG_APPLIER (thread_p) && or_is_replication_candidate_key (index)
-	  && log_does_allow_replication () == true)
+      /* an index with none of the updated attributes keeps its key, but the row may enter or leave its filter */
+      found_btid = locator_index_has_attr (index, att_id, n_att_id);
+      if (!found_btid && index->filter_predicate == NULL)
 	{
-	  bool repl_on = false;
-
-	  /* A class-record fetch failure here can carry a real error such as ER_INTERRUPTED
-	   * (e.g. the transaction was killed); propagate it instead of dropping it. */
-	  error_code = heap_get_class_repl_on (thread_p, class_oid, &repl_on);
-	  if (error_code != NO_ERROR)
-	    {
-	      goto error;
-	    }
-	  if (repl_on)
-	    {
-	      rk_btid_index = i;
-	    }
-	}
-
-      /* check for specified update attributes */
-      if ((att_id != NULL) && ((use_mvcc == false) || (index->type == BTREE_PRIMARY_KEY && index->fk != NULL)))
-	{
-	  found_btid = false;	/* guess as not found */
-
-	  for (j = 0; j < n_att_id && !found_btid; j++)
-	    {
-	      for (k = 0; k < index->n_atts && !found_btid; k++)
-		{
-		  if (att_id[j] == (ATTR_ID) (index->atts[k]->id))
-		    {		/* the index key_type has updated attr */
-		      found_btid = true;
-		    }
-		}
-	    }
-
-	  /* in MVCC, in case of BTREE_PRIMARY_KEY having FK need to update PK index but skip foreign key restrictions
-	   * checking */
-	  if (!found_btid && !index->filter_predicate && (index->type != BTREE_PRIMARY_KEY || index->fk == NULL))
-	    {
-	      continue;		/* skip and go ahead */
-	    }
+	  continue;
 	}
 
       do_delete_only = false;
@@ -12477,6 +13179,24 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	    }
 	}
 
+      unique_pk = 0;
+      if (index->type == BTREE_UNIQUE || index->type == BTREE_REVERSE_UNIQUE)
+	{
+	  unique_pk = BTREE_CONSTRAINT_UNIQUE;
+	}
+      else if (index->type == BTREE_PRIMARY_KEY)
+	{
+	  unique_pk = BTREE_CONSTRAINT_UNIQUE | BTREE_CONSTRAINT_PRIMARY_KEY;
+	}
+
+      /* Collect both old and new keys without relying on UPDATE key-comparison equivalence. */
+      error_code = locator_collect_wset_update_keys (thread_p, repl_info != NULL && repl_info->need_replication,
+						     old_attrinfo, new_attrinfo, i, oid, old_key, new_key, key_domain);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
 #if defined(ENABLE_SYSTEMTAP)
       CUBRID_IDX_UPDATE_START (classname, index->btname);
       is_started = true;
@@ -12608,9 +13328,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	  CUBRID_IDX_UPDATE_END (classname, index->btname, 0);
 #endif /* ENABLE_SYSTEMTAP */
 
-	  /* In MVCC need to check for specified update attributes */
-	  if (!locator_Dont_check_foreign_key && !same_key && index->type == BTREE_PRIMARY_KEY && index->fk
-	      && found_btid)
+	  if (!locator_Dont_check_foreign_key && !same_key && index->type == BTREE_PRIMARY_KEY && index->fk)
 	    {
 	      assert (do_insert_only == false && do_delete_only == false);
 
@@ -12688,108 +13406,18 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	}
     }
 
-  if (rk_btid_index != -1)
+  error_code =
+    locator_repl_log_update (thread_p, class_oid, oid, old_recdes, new_recdes, old_attrinfo, new_attrinfo,
+			     rk_btid_index, repl_old_key, repl_info);
+  if (error_code != NO_ERROR)
     {
-      assert (repl_info != NULL);
-
-      if (repl_old_key == NULL)
-	{
-	  key_domain = NULL;
-	  repl_old_key =
-	    heap_attrvalue_get_key (thread_p, rk_btid_index, old_attrinfo, old_recdes, &old_btid, &old_dbvalue,
-				    aligned_oldbuf, NULL, &key_domain);
-	  if (repl_old_key == NULL)
-	    {
-	      error_code = ER_FAILED;
-	      goto error;
-	    }
-
-	  old_isnull = db_value_is_null (repl_old_key);
-	  pr_type = pr_type_from_id (DB_VALUE_DOMAIN_TYPE (repl_old_key));
-	  if (pr_type == NULL)
-	    {
-	      error_code = ER_FAILED;
-	      goto error;
-	    }
-
-	  if (pr_type->id == DB_TYPE_MIDXKEY)
-	    {
-	      /*
-	       * The asc/desc properties in midxkey from log_applier may be
-	       * inaccurate. therefore, we should use btree header's domain
-	       * while processing btree search request from log_applier.
-	       */
-	      repl_old_key->data.midxkey.domain = key_domain;
-	    }
-	}
-
-      /* insert oos replication log */
-      if (heap_recdes_contains_oos (new_recdes))
-	{
-	  /* The loop above leaves new_key at the key of the last index it visited, not necessarily the RK. A MIDXKEY
-	   * needs its domain: without one, or_pack_mem_value () packs no key. */
-	  db_make_null (&new_dbvalue);
-	  key_domain = NULL;
-	  new_key =
-	    heap_attrvalue_get_key (thread_p, rk_btid_index, new_attrinfo, new_recdes, &new_btid, &new_dbvalue,
-				    aligned_newbuf, NULL, &key_domain);
-	  if (new_key == NULL)
-	    {
-	      error_code = ER_FAILED;
-	      goto error;
-	    }
-	  if (DB_VALUE_DOMAIN_TYPE (new_key) == DB_TYPE_MIDXKEY)
-	    {
-	      new_key->data.midxkey.domain = key_domain;
-	    }
-
-	  error_code =
-	    locator_repl_log_oos_inserts (thread_p, class_oid, new_key,
-					  &new_attrinfo->last_classrepr->indexes[rk_btid_index]);
-	  if (error_code != NO_ERROR)
-	    {
-	      goto error;
-	    }
-
-	  if (new_key == &new_dbvalue)
-	    {
-	      pr_clear_value (&new_dbvalue);
-	      new_key = NULL;
-	    }
-	}
-
-      error_code =
-	repl_log_insert (thread_p, class_oid, oid, LOG_REPLICATION_DATA, RVREPL_DATA_UPDATE, repl_old_key,
-			 &new_attrinfo->last_classrepr->indexes[rk_btid_index],
-			 (REPL_INFO_TYPE) repl_info->repl_info_type);
-
-      if (free_old_key)
-	{
-	  pr_free_ext_value (repl_old_key);
-	  repl_old_key = NULL;
-	  free_old_key = false;
-	}
-      else if (repl_old_key == &old_dbvalue)
-	{
-	  pr_clear_value (&old_dbvalue);
-	}
+      goto error;
     }
-  else
+  if (free_old_key)
     {
-      /*
-       * clear repl_insert_lsa to make sure that FK action
-       * does not overwrite the original update's target lsa.
-       */
-      tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-      tdes = LOG_FIND_TDES (tran_index);
-
-      LSA_SET_NULL (&tdes->repl_insert_lsa);
-
-      /* No need to replicate this record since there is no primary key */
-      if (repl_info != NULL)
-	{
-	  repl_info->need_replication = false;
-	}
+      pr_free_ext_value (repl_old_key);
+      repl_old_key = NULL;
+      free_old_key = false;
     }
 
   heap_attrinfo_end (thread_p, new_attrinfo);
@@ -13776,7 +14404,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 {
   DISK_ISVALID isvalid = DISK_VALID, isallvalid = DISK_VALID;
   OID inst_oid, *p_inst_oid = &inst_oid;
-  RECDES peek = RECDES_INITIALIZER, *p_peek = &peek;
+  RECDES record = RECDES_INITIALIZER, *p_record = &record;
   SCAN_CODE scan;
   HEAP_SCANCACHE *scan_cache = NULL;
   BTREE_CHECKSCAN bt_checkscan;
@@ -13901,7 +14529,9 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
       inst_oid.pageid = NULL_PAGEID;
       inst_oid.slotid = NULL_SLOTID;
 
-      while ((scan = heap_next (thread_p, hfid, class_oid, &inst_oid, &peek, &scan_cache[j], PEEK,
+      /* the filter, the values and the key read the record in turn, and fetching an old representation for one may
+       * let the page go (CBRD-29127): a copy */
+      while ((scan = heap_next (thread_p, hfid, class_oid, &inst_oid, &record, &scan_cache[j], COPY,
 				HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
 	{
 	  num_heap_oids++;
@@ -13909,7 +14539,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 	  if (index->filter_predicate)
 	    {
 	      if (locator_eval_filter_predicate
-		  (thread_p, btid, index->filter_predicate, class_oid, &p_inst_oid, 1, &p_peek, &ev_res) != NO_ERROR)
+		  (thread_p, btid, index->filter_predicate, class_oid, &p_inst_oid, 1, &p_record, &ev_res) != NO_ERROR)
 		{
 		  goto error;
 		}
@@ -13920,10 +14550,10 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 	    }
 
 	  /* Make sure that the index entry exists */
-	  if ((heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &peek, &attr_info) != NO_ERROR)
+	  if ((heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &record, &attr_info) != NO_ERROR)
 	      ||
 	      ((key =
-		heap_attrvalue_get_key (thread_p, index_id, &attr_info, &peek, btid, &dbvalue, aligned_buf, NULL,
+		heap_attrvalue_get_key (thread_p, index_id, &attr_info, &record, btid, &dbvalue, aligned_buf, NULL,
 					NULL)) == NULL))
 	    {
 	      if (isallvalid != DISK_INVALID)
@@ -16717,6 +17347,8 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
   OID cls_oid;
   LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
   MVCCID threshold_mvccid = MVCCID_NULL;
+  MVCC_REC_HEADER mvcc_rec_header;
+  bool insert_index_keys;
 
   assert (tdes != NULL);
 
@@ -16875,6 +17507,20 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
 		  goto exit;
 		}
 
+	      if (or_mvcc_get_header (&recdes, &mvcc_rec_header) != NO_ERROR)
+		{
+		  error = ER_FAILED;
+		  goto exit;
+		}
+	      /* A deleted version is copied with its delete MVCCID but gets no index key. The insert would add a live
+	       * key, and no delete log on the new partition lets vacuum remove it: scans would return the deleted row,
+	       * and the key would outlive the heap record once vacuum removes it. The same DELID test makes the heap
+	       * insert log the record with RVHF_MVCC_REDISTRIBUTE (is_redistribute_insert_with_delid).
+	       * One snapshot still sees such a row: a REPEATABLE READ snapshot of the redistributing transaction taken
+	       * before the delete committed. Until that transaction ends, its heap scans return the row and its index
+	       * scans do not. Other snapshots, and every snapshot after it commits, agree. */
+	      insert_index_keys = !MVCC_IS_HEADER_DELID_VALID (&mvcc_rec_header);
+
 	      /* *INDENT-OFF* */
               heap_pending_record prepared (thread_p);
 	      if (heap_oos_begin_insert_publication (thread_p) != S_SUCCESS)
@@ -16897,9 +17543,10 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
 	      /* make sure that pruning does not change the given class OID */
 	      COPY_OID (&cls_oid, class_oid);
 	      error =
-		locator_insert_force (thread_p, &class_hfid, &cls_oid, &oid, write_record, true, SINGLE_ROW_INSERT,
-				      &parent_scan_cache, &force_count, DB_PARTITIONED_CLASS, &pcontext, NULL,
-				      UPDATE_INPLACE_OLD_MVCCID, NULL, LC_FORCE_FLAG_NONE, false, &prepared);
+		locator_insert_force (thread_p, &class_hfid, &cls_oid, &oid, write_record, insert_index_keys,
+				      SINGLE_ROW_INSERT, &parent_scan_cache, &force_count, DB_PARTITIONED_CLASS,
+				      &pcontext, NULL, UPDATE_INPLACE_OLD_MVCCID, NULL, LC_FORCE_FLAG_NONE, false,
+				      &prepared);
 
 	      thread_p->no_supplemental_log = false;
 

@@ -134,8 +134,7 @@ extern int xrepl_set_info (THREAD_ENTRY * thread_p, REPL_INFO * repl_info);
 
 extern int xheap_create (THREAD_ENTRY * thread_p, HFID * hfid, const OID * class_oid, bool reuse_oid);
 extern int xheap_destroy (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid);
-extern int xheap_destroy_newly_created (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid,
-					const bool force = false);
+extern int xheap_destroy_newly_created (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid);
 
 extern int xfile_apply_tde_to_class_files (THREAD_ENTRY * thread_p, const OID * class_oid);
 
@@ -260,11 +259,18 @@ extern void xlock_dump (THREAD_ENTRY * thread_p, FILE * outfp, int is_contention
 extern int xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_p,
 				       int include_query_exec_info);
 extern int xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, int *size_p);
+extern int xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const struct xid_t *xid, int gtrid,
+				   bool commit, int *new_tran_index);
+extern int xlog_2pc_check_heuristic (THREAD_ENTRY * thread_p, const struct xid_t *xid, bool commit);
+extern int xlog_2pc_forget (THREAD_ENTRY * thread_p, const struct xid_t *xid, int gtrid, int bqual);
 
 extern int xboot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int space_to_process,
 			     int instance_lock_timeout, int class_lock_timeout, bool delete_old_repr,
 			     OID * last_processed_class_oid, OID * last_processed_oid, int *total_objects,
 			     int *failed_objects, int *modified_objects, int *big_objects, int *initial_last_repr_id);
+#if defined (SA_MODE)
+extern int xboot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * oid);
+#endif /* SA_MODE */
 
 extern int xboot_heap_compact (THREAD_ENTRY * thread_p, OID * class_oid);
 
