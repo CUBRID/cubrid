@@ -6790,10 +6790,8 @@ classobj_make_class (const char *name)
   class_->attributes_by_name = NULL;
   class_->shared_count = 0;
   class_->shared = NULL;
-  class_->shared_by_name = NULL;
   class_->class_attribute_count = 0;
   class_->class_attributes = NULL;
-  class_->class_attributes_by_name = NULL;
   class_->ordered_attributes = NULL;
 
   class_->method_count = 0;
@@ -6884,9 +6882,7 @@ classobj_free_class (SM_CLASS * class_)
 
   db_ws_free_and_init (class_->attributes_by_name);
   classobj_free_threaded_array_and_init (class_->attributes, classobj_clear_attribute);
-  db_ws_free_and_init (class_->shared_by_name);
   classobj_free_threaded_array_and_init (class_->shared, classobj_clear_attribute);
-  db_ws_free_and_init (class_->class_attributes_by_name);
   classobj_free_threaded_array_and_init (class_->class_attributes, classobj_clear_attribute);
   classobj_free_threaded_array_and_init (class_->methods, classobj_clear_method);
   classobj_free_threaded_array_and_init (class_->class_methods, classobj_clear_method);
@@ -6977,6 +6973,11 @@ classobj_class_size (SM_CLASS * class_)
   for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
     {
       size += classobj_attribute_size (att);
+    }
+
+  if (class_->attributes_by_name != NULL)
+    {
+      size += sizeof (SM_ATTRIBUTE *) * class_->att_count;
     }
 
   for (att = class_->shared; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
@@ -7131,11 +7132,8 @@ classobj_fixup_loaded_class (SM_CLASS * class_)
       meth->order = i;
     }
 
-  /* Build the name-sorted indexes before anything below looks up an attribute by name (constraint caching does). */
+  /* Build the name-sorted index before anything below looks up an attribute by name (constraint caching does). */
   class_->attributes_by_name = classobj_build_attribute_name_index (class_->attributes, class_->att_count);
-  class_->shared_by_name = classobj_build_attribute_name_index (class_->shared, class_->shared_count);
-  class_->class_attributes_by_name =
-    classobj_build_attribute_name_index (class_->class_attributes, class_->class_attribute_count);
 
   if (!class_->dont_decache_constraints_or_flush)
     {
@@ -7558,10 +7556,8 @@ classobj_install_template (SM_CLASS * class_, SM_TEMPLATE * flat, int saverep)
   db_ws_free_and_init (class_->attributes_by_name);
   classobj_free_threaded_array ((DB_LIST *) class_->attributes, (LFREEER) classobj_clear_attribute);
   class_->attributes = atts;
-  db_ws_free_and_init (class_->shared_by_name);
   classobj_free_threaded_array ((DB_LIST *) class_->shared, (LFREEER) classobj_clear_attribute);
   class_->shared = shared_atts;
-  db_ws_free_and_init (class_->class_attributes_by_name);
   classobj_free_threaded_array ((DB_LIST *) class_->class_attributes, (LFREEER) classobj_clear_attribute);
   class_->class_attributes = class_atts;
   classobj_free_threaded_array ((DB_LIST *) class_->methods, (LFREEER) classobj_clear_method);
@@ -7834,7 +7830,6 @@ classobj_print (SM_CLASS * class_)
  *   p1(in): pointer to a SM_ATTRIBUTE *
  *   p2(in): pointer to a SM_ATTRIBUTE *
  */
-
 static int
 classobj_attribute_name_cmp (const void *p1, const void *p2)
 {
@@ -7850,7 +7845,6 @@ classobj_attribute_name_cmp (const void *p1, const void *p2)
  *   key(in): attribute name being searched for
  *   element(in): pointer to a SM_ATTRIBUTE * in the index
  */
-
 static int
 classobj_attribute_name_bsearch_cmp (const void *key, const void *element)
 {
@@ -7872,7 +7866,6 @@ classobj_attribute_name_bsearch_cmp (const void *key, const void *element)
  *   list(in): attribute list to index
  *   count(in): number of attributes in list
  */
-
 static SM_ATTRIBUTE **
 classobj_build_attribute_name_index (SM_ATTRIBUTE * list, int count)
 {
@@ -7898,6 +7891,13 @@ classobj_build_attribute_name_index (SM_ATTRIBUTE * list, int count)
 
   qsort (index, count, sizeof (SM_ATTRIBUTE *), classobj_attribute_name_cmp);
 
+#if !defined (NDEBUG)
+  for (i = 1; i < count; i++)
+    {
+      assert (classobj_attribute_name_cmp (&index[i - 1], &index[i]) != 0);
+    }
+#endif
+
   return index;
 }
 
@@ -7911,7 +7911,6 @@ classobj_build_attribute_name_index (SM_ATTRIBUTE * list, int count)
  *   count(in): number of attributes in list/index
  *   name(in): attribute name
  */
-
 static SM_ATTRIBUTE *
 classobj_find_attribute_in_list (SM_ATTRIBUTE * list, SM_ATTRIBUTE ** index, int count, const char *name)
 {
@@ -7949,18 +7948,33 @@ classobj_find_attribute (SM_CLASS * class_, const char *name, int class_attribut
 {
   SM_ATTRIBUTE *att;
 
+  /* Only instance attributes are indexed; class and shared attributes are rarely used object-oriented features. */
   if (class_attribute)
     {
-      return classobj_find_attribute_in_list (class_->class_attributes, class_->class_attributes_by_name,
-					      class_->class_attribute_count, name);
+      for (att = class_->class_attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+	{
+	  if (intl_identifier_casecmp (att->header.name, name) == 0)
+	    {
+	      return (att);
+	    }
+	}
     }
-
-  att = classobj_find_attribute_in_list (class_->attributes, class_->attributes_by_name, class_->att_count, name);
-  if (att != NULL)
+  else
     {
-      return att;
+      att = classobj_find_attribute_in_list (class_->attributes, class_->attributes_by_name, class_->att_count, name);
+      if (att != NULL)
+	{
+	  return (att);
+	}
+      for (att = class_->shared; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+	{
+	  if (intl_identifier_casecmp (att->header.name, name) == 0)
+	    {
+	      return (att);
+	    }
+	}
     }
-  return classobj_find_attribute_in_list (class_->shared, class_->shared_by_name, class_->shared_count, name);
+  return (NULL);
 }
 
 /*
