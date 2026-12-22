@@ -258,8 +258,8 @@ struct upddel_class_info
   int needs_pruning;		/* perform partition pruning */
   int has_uniques;		/* whether there are unique constraints */
 
-  int *num_lob_attrs;		/* number of lob attributes for each subclass */
-  int **lob_attr_ids;		/* list of log attribute ids for each subclass */
+  int *num_lobfile_attrs;	/* number of lobfile attributes for each subclass */
+  int **lobfile_attr_ids;	/* list of log attribute ids for each subclass */
 
   int num_extra_assign_reev;	/* no of integers in mvcc_extra_assign_reev */
   int *mvcc_extra_assign_reev;	/* indexes of classes in the select list that are referenced in assignments to the
@@ -610,6 +610,7 @@ struct cte_proc_node
 #define XASL_G_ORDER_FREE_ORDERBY   0x2	/* the ORDER BY has every GROUP BY key: it orders the groups whole */
 #define XASL_G_ORDER_KEPT           0x4	/* an output expression reads the groups in their order (a serial, a
 					 * stored routine, ...): the order reaches the result anyway */
+#define XASL_G_ORDER_ASKED          0x8	/* the query asked the groups in key order by an ORDER BY the GROUP BY covers */
 
 #define XASL_G_GRBYNUM_FLAG_SCAN_CONTINUE   0x01
 #define XASL_G_GRBYNUM_FLAG_SCAN_CHECK      0x02
@@ -736,37 +737,82 @@ struct cte_proc_node
 /*
  * CBRD-27583: the terms an ORDERBY_NUM predicate's upper bound comes from (qexec_get_orderbynum_upper_bound):
  * the comparisons of its AND tree's leaves of ORDERBY_NUM () (a constant) with a value, a host variable or an
- * expression, on either side. xasl_orderbynum_upper_bound gives the bound and the relation with the bound on the
- * right, NULL for another term or relation than < and <=. The compiler decides the operand coercion of bound - 1 of
- * each < (xasl_for_each_orderbynum_less_than, in that order), which the stream carries after the predicate with their
+ * expression, on either side. xasl_rownum_comparison gives the bound and the relation with the bound on the
+ * right, NULL for another term, and xasl_orderbynum_upper_bound keeps < and <= of them, while > and >= give a lower
+ * bound (qexec_get_rownum_lower_bound). The compiler decides the operand coercion of bound - 1 of each <
+ * (xasl_for_each_orderbynum_less_than, in that order), which the stream carries after the predicate with their
  * count. The compiler, unpack and the execution pick the terms with these two functions alone, which is why they pick
  * the same terms (unpack checks the count).
  */
 inline REGU_VARIABLE *
-xasl_orderbynum_upper_bound (const PRED_EXPR * pred, REL_OP * op)
+xasl_rownum_comparison (const PRED_EXPR * pred, REL_OP * op)
 {
+  if (pred == NULL || op == NULL)
+    {
+      return NULL;
+    }
+
   if (pred->type != T_EVAL_TERM || pred->pe.m_eval_term.et_type != T_COMP_EVAL_TERM)
     {
       return NULL;
     }
+
   const COMP_EVAL_TERM *term = &pred->pe.m_eval_term.et.et_comp;
-  REGU_VARIABLE *bound = term->rhs;
+  if (term->lhs == NULL || term->rhs == NULL)
+    {
+      /* Unary comparison terms such as R_NULL (IS NULL) or R_EXISTS have rhs == NULL. */
+      return NULL;
+    }
+
+  REGU_VARIABLE *bound_regu = term->rhs;
   *op = term->rel_op;
+
   if (term->lhs->type != TYPE_CONSTANT)
     {
-      /* the bound on the left: the reversed comparison */
+      /* The bound is on the left: normalize to `rownum <op> bound`. */
       if (term->rhs->type != TYPE_CONSTANT)
 	{
 	  return NULL;
 	}
-      bound = term->lhs;
-      *op = *op == R_GT ? R_LT : *op == R_GE ? R_LE : *op == R_LT ? R_GT : *op == R_LE ? R_GE : R_NONE;
+
+      bound_regu = term->lhs;
+      switch (*op)
+	{
+	case R_GT:
+	  *op = R_LT;
+	  break;
+
+	case R_GE:
+	  *op = R_LE;
+	  break;
+
+	case R_LT:
+	  *op = R_GT;
+	  break;
+
+	case R_LE:
+	  *op = R_GE;
+	  break;
+
+	default:
+	  *op = R_NONE;
+	  break;
+	}
     }
-  if (bound->type != TYPE_POS_VALUE && bound->type != TYPE_DBVAL && bound->type != TYPE_INARITH)
+
+  if (bound_regu->type != TYPE_POS_VALUE && bound_regu->type != TYPE_DBVAL && bound_regu->type != TYPE_INARITH)
     {
       return NULL;
     }
-  return *op == R_LT || *op == R_LE ? bound : NULL;
+
+  return bound_regu;
+}
+
+inline REGU_VARIABLE *
+xasl_orderbynum_upper_bound (const PRED_EXPR * pred, REL_OP * op)
+{
+  REGU_VARIABLE *bound_regu = xasl_rownum_comparison (pred, op);
+  return bound_regu != NULL && (*op == R_LT || *op == R_LE) ? bound_regu : NULL;
 }
 
 /* *INDENT-OFF* */
@@ -1424,6 +1470,15 @@ struct xasl_node
 						 * unpack from its domain; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
   int ordbynum_flag;		/* stop or continue ordering? */
+  /* CBRD-28839: an ORDER BY block with a row limit that keeps the output items holding a correlated subquery away
+   * from its sort. outptr_list, what the scan writes and the sort reads, then holds a NULL in the place of each
+   * such item and, after the block's own columns, the columns those items read. Once the sort and the limit are
+   * done, each row left is read back by ordby_post_regu_list (into the slots the items and their subqueries read
+   * and into those of the columns kept as they are) and ordby_post_outptr_list writes the block's list, whose
+   * columns are the ones the block would have written without this (qexec_orderby_post_output ()). Both are NULL
+   * for a block that evaluates all its output at the row. */
+  OUTPTR_LIST *ordby_post_outptr_list;
+  REGU_VARIABLE_LIST ordby_post_regu_list;
 
   VAL_LIST *single_tuple;	/* single tuple result */
 
@@ -1470,6 +1525,7 @@ struct xasl_node
 
   ACCESS_SPEC_TYPE *curr_spec;	/* current spec. node */
   int instnum_flag;		/* stop or continue scan? */
+  DB_BIGINT instnum_lower_bound;	/* instnum_pred is false up to this INST_NUM () (qexec_init_instnum_val) */
 
   SCAN_OPERATION_TYPE scan_op_type;	/* scan type */
   int upd_del_class_cnt;	/* number of classes affected by update or delete (used only in case of UPDATE or
@@ -1578,5 +1634,35 @@ typedef struct pred_expr_with_context PRED_EXPR_WITH_CONTEXT;
  * belong to serials. */
 #define XASL_CLASS_NO_TCARD -1
 #define XASL_SERIAL_OID_TCARD -2
+
+/*
+ * xasl_expr_share_spec () - the scan whose data filter the node's projection and aggregate operands may read the
+ *			     computed values of (expr_compile.h), or NULL
+ *
+ * The node's single class scan with a data filter and no scan_ptr chain: a row the projection or the aggregates see
+ * has then just passed that filter on the same thread.  Not a sequential scan that may run in parallel and hand its
+ * rows over one by one (no MERGEABLE_LIST or BUILDVALUE_OPT, px_scan_checker.cpp): its workers run the filter, and
+ * the leader that projects the rows would read slots its own filter never wrote for them.  The XASL generation, which
+ * writes the programs' images (xts_save_xasl_node ()), and the server, which binds them (qexec_set_expr_share_spec ()),
+ * both ask here, over flags set when the XASL was generated.
+ */
+static inline ACCESS_SPEC_TYPE *
+xasl_expr_share_spec (const XASL_NODE * xasl)
+{
+  ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+
+  if (spec == NULL || spec->next != NULL || xasl->scan_ptr != NULL || spec->type != TARGET_CLASS
+      || spec->where_pred == NULL)
+    {
+      return NULL;
+    }
+  if (spec->access == ACCESS_METHOD_SEQUENTIAL && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
+      && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST)
+      && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT))
+    {
+      return NULL;
+    }
+  return spec;
+}
 
 #endif /* _XASL_H_ */

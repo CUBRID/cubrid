@@ -77,6 +77,9 @@ typedef enum
   FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_FAIL = 200002,	/* fail an allocation that reused the first partial table page,
 							 * after the init of the page */
   FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_HOLD = 200003,	/* hold that allocation after the init, its log flushed */
+  FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD = 200004,	/* hold a deallocation that wrote a new partial table
+								 * page over the merged table page it had deallocated,
+								 * its log flushed */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
@@ -86,8 +89,13 @@ typedef enum
 								 * hold the write of it that a checkpoint starts before
 								 * the gate of the build */
   FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL = 300004,	/* fail the first key insert of each online index load task */
+  FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD = 300005,	/* (FI_INSERTED only) hold an online index build before it
+							 * promotes its class lock, until another transaction writes
+							 * to the class */
 
   /* QUERY MANAGER (start number is 400000) */
+  FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD = 400000,	/* hold a DELETE between the read of a subclass row's LOB
+							 * values and their decoding */
 
   /* LOG MANAGER */
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,
@@ -100,6 +108,8 @@ typedef enum
   FI_TEST_DBLINK_2PC_CRASH_BETWEEN_2_4 = 600002,	/* after (2) before (4) UPDATE state to C/A */
   FI_TEST_DBLINK_2PC_CRASH_BETWEEN_4_6 = 600003,	/* after (4),(3) before (5) enqueue to daemon */
   FI_TEST_DBLINK_2PC_CRASH_BETWEEN_6_7 = 600004,	/* after (6) send decision, before (7) DELETE row */
+  FI_TEST_DBLINK_2PC_PREPARE_LOCAL_FAIL = 600005,	/* PREPARE TO COMMIT fails locally after the participants prepared */
+  FI_TEST_DBLINK_2PC_CRASH_BEFORE_ABORT_DELIVERY = 600006,	/* rollback of a prepared tran: abort logged, not delivered */
 
   /* CONNECTION WORKER: each fires once per worker, the first time the worker reaches it after the code is set */
   FI_TEST_CONNECTION_WORKER_NEW_CLIENT_REGISTER_FAIL = 700000,	/* epoll registration of a new connection */
@@ -116,9 +126,17 @@ typedef enum
   /* VACUUM */
   FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT = 800000,	/* vacuum's wait for a busy heap header fails at once as a latch
 							 * timeout; arg is the header VPID */
+  FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK = 800001,	/* (FI_INSERTED only) vacuum_boot fails the boot before the
+							 * master has run. If the log header caches a block, it first
+							 * appends empty records until the block goes to the block
+							 * buffer */
+  FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL = 800002,	/* vacuum fails to log the OOS reclaim intent of a removed row as
+							 * out of memory, once per thread entry */
 
   /* HEAP MANAGER */
   FI_TEST_HEAP_PREV_VERSION_WALK_HOLD = 900000,	/* hold a version walk under a non-transaction snapshot */
+  FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD = 900001,	/* let go of the thread's heap pages, hold, and fix them again when
+							 * the read of a record fetches an old representation */
 
   /* OOS */
   FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT = 1000000,	/* the OOS reclaimer's fix of a chain head for its delete fails as

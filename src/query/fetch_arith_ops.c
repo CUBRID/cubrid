@@ -1079,7 +1079,11 @@ fetch_op_default (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   ARITH_TYPE *arithptr = a->arithptr;
   DB_VALUE *peek_right = a->peek_right;
 
-  qdata_copy_db_value (arithptr->value, peek_right);
+  /* a failed copy (out of memory) is an error, as in fetch_op_prior () */
+  if (!qdata_copy_db_value (arithptr->value, peek_right))
+    {
+      return ER_FAILED;
+    }
   return NO_ERROR;
 }
 
@@ -1370,7 +1374,7 @@ fetch_op_octet_length (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
     {
       PRIM_SET_NULL (arithptr->value);
     }
-  else if (DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BLOB)
+  else if (DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BFILE || DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BLOB)
     {
       DB_VALUE tval;
 
@@ -1430,7 +1434,7 @@ fetch_op_bit_length (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
       db_get_bit (peek_right, &len);
       db_make_int (arithptr->value, len);
     }
-  else if (DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BLOB)
+  else if (DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BFILE || DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BLOB)
     {
       DB_VALUE tval;
       int len = 0;
@@ -2357,24 +2361,35 @@ fetch_op_unix_timestamp (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
       DB_DATETIME sys_datetime;
       DB_TIME db_time;
       time_t sec;
-      int millisec;
+      int millisec, error;
       struct tm *c_time_struct, tm_val;
 
       /* get the local time of the system */
       util_get_second_and_ms_since_epoch (&sec, &millisec);
       c_time_struct = localtime_r (&sec, &tm_val);
-
-      if (c_time_struct != NULL)
+      if (c_time_struct == NULL)
 	{
-	  db_datetime_encode (&sys_datetime, c_time_struct->tm_mon + 1, c_time_struct->tm_mday,
-			      c_time_struct->tm_year + 1900, c_time_struct->tm_hour, c_time_struct->tm_min,
-			      c_time_struct->tm_sec, millisec);
+	  /* no local time: sys_datetime would be read unset (as db_sys_date_and_epoch_time () refuses it) */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SYSTEM_DATE, 0);
+	  return ER_SYSTEM_DATE;
+	}
+      /* both set their error when they fail */
+      error = db_datetime_encode (&sys_datetime, c_time_struct->tm_mon + 1, c_time_struct->tm_mday,
+				  c_time_struct->tm_year + 1900, c_time_struct->tm_hour, c_time_struct->tm_min,
+				  c_time_struct->tm_sec, millisec);
+      if (error != NO_ERROR)
+	{
+	  return error;
 	}
 
       db_time = sys_datetime.time / 1000;
 
       /* convert to timestamp (this takes into account leap second) */
-      db_timestamp_encode_sys (&sys_datetime.date, &db_time, &db_timestamp, NULL);
+      error = db_timestamp_encode_sys (&sys_datetime.date, &db_time, &db_timestamp, NULL);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
 
       db_make_int (arithptr->value, db_timestamp);
     }
@@ -2537,7 +2552,7 @@ fetch_op_date_add (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_right = a->peek_right;
   DB_VALUE *peek_third = a->peek_third;
 
-  if (DB_IS_NULL (peek_left) || DB_IS_NULL (peek_right))
+  if (DB_IS_NULL (peek_left) || DB_IS_NULL (peek_right) || DB_IS_NULL (peek_third))
     {
       PRIM_SET_NULL (arithptr->value);
     }
@@ -2868,12 +2883,19 @@ fetch_op_blob_to_bit (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   ARITH_TYPE *arithptr = a->arithptr;
   DB_VALUE *peek_left = a->peek_left;
   DB_VALUE *peek_right = a->peek_right;
+  bool is_streamed = false;
 
   if (DB_IS_NULL (peek_left))
     {
       PRIM_SET_NULL (arithptr->value);
     }
-  else if (db_blob_to_bit (peek_left, peek_right, arithptr->value) != NO_ERROR)
+  /* the client reads a top-level output itself; a BLOB_TO_BIT length still needs the value cut here */
+  else if (REGU_VARIABLE_IS_FLAGED (a->regu_var, REGU_VARIABLE_INTERNAL_LOB_STREAM) && peek_right == NULL
+	   && db_internal_lob_to_scalar_stream (peek_left, NULL, arithptr->value, &is_streamed) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  else if (!is_streamed && db_blob_to_bit (peek_left, peek_right, arithptr->value) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -2889,12 +2911,19 @@ fetch_op_clob_to_char (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   ARITH_TYPE *arithptr = a->arithptr;
   DB_VALUE *peek_left = a->peek_left;
   DB_VALUE *peek_right = a->peek_right;
+  bool is_streamed = false;
 
   if (DB_IS_NULL (peek_left))
     {
       PRIM_SET_NULL (arithptr->value);
     }
-  else if (db_clob_to_char (peek_left, peek_right, arithptr->value) != NO_ERROR)
+  /* the client reads a top-level output itself */
+  else if (REGU_VARIABLE_IS_FLAGED (a->regu_var, REGU_VARIABLE_INTERNAL_LOB_STREAM)
+	   && db_internal_lob_to_scalar_stream (peek_left, peek_right, arithptr->value, &is_streamed) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  else if (!is_streamed && db_clob_to_char (peek_left, peek_right, arithptr->value) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -2984,6 +3013,224 @@ fetch_op_lob_length (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 }
 
 
+/* T_BFILE_TO_BIT */
+static int
+fetch_op_bfile_to_bit (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_left = a->peek_left;
+  DB_VALUE *peek_right = a->peek_right;
+
+  if (DB_IS_NULL (peek_left))
+    {
+      PRIM_SET_NULL (arithptr->value);
+    }
+  else if (db_bfile_to_bit (peek_left, peek_right, arithptr->value) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+
+/* T_CFILE_TO_CHAR */
+static int
+fetch_op_cfile_to_char (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_left = a->peek_left;
+  DB_VALUE *peek_right = a->peek_right;
+
+  if (DB_IS_NULL (peek_left))
+    {
+      PRIM_SET_NULL (arithptr->value);
+    }
+  else if (db_cfile_to_char (peek_left, peek_right, arithptr->value) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+
+/* T_BIT_TO_BFILE */
+static int
+fetch_op_bit_to_bfile (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_left = a->peek_left;
+
+  if (DB_IS_NULL (peek_left))
+    {
+      PRIM_SET_NULL (arithptr->value);
+    }
+  else if (DB_VALUE_DOMAIN_TYPE (peek_left) == DB_TYPE_BIT || DB_VALUE_DOMAIN_TYPE (peek_left) == DB_TYPE_VARBIT)
+    {
+      if (db_bit_to_bfile (peek_left, arithptr->value) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+  else				/* (DB_VALUE_DOMAIN_TYPE (peek_left) == DB_TYPE_CHAR || DB_TYPE_VARCHAR) */
+    {
+      if (db_char_to_bfile (peek_left, arithptr->value) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+
+/* T_CHAR_TO_CFILE */
+static int
+fetch_op_char_to_cfile (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_left = a->peek_left;
+
+  if (DB_IS_NULL (peek_left))
+    {
+      PRIM_SET_NULL (arithptr->value);
+    }
+  else if (db_char_to_cfile (peek_left, arithptr->value) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+
+/* T_LOBFILE_LENGTH */
+static int
+fetch_op_lobfile_length (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_left = a->peek_left;
+
+  if (DB_IS_NULL (peek_left))
+    {
+      PRIM_SET_NULL (arithptr->value);
+    }
+  else if (DB_VALUE_DOMAIN_TYPE (peek_left) == DB_TYPE_BFILE)
+    {
+      if (db_bfile_length (peek_left, arithptr->value) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+  else				/* (DB_VALUE_DOMAIN_TYPE (peek_left) == DB_TYPE_CFILE) */
+    {
+      if (db_cfile_length (peek_left, arithptr->value) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+
+/* T_BFILE_TO_BLOB */
+static int
+fetch_op_bfile_to_blob (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_left = a->peek_left;
+
+  if (DB_IS_NULL (peek_left))
+    {
+      PRIM_SET_NULL (arithptr->value);
+    }
+  /* a value an INSERT ... SELECT stores as it is: its heap path streams the external file itself */
+  else if (REGU_VARIABLE_IS_FLAGED (a->regu_var, REGU_VARIABLE_INTERNAL_LOB_STREAM))
+    {
+      if (db_bfile_to_blob_pending (peek_left, arithptr->value) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+  else if (db_bfile_to_blob (peek_left, arithptr->value) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+
+/* T_BLOB_TO_BFILE */
+static int
+fetch_op_blob_to_bfile (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_left = a->peek_left;
+
+  if (DB_IS_NULL (peek_left))
+    {
+      PRIM_SET_NULL (arithptr->value);
+    }
+  else if (db_blob_to_bfile (peek_left, arithptr->value) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+
+/* T_CFILE_TO_CLOB */
+static int
+fetch_op_cfile_to_clob (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_left = a->peek_left;
+
+  if (DB_IS_NULL (peek_left))
+    {
+      PRIM_SET_NULL (arithptr->value);
+    }
+  /* a value an INSERT ... SELECT stores as it is: its heap path streams the external file itself */
+  else if (REGU_VARIABLE_IS_FLAGED (a->regu_var, REGU_VARIABLE_INTERNAL_LOB_STREAM))
+    {
+      if (db_cfile_to_clob_pending (peek_left, arithptr->value) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+  else if (db_cfile_to_clob (peek_left, arithptr->value) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+
+/* T_CLOB_TO_CFILE */
+static int
+fetch_op_clob_to_cfile (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_left = a->peek_left;
+
+  if (DB_IS_NULL (peek_left))
+    {
+      PRIM_SET_NULL (arithptr->value);
+    }
+  else if (db_clob_to_cfile (peek_left, arithptr->value) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+
 /* T_TO_DATE */
 static int
 fetch_op_to_date (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
@@ -2992,7 +3239,6 @@ fetch_op_to_date (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_left = a->peek_left;
   DB_VALUE *peek_right = a->peek_right;
   DB_VALUE *peek_third = a->peek_third;
-  TP_DOMAIN *arith_domain = a->arith_domain;
   TP_DOMAIN_STATUS dom_status;
 
   if (DB_IS_NULL (peek_left))
@@ -3007,7 +3253,7 @@ fetch_op_to_date (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
       dom_status = arith_cast_value (arithptr, 0, peek_left, &tval, &tp_Char_domain, &tp_Char_domain, ARITH_CAST_PLAIN);
       if (dom_status != DOMAIN_COMPATIBLE)
 	{
-	  (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, arith_domain);
+	  (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, &tp_Char_domain);	/* the cast that failed */
 	  return ER_FAILED;
 	}
       if (db_to_date (&tval, peek_right, peek_third, arithptr->value) != NO_ERROR)
@@ -3033,7 +3279,6 @@ fetch_op_to_time (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_left = a->peek_left;
   DB_VALUE *peek_right = a->peek_right;
   DB_VALUE *peek_third = a->peek_third;
-  TP_DOMAIN *arith_domain = a->arith_domain;
   TP_DOMAIN_STATUS dom_status;
 
   if (DB_IS_NULL (peek_left))
@@ -3048,7 +3293,7 @@ fetch_op_to_time (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
       dom_status = arith_cast_value (arithptr, 0, peek_left, &tval, &tp_Char_domain, &tp_Char_domain, ARITH_CAST_PLAIN);
       if (dom_status != DOMAIN_COMPATIBLE)
 	{
-	  (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, arith_domain);
+	  (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, &tp_Char_domain);	/* the cast that failed */
 	  return ER_FAILED;
 	}
       if (db_to_time (&tval, peek_right, peek_third, DB_TYPE_TIME, arithptr->value) != NO_ERROR)
@@ -3074,7 +3319,6 @@ fetch_op_to_timestamp (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_left = a->peek_left;
   DB_VALUE *peek_right = a->peek_right;
   DB_VALUE *peek_third = a->peek_third;
-  TP_DOMAIN *arith_domain = a->arith_domain;
   TP_DOMAIN_STATUS dom_status;
 
   if (DB_IS_NULL (peek_left))
@@ -3093,7 +3337,7 @@ fetch_op_to_timestamp (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	    arith_cast_value (arithptr, 0, peek_left, &tval, &tp_Char_domain, &tp_Char_domain, ARITH_CAST_PLAIN);
 	  if (dom_status != DOMAIN_COMPATIBLE)
 	    {
-	      (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, arith_domain);
+	      (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, &tp_Char_domain);	/* the cast that failed */
 	      return ER_FAILED;
 	    }
 	  if (db_to_timestamp (&tval, peek_right, peek_third, db_type, arithptr->value) != NO_ERROR)
@@ -3120,7 +3364,6 @@ fetch_op_to_datetime (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_left = a->peek_left;
   DB_VALUE *peek_right = a->peek_right;
   DB_VALUE *peek_third = a->peek_third;
-  TP_DOMAIN *arith_domain = a->arith_domain;
   TP_DOMAIN_STATUS dom_status;
 
   if (DB_IS_NULL (peek_left))
@@ -3139,7 +3382,7 @@ fetch_op_to_datetime (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	    arith_cast_value (arithptr, 0, peek_left, &tval, &tp_Char_domain, &tp_Char_domain, ARITH_CAST_PLAIN);
 	  if (dom_status != DOMAIN_COMPATIBLE)
 	    {
-	      (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, arith_domain);
+	      (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, &tp_Char_domain);	/* the cast that failed */
 	      return ER_FAILED;
 	    }
 	  if (db_to_datetime (&tval, peek_right, peek_third, db_type, arithptr->value) != NO_ERROR)
@@ -4483,7 +4726,8 @@ fetch_op_rand (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
 	      if (arithptr->rand_seed == NULL)
 		{
-		  return ER_FAILED;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (struct drand48_data));
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
 		}
 
 	      srand48_r ((long) db_get_int (peek_right), arithptr->rand_seed);
@@ -4542,7 +4786,8 @@ fetch_op_drand (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
 	      if (arithptr->rand_seed == NULL)
 		{
-		  return ER_FAILED;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (struct drand48_data));
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
 		}
 
 	      srand48_r ((long) db_get_int (peek_right), arithptr->rand_seed);
@@ -4856,7 +5101,7 @@ fetch_op_tz_offset (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_right = a->peek_right;
 
   DB_DATETIME tmp_datetime, utc_datetime;
-  DB_VALUE timezone;
+  DB_VALUE sys_tz;
   int timezone_milis;
 
   if (DB_IS_NULL (peek_right))
@@ -4869,11 +5114,11 @@ fetch_op_tz_offset (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
        * execution, not once a row */
       if (!vd->sys_tz_offset_set)
 	{
-	  if (db_sys_timezone (&timezone) != NO_ERROR)
+	  if (db_sys_timezone (&sys_tz) != NO_ERROR)
 	    {
 	      return ER_FAILED;
 	    }
-	  vd->sys_tz_offset_mins = db_get_int (&timezone);
+	  vd->sys_tz_offset_mins = db_get_int (&sys_tz);
 	  vd->sys_tz_offset_set = true;
 	}
       timezone_milis = vd->sys_tz_offset_mins * 60000;
@@ -5318,6 +5563,24 @@ fetch_arith_op (OPERATOR_TYPE opcode)
       return fetch_op_char_to_clob;
     case T_LOB_LENGTH:
       return fetch_op_lob_length;
+    case T_BFILE_TO_BIT:
+      return fetch_op_bfile_to_bit;
+    case T_CFILE_TO_CHAR:
+      return fetch_op_cfile_to_char;
+    case T_BIT_TO_BFILE:
+      return fetch_op_bit_to_bfile;
+    case T_CHAR_TO_CFILE:
+      return fetch_op_char_to_cfile;
+    case T_LOBFILE_LENGTH:
+      return fetch_op_lobfile_length;
+    case T_BFILE_TO_BLOB:
+      return fetch_op_bfile_to_blob;
+    case T_BLOB_TO_BFILE:
+      return fetch_op_blob_to_bfile;
+    case T_CFILE_TO_CLOB:
+      return fetch_op_cfile_to_clob;
+    case T_CLOB_TO_CFILE:
+      return fetch_op_clob_to_cfile;
     case T_TO_DATE:
       return fetch_op_to_date;
     case T_TO_TIME:

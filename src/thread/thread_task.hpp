@@ -39,7 +39,8 @@ namespace cubthread
   enum class task_admission : std::uint8_t
   {
     regular,
-    blocking_continuation
+    blocking_continuation,
+    lock_owner			// others wait for a lock of the task's transaction: does not queue for a slot
   };
 
   struct task_submission_options

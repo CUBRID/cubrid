@@ -51,6 +51,7 @@ typedef enum
   FILE_QUERY_AREA,
   FILE_TEMP,
   FILE_OOS,
+  FILE_INTERNAL_LOB,
   FILE_UNKNOWN_TYPE,
   FILE_LAST = FILE_UNKNOWN_TYPE
 } FILE_TYPE;
@@ -362,6 +363,8 @@ extern void file_rv_dump_extdata_remove (FILE * fp, int length, void *data);
 
 /* partial file scan stuff */
 extern int file_get_all_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_FTAB_COLLECTOR * collector_out);
+extern int file_get_all_data_sectors_full_first (THREAD_ENTRY * thread_p, const VFID * vfid,
+						 FILE_FTAB_COLLECTOR * collector_out);
 extern int file_get_num_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, int *n_sectors_out);
 extern int file_probe_heap_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * hdr_vpid,
 				    FILE_HEAP_SECTORS_STATE * state, int *n_sectors_out,

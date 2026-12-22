@@ -326,12 +326,12 @@ copydb: データーベースコピー。\n\
       --server-name=HOST          サーバーホスト名; デフォルト: 現在ホスト名\n\
   -F, --file-path=PATH            データベースがセーブされるディレクトリーパス; デフォルト: 現在ディレクトリー\n\
   -L, --log-path=PATH             ログボリュームがセーブされるディレクトリーパス; デフォルト: <file-path>\n\
-  -B, --lob-base-path=PATH        LOBファイルがセーブされるディレクトリーパス; デフォルト: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    LOBファイルがセーブされるディレクトリーパス; デフォルト: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH 拡張ボリュームがセーブされるディレクトリーパス; デフォルト: データベースがセーブされるパスやcontrol-fileに入ってあるパス\n\
   -i, --control-file=FILE         格ボリュームがセーブされるディレクトリーパスを指定するコントロールするコントロールファイル; デフォルト: なし\n\
   -r, --replace                   同じ名前のデーターベースが存在するとオーバーライトする; デフォルト: オーバーライトしない\n\
   -d, --delete-source             コピーの後、原本データベースを削除。; デフォルト: 削除しない\n\
-      --copy-lob-path             原本データベースのLOBファイルディレクトリーパスをコピー。「-B」オプションと共に使えない。; デフォルト: コピーしない\n
+      --copy-lobfile-path         原本データベースのLOBファイルディレクトリーパスをコピー。「-B」オプションと共に使えない。; デフォルト: コピーしない\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -360,7 +360,7 @@ usage: %1$s createdb [OPTION] database-name database-locale\n\
       --comment=COMMENT               データベースのコメント; デフォルト: なし\n\
   -F, --file-path=PATH                データベースが生成されるディレクトリーパス; デフォルト: 現在ディレクトリー\n\
   -L, --log-path=PATH                 ログボリュームがセーブされるディレクトリーパス; デフォルト: <file-path>\n\
-  -B, --lob-base-path=PATH            LOBファイルがセーブされるディレクトリーパス; デフォルト: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        LOBファイルがセーブされるディレクトリーパス; デフォルト: <file-path>/lobfile\n\
       --server-name=HOST              サーバーホスト名; デフォルト: 現在ホスト\n\
   -r, --replace                       同じ名前のデータベースが存在するとオーバーライト; デフォルト: オーバーライトしない\n\
       --more-volume-file=FILE         加えて拡張されるボリュームに関するコントロールファイル\n\

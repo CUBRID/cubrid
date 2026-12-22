@@ -374,7 +374,7 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 
 	      /* construct BTID_INT structure */
 	      btid_int.sys_btid = &bt_statsp->btid;
-	      if (btree_glean_root_header_info (thread_p, root_header, &btid_int, true) != NO_ERROR)
+	      if (btree_glean_root_header_info (thread_p, root, root_header, &btid_int, true) != NO_ERROR)
 		{
 		  pgbuf_unfix_and_init (thread_p, root);
 		  goto error;
@@ -401,9 +401,10 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 	      bt_statsp->pkeys = (INT64 *) malloc (bt_statsp->pkeys_size * sizeof (INT64));
 	      if (bt_statsp->pkeys == NULL)
 		{
-		  bt_statsp->pkeys_size = 0;
+		  /* report the size asked for, before it is reset */
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 			  bt_statsp->pkeys_size * sizeof (INT64));
+		  bt_statsp->pkeys_size = 0;
 		  goto error;
 		}
 
@@ -2351,7 +2352,7 @@ or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_INDEX) * n_btids);
 	  return;
 	}
-      /* all zero is also the "not computed" value of repl_key_digest, a lock-free atomic word */
+      /* all zero is also the "not computed" value of repl_key_digest and midxkey_domain, lock-free atomic words */
       memset ((void *) rep->indexes, 0, sizeof (OR_INDEX) * n_btids);
     }
 
@@ -2448,6 +2449,8 @@ or_get_current_representation (RECDES * record, int do_indexes)
   rep->n_shared_attrs = n_shared_attrs;
   rep->n_class_attrs = n_class_attrs;
   rep->n_indexes = 0;
+  rep->has_oos_force_outline = 0;
+  rep->has_internal_lob = 0;
 
   if (rep->n_attributes > 0)
     {
@@ -2597,6 +2600,14 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	{
 	  att->is_fixed = 0;
 	  att->location = i - n_fixed;
+	  if (att->oos_storage == OR_ATTRIBUTE_OOS_STORAGE_FORCE_OUTLINE)
+	    {
+	      rep->has_oos_force_outline = 1;
+	    }
+	  if (TP_IS_LOB_TYPE (att->type))
+	    {
+	      rep->has_internal_lob = 1;
+	    }
 	}
 
       /* get the current default value - constant */
@@ -2955,6 +2966,8 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
   rep->n_attributes = n_fixed + n_variable;
   rep->n_variable = n_variable;
   rep->n_indexes = 0;
+  rep->has_oos_force_outline = 0;
+  rep->has_internal_lob = 0;
 
   if (!rep->n_attributes)
     {
@@ -3142,6 +3155,8 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
       rep->n_variable = n_variable;
       rep->n_attributes = n_fixed + n_variable;
       rep->n_indexes = 0;
+      rep->has_oos_force_outline = 0;
+      rep->has_internal_lob = 0;
       rep->n_shared_attrs = 0;
       rep->n_class_attrs = 0;
       rep->fixed_length = 0;

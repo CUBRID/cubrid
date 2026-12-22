@@ -1158,6 +1158,10 @@ qdump_data_type_string (DB_TYPE type)
       return "MULTISET";
     case DB_TYPE_SEQUENCE:
       return "SEQUENCE";
+    case DB_TYPE_BFILE:
+      return "BFILE";
+    case DB_TYPE_CFILE:
+      return "CFILE";
     case DB_TYPE_BLOB:
       return "BLOB";
     case DB_TYPE_CLOB:
@@ -2030,6 +2034,16 @@ qdump_arith_opcode_name (OPERATOR_TYPE opcode)
       return "T_DEFAULT";
     case T_LIST_DBS:
       return "T_LIST_DBS";
+    case T_BIT_TO_BFILE:
+      return "T_BIT_TO_BFILE";
+    case T_BFILE_TO_BIT:
+      return "T_BFILE_TO_BIT";
+    case T_CHAR_TO_CFILE:
+      return "T_CHAR_TO_CFILE";
+    case T_CFILE_TO_CHAR:
+      return "T_CFILE_TO_CHAR";
+    case T_LOBFILE_LENGTH:
+      return "T_LOBFILE_LENGTH";
     case T_BIT_TO_BLOB:
       return "T_BIT_TO_BLOB";
     case T_BLOB_TO_BIT:
@@ -2965,6 +2979,12 @@ qdump_print_xasl (xasl_node * xasl_p)
   if (xasl_p->outptr_list)
     {
       qdump_print_outlist ("outptr list", xasl_p->outptr_list);
+      fprintf (foutput, "\n");
+    }
+
+  if (xasl_p->ordby_post_outptr_list)
+    {
+      qdump_print_outlist ("outptr list after order by", xasl_p->ordby_post_outptr_list);
       fprintf (foutput, "\n");
     }
 

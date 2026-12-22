@@ -813,6 +813,7 @@ namespace func_type
 	return false;
 
       case PT_GENERIC_TYPE_LOB:
+      case PT_GENERIC_TYPE_LOBFILE:
 	// todo -
 	return false;
 
@@ -907,7 +908,11 @@ namespace func_type
 	    return m_node;
 	  }
 	const func_signature *func_sig = get_signature (*func_sigs);
-	if (func_sig == NULL || !apply_signature (*func_sig))
+	if (func_sig != NULL && !check_lob_args ())
+	  {
+	    m_node->type_enum = PT_TYPE_NA;
+	  }
+	else if (func_sig == NULL || !apply_signature (*func_sig))
 	  {
 	    m_node->type_enum = PT_TYPE_NA;
 	    // reserve previous error
@@ -943,8 +948,77 @@ namespace func_type
       case F_CLASS_OF: //move it to the beginning of pt_eval_function_type() ... not without complicating the code
 	m_node->type_enum = (arg_list) ? arg_list->type_enum : PT_TYPE_NONE;
 	return false; //no need to continue with generic code
+      case PT_GROUP_CONCAT:
+      {
+	PT_NODE *arg1 = m_node->info.function.arg_list;
+	PT_NODE *arg2 = arg1 != NULL ? arg1->next : NULL;
+	if (arg1 != NULL && arg2 != NULL
+	    && (PT_IS_LOB_FAMILY_TYPE (arg1->type_enum) || PT_IS_LOB_FAMILY_TYPE (arg2->type_enum)))
+	  {
+	    pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON,
+			  fcode_get_lowercase_name (PT_GROUP_CONCAT), pt_show_type_enum (arg1->type_enum),
+			  pt_show_type_enum (arg2->type_enum));
+	    m_node->type_enum = PT_TYPE_VARCHAR;
+	    return false;
+	  }
+	break;
+      }
+      case PT_COUNT:
+	/* COUNT (DISTINCT) on a CLOB/BLOB is refused as SELECT DISTINCT is; a BFILE/CFILE is counted as before */
+	if (m_node->info.function.all_or_distinct == PT_DISTINCT && arg_list != NULL
+	    && PT_IS_LOB_TYPE (arg_list->type_enum))
+	  {
+	    pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_1, "DISTINCT",
+			  pt_show_type_enum (arg_list->type_enum));
+	    m_node->type_enum = PT_TYPE_BIGINT;
+	    return false;
+	  }
+	break;
+      case F_SET:
+      case F_MULTISET:
+      case F_SEQUENCE:
+      case F_TABLE_SET:
+      case F_TABLE_MULTISET:
+      case F_TABLE_SEQUENCE:
+	/* a BFILE/CFILE cannot be a collection element; a CLOB/BLOB can, as develop's LOB could */
+	for (PT_NODE *arg = arg_list; arg != NULL; arg = arg->next)
+	  {
+	    if (PT_IS_LOBFILE_TYPE (arg->type_enum))
+	      {
+		pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_FUNC_NOT_DEFINED_ON,
+			      fcode_get_lowercase_name (m_node->info.function.function_type),
+			      pt_show_type_enum (arg->type_enum));
+		m_node->type_enum = PT_TYPE_NONE;
+		return false;
+	      }
+	  }
+	break;
       default:
 	;
+      }
+    return true;
+  }
+
+  /* a BFILE/CFILE converts only explicitly: refuse an argument the signature would cast. A CLOB/BLOB takes the CAST,
+   * as develop's LOB did */
+  bool
+  Node::check_lob_args ()
+  {
+    size_t arg_pos = 0;
+    for (parser_node *arg = m_node->info.function.arg_list; arg != NULL; arg = arg->next, ++arg_pos)
+      {
+	if (arg_pos >= m_best_signature.m_args_resolve.size ())
+	  {
+	    break;
+	  }
+	PT_TYPE_ENUM to_type = m_best_signature.m_args_resolve[arg_pos].m_type;
+	if (PT_IS_LOBFILE_TYPE (arg->type_enum) && to_type != arg->type_enum && !PT_IS_LOB_FAMILY_TYPE (to_type))
+	  {
+	    pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_FUNC_NOT_DEFINED_ON,
+			  fcode_get_lowercase_name (m_node->info.function.function_type),
+			  pt_show_type_enum (arg->type_enum));
+	    return false;
+	  }
       }
     return true;
   }
@@ -1704,6 +1778,13 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
 	  break;
 	}
 
+      if (PT_IS_LOB_FAMILY_TYPE (arg_type) || PT_IS_LOB_FAMILY_TYPE (sep_type))
+	{
+	  PT_ERRORmf3 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON,
+		       fcode_get_lowercase_name (fcode), pt_show_type_enum (arg_type), pt_show_type_enum (sep_type));
+	  break;
+	}
+
       if ((arg_type == PT_TYPE_BIT || arg_type == PT_TYPE_VARBIT) && sep_type != PT_TYPE_BIT
 	  && sep_type != PT_TYPE_VARBIT && sep_type != PT_TYPE_NONE)
 	{
@@ -1793,8 +1874,8 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
 	    }
 	}
 
-      /* look for unsupported argument types in the list */
-      for (int i = 0; i < DIM (has_arg_type); i++)
+      /* look for unsupported argument types in the list; stop once bad_types is full */
+      for (int i = 0; i < DIM (has_arg_type) && num_bad < DIM (bad_types); i++)
 	{
 	  if (has_arg_type[i] == false)
 	    {
@@ -1848,11 +1929,6 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
 	      if (k == num_bad)
 		{
 		  bad_types[num_bad++] = (PT_TYPE_ENUM) (PT_TYPE_MIN + i);
-
-		  if (num_bad == DIM (bad_types))
-		    {
-		      break;
-		    }
 		}
 	    }
 	    } // switch()
@@ -2893,6 +2969,13 @@ pt_get_equivalent_type (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM arg_type)
 
     case PT_GENERIC_TYPE_PRIMITIVE:
       if (PT_IS_PRIMITIVE_TYPE (arg_type))
+	{
+	  return arg_type;
+	}
+      break;
+
+    case PT_GENERIC_TYPE_LOBFILE:
+      if (PT_IS_LOBFILE_TYPE (arg_type))
 	{
 	  return arg_type;
 	}
