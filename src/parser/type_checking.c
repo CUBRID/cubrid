@@ -5340,7 +5340,7 @@ pt_coerce_expression_argument (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE 
 		  return NO_ERROR;
 		}
 	    }
-	  new_node = pt_wrap_collection_with_cast_op (parser, node, def_type, data_type, false);
+	  new_node = pt_wrap_collection_with_cast_op (parser, node, def_type, data_type, false, false);
 	}
       else
 	{
@@ -5526,7 +5526,8 @@ pt_infer_common_type (const PT_OP_TYPE op, PT_TYPE_ENUM * arg1, PT_TYPE_ENUM * a
  *  collection's elements.
  *
  *  Note: The PT_TYPE_MAYBE is ignored and all numeric types
- *  are counted as one.
+ *  are counted as one. A NULL element is left out: it is a value of
+ *  any type, so it gives the collection no type and needs no cast.
  */
 static PT_TYPE_ENUM
 pt_get_common_collection_type (const PT_NODE * set, bool * is_multitype)
@@ -5547,12 +5548,20 @@ pt_get_common_collection_type (const PT_NODE * set, bool * is_multitype)
       data_type = set->data_type;
     }
 
-  if (data_type)
+  for (; data_type != NULL; data_type = data_type->next)
     {
-      common_type = data_type->type_enum;
-      for (data_type = data_type->next; data_type; data_type = data_type->next)
+      temp_type = data_type->type_enum;
+      if (temp_type == PT_TYPE_NULL)
 	{
-	  temp_type = data_type->type_enum;
+	  /* a NULL gives the list no type (see the note above): a cast taken from NULLs alone has no precision */
+	  continue;
+	}
+      if (common_type == PT_TYPE_NONE)
+	{
+	  common_type = temp_type;
+	}
+      else
+	{
 	  if (common_type != temp_type && temp_type != PT_TYPE_MAYBE
 	      && (!PT_IS_NUMERIC_TYPE (temp_type) || !PT_IS_NUMERIC_TYPE (common_type)))
 	    {
@@ -5991,7 +6000,7 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 	  data_type->info.data_type.collation_id = collation_id;
 	}
 
-      arg2 = pt_wrap_collection_with_cast_op (parser, arg2, sig.arg2_type.val.type, data_type, false);
+      arg2 = pt_wrap_collection_with_cast_op (parser, arg2, sig.arg2_type.val.type, data_type, false, true);
       if (!arg2)
 	{
 	  return NULL;
@@ -9498,11 +9507,13 @@ pt_wrap_select_list_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * query, PT_T
  *   data_type(in): the type of the elements of the collection
  *   p(in)	  : the precision of the collection elements
  *   s(in)	  : the scale of the collection elements
+ *   from_members(in): set_data was made from the typed members of arg, as for the list of an IN, not given by a
+ *		       declared type
  */
 
 PT_NODE *
 pt_wrap_collection_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE_ENUM set_type, PT_NODE * set_data,
-				 bool for_collation)
+				 bool for_collation, bool from_members)
 {
   PT_NODE *new_att, *set_dt, *next_att;
 
@@ -9522,6 +9533,17 @@ pt_wrap_collection_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE
 	    while (arg_list)
 	      {
 		next_att = arg_list->next;
+
+		/* the precision and scale of a numeric type made from the members come from the members typed at
+		 * compile time only: a cast to them would cut the digits of a member typed at execution (a host
+		 * variable or an expression over one), which compares as a number as it is, and a NULL needs no cast */
+		if (from_members && is_numeric
+		    && (arg_list->type_enum == PT_TYPE_MAYBE || arg_list->type_enum == PT_TYPE_NULL))
+		  {
+		    prev = arg_list;
+		    arg_list = next_att;
+		    continue;
+		  }
 
 		if ((set_data->type_enum != arg_list->type_enum
 		     && (!is_numeric || !PT_IS_NUMERIC_TYPE (arg_list->type_enum)))
@@ -24157,7 +24179,7 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 
 	  if (apply_wrap_cast)
 	    {
-	      node = pt_wrap_collection_with_cast_op (parser, node, node->type_enum, dt, true);
+	      node = pt_wrap_collection_with_cast_op (parser, node, node->type_enum, dt, true, false);
 	      /* flag PT_EXPR_INFO_CAST_COLL_MODIFIER is not set here; COLLATE modifier is not supported for this
 	       * context */
 	    }
