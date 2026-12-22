@@ -172,12 +172,16 @@ struct t_srv_handle
   bool is_fetch_completed;
   bool is_holdable;
   bool is_from_current_transaction;
+  bool has_column_signature;	/* the PREPARE reply typed every result column of a SELECT */
+  UINT64 column_signature;	/* of the result columns of the PREPARE reply (db_get_column_signature ()) */
+  bool columns_in_execute_reply;	/* every execute reply carries the column info (adopted by a query replace fallback) */
 
   INT64 *internal_lob_upload_tokens;	/* uploads bound to this statement; released with it */
   int internal_lob_upload_token_count;
 
   /* CGW fields */
   void *cgw_hstmt;
+  void *cgw_bind_list;		/* values bound to cgw_hstmt (ODBC_BIND_INFO array, num_markers entries), malloc'd */
   void *cgw_col_binding;
   void *cgw_col_binding_buff;
   void *cgw_schema_info;	/* gateway schema_info rows (T_CGW_SCHEMA_ATTR array), malloc'd */
