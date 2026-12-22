@@ -5271,8 +5271,9 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 	}
       else if (gstats->groupby_hash_merge_skip != NULL)
 	{
-	  /* why the merge did not run -- no rows were left, the sort takes workers, or the groups' estimate says they
-	   * fold little (qexec_gby_hash_merge ()): the leftovers went to the sort as they were */
+	  /* why the merge did not run, or stopped after its first partition -- no rows were left, the sort takes
+	   * workers, the groups' estimate says they fold little, or the first partition folded little
+	   * (qexec_gby_hash_merge ()): the leftovers went to the sort as they were */
 	  fprintf (fp, ", hash merge: no (%s)", gstats->groupby_hash_merge_skip);
 	}
       if (gstats->batch_rows > 0)

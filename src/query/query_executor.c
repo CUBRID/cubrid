@@ -9614,9 +9614,18 @@ fold:
 	  qexec_gby_merge_free_list (thread_p, &part_parts[p]);
 	}
     }
-  if (rc != NO_ERROR || job.fold_little)
+  if (rc != NO_ERROR)
     {
-      /* given up: the sort takes the lists, which the merge only read, as they are */
+      goto end;
+    }
+  if (job.fold_little)
+    {
+      /* given up, by the leader's first partition too (qexec_gby_px_merge ()): the sort takes the lists, which the
+       * merge only read, as they are */
+      if (thread_is_on_trace (thread_p))
+	{
+	  xasl->groupby_stats.groupby_hash_merge_skip = "the first partition folds little";
+	}
       goto end;
     }
 
