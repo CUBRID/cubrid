@@ -9624,7 +9624,7 @@ fold:
        * merge only read, as they are */
       if (thread_is_on_trace (thread_p))
 	{
-	  xasl->groupby_stats.groupby_hash_merge_skip = "the first partition folds little";
+	  xasl->groupby_stats.groupby_hash_merge_skip = "the groups fold little";
 	}
       goto end;
     }
