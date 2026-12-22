@@ -168,8 +168,8 @@ extern int cgw_schema_info_attribute (SQLHDBC hdbc, char *table_name, T_CGW_SCHE
 extern int cgw_set_commit_mode (SQLHDBC hdbc, bool auto_commit);
 extern int cgw_execute (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, SQLLEN * row_count);
 extern int cgw_set_execute_info (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, int stmt_type);
-extern int cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int argc, void **argv,
-				ODBC_BIND_INFO ** ret_val);
+extern int cgw_make_bind_value (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int num_bind, int argc, void **argv);
+extern void cgw_free_bind_value (T_SRV_HANDLE * srv_handle);
 
 // Resultset funtions
 extern int cgw_cursor_close (T_SRV_HANDLE * srv_handle);
