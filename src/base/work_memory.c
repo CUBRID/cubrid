@@ -37,6 +37,7 @@
 #include "system_parameter.h"
 #include "storage_common.h"
 #include "error_manager.h"
+#include "xasl_cache.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -107,7 +108,23 @@ workmem_detect_available_ram (void)
     + ((log_buf_pages > 0) ? (uint64_t) log_buf_pages * log_pg_sz : 0ULL);
   uint64_t avail = (eff_bytes > shared_bytes + WORKMEM_MIN_AVAIL_RAM)
     ? (eff_bytes - shared_bytes) : WORKMEM_MIN_AVAIL_RAM;
-  return (size_t) avail;
+
+  /* The plan cache has a limit of its own and is not counted in the runtime memory, so its room is set aside here. At
+   * most half: the maximum assumes entries far larger than most plans, and a large max_plan_cache_entries must not leave
+   * the queries without memory. */
+  uint64_t plan_cache_bytes = (uint64_t) xcache_get_max_memory_size ();
+  if (plan_cache_bytes > avail / 2U)
+    {
+      if (er_is_initialized ())
+	{
+	  _er_log_debug (ARG_FILE_LINE,
+			 "WARNING: the plan cache may grow to %llu bytes (max_plan_cache_entries), more than half of the "
+			 "memory left beside the page and log buffers (%llu bytes); only half is set aside for it\n",
+			 (unsigned long long) plan_cache_bytes, (unsigned long long) avail);
+	}
+      plan_cache_bytes = avail / 2U;
+    }
+  return (size_t) MAX (avail - plan_cache_bytes, WORKMEM_MIN_AVAIL_RAM);
 }
 
 static inline int64_t
@@ -227,7 +244,7 @@ workmem_refresh_config (void)
 	{
 	  _er_log_debug (ARG_FILE_LINE,
 			 "WARNING: runtime_memory_limit (%zu bytes) is larger than the memory left beside the page and log "
-			 "buffers (%zu bytes)\n", limit, avail);
+			 "buffers and the plan cache (%zu bytes)\n", limit, avail);
 	}
     }
 
