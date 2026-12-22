@@ -1336,6 +1336,11 @@ stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
   sig = new (std::nothrow) PL_SIGNATURE_TYPE;
 #endif
 
+  if (sig != NULL)
+    {
+      sig->is_disposable = !get_xasl_unpack_info_ptr (thread_p)->use_xasl_clone;
+    }
+
   if (stx_mark_struct_visited (thread_p, ptr, sig) == ER_FAILED || stx_build_pl_sig (thread_p, ptr, sig) == NULL)
     {
       return NULL;
@@ -1369,6 +1374,11 @@ stx_restore_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr)
 #else
   sig_array = new (std::nothrow) PL_SIGNATURE_ARRAY_TYPE;
 #endif
+
+  if (sig_array != NULL)
+    {
+      sig_array->is_disposable = !get_xasl_unpack_info_ptr (thread_p)->use_xasl_clone;
+    }
 
   if (stx_mark_struct_visited (thread_p, ptr, sig_array) == ER_FAILED ||
       stx_build_pl_sig_array (thread_p, ptr, sig_array) == NULL)

@@ -169,11 +169,7 @@ namespace cubpl
     is_parallel_enabled = false;
     memset (&ext, 0, sizeof (pl_ext));
 
-#if defined (SERVER_MODE)
-    is_disposable = (thread_get_thread_entry_info ()->private_heap_id != 0);
-#else
     is_disposable = true;
-#endif
   }
 
   pl_signature::~pl_signature ()
@@ -395,11 +391,7 @@ namespace cubpl
     : num_sigs {0}
     , sigs {nullptr}
   {
-#if defined (SERVER_MODE)
-    is_disposable = (thread_get_thread_entry_info ()->private_heap_id != 0);
-#else
     is_disposable = true;
-#endif
   }
 
   pl_signature_array::~pl_signature_array ()
