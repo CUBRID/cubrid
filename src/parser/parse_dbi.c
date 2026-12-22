@@ -1226,7 +1226,7 @@ pt_value_to_db (PARSER_CONTEXT * parser, PT_NODE * value)
       if (db_value)
 	{
 	  const DB_TYPE bound_type = DB_VALUE_DOMAIN_TYPE (db_value);
-	  char name[256];
+	  TP_DOMAIN_STATUS status;
 
 	  internal_lob_marker = db_value_get_internal_lob_marker (db_value);
 	  if (value->type_enum != PT_TYPE_NONE && value->type_enum != PT_TYPE_NULL && value->type_enum != PT_TYPE_MAYBE
@@ -1239,13 +1239,13 @@ pt_value_to_db (PARSER_CONTEXT * parser, PT_NODE * value)
 	       * and the host variable provided by the user */
 
 	      hv_dom = tp_domain_cache (hv_dom);
-	      if (!hv_dom	/* must be cached before use! */
-		  || tp_value_cast (db_value, db_value, hv_dom, false) != DOMAIN_COMPATIBLE)
+	      /* must be cached before use! */
+	      status = hv_dom ? tp_value_cast (db_value, db_value, hv_dom, false) : DOMAIN_INCOMPATIBLE;
+	      if (status != DOMAIN_COMPATIBLE)
 		{
-		  PT_ERRORmf2 (parser, value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			       "host var", pt_host_var_coerce_target (parser, value->info.host_var.index, bound_type,
-								      pt_node_to_db_domain_name (value), name,
-								      sizeof (name)));
+		  pt_host_var_coerce_error (parser, value, status,
+					    hv_dom ? TP_DOMAIN_TYPE (hv_dom) : DB_TYPE_NULL,
+					    value->info.host_var.index, bound_type, pt_node_to_db_domain_name (value));
 		  return NULL;
 		}
 
@@ -1281,14 +1281,12 @@ pt_value_to_db (PARSER_CONTEXT * parser, PT_NODE * value)
 			  /* to prevent padding, skip these cases */
 			}
 		      /* cast db_value */
-		      else if (tp_value_cast_preserve_domain (db_value, db_value, value->expected_domain, false, true)
-			       != DOMAIN_COMPATIBLE)
+		      else if ((status = tp_value_cast_preserve_domain (db_value, db_value, value->expected_domain,
+									false, true)) != DOMAIN_COMPATIBLE)
 			{
-			  PT_ERRORmf2 (parser, value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-				       "host var", pt_host_var_coerce_target (parser, value->info.host_var.index,
-									      bound_type,
-									      pr_type_name (expected_db_type), name,
-									      sizeof (name)));
+			  pt_host_var_coerce_error (parser, value, status, expected_db_type,
+						    value->info.host_var.index, bound_type,
+						    pr_type_name (expected_db_type));
 			  return NULL;
 			}
 		    }
@@ -1306,13 +1304,14 @@ pt_value_to_db (PARSER_CONTEXT * parser, PT_NODE * value)
 		    }
 		  hv_dom = pt_node_to_db_domain (parser, value, NULL);
 		  hv_dom = tp_domain_cache (hv_dom);
-		  if (!hv_dom	/* domain must be cached before use! */
-		      || tp_value_coerce (db_value, db_value, hv_dom) != DOMAIN_COMPATIBLE)
+		  /* domain must be cached before use! */
+		  status = hv_dom ? tp_value_coerce (db_value, db_value, hv_dom) : DOMAIN_INCOMPATIBLE;
+		  if (status != DOMAIN_COMPATIBLE)
 		    {
-		      PT_ERRORmf2 (parser, value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-				   "host var", pt_host_var_coerce_target (parser, value->info.host_var.index,
-									  bound_type, pt_node_to_db_domain_name (value),
-									  name, sizeof (name)));
+		      pt_host_var_coerce_error (parser, value, status,
+						hv_dom ? TP_DOMAIN_TYPE (hv_dom) : DB_TYPE_NULL,
+						value->info.host_var.index, bound_type,
+						pt_node_to_db_domain_name (value));
 		      return NULL;
 		    }
 		  value->expected_domain = hv_dom;
@@ -3306,6 +3305,35 @@ pt_host_var_coerce_target (const PARSER_CONTEXT * parser, int index, DB_TYPE typ
 }
 
 /*
+ * pt_host_var_coerce_error () - report that the value of a host variable did not convert to its target type
+ *   parser(in): parser context
+ *   node(in): the host variable, or NULL
+ *   status(in): how the conversion failed; DOMAIN_ERROR is an error set by the conversion, not a type conflict
+ *   target_type(in): the type converted to
+ *   index(in): the host variable's index
+ *   value_type(in): the type of the bound value
+ *   target(in): the name of the target type in the message
+ *
+ * Note: a value converted to BFILE/CFILE gets a LOB file; when the file cannot be made (e.g. the LOB directory is
+ *   missing), the external storage error says why, not that the value cannot be coerced (CBRD-28899)
+ */
+void
+pt_host_var_coerce_error (PARSER_CONTEXT * parser, PT_NODE * node, TP_DOMAIN_STATUS status, DB_TYPE target_type,
+			  int index, DB_TYPE value_type, const char *target)
+{
+  char name[256];
+
+  if (status == DOMAIN_ERROR && TP_IS_LOBFILE_TYPE (target_type) && ER_IS_ES_ERROR (er_errid ()))
+    {
+      PT_ERRORc (parser, node, er_msg ());
+      return;
+    }
+
+  PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
+	       pt_host_var_coerce_target (parser, index, value_type, target, name, sizeof (name)));
+}
+
+/*
  * pt_cast_bind_copy_value () - CBRD-27583: the value a bind copy's position reads, the bound value cast
  *   into the column's CHAR(n) as the reduction of a literal casts it (qo_reduce_equality_terms): a value longer than
  *   the column, a string or the text of a number or a date, is cut, which the reduced term, still ANDed, rejects.
@@ -3348,10 +3376,8 @@ pt_set_derived_host_variable (PARSER_CONTEXT * parser, int index, const DB_VALUE
   if (status != DOMAIN_COMPATIBLE)
     {
       const char *target = pt_type_enum_to_db_domain_name (pt_db_to_type_enum (TP_DOMAIN_TYPE (domain)));
-      char name[256];
-      PT_ERRORmf2 (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
-		   pt_host_var_coerce_target (parser, index, DB_VALUE_DOMAIN_TYPE (source), target, name,
-					      sizeof (name)));
+      pt_host_var_coerce_error (parser, NULL, status, TP_DOMAIN_TYPE (domain), index,
+				DB_VALUE_DOMAIN_TYPE (source), target);
       return ER_FAILED;
     }
   if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (domain)) && TP_DOMAIN_TYPE (domain) != DB_VALUE_DOMAIN_TYPE (source)
@@ -3620,13 +3646,12 @@ pt_set_host_variables (PARSER_CONTEXT * parser, int count, DB_VALUE * values)
 	{
 	  DB_TYPE val_type = db_value_type (val);
 
-	  if (tp_value_cast_preserve_domain (val, hv, hv_dom, false, true) != DOMAIN_COMPATIBLE)
+	  TP_DOMAIN_STATUS status = tp_value_cast_preserve_domain (val, hv, hv_dom, false, true);
+	  if (status != DOMAIN_COMPATIBLE)
 	    {
-	      char name[256];
 	      typ = TP_DOMAIN_TYPE (hv_dom);
 	      const char *target = pt_type_enum_to_db_domain_name (pt_db_to_type_enum (typ));
-	      PT_ERRORmf2 (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
-			   pt_host_var_coerce_target (parser, i, val_type, target, name, sizeof (name)));
+	      pt_host_var_coerce_error (parser, NULL, status, typ, i, val_type, target);
 	      return;
 	    }
 	  if (TP_IS_CHAR_TYPE (hv_dom->type->id) && !pt_host_var_is_assignment (parser, i))

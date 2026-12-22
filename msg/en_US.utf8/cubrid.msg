@@ -1544,7 +1544,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1414 Column "%1$s" of "%2$s" already has a sensitivity label.
 1415 Column "%1$s" of "%2$s" has no sensitivity label.
 1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
-1417 Unused error code.
+1417 The Unix domain socket path "%1$s" is too long: it is %2$d bytes, but at most %3$d bytes are allowed. Use a shorter directory path.
 1418 The transaction was rolled back instead of committed, because a statement of it failed with error %1$d after its changes had been made, and they could not be undone.
 1419 %1$s
 
@@ -1589,24 +1589,46 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1443 The transaction is prepared to commit and waits for its decision: only COMMIT or ROLLBACK is accepted.
 
-1444 Package "%1$s" already exists.
-1445 Package Body "%1$s" already exists.
-1446 Package "%1$s" does not exist.
-1447 Package Body "%1$s" does not exist.
-1448 Package compile error: %1$s
-1449 The owner or a member of DBA group can %1$s a package.
-1450 Dropping a system generated package is not allowed.
-1451 Package procedure's unique name must be shorter than 255 bytes.
-1452 Duplicate package name '%1$s' in the name list.
+1444 Writeset key construction failed: %1$s.
 
-1453 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+1445 No prepared transaction branch matches %1$s.
 
-1454 %1$s cannot be applied to package routine '%2$s'.
-1455 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
-1456 Creating a system generated package or its body is not allowed.
-1457 Altering a system generated package is not allowed.
+1446 %1$d prepared transaction branches match XID %2$s. Specify the branch with its transaction index (-i).
 
-1458 Last Error
+1447 Heuristic %1$s of the prepared transaction branch XID %2$s (transaction index %3$d), decided by the DBA.
+
+1448 The %1$s decision for the transaction branch XID %2$s conflicts with the heuristic %3$s decided on this database. Check the data of the global transaction, then remove the heuristic record with cubrid killtran --forget.
+
+1449 Nothing to forget matches %1$s.
+
+1450 The %1$s decision for GTRID %2$d, BQUAL %3$d is being delivered now. Try again.
+
+1451 Forgot %1$s, as the DBA requested.
+
+1452 The prepared transaction branch %1$s (transaction index %2$d) is in use by a client. Try again after the client disconnects, or disconnect it with cubrid killtran -i and that transaction index.
+
+1453 %1$d undelivered decisions match %2$s, and none of them is queued. Restart the server so that recovery queues them, then forget them again.
+
+1454 Cannot define class %1$s because its fixed-length columns alone make every record at least %2$d bytes, which exceeds the maximum record size (%3$d bytes). A record must fit in one page, and fixed-length columns take their full size even when NULL and cannot move to out-of-row storage (OOS). Reduce the size or number of fixed-length columns.
+
+1455 Package "%1$s" already exists.
+1456 Package Body "%1$s" already exists.
+1457 Package "%1$s" does not exist.
+1458 Package Body "%1$s" does not exist.
+1459 Package compile error: %1$s
+1460 The owner or a member of DBA group can %1$s a package.
+1461 Dropping a system generated package is not allowed.
+1462 Package procedure's unique name must be shorter than 255 bytes.
+1463 Duplicate package name '%1$s' in the name list.
+
+1464 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+
+1465 %1$s cannot be applied to package routine '%2$s'.
+1466 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1467 Creating a system generated package or its body is not allowed.
+1468 Altering a system generated package is not allowed.
+
+1469 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

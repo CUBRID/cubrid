@@ -43,6 +43,7 @@
 #include "broker_cas_cci.h"
 #include "shard_shm.h"
 #include "broker_acl.h"
+#include "broker_util.h"
 #include "system_parameter.h"
 
 #ifndef min
@@ -3874,6 +3875,12 @@ proxy_io_connect_to_broker (void)
   /* FOR DEBUG */
   PROXY_LOG (PROXY_LOG_MODE_NOTICE, "Connect to broker. (port_name:[%s]).", port_name);
 
+  if (!ut_is_valid_unix_socket_path (port_name))
+    {
+      PROXY_LOG (PROXY_LOG_MODE_ERROR, "The socket path is too long. (port_name:[%s]).", port_name);
+      return (-1);
+    }
+
   if ((fd = socket (AF_UNIX, SOCK_STREAM, 0)) < 0)
     {
       return (-1);
@@ -3881,7 +3888,7 @@ proxy_io_connect_to_broker (void)
 
   memset (&shard_sock_addr, 0, sizeof (shard_sock_addr));
   shard_sock_addr.sun_family = AF_UNIX;
-  strcpy (shard_sock_addr.sun_path, port_name);
+  strncpy_bufsize (shard_sock_addr.sun_path, port_name);
 #ifdef  _SOCKADDR_LEN		/* 4.3BSD Reno and later */
   len = sizeof (shard_sock_addr.sun_len) + sizeof (shard_sock_addr.sun_family) + strlen (shard_sock_addr.sun_path) + 1;
   shard_sock_addr.sun_len = len;
@@ -4001,6 +4008,12 @@ proxy_io_unixd_lsnr (char *unixd_sock_name)
   int len, backlog_size;
   struct sockaddr_un shard_sock_addr;
 
+  if (!ut_is_valid_unix_socket_path (unixd_sock_name))
+    {
+      PROXY_LOG (PROXY_LOG_MODE_ERROR, "The socket path is too long. (port_name:[%s]).", unixd_sock_name);
+      return (-1);
+    }
+
   if ((fd = socket (AF_UNIX, SOCK_STREAM, 0)) < 0)
     {
       return (-1);
@@ -4008,7 +4021,7 @@ proxy_io_unixd_lsnr (char *unixd_sock_name)
 
   memset (&shard_sock_addr, 0, sizeof (shard_sock_addr));
   shard_sock_addr.sun_family = AF_UNIX;
-  strcpy (shard_sock_addr.sun_path, unixd_sock_name);
+  strncpy_bufsize (shard_sock_addr.sun_path, unixd_sock_name);
 
 #ifdef  _SOCKADDR_LEN		/* 4.3BSD Reno and later */
   len = sizeof (shard_sock_addr.sun_len) + sizeof (shard_sock_addr.sun_family) + strlen (shard_sock_addr.sun_path) + 1;

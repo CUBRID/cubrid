@@ -29,6 +29,7 @@
 #if !defined(WINDOWS)
 #include <sys/types.h>
 #include <sys/wait.h>
+#include "tcp.h"
 #endif
 
 #include "thread_manager.hpp"
@@ -712,6 +713,18 @@ pl_server_init (const char *db_name)
       return NO_ERROR;
     }
 #endif
+
+#if !defined (WINDOWS)
+  if (prm_get_bool_value (PRM_ID_STORED_PROCEDURE_UDS))
+    {
+      /* cub_pl cannot bind this path however many times it is started. report it now, not after all the retries. */
+      int error = css_check_unix_socket_path (pl_get_socket_file_path (db_name));
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+#endif /* !WINDOWS */
 
   pl_server_manager = new cubpl::server_manager (db_name);
   pl_server_manager->start ();

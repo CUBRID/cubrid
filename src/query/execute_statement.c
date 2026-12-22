@@ -57,6 +57,7 @@
 #include "parser_message.h"
 #include "system_parameter.h"
 #include "execute_statement.h"
+#include "bind_variant.h"
 #if defined(WINDOWS)
 #include "misc_string.h"
 #endif
@@ -100,6 +101,7 @@
 #include "method_callback.hpp"
 #include "sp_context_rules.hpp"
 #include "network.h"
+#include "histogram_cl.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -229,6 +231,8 @@ static PT_NODE *do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser,
 static int do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
 static void do_auto_parameterize_internal_lob_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
 static int do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
+static bool do_leaves_plan_to_first_execution (PARSER_CONTEXT * parser, PT_NODE * statement, bool may_defer_plan,
+					       int *err);
 static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * statement,
 			       const char **savepoint_name, int *row_count_ptr);
 static void init_compile_context (PARSER_CONTEXT * parser);
@@ -4550,14 +4554,33 @@ static int
 do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int err = NO_ERROR;
+  bool may_defer_plan = parser->flag.may_defer_plan;
 
   init_compile_context (parser);
+
+  /* CBRD-28656: only the statement itself may leave its plan to the first execution, which makes that plan
+   * alone: not a subquery prepared ahead of it, nor the SELECT a client-side UPDATE, DELETE or MERGE prepares */
+  parser->flag.may_defer_plan = 0;
 
   /* All CTE and sub-queries included in the query must be prepared first. */
   err = do_check_subquery_cache (parser, statement);
   if (err != NO_ERROR)
     {
       return err;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_DELETE:
+    case PT_UPDATE:
+    case PT_SELECT:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+    case PT_UNION:
+      parser->flag.may_defer_plan = may_defer_plan;
+      break;
+    default:
+      break;
     }
 
   switch (statement->node_type)
@@ -4587,6 +4610,7 @@ do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
       /* there are no actions for other types of statements */
       break;
     }
+  parser->flag.may_defer_plan = 0;
 
 err_exit:
   return ((err == ER_FAILED && (err = er_errid ()) == NO_ERROR) ? ER_GENERIC_ERROR : err);
@@ -6691,6 +6715,8 @@ get_savepoint_name_from_db_value (DB_VALUE * val)
   (&(ref)->info.event_object)
 
 static int tr_savepoint_number = 0;
+/* used to generate unique savepoint names */
+static int delete_savepoint_number = 0;
 
 static int merge_mop_list_extension (DB_OBJLIST * new_objlist, DB_OBJLIST ** list);
 static DB_TRIGGER_EVENT convert_event_to_tr_event (const PT_EVENT_TYPE ev);
@@ -6701,7 +6727,7 @@ static int check_trigger (DB_TRIGGER_EVENT event, PT_DO_FUNC * do_func, PARSER_C
 static int check_merge_trigger (PT_DO_FUNC * do_func, PARSER_CONTEXT * parser, PT_NODE * statement);
 static char **find_update_columns (int *count_ptr, PT_NODE * statement);
 static void get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char **source,
-			       PT_NODE * statement);
+			       PT_NODE * statement, PT_NODE * create, int text_start, int text_end);
 static char *append_block_text (PARSER_CONTEXT * parser, char *text, const char *tail);
 static char *append_block_name (PARSER_CONTEXT * parser, char *text, const char *name);
 static char *make_block_procedure_sql (PARSER_CONTEXT * parser, const char *quoted_name, const char *block,
@@ -7473,6 +7499,7 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
   PT_NODE *node = NULL;
   int affected_count, error = 0;
   PT_NODE *next = NULL;
+  const char *savepoint_name = NULL;
 
   if (prm_get_bool_value (PRM_ID_BLOCK_NOWHERE_STATEMENT) && statement->info.delete_.search_cond == NULL)
     {
@@ -7491,6 +7518,18 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 	{
 	  return 0;
 	}
+
+      /* the tables are deleted one after the other, and a failure at a later one undoes them all */
+      savepoint_name = mq_generate_name (parser, "UmdsP", &delete_savepoint_number);
+      if (savepoint_name == NULL)
+	{
+	  return ER_GENERIC_ERROR;
+	}
+      error = tran_system_savepoint (savepoint_name);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   if (statement->flag.use_auto_commit)
@@ -7507,7 +7546,7 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
    * classes beacuse the original join would have deleted no record */
   if (error <= NO_ERROR)
     {
-      return error;
+      goto end;
     }
 
   affected_count = error;
@@ -7523,7 +7562,7 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 	  node->next = next;
 	  if (error < NO_ERROR)
 	    {
-	      return error;
+	      goto end;
 	    }
 	  affected_count += error;
 
@@ -7531,7 +7570,16 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 	}
     }
 
-  return affected_count;
+  error = affected_count;
+
+end:
+  /* the savepoint has gone with a transaction that the server ended */
+  if (error < NO_ERROR && savepoint_name != NULL && error != ER_LK_UNILATERALLY_ABORTED
+      && !tran_was_latest_query_ended ())
+    {
+      (void) tran_abort_upto_system_savepoint (savepoint_name);
+    }
+  return error;
 }
 
 /*
@@ -7668,6 +7716,9 @@ do_check_update_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
  *   type(out): Returned type of the activity
  *   source(out) : Returned source of the activity (sometimes NULL)
  *   statement(in): Sub-tree for the condition or action expression
+ *   create(in): the CREATE TRIGGER statement
+ *   text_start(in): position of the condition or the action in the text of the statement
+ *   text_end(in): end of the condition or the action
  *
  * Note:
  *    This is used to convert a parser sub-tree into the corresponding
@@ -7677,11 +7728,14 @@ do_check_update_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
  *    anyway (they aren't inside the proper scope), we just convert
  *    them back into strings with parser_print_tree and let the trigger manager
  *    call pt_compile_trigger_stmt when necessary.
+ *    The text as it is written is used instead when it can be (see pt_trigger_text_as_written ()).
  */
 static void
-get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char **source, PT_NODE * statement)
+get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char **source, PT_NODE * statement,
+		   PT_NODE * create, int text_start, int text_end)
 {
-  PT_NODE *str;
+  PT_NODE *str, *expr;
+  const char *written;
   unsigned int save_custom;
 
   *type = TR_ACT_NULL;
@@ -7713,9 +7767,29 @@ get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char
 	{
 	  /* complex expression */
 	  *type = TR_ACT_EXPRESSION;
+	  expr = statement;
 	  save_custom = parser->custom_print;
+	  /* This text is compiled again: a remote table the condition or the statement reads stays as written.
+	   * A statement that changes a remote table is not rewritten at that compile, so its text is left as it was. */
+	  if (statement->node_type == PT_TRIGGER_ACTION)
+	    {
+	      expr = statement->info.trigger_action.expression;
+	    }
+	  parser->flag.print_dblink_src_as_written = (expr != NULL && !PT_IS_DBLINK_DML_QUERY (expr));
 	  *source = parser_print_tree_with_quotes (parser, statement);
+	  parser->flag.print_dblink_src_as_written = 0;
 	  parser->custom_print = save_custom;
+
+	  /* kept as it is written when it can be, which compiles to what this statement means */
+	  if (*source != NULL)
+	    {
+	      written = pt_trigger_text_as_written (parser, expr, create->info.create_trigger.text,
+						    create->info.create_trigger.text_base, text_start, text_end, false);
+	      if (written != NULL)
+		{
+		  *source = written;
+		}
+	    }
 	}
     }
 }
@@ -8299,7 +8373,9 @@ do_create_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
   cond = PT_NODE_COND (statement);
   cond_time = PT_NODE_COND_TIME (statement);
   /* note that cond_type can only be TR_ACT_EXPRESSION, if there is no conditino node, cond_source will be left NULL */
-  get_activity_info (parser, &cond_type, &cond_source, cond);
+  get_activity_info (parser, &cond_type, &cond_source, cond, statement,
+		     statement->info.create_trigger.condition_text_start,
+		     statement->info.create_trigger.condition_text_end);
 
   action = PT_NODE_ACTION (statement);
   action_time = PT_NODE_ACTION_TIME (statement);
@@ -8329,7 +8405,9 @@ do_create_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
   else
     {
-      get_activity_info (parser, &action_type, &action_source, action);
+      get_activity_info (parser, &action_type, &action_source, action, statement,
+			 statement->info.create_trigger.action_text_start,
+			 statement->info.create_trigger.action_text_end);
     }
 
   trigger =
@@ -9314,7 +9392,6 @@ update_object_by_oid (PARSER_CONTEXT * parser, PT_NODE * statement, UPDATE_TYPE 
       error = obj_inst_lock (oid, 1);
       if (error != NO_ERROR)
 	{
-	  PT_INTERNAL_ERROR (parser, "update_object_by_oid failed to lock object.");
 	  return error;
 	}
       /* the lock marks the row dirty before it changes: a flush during the assignments need not write it */
@@ -10883,12 +10960,19 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_OBJECT *class_obj;
   int has_trigger, has_unique, has_any_update_trigger, au_save, has_virt = 0;
   bool server_update;
+  bool may_defer_plan;
 
   if (parser == NULL || statement == NULL)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       return ER_OBJ_INVALID_ARGUMENTS;
     }
+
+  /* CBRD-28656: a single server-side UPDATE may leave its plan to the first execution; the SELECT a client-side
+   * one prepares below may not */
+  may_defer_plan = parser->flag.may_defer_plan && statement->next == NULL;
+  parser->flag.may_defer_plan = 0;
+  statement->flag.plan_deferred = 0;
 
   for (err = NO_ERROR; statement && (err >= NO_ERROR); statement = statement->next)
     {
@@ -11109,7 +11193,17 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 		}
 	    }
 
-	  if (stream.xasl_id == NULL && err == NO_ERROR)
+	  if (stream.xasl_id == NULL && err == NO_ERROR && contextp->recompile_xasl == false
+	      && do_leaves_plan_to_first_execution (parser, statement, may_defer_plan, &err))
+	    {
+	      /* CBRD-28656: no plan in the cache, and the one made now would be planned again by the first
+	       * execution: that execution makes the only one (see do_prepare_select ()) */
+	      statement->flag.plan_deferred = 1;
+	      statement->flag.hv_pred_plan_unpeeked = 1;
+	      statement->flag.limit_guess_unpeeked = 0;
+	      statement->flag.use_plan_cache = 0;
+	    }
+	  else if (stream.xasl_id == NULL && err == NO_ERROR)
 	    {
 	      /* cache not found; make XASL from the parse tree including query optimization and plan generation */
 
@@ -11271,6 +11365,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = pt_copy_upddel_hints_to_select (parser, statement, select_statement);
 	      if (err != NO_ERROR)
 		{
+		  select_statement->info.query.with = NULL;
 		  parser_free_tree (parser, select_statement);
 		  AU_RESTORE (au_save);
 		  break;
@@ -11284,6 +11379,9 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
+	      /* the WITH clause belongs to the UPDATE statement, so detach it before freeing the select */
+	      assert (select_statement->info.query.with == statement->info.update.with);
+	      select_statement->info.query.with = NULL;
 	      parser_free_tree (parser, select_statement);
 	    }
 	  else
@@ -11327,6 +11425,29 @@ do_get_internal_lob_direct_class_oid (DB_OBJECT * class_obj)
       return NULL;
     }
   return ws_oid (class_obj);
+}
+
+/*
+ * do_has_internal_lob_host_var () - Does any host variable hold a BLOB/CLOB value?
+ *
+ * The class and the host variable flags of an Internal LOB DML are read for such a value only, so a statement
+ * without one skips the class fetch, a server request under auto-commit, and the parse tree walk.
+ */
+static bool
+do_has_internal_lob_host_var (const PARSER_CONTEXT * parser)
+{
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+
+  for (int i = 0; i < var_count; i++)
+    {
+      const DB_VALUE *value = &parser->host_variables[i];
+
+      if (!DB_IS_NULL (value) && TP_IS_LOB_TYPE (DB_VALUE_TYPE (value)))
+	{
+	  return true;
+	}
+    }
+  return false;
 }
 
 static PT_NODE *
@@ -11390,7 +11511,8 @@ do_mark_internal_lob_direct_assignments (PARSER_CONTEXT * parser, PT_NODE * assi
 /*
  * do_get_internal_lob_direct_host_vars () - Flag the host variables that are LOB column values as they are
  *   return: error code
- *   direct_vars_out (out): one flag per host variable, or NULL to treat all as such; free with free_and_init ()
+ *   direct_vars_out (out): one flag per host variable, or NULL when none holds a LOB value; free with
+ *                          free_and_init ()
  *
  * Only such a value is streamed as a DML slot, resolved when the row is written. A LOB parameter inside an
  * expression, CLOB_TO_CHAR (?) for one, is sent with its content like any other parameter.
@@ -11403,7 +11525,7 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
   bool *direct_vars;
 
   *direct_vars_out = NULL;
-  if (var_count <= 0)
+  if (!do_has_internal_lob_host_var (parser))
     {
       return NO_ERROR;
     }
@@ -11459,7 +11581,7 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
 /*
  * do_get_internal_lob_used_host_vars () - Flag the host variables a statement uses
  *   return: error code
- *   used_vars_out (out): one flag per host variable of the parser, or NULL to treat all as used;
+ *   used_vars_out (out): one flag per host variable of the parser, or NULL when none holds a LOB value;
  *                        free with free_and_init ()
  *
  * The statements of one buffer share a host variable array, so it still holds the LOB values of earlier statements;
@@ -11472,7 +11594,7 @@ do_get_internal_lob_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement
   bool *used_vars;
 
   *used_vars_out = NULL;
-  if (var_count <= 0)
+  if (!do_has_internal_lob_host_var (parser))
     {
       return NO_ERROR;
     }
@@ -11852,8 +11974,9 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = execute_query_with_internal_lob_dml (statement->xasl_id, &parser->query_id,
 							 parser->host_var_count + parser->auto_param_count,
 							 parser->host_variables, &list_id, query_flag, NULL, NULL,
-							 do_get_internal_lob_update_class_oid (statement), used_vars,
-							 direct_vars);
+							 used_vars != NULL
+							 ? do_get_internal_lob_update_class_oid (statement) : NULL,
+							 used_vars, direct_vars);
 	    }
 	  else
 	    {
@@ -11994,9 +12117,6 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
  * DO functions for delete statements
  *
  */
-
-/* used to generate unique savepoint names */
-static int delete_savepoint_number = 0;
 
 static int select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE * delete_stmt);
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -12248,7 +12368,11 @@ delete_list_by_oids (PARSER_CONTEXT * parser, PT_NODE * statement, QFILE_LIST_ID
 
   while ((error >= NO_ERROR) && cursor_status == DB_CURSOR_SUCCESS)
     {
-      error = cursor_get_tuple_value_list (&cursor_id, attrs_cnt, oids);
+      if (cursor_get_tuple_value_list (&cursor_id, attrs_cnt, oids) != NO_ERROR)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto cleanup;
+	}
       /* The select list contains instance OID - class OID pairs */
       for (idx = 0; idx < attrs_cnt && error >= NO_ERROR; idx++)
 	{
@@ -12711,11 +12835,22 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
   bool server_delete, has_virt_obj;
   PT_NODE *node = NULL;
   PT_NODE *save_stmt = statement;
+  bool may_defer_plan;
 
   if (parser == NULL)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  /* CBRD-28656: a single server-side DELETE may leave its plan to the first execution; the SELECT a client-side
+   * one prepares below and the statements of a multi-table DELETE may not */
+  may_defer_plan = (parser->flag.may_defer_plan && statement != NULL && statement->next == NULL && parent == NULL
+		    && statement->info.delete_.del_stmt_list == NULL);
+  parser->flag.may_defer_plan = 0;
+  if (statement != NULL)
+    {
+      statement->flag.plan_deferred = 0;
     }
 
   for (err = NO_ERROR; statement && (err >= NO_ERROR); statement = statement->next)
@@ -12894,7 +13029,17 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 		  statement->flag.bind_watch_candidate = 1;
 		}
 	    }
-	  if (stream.xasl_id == NULL && err == NO_ERROR)
+	  if (stream.xasl_id == NULL && err == NO_ERROR && contextp->recompile_xasl == false
+	      && do_leaves_plan_to_first_execution (parser, statement, may_defer_plan, &err))
+	    {
+	      /* CBRD-28656: no plan in the cache, and the one made now would be planned again by the first
+	       * execution: that execution makes the only one (see do_prepare_select ()) */
+	      statement->flag.plan_deferred = 1;
+	      statement->flag.hv_pred_plan_unpeeked = 1;
+	      statement->flag.limit_guess_unpeeked = 0;
+	      statement->flag.use_plan_cache = 0;
+	    }
+	  else if (stream.xasl_id == NULL && err == NO_ERROR)
 	    {
 	      /* cache not found; make XASL from the parse tree including query optimization and plan generation */
 
@@ -12992,6 +13137,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	  err = pt_copy_upddel_hints_to_select (parser, statement, select_statement);
 	  if (err != NO_ERROR)
 	    {
+	      select_statement->info.query.with = NULL;
 	      parser_free_tree (parser, select_statement);
 	      break;
 	    }
@@ -13009,6 +13155,9 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
+	      /* the WITH clause belongs to the DELETE statement, so detach it before freeing the select */
+	      assert (select_statement->info.query.with == delete_info->with);
+	      select_statement->info.query.with = NULL;
 	      parser_free_tree (parser, select_statement);
 	    }
 	  else
@@ -13771,6 +13920,7 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
   INT64 count = 0;
   QUERY_ID query_id_self = parser->query_id;
   QFILE_LIST_ID *list_id = NULL;
+  bool keep_query = false;	/* the query ends with the result, which still reads the keys from the list */
 
   XASL_STREAM stream;
 
@@ -13858,6 +14008,7 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
       if (parser->flag.return_generated_keys)
 	{
 	  statement->etc = (void *) list_id;
+	  keep_query = (error >= NO_ERROR);
 	}
       else
 	{
@@ -13865,7 +14016,10 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
-  pt_end_query (parser, query_id_self);
+  if (!keep_query)
+    {
+      pt_end_query (parser, query_id_self);
+    }
 
   /* mark the end of another level of xasl packing */
   pt_exit_packing_buf ();
@@ -14695,6 +14849,7 @@ do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * 
   int ret_code = 0;
   OID *oids = NULL;
   int oids_count = 0;
+  MOP row;
 
   retval = do_find_unique_constraint_violations (tmpl, true, &oids, &oids_count);
   if (retval != NO_ERROR)
@@ -14708,7 +14863,13 @@ do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * 
       return NO_ERROR;
     }
 
-  update_stmt->info.update.object = ws_mop (oids, NULL);
+  row = ws_mop (oids, NULL);
+  retval = locator_refresh_class_of_instance (row);
+  if (retval != NO_ERROR)
+    {
+      goto cleanup;
+    }
+  update_stmt->info.update.object = row;
 
   ret_code = update_object_by_oid (parser, update_stmt, ON_DUPLICATE_KEY_UPDATE);
   update_stmt->info.update.object = NULL;
@@ -14768,11 +14929,17 @@ do_replace_into (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * spec, PT_NO
   for (i = 0; i < oids_count; i++)
     {
       obj = ws_mop (&oids[i], NULL);
+      error = locator_refresh_class_of_instance (obj);
+      if (error != NO_ERROR)
+	{
+	  retval = error;
+	  goto cleanup;
+	}
       error = db_is_deleted (obj);
       if (error < 0)
 	{
-	  goto cleanup;
 	  retval = error;
+	  goto cleanup;
 	}
       if (error > 0)
 	{
@@ -15593,7 +15760,9 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		  /* get current tuple of subquery result */
 		  if (cursor_get_tuple_value_list (&cursor_id, degree, vals) != NO_ERROR)
 		    {
-		      break;
+		      cursor_close (&cursor_id);
+		      ASSERT_ERROR_AND_SET (cnt);
+		      goto cleanup;
 		    }
 
 		  error = evaluate_given_defaults (parser, given, vals + degree, false);
@@ -15694,10 +15863,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 			{
 			  /* there was an error, cleanup and return */
 			  cursor_close (&cursor_id);
-			  if (obj == NULL)
-			    {
-			      dbt_abort_object (otemplate);
-			    }
+			  dbt_abort_object (otemplate);
 			  cnt = error;
 			  goto cleanup;
 			}
@@ -15719,10 +15885,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		      if (error < 0)
 			{
 			  cursor_close (&cursor_id);
-			  if (obj == NULL)
-			    {
-			      dbt_abort_object (otemplate);
-			    }
+			  dbt_abort_object (otemplate);
 			  cnt = error;
 			  goto cleanup;
 			}
@@ -16489,19 +16652,18 @@ do_execute_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
   list_id = NULL;
 
   const OID *direct_class_oid = NULL;
-  if (statement->info.insert.spec != NULL)
-    {
-      PT_NODE *direct_flat = statement->info.insert.spec->info.spec.flat_entity_list;
-      DB_OBJECT *direct_class_obj = direct_flat != NULL ? direct_flat->info.name.db_object : NULL;
-      direct_class_oid = do_get_internal_lob_direct_class_oid (direct_class_obj);
-    }
-
   bool *used_vars = NULL, *direct_vars = NULL;
 
   err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
   if (err == NO_ERROR)
     {
       err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
+    }
+  if (err == NO_ERROR && used_vars != NULL && statement->info.insert.spec != NULL)
+    {
+      PT_NODE *direct_flat = statement->info.insert.spec->info.spec.flat_entity_list;
+      DB_OBJECT *direct_class_obj = direct_flat != NULL ? direct_flat->info.name.db_object : NULL;
+      direct_class_oid = do_get_internal_lob_direct_class_oid (direct_class_obj);
     }
   if (err == NO_ERROR)
     {
@@ -16520,12 +16682,11 @@ do_execute_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
       err = list_id->tuple_cnt;
       if (parser->flag.return_generated_keys)
 	{
+	  /* the query ends with the result, which still reads the keys from the list */
 	  statement->etc = (void *) list_id;
+	  return err;
 	}
-      else
-	{
-	  cursor_free_self_list_id (list_id);
-	}
+      cursor_free_self_list_id (list_id);
     }
 
   /* end the query; reset query_id and call qmgr_end_query() */
@@ -17139,7 +17300,7 @@ do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NOD
 
   /* append to a copy: the hash text is the statement's alias_print */
   text = collection.failed ? NULL : pt_append_string (parser, NULL, contextp->sql_hash_text);
-  text = (text != NULL) ? pt_append_string (parser, text, " [share") : NULL;
+  text = (text != NULL) ? pt_append_string (parser, text, SHARE_KEY_HEAD) : NULL;
   for (PT_SHARE_GROUP * group = collection.groups; group != NULL && text != NULL; group = group->next_collected)
     {
       const char *name = sm_get_ch_name (group->view);
@@ -17164,6 +17325,55 @@ do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NOD
     }
   contextp->sql_hash_text = text;
   return NO_ERROR;
+}
+
+/*
+ * do_leaves_plan_to_first_execution () - CBRD-28656: whether the prepare of a statement that found no plan in the
+ *   XASL cache makes none and leaves it to the first execution
+ * return	  : true to make no plan now
+ * parser (in)	  : parser context
+ * statement (in) : the statement being prepared, whose plan the cache does not have
+ * may_defer_plan (in) : the first execution of this statement is known to make a plan left to it
+ * err (out)	  : the error of a statistics check that ended the transaction; the answer is false then
+ *
+ * Note: a plan made without values for a statement one of whose host variable predicates a histogram prices
+ *	 carries HV_PRED_PLAN_UNPEEKED, and the first execution replaces it with the plan of its values: the
+ *	 statement is planned twice, and sessions that prepared before the first of them executed each replace
+ *	 the cache entry again. Making no plan here leaves one plan to make, and it enters the cache as a new
+ *	 entry: a session that finds the entry another one made meanwhile takes it.
+ *	 Only where the execution is known to make the plan (may_defer_plan: the statement the session prepares,
+ *	 not a subquery prepared ahead of it nor the SELECT of a client-side UPDATE or DELETE) and nothing asked
+ *	 for a plan now: a RECOMPILE, a compilation that only prints the plan. A target of the plan variants keeps its plan
+ *	 without values: it is the base entry the variants are registered under.
+ */
+static bool
+do_leaves_plan_to_first_execution (PARSER_CONTEXT * parser, PT_NODE * statement, bool may_defer_plan, int *err)
+{
+  *err = NO_ERROR;
+
+  if (!may_defer_plan || parser->flag.set_host_var || parser->host_var_count <= 0
+      || statement->flag.recompile || qo_need_skip_execution ())
+    {
+      return false;
+    }
+  if (!histogram_stmt_has_histogram_hv_predicate (parser, statement))
+    {
+      if (histogram_bind_check_aborted ())
+	{
+	  *err = er_errid ();
+	  if (*err == NO_ERROR)
+	    {
+	      assert (false);
+	      *err = ER_FAILED;
+	    }
+	}
+      return false;
+    }
+  if (prm_get_integer_value (PRM_ID_PLAN_CACHE_BIND_VARIANTS) > 0 && histogram_bind_watch_candidate (parser, statement))
+    {
+      return false;
+    }
+  return true;
 }
 
 /*
@@ -17263,6 +17473,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* the plan about to be looked up or compiled says again whether the statement is a target */
   statement->flag.bind_watch_candidate = 0;
   statement->info.query.limit_opt_flags = 0;
+  statement->flag.plan_deferred = 0;
   /* look up server's XASL cache for this query string and get XASL file id (XASL_ID) returned if found */
   contextp->recompile_xasl = statement->flag.recompile;
   if (statement->flag.recompile == 0)
@@ -17319,6 +17530,20 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  statement->info.query.limit_opt_flags = stream.xasl_header->xasl_flag & XASL_LIMIT_OPT_FLAGS;
 	}
+    }
+
+  if (stream.xasl_id == NULL && err == NO_ERROR && contextp->recompile_xasl == false
+      && do_leaves_plan_to_first_execution (parser, statement, parser->flag.may_defer_plan, &err))
+    {
+      /* CBRD-28656: the cache has no plan, and the one made now would be planned again by the first execution:
+       * that execution makes the only one. It is marked as a plan made without values is, so the first
+       * execution prices its values the same way */
+      statement->flag.plan_deferred = 1;
+      statement->flag.hv_pred_plan_unpeeked = 1;
+      statement->flag.limit_guess_unpeeked = 0;
+      statement->flag.use_plan_cache = 0;
+      statement->xasl_id = NULL;
+      return NO_ERROR;
     }
 
   if (stream.xasl_id == NULL && err == NO_ERROR)
@@ -17582,6 +17807,11 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   PT_NODE *hv, *save_next = NULL;
   PT_NODE **host_var_p, *prev;
   PT_MISC_TYPE save_flag;
+#if !defined (NDEBUG)
+  /* the heads of parser's lists that context appends to, to check below that parser's own lists stay as they were */
+  PT_NODE *orphans_at_entry = parser->orphans;
+  PT_NODE *false_queries_at_entry = parser->false_queries;
+#endif /* !NDEBUG */
 
   context = *parser;
 
@@ -17680,6 +17910,15 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   /* move blocks context added into parser's own list to avoid leaking them. */
   parser->string_blocks = context.string_blocks;
+  /* likewise the lists context appended to: when parser's list was empty, only context has the new head. this is
+   * right only while nothing adds to parser's own lists during the prepare; context only appends to their ends.
+   * the orphans (e.g. constants pt_make_regu_constant () copied) are freed by pt_free_orphans () after the execution
+   * or at the end of the session (db_close_session ()), and the false queries by parser_free_parser (). no prepare is
+   * known to start a new false query list (a folded value the prepare copies was already registered on parser at
+   * compile time), so handing back false_queries is defensive */
+  assert (parser->orphans == orphans_at_entry && parser->false_queries == false_queries_at_entry);
+  parser->orphans = context.orphans;
+  parser->false_queries = context.false_queries;
   /* and keep what context made for later compilations with parser: the histogram copies, and a plan text buffer the
    * subquery made larger -- while parser's own compilation has not started its plan text, which may sit in the old
    * buffer */
@@ -17802,6 +18041,8 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
       if (query_id != NULL_QUERY_ID && !tran_was_latest_query_ended ())
 	{
 	  qmgr_end_query (query_id);
+	  /* its statement reads the cache entry later */
+	  qmgr_hold_closed_queries (true);
 	}
 
       if (err != NO_ERROR)
@@ -17878,6 +18119,8 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   if (query_id != NULL_QUERY_ID && !tran_was_latest_query_ended ())
     {
       qmgr_end_query (query_id);
+      /* its statement reads the cache entry later */
+      qmgr_hold_closed_queries (true);
     }
 
   if (err == ER_QPROC_RESULT_CACHE_INVALID)
@@ -19965,7 +20208,8 @@ do_merge_internal_lob_at_server (PARSER_CONTEXT * parser, PT_NODE * statement, b
     {
       err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
     }
-  for (i = 0; err == NO_ERROR && i < var_count && !has_payload; i++)
+  /* both flag arrays are NULL when no host variable holds a LOB value */
+  for (i = 0; err == NO_ERROR && used_vars != NULL && i < var_count && !has_payload; i++)
     {
       const DB_VALUE *value = &parser->host_variables[i];
 
@@ -20294,6 +20538,15 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 		}
 	      goto exit;
 	    }
+
+	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is updated,
+	   * as when the merge condition is false (CBRD-29057) */
+	  if (pt_false_where (parser, upd_select_stmt))
+	    {
+	      parser_free_tree (parser, upd_select_stmt);
+	      upd_select_stmt = NULL;
+	      insert_only = true;
+	    }
 	}
     }
 
@@ -20346,6 +20599,17 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      goto exit;
 	    }
 
+	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is inserted
+	   * (CBRD-29057) */
+	  if (pt_false_where (parser, ins_select_stmt))
+	    {
+	      parser_free_tree (parser, ins_select_stmt);
+	      ins_select_stmt = NULL;
+	    }
+	}
+
+      if (ins_select_stmt != NULL)
+	{
 	  ins_select_stmt->etc = NULL;
 
 	  /* enable authorization checking during methods in queries */
@@ -20454,7 +20718,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   /* do insert part */
-  if (err >= NO_ERROR && (values_list = statement->info.merge.insert.value_clauses) != NULL)
+  if (err >= NO_ERROR && ins_select_stmt != NULL && (values_list = statement->info.merge.insert.value_clauses) != NULL)
     {
       PT_NODE *save_list;
       PT_MISC_TYPE save_type;
@@ -20988,7 +21252,14 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  AU_SAVE_AND_ENABLE (au_save);
 	  select_statement = mq_translate (parser, select_statement);
 	  AU_RESTORE (au_save);
-	  if (select_statement)
+	  if (select_statement && pt_false_where (parser, select_statement))
+	    {
+	      /* A SELECT false at compile time gets no XASL (do_prepare_select ()): no row is updated, as when the merge
+	       * condition is false, and do_execute_merge () runs no update part (CBRD-29057) */
+	      statement->info.merge.flags |= PT_MERGE_INFO_INSERT_ONLY;
+	      parser_free_tree (parser, select_statement);
+	    }
+	  else if (select_statement)
 	    {
 	      /* get XASL_ID by calling do_prepare_select() */
 	      err = do_prepare_select (parser, select_statement);
@@ -21185,8 +21456,9 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  err = execute_query_with_internal_lob_dml (statement->xasl_id, &parser->query_id,
 						     parser->host_var_count + parser->auto_param_count,
 						     parser->host_variables, &list_id, query_flag, NULL, NULL,
-						     do_get_internal_lob_direct_class_oid (class_obj), used_vars,
-						     direct_vars);
+						     used_vars != NULL
+						     ? do_get_internal_lob_direct_class_oid (class_obj) : NULL,
+						     used_vars, direct_vars);
 	}
       free_and_init (used_vars);
       free_and_init (direct_vars);
@@ -21290,6 +21562,17 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      goto exit;
 	    }
 
+	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is inserted
+	   * (CBRD-29057) */
+	  if (pt_false_where (parser, ins_select_stmt))
+	    {
+	      parser_free_tree (parser, ins_select_stmt);
+	      ins_select_stmt = NULL;
+	    }
+	}
+
+      if (ins_select_stmt != NULL)
+	{
 	  ins_select_stmt->etc = NULL;
 
 	  query_id_self = parser->query_id;
@@ -21356,7 +21639,8 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
 
       /* insert part */
-      if (err >= NO_ERROR && (values_list = statement->info.merge.insert.value_clauses) != NULL)
+      if (err >= NO_ERROR && ins_select_stmt != NULL
+	  && (values_list = statement->info.merge.insert.value_clauses) != NULL)
 	{
 	  PT_NODE *save_list;
 	  PT_MISC_TYPE save_type;

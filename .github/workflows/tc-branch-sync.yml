@@ -201,12 +201,48 @@ jobs:
 
           [ -n "${PR_HEADER}" ] && TC_PR_TITLE="${PR_HEADER} TC changes for PR ${ENGINE_REPO}#${PR_NUMBER}" || TC_PR_TITLE="TC changes for PR ${ENGINE_REPO}#${PR_NUMBER}"
           
+          KEY=$(grep -oE '[A-Z]+-[0-9]+' <<< "${PR_HEADER}" || true)
+          JIRA_LINK="https://jira.cubrid.org/browse/${KEY:-CBRD-XXXXX}"
+          # Without an issue key, the body starts with the engine PR; only the form keeps the placeholder link.
+          TOP="Engine PR: ${ENGINE_REPO}#${PR_NUMBER}"
+          [ -z "${KEY}" ] || TOP="${JIRA_LINK}
+          ${TOP}"
+
+          # A draft until its author marks it ready for review; tc-pin.yml marks it ready before it merges it.
+          # tc-pin.yml takes "(What the engine change does", "`path`:" or "CBRD-XXXXX" in the form for a form not filled in.
           PR_URL=$(gh pr create \
             --repo "${OWNER}/${TC_REPO}" \
             --head "${BRANCH_NAME}" \
             --base "${TC_BASE_REF}" \
             --title "${TC_PR_TITLE}" \
-            --body "TC changes for ${ENGINE_REPO}#${PR_NUMBER}.
+            --draft \
+            --body "${TOP}
+
+          <!--
+          The bot makes the text between the two squash-message lines below the body of the squash commit of this PR.
+          It leaves out comments such as this one. Without other text there, it uses the messages of the commits, after the JIRA
+          link when the engine PR's title has an issue key.
+          To write the body, take the form out of its comment and fill it in, before the engine PR merges. Delete what does not
+          apply: while a placeholder such as (What ...), \`path\` or CBRD-XXXXX is left, the bot ignores the text there.
+          The title of this PR is the title of the squash commit. Change it to say what the TC adds or changes, such as
+          [${KEY:-CBRD-XXXXX}] Add testcase for ... or [${KEY:-CBRD-XXXXX}] Revise testcase for ...
+          Put the rest, such as the builds you ran the TC on, below the squash-message lines.
+          -->
+          <!-- squash-message -->
+          <!--
+          ${JIRA_LINK}
+
+          TC changes for ${ENGINE_REPO}#${PR_NUMBER}. (What the engine change does, in one or two sentences.)
+
+          New cases:
+
+          - \`path\`: what it checks.
+
+          Changed cases:
+
+          - \`path\`: why it changes, and what changes.
+          -->
+          <!-- /squash-message -->
 
           TC Branch: ${BRANCH_NAME}
 

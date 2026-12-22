@@ -1452,7 +1452,8 @@ logpb_initialize_header (THREAD_ENTRY * thread_p, LOG_HEADER * loghdr, const cha
     {
       loghdr->prefix_name[0] = '\0';
     }
-  loghdr->vacuum_last_blockid = 0;
+  /* vacuum has processed no block of a new log, not even block 0 */
+  loghdr->vacuum_last_blockid = VACUUM_NULL_LOG_BLOCKID;
   loghdr->is_restore_incomplete = 0;
 
   for (i = 0; i < FILEIO_BACKUP_UNDEFINED_LEVEL; i++)
@@ -6466,8 +6467,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 
   if ((log_Gl.hdr.nxarv_num - (log_Gl.hdr.last_deleted_arv_num + 1)) > num_remove_arv_num)
     {
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_MAX_ARCHIVES_HAS_BEEN_EXCEEDED, 1, num_remove_arv_num);
-
       /* Remove the log archives at this point */
       first_arv_num_to_delete = log_Gl.hdr.last_deleted_arv_num + 1;
       last_arv_num_to_delete = log_Gl.hdr.nxarv_num - num_remove_arv_num;
@@ -6586,6 +6585,11 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
       last_arv_num_to_delete--;
       if (last_arv_num_to_delete >= first_arv_num_to_delete)
 	{
+	  /* only when archives go: the daemon also runs every remove_log_archive_interval_in_secs seconds, while a
+	   * protection may keep the archives over the limit for long */
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_MAX_ARCHIVES_HAS_BEEN_EXCEEDED, 1,
+		  num_remove_arv_num);
+
 	  log_Gl.hdr.last_deleted_arv_num = last_arv_num_to_delete;
 
 #if defined (SA_MODE)
@@ -7490,11 +7494,13 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
   int flushed_page_cnt = 0, vdes;
   bool detailed_logging = prm_get_bool_value (PRM_ID_LOG_CHKPT_DETAILED);
   bool bestspace_busy = false;
+  bool log_cs_entered;		/* whether this function holds its own LOG_CS entry; the caller may hold one too */
   // *INDENT-OFF*
   log_system_tdes::map_func mapper;
   // *INDENT-ON*
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
 #if defined(SERVER_MODE)
   if (BO_IS_SERVER_RESTARTED () && log_Gl.run_nxchkpt_atpageid == NULL_PAGEID)
@@ -7557,6 +7563,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_EXIT (thread_p);
+  log_cs_entered = false;
 
   detailed_er_log ("logpb_checkpoint: call logtb_reflect_global_unique_stats_to_btree()\n");
   if (logtb_reflect_global_unique_stats_to_btree (thread_p) != NO_ERROR)
@@ -7591,6 +7598,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
     }
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
   if (LSA_ISNULL (&tmp_chkpt.redo_lsa))
     {
@@ -7822,6 +7830,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_EXIT (thread_p);
+  log_cs_entered = false;
 
   /*
    * Record the checkpoint address on every volume header
@@ -7859,6 +7868,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
   /*
    * If the log archives are not needed for any normal undos and redos,
@@ -7950,6 +7960,13 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 	    }
 
 	  logpb_flush_header (thread_p);	/* Yes, one more time, to get rid of archives */
+
+#if defined(SERVER_MODE)
+	  /* the archive removal daemon runs when a new archive is made, and also every
+	   * remove_log_archive_interval_in_secs seconds when that is not 0. wake it for the archives released here:
+	   * after the writes stop, no new archive may come to wake it. */
+	  log_wakeup_remove_log_archive_daemon ();
+#endif /* SERVER_MODE */
 	}
     }
 
@@ -7977,7 +7994,9 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   /* ******** */
 error_cannot_chkpt:
-  if (!LOG_CS_OWN_WRITE_MODE (thread_p))
+  /* do not check LOG_CS_OWN_WRITE_MODE (): it is also true when only the caller holds LOG_CS, as log_final () does, and
+   * the exit below would then release the entry of the caller */
+  if (!log_cs_entered)
     {
       LOG_CS_ENTER (thread_p);
     }

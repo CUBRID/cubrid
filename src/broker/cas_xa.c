@@ -196,6 +196,8 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
       err_code = db_get_global_transaction_info (gtrids[i], (void *) &tmp_xid, sizeof (XID));
       if (is_not_xa_branch (err_code))
 	{
+	  /* not an XA branch, or ended after the list was taken: the others are still looked at, and if it had the
+	   * XID, it is checked below as a branch past its decision */
 	  continue;
 	}
       if (err_code < 0)
@@ -220,24 +222,46 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
 #endif
 
       err_code = db_2pc_attach_transaction (gtrid);
-      if (err_code < 0)
+      if (err_code == ER_LOG_2PC_UNKNOWN_GTID)
+	{
+	  /* ended after the list was taken, by cubrid killtran for one: it is checked below as a branch past its
+	   * decision, or the coordinator would take the error as delivered and skip the check */
+	  gtrid = -1;
+	}
+      else if (err_code < 0)
 	{
 	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	  NET_BUF_ERR_SET (net_buf);
 	  return FN_KEEP_CONN;
 	}
+      else
+	{
+	  err_code = ux_end_tran (tran_type, true, true);
+	  /* the connection is closed below either way; do not let its cleanup roll back a branch the failed request
+	   * may have left prepared */
+	  set_xa_prepare_flag ();
+	  if (err_code < 0)
+	    {
+	      /* e.g. the server refused the commit and rolled the branch back: the coordinator must hear it, not
+	       * believe the branch committed (ux_end_tran () has set the error info) */
+	      NET_BUF_ERR_SET (net_buf);
+	      cas_log_write (0, true, "xa_end_tran %d error:%d", tran_type, err_code);
+	      return FN_CLOSE_CONN;
+	    }
+	}
+    }
 
-      err_code = ux_end_tran (tran_type, true, true);
-      /* the connection is closed below either way; do not let its cleanup roll back a branch the failed request
-       * may have left prepared */
-      set_xa_prepare_flag ();
+  if (gtrid < 0)
+    {
+      /* No prepared branch has the XID: the branch is past its decision, and the decision counts as delivered.
+       * Unless the DBA ended the branch the other way with cubrid killtran: then it is refused, and the coordinator
+       * keeps it until the DBA reconciles the data and forgets one of the two. */
+      err_code = db_2pc_check_heuristic_decision ((void *) &xid, sizeof (XID), tran_type == CCI_TRAN_COMMIT);
       if (err_code < 0)
 	{
-	  /* e.g. the server refused the commit and rolled the branch back: the coordinator must hear it, not
-	   * believe the branch committed (ux_end_tran () has set the error info) */
+	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	  NET_BUF_ERR_SET (net_buf);
-	  cas_log_write (0, true, "xa_end_tran %d error:%d", tran_type, err_code);
-	  return FN_CLOSE_CONN;
+	  return FN_KEEP_CONN;
 	}
     }
 

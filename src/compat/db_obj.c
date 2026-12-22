@@ -106,6 +106,26 @@ db_create_internal (DB_OBJECT * obj)
 }
 
 /*
+ * db_create_without_defaults() - This function creates a new instance of a class
+ *    whose unassigned attributes stay NULL.
+ * return : new object
+ * obj(in) : class object
+ */
+DB_OBJECT *
+db_create_without_defaults (DB_OBJECT * obj)
+{
+  DB_OBJECT *retval;
+
+  CHECK_CONNECT_NULL ();
+  CHECK_1ARG_NULL (obj);
+  CHECK_MODIFICATION_NULL ();
+
+  retval = obj_create_without_defaults (obj);
+
+  return retval;
+}
+
+/*
  * db_create_by_name() - This function creates an instance of the named class
  *    Please refer to the db_create_by_name_internal function.
  * return : new object

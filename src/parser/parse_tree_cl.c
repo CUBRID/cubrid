@@ -73,9 +73,11 @@
 #define DONT_PRT_LONG_STRING_LENGTH 256
 /* CBRD-27583: the cache key text prints a LIMIT rewritten into a numbering predicate too: the plan reads its binds */
 #define PT_PRINT_LIMIT(parser, rewrite_limit) ((rewrite_limit) || ((parser)->custom_print & PT_PRINT_HOST_VAR_COUNT))
-/* the text printed with quotes is the one parsed again (e.g. a view spec, see parser_print_tree_with_quotes ()), while
- * the text printed for a plan or a column name is only shown */
-#define PT_PRINT_TO_PARSE_AGAIN(parser) (((parser)->custom_print & PT_PRINT_QUOTES) != 0)
+/* the text printed with quotes is the one parsed again (e.g. a view spec, see parser_print_tree_with_quotes ()), and so
+ * is the text printed for a static SQL of PL/CSQL (rewritten_query, embedded in the compiled class and parsed again at
+ * runtime), while the text printed for a plan or a column name is only shown */
+#define PT_PRINT_TO_PARSE_AGAIN(parser) \
+  ((((parser)->custom_print & PT_PRINT_QUOTES) != 0) || PT_IS_FOR_PL_COMPILE (parser))
 
 #define PT_APPLY_WALK(parser, ptr, arg) do { \
          if((ptr))                           \
@@ -437,6 +439,7 @@ static PARSER_VARCHAR *pt_print_set_trigger (PARSER_CONTEXT * parser, PT_NODE * 
 static PARSER_VARCHAR *pt_print_set_xaction (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_showstmt (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_sort_spec (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_dblink_src (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_false_query (PARSER_CONTEXT * parser, PT_NODE * value, const PT_NODE * attr_list);
 static PT_NODE *pt_pad_attr_list_for_static_sql (PARSER_CONTEXT * parser, PT_NODE * attr_list, PT_NODE * select_list);
@@ -467,6 +470,8 @@ static PARSER_VARCHAR *pt_print_insert_value (PARSER_CONTEXT * parser, PT_NODE *
 
 static PARSER_VARCHAR *pt_print_vacuum (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_with_clause (PARSER_CONTEXT * parser, PT_NODE * p);
+static PT_NODE *pt_cut_cte_part_hidden_columns (PARSER_CONTEXT * parser, PT_NODE * part, PT_NODE ** order_by);
+static PARSER_VARCHAR *pt_print_cte_part_projected (PARSER_CONTEXT * parser, PT_NODE * part);
 static PARSER_VARCHAR *pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_json_table (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_json_table_node (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -2261,6 +2266,7 @@ parser_parse_file (PARSER_CONTEXT * parser, FILE * file)
       return 0;
     }
   parser->file = file;
+  parser->file_base = ftell (file);
   parser->next_byte = fgetin;
   if (lang_charset () == INTL_CODESET_KSC5601_EUC)
     {
@@ -2320,6 +2326,7 @@ pt_init_one_statement_parser (PARSER_CONTEXT * parser, FILE * file)
       return 0;
     }
   parser->file = file;
+  parser->file_base = ftell (file);
   parser->next_byte = fgetin;
   if (lang_charset () == INTL_CODESET_KSC5601_EUC)
     {
@@ -10243,6 +10250,126 @@ pt_init_spec (PT_NODE * p)
 }
 
 /*
+ * pt_print_dblink_src () - print a remote table a statement reads the way the statement names it
+ *   return: <table>@<server> <range variable>, with the table in "(select * from ...)" when it is written so,
+ *           or NULL when the spec is not such a table
+ *   parser(in):
+ *   p(in): spec
+ *
+ * Note: the table is rewritten into a derived table over a DBLINK table, in place in a query
+ *   (pt_rewrite_for_dblink ()) and under a derived query in a DML statement (pt_check_sub_query_spec ()).
+ *   That one prints with the remote columns of that compile once the names are resolved. The table
+ *   name is read from remote_table_name: the entity name node is gone after name resolution
+ *   (pt_remake_dblink_select_list ()), and both states have to print the same text. A DBLINK table
+ *   written as such has no remote_table_name.
+ */
+static PARSER_VARCHAR *
+pt_print_dblink_src (PARSER_CONTEXT * parser, PT_NODE * p)
+{
+  PARSER_VARCHAR *q = NULL, *owner;
+  PT_NODE *query, *inner, *table;
+  PT_DBLINK_INFO *dblink;
+  const char *name, *dot, *alias;
+  bool in_place = false;
+
+  if (p->info.spec.range_var == NULL || p->info.spec.range_var->info.name.original == NULL)
+    {
+      return NULL;
+    }
+  alias = p->info.spec.range_var->info.name.original;
+
+  if (p->info.spec.flag & PT_SPEC_FLAG_DBLINK_DML_SRC)
+    {
+      /* only the generated query, a bare "select *" from the remote table */
+      query = p->info.spec.derived_table;
+      if (p->info.spec.derived_table_type != PT_IS_SUBQUERY || query == NULL || query->node_type != PT_SELECT
+	  || query->info.query.q.select.where != NULL)
+	{
+	  return NULL;
+	}
+
+      inner = query->info.query.q.select.from;
+      if (inner == NULL || inner->next != NULL || !(inner->info.spec.flag & PT_SPEC_FLAG_DBLINK_DML_SRC)
+	  || inner->info.spec.derived_table_type != PT_DERIVED_DBLINK_TABLE)
+	{
+	  return NULL;
+	}
+      table = inner->info.spec.derived_table;
+    }
+  else if (p->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE && p->info.spec.remote_server_name == NULL)
+    {
+      /* a remote DML target keeps its server name and is not read here */
+      table = p->info.spec.derived_table;
+      in_place = true;
+    }
+  else
+    {
+      return NULL;
+    }
+
+  if (table == NULL || table->node_type != PT_DBLINK_TABLE)
+    {
+      return NULL;
+    }
+
+  dblink = &table->info.dblink_table;
+  name = dblink->remote_table_name;
+  if (!dblink->is_name || dblink->conn == NULL || name == NULL || name[0] == '\0')
+    {
+      return NULL;
+    }
+
+  /* Without an alias the table in place gets <owner>.<table> as its range variable. Written as an alias,
+   * that name would go into the remote query. */
+  if (in_place && strcmp (alias, name) == 0)
+    {
+      alias = NULL;
+    }
+
+  /* written as (select * from <table>@<server>), which keeps the remote invisible columns out of reach */
+  if (p->info.spec.flag & PT_SPEC_FLAG_DUMMY_REMOVED)
+    {
+      q = pt_append_nulstring (parser, q, "(select * from ");
+    }
+
+  /* remote_table_name is <owner>.<table> when the statement names the owner */
+  dot = strchr (name, '.');
+  if (dot != NULL && dot != name && dot[1] != '\0')
+    {
+      owner = pt_append_bytes (parser, NULL, name, (int) (dot - name));
+      if (owner == NULL)
+	{
+	  return NULL;
+	}
+      q = pt_append_name (parser, q, (const char *) owner->bytes);
+      q = pt_append_nulstring (parser, q, ".");
+      name = dot + 1;
+    }
+  q = pt_append_name (parser, q, name);
+
+  q = pt_append_nulstring (parser, q, "@");
+  if (dblink->owner_name != NULL)
+    {
+      q = pt_append_varchar (parser, q, pt_print_bytes (parser, dblink->owner_name));
+      q = pt_append_nulstring (parser, q, ".");
+    }
+  q = pt_append_varchar (parser, q, pt_print_bytes (parser, dblink->conn));
+
+  if (p->info.spec.flag & PT_SPEC_FLAG_DUMMY_REMOVED)
+    {
+      q = pt_append_nulstring (parser, q, ")");
+    }
+
+  if (alias != NULL)
+    {
+      q = pt_append_nulstring (parser, q, " ");
+      q = pt_append_name (parser, q, alias);
+    }
+
+  return q;
+}
+
+/*
  * pt_print_false_query () - print the query that a derived table or a CTE definition folded to a false where value
  *			     returns no row of
  *   return:
@@ -10424,6 +10551,13 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
     }
   else if (PT_SPEC_IS_DERIVED (p))
     {				/* should be a derived table */
+      if (parser->flag.print_dblink_src_as_written && (r1 = pt_print_dblink_src (parser, p)) != NULL)
+	{
+	  /* the range variable is printed with the table, and the generated derived table has no column list */
+	  q = pt_append_varchar (parser, q, r1);
+	  goto print_join_cond;
+	}
+
       if (p->info.spec.derived_table_type == PT_IS_SET_EXPR)
 	{
 	  q = pt_append_nulstring (parser, q, "table");
@@ -18033,6 +18167,17 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
   int prt_coll_id = -1;
   INTL_CODESET prt_cs = INTL_CODESET_NONE;
 
+  /* the cache key prints the value: the text a DEFAULT () folds to stays the same when a view below changes it */
+  if (p->info.value.is_folded_default && p->info.value.text != NULL && (parser->custom_print & PT_PRINT_HOST_VAR_COUNT))
+    {
+      const char *text = p->info.value.text;
+
+      p->info.value.text = NULL;
+      q = pt_print_value (parser, p);
+      p->info.value.text = text;
+      return q;
+    }
+
   /* at first, check NULL value */
   if (p->info.value.db_value_is_initialized)
     {
@@ -19396,21 +19541,171 @@ pt_pad_attr_list_for_static_sql (PARSER_CONTEXT * parser, PT_NODE * attr_list, P
 }
 
 /*
+ * pt_cut_cte_part_hidden_columns () - leave the hidden columns of a part of a recursive CTE out of the text printed for
+ *                                     a static SQL
+ *   return: the last visible column, whose next is the first hidden column, or NULL if nothing is cut
+ *   parser(in):
+ *   part(in): the non-recursive or the recursive part
+ *   order_by(out): the ORDER BY taken off the part, or NULL
+ *
+ * Note: A part can carry hidden columns, e.g. the order-by column of a derived table with ORDER BY merged into it,
+ *       together with that ORDER BY. When rewritten_query is parsed again, they are taken as columns of the part,
+ *       and the two parts of the UNION no longer have the same number of columns. Without LIMIT or FOR, the ORDER BY
+ *       of a part does not change the result of the CTE unless the part selects ORDERBY_NUM (), so the part is
+ *       printed without it and without the hidden columns when they all follow the visible columns. The caller puts
+ *       them back.
+ */
+static PT_NODE *
+pt_cut_cte_part_hidden_columns (PARSER_CONTEXT * parser, PT_NODE * part, PT_NODE ** order_by)
+{
+  PT_NODE *col, *last_visible = NULL;
+
+  *order_by = NULL;
+
+  if (!PT_IS_FOR_PL_COMPILE (parser) || part == NULL || part->node_type != PT_SELECT
+      || (part->info.query.order_by != NULL
+	  && (part->info.query.orderby_for != NULL || part->info.query.limit != NULL)))
+    {
+      return NULL;
+    }
+
+  for (col = part->info.query.q.select.list; col != NULL && !col->flag.is_hidden_column; col = col->next)
+    {
+      if (part->info.query.order_by != NULL && col->node_type == PT_EXPR && col->info.expr.op == PT_ORDERBY_NUM)
+	{
+	  /* ORDERBY_NUM () numbers the rows in the order of the ORDER BY, which therefore must be kept (see
+	   * pt_try_remove_order_by ()) */
+	  return NULL;
+	}
+      last_visible = col;
+    }
+
+  if (last_visible == NULL || col == NULL)
+    {
+      /* no visible column, or no hidden column */
+      return NULL;
+    }
+
+  for (; col != NULL; col = col->next)
+    {
+      if (!col->flag.is_hidden_column)
+	{
+	  /* a visible column after a hidden one */
+	  return NULL;
+	}
+    }
+
+  *order_by = part->info.query.order_by;
+  part->info.query.order_by = NULL;
+
+  return last_visible;
+}
+
+/*
+ * pt_print_cte_part_projected () - print the non-recursive part of a recursive CTE for a static SQL as a derived table
+ *                                  from which only the visible columns are selected
+ *   return: the printed text, or NULL if the part is printed as it is
+ *   parser(in):
+ *   part(in): the non-recursive part
+ *
+ * Note: The hidden columns of a part with ORDER BY and LIMIT (or FOR) can not be left out, since its ORDER BY may
+ *       refer to them (see pt_cut_cte_part_hidden_columns ()). The part is kept as it is in a derived table, and only
+ *       the visible columns are selected from it, so the UNION parsed again has the same number of columns in the
+ *       two parts.
+ */
+static PARSER_VARCHAR *
+pt_print_cte_part_projected (PARSER_CONTEXT * parser, PT_NODE * part)
+{
+  PARSER_VARCHAR *q = NULL, *r1;
+  PT_NODE *list;
+  int visible_cnt, all_cnt, i;
+  char buf[32];
+
+  if (!PT_IS_FOR_PL_COMPILE (parser) || part == NULL || part->node_type != PT_SELECT)
+    {
+      return NULL;
+    }
+
+  list = part->info.query.q.select.list;
+  if (list == NULL || list->node_type == PT_NODE_LIST)
+    {
+      return NULL;
+    }
+
+  visible_cnt = pt_length_of_select_list (list, EXCLUDE_HIDDEN_COLUMNS);
+  all_cnt = pt_length_of_select_list (list, INCLUDE_HIDDEN_COLUMNS);
+  if (visible_cnt == 0 || visible_cnt == all_cnt)
+    {
+      return NULL;
+    }
+
+  q = pt_append_nulstring (parser, q, "select ");
+  for (i = 1; i <= visible_cnt; i++)
+    {
+      snprintf (buf, sizeof (buf), "%scte_part_t.c_%d", i > 1 ? ", " : "", i);
+      q = pt_append_nulstring (parser, q, buf);
+    }
+
+  r1 = pt_print_bytes (parser, part);
+  q = pt_append_nulstring (parser, q, pt_select_prints_paren (part) ? " from " : " from (");
+  q = pt_append_varchar (parser, q, r1);
+  q = pt_append_nulstring (parser, q, pt_select_prints_paren (part) ? " cte_part_t (" : ") cte_part_t (");
+  for (i = 1; i <= all_cnt; i++)
+    {
+      snprintf (buf, sizeof (buf), "%sc_%d", i > 1 ? ", " : "", i);
+      q = pt_append_nulstring (parser, q, buf);
+    }
+  q = pt_append_nulstring (parser, q, ")");
+
+  return q;
+}
+
+/*
  * pt_print_with_cte ()
  * return :
  * parser (in) :
  * p (in) :
+ *
+ * Note: The non-recursive part is printed in parentheses when it has its own ORDER BY or LIMIT and the text is parsed
+ *       again (see pt_print_set_operand ()); otherwise they would be taken as clauses of the UNION with the
+ *       recursive part.
  */
 static PARSER_VARCHAR *
 pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *q = NULL, *r1;
   PT_NODE *as_attr_list = p->info.cte.as_attr_list;
+  PT_NODE *non_recursive_part = p->info.cte.non_recursive_part;
+  PT_NODE *recursive_part = p->info.cte.recursive_part;
+  PT_NODE *non_recursive_last = NULL, *non_recursive_hidden = NULL, *non_recursive_order_by = NULL;
+  PT_NODE *recursive_last = NULL, *recursive_hidden = NULL, *recursive_order_by = NULL;
+  PARSER_VARCHAR *projected = NULL;
 
-  if (parser->flag.is_parsing_static_sql)
+  if (recursive_part != NULL)
+    {
+      non_recursive_last = pt_cut_cte_part_hidden_columns (parser, non_recursive_part, &non_recursive_order_by);
+      recursive_last = pt_cut_cte_part_hidden_columns (parser, recursive_part, &recursive_order_by);
+      if (non_recursive_last != NULL)
+	{
+	  non_recursive_hidden = non_recursive_last->next;
+	  non_recursive_last->next = NULL;
+	}
+      if (recursive_last != NULL)
+	{
+	  recursive_hidden = recursive_last->next;
+	  recursive_last->next = NULL;
+	}
+    }
+
+  if (recursive_part != NULL && non_recursive_last == NULL && !PT_IS_FALSE_WHERE_VALUE (non_recursive_part))
+    {
+      projected = pt_print_cte_part_projected (parser, non_recursive_part);
+    }
+
+  if (parser->flag.is_parsing_static_sql && projected == NULL)
     {
       as_attr_list = pt_pad_attr_list_for_static_sql (parser, as_attr_list,
-						      pt_get_select_list (parser, p->info.cte.non_recursive_part));
+						      pt_get_select_list (parser, non_recursive_part));
     }
 
   /* name of cte */
@@ -19429,17 +19724,25 @@ pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
   /* cte definition */
   q = pt_append_nulstring (parser, q, "(");
 
-  if (PT_IS_FALSE_WHERE_VALUE (p->info.cte.non_recursive_part))
+  if (PT_IS_FALSE_WHERE_VALUE (non_recursive_part))
     {
-      r1 = pt_print_false_query (parser, p->info.cte.non_recursive_part, as_attr_list);
+      r1 = pt_print_false_query (parser, non_recursive_part, as_attr_list);
+    }
+  else if (projected != NULL)
+    {
+      r1 = projected;
+    }
+  else if (recursive_part != NULL)
+    {
+      r1 = pt_print_set_operand (parser, non_recursive_part);
     }
   else
     {
-      r1 = pt_print_bytes_l (parser, p->info.cte.non_recursive_part);
+      r1 = pt_print_bytes_l (parser, non_recursive_part);
     }
   q = pt_append_varchar (parser, q, r1);
 
-  if (p->info.cte.recursive_part)
+  if (recursive_part)
     {
       q = pt_append_nulstring (parser, q, " union ");
       if (p->info.cte.only_all == PT_ALL)
@@ -19447,11 +19750,23 @@ pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_nulstring (parser, q, "all ");
 	}
 
-      r1 = pt_print_bytes_l (parser, p->info.cte.recursive_part);
+      r1 = pt_print_bytes_l (parser, recursive_part);
       q = pt_append_varchar (parser, q, r1);
     }
 
   q = pt_append_nulstring (parser, q, ")");
+
+  /* put the hidden columns and the ORDER BY back */
+  if (non_recursive_last != NULL)
+    {
+      non_recursive_last->next = non_recursive_hidden;
+      non_recursive_part->info.query.order_by = non_recursive_order_by;
+    }
+  if (recursive_last != NULL)
+    {
+      recursive_last->next = recursive_hidden;
+      recursive_part->info.query.order_by = recursive_order_by;
+    }
 
   return q;
 }
@@ -19882,7 +20197,7 @@ pt_is_const_expr_node (PT_NODE * node)
 	  return pt_is_const_expr_node (node->info.expr.arg1);
 	case PT_COERCIBILITY:
 	  /* coercibility is always folded to constant */
-	  assert (false);
+	  return true;
 	case PT_WIDTH_BUCKET:
 
 	  return (pt_is_const_expr_node (node->info.expr.arg1) && pt_is_const_expr_node (node->info.expr.arg2)

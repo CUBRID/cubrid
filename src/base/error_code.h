@@ -1830,6 +1830,7 @@
 #define ER_SENSITIVITY_LABEL_NOT_FOUND              -1415
 #define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
 
+#define ER_CSS_UNIX_SOCKET_PATH_TOO_LONG            -1417
 #define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
 #define ER_QUERY_REPLACE_NOTICE                     -1419
 
@@ -1849,7 +1850,6 @@
 #define ER_HA_FK_CONSTRAINT_VIOLATION                       -1430
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
-
 #define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
 #define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
@@ -1863,24 +1863,37 @@
 
 #define ER_LOG_2PC_PREPARED_ONLY_END                -1443
 
-#define ER_PKG_ALREADY_EXIST                        -1444
-#define ER_PKG_BODY_ALREADY_EXIST                   -1445
-#define ER_PKG_NOT_EXIST                            -1446
-#define ER_PKG_BODY_NOT_EXIST                       -1447
-#define ER_PKG_COMPILE_ERROR                        -1448
-#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1449
-#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1450
-#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1451
-#define ER_PKG_DUPLICATE_NAME                       -1452
+#define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1444
 
-#define ER_SP_NOT_EXIST_2                           -1453
+#define ER_LOG_2PC_BRANCH_NOT_FOUND                 -1445
+#define ER_LOG_2PC_BRANCH_AMBIGUOUS                 -1446
+#define ER_LOG_2PC_HEURISTIC_DECISION               -1447
+#define ER_LOG_2PC_HEURISTIC_MISMATCH               -1448
+#define ER_LOG_2PC_FORGET_NOT_FOUND                 -1449
+#define ER_LOG_2PC_DECISION_IN_FLIGHT               -1450
+#define ER_LOG_2PC_FORGOTTEN                        -1451
+#define ER_LOG_2PC_BRANCH_IN_USE                    -1452
+#define ER_LOG_2PC_FORGET_AMBIGUOUS                 -1453
+#define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1454
 
-#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1454
-#define ER_SP_AMBIGUOUS_NAME                        -1455
-#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1456
-#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1457
+#define ER_PKG_ALREADY_EXIST                        -1455
+#define ER_PKG_BODY_ALREADY_EXIST                   -1456
+#define ER_PKG_NOT_EXIST                            -1457
+#define ER_PKG_BODY_NOT_EXIST                       -1458
+#define ER_PKG_COMPILE_ERROR                        -1459
+#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1460
+#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1461
+#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1462
+#define ER_PKG_DUPLICATE_NAME                       -1463
 
-#define ER_LAST_ERROR                               -1458
+#define ER_SP_NOT_EXIST_2                           -1464
+
+#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1465
+#define ER_SP_AMBIGUOUS_NAME                        -1466
+#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1467
+#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1468
+
+#define ER_LAST_ERROR                               -1469
 
 /*
  * CAUTION!
