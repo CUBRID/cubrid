@@ -26,7 +26,7 @@
  * files are updated with matching error strings. See message_catalog.c for
  * details.
  * ER_LAST_ERROR must also be updated.
- * In case of common,  
+ * In case of common,
  * cci repository source (src/cci/base_error_code.h) must be updated,
  * becuase CCI source and Engine source have been separated.
  */
@@ -1755,7 +1755,6 @@
 #define ER_AU_LOGIN_DISABLED                        -1369
 
 #define ER_AUTO_INCREMENT_SINGLE_COL_ONLY           -1370
-
 #define ER_SM_ATT_AT_LEAST_ONE_VISIBLE              -1371
 
 #define ER_METHOD_CALLBACK                          -1372
@@ -1877,7 +1876,24 @@
 #define ER_LOG_2PC_FORGET_AMBIGUOUS                 -1453
 #define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1454
 
-#define ER_LAST_ERROR                               -1455
+#define ER_PKG_ALREADY_EXIST                        -1455
+#define ER_PKG_BODY_ALREADY_EXIST                   -1456
+#define ER_PKG_NOT_EXIST                            -1457
+#define ER_PKG_BODY_NOT_EXIST                       -1458
+#define ER_PKG_COMPILE_ERROR                        -1459
+#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1460
+#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1461
+#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1462
+#define ER_PKG_DUPLICATE_NAME                       -1463
+
+#define ER_SP_NOT_EXIST_2                           -1464
+
+#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1465
+#define ER_SP_AMBIGUOUS_NAME                        -1466
+#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1467
+#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1468
+
+#define ER_LAST_ERROR                               -1469
 
 /*
  * CAUTION!
@@ -1886,7 +1902,7 @@
  * files are updated with matching error strings. See message_catalog.c for
  * details.
  * ER_LAST_ERROR must also be updated.
- * In case of common,  
+ * In case of common,
  * cci repository source (src/cci/base_error_code.h) must be updated,
  * becuase CCI source and Engine source have been separated.
  */

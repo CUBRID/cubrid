@@ -215,7 +215,7 @@ $set 5 MSGCAT_SET_ERROR
 143 Encountered a class with no owner.
 144 Unable to access user object.
 145 Cannot issue grant/revoke commands to yourself.
-146 Cannot issue GRANT/REVOKE to owner of a %1$s.
+146 Cannot issue GRANT to owner of a %1$s.
 147 No GRANT option.
 148 Cannot obtain write lock on authorization object.
 149 Cannot create instance of authorization object.
@@ -1611,7 +1611,24 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1454 Cannot define class %1$s because its fixed-length columns alone make every record at least %2$d bytes, which exceeds the maximum record size (%3$d bytes). A record must fit in one page, and fixed-length columns take their full size even when NULL and cannot move to out-of-row storage (OOS). Reduce the size or number of fixed-length columns.
 
-1455 Last Error
+1455 Package "%1$s" already exists.
+1456 Package Body "%1$s" already exists.
+1457 Package "%1$s" does not exist.
+1458 Package Body "%1$s" does not exist.
+1459 Package compile error: %1$s
+1460 The owner or a member of DBA group can %1$s a package.
+1461 Dropping a system generated package is not allowed.
+1462 Package procedure's unique name must be shorter than 255 bytes.
+1463 Duplicate package name '%1$s' in the name list.
+
+1464 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+
+1465 %1$s cannot be applied to package routine '%2$s'.
+1466 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1467 Creating a system generated package or its body is not allowed.
+1468 Altering a system generated package is not allowed.
+
+1469 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -1781,6 +1798,8 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 140 FILL_FACTOR argument must be between %1$d and %2$d.
 141 Length of a sensitivity label name must be between 1 and %1$d bytes.
 142 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
+143 invalid create package.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
+144 END has no matching BEGIN, IF, LOOP or CASE.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.
@@ -2142,6 +2161,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 353 CLOB literal exceeds 1 GiB. Values over 1 GiB can be loaded with CLOB_FROM_FILE or CFILE_TO_CLOB (up to 4 GiB).
 354 BLOB literal exceeds 128 MiB. Values over 128 MiB can be loaded with BLOB_FROM_FILE or BFILE_TO_BLOB (up to 4 GiB).
 
+355 Package "%1$s" does not exist.
+356 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME
@@ -2448,3 +2469,5 @@ $set 17 MSGCAT_SET_GLOSSARY
 4 server
 5 synonym
 6 procedure
+7 package
+8 function

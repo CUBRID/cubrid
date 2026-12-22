@@ -72,9 +72,11 @@ namespace cubpl
   {
     struct pl_sp_info
     {
+      char *compile_id;
       char *target_class_name;
       char *target_method_name;
       OID code_oid; // PL/CSQL
+      bool is_pkg_code; // code_oid is the code row of the package of a package member
     } sp;
     struct pl_method_info
     {

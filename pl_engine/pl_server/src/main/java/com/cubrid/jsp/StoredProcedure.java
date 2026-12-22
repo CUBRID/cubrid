@@ -41,6 +41,7 @@ import com.cubrid.jsp.value.NullValue;
 import com.cubrid.jsp.value.SetValue;
 import com.cubrid.jsp.value.Value;
 import com.cubrid.jsp.value.ValueUtilities;
+import com.cubrid.plcsql.compiler.ast.Unit;
 import cubrid.sql.CUBRIDOID;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
@@ -48,6 +49,7 @@ import java.sql.Date;
 import java.sql.ResultSet;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.util.Locale;
 
 public class StoredProcedure {
     private String signature;
@@ -66,7 +68,12 @@ public class StoredProcedure {
     private static final int LANG_PLCSQL = 4;
 
     public StoredProcedure(
-            String signature, int lang, String authUser, Value[] args, int returnType)
+            String signature,
+            String compileId,
+            int lang,
+            String authUser,
+            Value[] args,
+            int returnType)
             throws Exception {
         this.signature = signature;
         this.authUser = authUser;
@@ -74,25 +81,38 @@ public class StoredProcedure {
         this.returnType = returnType;
         this.lang = lang;
 
-        this.target = findTargetMethod(signature);
+        this.target = findTargetMethod(signature, compileId);
 
         this.cachedResolved = null;
 
         checkArgs();
     }
 
-    private TargetMethod findTargetMethod(String sigString) throws Exception {
+    private TargetMethod findTargetMethod(String signature, String compileId) throws Exception {
 
         Context ctx = ContextManager.getContextofCurrentThread();
 
-        Signature sig = Signature.parse(sigString);
+        Signature sig = Signature.parse(signature);
         String mainClassName = sig.getClassName();
 
         Class<?> c = null;
 
         switch (lang) {
             case LANG_PLCSQL:
-                c = ctx.getCatalogClassLoaderRelay().loadClass(mainClassName);
+                // compileId is relevant only for LANG_PLCSQL
+                assert compileId != null && compileId.length() > 0;
+                c =
+                        ctx.getCatalogClassLoaderRelay()
+                                .findClassWithCompileId(mainClassName, compileId);
+                if (ctx.isPkgInitByOtherThread(c)) {
+                    // The package initialization calls the server, and this call through the
+                    // server came back to the package. Waiting for the initialization to end
+                    // would never end (see SpLib.checkExecuteAuthorization).
+                    throw new ExecuteException(
+                            "the package instance of "
+                                    + getRoutineName(sig)
+                                    + " is being initialized by a caller through the DB server");
+                }
                 break;
 
             case LANG_JAVASP:
@@ -324,8 +344,48 @@ public class StoredProcedure {
         if (cachedResolved == null) {
             cachedResolved = getResolved();
         }
-        Object result = m.invoke(null, cachedResolved);
+        Object result;
+        try {
+            result = m.invoke(null, cachedResolved);
+        } catch (ExceptionInInitializerError e) {
+            if (lang != LANG_PLCSQL) {
+                throw e;
+            }
+            // the first call of a package whose initialization fails (as SpLib.invokeMethod)
+            Server.log(e);
+            String routine = getRoutineName(Signature.parse(signature));
+            Throwable cause = e.getCause();
+            if (cause == null) {
+                // unlikely
+                throw new ExecuteException(
+                        "error while initializing the package instance of " + routine);
+            } else {
+                throw new ExecuteException(
+                        "error while initializing the package instance of "
+                                + routine
+                                + ": "
+                                + cause.getMessage());
+            }
+        } catch (NoClassDefFoundError e) {
+            if (lang != LANG_PLCSQL) {
+                throw e;
+            }
+            // a class whose initialization failed once is not initialized again (as
+            // SpLib.invokeMethod). The message of e has the name of the class.
+            Server.log(e);
+            throw new ExecuteException(
+                    "Could not initialize the executable of "
+                            + Unit.decodeClassName(targetClass.getName())
+                            + ": its initialization failed earlier in this session");
+        }
         return ValueUtilities.createValueFrom(result);
+    }
+
+    // <owner>.<package>.<routine> of a package routine, in lowercase as the server prints it
+    private static String getRoutineName(Signature sig) {
+        return Unit.decodeClassName(sig.getClassName())
+                + "."
+                + sig.getMethodName().toLowerCase(Locale.ROOT);
     }
 
     public Value makeOutValue(int idx) throws TypeMismatchException, ExecuteException {

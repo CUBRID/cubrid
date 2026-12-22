@@ -31,7 +31,6 @@
 
 package com.cubrid.jsp;
 
-import com.cubrid.jsp.classloader.ClassPathHelper;
 import com.cubrid.jsp.code.CompiledCode;
 import com.cubrid.jsp.code.CompiledCodeSet;
 import com.cubrid.jsp.code.SourceCode;
@@ -40,8 +39,8 @@ import com.cubrid.jsp.context.Context;
 import com.cubrid.jsp.context.ContextManager;
 import com.cubrid.jsp.data.CUBRIDPacker;
 import com.cubrid.jsp.data.CUBRIDUnpacker;
-import com.cubrid.jsp.data.CompileInfo;
 import com.cubrid.jsp.data.CompileRequest;
+import com.cubrid.jsp.data.CompileResponse;
 import com.cubrid.jsp.data.DataUtilities;
 import com.cubrid.jsp.exception.ExecuteException;
 import com.cubrid.jsp.exception.TypeMismatchException;
@@ -66,8 +65,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
 import org.apache.commons.compress.archivers.jar.JarArchiveEntry;
 import org.apache.commons.compress.archivers.jar.JarArchiveOutputStream;
@@ -108,6 +110,35 @@ public class ExecuteThread extends Thread {
      * undeclared routine on the leader and a routine on a px worker can carry different values.
      */
     private boolean serverSideSqlForbidden = false;
+
+    /*
+     * True from right before a request to the server is sent until its whole response is read.
+     * An error such as StackOverflowError can end the exchange half-way, leaving the rest of the
+     * request unsent or the response in the socket; then the connection is out of step and must
+     * not be used any more. Nothing runs on the error path to keep it true, so it works for any
+     * error. requestToServer () and writeReply () refuse to use such a connection, and run ()
+     * closes it.
+     */
+    private boolean exchangePending = false;
+
+    /*
+     * Query handlers of the statements closed since the last prepare of this thread. The next
+     * prepare carries them, so that releasing them takes no round trip of its own. Keep them per
+     * thread: a nested call through the server has another thread and another handler list in
+     * cub_server.
+     */
+    private final List<Integer> closedHandlers = new ArrayList<>();
+
+    public List<Integer> getClosedHandlers() {
+        return closedHandlers;
+    }
+
+    public static void addClosedHandlerOnCurrentThread(int handlerId) {
+        Thread current = Thread.currentThread();
+        if (current instanceof ExecuteThread) {
+            ((ExecuteThread) current).closedHandlers.add(handlerId);
+        }
+    }
 
     public boolean isServerSideSqlForbidden() {
         return serverSideSqlForbidden;
@@ -200,7 +231,7 @@ public class ExecuteThread extends Thread {
                                 packer.packString(ping);
 
                                 resultBuffer = packer.getBuffer();
-                                writeBuffer(resultBuffer);
+                                writeReply(resultBuffer);
                                 break;
                             }
                         case RequestCode.UTIL_STATUS:
@@ -218,7 +249,7 @@ public class ExecuteThread extends Thread {
                                 }
 
                                 resultBuffer = packer.getBuffer();
-                                writeBuffer(resultBuffer);
+                                writeReply(resultBuffer);
                                 break;
                             }
 
@@ -257,17 +288,11 @@ public class ExecuteThread extends Thread {
                                 PlcsqlRuntimeError plcsqlError = (PlcsqlRuntimeError) throwable;
                                 int line = plcsqlError.getLine();
                                 int col = plcsqlError.getColumn();
-                                String errMsg;
-                                if (line == -1 && col == -1) {
-                                    // exception was thrown not in the SP code but in the PL engine
-                                    // code
-                                    errMsg = String.format("\n  %s", plcsqlError.getMessage());
-                                } else {
-                                    errMsg =
-                                            String.format(
-                                                    "\n  (line %d, column %d) %s",
-                                                    line, col, plcsqlError.getMessage());
-                                }
+                                String errMsg = plcsqlError.getMessage();
+
+                                errMsg =
+                                        PlcsqlRuntimeError.prependLocationToErrMsg(
+                                                line, col, errMsg);
                                 sendError(errMsg);
                             } else {
                                 String msg = throwable.getMessage();
@@ -282,6 +307,14 @@ public class ExecuteThread extends Thread {
                     }
                 } finally {
                     ctx = null;
+                    // its target class may hold the Context of the session in a static field (the
+                    // connection of the generated code): do not keep it after the session has ended
+                    storedProcedure = null;
+                }
+
+                if (exchangePending) {
+                    // the server reads the end of the connection as the end of the request
+                    break;
                 }
             }
         } finally {
@@ -292,6 +325,7 @@ public class ExecuteThread extends Thread {
     private Header listenCommand() throws Exception {
         /* per-invocation state; makeStoredProcedure () sets the forbidden flag from the payload */
         serverSideSqlForbidden = false;
+        closedHandlers.clear();
 
         ByteBuffer inputBuffer = receiveBuffer();
 
@@ -316,7 +350,7 @@ public class ExecuteThread extends Thread {
         return header;
     }
 
-    public ByteBuffer receiveBuffer() throws IOException {
+    private ByteBuffer receiveBuffer() throws IOException {
         if (input == null) {
             input = new DataInputStream(new BufferedInputStream(this.client.getInputStream()));
         }
@@ -332,6 +366,35 @@ public class ExecuteThread extends Thread {
         output.writeInt(buffer.position());
         output.write(buffer.array(), 0, buffer.position());
         output.flush();
+    }
+
+    private void checkInStep() throws IOException {
+        if (exchangePending) {
+            throw new IOException(
+                    "the connection to the server is out of step: an earlier request to the server"
+                            + " did not get its whole response");
+        }
+    }
+
+    // a request to the server during a request of the server: sends it and returns its response
+    public ByteBuffer requestToServer(int code, ByteBuffer buffer) throws IOException {
+        checkInStep();
+        exchangePending = true;
+        writeBuffer(packCommand(code, buffer));
+        ByteBuffer response = receiveBuffer();
+        exchangePending = false;
+        return response;
+    }
+
+    // a request to the server whose request code is in the payload
+    public ByteBuffer requestToServer(ByteBuffer buffer) throws IOException {
+        return requestToServer(RequestCode.INTERNAL_JDBC, buffer);
+    }
+
+    // the reply that ends a request of the server
+    private void writeReply(ByteBuffer buffer) throws IOException {
+        checkInStep();
+        writeBuffer(buffer);
     }
 
     public CUBRIDUnpacker getUnpacker() {
@@ -416,75 +479,67 @@ public class ExecuteThread extends Thread {
         packer.setBuffer(resultBuffer);
         packer.packInt(result);
         resultBuffer = packer.getBuffer();
-        writeBuffer(resultBuffer);
+        writeReply(resultBuffer);
     }
 
     private void processCompile() throws Exception {
+
         unpacker.setBuffer(inBound.take());
 
         // session parameters
         readSessionParameter(unpacker);
+        CompileResponse response = null;
 
-        CompileRequest request = new CompileRequest(unpacker);
-
-        // TODO: Pass CompileRequest directly to compilePLCSQL ()
-        boolean verbose = false;
-        if (request.mode.contains("v")) {
-            verbose = true;
-        }
-        String inSource = request.code;
-        String owner = request.owner;
-
-        // a check with correlation names is not translated, so it has nothing to compile with javac
-        boolean checkOnly = !request.correlationNames.isEmpty();
-
-        CompileInfo info = null;
         try {
-            info =
-                    PlcsqlCompilerMain.compilePLCSQL(
-                            inSource, owner, verbose, request.lineOffset, request.correlationNames);
-            if (info.errCode == 0 && !checkOnly) {
-                MemoryJavaCompiler compiler = new MemoryJavaCompiler();
-                SourceCode sCode = new SourceCode(info.className, info.translated);
+            CompileRequest request = new CompileRequest(unpacker);
 
-                // dump translated code into $CUBRID_TMP
-                if (Context.getSystemParameterBool(SysParam.STORED_PROCEDURE_DUMP_ICODE)) {
+            // a check with correlation names is not translated, so it has nothing to compile with
+            // javac
+            boolean checkOnly = !request.correlationNames.isEmpty();
 
-                    Path dirPath = Paths.get(Server.getConfig().getTmpPath() + "/icode");
-                    if (Files.notExists(dirPath)) {
-                        Files.createDirectories(dirPath);
-                    }
+            Set<String> referencedClasses = new HashSet<>();
+            StringBuilder javaCode = new StringBuilder();
+            response = PlcsqlCompilerMain.compilePLCSQL(request, referencedClasses, javaCode);
+            if (response.errCode == 0 && !checkOnly) {
+                switch (response.type) {
+                    case CompileRequest.PLCSQL_COMPILE_TYPE_SP:
+                    case CompileRequest.PLCSQL_COMPILE_TYPE_PKG_SPEC:
+                        MemoryJavaCompiler compiler = new MemoryJavaCompiler();
+                        String translated = javaCode.toString();
+                        SourceCode sCode = new SourceCode(response.className, translated);
 
-                    Path path = dirPath.resolve(info.className + ".java");
-                    Files.write(path, info.translated.getBytes(Context.getSessionCharset()));
+                        // dump translated code into $CUBRID_TMP
+                        if (Context.getSystemParameterBool(SysParam.STORED_PROCEDURE_DUMP_ICODE)) {
+
+                            Path dirPath = Paths.get(Server.getConfig().getTmpPath() + "/icode");
+                            if (Files.notExists(dirPath)) {
+                                Files.createDirectories(dirPath);
+                            }
+
+                            Path path = dirPath.resolve(response.className + ".java");
+                            Files.write(path, translated.getBytes(Context.getSessionCharset()));
+                        }
+
+                        CompiledCodeSet codeSet = compiler.compile(sCode, referencedClasses);
+
+                        byte[] data = null;
+
+                        // write to persistent
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                        writeJar(codeSet, baos);
+                        data = baos.toByteArray();
+
+                        response.setCompiledCode(Base64.getEncoder().encode(data));
+                        break;
+
+                    case CompileRequest.PLCSQL_COMPILE_TYPE_PKG_BODY:
+                        // do not compile: the request is just for syntax check
                 }
-
-                CompiledCodeSet codeSet = compiler.compile(sCode);
-
-                int mode = 1; // 0: temp file mode, 1: memory stream mode
-                byte[] data = null;
-
-                // write to persistent
-                if (mode == 0) {
-                    Path jarPath =
-                            ClassPathHelper.getDynamicPath().resolve(info.className + ".jar");
-                    OutputStream jarStream = Files.newOutputStream(jarPath);
-                    writeJar(codeSet, jarStream);
-                    data = Files.readAllBytes(jarPath);
-                    Files.deleteIfExists(jarPath);
-                } else {
-                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                    writeJar(codeSet, baos);
-                    data = baos.toByteArray();
-                }
-
-                info.compiledType = 1; // TODO: always jar
-                info.compiledCode = Base64.getEncoder().encode(data);
             }
         } catch (Exception e) {
             boolean hasExceptionMessage = (e.getMessage() != null && !e.getMessage().isEmpty());
-            info =
-                    new CompileInfo(
+            response =
+                    new CompileResponse(
                             -1,
                             0,
                             0,
@@ -492,13 +547,15 @@ public class ExecuteThread extends Thread {
         } finally {
             CUBRIDPacker packer = new CUBRIDPacker(ByteBuffer.allocate(1024));
 
-            info.pack(packer);
-            Context.getCurrentExecuteThread().sendCommand(RequestCode.COMPILE, packer.getBuffer());
+            response.pack(packer);
+            Context.getCurrentExecuteThread()
+                    .writeReply(packCommand(RequestCode.COMPILE, packer.getBuffer()));
         }
     }
 
     private StoredProcedure makeStoredProcedure(CUBRIDUnpacker unpacker) throws Exception {
         String methodSig = unpacker.unpackCString();
+        String compileId = unpacker.unpackCString();
         String authUser = unpacker.unpackCString();
         int lang = unpacker.unpackInt();
         int paramCount = unpacker.unpackInt();
@@ -519,7 +576,9 @@ public class ExecuteThread extends Thread {
 
         serverSideSqlForbidden = unpacker.unpackBool();
 
-        storedProcedure = new StoredProcedure(methodSig, lang, authUser, arguments, returnType);
+        storedProcedure =
+                new StoredProcedure(methodSig, compileId, lang, authUser, arguments, returnType);
+
         return storedProcedure;
     }
 
@@ -545,10 +604,10 @@ public class ExecuteThread extends Thread {
         returnOutArgs(procedure, packer);
 
         resultBuffer = packer.getBuffer();
-        writeBuffer(resultBuffer);
+        writeReply(resultBuffer);
     }
 
-    public void sendCommand(int code, ByteBuffer buffer) throws IOException {
+    private ByteBuffer packCommand(int code, ByteBuffer buffer) {
         resultBuffer.clear(); /* prepare to put */
         packer.setBuffer(resultBuffer);
 
@@ -557,19 +616,7 @@ public class ExecuteThread extends Thread {
         packer.packPrimitiveBytes(buffer);
 
         resultBuffer = packer.getBuffer();
-        writeBuffer(resultBuffer);
-    }
-
-    public void sendCommand(ByteBuffer buffer) throws IOException {
-        resultBuffer.clear(); /* prepare to put */
-        packer.setBuffer(resultBuffer);
-
-        packer.packInt(RequestCode.INTERNAL_JDBC);
-        packer.align(DataUtilities.MAX_ALIGNMENT);
-        packer.packPrimitiveBytes(buffer);
-
-        resultBuffer = packer.getBuffer();
-        writeBuffer(resultBuffer);
+        return resultBuffer;
     }
 
     public static final String SERVER_SIDE_SQL_REFUSED_MSG =
@@ -585,6 +632,6 @@ public class ExecuteThread extends Thread {
         packer.packString(exception);
 
         resultBuffer = packer.getBuffer();
-        writeBuffer(resultBuffer);
+        writeReply(resultBuffer);
     }
 }

@@ -45,6 +45,11 @@
 #define FLOAT_LITERAL_BUFFER (FLOAT_MAX_LITERAL + 2) /* +2: +1 for trailing '0' (e.g., "3." -> "3.0"), +1 for null terminator */
 #define FLOAT_APPENDABLE_TRAILING_ZERO (NUMBER_LITERAL_MAX_LEN)
 
+typedef enum {
+    LBS_NORMAL,
+    LBS_SEEN_ROUTINE_MARK
+} LOCAL_BLOCK_STATE;
+
 int parser_yyinput_single_mode = 0;
 
 static void init_plcsql_lexing (void);
@@ -52,10 +57,14 @@ static int parser_yyinput (char *buff, int max_size);
 static bool parser_check_hint (char* hint_string);
 static void parser_yy_user_action(void);
 static void csql_yyerror_internal (const char *s, const int line, const int column);
+static bool check_begin_end_balance (void);
 
 static int plcsql_begin_end_balance;
 static int plcsql_nest_level;
+static LOCAL_BLOCK_STATE plcsql_local_block_state;
+static int plcsql_routine_param_paren_balance;
 static int from_plcsql_text;
+static bool is_parsing_package;
 
 static enum {
   ensingle_quoted_string,  
@@ -111,6 +120,7 @@ int msg_ptr;
 int yybuffer_pos;
 int is_dblink_query_string = 0;
 int expecting_pl_lang_spec = 0;
+int expecting_pkg_plcsql_text = 0;
 int expecting_trigger_plcsql_block = 0;
 
 /* TODO: 
@@ -191,8 +201,13 @@ IDL       [a-zA-Z0-9_]
 [aA][rR][eE]								{ return ARE; }
 [aA][rR][iI][aA]							{ csql_yylval.cptr = pt_makename(yytext);
                                                                           return ARIA; }
-[aA][sS]								{ 
-                                                                          if (expecting_pl_lang_spec) {
+[aA][sS]								{
+                                                                            if (expecting_pkg_plcsql_text) {
+                                                                                expecting_pkg_plcsql_text = 0;
+                                                                                BEGIN(PLCSQL_TEXT);
+                                                                                init_plcsql_lexing();
+                                                                                is_parsing_package = true;
+                                                                            } else if (expecting_pl_lang_spec) {
                                                                                 expecting_pl_lang_spec = 0;
                                                                                 BEGIN(PL_LANG_SPEC);
                                                                             }
@@ -235,6 +250,8 @@ IDL       [a-zA-Z0-9_]
 									  return BIT_XOR; }
 [bB][fF][iI][lL][eE]							{ return BFILE_; }
 [bB][lL][oO][bB]							{ return BLOB_; }
+[bB][oO][dD][yY]							{ csql_yylval.cptr = pt_makename(yytext);
+									  return BODY; }
 [bB][oO][oO][lL][eE][aA][nN]						{ return BOOLEAN_; }
 [bB][oO][tT][hH]							{ return BOTH_; }
 [bB][rR][eE][aA][dD][tT][hH]						{ return BREADTH; }
@@ -520,9 +537,14 @@ IDL       [a-zA-Z0-9_]
 [iI][nN][vV][iI][sS][iI][bB][lL][eE]					{ csql_yylval.cptr = pt_makename(yytext);
 									  return INVISIBLE; }
 [iI][sS]								{
-                                                                            if (expecting_pl_lang_spec) {
-                                                                                    expecting_pl_lang_spec = 0;
-                                                                                    BEGIN(PL_LANG_SPEC);
+                                                                            if (expecting_pkg_plcsql_text) {
+                                                                                expecting_pkg_plcsql_text = 0;
+                                                                                BEGIN(PLCSQL_TEXT);
+                                                                                init_plcsql_lexing();
+                                                                                is_parsing_package = true;
+                                                                            } else if (expecting_pl_lang_spec) {
+                                                                                expecting_pl_lang_spec = 0;
+                                                                                BEGIN(PL_LANG_SPEC);
                                                                             }
                                                                             return IS; }
 [iI][sS][oO][lL][aA][tT][iI][oO][nN]					{ return ISOLATION; }
@@ -720,6 +742,8 @@ IDL       [a-zA-Z0-9_]
 [oO][vV][eE][rR][lL][aA][pP][sS]					{ return OVERLAPS; }
 [oO][wW][nN][eE][rR]							{ csql_yylval.cptr = pt_makename(yytext);
 									  return OWNER; }
+[pP][aA][cC][kK][aA][gG][eE]						{ csql_yylval.cptr = pt_makename(yytext);
+									  return PACKAGE; }
 [pP][aA][gG][eE]							{ csql_yylval.cptr = pt_makename(yytext);
 									  return PAGE; }
                                                                                 
@@ -1645,45 +1669,84 @@ _[uU][tT][fF]8[']		{
 <PLCSQL_TEXT>[cC][aA][sS][eE]                           {
                                                                 // case can start an expression and can appear in a balance 0 area
                                                                 if (plcsql_begin_end_balance == 0) {
-                                                                        plcsql_nest_level++;
+                                                                    plcsql_nest_level++;
                                                                 }
                                                                 plcsql_begin_end_balance++;
 							        csql_yylval.cptr = pt_makename(yytext);
                                                                 return PLCSQL_TEXT_SOME; }
+
 <PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]+[iI][fF][ \t\r\n]*             |
 <PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]+[cC][aA][sS][eE][ \t\r\n]*     |
-<PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]+[lL][oO][oO][pP][ \t\r\n]*     |
-<PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]*                     {
+<PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]+[lL][oO][oO][pP][ \t\r\n]*     {
                                                                 plcsql_begin_end_balance--;
-                                                                if (plcsql_begin_end_balance < 0) {
-                                                                        // syntax error.
-                                                                        // ignore this for now and let the PL/CSQL parser raise the error
-                                                                        plcsql_begin_end_balance = 0;
-                                                                }
-                                                                if (plcsql_begin_end_balance == 0) {
-                                                                        plcsql_nest_level--;
-                                                                        if (plcsql_nest_level < 0) {
-                                                                                BEGIN(POST_PLCSQL_TEXT);
-                                                                        }
+                                                                if (!check_begin_end_balance()) {
+                                                                    return UNMATCHED_ENDS;
                                                                 }
 							        csql_yylval.cptr = pt_makename(yytext);
                                                                 return PLCSQL_TEXT_SOME; }
 
-<PLCSQL_TEXT>[pP][rR][oO][cC][eE][dD][uU][rR][eE]       {
+<PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]+([iI][fF]|[cC][aA][sS][eE]|[lL][oO][oO][pP]){IDL}+   |
+<PLCSQL_TEXT>[eE][nN][dD][ \t\r\n]*                     {
+                                                                // the first pattern takes an END label starting with if, case or loop,
+                                                                // such as END if_p, away from the END IF, END CASE and END LOOP rule
+                                                                plcsql_begin_end_balance--;
+                                                                if (!check_begin_end_balance()) {
+                                                                    return UNMATCHED_ENDS;
+                                                                }
                                                                 if (plcsql_begin_end_balance == 0) {
-                                                                        // increase the nest level only when it is not in a block statement
-                                                                        plcsql_nest_level++;
+                                                                    plcsql_nest_level--;
+                                                                    if (plcsql_nest_level < 0) {
+                                                                        BEGIN(POST_PLCSQL_TEXT);
+                                                                    }
                                                                 }
 							        csql_yylval.cptr = pt_makename(yytext);
                                                                 return PLCSQL_TEXT_SOME; }
+
+<PLCSQL_TEXT>[pP][rR][oO][cC][eE][dD][uU][rR][eE]       |
 <PLCSQL_TEXT>[fF][uU][nN][cC][tT][iI][oO][nN]           {
                                                                 if (plcsql_begin_end_balance == 0) {
-                                                                        // increase the nest level only when it is not in a block statement
-                                                                        plcsql_nest_level++;
+                                                                    plcsql_local_block_state = LBS_SEEN_ROUTINE_MARK;
+                                                                    plcsql_routine_param_paren_balance = 0;
                                                                 }
 							        csql_yylval.cptr = pt_makename(yytext);
                                                                 return PLCSQL_TEXT_SOME; }
+<PLCSQL_TEXT>"("                                        {
+                                                                if ( plcsql_local_block_state == LBS_SEEN_ROUTINE_MARK) {
+                                                                    plcsql_routine_param_paren_balance++;
+                                                                }
+							        csql_yylval.cptr = pt_makename(yytext);
+                                                                return PLCSQL_TEXT_SOME; }
+<PLCSQL_TEXT>")"                                        {
+                                                                if ( plcsql_local_block_state == LBS_SEEN_ROUTINE_MARK) {
+                                                                    plcsql_routine_param_paren_balance--;
+                                                                }
+							        csql_yylval.cptr = pt_makename(yytext);
+                                                                return PLCSQL_TEXT_SOME; }
+<PLCSQL_TEXT>";"                                        {
+                                                                if ( plcsql_local_block_state == LBS_SEEN_ROUTINE_MARK) {
 
+                                                                    // consider only semicolons located outside the parameter list.
+                                                                    if (plcsql_routine_param_paren_balance == 0) {
+
+                                                                        // do not increase the nest level
+                                                                        plcsql_local_block_state = LBS_NORMAL;
+                                                                    }
+                                                                }
+							        csql_yylval.cptr = pt_makename(yytext);
+                                                                return PLCSQL_TEXT_SOME; }
+<PLCSQL_TEXT>[iI][sS]                                   |
+<PLCSQL_TEXT>[aA][sS]                                   {
+                                                                if (plcsql_local_block_state == LBS_SEEN_ROUTINE_MARK) {
+
+                                                                    // consider only IS and AS located outside the parameter list.
+                                                                    if (plcsql_routine_param_paren_balance == 0) {
+
+                                                                        plcsql_nest_level++;
+                                                                        plcsql_local_block_state = LBS_NORMAL;
+                                                                    }
+                                                                }
+							        csql_yylval.cptr = pt_makename(yytext);
+                                                                return PLCSQL_TEXT_SOME; }
 <PLCSQL_TEXT>{IDL}+                                     {
 							        csql_yylval.cptr = pt_makename(yytext);
                                                                 return PLCSQL_TEXT_SOME; }
@@ -1698,11 +1761,10 @@ _[uU][tT][fF]8[']		{
                                                           CSQL_YY_LESS(0);
                                                         }
 
-<POST_PLCSQL_TEXT>{IDL}+                                { 
+<POST_PLCSQL_TEXT>{IDL}+                                {
                                                            BEGIN(INITIAL);
-                                                          
                                                            csql_yylval.cptr = pt_makename(yytext);
-                                                           return PLCSQL_TEXT_SOME; 
+                                                           return PLCSQL_TEXT_SOME;
                                                         }
 
 <POST_PLCSQL_TEXT>(.)                                   {
@@ -1712,7 +1774,7 @@ _[uU][tT][fF]8[']		{
 
 <POST_PLCSQL_TEXT><<EOF>>                               {
                                                            BEGIN(INITIAL);
-                                                           return 0; 
+                                                           return 0;
                                                         }
 
 %%
@@ -1994,7 +2056,9 @@ init_plcsql_lexing (void)
 {
   plcsql_begin_end_balance = 0;
   plcsql_nest_level = 0;
+  plcsql_local_block_state = LBS_NORMAL;
   from_plcsql_text = 0;
+  is_parsing_package = false;
 }
 
 static bool
@@ -2311,3 +2375,29 @@ parser_yy_user_action (void)
   csql_yylloc.last_line = yylineno;
   csql_yylloc.last_column = this_parser->column;
 }
+
+/* CSQL_YY_LESS expands to the yyless of flex for section 3 code, which compares integers of different signedness */
+BEGIN_SUPPRESS_WARNING_BISON_FLEX
+static bool
+check_begin_end_balance (void)
+{
+  if (plcsql_begin_end_balance < 0)
+    {
+      assert (plcsql_begin_end_balance == -1);
+      if (is_parsing_package) {
+          // OK: package spec/body can have 'end' without matching 'begin'
+          plcsql_begin_end_balance = 0;
+      } else {
+          // syntax error, which the parser reports at this 'end'.
+          // a token of PL/CSQL text does not set its start location
+          CSQL_YY_LESS(3);
+          csql_yylloc.first_line = this_parser->line;
+          csql_yylloc.first_column = this_parser->column - 3;
+          BEGIN(INITIAL);
+          return false; // not OK
+      }
+    }
+
+  return true;  // OK
+}
+END_SUPPRESS_WARNING_BISON_FLEX
