@@ -99,7 +99,7 @@ namespace cubpl
       execution_stack (execution_stack &&other) = delete; // Not MoveConstructible
       execution_stack (const execution_stack &copy) = delete; // Not CopyConstructible
 
-      /* ends the statement whose CALL deadline passed or whose session is interrupted,
+      /* ends the statement whose CALL deadline or query deadline passed or whose session is interrupted,
        * before serving a request of the PL server */
       int check_interrupt ();
 
@@ -139,6 +139,9 @@ namespace cubpl
 
       cubmethod::header m_client_header; // header sending to cubridcs
       cubmethod::header m_java_header; // header sending to cub_javasp
+
+      /* the user whose rights CAS runs this stack's callbacks with; empty runs them as the user of its request */
+      std::string m_client_auth;
       bool m_transaction_control;
 
       bool is_px_worker_stack () const
@@ -167,16 +170,19 @@ namespace cubpl
       /* The two entry points below are the single chokepoint for everything this stack sends to
        * CAS; guarding them covers today's callbacks and any added later, with no way around. */
 
-      template <typename ... Args>
-      int send_data_to_client_no_reply (Args &&... args)
+      /* METHOD_REQUEST_END is the only message sent without waiting for CAS. A callback always waits for an answer
+       * and carries the rights the routine runs with (m_client_auth): one sent one-way on every call would fill the
+       * connection's send queue, which xs_callback_note_one_way () asserts against. */
+      int send_request_end (std::vector<int> &handlers)
       {
+	assert (m_client_header.command == METHOD_REQUEST_END);
 	if (is_server_side_sql_forbidden ())
 	  {
 	    assert (false);
 	    return reject_client_callback (false);
 	  }
 
-	return xs_callback_send_no_receive (m_thread_p, m_client_header, std::forward<Args> (args)...);
+	return xs_callback_send_no_receive (m_thread_p, m_client_header, handlers);
       }
 
       template <typename ... Args>
@@ -188,7 +194,9 @@ namespace cubpl
 	    return reject_client_callback (true);
 	  }
 
-	return xs_callback_send_and_receive (m_thread_p, func, m_client_header, std::forward<Args> (args)...);
+	assert (m_client_header.command == METHOD_REQUEST_CALLBACK);
+	return xs_callback_send_and_receive (m_thread_p, func, m_client_header, m_client_auth,
+					     std::forward<Args> (args)...);
       }
 
       template <typename ... Args>
@@ -220,13 +228,14 @@ namespace cubpl
 	};
 
 #if defined (SERVER_MODE)
-	auto *holder = thread_concurrency_slot_release (m_thread_p);
+	void *holder;
+	thread_slot_remote_wait_begin (m_thread_p, holder);
 #endif
 
 	int error = conn->receive_buffer (b, &interrupt_func, 500);
 
 #if defined (SERVER_MODE)
-	thread_concurrency_slot_acquire (m_thread_p, holder);
+	thread_slot_remote_wait_end (m_thread_p, holder);
 #endif
 
 	return error;

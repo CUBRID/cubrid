@@ -141,6 +141,9 @@ enum log_rectype
 				 * applier can distinguish a multi-chunk OOS record from a series of
 				 * independent single-chunk OOS inserts. */
 
+  LOG_DUMMY_WSET_LABEL = 54,	/* carries dependency metadata before COMMIT or independent SYSOP_END.
+				 * No-op for crash recovery; read by the replication applier to gate parallel apply. */
+
   LOG_LARGER_LOGREC_TYPE	/* A higher bound for checks */
 };
 typedef enum log_rectype LOG_RECTYPE;
@@ -257,6 +260,18 @@ struct log_rec_ha_server_state
   int dummy;			/* dummy for alignment */
 
   INT64 at_time;		/* time recorded by active server */
+};
+
+/* Writeset dependency metadata carried just before COMMIT or independent SYSOP_END. */
+typedef struct log_rec_wset_label LOG_REC_WSET_LABEL;
+struct log_rec_wset_label
+{
+  LOG_LSA dependency_lsa;	/* dependency selected from history for this apply unit */
+  LOG_LSA gap_lsa;		/* CBRD-28762: every unit up to here must be applied; when it is below dependency_lsa, the
+				 * unit at dependency_lsa is the only other predecessor (its own predecessors were ordered
+				 * before it), so the units between gap_lsa and dependency_lsa need not finish first. It also
+				 * covers the key's referencers (REF slot) below that unit, which are not its predecessors.
+				 * Equal to dependency_lsa when the whole range is needed. */
 };
 
 /* Information of database external redo log records */
@@ -438,6 +453,15 @@ typedef enum supplement_rec_type
   LOG_SUPPLEMENT_TRIGGER_INSERT, /* INSERT, UPDATE, DELETE logs appended by a trigger action */
   LOG_SUPPLEMENT_TRIGGER_UPDATE,
   LOG_SUPPLEMENT_TRIGGER_DELETE,
+  /* The OOS values of the row images of the DML whose INSERT/UPDATE/DELETE (or TRIGGER_*) record follows in the
+   * same transaction, so that cdc and flashback never read the OOS file, whose chains vacuum and rollback reclaim
+   * before the log is read.
+   * OOS_REF: a value the DML inserted; its chunks are RVOOS_INSERT records of this transaction.
+   *   | COUNT (int) | { HEAD OID | IDENTITY STAMP (LOG_LSA) | LSA OF THE HEAD CHUNK'S RVOOS_INSERT } * COUNT |
+   * OOS_COPY: a piece of a value the DML did not insert - an UPDATE's old or reused value, a deleted value.
+   *   | HEAD OID | IDENTITY STAMP (LOG_LSA) | TOTAL LENGTH (INT64) | OFFSET (INT64) | BYTES | */
+  LOG_SUPPLEMENT_OOS_REF,
+  LOG_SUPPLEMENT_OOS_COPY,
   LOG_SUPPLEMENT_LARGER_REC_TYPE,
 } SUPPLEMENT_REC_TYPE;
 

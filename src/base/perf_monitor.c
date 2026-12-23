@@ -332,6 +332,35 @@ PSTAT_METADATA pstat_Metadata[] = {
   /* previous-version reads that did not copy the page their record starts on */
   PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_NUM_FETCHES_SKIPPED, "Num_log_page_fetches_skipped"),
 
+  /* commit batching window of the log flush daemon (log_commit_batch.hpp) */
+  PSTAT_METADATA_INIT_COUNTER_TIMER (PSTAT_LOG_COMMIT_BATCH_WAIT, "log_commit_batch_wait"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_CLOSE_RETURNED, "Num_log_commit_batch_close_returned"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_CLOSE_GAP, "Num_log_commit_batch_close_gap"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_CLOSE_CAP, "Num_log_commit_batch_close_cap"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_CLOSE_FLUSHED, "Num_log_commit_batch_close_flushed"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_CLOSE_URGENT, "Num_log_commit_batch_close_urgent"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_SKIP_URGENT, "Num_log_commit_batch_skip_urgent"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_SKIP_SMALL, "Num_log_commit_batch_skip_small"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_SKIP_READY, "Num_log_commit_batch_skip_ready"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_SKIP_SLOW_RETURN, "Num_log_commit_batch_skip_slow_return"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_SKIP_QUEUED, "Num_log_commit_batch_skip_queued"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_SKIP_LOW_RETURN, "Num_log_commit_batch_skip_low_return"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_SKIP_CAPPED, "Num_log_commit_batch_skip_capped"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_SKIP_LATE, "Num_log_commit_batch_skip_late"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_URGENT_PRIOR_LIST, "Num_log_commit_batch_urgent_prior_list"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_URGENT_PAGES_FIXED, "Num_log_commit_batch_urgent_pages_fixed"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_URGENT_2PC, "Num_log_commit_batch_urgent_2pc"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_URGENT_HA_SERVER_STATE,
+				  "Num_log_commit_batch_urgent_ha_server_state"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_URGENT_RETAINED_LOCKS,
+				  "Num_log_commit_batch_urgent_retained_locks"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_CYCLES, "Num_log_commit_batch_cycles"),
+  PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_LOG_COMMIT_BATCH_RELEASED, "Num_log_commit_batch_released"),
+  PSTAT_METADATA_INIT_SINGLE_PEEK (PSTAT_LOG_COMMIT_BATCH_RETURN_PCT, "Num_log_commit_batch_return_pct"),
+  PSTAT_METADATA_INIT_SINGLE_PEEK (PSTAT_LOG_COMMIT_BATCH_CAPPED_PCT, "Num_log_commit_batch_capped_pct"),
+  PSTAT_METADATA_INIT_SINGLE_PEEK (PSTAT_LOG_COMMIT_BATCH_RETURN_T90_USEC, "Time_log_commit_batch_return_t90_usec"),
+  PSTAT_METADATA_INIT_SINGLE_PEEK (PSTAT_LOG_COMMIT_BATCH_FLUSH_USEC, "Time_log_commit_batch_flush_usec"),
+
   /* HA replication delay */
   PSTAT_METADATA_INIT_SINGLE_PEEK (PSTAT_HA_REPL_DELAY, "Time_ha_replication_delay"),
 
@@ -3577,6 +3606,29 @@ perfmon_destroy_parallel_stats (THREAD_ENTRY * thread_p)
       thread_p->m_uses_px_stats = false;
     }
   assert (thread_p->m_uses_px_stats == false);
+}
+
+/*
+ * perfmon_take_parallel_stats () - Take a parallel worker's own statistics array away from its thread entry
+ *
+ * return	 : The array, or NULL when the worker has none. The caller owns it: the parent merges it with
+ *		   perfmon_add_values_to_local () once it has joined the worker, then frees it.
+ * thread_p (in) : The worker's thread entry.
+ *
+ * Note: call it after the worker's last statistic and before its task returns: the pool destroys the array
+ *	 of a thread entry it recycles. From here on the entry adds to its transaction's statistics again.
+ */
+UINT64 *
+perfmon_take_parallel_stats (THREAD_ENTRY * thread_p)
+{
+  UINT64 *values = thread_p->m_px_stats;
+
+  assert (!thread_p->m_uses_px_stats || values != NULL);
+
+  thread_p->m_px_stats = NULL;
+  thread_p->m_uses_px_stats = false;
+
+  return values;
 }
 
 /*

@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <atomic>
 
 #include "slotted_page.h"
 
@@ -158,6 +159,11 @@ using spage_saving_hashmap_type = cubthread::lockfree_hashmap<VPID, spage_save_h
 // *INDENT-ON*
 
 static spage_saving_hashmap_type spage_Saving_hashmap;
+
+/* how many times a transaction has released its saved space (spage_get_saved_space_releases ()) */
+// *INDENT-OFF*
+static std::atomic<UINT64> spage_Saved_space_releases (0);
+// *INDENT-ON*
 
 /* context for slotted page header scan */
 typedef struct spage_header_context SPAGE_HEADER_CONTEXT;
@@ -471,6 +477,9 @@ spage_free_saved_spaces (THREAD_ENTRY * thread_p, void *first_save_entry)
       free_and_init (current);
       pthread_mutex_unlock (&head->mutex);
     }
+
+  /* after the entries are gone: a reader that sees the old count also sees the space still saved */
+  spage_Saved_space_releases.fetch_add (1);
 }
 
 /*
@@ -817,6 +826,53 @@ spage_get_total_saved_spaces (THREAD_ENTRY * thread_p, SPAGE_HEADER * page_heade
     }
 
   return total_saved;
+}
+
+/*
+ * spage_get_saved_space () - The space saved on a page for the undo of active transactions, without the page
+ *   return: the total saved space; 0 when nothing is saved
+ *
+ *   vpid_p(in): the page
+ *
+ * Note: The caller holds no latch on the page, so a transaction may save space on it or end meanwhile. Use the value
+ *       only as a hint, as the bestspace claims do: a claimed page is checked again under its latch.
+ */
+int
+spage_get_saved_space (THREAD_ENTRY * thread_p, const VPID * vpid_p)
+{
+  SPAGE_SAVE_HEAD *head_p;
+  VPID vpid;
+  int total_saved = 0;
+
+  assert (vpid_p != NULL);
+
+  if (log_is_in_crash_recovery ())
+    {
+      return 0;
+    }
+
+  vpid = *vpid_p;
+  head_p = spage_Saving_hashmap.find (thread_p, vpid);
+  if (head_p != NULL)
+    {
+      total_saved = head_p->total_saved;
+      pthread_mutex_unlock (&head_p->mutex);
+    }
+
+  assert (total_saved >= 0);
+  return total_saved;
+}
+
+/*
+ * spage_get_saved_space_releases () - A count that moves after a transaction releases its saved space
+ *   return: the count
+ *
+ * Note: The space spage_get_saved_space () reported as saved can become free only after the count moves.
+ */
+UINT64
+spage_get_saved_space_releases (void)
+{
+  return spage_Saved_space_releases.load ();
 }
 
 /*

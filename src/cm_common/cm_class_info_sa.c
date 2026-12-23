@@ -47,6 +47,7 @@ static int class_info (int argc, char *argv[], int opt_begin);
 
 static void write_err_msg (const char *errfile, char *msg);
 static void write_class_info (FILE * fp, DB_OBJECT * classobj);
+static STDERR_REDIRECT_RESULT redirect_stderr_to_null_device (void);
 
 int
 main (int argc, char *argv[])
@@ -90,7 +91,11 @@ class_info (int argc, char *argv[], int opt_begin)
     }
 
   putenv ((char *) "CUBRID_ERROR_LOG=NULL");
-  close (2);
+  /*
+   * Keep going even if the redirection fails, as close (2) did.
+   * Error messages are discarded in either case, and the class list is still worth returning.
+   */
+  (void) redirect_stderr_to_null_device ();
 
   dbname = argv[opt_begin++];
   dbname = (dbname) ? dbname : "";
@@ -285,4 +290,26 @@ login_err:
   if (errfp != NULL)
     fclose (errfp);
   return -1;
+}
+
+/*
+ * redirect_stderr_to_null_device () - discard error messages written to the standard error
+ *   return: STDERR_REDIRECT_SUCCESS if the standard error is opened on the null device,
+ *           STDERR_REDIRECT_FAILURE otherwise
+ *
+ * Note: Do not close the standard error with close (2) instead. The descriptor number 2
+ *       would be taken by the next socket or file opened (e.g. the socket to cub_pl or
+ *       the result file), and the error messages still written to the descriptor 2 would
+ *       go there: SIGPIPE when cub_pl has gone, or messages mixed into the result file.
+ *       Opening the null device on the descriptor keeps the number occupied.
+ */
+static STDERR_REDIRECT_RESULT
+redirect_stderr_to_null_device (void)
+{
+  if (freopen (NULL_DEVICE, "w", stderr) == NULL)
+    {
+      return STDERR_REDIRECT_FAILURE;
+    }
+
+  return STDERR_REDIRECT_SUCCESS;
 }

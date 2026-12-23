@@ -62,6 +62,11 @@ struct xts_visited_ptr
 };
 
 /* linear byte stream to store the given XASL tree */
+#if !defined(NDEBUG)
+/* CBRD-29142: the byte that fills a debug stream buffer where nothing was written */
+#define XTS_STREAM_POISON 0xDB
+#endif /* !NDEBUG */
+
 static char *xts_Stream_buffer = NULL;	/* pointer to the stream */
 static int xts_Stream_size = 0;	/* # of bytes allocated */
 static int xts_Free_offset_in_stream = 0;
@@ -320,7 +325,7 @@ static char *xts_process_regu_variable_list (char *ptr, const REGU_VARIABLE_LIST
 int
 xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
 {
-  int offset, org_offset;
+  int offset;
   int header_size, body_size;
   char *p;
   int i;
@@ -349,21 +354,12 @@ xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
     + header_size		/* [header data] */
     + sizeof (int);		/* [size of body data] */
 
-  org_offset = offset;
   offset = xasl_stream_make_align (offset);
 
   xts_reserve_location_in_stream (offset);
 
   xts_id_serial = 0;
   xts_Has_sp_call = false;
-
-#if !defined(NDEBUG)
-  /* suppress valgrind UMW error */
-  if (offset > org_offset)
-    {
-      memset (xts_Stream_buffer + org_offset, 0, offset - org_offset);
-    }
-#endif
 
   /* save XASL tree into body data of the stream buffer */
   if (xts_save_xasl_node (xasl_tree) == ER_FAILED)
@@ -609,6 +605,9 @@ xts_save_aggregate_type (const AGGREGATE_TYPE * aggregate)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_aggregate_type (buf_p, aggregate);
   if (buf == NULL)
     {
@@ -676,6 +675,9 @@ xts_save_sp_type (const SP_TYPE * sp)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_sp_type (buf_p, sp);
   if (buf == NULL)
@@ -745,6 +747,9 @@ xts_save_function_type (const FUNCTION_TYPE * function)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_function_type (buf_p, function);
   if (buf == NULL)
     {
@@ -813,6 +818,9 @@ xts_save_analytic_type (const ANALYTIC_TYPE * analytic)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   if (xts_process_analytic_type (buf_p, analytic) == NULL)
     {
       offset = ER_FAILED;
@@ -879,6 +887,9 @@ xts_save_analytic_eval_type (const ANALYTIC_EVAL_TYPE * analytic_eval)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   if (xts_process_analytic_eval_type (buf_p, analytic_eval) == NULL)
     {
       offset = ER_FAILED;
@@ -944,6 +955,9 @@ xts_save_srlist_id (const QFILE_SORTED_LIST_ID * sort_list_id)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_srlist_id (buf_p, sort_list_id);
   if (buf == NULL)
@@ -1013,6 +1027,9 @@ xts_save_list_id (const QFILE_LIST_ID * list_id)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_list_id (buf_p, list_id);
   if (buf == NULL)
     {
@@ -1081,6 +1098,9 @@ xts_save_arith_type (const ARITH_TYPE * arithmetic)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_arith_type (buf_p, arithmetic);
   if (buf == NULL)
     {
@@ -1088,11 +1108,6 @@ xts_save_arith_type (const ARITH_TYPE * arithmetic)
       goto end;
     }
   assert (buf <= buf_p + size);
-
-  /* xts_sizeof_arith_type reserves space for next, but xts_process_arith_type
-   * does not write it, leaving an unwritten tail. Zero only that tail to avoid
-   * copying uninitialized bytes. */
-  memset (buf, 0, size - (buf - buf_p));
 
   memcpy (&xts_Stream_buffer[offset], buf_p, size);
 
@@ -1153,6 +1168,9 @@ xts_save_indx_info (const INDX_INFO * indx_info)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_indx_info (buf_p, indx_info);
   if (buf == NULL)
@@ -1222,6 +1240,9 @@ xts_save_outptr_list (const OUTPTR_LIST * outptr_list)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_outptr_list (buf_p, outptr_list);
   if (buf == NULL)
     {
@@ -1289,6 +1310,9 @@ xts_save_selupd_list (const SELUPD_LIST * selupd_list)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_selupd_list (buf_p, selupd_list);
   if (buf == NULL)
@@ -1358,6 +1382,9 @@ xts_save_pred_expr (const PRED_EXPR * pred_expr)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_pred_expr (buf_p, pred_expr);
   if (buf == NULL)
     {
@@ -1426,6 +1453,9 @@ xts_save_regu_variable (const REGU_VARIABLE * regu_var)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_regu_variable (buf_p, regu_var);
   if (buf == NULL)
     {
@@ -1433,22 +1463,6 @@ xts_save_regu_variable (const REGU_VARIABLE * regu_var)
       goto end;
     }
   assert (buf <= buf_p + size);
-
-  /*
-   * OR_VALUE_ALIGNED_SIZE may reserve more bytes
-   * suppress valgrind UMW (uninitialized memory write)
-   */
-#if !defined(NDEBUG)
-  do
-    {
-      int margin = size - CAST_BUFLEN (buf - buf_p);
-      if (margin > 0)
-	{
-	  memset (buf, 0, margin);
-	}
-    }
-  while (0);
-#endif
 
   memcpy (&xts_Stream_buffer[offset], buf_p, size);
 
@@ -1509,6 +1523,9 @@ xts_save_sort_list (const SORT_LIST * sort_list)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_sort_list (buf_p, sort_list);
   if (buf == NULL)
@@ -1577,6 +1594,9 @@ xts_save_val_list (const VAL_LIST * val_list)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_val_list (buf_p, val_list);
   if (buf == NULL)
@@ -1662,6 +1682,9 @@ xts_save_sub_xasl_id (const XASL_ID * sub_xasl_id)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_sub_xasl_id (buf_p, sub_xasl_id);
   if (buf == NULL)
     {
@@ -1733,6 +1756,9 @@ xts_save_db_value (const DB_VALUE * value)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_db_value (buf_p, value);
   if (buf == NULL)
     {
@@ -1802,6 +1828,9 @@ xts_save_xasl_node (const XASL_NODE * xasl)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_xasl_node (buf_p, xasl);
   if (buf == NULL)
     {
@@ -1810,22 +1839,6 @@ xts_save_xasl_node (const XASL_NODE * xasl)
     }
 
   assert (buf <= buf_p + size);
-
-  /*
-   * OR_DOUBLE_ALIGNED_SIZE may reserve more bytes
-   * suppress valgrind UMW (uninitialized memory write)
-   */
-#if !defined(NDEBUG)
-  do
-    {
-      int margin = size - CAST_BUFLEN (buf - buf_p);
-      if (margin > 0)
-	{
-	  memset (buf, 0, margin);
-	}
-    }
-  while (0);
-#endif
 
   memcpy (&xts_Stream_buffer[offset], buf_p, size);
 
@@ -1886,6 +1899,9 @@ xts_save_filter_pred_node (const PRED_EXPR_WITH_CONTEXT * pred)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_filter_pred_node (buf_p, pred);
   if (buf == NULL)
@@ -1955,6 +1971,9 @@ xts_save_func_pred (const FUNC_PRED * func_pred)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   buf = xts_process_func_pred (buf_p, func_pred);
   if (buf == NULL)
     {
@@ -2022,6 +2041,9 @@ xts_save_cache_attrinfo (const HEAP_CACHE_ATTRINFO * attrinfo)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   buf = xts_process_cache_attrinfo (buf_p);
   if (buf == NULL)
@@ -2097,6 +2119,9 @@ xts_save_merge_list_info (const MERGELIST_PROC_NODE * mergelist_proc)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   if (xts_process_merge_list_info (buf_p, mergelist_proc) == NULL)
     {
       offset = ER_FAILED;
@@ -2162,6 +2187,9 @@ xts_save_ls_merge_info (const QFILE_LIST_MERGE_INFO * list_merge_info)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   if (xts_process_ls_merge_info (buf_p, list_merge_info) == NULL)
     {
@@ -2229,6 +2257,9 @@ xts_save_update_info (const UPDATE_PROC_NODE * update_proc)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   if (xts_process_update_info (buf_p, update_proc) == NULL)
     {
       offset = ER_FAILED;
@@ -2295,6 +2326,9 @@ xts_save_delete_info (const DELETE_PROC_NODE * delete_proc)
       is_buf_alloced = true;
     }
 
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
+
   if (xts_process_delete_info (buf_p, delete_proc) == NULL)
     {
       offset = ER_FAILED;
@@ -2360,6 +2394,9 @@ xts_save_insert_info (const INSERT_PROC_NODE * insert_proc)
 
       is_buf_alloced = true;
     }
+
+  /* the whole size is copied to the stream, and packing can leave bytes of it unwritten: clear them */
+  memset (buf_p, 0, size);
 
   if (xts_process_insert_info (buf_p, insert_proc) == NULL)
     {
@@ -2957,7 +2994,7 @@ xts_save_key_val_array (const KEY_VAL_RANGE * key_val_array, int nelements)
   return offset;
 }
 
-/* CBRD-27993: -1 for no key, else the slot count, the slots and their domains */
+/* CBRD-27993: -1 for no key, else the slot count and, for a nonzero count, the offset of the saved slot values */
 static char *
 xts_process_memoize_key (char *ptr, const SQ_KEY * key)
 {
@@ -2980,10 +3017,6 @@ xts_process_memoize_key (char *ptr, const SQ_KEY * key)
       return NULL;
     }
   ptr = or_pack_int (ptr, offset);
-  for (int i = 0; i < key->n_elements; i++)
-    {
-      ptr = OR_PACK_DOMAIN_OBJECT_TO_OID (ptr, key->domains[i], 0, 0);
-    }
 
   return ptr;
 }
@@ -3004,11 +3037,6 @@ xts_process_sq_cache (char *ptr, const SQ_CACHE * sq_cache)
 	  return NULL;
 	}
       ptr = or_pack_int (ptr, offset);
-      /* CBRD-27583: the key positions' regu domains, which compare the keys (domain_key_values_equal) */
-      for (int i = 0; i < n_elements; i++)
-	{
-	  ptr = OR_PACK_DOMAIN_OBJECT_TO_OID (ptr, sq_cache->sq_key_struct->domains[i], 0, 0);
-	}
     }
   else
     {
@@ -3165,14 +3193,28 @@ xts_process_xasl_node (char *ptr, const XASL_NODE * xasl)
 
   ptr = or_pack_int (ptr, xasl->option);
 
-  /* the node's single heap scan, whose data filter the list's program may read (qexec_set_expr_share_spec ()) */
-  if (xasl->type == BUILDLIST_PROC && xasl->spec_list != NULL && xasl->spec_list->next == NULL
-      && xasl->scan_ptr == NULL && xasl->spec_list->type == TARGET_CLASS && xasl->spec_list->where_pred != NULL)
+  /* the node's scan whose data filter the list's program may read, as the server decides it
+   * (qexec_set_expr_share_spec ()) */
+  if (xasl->type == BUILDLIST_PROC)
     {
-      xts_Outptr_share_spec = xasl->spec_list;
+      xts_Outptr_share_spec = xasl_expr_share_spec (xasl);
     }
   offset = xts_save_outptr_list (xasl->outptr_list);
   xts_Outptr_share_spec = NULL;
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_outptr_list (xasl->ordby_post_outptr_list);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_regu_variable_list (xasl->ordby_post_regu_list);
   if (offset == ER_FAILED)
     {
       return NULL;
@@ -3394,12 +3436,9 @@ xts_process_xasl_node (char *ptr, const XASL_NODE * xasl)
       break;
 
     case BUILDVALUE_PROC:
-      /* the node's single heap scan, whose data filter the operand program may read (qexec_set_expr_share_spec ()) */
-      if (xasl->spec_list != NULL && xasl->spec_list->next == NULL && xasl->scan_ptr == NULL
-	  && xasl->spec_list->type == TARGET_CLASS && xasl->spec_list->where_pred != NULL)
-	{
-	  xts_Agg_share_spec = xasl->spec_list;
-	}
+      /* the node's scan whose data filter the operand program may read, as the server decides it
+       * (qexec_set_expr_share_spec ()) */
+      xts_Agg_share_spec = xasl_expr_share_spec (xasl);
       ptr = xts_process_buildvalue_proc (ptr, &xasl->proc.buildvalue);
       xts_Agg_share_spec = NULL;
       break;
@@ -4024,9 +4063,8 @@ xts_process_ls_merge_info (char *ptr, const QFILE_LIST_MERGE_INFO * qfile_list_m
 static char *
 xts_save_upddel_class_info (char *ptr, const UPDDEL_CLASS_INFO * upd_cls)
 {
-  int offset = 0;
+  int offset = 0, lob_ids_offset;
   int i;
-  char *p;
 
   /* num_subclasses */
   ptr = or_pack_int (ptr, upd_cls->num_subclasses);
@@ -4062,33 +4100,34 @@ xts_save_upddel_class_info (char *ptr, const UPDDEL_CLASS_INFO * upd_cls)
   /* has_uniques */
   ptr = or_pack_int (ptr, upd_cls->has_uniques);
 
-  /* make sure num_lob_attrs and lob_attr_ids are both NULL or are both not NULL */
-  assert ((upd_cls->num_lob_attrs && upd_cls->lob_attr_ids) || (!upd_cls->num_lob_attrs && !upd_cls->lob_attr_ids));
-  /* num_lob_attrs */
-  offset = xts_save_int_array (upd_cls->num_lob_attrs, upd_cls->num_subclasses);
+  /* make sure num_lobfile_attrs and lobfile_attr_ids are both NULL or are both not NULL */
+  assert ((upd_cls->num_lobfile_attrs && upd_cls->lobfile_attr_ids)
+	  || (!upd_cls->num_lobfile_attrs && !upd_cls->lobfile_attr_ids));
+  /* num_lobfile_attrs */
+  offset = xts_save_int_array (upd_cls->num_lobfile_attrs, upd_cls->num_subclasses);
   if (offset == ER_FAILED)
     {
       return NULL;
     }
   ptr = or_pack_int (ptr, offset);
-  /* lob_attr_ids */
-  if (upd_cls->lob_attr_ids)
+  /* lobfile_attr_ids */
+  if (upd_cls->lobfile_attr_ids)
     {
-      offset = xts_reserve_location_in_stream (upd_cls->num_subclasses * sizeof (int));
-      if (offset == ER_FAILED)
+      lob_ids_offset = xts_reserve_location_in_stream (upd_cls->num_subclasses * OR_INT_SIZE);
+      if (lob_ids_offset == ER_FAILED)
 	{
 	  return NULL;
 	}
-      ptr = or_pack_int (ptr, offset);
-      p = &xts_Stream_buffer[offset];
+      ptr = or_pack_int (ptr, lob_ids_offset);
       for (i = 0; i < upd_cls->num_subclasses; i++)
 	{
-	  offset = xts_save_int_array (upd_cls->lob_attr_ids[i], upd_cls->num_lob_attrs[i]);
+	  offset = xts_save_int_array (upd_cls->lobfile_attr_ids[i], upd_cls->num_lobfile_attrs[i]);
 	  if (offset == ER_FAILED)
 	    {
 	      return NULL;
 	    }
-	  p = or_pack_int (p, offset);
+	  /* xts_save_int_array () may realloc xts_Stream_buffer; locate the slot from the buffer start each time */
+	  (void) or_pack_int (&xts_Stream_buffer[lob_ids_offset + i * OR_INT_SIZE], offset);
 	}
     }
   else
@@ -4471,7 +4510,7 @@ xts_process_update_proc (char *ptr, const UPDATE_PROC_NODE * update_info)
  * xts_process_remote_dml_sink () - pack the common DBLink remote push-sink fields (is_remote flag +
  *   url/user/pwd/table_name + the remote WHERE key column and operator + the USING INDEX clause), shared
  *   by the INSERT SELECT,
- *   DELETE and UPDATE local-subquery procs.
+ *   DELETE and UPDATE local-subquery procs, and the MERGE local-source proc.
  *   return: advanced ptr, or NULL on failure
  */
 static char *
@@ -4706,12 +4745,25 @@ xts_process_insert_proc (char *ptr, const INSERT_PROC_NODE * insert_info)
     }
   ptr = or_pack_int (ptr, offset);
 
-  offset = xts_save_int_array (insert_info->default_types, insert_info->num_default_expr);
-  if (offset == ER_FAILED)
+  ptr = or_pack_int (ptr, insert_info->num_default_slots);
+
+  for (i = 0; i < insert_info->num_default_slots; i++)
     {
-      return NULL;
+      ptr = or_pack_int (ptr, insert_info->default_slots[i].att_index);
+      ptr = or_pack_int (ptr, (int) insert_info->default_slots[i].volatility);
+      offset = xts_save_regu_variable (insert_info->default_slots[i].expr);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
+      offset = xts_save_db_value (insert_info->default_slots[i].value);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
     }
-  ptr = or_pack_int (ptr, offset);
 
   return ptr;
 }
@@ -4719,7 +4771,7 @@ xts_process_insert_proc (char *ptr, const INSERT_PROC_NODE * insert_info)
 static char *
 xts_process_merge_proc (char *ptr, const MERGE_PROC_NODE * merge_info)
 {
-  int offset;
+  int offset, i;
 
   offset = xts_save_xasl_node (merge_info->update_xasl);
   if (offset == ER_FAILED)
@@ -4736,6 +4788,83 @@ xts_process_merge_proc (char *ptr, const MERGE_PROC_NODE * merge_info)
   ptr = or_pack_int (ptr, offset);
 
   ptr = or_pack_int (ptr, merge_info->has_delete);
+
+  /* remote MERGE + local source sink fields */
+  ptr = xts_process_remote_dml_sink (ptr, &merge_info->sink);
+  if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  offset = xts_save_string (merge_info->remote_target_alias);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_string (merge_info->remote_source_alias);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_string (merge_info->remote_clause_text);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  /* A count is never negative, and a non-zero count comes with its arrays. A NULL cast array
+   * would be read past below. A NULL int array would be sent as if absent, and unpacking takes
+   * an absent array with a count for a broken stream. */
+  if (merge_info->remote_num_binds < 0 || merge_info->remote_num_keys < 0
+      || (merge_info->remote_num_binds > 0
+	  && (merge_info->remote_bind_cast == NULL || merge_info->remote_bind_char_len == NULL))
+      || (merge_info->remote_num_keys > 0 && merge_info->remote_key_pos == NULL))
+    {
+      assert (false);
+      xts_Xasl_errcode = ER_QPROC_INVALID_XASLNODE;
+      return NULL;
+    }
+
+  ptr = or_pack_int (ptr, merge_info->remote_num_binds);
+
+  for (i = 0; i < merge_info->remote_num_binds; i++)
+    {
+      offset = xts_save_string (merge_info->remote_bind_cast[i]);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
+    }
+
+  offset = 0;
+  if (merge_info->remote_num_binds > 0)
+    {
+      offset = xts_save_int_array (merge_info->remote_bind_char_len, merge_info->remote_num_binds);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  ptr = or_pack_int (ptr, merge_info->remote_num_keys);
+
+  offset = 0;
+  if (merge_info->remote_num_keys > 0)
+    {
+      offset = xts_save_int_array (merge_info->remote_key_pos, merge_info->remote_num_keys);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+    }
+  ptr = or_pack_int (ptr, offset);
 
   return ptr;
 }
@@ -5279,11 +5408,8 @@ xts_process_indx_info (char *ptr, const INDX_INFO * indx_info)
     }
   else
     {
-#if !defined(NDEBUG)
-      /* suppress valgrind UMW error */
       ptr = or_pack_int (ptr, 0);	/* dummy indx_info->iss_range.range */
-      ptr = or_pack_int (ptr, 0);	/* dummp offset of iss_range.key1 */
-#endif
+      ptr = or_pack_int (ptr, 0);	/* dummy offset of iss_range.key1 */
     }
 
   return ptr;
@@ -6390,6 +6516,8 @@ xts_process_sp_type (char *ptr, const SP_TYPE * sp)
     }
   ptr = or_pack_int (ptr, offset);
 
+  ptr = or_pack_int (ptr, sp->num_default_args);
+
   return ptr;
 }
 
@@ -6622,6 +6750,8 @@ xts_sizeof_xasl_node (const XASL_NODE * xasl)
 	   + OR_INT_SIZE	/* is_single_tuple */
 	   + OR_INT_SIZE	/* option */
 	   + PTR_SIZE		/* outptr_list */
+	   + PTR_SIZE		/* ordby_post_outptr_list */
+	   + PTR_SIZE		/* ordby_post_regu_list */
 	   + PTR_SIZE		/* selected_upd_list */
 	   + PTR_SIZE		/* val_list */
 	   + PTR_SIZE		/* merge_val_list */
@@ -6811,14 +6941,6 @@ xts_sizeof_xasl_node (const XASL_NODE * xasl)
 	   + OR_INT_SIZE	/* memoize key n_elements */
 	   + PTR_SIZE		/* memoize key slots */
 	   + OR_INT_SIZE);	/* parallelism */
-  for (int i = 0; xasl->sq_cache != NULL && i < xasl->sq_cache->sq_key_struct->n_elements; i++)
-    {
-      size += or_packed_domain_size (xasl->sq_cache->sq_key_struct->domains[i], 0);	/* sq_cache key domains */
-    }
-  for (int i = 0; xasl->memoize_key != NULL && i < xasl->memoize_key->n_elements; i++)
-    {
-      size += or_packed_domain_size (xasl->memoize_key->domains[i], 0);	/* memoize key domains */
-    }
 
   return size;
 }
@@ -7094,8 +7216,8 @@ xts_sizeof_upddel_class_info (const UPDDEL_CLASS_INFO * upd_cls)
 	   + PTR_SIZE		/* att_id */
 	   + OR_INT_SIZE	/* needs pruning */
 	   + OR_INT_SIZE	/* has_uniques */
-	   + PTR_SIZE		/* num_lob_attrs */
-	   + PTR_SIZE		/* lob_attr_ids */
+	   + PTR_SIZE		/* num_lobfile_attrs */
+	   + PTR_SIZE		/* lobfile_attr_ids */
 	   + OR_INT_SIZE	/* num_extra_assign_reev */
 	   + PTR_SIZE);		/* mvcc_extra_assign_reev */
 
@@ -7168,7 +7290,7 @@ xts_sizeof_update_proc (const UPDATE_PROC_NODE * update_info)
  * xts_sizeof_remote_dml_sink () - size of the common DBLink remote push-sink fields (is_remote flag +
  *   url/user/pwd/table_name + the remote WHERE key column and operator + the USING INDEX clause), shared
  *   by the INSERT SELECT,
- *   DELETE and UPDATE local-subquery procs.
+ *   DELETE and UPDATE local-subquery procs, and the MERGE local-source proc.
  *   return:
  */
 static int
@@ -7240,7 +7362,8 @@ xts_sizeof_insert_proc (const INSERT_PROC_NODE * insert_info)
 	   + OR_INT_SIZE	/* remote_num_odku_bound */
 	   + (insert_info->remote_num_odku * 2 * PTR_SIZE)	/* remote_odku_cols + remote_odku_exprs */
 	   + PTR_SIZE		/* att_domains */
-	   + PTR_SIZE);		/* default_types */
+	   + OR_INT_SIZE	/* num_default_slots */
+	   + (insert_info->num_default_slots * (OR_INT_SIZE + OR_INT_SIZE + PTR_SIZE + PTR_SIZE)));	/* default_slots */
 
   return size;
 }
@@ -7257,7 +7380,16 @@ xts_sizeof_merge_proc (const MERGE_PROC_NODE * merge_info)
 
   size += (PTR_SIZE		/* update_xasl */
 	   + PTR_SIZE		/* insert_xasl */
-	   + OR_INT_SIZE);	/* has_delete */
+	   + OR_INT_SIZE	/* has_delete */
+	   + xts_sizeof_remote_dml_sink ()	/* remote MERGE + local source sink fields */
+	   + PTR_SIZE		/* remote_target_alias */
+	   + PTR_SIZE		/* remote_source_alias */
+	   + PTR_SIZE		/* remote_clause_text */
+	   + OR_INT_SIZE	/* remote_num_binds */
+	   + (merge_info->remote_num_binds * PTR_SIZE)	/* remote_bind_cast */
+	   + PTR_SIZE		/* remote_bind_char_len */
+	   + OR_INT_SIZE	/* remote_num_keys */
+	   + PTR_SIZE);		/* remote_key_pos */
 
   return size;
 }
@@ -7926,12 +8058,11 @@ xts_pack_hash_probe_keys (char *ptr, const HASH_PROBE_SPEC_TYPE * spec)
     {
       TP_DOMAIN *probe_own = NULL, *build_own = NULL, *probe_dec = NULL, *build_dec = NULL;
       const TP_DOMAIN *common = NULL;
-      bool coerce = false;
       int conv_kind[2];
       DOMAIN_COMPARE compare;
 
       (void) xts_resolve_hash_probe_key_pair (spec, i, pnode, &probe_own, &build_own, &probe_dec, &build_dec);
-      if (domain_decide_hash_join_key (probe_dec, build_dec, &coerce, &common, conv_kind, &compare) != NO_ERROR)
+      if (domain_decide_hash_join_key (probe_dec, build_dec, &common, conv_kind, &compare) != NO_ERROR)
 	{
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return NULL;
@@ -7964,12 +8095,11 @@ xts_sizeof_hash_probe_keys (const HASH_PROBE_SPEC_TYPE * spec)
     {
       TP_DOMAIN *probe_own = NULL, *build_own = NULL, *probe_dec = NULL, *build_dec = NULL;
       const TP_DOMAIN *common = NULL;
-      bool coerce = false;
       int conv_kind[2];
       DOMAIN_COMPARE compare;
 
       (void) xts_resolve_hash_probe_key_pair (spec, i, pnode, &probe_own, &build_own, &probe_dec, &build_dec);
-      if (domain_decide_hash_join_key (probe_dec, build_dec, &coerce, &common, conv_kind, &compare) != NO_ERROR)
+      if (domain_decide_hash_join_key (probe_dec, build_dec, &common, conv_kind, &compare) != NO_ERROR)
 	{
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return ER_FAILED;
@@ -8882,7 +9012,8 @@ xts_sizeof_sp_type (const SP_TYPE * sp)
 
   size += (PTR_SIZE		/* value */
 	   + PTR_SIZE		/* sig */
-	   + PTR_SIZE);		/* args */
+	   + PTR_SIZE		/* args */
+	   + OR_INT_SIZE);	/* num_default_args */
 
   return size;
 }
@@ -9216,7 +9347,6 @@ xts_reserve_location_in_stream (int size)
 {
   int needed;
   int grow;
-  int org_size = size;
 
   size = xasl_stream_make_align (size);
   needed = size - (xts_Stream_size - xts_Free_offset_in_stream);
@@ -9235,7 +9365,32 @@ xts_reserve_location_in_stream (int size)
 	  grow = xts_Stream_size / 2;
 	}
 
+      int old_size = xts_Stream_size;
+
       xts_Stream_size += grow;
+
+#if !defined(NDEBUG)
+      /* CBRD-29142: in a debug build the buffer always moves when it grows. The old buffer is poisoned before it is
+       * freed and the bytes not used yet are poisoned, so a pointer kept into the buffer across a growth, or a
+       * location reserved and never written, gives the same wrong stream on every run instead of only when realloc ()
+       * happens to move the buffer. */
+      char *new_buffer = (char *) malloc (xts_Stream_size);
+      if (new_buffer == NULL)
+	{
+	  /* the old buffer is kept and freed by the caller */
+	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
+	  return ER_FAILED;
+	}
+      if (xts_Stream_buffer != NULL)
+	{
+	  memcpy (new_buffer, xts_Stream_buffer, xts_Free_offset_in_stream);
+	  memset (xts_Stream_buffer, XTS_STREAM_POISON, old_size);
+	  free_and_init (xts_Stream_buffer);
+	}
+      memset (new_buffer + xts_Free_offset_in_stream, XTS_STREAM_POISON, xts_Stream_size - xts_Free_offset_in_stream);
+      xts_Stream_buffer = new_buffer;
+#else /* NDEBUG */
+      (void) old_size;
 
       if (xts_Stream_buffer == NULL)
 	{
@@ -9251,15 +9406,12 @@ xts_reserve_location_in_stream (int size)
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return ER_FAILED;
 	}
+#endif /* NDEBUG */
     }
 
-#if !defined(NDEBUG)
-  /* suppress valgrind UMW error */
-  if (size > org_size)
-    {
-      memset (xts_Stream_buffer + xts_Free_offset_in_stream + org_size, 0, size - org_size);
-    }
-#endif
+  /* clear the reserved bytes. A stream can be stored, as the stream of a partition expression is, and the bytes that
+   * no packer writes, such as the alignment padding, must not keep what malloc or realloc left in the buffer. */
+  memset (xts_Stream_buffer + xts_Free_offset_in_stream, 0, size);
 
   xts_Free_offset_in_stream += size;
   assert ((xts_Free_offset_in_stream - size) % MAX_ALIGNMENT == 0);

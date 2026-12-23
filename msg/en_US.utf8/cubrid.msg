@@ -1544,9 +1544,9 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1414 Column "%1$s" of "%2$s" already has a sensitivity label.
 1415 Column "%1$s" of "%2$s" has no sensitivity label.
 1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
-1417 Unused error code.
-1418 Unused error code.
-1419 Unused error code.
+1417 The Unix domain socket path "%1$s" is too long: it is %2$d bytes, but at most %3$d bytes are allowed. Use a shorter directory path.
+1418 The transaction was rolled back instead of committed, because a statement of it failed with error %1$d after its changes had been made, and they could not be undone.
+1419 %1$s
 
 1420 The login method cannot be called through a broker.
 
@@ -1559,7 +1559,6 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1425 Vacuum could not finish reclaiming the OOS chains that an UPDATE of heap file %1$d|%2$d dropped (OOS file %3$d|%4$d, error %5$d). The current log block is left for a later run, which reclaims the rest.
 
-$ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them together.
 1426 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d). The restore of database %1$s stopped before it changed the database (barrier record LSA = %2$s).
 
 1427 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
@@ -1575,8 +1574,45 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
 
 1433 Cannot prepare the transaction: %1$d transactions are already prepared and wait for their decision. Raise up max_prepared_transactions parameter.
+1434 The out-of-row value with head OOS OID %1$d|%2$d|%3$d of the change logged at %4$lld|%5$d cannot be read from the log or the OOS file for CDC or flashback.
+1435 Database %1$s was not copied: its stand-alone vacuum stopped before it processed the whole log, and the copy, which starts with a new log, would lose the work left in it. Check the vacuum error in the error log and run copydb again.
+1436 Object %1$d|%2$d|%3$d of class %4$s references a broken out-of-row storage (OOS) value: %5$s.
 
-1434 Last Error
+1437 The out-of-row storage (OOS) value chain at head OOS OID %1$d|%2$d|%3$d (value length %4$d) in OOS file %5$d|%6$d of class %7$s is not referenced by any record.
+
+1438 The check for out-of-row storage (OOS) value chains that no record references was skipped: %1$s.
+1439 The unload file's LOB charset (%1$s) differs from this database (%2$s); load aborted.
+1440 LOB locator is not authorized for the current user or session.
+1441 The LOB sidecar file is missing, or a reference in the load file is not in it.
+1442 The LOB value this locator refers to no longer exists; fetch the row again.
+
+1443 The transaction is prepared to commit and waits for its decision: only COMMIT or ROLLBACK is accepted.
+
+1444 Writeset key construction failed: %1$s.
+
+1445 No prepared transaction branch matches %1$s.
+
+1446 %1$d prepared transaction branches match XID %2$s. Specify the branch with its transaction index (-i).
+
+1447 Heuristic %1$s of the prepared transaction branch XID %2$s (transaction index %3$d), decided by the DBA.
+
+1448 The %1$s decision for the transaction branch XID %2$s conflicts with the heuristic %3$s decided on this database. Check the data of the global transaction, then remove the heuristic record with cubrid killtran --forget.
+
+1449 Nothing to forget matches %1$s.
+
+1450 The %1$s decision for GTRID %2$d, BQUAL %3$d is being delivered now. Try again.
+
+1451 Forgot %1$s, as the DBA requested.
+
+1452 The prepared transaction branch %1$s (transaction index %2$d) is in use by a client. Try again after the client disconnects, or disconnect it with cubrid killtran -i and that transaction index.
+
+1453 %1$d undelivered decisions match %2$s, and none of them is queued. Restart the server so that recovery queues them, then forget them again.
+
+1454 Cannot define class %1$s because its fixed-length columns alone make every record at least %2$d bytes, which exceeds the maximum record size (%3$d bytes). A record must fit in one page, and fixed-length columns take their full size even when NULL and cannot move to out-of-row storage (OOS). Reduce the size or number of fixed-length columns.
+
+1455 The stored DEFAULT expression of "%1$s" cannot be restored.
+
+1456 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -1723,7 +1759,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 116 invalid use of chr\n  CHR ( number [using charset] )\n
 117 invalid use of charset\n  CHARSET ( expression )\n
 118 invalid use of collation\n  COLLATION ( expression )\n
-119 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
+119 invalid use of cfile_to_char\n  CFILE_TO_CHAR ( expression [using charset] )\n
 120 invalid use of index_prefix\n  INDEX_PREFIX ( expression, expression, expression )\n
 121 Incorrect usage of UNION and ORDER BY
 122 Expecting ON. Outer Joins require join condition.
@@ -1745,6 +1781,8 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 139 Precision cannot be specified for argument types and return types ​​of stored procedures and functions.
 140 FILL_FACTOR argument must be between %1$d and %2$d.
 141 Length of a sensitivity label name must be between 1 and %1$d bytes.
+142 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
+143 PARALLEL n is for an offline index build. Use WITH ONLINE PARALLEL n for an online one.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.
@@ -1973,7 +2011,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 224 KEYLIMIT can not be used in INDEX NONE clause.
 225 Session variable not allowed in this context.
 226 Index hint conflict between '%1$s' and '%2$s'.
-227 '%1$s' function can not be used in DEFAULT clause.
+227 '%1$s' can not be used in DEFAULT clause.
 228 Updating derived tables is not allowed.
 229 Updating class attributes and instance attributes not allowed in the same statement.
 230 Updating virtual class hierarchies is not allowed.
@@ -2079,7 +2117,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 328 Only trailing default parameter is allowed: invalid at '%1$s'.
 329 Grant option is not allowed for %1$s.
 
-330 String representation of a default value of a Stored procedure/function parameter may not exceed %1$d characters.
+330 String representation of a default value may not exceed %1$d characters.
 331 A host expression in a Static SQL must be a variable or record field: '%1$s'.
 332 Stored Procedures can be invoked only through CALL statements.
 333 CALL statements invoking a Stored Procedure may not have an INTO clause.
@@ -2103,6 +2141,9 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 350 %1$s is specified more than once for a sensitivity label.
 351 GRADE is required for a sensitivity label.
 352 Column "%1$s" of "%2$s" is specified more than once for a sensitivity label.
+353 CLOB literal exceeds 1 GiB. Values over 1 GiB can be loaded with CLOB_FROM_FILE or CFILE_TO_CLOB (up to 4 GiB).
+354 BLOB literal exceeds 128 MiB. Values over 128 MiB can be loaded with BLOB_FROM_FILE or BFILE_TO_BLOB (up to 4 GiB).
+355 Invalid DEFAULT clause: '%1$s' cannot be used in an expression without parentheses, which stands for its value at DDL time; wrap the expression in parentheses to evaluate it each time, e.g. DEFAULT (...).
 
 
 
@@ -2397,8 +2438,6 @@ including those from the current backup level and higher.\n
 29 COMMENT: Log archive %1$s, which contains log pages before %2$lld, is not needed any longer by any HA utilities.\n
 30 Number of active log archives has been exceeded the max desired number.
 
-$ The first sentence of 31 is also the first sentence of 1426 in MSGCAT_SET_ERROR: change them together.
-31 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d).
 32 An error occurred during a database restore, while formatting the pages that no backup level holds\n\
    Database Volume: %1$s\n\
     Database Volid: %2$d\n\

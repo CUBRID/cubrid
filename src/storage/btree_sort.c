@@ -96,8 +96,8 @@
                                    - (int) sizeof (BTSORT_PAGE_SLOT), (int) INT_ALIGNMENT))
 
 /* Smallest record area worth offering to the input function: below it the sort buffer counts as
- * full and the run is flushed. A unique index makes no record shorter than this, a non-unique one
- * only 8 bytes shorter. */
+ * full and the run is flushed. A record that stores its class OID is never shorter than this, any
+ * other one only 8 bytes shorter. */
 #define BTSORT_MIN_REC_AREA  ((ssize_t) (BTSORT_REC_HEADER_SIZE + 2 * OR_OID_SIZE + (int) INT_ALIGNMENT))
 
 #define BTSORT_MAX_PARALLEL	PRM_MAX_PARALLELISM
@@ -282,6 +282,8 @@ struct btsort_param
 				 * so the root cause is not overwritten (lives on the main BTSORT_PARAM only) */
   BTSORT_PX_MERGE_INPUT *px_merge_inputs;	/* index-leaf shard put: key-range slice of each worker run */
   int px_merge_n_inputs;
+  UINT64 *px_stats;		/* statistics of the workers that ran on this slot (sort, then index-leaf), handed over
+				 * as each ends; btsort's cleanup merges them into the main thread once all are done */
 #if defined(SERVER_MODE)
   pthread_mutex_t *px_mtx;	/* px_status mutex */
   pthread_cond_t *complete_cond;	/* complete condition */
@@ -405,12 +407,14 @@ static int btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param,
 /* Parallel sort section                                                */
 /************************************************************************/
 
-static int btsort_compute_parallel_degree (bool no_logging_build, int n_data_pages, int n_sects);
+static int btsort_compute_parallel_degree (int parallelism, int n_data_pages);
 static int btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param);
 static int btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param);
 static int btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param,
 				   int parallel_num);
 static void btsort_listfile_execute (cubthread::entry & thread_ref, BTSORT_PARAM * sort_param);
+static void btsort_px_initialize_stats (THREAD_ENTRY * thread_p);
+static void btsort_px_hand_over_stats (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param);
 static int btsort_end_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param);
 static void btsort_retire_px_temp_files (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, int parallel_num);
 #endif /* SERVER_MODE */
@@ -1087,6 +1091,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
   sort_param->file_contents = NULL;
   sort_param->temp_slots = 0;
   sort_param->internal_memory = NULL;
+  sort_param->px_stats = NULL;
 
   /* initialize temp. overflow file. Real value will be assigned in btsort_inphase_sort function, if long size sorting
    * records are encountered. */
@@ -1156,11 +1161,9 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
       SORT_ARGS *sort_args_p = (SORT_ARGS *) sort_param->get_arg;
 
       /* the shard put is restricted to genuinely parallel construction. This is the single-process
-       * shape (parallelism threshold not met, or no workers could be reserved) -- demote to a fully
-       * logged build now, strictly before btree_create_file()/any content page write below, so the
-       * legacy build that follows logs normally end to end and no replay barrier record is appended
-       * for it. */
-      bt_load_demote_to_logged ((LOAD_ARGS *) sort_param->put_arg);
+       * shape (parallelism threshold not met, or no workers could be reserved) -- demote to the
+       * serial put now, strictly before btree_create_file()/any content page write below. */
+      bt_load_demote_to_serial ((LOAD_ARGS *) sort_param->put_arg);
       memset (&sort_args_p->hfscan_cache, 0, sizeof (HEAP_SCANCACHE));
       memset (&sort_args_p->attr_info, 0, sizeof (HEAP_CACHE_ATTRINFO));
       if (bt_load_heap_scancache_start_for_attrinfo (thread_p, sort_args_p, NULL, NULL, true) != NO_ERROR)
@@ -1254,6 +1257,13 @@ cleanup:
 	{
 	  for (int i = 0; i < sort_param->px_parallel_num; i++)
 	    {
+	      /* everything the workers of both phases counted (page fixes, I/O, ...), merged once now that
+	       * they are all done, whether or not the build succeeded */
+	      if (px_sort_param[i].px_stats != NULL)
+		{
+		  perfmon_add_values_to_local (thread_p, px_sort_param[i].px_stats);
+		  free_and_init (px_sort_param[i].px_stats);
+		}
 	      btsort_return_used_resources (thread_p, &px_sort_param[i], BTSORT_PX_THREAD_IN_PARALLEL);
 	    }
 	}
@@ -1905,57 +1915,45 @@ btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, int out_fi
 /*
  * btsort_compute_parallel_degree () - Compute the parallel degree of the index build sort
  *   return: degree (< 2 means serial)
- *   no_logging_build(in): true for the no-logging index build (loaddb --no-logging-index)
+ *   parallelism(in): PARALLEL n of the statement, 0 when it gave none
  *   n_data_pages(in): data pages of the heap(s) to scan
- *   n_sects(in): data sectors of the heap(s) to scan; a worker needs one of its own to make a run
  *
- * Note: The no-logging build owns the table, so it takes every core, capped by PRM_MAX_PARALLELISM
- *       and n_sects. CREATE INDEX goes parallel from parallel_index_build_page_threshold pages on:
- *       the degree is floor (log2 (pages / threshold)) + 2, capped by index_build_parallelism and
- *       by the core count.
+ * Note: A build is serial below parallel_index_build_page_threshold pages, and from there on takes PARALLEL n
+ *       of the statement, or index_build_parallelism when the statement gave none, capped by the core count and
+ *       by the size of the heap.
  */
 static int
-btsort_compute_parallel_degree (bool no_logging_build, int n_data_pages, int n_sects)
+btsort_compute_parallel_degree (int parallelism, int n_data_pages)
 {
   const int start_degree = 2;
   int core_count = (int) cubthread::system_core_count ();
-  int page_threshold, cap, degree;
-  UINT64 x;
-
-  if (no_logging_build)
-    {
-      degree = MIN (core_count, PRM_MAX_PARALLELISM);
-      degree = MIN (degree, n_sects);
-      return (degree < start_degree) ? 0 : degree;
-    }
+  int degree;
 
   if (core_count <= start_degree)
     {
       return 0;
     }
 
-  page_threshold = prm_get_integer_value (PRM_ID_PARALLEL_INDEX_BUILD_PAGE_THRESHOLD);
-  page_threshold = MAX (page_threshold, start_degree);
-  if (n_data_pages < page_threshold)
+  if (n_data_pages < prm_get_integer_value (PRM_ID_PARALLEL_INDEX_BUILD_PAGE_THRESHOLD))
     {
       return 0;
     }
 
-  cap = prm_get_integer_value (PRM_ID_INDEX_BUILD_PARALLELISM);
-  if (cap < 0)
+  if (parallelism <= 0)
     {
-      cap = prm_get_integer_value (PRM_ID_PARALLELISM);
-    }
-  cap = MIN (cap, core_count);
-
-  /* floor (log2 (pages / threshold)) + start_degree */
-  degree = start_degree;
-  for (x = (UINT64) n_data_pages / (UINT64) page_threshold; x > 1; x >>= 1)
-    {
-      degree++;
+      parallelism = prm_get_integer_value (PRM_ID_INDEX_BUILD_PARALLELISM);
+      if (parallelism < 0)
+	{
+	  parallelism = prm_get_integer_value (PRM_ID_PARALLELISM);
+	}
     }
 
-  degree = MIN (degree, cap);
+  /* the parser bounds PARALLEL n, but the request of a client is not to be trusted */
+  degree = MIN (parallelism, BTSORT_MAX_PARALLEL);
+  degree = MIN (degree, core_count);
+  /* At least 256 pages a worker, by measurement: each worker has a fixed cost, so too many of them slow down the build
+   * of a small heap. A heap over the threshold takes 2 workers even below 512 pages. */
+  degree = MIN (degree, MAX (start_degree, n_data_pages / 256));
   return (degree < start_degree) ? 0 : degree;
 }
 
@@ -1974,7 +1972,6 @@ btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
   int parallel_num = 1;
   SORT_ARGS *sort_args_p = (SORT_ARGS *) sort_param->get_arg;
   int n_data_pages = 0, n_sects = 0, error_code = NO_ERROR;
-  bool no_logging_build = bt_load_is_no_logging ((const LOAD_ARGS *) sort_param->put_arg);
 
   if (sort_args_p->n_classes != 1)
     {
@@ -1994,7 +1991,7 @@ btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
       return 1;
     }
 
-  parallel_num = btsort_compute_parallel_degree (no_logging_build, n_data_pages, n_sects);
+  parallel_num = btsort_compute_parallel_degree (sort_args_p->parallelism, n_data_pages);
   /* the sort buffer bounds the workers, each sorting in a slice of it, before they are reserved */
   parallel_num =
     MIN (parallel_num, prm_get_integer_value (PRM_ID_INDEX_BUILD_BUFFER_SIZE) / BTSORT_PX_MIN_WORKER_BUFFERS);
@@ -2147,6 +2144,7 @@ btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, B
       px_sort_param[i].temp_cursor = NULL;
       px_sort_param[i].file_contents = NULL;
       px_sort_param[i].temp_slots = 0;
+      px_sort_param[i].px_stats = NULL;
     }
 
   /* the workers sort in slices of the leader's buffer, which the leader leaves alone until they are done */
@@ -2189,6 +2187,63 @@ clear:
 }
 
 /*
+ * btsort_px_initialize_stats () - Give a worker its own statistics array when its transaction's statistics are read
+ *   thread_p(in): the worker, with the main thread's tran_index and on_trace already copied
+ *
+ * Note: every worker shares the main thread's tran_index, so without an array of its own perfmon_add_at_offset would
+ *	 add to the same pstat_Global.tran_stats[] element with a non-atomic +=, which the workers would race on,
+ *	 whenever the transaction's statistics are watched (SET @collect_exec_stats = 1) or traced.
+ */
+static void
+btsort_px_initialize_stats (THREAD_ENTRY * thread_p)
+{
+  if (!perfmon_parallel_stats_needed (thread_p))
+    {
+      return;
+    }
+
+  perfmon_initialize_parallel_stats (thread_p);
+  if (thread_p->m_uses_px_stats == false)
+    {
+      /* the OOM is already in the error log; clear it so that a later failure of this worker does not publish it
+       * as the build's error. The worker then races on the shared counters, as it would with no array. */
+      er_log_debug (ARG_FILE_LINE, "btsort_px_initialize_stats: perfmon isolation lost to OOM; "
+		    "workers share pstat_Global.tran_stats\n");
+      er_clear ();
+    }
+}
+
+/*
+ * btsort_px_hand_over_stats () - Hand the statistics a worker counted to its sort parameters
+ *   thread_p(in): the worker
+ *   sort_param(in/out): the worker's sort parameters; btsort's cleanup merges their px_stats into the main thread
+ *
+ * Note: call it after the worker's last statistic, before its task returns: the pool destroys the array of a thread
+ *	 entry it recycles. The index-leaf phase reuses the sort phase's parameters, so a second hand-over adds to
+ *	 the first.
+ */
+static void
+btsort_px_hand_over_stats (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
+{
+  UINT64 *stats = perfmon_take_parallel_stats (thread_p);
+
+  if (stats == NULL)
+    {
+      return;
+    }
+
+  if (sort_param->px_stats == NULL)
+    {
+      sort_param->px_stats = stats;
+    }
+  else
+    {
+      perfmon_merge_values (sort_param->px_stats, stats);
+      free_and_init (stats);
+    }
+}
+
+/*
  * btsort_listfile_execute () - Parallel worker body: sort this worker's heap sectors into one run, or into the few
  *                             runs the main thread merges itself
  *   return: void (status is published through sort_param->px_status)
@@ -2212,11 +2267,8 @@ btsort_listfile_execute (cubthread::entry & thread_ref, BTSORT_PARAM * sort_para
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
   thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;
-  if (sort_param->px_orig_thread_p->on_trace)
-    {
-      thread_ref.on_trace = true;
-      perfmon_initialize_parallel_stats (&thread_ref);
-    }
+  thread_ref.on_trace = sort_param->px_orig_thread_p->on_trace;
+  btsort_px_initialize_stats (thread_p);
 
   func_index_info.expr_stream = NULL;
   func_index_info.expr_stream_size = 0;
@@ -2276,12 +2328,14 @@ cleanup:
 	}
     }
 
-  if (sort_param->px_orig_thread_p->on_trace)
-    {
-      perfmon_destroy_parallel_stats (&thread_ref);
-    }
+  btsort_px_hand_over_stats (thread_p, sort_param);
 
   thread_p->pop_resource_tracks ();
+  /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated task would
+   * otherwise see thread_is_on_trace () as true and a conn_entry that may already be freed (both are cleared the
+   * same way in px_task_manager.hpp) */
+  thread_ref.on_trace = false;
+  thread_ref.conn_entry = NULL;
 
   /* done */
   pthread_mutex_lock (sort_param->px_mtx);
@@ -4365,7 +4419,9 @@ btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
   thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;
+  thread_ref.on_trace = sort_param->px_orig_thread_p->on_trace;
   thread_p->push_resource_tracks ();
+  btsort_px_initialize_stats (thread_p);
 
   assert (inputs != NULL && n_inputs > 0);
 
@@ -4525,7 +4581,13 @@ btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort
    * leader's context from here would race with the leader, which serves page refills and may push and pop its error
    * stack meanwhile. */
   error = bt_load_worker_epilogue (thread_p, load_args, error);
+  btsort_px_hand_over_stats (thread_p, sort_param);
   thread_p->pop_resource_tracks ();
+  /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated task would
+   * otherwise see thread_is_on_trace () as true and a conn_entry that may already be freed (both are cleared the
+   * same way in px_task_manager.hpp) */
+  thread_ref.on_trace = false;
+  thread_ref.conn_entry = NULL;
 
   pthread_mutex_lock (sort_param->px_mtx);
   sort_param->px_status = error == NO_ERROR ? BTSORT_PX_DONE : BTSORT_PX_ERR_FAILED;
@@ -4577,19 +4639,19 @@ btsort_px_construct_index_leaf (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_
       /*
        * the shard put is restricted to genuinely parallel construction.
        * btsort_px_slice_runs_index_leaf allocates shard_inputs only when it commits to n_shards >= 2, so
-       * nothing needs freeing here.  Demote to a fully logged build now -- strictly before any file is
+       * nothing needs freeing here.  Demote to the serial put now -- strictly before any file is
        * created -- so the legacy single-run path in btsort_merge_run_for_parallel_index_leaf_build() creates
        * the file itself, wrapped in the same sysop as the put: no window where a file is created and
        * attached to the outer transaction ahead of knowing whether the build that follows will actually
        * populate it.
        */
-      bt_load_demote_to_logged (main_load_args);
+      bt_load_demote_to_serial (main_load_args);
       return BT_PX_NOT_ATTEMPTED;
     }
 
   /* Committed to the parallel shard path: create the main and overflow-key files, open the page provider
-   * and allocate every shard's LOAD_ARGS inside one sysop that stays open until all of them exist (nested
-   * span sysops attach to this parent), so a failure in between aborts it and destroys the files too. */
+   * and allocate every shard's LOAD_ARGS inside one sysop that stays open until all of them exist, so a
+   * failure in between aborts it and destroys the files with every span allocated in them. */
   log_sysop_start (thread_p);
   file_sysop_open = true;
   error = btree_create_file (thread_p, &sort_args->class_ids[0], sort_args->attr_ids[0], sort_args->btid->sys_btid);
@@ -4676,7 +4738,7 @@ cleanup:
       if (file_sysop_open)
 	{
 	  /* Failed before ownership transferred: abort the sysop, destroying the files and every span
-	   * already attached to it. */
+	   * allocated in them. */
 	  log_sysop_abort (thread_p);
 	}
       bt_load_set_px_outcome (main_load_args, BT_PX_ERROR);
