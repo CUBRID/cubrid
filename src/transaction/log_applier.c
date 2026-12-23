@@ -12803,8 +12803,9 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER *
  *       record when it gives the descriptor up, except in la_shutdown that keeps the record.
  *       So a record of this log path found without the descriptor was left by a previous process.
  *       Nobody else clears it, and the applylogdb of another log path would wait for it forever.
- *       The record is checked once per process, and again after LA_OWNER_RECORD_RETRY_INTERVAL if the check fails,
- *       including when another process holds the lock file at that moment.
+ *       The record is checked once after each la_init. If the check fails, including when another process holds the
+ *       lock file at that moment, it is checked again the next time this applier is done, but not before
+ *       LA_OWNER_RECORD_RETRY_INTERVAL has passed.
  */
 static void
 la_clear_stale_dbname_owner (void)
@@ -12843,9 +12844,10 @@ la_clear_stale_dbname_owner (void)
 			      la_Info.log_path, owner_pid);
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 
-      /* the same as la_unlock_dbname () with clear_owner */
+      /* Unlike la_unlock_dbname () with clear_owner, do not wait here: the applylogdb of another log path retries every
+       * 3 s, and this one takes the lock again only when it has something to apply. A wait would hold back applying,
+       * and leave a stale done in the slave server, if the master of this log path becomes active meanwhile. */
       la_Info.is_role_changed = false;
-      LA_SLEEP (60, 0);
     }
 }
 
