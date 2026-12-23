@@ -1745,10 +1745,8 @@ logtb_free_tran_mvcc_info (LOG_TDES * tdes)
 void
 logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
-  int i, j;
+  int i;
   void *gtrinfo_data;
-  DB_VALUE *dbval;
-  HL_HEAPID save_heap_id;
 
   /* the execution token is not cleared: the request that ends the transaction still runs it */
   tdes->isloose_end = false;
@@ -1811,25 +1809,23 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 	}
     }
 
-  save_heap_id = db_change_private_heap (thread_p, 0);
   for (i = 0; i < tdes->num_exec_queries && i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
-      if (tdes->bind_history[i].vals == NULL)
+      if (tdes->bind_history[i] != NULL)
 	{
-	  continue;
+	  free_and_init (tdes->bind_history[i]);
 	}
-
-      dbval = tdes->bind_history[i].vals;
-      for (j = 0; j < tdes->bind_history[i].size; j++)
-	{
-	  db_value_clear (dbval);
-	  dbval++;
-	}
-
-      db_private_free_and_init (thread_p, tdes->bind_history[i].vals);
-      tdes->bind_history[i].size = 0;
     }
-  (void) db_change_private_heap (thread_p, save_heap_id);
+  tdes->bind_bytes = 0;
+#if defined (SERVER_MODE)
+  if (tdes->bind_account != NULL)
+    {
+      rtmem_account_add_external_untunable (tdes->bind_account, -(int64_t) tdes->bind_bytes_counted);
+      rtmem_account_unref (tdes->bind_account);
+      tdes->bind_account = NULL;
+      tdes->bind_bytes_counted = 0;
+    }
+#endif /* SERVER_MODE */
 
   tdes->cur_repl_record = 0;
   tdes->append_repl_recidx = -1;
@@ -1985,9 +1981,11 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
 
   for (i = 0; i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
-      tdes->bind_history[i].size = 0;
-      tdes->bind_history[i].vals = NULL;
+      tdes->bind_history[i] = NULL;
     }
+  tdes->bind_bytes = 0;
+  tdes->bind_bytes_counted = 0;
+  tdes->bind_account = NULL;
   tdes->has_deadlock_priority = false;
   tdes->auth_modified = false;
   tdes->snapshot_auth_epoch = 0;
@@ -7721,6 +7719,9 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, num_exec_queries);
 
   memcpy (dest.bind_history, this->bind_history, sizeof (dest.bind_history));
+  REPLACE_COPY_2_DEST (dest, bind_bytes);
+  REPLACE_COPY_2_DEST (dest, bind_bytes_counted);
+  REPLACE_COPY_2_DEST (dest, bind_account);
 
   REPLACE_COPY_2_DEST (dest, num_log_records_written);
   REPLACE_COPY_2_DEST (dest, log_upd_stats);

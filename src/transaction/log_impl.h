@@ -247,6 +247,29 @@ extern int db_Disable_modifications;
 
 #define MAX_NUM_EXEC_QUERY_HISTORY                      100
 
+/* What the event log and the slow query log can print of the bind values of a statement: the first bytes of each value and
+ * of all of them, not the values themselves. */
+#define LOG_BIND_VALUE_MAX_KEPT		1024
+#define LOG_BIND_STATEMENT_MAX_KEPT	(64 * 1024)
+
+/* One value, at a multiple of MAX_ALIGNMENT. A whole value (type DB_TYPE_NULL) is followed by its packed image, a cut
+ * string by its first bytes, and a longer value of another type by nothing. */
+typedef struct log_bind_value LOG_BIND_VALUE;
+struct log_bind_value
+{
+  int type;			/* DB_TYPE of a value that is not whole */
+  int codeset;			/* of a cut string */
+  int kept;			/* bytes that follow */
+  int full;			/* bytes of the value */
+};
+
+typedef struct log_bind_values LOG_BIND_VALUES;
+struct log_bind_values
+{
+  int count;			/* bind values of the statement */
+  int n_kept;			/* how many of them follow; of the others only the number is known */
+};
+
 /*CDC defines*/
 
 #define CDC_GET_TEMP_LOGPAGE(thread_p, process_lsa, log_page_p) \
@@ -637,7 +660,10 @@ struct log_tdes
 
   /* bind values of executed queries in transaction */
   int num_exec_queries;
-  DB_VALUE_ARRAY bind_history[MAX_NUM_EXEC_QUERY_HISTORY];
+  LOG_BIND_VALUES *bind_history[MAX_NUM_EXEC_QUERY_HISTORY];	/* one block each; NULL: no values, or not kept */
+  int bind_bytes;		/* of all blocks */
+  int bind_bytes_counted;	/* the part that bind_account knows of */
+  struct rtmem_query_account *bind_account;	/* of the session, held while bind_bytes_counted > 0 */
 
   int num_log_records_written;	/* # of log records generated */
 

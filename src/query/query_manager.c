@@ -34,6 +34,7 @@
 #include "compile_context.h"
 #include "log_append.hpp"
 #include "object_primitive.h"
+#include "intl_support.h"
 #include "object_representation.h"
 #include "xserver_interface.h"
 #include "query_executor.h"
@@ -208,7 +209,10 @@ static void qmgr_finalize_temp_file_list (QMGR_TEMP_FILE_LIST * temp_file_list_p
 static QMGR_TEMP_FILE *qmgr_get_temp_file_from_list (QMGR_TEMP_FILE_LIST * temp_file_list_p);
 static void qmgr_put_temp_file_into_list (QMGR_TEMP_FILE * temp_file_p);
 
-static int copy_bind_value_to_tdes (THREAD_ENTRY * thread_p, int num_bind_vals, DB_VALUE * bind_vals);
+#if defined (SERVER_MODE)
+static void qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VALUE * vals, const char *data,
+					    const int *ends);
+#endif
 static QFILE_LIST_ID *qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 						   QUERY_ID * query_id_p, int dbval_count, void *dbval_p,
 						   QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
@@ -1598,6 +1602,7 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   DB_VALUE *dbval;
   HL_HEAPID old_pri_heap_id;
   char *data;
+  int *ends = NULL;		/* where each value ends in data */
   QMGR_OUTER_QUERY_EXEC_INFO outer_info;
 #endif
   int i;
@@ -1711,17 +1716,20 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
       assert (data != NULL);
 
-      dbvals_p = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE) * dbval_count);
+      dbvals_p = (DB_VALUE *) db_private_alloc (thread_p, (sizeof (DB_VALUE) + sizeof (int)) * dbval_count);
       if (dbvals_p == NULL)
 	{
 	  goto exit_on_error;
 	}
+
+      ends = (int *) (dbvals_p + dbval_count);
 
       /* unpack DB_VALUEs from the received data */
       ptr = data;
       for (i = 0, dbval = dbvals_p; i < dbval_count; i++, dbval++)
 	{
 	  ptr = or_unpack_db_value (ptr, dbval);
+	  ends[i] = CAST_BUFLEN (ptr - data);
 	}
       if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
 	{
@@ -1737,10 +1745,9 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
    * the XASL cache entry of the target query that is obtained from the XASL_ID, because all results of the query with
    * different parameters (host variables - DB_VALUES) are linked at the XASL cache entry.
    */
-  if (copy_bind_value_to_tdes (thread_p, dbval_count, dbvals_p) != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
+#if defined (SERVER_MODE)
+  qmgr_keep_bind_values_for_logs (thread_p, dbval_count, dbvals_p, data, ends);
+#endif
 
   if (qmgr_is_allowed_result_cache (*flag_p))
     {
@@ -2138,58 +2145,139 @@ exit_on_error:
   goto end;
 }
 
+#if defined (SERVER_MODE)
 /*
- * copy_bind_value_to_tdes - copy bind values to transaction descriptor
- * return:
- *   thread_p(in):
- *   num_bind_vals(in):
- *   bind_vals(in):
+ * qmgr_cut_bind_value () - what is kept of a value too long to be kept whole: the first characters of a string, the type
+ *			    and size of another value
+ *   return: the bytes to keep, head->kept of them
+ *   val(in):
+ *   packed_size(in):
+ *   head(out):
  */
-static int
-copy_bind_value_to_tdes (THREAD_ENTRY * thread_p, int num_bind_vals, DB_VALUE * bind_vals)
+static const char *
+qmgr_cut_bind_value (const DB_VALUE * val, int packed_size, LOG_BIND_VALUE * head)
 {
-  LOG_TDES *tdes;
-  DB_VALUE *vals;
-  int i;
-  HL_HEAPID save_heap_id;
+  const unsigned char *str, *pos, *next;
+  int char_size;
 
-  tdes = LOG_FIND_CURRENT_TDES (thread_p);
-  if (tdes == NULL)
+  head->type = DB_VALUE_DOMAIN_TYPE (val);
+  head->codeset = 0;
+  head->kept = 0;
+  head->full = packed_size;
+  if (DB_IS_NULL (val) || !TP_IS_CHAR_BIT_TYPE ((DB_TYPE) head->type))
     {
-      return ER_FAILED;
+      return NULL;
     }
 
-  if (tdes != NULL && tdes->num_exec_queries < MAX_NUM_EXEC_QUERY_HISTORY)
+  str = (const unsigned char *) db_get_string (val);
+  head->full = db_get_string_size (val);
+  head->kept = MIN (head->full, LOG_BIND_VALUE_MAX_KEPT);
+  if (TP_IS_CHAR_TYPE ((DB_TYPE) head->type))
     {
-      tdes->bind_history[tdes->num_exec_queries].vals = NULL;
-      tdes->bind_history[tdes->num_exec_queries].size = num_bind_vals;
-
-      if (num_bind_vals > 0)
+      head->codeset = db_get_string_codeset (val);
+      if (head->full > head->kept)
 	{
-	  save_heap_id = db_change_private_heap (thread_p, 0);
-
-	  vals = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE) * num_bind_vals);
-	  if (vals == NULL)
+	  /* no part of a character at the end */
+	  for (pos = str; (next = intl_next_char (pos, (INTL_CODESET) head->codeset, &char_size)) - str <= head->kept;)
 	    {
-	      (void) db_change_private_heap (thread_p, save_heap_id);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * num_bind_vals);
-
-	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	      pos = next;
 	    }
-
-	  for (i = 0; i < num_bind_vals; i++)
-	    {
-	      pr_clone_value (&bind_vals[i], &vals[i]);
-	    }
-
-	  tdes->bind_history[tdes->num_exec_queries].vals = vals;
-	  (void) db_change_private_heap (thread_p, save_heap_id);
+	  head->kept = CAST_BUFLEN (pos - str);
 	}
     }
-
-  tdes->num_exec_queries++;
-  return NO_ERROR;
+  return (const char *) str;
 }
+
+/*
+ * qmgr_keep_bind_values_for_logs () - keep the bind values of a statement for the event log and the slow query log
+ *   count(in): number of bind values
+ *   vals(in): the values
+ *   data(in): the same values as the client packed them
+ *   ends(in): where each of them ends in data
+ *
+ * Note: The logs may print them until the transaction ends. Each value is kept up to LOG_BIND_VALUE_MAX_KEPT and the
+ *	 statement up to LOG_BIND_STATEMENT_MAX_KEPT. Without memory the logs have no values and the statement goes on.
+ */
+static void
+qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VALUE * vals, const char *data,
+				const int *ends)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  LOG_BIND_VALUES *block, *smaller;
+  LOG_BIND_VALUE head;
+  const char *bytes;
+  int size, max_size, start, i;
+
+  if (tdes == NULL || tdes->num_exec_queries++ >= MAX_NUM_EXEC_QUERY_HISTORY)
+    {
+      return;
+    }
+  if (count == 0 || (tdes->bind_bytes > LOG_BIND_STATEMENT_MAX_KEPT && rtmem_is_under_pressure ()))
+    {
+      return;
+    }
+
+  size = DB_ALIGN (sizeof (LOG_BIND_VALUES), MAX_ALIGNMENT);
+  max_size = (int) MIN (size + (INT64) ends[count - 1] + count * (INT64) (sizeof (head) + MAX_ALIGNMENT),
+			LOG_BIND_STATEMENT_MAX_KEPT);
+  block = (LOG_BIND_VALUES *) malloc (max_size);
+  if (block == NULL)
+    {
+      return;
+    }
+
+  for (i = 0; i < count; i++)
+    {
+      start = (i == 0) ? 0 : DB_ALIGN (ends[i - 1], MAX_ALIGNMENT);
+      if (ends[i] - start <= LOG_BIND_VALUE_MAX_KEPT)
+	{
+	  head.type = DB_TYPE_NULL;
+	  head.codeset = 0;
+	  head.kept = head.full = ends[i] - start;
+	  bytes = data + start;
+	}
+      else
+	{
+	  bytes = qmgr_cut_bind_value (&vals[i], ends[i] - start, &head);
+	}
+
+      if (size + (int) sizeof (head) + (int) DB_ALIGN (head.kept, MAX_ALIGNMENT) > max_size)
+	{
+	  break;
+	}
+      memcpy ((char *) block + size, &head, sizeof (head));
+      if (head.kept > 0)
+	{
+	  memcpy ((char *) block + size + sizeof (head), bytes, head.kept);
+	}
+      size += (int) sizeof (head) + DB_ALIGN (head.kept, MAX_ALIGNMENT);
+    }
+  block->count = count;
+  block->n_kept = i;
+
+  if (size < max_size / 2)
+    {
+      smaller = (LOG_BIND_VALUES *) realloc (block, size);
+      block = (smaller != NULL) ? smaller : block;
+    }
+  tdes->bind_history[tdes->num_exec_queries - 1] = block;
+
+  /* every thread of the server writes to the counters behind the account: a short transaction does not reach them */
+  tdes->bind_bytes += size;
+  if (tdes->bind_bytes - tdes->bind_bytes_counted > LOG_BIND_STATEMENT_MAX_KEPT)
+    {
+      if (tdes->bind_account == NULL)
+	{
+	  tdes->bind_account = session_get_or_create_rtmem_account (thread_p);
+	}
+      if (tdes->bind_account != NULL)
+	{
+	  rtmem_account_add_external_untunable (tdes->bind_account, tdes->bind_bytes - tdes->bind_bytes_counted);
+	  tdes->bind_bytes_counted = tdes->bind_bytes;
+	}
+    }
+}
+#endif /* SERVER_MODE */
 
 /*
  * xqmgr_prepare_and_execute_query () -
