@@ -179,6 +179,7 @@ static PT_NODE *pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *
 
 static const char *pt_show_event_type (PT_EVENT_TYPE p);
 static DB_CURRENCY pt_currency_to_db (const PT_CURRENCY t);
+static const char *pt_lower_name (const PARSER_CONTEXT * parser, const char *name, char *buf);
 static PARSER_VARCHAR *pt_append_quoted_string (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, const char *str,
 						size_t str_length);
 static PARSER_VARCHAR *pt_append_string_prefix (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf,
@@ -6080,6 +6081,36 @@ pt_init_node (PT_NODE * node, PT_NODE_TYPE node_type)
 }
 
 /*
+ * pt_lower_name () - the lower case of a name: in buf when it fits there, otherwise in memory of the parser
+ *   return: the lower-case name, or name itself when no memory is left
+ *   parser(in):
+ *   name(in):
+ *   buf(out): a buffer of DB_MAX_IDENTIFIER_LENGTH bytes
+ *
+ * Note: DB_MAX_IDENTIFIER_LENGTH bounds only the identifiers that a user writes. A name that the parser makes,
+ *       such as the printed expression that names a column of a derived table, can be longer.
+ */
+static const char *
+pt_lower_name (const PARSER_CONTEXT * parser, const char *name, char *buf)
+{
+  char *lower = buf;
+  int size = intl_identifier_lower_string_size (name) + 1;
+
+  if (size > DB_MAX_IDENTIFIER_LENGTH)
+    {
+      lower = (char *) parser_alloc (parser, size);
+      if (lower == NULL)
+	{
+	  /* the text is still printed, with the name as it is */
+	  return name;
+	}
+    }
+
+  intl_identifier_lower (name, lower);
+  return lower;
+}
+
+/*
  * pt_append_name () - if the given string is not a keyword and has no
  *  non-alpha characters, append it. Otherwise, append it within double quotes
  *   return:
@@ -6097,9 +6128,8 @@ pt_append_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * string, const ch
       string = pt_append_nulstring (parser, string, "[");
       if (parser->custom_print & PT_PRINT_LOWER)
 	{
-	  char lcase_name[DB_MAX_IDENTIFIER_LENGTH];
-	  intl_identifier_lower (name, lcase_name);
-	  string = pt_append_nulstring (parser, string, lcase_name);
+	  char lcase_buf[DB_MAX_IDENTIFIER_LENGTH];
+	  string = pt_append_nulstring (parser, string, pt_lower_name (parser, name, lcase_buf));
 	}
       else
 	{
@@ -15288,9 +15318,8 @@ pt_print_name (PARSER_CONTEXT * parser, PT_NODE * p)
       /* print the correlation name, which may be in one of two locations, before and after name resolution. */
       if (p->info.name.original && p->info.name.original[0])
 	{
-	  char lcase_name[DB_MAX_IDENTIFIER_LENGTH];
-	  intl_identifier_lower (p->info.name.original, lcase_name);
-	  q = pt_append_name (parser, q, lcase_name);
+	  char lcase_buf[DB_MAX_IDENTIFIER_LENGTH];
+	  q = pt_append_name (parser, q, pt_lower_name (parser, p->info.name.original, lcase_buf));
 	}
       else if (p->info.name.resolved)
 	{
