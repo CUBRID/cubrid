@@ -1725,8 +1725,8 @@ qo_plan_compute_cost (QO_PLAN * plan)
    *
    * QO_PLAN_FIXED_COST(subplan) + QO_PLAN_ACCESS_COST(subplan)
    *
-   * The cost info for the subplan has (probably) been squirreled away in a QO_SUMMARY structure reachable from the
-   * original select node.
+   * The cost info for the subplan has (probably) been kept in the XASL of the subquery, reachable from the original
+   * select node (preserve_info ()).
    *
    * A pinned subquery is not evaluated for every scanned row: a term containing a subquery is never put on the
    * access predicate of the scan but on the if-predicate, which is evaluated only for the rows that survived the
@@ -1885,7 +1885,7 @@ qo_plan_subquery_eval_rows (QO_PLAN * plan, int subq_idx)
 static void
 qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double *subq_io_cost)
 {
-  QO_SUMMARY *summary;
+  XASL_NODE *xasl;
   double arg1_cpu_cost, arg1_io_cost, arg2_cpu_cost, arg2_io_cost;
 
   *subq_cpu_cost = *subq_io_cost = 0.0;	/* init */
@@ -1903,11 +1903,11 @@ qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double
   switch (subquery->node_type)
     {
     case PT_SELECT:
-      summary = (QO_SUMMARY *) subquery->info.query.q.select.qo_summary;
-      if (summary)
+      xasl = (XASL_NODE *) subquery->info.query.xasl;
+      if (xasl != NULL && xasl->has_plan_cost)
 	{
-	  *subq_cpu_cost += summary->fixed_cpu_cost + summary->variable_cpu_cost;
-	  *subq_io_cost += summary->fixed_io_cost + summary->variable_io_cost;
+	  *subq_cpu_cost += xasl->plan_cpu_cost;
+	  *subq_io_cost += xasl->plan_io_cost;
 	}
       else
 	{
@@ -1986,7 +1986,7 @@ qo_plan_compute_derived_join_cost (double outer_cardinality, double derived_card
  *   return: false if the select has no plan
  *   parser(in):
  *   select_node(in): of PT_SELECT type
- *   cost(out): the cost of the plan, as qo_plan_compute_subquery_cost () counts it from its summary; may be NULL
+ *   cost(out): the cost of the plan, as qo_plan_compute_subquery_cost () counts it from its XASL; may be NULL
  *   cardinality(out): the rows the plan expects, as preserve_info () keeps them; may be NULL
  *   projected_size(out): the size of a result row; may be NULL
  */
@@ -7747,7 +7747,8 @@ qo_check_session_state_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
  *   continue_walk(in/out):
  *
  * Note: the executor keeps the scan serial for these in a subquery (SESSION_STATE_ACCESS,
- *	 px_scan_checker.cpp), not for the other expressions of qo_check_serial_block_expr ().
+ *	 px_scan_checker.cpp), and for a fixed-seed RAND, DRAND, RANDOM or DRANDOM in a correlated one
+ *	 (FIXED_SEED_RAND), not for the other expressions of qo_check_serial_block_expr ().
  */
 static PT_NODE *
 qo_check_serial_subquery (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
@@ -7776,8 +7777,9 @@ qo_check_serial_subquery (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, in
  *	 (px_scan_checker.cpp): a method or a stored procedure without PARALLEL_ENABLE (TYPE_SP,
  *	 qo_check_method_call_parallel_eligibility ()), a serial NEXT_VALUE / CURRENT_VALUE /
  *	 serial_current_value_by_oid () and a session variable (the ARITH_TYPE opcodes T_NEXT_VALUE,
- *	 T_CURRENT_VALUE, T_CURRENT_VALUE_BY_OID, T_EVALUATE_VARIABLE, T_DEFINE_VARIABLE), a path
- *	 expression and an object column (TYPE_ATTR_ID of DB_TYPE_OBJECT / DB_TYPE_OID). In the
+ *	 T_CURRENT_VALUE, T_CURRENT_VALUE_BY_OID, T_EVALUATE_VARIABLE, T_DEFINE_VARIABLE), a RAND,
+ *	 DRAND, RANDOM or DRANDOM call whose seed is fixed in the statement (is_fixed_seed_rand ()), a
+ *	 path expression and an object column (TYPE_ATTR_ID of DB_TYPE_OBJECT / DB_TYPE_OID). In the
  *	 select list the executor blocks the scan for all of these but the method call
  *	 (qo_check_serial_select_list_expr ()).
  */
@@ -7804,6 +7806,17 @@ qo_check_serial_block_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, 
 	case PT_DEFINE_VARIABLE:
 	case PT_EVALUATE_VARIABLE:
 	  *found = true;
+	  break;
+	case PT_RAND:
+	case PT_DRAND:
+	case PT_RANDOM:
+	case PT_DRANDOM:
+	  /* a seed fixed in the statement keeps one generator for the call, which each worker's copy would start
+	   * again (CBRD-28149); a seed that may change from row to row reseeds on every evaluation */
+	  if (tree->info.expr.arg1 != NULL && pt_is_fixed_in_statement (parser, tree->info.expr.arg1))
+	    {
+	      *found = true;
+	    }
 	  break;
 	default:
 	  if (qo_expr_op_may_wait (tree->info.expr.op))
@@ -7917,7 +7930,8 @@ qo_check_hjoin_term_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, in
  *	 - the source query of UPDATE / DELETE (UPDATE_PROC, DELETE_PROC) and SELECT ... FOR UPDATE;
  *	 - a select list or WHERE clause holding one of the expressions of
  *	   qo_check_serial_block_expr () (T_EVALUATE_VARIABLE, T_DEFINE_VARIABLE, T_NEXT_VALUE,
- *	   T_CURRENT_VALUE, T_CURRENT_VALUE_BY_OID, an attribute of DB_TYPE_OBJECT), a WHERE clause
+ *	   T_CURRENT_VALUE, T_CURRENT_VALUE_BY_OID, a fixed-seed RAND, DRAND, RANDOM or DRANDOM, an
+ *	   attribute of DB_TYPE_OBJECT), a WHERE clause
  *	   holding a method or a stored procedure without PARALLEL_ENABLE (TYPE_SP), or a path
  *	   expression;
  *	 - a subquery of the select list or WHERE clause holding a session variable anywhere
@@ -7925,7 +7939,8 @@ qo_check_hjoin_term_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, in
  *	 Rarer cases stay costed as parallel: an uncorrelated scalar subquery used as is in a
  *	 select list, a session variable in a subquery of another clause (HAVING, GROUP BY,
  *	 ORDER BY, a join condition), a derived table inside the recursive part of a CTE (planned
- *	 with its own environment before the part), an ALL superclass scan, a system catalog scan.
+ *	 with its own environment before the part), an ALL superclass scan, a system catalog scan,
+ *	 a fixed-seed RAND, DRAND, RANDOM or DRANDOM in a correlated subquery (FIXED_SEED_RAND).
  */
 static int
 qo_query_serial_level (QO_ENV * env)
@@ -8948,8 +8963,8 @@ qo_nljoin_cost (QO_PLAN * planp)
      *
      * QO_PLAN_FIXED_COST(subplan) + QO_PLAN_ACCESS_COST(subplan)
      *
-     * The cost info for the subplan has (probably) been squirreled away in a QO_SUMMARY structure reachable from the
-     * original select node.
+     * The cost info for the subplan has (probably) been kept in the XASL of the subquery, reachable from the original
+     * select node (preserve_info ()).
      */
 
     /* When computing the cost for a WORST_PLAN, we'll get in here without a backing info node; just work around it. */

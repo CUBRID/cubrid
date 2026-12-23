@@ -174,6 +174,7 @@ static PT_NODE *copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_no
 static PT_NODE *copy_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * new_node, void *arg, int *continue_walk);
 static PT_NODE *free_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *free_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *free_node_or_spec_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg);
 
 static const char *pt_show_event_type (PT_EVENT_TYPE p);
@@ -1830,6 +1831,33 @@ void
 parser_free_tree (PARSER_CONTEXT * parser, PT_NODE * tree)
 {
   (void) parser_walk_tree (parser, tree, free_node_in_tree_pre, NULL, free_node_in_tree_post, NULL);
+}
+
+/*
+ * free_node_or_spec_in_tree_post () - frees a node, a PT_SPEC too, for a recursive walk
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in):
+ */
+static PT_NODE *
+free_node_or_spec_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  parser_free_node_or_spec (parser, node);
+  return NULL;
+}
+
+/*
+ * parser_free_tree_with_specs () - parser_free_tree () that returns the PT_SPEC nodes of the tree to the pool too
+ *   return:
+ *   parser(in):
+ *   tree(in): a tree whose specs no name outside it refers to (see parser_free_node_or_spec ())
+ */
+void
+parser_free_tree_with_specs (PARSER_CONTEXT * parser, PT_NODE * tree)
+{
+  (void) parser_walk_tree (parser, tree, free_node_in_tree_pre, NULL, free_node_or_spec_in_tree_post, NULL);
 }
 
 /*
@@ -7159,6 +7187,13 @@ pt_print_alter_index (PARSER_CONTEXT * parser, PT_NODE * p)
   if (p->info.index.code == PT_REBUILD_INDEX)
     {
       b = pt_append_nulstring (parser, b, "rebuild");
+      if (p->info.index.ib_threads > 0)
+	{
+	  char buf[32];
+
+	  snprintf (buf, sizeof (buf), " parallel %d", p->info.index.ib_threads);
+	  b = pt_append_nulstring (parser, b, buf);
+	}
     }
   else if (p->info.index.code == PT_COMPACT_INDEX)
     {
@@ -8166,6 +8201,13 @@ pt_print_create_index (PARSER_CONTEXT * parser, PT_NODE * p)
   if (p->info.index.index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
     {
       b = pt_append_nulstring (parser, b, " WITH ONLINE ");
+    }
+  else if (p->info.index.ib_threads > 0)
+    {
+      char buf[32];
+
+      snprintf (buf, sizeof (buf), " PARALLEL %d ", p->info.index.ib_threads);
+      b = pt_append_nulstring (parser, b, buf);
     }
 
   if (p->info.index.index_status == SM_INVISIBLE_INDEX)
@@ -14534,12 +14576,26 @@ pt_print_host_var (PARSER_CONTEXT * parser, PT_NODE * p)
 static PT_NODE *
 pt_apply_insert (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
 {
+  bool is_local_target = p->info.insert.spec && p->info.insert.spec->info.spec.remote_server_name == NULL;
+  bool walk_attr_list;
+
   PT_APPLY_WALK (parser, p->info.insert.spec, arg);
 
-  /* Walk the INSERT column list for a local target, and for a dblink target in the derived dblink table shape,
-   * which carries its columns. */
-  if (p->info.insert.spec && (p->info.insert.spec->info.spec.remote_server_name == NULL
-			      || PT_SPEC_IS_DERIVED (p->info.insert.spec)))
+  if (p->info.insert.spec)
+    {
+      /* Walk the INSERT column list for a local target, and for a dblink target in the derived dblink table shape,
+       * which carries its columns. */
+      walk_attr_list = (p->info.insert.spec->info.spec.remote_server_name == NULL
+			|| PT_SPEC_IS_DERIVED (p->info.insert.spec));
+    }
+  else
+    {
+      /* The walk frees the tree. The list of a dblink target is left: a copy of the statement made before the target
+       * took the derived shape, as of a trigger action at each firing, shares it with the original. */
+      walk_attr_list = is_local_target;
+    }
+
+  if (walk_attr_list)
     {
       PT_APPLY_WALK (parser, p->info.insert.attr_list, arg);
     }
