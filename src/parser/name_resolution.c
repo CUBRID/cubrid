@@ -176,6 +176,8 @@ static PT_NODE *pt_name_list_union (PARSER_CONTEXT * parser, PT_NODE * list, PT_
 static PT_NODE *pt_name_list_diff (PARSER_CONTEXT * parser, PT_NODE * list, PT_NODE * deletions);
 static PT_NODE *pt_make_subclass_list (PARSER_CONTEXT * parser, DB_OBJECT * db, int line_num, int col_num, UINTPTR id,
 				       PT_MISC_TYPE meta_class, MHT_TABLE * names_mht);
+static PT_NODE *pt_find_class_on_list (PT_NODE * list, DB_OBJECT * db);
+static bool pt_has_unlisted_subclass (PARSER_CONTEXT * parser, PT_NODE * all_list, PT_NODE * except_list);
 static PT_NODE *pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_parent,
 					bool for_update);
 static int pt_must_have_exposed_name (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -7939,7 +7941,7 @@ pt_is_on_list (PARSER_CONTEXT * parser, const PT_NODE * p, const PT_NODE * list)
 static PT_NODE *
 pt_name_list_union (PARSER_CONTEXT * parser, PT_NODE * list, PT_NODE * additions)
 {
-  PT_NODE *result, *temp;
+  PT_NODE *result, *temp, *same;
 
   if (list == NULL)
     {
@@ -7957,12 +7959,17 @@ pt_name_list_union (PARSER_CONTEXT * parser, PT_NODE * list, PT_NODE * additions
       additions = additions->next;
       temp->next = NULL;
 
-      if (!pt_is_on_list (parser, temp, list))
+      same = pt_is_on_list (parser, temp, list);
+      if (same == NULL)
 	{
 	  list = parser_append_node (temp, list);
 	}
       else
 	{
+	  if (same->etc == NULL)
+	    {
+	      same->etc = temp->etc;	/* see pt_has_unlisted_subclass () */
+	    }
 	  parser_free_node (parser, temp);
 	}
     }
@@ -8102,6 +8109,16 @@ pt_make_subclass_list (PARSER_CONTEXT * parser, DB_OBJECT * db, int line_num, in
   /* get the list of immediate subclasses of db (may be NULL) */
   dbl = NULL;
   dbl = db_get_subclasses (db);
+  if (dbl == NULL && result != NULL && smclass->users != NULL && smclass->partition == NULL)
+    {
+      if (er_errid () != ER_AU_SELECT_FAILURE && er_errid () != ER_AU_AUTHORIZATION_FAILURE)
+	{
+	  PT_ERRORc (parser, result, er_msg ());
+	  return NULL;
+	}
+      /* no SELECT privilege on db: its subclasses are left out here, see pt_has_unlisted_subclass () */
+      result->etc = smclass->users;
+    }
 
   /*
    * Build a hash table for all class and subclass names.  This
@@ -8174,6 +8191,76 @@ end:
 }
 
 /*
+ * pt_find_class_on_list () - Find a class on a flat name list
+ *   return: the PT_NAME node of the class or NULL
+ *   list(in): list of PT_NAME nodes with their db_object
+ *   db(in): the class
+ */
+static PT_NODE *
+pt_find_class_on_list (PT_NODE * list, DB_OBJECT * db)
+{
+  while (list != NULL && list->info.name.db_object != db)
+    {
+      list = list->next;
+    }
+
+  return list;
+}
+
+/*
+ * pt_has_unlisted_subclass () - Check whether the flat lists of an ALL spec lack a subclass the user cannot see
+ *   return: true if they do (an error is set)
+ *   parser(in):
+ *   all_list(in): the class and its subclasses
+ *   except_list(in): the classes of the EXCEPT part, all of them on all_list
+ *
+ * Note :
+ *   pt_make_subclass_list () takes a class without the SELECT privilege as a leaf and puts its subclasses in etc. This
+ *   does no harm if another class of the list leads to the same subclasses (multiple inheritance). Otherwise the
+ *   statement would work on the wrong classes without an error:
+ *     - it would skip a subclass that is not on all_list;
+ *     - it would keep a subclass that 'EXCEPT ALL' of its superclass has to leave out.
+ */
+static bool
+pt_has_unlisted_subclass (PARSER_CONTEXT * parser, PT_NODE * all_list, PT_NODE * except_list)
+{
+  PT_NODE *name, *except;
+  DB_OBJLIST *sub;
+  bool is_left_out, is_on_all;
+
+  if (pt_has_error (parser))
+    {
+      return false;		/* pt_flat_spec_pre () can visit a spec of a sub-list twice; report the error once */
+    }
+
+  for (name = all_list; name != NULL; name = name->next)
+    {
+      if (name->etc == NULL)
+	{
+	  continue;
+	}
+
+      /* 'EXCEPT ALL' gives the class with the same etc, 'EXCEPT' without ALL gives it without etc */
+      for (except = except_list; except != NULL && except->etc != name->etc; except = except->next)
+	;
+      is_left_out = (except != NULL);
+
+      for (sub = (DB_OBJLIST *) name->etc; sub != NULL; sub = sub->next)
+	{
+	  is_on_all = (pt_find_class_on_list (all_list, sub->op) != NULL);
+	  if (is_on_all == is_left_out && pt_find_class_on_list (except_list, sub->op) == NULL)
+	    {
+	      PT_ERRORmf2 (parser, name, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON, "SELECT",
+			   name->info.name.original);
+	      return true;
+	    }
+	}
+    }
+
+  return false;
+}
+
+/*
  * pt_make_flat_name_list () - Create flat name list from entity spec
  *   return: returns a list of PT_NAME nodes representing the class(es)
  *           referred to by the entity spec
@@ -8197,6 +8284,7 @@ end:
  *        Additionally:
  *               list(Y) must be a subset of list(X), else error.
  *               list(X)-list(Y)  must be non-empty, else error.
+ *   ALL is an error if a class the user cannot SELECT hides a subclass from the lists, see pt_has_unlisted_subclass ().
  */
 static PT_NODE *
 pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_parent, bool for_update)
@@ -8356,6 +8444,8 @@ pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_
 	      temp1 = NULL;
 	      for (e_node = spec->info.spec.except_list; e_node; e_node = e_node->next)
 		{
+		  /* pt_flat_spec_pre () also visits e_node on its own, so the spec itself has to tell that it is in EXCEPT */
+		  e_node->info.spec.flag = (PT_SPEC_FLAG) (e_node->info.spec.flag | PT_SPEC_FLAG_IN_EXCEPT);
 		  /* recursion */
 		  temp2 = pt_make_flat_name_list (parser, e_node, spec_parent, false);
 		  if (!temp2)
@@ -8377,6 +8467,11 @@ pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_
 		  return 0;
 		}
 	      temp2 = temp2->next;
+	    }
+
+	  if (!PT_IS_SPEC_FLAG_SET (spec, PT_SPEC_FLAG_IN_EXCEPT) && pt_has_unlisted_subclass (parser, temp, temp1))
+	    {
+	      return NULL;
 	    }
 
 	  /* return the difference of the two lists */
@@ -8404,6 +8499,8 @@ pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_
       /* for each (sub)entity_spec */
       while (temp)
 	{			/* recursion here */
+	  temp->info.spec.flag =
+	    (PT_SPEC_FLAG) (temp->info.spec.flag | (spec->info.spec.flag & PT_SPEC_FLAG_IN_EXCEPT));
 	  temp1 = pt_make_flat_name_list (parser, temp, spec_parent, for_update);
 	  result = pt_name_list_union (parser, result, temp1);
 	  temp = temp->next;
