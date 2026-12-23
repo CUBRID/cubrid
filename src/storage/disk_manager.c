@@ -1184,6 +1184,11 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
     {
       /* write the new link, and not an earlier version of the header that a background flush may be writing */
       error_code = pgbuf_flush_and_wait (thread_p, addr.pgptr);
+      if (error_code != NO_ERROR)
+	{
+	  /* the page buffer returns ER_FAILED for an I/O error; disk_reserve_sectors needs the error that was set */
+	  ASSERT_ERROR_AND_SET (error_code);
+	}
       pgbuf_unfix (thread_p, addr.pgptr);
       if (error_code != NO_ERROR)
 	{
@@ -5097,7 +5102,8 @@ error:
       || PGBUF_IS_LATCH_REFUSED_ERROR (error_code)	/* a page fix was refused, or its wait timed out */
       || error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG	/* a new volume name does not fit in a volume header */
       || error_code == ER_IO_MOUNT_FAIL || error_code == ER_IO_FORMAT_OUT_OF_SPACE || error_code == ER_IO_WRITE
-      || error_code == ER_IO_SYNC || error_code == ER_BO_CANNOT_CREATE_VOL /* IO errors */ )
+      || error_code == ER_IO_WRITE_OUT_OF_SPACE || error_code == ER_IO_SYNC
+      || error_code == ER_BO_CANNOT_CREATE_VOL /* IO errors */ )
     {
       /* this is expected. */
       return error_code;
