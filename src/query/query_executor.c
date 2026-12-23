@@ -8313,6 +8313,8 @@ struct qexec_gby_px
   QFILE_LIST_ID **sort_partials;
   UINT64 budget;				/* what a worker's table may grow to (qexec_gby_merge_job) */
   double per_entry;
+  double min_fold;				/* for the worker that takes partition 0 (qexec_gby_merge_job) */
+  std::atomic<bool> fold_little;		/* it folded too little: every worker stops at its next table */
   std::atomic<bool> split_again;		/* a worker split a partition a second time */
   std::atomic<int> sorted_parts;		/* the sub-partitions the workers left to the sort */
 };
@@ -8335,6 +8337,7 @@ qexec_gby_px_delete (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px)
 typedef struct qexec_gby_px_out QEXEC_GBY_PX_OUT;
 struct qexec_gby_px_out
 {
+  QEXEC_GBY_PX *px;
   QFILE_LIST_ID *rows;
   QFILE_LIST_ID *partials;
   DB_VALUE *temp_dbvals;
@@ -8348,7 +8351,12 @@ qexec_gby_px_emit (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, QEXEC_GBY
   unsigned int i;
   int rc = NO_ERROR;
 
-  for (i = 0; i <= t->mask && rc == NO_ERROR; i++)
+  if (out->px->fold_little.load ())
+    {
+      /* the merge is given up: the groups are not wanted */
+      job->stop = true;
+    }
+  for (i = 0; i <= t->mask && rc == NO_ERROR && !job->stop; i++)
     {
       QEXEC_GBY_SLOT *s = &t->slots[i];
 
@@ -8467,29 +8475,6 @@ qexec_gby_px_split_list (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_R
       db_private_free_and_init (thread_p, big.tpl);
     }
   qfile_free_list_id (clone);
-  return rc;
-}
-
-/* partition p merged by job from every worker's piece of it (rows, partials: the caller's arrays, n_workers each).
- * Partition p is the caller's alone, folded or split by now: its pieces go at once rather than at the merge's end,
- * so the round does not hold every partition's copy of the input to the last */
-static int
-qexec_gby_px_merge_part (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_MERGE_JOB * job, int p,
-			 QFILE_LIST_ID ** rows, QFILE_LIST_ID ** partials)
-{
-  int v, rc;
-
-  for (v = 0; v < px->n_workers; v++)
-    {
-      rows[v] = px->pieces[((size_t) v * px->n_parts + p) * 2];
-      partials[v] = px->pieces[((size_t) v * px->n_parts + p) * 2 + 1];
-    }
-  rc = qexec_gby_merge_partition (thread_p, job, rows, partials, px->n_workers);
-  for (v = 0; v < px->n_workers; v++)
-    {
-      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2]);
-      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2 + 1]);
-    }
   return rc;
 }
 
@@ -8619,12 +8604,34 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
       job.per_entry = px->per_entry;
       job.leaf = qexec_gby_px_emit;
       job.leaf_arg = &out;
+      out.px = px;
       out.rows = out_rows;
       out.partials = out_partials;
       out.temp_dbvals = temp_dbvals;
-      while (rc == NO_ERROR && !px->failed.load () && (p = px->next_part.fetch_add (1)) < px->n_parts)
+      while (rc == NO_ERROR && !px->failed.load () && !px->fold_little.load ()
+	     && (p = px->next_part.fetch_add (1)) < px->n_parts)
 	{
-	  rc = qexec_gby_px_merge_part (thread_p, px, &job, p, piece_rows, piece_partials);
+	  for (v = 0; v < px->n_workers; v++)
+	    {
+	      piece_rows[v] = px->pieces[((size_t) v * px->n_parts + p) * 2];
+	      piece_partials[v] = px->pieces[((size_t) v * px->n_parts + p) * 2 + 1];
+	    }
+	  if (p == 0)
+	    {
+	      job.min_fold = px->min_fold;
+	    }
+	  rc = qexec_gby_merge_partition (thread_p, &job, piece_rows, piece_partials, px->n_workers);
+	  if (job.fold_little)
+	    {
+	      px->fold_little.store (true);
+	    }
+	  /* partition p is this worker's alone in the round, folded or split by now: its pieces go at once rather than
+	   * at the merge's end, so the round does not hold every partition's copy of the input to the last */
+	  for (v = 0; v < px->n_workers; v++)
+	    {
+	      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2]);
+	      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2 + 1]);
+	    }
 	}
       if (out_rows != NULL)
 	{
@@ -8806,24 +8813,17 @@ qexec_gby_px_finish (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIS
   return rc;
 }
 
-/* the first partition merged by the leader between the workers' split and their merge, as the leader's own merge
- * takes its first (qexec_gby_merge_partition ()): job->min_fold is checked on it, which a worker's job has none of.
- * The workers merge the partitions after it */
-static int
-qexec_gby_px_merge_first (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_MERGE_JOB * job)
+/* the entries per group below which n workers give up a merge that the sort follows.  Giving up saves the merge, which
+ * the workers share, but the sort's final merge, which is the leader's alone, then takes every entry rather than one a
+ * group: it pays off while fold * (entry - merge / n) < group.  entry = row_bytes + 300, merge = 620 and group = 740 are
+ * no costs by themselves: they are fitted to which of the two had the shorter path, by instructions, with one aggregate,
+ * keys of 4 to 400 bytes and 2 to 16 workers */
+static double
+qexec_gby_px_min_fold (double row_bytes, int n)
 {
-  QFILE_LIST_ID **rows;		/* the partition's pieces, one per worker: rows, then partials */
-  int rc;
+  double entry = row_bytes + 300 - 620.0 / n;
 
-  rows = (QFILE_LIST_ID **) db_private_alloc (thread_p, 2 * px->n_workers * sizeof (QFILE_LIST_ID *));
-  if (rows == NULL)
-    {
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-  rc = qexec_gby_px_merge_part (thread_p, px, job, 0, rows, rows + px->n_workers);
-  db_private_free (thread_p, rows);
-  px->next_part.store (1);
-  return rc;
+  return (entry * QEXEC_GBY_MERGE_MIN_FOLD > 740) ? 740 / entry : QEXEC_GBY_MERGE_MIN_FOLD;
 }
 
 /* the leader's lists split and merged by up to n_workers workers (two rounds of tasks); *workers: how many ran
@@ -8902,6 +8902,11 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   px->failed.store (false);
   px->budget = job->budget;
   px->per_entry = job->per_entry;
+  if (job->min_fold > 0)
+    {
+      px->min_fold = qexec_gby_px_min_fold ((double) list_id->page_cnt * DB_PAGESIZE / MAX (list_id->tuple_cnt, 1), n);
+    }
+  px->fold_little.store (false);
   px->split_again.store (false);
   px->sorted_parts.store (0);
   px->pieces = (QFILE_LIST_ID **) db_private_alloc (thread_p, (size_t) n * 2 * n_parts * sizeof (QFILE_LIST_ID *));
@@ -8962,7 +8967,7 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   px->rows_sec = rows_sec;
   px->partials_sec = partials_sec;
 
-  for (round = 0; round < 2 && !px->failed.load () && rc == NO_ERROR && !job->fold_little; round++)
+  for (round = 0; round < 2 && !px->failed.load (); round++)
     {
       px->splitting = (round == 0);
       for (w = 0; w < n; w++)
@@ -8978,10 +8983,6 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
 	  // *INDENT-ON*
 	}
       mgr->wait_workers ();
-      if (round == 0 && job->min_fold > 0 && !px->failed.load ())
-	{
-	  rc = qexec_gby_px_merge_first (thread_p, px, job);
-	}
     }
   mgr->release_workers ();
   *workers = n;
@@ -9013,9 +9014,10 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
       rc = ER_FAILED;
       goto end;
     }
-  if (rc != NO_ERROR || job->fold_little)
+  if (px->fold_little.load ())
     {
-      /* the first partition failed, or folded too little: then the caller leaves the lists to the sort */
+      /* the caller leaves the lists to the sort */
+      job->fold_little = true;
       goto end;
     }
   if (px->on_trace)
@@ -9619,8 +9621,8 @@ fold:
     }
   if (job.fold_little)
     {
-      /* given up, by the leader's first partition too (qexec_gby_px_merge ()): the sort takes the lists, which the
-       * merge only read, as they are */
+      /* given up, by a worker too (qexec_gby_px_merge ()): the sort takes the lists, which the merge only read, as
+       * they are */
       if (thread_is_on_trace (thread_p))
 	{
 	  xasl->groupby_stats.groupby_hash_merge_skip = "the groups fold little";
