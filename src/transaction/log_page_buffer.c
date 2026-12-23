@@ -297,7 +297,8 @@ static ARV_LOG_PAGE_INFO_TABLE logpb_Arv_page_info_table;
 static bool logpb_Initialized = false;
 
 /* logpb_flush_all_append_pages () does not archive in the background: logpb_flush_pages_before_archiving () runs it.
- * Protected by LOG_CS. */
+ * Only the log flush daemon sets it, with LOG_CS. Another thread that flushes while HA has LOG_CS demoted may see it and
+ * leave its pages to the daemon too. */
 static bool logpb_Defers_archiving = false;
 static bool logpb_Logging = false;
 
@@ -3915,13 +3916,6 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
       error_code = ER_FAILED;
       goto error;
     }
-
-  /* dual writing (Background archiving) */
-  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && !logpb_Defers_archiving)
-    {
-      logpb_write_flushed_pages_to_archive (thread_p);
-    }
-
   flush_info->num_toflush = 0;
 
   if (log_Gl.append.log_pgptr != NULL)
@@ -4019,6 +4013,12 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
       LOG_CS_PROMOTE (thread_p);
     }
 #endif /* SERVER_MODE */
+
+  /* dual writing (Background archiving); with LOG_CS in write mode, which HA demotes while the pages are flushed */
+  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && !logpb_Defers_archiving)
+    {
+      logpb_write_flushed_pages_to_archive (thread_p);
+    }
 
 #if defined(SERVER_MODE)
   if (thread_p && thread_p->type != TT_DAEMON && thread_p->type != TT_VACUUM_MASTER
