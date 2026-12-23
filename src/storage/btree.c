@@ -22060,6 +22060,15 @@ btree_dump_curr_key (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, FILTER_INFO * fi
       return error;
     }
 
+  if (iscan_id->indx_cov.list_id->tfile_vfid == NULL)
+    {
+      /* the first key that goes to the list (scan_init_indx_coverage ()) */
+      error = qfile_make_deferred_file (thread_p, iscan_id->indx_cov.list_id, QFILE_FLAG_USE_KEY_BUFFER);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
   error =
     qexec_insert_tuple_into_list (thread_p, iscan_id->indx_cov.list_id, iscan_id->indx_cov.output_val_list,
 				  iscan_id->indx_cov.val_descr, iscan_id->indx_cov.tplrec);
