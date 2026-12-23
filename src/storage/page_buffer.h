@@ -169,6 +169,11 @@ extern const VPID vpid_Null_vpid;
 // check if page has change based on current LSA and a previous reference LSA 
 #define PGBUF_IS_PAGE_CHANGED(pgptr, ref_lsa)    (!LSA_EQ ((ref_lsa), pgbuf_get_lsa ((pgptr))))
 
+/* check if a pointer taken into the page at ref_pgptr when its LSA was ref_lsa still reads the page: an ordered fix
+ * that let the page go may have fixed it again in another frame, its LSA unchanged */
+#define PGBUF_IS_PAGE_MOVED(pgptr, ref_pgptr, ref_lsa) \
+  ((pgptr) != (ref_pgptr) || PGBUF_IS_PAGE_CHANGED ((pgptr), (ref_lsa)))
+
 typedef enum
 {
   OLD_PAGE = 0,			/* Fetch page that should be allocated and already existing either in page buffer or on
@@ -304,6 +309,10 @@ extern int pgbuf_ordered_fix_debug (THREAD_ENTRY * thread_p, const VPID * req_vp
 				    const PGBUF_LATCH_MODE requestmode, PGBUF_WATCHER * req_watcher,
 				    const char *caller_file, int caller_line, const char *caller_func);
 
+#if !defined (NDEBUG)
+extern void pgbuf_fi_ordered_letgo (bool arm);
+#endif /* !NDEBUG */
+
 #define pgbuf_ordered_callback(thread_p, callback_func, callback_args) \
         pgbuf_ordered_callback_debug(thread_p, callback_func, callback_args, ARG_FILE_LINE_FUNC)
 extern int pgbuf_ordered_callback_debug (THREAD_ENTRY * thread_p, PGBUF_ORDERED_CALLBACK_FUNC callback_func,
@@ -378,11 +387,6 @@ extern int pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_r
 extern int pgbuf_flush_checkpoint (THREAD_ENTRY * thread_p, const LOG_LSA * flush_upto_lsa,
 				   const LOG_LSA * prev_chkpt_redo_lsa, LOG_LSA * smallest_lsa, int *flushed_page_cnt);
 extern int pgbuf_flush_all (THREAD_ENTRY * thread_p, VOLID volid);
-extern int pgbuf_flush_all_and_wait_ongoing_writes (THREAD_ENTRY * thread_p, VOLID volid);
-#if !defined (NDEBUG)
-extern void pgbuf_fi_arm_write_hold (const VPID * vpid);
-extern bool pgbuf_fi_is_write_held (void);
-#endif /* !NDEBUG */
 extern int pgbuf_flush_all_unfixed (THREAD_ENTRY * thread_p, VOLID volid);
 extern int pgbuf_flush_all_unfixed_and_set_lsa_as_null (THREAD_ENTRY * thread_p, VOLID volid);
 
