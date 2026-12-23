@@ -6360,6 +6360,121 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
 }
 
 /*
+ * stats_get_histograms_from_server () - read the _db_histogram rows of a list of keys with one request
+ *   return: NO_ERROR or an error code
+ *   btid(in): the unique index of _db_histogram on (class_of, key_attr)
+ *   keys(in): n_keys keys of that index
+ *   n_keys(in):
+ *   attr_ids(in): the STATS_HISTOGRAM_N_VALUES columns to read
+ *   found(out): for each key, 1 if it has a row, 0 if not
+ *   values(out): STATS_HISTOGRAM_N_VALUES values for each key, NULL for a key without a row. The caller clears them,
+ *		  after an error too.
+ */
+int
+stats_get_histograms_from_server (BTID * btid, DB_VALUE * keys, int n_keys, const int *attr_ids, int *found,
+				  DB_VALUE * values)
+{
+  char *area = NULL, *ptr;
+  int area_size = 0;
+  int error = NO_ERROR;
+  int i, k;
+
+  for (i = 0; i < n_keys; i++)
+    {
+      found[i] = 0;
+    }
+  for (i = 0; i < n_keys * STATS_HISTOGRAM_N_VALUES; i++)
+    {
+      db_make_null (&values[i]);
+    }
+
+#if defined(CS_MODE)
+  {
+    OR_ALIGNED_BUF (2 * OR_INT_SIZE) a_reply;
+    char *reply = OR_ALIGNED_BUF_START (a_reply);
+    char *request;
+    int request_size = OR_BTID_ALIGNED_SIZE + OR_INT_SIZE * (STATS_HISTOGRAM_N_VALUES + 1);
+
+    for (i = 0; i < n_keys; i++)
+      {
+	request_size += OR_VALUE_ALIGNED_SIZE (&keys[i]);
+      }
+    request = (char *) malloc (request_size);
+    if (request == NULL)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) request_size);
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+    /* the whole buffer is sent, alignment gaps and slack included: do not send heap bytes with it */
+    memset (request, 0, request_size);
+
+    ptr = or_pack_btid (request, btid);
+    for (k = 0; k < STATS_HISTOGRAM_N_VALUES; k++)
+      {
+	ptr = or_pack_int (ptr, attr_ids[k]);
+      }
+    ptr = or_pack_int (ptr, n_keys);
+    for (i = 0; i < n_keys; i++)
+      {
+	ptr = or_pack_value (ptr, &keys[i]);
+      }
+
+    error = net_client_request2 (NET_SERVER_QST_GET_HISTOGRAMS, request, request_size, reply,
+				 OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &area, &area_size);
+    free_and_init (request);
+    if (error == NO_ERROR)
+      {
+	ptr = or_unpack_int (reply, &area_size);
+	(void) or_unpack_int (ptr, &error);
+      }
+  }
+#else /* CS_MODE */
+  {
+    ATTR_ID server_attr_ids[STATS_HISTOGRAM_N_VALUES];
+    THREAD_ENTRY *thread_p = enter_server ();
+
+    for (k = 0; k < STATS_HISTOGRAM_N_VALUES; k++)
+      {
+	server_attr_ids[k] = (ATTR_ID) attr_ids[k];
+      }
+    error = xstats_get_histograms (thread_p, btid, keys, n_keys, server_attr_ids, &area, &area_size);
+    exit_server (*thread_p);
+  }
+#endif /* !CS_MODE */
+
+  if (error == NO_ERROR && area == NULL)
+    {
+      error = ER_NET_SERVER_DATA_RECEIVE;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+    }
+  if (error == NO_ERROR)
+    {
+      ptr = area;
+      for (i = 0; i < n_keys; i++)
+	{
+	  int has_row = 0;
+
+	  ptr = or_unpack_int (PTR_ALIGN (ptr, INT_ALIGNMENT), &has_row);
+	  if (!has_row)
+	    {
+	      continue;
+	    }
+	  found[i] = 1;
+	  for (k = 0; k < STATS_HISTOGRAM_N_VALUES; k++)
+	    {
+	      ptr = or_unpack_value (ptr, &values[i * STATS_HISTOGRAM_N_VALUES + k]);
+	    }
+	}
+    }
+
+  if (area != NULL)
+    {
+      free_and_init (area);
+    }
+  return error;
+}
+
+/*
  * stats_update_statistics -
  *
  * return:

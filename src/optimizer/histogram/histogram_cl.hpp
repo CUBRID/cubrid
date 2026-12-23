@@ -271,7 +271,6 @@ bool histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE
     double *selectivity);
 /* histogram utility functions */
 int db_get_histogram (MOP classop, const char *attr_name, DB_OBJECT **histogram_obj);
-int db_get_histogram_for_optimizer (MOP classop, const char *attr_name, DB_OBJECT **histogram_obj);
 bool is_histogrammable_type (DB_TYPE type);
 /* stats_get_histogram () sets *histogram only when it succeeds. On a failure it leaves *histogram alone, since the
  * failure may have aborted the transaction (ER_IS_ABORTED_DUE_TO_DEADLOCK ()), and the abort frees the class

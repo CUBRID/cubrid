@@ -479,6 +479,10 @@ net_server_init (void)
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sqst_histogram_build_by_reservoir;
 
+  req_p = &net_Requests[NET_SERVER_QST_GET_HISTOGRAMS];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sqst_get_histograms;
+
   req_p = &net_Requests[NET_SERVER_QST_UPDATE_STATISTICS];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sqst_update_statistics;
