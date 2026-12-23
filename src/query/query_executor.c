@@ -31357,14 +31357,22 @@ qexec_execute_cte (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_
   /* first the non recursive part from the CTE shall be executed */
   if (IS_XASL_INITIAL_STATUS (non_recursive_part->status))
     {
-      if (non_recursive_part->sub_xasl_id == NULL
-	  || (qexec_execute_subquery_for_result_cache (thread_p, non_recursive_part, xasl_state) != NO_ERROR))
+      int error;
+
+      /* without a cached result for this snapshot, the result cache function runs the part itself (CBRD-29020) */
+      if (non_recursive_part->sub_xasl_id != NULL)
 	{
-	  if (qexec_execute_mainblock (thread_p, non_recursive_part, xasl_state, NULL) != NO_ERROR)
-	    {
-	      qexec_failure_line (__LINE__, xasl_state);
-	      GOTO_EXIT_ON_ERROR;
-	    }
+	  error = qexec_execute_subquery_for_result_cache (thread_p, non_recursive_part, xasl_state);
+	}
+      else
+	{
+	  error = qexec_execute_mainblock (thread_p, non_recursive_part, xasl_state, NULL);
+	}
+
+      if (error != NO_ERROR)
+	{
+	  qexec_failure_line (__LINE__, xasl_state);
+	  GOTO_EXIT_ON_ERROR;
 	}
     }
   else
@@ -43739,6 +43747,13 @@ qexec_locate_agg_hentry_in_list (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstat
   return (context->part_scan_code == S_ERROR ? ER_FAILED : NO_ERROR);
 }
 
+/*
+ * qexec_execute_subquery_for_result_cache () - read the cached result of a subquery, or run it here when the cache
+ *						has no result for this snapshot
+ *   return: NO_ERROR or an error code
+ *   xasl(in) : the subquery (with sub_xasl_id)
+ *   xasl_state(in) : XASL state
+ */
 int
 qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
@@ -43754,8 +43769,17 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
   XASL_CACHE_ENTRY *ent = NULL;	/* xasl for cached query */
   QFILE_LIST_CACHE_ENTRY *list_cache_entry_p;
 
+  /* a hit sets it: the trace then shows the cached result in place of the scans (a clone keeps it from its last run) */
+  xasl->sub_cache_ref_count = 0;
+
   xcache_find_sha1 (thread_p, &xasl->sub_xasl_id->sha1, XASL_CACHE_SEARCH_GENERIC, &ent, NULL);
-  if (ent)
+  if (ent != NULL && qmgr_is_related_class_modified (thread_p, ent, LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
+    {
+      /* this transaction changed a class of the subquery: a cached result does not have the changes (a query that
+       * does is not looked up either, qmgr_execute_query_internal ()), so it is run below */
+      xcache_unfix (thread_p, ent);
+    }
+  else if (ent)
     {
       DB_VALUE_ARRAY params;
       bool cached_result;
@@ -43781,6 +43805,11 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
       params.size = host_var_count;
       params.vals = dbval_p;
 
+      /* CBRD-29020: the lookup checks the entry against the snapshot of the statement, so take it now. Without one,
+       * a hit was not checked, and the statement could take its snapshot later, after a commit to the classes of the
+       * subquery: its own result, stored with that snapshot, then held the subquery's result from before the commit */
+      (void) logtb_get_mvcc_snapshot (thread_p);
+
       /* the lookup makes this transaction a user of the entry, which keeps the entry and its list file while the
        * statement reads them. No query entry records the entry, so neither xqmgr_end_query () nor
        * qmgr_clear_trans_wakeup () ends that use: the lookup records it in xasl_state, and qexec_execute_query () ends
@@ -43804,10 +43833,21 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
 
   if (list_id == NULL)
     {
-      xasl->status = XASL_FAILURE;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_RESULT_CACHE_INVALID, 0);
-
-      return ER_FAILED;
+      /* CBRD-29020: no result for this snapshot: the store of the client's run was refused, or the lookup is, while
+       * a transaction older than a commit to a class of the subquery is active (qfile_is_list_cache_older_than_change
+       * ()), or a commit removed the entry since, or this transaction changed a class of the subquery (the client
+       * neither stores nor reads a result then), or the XASL cache entry of the subquery is gone. This XASL holds the
+       * whole subquery and does not need that entry, so run it here, as the plan without the cache would. Failing
+       * with ER_QPROC_RESULT_CACHE_INVALID made the client compile the statement again without the subquery cache,
+       * and that plan took the place of this one in the XASL cache for every session */
+      int error = qexec_execute_mainblock (thread_p, xasl, xasl_state, NULL);
+      if (error == NO_ERROR && xasl->single_tuple != NULL)
+	{
+	  /* leave single_tuple as a cache hit does: the callers that read it fill it from xasl->list_id, and a value
+	   * that qexec_execute_mainblock () copied there would be overwritten without being freed */
+	  qexec_clear_db_val_list (xasl->single_tuple->valp);
+	}
+      return error;
     }
 
   if (qfile_copy_list_id (xasl->list_id, list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
