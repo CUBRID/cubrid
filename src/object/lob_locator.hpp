@@ -66,8 +66,6 @@ int lob_locator_add (const char *locator, LOB_LOCATOR_STATE state);
 int lob_locator_change_state (const char *locator, const char *new_locator, LOB_LOCATOR_STATE state);
 int lob_locator_drop (const char *locator);
 
-bool lob_locator_is_valid (const char *locator);
 const char *lob_locator_key (const char *locator);      // pointer in locator to key
-const char *lob_locator_meta (const char *locator);     // pointer in locator to meta
 
 #endif // _LOB_LOCATOR_HPP_

@@ -481,7 +481,8 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 		      && es_move_file (entry->top->locator, savept->locator) != NO_ERROR)
 		    {
 		      /* The rollback cannot stop here, and es_move_file () has set the error. Keep the name that the
-		       * file still has, so that a later deletion finds the file. */
+		       * file still has, so that this transaction can still delete the file. The tree is freed at the end
+		       * of the transaction, so a later transaction does not find the file by the locator of the row. */
 		      std::strcpy (savept->locator, entry->top->locator);
 		    }
 		  tmp = entry->top;
