@@ -342,6 +342,9 @@ extern int cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
 extern int cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes);
 extern void cdc_reinitialize_queue (LOG_LSA * start_lsa);
 extern int cdc_restart_call (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
+extern void cdc_session_lock (void);
+extern void cdc_session_unlock (void);
+extern bool cdc_session_lock_as_owner (THREAD_ENTRY * thread_p);
 
 extern void cdc_pause_producer ();
 extern void cdc_wakeup_producer ();

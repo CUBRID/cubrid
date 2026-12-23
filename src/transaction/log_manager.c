@@ -224,6 +224,10 @@ struct archive_log_header_scan_context
 
 CDC_GLOBAL cdc_Gl;
 LOG_EXTRACT_OWNER cdc_Session_owner = LOG_EXTRACT_OWNER_INITIALIZER;
+
+/* Lets one request at a time change what a cdc session works on: its owner, the queue, and the consumer and producer
+ * positions. The request of a client that went away may still run when the next client takes the session over. */
+static pthread_mutex_t cdc_Session_state_lock = PTHREAD_MUTEX_INITIALIZER;
 bool cdc_Logging = false;
 /* CDC end */
 
@@ -19132,7 +19136,8 @@ cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
  *
  *   lsa(in): the position the client asks for
  *
- * NOTE: The producer has gone on past what the client could not take, so the start of the call is neither the start
+ * NOTE: Called with the session locked (cdc_session_lock_as_owner).
+ *       The producer has gone on past what the client could not take, so the start of the call is neither the start
  *       nor the end of the last bundle handed out.
  */
 int
@@ -19585,6 +19590,39 @@ cdc_get_loginfo_metadata (LOG_LSA * lsa, int *length, int *num_log_info)
   return NO_ERROR;
 }
 
+/*
+ * cdc_session_lock () - keep the other cdc requests off the session state
+ */
+void
+cdc_session_lock (void)
+{
+  pthread_mutex_lock (&cdc_Session_state_lock);
+}
+
+void
+cdc_session_unlock (void)
+{
+  pthread_mutex_unlock (&cdc_Session_state_lock);
+}
+
+/*
+ * cdc_session_lock_as_owner () - cdc_session_lock () for a request of the session's owner
+ *   return: false, with an error set and nothing locked, if another connection has the session. While the lock is
+ *           held, the caller stays the owner: a session is taken over and ended under it.
+ */
+bool
+cdc_session_lock_as_owner (THREAD_ENTRY * thread_p)
+{
+  cdc_session_lock ();
+  if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
+    {
+      cdc_session_unlock ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
+      return false;
+    }
+  return true;
+}
+
 int
 cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 {
@@ -19614,10 +19652,12 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	  cdc_wakeup_producer ();
 	}
 
+      /* A client that went away leaves its request waiting here, and the next client does not wait for it. Once that
+       * client has taken the session, what comes into the queue is its own: the request leaves it, and the consumer
+       * state, alone. */
+      cdc_session_unlock ();
       sleep (1);
-
-      /* A client that went away leaves its request waiting here. Once another client has taken the session, what comes
-       * into the queue is that client's: the request leaves it, and the consumer state, alone. */
+      cdc_session_lock ();
       if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
@@ -19634,12 +19674,6 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
 	  return ER_CDC_EXTRACTION_TIMEOUT;
 	}
-    }
-
-  if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
-      return ER_AU_DBA_ONLY;
     }
 
   /* A request that does not go on with a LOB value starts the client's extraction call, which the client asks for again
@@ -19664,12 +19698,6 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   while (cdc_Gl.loginfo_queue->is_empty () == false && (num_log_info < cdc_Gl.consumer.max_log_item))
     {
-      if (num_log_info > 0 && !log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
-	{
-	  /* the session was taken meanwhile: the rest is the new client's */
-	  break;
-	}
-
       /* *INDENT-OFF* */
       if (cdc_Gl.loginfo_queue->consume (consume) == false)
         {
