@@ -1549,22 +1549,15 @@ css_transit_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE req_state)
 /*
  * css_check_ha_server_state_for_client
  *   return: NO_ERROR or errno
- *   whence(in): 0: others, 1: register_client, 2: unregister_client
+ *   whence(in): check context (register, unregister, or other)
  */
 int
-css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
+css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, CSS_HA_STATE_CHECK_WHENCE whence)
 {
-#define FROM_OTHERS             0
-#define FROM_REGISTER_CLIENT    1
-#define FROM_UNREGISTER_CLIENT  2
   int err = NO_ERROR;
   HA_SERVER_STATE state;
 
-  csect_enter_as_reader (thread_p, CSECT_HA_SERVER_STATE, INF_WAIT);
-  state = ha_Server_state;
-  csect_exit (thread_p, CSECT_HA_SERVER_STATE);
-
-  switch (state)
+  switch (ha_Server_state)
     {
     case HA_SERVER_STATE_TO_BE_ACTIVE:
       /* Server accepts clients even though it is in a to-be-active state */
@@ -1575,7 +1568,7 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
        * If the server's state is 'to-be-standby',
        * new connection request will be rejected for HA fail-back action.
        */
-      if (whence == FROM_REGISTER_CLIENT)
+      if (whence == CSS_HA_STATE_CHECK_REGISTER_CLIENT)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_FROM_SERVER, 1,
 		  "Connection rejected. " "The server is changing to standby mode.");
@@ -1586,22 +1579,26 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
        * change the state to 'standby' under CSECT_HA_SERVER_STATE so concurrent
        * disconnects cannot miss the last client.
        */
-      else if (whence == FROM_UNREGISTER_CLIENT)
+      else if (whence == CSS_HA_STATE_CHECK_UNREGISTER_CLIENT)
 	{
-	  csect_enter (thread_p, CSECT_HA_SERVER_STATE, INF_WAIT);
-	  if (ha_Server_state == HA_SERVER_STATE_TO_BE_STANDBY && logtb_count_clients (thread_p) == 0)
+	  if (logtb_count_clients (thread_p) == 0)
 	    {
-	      er_log_debug (ARG_FILE_LINE,
-			    "logtb_count_clients () = 0 " "transit state from 'to-be-standby' to 'standby'\n");
-	      state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
-	      assert (state == HA_SERVER_STATE_STANDBY);
-	      if (state == HA_SERVER_STATE_STANDBY)
+	      csect_enter (thread_p, CSECT_HA_SERVER_STATE, INF_WAIT);
+	      if (ha_Server_state == HA_SERVER_STATE_TO_BE_STANDBY && logtb_count_clients (thread_p) == 0)
 		{
-		  er_log_debug (ARG_FILE_LINE, "css_check_ha_server_state_for_client: " "logtb_disable_update() \n");
-		  logtb_disable_update (thread_p);
+		  er_log_debug (ARG_FILE_LINE,
+				"logtb_count_clients () = 0 " "transit state from 'to-be-standby' to 'standby'\n");
+		  state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
+		  assert (state == HA_SERVER_STATE_STANDBY);
+		  if (state == HA_SERVER_STATE_STANDBY)
+		    {
+		      er_log_debug (ARG_FILE_LINE,
+				    "css_check_ha_server_state_for_client: " "logtb_disable_update() \n");
+		      logtb_disable_update (thread_p);
+		    }
 		}
+	      csect_exit (thread_p, CSECT_HA_SERVER_STATE);
 	    }
-	  csect_exit (thread_p, CSECT_HA_SERVER_STATE);
 	}
       break;
 

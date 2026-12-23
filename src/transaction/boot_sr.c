@@ -3607,7 +3607,7 @@ boot_recheck_ha_state_after_release (THREAD_ENTRY * thread_p, bool preserve_erro
       er_stack_push ();
     }
   LOG_SET_CURRENT_TRAN_INDEX (thread_p, LOG_SYSTEM_TRAN_INDEX);
-  if (css_check_ha_server_state_for_client (thread_p, 2) != NO_ERROR)
+  if (css_check_ha_server_state_for_client (thread_p, CSS_HA_STATE_CHECK_UNREGISTER_CLIENT) != NO_ERROR)
     {
       er_log_debug (ARG_FILE_LINE,
 		    "boot_recheck_ha_state_after_release: css_check_ha_server_state_for_client() error\n");
@@ -3804,7 +3804,7 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
       /* Check the server's state for HA action for this client */
       if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
 	{
-	  if (css_check_ha_server_state_for_client (thread_p, 1) != NO_ERROR)
+	  if (css_check_ha_server_state_for_client (thread_p, CSS_HA_STATE_CHECK_REGISTER_CLIENT) != NO_ERROR)
 	    {
 	      logtb_release_tran_index (thread_p, tran_index);
 	      boot_recheck_ha_state_after_release (thread_p, true);
