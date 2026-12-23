@@ -245,6 +245,7 @@ extern UINTPTR rtmem_heap_create_long_lived (void);
 #endif
 extern void rtmem_heap_clear (UINTPTR heap_id);
 extern void rtmem_heap_trim_idle (UINTPTR heap_id);
+extern void rtmem_heap_give_back_free (UINTPTR heap_id);
 extern void rtmem_heap_destroy (UINTPTR heap_id);
 
 /* Core allocation / reallocation / free entry points (work for both thread-local and query_ctx heap IDs) */

@@ -7065,6 +7065,7 @@ struct qexec_gby_slot
 };
 
 #define QEXEC_GBY_MTABLE_SLOTS (256)	/* the slots a table starts with (and is back to after a rewind) */
+#define QEXEC_GBY_MTABLE_GIVE_BACK (1024 * 1024)	/* a larger table's memory goes to the OS at a rewind */
 
 typedef struct qexec_gby_mtable QEXEC_GBY_MTABLE;
 struct qexec_gby_mtable
@@ -7216,6 +7217,10 @@ qexec_gby_mtable_rewind (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
 	  er_clear ();
 	}
       memset (t->slots, 0, (t->mask + 1) * sizeof (QEXEC_GBY_SLOT));
+    }
+  if (t->bytes > QEXEC_GBY_MTABLE_GIVE_BACK)
+    {
+      rtmem_heap_give_back_free (thread_p->private_heap_id);
     }
   t->bytes = (t->mask + 1) * sizeof (QEXEC_GBY_SLOT);
 }
@@ -8714,6 +8719,13 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
 	    {
 	      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2]);
 	      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2 + 1]);
+	    }
+	  if (px->gbstate->xasl_state->qctx != NULL)
+	    {
+	      /* the memory pages of the pieces are in the query context, where the workers of the split made them */
+	      rtmem_qctx_attach (px->gbstate->xasl_state->qctx);
+	      rtmem_qctx_adopt_detached_shards (px->gbstate->xasl_state->qctx);
+	      rtmem_qctx_detach (px->gbstate->xasl_state->qctx);
 	    }
 	}
       if (out_rows != NULL)

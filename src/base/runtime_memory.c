@@ -3631,6 +3631,18 @@ rtmem_collect_empty_extents (rtmem_extent_meta_t ** ext_head, rtmem_freelist_t *
     }
 }
 
+static void
+rtmem_heap_collect_empty_extents (rtmem_heap_t * heap)
+{
+  rtmem_collect_empty_extents (&heap->extents_head, &heap->fl, &heap->segments_head, &heap->freeable_bytes,
+			       &heap->untunable_bytes, heap->account, heap);
+  rtmem_heap_sync_first_ext (heap);
+  if (rtmem_heap_is_long_lived (heap))
+    {
+      heap->empty_extent = NULL;
+    }
+}
+
 /*
  * rtmem_give_back_before_growth () - near the limit, give back what the thread has free before it takes new memory
  *   heap(in): the heap of the thread, or NULL
@@ -3665,13 +3677,7 @@ rtmem_give_back_before_growth (rtmem_heap_t * heap, rtmem_qctx_shard_t * shard, 
     }
   if (collect_heap)
     {
-      rtmem_collect_empty_extents (&heap->extents_head, &heap->fl, &heap->segments_head, &heap->freeable_bytes,
-				   &heap->untunable_bytes, heap->account, heap);
-      rtmem_heap_sync_first_ext (heap);
-      if (rtmem_heap_is_long_lived (heap))
-	{
-	  heap->empty_extent = NULL;
-	}
+      rtmem_heap_collect_empty_extents (heap);
     }
   if (shard != NULL)
     {
@@ -4117,6 +4123,23 @@ rtmem_heap_trim_idle (UINTPTR heap_id)
   heap->last_shard = NULL;
   bool pressure = rtmem_under_pressure_fast ();
   rtmem_heap_clear_internal (heap, pressure ? 0 : RTMEM_IDLE_RETAIN_CAP, pressure, false);
+}
+
+/*
+ * rtmem_heap_give_back_free () - give back now what the heap has free over what the end of the request keeps
+ *
+ * Note: For a request that has just freed megabytes and goes on: many workers would each hold the most they ever used.
+ */
+void
+rtmem_heap_give_back_free (UINTPTR heap_id)
+{
+  if (heap_id <= RTMEM_SYS_MALLOC_ID || (heap_id & RTMEM_QCTX_TAG_BIT) != 0)
+    {
+      return;
+    }
+  rtmem_heap_t *heap = (rtmem_heap_t *) heap_id;
+  rtmem_heap_collect_empty_extents (heap);
+  rtmem_trim_segments (&heap->segments_head, &heap->freeable_bytes, RTMEM_RETAIN_CAP, false, rtmem_heap_stripe (heap));
 }
 
 void
