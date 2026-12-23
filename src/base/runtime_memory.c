@@ -1587,6 +1587,16 @@ rtmem_recheck_cancel_aborts_if_below_limit (void)
     }
 }
 
+/* Whether a session stays in the scan's full table rather than another: as in rtmem_session_beats (), one that no connection
+ * holds goes first. */
+static inline bool
+rtmem_scan_keeps (uint8_t kind_a, int tran_a, int64_t untunable_a, uint8_t kind_b, int tran_b, int64_t untunable_b)
+{
+  bool detached_a = (kind_a == 0U && tran_a < 0);
+  bool detached_b = (kind_b == 0U && tran_b < 0);
+  return (detached_a != detached_b) ? detached_a : (untunable_a > untunable_b);
+}
+
 static RTMEM_NOINLINE_COLD void
 rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
 {
@@ -1682,12 +1692,14 @@ rtmem_stage2_enforce (rtmem_query_account_t * caller_acc)
 		  size_t min_idx = 0U;
 		  for (size_t i = 1; i < num_sess; i++)
 		    {
-		      if (sess[i].untunable < sess[min_idx].untunable)
+		      if (rtmem_scan_keeps (sess[min_idx].key_kind, sess[min_idx].tran_index, sess[min_idx].untunable,
+					    sess[i].key_kind, sess[i].tran_index, sess[i].untunable))
 			{
 			  min_idx = i;
 			}
 		    }
-		  if (au <= sess[min_idx].untunable)
+		  if (!rtmem_scan_keeps (kkind, ti, au, sess[min_idx].key_kind, sess[min_idx].tran_index,
+					 sess[min_idx].untunable))
 		    {
 		      continue;
 		    }
