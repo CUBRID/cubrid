@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -34,6 +33,7 @@
 #include "scope_exit.hpp"
 #include "server_support.h"
 #include "thread_entry_task.hpp"
+#include "thread_manager.hpp"
 #include "xserver_interface.h"
 #include "test_oos_server_common.hpp"
 
@@ -43,8 +43,10 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <future>
+#include <thread>
 #include <vector>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -806,8 +808,10 @@ TEST (OosServerTest, ReplicaOosItemsAccumulateAndFixupConsumesInOrder)
 
   clear_oos_insert_publication_state_for_test ();
   OID mutable_class_oid = class_oid;
-  ASSERT_EQ (locator_oos_insert_force (thread_p, &mutable_class_oid, &oos_recdes1), NO_ERROR);
-  ASSERT_EQ (locator_oos_insert_force (thread_p, &mutable_class_oid, &oos_recdes2), NO_ERROR);
+  ASSERT_EQ (locator_oos_insert_force (thread_p, &mutable_class_oid, &oos_recdes1, LC_FLUSH_INSERT_OOS, NULL_ATTRID),
+	     NO_ERROR);
+  ASSERT_EQ (locator_oos_insert_force (thread_p, &mutable_class_oid, &oos_recdes2, LC_FLUSH_INSERT_OOS, NULL_ATTRID),
+	     NO_ERROR);
   ASSERT_EQ (thread_p->oos_oids.size (), 2U);
   const OID slave_oid1 = thread_p->oos_oids[0].oid;
   const OID slave_oid2 = thread_p->oos_oids[1].oid;
@@ -1401,7 +1405,8 @@ TEST (OosServerTest, ReplicaScalarPublicationAllocationFailureInvalidatesAccumul
   });
 
   OID mutable_class_oid = class_oid;
-  EXPECT_EQ (locator_oos_insert_force (thread_p, &mutable_class_oid, &recdes), ER_OUT_OF_VIRTUAL_MEMORY);
+  EXPECT_EQ (locator_oos_insert_force (thread_p, &mutable_class_oid, &recdes, LC_FLUSH_INSERT_OOS, NULL_ATTRID),
+	     ER_OUT_OF_VIRTUAL_MEMORY);
   EXPECT_EQ (er_errid (), ER_OUT_OF_VIRTUAL_MEMORY);
   assert_oos_insert_publication_state_empty ();
   er_clear ();
@@ -1902,7 +1907,7 @@ TEST (OosServerTest, OosGetLengthWithinPage)
   err = test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, rec_in, oid);
   ASSERT_EQ (err, NO_ERROR);
 
-  int length = oos_get_length (thread_p, oid);
+  INT64 length = oos_get_length (thread_p, oid);
   ASSERT_EQ (length, rec_in.length);
 
   recdes_free_data_area (&rec_in);
@@ -1927,7 +1932,7 @@ TEST (OosServerTest, OosGetLengthAcrossPages)
   err = test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, rec_in, oid);
   ASSERT_EQ (err, NO_ERROR);
 
-  int length = oos_get_length (thread_p, oid);
+  INT64 length = oos_get_length (thread_p, oid);
   ASSERT_EQ (length, rec_in.length);
 
   recdes_free_data_area (&rec_in);
@@ -1955,7 +1960,7 @@ TEST (OosServerTest, OosGetLengthAroundMaxChunkSize)
       err = test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, rec_in, oid);
       ASSERT_EQ (err, NO_ERROR);
 
-      int length = oos_get_length (thread_p, oid);
+      INT64 length = oos_get_length (thread_p, oid);
       ASSERT_EQ (length, rec_in.length);
 
       recdes_free_data_area (&rec_in);
@@ -2053,7 +2058,7 @@ TEST (OosServerTest, OosInlineFormatWithRealOosInsert)
   ASSERT_EQ (rc, NO_ERROR);
   ASSERT_EQ (read_length, (DB_BIGINT) rec_in.length);
 
-  int oos_length = oos_get_length (thread_p, oos_oid);
+  INT64 oos_length = oos_get_length (thread_p, oos_oid);
   ASSERT_EQ (read_length, (DB_BIGINT) oos_length);
 
   RECDES rec_out {};
@@ -2109,7 +2114,7 @@ TEST (OosServerTest, OosInlineLengthMatchesAcrossPages)
       ASSERT_EQ (rc, NO_ERROR);
       ASSERT_EQ (inline_length, (DB_BIGINT) rec_in.length) << "Failed for data_size=" << data_size;
 
-      int io_length = oos_get_length (thread_p, oos_oid);
+      INT64 io_length = oos_get_length (thread_p, oos_oid);
       ASSERT_EQ (inline_length, (DB_BIGINT) io_length) << "Failed for data_size=" << data_size;
 
       RECDES rec_out {};
@@ -2120,6 +2125,73 @@ TEST (OosServerTest, OosInlineLengthMatchesAcrossPages)
       recdes_free_data_area (&rec_in);
       recdes_free_data_area (&rec_out);
     }
+}
+
+TEST (OosServerTest, FindVfidWithCreateDoesNotBlockOnReadLatchedHeaderWhenOosExists)
+{
+  const OID class_oid = find_db_user_class_oid ();
+  ASSERT_FALSE (OID_ISNULL (&class_oid));
+
+  HFID hfid;
+  HFID_SET_NULL (&hfid);
+  ASSERT_EQ (xheap_create (thread_p, &hfid, &class_oid, false), NO_ERROR);
+  scope_exit destroy_heap ([&] () noexcept
+  {
+    if (!HFID_IS_NULL (&hfid))
+      {
+	(void) xheap_destroy (thread_p, &hfid, &class_oid);
+	(void) xtran_server_commit (thread_p, false);
+      }
+  });
+
+  VFID oos_vfid = VFID_INITIALIZER;
+  ASSERT_TRUE (heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, true));
+  ASSERT_FALSE (VFID_ISNULL (&oos_vfid));
+
+  struct lookup_result
+  {
+    std::atomic<bool> done { false };
+    bool ok = false;
+    VFID found = VFID_INITIALIZER;
+  } result;
+
+  /* Hold a READ latch on the heap header page on this thread while a worker calls heap_oos_find_vfid(..., true).
+   * If docreate=true took a WRITE latch unconditionally, the worker would block until timeout/deadlock. */
+  auto *pool = thread_create_worker_pool<cubthread::stats_t::on> (1, 1, "oos-find-vfid-reader",
+	       thread_get_entry_manager (), true);
+  ASSERT_NE (pool, nullptr);
+  scope_exit destroy_pool ([&] () noexcept
+  {
+    thread_get_manager ()->destroy_worker_pool (pool);
+  });
+
+  VPID hdr_vpid = { hfid.hpgid, hfid.vfid.volid };
+  PAGE_PTR hdr_page = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  ASSERT_NE (hdr_page, nullptr);
+  scope_exit unfix_hdr ([&] () noexcept
+  {
+    if (hdr_page != nullptr)
+      {
+	pgbuf_unfix_and_init (thread_p, hdr_page);
+      }
+  });
+
+  auto *task = new cubthread::entry_callable_task ([hfid, &result] (cubthread::entry &e)
+  {
+    result.ok = heap_oos_find_vfid (&e, &hfid, &result.found, true);
+    result.done.store (true, std::memory_order_release);
+  });
+  thread_get_manager ()->push_task (pool, task);
+
+  for (int i = 0; i < 500 && !result.done.load (std::memory_order_acquire); ++i)
+    {
+      std::this_thread::sleep_for (std::chrono::milliseconds (10));
+    }
+
+  EXPECT_TRUE (result.done.load (std::memory_order_acquire))
+      << "heap_oos_find_vfid(docreate=true) blocked behind a READ latch even though OOS file exists";
+  EXPECT_TRUE (result.ok);
+  EXPECT_TRUE (VFID_EQ (&result.found, &oos_vfid));
 }
 
 TEST (OosServerTest, ConcurrentSectorReserveUnreserveAndOosReadsStayConsistent)

@@ -326,12 +326,12 @@ options valids:\n\
       --server-name=HÔTE            nom d'hôte du serveur; par défaut: nom d'HÔTE actuel\n\
   -F, --file-path=CHEMIN            CHEMIN du répertoire pour les volumes de base de données; par défaut: répertoire courant\n\
   -L, --log-path=CHEMIN             CHEMIN du répertoire de volumes de journal; par défaut: même que file-path\n\
-  -B, --lob-base-path=CHEMIN        CHEMIN du répertoire de base pour les données LOB externes; par défaut: <file-path>/lob\n\
+  -B, --lobfile-base-path=CHEMIN    CHEMIN du répertoire de base pour les données LOB externes; par défaut: <file-path>/lobfile\n\
   -E, --extended-volume-path=CHEMIN CHEMIN du répertoire pour les volumes d'informations complémentaires; par défaut: même chemin que les volumes de base de données ou le chemin donné dans control-file\n\
   -i, --control-file=FICHIER        les volumes de copie existents sur plusieurs sites sont écrites dans le FICHIER de contrôle; par défaut: aucun\n\
   -r, --replace                     remplace une base de données existante; par défaut: ne pas remplacer\n\
   -d, --delete-source               supprime une base de données source; par défaut: ne pas supprimer\n\
-      --copy-lob-path               copie le chemin de stockage externe pour les données LOB de base de données source. ne peut pas être utilisée avec l'option -B; par défaut: ne pas copier\n
+      --copy-lobfile-path           copie le chemin de stockage externe pour les données LOB de base de données source. ne peut pas être utilisée avec l'option -B; par défaut: ne pas copier\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -360,7 +360,7 @@ options valids:\n\
       --comment=COMMENTAIRE           COMMENTAIRE pour une base de données; par défaut: aucun\n\
   -F, --file-path=CHEMIN              CHEMIN du répertoire de volumes de base de données; par défaut: répertoire courant\n\
   -L, --log-path=CHEMIN               CHEMIN du répertoire de volumes de journal; par défaut: même que file-path\n\
-  -B, --lob-base-path=CHEMIN          CHEMIN du répertoire de base de données LOB externes; par défaut: <file-path>/lob\n\
+  -B, --lobfile-base-path=CHEMIN      CHEMIN du répertoire de base de données LOB externes; par défaut: <file-path>/lobfile\n\
       --server-name=HÔTE              Nom d'HÔTE du serveur; par défaut: nom d'hôte actuel\n\
   -r, --replace                       remplace une base de données existante; par défaut: ne pas remplacer\n\
       --more-volume-file=FICHIER      FICHIER qui contient les spécifications pour la création de volumes supplémentaires; par défaut: aucun\n\

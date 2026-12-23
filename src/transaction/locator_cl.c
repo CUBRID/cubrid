@@ -158,6 +158,7 @@ static int locator_class_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bo
 				  WS_MAP_STATUS * map_status);
 static int locator_mem_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bool * has_index, int *round_length_p,
 				WS_MAP_STATUS * map_status);
+static bool locator_mem_has_lob_upload (SM_CLASS * class_, MOBJ object);
 static void locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument);
 static void locator_keep_mops (MOP mop, MOBJ object, void *kmops);
 static int locator_instance_decache (MOP mop, void *ignore);
@@ -166,7 +167,7 @@ static LC_FIND_CLASSNAME locator_find_class_by_oid (MOP * class_mop, const char 
 static LIST_MOPS *locator_fun_get_all_mops (MOP class_mop, DB_FETCH_MODE purpose, int (*fun) (MOBJ class_obj),
 					    LC_FETCH_VERSION_TYPE * force_fetch_version_type);
 static int locator_internal_flush_instance (MOP inst_mop, bool decache);
-static bool locator_class_has_lob_attribute (MOBJ class_obj);
+static bool locator_class_has_lobfile_attribute (MOBJ class_obj);
 
 static int locator_add_to_oidset_when_temp_oid (MOP mop, void *data);
 
@@ -2365,6 +2366,61 @@ locator_fetch_class_of_instance (MOP inst_mop, MOP * class_mop, DB_FETCH_MODE pu
 }
 
 /*
+ * locator_refresh_class_of_instance () - Forget the class of an instance if that class was dropped or truncated
+ *
+ * return: NO_ERROR if all OK, ER status otherwise
+ *
+ *   inst_mop(in/out): Memory Object Pointer of an OID that a query of the current statement returned
+ *
+ * Note: The mop may have got its class in an earlier transaction. If another session dropped or truncated the class
+ *              since, the OID may be a row of another class now. Locking the class brings its current definition, and a
+ *              class that changed decaches its instances. The next fetch gets the class of the row from the server.
+ *              Not for an OID that the application kept: its deleted row would turn into a row of the other class.
+ */
+int
+locator_refresh_class_of_instance (MOP inst_mop)
+{
+  MOP class_mop;
+  int error_code;
+
+  if (inst_mop != NULL && WS_ISVID (inst_mop))
+    {
+      /* an instance of a view: the row belongs to the class under it */
+      inst_mop = vid_get_referenced_mop (inst_mop);
+    }
+  if (inst_mop == NULL || WS_ISVID (inst_mop))
+    {
+      return NO_ERROR;
+    }
+
+  class_mop = ws_class_mop (inst_mop);
+  if (class_mop == NULL || locator_is_root (class_mop))
+    {
+      return NO_ERROR;
+    }
+
+  /* decached: the class was fetched for another row after this mop was looked up */
+  if (!inst_mop->decached && ws_get_lock (class_mop) == NULL_LOCK
+      && locator_fetch_class (class_mop, DB_FETCH_READ) == NULL)
+    {
+      error_code = er_errid ();
+      if (error_code != ER_HEAP_UNKNOWN_OBJECT)
+	{
+	  return (error_code != NO_ERROR) ? error_code : ER_FAILED;
+	}
+      er_clear ();
+    }
+
+  if (inst_mop->decached)
+    {
+      /* ws_mop () clears the class of a decached instance */
+      (void) ws_mop (ws_oid (inst_mop), NULL);
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * locator_fetch_instance () - Fetch an instance
  *
  * return: MOBJ
@@ -2742,7 +2798,7 @@ locator_fun_get_all_mops (MOP class_mop, DB_FETCH_MODE purpose, int (*fun) (MOBJ
        */
       error_code =
 	locator_fetch_all (hfid, &lock, fetch_version_type, class_oid, &nobjects, &nfetched, &last_oid,
-			   &fetch_area, 1, -1, -1, 0);
+			   &fetch_area, 1, -1, -1, 0, false);
       if (error_code != NO_ERROR)
 	{
 	  /* There was a failure. Was the transaction aborted ? */
@@ -4039,6 +4095,12 @@ locator_dump_mflush (FILE * out_fp, LOCATOR_MFLUSH_CACHE * mflush)
 static void
 locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
 {
+  /* a deleted instance was decached by locator_mflush (): it has no class dirty list to go back to */
+  if (ws_class_mop (mop) == NULL)
+    {
+      return;
+    }
+
   ws_dirty (mop);
 }
 
@@ -4534,7 +4596,7 @@ locator_mem_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bool * has_inde
 }
 
 /*
- * locator_class_has_lob_attribute () - Whether the instances of a class have a BLOB or CLOB attribute
+ * locator_class_has_lobfile_attribute () - Whether the instances of a class have a BFILE or CFILE attribute
  *   return: true if so
  *   class_obj(in): class
  *
@@ -4544,7 +4606,7 @@ locator_mem_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bool * has_inde
  *       it to fetch the row again. The log applier does not handle LOBs, so this is false for it.
  */
 static bool
-locator_class_has_lob_attribute (MOBJ class_obj)
+locator_class_has_lobfile_attribute (MOBJ class_obj)
 {
   SM_CLASS *class_ = (SM_CLASS *) class_obj;
   SM_ATTRIBUTE *att;
@@ -4556,7 +4618,31 @@ locator_class_has_lob_attribute (MOBJ class_obj)
 
   for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
     {
-      if (TP_IS_LOB_TYPE (att->type->id))
+      if (TP_IS_LOBFILE_TYPE (att->type->id))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * locator_mem_has_lob_upload () - true if an instance holds a BLOB/CLOB as an upload token
+ *
+ * return: bool
+ *
+ *   class_(in): class of the instance
+ *   object(in): memory of the instance
+ */
+static bool
+locator_mem_has_lob_upload (SM_CLASS * class_, MOBJ object)
+{
+  SM_ATTRIBUTE *att;
+
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (TP_IS_LOB_TYPE (att->type->id) && pr_lob_mem_is_upload (object + att->offset))
 	{
 	  return true;
 	}
@@ -4597,6 +4683,7 @@ locator_mflush (MOP mop, void *mf)
   WS_MAP_STATUS map_status;
   int class_type = DB_NOT_PARTITIONED_CLASS;
   int wasted_length;
+  bool decache_upload = false;
 
   mflush = (LOCATOR_MFLUSH_CACHE *) mf;
 
@@ -4831,6 +4918,8 @@ locator_mflush (MOP mop, void *mf)
 	    {
 	      return map_status;
 	    }
+	  /* the upload token ends with its statement: drop the copy so the next access fetches the stored value */
+	  decache_upload = !WS_ISPINNED (mop) && locator_mem_has_lob_upload ((SM_CLASS *) mflush->class_obj, object);
 	  hfid = mflush->hfid;
 	  error_code = sm_class_has_unique_constraint (mflush->class_obj, NULL, true, &has_unique_index);
 	  if (error_code != NO_ERROR)
@@ -4838,14 +4927,14 @@ locator_mflush (MOP mop, void *mf)
 	      return WS_MAP_FAIL;
 	    }
 	  /* a pinned object is in use (obt_apply_assignments ()) and stays dirty, so it is flushed again */
-	  decache_lob = !WS_ISPINNED (mop) && locator_class_has_lob_attribute (mflush->class_obj);
+	  decache_lob = !WS_ISPINNED (mop) && locator_class_has_lobfile_attribute (mflush->class_obj);
 	}
     }
 
-  if (mflush->decache || operation == LC_FLUSH_DELETE || decache_lob)
+  if (mflush->decache || operation == LC_FLUSH_DELETE || decache_upload || decache_lob)
     {
       ws_decache (mop);
-      if (decache_lob && LC_IS_FLUSH_INSERT (operation))
+      if (decache_upload || (decache_lob && LC_IS_FLUSH_INSERT (operation)))
 	{
 	  /* the server holds no lock on an instance it inserts, but locator_add_instance () cached X_LOCK on the mop;
 	   * once the object is decached that lock would make the next fetch ask for the dirty version without a lock */
@@ -5858,7 +5947,7 @@ locator_remove_class (MOP class_mop)
 	{
 	  attr = &class_->attributes[i];
 
-	  if (TP_IS_LOB_TYPE (attr->type->id))
+	  if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	    {
 	      lob_attr_exist = true;
 	      break;
@@ -6281,6 +6370,11 @@ locator_lockhint_classes (int num_classes, const char **many_classnames, LOCK * 
 
   all_found = LC_CLASSNAME_EXIST;
   need_call_server = need_flush = false;
+#if defined (CS_MODE)
+  /* only the server takes the repeatable read lock, even when every class is already locked; a hint without classes
+   * is never sent */
+  need_call_server = (lock_rr_tran != NULL_LOCK && num_classes > 0);
+#endif /* CS_MODE */
 
   /*
    * Check if we need to call the server
@@ -7009,7 +7103,7 @@ locator_lob_process_dir (SM_CLASS * class_, HFID * prev_hfid, HFID * new_hfid)
     {
       attr = &class_->attributes[i];
 
-      if (TP_IS_LOB_TYPE (attr->type->id))
+      if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	{
 	  lob_attrid_arr_length++;
 	}
@@ -7039,7 +7133,7 @@ locator_lob_process_dir (SM_CLASS * class_, HFID * prev_hfid, HFID * new_hfid)
   for (int i = 0, index = 0; i < class_->att_count; i++)
     {
       attr = &class_->attributes[i];
-      if (TP_IS_LOB_TYPE (attr->type->id))
+      if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	{
 	  lob_attrid_arr[index++] = attr->id;
 	}
@@ -7155,6 +7249,9 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
   int key_length, round_length, wasted_length;
   char *ptr, *obj_start_p;
   bool pending_oos_item = false;
+  /* a partial failure of one copy area must survive the areas forced after it, as in locator_repl_flush_all;
+   * the caller learns from this return value that the error link holds the objects that failed */
+  bool continued_on_error = false;
 
   while (true)
     {
@@ -7200,7 +7297,7 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
 		{
 		  /*
 		   * OOS items must be forced together with the following heap insert/update record.
-		   * The server uses the OID produced by LC_FLUSH_INSERT_OOS, or the stub reused for
+		   * The server uses the OID produced by the OOS/Internal LOB insert operation, or the stub reused for
 		   * LC_FLUSH_REUSE_OOS, to rewrite the OOS placeholder in the heap record within the same
 		   * xlocator_repl_force call.
 		   */
@@ -7215,7 +7312,11 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
 	      else
 		{
 		  error_code = locator_repl_mflush_force (mflush);
-		  if (error_code != NO_ERROR && error_code != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+		  if (error_code == ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+		    {
+		      continued_on_error = true;
+		    }
+		  else if (error_code != NO_ERROR)
 		    {
 		      return error_code;
 		    }
@@ -7284,6 +7385,15 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
       COPY_OID (&mflush->obj->class_oid, &repl_obj->class_oid);
       HFID_SET_NULL (&mflush->obj->hfid);
       OID_SET_NULL (&mflush->obj->oid);
+      if (LC_IS_FLUSH_OOS_ITEM (repl_obj->operation))
+	{
+	  /* A non-null pageid temporarily carries the typed OOS attribute id across this private copy area.
+	   * NULL_ATTRID keeps the exact legacy layout for pre-upgrade records. */
+	  if (repl_obj->oos_attrid != NULL_ATTRID)
+	    {
+	      mflush->obj->oid.pageid = repl_obj->oos_attrid;
+	    }
+	}
 
       mflush->obj->length = mflush->recdes.length + key_length;
       mflush->obj->offset = CAST_BUFLEN (obj_start_p - mflush->copy_area->mem);
@@ -7303,7 +7413,7 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
       ws_free_repl_obj (repl_obj);
     }
 
-  return error_code;
+  return continued_on_error ? ER_LC_PARTIALLY_FAILED_TO_FLUSH : NO_ERROR;
 }
 
 

@@ -264,7 +264,10 @@ er_dump_call_stack_internal (print_output & output)
 }
 
 #elif defined(LINUX)
-static int er_resolve_function_name (const void *address, const char *lib_file_name, char *buffer, int buffer_size);
+static void er_resolve_function_names (int count, const Dl_info * dl_info, const void *const *func_addr,
+				       char **func_name);
+static void er_addr2line (int first, int count, const Dl_info * dl_info, const void *const *func_addr,
+			  char **func_name);
 
 #if __WORDSIZE == 32
 
@@ -287,7 +290,7 @@ er_dump_call_stack_internal (print_output & output)
   Dl_info dl_info;
   const char *func_name_p;
   const void *func_addr_p = NULL;
-  char buffer[BUFFER_SIZE];
+  char *resolved_name = NULL;
 
   if (getcontext (&ucp) < 0)
     {
@@ -319,17 +322,12 @@ er_dump_call_stack_internal (print_output & output)
 	}
       else
 	{
-	  if (er_resolve_function_name (func_addr_p, dl_info.dli_fname, buffer, sizeof (buffer)) == NO_ERROR)
-	    {
-	      func_name_p = buffer;
-	    }
-	  else
-	    {
-	      func_name_p = "???";
-	    }
+	  er_resolve_function_names (1, &dl_info, &func_addr_p, &resolved_name);
+	  func_name_p = (resolved_name != NULL && resolved_name[0] != '\0') ? resolved_name : "???";
 	}
 
       output ("%s(%p): %s", dl_info.dli_fname, func_addr_p, func_name_p);
+      free_and_init (resolved_name);
 
       next_frame_pointer_addr = PEEK_DATA (frame_pointer_addr);
       nargs = (next_frame_pointer_addr - frame_pointer_addr - 8) / 4;
@@ -379,50 +377,48 @@ void
 er_dump_call_stack_internal (print_output & output)
 {
   void *return_addr[MAX_TRACE];
+  const void *func_addr[MAX_TRACE];
+  char *func_name[MAX_TRACE];
+  Dl_info dl_info[MAX_TRACE];
   int i, trace_count;
-  Dl_info dl_info;
-  const char *func_name_p;
-  const void *func_addr_p;
-  char buffer[BUFFER_SIZE];
 
   trace_count = backtrace (return_addr, MAX_TRACE);
 
   for (i = 0; i < trace_count; i++)
     {
-      if (dladdr (return_addr[i], &dl_info) == 0)
+      if (dladdr (return_addr[i], &dl_info[i]) == 0)
+	{
+	  dl_info[i].dli_fname = NULL;
+	  func_addr[i] = NULL;
+	}
+      else if (dl_info[i].dli_fbase >= (const void *) 0x40000000)
+	{
+	  func_addr[i] = (void *) ((size_t) ((const char *) return_addr[i]) - (size_t) dl_info[i].dli_fbase);
+	}
+      else
+	{
+	  func_addr[i] = return_addr[i];
+	}
+    }
+
+  er_resolve_function_names (trace_count, dl_info, func_addr, func_name);
+
+  for (i = 0; i < trace_count; i++)
+    {
+      if (dl_info[i].dli_fname == NULL)
 	{
 	  output ("[%.02d] %.016p: unknown function at unknown file\n", trace_count - i, return_addr[i]);
-	  continue;
 	}
-
-      if (dl_info.dli_fbase >= (const void *) 0x40000000)
+      else if (func_name[i] != NULL && strstr (func_name[i], " at "))
 	{
-	  func_addr_p = (void *) ((size_t) ((const char *) return_addr[i]) - (size_t) dl_info.dli_fbase);
-	}
-      else
-	{
-	  func_addr_p = return_addr[i];
-	}
-
-      if (er_resolve_function_name (func_addr_p, dl_info.dli_fname, buffer, sizeof (buffer)) == NO_ERROR)
-	{
-	  func_name_p = buffer;
-	}
-      else
-	{
-	  func_name_p = NULL;
-	}
-
-      if (func_name_p && strstr (func_name_p, " at "))
-	{
-	  output ("[%.02d] %s\n", trace_count - i, func_name_p);
+	  output ("[%.02d] %s\n", trace_count - i, func_name[i]);
 	}
       else
 	{
 	  output ("[%.02d] %.016p: %s at %s\n", trace_count - i, return_addr[i],
-		  (dl_info.dli_sname == NULL ? "unknown function" : dl_info.dli_sname),
-		  (dl_info.dli_fname == NULL ? "unknown file" : dl_info.dli_fname));
+		  (dl_info[i].dli_sname == NULL ? "unknown function" : dl_info[i].dli_sname), dl_info[i].dli_fname);
 	}
+      free_and_init (func_name[i]);
     }
 
   output.flush ();
@@ -430,74 +426,157 @@ er_dump_call_stack_internal (print_output & output)
 #endif /* __WORDSIZE == 32 */
 
 MHT_TABLE *fname_table;
+/* *INDENT-OFF* */
+std::recursive_mutex fname_table_mutex;
+/* *INDENT-ON* */
 
-static int
-er_resolve_function_name (const void *address, const char *lib_file_name_p, char *buffer, int buffer_size)
+/*
+ * er_resolve_function_names - "function at file:line" of each frame, from fname_table or addr2line
+ *   return: none
+ *   count(in): number of frames
+ *   dl_info(in): module of each frame; dli_fname is NULL when it is unknown
+ *   func_addr(in): address of each frame as addr2line takes it
+ *   func_name(out): addr2line output line of each frame, "" or NULL when it has none; the caller frees it
+ */
+static void
+er_resolve_function_names (int count, const Dl_info * dl_info, const void *const *func_addr, char **func_name)
 {
-  FILE *output;
-  char cmd_line[BUFFER_SIZE];
-  char *func_name_p, *pos;
-  char buf[BUFFER_SIZE], *key, *data;
+  char key[BUFFER_SIZE];
+  const char *data;
+  int i, k;
 
-  snprintf (buf, BUFFER_SIZE, "%p%s", address, lib_file_name_p);
-  data = (char *) mht_get (fname_table, buf);
-  if (data != NULL)
+  for (i = 0; i < count; i++)
     {
-      snprintf (buffer, buffer_size, "%s", data);
-      return NO_ERROR;
+      func_name[i] = NULL;
     }
 
-  if (strchr (lib_file_name_p, '/') == NULL)
+  /* held across addr2line: a process can take hundreds of MB, and the next dump finds the frames in the table */
+  /* *INDENT-OFF* */
+  std::lock_guard<std::recursive_mutex> lock (fname_table_mutex);
+  /* *INDENT-ON* */
+  if (fname_table == NULL)
     {
-      snprintf (cmd_line, sizeof (cmd_line), "addr2line -a -f -C -p -e %s/bin/%s %p 2>/dev/null", getenv ("CUBRID"),
-		lib_file_name_p, address);
+      /* er_final () has destroyed it */
+      return;
+    }
+
+  for (i = 0; i < count; i++)
+    {
+      if (dl_info[i].dli_fname != NULL)
+	{
+	  snprintf (key, sizeof (key), "%p%s", func_addr[i], dl_info[i].dli_fname);
+	  data = (const char *) mht_get (fname_table, key);
+	  if (data != NULL)
+	    {
+	      func_name[i] = strdup (data);
+	    }
+	}
+    }
+
+  for (i = 0; i < count; i++)
+    {
+      if (dl_info[i].dli_fname != NULL && func_name[i] == NULL)
+	{
+	  er_addr2line (i, count, dl_info, func_addr, func_name);
+
+	  /* a frame it did not name must not run it again for the same module */
+	  for (k = i; k < count; k++)
+	    {
+	      if (func_name[k] == NULL && dl_info[k].dli_fname != NULL
+		  && strcmp (dl_info[k].dli_fname, dl_info[i].dli_fname) == 0)
+		{
+		  func_name[k] = strdup ("");
+		}
+	    }
+	}
+    }
+}
+
+/*
+ * er_addr2line - resolve with one addr2line the unnamed frames of the module of frame first, from first on
+ *   return: none
+ *   first(in): frame whose module is resolved
+ *   count, dl_info, func_addr, func_name: as er_resolve_function_names ()
+ *
+ * Note: addr2line spends its time loading the debug information, so one process per frame made the first dump of
+ *       a call path take seconds.
+ */
+static void
+er_addr2line (int first, int count, const Dl_info * dl_info, const void *const *func_addr, char **func_name)
+{
+  const char *module = dl_info[first].dli_fname;
+  string_buffer cmd_line;
+  char line[BUFFER_SIZE], key[BUFFER_SIZE];
+  char *end, *key_copy, *data;
+  const void *address;
+  FILE *output;
+  int i, c;
+
+  if (strchr (module, '/') == NULL)
+    {
+      cmd_line ("addr2line -a -f -C -p -e %s/bin/%s", getenv ("CUBRID"), module);
     }
   else
     {
-      snprintf (cmd_line, sizeof (cmd_line), "addr2line -a -f -C -p -e %s %p 2>/dev/null", lib_file_name_p, address);
+      cmd_line ("addr2line -a -f -C -p -e %s", module);
+    }
+  for (i = first; i < count; i++)
+    {
+      if (func_name[i] == NULL && dl_info[i].dli_fname != NULL && strcmp (dl_info[i].dli_fname, module) == 0)
+	{
+	  cmd_line (" %p", func_addr[i]);
+	}
+    }
+  cmd_line (" 2>/dev/null");
+
+  output = popen (cmd_line.get_buffer (), "r");
+  if (output == NULL)
+    {
+      return;
     }
 
-  output = popen (cmd_line, "r");
-  if (!output)
+  /* -a starts each line with the address it answers */
+  while (fgets (line, sizeof (line), output) != NULL)
     {
-      return ER_FAILED;
-    }
+      end = strchr (line, '\n');
+      if (end != NULL)
+	{
+	  *end = '\0';
+	}
+      else
+	{
+	  while ((c = fgetc (output)) != EOF && c != '\n')
+	    {
+	      ;			/* drop the rest of a line longer than the buffer */
+	    }
+	}
 
-  func_name_p = fgets (buffer, buffer_size - 1, output);
-  if (!func_name_p || !func_name_p[0])
-    {
-      pclose (output);
-      return ER_FAILED;
-    }
+      address = (const void *) (uintptr_t) strtoull (line, &end, 16);
+      if (end == line || *end != ':')
+	{
+	  continue;
+	}
 
-  pos = strchr (func_name_p, '\n');
-  if (pos)
-    {
-      pos[0] = '\0';
+      for (i = first; i < count; i++)
+	{
+	  if (func_name[i] == NULL && func_addr[i] == address && dl_info[i].dli_fname != NULL
+	      && strcmp (dl_info[i].dli_fname, module) == 0)
+	    {
+	      func_name[i] = strdup (line);
+	    }
+	}
+
+      snprintf (key, sizeof (key), "%p%s", address, module);
+      key_copy = strdup (key);
+      data = strdup (line);
+      if (key_copy == NULL || data == NULL || mht_put_if_not_exists (fname_table, key_copy, data) != data)
+	{
+	  free_and_init (key_copy);
+	  free_and_init (data);
+	}
     }
 
   pclose (output);
-
-  key = strdup (buf);
-  if (key == NULL)
-    {
-      return ER_FAILED;
-    }
-
-  data = strdup (func_name_p);
-  if (data == NULL)
-    {
-      free (key);
-      return ER_FAILED;
-    }
-
-  if (mht_put (fname_table, key, data) == NULL)
-    {
-      free (key);
-      free (data);
-      return ER_FAILED;
-    }
-  return NO_ERROR;
 }
 #else /* LINUX */
 /*
@@ -523,8 +602,22 @@ char *
 er_dump_call_stack_to_string (void)
 {
   string_print_output output;
-  er_dump_call_stack_internal (output);
-  char *ptr = strdup (output.get_buffer ());
+  char *ptr = NULL;
+
+  /* *INDENT-OFF* */
+  try
+    {
+      er_dump_call_stack_internal (output);
+      if (output.get_buffer () != NULL)
+	{
+	  ptr = strdup (output.get_buffer ());
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* out of memory: the caller logs the error without its call stack */
+    }
+  /* *INDENT-ON* */
   output.clear ();
 
   return ptr;

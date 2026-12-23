@@ -109,6 +109,7 @@ typedef struct tde_mk_file_item
    || (rcvindex) == RVHF_DELETE \
    || (rcvindex) == RVHF_UPDATE \
    || (rcvindex) == RVHF_SERIAL_DDL_UPDATE_UNDO \
+   || (rcvindex) == RVHF_SERIAL_UPDATE_PARTIAL \
    || (rcvindex) == RVHF_MVCC_INSERT \
    || (rcvindex) == RVHF_MVCC_DELETE_MODIFY_HOME \
    || (rcvindex) == RVHF_UPDATE_NOTIFY_VACUUM \
@@ -145,6 +146,7 @@ typedef struct tde_mk_file_item
    || (rcvindex) == RVOOS_INSERT \
    || (rcvindex) == RVOOS_DELETE \
    || (rcvindex) == RVREPL_OOS_INSERT \
+   || (rcvindex) == RVREPL_INTERNAL_LOB_INSERT \
    || (rcvindex) == RVREPL_DUMMY_OOS_RECORD \
    || (rcvindex) == RVREPL_OOS_REUSE)
 

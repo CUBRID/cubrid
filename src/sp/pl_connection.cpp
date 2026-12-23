@@ -118,7 +118,8 @@ namespace cubpl
     size_t currentSize = m_pool.size();
     size_t newSize = static_cast<size_t> (std::ceil (currentSize * 1.5));
     m_pool.resize (newSize, nullptr);
-    er_log_debug (ARG_FILE_LINE, "pl_connection_pool extended: %lld to %lld\n", currentSize, newSize);
+    er_log_debug (ARG_FILE_LINE, "pl_connection_pool extended: %llu to %llu\n", (unsigned long long) currentSize,
+		  (unsigned long long) newSize);
 
     // Create the new connection
     for (size_t i = currentSize; i < newSize; ++i)

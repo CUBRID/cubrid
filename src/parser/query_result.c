@@ -1146,6 +1146,8 @@ pt_new_query_result_descriptor (PARSER_CONTEXT * parser, PT_NODE * query)
   r->res.s.cursor_id.buffer = NULL;
   r->res.s.cursor_id.tuple_record.tpl = NULL;
   r->res.s.holdable = parser->flag.is_holdable;
+  /* the query of an INSERT is never holdable on the server */
+  r->res.s.query_ends_with_tran = (query->node_type == PT_INSERT);
 
   list_id = (QFILE_LIST_ID *) query->etc;
   r->type_cnt = degree;
@@ -1206,6 +1208,11 @@ pt_free_query_etc_area (PARSER_CONTEXT * parser, PT_NODE * query)
 	  || pt_is_server_insert_with_generated_keys (parser, query)))
     {
       cursor_free_self_list_id (query->etc);
+      if (query->node_type == PT_INSERT && parser->query_id > 0)
+	{
+	  /* no result will end the query */
+	  pt_end_query (parser, NULL_QUERY_ID);
+	}
     }
 }
 
