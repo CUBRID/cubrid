@@ -66,9 +66,11 @@ namespace
 	m_finish = std::promise<void> ();
 	m_done = m_thread.start ([this, vpid, hfid, &let_go] (THREAD_ENTRY &entry)
 	{
-	  std::function<void ()> stay = [this, &let_go] ()
+	  bool is_let_go = false;
+	  std::function<void ()> stay = [this, &let_go, &is_let_go] ()
 	  {
 	    std::future<void> finish_future = m_finish.get_future ();
+	    is_let_go = true;
 	    let_go.set_value ();
 	    finish_future.wait ();
 	  };
@@ -82,6 +84,12 @@ namespace
 	      return;
 	    }
 	  EXPECT_EQ (pgbuf_ordered_callback (&entry, call_page_action, &stay), NO_ERROR);
+	  if (!is_let_go)
+	    {
+	      /* it failed before the callback; do not leave start () waiting */
+	      ADD_FAILURE () << "the protecting request did not let the page go";
+	      let_go.set_value ();
+	    }
 	  if (watcher.pgptr != NULL)
 	    {
 	      pgbuf_ordered_unfix (&entry, &watcher);
@@ -185,6 +193,11 @@ class PgbufOrderedRefix : public ::testing::Test
 	{
 	  pgbuf_ordered_unfix (thread_p, &header_watcher);
 	}
+      if (error != NO_ERROR && m_watcher.pgptr != NULL)
+	{
+	  /* it failed before it let the page go; do not leave the other thread waiting for the page */
+	  pgbuf_ordered_unfix (thread_p, &m_watcher);
+	}
       done.wait ();
       return error;
     }
@@ -194,9 +207,17 @@ class PgbufOrderedRefix : public ::testing::Test
     {
       PAGE_PTR page = pgbuf_fix (&entry, &m_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
       ASSERT_NE (page, nullptr);
-      ASSERT_EQ (page, m_first_page);
-      ASSERT_TRUE (pgbuf_has_prevent_dealloc (page));
+      /* not ASSERT: the latch must be released, or the thread under test would wait for it forever */
+      EXPECT_EQ (page, m_first_page);
+      EXPECT_TRUE (pgbuf_has_prevent_dealloc (page));
       ASSERT_EQ (pgbuf_invalidate (&entry, page), NO_ERROR);
+
+      page = pgbuf_fix (&entry, &m_vpid, OLD_PAGE_IF_IN_BUFFER, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+      EXPECT_EQ (page, nullptr) << "the page is still in the buffer";
+      if (page != nullptr)
+	{
+	  pgbuf_unfix_and_init (&entry, page);
+	}
     }
 
     /* the page let go comes back in another BCB, and another request protects it there */
@@ -251,7 +272,7 @@ class PgbufOrderedRefix : public ::testing::Test
     VPID m_header_vpid;
     VPID m_vpid;		/* the page the thread under test holds and lets go */
     VPID m_filler_vpid;
-    PGBUF_WATCHER m_watcher;
+    PGBUF_WATCHER m_watcher = { };	/* TearDown () reads it even if SetUp () stops early */
     PAGE_PTR m_first_page = NULL;	/* where m_vpid was before it was let go */
     other_thread m_other { "pgbuf-test-other" };
     protecting_request m_protector;
