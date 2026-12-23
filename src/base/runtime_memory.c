@@ -1026,7 +1026,8 @@ rtmem_account_set_abort_bytes (rtmem_query_account_t * acc, int64_t combined_byt
 bool
 rtmem_account_is_aborted (const rtmem_query_account_t * acc)
 {
-  return (acc != NULL) && (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) == RTMEM_ABORT_INTERRUPT);
+  return (acc != NULL) && (__atomic_load_n (&acc->abort_req, __ATOMIC_ACQUIRE) == RTMEM_ABORT_INTERRUPT)
+    && (__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_NO_ABORT) == 0U;
 }
 
 bool
@@ -1057,6 +1058,18 @@ bool
 rtmem_heap_must_fail (UINTPTR heap_id)
 {
   return rtmem_account_must_fail (rtmem_heap_get_account (heap_id));
+}
+
+/* From here on the statement gets its memory: an error would leave what it has committed behind. Its session may still be
+ * ended. */
+void
+rtmem_heap_set_no_abort (UINTPTR heap_id)
+{
+  rtmem_query_account_t *acc = rtmem_heap_get_account (heap_id);
+  if (acc != NULL)
+    {
+      __atomic_fetch_or (&acc->flags, RTMEM_ACC_FLAG_NO_ABORT, __ATOMIC_RELEASE);
+    }
 }
 
 size_t
@@ -1199,16 +1212,12 @@ rtmem_monotonic_sec (void)
 bool
 rtmem_heap_is_aborted_slow (UINTPTR heap_id, bool is_told)
 {
-  if (heap_id <= RTMEM_SYS_MALLOC_ID || (heap_id & RTMEM_QCTX_TAG_BIT) != 0)
-    {
-      return false;
-    }
   if (__atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_ACQUIRE) == 0)
     {
       return false;
     }
   const uint32_t seen = RTMEM_ACC_FLAG_ABORTED_SEEN | (is_told ? RTMEM_ACC_FLAG_MUST_FAIL : 0U);
-  rtmem_query_account_t *acc = ((rtmem_heap_t *) heap_id)->account;
+  rtmem_query_account_t *acc = rtmem_heap_get_account (heap_id);
   if (!rtmem_account_is_aborted (acc))
     {
       return false;
@@ -1979,7 +1988,8 @@ rtmem_is_growth_slowed (int tran_index, uint32_t session_id)
 }
 
 /* Whether the memory just taken for this account must go back and the statement end with an error here. A rollback and work
- * that may not be interrupted get their memory. */
+ * that may not be interrupted get their memory. Every heap asks only for a block with a mapping of its own, over about 1 MB:
+ * a small one is used by many that cannot go without it (cubmem::no_refusal), and the next interrupt check is near. */
 bool
 rtmem_must_refuse (rtmem_query_account_t * acc)
 {
@@ -4368,13 +4378,6 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
 	  shard->extents_head->prev = meta;
 	}
       shard->extents_head = meta;
-      if (__builtin_expect (rtmem_must_refuse (qctx->account), 0))
-	{
-	  rtmem_return_extent (meta, &shard->extents_head, &shard->segments_head, &shard->freeable_bytes,
-			       &shard->mapped_bytes, qctx->account, 0, true, NULL);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-	  return NULL;
-	}
 
       rtmem_extent_init_chunks (&shard->fl, meta->base, meta->size);
       hdr = rtmem_fl_alloc (&shard->fl, req_chunk, &taken);

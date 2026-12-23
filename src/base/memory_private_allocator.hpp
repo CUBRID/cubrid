@@ -197,7 +197,7 @@ namespace cubmem
       no_refusal &operator= (const no_refusal &) = delete;
 
     private:
-      // a block is refused from about 1 MB up (rtmem_heap_alloc_slow ()); a smaller one needs no look at the thread
+      // on every heap a block is refused from about 1 MB up (rtmem_must_refuse ()); a smaller one needs no look at the thread
       static const size_t NEVER_REFUSED = 512 * 1024;
 
       static bool set_check_interrupt (bool flag);

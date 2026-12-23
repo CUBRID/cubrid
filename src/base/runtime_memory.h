@@ -37,8 +37,10 @@
  * Heap ID tagging convention (stored in THREAD_ENTRY::private_heap_id / HL_HEAPID):
  *   0                       -> global system malloc/free (shared caches, long-lived state)
  *   1 (RTMEM_SYS_MALLOC_ID) -> optdebug use_system_malloc=yes pass-through
- *   even non-zero pointer   -> rtmem_heap_t * (thread-local request-lifetime runtime heap)
- *   odd pointer (> 1)       -> (rtmem_query_ctx_t *)(heap_id & ~1) (query-lifetime context)
+ *   low bits 00, not 0      -> rtmem_heap_t * (thread-local request-lifetime runtime heap)
+ *   low bits 01, over 1     -> (rtmem_query_ctx_t *)(heap_id & ~1) (query-lifetime context)
+ *   low bits 11             -> (rtmem_arena_t *)(heap_id & ~3) (a cached object that is built once)
+ * rtmem_is_qctx_heap_id () and rtmem_is_arena_heap_id () tell the last two apart; a set RTMEM_QCTX_TAG_BIT alone means either.
  */
 #define RTMEM_SYS_MALLOC_ID   ((UINTPTR) 1)
 #define RTMEM_QCTX_TAG_BIT    ((UINTPTR) 1)
@@ -53,9 +55,10 @@ typedef struct rtmem_qctx_shard rtmem_qctx_shard_t;
 #define RTMEM_ACC_FLAG_KILLED        0x2U
 #define RTMEM_ACC_FLAG_ABORTED_SEEN  0x4U
 #define RTMEM_ACC_FLAG_MUST_FAIL     0x8U	/* never cleared before the account ends */
-#define RTMEM_ACC_FLAG_MASK          0xFU
-#define RTMEM_ACC_ABORT_KIB_SHIFT    4U
-#define RTMEM_ACC_ABORT_KIB_MAX      0x0FFFFFFFU
+#define RTMEM_ACC_FLAG_NO_ABORT      0x10U	/* the same: the statement has committed work of its own */
+#define RTMEM_ACC_FLAG_MASK          0x1FU
+#define RTMEM_ACC_ABORT_KIB_SHIFT    5U
+#define RTMEM_ACC_ABORT_KIB_MAX      0x07FFFFFFU
 
 #define RTMEM_ABORT_NONE             0U
 #define RTMEM_ABORT_MARKED           1U
@@ -198,6 +201,7 @@ extern bool rtmem_account_is_aborted (const rtmem_query_account_t * acc);
 extern bool rtmem_account_was_aborted (const rtmem_query_account_t * acc);
 extern bool rtmem_account_must_fail (const rtmem_query_account_t * acc);
 extern bool rtmem_heap_must_fail (UINTPTR heap_id);
+extern void rtmem_heap_set_no_abort (UINTPTR heap_id);
 extern size_t rtmem_account_get_abort_bytes (const rtmem_query_account_t * acc);
 /* Exact count of registered accounts with abort_req != 0; 0 avoids out-of-line checks on every interrupt poll. */
 extern uint64_t g_rtmem_pending_aborts;

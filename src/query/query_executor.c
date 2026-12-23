@@ -26503,6 +26503,14 @@ qexec_execute_selupd_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE
   assert (skipped_index == all_skipped.size ());
   assert (incr_info_index == all_incr_info.size ());
 
+  /* The increments stay when the statement fails later. One that was refused memory fails before they are kept, and one that
+   * keeps them is refused none for the row's functions that follow. */
+  rtmem_heap_set_no_abort (thread_p->private_heap_id);
+  if (qexec_must_fail (thread_p))
+    {
+      goto exit_on_error;
+    }
+
   if (scan_cache_inited == true)
     {
       (void) heap_scancache_end (thread_p, &scan_cache);
