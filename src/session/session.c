@@ -51,6 +51,7 @@
 #include "db.h"
 #endif /* defined (SA_MODE) */
 #include "lock_free.h"
+#include "log_prior_inflight.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "dbtype.h"
@@ -847,6 +848,7 @@ session_control_daemon_execute (cubthread::entry & thread_ref)
 
   session_drain_rtmem_kills (&thread_ref);
   rtmem_periodic_check ();
+  log_prior_pool_trim ();
   session_drain_rtmem_kills (&thread_ref);
 
   bool need_expire = (++expire_ticks >= 60U);

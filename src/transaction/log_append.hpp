@@ -41,7 +41,7 @@
 
 // forward declarations
 struct log_tdes;
-class log_prior_inflight_holder;
+struct log_prior_chunk;
 
 typedef struct log_crumb LOG_CRUMB;
 struct log_crumb
@@ -119,9 +119,11 @@ struct log_prior_node
   int rlength;
   char *rdata;
 
-  /* Non-NULL while registered in the in-flight window (log_prior_inflight.hpp). Holds the node for epoch
-   * reclamation, and tells the drain to retire it instead of freeing it. */
-  log_prior_inflight_holder *inflight_holder;
+  bool is_inflight;		/* registered in the in-flight window (log_prior_inflight.hpp): the drain unlinks it */
+
+  /* The node, its data header and its data are one piece of a chunk (log_prior_inflight.hpp). */
+  log_prior_chunk *chunk;
+  size_t charge;		/* bytes the node takes from its chunk, for the size of the prior list */
 
   LOG_PRIOR_NODE *next;
 };

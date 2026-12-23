@@ -60,6 +60,8 @@ struct fi_test_item;
 class log_system_tdes;
 // from log_compress.h
 struct log_zip;
+// from log_prior_inflight.hpp
+struct log_prior_chunk;
 // from transaction_exec_token.hpp
 class tx_exec_token;
 // from vacuum.h
@@ -314,6 +316,7 @@ namespace cubthread
       struct log_zip *log_unzip_undo;	/* reader side: decompressing an undo image back out */
       char *log_data_ptr;
       int log_data_length;
+      struct log_prior_chunk *log_chunk;	/* the log records this thread makes are cut from it */
 
       bool no_logging;
 

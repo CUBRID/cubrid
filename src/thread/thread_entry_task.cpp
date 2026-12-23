@@ -24,6 +24,7 @@
 
 #include "error_manager.h"
 #include "log_impl.h"
+#include "log_prior_inflight.hpp"
 #include "perf_monitor.h"	/* pstat_Metadata, PSTAT_...*/
 #include "porting.h"
 #include "runtime_memory.h"
@@ -81,6 +82,7 @@ namespace cubthread
 #if defined (SERVER_MODE)
     rtmem_heap_bind_account (context.private_heap_id, NULL);
     rtmem_heap_trim_idle (context.private_heap_id);
+    log_prior_chunk_close (context.log_chunk);
     context.m_status = entry::status::TS_FREE;
     context.resume_status = THREAD_RESUME_NONE;
     context.m_px_orig_thread_entry = NULL;
@@ -127,6 +129,7 @@ namespace cubthread
   {
 #if defined (SERVER_MODE)
     rtmem_heap_trim_idle (context.private_heap_id);
+    log_prior_chunk_close (context.log_chunk);
 #endif // SERVER_MODE
   }
 

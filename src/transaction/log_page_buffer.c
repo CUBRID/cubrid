@@ -3119,31 +3119,19 @@ logpb_append_next_record (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * node)
 }
 
 /*
- * logpb_free_prior_node - free a prior node and everything it owns
+ * logpb_free_prior_node - give back a prior node and everything it owns
  *
  * return: nothing
  *
- *   node(in/out): node no reader can reach any more
+ *   node(in/out): node that is not in the prior list
  */
 void
 logpb_free_prior_node (LOG_PRIOR_NODE * node)
 {
-  assert (node->inflight_holder == NULL);
+  log_prior_node_batch batch;
 
-  if (node->data_header != NULL)
-    {
-      free_and_init (node->data_header);
-    }
-  if (node->udata != NULL)
-    {
-      free_and_init (node->udata);
-    }
-  if (node->rdata != NULL)
-    {
-      free_and_init (node->rdata);
-    }
-
-  free_and_init (node);
+  assert (!node->is_inflight);
+  batch.add (node);
 }
 
 /*
@@ -3157,6 +3145,7 @@ static int
 logpb_append_prior_lsa_list (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * list)
 {
   LOG_PRIOR_NODE *node;
+  log_prior_node_batch batch;
 
   assert (LOG_CS_OWN_WRITE_MODE (thread_p));
 
@@ -3176,15 +3165,11 @@ logpb_append_prior_lsa_list (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * list)
        * window below, so a reader arriving too late for the window still finds the record copied. */
       log_Gl.append.set_copied_lsa (log_Gl.hdr.append_lsa);
 
-      if (log_prior_inflight_is_registered (node))
+      if (node->is_inflight)
 	{
-	  /* a reader may hold this node, so epoch reclamation frees it rather than this loop */
-	  log_prior_inflight_retire (thread_p, node);
+	  log_prior_inflight_unlink (thread_p, node);
 	}
-      else
-	{
-	  logpb_free_prior_node (node);
-	}
+      batch.add (node);
     }
 
   return NO_ERROR;
