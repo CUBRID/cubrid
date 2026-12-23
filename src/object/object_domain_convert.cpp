@@ -632,10 +632,14 @@ tp_make_char_conversion (const TP_DOMAIN *desired_domain, const char *new_string
   pr_clear_value (&temp);
 }
 
+/* new_string, of the private heap, as target's value: the value itself where it fits as it is, else a copy coerced to
+ * the target; an empty one is copied, as it may be a NULL (oracle_style_empty_string) */
 static void
 tp_make_varchar_conversion (const TP_DOMAIN *desired_domain, const char *new_string, DB_VALUE *target,
 			    TP_DOMAIN_STATUS *status, DB_DATA_STATUS *data_stat)
 {
+  const int size = (int) strlen (new_string);
+  const int precision = DB_VALUE_PRECISION (target);
   DB_VALUE temp;
 
   assert (desired_domain->collation_flag == TP_DOMAIN_COLL_NORMAL
@@ -643,7 +647,17 @@ tp_make_varchar_conversion (const TP_DOMAIN *desired_domain, const char *new_str
 
   *status = DOMAIN_COMPATIBLE;
 
-  db_make_varchar (&temp, desired_domain->precision, new_string, strlen (new_string),
+  if (size > 0 && (precision == TP_FLOATING_PRECISION_VALUE || size <= precision)
+      && db_get_string_codeset (target) == TP_DOMAIN_CODESET (desired_domain))
+    {
+      *data_stat = DATA_STATUS_OK;
+      db_make_varchar (target, precision, new_string, size, db_get_string_codeset (target),
+		       db_get_string_collation (target));
+      target->need_clear = true;
+      return;
+    }
+
+  db_make_varchar (&temp, desired_domain->precision, new_string, size,
 		   TP_DOMAIN_CODESET (desired_domain), TP_DOMAIN_COLLATION (desired_domain));
 
   temp.need_clear = true;
