@@ -107,10 +107,12 @@ static void regu_ptr_list_free (REGU_PTR_LIST list);
 static REGU_PTR_LIST regu_ptr_list_add_regu (REGU_VARIABLE * var_p, REGU_PTR_LIST list);
 
 static bool qo_check_seg_belongs_to_range_term (QO_PLAN * subplan, QO_ENV * env, int seg_idx);
+static bool qo_is_index_null_ordering (PT_NODE * sort_spec);
 static int qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orderby_sort_list,
 						    QO_PLAN * plan, bool * is_valid, int *first_col_idx_pos,
 						    bool * reverse);
 static int qo_check_terms_for_multiple_range_opt (QO_PLAN * plan, int first_sort_col_idx, bool * can_optimize);
+static bool qo_iscan_keeps_data_filter (QO_PLAN * plan);
 static bool qo_check_subqueries_for_multi_range_opt (QO_PLAN * plan, int sort_col_idx_pos);
 
 static int qo_check_subplans_for_multi_range_opt (QO_PLAN * parent, QO_PLAN * plan, QO_PLAN * sortplan, bool * is_valid,
@@ -1877,9 +1879,8 @@ make_pred_from_plan (QO_ENV * env, QO_PLAN * plan, PT_NODE ** key_predp, PT_NODE
       else if (qo_index_infop->need_copy_multi_range_term != -1)
 	{
 	  index_entryp = qo_index_infop->ni_entry->head;
-	  if (index_entryp && index_entryp->constraints && index_entryp->constraints->func_index_info
-	      && index_entryp->cover_segments == false
-	      && !qo_is_func_index_key_filter_routable (env, plan->plan_un.scan.node, index_entryp))
+	  if (index_entryp && index_entryp->constraints
+	      && qo_index_forbids_key_filter (env, plan->plan_un.scan.node, index_entryp))
 	    {
 	      /* if predicate has function index column then do not permit key-filter. so force-copy to sarg */
 	      bitset_add (&(plan->sarged_terms), qo_index_infop->need_copy_multi_range_term);
@@ -2609,23 +2610,15 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 		    if (bitset_intersects (&temp_segs, &((outer->info)->projected_segs)))
 		      {
 			left = pt_left_part (pt_expr);
-			rght = pt_right_part (pt_expr);
-			if (pt_expr->info.expr.op == PT_RANGE && rght != NULL)
-			  {
-			    rght = rght->info.expr.arg1;
-			  }
+			rght = pt_eq_right_part (pt_expr);
 		      }
 		    else
 		      {
 			rght = pt_left_part (pt_expr);
-			left = pt_right_part (pt_expr);
-			if (pt_expr->info.expr.op == PT_RANGE && left != NULL)
-			  {
-			    left = left->info.expr.arg1;
-			  }
+			left = pt_eq_right_part (pt_expr);
 		      }
 
-		    if (!pt_is_name_node (left))
+		    if (!pt_is_name_node (pt_get_end_path_node (left)))
 		      {
 			/* append to the expr list */
 			left_elist = parser_append_node (pt_point (parser, left), left_elist);
@@ -2637,7 +2630,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 			bitset_union (&plan_segs, &(QO_TERM_SEGS (term)));
 		      }
 
-		    if (!pt_is_name_node (rght))
+		    if (!pt_is_name_node (pt_get_end_path_node (rght)))
 		      {
 			/* append to the expr list */
 			rght_elist = parser_append_node (pt_point (parser, rght), rght_elist);
@@ -3217,14 +3210,14 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
 	{
 	  PT_NODE *lhs, *rhs, *probe_part, *build_part;
 
-	  if (term_expr == NULL || term_expr->info.expr.op == PT_RANGE)
+	  if (term_expr == NULL)
 	    {
 	      assert_release_error (false);
 	      goto error_exit;
 	    }
 
 	  lhs = pt_left_part (term_expr);
-	  rhs = pt_right_part (term_expr);
+	  rhs = pt_eq_right_part (term_expr);
 	  BITSET_CLEAR (temp_segs);
 	  qo_expr_segs (env, lhs, &temp_segs);
 
@@ -3625,29 +3618,14 @@ gen_inner (QO_ENV * env, QO_PLAN * plan, BITSET * predset, BITSET * subqueries, 
 static XASL_NODE *
 preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
 {
-  QO_SUMMARY *summary;
-  PARSER_CONTEXT *parser;
-  PT_NODE *select;
-
   if (xasl != NULL)
     {
-      parser = QO_ENV_PARSER (env);
-      select = QO_ENV_PT_TREE (env);
-      summary = (QO_SUMMARY *) parser_alloc (parser, sizeof (QO_SUMMARY));
-      if (summary)
-	{
-	  summary->fixed_cpu_cost = plan->fixed_cpu_cost;
-	  summary->fixed_io_cost = plan->fixed_io_cost;
-	  summary->variable_cpu_cost = plan->variable_cpu_cost;
-	  summary->variable_io_cost = plan->variable_io_cost;
-	  summary->cardinality = (plan->info)->group_rows;
-	  summary->xasl = xasl;
-	  select->info.query.q.select.qo_summary = summary;
-	}
-      else
-	{
-	  xasl = NULL;
-	}
+      /* CBRD-27976: keep the cost of the plan, which an outer query reads when it runs this one as its subquery,
+       * with the XASL, which each compile frees. In parser memory it stayed until the parser went, once for each
+       * compile */
+      xasl->has_plan_cost = true;
+      xasl->plan_cpu_cost = plan->fixed_cpu_cost + plan->variable_cpu_cost;
+      xasl->plan_io_cost = plan->fixed_io_cost + plan->variable_io_cost;
 
       /* save info for derived table size estimation */
       if (plan != NULL && xasl != NULL)
@@ -3698,10 +3676,6 @@ qo_find_driving_scan_plan (QO_PLAN * plan)
     }
   return NULL;
 }
-
-/* a covered group by skip with fewer rows per group runs serially: measured on 1M rows (CBRD-27664), 4 workers
- * lose at 1 row per group, tie at 2-3 and win from 5 */
-#define QO_PARALLEL_GROUPBY_SKIP_MIN_ROWS_PER_GROUP 3.0
 
 /*
  * qo_groupby_skip_rows_per_group () - rows per group of a group by skip scan, from the index statistics
@@ -4335,10 +4309,16 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
   index_infop->nterms = nterms;
   index_infop->term_exprs = (PT_NODE **) malloc (nterms * sizeof (PT_NODE *));
   index_infop->multi_col_pos = (int *) malloc (nterms * sizeof (int));
-  if (index_infop->term_exprs == NULL)
+  if (index_infop->term_exprs == NULL || index_infop->multi_col_pos == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nterms * sizeof (PT_NODE *));
       goto error;
+    }
+
+  for (i = 0; i < nterms; i++)
+    {
+      index_infop->term_exprs[i] = NULL;
+      index_infop->multi_col_pos[i] = -1;
     }
 
   if (qo_is_index_iss_scan (plan))
@@ -4430,6 +4410,13 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
 	    }
 	}
     }
+
+#if !defined (NDEBUG)
+  for (i = qo_is_index_iss_scan (plan) ? 1 : 0; i < nterms; i++)
+    {
+      assert (index_infop->term_exprs[i] != NULL);
+    }
+#endif
 
   bitset_delset (&multi_col_segs);
   bitset_delset (&multi_col_range_segs);
@@ -5259,7 +5246,29 @@ exit:
  *	   clause).
  *	 - column ordering should either match in both order by clause and
  *	   index, or should all be reversed.
+ *	 - NULL ordering of every order by column should be the one the index
+ *	   run gives (NULLs first for ASC, NULLs last for DESC).
  */
+/*
+ * qo_is_index_null_ordering () - check that a sort column wants its NULLs where an index run in its direction puts them
+ *
+ * return    : true if the NULL ordering of sort_spec is the one an index run in its direction gives
+ * sort_spec (in) : PT_SORT_SPEC of an ORDER BY column
+ *
+ * NOTE: An ascending index run returns NULLs first and a descending run returns them last, so ASC NULLS LAST and
+ *	 DESC NULLS FIRST cannot be read in order from the index.
+ */
+static bool
+qo_is_index_null_ordering (PT_NODE * sort_spec)
+{
+  if (sort_spec->info.sort_spec.asc_or_desc == PT_DESC)
+    {
+      return pt_to_null_ordering (sort_spec) == S_NULLS_LAST;
+    }
+
+  return pt_to_null_ordering (sort_spec) == S_NULLS_FIRST;
+}
+
 static int
 qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orderby_sort_list, QO_PLAN * plan,
 					 bool * is_valid, int *first_col_idx_pos, bool * reverse)
@@ -5334,6 +5343,10 @@ qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orde
 	      /* order in index does not match order in order by clause, but reversed index may work */
 	      *reverse = true;
 	    }
+	  if (!qo_is_index_null_ordering (orderby_sort_column))
+	    {
+	      return NO_ERROR;
+	    }
 	  break;
 	}
     }
@@ -5378,6 +5391,10 @@ qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orde
 	{
 	  /* normally, key_type->is_desc must match sort order == PT_DESC, if reversed, !key_type->is_desc must match
 	   * instead. */
+	  return NO_ERROR;
+	}
+      if (!qo_is_index_null_ordering (orderby_sort_column))
+	{
 	  return NO_ERROR;
 	}
       orderby_node = save_next;
@@ -5638,8 +5655,55 @@ qo_check_terms_for_multiple_range_opt (QO_PLAN * plan, int first_sort_col_idx, b
 	}
     }
 
+  if (qo_iscan_keeps_data_filter (plan))
+    {
+      return NO_ERROR;
+    }
+
   *can_optimize = true;
   return NO_ERROR;
+}
+
+/*
+ * qo_iscan_keeps_data_filter () - will the index scan evaluate a term as a data filter?
+ *   return: true if make_pred_from_plan () gives the scan a data filter
+ *   plan(in): index scan plan
+ */
+static bool
+qo_iscan_keeps_data_filter (QO_PLAN * plan)
+{
+  QO_ENV *env = plan->info->env;
+  QO_INDEX_ENTRY *index_entryp = plan->plan_un.scan.index->head;
+  QO_TERM *termp;
+  BITSET_ITERATOR iter;
+  int t;
+
+  for (t = bitset_iterate (&(plan->sarged_terms), &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      if (is_normal_access_term (QO_ENV_TERM (env, t)))
+	{
+	  return true;
+	}
+    }
+
+  if (!qo_index_forbids_key_filter (env, plan->plan_un.scan.node, index_entryp))
+    {
+      return false;
+    }
+
+  /* make_pred_from_plan () copies a multiple column term that is not all key range to the data filter */
+  for (t = bitset_iterate (&(plan->plan_un.scan.terms), &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      termp = QO_ENV_TERM (env, t);
+      if (QO_TERM_IS_FLAGED (termp, QO_TERM_MULTI_COLL_PRED)
+	  && (!bitset_subset (&(plan->plan_un.scan.multi_col_range_segs), &(QO_TERM_SEGS (termp)))
+	      || QO_TERM_IS_FLAGED (termp, QO_TERM_MULTI_COLL_CONST)))
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }
 
 /*

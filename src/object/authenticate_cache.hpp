@@ -70,11 +70,11 @@ struct au_class_cache
 typedef struct au_user_cache AU_USER_CACHE;
 struct au_user_cache
 {
-  struct au_user_cache *next;
+  struct au_user_cache *next = nullptr;
 
   std::string name;
-  DB_OBJECT *user;
-  int index;
+  DB_OBJECT *user = nullptr;
+  int index = -1;
 
   au_user_cache() = default;
 };
@@ -102,6 +102,16 @@ class authenticate_cache
     using user_name_cache_t = std::unordered_map<std::string, AU_USER_CACHE *>;
 
     user_name_cache_t user_name_cache;
+
+    /*
+     * The map of user MOP to user cache
+     */
+    using user_mop_cache_t = std::unordered_map<MOP, AU_USER_CACHE *>;
+
+    user_mop_cache_t user_mop_cache;
+
+    /* the number of user caches without an index, which reset_user_cache () frees */
+    int unindexed_user_count = 0;
 
     /*
      * Au_class_caches
@@ -162,6 +172,7 @@ class authenticate_cache
     void reset_cache_for_user_and_class (SM_CLASS *sm_class);
     void reset_cache_for_user_and_procedure (MOP obj);
     void reset_authorization_caches (void);
+    void keep_for_next_transaction (void);
     unsigned int get_reset_version (void) const
     {
       return reset_version;
@@ -175,6 +186,12 @@ class authenticate_cache
   private:
 
     unsigned int reset_version = 0;
+
+    INT64 kept_epoch = 0;	/* the authorization epoch the entries reflect; 0: not kept past the transaction */
+    bool check_pending = false;
+
+    void invalidate_entries (void);
+    void check_kept (void);
 
     // procedure cache
     using procedure_cache_t = std::unordered_map<MOP, std::vector<unsigned int>*>; // <procedure, cache bits>

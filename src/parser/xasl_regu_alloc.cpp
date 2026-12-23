@@ -318,6 +318,7 @@ regu_init (cubxasl::sp_node &sp)
 {
   sp.args = NULL;
   sp.sig = NULL;
+  sp.num_default_args = 0;
 
   regu_alloc (sp.value);
 
@@ -369,6 +370,12 @@ regu_init (cubxasl::aggregate_list_node &agg)
   agg.list_id = NULL;
   agg.sort_list = NULL;
   agg.is_ended = false;
+  /* the generator sets only some of these; the XASL stream packs all of them (xts_process_aggregate_type ()) */
+  agg.flag.agg_optimized = false;
+  agg.flag.min_max_optimized = false;
+  agg.flag.part_key_descending = false;
+  agg.flag.dummy = false;
+  BTID_SET_NULL (&agg.btid);
   agg.accumulator.shared_from = 0;
   agg.accumulator.sum_acc.is_active = false;
   std::memset (&agg.info, 0, sizeof (AGGREGATE_SPECIFIC_FUNCTION_INFO));
@@ -460,8 +467,8 @@ regu_init (upddel_class_info &upddel)
   upddel.num_subclasses = 0;
   upddel.num_attrs = 0;
   upddel.needs_pruning = DB_NOT_PARTITIONED_CLASS;
-  upddel.num_lob_attrs = NULL;
-  upddel.lob_attr_ids = NULL;
+  upddel.num_lobfile_attrs = NULL;
+  upddel.lobfile_attr_ids = NULL;
   upddel.num_extra_assign_reev = 0;
   upddel.mvcc_extra_assign_reev = NULL;
 }

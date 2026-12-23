@@ -106,6 +106,26 @@ db_create_internal (DB_OBJECT * obj)
 }
 
 /*
+ * db_create_without_defaults() - This function creates a new instance of a class
+ *    whose unassigned attributes stay NULL.
+ * return : new object
+ * obj(in) : class object
+ */
+DB_OBJECT *
+db_create_without_defaults (DB_OBJECT * obj)
+{
+  DB_OBJECT *retval;
+
+  CHECK_CONNECT_NULL ();
+  CHECK_1ARG_NULL (obj);
+  CHECK_MODIFICATION_NULL ();
+
+  retval = obj_create_without_defaults (obj);
+
+  return retval;
+}
+
+/*
  * db_create_by_name() - This function creates an instance of the named class
  *    Please refer to the db_create_by_name_internal function.
  * return : new object
@@ -1199,9 +1219,10 @@ db_find_multi_unique (MOP classmop, int size, char *attr_names[], DB_VALUE * val
 /*
  * db_find_multi_unique_catalog() - like db_find_multi_unique (DB_FETCH_READ), but reads the
  *    found row WITHOUT taking a lock, under a catalog read snapshot (mirrors
- *    db_get_histogram_for_optimizer (); _db_histogram only, see obj_find_multi_attr_catalog ()).
- *    Used where the caller only needs to know whether a row exists and must not leave an S lock
- *    that a concurrent writer's X would have to wait on.
+ *    db_get_histogram_for_optimizer (); _db_histogram, _db_class and _db_attribute only, see
+ *    obj_find_multi_attr_catalog ()).
+ *    Used where the caller must not leave an S lock that a concurrent writer's X would have to
+ *    wait on, or fail on a row committed after its snapshot.
  * returns: the object, or NULL when the key does not exist
  * classmop(in): class pointer
  * size(in): number of attributes

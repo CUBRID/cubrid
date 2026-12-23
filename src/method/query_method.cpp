@@ -215,6 +215,16 @@ method_dispatch_internal (packing_unpacker &unpacker)
 #if !defined (NDEBUG)
       tran_set_in_no_reply_callback (header.command == METHOD_REQUEST_END);
 #endif
+      /* a C method runs as the user of the request, not as the routine a callback last ran for */
+      if (header.command == METHOD_REQUEST_ARG_PREPARE || header.command == METHOD_REQUEST_INVOKE)
+	{
+	  cubmethod::callback_rights_scope *scope = cubmethod::callback_rights_scope::innermost ();
+	  if (scope != nullptr)
+	    {
+	      (void) scope->switch_to (std::string ());
+	    }
+	}
+
       switch (header.command)
 	{
 	case METHOD_REQUEST_ARG_PREPARE:
@@ -227,10 +237,14 @@ method_dispatch_internal (packing_unpacker &unpacker)
 	  AU_RESTORE (save_auth);
 	  break;
 	case METHOD_REQUEST_CALLBACK:
+	{
+	  std::string auth;
+	  unpacker.unpack_string (auth);
 	  AU_SAVE_AND_ENABLE (save_auth);
-	  error = cubmethod::get_callback_handler()->callback_dispatch (unpacker);
+	  error = cubmethod::get_callback_handler()->callback_dispatch (unpacker, auth);
 	  AU_RESTORE (save_auth);
-	  break;
+	}
+	break;
 	case METHOD_REQUEST_END:
 	{
 	  std::vector <int> handlers;

@@ -99,7 +99,6 @@ typedef struct qo_info QO_INFO;
 typedef struct qo_partition QO_PARTITION;
 typedef struct qo_class_info QO_CLASS_INFO;
 typedef struct qo_attr_info QO_ATTR_INFO;
-typedef struct qo_summary QO_SUMMARY;
 typedef struct qo_index QO_INDEX;
 typedef struct qo_index_entry QO_INDEX_ENTRY;
 typedef struct qo_node_index QO_NODE_INDEX;
@@ -107,14 +106,6 @@ typedef struct qo_node_index_entry QO_NODE_INDEX_ENTRY;
 typedef struct qo_index_xasl_info QO_INDEX_XASL_INFO;
 typedef struct qo_using_index QO_USING_INDEX;
 typedef struct qo_using_index_entry QO_USING_INDEX_ENTRY;
-
-struct qo_summary
-{
-  double fixed_cpu_cost, fixed_io_cost;
-  double variable_cpu_cost, variable_io_cost;
-  double cardinality;
-  xasl_node *xasl;
-};
 
 typedef struct
 {
@@ -201,6 +192,11 @@ extern int qo_plan_get_cost_fn (const char *);
 extern PT_NODE *qo_plan_iscan_sort_list (QO_PLAN *);
 extern bool qo_plan_skip_orderby (QO_PLAN * plan);
 extern bool qo_plan_skip_groupby (QO_PLAN * plan);
+
+/* a covered group by skip with fewer rows per group runs serially: measured on 1M rows (CBRD-27664), 4 workers
+ * lose at 1 row per group, tie at 2-3 and win from 5 */
+#define QO_PARALLEL_GROUPBY_SKIP_MIN_ROWS_PER_GROUP 3.0
+
 extern double qo_groupby_skip_rows_per_group (QO_PLAN * plan, PT_NODE * select);
 extern bool qo_is_index_covering_scan (QO_PLAN * plan);
 extern bool qo_is_index_iss_scan (QO_PLAN * plan);

@@ -22,7 +22,7 @@ cmake --build <build-dir> --target pl_build      # part of ALL; runs gradlew bui
 cmake --build <build-dir> --target pl_unittest   # runs gradlew cleanTest test; depends on pl_build
 ```
 
-- `pl_build` writes to `<build-dir>/pl_engine` (`-PbuildDir=`). `pl_unittest` passes `-DbuildDir=` instead, which Gradle does not read as the build directory, so its test build lands in the source tree (`pl_engine/pl_server/build/`, gitignored; CBRD-28411). When the `cubrid-jdbc` submodule is present, `pl_build` copies its jar and passes `-PcubridJdbcPath=<build-dir>/pl_engine/lib`.
+- `pl_build` and `pl_unittest` both write to `<build-dir>/pl_engine` (`-PbuildDir=`, a Gradle project property; `-DbuildDir=` would be ignored and land the build in the source tree). When the `cubrid-jdbc` submodule is present, `pl_build` copies its jar and passes `-PcubridJdbcPath=<build-dir>/pl_engine/lib`.
 - The Gradle toolchain is pinned to Java 8, so Gradle must find a JDK 8: an installed one, or a download through the foojay resolver (`settings.gradle.kts`). `pl_install_jdk` downloads a JDK 8 into `<build-dir>/vm/jdk8` for packaging.
 - `install` copies `pl_server.jar`, `logging.properties`, and the bundled `jdk8` into the `vm` directory of the install prefix. Install into a scratch prefix for a runtime check ([docs/build.md](../docs/build.md#scratch-install)).
 - A direct `./gradlew build` run differs from the CMake build:

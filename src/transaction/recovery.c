@@ -23,6 +23,7 @@
 #ident "$Id$"
 
 #include "recovery.h"
+#include "log_recovery.h"
 
 #include "boot_sr.h"
 #include "btree.h"
@@ -74,7 +75,7 @@ struct rvfun RV_fun[] = {
    disk_rv_dump_init_map},
   {RVDK_CHANGE_CREATION,
    "RVDK_CHANGE_CREATION",
-   disk_rv_undoredo_set_creation_time,
+   disk_rv_undo_set_creation_time,
    disk_rv_undoredo_set_creation_time,
    disk_rv_dump_set_creation_time,
    disk_rv_dump_set_creation_time},
@@ -86,7 +87,7 @@ struct rvfun RV_fun[] = {
    disk_rv_dump_set_boot_hfid},
   {RVDK_LINK_PERM_VOLEXT,
    "RVDK_LINK_PERM_VOLEXT",
-   disk_rv_undoredo_link,
+   disk_rv_undo_link,
    disk_rv_undoredo_link,
    disk_rv_dump_link,
    disk_rv_dump_link},
@@ -861,16 +862,16 @@ struct rvfun RV_fun[] = {
    heap_rv_redo_mark_page_in_heap,
    NULL,
    NULL},
-  {RVBT_NO_LOGGING_INDEX_DURABLE,
-   "RVBT_NO_LOGGING_INDEX_DURABLE",
+  {RV_NOT_USED_133,
+   "RV_NOT_USED_133",
    NULL,
-   log_rv_no_logging_index_durable_redo,
+   NULL,
    NULL,
    NULL},
-  {RVBT_NO_LOGGING_INDEX_COMMITTED,
-   "RVBT_NO_LOGGING_INDEX_COMMITTED",
+  {RV_NOT_USED_134,
+   "RV_NOT_USED_134",
    NULL,
-   log_rv_no_logging_index_committed_redo,
+   NULL,
    NULL,
    NULL},
   {RVLOG_SYSMETA_VERSION_UPDATE,
@@ -956,7 +957,25 @@ struct rvfun RV_fun[] = {
    NULL,
    log_rv_outside_noop_redo,
    NULL,
-   NULL}
+   NULL},
+  {RVSP_2PC_SAVED_SPACES,
+   "RVSP_2PC_SAVED_SPACES",
+   NULL,
+   log_rv_outside_noop_redo,
+   NULL,
+   NULL},
+  {RVHF_SERIAL_UPDATE_PARTIAL,
+   "RVHF_SERIAL_UPDATE_PARTIAL",
+   NULL,
+   log_rv_redo_record_modify,
+   NULL,
+   log_rv_dump_hexa},
+  {RVREPL_INTERNAL_LOB_INSERT,
+   "RVREPL_INTERNAL_LOB_INSERT",
+   NULL,
+   NULL,
+   NULL,
+   repl_data_insert_log_dump}
 };
 
 /*
