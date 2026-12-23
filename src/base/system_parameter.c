@@ -5331,13 +5331,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_FOR_SESSION),
    PRM_KEYWORD,
    PRM_CLEAR_DYNAMIC_FLAG,
-#if !defined(NDEBUG)
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
-#else
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-#endif
    {false, {.i = INDEX_SORT_METHOD_COMPARE}}, {false, {.i = INDEX_SORT_METHOD_AUTO}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,

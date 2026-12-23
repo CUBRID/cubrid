@@ -61,6 +61,8 @@ inline int xasl_stream_make_align (int x);
 int stx_get_xasl_errcode (THREAD_ENTRY *thread_p);
 void stx_set_xasl_errcode (THREAD_ENTRY *thread_p, int errcode);
 int stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_stream_size);
+bool stx_check_stream_range (THREAD_ENTRY *thread_p, const char *ptr, INT64 size);
+void stx_set_invalid_stream (THREAD_ENTRY *thread_p);
 
 int stx_mark_struct_visited (THREAD_ENTRY *thread_p, const void *ptr, void *str);
 void *stx_get_struct_visited_ptr (THREAD_ENTRY *thread_p, const void *ptr);
@@ -151,6 +153,11 @@ stx_restore (THREAD_ENTRY *thread_p, char *&ptr, T *&target)
   else
     {
       char *bufptr = &get_xasl_unpack_info_ptr (thread_p)->packed_xasl[offset];
+      if (!stx_check_stream_range (thread_p, bufptr, OR_INT_SIZE))
+	{
+	  target = NULL;
+	  return;
+	}
       target = (T *) stx_get_struct_visited_ptr (thread_p, bufptr);
       if (target != NULL)
 	{

@@ -35682,7 +35682,7 @@ heap_vacuum_all_objects (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache
 
 	  error_code =
 	    vacuum_heap_page (thread_p, worker.heap_objects, worker.n_heap_objects, threshold_mvccid,
-			      &upd_scancache->node.hfid, &oos_files, &reusable, false);
+			      &upd_scancache->node.hfid, &oos_files, &reusable, false, NULL);
 	  if (error_code != NO_ERROR)
 	    {
 	      goto exit;
