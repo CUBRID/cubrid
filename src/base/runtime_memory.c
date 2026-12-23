@@ -79,6 +79,8 @@ extern UINTPTR private_heap_id;
 
 #define RTMEM_DECOMMIT_MIN_GRAN   4U	/* 256 KiB minimum OS decommit batch */
 #define RTMEM_RETAIN_CAP          ((size_t) 1U * 1024U * 1024U)	/* 1 MiB of free memory stays in a heap */
+#define RTMEM_QCTX_FIRST_STEP     (RTMEM_MIN_SEG_BYTES / 2)	/* the second segment of a query context is as small as the first */
+#define RTMEM_SPARE_SEGS          2U	/* and as much in empty segments for the next query context */
 #define RTMEM_IDLE_RETAIN_CAP     ((size_t) 64U * 1024U)	/* 64 KiB on worker-pool idle return */
 #define RTMEM_REQ_LEAK_WARN_BYTES ((size_t) 1U * 1024U * 1024U)	/* optdebug warn threshold */
 
@@ -194,7 +196,8 @@ struct alignas (64) rtmem_heap
   size_t next_extent_bytes;
   size_t untunable_bytes;
   size_t freeable_bytes;
-  /* 1-slot warm empty segment cache for query_ctx reuse (owned by THREAD_ENTRY, no TLS) */
+  /* empty segments of RTMEM_MIN_SEG_BYTES for the next query_ctx, RTMEM_SPARE_SEGS with the one a warm spare_qctx has
+   * (owned by THREAD_ENTRY, no TLS) */
   rtmem_segment_t *spare_seg;
   uint64_t spare_seg_epoch;
   /* Last attached query_ctx shard cache (owned by THREAD_ENTRY; guarded by unique qctx generation against ABA) */
@@ -209,6 +212,7 @@ struct alignas (64) rtmem_heap
   uint64_t gen_prefix;		/* unique high 24 bits assigned at heap creation for lock-free qctx generations */
   uint64_t local_qctx_seq;	/* per-heap low 40-bit sequence for qctx->gen */
   uint32_t spare_meta_cnt;
+  uint32_t spare_seg_cnt;
 };
 
 struct alignas (64) rtmem_qctx_shard
@@ -982,7 +986,7 @@ rtmem_account_release_or_park (rtmem_query_account_t * acc, rtmem_heap_t * cur_h
 	      rtmem_account_clear_abort_req (acc);
 	    }
 	  acc->session_id = 0U;
-	  acc->abort_since_sec = 0U;
+	  __atomic_store_n (&acc->abort_since_sec, 0U, __ATOMIC_RELAXED);
 	  __atomic_store_n (&acc->flags, 0U, __ATOMIC_RELAXED);
 	  cur_heap->spare_acc = acc;
 	  return;
@@ -1229,9 +1233,16 @@ rtmem_drain_pending_kills (rtmem_pending_kill_t * out_items, size_t max_items)
     {
       return 0U;
     }
-  if (__atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE) == 0ULL)
+  if (__atomic_load_n (&g_rtmem_kill_queue.count, __ATOMIC_ACQUIRE) == 0ULL)
     {
-      rtmem_discard_pending_kills ();
+      return 0U;
+    }
+  int64_t limit = (int64_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
+  int64_t t = __atomic_load_n (&g_rtmem_tunable.v, __ATOMIC_RELAXED);
+  if (limit == 0 || MAX (rtmem_sum_untunable (), 0) + MAX (t, 0) <= limit)
+    {
+      /* the memory came back after the scan had chosen them */
+      rtmem_recheck_cancel_aborts_if_below_limit (true);
       return 0U;
     }
   return rtmem_drain_pending_kills_raw (out_items, max_items);
@@ -1505,8 +1516,9 @@ typedef struct rtmem_scan_action
   const char *label;
 } rtmem_scan_action_t;
 
+/* No session is chosen any more. Those in the queue of kills are not killed either: they can be chosen again. */
 static void
-rtmem_cancel_all_aborts_locked (bool clear_killed)
+rtmem_cancel_all_aborts_locked (void)
 {
   for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
     {
@@ -1516,15 +1528,16 @@ rtmem_cancel_all_aborts_locked (bool clear_killed)
 	    {
 	      rtmem_account_clear_abort_req (acc);
 	    }
-	  if (clear_killed)
+	  if ((__atomic_load_n (&acc->flags, __ATOMIC_RELAXED) & RTMEM_ACC_FLAG_KILLED) != 0U)
 	    {
-	      /* Discarding queued kills on limit=0 must also clear KILLED so re-enabling can target the session. */
 	      __atomic_fetch_and (&acc->flags, ~RTMEM_ACC_FLAG_KILLED, __ATOMIC_RELEASE);
 	    }
-	  acc->abort_since_sec = 0U;
+	  __atomic_store_n (&acc->abort_since_sec, 0U, __ATOMIC_RELAXED);	/* a parked account changes without the lock */
 	}
     }
   __atomic_store_n (&g_rtmem_marked_accounts.v, 0ULL, __ATOMIC_RELEASE);
+  /* the locks of all buckets keep the scan from adding one */
+  rtmem_discard_pending_kills ();
 }
 
 static inline void
@@ -1582,16 +1595,11 @@ rtmem_recheck_cancel_aborts_if_below_limit (bool is_scan)
     {
       if (is_scan || limit == 0)
 	{
-	  rtmem_cancel_all_aborts_locked (limit == 0);
+	  rtmem_cancel_all_aborts_locked ();
 	}
       if (limit == 0 || total <= (int64_t) limit)
 	{
 	  __atomic_store_n (&g_rtmem_pressure.v, 0ULL, __ATOMIC_SEQ_CST);
-	}
-      if (limit == 0)
-	{
-	  /* Bucket locks exclude Stage 2 enqueue so all in-flight slots are drained here. */
-	  rtmem_discard_pending_kills ();
 	}
     }
   for (size_t s = RTMEM_STAT_STRIPES; s > 0; s--)
@@ -1704,14 +1712,10 @@ rtmem_stage2_enforce (void)
   int64_t total = active + ((f > 0) ? f : 0);
   if (limit == 0 || active <= (int64_t) limit)
     {
-      rtmem_cancel_all_aborts_locked (limit == 0);
+      rtmem_cancel_all_aborts_locked ();
       if (limit == 0 || total <= (int64_t) limit)
 	{
 	  __atomic_store_n (&g_rtmem_pressure.v, 0ULL, __ATOMIC_SEQ_CST);
-	}
-      if (limit == 0)
-	{
-	  rtmem_discard_pending_kills ();
 	}
       for (size_t s = RTMEM_STAT_STRIPES; s > 0; s--)
 	{
@@ -2032,11 +2036,14 @@ rtmem_stage2_enforce (void)
 	}
     }
 
-  for (size_t i = 0; i < num_sess; i++)
+  /* near the limit sessions are marked and let go again at many scans: one line is enough */
+  bool logged_mark = false;
+  for (size_t i = 0; i < num_sess && !logged_mark; i++)
     {
       if (sess[i].selected && sess[i].earliest_abort_since == 0U && !logged_abort[i] && !kill_now[i]
 	  && num_actions < RTMEM_SCAN_MAX_ACTIONS)
 	{
+	  logged_mark = true;
 	  actions[num_actions++] =
 	  {
 	  sess[i].tran_index, sess[i].session_id, sess[i].untunable, sess[i].untunable + sess[i].tunable,
@@ -2879,28 +2886,42 @@ rtmem_heap_drop_spare_seg (rtmem_heap_t * heap)
     {
       return;
     }
-  rtmem_segment_t *seg = heap->spare_seg;
-  heap->spare_seg = NULL;
-  heap->spare_seg_epoch = 0;
-  if (seg->free_resident_granules > 0)
+  while (heap->spare_seg != NULL)
     {
-      size_t rbytes = (size_t) seg->free_resident_granules << RTMEM_GRANULE_SHIFT;
-      rtmem_add_freeable (-((int64_t) rbytes), (size_t) heap->stripe);
-      seg->free_resident_granules = 0;
+      rtmem_segment_t *seg = heap->spare_seg;
+      heap->spare_seg = seg->next;
+      if (seg->free_resident_granules > 0)
+	{
+	  size_t rbytes = (size_t) seg->free_resident_granules << RTMEM_GRANULE_SHIFT;
+	  rtmem_add_freeable (-((int64_t) rbytes), (size_t) heap->stripe);
+	}
+      rtmem_side_table_clear_range (seg->base, seg->size);
+      rtmem_os_munmap (seg->raw_base, seg->raw_size);
+      free (seg);
     }
-  rtmem_side_table_clear_range (seg->base, seg->size);
-  rtmem_os_munmap (seg->raw_base, seg->raw_size);
-  free (seg);
+  heap->spare_seg_epoch = 0;
+  heap->spare_seg_cnt = 0;
+}
+
+/* whether the thread keeps one more empty segment for the next query context */
+static inline bool
+rtmem_heap_can_park_seg (const rtmem_heap_t * heap)
+{
+  return heap != NULL && !rtmem_under_pressure_fast ()
+    && heap->spare_seg_cnt + ((heap->spare_qctx != NULL) ? heap->spare_qctx->inline_shard_warm : 0U) < RTMEM_SPARE_SEGS;
 }
 
 static bool
 rtmem_heap_try_park_seg (rtmem_heap_t * heap, rtmem_segment_t * seg, rtmem_segment_t ** list_head,
 			 size_t * freeable_bytes_p)
 {
-  if (heap == NULL || seg == NULL || seg->used_granules != 0 || seg->size != RTMEM_MIN_SEG_BYTES
-      || heap->spare_seg != NULL || rtmem_under_pressure_fast ())
+  if (seg == NULL || seg->used_granules != 0 || seg->size != RTMEM_MIN_SEG_BYTES || !rtmem_heap_can_park_seg (heap))
     {
       return false;
+    }
+  if (heap->spare_seg != NULL && heap->spare_seg_epoch != rtmem_get_reclaim_epoch ())
+    {
+      rtmem_heap_drop_spare_seg (heap);
     }
   if (seg->free_resident_granules > 0)
     {
@@ -2921,8 +2942,9 @@ rtmem_heap_try_park_seg (rtmem_heap_t * heap, rtmem_segment_t * seg, rtmem_segme
       seg->next->prev = seg->prev;
     }
   seg->prev = NULL;
-  seg->next = NULL;
+  seg->next = heap->spare_seg;
   heap->spare_seg = seg;
+  heap->spare_seg_cnt++;
   heap->spare_seg_epoch = rtmem_get_reclaim_epoch ();
   return true;
 }
@@ -2937,8 +2959,8 @@ rtmem_seg_create (size_t seg_bytes, rtmem_segment_t ** list_head, size_t * freea
       if (!rtmem_under_pressure_fast () && cache_heap->spare_seg_epoch == rtmem_get_reclaim_epoch ())
 	{
 	  rtmem_segment_t *seg = cache_heap->spare_seg;
-	  cache_heap->spare_seg = NULL;
-	  cache_heap->spare_seg_epoch = 0;
+	  cache_heap->spare_seg = seg->next;
+	  cache_heap->spare_seg_cnt--;
 	  seg->prev = NULL;
 	  seg->next = *list_head;
 	  if (*list_head != NULL)
@@ -3147,17 +3169,14 @@ rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next
 
   if (chosen_seg == NULL)
     {
-      size_t seg_sz = *next_seg_bytes_p;
-      if (seg_sz < ext_bytes)
-	{
-	  seg_sz = ext_bytes;
-	}
+      size_t step = MAX (*next_seg_bytes_p, ext_bytes);
+      size_t seg_sz = MAX (step, RTMEM_MIN_SEG_BYTES);
       chosen_seg = rtmem_seg_create (seg_sz, seg_head, freeable_bytes_p, cache_heap);
       if (chosen_seg == NULL)
 	{
 	  return NULL;
 	}
-      *next_seg_bytes_p = rtmem_next_seg_step (seg_sz);
+      *next_seg_bytes_p = rtmem_next_seg_step (step);
       chosen_off = 0;
     }
 
@@ -4121,7 +4140,7 @@ rtmem_shard_drain_remote (rtmem_qctx_shard_t * shard, bool release)
 	{
 	  rtmem_extent_meta_t *meta = rtmem_side_table_lookup (rlist);
 	  assert (meta != NULL && meta->qctx_shard == shard);
-	  if (rtmem_under_pressure_fast ())
+	  if (release || rtmem_under_pressure_fast ())
 	    {
 	      rtmem_return_extent (meta, &shard->extents_head, &shard->segments_head, &shard->freeable_bytes,
 				   &shard->mapped_bytes, qctx->account, RTMEM_RETAIN_CAP, true, NULL);
@@ -4242,7 +4261,7 @@ rtmem_qctx_get_or_create_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_hea
       shard->is_inline = is_inline;
       shard->owner_tid = self;
       shard->qctx = qctx;
-      shard->next_seg_bytes = RTMEM_MIN_SEG_BYTES;
+      shard->next_seg_bytes = RTMEM_QCTX_FIRST_STEP;
       shard->next_extent_bytes = RTMEM_MIN_EXTENT_BYTES;
       rtmem_fl_init (&shard->fl);
       if (is_inline)
@@ -4384,7 +4403,7 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 	  rtmem_return_extent (shard->large_head, &shard->large_head, &shard->segments_head, &shard->freeable_bytes,
 			       &shard->mapped_bytes, qctx->account, SIZE_MAX, false, cur_heap);
 	}
-      bool can_park = (cur_heap != NULL && cur_heap->spare_seg == NULL && !rtmem_under_pressure_fast ());
+      bool can_park = rtmem_heap_can_park_seg (cur_heap);
       if (can_park && shard->is_inline && cur_heap->spare_qctx == NULL && shard->large_head == NULL
 	  && shard->segments_head != NULL && shard->segments_head->next == NULL
 	  && shard->segments_head->size == RTMEM_MIN_SEG_BYTES && shard->extents_head != NULL
@@ -4421,16 +4440,14 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 	{
 	  rtmem_return_extent (shard->extents_head, &shard->extents_head, &shard->segments_head,
 			       &shard->freeable_bytes, &shard->mapped_bytes, qctx->account,
-			       can_park ? RTMEM_MIN_SEG_BYTES : 0, !can_park, cur_heap);
+			       can_park ? RTMEM_SPARE_SEGS * RTMEM_MIN_SEG_BYTES : 0, !can_park, cur_heap);
 	}
       if (can_park && shard->segments_head != NULL)
 	{
-	  for (rtmem_segment_t * seg = shard->segments_head; seg != NULL; seg = seg->next)
+	  for (rtmem_segment_t * seg = shard->segments_head, *next_seg; seg != NULL; seg = next_seg)
 	    {
-	      if (rtmem_heap_try_park_seg (cur_heap, seg, &shard->segments_head, &shard->freeable_bytes))
-		{
-		  break;
-		}
+	      next_seg = seg->next;
+	      (void) rtmem_heap_try_park_seg (cur_heap, seg, &shard->segments_head, &shard->freeable_bytes);
 	    }
 	}
       rtmem_trim_segments (&shard->segments_head, &shard->freeable_bytes, 0, true, rtmem_heap_stripe (cur_heap));
@@ -4452,7 +4469,7 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 	      shard->local_live_chunks = 0;
 	      shard->local_live_bytes = 0;
 	    }
-	  shard->next_seg_bytes = RTMEM_MIN_SEG_BYTES;
+	  shard->next_seg_bytes = RTMEM_QCTX_FIRST_STEP;
 	  shard->next_extent_bytes = RTMEM_MIN_EXTENT_BYTES;
 	  if (shard->fl.nonempty_mask != 0 || shard->fl.dv != NULL)
 	    {

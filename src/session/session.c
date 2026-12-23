@@ -738,6 +738,10 @@ session_is_rtmem_limit_hit (THREAD_ENTRY * thread_p)
   return state_p != NULL && __atomic_load_n (&state_p->rtmem_limit_hit, __ATOMIC_RELAXED);
 }
 
+#endif /* SERVER_MODE */
+
+/* Whether the statements of a client may be ended for the runtime memory limit: those of every application, the brokers of a
+ * standby server too, and of a csql that is not the administrator's. A utility, loaddb and the HA processes go on. */
 static bool
 session_is_tran_eligible_for_rtmem_limit (int tran_index, uint32_t session_id)
 {
@@ -750,11 +754,14 @@ session_is_tran_eligible_for_rtmem_limit (int tran_index, uint32_t session_id)
       int client_type = logtb_find_client_type (tran_index);
       if (client_type >= 0)
 	{
-	  return BOOT_NORMAL_CLIENT_TYPE (client_type) && !BOOT_IS_LOADDB_CLIENT_TYPE (client_type);
+	  return (BOOT_NORMAL_CLIENT_TYPE (client_type) || BOOT_READ_ONLY_CLIENT_TYPE (client_type))
+	    && !BOOT_IS_LOADDB_CLIENT_TYPE (client_type);
 	}
     }
   return (session_id != DB_EMPTY_SESSION);
 }
+
+#if defined (SERVER_MODE)
 
 static void
 session_kill_for_rtmem_limit (THREAD_ENTRY * thread_p, const rtmem_pending_kill_t * pk)
@@ -915,7 +922,9 @@ session_states_init (THREAD_ENTRY * thread_p)
 #if defined (SERVER_MODE)
   rtmem_set_session_callbacks (session_is_tran_eligible_for_rtmem_limit, true);
   session_control_daemon_init ();
-#endif /* SERVER_MODE */
+#else
+  rtmem_set_session_callbacks (session_is_tran_eligible_for_rtmem_limit, false);
+#endif /* !SERVER_MODE */
   return NO_ERROR;
 }
 
@@ -930,8 +939,8 @@ session_states_init (THREAD_ENTRY * thread_p)
 void
 session_states_finalize (THREAD_ENTRY * thread_p)
 {
-#if defined (SERVER_MODE)
   rtmem_set_session_callbacks (NULL, false);
+#if defined (SERVER_MODE)
   session_control_daemon_destroy ();
 #endif /* SERVER_MODE */
 
