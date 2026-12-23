@@ -106,6 +106,7 @@ static int db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE 
 static int db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * values);
 static int db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
 static int db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
+static void db_drop_auto_params (PARSER_CONTEXT * parser, int count_before);
 static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
 static int is_vclass_object (MOBJ class_);
 static char *get_reasonable_predicate (DB_ATTRIBUTE * att, char *predicate, int predicate_buf_sz);
@@ -168,6 +169,36 @@ static PT_NODE *do_process_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NOD
 						 int *continue_walk);
 
 static PT_NODE *do_execute_cte_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
+static bool db_query_has_bind_sensitive_hint (const PT_NODE * query);
+
+/*
+ * db_query_has_bind_sensitive_hint () - does the query, or a member of the set operation it is, carry the
+ *                                       BIND_SENSITIVE hint?
+ * return     : true when it does
+ * query (in) : a query node (PT_IS_QUERY)
+ *
+ * Note: the hint attaches to the SELECT it is written in (scanner_support.c), and a set operation has no place for
+ *       a hint of its own, so the hint of a UNION, DIFFERENCE or INTERSECTION statement is the hint of any of its
+ *       members. Replanning is decided for the whole statement, so a hint in one member asks for it.
+ */
+static bool
+db_query_has_bind_sensitive_hint (const PT_NODE * query)
+{
+  if (query == NULL)
+    {
+      return false;
+    }
+  if ((query->info.query.hint & PT_HINT_BIND_SENSITIVE) != 0)
+    {
+      return true;
+    }
+  if (query->node_type == PT_UNION || query->node_type == PT_DIFFERENCE || query->node_type == PT_INTERSECTION)
+    {
+      return (db_query_has_bind_sensitive_hint (query->info.query.q.union_.arg1)
+	      || db_query_has_bind_sensitive_hint (query->info.query.q.union_.arg2));
+    }
+  return false;
+}
 
 /*
  * db_is_bind_sensitive () - is value-adaptive replanning requested for this statement?
@@ -189,7 +220,10 @@ db_is_bind_sensitive (PT_NODE * statement)
 
       if (PT_IS_QUERY (statement))
 	{
-	  hint = statement->info.query.hint;
+	  if (db_query_has_bind_sensitive_hint (statement))
+	    {
+	      return true;
+	    }
 	}
       else if (statement->node_type == PT_UPDATE)
 	{
@@ -3760,6 +3794,29 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
 }
 
 /*
+ * db_drop_auto_params () - forget the auto parameters made since count_before, and clear their values
+ *   return: nothing
+ *   parser(in): the parser of the session
+ *   count_before(in): parser->auto_param_count before a statement was copied for one execution
+ *
+ * Note: the copy is compiled for its execution, and UPDATE and DELETE make the literals of the SELECT they build into
+ *   auto parameters at each compilation (pt_to_upd_del_query ()). The copy and what was compiled from it go after the
+ *   execution, and so do these parameters: kept, each execution added a value to the host variables, which every later
+ *   execution sends to the server, and an element to each array sized by them (CBRD-27976).
+ */
+static void
+db_drop_auto_params (PARSER_CONTEXT * parser, int count_before)
+{
+  int i;
+
+  for (i = parser->host_var_count + count_before; i < parser->host_var_count + parser->auto_param_count; i++)
+    {
+      pr_clear_value (&parser->host_variables[i]);
+    }
+  parser->auto_param_count = count_before;
+}
+
+/*
  * db_execute_and_keep_statement_local_internal() - This function executes the SQL
  *    statement identified by the stmt argument and returns the result.
  *    The statement ID must have already been returned by a successful call
@@ -3784,6 +3841,7 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
   int err = NO_ERROR;
   int server_info_bits;
   int stmt_type;
+  int auto_param_count_before = 0;
 
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   DB_CLASS_MODIFICATION_STATUS cls_status = DB_CLASS_NOT_MODIFIED;
@@ -4265,7 +4323,9 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
       if ((parser->host_var_count > 0 || parser->auto_param_count > 0) && !signature_compiled)
 	{
 	  /* In this case, pt_bind_values_to_hostvars() will change PT_HOST_VAR node. Must duplicate the statement and
-	   * execute with the new one and free the copied one before returning */
+	   * execute with the new one and free the copied one before returning. CBRD-27976: its specs go back with it
+	   * (parser_free_tree_with_specs ()); the ids mq_reset_ids_in_statement () gives them are held only in it. */
+	  auto_param_count_before = parser->auto_param_count;
 	  statement = parser_copy_tree_list (parser, statement);
 	  statement = mq_reset_ids_in_statement (parser, statement);
 
@@ -4297,7 +4357,8 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 		}
 	      if (statement != session->statements[stmt_ndx])
 		{
-		  parser_free_tree (parser, statement);
+		  parser_free_tree_with_specs (parser, statement);
+		  db_drop_auto_params (parser, auto_param_count_before);
 		}
 	      assert (er_errid () != NO_ERROR);
 	      return er_errid ();
@@ -4314,7 +4375,8 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 		{
 		  if (statement != session->statements[stmt_ndx])
 		    {
-		      parser_free_tree (parser, statement);
+		      parser_free_tree_with_specs (parser, statement);
+		      db_drop_auto_params (parser, auto_param_count_before);
 		    }
 		  return err;
 		}
@@ -4500,7 +4562,8 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
   /* free if the statement was duplicated for host variable binding */
   if (statement != session->statements[stmt_ndx])
     {
-      parser_free_tree (parser, statement);
+      parser_free_tree_with_specs (parser, statement);
+      db_drop_auto_params (parser, auto_param_count_before);
     }
 
   return err;
