@@ -40,6 +40,7 @@
 #include "schema_manager.h"
 #include "release_string.h"
 #include "dbi.h"
+#include "db.h"
 #include "xasl_generation.h"
 #include "view_transform.h"
 #include "show_meta.h"
@@ -173,20 +174,33 @@ static void pt_resolve_delete_external (PARSER_CONTEXT * parser, PT_NODE * delet
 static PT_NODE *pt_make_default_value (PARSER_CONTEXT * parser, const char *class_name, const char *attr_name);
 #endif /* ENABLE_UNUSED_FUNCTION */
 static void pt_resolve_default_external (PARSER_CONTEXT * parser, PT_NODE * alter);
-static PT_NODE *pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list);
+/* what a DEFAULT clause is written for, which decides the rules pt_check_data_default applies */
+typedef enum
+{
+  PT_DEFAULT_OF_COLUMN,
+  PT_DEFAULT_OF_CLASS_ATTRIBUTE,	/* sets the one value of the attribute at DDL time, like a SHARED value */
+  PT_DEFAULT_OF_SP_PARAM	/* a column DEFAULT, but shown as written: a legacy function without its parentheses */
+} PT_DEFAULT_OWNER;
+
+/* the owner of the DEFAULT of an attribute definition (a) */
+#define PT_ATTR_DEFAULT_OWNER(a) \
+  ((a)->info.attr_def.attr_type == PT_META_ATTR ? PT_DEFAULT_OF_CLASS_ATTRIBUTE : PT_DEFAULT_OF_COLUMN)
+
+static PT_NODE *pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_DEFAULT_OWNER owner);
 static PT_NODE *pt_find_query (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
-static PT_NODE *pt_find_default_expression (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *pt_find_aggregate_function (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *pt_find_aggregate_analytic_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *pt_find_aggregate_analytic_post (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 						 int *continue_walk);
 static PT_NODE *pt_find_aggregate_analytic_in_where (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_find_method_call (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+static PT_NODE *pt_find_invalid_uuid_version (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *pt_find_hierarchical_op (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static void pt_check_attribute_domain (PARSER_CONTEXT * parser, PT_NODE * attr_defs, PT_MISC_TYPE class_type,
 				       const char *self, const bool reuse_oid, PT_NODE * stmt);
 static void pt_check_mutable_attributes (PARSER_CONTEXT * parser, DB_OBJECT * cls, PT_NODE * attr_defs);
-static void pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter);
+static bool pt_ddl_has_host_var (PARSER_CONTEXT * parser, PT_NODE * stmt);
+static void pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter, bool has_host_var);
 static const char *attribute_name (PARSER_CONTEXT * parser, PT_NODE * att);
 static int is_shared_attribute (PARSER_CONTEXT * parser, PT_NODE * att);
 static int pt_find_partition_column_count_func (PT_NODE * func, PT_NODE ** name_node);
@@ -195,21 +209,19 @@ static int pt_value_links_add (PARSER_CONTEXT * parser, PT_NODE * val, PT_NODE *
 
 static int pt_check_partition_values (PARSER_CONTEXT * parser, PT_TYPE_ENUM desired_type, PT_NODE * data_type,
 				      PT_VALUE_LINKS * ptl, PT_NODE * parts);
-static void pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj);
+static void pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bool has_host_var);
 static int partition_range_min_max (DB_VALUE ** dest, DB_VALUE * inval, int min_max);
 static int db_value_list_add (DB_VALUE_PLIST ** ptail, DB_VALUE * val);
 static int db_value_list_find (const DB_VALUE_PLIST * phead, const DB_VALUE * val);
 static int db_value_list_finddel (DB_VALUE_PLIST ** phead, DB_VALUE * val);
-static void pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj);
+static void pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bool has_host_var);
 static bool pt_attr_refers_to_self (PARSER_CONTEXT * parser, PT_NODE * attr, const char *self);
 static bool pt_is_compatible_type (const PT_TYPE_ENUM arg1_type, const PT_TYPE_ENUM arg2_type);
 static PT_UNION_COMPATIBLE pt_check_vclass_attr_qspec_compatible (PARSER_CONTEXT * parser, PT_NODE * attr,
 								  PT_NODE * col);
 static PT_NODE *pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, const char *self,
-					    const bool do_semantic_check);
+					    const bool do_semantic_check, PT_NODE ** reached);
 static PT_NODE *pt_type_cast_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs);
-static PT_NODE *pt_check_default_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs,
-						    PT_NODE * own_attrs);
 static void pt_check_create_view (PARSER_CONTEXT * parser, PT_NODE * stmt);
 static void pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_user (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -271,6 +283,7 @@ static DB_OBJECT *pt_check_user_exists (PARSER_CONTEXT * parser, PT_NODE * cls_r
 static int pt_collection_assignable (PARSER_CONTEXT * parser, const PT_NODE * d_col, const PT_NODE * s_col);
 static int pt_assignment_class_compatible (PARSER_CONTEXT * parser, PT_NODE * lhs, PT_NODE * rhs);
 static PT_NODE *pt_assignment_compatible (PARSER_CONTEXT * parser, PT_NODE * lhs, PT_NODE * rhs);
+static PT_CAST_VAL pt_get_cast_validity (PT_TYPE_ENUM arg_type, PT_TYPE_ENUM cast_type);
 static int pt_check_defaultf (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_check_vclass_union_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrds);
 static int pt_check_group_concat_order_by (PARSER_CONTEXT * parser, PT_NODE * func);
@@ -305,6 +318,156 @@ static int pt_check_range_partition_strict_increasing (PARSER_CONTEXT * parser, 
 						       PT_NODE * part_next, PT_NODE * column_dt);
 static int pt_coerce_partition_value_with_data_type (PARSER_CONTEXT * parser, PT_NODE * value, PT_NODE * data_type);
 static int pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * param);
+static bool pt_is_direct_internal_lob_dml_source (PARSER_CONTEXT * parser, PT_TYPE_ENUM target_type,
+						  const PT_NODE * source);
+
+/*
+ * pt_is_internal_lob_literal_source () - Is arg a literal, optionally under CAST?
+ *
+ * Note:
+ *   pt_fold_internal_lob_direct_source_values () evaluates a direct source once at prepare time. Anything but a
+ *   literal (host variable, NEXT_VALUE, SYS_DATETIME, ...) can change per execution and must take the ordinary path.
+ */
+static bool
+pt_is_internal_lob_literal_source (const PT_NODE * arg)
+{
+  while (arg != NULL && arg->node_type == PT_EXPR && arg->info.expr.op == PT_CAST)
+    {
+      arg = arg->info.expr.arg1;
+    }
+
+  return arg != NULL && arg->node_type == PT_VALUE;
+}
+
+static bool
+pt_is_direct_internal_lob_dml_source (PARSER_CONTEXT * parser, PT_TYPE_ENUM target_type, const PT_NODE * source)
+{
+  PT_NODE *arg1;
+
+  if (source == NULL || source->node_type != PT_EXPR)
+    {
+      return false;
+    }
+
+  arg1 = (PT_NODE *) source->info.expr.arg1;
+
+  if (target_type == PT_TYPE_CLOB)
+    {
+      if (source->info.expr.op == PT_CLOB_FROM_FILE)
+	{
+	  return pt_is_internal_lob_literal_source (arg1);
+	}
+      if (source->info.expr.op == PT_CFILE_TO_CLOB)
+	{
+	  /* a *_FROM_FILE argument with a literal path can be folded at prepare time */
+	  return pt_is_internal_lob_literal_source (arg1)
+	    || (pt_is_internal_lob_file_source_expr (arg1) && pt_is_internal_lob_literal_source (arg1->info.expr.arg1));
+	}
+      return source->info.expr.op == PT_CHAR_TO_CLOB && pt_is_internal_lob_literal_source (arg1);
+    }
+
+  if (target_type == PT_TYPE_BLOB)
+    {
+      if (source->info.expr.op == PT_BLOB_FROM_FILE)
+	{
+	  return pt_is_internal_lob_literal_source (arg1);
+	}
+      if (source->info.expr.op == PT_BFILE_TO_BLOB)
+	{
+	  return pt_is_internal_lob_literal_source (arg1)
+	    || (pt_is_internal_lob_file_source_expr (arg1) && pt_is_internal_lob_literal_source (arg1->info.expr.arg1));
+	}
+      return (source->info.expr.op == PT_BIT_TO_BLOB || source->info.expr.op == PT_CHAR_TO_BLOB)
+	&& pt_is_internal_lob_literal_source (arg1);
+    }
+
+  return false;
+}
+
+/*
+ * pt_mark_direct_internal_lob_source () - Flag source when it is the direct streaming value of a target_type column.
+ */
+static void
+pt_mark_direct_internal_lob_source (PARSER_CONTEXT * parser, PT_TYPE_ENUM target_type, PT_NODE * source)
+{
+  if (PT_IS_LOB_TYPE (target_type) && pt_is_direct_internal_lob_dml_source (parser, target_type, source))
+    {
+      source->info.expr.is_lob_direct_target = true;
+    }
+}
+
+/*
+ * pt_mark_direct_internal_lob_values () - pt_mark_direct_internal_lob_source () for each column of a VALUES list.
+ */
+static void
+pt_mark_direct_internal_lob_values (PARSER_CONTEXT * parser, PT_NODE * attr_list, PT_NODE * values)
+{
+  for (; attr_list != NULL && values != NULL; attr_list = attr_list->next, values = values->next)
+    {
+      pt_mark_direct_internal_lob_source (parser, attr_list->type_enum, values);
+    }
+}
+
+typedef struct internal_lob_prepare_check INTERNAL_LOB_PREPARE_CHECK;
+struct internal_lob_prepare_check
+{
+  int direct_source_depth;
+  bool saw_file_source;
+  bool saw_uncovered_file_source;
+};
+
+static PT_NODE *
+pt_check_internal_lob_prepare_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  INTERNAL_LOB_PREPARE_CHECK *check = (INTERNAL_LOB_PREPARE_CHECK *) arg;
+
+  *continue_walk = PT_CONTINUE_WALK;
+  if (pt_is_internal_lob_direct_source_expr (node))
+    {
+      check->direct_source_depth++;
+    }
+
+  if (pt_is_internal_lob_file_source_expr (node))
+    {
+      check->saw_file_source = true;
+      if (check->direct_source_depth == 0)
+	{
+	  check->saw_uncovered_file_source = true;
+	}
+    }
+  return node;
+}
+
+static PT_NODE *
+pt_check_internal_lob_prepare_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  INTERNAL_LOB_PREPARE_CHECK *check = (INTERNAL_LOB_PREPARE_CHECK *) arg;
+
+  if (pt_is_internal_lob_direct_source_expr (node))
+    {
+      check->direct_source_depth--;
+    }
+  return node;
+}
+
+static void
+pt_allow_direct_internal_lob_file_dml_prepare (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  INTERNAL_LOB_PREPARE_CHECK check = { 0, false, false };
+
+  if (statement == NULL || !statement->flag.cannot_prepare_only_internal_lob_file)
+    {
+      return;
+    }
+
+  (void) parser_walk_tree (parser, statement, pt_check_internal_lob_prepare_pre, &check,
+			   pt_check_internal_lob_prepare_post, &check);
+  if (check.saw_file_source && !check.saw_uncovered_file_source)
+    {
+      statement->flag.cannot_prepare = 0;
+      statement->flag.cannot_prepare_only_internal_lob_file = 0;
+    }
+}
 
 /*
  * pt_null_takes_info_of () - can an untyped NULL in a set operation or VALUES column take this domain as it is
@@ -331,7 +494,7 @@ pt_null_takes_info_of (const SEMAN_COMPATIBLE_INFO * cinfo)
     }
 
   return ((PT_IS_NUMERIC_TYPE (type) && type != PT_TYPE_LOGICAL) || PT_IS_DATE_TIME_TYPE (type)
-	  || type == PT_TYPE_JSON || type == PT_TYPE_BLOB || type == PT_TYPE_CLOB);
+	  || type == PT_TYPE_JSON || PT_IS_LOBFILE_TYPE (type));
 }
 
 /* pt_combine_compatible_info () - combine two cinfo into cinfo1
@@ -587,30 +750,13 @@ out_of_mem:
 static void
 pt_type_union_bind (PARSER_CONTEXT * parser, PT_NODE * att, const PT_NODE * mate)
 {
-  if (att->node_type != PT_HOST_VAR || att->type_enum != PT_TYPE_MAYBE || parser->flag.set_host_var != 0
-      || att->info.host_var.var_type != PT_HOST_IN || att->info.host_var.index >= parser->host_var_count
-      || parser->host_variables == NULL || parser->host_var_compiled_domains == NULL
-      || parser->host_var_expected_domains == NULL || att->expected_domain != NULL
-      || TP_DOMAIN_TYPE (parser->host_var_expected_domains[att->info.host_var.index]) != DB_TYPE_UNKNOWN)
-    {
-      return;
-    }
   if (mate->node_type == PT_HOST_VAR || mate->type_enum == PT_TYPE_MAYBE || mate->type_enum == PT_TYPE_NONE
       || mate->type_enum == PT_TYPE_NULL || PT_IS_NUMERIC_TYPE (mate->type_enum)
       || PT_IS_STRING_TYPE (mate->type_enum) || PT_HAS_COLLATION (mate->type_enum))
     {
       return;
     }
-  TP_DOMAIN *domain = pt_host_var_value_domain (parser, att->info.host_var.index);
-  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
-    {
-      /* pt_db_to_type_enum gives no type for it */
-      att->type_enum = PT_TYPE_NULL;
-      return;
-    }
-  att->type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
-  parser_free_tree (parser, att->data_type);
-  att->data_type = pt_domain_to_data_type (parser, domain);
+  (void) pt_type_host_var_by_value (parser, att);
 }
 
 /*
@@ -1215,6 +1361,41 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
       arg_type = arg1->type_enum;
     }
 
+  cast_is_valid = pt_get_cast_validity (arg_type, cast_type);
+  if (arg_type == PT_TYPE_OBJECT && PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_CAST_SHOULD_FOLD))
+    {
+      /* some functions like DECODE, CASE perform wrap with CAST, allow it */
+      cast_is_valid = PT_CAST_VALID;
+    }
+
+  switch (cast_is_valid)
+    {
+    case PT_CAST_VALID:
+      break;
+    case PT_CAST_INVALID:
+      PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
+		   pt_short_print (parser, node->info.expr.arg1), pt_show_type_enum (cast_type));
+      break;
+    case PT_CAST_UNSUPPORTED:
+      PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_COERCE_UNSUPPORTED,
+		   pt_short_print (parser, node->info.expr.arg1), pt_show_type_enum (cast_type));
+      break;
+    }
+
+  return (cast_is_valid == PT_CAST_VALID) ? true : false;
+}
+
+/*
+ * pt_get_cast_validity () - the verdict of CAST (arg_type AS cast_type) from the two types alone
+ *   return: PT_CAST_VALID, PT_CAST_INVALID or PT_CAST_UNSUPPORTED
+ *   arg_type(in): type of the value being cast
+ *   cast_type(in): type it is cast to
+ */
+static PT_CAST_VAL
+pt_get_cast_validity (PT_TYPE_ENUM arg_type, PT_TYPE_ENUM cast_type)
+{
+  PT_CAST_VAL cast_is_valid = PT_CAST_VALID;
+
   switch (arg_type)
     {
     case PT_TYPE_INTEGER:
@@ -1228,6 +1409,8 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_DATE:
 	  /* allow numeric to TIME and TIMESTAMP conversions */
 	case PT_TYPE_DATETIME:
@@ -1236,8 +1419,8 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1257,12 +1440,14 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_TIME:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1282,12 +1467,14 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_DATE:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1317,11 +1504,13 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1342,11 +1531,13 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1396,48 +1587,7 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
 	case PT_TYPE_CLOB:
-	  cast_is_valid = PT_CAST_UNSUPPORTED;
-	  break;
-	default:
-	  break;
-	}
-      break;
-    case PT_TYPE_OBJECT:
-      /* some functions like DECODE, CASE perform wrap with CAST, allow it */
-      if (!PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_CAST_SHOULD_FOLD))
-	{
-	  cast_is_valid = PT_CAST_UNSUPPORTED;
-	}
-      break;
-    case PT_TYPE_SET:
-    case PT_TYPE_MULTISET:
-    case PT_TYPE_SEQUENCE:
-      switch (cast_type)
-	{
-	case PT_TYPE_INTEGER:
-	case PT_TYPE_BIGINT:
-	case PT_TYPE_FLOAT:
-	case PT_TYPE_DOUBLE:
-	case PT_TYPE_SMALLINT:
-	case PT_TYPE_MONETARY:
-	case PT_TYPE_NUMERIC:
-	case PT_TYPE_BIT:
-	case PT_TYPE_VARBIT:
-	case PT_TYPE_DATE:
-	case PT_TYPE_TIME:
-	case PT_TYPE_TIMESTAMP:
-	case PT_TYPE_TIMESTAMPTZ:
-	case PT_TYPE_TIMESTAMPLTZ:
-	case PT_TYPE_DATETIME:
-	case PT_TYPE_DATETIMETZ:
-	case PT_TYPE_DATETIMELTZ:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
-	case PT_TYPE_OBJECT:
-	  cast_is_valid = PT_CAST_INVALID;
-	  break;
-	case PT_TYPE_CHAR:
-	case PT_TYPE_VARCHAR:
+	case PT_TYPE_CFILE:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
 	  break;
 	default:
@@ -1453,6 +1603,7 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_ENUMERATION:
 	  break;
 	case PT_TYPE_CLOB:
+	case PT_TYPE_CFILE:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
 	  break;
 	default:
@@ -1469,6 +1620,79 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_ENUMERATION:
 	  break;
 	case PT_TYPE_BLOB:
+	case PT_TYPE_BFILE:
+	  cast_is_valid = PT_CAST_UNSUPPORTED;
+	  break;
+	default:
+	  cast_is_valid = PT_CAST_INVALID;
+	  break;
+	}
+      break;
+    case PT_TYPE_OBJECT:
+      cast_is_valid = PT_CAST_UNSUPPORTED;
+      break;
+    case PT_TYPE_SET:
+    case PT_TYPE_MULTISET:
+    case PT_TYPE_SEQUENCE:
+      switch (cast_type)
+	{
+	case PT_TYPE_INTEGER:
+	case PT_TYPE_BIGINT:
+	case PT_TYPE_FLOAT:
+	case PT_TYPE_DOUBLE:
+	case PT_TYPE_SMALLINT:
+	case PT_TYPE_MONETARY:
+	case PT_TYPE_NUMERIC:
+	case PT_TYPE_BIT:
+	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_DATE:
+	case PT_TYPE_TIME:
+	case PT_TYPE_TIMESTAMP:
+	case PT_TYPE_TIMESTAMPTZ:
+	case PT_TYPE_TIMESTAMPLTZ:
+	case PT_TYPE_DATETIME:
+	case PT_TYPE_DATETIMETZ:
+	case PT_TYPE_DATETIMELTZ:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
+	case PT_TYPE_OBJECT:
+	  cast_is_valid = PT_CAST_INVALID;
+	  break;
+	case PT_TYPE_CLOB:
+	case PT_TYPE_CHAR:
+	case PT_TYPE_VARCHAR:
+	  cast_is_valid = PT_CAST_UNSUPPORTED;
+	  break;
+	default:
+	  break;
+	}
+      break;
+    case PT_TYPE_BFILE:
+      switch (cast_type)
+	{
+	case PT_TYPE_BIT:
+	case PT_TYPE_VARBIT:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_ENUMERATION:
+	  break;
+	case PT_TYPE_CFILE:
+	  cast_is_valid = PT_CAST_UNSUPPORTED;
+	  break;
+	default:
+	  cast_is_valid = PT_CAST_INVALID;
+	  break;
+	}
+      break;
+    case PT_TYPE_CFILE:
+      switch (cast_type)
+	{
+	case PT_TYPE_CHAR:
+	case PT_TYPE_VARCHAR:
+	case PT_TYPE_CFILE:
+	case PT_TYPE_ENUMERATION:
+	  break;
+	case PT_TYPE_BFILE:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
 	  break;
 	default:
@@ -1480,21 +1704,20 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     }
 
-  switch (cast_is_valid)
-    {
-    case PT_CAST_VALID:
-      break;
-    case PT_CAST_INVALID:
-      PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-		   pt_short_print (parser, node->info.expr.arg1), pt_show_type_enum (cast_type));
-      break;
-    case PT_CAST_UNSUPPORTED:
-      PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_COERCE_UNSUPPORTED,
-		   pt_short_print (parser, node->info.expr.arg1), pt_show_type_enum (cast_type));
-      break;
-    }
+  return cast_is_valid;
+}
 
-  return (cast_is_valid == PT_CAST_VALID) ? true : false;
+/*
+ * pt_is_cast_valid () - whether a value of arg_type can be cast to cast_type; the same table that
+ *	validates a CAST operator
+ *   return: true if the cast is valid
+ *   arg_type(in):
+ *   cast_type(in):
+ */
+bool
+pt_is_cast_valid (PT_TYPE_ENUM arg_type, PT_TYPE_ENUM cast_type)
+{
+  return pt_get_cast_validity (arg_type, cast_type) == PT_CAST_VALID;
 }
 
 /*
@@ -2893,6 +3116,43 @@ pt_check_union_compatibility (PARSER_CONTEXT * parser, PT_NODE * node)
       return NULL;
     }
 
+  /* CBRD-26782: LOB family (BFILE / CFILE / BLOB / CLOB) columns are not
+   * allowed in UNION / INTERSECT / DIFFERENCE select lists. Only the visible
+   * select-list columns participate in the set operation (arity/compat below
+   * use EXCLUDE_HIDDEN_COLUMNS), so skip system-added hidden columns here.
+   * UNION ALL compares no values, so it carries a CLOB/BLOB as develop's LOB. */
+  {
+    PT_NODE *lob_iter;
+    bool is_union_all = (node->node_type == PT_UNION && node->info.query.all_distinct == PT_ALL);
+
+    for (lob_iter = attrs1; lob_iter != NULL; lob_iter = lob_iter->next)
+      {
+	if (lob_iter->flag.is_hidden_column)
+	  {
+	    continue;
+	  }
+	if (PT_IS_LOBFILE_TYPE (lob_iter->type_enum) || (!is_union_all && PT_IS_LOB_TYPE (lob_iter->type_enum)))
+	  {
+	    PT_ERRORmf2 (parser, lob_iter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
+			 pt_short_print (parser, lob_iter), pt_show_type_enum (lob_iter->type_enum));
+	    return NULL;
+	  }
+      }
+    for (lob_iter = attrs2; lob_iter != NULL; lob_iter = lob_iter->next)
+      {
+	if (lob_iter->flag.is_hidden_column)
+	  {
+	    continue;
+	  }
+	if (PT_IS_LOBFILE_TYPE (lob_iter->type_enum) || (!is_union_all && PT_IS_LOB_TYPE (lob_iter->type_enum)))
+	  {
+	    PT_ERRORmf2 (parser, lob_iter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
+			 pt_short_print (parser, lob_iter), pt_show_type_enum (lob_iter->type_enum));
+	    return NULL;
+	  }
+      }
+  }
+
   cnt1 = pt_length_of_select_list (attrs1, EXCLUDE_HIDDEN_COLUMNS);
   cnt2 = pt_length_of_select_list (attrs2, EXCLUDE_HIDDEN_COLUMNS);
 
@@ -4153,14 +4413,527 @@ pt_resolve_default_external (PARSER_CONTEXT * parser, PT_NODE * alter)
 }
 
 /*
+ * pt_trim_whitespace_edges () - shrink [*str, *str + *len) past its leading
+ *	and trailing whitespace; the string itself is not modified
+ *   str(in/out): start of the region
+ *   len(in/out): its length
+ *
+ * The parser printer leaves whitespace around some keyword tokens (e.g.
+ * " unix_timestamp()"), so printed fragments are trimmed before they are
+ * analyzed or embedded in the normalized DEFAULT text.
+ */
+static void
+pt_trim_whitespace_edges (const char **str, size_t * len)
+{
+  while (*len > 0 && char_isspace ((*str)[0]))
+    {
+      (*str)++;
+      (*len)--;
+    }
+  while (*len > 0 && char_isspace ((*str)[*len - 1]))
+    {
+      (*len)--;
+    }
+}
+
+/*
+ * pt_default_expr_normalized_text () - source text of a DEFAULT expression,
+ *	wrapped in exactly one outer pair of parentheses
+ *   return: parser-allocated normalized text (NULL on failure)
+ *   parser(in): parser context
+ *   node(in): the DEFAULT expression (pre-fold)
+ *   wrap(in): false to leave the text without the outer parentheses
+ *
+ * The parser printer parenthesizes binary operators ("1+1" prints as "(1+1)")
+ * but not function calls or unary expressions, so normalize to a single
+ * canonical "(expr)" form for display / DDL round-trip.  Parentheses inside
+ * single-quoted string literals are ignored when deciding whether the printed
+ * text is already a single fully-parenthesized group.
+ */
+static char *
+pt_default_expr_normalized_text (PARSER_CONTEXT * parser, PT_NODE * node, bool wrap)
+{
+  const char *printed;
+  size_t len, i;
+  int depth;
+  bool in_string, fully_wrapped;
+  char c;
+  char *result;
+
+  printed = parser_print_tree (parser, node);
+  if (printed == NULL)
+    {
+      return NULL;
+    }
+
+  /* trim up front so the wrapped-group detection below sees the parentheses */
+  len = strlen (printed);
+  pt_trim_whitespace_edges (&printed, &len);
+
+  fully_wrapped = false;
+  if (len >= 2 && printed[0] == '(' && printed[len - 1] == ')')
+    {
+      depth = 0;
+      in_string = false;
+      fully_wrapped = true;
+      for (i = 0; i < len; i++)
+	{
+	  c = printed[i];
+	  if (in_string)
+	    {
+	      if (c == '\'')
+		{
+		  in_string = false;
+		}
+	    }
+	  else if (c == '\'')
+	    {
+	      in_string = true;
+	    }
+	  else if (c == '(')
+	    {
+	      depth++;
+	    }
+	  else if (c == ')')
+	    {
+	      depth--;
+	      if (depth == 0 && i != len - 1)
+		{
+		  /* the first '(' closes before the end: not a single group */
+		  fully_wrapped = false;
+		  break;
+		}
+	    }
+	}
+    }
+
+  if (fully_wrapped)
+    {
+      /* drop the printer's own parentheses (re-wrapped below) and trim again */
+      printed++;
+      len -= 2;
+      pt_trim_whitespace_edges (&printed, &len);
+    }
+
+  result = (char *) parser_alloc (parser, (int) len + 3);
+  if (result == NULL)
+    {
+      return NULL;
+    }
+  if (!wrap)
+    {
+      memcpy (result, printed, len);
+      result[len] = '\0';
+      return result;
+    }
+  result[0] = '(';
+  memcpy (result + 1, printed, len);
+  result[len + 1] = ')';
+  result[len + 2] = '\0';
+  return result;
+}
+
+/*
+ * pt_is_signed_numeric_literal () - whether a DEFAULT value is a signed numeric
+ *	literal such as "DEFAULT -5".
+ *   return: true if node is PT_UNARY_MINUS applied to a single numeric PT_VALUE
+ *   node(in): the DEFAULT value parse node
+ *
+ * The column DEFAULT grammar routes its value through expression_, so a signed
+ * numeric literal arrives as PT_UNARY_MINUS over a numeric PT_VALUE rather than
+ * the negative literal that signed_literal_ builds.  It is a plain literal, not
+ * a compound expression: keep it off the expression-DEFAULT path (the volatility
+ * classification would reject the unary minus, which is not an admissible
+ * DEFAULT operator) so the constant folder simply negates it to a plain value
+ * (stored / shown as the literal).
+ */
+static bool
+pt_is_signed_numeric_literal (const PT_NODE * node)
+{
+  const PT_NODE *arg;
+
+  if (node == NULL || node->node_type != PT_EXPR || node->info.expr.op != PT_UNARY_MINUS
+      || node->info.expr.arg2 != NULL || node->info.expr.arg3 != NULL)
+    {
+      return false;
+    }
+
+  arg = node->info.expr.arg1;
+  if (arg == NULL || arg->node_type != PT_VALUE || arg->next != NULL)
+    {
+      return false;
+    }
+
+  return PT_IS_NUMERIC_TYPE (arg->type_enum);
+}
+
+/*
+ * pt_default_expr_unclassified_name () - display name of the node that made a
+ *	DEFAULT expression's volatility unclassified, for error reporting
+ *   return: the name to print
+ *   parser(in): parser context
+ *   node(in): the unclassified node recorded by pt_get_expr_tree_volatility
+ */
+static const char *
+pt_default_expr_unclassified_name (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  switch (node->node_type)
+    {
+    case PT_EXPR:
+      return pt_show_binopcode (node->info.expr.op);
+    case PT_FUNCTION:
+      if (node->info.function.function_type == PT_GENERIC)
+	{
+	  /* a function the parser does not know, such as a stored function, has no code to name it by */
+	  return parser_print_tree (parser, node);
+	}
+      return fcode_get_lowercase_name (node->info.function.function_type);
+    default:
+      /* names (column refs), host vars, sub-queries: print the node itself */
+      return parser_print_tree (parser, node);
+    }
+}
+
+/*
+ * pt_is_argless_legacy_pseudo () - whether node is a legacy DEFAULT pseudo-column (the
+ *	DB_DEFAULT_EXPR_TYPE set without TO_CHAR) used without arguments
+ *   return: true if so
+ *   node(in): a DEFAULT (sub)expression
+ */
+static bool
+pt_is_argless_legacy_pseudo (const PT_NODE * node)
+{
+  if (node == NULL || !PT_IS_EXPR_NODE (node))
+    {
+      return false;
+    }
+
+  if (pt_default_expr_type_from_op (node->info.expr.op) == DB_DEFAULT_NONE)
+    {
+      return false;
+    }
+  return node->info.expr.arg1 == NULL && node->info.expr.arg2 == NULL && node->info.expr.arg3 == NULL;
+}
+
+/*
+ * pt_is_bare_legacy_default_form () - whether node is a legacy DEFAULT function written without parentheses, which
+ *	is evaluated as the parenthesized form: an argument-less legacy pseudo-column, UUID(<numeric literal>), or
+ *	TO_CHAR(<argument-less legacy pseudo-column> [, <literal>])
+ *   return: true if so
+ *   node(in): the top-level node of the DEFAULT expression
+ */
+static bool
+pt_is_bare_legacy_default_form (const PT_NODE * node)
+{
+  const PT_NODE *arg1;
+
+  if (node == NULL || !PT_IS_EXPR_NODE (node))
+    {
+      return false;
+    }
+
+  if (pt_is_argless_legacy_pseudo (node))
+    {
+      return true;
+    }
+
+  if (node->info.expr.op == PT_UUID)
+    {
+      /* the version argument must be a numeric literal (UUID() was handled above) */
+      arg1 = node->info.expr.arg1;
+      return arg1 != NULL && arg1->node_type == PT_VALUE && arg1->next == NULL
+	&& PT_IS_NUMERIC_TYPE (arg1->type_enum) && node->info.expr.arg2 == NULL && node->info.expr.arg3 == NULL;
+    }
+
+  if (node->info.expr.op == PT_TO_CHAR)
+    {
+      arg1 = node->info.expr.arg1;
+      if (arg1 == NULL)
+	{
+	  return false;
+	}
+      /* the format must be a literal */
+      if (node->info.expr.arg2 != NULL && node->info.expr.arg2->node_type != PT_VALUE)
+	{
+	  return false;
+	}
+      /* over a constant it is an expression without parentheses, which stands for its value */
+      return pt_is_argless_legacy_pseudo (arg1);
+    }
+
+  return false;
+}
+
+/*
+ * pt_find_not_value_expr_form () - the first node of an expression that keeps it from being evaluated to a value on
+ *	its own: anything but a literal, an operator or a function the client evaluates
+ *   return: the node, NULL if there is none
+ *   node(in): an untyped expression (a single value, not a list)
+ *
+ * pt_find_default_not_allowed walks the same shapes for a column DEFAULT: keep the two in step.
+ */
+static PT_NODE *
+pt_find_not_value_expr_form (PT_NODE * node)
+{
+  PT_NODE *found, *arg;
+
+  if (node == NULL)
+    {
+      return NULL;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_VALUE:
+      return NULL;
+
+    case PT_EXPR:
+      found = pt_find_not_value_expr_form (node->info.expr.arg1);
+      if (found == NULL)
+	{
+	  found = pt_find_not_value_expr_form (node->info.expr.arg2);
+	}
+      if (found == NULL)
+	{
+	  found = pt_find_not_value_expr_form (node->info.expr.arg3);
+	}
+      return found;
+
+    case PT_FUNCTION:
+      if (!pt_is_expr_wrapped_fcode (node->info.function.function_type))
+	{
+	  return node;
+	}
+      for (arg = node->info.function.arg_list; arg != NULL; arg = arg->next)
+	{
+	  found = pt_find_not_value_expr_form (arg);
+	  if (found != NULL)
+	    {
+	      return found;
+	    }
+	}
+      return NULL;
+
+    default:
+      return node;
+    }
+}
+
+/*
+ * pt_find_legacy_default_function () - the first function of an expression that a legacy DEFAULT evaluates at each
+ *	INSERT (SYS_DATE, UNIX_TIMESTAMP(), USER, UUID and the like); UNIX_TIMESTAMP of an argument is a plain function
+ *	of it
+ *   return: the node, NULL if there is none
+ *   node(in): an untyped expression that pt_find_not_value_expr_form accepts
+ */
+static PT_NODE *
+pt_find_legacy_default_function (PT_NODE * node)
+{
+  PT_NODE *args[3] = { NULL, NULL, NULL };
+  PT_NODE *arg, *found;
+  int i;
+
+  if (node == NULL)
+    {
+      return NULL;
+    }
+
+  if (PT_IS_EXPR_NODE (node) && pt_default_expr_type_from_op (node->info.expr.op) != DB_DEFAULT_NONE
+      && !(node->info.expr.op == PT_UNIX_TIMESTAMP && node->info.expr.arg1 != NULL))
+    {
+      return node;
+    }
+
+  if (node->node_type == PT_EXPR)
+    {
+      args[0] = node->info.expr.arg1;
+      args[1] = node->info.expr.arg2;
+      args[2] = node->info.expr.arg3;
+    }
+  else if (node->node_type == PT_FUNCTION)
+    {
+      args[0] = node->info.function.arg_list;
+    }
+
+  for (i = 0; i < 3; i++)
+    {
+      for (arg = args[i]; arg != NULL; arg = arg->next)
+	{
+	  found = pt_find_legacy_default_function (arg);
+	  if (found != NULL)
+	    {
+	      return found;
+	    }
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * pt_fold_legacy_to_char_format () - fold the format of TO_CHAR over an argument-less legacy pseudo-column written
+ *	without parentheses, as in TO_CHAR (SYS_DATE, 'YY' || 'YY'), so that it is the legacy form, as earlier versions
+ *	took it; a format that does not fold is left as written
+ *   return: NO_ERROR, or an error code (reported)
+ *   parser(in): parser context
+ *   node(in/out): the top-level node of the DEFAULT expression
+ */
+static int
+pt_fold_legacy_to_char_format (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *format;
+
+  if (node == NULL || !PT_IS_EXPR_NODE (node) || node->info.expr.op != PT_TO_CHAR || node->info.expr.paren_type != 0
+      || !pt_is_argless_legacy_pseudo (node->info.expr.arg1))
+    {
+      return NO_ERROR;
+    }
+
+  format = node->info.expr.arg2;
+  if (format == NULL || format->node_type == PT_VALUE || pt_find_not_value_expr_form (format) != NULL
+      || pt_find_legacy_default_function (format) != NULL)
+    {
+      return NO_ERROR;
+    }
+
+  /* typed on a copy, so that a format that does not fold reaches the checks below untyped */
+  format = pt_semantic_type (parser, parser_copy_tree (parser, format), NULL);
+  if (format == NULL || pt_has_error (parser))
+    {
+      parser_free_tree (parser, format);
+      return ER_FAILED;
+    }
+
+  if (format->node_type != PT_VALUE)
+    {
+      parser_free_tree (parser, format);
+      return NO_ERROR;
+    }
+
+  /* stored and shown as the literal: the text of the format could hold a function an expression DEFAULT refuses */
+  format->expr_before_const_folding = NULL;
+  format->info.value.text = NULL;
+  parser_free_tree (parser, node->info.expr.arg2);
+  node->info.expr.arg2 = format;
+  return NO_ERROR;
+}
+
+/*
+ * pt_evaluate_default_once () - evaluate a typed DEFAULT expression that folding left, and put its value in its place
+ *   return: the value node, or NULL on an error (reported)
+ *   parser(in): parser context
+ *   data_default(in/out): the DEFAULT clause
+ *
+ * This is before the execution fetches the statement clock, so an expression that reads the clock has it fetched
+ * here.
+ */
+static PT_NODE *
+pt_evaluate_default_once (PARSER_CONTEXT * parser, PT_NODE * data_default)
+{
+  PT_NODE *default_value = data_default->info.data_default.default_value;
+  PT_NODE *result;
+  DB_VALUE value;
+
+  if ((pt_get_expr_tree_si_requirement (default_value) & PT_SI_SYS_DATETIME) != 0
+      && db_ensure_server_info (parser, SI_SYS_DATETIME) != NO_ERROR)
+    {
+      PT_ERRORc (parser, default_value, er_msg ());
+      return NULL;
+    }
+
+  db_make_null (&value);
+  pt_evaluate_tree (parser, default_value, &value, 1);
+  if (pt_has_error (parser))
+    {
+      PT_ERRORmf (parser, default_value, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
+		  pt_short_print (parser, default_value));
+      db_value_clear (&value);
+      return NULL;
+    }
+
+  result = pt_dbval_to_value (parser, &value);
+  db_value_clear (&value);
+  if (result == NULL)
+    {
+      PT_ERRORm (parser, data_default, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return NULL;
+    }
+
+  parser_free_tree (parser, default_value);
+  data_default->info.data_default.default_value = result;
+  return result;
+}
+
+/*
+ * pt_bind_default_session_variable () - parser_walk_tree post function: replace a session variable read in a
+ *	DEFAULT with its current value
+ *   return: the value node, or node itself if it is not a session variable read or on error
+ *   parser(in): parser context
+ *   node(in): a node of the DEFAULT expression
+ *   arg(in): unused
+ *   continue_walk(in/out): PT_STOP_WALK on error
+ *
+ * A session variable belongs to the session that runs the DDL, so a DEFAULT takes its value when the DDL runs, as
+ * earlier versions stored it.
+ */
+static PT_NODE *
+pt_bind_default_session_variable (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  DB_VALUE *name;
+  DB_VALUE value;
+  PT_NODE *value_node;
+
+  if (node == NULL || node->node_type != PT_EXPR || node->info.expr.op != PT_EVALUATE_VARIABLE)
+    {
+      return node;
+    }
+
+  assert (node->info.expr.arg1 != NULL && node->info.expr.arg1->node_type == PT_VALUE);
+  name = pt_value_to_db (parser, node->info.expr.arg1);
+  if (name == NULL)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  db_make_null (&value);
+  if (db_get_variable (name, &value) != NO_ERROR)
+    {
+      assert (er_errid () != NO_ERROR);
+      PT_ERRORc (parser, node, er_msg ());
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  value_node = pt_dbval_to_value (parser, &value);
+  pr_clear_value (&value);
+  if (value_node == NULL)
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  value_node->line_number = node->line_number;
+  value_node->column_number = node->column_number;
+  value_node->next = node->next;
+  node->next = NULL;
+  parser_free_tree (parser, node);
+
+  return value_node;
+}
+
+/*
  * pt_check_data_default () - checks data_default for semantic errors
  *
  * result	    	 : modified data_default
  * parser(in)	    	 : parser context
  * data_default_list(in) : data default node
+ * owner(in)		 : what the DEFAULT is written for.  The column DEFAULT rules do not apply to a class attribute.
+ *			   A stored procedure parameter follows them.
  */
 static PT_NODE *
-pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
+pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_DEFAULT_OWNER owner)
 {
   PT_NODE *result;
   PT_NODE *default_value;
@@ -4169,6 +4942,13 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
   PT_NODE *data_default;
   PT_NODE *prev;
   bool has_query;
+  PT_VOLATILITY expr_vol;
+  char *edl_text;
+  PT_NODE *unclassified_node;
+  bool column_rules;
+  bool unparenthesized;
+  bool bare_value;
+  int held_do_not_fold;
 
   if (pt_has_error (parser))
     {
@@ -4188,6 +4968,8 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
     {
       save_next = data_default->next;
       data_default->next = NULL;
+      unclassified_node = NULL;
+      held_do_not_fold = -1;
 
       default_value = data_default->info.data_default.default_value;
 
@@ -4210,6 +4992,105 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 	  goto end;
 	}
 
+      /* The column DEFAULT rules -- the bare-expression rule and the Stored DEFAULT Forms classification -- apply
+       * to a column DEFAULT written in the statement: not to a SHARED value or the DEFAULT of a class attribute,
+       * both evaluated once at DDL time, and not to the copy of a stored DEFAULT (CREATE VIEW), which arrives with
+       * its text and volatility set. */
+      expr_vol = data_default->info.data_default.expr_volatility;
+      edl_text = data_default->info.data_default.expr_text;
+      column_rules = (data_default->info.data_default.shared == PT_DEFAULT && owner != PT_DEFAULT_OF_CLASS_ATTRIBUTE
+		      && expr_vol == PT_VOLATILITY_UNSET);
+
+      /* a session variable stands for its value when the DDL runs: bare or in parentheses, it is a literal from
+       * here on */
+      if (column_rules)
+	{
+	  data_default->info.data_default.is_session_variable =
+	    PT_IS_EXPR_NODE_WITH_OPERATOR (default_value, PT_EVALUATE_VARIABLE);
+	  default_value = parser_walk_tree (parser, default_value, NULL, NULL, pt_bind_default_session_variable, NULL);
+	  data_default->info.data_default.default_value = default_value;
+	  if (pt_has_error (parser) || pt_fold_legacy_to_char_format (parser, default_value) != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	}
+
+      /* An expression written without parentheses, other than a legacy DEFAULT function on its own or a signed
+       * numeric literal, stands for its value when the DDL runs, whatever its operators, as earlier versions stored
+       * it: it is folded or evaluated once here, and neither its text nor its volatility is kept.  An expression to
+       * evaluate at each INSERT or call is written in parentheses, and follows the column rules. */
+      unparenthesized = (default_value != NULL && PT_IS_EXPR_NODE (default_value)
+			 && default_value->info.expr.paren_type == 0);
+      bare_value = (column_rules && unparenthesized && !pt_is_bare_legacy_default_form (default_value)
+		    && !pt_is_signed_numeric_literal (default_value));
+      if (bare_value)
+	{
+	  node_ptr = pt_find_not_value_expr_form (default_value);
+	  if (node_ptr != NULL)
+	    {
+	      PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_EXPR_NOT_ALLOWED,
+			  pt_default_expr_unclassified_name (parser, node_ptr));
+	      goto end;
+	    }
+
+	  /* a function a legacy DEFAULT evaluates at each INSERT would be fixed here, as in UUID(1+3) or SYS_DATE + 1:
+	   * refused, as earlier versions did, so that the parentheses say which is meant */
+	  node_ptr = pt_find_legacy_default_function (default_value);
+	  if (node_ptr != NULL)
+	    {
+	      PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_REQUIRES_PARENS,
+			  pt_default_expr_unclassified_name (parser, node_ptr));
+	      goto end;
+	    }
+	  column_rules = false;
+	}
+
+      /* An expression DEFAULT (not a plain literal): every operator and function in it must be allowed in a
+       * DEFAULT, which is decided by code before type checking, where constant folding has not dissolved any of
+       * them into a literal.  Its normalized source text is captured BEFORE folding too, because pt_semantic_type
+       * folds an Immutable expression down to a single literal. */
+      if (column_rules && default_value != NULL
+	  && (PT_IS_EXPR_NODE (default_value) || default_value->node_type == PT_FUNCTION)
+	  && !pt_is_signed_numeric_literal (default_value))
+	{
+	  PT_NODE *not_allowed = pt_find_default_not_allowed (default_value);
+
+	  if (not_allowed != NULL)
+	    {
+	      /* held back or forbidden: rejected alike, so that an unclassified DEFAULT expression does not
+	       * silently freeze to a DDL-time constant */
+	      PT_ERRORmf (parser, not_allowed, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_EXPR_NOT_ALLOWED,
+			  pt_default_expr_unclassified_name (parser, not_allowed));
+	      goto end;
+	    }
+
+	  /* a parameter DEFAULT is shown as it was written: a bare legacy form without the parentheses */
+	  edl_text = pt_default_expr_normalized_text (parser, default_value,
+						      !(owner == PT_DEFAULT_OF_SP_PARAM && unparenthesized));
+
+	  /* the persisted text surfaces through catalog columns declared as
+	   * VARCHAR (DB_MAX_DEFAULT_EXPR_LENGTH); a longer one would be
+	   * silently truncated there, so reject it up front (the same
+	   * policy PL/CSQL applies to its parameter defaults).
+	   * NOTE: catalog_class.c appends " ON UPDATE <expr>" (at most ~28 characters,
+	   * ON UPDATE stays a pseudo-column enum) to the same cell, so a text within
+	   * the limit can still lose that suffix to the catalog truncation. */
+	  if (edl_text != NULL && strlen (edl_text) > DB_MAX_DEFAULT_EXPR_LENGTH)
+	    {
+	      PT_ERRORmf (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC,
+			  MSGCAT_SEMANTIC_SP_PARAM_DEFAULT_STR_TOO_BIG, DB_MAX_DEFAULT_EXPR_LENGTH);
+	      goto end;
+	    }
+
+	  /* the DDL checks the type of the expression against the column, and a folded NULL carries none: hold
+	   * the root back from the folding pass, record its type once typed, then fold it below (a root the
+	   * grammar keeps from folding, such as UUID (), stays so).  Folding never reads the statement clock,
+	   * which is fetched only when the DDL executes: an operator that reads it has no constant operand or is
+	   * kept from folding */
+	  held_do_not_fold = default_value->flag.do_not_fold;
+	  default_value->flag.do_not_fold = 1;
+	}
+
       result = pt_semantic_type (parser, data_default, NULL);
       if (result != NULL)
 	{
@@ -4223,48 +5104,86 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 	      data_default_list = result;
 	    }
 	  data_default = result;
-	  /* pt_semantic_type () may fold the default value into a constant and free the node read above;
-	   * the checks below must walk the value the node holds now, not the freed one. */
+
 	  default_value = data_default->info.data_default.default_value;
+	  if (bare_value && PT_IS_EXPR_NODE (default_value) && default_value->info.expr.op == PT_TO_CHAR)
+	    {
+	      /* TO_CHAR over an argument that did not fold, as in TO_CHAR (DRANDOM ()): refused, as earlier versions
+	       * did, rather than fixed to one value */
+	      node_ptr = (PT_IS_EXPR_NODE (default_value->info.expr.arg1) ? default_value->info.expr.arg1
+			  : PT_IS_EXPR_NODE (default_value->info.expr.arg2) ? default_value->info.expr.arg2 : NULL);
+	      if (node_ptr != NULL)
+		{
+		  PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_REQUIRES_PARENS,
+			      pt_default_expr_unclassified_name (parser, node_ptr));
+		  goto end;
+		}
+	    }
+	  if (bare_value && default_value->node_type != PT_VALUE)
+	    {
+	      /* constant folding left it: evaluate it once */
+	      default_value = pt_evaluate_default_once (parser, data_default);
+	      if (default_value == NULL)
+		{
+		  goto end;
+		}
+	    }
+	  if (held_do_not_fold >= 0)
+	    {
+	      data_default->info.data_default.expr_type = default_value->type_enum;
+	      default_value->flag.do_not_fold = held_do_not_fold;
+	      if (held_do_not_fold == 0)
+		{
+		  default_value = pt_fold_const_node (parser, default_value, NULL);
+		  data_default->info.data_default.default_value = default_value;
+		  if (default_value == NULL || pt_has_error (parser))
+		    {
+		      goto end;
+		    }
+		}
+
+	      /* type checking stamped each node with the volatility of its matched overload.  What survived folding
+	       * decides: a STABLE operator over constant arguments (TO_CHAR (123)) folds to a literal and is kept as
+	       * an Expression-Derived Literal */
+	      expr_vol = pt_get_expr_tree_volatility (default_value, &unclassified_node);
+	      if (expr_vol == PT_VOLATILITY_UNSET)
+		{
+		  /* allowed in a DEFAULT but without a volatility: a classification the completeness gate refuses */
+		  assert (false);
+		  PT_ERRORmf (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC,
+			      MSGCAT_SEMANTIC_DEFAULT_EXPR_NOT_ALLOWED,
+			      pt_default_expr_unclassified_name (parser, unclassified_node != NULL
+								 ? unclassified_node : default_value));
+		  goto end;
+		}
+
+	      if (expr_vol == PT_VOLATILITY_IMMUTABLE && default_value->node_type != PT_VALUE)
+		{
+		  /* folding keeps a CAST the user wrote, a COLLATE included, for its collation and its truncation:
+		   * evaluate the typed expression once instead, as a SELECT of it would */
+		  default_value = pt_evaluate_default_once (parser, data_default);
+		  if (default_value == NULL)
+		    {
+		      goto end;
+		    }
+		}
+	    }
+
+	  /* Record the original text and volatility so storage and DDL execution
+	   * derive the stored forms from them.  An IMMUTABLE expression counts
+	   * only if it actually folded to a single literal (Expression-Derived
+	   * Literal); a residual (STABLE or VOLATILE) keeps its expression. */
+	  if (PT_VOLATILITY_IS_RESIDUAL (expr_vol)
+	      || (expr_vol == PT_VOLATILITY_IMMUTABLE && default_value != NULL && default_value->node_type == PT_VALUE))
+	    {
+	      data_default->info.data_default.expr_text = edl_text;
+	      data_default->info.data_default.expr_volatility = expr_vol;
+	    }
 	}
       else
 	{
 	  /* an error has occurred, skip other checks */
 	  goto end;
-	}
-
-      node_ptr = NULL;
-      (void) parser_walk_tree (parser, default_value, pt_find_default_expression, &node_ptr, NULL, NULL);
-      if (node_ptr != NULL && node_ptr != default_value)
-	{
-	  /* nested default expressions are not supported */
-	  PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_NESTED_EXPR_NOT_ALLOWED,
-		      pt_show_binopcode (node_ptr->info.expr.op));
-	  goto end;
-	}
-
-      if (PT_IS_EXPR_NODE (default_value) && default_value->info.expr.op == PT_TO_CHAR
-	  && PT_IS_EXPR_NODE (default_value->info.expr.arg1))
-	{
-	  int op_type = -1;
-
-	  if (PT_IS_EXPR_NODE (default_value->info.expr.arg2))
-	    {
-	      /* nested expressions in arg2 are not supported */
-	      op_type = default_value->info.expr.arg2->info.expr.op;
-	    }
-	  else if (node_ptr == NULL)
-	    {
-	      /* nested expressions in arg1 are not supported except sys date, time and user. */
-	      op_type = default_value->info.expr.arg1->info.expr.op;
-	    }
-
-	  if (op_type != -1)
-	    {
-	      PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_NESTED_EXPR_NOT_ALLOWED,
-			  pt_show_binopcode ((PT_OP_TYPE) op_type));
-	      goto end;
-	    }
 	}
 
       node_ptr = NULL;
@@ -4287,6 +5206,14 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 		      node_ptr,
 		      MSGCAT_SET_PARSER_SEMANTIC,
 		      MSGCAT_SEMANTIC_DEFAULT_EXPR_NOT_ALLOWED, parser_print_tree (parser, default_value));
+	  goto end;
+	}
+
+      node_ptr = NULL;
+      parser_walk_tree (parser, default_value, pt_find_invalid_uuid_version, &node_ptr, NULL, NULL);
+      if (node_ptr != NULL)
+	{
+	  PT_ERRORm (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UUID_INVALID_ARG);
 	  goto end;
 	}
 
@@ -4451,6 +5378,61 @@ pt_find_method_call (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *co
 }
 
 /*
+ * pt_find_invalid_uuid_version () - search for a UUID call whose version is a numeric literal other than 0, 4 and 7
+ *
+ * result	  : parser tree node
+ * parser(in)	  : parser
+ * tree(in)	  : parser tree node
+ * arg(in/out)	  : the UUID call found
+ * continue_walk  : Continue walk.
+ *
+ * Note: a version computed by an expression is checked when it is evaluated.
+ */
+static PT_NODE *
+pt_find_invalid_uuid_version (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  PT_NODE **uuid = (PT_NODE **) arg;
+  PT_NODE *version;
+  DB_VALUE *literal;
+  DB_VALUE int_version;
+  bool valid;
+
+  if (tree->node_type != PT_EXPR || tree->info.expr.op != PT_UUID || tree->info.expr.arg1 == NULL)
+    {
+      return tree;
+    }
+
+  /* type checking may have wrapped the literal in a cast to INTEGER */
+  version = tree->info.expr.arg1;
+  if (version->node_type == PT_EXPR && version->info.expr.op == PT_CAST && version->info.expr.arg1 != NULL)
+    {
+      version = version->info.expr.arg1;
+    }
+  if (version->node_type != PT_VALUE || !PT_IS_NUMERIC_TYPE (version->type_enum))
+    {
+      return tree;
+    }
+  literal = pt_value_to_db (parser, version);
+  if (literal == NULL)
+    {
+      return tree;
+    }
+
+  db_make_null (&int_version);
+  valid = (tp_value_coerce (literal, &int_version, &tp_Integer_domain) == DOMAIN_COMPATIBLE
+	   && (db_get_int (&int_version) == 0 || db_get_int (&int_version) == 4 || db_get_int (&int_version) == 7));
+  pr_clear_value (&int_version);
+
+  if (!valid)
+    {
+      *uuid = tree;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return tree;
+}
+
+/*
  * pt_find_hierarchical_op () - search for an operator that only a hierarchical query can evaluate
  *
  * result	  : parser tree node
@@ -4497,64 +5479,6 @@ pt_find_query (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue
   return tree;
 }
 
-
-/*
- * pt_find_default_expression () - find a default expression
- *
- * result	  :
- * parser(in)	  :
- * tree(in)	  :
- * arg(in)	  : will point to default expression if any is found
- * continue_walk  :
- */
-static PT_NODE *
-pt_find_default_expression (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
-{
-  PT_NODE **default_expr = (PT_NODE **) arg, *node = NULL;
-
-  if (tree == NULL || !PT_IS_EXPR_NODE (tree))
-    {
-      /* not under this node, but the nodes after it are still searched */
-      *continue_walk = PT_LIST_WALK;
-      return tree;
-    }
-
-  if (tree->info.expr.op == PT_TO_CHAR && tree->info.expr.arg1 != NULL && PT_IS_EXPR_NODE (tree->info.expr.arg1))
-    {
-      /* The correctness of TO_CHAR expression is done a little bit later after obtaining system time. */
-      assert (tree->info.expr.arg2 != NULL);
-      node = tree->info.expr.arg1;
-    }
-  else
-    {
-      node = tree;
-    }
-
-  switch (node->info.expr.op)
-    {
-    case PT_SYS_TIME:
-    case PT_SYS_DATE:
-    case PT_SYS_DATETIME:
-    case PT_SYS_TIMESTAMP:
-    case PT_CURRENT_TIME:
-    case PT_CURRENT_DATE:
-    case PT_CURRENT_TIMESTAMP:
-    case PT_CURRENT_DATETIME:
-    case PT_USER:
-    case PT_CURRENT_USER:
-    case PT_UNIX_TIMESTAMP:
-    case PT_UUID:
-    case PT_SYS_GUID:
-      *default_expr = tree;
-      *continue_walk = PT_STOP_WALK;
-      break;
-
-    default:
-      break;
-    }
-
-  return tree;
-}
 
 /*
  * pt_find_aggregate_function () - check if current expression contains an
@@ -5017,13 +5941,33 @@ pt_check_mutable_attributes (PARSER_CONTEXT * parser, DB_OBJECT * cls, PT_NODE *
 }
 
 /*
+ * pt_ddl_has_host_var () - CBRD-27763: whether a DDL statement has a host variable itself: parser->host_var_count counts
+ *   those of every statement of the text
+ *   return: true if the statement has a host variable
+ *   parser(in): parser context used to derive the statement
+ *   stmt(in): a DDL statement, before any check that may put the value of a host variable in it
+ */
+static bool
+pt_ddl_has_host_var (PARSER_CONTEXT * parser, PT_NODE * stmt)
+{
+  int num_markers = 0;
+
+  if (parser->host_var_count > 0)
+    {
+      (void) parser_walk_tree (parser, stmt, pt_count_input_markers, &num_markers, NULL, NULL);
+    }
+  return num_markers > 0;
+}
+
+/*
  * pt_check_alter () -  semantic check an alter statement
  *   return:  none
  *   parser(in): the parser context used to derive the statement
  *   alter(in): an alter statement
+ *   has_host_var(in): the statement has a host variable (pt_ddl_has_host_var)
  */
 static void
-pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
+pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter, bool has_host_var)
 {
   DB_OBJECT *db, *super;
   PT_ALTER_CODE code;
@@ -5156,7 +6100,8 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 				 alter);
       for (attr = alter->info.alter.alter_clause.attr_mthd.attr_def_list; attr; attr = attr->next)
 	{
-	  attr->info.attr_def.data_default = pt_check_data_default (parser, attr->info.attr_def.data_default);
+	  attr->info.attr_def.data_default =
+	    pt_check_data_default (parser, attr->info.attr_def.data_default, PT_ATTR_DEFAULT_OWNER (attr));
 	}
       break;
 
@@ -5174,8 +6119,11 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      return;
 	    }
 	}
+      attr = alter->info.alter.alter_clause.ch_attr_def.attr_name_list;
       alter->info.alter.alter_clause.ch_attr_def.data_default_list =
-	pt_check_data_default (parser, alter->info.alter.alter_clause.ch_attr_def.data_default_list);
+	pt_check_data_default (parser, alter->info.alter.alter_clause.ch_attr_def.data_default_list,
+			       (attr != NULL && attr->info.name.meta_class == PT_META_ATTR
+				? PT_DEFAULT_OF_CLASS_ATTRIBUTE : PT_DEFAULT_OF_COLUMN));
 
       [[fallthrough]];
 
@@ -5213,7 +6161,8 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	pt_check_attribute_domain (parser, att_def, type, NULL, reuse_oid, alter);
 	for (attr = alter->info.alter.alter_clause.attr_mthd.attr_def_list; attr; attr = attr->next)
 	  {
-	    attr->info.attr_def.data_default = pt_check_data_default (parser, attr->info.attr_def.data_default);
+	    attr->info.attr_def.data_default =
+	      pt_check_data_default (parser, attr->info.attr_def.data_default, PT_ATTR_DEFAULT_OWNER (attr));
 	  }
       }
       break;
@@ -5224,7 +6173,8 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
       pt_check_mutable_attributes (parser, db, alter->info.alter.alter_clause.attr_mthd.attr_def_list);
       for (attr = alter->info.alter.alter_clause.attr_mthd.attr_def_list; attr; attr = attr->next)
 	{
-	  attr->info.attr_def.data_default = pt_check_data_default (parser, attr->info.attr_def.data_default);
+	  attr->info.attr_def.data_default =
+	    pt_check_data_default (parser, attr->info.attr_def.data_default, PT_ATTR_DEFAULT_OWNER (attr));
 	}
       break;
 
@@ -5344,7 +6294,7 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	    }
 	  if (alter->info.alter.alter_clause.partition.info)
 	    {
-	      pt_check_partitions (parser, alter, db);
+	      pt_check_partitions (parser, alter, db, has_host_var);
 	    }
 	}
       else
@@ -5357,7 +6307,7 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	    }
 	  if (code != PT_REMOVE_PARTITION)
 	    {
-	      pt_check_alter_partition (parser, alter, db);
+	      pt_check_alter_partition (parser, alter, db, has_host_var);
 	    }
 	}
       break;
@@ -5388,12 +6338,14 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 		}
 	    }
 
-	  if (pt_validate_query_spec (parser, qry, db, &checked) == NO_ERROR && checked != NULL)
+	  (void) pt_validate_query_spec (parser, qry, db, &checked);
+	  if (checked != NULL)
 	    {
 	      /* the checks can leave another node in place of the query and free the query, as a set operation whose
 	       * operands are all empty folds into one of them: the statement takes that node, as ALTER VIEW ... AS does
 	       * (pt_check_create_view ()). Left with the freed node, do_alter () got no query, so ADD QUERY added none
-	       * and CHANGE QUERY failed (CBRD-28385) */
+	       * and CHANGE QUERY failed (CBRD-28385). On an error too: a check that fails after the fold leaves the
+	       * statement on the node in place, not the freed one (CBRD-28746); the error stays in the parser */
 	      checked->next = save_next;
 	      alter->info.alter.alter_clause.query.query = checked;
 	    }
@@ -5892,6 +6844,15 @@ pt_find_partition_column_count (PT_NODE * expr, PT_NODE ** name_node)
     case PT_EXP:
     case PT_SQRT:
     case PT_TRUNC:
+    case PT_BIT_TO_BFILE:
+    case PT_BFILE_FROM_FILE:
+    case PT_BFILE_LENGTH:
+    case PT_BFILE_TO_BIT:
+    case PT_CHAR_TO_BFILE:
+    case PT_CHAR_TO_CFILE:
+    case PT_CFILE_FROM_FILE:
+    case PT_CFILE_LENGTH:
+    case PT_CFILE_TO_CHAR:
     case PT_BIT_TO_BLOB:
     case PT_BLOB_FROM_FILE:
     case PT_BLOB_LENGTH:
@@ -5901,6 +6862,10 @@ pt_find_partition_column_count (PT_NODE * expr, PT_NODE ** name_node)
     case PT_CLOB_FROM_FILE:
     case PT_CLOB_LENGTH:
     case PT_CLOB_TO_CHAR:
+    case PT_BFILE_TO_BLOB:
+    case PT_BLOB_TO_BFILE:
+    case PT_CFILE_TO_CLOB:
+    case PT_CLOB_TO_CFILE:
     case PT_TYPEOF:
     case PT_INET_ATON:
     case PT_INET_NTOA:
@@ -6164,6 +7129,7 @@ pt_check_partition_values (PARSER_CONTEXT * parser, PT_TYPE_ENUM desired_type, P
  *   parser(in): the parser context used to derive the statement
  *   stmt(in): a create class or alter class statement
  *   dbobj(in):
+ *   has_host_var(in): the statement has a host variable (pt_ddl_has_host_var)
  *
  * Note :
  * check that
@@ -6175,7 +7141,7 @@ pt_check_partition_values (PARSER_CONTEXT * parser, PT_TYPE_ENUM desired_type, P
  */
 
 static void
-pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj)
+pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bool has_host_var)
 {
   PT_NODE *pinfo, *pcol, *attr, *pattr, *parts;
   int name_count, valchk, parts_cnt;
@@ -6211,7 +7177,7 @@ pt_check_partitions (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj)
       return;
     }
 
-  if (0 < parser->host_var_count)
+  if (has_host_var)
     {
       PT_ERRORm (parser, pinfo, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_HOSTVAR_IN_DDL);
       return;
@@ -6749,6 +7715,7 @@ db_value_list_finddel (DB_VALUE_PLIST ** phead, DB_VALUE * val)
  *   parser(in): the parser context used to derive the statement
  *   stmt(in): a alter class statement
  *   dbobj(in):
+ *   has_host_var(in): the statement has a host variable (pt_ddl_has_host_var)
  *
  * Note :
  * check that
@@ -6757,7 +7724,7 @@ db_value_list_finddel (DB_VALUE_PLIST ** phead, DB_VALUE * val)
  */
 
 static void
-pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj)
+pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bool has_host_var)
 {
   PT_NODE *name_list, *part_list;
   PT_NODE *names, *parts, *val, *next_parts;
@@ -6805,7 +7772,7 @@ pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj)
       name_list = NULL;
     }
 
-  if (0 < parser->host_var_count)
+  if (has_host_var)
     {
       PT_ERRORm (parser, stmt, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_HOSTVAR_IN_DDL);
       return;
@@ -7793,6 +8760,11 @@ pt_check_cyclic_reference_in_view_spec (PARSER_CONTEXT * parser, PT_NODE * node,
  *   qry(in): a vclass query specification
  *   attrs(in): the attributes of the vclass
  *   self(in): name of vclass being created/altered
+ *   do_semantic_check(in): run the semantic check of qry first
+ *   reached(out): if not NULL, the node the checks left in place of qry so far, on an error too. The semantic check
+ *		   can leave another node and free qry, as a set operation whose operands are all empty folds into one
+ *		   of them, and a later check can still fail and return NULL: a caller that keeps qry takes this node
+ *		   (CBRD-28746)
  *
  * Note :
  * check that query_spec:
@@ -7803,10 +8775,15 @@ pt_check_cyclic_reference_in_view_spec (PARSER_CONTEXT * parser, PT_NODE * node,
 
 static PT_NODE *
 pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, const char *self,
-			    const bool do_semantic_check)
+			    const bool do_semantic_check, PT_NODE ** reached)
 {
   PT_NODE *columns, *col, *attr;
   int col_count, attr_count;
+
+  if (reached != NULL)
+    {
+      *reached = qry;
+    }
 
   if (!pt_is_query (qry))
     {
@@ -7824,7 +8801,16 @@ pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * at
       qry = pt_semantic_check (parser, qry);
       if (pt_has_error (parser) || qry == NULL)
 	{
+	  /* no node to hand back: the check failed before it left one */
+	  if (reached != NULL)
+	    {
+	      *reached = NULL;
+	    }
 	  return NULL;
+	}
+      if (reached != NULL)
+	{
+	  *reached = qry;
 	}
     }
 
@@ -7848,6 +8834,10 @@ pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * at
   if (pt_has_error (parser) || qry == NULL)
     {
       return NULL;
+    }
+  if (reached != NULL)
+    {
+      *reached = qry;
     }
 
   /* foreach normal/shared attribute and query_spec column do */
@@ -8123,146 +9113,6 @@ pt_type_cast_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE 
 }
 
 /*
- * pt_check_default_vclass_query_spec () -
- *   return: new attrs node including default values
- *   parser(in):
- *   qry(in):
- *   attrs(in):
- *
- * For all those view attributes that don't have implicit default values,
- * copy the default values from the original table
- *
- * NOTE: there are two ways attrs is constructed at this point:
- *  - stmt: create view (attr_list) as select... and the attrs will be created directly from the statement
- *  - stmt: create view as select... and the attrs will be created from the query's select list
- * In both cases, each attribute in attrs will correspond to the column in the select list at the same index
- */
-static PT_NODE *
-pt_check_default_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, PT_NODE * own_attrs)
-{
-  PT_NODE *attr, *col;
-  PT_NODE *columns = pt_get_select_list (parser, qry);
-  PT_NODE *default_data = NULL;
-  PT_NODE *default_value = NULL;
-  PT_NODE *spec, *entity_name;
-  DB_OBJECT *obj;
-  DB_ATTRIBUTE *col_attr;
-  bool is_inherited = (attrs != own_attrs);
-
-  /* Import default value and on update default expr from referenced table
-   * for those attributes in the the view that don't have them. */
-  for (attr = attrs, col = columns; attr && col; attr = attr->next, col = col->next)
-    {
-      if (attr == own_attrs)
-	{
-	  is_inherited = false;
-	}
-      if (attr->info.attr_def.data_default != NULL && attr->info.attr_def.on_update != DB_DEFAULT_NONE)
-	{
-	  /* default values are overwritten */
-	  continue;
-	}
-      if (col->node_type != PT_NAME)
-	{
-	  continue;
-	}
-      if (col->info.name.spec_id == 0)
-	{
-	  continue;
-	}
-
-      spec = (PT_NODE *) col->info.name.spec_id;
-      entity_name = spec->info.spec.entity_name;
-      if (entity_name == NULL || !PT_IS_NAME_NODE (entity_name))
-	{
-	  continue;
-	}
-
-      obj = entity_name->info.name.db_object;
-      if (obj == NULL)
-	{
-	  continue;
-	}
-
-      col_attr = db_get_attribute_force (obj, col->info.name.original);
-      if (col_attr == NULL)
-	{
-	  continue;
-	}
-
-      if (attr->info.attr_def.on_update == DB_DEFAULT_NONE)
-	{
-	  attr->info.attr_def.on_update = col_attr->on_update_default_expr;
-	}
-
-      /* an inherited attribute takes its default from the super view, and its node is not in the statement, which
-       * would never free a default made for it (pt_number_of_attributes ()) */
-      if (attr->info.attr_def.data_default == NULL && !is_inherited)
-	{
-	  if (DB_IS_NULL (&col_attr->default_value.value)
-	      && (col_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE))
-	    {
-	      /* don't create any default node if default value is null unless default expression type is not
-	       * DB_DEFAULT_NONE */
-	      continue;
-	    }
-
-	  if (col_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE)
-	    {
-	      default_value = pt_dbval_to_value (parser, &col_attr->default_value.value);
-	      if (default_value == NULL)
-		{
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-
-	      default_data = parser_new_node (parser, PT_DATA_DEFAULT);
-	      if (default_data == NULL)
-		{
-		  parser_free_tree (parser, default_value);
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-	      default_data->info.data_default.default_value = default_value;
-	      default_data->info.data_default.shared = PT_DEFAULT;
-	      default_data->info.data_default.default_expr_type = DB_DEFAULT_NONE;
-	    }
-	  else
-	    {
-	      default_value =
-		pt_make_default_value_tree_from_default_expr (parser, &col_attr->default_value.default_expr);
-	      if (default_value == NULL)
-		{
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-
-	      default_data = parser_new_node (parser, PT_DATA_DEFAULT);
-	      if (default_data == NULL)
-		{
-		  parser_free_tree (parser, default_value);
-		  PT_ERRORm (parser, qry, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  goto error;
-		}
-
-	      default_data->info.data_default.default_value = default_value;
-	      default_data->info.data_default.shared = PT_DEFAULT;
-	      default_data->info.data_default.default_expr_type =
-		col_attr->default_value.default_expr.default_expr_type;
-	    }
-
-	  attr->info.attr_def.data_default = default_data;
-	}
-    }
-
-  return attrs;
-
-error:
-  parser_free_tree (parser, attrs);
-  return NULL;
-}
-
-/*
  * pt_check_create_view () - do semantic checks on a create vclass statement
  *   or an "ALTER VIEW AS SELECT" statement
  *
@@ -8466,7 +9316,7 @@ pt_check_create_view (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
       crt_qry->next = NULL;
 
-      result_stmt = pt_check_vclass_query_spec (parser, crt_qry, all_attrs, name, false);
+      result_stmt = pt_check_vclass_query_spec (parser, crt_qry, all_attrs, name, false, NULL);
       if (pt_has_error (parser))
 	{
 	  return;
@@ -8477,17 +9327,6 @@ pt_check_create_view (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  return;
 	}
       crt_qry = result_stmt;
-
-      all_attrs = pt_check_default_vclass_query_spec (parser, crt_qry, all_attrs, *attr_def_list_ptr);
-      if (pt_has_error (parser))
-	{
-	  return;
-	}
-      if (all_attrs == NULL)
-	{
-	  PT_ERRORm (parser, stmt, MSGCAT_SET_ERROR, -(ER_GENERIC_ERROR));
-	  return;
-	}
 
       result_stmt = pt_type_cast_vclass_query_spec (parser, crt_qry, all_attrs);
       if (pt_has_error (parser))
@@ -8592,6 +9431,8 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   bool found_tbl_encrypt = false;
   bool found_tbl_replication = false;
   int error = NO_ERROR;
+  /* before the checks below put the values of its host variables in the statement */
+  const bool has_host_var = pt_ddl_has_host_var (parser, node);
 
   entity_type = node->info.create_entity.entity_type;
 
@@ -9022,7 +9863,7 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       if (!pt_has_error (parser) && node->info.create_entity.partition_info)
 	{
-	  pt_check_partitions (parser, node, NULL);
+	  pt_check_partitions (parser, node, NULL, has_host_var);
 	}
     }
   else				/* must be a CREATE VCLASS statement */
@@ -9098,7 +9939,14 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 
   for (attr = node->info.create_entity.attr_def_list; attr; attr = attr->next)
     {
-      attr->info.attr_def.data_default = pt_check_data_default (parser, attr->info.attr_def.data_default);
+      /* a class attribute may be written in the column list */
+      attr->info.attr_def.data_default =
+	pt_check_data_default (parser, attr->info.attr_def.data_default, PT_ATTR_DEFAULT_OWNER (attr));
+    }
+  for (attr = node->info.create_entity.class_attr_def_list; attr; attr = attr->next)
+    {
+      attr->info.attr_def.data_default =
+	pt_check_data_default (parser, attr->info.attr_def.data_default, PT_DEFAULT_OF_CLASS_ATTRIBUTE);
     }
 }
 
@@ -9852,7 +10700,7 @@ pt_get_type_name (PT_TYPE_ENUM type_enum, PT_NODE * data_type)
 }
 
 /*
- * pt_check_default_value_param_for_stored_procedure () - do semantic checks for default value params' invalid form: Out parameter, system expressions, incoercible type
+ * pt_check_default_value_param_for_stored_procedure () - do semantic checks for default value params' invalid form: Out parameter, an expression a DEFAULT may not hold, incoercible type, a type an argument cannot have
  *   return:  none
  *   parser(in): the parser context used to derive the statement
  *   node(in): a statement
@@ -9861,14 +10709,13 @@ static int
 pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * param)
 {
   int error = NO_ERROR;
-  PT_NODE *node_ptr = NULL;
   PT_NODE *default_value_node = NULL;
   PT_NODE *default_value = NULL;
+  PT_NODE *dummy = NULL;
   const char *default_value_print = NULL;
-  DB_VALUE tmp;
 
   default_value_node = param->info.sp_param.default_value =
-    pt_check_data_default (parser, param->info.sp_param.default_value);
+    pt_check_data_default (parser, param->info.sp_param.default_value, PT_DEFAULT_OF_SP_PARAM);
   if (pt_has_error (parser))
     {
       return ER_FAILED;
@@ -9888,38 +10735,51 @@ pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_N
       return ER_FAILED;
     }
 
-  if (default_value->node_type == PT_EXPR && default_value_node->info.data_default.default_expr_type == DB_DEFAULT_NONE)
+  if (PT_IS_RESIDUAL_DEFAULT (default_value_node))
     {
-      db_make_null (&tmp);
-      pt_evaluate_tree (parser, default_value, &tmp, 1);
-      if (pt_has_error (parser))
+      /* evaluated at each call: only its type is checked here, as that of a column DEFAULT is */
+      PT_TYPE_ENUM expr_type = default_value_node->info.data_default.expr_type;
+      DB_TYPE expr_db_type;
+
+      if (expr_type == PT_TYPE_NONE)
 	{
-	  PT_ERRORmf (parser, default_value, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
-		      pt_short_print (parser, default_value));
-	  error = ER_FAILED;
+	  expr_type = default_value->type_enum;
 	}
-      else
+      if (!pt_is_cast_valid (expr_type, param->type_enum))
 	{
-	  parser_free_node (parser, default_value_node->info.data_default.default_value);
-	  default_value_node->info.data_default.default_value = pt_dbval_to_value (parser, &tmp);
+	  PT_ERRORmf2 (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
+		       default_value_node->info.data_default.expr_text,
+		       pt_get_type_name (param->type_enum, param->data_type));
+	  return ER_FAILED;
 	}
-      db_value_clear (&tmp);
+
+      /* its value is passed as the argument a call left out, uncast, so it must be of a type an argument can have */
+      expr_db_type = pt_type_enum_to_db (expr_type);
+      if (expr_db_type != DB_TYPE_NULL && !jsp_is_param_type_supported (expr_db_type))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_NOT_SUPPORTED_ARG_TYPE, 1, pr_type_name (expr_db_type));
+	  PT_ERRORc (parser, default_value, er_msg ());
+	  return ER_FAILED;
+	}
+      return NO_ERROR;
     }
 
-  if (error == NO_ERROR)
+  /* a literal, as written or as the expression folded to it */
+  if (default_value->node_type != PT_VALUE)
     {
-      PT_NODE *dummy = parser_new_node (parser, PT_VALUE);
-      error =
-	pt_coerce_value_for_default_value (parser, default_value, dummy, param->type_enum, param->data_type,
-					   default_value_node->info.data_default.default_expr_type, false);
-      parser_free_node (parser, dummy);
-      if (error != NO_ERROR)
-	{
-	  PT_ERRORmf2 (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC,
-		       (error ==
-			ER_IT_DATA_OVERFLOW) ? MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO : MSGCAT_SEMANTIC_CANT_COERCE_TO,
-		       default_value_print, pt_get_type_name (param->type_enum, param->data_type));
-	}
+      PT_ERRORmf (parser, default_value, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
+		  default_value_print);
+      return ER_FAILED;
+    }
+  dummy = parser_new_node (parser, PT_VALUE);
+  error = pt_coerce_value_for_default_value (parser, default_value, dummy, param->type_enum, param->data_type, false);
+  parser_free_node (parser, dummy);
+  if (error != NO_ERROR)
+    {
+      PT_ERRORmf2 (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC,
+		   (error ==
+		    ER_IT_DATA_OVERFLOW) ? MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO : MSGCAT_SEMANTIC_CANT_COERCE_TO,
+		   default_value_print, pt_get_type_name (param->type_enum, param->data_type));
     }
 
   return error;
@@ -11169,23 +12029,9 @@ pt_semi_anti_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
 }
 
 /*
- * pt_semi_anti_conjunct_info - per-conjunct state for the C1 direct-join-conjunct classifier
+ * pt_semi_anti_conjunct_pre () - classify one ON leaf conjunct: inner ref, nested query, distinct outers, other specs.
  */
-typedef struct pt_semi_anti_conjunct_info PT_SEMI_ANTI_CONJUNCT_INFO;
-struct pt_semi_anti_conjunct_info
-{
-  UINTPTR inner_id;		/* spec id of the semi/anti inner */
-  PT_NODE *from_list;		/* local from-list */
-  bool found_inner;		/* conjunct references the inner spec */
-  bool has_nested;		/* conjunct contains a nested query node */
-  UINTPTR outer_id;		/* first distinct local-outer spec referenced (0 = none) */
-  bool multi_outer;		/* >1 distinct local-outer spec referenced (third table in conjunct) */
-};
-
-/*
- * pt_semi_anti_conjunct_pre () - classify one ON leaf conjunct: inner ref, nested query, distinct outers.
- */
-static PT_NODE *
+PT_NODE *
 pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   PT_SEMI_ANTI_CONJUNCT_INFO *info = (PT_SEMI_ANTI_CONJUNCT_INFO *) arg;
@@ -11197,6 +12043,13 @@ pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
     {
       /* nested query disqualifies a direct join conjunct; skip subtree, keep walking siblings */
       info->has_nested = true;
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  if (node->node_type == PT_DATA_TYPE)
+    {
+      /* the names in a data type are class names, not references */
       *continue_walk = PT_LIST_WALK;
       return node;
     }
@@ -11217,6 +12070,10 @@ pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	    {
 	      info->multi_outer = true;
 	    }
+	}
+      else
+	{
+	  info->found_other = true;
 	}
     }
 
@@ -11253,6 +12110,7 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
   info.has_nested = false;
   info.outer_id = 0;
   info.multi_outer = false;
+  info.found_other = false;
 
   /* inspect only THIS conjunct: detach ->next so the walk cannot spill into sibling conjuncts when a caller
    * passes one element of a CNF list. or_next stays (OR alternatives still seen); no-op for a pre-CNF tree. */
@@ -11339,15 +12197,34 @@ not_permitted:
 }
 
 /*
+ * pt_semi_anti_do_not_fold_pre () - walk helper: set the do_not_fold flag of each expression of an ON condition
+ *      that is not a constant, and mark the ones it sets with semi_anti_do_not_fold.
+ */
+static PT_NODE *
+pt_semi_anti_do_not_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if ((node->node_type == PT_EXPR || node->node_type == PT_FUNCTION) && !node->flag.do_not_fold
+      && !pt_is_const_expr_node (node))
+    {
+      node->flag.do_not_fold = 1;
+      node->flag.semi_anti_do_not_fold = 1;
+    }
+
+  return node;
+}
+
+/*
  * pt_check_semi_anti_join () - enforce v1 SEMI/ANTI JOIN semantic rules:
  *      (1) the ON predicate must reference the outer (left) side;
  *      (2) inner columns may not be referenced outside the join's own ON predicate.
  *   return:  none
  *   parser(in): the parser context
- *   stmt(in): a select, update or delete statement
+ *   stmt(in): a select, update, delete or insert statement
  *
  * Note: an UPDATE or DELETE is turned into a SELECT by pt_to_upd_del_query () only when its XASL is built,
- *       after the semantic check, so the rules are checked on the statement itself.
+ *       after the semantic check, so the rules are checked on the statement itself. Of an INSERT, only the ON
+ *       DUPLICATE KEY UPDATE is checked: pt_bind_names () binds it in the scope of the SELECT's FROM, and the
+ *       SELECT is checked on its own.
  */
 static void
 pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
@@ -11395,6 +12272,16 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
       target_cnt = 1;
       break;
 
+    case PT_INSERT:
+      if (!PT_IS_SELECT (stmt->info.insert.value_clauses->info.node_list.list))
+	{
+	  return;
+	}
+      from = stmt->info.insert.value_clauses->info.node_list.list->info.query.q.select.from;
+      targets[0] = stmt->info.insert.odku_assignments;
+      target_cnt = 1;
+      break;
+
     default:
       return;
     }
@@ -11430,14 +12317,24 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  }
 
 	/* require a direct 2-node inner<->local-outer join conjunct (the only shape the optimizer freeze
-	 * models); reject nested-subquery-only and n>=3-table-only outer refs. */
-	if (spec->info.spec.on_cond == NULL || !info.found_outer
-	    || !pt_semi_anti_has_direct_join_conjunct (parser, spec->info.spec.on_cond, spec->info.spec.id, from))
+	 * models); reject nested-subquery-only and n>=3-table-only outer refs. The SELECT of an INSERT passed this
+	 * before constant folding, which may since have reduced the ON to a constant. */
+	if (stmt->node_type != PT_INSERT
+	    && (spec->info.spec.on_cond == NULL || !info.found_outer
+		|| !pt_semi_anti_has_direct_join_conjunct (parser, spec->info.spec.on_cond, spec->info.spec.id, from)))
 	  {
 	    PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SEMI_ANTI_JOIN_NEEDS_OUTER_PRED);
 	    continue;
 	  }
       }
+
+      /* a create/alter view and a trigger store the query printed after the semantic check, and each use checks (1) on
+       * that text again: keep the ON condition as written (CBRD-28792). a trigger also runs that query, so
+       * pt_compile_trigger_stmt () clears the flags after printing it */
+      if (stmt->flag.do_not_replace_orderby || parser->flag.is_parsing_trigger)
+	{
+	  (void) parser_walk_tree (parser, spec->info.spec.on_cond, pt_semi_anti_do_not_fold_pre, NULL, NULL, NULL);
+	}
 
       /* (2) inner cols allowed only in this join's own ON; scan the statement's clauses, sibling ON and derived tables.
        * both forms stop scanning the inner early -- ANTI survives only when it fetched nothing at all, and
@@ -11833,7 +12730,28 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	    {
 	      break;
 	    }
+
+	  /* inner columns of a SEMI / ANTI JOIN in the SELECT may not be assigned from */
+	  pt_check_semi_anti_join (parser, node);
 	}
+
+      /* Flag streaming LOB source nodes that are the direct value for an internal LOB column before
+       * pt_semantic_type () runs constant folding.  Only these direct INSERT values may produce streaming markers. */
+      if (node != NULL && node->info.insert.value_clauses != NULL)
+	{
+	  PT_NODE *value_clause;
+
+	  for (value_clause = node->info.insert.value_clauses; value_clause != NULL; value_clause = value_clause->next)
+	    {
+	      if (value_clause->info.node_list.list_type == PT_IS_VALUE)
+		{
+		  pt_mark_direct_internal_lob_values (parser, node->info.insert.attr_list,
+						      value_clause->info.node_list.list);
+		}
+	    }
+	}
+      pt_allow_direct_internal_lob_file_dml_prepare (parser, node);
+
       /* semantic check value clause for SELECT and INSERT subclauses */
       if (node)
 	{
@@ -11952,6 +12870,10 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  break;
 	}
 
+      /* WITH INCREMENT FOR of an operand sets the flag after the grammar did it for INCR () */
+      node->flag.is_click_counter |= (node->info.query.q.union_.arg1->flag.is_click_counter
+				      | node->info.query.q.union_.arg2->flag.is_click_counter);
+
       fold_as = pt_check_union_is_foldable (parser, node);
       if (fold_as != STATEMENT_SET_FOLD_NOTHING)
 	{
@@ -12043,6 +12965,25 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
       pt_check_into_clause (parser, node);
 
+      /* CBRD-26782: SELECT DISTINCT on LOB family column is not allowed. */
+      if (node->info.query.all_distinct == PT_DISTINCT)
+	{
+	  PT_NODE *sel_col;
+	  for (sel_col = node->info.query.q.select.list; sel_col != NULL; sel_col = sel_col->next)
+	    {
+	      if (sel_col->flag.is_hidden_column)
+		{
+		  continue;
+		}
+	      if (PT_IS_LOB_FAMILY_TYPE (sel_col->type_enum))
+		{
+		  PT_ERRORmf2 (parser, sel_col, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_1,
+			       "DISTINCT", pt_show_type_enum (sel_col->type_enum));
+		  break;
+		}
+	    }
+	}
+
       pt_check_semi_anti_join (parser, node);
 
       if (node->info.query.q.select.with_increment)
@@ -12074,12 +13015,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 				   NULL, NULL);
 	}
 
-      /* check the order by */
-      if (pt_check_order_by (parser, node) != NO_ERROR)
-	{
-	  break;		/* error */
-	}
-
+      /* check the CONNECT BY before the ORDER BY: for a single-tuple aggregate with LIMIT, pt_check_order_by () moves
+       * the hierarchical clauses into a derived table (mq_rewrite_aggregate_as_derived ()), which this check would
+       * then no longer see */
       if (node->info.query.q.select.connect_by)
 	{
 	  bool has_level_greater, has_level_lesser;
@@ -12105,6 +13043,12 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 		  node->info.query.q.select.check_cycles = CONNECT_BY_CYCLES_IGNORE;
 		}
 	    }
+	}
+
+      /* check the order by */
+      if (pt_check_order_by (parser, node) != NO_ERROR)
+	{
+	  break;		/* error */
 	}
 
       entity = node->info.query.q.select.from;
@@ -12209,6 +13153,23 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
       /* Replace left to right attribute references in assignments before doing semantic check. The type checking phase
        * might have to perform some coercions on the replaced names. */
       node = pt_replace_names_in_update_values (parser, node);
+
+      /* Flag streaming LOB source nodes that are the direct RHS of an assignment to an internal LOB column
+       * before pt_semantic_type () runs constant folding. */
+      if (node != NULL)
+	{
+	  PT_NODE *upd_assign;
+
+	  for (upd_assign = node->info.update.assignment; upd_assign != NULL; upd_assign = upd_assign->next)
+	    {
+	      if (PT_IS_ASSIGN_NODE (upd_assign) && upd_assign->info.expr.arg1 != NULL)
+		{
+		  pt_mark_direct_internal_lob_source (parser, upd_assign->info.expr.arg1->type_enum,
+						      upd_assign->info.expr.arg2);
+		}
+	    }
+	}
+      pt_allow_direct_internal_lob_file_dml_prepare (parser, node);
 
       node = pt_semantic_type (parser, node, info);
 
@@ -12384,6 +13345,7 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 			 "the ENUM's elements are not known here; %s", pt_short_print (parser, ea.assignment));
 	      break;
 	    }
+	  pt_mark_direct_internal_lob_source (parser, t_node->type_enum, ea.rhs);
 	}
       if (pt_has_error (parser))
 	{
@@ -12415,7 +13377,16 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	    {
 	      break;
 	    }
+
+	  /* Flag direct Internal LOB sources in the MERGE INSERT clause before pt_semantic_type () can fold them. */
+	  if (node->info.merge.insert.value_clauses != NULL
+	      && node->info.merge.insert.value_clauses->info.node_list.list_type == PT_IS_VALUE)
+	    {
+	      pt_mark_direct_internal_lob_values (parser, node->info.merge.insert.attr_list,
+						  node->info.merge.insert.value_clauses->info.node_list.list);
+	    }
 	}
+      pt_allow_direct_internal_lob_file_dml_prepare (parser, node);
 
       node = pt_semantic_type (parser, node, info);
 
@@ -14182,6 +15153,7 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
    * taken before name resolution. It is set only on the statement's first check, so the steps it
    * guards run once. */
   PT_NODE *merge_src_from = NULL;
+  bool ddl_has_host_var = false;
 
   assert (parser != NULL);
 
@@ -14439,7 +15411,7 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
     case PT_CREATE_INDEX:
     case PT_ALTER_INDEX:
     case PT_DROP_INDEX:
-      if (parser->host_var_count)
+      if (pt_ddl_has_host_var (parser, node))
 	{
 	  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_HOSTVAR_IN_DDL);
 	}
@@ -14549,6 +15521,11 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 
     case PT_TRUNCATE:
       pt_check_truncate (parser, node);
+      if (parser->flag.is_parsing_static_sql && !pt_has_error (parser))
+	{
+	  /* the text of a static SQL is kept as written (see pt_collect_static_sql_edits ()) */
+	  pt_collect_static_sql_edits (parser, node);
+	}
       break;
 
     case PT_KILL_STMT:
@@ -14581,11 +15558,12 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
       break;
 
     case PT_ALTER:
-      pt_check_alter (parser, node);
+      ddl_has_host_var = pt_ddl_has_host_var (parser, node);
+      pt_check_alter (parser, node, ddl_has_host_var);
 
       if (node->info.alter.code == PT_ADD_ATTR_MTHD || node->info.alter.code == PT_ADD_INDEX_CLAUSE)
 	{
-	  if (parser->host_var_count)
+	  if (ddl_has_host_var)
 	    {
 	      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_HOSTVAR_IN_DDL);
 	      break;
@@ -14957,6 +15935,39 @@ pt_assignment_compatible (PARSER_CONTEXT * parser, PT_NODE * lhs, PT_NODE * rhs)
       if (PT_HAS_COLLATION (lhs->type_enum))
 	{
 	  (void) pt_get_collation_info (lhs, &(sci.coll_infer));
+	}
+
+      if (lhs->type_enum == PT_TYPE_CLOB && rhs->type_enum != PT_TYPE_NULL)
+	{
+	  /* Allow only character string family: CHAR/VARCHAR/NCHAR/VARNCHAR/CLOB */
+	  if (PT_IS_CHAR_STRING_TYPE (rhs->type_enum))
+	    {
+	      /* If already CLOB, keep it. Otherwise wrap with CAST to CLOB. */
+	      if (rhs->type_enum != PT_TYPE_CLOB)
+		{
+		  PT_NODE *cast_dt = lhs->data_type;	/* usually NULL */
+		  rhs = pt_wrap_with_cast_op (parser, rhs, PT_TYPE_CLOB, 0, 0, cast_dt);
+		}
+	      return rhs;
+	    }
+	  /* Not compatible with CLOB */
+	  return NULL;
+	}
+
+      if (lhs->type_enum == PT_TYPE_BLOB && rhs->type_enum != PT_TYPE_NULL)
+	{
+	  /* Allow only binary family: BIT/VARBIT/BLOB */
+	  if (rhs->type_enum == PT_TYPE_BIT || rhs->type_enum == PT_TYPE_VARBIT || rhs->type_enum == PT_TYPE_BLOB)
+	    {
+	      if (rhs->type_enum != PT_TYPE_BLOB)
+		{
+		  PT_NODE *cast_dt = lhs->data_type;	/* usually NULL */
+		  rhs = pt_wrap_with_cast_op (parser, rhs, PT_TYPE_BLOB, 0, 0, cast_dt);
+		}
+	      return rhs;
+	    }
+	  /* Not compatible with BLOB */
+	  return NULL;
 	}
 
       if (pt_is_compatible_without_cast (parser, &sci, rhs, &is_cast_allowed))
@@ -16757,6 +17768,16 @@ pt_check_group_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	    {
 	      continue;
 	    }
+
+	  /* CBRD-26782: GROUP BY on LOB family (BFILE / CFILE / BLOB / CLOB) is not allowed.
+	   * Mirror the top-level ORDER BY gate at semantic_check.c:15729. */
+	  if (PT_IS_LOB_FAMILY_TYPE (r->type_enum))
+	    {
+	      PT_ERRORmf (parser, r, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NO_GROUPBY_ALLOWED,
+			  pt_short_print (parser, r));
+	      continue;
+	    }
+
 	  /*
 	   * If a position is specified on group by clause,
 	   * we should check its range.
@@ -16798,6 +17819,17 @@ pt_check_group_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	    {
 	      t_node->info.sort_spec.expr = parser_copy_tree (parser, referred_node);
 	      parser_free_node (parser, r);
+
+	      /* CBRD-26782: a positional group key (e.g. GROUP BY 1) is resolved
+	       * to a select-list column only here, after the type_enum check
+	       * above. Re-check the resolved column so an ordinal cannot bypass
+	       * the LOB family (BFILE / CFILE / BLOB / CLOB) gate. */
+	      if (PT_IS_LOB_FAMILY_TYPE (referred_node->type_enum))
+		{
+		  PT_ERRORmf (parser, t_node->info.sort_spec.expr, MSGCAT_SET_PARSER_SEMANTIC,
+			      MSGCAT_SEMANTIC_NO_GROUPBY_ALLOWED, pt_short_print (parser, t_node->info.sort_spec.expr));
+		  continue;
+		}
 	    }
 	}
 
@@ -17381,9 +18413,10 @@ pt_has_using_index_clause (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   parser(in): handle to context used to parse the query_specs
  *   s(in): a query_spec in parse_tree form
  *   c(in): a vclass object
- *   checked(out): if not NULL, the query_spec as the checks left it, or NULL on an error. The checks can leave another
- *		   node in its place and free it, as a set operation whose operands are all empty folds into one of them
- *		   (CBRD-28385), so a caller that keeps the query_spec takes this node
+ *   checked(out): if not NULL, the query_spec as the checks left it, on an error too (NULL only when no check ran or
+ *		   none left a node). The checks can leave another node in its place and free it, as a set operation
+ *		   whose operands are all empty folds into one of them (CBRD-28385), so a caller that keeps the query_spec
+ *		   takes this node -- also when a later check fails, or it keeps the freed one (CBRD-28746)
  */
 
 int
@@ -17431,7 +18464,7 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c, PT_
   attrs = pt_get_attributes (parser, c);
 
   /* apply semantic checks to query_spec */
-  s = pt_check_vclass_query_spec (parser, s, attrs, db_get_class_name (c), true);
+  s = pt_check_vclass_query_spec (parser, s, attrs, db_get_class_name (c), true, checked);
   if (pt_has_error (parser))
     {
       pt_report_to_ersys (parser, PT_SEMANTIC);
@@ -17445,6 +18478,11 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c, PT_
       goto error_exit;
     }
 
+  if (checked != NULL)
+    {
+      /* the node the checks left so far: the cast below can fail after the checks above folded the query */
+      *checked = s;
+    }
   s = pt_type_cast_vclass_query_spec (parser, s, attrs);
   if (pt_has_error (parser))
     {
@@ -17810,6 +18848,12 @@ pt_check_defaultf (PARSER_CONTEXT * parser, PT_NODE * node)
 
   arg = node->info.expr.arg1;
 
+  if (arg == NULL && pt_has_error (parser))
+    {
+      /* the error that dropped the argument, as a DEFAULT that does not convert, is already reported */
+      return ER_FAILED;
+    }
+
   /* OIDs don't have default value */
   if (arg == NULL || arg->node_type != PT_NAME || arg->info.name.meta_class == PT_OID_ATTR
       || !PT_NAME_INFO_IS_FLAGED (arg, PT_NAME_DEFAULTF_ACCEPTS))
@@ -18015,7 +19059,7 @@ pt_check_group_concat_order_by (PARSER_CONTEXT * parser, PT_NODE * func)
 	  continue;
 	}
 
-      if (PT_IS_LOB_TYPE (r->type_enum))
+      if (PT_IS_LOB_FAMILY_TYPE (r->type_enum))
 	{
 	  PT_ERRORmf (parser, r, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NO_ORDERBY_ALLOWED,
 		      pt_short_print (parser, r));
@@ -18239,7 +19283,7 @@ pt_check_cume_dist_percent_rank_order_by (PARSER_CONTEXT * parser, PT_NODE * fun
       /* check order by */
       order_expr = order->info.sort_spec.expr;
       if (order->node_type != PT_SORT_SPEC || (order_expr->node_type != PT_NAME && order_expr->node_type != PT_VALUE)
-	  || PT_IS_LOB_TYPE (order_expr->type_enum))
+	  || PT_IS_LOB_FAMILY_TYPE (order_expr->type_enum))
 	{
 	  PT_ERRORmf (parser, func, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INVALID_FUNCTION_ORDERBY, func_name);
 	  goto error_exit;
@@ -19259,6 +20303,10 @@ pt_check_filter_index_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *a
 	case PT_DEFAULTF:
 	case PT_LIKE_LOWER_BOUND:
 	case PT_LIKE_UPPER_BOUND:
+	case PT_BFILE_LENGTH:
+	case PT_BFILE_TO_BIT:
+	case PT_CFILE_LENGTH:
+	case PT_CFILE_TO_CHAR:
 	case PT_BLOB_LENGTH:
 	case PT_BLOB_TO_BIT:
 	case PT_CLOB_LENGTH:
@@ -19595,6 +20643,7 @@ pt_check_odku_assignments (PARSER_CONTEXT * parser, PT_NODE * insert)
 	  PT_INTERNAL_ERROR (parser, "semantic");
 	  return NULL;
 	}
+      pt_mark_direct_internal_lob_source (parser, lhs->type_enum, assignment->info.expr.arg2);
       if (lhs->info.name.spec_id != spec->info.spec.id)
 	{
 	  PT_ERRORm (parser, lhs, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_ILLEGAL_LHS);
@@ -20197,9 +21246,10 @@ pt_try_set_subquery_distinct (PARSER_CONTEXT * parser, PT_NODE * query)
  *   return: void
  *   node(in): the query, or one of its operands
  *
- * Note: called for the statement when it is compiled (db_compile_statement_local (), CBRD-28385) and again on the copy
- *	 that is typed with its bound values (db_execute_and_keep_statement_local ()): a statement left as a value is
- *	 not a query, and nothing executes it. It does not go into a SELECT, so the set operations of its subqueries
+ * Note: called for the statement when it is compiled (db_compile_statement_local (), CBRD-28385), for the statement
+ *	 of a trigger action (pt_compile_trigger_stmt (), CBRD-29057) and again on the copy that is typed with its
+ *	 bound values (db_execute_and_keep_statement_local ()): a statement left as a value is not a query, and
+ *	 nothing executes it. It does not go into a SELECT, so the set operations of its subqueries
  *	 and derived tables are not marked; neither are those of a view (pt_mark_view_query_stay_queries ()).
  *
  * Note: the operands of the statement's set operations are PT_IS_UNION_QUERY (mq_set_union_query ()), so typing does
@@ -20247,6 +21297,73 @@ pt_mark_view_query_stay_queries (PARSER_CONTEXT * parser, PT_NODE * query)
     }
 
   pt_mark_set_operations_stay_queries (query);
+}
+
+/*
+ * pt_mark_statement_stay_queries () - mark the queries of a statement that stay queries: the statement itself, or the
+ *				       query it takes its rows or columns from
+ *   return: void
+ *   parser(in): parser context
+ *   statement(in): the statement, or the statement a trigger action executes
+ *
+ * Note: INSERT ... SELECT (and REPLACE) takes its rows from its query, and CREATE TABLE ... AS SELECT, CREATE VIEW and
+ *	 ALTER VIEW (AS, ADD QUERY, CHANGE QUERY) take their columns from theirs. A set operation there whose operands
+ *	 are all empty from constant conditions folded into a value, which has no column: the INSERT failed on the
+ *	 number of its columns, CREATE TABLE with no error message and the view with an internal error (CBRD-28385).
+ *	 Marked, it folds into one of its empty operands, as a SELECT with a false WHERE stays a query there. A view
+ *	 marks its query when it is read as well (pt_mark_view_query_stay_queries ()), and a trigger marks the INSERT
+ *	 of its action when the action is compiled (pt_compile_trigger_stmt (), CBRD-29057).
+ */
+void
+pt_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *query;
+
+  if (statement == NULL)
+    {
+      return;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_INSERT:
+      if (statement->info.insert.value_clauses != NULL
+	  && statement->info.insert.value_clauses->info.node_list.list_type == PT_IS_SUBQUERY)
+	{
+	  pt_mark_set_operations_stay_queries (statement->info.insert.value_clauses->info.node_list.list);
+	}
+      break;
+
+    case PT_CREATE_ENTITY:
+      pt_mark_set_operations_stay_queries (statement->info.create_entity.create_select);
+      for (query = statement->info.create_entity.as_query_list; query != NULL; query = query->next)
+	{
+	  if (statement->info.create_entity.entity_type == PT_VCLASS)
+	    {
+	      pt_mark_view_query_stay_queries (parser, query);
+	    }
+	  else
+	    {
+	      pt_mark_set_operations_stay_queries (query);
+	    }
+	}
+      break;
+
+    case PT_ALTER:
+      if (statement->info.alter.code == PT_RESET_QUERY || statement->info.alter.code == PT_ADD_QUERY
+	  || statement->info.alter.code == PT_MODIFY_QUERY)
+	{
+	  for (query = statement->info.alter.alter_clause.query.query; query != NULL; query = query->next)
+	    {
+	      pt_mark_view_query_stay_queries (parser, query);
+	    }
+	}
+      break;
+
+    default:
+      pt_mark_set_operations_stay_queries (statement);
+      break;
+    }
 }
 
 /*
