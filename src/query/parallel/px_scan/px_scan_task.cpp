@@ -1026,7 +1026,7 @@ namespace parallel_scan
 	    if (m_xasl->scan_ptr->nl_batch == NULL)
 	      {
 		/* the following scan may keep this worker's rows and join them a batch at a time */
-		qexec_nl_batch_arm_worker (&thread_ref, m_xasl);
+		qexec_nl_batch_arm_worker (&thread_ref, m_xasl, m_xasl_state);
 	      }
 
 	    /* handle the scan procedure */

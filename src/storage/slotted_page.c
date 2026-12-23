@@ -1377,7 +1377,7 @@ spage_compact (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 {
   SPAGE_HEADER *page_header_p;
   SPAGE_SLOT *slot_p;
-  SPAGE_SLOT **slot_array = NULL;
+  SPAGE_SLOT *slot_array[IO_MAX_PAGE_SIZE / sizeof (SPAGE_SLOT)];
   int to_offset;
   int i, j;
   PAGE_TYPE ptype;
@@ -1392,14 +1392,6 @@ spage_compact (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 
   if (page_header_p->num_records > 0)
     {
-      slot_array = (SPAGE_SLOT **) calloc ((unsigned int) (page_header_p->num_slots), sizeof (SPAGE_SLOT *));
-      if (slot_array == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  (page_header_p->num_slots) * sizeof (SPAGE_SLOT *));
-	  return ER_FAILED;
-	}
-
       /* Create an array of sorted offsets... actually pointers to slots */
 
       slot_p = spage_find_slot (page_p, page_header_p, 0, false);
@@ -1426,8 +1418,6 @@ spage_compact (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 		  fileio_get_volume_label (vpid.volid, PEEK), j, page_header_p->num_records);
 
 	  assert (false);
-
-	  free_and_init (slot_array);
 
 	  /* will exit here */
 	  logpb_fatal_error_exit_immediately_wo_flush (NULL, ARG_FILE_LINE, "spage_compact");
@@ -1463,7 +1453,6 @@ spage_compact (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 	      to_offset += slot_array[i]->record_length;
 	    }
 	}
-      free_and_init (slot_array);
     }
   else
     {

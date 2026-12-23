@@ -131,6 +131,33 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
 }
 
 /*
+ * stx_grow_visited_ptrs () - a larger array of visited pointers, with what the old one holds; free with a size of 0
+ *   return: the array, or NULL (the old one then stays as it is)
+ *
+ * Note: the arrays live as long as the unpacking of one stream does. They are not on the current private heap, which
+ *       is the arena of a cached plan here: it would keep them for the life of the plan.
+ */
+static STX_VISITED_PTR *
+stx_grow_visited_ptrs (THREAD_ENTRY *thread_p, STX_VISITED_PTR *old_ptrs, int count)
+{
+#if defined (SERVER_MODE)
+  if (count == 0)
+    {
+      (void) rtmem_free (thread_p->own_heap_id, old_ptrs);
+      return NULL;
+    }
+  return (STX_VISITED_PTR *) rtmem_realloc (thread_p->own_heap_id, old_ptrs, sizeof (STX_VISITED_PTR) * count);
+#else /* SERVER_MODE */
+  if (count == 0)
+    {
+      free (old_ptrs);
+      return NULL;
+    }
+  return (STX_VISITED_PTR *) realloc (old_ptrs, sizeof (STX_VISITED_PTR) * count);
+#endif /* SERVER_MODE */
+}
+
+/*
  * stx_mark_struct_visited () -
  *   return: if successful, return NO_ERROR, otherwise
  *           ER_FAILED and error code is set to xasl_errcode
@@ -150,24 +177,18 @@ stx_mark_struct_visited (THREAD_ENTRY *thread_p, const void *ptr, void *str)
   block_no = xasl_stream_get_ptr_block (ptr);
   new_lwm = xasl_unpack_info->ptr_lwm[block_no];
 
-  if (xasl_unpack_info->ptr_max[block_no] == 0)
+  if (xasl_unpack_info->ptr_max[block_no] <= new_lwm)
     {
-      xasl_unpack_info->ptr_max[block_no] = START_PTR_PER_BLOCK;
-      xasl_unpack_info->ptr_blocks[block_no] =
-	      (STX_VISITED_PTR *) malloc (sizeof (STX_VISITED_PTR) * xasl_unpack_info->ptr_max[block_no]);
-    }
-  else if (xasl_unpack_info->ptr_max[block_no] <= new_lwm)
-    {
-      xasl_unpack_info->ptr_max[block_no] *= 2;
-      xasl_unpack_info->ptr_blocks[block_no] =
-	      (STX_VISITED_PTR *) realloc (xasl_unpack_info->ptr_blocks[block_no],
-					   sizeof (STX_VISITED_PTR) * xasl_unpack_info->ptr_max[block_no]);
-    }
+      const int new_max = MAX ((int) START_PTR_PER_BLOCK, xasl_unpack_info->ptr_max[block_no] * 2);
+      STX_VISITED_PTR *new_ptrs = stx_grow_visited_ptrs (thread_p, xasl_unpack_info->ptr_blocks[block_no], new_max);
 
-  if (xasl_unpack_info->ptr_blocks[block_no] == (STX_VISITED_PTR *) NULL)
-    {
-      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
-      return ER_FAILED;
+      if (new_ptrs == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return ER_FAILED;
+	}
+      xasl_unpack_info->ptr_blocks[block_no] = new_ptrs;
+      xasl_unpack_info->ptr_max[block_no] = new_max;
     }
 
   xasl_unpack_info->ptr_blocks[block_no][new_lwm].ptr = ptr;
@@ -228,7 +249,7 @@ stx_free_visited_ptrs (THREAD_ENTRY *thread_p)
     {
       if (xasl_unpack_info->ptr_blocks[i])
 	{
-	  free_and_init (xasl_unpack_info->ptr_blocks[i]);
+	  xasl_unpack_info->ptr_blocks[i] = stx_grow_visited_ptrs (thread_p, xasl_unpack_info->ptr_blocks[i], 0);
 	}
     }
   memset (xasl_unpack_info->ptr_lwm, 0x00, sizeof (xasl_unpack_info->ptr_lwm));

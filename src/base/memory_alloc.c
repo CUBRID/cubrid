@@ -256,13 +256,13 @@ db_align_to (int n, int alignment)
 }
 
 /*
- * ostk_parent_alloc () - allocate from the heap an obstack heap takes its chunks from
+ * db_heap_alloc () - allocate from a given heap
  *   return: allocated memory pointer, or NULL with the error set
  *   parent_heap_id(in): 0 for malloc
  *   size(in):
  */
-static void *
-ostk_parent_alloc (HL_HEAPID parent_heap_id, size_t size)
+void *
+db_heap_alloc (HL_HEAPID parent_heap_id, size_t size)
 {
 #if defined (CS_MODE)
   void *ptr = malloc (size);
@@ -277,13 +277,13 @@ ostk_parent_alloc (HL_HEAPID parent_heap_id, size_t size)
 }
 
 /*
- * ostk_parent_free () - free what ostk_parent_alloc () returned
+ * db_heap_free () - free what db_heap_alloc () returned
  *   return:
  *   parent_heap_id(in):
  *   ptr(in):
  */
-static void
-ostk_parent_free (HL_HEAPID parent_heap_id, void *ptr)
+void
+db_heap_free (HL_HEAPID parent_heap_id, void *ptr)
 {
 #if defined (CS_MODE)
   free (ptr);
@@ -302,7 +302,7 @@ ostk_parent_free (HL_HEAPID parent_heap_id, void *ptr)
 static HL_HEAPID
 ostk_create (HL_HEAPID parent_heap_id, int chunk_size, int max_chunk_size)
 {
-  OSTK_HEAP *heap = (OSTK_HEAP *) ostk_parent_alloc (parent_heap_id, sizeof (OSTK_HEAP));
+  OSTK_HEAP *heap = (OSTK_HEAP *) db_heap_alloc (parent_heap_id, sizeof (OSTK_HEAP));
   if (heap == NULL)
     {
       return 0;
@@ -315,15 +315,14 @@ ostk_create (HL_HEAPID parent_heap_id, int chunk_size, int max_chunk_size)
 }
 
 /*
- * db_create_ostk_heap () - create an obstack heap on the private heap of the caller
- *   return: memory heap identifier
- *   chunk_size(in):
+ * db_get_request_heap () - the private heap of the caller, for db_heap_alloc ()
+ *   return: memory heap identifier; 0, which is malloc, when it has none and under a query context or an arena, whose
+ *           lifetime the caller does not follow
  *
- * Note: Only the calling thread may use it, and not after its private heap is cleared. Without a private heap the
- *       chunks come from malloc; so they do under a query context or an arena, whose lifetime the caller does not follow.
+ * Note: Only the calling thread may use what it gives, and not after the heap is cleared at the end of the request.
  */
 HL_HEAPID
-db_create_ostk_heap (int chunk_size)
+db_get_request_heap (void)
 {
   HL_HEAPID parent_heap_id = 0;
 
@@ -338,10 +337,20 @@ db_create_ostk_heap (int chunk_size)
 #elif defined (SA_MODE)
   parent_heap_id = db_on_server ? private_heap_id : 0;
 #endif /* SA_MODE */
-  return ostk_create (parent_heap_id, chunk_size, 0);
+  return parent_heap_id;
 }
 
-#if !defined (CS_MODE)
+/*
+ * db_create_ostk_heap () - create an obstack heap on the heap db_get_request_heap () gives
+ *   return: memory heap identifier
+ *   chunk_size(in):
+ */
+HL_HEAPID
+db_create_ostk_heap (int chunk_size)
+{
+  return ostk_create (db_get_request_heap (), chunk_size, 0);
+}
+
 /*
  * db_create_child_ostk_heap () - create an obstack heap on a given heap, with chunks that grow
  *   return: memory heap identifier
@@ -357,7 +366,6 @@ db_create_child_ostk_heap (HL_HEAPID parent_heap_id, int chunk_size, int max_chu
 {
   return ostk_create (parent_heap_id, chunk_size, max_chunk_size);
 }
-#endif /* !CS_MODE */
 
 /*
  * db_create_global_ostk_heap () - create an obstack heap whose chunks come from malloc
@@ -391,9 +399,9 @@ db_destroy_ostk_heap (HL_HEAPID heap_id)
   for (chunk = heap->top; chunk != NULL; chunk = prev)
     {
       prev = chunk->prev;
-      ostk_parent_free (heap->parent_heap_id, chunk);
+      db_heap_free (heap->parent_heap_id, chunk);
     }
-  ostk_parent_free (heap->parent_heap_id, heap);
+  db_heap_free (heap->parent_heap_id, heap);
 }
 
 /*
@@ -426,7 +434,7 @@ db_ostk_alloc (HL_HEAPID heap_id, size_t size)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 	  return NULL;
 	}
-      chunk = (OSTK_CHUNK *) ostk_parent_alloc (heap->parent_heap_id, header_size + data_size);
+      chunk = (OSTK_CHUNK *) db_heap_alloc (heap->parent_heap_id, header_size + data_size);
       if (chunk == NULL)
 	{
 	  return NULL;

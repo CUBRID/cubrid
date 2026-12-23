@@ -218,11 +218,12 @@ extern int db_alignment (int);
  */
 extern int db_align_to (int n, int alignment);
 
+extern HL_HEAPID db_get_request_heap (void);
+extern void *db_heap_alloc (HL_HEAPID heap_id, size_t size);
+extern void db_heap_free (HL_HEAPID heap_id, void *ptr);
 extern HL_HEAPID db_create_ostk_heap (int chunk_size);
 extern HL_HEAPID db_create_global_ostk_heap (int chunk_size);
-#if !defined (CS_MODE)
 extern HL_HEAPID db_create_child_ostk_heap (HL_HEAPID parent_heap_id, int chunk_size, int max_chunk_size);
-#endif /* !CS_MODE */
 extern void db_destroy_ostk_heap (HL_HEAPID heap_id);
 
 extern void *db_ostk_alloc (HL_HEAPID heap_id, size_t size);

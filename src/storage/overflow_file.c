@@ -122,7 +122,7 @@ overflow_insert (THREAD_ENTRY * thread_p, const VFID * ovf_vfid, VPID * ovf_vpid
 
   if (npages > OVERFLOW_ALLOCVPID_ARRAY_SIZE)
     {
-      vpids = (VPID *) malloc ((npages + 1) * sizeof (VPID));
+      vpids = (VPID *) db_private_alloc (thread_p, (npages + 1) * sizeof (VPID));
       if (vpids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (npages + 1) * sizeof (VPID));
@@ -247,7 +247,7 @@ overflow_insert (THREAD_ENTRY * thread_p, const VFID * ovf_vfid, VPID * ovf_vpid
 
   if (vpids != vpids_buffer)
     {
-      free_and_init (vpids);
+      db_private_free_and_init (thread_p, vpids);
     }
   return NO_ERROR;
 
@@ -260,7 +260,7 @@ exit_on_error:
 
   if (vpids != vpids_buffer)
     {
-      free_and_init (vpids);
+      db_private_free_and_init (thread_p, vpids);
     }
   return error_code;
 }

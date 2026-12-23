@@ -37,15 +37,79 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <new>
 #include <random>
 #include <utility>
 #include <vector>
+
+#if !defined (WINDOWS)
+#include <sys/mman.h>
+#endif
 
 namespace cubsampling
 {
   /* default RNG seed: fixed so that statistics collection is reproducible for the
    * same input, mirroring the existing heap sampling scan (ftab_set.cpp). */
   constexpr std::uint64_t RESERVOIR_DEFAULT_SEED = 0x9E3779B97F4A7C15ULL;
+
+  /* A sample is filled by a scan worker and freed by another thread. Taken from malloc it would stay in the arena of the
+   * worker after the collection, so a large one is mapped from the system and unmapped when it is freed. */
+  template <typename T>
+  class mapped_allocator
+  {
+    public:
+      typedef T value_type;
+
+      mapped_allocator () noexcept = default;
+      template <typename U>
+      mapped_allocator (const mapped_allocator<U> &) noexcept
+      {
+      }
+
+      T *allocate (std::size_t n)
+      {
+#if !defined (WINDOWS)
+	if (n >= MAPPED_BYTES / sizeof (T))
+	  {
+	    void *p = mmap (NULL, n * sizeof (T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	    if (p == MAP_FAILED)
+	      {
+		throw std::bad_alloc ();
+	      }
+	    return static_cast<T *> (p);
+	  }
+#endif
+	return std::allocator<T> ().allocate (n);
+      }
+
+      void deallocate (T *p, std::size_t n) noexcept
+      {
+#if !defined (WINDOWS)
+	if (n >= MAPPED_BYTES / sizeof (T))
+	  {
+	    (void) munmap (p, n * sizeof (T));
+	    return;
+	  }
+#endif
+	std::allocator<T> ().deallocate (p, n);
+      }
+
+    private:
+      static constexpr std::size_t MAPPED_BYTES = 64 * 1024;
+  };
+  template <typename T, typename U>
+  inline bool operator== (const mapped_allocator<T> &, const mapped_allocator<U> &) noexcept
+  {
+    return true;
+  }
+  template <typename T, typename U>
+  inline bool operator!= (const mapped_allocator<T> &, const mapped_allocator<U> &) noexcept
+  {
+    return false;
+  }
+  template <typename T>
+  using sample_vector = std::vector<T, mapped_allocator<T>>;
 
   class reservoir_selector
   {
@@ -249,12 +313,12 @@ namespace cubsampling
 	  }
       }
 
-      const std::vector<T> &samples () const
+      const sample_vector<T> &samples () const
       {
 	return m_reservoir;
       }
 
-      std::vector<T> &samples ()
+      sample_vector<T> &samples ()
       {
 	return m_reservoir;
       }
@@ -277,7 +341,7 @@ namespace cubsampling
 
     private:
       reservoir_selector m_selector;
-      std::vector<T> m_reservoir;
+      sample_vector<T> m_reservoir;
   };
 
   /*
@@ -296,13 +360,13 @@ namespace cubsampling
    *   Deterministic for a given seed. part_samples is consumed (items are moved out).
    */
   template <typename T>
-  std::vector<T>
-  merge_partition_samples (std::vector<std::vector<T>> &part_samples,
+  sample_vector<T>
+  merge_partition_samples (std::vector<sample_vector<T>> &part_samples,
 			   const std::vector<std::uint64_t> &part_seen,
 			   std::size_t capacity,
 			   std::uint64_t seed = RESERVOIR_DEFAULT_SEED)
   {
-    std::vector<T> out;
+    sample_vector<T> out;
     const std::size_t m = part_samples.size ();
     if (m == 0 || capacity == 0)
       {
@@ -370,7 +434,7 @@ namespace cubsampling
     out.reserve (assigned);
     for (std::size_t p = 0; p < m; p++)
       {
-	std::vector<T> &s = part_samples[p];
+	sample_vector<T> &s = part_samples[p];
 	const std::size_t k = take[p];
 	/* partial Fisher-Yates: select k items into [0, k) then move them out */
 	for (std::size_t i = 0; i < k; i++)

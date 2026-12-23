@@ -232,8 +232,8 @@ sq_cache_initialize (XASL_NODE * xasl)
       return ER_FAILED;
     }
 
-  /* The keys and the values are on the private heap, counted there. The area counts the hash table, which malloc gives. */
-  grant_bytes = workmem_area_acquire (&xasl->sq_cache->wm_area, false, false, 0, (size_t) max_subquery_cache_size, acc);
+  /* The keys, the values and the hash table are on the private heap, counted there. */
+  grant_bytes = workmem_area_acquire (&xasl->sq_cache->wm_area, true, false, 0, (size_t) max_subquery_cache_size, acc);
   sq_hm_entries = (int) (grant_bytes / SQ_CACHE_EXPECTED_ENTRY_SIZE);
   if (sq_hm_entries < 1)
     {
@@ -249,13 +249,13 @@ sq_cache_initialize (XASL_NODE * xasl)
     }
   xasl->sq_cache->must_clear = false;
 
-  SQ_CACHE_HT (xasl) = mht_create ("sq_cache", sq_hm_entries, sq_hash_func, sq_cmp_func);
+  SQ_CACHE_HT (xasl) = mht_create_private ("sq_cache", sq_hm_entries, sq_hash_func, sq_cmp_func);
   if (!SQ_CACHE_HT (xasl))
     {
       db_destroy_ostk_heap (xasl->sq_cache->entry_heap);
       xasl->sq_cache->entry_heap = 0;
       workmem_area_release (&xasl->sq_cache->wm_area);
-      return ER_FAILED;
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   SQ_CACHE_ENABLED (xasl) = true;
   SQ_CACHE_SIZE_MAX (xasl) = (UINT64) grant_bytes;
@@ -288,12 +288,14 @@ sq_put (THREAD_ENTRY * thread_p, XASL_NODE * xasl, REGU_VARIABLE * regu_var)
   SQ_ENTRY *entry;
   DB_VALUE *values;
   UINT64 new_entry_size;
+  void *kept;
+  int error;
   int i;
 
-  if (!SQ_CACHE_HT (xasl) && sq_cache_initialize (xasl) == ER_FAILED)
+  if (!SQ_CACHE_HT (xasl) && (error = sq_cache_initialize (xasl)) != NO_ERROR)
     {
       XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
-      return NO_ERROR;
+      return (error == ER_OUT_OF_VIRTUAL_MEMORY) ? error : NO_ERROR;
     }
 
   entry = (SQ_ENTRY *) db_ostk_alloc (sq_cache->entry_heap, offsetof (SQ_ENTRY, key_values) + sizeof (DB_VALUE *) * n
@@ -351,10 +353,11 @@ sq_put (THREAD_ENTRY * thread_p, XASL_NODE * xasl, REGU_VARIABLE * regu_var)
       return NO_ERROR;
     }
 
-  if (mht_put_if_not_exists (SQ_CACHE_HT (xasl), &entry->key, &entry->val) != &entry->val)
+  kept = (void *) mht_put_if_not_exists (SQ_CACHE_HT (xasl), &entry->key, &entry->val);
+  if (kept != &entry->val)
     {
       (void) sq_clear_entry (&entry->key, &entry->val, NULL);
-      return NO_ERROR;
+      return (kept == NULL) ? ER_OUT_OF_VIRTUAL_MEMORY : NO_ERROR;
     }
 
   SQ_CACHE_SIZE (xasl) += new_entry_size;
@@ -403,10 +406,11 @@ sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
 
   if (!SQ_CACHE_HT (xasl))
     {
-      if (sq_cache_initialize (xasl) == ER_FAILED)
+      int init_error = sq_cache_initialize (xasl);
+      if (init_error != NO_ERROR)
 	{
 	  XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
-	  return NO_ERROR;
+	  return (init_error == ER_OUT_OF_VIRTUAL_MEMORY) ? init_error : NO_ERROR;
 	}
       SQ_CACHE_MISS (xasl)++;
       return NO_ERROR;

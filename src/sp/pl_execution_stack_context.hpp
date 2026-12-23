@@ -36,6 +36,7 @@
 #include "query_list.h"
 #include "query_executor.h"
 #include "mem_block.hpp"
+#include "memory_alloc.h"
 #include "packer.hpp"
 
 #if defined (SERVER_MODE)
@@ -61,6 +62,25 @@ namespace cubpl
 
   class execution_stack
   {
+    public:
+      /* on the private heap: the frame that opened the stack closes it, on the same thread */
+      static void *operator new (std::size_t size) noexcept
+      {
+	return db_private_alloc (NULL, size);
+      }
+      static void *operator new (std::size_t size, const char *, int) noexcept
+      {
+	return db_private_alloc (NULL, size);
+      }
+      static void operator delete (void *ptr) noexcept
+      {
+	db_private_free (NULL, ptr);
+      }
+      static void operator delete (void *ptr, const char *, int) noexcept
+      {
+	db_private_free (NULL, ptr);
+      }
+
     protected:
       PL_STACK_ID m_id;
       TRANID m_tid;

@@ -4654,10 +4654,11 @@ qfile_sort_carry_add_sample (SORTKEY_INFO * key_info_p, const char *sort_rec, in
 
   if (sample == NULL)
     {
-      sample = (QFILE_SORT_CARRY_SAMPLE *) malloc (sizeof (QFILE_SORT_CARRY_SAMPLE));
+      sample = (QFILE_SORT_CARRY_SAMPLE *) db_private_alloc (NULL, sizeof (QFILE_SORT_CARRY_SAMPLE));
       if (sample == NULL)
 	{
 	  /* not worth an error: keep sorting by position */
+	  er_clear ();
 	  key_info_p->carry_tuple = SORT_CARRY_NO;
 	  return;
 	}
@@ -4746,18 +4747,19 @@ qfile_sort_carry_decide (SORTKEY_INFO * key_info_p)
 	 (double) sample->carry_bytes / n ? SORT_CARRY_YES : SORT_CARRY_NO);
     }
 
-  free_and_init (key_info_p->carry_sample);
+  db_private_free_and_init (NULL, key_info_p->carry_sample);
 }
 
 /*
- * qfile_sort_carry_end () - the input of the sort is exhausted: drop the sample of an undecided sort.
+ * qfile_sort_carry_end () - the input of the sort is exhausted: drop the sample of an undecided sort. The sample is on
+ *   the private heap of the thread that reads the input, so that thread must call this.
  */
 void
 qfile_sort_carry_end (SORTKEY_INFO * key_info_p)
 {
   if (key_info_p->carry_sample != NULL)
     {
-      free_and_init (key_info_p->carry_sample);
+      db_private_free_and_init (NULL, key_info_p->carry_sample);
     }
 }
 

@@ -2212,7 +2212,7 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
   btree_init_temp_key_value (&clear_first_key, &first_key);
   db_make_null (&prefix_key);
 
-  temp_data = (char *) os_malloc (DB_PAGESIZE);
+  temp_data = (char *) db_private_alloc (thread_p, DB_PAGESIZE);
   if (temp_data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, DB_PAGESIZE);
@@ -2714,7 +2714,7 @@ end:
 
   if (temp_data)
     {
-      os_free_and_init (temp_data);
+      db_private_free_and_init (thread_p, temp_data);
     }
 
   btree_clear_key_value (&clear_last_key, &last_key);

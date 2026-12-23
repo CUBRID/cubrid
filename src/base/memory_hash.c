@@ -115,6 +115,9 @@ STATIC_INLINE UINT64 mht_hash_multiset (const DB_VALUE * val) __attribute__ ((AL
 STATIC_INLINE UINT64 mht_hash_sequence (const DB_VALUE * val) __attribute__ ((ALWAYS_INLINE));
 static UINT64 mht_hash_element (const DB_VALUE * val);
 
+static MHT_TABLE *mht_create_on_heap (HL_HEAPID parent_heap_id, const char *name, int est_size,
+				      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
+				      int (*cmp_func) (const void *key1, const void *key2));
 static int mht_rehash (MHT_TABLE * ht);
 
 static const void *mht_put_internal (MHT_TABLE * ht, const void *key, void *data, MHT_PUT_OPT opt);
@@ -1259,6 +1262,25 @@ MHT_TABLE *
 mht_create (const char *name, int est_size, unsigned int (*hash_func) (const void *key, unsigned int ht_size),
 	    int (*cmp_func) (const void *key1, const void *key2))
 {
+  return mht_create_on_heap (0, name, est_size, hash_func, cmp_func);
+}
+
+/*
+ * mht_create_private - mht_create () on the private heap of the caller, for a table that only this thread uses and
+ *                      destroys before the end of the request
+ */
+MHT_TABLE *
+mht_create_private (const char *name, int est_size, unsigned int (*hash_func) (const void *key, unsigned int ht_size),
+		    int (*cmp_func) (const void *key1, const void *key2))
+{
+  return mht_create_on_heap (db_get_request_heap (), name, est_size, hash_func, cmp_func);
+}
+
+static MHT_TABLE *
+mht_create_on_heap (HL_HEAPID parent_heap_id, const char *name, int est_size,
+		    unsigned int (*hash_func) (const void *key, unsigned int ht_size),
+		    int (*cmp_func) (const void *key1, const void *key2))
+{
   MHT_TABLE *ht;
   HENTRY_PTR *hvector;		/* Entries of hash table */
   unsigned int ht_estsize;
@@ -1275,33 +1297,28 @@ mht_create (const char *name, int est_size, unsigned int (*hash_func) (const voi
   ht_estsize = mht_calculate_htsize ((unsigned int) est_size);
 
   /* Allocate the header information for hash table */
-  ht = (MHT_TABLE *) malloc (DB_SIZEOF (MHT_TABLE));
+  ht = (MHT_TABLE *) db_heap_alloc (parent_heap_id, DB_SIZEOF (MHT_TABLE));
   if (ht == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, DB_SIZEOF (MHT_TABLE));
-
       return NULL;
     }
+  ht->parent_heap_id = parent_heap_id;
 
   /* Entries are bumped out of chunks and reused through prealloc_entries; the chunks are freed with the table */
-  ht->heap_id = db_create_global_ostk_heap ((int) DB_SIZEOF (HENTRY) * MAX (2, ht_estsize / 2 + 1));
+  ht->heap_id = db_create_child_ostk_heap (parent_heap_id, (int) DB_SIZEOF (HENTRY) * MAX (2, ht_estsize / 2 + 1), 0);
   if (ht->heap_id == 0)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, DB_SIZEOF (HENTRY));
-
-      free_and_init (ht);
+      db_heap_free (parent_heap_id, ht);
       return NULL;
     }
 
   /* Allocate the hash table entry pointers */
   size = ht_estsize * DB_SIZEOF (*hvector);
-  hvector = (HENTRY_PTR *) malloc (size);
+  hvector = (HENTRY_PTR *) db_heap_alloc (parent_heap_id, size);
   if (hvector == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-
       db_destroy_ostk_heap (ht->heap_id);
-      free_and_init (ht);
+      db_heap_free (parent_heap_id, ht);
       return NULL;
     }
 
@@ -1432,10 +1449,9 @@ mht_rehash (MHT_TABLE * ht)
 
   /* Allocate a new vector to keep the estimated hash entries */
   size = est_size * DB_SIZEOF (*hvector);
-  new_hvector = (HENTRY_PTR *) malloc (size);
+  new_hvector = (HENTRY_PTR *) db_heap_alloc (ht->parent_heap_id, size);
   if (new_hvector == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
@@ -1467,7 +1483,7 @@ mht_rehash (MHT_TABLE * ht)
     }
 
   /* Now move to new vector of entries */
-  free_and_init (ht->table);
+  db_heap_free (ht->parent_heap_id, ht->table);
 
   ht->table = new_hvector;
   ht->size = est_size;
@@ -1488,12 +1504,12 @@ mht_destroy (MHT_TABLE * ht)
 {
   assert (ht != NULL);
 
-  free_and_init (ht->table);
+  db_heap_free (ht->parent_heap_id, ht->table);
 
   /* release hash table entry storage */
   db_destroy_ostk_heap (ht->heap_id);
 
-  free_and_init (ht);
+  db_heap_free (ht->parent_heap_id, ht);
 }
 
 /*

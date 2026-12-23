@@ -8179,7 +8179,7 @@ private:
 	memset (m_scan_func_ptr, 0, (size_t) (downstream_depth + 1) * sizeof (UINTPTR));
       }
 
-    qexec_nl_batch_arm_phase2 (&thread_ref, m_xasl, m_stage_xasl);
+    qexec_nl_batch_arm_phase2 (&thread_ref, m_xasl, m_stage_xasl, m_xasl_state);
 
     if (m_ctx->is_buildvalue)
       {
@@ -11015,7 +11015,7 @@ qexec_hash_join_phase2_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XA
 	  {
 	    /* the stage's driver is the outer of the scan after it: every batch of the chain is decided again */
 	    qexec_nl_batch_free_chain (thread_p, root_xasl);
-	    qexec_nl_batch_arm_phase2 (thread_p, root_xasl, x);
+	    qexec_nl_batch_arm_phase2 (thread_p, root_xasl, x, xasl_state);
 	    HJOIN_PROBE_STATE *ps = ACCESS_SPEC_HASH_PROBE_SPEC (x->spec_list).probe_state;
 	    HJOIN_TRACE_MARK mark;
 

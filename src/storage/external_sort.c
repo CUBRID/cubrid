@@ -122,6 +122,7 @@ struct file_contents
   int first_run;		/* The index of the array element keeping the size of the first run of the file. */
   int last_run;			/* The index of the array element keeping the size of the last run of the file. */
   int start_index;		/* Used when splitting a run in parallel processing. */
+  int first_num_pages[SORT_INITIAL_DYN_ARRAY_SIZE];	/* num_pages points here until the file gets more runs */
 };
 
 typedef struct vol_info VOL_INFO;
@@ -4201,15 +4202,7 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
       file_find_nth_cursor_reset (&sort_param->temp_cursor[i]);
 
       /* Initilize file contents list */
-      sort_param->file_contents[i].num_pages = (int *) malloc (SORT_INITIAL_DYN_ARRAY_SIZE * sizeof (int));
-      if (sort_param->file_contents[i].num_pages == NULL)
-	{
-	  sort_param->tot_tempfiles = i;
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) (SORT_INITIAL_DYN_ARRAY_SIZE * sizeof (int)));
-	  goto cleanup;
-	}
-
+      sort_param->file_contents[i].num_pages = sort_param->file_contents[i].first_num_pages;
       sort_param->file_contents[i].num_slots = SORT_INITIAL_DYN_ARRAY_SIZE;
       sort_param->file_contents[i].first_run = -1;
       sort_param->file_contents[i].last_run = -1;
@@ -4416,6 +4409,7 @@ cleanup:
       if (sort_param->get_arg != NULL)
 	{
 	  SORT_INFO *sort_info_p = (SORT_INFO *) sort_param->get_arg;
+	  qfile_sort_carry_end (&sort_info_p->key_info);	/* it is on this thread's heap */
 	  if (sort_info_p->px_state != NULL)
 	    {
 	      sort_px_list_state *state = (sort_px_list_state *) sort_info_p->px_state;
@@ -4449,6 +4443,7 @@ cleanup:
       if (sort_param->get_arg != NULL)
 	{
 	  SORT_INFO *sort_info_p = (SORT_INFO *) sort_param->get_arg;
+	  qfile_sort_carry_end (&sort_info_p->key_info);	/* it is on this thread's heap */
 	  if (sort_info_p->px_state != NULL)
 	    {
 	      sort_px_list_state *state = (sort_px_list_state *) sort_info_p->px_state;
@@ -7539,10 +7534,11 @@ sort_return_used_resources (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, PA
 
   for (k = 0; k < SORT_MAX_TOT_FILES; k++)
     {
-      if (sort_param->file_contents[k].num_pages != NULL)
+      if (sort_param->file_contents[k].num_pages != sort_param->file_contents[k].first_num_pages)
 	{
-	  free_and_init (sort_param->file_contents[k].num_pages);
+	  free (sort_param->file_contents[k].num_pages);
 	}
+      sort_param->file_contents[k].num_pages = NULL;
     }
 
   if (parallel_type == PX_THREAD_IN_PARALLEL)
@@ -7789,15 +7785,9 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
       for (j = 0; j < SORT_MAX_TOT_FILES; j++)
 	{
 	  /* Initilize file contents list */
-	  px_sort_param[i].file_contents[j].num_pages = (int *) calloc (SORT_INITIAL_DYN_ARRAY_SIZE, sizeof (int));
-	  if (px_sort_param[i].file_contents[j].num_pages == NULL)
-	    {
-	      error = ER_OUT_OF_VIRTUAL_MEMORY;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1,
-		      (size_t) (SORT_INITIAL_DYN_ARRAY_SIZE * sizeof (int)));
-	      goto clear;
-	    }
-
+	  px_sort_param[i].file_contents[j].num_pages = px_sort_param[i].file_contents[j].first_num_pages;
+	  memset (px_sort_param[i].file_contents[j].first_num_pages, 0,
+		  sizeof (px_sort_param[i].file_contents[j].first_num_pages));
 	  px_sort_param[i].file_contents[j].num_slots = SORT_INITIAL_DYN_ARRAY_SIZE;
 	  px_sort_param[i].file_contents[j].first_run = -1;
 	  px_sort_param[i].file_contents[j].last_run = -1;
@@ -7831,10 +7821,7 @@ clear:
 	  workmem_area_release (&px_sort_param[i].wm_area);
 	  for (j = 0; j < SORT_MAX_TOT_FILES; j++)
 	    {
-	      if (px_sort_param[i].file_contents[j].num_pages != NULL)
-		{
-		  free_and_init (px_sort_param[i].file_contents[j].num_pages);
-		}
+	      px_sort_param[i].file_contents[j].num_pages = NULL;
 	    }
 	}
     }
@@ -9484,6 +9471,7 @@ static int
 sort_run_add_new (FILE_CONTENTS * file_contents, int num_pages)
 {
   int new_total_elements;
+  int *new_num_pages;
   int ret = NO_ERROR;
 
   if (file_contents->first_run == -1)
@@ -9501,11 +9489,19 @@ sort_run_add_new (FILE_CONTENTS * file_contents, int num_pages)
   if (file_contents->last_run >= file_contents->num_slots)
     {
       new_total_elements = ((int) (((float) file_contents->num_slots * SORT_EXPAND_DYN_ARRAY_RATIO) + 0.5));
-      file_contents->num_pages = (int *) realloc (file_contents->num_pages, new_total_elements * sizeof (int));
-      if (file_contents->num_pages == NULL)
+      /* from malloc: a parallel worker adds the runs and the leader frees the array */
+      new_num_pages = (int *) malloc (new_total_elements * sizeof (int));
+      if (new_num_pages == NULL)
 	{
-	  return ER_FAILED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_total_elements * sizeof (int));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
+      memcpy (new_num_pages, file_contents->num_pages, file_contents->num_slots * sizeof (int));
+      if (file_contents->num_pages != file_contents->first_num_pages)
+	{
+	  free (file_contents->num_pages);
+	}
+      file_contents->num_pages = new_num_pages;
       file_contents->num_slots = new_total_elements;
     }
 

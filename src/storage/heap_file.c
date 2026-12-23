@@ -18562,7 +18562,7 @@ heap_attrinfo_start_refoids (THREAD_ENTRY * thread_p, OID * class_oid, HEAP_CACH
 
   if (classrepr->n_attributes > HEAP_GUESS_NUM_ATTRS_REFOIDS)
     {
-      set_attrids = (ATTR_ID *) malloc (classrepr->n_attributes * sizeof (ATTR_ID));
+      set_attrids = (ATTR_ID *) db_private_alloc (thread_p, classrepr->n_attributes * sizeof (ATTR_ID));
       if (set_attrids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -18589,7 +18589,7 @@ heap_attrinfo_start_refoids (THREAD_ENTRY * thread_p, OID * class_oid, HEAP_CACH
 
   if (set_attrids != guess_attrids)
     {
-      free_and_init (set_attrids);
+      db_private_free_and_init (thread_p, set_attrids);
     }
 
   heap_classrepr_free_and_init (classrepr, &classrepr_cacheindex);
@@ -18637,7 +18637,7 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
 
   if (classrepr->n_attributes > HEAP_GUESS_NUM_INDEXED_ATTRS)
     {
-      set_attrids = (ATTR_ID *) malloc (classrepr->n_attributes * sizeof (ATTR_ID));
+      set_attrids = (ATTR_ID *) db_private_alloc (thread_p, classrepr->n_attributes * sizeof (ATTR_ID));
       if (set_attrids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -18781,7 +18781,7 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
 
   if (set_attrids != guess_attrids)
     {
-      free_and_init (set_attrids);
+      db_private_free_and_init (thread_p, set_attrids);
     }
 
   if (num_found_attrs == 0 && idx_info->has_multi_col)
@@ -18798,7 +18798,7 @@ error:
 
   if (set_attrids != guess_attrids)
     {
-      free_and_init (set_attrids);
+      db_private_free_and_init (thread_p, set_attrids);
     }
 
   return ER_FAILED;
@@ -18904,7 +18904,7 @@ heap_attrinfo_start_with_btid (THREAD_ENTRY * thread_p, OID * class_oid, BTID * 
   num_found_attrs = classrepr->indexes[index_id].n_atts;
   if (num_found_attrs > HEAP_GUESS_NUM_INDEXED_ATTRS)
     {
-      set_attrids = (ATTR_ID *) malloc (num_found_attrs * sizeof (ATTR_ID));
+      set_attrids = (ATTR_ID *) db_private_alloc (thread_p, num_found_attrs * sizeof (ATTR_ID));
       if (set_attrids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_found_attrs * sizeof (ATTR_ID));
@@ -18935,7 +18935,7 @@ heap_attrinfo_start_with_btid (THREAD_ENTRY * thread_p, OID * class_oid, BTID * 
    */
   if (set_attrids != guess_attrids)
     {
-      free_and_init (set_attrids);
+      db_private_free_and_init (thread_p, set_attrids);
     }
 
   return index_id;
@@ -18950,7 +18950,7 @@ error:
 
   if (set_attrids != guess_attrids)
     {
-      free_and_init (set_attrids);
+      db_private_free_and_init (thread_p, set_attrids);
     }
 
   return ER_FAILED;
@@ -28605,7 +28605,7 @@ heap_eval_function_index (THREAD_ENTRY * thread_p, FUNCTION_INDEX_INFO * func_in
 	  expr_stream = index->func_index_info->expr_stream;
 	  expr_stream_size = index->func_index_info->expr_stream_size;
 	  nr_atts = index->n_atts;
-	  atts = (ATTR_ID *) malloc (nr_atts * sizeof (ATTR_ID));
+	  atts = (ATTR_ID *) db_private_alloc (thread_p, nr_atts * sizeof (ATTR_ID));
 	  if (atts == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nr_atts * sizeof (ATTR_ID));
@@ -28693,7 +28693,7 @@ end:
     }
   if (atts_free && atts)
     {
-      free_and_init (atts);
+      db_private_free_and_init (thread_p, atts);
     }
   if (unpack_info)
     {

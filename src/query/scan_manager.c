@@ -6912,7 +6912,8 @@ scan_index_nl_batch_has_miss (const SCAN_ID * scan_id, bool first_only)
  *   return: S_SUCCESS (OIDs copied when they fit), S_DOESNT_EXIST (only_on_miss was true and no heap page was absent
  *	     from the buffer pool; nothing was copied into *oids and the OIDs stay in isidp->oid_list), or S_ERROR
  *   scan_id(in/out): the inner scan, rewound for the outer row
- *   oids(in/out): the caller's array (malloc), which the row's OIDs are appended to; grown here as they need
+ *   heap_id(in): the heap of the caller's array
+ *   oids(in/out): the caller's array, which the row's OIDs are appended to; grown here as they need
  *   alloc(in/out): OIDs the array has room for
  *   used(in): OIDs in it
  *   cap(in): OIDs the array may grow to
@@ -6924,8 +6925,8 @@ scan_index_nl_batch_has_miss (const SCAN_ID * scan_id, bool first_only)
  *   first_only(in): when only_on_miss is true, check only the first OID's heap page
  */
 SCAN_CODE
-scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID ** oids, int *alloc, int used, int cap,
-			     int *n_oids, bool * complete, bool only_on_miss, bool first_only)
+scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, HL_HEAPID heap_id, OID ** oids, int *alloc,
+			     int used, int cap, int *n_oids, bool * complete, bool only_on_miss, bool first_only)
 {
   INDX_SCAN_ID *isidp = &scan_id->s.isid;
   SCAN_CODE ret;
@@ -7019,11 +7020,10 @@ scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID ** 
 	{
 	  /* the array starts small: most batches of a join whose pages are in the buffer hold a few OIDs */
 	  int new_alloc = MIN (cap, MAX (*alloc * 2, used + isidp->oids_count));
-	  OID *new_oids = (OID *) realloc (*oids, new_alloc * sizeof (OID));
+	  OID *new_oids = (OID *) rtmem_realloc (heap_id, *oids, new_alloc * sizeof (OID));
 
 	  if (new_oids == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_alloc * sizeof (OID));
 	      return S_ERROR;
 	    }
 	  *oids = new_oids;
@@ -7677,7 +7677,14 @@ scan_bitmap_marks::~scan_bitmap_marks ()
 	  qfile_free_list_id (w.over);
 	}
     }
-  delete[] m_bm_workers;
+  for (int i = 0; i < m_bm_nworkers; i++)
+    {
+      m_bm_workers[i].~scan_bitmap_worker ();
+    }
+  (void) rtmem_free (rtmem_qctx_to_heap_id (m_bm_qctx), m_bm_workers);
+  /* before the context may go */
+  m_bm_sectors = scan_bitmap_vector<FILE_PARTIAL_SECTOR> ();
+  m_bm_part_pages = scan_bitmap_vector<std::uint32_t> ();
   if (m_bm_qctx != nullptr)
     {
       rtmem_qctx_detach (m_bm_qctx);
@@ -8396,6 +8403,7 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
   if (error_code == NO_ERROR && collector.nsects > 0)
     {
       const size_t nsects = (size_t) collector.nsects;
+      const HL_HEAPID heap_id = rtmem_qctx_to_heap_id (m_bm_qctx);
       /* a table and its buckets take the memory of an index scan's key buffer; an entry is found by a 16-bit place */
       const size_t memory = (size_t) MAX (prm_get_integer_value (PRM_ID_INDEX_SCAN_KEY_BUFFER_PAGES), 1) * DB_PAGESIZE;
       size_t buckets;
@@ -8406,6 +8414,8 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
       m_bm_buckets = (int) buckets;
       m_bm_cap = BITMAP_HEAP_TABLE_ENTRIES (memory, buckets);
 
+      m_bm_part_pages = scan_bitmap_vector<std::uint32_t> (scan_bitmap_allocator<std::uint32_t> (heap_id));
+      m_bm_sectors = scan_bitmap_vector<FILE_PARTIAL_SECTOR> (scan_bitmap_allocator<FILE_PARTIAL_SECTOR> (heap_id));
       m_bm_sectors.assign (collector.partsect_ftab, collector.partsect_ftab + nsects);
       std::sort (m_bm_sectors.begin (), m_bm_sectors.end (),
 		 [] (const FILE_PARTIAL_SECTOR &a, const FILE_PARTIAL_SECTOR &b)
@@ -8424,15 +8434,17 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
       m_bm_nsub = (std::uint32_t) (units / m_bm_nparts);
       m_bm_first_unit_sectors = (std::uint32_t) ((nsects + units - 1) / units);
 
-      m_bm_nworkers = MAX (nworkers, 1);
-      /* the memory wrapper's operator new returns NULL when out of memory */
-      m_bm_workers = new scan_bitmap_worker[m_bm_nworkers];
+      m_bm_workers = (scan_bitmap_worker *) rtmem_alloc (heap_id, sizeof (scan_bitmap_worker) * MAX (nworkers, 1));
       if (m_bm_workers == nullptr)
 	{
-	  m_bm_nworkers = 0;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  sizeof (scan_bitmap_worker) * MAX (nworkers, 1));
 	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      else
+	{
+	  for (m_bm_nworkers = 0; m_bm_nworkers < MAX (nworkers, 1); m_bm_nworkers++)
+	    {
+	      placement_new (&m_bm_workers[m_bm_nworkers], heap_id);
+	    }
 	}
       for (int i = 0; i < m_bm_nworkers && error_code == NO_ERROR; i++)
 	{
@@ -8551,6 +8563,7 @@ scan_bitmap_copy_home (THREAD_ENTRY * thread_p, PGBUF_COPY_BUFFER_HANDLE copy, P
 /* a serial index scan run as a bitmap heap scan: the scan is the one worker of its marks */
 struct scan_index_bitmap
 {
+  HL_HEAPID heap_id;		/* that holds this struct */
   scan_bitmap_marks marks;
   scan_bitmap_worker *worker;
   int sector_hint;		/* sector of the last mark */
@@ -8570,6 +8583,15 @@ struct scan_index_bitmap
   VPID copy_vpid;		/* the page in copy */
 };
 // *INDENT-ON*
+
+static void
+scan_index_bitmap_delete (scan_index_bitmap * bm)
+{
+  const HL_HEAPID heap_id = bm->heap_id;
+
+  bm->~scan_index_bitmap ();
+  (void) rtmem_free (heap_id, bm);
+}
 
 /*
  * scan_index_bitmap_start () - whether a serial index scan the plan marked runs as a bitmap heap scan
@@ -8594,13 +8616,16 @@ scan_index_bitmap_start (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       return NO_ERROR;
     }
 
-  /* the memory wrapper's operator new returns NULL when out of memory */
-  bm = new scan_index_bitmap ();
+  /* on the query context: the scan of a parallel subquery may be closed by another thread than opened it */
+  const HL_HEAPID heap_id = ((scan_id->vd != NULL && scan_id->vd->xasl_state != NULL)
+			     ? rtmem_qctx_to_heap_id (scan_id->vd->xasl_state->qctx) : 0);
+  bm = (scan_index_bitmap *) rtmem_alloc (heap_id, sizeof (scan_index_bitmap));
   if (bm == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (scan_index_bitmap));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  placement_new (bm);
+  bm->heap_id = heap_id;
   /* the scan's own query: a nested statement may be the transaction's latest one */
   error_code = bm->marks.init (thread_p, &isidp->hfid.vfid, 1,
 			       (scan_id->vd != NULL && scan_id->vd->xasl_state != NULL)
@@ -8608,7 +8633,7 @@ scan_index_bitmap_start (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   if (error_code != NO_ERROR || !bm->marks.on ())
     {
       /* an empty heap has nothing to record */
-      delete bm;
+      scan_index_bitmap_delete (bm);
       return error_code;
     }
   bm->worker = bm->marks.claim_worker ();
@@ -8650,7 +8675,7 @@ scan_index_bitmap_free (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp)
     }
   bm->marks.close_worker (thread_p, bm->worker);
   pgbuf_copy_buffer_free (bm->copy);
-  delete bm;
+  scan_index_bitmap_delete (bm);
   isidp->bitmap = NULL;
 }
 

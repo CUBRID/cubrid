@@ -141,7 +141,7 @@ namespace parallel_query_execute
     is_outer_worker = !is_on_root_thread && px_orig_thread_entry == nullptr;
     rtmem_worker_guard mem_guard ((!is_on_root_thread) ? cur_thread_p->private_heap_id : 0,
 				  (!is_on_root_thread) ? rtmem_account : nullptr,
-				  nullptr, is_outer_worker);
+				  (!is_on_root_thread) ? xasl_state->qctx : nullptr, is_outer_worker);
     new_xasl_state = qexec_deep_copy_xasl_state (cur_thread_p, xasl_state);
     if (new_xasl_state == nullptr && er_errid () == NO_ERROR)
       {
