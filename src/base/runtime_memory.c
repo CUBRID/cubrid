@@ -2075,6 +2075,7 @@ rtmem_stage2_enforce (void)
  * frees all. From 9/10 it is slowed when it grows. */
 #define RTMEM_GIVE_BACK_FROM(limit)	((limit) / 4 * 3)
 #define RTMEM_SLOW_FROM(limit)		((limit) / 10 * 9)
+#define RTMEM_SLOW_MIN_LIMIT		((int64_t) 2 * 1024 * 1024 * 1024)
 #define RTMEM_GIVE_BACK_BYTES		((size_t) 1024U * 1024U)
 #define RTMEM_WATCH_MIN_BYTES		((int64_t) (100U * 1024U * 1024U))	/* a smaller statement is not held back */
 #define RTMEM_COLLECT_FROM_BYTES	((size_t) 4U * 1024U * 1024U)	/* a heap over this gives its empty extents too */
@@ -2158,10 +2159,11 @@ rtmem_note_growth (rtmem_query_account_t * acc, size_t grown_bytes, int64_t tota
       return;
     }
 
-  /* the bytes a thread may take in a second: 1%, 0.5%, 0.1%, 0.05%, 0.025% of the limit */
+  /* the bytes a thread may take in a second: 1%, 0.5%, 0.1%, 0.05%, 0.025% of the limit, of a small limit as of 2 GiB: a
+   * hundredth of 64 MB is less than one sort takes */
   int64_t percent = total / MAX (limit / 100, 1);
   int64_t part = (percent < 95) ? 100 : (percent < 100) ? 200 : (percent < 110) ? 1000 : (percent < 120) ? 2000 : 4000;
-  double usecs = (double) grown_bytes * 1000000 / MAX (limit / part, 1);
+  double usecs = (double) grown_bytes * 1000000 / (MAX (limit, RTMEM_SLOW_MIN_LIMIT) / part);
 
   /* a session that may not be stopped for the limit is slowed ten times less */
   rtmem_tran_eligible_cb_t eligible_cb = __atomic_load_n (&g_rtmem_eligible_cb, __ATOMIC_ACQUIRE);
