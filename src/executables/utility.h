@@ -1495,8 +1495,6 @@ typedef struct _ha_config
 #define LOAD_NO_USER_SPECIFIED_NAME_L           "no-user-specified-name"
 #define LOAD_SCHEMA_FILE_LIST_S                 11826
 #define LOAD_SCHEMA_FILE_LIST_L                 "schema-file-list"
-#define LOAD_NO_LOGGING_INDEX_S                 11827
-#define LOAD_NO_LOGGING_INDEX_L                 "no-logging-index"
 #define LOAD_REPARTITIONING_S                   11828
 #define LOAD_REPARTITIONING_L                   "repartitioning"
 
