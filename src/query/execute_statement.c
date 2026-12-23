@@ -17506,6 +17506,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* the plan about to be looked up or compiled says again whether the statement is a target */
   statement->flag.bind_watch_candidate = 0;
   statement->info.query.limit_opt_flags = 0;
+  statement->flag.limit_opt_unchecked = 0;
   statement->flag.plan_deferred = 0;
   /* look up server's XASL cache for this query string and get XASL file id (XASL_ID) returned if found */
   contextp->recompile_xasl = statement->flag.recompile;
@@ -17540,10 +17541,19 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  /* TODO: we can treat the different cases of MRO by hacking query string. */
 	  if (pt_recompile_for_limit_optimizations (parser, statement, stream.xasl_header->xasl_flag))
 	    {
-	      contextp->recompile_xasl = true;
-	      if (stream.xasl_id != NULL)
+	      if (pt_is_limit_unseen (parser, statement))
 		{
-		  free_and_init (stream.xasl_id);
+		  /* no value is not a value the plan does not suit. A plan made here would have no LIMIT either and
+		   * replace the one the other sessions use, until the first execution replaced it again. */
+		  statement->flag.limit_opt_unchecked = 1;
+		}
+	      else
+		{
+		  contextp->recompile_xasl = true;
+		  if (stream.xasl_id != NULL)
+		    {
+		      free_and_init (stream.xasl_id);
+		    }
 		}
 	    }
 	  /* the marks below describe the cached plan, and only while it is kept: a LIKE or LIMIT recompile above
