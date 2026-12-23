@@ -3784,7 +3784,14 @@ qmgr_create_result_file (THREAD_ENTRY * thread_p, QUERY_ID query_id)
   if (query_p == NULL)
     {
       pthread_mutex_unlock (&tran_entry_p->mutex);
-      file_temp_retire (thread_p, &tfile_vfid_p->temp_vfid);
+      if (tfile_vfid_p->preserved)
+	{
+	  (void) file_temp_retire_preserved (thread_p, &tfile_vfid_p->temp_vfid);
+	}
+      else
+	{
+	  file_temp_retire (thread_p, &tfile_vfid_p->temp_vfid);
+	}
       qmgr_release_tempfile_mem (tfile_vfid_p);
       if (qctx != NULL)
 	{

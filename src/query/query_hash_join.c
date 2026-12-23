@@ -10580,12 +10580,14 @@ hjoin_p2_drain_part_list (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_N
   HJOIN_PROBE_STATE *ps = spec->probe_state;
   HJOIN_BUILD_STATE *bs = ps->build_state;
   int err = NO_ERROR;
+  /* what a chunk is loaded with (hjoin_p2_exec_chunked ()): the grant may have fallen since the build */
+  const UINT64 mem_limit = hjoin_cur_limit (bs, bs->mem_limit);
 
 #if defined (SERVER_MODE)
   if (p2_ctx != nullptr && parts.size () > 1)
     {
       /* Classify into Small (<= M / W: parallel per-partition work-stealing) vs Large (> M / W: shared ht_p wave). */
-      UINT64 per_worker_budget = (bs->mem_limit > 0) ? (bs->mem_limit / (UINT64) p2_ctx->num_workers) : 0ULL;
+      UINT64 per_worker_budget = (mem_limit > 0) ? (mem_limit / (UINT64) p2_ctx->num_workers) : 0ULL;
 /* *INDENT-OFF* */
       std::vector<hjoin_p2_part> small_parts;
       std::vector<hjoin_p2_part> large_parts;
@@ -10599,8 +10601,8 @@ hjoin_p2_drain_part_list (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_N
 	      const hjoin_part_data *eff_p = parts[i].reversed ? &parts[i].build_part : &parts[i].probe_part;
 	      bool track_matched = (parts[i].reversed && ps->join_type != JOIN_INNER);
 	      UINT64 est_ht = (parts[i].build_part.total_tuples == 0) ? 0ULL
-		: hjoin_p2_est_ht_bytes (eff_b, bs->mem_limit, track_matched);
-	      if (eff_p->total_pages <= 256ULL && (bs->mem_limit == 0 || est_ht <= per_worker_budget))
+		: hjoin_p2_est_ht_bytes (eff_b, mem_limit, track_matched);
+	      if (eff_p->total_pages <= 256ULL && (mem_limit == 0 || est_ht <= per_worker_budget))
 		{
 		  small_parts.push_back (std::move (parts[i]));
 		}
@@ -10637,12 +10639,12 @@ hjoin_p2_drain_part_list (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_N
 	  const hjoin_part_data *eff_p = part.reversed ? &part.build_part : &part.probe_part;
 	  bool track_matched = (part.reversed && ps->join_type != JOIN_INNER);
 	  UINT64 est_ht = (part.build_part.total_tuples == 0) ? 0ULL
-	    : hjoin_p2_est_ht_bytes (eff_b, bs->mem_limit, track_matched);
+	    : hjoin_p2_est_ht_bytes (eff_b, mem_limit, track_matched);
 	  bool do_repart = false;
-	  if (part.depth < 2 && part.build_part.total_tuples > 0 && bs->mem_limit > 0 && est_ht > bs->mem_limit
+	  if (part.depth < 2 && part.build_part.total_tuples > 0 && mem_limit > 0 && est_ht > mem_limit
 	      && eff_b->total_tuples >= 64)
 	    {
-	      UINT64 k = (est_ht + bs->mem_limit - 1ULL) / bs->mem_limit;
+	      UINT64 k = (est_ht + mem_limit - 1ULL) / mem_limit;
 	      if (k >= 4 && 2ULL * (eff_b->total_bytes + eff_p->total_bytes) < (k - 1ULL) * eff_p->total_bytes)
 		{
 		  do_repart = true;
@@ -10675,12 +10677,12 @@ hjoin_p2_drain_part_list (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_N
       const hjoin_part_data *eff_p = part.reversed ? &part.build_part : &part.probe_part;
       bool track_matched = (part.reversed && ps->join_type != JOIN_INNER);
       UINT64 est_ht = (part.build_part.total_tuples == 0) ? 0ULL
-	: hjoin_p2_est_ht_bytes (eff_b, bs->mem_limit, track_matched);
+	: hjoin_p2_est_ht_bytes (eff_b, mem_limit, track_matched);
       bool do_repart = false;
-      if (part.depth < 2 && part.build_part.total_tuples > 0 && bs->mem_limit > 0 && est_ht > bs->mem_limit
+      if (part.depth < 2 && part.build_part.total_tuples > 0 && mem_limit > 0 && est_ht > mem_limit
 	  && eff_b->total_tuples >= 64)
 	{
-	  UINT64 k = (est_ht + bs->mem_limit - 1ULL) / bs->mem_limit;
+	  UINT64 k = (est_ht + mem_limit - 1ULL) / mem_limit;
 	  if (k >= 4 && 2ULL * (eff_b->total_bytes + eff_p->total_bytes) < (k - 1ULL) * eff_p->total_bytes)
 	    {
 	      do_repart = true;
@@ -10718,7 +10720,9 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 
   ps->p2_started = true;
 
-  /* Free resident ht0 and Stage 2 Bloom before Phase 2 starts so the full M budget is available. */
+  /* Free resident ht0 and Stage 2 Bloom before Phase 2 starts so the full M budget is available. The workers that made them
+   * have ended: this thread takes their memory over first, or it would not come back before the end of the query. */
+  rtmem_qctx_adopt_detached_shards (bs->qctx);
   hjoin_ht_destroy (bs->ht0);
   bs->ht0 = NULL;
   hjoin_s2_bloom_destroy (bs->s2_bloom);

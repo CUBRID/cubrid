@@ -6982,7 +6982,7 @@ qexec_gby_merge_free_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** list)
  * chunks bumped through, MAX_ALIGNMENT-aligned, all returned at destroy.  Its public API has no rewind, so a
  * rewind destroys the heap and the next allocation makes a new one: one free and one chunk allocation per
  * partition where an arena of its own kept its first block (CBRD-27361 review). */
-#define QEXEC_GBY_ARENA_BLOCK (1024 * 1024)
+#define QEXEC_GBY_ARENA_BLOCK (256 * 1024)	/* a block over 1 MB would be mapped and unmapped at each partition */
 
 typedef struct qexec_gby_arena QEXEC_GBY_ARENA;
 struct qexec_gby_arena
@@ -23851,7 +23851,7 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	}
       xasl->list_id->tuple_cnt += row_affected;
 
-      if (dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
+      if (qexec_must_fail (thread_p) || dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
 	{
 	  qexec_failure_line (__LINE__, xasl_state);
 	  goto exit_on_error;
@@ -23993,8 +23993,9 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 
   /* The statement succeeded: from here on its rows are the connection's uncommitted work, which a
    * later statement of this transaction must not discard silently.
-   * With DBLINK_AUTO_COMMIT on, the rows are committed here instead. */
-  if (dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
+   * With DBLINK_AUTO_COMMIT on, the rows are committed here instead. A statement that was refused memory may have sent
+   * a NULL for a value it could not copy. */
+  if (qexec_must_fail (thread_p) || dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
     {
       qexec_failure_line (__LINE__, xasl_state);
       goto exit_on_error;
@@ -28007,6 +28008,10 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	{
 	  if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL))
 	    {
+	      if (qexec_must_fail (thread_p))
+		{
+		  goto exit_on_error;
+		}
 	      er_log_debug (ARG_FILE_LINE, "This statement has no record by 'limit 0' clause.\n");
 	      return NO_ERROR;
 	    }
@@ -28221,7 +28226,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
       if (xasl->type == BUILDLIST_PROC && xasl->proc.buildlist.push_list_id)
 	{
 	  if (qfile_copy_list_id (xasl->list_id, xasl->proc.buildlist.push_list_id, false, QFILE_PROHIBIT_DEPENDENT) !=
-	      NO_ERROR)
+	      NO_ERROR || qexec_must_fail (thread_p))
 	    {
 	      GOTO_EXIT_ON_ERROR;
 	    }

@@ -1118,6 +1118,10 @@ extern "C"
       }
 
     xasl->memoize_storage = storage::new_storage (thread_p, query_id, (size_t)storage_size, xasl, match_only);
+    if (xasl->memoize_storage == nullptr && !rtmem_heap_must_fail (thread_p->private_heap_id))
+      {
+	er_clear ();		/* the join runs without it */
+      }
 
     return NO_ERROR;
   }
