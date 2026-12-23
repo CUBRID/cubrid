@@ -1747,9 +1747,8 @@ typedef enum
   PT_SPEC_FLAG_NOT_SYNONYM = 0x200000,	/* the dblink rewrite found the name the statement gave the spec not to be a
 					 * synonym, and the class prefetches of the compilation do not ask again;
 					 * unset: not checked, or a synonym */
-  PT_SPEC_FLAG_CLICK_COUNTER_TARGET = 0x400000,	/* a click counter changes the spec's rows, and the user needs UPDATE on
+  PT_SPEC_FLAG_CLICK_COUNTER_TARGET = 0x400000	/* a click counter changes the spec's rows, and the user needs UPDATE on
 						 * it */
-  PT_SPEC_FLAG_IN_EXCEPT = 0x800000	/* the spec is in the EXCEPT list of an ALL spec */
 } PT_SPEC_FLAG;
 
 typedef enum
