@@ -10829,6 +10829,14 @@ prm_set_default_internal (SYSPRM_PARAM * prm)
       PRM_CLEAR_BIT (PRM_DIFFERENT, prm->dynamic_flag);
     }
 
+#if !defined (CS_MODE)
+  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
+      || prm->id == PRM_ID_WORK_MEMORY_POLICY)
+    {
+      workmem_refresh_config ();
+    }
+#endif /* !CS_MODE */
+
   return true;
 }
 
@@ -13392,14 +13400,6 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
       assert_release (0);
       break;
     }
-
-#if !defined (CS_MODE)
-  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
-      || prm->id == PRM_ID_WORK_MEMORY_POLICY)
-    {
-      workmem_refresh_config ();
-    }
-#endif /* !CS_MODE */
 }
 
 #if defined (CS_MODE)

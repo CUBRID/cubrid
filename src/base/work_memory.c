@@ -83,6 +83,9 @@ struct alignas (64) wm_bound_line
   int64_t last_untunable;
 };
 
+/* one change of the parameters is applied at a time, so that the last one stays */
+static pthread_mutex_t g_wm_config_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 static wm_bound_line g_wm_bound = { 256ULL * 1024ULL * 1024ULL, 0, 0 };
 
 /* How often and how long threads slept for the memory they took near the limit. */
@@ -206,8 +209,8 @@ workmem_on_pressure (void)
   workmem_maybe_recompute_bound (active, untunable, true);
 }
 
-void
-workmem_refresh_config (void)
+static void
+workmem_apply_config (void)
 {
   size_t total, left;
   bool is_reduced;
@@ -273,11 +276,26 @@ workmem_refresh_config (void)
   workmem_on_pressure ();
 }
 
+/* A parameter has changed. Until workmem_initialize () nothing is limited: the parameters are loaded before the buffers and
+ * the plan cache have their sizes, and before the recovery. */
+void
+workmem_refresh_config (void)
+{
+  pthread_mutex_lock (&g_wm_config_mutex);
+  if (__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE))
+    {
+      workmem_apply_config ();
+    }
+  pthread_mutex_unlock (&g_wm_config_mutex);
+}
+
 void
 workmem_initialize (void)
 {
-  workmem_refresh_config ();
+  pthread_mutex_lock (&g_wm_config_mutex);
+  workmem_apply_config ();
   __atomic_store_n (&g_wm_cfg.initialized, true, __ATOMIC_RELEASE);
+  pthread_mutex_unlock (&g_wm_config_mutex);
 }
 
 void
@@ -288,10 +306,12 @@ workmem_finalize (void)
       _er_log_debug (ARG_FILE_LINE, "runtime memory was near its limit: growth slowed %llu times, %llu ms in all\n",
 		     (unsigned long long) g_wm_sleeps, (unsigned long long) g_wm_slept_msecs);
     }
+  pthread_mutex_lock (&g_wm_config_mutex);
   __atomic_store_n (&g_wm_cfg.initialized, false, __ATOMIC_RELEASE);
   rtmem_set_pressure_mode (false);
   rtmem_set_untunable_cb (NULL);
   rtmem_set_limit_bytes (0, NULL);
+  pthread_mutex_unlock (&g_wm_config_mutex);
 }
 
 workmem_policy_t
