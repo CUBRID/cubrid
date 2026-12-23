@@ -171,13 +171,17 @@ namespace cubxasl
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
     struct
     {
-      bool agg_optimized;	/* true, if the aggregate is optimized */
+      bool agg_optimized;	/* the plan's choice, which no execution changes: take the value from the statistics or
+				 * the bound of an index (is_answered tells whether an execution did) */
       bool min_max_optimized;	/* true, if the aggregate is min/max optimized */
       bool part_key_descending;	/* true, if the aggregate is part key descending */
       bool dummy; /* for alignment, free space for future use */
     } flag;
     int is_ended;		/* true, if the aggregate is ended */
 #if defined (SERVER_MODE) || defined (SA_MODE)
+    bool is_answered;		/* this execution takes the value of an agg_optimized aggregate without its rows: set to
+				 * the plan's choice when the block starts, cleared when the execution gives it up and
+				 * reads the rows; false in a parallel worker, which reads them */
     /* CBRD-28181: a sort GROUP BY's COUNT (DISTINCT) keeps a group's distinct values in memory up to
      * QDATA_DISTINCT_MEM_MAX of them, instead of a list file it sorts at the group's end (qdata_distinct_mem_add ());
      * runtime only, set by qexec_groupby () for the run */
