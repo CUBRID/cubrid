@@ -2944,6 +2944,150 @@ histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity,
   return;
 }
 
+/* the smallest and largest values a histogram holds, over its buckets and most common values. The first bucket's
+ * lower bound is not stored: its endpoint stands in for it, leaving one bucket's share of the rows below the range,
+ * and with a single bucket the lower bound is unknown */
+template <typename T>
+static bool
+histogram_value_range (const hist::HistogramReader &r, T &lo, bool &lo_known, T &hi)
+{
+  const int nb = static_cast<int> (r.bucket_count ());
+  const int nmcv = static_cast<int> (r.mcv_count ());
+  bool found = false;
+
+  lo_known = false;
+  if (nb > 0)
+    {
+      hi = r.bucket_hi<T> (nb - 1);
+      found = true;
+      if (nb > 1)
+	{
+	  lo = r.bucket_hi<T> (0);
+	  lo_known = true;
+	}
+    }
+  for (int i = 0; i < nmcv; i++)
+    {
+      const T v = r.mcv_hi<T> (i);
+
+      if (!found)
+	{
+	  lo = hi = v;
+	  lo_known = true;
+	  found = true;
+	}
+      else
+	{
+	  if (hi < v)
+	    {
+	      hi = v;
+	    }
+	  if (lo_known && v < lo)
+	    {
+	      lo = v;
+	    }
+	}
+    }
+
+  return found;
+}
+
+/* the fraction of a histogram's non-null rows whose value lies in [lo, hi] (at most hi when the lower bound is
+ * unknown), by the same interpolation a comparison uses (comp_parts ()) */
+template <typename T, typename FracFn>
+static double
+histogram_rows_in_range (const hist::HistogramReader &r, const T &lo, bool lo_known, const T &hi, FracFn frac)
+{
+  double nonmcv_lt, nonmcv_le, mcv_lt, mcv_le, rows;
+  const double nonnull_frac = 1.0 - r.null_frequency ();
+
+  comp_parts<T> (r, hi, frac, nonmcv_lt, nonmcv_le, mcv_lt, mcv_le);
+  rows = nonmcv_le + mcv_le;
+  if (lo_known)
+    {
+      comp_parts<T> (r, lo, frac, nonmcv_lt, nonmcv_le, mcv_lt, mcv_le);
+      rows -= nonmcv_lt + mcv_lt;
+    }
+
+  return (nonnull_frac > 1e-9) ? clamp01 (rows / nonnull_frac) : 0.0;
+}
+
+template <typename T, typename FracFn>
+static bool
+join_overlap_parts (const hist::HistogramReader &r1, const hist::HistogramReader &r2, FracFn frac, double &in2,
+		    double &in1)
+{
+  T lo1 = T (), hi1 = T (), lo2 = T (), hi2 = T ();
+  bool lo1_known, lo2_known;
+
+  if (!histogram_value_range<T> (r1, lo1, lo1_known, hi1) || !histogram_value_range<T> (r2, lo2, lo2_known, hi2))
+    {
+      return false;
+    }
+  in2 = histogram_rows_in_range<T> (r1, lo2, lo2_known, hi2, frac);
+  in1 = histogram_rows_in_range<T> (r2, lo1, lo1_known, hi1, frac);
+
+  return true;
+}
+
+/*
+ * histogram_get_join_overlap () - how far the value sets of two columns overlap, from their histograms: the fraction
+ *   of each column's non-null rows whose value lies within the range of the other column's values. The equijoin
+ *   selectivity (histogram_get_join_selectivity ()) matches the most common values and spreads the rest over the
+ *   distinct values of both sides, so it reads two columns of disjoint ranges as joining 1 / max NDV of their rows;
+ *   a caller that needs the share of a column's rows a join may keep at all takes it from here.
+ *   lhs_in_rhs(out): the fraction of lhs's rows within rhs's value range
+ *   rhs_in_lhs(out): the fraction of rhs's rows within lhs's value range
+ */
+void
+histogram_get_join_overlap (PT_NODE *lhs, PT_NODE *rhs, double *lhs_in_rhs, double *rhs_in_lhs, bool *success)
+{
+  assert (lhs_in_rhs != NULL && rhs_in_lhs != NULL);
+
+  *success = false;
+
+  hist::HistogramReader reader1, reader2;
+  if (!histogram_init_reader_from_lhs (lhs, reader1) || !histogram_init_reader_from_lhs (rhs, reader2))
+    {
+      return;
+    }
+
+  const hist::histogram_key_kind kind = histogram_key_kind_for_type (reader1.value_type ());
+  if (kind == hist::histogram_key_kind::invalid || kind != histogram_key_kind_for_type (reader2.value_type ()))
+    {
+      /* the two blobs encode their value slots differently (see histogram_get_join_selectivity ()) */
+      return;
+    }
+  if (reader1.total_rows () <= 0 || reader2.total_rows () <= 0)
+    {
+      return;
+    }
+
+  switch (kind)
+    {
+    case hist::histogram_key_kind::i64:
+      *success = join_overlap_parts<std::int64_t> (reader1, reader2, numeric_domain_frac_i64_lt, *lhs_in_rhs,
+		 *rhs_in_lhs);
+      break;
+    case hist::histogram_key_kind::dbl:
+      *success = join_overlap_parts<double> (reader1, reader2, numeric_domain_frac_dbl_lt, *lhs_in_rhs, *rhs_in_lhs);
+      break;
+    case hist::histogram_key_kind::u64:
+      *success = join_overlap_parts<std::uint64_t> (reader1, reader2, numeric_domain_frac_u64_lt, *lhs_in_rhs,
+		 *rhs_in_lhs);
+      break;
+    case hist::histogram_key_kind::str:
+      /* in byte order, as a comparison to a constant is priced (histogram_get_comp_selectivity ()) */
+      *success = join_overlap_parts<std::string_view> (reader1, reader2, string_domain_frac_lt, *lhs_in_rhs,
+		 *rhs_in_lhs);
+      break;
+    case hist::histogram_key_kind::invalid:
+    default:
+      assert (false);
+      return;
+    }
+}
+
 static double
 pattern_heuristic_selectivity (const std::string &pattern, char escape_char)
 {

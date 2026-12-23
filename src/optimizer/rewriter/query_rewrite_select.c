@@ -7879,11 +7879,14 @@ qo_gbp_column_histogram (QO_GBP_ENV * env, PT_NODE * name)
 
 /*
  * qo_gbp_join_coverage () - the fraction of the rows of the closer tables a table outside C may meet, estimated for
- *			     each equality that joins it to a table one step closer to C: from the histograms of the
- *			     two columns as the optimizer prices the join (histogram_get_join_selectivity ()), the
- *			     rows of the table times the selectivity being the partners a closer row finds, and else
- *			     from their numbers of distinct values (a table of 10 ids meets at most 10 of the 100000
- *			     groups of C on its join column, and so does it through a table that joins the two); 0
+ *			     each equality that joins it to a table one step closer to C: the closer column's rows
+ *			     whose value lies within the range of the table's column, and the values the table has
+ *			     in the closer column's range against the closer column's values (a table of 10 ids meets
+ *			     at most 10 of the 100000 groups of C on its join column, and so does it through a table
+ *			     that joins the two), the ranges read from the histograms of the two columns
+ *			     (histogram_get_join_overlap ()) and taken as fully overlapping without them; from the
+ *			     histograms also as the optimizer prices the join (histogram_get_join_selectivity ()),
+ *			     the rows of the table times the selectivity being the partners a closer row finds; 0
  *			     when either side has no statistics
  *   closer(in): the tables one step closer to C than k along the equalities, C itself for a table joined to C
  *   k(in): a table outside C that keeps its rows only where it meets the closer tables
@@ -7893,8 +7896,8 @@ qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK clo
 {
   PT_NODE *term, *a, *b, *ha, *hb;
   CLASS_STATS *stats;
-  double coverage = 1.0, ndv_k, ndv_c, sel = 0.0;
-  bool has_sel = false;
+  double coverage = 1.0, ndv_k, ndv_c, sel = 0.0, k_in_c, c_in_k;
+  bool has_sel, has_overlap;
   int i, j, ia, ib;
 
   for (j = -1; j < env->nspecs; j++)
@@ -7936,9 +7939,12 @@ qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK clo
 	      return 0.0;
 	    }
 
-	  /* the histograms tell how far the two value sets overlap, the numbers of distinct values only how many
-	   * values the sides have */
-	  has_sel = false;
+	  /* the histograms tell how far the two value ranges overlap, the numbers of distinct values only how many
+	   * values the sides have: the join selectivity matches the most common values and spreads the rest over the
+	   * distinct values of both sides, which reads two columns of disjoint ranges as joining 1 / NDV of their
+	   * rows (CBRD-29231) */
+	  has_sel = has_overlap = false;
+	  k_in_c = c_in_k = 1.0;
 	  ha = parser_copy_tree (parser, a);
 	  hb = parser_copy_tree (parser, b);
 	  if (ha != NULL && hb != NULL)
@@ -7947,6 +7953,7 @@ qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK clo
 	      hb->info.name.histogram = qo_gbp_column_histogram (env, b);
 	      if (ha->info.name.histogram != NULL && hb->info.name.histogram != NULL)
 		{
+		  histogram_get_join_overlap (ha, hb, &k_in_c, &c_in_k, &has_overlap);
 		  histogram_get_join_selectivity (ha, hb, &sel, &has_sel);
 		}
 	      ha->info.name.histogram = NULL;
@@ -7955,13 +7962,16 @@ qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK clo
 	  parser_free_tree (parser, ha);
 	  parser_free_tree (parser, hb);
 
+	  /* the closer rows outside k's range meet nothing; within it, k has ndv_k * k_in_c values for the closer
+	   * column's ndv_c */
+	  coverage = MIN (coverage, c_in_k);
+	  if (ndv_k * k_in_c < ndv_c)
+	    {
+	      coverage = MIN (coverage, ndv_k * k_in_c / ndv_c);
+	    }
 	  if (has_sel)
 	    {
 	      coverage = MIN (coverage, sel * (double) stats->heap_num_objects);
-	    }
-	  else if (ndv_k < ndv_c)
-	    {
-	      coverage = MIN (coverage, ndv_k / ndv_c);
 	    }
 	}
     }
