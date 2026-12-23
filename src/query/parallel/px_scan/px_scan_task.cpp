@@ -810,12 +810,7 @@ namespace parallel_scan
 		      {
 			if (m_xasl->rtf_list != nullptr)
 			  {
-			    unsigned int off_mask =
-				    hjoin_rtf_list_account_batch (m_xasl, hsidp->batch->rtf_rows, hsidp->batch->rtf_dropped);
-			    if (off_mask != 0)
-			      {
-				expr_batch_plan_rtf_off_mask (hsidp->batch_plan, off_mask);
-			      }
+			    hjoin_rtf_list_account_batch (m_xasl, hsidp->batch->rtf_rows, hsidp->batch->rtf_dropped);
 			  }
 			if (on_trace)
 			  {
@@ -950,7 +945,7 @@ namespace parallel_scan
 	  {
 	    bool skip_batch = (m_scan_id->type == S_HEAP_SCAN && m_scan_id->s.hsid.batch_state == 1
 			       && !m_scan_id->s.hsid.batch_rowmode);
-	    if (!hjoin_rtf_list_pass_row (m_xasl, skip_batch, NULL))
+	    if (!hjoin_rtf_list_pass_row (&thread_ref, m_xasl, m_vd, skip_batch))
 	      {
 		qexec_clear_scan_all_lists (&thread_ref, m_xasl);
 		return S_SUCCESS;
