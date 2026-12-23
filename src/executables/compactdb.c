@@ -415,9 +415,10 @@ phase3:
   db_commit_transaction ();
 
   /* As for pass 2: the files of dropped classes hold the objects that a row that failed in pass 1 can still
-   * reference. Only the destruction by compactdb itself is deferred: a later CREATE TABLE can still reuse a
-   * kept heap file (file_tracker_reuse_heap), as it can reuse any marked-deleted heap file. */
-  if (failed_objects == 0 && failed_classes == 0)
+   * reference, and so can a value stored in a class object if those values were not checked (skip_reclaim). Only
+   * the destruction by compactdb itself is deferred: a later CREATE TABLE can still reuse a kept heap file
+   * (file_tracker_reuse_heap), as it can reuse any marked-deleted heap file. */
+  if (failed_objects == 0 && failed_classes == 0 && !skip_reclaim)
     {
       if (file_tracker_reclaim_marked_deleted (thread_p) != NO_ERROR)
 	{
@@ -1047,6 +1048,7 @@ process_object (THREAD_ENTRY * thread_p, DESC_OBJ * desc_obj, OID * obj_oid, boo
   OID *class_oid;
   int v = 0;
   int update_flag = 0;
+  bool check_oos_collection = false;
   int result;
 
   class_ptr = desc_obj->class_;
@@ -1060,6 +1062,12 @@ process_object (THREAD_ENTRY * thread_p, DESC_OBJ * desc_obj, OID * obj_oid, boo
   attribute = class_ptr->attributes;
   while (attribute)
     {
+      if (desc_obj->oos_stub_valid != NULL && desc_obj->oos_stub_valid[v]
+	  && TP_IS_SET_TYPE (attribute->type->get_id ()))
+	{
+	  /* the collection is stored in OOS and was not read here, so its references are checked by the server */
+	  check_oos_collection = true;
+	}
       value = &desc_obj->values[v++];
       result = process_value (thread_p, value);
       if (result < 0)
@@ -1070,9 +1078,10 @@ process_object (THREAD_ENTRY * thread_p, DESC_OBJ * desc_obj, OID * obj_oid, boo
       attribute = (SM_ATTRIBUTE *) attribute->header.next;
     }
 
-  if ((desc_obj->updated_flag) || (update_flag))
+  if ((desc_obj->updated_flag) || (update_flag) || check_oos_collection)
     {
-      if (verbose_flag)
+      /* the server does not write a row that has no reference to change and is in the last representation */
+      if (verbose_flag && ((desc_obj->updated_flag) || (update_flag)))
 	{
 	  printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_UPDATING));
 	}
