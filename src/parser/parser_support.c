@@ -13637,10 +13637,40 @@ pt_check_update_set (PARSER_CONTEXT * parser, PT_NODE * statement, int *local_up
   return error;
 }
 
+/*
+ * pt_dblink_synonym_lookup_name () - the name to look a synonym up by, for the entity name of a spec.
+ *   return: the name, or NULL when it is longer than any synonym name can be
+ *   name (in): the entity name, before pt_set_user_specified_name () joins its owner to it
+ *   buf (out): where an owner-qualified name is built
+ *   buf_size (in): the size of buf
+ *
+ *   The owner of a qualified name, as in dba.t1, is still in resolved: the name alone would find the synonym
+ *   of the connected user instead.
+ */
+static const char *
+pt_dblink_synonym_lookup_name (PT_NODE * name, char *buf, int buf_size)
+{
+  const char *owner = name->info.name.resolved;
+
+  if (owner == NULL || owner[0] == '\0')
+    {
+      return name->info.name.original;
+    }
+
+  if (snprintf (buf, buf_size, "%s.%s", owner, name->info.name.original) >= buf_size)
+    {
+      return NULL;
+    }
+
+  return buf;
+}
+
 static PT_NODE *
 pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_insert, int *continue_walk)
 {
   char *class_name;
+  const char *lookup_name;
+  char qualified_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   MOP synonym_mop = NULL;
   int error = NO_ERROR;
@@ -13669,7 +13699,14 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
       return spec;
     }
 
-  synonym_mop = db_find_synonym (class_name);
+  lookup_name = pt_dblink_synonym_lookup_name (spec->info.spec.entity_name, qualified_name, sizeof (qualified_name));
+  if (lookup_name == NULL)
+    {
+      /* longer than any synonym name can be, so no synonym matches it */
+      return spec;
+    }
+
+  synonym_mop = db_find_synonym (lookup_name);
   if (synonym_mop != NULL)
     {
       char *r;
@@ -13694,8 +13731,32 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
 
 	  *r = 0;
 	  spec->info.spec.entity_name->info.name.original = pt_append_string (parser, NULL, class_name);
+	  /* the owner written before the synonym is a local user: the remote table is named by the synonym's
+	   * target alone */
+	  spec->info.spec.entity_name->info.name.resolved = NULL;
 	  spec->info.spec.remote_server_name = parser_new_node (parser, PT_NAME);
 	  spec->info.spec.remote_server_name->info.name.original = pt_append_string (parser, NULL, r + 1);
+
+	  /* A target names its server without the owner, and the server is the synonym owner's. Another user
+	   * names the synonym with its owner: the server is then not looked up among that user's servers. */
+	  if ((s = (char *) strchr (lookup_name, '.')) != NULL && strchr (r + 1, '.') == NULL
+	      && s - lookup_name < DB_MAX_IDENTIFIER_LENGTH)
+	    {
+	      char owner_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+	      PT_NODE *server_owner;
+
+	      memcpy (owner_name, lookup_name, s - lookup_name);
+
+	      server_owner = parser_new_node (parser, PT_NAME);
+	      if (server_owner == NULL)
+		{
+		  PT_ERRORmf (parser, spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_OUT_OF_MEMORY, sizeof (PT_NODE));
+		  *continue_walk = PT_STOP_WALK;
+		  return spec;
+		}
+	      server_owner->info.name.original = pt_append_string (parser, NULL, owner_name);
+	      spec->info.spec.remote_server_name->next = server_owner;
+	    }
 
 	  /* it's not necessary to alias name for INSERT statement's table name */
 	  if (!is_insert && spec->info.spec.range_var == NULL)
@@ -14809,11 +14870,15 @@ pt_dblink_find_remote_table (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 	   && (name->info.name.resolved != NULL || !pt_is_locked_class_name (name->info.name.original)))
     {
       char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+      char qualified_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+      const char *lookup_name;
 
-      synonym_mop = db_find_synonym (name->info.name.original);
+      lookup_name = pt_dblink_synonym_lookup_name (name, qualified_name, sizeof (qualified_name));
+      /* a name longer than any synonym name can be is no synonym */
+      synonym_mop = (lookup_name != NULL) ? db_find_synonym (lookup_name) : NULL;
       if (synonym_mop == NULL)
 	{
-	  if (er_errid () == ER_SYNONYM_NOT_EXIST)
+	  if (lookup_name != NULL && er_errid () == ER_SYNONYM_NOT_EXIST)
 	    {
 	      er_clear ();
 	    }
