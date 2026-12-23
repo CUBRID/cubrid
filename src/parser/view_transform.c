@@ -17862,8 +17862,7 @@ mq_follow_selected_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_obje
 	}
       else
 	{
-	  has_own = (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE
-		     || !DB_IS_NULL (&att->default_value.value));
+	  has_own = SM_DEFAULT_SUPPLIES_VALUE (&att->default_value);
 	}
       if (entry->is_vclass == 0 || has_own)
 	{

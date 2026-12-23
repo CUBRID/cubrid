@@ -2318,6 +2318,20 @@ admin_conf_change (int master_shm_id, const char *br_name, const char *conf_name
       br_info_p->statement_pooling = val;
       shm_as_p->statement_pooling = val;
     }
+  else if (strcasecmp (conf_name, "MULTI_STATEMENT_UNEXECUTED") == 0)
+    {
+      int val;
+
+      val = conf_get_value_multi_stmt_unexecuted (conf_value);
+      if (val < 0)
+	{
+	  sprintf (admin_err_msg, "invalid value : %s", conf_value);
+	  goto set_conf_error;
+	}
+      /* a CAS reads it at each execution, so its connection need not be reset */
+      br_info_p->multi_stmt_unexecuted = (char) val;
+      shm_as_p->multi_stmt_unexecuted = (char) val;
+    }
   else if (strcasecmp (conf_name, "JDBC_CACHE") == 0)
     {
       int val;

@@ -892,6 +892,8 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 		 (ret_code < 0) ? "error:" : "", err_number_execute, get_tuple_count (srv_handle), elapsed_sec,
 		 elapsed_msec, (client_cache_reusable == TRUE) ? " (CC)" : "",
 		 (srv_handle->use_query_cache == true) ? " (QC)" : "", eid_string);
+  /* CBRD-27763: after the result line, so that the SQL log tools still pair the lines of the execution */
+  ux_log_unexecuted_statements (srv_handle, exec_func_name, ret_code);
 
   plan = db_get_execution_plan ();
 
@@ -1988,6 +1990,8 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
   cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false, "execute_array %s%d tuple %d time %d.%03d%s%s%s",
 		 (ret_code < 0) ? "error:" : "", err_info.err_number, get_tuple_count (srv_handle), elapsed_sec,
 		 elapsed_msec, "", (srv_handle->use_query_cache == true) ? " (QC)" : "", eid_string);
+  /* CBRD-27763: after the result line, as in fn_execute_internal () */
+  ux_log_unexecuted_statements (srv_handle, "execute_array", ret_code);
 
 
   query_timeout =
@@ -2019,7 +2023,7 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
 
 	      cas_slow_log_write_query_string (srv_handle->sql_stmt, (int) strlen (srv_handle->sql_stmt),
 					       (psr != NULL) ? &psr->hide_pwd_info : NULL);
-	      cas_common_bind_value_log (&query_start_time, 2, argc - 1, argv, 0, NULL,
+	      cas_common_bind_value_log (&query_start_time, arg_index, argc - 1, argv, 0, NULL,
 					 SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), true, CAS_SCHEMA_DEFAULT_CHARSET);
 	    }
 	  cas_slow_log_write (NULL, SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false,
