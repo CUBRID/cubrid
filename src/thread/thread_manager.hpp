@@ -40,6 +40,7 @@
 
 // other module includes
 #include "count_registry.hpp"
+#include "porting_inline.hpp"
 #include "base_flag.hpp"
 
 #include <type_traits>
@@ -348,7 +349,18 @@ namespace cubthread
   entry *get_main_entry (void);
 
   // get current thread's entry
-  entry &get_entry (void);
+  extern THREAD_LOCAL_TRIVIAL entry *tl_Entry_p;
+
+  inline entry &
+  get_entry (void)
+  {
+    // shouldn't be called
+    // todo: add thread_p to error manager; or something
+    // er_print_callstack (ARG_FILE_LINE, "warning: manager::get_entry is called");
+    // todo
+    assert (tl_Entry_p != NULL);
+    return *tl_Entry_p;
+  }
   void set_thread_local_entry (entry &tl_entry);      // for unit test easy mock-ups
   void clear_thread_local_entry (void);               // for unit test easy mock-ups
 

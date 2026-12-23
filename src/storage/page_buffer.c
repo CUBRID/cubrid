@@ -1604,35 +1604,20 @@ pgbuf_thread_variables_init (THREAD_ENTRY * thread_p)
 STATIC_INLINE unsigned int
 pgbuf_hash_func_mirror (const VPID * vpid)
 {
-#define VOLID_LSB_BITS 8
-  int i;
   unsigned int hash_val;
-  unsigned int volid_lsb;
-  unsigned int reversed_volid_lsb = 0;
-  unsigned int lsb_mask;
-  unsigned int reverse_mask;
+  unsigned int volid_lsb = vpid->volid & 0xFF;
+  unsigned int reversed_volid_lsb;
 
-  volid_lsb = vpid->volid;
-
-  lsb_mask = 1;
-  reverse_mask = 1 << (PGBUF_HASH_MAX_SIZE_BITS - 1);
-
-  for (i = VOLID_LSB_BITS; i > 0; i--)
-    {
-      if (volid_lsb & lsb_mask)
-	{
-	  reversed_volid_lsb |= reverse_mask;
-	}
-      reverse_mask = reverse_mask >> 1;
-      lsb_mask = lsb_mask << 1;
-    }
+  /* reverse the 8 bits: the first product and mask spread them, the second product gathers them in bits 32 to 39 */
+  reversed_volid_lsb =
+    (unsigned int) (((((UINT64) volid_lsb * 0x80200802ULL) & 0x0884422110ULL) * 0x0101010101ULL) >> 32) & 0xFF;
+  reversed_volid_lsb <<= PGBUF_HASH_MAX_SIZE_BITS - 8;
 
   /* the volume bits, reversed, are the highest bits of the bucket number whatever the size of the table is */
   hash_val = vpid->pageid ^ (reversed_volid_lsb >> pgbuf_Pool.buf_hash_volid_shift);
   hash_val = hash_val & pgbuf_Pool.buf_hash_mask;
 
   return hash_val;
-#undef VOLID_LSB_BITS
 }
 
 /*
