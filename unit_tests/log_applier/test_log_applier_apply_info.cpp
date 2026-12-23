@@ -1,0 +1,369 @@
+/*
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * test_log_applier_apply_info.cpp - when the apply info row is stored, and what a failed store leaves behind
+ *
+ * The store, its thread and the main loop's request are static in log_applier.c, so this file compiles it into itself,
+ * as test_log_applier_marker.cpp does. The client calls that need a server are defined below in place of the client
+ * library's: they count what the applier asks for and fail when a test tells them to. The thread runs for real; the
+ * tests wait for a count to be reached, never for a time to pass.
+ */
+
+#define CATCH_CONFIG_PREFIX_ALL
+#include "catch2/catch.hpp"
+
+#include "config.h"
+
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+#include "../../src/transaction/log_applier.c"
+
+namespace
+{
+  struct fake_server
+  {
+    std::mutex mutex;
+    std::condition_variable changed;
+    int updates = 0;		/* statements run, the update of the apply info row in these tests */
+    int commits = 0;		/* commits asked for, failed ones included */
+    int commits_done = 0;
+    int aborts = 0;
+    int fail_updates = 0;	/* how many of the next updates fail */
+    int fail_commits = 0;	/* how many of the next commits fail */
+    int error = NO_ERROR;	/* what a failed call returns */
+    INT64 updated_pageid = NULL_PAGEID;	/* committed_lsa_pageid of the last update */
+    INT64 stored_pageid = NULL_PAGEID;	/* committed_lsa_pageid of the last commit that succeeded */
+    INT64 stored_fail_counter = 0;	/* fail_counter of the last commit that succeeded */
+    INT64 updated_fail_counter = 0;
+  };
+
+  fake_server server;
+
+  LOG_HEADER log_header;
+
+  template <typename Predicate>
+  bool
+  wait_until (Predicate predicate)
+  {
+    std::unique_lock<std::mutex> lock (server.mutex);
+    /* the limit only ends a test that failed */
+    return server.changed.wait_for (lock, std::chrono::seconds (10), predicate);
+  }
+
+  int
+  calls_made ()
+  {
+    std::lock_guard<std::mutex> lock (server.mutex);
+    return server.updates + server.commits + server.aborts;
+  }
+
+  void
+  fail_next (int updates, int commits, int error)
+  {
+    std::lock_guard<std::mutex> lock (server.mutex);
+    server.fail_updates = updates;
+    server.fail_commits = commits;
+    server.error = error;
+  }
+
+  /* a fresh applier with a store interval of interval_msecs */
+  void
+  reset (int interval_msecs)
+  {
+    /* the update binds the database name and the log path in the charset of the database */
+    static const int lang_error = lang_init ();
+    CATCH_REQUIRE (lang_error == NO_ERROR);
+    CATCH_REQUIRE (lang_set_charset_lang ("en_US.iso88591") == NO_ERROR);
+
+    {
+      std::lock_guard<std::mutex> lock (server.mutex);
+      server.updates = server.commits = server.commits_done = server.aborts = 0;
+      server.fail_updates = server.fail_commits = 0;
+      server.error = NO_ERROR;
+      server.updated_pageid = server.stored_pageid = NULL_PAGEID;
+      server.updated_fail_counter = server.stored_fail_counter = 0;
+    }
+    prm_set_integer_value (PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS, interval_msecs);
+    la_init ("/test", 0);
+    la_Info.act_log.log_hdr = &log_header;
+    la_Info.stream_id = 1;
+  }
+
+  void
+  set_applied_up_to (LOG_PAGEID pageid)
+  {
+    la_Info.committed_lsa.pageid = pageid;
+    la_Info.committed_lsa.offset = 0;
+    la_Info.total_rows++;
+  }
+
+  /* what la_coordinator_retire_entry leaves for the store, then the callback that follows it */
+  int
+  retire_up_to (LOG_PAGEID pageid)
+  {
+    set_applied_up_to (pageid);
+    return la_coordinator_store_progress (NULL);
+  }
+
+  /* wait for the thread to leave an error for the coordinator */
+  int
+  wait_thread_error ()
+  {
+    const auto limit = std::chrono::steady_clock::now () + std::chrono::seconds (10);
+
+    while (la_apply_info_thread_get_error () == NO_ERROR && std::chrono::steady_clock::now () < limit)
+      {
+	std::this_thread::yield ();
+      }
+    return la_apply_info_thread_get_error ();
+  }
+}
+
+int
+db_execute_with_values (const char *, DB_QUERY_RESULT **result, DB_QUERY_ERROR *, int arg_count, DB_VALUE *vals)
+{
+  std::lock_guard<std::mutex> lock (server.mutex);
+
+  *result = NULL;
+  server.updates++;
+  server.changed.notify_all ();
+  if (server.fail_updates > 0)
+    {
+      server.fail_updates--;
+      return server.error;
+    }
+  if (arg_count == 22)
+    {
+      server.updated_pageid = db_get_bigint (&vals[0]);
+      server.updated_fail_counter = db_get_bigint (&vals[19]);
+    }
+  return 1;
+}
+
+extern "C" int
+db_query_end (DB_QUERY_RESULT *)
+{
+  return NO_ERROR;
+}
+
+extern "C" int
+db_commit_transaction (void)
+{
+  std::lock_guard<std::mutex> lock (server.mutex);
+
+  server.commits++;
+  server.changed.notify_all ();
+  if (server.fail_commits > 0)
+    {
+      server.fail_commits--;
+      return server.error;
+    }
+  server.commits_done++;
+  server.stored_pageid = server.updated_pageid;
+  server.stored_fail_counter = server.updated_fail_counter;
+  return NO_ERROR;
+}
+
+extern "C" int
+db_abort_transaction (void)
+{
+  std::lock_guard<std::mutex> lock (server.mutex);
+
+  server.aborts++;
+  server.changed.notify_all ();
+  return NO_ERROR;
+}
+
+extern "C" int
+db_ping_server (int, int *)
+{
+  return NO_ERROR;
+}
+
+int
+tran_reset_wait_times (int wait_in_msecs)
+{
+  return wait_in_msecs;
+}
+
+int
+la_stat_store (const LA_STAT_APPLIER *, LA_STAT_EXECUTE_FUNC)
+{
+  return NO_ERROR;
+}
+
+int
+la_worker_start_session (LA_WORKER_SESSION *session, int)
+{
+  er_init_sub_client_context ();
+  session->client_context_started = true;
+  return NO_ERROR;
+}
+
+void
+la_worker_end_session (LA_WORKER_SESSION *)
+{
+  er_final_sub_client_context ();
+}
+
+CATCH_TEST_CASE ("the thread stores again after a commit failed", "[log_applier_apply_info]")
+{
+  reset (10);
+  /* the server rolled the transaction back and is still up */
+  fail_next (0, 1, ER_LK_UNILATERALLY_ABORTED);
+
+  /* published as the thread starts. Nothing is published after it, as when the master has gone idle */
+  set_applied_up_to (100);
+  la_apply_info_thread_start ();
+  CATCH_REQUIRE (la_Apply_info_thread_running);
+  CATCH_CHECK (wait_until ([] { return server.stored_pageid == 100 && server.stored_fail_counter == 1; }));
+  /* the coordinator is not stopped by it */
+  CATCH_CHECK (la_apply_info_thread_get_error () == NO_ERROR);
+  CATCH_CHECK (retire_up_to (200) == NO_ERROR);
+  CATCH_CHECK (wait_until ([] { return server.stored_pageid == 200; }));
+
+  la_apply_info_thread_stop ();
+  CATCH_CHECK (server.aborts == 1);
+}
+
+CATCH_TEST_CASE ("the thread stores again after an update failed", "[log_applier_apply_info]")
+{
+  reset (10);
+  fail_next (1, 0, ER_LK_OBJECT_TIMEOUT_SIMPLE_MSG);
+
+  set_applied_up_to (100);
+  la_apply_info_thread_start ();
+  CATCH_REQUIRE (la_Apply_info_thread_running);
+
+  CATCH_CHECK (wait_until ([] { return server.stored_pageid == 100 && server.stored_fail_counter == 1; }));
+  CATCH_CHECK (la_apply_info_thread_get_error () == NO_ERROR);
+
+  la_apply_info_thread_stop ();
+  CATCH_CHECK (server.aborts == 1);
+}
+
+CATCH_TEST_CASE ("the thread stops on a commit that finds the server down", "[log_applier_apply_info]")
+{
+  reset (10);
+  fail_next (0, 1, ER_NET_SERVER_CRASHED);
+
+  la_apply_info_thread_start ();
+  CATCH_REQUIRE (la_Apply_info_thread_running);
+
+  CATCH_CHECK (wait_thread_error () == ER_NET_CANT_CONNECT_SERVER);
+  /* the error with which the main loop ends the run for applylogdb to connect again */
+  CATCH_CHECK (retire_up_to (100) == ER_NET_CANT_CONNECT_SERVER);
+
+  la_apply_info_thread_stop ();
+  CATCH_CHECK (server.commits == 1);
+  CATCH_CHECK (server.commits_done == 0);
+}
+
+CATCH_TEST_CASE ("without the thread only the main loop's store does database work", "[log_applier_apply_info]")
+{
+  struct timeval last_check = { 0, 0 };
+
+  reset (0);
+  CATCH_REQUIRE (!la_Apply_info_thread_running);
+
+  /* nothing to store yet */
+  CATCH_CHECK (la_coordinator_store_requested_apply_info () == NO_ERROR);
+  CATCH_CHECK (calls_made () == 0);
+
+  /* a retire, a server state record and the periodic commit only ask for the store */
+  CATCH_CHECK (retire_up_to (100) == NO_ERROR);
+  CATCH_CHECK (la_log_commit_in_background (true) == NO_ERROR);
+  CATCH_CHECK (retire_up_to (200) == NO_ERROR);
+  CATCH_CHECK (la_check_time_commit (&last_check, 0) == NO_ERROR);
+  CATCH_CHECK (calls_made () == 0);
+
+  /* the next pass of the main loop stores the last of them, and only once */
+  CATCH_CHECK (la_coordinator_store_requested_apply_info () == NO_ERROR);
+  CATCH_CHECK (server.stored_pageid == 200);
+  const int calls = calls_made ();
+  CATCH_CHECK (la_coordinator_store_requested_apply_info () == NO_ERROR);
+  CATCH_CHECK (calls_made () == calls);
+}
+
+CATCH_TEST_CASE ("without the thread a store waits for the interval since the last try", "[log_applier_apply_info]")
+{
+  /* an interval no test run reaches */
+  reset (3600 * 1000);
+  CATCH_REQUIRE (!la_Apply_info_thread_running);
+
+  /* a failed try counts as one too */
+  fail_next (0, 1, ER_LK_UNILATERALLY_ABORTED);
+  CATCH_CHECK (la_coordinator_commit_apply_info (false) == ER_LK_UNILATERALLY_ABORTED);
+  const int calls = calls_made ();
+
+  CATCH_CHECK (retire_up_to (100) == NO_ERROR);
+  CATCH_CHECK (la_coordinator_store_requested_apply_info () == NO_ERROR);
+  CATCH_CHECK (calls_made () == calls);
+  CATCH_CHECK (la_Apply_info_store_requested);
+}
+
+CATCH_TEST_CASE ("without the thread a failed store is tried again", "[log_applier_apply_info]")
+{
+  const bool commit_fails = GENERATE (false, true);
+
+  reset (0);
+  CATCH_REQUIRE (!la_Apply_info_thread_running);
+
+  fail_next (commit_fails ? 0 : 1, commit_fails ? 1 : 0, ER_LK_UNILATERALLY_ABORTED);
+  CATCH_CHECK (retire_up_to (100) == NO_ERROR);
+  CATCH_CHECK (la_coordinator_store_requested_apply_info () == NO_ERROR);
+  CATCH_CHECK (server.commits_done == 0);
+  CATCH_CHECK (server.aborts == 1);
+
+  /* nothing retires in between */
+  CATCH_CHECK (la_coordinator_store_requested_apply_info () == NO_ERROR);
+  CATCH_CHECK (server.stored_pageid == 100);
+  CATCH_CHECK (server.stored_fail_counter == 1);
+}
+
+CATCH_TEST_CASE ("without the thread a store that finds the server down stops the main loop",
+		 "[log_applier_apply_info]")
+{
+  reset (0);
+  CATCH_REQUIRE (!la_Apply_info_thread_running);
+
+  fail_next (0, 1, ER_NET_SERVER_CRASHED);
+  CATCH_CHECK (retire_up_to (100) == NO_ERROR);
+  CATCH_CHECK (la_coordinator_store_requested_apply_info () == ER_NET_CANT_CONNECT_SERVER);
+}
+
+CATCH_TEST_CASE ("a store the coordinator needs returns its commit error", "[log_applier_apply_info]")
+{
+  reset (0);
+  LSA_COPY (&la_Info.stored_required_lsa, &la_Info.final_lsa);
+  la_Info.required_lsa.pageid = 50;
+  la_Info.required_lsa.offset = 0;
+
+  /* la_change_state reports no new state after it */
+  fail_next (0, 1, ER_LK_UNILATERALLY_ABORTED);
+  CATCH_CHECK (la_coordinator_commit_apply_info (false) == ER_LK_UNILATERALLY_ABORTED);
+  CATCH_CHECK (server.aborts == 1);
+  /* the copied archives a restart from the stored position needs stay */
+  CATCH_CHECK (LSA_ISNULL (&la_Info.stored_required_lsa));
+
+  CATCH_CHECK (la_coordinator_commit_apply_info (false) == NO_ERROR);
+  CATCH_CHECK (la_Info.stored_required_lsa.pageid == 50);
+}
