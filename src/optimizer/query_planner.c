@@ -456,6 +456,7 @@ static bool qo_plan_drives_limit_only (QO_PLAN * plan);
 static int qo_check_limit_drive_plan_on_info (QO_INFO * info, QO_PLAN * plan);
 static void qo_generate_limit_drive_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * ni_entryp,
 					  BITSET * range_terms);
+static bool qo_index_has_statistics (const QO_ATTR_CUM_STATS * cum_statsp);
 static QO_PLAN_COMPARE_RESULT qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b);
 static QO_PLAN_COMPARE_RESULT qo_index_covering_plans_cmp (QO_PLAN *, QO_PLAN *);
 static QO_PLAN_COMPARE_RESULT qo_order_by_skip_plans_cmp (QO_PLAN *, QO_PLAN *);
@@ -20661,6 +20662,20 @@ qo_get_col_product_ndv (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int 
 }
 
 /*
+ * qo_index_has_statistics () - were the statistics of the index collected?
+ *   return: false for an index created or rebuilt after the last UPDATE STATISTICS of its table
+ *   cum_statsp(in): statistics of the index
+ *
+ * Note: the server sends 1 page and no key for such an index, however big it is. An index whose table was empty at the
+ *	 collection looks the same, and its size is not known any more either.
+ */
+static bool
+qo_index_has_statistics (const QO_ATTR_CUM_STATS * cum_statsp)
+{
+  return cum_statsp->keys > 0 || cum_statsp->pages > 1;
+}
+
+/*
  * qo_plan_iscan_terms_cmp () - compare 2 index scan plans with terms
  *   return:  one of {PLAN_COMP_UNK, PLAN_COMP_LT, PLAN_COMP_EQ, PLAN_COMP_GT}
  *   a(in):
@@ -20750,14 +20765,20 @@ qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b)
       /* both have the same range terms and same number of filters */
       if (a_cum && b_cum)
 	{
-	  /* take the smaller index pages */
-	  if (a_cum->pages < b_cum->pages)
+	  bool a_has_stats = qo_index_has_statistics (a_cum);
+	  bool b_has_stats = qo_index_has_statistics (b_cum);
+
+	  /* take the smaller index pages; the number says nothing for an index without statistics */
+	  if (a_has_stats == b_has_stats)
 	    {
-	      return PLAN_COMP_LT;
-	    }
-	  else if (a_cum->pages > b_cum->pages)
-	    {
-	      return PLAN_COMP_GT;
+	      if (a_cum->pages < b_cum->pages)
+		{
+		  return PLAN_COMP_LT;
+		}
+	      else if (a_cum->pages > b_cum->pages)
+		{
+		  return PLAN_COMP_GT;
+		}
 	    }
 
 	  assert (a_cum->pkeys_size <= BTREE_STATS_PKEYS_NUM);
@@ -20771,6 +20792,12 @@ qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b)
 	  else if (a_cum->pkeys_size > b_cum->pkeys_size)
 	    {
 	      return PLAN_COMP_GT;
+	    }
+
+	  /* as many columns: take the index whose size is known */
+	  if (a_has_stats != b_has_stats)
+	    {
+	      return a_has_stats ? PLAN_COMP_LT : PLAN_COMP_GT;
 	    }
 	}
 
