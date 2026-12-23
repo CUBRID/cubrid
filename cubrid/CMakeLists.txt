@@ -489,6 +489,14 @@ set(TRANSACTION_SOURCES
   ${TRANSACTION_DIR}/log_recovery_redo_parallel.cpp
   ${TRANSACTION_DIR}/log_system_tran.cpp
   ${TRANSACTION_DIR}/log_tran_table.c
+  ${WRITESET_DIR}/writeset.cpp
+  ${WRITESET_DIR}/writeset_config.cpp
+  ${WRITESET_DIR}/writeset_history.cpp
+  ${WRITESET_DIR}/writeset_stat.cpp
+  ${WRITESET_DIR}/writeset_key_hash.cpp
+  ${WRITESET_DIR}/writeset_history_map.cpp
+  ${WRITESET_DIR}/writeset_order.cpp
+  ${WRITESET_DIR}/writeset_trace.cpp
   ${TRANSACTION_DIR}/log_writer.c
   ${TRANSACTION_DIR}/mvcc.c
   ${TRANSACTION_DIR}/mvcc_active_tran.cpp
@@ -524,6 +532,12 @@ set(TRANSACTION_HEADERS
   ${TRANSACTION_DIR}/log_storage.hpp
   ${TRANSACTION_DIR}/log_system_tran.hpp
   ${TRANSACTION_DIR}/log_volids.hpp
+  ${WRITESET_DIR}/writeset.hpp
+  ${WRITESET_DIR}/writeset_history.hpp
+  ${WRITESET_DIR}/writeset_history_map.hpp
+  ${WRITESET_DIR}/writeset_stat.hpp
+  ${WRITESET_DIR}/writeset_key_hash.hpp
+  ${WRITESET_DIR}/writeset_types.hpp
   ${TRANSACTION_DIR}/mvcc.h
   ${TRANSACTION_DIR}/mvcc_active_tran.hpp
   ${TRANSACTION_DIR}/mvcc_table.hpp
@@ -561,6 +575,11 @@ set(STORAGE_SOURCES
   ${STORAGE_DIR}/heap_oos.cpp
   ${STORAGE_DIR}/heap_oos_value_ref.cpp
   ${STORAGE_DIR}/heap_pending_record.cpp
+  ${STORAGE_DIR}/internal_lob_file.cpp
+  ${STORAGE_DIR}/internal_lob_upload.cpp
+  ${STORAGE_DIR}/internal_lob_stream_session.cpp
+  ${STORAGE_DIR}/internal_lob_dml_session.cpp
+  ${STORAGE_DIR}/internal_lob_dml_executor.cpp
   ${STORAGE_DIR}/oid.c
   ${STORAGE_DIR}/oos_file.cpp
   ${STORAGE_DIR}/oos_util.cpp
@@ -618,6 +637,7 @@ set(LOADDB_SOURCES
   ${LOADDB_DIR}/load_db_value_converter.cpp
   ${LOADDB_DIR}/load_driver.cpp
   ${LOADDB_DIR}/load_error_handler.cpp
+  ${LOADDB_DIR}/load_internal_lob.cpp
   ${LOADDB_DIR}/load_semantic_helper.cpp
   ${LOADDB_DIR}/load_server_loader.cpp
   ${LOADDB_DIR}/load_session.cpp
@@ -631,10 +651,12 @@ set(LOADDB_HEADERS
   ${LOADDB_DIR}/load_db_value_converter.hpp
   ${LOADDB_DIR}/load_driver.hpp
   ${LOADDB_DIR}/load_error_handler.hpp
+  ${LOADDB_DIR}/load_internal_lob.hpp
   ${LOADDB_DIR}/load_semantic_helper.hpp
   ${LOADDB_DIR}/load_server_loader.hpp
   ${LOADDB_DIR}/load_session.hpp
   ${LOADDB_DIR}/load_worker_manager.hpp
+  ${LOADDB_DIR}/internal_lob_stream_kind.h
   )
 
 list(APPEND CONNECTION_SOURCES ${CONNECTION_DIR}/heartbeat.c)

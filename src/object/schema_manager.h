@@ -247,6 +247,7 @@ extern int sm_att_default_value (MOP classop, const char *name, DB_VALUE * value
 				 DB_DEFAULT_EXPR_TYPE ** on_update_expr);
 
 extern int sm_class_check_uniques (MOP classop);
+extern INT64 sm_min_record_size (SM_ATTRIBUTE * attributes);
 extern BTID *sm_find_index (MOP classop, char **att_names, int num_atts, bool unique_index_only,
 			    bool skip_prefix_length_index, BTID * btid);
 
@@ -258,6 +259,7 @@ extern void sm_bump_local_schema_version (void);
 extern unsigned int sm_global_schema_version (void);
 extern void sm_bump_global_schema_version (void);
 extern struct parser_context *sm_virtual_queries (struct parser_context *parser, DB_OBJECT * class_object);
+extern struct parser_context *sm_cached_virtual_queries (struct parser_context *parser, DB_OBJECT * class_object);
 
 
 extern int sm_flush_objects (MOP obj);

@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -217,15 +216,12 @@ namespace stmt_cache
     return record_of (session)->kept;
   }
 
-  /* the locks a new compilation's class prefetch takes (pt_class_pre_fetch ()), in one request that also brings the
-   * classes: finding them by name afterwards stays in the workspace */
+  /* the class locks a new compilation's class prefetch takes (pt_class_pre_fetch ()), in one request that also brings
+   * the classes: finding them by name afterwards stays in the workspace. The repeatable read lock is left to
+   * lock_rep_read (). */
   static bool
   lock_classes (PARSER_CONTEXT *parser)
   {
-    /* only the repeatable read lock already taken: the hint records the one it is given as taken even when the server
-     * fails to take it, so a lock still to take is left to lock_rep_read () */
-    const LOCK lock_rr_tran = TM_TRAN_REP_READ_LOCK ();
-
     try
       {
 	/* no count optimization flag, which sends the hint to the server even for locked classes: an execution that
@@ -234,7 +230,7 @@ namespace stmt_cache
 	std::vector<LC_PREFETCH_FLAGS> flags (parser->num_lcks_classes, LC_PREF_FLAG_LOCK);
 
 	return locator_lockhint_classes (parser->num_lcks_classes, (const char **) parser->lcks_classes, locks.data (),
-					 parser->lcks_need_subclasses, flags.data (), true, lock_rr_tran)
+					 parser->lcks_need_subclasses, flags.data (), true, NULL_LOCK)
 	       == LC_CLASSNAME_EXIST;
       }
     catch (const std::bad_alloc &)
