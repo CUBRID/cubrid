@@ -872,7 +872,7 @@ namespace
     return 1.0;
   }
 
-  /* The scan demotes each page it leaves to the LRU bottom (pgbuf_mark_page_for_lru_bottom),
+  /* The scan demotes each page it read from disk to the LRU bottom (pgbuf_mark_new_page_for_lru_bottom),
    * but only when the heap is large enough that its pages are not worth keeping resident: a
    * small hot table (a code table an OLTP load keeps reading) fits in the buffer pool, and
    * demoting its pages during UPDATE STATISTICS would turn the next lookups into disk re-reads.
@@ -957,7 +957,7 @@ namespace
 	m_demote_on_leave = demote_on_leave;
       }
 
-      /* whether the scan should demote each page it leaves to the LRU bottom: true only for a heap
+      /* whether the scan should demote each page it read from disk to the LRU bottom: true only for a heap
        * large enough that keeping its pages resident is not worthwhile (see
        * histogram_scan_should_demote_pages) */
       bool should_demote () const
@@ -1416,7 +1416,7 @@ namespace
 	  {
 	    if (part.should_demote ())
 	      {
-		pgbuf_mark_page_for_lru_bottom (thread_p, scan_cache.page_watcher.pgptr);
+		pgbuf_mark_new_page_for_lru_bottom (thread_p, scan_cache.page_watcher.pgptr);
 	      }
 	    pgbuf_ordered_unfix (thread_p, &scan_cache.page_watcher);
 	  }
