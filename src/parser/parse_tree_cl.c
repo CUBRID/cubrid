@@ -22400,6 +22400,15 @@ pt_print_create_package (PARSER_CONTEXT * parser, PT_NODE * p)
   r1 = pt_print_bytes (parser, p->info.pkg.name);
   q = pt_append_varchar (parser, q, r1);
 
+  if (p->info.pkg.auth_id == PT_AUTHID_OWNER)
+    {
+      q = pt_append_nulstring (parser, q, parser->flag.is_unloading_plcsql_def ? " AUTHID OWNER" : " authid owner");
+    }
+  else if (p->info.pkg.auth_id == PT_AUTHID_CALLER)
+    {
+      q = pt_append_nulstring (parser, q, parser->flag.is_unloading_plcsql_def ? " AUTHID CALLER" : " authid caller");
+    }
+
   if (parser->flag.is_unloading_plcsql_def && p->info.pkg.block != NULL && p->info.pkg.block->info.sp_body.impl != NULL)
     {
       /*

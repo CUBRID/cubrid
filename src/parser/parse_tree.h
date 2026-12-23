@@ -3961,6 +3961,7 @@ struct pt_package_info
   PT_NODE *block;		/* C, pl/csql code block beginning with AS/IS */
   PT_NODE *comment;		/* C A */
   PT_NODE *owner;		/* A, for ALTER PACKAGE name OWNER TO new_owner */
+  PT_MISC_TYPE auth_id;		/* C, PT_AUTHID_OWNER, PT_AUTHID_CALLER, or PT_MISC_DUMMY if not given */
   unsigned or_replace:1;	/* C, OR REPLACE clause */
   unsigned if_exists:1;		/* D, IF EXISTS clause */
   unsigned for_body:1;		/* C D, 1 package body, 0 package spec */

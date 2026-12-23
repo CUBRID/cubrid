@@ -693,6 +693,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <number> opt_replication_option
 %type <number> opt_access_modifier
 %type <number> opt_authid
+%type <number> opt_pkg_authid
 %type <number> opt_deterministic
 %type <number> sensitivity_label_kind
 %type <number> sensitivity_label_info_type_or_source
@@ -3072,8 +3073,9 @@ create_stmt
                 }
           opt_body                                      /* 5 */
 	  package_name_without_dot                      /* 6 */
-	  is_or_as plcsql_text                          /* 7, 8 */
-	  opt_comment_spec				/* 9 */
+	  opt_pkg_authid                                /* 7 */
+	  is_or_as plcsql_text                          /* 8, 9 */
+	  opt_comment_spec				/* 10 */
 		{{
                         pop_msg();
 
@@ -3087,7 +3089,7 @@ create_stmt
 			    plcsql_block->info.sp_body.lang = SP_LANG_PLCSQL;
                             if (g_query_string) {
                                 plcsql_block->info.sp_body.impl = pt_create_string_literal_node_w_charset_coll(
-                                        g_query_string + g_plcsql_text_pos, $8);
+                                        g_query_string + g_plcsql_text_pos, $9);
                             } else {
                                 // loaddb -s <file> or csql -i <file> --no-single-line: no original buffer.
                                 // Get the SQL user text and the block from the file, as for stored procedures.
@@ -3095,8 +3097,8 @@ create_stmt
                                 assert(this_parser->file);
 
                                 int start = @1.buffer_pos - 6;  // 6 : length of "create"
-                                int spec_start = @7.buffer_pos; // right after is_or_as
-                                int spec_end = @8.buffer_pos;
+                                int spec_start = @8.buffer_pos; // right after is_or_as
+                                int spec_end = @9.buffer_pos;
                                 int end = @$.buffer_pos;
                                 if (pt_set_plcsql_body_impl(node, plcsql_block, start, spec_start, spec_end, end) < 0) {
                                     PT_ERROR (this_parser, node, "failed to get the user SQL from the input file");
@@ -3108,7 +3110,15 @@ create_stmt
                         node->info.pkg.or_replace = $2;
                         node->info.pkg.for_body = $5;
                         node->info.pkg.name = $6;
-                        node->info.pkg.comment = $9;
+                        node->info.pkg.auth_id = (PT_MISC_TYPE) $7;
+                        node->info.pkg.comment = $10;
+
+                        // AUTHID is a property of the package, given in its specification as in Oracle. The PL/CSQL
+                        // compiler refuses AUTHID CALLER and AUTHID CURRENT_USER, which are not supported yet.
+                        if ($5 && $7 != PT_MISC_DUMMY)
+                          {
+                            PT_ERROR (this_parser, node, "AUTHID cannot be given for a package body");
+                          }
 
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
@@ -12322,6 +12332,17 @@ opt_authid
         | AUTHID CURRENT_USER
                 {{
                         $$ = PT_AUTHID_CALLER; 
+                }}
+        ;
+
+opt_pkg_authid
+        : /* empty */
+                {{
+                        $$ = PT_MISC_DUMMY;
+                }}
+        | opt_authid
+                {{
+                        $$ = $1;
                 }}
         ;
 

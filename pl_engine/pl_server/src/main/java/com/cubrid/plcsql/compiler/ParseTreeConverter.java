@@ -127,6 +127,12 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         }
         unitName = name;
 
+        if (specContext.authid_spec() != null && specContext.authid_spec().authid_caller() != null) {
+            throw new SemanticError(
+                    Misc.getLineColumnOf(specContext.authid_spec()), // s448
+                    "invoker's rights (AUTHID CALLER or AUTHID CURRENT_USER) are not supported yet");
+        }
+
         // The package initialization (the initial values of the package variables/constants and
         // the package initializer) runs when the package class is used first, which can be in a
         // call to a PARALLEL_ENABLE function, where the server-side SQL is forbidden. So, if the
