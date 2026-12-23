@@ -5693,17 +5693,13 @@ qexec_hash_gby_mem_limit (void)
 }
 
 /*
- * qexec_hash_gby_budget () - the bytes the table may take now: what its work area was granted, or max_agg_hash_size
+ * qexec_hash_gby_budget () - the bytes the table may take: what its work area was granted, or max_agg_hash_size
  *   context(in): the table
  */
-static UINT64
-qexec_hash_gby_budget (AGGREGATE_HASH_CONTEXT * context)
+static inline UINT64
+qexec_hash_gby_budget (const AGGREGATE_HASH_CONTEXT * context)
 {
-  if (!context->wm_area.registered)
-    {
-      return qexec_hash_gby_mem_limit ();
-    }
-  return (UINT64) workmem_area_check_grant (&context->wm_area);
+  return context->wm_area.registered ? (UINT64) context->wm_area.grant_bytes : qexec_hash_gby_mem_limit ();
 }
 
 /*
@@ -5714,17 +5710,16 @@ qexec_hash_gby_budget (AGGREGATE_HASH_CONTEXT * context)
  * their group (a long key, a MAX of strings) is on that heap and is counted there; hash_size, the estimate the table is kept
  * within its budget by, has both.
  */
-static void
+static inline void
 qexec_hash_gby_report_used (AGGREGATE_HASH_CONTEXT * context)
 {
   const MHT_TABLE *ht = context->hash_table;
-  const size_t used = qdata_slab_bytes (context->slab) + sizeof (HENTRY_PTR) * ht->size
-    + sizeof (HENTRY) * ((size_t) ht->nentries + ht->nprealloc_entries);
-  const size_t pages = DB_ALIGN (used, (size_t) 4096);
 
-  if (pages != context->wm_area.used_bytes)
+  /* the first group, which takes the first work buffer, and then one group of 256 */
+  if ((ht->nentries & 255) == 1)
     {
-      (void) workmem_area_set_used (&context->wm_area, pages);
+      (void) workmem_area_set_used (&context->wm_area, qdata_slab_bytes (context->slab) + sizeof (HENTRY_PTR) * ht->size
+				    + sizeof (HENTRY) * ((size_t) ht->nentries + ht->nprealloc_entries));
     }
 }
 
@@ -18976,6 +18971,7 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
   st->n_pend = 0;
   *done = stop;
 
+  (void) workmem_area_check_grant (&ctx->wm_area);
   if ((UINT64) MAX (ctx->hash_size, 0) > qexec_hash_gby_budget (ctx))
     {
       n_note = qexec_gby_index_note (st, ctx, note_he, note_slot);
