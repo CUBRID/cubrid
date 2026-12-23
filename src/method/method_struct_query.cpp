@@ -120,7 +120,7 @@ namespace cubmethod
       {
 	this->is_non_null = 1;
       }
-    else if (is_non_null < 0)
+    else
       {
 	this->is_non_null = 0;
       }

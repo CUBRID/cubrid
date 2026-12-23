@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -52,12 +51,13 @@ struct btsort_rec_header
   UINT16 is_bigone:1;		/* the record holds the VPID of a record of the multipage file */
   UINT16 has_null:1;		/* the key is NULL or a multi-column key with a NULL column */
   UINT8 key_off;		/* offset of the key from the start of the record */
-  UINT8 flags;			/* BTSORT_REC_HAS_INSID | BTSORT_REC_HAS_DELID */
+  UINT8 flags;			/* BTSORT_REC_HAS_CLASS_OID | BTSORT_REC_HAS_INSID | BTSORT_REC_HAS_DELID */
 };
 static_assert (sizeof (BTSORT_REC_HEADER) == 4, "the sort record header must stay 4 bytes wide");
 
 #define BTSORT_REC_HEADER_SIZE      ((int) sizeof (BTSORT_REC_HEADER))
 #define BTSORT_REC_MAX_LENGTH       0x3FFF	/* the length field of the header is 14 bits wide */
+#define BTSORT_REC_HAS_CLASS_OID    ((UINT8) 0x20)	/* class OID stored (unique index, not the top class) */
 #define BTSORT_REC_HAS_INSID        ((UINT8) 0x40)	/* insert MVCCID stored (row not all-visible) */
 #define BTSORT_REC_HAS_DELID        ((UINT8) 0x80)	/* delete MVCCID stored */
 

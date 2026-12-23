@@ -123,7 +123,7 @@ namespace cubpl
 
     set_cs_command (METHOD_REQUEST_END);
     std::vector<int> handler_vec (m_stack_handler_id.begin (), m_stack_handler_id.end ());
-    int error = send_data_to_client_no_reply (handler_vec);
+    int error = send_request_end (handler_vec);
     m_stack_handler_id.clear ();
 
     // restore to callback mode
@@ -284,8 +284,11 @@ namespace cubpl
   int
   execution_stack::check_interrupt ()
   {
+    LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (m_thread_p);
+    INT64 now;
     session *sess = get_session ();
-    if (sess == nullptr || (!sess->is_call_deadline_passed () && !sess->is_interrupted ()))
+    if (sess == nullptr || (!sess->is_call_deadline_passed () && !sess->is_interrupted ()
+			    && (tdes == nullptr || !logtb_is_query_deadline_passed (tdes, &now))))
       {
 	return NO_ERROR;
       }

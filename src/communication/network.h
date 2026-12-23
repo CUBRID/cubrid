@@ -312,6 +312,13 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_READ) \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_RELEASE) \
   \
+  /* the transitional internal LOB upload-token protocol */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_UPLOAD_RELEASE) \
+  /* END of an internal LOB DML stream, whose statement may call back to the client */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_DML_END) \
+  /* the internal LOB locators a session's client was given, kept in the session when a CAS lets the client go */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_ISSUED) \
+  \
   /* what the cached XASL of an XASL_ID writes, for a stored procedure inside a SQL statement */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_QM_QUERY_GET_STMT_INFO) \
   \
@@ -326,7 +333,11 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_GETPACK_GLOBAL_TRAN) \
   \
   /* the smallest or largest key of an index, for the optimizer's estimate past a stale histogram */ \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY) \
+  \
+  /* cubrid killtran on a distributed (2PC) transaction, and the check of the CAS for a heuristic decision */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_RESOLVE) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC)
 
 enum net_server_request
 {
