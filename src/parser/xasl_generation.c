@@ -20578,6 +20578,18 @@ pt_gen_optimized_plan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
 	}
       else
 	{
+	  const QO_PLAN *scan_plan = plan;
+
+	  /* a block that reads one row is not worth a worker (check_parallel_subquery_possible ()) */
+	  while (scan_plan->plan_type == QO_PLANTYPE_SORT)
+	    {
+	      scan_plan = scan_plan->plan_un.sort.subplan;
+	    }
+	  if (xasl->spec_list != NULL && qo_is_all_unique_index_columns_are_equi_terms ((QO_PLAN *) scan_plan))
+	    {
+	      ACCESS_SPEC_SET_FLAG (xasl->spec_list, ACCESS_SPEC_FLAG_ONE_KEY);
+	    }
+
 	  /* if the user asked for a descending scan, force it on all iscans */
 	  if (select_node->info.query.q.select.hint & PT_HINT_USE_IDX_DESC)
 	    {

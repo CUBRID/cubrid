@@ -527,6 +527,18 @@ namespace parallel_query_execute
       }
   }
 
+  /* A block that looks up one key of a unique index and runs nothing else takes less than handing it to a worker and
+   * waiting for it: it runs inline on the main thread. Only what the index proves counts: a plan is shared by the
+   * values its statement runs with, so an estimate made for one of them does not hold for the others. */
+  static bool reads_one_row (const XASL_NODE *xasl)
+  {
+    return ((xasl->type == BUILDLIST_PROC || xasl->type == BUILDVALUE_PROC) && xasl->spec_list != nullptr
+	    && xasl->spec_list->next == nullptr && ACCESS_SPEC_IS_FLAGED (xasl->spec_list, ACCESS_SPEC_FLAG_ONE_KEY)
+	    && xasl->merge_spec == nullptr && xasl->scan_ptr == nullptr && xasl->aptr_list == nullptr
+	    && xasl->dptr_list == nullptr && xasl->fptr_list == nullptr && xasl->connect_by_ptr == nullptr
+	    && (xasl->type != BUILDLIST_PROC || xasl->proc.buildlist.eptr_list == nullptr));
+  }
+
   void xasl_checker::add_xasl_recursive (XASL_NODE *xasl)
   {
     if (!xasl)
@@ -578,7 +590,11 @@ namespace parallel_query_execute
 	/* CTE_PROC runs before jobs; HASHBUILD_PROC runs inline on the main thread because
 	 * parallel_query_execute::execute_job_internal preserves only xasl->list_id and destroys build_state in
 	 * qexec_clear_xasl_for_parallel_aptr (). */
-	if (aptr->type != CTE_PROC && aptr->type != HASHBUILD_PROC)
+	if (reads_one_row (aptr))
+	  {
+	    XASL_SET_FLAG (aptr, XASL_NO_PARALLEL_SUBQUERY);
+	  }
+	else if (aptr->type != CTE_PROC && aptr->type != HASHBUILD_PROC)
 	  {
 	    m_aptr_set.insert (aptr);
 	  }
@@ -652,7 +668,11 @@ namespace parallel_query_execute
 	    add_xasl_recursive (aptr);
 	    m_xasl_map.insert (std::make_pair (xasl, aptr));
 	    m_aptr_head_set.insert (xasl);
-	    if (aptr->type != CTE_PROC && aptr->type != HASHBUILD_PROC)
+	    if (reads_one_row (aptr))
+	      {
+		XASL_SET_FLAG (aptr, XASL_NO_PARALLEL_SUBQUERY);
+	      }
+	    else if (aptr->type != CTE_PROC && aptr->type != HASHBUILD_PROC)
 	      {
 		m_aptr_set.insert (aptr);
 	      }
