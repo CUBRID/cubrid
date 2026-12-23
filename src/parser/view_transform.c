@@ -252,6 +252,7 @@ static DB_AUTH mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE *
 static DB_AUTH mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB_AUTH * column_auth);
 static void mq_set_union_query (PARSER_CONTEXT * parser, PT_NODE * statement, PT_MISC_TYPE is_union);
 static PT_NODE *mq_flatten_union (PARSER_CONTEXT * parser, PT_NODE * statement);
+static PT_NODE *mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE_INFO * info);
 static PT_NODE *mq_rewrite_agg_names (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_rewrite_agg_names_post (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static bool mq_conditionally_add_objects (PARSER_CONTEXT * parser, PT_NODE * flat, DB_OBJECT *** classes, int *index,
@@ -327,7 +328,10 @@ static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE *
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
 static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
-static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
+static PT_NODE *mq_dblink_find_corr_key_term (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
+					      PT_DBLINK_INFO * dinfo);
+static void mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
+					   PT_DBLINK_INFO * dinfo);
 static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					   PT_DBLINK_INFO * dinfo);
 static PT_NODE *mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
@@ -1147,6 +1151,51 @@ mq_flatten_union (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * mq_push_expr_to_derived() - appends an expression to the select list of the derived table and returns the name
+ *                             of the new derived column that replaces it
+ *   return: the name node
+ *   parser(in):
+ *   node(in): the expression; it moves to the derived select list
+ *   info(in):
+ */
+static PT_NODE *
+mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE_INFO * info)
+{
+  PT_NODE *derived_select = info->derived_select;
+  PT_NODE *new_from = info->new_from;
+  PT_NODE *node_next, *data_type, *temp;
+  PT_TYPE_ENUM type;
+  int line_no, col_no, is_hidden_column;
+  int i;
+
+  node_next = node->next;
+  type = node->type_enum;
+  data_type = parser_copy_tree_list (parser, node->data_type);
+
+  node->next = NULL;
+  for (i = 0, temp = derived_select->info.query.q.select.list; temp; temp = temp->next, i++)
+    ;				/* empty */
+
+  derived_select->info.query.q.select.list = parser_append_node (node, derived_select->info.query.q.select.list);
+  line_no = node->line_number;
+  col_no = node->column_number;
+  is_hidden_column = node->flag.is_hidden_column;
+  node = pt_name (parser, mq_generate_name (parser, "a", &i));
+  node->info.name.meta_class = PT_NORMAL;
+  node->info.name.spec_id = new_from->info.spec.id;
+  node->next = node_next;
+  node->type_enum = type;
+  node->data_type = data_type;
+  node->line_number = line_no;
+  node->column_number = col_no;
+  node->flag.is_hidden_column = is_hidden_column;
+
+  mq_insert_symbol (parser, &new_from->info.spec.as_attr_list, node);
+
+  return node;
+}
+
+/*
  * mq_rewrite_agg_names() - re-sets PT_NAME node ids for conversion of
  *     aggregate selects. It also coerces path expressions into names, and
  *     pushes subqueries and SET() functions down into the derived table.
@@ -1330,35 +1379,25 @@ mq_rewrite_agg_names (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, i
       /* rewrite if necessary */
       if (agg_found)
 	{
-	  node_next = node->next;
-	  type = node->type_enum;
-	  data_type = parser_copy_tree_list (parser, node->data_type);
-
-	  node->next = NULL;
-	  for (i = 0, temp = derived_select->info.query.q.select.list; temp; temp = temp->next, i++)
-	    ;			/* empty */
-
-	  derived_select->info.query.q.select.list =
-	    parser_append_node (node, derived_select->info.query.q.select.list);
-	  line_no = node->line_number;
-	  col_no = node->column_number;
-	  is_hidden_column = node->flag.is_hidden_column;
-	  node = pt_name (parser, mq_generate_name (parser, "a", &i));
-	  node->info.name.meta_class = PT_NORMAL;
-	  node->info.name.spec_id = new_from->info.spec.id;
-	  node->next = node_next;
-	  node->type_enum = type;
-	  node->data_type = data_type;
-	  node->line_number = line_no;
-	  node->column_number = col_no;
-	  node->flag.is_hidden_column = is_hidden_column;
-
-	  mq_insert_symbol (parser, &new_from->info.spec.as_attr_list, node);
+	  node = mq_push_expr_to_derived (parser, node, info);
 
 	  /* once we push it, we don't need to dive in */
 	  *continue_walk = PT_LIST_WALK;
 	}
       break;
+
+    case PT_EXPR:
+      /* LEVEL, PRIOR, CONNECT_BY_ROOT, ... are evaluated by the CONNECT BY that moved to the derived table */
+      if (info->depth == 0 && derived_select->info.query.q.select.connect_by != NULL
+	  && PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op))
+	{
+	  node = mq_push_expr_to_derived (parser, node, info);
+
+	  /* once we push it, we don't need to dive in */
+	  *continue_walk = PT_LIST_WALK;
+	}
+      break;
+
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
@@ -4620,7 +4659,9 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
       else
 	{
 	  /* Getting here means there were NO vclasses.  all classes involved are "real" classes, so don't rewrite this
-	   * tree. */
+	   * tree. CBRD-27976: the copies of the classes taken for the authorization check are not used */
+	  parser_free_tree (parser, real_classes);
+	  real_classes = NULL;
 	}
 
       /* free intermediate tree */
@@ -7085,30 +7126,76 @@ mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
 }
 
 /*
- * mq_dblink_mark_pushed_corr_eq () - flag the correlated equality term(s) already shipped
+ * mq_dblink_find_corr_key_term () - the correlated equality on the key column
+ *   return: the first such term in the WHERE list, or NULL
+ *   A term must pass mq_dblink_is_corr_eq () and be on corr_key_col_names[0].
+ *   There is one key today, so that is the only name to match.
+ */
+static PT_NODE *
+mq_dblink_find_corr_key_term (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
+{
+  PT_NODE *term, *remote;
+  const char *col;
+  PT_NODE *from = statement->info.query.q.select.from;
+  UINTPTR dblink_sid = spec->info.spec.id;
+
+  if (dinfo->corr_key_count <= 0 || dinfo->corr_key_col_names[0] == NULL)
+    {
+      return NULL;
+    }
+
+  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
+	{
+	  col = mq_dblink_extract_col_name (parser, remote);
+	  if (col != NULL && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
+	    {
+	      return term;
+	    }
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * mq_dblink_mark_pushed_corr_eq () - flag the correlated equality term already shipped
  *   into conn_sql ("WHERE col = ?") in the enclosing SELECT's WHERE list.  The remote server
  *   filters the rows, so the term never runs locally: XASL generation excludes flagged terms
  *   from access_pred and the plan-dump printers hide them.  The term itself must STAY in the
  *   tree — the planner re-derives correlation by scanning the tree for outer references
  *   (get_local_subqueries), so a subquery whose only outer reference is unlinked is reset to
  *   uncorrelated, executes only once, and returns the first row's value for every outer row.
- *   Flags only the terms
- *   mq_dblink_is_corr_eq() accepts — the same predicate mq_detect_dblink_corr_eq() used to
- *   select the push — so constant filters, inner-only equalities, and or_next/on_cond terms
- *   are left untouched.
+ *   Only the term on the key column is flagged.  Another correlated equality can come in from
+ *   outside a derived table after the key was picked.  It stays local, and so does its flag
+ *   from an earlier rewrite.
+ *   Constant filters, inner-only equalities, and or_next/on_cond terms are left untouched.
  */
 static void
-mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
+mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
 {
-  PT_NODE *term;
+  PT_NODE *term, *key_term;
   PT_NODE *from = statement->info.query.q.select.from;
   UINTPTR dblink_sid = spec->info.spec.id;
 
+  key_term = mq_dblink_find_corr_key_term (parser, statement, spec, dinfo);
+
   for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
     {
-      if (mq_dblink_is_corr_eq (term, dblink_sid, from, NULL, NULL))
+      if (!mq_dblink_is_corr_eq (term, dblink_sid, from, NULL, NULL))
+	{
+	  continue;
+	}
+
+      /* No term on the key column: flag them all, so XASL generation still finds an outer value. */
+      if (key_term == NULL || term == key_term)
 	{
 	  PT_EXPR_INFO_SET_FLAG (term, PT_EXPR_INFO_DBLINK_PUSHED);
+	}
+      else
+	{
+	  PT_EXPR_INFO_CLEAR_FLAG (term, PT_EXPR_INFO_DBLINK_PUSHED);
 	}
     }
 }
@@ -7118,18 +7205,12 @@ mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
  *   mq_rewrite_dblink_as_subquery () picks the key before mq_rewrite runs.
  *   qo_reduce_equality_terms () may then put an outer constant into its equality.
  *   e.g. "r.id = l.id" with "l.id = 1" outside becomes "r.id = 1".
- *   A term must pass the test of mq_dblink_mark_pushed_corr_eq () and be on the key column.
- *   The mark itself does not check the column.
- *   There is one key today, so corr_key_col_names[0] is the only name to match.
+ *   The key stays when mq_dblink_find_corr_key_term () finds its term.
  *   A key without a name is dropped, the safe side.
  */
 static void
 mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
 {
-  PT_NODE *term, *remote;
-  const char *col;
-  PT_NODE *from = statement->info.query.q.select.from;
-  UINTPTR dblink_sid = spec->info.spec.id;
   PARSER_VARCHAR *saved_rewritten;
   bool saved_has_where;
 
@@ -7139,17 +7220,9 @@ mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
       return;
     }
 
-  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
+  if (mq_dblink_find_corr_key_term (parser, statement, spec, dinfo) != NULL)
     {
-      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
-	{
-	  col = mq_dblink_extract_col_name (parser, remote);
-	  if (col != NULL && dinfo->corr_key_col_names[0] != NULL
-	      && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
-	    {
-	      return;
-	    }
-	}
+      return;
     }
 
   /* mq_dblink_clear_corr_keys () also clears rewritten. Keep its non-correlated SQL. */
@@ -7438,7 +7511,7 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
   if (spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE && subquery != NULL
       && subquery->node_type == PT_DBLINK_TABLE && subquery->info.dblink_table.corr_sql_built)
     {
-      mq_dblink_mark_pushed_corr_eq (statement, spec);
+      mq_dblink_mark_pushed_corr_eq (parser, statement, spec, &subquery->info.dblink_table);
     }
 
   return push_cnt;
@@ -8728,6 +8801,19 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
 
   derived->info.query.q.select.group_by = agg_sel->info.query.q.select.group_by;
   agg_sel->info.query.q.select.group_by = NULL;
+
+  /* the hierarchy is built before the aggregation, so the hierarchical clauses move with the FROM and WHERE */
+  derived->info.query.q.select.connect_by = agg_sel->info.query.q.select.connect_by;
+  agg_sel->info.query.q.select.connect_by = NULL;
+  derived->info.query.q.select.start_with = agg_sel->info.query.q.select.start_with;
+  agg_sel->info.query.q.select.start_with = NULL;
+  derived->info.query.q.select.after_cb_filter = agg_sel->info.query.q.select.after_cb_filter;
+  agg_sel->info.query.q.select.after_cb_filter = NULL;
+  derived->info.query.q.select.check_cycles = agg_sel->info.query.q.select.check_cycles;
+  agg_sel->info.query.q.select.check_cycles = CONNECT_BY_CYCLES_ERROR;
+  derived->info.query.q.select.single_table_opt = agg_sel->info.query.q.select.single_table_opt;
+  agg_sel->info.query.q.select.single_table_opt = 0;
+
   /* move agg flag */
   PT_SELECT_INFO_SET_FLAG (derived, PT_SELECT_INFO_HAS_AGG);
   PT_SELECT_INFO_CLEAR_FLAG (agg_sel, PT_SELECT_INFO_HAS_AGG);
@@ -17776,8 +17862,7 @@ mq_follow_selected_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_obje
 	}
       else
 	{
-	  has_own = (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE
-		     || !DB_IS_NULL (&att->default_value.value));
+	  has_own = SM_DEFAULT_SUPPLIES_VALUE (&att->default_value);
 	}
       if (entry->is_vclass == 0 || has_own)
 	{
