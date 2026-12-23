@@ -3977,8 +3977,9 @@ qo_is_transitive_equality (PT_NODE * pt_expr)
 	      && lhs->data_type->info.data_type.collation_id == rhs->data_type->info.data_type.collation_id);
     }
 
-  /* the elements of two collections can differ in type, and are converted pair by pair as well */
-  return !PT_IS_COLLECTION_TYPE (lhs->type_enum);
+  /* the values of these types can differ in type themselves, and are converted pair by pair as well: the JSON "1" and
+   * "1.0" both equal 1 */
+  return !(PT_IS_COLLECTION_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_JSON || lhs->type_enum == PT_TYPE_MAYBE);
 }
 
 /*
@@ -10977,11 +10978,6 @@ qo_build_implied_seg_roots (QO_ENV * env, int *root_arr)
       s1 = QO_TERM_SEG (jterm);
       s2 = QO_TERM_OID_SEG (jterm);
       if (s1 == NULL || s2 == NULL)
-	{
-	  continue;
-	}
-
-      if (QO_NODE_IS_SEMI_ANTI_JOIN (QO_SEG_HEAD (s1)) || QO_NODE_IS_SEMI_ANTI_JOIN (QO_SEG_HEAD (s2)))
 	{
 	  continue;
 	}
