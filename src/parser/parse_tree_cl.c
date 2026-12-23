@@ -451,6 +451,7 @@ static PARSER_VARCHAR *pt_print_do (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_union_stmt (PARSER_CONTEXT * parser, PT_NODE * p);
 static bool pt_select_prints_paren (PT_NODE * p);
 static bool pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_set_op (PARSER_CONTEXT * parser, PT_NODE * p, bool set_paren);
 static PARSER_VARCHAR *pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand);
 static bool pt_select_prints_limit_for_orderby_for (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_update (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -9875,67 +9876,7 @@ pt_init_difference (PT_NODE * p)
 static PARSER_VARCHAR *
 pt_print_difference (PARSER_CONTEXT * parser, PT_NODE * p)
 {
-  PARSER_VARCHAR *q = NULL, *r1;
-  bool set_paren = pt_set_op_prints_paren (parser, p);
-
-  if (set_paren)
-    {
-      q = pt_append_nulstring (parser, q, "(");
-    }
-
-  if (p->info.query.with != NULL)
-    {
-      r1 = pt_print_bytes_l (parser, p->info.query.with);
-      q = pt_append_varchar (parser, q, r1);
-    }
-
-  r1 = pt_print_set_operand (parser, p->info.query.q.union_.arg1);
-  if (!set_paren)
-    {
-      q = pt_append_nulstring (parser, q, "(");
-    }
-  q = pt_append_varchar (parser, q, r1);
-  q = pt_append_nulstring (parser, q, " except ");
-
-  if (p->info.query.all_distinct == PT_ALL)
-    {
-      q = pt_append_nulstring (parser, q, "all ");
-    }
-
-  r1 = pt_print_set_operand (parser, p->info.query.q.union_.arg2);
-  q = pt_append_varchar (parser, q, r1);
-  if (!set_paren)
-    {
-      q = pt_append_nulstring (parser, q, ")");
-    }
-
-  if (p->info.query.order_by)
-    {
-      r1 = pt_print_bytes_l (parser, p->info.query.order_by);
-      q = pt_append_nulstring (parser, q, " order by ");
-      q = pt_append_varchar (parser, q, r1);
-    }
-
-  if (p->info.query.orderby_for)
-    {
-      r1 = pt_print_bytes_l (parser, p->info.query.orderby_for);
-      q = pt_append_nulstring (parser, q, " for ");
-      q = pt_append_varchar (parser, q, r1);
-    }
-
-  if (p->info.query.limit && PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit))
-    {
-      r1 = pt_print_bytes_l (parser, p->info.query.limit);
-      q = pt_append_nulstring (parser, q, " limit ");
-      q = pt_append_varchar (parser, q, r1);
-    }
-
-  if (set_paren)
-    {
-      q = pt_append_nulstring (parser, q, ")");
-    }
-
-  return q;
+  return pt_print_set_op (parser, p, pt_set_op_prints_paren (parser, p));
 }
 
 /* DOT */
@@ -14897,66 +14838,7 @@ pt_init_intersection (PT_NODE * p)
 static PARSER_VARCHAR *
 pt_print_intersection (PARSER_CONTEXT * parser, PT_NODE * p)
 {
-  PARSER_VARCHAR *q = NULL, *r1, *r2;
-  bool set_paren = pt_set_op_prints_paren (parser, p);
-
-  if (set_paren)
-    {
-      q = pt_append_nulstring (parser, q, "(");
-    }
-
-  if (p->info.query.with != NULL)
-    {
-      r1 = pt_print_bytes_l (parser, p->info.query.with);
-      q = pt_append_varchar (parser, q, r1);
-    }
-
-  r1 = pt_print_set_operand (parser, p->info.query.q.union_.arg1);
-  r2 = pt_print_set_operand (parser, p->info.query.q.union_.arg2);
-  if (!set_paren)
-    {
-      q = pt_append_nulstring (parser, q, "(");
-    }
-  q = pt_append_varchar (parser, q, r1);
-  if (p->info.query.all_distinct == PT_ALL)
-    {
-      q = pt_append_nulstring (parser, q, " intersect all ");
-    }
-  else
-    {
-      q = pt_append_nulstring (parser, q, " intersect ");
-    }
-  q = pt_append_varchar (parser, q, r2);
-  if (!set_paren)
-    {
-      q = pt_append_nulstring (parser, q, ")");
-    }
-
-  if (p->info.query.order_by)
-    {
-      r1 = pt_print_bytes_l (parser, p->info.query.order_by);
-      q = pt_append_nulstring (parser, q, " order by ");
-      q = pt_append_varchar (parser, q, r1);
-    }
-  if (p->info.query.orderby_for)
-    {
-      r1 = pt_print_bytes_l (parser, p->info.query.orderby_for);
-      q = pt_append_nulstring (parser, q, " for ");
-      q = pt_append_varchar (parser, q, r1);
-    }
-  if (p->info.query.limit && PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit))
-    {
-      r1 = pt_print_bytes_l (parser, p->info.query.limit);
-      q = pt_append_nulstring (parser, q, " limit ");
-      q = pt_append_varchar (parser, q, r1);
-    }
-
-  if (set_paren)
-    {
-      q = pt_append_nulstring (parser, q, ")");
-    }
-
-  return q;
+  return pt_print_set_op (parser, p, pt_set_op_prints_paren (parser, p));
 }
 
 /* AUTO INCREMENT */
@@ -17288,8 +17170,20 @@ pt_init_union_stmt (PT_NODE * p)
 static PARSER_VARCHAR *
 pt_print_union_stmt (PARSER_CONTEXT * parser, PT_NODE * p)
 {
+  return pt_print_set_op (parser, p, pt_set_op_prints_paren (parser, p));
+}
+
+/*
+ * pt_print_set_op () - print a set operation
+ *   return:
+ *   parser(in):
+ *   p(in): UNION, DIFFERENCE or INTERSECTION
+ *   set_paren(in): wrap the whole text, ORDER BY, FOR and LIMIT included, in parentheses
+ */
+static PARSER_VARCHAR *
+pt_print_set_op (PARSER_CONTEXT * parser, PT_NODE * p, bool set_paren)
+{
   PARSER_VARCHAR *q = NULL, *r1, *r2;
-  bool set_paren = pt_set_op_prints_paren (parser, p);
 
   if (set_paren)
     {
@@ -17309,7 +17203,19 @@ pt_print_union_stmt (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, "(");
     }
   q = pt_append_varchar (parser, q, r1);
-  q = pt_append_nulstring (parser, q, " union ");
+  switch (p->node_type)
+    {
+    case PT_UNION:
+      q = pt_append_nulstring (parser, q, " union ");
+      break;
+    case PT_DIFFERENCE:
+      q = pt_append_nulstring (parser, q, " except ");
+      break;
+    default:
+      assert (p->node_type == PT_INTERSECTION);
+      q = pt_append_nulstring (parser, q, " intersect ");
+      break;
+    }
   if (p->info.query.all_distinct == PT_ALL)
     {
       q = pt_append_nulstring (parser, q, "all ");
@@ -17404,11 +17310,9 @@ pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand)
   PARSER_VARCHAR *q = NULL, *r1;
   bool prints_paren;
 
-  r1 = pt_print_bytes (parser, operand);
-
   if (!PT_PRINT_TO_PARSE_AGAIN (parser) || operand == NULL || !PT_IS_QUERY_NODE_TYPE (operand->node_type))
     {
-      return r1;
+      return pt_print_bytes (parser, operand);
     }
 
   if (operand->node_type == PT_SELECT)
@@ -17424,9 +17328,17 @@ pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand)
       || (operand->info.query.order_by == NULL && operand->info.query.orderby_for == NULL
 	  && !(operand->info.query.limit != NULL && PT_PRINT_LIMIT (parser, operand->info.query.flag.rewrite_limit))))
     {
-      return r1;
+      return pt_print_bytes (parser, operand);
     }
 
+  if (operand->node_type != PT_SELECT)
+    {
+      /* "((arg1 op arg2) order by ...)" is not accepted where a query may not start with "(" (e.g. as an operand
+       * in INSERT ... SELECT), so print the parentheses of the set operation around its clauses as well */
+      return pt_print_set_op (parser, operand, true);
+    }
+
+  r1 = pt_print_bytes (parser, operand);
   q = pt_append_nulstring (parser, q, "(");
   q = pt_append_varchar (parser, q, r1);
   q = pt_append_nulstring (parser, q, ")");
