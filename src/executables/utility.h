@@ -382,7 +382,11 @@ typedef enum
   TRANLIST_MSG_GLOBAL_PENDING_HEADER = 70,
   TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE = 71,
   TRANLIST_MSG_GLOBAL_PENDING_ENTRY = 72,
-  TRANLIST_MSG_GLOBAL_NONE = 73
+  TRANLIST_MSG_GLOBAL_NONE = 73,
+  TRANLIST_MSG_GLOBAL_HEURISTIC_TITLE = 74,
+  TRANLIST_MSG_GLOBAL_HEURISTIC_HEADER = 75,
+  TRANLIST_MSG_GLOBAL_HEURISTIC_UNDERSCORE = 76,
+  TRANLIST_MSG_GLOBAL_HEURISTIC_ENTRY = 77
 } MSGCAT_TRANLIST_MSG;
 
 /* Message id in the set MSGCAT_UTIL_SET_KILLTRAN */
@@ -397,6 +401,17 @@ typedef enum
   KILLTRAN_MSG_KILL_FAILED = 30,
   KILLTRAN_MSG_KILL_TIMEOUT = 31,
   KILLTRAN_MSG_INVALID_TRANINDEX = 32,
+  KILLTRAN_MSG_2PC_MANY_ACTIONS = 33,
+  KILLTRAN_MSG_2PC_BAD_TARGET = 34,
+  KILLTRAN_MSG_2PC_INVALID_XID = 35,
+  KILLTRAN_MSG_2PC_READY_COMMIT = 36,
+  KILLTRAN_MSG_2PC_READY_ROLLBACK = 37,
+  KILLTRAN_MSG_2PC_READY_FORGET = 38,
+  KILLTRAN_MSG_2PC_COMMITTED = 39,
+  KILLTRAN_MSG_2PC_ROLLED_BACK = 40,
+  KILLTRAN_MSG_2PC_FORGOT = 41,
+  KILLTRAN_MSG_2PC_FAILED = 42,
+  KILLTRAN_MSG_2PC_CANCELED = 43,
   KILLTRAN_MSG_NOT_IN_STANDALONE = 59,
   KILLTRAN_MSG_USAGE = 60
 } MSGCAT_KILLTRAN_MSG;
@@ -427,7 +442,6 @@ typedef enum
   COMPACTDB_MSG_INSTANCES = 16,
   COMPACTDB_MSG_UPDATING = 17,
   COMPACTDB_MSG_REFOID = 18,
-  COMPACTDB_MSG_CANT_TRANSFORM = 19,
   COMPACTDB_MSG_NO_HEAP = 20,
   COMPACTDB_MSG_CANT_UPDATE = 21,
   COMPACTDB_MSG_FAILED = 22,
@@ -1424,6 +1438,14 @@ typedef struct _ha_config
 #define KILLTRAN_DISPLAY_QUERY_INFO_L           "query-exec-info"
 #define KILLTRAN_FORCE_S                        'f'
 #define KILLTRAN_FORCE_L                        "force"
+#define KILLTRAN_COMMIT_PREPARED_S              11705
+#define KILLTRAN_COMMIT_PREPARED_L              "commit-prepared"
+#define KILLTRAN_ROLLBACK_PREPARED_S            11706
+#define KILLTRAN_ROLLBACK_PREPARED_L            "rollback-prepared"
+#define KILLTRAN_FORGET_S                       11707
+#define KILLTRAN_FORGET_L                       "forget"
+#define KILLTRAN_XID_S                          11708
+#define KILLTRAN_XID_L                          "xid"
 
 /* loaddb option list */
 #define LOAD_USER_S                             'u'
@@ -1470,8 +1492,6 @@ typedef struct _ha_config
 #define LOAD_NO_USER_SPECIFIED_NAME_L           "no-user-specified-name"
 #define LOAD_SCHEMA_FILE_LIST_S                 11826
 #define LOAD_SCHEMA_FILE_LIST_L                 "schema-file-list"
-#define LOAD_NO_LOGGING_INDEX_S                 11827
-#define LOAD_NO_LOGGING_INDEX_L                 "no-logging-index"
 #define LOAD_REPARTITIONING_S                   11828
 #define LOAD_REPARTITIONING_L                   "repartitioning"
 
@@ -1524,6 +1544,9 @@ typedef struct _ha_config
 #define UNLOAD_AS_DBA_L                         "as-dba"
 #define UNLOAD_THREAD_COUNT_S                   't'
 #define UNLOAD_THREAD_COUNT_L                   "thread-count"
+/* -t not given: unloaddb sets it from the CPUs, see unload_auto_thread_count (). A value no one gives, so that
+ * -t -1 is still out of range, and negative, so that a use that misses it takes no threads. */
+#define UNLOAD_THREAD_COUNT_AUTO                (-1010101010)
 #define UNLOAD_STRING_BUFFER_SIZE_S             11923
 #define UNLOAD_STRING_BUFFER_SIZE_L             "use-string-buffer"
 #define UNLOAD_REQUEST_PAGES_S                  11924
@@ -1744,6 +1767,8 @@ typedef struct _ha_config
 #define APPLYINFO_INTERVAL_L                    "interval"
 #define APPLYINFO_DBA_PASSWORD_S                12500
 #define APPLYINFO_DBA_PASSWORD_L                "dba-password"
+#define APPLYINFO_PARALLEL_S                    12501
+#define APPLYINFO_PARALLEL_L                    "parallel"
 
 /* genlocale option list */
 #define GENLOCALE_INPUT_PATH_S			'i'

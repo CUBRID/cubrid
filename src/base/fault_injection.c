@@ -52,6 +52,8 @@ static int fi_handler_page_latch_timeout (THREAD_ENTRY * thread_p, void *arg, co
 #endif /* SERVER_MODE || SA_MODE */
 static int fi_handler_buffer_wait_timeout (THREAD_ENTRY * thread_p, void *arg, const char *caller_file,
 					   const int caller_line);
+static int fi_handler_out_of_memory (THREAD_ENTRY * thread_p, void *arg, const char *caller_file,
+				     const int caller_line);
 
 /* how long fi_handler_hold stays in place when the caller passes no argument */
 #define FI_HOLD_DEFAULT_SECONDS 3
@@ -76,18 +78,18 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_FILE_IO_FORMAT, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_FILE_IO_WRITE_PARTS1, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_FILE_IO_WRITE_PARTS2, fi_handler_random_exit, FI_INIT_STATE},
+  {FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER, fi_handler_exit, FI_INIT_STATE},
   {FI_TEST_FILE_MANAGER_DESTROY_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_BTREE_MANAGER_RANDOM_EXIT, fi_handler_random_exit, FI_INIT_STATE},
+  {FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_BTREE_MANAGER_PAGE_DEALLOC_FAIL, fi_handler_random_fail, FI_INIT_STATE},
-  {FI_TEST_BTREE_LOAD_NO_LOGGING_HOLD, fi_handler_hold, FI_INIT_STATE},
-  {FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL, fi_handler_fail, FI_INIT_STATE},
   /* DBLINK 2PC recovery test: deterministic exit at specific protocol step */
   {FI_TEST_DBLINK_2PC_CRASH_BEFORE_1, fi_handler_exit, FI_INIT_STATE},
@@ -95,6 +97,8 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_DBLINK_2PC_CRASH_BETWEEN_2_4, fi_handler_exit, FI_INIT_STATE},
   {FI_TEST_DBLINK_2PC_CRASH_BETWEEN_4_6, fi_handler_exit, FI_INIT_STATE},
   {FI_TEST_DBLINK_2PC_CRASH_BETWEEN_6_7, fi_handler_exit, FI_INIT_STATE},
+  {FI_TEST_DBLINK_2PC_PREPARE_LOCAL_FAIL, fi_handler_fail, FI_INIT_STATE},
+  {FI_TEST_DBLINK_2PC_CRASH_BEFORE_ABORT_DELIVERY, fi_handler_exit, FI_INIT_STATE},
   {FI_TEST_CONNECTION_WORKER_NEW_CLIENT_REGISTER_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_CONNECTION_WORKER_TAKEOVER_REGISTER_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_CONNECTION_WORKER_QUEUE_TIMER_STOP_FAIL, fi_handler_fail, FI_INIT_STATE},
@@ -105,7 +109,10 @@ FI_TEST_ITEM fi_Test_array[] = {
 #if defined (SERVER_MODE) || defined (SA_MODE)
   {FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT, fi_handler_page_latch_timeout, FI_INIT_STATE},
 #endif /* SERVER_MODE || SA_MODE */
+  {FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL, fi_handler_out_of_memory, FI_INIT_STATE},
   {FI_TEST_HEAP_PREV_VERSION_WALK_HOLD, fi_handler_hold, FI_INIT_STATE},
+  {FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD, fi_handler_hold, FI_INIT_STATE},
+  {FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT, fi_handler_buffer_wait_timeout, FI_INIT_STATE},
 };
 
@@ -605,5 +612,18 @@ fi_handler_buffer_wait_timeout (THREAD_ENTRY * thread_p, void *arg, const char *
   er_set (ER_ERROR_SEVERITY, caller_file, caller_line, ER_CSS_PTHREAD_COND_TIMEDOUT, 0);
 
   return ER_CSS_PTHREAD_COND_TIMEDOUT;
+}
+
+/*
+ * fi_handler_out_of_memory - fail as a memory allocation that failed
+ *
+ * return: ER_OUT_OF_VIRTUAL_MEMORY
+ */
+static int
+fi_handler_out_of_memory (THREAD_ENTRY * thread_p, void *arg, const char *caller_file, const int caller_line)
+{
+  er_set (ER_ERROR_SEVERITY, caller_file, caller_line, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 1);
+
+  return ER_OUT_OF_VIRTUAL_MEMORY;
 }
 #endif

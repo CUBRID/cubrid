@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -126,7 +125,7 @@ heap_oos_validate_disk_record (THREAD_ENTRY *thread_p, const OID *class_oid, con
 
 int
 heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *record,
-				   bool *needs_preparation)
+				   bool *needs_preparation, HEAP_SCANCACHE *scan_cache)
 {
   *needs_preparation = true;
   if (!heap_recdes_has_valid_header (record))
@@ -141,29 +140,55 @@ heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid,
       return NO_ERROR;
     }
 
+  /* Changing oos_storage does not allocate a new repr_id; correctness relies on scan_cache lifetime
+   * (single request under schema locks) and reset_oos_prep () on root-class updates/deletes. */
+  if (scan_cache != nullptr && OID_EQ (&scan_cache->oos_prep_class_oid, class_oid))
+    {
+      *needs_preparation = (or_rep_id (record) != scan_cache->oos_prep_repr_id)
+			   || scan_cache->oos_prep_has_force_outline;
+      return NO_ERROR;
+    }
+
   int cache_index = -1;
   OR_CLASSREP *repr = heap_classrepr_get (thread_p, class_oid, nullptr, NULL_REPRID, &cache_index);
   if (repr == nullptr)
     {
       return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
     }
-  /* Older representations may acquire defaults or change layout when decoded into the current one. */
-  *needs_preparation = or_rep_id (record) != repr->id;
-  for (int i = 0; i < repr->n_attributes && !*needs_preparation; ++i)
+  /* Older representations may acquire defaults or change layout when decoded into the current one.
+   * A BLOB/CLOB value always lives as a chain in the class LOB file, never inline in the row. */
+  const bool has_force_outline = repr->has_oos_force_outline != 0;
+  const bool has_internal_lob = repr->has_internal_lob != 0;
+  const REPR_ID current_rep_id = repr->id;
+  bool record_needs_prep = (or_rep_id (record) != current_rep_id) || has_force_outline;
+  if (!record_needs_prep && has_internal_lob)
     {
-      if (!repr->attributes[i].is_fixed
-	  && repr->attributes[i].oos_storage == OR_ATTRIBUTE_OOS_STORAGE_FORCE_OUTLINE)
+      for (int i = 0; i < repr->n_attributes; ++i)
 	{
-	  *needs_preparation = true;
-	}
-      /* a BLOB/CLOB value always lives as a chain in the class LOB file, never inline in the row */
-      if (!repr->attributes[i].is_fixed && TP_IS_LOB_TYPE (repr->attributes[i].type)
-	  && !OR_VAR_IS_NULL (record->data, repr->attributes[i].location))
-	{
-	  *needs_preparation = true;
+	  if (!repr->attributes[i].is_fixed && TP_IS_LOB_TYPE (repr->attributes[i].type)
+	      && !OR_VAR_IS_NULL (record->data, repr->attributes[i].location))
+	    {
+	      record_needs_prep = true;
+	      break;
+	    }
 	}
     }
   heap_classrepr_free_and_init (repr, &cache_index);
+
+  if (scan_cache != nullptr)
+    {
+      if (has_internal_lob)
+	{
+	  scan_cache->reset_oos_prep ();
+	}
+      else
+	{
+	  COPY_OID (&scan_cache->oos_prep_class_oid, class_oid);
+	  scan_cache->oos_prep_repr_id = current_rep_id;
+	  scan_cache->oos_prep_has_force_outline = has_force_outline;
+	}
+    }
+  *needs_preparation = record_needs_prep;
   return NO_ERROR;
 }
 
@@ -530,6 +555,8 @@ static int heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const
     const RECDES *new_recdes, const char *op_ctx, OOS_REF_SMALL_VECTOR &dropped_out,
     OOS_REF_SMALL_VECTOR &dropped_lob_out);
 static void heap_oos_write_record (const struct HEAP_OOS_EXPAND_STATE *state, char *dst);
+static int heap_oos_decode_located_stub (const char *stub, int expect_kind, oos_chain_ref *oos_ref, int *kind,
+    DB_BIGINT *length);
 
 /*
  * heap_oos_parse_vot () - Walk the source VOT and collect each entry (including flag bits).
@@ -593,19 +620,17 @@ heap_oos_parse_vot (HEAP_OOS_EXPAND_STATE *state)
 /*
  * heap_oos_read_stub () - Read the inline stub of an OOS-tagged variable attribute.
  *   return: NO_ERROR, or ER_HEAP_OOS_BAD_INLINE_HEADER when the stub is corrupted
- *   state(in): expansion state (only src/src_length are read)
- *   value_offset(in): offset of the stub inside the source record
+ *   stub(in): the stub field, located by heap_recdes_get_oos_inline_stub () and so exactly OR_OOS_INLINE_SIZE bytes
  *   oos_ref(out): head-chunk OID (NULL OID for an empty LOB) and the identity stamp the stub carries
  *   kind(out): OR_OOS_KIND_OOS / _CLOB / _BLOB, decided by the record alone (see object_representation.h)
  *   oos_len(out): stub length field (bit length for BLOB, byte length otherwise)
  *
- * An Internal LOB stub is fully checked here, an ordinary OOS stub by heap_oos_parse_inline_ref (): an empty LOB
+ * An Internal LOB stub is fully checked here, an ordinary OOS stub by heap_oos_decode_located_stub (): an empty LOB
  * is legitimately a NULL OID with length 0, and that parser's DB_MAX_STRING_LENGTH ceiling would cap a BLOB
  * (length in BITS) at 128MiB.
  */
 static int
-heap_oos_read_stub (const HEAP_OOS_EXPAND_STATE *state, int value_offset, oos_chain_ref *oos_ref, int *kind,
-		    DB_BIGINT *oos_len)
+heap_oos_read_stub (const char *stub, oos_chain_ref *oos_ref, int *kind, DB_BIGINT *oos_len)
 {
   OR_BUF buf;
   DB_BIGINT packed_identity_stamp = 0;
@@ -616,11 +641,9 @@ heap_oos_read_stub (const HEAP_OOS_EXPAND_STATE *state, int value_offset, oos_ch
   *kind = OR_OOS_KIND_OOS;
   *oos_len = 0;
 
-  buf.ptr = (char *) state->src + value_offset;
-  buf.endptr = (char *) state->src + state->src_length;
-  if (buf.endptr - buf.ptr < OR_OOS_INLINE_SIZE
-      || or_get_oos_stub (&buf, &oos_ref->head_oid, kind, oos_len, &packed_identity_stamp,
-			  OR_OOS_KIND_ANY) != NO_ERROR
+  /* The field is exactly one stub, so the fixed-width reads below cannot run past it. */
+  or_init (&buf, (char *) stub, OR_OOS_INLINE_SIZE);
+  if (or_get_oos_stub (&buf, &oos_ref->head_oid, kind, oos_len, &packed_identity_stamp, OR_OOS_KIND_ANY) != NO_ERROR
       || (OR_OOS_IS_LOB_KIND (*kind) && (*oos_len < 0 || (OID_ISNULL (&oos_ref->head_oid) && *oos_len != 0))))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_BAD_INLINE_HEADER, 3, OID_AS_ARGS (&oos_ref->head_oid));
@@ -717,6 +740,7 @@ heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
   state->oos_payloads.resize (state->n_var);
   state->oos_is_lob.assign (state->n_var, false);
 
+  const RECDES rec = { state->src_length, state->src_length, REC_HOME, (char *) state->src };
   for (int i = 0; i < state->n_var; ++i)
     {
       if (!OR_IS_OOS (state->vot_entries[i]))
@@ -724,14 +748,22 @@ heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
 	  continue;
 	}
 
-      const int value_offset = state->src_header_size + OR_GET_VAR_OFFSET (state->vot_entries[i]);
+      /* Locate the field once, through the bounds check every stub reader shares, before reading any of its bytes,
+       * so a corrupted offset can neither send the reads outside the record nor overflow into it (CBRD-29074).
+       * A field that fails the check has no stub to read, so the error names no OID. */
+      char *stub = NULL;
+      if (heap_recdes_get_oos_inline_stub (&rec, i, &stub) != NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_BAD_INLINE_HEADER, 3, OID_AS_ARGS (&oid_Null_oid));
+	  return ER_HEAP_OOS_BAD_INLINE_HEADER;
+	}
       oos_chain_ref oos_ref;
       DB_BIGINT oos_len;
       int stub_kind;
 
       /* The slot's kind is stamped in the stub itself, so expansion needs no class representation: no
        * schema-change hazard and no page fix while the heap page is latched. */
-      if (heap_oos_read_stub (state, value_offset, &oos_ref, &stub_kind, &oos_len) != NO_ERROR)
+      if (heap_oos_read_stub (stub, &oos_ref, &stub_kind, &oos_len) != NO_ERROR)
 	{
 	  return ER_HEAP_OOS_BAD_INLINE_HEADER;
 	}
@@ -753,11 +785,12 @@ heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
 	  continue;
 	}
 
-      /* Reuse the single inline-stub parser (same [OID | full_length | identity stamp] layout, the same
-       * field-boundary and corruption checks the lazy Resolve path uses). It has already er_set on error. */
-      const RECDES rec = { state->src_length, state->src_length, REC_HOME, (char *) state->src };
-      if (heap_oos_parse_inline_ref (&rec, i, &state->oos_refs[i], &oos_len) != NO_ERROR)
+      /* Reuse the single inline-stub decoder on the located field (same [OID | full_length | identity stamp] layout
+       * and the same corruption checks the lazy Resolve path uses), reported as heap_oos_parse_inline_ref () does. */
+      if (heap_oos_decode_located_stub (stub, OR_OOS_KIND_OOS, &state->oos_refs[i], &stub_kind, &oos_len) != NO_ERROR)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_BAD_INLINE_HEADER, 3,
+		  OID_AS_ARGS (&state->oos_refs[i].head_oid));
 	  return ER_HEAP_OOS_BAD_INLINE_HEADER;
 	}
 
@@ -818,26 +851,30 @@ heap_oos_compute_layout (HEAP_OOS_EXPAND_STATE *state)
   state->src_vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (state->n_var, state->src_offset_size);
   state->dst_vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (state->n_var, dst_offset_size);
 
-  state->fixed_bitmap_bytes = OR_GET_VAR_OFFSET (state->vot_entries[0]) - state->src_vot_bytes;
-  if (state->fixed_bitmap_bytes < 0)
+  /* Compare each offset before subtracting from it, so corrupted 4-byte offsets cannot overflow into a plausible
+   * length (CBRD-29074). The first offset is then at least the table size, and every later one at least the one
+   * before it, so every subtraction below works on non-negative offsets. */
+  const int first_off = OR_GET_VAR_OFFSET (state->vot_entries[0]);
+  if (first_off < state->src_vot_bytes)
     {
-      assert_release (false);
+      assert_release (false && "first VOT offset inside the offset table");
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return ER_FAILED;
     }
+  state->fixed_bitmap_bytes = first_off - state->src_vot_bytes;
 
   int64_t new_values_bytes = 0;
   for (int i = 0; i < state->n_var; ++i)
     {
       const int this_off = OR_GET_VAR_OFFSET (state->vot_entries[i]);
       const int next_off = OR_GET_VAR_OFFSET (state->vot_entries[i + 1]);
-      const int src_val_len = next_off - this_off;
-      if (src_val_len < 0 || state->src_header_size + next_off > state->src_length)
+      if (next_off < this_off || next_off > state->src_length - state->src_header_size)
 	{
 	  assert_release (false && "VOT offsets out of order or past record");
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  return ER_FAILED;
 	}
+      const int src_val_len = next_off - this_off;
       if (OR_IS_OOS (state->vot_entries[i]))
 	{
 	  assert_release (src_val_len == OR_OOS_INLINE_SIZE);
@@ -1189,11 +1226,6 @@ heap_oos_parse_inline_stub (const RECDES *recdes, int location, int expect_kind,
 			    DB_BIGINT *length)
 {
   char *stub = NULL;
-  OR_BUF buf;
-  int rc = NO_ERROR;
-  DB_BIGINT packed_identity_stamp = 0;
-  DB_BIGINT min_length = 1;
-  DB_BIGINT max_length = (DB_BIGINT) DB_MAX_STRING_LENGTH;
 
   /* Keep the reference well-defined for corruption errors raised before it is read. */
   OID_SET_NULL (&oos_ref->head_oid);
@@ -1206,8 +1238,33 @@ heap_oos_parse_inline_stub (const RECDES *recdes, int location, int expect_kind,
       return ER_FAILED;
     }
 
+  return heap_oos_decode_located_stub (stub, expect_kind, oos_ref, kind, length);
+}
+
+/*
+ * heap_oos_decode_located_stub () - heap_oos_parse_inline_stub () on a field heap_recdes_get_oos_inline_stub ()
+ *   has already located, for a caller that needs the field before it knows the stub's kind.
+ *   return: NO_ERROR, or ER_FAILED when the stub is corrupted. No error is set.
+ *   stub(in): the located field, exactly OR_OOS_INLINE_SIZE bytes
+ */
+static int
+heap_oos_decode_located_stub (const char *stub, int expect_kind, oos_chain_ref *oos_ref, int *kind,
+			      DB_BIGINT *length)
+{
+  OR_BUF buf;
+  int rc = NO_ERROR;
+  DB_BIGINT packed_identity_stamp = 0;
+  DB_BIGINT min_length = 1;
+  DB_BIGINT max_length = (DB_BIGINT) DB_MAX_STRING_LENGTH;
+
+  /* Keep the reference well-defined for corruption errors raised before it is read. */
+  OID_SET_NULL (&oos_ref->head_oid);
+  LSA_SET_NULL (&oos_ref->identity_stamp);
+  *kind = OR_OOS_KIND_OOS;
+  *length = 0;
+
   /* The field is exactly one stub, so the fixed-width reads below cannot run past it. */
-  or_init (&buf, stub, OR_OOS_INLINE_SIZE);
+  or_init (&buf, (char *) stub, OR_OOS_INLINE_SIZE);
   rc = or_get_oos_stub (&buf, &oos_ref->head_oid, kind, length, &packed_identity_stamp, expect_kind);
   if (rc == NO_ERROR && OR_OOS_IS_LOB_KIND (*kind))
     {
@@ -1242,27 +1299,37 @@ heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oo
   return NO_ERROR;
 }
 
-/*
- * heap_oos_attr_has_inline_ref () - Tell whether a requested variable attribute is OOS-marked in a heap
- *   record, that is, whether its variable area holds an OOS inline stub instead of an inline value.
- *
- *   return: true when the attribute is OOS-marked here. false otherwise, which also covers conditions
- *           the per-attribute read path skips or reports itself, including corrupt offset-size metadata.
- */
-static bool
-heap_oos_attr_has_inline_ref (RECDES *recdes, HEAP_ATTRVALUE *value)
+namespace
 {
-  OR_ATTRIBUTE *attrepr = value->read_attrepr;
-  int vot_entry, next_entry;
+  struct decoded_oos_attr
+  {
+    int attr_index;
+    heap_oos_value_ref ref;
+  };
+}
 
-  if (recdes == NULL || recdes->data == NULL || attrepr == NULL || value->attr_type == HEAP_SHARED_ATTR
-      || value->attr_type == HEAP_CLASS_ATTR || attrepr->is_fixed != 0)
+static int
+heap_oos_prepare_grouped_slot (THREAD_ENTRY *thread_p, HEAP_ATTRVALUE *val, const heap_oos_value_ref &ref,
+			       int *oos_len_out)
+{
+  const std::size_t oos_len = ref.length ();
+
+  if (val->oos_buf_cap >= (int) oos_len
+      && (val->state == HEAP_UNINIT_ATTRVALUE || heap_attrvalue_can_skip_clear (val, val->read_attrepr)))
     {
-      return false;
+      val->state = HEAP_UNINIT_ATTRVALUE;
+    }
+  else
+    {
+      int err = heap_attrvalue_ensure_oos_buf (thread_p, val, (int) oos_len);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
     }
 
-  return (heap_recdes_get_var_offset_pair (recdes, attrepr->location, &vot_entry, &next_entry) == NO_ERROR
-	  && OR_GET_VAR_OFFSET (vot_entry) != OR_GET_VAR_OFFSET (next_entry) && OR_IS_OOS (vot_entry));
+  *oos_len_out = (int) oos_len;
+  return NO_ERROR;
 }
 
 /*
@@ -1279,27 +1346,179 @@ heap_oos_attr_is_internal_lob (const HEAP_ATTRVALUE *value)
   return attrepr != NULL && TP_IS_LOB_TYPE (attrepr->type);
 }
 
+struct heap_oos_grouped_decoder
+{
+  static inline int
+  decode_attr (const RECDES &recdes, const HEAP_ATTRVALUE *val, const char *var_table, int header_size,
+	       int offset_size, int max_location, const heap_pending_record *pending, heap_oos_value_ref &ref,
+	       bool *has_oos)
+  {
+    *has_oos = false;
+
+    const OR_ATTRIBUTE *attrepr = val->read_attrepr;
+    if (attrepr == NULL || val->attr_type == HEAP_SHARED_ATTR || val->attr_type == HEAP_CLASS_ATTR
+	|| attrepr->is_fixed != 0 || heap_oos_attr_is_internal_lob (val))
+      {
+	return NO_ERROR;
+      }
+
+    const int location = attrepr->location;
+    if (location < 0 || location > max_location)
+      {
+	return NO_ERROR;
+      }
+
+    const char *entry = var_table + location * offset_size;
+    int vot_entry = 0;
+    int next_entry = 0;
+    switch (offset_size)
+      {
+      case OR_BYTE_SIZE:
+	vot_entry = OR_GET_BYTE (entry);
+	next_entry = OR_GET_BYTE (entry + OR_BYTE_SIZE);
+	break;
+      case OR_SHORT_SIZE:
+	vot_entry = OR_GET_SHORT (entry);
+	next_entry = OR_GET_SHORT (entry + OR_SHORT_SIZE);
+	break;
+      case OR_INT_SIZE:
+	vot_entry = OR_GET_INT (entry);
+	next_entry = OR_GET_INT (entry + OR_INT_SIZE);
+	break;
+      default:
+	assert (false);
+	return ER_FAILED;
+      }
+
+    if (!OR_IS_OOS (vot_entry))
+      {
+	return NO_ERROR;
+      }
+    const int this_offset = OR_GET_VAR_OFFSET (vot_entry);
+    const int next_offset = OR_GET_VAR_OFFSET (next_entry);
+    if (this_offset == next_offset)
+      {
+	return NO_ERROR;
+      }
+
+    if (this_offset >= (location + 2) * offset_size && next_offset - this_offset == OR_OOS_INLINE_SIZE
+	&& header_size + next_offset <= recdes.length)
+      {
+	char *const stub = recdes.data + header_size + this_offset;
+	OID head = OID_INITIALIZER;
+	DB_BIGINT length = 0;
+	OR_GET_OID (stub, &head);
+	OR_GET_BIGINT (stub + OR_OID_SIZE, &length);
+	if (!OID_ISNULL (&head) && length > 0 && length <= DB_MAX_STRING_LENGTH)
+	  {
+	    DB_BIGINT packed_identity_stamp;
+	    OR_GET_BIGINT (stub + OR_OID_SIZE + OR_BIGINT_SIZE, &packed_identity_stamp);
+	    ref.set_disk (head, (std::size_t) length, oos_unpack_identity_stamp (packed_identity_stamp));
+	    *has_oos = true;
+	    return NO_ERROR;
+	  }
+	int err = heap_oos_value_ref::decode_stub (recdes, stub, ref, pending);
+	*has_oos = (err == NO_ERROR);
+	return err;
+      }
+
+    return heap_oos_value_ref::decode_stub (recdes, NULL, ref, pending);
+  }
+
+  static int
+  read_large (THREAD_ENTRY *thread_p, RECDES *recdes, HEAP_CACHE_ATTRINFO *attr_info, const char *var_table,
+	      int header_size, int offset_size, int max_location, int start_attr,
+	      const decoded_oos_attr *prefix_decoded, int prefix_count, cubbase::span<int> oos_lengths,
+	      bool *grouped_applied, const heap_pending_record *pending)
+  {
+    try
+      {
+	std::vector<decoded_oos_attr> decoded (prefix_decoded, prefix_decoded + prefix_count);
+
+	for (int i = start_attr; i < attr_info->num_values; i++)
+	  {
+	    heap_oos_value_ref ref;
+	    bool has_oos = false;
+	    int decode_err = decode_attr (*recdes, &attr_info->values[i], var_table, header_size, offset_size,
+					  max_location, pending, ref, &has_oos);
+	    if (decode_err != NO_ERROR)
+	      {
+		return decode_err;
+	      }
+	    if (has_oos)
+	      {
+		decoded.push_back ({ i, ref });
+	      }
+	  }
+
+	if (decoded.size () < 2)
+	  {
+	    return NO_ERROR;
+	  }
+
+	*grouped_applied = true;
+	std::memset (oos_lengths.data (), 0, oos_lengths.size () * sizeof (int));
+
+	std::vector<oos_read_request> requests;
+	requests.reserve (decoded.size ());
+
+	for (const decoded_oos_attr &item : decoded)
+	  {
+	    const int idx = item.attr_index;
+	    const heap_oos_value_ref &ref = item.ref;
+	    int err = heap_oos_prepare_grouped_slot (thread_p, &attr_info->values[idx], ref, &oos_lengths[idx]);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    oos_buffer dest (attr_info->values[idx].oos_buf, ref.length ());
+	    if (!ref.is_disk ())
+	      {
+		err = ref.read_into (thread_p, dest);
+		if (err != NO_ERROR)
+		  {
+		    return err;
+		  }
+	      }
+	    else
+	      {
+		requests.push_back ({ ref.disk_ref (), dest });
+	      }
+	  }
+
+	if (!requests.empty ())
+	  {
+	    return oos_read_many (thread_p, cubbase::span<oos_read_request> (requests.data (), requests.size ()));
+	  }
+	return NO_ERROR;
+      }
+    catch (std::bad_alloc &)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		(size_t) attr_info->num_values * sizeof (decoded_oos_attr));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+};
+
 /*
  * heap_oos_read_grouped_payloads () - Prefetch requested OOS-marked attributes of one record
  *   through a single grouped oos_read_many() call when at least two requested attributes are OOS-backed.
  *
  *   return: NO_ERROR, or an error from inline-reference parsing, buffer allocation, or oos_read_many.
  *   grouped_applied(out): true when grouped Resolve was selected; false when the caller must use scalar Resolve.
- *   oos_payloads(out): resized and populated only when grouped_applied is true. oos_payloads[i].data
- *              != NULL holds the raw disk bytes of an OOS-resolved attribute; oos_payloads[i].data ==
- *              NULL means "not OOS here: read per-attribute". Always release with
- *              heap_oos_free_grouped_payloads(), including on error (partial buffers may be attached).
+ *   oos_lengths(out): populated only when grouped_applied is true. oos_lengths[i] > 0 holds the byte length
+ *              of attribute i's raw OOS bytes stored in attr_info->values[i].oos_buf; 0 means "not OOS
+ *              here: read per-attribute". Buffers remain owned by attr_info->values[i] across rows.
  */
 int
 heap_oos_read_grouped_payloads (THREAD_ENTRY *thread_p, RECDES *recdes, HEAP_CACHE_ATTRINFO *attr_info,
-				std::vector<RECDES> &oos_payloads, bool *grouped_applied,
-				const heap_pending_record *pending)
+				const HEAP_REC_LAYOUT *layout, cubbase::span<int> oos_lengths,
+				bool *grouped_applied, const heap_pending_record *pending)
 {
-  const RECDES empty_payload = { -1, -1, REC_UNKNOWN, NULL };
-  std::vector<oos_read_request> requests;
-  int requested_oos_count = 0;
-  int error = NO_ERROR;
-  int i;
+  constexpr int SMALL_ATTR_CAP = 16;
+  decoded_oos_attr small_decoded[SMALL_ATTR_CAP];
+  int decoded_count = 0;
 
   assert (grouped_applied != NULL);
   assert (recdes != NULL && recdes->data != NULL && heap_recdes_contains_oos (recdes));
@@ -1309,94 +1528,99 @@ heap_oos_read_grouped_payloads (THREAD_ENTRY *thread_p, RECDES *recdes, HEAP_CAC
     {
       return NO_ERROR;
     }
+  assert (oos_lengths.size () == (std::size_t) attr_info->num_values);
 
-  for (i = 0; i < attr_info->num_values; i++)
-    {
-      if (heap_oos_attr_is_internal_lob (&attr_info->values[i]))
-	{
-	  continue;
-	}
-      if (heap_oos_attr_has_inline_ref (recdes, &attr_info->values[i]))
-	{
-	  requested_oos_count++;
-	}
-    }
-
-  if (requested_oos_count < 2)
+  if (recdes->length < OR_MVCC_MIN_HEADER_SIZE)
     {
       return NO_ERROR;
     }
-  *grouped_applied = true;
 
-  try
+  const int offset_size = (layout != NULL) ? layout->offset_size : OR_GET_OFFSET_SIZE (recdes->data);
+  if (offset_size != OR_BYTE_SIZE && offset_size != OR_SHORT_SIZE && offset_size != OR_INT_SIZE)
     {
-      oos_payloads.resize ((std::size_t) attr_info->num_values, empty_payload);
-      requests.reserve ((std::size_t) requested_oos_count);
+      assert_release (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
     }
-  catch (std::bad_alloc &)
+  const char *var_table = (layout != NULL) ? layout->var_table : (recdes->data + OR_HEADER_SIZE (recdes->data));
+  const int header_size = (int) (var_table - recdes->data);
+  if (header_size > recdes->length)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) attr_info->num_values * sizeof (RECDES)
-	      + (size_t) requested_oos_count * sizeof (oos_read_request));
-      return ER_OUT_OF_VIRTUAL_MEMORY;
+      return NO_ERROR;
+    }
+  const int table_bytes = recdes->length - header_size;
+  const int max_location = (table_bytes >> (offset_size >> 1)) - 2;
+  if (table_bytes < 0 || max_location < 0)
+    {
+      return NO_ERROR;
     }
 
-  for (i = 0; i < attr_info->num_values && error == NO_ERROR; i++)
+  for (int i = 0; i < attr_info->num_values; i++)
     {
       heap_oos_value_ref ref;
-      std::size_t oos_len = 0;
-
-      if (!heap_oos_attr_has_inline_ref (recdes, &attr_info->values[i])
-	  || heap_oos_attr_is_internal_lob (&attr_info->values[i]))
+      bool has_oos = false;
+      int decode_err = heap_oos_grouped_decoder::decode_attr (*recdes, &attr_info->values[i], var_table, header_size,
+		       offset_size, max_location, pending, ref, &has_oos);
+      if (decode_err != NO_ERROR)
 	{
-	  continue;		/* not grouped-readable here: the per-attribute reader handles it */
+	  return decode_err;
+	}
+      if (!has_oos)
+	{
+	  continue;
 	}
 
-      error = heap_oos_value_ref::decode (*recdes, attr_info->values[i].read_attrepr->location, ref, pending);
-      oos_len = ref.length ();
-      if (error == NO_ERROR && recdes_allocate_data_area (&oos_payloads[i], (int) oos_len) != NO_ERROR)
+      if (decoded_count == SMALL_ATTR_CAP)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) oos_len);
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  return heap_oos_grouped_decoder::read_large (thread_p, recdes, attr_info, var_table, header_size,
+		 offset_size, max_location, i, small_decoded,
+		 decoded_count, oos_lengths, grouped_applied, pending);
 	}
-      if (error == NO_ERROR)
-	{
-	  oos_payloads[i].length = (int) oos_len;
-	  oos_buffer dest (oos_payloads[i].data, oos_len);
-	  if (ref.m_kind == heap_oos_value_ref::kind::memory)
-	    {
-	      error = ref.read_into (thread_p, dest);
-	    }
-	  else
-	    {
-	      requests.push_back ({ ref.m_value.disk, dest });
-	    }
-	}
+      small_decoded[decoded_count++] = { i, ref };
     }
 
-  if (error == NO_ERROR && !requests.empty ())
+  if (decoded_count < 2)
     {
-      error = oos_read_many (thread_p, cubbase::span<oos_read_request> (requests.data (), requests.size ()));
+      return NO_ERROR;
     }
 
-  return error;
-}
+  *grouped_applied = true;
+  std::memset (oos_lengths.data (), 0, oos_lengths.size () * sizeof (int));
 
-/*
- * heap_oos_free_grouped_payloads () - Release the raw OOS buffers attached by
- *   heap_oos_read_grouped_payloads(). Safe on an empty vector (grouped path not taken).
- */
-void
-heap_oos_free_grouped_payloads (std::vector<RECDES> &oos_payloads)
-{
-  for (RECDES &payload : oos_payloads)
+  oos_read_request small_requests[SMALL_ATTR_CAP];
+  int request_count = 0;
+
+  for (int k = 0; k < decoded_count; k++)
     {
-      if (payload.data != NULL)
+      const int idx = small_decoded[k].attr_index;
+      const heap_oos_value_ref &ref = small_decoded[k].ref;
+      int err = heap_oos_prepare_grouped_slot (thread_p, &attr_info->values[idx], ref, &oos_lengths[idx]);
+      if (err != NO_ERROR)
 	{
-	  recdes_free_data_area (&payload);
+	  return err;
+	}
+
+      oos_buffer dest (attr_info->values[idx].oos_buf, ref.length ());
+      if (!ref.is_disk ())
+	{
+	  err = ref.read_into (thread_p, dest);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	}
+      else
+	{
+	  small_requests[request_count++] = { ref.disk_ref (), dest };
 	}
     }
-  oos_payloads.clear ();
+
+  if (request_count > 0)
+    {
+      return oos_read_many (thread_p, cubbase::span<oos_read_request> (small_requests, (std::size_t) request_count));
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -1578,9 +1802,6 @@ heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *ol
  * because the chain the reference described is gone. Here the old record was the chain's only
  * reference, so a skip is unexpected: the intent asks the reclaim to report skips once, as a
  * notification that leaves the error stack clean (heap_oos_diagnose_skipped_cleanup).
- *
- * Empty-page reclaim (oos_reclaim_empty_pages) is not wired here; the pages the commit empties enter
- * the file's emptied-page set, and the next growth returns them.
  *
  * No page is fixed here. The callers hold the home page, and the forward page of a relocated record,
  * while heap_alloc_new_pages and heap_remove_page_on_vacuum hold the heap header and then fix a heap

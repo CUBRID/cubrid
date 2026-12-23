@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -350,10 +349,6 @@ struct expr_build_ctx
   bool cell_shared[EXPR_MAX_STEPS];	/* the cell reads a filter slot: computed, though no step here */
   int n_shared;
 
-  bool side_effect;		/* the root being compiled holds a node that draws a serial, bumps a counter, seeds a
-				 * random, or sets or reads a session variable: its evaluation order against such a
-				 * node in another column is observable (expr_arith_side_effect ()) */
-
   EXPR_COMPILE_ENV env;		/* who compiles, and the plan's host variables */
   EXPR_NEST_MEMO own_memo;	/* env.nest_memo of the compile this context opens (expr_build_ctx_begin ()) */
 };
@@ -499,7 +494,12 @@ expr_coerce_result_to_domain (DB_VALUE * result_p, TP_DOMAIN * domain_p, DB_TYPE
   const TP_DOMAIN_STATUS dom_status = tp_value_coerce_with_converter (result_p, result_p, domain_p, planned, conv);
   if (unlikely (dom_status != DOMAIN_COMPATIBLE))
     {
-      int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, result_p, domain_p);
+      /* CBRD-28928: as in qdata_coerce_result_to_domain (), the failed in-place coercion left result_p NULL; the
+       * error names the type the value had before it (tp_domain_status_er_set reads only the type of its source) */
+      DB_VALUE source;
+      db_make_null (&source);
+      db_value_domain_init (&source, planned, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
+      int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &source, domain_p);
       assert_release (error != NO_ERROR);
       return error;
     }
@@ -2477,9 +2477,17 @@ expr_literal_same (const DB_VALUE * a, const DB_VALUE * b)
        * numeric_coerce_num_to_num (), which carries the sign as its own argument).
        * Comparing only the buffer made 1.5 and -1.5 the same literal, so "n * 1.5,
        * n * -1.5" shared one step and returned the first column's value twice. */
-      return DB_VALUE_PRECISION (a) == DB_VALUE_PRECISION (b) && DB_VALUE_SCALE (a) == DB_VALUE_SCALE (b)
-	&& (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (a) ? 1 : 0) == (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (b) ? 1 : 0)
-	&& memcmp (db_locate_numeric (a), db_locate_numeric (b), DB_NUMERIC_BUF_SIZE) == 0;
+      {
+	int precision_a, scale_a, precision_b, scale_b;
+	bool is_float_a, is_float_b;
+
+	/* a float NUMERIC keeps its digits and scale in the value header, not in the domain */
+	db_get_numeric_precision_and_scale (a, &precision_a, &scale_a, NULL, &is_float_a);
+	db_get_numeric_precision_and_scale (b, &precision_b, &scale_b, NULL, &is_float_b);
+	return is_float_a == is_float_b && precision_a == precision_b && scale_a == scale_b
+	  && (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (a) ? 1 : 0) == (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (b) ? 1 : 0)
+	  && memcmp (db_locate_numeric (a), db_locate_numeric (b), DB_NUMERIC_BUF_SIZE) == 0;
+      }
     case DB_TYPE_DATE:
       return *db_get_date (a) == *db_get_date (b);
     case DB_TYPE_TIME:
@@ -3989,6 +3997,11 @@ expr_scan_pred_kid_or_leaves (const void *compiled, int kid, const val_descr * v
   return pred->n_kids;
 }
 
+#endif /* SERVER_MODE || SA_MODE */
+
+/* The walkers below are built in every mode: a client that compiles a program at XASL generation asks the side-effect
+ * question of a list's columns too (expr_regu_has_side_effect ()). */
+
 /* The two questions a page batch asks of a filter term before it takes the term (expr_batch.c, eb_build_filter ()):
  * EXPR_RUNS_SIDE_EFFECT -- does a row's evaluation run a node with a side effect; EXPR_RUNS_QUERY -- does it run
  * another query.  The walkers below answer either one over the same nodes. */
@@ -4074,10 +4087,10 @@ expr_arith_takes_lock (OPERATOR_TYPE opcode)
 
 /* Does a row's evaluation of regu run, anywhere under its arithmetic, function and procedure-argument nodes:
  * EXPR_RUNS_SIDE_EFFECT -- a node with a side effect: a stored procedure call (TYPE_SP), or an operator
- * expr_arith_side_effect () names (a serial, INCR/DECR, a random number, a session variable).
- * expr_regu_has_side_effect () looks at the arithmetic subtree only, as its caller reorders arithmetic; a page
- * batch may evaluate a filter term on a row and then hand the row back to the row path, which evaluates it again,
- * so it must not take a term that runs such a node at all.
+ * expr_arith_side_effect () names (a serial, INCR/DECR, a random number, a session variable).  A program that
+ * computes some of a list's columns must not reorder such nodes against the others (expr_regu_has_side_effect ());
+ * a page batch may evaluate a filter term on a row and then hand the row back to the row path, which evaluates it
+ * again, so it must not take a term that runs such a node at all.
  * EXPR_RUNS_QUERY -- a node that runs another query: a regu with a linked XASL (a scalar subquery the fetch executes
  * before it reads the value), a list (TYPE_LIST_ID), a stored procedure call (TYPE_SP, which may run any query).
  * Such a node may open a scan whose ordered fix lets go of the page the batch holds and fixes it again, while the
@@ -4199,6 +4212,7 @@ expr_pred_runs (const PRED_EXPR * pr, const EXPR_RUNS_WHAT * what)
     }
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /* the same question of a node of the compiled filter: a fetched leaf's two operands (fetch_lhs/fetch_rhs are the
  * term's operands whether a side is compiled or fetched), an interpreted term's source, a connective's operands */
 static bool
@@ -6370,28 +6384,24 @@ expr_arith_side_effect (OPERATOR_TYPE opcode)
 }
 
 /*
- * expr_regu_has_side_effect () - does the arithmetic subtree under regu contain an operator with a side effect
- *				  (expr_arith_side_effect ())?  For a caller deciding whether compiling SOME of a
- *				  list's expressions would reorder such operators against the rest of the list (the
- *				  aggregate operand program, qdata_agg_operand_prog_compile ()).
+ * expr_regu_has_side_effect () - does evaluating regu run a node with a side effect anywhere in its tree: an operator
+ *				  expr_arith_side_effect () names or a stored procedure call, under arithmetic, the
+ *				  predicate of a CASE/DECODE/IF, function operands and procedure arguments
+ *				  (expr_regu_runs ())?
  *   return: true when it does
+ *
+ * For a caller deciding whether a program that computes SOME of a list's expressions would reorder such nodes
+ * against the rest of the list (the projection, expr_prog_compile_roots_impl (); the aggregate operands,
+ * expr_agg_roots ()).  It is a property of the tree, not of what a compile reached: a root the compiler gives up on
+ * before it meets its serial (a CASE whose condition has no kernel) still draws that serial when the consumer
+ * fetches it.
  */
 bool
 expr_regu_has_side_effect (const REGU_VARIABLE * regu)
 {
-  const ARITH_TYPE *arith;
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_SIDE_EFFECT, NULL };
 
-  if (regu == NULL || (regu->type != TYPE_INARITH && regu->type != TYPE_OUTARITH) || regu->value.arithptr == NULL)
-    {
-      return false;
-    }
-  arith = regu->value.arithptr;
-  if (expr_arith_side_effect (arith->opcode))
-    {
-      return true;
-    }
-  return expr_regu_has_side_effect (arith->leftptr) || expr_regu_has_side_effect (arith->rightptr)
-    || expr_regu_has_side_effect (arith->thirdptr);
+  return expr_regu_runs (regu, &what);
 }
 
 /* an arithmetic node, under the frame count of expr_compile_node () */
@@ -6412,11 +6422,6 @@ expr_compile_node_arith (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * com
       /* the offset + count of a LIMIT rewrite gives the maximum on an overflow, which only the interpreter does */
       return -1;
     }
-  if (expr_arith_side_effect (regu->value.arithptr->opcode))
-    {
-      bctx->side_effect = true;
-    }
-
   /* the scan's data filter may already compute this very expression for the row */
   if (bctx->share_pred != NULL)
     {
@@ -7758,7 +7763,6 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
       int cell;
 
       expr_build_mark (bctx, &mark);
-      bctx->side_effect = false;
       cell = expr_compile_node (bctx, roots[i], &compiled_something);
       if (cell < 0 && bctx->full && bctx->env.nest_memo == &bctx->own_memo
 	  && roots[i] != NULL && (roots[i]->type == TYPE_INARITH || roots[i]->type == TYPE_OUTARITH))
@@ -7834,14 +7838,14 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
       if (cell < 0)
 	{
 	  /* the consumer fetches this column itself, after every column the program computes */
-	  side_effect_uncovered |= bctx->side_effect;
+	  side_effect_uncovered |= expr_regu_has_side_effect (roots[i]);
 	  if (root_idx_out != NULL)
 	    {
 	      root_idx_out[i] = -1;
 	    }
 	  continue;
 	}
-      side_effect_covered |= bctx->side_effect;
+      side_effect_covered |= expr_regu_has_side_effect (roots[i]);
       if (root_idx_out != NULL)
 	{
 	  root_idx_out[i] = n_roots;
@@ -8830,7 +8834,8 @@ expr_prog_dump (FILE * fp, const EXPR_PROG * prog, int indent)
     {
       fprintf (fp, ", shared from data filter: %d", prog->n_shared);
     }
-  fprintf (fp, ", executions: %d\n", prog->n_executions);
+  /* the shape only: the listing is in the trace's plan section, and n_executions is a runtime count */
+  fprintf (fp, "\n");
 
   for (i = 0; i < prog->n_steps; i++)
     {

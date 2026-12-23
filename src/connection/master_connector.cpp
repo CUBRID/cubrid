@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -585,8 +584,7 @@ namespace cubconn::master
       {
 	/* the socket has been closed. remove the socket file if bind succeeded */
 	this->close_unixsocket ();
-	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1,
-			     m_server_name.c_str ());
+	css_set_server_connect_error (m_server_name.c_str ());
 	return false;
       }
 

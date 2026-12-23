@@ -131,8 +131,7 @@
 #define FILEIO_BACKUP_HEADER_IO_SIZE    GET_NEXT_1K_SIZE(sizeof(FILEIO_BACKUP_HEADER))
 
 #define FILEIO_BACKUP_NO_ZIP_HEADER_VERSION        1
-#define FILEIO_BACKUP_LOG_END_HEADER_VERSION       3	/* start_log_end_lsa is present */
-#define FILEIO_BACKUP_CURRENT_HEADER_VERSION       3
+#define FILEIO_BACKUP_CURRENT_HEADER_VERSION       2
 
 /* the most bytes of formatted pages that a restore writes at once to the pages that no backup level holds */
 #define FILEIO_RESTORE_FORMAT_WRITE_SIZE          (1024 * 1024)
@@ -716,7 +715,6 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
   session_p->bkup.bkuphdr->level = level;
   session_p->bkup.bkuphdr->bkup_iosize = session_p->bkup.iosize;
   session_p->bkup.bkuphdr->bk_hdr_version = FILEIO_BACKUP_CURRENT_HEADER_VERSION;
-  LSA_SET_NULL (&session_p->bkup.bkuphdr->start_log_end_lsa);
   session_p->bkup.bkuphdr->start_time = 0;
   session_p->bkup.bkuphdr->end_time = -1;
   memset (session_p->bkup.bkuphdr->db_prec_bkvolname, 0, sizeof (session_p->bkup.bkuphdr->db_prec_bkvolname));
@@ -3166,12 +3164,6 @@ fileio_read_restore_header (FILEIO_BACKUP_SESSION * session_p)
       backup_header_p->zip_level = FILEIO_ZIP_NONE_LEVEL;
     }
 
-  if (backup_header_p->bk_hdr_version < FILEIO_BACKUP_LOG_END_HEADER_VERSION)
-    {
-      /* the field did not exist; the bytes there are whatever followed the old struct in the header page */
-      LSA_SET_NULL (&backup_header_p->start_log_end_lsa);
-    }
-
   if (to_read_nbytes > 0)
     {
       return ER_FAILED;
@@ -4763,8 +4755,7 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
     {
       (void) fileio_request_user_response (thread_p, FILEIO_PROMPT_DISPLAY_ONLY, message_area_p, NULL, NULL, -1, -1,
 					   NULL, -1);
-      /* Note: Not free_and_init */
-      free (message_area_p);
+      free_and_init (message_area_p);
     }
 
   /* Some initializations for start of next backup volume. */
@@ -4832,11 +4823,11 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
 	{
 
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, session_p->bkup.vlabel);
-	  if (asprintf (&message_area_p, "%s\n", er_msg ()) < 0)
+	  if (asprintf (&message_area_p, "%s\n", er_msg ()) >= 0)
 	    {
 	      fileio_request_user_response (thread_p, FILEIO_PROMPT_DISPLAY_ONLY, message_area_p, NULL, NULL, -1, -1,
 					    NULL, -1);
-	      free (message_area_p);
+	      free_and_init (message_area_p);
 	    }
 	}
 

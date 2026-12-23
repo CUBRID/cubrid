@@ -236,7 +236,7 @@ extern void vacuum_produce_log_block_data (THREAD_ENTRY * thread_p);
 extern int vacuum_consume_buffer_log_blocks (THREAD_ENTRY * thread_p);
 extern LOG_PAGEID vacuum_min_log_pageid_to_keep (THREAD_ENTRY * thread_p);
 extern bool vacuum_is_safe_to_remove_archives (void);
-extern void vacuum_notify_server_crashed (LOG_LSA * recovery_lsa);
+extern void vacuum_set_recovery_lsa (const LOG_LSA * lsa);
 extern int vacuum_find_last_mvcc_op_log_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * start_lsa,
 					     LOG_PAGEID stop_at_pageid, LOG_CS_ACCESS_MODE access_mode,
 					     LOG_LSA * found_lsa);
@@ -261,7 +261,7 @@ struct vacuum_heap_oos_files
 
 extern int vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, int n_heap_objects,
 			     MVCCID threshold_mvccid, HFID * hfid, const VACUUM_HEAP_OOS_FILES * oos_files,
-			     bool * reusable, bool was_interrupted);
+			     bool * reusable, bool was_interrupted, bool * had_ignored_error);
 extern int vacuum_rv_redo_vacuum_heap_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int vacuum_rv_redo_remove_ovf_insid (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int vacuum_rv_undo_vacuum_heap_record (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
@@ -293,6 +293,8 @@ extern void vacuum_notify_es_deleted (THREAD_ENTRY * thread_p, const char *uri);
 #endif /* SERVER_MODE */
 
 extern int vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p);
+extern int vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacuum_data_vfid,
+						 const VFID * dropped_files_vfid);
 
 extern void vacuum_sa_reflect_last_blockid (THREAD_ENTRY * thread_p);
 #if defined (SA_MODE)

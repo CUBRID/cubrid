@@ -90,9 +90,15 @@ namespace cubpl
   session::~session ()
   {
     er_log_debug (ARG_FILE_LINE, "pl_session (delete): %d\n", m_id);
-    destroy_pl_context_jvm ();
 
     std::lock_guard<std::mutex> lock (m_mutex_connection);
+    if (!m_session_connections.empty ())
+      {
+	/* The PL server keeps the context of the session until SP_CODE_DESTROY, also when a failed call closed the
+	 * connection: send_buffer () connects again. */
+	cubmethod::header header (m_id, SP_CODE_DESTROY);
+	m_session_connections.front ()->send_buffer_args (header);
+      }
     m_session_connections.clear ();
     // TODO: delete other resources
   }

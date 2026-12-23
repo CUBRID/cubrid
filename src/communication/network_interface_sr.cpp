@@ -103,6 +103,7 @@
 #include "pl_compile_handler.hpp"
 #include "pl_session.hpp"
 #include "pl_executor.hpp"
+#include "xa_xid.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -3542,16 +3543,14 @@ shf_destroy_when_new (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   int error;
   HFID hfid;
   OID class_oid;
-  int force;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
 
   ptr = or_unpack_hfid (request, &hfid);
   ptr = or_unpack_oid (ptr, &class_oid);
-  ptr = or_unpack_int (ptr, &force);
 
-  error = xheap_destroy_newly_created (thread_p, &hfid, &class_oid, (bool) force);
+  error = xheap_destroy_newly_created (thread_p, &hfid, &class_oid);
   if (error != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -4267,6 +4266,8 @@ stran_server_get_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, cha
   if (success != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* no data goes with the reply: a buffer must not be sent with size 0 (css_send_reply_and_data_to_client) */
+      free_and_init (buffer);
       size = 0;
     }
 
@@ -5269,10 +5270,7 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
   char *expr_stream = NULL;
   int csserror;
   int index_status = 0;
-  bool eligible_no_redo = false;
   int ib_thread_count = 0;
-  int no_logging_index = 0;
-  size_t tail_offset;
 
   if (!net_check_request_remaining (request, reqlen, request, OR_BTID_ALIGNED_SIZE + OR_INT_SIZE))
     {
@@ -5425,17 +5423,6 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
 
   ptr = or_unpack_int (ptr, &index_status);	/* Get index status. */
   ptr = or_unpack_int (ptr, &ib_thread_count);	/* Get thread count. */
-  /* Optional tail: older clients do not send this field and their request may end exactly at ptr, so
-   * bound it with integer offsets only (a pointer past one-past-the-end is UB even if only compared). */
-  tail_offset = DB_ALIGN ((size_t) (ptr - request), INT_ALIGNMENT);
-  if (tail_offset + OR_INT_SIZE <= (size_t) reqlen)
-    {
-      ptr = or_unpack_int (ptr, &no_logging_index);	/* Get no-logging index build request. */
-    }
-  /* The client flag is only a request; the server decides. Restricting the no-redo build to
-   * loaddb client types keeps it out of ordinary traffic no matter what a client sends. */
-  eligible_no_redo = no_logging_index != 0
-		     && BOOT_IS_LOADDB_CLIENT_TYPE (logtb_find_client_type (thread_p->tran_index));
 
   if (index_status == OR_ONLINE_INDEX_BUILDING_IN_PROGRESS)
     {
@@ -5451,7 +5438,7 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
 	      xbtree_load_index (thread_p, &btid, bt_name, key_type, class_oids, n_classes, n_attrs, attr_ids,
 				 attr_prefix_lengths, hfids, unique_pk, not_null_flag, &fk_refcls_oid, &fk_refcls_pk_btid,
 				 fk_name, pred_stream, pred_stream_size, expr_stream, expr_stream_size, func_col_id,
-				 func_attr_index_start, eligible_no_redo);
+				 func_attr_index_start, ib_thread_count);
     }
 
   if (return_btid == NULL)
@@ -6480,8 +6467,8 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   TRAN_STATE tran_state;
   bool is_tran_auto_commit;
 
-  /* XASL_ID, dbval_cnt, data_size, query_flag, cache time and query_timeout */
-  if (!net_check_request_remaining (request, reqlen, request, OR_XASL_ID_SIZE + OR_INT_SIZE * 4 + OR_CACHE_TIME_SIZE))
+  /* XASL_ID, dbval_cnt, data_size, query_flag, cache time, query_timeout and the number of queries to end */
+  if (!net_check_request_remaining (request, reqlen, request, OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE))
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
@@ -6505,35 +6492,25 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   OR_UNPACK_CACHE_TIME (ptr, &clt_cache_time);
   ptr = or_unpack_int (ptr, &query_timeout);
 
-  if (IS_QUERY_EXECUTE_WITH_COMMIT (query_flag))
+  ptr = or_unpack_int (ptr, &n_query_ids);
+  if (!net_check_request_count (request, reqlen, ptr, n_query_ids, INT_MAX, OR_PTR_SIZE, PTR_ALIGNMENT))
     {
-      bool is_valid_request = net_check_request_remaining (request, reqlen, ptr, OR_INT_SIZE);
-
-      if (is_valid_request)
+      goto abort_request;
+    }
+  if (n_query_ids + 1 > NET_DEFER_END_QUERIES_MAX)
+    {
+      p_net_Deferred_end_queries = (QUERY_ID *) malloc ((n_query_ids + 1) * sizeof (QUERY_ID));
+      if (p_net_Deferred_end_queries == NULL)
 	{
-	  ptr = or_unpack_int (ptr, &n_query_ids);
-	  is_valid_request =
-		  net_check_request_count (request, reqlen, ptr, n_query_ids, INT_MAX, OR_PTR_SIZE, PTR_ALIGNMENT);
-	}
-      if (!is_valid_request)
-	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) (n_query_ids + 1) * sizeof (QUERY_ID));
 	  goto abort_request;
 	}
-      if (n_query_ids + 1 > NET_DEFER_END_QUERIES_MAX)
-	{
-	  p_net_Deferred_end_queries = (QUERY_ID *) malloc ((n_query_ids + 1) * sizeof (QUERY_ID));
-	  if (p_net_Deferred_end_queries == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		      (size_t) (n_query_ids + 1) * sizeof (QUERY_ID));
-	      goto abort_request;
-	    }
-	}
+    }
 
-      for (i = 0; i < n_query_ids; i++)
-	{
-	  ptr = or_unpack_ptr (ptr, p_net_Deferred_end_queries + i);
-	}
+  for (i = 0; i < n_query_ids; i++)
+    {
+      ptr = or_unpack_ptr (ptr, p_net_Deferred_end_queries + i);
     }
 
   if (IS_QUERY_EXECUTED_WITHOUT_DATA_BUFFERS (query_flag))
@@ -6759,6 +6736,17 @@ null_list:
       /* pack commit/abart/active result */
       ptr = or_pack_int (ptr, (int) tran_state);
       ptr = or_pack_int (ptr, (int) should_conn_reset);
+    }
+  else
+    {
+      /* only now: until they end, they keep the cached results that this execution may have read */
+      for (i = 0; i < n_query_ids; i++)
+	{
+	  if (p_net_Deferred_end_queries[i] > 0)
+	    {
+	      (void) xqmgr_end_query (thread_p, p_net_Deferred_end_queries[i]);
+	    }
+	}
     }
 
 #if !defined(NDEBUG)
@@ -8429,8 +8417,8 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
       /* lock the object common for RR transactions. This is used in ALTER TABLE ADD COLUMN NOT NULL scenarios */
       if (xtran_lock_rep_read (thread_p, (LOCK) lock_rr_tran) != NO_ERROR)
 	{
+	  /* the client takes LC_CLASSNAME_EXIST to mean that it holds this lock */
 	  allfind = LC_CLASSNAME_ERROR;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  (void) return_error_to_client (thread_p, rid);
 	}
     }
@@ -8932,6 +8920,148 @@ slog_2pc_get_pack_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, ch
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, size);
       free_and_init (buffer);
     }
+}
+
+/*
+ * net_unpack_2pc_xid - unpack the XID of NET_SERVER_LOG_2PC_RESOLVE and NET_SERVER_LOG_2PC_CHECK_HEURISTIC:
+ *                      formatID, gtrid_length and bqual_length as ints, then the XIDDATASIZE bytes of data
+ *
+ * return: the request past the XID, or NULL if the XID is not valid
+ */
+static char *
+net_unpack_2pc_xid (char *ptr, XID *xid)
+{
+  int format_id, gtrid_length, bqual_length;
+
+  ptr = or_unpack_int (ptr, &format_id);
+  ptr = or_unpack_int (ptr, &gtrid_length);
+  ptr = or_unpack_int (ptr, &bqual_length);
+
+  memset (xid, 0, sizeof (XID));
+  if (gtrid_length < 0 || gtrid_length > MAXGTRIDSIZE || bqual_length < 0 || bqual_length > MAXBQUALSIZE)
+    {
+      return NULL;
+    }
+  xid->formatID = format_id;
+  xid->gtrid_length = gtrid_length;
+  xid->bqual_length = bqual_length;
+  memcpy (xid->data, ptr, (size_t) (gtrid_length + bqual_length));
+
+  return ptr + XIDDATASIZE;
+}
+
+/*
+ * slog_2pc_resolve - cubrid killtran on a distributed (2PC) transaction
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in): op, tran_index, has_xid, gtrid, bqual, then the XID (net_unpack_2pc_xid)
+ *   reqlen(in):
+ *
+ * NOTE: the reply is the error code and the transaction index the client runs under afterwards.
+ */
+void
+slog_2pc_resolve (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  int op, tran_index, has_xid, gtrid, bqual;
+  int new_tran_index = NULL_TRAN_INDEX;
+  int error = NO_ERROR;
+  XID xid;
+  char *ptr;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 8 + XIDDATASIZE))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  ptr = or_unpack_int (request, &op);
+  ptr = or_unpack_int (ptr, &tran_index);
+  ptr = or_unpack_int (ptr, &has_xid);
+  ptr = or_unpack_int (ptr, &gtrid);
+  ptr = or_unpack_int (ptr, &bqual);
+  ptr = net_unpack_2pc_xid (ptr, &xid);
+  if (ptr == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      error = ER_OBJ_INVALID_ARGUMENTS;
+    }
+  else
+    {
+      switch (op)
+	{
+	case LOG_2PC_RESOLVE_COMMIT_PREPARED:
+	case LOG_2PC_RESOLVE_ROLLBACK_PREPARED:
+	  error = xlog_2pc_heuristic_end (thread_p, has_xid ? NULL_TRAN_INDEX : tran_index, has_xid ? &xid : NULL, gtrid,
+					  op == LOG_2PC_RESOLVE_COMMIT_PREPARED, &new_tran_index);
+	  break;
+	case LOG_2PC_RESOLVE_FORGET:
+	  error = xlog_2pc_forget (thread_p, has_xid ? &xid : NULL, gtrid, bqual);
+	  break;
+	default:
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+	  error = ER_OBJ_INVALID_ARGUMENTS;
+	  break;
+	}
+    }
+
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  ptr = or_pack_int (reply, error);
+  ptr = or_pack_int (ptr, new_tran_index);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
+ * slog_2pc_check_heuristic - the CAS checks a decision of a coordinator against a heuristic decision
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in): commit, then the XID (net_unpack_2pc_xid)
+ *   reqlen(in):
+ */
+void
+slog_2pc_check_heuristic (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  int commit;
+  int error;
+  XID xid;
+  char *ptr;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 4 + XIDDATASIZE))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  ptr = or_unpack_int (request, &commit);
+  ptr = net_unpack_2pc_xid (ptr, &xid);
+  if (ptr == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      error = ER_OBJ_INVALID_ARGUMENTS;
+    }
+  else
+    {
+      error = xlog_2pc_check_heuristic (thread_p, &xid, commit != 0);
+    }
+
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  (void) or_pack_int (reply, error);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
 /*

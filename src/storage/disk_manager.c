@@ -1374,8 +1374,11 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
     }
 
   ret = disk_unformat (thread_p, (char *) rcv->data);
-  /* we need to remove from volume info file too... the only way is to recreate it. */
-  (void) logpb_recreate_volume_info (thread_p);
+  /* we need to remove from volume info file too... the only way is to recreate it. a failure here is logged, but it
+   * must not replace the error that caused the rollback. */
+  er_stack_push ();
+  (void) logpb_recreate_volume_info (thread_p, true);
+  er_stack_pop ();
   log_append_dboutside_redo (thread_p, RVLOG_OUTSIDE_LOGICAL_REDO_NOOP, 0, NULL);
 
   return ret;
@@ -3040,7 +3043,8 @@ disk_delete_volume_finish (THREAD_ENTRY * thread_p, VOLID volid, const char *vol
   /* backups taken before the deletion still hold the volume; the next backup must not be an increment on them */
   logpb_reset_backup_lsa (thread_p, !log_is_in_crash_recovery ());
 
-  if (recreate_volinfo && logpb_recreate_volume_info (thread_p) != NO_ERROR)
+  /* false: the list in the file still has the deleted volume, so do not keep it when it cannot be opened */
+  if (recreate_volinfo && logpb_recreate_volume_info (thread_p, false) != NO_ERROR)
     {
       /* restart rebuilds it from the volume links */
       er_clear ();
@@ -3128,7 +3132,7 @@ disk_delete_volume_rollback (THREAD_ENTRY * thread_p, VOLID volid, const char *v
 	}
     }
 
-  (void) logpb_recreate_volume_info (thread_p);
+  (void) logpb_recreate_volume_info (thread_p, false);
 
   disk_log ("disk_delete_volume_rollback", "volume %d (%s) is kept (mounted again = %d, cached again = %d)", volid,
 	    vol_fullname, mounted, cached);
@@ -3283,7 +3287,7 @@ disk_rv_complete_delete_volume (THREAD_ENTRY * thread_p)
 
   if (disk_Delvol_volinfo_stale)
     {
-      (void) logpb_recreate_volume_info (thread_p);
+      (void) logpb_recreate_volume_info (thread_p, false);
       disk_Delvol_volinfo_stale = false;
     }
 
