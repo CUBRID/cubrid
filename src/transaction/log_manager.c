@@ -178,8 +178,6 @@ static int rv;
     || ((RCVI) == RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT) \
     || ((RCVI) == RVBT_2PC_UNIQUE_STATS) \
     || ((RCVI) == RVSP_2PC_SAVED_SPACES) \
-    || ((RCVI) == RVBT_NO_LOGGING_INDEX_DURABLE) \
-    || ((RCVI) == RVBT_NO_LOGGING_INDEX_COMMITTED) \
     || ((RCVI) == RVBT_REMOVE_UNIQUE_STATS) \
     || ((RCVI) == RVLOC_CLASSNAME_DUMMY) \
     || ((RCVI) == RVLOG_SYSMETA_VERSION_UPDATE))
@@ -672,21 +670,6 @@ LOG_LSA
 log_get_append_lsa (void)
 {
   return log_Gl.hdr.append_lsa;
-}
-
-/*
- * log_get_prior_lsa - copy the LSA the next appended record will receive (the log end as appenders see it)
- *
- * return: nothing
- *
- *   lsa_out(out): receives log_Gl.prior_info.prior_lsa
- */
-void
-log_get_prior_lsa (LOG_LSA * lsa_out)
-{
-  log_Gl.prior_info.prior_lsa_mutex.lock ();
-  *lsa_out = log_Gl.prior_info.prior_lsa.load ();
-  log_Gl.prior_info.prior_lsa_mutex.unlock ();
 }
 
 /*

@@ -407,7 +407,7 @@ static int btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param,
 /* Parallel sort section                                                */
 /************************************************************************/
 
-static int btsort_compute_parallel_degree (bool no_logging_build, int parallelism, int n_data_pages, int n_sects);
+static int btsort_compute_parallel_degree (int parallelism, int n_data_pages);
 static int btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param);
 static int btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param);
 static int btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param,
@@ -1161,11 +1161,9 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
       SORT_ARGS *sort_args_p = (SORT_ARGS *) sort_param->get_arg;
 
       /* the shard put is restricted to genuinely parallel construction. This is the single-process
-       * shape (parallelism threshold not met, or no workers could be reserved) -- demote to a fully
-       * logged build now, strictly before btree_create_file()/any content page write below, so the
-       * legacy build that follows logs normally end to end and no replay barrier record is appended
-       * for it. */
-      bt_load_demote_to_logged ((LOAD_ARGS *) sort_param->put_arg);
+       * shape (parallelism threshold not met, or no workers could be reserved) -- demote to the
+       * serial put now, strictly before btree_create_file()/any content page write below. */
+      bt_load_demote_to_serial ((LOAD_ARGS *) sort_param->put_arg);
       memset (&sort_args_p->hfscan_cache, 0, sizeof (HEAP_SCANCACHE));
       memset (&sort_args_p->attr_info, 0, sizeof (HEAP_CACHE_ATTRINFO));
       if (bt_load_heap_scancache_start_for_attrinfo (thread_p, sort_args_p, NULL, NULL, true) != NO_ERROR)
@@ -1917,29 +1915,19 @@ btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, int out_fi
 /*
  * btsort_compute_parallel_degree () - Compute the parallel degree of the index build sort
  *   return: degree (< 2 means serial)
- *   no_logging_build(in): true for the no-logging index build (loaddb --no-logging-index)
  *   parallelism(in): PARALLEL n of the statement, 0 when it gave none
  *   n_data_pages(in): data pages of the heap(s) to scan
- *   n_sects(in): data sectors of the heap(s) to scan; a worker needs one of its own to make a run
  *
- * Note: The no-logging build owns the table, so it takes every core, capped by PRM_MAX_PARALLELISM
- *       and n_sects. Any other build is serial below parallel_index_build_page_threshold pages, and from
- *       there on takes PARALLEL n of the statement, or index_build_parallelism when the statement gave none,
- *       capped by the core count and by the size of the heap.
+ * Note: A build is serial below parallel_index_build_page_threshold pages, and from there on takes PARALLEL n
+ *       of the statement, or index_build_parallelism when the statement gave none, capped by the core count and
+ *       by the size of the heap.
  */
 static int
-btsort_compute_parallel_degree (bool no_logging_build, int parallelism, int n_data_pages, int n_sects)
+btsort_compute_parallel_degree (int parallelism, int n_data_pages)
 {
   const int start_degree = 2;
   int core_count = (int) cubthread::system_core_count ();
   int degree;
-
-  if (no_logging_build)
-    {
-      degree = MIN (core_count, PRM_MAX_PARALLELISM);
-      degree = MIN (degree, n_sects);
-      return (degree < start_degree) ? 0 : degree;
-    }
 
   if (core_count <= start_degree)
     {
@@ -1984,7 +1972,6 @@ btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
   int parallel_num = 1;
   SORT_ARGS *sort_args_p = (SORT_ARGS *) sort_param->get_arg;
   int n_data_pages = 0, n_sects = 0, error_code = NO_ERROR;
-  bool no_logging_build = bt_load_is_no_logging ((const LOAD_ARGS *) sort_param->put_arg);
 
   if (sort_args_p->n_classes != 1)
     {
@@ -2004,7 +1991,7 @@ btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
       return 1;
     }
 
-  parallel_num = btsort_compute_parallel_degree (no_logging_build, sort_args_p->parallelism, n_data_pages, n_sects);
+  parallel_num = btsort_compute_parallel_degree (sort_args_p->parallelism, n_data_pages);
   /* the sort buffer bounds the workers, each sorting in a slice of it, before they are reserved */
   parallel_num =
     MIN (parallel_num, prm_get_integer_value (PRM_ID_INDEX_BUILD_BUFFER_SIZE) / BTSORT_PX_MIN_WORKER_BUFFERS);
@@ -4652,13 +4639,13 @@ btsort_px_construct_index_leaf (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_
       /*
        * the shard put is restricted to genuinely parallel construction.
        * btsort_px_slice_runs_index_leaf allocates shard_inputs only when it commits to n_shards >= 2, so
-       * nothing needs freeing here.  Demote to a fully logged build now -- strictly before any file is
+       * nothing needs freeing here.  Demote to the serial put now -- strictly before any file is
        * created -- so the legacy single-run path in btsort_merge_run_for_parallel_index_leaf_build() creates
        * the file itself, wrapped in the same sysop as the put: no window where a file is created and
        * attached to the outer transaction ahead of knowing whether the build that follows will actually
        * populate it.
        */
-      bt_load_demote_to_logged (main_load_args);
+      bt_load_demote_to_serial (main_load_args);
       return BT_PX_NOT_ATTEMPTED;
     }
 
