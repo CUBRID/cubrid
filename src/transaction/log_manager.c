@@ -19601,6 +19601,15 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	}
 
       sleep (1);
+
+      /* A client that went away leaves its request waiting here. Once another client has taken the session, what comes
+       * into the queue is that client's: the request leaves it, and the consumer state, alone. */
+      if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
+	  return ER_AU_DBA_ONLY;
+	}
+
       end = (int) time (NULL);
       if ((end - begin) >= cdc_Gl.consumer.extraction_timeout)
 	{
@@ -19611,6 +19620,12 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
 	  return ER_CDC_EXTRACTION_TIMEOUT;
 	}
+    }
+
+  if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
+      return ER_AU_DBA_ONLY;
     }
 
   /* A request that does not go on with a LOB value starts the client's extraction call, which the client asks for again
@@ -19635,6 +19650,12 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   while (cdc_Gl.loginfo_queue->is_empty () == false && (num_log_info < cdc_Gl.consumer.max_log_item))
     {
+      if (num_log_info > 0 && !log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
+	{
+	  /* the session was taken meanwhile: the rest is the new client's */
+	  break;
+	}
+
       /* *INDENT-OFF* */
       if (cdc_Gl.loginfo_queue->consume (consume) == false)
         {
