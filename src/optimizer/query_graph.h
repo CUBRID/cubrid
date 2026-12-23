@@ -94,6 +94,11 @@ struct qo_attr_info
   /* cumulative stats for all attributes under this umbrella */
   QO_ATTR_CUM_STATS cum_stats;
   INT64 ndv;			/* Number of Distinct Values of column */
+
+  /* where qo_seg_load_histogram () takes the column's histogram from; NULL when there is none or it is loaded */
+  QO_CLASS_INFO_ENTRY *hist_class;
+  int hist_attr_id;
+  DB_VALUE *prev_histogram;	/* the copy an earlier optimization of this tree left on the segment's name */
 };
 
 struct qo_index_entry
