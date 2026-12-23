@@ -35,6 +35,9 @@
 
 #if !defined (SERVER_MODE)
 #include "parser.h"		/* for PT_OP_TYPE */
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_origin.hpp"
+#endif
 #endif /* CS_MODE */
 
 #define SET_DUPLICATE_VALUE (1)
@@ -275,5 +278,21 @@ extern int setobj_put_value (COL * col, int index, DB_VALUE * value);
 extern DB_COLLECTION *setobj_get_reference (COL * set);
 extern int setobj_release (COL * set);
 extern int setobj_build_domain_from_col (COL * col, TP_DOMAIN ** set_domain);
+
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* a leak names the caller of these, not the place inside that took the memory */
+#define set_copy(set) (RESTRACK_HERE ("copy of " #set), set_copy (set))
+#define set_create(type, initial_size) (RESTRACK_HERE ("new collection"), set_create (type, initial_size))
+#define set_create_basic() (RESTRACK_HERE ("new collection"), set_create_basic ())
+#define set_create_multi() (RESTRACK_HERE ("new collection"), set_create_multi ())
+#define set_create_sequence(size) (RESTRACK_HERE ("new collection"), set_create_sequence (size))
+#define set_make_reference() (RESTRACK_HERE ("new collection"), set_make_reference ())
+#define setobj_create(type, size) (RESTRACK_HERE ("new collection"), setobj_create (type, size))
+#define setobj_create_with_domain(domain, size) \
+  (RESTRACK_HERE ("new collection"), setobj_create_with_domain (domain, size))
+#define setobj_copy(col) (RESTRACK_HERE ("copy of " #col), setobj_copy (col))
+#define setobj_coerce(col, domain, implicit) \
+  (RESTRACK_HERE ("coerced copy of " #col), setobj_coerce (col, domain, implicit))
+#endif /* SERVER_MODE && !NDEBUG */
 
 #endif /* _SET_OBJECT_H_ */

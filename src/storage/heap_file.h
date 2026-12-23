@@ -46,6 +46,9 @@
 #include "storage_common.h"
 #include "thread_compat.hpp"
 #include "tde.h"
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_origin.hpp"
+#endif
 
 // forward declarations
 class multi_index_unique_stats;
@@ -773,6 +776,14 @@ extern int heap_dump_capacity (THREAD_ENTRY * thread_p, FILE * fp, const HFID * 
 extern OR_CLASSREP *heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes,
 					REPR_ID reprid, int *idx_incache);
 extern int heap_classrepr_free (OR_CLASSREP * classrep, int *idx_incache);
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* a fix that is not given back names the caller of these */
+#define heap_classrepr_get(thread_p, class_oid, class_recdes, reprid, idx_incache) \
+  (RESTRACK_HERE ("class representation"), heap_classrepr_get (thread_p, class_oid, class_recdes, reprid, idx_incache))
+#define heap_attrinfo_start(thread_p, class_oid, requested_num_attrs, attrid, attr_info) \
+  (RESTRACK_HERE ("attribute information"), \
+   heap_attrinfo_start (thread_p, class_oid, requested_num_attrs, attrid, attr_info))
+#endif /* SERVER_MODE && !NDEBUG */
 extern void heap_classrepr_pin_begin (void);
 extern void heap_classrepr_pin_end (void);
 extern REPR_ID heap_get_class_repr_id (THREAD_ENTRY * thread_p, OID * class_oid);

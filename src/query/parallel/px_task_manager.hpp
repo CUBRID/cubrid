@@ -113,6 +113,9 @@ namespace parallel_query
 	assert (m_thread_ref.conn_entry != nullptr);
 	assert (m_thread_ref.tran_index != NULL_TRAN_INDEX);
 
+#if !defined (NDEBUG)
+	m_thread_ref.work = main_thread_ref.work;
+#endif
 	m_thread_ref.push_resource_tracks ();
       }
 

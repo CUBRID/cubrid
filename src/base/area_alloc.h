@@ -108,6 +108,9 @@ extern "C"
   extern void *area_alloc (AREA * area);
   extern int area_validate (AREA * area, const void *address);
   extern int area_free (AREA * area, void *ptr);
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+extern void area_forget (const void *ptr);
+#endif
   extern void area_flush (AREA * area);
 
 /* debug functions */

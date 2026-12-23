@@ -114,6 +114,9 @@
 #include <set>
 #include <utility>
 #include <vector>
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_tracker.hpp"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -2002,6 +2005,9 @@ heap_classrepr_restart_cache (void)
 int
 heap_classrepr_free (OR_CLASSREP * classrep, int *idx_incache)
 {
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  thread_get_thread_entry_info ()->get_element_tracker ().decrement_if_tracked (classrep);
+#endif
   if (heap_classrepr_take_back (classrep, *idx_incache))
     {
       *idx_incache = -1;
@@ -2437,9 +2443,15 @@ end:
  *	 class while the execution uses it.  The loan's index names that thread, and a debug build stops on such a
  *	 free (heap_classrepr_free_to_cache ()).
  */
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+static OR_CLASSREP *
+heap_classrepr_get_untracked (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
+			      int *idx_incache)
+#else
 OR_CLASSREP *
 heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
 		    int *idx_incache)
+#endif
 {
   /* a caller with the class record in hand goes through the cache, which builds a missing representation from it */
   if (heap_Classrepr_pins.depth > 0 && class_recdes == NULL && reprid == NULL_REPRID)
@@ -2448,6 +2460,22 @@ heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * cla
     }
   return heap_classrepr_get_from_cache (thread_p, class_oid, class_recdes, reprid, idx_incache, false);
 }
+
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* nothing gives a fix back at the end of a request: the entry would stay fixed for ever */
+OR_CLASSREP *
+(heap_classrepr_get) (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
+		      int *idx_incache)
+{
+  OR_CLASSREP *repr = heap_classrepr_get_untracked (thread_p, class_oid, class_recdes, reprid, idx_incache);
+  if (repr != NULL)
+    {
+      thread_get_thread_entry_info ()->get_element_tracker ().increment (cubbase::restrack_caller::get (), 0,
+									 "class representation", repr);
+    }
+  return repr;
+}
+#endif /* SERVER_MODE && !NDEBUG */
 
 /*
  * heap_classrepr_pin_begin () - Start keeping the latest representations a query execution asks for
@@ -12236,7 +12264,7 @@ heap_get_class_name_alloc_if_diff (THREAD_ENTRY * thread_p, const OID * class_oi
  * attribute information.
  */
 int
-heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int requested_num_attrs, const ATTR_ID * attrids,
+(heap_attrinfo_start) (THREAD_ENTRY * thread_p, const OID * class_oid, int requested_num_attrs, const ATTR_ID * attrids,
 		     HEAP_CACHE_ATTRINFO * attr_info)
 {
   HEAP_ATTRVALUE *value;	/* Disk value Attr info for a particular attr */

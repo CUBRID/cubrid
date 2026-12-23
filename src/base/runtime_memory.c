@@ -49,6 +49,7 @@
 #include "thread_manager.hpp"	/* for thread_get_thread_entry_info */
 #include "log_impl.h"		/* for logtb_is_current_active */
 #include "session.h"
+#include "resource_tracker.hpp"
 #elif defined (SA_MODE)
 extern unsigned int db_on_server;
 extern UINTPTR private_heap_id;
@@ -56,6 +57,13 @@ extern UINTPTR private_heap_id;
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#define RTMEM_TRACK_QCTX
+/* the functions themselves; other files call them through the macros that name their caller */
+#undef rtmem_alloc
+#undef rtmem_realloc
+#endif
 
 /* ==========================================================================
  * Constants
@@ -347,8 +355,51 @@ struct alignas (64) rtmem_query_ctx
   int64_t sys_live_chunks;
   bool use_sys_malloc;
 #endif
+#if defined (RTMEM_TRACK_QCTX)
+  pthread_mutex_t track_lock;	/* any thread of the query takes and frees */
+  cubbase::alloc_tracker * tracker;
+#endif
   rtmem_qctx_shard_t inline_shard;
 };
+
+#if defined (RTMEM_TRACK_QCTX)
+#define RTMEM_QCTX_TRACK_MAX_ITEMS	32767
+
+static void
+rtmem_qctx_track_start (rtmem_query_ctx_t * qctx)
+{
+  pthread_mutex_init (&qctx->track_lock, NULL);
+  qctx->tracker = new cubbase::alloc_tracker ("Query Context Memory", true, RTMEM_QCTX_TRACK_MAX_ITEMS, "res_ptr");
+  qctx->tracker->push_track ();
+}
+
+/* writes what the query did not free, and stops there, also for a query that ended with an error */
+static void
+rtmem_qctx_track_end (rtmem_query_ctx_t * qctx)
+{
+  qctx->tracker->pop_track ();
+  delete qctx->tracker;
+  qctx->tracker = NULL;
+  pthread_mutex_destroy (&qctx->track_lock);
+}
+
+static void
+rtmem_qctx_track (rtmem_query_ctx_t * qctx, const void *ptr, size_t size)
+{
+  pthread_mutex_lock (&qctx->track_lock);
+  qctx->tracker->increment (cubbase::restrack_caller::get (), size, "query context", ptr);
+  pthread_mutex_unlock (&qctx->track_lock);
+}
+
+/* before the free: another thread may get the same address at once */
+static void
+rtmem_qctx_untrack (rtmem_query_ctx_t * qctx, const void *ptr)
+{
+  pthread_mutex_lock (&qctx->track_lock);
+  qctx->tracker->decrement (ptr);
+  pthread_mutex_unlock (&qctx->track_lock);
+}
+#endif /* RTMEM_TRACK_QCTX */
 
 /* ==========================================================================
  * Global State (64B padded to avoid false sharing across threads); that of the limit is with the accounts
@@ -2363,6 +2414,13 @@ rtmem_must_refuse (rtmem_query_account_t * acc)
     }
   __atomic_fetch_or (&acc->flags, RTMEM_ACC_FLAG_MUST_FAIL, __ATOMIC_RELEASE);
   session_set_rtmem_limit_hit (thread_p);
+#if !defined (NDEBUG)
+  thread_p->work.memory_limit = "refused memory";
+  if (thread_p->m_px_orig_thread_entry != NULL)
+    {
+      thread_p->m_px_orig_thread_entry->work.memory_limit = "refused memory to a worker";
+    }
+#endif
   return true;
 #else
   return false;
@@ -4510,6 +4568,9 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
     {
       return;
     }
+#if defined (RTMEM_TRACK_QCTX)
+  rtmem_qctx_track_end (qctx);
+#endif
   if (cur_heap == NULL)
     {
       cur_heap = rtmem_current_thread_heap ();
@@ -4769,6 +4830,9 @@ rtmem_qctx_create_with_session_account (int tran_index, uint32_t session_id)
   qctx->use_sys_malloc = prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC);
   assert (qctx->sys_live_bytes == 0 && qctx->sys_live_chunks == 0);
 #endif
+#if defined (RTMEM_TRACK_QCTX)
+  rtmem_qctx_track_start (qctx);
+#endif
   return qctx;
 }
 
@@ -4925,8 +4989,13 @@ rtmem_qctx_destroy (rtmem_query_ctx_t * qctx, bool abnormal)
     }
 }
 
+#if defined (RTMEM_TRACK_QCTX)
+static void *
+rtmem_qctx_alloc_untracked (rtmem_query_ctx_t * qctx, size_t size)
+#else
 void *
 rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
+#endif
 {
   if (qctx == NULL || size == 0)
     {
@@ -5025,6 +5094,19 @@ rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
   shard->local_live_bytes += taken;
   return (void *) (hdr + 1);
 }
+
+#if defined (RTMEM_TRACK_QCTX)
+void *
+rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size)
+{
+  void *ptr = rtmem_qctx_alloc_untracked (qctx, size);
+  if (ptr != NULL)
+    {
+      rtmem_qctx_track (qctx, ptr, size);
+    }
+  return ptr;
+}
+#endif
 
 /* ==========================================================================
  * Arenas: Cached Objects Built Once and Dropped Whole
@@ -5985,6 +6067,9 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
       rtmem_sys_node_t *n = rtmem_sys_qctx_remove_ptr (ptr);
       if (n != NULL)
 	{
+#if defined (RTMEM_TRACK_QCTX)
+	  rtmem_qctx_untrack (n->qctx, ptr);
+#endif
 	  __atomic_fetch_sub (&n->qctx->sys_live_chunks, 1, __ATOMIC_RELAXED);
 	  __atomic_fetch_sub (&n->qctx->sys_live_bytes, (int64_t) n->size, __ATOMIC_RELAXED);
 	  free (ptr);
@@ -6033,6 +6118,9 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
       assert (shard != NULL);
       rtmem_query_ctx_t *qctx = shard->qctx;
       assert (__atomic_load_n (&qctx->destroyed, __ATOMIC_ACQUIRE) == 0);
+#if defined (RTMEM_TRACK_QCTX)
+      rtmem_qctx_untrack (qctx, ptr);
+#endif
 
       rtmem_chunk_hdr_t *hdr = ((rtmem_chunk_hdr_t *) ptr) - 1;
       assert ((hdr->size_and_flags & RTMEM_FLAG_IN_USE) != 0);
@@ -6088,6 +6176,9 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
   if (meta->qctx_shard != NULL)
     {
       rtmem_qctx_shard_t *shard = meta->qctx_shard;
+#if defined (RTMEM_TRACK_QCTX)
+      rtmem_qctx_untrack (shard->qctx, ptr);
+#endif
       rtmem_heap_t *cur_heap =
 	(heap_id > RTMEM_SYS_MALLOC_ID && (heap_id & RTMEM_QCTX_TAG_BIT) == 0) ? (rtmem_heap_t *) heap_id
 	: rtmem_current_thread_heap ();
@@ -6227,6 +6318,11 @@ rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
 	  old_n->ptr = np;
 	  old_n->size = new_size;
 	  __atomic_fetch_add (&old_n->qctx->sys_live_bytes, delta, __ATOMIC_RELAXED);
+#if defined (RTMEM_TRACK_QCTX)
+	  pthread_mutex_lock (&old_n->qctx->track_lock);
+	  old_n->qctx->tracker->move (ptr, np, cubbase::restrack_caller::get (), new_size);
+	  pthread_mutex_unlock (&old_n->qctx->track_lock);
+#endif
 	  rtmem_sys_qctx_insert (old_n);
 	}
       return np;
@@ -6282,6 +6378,16 @@ rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
       return NULL;
     }
   memcpy (new_ptr, ptr, (old_payload < new_size) ? old_payload : new_size);
+#if defined (RTMEM_TRACK_QCTX)
+  if (meta->qctx_shard != NULL)
+    {
+      /* the new block keeps the origin of the old one */
+      rtmem_query_ctx_t *qctx = meta->qctx_shard->qctx;
+      pthread_mutex_lock (&qctx->track_lock);
+      qctx->tracker->inherit_origin (ptr, new_ptr);
+      pthread_mutex_unlock (&qctx->track_lock);
+    }
+#endif
   (void) rtmem_free (heap_id, ptr);
   return new_ptr;
 }

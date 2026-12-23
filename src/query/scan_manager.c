@@ -7723,8 +7723,8 @@ scan_bitmap_table::init (int entries, int buckets, struct rtmem_query_ctx *qctx_
   qctx = qctx_p;
   if (qctx != nullptr)
     {
-      e = (scan_bitmap_entry *) rtmem_qctx_alloc (qctx, e_bytes);
-      b = (std::uint16_t *) rtmem_qctx_alloc (qctx, b_bytes);
+      e = (scan_bitmap_entry *) rtmem_qctx_alloc_for (qctx, e_bytes, "entries of a bitmap scan");
+      b = (std::uint16_t *) rtmem_qctx_alloc_for (qctx, b_bytes, "slot bits of a bitmap scan");
     }
   else
     {

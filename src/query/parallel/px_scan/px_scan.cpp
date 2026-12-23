@@ -1887,7 +1887,7 @@ namespace parallel_scan
     for (int i = 0; i < m_parallelism; i++)
       {
 	task<result_type, ST> *task_p =
-		(task<result_type, ST> *) rtmem_qctx_alloc (qctx, sizeof (task<result_type, ST>));
+		(task<result_type, ST> *) rtmem_qctx_alloc_for (qctx, sizeof (task<result_type, ST>), "task of a parallel scan");
 	if (task_p == nullptr)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (task<result_type, ST>));

@@ -134,6 +134,8 @@ qexec_must_fail (THREAD_ENTRY * thread_p)
     {
       return false;
     }
+  /* an error was dropped on the way here: find who did, the release build only ends the statement */
+  assert (er_errid () != NO_ERROR);
   if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
     {
       rtmem_set_limit_error (ARG_FILE_LINE,
@@ -29743,6 +29745,14 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   /* save the query_id into the XASL state struct */
   xasl_state.query_id = query_id;
   xasl_state.qctx = qmgr_get_query_ctx (thread_p, query_id);
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  {
+    const char *sql = qmgr_get_query_sql_user_text (thread_p, query_id, LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+    thread_p->work.query_id = query_id;
+    strncpy_bufsize (thread_p->work.sql, (sql != NULL) ? sql : "");
+    std::replace (thread_p->work.sql, thread_p->work.sql + strlen (thread_p->work.sql), '\n', ' ');
+  }
+#endif
 
   /* initialize error line */
   xasl_state.qp_xasl_line = 0;

@@ -79,6 +79,26 @@ namespace cubthread
   // one query can fix the same page many times. for example, nested subqueries with fixed scan fix the same page
   // one time for each level. SQL nesting can go up to max_recursion_sql_depth (default 400), so we allow 400.
   const unsigned PGBUF_TRACK_MAX_AMOUNT = 400;
+  // a representation or a plan may be fixed again for each block and partition of a query
+  const unsigned ELEMENT_TRACK_MAX_AMOUNT = 1000000;
+
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+  static void
+  write_work_info (std::ostream &os)
+  {
+    entry *thread_p = thread_get_thread_entry_info ();
+
+    if (thread_p == NULL)
+      {
+	return;
+      }
+    const entry::work_info &work = thread_p->work;
+    os << "         +--- request = " << (work.request != NULL ? work.request : "none") << ", thread = " << thread_p->index
+       << ", tran_index = " << thread_p->tran_index << ", query_id = " << work.query_id << ", last error = " << er_errid ()
+       << ", runtime_memory_limit = " << (work.memory_limit != NULL ? work.memory_limit : "did nothing") << std::endl;
+    os << "         +--- sql = " << (work.sql[0] != '\0' ? work.sql : "none") << std::endl;
+  }
+#endif // !NDEBUG && SERVER_MODE
 
   //////////////////////////////////////////////////////////////////////////
   // entry implementation
@@ -154,6 +174,7 @@ namespace cubthread
 #if !defined (NDEBUG)
     , fi_test_array (NULL)
     , count_private_allocators (0)
+    , work ()
 #endif /* DEBUG */
     , m_qlist_count (0)
     , read_ovfl_pages_count (0) // For Vacuum only.
@@ -178,6 +199,8 @@ namespace cubthread
     , m_cleared (false)
     , m_alloc_tracker (*new cubbase::alloc_tracker (ALLOC_TRACK_NAME, ENABLE_TRACKERS, ALLOC_TRACK_MAX_ITEMS,
 		       ALLOC_TRACK_RES_NAME))
+    , m_element_tracker (*new cubbase::alloc_tracker ("Area Elements and Cache Fixes", ENABLE_TRACKERS,
+			 ALLOC_TRACK_MAX_ITEMS, ALLOC_TRACK_RES_NAME, ELEMENT_TRACK_MAX_AMOUNT))
     , m_pgbuf_tracker (*new cubbase::pgbuf_tracker (PGBUF_TRACK_NAME, ENABLE_TRACKERS, PGBUF_TRACK_MAX_ITEMS,
 		       PGBUF_TRACK_RES_NAME, PGBUF_TRACK_MAX_AMOUNT))
     , m_csect_tracker (*new cubsync::critical_section_tracker (ENABLE_TRACKERS))
@@ -247,6 +270,7 @@ namespace cubthread
     clear_resources ();
 
     delete &m_alloc_tracker;
+    delete &m_element_tracker;
     delete &m_pgbuf_tracker;
     delete &m_csect_tracker;
   }
@@ -442,6 +466,7 @@ namespace cubthread
 	return;
       }
     m_alloc_tracker.clear_all ();
+    m_element_tracker.clear_all ();
     m_pgbuf_tracker.clear_all ();
     m_csect_tracker.clear_all ();
     m_qlist_count = 0;
@@ -455,7 +480,11 @@ namespace cubthread
 	// all trackers are activated by this flag
 	return;
       }
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+    cubbase::restrack_set_context_writer (write_work_info);
+#endif // !NDEBUG && SERVER_MODE
     m_alloc_tracker.push_track ();
+    m_element_tracker.push_track ();
     m_pgbuf_tracker.push_track ();
     m_csect_tracker.start ();
   }
@@ -468,8 +497,12 @@ namespace cubthread
 	// all trackers are activated by this flag
 	return;
       }
-    m_alloc_tracker.pop_track ();
-    m_pgbuf_tracker.pop_track ();
+    m_alloc_tracker.dump_leaks ();
+    m_element_tracker.dump_leaks ();
+    m_pgbuf_tracker.dump_leaks ();
+    m_alloc_tracker.pop_track (true);
+    m_element_tracker.pop_track (true);
+    m_pgbuf_tracker.pop_track (true);
     m_csect_tracker.stop ();
   }
 

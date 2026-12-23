@@ -3557,7 +3557,7 @@ qdata_slab_block (agg_group_slab *slab)
   if (slab->chunks == NULL || (size_t) (slab->chunk_end - slab->next_block) < slab->block_size)
     {
       /* no area: the caller reports them to the work area itself (qdata_slab_bytes ()) */
-      agg_slab_chunk *chunk = (agg_slab_chunk *) workmem_buf_alloc (NULL, slab->chunk_size);
+      agg_slab_chunk *chunk = (agg_slab_chunk *) workmem_buf_alloc_for (NULL, slab->chunk_size, "records of a hash GROUP BY table");
       if (chunk == NULL)
 	{
 	  return NULL;

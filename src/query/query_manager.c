@@ -3506,7 +3506,7 @@ qmgr_allocate_tempfile_with_buffer_qctx (THREAD_ENTRY * thread_p, rtmem_query_ct
 
   if (qctx != NULL)
     {
-      tempfile_p = (QMGR_TEMP_FILE *) rtmem_qctx_alloc (qctx, size);
+      tempfile_p = (QMGR_TEMP_FILE *) rtmem_qctx_alloc_for (qctx, size, "temporary file of a query with its memory pages");
     }
   else
     {

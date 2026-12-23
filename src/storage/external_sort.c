@@ -4172,14 +4172,16 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
 
   sort_param->internal_memory_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
   er_stack_push ();
-  sort_param->internal_memory = (char *) workmem_buf_alloc (&sort_param->wm_area, sort_param->internal_memory_bytes);
+  sort_param->internal_memory =
+    (char *) workmem_buf_alloc_for (&sort_param->wm_area, sort_param->internal_memory_bytes, "sort buffer");
   er_stack_pop ();
   if (sort_param->internal_memory == NULL)
     {
       sort_param->tot_buffers = 4;
       sort_param->internal_memory_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
       sort_param->internal_memory =
-	(char *) workmem_buf_alloc (&sort_param->wm_area, sort_param->internal_memory_bytes);
+	(char *) workmem_buf_alloc_for (&sort_param->wm_area, sort_param->internal_memory_bytes,
+					"smallest sort buffer");
       if (sort_param->internal_memory == NULL)
 	{
 	  sort_param->internal_memory_bytes = 0;
@@ -7736,7 +7738,7 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
       char *new_internal_memory;
       size_t new_bytes = (size_t) 8 * (size_t) DB_PAGESIZE;
 
-      new_internal_memory = (char *) workmem_buf_alloc (&sort_param->wm_area, new_bytes);
+      new_internal_memory = (char *) workmem_buf_alloc_for (&sort_param->wm_area, new_bytes, "sort buffer raised for a parallel sort");
       if (new_internal_memory == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -7772,7 +7774,7 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
 	}
       size_t w_bytes = (size_t) w_buffers * (size_t) DB_PAGESIZE;
 
-      px_sort_param[i].internal_memory = (char *) workmem_buf_alloc (&px_sort_param[i].wm_area, w_bytes);
+      px_sort_param[i].internal_memory = (char *) workmem_buf_alloc_for (&px_sort_param[i].wm_area, w_bytes, "sort buffer of a parallel sort worker");
       if (px_sort_param[i].internal_memory == NULL)
 	{
 	  workmem_area_release (&px_sort_param[i].wm_area);

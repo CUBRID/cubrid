@@ -70,6 +70,11 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#undef qdata_copy_db_value
+#undef qdata_clone_db_value
+#endif /* SERVER_MODE && !NDEBUG */
+
 #define NOT_NULL_VALUE(a, b)	((a) ? (a) : (b))
 #define INITIAL_OID_STACK_SIZE  1
 

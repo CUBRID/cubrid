@@ -1134,14 +1134,16 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
 
   sort_param->internal_memory_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
   er_stack_push ();
-  sort_param->internal_memory = (char *) workmem_buf_alloc (&sort_param->wm_area, sort_param->internal_memory_bytes);
+  sort_param->internal_memory =
+    (char *) workmem_buf_alloc_for (&sort_param->wm_area, sort_param->internal_memory_bytes, "sort buffer of an index build");
   er_stack_pop ();
   if (sort_param->internal_memory == NULL)
     {
       sort_param->tot_buffers = min_buffers;
       sort_param->internal_memory_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
       sort_param->internal_memory =
-	(char *) workmem_buf_alloc (&sort_param->wm_area, sort_param->internal_memory_bytes);
+	(char *) workmem_buf_alloc_for (&sort_param->wm_area, sort_param->internal_memory_bytes,
+					"smallest sort buffer of an index build");
       if (sort_param->internal_memory == NULL)
 	{
 	  sort_param->internal_memory_bytes = 0;

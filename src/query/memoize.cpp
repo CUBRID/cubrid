@@ -504,7 +504,7 @@ namespace memoize
     rtmem_query_ctx_t *qctx = qmgr_get_query_ctx (thread_p, query_id);
     rtmem_qctx_attach (qctx);
     const HL_HEAPID heap_id = rtmem_qctx_to_heap_id (qctx);
-    storage *storage_p = (storage *) rtmem_alloc (heap_id, sizeof (storage));
+    storage *storage_p = (storage *) rtmem_alloc_for (heap_id, sizeof (storage), "memoize storage");
     HL_HEAPID entry_heap_id = 0;
     bool constructed = false;
 

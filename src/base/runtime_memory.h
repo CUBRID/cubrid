@@ -33,6 +33,9 @@
 #include <stdbool.h>
 
 #include "porting.h"
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_origin.hpp"
+#endif
 
 /*
  * Heap ID tagging convention (stored in THREAD_ENTRY::private_heap_id / HL_HEAPID):
@@ -265,6 +268,17 @@ extern void rtmem_qctx_adopt_detached_shards (rtmem_query_ctx_t * qctx);
 extern void rtmem_qctx_mark_abnormal (rtmem_query_ctx_t * qctx);
 extern void rtmem_qctx_destroy (rtmem_query_ctx_t * qctx, bool abnormal);
 extern void *rtmem_qctx_alloc (rtmem_query_ctx_t * qctx, size_t size);
+
+/* The debug build tracks what a query context gives, by where it was taken and what for (resource_tracker.hpp). */
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#define rtmem_alloc(heap_id, size) (RESTRACK_HERE (#size), rtmem_alloc (heap_id, size))
+#define rtmem_alloc_for(heap_id, size, purpose) (RESTRACK_HERE (purpose), (rtmem_alloc) (heap_id, size))
+#define rtmem_realloc(heap_id, ptr, new_size) (RESTRACK_HERE (#new_size), rtmem_realloc (heap_id, ptr, new_size))
+#define rtmem_qctx_alloc_for(qctx, size, purpose) (RESTRACK_HERE (purpose), rtmem_qctx_alloc (qctx, size))
+#else /* SERVER_MODE && !NDEBUG */
+#define rtmem_alloc_for(heap_id, size, purpose) rtmem_alloc (heap_id, size)
+#define rtmem_qctx_alloc_for(qctx, size, purpose) rtmem_qctx_alloc (qctx, size)
+#endif /* !SERVER_MODE || NDEBUG */
 
 #if defined (__cplusplus)
 /* RAII guard binding a worker thread's runtime heap to a parent/query account and optional query_ctx. */

@@ -254,6 +254,13 @@ db_align_to (int n, int alignment)
   return (n + alignment - 1) & ~(alignment - 1);
 }
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* the functions themselves; other files call them through the macros that name their caller */
+#undef db_create_ostk_heap
+#undef db_create_child_ostk_heap
+#undef db_ostk_alloc
+#endif /* SERVER_MODE && !NDEBUG */
+
 /*
  * db_heap_alloc () - allocate from a given heap
  *   return: allocated memory pointer, or NULL with the error set
@@ -271,7 +278,17 @@ db_heap_alloc (HL_HEAPID parent_heap_id, size_t size)
     }
   return ptr;
 #else /* CS_MODE */
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  void *ptr = rtmem_alloc (parent_heap_id, size);
+  if (ptr != NULL && rtmem_ptr_is_thread_local (parent_heap_id, ptr))
+    {
+      thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size,
+								       "thread heap", ptr);
+    }
+  return ptr;
+#else /* SERVER_MODE && !NDEBUG */
   return rtmem_alloc (parent_heap_id, size);
+#endif /* !SERVER_MODE || NDEBUG */
 #endif /* !CS_MODE */
 }
 
@@ -286,7 +303,12 @@ db_heap_free (HL_HEAPID parent_heap_id, void *ptr)
 {
 #if defined (CS_MODE)
   free (ptr);
-#else /* CS_MODE */
+#elif defined (SERVER_MODE) && !defined (NDEBUG)
+  if (rtmem_free (parent_heap_id, ptr))
+    {
+      thread_get_thread_entry_info ()->get_alloc_tracker ().decrement (ptr);
+    }
+#else /* SERVER_MODE && !NDEBUG */
   (void) rtmem_free (parent_heap_id, ptr);
 #endif /* !CS_MODE */
 }
@@ -555,7 +577,8 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 }
 #else
 void *
-db_private_alloc_debug (THREAD_ENTRY * thrd, size_t size, bool rc_track, const char *caller_file, int caller_line)
+db_private_alloc_debug (THREAD_ENTRY * thrd, size_t size, bool rc_track, const char *caller_file, int caller_line,
+			const char *caller_func, const char *purpose)
 {
   return NULL;
 }
@@ -564,7 +587,8 @@ db_private_alloc_debug (THREAD_ENTRY * thrd, size_t size, bool rc_track, const c
 
 #if !defined(NDEBUG)
 void *
-db_private_alloc_debug (THREAD_ENTRY * thrd, size_t size, bool rc_track, const char *caller_file, int caller_line)
+db_private_alloc_debug (THREAD_ENTRY * thrd, size_t size, bool rc_track, const char *caller_file, int caller_line,
+			const char *caller_func, const char *purpose)
 #else /* NDEBUG */
 void *
 db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
@@ -576,6 +600,9 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 
 #if defined (SERVER_MODE)
   HL_HEAPID heap_id;
+#if !defined (NDEBUG)
+  cubbase::restrack_caller caller (caller_file, caller_line, caller_func, purpose);
+#endif /* !NDEBUG */
 #endif
 
   assert (size > 0);
@@ -608,7 +635,8 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
     {
       if (ptr != NULL)
 	{
-	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (caller_file, caller_line, ptr);
+	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size,
+									   "thread heap", ptr);
 	}
     }
 #endif /* !NDEBUG */
@@ -688,7 +716,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 #else
 void *
 db_private_realloc_debug (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc_track, const char *caller_file,
-			  int caller_line)
+			  int caller_line, const char *caller_func, const char *purpose)
 {
   return NULL;
 }
@@ -698,7 +726,7 @@ db_private_realloc_debug (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc_t
 #if !defined(NDEBUG)
 void *
 db_private_realloc_debug (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc_track, const char *caller_file,
-			  int caller_line)
+			  int caller_line, const char *caller_func, const char *purpose)
 #else /* NDEBUG */
 void *
 db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc_track)
@@ -710,6 +738,9 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 
 #if defined (SERVER_MODE)
   HL_HEAPID heap_id;
+#if !defined (NDEBUG)
+  cubbase::restrack_caller caller (caller_file, caller_line, caller_func, purpose);
+#endif /* !NDEBUG */
 #endif
 
 #if defined (CS_MODE)
@@ -745,15 +776,17 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
     }
 
 #if !defined (NDEBUG)
-  if (tracked && new_ptr != NULL && new_ptr != ptr)
+  if (tracked && new_ptr != NULL)
     {
-      /* remove old pointer from track meter */
+      cubbase::alloc_tracker &tracker = thread_get_thread_entry_info ()->get_alloc_tracker ();
       if (ptr != NULL)
 	{
-	  thread_get_thread_entry_info ()->get_alloc_tracker ().decrement (ptr);
+	  tracker.move (ptr, new_ptr, cubbase::restrack_caller::get (), size);
 	}
-      /* add new pointer to track meter */
-      thread_get_thread_entry_info ()->get_alloc_tracker ().increment (caller_file, caller_line, new_ptr);
+      else
+	{
+	  tracker.increment (cubbase::restrack_caller::get (), size, "thread heap", new_ptr);
+	}
     }
 #endif /* !NDEBUG */
 
@@ -832,8 +865,14 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
  *   thrd(in): thread conext if it is server, otherwise NULL
  *   size(s): source string
  */
+#if !defined(NDEBUG)
+char *
+db_private_strdup_debug (THREAD_ENTRY * thrd, const char *s, const char *caller_file, int caller_line,
+			 const char *caller_func, const char *purpose)
+#else /* NDEBUG */
 char *
 db_private_strdup (THREAD_ENTRY * thrd, const char *s)
+#endif				/* NDEBUG */
 {
   char *cp;
   int len;
@@ -845,7 +884,11 @@ db_private_strdup (THREAD_ENTRY * thrd, const char *s)
     }
 
   len = (int) strlen (s);
+#if !defined(NDEBUG)
+  cp = (char *) db_private_alloc_debug (thrd, len + 1, true, caller_file, caller_line, caller_func, purpose);
+#else /* NDEBUG */
   cp = (char *) db_private_alloc (thrd, len + 1);
+#endif /* NDEBUG */
 
   if (cp != NULL)
     {
@@ -865,8 +908,14 @@ db_private_strdup (THREAD_ENTRY * thrd, const char *s)
  *   s(in): source string
  *   size(in): source string size
  */
+#if !defined(NDEBUG)
+char *
+db_private_strndup_debug (THREAD_ENTRY * thrd, const char *s, size_t size, const char *caller_file, int caller_line,
+			  const char *caller_func, const char *purpose)
+#else /* NDEBUG */
 char *
 db_private_strndup (THREAD_ENTRY * thrd, const char *s, size_t size)
+#endif				/* NDEBUG */
 {
   char *cp;
 
@@ -876,7 +925,11 @@ db_private_strndup (THREAD_ENTRY * thrd, const char *s, size_t size)
       return NULL;
     }
 
+#if !defined(NDEBUG)
+  cp = (char *) db_private_alloc_debug (thrd, size + 1, true, caller_file, caller_line, caller_func, purpose);
+#else /* NDEBUG */
   cp = (char *) db_private_alloc (thrd, size + 1);
+#endif /* NDEBUG */
 
   if (cp != NULL)
     {
@@ -1005,7 +1058,7 @@ void *
 db_private_alloc_external (THREAD_ENTRY * thrd, size_t size)
 {
 #if !defined(NDEBUG)
-  return db_private_alloc_debug (thrd, size, true, __FILE__, __LINE__);
+  return db_private_alloc_debug (thrd, size, true, __FILE__, __LINE__, __func__, "block of an external package");
 #else /* NDEBUG */
   return db_private_alloc_release (thrd, size, false);
 #endif /* NDEBUG */
@@ -1027,7 +1080,7 @@ void *
 db_private_realloc_external (THREAD_ENTRY * thrd, void *ptr, size_t size)
 {
 #if !defined(NDEBUG)
-  return db_private_realloc_debug (thrd, ptr, size, true, __FILE__, __LINE__);
+  return db_private_realloc_debug (thrd, ptr, size, true, __FILE__, __LINE__, __func__, "block of an external package");
 #else /* NDEBUG */
   return db_private_realloc_release (thrd, ptr, size, false);
 #endif /* NDEBUG */
@@ -1041,7 +1094,8 @@ db_private_realloc_external (THREAD_ENTRY * thrd, void *ptr, size_t size)
  */
 #if !defined(NDEBUG)
 void *
-os_malloc_debug (size_t size, bool rc_track, const char *caller_file, int caller_line)
+os_malloc_debug (size_t size, bool rc_track, const char *caller_file, int caller_line, const char *caller_func,
+		 const char *purpose)
 #else /* NDEBUG */
 void *
 os_malloc_release (size_t size, bool rc_track)
@@ -1062,7 +1116,9 @@ os_malloc_release (size_t size, bool rc_track)
     {
       if (ptr != NULL)
 	{
-	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (caller_file, caller_line, ptr);
+	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::resource_origin
+									   (caller_file, caller_line, caller_func,
+									    purpose), size, "malloc", ptr);
 	}
     }
 #endif /* !NDEBUG */
@@ -1078,7 +1134,8 @@ os_malloc_release (size_t size, bool rc_track)
  */
 #if !defined(NDEBUG)
 void *
-os_calloc_debug (size_t n, size_t size, bool rc_track, const char *caller_file, int caller_line)
+os_calloc_debug (size_t n, size_t size, bool rc_track, const char *caller_file, int caller_line,
+		 const char *caller_func, const char *purpose)
 #else /* NDEBUG */
 void *
 os_calloc_release (size_t n, size_t size, bool rc_track)
@@ -1099,7 +1156,9 @@ os_calloc_release (size_t n, size_t size, bool rc_track)
     {
       if (ptr != NULL)
 	{
-	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (caller_file, caller_line, ptr);
+	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::resource_origin
+									   (caller_file, caller_line, caller_func,
+									    purpose), size, "malloc", ptr);
 	}
     }
 #endif /* !NDEBUG */

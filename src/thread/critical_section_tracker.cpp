@@ -24,7 +24,7 @@
 
 #include "resource_tracker.hpp"
 
-#include <iostream>
+#include <sstream>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -236,26 +236,30 @@ namespace cubsync
   void
   critical_section_tracker::check (void)
   {
-    bool m_printed_header = false;
-    std::ostream &os = std::cerr;
+#if !defined (NDEBUG)
+    std::stringstream os;
 
     for (int cs_index = 0; cs_index < CRITICAL_SECTION_COUNT; cs_index++)
       {
 	if (m_cstrack_array[cs_index].m_enter_count > 0)
 	  {
-	    if (!m_printed_header)
+	    if (os.str ().empty ())
 	      {
-		os << "   +--- Critical Sections" << std::endl;
-		m_printed_header = true;
+		os << std::endl << "   +--- Critical Sections" << std::endl;
+		cubbase::restrack_write_context (os);
 	      }
 	    os << "     +--- " << csect_name_at (cs_index) << std::endl;
 	    os << "       +--- enter count = " << m_cstrack_array[cs_index].m_enter_count << std::endl;
 	    os << "       +--- is writer = " << m_cstrack_array[cs_index].m_is_writer << std::endl;
 	    os << "       +--- is demoted = " << m_cstrack_array[cs_index].m_is_demoted << std::endl;
-
-	    cstrack_assert (false);
 	  }
       }
+    if (!os.str ().empty ())
+      {
+	cubbase::restrack_log (os.str ());
+	cstrack_assert (false);
+      }
+#endif // !NDEBUG
   }
 
   bool

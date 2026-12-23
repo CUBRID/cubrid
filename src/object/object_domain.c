@@ -75,6 +75,11 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#undef tp_value_coerce
+#undef tp_value_cast
+#endif /* SERVER_MODE && !NDEBUG */
+
 /*
  * used by versant_driver to avoid doing foolish things
  * like au_fetch_instance on DB_TYPE_OBJECT values that
@@ -3153,6 +3158,19 @@ tp_domain_find_enumeration (const DB_ENUMERATION * enumeration, bool is_desc)
   return NULL;
 }
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* a cached domain and the domains of its elements stay */
+static void
+tp_domain_forget (const TP_DOMAIN * domain)
+{
+  area_forget (domain);
+  for (const TP_DOMAIN * d = domain->setdomain; d != NULL; d = d->next)
+    {
+      tp_domain_forget (d);
+    }
+}
+#endif /* SERVER_MODE && !NDEBUG */
+
 /*
  * tp_domain_cache - caches a transient domain
  *    return: cached domain
@@ -3259,6 +3277,9 @@ tp_domain_cache (TP_DOMAIN * transient)
    * list as they are encountered.
    */
   transient->is_cached = 1;
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  tp_domain_forget (transient);
+#endif
 
   if (*dlist)
     {

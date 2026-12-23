@@ -43,6 +43,7 @@
 #include "critical_section_tracker.hpp"
 #include "log_impl.h"
 #include "page_buffer.h"
+#include "resource_tracker.hpp"
 #include "thread_manager.hpp"	// for thread_sleep
 #endif
 
@@ -741,6 +742,10 @@ workmem_buf_alloc (workmem_area_t * area, size_t size)
       area->fixed_grant = true;
     }
   (void) workmem_area_add_used (area, (int64_t) size);
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size, "work buffer",
+								   ptr);
+#endif
   if (area != NULL && area->registered && rtmem_must_refuse (area->account))
     {
       workmem_buf_free (area, ptr, size);
@@ -759,6 +764,9 @@ workmem_buf_free (workmem_area_t * area, void *ptr, size_t size)
     }
   (void) workmem_area_add_used (area, -((int64_t) size));
 #if !defined (NDEBUG)
+#if defined (SERVER_MODE)
+  thread_get_thread_entry_info ()->get_alloc_tracker ().decrement (ptr);
+#endif
   if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
     {
       free (ptr);

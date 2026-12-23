@@ -84,6 +84,12 @@ extern void workmem_area_release (workmem_area_t * area);
 
 /* Tunable buffer alloc/free backed by thread runtime segment pool (no double-count into untunable). */
 extern void *workmem_buf_alloc (workmem_area_t * area, size_t size);
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* purpose: a string literal, what a leak of the buffer is written to the error log with */
+#define workmem_buf_alloc_for(area, size, purpose) (RESTRACK_HERE (purpose), workmem_buf_alloc (area, size))
+#else
+#define workmem_buf_alloc_for(area, size, purpose) workmem_buf_alloc (area, size)
+#endif
 extern void workmem_buf_free (workmem_area_t * area, void *ptr, size_t size);
 
 #if defined (SERVER_MODE)

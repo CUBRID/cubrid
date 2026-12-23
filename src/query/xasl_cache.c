@@ -47,6 +47,9 @@
 #include <algorithm>
 #include <assert.h>
 #include <time.h>
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_tracker.hpp"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -206,6 +209,18 @@ XCACHE xcache_Global;
 #define xcache_Cleanup_flag xcache_Global.cleanup_flag
 #define xcache_Cleanup_bh xcache_Global.cleanup_bh
 #define xcache_Cleanup_array xcache_Global.cleanup_array
+
+/* A fix that no one gives back keeps the entry for ever: the debug build looks for one at the end of each request. */
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#define XCACHE_TRACK_FIX(xid) \
+  thread_get_thread_entry_info ()->get_element_tracker ().increment (cubbase::restrack_caller::get (), 0, "plan cache fix", \
+								     (xid))
+#define XCACHE_TRACK_UNFIX(xid) \
+  thread_get_thread_entry_info ()->get_element_tracker ().decrement_if_tracked (xid)
+#else
+#define XCACHE_TRACK_FIX(xid)
+#define XCACHE_TRACK_UNFIX(xid)
+#endif
 
 /* Statistics */
 #define XCACHE_STAT_GET(name) xcache_stat_get (offsetof (XCACHE_STATS, name))
@@ -1144,6 +1159,7 @@ xcache_compare_key (void *key1, void *key2)
 
   /* Successfully marked as reader. */
   XCACHE_STAT_INC (NULL, fix);
+  XCACHE_TRACK_FIX (entry_key);
 
   xcache_log ("compare keys: key matched and fixed %s\n"
 	      "\t\t lookup key: \n" XCACHE_LOG_SHA1_TEXT
@@ -1689,6 +1705,7 @@ xcache_clone_fixed_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_ent
   while (!XCACHE_ATOMIC_CAS_CACHE_FLAG (&xcache_entry->xasl_id, cache_flag, cache_flag + 1));
   /* counted as the lookup's fix is: the worker's xcache_unfix () counts its unfix */
   XCACHE_STAT_INC (thread_p, fix);
+  XCACHE_TRACK_FIX (&xcache_entry->xasl_id);
 
   error_code = xcache_get_clone (thread_p, xcache_entry, xclone);
   if (error_code != NO_ERROR)
@@ -1729,6 +1746,7 @@ xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
   ATOMIC_TAS (&xcache_entry->time_last_used.tv_sec, time_last_used.tv_sec);
 
   XCACHE_STAT_INC (thread_p, unfix);
+  XCACHE_TRACK_UNFIX (&xcache_entry->xasl_id);
   ATOMIC_INC_64 (&xcache_entry->ref_count, 1);
 
   /* Decrement the number of users. */
@@ -2172,6 +2190,7 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	{
 	  INT32 entry_size = xcache_entry_get_entrysize (*xcache_entry);
 
+	  XCACHE_TRACK_FIX (&(*xcache_entry)->xasl_id);
 	  (*xcache_entry)->free_data_on_uninit = true;
 	  xcache_entry_add_mem_size (*xcache_entry, entry_size);
 	  perfmon_inc_stat (thread_p, PSTAT_PC_NUM_ADD);

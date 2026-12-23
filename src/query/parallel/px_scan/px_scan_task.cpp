@@ -64,6 +64,21 @@ namespace parallel_scan
 				  is_worker ? m_rtmem_account : nullptr,
 				  is_worker ? qctx : nullptr,
 				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
+#if !defined (NDEBUG)
+    if (is_worker)
+      {
+	thread_ref.work = m_parent_thread_p->work;
+	thread_ref.push_resource_tracks ();
+      }
+    /* before mem_guard clears the heap */
+    auto track_guard = make_scope_exit ([&thread_ref, is_worker] ()
+    {
+      if (is_worker)
+	{
+	  thread_ref.pop_resource_tracks ();
+	}
+    });
+#endif // !NDEBUG
     err_code = initialize (thread_ref);
     if (err_code != NO_ERROR)
       {
