@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -78,6 +77,12 @@
  * allocation for anything beyond SSO; budgeting strings at the numeric rate understated a
  * 200B varchar column by 6x+ and let wide varchar tables blow through the memory budget. */
 #define HISTOGRAM_SAMPLE_STR_ELEM_BYTES 160
+/* A string (or bit string) value whose key is longer than this many bytes is not kept in the sample. A column
+ * keeps up to the reservoir capacity of values (90,000 at the default 300 buckets), so an unbounded value size let
+ * long text columns take hundreds of megabytes per UPDATE STATISTICS; this bounds a column's sample by the value
+ * count. Such a value still counts as a non-null row and in the NDV, and the histogram is built from the other
+ * values (CBRD-29137). */
+#define HISTOGRAM_MAX_SAMPLE_VALUE_BYTES 1024
 
 /* Per-class set of per-column HLL sketches (see histogram_sampler_sr.hpp). One entry per column
  * the NDV scan could measure; columns of unsupported types have no entry. */
@@ -176,7 +181,10 @@ namespace
       }
   }
 
-  /* group a sorted-able sample into distinct (value, count) pairs */
+  /* group a sorted-able sample into distinct (value, count) pairs.
+   * The sample is consumed: the first value of each group is moved into the result and `samples` is left empty.
+   * A sampled string keeps its full length, so a copy of the values would double the memory of a wide string
+   * column (CBRD-29129). */
   template <typename T>
   std::vector<std::pair<T, std::int64_t>>
 				       group_counts (std::vector<T> &samples)
@@ -187,34 +195,56 @@ namespace
 	return vc;
       }
     std::sort (samples.begin (), samples.end ());
-    T cur = samples[0];
-    std::int64_t cnt = 0;
-    for (const T &v : samples)
+    const std::size_t n = samples.size ();
+    for (std::size_t first = 0, next; first < n; first = next)
       {
-	if (v == cur)
+	/* find the end of the group before its first value is moved out */
+	next = first + 1;
+	while (next < n && samples[next] == samples[first])
 	  {
-	    cnt++;
+	    next++;
 	  }
-	else
-	  {
-	    vc.emplace_back (cur, cnt);
-	    cur = v;
-	    cnt = 1;
-	  }
+	vc.emplace_back (std::move (samples[first]), (std::int64_t) (next - first));
       }
-    vc.emplace_back (cur, cnt);
+    std::vector<T> ().swap (samples);
     return vc;
+  }
+
+  /* the sample rows that stand for the non-null values left out of the sample for their size
+   * (HISTOGRAM_MAX_SAMPLE_VALUE_BYTES), at the scale of a sample of total_sample kept values.
+   *   wide_frac : fraction of the scanned non-null values that were left out */
+  static std::int64_t
+  too_wide_sample_rows (std::int64_t total_sample, double wide_frac)
+  {
+    if (wide_frac <= 0.0 || wide_frac >= 1.0)
+      {
+	return 0;
+      }
+    return (std::int64_t) ((double) total_sample * wide_frac / (1.0 - wide_frac) + 0.5);
   }
 
   /* estimate population NDV (non-null) from a sample's grouped stats.
    *   total_sample : non-null values examined in the sample
    *   d_total      : distinct values in the sample
    *   f1_total     : distinct values that appear exactly once (singletons)
-   *   n_nn         : exact population non-null rows (from the full reservoir scan) */
+   *   n_nn         : exact population non-null rows (from the full reservoir scan)
+   *   wide_frac    : fraction of the non-null values left out of the sample for their size; they are taken
+   *                  as all distinct, each a value seen once */
   static INT64
   estimate_ndv_from_grouped (std::int64_t total_sample, std::int64_t d_total, std::int64_t f1_total,
-			     std::int64_t n_nn)
+			     std::int64_t n_nn, double wide_frac = 0.0)
   {
+    if (wide_frac > 0.0)
+      {
+	if (total_sample <= 0)
+	  {
+	    return n_nn;	/* every non-null value was left out: all distinct */
+	  }
+	const std::int64_t wide_sample = too_wide_sample_rows (total_sample, wide_frac);
+	total_sample += wide_sample;
+	d_total += wide_sample;
+	f1_total += wide_sample;
+      }
     INT64 d_pop = d_total;
     if (total_sample > 0 && d_total > 0)
       {
@@ -231,10 +261,10 @@ namespace
   }
 
   /* group a typed sample and estimate its population NDV (non-null). n_nn = exact population
-   * non-null rows. Shared by the histogram blob build and the NDV-only collection path. */
+   * non-null rows. Used by the NDV-only collection path. Consumes the sample (see group_counts ()). */
   template <typename T>
   static INT64
-  estimate_ndv_from_samples (std::vector<T> &samples, std::int64_t n_nn)
+  estimate_ndv_from_samples (std::vector<T> &samples, std::int64_t n_nn, double wide_frac)
   {
     std::vector<std::pair<T, std::int64_t>> vc = group_counts (samples);
     std::int64_t total_sample = 0, f1_total = 0;
@@ -246,19 +276,25 @@ namespace
 	    f1_total++;
 	  }
       }
-    return estimate_ndv_from_grouped (total_sample, (std::int64_t) vc.size (), f1_total, n_nn);
+    return estimate_ndv_from_grouped (total_sample, (std::int64_t) vc.size (), f1_total, n_nn, wide_frac);
   }
 
   /* build the histogram blob (format v2) from a typed sample.
-   *   n_total : population rows incl nulls
-   *   n_nn    : population non-null rows (exact, from the full reservoir scan)
+   *   n_total   : population rows incl nulls
+   *   n_nn      : population non-null rows (exact, from the full reservoir scan)
+   *   wide_frac : fraction of the non-null values left out of the sample for their size. They count in the MCV
+   *               denominators (no MCV can be one of them) and are spread over the buckets with the other non-MCV
+   *               values, so MCVs and buckets still sum to n_nn. When every sampled value is an MCV there is no
+   *               bucket for them: their rows stay in the rest of the column outside the MCVs, which an equality
+   *               shares over the non-MCV distinct values and a ">" or ">=" range counts as above every bucket
    * MCVs are selected by the analyze_mcv_list criterion and stored in their own blob
-   * section with population frequencies; the remaining values form the equi-depth buckets. */
+   * section with population frequencies; the remaining values form the equi-depth buckets.
+   * Consumes the sample (see group_counts ()): the values are moved from one list to the next, never copied. */
   template <typename T>
   char *
   build_blob (THREAD_ENTRY *thread_p, std::vector<T> &samples, DB_TYPE attr_type, int attr_precision,
-	      int max_buckets, std::int64_t n_total, std::int64_t n_nn, int *blob_length, INT64 *out_ndv = NULL,
-	      INT64 ndv_hint = -1)
+	      int max_buckets, std::int64_t n_total, std::int64_t n_nn, double wide_frac, int *blob_length,
+	      INT64 *out_ndv = NULL, INT64 ndv_hint = -1)
   {
     std::vector<std::pair<T, std::int64_t>> vc = group_counts (samples);
     std::int64_t total_sample = 0;
@@ -272,6 +308,8 @@ namespace
 	  }
       }
     const std::int64_t d_total = (std::int64_t) vc.size ();
+    /* the sample with the left-out values put back at its scale: what the MCV frequencies are fractions of */
+    const std::int64_t mcv_sample_rows = total_sample + too_wide_sample_rows (total_sample, wide_frac);
 
     /* population NDV: prefer the caller's HyperLogLog estimate (frequency-blind, skew-safe),
      * clamped to [sample distinct, non-null rows]; otherwise fall back to the sample estimator. */
@@ -290,7 +328,7 @@ namespace
       }
     else
       {
-	d_pop = estimate_ndv_from_grouped (total_sample, d_total, f1_total, n_nn);
+	d_pop = estimate_ndv_from_grouped (total_sample, d_total, f1_total, n_nn, wide_frac);
       }
 
     /* surface the population NDV so the histogram scan can feed it to update-statistics
@@ -336,7 +374,7 @@ namespace
 	  {
 	    cand_counts[i] = vc[order[i]].second;
 	  }
-	num_mcv = stats_analyze_mcv_list (cand_counts.data (), mcv_cap, (double) d_pop, 0.0, total_sample,
+	num_mcv = stats_analyze_mcv_list (cand_counts.data (), mcv_cap, (double) d_pop, 0.0, mcv_sample_rows,
 					  (double) n_nn);
       }
 
@@ -351,7 +389,7 @@ namespace
     mcvs.reserve (num_mcv);
     for (int i = 0; i < num_mcv; i++)
       {
-	mcvs.push_back (vc[order[i]]);
+	mcvs.push_back (std::move (vc[order[i]]));
       }
     std::sort (mcvs.begin (), mcvs.end (),
 	       [] (const std::pair<T, std::int64_t> &a, const std::pair<T, std::int64_t> &b)
@@ -366,13 +404,27 @@ namespace
       {
 	if (!is_mcv[i])
 	  {
-	    nonmcv.push_back (vc[i]);
+	    nonmcv.push_back (std::move (vc[i]));
 	  }
       }
-    std::vector<hist::sample_bucket<T>> buckets = hist::bucketize_sample<T> (nonmcv, max_buckets);
+    std::vector<hist::sample_bucket<T>> buckets = hist::bucketize_sample<T> (std::move (nonmcv), max_buckets);
 
-    /* scaling sample -> population */
-    const double scale_nn = (total_sample > 0) ? (double) n_nn / (double) total_sample : 1.0;
+    /* scaling sample -> population. The buckets also carry the values left out of the sample: what the MCVs
+     * leave of n_nn is shared over the non-MCV sample rows */
+    double scale_nn = (total_sample > 0) ? (double) n_nn / (double) total_sample : 1.0;
+    if (mcv_sample_rows > total_sample)
+      {
+	std::int64_t mcv_rows = 0;
+	for (const auto &m : mcvs)
+	  {
+	    mcv_rows += m.second;
+	  }
+	if (total_sample > mcv_rows)
+	  {
+	    const double mcv_pop = (double) n_nn * (double) mcv_rows / (double) mcv_sample_rows;
+	    scale_nn = ((double) n_nn - mcv_pop) / (double) (total_sample - mcv_rows);
+	  }
+      }
 
     hist::HistogramBuilder builder;
 
@@ -382,7 +434,7 @@ namespace
 	double freq = 0.0;
 	if (total_sample > 0 && n_total > 0)
 	  {
-	    freq = ((double) m.second / (double) total_sample) * ((double) n_nn / (double) n_total);
+	    freq = ((double) m.second / (double) mcv_sample_rows) * ((double) n_nn / (double) n_total);
 	  }
 	builder.add_mcv (m.first, freq);
       }
@@ -528,6 +580,13 @@ namespace
 	builder.add (b.endpoint, pop_cum, ndv);
       }
 
+    if (n_buckets == 0 && mcv_sample_rows > total_sample)
+      {
+	/* every sampled value is an MCV and the rest of the column is the values left out of the sample: no bucket
+	 * holds their distinct count, so the header carries it, or an equality to one of them would divide the rest
+	 * by no value at all (HistogramReader::nonmcv_distinct ()) */
+	bucket_ndv_raw_sum = std::max<std::int64_t> ((std::int64_t) d_pop - num_mcv, 1);
+      }
     builder.set_nonmcv_ndv_raw (bucket_ndv_raw_sum);
 
     const double null_frequency = (n_total > 0) ? (double) (n_total - n_nn) / (double) n_total : 0.0;
@@ -566,13 +625,16 @@ namespace
    * sketches from the serial and parallel paths are merged together by
    * stats_update_partitioned_statistics (), so the same value must set the same HLL register
    * regardless of which path scanned the partition. */
+  /* A string value longer than HISTOGRAM_MAX_SAMPLE_VALUE_BYTES is hashed into `hll` like any other but not offered
+   * to the reservoir: it is counted in *too_wide_rows instead, and extract () still returns true (non-null). */
   template <typename T>
-  bool extract (const DB_VALUE *v, cubsampling::reservoir_sampler<T> &rs, cubsampling::hyperloglog *hll = nullptr);
+  bool extract (const DB_VALUE *v, cubsampling::reservoir_sampler<T> &rs, cubsampling::hyperloglog *hll,
+		std::int64_t *too_wide_rows);
 
   template <>
   bool
   extract<std::int64_t> (const DB_VALUE *v, cubsampling::reservoir_sampler<std::int64_t> &rs,
-			 cubsampling::hyperloglog *hll)
+			 cubsampling::hyperloglog *hll, std::int64_t *)
   {
     std::int64_t out;
     switch (DB_VALUE_TYPE (v))
@@ -606,7 +668,8 @@ namespace
 
   template <>
   bool
-  extract<double> (const DB_VALUE *v, cubsampling::reservoir_sampler<double> &rs, cubsampling::hyperloglog *hll)
+  extract<double> (const DB_VALUE *v, cubsampling::reservoir_sampler<double> &rs, cubsampling::hyperloglog *hll,
+		   std::int64_t *)
   {
     double d;
     bool is_numeric = false;
@@ -658,7 +721,7 @@ namespace
   template <>
   bool
   extract<std::string> (const DB_VALUE *v, cubsampling::reservoir_sampler<std::string> &rs,
-			cubsampling::hyperloglog *hll)
+			cubsampling::hyperloglog *hll, std::int64_t *too_wide_rows)
   {
     const char *s;
     int len;
@@ -692,6 +755,15 @@ namespace
       {
 	hll->add_hash (cubsampling::hll_hash_bytes (s, static_cast<std::size_t> (len)));
       }
+    if (len > HISTOGRAM_MAX_SAMPLE_VALUE_BYTES)
+      {
+	/* not offered to the reservoir, so the sample stays uniform over the values it can hold */
+	if (too_wide_rows != NULL)
+	  {
+	    (*too_wide_rows)++;
+	  }
+	return true;
+      }
     int slot = rs.consider ();
     if (slot != cubsampling::reservoir_selector::NOT_SELECTED)
       {
@@ -705,7 +777,7 @@ namespace
   template <>
   bool
   extract<std::uint64_t> (const DB_VALUE *v, cubsampling::reservoir_sampler<std::uint64_t> &rs,
-			  cubsampling::hyperloglog *hll)
+			  cubsampling::hyperloglog *hll, std::int64_t *)
   {
     std::uint64_t out;
     switch (DB_VALUE_TYPE (v))
@@ -1060,6 +1132,7 @@ namespace
       DB_TYPE attr_type;
       value_category cat;
       std::int64_t null_rows;
+      std::int64_t too_wide_rows;	/* non-null values scanned but not sampled for their size (extract ()) */
       INT64 ndv;		/* population NDV (from the HyperLogLog sketch; set by build ()/compute_ndv ()) */
       cubsampling::hyperloglog m_hll;	/* distinct-value sketch fed by every non-null value */
       bool unique;		/* single-column UNIQUE/PK: NDV == non-null rows, so skip the HLL */
@@ -1073,7 +1146,7 @@ namespace
       int attr_precision;
 
       col_collector (ATTR_ID id, DB_TYPE t, value_category c)
-	: attr_id (id), attr_type (t), cat (c), null_rows (0), ndv (-1), unique (false), sampled (false)
+	: attr_id (id), attr_type (t), cat (c), null_rows (0), too_wide_rows (0), ndv (-1), unique (false), sampled (false)
 	, attr_precision (0)
       {
       }
@@ -1155,12 +1228,24 @@ namespace
       cubsampling::reservoir_sampler<T> rs;
       std::vector<T> m_merged;
       bool m_has_merged;
+      std::uint64_t m_merged_seen;	/* values the merged peers offered to their reservoirs */
       std::uint64_t m_sample_seed;
 
       col_collector_t (ATTR_ID id, DB_TYPE t, value_category c, std::size_t cap, std::uint64_t sample_seed)
 	: col_collector (id, t, c), rs (cap, cubsampling::RESERVOIR_DEFAULT_SEED ^ sample_seed),
-	  m_has_merged (false), m_sample_seed (sample_seed)
+	  m_has_merged (false), m_merged_seen (0), m_sample_seed (sample_seed)
       {
+      }
+
+      /* fraction of the scanned non-null values that were left out of the sample for their size */
+      double too_wide_fraction () const
+      {
+	if (too_wide_rows <= 0)
+	  {
+	    return 0.0;
+	  }
+	const double offered = (double) (m_has_merged ? m_merged_seen : rs.seen ());
+	return (double) too_wide_rows / ((double) too_wide_rows + offered);
       }
 
       void feed (const DB_VALUE *v) override
@@ -1177,7 +1262,7 @@ namespace
 	     * once: every row of this column reports the same number. */
 	    attr_precision = db_value_precision (v);
 	  }
-	if (!extract<T> (v, rs, (unique || sampled) ? NULL : &m_hll))
+	if (!extract<T> (v, rs, (unique || sampled) ? NULL : &m_hll, &too_wide_rows))
 	  {
 	    null_rows++;
 	  }
@@ -1194,6 +1279,8 @@ namespace
 	    col_collector_t<T> *pt = static_cast<col_collector_t<T> *> (p);
 	    parts.push_back (std::move (pt->rs.samples ()));
 	    seens.push_back (pt->rs.seen ());
+	    m_merged_seen += pt->rs.seen ();
+	    too_wide_rows += pt->too_wide_rows;
 	    m_hll.merge (pt->m_hll);	/* register-wise max == one sketch over all partitions */
 	  }
 	m_merged = cubsampling::merge_partition_samples<T> (parts, seens, capacity,
@@ -1217,14 +1304,14 @@ namespace
       INT64 estimate_ndv_sampled (std::int64_t n_nn) override
       {
 	std::vector<T> &samples = m_has_merged ? m_merged : rs.samples ();
-	return estimate_ndv_from_samples<T> (samples, n_nn);
+	return estimate_ndv_from_samples<T> (samples, n_nn, too_wide_fraction ());
       }
 
       char *build (THREAD_ENTRY *thread_p, int max_buckets, std::int64_t total_rows, int *blob_length) override
       {
 	std::vector<T> &s = m_has_merged ? m_merged : rs.samples ();
 	return build_blob<T> (thread_p, s, attr_type, attr_precision, max_buckets, total_rows,
-			      total_rows - null_rows, blob_length, &ndv,
+			      total_rows - null_rows, too_wide_fraction (), blob_length, &ndv,
 			      (sampled && !unique) ? -1 : estimate_ndv (total_rows));
       }
   };

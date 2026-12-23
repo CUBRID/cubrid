@@ -32,11 +32,13 @@
 #define CA_MARK_TRAN_START      "/* TRAN START */"
 #define CA_MARK_TRAN_END        "/* TRAN END */"
 
-/* returns the bytes of *chunk and moves *chunk to the next chunk of the value, or NULL after the last one */
+/* returns the next bytes of the value, which start at *chunk, and moves *chunk past the chunks they are stored in, or
+ * NULL after the last ones */
 typedef const char *(*SL_LOB_READ_FUNC) (const void **chunk, int *length);
 
 /* An internal LOB column of the row being logged. The row's template does not hold it: the SQL log writes it from
- * the applier's chunks one at a time, so neither the value nor its SQL text is ever held whole. */
+ * the applier's chunks one unit (internal_lob_unit.hpp) at a time, so neither the value nor its SQL text is ever held
+ * whole. */
 typedef struct sl_lob SL_LOB;
 struct sl_lob
 {

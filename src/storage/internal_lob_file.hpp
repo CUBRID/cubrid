@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,6 +21,7 @@
 #include <cstdio>
 #include <limits.h>
 #include <string>
+#include <vector>
 
 #include "dbtype_def.h"
 #include "internal_lob_marker.h"
@@ -41,21 +41,25 @@ using INTERNAL_LOB_LOCATOR = struct internal_lob_locator;
 
 /*
  * Bounded reverse-order writer: the only way internal LOB chains are written.  An internal LOB is ONE ordinary
- * OOS chunk chain in the heap's FILE_INTERNAL_LOB, with no LOB-specific header; its logical length lives in the
- * heap record's inline field.  Ranges are appended from the end toward offset zero with ONE chunk buffered, so
- * chunks come out tail-first and each knows the OID of the chunk it links to.
+ * OOS chunk chain in the heap's FILE_INTERNAL_LOB whose payload is a run of units (internal_lob_unit.hpp); its
+ * logical length lives in the heap record's inline field.  Ranges are appended from the end toward offset zero with
+ * ONE unit buffered, so chunks come out tail-first and each knows the OID of the chunk it links to.
  */
 struct internal_lob_reverse_writer
 {
   VFID lob_vfid;
-  char *chunk_buffer = NULL;
-  int chunk_capacity = 0;
+  char *unit_buffer = NULL;		/* the unit being received */
+  int unit_capacity = 0;		/* plain bytes of a full unit */
+  int chunk_payload = 0;		/* payload bytes of one OOS chunk */
+  bool compress = false;		/* enable_string_compression when the value began */
+  std::vector<char> encoded;		/* the unit as stored: header, stored bytes */
   DB_BIGINT total_bytes = 0;
   DB_BIGINT logical_length = 0;
   DB_BIGINT expected_offset = 0;
-  DB_BIGINT chunk_start = 0;
-  DB_BIGINT chunk_end = 0;
-  DB_BIGINT chunk_received = 0;
+  DB_BIGINT unit_start = 0;		/* where that unit is in the value */
+  DB_BIGINT unit_end = 0;
+  DB_BIGINT unit_received = 0;		/* its bytes received so far */
+  int unit_index = 0;			/* its place from the head unit (0), which gives its chunk indexes */
   DB_TYPE lob_type = DB_TYPE_NULL;
   OOS_CHAIN_WRITER chain;
   INTERNAL_LOB_LOCATOR locator;
@@ -71,6 +75,10 @@ struct internal_lob_reader
   DB_BIGINT total_bytes = 0;   /* physical payload bytes to expose */
   DB_BIGINT total_read = 0;
   bool opened = false;
+  std::vector<char> unit_plain;	/* the unit being handed out, decoded */
+  std::vector<char> unit_stored;	/* its stored bytes while they are decoded */
+  int unit_length = 0;
+  int unit_position = 0;
 };
 using INTERNAL_LOB_READER = struct internal_lob_reader;
 
