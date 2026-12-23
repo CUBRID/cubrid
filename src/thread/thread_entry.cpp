@@ -208,6 +208,7 @@ namespace cubthread
       }
 
     private_heap_id = db_create_private_heap ();
+    own_heap_id = private_heap_id;
 
     struct timeval t;
     gettimeofday (&t, NULL);
@@ -331,7 +332,9 @@ namespace cubthread
 
     end_resource_tracks ();
 
+    assert (private_heap_id == own_heap_id);
     db_destroy_private_heap (this, private_heap_id);
+    own_heap_id = 0;
 
 #if !defined (NDEBUG)
     for (int i = 0; i < THREAD_TS_COUNT; i++)

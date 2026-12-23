@@ -350,6 +350,9 @@ namespace cubthread
       int _unload_parallel_process_idx;
       int _unload_cnt_parallel_process;
 
+      HL_HEAPID own_heap_id;	/* the heap of this entry for its whole life; private_heap_id names another allocator for a
+				 * while (db_change_private_heap ()) */
+
 #if !defined(NDEBUG)
       fi_test_item *fi_test_array;
 

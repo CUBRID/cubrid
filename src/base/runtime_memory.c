@@ -215,7 +215,7 @@ struct alignas (64) rtmem_heap
 
 struct alignas (64) rtmem_qctx_shard
 {
-  uint64_t owner_tid;		/* 0 = DETACHED, self_tid = owned exclusively by that thread */
+  uint64_t owner_tid;		/* 0 = DETACHED, rtmem_tid_from_heap () = owned exclusively by that thread */
   rtmem_chunk_hdr_t *remote_free;	/* atomic MPSC singly-linked stack */
   rtmem_extent_meta_t *remote_direct_free;	/* atomic MPSC stack for cross-thread direct frees */
   char pad0[40];
@@ -494,10 +494,31 @@ rtmem_self_tid (void)
   return tid;
 }
 
+/*
+ * rtmem_tid_from_heap () - the number that names this thread as the owner of shards
+ *   heap(in): rtmem_current_thread_heap (), NULL while private_heap_id names no thread heap
+ *
+ * A thread has one number whatever private_heap_id names now (a query context, an arena, 0): rtmem_qctx_detach () finds the
+ * shards of the thread by it, and one it missed would stay owned, with what other threads free in it, until the query ends.
+ */
 static inline uint64_t
 rtmem_tid_from_heap (const rtmem_heap_t * heap)
 {
+#if defined (SERVER_MODE)
+  if (__builtin_expect (heap == NULL, 0))
+    {
+      const THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+      if (thread_p != NULL && thread_p->own_heap_id > RTMEM_SYS_MALLOC_ID)
+	{
+	  heap = (const rtmem_heap_t *) thread_p->own_heap_id;
+	}
+    }
   return (heap != NULL) ? heap->heap_tid : rtmem_self_tid ();
+#else
+  /* one thread */
+  (void) heap;
+  return 1ULL;
+#endif
 }
 
 static inline size_t
