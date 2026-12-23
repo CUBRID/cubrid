@@ -70,15 +70,13 @@ struct pt_class_locks
   LC_PREFETCH_FLAGS *flags;
 };
 
-/* a statement of more classes is left to the class prefetch */
-#define PT_PRELOCK_MAX_CLASSES 64
-
 /* structure used for parser_walk_tree in pt_prelock_cached_classes */
 typedef struct pt_prelock_classes PT_PRELOCK_CLASSES;
 struct pt_prelock_classes
 {
   int num_classes;
-  MOP classes[PT_PRELOCK_MAX_CLASSES];
+  int allocated_count;
+  MOP *classes;			/* parser memory */
   bool has_user_class;		/* a system class name is never looked up as a synonym */
   bool is_excluded;		/* the statement is left to the class prefetch */
 };
@@ -90,7 +88,7 @@ enum pt_order_by_adjustment
 };
 
 static PT_NODE *pt_add_oid_to_select_list (PARSER_CONTEXT * parser, PT_NODE * statement, VIEW_HANDLING how);
-static bool pt_add_prelock_class (PT_PRELOCK_CLASSES * prelock, PT_NODE * spec);
+static bool pt_add_prelock_class (PARSER_CONTEXT * parser, PT_PRELOCK_CLASSES * prelock, PT_NODE * spec);
 static PT_NODE *pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_count_entities (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spec, LC_PREFETCH_FLAGS flags);
@@ -429,11 +427,12 @@ pt_compile (PARSER_CONTEXT * parser, PT_NODE * volatile statement)
 /*
  * pt_add_prelock_class () - collect the class a spec names, if it can be locked before the class prefetch
  *   return: false if the statement is left to the class prefetch
+ *   parser(in):
  *   prelock(in/out):
  *   spec(in):
  */
 static bool
-pt_add_prelock_class (PT_PRELOCK_CLASSES * prelock, PT_NODE * spec)
+pt_add_prelock_class (PARSER_CONTEXT * parser, PT_PRELOCK_CLASSES * prelock, PT_NODE * spec)
 {
   PT_NODE *name = spec->info.spec.entity_name;
   char realname[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
@@ -463,9 +462,21 @@ pt_add_prelock_class (PT_PRELOCK_CLASSES * prelock, PT_NODE * spec)
 	  return true;
 	}
     }
-  if (prelock->num_classes == PT_PRELOCK_MAX_CLASSES)
+  if (prelock->num_classes == prelock->allocated_count)
     {
-      return false;
+      int new_count = MAX (8, prelock->allocated_count * 2);
+      MOP *new_classes = (MOP *) parser_alloc (parser, new_count * sizeof (MOP));
+
+      if (new_classes == NULL)
+	{
+	  return false;
+	}
+      if (prelock->num_classes > 0)
+	{
+	  memcpy (new_classes, prelock->classes, prelock->num_classes * sizeof (MOP));
+	}
+      prelock->classes = new_classes;
+      prelock->allocated_count = new_count;
     }
 
   prelock->classes[prelock->num_classes++] = class_mop;
@@ -496,7 +507,7 @@ pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
     }
   else if (node->node_type == PT_SPEC && node->info.spec.entity_name != NULL)
     {
-      prelock->is_excluded = !pt_add_prelock_class (prelock, node);
+      prelock->is_excluded = !pt_add_prelock_class (parser, prelock, node);
     }
 
   if (prelock->is_excluded)
@@ -520,11 +531,11 @@ pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 void
 pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  PT_PRELOCK_CLASSES prelock;
-  const char *names[PT_PRELOCK_MAX_CLASSES];
-  LOCK locks[PT_PRELOCK_MAX_CLASSES];
-  int need_subclasses[PT_PRELOCK_MAX_CLASSES];
-  LC_PREFETCH_FLAGS flags[PT_PRELOCK_MAX_CLASSES];
+  PT_PRELOCK_CLASSES prelock = { 0, 0, NULL, false, false };
+  const char **names;
+  LOCK *locks;
+  int *need_subclasses;
+  LC_PREFETCH_FLAGS *flags;
   LOCK lock_rr_tran = NULL_LOCK;
   int i;
 
@@ -534,11 +545,17 @@ pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement)
       return;
     }
 
-  prelock.num_classes = 0;
-  prelock.has_user_class = false;
-  prelock.is_excluded = false;
   (void) parser_walk_tree (parser, statement, pt_find_prelock_classes, &prelock, NULL, NULL);
   if (prelock.is_excluded || !prelock.has_user_class)
+    {
+      return;
+    }
+
+  names = (const char **) parser_alloc (parser, prelock.num_classes * sizeof (*names));
+  locks = (LOCK *) parser_alloc (parser, prelock.num_classes * sizeof (*locks));
+  need_subclasses = (int *) parser_alloc (parser, prelock.num_classes * sizeof (*need_subclasses));
+  flags = (LC_PREFETCH_FLAGS *) parser_alloc (parser, prelock.num_classes * sizeof (*flags));
+  if (names == NULL || locks == NULL || need_subclasses == NULL || flags == NULL)
     {
       return;
     }
