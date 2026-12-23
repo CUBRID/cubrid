@@ -626,13 +626,15 @@ hash_lookup_bind_clone (xasl_node *clone, const xasl_node *leader)
 }
 
 /*
- * hash_lookup_unbind_clone () - give back the leader's table a clone borrowed and free the clone's own
- *   clone(in/out): the clone, which has no table after
+ * hash_lookup_unbind_clone () - give back the leader's table a clone borrowed, free the clone's own and clear its stats
+ *   clone(in/out): the clone, which has no table and no stats after
  *
  * Reason:
  *   - A clone the leader lent no table may have built its own.
  *   - The clone's clear does not reach a subquery of an enclosing block (precomp_parent), whose table would stay
  *     on the cached clone for its next execution.
+ *   - Its stats, merged into the leader's node by now, would stay as well, and a later job that walks the whole clone
+ *     (xasl_merge_stats ()) would merge them again.
  */
 void
 hash_lookup_unbind_clone (xasl_node *clone)
@@ -640,6 +642,7 @@ hash_lookup_unbind_clone (xasl_node *clone)
   if (clone != NULL && clone->hash_lookup_info != NULL)
     {
       clone->hash_lookup_info->lent = NULL;
+      hash_lookup_clear_stats (clone);
     }
 
   hash_lookup_destroy (clone);
