@@ -58,6 +58,7 @@ struct sq_cache
   MHT_TABLE *ht;
   UINT64 size_max;
   UINT64 size;
+  size_t table_size;		/* the hash table, which is not on the private heap */
   bool enabled;
   struct
   {

@@ -5693,6 +5693,42 @@ qexec_hash_gby_mem_limit (void)
 }
 
 /*
+ * qexec_hash_gby_budget () - the bytes the table may take now: what its work area was granted, or max_agg_hash_size
+ *   context(in): the table
+ */
+static UINT64
+qexec_hash_gby_budget (AGGREGATE_HASH_CONTEXT * context)
+{
+  if (!context->wm_area.registered)
+    {
+      return qexec_hash_gby_mem_limit ();
+    }
+  return (UINT64) workmem_area_check_grant (&context->wm_area);
+}
+
+/*
+ * qexec_hash_gby_report_used () - tell the work area what the table holds, after it took a new group
+ *   context(in): the table
+ *
+ * The slab and the hash table, which grow with the groups only and are not on the private heap. What the values hold beside
+ * their group (a long key, a MAX of strings) is on that heap and is counted there; hash_size, the estimate the table is kept
+ * within its budget by, has both.
+ */
+static void
+qexec_hash_gby_report_used (AGGREGATE_HASH_CONTEXT * context)
+{
+  const MHT_TABLE *ht = context->hash_table;
+  const size_t used = qdata_slab_bytes (context->slab) + sizeof (HENTRY_PTR) * ht->size
+    + sizeof (HENTRY) * ((size_t) ht->nentries + ht->nprealloc_entries);
+  const size_t pages = DB_ALIGN (used, (size_t) 4096);
+
+  if (pages != context->wm_area.used_bytes)
+    {
+      (void) workmem_area_set_used (&context->wm_area, pages);
+    }
+}
+
+/*
  * qexec_hash_gby_abandon_cutoff () - cumulative unique-ratio above which hash aggregation
  *                                    should be abandoned, given the tuples hashed so far
  *   return: cutoff ratio in [FLOOR_RATIO .. START_RATIO]; START_RATIO up to TUPLE_THRESHOLD tuples
@@ -5839,6 +5875,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       context->group_count++;
       context->hash_size += qdata_get_agg_hkey_size (new_key);
       context->hash_size += qdata_get_agg_hvalue_size (new_value, false);
+      qexec_hash_gby_report_used (context);
       if (!keep_first)
 	{
 	  /* no first row is kept: the group's first row is aggregated like the rest, and its entry counts it */
@@ -5916,6 +5953,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       /* compute hash table size */
       context->hash_size += qdata_get_agg_hkey_size (new_key);
       context->hash_size += qdata_get_agg_hvalue_size (new_value, false);
+      qexec_hash_gby_report_used (context);
 
       if (proc->g_first_tuple == XASL_G_FIRST_TUPLE_NONE)
 	{
@@ -6037,16 +6075,7 @@ static int
 qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context, QFILE_LIST_ID * groupby_list,
 			    bool keep_first)
 {
-  UINT64 mem_limit;
-  if (context->wm_area.registered)
-    {
-      (void) workmem_area_set_used (&context->wm_area, (size_t) MAX (context->hash_size, 0));
-      mem_limit = (UINT64) context->wm_area.grant_bytes;
-    }
-  else
-    {
-      mem_limit = qexec_hash_gby_mem_limit ();
-    }
+  const UINT64 mem_limit = qexec_hash_gby_budget (context);
   AGGREGATE_HASH_KEY *key;
   AGGREGATE_HASH_VALUE *value;
   HENTRY_PTR hentry;
@@ -18236,9 +18265,10 @@ qexec_gby_keys_alloc (THREAD_ENTRY * thread_p, QEXEC_GBY_KEYS * keys, int len)
  *   return: true when it would (the first block is always taken)
  *   keys(in): the node's key blocks
  *   len(in): key bytes
+ *   budget(in): the table's budget
  */
 static bool
-qexec_gby_keys_full (const QEXEC_GBY_KEYS * keys, int len)
+qexec_gby_keys_full (const QEXEC_GBY_KEYS * keys, int len, UINT64 budget)
 {
   const int c = qexec_gby_key_class (len);
 
@@ -18246,7 +18276,7 @@ qexec_gby_keys_full (const QEXEC_GBY_KEYS * keys, int len)
     {
       return false;
     }
-  return (UINT64) (keys->n_blocks + 1) * QEXEC_GBY_KEY_BLOCK > qexec_hash_gby_mem_limit () / 2;
+  return (UINT64) (keys->n_blocks + 1) * QEXEC_GBY_KEY_BLOCK > budget / 2;
 }
 
 /*
@@ -18306,11 +18336,12 @@ qexec_gby_entry_value (const QEXEC_GBY_ENTRY * e)
 /*
  * qexec_gby_index_max_slots () - the most slots the index may take: half the table's budget
  *   return: a power of two
+ *   budget(in): the table's budget
  */
 static unsigned int
-qexec_gby_index_max_slots (void)
+qexec_gby_index_max_slots (UINT64 budget)
 {
-  const UINT64 cap = qexec_hash_gby_mem_limit () / 2 / sizeof (QEXEC_GBY_ENTRY);
+  const UINT64 cap = budget / 2 / sizeof (QEXEC_GBY_ENTRY);
   unsigned int n = 1;
 
   while ((UINT64) n * 2 <= cap && n < (1U << 30))
@@ -18435,7 +18466,7 @@ qexec_gby_index_grow (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
   QEXEC_GBY_ENTRY *index;
   unsigned int k, i;
 
-  assert (st->n_pend == 0 && n <= qexec_gby_index_max_slots ());
+  assert (st->n_pend == 0);
   index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * n);
   if (index == NULL)
     {
@@ -18485,6 +18516,7 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
   HENTRY_PTR hentry = ctx->hash_table->lru_tail;
   AGGREGATE_HASH_VALUE *value;
   QEXEC_GBY_ENTRY *e;
+  const UINT64 budget = qexec_hash_gby_budget (ctx);
   unsigned int i;
 
   assert (st->n_pend == 0 && len <= QEXEC_GBY_KEY_MAX);
@@ -18494,9 +18526,16 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
     }
   value = (AGGREGATE_HASH_VALUE *) hentry->data;
   assert (mht_get (ctx->hash_table, (void *) ctx->temp_key) == value);
+  if (st->index != NULL && st->mask + 1 > QEXEC_GBY_INDEX_MIN
+      && (UINT64) (st->mask + 1) * sizeof (QEXEC_GBY_ENTRY) > budget / 2)
+    {
+      /* the budget has shrunk below what the index took */
+      qexec_gby_index_clear (thread_p, st);
+      db_private_free_and_init (thread_p, st->index);
+    }
   if (st->index == NULL)
     {
-      const unsigned int n = MIN (QEXEC_GBY_INDEX_MIN, qexec_gby_index_max_slots ());
+      const unsigned int n = MIN (QEXEC_GBY_INDEX_MIN, qexec_gby_index_max_slots (budget));
 
       st->index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * n);
       if (st->index == NULL)
@@ -18519,7 +18558,7 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
     }
   if ((unsigned int) (st->n_entries + 1) * 2 > st->mask + 1)
     {
-      if ((st->mask + 1) * 2 > qexec_gby_index_max_slots ())
+      if ((st->mask + 1) * 2 > qexec_gby_index_max_slots (budget))
 	{
 	  qexec_gby_index_clear (thread_p, st);
 	}
@@ -18528,7 +18567,7 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
 	  return false;
 	}
     }
-  if (len > QEXEC_GBY_KEY_INLINE && qexec_gby_keys_full (&st->keys, len))
+  if (len > QEXEC_GBY_KEY_INLINE && qexec_gby_keys_full (&st->keys, len, budget))
     {
       qexec_gby_index_clear (thread_p, st);
     }
@@ -18937,9 +18976,7 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
   st->n_pend = 0;
   *done = stop;
 
-  const UINT64 mem_limit = ctx->wm_area.registered
-    ? (UINT64) workmem_area_check_grant (&ctx->wm_area) : qexec_hash_gby_mem_limit ();
-  if ((UINT64) MAX (ctx->hash_size, 0) > mem_limit)
+  if ((UINT64) MAX (ctx->hash_size, 0) > qexec_hash_gby_budget (ctx))
     {
       n_note = qexec_gby_index_note (st, ctx, note_he, note_slot);
       before = mht_count (ctx->hash_table);

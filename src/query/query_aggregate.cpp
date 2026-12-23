@@ -3475,6 +3475,7 @@ struct agg_group_slab
   size_t off_keyptrs, off_keyvals, off_value, off_accs, off_accvals, off_tuple;
   size_t chunk_size;
   agg_slab_chunk *chunks;	/* the work buffers, newest first */
+  size_t n_chunks;
   char *next_block;		/* the unused rest of the newest one */
   char *chunk_end;
   char *free_blocks;		/* freed blocks, linked by their first word */
@@ -3527,6 +3528,13 @@ qdata_slab_destroy (cubthread::entry *thread_p, agg_group_slab *slab)
   db_private_free_and_init (thread_p, slab);
 }
 
+/* the bytes of its work buffers */
+size_t
+qdata_slab_bytes (const agg_group_slab *slab)
+{
+  return (slab != NULL) ? slab->n_chunks * slab->chunk_size : 0;
+}
+
 /* a block, or NULL with the error set */
 static char *
 qdata_slab_block (agg_group_slab *slab)
@@ -3540,7 +3548,7 @@ qdata_slab_block (agg_group_slab *slab)
     }
   if (slab->chunks == NULL || (size_t) (slab->chunk_end - slab->next_block) < slab->block_size)
     {
-      /* no area: the caller reports the bytes of its groups to the work area itself */
+      /* no area: the caller reports them to the work area itself (qdata_slab_bytes ()) */
       agg_slab_chunk *chunk = (agg_slab_chunk *) workmem_buf_alloc (NULL, slab->chunk_size);
       if (chunk == NULL)
 	{
@@ -3548,6 +3556,7 @@ qdata_slab_block (agg_group_slab *slab)
 	}
       chunk->prev = slab->chunks;
       slab->chunks = chunk;
+      slab->n_chunks++;
       slab->next_block = (char *) chunk + QDATA_SLAB_CHUNK_HEADER;
       slab->chunk_end = (char *) chunk + slab->chunk_size;
     }

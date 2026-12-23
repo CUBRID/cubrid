@@ -226,7 +226,7 @@ sq_cache_initialize (XASL_NODE * xasl)
       return ER_FAILED;
     }
 
-  /* mht_create() allocates table/entry storage via malloc, not rtmem untunable. */
+  /* The keys and the values are on the private heap, counted there. The area counts the hash table, which malloc gives. */
   grant_bytes = workmem_area_acquire (&xasl->sq_cache->wm_area, false, 0, (size_t) max_subquery_cache_size, acc);
   sq_hm_entries = (int) (grant_bytes / SQ_CACHE_EXPECTED_ENTRY_SIZE);
   if (sq_hm_entries < 1)
@@ -260,7 +260,8 @@ sq_cache_initialize (XASL_NODE * xasl)
   SQ_CACHE_SIZE (xasl) += (DB_SIZEOF (HENTRY_PTR) * actual_entries);
   SQ_CACHE_SIZE (xasl) += sizeof (SQ_KEY);
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (DB_VALUE *) * SQ_CACHE_KEY_STRUCT (xasl)->n_elements;
-  (void) workmem_area_set_used (&xasl->sq_cache->wm_area, (size_t) SQ_CACHE_SIZE (xasl));
+  xasl->sq_cache->table_size = DB_SIZEOF (MHT_TABLE) + DB_SIZEOF (HENTRY_PTR) * (size_t) actual_entries;
+  (void) workmem_area_set_used (&xasl->sq_cache->wm_area, xasl->sq_cache->table_size);
 
   return NO_ERROR;
 }
@@ -352,7 +353,8 @@ sq_put (THREAD_ENTRY * thread_p, XASL_NODE * xasl, REGU_VARIABLE * regu_var)
   SQ_CACHE_SIZE (xasl) += new_entry_size;
   if (sq_cache->wm_area.registered)
     {
-      (void) workmem_area_set_used (&sq_cache->wm_area, (size_t) SQ_CACHE_SIZE (xasl));
+      sq_cache->table_size += DB_SIZEOF (HENTRY);
+      (void) workmem_area_set_used (&sq_cache->wm_area, sq_cache->table_size);
     }
   return NO_ERROR;
 }
