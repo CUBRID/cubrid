@@ -17027,6 +17027,13 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
       query_flag |= INTERNAL_LOB_STREAM_TO_CLIENT;
     }
 
+  /* the client keeps this result over a commit (pt_new_query_result_descriptor ()), so the server has to keep the
+   * query too, as for a SELECT run from the XASL cache (do_execute_select ()) */
+  if (to_client && parser->flag.is_holdable)
+    {
+      query_flag |= RESULT_HOLDABLE;
+    }
+
 #if defined(CUBRID_DEBUG)
   PT_NODE_PRINT_TO_ALIAS (parser, statement, PT_CONVERT_RANGE);
 #endif

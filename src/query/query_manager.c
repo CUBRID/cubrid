@@ -2240,8 +2240,8 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   query_p->query_status = QUERY_IN_PROGRESS;
   query_p->query_flag = *flag_p;
 
-  assert (!(*flag_p & RESULT_HOLDABLE));
-  query_p->is_holdable = false;
+  /* a holdable SELECT not run from the XASL cache (do_select_internal ()) */
+  query_p->is_holdable = (*flag_p & RESULT_HOLDABLE) ? true : false;
 
   /* add query entry to the query table */
   qmgr_add_query_entry (thread_p, query_p, tran_index);
