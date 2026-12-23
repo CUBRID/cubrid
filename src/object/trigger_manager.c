@@ -1078,7 +1078,9 @@ trigger_to_object (TR_TRIGGER * trigger)
       goto error;
     }
 
-  db_make_float (&value, (float) trigger->priority);
+  /* the priority attribute is a double, as tr_set_priority () stores it; a float would turn a large value
+   * (e.g. one written by unloaddb after ALTER TRIGGER ... PRIORITY 1e300) into infinity */
+  db_make_double (&value, trigger->priority);
   if (dbt_put_internal (obt_p, TR_ATT_PRIORITY, &value) != NO_ERROR)
     {
       goto error;
