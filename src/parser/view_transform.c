@@ -7011,6 +7011,8 @@ mq_dblink_build_rewritten_base_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di
  *      → appends "AND col = ?" to the already-present WHERE clause.
  *  (2) mq_copypush_sargable_terms_helper [pure-corr path]: no non-corr terms pushed
  *      → builds "SELECT * FROM (...) cublink WHERE col = ?" from scratch.
+ * Both sites reach it through mq_dblink_finish_corr_pred_sql (), which drops the key
+ * instead when the pushed predicates have a host variable.
  * di->rewritten != NULL → appends AND.  di->rewritten == NULL → builds base SQL + WHERE.
  *
  * TODO: Column name is appended unquoted.  Quoting makes identifiers case-sensitive, but
