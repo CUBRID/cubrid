@@ -445,8 +445,8 @@ namespace cubthread
       std::size_t m_stall_slot_count;
       std::size_t m_worker_capacity_count;
       std::uint64_t m_completed_task_count;
-      // queued work could not start a thread, which the worker counts cannot show; cleared when a queued task gets a
-      // worker or when the queues drain
+      // queued work could not start a thread, which the worker counts cannot show. cleared when a task gets a worker,
+      // not when it leaves the queue: it can come back for want of a slot or a worker
       bool m_thread_start_failed;
 
       stats_base m_retired_stats;
@@ -1940,10 +1940,6 @@ namespace cubthread
 				      : m_blocking_continuation_queue;
     wrapped_task task_ref = std::move (queue.front ());
     queue.pop_front ();
-    if (!has_queued_task_unlocked ())
-      {
-	m_thread_start_failed = false;
-      }
     return task_ref;
   }
 
