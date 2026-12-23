@@ -177,6 +177,8 @@ static void hb_resource_job_confirm_cleanup_all (HB_JOB_ARG * arg);
 static void hb_resource_demote_start_shutdown_server_proc (void);
 static bool hb_resource_demote_confirm_shutdown_server_proc (void);
 static void hb_resource_demote_kill_server_proc (void);
+static void hb_resource_handle_start_retry_exceeded (HB_PROC_ENTRY * proc, HB_JOB_ARG * arg, unsigned int next_job,
+						     unsigned int delay, const char *keep_checking_msg);
 
 /* resource job queue */
 static HB_JOB_ENTRY *hb_resource_job_dequeue (void);
@@ -3111,6 +3113,65 @@ hb_resource_job_cleanup_all (HB_JOB_ARG * arg)
 }
 
 /*
+ * hb_resource_handle_start_retry_exceeded () - handle start retry exhaustion
+ *   return: none
+ *
+ *   proc(in): heartbeat process entry (caller holds hb_Resource->lock; released here)
+ *   arg(in): resource job argument
+ *   next_job(in): next monitoring/restart job type
+ *   delay(in): queue delay in msec
+ *   keep_checking_msg(in): diagnostic message when not demoting
+ */
+static void
+hb_resource_handle_start_retry_exceeded (HB_PROC_ENTRY * proc, HB_JOB_ARG * arg, unsigned int next_job,
+					 unsigned int delay, const char *keep_checking_msg)
+{
+  int error;
+  char error_string[LINE_MAX] = "";
+  char hb_info_str[HB_INFO_STR_MAX];
+  HB_RESOURCE_JOB_ARG *proc_arg = &(arg->resource_job_arg);
+
+  snprintf (error_string, LINE_MAX, "(exceed max retry count for pid: %d, args:%s)", proc->pid, proc->args);
+
+  if (hb_Resource->state == HB_NSTATE_MASTER && proc->type == HB_PTYPE_SERVER && hb_Cluster->is_isolated == false)
+    {
+      hb_Resource->state = HB_NSTATE_SLAVE;
+      pthread_mutex_unlock (&hb_Resource->lock);
+
+      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
+		     "Failed to restart the process and the current node will be demoted", error_string);
+
+      /* keep checking problematic process */
+      proc_arg->retries = 0;
+      error = hb_resource_job_queue (next_job, arg, delay);
+      if (error != NO_ERROR)
+	{
+	  free_and_init (arg);
+	  assert (false);
+	}
+
+      /* shutdown working server processes to change its role to slave */
+      snprintf (hb_info_str, HB_INFO_STR_MAX, "%s The master node failed to restart the server process",
+		HA_FAILBACK_DIAG_STRING);
+      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+      error = hb_resource_job_queue (HB_RJOB_DEMOTE_START_SHUTDOWN, NULL, HB_JOB_TIMER_IMMEDIATELY);
+      assert (error == NO_ERROR);
+    }
+  else
+    {
+      pthread_mutex_unlock (&hb_Resource->lock);
+      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2, keep_checking_msg, error_string);
+      proc_arg->retries = 0;
+      error = hb_resource_job_queue (next_job, arg, delay);
+      if (error != NO_ERROR)
+	{
+	  assert (false);
+	  free_and_init (arg);
+	}
+    }
+}
+
+/*
  * hb_resource_job_proc_start () -
  *   return: none
  *
@@ -3196,16 +3257,24 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
   pid = error == NO_ERROR ? hb_spawn_process (proc->exec_path, argv) : -1;
   if (pid < 0)
     {
-      pthread_mutex_unlock (&hb_Resource->lock);
+      if (++(proc_arg->retries) > proc_arg->max_retries)
+	{
+	  hb_resource_handle_start_retry_exceeded (proc, arg, HB_RJOB_PROC_START, HB_JOB_TIMER_WAIT_A_SECOND,
+						   "Keep trying to restart the process");
+	}
+      else
+	{
+	  pthread_mutex_unlock (&hb_Resource->lock);
+
+	  error = hb_resource_job_queue (HB_RJOB_PROC_START, arg, HB_JOB_TIMER_WAIT_A_SECOND);
+	  if (error != NO_ERROR)
+	    {
+	      assert (false);
+	      free_and_init (arg);
+	    }
+	}
 
       MASTER_ER_SET (ER_WARNING_SEVERITY, ARG_FILE_LINE, ERR_CSS_CANNOT_FORK, 0);
-
-      error = hb_resource_job_queue (HB_RJOB_PROC_START, arg, HB_JOB_TIMER_WAIT_A_SECOND);
-      if (error != NO_ERROR)
-	{
-	  assert (false);
-	  free_and_init (arg);
-	}
       return;
     }
 
@@ -3609,52 +3678,11 @@ hb_resource_job_confirm_start (HB_JOB_ARG * arg)
 
   if (++(proc_arg->retries) > proc_arg->max_retries)
     {
-      snprintf (error_string, LINE_MAX, "(exceed max retry count for pid: %d, args:%s)", proc->pid, proc->args);
-
-      if (hb_Resource->state == HB_NSTATE_MASTER && proc->type == HB_PTYPE_SERVER && hb_Cluster->is_isolated == false)
-	{
-	  hb_Resource->state = HB_NSTATE_SLAVE;
-	  pthread_mutex_unlock (&hb_Resource->lock);
-
-	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
-			 "Failed to restart the process " "and the current node will be demoted", error_string);
-
-	  /* keep checking problematic process */
-	  proc_arg->retries = 0;
-	  error =
-	    hb_resource_job_queue (HB_RJOB_CONFIRM_START, arg,
-				   prm_get_integer_value (PRM_ID_HA_PROCESS_START_CONFIRM_INTERVAL_IN_MSECS));
-	  if (error != NO_ERROR)
-	    {
-	      free_and_init (arg);
-	      assert (false);
-	    }
-
-	  /* shutdown working server processes to change its role to slave */
-	  snprintf (hb_info_str, HB_INFO_STR_MAX, "%s The master node failed to restart the server process",
-		    HA_FAILBACK_DIAG_STRING);
-	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
-	  error = hb_resource_job_queue (HB_RJOB_DEMOTE_START_SHUTDOWN, NULL, HB_JOB_TIMER_IMMEDIATELY);
-	  assert (error == NO_ERROR);
-
-	  return;
-	}
-      else
-	{
-	  pthread_mutex_unlock (&hb_Resource->lock);
-	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
-			 "Keep checking to confirm the completion of the process startup", error_string);
-	  proc_arg->retries = 0;
-	  error =
-	    hb_resource_job_queue (HB_RJOB_CONFIRM_START, arg,
-				   prm_get_integer_value (PRM_ID_HA_PROCESS_START_CONFIRM_INTERVAL_IN_MSECS));
-	  if (error != NO_ERROR)
-	    {
-	      assert (false);
-	      free_and_init (arg);
-	    }
-	  return;
-	}
+      hb_resource_handle_start_retry_exceeded (proc, arg, HB_RJOB_CONFIRM_START,
+					       prm_get_integer_value
+					       (PRM_ID_HA_PROCESS_START_CONFIRM_INTERVAL_IN_MSECS),
+					       "Keep checking to confirm the completion of the process startup");
+      return;
     }
 
   assert (proc->pid > 0);
