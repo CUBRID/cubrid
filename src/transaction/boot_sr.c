@@ -1108,7 +1108,7 @@ boot_find_rest_permanent_volumes (THREAD_ENTRY * thread_p, bool newvolpath, bool
       if (use_volinfo == true)
 	{
 	  /* The volume info was not found.. Recreate it with the current information */
-	  (void) logpb_recreate_volume_info (thread_p);
+	  (void) logpb_recreate_volume_info (thread_p, false);
 	}
     }
   else
@@ -1130,7 +1130,7 @@ boot_find_rest_permanent_volumes (THREAD_ENTRY * thread_p, bool newvolpath, bool
 	      return error_code;
 	    }
 
-	  (void) logpb_recreate_volume_info (thread_p);
+	  (void) logpb_recreate_volume_info (thread_p, false);
 	  return NO_ERROR;
 	}
     }

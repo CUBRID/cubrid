@@ -85,7 +85,7 @@ TEST_CASE ("the callback runs once when the guard leaves its scope", "[scope_exi
     REQUIRE (calls == 1);
   }
 
-  SECTION ("brace initialization, as log_recovery.c writes it")
+  SECTION ("brace initialization")
   {
     {
       scope_exit guard {[&calls] { ++calls; }};

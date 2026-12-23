@@ -36,7 +36,6 @@
 #include "btree_sort.h"
 #include "fault_injection.h"
 #include "heap_file.h"
-#include "file_io.h"
 #include "file_manager.h"
 #include "overflow_file.h"
 #include "log_append.hpp"
@@ -81,8 +80,8 @@ struct load_args
   BTID_INT *btid;
   const char *bt_name;		/* index name */
   BT_LOAD_PAGE_LOG_MODE page_log_mode;	/* how this thread's finished pages get their content redo */
-  bool shard_put;		/* the shard workers put the leaves, with the mode bt_load_alloc_shard_load_args () derives
-				 * from page_log_mode; false: the leader puts one merged run itself */
+  bool shard_put;		/* the shard workers put the leaves and mail their content redo to the leader; false: the
+				 * leader puts one merged run itself */
 
   RECDES *out_recdes;		/* Pointer to current record descriptor collecting objects. */
   RECDES leaf_nleaf_recdes;	/* Record descriptor used for leaf and non-leaf records. */
@@ -125,7 +124,7 @@ struct load_args
   int ovf_dir_count;
   int ovf_dir_capacity;
   /*
-   * The fields below serve the parallel shard build (shard_put).  An ordinary CREATE INDEX
+   * The fields below serve the parallel shard build (shard_put).  A serial put
    * still maintains some of them, but only as write-only bookkeeping: it leaves provider == NULL, worker_idx == -1,
    * new_page_fn == bt_load_new_page_serial and px_outcome == BT_PX_NOT_ATTEMPTED, and never has the report_* values
    * consumed, because only bt_load_px_join_finalize () reads them.  Code that runs on both paths must therefore not
@@ -137,7 +136,7 @@ struct load_args
   MVCCID build_mvccid;
 
   SORT_ARGS *sort_args;		/* Leader's sort arguments; read by the parallel join to build the non-leaf levels. */
-  BT_LOAD_PROVIDER *provider;	/* Shared page provider of the parallel build; NULL on the ordinary path. */
+  BT_LOAD_PROVIDER *provider;	/* Shared page provider of the parallel build; NULL on a serial put. */
   int worker_idx;		/* Shard index of this worker; -1 for the transaction thread (serial or px leader). */
   /* Vacuum notifications a shard worker made and has not mailed yet: a chain through LOG_PRIOR_NODE.next, oldest
    * first, mailed as one when it reaches BT_LOAD_MAIL_CHAIN records and when the worker ends. */
@@ -164,14 +163,6 @@ struct load_args
 
 /* er_message keeps a reference to its logging flag; the provider's kept error never logs. */
 static const bool bt_load_er_message_logging = false;
-
-#if !defined (NDEBUG) && defined (SERVER_MODE)
-/* FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD: the last leaf that a no-logging build left dirty for its gate, as
- * volid << 32 | pageid, or -1 */
-/* *INDENT-OFF* */
-static std::atomic<std::int64_t> bt_load_Fi_left_page (-1);
-/* *INDENT-ON* */
-#endif /* !NDEBUG && SERVER_MODE */
 
 typedef enum bt_load_slot_state
 {
@@ -361,8 +352,6 @@ static int btree_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID 
 			   BT_LOAD_PAGE_LOG_MODE mode);
 static int bt_load_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID * vfid, PAGE_PTR page_ptr,
 			     BT_LOAD_PAGE_LOG_MODE mode, LOG_RCVINDEX rcvindex, int offset, int length);
-static bool bt_load_fi_leave_page_dirty (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr);
-static void bt_load_fi_hold_write_of_left_page (THREAD_ENTRY * thread_p);
 static LOG_PRIOR_NODE *bt_load_make_log_record (THREAD_ENTRY * thread_p, LOG_RECTYPE rectype, LOG_RCVINDEX rcvindex,
 						VFID * vfid, PAGE_PTR page_ptr, int offset, int length,
 						const char *data);
@@ -1316,6 +1305,7 @@ btree_load_filter_pred_function_info (THREAD_ENTRY * thread_p, SORT_ARGS * sort_
  *   fk_refcls_oid(in):
  *   fk_refcls_pk_btid(in):
  *   fk_name(in):
+ *   parallelism(in): PARALLEL n of the statement, 0 when it gave none (see btsort_compute_parallel_degree ())
  *
  */
 BTID *
@@ -1323,7 +1313,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 		   int n_classes, int n_attrs, int *attr_ids, int *attrs_prefix_length, HFID * hfids, int unique_pk,
 		   int not_null_flag, OID * fk_refcls_oid, BTID * fk_refcls_pk_btid, const char *fk_name,
 		   char *pred_stream, int pred_stream_size, char *func_pred_stream, int func_pred_stream_size,
-		   int func_col_id, int func_attr_index_start, bool eligible_no_redo)
+		   int func_col_id, int func_attr_index_start, int parallelism)
 {
   LOG_TDES *tdes = NULL;
   SORT_ARGS sort_args_info, *sort_args;
@@ -1340,8 +1330,6 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   BTID btid_global_stats = BTID_INITIALIZER;
   OID *notification_class_oid;
   bool is_sysop_started = false;
-  bool built_nonempty_tree = false;
-  bool is_no_logging_build_registered = false;	/* holds a logpb_no_logging_index_build_begin () slot */
 
   /* Check for robustness */
   if (!btid || !hfids || !class_oids || !attr_ids || !key_type)
@@ -1382,47 +1370,17 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   VPID_SET_NULL (&load_args->report_last_leaf_vpid);
   VPID_SET_NULL (&load_args->vpid_last_leaf);
 #if defined (SERVER_MODE)
-  /* A no-logging build and the page copy of an online backup never overlap: while a backup waits for the registered
-   * builds or copies pages, build with logging instead, and a backup that is about to copy waits only for the builds
-   * already registered (see logpb_backup ()). */
-  if (eligible_no_redo)
-    {
-      if (logpb_no_logging_index_build_begin ())
-	{
-	  is_no_logging_build_registered = true;
-
-	  {
-	    /* lets a test request an online backup while a registered build has not written its pages */
-	    int hold_seconds = 20;
-	    (void) FI_TEST_ARG (thread_p, FI_TEST_BTREE_LOAD_NO_LOGGING_HOLD, &hold_seconds, FI_INIT_STATE);
-	  }
-	}
-      else
-	{
-	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_BT_LOAD_NO_LOGGING_DURING_BACKUP, 1, bt_name);
-	  er_clear ();
-	  eligible_no_redo = false;
-	}
-    }
-  /* The no-logging build writes no content redo at all; a logged build lets the shard workers put the leaves and
-   * mails their content redo to the leader, unless index_build_parallel_leaf is off. */
-  if (eligible_no_redo)
-    {
-      load_args->page_log_mode = BT_LOAD_LOG_NO_REDO;
-      load_args->shard_put = true;
-    }
-  else
-    {
-      load_args->page_log_mode = BT_LOAD_LOG_INLINE;
-      load_args->shard_put = prm_get_bool_value (PRM_ID_INDEX_BUILD_PARALLEL_LEAF);
-    }
+  /* The shard workers put the leaves and mail their content redo to the leader, unless index_build_parallel_leaf
+   * is off. */
+  load_args->page_log_mode = BT_LOAD_LOG_INLINE;
+  load_args->shard_put = prm_get_bool_value (PRM_ID_INDEX_BUILD_PARALLEL_LEAF);
   /* Do NOT open a build sysop here. For SERVER_MODE, the topop rmutex must not be held across
    * btree_index_sort()'s parallel in-phase sort: px workers share this transaction's tdes and briefly
    * lock_topop() it themselves whenever they open a system operation (before CBRD-27562 this included
    * disk_reserve_sectors() while creating their per-worker temp files); if the main thread already holds the
    * rmutex from here, every worker blocks on it while the main thread blocks on BTSORT_WAIT_PARALLEL waiting for
    * those same workers -- deadlock.
-   * The real build sysop for logged paths is opened deeper -- either by btree_sort()'s
+   * The real build sysop of a serial put is opened deeper -- either by btree_sort()'s
    * single-process branch or by btsort_merge_run_for_parallel_index_leaf_build()'s legacy branch
    * -- always after the parallel wait has already returned, and is picked up below via
    * log_check_system_op_is_started() once btree_index_sort() completes. */
@@ -1494,6 +1452,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   sort_args->btid = &btid_int;
   sort_args->n_ovf_keys = 0;
   sort_args->sum_ovf_pages = 0;
+  sort_args->parallelism = parallelism;
   sort_args->fk_refcls_oid = fk_refcls_oid;
   sort_args->fk_refcls_pk_btid = fk_refcls_pk_btid;
   sort_args->fk_name = fk_name;
@@ -1636,8 +1595,8 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 #if defined (SERVER_MODE)
   if (!bt_load_parallel_enabled (load_args) || load_args->px_outcome == BT_PX_NOT_ATTEMPTED)
     {
-      /* Legacy (fully logged) builds leave a build sysop for this layer to attach. Shard-put builds already
-       * committed their own sysop deep inside btree_index_sort() and leave none open here. */
+      /* Serial puts leave a build sysop for this layer to attach. Shard-put builds already committed their own
+       * sysop deep inside btree_index_sort() and leave none open here. */
       is_sysop_started = log_check_system_op_is_started (thread_p);
     }
 #endif /* SERVER_MODE */
@@ -1656,7 +1615,6 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   /* Just to make sure that there were entries to put into the tree */
   if (load_args->px_outcome == BT_PX_TREE_DONE)
     {
-      built_nonempty_tree = true;
       if (has_fk && btree_load_check_fk (thread_p, load_args, sort_args) != NO_ERROR)
 	{
 	  goto error;
@@ -1671,7 +1629,6 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
     }
   else if (load_args->leaf.pgptr != NULL)
     {
-      built_nonempty_tree = true;
       /* Save the last leaf record */
 
       if (btree_save_last_leafrec (thread_p, load_args) != NO_ERROR)
@@ -1723,7 +1680,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
     {
       /* An empty build (no leaves at all) can only reach here via the serial path -- btree_sort()'s single-process
        * branch or btsort_px_construct_index_leaf()'s n_shards < 2 fallback -- both of which demote the build to
-       * the fully logged serial put before any content page (or lack thereof) is decided here. */
+       * the serial put before any content page (or lack thereof) is decided here. */
       assert (!bt_load_parallel_enabled (load_args));
       if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
 	{
@@ -1759,54 +1716,6 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 	  notification_class_oid = &btid_int.topclass_oid;
 	}
       BTREE_SET_CREATED_OVERFLOW_KEY_NOTIFICATION (thread_p, NULL, NULL, notification_class_oid, btid, bt_name);
-    }
-
-  if (bt_load_is_no_logging (load_args))
-    {
-      /*
-       * Durability barrier.  The leaf, non-leaf and overflow pages this build produced were only marked dirty
-       * (btree_log_page () skipped their content redo), so before the barrier record
-       * (RVBT_NO_LOGGING_INDEX_DURABLE) and the eventual commit can become durable, every one of them must
-       * actually be ON DISK.  The sticky root is the one exception: btree_build_nleafs () publishes its final
-       * copy through WAL (btree_log_page () with BT_LOAD_LOG_INLINE), so recovery can always rebuild that page.
-       *
-       * Flush the whole buffer pool, then synchronize every permanent volume (which also
-       * drains the DWB when enabled).  A loaddb-only build has no concurrent traffic to
-       * shield, so the global gate is the simplest correct form; most of those pages were
-       * already written through right after their unfix, so the residue here is small.
-       * The pool flush also waits for a page that another thread (a checkpoint, the flush daemon) is writing:
-       * that page is not dirty any more, and without the DWB its write can still be on the way to the disk.
-       * The order is: pool flush first, DWB drain + fsync second, barrier record append only after success.
-       *
-       * The barrier is appended as a commit-time postpone instead of a plain redo record, so that
-       * it lives and dies with the transaction: log_do_postpone skips the postpone records of a
-       * sysop region that was rolled back, and log_sysop_attach_to_outer () below hands this one
-       * to the outer transaction's postpone list.
-       */
-      bt_load_fi_hold_write_of_left_page (thread_p);
-      if (pgbuf_flush_all_and_wait_ongoing_writes (thread_p, NULL_VOLID) != NO_ERROR)
-	{
-	  goto error;
-	}
-      if (fileio_synchronize_all (thread_p) != NO_ERROR)
-	{
-	  goto error;
-	}
-    }
-  /* built_nonempty_tree is redundant here -- the empty-index path asserts the serial put above, because both
-   * demotion points clear the no-redo mode before it can be reached -- but it is kept so that a build with no
-   * leaves at all can never leave a barrier behind for recovery to trip over. */
-  if (bt_load_is_no_logging (load_args) && built_nonempty_tree)
-    {
-      LOG_DATA_ADDR addr = { NULL, NULL, 0 };
-
-      log_append_postpone (thread_p, RVBT_NO_LOGGING_INDEX_DURABLE, &addr, 0, NULL);
-    }
-  if (is_no_logging_build_registered)
-    {
-      /* the pages written without logging are on disk and the barrier above covers them: a backup may copy them */
-      logpb_no_logging_index_build_end ();
-      is_no_logging_build_registered = false;
     }
 
   bt_load_clear_pred_and_unpack (thread_p, sort_args, func_unpack_info);
@@ -1890,11 +1799,6 @@ error:
   if (is_sysop_started)
     {
       log_sysop_abort (thread_p);
-    }
-
-  if (is_no_logging_build_registered)
-    {
-      logpb_no_logging_index_build_end ();
     }
 
   return NULL;
@@ -2744,7 +2648,7 @@ btree_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID * vfid, PAG
  *   offset(in): offset of the record in the page
  *   length(in): bytes the record carries from the start of the page
  *
- * Note: This function logs the contents (unless NO_REDO) and frees the page after setting the dirty bit.
+ * Note: This function logs the contents and frees the page after setting the dirty bit.
  *       BY_LEADER: the record is made here, by the shard worker, and the leader appends it from the mailbox
  *       (bt_load_provider_drain_mail ()); the page keeps the allocation's LSA until then, and a flush in between
  *       is harmless because the redo rewrites the same content.
@@ -2777,119 +2681,13 @@ bt_load_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID * vfid, P
 	}
       pgbuf_get_vpid (page_ptr, &vpid);
     }
-  /*
-   * NO_REDO: no-logging index pages skip ONLY the full-page content redo (RVBT_COPYPAGE).
-   * The page reaches disk through the ordinary flush path (background flusher, eviction,
-   * checkpoint, the write-through below, and the pre-commit durability barrier in
-   * xbtree_load_index), including DWB staging when enabled.  Content changes are never
-   * logged, so oldest_unflush_lsa stays NULL after the first flush and the WAL-force step
-   * no-ops; equal-LSA restagings are the DWB's designed "flushing to disk without logging"
-   * case (double_write_buffer.cpp slot-hash dedup).  Durability before the barrier record
-   * comes from the explicit gate in xbtree_load_index, not from this function.
-   */
   pgbuf_set_dirty (thread_p, page_ptr, DONT_FREE);
-  if (mode == BT_LOAD_LOG_NO_REDO && load_args->provider != NULL && !bt_load_fi_leave_page_dirty (thread_p, page_ptr))
-    {
-      /*
-       * Write-through: submit the finished index page to the ordinary flush path now (write
-       * only; the single per-build DWB drain + fsync stays in the pre-commit gate), restoring
-       * the parallel write overlap the defer-to-gate scheme would lose.  The worker still
-       * holds this page fixed, which is exactly what pgbuf_flush_with_wal() expects; the
-       * flush machinery itself takes only the hash and bcb mutexes, never a page latch, so
-       * latches the caller may hold on OTHER build pages are irrelevant.  Best effort: on
-       * any failure the page simply stays dirty and the gate flushes it later, so the error
-       * is logged and swallowed without touching the caller's er state.
-       */
-      er_stack_push ();
-      if (pgbuf_flush_with_wal (thread_p, page_ptr) == NULL)
-	{
-	  pgbuf_get_vpid (page_ptr, &vpid);
-	  _er_log_debug (ARG_FILE_LINE,
-			 "DEBUG_BTREE: no-logging index write-through flush failed for vpid(%d, %d) (error = %d); "
-			 "the page stays dirty for the pre-commit gate.", vpid.volid, vpid.pageid, er_errid ());
-	}
-      er_stack_pop ();
-    }
   pgbuf_unfix_and_init (thread_p, page_ptr);
   if (node != NULL)
     {
       return bt_load_provider_post_mail (load_args->provider, &vpid, node);
     }
   return NO_ERROR;
-}
-
-/*
- * bt_load_fi_leave_page_dirty () - a test makes a no-logging build leave its finished pages dirty, instead of writing
- *                                  them through, so that the gate must write them; the last leaf is remembered
- *                                  (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD)
- *   return: true if the caller must not write the page through
- *   page_ptr(in): the finished page
- *
- * Note: A page can come here more than once (a leaf first comes when it is started), so every page is left, not
- *       only one. Only a leaf is remembered: the final copy of the root goes to the log, so recovery rebuilds it.
- */
-static bool
-bt_load_fi_leave_page_dirty (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr)
-{
-#if !defined (NDEBUG) && defined (SERVER_MODE)
-  BTREE_NODE_HEADER *header;
-  VPID vpid;
-
-  if (FI_INSERTED (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD))
-    {
-      if (pgbuf_get_page_ptype (thread_p, page_ptr) == PAGE_BTREE)
-	{
-	  header = btree_get_node_header (thread_p, page_ptr);
-	  if (header != NULL && header->node_level == 1)
-	    {
-	      pgbuf_get_vpid (page_ptr, &vpid);
-	      bt_load_Fi_left_page.store (((std::int64_t) vpid.volid << 32) | (std::uint32_t) vpid.pageid);
-	    }
-	}
-      return true;
-    }
-#endif /* !NDEBUG && SERVER_MODE */
-  return false;
-}
-
-/*
- * bt_load_fi_hold_write_of_left_page () - before the gate, a test wakes the checkpoint and waits until the checkpoint
- *                                         has copied the last leaf that bt_load_fi_leave_page_dirty () left and
- *                                         stops before it writes it (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD)
- *   return: void
- */
-static void
-bt_load_fi_hold_write_of_left_page (THREAD_ENTRY * thread_p)
-{
-#if !defined (NDEBUG) && defined (SERVER_MODE)
-  std::int64_t left_page = bt_load_Fi_left_page.exchange (-1);
-  VPID vpid;
-  int i;
-
-  if (left_page == -1)
-    {
-      return;
-    }
-  vpid.volid = (VOLID) (left_page >> 32);
-  vpid.pageid = (PAGEID) (left_page & 0xffffffff);
-
-  pgbuf_fi_arm_write_hold (&vpid);
-  for (i = 0; i < 600 && !pgbuf_fi_is_write_held (); i++)
-    {
-      if (i % 10 == 0)
-	{
-	  /* a checkpoint that was running when the page was armed may have passed the page */
-	  log_wakeup_checkpoint_daemon ();
-	}
-      thread_sleep (100);
-    }
-  if (!pgbuf_fi_is_write_held ())
-    {
-      pgbuf_fi_arm_write_hold (NULL);
-      er_log_debug (ARG_FILE_LINE, "btree load: no checkpoint wrote page %d|%d before the gate\n",
-		    VPID_AS_ARGS (&vpid));
-    }
-#endif /* !NDEBUG && SERVER_MODE */
 }
 
 /*
@@ -3148,7 +2946,8 @@ bt_load_allocate_span (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_ovf, 
   int error = bt_load_allocate_span_start (thread_p, vfid, is_ovf, npages, vpids_out);
   if (error == NO_ERROR)
     {
-      log_sysop_attach_to_outer (thread_p);
+      /* commit the allocation as the serial load does: the file is destroyed if the load is aborted */
+      log_sysop_commit (thread_p);
     }
   return error;
 }
@@ -3569,7 +3368,7 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	  continue;
 	}
 
-      /* Allocation raced with workers; abort before attach when the first error is already latched. */
+      /* Allocation raced with workers; abort before commit when the first error is already latched. */
       pthread_mutex_lock (&provider->mtx);
       if (provider->first_error != NO_ERROR)
 	{
@@ -3587,11 +3386,11 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	}
       pthread_mutex_unlock (&provider->mtx);
 
-      log_sysop_attach_to_outer (thread_p);
+      log_sysop_commit (thread_p);
 
-      /* Recheck after attach; an unpublished span remains ledgered for statement rollback accounting.  It is kept
-       * as the ready span without making the slot READY: the worker reads its span lists without the mutex, and
-       * reads the ready span only of a READY slot. */
+      /* Recheck after commit.  An unpublished span stays in the ledger like any allocated span, and the rollback of
+       * the failed build reclaims its pages with the file.  It is kept as the ready span without making the slot
+       * READY: the worker reads its span lists without the mutex, and reads the ready span only of a READY slot. */
       pthread_mutex_lock (&provider->mtx);
       bt_load_append_ledger_entry (provider, ledger_entry);
       assert (provider->slots[selected].ready_span == NULL);
@@ -3998,8 +3797,7 @@ bt_load_new_page_main_inline (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, BT
 }
 
 /*
- * bt_load_parallel_enabled () - Whether the shard workers put the leaves themselves (the leader logs for them,
- *                               or nothing is logged)
+ * bt_load_parallel_enabled () - Whether the shard workers put the leaves themselves (the leader logs for them)
  */
 bool
 bt_load_parallel_enabled (const LOAD_ARGS * load_args)
@@ -4012,30 +3810,15 @@ bt_load_parallel_enabled (const LOAD_ARGS * load_args)
 }
 
 /*
- * bt_load_is_no_logging () - The no-logging index build (loaddb --no-logging-index)
- */
-bool
-bt_load_is_no_logging (const LOAD_ARGS * load_args)
-{
-#if defined (SERVER_MODE)
-  return load_args != NULL && load_args->page_log_mode == BT_LOAD_LOG_NO_REDO;
-#else
-  return false;
-#endif
-}
-
-/*
- * bt_load_demote_to_logged () - drop a shard-put build onto the fully logged serial path.  Called by the sort
- *   layer at the moment a build finalizes as serial (single-process shape or n_shards < 2), strictly before
- *   any content page is written: the rest of the build then logs normally and no replay barrier record
- *   is appended for it.
+ * bt_load_demote_to_serial () - drop a shard-put build onto the serial put.  Called by the sort layer at the
+ *   moment a build finalizes as serial (single-process shape or n_shards < 2), strictly before any content page
+ *   is written.
  */
 void
-bt_load_demote_to_logged (LOAD_ARGS * load_args)
+bt_load_demote_to_serial (LOAD_ARGS * load_args)
 {
   if (load_args != NULL)
     {
-      load_args->page_log_mode = BT_LOAD_LOG_INLINE;
       load_args->shard_put = false;
     }
 }
@@ -5692,10 +5475,9 @@ bt_load_alloc_shard_load_args (THREAD_ENTRY * thread_p, const LOAD_ARGS * src, B
   load_args->report_overflow_key_count = 0;
   load_args->report_first_error = NO_ERROR;
   load_args->report_published = false;
-  /* A shard worker does not append to the log itself: the no-logging build writes no content redo, and a logged
-   * build has the worker mail the redo of its pages to the leader. */
+  /* A shard worker does not append to the log itself: it mails the redo of its pages to the leader. */
   assert (src->page_log_mode != BT_LOAD_LOG_BY_LEADER);
-  load_args->page_log_mode = (src->page_log_mode == BT_LOAD_LOG_NO_REDO) ? BT_LOAD_LOG_NO_REDO : BT_LOAD_LOG_BY_LEADER;
+  load_args->page_log_mode = BT_LOAD_LOG_BY_LEADER;
   load_args->mail_chain = NULL;
   load_args->mail_chain_tail = NULL;
   load_args->mail_chain_count = 0;
