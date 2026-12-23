@@ -11683,6 +11683,20 @@ log_check_ha_delay_info_daemon_init ()
 
 #if defined(SERVER_MODE)
 /*
+ * log_is_flush_requested () - whether the log flush daemon has a request it has not served
+ *
+ * return: true when the daemon must not sleep
+ *
+ * The daemon asks right before it sleeps: a commit that comes after log_get_log_group_commit_interval () found no request
+ * would wait for the next timed wake, one second later.
+ */
+static bool
+log_is_flush_requested ()
+{
+  return log_Flush_has_been_requested;
+}
+
+/*
  * log_flush_daemon_init () - initialize log flush daemon
  */
 REGISTER_DAEMON (log_flush);
@@ -11692,7 +11706,7 @@ log_flush_daemon_init ()
 {
   assert (log_Flush_daemon == NULL);
 
-  cubthread::looper looper = cubthread::looper (log_get_log_group_commit_interval);
+  cubthread::looper looper = cubthread::looper (log_get_log_group_commit_interval, log_is_flush_requested);
   cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (log_flush_execute);
 
   log_Flush_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "log-flush");
