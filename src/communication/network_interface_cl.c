@@ -1576,7 +1576,11 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
       free_and_init (request);
     }
 
-  tm_Tran_rep_read_lock = lock_rr_tran;
+  /* the server fails the whole hint when it cannot take the repeatable read lock */
+  if (lock_rr_tran != NULL_LOCK && allfind == LC_CLASSNAME_EXIST)
+    {
+      tm_Tran_rep_read_lock = lock_rr_tran;
+    }
 
   return allfind;
 #else /* CS_MODE */
@@ -7015,7 +7019,8 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
     }
 
   ptr = or_pack_int (ptr, index_status);	/* Index status. */
-  ptr = or_pack_int (ptr, ib_get_thread_count ());	// Thread count needed for parallel building
+  // Thread count needed for parallel building
+  ptr = or_pack_int (ptr, ib_get_thread_count (index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS));
   ptr = or_pack_int (ptr, btree_Load_no_logging_index ? 1 : 0);	/* no-logging index build requested */
 
   req_error =
@@ -7090,7 +7095,7 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
 	xbtree_load_index (thread_p, btid, bt_name, key_type, class_oids, n_classes, n_attrs, attr_ids,
 			   attrs_prefix_length, hfids, unique_pk, not_null_flag, fk_refcls_oid, fk_refcls_pk_btid,
 			   fk_name, pred_stream, pred_stream_size, expr_stream, expr_stream_size, func_col_id,
-			   func_attr_index_start, false);
+			   func_attr_index_start, ib_get_thread_count (false), false);
     }
 
   if (btid == NULL)
@@ -11928,6 +11933,11 @@ tran_lock_rep_read (LOCK lock_rr_tran)
   char *request, *reply, *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
 
+  if (lock_rr_tran == NULL_LOCK)
+    {
+      return NO_ERROR;
+    }
+
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -11940,6 +11950,11 @@ tran_lock_rep_read (LOCK lock_rr_tran)
   if (!req_error)
     {
       ptr = or_unpack_int (reply, &req_error);
+      if (req_error != NO_ERROR && er_errid () == ER_LK_UNILATERALLY_ABORTED)
+	{
+	  /* the server has rolled back the deadlock victim */
+	  (void) tran_abort_only_client (false);
+	}
     }
 
   if (req_error == NO_ERROR)

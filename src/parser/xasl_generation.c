@@ -9801,6 +9801,12 @@ pt_stored_procedure_to_regu (PARSER_CONTEXT * parser, PT_NODE * node)
   sp = regu->value.sp_ptr;
   if (sp)
     {
+      /* CBRD-27976: what the signature allocates goes when the XASL does */
+      if (sp->sig == NULL || pt_add_packing_signature (sp->sig) != NO_ERROR)
+	{
+	  return NULL;
+	}
+
       error = jsp_make_pl_signature (parser, node, NULL, *(sp->sig));
       if (error != NO_ERROR)
 	{
@@ -23641,9 +23647,10 @@ exit_on_error:
  * carries the column (mq_rewrite_aggregate_as_derived ()).  A SELECT of aggregates without GROUP BY carries them so.
  * The page batch (qexec_batch_eligible ()) accumulates the aggregates without fetching any row into the slots: such a
  * block is marked XASL_OUTPUT_READS_SCAN and the page batch leaves it to the row loop, which copies the columns of each
- * row it aggregates for the output list (qexec_keep_last_row ()).  A block that ends without the row loop, an
- * aggregate answered from the index or the statistics or the buildvalue gather of a parallel scan, leaves the columns
- * NULL (qexec_restore_last_row ()), as before the page batch.
+ * row it aggregates for the output list (qexec_keep_last_row ()); a parallel scan does not gather such a block's
+ * aggregates on its workers either (px_scan_checker.cpp), so its leader runs that loop.  A block that ends without the
+ * row loop, an aggregate answered from the index or the statistics, leaves the columns NULL
+ * (qexec_restore_last_row ()), as before the page batch.
  */
 static bool
 pt_buildvalue_output_reads_scan (XASL_NODE * xasl)
@@ -23883,7 +23890,15 @@ pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
 
   if (pt_buildvalue_output_reads_scan (xasl))
     {
+      AGGREGATE_TYPE *agg;
+
       XASL_SET_FLAG (xasl, XASL_OUTPUT_READS_SCAN);
+      /* the output list needs the row loop: an aggregate answered from the index or the statistics ends without it
+       * and leaves the scanned columns NULL */
+      for (agg = aggregate; agg != NULL; agg = agg->next)
+	{
+	  agg->flag.agg_optimized = false;
+	}
     }
 
   /* set CONNECT BY xasl */
@@ -24081,6 +24096,19 @@ pt_plan_set_query (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE proc_type)
       /* a member was charged by a LIMIT it saw no value of (CBRD-28454): the first execution plans the statement
        * again under the values, as pt_plan_query () marks a SELECT */
       xasl->header.xasl_flag |= (HV_PRED_PLAN_UNPEEKED | LIMIT_GUESS_UNPEEKED);
+    }
+  else if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0)
+    {
+      /* Only the header of the top XASL goes to the server, so the marks pt_plan_query () put on the members, a
+       * member planned with unbound host-variable predicate markers, would be lost and the statement would never
+       * be planned under the values. The statement takes them from its members (a nested set operation took them
+       * from its own), so that its first execution plans it again, as for a SELECT. */
+      const XASL_NODE *left = xasl->proc.union_.left;
+      const XASL_NODE *right = xasl->proc.union_.right;
+      int member_flags =
+	((left != NULL) ? left->header.xasl_flag : 0) | ((right != NULL) ? right->header.xasl_flag : 0);
+
+      xasl->header.xasl_flag |= (member_flags & (HV_PRED_PLAN_UNPEEKED | LIMIT_GUESS_UNPEEKED));
     }
 
   return xasl;
@@ -24808,7 +24836,10 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	}
     }
 
-  if (xasl != NULL && plan != NULL)
+  /* the plan text goes to the XASL cache with the plan (prepare_query ()). CBRD-27976: a compilation outside the cache
+   * sends it nowhere, and do_statement () does not empty it, so a statement compiled at every execution made it longer
+   * at each one */
+  if (xasl != NULL && plan != NULL && !parser->flag.compile_uncached)
     {
       size_t plan_len, sizeloc;
       char *ptr;
@@ -27657,6 +27688,9 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       ASSERT_ERROR_AND_SET (error);
     }
 
+  /* the XASL has the ids and the domains of these attributes */
+  parser_free_tree (parser, default_expr_attrs);
+
   if (xasl && statement->info.insert.odku_assignments)
     {
       /* before the DEFAULTs of a view take their value slots: the assignments read the source by its select list */
@@ -29945,9 +29979,11 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
   if (aptr_statement)
     {
-      /* with clause should not be freed for later use in the subquery cache. */
+      /* with clause should not be freed for later use in the subquery cache. CBRD-27976: the specs go too: they are
+       * the copies pt_to_upd_del_query () made for this compilation, and no name outside the select takes the address
+       * of one as its spec id */
       aptr_statement->info.query.with = NULL;
-      parser_free_tree (parser, aptr_statement);
+      parser_free_tree_with_specs (parser, aptr_statement);
     }
 
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
@@ -29975,7 +30011,7 @@ error_return:
     {
       /* with clause should not be freed for later use in the subquery cache. */
       aptr_statement->info.query.with = NULL;
-      parser_free_tree (parser, aptr_statement);
+      parser_free_tree_with_specs (parser, aptr_statement);
     }
 
   if (pt_has_error (parser))
@@ -30833,7 +30869,7 @@ cleanup:
     {
       /* with clause should not be freed for later use in the subquery cache. */
       aptr_statement->info.query.with = NULL;
-      parser_free_tree (parser, aptr_statement);
+      parser_free_tree_with_specs (parser, aptr_statement);
     }
 
   if (pt_has_error (parser))

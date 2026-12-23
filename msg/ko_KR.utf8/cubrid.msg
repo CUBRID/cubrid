@@ -1608,7 +1608,9 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 
 1453 전달되지 않은 결정 %1$d개가 %2$s와 일치하며, 그 가운데 큐에 있는 결정이 없습니다. 서버를 다시 시작해 recovery가 큐에 넣게 한 뒤 다시 forget하십시오.
 
-1454 마지막 에러
+1454 고정 길이 컬럼만으로 모든 레코드가 최소 %2$d 바이트가 되어 최대 레코드 크기(%3$d 바이트)를 넘으므로 클래스 %1$s 를 정의할 수 없습니다. 레코드는 한 페이지에 들어가야 하며, 고정 길이 컬럼은 NULL이어도 전체 크기를 차지하고 out-of-row 저장소(OOS)로 옮길 수 없습니다. 고정 길이 컬럼의 크기나 개수를 줄이십시오.
+
+1455 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -1778,6 +1780,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 140 FILL_FACTOR 인자 값은 %1$d에서 %2$d까지 허용됩니다.
 141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
 142 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
+143 PARALLEL n은 오프라인 인덱스 빌드에만 쓸 수 있습니다. 온라인 인덱스에는 WITH ONLINE PARALLEL n을 사용하십시오.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다

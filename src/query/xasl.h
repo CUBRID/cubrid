@@ -175,6 +175,7 @@ typedef struct groupby_stat GROUPBY_STATS;
 typedef struct orderby_stat ORDERBY_STATS;
 typedef struct xasl_stat XASL_STATS;
 typedef struct func_stat FUNC_STATS;
+typedef struct memoize_stat MEMOIZE_STATS;
 
 typedef struct topn_tuple TOPN_TUPLE;
 typedef struct topn_tuples TOPN_TUPLES;
@@ -1291,15 +1292,15 @@ struct groupby_stat
   int groupby_hash_merge_parts;	/* partitions of the hash merge of the leftovers (qexec_gby_hash_merge ()), or 0 */
   int groupby_hash_merge_levels;	/* 2 when a partition of the merge was split once more, else 1 */
   int groupby_hash_merge_sorted;	/* the partitions of the merge left to the sort as they were */
-  INT64 groupby_hash_groups;	/* the groups the hash merge estimated (its distinct-key sketch), or 0 */
+  const char *groupby_hash_merge_skip;	/* why the hash merge left the leftovers to the sort (qexec_gby_hash_merge ():
+					 * the decision its estimate of the groups made), or NULL -- a static string */
   int groupby_hash_merge_workers;	/* the workers that merged the partitions (qexec_gby_px_merge ()), or 0: printed
 					 * with the partition count; parallel_num counts the same workers then */
   const char *groupby_hash_merge_why;	/* why no worker merged them, when they were to */
   struct timeval groupby_hash_merge_finish_time;	/* the leader's finish of the groups the workers merged (HAVING,
 							 * the output list: qexec_gby_px_finish ()), after their rounds */
   INT64 groupby_hash_merge_finish_groups;	/* those groups */
-  /* the page batch's hash GROUP BY node of the serial scan (qexec_batch_gby_consume ()), shown with the plan
-   * details: the rows it took, of which it handed some to the row path's table call (the rest it accumulated from
+  /* the page batch's hash GROUP BY node of the serial scan (qexec_batch_gby_consume ()): the rows it took, of which it handed some to the row path's table call (the rest it accumulated from
    * its cache of groups), the groups the cache took in, its flushes and clears, and its own time -- the row path's
    * calls are in groupby_time */
   INT64 batch_rows;
@@ -1353,6 +1354,15 @@ struct func_stat
   UINT64 fetches;
   UINT64 ioreads;
   UINT64 calls;
+};
+
+struct memoize_stat
+{
+  struct timeval elapsed_time;
+  UINT64 hit;
+  UINT64 miss;
+  UINT64 size;			/* bytes */
+  bool disabled;
 };
 
 /* top-n sorting object */
@@ -1428,6 +1438,8 @@ struct access_spec_node
   bool cached_scan;		/* runtime-only cached-scan activation; not serialized */
   bool pruned;			/* true if partition pruning has been performed */
   bool clear_value_at_clone_decache;	/* true, if need to clear s_dbval at clone decache */
+  char *px_expr_compile_dump;	/* ;plan detail: the EXPR_COMPILE lines of a parallel worker that ran this scan's node, or
+				 * NULL (xasl_merge_stats ()) */
 #endif				/* #if defined (SERVER_MODE) || defined (SA_MODE) */
 };
 // *INDENT-OFF*
@@ -1569,6 +1581,11 @@ struct xasl_node
 #if defined (CS_MODE) || defined (SA_MODE)
   int projected_size;		/* # of bytes per result tuple */
   double cardinality;		/* estimated cardinality of result */
+  /* the cost of the plan the XASL was made from, which an outer query reads when it runs this one as its subquery
+   * (qo_plan_compute_subquery_cost ()); has_plan_cost is false for an XASL made without a plan */
+  bool has_plan_cost;
+  double plan_cpu_cost;		/* fixed and variable CPU cost */
+  double plan_io_cost;		/* fixed and variable I/O cost */
 #endif
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
@@ -1577,6 +1594,7 @@ struct xasl_node
   ANALYTIC_STATS *analytic_stats;
   XASL_STATS xasl_stats;
   FUNC_STATS func_stats;
+  MEMOIZE_STATS memoize_stats;	/* the parallel workers' run with the most hits (xasl_merge_stats ()) */
 
   TOPN_TUPLES *topn_items;	/* top-n tuples for orderby limit */
 
@@ -1621,5 +1639,35 @@ typedef struct pred_expr_with_context PRED_EXPR_WITH_CONTEXT;
  * belong to serials. */
 #define XASL_CLASS_NO_TCARD -1
 #define XASL_SERIAL_OID_TCARD -2
+
+/*
+ * xasl_expr_share_spec () - the scan whose data filter the node's projection and aggregate operands may read the
+ *			     computed values of (expr_compile.h), or NULL
+ *
+ * The node's single class scan with a data filter and no scan_ptr chain: a row the projection or the aggregates see
+ * has then just passed that filter on the same thread.  Not a sequential scan that may run in parallel and hand its
+ * rows over one by one (no MERGEABLE_LIST or BUILDVALUE_OPT, px_scan_checker.cpp): its workers run the filter, and
+ * the leader that projects the rows would read slots its own filter never wrote for them.  The XASL generation, which
+ * writes the programs' images (xts_save_xasl_node ()), and the server, which binds them (qexec_set_expr_share_spec ()),
+ * both ask here, over flags set when the XASL was generated.
+ */
+static inline ACCESS_SPEC_TYPE *
+xasl_expr_share_spec (const XASL_NODE * xasl)
+{
+  ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+
+  if (spec == NULL || spec->next != NULL || xasl->scan_ptr != NULL || spec->type != TARGET_CLASS
+      || spec->where_pred == NULL)
+    {
+      return NULL;
+    }
+  if (spec->access == ACCESS_METHOD_SEQUENTIAL && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
+      && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST)
+      && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT))
+    {
+      return NULL;
+    }
+  return spec;
+}
 
 #endif /* _XASL_H_ */
