@@ -202,7 +202,6 @@ struct file_zip_info
 typedef struct fileio_node FILEIO_NODE;
 struct fileio_node
 {
-  struct fileio_node *prev;
   struct fileio_node *next;
   int pageid;
   bool writeable;

@@ -1475,7 +1475,6 @@ fileio_free_node (FILEIO_QUEUE * queue_p, FILEIO_NODE * node_p)
 {
   if (node_p)
     {
-      node_p->prev = node_p->next = NULL;
       node_p->next = queue_p->free_list;	/* add to free list */
       queue_p->free_list = node_p;
     }
@@ -1495,11 +1494,10 @@ fileio_append_queue (FILEIO_QUEUE * queue_p, FILEIO_NODE * node_p)
 {
   if (node_p)
     {
-      node_p->prev = node_p->next = NULL;
-      node_p->next = queue_p->tail;	/* add to tail */
+      node_p->next = NULL;
       if (queue_p->tail)
 	{
-	  queue_p->tail->prev = node_p;
+	  queue_p->tail->next = node_p;	/* add to tail */
 	}
       queue_p->tail = node_p;
       if (queue_p->head == NULL)
@@ -1532,12 +1530,8 @@ fileio_delete_queue_head (FILEIO_QUEUE * queue_p)
 	{
 	  queue_p->tail = NULL;
 	}
-      else
-	{
-	  node->prev->next = NULL;	/* cut-off */
-	}
 
-      queue_p->head = node->prev;
+      queue_p->head = node->next;
       queue_p->size--;
     }
 
