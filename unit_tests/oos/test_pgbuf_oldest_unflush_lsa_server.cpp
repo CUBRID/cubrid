@@ -92,17 +92,33 @@ namespace
     public:
       explicit read_only_volume (VOLID volid)
 	: m_fd (fileio_get_volume_descriptor (volid))
-	, m_saved_fd (dup (m_fd))
       {
-	const int read_only_fd = open (fileio_get_volume_label (volid, PEEK), O_RDONLY);
-	m_is_ready = m_saved_fd >= 0 && read_only_fd >= 0 && dup2 (read_only_fd, m_fd) == m_fd;
+	const char *label = fileio_get_volume_label (volid, PEEK);
+	if (m_fd < 0 || label == NULL)
+	  {
+	    return;
+	  }
+
+	const int read_only_fd = open (label, O_RDONLY);
+	if (read_only_fd < 0)
+	  {
+	    return;
+	  }
+	m_saved_fd = dup (m_fd);
+	m_is_ready = m_saved_fd >= 0 && dup2 (read_only_fd, m_fd) == m_fd;
 	close (read_only_fd);
       }
 
       ~read_only_volume ()
       {
-	(void) dup2 (m_saved_fd, m_fd);
-	close (m_saved_fd);
+	if (m_is_ready)
+	  {
+	    (void) dup2 (m_saved_fd, m_fd);
+	  }
+	if (m_saved_fd >= 0)
+	  {
+	    close (m_saved_fd);
+	  }
       }
 
       read_only_volume (const read_only_volume &) = delete;
@@ -115,8 +131,8 @@ namespace
 
     private:
       int m_fd;
-      int m_saved_fd;
-      bool m_is_ready;
+      int m_saved_fd = -1;
+      bool m_is_ready = false;
   };
 
   /* appends a log record that changes nothing and returns its LSA */
@@ -204,7 +220,10 @@ class PgbufOldestUnflushLsa : public ::testing::Test
  * L1 that the failed flush had just given back. */
 TEST_F (PgbufOldestUnflushLsa, FailedFlushBetweenCheckAndStoreOfNewLsa)
 {
-  /* joined last, after the guards below let the threads go */
+  read_only_volume read_only (m_vpid.volid);
+  ASSERT_TRUE (read_only.is_ready ());
+
+  /* joined after the guards below let the threads go, and before the volume is writable again */
   std::future<void> flush_done;
   std::future<void> change_done;
   scope_exit join ([&] ()
@@ -220,8 +239,6 @@ TEST_F (PgbufOldestUnflushLsa, FailedFlushBetweenCheckAndStoreOfNewLsa)
 	  }
       }
   });
-  read_only_volume read_only (m_vpid.volid);
-  ASSERT_TRUE (read_only.is_ready ());
 
   LOG_CS_ENTER (thread_p);
   scope_exit leave_log_cs ([] ()
@@ -272,6 +289,9 @@ TEST_F (PgbufOldestUnflushLsa, FailedFlushBetweenCheckAndStoreOfNewLsa)
 /* The change at L2 is complete before the write fails. */
 TEST_F (PgbufOldestUnflushLsa, FailedFlushAfterStoreOfNewLsa)
 {
+  read_only_volume read_only (m_vpid.volid);
+  ASSERT_TRUE (read_only.is_ready ());
+
   std::future<void> flush_done;
   scope_exit join ([&flush_done] ()
   {
@@ -280,8 +300,6 @@ TEST_F (PgbufOldestUnflushLsa, FailedFlushAfterStoreOfNewLsa)
 	flush_done.wait ();
       }
   });
-  read_only_volume read_only (m_vpid.volid);
-  ASSERT_TRUE (read_only.is_ready ());
 
   LOG_CS_ENTER (thread_p);
   scope_exit leave_log_cs ([] ()
