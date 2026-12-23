@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -36,6 +35,7 @@
 #include <stdbool.h>
 #include <cmath>
 #include <chrono>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
@@ -1204,6 +1204,15 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
       return false;
     }
 
+  if (reader.total_rows () > 0 && reader.null_frequency () < 1.0 && reader.mcv_count () == 0
+      && reader.bucket_count () == 0)
+    {
+      /* the column has non-null rows but the blob holds no value of them: every one was too long to be sampled
+       * (HISTOGRAM_MAX_SAMPLE_VALUE_BYTES). It tells nothing about the values, so the caller takes the estimate it
+       * takes for a column without a histogram. */
+      return false;
+    }
+
   return true;
 }
 
@@ -1251,7 +1260,7 @@ histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histog
     case DB_TYPE_FLOAT:
       key.kind = hist::histogram_key_kind::dbl;
       key.dbl = static_cast<double> (db_get_float (db_val));
-      return true;
+      break;
 
     case DB_TYPE_DOUBLE:
       key.kind = hist::histogram_key_kind::dbl;
@@ -1261,7 +1270,7 @@ histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histog
     case DB_TYPE_MONETARY:
       key.kind = hist::histogram_key_kind::dbl;
       key.dbl = db_get_monetary (db_val)->amount;
-      return true;
+      break;
 
     case DB_TYPE_NUMERIC:
       key.kind = hist::histogram_key_kind::dbl;
@@ -1352,6 +1361,14 @@ histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histog
     }
 
     default:
+      return false;
+    }
+
+  if (key.kind == hist::histogram_key_kind::dbl && std::isnan (key.dbl))
+    {
+      /* NaN has no place on the histogram's ordered axis: a probe with it interpolates to a NaN selectivity,
+       * which every caller -- a comparison, a range, NOT BETWEEN, an equality, a bind fingerprint -- would have to
+       * catch on its own. No key: the caller takes its estimate without a value. */
       return false;
     }
 
@@ -1528,7 +1545,9 @@ comp_parts (const hist::HistogramReader &r, const T &v, FracFn frac,
 	    {
 	      const T hi2 = r.bucket_hi<T> (1);
 	      const double q = frac (v, hi2, hi);
-	      f = (q >= 0.5) ? 0.0 : clamp01 (1.0 - q / (1.0 - q));
+	      /* a probe at -inf measures infinity against infinity (q is NaN): it is as far below as a value can be,
+	       * so it takes nothing from the bucket, like any q past one bucket-width */
+	      f = ! (q < 0.5) ? 0.0 : clamp01 (1.0 - q / (1.0 - q));
 	    }
 	  else
 	    {
@@ -2865,9 +2884,10 @@ histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity,
   const int nmcv1 = static_cast<int> (reader1.mcv_count ());
   const int nmcv2 = static_cast<int> (reader2.mcv_count ());
   /* per-side distinct count from the same blob the MCV masses came from, so the
-   * (nd - nmcv) and (nd - nmatches) denominators below can never go negative */
-  const double nd1 = static_cast<double> (reader1.nonmcv_distinct ()) + nmcv1;
-  const double nd2 = static_cast<double> (reader2.nonmcv_distinct ()) + nmcv2;
+   * (nd - nmcv) and (nd - nmatches) denominators below can never go negative. The non-MCV part is the one a
+   * join divides by (nonmcv_distinct_for_join ()): bucket NDVs scaled up to the column's NDV are left out */
+  const double nd1 = static_cast<double> (reader1.nonmcv_distinct_for_join ()) + nmcv1;
+  const double nd2 = static_cast<double> (reader2.nonmcv_distinct_for_join ()) + nmcv2;
 
   matchprodfreq = clamp01 (matchprodfreq);
   matchfreq1 = clamp01 (matchfreq1);
@@ -3733,6 +3753,79 @@ db_get_histogram_for_optimizer (MOP classop, const char *attr_name, DB_OBJECT **
   return NO_ERROR;
 }
 
+/*
+ * stats_count_histograms_of_class () - count the columns of a class that have a _db_histogram entry, with one lookup
+ *   return: error code
+ *   classop(in):
+ *   class_(in): the class structure of classop
+ *   attr_count(in): the number of columns to look up, from the head of class_->attributes
+ *   n_found(out): the number of columns that have an entry
+ *
+ * Note: a class whose statistics were never updated has no entry, and looking each column up with a request of
+ *   its own (db_get_histogram_for_optimizer ()) sends the server 1,000 requests for 1,000 columns to learn that
+ *   (CBRD-28113). When the count is not 0, the caller looks the columns up one by one as before.
+ */
+static int
+stats_count_histograms_of_class (MOP classop, SM_CLASS *class_, int attr_count, int *n_found)
+{
+  int error = NO_ERROR;
+  int au_save;
+  DB_OBJECT *histogram_class;
+  const char *search_attrs[2] = { "class_of", "key_attr" };
+  std::vector<DB_VALUE> values;
+  std::vector<const DB_VALUE *> value_ptrs;
+  std::vector<const char *> names;
+
+  *n_found = 0;
+
+  histogram_class = sm_find_class (CT_HISTOGRAM_NAME);
+  if (histogram_class == NULL)
+    {
+      error = ER_BO_MISSING_OR_INVALID_CATALOG;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      return error;
+    }
+
+  /* the vectors throw when memory runs out; the callers of this file take an error code */
+  try
+    {
+      for (SM_ATTRIBUTE *att = class_->attributes; att != NULL && (int) names.size () < attr_count;
+	   att = (SM_ATTRIBUTE *) att->header.next)
+	{
+	  names.push_back (att->header.name);
+	}
+      if (names.empty ())
+	{
+	  return NO_ERROR;
+	}
+
+      values.resize (names.size () * 2);
+      value_ptrs.resize (names.size () * 2);
+    }
+  catch (const std::bad_alloc &)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1,
+	      (size_t) attr_count * (sizeof (const char *) + 2 * (sizeof (DB_VALUE) + sizeof (const DB_VALUE *))));
+      return error;
+    }
+  for (size_t k = 0; k < names.size (); k++)
+    {
+      db_make_object (&values[2 * k], classop);
+      db_make_string (&values[2 * k + 1], names[k]);
+      value_ptrs[2 * k] = &values[2 * k];
+      value_ptrs[2 * k + 1] = &values[2 * k + 1];
+    }
+
+  /* internal catalog read; bypass user authorization as db_get_histogram () does (CBRD-26667) */
+  AU_SAVE_AND_DISABLE (au_save);
+  error = obj_count_catalog_keys (histogram_class, 2, search_attrs, value_ptrs.data (), (int) names.size (),
+				  n_found);
+  AU_RESTORE (au_save);
+
+  return error;
+}
+
 int
 stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
 {
@@ -3760,6 +3853,7 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
 
   hist->n_attrs = attr_count;
   hist->class_stats_time_stamp = STATS_CLASS_TIME_STAMP (class_->stats);
+  hist->from_catalog = true;
   if (attr_count == 0)
     {
       hist->histogram = NULL;
@@ -3802,6 +3896,8 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
     }
 
 
+  int n_entries = 0;
+
   int i = 0;
 
   if (hist == NULL || hist->histogram == NULL || hist->null_frequency == NULL
@@ -3810,13 +3906,33 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
       goto error_end;
     }
 
+  /* Statistics with a time stamp were written by UPDATE STATISTICS, which is what writes the histograms: look
+   * each column up as before. Under the time stamp 0 (a class never analyzed, or one analyzed while it was empty)
+   * the columns have no entry as a rule, so count them with one lookup first and skip the columns when there
+   * is none. Counting the first kind as well would add a lookup per column to the ones that follow. */
+  n_entries = -1;
+  if (STATS_CLASS_TIME_STAMP (class_->stats) == 0)
+    {
+      error = stats_count_histograms_of_class (classop, class_, attr_count, &n_entries);
+      if (error != NO_ERROR)
+	{
+	  goto error_end;
+	}
+    }
+  /* Only a cache that found no entry may stay under the time stamp 0 (sm_get_class_with_statistics ()). A class
+   * analyzed while it was empty keeps the histograms written before, and another session can drop or write them
+   * without changing the time stamp 0: a cache holding them is read again whenever the statistics are */
+  hist->from_catalog = (n_entries <= 0);
+
   for (att = class_->attributes; att != NULL && class_->attributes != NULL
        && i < attr_count; att = (SM_ATTRIBUTE *) att->header.next)
     {
       const char *attname = (char *) att->header.name;
       DB_VALUE *histogram_value = NULL;
       DB_VALUE null_frequency_value;
-      error = db_get_histogram_for_optimizer (classop, attname, &histogram_obj);
+      /* no column of the class has an entry: nothing to look up */
+      histogram_obj = NULL;
+      error = (n_entries != 0) ? db_get_histogram_for_optimizer (classop, attname, &histogram_obj) : NO_ERROR;
       if (error != NO_ERROR)
 	{
 	  /* do not read att: an aborted transaction has freed the class structure (CBRD-28653) */
@@ -4002,10 +4118,9 @@ bind_fp_mix (std::uint64_t h, std::uint64_t v)
 }
 
 /* mix every byte of a value's packed image into h; false when the value cannot be packed.
- * mht_valhash is not used: it is made for hash-table buckets and folds distinct values together
- * (every NUMERIC hashes to 0 because its buffer starts with zero bytes, FLOAT/DOUBLE/MONETARY are
- * truncated to integers), and two distinct values taken for the same would reuse the first
- * value's estimate or plan for good. */
+ *
+ * mht_valhash () is not used: its 32 bits suit hash table buckets, where a collision costs one comparison, while two
+ * distinct values hashed alike here would reuse the first value's estimate or plan from then on. */
 static bool
 bind_value_image_mix (std::uint64_t *h, DB_VALUE *v)
 {
@@ -4337,6 +4452,68 @@ histogram_stmt_has_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement)
   return ctx.found;
 }
 
+/* a (column op ?) predicate the fingerprint prices (bind_term_walk ()) whose column has a histogram */
+static PT_NODE *
+hv_histogram_pred_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+{
+  hv_pred_ctx *ctx = (hv_pred_ctx *) arg;
+  PT_NODE *name = NULL;
+  hist::HistogramReader reader;
+
+  if ((histogram_split_hv_range (parser, node, &name) || histogram_split_hv_predicate (parser, node, &name, NULL, NULL))
+      && histogram_init_reader_from_lhs (name, reader))
+    {
+      ctx->found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * histogram_stmt_has_histogram_hv_predicate () - CBRD-28656: does a histogram price one of the statement's host
+ *   variable predicates?
+ *
+ * The question the first fingerprint of a plan made without values answers with the values (bind_term_vector ()),
+ * asked before there are values: the predicates are the same ones, and a column has a histogram or not whatever
+ * the value is. A value the histogram cannot price (a NULL, a type its keys do not hold) is the one case the two
+ * differ in, and the caller must not depend on them agreeing.
+ * The statistics are checked as a fingerprint checks them (bind_refresh_histograms ()): the statement was not
+ * compiled, so nothing else has brought the class cache up to date.
+ */
+bool
+histogram_stmt_has_histogram_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement)
+{
+  hv_pred_ctx ctx;
+  bind_refresh_ctx refresh;
+
+  ctx.found = false;
+  bind_refresh_last_aborted = false;
+  if (parser == NULL || statement == NULL || parser->host_var_count <= 0)
+    {
+      return false;
+    }
+
+  bind_refresh_histograms (parser, statement, refresh, NULL);
+  bind_refresh_last_aborted = refresh.aborted;
+  if (refresh.aborted)
+    {
+      /* the error of the abort is left set for the caller's statement to fail with */
+      return false;
+    }
+
+  bind_fp_active_parser = parser;
+  bind_fp_active_statement = statement;
+  bind_fp_active_refresh = &refresh;
+
+  (void) parser_walk_tree (parser, statement, hv_histogram_pred_walk, &ctx, NULL, NULL);
+
+  bind_fp_active_parser = NULL;
+  bind_fp_active_statement = NULL;
+  bind_fp_active_refresh = NULL;
+
+  return ctx.found;
+}
+
 /*===========================================================================*/
 /* bind-value plans: per-predicate fingerprint, the hint check, target selection */
 
@@ -4450,36 +4627,20 @@ bind_term_key (PT_NODE *name, int op, DB_VALUE *v1, DB_VALUE *v2)
 /* value behind a comparison operand: a bound host variable, or a constant the rewriter left in
  * place. Auto-parameterized literals arrive as host variables too and are resolved here -- for
  * a range term they are part of the term's selectivity even though they are not what makes the
- * term value-dependent (that test stays histogram_is_user_host_var). */
+ * term value-dependent (that test stays histogram_is_user_host_var).
+ * The optimizer prices these operands with the same function (qo_operand_value), so the
+ * cardinality this walk derives tracks the one the plan was costed with -- a cast of a constant
+ * included. It computes that cast without raising a parser error (pt_value_to_db could, on a
+ * tree that is only being measured, and the statement itself would fail). The caller clears
+ * buf with db_value_clear () when done with the value. */
 static DB_VALUE *
-bind_card_arg_value (PARSER_CONTEXT *parser, PT_NODE *arg)
+bind_card_arg_value (PARSER_CONTEXT *parser, PT_NODE *arg, PT_NODE *column, DB_VALUE *buf)
 {
   if (arg == NULL)
     {
       return NULL;
     }
-
-  /* same classification the optimizer prices these bounds with (qo_between_range_arg_value), so
-   * the cardinality this walk derives tracks the one the plan was costed with. Materializing a
-   * value here instead (pt_value_to_db) could raise a parser error on a tree that is only being
-   * measured, which would surface as a failure of the statement itself. */
-  switch (qo_classify (arg))
-    {
-    case PC_HOST_VAR:
-    {
-      int idx = arg->info.host_var.index;
-
-      if (parser->host_variables == NULL || idx < 0 || idx >= parser->host_var_count + parser->auto_param_count)
-	{
-	  return NULL;
-	}
-      return &parser->host_variables[idx];
-    }
-    case PC_CONST:
-      return &arg->info.value.db_value;
-    default:
-      return NULL;
-    }
+  return qo_operand_value (parser, arg, column, buf);
 }
 
 /* does a (column RANGE {...}) term move with the bound values? A property of the statement. */
@@ -4510,15 +4671,22 @@ bind_range_key (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *name)
   for (range_node = node->info.expr.arg2; range_node != NULL; range_node = range_node->or_next)
     {
       DB_VALUE *v1, *v2;
+      DB_VALUE b1, b2;
+      bool mixed;
 
       if (range_node->node_type != PT_EXPR)
 	{
 	  return 0;
 	}
-      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1);
-      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2);
+      db_make_null (&b1);
+      db_make_null (&b2);
+      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1, name, &b1);
+      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2, name, &b2);
       h = bind_fp_mix (h, (std::uint64_t) range_node->info.expr.op);
-      if ((v1 != NULL && !bind_value_image_mix (&h, v1)) || (v2 != NULL && !bind_value_image_mix (&h, v2)))
+      mixed = (v1 == NULL || bind_value_image_mix (&h, v1)) && (v2 == NULL || bind_value_image_mix (&h, v2));
+      db_value_clear (&b1);
+      db_value_clear (&b2);
+      if (!mixed)
 	{
 	  return 0;
 	}
@@ -4558,10 +4726,13 @@ bind_card_range_selectivity (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *nam
   for (range_node = node->info.expr.arg2; range_node != NULL && priced; range_node = range_node->or_next)
     {
       DB_VALUE *v1, *v2;
+      DB_VALUE b1, b2;
       double item_sel = 0.0;
 
-      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1);
-      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2);
+      db_make_null (&b1);
+      db_make_null (&b2);
+      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1, name, &b1);
+      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2, name, &b2);
       if (v1 == NULL)
 	{
 	  priced = false;
@@ -4582,6 +4753,8 @@ bind_card_range_selectivity (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *nam
 	{
 	  priced = qo_between_range_histogram_selectivity (name, range_node->info.expr.op, v1, v2, &item_sel);
 	}
+      db_value_clear (&b1);
+      db_value_clear (&b2);
       total += item_sel;
     }
 
@@ -4633,7 +4806,10 @@ bind_term_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_
     }
 
   {
-    DB_VALUE *val = bind_card_arg_value (parser, hv);
+    /* hv is a host variable (histogram_split_hv_predicate): with no column, nothing is computed into the buffer */
+    DB_VALUE unused;
+    db_make_null (&unused);
+    DB_VALUE *val = bind_card_arg_value (parser, hv, NULL, &unused);
 
     if (val == NULL)
       {

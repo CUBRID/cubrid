@@ -95,8 +95,12 @@ do not provide that transaction protocol. At server commit, `LOB_PERMANENT_DELET
 `LOG_COMMIT_WITH_POSTPONE`, and vacuum deletes the file once that record is on disk and no snapshot sees the old row;
 standalone deletes it once the commit is on disk. Vacuum deletes both kinds with `es_delete_file_if_exists()`: a DDL
 that dropped the LOB directory of the class meanwhile, or a restart that runs the delete again, already removed the
-file. A `LOB_TRANSIENT_DELETED` entry undone by a savepoint rollback is forgotten without a delete.
-Preserve the locator states and rollback name restoration in
+file. A savepoint or statement rollback forgets a `LOB_TRANSIENT_DELETED` entry made after the savepoint without
+deleting the file, because the rollback restores the row that refers to it. When a row binds such a locator again
+after a savepoint, the entry keeps the deletion as its bottom state, so that a rollback to that savepoint brings back
+the deletion and a whole rollback keeps the file. Deleting it again keeps `LOB_TRANSIENT_DELETED`, so that no later
+binding renames a file that a restored row refers to. Preserve the locator states, this rule, and rollback name
+restoration in
 `tx_lob_locator_clear()` in [transaction_transient.cpp](../../transaction/transaction_transient.cpp), which decides
 which entry is deleted when. The postpone is logged (`vacuum_log_es_delete_postpone()`) and run
 (`vacuum_rv_es_delete_on_postpone()`, including the standalone delete) in [vacuum.c](../../query/vacuum.c), which also

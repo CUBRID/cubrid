@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -344,6 +343,11 @@ namespace memoize
 	{
 	  collect (node->outptr_list->valptrp);
 	}
+      if (node->ordby_post_outptr_list != nullptr)
+	{
+	  /* CBRD-28839: the output items evaluated after the sort */
+	  collect (node->ordby_post_outptr_list->valptrp);
+	}
       if (node->type == BUILDVALUE_PROC)
 	{
 	  for (AGGREGATE_TYPE *agg = node->proc.buildvalue.agg_list; agg != nullptr; agg = agg->next)
@@ -461,11 +465,10 @@ namespace memoize
 
   size_t key::hash::operator() (const key *k) const
   {
-    size_t hash = 0;
-    for (DB_VALUE dbval : k->m_values)
+    UINT64 hash = 0;
+    for (const DB_VALUE &dbval : k->m_values)
       {
-	hash = ROTL32 (hash, 13);
-	hash ^= mht_get_hash_number (UINT_MAX, &dbval);
+	hash = mht_combinehash64 (hash, mht_valhash64 (&dbval));
       }
     return hash;
   }
@@ -473,10 +476,13 @@ namespace memoize
   bool key::equal::operator() (const key *k1, const key *k2) const
   {
     size_t sz = k1->m_values.size();
-    assert (sz == k2->m_values.size() && sz == m_domains->size ());
+    assert (sz == k2->m_values.size());
+
+    /* CBRD-28060: values a comparison finds equal can give different results ('A' and 'a', 1.0 and 1.00), so a
+     * cached result serves only identical values (domain_key_values_identical ()) */
     for (size_t i = 0; i < sz; i++)
       {
-	if (!domain_key_values_equal ((*m_domains)[i], &k1->m_values[i], &k2->m_values[i]))
+	if (!domain_key_values_identical (&k1->m_values[i], &k2->m_values[i]))
 	  {
 	    return false;
 	  }
@@ -531,7 +537,6 @@ namespace memoize
     const SQ_KEY *memoize_key = xasl->memoize_key;
     int key_cnt, value_cnt;
     std::vector<DB_VALUE *> key_ptr_src;
-    std::vector<const TP_DOMAIN *> key_domains;
 
     /* the key and the reuse check were decided at XASL generation (CBRD-27993); an inner without a key, or whose
      * terms a reuse must not replay, is not memoized. An empty key (the inner reads no outer value) is one key. */
@@ -545,7 +550,6 @@ namespace memoize
     for (int i = 0; i < key_cnt; i++)
       {
 	key_ptr_src.push_back (memoize_key->dbv_array[i]);
-	key_domains.push_back (memoize_key->domains[i]);
       }
 
     if (value_cnt == 0 && !match_only)
@@ -560,7 +564,7 @@ namespace memoize
 	return NULL;
       }
     storage_p = placement_new (storage_p, thread_p, max_storage_size, key_cnt, value_cnt, val_list, match_only);
-    storage_p->init (key_ptr_src, key_domains);
+    storage_p->init (key_ptr_src);
     storage_p->m_null_ends = null_ends_scan (xasl);
 
     return storage_p;
@@ -583,8 +587,7 @@ namespace memoize
     , m_hash_sz (0)
     , m_last_key (nullptr)
     , m_keyptr_src ()
-    , m_key_domains ()
-    , m_key_value_map (0, key::hash (), key::equal {&m_key_domains})
+    , m_key_value_map (0, key::hash (), key::equal ())
     , m_current_value_list ()
     , disabled (false)
     , insert_stopped (false)
@@ -623,7 +626,6 @@ namespace memoize
 
     m_keyptr_src.clear();
     m_key_value_map.clear();
-    m_key_domains.clear();
     db_change_private_heap (thread_get_thread_entry_info(), heap_id);
   }
 
@@ -641,13 +643,12 @@ namespace memoize
     TSC_ADD_TIMEVAL (m_elapsed_time, tv_diff);
   }
 
-  void storage::init (std::vector<DB_VALUE *> &arg_key_ptr_src, std::vector<const TP_DOMAIN *> &key_domains)
+  void storage::init (std::vector<DB_VALUE *> &arg_key_ptr_src)
   {
     for (auto &dbval : arg_key_ptr_src)
       {
 	m_keyptr_src.push_back (dbval);
       }
-    m_key_domains = key_domains;
   }
 
   result_code storage::get ()
@@ -1120,6 +1121,16 @@ extern "C"
 	free (xasl->memoize_storage);
 	xasl->memoize_storage = nullptr;
       }
+  }
+
+  /* what the trace shows of a storage */
+  void memoize_get_stats (const memoize::storage *storage_p, MEMOIZE_STATS *stats)
+  {
+    stats->elapsed_time = storage_p->m_elapsed_time;
+    stats->hit = storage_p->hit;
+    stats->miss = storage_p->miss;
+    stats->size = storage_p->get_current_size ();
+    stats->disabled = storage_p->is_disabled ();
   }
 
   int memoize_get (THREAD_ENTRY *thread_p, xasl_node *xasl, bool *success, bool *is_ended)

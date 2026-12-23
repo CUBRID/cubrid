@@ -261,7 +261,7 @@ es_rename_path (const char *src, char *tgt, char *metaname)
  *
  * return: return code of file open
  * path(in): file path for open, relative or absolute
- *           if relative, (lob_base_path) + path will be opened
+ *           if relative, (lobfile_base_path) + path will be opened
  */
 
 static int
@@ -309,7 +309,7 @@ es_abs_open (const char *path, int flags, mode_t mode)
  *
  * return: return code, 0: already absolute path
  * path(in): file path for open, relative or absolute
- *           if relative, (lob_base_path) + path will be opened
+ *           if relative, (lobfile_base_path) + path will be opened
  */
 static int
 es_make_abs_path (char *dst, const char *src)
@@ -340,6 +340,10 @@ es_posix_init (const char *base_path)
   int ret;
   struct stat sbuf;
 
+  /* set base dir, even if it cannot be opened now: a LOB file made under it then fails with its path (CBRD-28899),
+   * not under the root directory with an empty base dir */
+  strlcpy (es_base_dir, base_path, PATH_MAX);
+
   ret = stat (base_path, &sbuf);
   if (ret != 0 || !S_ISDIR (sbuf.st_mode))
     {
@@ -348,8 +352,6 @@ es_posix_init (const char *base_path)
       return ER_ES_GENERAL;
     }
 
-  /* set base dir */
-  strlcpy (es_base_dir, base_path, PATH_MAX);
   return NO_ERROR;
 #else /* SA_MODE || SERVER_MODE */
   return NO_ERROR;
@@ -454,7 +456,8 @@ xes_posix_write_file (const char *path, const void *buf, size_t count, off_t off
       abs_path = path_buf;
     }
 
-  es_log ("xes_posix_write_file(%s, count %d offset %ld)\n", abs_path, count, offset);
+  es_log ("xes_posix_write_file(%s, count %llu offset %lld)\n", abs_path,
+	  (unsigned long long) count, (long long) offset);
 
   /*
    * TODO: This block of codes prevents partial update or writing at advanced
@@ -535,7 +538,7 @@ xes_posix_read_file (const char *path, void *buf, size_t count, off_t offset)
   ssize_t nbytes;
   size_t total = 0;
 
-  es_log ("xes_posix_read_file(%s, count %d offset %ld)\n", path, count, offset);
+  es_log ("xes_posix_read_file(%s, count %llu offset %lld)\n", path, (unsigned long long) count, (long long) offset);
 
 #if defined (WINDOWS)
   fd = es_abs_open (path, O_RDONLY | O_BINARY);
@@ -889,8 +892,13 @@ xes_posix_rename_file (const char *src_path, const char *metaname, char *new_pat
   es_log ("xes_posix_rename_file(%s, %s): %s\n", src_path, metaname, new_path);
 
   ret = es_os_rename_file_abs (src_path, new_path);
+  if (ret < 0)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", src_path);
+      return ER_ES_GENERAL;
+    }
 
-  return (ret < 0) ? ER_ES_GENERAL : NO_ERROR;
+  return NO_ERROR;
 }
 
 /*
@@ -1042,7 +1050,7 @@ es_local_read_file (const char *path, void *buf, size_t count, off_t offset)
   ssize_t nbytes;
   size_t total = 0;
 
-  es_log ("es_local_read_file(%s, count %d offset %ld)\n", path, count, offset);
+  es_log ("es_local_read_file(%s, count %llu offset %lld)\n", path, (unsigned long long) count, (long long) offset);
 
 #if defined (WINDOWS)
   fd = open (path, O_RDONLY | O_BINARY);
