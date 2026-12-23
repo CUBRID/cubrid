@@ -7884,10 +7884,11 @@ classobj_build_attribute_name_index (SM_ATTRIBUTE * list, int count)
       return NULL;
     }
 
-  for (att = list, i = 0; att != NULL; att = (SM_ATTRIBUTE *) att->header.next, i++)
+  for (att = list, i = 0; att != NULL && i < count; att = (SM_ATTRIBUTE *) att->header.next, i++)
     {
       index[i] = att;
     }
+  assert (att == NULL && i == count);
 
   qsort (index, count, sizeof (SM_ATTRIBUTE *), classobj_attribute_name_cmp);
 
