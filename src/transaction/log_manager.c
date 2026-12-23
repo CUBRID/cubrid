@@ -5365,6 +5365,12 @@ log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA 
   node = prior_lsa_alloc_and_copy_data (thread_p, iscommitted, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
   if (node == NULL)
     {
+      if (iscommitted == LOG_ABORT)
+	{
+	  /* its changes are undone and the undo is logged: a restart that finds no end record has nothing left to undo */
+	  LSA_COPY (eot_lsa, &tdes->tail_lsa);
+	  return;
+	}
       /* a commit has its chunk (log_reserve_commit_records ()) unless it was prepared; restart ends the transaction */
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "cannot prepare the end record of a transaction");
       return;

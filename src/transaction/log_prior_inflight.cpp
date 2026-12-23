@@ -434,7 +434,8 @@ log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need)
 
 	  if (chunk == NULL)
 	    {
-	      log_prior_release_reserve (thread_p, false);
+	      /* one stays: the transaction rolls back now and writes its abort record last */
+	      log_prior_release_reserve (thread_p, true);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
 	      return false;
 	    }
@@ -448,13 +449,25 @@ log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need)
 void
 log_prior_release_reserve (THREAD_ENTRY *thread_p, bool keep_one)
 {
-  log_prior_chunk *kept = thread_p->log_chunk_reserve;
+  log_prior_chunk *kept = NULL;
 
-  if (keep_one && kept != NULL && kept->next == NULL && kept->size_class == 0)
+  if (keep_one)
     {
-      return;
+      log_prior_chunk **link = &thread_p->log_chunk_reserve;
+
+      while (*link != NULL && (*link)->size_class != 0)
+	{
+	  link = & (*link)->next;
+	}
+      kept = *link;
+      if (kept != NULL)
+	{
+	  *link = kept->next;
+	  kept->next = NULL;
+	}
     }
   log_prior_chunk_list_free (thread_p->log_chunk_reserve);
+  thread_p->log_chunk_reserve = kept;
 }
 
 char *
