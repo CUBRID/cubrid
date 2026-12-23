@@ -448,6 +448,16 @@ net_arg_get_size (int *size, void *arg)
   *size = ntohl (tmp_i);
 }
 
+/* a size of 0 is an empty value for BIT and BIT VARYING, and a NULL for any other type */
+bool
+net_arg_is_null (char u_type, void *arg)
+{
+  int size;
+
+  net_arg_get_size (&size, arg);
+  return size < 0 || (size == 0 && u_type != CCI_U_TYPE_BIT && u_type != CCI_U_TYPE_VARBIT);
+}
+
 void
 net_arg_get_bigint (DB_BIGINT * value, void *arg)
 {

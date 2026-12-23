@@ -428,7 +428,8 @@ net_decode_str (char *msg, int msg_size, char *func_code, void ***ret_argv)
       remain_size -= 4;
       cur_p += 4;
 
-      if (remain_size < i_val)
+      /* the size of a NULL value is -1, and no byte follows it */
+      if (i_val < -1 || remain_size < i_val)
 	{
 	  FREE_MEM (argv);
 	  return CAS_ER_COMMUNICATION;
@@ -441,8 +442,11 @@ net_decode_str (char *msg, int msg_size, char *func_code, void ***ret_argv)
 
       argv[argc - 1] = argp;
 
-      cur_p += i_val;
-      remain_size -= i_val;
+      if (i_val > 0)
+	{
+	  cur_p += i_val;
+	  remain_size -= i_val;
+	}
     }
 
   *ret_argv = argv;

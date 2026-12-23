@@ -5388,7 +5388,7 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
     }
 
   net_arg_get_size (&data_size, net_value);
-  if (data_size <= 0)
+  if (net_arg_is_null (type, net_value))
     {
       /* a V13 driver binds a NULL with the type it declared: a NULL of the type the same type's value takes */
       null_type = typed_null && DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (net_buf->client_version, PROTOCOL_V13)
@@ -5520,6 +5520,11 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	char *value;
 	int val_size;
 	net_arg_get_str (&value, &val_size, net_value);
+	if (value == NULL)
+	  {
+	    /* an empty bit string: db_make_bit () decides NULL by the pointer, not by the size */
+	    value = (char *) "";
+	  }
 	err_code = db_make_bit (&db_val, val_size * 8, value, val_size * 8);
       }
       break;
