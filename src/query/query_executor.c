@@ -666,8 +666,7 @@ static int qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 static int qexec_gby_skip_open (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, bool partial);
 static bool qexec_covered_visit_allowed (XASL_NODE * xasl, AGGREGATE_TYPE * agg_list);
 static bool qexec_covered_scan_visitable (ACCESS_SPEC_TYPE * spec);
-static XASL_NODE *qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl,
-					    bool mvcc_select_lock_needed);
+static XASL_NODE *qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl);
 static int qexec_covered_visit (THREAD_ENTRY * thread_p, void *arg, bool key_start, bool * stop);
 static void qexec_gby_skip_attach (XASL_NODE * xasl);
 static bool qexec_gby_skip_can_visit (XASL_NODE * xasl);
@@ -813,8 +812,8 @@ static int qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PRO
 					     HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state);
 static int qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
-static int qexec_execute_increment (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid,
-				    const HFID * class_hfid, ATTR_ID attrid, int n_increment, int pruning_type);
+static int qexec_execute_increment (THREAD_ENTRY * thread_p, OID * oid, OID * class_oid, HFID * class_hfid,
+				    ATTR_ID attrid, int n_increment, int pruning_type);
 static int qexec_execute_selupd_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 				      bool * release_locks);
 static int qexec_execute_selupd_list_find_class (THREAD_ENTRY * thread_p, XASL_NODE * xasl, VAL_DESCR * vd, OID * oid,
@@ -2351,6 +2350,15 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 		}
 	    }
 	  memset (&p->s_id.scan_stats, 0, sizeof (SCAN_STATS));
+	  if (p->s_id.type == S_HEAP_SCAN)
+	    {
+	      /* opening the scan resets it too, but a scan that only parallel workers ran is not opened here */
+	      p->s_id.s.hsid.batch_why_not = NULL;
+	    }
+	  if (p->px_expr_compile_dump != NULL)
+	    {
+	      free_and_init (p->px_expr_compile_dump);
+	    }
 
 	  /* partition_stats points into parts, which is freed here or was freed on an open error; a cached
 	   * XASL clone keeps the spec, and the next trace-on scan would write through the stale pointer */
@@ -3229,9 +3237,10 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 		  pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.non_recursive_part, is_final, false);
 		}
 	    }
-	  else if (xasl->proc.cte.non_recursive_part->status != XASL_INITIALIZED)
+	  else
 	    {
-	      /* non_recursive_part not cleared yet. Set flag to clear the values allocated at unpacking. */
+	      /* whatever its status: a subquery job leaves the part XASL_INITIALIZED with its pruned partitions and trace,
+	       * and a parallel scan worker adds the trace of its clone to a part that never ran here */
 	      pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.non_recursive_part, is_final, false);
 	    }
 	}
@@ -3251,9 +3260,8 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 		  pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.recursive_part, is_final, false);
 		}
 	    }
-	  else if (xasl->proc.cte.recursive_part->status != XASL_INITIALIZED)
+	  else
 	    {
-	      /* recursive_part not cleared yet. Set flag to clear the values allocated at unpacking. */
 	      pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.recursive_part, is_final, false);
 	    }
 	}
@@ -3398,6 +3406,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
       memset (&xasl->groupby_stats, 0, sizeof (GROUPBY_STATS));
       memset (&xasl->xasl_stats, 0, sizeof (XASL_STATS));
       memset (&xasl->func_stats, 0, sizeof (FUNC_STATS));
+      memset (&xasl->memoize_stats, 0, sizeof (MEMOIZE_STATS));
       if (xasl->type == HASHBUILD_PROC)
 	{
 	  hjoin_build_stats_reset (&xasl->proc.hashbuild.stats);
@@ -9243,10 +9252,10 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
   if (list_id->tuple_cnt == 0 && spill == NULL)
     {
       /* no row left to sort (no first rows kept, none passed the table): the partial entries are the groups and
-       * nothing is merged, but the trace reports their estimate as when rows are left */
-      if (thread_is_on_trace (thread_p) && !ctx->key_sketch_partial && ctx->state != HS_REJECT_ALL)
+       * nothing is merged */
+      if (thread_is_on_trace (thread_p))
 	{
-	  xasl->groupby_stats.groupby_hash_groups = (INT64) qdata_key_sketch_estimate (ctx->key_sketch);
+	  xasl->groupby_stats.groupby_hash_merge_skip = "no leftovers";
 	}
       return NO_ERROR;
     }
@@ -9270,10 +9279,6 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
   else
     {
       groups = qdata_key_sketch_estimate (ctx->key_sketch);
-    }
-  if (thread_is_on_trace (thread_p))
-    {
-      xasl->groupby_stats.groupby_hash_groups = (INT64) groups;
     }
   /* the entries the lists hold, and the unsorted rows' size (a spill's lists with them) */
   n_entries = list_id->tuple_cnt + partials->tuple_cnt;
@@ -9319,6 +9324,12 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
 
       if (!qexec_gby_px_reader_make (thread_p, gbstate, &probe, &why))
 	{
+	  if (thread_is_on_trace (thread_p))
+	    {
+	      /* the workers cannot read these lists, so the sort keeps them and the workers: the reason the case
+	       * below gives when the merge would run on the leader alone */
+	      xasl->groupby_stats.groupby_hash_merge_skip = "the sort takes workers";
+	    }
 	  return NO_ERROR;
 	}
       qexec_gby_px_reader_free (thread_p, &probe);
@@ -9332,12 +9343,21 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
     {
       /* the merge would run on the leader alone, where the sort of these lists takes workers: the sort keeps them
        * (a merge that has workers of its own goes on below) */
+      if (thread_is_on_trace (thread_p))
+	{
+	  /* the trace says what the estimate decided, not the estimate itself */
+	  xasl->groupby_stats.groupby_hash_merge_skip = "the sort takes workers";
+	}
       return NO_ERROR;
     }
   if (groups * (parallel ? QEXEC_GBY_MERGE_MIN_FOLD_PX : QEXEC_GBY_MERGE_MIN_FOLD)
       > (double) (list_id->tuple_cnt + partials->tuple_cnt))
     {
       /* the lists fold little: the sort runs in parallel, where a table would build every group one by one */
+      if (thread_is_on_trace (thread_p))
+	{
+	  xasl->groupby_stats.groupby_hash_merge_skip = "the groups fold little";
+	}
       return NO_ERROR;
     }
 
@@ -12171,8 +12191,10 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
     }
 
   /* Whether these row locks are the statement's (a DML target or a click counter's scan), not SELECT ... FOR UPDATE's.
-   * The fact sits on the top node only, so the caller passes it in; the opener decides per class whether they end. */
-  upddel_target_scan = (mvcc_select_lock_needed && stmt_scoped_locks);
+   * The fact sits on the top node only, so the caller passes it in; the opener decides per class whether they end.
+   * A click counter (force_select_lock) locks every spec, and those FOR UPDATE names stay locked to commit. */
+  upddel_target_scan = (mvcc_select_lock_needed && stmt_scoped_locks
+			&& !(force_select_lock && ACCESS_SPEC_IS_FLAGED (curr_spec, ACCESS_SPEC_FLAG_FOR_UPDATE)));
 
   /* Finalize cached-scan activation once per open, before dispatching on access method. The
    * driving-scan gate is assigned next to fixed_scan in qexec_execute_mainblock_internal ();
@@ -17517,6 +17539,18 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 	      HEAP_SCAN_ID *hsidp = &spec->s_id.s.hsid;
 	      const FILE_FTAB_COLLECTOR *page_list;
 	      int num_data_pages;
+	      /* the batch plan's shape for the trace's plan section, kept past the reopen: scan_open_heap_scan () clears
+	       * it, and a partition that builds no plan -- or the root class reopened at the end -- would otherwise
+	       * leave the plan section a shape of none beside the pages the partitions took (scan_stats sums them) */
+	      SCAN_BATCH_SHAPE batch_shape;
+	      bool keep_shape = (thread_is_on_trace (thread_p) && spec->s_id.type == S_HEAP_SCAN
+				 && hsidp->batch_shape.built);
+
+	      memset (&batch_shape, 0, sizeof (batch_shape));
+	      if (keep_shape)
+		{
+		  batch_shape = hsidp->batch_shape;
+		}
 
 	      /* clear caches */
 	      if (hsidp->caches_inited)
@@ -17597,6 +17631,11 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 		}
 #endif /* SERVER_MODE && !WINDOWS */
 
+	      if (keep_shape && spec->s_id.type == S_HEAP_SCAN && !hsidp->batch_shape.built)
+		{
+		  /* a later partition that builds a plan replaces it when its scan ends (scan_batch_park ()) */
+		  hsidp->batch_shape = batch_shape;
+		}
 	      break;
 	    }			/* case ACCESS_METHOD_SEQUENTIAL */
 
@@ -19167,7 +19206,7 @@ qexec_batch_gby_map_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr
   char *mem;
   size_t size;
 
-  *why_not = "the hash GROUP BY no longer takes rows";
+  *why_not = "hash GROUP BY not accepting rows";
   if (proc->agg_hash_context == NULL || proc->agg_hash_context->state != HS_ACCEPT_ALL || outptr == NULL)
     {
       return NULL;
@@ -19180,7 +19219,7 @@ qexec_batch_gby_map_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr
     {
       n_keys++;
     }
-  *why_not = "a GROUP BY without aggregates";
+  *why_not = "GROUP BY without aggregates";
   if (n_aggs == 0 || n_keys == 0)
     {
       return NULL;
@@ -19237,7 +19276,7 @@ qexec_batch_gby_map_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr
 	  {
 	    continue;
 	  }
-	*why_not = "an aggregate operand that is not a column of the scan's tuple";
+	*why_not = "aggregate operand not a tuple column";
 	if (agg->operands == NULL)
 	  {
 	    goto no_map;
@@ -19256,7 +19295,7 @@ qexec_batch_gby_map_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr
 	  }
 	if (c == n_cols)
 	  {
-	    *why_not = "an aggregate operand in a hidden column";
+	    *why_not = "aggregate operand in hidden column";
 	    goto no_map;	/* a hidden column's value, or one the batch does not see */
 	  }
 	if (prog != NULL && outptr->eval_prog_idx != NULL && outptr->eval_prog_idx[col_idx[c]] >= 0)
@@ -19269,7 +19308,7 @@ qexec_batch_gby_map_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr
 	  }
 	else
 	  {
-	    *why_not = "an aggregate operand the projection computes without a program";
+	    *why_not = "aggregate operand without program";
 	    goto no_map;
 	  }
 	/* the column's compiled domain: the projection writes the value it produces, uncast (CBRD-27583) */
@@ -19281,7 +19320,7 @@ qexec_batch_gby_map_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr
 
 	if (pos < 0 || pos >= n_cols || col[pos]->type != TYPE_CONSTANT)
 	  {
-	    *why_not = "a GROUP BY key that is not a plain column of the tuple";
+	    *why_not = "GROUP BY key not a plain column";
 	    goto no_map;
 	  }
 	key_slot[k] = col[pos]->value.dbvalptr;
@@ -25893,17 +25932,16 @@ exit_on_error:
 /*
  * qexec_execute_increment () -
  *   return:
- *   oid(in)    :
- *   class_oid(in)      :
- *   class_hfid(in)     :
+ *   oid(in/out)    : the row; where it is now, when the increment moved it to another partition
+ *   class_oid(in/out)  : its class
+ *   class_hfid(in/out) :
  *   attrid(in) :
  *   n_increment(in)    :
  *   pruning_type(in)	:
- *   lock_policy(in)	: where the row lock is taken and how long it is kept
  */
 static int
-qexec_execute_increment (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid, const HFID * class_hfid,
-			 ATTR_ID attrid, int n_increment, int pruning_type)
+qexec_execute_increment (THREAD_ENTRY * thread_p, OID * oid, OID * class_oid, HFID * class_hfid, ATTR_ID attrid,
+			 int n_increment, int pruning_type)
 {
   HEAP_CACHE_ATTRINFO attr_info;
   int attr_info_inited = 0;
@@ -25970,6 +26008,21 @@ qexec_execute_increment (THREAD_ENTRY * thread_p, const OID * oid, const OID * c
 	{
 	  error = ER_FAILED;
 	  goto wrapup;
+	}
+      else if (!OID_EQ (&copy_oid, oid))
+	{
+	  /* The row moved to another partition.  A lock held to commit (FOR UPDATE) follows it before the increment
+	   * commits on its own: nothing else keeps other writers off the new row. */
+	  bool keep_lock = lock_row_lock_outlives_statement (thread_p, oid, class_oid);
+
+	  COPY_OID (oid, &copy_oid);
+	  if (heap_get_class_oid (thread_p, oid, class_oid) != S_SUCCESS
+	      || heap_get_class_hfid (thread_p, class_oid, class_hfid, NULL) != NO_ERROR
+	      || (keep_lock && lock_object (thread_p, oid, class_oid, X_LOCK, LK_UNCOND_LOCK) != LK_GRANTED))
+	    {
+	      error = ER_FAILED;
+	      goto wrapup;
+	    }
 	}
     }
 
@@ -26381,12 +26434,26 @@ qexec_execute_selupd_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE
 	      // skip this increment
 	      continue;
 	    }
-	  const incr_info & crt_incr_info = all_incr_info[incr_info_index++];
+	  incr_info & crt_incr_info = all_incr_info[incr_info_index++];
+	  const OID old_oid = crt_incr_info.m_oid;
 	  if (qexec_execute_increment (thread_p, &crt_incr_info.m_oid, &crt_incr_info.m_class_oid,
 				       &crt_incr_info.m_class_hfid, crt_incr_info.m_attrid, crt_incr_info.m_n_increment,
 				       crt_incr_info.m_ptype) != NO_ERROR)
 	    {
 	      goto exit_on_error;
+	    }
+	  if (!OID_EQ (&old_oid, &crt_incr_info.m_oid))
+	    {
+	      /* the row's other increments follow it: one on the deleted old version would bring that back to life */
+	      for (size_t i = incr_info_index; i < all_incr_info.size (); i++)
+		{
+		  if (OID_EQ (&all_incr_info[i].m_oid, &old_oid))
+		    {
+		      COPY_OID (&all_incr_info[i].m_oid, &crt_incr_info.m_oid);
+		      COPY_OID (&all_incr_info[i].m_class_oid, &crt_incr_info.m_class_oid);
+		      HFID_COPY (&all_incr_info[i].m_class_hfid, &crt_incr_info.m_class_hfid);
+		    }
+		}
 	    }
 	}
     }
@@ -28645,7 +28712,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	    {
 	      qexec_gby_skip_attach (xasl);
 	    }
-	  else if ((xptr = qexec_covered_visit_scan (xasl, fixed_scan_xasl, mvcc_select_lock_needed)) != NULL)
+	  else if ((xptr = qexec_covered_visit_scan (xasl, fixed_scan_xasl)) != NULL)
 	    {
 	      /* the innermost scan hands each selected key to the block; a scan opened again without the visit (the
 	       * next partition) delivers its rows as usual */
@@ -31201,14 +31268,22 @@ qexec_execute_cte (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_
   /* first the non recursive part from the CTE shall be executed */
   if (IS_XASL_INITIAL_STATUS (non_recursive_part->status))
     {
-      if (non_recursive_part->sub_xasl_id == NULL
-	  || (qexec_execute_subquery_for_result_cache (thread_p, non_recursive_part, xasl_state) != NO_ERROR))
+      int error;
+
+      /* without a cached result for this snapshot, the result cache function runs the part itself (CBRD-29020) */
+      if (non_recursive_part->sub_xasl_id != NULL)
 	{
-	  if (qexec_execute_mainblock (thread_p, non_recursive_part, xasl_state, NULL) != NO_ERROR)
-	    {
-	      qexec_failure_line (__LINE__, xasl_state);
-	      GOTO_EXIT_ON_ERROR;
-	    }
+	  error = qexec_execute_subquery_for_result_cache (thread_p, non_recursive_part, xasl_state);
+	}
+      else
+	{
+	  error = qexec_execute_mainblock (thread_p, non_recursive_part, xasl_state, NULL);
+	}
+
+      if (error != NO_ERROR)
+	{
+	  qexec_failure_line (__LINE__, xasl_state);
+	  GOTO_EXIT_ON_ERROR;
 	}
     }
   else
@@ -34869,7 +34944,6 @@ qexec_covered_scan_visitable (ACCESS_SPEC_TYPE * spec)
  *				 block where the B-tree selects it, under the leaf latch; NULL otherwise
  *   xasl(in): the block
  *   fixed_scan_xasl(in): the scan node the block lets keep its page (qexec_execute_mainblock_internal ()), or NULL
- *   mvcc_select_lock_needed(in): the block's scans take row locks
  *
  * Note: Whether a scan may keep its page is the block's one decision, shared with the sequential heap scan. Asked
  *       here is only what the visit does not reproduce, and such a scan copies its keys to the covering list as
@@ -34877,11 +34951,11 @@ qexec_covered_scan_visitable (ACCESS_SPEC_TYPE * spec)
  *       scanning.
  */
 static XASL_NODE *
-qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl, bool mvcc_select_lock_needed)
+qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl)
 {
   XASL_NODE *inner = fixed_scan_xasl, *xptr;
 
-  if (inner == NULL || inner->scan_ptr != NULL || mvcc_select_lock_needed
+  if (inner == NULL || inner->scan_ptr != NULL
       || (xasl->type != BUILDLIST_PROC && xasl->type != BUILDVALUE_PROC)
       || xasl->scan_op_type != S_SELECT || xasl->selected_upd_list != NULL
       || xasl->instnum_val != NULL || xasl->instnum_pred != NULL || xasl->max_iterations != -1
@@ -34895,6 +34969,11 @@ qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl, bool mv
     {
       if (xptr->merge_spec != NULL || xptr->spec_list == NULL || xptr->spec_list->next != NULL
 	  || xptr->spec_list->type != TARGET_CLASS)
+	{
+	  return NULL;
+	}
+      /* a scan gives back the lock of a row when the scans after it return none, and the visit returns none */
+      if (xptr->spec_list->s_id.mvcc_select_lock_needed)
 	{
 	  return NULL;
 	}
@@ -42886,9 +42965,27 @@ static void
 qexec_set_xasl_trace_to_session (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 {
   size_t sizeloc;
-  char *trace_str = NULL;
+  char *trace_str = NULL, *plan_detail = NULL;
   FILE *fp;
   trace_json_t *trace;
+
+  /* the plan section's server part first: the statistics below free the parallel scans' trace storage, which holds
+   * the workers' expression listings.  Only for a session that shows its plans in detail (csql ;plan detail); every
+   * traced statement sets it, NULL included, so the block of the statement before does not stay */
+  if (thread_p->trace_plan_detail)
+    {
+      fp = port_open_memstream (&plan_detail, &sizeloc);
+      if (fp)
+	{
+	  qdump_print_plan_detail_text (fp, xasl, 4);
+	  port_close_memstream (fp, &plan_detail, &sizeloc);
+	}
+      if (plan_detail != NULL && plan_detail[0] == '\0')
+	{
+	  free_and_init (plan_detail);
+	}
+    }
+  (void) session_set_trace_plan_detail (thread_p, plan_detail);
 
   if (thread_p->trace_format == QUERY_TRACE_TEXT)
     {
@@ -43503,6 +43600,13 @@ qexec_locate_agg_hentry_in_list (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstat
   return (context->part_scan_code == S_ERROR ? ER_FAILED : NO_ERROR);
 }
 
+/*
+ * qexec_execute_subquery_for_result_cache () - read the cached result of a subquery, or run it here when the cache
+ *						has no result for this snapshot
+ *   return: NO_ERROR or an error code
+ *   xasl(in) : the subquery (with sub_xasl_id)
+ *   xasl_state(in) : XASL state
+ */
 int
 qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
@@ -43518,8 +43622,17 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
   XASL_CACHE_ENTRY *ent = NULL;	/* xasl for cached query */
   QFILE_LIST_CACHE_ENTRY *list_cache_entry_p;
 
+  /* a hit sets it: the trace then shows the cached result in place of the scans (a clone keeps it from its last run) */
+  xasl->sub_cache_ref_count = 0;
+
   xcache_find_sha1 (thread_p, &xasl->sub_xasl_id->sha1, XASL_CACHE_SEARCH_GENERIC, &ent, NULL);
-  if (ent)
+  if (ent != NULL && qmgr_is_related_class_modified (thread_p, ent, LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
+    {
+      /* this transaction changed a class of the subquery: a cached result does not have the changes (a query that
+       * does is not looked up either, qmgr_execute_query_internal ()), so it is run below */
+      xcache_unfix (thread_p, ent);
+    }
+  else if (ent)
     {
       DB_VALUE_ARRAY params;
       bool cached_result;
@@ -43545,6 +43658,11 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
       params.size = host_var_count;
       params.vals = dbval_p;
 
+      /* CBRD-29020: the lookup checks the entry against the snapshot of the statement, so take it now. Without one,
+       * a hit was not checked, and the statement could take its snapshot later, after a commit to the classes of the
+       * subquery: its own result, stored with that snapshot, then held the subquery's result from before the commit */
+      (void) logtb_get_mvcc_snapshot (thread_p);
+
       /* the lookup makes this transaction a user of the entry, which keeps the entry and its list file while the
        * statement reads them. No query entry records the entry, so neither xqmgr_end_query () nor
        * qmgr_clear_trans_wakeup () ends that use: the lookup records it in xasl_state, and qexec_execute_query () ends
@@ -43568,10 +43686,21 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
 
   if (list_id == NULL)
     {
-      xasl->status = XASL_FAILURE;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_RESULT_CACHE_INVALID, 0);
-
-      return ER_FAILED;
+      /* CBRD-29020: no result for this snapshot: the store of the client's run was refused, or the lookup is, while
+       * a transaction older than a commit to a class of the subquery is active (qfile_is_list_cache_older_than_change
+       * ()), or a commit removed the entry since, or this transaction changed a class of the subquery (the client
+       * neither stores nor reads a result then), or the XASL cache entry of the subquery is gone. This XASL holds the
+       * whole subquery and does not need that entry, so run it here, as the plan without the cache would. Failing
+       * with ER_QPROC_RESULT_CACHE_INVALID made the client compile the statement again without the subquery cache,
+       * and that plan took the place of this one in the XASL cache for every session */
+      int error = qexec_execute_mainblock (thread_p, xasl, xasl_state, NULL);
+      if (error == NO_ERROR && xasl->single_tuple != NULL)
+	{
+	  /* leave single_tuple as a cache hit does: the callers that read it fill it from xasl->list_id, and a value
+	   * that qexec_execute_mainblock () copied there would be overwritten without being freed */
+	  qexec_clear_db_val_list (xasl->single_tuple->valp);
+	}
+      return error;
     }
 
   if (qfile_copy_list_id (xasl->list_id, list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
