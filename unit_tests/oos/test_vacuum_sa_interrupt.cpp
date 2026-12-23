@@ -131,12 +131,15 @@ TEST (VacuumSaInterrupt, InterruptedStatementFailsAndNextOneCompletes)
   EXPECT_EQ (ER_INTERRUPTED, execute_vacuum ());
   EXPECT_EQ (ER_INTERRUPTED, er_errid ());
   EXPECT_FALSE (vacuum_sa_is_complete ());
+  /* vacuum turns the interrupt checks off while it runs; the rest of the session needs them back */
+  EXPECT_TRUE (logtb_get_check_interrupt (thread_p));
   EXPECT_EQ (NO_ERROR, db_abort_transaction ());
 
   /* the interrupt was consumed and the blocks were kept: the same session can finish the vacuum */
   er_clear ();
   EXPECT_EQ (NO_ERROR, execute_vacuum ()) << er_msg ();
   EXPECT_TRUE (vacuum_sa_is_complete ());
+  EXPECT_TRUE (logtb_get_check_interrupt (thread_p));
 }
 
 int
