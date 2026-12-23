@@ -9864,6 +9864,19 @@ locator_resolve_internal_lob_dml_slots (THREAD_ENTRY * thread_p, const OID * cla
       goto exit;
     }
 
+  if (from_client && !LOG_CHECK_LOG_APPLIER (thread_p))
+    {
+      /* the caller does not pass the rebuilt record as a workspace record, so locator_finalize_oos_record () does not
+       * put its BFILE/CFILE files into the column directories (CBRD-27892): do it here */
+      bool relocated;
+
+      error_code = heap_relocate_workspace_lob_values (thread_p, class_oid, &attr_info, &relocated);
+      if (error_code != NO_ERROR)
+	{
+	  goto exit;
+	}
+    }
+
   /* the rebuilt record publishes its own chains, as heap_attrinfo_prepare_record () does */
   if (heap_oos_begin_insert_publication (thread_p) != S_SUCCESS)
     {

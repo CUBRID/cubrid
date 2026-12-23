@@ -17941,51 +17941,27 @@ heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
  * directory of heap_lob_owner_class () there. A LOB the transaction did not create is left as it is: the row
  * already stored it, or it is user data. A transient source, or a top-level source the locator entry still
  * names, is referenced by nothing else (the client copied it for this row), so it is moved; any other source
- * is copied. RELOCATED tells whether PENDING holds the rebuilt record. */
+ * is copied. RELOCATED tells whether a value of
+ * ATTR_INFO, read from the row by the caller, now names a new file, so that the row has to be rebuilt. */
 int
-heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *source,
-                              heap_pending_record *pending, bool *relocated)
+heap_relocate_workspace_lob_values (THREAD_ENTRY *thread_p, const OID *class_oid, HEAP_CACHE_ATTRINFO *attr_info,
+                                    bool *relocated)
 {
-  HEAP_CACHE_ATTRINFO attr_info;
   OID owner_oid;
   HFID hfid;
   char column_dir[PATH_MAX];
-  bool has_lob = false, hfid_read = false;
-  int i, error;
+  bool hfid_read = false;
+  int i, error = NO_ERROR;
 
   *relocated = false;
-  /* only a LOB this transaction created is relocated: without any LOB locator entry there is none, and most
-   * flushes are in such transactions; this costs no lookup of the class representation */
   if (!xtx_has_lob_locator (thread_p))
     {
       return NO_ERROR;
     }
-  /* tell from the cached representation, before an attribute information is built for the row */
-  int cache_index = -1;
-  OR_CLASSREP *repr = heap_classrepr_get (thread_p, class_oid, nullptr, NULL_REPRID, &cache_index);
-  if (repr == nullptr)
-    {
-      return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
-    }
-  for (i = 0; i < repr->n_attributes && !has_lob; i++)
-    {
-      has_lob = TP_IS_LOBFILE_TYPE (repr->attributes[i].type);
-    }
-  heap_classrepr_free_and_init (repr, &cache_index);
-  if (!has_lob)
-    {
-      return NO_ERROR;
-    }
 
-  error = heap_attrinfo_start (thread_p, class_oid, -1, nullptr, &attr_info);
-  if (error != NO_ERROR)
+  for (i = 0; error == NO_ERROR && i < attr_info->num_values; i++)
     {
-      return error;
-    }
-  error = heap_attrinfo_read_dbvalues (thread_p, &oid_Null_oid, source, &attr_info);
-  for (i = 0; error == NO_ERROR && i < attr_info.num_values; i++)
-    {
-      HEAP_ATTRVALUE *value = &attr_info.values[i];
+      HEAP_ATTRVALUE *value = &attr_info->values[i];
       DB_TYPE type = value->last_attrepr->type;
       if (!TP_IS_LOBFILE_TYPE (type) || db_value_is_null (&value->dbvalue))
         {
@@ -18055,6 +18031,53 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
       *relocated = true;
     }
 
+  return error;
+}
+
+/* Put the LOBs of the workspace record SOURCE into the column directories
+ * (heap_relocate_workspace_lob_values ()). RELOCATED tells whether PENDING holds the rebuilt record. */
+int
+heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *source,
+                              heap_pending_record *pending, bool *relocated)
+{
+  HEAP_CACHE_ATTRINFO attr_info;
+  bool has_lob = false;
+  int i, error;
+
+  *relocated = false;
+  /* only a LOB this transaction created is relocated: without any LOB locator entry there is none, and most
+   * flushes are in such transactions; this costs no lookup of the class representation */
+  if (!xtx_has_lob_locator (thread_p))
+    {
+      return NO_ERROR;
+    }
+  /* tell from the cached representation, before an attribute information is built for the row */
+  int cache_index = -1;
+  OR_CLASSREP *repr = heap_classrepr_get (thread_p, class_oid, nullptr, NULL_REPRID, &cache_index);
+  if (repr == nullptr)
+    {
+      return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+    }
+  for (i = 0; i < repr->n_attributes && !has_lob; i++)
+    {
+      has_lob = TP_IS_LOBFILE_TYPE (repr->attributes[i].type);
+    }
+  heap_classrepr_free_and_init (repr, &cache_index);
+  if (!has_lob)
+    {
+      return NO_ERROR;
+    }
+
+  error = heap_attrinfo_start (thread_p, class_oid, -1, nullptr, &attr_info);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  error = heap_attrinfo_read_dbvalues (thread_p, &oid_Null_oid, source, &attr_info);
+  if (error == NO_ERROR)
+    {
+      error = heap_relocate_workspace_lob_values (thread_p, class_oid, &attr_info, relocated);
+    }
   if (error == NO_ERROR && *relocated)
     {
       error = heap_prepare_record_keep_header (thread_p, &attr_info, source, pending);
