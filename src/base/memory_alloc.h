@@ -307,7 +307,7 @@ struct private_malloc_header_s
 
 enum
 {
-  PRIVATE_ALLOC_TYPE_LEA = 1,
+  PRIVATE_ALLOC_TYPE_HEAP = 1,
   PRIVATE_ALLOC_TYPE_WS = 2
 };
 

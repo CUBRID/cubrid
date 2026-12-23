@@ -37,7 +37,6 @@
 #include "error_manager.h"
 #include "intl_support.h"
 #include "resource_tracker.hpp"
-#include "customheaps.h"
 #if !defined (CS_MODE)
 #include "runtime_memory.h"
 #endif /* !CS_MODE */
@@ -649,7 +648,7 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 	  if (h != NULL)
 	    {
 	      h->magic = PRIVATE_MALLOC_HEADER_MAGIC;
-	      h->alloc_type = PRIVATE_ALLOC_TYPE_LEA;
+	      h->alloc_type = PRIVATE_ALLOC_TYPE_HEAP;
 	      return private_hl2user_ptr (h);
 	    }
 	  else
@@ -791,7 +790,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 	      return NULL;
 	    }
 
-	  if (h->alloc_type == PRIVATE_ALLOC_TYPE_LEA)
+	  if (h->alloc_type == PRIVATE_ALLOC_TYPE_HEAP)
 	    {
 	      PRIVATE_MALLOC_HEADER *new_h;
 	      size_t req_sz;
@@ -985,7 +984,7 @@ db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
 	  return;
 	}
 
-      if (h->alloc_type == PRIVATE_ALLOC_TYPE_LEA)
+      if (h->alloc_type == PRIVATE_ALLOC_TYPE_HEAP)
 	{
 	  (void) rtmem_free (private_heap_id, h);
 	}

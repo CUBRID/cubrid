@@ -198,7 +198,7 @@ db_ws_realloc (void *ptr, size_t size)
 	    }
 	  return private_hl2user_ptr (new_h);
 	}
-      else if (h->alloc_type == PRIVATE_ALLOC_TYPE_LEA)
+      else if (h->alloc_type == PRIVATE_ALLOC_TYPE_HEAP)
 	{
 	  return db_private_realloc (NULL, ptr, size);
 	}
@@ -262,7 +262,7 @@ db_ws_free (void *ptr)
 	{
 	  (void) rtmem_free (ws_Heap_id, h);
 	}
-      else if (h->alloc_type == PRIVATE_ALLOC_TYPE_LEA)
+      else if (h->alloc_type == PRIVATE_ALLOC_TYPE_HEAP)
 	{
 	  db_private_free (NULL, ptr);	/* not 'h' */
 	}

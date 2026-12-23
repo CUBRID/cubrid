@@ -203,11 +203,6 @@ set(EXECUTABLE_SOURCES
   ${EXECUTABLES_DIR}/util_common.c
   )
 
-set(HEAPLAYER_SOURCES
-  ${HEAPLAYERS_DIR}/customheaps.cpp
-  ${HEAPLAYERS_DIR}/lea_heap.c
-  )
-
 set(CONNECTION_SOURCES
   ${CONNECTION_DIR}/connection_sr.c
   ${CONNECTION_DIR}/connection_list_sr.c
@@ -692,7 +687,6 @@ SET_SOURCE_FILES_PROPERTIES(
   ${CONNECTION_TCP_SOURCE}
   ${ES_SOURCES}
   ${EXECUTABLE_SOURCES}
-  ${HEAPLAYER_SOURCES}
   ${SP_SOURCES}
   ${METHOD_SOURCES}
   ${LOADDB_SOURCES}
@@ -718,7 +712,6 @@ set (CUBRID_LIB_SOURCES
   ${CONNECTION_TCP_SOURCE}
   ${ES_SOURCES}
   ${EXECUTABLE_SOURCES}
-  ${HEAPLAYER_SOURCES}
   ${SP_SOURCES}
   ${METHOD_SOURCES}
   ${LOADDB_SOURCES}
@@ -775,7 +768,6 @@ endif(WIN32)
 
 target_compile_definitions(cubrid PRIVATE SERVER_MODE EnableThreadMonitoring CUBRID_EXPORTING ${COMMON_DEFS})
 if(WIN32)
-  set_source_files_properties(${HEAPLAYERS_DIR}/customheaps.cpp PROPERTIES COMPILE_FLAGS -Od)
   set_source_files_properties(
     ${LOADER_GRAMMAR_OUTPUT}
     ${LOADER_LEXER_OUTPUT}
@@ -894,13 +886,6 @@ if(WIN32)
     FILES_MATCHING PATTERN "*.pdb"
     )
 endif(WIN32)
-
-# lea_heap.c includes the unmodified 3rd party dlmalloc (malloc_2_8_3.c), which uses
-# the GNU null pointer arithmetic extension. Do not edit that file; silence the
-# diagnostic for this one translation unit instead.
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set_source_files_properties(${HEAPLAYERS_DIR}/lea_heap.c PROPERTIES COMPILE_OPTIONS "-Wno-gnu-null-pointer-arithmetic")
-endif()
 
 # The Bison generated load_grammar.hpp declares a copy assignment operator for
 # stack_symbol_type without the matching copy constructor. Generated file, so
