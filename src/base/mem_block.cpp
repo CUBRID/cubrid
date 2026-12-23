@@ -176,8 +176,12 @@ namespace cubmem
   single_block_allocator::single_block_allocator (const block_allocator &base_alloc)
     : m_base_allocator (base_alloc)
     , m_block {}
-    , m_allocator { std::bind (&single_block_allocator::allocate, this, std::placeholders::_1, std::placeholders::_2),
-		    std::bind (&single_block_allocator::deallocate, this, std::placeholders::_1) }
+      // one-pointer lambdas, which std::function keeps in place; it would allocate memory for std::bind, and a scan
+      // cache makes an allocator for each query that reads an object
+    , m_allocator { [this] (block &b, size_t size) { allocate (b, size); }, [this] (block &b)
+  {
+    deallocate (b);
+  } }
   {
   }
 
