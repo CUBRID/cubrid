@@ -348,16 +348,22 @@ struct log_flush_info
 #endif				/* SERVER_MODE */
 };
 
+/* Commit waiters wait in the slot of their thread (logpb_flush_pages ()). A waiter takes the mutex of its slot again when
+ * it wakes up: with one slot for all, each waiter that a flush releases waits for the ones before it. */
+#define LOG_COMMIT_WAIT_SLOT_COUNT 16
+
+typedef struct log_commit_wait_slot LOG_COMMIT_WAIT_SLOT;
+struct alignas (64) log_commit_wait_slot
+{
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+};
+
 typedef struct log_group_commit_info LOG_GROUP_COMMIT_INFO;
 struct log_group_commit_info
 {
-  /* group commit waiters count */
-  pthread_mutex_t gc_mutex;
-  pthread_cond_t gc_cond;
+  LOG_COMMIT_WAIT_SLOT wait_slots[LOG_COMMIT_WAIT_SLOT_COUNT];	/* set up by logpb_initialize_pool () */
 };
-
-#define LOG_GROUP_COMMIT_INFO_INITIALIZER \
-  { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER }
 
 
 

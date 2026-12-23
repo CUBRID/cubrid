@@ -19,7 +19,7 @@
  * log_commit_batch.hpp - commit batching window of the log flush daemon (server only)
  *
  * The window holds the daemon's drain until the waiters its last broadcast released are back. A waiter keeps in its
- * LOG_TDES the epoch of the broadcast that woke it from its wait (the broadcast moves it under gc_mutex), or 0 when no
+ * LOG_TDES the epoch of the broadcast that woke it from its wait (it moves before the wait slots are woken), or 0 when no
  * broadcast ended the wait; its next flush wait is a return while that epoch is still current and the cap after that
  * broadcast has not passed. The window waits only for waiters whose wait was such a return: one that comes back later,
  * between the statements of a longer transaction, cannot be waited for and would only stretch the window. The cap
@@ -89,7 +89,7 @@ namespace cublog
       void refresh ();		/* every cycle, before the window: parameters and the enabled state */
       void wait_before_drain ();	/* after the request flag check, before LOG_CS */
       void on_drain ();		/* with LOG_CS held, just before its own drain */
-      void on_broadcast (bool synced);	/* with gc_mutex held; synced = its own flush synced the log volume */
+      void on_broadcast (bool synced);	/* before the wait slots are woken; synced = its own flush synced the log volume */
 
     private:
       static constexpr std::uint64_t NO_SEQ = UINT64_MAX;

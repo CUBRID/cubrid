@@ -73,7 +73,7 @@ log_global::log_global ()
                 , PTHREAD_MUTEX_INITIALIZER
 #endif /* SERVER_MODE */
      }
-  , group_commit_info LOG_GROUP_COMMIT_INFO_INITIALIZER
+  , group_commit_info ()
   , writer_info (new logwr_info ())
   , bg_archive_info ()
   , mvcc_table ()
