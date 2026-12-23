@@ -239,6 +239,18 @@ struct eb_repr
 
 #define EB_MAX_REPRS (8)
 
+/* where a chunk's compressed values of one string column are decompressed: a slot of the column's widest value per row.
+ * The slots are allocated when the first compressed value is met (eb_str_scratch_slots ()), as most scans meet none. */
+typedef struct eb_str_scratch EB_STR_SCRATCH;
+struct eb_str_scratch
+{
+  EXPR_BATCH_PLAN *plan;	/* its arena holds the slots */
+  char *slots;			/* n_slots slots of EB_COL.max_bytes bytes; NULL until a compressed value is met */
+  int n_slots;
+  int n_rows;			/* rows of the chunk */
+  unsigned char *set;		/* per row of the chunk: 1 once its slot holds the row's value */
+};
+
 /* one use column: its type and domain, the same in every representation the plan decodes (where
  * it sits in a record is the representation's, EB_REPR) */
 typedef struct eb_col EB_COL;
@@ -255,8 +267,7 @@ struct eb_col
   int max_bytes;		/* VARCHAR, CHAR whose values may be stored in the long format (eb_cell_str ()): the bytes its
 				 * widest value takes (the precision at the codeset's widest character), one slot of its
 				 * scratch; 0 for a column the batch reads in the short format only */
-  char *scratch;		/* cap slots of max_bytes bytes: the chunk's decompressed values (expr_batch_init ()) */
-  unsigned char *scratch_set;	/* per row of the chunk: 1 once its slot holds the row's value (eb_cell_str_long ()) */
+  EB_STR_SCRATCH *scratch;	/* the chunk's decompressed values; NULL when max_bytes is 0 (expr_batch_init ()) */
   unsigned char agg_read;	/* a MIN/MAX operand: its cells read before the consumer runs (eb_load_agg_strs ()) */
   const char **agg_str;		/* per row of the chunk: its value, NULL for NULL */
   int *agg_len;
@@ -917,11 +928,20 @@ eb_grow (THREAD_ENTRY * thread_p, void **arr, int *cap, int n, size_t elem)
   return NO_ERROR;
 }
 
+/* a 64-byte aligned area of at least bytes, from the plan's arena, which exists; NULL (no error set) on OOM */
+static void *
+eb_arena_try_alloc (EXPR_BATCH_PLAN * plan, size_t bytes)
+{
+  char *p = (char *) db_ostk_alloc (plan->arena, bytes + EB_LINE - 1);
+
+  return (p == NULL) ? NULL : (void *) (((uintptr_t) p + EB_LINE - 1) & ~((uintptr_t) EB_LINE - 1));
+}
+
 /* a 64-byte aligned area of at least bytes, from the plan's arena; NULL (error set) on OOM */
 static void *
 eb_arena_alloc (EXPR_BATCH_PLAN * plan, size_t bytes)
 {
-  char *p;
+  void *p;
 
   bytes = (bytes + EB_LINE - 1) & ~((size_t) EB_LINE - 1);
   if (plan->arena == 0)
@@ -933,13 +953,12 @@ eb_arena_alloc (EXPR_BATCH_PLAN * plan, size_t bytes)
 	  return NULL;
 	}
     }
-  p = (char *) db_ostk_alloc (plan->arena, bytes + EB_LINE - 1);
+  p = eb_arena_try_alloc (plan, bytes);
   if (p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bytes + EB_LINE - 1);
-      return NULL;
     }
-  return (char *) (((uintptr_t) p + EB_LINE - 1) & ~((uintptr_t) EB_LINE - 1));
+  return p;
 }
 
 /* The rows a chunk holds: as many as EXPR_BATCH_CHUNK_BYTES holds at per_row bytes, in whole 8-row steps (an
@@ -1123,7 +1142,6 @@ eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid)
   col->codeset = loc.codeset;
   col->max_bytes = max_bytes;
   col->scratch = NULL;
-  col->scratch_set = NULL;
   col->agg_read = 0;
   col->agg_str = NULL;
   col->agg_len = NULL;
@@ -1410,14 +1428,40 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
 /* ---------------------------------------------------------------------------------------- */
 /* string leaves: a VARCHAR or CHAR column read from the record, against a string constant */
 
+/* The slots of a column's scratch for the chunk being run, allocated for its rows when it has fewer; false on OOM (no
+ * error set).  A chunk that comes with more rows than the first one gets the slots of a full chunk, so a scan allocates
+ * them twice at most.  A caller may still hold a value of the slots before: they stay in the plan's arena. */
+static bool
+eb_str_scratch_slots (const EB_COL * col)
+{
+  EB_STR_SCRATCH *scratch = col->scratch;
+  int n_slots;
+  char *slots;
+
+  if (scratch->n_slots >= scratch->n_rows)
+    {
+      return true;
+    }
+  n_slots = (scratch->slots == NULL) ? scratch->n_rows : scratch->plan->cap;
+  slots = (char *) eb_arena_try_alloc (scratch->plan, (size_t) n_slots * (size_t) col->max_bytes);
+  if (slots == NULL)
+    {
+      return false;
+    }
+  scratch->slots = slots;
+  scratch->n_slots = n_slots;
+  memset (scratch->set, 0, (size_t) scratch->plan->cap);
+  return true;
+}
+
 /* A string stored in the long format (or_put_varchar_internal ()): after the first byte,
  * OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION, two network-order ints give the compressed and the decompressed length,
  * then come the bytes -- the string itself when the compressed length is 0 (compression off, or no gain), else its
  * compressed bytes.  Those are decompressed once per chunk into the row's slot of the column's scratch, with the
  * engine's decompressor (the one the row path's pr_get_compressed_data_from_buffer () calls); a later read of the
  * same cell (another leaf over the column) takes the slot as it is.  d: the cell's first byte, avail: the bytes
- * the cell has in the record.  1 the value, -1 a cell the batch does not read (the column has no scratch, or the
- * lengths do not fit the record or the slot), -2 the bytes did not decompress to the stored length: the chunk is
+ * the cell has in the record.  1 the value, -1 a cell the batch does not read (the column has no scratch or its slots
+ * cannot be allocated, or the lengths do not fit the record or the slot), -2 the bytes did not decompress to the stored length: the chunk is
  * the row path's, which raises the error for the record. */
 static int
 eb_cell_str_long (const EB_COL * col, int r, const unsigned char *d, int avail, const char **str, int *len)
@@ -1451,8 +1495,12 @@ eb_cell_str_long (const EB_COL * col, int r, const unsigned char *d, int avail, 
       /* compressed, and no slot of the column's scratch holds it */
       return -1;
     }
-  slot = col->scratch + (size_t) col->max_bytes * (size_t) r;
-  if (!col->scratch_set[r])
+  if (!eb_str_scratch_slots (col))
+    {
+      return -1;
+    }
+  slot = col->scratch->slots + (size_t) col->max_bytes * (size_t) r;
+  if (!col->scratch->set[r])
     {
       int got;
 
@@ -1463,7 +1511,7 @@ eb_cell_str_long (const EB_COL * col, int r, const unsigned char *d, int avail, 
 	{
 	  return -2;
 	}
-      col->scratch_set[r] = 1;
+      col->scratch->set[r] = 1;
     }
   *str = slot;
   *len = dlen;
@@ -4556,15 +4604,21 @@ expr_batch_init (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
     }
   for (i = 0; i < plan->n_cols; i++)
     {
-      /* a string column's scratch: a slot of its widest value per row of the chunk (cap holds it to
-       * EB_STR_SCRATCH_MAX, above) */
       EB_COL *col = &plan->cols[i];
 
       if (col->max_bytes > 0)
 	{
-	  col->scratch = (char *) eb_arena_alloc (plan, (size_t) cap * (size_t) col->max_bytes);
-	  col->scratch_set = (unsigned char *) eb_arena_alloc (plan, (size_t) cap);
-	  if (col->scratch == NULL || col->scratch_set == NULL)
+	  /* its slots come with the first compressed value: at the widest value they may take EB_STR_SCRATCH_MAX bytes,
+	   * which a scan of a few rows, or one that meets no compressed value, would allocate for nothing */
+	  col->scratch = (EB_STR_SCRATCH *) eb_arena_alloc (plan, sizeof (EB_STR_SCRATCH));
+	  if (col->scratch == NULL)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  memset (col->scratch, 0, sizeof (EB_STR_SCRATCH));
+	  col->scratch->plan = plan;
+	  col->scratch->set = (unsigned char *) eb_arena_alloc (plan, (size_t) cap);
+	  if (col->scratch->set == NULL)
 	    {
 	      return ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
@@ -6521,10 +6575,14 @@ eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_
   for (i = 0; i < plan->n_cols; i++)
     {
       plan->cols[i].decoded = 0;
-      if (plan->cols[i].scratch_set != NULL)
+      if (plan->cols[i].scratch != NULL)
 	{
-	  /* the chunk's rows are new: every long string decompresses again on its first read */
-	  memset (plan->cols[i].scratch_set, 0, (size_t) plan->cap);
+	  plan->cols[i].scratch->n_rows = batch->n_rows;
+	  if (plan->cols[i].scratch->slots != NULL)
+	    {
+	      /* the chunk's rows are new: every long string decompresses again on its first read */
+	      memset (plan->cols[i].scratch->set, 0, (size_t) plan->cap);
+	    }
 	}
     }
   rc = eb_layout_rows (plan, batch);
