@@ -432,6 +432,7 @@ struct hjoin_s2_bloom
   UINT32 words_per_part;
   UINT32 num_parts;
   size_t total_bytes;
+  workmem_area_t *wm_area;	/* of the join: the words are a part of what it uses */
 };
 
 static inline void
@@ -1273,7 +1274,7 @@ hjoin_ht_insert_tuple_copy (HJOIN_HT * ht, UINT32 hash32, UINT64 h64, const char
  */
 
 static HJOIN_S2_BLOOM *
-hjoin_s2_bloom_create (rtmem_query_ctx_t * qctx, int num_parts, UINT64 mem_limit)
+hjoin_s2_bloom_create (rtmem_query_ctx_t * qctx, workmem_area_t * wm_area, int num_parts, UINT64 mem_limit)
 {
   if (num_parts <= 0 || mem_limit == 0)
     {
@@ -1312,6 +1313,8 @@ hjoin_s2_bloom_create (rtmem_query_ctx_t * qctx, int num_parts, UINT64 mem_limit
   s2->word_mask = (UINT64) (wpp - 1);
   s2->num_parts = (UINT32) num_parts;
   s2->total_bytes = total_bytes;
+  s2->wm_area = wm_area;
+  workmem_area_add_used_concurrent (wm_area, (int64_t) total_bytes);
   return s2;
 }
 
@@ -1323,6 +1326,7 @@ hjoin_s2_bloom_destroy (HJOIN_S2_BLOOM * s2)
       return;
     }
   rtmem_query_ctx_t *qctx = s2->qctx;
+  workmem_area_add_used_concurrent (s2->wm_area, -(int64_t) s2->total_bytes);
   hjoin_qctx_free (qctx, s2->words);
   hjoin_qctx_free (qctx, s2);
 }
@@ -1502,12 +1506,17 @@ hjoin_spill_store_report (HJOIN_SPILL_STORE * st, int64_t slots)
 static inline bool
 hjoin_spill_store_is_over_grant (const HJOIN_SPILL_STORE * st)
 {
-  return st->wm_area != NULL && st->wm_area->registered
-    && (__atomic_load_n (&st->wm_area->reported_used_bytes, __ATOMIC_RELAXED)
-	> __atomic_load_n (&st->wm_area->grant_bytes, __ATOMIC_RELAXED));
+  if (st->wm_area == NULL || !st->wm_area->registered)
+    {
+      return false;
+    }
+  size_t grant = __atomic_load_n (&st->wm_area->grant_bytes, __ATOMIC_RELAXED);
+  return grant < st->wm_area->op_max_bytes
+    && __atomic_load_n (&st->wm_area->reported_used_bytes, __ATOMIC_RELAXED) > grant;
 }
 
-/* Whether the store may take one more buffer. max_slots is from the grant at the start of the join, which may be lower now.
+/* Whether the store may take one more buffer. max_slots is from the grant at the start of the join, which may be lower now;
+ * while it is the whole operator memory, max_slots alone counts, as the filters of the join are beside that memory.
  * One buffer for each partition is never refused: with less, a page would be written for each row. */
 static bool
 hjoin_spill_store_may_grow (HJOIN_SPILL_STORE * st)
@@ -1522,7 +1531,8 @@ hjoin_spill_store_may_grow (HJOIN_SPILL_STORE * st)
     }
   size_t want =
     __atomic_load_n (&st->wm_area->reported_used_bytes, __ATOMIC_RELAXED) + hjoin_slot_alloc_bytes (st->bps);
-  return want <= workmem_area_check_grant (st->wm_area, want) || st->alloc_slots < (size_t) st->num_parts;
+  size_t grant = workmem_area_check_grant (st->wm_area, want);
+  return grant >= st->wm_area->op_max_bytes || want <= grant || st->alloc_slots < (size_t) st->num_parts;
 }
 
 static HJOIN_SLOT *
@@ -2561,8 +2571,14 @@ hjoin_chain_effective_probe_pages (const XASL_NODE * root_xasl, UINT64 driving_p
   return (eff > driving_pages) ? eff : driving_pages;
 }
 
+static inline size_t
+hjoin_rtf_bytes (const HJOIN_RUNTIME_FILTER * rtf)
+{
+  return (rtf != NULL) ? (size_t) (rtf->word_mask + 1) * sizeof (UINT64) : 0;
+}
+
 static HJOIN_RUNTIME_FILTER *
-hjoin_rtf_alloc (rtmem_query_ctx_t * qctx, size_t num_words)
+hjoin_rtf_alloc (rtmem_query_ctx_t * qctx, workmem_area_t * wm_area, size_t num_words)
 {
   size_t pw = hjoin_next_pow2 (MAX (num_words, (size_t) HJOIN_RTF_MIN_WORDS));
   HJOIN_RUNTIME_FILTER *rtf = (HJOIN_RUNTIME_FILTER *) hjoin_qctx_alloc (qctx, sizeof (HJOIN_RUNTIME_FILTER));
@@ -2581,6 +2597,8 @@ hjoin_rtf_alloc (rtmem_query_ctx_t * qctx, size_t num_words)
     }
   rtf->word_mask = (UINT64) (pw - 1);
   rtf->n_keys = 0;
+  rtf->wm_area = wm_area;
+  workmem_area_add_used_concurrent (wm_area, (int64_t) hjoin_rtf_bytes (rtf));
   return rtf;
 }
 
@@ -2592,6 +2610,7 @@ hjoin_rtf_destroy (HJOIN_RUNTIME_FILTER * rtf)
       return;
     }
   rtmem_query_ctx_t *qctx = rtf->qctx;
+  workmem_area_add_used_concurrent (rtf->wm_area, -(int64_t) hjoin_rtf_bytes (rtf));
   hjoin_qctx_free (qctx, rtf->words);
   hjoin_qctx_free (qctx, rtf);
 }
@@ -3251,6 +3270,8 @@ hjoin_ensure_leader_err (int err)
     }
 }
 
+static UINT64 hjoin_cur_limit (HJOIN_BUILD_STATE * bs, UINT64 want_bytes);
+
 static void
 hjoin_build_ensure_s2_bloom (HJOIN_BUILD_STATE * bs, bool force_no_rtf)
 {
@@ -3270,7 +3291,7 @@ hjoin_build_ensure_s2_bloom (HJOIN_BUILD_STATE * bs, bool force_no_rtf)
     {
       return;
     }
-  bs->s2_bloom = hjoin_s2_bloom_create (bs->qctx, bs->num_parts, bs->mem_limit);
+  bs->s2_bloom = hjoin_s2_bloom_create (bs->qctx, &bs->wm_area, bs->num_parts, hjoin_cur_limit (bs, 0));
 }
 
 static int
@@ -3422,8 +3443,15 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
       && lane->total_rows <= HJOIN_RTF_MAX_BUILD_KEYS)
     {
       UINT64 est_k = MAX (lane->retain_rows * 4ULL, MAX (bs->est_build_keys, 4096ULL));
-      size_t rtf_words = hjoin_rtf_words_for_keys (est_k, HJOIN_RTF_MAX_WORDS);
-      bs->rtf = hjoin_rtf_alloc (bs->qctx, rtf_words);
+      UINT64 cur_limit = hjoin_cur_limit (bs, 0);
+      size_t max_words = HJOIN_RTF_MAX_WORDS;
+      if (cur_limit < bs->mem_limit)
+	{
+	  /* the grant fell: the filter takes an eighth of it at most */
+	  max_words = MIN (max_words, hjoin_prev_pow2 ((size_t) (cur_limit / 8ULL / sizeof (UINT64))));
+	}
+      size_t rtf_words = hjoin_rtf_words_for_keys (est_k, max_words);
+      bs->rtf = hjoin_rtf_alloc (bs->qctx, &bs->wm_area, rtf_words);
       if (bs->rtf != NULL)
 	{
 	  bs->rtf_live_during_spill = true;
@@ -4380,7 +4408,7 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
 	  && bs->ht0->n_entries <= HJOIN_RTF_MAX_BUILD_KEYS)
 	{
 	  size_t rtf_words = hjoin_rtf_words_for_keys (bs->ht0->n_entries, HJOIN_RTF_MAX_WORDS);
-	  bs->rtf = hjoin_rtf_alloc (bs->qctx, rtf_words);
+	  bs->rtf = hjoin_rtf_alloc (bs->qctx, &bs->wm_area, rtf_words);
 	  if (bs->rtf != NULL)
 	    {
 	      for (HJOIN_ARENA_CHUNK * c = bs->ht0->adopted_chunks; c != NULL; c = c->next)
@@ -4680,7 +4708,8 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
   if (bs->wm_area.registered)
     {
       size_t actual_bytes =
-	(size_t) st->resident_bytes + (size_t) ((bs->s2_bloom != NULL) ? bs->s2_bloom->total_bytes : 0);
+	(size_t) st->resident_bytes + (size_t) ((bs->s2_bloom != NULL) ? bs->s2_bloom->total_bytes : 0) +
+	hjoin_rtf_bytes (bs->rtf);
       (void) workmem_area_set_used (&bs->wm_area, actual_bytes);
       if (!bs->spilled)
 	{
@@ -5015,7 +5044,7 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
 	{
 	  n_words = (size_t) (bs->rtf->word_mask + 1);
 	}
-      w->w_rtf = hjoin_rtf_alloc (bs->qctx, n_words);
+      w->w_rtf = hjoin_rtf_alloc (bs->qctx, &bs->wm_area, n_words);
       if (w->w_rtf == NULL)
 	{
 	  er_clear ();
@@ -10832,13 +10861,14 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
   bs->s2_bloom = NULL;
   if (bs->wm_area.registered)
     {
-      size_t probe_bytes = ps->probe_store_inited ? hjoin_spill_store_bytes (&ps->probe_store) : 0;
+      size_t kept_bytes = hjoin_rtf_bytes (bs->rtf);
+      kept_bytes += ps->probe_store_inited ? hjoin_spill_store_bytes (&ps->probe_store) : 0;
       for (int l = 0; ps->probe_exch != NULL && l < ps->probe_exch->num_lanes; l++)
 	{
-	  probe_bytes +=
+	  kept_bytes +=
 	    ps->probe_exch->lanes[l].store_inited ? hjoin_spill_store_bytes (&ps->probe_exch->lanes[l].store) : 0;
 	}
-      (void) workmem_area_set_used (&bs->wm_area, probe_bytes);
+      (void) workmem_area_set_used (&bs->wm_area, kept_bytes);
     }
 
   /* Sweep any remaining probe exchange inboxes and flush all in-memory probe spill slots to disk. */

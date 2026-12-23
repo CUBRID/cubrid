@@ -81,6 +81,7 @@ struct hjoin_runtime_filter
   UINT64 word_mask;		/* (num_words - 1), power-of-2 - 1 */
   UINT64 n_keys;		/* build rows inserted into the filter */
   struct rtmem_query_ctx *qctx;	/* owning query-lifetime context for words + struct */
+  struct workmem_area *wm_area;	/* of the join: the words are a part of what it uses */
 };
 
 static inline void
