@@ -26,6 +26,7 @@
 #include "thread_manager.hpp"
 #include "query_manager.h"
 #include "dblink_scan.h"
+#include "log_impl.h"
 
 #include "xasl.h"
 
@@ -685,6 +686,18 @@ dblink_bind_param (int conn_handle, int stmt_handle, VAL_DESCR * vd, DBLINK_HOST
   return NO_ERROR;
 }
 
+/*
+ * dblink_free_conn_entry () - free a connection entry and its savepoint list
+ *   return: void
+ *   dblink(in): entry already unlinked from its list
+ */
+void
+dblink_free_conn_entry (DBLINK_CONN_ENTRY * dblink)
+{
+  free (dblink->stmt_sp);
+  free (dblink);
+}
+
 int
 dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort)
 {
@@ -712,7 +725,7 @@ dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort)
       prev = dblink;
       dblink = dblink->next;
 
-      free (prev);
+      dblink_free_conn_entry (prev);
     }
 
   return (tran_error == NO_ERROR) ? rc : tran_error;
@@ -868,6 +881,166 @@ dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char
   return NO_ERROR;
 }
 
+/*
+ * dblink_stmt_sp_name () - name of the remote savepoint that mirrors the local savepoint at lsa
+ *   return: void
+ *   lsa(in): LSA of the local savepoint
+ *   buf(out):
+ *   size(in): size of buf
+ */
+static void
+dblink_stmt_sp_name (const LOG_LSA * lsa, char *buf, size_t size)
+{
+  snprintf (buf, size, "cub_dblink_lsa_%lld_%d", (long long) lsa->pageid, (int) lsa->offset);
+}
+
+/*
+ * dblink_set_unmirrored () - record that the remote DML run after a local savepoint has no remote savepoint
+ *   return: void
+ *   dblink(in/out): connection entry
+ *   savept_lsa(in): LSA of the local savepoint
+ *   err_buf(in): the remote's error from the failed savepoint request, or NULL when the savepoint list
+ *                could not grow
+ *
+ * Note: A gateway answers a savepoint request with CAS_ER_NOT_IMPLEMENTED. Its message names no
+ *       savepoint, so a fixed sentence says why instead.
+ */
+static void
+dblink_set_unmirrored (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa, const T_CCI_ERROR * err_buf)
+{
+  LSA_COPY (&dblink->unmirrored_lsa, savept_lsa);
+  if (err_buf == NULL)
+    {
+      strncpy_bufsize (dblink->unmirrored_cause, "out of memory for the remote savepoint list");
+    }
+  else if (err_buf->err_code == CAS_ER_NOT_IMPLEMENTED)
+    {
+      strncpy_bufsize (dblink->unmirrored_cause, "the remote does not support savepoints");
+    }
+  else
+    {
+      const char *prefix = "remote error: ";
+      /* cut a long remote message to what is left of the buffer */
+      snprintf (dblink->unmirrored_cause, sizeof (dblink->unmirrored_cause), "%s%.*s", prefix,
+		(int) (sizeof (dblink->unmirrored_cause) - strlen (prefix) - 1),
+		err_buf->err_msg[0] != '\0' ? err_buf->err_msg : "no message from the remote");
+    }
+  er_log_debug (ARG_FILE_LINE, "dblink: remote DML after a savepoint cannot be undone (remote: %s, %s)\n",
+		dblink->conn_info.conn_url, err_buf != NULL ? err_buf->err_msg : dblink->unmirrored_cause);
+}
+
+/*
+ * dblink_take_stmt_savepoint () - mirror the latest local savepoint on the remote before a remote DML
+ *   return: void
+ *   thread_p(in):
+ *   conn_handle(in): connection the DML is about to run on
+ *
+ * Note: A partial abort always goes back to a local savepoint. So one remote savepoint per local
+ *       savepoint is enough, and none is needed while the transaction has no savepoint.
+ *       A failure is not an error. The DML runs without the savepoint, and unmirrored_lsa keeps the
+ *       local one. No more are then taken until a partial abort rolls the remote back, so the DML
+ *       without a savepoint always comes after every savepoint in the list.
+ */
+static void
+dblink_take_stmt_savepoint (THREAD_ENTRY * thread_p, int conn_handle)
+{
+  bool is_autocommit;
+  DBLINK_CONN_ENTRY *dblink = qmgr_dblink_get_conn_entry (thread_p, &is_autocommit);
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  T_CCI_ERROR err_buf;
+  char name[64];
+
+  while (dblink != NULL && dblink->conn_info.conn_handle != conn_handle)
+    {
+      dblink = dblink->next;
+    }
+  if (dblink == NULL || tdes == NULL || LSA_ISNULL (&tdes->savept_lsa))
+    {
+      return;
+    }
+  if (!LSA_ISNULL (&dblink->unmirrored_lsa))
+    {
+      LSA_COPY (&dblink->unmirrored_lsa, &tdes->savept_lsa);
+      return;
+    }
+  if (dblink->stmt_sp_count > 0 && LSA_EQ (&dblink->stmt_sp[dblink->stmt_sp_count - 1].lsa, &tdes->savept_lsa))
+    {
+      return;
+    }
+
+  if (dblink->stmt_sp_count == dblink->stmt_sp_capacity)
+    {
+      int capacity = (dblink->stmt_sp_capacity == 0) ? 16 : dblink->stmt_sp_capacity * 2;
+      DBLINK_STMT_SP *stmt_sp = (DBLINK_STMT_SP *) realloc (dblink->stmt_sp, capacity * sizeof (DBLINK_STMT_SP));
+
+      if (stmt_sp == NULL)
+	{
+	  dblink_set_unmirrored (dblink, &tdes->savept_lsa, NULL);
+	  return;
+	}
+      dblink->stmt_sp = stmt_sp;
+      dblink->stmt_sp_capacity = capacity;
+    }
+
+  dblink_stmt_sp_name (&tdes->savept_lsa, name, sizeof (name));
+  if (cci_savepoint (conn_handle, CCI_SP_SET, name, &err_buf) < 0)
+    {
+      dblink_set_unmirrored (dblink, &tdes->savept_lsa, &err_buf);
+      return;
+    }
+  LSA_COPY (&dblink->stmt_sp[dblink->stmt_sp_count].lsa, &tdes->savept_lsa);
+  dblink->stmt_sp[dblink->stmt_sp_count].had_dml = dblink->has_uncommitted_dml;
+  dblink->stmt_sp_count++;
+}
+
+/*
+ * dblink_rollback_to_stmt_savepoint () - undo the remote DML run after a local savepoint
+ *   return: void
+ *   dblink(in/out): connection entry. is_partial_abort_kept is set when the DML cannot be undone
+ *   savept_lsa(in): LSA of the savepoint the local transaction went back to
+ *
+ * Note: The local savepoint is not mirrored when no remote DML followed it directly. The first
+ *       remote savepoint after it then bounds the same remote work.
+ *       A rollback to any savepoint in the list also undoes the DML run without one, and the DML an
+ *       earlier partial abort could not undo.
+ */
+void
+dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa)
+{
+  T_CCI_ERROR err_buf;
+  char name[64];
+  int i;
+
+  for (i = 0; i < dblink->stmt_sp_count; i++)
+    {
+      if (LSA_GE (&dblink->stmt_sp[i].lsa, savept_lsa))
+	{
+	  break;
+	}
+    }
+  if (i < dblink->stmt_sp_count)
+    {
+      dblink->stmt_sp_count = i;
+      dblink_stmt_sp_name (&dblink->stmt_sp[i].lsa, name, sizeof (name));
+      if (cci_savepoint (dblink->conn_info.conn_handle, CCI_SP_ROLLBACK, name, &err_buf) >= 0)
+	{
+	  /* Only the DML before the savepoint is left on the connection. */
+	  dblink->has_uncommitted_dml = dblink->stmt_sp[i].had_dml;
+	  LSA_SET_NULL (&dblink->unmirrored_lsa);
+	  dblink->unmirrored_cause[0] = '\0';
+	  dblink->is_partial_abort_kept = false;
+	  return;
+	}
+      /* The DML is left on the connection, and from now on has no remote savepoint. */
+      dblink_set_unmirrored (dblink, savept_lsa, &err_buf);
+    }
+
+  if (!LSA_ISNULL (&dblink->unmirrored_lsa) && LSA_GE (&dblink->unmirrored_lsa, savept_lsa))
+    {
+      dblink->is_partial_abort_kept = true;
+    }
+}
+
 int
 dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VAL_DESCR * vd,
 		      DBLINK_HOST_VARS * host_vars)
@@ -901,6 +1074,11 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
 	{
 	  goto error_exit;
 	}
+    }
+
+  if (!dblink_auto_commit)
+    {
+      dblink_take_stmt_savepoint (thread_p, conn_handle);
     }
 
   result = cci_execute (stmt_handle, 0, 0, &err_buf);
@@ -2414,6 +2592,10 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
     {
       return NO_ERROR;
     }
+
+  /* Before the statement's own savepoint. When the statement fails, the rollback to its own savepoint
+   * would discard one taken after it. */
+  dblink_take_stmt_savepoint (thread_p, state->conn_handle);
 
   /* Take this statement's remote savepoint. Everything that can fail before the first row is behind
    * us, so the savepoint covers exactly this statement's remote work. A remote that does not support
