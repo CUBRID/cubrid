@@ -532,8 +532,7 @@ namespace parallel_scan
     pre_execution_info::restore_cte_lists (m_borrowed_ctes);
     if (m_xasl != nullptr)
       {
-	/* after the scan above ended and before the clear below: qexec_clear_xasl () would free the leader's tables
-	 * with the clone's hashes */
+	/* after the scan above ended, which still looked up in them, and before the clear below */
 	unbind_lookup_lists ();
 	if (!m_uses_xasl_clone)
 	  {
@@ -1654,8 +1653,9 @@ namespace parallel_scan
    * unbind_lookup_lists () - give the leader's hashes back and free the clone's, before the clone is cleared
    *
    * Reason:
-   *   - qexec_clear_xasl () frees a hash with the clone's table, and the table a clone borrowed is the leader's.
-   *   - qexec_clear_xasl () of the clone does not reach a subquery of the enclosing block.
+   *   - qexec_clear_xasl () does not give back a lent table (hash_lookup_destroy () frees only the clone's own).
+   *   - qexec_clear_xasl () of the clone does not reach a subquery of the enclosing block, which
+   *     restore_precomp_in_clone () left XASL_INITIALIZED.
    */
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
   void task<result_type, ST>::unbind_lookup_lists ()
