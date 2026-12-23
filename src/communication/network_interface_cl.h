@@ -319,8 +319,8 @@ extern HA_SERVER_STATE boot_change_ha_mode (HA_SERVER_STATE state, bool force, i
 extern int boot_notify_ha_log_applier_state (HA_LOG_APPLIER_STATE state);
 extern int stats_get_statistics_from_server (OID * classoid, unsigned int timestamp, int *length_ptr,
 					     char **stats_buffer);
-extern int stats_get_histograms_from_server (BTID * btid, DB_VALUE * keys, int n_keys, const int *attr_ids, int *found,
-					     DB_VALUE * values);
+extern int stats_get_histograms_from_server (OID * class_oid, BTID * btid, DB_VALUE * keys, int n_keys,
+					     const int *attr_ids, int *found, DB_VALUE * values);
 extern int histogram_build_by_reservoir_request (OID * class_oid, int attr_id, int attr_type, int attr_unique,
 						 int max_buckets, int sample_size, int with_fullscan,
 						 UINT64 sample_seed, double *null_frequency, char **blob,

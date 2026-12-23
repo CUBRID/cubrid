@@ -6362,7 +6362,8 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
 /*
  * stats_get_histograms_from_server () - read the _db_histogram rows of a list of keys with one request
  *   return: NO_ERROR or an error code
- *   btid(in): the unique index of _db_histogram on (class_of, key_attr)
+ *   class_oid(in): _db_histogram
+ *   btid(in): its unique index on (class_of, key_attr)
  *   keys(in): n_keys keys of that index
  *   n_keys(in):
  *   attr_ids(in): the STATS_HISTOGRAM_N_VALUES columns to read
@@ -6371,8 +6372,8 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
  *		  after an error too.
  */
 int
-stats_get_histograms_from_server (BTID * btid, DB_VALUE * keys, int n_keys, const int *attr_ids, int *found,
-				  DB_VALUE * values)
+stats_get_histograms_from_server (OID * class_oid, BTID * btid, DB_VALUE * keys, int n_keys, const int *attr_ids,
+				  int *found, DB_VALUE * values)
 {
   char *area = NULL, *ptr;
   int area_size = 0;
@@ -6393,7 +6394,7 @@ stats_get_histograms_from_server (BTID * btid, DB_VALUE * keys, int n_keys, cons
     OR_ALIGNED_BUF (2 * OR_INT_SIZE) a_reply;
     char *reply = OR_ALIGNED_BUF_START (a_reply);
     char *request;
-    int request_size = OR_BTID_ALIGNED_SIZE + OR_INT_SIZE * (STATS_HISTOGRAM_N_VALUES + 1);
+    int request_size = OR_OID_SIZE + OR_BTID_ALIGNED_SIZE + OR_INT_SIZE * (STATS_HISTOGRAM_N_VALUES + 1);
 
     for (i = 0; i < n_keys; i++)
       {
@@ -6408,7 +6409,8 @@ stats_get_histograms_from_server (BTID * btid, DB_VALUE * keys, int n_keys, cons
     /* the whole buffer is sent, alignment gaps and slack included: do not send heap bytes with it */
     memset (request, 0, request_size);
 
-    ptr = or_pack_btid (request, btid);
+    ptr = or_pack_oid (request, class_oid);
+    ptr = or_pack_btid (ptr, btid);
     for (k = 0; k < STATS_HISTOGRAM_N_VALUES; k++)
       {
 	ptr = or_pack_int (ptr, attr_ids[k]);
@@ -6437,7 +6439,7 @@ stats_get_histograms_from_server (BTID * btid, DB_VALUE * keys, int n_keys, cons
       {
 	server_attr_ids[k] = (ATTR_ID) attr_ids[k];
       }
-    error = xstats_get_histograms (thread_p, btid, keys, n_keys, server_attr_ids, &area, &area_size);
+    error = xstats_get_histograms (thread_p, class_oid, btid, keys, n_keys, server_attr_ids, &area, &area_size);
     exit_server (*thread_p);
   }
 #endif /* !CS_MODE */

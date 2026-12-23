@@ -4381,7 +4381,7 @@ obj_get_histograms (MOP op, const DB_VALUE * values[], int n_keys, int *found, D
     {
       attr_ids[STATS_HISTOGRAM_NULL_FREQUENCY] = null_frequency->id;
       attr_ids[STATS_HISTOGRAM_VALUES] = histogram_values->id;
-      error = stats_get_histograms_from_server (&btid, keys, n_keys, attr_ids, found, histograms);
+      error = stats_get_histograms_from_server (ws_oid (op), &btid, keys, n_keys, attr_ids, found, histograms);
     }
 
   free_catalog_keys (keys, n_keys);

@@ -2590,6 +2590,7 @@ sqst_server_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 void
 sqst_get_histograms (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
+  OID class_oid;
   BTID btid;
   ATTR_ID attr_ids[STATS_HISTOGRAM_N_VALUES];
   DB_VALUE *keys = NULL;
@@ -2600,13 +2601,14 @@ sqst_get_histograms (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
   if (!net_check_request_remaining (request, reqlen, request,
-				    OR_BTID_ALIGNED_SIZE + OR_INT_SIZE * (STATS_HISTOGRAM_N_VALUES + 1)))
+				    OR_OID_SIZE + OR_BTID_ALIGNED_SIZE + OR_INT_SIZE * (STATS_HISTOGRAM_N_VALUES + 1)))
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
 
-  ptr = or_unpack_btid (request, &btid);
+  ptr = or_unpack_oid (request, &class_oid);
+  ptr = or_unpack_btid (ptr, &btid);
   for (i = 0; i < STATS_HISTOGRAM_N_VALUES; i++)
     {
       int attr_id;
@@ -2632,7 +2634,7 @@ sqst_get_histograms (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	{
 	  ptr = or_unpack_db_value (ptr, &keys[n_unpacked]);
 	}
-      error = xstats_get_histograms (thread_p, &btid, keys, n_keys, attr_ids, &buffer, &length);
+      error = xstats_get_histograms (thread_p, &class_oid, &btid, keys, n_keys, attr_ids, &buffer, &length);
     }
   if (error != NO_ERROR)
     {

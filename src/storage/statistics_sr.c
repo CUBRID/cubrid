@@ -36,7 +36,6 @@
 #include "boot_sr.h"
 #include "log_impl.h"
 #include "mvcc.h"
-#include "oid.h"
 #include "partition_sr.h"
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -982,7 +981,9 @@ stats_compare_data (DB_DATA * data1_p, DB_DATA * data2_p, DB_TYPE type)
 /*
  * xstats_get_histograms () - read the _db_histogram rows of a list of keys
  *   return: NO_ERROR or an error code
- *   btid(in): the unique index of _db_histogram on (class_of, key_attr)
+ *   class_oid(in): _db_histogram. The client names it: the class OIDs the server caches (oid.c) are not known yet while
+ *		    createdb runs
+ *   btid(in): its unique index on (class_of, key_attr)
  *   keys(in): n_keys keys of that index, one for each column of a class
  *   n_keys(in):
  *   attr_ids(in): the STATS_HISTOGRAM_N_VALUES columns to read
@@ -995,10 +996,9 @@ stats_compare_data (DB_DATA * data1_p, DB_DATA * data2_p, DB_TYPE type)
  *	 then counts as none.
  */
 int
-xstats_get_histograms (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * keys, int n_keys, const ATTR_ID * attr_ids,
-		       char **buffer, int *length)
+xstats_get_histograms (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid, DB_VALUE * keys, int n_keys,
+		       const ATTR_ID * attr_ids, char **buffer, int *length)
 {
-  OID class_oid;
   HFID hfid;
   OID *oids = NULL;
   HEAP_SCANCACHE scan_cache;
@@ -1011,14 +1011,14 @@ xstats_get_histograms (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * keys, in
   bool is_attrinfo_started = false;
   char *area = NULL;
   int area_size = 0, used = 0;
+  int n_found = 0;
   int i, k;
   int error = NO_ERROR;
 
   *buffer = NULL;
   *length = 0;
 
-  COPY_OID (&class_oid, oid_histogram_class_oid);
-  error = heap_get_class_hfid (thread_p, &class_oid, &hfid, NULL);
+  error = heap_get_class_hfid (thread_p, class_oid, &hfid, NULL);
   if (error != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -1032,41 +1032,49 @@ xstats_get_histograms (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * keys, in
     }
   for (i = 0; i < n_keys; i++)
     {
-      BTREE_SEARCH found = xbtree_find_unique (thread_p, btid, S_SELECT, &keys[i], &class_oid, &oids[i], false);
+      BTREE_SEARCH found = xbtree_find_unique (thread_p, btid, S_SELECT, &keys[i], class_oid, &oids[i], false);
 
       if (found == BTREE_ERROR_OCCURRED)
 	{
 	  ASSERT_ERROR_AND_SET (error);
 	  goto cleanup;
 	}
-      if (found != BTREE_KEY_FOUND)
+      if (found == BTREE_KEY_FOUND)
+	{
+	  n_found++;
+	}
+      else
 	{
 	  OID_SET_NULL (&oids[i]);
 	}
     }
 
-  snapshot = logtb_get_catalog_read_snapshot (thread_p, &catalog_snapshot, &holds_vacuum);
-  assert (snapshot != NULL);
-  if (snapshot == NULL)
+  /* a table without histograms, one never analyzed for example, has no row to read */
+  if (n_found > 0)
     {
-      /* a system transaction gets none: read as btree_find_unique_internal () does then */
-      dirty_snapshot.snapshot_fnc = mvcc_satisfies_dirty;
-      snapshot = &dirty_snapshot;
-    }
+      snapshot = logtb_get_catalog_read_snapshot (thread_p, &catalog_snapshot, &holds_vacuum);
+      assert (snapshot != NULL);
+      if (snapshot == NULL)
+	{
+	  /* a system transaction gets none: read as btree_find_unique_internal () does then */
+	  dirty_snapshot.snapshot_fnc = mvcc_satisfies_dirty;
+	  snapshot = &dirty_snapshot;
+	}
 
-  error = heap_scancache_start (thread_p, &scan_cache, &hfid, &class_oid, true, snapshot);
-  if (error != NO_ERROR)
-    {
-      goto cleanup;
-    }
-  is_scan_started = true;
+      error = heap_scancache_start (thread_p, &scan_cache, &hfid, class_oid, true, snapshot);
+      if (error != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      is_scan_started = true;
 
-  error = heap_attrinfo_start (thread_p, &class_oid, STATS_HISTOGRAM_N_VALUES, attr_ids, &attr_info);
-  if (error != NO_ERROR)
-    {
-      goto cleanup;
+      error = heap_attrinfo_start (thread_p, class_oid, STATS_HISTOGRAM_N_VALUES, attr_ids, &attr_info);
+      if (error != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      is_attrinfo_started = true;
     }
-  is_attrinfo_started = true;
 
   for (i = 0; i < n_keys; i++)
     {
@@ -1078,7 +1086,7 @@ xstats_get_histograms (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * keys, in
 
       if (!OID_ISNULL (&oids[i]))
 	{
-	  scan = heap_get_visible_version (thread_p, &oids[i], &class_oid, &recdes, &scan_cache, PEEK, NULL_CHN,
+	  scan = heap_get_visible_version (thread_p, &oids[i], class_oid, &recdes, &scan_cache, PEEK, NULL_CHN,
 					   HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 	  if (scan == S_SUCCESS)
 	    {
