@@ -12373,6 +12373,7 @@ heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int request
       value->do_increment = 0;
       value->last_attrepr = NULL;
       value->read_attrepr = NULL;
+      value->written_only = false;
       value->lazy_always_eager = false;
       value->rd_attrepr = NULL;	/* decoding plan resolved on the first record */
       value->oos_buf = NULL;
@@ -13622,6 +13623,13 @@ heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attr
 	  rv = internal_lob_make_locator_db_value (&value->dbvalue, TP_DOMAIN_TYPE (attrepr->domain), locator);
 	  value->state = HEAP_READ_ATTRVALUE;
 	  return rv;
+	}
+
+      if (value->written_only && (attrepr->type == DB_TYPE_VARCHAR || attrepr->type == DB_TYPE_CHAR)
+	  && pr_peek_compressed_string (raw->data, &value->dbvalue, attrepr->domain))
+	{
+	  value->state = HEAP_PACKED_ATTRVALUE;
+	  return NO_ERROR;
 	}
 
       /* read the value according to disk information that was found; the handler was
@@ -15838,45 +15846,6 @@ heap_attrinfo_plan_reused_oos_stubs (HEAP_CACHE_ATTRINFO * attr_info, RECDES * o
 }
 
 /*
- * heap_attrvalue_peek_packed () - peek the compressed form of a string attribute of a record that is written again
- *   return: true if the value was set, to HEAP_PACKED_ATTRVALUE; false if the attribute must be read as usual
- *   recdes(in): record; the value points into it
- *   value(in/out): attribute value, not initialized
- *   attr_info(in): attribute information
- *   layout(in): layout of the record
- *
- * Note: An UPDATE writes the columns it does not assign as the old record has them. Reading a compressed string
- *	 allocates memory for it twice and decompresses it, and nothing looks at the characters.
- */
-static bool
-heap_attrvalue_peek_packed (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINFO * attr_info,
-			    const HEAP_REC_LAYOUT * layout)
-{
-  OR_ATTRIBUTE *attrepr = value->read_attrepr;
-  RECDES raw = { -1, -1, REC_UNKNOWN, NULL };
-  bool is_oos, is_lob_locator;
-
-  if (attrepr == NULL || value->attr_type != HEAP_INSTANCE_ATTR || attrepr->is_fixed != 0
-      || (attrepr->type != DB_TYPE_VARCHAR && attrepr->type != DB_TYPE_CHAR)
-      || value->last_attrepr->type != attrepr->type)
-    {
-      return false;
-    }
-  if (heap_attrvalue_point_variable (recdes, layout, attr_info, attrepr, &raw, &is_oos, &is_lob_locator) != NO_ERROR
-      || is_oos || raw.data == NULL)
-    {
-      /* an error is met, and returned, again by the usual read */
-      return false;
-    }
-  if (!pr_peek_compressed_string (raw.data, &value->dbvalue, attrepr->domain))
-    {
-      return false;
-    }
-  value->state = HEAP_PACKED_ATTRVALUE;
-  return true;
-}
-
-/*
  * heap_attrinfo_set_uninitialized () - Read unitialized attributes
  *   return: NO_ERROR
  *   inst_oid(in): The instance oid
@@ -15884,7 +15853,7 @@ heap_attrvalue_peek_packed (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_
  *   attr_info(in/out): The attribute information structure which describe the
  *                      desired attributes
  *   oos_plan(in): per-column write plan, or NULL; a column that reuses its stub is not read
- *   has_packed(out): set to true if a compressed string was peeked as HEAP_PACKED_ATTRVALUE, which only a caller that
+ *   has_packed(out): set to true if a compressed string was read as HEAP_PACKED_ATTRVALUE, which only a caller that
  *                    writes the values again can take; NULL to read them all
  *
  * Note: Read the db values of the unitialized attributes from the
@@ -15972,15 +15941,16 @@ heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES
 	    {
 	      continue;
 	    }
-	  if (has_packed != NULL && layoutp != NULL && heap_attrvalue_peek_packed (recdes, value, attr_info, layoutp))
-	    {
-	      *has_packed = true;
-	      continue;
-	    }
+	  value->written_only = (has_packed != NULL);
 	  ret = heap_attrvalue_read (recdes, value, attr_info, layoutp);
+	  value->written_only = false;
 	  if (ret != NO_ERROR)
 	    {
 	      goto exit_on_error;
+	    }
+	  if (value->state == HEAP_PACKED_ATTRVALUE)
+	    {
+	      *has_packed = true;
 	    }
 	}
       else if (value->state == HEAP_WRITTEN_ATTRVALUE
@@ -18363,7 +18333,8 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   heap_oos_plan_vector oos_plan;
   std::set<int> incremented_attrids;
 
-  /* the values peeked in their compressed form are not for anyone who reads attr_info later */
+  /* an UPDATE writes the columns it does not assign as the old record has them. The strings read in their compressed
+   * form for that are not for anyone who reads attr_info later */
   struct packed_values
   {
     HEAP_CACHE_ATTRINFO *attr_info;

@@ -4339,6 +4339,28 @@ scan_open_dblink_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 }
 
 /*
+ * scan_mark_written_only () - tell the attribute cache of a scan which columns the block only writes to its list file
+ *   regu_list(in): the columns read for a row that qualifies (REGU_VARIABLE_WRITTEN_ONLY)
+ *   attr_cache(in/out): their attribute cache, just started
+ */
+static void
+scan_mark_written_only (regu_variable_list_node * regu_list, HEAP_CACHE_ATTRINFO * attr_cache)
+{
+  for (; regu_list != NULL; regu_list = regu_list->next)
+    {
+      if (REGU_VARIABLE_IS_FLAGED (&regu_list->value, REGU_VARIABLE_WRITTEN_ONLY))
+	{
+	  HEAP_ATTRVALUE *value = heap_attrvalue_locate (regu_list->value.value.attr_descr.id, attr_cache);
+
+	  if (value != NULL)
+	    {
+	      value->written_only = true;
+	    }
+	}
+    }
+}
+
+/*
  * scan_start_scan () - Start the scan process on the given scan identifier.
  *   return: NO_ERROR, or ER_code
  *   scan_id(out): Scan identifier
@@ -4439,6 +4461,7 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      heap_attrinfo_end (thread_p, hsidp->pred_attrs.attr_cache);
 	      goto exit_on_error;
 	    }
+	  scan_mark_written_only (hsidp->rest_regu_list, hsidp->rest_attrs.attr_cache);
 	  if (hsidp->cache_recordinfo != NULL)
 	    {
 	      /* initialize cache_recordinfo values */
@@ -4494,6 +4517,7 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      heap_attrinfo_end (thread_p, hsidp->pred_attrs.attr_cache);
 	      goto exit_on_error;
 	    }
+	  scan_mark_written_only (hsidp->rest_regu_list, hsidp->rest_attrs.attr_cache);
 	  hsidp->caches_inited = true;
 	}
       break;
@@ -4578,6 +4602,7 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      heap_attrinfo_end (thread_p, isidp->pred_attrs.attr_cache);
 	      goto exit_on_error;
 	    }
+	  scan_mark_written_only (isidp->rest_regu_list, isidp->rest_attrs.attr_cache);
 	  isidp->caches_inited = true;
 	  /* flag the leftmost predicate term's column(s) to stay eager; once per (re)arm with the cache init */
 	  eval_mark_first_term_attrs (isidp->scan_pred.pred_expr, isidp->pred_attrs.attr_cache);
