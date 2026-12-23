@@ -294,6 +294,7 @@ struct hjoin_spill_store
   HJOIN_PART *parts;		/* [num_parts] */
   QMGR_TEMP_FILE *tfile;	/* single TEMP_FILE_MEMBUF_NONE file for all partitions in this store */
   bool stream_flush;		/* true: probe/repartition output store; flush full head slot in place */
+  workmem_area_t *wm_area;	/* of the join: the buffers are a part of what it uses. NULL: reported nowhere */
 };
 
 typedef struct hjoin_part_seg HJOIN_PART_SEG;
@@ -524,6 +525,7 @@ struct hjoin_probe_exch
   int bps = 1;
   QUERY_ID query_id = NULL_QUERY_ID;
   rtmem_query_ctx_t *qctx = NULL;
+  workmem_area_t *wm_area = NULL;
   hjoin_probe_exch_lane *lanes = NULL;
   std::atomic<int> next_worker_id{ 0 };
   std::atomic<int> error_code{ NO_ERROR };
@@ -1428,10 +1430,11 @@ hjoin_compute_fanout_and_bps (UINT64 mem_limit, UINT64 est_build_bytes, int min_
  */
 
 static int
-hjoin_spill_store_init (HJOIN_SPILL_STORE * st, rtmem_query_ctx_t * qctx, QUERY_ID query_id, int num_parts, int bps,
-			size_t max_slots)
+hjoin_spill_store_init (HJOIN_SPILL_STORE * st, rtmem_query_ctx_t * qctx, workmem_area_t * wm_area, QUERY_ID query_id,
+			int num_parts, int bps, size_t max_slots)
 {
   memset (st, 0, sizeof (*st));
+  st->wm_area = wm_area;
   st->qctx = qctx;
   st->query_id = query_id;
   st->num_parts = num_parts;
@@ -1481,6 +1484,47 @@ hjoin_slot_reset (HJOIN_SLOT * slot, int bps)
   slot->page_tuples[3] = 0;
 }
 
+static inline size_t
+hjoin_spill_store_bytes (const HJOIN_SPILL_STORE * st)
+{
+  return st->alloc_slots * hjoin_slot_alloc_bytes (st->bps);
+}
+
+static inline void
+hjoin_spill_store_report (HJOIN_SPILL_STORE * st, int64_t slots)
+{
+  if (st->wm_area != NULL)
+    {
+      workmem_area_add_used_concurrent (st->wm_area, slots * (int64_t) hjoin_slot_alloc_bytes (st->bps));
+    }
+}
+
+static inline bool
+hjoin_spill_store_is_over_grant (const HJOIN_SPILL_STORE * st)
+{
+  return st->wm_area != NULL && st->wm_area->registered
+    && (__atomic_load_n (&st->wm_area->reported_used_bytes, __ATOMIC_RELAXED)
+	> __atomic_load_n (&st->wm_area->grant_bytes, __ATOMIC_RELAXED));
+}
+
+/* Whether the store may take one more buffer. max_slots is from the grant at the start of the join, which may be lower now.
+ * One buffer for each partition is never refused: with less, a page would be written for each row. */
+static bool
+hjoin_spill_store_may_grow (HJOIN_SPILL_STORE * st)
+{
+  if (st->max_slots > 0 && st->alloc_slots >= st->max_slots)
+    {
+      return false;
+    }
+  if (st->wm_area == NULL || !st->wm_area->registered)
+    {
+      return true;
+    }
+  size_t want =
+    __atomic_load_n (&st->wm_area->reported_used_bytes, __ATOMIC_RELAXED) + hjoin_slot_alloc_bytes (st->bps);
+  return want <= workmem_area_check_grant (st->wm_area, want) || st->alloc_slots < (size_t) st->num_parts;
+}
+
 static HJOIN_SLOT *
 hjoin_spill_store_alloc_slot (HJOIN_SPILL_STORE * st)
 {
@@ -1500,6 +1544,7 @@ hjoin_spill_store_alloc_slot (HJOIN_SPILL_STORE * st)
     }
   hjoin_slot_reset (s, st->bps);
   st->alloc_slots++;
+  hjoin_spill_store_report (st, 1);
   return s;
 }
 
@@ -1806,6 +1851,48 @@ hjoin_slot_try_append (HJOIN_SLOT * slot, UINT32 h32, const char *tpl, UINT32 tp
   return true;
 }
 
+static void
+hjoin_spill_store_free_one (HJOIN_SPILL_STORE * st)
+{
+  HJOIN_SLOT *nxt = st->free_slots->next;
+  hjoin_qctx_free (st->qctx, st->free_slots);
+  st->free_slots = nxt;
+  assert (st->alloc_slots > 0);
+  st->alloc_slots--;
+  hjoin_spill_store_report (st, -1);
+}
+
+static void
+hjoin_spill_store_free_pool_unused (HJOIN_SPILL_STORE * st)
+{
+  while (st->free_slots != NULL)
+    {
+      hjoin_spill_store_free_one (st);
+    }
+}
+
+/*
+ * hjoin_spill_store_trim () - give back the unused buffers the join has no grant for, and all when none will be used: a
+ *                             partition that was written once keeps to one buffer
+ */
+static void
+hjoin_spill_store_trim (HJOIN_SPILL_STORE * st)
+{
+  if (st->free_slots == NULL)
+    {
+      return;
+    }
+  bool is_growing = false;
+  for (int i = 0; i < st->num_parts && !is_growing; i++)
+    {
+      is_growing = !st->parts[i].was_flushed;
+    }
+  while (st->free_slots != NULL && (!is_growing || hjoin_spill_store_is_over_grant (st)))
+    {
+      hjoin_spill_store_free_one (st);
+    }
+}
+
 static int
 hjoin_spill_store_insert (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, int local_p, UINT32 h32, const char *tpl,
 			  UINT32 tpl_size)
@@ -1837,6 +1924,7 @@ hjoin_spill_store_insert (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, int l
 	    {
 	      return err;
 	    }
+	  hjoin_spill_store_trim (st);
 	  bool ok = hjoin_slot_try_append (head, h32, tpl, tpl_size, rec_len, payload);
 	  assert (ok);
 	  (void) ok;
@@ -1846,20 +1934,29 @@ hjoin_spill_store_insert (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, int l
 	}
     }
 
-  if (st->free_slots == NULL && st->max_slots > 0 && st->alloc_slots >= st->max_slots)
+  if (st->free_slots == NULL && !hjoin_spill_store_may_grow (st))
     {
-      int err = hjoin_spill_store_evict_one (thread_p, st, local_p);
-      if (err != NO_ERROR)
+      size_t before;
+      do			/* the grant may have fallen by more than one buffer */
 	{
-	  return err;
+	  before = st->alloc_slots;
+	  int err = hjoin_spill_store_evict_one (thread_p, st, local_p);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	  hjoin_spill_store_trim (st);
 	}
+      while (hjoin_spill_store_is_over_grant (st) && st->alloc_slots < before
+	     && st->alloc_slots > (size_t) st->num_parts);
+
       /* If eviction marked this partition flushed while leaving its full head slot in place, flush head in place. */
       if (part->was_flushed && part->mem_slots != NULL)
 	{
 	  HJOIN_SLOT *cur_head = part->mem_slots;
 	  if (!hjoin_slot_try_append (cur_head, h32, tpl, tpl_size, rec_len, payload))
 	    {
-	      err = hjoin_spill_store_flush_slot (thread_p, st, part, cur_head, false);
+	      int err = hjoin_spill_store_flush_slot (thread_p, st, part, cur_head, false);
 	      if (err != NO_ERROR)
 		{
 		  return err;
@@ -1910,21 +2007,6 @@ hjoin_spill_store_flush_all (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st)
 }
 
 static void
-hjoin_spill_store_free_pool_unused (HJOIN_SPILL_STORE * st)
-{
-  while (st->free_slots != NULL)
-    {
-      HJOIN_SLOT *nxt = st->free_slots->next;
-      hjoin_qctx_free (st->qctx, st->free_slots);
-      st->free_slots = nxt;
-      if (st->alloc_slots > 0)
-	{
-	  st->alloc_slots--;
-	}
-    }
-}
-
-static void
 hjoin_spill_store_destroy (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st)
 {
   if (st == NULL)
@@ -1943,6 +2025,7 @@ hjoin_spill_store_destroy (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st)
     }
   hjoin_free_slots (st->qctx, st->free_slots);
   st->free_slots = NULL;
+  hjoin_spill_store_report (st, -(int64_t) st->alloc_slots);
   st->alloc_slots = 0;
   if (st->tfile != NULL)
     {
@@ -3357,14 +3440,16 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
 
   int local_parts = bs->num_parts >> bs->lane_bits;
   size_t lane_max_slots = (bs->max_slots > 0) ? MAX ((size_t) local_parts, bs->max_slots >> bs->lane_bits) : 0;
-  int err = hjoin_spill_store_init (&lane->store, bs->qctx, bs->query_id, local_parts, bs->bps, lane_max_slots);
+  int err =
+    hjoin_spill_store_init (&lane->store, bs->qctx, &bs->wm_area, bs->query_id, local_parts, bs->bps, lane_max_slots);
   if (err != NO_ERROR)
     {
       return err;
     }
   lane->store_inited = true;
 
-  /* A chunk is freed as soon as its rows are in the slots: the chunks and the slots may each take the whole grant. */
+  /* A chunk is freed as soon as its rows are in the slots, and leaves what the join uses after they entered it: the chunks and
+   * the slots may each take the whole grant. */
   while (lane->retain_chunks != NULL && err == NO_ERROR)
     {
       HJOIN_ARENA_CHUNK *c = lane->retain_chunks;
@@ -3398,7 +3483,13 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
 	}
       lane->retain_chunks = c->next;
       c->next = NULL;
+      size_t gone = MIN (lane->wm_reported_bytes, sizeof (HJOIN_ARENA_CHUNK) + c->used);
       hjoin_free_chunks (bs->qctx, c);
+      if (bs->wm_area.registered)
+	{
+	  workmem_area_add_used_concurrent (&bs->wm_area, -((int64_t) gone));
+	  lane->wm_reported_bytes -= gone;
+	}
     }
 
   hjoin_free_chunks (bs->qctx, lane->retain_chunks);
@@ -4522,6 +4613,8 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
 	      tail->next = ht->adopted_slots;
 	      ht->adopted_slots = part->mem_slots;
 	      part->mem_slots = NULL;
+	      hjoin_spill_store_report (&bs->lanes[lid].store, -(int64_t) part->mem_slot_cnt);	/* hjoin_build_end () counts them */
+	      bs->lanes[lid].store.alloc_slots -= part->mem_slot_cnt;
 	      part->mem_slot_cnt = 0;
 	    }
 	}
@@ -6314,7 +6407,8 @@ hjoin_probe_exch_drain_lane (THREAD_ENTRY * thread_p, hjoin_probe_exch * exch, h
       if (err == NO_ERROR && exch->error_code.load (std::memory_order_acquire) == NO_ERROR && !lane->store_inited)
 	{
 	  int local_parts = exch->num_parts >> exch->lane_bits;
-	  err = hjoin_spill_store_init (&lane->store, exch->qctx, exch->query_id, local_parts, exch->bps, lane->max_slots);
+	  err = hjoin_spill_store_init (&lane->store, exch->qctx, exch->wm_area, exch->query_id, local_parts, exch->bps,
+					lane->max_slots);
 	  if (err == NO_ERROR)
 	    {
 	      lane->store.stream_flush = true;
@@ -6383,7 +6477,7 @@ hjoin_probe_exch_drain_lane (THREAD_ENTRY * thread_p, hjoin_probe_exch * exch, h
 }
 
 static void
-hjoin_probe_compute_store_budget (const HJOIN_BUILD_STATE * bs, int *out_bps, size_t * out_max_slots)
+hjoin_probe_compute_store_budget (HJOIN_BUILD_STATE * bs, int *out_bps, size_t * out_max_slots)
 {
   if (bs->mem_limit == 0)
     {
@@ -6394,7 +6488,8 @@ hjoin_probe_compute_store_budget (const HJOIN_BUILD_STATE * bs, int *out_bps, si
   UINT64 ht0_bytes = (bs->ht0 != NULL) ? (UINT64) bs->ht0->resident_bytes : 0ULL;
   UINT64 s2_bytes = (bs->s2_bloom != NULL) ? (UINT64) bs->s2_bloom->total_bytes : 0ULL;
   UINT64 used = ht0_bytes + s2_bytes;
-  UINT64 avail = (bs->mem_limit > used) ? (bs->mem_limit - used) : 0ULL;
+  UINT64 mem_limit = hjoin_cur_limit (bs, used);
+  UINT64 avail = (mem_limit > used) ? (mem_limit - used) : 0ULL;
   UINT32 sp = MAX (bs->spilled_parts, 1U);
   int pbps = bs->bps;
   while (pbps > 1 && (UINT64) sp * (UINT64) hjoin_slot_alloc_bytes (pbps) > avail)
@@ -6461,6 +6556,7 @@ hjoin_probe_ensure_exch (HJOIN_PROBE_STATE * lps)
   exch->bps = pbps;
   exch->query_id = lps->query_id;
   exch->qctx = bs->qctx;
+  exch->wm_area = &bs->wm_area;
   for (int l = 0; l < want; l++)
     {
       exch->lanes[l].lane_id = l;
@@ -6554,8 +6650,8 @@ hjoin_probe_spill_current_row (THREAD_ENTRY * thread_p, HJOIN_PROBE_STATE * ps, 
       size_t mslots = 0;
       hjoin_probe_compute_store_budget (ps->build_state, &pbps, &mslots);
       err =
-	hjoin_spill_store_init (&ps->probe_store, ps->build_state->qctx, ps->query_id, ps->build_state->num_parts, pbps,
-				mslots);
+	hjoin_spill_store_init (&ps->probe_store, ps->build_state->qctx, &ps->build_state->wm_area, ps->query_id,
+				ps->build_state->num_parts, pbps, mslots);
       if (err != NO_ERROR)
 	{
 	  return err;
@@ -6949,14 +7045,20 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
       ps->worker_exch = NULL;
     }
 
+  /* The build, and its work area, may be gone already: the area gave back all it had. */
   if (ps->probe_store_inited)
     {
+      ps->probe_store.wm_area = NULL;
       hjoin_spill_store_destroy (thread_p, &ps->probe_store);
       ps->probe_store_inited = false;
     }
 
   if (ps->probe_exch != NULL)
     {
+      for (int l = 0; l < ps->probe_exch->num_lanes; l++)
+	{
+	  ps->probe_exch->lanes[l].store.wm_area = NULL;
+	}
       hjoin_probe_exch_destroy (thread_p, ps->probe_exch);
       ps->probe_exch = NULL;
     }
@@ -10485,14 +10587,15 @@ hjoin_p2_repartition_and_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, 
   int f2 = 0;
   int bps2 = 1;
   size_t max_slots2 = 0;
-  hjoin_compute_fanout_and_bps (hjoin_cur_limit (bs, bs->mem_limit), eff_build->total_bytes, 1, &f2, &bps2, &max_slots2);
+  hjoin_compute_fanout_and_bps (hjoin_cur_limit (bs, bs->mem_limit), eff_build->total_bytes, 1, &f2, &bps2,
+				&max_slots2);
 
   HJOIN_SPILL_STORE d2_build;
   HJOIN_SPILL_STORE d2_probe;
   memset (&d2_build, 0, sizeof (d2_build));
   memset (&d2_probe, 0, sizeof (d2_probe));
 
-  int err = hjoin_spill_store_init (&d2_build, bs->qctx, ps->query_id, f2, bps2, max_slots2);
+  int err = hjoin_spill_store_init (&d2_build, bs->qctx, &bs->wm_area, ps->query_id, f2, bps2, max_slots2);
   if (err == NO_ERROR)
     {
       d2_build.stream_flush = true;
@@ -10500,7 +10603,7 @@ hjoin_p2_repartition_and_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, 
     }
   if (err == NO_ERROR)
     {
-      err = hjoin_spill_store_init (&d2_probe, bs->qctx, ps->query_id, f2, bps2, max_slots2);
+      err = hjoin_spill_store_init (&d2_probe, bs->qctx, &bs->wm_area, ps->query_id, f2, bps2, max_slots2);
     }
   if (err == NO_ERROR)
     {
@@ -10729,7 +10832,13 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
   bs->s2_bloom = NULL;
   if (bs->wm_area.registered)
     {
-      (void) workmem_area_set_used (&bs->wm_area, 0);
+      size_t probe_bytes = ps->probe_store_inited ? hjoin_spill_store_bytes (&ps->probe_store) : 0;
+      for (int l = 0; ps->probe_exch != NULL && l < ps->probe_exch->num_lanes; l++)
+	{
+	  probe_bytes +=
+	    ps->probe_exch->lanes[l].store_inited ? hjoin_spill_store_bytes (&ps->probe_exch->lanes[l].store) : 0;
+	}
+      (void) workmem_area_set_used (&bs->wm_area, probe_bytes);
     }
 
   /* Sweep any remaining probe exchange inboxes and flush all in-memory probe spill slots to disk. */
