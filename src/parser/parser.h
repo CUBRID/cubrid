@@ -228,6 +228,7 @@ extern "C"
   extern PT_NODE *pt_add_column_oid (PARSER_CONTEXT * parser, PT_NODE * stmt);
   extern PT_NODE *pt_add_row_classoid_name (PARSER_CONTEXT * parser, PT_NODE * statement, int server_op);
 
+  extern void pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern PT_NODE *pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern bool pt_is_locked_class_name (const char *name);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement);

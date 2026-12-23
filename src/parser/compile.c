@@ -70,6 +70,19 @@ struct pt_class_locks
   LC_PREFETCH_FLAGS *flags;
 };
 
+/* a statement of more classes is left to the class prefetch */
+#define PT_PRELOCK_MAX_CLASSES 64
+
+/* structure used for parser_walk_tree in pt_prelock_cached_classes */
+typedef struct pt_prelock_classes PT_PRELOCK_CLASSES;
+struct pt_prelock_classes
+{
+  int num_classes;
+  MOP classes[PT_PRELOCK_MAX_CLASSES];
+  bool has_user_class;		/* a system class name is never looked up as a synonym */
+  bool is_excluded;		/* the statement is left to the class prefetch */
+};
+
 enum pt_order_by_adjustment
 {
   PT_ADD_ONE,
@@ -77,6 +90,8 @@ enum pt_order_by_adjustment
 };
 
 static PT_NODE *pt_add_oid_to_select_list (PARSER_CONTEXT * parser, PT_NODE * statement, VIEW_HANDLING how);
+static bool pt_add_prelock_class (PT_PRELOCK_CLASSES * prelock, PT_NODE * spec);
+static PT_NODE *pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_count_entities (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spec, LC_PREFETCH_FLAGS flags);
 static PT_NODE *pt_find_lck_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -410,6 +425,160 @@ pt_compile (PARSER_CONTEXT * parser, PT_NODE * volatile statement)
   return statement;
 }
 
+
+/*
+ * pt_add_prelock_class () - collect the class a spec names, if it can be locked before the class prefetch
+ *   return: false if the statement is left to the class prefetch
+ *   prelock(in/out):
+ *   spec(in):
+ */
+static bool
+pt_add_prelock_class (PT_PRELOCK_CLASSES * prelock, PT_NODE * spec)
+{
+  PT_NODE *name = spec->info.spec.entity_name;
+  char realname[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  MOP class_mop;
+  int i;
+
+  /* The dblink rewrite looks up a qualified name without its owner, whether or not the class is locked. The class
+   * prefetch goes to the server for subclasses even if the class is locked, and locks a named partition as well. */
+  if (name->node_type != PT_NAME || name->info.name.original == NULL || name->info.name.resolved != NULL
+      || spec->info.spec.remote_server_name != NULL || spec->info.spec.partition != NULL
+      || spec->info.spec.only_all != PT_ONLY)
+    {
+      return false;
+    }
+
+  sm_user_specified_name (name->info.name.original, realname, DB_MAX_IDENTIFIER_LENGTH);
+  class_mop = ws_find_class (realname);
+  if (class_mop == NULL || WS_IS_DELETED (class_mop))
+    {
+      return false;
+    }
+
+  for (i = 0; i < prelock->num_classes; i++)
+    {
+      if (prelock->classes[i] == class_mop)
+	{
+	  return true;
+	}
+    }
+  if (prelock->num_classes == PT_PRELOCK_MAX_CLASSES)
+    {
+      return false;
+    }
+
+  prelock->classes[prelock->num_classes++] = class_mop;
+  if (!sm_check_system_class_by_name (name->info.name.original))
+    {
+      prelock->has_user_class = true;
+    }
+  return true;
+}
+
+/*
+ * pt_find_prelock_classes () - collect the classes of a statement for pt_prelock_cached_classes ()
+ *   return: node, unchanged
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): PT_PRELOCK_CLASSES
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_PRELOCK_CLASSES *prelock = (PT_PRELOCK_CLASSES *) arg;
+
+  if (node->node_type == PT_WITH_CLAUSE || node->node_type == PT_DBLINK_TABLE)
+    {
+      /* a reference to a CTE still looks like a table name (pt_resolve_cte_specs ()) */
+      prelock->is_excluded = true;
+    }
+  else if (node->node_type == PT_SPEC && node->info.spec.entity_name != NULL)
+    {
+      prelock->is_excluded = !pt_add_prelock_class (prelock, node);
+    }
+
+  if (prelock->is_excluded)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * pt_prelock_cached_classes () - take the locks of pt_class_pre_fetch () before the dblink rewrite, which does not ask
+ *                                the server whether the name of a locked class is a synonym
+ *   return: none; as in pt_class_pre_fetch (), a lock that is not granted is an error of the parser
+ *   parser(in):
+ *   statement(in):
+ *
+ * Note: The class name cache only chooses what to lock: another client may have dropped a cached class and created a
+ *       synonym of its name. All the classes are locked in one request or none is, since the server orders the locks
+ *       by OID only within a request.
+ */
+void
+pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_PRELOCK_CLASSES prelock;
+  const char *names[PT_PRELOCK_MAX_CLASSES];
+  LOCK locks[PT_PRELOCK_MAX_CLASSES];
+  int need_subclasses[PT_PRELOCK_MAX_CLASSES];
+  LC_PREFETCH_FLAGS flags[PT_PRELOCK_MAX_CLASSES];
+  LOCK lock_rr_tran = NULL_LOCK;
+  int i;
+
+  if (!PT_IS_QUERY (statement) && statement->node_type != PT_INSERT && statement->node_type != PT_UPDATE
+      && statement->node_type != PT_DELETE && statement->node_type != PT_MERGE)
+    {
+      return;
+    }
+
+  prelock.num_classes = 0;
+  prelock.has_user_class = false;
+  prelock.is_excluded = false;
+  (void) parser_walk_tree (parser, statement, pt_find_prelock_classes, &prelock, NULL, NULL);
+  if (prelock.is_excluded || !prelock.has_user_class)
+    {
+      return;
+    }
+
+  for (i = 0; i < prelock.num_classes; i++)
+    {
+      names[i] = sm_ch_name ((MOBJ) prelock.classes[i]->object);
+      locks[i] = locator_fetch_mode_to_lock (DB_FETCH_READ, LC_CLASS, LC_FETCH_CURRENT_VERSION);
+      need_subclasses[i] = 0;
+      flags[i] = LC_PREF_FLAG_LOCK;
+    }
+  if (TM_TRAN_ISOLATION () >= TRAN_REPEATABLE_READ && TM_TRAN_REP_READ_LOCK () == NULL_LOCK)
+    {
+      lock_rr_tran = S_LOCK;
+    }
+
+  switch (locator_lockhint_classes (prelock.num_classes, names, locks, need_subclasses, flags, true, lock_rr_tran))
+    {
+    case LC_CLASSNAME_EXIST:
+      break;
+
+    case LC_CLASSNAME_DELETED:
+      /* The reply does not tell which class is gone. Forget them all, or every compilation would ask in vain; the class
+       * prefetch brings back the others. A name enters the cache only with its class object, so dropping the names alone
+       * would lose them. */
+      for (i = 0; i < prelock.num_classes; i++)
+	{
+	  if (ws_get_lock (prelock.classes[i]) == NULL_LOCK)
+	    {
+	      ws_decache (prelock.classes[i]);
+	    }
+	}
+      er_clear ();
+      break;
+
+    default:
+      PT_ERRORc (parser, statement, db_error_string (3));
+      break;
+    }
+}
 
 /*
  * pt_class_pre_fetch () - minimize potential deadlocks by prefetching
