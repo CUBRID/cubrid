@@ -165,7 +165,6 @@ struct lob_locator_entry
   std::string m_key;
 };
 
-static void lob_locator_put_meta (const char *locator, std::string &meta_name);  // copy meta from locator
 static bool lob_locator_key_is_system_generated (const char *key);
 static void lob_locator_set_tree_key (lob_locator_entry &entry, const char *locator);
 static void lob_locator_free (lob_locator_entry *&entry);
@@ -354,23 +353,6 @@ xtx_drop_lob_locator (cubthread::entry *thread_p, const char *locator)
   return NO_ERROR;
 }
 
-void
-lob_locator_put_meta (const char *locator, std::string &meta_name)
-{
-  const char *keyp = lob_locator_key (locator);
-  const char *metap = lob_locator_meta (locator);
-
-  if (keyp == NULL || metap == NULL || keyp - 1 <= metap)
-    {
-      assert (false);
-      return;
-    }
-  size_t diff = (size_t) (keyp - metap - 1);
-
-  meta_name.append (metap, diff);
-  meta_name[diff] = '\0';
-}
-
 /*
  * lob_locator_key_is_system_generated () - whether the key of a locator has the format of the part that external
  *                                          storage generates for a name
@@ -493,15 +475,14 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 		      break;
 		    }
 
-		  /* rollback file renaming */
-		  if (strcmp (entry->top->locator, savept->locator) != 0)
+		  /* Rollback file renaming. The restored row refers to the previous locator, so move the file back to
+		   * exactly that locator. A name made again from the previous one would differ from it. */
+		  if (strcmp (entry->top->locator, savept->locator) != 0
+		      && es_move_file (entry->top->locator, savept->locator) != NO_ERROR)
 		    {
-		      std::string meta_name;
-
-		      assert (lob_locator_is_valid (savept->locator));
-		      lob_locator_put_meta (savept->locator, meta_name);
-		      /* ignore return value */
-		      (void) es_rename_file (entry->top->locator, meta_name.c_str (), savept->locator);
+		      /* The rollback cannot stop here, and es_move_file () has set the error. Keep the name that the
+		       * file still has, so that a later deletion finds the file. */
+		      std::strcpy (savept->locator, entry->top->locator);
 		    }
 		  tmp = entry->top;
 		  entry->top = savept;
