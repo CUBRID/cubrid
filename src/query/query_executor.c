@@ -2350,6 +2350,15 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 		}
 	    }
 	  memset (&p->s_id.scan_stats, 0, sizeof (SCAN_STATS));
+	  if (p->s_id.type == S_HEAP_SCAN)
+	    {
+	      /* opening the scan resets it too, but a scan that only parallel workers ran is not opened here */
+	      p->s_id.s.hsid.batch_why_not = NULL;
+	    }
+	  if (p->px_expr_compile_dump != NULL)
+	    {
+	      free_and_init (p->px_expr_compile_dump);
+	    }
 
 	  /* partition_stats points into parts, which is freed here or was freed on an open error; a cached
 	   * XASL clone keeps the spec, and the next trace-on scan would write through the stale pointer */
@@ -3228,9 +3237,10 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 		  pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.non_recursive_part, is_final, false);
 		}
 	    }
-	  else if (xasl->proc.cte.non_recursive_part->status != XASL_INITIALIZED)
+	  else
 	    {
-	      /* non_recursive_part not cleared yet. Set flag to clear the values allocated at unpacking. */
+	      /* whatever its status: a subquery job leaves the part XASL_INITIALIZED with its pruned partitions and trace,
+	       * and a parallel scan worker adds the trace of its clone to a part that never ran here */
 	      pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.non_recursive_part, is_final, false);
 	    }
 	}
@@ -3250,9 +3260,8 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 		  pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.recursive_part, is_final, false);
 		}
 	    }
-	  else if (xasl->proc.cte.recursive_part->status != XASL_INITIALIZED)
+	  else
 	    {
-	      /* recursive_part not cleared yet. Set flag to clear the values allocated at unpacking. */
 	      pg_cnt += qexec_clear_xasl (thread_p, xasl->proc.cte.recursive_part, is_final, false);
 	    }
 	}
@@ -3397,6 +3406,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
       memset (&xasl->groupby_stats, 0, sizeof (GROUPBY_STATS));
       memset (&xasl->xasl_stats, 0, sizeof (XASL_STATS));
       memset (&xasl->func_stats, 0, sizeof (FUNC_STATS));
+      memset (&xasl->memoize_stats, 0, sizeof (MEMOIZE_STATS));
       if (xasl->type == HASHBUILD_PROC)
 	{
 	  hjoin_build_stats_reset (&xasl->proc.hashbuild.stats);
