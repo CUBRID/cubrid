@@ -196,6 +196,8 @@ struct arith_list_node
 
   /* NOTE: The following member is only used on server internally. */
   struct drand48_data *rand_seed;	/* seed to be used to generate pseudo-random sequence */
+  QSTR_KEPT_BUFFER kept = {};	/* where a T_CONCAT, T_STRCAT or T_SUBSTRING puts its value; its size is set at unpack
+				 * (stx_arith_kept_size), and what clears value frees it (qexec_clear_arith_list) */
 };
 
 typedef struct function_node FUNCTION_TYPE;

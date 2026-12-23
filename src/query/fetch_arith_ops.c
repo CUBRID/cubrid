@@ -1350,14 +1350,16 @@ fetch_op_substring (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	  db_make_null (&tmp_arg3);
 	}
 
-      if (db_string_substring (arithptr->misc_operand, peek_left, &tmp_arg2, &tmp_arg3, arithptr->value) != NO_ERROR)
+      if (db_string_substring (arithptr->misc_operand, peek_left, &tmp_arg2, &tmp_arg3, arithptr->value,
+			       &arithptr->kept) != NO_ERROR)
 	{
 	  return ER_FAILED;
 	}
     }
   else
     {
-      if (db_string_substring (arithptr->misc_operand, peek_left, peek_right, peek_third, arithptr->value) != NO_ERROR)
+      if (db_string_substring (arithptr->misc_operand, peek_left, peek_right, peek_third, arithptr->value,
+			       &arithptr->kept) != NO_ERROR)
 	{
 	  return ER_FAILED;
 	}

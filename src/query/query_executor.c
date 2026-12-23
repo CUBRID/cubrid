@@ -1921,6 +1921,10 @@ qexec_clear_arith_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ARITH_TYPE 
     }
 
   pr_clear_value (list->value);
+  if (list->kept.buf != NULL)
+    {
+      db_private_free_and_init (thread_p, list->kept.buf);
+    }
   pg_cnt += qexec_clear_regu_var (thread_p, xasl_p, list->leftptr, is_final, for_parallel_aptr);
   pg_cnt += qexec_clear_regu_var (thread_p, xasl_p, list->rightptr, is_final, for_parallel_aptr);
   pg_cnt += qexec_clear_regu_var (thread_p, xasl_p, list->thirdptr, is_final, for_parallel_aptr);
@@ -2729,6 +2733,8 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	case TARGET_REGUVAL_LIST:
 	  break;
 	case TARGET_DBLINK:
+	  pg_cnt +=
+	    qexec_clear_regu_list (thread_p, xasl_p, p->s.dblink_node.corr_key_regu_list, is_final, for_parallel_aptr);
 	  break;
 	case TARGET_HASH_PROBE:
 	  hjoin_probe_clear (thread_p, xasl_p);

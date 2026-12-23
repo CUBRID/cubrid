@@ -347,7 +347,7 @@ static int qstr_append (unsigned char *s1, int s1_length, int s1_precision, DB_T
 static int qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_precision, DB_TYPE s1_type,
 			     const unsigned char *s2, int s2_length, int s2_size, int s2_precision, DB_TYPE s2_type,
 			     INTL_CODESET codeset, unsigned char **result, int *result_length, int *result_size,
-			     DB_DATA_STATUS * data_status);
+			     DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept);
 static int qstr_bit_concatenate (const unsigned char *s1, int s1_length, int s1_precision, DB_TYPE s1_type,
 				 const unsigned char *s2, int s2_length, int s2_precision, DB_TYPE s2_type,
 				 unsigned char **result, int *result_length, int *result_size, DB_TYPE * result_type,
@@ -370,7 +370,7 @@ static int qstr_bit_position (const unsigned char *sub_string, int sub_length, c
 			      int src_length, int *position);
 static int shift_left (unsigned char *bit_string, int bit_string_size);
 static int qstr_substring (const unsigned char *src, int src_length, int start, int length, INTL_CODESET codeset,
-			   unsigned char **r, int *r_length, int *r_size);
+			   unsigned char **r, int *r_length, int *r_size, QSTR_KEPT_BUFFER * kept);
 static int qstr_bit_substring (const unsigned char *src, int src_length, int start, int length, unsigned char **r,
 			       int *r_length);
 static void left_nshift (const unsigned char *bit_string, int bit_string_size, int shift_amount, unsigned char *r,
@@ -1070,6 +1070,30 @@ db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string
 }
 #endif
 
+/* whether str is in the buffer an expression node keeps */
+static inline bool
+qstr_is_kept (const QSTR_KEPT_BUFFER * kept, const void *str)
+{
+  return kept != NULL && kept->buf != NULL && (const char *) str >= kept->buf
+    && (const char *) str < kept->buf + kept->max_size;
+}
+
+/* size bytes for a result: the kept buffer when they fit, which the first such result allocates, else a new block.
+ * NULL: the allocation failed and the error is set */
+static inline unsigned char *
+qstr_alloc_result (QSTR_KEPT_BUFFER * kept, size_t size)
+{
+  if (kept == NULL || size > (size_t) kept->max_size)
+    {
+      return (unsigned char *) db_private_alloc (NULL, size);
+    }
+  if (unlikely (kept->buf == NULL))
+    {
+      kept->buf = (char *) db_private_alloc (NULL, kept->max_size);
+    }
+  return (unsigned char *) kept->buf;
+}
+
 /*
  * db_string_concatenate () -
  *
@@ -1078,6 +1102,7 @@ db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string
  *          string2: Right string to concatenate.
  *           result: Result of concatenation of both strings.
  *      data_status: DB_DATA_STATUS which indicates if truncation occurred.
+ *             kept: buffer the result goes into when it fits; NULL: a new one, which the result owns.
  *
  * Returns: int
  *
@@ -1093,7 +1118,7 @@ db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string
 
 int
 db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VALUE * result,
-		       DB_DATA_STATUS * data_status)
+		       DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept)
 {
   QSTR_CATEGORY string1_code_set, string2_code_set;
   int error_status = NO_ERROR;
@@ -1310,7 +1335,7 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 					   DB_GET_UCHAR (string2), (int) db_get_string_length ((DB_VALUE *) string2),
 					   (int) db_get_string_size (string2),
 					   (int) QSTR_VALUE_PRECISION (string2), DB_VALUE_DOMAIN_TYPE (string2),
-					   codeset, &r, &r_length, &r_size, data_status);
+					   codeset, &r, &r_length, &r_size, data_status, kept);
 
 	  pr_clear_value (&temp);
 
@@ -1337,7 +1362,7 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 				      common_coll);
 	      r[r_size] = 0;
 	      result->data.ch.medium.length = r_length;
-	      result->need_clear = true;
+	      result->need_clear = !qstr_is_kept (kept, r);
 	    }
 	}
     }
@@ -2154,6 +2179,7 @@ db_string_position (const DB_VALUE * sub_string, const DB_VALUE * src_string, DB
  *              start_pos: Character position to begin extraction from.
  *      extraction_length: Number of characters to extract (Optional).
  *             sub_string: Extracted subtring is returned here.
+ *                   kept: Buffer a character sub-string goes into when it fits, or NULL.
  *
  * Returns: int
  *
@@ -2169,7 +2195,7 @@ db_string_position (const DB_VALUE * sub_string, const DB_VALUE * src_string, DB
 
 int
 db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_string, const DB_VALUE * start_position,
-		     const DB_VALUE * extraction_length, DB_VALUE * sub_string)
+		     const DB_VALUE * extraction_length, DB_VALUE * sub_string, QSTR_KEPT_BUFFER * kept)
 {
   int error_status = NO_ERROR;
   int extraction_length_is_null = false;
@@ -2258,14 +2284,14 @@ db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_str
 		}
 
 	      error_status = qstr_substring (string, string_len, start_offset, extract_nchars,
-					     db_get_string_codeset (src_string), &sub, &sub_length, &sub_size);
+					     db_get_string_codeset (src_string), &sub, &sub_length, &sub_size, kept);
 	      if (error_status == NO_ERROR && sub != NULL)
 		{
 		  qstr_make_typed_string (result_type, sub_string, DB_VALUE_PRECISION (src_string), (char *) sub,
 					  sub_size, db_get_string_codeset (src_string),
 					  db_get_string_collation (src_string));
 		  sub[sub_size] = 0;
-		  sub_string->need_clear = true;
+		  sub_string->need_clear = !qstr_is_kept (kept, sub);
 		}
 	    }
 	  else
@@ -9453,6 +9479,7 @@ qstr_append (unsigned char *s1, int s1_length, int s1_precision, DB_TYPE s1_type
  *  result_length: (OUT) Character length of <result>.
  *    result_size: (OUT) Byte size of <result>.
  *    result_type: (OUT) Domain type of <result>
+ *           kept: (IN)  Buffer a variable-length <result> goes into when it fits, or NULL.
  *
  * Returns:
  *
@@ -9464,7 +9491,7 @@ static int
 qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_precision, DB_TYPE s1_type,
 		  const unsigned char *s2, int s2_length, int s2_size, int s2_precision, DB_TYPE s2_type,
 		  INTL_CODESET codeset, unsigned char **result, int *result_length, int *result_size,
-		  DB_DATA_STATUS * data_status)
+		  DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept)
 {
   int copy_length, copy_size;
   int pad1_length, pad2_length;
@@ -9595,7 +9622,8 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_pr
 	}
 
       /* Allocate the result string */
-      *result = (unsigned char *) db_private_alloc (NULL, (size_t) (*result_size) + 1);
+      assert (!qstr_is_kept (kept, s1) && !qstr_is_kept (kept, s2));
+      *result = qstr_alloc_result (kept, (size_t) (*result_size) + 1);
       if (*result == NULL)
 	{
 	  goto mem_error;
@@ -10747,6 +10775,7 @@ shift_left (unsigned char *bit_string, int bit_string_size)
  *         start_position: Starting character position of sub-string.
  *      extraction_length: Length of sub-string.
  *             sub_string: Returned sub-string.
+ *                   kept: Buffer the sub-string goes into when it fits, or NULL.
  *
  * Returns: void
  *
@@ -10762,7 +10791,7 @@ shift_left (unsigned char *bit_string, int bit_string_size)
 
 static int
 qstr_substring (const unsigned char *src, int src_length, int start, int length, INTL_CODESET codeset,
-		unsigned char **r, int *r_length, int *r_size)
+		unsigned char **r, int *r_length, int *r_size, QSTR_KEPT_BUFFER * kept)
 {
   int error_status = NO_ERROR;
   const unsigned char *sub;
@@ -10809,7 +10838,8 @@ qstr_substring (const unsigned char *src, int src_length, int start, int length,
   sub = &(src[leading_bytes]);
   intl_char_size ((unsigned char *) sub, *r_length, codeset, r_size);
 
-  *r = (unsigned char *) db_private_alloc (NULL, (size_t) ((*r_size) + 1));
+  assert (!qstr_is_kept (kept, src));
+  *r = qstr_alloc_result (kept, (size_t) ((*r_size) + 1));
   if (*r == NULL)
     {
       assert (er_errid () != NO_ERROR);

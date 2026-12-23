@@ -7713,6 +7713,62 @@ stx_arith_cast_target (const ARITH_TYPE * arith, int i, DB_TYPE src_type)
     }
 }
 
+/* the bytes a string operand's value takes at most, as the plan tells: a node's own bound, else the declared length;
+ * -1 where it tells none */
+static int
+stx_string_operand_size (const REGU_VARIABLE * operand)
+{
+  if (operand == NULL)
+    {
+      return -1;
+    }
+  if ((operand->type == TYPE_INARITH || operand->type == TYPE_OUTARITH) && operand->value.arithptr->kept.max_size > 0)
+    {
+      return operand->value.arithptr->kept.max_size - 1;
+    }
+  const TP_DOMAIN *domain = operand->domain;
+  if (domain == NULL || !TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (domain)) || domain->precision <= 0
+      || domain->precision > QSTR_KEPT_BUFFER_LIMIT)
+    {
+      return -1;
+    }
+  return domain->precision * INTL_CODESET_MULT (TP_DOMAIN_CODESET (domain));
+}
+
+/*
+ * stx_arith_kept_size () - the size of the buffer a node keeps for its results (ARITH_TYPE.kept), its operands restored
+ *   return: bytes, or 0: the node takes and frees memory at each row, as its results have no bound the plan tells or
+ *	     one over QSTR_KEPT_BUFFER_LIMIT.  A result over its bound (a longer bind, another codeset) is not wrong:
+ *	     the operator takes memory for that row (qstr_alloc_result)
+ */
+static int
+stx_arith_kept_size (const ARITH_TYPE * arith)
+{
+  int size;
+
+  if (arith->domain == NULL || TP_DOMAIN_TYPE (arith->domain) != DB_TYPE_VARCHAR)
+    {
+      return 0;
+    }
+  switch (arith->opcode)
+    {
+    case T_CONCAT:
+    case T_STRCAT:
+      {
+	const int left = stx_string_operand_size (arith->leftptr);
+	const int right = stx_string_operand_size (arith->rightptr);
+	size = left < 0 || right < 0 ? -1 : left + right;
+	break;
+      }
+    case T_SUBSTRING:
+      size = stx_string_operand_size (arith->leftptr);
+      break;
+    default:
+      return 0;
+    }
+  return size >= 0 && size < QSTR_KEPT_BUFFER_LIMIT ? size + 1 : 0;
+}
+
 static char *
 stx_build_arith_type (THREAD_ENTRY * thread_p, char *ptr, ARITH_TYPE * arith_type)
 {
@@ -7807,8 +7863,11 @@ stx_build_arith_type (THREAD_ENTRY * thread_p, char *ptr, ARITH_TYPE * arith_typ
       arith_type->pred = NULL;
     }
 
-  /* This member is only used on server internally. */
+  /* These members are only used on server internally. */
   arith_type->rand_seed = NULL;
+  arith_type->kept.buf = NULL;
+  /* an index's expression is evaluated outside a query, which has no one end that frees the buffer */
+  arith_type->kept.max_size = xasl_unpack_info->index_stream ? 0 : stx_arith_kept_size (arith_type);
 
   /* CBRD-27583: NVL, IFNULL, COALESCE, NVL2, NULLIF, LEAST and GREATEST cast the operand a row picks into
    * the node's domain, which XASL generation fixed; a node of no fixed domain is the generation's defect, refused here

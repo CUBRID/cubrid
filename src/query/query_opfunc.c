@@ -127,7 +127,8 @@ static int qdata_add_short_to_date (DB_VALUE * date_val_p, short s, DB_VALUE * r
 static int qdata_add_int_to_date (DB_VALUE * date_val_p, int i, DB_VALUE * result_p, TP_DOMAIN * domain_p);
 static int qdata_add_bigint_to_date (DB_VALUE * date_val_p, DB_BIGINT i, DB_VALUE * result_p, TP_DOMAIN * domain_p);
 
-static int qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p);
+static int qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p,
+				     QSTR_KEPT_BUFFER * kept);
 static int qdata_add_sequence_to_dbval (DB_VALUE * seq_val_p, DB_VALUE * dbval_p, DB_VALUE * result_p,
 					TP_DOMAIN * domain_p, DB_TYPE planned, TP_VALUE_CONVERTER result_conv);
 static int qdata_add_time_to_dbval (DB_VALUE * time_val_p, DB_VALUE * dbval_p, DB_VALUE * result_p);
@@ -1950,11 +1951,12 @@ qdata_add_bigint_to_date (DB_VALUE * date_val_p, DB_BIGINT bi, DB_VALUE * result
 }
 
 static int
-qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p)
+qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p, QSTR_KEPT_BUFFER * kept)
 {
   DB_DATA_STATUS data_stat;
 
-  if ((db_string_concatenate (dbval1_p, dbval2_p, result_p, &data_stat) != NO_ERROR) || (data_stat != DATA_STATUS_OK))
+  if ((db_string_concatenate (dbval1_p, dbval2_p, result_p, &data_stat, kept) != NO_ERROR)
+      || (data_stat != DATA_STATUS_OK))
     {
       return ER_FAILED;
     }
@@ -5010,7 +5012,7 @@ qdata_arith_dbval (OPERATOR_TYPE opcode, const DOMAIN_ARITH * arith, DB_VALUE * 
       break;
 
     case DOMAIN_ARITH_STRING:
-      error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p);
+      error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p, NULL);
       break;
 
     case DOMAIN_ARITH_COLLECTION:
@@ -5189,11 +5191,11 @@ qdata_extract_dbval (const MISC_OPERAND extr_operand, DB_VALUE * dbval_p, DB_VAL
  *   res(in)    :
  *   domain(in) :
  *   arith(in)  : CBRD-27583: the node, whose converters of its operands into its domain (ARITH_TYPE.conv) give an
- *		  operand that is the value its type; NULL for none
+ *		  operand that is the value its type, and whose kept buffer takes the string; NULL for none
  */
 int
 qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p, tp_domain * domain_p,
-		    DB_TYPE planned, TP_VALUE_CONVERTER result_conv, const ARITH_TYPE * arith)
+		    DB_TYPE planned, TP_VALUE_CONVERTER result_conv, ARITH_TYPE * arith)
 {
   DB_TYPE type1, type2;
   int error = NO_ERROR;
@@ -5285,7 +5287,7 @@ qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_
     case DB_TYPE_VARBIT:
       if (dbval1_p != NULL && dbval2_p != NULL)
 	{
-	  error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p);
+	  error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p, arith != NULL ? &arith->kept : NULL);
 	}
       break;
 

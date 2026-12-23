@@ -60,6 +60,8 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+#define EXPR_INTEGER_STRING_SIZE (TP_BIGINT_PRECISION + 2)	/* a BIGINT's sign and digits, and the terminator */
+
 #define EXPR_MAX_STEPS 128	/* a list needing more is left to the interpreted path */
 
 /* A node this deep in one program is compiled as a program of its own behind one step, before any table can run
@@ -870,6 +872,52 @@ expr_k_cast_strict (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
     }
   return NO_ERROR;
 }
+
+/* CAST of an INTEGER or a BIGINT into a VARCHAR that holds any of them.  The slot's value owns its string, as another
+ * cast's does, and no other step writes the slot: every string in it is a block of EXPR_INTEGER_STRING_SIZE bytes,
+ * which takes the next row's digits.  A NULL frees it. */
+static inline int
+expr_cast_integer_varchar (EXPR_STEP * step, DB_BIGINT number)
+{
+  char *string;
+
+  if (DB_IS_NULL (step->out))
+    {
+      string = (char *) db_private_alloc (NULL, EXPR_INTEGER_STRING_SIZE);
+      if (string == NULL)
+	{
+	  return ER_FAILED;
+	}
+    }
+  else
+    {
+      assert (step->out->need_clear);
+      string = CONST_CAST (char *, step->out->data.ch.medium.buf);
+    }
+  tp_ltoa (number, string, 10);
+  db_make_varchar (step->out, step->domain->precision, string, strlen (string), TP_DOMAIN_CODESET (step->domain),
+		   TP_DOMAIN_COLLATION (step->domain));
+  step->out->need_clear = true;
+  return NO_ERROR;
+}
+
+#define EXPR_CAST_INTEGER_VARCHAR_KERNEL(name, type, get) \
+static int \
+name (EXPR_STEP * step, EXPR_EVAL_CTX * ctx) \
+{ \
+  const DB_VALUE *src = *step->arg1p; \
+  if (DB_IS_NULL (src)) \
+    { \
+      pr_clear_value (step->out); \
+      db_make_null (step->out); \
+      return NO_ERROR; \
+    } \
+  assert (DB_VALUE_DOMAIN_TYPE (src) == (type)); \
+  return expr_cast_integer_varchar (step, get (src)); \
+}
+
+EXPR_CAST_INTEGER_VARCHAR_KERNEL (expr_k_cast_int_varchar, DB_TYPE_INTEGER, db_get_int)
+EXPR_CAST_INTEGER_VARCHAR_KERNEL (expr_k_cast_bigint_varchar, DB_TYPE_BIGINT, db_get_bigint)
 
 /* ---- EXTRACT over a DATE operand ---- */
 
@@ -2074,6 +2122,8 @@ expr_step_hoist (EXPR_BUILD_CTX * bctx, EXPR_STEP * step, int cell, int c1, int 
   X (nvl) \
   X (cast) \
   X (cast_strict) \
+  X (cast_int_varchar) \
+  X (cast_bigint_varchar) \
   X (extract_date) \
   X (extract_time) \
   X (extract_datetime) \
@@ -2898,6 +2948,16 @@ expr_node_type (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu)
       return (domain != NULL) ? TP_DOMAIN_TYPE (domain) : DB_TYPE_UNKNOWN;
     }
   return expr_leaf_type (bctx, regu);
+}
+
+/* whether a cast is one of the integer cast kernels' (expr_cast_integer_varchar ()): the VARCHAR holds any number of
+ * the type, so that neither cast rejects or cuts one */
+static bool
+expr_cast_is_integer_varchar (DB_TYPE src_type, const TP_DOMAIN * domain)
+{
+  return (src_type == DB_TYPE_INTEGER || src_type == DB_TYPE_BIGINT) && TP_DOMAIN_TYPE (domain) == DB_TYPE_VARCHAR
+    && domain->collation_flag == TP_DOMAIN_COLL_NORMAL && domain->next == NULL
+    && (domain->precision == TP_FLOATING_PRECISION_VALUE || domain->precision >= EXPR_INTEGER_STRING_SIZE - 1);
 }
 
 /* generic tp_value_compare () is only used for same-type pairs the interpreted path
@@ -6127,6 +6187,8 @@ expr_cell_once_value (const EXPR_BUILD_CTX * bctx, int c, signed char *memo)
 	case EXPR_KID_nvl:
 	case EXPR_KID_cast:
 	case EXPR_KID_cast_strict:
+	case EXPR_KID_cast_int_varchar:
+	case EXPR_KID_cast_bigint_varchar:
 	case EXPR_KID_extract_date:
 	case EXPR_KID_extract_time:
 	case EXPR_KID_extract_datetime:
@@ -7040,7 +7102,13 @@ expr_compile_node_impl (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * comp
 	      {
 		return cell;
 	      }
-	    step = expr_new_step_with_cell (bctx, force ? EXPR_KID_cast : EXPR_KID_cast_strict, &cell);
+	    const DB_TYPE src_type = expr_node_type (bctx, arith->rightptr);
+	    int kernel = force ? EXPR_KID_cast : EXPR_KID_cast_strict;
+	    if (exec_domain != NULL && expr_cast_is_integer_varchar (src_type, exec_domain))
+	      {
+		kernel = src_type == DB_TYPE_INTEGER ? EXPR_KID_cast_int_varchar : EXPR_KID_cast_bigint_varchar;
+	      }
+	    step = expr_new_step_with_cell (bctx, kernel, &cell);
 	    if (step == NULL)
 	      {
 		return -1;
@@ -8596,7 +8664,8 @@ expr_prog_step_info (const EXPR_PROG * prog, int step_idx, EXPR_STEP_INFO * out)
     {
       out->cls = EXPR_STEP_JUMP_NULL_ARITH;
     }
-  else if (k == EXPR_KID_cast || k == EXPR_KID_cast_strict)
+  else if (k == EXPR_KID_cast || k == EXPR_KID_cast_strict || k == EXPR_KID_cast_int_varchar
+	   || k == EXPR_KID_cast_bigint_varchar)
     {
       out->cls = EXPR_STEP_CAST;
     }
@@ -8739,6 +8808,10 @@ expr_kernel_name (int kernel)
     EXPR_KID_cast, "cast"},
     {
     EXPR_KID_cast_strict, "cast_strict"},
+    {
+    EXPR_KID_cast_int_varchar, "cast_int_varchar"},
+    {
+    EXPR_KID_cast_bigint_varchar, "cast_bigint_varchar"},
     {
     EXPR_KID_case_branch, "case_branch"},
     {

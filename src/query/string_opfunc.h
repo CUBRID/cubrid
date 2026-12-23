@@ -207,17 +207,30 @@ extern int get_day (int month, int day, int year);
 extern int db_string_compare (const DB_VALUE * string1, const DB_VALUE * string2, DB_VALUE * result);
 extern int db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string2, DB_VALUE * db_result,
 				    TP_DOMAIN * key_domain);
+/* A buffer an expression node keeps for its results, row after row: the plan bounds them by max_size bytes, the
+ * terminator included, and the first result allocates it.  A result that points into it does not own it (need_clear is
+ * off) and holds until the node's next evaluation, as one that owns its memory does. */
+typedef struct qstr_kept_buffer QSTR_KEPT_BUFFER;
+struct qstr_kept_buffer
+{
+  char *buf;
+  int max_size;			/* 0: the node keeps none */
+};
+#define QSTR_KEPT_BUFFER_LIMIT 4096	/* the most one node keeps in one thread */
+
+#ifdef __cplusplus			/* C has no default arguments; no C file calls these two */
 extern int db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VALUE * result,
-				  DB_DATA_STATUS * data_status);
+				  DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept = NULL);
+extern int db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_string,
+				const DB_VALUE * start_position, const DB_VALUE * extraction_length,
+				DB_VALUE * sub_string, QSTR_KEPT_BUFFER * kept = NULL);
+#endif
 extern int db_string_append (DB_VALUE * string1, const DB_VALUE * string2, int *capacity, int max_size);
 extern int db_string_append_zero_bytes (DB_VALUE * string, int bytes, int *capacity, int max_size);
 extern int db_string_chr (DB_VALUE * res, DB_VALUE * dbval1, DB_VALUE * dbval2);
 extern int db_string_instr (const DB_VALUE * src_string, const DB_VALUE * sub_string, const DB_VALUE * start_pos,
 			    DB_VALUE * result);
 extern int db_string_position (const DB_VALUE * sub_string, const DB_VALUE * src_string, DB_VALUE * result);
-extern int db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_string,
-				const DB_VALUE * start_position, const DB_VALUE * extraction_length,
-				DB_VALUE * sub_string);
 extern int db_string_quote (const DB_VALUE * src_string, DB_VALUE * res);
 extern int db_string_repeat (const DB_VALUE * src_string, const DB_VALUE * count, DB_VALUE * result);
 extern int db_string_substring_index (DB_VALUE * src_string, DB_VALUE * delim_string, const DB_VALUE * count,
