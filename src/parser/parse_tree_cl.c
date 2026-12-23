@@ -17374,6 +17374,8 @@ pt_select_prints_paren (PT_NODE * p)
  * Note: A set operation is printed as "(arg1 op arg2)" followed by its ORDER BY, FOR and LIMIT clauses. As a
  *       subquery (e.g. of EXISTS or IN), those clauses would be taken as clauses of the enclosing query when the
  *       printed text (e.g. a view spec) is parsed again, so it is printed as "(arg1 op arg2 order by ...)".
+ *       A WITH clause is printed before "(arg1 op arg2)", and "in with ..." can not be parsed again, so a set
+ *       operation with a WITH clause is printed as "(with ... (arg1 op arg2))".
  *       The text that is only shown (a plan, a column name) is printed as before.
  */
 static bool
@@ -17384,7 +17386,7 @@ pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p)
       return false;
     }
 
-  return (p->info.query.order_by != NULL || p->info.query.orderby_for != NULL
+  return (p->info.query.with != NULL || p->info.query.order_by != NULL || p->info.query.orderby_for != NULL
 	  || (p->info.query.limit != NULL && PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit)));
 }
 
@@ -17396,7 +17398,8 @@ pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p)
  *
  * Note: ORDER BY, FOR and LIMIT of an operand would be taken as clauses of the whole set operation when the printed
  *       text is parsed again, so wrap an operand that prints them but not its own parentheses (e.g. a DISTINCT
- *       SELECT with LIMIT).
+ *       SELECT with LIMIT). So is an operand with a WITH clause: as the left operand, its WITH clause would be taken
+ *       as the WITH clause of the whole set operation, and as the right operand, it can not be parsed again.
  */
 static PARSER_VARCHAR *
 pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand)
@@ -17421,7 +17424,8 @@ pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand)
     }
 
   if (prints_paren
-      || (operand->info.query.order_by == NULL && operand->info.query.orderby_for == NULL
+      || (operand->info.query.with == NULL && operand->info.query.order_by == NULL
+	  && operand->info.query.orderby_for == NULL
 	  && !(operand->info.query.limit != NULL && PT_PRINT_LIMIT (parser, operand->info.query.flag.rewrite_limit))))
     {
       return r1;
