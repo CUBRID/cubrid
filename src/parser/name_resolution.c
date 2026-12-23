@@ -325,6 +325,7 @@ private:
   int m_attr_used;
   bool m_attr_star;
   bool m_fold_upper;		/* the remote reads a name without a delimiter in upper case (Oracle) */
+  bool m_case_twins;		/* a table of the remote may hold two columns named alike but for case */
   S_REMOTE_COL_ATTR *m_attr;
 
 private:
@@ -376,6 +377,7 @@ public:
     m_attr = NULL;
     m_attr_star = false;
     m_fold_upper = false;
+    m_case_twins = true;
   }
 
   ~remote_tbl_cols ()
@@ -416,6 +418,19 @@ public:
       }
 
     return attr;
+  }
+
+  /* the row for a column the remote described for one table.  Two references written apart (r.hid and
+   * r.[`hid`]) may name one column, which the remote then describes twice: it keeps the row it has, and *known
+   * says so.  A column is known when a row is spelled exactly so, or, on a remote whose table never holds two
+   * columns named alike but for case, alike but for case (the remote may give the name as it was written).
+   * A catalog answer may cover two tables named alike but for case, so it adds its rows with get_col_attr (). */
+  S_REMOTE_COL_ATTR *add_described_col (char *name, bool * known)
+  {
+    int idx = m_case_twins ? find_col_exact (name) : find_col_ci (name);
+
+    *known = (idx >= 0);
+    return (idx >= 0) ? &m_attr[idx] : get_col_attr (name);
   }
 
   const S_REMOTE_COL_ATTR *get_attr (int idx)
@@ -537,7 +552,8 @@ public:
     return m_attr_used;
   }
 
-  /* drop the rows collected so far (buffers are reused); the select-star and fold-upper flags are kept */
+  /* drop the rows collected so far (buffers are reused); the select-star, fold-upper and case-twin flags are
+   * kept */
   void reset_attrs ()
   {
     m_attr_used = 0;
@@ -562,6 +578,12 @@ public:
   void set_fold_upper ()
   {
     m_fold_upper = true;
+  }
+
+  /* the remote never holds two columns of a table named alike but for case (CUBRID, MySQL, MariaDB) */
+  void set_no_case_twins ()
+  {
+    m_case_twins = false;
   }
 };				/* struct remote_tbl_cols */
 
@@ -6416,6 +6438,9 @@ pt_dblink_describe_sql (PARSER_CONTEXT * parser, int conn, char *sql)
  *   sql(in): the statement to prepare
  *   expect_cnt(in): how many columns the remote must describe, 0 for "as many as it has"
  *   is_invisible(in): the mark for every column this prepare types
+ *
+ * Note: "SELECT *" lists each column once.  Names asked for one by one (expect_cnt > 0) may name one column
+ *   twice, written apart; add_described_col () keeps one row for it.
  */
 static int
 pt_dblink_prepare_and_type (int conn, char *sql, int expect_cnt, int is_invisible, S_REMOTE_TBL_COLS * rmt_tbl_cols,
@@ -6425,6 +6450,7 @@ pt_dblink_prepare_and_type (int conn, char *sql, int expect_cnt, int is_invisibl
   T_CCI_CUBRID_STMT stmt_type;
   S_REMOTE_COL_ATTR *rmt_attr;
   int req, col_cnt = 0, i, err = ER_FAILED;
+  bool known = false;
 
   req = cci_prepare (conn, sql, 0, cci_error);
   if (req < 0)
@@ -6442,10 +6468,18 @@ pt_dblink_prepare_and_type (int conn, char *sql, int expect_cnt, int is_invisibl
 
   for (i = 0; i < col_cnt; i++)
     {
-      rmt_attr = rmt_tbl_cols->get_col_attr (col_info[i].col_name);
+      rmt_attr = (expect_cnt > 0) ? rmt_tbl_cols->add_described_col (col_info[i].col_name, &known)
+	: rmt_tbl_cols->get_col_attr (col_info[i].col_name);
       if (rmt_attr == NULL)
 	{
 	  goto end;
+	}
+      if (known)
+	{
+	  /* one column described twice: the remote gives it the same type */
+	  assert (rmt_attr->type_idx == col_info[i].ext_type && rmt_attr->precision == col_info[i].precision
+		  && rmt_attr->dec_precision == col_info[i].scale && rmt_attr->charset == col_info[i].charset);
+	  continue;
 	}
       pt_dblink_fill_col_attr (rmt_attr, &col_info[i]);
       rmt_attr->is_invisible = is_invisible;
@@ -6535,7 +6569,10 @@ pt_dblink_table_get_column_defs_by_prepare (PARSER_CONTEXT * parser, int conn, c
     }
 
   /* 2. the referenced names the star did not cover, printed as
-   * pt_build_select_list_for_dblink () prints the remote select list */
+   * pt_build_select_list_for_dblink () prints the remote select list.  Each goes as written, so on a remote that
+   * folds a name to upper case a name without a delimiter reaches only the column spelled in upper case: that it
+   * may name the one column alike but for case (pt_dblink_find_remote_col ()) holds only for a column the star
+   * shows. */
   parser->custom_print |= PT_SUPPRESS_RESOLVED | PT_PRINT_SUPPRESS_FOR_DBLINK;
   parser->dblink_quote_dbms_type = cci_get_dbms_type (conn);
   for (name = (has_star ? sel_list->next : sel_list); name != NULL; name = name->next)
@@ -6876,6 +6913,13 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
       || dblink_table->remote_dbms_type == CAS_CGW_DBMS_ORACLE)
     {
       rmt_tbl_cols->set_fold_upper ();
+    }
+  else if (dblink_table->remote_dbms_type == CAS_DBMS_CUBRID || dblink_table->remote_dbms_type == CAS_PROXY_DBMS_CUBRID
+	   || dblink_table->remote_dbms_type == CAS_DBMS_MYSQL || dblink_table->remote_dbms_type == CAS_PROXY_DBMS_MYSQL
+	   || dblink_table->remote_dbms_type == CAS_CGW_DBMS_MYSQL
+	   || dblink_table->remote_dbms_type == CAS_CGW_DBMS_MARIADB)
+    {
+      rmt_tbl_cols->set_no_case_twins ();
     }
 
   if (table_name != NULL)
