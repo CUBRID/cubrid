@@ -299,6 +299,7 @@ extern "C"
   void memoize_check_key (xasl_node *head, xasl_node *inner);
 #endif
   void clear_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl);
+  void memoize_get_stats (const memoize::storage *storage_p, struct memoize_stat *stats);
   int memoize_get (THREAD_ENTRY *thread_p, xasl_node *xasl, bool *success, bool *is_ended);
   int memoize_put (THREAD_ENTRY *thread_p, xasl_node *xasl, bool *success);
   int memoize_put_nullptr (THREAD_ENTRY *thread_p, xasl_node *xasl, bool *success);
