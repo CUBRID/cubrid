@@ -13477,6 +13477,40 @@ pt_make_remote_query (PARSER_CONTEXT * parser, char *sql_user_text, SERVER_NAME_
 }
 #endif
 
+/*
+ * pt_get_lookup_table_name () - get the name to look up the class or synonym that the table name of a spec names
+ *   return: <owner>.<name>, the name as is when no owner is apart from it, or NULL when no object has a name that long
+ *   name(in): PT_NAME of the table
+ *   buf(out): room for <owner>.<name>, DB_MAX_IDENTIFIER_LENGTH bytes
+ *
+ * Note: the rewrite for DBLink runs before pt_set_user_specified_name (), so an owner written before the name is
+ *       still in resolved.
+ */
+static const char *
+pt_get_lookup_table_name (const PT_NODE * name, char *buf)
+{
+  const char *owner = name->info.name.resolved;
+  const char *table_name = name->info.name.original;
+
+  if (owner == NULL || owner[0] == '\0' || strchr (table_name, '.') != NULL)
+    {
+      return table_name;
+    }
+
+  /* The name is stored in lower case, which can be longer than the name as typed. */
+  if (intl_identifier_lower_string_size (owner) >= DB_MAX_USER_LENGTH
+      || intl_identifier_lower_string_size (table_name) >= DB_MAX_CLASS_LENGTH)
+    {
+      return NULL;
+    }
+
+  intl_identifier_lower (owner, buf);
+  strcat (buf, ".");
+  intl_identifier_lower (table_name, buf + strlen (buf));
+
+  return buf;
+}
+
 static int
 pt_check_update_set (PARSER_CONTEXT * parser, PT_NODE * statement, int *local_upd, int *remote_upd)
 {
@@ -13555,10 +13589,8 @@ pt_check_update_set (PARSER_CONTEXT * parser, PT_NODE * statement, int *local_up
 	  er_stack_push ();
 	  for (spec = statement->info.update.spec, i = 0; spec && !found; spec = spec->next, i++)
 	    {
-	      /* DB_MAX_IDENTIFIER_LENGTH is the budget for the qualified form already:
-	       * DB_MAX_CLASS_LENGTH is derived from it as owner + '.' + class */
 	      char qualified_name[DB_MAX_IDENTIFIER_LENGTH];
-	      const char *owner, *cls_name;
+	      const char *cls_name;
 
 	      if (spec->info.spec.remote_server_name != NULL || spec->info.spec.entity_name == NULL
 		  || spec->info.spec.entity_name->node_type != PT_NAME)
@@ -13566,25 +13598,9 @@ pt_check_update_set (PARSER_CONTEXT * parser, PT_NODE * statement, int *local_up
 		  continue;
 		}
 
-	      owner = spec->info.spec.entity_name->info.name.resolved;
-	      cls_name = spec->info.spec.entity_name->info.name.original;
-
-	      if (owner != NULL && owner[0] != '\0')
-		{
-		  /* the owner is still in resolved, not in original: this rewrite runs before
-		   * name binding.  db_find_class () resolves a bare name in the connected user's
-		   * schema only, so another owner's class would be missed and its column taken
-		   * for a remote one. */
-		  if (snprintf (qualified_name, sizeof (qualified_name), "%s.%s", owner, cls_name)
-		      >= (int) sizeof (qualified_name))
-		    {
-		      /* longer than any class name can be, so no local class matches it */
-		      continue;
-		    }
-
-		  cls_name = qualified_name;
-		}
-
+	      /* db_find_class () resolves a bare name in the connected user's schema only, so another owner's class
+	       * would be missed and its column taken for a remote one. */
+	      cls_name = pt_get_lookup_table_name (spec->info.spec.entity_name, qualified_name);
 	      if (db_get_attribute_by_name (cls_name, lhs_name) != NULL)
 		{
 		  found = true;
@@ -13643,8 +13659,9 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
   char *class_name;
   char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   MOP synonym_mop = NULL;
+  char qualified_name[DB_MAX_IDENTIFIER_LENGTH];
+  const char *lookup_name;
   int error = NO_ERROR;
-  bool is_qualified;
 
   if (spec->node_type != PT_SPEC || spec->info.spec.remote_server_name != NULL || spec->info.spec.entity_name == NULL)
     {
@@ -13658,10 +13675,9 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
       return spec;
     }
 
-  /* a qualified name keeps its owner in resolved until pt_set_user_specified_name () joins the two after this rewrite;
-   * an answer about the name without its owner is not kept for such a spec */
-  is_qualified = spec->info.spec.entity_name->info.name.resolved != NULL;
-  if ((spec->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM) || (!is_qualified && pt_is_locked_class_name (class_name)))
+  if ((spec->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM)
+      || (lookup_name = pt_get_lookup_table_name (spec->info.spec.entity_name, qualified_name)) == NULL
+      || pt_is_locked_class_name (lookup_name))
     {
       /* no synonym: clear the error state as a lookup that finds no synonym does */
       spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
@@ -13669,7 +13685,7 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
       return spec;
     }
 
-  synonym_mop = db_find_synonym (class_name);
+  synonym_mop = db_find_synonym (lookup_name);
   if (synonym_mop != NULL)
     {
       char *r;
@@ -13684,6 +13700,7 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
 	{
 	  /* remote table */
 	  char *synonym_name, *s;
+	  const char *synonym_owner = pt_get_qualifier_name (parser, spec->info.spec.entity_name);
 
 	  /* for alias */
 	  synonym_name = (char *) spec->info.spec.entity_name->info.name.original;
@@ -13694,8 +13711,17 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
 
 	  *r = 0;
 	  spec->info.spec.entity_name->info.name.original = pt_append_string (parser, NULL, class_name);
+	  /* The name is now that of the remote table. As for <table>@<server> (class_name_with_server_name), no local user
+	   * name goes before it: neither the owner of the synonym nor, in pt_set_user_specified_name (), the current user. */
+	  spec->info.spec.entity_name->info.name.resolved = NULL;
+	  PT_NAME_INFO_CLEAR_FLAG (spec->info.spec.entity_name, PT_NAME_INFO_USER_SPECIFIED);
 	  spec->info.spec.remote_server_name = parser_new_node (parser, PT_NAME);
 	  spec->info.spec.remote_server_name->info.name.original = pt_append_string (parser, NULL, r + 1);
+	  if (synonym_owner != NULL)
+	    {
+	      /* the server of the synonym's owner, as in <table>@<owner>.<server>; not the current user's of that name */
+	      spec->info.spec.remote_server_name->next = pt_name (parser, synonym_owner);
+	    }
 
 	  /* it's not necessary to alias name for INSERT statement's table name */
 	  if (!is_insert && spec->info.spec.range_var == NULL)
@@ -13713,10 +13739,7 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
 	{
 	  er_clear ();
 	  error = NO_ERROR;
-	  if (!is_qualified)
-	    {
-	      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
-	    }
+	  spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
 	}
     }
 
@@ -14790,6 +14813,8 @@ pt_dblink_find_remote_table (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
   bool *found = (bool *) arg;
   PT_NODE *name;
   MOP synonym_mop;
+  char qualified_name[DB_MAX_IDENTIFIER_LENGTH];
+  const char *lookup_name;
 
   *continue_walk = PT_CONTINUE_WALK;
 
@@ -14806,11 +14831,12 @@ pt_dblink_find_remote_table (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
   /* a class locked by the transaction is not a synonym, as pt_convert_dblink_synonym () takes it */
   else if (name != NULL && name->node_type == PT_NAME && name->info.name.original != NULL
 	   && name->info.name.original[0] != '\0' && !(node->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM)
-	   && (name->info.name.resolved != NULL || !pt_is_locked_class_name (name->info.name.original)))
+	   && (lookup_name = pt_get_lookup_table_name (name, qualified_name)) != NULL
+	   && !pt_is_locked_class_name (lookup_name))
     {
       char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
 
-      synonym_mop = db_find_synonym (name->info.name.original);
+      synonym_mop = db_find_synonym (lookup_name);
       if (synonym_mop == NULL)
 	{
 	  if (er_errid () == ER_SYNONYM_NOT_EXIST)
