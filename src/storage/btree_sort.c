@@ -407,7 +407,7 @@ static int btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param,
 /* Parallel sort section                                                */
 /************************************************************************/
 
-static int btsort_compute_parallel_degree (int n_data_pages);
+static int btsort_compute_parallel_degree (int parallelism, int n_data_pages);
 static int btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param);
 static int btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param);
 static int btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param,
@@ -1915,47 +1915,45 @@ btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, int out_fi
 /*
  * btsort_compute_parallel_degree () - Compute the parallel degree of the index build sort
  *   return: degree (< 2 means serial)
+ *   parallelism(in): PARALLEL n of the statement, 0 when it gave none
  *   n_data_pages(in): data pages of the heap(s) to scan
  *
- * Note: CREATE INDEX goes parallel from parallel_index_build_page_threshold pages on:
- *       the degree is floor (log2 (pages / threshold)) + 2, capped by index_build_parallelism and
- *       by the core count.
+ * Note: A build is serial below parallel_index_build_page_threshold pages, and from there on takes PARALLEL n
+ *       of the statement, or index_build_parallelism when the statement gave none, capped by the core count and
+ *       by the size of the heap.
  */
 static int
-btsort_compute_parallel_degree (int n_data_pages)
+btsort_compute_parallel_degree (int parallelism, int n_data_pages)
 {
   const int start_degree = 2;
   int core_count = (int) cubthread::system_core_count ();
-  int page_threshold, cap, degree;
-  UINT64 x;
+  int degree;
 
   if (core_count <= start_degree)
     {
       return 0;
     }
 
-  page_threshold = prm_get_integer_value (PRM_ID_PARALLEL_INDEX_BUILD_PAGE_THRESHOLD);
-  page_threshold = MAX (page_threshold, start_degree);
-  if (n_data_pages < page_threshold)
+  if (n_data_pages < prm_get_integer_value (PRM_ID_PARALLEL_INDEX_BUILD_PAGE_THRESHOLD))
     {
       return 0;
     }
 
-  cap = prm_get_integer_value (PRM_ID_INDEX_BUILD_PARALLELISM);
-  if (cap < 0)
+  if (parallelism <= 0)
     {
-      cap = prm_get_integer_value (PRM_ID_PARALLELISM);
-    }
-  cap = MIN (cap, core_count);
-
-  /* floor (log2 (pages / threshold)) + start_degree */
-  degree = start_degree;
-  for (x = (UINT64) n_data_pages / (UINT64) page_threshold; x > 1; x >>= 1)
-    {
-      degree++;
+      parallelism = prm_get_integer_value (PRM_ID_INDEX_BUILD_PARALLELISM);
+      if (parallelism < 0)
+	{
+	  parallelism = prm_get_integer_value (PRM_ID_PARALLELISM);
+	}
     }
 
-  degree = MIN (degree, cap);
+  /* the parser bounds PARALLEL n, but the request of a client is not to be trusted */
+  degree = MIN (parallelism, BTSORT_MAX_PARALLEL);
+  degree = MIN (degree, core_count);
+  /* At least 256 pages a worker, by measurement: each worker has a fixed cost, so too many of them slow down the build
+   * of a small heap. A heap over the threshold takes 2 workers even below 512 pages. */
+  degree = MIN (degree, MAX (start_degree, n_data_pages / 256));
   return (degree < start_degree) ? 0 : degree;
 }
 
@@ -1993,7 +1991,7 @@ btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
       return 1;
     }
 
-  parallel_num = btsort_compute_parallel_degree (n_data_pages);
+  parallel_num = btsort_compute_parallel_degree (sort_args_p->parallelism, n_data_pages);
   /* the sort buffer bounds the workers, each sorting in a slice of it, before they are reserved */
   parallel_num =
     MIN (parallel_num, prm_get_integer_value (PRM_ID_INDEX_BUILD_BUFFER_SIZE) / BTSORT_PX_MIN_WORKER_BUFFERS);
@@ -4652,8 +4650,8 @@ btsort_px_construct_index_leaf (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_
     }
 
   /* Committed to the parallel shard path: create the main and overflow-key files, open the page provider
-   * and allocate every shard's LOAD_ARGS inside one sysop that stays open until all of them exist (nested
-   * span sysops attach to this parent), so a failure in between aborts it and destroys the files too. */
+   * and allocate every shard's LOAD_ARGS inside one sysop that stays open until all of them exist, so a
+   * failure in between aborts it and destroys the files with every span allocated in them. */
   log_sysop_start (thread_p);
   file_sysop_open = true;
   error = btree_create_file (thread_p, &sort_args->class_ids[0], sort_args->attr_ids[0], sort_args->btid->sys_btid);
@@ -4740,7 +4738,7 @@ cleanup:
       if (file_sysop_open)
 	{
 	  /* Failed before ownership transferred: abort the sysop, destroying the files and every span
-	   * already attached to it. */
+	   * allocated in them. */
 	  log_sysop_abort (thread_p);
 	}
       bt_load_set_px_outcome (main_load_args, BT_PX_ERROR);

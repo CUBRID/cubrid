@@ -384,6 +384,7 @@ static int btree_get_value_from_leaf_slot (THREAD_ENTRY * thread_p, BTID_INT * b
 static int btree_index_sort (THREAD_ENTRY * thread_p, SORT_ARGS * sort_args, BTSORT_PUT_FUNC * out_func,
 			     void *out_args);
 static BTSORT_STATUS btree_sort_get_next (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg);
+static bool btree_sort_peeks_record (const SORT_ARGS * sort_args);
 static int list_add (BTREE_NODE ** list, VPID * pageid);
 static void list_remove_first (BTREE_NODE ** list);
 static void list_clear (BTREE_NODE * list);
@@ -1304,6 +1305,7 @@ btree_load_filter_pred_function_info (THREAD_ENTRY * thread_p, SORT_ARGS * sort_
  *   fk_refcls_oid(in):
  *   fk_refcls_pk_btid(in):
  *   fk_name(in):
+ *   parallelism(in): PARALLEL n of the statement, 0 when it gave none (see btsort_compute_parallel_degree ())
  *
  */
 BTID *
@@ -1311,7 +1313,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 		   int n_classes, int n_attrs, int *attr_ids, int *attrs_prefix_length, HFID * hfids, int unique_pk,
 		   int not_null_flag, OID * fk_refcls_oid, BTID * fk_refcls_pk_btid, const char *fk_name,
 		   char *pred_stream, int pred_stream_size, char *func_pred_stream, int func_pred_stream_size,
-		   int func_col_id, int func_attr_index_start)
+		   int func_col_id, int func_attr_index_start, int parallelism)
 {
   LOG_TDES *tdes = NULL;
   SORT_ARGS sort_args_info, *sort_args;
@@ -1450,6 +1452,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   sort_args->btid = &btid_int;
   sort_args->n_ovf_keys = 0;
   sort_args->sum_ovf_pages = 0;
+  sort_args->parallelism = parallelism;
   sort_args->fk_refcls_oid = fk_refcls_oid;
   sort_args->fk_refcls_pk_btid = fk_refcls_pk_btid;
   sort_args->fk_name = fk_name;
@@ -2943,7 +2946,8 @@ bt_load_allocate_span (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_ovf, 
   int error = bt_load_allocate_span_start (thread_p, vfid, is_ovf, npages, vpids_out);
   if (error == NO_ERROR)
     {
-      log_sysop_attach_to_outer (thread_p);
+      /* commit the allocation as the serial load does: the file is destroyed if the load is aborted */
+      log_sysop_commit (thread_p);
     }
   return error;
 }
@@ -3364,7 +3368,7 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	  continue;
 	}
 
-      /* Allocation raced with workers; abort before attach when the first error is already latched. */
+      /* Allocation raced with workers; abort before commit when the first error is already latched. */
       pthread_mutex_lock (&provider->mtx);
       if (provider->first_error != NO_ERROR)
 	{
@@ -3382,11 +3386,11 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	}
       pthread_mutex_unlock (&provider->mtx);
 
-      log_sysop_attach_to_outer (thread_p);
+      log_sysop_commit (thread_p);
 
-      /* Recheck after attach; an unpublished span remains ledgered for statement rollback accounting.  It is kept
-       * as the ready span without making the slot READY: the worker reads its span lists without the mutex, and
-       * reads the ready span only of a READY slot. */
+      /* Recheck after commit.  An unpublished span stays in the ledger like any allocated span, and the rollback of
+       * the failed build reclaims its pages with the file.  It is kept as the ready span without making the slot
+       * READY: the worker reads its span lists without the mutex, and reads the ready span only of a READY slot. */
       pthread_mutex_lock (&provider->mtx);
       bt_load_append_ledger_entry (provider, ledger_entry);
       assert (provider->slots[selected].ready_span == NULL);
@@ -5907,6 +5911,22 @@ get_next_vpid (THREAD_ENTRY * thread_p, ftab_set & ftab, FILE_PARTIAL_SECTOR * f
   return S_ERROR;
 }
 
+/*
+ * btree_sort_peeks_record () - may the index build read a heap record in its page (PEEK)
+ *   return: true when the key alone reads it
+ *   sort_args(in):
+ *
+ * Note: a filter or an index function reads the record through an attribute cache of its own before the key does.
+ *	 Fetching an old representation for the first may let the heap page go (CBRD-29127), and the next would read
+ *	 the record where it was.
+ */
+static bool
+btree_sort_peeks_record (const SORT_ARGS * sort_args)
+{
+  return (sort_args->hfscan_cache.cache_last_fix_page && sort_args->filter == NULL
+	  && (sort_args->func_index_info == NULL || sort_args->func_index_info->expr == NULL));
+}
+
 BTSORT_STATUS
 btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg)
 {
@@ -5998,7 +6018,7 @@ btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, voi
 	  slot_iter_scan_result =
 	    heap_next_1page (thread_p, &sort_args->hfids[cur_class], &vpid, &sort_args->class_ids[cur_class],
 			     &sort_args->cur_oid, &sort_args->in_recdes, &sort_args->hfscan_cache,
-			     sort_args->hfscan_cache.cache_last_fix_page ? PEEK : COPY);
+			     btree_sort_peeks_record (sort_args) ? PEEK : COPY);
 	}
 
       switch (slot_iter_scan_result)
@@ -6313,7 +6333,7 @@ btree_sort_get_next (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg)
       scan_result =
 	heap_next (thread_p, &sort_args->hfids[cur_class], &sort_args->class_ids[cur_class], &sort_args->cur_oid,
 		   &sort_args->in_recdes, &sort_args->hfscan_cache,
-		   sort_args->hfscan_cache.cache_last_fix_page ? PEEK : COPY, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		   btree_sort_peeks_record (sort_args) ? PEEK : COPY, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 
       switch (scan_result)
 	{

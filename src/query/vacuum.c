@@ -730,7 +730,7 @@ static int vacuum_compare_heap_object (const void *a, const void *b);
 static int vacuum_collect_heap_objects (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, OID * oid, VFID * vfid);
 static void vacuum_cleanup_collected_by_vfid (VACUUM_WORKER * worker, VFID * vfid);
 static int vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID threshold_mvccid, bool was_interrupted);
-static int vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
+static int vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, MVCCID threshold_mvccid);
 static int vacuum_heap_prepare_oos_vfid (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, bool * pages_released);
 static int vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
 static int vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
@@ -1875,7 +1875,7 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
       helper.crt_slotid = heap_objects[obj_index].oid.slotid;
 
       /* Prepare record for vacuum (get all required pages, info and MVCC header). */
-      error_code = vacuum_heap_prepare_record (thread_p, &helper);
+      error_code = vacuum_heap_prepare_record (thread_p, &helper, threshold_mvccid);
       if (error_code != NO_ERROR)
 	{
 	  vacuum_er_log_error (VACUUM_ER_LOG_HEAP,
@@ -1901,8 +1901,7 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 	case REC_HOME:
 	case REC_BIGONE:
 
-	  /* Check if record can be vacuumed. */
-	  helper.can_vacuum = mvcc_satisfies_vacuum (thread_p, &helper.mvcc_header, threshold_mvccid);
+	  /* can_vacuum was evaluated during prepare_record (before any OOS VFID lookup). */
 	  if (helper.can_vacuum == VACUUM_RECORD_REMOVE)
 	    {
 	      /* Record has been deleted and it can be removed. */
@@ -2101,7 +2100,7 @@ end:
  * helper (in)	 : Vacuum heap helper.
  */
 static int
-vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper)
+vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, MVCCID threshold_mvccid)
 {
   SPAGE_SLOT *slotp;		/* Slot at helper->crt_slotid or NULL. */
   VPID forward_vpid;		/* Forward page VPID. */
@@ -2118,6 +2117,8 @@ vacuum_heap_prepare_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper
   assert (helper->crt_slotid > 0);
 
 retry_prepare:
+
+  helper->can_vacuum = VACUUM_RECORD_CANNOT_VACUUM;
 
   /* Get slot. */
   slotp = spage_get_slot (helper->home_page, helper->crt_slotid);
@@ -2235,7 +2236,9 @@ retry_prepare:
 	  return error_code;
 	}
 
-      if (!oos_header_waited)
+      /* Check whether the record needs REMOVE before looking up the OOS file. */
+      helper->can_vacuum = mvcc_satisfies_vacuum (thread_p, &helper->mvcc_header, threshold_mvccid);
+      if (helper->can_vacuum == VACUUM_RECORD_REMOVE && !oos_header_waited)
 	{
 	  error_code = vacuum_heap_prepare_oos_vfid (thread_p, helper, &oos_header_waited);
 	  if (error_code != NO_ERROR)
@@ -2328,6 +2331,7 @@ retry_prepare:
 			       "Failed to get MVCC header from overflow page %d|%d.", VPID_AS_ARGS (&forward_vpid));
 	  return error_code;
 	}
+      helper->can_vacuum = mvcc_satisfies_vacuum (thread_p, &helper->mvcc_header, threshold_mvccid);
       break;
 
     case REC_HOME:
@@ -2357,7 +2361,9 @@ retry_prepare:
 	  return ER_FAILED;
 	}
 
-      if (!oos_header_waited)
+      /* Check whether the record needs REMOVE before looking up the OOS file. */
+      helper->can_vacuum = mvcc_satisfies_vacuum (thread_p, &helper->mvcc_header, threshold_mvccid);
+      if (helper->can_vacuum == VACUUM_RECORD_REMOVE && !oos_header_waited)
 	{
 	  error_code = vacuum_heap_prepare_oos_vfid (thread_p, helper, &oos_header_waited);
 	  if (error_code != NO_ERROR)
@@ -3702,6 +3708,11 @@ vacuum_master_task::decrease_outstanding_job (int count)
  * return	 : NO_ERROR.
  * thread_p (in) : Thread entry.
  * rcv (in)	 : Recovery data.
+ *
+ * NOTE: The redo loop (log_recovery_redo ()) resets the vacuum data that the log header caches when it reads this
+ *	 record, before it hands the record over for redo. This function must not reset it again: in server mode a
+ *	 parallel redo worker runs it, maybe after the redo loop has read later MVCC op log records and saved the last
+ *	 of them in the log header. Resetting the header then would lose the log block of those records for vacuum.
  */
 int
 vacuum_rv_redo_vacuum_complete (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
@@ -3714,9 +3725,6 @@ vacuum_rv_redo_vacuum_complete (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   /* All vacuum complete. */
   vacuum_Data.oldest_unvacuumed_mvccid = oldest_newest_mvccid;
-
-  /* Reset log header information saved for vacuum. */
-  logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
 
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
@@ -4847,8 +4855,16 @@ vacuum_data_load_and_recover (THREAD_ENTRY * thread_p)
 	  /* Get the maximum between what is currently stored in vacuum and the value stored
 	   * in the log_Gl header. After a long session in SA_MODE, the vacuum_Data.last_page->data->blockid will
 	   * be outdated. Instead, SA_MODE updates log_Gl.hdr.vacuum_last_blockid before removing old archives.
+	   * Both are null while no block of the log was vacuumed, after copydb or after emergency_patchlog -r created
+	   * the log again; a session with vacuum disabled may still have moved the log past block 0. Then the last
+	   * blockid stays null, as for a log that has not passed block 0, and block 0 is vacuumed too.
 	   */
-	  vacuum_Data.set_last_blockid (MAX (log_Gl.hdr.vacuum_last_blockid, vacuum_Data.last_page->data->blockid));
+	  const VACUUM_LOG_BLOCKID last_blockid =
+	    MAX (log_Gl.hdr.vacuum_last_blockid, vacuum_Data.last_page->data->blockid);
+	  if (last_blockid != VACUUM_NULL_LOG_BLOCKID)
+	    {
+	      vacuum_Data.set_last_blockid (last_blockid);
+	    }
 
 	  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
 			 "vacuum_data_load_and_recover: set last_blockid = %lld to MAX("

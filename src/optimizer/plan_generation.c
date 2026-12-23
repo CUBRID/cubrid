@@ -107,6 +107,7 @@ static void regu_ptr_list_free (REGU_PTR_LIST list);
 static REGU_PTR_LIST regu_ptr_list_add_regu (REGU_VARIABLE * var_p, REGU_PTR_LIST list);
 
 static bool qo_check_seg_belongs_to_range_term (QO_PLAN * subplan, QO_ENV * env, int seg_idx);
+static bool qo_is_index_null_ordering (PT_NODE * sort_spec);
 static int qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orderby_sort_list,
 						    QO_PLAN * plan, bool * is_valid, int *first_col_idx_pos,
 						    bool * reverse);
@@ -3617,37 +3618,14 @@ gen_inner (QO_ENV * env, QO_PLAN * plan, BITSET * predset, BITSET * subqueries, 
 static XASL_NODE *
 preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
 {
-  QO_SUMMARY *summary;
-  PARSER_CONTEXT *parser;
-  PT_NODE *select;
-
   if (xasl != NULL)
     {
-      parser = QO_ENV_PARSER (env);
-      select = QO_ENV_PT_TREE (env);
-      /* parser memory is freed only with the parser: a recompilation of the kept tree (a BIND_SENSITIVE replan, a
-       * plan variant) overwrites the summary the previous one left for this node instead of adding one. A copy of the
-       * node (parser_copy_tree () is shallow) shares the pointer: it gets its own, so the two never write one summary */
-      summary = select->info.query.q.select.qo_summary;
-      if (summary == NULL || summary->owner != select)
-	{
-	  summary = (QO_SUMMARY *) parser_alloc (parser, sizeof (QO_SUMMARY));
-	}
-      if (summary)
-	{
-	  summary->fixed_cpu_cost = plan->fixed_cpu_cost;
-	  summary->fixed_io_cost = plan->fixed_io_cost;
-	  summary->variable_cpu_cost = plan->variable_cpu_cost;
-	  summary->variable_io_cost = plan->variable_io_cost;
-	  summary->cardinality = (plan->info)->group_rows;
-	  summary->xasl = xasl;
-	  summary->owner = select;
-	  select->info.query.q.select.qo_summary = summary;
-	}
-      else
-	{
-	  xasl = NULL;
-	}
+      /* CBRD-27976: keep the cost of the plan, which an outer query reads when it runs this one as its subquery,
+       * with the XASL, which each compile frees. In parser memory it stayed until the parser went, once for each
+       * compile */
+      xasl->has_plan_cost = true;
+      xasl->plan_cpu_cost = plan->fixed_cpu_cost + plan->variable_cpu_cost;
+      xasl->plan_io_cost = plan->fixed_io_cost + plan->variable_io_cost;
 
       /* save info for derived table size estimation */
       if (plan != NULL && xasl != NULL)
@@ -5268,7 +5246,29 @@ exit:
  *	   clause).
  *	 - column ordering should either match in both order by clause and
  *	   index, or should all be reversed.
+ *	 - NULL ordering of every order by column should be the one the index
+ *	   run gives (NULLs first for ASC, NULLs last for DESC).
  */
+/*
+ * qo_is_index_null_ordering () - check that a sort column wants its NULLs where an index run in its direction puts them
+ *
+ * return    : true if the NULL ordering of sort_spec is the one an index run in its direction gives
+ * sort_spec (in) : PT_SORT_SPEC of an ORDER BY column
+ *
+ * NOTE: An ascending index run returns NULLs first and a descending run returns them last, so ASC NULLS LAST and
+ *	 DESC NULLS FIRST cannot be read in order from the index.
+ */
+static bool
+qo_is_index_null_ordering (PT_NODE * sort_spec)
+{
+  if (sort_spec->info.sort_spec.asc_or_desc == PT_DESC)
+    {
+      return pt_to_null_ordering (sort_spec) == S_NULLS_LAST;
+    }
+
+  return pt_to_null_ordering (sort_spec) == S_NULLS_FIRST;
+}
+
 static int
 qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orderby_sort_list, QO_PLAN * plan,
 					 bool * is_valid, int *first_col_idx_pos, bool * reverse)
@@ -5343,6 +5343,10 @@ qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orde
 	      /* order in index does not match order in order by clause, but reversed index may work */
 	      *reverse = true;
 	    }
+	  if (!qo_is_index_null_ordering (orderby_sort_column))
+	    {
+	      return NO_ERROR;
+	    }
 	  break;
 	}
     }
@@ -5387,6 +5391,10 @@ qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orde
 	{
 	  /* normally, key_type->is_desc must match sort order == PT_DESC, if reversed, !key_type->is_desc must match
 	   * instead. */
+	  return NO_ERROR;
+	}
+      if (!qo_is_index_null_ordering (orderby_sort_column))
+	{
 	  return NO_ERROR;
 	}
       orderby_node = save_next;

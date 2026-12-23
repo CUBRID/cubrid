@@ -1547,6 +1547,9 @@ typedef struct _ha_config
 #define UNLOAD_AS_DBA_L                         "as-dba"
 #define UNLOAD_THREAD_COUNT_S                   't'
 #define UNLOAD_THREAD_COUNT_L                   "thread-count"
+/* -t not given: unloaddb sets it from the CPUs, see unload_auto_thread_count (). A value no one gives, so that
+ * -t -1 is still out of range, and negative, so that a use that misses it takes no threads. */
+#define UNLOAD_THREAD_COUNT_AUTO                (-1010101010)
 #define UNLOAD_STRING_BUFFER_SIZE_S             11923
 #define UNLOAD_STRING_BUFFER_SIZE_L             "use-string-buffer"
 #define UNLOAD_REQUEST_PAGES_S                  11924
