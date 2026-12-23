@@ -64,6 +64,7 @@ struct pt_class_locks
   int num_classes;
   int allocated_count;
   DB_FETCH_MODE lock_type;
+  const PT_NODE *insert_spec;	/* target of the INSERT the walk is in */
   char **classes;
   int *only_all;
   LOCK *locks;
@@ -443,6 +444,7 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
   LOCK lock_rr_tran = NULL_LOCK;
   LC_FIND_CLASSNAME find_result;
 
+  lcks.insert_spec = NULL;
   lcks.classes = NULL;
   lcks.only_all = NULL;
   lcks.locks = NULL;
@@ -1108,7 +1110,8 @@ pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spe
 
 /*
  * pt_find_lck_classes () - identifies classes and adds an unique entry in the
- *                          prefetch structure with the SCH-S lock mode
+ *                          prefetch structure with the SCH-S lock mode, or
+ *                          the IX lock mode for the target of an INSERT
  *   return:
  *   parser(in):
  *   node(in): the node to check, returns node unchanged
@@ -1120,7 +1123,13 @@ pt_find_lck_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *co
 {
   PT_CLASS_LOCKS *lcks = (PT_CLASS_LOCKS *) arg;
 
-  lcks->lock_type = DB_FETCH_READ;
+  /* the lock do_insert_checks () asks for at the end of the compilation: taken here, it costs no request of its own and
+   * is not converted from SCH-S while another session waits for the class */
+  if (node->node_type == PT_INSERT)
+    {
+      lcks->insert_spec = node->info.insert.spec;
+    }
+  lcks->lock_type = (node == lcks->insert_spec) ? DB_FETCH_CLREAD_INSTWRITE : DB_FETCH_READ;
 
   /* Temporary disable count optimization. To enable it just restore the condition and also remove deactivation in
    * qexec_evaluate_aggregates_optimize */
