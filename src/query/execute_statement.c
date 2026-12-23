@@ -11551,6 +11551,30 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
 }
 
 /*
+ * do_flag_used_host_vars () - Flag the host variables a statement uses, whatever they hold
+ *   return: error code
+ *   used_vars_out (out): one flag per host variable of the parser; free with free_and_init ()
+ */
+static int
+do_flag_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, bool ** used_vars_out)
+{
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+  bool *used_vars;
+
+  *used_vars_out = NULL;
+  used_vars = (bool *) calloc ((size_t) var_count, sizeof (bool));
+  if (used_vars == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) var_count * sizeof (bool));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  (void) parser_walk_tree (parser, statement, do_mark_used_host_var, used_vars, NULL, NULL);
+  *used_vars_out = used_vars;
+  return NO_ERROR;
+}
+
+/*
  * do_get_internal_lob_used_host_vars () - Flag the host variables a statement uses
  *   return: error code
  *   used_vars_out (out): one flag per host variable of the parser, or NULL when none holds a LOB value;
@@ -11562,25 +11586,12 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
 static int
 do_get_internal_lob_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, bool ** used_vars_out)
 {
-  const int var_count = parser->host_var_count + parser->auto_param_count;
-  bool *used_vars;
-
   *used_vars_out = NULL;
   if (!do_has_internal_lob_host_var (parser))
     {
       return NO_ERROR;
     }
-
-  used_vars = (bool *) calloc ((size_t) var_count, sizeof (bool));
-  if (used_vars == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) var_count * sizeof (bool));
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  (void) parser_walk_tree (parser, statement, do_mark_used_host_var, used_vars, NULL, NULL);
-  *used_vars_out = used_vars;
-  return NO_ERROR;
+  return do_flag_used_host_vars (parser, statement, used_vars_out);
 }
 
 /*
@@ -11600,7 +11611,8 @@ do_check_internal_lob_content_host_var (PARSER_CONTEXT * parser, PT_NODE * state
     {
       return NO_ERROR;
     }
-  err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+  /* not do_get_internal_lob_used_host_vars (): the value may be cast to a column type that is not a LOB already */
+  err = do_flag_used_host_vars (parser, statement, &used_vars);
   if (err != NO_ERROR || !used_vars[index])
     {
       free_and_init (used_vars);
