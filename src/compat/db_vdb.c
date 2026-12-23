@@ -171,6 +171,36 @@ static PT_NODE *do_process_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NOD
 						 int *continue_walk);
 
 static PT_NODE *do_execute_cte_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
+static bool db_query_has_bind_sensitive_hint (const PT_NODE * query);
+
+/*
+ * db_query_has_bind_sensitive_hint () - does the query, or a member of the set operation it is, carry the
+ *                                       BIND_SENSITIVE hint?
+ * return     : true when it does
+ * query (in) : a query node (PT_IS_QUERY)
+ *
+ * Note: the hint attaches to the SELECT it is written in (scanner_support.c), and a set operation has no place for
+ *       a hint of its own, so the hint of a UNION, DIFFERENCE or INTERSECTION statement is the hint of any of its
+ *       members. Replanning is decided for the whole statement, so a hint in one member asks for it.
+ */
+static bool
+db_query_has_bind_sensitive_hint (const PT_NODE * query)
+{
+  if (query == NULL)
+    {
+      return false;
+    }
+  if ((query->info.query.hint & PT_HINT_BIND_SENSITIVE) != 0)
+    {
+      return true;
+    }
+  if (query->node_type == PT_UNION || query->node_type == PT_DIFFERENCE || query->node_type == PT_INTERSECTION)
+    {
+      return (db_query_has_bind_sensitive_hint (query->info.query.q.union_.arg1)
+	      || db_query_has_bind_sensitive_hint (query->info.query.q.union_.arg2));
+    }
+  return false;
+}
 
 /*
  * db_is_bind_sensitive () - is value-adaptive replanning requested for this statement?
@@ -192,7 +222,10 @@ db_is_bind_sensitive (PT_NODE * statement)
 
       if (PT_IS_QUERY (statement))
 	{
-	  hint = statement->info.query.hint;
+	  if (db_query_has_bind_sensitive_hint (statement))
+	    {
+	      return true;
+	    }
 	}
       else if (statement->node_type == PT_UPDATE)
 	{

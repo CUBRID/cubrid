@@ -16356,8 +16356,8 @@ insert_local (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       /* savepoint from tran_savepoint() */
       (void) tran_internal_abort_upto_savepoint (savepoint_name, SYSTEM_SAVEPOINT, true);
-      /* Use a special version of rollback which will not clobber cached views. We can do this because we know insert
-       * can not have created any views. This is instead of the extern function: db_abort_to_savepoint(savepoint_name); */
+      /* Use a special version of rollback which keeps the cached tables that the transaction did not change. This is
+       * instead of the extern function: db_abort_to_savepoint(savepoint_name); */
     }
 
   return error < 0 ? error : row_count_total;
@@ -17027,6 +17027,13 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
       query_flag |= INTERNAL_LOB_STREAM_TO_CLIENT;
     }
 
+  /* the client keeps this result over a commit (pt_new_query_result_descriptor ()), so the server has to keep the
+   * query too, as for a SELECT run from the XASL cache (do_execute_select ()) */
+  if (to_client && parser->flag.is_holdable)
+    {
+      query_flag |= RESULT_HOLDABLE;
+    }
+
 #if defined(CUBRID_DEBUG)
   PT_NODE_PRINT_TO_ALIAS (parser, statement, PT_CONVERT_RANGE);
 #endif
@@ -17485,7 +17492,11 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 		  free_and_init (stream.xasl_id);
 		}
 	    }
-	  if (stream.xasl_header->xasl_flag & HV_PRED_PLAN_UNPEEKED)
+	  /* the marks below describe the cached plan, and only while it is kept: a LIKE or LIMIT recompile above
+	   * dropped it, and the plan compiled below in its place sets them from its own header. Left set, the
+	   * mark of a dropped plan chosen with unbound markers would replan once more at the first execution a
+	   * plan the values were bound for. */
+	  if (stream.xasl_id != NULL && (stream.xasl_header->xasl_flag & HV_PRED_PLAN_UNPEEKED))
 	    {
 	      /* the cached plan was chosen with unbound host-variable predicate markers; record it so
 	       * the first execution replans under the real values. The SQL-level PREPARE/EXECUTE
@@ -17494,7 +17505,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      statement->flag.hv_pred_plan_unpeeked = 1;
 	      statement->flag.limit_guess_unpeeked = (stream.xasl_header->xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 	    }
-	  if (stream.xasl_header->xasl_flag & BIND_WATCH_CANDIDATE)
+	  if (stream.xasl_id != NULL && (stream.xasl_header->xasl_flag & BIND_WATCH_CANDIDATE))
 	    {
 	      /* the cached plan passed target selection for bind-value plan variants; record it so
 	       * the driver-neutral path chooses among the variants too */
@@ -17994,7 +18005,7 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
 
       err =
 	execute_query (&info[q].xasl_id, &query_id, info[q].host_var_count, host_variables,
-		       &list_id, RESULT_CACHE_REQUIRED, NULL, NULL);
+		       &list_id, RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION, NULL, NULL);
 
       if (host_variables)
 	{
@@ -18047,7 +18058,7 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   QFILE_LIST_ID *list_id;
   DB_VALUE *host_variables = NULL;
   CACHE_TIME clt_cache_time;
-  int err, i, flag = RESULT_CACHE_REQUIRED;
+  int err, i, flag = RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION;
 
   CACHE_TIME_RESET (&clt_cache_time);
 
