@@ -282,6 +282,8 @@ struct qo_plan
   double iscan_uncover_io;	/* heap fetch cost of a covered scan that qo_is_func_index_cover_routed () holds,
 				   paid only where its output goes through a list file */
   double iscan_uncover_cpu;
+  double bitmap_heap_gain;	/* what reading its heap through a bitmap took off the cost of the lookup in key order
+				   (qo_bitmap_heap_gain ()); set by qo_iscan_cost for a bitmap heap scan, else 0 */
 };
 
 #define qo_plan_add_ref(p)	((p->refcount)++, (p))

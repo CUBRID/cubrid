@@ -137,6 +137,11 @@
 /* the heap's sectors, listed and put in file order once a scan: what 200 runs of a 2,000-row range take more on a
  * heap of 38 thousand pages than on one of 9.5 thousand (0.3 million instructions a run, 446 sectors) */
 #define BITMAP_HEAP_SECTOR_OVERHEAD 0.5
+/* a row of a bitmap heap scan, index step and heap step together, in rows of a sequential scan of the same table
+ * (qo_bitmap_heap_pays ()): instructions of the server on a release build, serial, the table in the buffer, an
+ * equality matching 30 % of 1.5 million rows of 5 columns summed, 3,960 a row of the bitmap heap scan against 352 a
+ * row of the sequential scan, whose page batch filters the rows and feeds the aggregate (CBRD-29232) */
+#define BITMAP_HEAP_ROW_PRICE 11.0
 /* Switching the index scan of a nested-loop inner walked per outer row to another partition
  * (scan_switch_index_partition ()), as a share of the B+tree descent that follows it: about a quarter on the
  * release build (CBRD-27866) */
@@ -523,7 +528,9 @@ static bool qo_check_skip_term (QO_ENV * env, BITSET visited_segs, QO_TERM * ter
 static bool qo_check_groupby_skip_descending (QO_PLAN * plan, PT_NODE * list);
 
 static int qo_walk_plan_tree (QO_PLAN * plan, QO_WALK_FUNCTION f, void *arg);
+static double qo_bitmap_heap_rows (QO_PLAN * planp);
 static double qo_bitmap_heap_gain (QO_PLAN * planp);
+static bool qo_bitmap_heap_pays (QO_PLAN * planp);
 static bool qo_bitmap_heap_allowed (QO_PLANNER * planner);
 static bool qo_index_holds_minmax_column (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * range_terms);
 static bool qo_plan_has_bitmap_heap (QO_PLAN * plan);
@@ -774,6 +781,7 @@ qo_plan_malloc (QO_ENV * env)
   plan->iscan_descent_cpu = 0.0;
   plan->iscan_uncover_io = 0.0;
   plan->iscan_uncover_cpu = 0.0;
+  plan->bitmap_heap_gain = 0.0;
 
   return plan;
 }
@@ -3568,6 +3576,13 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
 
   qo_plan_compute_cost (plan);
 
+  if (plan->plan_un.scan.bitmap_heap && !qo_bitmap_heap_pays (plan))
+    {
+      /* priced below the sequential scan of the node only by the price of its rows, which is not theirs */
+      qo_plan_release (plan);
+      return NULL;
+    }
+
   plan = qo_top_plan_new (plan);
 
   return plan;
@@ -4212,6 +4227,7 @@ qo_iscan_cost (QO_PLAN * planp)
 
       planp->variable_io_cost -= io;
       planp->variable_cpu_cost -= gain - io;
+      planp->bitmap_heap_gain = gain;
       planp->limit_scan_fraction = 1.0;
     }
   else
@@ -4588,6 +4604,36 @@ qo_generate_bitmap_heap_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_EN
 }
 
 /*
+ * qo_bitmap_heap_rows () - the rows of an index scan that reach the heap
+ *   return: those the key range and the key filter leave, at least one
+ *   planp(in): an index scan
+ *
+ * Note: Counted here and not taken from qo_iscan_cost (), which prices an index the statement forces at zero without
+ *	 counting anything.
+ */
+static double
+qo_bitmap_heap_rows (QO_PLAN * planp)
+{
+  QO_NODE *nodep = planp->plan_un.scan.node;
+  BITSET_ITERATOR iter;
+  double heap_rows;
+  int t;
+
+  heap_rows = (double) QO_NODE_NCARD (nodep);
+  for (t = bitset_iterate (&(planp->plan_un.scan.terms), &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      heap_rows *= QO_TERM_SELECTIVITY (QO_ENV_TERM (QO_NODE_ENV (nodep), t));
+    }
+  heap_rows = MIN (heap_rows, (double) QO_NODE_NCARD (nodep));
+  for (t = bitset_iterate (&(planp->plan_un.scan.kf_terms), &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      heap_rows *= QO_TERM_SELECTIVITY (QO_ENV_TERM (QO_NODE_ENV (nodep), t));
+    }
+
+  return MAX (1.0, heap_rows);
+}
+
+/*
  * qo_bitmap_heap_gain () - what reading the heap rows of an index scan through a bitmap saves
  *   return: the cost of the lookup in key order less the cost of the bitmap heap scan; not positive when the scan
  *	     cannot be one
@@ -4607,10 +4653,8 @@ qo_bitmap_heap_gain (QO_PLAN * planp)
   QO_NODE *nodep;
   QO_INDEX_ENTRY *index_entryp;
   PT_NODE *spec;
-  BITSET_ITERATOR iter;
   double heap_rows, opages, pages, tables, lookup_cost, bitmap_cost;
   size_t memory, buckets;
-  int t;
 
   if (planp->plan_type != QO_PLANTYPE_SCAN || planp->plan_un.scan.scan_method != QO_SCANMETHOD_INDEX_SCAN
       || planp->plan_un.scan.index == NULL)
@@ -4630,19 +4674,7 @@ qo_bitmap_heap_gain (QO_PLAN * planp)
     {
       return 0.0;
     }
-  /* rows that reach the heap: those the key range and the key filter leave. Counted here and not taken from
-   * qo_iscan_cost (), which prices an index the statement forces at zero without counting anything. */
-  heap_rows = (double) QO_NODE_NCARD (nodep);
-  for (t = bitset_iterate (&(planp->plan_un.scan.terms), &iter); t != -1; t = bitset_next_member (&iter))
-    {
-      heap_rows *= QO_TERM_SELECTIVITY (QO_ENV_TERM (QO_NODE_ENV (nodep), t));
-    }
-  heap_rows = MIN (heap_rows, (double) QO_NODE_NCARD (nodep));
-  for (t = bitset_iterate (&(planp->plan_un.scan.kf_terms), &iter); t != -1; t = bitset_next_member (&iter))
-    {
-      heap_rows *= QO_TERM_SELECTIVITY (QO_ENV_TERM (QO_NODE_ENV (nodep), t));
-    }
-  heap_rows = MAX (1.0, heap_rows);
+  heap_rows = qo_bitmap_heap_rows (planp);
   opages = MAX (1.0, (double) QO_NODE_TCARD (nodep));
   /* the distinct pages heap_rows rows lie on (Mackert and Lohman's estimate without a cache) */
   pages = MIN (opages, (2.0 * opages * heap_rows) / (2.0 * opages + heap_rows));
@@ -4662,6 +4694,47 @@ qo_bitmap_heap_gain (QO_PLAN * planp)
 		  + (opages / (double) DISK_SECTOR_NPAGES) * BITMAP_HEAP_SECTOR_OVERHEAD) * (double) QO_CPU_WEIGHT;
 
   return lookup_cost - bitmap_cost;
+}
+
+/*
+ * qo_bitmap_heap_pays () - whether a bitmap heap scan, priced, may take its node from the sequential scan
+ *   return: true when the sequential scan of the node is not preferred to the lookup in key order the bitmap heap
+ *	     scan replaces, or the bitmap heap scan is below the sequential scan with its rows at their measured price
+ *   planp(in): the bitmap heap scan, priced by qo_iscan_cost ()
+ *
+ * Note: The rows of an index scan are priced for the choice among the index scans of a node, under what they cost
+ *	 next to a row of a sequential scan: the lookup in key order at cost_heap_fetch_per_oid, which stands in for the
+ *	 heap order the statistics do not know, and the steps of the bitmap heap scan at their share of that lookup.
+ *	 With equal page prices the bitmap heap scan then beats the sequential scan on its rows alone, while a row of
+ *	 it takes BITMAP_HEAP_ROW_PRICE rows of a sequential scan: an equality matching 30 % of a table ran 5 times
+ *	 longer through the bitmap (CBRD-29232). So the scan takes the node only where the lookup in key order would
+ *	 keep it from the sequential scan, which the bitmap then undercuts whatever its rows cost, or where it is
+ *	 cheaper than the sequential scan with its rows at the measured price, which page prices apart can make it.
+ */
+static bool
+qo_bitmap_heap_pays (QO_PLAN * planp)
+{
+  QO_NODE *nodep = planp->plan_un.scan.node;
+  double sscan_cost, bitmap_cost, key_cost;
+
+  /* the sequential scan of the node as qo_sscan_cost () prices it */
+  sscan_cost = MAX (1.0, (double) QO_NODE_NCARD (nodep)) * (double) QO_CPU_WEIGHT
+    + (double) QO_NODE_TCARD (nodep) * QO_COST_SEQ_PAGE;
+  bitmap_cost = planp->fixed_cpu_cost + planp->fixed_io_cost + planp->variable_cpu_cost + planp->variable_io_cost;
+  key_cost = bitmap_cost + planp->bitmap_heap_gain;
+  if (!(sscan_cost + RBO_CHECK_COST <= key_cost && sscan_cost * RBO_CHECK_RATIO <= key_cost))
+    {
+      /* the sequential scan does not beat the lookup in key order: qo_plan_cmp () prefers an index scan to a
+       * sequential scan that is not cheaper by both its margins */
+      return true;
+    }
+  /* its rows at their measured price: the index step's row and the heap step's row were priced at a sequential
+   * scan row, the mark and the lookup */
+  bitmap_cost += (qo_bitmap_heap_rows (planp)
+		  * (BITMAP_HEAP_ROW_PRICE - (1.0 + BITMAP_HEAP_MARK_OVERHEAD + BITMAP_HEAP_LOOKUP_OVERHEAD))
+		  * (double) QO_CPU_WEIGHT);
+
+  return bitmap_cost < sscan_cost;
 }
 
 static void
