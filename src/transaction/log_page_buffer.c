@@ -11817,9 +11817,10 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
 	}
 
       /*
-       * Offline volume rename deletes log archives and flushes/syncs each volume header directly below, matching
-       * disk_set_link () with logchange = false. Logging RVDK_CHANGE_CREATION here would also trip the temporary-LSA
-       * logging assert on permanent volumes with DB_TEMPORARY_DATA_PURPOSE.
+       * Offline volume rename deletes log archives and writes each volume header before its file is renamed; the
+       * volumes are synced at shutdown, matching disk_set_link () with logchange = false. Logging
+       * RVDK_CHANGE_CREATION here would also trip the temporary-LSA logging assert on permanent volumes with
+       * DB_TEMPORARY_DATA_PURPOSE.
        */
       error_code =
 	disk_set_creation (thread_p, volid, to_volname, &log_Gl.hdr.db_creation, &log_Gl.hdr.chkpt_lsa, false,
@@ -11875,7 +11876,13 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
 	    }
 	  else
 	    {
-	      (void) fileio_mount (thread_p, log_Db_fullname, from_volname, volid, false, false);
+	      er_stack_push ();
+	      if (fileio_mount (thread_p, log_Db_fullname, from_volname, volid, false, false) != NULL_VOLDES)
+		{
+		  (void) disk_set_creation (thread_p, volid, from_volname, &log_Gl.hdr.db_creation,
+					    &log_Gl.hdr.chkpt_lsa, false, DISK_FLUSH_AND_INVALIDATE);
+		}
+	      er_stack_pop ();
 	      error_code = ER_FAILED;
 	      goto error;
 	    }
