@@ -1123,6 +1123,16 @@ extern "C"
       }
   }
 
+  /* what the trace shows of a storage */
+  void memoize_get_stats (const memoize::storage *storage_p, MEMOIZE_STATS *stats)
+  {
+    stats->elapsed_time = storage_p->m_elapsed_time;
+    stats->hit = storage_p->hit;
+    stats->miss = storage_p->miss;
+    stats->size = storage_p->get_current_size ();
+    stats->disabled = storage_p->is_disabled ();
+  }
+
   int memoize_get (THREAD_ENTRY *thread_p, xasl_node *xasl, bool *success, bool *is_ended)
   {
     result_code ret;

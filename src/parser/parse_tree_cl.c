@@ -174,10 +174,12 @@ static PT_NODE *copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_no
 static PT_NODE *copy_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * new_node, void *arg, int *continue_walk);
 static PT_NODE *free_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *free_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *free_node_or_spec_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg);
 
 static const char *pt_show_event_type (PT_EVENT_TYPE p);
 static DB_CURRENCY pt_currency_to_db (const PT_CURRENCY t);
+static const char *pt_lower_name (const PARSER_CONTEXT * parser, const char *name, char *buf);
 static PARSER_VARCHAR *pt_append_quoted_string (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, const char *str,
 						size_t str_length);
 static PARSER_VARCHAR *pt_append_string_prefix (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf,
@@ -1830,6 +1832,33 @@ void
 parser_free_tree (PARSER_CONTEXT * parser, PT_NODE * tree)
 {
   (void) parser_walk_tree (parser, tree, free_node_in_tree_pre, NULL, free_node_in_tree_post, NULL);
+}
+
+/*
+ * free_node_or_spec_in_tree_post () - frees a node, a PT_SPEC too, for a recursive walk
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in):
+ */
+static PT_NODE *
+free_node_or_spec_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  parser_free_node_or_spec (parser, node);
+  return NULL;
+}
+
+/*
+ * parser_free_tree_with_specs () - parser_free_tree () that returns the PT_SPEC nodes of the tree to the pool too
+ *   return:
+ *   parser(in):
+ *   tree(in): a tree whose specs no name outside it refers to (see parser_free_node_or_spec ())
+ */
+void
+parser_free_tree_with_specs (PARSER_CONTEXT * parser, PT_NODE * tree)
+{
+  (void) parser_walk_tree (parser, tree, free_node_in_tree_pre, NULL, free_node_or_spec_in_tree_post, NULL);
 }
 
 /*
@@ -6052,6 +6081,36 @@ pt_init_node (PT_NODE * node, PT_NODE_TYPE node_type)
 }
 
 /*
+ * pt_lower_name () - the lower case of a name: in buf when it fits there, otherwise in memory of the parser
+ *   return: the lower-case name, or name itself when no memory is left
+ *   parser(in):
+ *   name(in):
+ *   buf(out): a buffer of DB_MAX_IDENTIFIER_LENGTH bytes
+ *
+ * Note: DB_MAX_IDENTIFIER_LENGTH bounds only the identifiers that a user writes. A name that the parser makes,
+ *       such as the printed expression that names a column of a derived table, can be longer.
+ */
+static const char *
+pt_lower_name (const PARSER_CONTEXT * parser, const char *name, char *buf)
+{
+  char *lower = buf;
+  int size = intl_identifier_lower_string_size (name) + 1;
+
+  if (size > DB_MAX_IDENTIFIER_LENGTH)
+    {
+      lower = (char *) parser_alloc (parser, size);
+      if (lower == NULL)
+	{
+	  /* the text is still printed, with the name as it is */
+	  return name;
+	}
+    }
+
+  intl_identifier_lower (name, lower);
+  return lower;
+}
+
+/*
  * pt_append_name () - if the given string is not a keyword and has no
  *  non-alpha characters, append it. Otherwise, append it within double quotes
  *   return:
@@ -6069,9 +6128,8 @@ pt_append_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * string, const ch
       string = pt_append_nulstring (parser, string, "[");
       if (parser->custom_print & PT_PRINT_LOWER)
 	{
-	  char lcase_name[DB_MAX_IDENTIFIER_LENGTH];
-	  intl_identifier_lower (name, lcase_name);
-	  string = pt_append_nulstring (parser, string, lcase_name);
+	  char lcase_buf[DB_MAX_IDENTIFIER_LENGTH];
+	  string = pt_append_nulstring (parser, string, pt_lower_name (parser, name, lcase_buf));
 	}
       else
 	{
@@ -7159,6 +7217,13 @@ pt_print_alter_index (PARSER_CONTEXT * parser, PT_NODE * p)
   if (p->info.index.code == PT_REBUILD_INDEX)
     {
       b = pt_append_nulstring (parser, b, "rebuild");
+      if (p->info.index.ib_threads > 0)
+	{
+	  char buf[32];
+
+	  snprintf (buf, sizeof (buf), " parallel %d", p->info.index.ib_threads);
+	  b = pt_append_nulstring (parser, b, buf);
+	}
     }
   else if (p->info.index.code == PT_COMPACT_INDEX)
     {
@@ -8166,6 +8231,13 @@ pt_print_create_index (PARSER_CONTEXT * parser, PT_NODE * p)
   if (p->info.index.index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
     {
       b = pt_append_nulstring (parser, b, " WITH ONLINE ");
+    }
+  else if (p->info.index.ib_threads > 0)
+    {
+      char buf[32];
+
+      snprintf (buf, sizeof (buf), " PARALLEL %d ", p->info.index.ib_threads);
+      b = pt_append_nulstring (parser, b, buf);
     }
 
   if (p->info.index.index_status == SM_INVISIBLE_INDEX)
@@ -14534,12 +14606,26 @@ pt_print_host_var (PARSER_CONTEXT * parser, PT_NODE * p)
 static PT_NODE *
 pt_apply_insert (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
 {
+  bool is_local_target = p->info.insert.spec && p->info.insert.spec->info.spec.remote_server_name == NULL;
+  bool walk_attr_list;
+
   PT_APPLY_WALK (parser, p->info.insert.spec, arg);
 
-  /* Walk the INSERT column list for a local target, and for a dblink target in the derived dblink table shape,
-   * which carries its columns. */
-  if (p->info.insert.spec && (p->info.insert.spec->info.spec.remote_server_name == NULL
-			      || PT_SPEC_IS_DERIVED (p->info.insert.spec)))
+  if (p->info.insert.spec)
+    {
+      /* Walk the INSERT column list for a local target, and for a dblink target in the derived dblink table shape,
+       * which carries its columns. */
+      walk_attr_list = (p->info.insert.spec->info.spec.remote_server_name == NULL
+			|| PT_SPEC_IS_DERIVED (p->info.insert.spec));
+    }
+  else
+    {
+      /* The walk frees the tree. The list of a dblink target is left: a copy of the statement made before the target
+       * took the derived shape, as of a trigger action at each firing, shares it with the original. */
+      walk_attr_list = is_local_target;
+    }
+
+  if (walk_attr_list)
     {
       PT_APPLY_WALK (parser, p->info.insert.attr_list, arg);
     }
@@ -15232,9 +15318,8 @@ pt_print_name (PARSER_CONTEXT * parser, PT_NODE * p)
       /* print the correlation name, which may be in one of two locations, before and after name resolution. */
       if (p->info.name.original && p->info.name.original[0])
 	{
-	  char lcase_name[DB_MAX_IDENTIFIER_LENGTH];
-	  intl_identifier_lower (p->info.name.original, lcase_name);
-	  q = pt_append_name (parser, q, lcase_name);
+	  char lcase_buf[DB_MAX_IDENTIFIER_LENGTH];
+	  q = pt_append_name (parser, q, pt_lower_name (parser, p->info.name.original, lcase_buf));
 	}
       else if (p->info.name.resolved)
 	{

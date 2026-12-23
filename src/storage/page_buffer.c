@@ -884,25 +884,13 @@ static PGBUF_BUFFER_POOL pgbuf_Pool;	/* The buffer Pool */
 static PGBUF_BATCH_FLUSH_HELPER pgbuf_Flush_helper;
 
 #if !defined (NDEBUG)
-/* FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD: the page whose write a test holds, and the state of the hold */
-enum
-{
-  PGBUF_FI_WRITE_HOLD_NONE,
-  PGBUF_FI_WRITE_HOLD_ARMED,
-  PGBUF_FI_WRITE_HOLD_HELD
-};
-static VPID pgbuf_Fi_write_hold_vpid = VPID_INITIALIZER;
 /* *INDENT-OFF* */
-static std::atomic<int> pgbuf_Fi_write_hold_state (PGBUF_FI_WRITE_HOLD_NONE);
 /* FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD: true once the page flush thread took its hold; it holds only once */
 static std::atomic<bool> pgbuf_Fi_page_flush_hold_taken (false);
-
-#if !defined (NDEBUG)
 /* FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD: armed by pgbuf_fi_ordered_letgo (), the thread's next ordered fix takes the path
  * of a requested page whose conditional latch failed */
 static thread_local bool pgbuf_Fi_ordered_letgo = false;
 static void pgbuf_fi_move_page (THREAD_ENTRY * thread_p, const VPID * req_vpid, PGBUF_HOLDER_INFO * info);
-#endif /* !NDEBUG */
 /* *INDENT-ON* */
 #endif /* !NDEBUG */
 
@@ -1279,7 +1267,6 @@ static void pgbuf_move_bcb_to_bottom_lru (THREAD_ENTRY * thread_p, PGBUF_BCB * b
 STATIC_INLINE int pgbuf_bcb_flush_with_wal (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, bool is_page_flush_thread,
 					    bool * is_bcb_locked) __attribute__ ((ALWAYS_INLINE));
 #if !defined (NDEBUG)
-static void pgbuf_fi_hold_write (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr);
 static void pgbuf_fi_hold_page_flush (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr, const FILEIO_PAGE * iopage,
 				      const LOG_LSA * oldest_unflush_lsa);
 #endif /* !NDEBUG */
@@ -4322,71 +4309,6 @@ int
 pgbuf_flush_all (THREAD_ENTRY * thread_p, VOLID volid)
 {
   return pgbuf_flush_all_helper (thread_p, volid, false, false);
-}
-
-/*
- * pgbuf_flush_all_and_wait_ongoing_writes () - Flush all dirty pages out to disk, and wait for the writes that other
- *                                              threads have started
- *   return: NO_ERROR, or ER_code
- *   volid(in): Permanent Volume Identifier or NULL_VOLID
- *
- * Note: pgbuf_flush_all () skips a page that another thread is writing, because that thread clears the dirty flag when
- *       it copies the page. Without the double write buffer, it writes the copy only after it releases the BCB mutex,
- *       so the copy can still be on its way to the disk when pgbuf_flush_all () returns. This function waits until no
- *       thread writes the page, also for a write that another thread starts meanwhile, and then writes the page if it
- *       is dirty again. When it returns, every change made to a page before the call is written to its volume, or to
- *       the double write buffer.
- */
-int
-pgbuf_flush_all_and_wait_ongoing_writes (THREAD_ENTRY * thread_p, VOLID volid)
-{
-  PGBUF_BCB *bufptr;
-  int i, flags, error_code = NO_ERROR;
-
-  for (i = 0; i < pgbuf_Pool.num_buffers; i++)
-    {
-      bufptr = PGBUF_FIND_BCB_PTR (i);
-      /* read the flags once: a write that fails turns "flushing" into "dirty", and two reads could see neither */
-      flags = bufptr->flags;
-      if ((flags & (PGBUF_BCB_DIRTY_FLAG | PGBUF_BCB_FLUSHING_TO_DISK_FLAG)) == 0
-	  || (volid != NULL_VOLID && volid != bufptr->vpid.volid))
-	{
-	  continue;
-	}
-
-      PGBUF_BCB_LOCK (bufptr);
-#if defined (SERVER_MODE)
-      /* wait until no thread writes the page. another thread can start a new write of the page before we get the
-       * mutex back; it clears the dirty flag when it copies the page, so only the end of that write tells that the
-       * changes are written. */
-      while (pgbuf_bcb_is_flushing (bufptr))
-	{
-	  /* pgbuf_block_bcb () releases the mutex */
-	  error_code = pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false);
-	  if (error_code != NO_ERROR)
-	    {
-	      return error_code;
-	    }
-	  PGBUF_BCB_LOCK (bufptr);
-	}
-#endif /* SERVER_MODE */
-      if (volid != NULL_VOLID && volid != bufptr->vpid.volid)
-	{
-	  /* the BCB was given to a page of another volume while we waited */
-	  PGBUF_BCB_UNLOCK (bufptr);
-	  continue;
-	}
-
-      /* no thread writes the page while we hold the mutex: write it if it is dirty. if a thread holds its write latch,
-       * this waits until that thread writes it. */
-      error_code = pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, true);
-      if (error_code != NO_ERROR)
-	{
-	  return error_code;
-	}
-    }
-
-  return NO_ERROR;
 }
 
 /*
@@ -12110,7 +12032,6 @@ copy_unflushed_lsa:
       write_mode = (dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE);
 
 #if !defined (NDEBUG)
-      pgbuf_fi_hold_write (thread_p, bufptr);
       if (is_page_flush_thread && !is_temp)
 	{
 	  pgbuf_fi_hold_page_flush (thread_p, bufptr, iopage, &oldest_unflush_lsa);
@@ -12199,78 +12120,6 @@ error_locked:
 }
 
 #if !defined (NDEBUG)
-/*
- * pgbuf_fi_arm_write_hold () - make the next write of a page without the double write buffer stop for a while, after
- *                              the writer copied the page and before it writes the copy
- *                              (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD)
- *
- * return    : void
- * vpid (in) : the page, or NULL to disarm a hold that no write has taken
- */
-void
-pgbuf_fi_arm_write_hold (const VPID * vpid)
-{
-  int armed = PGBUF_FI_WRITE_HOLD_ARMED;
-  PGBUF_BCB *bufptr;
-  int i;
-
-  if (vpid == NULL)
-    {
-      (void) pgbuf_Fi_write_hold_state.compare_exchange_strong (armed, PGBUF_FI_WRITE_HOLD_NONE);
-      return;
-    }
-  pgbuf_Fi_write_hold_vpid = *vpid;
-  pgbuf_Fi_write_hold_state.store (PGBUF_FI_WRITE_HOLD_ARMED);
-
-  /* the test needs the page dirty here; log its state */
-  for (i = 0; i < pgbuf_Pool.num_buffers; i++)
-    {
-      bufptr = PGBUF_FIND_BCB_PTR (i);
-      if (VPID_EQ (&bufptr->vpid, vpid))
-	{
-	  er_log_debug (ARG_FILE_LINE, "pgbuf_fi_arm_write_hold: page %d|%d, flags 0x%x, oldest unflushed LSA "
-			"%lld|%d\n", VPID_AS_ARGS (vpid), bufptr->flags, LSA_AS_ARGS (&bufptr->oldest_unflush_lsa));
-	}
-    }
-}
-
-/*
- * pgbuf_fi_is_write_held () - is a writer in the hold that pgbuf_fi_arm_write_hold () armed?
- *
- * return : true/false
- */
-bool
-pgbuf_fi_is_write_held (void)
-{
-  return pgbuf_Fi_write_hold_state.load () == PGBUF_FI_WRITE_HOLD_HELD;
-}
-
-/*
- * pgbuf_fi_hold_write () - stop the write of the page that pgbuf_fi_arm_write_hold () armed, for 20 seconds
- *
- * return        : void
- * thread_p (in) : thread entry
- * bufptr (in)   : the BCB that the caller writes, flushing and unlocked
- */
-static void
-pgbuf_fi_hold_write (THREAD_ENTRY * thread_p, const PGBUF_BCB * bufptr)
-{
-  int armed = PGBUF_FI_WRITE_HOLD_ARMED;
-  int hold_seconds = 20;
-
-  if (pgbuf_Fi_write_hold_state.load () != PGBUF_FI_WRITE_HOLD_ARMED
-      || !VPID_EQ (&pgbuf_Fi_write_hold_vpid, &bufptr->vpid)
-      || !pgbuf_Fi_write_hold_state.compare_exchange_strong (armed, PGBUF_FI_WRITE_HOLD_HELD))
-    {
-      return;
-    }
-
-  er_log_debug (ARG_FILE_LINE, "pgbuf_bcb_flush_with_wal: hold the write of page %d|%d\n",
-		VPID_AS_ARGS (&bufptr->vpid));
-  (void) FI_TEST_ARG (thread_p, FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD, &hold_seconds, FI_INIT_STATE);
-  pgbuf_Fi_write_hold_state.store (PGBUF_FI_WRITE_HOLD_NONE);
-}
-
 /*
  * pgbuf_fi_hold_page_flush () - stop the first write of a heap page by the page flush thread for 60 seconds, after it
  *                               took the oldest unflushed LSA of the page and before it writes the copy
