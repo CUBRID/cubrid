@@ -17941,8 +17941,8 @@ heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
  * directory of heap_lob_owner_class () there. A LOB the transaction did not create is left as it is: the row
  * already stored it, or it is user data. A transient source, or a top-level source the locator entry still
  * names, is referenced by nothing else (the client copied it for this row), so it is moved; any other source
- * is copied. RELOCATED tells whether a value of
- * ATTR_INFO, read from the row by the caller, now names a new file, so that the row has to be rebuilt. */
+ * is copied. RELOCATED tells whether a value of ATTR_INFO, read from the row by the caller, now names a new
+ * file, so that the row has to be rebuilt. */
 int
 heap_relocate_workspace_lob_values (THREAD_ENTRY *thread_p, const OID *class_oid, HEAP_CACHE_ATTRINFO *attr_info,
                                     bool *relocated)

@@ -9721,6 +9721,7 @@ locator_class_has_lob_attribute (THREAD_ENTRY * thread_p, const OID * class_oid,
  *
  * from_client: the record came from the client workspace, so a locator it carries was issued to the client and its
  *              class is locked before the chain is cloned; a server-built record's source is locked already.
+ *              The BFILE/CFILE files of a client record that is rebuilt are put into the column directories too.
  * pending: owner of a prepared record's deferred OOS values, so they can be read; NULL for a disk record.
  */
 static int

@@ -339,7 +339,7 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_RESOLVE) \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC) \
   \
-  /* moving the LOB files of a client-written instance into its column directory, appended likewise */ \
+  /* moving the LOB files of a promoted partition into its column directories, appended likewise */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LC_RELOCATE_LOBS)
 
 enum net_server_request
