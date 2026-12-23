@@ -7187,6 +7187,13 @@ pt_print_alter_index (PARSER_CONTEXT * parser, PT_NODE * p)
   if (p->info.index.code == PT_REBUILD_INDEX)
     {
       b = pt_append_nulstring (parser, b, "rebuild");
+      if (p->info.index.ib_threads > 0)
+	{
+	  char buf[32];
+
+	  snprintf (buf, sizeof (buf), " parallel %d", p->info.index.ib_threads);
+	  b = pt_append_nulstring (parser, b, buf);
+	}
     }
   else if (p->info.index.code == PT_COMPACT_INDEX)
     {
@@ -8194,6 +8201,13 @@ pt_print_create_index (PARSER_CONTEXT * parser, PT_NODE * p)
   if (p->info.index.index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
     {
       b = pt_append_nulstring (parser, b, " WITH ONLINE ");
+    }
+  else if (p->info.index.ib_threads > 0)
+    {
+      char buf[32];
+
+      snprintf (buf, sizeof (buf), " PARALLEL %d ", p->info.index.ib_threads);
+      b = pt_append_nulstring (parser, b, buf);
     }
 
   if (p->info.index.index_status == SM_INVISIBLE_INDEX)

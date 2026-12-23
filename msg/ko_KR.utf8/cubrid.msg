@@ -1780,6 +1780,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 140 FILL_FACTOR 인자 값은 %1$d에서 %2$d까지 허용됩니다.
 141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
 142 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
+143 PARALLEL n은 오프라인 인덱스 빌드에만 쓸 수 있습니다. 온라인 인덱스에는 WITH ONLINE PARALLEL n을 사용하십시오.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다
