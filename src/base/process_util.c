@@ -681,7 +681,8 @@ process_close_from (unsigned int first, unsigned int limit)
 
 #if defined(SYS_getdents64)
   /* close_range is missing or blocked (old kernel, seccomp). list the descriptors the child really has. close first
-   * before that: open () needs a free descriptor below the limit of open files, and the caller may have used them all */
+   * before that: open () needs a free descriptor below the limit of open files, and the caller may have used them
+   * all */
   (void) close ((int) first);
   int dir_fd = open ("/proc/self/fd", O_RDONLY | O_DIRECTORY);
   if (dir_fd >= 0)
@@ -721,8 +722,8 @@ process_close_from (unsigned int first, unsigned int limit)
 		    }
 		  if (numeric && fd >= first && fd != (unsigned int) dir_fd)
 		    {
-		      /* a descriptor that stays in the list because close () fails must not keep this loop going (valgrind
-		       * lists its own descriptors and refuses to close them) */
+		      /* a descriptor that stays in the list because close () fails must not keep this loop going
+		       * (valgrind lists its own descriptors and refuses to close them) */
 		      if (close ((int) fd) == 0)
 			{
 			  closed_any = true;
