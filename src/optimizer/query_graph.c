@@ -199,6 +199,7 @@ static PT_NODE *get_local_subqueries_pre (PARSER_CONTEXT * parser, PT_NODE * nod
 static void get_rank (QO_ENV * env);
 static PT_NODE *get_referenced_attrs (PT_NODE * entity);
 static bool expr_is_mergable (PT_NODE * pt_expr);
+static bool qo_is_transitive_equality (PT_NODE * pt_expr);
 static void add_hint (QO_ENV * env, PT_NODE * tree);
 static void add_using_index (QO_ENV * env, PT_NODE * using_index);
 static int get_opcode_rank (PT_OP_TYPE opcode);
@@ -3511,9 +3512,10 @@ qo_analyze_term (QO_TERM * term, int term_type)
 	  QO_TERM_OID_SEG (term) = tail_seg;
 
 	  /* The term might be a merge term (i.e., it uses '=' as the operator), but the expressions might not be
-	   * simple attribute references, and we mustn't try to establish equivalence classes in that case.
+	   * simple attribute references, and we mustn't try to establish equivalence classes in that case. Nor may we
+	   * when a third column equal to one side could still differ from the other side.
 	   */
-	  if (qo_is_equi_join_term (term)
+	  if (qo_is_equi_join_term (term) && qo_is_transitive_equality (pt_expr)
 	      && !QO_NODE_IS_SEMI_ANTI_JOIN (head_node) && !QO_NODE_IS_SEMI_ANTI_JOIN (tail_node))
 	    {
 	      qo_equivalence (head_seg, tail_seg);
@@ -3942,6 +3944,41 @@ qo_is_equi_join_term (QO_TERM * term)
     }
 
   return false;
+}
+
+/*
+ * qo_is_transitive_equality () - can the two columns of an equi-join term share an equivalence class?
+ *   return: bool
+ *   pt_expr(in): expression of a term that passes qo_is_equi_join_term ()
+ *
+ * Note: a = b and b = c imply a = c only when the three comparisons are made in one value space. The comparison of
+ *	 two types converts one side, and each pair of types converts its own way: with DOUBLE 0.1 = NUMERIC 0.1 and
+ *	 NUMERIC 0.1 = FLOAT 0.1, DOUBLE 0.1 = FLOAT 0.1 is false.
+ */
+static bool
+qo_is_transitive_equality (PT_NODE * pt_expr)
+{
+  PT_NODE *lhs = pt_expr->info.expr.arg1;
+  PT_NODE *rhs = pt_eq_right_part (pt_expr);
+
+  if (PT_IS_DISCRETE_NUMBER_TYPE (lhs->type_enum) && PT_IS_DISCRETE_NUMBER_TYPE (rhs->type_enum))
+    {
+      return true;
+    }
+
+  if (lhs->type_enum != rhs->type_enum)
+    {
+      return false;
+    }
+
+  if (PT_IS_CHAR_STRING_TYPE (lhs->type_enum))
+    {
+      return (lhs->data_type != NULL && rhs->data_type != NULL
+	      && lhs->data_type->info.data_type.collation_id == rhs->data_type->info.data_type.collation_id);
+    }
+
+  /* the elements of two collections can differ in type, and are converted pair by pair as well */
+  return !PT_IS_COLLECTION_TYPE (lhs->type_enum);
 }
 
 /*
@@ -10912,7 +10949,8 @@ qo_build_implied_seg_roots (QO_ENV * env, int *root_arr)
       PT_NODE *tpe;
       int r1, r2;
 
-      if (!QO_INNER_JOIN_TERM (jterm) || !qo_is_equi_join_term (jterm))
+      /* only the terms that qo_analyze_term () let into an equivalence class */
+      if (!QO_INNER_JOIN_TERM (jterm) || QO_TERM_NOMINAL_SEG (jterm) == NULL)
 	{
 	  continue;
 	}
