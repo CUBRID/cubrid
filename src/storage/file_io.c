@@ -2357,7 +2357,7 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
 
 	  max_npages = fileio_get_number_of_partition_free_pages (vol_label_p, page_size);
 
-	  if (er_errid () != ER_INTERRUPTED)
+	  if (er_errid () != ER_INTERRUPTED && er_errid () != ER_IO_SYNC)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_FORMAT_OUT_OF_SPACE, 5, vol_label_p, npages,
 		      (offset / 1024), max_npages, (long long) ((page_size / 1024) * max_npages));
