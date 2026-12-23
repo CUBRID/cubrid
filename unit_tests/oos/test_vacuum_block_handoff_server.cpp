@@ -97,6 +97,8 @@ namespace
   {
     vacuum_test_set_block_data_buffer_capacity (RING_CAPACITY);
     vacuum_test_set_handoff_stopped_alert_interval (ALERT_INTERVAL_MSEC);
+    /* the tests read the text of a notification */
+    require (setenv ("CUBRID_MSG_LANG", "en_US.utf8", 1) == 0, "message language");
 
     require (er_init (NULL, ER_NEVER_EXIT) == NO_ERROR, "er_init");
     cubthread::initialize (thread_p);
@@ -319,6 +321,7 @@ namespace
   {
     handoff_layout layout {};
     boot_server ();
+    test_oos_error_log::notification_log_scope notification_log;
     create_rows (layout);
 
     const long log_offset = test_oos_error_log::error_log_size ();
@@ -350,6 +353,7 @@ namespace
   {
     handoff_layout layout {};
     boot_server ();
+    test_oos_error_log::notification_log_scope notification_log;
     create_rows (layout);
 
     const long log_offset = test_oos_error_log::error_log_size ();

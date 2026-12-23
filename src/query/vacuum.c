@@ -537,7 +537,8 @@ vacuum_block_data_buffer *vacuum_Block_data_buffer = NULL;
 
 /* The first block that vacuum_Block_data_buffer refused, or VACUUM_NULL_LOG_BLOCKID. From then on no block is handed
  * over until the server restarts, and the log header keeps does_block_need_vacuum. That keeps last_blockid of vacuum
- * data before the refused block, so vacuum_recover_lost_block_data finds it and all later blocks at the next boot. */
+ * data before the refused block, so vacuum_recover_lost_block_data finds it and all later blocks at the next boot.
+ * That boot needs the TDE key. Without it the function does not read the log, and the refused blocks are lost. */
 static std::atomic<VACUUM_LOG_BLOCKID> vacuum_Handoff_stopped_blockid { VACUUM_NULL_LOG_BLOCKID };
 
 /* How often the vacuum master repeats that the handoff is stopped. */
@@ -1396,7 +1397,8 @@ xvacuum_dump (THREAD_ENTRY * thread_p, FILE * outfp)
     }
   if (vacuum_is_block_handoff_stopped ())
     {
-      fprintf (outfp, "Vacuum stopped taking new log blocks at block %lld (out of memory). Restart the server.\n",
+      fprintf (outfp, "Vacuum stopped taking new log blocks at block %lld (out of memory). "
+	       "Restart the server with the TDE key file (_keys) in place.\n",
 	       (long long int) vacuum_Handoff_stopped_blockid.load ());
     }
 #if defined (SERVER_MODE)
@@ -1760,7 +1762,7 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
 
   if (vacuum_is_block_handoff_stopped ())
     {
-      /* the last notice of a server, and the only one of a stand-alone process, which has no vacuum master */
+      /* one more notice before the server shuts down, since the vacuum master repeats it only at intervals */
       vacuum_report_block_handoff_stopped ();
     }
 
