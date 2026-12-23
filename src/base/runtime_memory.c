@@ -2431,7 +2431,8 @@ rtmem_chunk_release (rtmem_freelist_t * fl, rtmem_chunk_hdr_t * hdr)
 
   rtmem_chunk_hdr_t *next = (rtmem_chunk_hdr_t *) ((char *) hdr + csz);
   bool is_dv = false;
-  if ((next->size_and_flags & RTMEM_FLAG_IN_USE) == 0)
+  /* a neighbor in use may be marked RTMEM_FLAG_REMOTE by the thread that frees it now */
+  if ((__atomic_load_n (&next->size_and_flags, __ATOMIC_RELAXED) & RTMEM_FLAG_IN_USE) == 0)
     {
       size_t nsz = (size_t) (next->size_and_flags & RTMEM_SIZE_MASK);
       if (next == fl->dv)
@@ -2449,7 +2450,7 @@ rtmem_chunk_release (rtmem_freelist_t * fl, rtmem_chunk_hdr_t * hdr)
   if (hdr->prev_size > 0)
     {
       rtmem_chunk_hdr_t *prev = (rtmem_chunk_hdr_t *) ((char *) hdr - hdr->prev_size);
-      if ((prev->size_and_flags & RTMEM_FLAG_IN_USE) == 0)
+      if ((__atomic_load_n (&prev->size_and_flags, __ATOMIC_RELAXED) & RTMEM_FLAG_IN_USE) == 0)
 	{
 	  size_t psz = (size_t) (prev->size_and_flags & RTMEM_SIZE_MASK);
 	  if (prev == fl->dv)
@@ -5330,7 +5331,8 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
       else
 	{
 	  assert ((hdr->size_and_flags & RTMEM_FLAG_REMOTE) == 0);
-	  hdr->size_and_flags |= RTMEM_FLAG_REMOTE;
+	  /* only this thread writes the word while the chunk is in use */
+	  __atomic_store_n (&hdr->size_and_flags, hdr->size_and_flags | RTMEM_FLAG_REMOTE, __ATOMIC_RELAXED);
 	  rtmem_remote_node_t *rn = rtmem_chunk_rnode (hdr);
 	  rtmem_chunk_hdr_t *old = __atomic_load_n (&shard->remote_free, __ATOMIC_RELAXED);
 	  do
