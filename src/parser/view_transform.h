@@ -79,6 +79,34 @@ extern int mq_update_attribute (DB_OBJECT * vclass, const char *attr_name, DB_OB
 extern DB_OBJECT *mq_fetch_one_real_class (DB_OBJECT * vclass);
 
 
+/* as many views as mq_fetch_default_attribute () goes down */
+#define MQ_MAX_DEFAULT_CASTS 300
+
+/* a lookup of the attributes that give their DEFAULT to attributes of views, for one statement */
+typedef struct mq_default_class MQ_DEFAULT_CLASS;
+typedef struct mq_default_lookup MQ_DEFAULT_LOOKUP;
+struct mq_default_lookup
+{
+  PARSER_CONTEXT *parser;	/* the parser of the statement, NULL if there is none */
+  PARSER_CONTEXT *local_parser;	/* made to cache a view when there is no parser */
+  MQ_DEFAULT_CLASS *classes;	/* the classes read on the way down */
+  int n_classes;
+  int max_classes;
+};
+
+extern void mq_init_default_lookup (MQ_DEFAULT_LOOKUP * lookup, PARSER_CONTEXT * parser);
+extern void mq_clear_default_lookup (MQ_DEFAULT_LOOKUP * lookup);
+extern DB_ATTRIBUTE *mq_lookup_default_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object,
+						  DB_ATTRIBUTE * att, bool * is_view_attr, DB_ATTRIBUTE ** casts,
+						  int *n_casts);
+
+extern DB_ATTRIBUTE *mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
+						 DB_ATTRIBUTE * att, bool * is_view_attr, DB_ATTRIBUTE ** casts,
+						 int *n_casts);
+extern DB_ATTRIBUTE *mq_fetch_on_update_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
+						   DB_ATTRIBUTE * att);
+
+
 extern int mq_evaluate_expression (PARSER_CONTEXT * parser, PT_NODE * expr, DB_VALUE * value, DB_OBJECT * object,
 				   UINTPTR spec_id);
 

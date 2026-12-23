@@ -77,7 +77,8 @@ enum index_sp_attr
     MAP_LIST_ITEM(MODE) \
     MAP_LIST_ITEM(DEFAULT_VALUE) \
     MAP_LIST_ITEM(IS_OPTIONAL) \
-    MAP_LIST_ITEM(COMMENT)
+    MAP_LIST_ITEM(COMMENT) \
+    MAP_LIST_ITEM(DEFAULT_EXPR)
 
 #define SP_ARG_ATTR_SP_OF                   "sp_of"
 #define SP_ARG_ATTR_INDEX_OF                "index_of"
@@ -88,6 +89,7 @@ enum index_sp_attr
 #define SP_ARG_ATTR_DEFAULT_VALUE           "default_value"
 #define SP_ARG_ATTR_IS_OPTIONAL             "is_optional"
 #define SP_ARG_ATTR_COMMENT                 "comment"
+#define SP_ARG_ATTR_DEFAULT_EXPR            "default_expr"
 
 enum index_sp_arg_attr
 {
@@ -228,9 +230,9 @@ enum METHOD_CALLBACK_RESPONSE
   METHOD_CALLBACK_MAKE_OUT_RS = 33,
   METHOD_CALLBACK_GET_GENERATED_KEYS = 34,
 
-  METHOD_CALLBACK_LOB_NEW = 35,
-  METHOD_CALLBACK_LOB_WRITE = 36,
-  METHOD_CALLBACK_LOB_READ = 37,
+  METHOD_CALLBACK_LOBFILE_NEW = 35,
+  METHOD_CALLBACK_LOBFILE_WRITE = 36,
+  METHOD_CALLBACK_LOBFILE_READ = 37,
 
   METHOD_CALLBACK_CURSOR_CLOSE = 42,
 

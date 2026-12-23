@@ -134,6 +134,13 @@
 
 #define FILEIO_MAX_WAIT_DBTXT              300
 
+/* how long and how often to wait for a killed process that still holds a volume lock */
+#define FILEIO_MAX_WAIT_EXITING_HOLDER_MSECS 60000
+#define FILEIO_EXITING_HOLDER_POLL_MSECS     100
+
+/* how long to read again a lockby file that its holder has emptied and not written yet */
+#define FILEIO_MAX_WAIT_UNREADABLE_LOCKBY_MSECS 3000
+
 #define FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE(rtn) \
   do { \
     if (fileio_Vol_info_header.volinfo == NULL \
@@ -333,6 +340,12 @@ static bool fileio_is_volume_label_equal (THREAD_ENTRY * thread_p, FILEIO_VOLUME
 static int fileio_expand_permanent_volume_info (FILEIO_VOLUME_HEADER * header, int volid);
 static int fileio_expand_temporary_volume_info (FILEIO_VOLUME_HEADER * header, int volid);
 static bool fileio_is_terminated_process (int pid);
+#if defined(LINUX)
+static bool fileio_is_sigkill_in_mask (const char *mask);
+#endif /* LINUX */
+#if !defined(WINDOWS)
+static bool fileio_is_exiting_process (int pid);
+#endif /* !WINDOWS */
 
 static ssize_t fileio_os_read (THREAD_ENTRY * thread_p, int vol_fd, void *io_page_p, size_t count, off_t offset);
 static ssize_t fileio_os_write (THREAD_ENTRY * thread_p, int vol_fd, void *io_page_p, size_t count, off_t offset);
@@ -904,6 +917,130 @@ fileio_is_terminated_process (int pid)
 #endif /* WINDOWS */
 }
 
+#if defined(LINUX)
+/*
+ * fileio_is_sigkill_in_mask () - whether SIGKILL is set in a signal mask of /proc/<pid>/status
+ *   return: true if SIGKILL is set
+ *   mask(in): the hex digits of the mask, as in "SigPnd:\t0000000000000100"
+ *
+ * note: Only the hex digit that holds SIGKILL is read, so a mask of more than 64 signals cannot overflow.
+ */
+static bool
+fileio_is_sigkill_in_mask (const char *mask)
+{
+  const int bit = SIGKILL - 1;
+  size_t num_digits;
+  char c;
+  int digit;
+
+  mask += strspn (mask, " \t");
+  num_digits = strspn (mask, "0123456789abcdefABCDEF");
+
+  /* the last hex digit holds signals 1 to 4 */
+  if (num_digits <= (size_t) (bit / 4))
+    {
+      return false;
+    }
+  c = mask[num_digits - 1 - bit / 4];
+  if (c >= '0' && c <= '9')
+    {
+      digit = c - '0';
+    }
+  else if (c >= 'a' && c <= 'f')
+    {
+      digit = c - 'a' + 10;
+    }
+  else
+    {
+      digit = c - 'A' + 10;
+    }
+
+  return ((digit >> (bit % 4)) & 1) != 0;
+}
+#endif /* LINUX */
+
+#if !defined(WINDOWS)
+/*
+ * fileio_is_exiting_process () - whether a process has been killed and has not ended yet, or has just ended
+ *   return: true if the process is a zombie, has a SIGKILL pending, or is gone
+ *   pid(in): process id
+ *
+ * note: A process keeps its file locks until its last thread ends. After a kill -9, its main thread is
+ *       a zombie while the other threads end, so kill (pid, 0) still finds it. Only Linux tells this.
+ *       The process can also end right after kill (pid, 0) found it. Then its lock is gone too, so this returns
+ *       true for the caller to try the lock again.
+ */
+static bool
+fileio_is_exiting_process (int pid)
+{
+#if defined(LINUX)
+  char path[64];
+  char line[256];
+  FILE *fp;
+  bool is_state_read = false;
+  bool is_exiting = false;
+
+  if (pid <= 0)
+    {
+      return false;
+    }
+
+  snprintf (path, sizeof (path), "/proc/%d/status", pid);
+  fp = fopen (path, "r");
+  if (fp == NULL)
+    {
+      /* the process has ended after kill (pid, 0), unless /proc is not there at all */
+      return (errno == ENOENT || errno == ESRCH) && kill (pid, 0) == -1 && errno == ESRCH;
+    }
+
+  while (fgets (line, sizeof (line), fp) != NULL)
+    {
+      if (strncmp (line, "State:", 6) == 0)
+	{
+	  const char *state = line + 6;
+
+	  is_state_read = true;
+	  while (*state == ' ' || *state == '\t')
+	    {
+	      state++;
+	    }
+	  if (*state == 'Z' || *state == 'X')
+	    {
+	      is_exiting = true;
+	      break;
+	    }
+	}
+      else if (strncmp (line, "SigPnd:", 7) == 0)
+	{
+	  /* a SIGKILL sent to the main thread only, as by tgkill */
+	  if (fileio_is_sigkill_in_mask (line + 7))
+	    {
+	      is_exiting = true;
+	      break;
+	    }
+	}
+      else if (strncmp (line, "ShdPnd:", 7) == 0)
+	{
+	  /* a SIGKILL sent to the process, as by kill -9 */
+	  is_exiting = fileio_is_sigkill_in_mask (line + 7);
+	  break;
+	}
+    }
+
+  if (is_state_read == false)
+    {
+      /* the process ended while it was read */
+      is_exiting = true;
+    }
+
+  fclose (fp);
+  return is_exiting;
+#else /* LINUX */
+  return false;
+#endif /* LINUX */
+}
+#endif /* !WINDOWS */
+
 #if !defined(WINDOWS)
 /*
  * fileio_lock () - LOCKF A DATABASE VOLUME
@@ -932,6 +1069,9 @@ fileio_lock (const char *db_full_name_p, const char *vol_label_p, int vol_fd, bo
   int total_num_loops = 0;
   int num_loops = 0;
   int max_num_loops;
+  int exiting_wait_msecs = 0;
+  int unreadable_wait_msecs = 0;
+  bool is_lockby_read;
   char io_timeval[CTIME_MAX], format_string[32];
 
   if (prm_get_bool_value (PRM_ID_IO_LOCKF_ENABLE) != true)
@@ -1007,7 +1147,8 @@ again:
 	    }
 	}
 
-      if (fp == NULL || fscanf (fp, format_string, user, &pid, host, &tmp_lock_time) != 4)
+      is_lockby_read = (fp != NULL && fscanf (fp, format_string, user, &pid, host, &tmp_lock_time) == 4);
+      if (is_lockby_read == false)
 	{
 	  strncpy_bufsize (user, "???");
 	  strcpy (host, "???");
@@ -1018,6 +1159,25 @@ again:
 	{
 	  lock_time = tmp_lock_time;
 	}
+
+      if (fp != NULL && is_lockby_read == false && unreadable_wait_msecs < FILEIO_MAX_WAIT_UNREADABLE_LOCKBY_MSECS)
+	{
+	  /*
+	   * The holder empties the lockby file when it opens it to write, so it can be read before it is written.
+	   * Try the lock again and read the file again instead of failing without knowing who holds the lock.
+	   */
+	  (void) fclose (fp);
+	  usleep (FILEIO_EXITING_HOLDER_POLL_MSECS * 1000);
+	  unreadable_wait_msecs += FILEIO_EXITING_HOLDER_POLL_MSECS;
+	  if (dowait != false)
+	    {
+	      /* as in the wait for a lock below, so that a lockby file gone again gets one more look */
+	      num_loops = 0;
+	    }
+	  retry = true;
+	  goto again;
+	}
+
       /* Make sure that the process holding the lock is not a run away process. A run away process is one of the
        * following: 1) If the lockby file exist and the following is true: same user, same host, and lockby process
        * does not exist any longer */
@@ -1042,6 +1202,23 @@ again:
 	      (strcmp (user, login_name) == 0 && GETHOSTNAME (host2, CUB_MAXHOSTNAMELEN) == 0
 	       && strcmp (host, host2) == 0 && fileio_is_terminated_process (pid) != 0 && errno == ESRCH))
 	    {
+	      if (strcmp (user, login_name) == 0 && strcmp (host, host2) == 0
+		  && exiting_wait_msecs < FILEIO_MAX_WAIT_EXITING_HOLDER_MSECS && fileio_is_exiting_process (pid))
+		{
+		  /*
+		   * The holder was killed but has not ended yet, as right after a kill -9 of a server.
+		   * Its lock goes away when its last thread ends, so wait for that instead of failing.
+		   */
+		  usleep (FILEIO_EXITING_HOLDER_POLL_MSECS * 1000);
+		  exiting_wait_msecs += FILEIO_EXITING_HOLDER_POLL_MSECS;
+		  if (dowait != false)
+		    {
+		      num_loops = 0;
+		    }
+		  retry = true;
+		  goto again;
+		}
+
 	      if (dowait != false)
 		{
 		  /*
@@ -1079,12 +1256,37 @@ again:
 		      host, io_timeval);
 	      return FILEIO_NOT_LOCKF;
 	    }
-	}
+	  else if (exiting_wait_msecs < FILEIO_MAX_WAIT_EXITING_HOLDER_MSECS)
+	    {
+	      /*
+	       * The process in the lockby file has ended, and so has its lock. If the lock is still held, another
+	       * process has taken it and has not written the lockby file yet. Try the lock again instead of going on
+	       * without it.
+	       */
+	      usleep (FILEIO_EXITING_HOLDER_POLL_MSECS * 1000);
+	      exiting_wait_msecs += FILEIO_EXITING_HOLDER_POLL_MSECS;
+	      if (dowait != false)
+		{
+		  num_loops = 0;
+		}
+	      retry = true;
+	      goto again;
+	    }
+	  else
+	    {
+	      /* The lock is still held by a process that is not in the lockby file. Going on without the lock could
+	       * mount the volume twice, so fail. */
 #if defined(CUBRID_DEBUG)
-      er_log_debug (ARG_FILE_LINE,
-		    "io_lock: WARNING ignoring a run away lock on volume = %s\n. lockd deamon may not be"
-		    " working right.\n UNIX error = %s", vol_label_p, strerror (lockf_errno));
+	      er_log_debug (ARG_FILE_LINE,
+			    "io_lock: a lock on volume = %s is held by a process that is not in its lockby file.\n"
+			    " UNIX error = %s", vol_label_p, strerror (lockf_errno));
 #endif /* CUBRID_DEBUG */
+	      fileio_ctime (&lock_time, io_timeval);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_LOCKED, 6, vol_label_p, db_full_name_p, user, pid,
+		      host, io_timeval);
+	      return FILEIO_NOT_LOCKF;
+	    }
+	}
     }
 
   /* Create the information lock file and write the information about the lock */
@@ -2227,8 +2429,12 @@ fileio_expand_to (THREAD_ENTRY * thread_p, VOLID vol_id, DKNPAGES size_npages, D
 #if defined(WINDOWS) && defined(SERVER_MODE)
   pthread_mutex_unlock (io_mutex);
 #endif /* WINDOWS && SERVER_MODE */
-  /* safe-guard: current size is rounded to IO_PAGESIZE... unless it crashed during an expand */
-  assert (!LOG_ISRESTARTED () || (current_size % IO_PAGESIZE) == 0);
+  /* The size is not always a multiple of IO_PAGESIZE, also while the server runs. The pages of an expansion go
+   * through the double write buffer, so the file grows after the expansion returned, when the flush thread appends
+   * them; a buffered write moves the file size a file system page at a time, and the lseek () above of the next
+   * expansion of the volume may see the size in the middle of an IO page (CBRD-28812). A crash during an expansion
+   * leaves a part of a page at the end too, which the first expansion after the restart sees. start_pageid below
+   * rounds the size down, so the page that was being written is initialized again, with the same contents. */
 
   /* compute new size */
   new_size = ((size_t) size_npages) * IO_PAGESIZE;
@@ -4223,6 +4429,7 @@ fileio_synchronize_directory (THREAD_ENTRY * thread_p, const char *label)
   fd = fileio_open (path, O_RDONLY, FILEIO_DISK_PROTECTION_MODE);
   if (fd == NULL_VOLDES)
     {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, path);
       return ER_FAILED;
     }
   if (fileio_synchronize (thread_p, fd, path, true) == NULL_VOLDES)
@@ -4774,7 +4981,8 @@ fileio_rename (VOLID vol_id, const char *old_label_p, const char *new_label_p)
 #if defined(CUBRID_DEBUG)
   if (fileio_get_volume_descriptor (vol_id) != NULL_VOLDES)
     {
-      er_log_debug (ARG_FILE_LINE, "io_rename: SYSTEM ERROR..The volume %s must be dismounted to rename a volume...");
+      er_log_debug (ARG_FILE_LINE, "io_rename: SYSTEM ERROR..The volume %s must be dismounted to rename a volume...",
+		    old_label_p);
       return NULL;
     }
 #endif /* CUBRID_DEBUG */

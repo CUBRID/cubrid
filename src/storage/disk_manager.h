@@ -39,8 +39,10 @@
  * whose storage format differs, and offers no upgrade path. Volumes formatted before the stamp hold 0.
  * Bump it when an unreleased change makes existing databases unreadable.
  * 1: out-of-row overflow storage (CBRD-26357).
- * 2: the bestspace map in the heap header and map pages (CBRD-27761). */
-#define DISK_STORAGE_FORMAT_REVISION 2
+ * 2: the bestspace map in the heap header and map pages (CBRD-27761).
+ * 3: the LOB chunk format of out-of-row overflow storage: 64-bit total length, stub kind bits (CBRD-26780).
+ * 4: an internal LOB chain holds its value as units, each a header and LZ4 or plain bytes. */
+#define DISK_STORAGE_FORMAT_REVISION 4
 
 /*
  * Disk sectors
@@ -155,10 +157,12 @@ extern void disk_rv_dump_hdr (FILE * fp, int length_ignore, void *data);
 extern int disk_rv_redo_init_map (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void disk_rv_dump_init_map (FILE * fp, int length_ignore, void *data);
 extern int disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
+extern int disk_rv_undo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void disk_rv_dump_set_creation_time (FILE * fp, int length_ignore, void *data);
 extern int disk_rv_undoredo_set_boot_hfid (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void disk_rv_dump_set_boot_hfid (FILE * fp, int length_ignore, void *data);
 extern int disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
+extern int disk_rv_undo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void disk_rv_dump_link (FILE * fp, int length_ignore, void *data);
 extern int disk_rv_redo_volume_expand (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void disk_rv_dump_volume_expand (FILE * fp, int length_ignore, void *data);

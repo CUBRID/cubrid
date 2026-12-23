@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -165,7 +164,8 @@ namespace os::resources
       status = pthread_setaffinity_np (pthread_self (), size, bitmap);
       if (status)
 	{
-	  _er_log_debug (__FILE__, __LINE__, "pthread_setaffinity_np failed for core %d: %s\n", core, strerror (status));
+	  _er_log_debug (__FILE__, __LINE__, "pthread_setaffinity_np failed for core %llu: %s\n",
+			 (unsigned long long) core, strerror (status));
 	}
 
       CPU_FREE (bitmap);
