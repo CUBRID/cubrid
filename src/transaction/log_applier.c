@@ -466,6 +466,7 @@ struct la_info
   INT64 cut_file_retry_time;
   char cut_path[PATH_MAX];	/* the file that keeps the cut over applier restarts */
   LOG_LSA cut_end_lsa;		/* where the skip ended: the file goes when the catalog keeps a required LSA past it */
+  LOG_LSA ended_cut_lsa;	/* the cut whose skip ended at cut_end_lsa: the file keeps it when cut_lsa is NULL */
   bool is_forced_cut_pending;	/* the local server became active while waiting for this dead source: cut at the end
 				 * of the received log once it is applied */
   bool is_to_be_active_seen;	/* the local server was last seen to-be-active: a failed request (NA) keeps it */
@@ -12544,13 +12545,18 @@ la_save_cut_file (void)
   char tmp_path[PATH_MAX + 8];
   char buffer[LINE_MAX];
   bool is_written;
+  LOG_LSA file_cut_lsa;
+
+  /* after the skip ended cut_lsa is NULL, and a file written late must still keep the cut: a restarted applier skips
+   * from it up to cut_end_lsa */
+  LSA_COPY (&file_cut_lsa, LSA_ISNULL (&la_Info.cut_lsa) ? &la_Info.ended_cut_lsa : &la_Info.cut_lsa);
 
   /* write a whole file, rename it and sync the directory, so that a crash leaves the old file or the new one */
   snprintf (tmp_path, sizeof (tmp_path), "%s.tmp", la_Info.cut_path);
   fp = fopen (tmp_path, "w");
   is_written = fp != NULL
     && fprintf (fp, "%lld %lld %d %lld %d %d %d %d %lld %d\n", (long long int) la_Info.act_log.log_hdr->db_creation,
-		LSA_AS_ARGS (&la_Info.cut_lsa), (long long int) la_Info.cut_epoch.start, la_Info.cut_epoch.seq,
+		LSA_AS_ARGS (&file_cut_lsa), (long long int) la_Info.cut_epoch.start, la_Info.cut_epoch.seq,
 		la_Info.cut_active_seen ? 1 : 0, la_Info.cut_done_sent ? 1 : 0, la_Info.is_tail_halted ? 1 : 0,
 		LSA_AS_ARGS (&la_Info.cut_end_lsa)) >= 0 && fflush (fp) == 0 && fsync (fileno (fp)) == 0;
   if (fp != NULL && fclose (fp) != 0)
@@ -12567,7 +12573,7 @@ la_save_cut_file (void)
 	{
 	  snprintf_dots_truncate (buffer, sizeof (buffer) - 1,
 				  "failed to sync the directory of %s: a power failure may lose the cut %lld|%d",
-				  la_Info.cut_path, LSA_AS_ARGS (&la_Info.cut_lsa));
+				  la_Info.cut_path, LSA_AS_ARGS (&file_cut_lsa));
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 	}
       if (dir_fd >= 0)
@@ -12581,7 +12587,7 @@ la_save_cut_file (void)
   la_Info.is_cut_file_dirty = true;
 
   snprintf_dots_truncate (buffer, sizeof (buffer) - 1, "failed to keep the cut %lld|%d of the copied log in %s",
-			  LSA_AS_ARGS (&la_Info.cut_lsa), la_Info.cut_path);
+			  LSA_AS_ARGS (&file_cut_lsa), la_Info.cut_path);
   er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
   return ER_HA_GENERIC_ERROR;
 }
@@ -12610,6 +12616,7 @@ la_read_cut_lsa (void)
 
   LSA_SET_NULL (&la_Info.cut_lsa);
   LSA_SET_NULL (&la_Info.cut_end_lsa);
+  LSA_SET_NULL (&la_Info.ended_cut_lsa);
   la_Info.cut_epoch.start = 0;
   la_Info.cut_epoch.seq = 0;
   la_Info.cut_active_seen = false;
@@ -12754,6 +12761,7 @@ la_end_tail_skip (const char *reason)
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 
   LSA_COPY (&la_Info.cut_end_lsa, &la_Info.final_lsa);
+  LSA_COPY (&la_Info.ended_cut_lsa, &la_Info.cut_lsa);
   /* on a failure, the skip of a restarted applier ends where it finds the source restarted or standby again */
   (void) la_save_cut_file ();
 
@@ -13881,6 +13889,7 @@ la_init (const char *log_path, const int max_mem_size)
   LSA_SET_NULL (&la_Info.last_committed_rep_lsa);
   LSA_SET_NULL (&la_Info.cut_lsa);
   LSA_SET_NULL (&la_Info.cut_end_lsa);
+  LSA_SET_NULL (&la_Info.ended_cut_lsa);
   la_Info.cut_epoch.start = 0;
   la_Info.cut_epoch.seq = 0;
   la_Info.cut_active_seen = false;

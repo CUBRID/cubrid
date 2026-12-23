@@ -33,6 +33,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 
 #include "../../src/transaction/log_applier.c"
@@ -437,4 +438,41 @@ CATCH_TEST_CASE ("without the thread a store is tried again while a time bound h
 
   la_applier_need_shutdown = false;
   prm_set_integer_value (PRM_ID_HA_MODE, HA_MODE_OFF);
+}
+
+CATCH_TEST_CASE ("a cut file written late, after the skip ended, keeps the cut", "[log_applier_apply_info]")
+{
+  char dir[] = "/tmp/cut_file_XXXXXX";
+  CATCH_REQUIRE (mkdtemp (dir) != NULL);
+  const std::string missing_dir = std::string (dir) + "/missing";
+  const std::string path = std::string (dir) + "/cut";
+
+  reset (0);
+  la_Info.act_log.log_hdr->db_creation = 1000;
+  strcpy (la_Info.log_path, dir);
+  la_Info.cut_lsa = LOG_LSA (100, 8);
+  la_Info.final_lsa = LOG_LSA (200, 16);
+  la_Info.cut_done_sent = true;
+  la_Info.cut_active_seen = true;
+  la_Info.is_skipping_tail = true;
+
+  /* the file cannot be written when the skip ends */
+  strcpy (la_Info.cut_path, (missing_dir + "/cut").c_str ());
+  la_end_tail_skip ("test");
+  CATCH_REQUIRE (la_Info.is_cut_file_dirty);
+  CATCH_REQUIRE (LSA_ISNULL (&la_Info.cut_lsa));
+
+  /* the retry of the main loop, once it can be written */
+  strcpy (la_Info.cut_path, path.c_str ());
+  CATCH_REQUIRE (la_save_cut_file () == NO_ERROR);
+  CATCH_REQUIRE (!la_Info.is_cut_file_dirty);
+
+  /* a restarted applier skips the same records again */
+  la_read_cut_lsa ();
+  CATCH_REQUIRE (la_Info.cut_lsa == LOG_LSA (100, 8));
+  CATCH_REQUIRE (la_Info.cut_end_lsa == LOG_LSA (200, 16));
+  CATCH_REQUIRE (la_Info.cut_active_seen);
+
+  unlink (path.c_str ());
+  rmdir (dir);
 }
