@@ -7019,7 +7019,8 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
     }
 
   ptr = or_pack_int (ptr, index_status);	/* Index status. */
-  ptr = or_pack_int (ptr, ib_get_thread_count ());	// Thread count needed for parallel building
+  // Thread count needed for parallel building
+  ptr = or_pack_int (ptr, ib_get_thread_count (index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS));
   ptr = or_pack_int (ptr, btree_Load_no_logging_index ? 1 : 0);	/* no-logging index build requested */
 
   req_error =
@@ -7094,7 +7095,7 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
 	xbtree_load_index (thread_p, btid, bt_name, key_type, class_oids, n_classes, n_attrs, attr_ids,
 			   attrs_prefix_length, hfids, unique_pk, not_null_flag, fk_refcls_oid, fk_refcls_pk_btid,
 			   fk_name, pred_stream, pred_stream_size, expr_stream, expr_stream_size, func_col_id,
-			   func_attr_index_start, false);
+			   func_attr_index_start, ib_get_thread_count (false), false);
     }
 
   if (btid == NULL)

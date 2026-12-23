@@ -327,7 +327,10 @@ static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE *
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
 static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
-static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
+static PT_NODE *mq_dblink_find_corr_key_term (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
+					      PT_DBLINK_INFO * dinfo);
+static void mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
+					   PT_DBLINK_INFO * dinfo);
 static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					   PT_DBLINK_INFO * dinfo);
 static PT_NODE *mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
@@ -7087,30 +7090,76 @@ mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
 }
 
 /*
- * mq_dblink_mark_pushed_corr_eq () - flag the correlated equality term(s) already shipped
+ * mq_dblink_find_corr_key_term () - the correlated equality on the key column
+ *   return: the first such term in the WHERE list, or NULL
+ *   A term must pass mq_dblink_is_corr_eq () and be on corr_key_col_names[0].
+ *   There is one key today, so that is the only name to match.
+ */
+static PT_NODE *
+mq_dblink_find_corr_key_term (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
+{
+  PT_NODE *term, *remote;
+  const char *col;
+  PT_NODE *from = statement->info.query.q.select.from;
+  UINTPTR dblink_sid = spec->info.spec.id;
+
+  if (dinfo->corr_key_count <= 0 || dinfo->corr_key_col_names[0] == NULL)
+    {
+      return NULL;
+    }
+
+  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
+	{
+	  col = mq_dblink_extract_col_name (parser, remote);
+	  if (col != NULL && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
+	    {
+	      return term;
+	    }
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * mq_dblink_mark_pushed_corr_eq () - flag the correlated equality term already shipped
  *   into conn_sql ("WHERE col = ?") in the enclosing SELECT's WHERE list.  The remote server
  *   filters the rows, so the term never runs locally: XASL generation excludes flagged terms
  *   from access_pred and the plan-dump printers hide them.  The term itself must STAY in the
  *   tree — the planner re-derives correlation by scanning the tree for outer references
  *   (get_local_subqueries), so a subquery whose only outer reference is unlinked is reset to
  *   uncorrelated, executes only once, and returns the first row's value for every outer row.
- *   Flags only the terms
- *   mq_dblink_is_corr_eq() accepts — the same predicate mq_detect_dblink_corr_eq() used to
- *   select the push — so constant filters, inner-only equalities, and or_next/on_cond terms
- *   are left untouched.
+ *   Only the term on the key column is flagged.  Another correlated equality can come in from
+ *   outside a derived table after the key was picked.  It stays local, and so does its flag
+ *   from an earlier rewrite.
+ *   Constant filters, inner-only equalities, and or_next/on_cond terms are left untouched.
  */
 static void
-mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
+mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
 {
-  PT_NODE *term;
+  PT_NODE *term, *key_term;
   PT_NODE *from = statement->info.query.q.select.from;
   UINTPTR dblink_sid = spec->info.spec.id;
 
+  key_term = mq_dblink_find_corr_key_term (parser, statement, spec, dinfo);
+
   for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
     {
-      if (mq_dblink_is_corr_eq (term, dblink_sid, from, NULL, NULL))
+      if (!mq_dblink_is_corr_eq (term, dblink_sid, from, NULL, NULL))
+	{
+	  continue;
+	}
+
+      /* No term on the key column: flag them all, so XASL generation still finds an outer value. */
+      if (key_term == NULL || term == key_term)
 	{
 	  PT_EXPR_INFO_SET_FLAG (term, PT_EXPR_INFO_DBLINK_PUSHED);
+	}
+      else
+	{
+	  PT_EXPR_INFO_CLEAR_FLAG (term, PT_EXPR_INFO_DBLINK_PUSHED);
 	}
     }
 }
@@ -7120,18 +7169,12 @@ mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
  *   mq_rewrite_dblink_as_subquery () picks the key before mq_rewrite runs.
  *   qo_reduce_equality_terms () may then put an outer constant into its equality.
  *   e.g. "r.id = l.id" with "l.id = 1" outside becomes "r.id = 1".
- *   A term must pass the test of mq_dblink_mark_pushed_corr_eq () and be on the key column.
- *   The mark itself does not check the column.
- *   There is one key today, so corr_key_col_names[0] is the only name to match.
+ *   The key stays when mq_dblink_find_corr_key_term () finds its term.
  *   A key without a name is dropped, the safe side.
  */
 static void
 mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
 {
-  PT_NODE *term, *remote;
-  const char *col;
-  PT_NODE *from = statement->info.query.q.select.from;
-  UINTPTR dblink_sid = spec->info.spec.id;
   PARSER_VARCHAR *saved_rewritten;
   bool saved_has_where;
 
@@ -7141,17 +7184,9 @@ mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
       return;
     }
 
-  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
+  if (mq_dblink_find_corr_key_term (parser, statement, spec, dinfo) != NULL)
     {
-      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
-	{
-	  col = mq_dblink_extract_col_name (parser, remote);
-	  if (col != NULL && dinfo->corr_key_col_names[0] != NULL
-	      && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
-	    {
-	      return;
-	    }
-	}
+      return;
     }
 
   /* mq_dblink_clear_corr_keys () also clears rewritten. Keep its non-correlated SQL. */
@@ -7440,7 +7475,7 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
   if (spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE && subquery != NULL
       && subquery->node_type == PT_DBLINK_TABLE && subquery->info.dblink_table.corr_sql_built)
     {
-      mq_dblink_mark_pushed_corr_eq (statement, spec);
+      mq_dblink_mark_pushed_corr_eq (parser, statement, spec, &subquery->info.dblink_table);
     }
 
   return push_cnt;

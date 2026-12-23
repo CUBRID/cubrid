@@ -263,8 +263,10 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
 
   /* restore XASL tree from body data of the stream buffer */
   xasl = stx_restore_xasl_node (thread_p, xasl_stream + offset);
-  if (xasl == NULL)
+  if (xasl == NULL || stx_get_xasl_errcode (thread_p) != NO_ERROR)
     {
+      /* CBRD-29142: a restore that failed inside a part the caller does not check, such as a string, fails the tree */
+      xasl = NULL;
       goto end;
     }
   /* CBRD-27817: the compilation decides every domain; a plan that left one to the values is refused before any row
@@ -373,8 +375,10 @@ stx_map_stream_to_filter_pred (THREAD_ENTRY * thread_p, pred_expr_with_context *
 
   /* restore XASL tree from body data of the stream buffer */
   pwc = stx_restore_filter_pred_node (thread_p, pred_stream + offset);
-  if (pwc == NULL)
+  if (pwc == NULL || stx_get_xasl_errcode (thread_p) != NO_ERROR)
     {
+      /* CBRD-29142: a restore that failed inside a part the caller does not check, such as a string, fails the tree */
+      pwc = NULL;
       goto end;
     }
 
@@ -440,8 +444,10 @@ stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *x
 
   /* restore XASL tree from body data of the stream buffer */
   p_xasl = stx_restore_func_pred (thread_p, xasl_stream + offset);
-  if (p_xasl == NULL)
+  if (p_xasl == NULL || stx_get_xasl_errcode (thread_p) != NO_ERROR)
     {
+      /* CBRD-29142: a restore that failed inside a part the caller does not check, such as a string, fails the tree */
+      p_xasl = NULL;
       goto end;
     }
 
@@ -489,6 +495,11 @@ stx_restore_aggregate_type (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   aggregate = (AGGREGATE_TYPE *) stx_get_struct_visited_ptr (thread_p, ptr);
   if (aggregate != NULL)
     {
@@ -517,6 +528,11 @@ stx_restore_sp_type (THREAD_ENTRY * thread_p, char *ptr)
   SP_TYPE *sp;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -552,6 +568,11 @@ stx_restore_function_type (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   function = (FUNCTION_TYPE *) stx_get_struct_visited_ptr (thread_p, ptr);
   if (function != NULL)
     {
@@ -580,6 +601,11 @@ stx_restore_analytic_type (THREAD_ENTRY * thread_p, char *ptr)
   ANALYTIC_TYPE *analytic;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -618,6 +644,11 @@ stx_restore_analytic_eval_type (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   analytic_eval = (ANALYTIC_EVAL_TYPE *) stx_get_struct_visited_ptr (thread_p, ptr);
   if (analytic_eval != NULL)
     {
@@ -646,6 +677,11 @@ stx_restore_srlist_id (THREAD_ENTRY * thread_p, char *ptr)
   QFILE_SORTED_LIST_ID *sort_list_id;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -682,6 +718,11 @@ stx_restore_arith_type (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   arithmetic = (ARITH_TYPE *) stx_get_struct_visited_ptr (thread_p, ptr);
   if (arithmetic != NULL)
     {
@@ -710,6 +751,11 @@ stx_restore_indx_info (THREAD_ENTRY * thread_p, char *ptr)
   INDX_INFO *indx_info;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -746,6 +792,11 @@ stx_restore_outptr_list (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   outptr_list = (OUTPTR_LIST *) stx_get_struct_visited_ptr (thread_p, ptr);
   if (outptr_list != NULL)
     {
@@ -774,6 +825,11 @@ stx_restore_selupd_list (THREAD_ENTRY * thread_p, char *ptr)
   SELUPD_LIST *selupd_list;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -810,6 +866,11 @@ stx_restore_pred_expr (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   pred_expr = (PRED_EXPR *) stx_get_struct_visited_ptr (thread_p, ptr);
   if (pred_expr != NULL)
     {
@@ -838,6 +899,11 @@ stx_restore_regu_variable (THREAD_ENTRY * thread_p, char *ptr)
   REGU_VARIABLE *regu_var;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -874,6 +940,11 @@ stx_restore_sort_list (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   sort_list = (SORT_LIST *) stx_get_struct_visited_ptr (thread_p, ptr);
   if (sort_list != NULL)
     {
@@ -902,6 +973,11 @@ stx_restore_val_list (THREAD_ENTRY * thread_p, char *ptr)
   VAL_LIST *val_list;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -938,6 +1014,11 @@ stx_restore_db_value (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   value = (DB_VALUE *) stx_get_struct_visited_ptr (thread_p, ptr);
   if (value != NULL)
     {
@@ -966,6 +1047,11 @@ stx_restore_db_value_list (THREAD_ENTRY * thread_p, char *ptr)
   QPROC_DB_VALUE_LIST value_list;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -999,6 +1085,11 @@ stx_restore_xasl_node (THREAD_ENTRY * thread_p, char *ptr)
   XASL_NODE *xasl;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -1043,6 +1134,11 @@ stx_restore_filter_pred_node (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   pred = (PRED_EXPR_WITH_CONTEXT *) db_private_alloc (thread_p, sizeof (*pred));
   if (pred == NULL)
     {
@@ -1064,6 +1160,11 @@ stx_restore_func_pred (THREAD_ENTRY * thread_p, char *ptr)
   FUNC_PRED *func_pred = NULL;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -1096,6 +1197,11 @@ stx_restore_cache_attrinfo (THREAD_ENTRY * thread_p, char *ptr)
   HEAP_CACHE_ATTRINFO *cache_attrinfo;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -1294,6 +1400,11 @@ stx_restore_list_id (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   list_id = (QFILE_LIST_ID *) stx_get_struct_visited_ptr (thread_p, ptr);
   if (list_id != NULL)
     {
@@ -1325,6 +1436,11 @@ stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
   PL_SIGNATURE_TYPE *sig = NULL;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -1363,6 +1479,11 @@ stx_restore_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   sig_array = (PL_SIGNATURE_ARRAY_TYPE *) stx_get_struct_visited_ptr (thread_p, ptr);
   if (sig_array != NULL)
     {
@@ -1392,6 +1513,11 @@ stx_restore_db_value_array_extra (THREAD_ENTRY * thread_p, char *ptr, int neleme
   int i;
   int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
+
+  if (!stx_check_stream_range (thread_p, ptr, (INT64) nelements * OR_INT_SIZE))
+    {
+      return NULL;
+    }
 
   value_array = (DB_VALUE **) stx_alloc_struct (thread_p, sizeof (DB_VALUE *) * total_nelements);
   if (value_array == NULL)
@@ -1430,6 +1556,11 @@ stx_restore_domain_array (THREAD_ENTRY * thread_p, char *ptr, int nelements)
   int i;
   TP_DOMAIN **domains;
 
+  if (!stx_check_stream_range (thread_p, ptr, (INT64) nelements * OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   domains = (TP_DOMAIN **) stx_alloc_struct (thread_p, nelements * sizeof (TP_DOMAIN *));
   if (domains == NULL)
     {
@@ -1449,6 +1580,11 @@ stx_restore_int_array (THREAD_ENTRY * thread_p, char *ptr, int nelements)
 {
   int *int_array;
   int i;
+
+  if (!stx_check_stream_range (thread_p, ptr, (INT64) nelements * OR_INT_SIZE))
+    {
+      return NULL;
+    }
 
   int_array = (int *) stx_alloc_struct (thread_p, sizeof (int) * nelements);
   if (int_array == NULL)
@@ -1470,6 +1606,11 @@ stx_restore_hfid_array (THREAD_ENTRY * thread_p, char *ptr, int nelements)
   HFID *hfid_array;
   int i;
 
+  if (!stx_check_stream_range (thread_p, ptr, (INT64) nelements * OR_HFID_SIZE))
+    {
+      return NULL;
+    }
+
   hfid_array = (HFID *) stx_alloc_struct (thread_p, sizeof (HFID) * nelements);
   if (hfid_array == NULL)
     {
@@ -1489,6 +1630,11 @@ stx_restore_OID_array (THREAD_ENTRY * thread_p, char *ptr, int nelements)
 {
   OID *oid_array;
   int i;
+
+  if (!stx_check_stream_range (thread_p, ptr, (INT64) nelements * OR_OID_SIZE))
+    {
+      return NULL;
+    }
 
   oid_array = (OID *) stx_alloc_struct (thread_p, sizeof (OID) * nelements);
   if (oid_array == NULL)
@@ -1511,6 +1657,11 @@ stx_restore_sub_xasl_id (THREAD_ENTRY * thread_p, char *ptr)
   XASL_ID *sub_xasl_id;
 
   if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
     {
       return NULL;
     }
@@ -1542,6 +1693,11 @@ stx_restore_key_val_array (THREAD_ENTRY * thread_p, char *ptr, int nelements)
 {
   KEY_VAL_RANGE *key_val_array;
   int i;
+
+  if (!stx_check_stream_range (thread_p, ptr, (INT64) nelements * 3 * OR_INT_SIZE))
+    {
+      return NULL;
+    }
 
   key_val_array = (KEY_VAL_RANGE *) stx_alloc_struct (thread_p, sizeof (KEY_VAL_RANGE) * nelements);
   if (key_val_array == NULL)
@@ -1588,6 +1744,11 @@ stx_restore_regu_variable_list (THREAD_ENTRY * thread_p, char *ptr)
   int i;
   char *ptr2;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
 
   regu_var_list = (REGU_VARIABLE_LIST) stx_get_struct_visited_ptr (thread_p, ptr);
   if (regu_var_list != NULL)
@@ -1639,6 +1800,11 @@ stx_restore_regu_varlist_list (THREAD_ENTRY * thread_p, char *ptr)
   char *ptr2;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   regu_var_list_list = (REGU_VARLIST_LIST) stx_get_struct_visited_ptr (thread_p, ptr);
   if (regu_var_list_list != NULL)
     {
@@ -1682,6 +1848,11 @@ stx_restore_key_range_array (THREAD_ENTRY * thread_p, char *ptr, int nelements)
   int *ints;
   int i, j, offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
+
+  if (!stx_check_stream_range (thread_p, ptr, (INT64) nelements * 3 * OR_INT_SIZE))
+    {
+      return NULL;
+    }
 
   key_range_array = (KEY_RANGE *) stx_alloc_struct (thread_p, sizeof (KEY_RANGE) * nelements);
   if (key_range_array == NULL)
@@ -3019,6 +3190,7 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   memset (&xasl->groupby_stats, 0, sizeof (xasl->groupby_stats));
   memset (&xasl->xasl_stats, 0, sizeof (xasl->xasl_stats));
   memset (&xasl->func_stats, 0, sizeof (xasl->func_stats));
+  memset (&xasl->memoize_stats, 0, sizeof (xasl->memoize_stats));
   xasl->analytic_stats = NULL;
   xasl->max_iterations = -1;
   xasl->px_executor = NULL;
@@ -3790,10 +3962,20 @@ stx_attach_agg_prog_image (THREAD_ENTRY * thread_p, int offset, AGGREGATE_TYPE *
     {
       return NO_ERROR;
     }
+  if (!stx_check_stream_range (thread_p, &xasl_unpack_info->packed_xasl[offset], OR_INT_SIZE))
+    {
+      return ER_FAILED;
+    }
   (void) or_unpack_int (&xasl_unpack_info->packed_xasl[offset], &size);
   if (size > 0)
     {
-      char *image = stx_alloc_struct (thread_p, size);
+      char *image;
+
+      if (!stx_check_stream_range (thread_p, &xasl_unpack_info->packed_xasl[offset], OR_INT_SIZE + (INT64) size))
+	{
+	  return ER_FAILED;
+	}
+      image = stx_alloc_struct (thread_p, size);
 
       if (image == NULL)
 	{
@@ -4363,6 +4545,12 @@ stx_build_update_class_info (THREAD_ENTRY * thread_p, char *ptr, UPDDEL_CLASS_IN
     {
       upd_cls->lobfile_attr_ids = NULL;
     }
+  else if (upd_cls->num_lobfile_attrs == NULL)
+    {
+      /* CBRD-29142: the lists need their counts */
+      stx_set_invalid_stream (thread_p);
+      return NULL;
+    }
   else
     {
       upd_cls->lobfile_attr_ids = (int **) stx_alloc_struct (thread_p, upd_cls->num_subclasses * sizeof (int *));
@@ -4372,9 +4560,19 @@ stx_build_update_class_info (THREAD_ENTRY * thread_p, char *ptr, UPDDEL_CLASS_IN
 	  return NULL;
 	}
       p = &xasl_unpack_info->packed_xasl[offset];
+      if (!stx_check_stream_range (thread_p, p, (INT64) upd_cls->num_subclasses * OR_INT_SIZE))
+	{
+	  return NULL;
+	}
       for (i = 0; i < upd_cls->num_subclasses; i++)
 	{
 	  p = or_unpack_int (p, &offset);
+	  if (offset == 0 && upd_cls->num_lobfile_attrs[i] > 0)
+	    {
+	      /* CBRD-29142: a subclass with LOB columns must have their list; without it DELETE reads a NULL list */
+	      stx_set_invalid_stream (thread_p);
+	      return NULL;
+	    }
 	  if (offset == 0 || upd_cls->num_lobfile_attrs[i] == 0)
 	    {
 	      upd_cls->lobfile_attr_ids[i] = NULL;
@@ -4419,6 +4617,11 @@ stx_restore_update_class_info_array (THREAD_ENTRY * thread_p, char *ptr, int num
 {
   int idx;
   UPDDEL_CLASS_INFO *classes = NULL;
+
+  if (!stx_check_stream_range (thread_p, ptr, (INT64) num_classes * OR_INT_SIZE))
+    {
+      return NULL;
+    }
 
   classes = (UPDDEL_CLASS_INFO *) stx_alloc_struct (thread_p, sizeof (*classes) * num_classes);
   if (classes == NULL)
@@ -4500,6 +4703,11 @@ stx_restore_update_assignment_array (THREAD_ENTRY * thread_p, char *ptr, int num
   int idx;
   UPDATE_ASSIGNMENT *assigns = NULL;
 
+  if (!stx_check_stream_range (thread_p, ptr, (INT64) num_assigns * OR_INT_SIZE))
+    {
+      return NULL;
+    }
+
   assigns = (UPDATE_ASSIGNMENT *) stx_alloc_struct (thread_p, sizeof (*assigns) * num_assigns);
   if (assigns == NULL)
     {
@@ -4524,6 +4732,11 @@ stx_restore_odku_info (THREAD_ENTRY * thread_p, char *ptr)
 {
   ODKU_INFO *odku_info = NULL;
   int offset;
+
+  if (!stx_check_stream_range (thread_p, ptr, OR_INT_SIZE))
+    {
+      return NULL;
+    }
 
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -5367,11 +5580,20 @@ stx_build_outptr_list (THREAD_ENTRY * thread_p, char *ptr, OUTPTR_LIST * outptr_
     {
       int size;
 
+      if (!stx_check_stream_range (thread_p, &xasl_unpack_info->packed_xasl[offset], OR_INT_SIZE))
+	{
+	  return NULL;
+	}
       (void) or_unpack_int (&xasl_unpack_info->packed_xasl[offset], &size);
       if (size > 0)
 	{
-	  char *image = stx_alloc_struct (thread_p, size);
+	  char *image;
 
+	  if (!stx_check_stream_range (thread_p, &xasl_unpack_info->packed_xasl[offset], OR_INT_SIZE + (INT64) size))
+	    {
+	      return NULL;
+	    }
+	  image = stx_alloc_struct (thread_p, size);
 	  if (image == NULL)
 	    {
 	      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
@@ -6207,11 +6429,20 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
     {
       int size;
 
+      if (!stx_check_stream_range (thread_p, &xasl_unpack_info->packed_xasl[offset], OR_INT_SIZE))
+	{
+	  goto error;
+	}
       (void) or_unpack_int (&xasl_unpack_info->packed_xasl[offset], &size);
       if (size > 0)
 	{
-	  char *image = stx_alloc_struct (thread_p, size);
+	  char *image;
 
+	  if (!stx_check_stream_range (thread_p, &xasl_unpack_info->packed_xasl[offset], OR_INT_SIZE + (INT64) size))
+	    {
+	      goto error;
+	    }
+	  image = stx_alloc_struct (thread_p, size);
 	  if (image == NULL)
 	    {
 	      goto error;
@@ -6329,6 +6560,7 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
   HFID_SET_NULL (&access_spec->page_list_keep_hfid);
   access_spec->page_list_keep_snapshot = 0;
   access_spec->page_list_keep_npages = 0;
+  access_spec->px_expr_compile_dump = NULL;
   access_spec->parts = NULL;
   access_spec->curent = NULL;
   access_spec->row_pruning = NULL;

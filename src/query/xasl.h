@@ -176,6 +176,7 @@ typedef struct orderby_stat ORDERBY_STATS;
 typedef struct xasl_stat XASL_STATS;
 typedef struct func_stat FUNC_STATS;
 typedef struct hash_lookup_info HASH_LOOKUP_INFO;
+typedef struct memoize_stat MEMOIZE_STATS;
 
 typedef struct topn_tuple TOPN_TUPLE;
 typedef struct topn_tuples TOPN_TUPLES;
@@ -1357,6 +1358,15 @@ struct func_stat
   UINT64 calls;
 };
 
+struct memoize_stat
+{
+  struct timeval elapsed_time;
+  UINT64 hit;
+  UINT64 miss;
+  UINT64 size;			/* bytes */
+  bool disabled;
+};
+
 /* top-n sorting object */
 struct topn_tuples
 {
@@ -1430,6 +1440,8 @@ struct access_spec_node
   bool cached_scan;		/* runtime-only cached-scan activation; not serialized */
   bool pruned;			/* true if partition pruning has been performed */
   bool clear_value_at_clone_decache;	/* true, if need to clear s_dbval at clone decache */
+  char *px_expr_compile_dump;	/* ;plan detail: the EXPR_COMPILE lines of a parallel worker that ran this scan's node, or
+				 * NULL (xasl_merge_stats ()) */
 #endif				/* #if defined (SERVER_MODE) || defined (SA_MODE) */
 };
 // *INDENT-OFF*
@@ -1584,6 +1596,7 @@ struct xasl_node
   ANALYTIC_STATS *analytic_stats;
   XASL_STATS xasl_stats;
   FUNC_STATS func_stats;
+  MEMOIZE_STATS memoize_stats;	/* the parallel workers' run with the most hits (xasl_merge_stats ()) */
 
   TOPN_TUPLES *topn_items;	/* top-n tuples for orderby limit */
 

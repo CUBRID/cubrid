@@ -391,6 +391,8 @@ struct sort_args
   int n_ovf_keys;
   INT64 sum_ovf_pages;
 
+  int parallelism;		/* PARALLEL n of the statement, 0 when it gave none */
+
   /* for parallel processing */
   /* *INDENT-OFF* */
   std::vector<ftab_set> *ftab_sets;
