@@ -24766,7 +24766,7 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
   if (xasl != NULL && !pt_is_subquery (select_node) && histogram_bind_watch_candidate (parser, select_node))
     {
       /* target selection for the bind-value plan variants. No condition looks at the values
-       * (real-class specs, most-common values on the column, no unique key pinning the node), so
+       * (most-common values on the column, no unique key pinning the node, a choice of access path for one table), so
        * whatever values the plan was chosen under, every compile of the statement gives the same
        * answer and the flag travels with every variant of it. Only the statement's own header
        * is read, and its walk covers the subqueries, so a subquery is not judged on its own. */
