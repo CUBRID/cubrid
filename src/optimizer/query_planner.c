@@ -684,6 +684,7 @@ static double qo_and_selectivity (QO_ENV * env, double lhs_sel, double rhs_sel);
 
 static double qo_not_selectivity (QO_ENV * env, double sel);
 
+static bool qo_is_semi_anti_on_expr (QO_ENV * env, PT_NODE * pt_expr);
 static double qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr);
 
 static double qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr);
@@ -17914,6 +17915,33 @@ qo_expr_equal_selectivity (QO_ENV * env, PT_NODE * node)
 }
 
 /*
+ * qo_is_semi_anti_on_expr () - is the predicate in the ON clause of a SEMI or ANTI JOIN?
+ *   return: true when it is
+ *   env(in):
+ *   pt_expr(in):
+ */
+static bool
+qo_is_semi_anti_on_expr (QO_ENV * env, PT_NODE * pt_expr)
+{
+  int i;
+
+  if (pt_expr->info.expr.location <= 0)
+    {
+      return false;
+    }
+  for (i = 0; i < env->Nnodes; i++)
+    {
+      QO_NODE *node = QO_ENV_NODE (env, i);
+
+      if (QO_NODE_LOCATION (node) == pt_expr->info.expr.location)
+	{
+	  return QO_NODE_IS_SEMI_ANTI_JOIN (node);
+	}
+    }
+  return false;
+}
+
+/*
  * qo_equal_selectivity () - Compute the selectivity of an equality predicate
  *   return: double
  *   env(in):
@@ -17952,8 +17980,17 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 	  /* attr = attr */
 
 	  /* non-null equality estimate, valid for = and <=> alike: the caller scales it to the
-	   * non-null pair fraction and, for a null-safe join, adds the NULL-NULL pair mass. */
-	  histogram_get_join_selectivity_weighted (lhs, rhs, &selectivity, &success);
+	   * non-null pair fraction and, for a null-safe join, adds the NULL-NULL pair mass.
+	   * A SEMI or ANTI join asks how many inner rows an outer row finds, not how many pairs there are: the weighted
+	   * estimate is the average over all outer rows, which a few heavy values raise far above what most keys find */
+	  if (qo_is_semi_anti_on_expr (env, pt_expr))
+	    {
+	      histogram_get_join_selectivity (lhs, rhs, &selectivity, &success);
+	    }
+	  else
+	    {
+	      histogram_get_join_selectivity_weighted (lhs, rhs, &selectivity, &success);
+	    }
 	  if (success)
 	    {
 	      break;
