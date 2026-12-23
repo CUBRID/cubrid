@@ -13657,6 +13657,14 @@ pt_dblink_synonym_lookup_name (PT_NODE * name, char *buf, int buf_size)
       return name->info.name.original;
     }
 
+  /* sm_user_specified_name () asserts that both parts of a qualified name fit the limits of a synonym name, and
+   * the length check of pt_set_user_specified_name () has not run yet */
+  if (strlen (owner) >= SM_MAX_USER_LENGTH
+      || strlen (name->info.name.original) >= SM_MAX_IDENTIFIER_LENGTH - SM_MAX_USER_LENGTH)
+    {
+      return NULL;
+    }
+
   if (snprintf (buf, buf_size, "%s.%s", owner, name->info.name.original) >= buf_size)
     {
       return NULL;
