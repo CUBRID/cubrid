@@ -3793,7 +3793,8 @@ stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NOD
 
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_func_count);
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_grbynum_flag);
-  ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_with_rollup);
+  ptr = or_unpack_int (ptr, &flag_value);
+  stx_build_list_proc->g_with_rollup = (flag_value != 0);
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
