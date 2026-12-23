@@ -7479,6 +7479,99 @@ mq_copypush_sargable_terms (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NOD
 }
 
 /*
+ * mq_is_filtered_analytic_subquery() - check if the main query can evaluate the subqueries in the select list of a
+ *                                      derived table with analytic functions
+ *   return: true if it can
+ *   parser(in):
+ *   statement(in): main query
+ *   spec(in): derived table spec
+ *
+ * Note:
+ *  The main query should filter the rows by a column which has no subquery, and read the columns which have one only in
+ *  its select list, outside of the subqueries there. Its ORDER BY can read them, since the rows are filtered before.
+ */
+bool
+mq_is_filtered_analytic_subquery (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec)
+{
+  PT_NODE *subquery = spec->info.spec.derived_table;
+  PT_NODE *term, *attr;
+  FIND_ID_INFO info;
+  ATTR_REF_INFO ref_info;
+  int i;
+
+  /* 1.main query check (statement) */
+  if (statement->info.query.q.select.from != spec || spec->next != NULL || spec->info.spec.path_entities != NULL
+      || statement->info.query.q.select.connect_by != NULL || statement->info.query.q.select.group_by != NULL
+      || (statement->info.query.q.select.hint & PT_HINT_NO_PUSH_PRED)
+      || statement->info.query.scan_op_type != S_SELECT
+      || PT_SELECT_INFO_IS_FLAGED (statement, PT_SELECT_INFO_FOR_UPDATE | PT_SELECT_INFO_IS_MERGE_QUERY
+				   | PT_SELECT_INFO_MULTI_UPDATE_AGG | PT_SELECT_INFO_LIST_PUSHER)
+      || pt_has_aggregate (parser, statement) || pt_has_analytic (parser, statement))
+    {
+      return false;
+    }
+
+  /* 2.subquery check */
+  if (subquery->node_type != PT_SELECT || (subquery->info.query.q.select.hint & PT_HINT_QUERY_CACHE)
+      || !pt_has_analytic (parser, subquery))
+    {
+      return false;
+    }
+
+  /* 3.term check */
+  info.type = FIND_ID_INLINE_VIEW;	/* inline view */
+  /* init input section */
+  info.in.spec = spec;
+  info.in.others_spec_list = statement->info.query.q.select.from;
+  info.in.attr_list = spec->info.spec.as_attr_list;
+  info.in.subquery = subquery;
+
+  for (term = statement->info.query.q.select.where; term; term = term->next)
+    {
+      /* a copy-pushed term is in the subquery already */
+      if (term->node_type == PT_EXPR && !PT_EXPR_INFO_IS_FLAGED (term, PT_EXPR_INFO_COPYPUSH)
+	  && pt_is_result_reuse_safe (parser, term) && pt_check_pushable_term (parser, term, &info))
+	{
+	  break;
+	}
+    }
+  if (term == NULL)
+    {
+      return false;
+    }
+
+  /* 4.check the columns which have a subquery */
+  ref_info.spec_id = spec->info.spec.id;
+  for (attr = spec->info.spec.as_attr_list, i = 0; attr != NULL; attr = attr->next, i++)
+    {
+      if (pt_check_pushable_subquery_select_list (parser, subquery, i))
+	{
+	  continue;
+	}
+      if (attr->node_type != PT_NAME || attr->info.name.original == NULL)
+	{
+	  return false;
+	}
+
+      ref_info.name = attr->info.name.original;
+      if (mq_is_attr_referenced (parser, statement->info.query.q.select.where, &ref_info))
+	{
+	  return false;
+	}
+
+      ref_info.found = false;
+      (void) parser_walk_tree (parser, statement->info.query.q.select.list, mq_find_attr_in_nested_query, &ref_info,
+			       NULL, NULL);
+      if (ref_info.found)
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
  * mq_rewrite_vclass_spec_as_derived() -
  *   return: rewritten SPEC with spec as simple derived select subquery
  *   parser(in):

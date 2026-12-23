@@ -66,6 +66,10 @@ struct table_info
   VAL_LIST *value_list;		/* is a list of DB_VALUES which correspond by position in list to the attributes named
 				 * in attribute_list */
   int is_fetch;
+  /* CBRD-28847: output items of a derived table this query evaluates for it (pt_move_ordby_post_output ()) */
+  REGU_VARIABLE **ordby_post_items;	/* one for each attribute, NULL for those read from the list; or NULL */
+  REGU_VARIABLE_LIST ordby_post_regu_list;	/* reads the columns the items need from the list */
+  XASL_NODE *ordby_post_dptr_list;	/* the correlated subqueries of the items */
 };
 
 /*
