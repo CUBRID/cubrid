@@ -7133,6 +7133,7 @@ classobj_fixup_loaded_class (SM_CLASS * class_)
     }
 
   /* Build the name-sorted index before anything below looks up an attribute by name (constraint caching does). */
+  assert (class_->attributes_by_name == NULL);
   class_->attributes_by_name = classobj_build_attribute_name_index (class_->attributes, class_->att_count);
 
   if (!class_->dont_decache_constraints_or_flush)
