@@ -182,7 +182,8 @@ extern void log_append_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_
 extern void log_append_repl_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
 				       int data_size, const char *data, bool by_keys, size_t key_begin,
 				       LOG_LSA * sysop_end_lsa_out);
-extern void log_append_repl_info (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
+extern void log_append_repl_info (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+extern int log_reserve_commit_records (THREAD_ENTRY * thread_p);
 
 extern void log_append_supplemental_info (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
 					  const void *data);

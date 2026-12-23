@@ -8114,8 +8114,9 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 
 	  tran_set_latest_query_status (end_query_result, tran_state, should_conn_reset);
 
-	  /* check if dblink transaction is aborted */
-	  if (tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
+	  /* the statement went through but its commit did not (a DBLink participant failed, or the server had no memory
+	   * for the commit records), and the transaction is rolled back: its result does not stand */
+	  if (tran_state == TRAN_UNACTIVE_ABORTED || tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
 	    {
 	      if (replydata_listid)
 		{

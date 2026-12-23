@@ -132,6 +132,7 @@ namespace cubthread
     , log_unzip_undo (NULL)
     , log_data_ptr (NULL)
     , log_data_length (0)
+    , log_chunk_reserve (NULL)
     , log_chunk (NULL)
     , no_logging (false)
     , net_request_index (-1)
@@ -316,6 +317,7 @@ namespace cubthread
 	free (log_data_ptr);
       }
     log_prior_chunk_close (log_chunk);
+    log_prior_release_reserve (this, false);
 
     no_logging = false;
 

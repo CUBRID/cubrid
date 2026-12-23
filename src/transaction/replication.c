@@ -31,6 +31,7 @@
 #include "heap_file.h"
 #include "log_lsa.hpp"
 #include "log_manager.h"
+#include "log_prior_inflight.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "schema_system_catalog_constants.h"
@@ -56,7 +57,9 @@
 static const int REPL_LOG_INFO_ALLOC_SIZE = 100;
 
 #if defined(SERVER_MODE) || defined(SA_MODE)
-static int repl_log_info_alloc (LOG_TDES * tdes, int arr_size, bool need_realloc);
+static int repl_log_info_alloc (LOG_TDES * tdes);
+static char *repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec);
+static void repl_free_data (LOG_REPL_RECORD * repl_rec);
 static bool repl_is_oos_item (LOG_RCVINDEX rcvindex);
 static void repl_oos_items_follow_row (LOG_TDES * tdes, int row_idx);
 #endif /* SERVER_MODE || SA_MODE */
@@ -166,61 +169,88 @@ repl_schema_log_dump (FILE * fp, int length, void *data)
 }
 
 /*
- * repl_log_info_alloc - log info area allocation
+ * repl_log_info_alloc - make room for more replication records
  *
  * return: Error Code
  *
  *   tdes(in): transaction descriptor
- *   arr_size(in): array size to be allocated
- *   need_realloc(in): 0-> initial allocation (malloc), otherwise "realloc"
  *
- * NOTE:This function allocates the memory for the log info area of the
- *       target transaction. It is called when the transaction tries to to
- *   insert/update/delete operation. If the transaction do read operation
- *   only, no memory is allocated.
- *
- *   The allocation size is defined by a constant - REPL_LOG_INFO_ALLOC_SIZE
- *   We need to set the size for the user request ?
+ * NOTE: Called when the transaction logs its first change and whenever the array is full. It grows by half, so that a
+ *	 long transaction does not copy it for every hundred rows.
  */
 static int
-repl_log_info_alloc (LOG_TDES * tdes, int arr_size, bool need_realloc)
+repl_log_info_alloc (LOG_TDES * tdes)
 {
-  int i = 0, k;
-  int error = NO_ERROR;
+  int size = tdes->num_repl_records + MAX (REPL_LOG_INFO_ALLOC_SIZE, tdes->num_repl_records / 2);
+  LOG_REPL_RECORD *records;
 
-  if (need_realloc == false)
+  records = (LOG_REPL_RECORD *) realloc (tdes->repl_records, size * DB_SIZEOF (LOG_REPL_RECORD));
+  if (records == NULL)
     {
-      i = arr_size * DB_SIZEOF (LOG_REPL_RECORD);
-      tdes->repl_records = (LOG_REPL_RECORD *) malloc (i);
-      if (tdes->repl_records == NULL)
-	{
-	  error = ER_REPL_ERROR;
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
-	  return error;
-	}
-      tdes->num_repl_records = arr_size;
-      k = 0;
-    }
-  else
-    {
-      i = tdes->num_repl_records + arr_size;
-      tdes->repl_records = (LOG_REPL_RECORD *) realloc (tdes->repl_records, i * DB_SIZEOF (LOG_REPL_RECORD));
-      if (tdes->repl_records == NULL)
-	{
-	  error = ER_REPL_ERROR;
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
-	  return error;
-	}
-      k = tdes->num_repl_records;
-      tdes->num_repl_records = i;
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
+      return ER_REPL_ERROR;
     }
 
-  for (i = k; i < tdes->num_repl_records; i++)
+  for (int i = tdes->num_repl_records; i < size; i++)
     {
-      tdes->repl_records[i].repl_data = NULL;
+      records[i].repl_data = NULL;
+      records[i].is_in_chunk = false;
     }
+  tdes->repl_records = records;
+  tdes->num_repl_records = size;
 
-  return error;
+  return NO_ERROR;
+}
+
+/*
+ * repl_alloc_data - memory for the content of the replication record that is logged now
+ *
+ * return: NULL with an error set when there is none
+ *
+ * NOTE: The first records of a transaction have blocks of their own. A transaction with more cuts them from chunks,
+ *	 which leave no holes behind: tens of MB would stay with the server after a large one.
+ */
+static char *
+repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec)
+{
+  repl_rec->is_in_chunk = tdes->cur_repl_record >= REPL_LOG_INFO_ALLOC_SIZE;
+  repl_rec->repl_data = (repl_rec->is_in_chunk ? log_prior_chunk_list_alloc (tdes->repl_chunks, repl_rec->length)
+			 : (char *) malloc (repl_rec->length));
+  if (repl_rec->repl_data == NULL)
+    {
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
+    }
+  return repl_rec->repl_data;
+}
+
+static void
+repl_free_data (LOG_REPL_RECORD * repl_rec)
+{
+  if (repl_rec->repl_data != NULL && !repl_rec->is_in_chunk)
+    {
+      free (repl_rec->repl_data);
+    }
+  repl_rec->repl_data = NULL;
+}
+
+/*
+ * repl_clear_records - drop the replication records of a transaction that ends
+ */
+void
+repl_clear_records (LOG_TDES * tdes)
+{
+  for (int i = 0; i < tdes->cur_repl_record; i++)
+    {
+      repl_free_data (&tdes->repl_records[i]);
+    }
+  tdes->cur_repl_record = 0;
+  log_prior_chunk_list_free (tdes->repl_chunks);
+
+  if (tdes->num_repl_records > 10 * REPL_LOG_INFO_ALLOC_SIZE)
+    {
+      free_and_init (tdes->repl_records);
+      tdes->num_repl_records = 0;
+    }
 }
 
 /*
@@ -441,14 +471,8 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
     }
 
   /* check the replication log array status, if we need to alloc? */
-  if (REPL_LOG_IS_NOT_EXISTS (tran_index)
-      && ((error = repl_log_info_alloc (tdes, REPL_LOG_INFO_ALLOC_SIZE, false)) != NO_ERROR))
-    {
-      return error;
-    }
-  /* the replication log array is full? re-alloc? */
-  else if (REPL_LOG_IS_FULL (tran_index)
-	   && (error = repl_log_info_alloc (tdes, REPL_LOG_INFO_ALLOC_SIZE, true)) != NO_ERROR)
+  if ((REPL_LOG_IS_NOT_EXISTS (tran_index) || REPL_LOG_IS_FULL (tran_index))
+      && (error = repl_log_info_alloc (tdes)) != NO_ERROR)
     {
       return error;
     }
@@ -537,19 +561,15 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 	  repl_rec->length += 2 * OR_INT_SIZE;	/* metadata magic and target attrid */
 	}
 
-      ptr = (char *) malloc (repl_rec->length);
+      ptr = repl_alloc_data (tdes, repl_rec);
       if (ptr == NULL)
 	{
-	  error = ER_REPL_ERROR;
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
 	  free_and_init (class_name);
-	  return error;
+	  return ER_REPL_ERROR;
 	}
 
       /* the alignment slack is read by an applier looking for the marker after a _db_serial key */
       memset (ptr, 0, repl_rec->length);
-
-      repl_rec->repl_data = ptr;
 
       /* first 4 bytes are for packed_key_len which will be filled after packing the value. */
       ptr_to_packed_key_value_size = ptr;
@@ -638,10 +658,7 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 	  /* every OOS insert pushes its LSA before its replication record is added; without one this record would
 	   * keep the LSA of an earlier use of the slot, and the applier would read another log record as the chunk */
 	  assert (false);
-	  if (repl_rec->repl_data != NULL)
-	    {
-	      free_and_init (repl_rec->repl_data);
-	    }
+	  repl_free_data (repl_rec);
 	  repl_rec->length = 0;
 	  if (class_name != NULL)
 	    {
@@ -849,14 +866,8 @@ repl_log_insert_statement (THREAD_ENTRY * thread_p, REPL_INFO_SBR * repl_info)
   wset_switch_to_commit_order (tdes, WSET_FALLBACK_STATEMENT_REPLICATION);
 
   /* check the replication log array status, if we need to alloc? */
-  if (REPL_LOG_IS_NOT_EXISTS (tran_index)
-      && ((error = repl_log_info_alloc (tdes, REPL_LOG_INFO_ALLOC_SIZE, false)) != NO_ERROR))
-    {
-      return error;
-    }
-  /* the replication log array is full? re-alloc? */
-  else if (REPL_LOG_IS_FULL (tran_index)
-	   && (error = repl_log_info_alloc (tdes, REPL_LOG_INFO_ALLOC_SIZE, true)) != NO_ERROR)
+  if ((REPL_LOG_IS_NOT_EXISTS (tran_index) || REPL_LOG_IS_FULL (tran_index))
+      && (error = repl_log_info_alloc (tdes)) != NO_ERROR)
     {
       return error;
     }
@@ -876,14 +887,11 @@ repl_log_insert_statement (THREAD_ENTRY * thread_p, REPL_INFO_SBR * repl_info)
 		      + or_packed_string_length (repl_info->db_user, &strlen3)
 		      + or_packed_string_length (repl_info->sys_prm_context, &strlen4));
 
-  repl_rec->repl_data = (char *) malloc (repl_rec->length);
-  if (repl_rec->repl_data == NULL)
+  ptr = repl_alloc_data (tdes, repl_rec);
+  if (ptr == NULL)
     {
-      error = ER_REPL_ERROR;
-      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
-      return error;
+      return ER_REPL_ERROR;
     }
-  ptr = repl_rec->repl_data;
   ptr = or_pack_int (ptr, repl_info->statement_type);
   ptr = or_pack_string_with_length (ptr, repl_info->name, strlen1);
   ptr = or_pack_string_with_length (ptr, repl_info->stmt_text, strlen2);
@@ -1031,7 +1039,7 @@ repl_prepare_sysop (THREAD_ENTRY * thread_p, LOG_TDES * tdes, REPL_SYSOP_INFO * 
       info->source = repl_get_sysop_source (tdes, start_index);
 
       /* Preserve the flush point before postpone processing. */
-      log_append_repl_info (thread_p, tdes, false);
+      log_append_repl_info (thread_p, tdes);
       info->flushed_item_count = info->item_count;
       for (int item_index = start_index; item_index < tdes->cur_repl_record; item_index++)
 	{
@@ -1218,7 +1226,7 @@ repl_end_flush_mark (THREAD_ENTRY * thread_p, bool need_undo)
       for (i = tdes->fl_mark_repl_recidx; i < tdes->cur_repl_record; i++)
 	{
 	  /* initialize repl records to be marked as flush */
-	  free_and_init (recsp[i].repl_data);
+	  repl_free_data (&recsp[i]);
 	}
       tdes->cur_repl_record = tdes->fl_mark_repl_recidx;
       if (tdes->topops.last >= 0)

@@ -32,6 +32,7 @@
 #include "log_2pc.h"
 #include "log_lsa.hpp"
 #include "log_manager.h"
+#include "log_prior_inflight.hpp"
 #if defined(SERVER_MODE)
 #endif
 #include "serial.h"
@@ -166,12 +167,22 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
   /* while the transaction is still there for a stream to roll back and a source to close in */
   session_end_tran_streams (thread_p, tran_index);
 
+  /* before anything is committed, here or on a DBLink remote */
+  if (log_reserve_commit_records (thread_p) != NO_ERROR)
+    {
+      er_stack_push ();
+      state = xtran_server_abort (thread_p);
+      er_stack_pop ();
+      return state;
+    }
+
   /* dblink transaction commit first */
   QMGR_TRAN_STATUS dblink_tran = qmgr_check_dblink_trans (thread_p, false);
   if (dblink_tran == QMGR_TRAN_DBLINK_ABORTED)
     {
       /* transaction is aborted for dblink commit fail */
       state = log_abort (thread_p, tran_index);
+      log_prior_release_reserve (thread_p, true);
 #if defined(ENABLE_SYSTEMTAP)
       CUBRID_TRAN_ABORT (tran_index, TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS);
 #endif /* ENABLE_SYSTEMTAP */
@@ -179,6 +190,7 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
     }
 
   state = log_commit (thread_p, tran_index, retain_lock);
+  log_prior_release_reserve (thread_p, true);
 
 #if defined(ENABLE_SYSTEMTAP)
   if (state == TRAN_UNACTIVE_COMMITTED || state == TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS)

@@ -120,6 +120,31 @@ class log_prior_node_batch
     int m_count = 0;
 };
 
+/* The chunks that a row of nodes takes at most, in the order of add (). */
+class log_prior_need
+{
+  public:
+    static constexpr int CLASSES = 17;
+
+    void add (int data_header_length, int ulength, int rlength);
+
+  private:
+    friend bool log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need);
+
+    size_t m_room = 0;
+    int m_chunks[CLASSES] = {};
+};
+
+/* Sets chunks aside for the records of a commit while the transaction can still roll back. This thread takes them when the
+ * system has no memory for another chunk. false with an error set, and nothing set aside, when it has none now.
+ * keep_one leaves a single chunk of the common size with the thread, so that a short commit does not visit the pool. */
+bool log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need);
+void log_prior_release_reserve (THREAD_ENTRY *thread_p, bool keep_one);
+
+/* Memory of one owner in chunks of the same pool, given back as a whole. NULL with an error set without memory. */
+char *log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size);
+void log_prior_chunk_list_free (log_prior_chunk *&list);
+
 /* The thread cuts no more nodes from its open chunk, if it has one. */
 void log_prior_chunk_close (log_prior_chunk *&chunk);
 

@@ -17323,7 +17323,7 @@ xchksum_insert_repl_log_and_demote_table_lock (THREAD_ENTRY * thread_p, REPL_INF
   else
     {
       /* manually append repl info */
-      log_append_repl_info (thread_p, tdes, false);
+      log_append_repl_info (thread_p, tdes);
 
       log_sysop_commit (thread_p);
     }

@@ -83,6 +83,7 @@ namespace cubthread
     rtmem_heap_bind_account (context.private_heap_id, NULL);
     rtmem_heap_trim_idle (context.private_heap_id);
     log_prior_chunk_close (context.log_chunk);
+    log_prior_release_reserve (&context, false);
     context.m_status = entry::status::TS_FREE;
     context.resume_status = THREAD_RESUME_NONE;
     context.m_px_orig_thread_entry = NULL;
@@ -130,6 +131,7 @@ namespace cubthread
 #if defined (SERVER_MODE)
     rtmem_heap_trim_idle (context.private_heap_id);
     log_prior_chunk_close (context.log_chunk);
+    log_prior_release_reserve (&context, false);
 #endif // SERVER_MODE
   }
 

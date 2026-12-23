@@ -618,6 +618,7 @@ struct log_tdes
   int append_repl_recidx;	/* index of append replication records */
   int fl_mark_repl_recidx;	/* index of flush marked replication record at first */
   struct log_repl *repl_records;	/* replication records */
+  struct log_prior_chunk *repl_chunks;	/* the data of those after the first ones, until the transaction ends */
   LOG_LSA repl_insert_lsa;	/* insert or mvcc update target lsa */
   LOG_LSA repl_update_lsa;	/* in-place update target lsa */
   LOG_LSA_QUEUE oos_insert_lsa_queue;	/* for oos replication log */

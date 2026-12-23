@@ -1801,13 +1801,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->m_modified_classes.clear ();
   tdes->m_written_serials.clear ();
 
-  for (i = 0; i < tdes->cur_repl_record; i++)
-    {
-      if (tdes->repl_records[i].repl_data)
-	{
-	  free_and_init (tdes->repl_records[i].repl_data);
-	}
-    }
+  repl_clear_records (tdes);
 
   for (i = 0; i < tdes->num_exec_queries && i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
@@ -1827,7 +1821,6 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
     }
 #endif /* SERVER_MODE */
 
-  tdes->cur_repl_record = 0;
   tdes->append_repl_recidx = -1;
   tdes->fl_mark_repl_recidx = -1;
   LSA_SET_NULL (&tdes->repl_insert_lsa);
@@ -1951,6 +1944,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->append_repl_recidx = -1;
   tdes->fl_mark_repl_recidx = -1;
   tdes->repl_records = NULL;
+  tdes->repl_chunks = NULL;
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
   tdes->oos_insert_lsa_queue.clear ();
@@ -7696,6 +7690,7 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, append_repl_recidx);
   REPLACE_COPY_2_DEST (dest, fl_mark_repl_recidx);
   REPLACE_COPY_2_DEST (dest, repl_records);
+  REPLACE_COPY_2_DEST (dest, repl_chunks);
   REPLACE_COPY_2_DEST (dest, repl_insert_lsa);
   REPLACE_COPY_2_DEST (dest, repl_update_lsa);
   /* the writeset keys travel with the replication records they describe, so the commit written later from the

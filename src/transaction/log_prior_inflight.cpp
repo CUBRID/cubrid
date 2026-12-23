@@ -121,6 +121,7 @@ namespace
   /* Class 0 is what threads have open. A node that does not fit gets a chunk of its own, of a higher class: such nodes
    * come in rows too (the old image of long rows in the supplemental log), so these chunks are used again as well. */
   constexpr int LOG_PRIOR_CHUNK_CLASSES = 17;
+  static_assert (LOG_PRIOR_CHUNK_CLASSES == log_prior_need::CLASSES, "one count per class");
   /* free chunks of class 0 that the trim leaves: 1 MiB, what a runtime heap keeps between requests */
   constexpr int LOG_PRIOR_KEPT_CHUNKS = 16;
   /* so many chunks wait for readers before a put looks at the readers: the look reads a line of every thread */
@@ -302,14 +303,26 @@ namespace
   }
 
   log_prior_chunk *
-  log_prior_chunk_open (int size_class)
+  log_prior_chunk_open (THREAD_ENTRY *thread_p, int size_class)
   {
     log_prior_chunk *chunk = log_prior_chunk_get (size_class);
 
     if (chunk == NULL)
       {
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
-	return NULL;
+	/* what log_prior_reserve () set aside for the commit of this thread */
+	log_prior_chunk **link = &thread_p->log_chunk_reserve;
+
+	while (*link != NULL && (*link)->size_class != size_class)
+	  {
+	    link = & (*link)->next;
+	  }
+	chunk = *link;
+	if (chunk == NULL)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
+	    return NULL;
+	  }
+	*link = chunk->next;
       }
 
     chunk->refs.store (CHUNK_BIAS, std::memory_order_relaxed);
@@ -384,6 +397,109 @@ log_prior_size_class (size_t size)
   return size_class;
 }
 
+void
+log_prior_need::add (int data_header_length, int ulength, int rlength)
+{
+  const size_t size = log_prior_node_size (data_header_length, ulength, rlength);
+  const int size_class = log_prior_size_class (size);
+
+  if (size_class > 0)
+    {
+      m_chunks[size_class]++;
+      return;
+    }
+  if (m_room < size)
+    {
+      m_chunks[0]++;
+      m_room = LOG_PRIOR_CHUNK_SIZE - LOG_PRIOR_CHUNK_HEAD;
+    }
+  m_room -= size;
+}
+
+bool
+log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need)
+{
+  int missing[LOG_PRIOR_CHUNK_CLASSES];
+
+  std::copy (std::begin (need.m_chunks), std::end (need.m_chunks), missing);
+  for (const log_prior_chunk *chunk = thread_p->log_chunk_reserve; chunk != NULL; chunk = chunk->next)
+    {
+      missing[chunk->size_class]--;
+    }
+  for (int size_class = 0; size_class < LOG_PRIOR_CHUNK_CLASSES; size_class++)
+    {
+      for (; missing[size_class] > 0; missing[size_class]--)
+	{
+	  log_prior_chunk *chunk = log_prior_chunk_get (size_class);
+
+	  if (chunk == NULL)
+	    {
+	      log_prior_release_reserve (thread_p, false);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
+	      return false;
+	    }
+	  chunk->next = thread_p->log_chunk_reserve;
+	  thread_p->log_chunk_reserve = chunk;
+	}
+    }
+  return true;
+}
+
+void
+log_prior_release_reserve (THREAD_ENTRY *thread_p, bool keep_one)
+{
+  log_prior_chunk *kept = thread_p->log_chunk_reserve;
+
+  if (keep_one && kept != NULL && kept->next == NULL && kept->size_class == 0)
+    {
+      return;
+    }
+  log_prior_chunk_list_free (thread_p->log_chunk_reserve);
+}
+
+char *
+log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size)
+{
+  size = DB_ALIGN (size, MAX_ALIGNMENT);
+
+  if (list == NULL || (size_t) (list->end - list->pos) < size)
+    {
+      const int size_class = log_prior_size_class (size);
+      log_prior_chunk *chunk = log_prior_chunk_get (size_class);
+
+      if (chunk == NULL)
+	{
+	  return NULL;
+	}
+      chunk->pos = (char *) chunk + LOG_PRIOR_CHUNK_HEAD;
+      chunk->end = (char *) chunk + log_prior_chunk_bytes (size_class);
+      chunk->next = list;
+      list = chunk;
+    }
+
+  char *ptr = list->pos;
+  list->pos += size;
+  return ptr;
+}
+
+void
+log_prior_chunk_list_free (log_prior_chunk *&list)
+{
+  /* no reader of the window knows these chunks */
+  while (list != NULL)
+    {
+      std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+
+      for (int i = 0; i < LOG_PRIOR_MOVES_PER_HOLD && list != NULL; i++)
+	{
+	  log_prior_chunk *chunk = list;
+
+	  list = chunk->next;
+	  log_prior_pool_push_free (chunk);
+	}
+    }
+}
+
 LOG_PRIOR_NODE *
 log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_header_length, int ulength, int rlength)
 {
@@ -399,6 +515,8 @@ log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_hea
     {
       thread_p = thread_get_thread_entry_info ();
     }
+  /* nobody but its own thread touches the open chunk */
+  assert (thread_p == thread_get_thread_entry_info ());
 
   log_prior_chunk **open = (size_class == 0) ? &thread_p->log_chunk : &own;
   if (*open == NULL || (size_t) ((*open)->end - (*open)->pos) < size)
@@ -411,7 +529,7 @@ log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_hea
       /* the rest of the old chunk and the head of the new one go to the account of this node, so that the nodes of the
        * prior list add up to the bytes of its chunks */
       charge += LOG_PRIOR_CHUNK_HEAD;
-      *open = log_prior_chunk_open (size_class);
+      *open = log_prior_chunk_open (thread_p, size_class);
       if (*open == NULL)
 	{
 	  return NULL;

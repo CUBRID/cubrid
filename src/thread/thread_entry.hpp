@@ -316,6 +316,7 @@ namespace cubthread
       struct log_zip *log_unzip_undo;	/* reader side: decompressing an undo image back out */
       char *log_data_ptr;
       int log_data_length;
+      struct log_prior_chunk *log_chunk_reserve;	/* set aside for the commit this thread runs (log_prior_reserve ()) */
       struct log_prior_chunk *log_chunk;	/* the log records this thread makes are cut from it */
 
       bool no_logging;

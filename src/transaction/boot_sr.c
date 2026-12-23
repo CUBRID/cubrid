@@ -5972,7 +5972,10 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 
   boot_server_status (BOOT_SERVER_UP);
 
-  (void) xtran_server_commit (thread_p, false);
+  if (xtran_server_commit (thread_p, false) != TRAN_UNACTIVE_COMMITTED)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+    }
   (void) xboot_shutdown_server (thread_p, ER_ALL_FINAL);
 
   return error_code;

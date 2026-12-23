@@ -270,18 +270,15 @@ static void log_append_sysop_start_postpone (THREAD_ENTRY * thread_p, LOG_TDES *
 					     const char *data);
 static LOG_PRIOR_NODE *log_prepare_sysop_end_node (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * sysop_end,
 						   int data_size, const char *data);
-static void log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit, int with_lock);
+static LOG_PRIOR_NODE *log_make_repl_node (THREAD_ENTRY * thread_p, const LOG_REPL_RECORD * repl_rec);
 static void log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
 						   const void *data, TDE_ALGORITHM tde_algo);
-static void log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
 static void log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
-static void log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * eot_lsa,
-					  LOG_RECTYPE iscommitted, enum LOG_PRIOR_LSA_LOCK with_lock);
+					  LOG_RECTYPE iscommitted);
 static void log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted,
 					  LOG_LSA * lsa, bool holds_locks);
 static void log_append_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
-static void log_append_commit_log_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
 static void log_append_abort_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * abort_lsa);
 
 static void log_dump_record_header_to_string (LOG_RECORD_HEADER * log, char *buf, size_t len);
@@ -5124,27 +5121,101 @@ log_append_repl_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYS
     }
 }
 
-/*
- * log_append_repl_info_internal - APPEND REPLICATION LOG RECORD
- *
- * return: nothing
- *
- *   thread_p(in):
- *   tdes(in): State structure of transaction being committed/aborted.
- *   is_commit(in):
- *   with_lock(in):
- *
- * NOTE:critical section is set by its caller function.
- */
-static void
-log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit, int with_lock)
+/* A record of a transaction that commits may be written apart from the end of a system operation (is_commit), others not. */
+static bool
+log_is_repl_record_due (const LOG_REPL_RECORD * repl_rec, bool is_commit)
 {
-  LOG_REPL_RECORD *repl_rec;
+  return ((repl_rec->repl_type == LOG_REPLICATION_DATA || repl_rec->repl_type == LOG_REPLICATION_STATEMENT)
+	  && ((is_commit && repl_rec->must_flush != LOG_REPL_DONT_NEED_FLUSH)
+	      || repl_rec->must_flush == LOG_REPL_NEED_FLUSH));
+}
+
+/*
+ * log_reserve_commit_records - set memory aside for the records a commit writes last
+ *
+ * return: error code; the caller rolls the transaction back
+ *
+ * NOTE: Without its commit record a transaction told to be committed is lost at a crash, and without a replication
+ *	 record the slave differs from then on. Once the transaction is committed neither can be answered with an error.
+ *	 A prepared transaction can no longer choose, so nothing is refused to it.
+ */
+int
+log_reserve_commit_records (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  log_prior_need need;
+
+  if (tdes == NULL || !LOG_ISTRAN_ACTIVE (tdes) || LSA_ISNULL (&tdes->tail_lsa))
+    {
+      return NO_ERROR;
+    }
+
+  for (int i = 0; i < tdes->cur_repl_record; i++)
+    {
+      if (log_is_repl_record_due (&tdes->repl_records[i], true))
+	{
+	  need.add (sizeof (LOG_REC_REPLICATION), tdes->repl_records[i].length, 0);
+	}
+    }
+  need.add (sizeof (LOG_REC_WSET_LABEL), 0, 0);
+  need.add (sizeof (LOG_REC_DONETIME), 0, 0);
+
+  return log_prior_reserve (thread_p, need) ? NO_ERROR : ER_OUT_OF_VIRTUAL_MEMORY;
+}
+
+/*
+ * log_make_repl_node - make the log record of a replication record
+ *
+ * return: the node, or NULL after a fatal error: a slave that misses a record differs from then on
+ */
+static LOG_PRIOR_NODE *
+log_make_repl_node (THREAD_ENTRY * thread_p, const LOG_REPL_RECORD * repl_rec)
+{
   LOG_REC_REPLICATION *log;
   LOG_PRIOR_NODE *node;
 
-  if (tdes->append_repl_recidx == -1	/* the first time */
-      || is_commit)
+  /* an update record gets its target LSA when the update succeeds, or is dropped (CBRD-28251) */
+  assert ((repl_rec->rcvindex != RVREPL_DATA_UPDATE && repl_rec->rcvindex != RVREPL_DATA_UPDATE_START
+	   && repl_rec->rcvindex != RVREPL_DATA_UPDATE_END) || !LSA_ISNULL (&repl_rec->lsa));
+
+  node =
+    prior_lsa_alloc_and_copy_data (thread_p, repl_rec->repl_type, RV_NOT_DEFINED, NULL, repl_rec->length,
+				   repl_rec->repl_data, 0, NULL);
+  if (node != NULL && repl_rec->tde_encrypted && prior_set_tde_encrypted (node, repl_rec->rcvindex) != NO_ERROR)
+    {
+      logpb_free_prior_node (node);
+      node = NULL;
+    }
+  if (node == NULL)
+    {
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "cannot prepare a replication log record");
+      return NULL;
+    }
+
+  log = (LOG_REC_REPLICATION *) node->data_header;
+  if (repl_rec->rcvindex == RVREPL_DATA_DELETE || repl_rec->rcvindex == RVREPL_STATEMENT)
+    {
+      LSA_SET_NULL (&log->lsa);
+    }
+  else
+    {
+      LSA_COPY (&log->lsa, &repl_rec->lsa);
+    }
+  log->length = repl_rec->length;
+  log->rcvindex = repl_rec->rcvindex;
+
+  return node;
+}
+
+/*
+ * log_append_repl_info - append the replication records of a system operation that ends before its transaction
+ *
+ *   tdes(in): State structure of the transaction
+ */
+void
+log_append_repl_info (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  if (tdes->append_repl_recidx == -1)	/* the first time */
     {
       tdes->append_repl_recidx = 0;
     }
@@ -5153,81 +5224,30 @@ log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is
   repl_assert_oos_items_follow_row (tdes, tdes->append_repl_recidx, false);
 #endif
 
-  /* there is any replication info */
-  while (tdes->append_repl_recidx < tdes->cur_repl_record)
+  for (; tdes->append_repl_recidx < tdes->cur_repl_record; tdes->append_repl_recidx++)
     {
-      repl_rec = (LOG_REPL_RECORD *) (&(tdes->repl_records[tdes->append_repl_recidx]));
+      LOG_REPL_RECORD *repl_rec = &tdes->repl_records[tdes->append_repl_recidx];
 
-      if ((repl_rec->repl_type == LOG_REPLICATION_DATA || repl_rec->repl_type == LOG_REPLICATION_STATEMENT)
-	  && ((is_commit && repl_rec->must_flush != LOG_REPL_DONT_NEED_FLUSH)
-	      || repl_rec->must_flush == LOG_REPL_NEED_FLUSH))
+      if (!log_is_repl_record_due (repl_rec, false))
 	{
-	  /* an update record gets its target LSA when the update succeeds, or is dropped (CBRD-28251) */
-	  assert ((repl_rec->rcvindex != RVREPL_DATA_UPDATE && repl_rec->rcvindex != RVREPL_DATA_UPDATE_START
-		   && repl_rec->rcvindex != RVREPL_DATA_UPDATE_END) || !LSA_ISNULL (&repl_rec->lsa));
-	  node =
-	    prior_lsa_alloc_and_copy_data (thread_p, repl_rec->repl_type, RV_NOT_DEFINED, NULL, repl_rec->length,
-					   repl_rec->repl_data, 0, NULL);
-	  if (node == NULL)
-	    {
-	      assert (false);
-	      continue;
-	    }
-
-	  if (repl_rec->tde_encrypted)
-	    {
-	      if (prior_set_tde_encrypted (node, repl_rec->rcvindex) != NO_ERROR)
-		{
-		  assert (false);
-		  continue;
-		}
-	    }
-
-	  log = (LOG_REC_REPLICATION *) node->data_header;
-	  if (repl_rec->rcvindex == RVREPL_DATA_DELETE || repl_rec->rcvindex == RVREPL_STATEMENT)
-	    {
-	      LSA_SET_NULL (&log->lsa);
-	    }
-	  else
-	    {
-	      LSA_COPY (&log->lsa, &repl_rec->lsa);
-	    }
-	  log->length = repl_rec->length;
-	  log->rcvindex = repl_rec->rcvindex;
-
-	  if (with_lock == LOG_PRIOR_LSA_WITH_LOCK)
-	    {
-	      (void) prior_lsa_next_record_with_lock (thread_p, node, tdes);
-	    }
-	  else
-	    {
-	      (void) prior_lsa_next_record (thread_p, node, tdes);
-	    }
-
-	  repl_rec->must_flush = LOG_REPL_DONT_NEED_FLUSH;
-
-	  /* Appended before the transaction commits, so it is applied on the slave at the SYSOP_END of the system
-	   * operation open here; log_sysop_commit_internal labels that SYSOP_END. */
-	  if (!is_commit && tdes->topops.last >= 0)
-	    {
-	      tdes->topops.stack[tdes->topops.last].repl_flushed = true;
-	    }
+	  continue;
 	}
 
-      tdes->append_repl_recidx++;
+      LOG_PRIOR_NODE *node = log_make_repl_node (thread_p, repl_rec);
+      if (node == NULL)
+	{
+	  return;
+	}
+      (void) prior_lsa_next_record (thread_p, node, tdes);
+      repl_rec->must_flush = LOG_REPL_DONT_NEED_FLUSH;
+
+      /* Appended before the transaction commits, so it is applied on the slave at the SYSOP_END of the system
+       * operation open here; log_sysop_commit_internal labels that SYSOP_END. */
+      if (tdes->topops.last >= 0)
+	{
+	  tdes->topops.stack[tdes->topops.last].repl_flushed = true;
+	}
     }
-}
-
-void
-log_append_repl_info (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit)
-{
-  log_append_repl_info_internal (thread_p, tdes, is_commit, LOG_PRIOR_LSA_WITHOUT_LOCK);
-}
-
-static void
-log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit)
-{
-  log_append_repl_info_internal (thread_p, tdes, is_commit, LOG_PRIOR_LSA_WITH_LOCK);
 }
 
 /*
@@ -5245,6 +5265,8 @@ log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool i
 static void
 log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa)
 {
+  LSA_SET_NULL (commit_lsa);
+
   if (tdes->has_supplemental_log)
     {
       log_append_supplemental_info (thread_p, LOG_SUPPLEMENT_TRAN_USER, strlen (tdes->client.get_db_user ()),
@@ -5259,46 +5281,64 @@ log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, L
   wset_dependency_candidate candidate;
   wset_order_probe_keys (tdes, 0, &candidate);
 
-  log_Gl.prior_info.prior_lsa_mutex.lock ();
+  /* All records are made before the log mutex, like those of log_append_repl_sysop_end (): no memory is asked for and
+   * nothing is copied while the others wait. */
+  LOG_PRIOR_NODE *repl_head = NULL;
+  LOG_PRIOR_NODE **repl_link = &repl_head;
 
-  log_append_repl_info_with_lock (thread_p, tdes, true);
-  /* Re-read the boundaries in log order: clear or a barrier may have raised the history floor since probing.
-   * Only constant-time correction remains here; label, commit and baseline still change atomically. */
-  wset_order_resolve_dependency (tdes, &candidate, &tdes->wset_dependency_lsa);
-  log_append_wset_label_with_lock (thread_p, tdes);
-  log_append_commit_log_with_lock (thread_p, tdes, commit_lsa);
-  wset_order_record_commit (tdes, commit_lsa);
-
-  log_Gl.prior_info.prior_lsa_mutex.unlock ();
-}
-
-/*
- * log_append_wset_label_with_lock - append the writeset dependency label record
- *
- *   tdes(in): transaction whose selected writeset dependency is carried
- *
- * NOTE: Appended inside prior_lsa_mutex, immediately before the transaction's commit record.
- *       No-op for crash recovery; read by the replication applier to set the apply task's
- *       dependency_lsa.
- */
-static void
-log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
-{
-  LOG_REC_WSET_LABEL *wset_label;
-  LOG_PRIOR_NODE *node;
-
-  node = prior_lsa_alloc_and_copy_data (thread_p, LOG_DUMMY_WSET_LABEL, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
-  if (node == NULL)
+#if !defined (NDEBUG)
+  repl_assert_oos_items_follow_row (tdes, 0, false);
+#endif
+  for (int i = 0; i < tdes->cur_repl_record; i++)
     {
-      /* FIXME */
+      if (log_is_repl_record_due (&tdes->repl_records[i], true))
+	{
+	  *repl_link = log_make_repl_node (thread_p, &tdes->repl_records[i]);
+	  if (*repl_link == NULL)
+	    {
+	      return;
+	    }
+	  repl_link = &(*repl_link)->next;
+	  tdes->repl_records[i].must_flush = LOG_REPL_DONT_NEED_FLUSH;
+	}
+    }
+  tdes->append_repl_recidx = tdes->cur_repl_record;
+
+  LOG_PRIOR_NODE *label_node =
+    prior_lsa_alloc_and_copy_data (thread_p, LOG_DUMMY_WSET_LABEL, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
+  LOG_PRIOR_NODE *commit_node =
+    prior_lsa_alloc_and_copy_data (thread_p, LOG_COMMIT, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
+  if (label_node == NULL || commit_node == NULL)
+    {
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "cannot prepare the commit log record");
       return;
     }
 
-  wset_label = (LOG_REC_WSET_LABEL *) node->data_header;
-  LSA_COPY (&wset_label->dependency_lsa, &tdes->wset_dependency_lsa);
-  LSA_COPY (&wset_label->gap_lsa, &tdes->wset_gap_lsa);
+  log_Gl.prior_info.prior_lsa_mutex.lock ();
 
-  (void) prior_lsa_next_record_with_lock (thread_p, node, tdes);
+  for (LOG_PRIOR_NODE * node = repl_head, *next; node != NULL; node = next)
+    {
+      /* the prior list links the record through next: detach it first */
+      next = node->next;
+      node->next = NULL;
+      (void) prior_lsa_next_record_with_lock (thread_p, node, tdes);
+    }
+
+  /* Re-read the boundaries in log order: clear or a barrier may have raised the history floor since probing.
+   * Only constant-time correction remains here; label, commit and baseline still change atomically. */
+  wset_order_resolve_dependency (tdes, &candidate, &tdes->wset_dependency_lsa);
+
+  /* The replication applier reads the label, right before the commit record, to set the apply task's dependency_lsa. */
+  LOG_REC_WSET_LABEL *label = (LOG_REC_WSET_LABEL *) label_node->data_header;
+  LSA_COPY (&label->dependency_lsa, &tdes->wset_dependency_lsa);
+  LSA_COPY (&label->gap_lsa, &tdes->wset_gap_lsa);
+  (void) prior_lsa_next_record_with_lock (thread_p, label_node, tdes);
+
+  ((LOG_REC_DONETIME *) commit_node->data_header)->at_time = time (NULL);
+  *commit_lsa = prior_lsa_next_record_with_lock (thread_p, commit_node, tdes);
+  wset_order_record_commit (tdes, commit_lsa);
+
+  log_Gl.prior_info.prior_lsa_mutex.unlock ();
 }
 
 /*
@@ -5309,13 +5349,11 @@ log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
  *   tdes(in):
  *   eot_lsa(out): LSA of COMMIT/ABORT log
  *   iscommitted(in): Is transaction been finished as committed?
- *   with_lock(in): whether it has mutex or not.
  *
  * NOTE: a commit or abort record is recorded along with the current time as the termination time of the transaction.
  */
 static void
-log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * eot_lsa, LOG_RECTYPE iscommitted,
-			      enum LOG_PRIOR_LSA_LOCK with_lock)
+log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * eot_lsa, LOG_RECTYPE iscommitted)
 {
   LOG_REC_DONETIME *donetime;
   LOG_PRIOR_NODE *node;
@@ -5327,21 +5365,15 @@ log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA 
   node = prior_lsa_alloc_and_copy_data (thread_p, iscommitted, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
   if (node == NULL)
     {
-      /* FIXME */
+      /* a commit has its chunk (log_reserve_commit_records ()) unless it was prepared; restart ends the transaction */
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "cannot prepare the end record of a transaction");
       return;
     }
 
   donetime = (LOG_REC_DONETIME *) node->data_header;
   donetime->at_time = time (NULL);
 
-  if (with_lock == LOG_PRIOR_LSA_WITH_LOCK)
-    {
-      lsa = prior_lsa_next_record_with_lock (thread_p, node, tdes);
-    }
-  else
-    {
-      lsa = prior_lsa_next_record (thread_p, node, tdes);
-    }
+  lsa = prior_lsa_next_record (thread_p, node, tdes);
 
   LSA_COPY (eot_lsa, &lsa);
 }
@@ -5439,21 +5471,7 @@ log_append_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commi
     }
 
 
-  log_append_donetime_internal (thread_p, tdes, commit_lsa, LOG_COMMIT, LOG_PRIOR_LSA_WITHOUT_LOCK);
-}
-
-/*
- * log_append_commit_log_with_lock - append commit log record along with time of termination with prior lsa mutex.
- *
- * return: none
- *
- *   tdes(in/out): State structure of transaction being committed.
- *   commit_lsa(out): LSA of commit log.
- */
-static void
-log_append_commit_log_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa)
-{
-  log_append_donetime_internal (thread_p, tdes, commit_lsa, LOG_COMMIT, LOG_PRIOR_LSA_WITH_LOCK);
+  log_append_donetime_internal (thread_p, tdes, commit_lsa, LOG_COMMIT);
 }
 
 /*
@@ -5472,7 +5490,7 @@ log_append_abort_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * abort_
       tdes->has_supplemental_log = false;
     }
 
-  log_append_donetime_internal (thread_p, tdes, abort_lsa, LOG_ABORT, LOG_PRIOR_LSA_WITHOUT_LOCK);
+  log_append_donetime_internal (thread_p, tdes, abort_lsa, LOG_ABORT);
 }
 
 /*
