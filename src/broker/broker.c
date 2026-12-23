@@ -1608,6 +1608,13 @@ run_appl_server (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index)
     }
 
   as_info_p->service_ready_flag = FALSE;
+  if (br_shard_flag == ON)
+    {
+      as_info_p->uts_status = UTS_STATUS_CON_WAIT;
+    }
+
+  CON_STATUS_LOCK_DESTROY (as_info_p);
+  CON_STATUS_LOCK_INIT (as_info_p);
 
 #if !defined(WINDOWS)
   signal (SIGCHLD, SIG_IGN);
@@ -1650,14 +1657,6 @@ run_appl_server (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index)
   pid = broker_process_restart (appl_name, argv0, appl_server_shm_key_env_str, as_id_env_str);
 #endif
 
-
-  if (br_shard_flag == ON)
-    {
-      as_info_p->uts_status = UTS_STATUS_CON_WAIT;
-    }
-
-  CON_STATUS_LOCK_DESTROY (as_info_p);
-  CON_STATUS_LOCK_INIT (as_info_p);
   if (ut_is_appl_server_ready (pid, &as_info_p->service_ready_flag))
     {
       as_info_p->transaction_start_time = (time_t) 0;

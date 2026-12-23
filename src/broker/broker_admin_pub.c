@@ -3504,7 +3504,14 @@ as_activate (T_SHM_BROKER * shm_br, T_BROKER_INFO * br_info, T_SHM_APPL_SERVER *
   CON_STATUS_LOCK_INIT (as_info);
 
   as_info->num_request = 0;
-  as_info->uts_status = UTS_STATUS_START;
+  if (br_info->shard_flag == ON)
+    {
+      as_info->uts_status = UTS_STATUS_CON_WAIT;
+    }
+  else
+    {
+      as_info->uts_status = UTS_STATUS_START;
+    }
   as_info->reset_flag = FALSE;
   as_info->clt_appl_name[0] = '\0';
   as_info->clt_req_path_info[0] = '\0';
@@ -3571,11 +3578,7 @@ as_activate (T_SHM_BROKER * shm_br, T_BROKER_INFO * br_info, T_SHM_APPL_SERVER *
   as_info->psize_time = time (NULL);
   as_info->psize = getsize (as_info->pid);
 
-  if (br_info->shard_flag == ON)
-    {
-      as_info->uts_status = UTS_STATUS_CON_WAIT;
-    }
-  else
+  if (br_info->shard_flag == OFF)
     {
       as_info->uts_status = UTS_STATUS_IDLE;
     }
