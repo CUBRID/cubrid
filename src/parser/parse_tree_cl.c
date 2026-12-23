@@ -19797,9 +19797,9 @@ pt_print_cte_part_projected (PARSER_CONTEXT * parser, PT_NODE * part)
  * parser (in) :
  * p (in) :
  *
- * Note: The non-recursive part is printed in parentheses when it has its own ORDER BY or LIMIT and the text is parsed
- *       again (see pt_print_set_operand ()); otherwise they would be taken as clauses of the UNION with the
- *       recursive part.
+ * Note: The non-recursive part and the recursive part are printed in parentheses when they have their own ORDER BY or
+ *       LIMIT and the text is parsed again (see pt_print_set_operand ()); otherwise they would be taken as clauses of
+ *       the UNION of the two parts.
  */
 static PARSER_VARCHAR *
 pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
@@ -19881,7 +19881,7 @@ pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_nulstring (parser, q, "all ");
 	}
 
-      r1 = pt_print_bytes_l (parser, recursive_part);
+      r1 = pt_print_set_operand (parser, recursive_part);
       q = pt_append_varchar (parser, q, r1);
     }
 
