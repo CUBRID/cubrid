@@ -362,6 +362,9 @@ static bool is_att_property_structure_checked (const SM_ATTR_PROP_CHG * attr_chg
 
 static bool is_att_change_needed (const SM_ATTR_PROP_CHG * attr_chg_properties);
 
+static bool is_att_change_histogram_neutral (const SM_ATTR_PROP_CHG * attr_chg_properties, bool is_srv_update_needed);
+static int drop_changed_attribute_histogram (MOP class_obj, const char *attr_name);
+
 static void reset_att_property_structure (SM_ATTR_PROP_CHG * attr_chg_properties);
 
 static bool is_att_prop_set (const int prop, const int value);
@@ -2121,12 +2124,14 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  assert (crt_result == crt_clause);
 	}
       AU_SAVE_AND_DISABLE (au_save);
-      /* HANDLE HISTOGRAM DROP WHILE COLUMN MODIFY, CHANGE, RENAME, DROP */
+      /* HANDLE HISTOGRAM DROP WHILE COLUMN RENAME, DROP.
+       * MODIFY and CHANGE COLUMN (PT_CHANGE_ATTR) are not handled here: do_alter_clause_change_attribute () drops
+       * the histogram after it knows what the clause changes, and keeps it when neither the values nor their
+       * meaning change. */
       switch (alter_code)
 	{
 	case PT_DROP_ATTR_MTHD:
 	case PT_MODIFY_ATTR_MTHD:
-	case PT_CHANGE_ATTR:
 	  {
 	    if (crt_clause->info.alter.alter_clause.attr_mthd.attr_mthd_name_list != NULL)
 	      {
@@ -12769,41 +12774,51 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	}
     }
 
-  if (error == NO_ERROR && change_mode != SM_ATTR_CHG_NOT_NEEDED)
+  if (error == NO_ERROR && change_mode != SM_ATTR_CHG_NOT_NEEDED
+      && !is_att_change_histogram_neutral (&attr_chg_prop, is_srv_update_needed))
     {
-      /* the attribute's definition changed: a histogram collected under the old definition would
-       * be decoded with stale semantics (an ENUM's member indices, a different key kind), so drop
-       * it here -- the next UPDATE STATISTICS rebuilds it under the new definition. A missing
-       * histogram row is not an error for the ALTER: sm_drop_histogram () returns NO_ERROR for it. */
+      /* This is the only place that drops the histogram of a MODIFY or CHANGE COLUMN clause: do_alter () leaves
+       * PT_CHANGE_ATTR to it, because only here is known what the clause changes. The column's name, domain or
+       * stored values changed: a histogram collected under the old definition would be found under a name that
+       * is gone or decoded with stale semantics (an ENUM's member indices, a different key kind), so drop it --
+       * the next UPDATE STATISTICS rebuilds it under the new definition. A missing histogram row is not an error:
+       * sm_drop_histogram () returns NO_ERROR for it, and drop_changed_attribute_histogram () clears the error of a
+       * row that went away during the drop, so any other error is a failed drop and fails the ALTER. The drop
+       * needs no SELECT authorization: ALTER authorization on the class is enough to drop its histogram. */
       PT_NODE *hist_att_def = alter->info.alter.alter_clause.attr_mthd.attr_def_list;
       PT_NODE *hist_old = alter->info.alter.alter_clause.attr_mthd.attr_old_name;
       const char *hist_new_name = (hist_att_def != NULL && hist_att_def->info.attr_def.attr_name != NULL)
 	? hist_att_def->info.attr_def.attr_name->info.name.original : NULL;
       const char *hist_old_name = (hist_old != NULL) ? hist_old->info.name.original : NULL;
+      int au_save = 0;
 
-      int hist_error = NO_ERROR;
-
+      AU_SAVE_AND_DISABLE (au_save);
       if (hist_new_name != NULL)
 	{
-	  hist_error = sm_drop_histogram (class_obj, hist_new_name);
+	  error = drop_changed_attribute_histogram (class_obj, hist_new_name);
 	}
-      if (!ER_IS_SERVER_DOWN_ERROR (hist_error) && !ER_IS_LOCK_TIMEOUT_ERROR (hist_error)
-	  && hist_error != ER_LK_PAGE_TIMEOUT && hist_error != ER_INTERRUPTED && hist_old_name != NULL
-	  && (hist_new_name == NULL || intl_identifier_casecmp (hist_old_name, hist_new_name) != 0))
+      /* the histogram is looked up by the name as written, so drop the old name too when it is written otherwise,
+       * also when it differs only in letter case (CHANGE c1 C1 BIGINT finds no row under 'C1') */
+      if (error == NO_ERROR && hist_old_name != NULL
+	  && (hist_new_name == NULL || strcmp (hist_old_name, hist_new_name) != 0))
 	{
-	  hist_error = sm_drop_histogram (class_obj, hist_old_name);
+	  error = drop_changed_attribute_histogram (class_obj, hist_old_name);
 	}
+      AU_RESTORE (au_save);
 
-      /* only a failed drop fails the ALTER: the transaction ended, or the histogram, which would be decoded with
-       * stale semantics, could not be removed (lock timeout, interrupt) */
-      if (ER_IS_SERVER_DOWN_ERROR (hist_error) || ER_IS_LOCK_TIMEOUT_ERROR (hist_error)
-	  || hist_error == ER_LK_PAGE_TIMEOUT || hist_error == ER_INTERRUPTED)
+      /* a statement of this clause, such as the UPDATE that fills the NULL values of a column that gains NOT NULL,
+       * can have read the histogram into the class cache before the drop: free it, so that a later plan of this
+       * session reads the catalog again, as after DROP HISTOGRAM */
+      if (error == NO_ERROR && class_obj->object != NULL)
 	{
-	  error = hist_error;
-	}
-      else
-	{
-	  er_clear ();
+	  SM_CLASS *hist_class = NULL;
+
+	  error = au_fetch_class_force (class_obj, &hist_class, AU_FETCH_READ);
+	  if (error == NO_ERROR && hist_class->histogram != NULL)
+	    {
+	      stats_free_histogram_and_init (hist_class->histogram);
+	      hist_class->histogram = NULL;
+	    }
 	}
     }
 
@@ -15813,6 +15828,84 @@ is_att_change_needed (const SM_ATTR_PROP_CHG * attr_chg_properties)
 	}
     }
   return false;
+}
+
+/*
+ * drop_changed_attribute_histogram() - Drops the histogram of an attribute
+ *					changed by MODIFY or CHANGE COLUMN
+ *   return: Error code
+ *   class_obj(in): The class of the attribute
+ *   attr_name(in): The attribute name as written in the statement
+ *
+ * Note: ER_LC_UNKNOWN_CLASSNAME means the row went away between the check and
+ *	 the delete of sm_drop_histogram (): nothing is left to drop, as in
+ *	 update_or_drop_histogram_helper ().
+ */
+static int
+drop_changed_attribute_histogram (MOP class_obj, const char *attr_name)
+{
+  int error = sm_drop_histogram (class_obj, attr_name);
+
+  if (error == ER_LC_UNKNOWN_CLASSNAME)
+    {
+      er_clear ();
+      error = NO_ERROR;
+    }
+  return error;
+}
+
+/*
+ * is_att_change_histogram_neutral() - Checks whether an attribute change
+ *				       keeps the histogram of the attribute
+ *				       valid
+ *
+ *   return : true, if the change leaves the attribute's name, domain and
+ *	      stored values as they are, false otherwise
+ *   attr_chg_properties(in): structure summarizing the changed properties of
+ *			      attribute
+ *   is_srv_update_needed(in): true, if the change rewrites the rows
+ *
+ *  Note: a histogram is found by (class, attribute name) and describes the
+ *	  stored values as the attribute's domain decodes them. A property is
+ *	  listed here only when changing it cannot change any of these: the
+ *	  visibility, the OOS storage policy (ALTER does not move stored
+ *	  values), the comment, and the DEFAULT and ON UPDATE expressions (they
+ *	  apply to later INSERT and UPDATE statements only). A change of any
+ *	  other property, including one added later, drops the histogram.
+ */
+static bool
+is_att_change_histogram_neutral (const SM_ATTR_PROP_CHG * attr_chg_properties, bool is_srv_update_needed)
+{
+  int i = 0;
+
+  if (is_srv_update_needed || attr_chg_properties->name_space != attr_chg_properties->new_name_space)
+    {
+      return false;
+    }
+
+  for (i = 0; i < NUM_ATT_CHG_PROP; i++)
+    {
+      if (attr_chg_properties->p[i] < ATT_CHG_PROPERTY_DIFF
+	  && is_att_prop_set (attr_chg_properties->p[i], ATT_CHG_PROPERTY_UNCHANGED))
+	{
+	  continue;
+	}
+
+      switch (i)
+	{
+	case P_INVISIBLE:
+	case P_OOS_PREFER_INLINE:
+	case P_OOS_FORCE_OUTLINE:
+	case P_OOS_FORCE_INLINE:
+	case P_COMMENT:
+	case P_DEFAULT_VALUE:
+	case P_ON_UPDATE_EXPR:
+	  break;
+	default:
+	  return false;
+	}
+    }
+  return true;
 }
 
 /*
