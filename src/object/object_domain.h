@@ -533,7 +533,7 @@ extern "C"
   (RESTRACK_HERE ("copy of " #src), tp_value_coerce (src, dest, desired_domain))
 #define tp_value_cast(src, dest, desired_domain, implicit_coercion) \
   (RESTRACK_HERE ("copy of " #src), tp_value_cast (src, dest, desired_domain, implicit_coercion))
-#endif /* SERVER_MODE && !NDEBUG */
+#endif				/* SERVER_MODE && !NDEBUG */
 
 
   extern TP_DOMAIN_STATUS tp_value_cast_force (const DB_VALUE * src, DB_VALUE * dest,

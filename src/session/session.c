@@ -4410,7 +4410,8 @@ session_end_pl_call_for_rtmem_limit (THREAD_ENTRY * thread_p, size_t bytes)
 {
   if (session_is_pl_callback (thread_p))
     {
-      session_get_session_state (thread_p)->pl_session_p->set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY, std::to_string (bytes));
+      session_get_session_state (thread_p)->pl_session_p->set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY,
+									 std::to_string (bytes));
     }
 }
 

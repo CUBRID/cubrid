@@ -915,7 +915,7 @@ namespace
   template <>
   bool
   extract<std::string_view> (const DB_VALUE *v, sample_reservoir<std::string_view> &rs,
-			cubsampling::hyperloglog *hll, std::int64_t *too_wide_rows)
+			     cubsampling::hyperloglog *hll, std::int64_t *too_wide_rows)
   {
     const char *s;
     int len;

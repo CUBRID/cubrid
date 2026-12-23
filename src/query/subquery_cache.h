@@ -36,8 +36,7 @@ typedef struct sq_cache SQ_CACHE;
 
 extern int sq_cache_initialize (xasl_node * xasl);
 extern int sq_put (THREAD_ENTRY * thread_p, xasl_node * xasl, REGU_VARIABLE * result);
-extern int sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, xasl_node * xasl, REGU_VARIABLE * regu_var,
-		   bool * is_found);
+extern int sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, xasl_node * xasl, REGU_VARIABLE * regu_var, bool * is_found);
 extern void sq_cache_destroy (THREAD_ENTRY * thread_p, SQ_CACHE * sq_cache);
 extern unsigned int sq_key_hash (const SQ_KEY * key);
 

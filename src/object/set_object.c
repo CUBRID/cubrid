@@ -1934,8 +1934,7 @@ col_debug (COL * col)
  *    owner field must serve as a root for the garbage collector.
  */
 
-DB_COLLECTION *
-(set_make_reference) (void)
+DB_COLLECTION *(set_make_reference) (void)
 {
   DB_COLLECTION *ref;
 
@@ -2373,8 +2372,7 @@ set_change_owner (DB_COLLECTION * ref, MOP owner, int attid, TP_DOMAIN * domain)
  *
  */
 
-DB_COLLECTION *
-(set_create) (DB_TYPE type, int initial_size)
+DB_COLLECTION *(set_create) (DB_TYPE type, int initial_size)
 {
   DB_COLLECTION *col;
   COL *setobj;
@@ -2407,8 +2405,7 @@ DB_COLLECTION *
  *
  */
 
-DB_COLLECTION *
-(set_create_basic) (void)
+DB_COLLECTION *(set_create_basic) (void)
 {
   return set_create (DB_TYPE_SET, 1);
 }
@@ -2419,8 +2416,7 @@ DB_COLLECTION *
  *
  */
 
-DB_COLLECTION *
-(set_create_multi) (void)
+DB_COLLECTION *(set_create_multi) (void)
 {
   return set_create (DB_TYPE_MULTISET, 1);
 }
@@ -2432,8 +2428,7 @@ DB_COLLECTION *
  *
  */
 
-DB_COLLECTION *
-(set_create_sequence) (int size)
+DB_COLLECTION *(set_create_sequence) (int size)
 {
   return set_create (DB_TYPE_SEQUENCE, size);
 }
@@ -4271,8 +4266,7 @@ set_iterator_next (SET_ITERATOR * it)
  *      If NULL is returned, an error condition will have been set
  */
 
-COL *
-(setobj_create_with_domain) (TP_DOMAIN * domain, int initial_size)
+COL *(setobj_create_with_domain) (TP_DOMAIN * domain, int initial_size)
 {
   COL *new_ = NULL;
 
@@ -4292,8 +4286,7 @@ COL *
  *
  */
 
-COL *
-(setobj_create) (DB_TYPE collection_type, int size)
+COL *(setobj_create) (DB_TYPE collection_type, int size)
 {
   if (!TP_IS_SET_TYPE (collection_type) && collection_type != DB_TYPE_VOBJ)
     {
@@ -4379,8 +4372,7 @@ setobj_free (COL * col)
  *
  */
 
-COL *
-(setobj_copy) (COL * col)
+COL *(setobj_copy) (COL * col)
 {
   COL *new_;
   int i;
@@ -6079,8 +6071,7 @@ setobj_find_seq_element (COL * col, DB_VALUE * value, int index)
  *    right now.
  */
 
-COL *
-(setobj_coerce) (COL * col, TP_DOMAIN * domain, bool implicit_coercion)
+COL *(setobj_coerce) (COL * col, TP_DOMAIN * domain, bool implicit_coercion)
 {
   COL *new_;
   DB_VALUE *val, temp;

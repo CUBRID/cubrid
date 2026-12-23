@@ -211,7 +211,7 @@ DB_VALUE_COMPARE_RESULT qdata_agg_hkey_compare (cubquery::aggregate_hash_key *ck
 int qdata_agg_hkey_eq (const void *key1, const void *key2);
 cubquery::aggregate_hash_key *qdata_copy_agg_hkey (cubthread::entry *thread_p, cubquery::aggregate_hash_key *key);
 int qdata_load_agg_hvalue_in_agg_list (cubquery::aggregate_hash_value *value, cubxasl::aggregate_list_node *agg_list,
-					bool copy_vals);
+				       bool copy_vals);
 /* A hash GROUP BY's groups as blocks of one size, carved from large chunks: a group's key, its key values, its
  * value, accumulators and their values, and a first tuple up to inline_cap bytes -- one allocation where the generic
  * path makes about ten, and given back to a free list when the table lets the group go (the LRU dump), the chunks

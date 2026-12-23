@@ -1388,8 +1388,8 @@ er_set_with_oserror (int severity, const char *file_name, const int line_no, int
  *		 was exceeded
  */
 void
-er_set_with_reason (int severity, const char *file_name, const int line_no, int err_id, const char *reason, int num_args,
-		    ...)
+er_set_with_reason (int severity, const char *file_name, const int line_no, int err_id, const char *reason,
+		    int num_args, ...)
 {
   va_list ap;
 

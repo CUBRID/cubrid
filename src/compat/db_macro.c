@@ -1132,7 +1132,7 @@ db_string_truncate (DB_VALUE * value, const int precision)
 	  pr_clear_value (value);
 	  *value = src_value;
 	  value->need_clear = true;
-	  string = NULL;		/* owned by value */
+	  string = NULL;	/* owned by value */
 	}
       break;
 
@@ -1162,7 +1162,7 @@ db_string_truncate (DB_VALUE * value, const int precision)
 	      pr_clear_value (value);
 	      *value = src_value;
 	      value->need_clear = true;
-	      string = NULL;		/* owned by value */
+	      string = NULL;	/* owned by value */
 	    }
 	}
       break;
@@ -1185,7 +1185,7 @@ db_string_truncate (DB_VALUE * value, const int precision)
 	  pr_clear_value (value);
 	  *value = src_value;
 	  value->need_clear = true;
-	  string = NULL;		/* owned by value */
+	  string = NULL;	/* owned by value */
 	}
       break;
 
@@ -1207,7 +1207,7 @@ db_string_truncate (DB_VALUE * value, const int precision)
 	  pr_clear_value (value);
 	  *value = src_value;
 	  value->need_clear = true;
-	  string = NULL;		/* owned by value */
+	  string = NULL;	/* owned by value */
 
 	}
       break;

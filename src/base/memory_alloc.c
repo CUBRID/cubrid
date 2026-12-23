@@ -778,7 +778,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 #if !defined (NDEBUG)
   if (tracked && new_ptr != NULL)
     {
-      cubbase::alloc_tracker &tracker = thread_get_thread_entry_info ()->get_alloc_tracker ();
+      cubbase::alloc_tracker & tracker = thread_get_thread_entry_info ()->get_alloc_tracker ();
       if (ptr != NULL)
 	{
 	  tracker.move (ptr, new_ptr, cubbase::restrack_caller::get (), size);

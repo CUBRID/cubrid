@@ -1946,8 +1946,7 @@ pr_area_final (void)
  *    The value is allocated within the main workspace blocks so that
  *    it will not serve as a root for the garbage collector.
  */
-DB_VALUE *
-(pr_make_value) (void)
+DB_VALUE *(pr_make_value) (void)
 {
   DB_VALUE *value;
 

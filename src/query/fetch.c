@@ -1930,8 +1930,8 @@ fetch_peek_dbval_slow (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_de
 	    /* the stack can be null when the executor refused to start (interrupt, expired session) */
 	    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	      {
-	        er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1,
-		    executor.get_stack ()? executor.get_stack ()->get_error_message ().c_str () : "");
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1,
+			executor.get_stack ()? executor.get_stack ()->get_error_message ().c_str () : "");
 	      }
 	    goto exit_on_error;
 	  }
@@ -1941,8 +1941,8 @@ fetch_peek_dbval_slow (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_de
 	  {
 	    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	      {
-	        er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1,
-		    executor.get_stack ()? executor.get_stack ()->get_error_message ().c_str () : "");
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1,
+			executor.get_stack ()? executor.get_stack ()->get_error_message ().c_str () : "");
 	      }
 	    goto exit_on_error;
 	  }

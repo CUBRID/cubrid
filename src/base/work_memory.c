@@ -471,7 +471,8 @@ workmem_area_check_grant (workmem_area_t * area, size_t want_bytes)
       return 0;
     }
   size_t cur = __atomic_load_n (&area->grant_bytes, __ATOMIC_RELAXED);
-  if (!area->counted || area->fixed_grant || !area->growing || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE))
+  if (!area->counted || area->fixed_grant || !area->growing
+      || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE))
     {
       return cur;
     }
@@ -502,7 +503,8 @@ workmem_area_check_grant (workmem_area_t * area, size_t want_bytes)
 	  /* nothing is left: the operator spills. Read again: another lane may have been given more since. */
 	  size_t left = MAX (__atomic_load_n (&area->reserved_bytes, __ATOMIC_ACQUIRE), area->floor_bytes);
 	  while (cur > left
-		 && !__atomic_compare_exchange_n (&area->grant_bytes, &cur, left, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+		 && !__atomic_compare_exchange_n (&area->grant_bytes, &cur, left, 1, __ATOMIC_SEQ_CST,
+						  __ATOMIC_RELAXED))
 	    {
 	      ;
 	    }
@@ -582,9 +584,7 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
 	{
 	  rtmem_account_add_tunable (area->account, delta);
 	  rtmem_account_tunable_delta (delta);
-	  if (delta > 0
-	      || (delta < 0
-		  && (rtmem_is_under_pressure ())))
+	  if (delta > 0 || (delta < 0 && (rtmem_is_under_pressure ())))
 	    {
 	      rtmem_check_growth ((delta > 0) ? area->account : NULL, (delta > 0) ? (size_t) delta : 0, 0);
 	    }
@@ -638,9 +638,7 @@ workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
     {
       rtmem_account_add_tunable (area->account, actual_delta);
       rtmem_account_tunable_delta (actual_delta);
-      if (actual_delta > 0
-	  || (actual_delta < 0
-	      && (rtmem_is_under_pressure ())))
+      if (actual_delta > 0 || (actual_delta < 0 && (rtmem_is_under_pressure ())))
 	{
 	  rtmem_check_growth ((actual_delta > 0) ? area->account : NULL,
 			      (actual_delta > 0) ? (size_t) actual_delta : 0, 0);
@@ -743,8 +741,8 @@ workmem_buf_alloc (workmem_area_t * area, size_t size)
     }
   (void) workmem_area_add_used (area, (int64_t) size);
 #if defined (SERVER_MODE) && !defined (NDEBUG)
-  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size, "work buffer",
-								   ptr);
+  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size,
+								   "work buffer", ptr);
 #endif
   if (area != NULL && area->registered && rtmem_must_refuse (area->account))
     {

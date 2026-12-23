@@ -918,9 +918,7 @@ name (EXPR_STEP * step, EXPR_EVAL_CTX * ctx) \
 
 EXPR_CAST_INTEGER_VARCHAR_KERNEL (expr_k_cast_int_varchar, DB_TYPE_INTEGER, db_get_int)
 EXPR_CAST_INTEGER_VARCHAR_KERNEL (expr_k_cast_bigint_varchar, DB_TYPE_BIGINT, db_get_bigint)
-
 /* ---- EXTRACT over a DATE operand ---- */
-
 /* All EXTRACT kernels produce an INTEGER, so their slot never owns heap memory: no per-row
  * clear, and the NULL path sets the flag directly.  The field is a compile-time constant
  * used as an index into the decoded array, so no per-row field test remains either. */
@@ -933,10 +931,8 @@ EXPR_CAST_INTEGER_VARCHAR_KERNEL (expr_k_cast_bigint_varchar, DB_TYPE_BIGINT, db
     } \
   /* the operand type was fixed at compile time (see EXPR_ARITH_REQUIRE_TYPE) */ \
   assert (DB_VALUE_DOMAIN_TYPE (src) == (t))
-
 /* mirror of the T_EXTRACT path (db_string_extract_dbval () DB_TYPE_DATE case) */
-static int
-expr_k_extract_date (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
+     static int expr_k_extract_date (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
 {
   DB_DATE date;
   int extvar[NUM_MISC_OPERANDS];

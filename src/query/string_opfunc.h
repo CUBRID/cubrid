@@ -218,7 +218,7 @@ struct qstr_kept_buffer
 };
 #define QSTR_KEPT_BUFFER_LIMIT 4096	/* the most one node keeps in one thread */
 
-#ifdef __cplusplus			/* C has no default arguments; no C file calls these two */
+#ifdef __cplusplus		/* C has no default arguments; no C file calls these two */
 extern int db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VALUE * result,
 				  DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept = NULL);
 extern int db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_string,

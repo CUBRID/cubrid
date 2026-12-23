@@ -979,7 +979,9 @@ hjoin_arena_alloc_align (rtmem_query_ctx_t * qctx, HJOIN_ARENA_CHUNK ** head, si
 	{
 	  cap = DB_ALIGN (aligned, 4096);
 	}
-      c = (HJOIN_ARENA_CHUNK *) hjoin_qctx_alloc_for (qctx, sizeof (HJOIN_ARENA_CHUNK) + cap, "record chunk of a hash join table");
+      c =
+	(HJOIN_ARENA_CHUNK *) hjoin_qctx_alloc_for (qctx, sizeof (HJOIN_ARENA_CHUNK) + cap,
+						    "record chunk of a hash join table");
       if (c == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_ARENA_CHUNK) + cap);
@@ -1142,7 +1144,8 @@ hjoin_ht_rehash (HJOIN_HT * ht)
   assert (ht->lane_bits == 0);
   size_t new_nb = ht->n_buckets * 2;
   unsigned int new_bits = ht->bucket_bits + 1;
-  uintptr_t *new_buckets = (uintptr_t *) hjoin_qctx_calloc_for (ht->qctx, new_nb, sizeof (uintptr_t), "larger buckets of a hash join table");
+  uintptr_t *new_buckets =
+    (uintptr_t *) hjoin_qctx_calloc_for (ht->qctx, new_nb, sizeof (uintptr_t), "larger buckets of a hash join table");
   if (new_buckets == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_nb * sizeof (uintptr_t));
@@ -1305,14 +1308,17 @@ hjoin_s2_bloom_create (rtmem_query_ctx_t * qctx, workmem_area_t * wm_area, int n
   size_t total_words = (size_t) num_parts * wpp;
   size_t total_bytes = total_words * sizeof (UINT64);
 
-  HJOIN_S2_BLOOM *s2 = (HJOIN_S2_BLOOM *) hjoin_qctx_calloc_for (qctx, 1, sizeof (HJOIN_S2_BLOOM), "second bloom filter of a hash join");
+  HJOIN_S2_BLOOM *s2 =
+    (HJOIN_S2_BLOOM *) hjoin_qctx_calloc_for (qctx, 1, sizeof (HJOIN_S2_BLOOM), "second bloom filter of a hash join");
   if (s2 == NULL)
     {
       er_clear ();
       return NULL;
     }
   s2->qctx = qctx;
-  s2->words = (UINT64 *) hjoin_qctx_calloc_for (qctx, total_words, sizeof (UINT64), "words of the second bloom filter of a hash join");
+  s2->words =
+    (UINT64 *) hjoin_qctx_calloc_for (qctx, total_words, sizeof (UINT64),
+				      "words of the second bloom filter of a hash join");
   if (s2->words == NULL)
     {
       er_clear ();
@@ -1454,7 +1460,9 @@ hjoin_spill_store_init (HJOIN_SPILL_STORE * st, rtmem_query_ctx_t * qctx, workme
   st->num_parts = num_parts;
   st->bps = bps;
   st->max_slots = max_slots;
-  st->parts = (HJOIN_PART *) hjoin_qctx_calloc_for (qctx, (size_t) num_parts, sizeof (HJOIN_PART), "partitions of a hash join spill store");
+  st->parts =
+    (HJOIN_PART *) hjoin_qctx_calloc_for (qctx, (size_t) num_parts, sizeof (HJOIN_PART),
+					  "partitions of a hash join spill store");
   if (st->parts == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) num_parts * sizeof (HJOIN_PART));
@@ -2591,7 +2599,8 @@ static HJOIN_RUNTIME_FILTER *
 hjoin_rtf_alloc (rtmem_query_ctx_t * qctx, workmem_area_t * wm_area, size_t num_words)
 {
   size_t pw = hjoin_next_pow2 (MAX (num_words, (size_t) HJOIN_RTF_MIN_WORDS));
-  HJOIN_RUNTIME_FILTER *rtf = (HJOIN_RUNTIME_FILTER *) hjoin_qctx_alloc_for (qctx, sizeof (HJOIN_RUNTIME_FILTER), "runtime filter of a hash join");
+  HJOIN_RUNTIME_FILTER *rtf = (HJOIN_RUNTIME_FILTER *) hjoin_qctx_alloc_for (qctx, sizeof (HJOIN_RUNTIME_FILTER),
+									     "runtime filter of a hash join");
   if (rtf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_RUNTIME_FILTER));
@@ -2841,7 +2850,9 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 	    {
 	      if (target->rtf_list == NULL)
 		{
-		  target->rtf_list = (HJOIN_RTF_LIST *) hjoin_qctx_calloc_for (bs->qctx, 1, sizeof (HJOIN_RTF_LIST), "list of the runtime filters of a scan");
+		  target->rtf_list =
+		    (HJOIN_RTF_LIST *) hjoin_qctx_calloc_for (bs->qctx, 1, sizeof (HJOIN_RTF_LIST),
+							      "list of the runtime filters of a scan");
 		  if (target->rtf_list == NULL)
 		    {
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_RTF_LIST));
@@ -3115,7 +3126,8 @@ hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NOD
 	  continue;
 	}
       rtmem_query_ctx_t *rtf_qctx = os->rtf_list->qctx;
-      HJOIN_RTF_LIST *dst = (HJOIN_RTF_LIST *) hjoin_qctx_calloc_for (rtf_qctx, 1, sizeof (HJOIN_RTF_LIST), "copy of the list of runtime filters for a worker");
+      HJOIN_RTF_LIST *dst = (HJOIN_RTF_LIST *) hjoin_qctx_calloc_for (rtf_qctx, 1, sizeof (HJOIN_RTF_LIST),
+								      "copy of the list of runtime filters for a worker");
       if (dst == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_RTF_LIST));
@@ -3852,7 +3864,9 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   bs->lanes[0].in_retain = true;
   bs->lanes[0].lane_mem_limit = bs->mem_limit;
 
-  bs->key_conv_buf = (DB_VALUE *) hjoin_qctx_calloc_for (bs->qctx, bs->key_cnt, sizeof (DB_VALUE), "converted build keys of a hash join");
+  bs->key_conv_buf =
+    (DB_VALUE *) hjoin_qctx_calloc_for (bs->qctx, bs->key_cnt, sizeof (DB_VALUE),
+					"converted build keys of a hash join");
   if (bs->key_conv_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * bs->key_cnt);
@@ -4241,7 +4255,8 @@ hjoin_build_link_ht0 (HJOIN_BUILD_STATE * bs, HJOIN_HT * ht, bool from_retain, s
       int b_workers = MIN (wm->get_reserved_workers (), n_lanes);
       for (int t = 0; t < b_workers; t++)
 	{
-	  void *mem = hjoin_qctx_alloc_for (bs->qctx, sizeof (hjoin_ht0_build_task), "task that links a hash join table");
+	  void *mem =
+	    hjoin_qctx_alloc_for (bs->qctx, sizeof (hjoin_ht0_build_task), "task that links a hash join table");
 	  if (mem == NULL)
 	    {
 	      er_clear ();
@@ -4475,7 +4490,9 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
 
   size_t bm_bytes = (size_t) ((bs->num_parts + 7) / 8);
   hjoin_qctx_free (bs->qctx, bs->is_resident);
-  bs->is_resident = (UINT8 *) hjoin_qctx_calloc_for (bs->qctx, MAX (bm_bytes, (size_t) 1), 1, "map of the hash join partitions in memory");
+  bs->is_resident =
+    (UINT8 *) hjoin_qctx_calloc_for (bs->qctx, MAX (bm_bytes, (size_t) 1), 1,
+				     "map of the hash join partitions in memory");
   if (bs->is_resident == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bm_bytes);
@@ -4832,7 +4849,8 @@ hjoin_exch_batch_alloc (rtmem_query_ctx_t * qctx, size_t min_cap)
 {
   size_t cap = MAX ((size_t) HJOIN_EXCH_SCATTER_BYTES, DB_ALIGN (min_cap, 4096));
   assert (qctx != NULL);
-  HJOIN_EXCH_BATCH *b = (HJOIN_EXCH_BATCH *) rtmem_qctx_alloc_for (qctx, sizeof (HJOIN_EXCH_BATCH) + cap, "batch between hash join workers");
+  HJOIN_EXCH_BATCH *b = (HJOIN_EXCH_BATCH *) rtmem_qctx_alloc_for (qctx, sizeof (HJOIN_EXCH_BATCH) + cap,
+								   "batch between hash join workers");
   if (b == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_EXCH_BATCH) + cap);
@@ -5016,7 +5034,9 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
       return NULL;
     }
 
-  HJOIN_PX_BUILD_WORKER *w = (HJOIN_PX_BUILD_WORKER *) hjoin_qctx_calloc_for (bs->qctx, 1, sizeof (HJOIN_PX_BUILD_WORKER), "build state of a hash join worker");
+  HJOIN_PX_BUILD_WORKER *w =
+    (HJOIN_PX_BUILD_WORKER *) hjoin_qctx_calloc_for (bs->qctx, 1, sizeof (HJOIN_PX_BUILD_WORKER),
+						     "build state of a hash join worker");
   if (w == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_PX_BUILD_WORKER));
@@ -5032,8 +5052,12 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
   w->my_lane = bs->px_next_worker_id.fetch_add (1, std::memory_order_relaxed) & (bs->num_lanes - 1);
   w->append = append;
 
-  w->scatter = (HJOIN_EXCH_BATCH **) hjoin_qctx_calloc_for (bs->qctx, (size_t) w->num_lanes, sizeof (HJOIN_EXCH_BATCH *), "batches a hash join build worker fills");
-  w->key_conv_buf = (DB_VALUE *) hjoin_qctx_calloc_for (bs->qctx, w->key_cnt, sizeof (DB_VALUE), "converted build keys of a hash join worker");
+  w->scatter =
+    (HJOIN_EXCH_BATCH **) hjoin_qctx_calloc_for (bs->qctx, (size_t) w->num_lanes, sizeof (HJOIN_EXCH_BATCH *),
+						 "batches a hash join build worker fills");
+  w->key_conv_buf =
+    (DB_VALUE *) hjoin_qctx_calloc_for (bs->qctx, w->key_cnt, sizeof (DB_VALUE),
+					"converted build keys of a hash join worker");
   if (w->scatter == NULL || w->key_conv_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * w->key_cnt);
@@ -6254,8 +6278,11 @@ hjoin_upstream_init (rtmem_query_ctx_t * qctx, XASL_NODE * root_xasl, XASL_NODE 
       return NO_ERROR;
     }
 
-  up->vals = (DB_VALUE **) hjoin_qctx_alloc_for (up->qctx, sizeof (DB_VALUE *) * cnt, "values a hash join tuple is unpacked to");
-  up->doms = (TP_DOMAIN **) hjoin_qctx_alloc_for (up->qctx, sizeof (TP_DOMAIN *) * cnt, "domains a hash join tuple is unpacked with");
+  up->vals =
+    (DB_VALUE **) hjoin_qctx_alloc_for (up->qctx, sizeof (DB_VALUE *) * cnt, "values a hash join tuple is unpacked to");
+  up->doms =
+    (TP_DOMAIN **) hjoin_qctx_alloc_for (up->qctx, sizeof (TP_DOMAIN *) * cnt,
+					 "domains a hash join tuple is unpacked with");
   if (up->vals == NULL || up->doms == NULL)
     {
       hjoin_upstream_clear (up);
@@ -6782,8 +6809,11 @@ hjoin_probe_open_common (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_N
   memset (&ps->exch_matched_rows, 0, sizeof (ps->exch_matched_rows));
   memset (&ps->p2_worker_usec, 0, sizeof (ps->p2_worker_usec));
 
-  ps->probe_key_vals = (DB_VALUE *) hjoin_qctx_calloc_for (ps->qctx, ps->key_cnt, sizeof (DB_VALUE), "probe keys of a hash join");
-  ps->build_key_vals = (DB_VALUE *) hjoin_qctx_calloc_for (ps->qctx, ps->key_cnt, sizeof (DB_VALUE), "build keys a hash join probe compares");
+  ps->probe_key_vals =
+    (DB_VALUE *) hjoin_qctx_calloc_for (ps->qctx, ps->key_cnt, sizeof (DB_VALUE), "probe keys of a hash join");
+  ps->build_key_vals =
+    (DB_VALUE *) hjoin_qctx_calloc_for (ps->qctx, ps->key_cnt, sizeof (DB_VALUE),
+					"build keys a hash join probe compares");
   if (ps->probe_key_vals == NULL || ps->build_key_vals == NULL)
     {
       hjoin_qctx_free (ps->qctx, ps->probe_key_vals);
@@ -6902,7 +6932,8 @@ hjoin_probe_bind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root, 
 	    lps->probe_exch->next_worker_id.fetch_add (1, std::memory_order_relaxed) & (lps->probe_exch->num_lanes - 1);
 	  wps->worker_scatter =
 	    (HJOIN_EXCH_BATCH **) hjoin_qctx_calloc_for (wps->qctx, (size_t) lps->probe_exch->num_lanes,
-						     sizeof (HJOIN_EXCH_BATCH *), "batches a hash join probe worker fills");
+							 sizeof (HJOIN_EXCH_BATCH *),
+							 "batches a hash join probe worker fills");
 	  if (wps->worker_scatter == NULL)
 	    {
 	      wps->worker_exch = NULL;

@@ -2464,8 +2464,8 @@ heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * cla
 #if defined (SERVER_MODE) && !defined (NDEBUG)
 /* nothing gives a fix back at the end of a request: the entry would stay fixed for ever */
 OR_CLASSREP *
-(heap_classrepr_get) (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
-		      int *idx_incache)
+  (heap_classrepr_get) (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
+			int *idx_incache)
 {
   OR_CLASSREP *repr = heap_classrepr_get_untracked (thread_p, class_oid, class_recdes, reprid, idx_incache);
   if (repr != NULL)
@@ -12264,8 +12264,8 @@ heap_get_class_name_alloc_if_diff (THREAD_ENTRY * thread_p, const OID * class_oi
  * attribute information.
  */
 int
-(heap_attrinfo_start) (THREAD_ENTRY * thread_p, const OID * class_oid, int requested_num_attrs, const ATTR_ID * attrids,
-		     HEAP_CACHE_ATTRINFO * attr_info)
+  (heap_attrinfo_start) (THREAD_ENTRY * thread_p, const OID * class_oid, int requested_num_attrs,
+			 const ATTR_ID * attrids, HEAP_CACHE_ATTRINFO * attr_info)
 {
   HEAP_ATTRVALUE *value;	/* Disk value Attr info for a particular attr */
   bool getall;			/* Want all attribute values */

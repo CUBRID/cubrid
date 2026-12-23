@@ -7738,7 +7738,8 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
       char *new_internal_memory;
       size_t new_bytes = (size_t) 8 * (size_t) DB_PAGESIZE;
 
-      new_internal_memory = (char *) workmem_buf_alloc_for (&sort_param->wm_area, new_bytes, "sort buffer raised for a parallel sort");
+      new_internal_memory =
+	(char *) workmem_buf_alloc_for (&sort_param->wm_area, new_bytes, "sort buffer raised for a parallel sort");
       if (new_internal_memory == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -7762,7 +7763,8 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
       size_t floor_bytes = (size_t) min_worker_buffers * (size_t) DB_PAGESIZE;
       size_t ceiling_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
       workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-      size_t grant_bytes = workmem_area_acquire (&px_sort_param[i].wm_area, false, true, floor_bytes, ceiling_bytes, acc);
+      size_t grant_bytes =
+	workmem_area_acquire (&px_sort_param[i].wm_area, false, true, floor_bytes, ceiling_bytes, acc);
       int w_buffers = (int) (grant_bytes / (size_t) DB_PAGESIZE);
       if (w_buffers < min_worker_buffers)
 	{
@@ -7774,7 +7776,8 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
 	}
       size_t w_bytes = (size_t) w_buffers * (size_t) DB_PAGESIZE;
 
-      px_sort_param[i].internal_memory = (char *) workmem_buf_alloc_for (&px_sort_param[i].wm_area, w_bytes, "sort buffer of a parallel sort worker");
+      px_sort_param[i].internal_memory =
+	(char *) workmem_buf_alloc_for (&px_sort_param[i].wm_area, w_bytes, "sort buffer of a parallel sort worker");
       if (px_sort_param[i].internal_memory == NULL)
 	{
 	  workmem_area_release (&px_sort_param[i].wm_area);
