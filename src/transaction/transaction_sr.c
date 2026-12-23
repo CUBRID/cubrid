@@ -368,6 +368,8 @@ xtran_server_start_topop (THREAD_ENTRY * thread_p, LOG_LSA * topop_lsa)
    * started by the log manager.
    */
 
+  /* the rollback of the operation must not undo the LOB locator states made before it */
+  tx_lob_locator_separate_sysop (thread_p);
   log_sysop_start (thread_p);
   if (log_get_parent_lsa_system_op (thread_p, topop_lsa) == NULL)
     {
