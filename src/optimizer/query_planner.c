@@ -8684,7 +8684,8 @@ qo_nl_outer_key_ndv (QO_PLAN * planp, QO_NODE * inner_node, double rows)
  *
  * Note: only the result of a subquery is hashed: a CTE scan gets no hash key, and a subquery that reads the outer
  *	 rows has no result yet when its scan is opened. The workers build their tables however few rows the driving
- *	 scan returns, so this does not follow parallel_driven.
+ *	 scan returns, so this does not follow parallel_driven. A hash join hands its rows to the chain as it probes, so
+ *	 its probe input drives the chain.
  */
 static bool
 qo_nl_workers_hash_inner (QO_PLAN * join)
@@ -8713,9 +8714,16 @@ qo_nl_workers_hash_inner (QO_PLAN * join)
       return false;
     }
 
-  while (driving->plan_type == QO_PLANTYPE_JOIN && QO_IS_NL_JOIN (driving))
+  while (driving->plan_type == QO_PLANTYPE_JOIN && driving->plan_un.join.join_method != QO_JOINMETHOD_MERGE_JOIN)
     {
-      driving = driving->plan_un.join.outer;
+      if (driving->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN && qo_hjoin_should_swap (driving))
+	{
+	  driving = driving->plan_un.join.inner;
+	}
+      else
+	{
+	  driving = driving->plan_un.join.outer;
+	}
     }
 
   return driving->plan_type == QO_PLANTYPE_SCAN ? qo_scan_runs_parallel (driving) : qo_plan_drives_parallel (driving);

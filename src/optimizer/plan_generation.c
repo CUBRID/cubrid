@@ -78,7 +78,6 @@ static PT_NODE *make_namelist_from_projected_segs (QO_ENV * env, QO_PLAN * plan)
 static PT_NODE *make_namelist_from_bitset (QO_ENV * env, BITSET * bitset, bool check_func_index_segs);
 
 static XASL_NODE *gen_outer (QO_ENV *, QO_PLAN *, BITSET *, XASL_NODE *, XASL_NODE *, XASL_NODE *);
-static bool qo_hjoin_should_swap (QO_PLAN * plan);
 static XASL_NODE *gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueries,
 				XASL_NODE * inner_scans, XASL_NODE * fetches, XASL_NODE * xasl);
 static XASL_NODE *gen_inner (QO_ENV *, QO_PLAN *, BITSET *, BITSET *, XASL_NODE *, XASL_NODE *, int);
@@ -2932,7 +2931,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
  *   RIGHT joins always swap (becoming LEFT with inner as preserved probe); INNER joins
  *   without SEMI/ANTI build the strictly smaller estimated side.
  */
-static bool
+bool
 qo_hjoin_should_swap (QO_PLAN * plan)
 {
   QO_PLAN *outer_plan, *inner_plan;
