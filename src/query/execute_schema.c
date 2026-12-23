@@ -8461,7 +8461,7 @@ do_promote_partition_list (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITIO
 	   * must see the promoted class first, and the cached instances would keep the old locators, so they are
 	   * flushed and decached. REMOVE PARTITIONING, COALESCE and REORGANIZE do not come here: they insert the rows
 	   * of the promoted classes back into the partitioned class and drop the promoted classes. The log applier
-	   * does not handle LOBs (locator_class_has_lobfile_attribute ()). */
+	   * does not handle BFILE/CFILE files (locator_class_has_lobfile_attribute ()). */
 	  error = sm_flush_and_decache_objects (subclass, true);
 	  if (error == NO_ERROR)
 	    {

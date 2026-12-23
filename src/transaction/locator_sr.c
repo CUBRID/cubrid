@@ -7214,8 +7214,8 @@ locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDE
 	{
 	  return error;
 	}
-      /* A client flush can carry a LOB outside the column directory of the class (CBRD-27892). The log
-       * applier does not handle LOBs (obt_apply_assignments ()), so their paths are not on this host. */
+      /* A client flush can carry a BFILE/CFILE file outside the column directory of the class (CBRD-27892). The log
+       * applier does not handle these files (obt_apply_assignments ()), so their paths are not on this host. */
       if (from_workspace && !LOG_CHECK_LOG_APPLIER (thread_p))
 	{
 	  assert (received != nullptr);

@@ -845,7 +845,9 @@ extern int heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE *
 				       HEAP_CACHE_ATTRINFO * attr_info, OID * oid, const ATTR_ID att_id);
 /* Put a LOB this transaction created that a client workspace record carries outside the column directory of
  * CLASS_OID (of its partitioned class when CLASS_OID is a partition) into that directory: a transient source,
- * or a top-level ces source the locator entry still names, is moved; any other source is copied (CBRD-27892). */
+ * or a top-level ces source the locator entry still names, is moved; any other source is copied (CBRD-27892).
+ * heap_relocate_workspace_lob_values () changes only the values of ATTR_INFO, for a caller that rebuilds the record
+ * itself; heap_relocate_workspace_lobs () also rebuilds the record into PENDING. */
 extern int heap_relocate_workspace_lob_values (THREAD_ENTRY * thread_p, const OID * class_oid,
 					       HEAP_CACHE_ATTRINFO * attr_info, bool * relocated);
 extern int heap_relocate_workspace_lobs (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * source,
