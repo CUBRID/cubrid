@@ -4520,13 +4520,13 @@ pt_find_table_info (UINTPTR spec_id, TABLE_INFO * exposed_list)
  *   return: tree node
  *   parser(in): parser context
  *   tree(in): tree node to check for eligibility
- *   arg(in/out): pointer to int, eligibility
+ *   arg(in/out): pointer to bool, eligibility
  *   continue_walk(in/out): continue walk
  */
 static PT_NODE *
 pt_is_hash_agg_eligible (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
 {
-  int *eligible = (int *) arg;
+  bool *eligible = (bool *) arg;
 
   if (tree && eligible && pt_is_aggregate_function (parser, tree))
     {

@@ -236,6 +236,7 @@ namespace cubthread
   manager::claim_entry (void)
   {
     tl_Entry_p = m_entry_dispatcher->claim ();
+    tl_Entry_p->create_private_heap ();
 
     return tl_Entry_p;
   }
@@ -331,6 +332,7 @@ namespace cubthread
     // init main entry
     assert (Main_entry_p == NULL);
     Main_entry_p = new entry ();
+    Main_entry_p->create_private_heap ();
     Main_entry_p->type = TT_MASTER;
     Main_entry_p->index = 0;
     Main_entry_p->register_id ();

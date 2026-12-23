@@ -176,7 +176,7 @@ namespace cubxasl
       bool part_key_descending;	/* true, if the aggregate is part key descending */
       bool dummy; /* for alignment, free space for future use */
     } flag;
-    int is_ended;		/* true, if the aggregate is ended */
+    bool is_ended;		/* true, if the aggregate is ended */
 #if defined (SERVER_MODE) || defined (SA_MODE)
     /* CBRD-28181: a sort GROUP BY's COUNT (DISTINCT) keeps a group's distinct values in memory up to
      * QDATA_DISTINCT_MEM_MAX of them, instead of a list file it sorts at the group's end (qdata_distinct_mem_add ());

@@ -206,8 +206,6 @@ namespace cubthread
 	assert (false);
       }
 
-    private_heap_id = db_create_private_heap ();
-
     struct timeval t;
     gettimeofday (&t, NULL);
     rand_seed = (unsigned int) t.tv_usec;
@@ -234,6 +232,17 @@ namespace cubthread
 #if !defined (NDEBUG)
     fi_thread_init (this);
 #endif /* DEBUG */
+  }
+
+  // The entry pool is sized for the most threads the server may ever start, and most of its entries are never claimed:
+  // the heap, 64 KB of it at once, is made for the first thread that runs on the entry and stays with the entry.
+  void
+  entry::create_private_heap (void)
+  {
+    if (private_heap_id == 0)
+      {
+	private_heap_id = db_create_private_heap ();
+      }
   }
 
   entry::~entry (void)

@@ -232,6 +232,8 @@ namespace cubthread
       entry ();
       ~entry ();
 
+      void create_private_heap ();	/* once, by the first thread that claims the entry */
+
       // enumerations
       enum class status
       {
