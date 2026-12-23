@@ -128,14 +128,21 @@ namespace parallel_scan
   slot_iterator_index::set_bitmap_page (THREAD_ENTRY *thread_p, const VPID *vpid, const std::uint64_t *words,
 					int single_slot)
   {
+    /* the rows of the over-width list come one a call: those of one page are read from one copy of it */
+    const bool same_copy = m_bm_copied && VPID_EQ (&m_bm_vpid, vpid);
+
     m_bm_words = words;
     m_bm_single = single_slot;
     m_bm_vpid = *vpid;
     m_bm_next_slot = 0;
     m_bm_heap_step = true;
     m_bm_page_on = true;
-    m_bm_unfixed = false;
-    m_bm_copied = false;
+    m_bm_unfixed = same_copy;
+    m_bm_copied = same_copy;
+    if (same_copy)
+      {
+	return NO_ERROR;
+      }
 
     /* a page vacuum deallocated since the scan started is passed here */
     int error_code = m_slot_walker.fix_bitmap_page (thread_p, &m_bm_vpid, &m_bm_page_on);
