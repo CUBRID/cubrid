@@ -1560,9 +1560,11 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
   int err = NO_ERROR;
   HA_SERVER_STATE state;
 
-  /* csect_enter (thread_p, CSECT_HA_SERVER_STATE, INF_WAIT); */
+  csect_enter_as_reader (thread_p, CSECT_HA_SERVER_STATE, INF_WAIT);
+  state = ha_Server_state;
+  csect_exit (thread_p, CSECT_HA_SERVER_STATE);
 
-  switch (ha_Server_state)
+  switch (state)
     {
     case HA_SERVER_STATE_TO_BE_ACTIVE:
       /* Server accepts clients even though it is in a to-be-active state */
@@ -1580,16 +1582,17 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
 	  err = ERR_CSS_ERROR_FROM_SERVER;
 	}
       /*
-       * If all connected clients are released (by reset-on-commit),
-       * change the state to 'standby' as a completion of HA fail-back action.
+       * If all connected clients are released (checked after tran_index release),
+       * change the state to 'standby' under CSECT_HA_SERVER_STATE so concurrent
+       * disconnects cannot miss the last client.
        */
       else if (whence == FROM_UNREGISTER_CLIENT)
 	{
-	  if (logtb_count_clients (thread_p) == 1)
+	  csect_enter (thread_p, CSECT_HA_SERVER_STATE, INF_WAIT);
+	  if (ha_Server_state == HA_SERVER_STATE_TO_BE_STANDBY && logtb_count_clients (thread_p) == 0)
 	    {
 	      er_log_debug (ARG_FILE_LINE,
-			    "logtb_count_clients () = 1 including me "
-			    "transit state from 'to-be-standby' to 'standby'\n");
+			    "logtb_count_clients () = 0 " "transit state from 'to-be-standby' to 'standby'\n");
 	      state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
 	      assert (state == HA_SERVER_STATE_STANDBY);
 	      if (state == HA_SERVER_STATE_STANDBY)
@@ -1598,6 +1601,7 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
 		  logtb_disable_update (thread_p);
 		}
 	    }
+	  csect_exit (thread_p, CSECT_HA_SERVER_STATE);
 	}
       break;
 
@@ -1605,7 +1609,6 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
       break;
     }
 
-  /* csect_exit (CSECT_HA_SERVER_STATE); */
   return err;
 }
 
