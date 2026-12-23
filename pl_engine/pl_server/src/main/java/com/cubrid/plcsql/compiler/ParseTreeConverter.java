@@ -3850,6 +3850,17 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                             "PARALLEL_ENABLE is specified more than once");
                 }
 
+                // Invoker's rights are not supported yet, as the server refuses them to a standalone
+                // routine (ER_SP_INVOKERS_RIGHTS_NOT_SUPPORTED): a direct call of a package routine runs
+                // with the rights of its owner, while a call in SQL would run with those of the caller.
+                if (topLevelStmt != CREATE_SP
+                        && !ctx.routine_header().authid_spec().isEmpty()
+                        && ctx.routine_header().authid_spec(0).authid_caller() != null) {
+                    throw new SemanticError(
+                            Misc.getLineColumnOf(ctx.routine_header().authid_spec(0)), // s447
+                            "invoker's rights (AUTHID CALLER or AUTHID CURRENT_USER) are not supported yet");
+                }
+
                 if (ctx.routine_header().uniq_name().owner != null) {
                     String owner = Misc.getNormalizedText(ctx.routine_header().uniq_name().owner);
                     assert owner.equals(unitOwner);
