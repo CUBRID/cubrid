@@ -8140,6 +8140,29 @@ logpb_dump_checkpoint_trans (FILE * out_fp, int length, void *data)
 }
 
 /*
+ * logpb_backup_resolve_vacuum_first_arv - Combine the crash-recovery archive bound with the archive needed by vacuum.
+ *
+ * return: first archive number to include in the backup, or -1 if none is needed
+ *   first_arv_needed(in): archive bound from crash-recovery header (or -1)
+ *   min_arv_required_for_vacuum(in): archive holding vacuum's pre-flush keep pageid (or < 0 when unavailable)
+ */
+int
+logpb_backup_resolve_vacuum_first_arv (int first_arv_needed, int min_arv_required_for_vacuum)
+{
+  if (min_arv_required_for_vacuum < 0)
+    {
+      return first_arv_needed;
+    }
+
+  if (first_arv_needed >= 0)
+    {
+      return MIN (first_arv_needed, min_arv_required_for_vacuum);
+    }
+
+  return min_arv_required_for_vacuum;
+}
+
+/*
  * logpb_backup_for_volume - Execute a full backup for the given volume
  *
  * return: NO_ERROR if all OK, ER status otherwise
@@ -8494,6 +8517,7 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   time_t wait_checkpoint_begin_time;
   bool print_backupdb_waiting_reason = false;
   bool print_no_logging_index_waiting = false;
+  LOG_PAGEID vacuum_first_pageid = NULL_PAGEID;
 #endif /* SERVER_MODE */
   int error_code = NO_ERROR;
   FILEIO_BACKUP_HEADER *io_bkup_hdr_p;
@@ -8504,7 +8528,6 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   time_t tmp_time;
   char time_val[CTIME_MAX];
 
-  LOG_PAGEID vacuum_first_pageid = NULL_PAGEID;
   size_t read_thread_count = 0;
   int specified_thread_count = num_threads;
 
@@ -9017,9 +9040,25 @@ loop:
 
   LOG_CS_ENTER (thread_p);
 
+#if defined(SERVER_MODE)
+  /*
+   * Snapshot the oldest log page required by vacuum before flushing the log. Once logpb_flush_pages_direct () drains
+   * the prior list, vacuum_master can append RVVAC_DATA_* records after the flush point and advance its in-memory
+   * keep_from_log_pageid without those records entering the active log image this backup copies.
+   */
+  if (!prm_get_bool_value (PRM_ID_DISABLE_VACUUM))
+    {
+      vacuum_first_pageid = vacuum_min_log_pageid_to_keep (thread_p);
+    }
+#endif /* SERVER_MODE */
+
   /* Flush before selecting archive logs. This may create a new archive and advance nxarv_num. */
   logpb_flush_pages_direct (thread_p);
   logpb_flush_header (thread_p);
+
+#if !defined(NDEBUG) && defined(SERVER_MODE)
+  vacuum_fi_backup_keep_race_after_flush ();
+#endif /* !NDEBUG && SERVER_MODE */
 
 #if defined(SERVER_MODE)
   /*
@@ -9073,7 +9112,6 @@ loop:
 #if defined(SERVER_MODE)
   else
     {
-      vacuum_first_pageid = vacuum_min_log_pageid_to_keep (thread_p);
       vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld\n",
 		     (long long int) vacuum_first_pageid);
 
@@ -9086,14 +9124,7 @@ loop:
 
 	  if (min_arv_required_for_vacuum >= 0)
 	    {
-	      if (first_arv_needed >= 0)
-		{
-		  first_arv_needed = MIN (first_arv_needed, min_arv_required_for_vacuum);
-		}
-	      else
-		{
-		  first_arv_needed = min_arv_required_for_vacuum;
-		}
+	      first_arv_needed = logpb_backup_resolve_vacuum_first_arv (first_arv_needed, min_arv_required_for_vacuum);
 	    }
 	  else
 	    {

@@ -227,7 +227,13 @@ extern int xvacuum (THREAD_ENTRY * thread_p);
 extern void xvacuum_dump (THREAD_ENTRY * thread_p, FILE * outfp);
 #if defined (CUBRID_UNIT_TEST_ENABLED)
 extern int vacuum_wakeup_master_daemon (void);
+extern void bridge_vacuum_set_keep_from_log_pageid (LOG_PAGEID pageid);
+extern LOG_PAGEID bridge_vacuum_get_keep_from_log_pageid (void);
 #endif /* CUBRID_UNIT_TEST_ENABLED */
+
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+extern void vacuum_fi_backup_keep_race_after_flush (void);
+#endif /* !NDEBUG && SERVER_MODE */
 
 extern int vacuum_create_file_for_vacuum_data (THREAD_ENTRY * thread_p, VFID * vacuum_data_vfid);
 extern int vacuum_data_load_and_recover (THREAD_ENTRY * thread_p);

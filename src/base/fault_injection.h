@@ -101,6 +101,10 @@ typedef enum
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP = 500001,
   FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD = 500002,	/* hold a checkpoint after its start LSA is fixed */
+  FI_TEST_LOG_MANAGER_BACKUP_VACUUM_KEEP_RACE = 500003,	/* (FI_INSERTED only) hold vacuum_data_mark_finished ()
+							 * on an archive-crossing batch until logpb_backup ()
+							 * finishes its Step 8 log flush, then advance
+							 * keep_from_log_pageid before backup selects archives */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */
