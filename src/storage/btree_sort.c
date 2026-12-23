@@ -4665,8 +4665,8 @@ btsort_px_construct_index_leaf (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_
     }
 
   /* Committed to the parallel shard path: create the main and overflow-key files, open the page provider
-   * and allocate every shard's LOAD_ARGS inside one sysop that stays open until all of them exist (nested
-   * span sysops attach to this parent), so a failure in between aborts it and destroys the files too. */
+   * and allocate every shard's LOAD_ARGS inside one sysop that stays open until all of them exist, so a
+   * failure in between aborts it and destroys the files with every span allocated in them. */
   log_sysop_start (thread_p);
   file_sysop_open = true;
   error = btree_create_file (thread_p, &sort_args->class_ids[0], sort_args->attr_ids[0], sort_args->btid->sys_btid);
@@ -4753,7 +4753,7 @@ cleanup:
       if (file_sysop_open)
 	{
 	  /* Failed before ownership transferred: abort the sysop, destroying the files and every span
-	   * already attached to it. */
+	   * allocated in them. */
 	  log_sysop_abort (thread_p);
 	}
       bt_load_set_px_outcome (main_load_args, BT_PX_ERROR);

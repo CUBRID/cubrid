@@ -3148,7 +3148,8 @@ bt_load_allocate_span (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_ovf, 
   int error = bt_load_allocate_span_start (thread_p, vfid, is_ovf, npages, vpids_out);
   if (error == NO_ERROR)
     {
-      log_sysop_attach_to_outer (thread_p);
+      /* commit the allocation as the serial load does: the file is destroyed if the load is aborted */
+      log_sysop_commit (thread_p);
     }
   return error;
 }
@@ -3569,7 +3570,7 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	  continue;
 	}
 
-      /* Allocation raced with workers; abort before attach when the first error is already latched. */
+      /* Allocation raced with workers; abort before commit when the first error is already latched. */
       pthread_mutex_lock (&provider->mtx);
       if (provider->first_error != NO_ERROR)
 	{
@@ -3587,11 +3588,11 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	}
       pthread_mutex_unlock (&provider->mtx);
 
-      log_sysop_attach_to_outer (thread_p);
+      log_sysop_commit (thread_p);
 
-      /* Recheck after attach; an unpublished span remains ledgered for statement rollback accounting.  It is kept
-       * as the ready span without making the slot READY: the worker reads its span lists without the mutex, and
-       * reads the ready span only of a READY slot. */
+      /* Recheck after commit.  An unpublished span stays in the ledger like any allocated span, and the rollback of
+       * the failed build reclaims its pages with the file.  It is kept as the ready span without making the slot
+       * READY: the worker reads its span lists without the mutex, and reads the ready span only of a READY slot. */
       pthread_mutex_lock (&provider->mtx);
       bt_load_append_ledger_entry (provider, ledger_entry);
       assert (provider->slots[selected].ready_span == NULL);
