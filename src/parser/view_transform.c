@@ -5266,21 +5266,20 @@ struct mq_dblink_remote_cols
  *   col_name(in): the reference
  *
  * Note: the condition refers to the columns of the remote text by the names the remote gave them (the column
- *   list it reported when the statement was compiled), delimited.  Over table@server the reference is looked up
- *   by name; over DBLINK (server, '...') AS t (...) by its position in the list after AS.  A reference that finds
- *   no column, or one whose name another column of the remote also answers to, is counted in unnamed: the
- *   condition is then not sent.
+ *   list it reported when the statement was compiled), delimited.  The reference is first found in the
+ *   spec's column list (di->cols), as it was bound.  Over table@server the column is then looked up by the
+ *   name listed there, which pt_check_column_list () gave as the remote reads it: a correlated key is taken
+ *   before the statement is rewritten, still spelled as written, and on a remote that folds a name to upper
+ *   case (Oracle) its own spelling may be another column's.  Over DBLINK (server, '...') AS t (...) it is
+ *   looked up by its position in the list after AS.  A reference that finds no column, or one whose name
+ *   another column of the remote also answers to, is counted in unnamed: the condition is then not sent.
  */
 static const char *
 mq_dblink_remote_col_name (const PT_DBLINK_INFO * di, const char *col_name)
 {
   PT_NODE *col;
+  const char *listed = NULL;
   int idx = -1, cnt = 0;
-
-  if (di->remote_table_name != NULL && di->remote_table_name[0] != '\0')
-    {
-      return pt_dblink_get_remote_col_name (di->remote_col_list, col_name);
-    }
 
   for (col = di->cols; col != NULL; col = col->next, cnt++)
     {
@@ -5288,7 +5287,13 @@ mq_dblink_remote_col_name (const PT_DBLINK_INFO * di, const char *col_name)
 	  && intl_identifier_casecmp (col->info.attr_def.attr_name->info.name.original, col_name) == 0)
 	{
 	  idx = cnt;
+	  listed = col->info.attr_def.attr_name->info.name.original;
 	}
+    }
+
+  if (di->remote_table_name != NULL && di->remote_table_name[0] != '\0')
+    {
+      return pt_dblink_get_remote_col_name (di->remote_col_list, (listed != NULL) ? listed : col_name);
     }
   return pt_dblink_get_remote_col_name_at (di->remote_col_list, idx, cnt);
 }
@@ -9272,7 +9277,9 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		       * refuses it in cgw_is_support_datatype ()), and outer_expr is a resolved
 		       * column reference whose collation the semantic check already matched against
 		       * the remote column. */
-		      int remote_cs = pt_dblink_get_remote_col_charset (dinfo->remote_col_list, corr_col);
+		      int remote_cs = (corr_col == NULL) ? -1
+			: pt_dblink_get_remote_col_charset (dinfo->remote_col_list,
+							    mq_dblink_remote_col_name (dinfo, corr_col));
 		      int outer_cs = (outer_expr->data_type != NULL) ? outer_expr->data_type->info.data_type.units : -1;
 		      cross_codeset = (remote_cs < 0 || outer_cs < 0 || remote_cs != outer_cs);
 		    }
