@@ -2084,6 +2084,59 @@ TEST_F (OosRealVacuumHeaderHeld, UnrelatedRowInSameBlockVacuumedWhileHomePageFix
   EXPECT_TRUE (held_row_vacuumed) << "a later run of the block did not vacuum the skipped page";
 }
 
+// One run of a log block defers the OOS lookup of one heap and skips a page of another. A rerun limited to the
+// deferred heap (CBRD-28819) would complete the block without the skipped page, so its row must go in a rerun while
+// the lookup of the first heap still fails (CBRD-27979). Debug builds stop at a page latch timeout.
+TEST_F (OosRealVacuumHeaderHeld, SkippedPageIsVacuumedWhileHeaderLookupOfAnotherHeapKeepsFailing)
+{
+#if !defined (NDEBUG)
+  GTEST_SKIP () << "a debug build stops at the page latch timeout";
+#endif
+  unrelated_row other;
+  OID heap_oid = OID_INITIALIZER, oos_oid = OID_INITIALIZER;
+  prepare_unrelated_row (other, heap_oid, oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+
+  /* Two deletes fit in a log block that they start. */
+  ASSERT_TRUE (fill_log_past (current_log_blockid ()));
+  const VACUUM_LOG_BLOCKID block = current_log_blockid ();
+  ASSERT_EQ (heap_delete_mvcc (hfid, class_oid, scan_cache, heap_oid), NO_ERROR);
+  ASSERT_EQ (heap_delete_mvcc (other.hfid, class_oid, other.scan_cache, other.oid), NO_ERROR);
+  ASSERT_EQ (current_log_blockid (), block) << "both deletes must share one log block";
+  commit_current_tran ();
+
+  VPID other_vpid = { other.oid.pageid, other.oid.volid };
+  PGBUF_WATCHER header_watcher, other_watcher;
+  PGBUF_INIT_WATCHER (&other_watcher, PGBUF_ORDERED_HEAP_NORMAL, &other.hfid);
+  const bool other_held = pgbuf_ordered_fix (thread_p, &other_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &other_watcher)
+			  == NO_ERROR;
+  const bool header_held = hold_header_and_close_blocks (header_watcher, block);
+  const bool interrupted = other_held && header_held
+			   && wait_for_vacuum ([this, block] { return interrupted_runs (block) >= 1; }, 60);
+  const int rerun_window = next_rerun_window_sec (block, 10);
+  if (other_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &other_watcher);
+    }
+  const bool removed_in_rerun = interrupted && wait_for_vacuum ([&other]
+  {
+    return row_removed (slot_record_type (other.oid));
+  }, rerun_window);
+  const int last_window = next_rerun_window_sec (block, 10);
+  release_header (header_watcher);
+  const bool oos_reclaimed = wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, last_window);
+  const int lookups_deferred = deferrals ();
+  printf ("[CBRD-27979] skipped page and deferred heap: interrupted %d, skipped row removed in a rerun %d,"
+	  " deferrals %d, oos reclaimed %d\n", (int) interrupted, (int) removed_in_rerun, lookups_deferred,
+	  (int) oos_reclaimed);
+  drop_unrelated_row (other);
+
+  ASSERT_TRUE (interrupted) << "vacuum never left the block for a later run";
+  EXPECT_GE (lookups_deferred, 1) << "vacuum did not fail the OOS lookup while the header was held";
+  EXPECT_TRUE (removed_in_rerun) << "the rerun of the block left out the skipped page";
+  EXPECT_TRUE (oos_reclaimed);
+}
+
 // Every page of a heap repeats the OOS file lookup. While it fails, a run of the log block must look up that heap
 // once, not once per page. With a real latch timeout each lookup waits for the header.
 TEST_F (OosRealVacuumHeaderHeld, FailingHeapCostsOneLookupPerRun)
