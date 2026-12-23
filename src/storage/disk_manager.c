@@ -1420,8 +1420,11 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
     }
 
   ret = disk_unformat (thread_p, (char *) rcv->data);
-  /* we need to remove from volume info file too... the only way is to recreate it. */
-  (void) logpb_recreate_volume_info (thread_p);
+  /* we need to remove from volume info file too... the only way is to recreate it. a failure here is logged, but it
+   * must not replace the error that caused the rollback. */
+  er_stack_push ();
+  (void) logpb_recreate_volume_info (thread_p, true);
+  er_stack_pop ();
   log_append_dboutside_redo (thread_p, RVLOG_OUTSIDE_LOGICAL_REDO_NOOP, 0, NULL);
 
   return ret;
@@ -4498,7 +4501,7 @@ disk_rv_reserve_sectors (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   disk_log ("disk_rv_reserve_sectors", "reserved %d sectors in " PGBUF_PAGE_STATE_MSG ("sector table page")
 	    "\n\tstab_unit = " BIT64_HEXA_PRINT_FORMAT "\n\trv_unit = " BIT64_HEXA_PRINT_FORMAT,
-	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), *stab_unit, rv_unit);
+	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), (unsigned long long) *stab_unit, (unsigned long long) rv_unit);
 
   csect_exit (thread_p, CSECT_DISK_CHECK);
   return NO_ERROR;
@@ -4623,7 +4626,7 @@ disk_rv_unreserve_sectors (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   disk_log ("disk_rv_unreserve_sectors", "unreserved %d sectors in " PGBUF_PAGE_STATE_MSG ("sector table page")
 	    "\n\tstab_unit = " BIT64_HEXA_PRINT_FORMAT "\n\trv_unit = " BIT64_HEXA_PRINT_FORMAT,
-	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), *stab_unit, rv_unit);
+	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), (unsigned long long) *stab_unit, (unsigned long long) rv_unit);
 
   csect_exit (thread_p, CSECT_DISK_CHECK);
   return NO_ERROR;
