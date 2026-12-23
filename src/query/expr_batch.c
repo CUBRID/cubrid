@@ -4811,110 +4811,101 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 
 /* A NUMERIC leaf's constant at the column's scale sc.  The comparison the row path makes is
  * exact (numeric_db_value_compare () aligns the scales; an integer constant is coerced to
- * NUMERIC first), and a column value is an integer c at scale sc, so:
- *   - a constant of scale sk <= sc is K * 10^(sc - sk), exactly -- unless that leaves the 38
- *     digits every column value fits in, when the comparison has one result for every row;
+ * NUMERIC first), and a column value is an integer c at scale sc, below 10^38, so:
+ *   - a constant that is 10^38 or more at scale sc has one result for every row;
+ *   - a constant of scale sk <= sc is K * 10^(sc - sk), exactly;
  *   - a constant of scale sk > sc is q + f with q = floor (K / 10^(sk - sc)), 0 <= f < 1: when
- *     f = 0 it is q; otherwise no c equals it, c < K is c <= q and c > K is c > q. */
+ *     f = 0 it is q; otherwise no c equals it, c < K is c <= q and c > K is c > q.
+ * Every value has one of these answers, the 39 and 40 digits of a quotient included: a constant
+ * refused here sends every chunk of the scan to the row path, the other terms with it. */
 static int
 eb_num_leaf_constant (EB_LEAF * leaf, const DB_VALUE * k, int col_scale)
 {
   NUMERIC_AGG_EXPR_VAL nv;
-  __int128 kv, p10;
+  uint128_t q, r;
+  __int128 kv;
   int d;
-  bool ok;
+  bool fits, inexact = false;	/* inexact: f > 0 */
 
   if (!expr_numeric_cmp_const_ok (k))
     {
       /* a guard: the constant is of the type the plan was compiled for (expr_numeric_cmp_const_ok ()) */
       return EXPR_BATCH_FALLBACK;
     }
-  ok = (DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_NUMERIC) ? numeric_agg_expr_from_dbv (k, &nv)
-    : numeric_agg_expr_from_int_dbv (k, &nv);
-  if (!ok)
-    {
-      return EXPR_BATCH_FALLBACK;
-    }
-  /* the word domain is uint128 (39 digits): a coefficient from 2^127 does not fit a signed int128, so the
-   * magnitude stays unsigned until it is known to */
   leaf->k_op = leaf->rel_op;
   leaf->k_all = 0;
+  fits = (DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_NUMERIC)
+    ? numeric_agg_expr_from_dbv_to_scale (k, col_scale, &nv, &inexact) : numeric_agg_expr_from_int_dbv (k, &nv);
   d = col_scale - nv.scale;
-  if (d > NUMERIC_POW10_U128_MAX || d < -NUMERIC_POW10_U128_MAX)
+  /* |K| * 10^d >= 10^38; a coefficient that does not fit is above 10^38 by itself, and has d >= 0 */
+  if (!fits
+      || (d >= 0 && nv.coefficient != 0
+	  && (d > NUMERIC_POW10_U128_MAX || nv.coefficient >= numeric_pow10_u128.value[NUMERIC_POW10_U128_MAX - d])))
     {
-      /* a scale the table does not shift by (no stored NUMERIC has one) */
-      return EXPR_BATCH_FALLBACK;
+      switch (leaf->rel_op)
+	{
+	case R_EQ:
+	  leaf->k_all = EB_ALL_FALSE;
+	  break;
+	case R_NE:
+	  leaf->k_all = EB_ALL_TRUE;
+	  break;
+	case R_LT:
+	case R_LE:
+	  leaf->k_all = nv.is_negative ? EB_ALL_FALSE : EB_ALL_TRUE;
+	  break;
+	default:
+	  leaf->k_all = nv.is_negative ? EB_ALL_TRUE : EB_ALL_FALSE;
+	  break;
+	}
+      return NO_ERROR;
     }
   if (d >= 0)
     {
-      /* no column value reaches 10^38: |K| * 10^d is beyond every one of them from |K| >= 10^(38 - d) */
-      if (nv.coefficient != 0 && nv.coefficient >= numeric_pow10_u128.value[NUMERIC_POW10_U128_MAX - d])
+      /* no digit below the column's scale but the ones given up on the way to it (d = 0) */
+      assert (!inexact || d == 0);
+      q = (nv.coefficient == 0) ? 0 : nv.coefficient * numeric_pow10_u128.value[d];
+    }
+  else
+    {
+      if (-d > NUMERIC_POW10_U128_MAX)
 	{
-	  /* |K| at the column's scale is beyond every value the column holds */
-	  bool k_positive = !nv.is_negative;
-
-	  switch (leaf->rel_op)
-	    {
-	    case R_EQ:
-	      leaf->k_all = EB_ALL_FALSE;
-	      break;
-	    case R_NE:
-	      leaf->k_all = EB_ALL_TRUE;
-	      break;
-	    case R_LT:
-	    case R_LE:
-	      leaf->k_all = k_positive ? EB_ALL_TRUE : EB_ALL_FALSE;
-	      break;
-	    default:
-	      leaf->k_all = k_positive ? EB_ALL_FALSE : EB_ALL_TRUE;
-	      break;
-	    }
-	  return NO_ERROR;
+	  /* the coefficient has at most 39 digits, all of them below the column's scale */
+	  q = 0;
+	  r = nv.coefficient;
 	}
-      kv = nv.is_negative ? -(__int128) nv.coefficient : (__int128) nv.coefficient;	/* below 10^38 here */
-      leaf->k.n = kv * eb_pow10_i128 (d);
+      else
+	{
+	  q = nv.coefficient / numeric_pow10_u128.value[-d];
+	  r = nv.coefficient % numeric_pow10_u128.value[-d];
+	}
+      inexact = inexact || r != 0;
+    }
+  /* the magnitude is below 10^38 here, so it fits a signed int128 */
+  kv = nv.is_negative ? -(__int128) q : (__int128) q;
+  if (!inexact)
+    {
+      leaf->k.n = kv;
       return NO_ERROR;
     }
-  p10 = eb_pow10_i128 (-d);
-  {
-    /* the constant has digits below the column's scale: the division decides the operator */
-    /* the magnitude's quotient fits (p10 >= 10), then the sign */
-    __int128 q = (__int128) (nv.coefficient / (uint128_t) p10), r = (__int128) (nv.coefficient % (uint128_t) p10);
-
-    if (nv.is_negative)
-      {
-	q = -q;
-	r = -r;
-      }
-
-    if (r < 0)
-      {
-	/* C division truncates: floor it */
-	q -= 1;
-	r += p10;
-      }
-    leaf->k.n = q;
-    if (r == 0)
-      {
-	return NO_ERROR;
-      }
-    switch (leaf->rel_op)
-      {
-      case R_EQ:
-	leaf->k_all = EB_ALL_FALSE;
-	break;
-      case R_NE:
-	leaf->k_all = EB_ALL_TRUE;
-	break;
-      case R_LT:
-      case R_LE:
-	leaf->k_op = R_LE;
-	break;
-      default:
-	leaf->k_op = R_GT;
-	break;
-      }
-  }
+  /* the constant has digits below the column's scale: they decide the operator */
+  leaf->k.n = nv.is_negative ? kv - 1 : kv;	/* the magnitude was truncated: floor it */
+  switch (leaf->rel_op)
+    {
+    case R_EQ:
+      leaf->k_all = EB_ALL_FALSE;
+      break;
+    case R_NE:
+      leaf->k_all = EB_ALL_TRUE;
+      break;
+    case R_LT:
+    case R_LE:
+      leaf->k_op = R_LE;
+      break;
+    default:
+      leaf->k_op = R_GT;
+      break;
+    }
   return NO_ERROR;
 }
 

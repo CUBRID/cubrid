@@ -4485,37 +4485,23 @@ expr_scan_pred_kid_runs_linked_query (const void *compiled, int kid)
 }
 
 /* CBRD-28249, CBRD-29195: a side of a comparison that computes one value for the execution (expr_scan_region_once ()) as
- * the constant of a raw leaf (out->fast_type its type): its cell, and the steps the batch computes before the rows
- * (expr_scan_pred_compute_steps ()).  false when the side is not one, or when its value may be one the batch does not
- * load: every chunk would go to the row path for it, the filter's other terms too, where the batch can evaluate this
- * term per row.  A NUMERIC quotient has up to 40 digits, more than a leaf's constant holds (eb_num_leaf_constant ()),
- * unless a CAST gives it a precision. */
+ * the constant of a raw leaf: its cell, and the steps the batch computes before the rows
+ * (expr_scan_pred_compute_steps ()).  false when the side is not one, or when it runs an operator that a page batch
+ * runs on no row the row path does not reach (EXPR_RUNS_QUERY: INDEX_CARDINALITY keeps a lock on the class it reads to
+ * the end of the transaction): the term is then one the filter build judges by the same rule (eb_build_filter ()). */
 static bool
 expr_scan_side_once_info (const EXPR_PRED * root, const EXPR_PRED * pred, bool is_rhs, EXPR_RAW_LEAF_INFO * out)
 {
-  const EXPR_PROG *prog = root->prog;
-  int start, end, i;
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_QUERY, NULL };
 
-  if (prog == NULL || !(is_rhs ? pred->rhs_once : pred->lhs_once))
+  if (root->prog == NULL || !(is_rhs ? pred->rhs_once : pred->lhs_once)
+      || expr_regu_runs (is_rhs ? pred->fetch_rhs : pred->fetch_lhs, &what))
     {
       return false;
     }
-  start = is_rhs ? pred->rhs_start : pred->lhs_start;
-  end = start + (is_rhs ? pred->rhs_n : pred->lhs_n);
-  if (out->fast_type == DB_TYPE_NUMERIC && prog->steps[end - 1].kernel_id != EXPR_KID_cast
-      && prog->steps[end - 1].kernel_id != EXPR_KID_cast_strict)
-    {
-      for (i = start; i < end; i++)
-	{
-	  if (prog->steps[i].kernel_id == EXPR_KID_div_numeric_float)
-	    {
-	      return false;
-	    }
-	}
-    }
   out->k_cell = is_rhs ? pred->arg2p : pred->arg1p;
-  out->k_cell_start = start;
-  out->k_cell_end = end;
+  out->k_cell_start = is_rhs ? pred->rhs_start : pred->lhs_start;
+  out->k_cell_end = out->k_cell_start + (is_rhs ? pred->rhs_n : pred->lhs_n);
   return true;
 }
 
