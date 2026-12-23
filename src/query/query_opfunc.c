@@ -6023,6 +6023,7 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
   setobj_put_domain (setobj_p, domain_p);
   if (qfile_open_list_scan (list_id_p, &scan_id) != NO_ERROR)
     {
+      set_free (collection_p);
       return ER_FAILED;
     }
 
@@ -6042,15 +6043,13 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
 	  pr_type_p = pr_type_from_id (type);
 	  if (pr_type_p == NULL)
 	    {
-	      qfile_close_scan (thread_p, &scan_id);
-	      return ER_FAILED;
+	      goto error;
 	    }
 
 	  if (qfile_slot_read_column_value (&tuple_record, i, list_id_p->type_list.domp[i], &dbval, true, &is_null) !=
 	      NO_ERROR)
 	    {
-	      qfile_close_scan (thread_p, &scan_id);
-	      return ER_FAILED;
+	      goto error;
 	    }
 
 	  /*
@@ -6071,18 +6070,26 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
 
 	  if (error != NO_ERROR)
 	    {
-	      set_free (collection_p);
-	      pr_clear_value (&dbval);
-	      qfile_close_scan (thread_p, &scan_id);
-	      return ER_FAILED;
+	      goto error;
 	    }
 	}
+    }
+
+  if (scan_code != S_END)
+    {
+      goto error;
     }
 
   qfile_close_scan (thread_p, &scan_id);
   set_make_collection (result_p, collection_p);
 
   return NO_ERROR;
+
+error:
+  pr_clear_value (&dbval);
+  set_free (collection_p);
+  qfile_close_scan (thread_p, &scan_id);
+  return ER_FAILED;
 }
 
 /*
