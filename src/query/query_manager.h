@@ -205,6 +205,8 @@ extern int qmgr_dblink_clear_conn_entry (THREAD_ENTRY * thread_p, bool is_commit
 extern int qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle);
 extern void qmgr_dblink_set_sink_aborted (THREAD_ENTRY * thread_p);
 extern bool qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p);
+extern void qmgr_dblink_partial_abort (THREAD_ENTRY * thread_p, const LOG_LSA * savept_lsa);
+extern bool qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p);
 extern void qmgr_dblink_set_conn_dml (THREAD_ENTRY * thread_p, int conn_handle, bool has_dml);
 extern bool qmgr_dblink_conn_has_dml (THREAD_ENTRY * thread_p, int conn_handle);
 #endif /* _QUERY_MANAGER_H_ */
